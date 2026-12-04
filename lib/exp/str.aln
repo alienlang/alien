@@ -106,12 +106,22 @@
         (trim-left-idx s (fx+ j 1) n)
         j)))
 
-  ;; Finds one past the last non-whitespace byte index in s[lo..hi).
+  ;; Finds a preceding run of ASCII whitespace; a four-byte match skips three scalar checks.
   (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
     (cond
       ((fx<= hi lo) lo)
-      ((ws-byte-p (byte s (fx- hi 1))) (trim-right-idx s lo (fx- hi 1)))
-      (t hi)))
+      ((not (ws-byte-p (byte s (fx- hi 1)))) hi)
+      ((and (fx>= (fx- hi lo) 4) (ws-word-p (bytes-u32-at s (fx- hi 4))))
+       (trim-right-idx s lo (fx- hi 4)))
+      (t (trim-right-idx s lo (fx- hi 1)))))
+
+  ;; Tests four ASCII bytes in parallel. Adding 0x77 and 0x72 marks the 9..13 range at each lane's high bit;
+  ;; the space XOR plus 0x7f marks non-spaces. Low-seven-bit lane sums do not carry into their neighbors.
+  (def- ws-word-p ((w i64)) -> bool
+    (let* ((low (fxand w 2139062143))
+           (tabs (fxxor (fx+ low 2004318071) (fx+ low 1920103026)))
+           (non-spaces (fx+ (fxxor low 538976288) 2139062143)))
+      (fx= (fxand (fxor w (fxand non-spaces (fxxor tabs 2155905152))) 2155905152) 0)))
 
   ;; Strips leading ASCII whitespace from s.
   (def trim-left ((s str)) -> str

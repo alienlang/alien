@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 1121 fns, 0 structs | 98 effectful]
-# effects: sys-exec=48, spawn=1
+# [Alien pure view (python) | 1288 fns, 0 structs | 101 effectful]
+# effects: sys-exec=49, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -9529,7 +9529,7 @@ def xar_render_doc_jsdoc_body(lines, acc):
         ln = (" *\n" if al_truthy(xar_doc_blank_line_p(clean)) else (" * " + clean + "\n"))
         return xar_render_doc_jsdoc_body(tail(lines), cons(ln, acc))
 
-# Render extracted docblock lines into native comment syntax for Python (`#`), JS/TS (`/** ... */`), Rust (`///`), Go (`//`), or Erlang (`%%`).
+# Render extracted docblock lines into native comment syntax for Python (`#`), JS/TS (`/** ... */`), Rust/C++20 (`///`), Go (`//`), or Erlang (`%%`).
 def xar_render_docblock_lines(lines, lang):
     if (lines is None):
         return ""
@@ -9540,7 +9540,7 @@ def xar_render_docblock_lines(lines, lang):
             return ("/** " + xar_sanitize_comment(head(lines), True) + " */\n")
         else:
             return ("/**\n" + xar_render_doc_jsdoc_body(lines, None) + " */\n")
-    elif al_equal(lang, "rust"):
+    elif al_truthy(xar_str_eq2(lang, "rust", "cpp")):
         return xar_render_doc_prefix_loop(lines, "/// ", "///\n", None)
     elif al_equal(lang, "go"):
         return xar_render_doc_prefix_loop(lines, "// ", "//\n", None)
@@ -11802,7 +11802,7 @@ def xar_render_program_with_cases(forms0, lang, annotate, cases, docmap):
     forms = (forms0 if al_equal(lang, "compact") else xar_mnorm_forms(forms0, lang))
     return xar_render_program_dispatch(forms, lang, annotate, cases, docmap)
 
-# Dispatches a (normalized) program to the compact, Go, Erlang or shared py/js/ts/rust renderer.
+# Dispatches a (normalized) program to the compact, Go, Erlang, C++20, or shared py/js/ts/rust renderer.
 def xar_render_program_dispatch(forms, lang, annotate, cases, docmap):
     if al_equal(lang, "compact"):
         return xar_render_compact(forms, "", (map_put({}, "annotate", True) if al_truthy(annotate) else {}))
@@ -11810,6 +11810,8 @@ def xar_render_program_dispatch(forms, lang, annotate, cases, docmap):
         return xar_render_go_program_full(forms, annotate, cases, docmap)
     elif al_equal(lang, "erl"):
         return xar_render_erl_program_docs(forms, annotate, cases, docmap)
+    elif al_equal(lang, "cpp"):
+        return xar_render_cpp_program_full(forms, annotate, cases, docmap)
     else:
         r = (
             lambda stats:
@@ -18799,6 +18801,3803 @@ def xar_render_erl_program_docs(forms, annotate, cases, docs):
 def xar_render_erl_program(forms, annotate, cases):
     return xar_render_erl_program_docs(forms, annotate, cases, {})
 
+# Build 2-space indentation strings in 8-space chunks for C++20 nesting depths beyond the fast-path cache.
+def xar_cpp_spaces_loop(n, acc):
+    if (n <= 0):
+        return bytes_concat(acc)
+    elif (n >= 4):
+        return xar_cpp_spaces_loop(al_wrap((n - 4)), cons("        ", acc))
+    else:
+        return xar_cpp_spaces_loop(al_wrap((n - 1)), cons("  ", acc))
+
+# Return 2-space indentation for a C++20 nesting level, fast-pathing depths 0..8.
+def xar_cpp_indent(lvl):
+    __xar_case_k = lvl
+    if al_equal(__xar_case_k, 0):
+        return ""
+    elif al_equal(__xar_case_k, 1):
+        return "  "
+    elif al_equal(__xar_case_k, 2):
+        return "    "
+    elif al_equal(__xar_case_k, 3):
+        return "      "
+    elif al_equal(__xar_case_k, 4):
+        return "        "
+    elif al_equal(__xar_case_k, 5):
+        return "          "
+    elif al_equal(__xar_case_k, 6):
+        return "            "
+    elif al_equal(__xar_case_k, 7):
+        return "              "
+    elif al_equal(__xar_case_k, 8):
+        return "                "
+    else:
+        return xar_cpp_spaces_loop(lvl, None)
+
+# Format a byte as a 3-digit C++ octal escape `\NNN` (immune to greedy hex-escape continuation).
+def xar_cpp_oct_byte(cc):
+    return ("\\" + bytes_byte(al_wrap((48 + ((cc >> 6) & 7)))) + bytes_byte(al_wrap((48 + ((cc >> 3) & 7)))) + bytes_byte(al_wrap((48 + (cc & 7)))))
+
+# Map ASCII control characters, quotes, and backslashes to canonical C++ string escapes.
+def xar_cpp_esc_ascii(cc):
+    __xar_case_k = cc
+    if al_equal(__xar_case_k, 10):
+        return "\\n"
+    elif al_equal(__xar_case_k, 13):
+        return "\\r"
+    elif al_equal(__xar_case_k, 9):
+        return "\\t"
+    elif al_equal(__xar_case_k, 34):
+        return "\\\""
+    elif al_equal(__xar_case_k, 92):
+        return "\\\\"
+    else:
+        return xar_cpp_oct_byte(cc)
+
+# Tail-recursively escape a byte string into a lossless C++20 double-quoted string literal.
+def xar_cpp_escape_str_loop(s, i, n, seg, acc):
+    if (i >= n):
+        acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+        return bytes_concat(cons("\"", reverse(cons("\"", acc2))))
+    else:
+        cc = al_at(s, i)
+        if (cc < 128):
+            if (al_num_eq(cc, 34) or al_num_eq(cc, 92) or (cc < 32) or al_num_eq(cc, 127)):
+                acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+                return xar_cpp_escape_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(xar_cpp_esc_ascii(cc), acc2))
+            else:
+                return xar_cpp_escape_str_loop(s, al_wrap((i + 1)), n, seg, acc)
+        else:
+            k = xar_utf8_seq_len(s, i, n)
+            if (k > 0):
+                return xar_cpp_escape_str_loop(s, al_wrap((i + k)), n, seg, acc)
+            else:
+                acc2 = (cons(al_sub(s, seg, i), acc) if (i > seg) else acc)
+                return xar_cpp_escape_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(xar_cpp_oct_byte(cc), acc2))
+
+# Wrap a byte string in a lossless C++20 double-quoted literal, preserving valid UTF-8 and octal-escaping raw bytes.
+def xar_cpp_escape_str(s):
+    return xar_cpp_escape_str_loop(s, 0, al_len(s), 0, None)
+
+# Replace raw NUL and invalid UTF-8 bytes outside string literals with `?` so g++ accepts all comments cleanly.
+def xar_cpp_fix_utf8(s):
+    return xar_go_fix_utf8(s)
+
+# Return the set of C++20 reserved keywords and alternative operator tokens that identifiers must avoid.
+def xar_cpp_kw_map() -> dict[Any, Any]:
+    return xar_list_to_set([
+        "alignas",
+        "alignof",
+        "and",
+        "and_eq",
+        "asm",
+        "auto",
+        "bitand",
+        "bitor",
+        "bool",
+        "break",
+        "case",
+        "catch",
+        "char",
+        "char8_t",
+        "char16_t",
+        "char32_t",
+        "class",
+        "compl",
+        "concept",
+        "const",
+        "consteval",
+        "constexpr",
+        "constinit",
+        "const_cast",
+        "continue",
+        "co_await",
+        "co_return",
+        "co_yield",
+        "decltype",
+        "default",
+        "delete",
+        "do",
+        "double",
+        "dynamic_cast",
+        "else",
+        "enum",
+        "explicit",
+        "export",
+        "extern",
+        "false",
+        "final",
+        "float",
+        "for",
+        "friend",
+        "goto",
+        "if",
+        "import",
+        "inline",
+        "int",
+        "long",
+        "module",
+        "mutable",
+        "namespace",
+        "new",
+        "noexcept",
+        "not",
+        "not_eq",
+        "nullptr",
+        "operator",
+        "or",
+        "or_eq",
+        "override",
+        "private",
+        "protected",
+        "public",
+        "register",
+        "reinterpret_cast",
+        "requires",
+        "return",
+        "short",
+        "signed",
+        "sizeof",
+        "static",
+        "static_assert",
+        "static_cast",
+        "struct",
+        "switch",
+        "template",
+        "this",
+        "thread_local",
+        "throw",
+        "true",
+        "try",
+        "typedef",
+        "typeid",
+        "typename",
+        "union",
+        "unsigned",
+        "using",
+        "virtual",
+        "void",
+        "volatile",
+        "wchar_t",
+        "while",
+        "xor",
+        "xor_eq"
+    ])
+
+# List all `al_*` and `sexp` C++20 runtime helper functions emitted selectively on demand.
+def xar_cpp_helper_names() -> XarStrList:
+    return [
+        "sexp",
+        "al_sym",
+        "al_list",
+        "al_is_null",
+        "al_truthy",
+        "al_and",
+        "al_or",
+        "al_eq",
+        "al_equal",
+        "al_cons",
+        "al_head",
+        "al_tail",
+        "al_list_head_or",
+        "al_is_pair",
+        "al_is_vec",
+        "al_is_sym",
+        "al_is_str",
+        "al_is_int",
+        "al_is_f64",
+        "al_at",
+        "al_nth",
+        "al_vec_ref",
+        "al_vec_get_or",
+        "al_vec_from_list",
+        "al_vec_sum",
+        "al_len",
+        "al_sub",
+        "al_int",
+        "al_f64",
+        "al_str",
+        "al_cat",
+        "al_get",
+        "al_map_get_or",
+        "al_put",
+        "al_has",
+        "al_del",
+        "al_apply",
+        "al_assert",
+        "al_error",
+        "al_big_int",
+        "al_nan",
+        "al_inf",
+        "al_catch_return",
+        "al_return_val",
+        "al_future",
+        "al_force",
+        "al_recv",
+        "al_recv_timeout",
+        "al_quasiquote",
+        "al_unquote",
+        "al_unquote_splice",
+        "al_values",
+        "al_reverse",
+        "al_format_sexp",
+        "al_string_join",
+        "al_string_downcase",
+        "al_string_find",
+        "al_string_eq_at",
+        "al_print",
+        "al_get_if",
+        "al_is"
+    ]
+
+# Return C++20 standard types, prelude types, and runtime helper names that user definitions must not shadow.
+def xar_cpp_internal_names() -> XarStrSet:
+    return xar_list_to_set(xar_append_fast([
+        "AlVal",
+        "AlSym",
+        "AlPid",
+        "AlPair",
+        "AlMap",
+        "std",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "size_t",
+        "ptrdiff_t",
+        "nullptr_t"
+    ], xar_cpp_helper_names()))
+
+# Check whether every byte of a C++ identifier candidate is `_` so non-wildcard symbols never collapse to `_`.
+def xar_cpp_all_under_p(s, i, n):
+    if (i >= n):
+        return True
+    elif al_num_eq(al_at(s, i), 95):
+        return xar_cpp_all_under_p(s, al_wrap((i + 1)), n)
+    else:
+        return None
+
+# Ensure a C++ identifier is non-empty, not underscore-only, does not start with a digit, and avoids C++ keywords.
+def xar_cpp_fix_head(s, kw):
+    s1 = ("v_" if (al_num_eq(al_len(s), 0) or al_truthy(xar_cpp_all_under_p(s, 0, al_len(s)))) else s)
+    c0 = al_at(s1, 0)
+    s2 = (("v_" + s1) if ((c0 >= 48) and (c0 <= 57)) else s1)
+    if (s2 in kw):
+        return (s2 + "_")
+    else:
+        return s2
+
+# Sanitize each dot-separated segment of an Alien module path for C++20 `::` namespace formatting.
+def xar_cpp_fmt_mod_segs(segs, kw, acc):
+    if (segs is None):
+        return reverse(acc)
+    else:
+        return xar_cpp_fmt_mod_segs(tail(segs), kw, cons(xar_cpp_sanitize_ident(head(segs), kw), acc))
+
+# Format a dotted Alien module path as a `::`-joined C++20 nested namespace path.
+def xar_cpp_fmt_mod_path(modraw, kw):
+    segs = xar_split_dot_loop(modraw, 0, al_len(modraw), 0, None)
+    fsegs = xar_cpp_fmt_mod_segs(segs, kw, None)
+    return string_join(fsegs, "::")
+
+# Compute the base snake_case C++ identifier for a raw symbol, preserving qualified `mod/member` as `mod::member`.
+def xar_cpp_sanitize_ident_base(raw, kw):
+    if al_equal(raw, "_"):
+        return "_"
+    else:
+        n = al_len(raw)
+        sl = (
+            -1
+            if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/") or al_equal(raw, "/="))
+            else xar_last_slash_loop(raw, 0, n, -1)
+        )
+        if ((sl > 0) and
+            (al_wrap((sl + 1)) < n) and
+            al_truthy(xar_qual_prefix_ok(raw, al_sub(raw, 0, sl), kw))):
+            pfx = al_sub(raw, 0, sl)
+            mem = al_sub(raw, al_wrap((sl + 1)), n)
+            return (xar_cpp_fmt_mod_path(pfx, kw) + "::" + xar_cpp_sanitize_ident(mem, kw))
+        else:
+            return xar_cpp_fix_head(xar_san_loop(raw, 0, n, 0, None, None, None), kw)
+
+# Look up the injective mangled C++ identifier for a symbol, falling back to base sanitization when uncollided.
+def xar_cpp_sanitize_ident(raw, kw):
+    if al_equal(raw, "_"):
+        return "_"
+    elif (not (kw.get(("mg: " + raw)) is None)):
+        return kw.get(("mg: " + raw))
+    else:
+        return xar_cpp_sanitize_ident_base(raw, kw)
+
+# Convert a raw Alien name to a keyword-safe PascalCase C++ identifier for structs, ADTs, and template parameters.
+def xar_cpp_pascal_ident(raw, kw):
+    base = xar_pascal_loop(raw, 0, al_len(raw), True, None)
+    return xar_cpp_fix_head(base, kw)
+
+# Look up the scanned original PascalCase declaration name for `raw` in `curmod` (preserving `IntList`, `GirKernel`, etc.).
+def xar_cpp_decl_pascal(raw, curmod, stbl, kw):
+    low = string_downcase(raw)
+    qkey = (low if (curmod is None) else (curmod + "/" + low))
+    hit = (None if (stbl is None) else stbl.get(("__pascal_" + qkey)))
+    hit2 = (stbl.get(("__pascal_" + low)) if ((hit is None) and (not (stbl is None))) else hit)
+    base = (hit2 if stringp(hit2) else xar_pascal_loop(raw, 0, al_len(raw), True, None))
+    return xar_cpp_fix_head(base, kw)
+
+# Collect user-defined function and macro names across top-level and module forms to guard C++ prelude names.
+def xar_cpp_user_defs_loop(stk, acc):
+    if (stk is None):
+        return acc
+    else:
+        f = head(stk)
+        rest = tail(stk)
+        if (not (pairp(f) and symbolp(head(f)))):
+            return xar_cpp_user_defs_loop(rest, acc)
+        elif ((al_eq(head(f), sym("def")) or
+                al_eq(head(f), sym("defun")) or
+                al_eq(head(f), sym("def-")) or
+                al_eq(head(f), sym("defun-local"))) and
+            pairp(tail(f)) and
+            al_truthy(xar_fn_hdr_p(head(tail(f))))):
+            _fsym, fraw, _tps = xar_split_fn_hdr(head(tail(f)))
+            return xar_cpp_user_defs_loop(rest, map_put(acc, fraw, True))
+        elif (al_eq(head(f), sym("defmacro")) and pairp(tail(f)) and symbolp(head(tail(f)))):
+            return xar_cpp_user_defs_loop(rest, map_put(acc, str(head(tail(f))), True))
+        elif (al_eq(head(f), sym("module")) and pairp(tail(f))):
+            return xar_cpp_user_defs_loop(xar_append_fast(tail(tail(f)), rest), acc)
+        else:
+            return xar_cpp_user_defs_loop(rest, acc)
+
+# Precompute the set of base C++ identifiers in a program so collision suffixes never clash with existing symbols.
+def xar_cpp_mangle_bases(names, kw, acc):
+    if (names is None):
+        return acc
+    else:
+        return xar_cpp_mangle_bases(tail(names), kw, map_put(acc, xar_cpp_sanitize_ident_base(head(names), kw), True))
+
+# Assign unique C++ identifiers across all symbols, suffixing collisions while allowing unshadowed internal references.
+def xar_cpp_mangle_assign(names, kw, bases, taken, ov, udefs):
+    if (names is None):
+        return (taken, ov)
+    else:
+        raw = head(names)
+        b = xar_cpp_sanitize_ident_base(raw, kw)
+        owner_ok = (al_equal(taken.get(b), sym("internal")) and al_bool((udefs.get(raw) is None)))
+        if (al_equal(raw, "_") or (not (b in taken)) or al_truthy(owner_ok)):
+            return xar_cpp_mangle_assign(tail(names), kw, bases, map_put(taken, b, raw), ov, udefs)
+        else:
+            cand = xar_mangle_fresh(b, 2, taken, bases)
+            return xar_cpp_mangle_assign(tail(names), kw, bases, map_put(taken, cand, raw), map_put(ov, ("mg: " + raw), cand), udefs)
+
+# Build the per-program C++20 keyword and injective mangling map preventing symbol, keyword, and helper collisions.
+def xar_cpp_build_mangle(forms):
+    kw00 = map_put(xar_cpp_kw_map(), "qm-on", True)
+    kw0 = xar_merge_map(kw00, xar_qual_mods_loop(forms, {}))
+    names = xar_collect_syms_loop([forms], {}, None)
+    bases = xar_cpp_mangle_bases(names, kw0, {})
+    udefs = xar_cpp_user_defs_loop(forms, {})
+    inames = xar_cpp_internal_names()
+    res0 = map_put(xar_list_to_set(xar_cpp_helper_names()), "_", True)
+    taken0 = xar_mark_internal(map_keys(inames), res0)
+    kw1 = xar_mangle_marks_pfx(map_keys(inames), "int: ", kw0)
+    taken, ov = xar_cpp_mangle_assign(names, kw0, bases, taken0, {}, udefs)
+    return xar_mangle_marks(map_keys(taken), xar_merge_map(kw1, ov))
+
+# Fetch the prebuilt C++20 mangling/keyword table from the symbol table, falling back to the base keyword set.
+def xar_cpp_stbl_kw(stbl):
+    k = (None if (stbl is None) else stbl.get("__kw_cpp"))
+    if (k is None):
+        return xar_cpp_kw_map()
+    else:
+        return k
+
+# Format a top-level function name for C++20, renaming global `::main` to `main_` to respect C++ `int main()`.
+def xar_cpp_fn_name_for(raw, curmod, kw):
+    base = xar_cpp_sanitize_ident(raw, kw)
+    if ((curmod is None) and al_equal(base, "main")):
+        return "main_"
+    else:
+        return base
+
+# Create a fresh C++20 lexical scope environment backed by the symbol table's mangling map.
+def xar_cpp_env_empty(stbl):
+    return [{}, {}, xar_cpp_stbl_kw(stbl), None, {}, {}]
+
+# Allocate a collision-free C++20 local variable name, appending numeric suffixes when shadowing in-scope names.
+def xar_cpp_env_alloc(raw_sym, env):
+    raw = (str(raw_sym) if symbolp(raw_sym) else "v_")
+    kw = xar_env_kw(env)
+    base = xar_cpp_sanitize_ident(raw, kw)
+    rmap = xar_env_rmap(env)
+    used = xar_env_used(env)
+    need_fresh = (al_bool((base in used)) or al_bool((("int: " + base) in kw)))
+    chosen = (xar_env_fresh_loop(base, 2, used, kw) if al_truthy(need_fresh) else base)
+    nrmap = map_put(rmap, raw, chosen)
+    nused = map_put(used, chosen, True)
+    return (chosen, [nrmap, nused, kw, xar_env_curmod(env), xar_env_aliases(env), xar_env_unqual(env)])
+
+# Allocate a fresh C++20 local variable name while keeping `_` intact as a discard marker.
+def xar_cpp_env_alloc_wild(raw_sym, env):
+    raw = (str(raw_sym) if symbolp(raw_sym) else "_")
+    if al_equal(raw, "_"):
+        return ("_", env)
+    else:
+        return xar_cpp_env_alloc(raw_sym, env)
+
+# Resolve a type or ADT variant name to its C++20 PascalCase identifier, qualifying cross-namespace inline modules with `::`.
+def xar_cpp_lookup_pascal(raw, env, stbl, kw):
+    cm = xar_env_curmod(env)
+    tmod, mem = xar_resolve_mod_sym(raw, True, env, stbl)
+    if (not (tmod is None)):
+        qlow = (tmod + "/" + string_downcase(mem))
+        hit = (None if (stbl is None) else stbl.get(("__pascal_" + qlow)))
+        mbase = xar_cpp_fix_head((xar_pascal_loop(mem, 0, al_len(mem), True, None) if (hit is None) else hit), kw)
+        if ((not (cm is None)) and al_equal(cm, tmod)):
+            return mbase
+        else:
+            return (xar_cpp_fmt_mod_path(tmod, kw) + "::" + mbase)
+    else:
+        n = al_len(raw)
+        sl = (
+            -1
+            if (al_equal(raw, "/") or al_equal(raw, "fx/") or al_equal(raw, "f64/") or al_equal(raw, "/="))
+            else xar_last_slash_loop(raw, 0, n, -1)
+        )
+        if ((sl > 0) and (al_wrap((sl + 1)) < n)):
+            pfx = al_sub(raw, 0, sl)
+            mem_2 = al_sub(raw, al_wrap((sl + 1)), n)
+            low = string_downcase(raw)
+            hit = (None if (stbl is None) else stbl.get(("__pascal_" + low)))
+            mbase = (xar_pascal_loop(mem_2, 0, al_len(mem_2), True, None) if (hit is None) else hit)
+            return (xar_cpp_fmt_mod_path(pfx, kw) + "::" + xar_cpp_fix_head(mbase, kw))
+        else:
+            low = string_downcase(raw)
+            hit = (None if (stbl is None) else stbl.get(("__pascal_" + low)))
+            base = (xar_pascal_loop(raw, 0, al_len(raw), True, None) if (hit is None) else hit)
+            return xar_cpp_fix_head(base, kw)
+
+# Resolve a symbol reference in C++20 by checking local bindings, inline namespaces (`mod::fn`), and injective mangling.
+def xar_cpp_env_lookup(raw, env, stbl):
+    hit = xar_env_rmap(env).get(raw)
+    if al_truthy(hit):
+        return hit
+    else:
+        kw = xar_env_kw(env)
+        cm = xar_env_curmod(env)
+        tmod, mem = xar_resolve_mod_sym(raw, None, env, stbl)
+        if (not (tmod is None)):
+            mfn = xar_cpp_sanitize_ident(mem, kw)
+            if ((not (cm is None)) and al_equal(cm, tmod)):
+                return mfn
+            else:
+                return (xar_cpp_fmt_mod_path(tmod, kw) + "::" + mfn)
+        else:
+            return xar_cpp_sanitize_ident(raw, kw)
+
+# Mark sanitized imported symbol names as used in the C++20 scope environment to prevent local shadowing collisions.
+def xar_cpp_add_used_idents(ks, kw, used):
+    if (ks is None):
+        return used
+    else:
+        return xar_cpp_add_used_idents(tail(ks), kw, map_put(used, xar_cpp_sanitize_ident(head(ks), kw), True))
+
+# Update C++20 scope aliases, unqualified imports, and reserved names from an `(import ...)` form.
+def xar_cpp_env_apply_import(env, f, stbl):
+    if (not (pairp(tail(f)) and symbolp(head(tail(f))))):
+        return env
+    else:
+        tm = string_downcase(str(head(tail(f))))
+        has_al, alias, has_on, onlys = xar_parse_import_opts(tail(tail(f)), None, None, None, None)
+        apfx = (string_downcase(str(alias)) if al_truthy(has_al) else tm)
+        al0 = xar_env_aliases(env)
+        al1 = map_put(({} if (al0 is None) else al0), apfx, tm)
+        uq0 = (lambda m: ({} if (m is None) else m))(xar_env_unqual(env))
+        uq1 = (xar_env_add_only(uq0, tm, onlys) if (al_truthy(has_on) and al_truthy(xar_proper_list_p(onlys))) else (uq0 if al_truthy(has_al) else (
+            lambda exp_all:
+                (
+                    lambda exps:
+                        (
+                            xar_env_add_keys(uq0, tm, map_keys(exps))
+                            if ((not al_truthy(exp_all)) and (not (exps is None)))
+                            else (
+                                lambda defs:
+                                    (uq0 if (defs is None) else xar_env_add_keys(uq0, tm, map_keys(defs)))
+                            )((None if (stbl is None) else stbl.get(("__mod_defs_" + tm))))
+                        )
+                )((None if (stbl is None) else stbl.get(("__mod_exps_" + tm))))
+        )((None if (stbl is None) else stbl.get(("__mod_exp_all_" + tm))))))
+        kw = xar_env_kw(env)
+        u1 = xar_cpp_add_used_idents(map_keys(uq1), kw, xar_env_used(env))
+        u2 = map_put(u1, xar_cpp_sanitize_ident(apfx, kw), True)
+        return xar_env_with_mod(xar_env_with_used(env, u2), xar_env_curmod(env), al1, uq1)
+
+# Pre-register top-level or module function names in the C++20 used-identifier set before rendering bodies.
+def xar_cpp_collect_top_defs(forms, kw, curmod, used):
+    if (forms is None):
+        return used
+    else:
+        f = head(forms)
+        rem = tail(forms)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            (xar_proper_list_len(f) >= 3) and
+            (((al_eq(head(f), sym("defun")) or
+                        al_eq(head(f), sym("defun-local")) or
+                        al_eq(head(f), sym("def")) or
+                        al_eq(head(f), sym("def-"))) and
+                    al_truthy(xar_fn_hdr_p(head(tail(f))))) or
+                (al_eq(head(f), sym("defmacro")) and symbolp(head(tail(f)))))):
+            _fsym, fraw, _tps = xar_split_fn_hdr(head(tail(f)))
+            return xar_cpp_collect_top_defs(rem, kw, curmod, map_put(used, xar_cpp_fn_name_for(fraw, curmod, kw), True))
+        else:
+            return xar_cpp_collect_top_defs(rem, kw, curmod, used)
+
+# Populate the C++20 lexical rename map with top-level/module function and macro bindings.
+def xar_cpp_seed_def_names(forms, rmap, kw, curmod):
+    if (forms is None):
+        return rmap
+    else:
+        f = head(forms)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            (xar_proper_list_len(f) >= 3) and
+            (((al_eq(head(f), sym("def")) or
+                        al_eq(head(f), sym("defun")) or
+                        al_eq(head(f), sym("def-")) or
+                        al_eq(head(f), sym("defun-local"))) and
+                    al_truthy(xar_fn_hdr_p(head(tail(f))))) or
+                (al_eq(head(f), sym("defmacro")) and symbolp(head(tail(f)))))):
+            _fsym, raw, _tps = xar_split_fn_hdr(head(tail(f)))
+            return xar_cpp_seed_def_names(tail(forms), map_put(rmap, raw, xar_cpp_fn_name_for(raw, curmod, kw)), kw, curmod)
+        else:
+            return xar_cpp_seed_def_names(tail(forms), rmap, kw, curmod)
+
+# Seed a C++20 scope environment with top-level or namespace definition names and used-identifier reservations.
+def xar_cpp_env_seed_top_defs(forms, env):
+    kw = xar_env_kw(env)
+    cm = xar_env_curmod(env)
+    u1 = xar_cpp_collect_top_defs(forms, kw, cm, xar_env_used(env))
+    rm = xar_cpp_seed_def_names(forms, xar_env_rmap(env), kw, cm)
+    return [rm, u1, kw, cm, xar_env_aliases(env), xar_env_unqual(env)]
+
+# Translate a list of Alien type expressions into C++20 type strings while respecting template type parameters in scope.
+def xar_cpp_render_type_list(tys, kw, env, stbl, tpset, acc):
+    if (tys is None):
+        return reverse(acc)
+    else:
+        return xar_cpp_render_type_list(tail(tys), kw, env, stbl, tpset, cons(xar_cpp_render_type_tp(head(tys), kw, env, stbl, tpset), acc))
+
+# Translate an Alien gradual type into idiomatic C++20 type syntax (`int64_t`, `double`, `std::vector`, `std::optional`, etc.).
+def xar_cpp_render_type_tp(ty, kw, env, stbl, tpset):
+    eff_tp = xar_eff_tpset(tpset, stbl)
+    if symbolp(ty):
+        isb, nm = xar_strip_bang(string_downcase(str(ty)))
+        raw_sym = (al_sub(str(ty), 1, al_len(str(ty))) if al_truthy(isb) else str(ty))
+        if ((not (eff_tp is None)) and (nm in eff_tp)):
+            hit = eff_tp.get(nm)
+            if stringp(hit):
+                return hit
+            else:
+                return xar_cpp_pascal_ident(nm, kw)
+        elif (al_equal(nm, "i64") or al_equal(nm, "int") or al_equal(nm, "fixnum")):
+            return "int64_t"
+        elif al_equal(nm, "i32"):
+            return "int32_t"
+        elif al_equal(nm, "u32"):
+            return "uint32_t"
+        elif al_equal(nm, "u64"):
+            return "uint64_t"
+        elif al_equal(nm, "u8"):
+            return "uint8_t"
+        elif al_truthy(xar_str_eq2(nm, "f64", "float")):
+            return "double"
+        elif al_equal(nm, "f32"):
+            return "float"
+        elif al_truthy(xar_str_eq2(nm, "bool", "boolean")):
+            return "bool"
+        elif (al_equal(nm, "str") or al_equal(nm, "string") or al_equal(nm, "slice")):
+            return "std::string"
+        elif al_truthy(xar_str_eq2(nm, "sym", "symbol")):
+            return "AlSym"
+        elif al_equal(nm, "f64-vec"):
+            return "std::vector<double>"
+        elif al_equal(nm, "i64-vec"):
+            return "std::vector<int64_t>"
+        elif al_equal(nm, "f32-vec"):
+            return "std::vector<float>"
+        elif al_equal(nm, "i32-vec"):
+            return "std::vector<int32_t>"
+        elif al_equal(nm, "u8-vec"):
+            return "std::vector<uint8_t>"
+        elif al_equal(nm, "pid"):
+            return "AlPid"
+        elif (al_equal(nm, "any") or al_equal(nm, "val") or al_equal(nm, "t")):
+            return "AlVal"
+        elif (al_equal(nm, "list") or al_equal(nm, "vec") or al_equal(nm, "vector") or al_equal(nm, "pvec")):
+            return "std::vector<AlVal>"
+        elif al_equal(nm, "map"):
+            return "AlMap"
+        elif al_equal(nm, "pair"):
+            return "AlPair"
+        elif al_equal(nm, "tuple"):
+            return "std::vector<AlVal>"
+        elif al_equal(nm, "future"):
+            return "AlVal"
+        else:
+            return xar_cpp_lookup_pascal(raw_sym, env, stbl, kw)
+    elif (pairp(ty) and symbolp(head(ty))):
+        _isb, hn = xar_strip_bang(string_downcase(str(head(ty))))
+        args = tail(ty)
+        if al_equal(hn, "?"):
+            inner = (xar_cpp_render_type_tp(head(args), kw, env, stbl, tpset) if pairp(args) else "AlVal")
+            return ("std::optional<" + inner + ">")
+        elif al_equal(hn, "tuple"):
+            ts = xar_cpp_render_type_list(args, kw, env, stbl, tpset, None)
+            if (ts is None):
+                return "std::vector<AlVal>"
+            else:
+                return ("std::tuple<" + string_join(ts, ", ") + ">")
+        elif al_equal(hn, "future"):
+            return "AlVal"
+        elif (al_equal(hn, "list") or al_equal(hn, "vec") or al_equal(hn, "pvec")):
+            elem = (xar_cpp_render_type_tp(head(args), kw, env, stbl, tpset) if pairp(args) else "AlVal")
+            return ("std::vector<" + elem + ">")
+        elif al_equal(hn, "map"):
+            kt = (xar_cpp_render_type_tp(head(args), kw, env, stbl, tpset) if pairp(args) else "AlVal")
+            vt = (
+                xar_cpp_render_type_tp(head(tail(args)), kw, env, stbl, tpset)
+                if (pairp(args) and pairp(tail(args)))
+                else "AlVal"
+            )
+            return ("std::unordered_map<" + kt + ", " + vt + ">")
+        elif al_equal(hn, "pair"):
+            at = (xar_cpp_render_type_tp(head(args), kw, env, stbl, tpset) if pairp(args) else "AlVal")
+            bt = (
+                xar_cpp_render_type_tp(head(tail(args)), kw, env, stbl, tpset)
+                if (pairp(args) and pairp(tail(args)))
+                else "AlVal"
+            )
+            return ("std::pair<" + at + ", " + bt + ">")
+        elif al_equal(hn, "values"):
+            ts = xar_cpp_render_type_list(args, kw, env, stbl, tpset, None)
+            if (ts is None):
+                return "AlVal"
+            elif (tail(ts) is None):
+                return head(ts)
+            else:
+                return ("std::tuple<" + string_join(ts, ", ") + ">")
+        elif al_truthy(xar_str_eq2(hn, "fn", "function")):
+            ps = (
+                xar_cpp_render_type_list(head(args), kw, env, stbl, tpset, None)
+                if (pairp(args) and al_truthy(xar_proper_list_p(head(args))))
+                else None
+            )
+            rt = (
+                xar_cpp_render_ret_type_tp(head(tail(args)), kw, env, stbl, tpset)
+                if (pairp(args) and pairp(tail(args)))
+                else "AlVal"
+            )
+            return ("std::function<" + rt + "(" + string_join(ps, ", ") + ")>")
+        elif al_equal(hn, "struct"):
+            if (pairp(args) and (tail(args) is None)):
+                return xar_cpp_render_type_tp(head(args), kw, env, stbl, tpset)
+            else:
+                return "AlVal"
+        else:
+            cname = xar_cpp_lookup_pascal(str(head(ty)), env, stbl, kw)
+            ts = xar_cpp_render_type_list(args, kw, env, stbl, eff_tp, None)
+            if (ts is None):
+                return cname
+            else:
+                return (cname + "<" + string_join(ts, ", ") + ">")
+    else:
+        return "AlVal"
+
+# Translate an Alien type expression into C++20 syntax without active generic type parameters.
+def xar_cpp_render_type(ty, kw, env, stbl):
+    return xar_cpp_render_type_tp(ty, kw, env, stbl, None)
+
+# Format a C++20 function return type, mapping `(values ...)` annotations to `std::tuple<...>`.
+def xar_cpp_render_ret_type_tp(ty, kw, env, stbl, tpset):
+    return xar_cpp_render_type_tp(ty, kw, env, stbl, tpset)
+
+# Format a C++20 function return type without active generic type parameters.
+def xar_cpp_render_ret_type(ty, kw, env, stbl):
+    return xar_cpp_render_ret_type_tp(ty, kw, env, stbl, None)
+
+# Check whether a return type annotation is a multi-value `(values ...)` of arity >= 2.
+def xar_cpp_multi_ret_ty_p(ty):
+    return (
+        pairp(ty) and
+        (
+            symbolp(head(ty)) and
+            (
+                al_equal(string_downcase(str(head(ty))), "values") and
+                al_bool((xar_proper_list_len(tail(ty)) >= 2))
+            )
+        )
+    )
+
+# Format C++20 template header `template <typename A, typename B>\n` when type params are non-empty.
+def xar_cpp_fmt_tparams_decl(tvars, acc):
+    if (tvars is None):
+        if (acc is None):
+            return ""
+        else:
+            return ("template <" + string_join(reverse(acc), ", ") + ">\n")
+    else:
+        return xar_cpp_fmt_tparams_decl(tail(tvars), cons(("typename " + head(tvars)), acc))
+
+# Format C++20 template argument list `<A, B>` when type params are non-empty.
+def xar_cpp_fmt_tparams_use(tvars):
+    if (tvars is None):
+        return ""
+    else:
+        return ("<" + string_join(tvars, ", ") + ">")
+
+# Render an integer literal for C++20, wrapping values outside signed 64-bit range in `al_big_int("...")`.
+def xar_cpp_int_lit(q):
+    if ((q > 9223372036854775807) or (q < -9223372036854775808)):
+        return ("al_big_int(\"" + str(q) + "\")")
+    elif al_num_eq(q, -9223372036854775808):
+        return "(-9223372036854775807LL - 1)"
+    else:
+        return str(q)
+
+# Render an f64 literal for C++20, mapping NaN and +/-Inf to `al_nan()` and `al_inf(...)`.
+def xar_cpp_f64_lit(x):
+    t0 = str(x)
+    if (not al_num_eq(x, x)):
+        return "al_nan()"
+    elif al_equal(t0, "inf"):
+        return "al_inf(1.0)"
+    elif al_equal(t0, "-inf"):
+        return "al_inf(-1.0)"
+    else:
+        return t0
+
+# Fold reversed element expressions into nested `al_cons(...)` calls to preserve dotted list tails in C++20.
+def xar_cpp_fold_cons(ritems, tail_str):
+    if (ritems is None):
+        return tail_str
+    else:
+        return xar_cpp_fold_cons(tail(ritems), ("al_cons(" + head(ritems) + ", " + tail_str + ")"))
+
+# Render a quoted list as a readable C++20 `sexp(...)` AST builder expression, or `al_cons` for dotted tails.
+def xar_cpp_render_quote_list(xs, acc):
+    if (xs is None):
+        return xar_fmt_delim("sexp(", ")", reverse(acc), "  ", None, 88)
+    elif (pairp(xs) and (not (symbolp(head(xs)) and al_eq(head(xs), sym("__xa_vec_lit"))))):
+        return xar_cpp_render_quote_list(tail(xs), cons(xar_cpp_render_quote(head(xs)), acc))
+    else:
+        return xar_cpp_fold_cons(acc, xar_cpp_render_quote(xs))
+
+# Render quoted Alien data into clean C++20 literals (`nullptr`, `true`, `al_sym`, `sexp(...)`, or `al_cons`).
+def xar_cpp_render_quote(q):
+    if (q is None):
+        return "nullptr"
+    elif al_eq(q, True):
+        return "true"
+    elif numberp(q):
+        return xar_cpp_int_lit(q)
+    elif f64p(q):
+        return xar_cpp_f64_lit(q)
+    elif stringp(q):
+        return xar_cpp_escape_str(q)
+    elif symbolp(q):
+        return ("al_sym(" + xar_cpp_escape_str(str(q)) + ")")
+    elif vecp(q):
+        return xar_cpp_render_quote_list(xar_vec_to_list(q), None)
+    elif pairp(q):
+        if (symbolp(head(q)) and al_eq(head(q), sym("__xa_vec_lit"))):
+            return xar_cpp_render_quote_list(tail(q), None)
+        else:
+            return xar_cpp_render_quote_list(q, None)
+    else:
+        return xar_cpp_escape_str(format_sexp(q))
+
+# Render a quasiquoted list via `sexp(...)` or `al_cons` chains while threading quasiquote nesting depth.
+def xar_cpp_render_qq_list(xs, env, stbl, depth, acc):
+    if (xs is None):
+        return xar_fmt_delim("sexp(", ")", reverse(acc), "  ", None, 88)
+    elif pairp(xs):
+        return xar_cpp_render_qq_list(tail(xs), env, stbl, depth, cons(xar_cpp_render_qq(head(xs), env, stbl, depth), acc))
+    else:
+        return xar_cpp_fold_cons(acc, xar_cpp_render_qq(xs, env, stbl, depth))
+
+# Render a quasiquoted template into C++20 expressions while tracking nesting depth.
+def xar_cpp_render_qq(q, env, stbl, depth):
+    if (q is None):
+        return "nullptr"
+    elif al_eq(q, True):
+        return "true"
+    elif numberp(q):
+        return xar_cpp_int_lit(q)
+    elif f64p(q):
+        return xar_cpp_f64_lit(q)
+    elif stringp(q):
+        return xar_cpp_escape_str(q)
+    elif symbolp(q):
+        return ("al_sym(" + xar_cpp_escape_str(str(q)) + ")")
+    elif vecp(q):
+        return xar_cpp_render_qq_list(xar_vec_to_list(q), env, stbl, depth, None)
+    elif pairp(q):
+        if (symbolp(head(q)) and al_eq(head(q), sym("unquote")) and pairp(tail(q))):
+            if al_num_eq(depth, 1):
+                return ("al_unquote(" + xar_cpp_render_expr(head(tail(q)), env, stbl) + ")")
+            else:
+                return ("sexp(al_sym(\"unquote\"), " + xar_cpp_render_qq(head(tail(q)), env, stbl, al_wrap((depth - 1))) + ")")
+        elif (symbolp(head(q)) and al_eq(head(q), sym("unquote-splicing")) and pairp(tail(q))):
+            if al_num_eq(depth, 1):
+                return ("al_unquote_splice(" + xar_cpp_render_expr(head(tail(q)), env, stbl) + ")")
+            else:
+                return ("sexp(al_sym(\"unquote-splicing\"), " + xar_cpp_render_qq(head(tail(q)), env, stbl, al_wrap((depth - 1))) + ")")
+        elif (symbolp(head(q)) and al_eq(head(q), sym("quasiquote")) and pairp(tail(q))):
+            return ("sexp(al_sym(\"quasiquote\"), " + xar_cpp_render_qq(head(tail(q)), env, stbl, al_wrap((depth + 1))) + ")")
+        elif (symbolp(head(q)) and al_eq(head(q), sym("__xa_vec_lit"))):
+            return xar_cpp_render_qq_list(tail(q), env, stbl, depth, None)
+        else:
+            return xar_cpp_render_qq_list(q, env, stbl, depth, None)
+    else:
+        return xar_cpp_escape_str(format_sexp(q))
+
+# Parenthesize a C++20 subexpression when needed so unary operators, member access, or calls bind safely.
+def xar_cpp_wrap_recv(s):
+    n = al_len(s)
+    if al_num_eq(n, 0):
+        return "nullptr"
+    else:
+        c0 = al_at(s, 0)
+        c1 = al_at(s, -1)
+        if (al_num_eq(c0, 45) or
+            al_num_eq(c0, 33) or
+            al_num_eq(c0, 126) or
+            (al_truthy(xar_str_contains_p(s, " ")) and
+                (not (al_num_eq(c0, 40) and al_num_eq(c1, 41))) and
+                (not (al_num_eq(c0, 91) and al_num_eq(c1, 93))))):
+            return ("(" + s + ")")
+        else:
+            return s
+
+# Render each operand of a boolean `and`/`or` condition into C++20 boolean expressions.
+def xar_cpp_render_cond_list(xs, env, stbl, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xar_cpp_render_cond_list(tail(xs), env, stbl, cons(xar_cpp_render_cond(head(xs), env, stbl), acc))
+
+# Render an expression in C++20 boolean context using native `!`/`&&`/`||` and `al_truthy(...)` when non-boolean.
+def xar_cpp_render_cond(expr, env, stbl):
+    hn = (str(head(expr)) if (pairp(expr) and symbolp(head(expr))) else "")
+    local = al_bool((not (xar_env_rmap(env).get(hn) is None)))
+    args = (tail(expr) if pairp(expr) else None)
+    n = xar_proper_list_len(args)
+    if ((not al_truthy(local)) and al_equal(hn, "not") and al_num_eq(n, 1)):
+        return ("(!" + xar_cpp_wrap_recv(xar_cpp_render_cond(head(args), env, stbl)) + ")")
+    elif ((not al_truthy(local)) and al_truthy(xar_str_eq2(hn, "and", "or")) and (n >= 2)):
+        return xar_fmt_bin_chain(xar_cpp_render_cond_list(args, env, stbl, None), ("&&" if al_equal(hn, "and") else "||"), "  ", 92)
+    else:
+        s = xar_cpp_render_expr(expr, env, stbl)
+        if (al_truthy(xar_static_bool_p(expr, env)) or
+            (symbolp(expr) and (not (stbl is None)) and al_equal(stbl.get(("__cpp_ltype_" + s)), "bool"))):
+            return s
+        else:
+            return ("al_truthy(" + s + ")")
+
+# Render value-producing `and`/`or` in C++20, using native `&&`/`||` when statically boolean and lazy `al_and`/`al_or` otherwise.
+def xar_cpp_render_andor(hn, args, env, stbl):
+    n = xar_proper_list_len(args)
+    if al_num_eq(n, 0):
+        if al_equal(hn, "and"):
+            return "true"
+        else:
+            return "nullptr"
+    elif al_num_eq(n, 1):
+        return xar_cpp_render_expr(head(args), env, stbl)
+    elif al_truthy(xar_all_static_bool_p(args, env)):
+        vals = xar_cpp_render_expr_list(args, env, stbl, None)
+        return xar_fmt_bin_chain(vals, ("&&" if al_equal(hn, "and") else "||"), "  ", 92)
+    else:
+        first_s = xar_cpp_render_expr(head(args), env, stbl)
+        rest_s = xar_cpp_render_andor(hn, tail(args), env, stbl)
+        fn = ("al_and" if al_equal(hn, "and") else "al_or")
+        inline = (fn + "(" + first_s + ", [&]() -> AlVal { return " + rest_s + "; })")
+        if ((al_len(inline) <= 92) and (string_find(inline, "\n", 0) < 0)):
+            return inline
+        else:
+            return (fn + "(\n  " + xar_indent_cont(first_s, "  ") + ",\n  [&]() -> AlVal {\n    return " + xar_indent_cont(rest_s, "    ") + ";\n  }\n)")
+
+# Map Alien arithmetic, bitwise, and comparison primitives to their corresponding C++20 infix operator tokens.
+def xar_cpp_infix_op(hn):
+    if (al_equal(hn, "+") or al_equal(hn, "fx+") or al_equal(hn, "f64+")):
+        return "+"
+    elif (al_equal(hn, "-") or al_equal(hn, "fx-") or al_equal(hn, "f64-")):
+        return "-"
+    elif (al_equal(hn, "*") or al_equal(hn, "fx*") or al_equal(hn, "f64*")):
+        return "*"
+    elif (al_equal(hn, "/") or al_equal(hn, "fx/") or al_equal(hn, "f64/")):
+        return "/"
+    elif (al_equal(hn, "mod") or al_equal(hn, "fxmod") or al_equal(hn, "rem") or al_equal(hn, "%")):
+        return "%"
+    elif (al_equal(hn, "fxand") or al_equal(hn, "bit-and")):
+        return "&"
+    elif (al_equal(hn, "fxor") or al_equal(hn, "bit-or")):
+        return "|"
+    elif (al_equal(hn, "fxxor") or al_equal(hn, "bit-xor")):
+        return "^"
+    elif (al_equal(hn, "fxshl") or al_equal(hn, "shl") or al_equal(hn, "bit-shl")):
+        return "<<"
+    elif (al_equal(hn, "fxshr") or al_equal(hn, "shr") or al_equal(hn, "bit-shr")):
+        return ">>"
+    elif (al_equal(hn, "<") or al_equal(hn, "fx<") or al_equal(hn, "f64<")):
+        return "<"
+    elif (al_equal(hn, "<=") or al_equal(hn, "fx<=") or al_equal(hn, "f64<=")):
+        return "<="
+    elif (al_equal(hn, ">") or al_equal(hn, "fx>") or al_equal(hn, "f64>")):
+        return ">"
+    elif (al_equal(hn, ">=") or al_equal(hn, "fx>=") or al_equal(hn, "f64>=")):
+        return ">="
+    elif (al_equal(hn, "=") or al_equal(hn, "fx=") or al_equal(hn, "f64=")):
+        return "=="
+    elif (al_equal(hn, "!=") or al_equal(hn, "fx!=") or al_equal(hn, "f64!=") or al_equal(hn, "/=")):
+        return "!="
+    else:
+        return None
+
+# Check whether a C++20 infix operator is a comparison requiring chained `&&` expansion for 3+ operands.
+def xar_cpp_cmp_op_p(op):
+    return (
+        al_equal(op, "<") or
+        (
+            al_equal(op, "<=") or
+            (al_equal(op, ">") or (al_equal(op, ">=") or (al_equal(op, "==") or al_equal(op, "!="))))
+        )
+    )
+
+# Expand variadic Alien comparisons into pairwise C++20 `&&` conjunctions.
+def xar_cpp_render_cmp_chain(op, vals, acc):
+    if ((vals is None) or (tail(vals) is None)):
+        return ("(" + string_join(reverse(acc), " && ") + ")")
+    else:
+        return xar_cpp_render_cmp_chain(op, tail(vals), cons(("(" + head(vals) + " " + op + " " + head(tail(vals)) + ")"), acc))
+
+# Render an Alien infix call in C++20, handling 0-ary identities, unary negation, and variadic comparison chains.
+def xar_cpp_render_infix(hn, args, env, stbl):
+    op = xar_cpp_infix_op(hn)
+    n = xar_proper_list_len(args)
+    if al_num_eq(n, 0):
+        if (al_equal(hn, "+") or al_equal(hn, "fx+")):
+            return "0"
+        elif al_equal(hn, "f64+"):
+            return "0.0"
+        elif (al_equal(hn, "*") or al_equal(hn, "fx*")):
+            return "1"
+        elif al_equal(hn, "f64*"):
+            return "1.0"
+        else:
+            return (xar_cpp_sanitize_ident(hn, xar_env_kw(env)) + "()")
+    elif al_num_eq(n, 1):
+        a0 = xar_cpp_render_expr(head(args), env, stbl)
+        if (al_equal(hn, "-") or al_equal(hn, "fx-") or al_equal(hn, "f64-")):
+            return ("(-" + xar_cpp_wrap_recv(a0) + ")")
+        elif (al_equal(hn, "+") or
+            al_equal(hn, "fx+") or
+            al_equal(hn, "f64+") or
+            al_equal(hn, "*") or
+            al_equal(hn, "fx*") or
+            al_equal(hn, "f64*")):
+            return a0
+        else:
+            return (xar_cpp_sanitize_ident(hn, xar_env_kw(env)) + "(" + a0 + ")")
+    elif (al_truthy(xar_cpp_cmp_op_p(op)) and (n >= 3)):
+        return xar_cpp_render_cmp_chain(op, xar_cpp_render_expr_list(args, env, stbl, None), None)
+    else:
+        vals = xar_cpp_render_expr_list(args, env, stbl, None)
+        return ("(" + string_join(vals, (" " + op + " ")) + ")")
+
+# Render a list of argument expressions into C++20 expression strings, tolerating improper tails.
+def xar_cpp_render_expr_list(xs, env, stbl, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif pairp(xs):
+        return xar_cpp_render_expr_list(tail(xs), env, stbl, cons(xar_cpp_render_expr(head(xs), env, stbl), acc))
+    else:
+        return reverse(cons(xar_cpp_render_expr(xs, env, stbl), acc))
+
+# Pair alternating key/value C++20 expressions into `{k, v}` entries for a map initializer list.
+def xar_cpp_render_map_pairs(vals: XarStrList, acc: XarStrList) -> XarStrList:
+    if (vals is None):
+        return reverse(acc)
+    else:
+        k = head(vals)
+        v = al_list_head_or(tail(vals), "nullptr")
+        rem = (tail(tail(vals)) if pairp(tail(vals)) else None)
+        return xar_cpp_render_map_pairs(rem, cons(("{" + k + ", " + v + "}"), acc))
+
+# Render `(map k1 v1 ...)` as a C++20 `AlMap{{k1, v1}, ...}` initializer expression.
+def xar_cpp_render_map_expr(args, env, stbl):
+    if (args is None):
+        return "AlMap{}"
+    else:
+        vals = xar_cpp_render_expr_list(args, env, stbl, None)
+        pairs = xar_cpp_render_map_pairs(vals, None)
+        return xar_fmt_delim("AlMap{", "}", pairs, "  ", True, 88)
+
+# Resolve a C++20 ADT variant struct name, applying any `<Name>Variant` rename for colliding multi-variant ADTs.
+def xar_cpp_adt_vname(hn, env, stbl, kw):
+    ak, _bk, _m, _tm = xar_resolve_adt_var(hn, env, stbl)
+    ren = (stbl.get(("__cpp_vrename_" + ak)) if ((not (ak is None)) and (not (stbl is None))) else None)
+    if stringp(ren):
+        return ren
+    else:
+        return xar_cpp_lookup_pascal(hn, env, stbl, kw)
+
+# Extract the `<T1, T2>` template argument suffix from an instantiated C++20 type string matching `adt-name<...>`.
+def xar_cpp_extract_targs(ty_str, adt_name):
+    if (stringp(ty_str) and
+        stringp(adt_name) and
+        (al_len(ty_str) > al_len(adt_name)) and
+        al_truthy(string_eq_at(ty_str, 0, (adt_name + "<")))):
+        return al_sub(ty_str, al_len(adt_name), al_len(ty_str))
+    else:
+        return ""
+
+# Return the unqualified trailing identifier after the last `::` in a C++20 qualified name.
+def xar_cpp_short_type_name(s):
+    if (not stringp(s)):
+        return ""
+    else:
+        pos = xar_cpp_last_colons(s, 0, al_len(s), -1)
+        if (pos < 0):
+            return s
+        else:
+            return al_sub(s, al_wrap((pos + 2)), al_len(s))
+
+# Find the last `::` offset in string `s`, or -1 if absent.
+def xar_cpp_last_colons(s, i, n, last):
+    if (al_wrap((i + 1)) >= n):
+        return last
+    elif (al_num_eq(al_at(s, i), 58) and al_num_eq(al_at(s, al_wrap((i + 1))), 58)):
+        return xar_cpp_last_colons(s, al_wrap((i + 2)), n, i)
+    else:
+        return xar_cpp_last_colons(s, al_wrap((i + 1)), n, last)
+
+# Test whether C++20 type string `lt` matches `tname` (qualified or unqualified, optionally instantiated with `<...>`).
+def xar_cpp_type_matches_p(lt, tname):
+    if (not (stringp(lt) and stringp(tname))):
+        return None
+    else:
+        short = xar_cpp_short_type_name(tname)
+        return (
+            True
+            if al_equal(lt, tname)
+            else al_or(
+                (string_eq_at(lt, 0, (tname + "<")) if (al_len(lt) > al_len(tname)) else None),
+                lambda: (
+                    True
+                    if al_equal(lt, short)
+                    else (string_eq_at(lt, 0, (short + "<")) if (al_len(lt) > al_len(short)) else None)
+                )
+            )
+        )
+
+# Extract `<T1, ...>` from `lt` against either qualified `tname` or its unqualified short name.
+def xar_cpp_extract_targs_any(lt, tname):
+    t1 = xar_cpp_extract_targs(lt, tname)
+    if (al_len(t1) > 0):
+        return t1
+    else:
+        return xar_cpp_extract_targs(lt, xar_cpp_short_type_name(tname))
+
+# Build a default `<AlVal, ...>` template argument list of arity `n` for uninstantiated zero-field generic variants.
+def xar_cpp_default_targs_loop(n, acc):
+    if (n <= 0):
+        return ("<" + string_join(acc, ", ") + ">")
+    else:
+        return xar_cpp_default_targs_loop(al_wrap((n - 1)), cons("AlVal", acc))
+
+# Render an ADT variant constructor call as a C++20 aggregate brace initialization `Variant<T>{args...}`.
+def xar_cpp_render_adt_lit_ty(hn, args, env, stbl, exp_ty):
+    ak, _bk, _m, _tm = xar_resolve_adt_var(hn, env, stbl)
+    kw = xar_env_kw(env)
+    vname0 = xar_cpp_adt_vname(hn, env, stbl, kw)
+    adt_tname = (stbl.get(("__cpp_vgeneric_" + ak)) if ((not (ak is None)) and (not (stbl is None))) else None)
+    tarity = (stbl.get(("__cpp_vtarity_" + ak)) if ((not (ak is None)) and (not (stbl is None))) else None)
+    targs0 = (
+        xar_cpp_extract_targs_any(exp_ty, adt_tname)
+        if (not (adt_tname is None))
+        else xar_cpp_extract_targs_any(exp_ty, vname0)
+    )
+    vals = xar_cpp_render_expr_list(args, env, stbl, None)
+    targs = (
+        xar_cpp_default_targs_loop(tarity, None)
+        if (al_num_eq(al_len(targs0), 0) and (vals is None) and numberp(tarity) and (tarity > 0))
+        else targs0
+    )
+    vname = (vname0 + targs)
+    if (vals is None):
+        return (vname + "{}")
+    else:
+        return (vname + "{" + string_join(vals, ", ") + "}")
+
+# Render an ADT variant constructor call as a C++20 aggregate literal without an expected type.
+def xar_cpp_render_adt_lit(hn, args, env, stbl):
+    return xar_cpp_render_adt_lit_ty(hn, args, env, stbl, None)
+
+# Render function call arguments in C++20 while propagating expected parameter types into generic ADT constructors.
+def xar_cpp_render_call_args(xs, ptys, env, stbl, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif pairp(xs):
+        a = head(xs)
+        et = (head(ptys) if pairp(ptys) else None)
+        rem_pt = (tail(ptys) if pairp(ptys) else None)
+        s = (xar_cpp_render_adt_lit_ty(str(head(a)), tail(a), env, stbl, xar_cpp_render_type(et, xar_env_kw(env), env, stbl)) if ((not (et is None)) and
+            pairp(a) and
+            symbolp(head(a)) and
+            al_truthy(xar_adt_ctor_head_p(str(head(a)), env, stbl))) else (xar_cpp_render_adt_lit_ty(str(a), None, env, stbl, xar_cpp_render_type(et, xar_env_kw(env), env, stbl)) if ((not (et is None)) and
+            symbolp(a) and
+            (xar_env_rmap(env).get(str(a)) is None) and
+            al_truthy(xar_adt_zero_field_in_p(a, env, stbl))) else xar_cpp_render_expr(a, env, stbl)))
+        return xar_cpp_render_call_args(tail(xs), rem_pt, env, stbl, cons(s, acc))
+    else:
+        return reverse(cons(xar_cpp_render_expr(xs, env, stbl), acc))
+
+# Try to resolve a 1-arg `(struct-field x)` call into idiomatic C++20 member access `x.field`.
+def xar_cpp_try_struct_acc(hn, arg, env, stbl):
+    if ((stbl is None) or (not (xar_env_rmap(env).get(hn) is None))):
+        return None
+    else:
+        tmod, mem = xar_resolve_mod_sym(hn, None, env, stbl)
+        low = (
+            (tmod + "/" + string_downcase(mem))
+            if (not (tmod is None))
+            else (
+                lambda cm, l0:
+                    ((cm + "/" + l0) if ((not (cm is None)) and (("__cpp_acc_" + cm + "/" + l0) in stbl)) else l0)
+            )(xar_env_curmod(env), string_downcase(hn))
+        )
+        fld = stbl.get(("__cpp_acc_" + low))
+        if stringp(fld):
+            return (xar_cpp_wrap_recv(xar_cpp_render_expr(arg, env, stbl)) + "." + fld)
+        else:
+            return None
+
+# Try to resolve a 1-arg `(struct-p x)` or `(variant-p x)` predicate call into `al_is<Type>(x)`.
+def xar_cpp_try_type_pred(hn, arg, env, stbl):
+    if ((stbl is None) or (not (xar_env_rmap(env).get(hn) is None))):
+        return None
+    else:
+        tmod, mem = xar_resolve_mod_sym(hn, None, env, stbl)
+        low = (
+            (tmod + "/" + string_downcase(mem))
+            if (not (tmod is None))
+            else (
+                lambda cm, l0:
+                    ((cm + "/" + l0) if ((not (cm is None)) and (("__cpp_pred_" + cm + "/" + l0) in stbl)) else l0)
+            )(xar_env_curmod(env), string_downcase(hn))
+        )
+        tname = stbl.get(("__cpp_pred_" + low))
+        if stringp(tname):
+            return ("al_is<" + tname + ">(" + xar_cpp_render_expr(arg, env, stbl) + ")")
+        else:
+            return None
+
+# Identify special form heads that local variables must not shadow as ordinary C++20 function calls.
+def xar_cpp_special_head_p(hn):
+    return al_or(
+        xar_special_head_p(hn),
+        lambda: (
+            al_equal(hn, "quasiquote") or
+            (
+                al_equal(hn, "unquote") or
+                (
+                    al_equal(hn, "unquote-splicing") or
+                    (al_equal(hn, "catch-return") or (al_equal(hn, "return-val") or al_equal(hn, "values")))
+                )
+            )
+        )
+    )
+
+# Detect statement-like compound forms so expression contexts wrap them in an immediately invoked C++20 lambda.
+def xar_cpp_compound_form_p(e):
+    return (
+        (
+            (
+                lambda hn:
+                    (
+                        al_equal(hn, "let") or
+                        (
+                            al_equal(hn, "par-let") or
+                            (
+                                al_equal(hn, "let*") or
+                                (
+                                    al_equal(hn, "mv-let") or
+                                    (
+                                        al_equal(hn, "bind") or
+                                        (
+                                            al_equal(hn, "progn") or
+                                            (
+                                                al_equal(hn, "with-arena") or
+                                                (
+                                                    al_equal(hn, "if") or
+                                                    (
+                                                        al_equal(hn, "cond") or
+                                                        (
+                                                            al_equal(hn, "case") or
+                                                            (
+                                                                al_equal(hn, "match") or
+                                                                (
+                                                                    al_equal(hn, "recv-match") or
+                                                                    (
+                                                                        al_equal(hn, "error") or
+                                                                        (
+                                                                            al_equal(hn, "catch-return") or
+                                                                            (
+                                                                                al_equal(hn, "return-val") or
+                                                                                (al_equal(hn, "setq") or (al_equal(hn, "while") or al_equal(hn, "->>")))
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+            )(str(head(e)))
+            if symbolp(head(e))
+            else None
+        )
+        if pairp(e)
+        else None
+    )
+
+# Wrap a statement-oriented Alien form in an immediately invoked C++20 `[&]() -> AlVal { ... }()` lambda.
+def xar_cpp_render_iife(expr, env, stbl):
+    stbl_any = (None if (stbl is None) else map_put(stbl, "__cpp_cur_ret_ty", None))
+    bstr = xar_cpp_render_stmts([expr], "ret", 1, env, stbl_any, None, None)
+    return ("[&]() -> AlVal {\n" + bstr + "}()")
+
+# Render a `(lambda ((x T) y) [-> RetType] body...)` form as an idiomatic C++20 `[&](...) -> Ret { ... }` lambda.
+def xar_cpp_render_lambda_expr(params, rest, env, stbl):
+    has_ret, raw_ret, body = xar_split_defun_body(rest)
+    pnames, ptypes, has_rest, _preqs, _uniqs, env2 = xar_cpp_bind_params(params, None, env, stbl)
+    ret_ty_expr, _hrp, _rpred = (
+    xar_split_ret_refinement_tp(raw_ret, stbl, xar_eff_tpset(None, stbl), xar_env_to_mod_ctx(env))
+    if al_truthy(has_ret)
+    else (None, None, None)
+)
+    kw = xar_env_kw(env)
+    pstr = xar_cpp_fmt_params(pnames, ptypes, has_rest, None)
+    multi_ret = (xar_cpp_multi_ret_ty_p(ret_ty_expr) if al_truthy(has_ret) else None)
+    ret_ann = (
+        xar_cpp_render_ret_type_tp(ret_ty_expr, kw, env2, stbl, None)
+        if al_truthy(has_ret)
+        else "AlVal"
+    )
+    ret_mode = ("ret" if (al_equal(ret_ann, "AlVal") or al_num_eq(al_len(ret_ann), 0)) else "ret-typed")
+    stbl_body = (None if (stbl is None) else (map_put(stbl, "__cpp_cur_ret_ty", ret_ann) if (al_equal(ret_mode, "ret-typed") and (not al_truthy(multi_ret))) else map_put(stbl, "__cpp_cur_ret_ty", None)))
+    b1 = ([None] if (body is None) else body)
+    bstr = xar_cpp_render_stmts(b1, ret_mode, 1, env2, stbl_body, multi_ret, None)
+    return ("[&](" + pstr + ") -> " + ret_ann + " {\n" + bstr + "}")
+
+# Check whether two simple inline `if` branches have matching scalar/literal kinds safe for bare C++ `?:`.
+def xar_cpp_ternary_same_kind_p(a, b):
+    return (
+        (numberp(a) and numberp(b)) or
+        (
+            (f64p(a) and f64p(b)) or
+            (
+                (stringp(a) and stringp(b)) or
+                (
+                    (
+                        (numberp(a) or symbolp(a)) and
+                        (
+                            al_bool((not (a is None))) and
+                            (
+                                al_bool((not al_eq(a, True))) and
+                                ((numberp(b) or symbolp(b)) and (al_bool((not (b is None))) and al_bool((not al_eq(b, True)))))
+                            )
+                        )
+                    ) or
+                    (
+                        pairp(a) and
+                        (
+                            al_eq(head(a), sym("quote")) and
+                            (
+                                symbolp(head(tail(a))) and
+                                (pairp(b) and (al_eq(head(b), sym("quote")) and symbolp(head(tail(b)))))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Render a C++20 expression in typed value/return position, adapting `nil`, `(list ...)`, and generic ADT constructors.
+def xar_cpp_render_typed_expr(expr, rty, env, stbl):
+    if ((expr is None) and stringp(rty) and al_truthy(string_eq_at(rty, 0, "std::optional<"))):
+        return "std::nullopt"
+    elif ((expr is None) and stringp(rty) and al_equal(rty, "bool")):
+        return "false"
+    elif ((expr is None) and stringp(rty) and al_truthy(string_eq_at(rty, 0, "std::vector<"))):
+        return "{}"
+    elif (stringp(rty) and
+        al_truthy(string_eq_at(rty, 0, "std::vector<")) and
+        pairp(expr) and
+        symbolp(head(expr)) and
+        al_truthy(xar_str_eq2(str(head(expr)), "list", "vec"))):
+        vals = xar_cpp_render_expr_list(tail(expr), env, stbl, None)
+        if (vals is None):
+            return (rty + "{}")
+        else:
+            return xar_fmt_delim((rty + "{"), "}", vals, "  ", True, 88)
+    elif (stringp(rty) and
+        (al_len(rty) > 0) and
+        pairp(expr) and
+        symbolp(head(expr)) and
+        al_truthy(xar_adt_ctor_head_p(str(head(expr)), env, stbl))):
+        return xar_cpp_render_adt_lit_ty(str(head(expr)), tail(expr), env, stbl, rty)
+    elif (stringp(rty) and
+        (al_len(rty) > 0) and
+        symbolp(expr) and
+        (xar_env_rmap(env).get(str(expr)) is None) and
+        al_truthy(xar_adt_zero_field_in_p(expr, env, stbl))):
+        return xar_cpp_render_adt_lit_ty(str(expr), None, env, stbl, rty)
+    else:
+        return xar_cpp_render_expr(expr, env, stbl)
+
+# Render a C++20 expression in tail return position, propagating the enclosing function's concrete return type.
+def xar_cpp_render_ret_expr(expr, env, stbl):
+    rty = (None if (stbl is None) else stbl.get("__cpp_cur_ret_ty"))
+    return xar_cpp_render_typed_expr(expr, rty, env, stbl)
+
+# Render a user function call in C++20, passing prescanned parameter types for generic ADT constructor arguments.
+def xar_cpp_render_user_call(hn, args, env, stbl):
+    fn = xar_cpp_env_lookup(hn, env, stbl)
+    cm = xar_env_curmod(env)
+    low = string_downcase(hn)
+    ptys = (
+        None
+        if (stbl is None)
+        else (
+            lambda tmod, mem:
+                (
+                    stbl.get(("__cpp_fn_ptys_" + tmod + "/" + string_downcase(mem)))
+                    if (not (tmod is None))
+                    else (
+                        lambda h1:
+                            (h1 if (not (h1 is None)) else stbl.get(("__cpp_fn_ptys_" + low)))
+                    )((None if (cm is None) else stbl.get(("__cpp_fn_ptys_" + cm + "/" + low))))
+                )
+        )(*(xar_resolve_mod_sym(hn, None, env, stbl)))
+    )
+    vals = (
+        xar_cpp_render_expr_list(args, env, stbl, None)
+        if (ptys is None)
+        else xar_cpp_render_call_args(args, ptys, env, stbl, None)
+    )
+    return xar_fmt_delim((fn + "("), ")", vals, "  ", None, 88)
+
+# Dispatch symbol-headed call expressions to C++20 special forms, infix operators, runtime helpers, ADT constructors, or function calls.
+def xar_cpp_render_builtin_expr(expr, env, stbl):
+    hd = head(expr)
+    args = tail(expr)
+    hn = str(hd)
+    n = xar_proper_list_len(args)
+    if ((not al_truthy(xar_cpp_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
+        return xar_cpp_render_user_call(hn, args, env, stbl)
+    elif al_equal(hn, "quote"):
+        if pairp(args):
+            return xar_cpp_render_quote(head(args))
+        else:
+            return "nullptr"
+    elif al_equal(hn, "quasiquote"):
+        if pairp(args):
+            return ("al_quasiquote(" + xar_cpp_render_qq(head(args), env, stbl, 1) + ")")
+        else:
+            return "nullptr"
+    elif (al_equal(hn, "unquote") and al_num_eq(n, 1)):
+        return ("al_unquote(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "unquote-splicing") and al_num_eq(n, 1)):
+        return ("al_unquote_splice(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif al_equal(hn, "->>"):
+        return xar_cpp_render_expr(xar_desugar_thread(args, env), env, stbl)
+    elif al_equal(hn, "__xa_vec_lit"):
+        return xar_fmt_delim("std::vector<AlVal>{", "}", xar_cpp_render_expr_list(args, env, stbl, None), "  ", True, 88)
+    elif al_truthy(xar_str_eq2(hn, "and", "or")):
+        return xar_cpp_render_andor(hn, args, env, stbl)
+    elif (al_equal(hn, "eq") and al_num_eq(n, 2)):
+        return ("al_eq(" + string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", ") + ")")
+    elif (al_equal(hn, "equal") and al_num_eq(n, 2)):
+        return ("al_equal(" + string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", ") + ")")
+    elif (al_truthy(xar_str_eq2(hn, "fxnot", "bit-not")) and al_num_eq(n, 1)):
+        return ("(~" + xar_cpp_wrap_recv(xar_cpp_render_expr(head(args), env, stbl)) + ")")
+    elif al_truthy(xar_cpp_infix_op(hn)):
+        return xar_cpp_render_infix(hn, args, env, stbl)
+    elif (al_equal(hn, "not") and al_num_eq(n, 1)):
+        return xar_cpp_render_cond(expr, env, stbl)
+    elif (al_equal(hn, "null") and al_num_eq(n, 1)):
+        return ("al_is_null(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "if") and (n >= 2)):
+        a_th = head(tail(args))
+        a_el = (head(tail(tail(args))) if (n >= 3) else None)
+        c = xar_cpp_render_cond(head(args), env, stbl)
+        th = xar_cpp_render_expr(a_th, env, stbl)
+        el = (xar_cpp_render_expr(a_el, env, stbl) if (n >= 3) else "nullptr")
+        if (al_truthy(xar_str_contains_p(c, "\n")) or
+            al_truthy(xar_str_contains_p(th, "\n")) or
+            al_truthy(xar_str_contains_p(el, "\n")) or
+            al_truthy(xar_cpp_compound_form_p(a_th)) or
+            al_truthy(xar_cpp_compound_form_p(a_el))):
+            return xar_cpp_render_iife(expr, env, stbl)
+        elif ((n >= 3) and al_truthy(xar_cpp_ternary_same_kind_p(a_th, a_el))):
+            return ("(" + c + " ? " + th + " : " + el + ")")
+        else:
+            return ("(" + c + " ? AlVal(" + th + ") : AlVal(" + el + "))")
+    elif ((al_equal(hn, "at") or al_equal(hn, "char-code-at") or al_equal(hn, "byte")) and
+        al_num_eq(n, 2)):
+        return ("al_at(" + xar_cpp_render_expr(head(args), env, stbl) + ", " + xar_cpp_render_expr(head(tail(args)), env, stbl) + ")")
+    elif (al_equal(hn, "nth") and al_num_eq(n, 2)):
+        return ("al_nth(" + xar_cpp_render_expr(head(args), env, stbl) + ", " + xar_cpp_render_expr(head(tail(args)), env, stbl) + ")")
+    elif ((al_equal(hn, "vec-ref") or
+            al_equal(hn, "i64-vec-ref") or
+            al_equal(hn, "f64-vec-ref") or
+            al_equal(hn, "f32-vec-ref") or
+            al_equal(hn, "i32-vec-ref") or
+            al_equal(hn, "u8-vec-ref")) and
+        al_num_eq(n, 2)):
+        return ("al_vec_ref(" + xar_cpp_render_expr(head(args), env, stbl) + ", " + xar_cpp_render_expr(head(tail(args)), env, stbl) + ")")
+    elif ((al_equal(hn, "i64-vec-from-list") or
+            al_equal(hn, "f64-vec-from-list") or
+            al_equal(hn, "f32-vec-from-list") or
+            al_equal(hn, "i32-vec-from-list") or
+            al_equal(hn, "u8-vec-from-list")) and
+        al_num_eq(n, 1)):
+        return ("al_vec_from_list(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif ((al_equal(hn, "i64-vec-sum") or
+            al_equal(hn, "f64-vec-sum") or
+            al_equal(hn, "f32-vec-sum") or
+            al_equal(hn, "i32-vec-sum") or
+            al_equal(hn, "u8-vec-sum")) and
+        al_num_eq(n, 1)):
+        return ("al_vec_sum(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_truthy(xar_str_eq2(hn, "map-get", "get")) and al_num_eq(n, 2)):
+        return ("al_get(" + xar_cpp_render_expr(head(args), env, stbl) + ", " + xar_cpp_render_expr(head(tail(args)), env, stbl) + ")")
+    elif (al_truthy(xar_str_eq2(hn, "map-get-or", "get-or")) and al_num_eq(n, 3)):
+        return ("al_map_get_or(" + string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", ") + ")")
+    elif (al_truthy(xar_str_eq2(hn, "vec-get-or", "pvec-get-or")) and al_num_eq(n, 3)):
+        return ("al_vec_get_or(" + string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", ") + ")")
+    elif (al_equal(hn, "list-head-or") and al_num_eq(n, 2)):
+        return ("al_list_head_or(" + xar_cpp_render_expr(head(args), env, stbl) + ", " + xar_cpp_render_expr(head(tail(args)), env, stbl) + ")")
+    elif (al_truthy(xar_str_eq2(hn, "map-has", "has")) and al_num_eq(n, 2)):
+        return ("al_has(" + xar_cpp_render_expr(head(args), env, stbl) + ", " + xar_cpp_render_expr(head(tail(args)), env, stbl) + ")")
+    elif (al_truthy(xar_str_eq2(hn, "map-put", "put")) and al_num_eq(n, 3)):
+        return ("al_put(" + string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", ") + ")")
+    elif (al_truthy(xar_str_eq2(hn, "map-del", "del")) and al_num_eq(n, 2)):
+        return ("al_del(" + string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", ") + ")")
+    elif ((al_equal(hn, "slice") or al_equal(hn, "substring") or al_equal(hn, "sub")) and
+        al_num_eq(n, 3)):
+        return ("al_sub(" + string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", ") + ")")
+    elif ((al_equal(hn, "string-length") or
+            al_equal(hn, "vec-len") or
+            al_equal(hn, "map-len") or
+            al_equal(hn, "length") or
+            al_equal(hn, "slice-len") or
+            al_equal(hn, "i64-vec-len") or
+            al_equal(hn, "f64-vec-len") or
+            al_equal(hn, "f32-vec-len") or
+            al_equal(hn, "i32-vec-len") or
+            al_equal(hn, "u8-vec-len") or
+            al_equal(hn, "len")) and
+        al_num_eq(n, 1)):
+        return ("al_len(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif al_truthy(xar_str_eq2(hn, "string-append", "cat")):
+        vals = xar_cpp_render_expr_list(args, env, stbl, None)
+        if (vals is None):
+            return "std::string{}"
+        elif (tail(vals) is None):
+            return head(vals)
+        else:
+            return ("al_cat(" + string_join(vals, ", ") + ")")
+    elif (al_equal(hn, "str") and al_num_eq(n, 1)):
+        return ("al_str(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_truthy(xar_str_eq2(hn, "string-to-symbol", "sym")) and al_num_eq(n, 1)):
+        return ("al_sym(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "int") and al_num_eq(n, 1)):
+        return ("al_int(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "f64") and al_num_eq(n, 1)):
+        return ("al_f64(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "pairp") and al_num_eq(n, 1)):
+        return ("al_is_pair(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "vecp") and al_num_eq(n, 1)):
+        return ("al_is_vec(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "symbolp") and al_num_eq(n, 1)):
+        return ("al_is_sym(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "stringp") and al_num_eq(n, 1)):
+        return ("al_is_str(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "numberp") and al_num_eq(n, 1)):
+        return ("al_is_int(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "f64p") and al_num_eq(n, 1)):
+        return ("al_is_f64(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "reverse") and al_num_eq(n, 1)):
+        return ("al_reverse(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "format-sexp") and al_num_eq(n, 1)):
+        return ("al_format_sexp(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "string-join") and al_num_eq(n, 2)):
+        return ("al_string_join(" + xar_cpp_render_expr(head(args), env, stbl) + ", " + xar_cpp_render_expr(head(tail(args)), env, stbl) + ")")
+    elif (al_equal(hn, "string-downcase") and al_num_eq(n, 1)):
+        return ("al_string_downcase(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "string-find") and al_num_eq(n, 3)):
+        return ("al_string_find(" + string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", ") + ")")
+    elif (al_equal(hn, "string-eq-at") and al_num_eq(n, 3)):
+        return ("al_string_eq_at(" + string_join(xar_cpp_render_expr_list(args, env, stbl, None), ", ") + ")")
+    elif (al_equal(hn, "print") and al_num_eq(n, 1)):
+        return ("al_print(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "cons") and al_num_eq(n, 2)):
+        return ("al_cons(" + xar_cpp_render_expr(head(args), env, stbl) + ", " + xar_cpp_render_expr(head(tail(args)), env, stbl) + ")")
+    elif (al_equal(hn, "car") and al_num_eq(n, 1)):
+        return ("al_head(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "cdr") and al_num_eq(n, 1)):
+        return ("al_tail(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "cadr") and al_num_eq(n, 1)):
+        return ("al_head(al_tail(" + xar_cpp_render_expr(head(args), env, stbl) + "))")
+    elif (al_equal(hn, "cddr") and al_num_eq(n, 1)):
+        return ("al_tail(al_tail(" + xar_cpp_render_expr(head(args), env, stbl) + "))")
+    elif (al_equal(hn, "list") and al_num_eq(n, 0)):
+        return "nullptr"
+    elif al_equal(hn, "list"):
+        return xar_fmt_delim("al_list(", ")", xar_cpp_render_expr_list(args, env, stbl, None), "  ", None, 88)
+    elif al_equal(hn, "vec"):
+        return xar_fmt_delim("std::vector<AlVal>{", "}", xar_cpp_render_expr_list(args, env, stbl, None), "  ", True, 88)
+    elif (al_equal(hn, "make-map") and al_num_eq(n, 0)):
+        return "AlMap{}"
+    elif al_equal(hn, "map"):
+        return xar_cpp_render_map_expr(args, env, stbl)
+    elif (al_equal(hn, "funcall") and (n >= 1)):
+        f = xar_cpp_wrap_recv(xar_cpp_render_expr(head(args), env, stbl))
+        rest_vals = xar_cpp_render_expr_list(tail(args), env, stbl, None)
+        return (f + "(" + string_join(rest_vals, ", ") + ")")
+    elif (al_equal(hn, "apply") and al_num_eq(n, 2)):
+        return ("al_apply(" + xar_cpp_render_expr(head(args), env, stbl) + ", " + xar_cpp_render_expr(head(tail(args)), env, stbl) + ")")
+    elif (al_equal(hn, "future") and (n >= 1)):
+        bstr = xar_cpp_render_stmts(args, "ret", 1, env, stbl, None, None)
+        return ("al_future([&]() -> AlVal {\n" + bstr + "})")
+    elif (al_equal(hn, "force") and al_num_eq(n, 1)):
+        return ("al_force(" + xar_cpp_render_expr(head(args), env, stbl) + ")")
+    elif al_equal(hn, "values"):
+        vals = xar_cpp_render_expr_list(args, env, stbl, None)
+        if (vals is None):
+            return "nullptr"
+        elif (tail(vals) is None):
+            return head(vals)
+        else:
+            return ("std::make_tuple(" + string_join(vals, ", ") + ")")
+    elif al_equal(hn, "lambda"):
+        if pairp(args):
+            return xar_cpp_render_lambda_expr(head(args), tail(args), env, stbl)
+        else:
+            return xar_cpp_render_lambda_expr(None, None, env, stbl)
+    elif al_equal(hn, "catch-return"):
+        bstr = xar_cpp_render_stmts(([None] if (args is None) else args), "ret", 1, env, stbl, None, None)
+        return ("al_catch_return([&]() -> AlVal {\n" + bstr + "})")
+    elif al_equal(hn, "return-val"):
+        return ("al_return_val(" + ("nullptr" if (args is None) else xar_cpp_render_expr(head(args), env, stbl)) + ")")
+    elif al_equal(hn, "error"):
+        vals = xar_cpp_render_expr_list(args, env, stbl, None)
+        return ("al_error(" + al_list_head_or(vals, "\"error\"") + ")")
+    elif (al_equal(hn, "let") or
+        al_equal(hn, "par-let") or
+        al_equal(hn, "let*") or
+        al_equal(hn, "mv-let") or
+        al_equal(hn, "bind") or
+        al_equal(hn, "progn") or
+        al_equal(hn, "with-arena") or
+        al_equal(hn, "cond") or
+        al_equal(hn, "case") or
+        al_equal(hn, "match") or
+        al_equal(hn, "recv-match") or
+        al_equal(hn, "setq") or
+        al_equal(hn, "while")):
+        return xar_cpp_render_iife(expr, env, stbl)
+    elif al_truthy(xar_adt_ctor_head_p(hn, env, stbl)):
+        return xar_cpp_render_adt_lit(hn, args, env, stbl)
+    elif (al_num_eq(n, 1) and (not (xar_cpp_try_struct_acc(hn, head(args), env, stbl) is None))):
+        return xar_cpp_try_struct_acc(hn, head(args), env, stbl)
+    elif (al_num_eq(n, 1) and (not (xar_cpp_try_type_pred(hn, head(args), env, stbl) is None))):
+        return xar_cpp_try_type_pred(hn, head(args), env, stbl)
+    else:
+        return xar_cpp_render_user_call(hn, args, env, stbl)
+
+# Render any Alien expression in value position to a C++20 expression string.
+def xar_cpp_render_expr(expr, env, stbl):
+    if (expr is None):
+        return "nullptr"
+    elif (al_eq(expr, True) and (xar_env_rmap(env).get("t") is None)):
+        return "true"
+    elif numberp(expr):
+        return xar_cpp_int_lit(expr)
+    elif f64p(expr):
+        return xar_cpp_f64_lit(expr)
+    elif stringp(expr):
+        return xar_cpp_escape_str(expr)
+    elif symbolp(expr):
+        if ((xar_env_rmap(env).get(str(expr)) is None) and
+            al_truthy(xar_adt_zero_field_in_p(expr, env, stbl))):
+            return xar_cpp_render_adt_lit(str(expr), None, env, stbl)
+        else:
+            return xar_cpp_env_lookup(str(expr), env, stbl)
+    elif vecp(expr):
+        return xar_fmt_delim("std::vector<AlVal>{", "}", xar_cpp_render_expr_list(xar_vec_to_list(expr), env, stbl, None), "  ", True, 88)
+    elif pairp(expr):
+        hd = head(expr)
+        if symbolp(hd):
+            return xar_cpp_render_builtin_expr(expr, env, stbl)
+        else:
+            f = xar_cpp_wrap_recv(xar_cpp_render_expr(hd, env, stbl))
+            vals = xar_cpp_render_expr_list(tail(expr), env, stbl, None)
+            return (f + "(" + string_join(vals, ", ") + ")")
+    else:
+        return xar_cpp_escape_str(format_sexp(expr))
+
+# Compile an `(or p1 p2 ...)` match pattern into a parenthesized C++20 `||` disjunction of sub-pattern predicates.
+def xar_cpp_pat_or(pats, scrut, env, stbl, acc):
+    if (pats is None):
+        if (acc is None):
+            return "false"
+        else:
+            return ("(" + string_join(reverse(acc), " || ") + ")")
+    else:
+        return xar_cpp_pat_or(tail(pats), scrut, env, stbl, cons(xar_cpp_pat_cond(head(pats), scrut, env, stbl), acc))
+
+# Compile a fixed-length `(list ...)` match pattern into nested C++20 `al_is_pair`/`al_head`/`al_tail` checks.
+def xar_cpp_pat_list(pats, scrut, env, stbl):
+    if (pats is None):
+        return ("al_is_null(" + scrut + ")")
+    else:
+        c0 = xar_cpp_pat_cond(head(pats), ("al_head(" + scrut + ")"), env, stbl)
+        c1 = xar_cpp_pat_list(tail(pats), ("al_tail(" + scrut + ")"), env, stbl)
+        parts = (
+            [("al_is_pair(" + scrut + ")"), c1]
+            if al_equal(c0, "true")
+            else [("al_is_pair(" + scrut + ")"), c0, c1]
+        )
+        return xar_fmt_bin_chain(parts, "&&", "  ", 92)
+
+# Compile a `(vec ...)` match pattern into a C++20 `al_is_vec` + length check conjoined with element predicates.
+def xar_cpp_pat_vec(pats, idx, n, scrut, env, stbl, acc):
+    if (pats is None):
+        hdr = ("al_is_vec(" + scrut + ") && (al_len(" + scrut + ") == " + str(n) + ")")
+        return ("(" + string_join(cons(hdr, reverse(acc)), " && ") + ")")
+    else:
+        return xar_cpp_pat_vec(tail(pats), al_wrap((idx + 1)), n, scrut, env, stbl, cons(xar_cpp_pat_cond(head(pats), ("al_at(" + scrut + ", " + str(idx) + ")"), env, stbl), acc))
+
+# Check whether a C++20 scrutinee variable has a known static struct type matching `sname`.
+def xar_cpp_scrut_is_struct_p(scrut, sname, stbl):
+    if (stbl is None):
+        return None
+    else:
+        lt = stbl.get(("__cpp_ltype_" + scrut))
+        return (
+            (
+                True
+                if al_equal(lt, sname)
+                else (string_eq_at(lt, 0, (sname + "<")) if (al_len(lt) > al_len(sname)) else None)
+            )
+            if stringp(lt)
+            else None
+        )
+
+# Check whether a C++20 scrutinee variable has a known static `std::variant` ADT type owning variant `hn`.
+def xar_cpp_scrut_is_variant_p(scrut, hn, env, stbl):
+    if (stbl is None):
+        return None
+    else:
+        ak, _bk, _m, _tm = xar_resolve_adt_var(hn, env, stbl)
+        adt_tname = (None if (ak is None) else stbl.get(("__cpp_vowner_" + ak)))
+        lt = stbl.get(("__cpp_ltype_" + scrut))
+        return (
+            (
+                (xar_cpp_type_matches_p(lt, adt_tname) if (not (("__cpp_single_" + ak) in stbl)) else None)
+                if stringp(lt)
+                else None
+            )
+            if stringp(adt_tname)
+            else None
+        )
+
+# Check whether an ADT variant belongs to a single-variant same-name ADT emitted as a concrete C++20 struct.
+def xar_cpp_single_adt_p(hn, env, stbl):
+    ak, _bk, _m, _tm = xar_resolve_adt_var(hn, env, stbl)
+    return (
+        al_bool((not (ak is None))) and
+        (al_bool((not (stbl is None))) and al_bool((("__cpp_single_" + ak) in stbl)))
+    )
+
+# Resolve the C++20 struct/variant type name for a `match` pattern, propagating generic `<T>` arguments from scrutinee.
+def xar_cpp_pat_struct_name(hn, scrut, env, stbl, kw):
+    vname0 = xar_cpp_adt_vname(hn, env, stbl, kw)
+    ak, _bk, _m, _tm = xar_resolve_adt_var(hn, env, stbl)
+    adt_tname = (stbl.get(("__cpp_vgeneric_" + ak)) if ((not (ak is None)) and (not (stbl is None))) else None)
+    lt = (None if (stbl is None) else stbl.get(("__cpp_ltype_" + scrut)))
+    targs = (
+        xar_cpp_extract_targs_any(lt, adt_tname)
+        if ((not (adt_tname is None)) and stringp(lt))
+        else ""
+    )
+    return (vname0 + targs)
+
+# Format a C++20 field access over a pointer `v->field` or value `v.field`.
+def xar_cpp_field_access(base, is_ptr, raw_field, kw):
+    return (base + ("->" if al_truthy(is_ptr) else ".") + xar_cpp_sanitize_ident(raw_field, kw))
+
+# Compile struct/ADT pattern sub-patterns into C++20 field predicates over a bound pointer or direct struct.
+def xar_cpp_pat_struct_fields_direct(fields, args, base, is_ptr, env, stbl, acc):
+    if ((fields is None) or (args is None)):
+        return reverse(acc)
+    else:
+        facc = xar_cpp_field_access(base, is_ptr, str(head(fields)), xar_cpp_stbl_kw(stbl))
+        sub = xar_cpp_pat_cond(head(args), facc, env, stbl)
+        return xar_cpp_pat_struct_fields_direct(tail(fields), tail(args), base, is_ptr, env, stbl, (acc if al_equal(sub, "true") else cons(sub, acc)))
+
+# Compile a nested struct/ADT variant pattern into a C++20 `al_get_if<T>` predicate conjoined with field predicates.
+def xar_cpp_pat_struct(hn, fields, args, scrut, env, stbl):
+    kw = xar_cpp_stbl_kw(stbl)
+    sname = xar_cpp_pat_struct_name(hn, scrut, env, stbl, kw)
+    is_single = xar_cpp_single_adt_p(hn, env, stbl)
+    direct = (xar_cpp_scrut_is_struct_p(scrut, sname, stbl) if al_truthy(is_single) else None)
+    use_std = xar_cpp_scrut_is_variant_p(scrut, hn, env, stbl)
+    get_expr = (
+        ("std::get_if<" + sname + ">(&" + scrut + ")")
+        if al_truthy(use_std)
+        else ("al_get_if<" + sname + ">(" + scrut + ")")
+    )
+    hdr = ("true" if al_truthy(direct) else ("(" + get_expr + " != nullptr)"))
+    base = (scrut if al_truthy(direct) else ("(*" + get_expr + ")"))
+    subs = xar_cpp_pat_struct_fields_direct(fields, args, base, None, env, stbl, None)
+    if (subs is None):
+        return hdr
+    elif al_truthy(direct):
+        if (tail(subs) is None):
+            return head(subs)
+        else:
+            return ("(" + string_join(subs, " && ") + ")")
+    else:
+        return ("(" + string_join(cons(hdr, subs), " && ") + ")")
+
+# Compile a quoted literal pattern into a C++20 equality test.
+def xar_cpp_pat_quote_eq(q, scrut):
+    if (q is None):
+        return ("al_is_null(" + scrut + ")")
+    elif al_eq(q, True):
+        return ("al_eq(" + scrut + ", true)")
+    elif (numberp(q) or al_truthy(xar_finite_f64_p(q)) or stringp(q) or symbolp(q)):
+        return ("al_eq(" + scrut + ", " + xar_cpp_render_quote(q) + ")")
+    else:
+        return ("al_equal(" + scrut + ", " + xar_cpp_render_quote(q) + ")")
+
+# Compile a single Alien `match` pattern into a C++20 boolean predicate expression over `scrut`.
+def xar_cpp_pat_cond(pat, scrut, env, stbl):
+    if (pat is None):
+        return ("al_is_null(" + scrut + ")")
+    elif al_eq(pat, True):
+        return ("al_eq(" + scrut + ", true)")
+    elif numberp(pat):
+        return ("(" + scrut + " == " + xar_cpp_int_lit(pat) + ")")
+    elif f64p(pat):
+        if al_truthy(xar_finite_f64_p(pat)):
+            return ("(" + scrut + " == " + xar_cpp_f64_lit(pat) + ")")
+        else:
+            return ("al_equal(" + scrut + ", " + xar_cpp_f64_lit(pat) + ")")
+    elif stringp(pat):
+        return ("al_equal(" + scrut + ", " + xar_cpp_escape_str(pat) + ")")
+    elif symbolp(pat):
+        nm = str(pat)
+        if al_equal(nm, "nil"):
+            return ("al_is_null(" + scrut + ")")
+        elif al_equal(nm, "t"):
+            return ("al_eq(" + scrut + ", true)")
+        elif al_truthy(xar_adt_zero_field_in_p(pat, env, stbl)):
+            return xar_cpp_pat_struct(nm, None, None, scrut, env, stbl)
+        else:
+            return "true"
+    elif (not pairp(pat)):
+        return "true"
+    elif (symbolp(head(pat)) and al_eq(head(pat), sym("quote"))):
+        return xar_cpp_pat_quote_eq(head(tail(pat)), scrut)
+    elif (symbolp(head(pat)) and al_eq(head(pat), sym("__xa_vec_lit"))):
+        return ("al_equal(" + scrut + ", " + xar_cpp_render_quote(pat) + ")")
+    elif symbolp(head(pat)):
+        hn = str(head(pat))
+        args = tail(pat)
+        if al_equal(hn, "or"):
+            return xar_cpp_pat_or(args, scrut, env, stbl, None)
+        elif al_equal(hn, "cons"):
+            if al_num_eq(xar_proper_list_len(args), 2):
+                return ("(al_is_pair(" + scrut + ") && " + xar_cpp_pat_cond(head(args), ("al_head(" + scrut + ")"), env, stbl) + " && " + xar_cpp_pat_cond(head(tail(args)), ("al_tail(" + scrut + ")"), env, stbl) + ")")
+            else:
+                return "false"
+        elif al_equal(hn, "list"):
+            return xar_cpp_pat_list(args, scrut, env, stbl)
+        elif al_equal(hn, "vec"):
+            return xar_cpp_pat_vec(args, 0, xar_proper_list_len(args), scrut, env, stbl, None)
+        elif al_truthy(xar_stbl_has_in_p(hn, env, stbl)):
+            return xar_cpp_pat_struct(hn, xar_stbl_get_fields_in(hn, env, stbl), args, scrut, env, stbl)
+        else:
+            return "false"
+    else:
+        return "false"
+
+# Collect pattern variable bindings from a `(list ...)` pattern by walking nested `al_head`/`al_tail` accessors.
+def xar_cpp_pat_collect_list_binds(pats, access, env, stbl, acc):
+    if (pats is None):
+        return acc
+    else:
+        return xar_cpp_pat_collect_list_binds(tail(pats), ("al_tail(" + access + ")"), env, stbl, xar_cpp_pat_collect_binds(head(pats), ("al_head(" + access + ")"), env, stbl, acc))
+
+# Collect pattern variable bindings from a `(vec ...)` pattern using indexed `al_at(scrut, i)` accessors.
+def xar_cpp_pat_collect_vec_binds(pats, idx, access, env, stbl, acc):
+    if (pats is None):
+        return acc
+    else:
+        return xar_cpp_pat_collect_vec_binds(tail(pats), al_wrap((idx + 1)), access, env, stbl, xar_cpp_pat_collect_binds(head(pats), ("al_at(" + access + ", " + str(idx) + ")"), env, stbl, acc))
+
+# Collect pattern variable bindings from struct/ADT fields over a bound pointer (`v->f`) or value (`v.f`).
+def xar_cpp_pat_collect_struct_binds_direct(fields, args, base, is_ptr, env, stbl, acc):
+    if ((fields is None) or (args is None)):
+        return acc
+    else:
+        facc = xar_cpp_field_access(base, is_ptr, str(head(fields)), xar_cpp_stbl_kw(stbl))
+        return xar_cpp_pat_collect_struct_binds_direct(tail(fields), tail(args), base, is_ptr, env, stbl, xar_cpp_pat_collect_binds(head(args), facc, env, stbl, acc))
+
+# Walk a `match` pattern and accumulate `(var . access-expr)` pairs for every non-wildcard pattern variable.
+def xar_cpp_pat_collect_binds(pat, access, env, stbl, acc):
+    if ((pat is None) or al_eq(pat, True) or numberp(pat) or f64p(pat) or stringp(pat)):
+        return acc
+    elif symbolp(pat):
+        nm = str(pat)
+        if (al_equal(nm, "_") or
+            al_equal(nm, "nil") or
+            al_equal(nm, "t") or
+            al_truthy(xar_adt_zero_field_in_p(pat, env, stbl))):
+            return acc
+        else:
+            return cons(cons(pat, access), acc)
+    elif (not pairp(pat)):
+        return acc
+    elif (symbolp(head(pat)) and
+        (al_eq(head(pat), sym("quote")) or
+            al_eq(head(pat), sym("__xa_vec_lit")) or
+            al_eq(head(pat), sym("or")))):
+        return acc
+    elif symbolp(head(pat)):
+        hn = str(head(pat))
+        args = tail(pat)
+        if (al_equal(hn, "cons") and al_num_eq(xar_proper_list_len(args), 2)):
+            return xar_cpp_pat_collect_binds(head(tail(args)), ("al_tail(" + access + ")"), env, stbl, xar_cpp_pat_collect_binds(head(args), ("al_head(" + access + ")"), env, stbl, acc))
+        elif al_equal(hn, "list"):
+            return xar_cpp_pat_collect_list_binds(args, access, env, stbl, acc)
+        elif al_equal(hn, "vec"):
+            return xar_cpp_pat_collect_vec_binds(args, 0, access, env, stbl, acc)
+        elif al_truthy(xar_stbl_has_in_p(hn, env, stbl)):
+            sname = xar_cpp_pat_struct_name(hn, access, env, stbl, xar_cpp_stbl_kw(stbl))
+            is_single = xar_cpp_single_adt_p(hn, env, stbl)
+            direct = (xar_cpp_scrut_is_struct_p(access, sname, stbl) if al_truthy(is_single) else None)
+            use_std = xar_cpp_scrut_is_variant_p(access, hn, env, stbl)
+            base = (access if al_truthy(direct) else (("(*std::get_if<" + sname + ">(&" + access + "))") if al_truthy(use_std) else ("(*al_get_if<" + sname + ">(" + access + "))")))
+            return xar_cpp_pat_collect_struct_binds_direct(xar_stbl_get_fields_in(hn, env, stbl), args, base, None, env, stbl, acc)
+        else:
+            return acc
+    else:
+        return acc
+
+# Emit `const auto v = access;` bindings for all matched pattern variables in a C++20 `match` arm.
+def xar_cpp_emit_pat_binds(bnds, lvl, env, acc):
+    if (bnds is None):
+        return (env, bytes_concat(reverse(acc)))
+    else:
+        b = head(bnds)
+        sym_2 = head(b)
+        rhs = tail(b)
+        pad = xar_cpp_indent(lvl)
+        nm, env2 = xar_cpp_env_alloc(sym_2, env)
+        return xar_cpp_emit_pat_binds(tail(bnds), lvl, env2, cons((pad + "const auto " + nm + " = " + rhs + ";\n"), acc))
+
+# Inspect whether a top-level `match` pattern is a direct struct or ADT variant pattern for `std::get_if`/`al_get_if`.
+def xar_cpp_match_struct_pat_info(pat, scrut, env, stbl):
+    kw = xar_cpp_stbl_kw(stbl)
+    if (symbolp(pat) and al_truthy(xar_adt_zero_field_in_p(pat, env, stbl))):
+        hn = str(pat)
+        sname = xar_cpp_pat_struct_name(hn, scrut, env, stbl, kw)
+        is_single = xar_cpp_single_adt_p(hn, env, stbl)
+        direct = (xar_cpp_scrut_is_struct_p(scrut, sname, stbl) if al_truthy(is_single) else None)
+        use_std = xar_cpp_scrut_is_variant_p(scrut, hn, env, stbl)
+        return (True, sname, None, None, direct, use_std)
+    elif (pairp(pat) and symbolp(head(pat)) and al_truthy(xar_stbl_has_in_p(str(head(pat)), env, stbl))):
+        hn = str(head(pat))
+        sname = xar_cpp_pat_struct_name(hn, scrut, env, stbl, kw)
+        fields = xar_stbl_get_fields_in(hn, env, stbl)
+        is_single = xar_cpp_single_adt_p(hn, env, stbl)
+        direct = (xar_cpp_scrut_is_struct_p(scrut, sname, stbl) if al_truthy(is_single) else None)
+        use_std = xar_cpp_scrut_is_variant_p(scrut, hn, env, stbl)
+        return (True, sname, fields, tail(pat), direct, use_std)
+    else:
+        return (None, None, None, None, None, None)
+
+# Render a `:when` guard expression with pattern bindings available inside a C++20 IIFE predicate.
+def xar_cpp_render_guard_with_binds(guard, bnds, env, stbl):
+    if (bnds is None):
+        return xar_cpp_render_cond(guard, env, stbl)
+    else:
+        env2, bnd_s = xar_cpp_emit_pat_binds(bnds, 0, env, None)
+        gstr = xar_cpp_render_cond(guard, env2, stbl)
+        return ("[&]() -> bool { " + xar_compact_str_loop(bnd_s, 0, al_len(bnd_s), 0, None, None) + " return " + gstr + "; }()")
+
+# Emit a C++20 fallback statement when a `match`, `cond`, or `if` block ends without matching in return mode.
+def xar_cpp_emit_nil_fallback(mode, lvl, stbl, _multi_ret):
+    pad = xar_cpp_indent(lvl)
+    rty = (None if (stbl is None) else stbl.get("__cpp_cur_ret_ty"))
+    if al_equal(mode, "void"):
+        return ""
+    elif (stringp(rty) and al_truthy(string_eq_at(rty, 0, "std::optional<"))):
+        return (pad + "return std::nullopt;\n")
+    elif (stringp(rty) and al_equal(rty, "bool")):
+        return (pad + "return false;\n")
+    elif al_equal(mode, "ret-typed"):
+        return (pad + "return {};\n")
+    else:
+        return (pad + "return nullptr;\n")
+
+# Emit C++20 `if` arms for expanded alternatives of a guarded `(or ...)` pattern.
+def xar_cpp_render_match_or_guarded(scrut, alts, guard, body, rem, mode, lvl, env, stbl, first, is_adt, multi_ret, done_var, prev_conds, acc):
+    if (alts is None):
+        acc2 = (acc if al_truthy(first) else cons((xar_cpp_indent(lvl) + "}\n"), acc))
+        return xar_cpp_render_match_clauses_loop(scrut, rem, mode, lvl, env, stbl, is_adt, multi_ret, done_var, acc2)
+    else:
+        pat = head(alts)
+        is_wild = (True if al_eq(pat, sym("_")) else (al_eq(pat, True) if al_truthy(is_adt) else None))
+        cond_base = ("true" if al_truthy(is_wild) else xar_cpp_pat_cond(pat, scrut, env, stbl))
+        base_true = al_equal(cond_base, "true")
+        pad = xar_cpp_indent(lvl)
+        bnds = (
+            None
+            if al_truthy(is_wild)
+            else reverse(xar_cpp_pat_collect_binds(pat, scrut, env, stbl, None))
+        )
+        env2, bnd_s = xar_cpp_emit_pat_binds(bnds, al_wrap((lvl + 1)), env, None)
+        gstr = xar_cpp_render_guard_with_binds(guard, bnds, env2, stbl)
+        c1 = (gstr if al_truthy(base_true) else (cond_base + " && " + gstr))
+        c2 = xar_prepend_prev_negs(prev_conds, c1, "go")
+        c3 = (c2 if (done_var is None) else ("!" + done_var + " && (" + c2 + ")"))
+        cond_s = xar_indent_cont(c3, pad)
+        mark = ("" if (done_var is None) else (xar_cpp_indent(al_wrap((lvl + 1))) + done_var + " = true;\n"))
+        bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, multi_ret, None)
+        hdr = (pad + ("if (" if al_truthy(first) else "} else if (") + cond_s + ") {\n")
+        return xar_cpp_render_match_or_guarded(scrut, tail(alts), guard, body, rem, mode, lvl, env, stbl, None, is_adt, multi_ret, done_var, cons(cond_base, prev_conds), cons(bstr, cons(mark, cons(bnd_s, cons(hdr, acc)))))
+
+# Check whether any clause in a `match` clause list carries a `:when` guard (used to add `done` flag in void mode).
+def xar_cpp_match_has_guard_p(clauses):
+    if (clauses is None):
+        return None
+    elif (not pairp(head(clauses))):
+        return xar_cpp_match_has_guard_p(tail(clauses))
+    else:
+        _p, has_g, _g, _b = xar_split_match_clause(head(clauses))
+        if al_truthy(has_g):
+            return True
+        else:
+            return xar_cpp_match_has_guard_p(tail(clauses))
+
+# Emit sequential C++20 `if` blocks for `match` clauses using `std::get_if<...>(&scrut)` / `al_get_if<...>(scrut)`.
+def xar_cpp_render_match_clauses_loop(scrut, clauses, mode, lvl, env, stbl, is_adt, multi_ret, done_var, acc):
+    if (clauses is None):
+        return bytes_concat(reverse(cons(xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret), acc)))
+    else:
+        cl = head(clauses)
+        rem = tail(clauses)
+        if (not pairp(cl)):
+            return xar_cpp_render_match_clauses_loop(scrut, rem, mode, lvl, env, stbl, is_adt, multi_ret, done_var, acc)
+        else:
+            pat, has_g, guard, raw_body = xar_split_match_clause(cl)
+            body = ([None] if (raw_body is None) else raw_body)
+            if al_truthy(xar_pat_has_or_binds_in_p(pat, env, stbl)):
+                alts = xar_pat_expand_ors_in(pat, env, stbl)
+                if al_truthy(has_g):
+                    return xar_cpp_render_match_or_guarded(scrut, alts, guard, body, rem, mode, lvl, env, stbl, True, is_adt, multi_ret, done_var, None, acc)
+                else:
+                    return xar_cpp_render_match_clauses_loop(scrut, xar_or_plain_clauses(alts, body, rem), mode, lvl, env, stbl, is_adt, multi_ret, done_var, acc)
+            else:
+                is_wild = (True if al_eq(pat, sym("_")) else (al_eq(pat, True) if al_truthy(is_adt) else None))
+                pad = xar_cpp_indent(lvl)
+                pad1 = xar_cpp_indent(al_wrap((lvl + 1)))
+                pad2 = xar_cpp_indent(al_wrap((lvl + 2)))
+                mark1 = ("" if (done_var is None) else (pad1 + done_var + " = true;\n"))
+                mark2 = ("" if (done_var is None) else (pad2 + done_var + " = true;\n"))
+                done_pfx = ("" if (done_var is None) else ("!" + done_var + " && "))
+                is_sp, sname, fields, pargs, direct, use_std = (
+    (None, None, None, None, None, None)
+    if al_truthy(is_wild)
+    else xar_cpp_match_struct_pat_info(pat, scrut, env, stbl)
+)
+                if al_truthy(is_sp):
+                    if al_truthy(direct):
+                        sub_conds = xar_cpp_pat_struct_fields_direct(fields, pargs, scrut, None, env, stbl, None)
+                        bnds = reverse(xar_cpp_pat_collect_struct_binds_direct(fields, pargs, scrut, None, env, stbl, None))
+                        if ((sub_conds is None) and (not al_truthy(has_g)) and (done_var is None)):
+                            env2, bs0 = xar_cpp_emit_pat_binds(bnds, lvl, env, None)
+                            b0 = xar_cpp_render_stmts(body, mode, lvl, env2, stbl, multi_ret, None)
+                            return bytes_concat(reverse(cons(b0, cons(bs0, acc))))
+                        else:
+                            sub_c = ("true" if (sub_conds is None) else string_join(sub_conds, " && "))
+                            full_c = (sub_c if (done_var is None) else (("!" + done_var) if al_equal(sub_c, "true") else ("!" + done_var + " && (" + sub_c + ")")))
+                            env2, bnd_s = xar_cpp_emit_pat_binds(bnds, al_wrap((lvl + 1)), env, None)
+                            inner = (
+                                (
+                                    lambda gstr:
+                                        (
+                                            lambda bstr:
+                                                (bnd_s + pad1 + "if (" + gstr + ") {\n" + mark2 + bstr + pad1 + "}\n")
+                                        )(xar_cpp_render_stmts(body, mode, al_wrap((lvl + 2)), env2, stbl, multi_ret, None))
+                                )(xar_indent_cont(xar_cpp_render_cond(guard, env2, stbl), pad1))
+                                if al_truthy(has_g)
+                                else (bnd_s + mark1 + xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, multi_ret, None))
+                            )
+                            blk = (pad + "if (" + xar_indent_cont(full_c, pad) + ") {\n" + inner + pad + "}\n")
+                            return xar_cpp_render_match_clauses_loop(scrut, rem, mode, lvl, env, stbl, is_adt, multi_ret, done_var, cons(blk, acc))
+                    else:
+                        sv, env_s = xar_cpp_env_alloc(sym("__v"), env)
+                        get_call = (
+                            ("std::get_if<" + sname + ">(&" + scrut + ")")
+                            if al_truthy(use_std)
+                            else ("al_get_if<" + sname + ">(" + scrut + ")")
+                        )
+                        sub_conds = xar_cpp_pat_struct_fields_direct(fields, pargs, sv, True, env, stbl, None)
+                        bnds = reverse(xar_cpp_pat_collect_struct_binds_direct(fields, pargs, sv, True, env, stbl, None))
+                        need_void = (al_bool((sub_conds is None)) and al_bool((bnds is None)))
+                        cond_tail = ("" if ((done_var is None) and (sub_conds is None)) else (("; !" + done_var + " && " + sv + " != nullptr") if (sub_conds is None) else ("; " + done_pfx + sv + " != nullptr && " + (head(sub_conds) if (tail(sub_conds) is None) else ("(" + string_join(sub_conds, " && ") + ")")))))
+                        hdr = (pad + "if (const auto* " + sv + " = " + get_call + cond_tail + ") {\n")
+                        env2, bnd_s = xar_cpp_emit_pat_binds(bnds, al_wrap((lvl + 1)), env_s, None)
+                        vvoid = ((pad1 + "(void)" + sv + ";\n") if al_truthy(need_void) else "")
+                        inner = (
+                            (
+                                lambda gstr:
+                                    (
+                                        lambda bstr:
+                                            (vvoid + bnd_s + pad1 + "if (" + gstr + ") {\n" + mark2 + bstr + pad1 + "}\n")
+                                    )(xar_cpp_render_stmts(body, mode, al_wrap((lvl + 2)), env2, stbl, multi_ret, None))
+                            )(xar_indent_cont(xar_cpp_render_cond(guard, env2, stbl), pad1))
+                            if al_truthy(has_g)
+                            else (vvoid + bnd_s + mark1 + xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, multi_ret, None))
+                        )
+                        blk = (hdr + inner + pad + "}\n")
+                        return xar_cpp_render_match_clauses_loop(scrut, rem, mode, lvl, env, stbl, is_adt, multi_ret, done_var, cons(blk, acc))
+                else:
+                    cond_base = ("true" if al_truthy(is_wild) else xar_cpp_pat_cond(pat, scrut, env, stbl))
+                    base_true = al_equal(cond_base, "true")
+                    bnds = (
+                        None
+                        if al_truthy(is_wild)
+                        else reverse(xar_cpp_pat_collect_binds(pat, scrut, env, stbl, None))
+                    )
+                    if (al_truthy(base_true) and (not al_truthy(has_g)) and (done_var is None)):
+                        env2, bs0 = xar_cpp_emit_pat_binds(bnds, lvl, env, None)
+                        b0 = xar_cpp_render_stmts(body, mode, lvl, env2, stbl, multi_ret, None)
+                        return bytes_concat(reverse(cons(b0, cons(bs0, acc))))
+                    elif (al_truthy(base_true) and (not al_truthy(has_g))):
+                        env2, bnd_s = xar_cpp_emit_pat_binds(bnds, al_wrap((lvl + 1)), env, None)
+                        bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, multi_ret, None)
+                        blk = (pad + "if (!" + done_var + ") {\n" + bnd_s + mark1 + bstr + pad + "}\n")
+                        return bytes_concat(reverse(cons(blk, acc)))
+                    elif al_truthy(base_true):
+                        env2, bnd_s = xar_cpp_emit_pat_binds(bnds, al_wrap((lvl + 1)), env, None)
+                        gstr = xar_indent_cont(xar_cpp_render_cond(guard, env2, stbl), pad1)
+                        bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 2)), env2, stbl, multi_ret, None)
+                        blk = (
+                            (pad + "{\n" + bnd_s + pad1 + "if (" + gstr + ") {\n" + bstr + pad1 + "}\n" + pad + "}\n")
+                            if (done_var is None)
+                            else (pad + "if (!" + done_var + ") {\n" + bnd_s + pad1 + "if (" + gstr + ") {\n" + mark2 + bstr + pad1 + "}\n" + pad + "}\n")
+                        )
+                        return xar_cpp_render_match_clauses_loop(scrut, rem, mode, lvl, env, stbl, is_adt, multi_ret, done_var, cons(blk, acc))
+                    else:
+                        full_c = (cond_base if (done_var is None) else ("!" + done_var + " && (" + cond_base + ")"))
+                        env2, bnd_s = xar_cpp_emit_pat_binds(bnds, al_wrap((lvl + 1)), env, None)
+                        inner = (
+                            (
+                                lambda gstr:
+                                    (
+                                        lambda bstr:
+                                            (bnd_s + pad1 + "if (" + gstr + ") {\n" + mark2 + bstr + pad1 + "}\n")
+                                    )(xar_cpp_render_stmts(body, mode, al_wrap((lvl + 2)), env2, stbl, multi_ret, None))
+                            )(xar_indent_cont(xar_cpp_render_cond(guard, env2, stbl), pad1))
+                            if al_truthy(has_g)
+                            else (bnd_s + mark1 + xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env2, stbl, multi_ret, None))
+                        )
+                        blk = (pad + "if (" + xar_indent_cont(full_c, pad) + ") {\n" + inner + pad + "}\n")
+                        return xar_cpp_render_match_clauses_loop(scrut, rem, mode, lvl, env, stbl, is_adt, multi_ret, done_var, cons(blk, acc))
+
+# Emit all clauses for a C++20 `match` statement, introducing a `done` flag when in void mode.
+def xar_cpp_render_match_clauses(scrut, clauses, mode, lvl, env, stbl, is_adt, multi_ret):
+    if (al_equal(mode, "void") and
+        (pairp(tail(clauses)) or al_truthy(xar_cpp_match_has_guard_p(clauses)))):
+        dv, env2 = xar_cpp_env_alloc(sym("__xar_mdone"), env)
+        return (xar_cpp_indent(lvl) + "bool " + dv + " = false;\n" + xar_cpp_render_match_clauses_loop(scrut, clauses, mode, lvl, env2, stbl, is_adt, multi_ret, dv, None))
+    else:
+        return xar_cpp_render_match_clauses_loop(scrut, clauses, mode, lvl, env, stbl, is_adt, multi_ret, None, None)
+
+# Pure tree scan checking whether `sym` is mutated by `(setq sym ...)` anywhere in `forms`.
+def xar_cpp_sym_mutated_p(sym_2, forms):
+    if (not pairp(forms)):
+        return None
+    elif (symbolp(head(forms)) and
+        al_eq(head(forms), sym("setq")) and
+        pairp(tail(forms)) and
+        symbolp(head(tail(forms))) and
+        al_eq(head(tail(forms)), sym_2)):
+        return True
+    elif (symbolp(head(forms)) and
+        (al_eq(head(forms), sym("quote")) or al_eq(head(forms), sym("quasiquote")))):
+        return None
+    else:
+        return al_or(
+            xar_cpp_sym_mutated_p(sym_2, head(forms)),
+            lambda: xar_cpp_sym_mutated_p(sym_2, tail(forms))
+        )
+
+# Emit a rendered C++20 expression as a `return expr;` statement or a void statement.
+def xar_cpp_emit_ret_str(s, mode, lvl, _multi_ret):
+    pad = xar_cpp_indent(lvl)
+    s2 = xar_indent_cont(s, pad)
+    if al_equal(mode, "void"):
+        return (pad + "(void)(" + s2 + ");\n")
+    else:
+        return (pad + "return " + s2 + ";\n")
+
+# Format a single C++20 local binding as `(void)(rhs);`, `const T nm = rhs;`, or `const auto nm = rhs;`.
+def xar_cpp_emit_let_line(nm, rstr, ty_s, is_mut, is_u, pad):
+    r2 = xar_indent_cont(rstr, pad)
+    c_pfx = ("" if al_truthy(is_mut) else "const ")
+    ucmt = (" // !unique" if al_truthy(is_u) else "")
+    if al_equal(nm, "_"):
+        return (pad + "(void)(" + r2 + ");" + ucmt + "\n")
+    elif (not (ty_s is None)):
+        return (pad + c_pfx + ty_s + " " + nm + " = " + r2 + ";" + ucmt + "\n")
+    else:
+        return (pad + c_pfx + "auto " + nm + " = " + r2 + ";" + ucmt + "\n")
+
+# Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh C++20 names.
+def xar_cpp_let_prep_loop(bnds, body, outer_env, env, stbl, acc):
+    if (bnds is None):
+        return (reverse(acc), env, stbl)
+    else:
+        b = head(bnds)
+        lhs = (head(b) if pairp(b) else b)
+        rhs = (head(tail(b)) if (pairp(b) and pairp(tail(b))) else None)
+        sym_2, has_ty, ty = xar_split_let_lhs(lhs)
+        ty_s = (xar_cpp_render_type(ty, xar_env_kw(env), outer_env, stbl) if al_truthy(has_ty) else None)
+        rstr = (
+            xar_cpp_render_typed_expr(rhs, ty_s, outer_env, stbl)
+            if (not (ty_s is None))
+            else xar_cpp_render_expr(rhs, outer_env, stbl)
+        )
+        is_mut = (xar_cpp_sym_mutated_p(sym_2, body) if symbolp(sym_2) else None)
+        is_u = (xar_ty_is_unique_p(ty) if al_truthy(has_ty) else None)
+        nm, env2 = xar_cpp_env_alloc_wild(sym_2, env)
+        stbl2 = (
+            map_put(stbl, ("__cpp_ltype_" + nm), ty_s)
+            if ((not al_equal(nm, "_")) and stringp(ty_s) and (not (stbl is None)))
+            else stbl
+        )
+        return xar_cpp_let_prep_loop(tail(bnds), body, outer_env, env2, stbl2, cons([nm, rstr, ty_s, is_mut, is_u], acc))
+
+# Emit prepared `let`/`par-let` variable declarations at the requested C++20 indentation level.
+def xar_cpp_emit_let_bnds(pbnds, lvl, acc):
+    if (pbnds is None):
+        return bytes_concat(reverse(acc))
+    else:
+        b = head(pbnds)
+        line = xar_cpp_emit_let_line(al_at(b, 0), al_at(b, 1), al_at(b, 2), al_at(b, 3), al_at(b, 4), xar_cpp_indent(lvl))
+        return xar_cpp_emit_let_bnds(tail(pbnds), lvl, cons(line, acc))
+
+# Emit sequential `let*` bindings in C++20, extending the lexical scope and local type table after each binding.
+def xar_cpp_letstar_emit_loop(bnds, body, lvl, env, stbl, acc):
+    if (bnds is None):
+        return (env, stbl, bytes_concat(reverse(acc)))
+    else:
+        b = head(bnds)
+        lhs = (head(b) if pairp(b) else b)
+        rhs = (head(tail(b)) if (pairp(b) and pairp(tail(b))) else None)
+        sym_2, has_ty, ty = xar_split_let_lhs(lhs)
+        ty_s = (xar_cpp_render_type(ty, xar_env_kw(env), env, stbl) if al_truthy(has_ty) else None)
+        rstr = (
+            xar_cpp_render_typed_expr(rhs, ty_s, env, stbl)
+            if (not (ty_s is None))
+            else xar_cpp_render_expr(rhs, env, stbl)
+        )
+        is_mut = (
+            al_or(xar_cpp_sym_mutated_p(sym_2, tail(bnds)), lambda: xar_cpp_sym_mutated_p(sym_2, body))
+            if symbolp(sym_2)
+            else None
+        )
+        is_u = (xar_ty_is_unique_p(ty) if al_truthy(has_ty) else None)
+        nm, env2 = xar_cpp_env_alloc_wild(sym_2, env)
+        stbl2 = (
+            map_put(stbl, ("__cpp_ltype_" + nm), ty_s)
+            if ((not al_equal(nm, "_")) and stringp(ty_s) and (not (stbl is None)))
+            else stbl
+        )
+        line = xar_cpp_emit_let_line(nm, rstr, ty_s, is_mut, is_u, xar_cpp_indent(lvl))
+        return xar_cpp_letstar_emit_loop(tail(bnds), body, lvl, env2, stbl2, cons(line, acc))
+
+# Allocate unique C++20 target variable names for `mv-let`/`bind` structured bindings (fresh `_unused_N` for `_`).
+def xar_cpp_mvlet_bind_loop(vars, env, acc):
+    if (vars is None):
+        return (reverse(acc), env)
+    else:
+        sym_2, _ht, _ty = xar_split_let_lhs(head(vars))
+        alloc_sym = (sym("__xar_unused") if (symbolp(sym_2) and al_equal(str(sym_2), "_")) else sym_2)
+        nm, env2 = xar_cpp_env_alloc(alloc_sym, env)
+        return xar_cpp_mvlet_bind_loop(tail(vars), env2, cons(nm, acc))
+
+# Emit individual `const auto v = e;` bindings when `mv-let`/`bind` unpacks a direct `(values ...)` producer.
+def xar_cpp_emit_mvlet_direct(nms, exprs, pad, acc):
+    if ((nms is None) or (exprs is None)):
+        return bytes_concat(reverse(acc))
+    else:
+        return xar_cpp_emit_mvlet_direct(tail(nms), tail(exprs), pad, cons((pad + "const auto " + head(nms) + " = " + xar_indent_cont(head(exprs), pad) + ";\n"), acc))
+
+# Emit a C++20 `const auto [a, b] = prod;` structured binding (or direct bindings for `(values ...)`).
+def xar_cpp_emit_mvlet(vars, prod, lvl, env, stbl):
+    pad = xar_cpp_indent(lvl)
+    if ((vars is None) or (not al_truthy(xar_proper_list_p(vars)))):
+        return (env, xar_cpp_emit_ret_str(xar_cpp_render_expr(prod, env, stbl), "void", lvl, None))
+    else:
+        nms, env2 = xar_cpp_mvlet_bind_loop(vars, env, None)
+        if (pairp(prod) and
+            symbolp(head(prod)) and
+            al_eq(head(prod), sym("values")) and
+            al_num_eq(xar_proper_list_len(tail(prod)), xar_proper_list_len(nms))):
+            return (env2, xar_cpp_emit_mvlet_direct(nms, xar_cpp_render_expr_list(tail(prod), env, stbl, None), pad, None))
+        else:
+            rhs = xar_indent_cont(xar_cpp_render_expr(prod, env, stbl), pad)
+            return (env2, (pad + "const auto [" + string_join(nms, ", ") + "] = " + rhs + ";\n"))
+
+# Render nested `(if ...)` trees as flat C++20 `if (...) { ... } else if (...) { ... } else { ... }` chains.
+def xar_cpp_render_if_chain(tst, thn, els, mode, lvl, env, stbl, is_first, multi_ret, acc):
+    pad = xar_cpp_indent(lvl)
+    cstr = xar_indent_cont(xar_cpp_render_cond(tst, env, stbl), pad)
+    hdr = (pad + ("if (" if al_truthy(is_first) else "} else if (") + cstr + ") {\n")
+    thn_s = xar_cpp_render_stmts([thn], mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None)
+    acc1 = cons(thn_s, cons(hdr, acc))
+    if (pairp(els) and
+        symbolp(head(els)) and
+        al_eq(head(els), sym("if")) and
+        (xar_proper_list_len(tail(els)) >= 2)):
+        ea = tail(els)
+        et = head(ea)
+        eth = head(tail(ea))
+        eel = (head(tail(tail(ea))) if pairp(tail(tail(ea))) else None)
+        return xar_cpp_render_if_chain(et, eth, eel, mode, lvl, env, stbl, None, multi_ret, acc1)
+    elif ((els is None) and al_equal(mode, "void")):
+        return bytes_concat(reverse(cons((pad + "}\n"), acc1)))
+    elif ((els is None) and al_equal(mode, "ret-typed")):
+        ehdr = (pad + "} else {\n")
+        return bytes_concat(
+            reverse(
+                cons(
+                    (pad + "}\n"),
+                    cons(xar_cpp_emit_nil_fallback(mode, al_wrap((lvl + 1)), stbl, multi_ret), cons(ehdr, acc1))
+                )
+            )
+        )
+    else:
+        ehdr = (pad + "} else {\n")
+        els_s = xar_cpp_render_stmts([els], mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None)
+        return bytes_concat(reverse(cons((pad + "}\n"), cons(els_s, cons(ehdr, acc1)))))
+
+# Render `(cond ...)` clauses as C++20 `if / else if / else` statements, preserving single-eval test-only clauses.
+def xar_cpp_render_cond_chain(clauses, mode, lvl, env, stbl, is_first, multi_ret, acc):
+    if (clauses is None):
+        if (not al_equal(mode, "void")):
+            pad = xar_cpp_indent(lvl)
+            tail_2 = (
+                xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret)
+                if al_truthy(is_first)
+                else (pad + "} else {\n" + xar_cpp_emit_nil_fallback(mode, al_wrap((lvl + 1)), stbl, multi_ret) + pad + "}\n")
+            )
+            return bytes_concat(reverse(cons(tail_2, acc)))
+        elif al_truthy(is_first):
+            return bytes_concat(reverse(acc))
+        else:
+            return bytes_concat(reverse(cons((xar_cpp_indent(lvl) + "}\n"), acc)))
+    else:
+        cl = head(clauses)
+        rem = tail(clauses)
+        if (not pairp(cl)):
+            return xar_cpp_render_cond_chain(rem, mode, lvl, env, stbl, is_first, multi_ret, acc)
+        else:
+            tst = head(cl)
+            no_body = al_bool((tail(cl) is None))
+            body = ([tst] if al_truthy(no_body) else tail(cl))
+            is_else = (
+                (al_eq(tst, True) and al_bool((xar_env_rmap(env).get("t") is None))) or
+                (pairp(tst) and (al_eq(head(tst), sym("quote")) and al_eq(head(tail(tst)), True)))
+            )
+            pad = xar_cpp_indent(lvl)
+            if al_truthy(is_else):
+                if al_truthy(is_first):
+                    return bytes_concat(reverse(cons(xar_cpp_render_stmts(body, mode, lvl, env, stbl, multi_ret, None), acc)))
+                else:
+                    hdr = (pad + "} else {\n")
+                    bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None)
+                    return bytes_concat(reverse(cons((pad + "}\n"), cons(bstr, cons(hdr, acc)))))
+            elif al_truthy(no_body):
+                cv, env2 = xar_cpp_env_alloc(sym("__xar_cond"), env)
+                tstr = xar_indent_cont(xar_cpp_render_expr(tst, env, stbl), pad)
+                hdr = (pad + ("if (" if al_truthy(is_first) else "} else if (") + "const auto " + cv + " = " + tstr + "; al_truthy(" + cv + ")) {\n")
+                bstr = xar_cpp_emit_ret_str(cv, mode, al_wrap((lvl + 1)), multi_ret)
+                return xar_cpp_render_cond_chain(rem, mode, lvl, env2, stbl, None, multi_ret, cons(bstr, cons(hdr, acc)))
+            else:
+                cstr = xar_indent_cont(xar_cpp_render_cond(tst, env, stbl), pad)
+                hdr = (pad + ("if (" if al_truthy(is_first) else "} else if (") + cstr + ") {\n")
+                bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None)
+                return xar_cpp_render_cond_chain(rem, mode, lvl, env, stbl, None, multi_ret, cons(bstr, cons(hdr, acc)))
+
+# Check whether every non-default key in a `(case ...)` clause list is a unique 64-bit integer safe for C++ `switch`.
+def xar_cpp_case_keys_int_p(ks, seen):
+    if (ks is None):
+        return (True, seen)
+    elif (not pairp(ks)):
+        return (None, seen)
+    elif (numberp(head(ks)) and
+        (head(ks) <= 9223372036854775807) and
+        (head(ks) >= -9223372036854775808) and
+        (not (str(head(ks)) in seen))):
+        return xar_cpp_case_keys_int_p(tail(ks), map_put(seen, str(head(ks)), True))
+    else:
+        return (None, seen)
+
+# Check whether all clauses in a `(case ...)` expression can be lowered to a native C++ `switch`.
+def xar_cpp_case_all_int_p(clauses, seen, has_key):
+    if (clauses is None):
+        return has_key
+    else:
+        cl = head(clauses)
+        if (not pairp(cl)):
+            return xar_cpp_case_all_int_p(tail(clauses), seen, has_key)
+        else:
+            kpat = head(cl)
+            if al_truthy(xar_case_default_p(kpat)):
+                return has_key
+            else:
+                keys = xar_case_keys(kpat)
+                ok, seen2 = xar_cpp_case_keys_int_p(keys, seen)
+                if al_truthy(ok):
+                    return xar_cpp_case_all_int_p(tail(clauses), seen2, (has_key if al_truthy(has_key) else al_bool((not (keys is None)))))
+                else:
+                    return None
+
+# Emit `case K:` labels for a list of integer keys inside a C++20 `switch` statement.
+def xar_cpp_switch_case_labels(ks, pad, acc):
+    if (not pairp(ks)):
+        return bytes_concat(reverse(acc))
+    else:
+        return xar_cpp_switch_case_labels(tail(ks), pad, cons((pad + "case " + xar_cpp_int_lit(head(ks)) + ":\n"), acc))
+
+# Emit C++20 `switch` `case`/`default` arms with `{ ... break; }` scoping.
+def xar_cpp_render_switch_clauses(clauses, mode, lvl, env, stbl, has_def, multi_ret, acc):
+    if (clauses is None):
+        acc2 = (
+            cons(
+                (xar_cpp_indent(lvl) + "default: {\n" + xar_cpp_emit_nil_fallback(mode, al_wrap((lvl + 1)), stbl, multi_ret) + xar_cpp_indent(lvl) + "}\n"),
+                acc
+            )
+            if ((not al_truthy(has_def)) and (not al_equal(mode, "void")))
+            else acc
+        )
+        return bytes_concat(reverse(acc2))
+    else:
+        cl = head(clauses)
+        rem = tail(clauses)
+        if (not pairp(cl)):
+            return xar_cpp_render_switch_clauses(rem, mode, lvl, env, stbl, has_def, multi_ret, acc)
+        else:
+            kpat = head(cl)
+            body = ([None] if (tail(cl) is None) else tail(cl))
+            is_else = xar_case_default_p(kpat)
+            pad = xar_cpp_indent(lvl)
+            pad1 = xar_cpp_indent(al_wrap((lvl + 1)))
+            keys = (None if al_truthy(is_else) else xar_case_keys(kpat))
+            if ((not al_truthy(is_else)) and (keys is None)):
+                return xar_cpp_render_switch_clauses(rem, mode, lvl, env, stbl, has_def, multi_ret, acc)
+            elif (al_truthy(is_else) and al_truthy(has_def)):
+                return xar_cpp_render_switch_clauses(None, mode, lvl, env, stbl, has_def, multi_ret, acc)
+            else:
+                lbl = (
+                    (pad + "default: {\n")
+                    if al_truthy(is_else)
+                    else (xar_cpp_switch_case_labels(keys, pad, None) + pad + "{\n")
+                )
+                bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None)
+                brk = ((pad1 + "break;\n") if al_equal(mode, "void") else "")
+                arm = (lbl + bstr + brk + pad + "}\n")
+                return xar_cpp_render_switch_clauses((None if al_truthy(is_else) else rem), mode, lvl, env, stbl, (has_def if al_truthy(has_def) else is_else), multi_ret, cons(arm, acc))
+
+# Build an `||`-joined C++20 equality test comparing `kv` against each non-integer `case` key.
+def xar_cpp_case_if_cond(kv, keys, acc):
+    if (not pairp(keys)):
+        return string_join(reverse(acc), " || ")
+    else:
+        return xar_cpp_case_if_cond(kv, tail(keys), cons(("al_equal(" + kv + ", " + xar_cpp_render_quote(head(keys)) + ")"), acc))
+
+# Emit C++20 `if / else if / else` arms for `(case ...)` forms with symbol, string, or mixed keys.
+def xar_cpp_render_case_if_clauses(kv, clauses, mode, lvl, env, stbl, is_first, multi_ret, acc):
+    if (clauses is None):
+        if (not al_equal(mode, "void")):
+            pad = xar_cpp_indent(lvl)
+            tail_2 = (
+                xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret)
+                if al_truthy(is_first)
+                else (pad + "} else {\n" + xar_cpp_emit_nil_fallback(mode, al_wrap((lvl + 1)), stbl, multi_ret) + pad + "}\n")
+            )
+            return bytes_concat(reverse(cons(tail_2, acc)))
+        elif al_truthy(is_first):
+            return bytes_concat(reverse(acc))
+        else:
+            return bytes_concat(reverse(cons((xar_cpp_indent(lvl) + "}\n"), acc)))
+    else:
+        cl = head(clauses)
+        rem = tail(clauses)
+        if (not pairp(cl)):
+            return xar_cpp_render_case_if_clauses(kv, rem, mode, lvl, env, stbl, is_first, multi_ret, acc)
+        else:
+            kpat = head(cl)
+            body = ([None] if (tail(cl) is None) else tail(cl))
+            is_else = xar_case_default_p(kpat)
+            pad = xar_cpp_indent(lvl)
+            keys = (None if al_truthy(is_else) else xar_case_keys(kpat))
+            if ((not al_truthy(is_else)) and (keys is None)):
+                return xar_cpp_render_case_if_clauses(kv, rem, mode, lvl, env, stbl, is_first, multi_ret, acc)
+            elif al_truthy(is_else):
+                if al_truthy(is_first):
+                    return bytes_concat(reverse(cons(xar_cpp_render_stmts(body, mode, lvl, env, stbl, multi_ret, None), acc)))
+                else:
+                    hdr = (pad + "} else {\n")
+                    bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None)
+                    return bytes_concat(reverse(cons((pad + "}\n"), cons(bstr, cons(hdr, acc)))))
+            else:
+                cstr = xar_cpp_case_if_cond(kv, keys, None)
+                hdr = (pad + ("if (" if al_truthy(is_first) else "} else if (") + cstr + ") {\n")
+                bstr = xar_cpp_render_stmts(body, mode, al_wrap((lvl + 1)), env, stbl, multi_ret, None)
+                return xar_cpp_render_case_if_clauses(kv, rem, mode, lvl, env, stbl, None, multi_ret, cons(bstr, cons(hdr, acc)))
+
+# Render `(case ...)` as a native C++20 `switch` for integer keys or `if / else if / else` for symbolic/mixed keys.
+def xar_cpp_render_case_stmt(key, clauses, mode, lvl, env, stbl, multi_ret):
+    pad = xar_cpp_indent(lvl)
+    kstr = xar_indent_cont(xar_cpp_render_expr(key, env, stbl), pad)
+    kv, env2 = xar_cpp_env_alloc(sym("__xar_case_k"), env)
+    if al_truthy(xar_cpp_case_all_int_p(clauses, {}, None)):
+        return (pad + "const auto " + kv + " = " + kstr + ";\n" + pad + "switch (al_int(" + kv + ")) {\n" + xar_cpp_render_switch_clauses(clauses, mode, al_wrap((lvl + 1)), env2, stbl, None, multi_ret, None) + pad + "}\n")
+    else:
+        return (pad + "const auto " + kv + " = " + kstr + ";\n" + xar_cpp_render_case_if_clauses(kv, clauses, mode, lvl, env2, stbl, True, multi_ret, None))
+
+# Render `(match ...)` in C++20 by binding the scrutinee once and emitting `std::get_if`/`al_get_if` chains.
+def xar_cpp_render_match_stmt(scrut, clauses, mode, lvl, env, stbl, multi_ret):
+    pad = xar_cpp_indent(lvl)
+    sstr = xar_indent_cont(xar_cpp_render_expr(scrut, env, stbl), pad)
+    is_adt = xar_match_adt_in_p(clauses, env, stbl)
+    mv, env2 = xar_cpp_env_alloc(sym("__xar_m"), env)
+    slt = (stbl.get(("__cpp_ltype_" + sstr)) if (symbolp(scrut) and (not (stbl is None))) else None)
+    stbl2 = (map_put(stbl, ("__cpp_ltype_" + mv), slt) if stringp(slt) else stbl)
+    mstr = xar_cpp_render_match_clauses(mv, clauses, mode, lvl, env2, stbl2, is_adt, multi_ret)
+    bind_s = (
+        (pad + "(void)(" + sstr + ");\n")
+        if (not al_truthy(xar_str_contains_p(mstr, mv)))
+        else (pad + "const auto& " + mv + " = " + sstr + ";\n")
+    )
+    return (bind_s + mstr)
+
+# Render `(recv-match ...)` in C++20 using `al_recv()` or `al_recv_timeout(...)`.
+def xar_cpp_render_recv_match_stmt(clauses, mode, lvl, env, stbl, multi_ret):
+    pcls, has_after, to_e, abody = xar_split_recv_clauses(clauses, None)
+    pad = xar_cpp_indent(lvl)
+    is_adt = xar_match_adt_in_p(pcls, env, stbl)
+    if (not al_truthy(has_after)):
+        mv, env2 = xar_cpp_env_alloc(sym("__xar_msg"), env)
+        return (pad + "const auto " + mv + " = al_recv(); // recv-match\n" + (
+            xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret)
+            if (pcls is None)
+            else xar_cpp_render_match_clauses(mv, pcls, mode, lvl, env2, stbl, is_adt, multi_ret)
+        ))
+    else:
+        msgv, env1 = xar_cpp_env_alloc(sym("__xar_msg"), env)
+        mv, env2 = xar_cpp_env_alloc(sym("__xar_m"), env1)
+        tstr = xar_cpp_render_expr(to_e, env, stbl)
+        pad1 = xar_cpp_indent(al_wrap((lvl + 1)))
+        astr = xar_cpp_render_stmts(abody, mode, al_wrap((lvl + 1)), env1, stbl, multi_ret, None)
+        mstr = (
+            xar_cpp_emit_nil_fallback(mode, al_wrap((lvl + 1)), stbl, multi_ret)
+            if (pcls is None)
+            else xar_cpp_render_match_clauses(mv, pcls, mode, al_wrap((lvl + 1)), env2, stbl, is_adt, multi_ret)
+        )
+        return (pad + "const auto " + msgv + " = al_recv_timeout(" + tstr + "); // recv-match\n" + pad + "if (al_is_null(" + msgv + ")) {\n" + astr + pad + "} else {\n" + ("" if (pcls is None) else (pad1 + "const auto " + mv + " = al_at(" + msgv + ", 1);\n")) + mstr + pad + "}\n")
+
+# Render a sequence of Alien body forms into C++20 statements in `ret`, `ret-typed`, or `void` mode.
+def xar_cpp_render_stmts(stmts, mode, lvl, env, stbl, multi_ret, acc):
+    if (stmts is None):
+        return bytes_concat(reverse(cons(xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret), acc)))
+    else:
+        cur = head(stmts)
+        rem = tail(stmts)
+        if pairp(rem):
+            s1 = (
+                (
+                    lambda pad:
+                        (pad + "{\n" + xar_cpp_render_stmts([cur], "void", al_wrap((lvl + 1)), env, stbl, None, None) + pad + "}\n")
+                )(xar_cpp_indent(lvl))
+                if al_truthy(xar_stmt_needs_block_p(cur, True))
+                else xar_cpp_render_stmts([cur], "void", lvl, env, stbl, None, None)
+            )
+            return xar_cpp_render_stmts(rem, mode, lvl, env, stbl, multi_ret, cons(s1, acc))
+        elif (pairp(cur) and symbolp(head(cur))):
+            hn = str(head(cur))
+            args = tail(cur)
+            if al_equal(hn, "progn"):
+                if (args is None):
+                    return bytes_concat(reverse(cons(xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret), acc)))
+                else:
+                    return xar_cpp_render_stmts(args, mode, lvl, env, stbl, multi_ret, acc)
+            elif al_equal(hn, "with-arena"):
+                pad = xar_cpp_indent(lvl)
+                cbody = ([None] if (args is None) else args)
+                return bytes_concat(
+                    reverse(
+                        cons(
+                            (pad + "// with-arena\n" + xar_cpp_render_stmts(cbody, mode, lvl, env, stbl, multi_ret, None)),
+                            acc
+                        )
+                    )
+                )
+            elif (al_truthy(xar_str_eq2(hn, "let", "par-let")) and pairp(args)):
+                bnds = head(args)
+                body = ([None] if (tail(args) is None) else tail(args))
+                is_par = al_equal(hn, "par-let")
+                pad = xar_cpp_indent(lvl)
+                if (not al_truthy(xar_proper_list_p(bnds))):
+                    return xar_cpp_render_stmts(body, mode, lvl, env, stbl, multi_ret, acc)
+                else:
+                    pbnds, env2, stbl2 = xar_cpp_let_prep_loop(bnds, body, env, env, stbl, None)
+                    cmt = ((pad + "// par-let\n") if al_truthy(is_par) else "")
+                    bstr = (cmt + xar_cpp_emit_let_bnds(pbnds, lvl, None))
+                    return xar_cpp_render_stmts(body, mode, lvl, env2, stbl2, multi_ret, cons(bstr, acc))
+            elif (al_equal(hn, "let*") and pairp(args)):
+                bnds = head(args)
+                body = ([None] if (tail(args) is None) else tail(args))
+                if (not al_truthy(xar_proper_list_p(bnds))):
+                    return xar_cpp_render_stmts(body, mode, lvl, env, stbl, multi_ret, acc)
+                else:
+                    env2, stbl2, bstr = xar_cpp_letstar_emit_loop(bnds, body, lvl, env, stbl, None)
+                    return xar_cpp_render_stmts(body, mode, lvl, env2, stbl2, multi_ret, cons(bstr, acc))
+            elif (al_truthy(xar_str_eq2(hn, "mv-let", "bind")) and pairp(args) and pairp(tail(args))):
+                vars = head(args)
+                prod = head(tail(args))
+                body = ([None] if (tail(tail(args)) is None) else tail(tail(args)))
+                env2, bstr = xar_cpp_emit_mvlet(vars, prod, lvl, env, stbl)
+                return xar_cpp_render_stmts(body, mode, lvl, env2, stbl, multi_ret, cons(bstr, acc))
+            elif al_equal(hn, "if"):
+                n = xar_proper_list_len(args)
+                if (n < 2):
+                    return bytes_concat(reverse(cons(xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret), acc)))
+                else:
+                    tst = head(args)
+                    thn = head(tail(args))
+                    els = (head(tail(tail(args))) if (n >= 3) else None)
+                    s = xar_cpp_render_if_chain(tst, thn, els, mode, lvl, env, stbl, True, multi_ret, None)
+                    return bytes_concat(reverse(cons(s, acc)))
+            elif al_equal(hn, "cond"):
+                return bytes_concat(reverse(cons(xar_cpp_render_cond_chain(args, mode, lvl, env, stbl, True, multi_ret, None), acc)))
+            elif al_equal(hn, "->>"):
+                return xar_cpp_render_stmts([xar_desugar_thread(args, env)], mode, lvl, env, stbl, multi_ret, acc)
+            elif (al_equal(hn, "case") and pairp(args)):
+                return bytes_concat(reverse(cons(xar_cpp_render_case_stmt(head(args), tail(args), mode, lvl, env, stbl, multi_ret), acc)))
+            elif (al_equal(hn, "match") and pairp(args)):
+                return bytes_concat(reverse(cons(xar_cpp_render_match_stmt(head(args), tail(args), mode, lvl, env, stbl, multi_ret), acc)))
+            elif (al_equal(hn, "recv-match") and pairp(args)):
+                return bytes_concat(reverse(cons(xar_cpp_render_recv_match_stmt(args, mode, lvl, env, stbl, multi_ret), acc)))
+            elif al_equal(hn, "error"):
+                pad = xar_cpp_indent(lvl)
+                vals = xar_cpp_render_expr_list(args, env, stbl, None)
+                arg_s = al_list_head_or(vals, "\"error\"")
+                return bytes_concat(reverse(cons((pad + "throw std::runtime_error(al_str(" + arg_s + "));\n"), acc)))
+            elif (al_equal(hn, "setq") and al_num_eq(xar_proper_list_len(args), 2) and symbolp(head(args))):
+                pad = xar_cpp_indent(lvl)
+                vnm = xar_cpp_env_lookup(str(head(args)), env, stbl)
+                val = xar_indent_cont(xar_cpp_render_expr(head(tail(args)), env, stbl), pad)
+                asgn = (pad + vnm + " = " + val + ";\n")
+                tail_2 = ("" if al_equal(mode, "void") else (pad + "return " + vnm + ";\n"))
+                return bytes_concat(reverse(cons((asgn + tail_2), acc)))
+            elif (al_equal(hn, "while") and pairp(args)):
+                pad = xar_cpp_indent(lvl)
+                cstr = xar_indent_cont(xar_cpp_render_cond(head(args), env, stbl), pad)
+                bstr = xar_cpp_render_stmts(tail(args), "void", al_wrap((lvl + 1)), env, stbl, None, None)
+                loop_s = (pad + "while (" + cstr + ") {\n" + bstr + pad + "}\n")
+                tail_2 = ("" if al_equal(mode, "void") else xar_cpp_emit_nil_fallback(mode, lvl, stbl, multi_ret))
+                return bytes_concat(reverse(cons((loop_s + tail_2), acc)))
+            elif al_equal(hn, "catch-return"):
+                pad = xar_cpp_indent(lvl)
+                cbody = ([None] if (args is None) else args)
+                stbl_any = (None if (stbl is None) else map_put(stbl, "__cpp_cur_ret_ty", None))
+                bstr = xar_cpp_render_stmts(cbody, "ret", al_wrap((lvl + 1)), env, stbl_any, None, None)
+                call = ("al_catch_return([&]() -> AlVal {\n" + bstr + pad + "})")
+                return bytes_concat(reverse(cons(xar_cpp_emit_ret_str(call, mode, lvl, multi_ret), acc)))
+            elif al_equal(hn, "return-val"):
+                pad = xar_cpp_indent(lvl)
+                vstr = (
+                    "nullptr"
+                    if (args is None)
+                    else xar_indent_cont(xar_cpp_render_expr(head(args), env, stbl), pad)
+                )
+                return bytes_concat(reverse(cons((pad + "al_return_val(" + vstr + ");\n"), acc)))
+            elif al_equal(hn, "values"):
+                vals = xar_cpp_render_expr_list(args, env, stbl, None)
+                n = xar_proper_list_len(vals)
+                pad = xar_cpp_indent(lvl)
+                if al_equal(mode, "void"):
+                    return bytes_concat(reverse(cons((pad + "(void)al_values(" + xar_indent_cont(string_join(vals, ", "), pad) + ");\n"), acc)))
+                elif al_num_eq(n, 0):
+                    return bytes_concat(reverse(cons((pad + "return nullptr;\n"), acc)))
+                elif al_num_eq(n, 1):
+                    return bytes_concat(reverse(cons((pad + "return " + xar_indent_cont(head(vals), pad) + ";\n"), acc)))
+                elif al_truthy(multi_ret):
+                    return bytes_concat(
+                        reverse(
+                            cons(
+                                (pad + "return std::make_tuple(" + xar_indent_cont(string_join(vals, ", "), pad) + ");\n"),
+                                acc
+                            )
+                        )
+                    )
+                else:
+                    return bytes_concat(reverse(cons((pad + "return al_values(" + xar_indent_cont(string_join(vals, ", "), pad) + ");\n"), acc)))
+            else:
+                estr = (
+                    xar_cpp_render_expr(cur, env, stbl)
+                    if al_equal(mode, "void")
+                    else xar_cpp_render_ret_expr(cur, env, stbl)
+                )
+                return bytes_concat(reverse(cons(xar_cpp_emit_ret_str(estr, mode, lvl, multi_ret), acc)))
+        else:
+            estr = (
+                xar_cpp_render_expr(cur, env, stbl)
+                if al_equal(mode, "void")
+                else xar_cpp_render_ret_expr(cur, env, stbl)
+            )
+            return bytes_concat(reverse(cons(xar_cpp_emit_ret_str(estr, mode, lvl, multi_ret), acc)))
+
+# Bind function or lambda parameters into C++20 scope, emitting `auto` for untyped params and typed C++20 names when annotated.
+def xar_cpp_bind_params_loop(ps, is_macro, env, stbl, acc_n, acc_t, acc_p, acc_u):
+    kw = xar_env_kw(env)
+    if (ps is None):
+        return (reverse(acc_n), reverse(acc_t), None, reverse(acc_p), reverse(acc_u), env)
+    elif (al_truthy(is_macro) and
+        pairp(ps) and
+        symbolp(head(ps)) and
+        al_equal(string_downcase(str(head(ps))), "&rest")):
+        if pairp(tail(ps)):
+            sym_2, has_ty, ty, has_pred, pred = xar_split_typed_param(head(tail(ps)))
+            nm, env2 = xar_cpp_env_alloc_wild(sym_2, env)
+            tys = (xar_cpp_render_type(ty, kw, env, stbl) if al_truthy(has_ty) else "auto")
+            nacc_p = (cons(pred, acc_p) if al_truthy(has_pred) else acc_p)
+            return (reverse(cons(nm, acc_n)), reverse(cons(tys, acc_t)), True, reverse(nacc_p), reverse(acc_u), env2)
+        else:
+            return (reverse(acc_n), reverse(acc_t), None, reverse(acc_p), reverse(acc_u), env)
+    elif pairp(ps):
+        sym_2, has_ty, ty, has_pred, pred = xar_split_typed_param(head(ps))
+        nm, env2 = xar_cpp_env_alloc_wild(sym_2, env)
+        tys = (xar_cpp_render_type(ty, kw, env, stbl) if al_truthy(has_ty) else "auto")
+        nacc_p = (cons(pred, acc_p) if al_truthy(has_pred) else acc_p)
+        nacc_u = (
+            cons((nm + ": " + str(ty)), acc_u)
+            if (al_truthy(has_ty) and al_truthy(xar_ty_is_unique_p(ty)))
+            else acc_u
+        )
+        return xar_cpp_bind_params_loop(tail(ps), is_macro, env2, stbl, cons(nm, acc_n), cons(tys, acc_t), nacc_p, nacc_u)
+    elif symbolp(ps):
+        nm, env2 = xar_cpp_env_alloc_wild(ps, env)
+        return (reverse(cons(nm, acc_n)), reverse(cons("auto", acc_t)), is_macro, reverse(acc_p), reverse(acc_u), env2)
+    else:
+        return (reverse(acc_n), reverse(acc_t), None, reverse(acc_p), reverse(acc_u), env)
+
+# Bind a parameter list in a fresh local used-set before merging top-level reservations so params shadow globals cleanly.
+def xar_cpp_bind_params(params, is_macro, env0, stbl):
+    top_used = xar_env_used(env0)
+    param_env0 = xar_env_with_used(env0, {})
+    pnames, ptypes, has_rest, preqs, uniq_ps, env1_raw = xar_cpp_bind_params_loop(params, is_macro, param_env0, stbl, None, None, None, None)
+    env1 = xar_env_with_used(env1_raw, xar_merge_used_loop(map_keys(top_used), xar_env_used(env1_raw)))
+    return (pnames, ptypes, has_rest, preqs, uniq_ps, env1)
+
+# Record rendered C++20 parameter types in `stbl` so `match` knows static `std::variant` and struct scrutinees.
+def xar_cpp_record_param_types(pnames, ptypes, stbl):
+    if ((pnames is None) or (ptypes is None)):
+        return stbl
+    else:
+        nm = head(pnames)
+        ty = head(ptypes)
+        return xar_cpp_record_param_types(tail(pnames), tail(ptypes), (
+            map_put(stbl, ("__cpp_ltype_" + nm), ty)
+            if (stringp(ty) and
+                (not al_equal(ty, "auto")) and
+                (not al_equal(ty, "AlVal")) and
+                (not al_equal(nm, "_")))
+            else stbl
+        ))
+
+# Format bound parameter names and C++20 types, emitting `const std::vector<AlVal>& nm` for variadic macro `&rest` params and unnamed types for `_`.
+def xar_cpp_fmt_params(pnames, ptypes, has_rest, acc):
+    if (pnames is None):
+        return string_join(reverse(acc), ", ")
+    else:
+        nm = head(pnames)
+        ty = head(ptypes)
+        is_last = al_bool((tail(pnames) is None))
+        entry = (("const std::vector<AlVal>&" + ("" if al_equal(nm, "_") else (" " + nm))) if (al_truthy(has_rest) and al_truthy(is_last)) else (ty if al_equal(nm, "_") else (ty + " " + nm)))
+        return xar_cpp_fmt_params(tail(pnames), tail(ptypes), has_rest, cons(entry, acc))
+
+# Emit `al_assert(..., kind);` statements for function `requires` preconditions or `ensures` postconditions.
+def xar_cpp_render_contract_asserts(exprs, kind, env, stbl, acc):
+    if (exprs is None):
+        return bytes_concat(reverse(acc))
+    else:
+        es = xar_cpp_render_cond(head(exprs), env, stbl)
+        line = ("  al_assert(" + es + ", \"" + kind + "\");\n")
+        return xar_cpp_render_contract_asserts(tail(exprs), kind, env, stbl, cons(line, acc))
+
+# Emit C++20 `// kind: expr` comments for `decreases` measures or multi-return `ensures` contracts.
+def xar_cpp_render_contract_comments(exprs, kind, env, stbl, acc):
+    if (exprs is None):
+        return bytes_concat(reverse(acc))
+    else:
+        es = xar_sanitize_comment(xar_cpp_render_expr(head(exprs), env, stbl), None)
+        line = ("  // " + kind + ": " + es + "\n")
+        return xar_cpp_render_contract_comments(tail(exprs), kind, env, stbl, cons(line, acc))
+
+# Render the prototype line for a C++20 function (used for automatic forward declarations of mutually recursive fns).
+def xar_cpp_render_defun_proto(form, kind_tag, env0, stbl):
+    _fn_sym, fn_raw, tparams0 = xar_split_fn_hdr(head(tail(form)))
+    tparams, evars = xar_partition_tparams(tparams0)
+    params = head(tail(tail(form)))
+    rest = tail(tail(tail(form)))
+    kw = xar_env_kw(env0)
+    cm = xar_env_curmod(env0)
+    fn_name = xar_cpp_fn_name_for(fn_raw, cm, kw)
+    mod_ctx = xar_env_to_mod_ctx(env0)
+    if (not ((params is None) or pairp(params) or symbolp(params))):
+        return ""
+    else:
+        tvars, tpset = xar_disambig_tparams(tparams, kw, True)
+        tdecl = xar_cpp_fmt_tparams_decl(tvars, None)
+        evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
+        stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+        has_ret, raw_ret, _hc, _cs, _rq, _en, _dc, body = xar_split_defun_parts_ev(rest, evset)
+        ret_ty_expr, _hrp, _rpred = (
+    xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
+    if al_truthy(has_ret)
+    else (None, None, None)
+)
+        pnames, ptypes, has_rest, _pr, _up, env1 = xar_cpp_bind_params(params, al_equal(kind_tag, "macro"), env0, stbl_tp)
+        inferred_mv = (0 if al_truthy(has_ret) else xar_go_body_values_arity(body))
+        ret_ann = (xar_cpp_render_ret_type_tp(ret_ty_expr, kw, env1, stbl_tp, tpset) if al_truthy(has_ret) else ("auto" if (inferred_mv >= 2) else "AlVal"))
+        pstr = xar_cpp_fmt_params(pnames, ptypes, has_rest, None)
+        return (tdecl + "[[nodiscard]] " + ret_ann + " " + fn_name + "(" + pstr + ");\n")
+
+# Pure scan testing whether symbol `target-raw` appears anywhere inside `expr` (ignoring quoted data).
+def xar_cpp_form_refs_sym_p(target_raw, expr):
+    if symbolp(expr):
+        return al_equal(str(expr), target_raw)
+    elif (not pairp(expr)):
+        return None
+    elif (symbolp(head(expr)) and
+        (al_eq(head(expr), sym("quote")) or al_eq(head(expr), sym("quasiquote")))):
+        return None
+    else:
+        return al_or(
+            xar_cpp_form_refs_sym_p(target_raw, head(expr)),
+            lambda: xar_cpp_form_refs_sym_p(target_raw, tail(expr))
+        )
+
+# Collect forward declarations only for functions in `forms` that are referenced by an earlier code form in the same scope.
+def xar_cpp_collect_fwd_decls_loop(forms, seen_earlier, env, stbl, acc):
+    if (forms is None):
+        if (acc is None):
+            return ""
+        else:
+            return (bytes_concat(reverse(acc)) + "\n")
+    else:
+        f = head(forms)
+        rem = tail(forms)
+        skip_seen = (
+            pairp(f) and
+            (symbolp(head(f)) and (al_eq(head(f), sym("export")) or al_eq(head(f), sym("import"))))
+        )
+        next_seen = (seen_earlier if al_truthy(skip_seen) else cons(f, seen_earlier))
+        if (pairp(f) and
+            symbolp(head(f)) and
+            (xar_proper_list_len(f) >= 3) and
+            (al_eq(head(f), sym("def")) or
+                al_eq(head(f), sym("defun")) or
+                al_eq(head(f), sym("def-")) or
+                al_eq(head(f), sym("defun-local"))) and
+            al_truthy(xar_fn_hdr_p(head(tail(f))))):
+            _fsym, fraw, _tps = xar_split_fn_hdr(head(tail(f)))
+            needs_fwd = xar_cpp_form_refs_sym_p(fraw, seen_earlier)
+            ktag = ("local" if (al_eq(head(f), sym("def-")) or al_eq(head(f), sym("defun-local"))) else "pub")
+            proto = (xar_cpp_render_defun_proto(f, ktag, env, stbl) if al_truthy(needs_fwd) else "")
+            acc2 = (cons(proto, acc) if (al_len(proto) > 0) else acc)
+            return xar_cpp_collect_fwd_decls_loop(rem, next_seen, env, stbl, acc2)
+        else:
+            return xar_cpp_collect_fwd_decls_loop(rem, next_seen, env, stbl, acc)
+
+# Render a top-level or namespace `def`/`defun`/`def-`/`defmacro` as a clean C++20 function or `inline const auto`.
+def xar_cpp_render_defun_env(form, kind_tag, env0, stbl):
+    _fn_sym, fn_raw, tparams0 = xar_split_fn_hdr(head(tail(form)))
+    tparams, evars = xar_partition_tparams(tparams0)
+    params = head(tail(tail(form)))
+    rest = tail(tail(tail(form)))
+    kw = xar_env_kw(env0)
+    cm = xar_env_curmod(env0)
+    fn_name = xar_cpp_fn_name_for(fn_raw, cm, kw)
+    mod_ctx = xar_env_to_mod_ctx(env0)
+    tvars, tpset = xar_disambig_tparams(tparams, kw, True)
+    tdecl = xar_cpp_fmt_tparams_decl(tvars, None)
+    evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
+    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    if (not ((params is None) or pairp(params) or symbolp(params))):
+        return ("inline const auto " + fn_name + " = " + xar_cpp_render_expr(params, env0, stbl) + ";\n\n")
+    else:
+        has_ret, raw_ret, has_cap, cap_spec, reqs0, ens0, decs, body = xar_split_defun_parts_ev(rest, evset)
+        ret_ty_expr, has_rpred, rpred = (
+    xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
+    if al_truthy(has_ret)
+    else (None, None, None)
+)
+        pnames, ptypes, has_rest, param_reqs, uniq_ps, env1 = xar_cpp_bind_params(params, al_equal(kind_tag, "macro"), env0, stbl_tp)
+        stbl_fn = xar_cpp_record_param_types(pnames, ptypes, stbl_tp)
+        reqs = xar_append_fast(param_reqs, reqs0)
+        ens = (cons(rpred, ens0) if al_truthy(has_rpred) else ens0)
+        inferred_mv = (0 if al_truthy(has_ret) else xar_go_body_values_arity(body))
+        multi_ret = al_or(
+            (xar_cpp_multi_ret_ty_p(ret_ty_expr) if al_truthy(has_ret) else None),
+            lambda: al_bool((inferred_mv >= 2))
+        )
+        ret_ann = (xar_cpp_render_ret_type_tp(ret_ty_expr, kw, env1, stbl_fn, tpset) if al_truthy(has_ret) else ("auto" if (inferred_mv >= 2) else "AlVal"))
+        ret_mode = (
+            "ret"
+            if (al_equal(ret_ann, "AlVal") or al_equal(ret_ann, "auto") or al_num_eq(al_len(ret_ann), 0))
+            else "ret-typed"
+        )
+        stbl_body = (
+            map_put(stbl_fn, "__cpp_cur_ret_ty", ret_ann)
+            if (al_equal(ret_mode, "ret-typed") and (not al_truthy(multi_ret)))
+            else map_put(stbl_fn, "__cpp_cur_ret_ty", None)
+        )
+        uniq_all = (
+            xar_append_fast(uniq_ps, [("-> " + str(ret_ty_expr))])
+            if (al_truthy(has_ret) and al_truthy(xar_ty_is_unique_p(ret_ty_expr)))
+            else uniq_ps
+        )
+        cap_s = (xar_fmt_cap_spec(cap_spec) if al_truthy(has_cap) else (string_join(evars, " ") if (not (evars is None)) else None))
+        kind_cmt = ("// local\n" if al_equal(kind_tag, "local") else ("// macro\n" if al_equal(kind_tag, "macro") else ""))
+        cap_cmt = ("" if (cap_s is None) else ("/* effects: " + xar_sanitize_comment(cap_s, True) + " */\n"))
+        uniq_cmt = (
+            ""
+            if (uniq_all is None)
+            else ("// !unique: " + xar_sanitize_comment(string_join(uniq_all, ", "), None) + "\n")
+        )
+        dec_s = xar_cpp_render_contract_comments(decs, "decreases", env1, stbl_fn, None)
+        req_s = xar_cpp_render_contract_asserts(reqs, "requires", env1, stbl_fn, None)
+        pstr = xar_cpp_fmt_params(pnames, ptypes, has_rest, None)
+        bstr = (xar_cpp_render_stmts(body, ret_mode, 1, env1, stbl_body, multi_ret, None) if (ens is None) else ((xar_cpp_render_contract_comments(ens, "ensures", env1, stbl_fn, None) + xar_cpp_render_stmts(body, ret_mode, 1, env1, stbl_body, multi_ret, None)) if al_truthy(multi_ret) else (
+            lambda res_nm, env_ens:
+                (
+                    lambda res_bind:
+                        (res_bind + xar_cpp_render_contract_asserts(ens, "ensures", env_ens, stbl_fn, None) + "  return " + res_nm + ";\n")
+                )((
+                        ("  const auto " + res_nm + " = " + xar_cpp_render_ret_expr(head(body), env1, stbl_body) + ";\n")
+                        if ((tail(body) is None) and (not al_truthy(xar_cpp_compound_form_p(head(body)))))
+                        else ("  const auto " + res_nm + " = [&]() -> " + ret_ann + " {\n" + xar_cpp_render_stmts(body, ret_mode, 2, env1, stbl_body, None, None) + "  }();\n")
+                    ))
+        )(*(xar_cpp_env_alloc(sym("result"), env1)))))
+        return (kind_cmt + cap_cmt + uniq_cmt + tdecl + "[[nodiscard]] " + ret_ann + " " + fn_name + "(" + pstr + ") {\n" + dec_s + req_s + bstr + "}\n\n")
+
+# Prepare deduplicated C++20 struct field names, constructor param names, and field types, wrapping self-recursive fields in `std::shared_ptr`.
+def xar_cpp_prep_struct_fields(fields, env, stbl, kw, slow, tpset, acc_fn, acc_pn, acc_t, seen_f):
+    if (fields is None):
+        return (reverse(acc_fn), reverse(acc_pn), reverse(acc_t))
+    else:
+        fsym, has_ty, ty = xar_split_typed_item(head(fields))
+        fbase = xar_cpp_sanitize_ident(str(fsym), kw)
+        fnm = (xar_mangle_fresh(fbase, 2, seen_f, seen_f) if (fbase in seen_f) else fbase)
+        pnm = fnm
+        fty0 = (xar_cpp_render_type_tp(ty, kw, env, stbl, tpset) if al_truthy(has_ty) else "AlVal")
+        is_self = (
+            (
+                al_bool((not (slow is None))) and
+                (
+                    (symbolp(ty) and al_equal(string_downcase(str(ty)), slow)) or
+                    (pairp(ty) and (symbolp(head(ty)) and al_equal(string_downcase(str(head(ty))), slow)))
+                )
+            )
+            if al_truthy(has_ty)
+            else None
+        )
+        fty = (("std::shared_ptr<" + fty0 + ">") if al_truthy(is_self) else fty0)
+        return xar_cpp_prep_struct_fields(tail(fields), env, stbl, kw, slow, tpset, cons(fnm, acc_fn), cons(pnm, acc_pn), cons(fty, acc_t), map_put(seen_f, fnm, True))
+
+# Format C++20 struct member declarations as 2-space indented `Type field;` lines.
+def xar_cpp_struct_field_lines(fnames, ftypes, acc):
+    if (fnames is None):
+        return bytes_concat(reverse(acc))
+    else:
+        return xar_cpp_struct_field_lines(tail(fnames), tail(ftypes), cons(("  " + head(ftypes) + " " + head(fnames) + ";\n"), acc))
+
+# Format constructor parameter declarations as comma-separated `Type name` pairs for C++20 `make_*` helpers.
+def xar_cpp_ctor_params(pnames, ftypes, acc):
+    if (pnames is None):
+        return string_join(reverse(acc), ", ")
+    else:
+        return xar_cpp_ctor_params(tail(pnames), tail(ftypes), cons((head(ftypes) + " " + head(pnames)), acc))
+
+# Format brace-initializer arguments as comma-separated `std::move(param)` items for C++20 constructors.
+def xar_cpp_ctor_inits(pnames, acc):
+    if (pnames is None):
+        return string_join(reverse(acc), ", ")
+    else:
+        return xar_cpp_ctor_inits(tail(pnames), cons(("std::move(" + head(pnames) + ")"), acc))
+
+# Render `(struct ...)` / `(defstruct ...)` as a C++20 `struct Name { ... };` plus an inline `make_name` constructor unless user-defined.
+def xar_cpp_render_defstruct_env(form, env, stbl):
+    _ssym, sname_raw, tparams = xar_split_type_hdr(head(tail(form)))
+    kw = xar_env_kw(env)
+    cm = xar_env_curmod(env)
+    slow = string_downcase(sname_raw)
+    cname = xar_cpp_decl_pascal(sname_raw, cm, stbl, kw)
+    tvars, tpset = xar_disambig_tparams(tparams, kw, True)
+    tdecl = xar_cpp_fmt_tparams_decl(tvars, None)
+    tuse = xar_cpp_fmt_tparams_use(tvars)
+    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    fields = xar_struct_fields_ctx(form, stbl_tp, ({} if (tpset is None) else tpset), xar_env_to_mod_ctx(env))
+    fnames, pnames, ftypes = xar_cpp_prep_struct_fields(fields, env, stbl_tp, kw, slow, tpset, None, None, None, {})
+    sdef = (
+        (tdecl + "struct " + cname + " {};\n\n")
+        if (fnames is None)
+        else (tdecl + "struct " + cname + " {\n" + xar_cpp_struct_field_lines(fnames, ftypes, None) + "};\n\n")
+    )
+    make_raw = ("make-" + sname_raw)
+    user_has_make = al_bool((not (xar_env_rmap(env).get(make_raw) is None)))
+    make_fn = xar_cpp_sanitize_ident(make_raw, kw)
+    ctor = (
+        ""
+        if al_truthy(user_has_make)
+        else (tdecl + "[[nodiscard]] inline " + cname + tuse + " " + make_fn + "(" + xar_cpp_ctor_params(pnames, ftypes, None) + ") {\n" + "  return " + cname + tuse + "{" + xar_cpp_ctor_inits(pnames, None) + "};\n" + "}\n\n")
+    )
+    return (sdef + ctor)
+
+# Test whether any variant field in a `(data ...)` / `(deftype ...)` form directly references `tlow` (self-recursive ADT).
+def xar_cpp_fields_ref_self_p(fields, tlow):
+    if (not pairp(fields)):
+        return None
+    else:
+        _fs, has_ty, ty = xar_split_typed_item(head(fields))
+        if (al_truthy(has_ty) and
+            ((symbolp(ty) and al_equal(string_downcase(str(ty)), tlow)) or
+                (pairp(ty) and symbolp(head(ty)) and al_equal(string_downcase(str(head(ty))), tlow)))):
+            return True
+        else:
+            return xar_cpp_fields_ref_self_p(tail(fields), tlow)
+
+# Test whether any variant of an ADT is self-recursive.
+def xar_cpp_data_is_self_rec_p(variants, tlow):
+    if (not pairp(variants)):
+        return None
+    else:
+        v = head(variants)
+        if (pairp(v) and al_truthy(xar_cpp_fields_ref_self_p(tail(v), tlow))):
+            return True
+        else:
+            return xar_cpp_data_is_self_rec_p(tail(variants), tlow)
+
+# Collect variant type expressions (`Variant` or `Variant<A>`) for `using Name = std::variant<...>;`.
+def xar_cpp_data_variant_types(variants, tname, tvars, cm, stbl, kw, single_same, acc):
+    if (variants is None):
+        return reverse(acc)
+    else:
+        v = head(variants)
+        vraw = (str(head(v)) if pairp(v) else str(v))
+        vname0 = xar_cpp_decl_pascal(vraw, cm, stbl, kw)
+        vname = ((vname0 + "Variant") if ((not al_truthy(single_same)) and al_equal(vname0, tname)) else vname0)
+        tuse = xar_cpp_fmt_tparams_use(tvars)
+        return xar_cpp_data_variant_types(tail(variants), tname, tvars, cm, stbl, kw, single_same, cons((vname + tuse), acc))
+
+# Emit forward `struct Variant;` declarations for self-recursive C++20 `std::variant` ADTs.
+def xar_cpp_render_data_fwd_decls(variants, tname, tvars, cm, stbl, kw, acc):
+    if (variants is None):
+        return bytes_concat(reverse(acc))
+    else:
+        v = head(variants)
+        vraw = (str(head(v)) if pairp(v) else str(v))
+        vname0 = xar_cpp_decl_pascal(vraw, cm, stbl, kw)
+        vname = ((vname0 + "Variant") if al_equal(vname0, tname) else vname0)
+        tdecl = xar_cpp_fmt_tparams_decl(tvars, None)
+        return xar_cpp_render_data_fwd_decls(tail(variants), tname, tvars, cm, stbl, kw, cons((tdecl + "struct " + vname + ";\n"), acc))
+
+# Render each `(data ...)` / `(deftype ...)` ADT variant as a C++20 `struct` definition.
+def xar_cpp_render_data_variants(variants, env, tname, tlow, tvars, tpset, stbl, kw, single_same, acc):
+    if (variants is None):
+        return bytes_concat(reverse(acc))
+    else:
+        v = head(variants)
+        vraw = (str(head(v)) if pairp(v) else str(v))
+        vname0 = xar_cpp_decl_pascal(vraw, xar_env_curmod(env), stbl, kw)
+        vname = ((vname0 + "Variant") if ((not al_truthy(single_same)) and al_equal(vname0, tname)) else vname0)
+        fields = (tail(v) if pairp(v) else None)
+        tdecl = xar_cpp_fmt_tparams_decl(tvars, None)
+        fnames, _pnames, ftypes = xar_cpp_prep_struct_fields(fields, env, stbl, kw, tlow, tpset, None, None, None, {})
+        vdef = (
+            (tdecl + "struct " + vname + " {};\n\n")
+            if (fnames is None)
+            else (tdecl + "struct " + vname + " {\n" + xar_cpp_struct_field_lines(fnames, ftypes, None) + "};\n\n")
+        )
+        return xar_cpp_render_data_variants(tail(variants), env, tname, tlow, tvars, tpset, stbl, kw, single_same, cons(vdef, acc))
+
+# Render an algebraic `(data ...)` / `(deftype ...)` type as variant structs + `using Name = std::variant<...>;`.
+def xar_cpp_render_data_env(form, env, stbl):
+    _tsym, tname_raw, tparams = xar_split_type_hdr(head(tail(form)))
+    kw = xar_env_kw(env)
+    cm = xar_env_curmod(env)
+    tlow = string_downcase(tname_raw)
+    tname = xar_cpp_decl_pascal(tname_raw, cm, stbl, kw)
+    tvars, tpset = xar_disambig_tparams(tparams, kw, True)
+    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    tdecl = xar_cpp_fmt_tparams_decl(tvars, None)
+    vs = tail(tail(form))
+    single_same = (
+        (
+            (
+                lambda v0:
+                    (
+                        lambda vraw:
+                            al_equal(xar_cpp_decl_pascal(vraw, cm, stbl, kw), tname)
+                    )((str(head(v0)) if pairp(v0) else str(v0)))
+            )(head(vs))
+            if (tail(vs) is None)
+            else None
+        )
+        if pairp(vs)
+        else None
+    )
+    is_rec = (xar_cpp_data_is_self_rec_p(vs, tlow) if (not al_truthy(single_same)) else None)
+    vtypes = xar_cpp_data_variant_types(vs, tname, tvars, cm, stbl, kw, single_same, None)
+    alias_def = (
+        ""
+        if al_truthy(single_same)
+        else (tdecl + "using " + tname + " = std::variant<" + string_join(vtypes, ", ") + ">;\n\n")
+    )
+    vdefs = xar_cpp_render_data_variants(vs, env, tname, tlow, tvars, tpset, stbl_tp, kw, single_same, None)
+    if al_truthy(is_rec):
+        return (xar_cpp_render_data_fwd_decls(vs, tname, tvars, cm, stbl, kw, None) + alias_def + vdefs)
+    else:
+        return (vdefs + alias_def)
+
+# Render a `(type Alias Target)` or generic `(type (Alias tp1 ...) Target)` declaration as a C++20 `using` alias.
+def xar_cpp_render_type_alias_env(form, env, stbl):
+    _tsym, tname_raw, tparams = xar_split_type_hdr(head(tail(form)))
+    kw = xar_env_kw(env)
+    cname = xar_cpp_decl_pascal(tname_raw, xar_env_curmod(env), stbl, kw)
+    tvars, tpset = xar_disambig_tparams(tparams, kw, True)
+    tdecl = xar_cpp_fmt_tparams_decl(tvars, None)
+    stbl_tp = xar_stbl_with_tpset(stbl, tpset)
+    rhs = xar_cpp_render_type_tp(head(tail(tail(form))), kw, env, stbl_tp, tpset)
+    return (tdecl + "using " + cname + " = " + rhs + ";\n\n")
+
+# Render `(import ...)` forms as clean C++20 `// import ...` / `// using ...` comments.
+def xar_cpp_render_import(args, kw):
+    if ((args is None) or (not symbolp(head(args)))):
+        return ""
+    else:
+        mraw = str(head(args))
+        ns = xar_cpp_fmt_mod_path(mraw, kw)
+        has_al, alias, has_on, onlys = xar_parse_import_opts(tail(args), None, None, None, None)
+        if (al_truthy(has_on) and al_truthy(xar_proper_list_p(onlys))):
+            return ("// using " + xar_sanitize_comment((ns + "::{" + string_join(xar_export_names(onlys, None), ", ") + "}"), None) + "\n")
+        elif al_truthy(has_al):
+            return ("// namespace " + xar_sanitize_comment((xar_cpp_sanitize_ident(str(alias), kw) + " = " + ns), None) + "  (import " + xar_sanitize_comment(mraw, None) + ")\n")
+        else:
+            return ("// using namespace " + xar_sanitize_comment(ns, None) + "  (import " + xar_sanitize_comment(mraw, None) + ")\n")
+
+# Render a `(module ...)` block as a C++20 `namespace mod::path { ... }  // namespace mod::path` block.
+def xar_cpp_render_module_env(form, env, stbl, annotate, docmap, doc_pfx):
+    mname = str(head(tail(form)))
+    mlow = string_downcase(mname)
+    kw = xar_env_kw(env)
+    ns = xar_cpp_fmt_mod_path(mname, kw)
+    body = tail(tail(form))
+    menv0 = xar_env_with_mod(xar_env_with_used(xar_cpp_env_empty(stbl), xar_env_used(env)), mlow, {}, {})
+    menv = xar_cpp_env_seed_top_defs(body, menv0)
+    fwds = xar_cpp_collect_fwd_decls_loop(body, None, menv, stbl, None)
+    bstr = xar_cpp_render_top_loop(body, stbl, annotate, menv, docmap, doc_pfx, 0, None)
+    return ("namespace " + ns + " {\n\n" + fwds + bstr + "}  // namespace " + ns + "\n\n")
+
+# Dispatch a top-level or namespace form to its C++20 renderer, wrapping bare expressions in static init lambdas.
+def xar_cpp_render_top_form(f, env, stbl, annotate, docmap, doc_pfx, idx):
+    if (pairp(f) and symbolp(head(f))):
+        hn = str(head(f))
+        flen = xar_proper_list_len(f)
+        kw = xar_env_kw(env)
+        if ((flen >= 3) and
+            (((al_equal(hn, "defun") or
+                        al_equal(hn, "defun-local") or
+                        al_equal(hn, "def") or
+                        al_equal(hn, "def-")) and
+                    al_truthy(xar_fn_hdr_p(head(tail(f))))) or
+                (al_equal(hn, "defmacro") and symbolp(head(tail(f)))))):
+            ktag = ("local" if al_truthy(xar_str_eq2(hn, "defun-local", "def-")) else ("macro" if al_equal(hn, "defmacro") else "pub"))
+            return xar_cpp_render_defun_env(f, ktag, env, stbl)
+        elif (al_truthy(xar_str_eq2(hn, "defstruct", "struct")) and
+            (flen >= 2) and
+            (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
+            return xar_cpp_render_defstruct_env(f, env, stbl)
+        elif (al_truthy(xar_str_eq2(hn, "data", "deftype")) and
+            (flen >= 2) and
+            (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
+            return xar_cpp_render_data_env(f, env, stbl)
+        elif (al_equal(hn, "type") and
+            (flen >= 3) and
+            (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
+            return xar_cpp_render_type_alias_env(f, env, stbl)
+        elif (al_equal(hn, "defvar") and (flen >= 2) and symbolp(head(tail(f)))):
+            vnm = xar_cpp_sanitize_ident(str(head(tail(f))), kw)
+            vval = (xar_cpp_render_expr(head(tail(tail(f))), env, stbl) if (flen >= 3) else "nullptr")
+            return ("inline auto " + vnm + " = " + vval + ";\n\n")
+        elif al_equal(hn, "export"):
+            return ("// export: " + xar_sanitize_comment(string_join(xar_export_names(tail(f), None), ", "), None) + "\n\n")
+        elif al_equal(hn, "import"):
+            return xar_cpp_render_import(tail(f), kw)
+        elif (al_equal(hn, "module") and (flen >= 2) and symbolp(head(tail(f)))):
+            cpfx = (("m:" + str(idx) + ":") if al_equal(doc_pfx, "t:") else "")
+            return xar_cpp_render_module_env(f, env, stbl, annotate, docmap, cpfx)
+        else:
+            return ("static const auto __xar_init_" + str(idx) + " = [&]() -> int {\n" + xar_cpp_render_stmts([f], "void", 1, env, stbl, None, None) + "  return 0;\n}();\n\n")
+    else:
+        return ("static const auto __xar_init_" + str(idx) + " = [&]() -> int {\n" + xar_cpp_render_stmts([f], "void", 1, env, stbl, None, None) + "  return 0;\n}();\n\n")
+
+# Walk top-level or namespace forms in order, applying imports and prepending `///` docblocks and optional `--annotate` lines.
+def xar_cpp_render_top_loop(forms, stbl, annotate, env, docmap, doc_pfx, idx, acc):
+    if (forms is None):
+        return bytes_concat(reverse(acc))
+    else:
+        f = head(forms)
+        is_imp = (pairp(f) and (symbolp(head(f)) and al_equal(str(head(f)), "import")))
+        env2 = (xar_cpp_env_apply_import(env, f, stbl) if al_truthy(is_imp) else env)
+        code = xar_cpp_render_top_form(f, env, stbl, annotate, docmap, doc_pfx, idx)
+        next_is_imp = (
+            pairp(tail(forms)) and
+            (
+                pairp(head(tail(forms))) and
+                (symbolp(head(head(tail(forms)))) and al_equal(str(head(head(tail(forms)))), "import"))
+            )
+        )
+        code2 = (
+            (code + "\n")
+            if (al_truthy(is_imp) and (not al_truthy(next_is_imp)) and (al_len(code) > 0))
+            else code
+        )
+        ann = (xar_annotate_line(f, "cpp") if al_truthy(annotate) else "")
+        doc = xar_render_docblock_for(f, docmap, doc_pfx, idx, "cpp")
+        return xar_cpp_render_top_loop(tail(forms), stbl, annotate, env2, docmap, doc_pfx, al_wrap((idx + 1)), cons(code2, cons(doc, cons(ann, acc))))
+
+# Emit lightweight C++20 definitions only for the `Al*` types and `sexp`/`al_*` helpers referenced in the rendered body.
+def xar_cpp_prelude_code(used):
+    return ((
+        ("struct AlSym {\n" + "  std::string name;\n" + "  bool operator==(const AlSym&) const = default;\n" + "};\n" + "template <> struct std::hash<AlSym> {\n" + "  size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }\n" + "};\n\n")
+        if (("AlSym" in used) or ("al_sym" in used))
+        else ""
+    ) + ("using AlPid = int64_t;\n\n" if ("AlPid" in used) else "") + (
+        ("struct AlVal {\n" + "  AlVal() = default;\n" + "  AlVal(const AlVal&) = default;\n" + "  AlVal(AlVal&&) = default;\n" + "  AlVal& operator=(const AlVal&) = default;\n" + "  AlVal& operator=(AlVal&&) = default;\n" + "  template <typename T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, AlVal>, int> = 0>\n" + "  AlVal(T&&) {}\n" + "  bool is_null() const { return false; }\n" + "  explicit operator bool() const { return !is_null(); }\n" + "  explicit operator int64_t() const { return 0; }\n" + "  explicit operator double() const { return 0.0; }\n" + "  explicit operator std::string() const { return {}; }\n" + "  template <typename T> const T* try_as() const { return nullptr; }\n" + "  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }\n" + "  AlVal operator-() const { return {}; }\n" + "  AlVal operator~() const { return {}; }\n" + "  bool operator!() const { return is_null(); }\n" + "};\n" + "inline AlVal operator+(const AlVal&, const AlVal&) { return {}; }\n" + "inline AlVal operator-(const AlVal&, const AlVal&) { return {}; }\n" + "inline AlVal operator*(const AlVal&, const AlVal&) { return {}; }\n" + "inline AlVal operator/(const AlVal&, const AlVal&) { return {}; }\n" + "inline AlVal operator%(const AlVal&, const AlVal&) { return {}; }\n" + "inline AlVal operator<<(const AlVal&, const AlVal&) { return {}; }\n" + "inline AlVal operator>>(const AlVal&, const AlVal&) { return {}; }\n" + "inline AlVal operator&(const AlVal&, const AlVal&) { return {}; }\n" + "inline AlVal operator|(const AlVal&, const AlVal&) { return {}; }\n" + "inline AlVal operator^(const AlVal&, const AlVal&) { return {}; }\n" + "inline bool operator==(const AlVal&, const AlVal&) { return false; }\n" + "inline bool operator!=(const AlVal&, const AlVal&) { return true; }\n" + "inline bool operator<(const AlVal&, const AlVal&) { return false; }\n" + "inline bool operator<=(const AlVal&, const AlVal&) { return false; }\n" + "inline bool operator>(const AlVal&, const AlVal&) { return false; }\n" + "inline bool operator>=(const AlVal&, const AlVal&) { return false; }\n" + "template <> struct std::hash<AlVal> {\n" + "  size_t operator()(const AlVal&) const noexcept { return 0; }\n" + "};\n\n")
+        if ("AlVal" in used)
+        else ""
+    ) + ("struct AlPair {\n  AlVal head;\n  AlVal tail;\n};\n\n" if ("AlPair" in used) else "") + ("using AlMap = std::unordered_map<AlVal, AlVal>;\n\n" if ("AlMap" in used) else "") + (
+        "inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }\n"
+        if ("al_sym" in used)
+        else ""
+    ) + (
+        "template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }\n"
+        if ("sexp" in used)
+        else ""
+    ) + (
+        "template <typename... Args> inline AlVal al_list(Args&&...) { return {}; }\n"
+        if ("al_list" in used)
+        else ""
+    ) + (
+        ("template <typename T> inline bool al_is_null(const T& x) {\n" + "  if constexpr (std::is_same_v<std::decay_t<T>, std::nullptr_t>) return true;\n" + "  else if constexpr (std::is_same_v<std::decay_t<T>, bool>) return !x;\n" + "  else if constexpr (std::is_same_v<std::decay_t<T>, AlVal>) return x.is_null();\n" + "  else if constexpr (requires { x.has_value(); }) return !x.has_value();\n" + "  else if constexpr (requires { x.empty(); }) return x.empty();\n" + "  else if constexpr (std::is_pointer_v<std::decay_t<T>>) return x == nullptr;\n" + "  else return false;\n" + "}\n")
+        if ("al_is_null" in used)
+        else ""
+    ) + (
+        "template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }\n"
+        if ("al_truthy" in used)
+        else ""
+    ) + (
+        "template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }\n"
+        if ("al_and" in used)
+        else ""
+    ) + (
+        "template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }\n"
+        if ("al_or" in used)
+        else ""
+    ) + (
+        "template <typename A, typename B> inline bool al_eq(const A&, const B&) { return false; }\n"
+        if ("al_eq" in used)
+        else ""
+    ) + (
+        "template <typename A, typename B> inline bool al_equal(const A&, const B&) { return false; }\n"
+        if ("al_equal" in used)
+        else ""
+    ) + (
+        "inline AlPair al_cons(AlVal h, AlVal t) { return AlPair{std::move(h), std::move(t)}; }\n"
+        if ("al_cons" in used)
+        else ""
+    ) + ("inline AlVal al_head(const AlVal&) { return {}; }\n" if ("al_head" in used) else "") + ("inline AlVal al_tail(const AlVal&) { return {}; }\n" if ("al_tail" in used) else "") + (
+        "inline AlVal al_list_head_or(const AlVal&, AlVal d) { return d; }\n"
+        if ("al_list_head_or" in used)
+        else ""
+    ) + ("inline bool al_is_pair(const AlVal&) { return false; }\n" if ("al_is_pair" in used) else "") + ("inline bool al_is_vec(const AlVal&) { return false; }\n" if ("al_is_vec" in used) else "") + ("inline bool al_is_sym(const AlVal&) { return false; }\n" if ("al_is_sym" in used) else "") + ("inline bool al_is_str(const AlVal&) { return false; }\n" if ("al_is_str" in used) else "") + ("inline bool al_is_int(const AlVal&) { return false; }\n" if ("al_is_int" in used) else "") + ("inline bool al_is_f64(const AlVal&) { return false; }\n" if ("al_is_f64" in used) else "") + ("inline AlVal al_at(const AlVal&, const AlVal&) { return {}; }\n" if ("al_at" in used) else "") + (
+        "inline AlVal al_nth(const AlVal&, const AlVal&) { return {}; }\n"
+        if ("al_nth" in used)
+        else ""
+    ) + (
+        "inline AlVal al_vec_ref(const AlVal&, const AlVal&) { return {}; }\n"
+        if ("al_vec_ref" in used)
+        else ""
+    ) + (
+        "inline AlVal al_vec_get_or(const AlVal&, const AlVal&, AlVal d) { return d; }\n"
+        if ("al_vec_get_or" in used)
+        else ""
+    ) + (
+        "inline std::vector<AlVal> al_vec_from_list(const AlVal&) { return {}; }\n"
+        if ("al_vec_from_list" in used)
+        else ""
+    ) + (
+        "inline AlVal al_vec_sum(const AlVal&) { return int64_t{0}; }\n"
+        if ("al_vec_sum" in used)
+        else ""
+    ) + ("inline int64_t al_len(const AlVal&) { return 0; }\n" if ("al_len" in used) else "") + (
+        "inline AlVal al_sub(const AlVal&, const AlVal&, const AlVal&) { return {}; }\n"
+        if ("al_sub" in used)
+        else ""
+    ) + (
+        "inline int64_t al_int(const AlVal& x) { return static_cast<int64_t>(x); }\n"
+        if ("al_int" in used)
+        else ""
+    ) + (
+        "inline double al_f64(const AlVal& x) { return static_cast<double>(x); }\n"
+        if ("al_f64" in used)
+        else ""
+    ) + (
+        "inline std::string al_str(const AlVal& x) { return static_cast<std::string>(x); }\n"
+        if ("al_str" in used)
+        else ""
+    ) + (
+        "template <typename... Args> inline std::string al_cat(Args&&...) { return {}; }\n"
+        if ("al_cat" in used)
+        else ""
+    ) + (
+        "inline AlVal al_get(const AlVal&, const AlVal&) { return {}; }\n"
+        if ("al_get" in used)
+        else ""
+    ) + (
+        "inline AlVal al_map_get_or(const AlVal&, const AlVal&, AlVal d) { return d; }\n"
+        if ("al_map_get_or" in used)
+        else ""
+    ) + (
+        "inline AlMap al_put(const AlVal&, const AlVal&, const AlVal&) { return {}; }\n"
+        if ("al_put" in used)
+        else ""
+    ) + (
+        "inline bool al_has(const AlVal&, const AlVal&) { return false; }\n"
+        if ("al_has" in used)
+        else ""
+    ) + (
+        "inline AlMap al_del(const AlVal&, const AlVal&) { return {}; }\n"
+        if ("al_del" in used)
+        else ""
+    ) + (
+        "inline AlVal al_apply(const AlVal&, const AlVal&) { return {}; }\n"
+        if ("al_apply" in used)
+        else ""
+    ) + (
+        "inline void al_assert(bool ok, const char* kind) { if (!ok) throw std::runtime_error(kind); }\n"
+        if ("al_assert" in used)
+        else ""
+    ) + (
+        "inline AlVal al_error(const AlVal& msg) { throw std::runtime_error(al_str(msg)); }\n"
+        if ("al_error" in used)
+        else ""
+    ) + (
+        "inline AlVal al_big_int(const char* s) { return std::string(s); }\n"
+        if ("al_big_int" in used)
+        else ""
+    ) + (
+        "inline double al_nan() { return std::numeric_limits<double>::quiet_NaN(); }\n"
+        if ("al_nan" in used)
+        else ""
+    ) + (
+        "inline double al_inf(double sign) { return sign * std::numeric_limits<double>::infinity(); }\n"
+        if ("al_inf" in used)
+        else ""
+    ) + (
+        "template <typename F> inline AlVal al_catch_return(F&& fn) { try { return fn(); } catch (const AlVal& v) { return v; } }\n"
+        if ("al_catch_return" in used)
+        else ""
+    ) + ("inline AlVal al_return_val(AlVal v) { throw v; }\n" if ("al_return_val" in used) else "") + (
+        "template <typename F> inline AlVal al_future(F&& fn) { return fn(); }\n"
+        if ("al_future" in used)
+        else ""
+    ) + ("inline AlVal al_force(AlVal f) { return f; }\n" if ("al_force" in used) else "") + ("inline AlVal al_recv() { return nullptr; }\n" if ("al_recv" in used) else "") + (
+        "inline AlVal al_recv_timeout(const AlVal&) { return nullptr; }\n"
+        if ("al_recv_timeout" in used)
+        else ""
+    ) + ("inline AlVal al_quasiquote(AlVal x) { return x; }\n" if ("al_quasiquote" in used) else "") + ("inline AlVal al_unquote(AlVal x) { return x; }\n" if ("al_unquote" in used) else "") + (
+        "inline AlVal al_unquote_splice(AlVal x) { return x; }\n"
+        if ("al_unquote_splice" in used)
+        else ""
+    ) + (
+        "template <typename... Args> inline AlVal al_values(Args&&...) { return {}; }\n"
+        if ("al_values" in used)
+        else ""
+    ) + ("inline AlVal al_reverse(const AlVal& xs) { return xs; }\n" if ("al_reverse" in used) else "") + (
+        "inline std::string al_format_sexp(const AlVal&) { return {}; }\n"
+        if ("al_format_sexp" in used)
+        else ""
+    ) + (
+        "inline std::string al_string_join(const AlVal&, const std::string&) { return {}; }\n"
+        if ("al_string_join" in used)
+        else ""
+    ) + (
+        "inline std::string al_string_downcase(const std::string& s) { return s; }\n"
+        if ("al_string_downcase" in used)
+        else ""
+    ) + (
+        "inline int64_t al_string_find(const std::string&, const std::string&, const AlVal&) { return -1; }\n"
+        if ("al_string_find" in used)
+        else ""
+    ) + (
+        "inline bool al_string_eq_at(const std::string&, const AlVal&, const std::string&) { return false; }\n"
+        if ("al_string_eq_at" in used)
+        else ""
+    ) + ("inline AlVal al_print(const AlVal&) { return nullptr; }\n" if ("al_print" in used) else "") + (
+        ("template <typename T, typename U> inline const T* al_get_if(const U& x) {\n" + "  if constexpr (std::is_same_v<std::decay_t<U>, T>) return &x;\n" + "  else if constexpr (requires { std::get_if<T>(&x); }) return std::get_if<T>(&x);\n" + "  else if constexpr (requires { x.template try_as<T>(); }) return x.template try_as<T>();\n" + "  else return nullptr;\n" + "}\n")
+        if ("al_get_if" in used)
+        else ""
+    ) + (
+        "template <typename T, typename U> inline bool al_is(const U& x) { return al_get_if<T>(x) != nullptr; }\n"
+        if ("al_is" in used)
+        else ""
+    ))
+
+# Scan rendered C++20 body text for `al_get_if<` / `al_is<` template invocations in addition to `fn(` calls.
+def xar_cpp_scan_helpers(hs, body, acc):
+    if (hs is None):
+        return reverse(acc)
+    else:
+        h = head(hs)
+        return xar_cpp_scan_helpers(tail(hs), body, (
+            cons(h, acc)
+            if (al_truthy(xar_str_contains_p(body, (h + "("))) or
+                al_truthy(xar_str_contains_p(body, (h + "<"))))
+            else acc
+        ))
+
+# Compute transitive helper/type dependencies and emit the selective C++20 runtime prelude.
+def xar_cpp_render_prelude(body):
+    names = xar_cpp_scan_helpers(xar_cpp_helper_names(), body, None)
+    u0 = xar_list_to_set(names)
+    u1 = (map_put(u0, "al_get_if", True) if ("al_is" in u0) else u0)
+    u2 = (map_put(u1, "al_truthy", True) if (("al_and" in u1) or ("al_or" in u1)) else u1)
+    u3 = (map_put(u2, "al_is_null", True) if ("al_truthy" in u2) else u2)
+    u4 = (map_put(u3, "al_str", True) if ("al_error" in u3) else u3)
+    u5 = (map_put(u4, "AlSym", True) if al_truthy(xar_str_contains_p(body, "AlSym")) else u4)
+    u6 = (map_put(u5, "AlPid", True) if al_truthy(xar_str_contains_p(body, "AlPid")) else u5)
+    u7 = (
+        map_put(u6, "AlPair", True)
+        if (al_truthy(xar_str_contains_p(body, "AlPair")) or ("al_cons" in u6))
+        else u6
+    )
+    u8 = (
+        map_put(u7, "AlMap", True)
+        if (al_truthy(xar_str_contains_p(body, "AlMap")) or ("al_put" in u7) or ("al_del" in u7))
+        else u7
+    )
+    needs_val = al_or(
+        xar_str_contains_p(body, "AlVal"),
+        lambda: (
+            al_bool(("AlPair" in u8)) or
+            (
+                al_bool(("AlMap" in u8)) or
+                (
+                    al_bool(("sexp" in u8)) or
+                    (
+                        al_bool(("al_list" in u8)) or
+                        (
+                            al_bool(("al_is_null" in u8)) or
+                            (
+                                al_bool(("al_and" in u8)) or
+                                (
+                                    al_bool(("al_or" in u8)) or
+                                    (
+                                        al_bool(("al_cons" in u8)) or
+                                        (
+                                            al_bool(("al_head" in u8)) or
+                                            (
+                                                al_bool(("al_tail" in u8)) or
+                                                (
+                                                    al_bool(("al_list_head_or" in u8)) or
+                                                    (
+                                                        al_bool(("al_is_pair" in u8)) or
+                                                        (
+                                                            al_bool(("al_is_vec" in u8)) or
+                                                            (
+                                                                al_bool(("al_is_sym" in u8)) or
+                                                                (
+                                                                    al_bool(("al_is_str" in u8)) or
+                                                                    (
+                                                                        al_bool(("al_is_int" in u8)) or
+                                                                        (
+                                                                            al_bool(("al_is_f64" in u8)) or
+                                                                            (
+                                                                                al_bool(("al_at" in u8)) or
+                                                                                (
+                                                                                    al_bool(("al_nth" in u8)) or
+                                                                                    (
+                                                                                        al_bool(("al_vec_ref" in u8)) or
+                                                                                        (
+                                                                                            al_bool(("al_vec_get_or" in u8)) or
+                                                                                            (
+                                                                                                al_bool(("al_vec_from_list" in u8)) or
+                                                                                                (
+                                                                                                    al_bool(("al_vec_sum" in u8)) or
+                                                                                                    (
+                                                                                                        al_bool(("al_len" in u8)) or
+                                                                                                        (
+                                                                                                            al_bool(("al_sub" in u8)) or
+                                                                                                            (
+                                                                                                                al_bool(("al_int" in u8)) or
+                                                                                                                (
+                                                                                                                    al_bool(("al_f64" in u8)) or
+                                                                                                                    (
+                                                                                                                        al_bool(("al_str" in u8)) or
+                                                                                                                        (
+                                                                                                                            al_bool(("al_get" in u8)) or
+                                                                                                                            (
+                                                                                                                                al_bool(("al_map_get_or" in u8)) or
+                                                                                                                                (
+                                                                                                                                    al_bool(("al_put" in u8)) or
+                                                                                                                                    (
+                                                                                                                                        al_bool(("al_has" in u8)) or
+                                                                                                                                        (
+                                                                                                                                            al_bool(("al_del" in u8)) or
+                                                                                                                                            (
+                                                                                                                                                al_bool(("al_apply" in u8)) or
+                                                                                                                                                (
+                                                                                                                                                    al_bool(("al_error" in u8)) or
+                                                                                                                                                    (
+                                                                                                                                                        al_bool(("al_big_int" in u8)) or
+                                                                                                                                                        (
+                                                                                                                                                            al_bool(("al_catch_return" in u8)) or
+                                                                                                                                                            (
+                                                                                                                                                                al_bool(("al_return_val" in u8)) or
+                                                                                                                                                                (
+                                                                                                                                                                    al_bool(("al_future" in u8)) or
+                                                                                                                                                                    (
+                                                                                                                                                                        al_bool(("al_force" in u8)) or
+                                                                                                                                                                        (
+                                                                                                                                                                            al_bool(("al_recv" in u8)) or
+                                                                                                                                                                            (
+                                                                                                                                                                                al_bool(("al_recv_timeout" in u8)) or
+                                                                                                                                                                                (
+                                                                                                                                                                                    al_bool(("al_quasiquote" in u8)) or
+                                                                                                                                                                                    (
+                                                                                                                                                                                        al_bool(("al_unquote" in u8)) or
+                                                                                                                                                                                        (
+                                                                                                                                                                                            al_bool(("al_unquote_splice" in u8)) or
+                                                                                                                                                                                            (
+                                                                                                                                                                                                al_bool(("al_values" in u8)) or
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    al_bool(("al_reverse" in u8)) or
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        al_bool(("al_format_sexp" in u8)) or
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            al_bool(("al_string_join" in u8)) or
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                al_bool(("al_string_find" in u8)) or
+                                                                                                                                                                                                                (al_bool(("al_string_eq_at" in u8)) or al_bool(("al_print" in u8)))
+                                                                                                                                                                                                            )
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                )
+                                                                                                                                                                                            )
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    u9 = (map_put(u8, "AlVal", True) if al_truthy(needs_val) else u8)
+    if al_num_eq(al_len(map_keys(u9)), 0):
+        return ""
+    else:
+        return ("// Alien C++20 lightweight runtime declarations\n" + xar_cpp_prelude_code(u9) + "\n")
+
+# Emit minimal standard C++20 `#include` headers (plus `<stdexcept>`/`<limits>`/`<tuple>`/`<type_traits>` when referenced).
+def xar_cpp_render_includes(full_body):
+    return ("#include <cstdint>\n" + "#include <functional>\n" + (
+        "#include <limits>\n"
+        if al_truthy(xar_str_contains_p(full_body, "std::numeric_limits"))
+        else ""
+    ) + "#include <memory>\n" + "#include <optional>\n" + (
+        "#include <stdexcept>\n"
+        if al_truthy(xar_str_contains_p(full_body, "std::runtime_error"))
+        else ""
+    ) + "#include <string>\n" + (
+        "#include <tuple>\n"
+        if (al_truthy(xar_str_contains_p(full_body, "std::tuple")) or
+            al_truthy(xar_str_contains_p(full_body, "std::make_tuple")))
+        else ""
+    ) + (
+        "#include <type_traits>\n"
+        if (al_truthy(xar_str_contains_p(full_body, "std::is_same_v")) or
+            al_truthy(xar_str_contains_p(full_body, "std::decay_t")))
+        else ""
+    ) + "#include <unordered_map>\n" + "#include <utility>\n" + "#include <variant>\n" + "#include <vector>\n\n")
+
+# Emit the C++20 view summary header comment and optional file-level effect summary.
+def xar_cpp_render_banner(stats):
+    df = al_at(stats, 0)
+    st = al_at(stats, 1)
+    ef = al_at(stats, 2)
+    head_2 = ("// [Alien pure view (cpp) | " + str(df) + " fns, " + str(st) + " structs | " + str(ef) + " effectful]\n")
+    eff = xar_format_effects(stats)
+    eff_line = ("" if (eff is None) else ("// effects: " + eff + "\n"))
+    return (head_2 + eff_line + "\n")
+
+# Register `<struct>-<field>` accessor mappings in `stbl` so C++20 renders `(s-f x)` as `x.f`.
+def xar_cpp_prescan_struct_accs(mod_pfx, slow, fields, kw, stbl):
+    if (not pairp(fields)):
+        return stbl
+    else:
+        fsym, _ht, _ty = xar_split_typed_item(head(fields))
+        fraw = str(fsym)
+        flow = string_downcase(fraw)
+        akey = ((slow + "-" + flow) if (mod_pfx is None) else (mod_pfx + "/" + slow + "-" + flow))
+        cfld = xar_cpp_sanitize_ident(fraw, kw)
+        return xar_cpp_prescan_struct_accs(mod_pfx, slow, tail(fields), kw, map_put(stbl, ("__cpp_acc_" + akey), cfld))
+
+# Record C++20 generic/single/renamed ADT variant metadata, owner types, and variant field accessors in `stbl`.
+def xar_cpp_prescan_data_variants(vs, mod_pfx, tlow, tname, is_multi, tarity, menv, kw, stbl):
+    if (not pairp(vs)):
+        return stbl
+    else:
+        v = head(vs)
+        vraw = (str(head(v)) if pairp(v) else str(v))
+        vlow = string_downcase(vraw)
+        vkey = (vlow if (mod_pfx is None) else (mod_pfx + "/" + vlow))
+        vname = xar_cpp_lookup_pascal(vraw, menv, stbl, kw)
+        vshort = xar_cpp_pascal_ident(vraw, kw)
+        same = (al_equal(tlow, vlow) or al_equal(tname, vname))
+        s0 = map_put(stbl, ("__cpp_vowner___adt_" + vkey), tname)
+        s1 = (map_put(s0, ("__cpp_single___adt_" + vkey), True) if (al_truthy(same) and (not al_truthy(is_multi))) else ((
+            lambda ren:
+                map_put(s0, ("__cpp_vrename___adt_" + vkey), ren)
+        )((
+                (vshort + "Variant")
+                if (mod_pfx is None)
+                else (xar_cpp_fmt_mod_path(mod_pfx, kw) + "::" + vshort + "Variant")
+            )) if (al_truthy(same) and al_truthy(is_multi)) else s0))
+        s2 = (
+            map_put(map_put(s1, ("__cpp_vgeneric___adt_" + vkey), tname), ("__cpp_vtarity___adt_" + vkey), tarity)
+            if (tarity > 0)
+            else s1
+        )
+        s3 = (xar_cpp_prescan_struct_accs(mod_pfx, vlow, tail(v), kw, s2) if pairp(v) else s2)
+        pkey = ((vlow + "-p") if (mod_pfx is None) else (mod_pfx + "/" + vlow + "-p"))
+        s4 = (map_put(s3, ("__cpp_pred_" + pkey), vname) if al_num_eq(tarity, 0) else s3)
+        return xar_cpp_prescan_data_variants(tail(vs), mod_pfx, tlow, tname, is_multi, tarity, menv, kw, s4)
+
+# Prescan C++20 structs, ADTs (including `deftype`), field accessors, predicates, and function param types into `stbl`.
+def xar_cpp_prescan_extras(forms, mod_pfx, kw, stbl, cases):
+    if (forms is None):
+        return stbl
+    else:
+        f = head(forms)
+        rem = tail(forms)
+        if (not (pairp(f) and symbolp(head(f)))):
+            return xar_cpp_prescan_extras(rem, mod_pfx, kw, stbl, cases)
+        else:
+            hn = str(head(f))
+            flen = xar_proper_list_len(f)
+            if (al_equal(hn, "module") and (flen >= 2) and symbolp(head(tail(f)))):
+                mpfx = string_downcase(str(head(tail(f))))
+                s1 = xar_cpp_prescan_extras(tail(tail(f)), mpfx, kw, stbl, cases)
+                return xar_cpp_prescan_extras(rem, mod_pfx, kw, s1, cases)
+            elif (al_truthy(xar_str_eq2(hn, "struct", "defstruct")) and
+                (flen >= 2) and
+                (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
+                _ssym, sraw, tps = xar_split_type_hdr(head(tail(f)))
+                slow = string_downcase(sraw)
+                menv = xar_env_with_mod(xar_cpp_env_empty(stbl), None, {}, {})
+                sname = (
+                    xar_cpp_decl_pascal(sraw, None, stbl, kw)
+                    if (mod_pfx is None)
+                    else (xar_cpp_fmt_mod_path(mod_pfx, kw) + "::" + xar_cpp_decl_pascal(sraw, mod_pfx, stbl, kw))
+                )
+                fields = xar_struct_fields_ctx(f, stbl, {}, xar_env_to_mod_ctx(menv))
+                s1 = xar_cpp_prescan_struct_accs(mod_pfx, slow, fields, kw, stbl)
+                pkey = ((slow + "-p") if (mod_pfx is None) else (mod_pfx + "/" + slow + "-p"))
+                s2 = (map_put(s1, ("__cpp_pred_" + pkey), sname) if (tps is None) else s1)
+                return xar_cpp_prescan_extras(rem, mod_pfx, kw, s2, cases)
+            elif (al_truthy(xar_str_eq2(hn, "data", "deftype")) and
+                (flen >= 3) and
+                (symbolp(head(tail(f))) or (pairp(head(tail(f))) and symbolp(head(head(tail(f))))))):
+                _tsym, traw, tps = xar_split_type_hdr(head(tail(f)))
+                vs = tail(tail(f))
+                tlow = string_downcase(traw)
+                stbl0 = (xar_prescan_data_variants(tlow, vs, stbl, cases, mod_pfx) if al_equal(hn, "deftype") else stbl)
+                menv = xar_env_with_mod(xar_cpp_env_empty(stbl0), None, {}, {})
+                tname = (
+                    xar_cpp_decl_pascal(traw, None, stbl0, kw)
+                    if (mod_pfx is None)
+                    else (xar_cpp_fmt_mod_path(mod_pfx, kw) + "::" + xar_cpp_decl_pascal(traw, mod_pfx, stbl0, kw))
+                )
+                is_multi = (pairp(vs) and pairp(tail(vs)))
+                tarity = xar_proper_list_len(tps)
+                s1 = xar_cpp_prescan_data_variants(vs, mod_pfx, tlow, tname, is_multi, tarity, menv, kw, stbl0)
+                return xar_cpp_prescan_extras(rem, mod_pfx, kw, s1, cases)
+            elif ((flen >= 3) and
+                (al_equal(hn, "def") or
+                    al_equal(hn, "defun") or
+                    al_equal(hn, "def-") or
+                    al_equal(hn, "defun-local")) and
+                al_truthy(xar_fn_hdr_p(head(tail(f))))):
+                _fsym, fraw, _tps = xar_split_fn_hdr(head(tail(f)))
+                params = head(tail(tail(f)))
+                ptys = (xar_go_extract_param_tys(params, None) if pairp(params) else None)
+                flow = string_downcase(fraw)
+                fkey = (flow if (mod_pfx is None) else (mod_pfx + "/" + flow))
+                s1 = (stbl if (ptys is None) else map_put(stbl, ("__cpp_fn_ptys_" + fkey), ptys))
+                return xar_cpp_prescan_extras(rem, mod_pfx, kw, s1, cases)
+            else:
+                return xar_cpp_prescan_extras(rem, mod_pfx, kw, stbl, cases)
+
+# Full C++20 rendering pipeline combining prescan, injective mangling, forward decls, selective prelude, includes, and UTF-8 hygiene.
+def xar_render_cpp_program_full(forms, annotate, cases, docs):
+    r = (
+        lambda stats:
+            (
+                lambda kw:
+                    (
+                        lambda stbl0:
+                            (
+                                lambda stbl:
+                                    (
+                                        lambda banner:
+                                            (
+                                                lambda env0:
+                                                    (
+                                                        lambda fwds:
+                                                            (
+                                                                lambda body0:
+                                                                    (
+                                                                        lambda body:
+                                                                            (
+                                                                                lambda prelude:
+                                                                                    (
+                                                                                        lambda full:
+                                                                                            (
+                                                                                                lambda incs:
+                                                                                                    (
+                                                                                                        lambda out:
+                                                                                                            [out, al_at(stats, 0), al_at(stats, 1), al_at(stats, 2), xar_count_lines(out)]
+                                                                                                    )(xar_cpp_fix_utf8(((banner + incs) if al_num_eq(al_len(body), 0) else (banner + incs + full))))
+                                                                                            )(xar_cpp_render_includes(full))
+                                                                                    )((prelude + body))
+                                                                            )(xar_cpp_render_prelude(body))
+                                                                    )((fwds + body0))
+                                                            )(xar_cpp_render_top_loop(forms, stbl, annotate, env0, docs, "t:", 0, None))
+                                                    )(xar_cpp_collect_fwd_decls_loop(forms, None, env0, stbl, None))
+                                            )(xar_cpp_env_seed_top_defs(forms, xar_cpp_env_empty(stbl)))
+                                    )(xar_cpp_render_banner(stats))
+                            )(xar_cpp_prescan_extras(forms, None, kw, stbl0, cases))
+                    )(xar_fix_pascal_collisions(map_put(al_at(stats, 7), "__kw_cpp", kw)))
+            )(xar_cpp_build_mangle(forms))
+    )(xar_prescan_with_cases(forms, cases))
+    return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
+
+# Render parsed Alien forms to C++20 without raw-source docblocks.
+def xar_render_cpp_program(forms, annotate, cases):
+    return xar_render_cpp_program_full(forms, annotate, cases, {})
+
+# Render an Alien file to C++20 using raw source text to preserve declaration casing and `///` docblocks.
+def xar_render_cpp_program_src(src, forms, annotate):
+    return xar_render_cpp_program_full(forms, annotate, xar_scan_decl_cases(src), xar_scan_docblocks(src))
+
 # Print a `[PASS]` or `[FAIL]` self-test status line with optional detail text and return the boolean
 # outcome.
 # !caps: !io
@@ -19026,40 +22825,45 @@ def xar_okstr(ok, err):
     else:
         return "nil"
 
-# Run dependency preflight for optional `python3`/`node` tools, print availability, and cache resolved paths in `td` for parallel workers.
+# Run dependency preflight for optional `python3`/`node`/`gofmt`/`erlc`/`rustc`/`g++` tools, print availability, and cache resolved paths in `td` for parallel workers.
 # !caps: (!io !fs !exec)
 def xar_preflight_td(td):
-    print("--- dependency preflight (python3/node/gofmt/erlc are optional; checks needing them [SKIP] when missing) ---")
+    print("--- dependency preflight (python3/node/gofmt/erlc/rustc/g++ are optional; checks needing them [SKIP] when missing) ---")
     py = xar_which("python3")
     nd = xar_which("node")
     gf = xar_which("gofmt")
     el = xar_which("erlc")
     rs = xar_which("rustc")
+    gp = xar_which("g++")
     xar_write_tool_cache(td, "python3", py)
     xar_write_tool_cache(td, "node", nd)
     xar_write_tool_cache(td, "gofmt", gf)
     xar_write_tool_cache(td, "erlc", el)
     xar_write_tool_cache(td, "rustc", rs)
+    xar_write_tool_cache(td, "g++", gp)
     print(("  python3: " + ("MISSING" if al_equal(py, "") else py)))
     print(("  node: " + ("MISSING" if al_equal(nd, "") else nd)))
     print(("  gofmt: " + ("MISSING" if al_equal(gf, "") else gf)))
     print(("  erlc: " + ("MISSING" if al_equal(el, "") else el)))
     print(("  rustc: " + ("MISSING" if al_equal(rs, "") else rs)))
+    print(("  g++: " + ("MISSING" if al_equal(gp, "") else gp)))
     return print("--- end preflight ---")
 
-# Print the startup dependency preflight banner reporting whether optional `python3` and `node` tools
+# Print the startup dependency preflight banner reporting whether optional host validator tools
 # were found.
 # !caps: (!io !fs-ro !exec)
 def xar_preflight():
-    print("--- dependency preflight (python3/node/gofmt/erlc are optional; checks needing them [SKIP] when missing) ---")
+    print("--- dependency preflight (python3/node/gofmt/erlc/g++ are optional; checks needing them [SKIP] when missing) ---")
     py = xar_which("python3")
     nd = xar_which("node")
     gf = xar_which("gofmt")
     el = xar_which("erlc")
+    gp = xar_which("g++")
     print(("  python3: " + ("MISSING" if al_equal(py, "") else py)))
     print(("  node: " + ("MISSING" if al_equal(nd, "") else nd)))
     print(("  gofmt: " + ("MISSING" if al_equal(gf, "") else gf)))
     print(("  erlc: " + ("MISSING" if al_equal(el, "") else el)))
+    print(("  g++: " + ("MISSING" if al_equal(gp, "") else gp)))
     return print("--- end preflight ---")
 
 # Syntax-check a rendered Python file via `python3 -c 'import ast...'`, returning `(values t
@@ -19138,6 +22942,17 @@ def xar_validate_erl(path, td):
     else:
         res = sys_exec([erlc, "-o", td, path], "")
         return (al_bool(al_num_eq(head(res), 0)), (nth(1, res) + nth(2, res)))
+
+# Validate rendered C++20 output via `g++ -std=c++20 -fsyntax-only`, reporting an explicit `[SKIP]` when `g++` is absent.
+# !caps: (!io !fs !exec)
+def xar_validate_cpp(path):
+    gpp = xar_which_cached("g++", path)
+    if al_equal(gpp, ""):
+        xar_skip("g++", "c++20 syntax check", path)
+        return (True, "SKIPPED")
+    else:
+        res = sys_exec([gpp, "-std=c++20", "-fsyntax-only", path], "")
+        return (al_bool(al_num_eq(head(res), 0)), nth(2, res))
 
 # Synthetic Alien program exercising exports, structs, shadowing `let*`, `mv-let`, `case`, `cond`,
 # `match`, f64, vectors, and quotes.
@@ -23718,7 +27533,77 @@ def xar_st_w8_bug_render(td):
             else ("py=" + xar_okstr(okp, ep) + " js=" + xar_okstr(okj, ej) + " ts=" + xar_okstr(okt, et) + " rs=" + xar_okstr(okr, er) + " go=" + xar_okstr(okg, eg) + " erl=" + xar_okstr(oke, ee) + " mts=" + xar_okstr(okmt, emt) + " mrs=" + xar_okstr(okmr, emr) + " mgo=" + xar_okstr(okmg, emg) + " t1=" + ("t" if al_truthy(t1_ok) else "nil") + " tm=" + ("t" if al_truthy(tm_ok) else "nil") + " c2=" + ("t" if al_truthy(c2_ok) else "nil") + " [" + e3 + "] [" + e3m + "] [" + e3a + "]" + " sa=" + ("t" if al_truthy(sa_ok) else "nil") + " sm=" + ("t" if al_truthy(sm_ok) else "nil") + " [" + al_at(cm, 1) + "]")
         ))
 
-# Dispatch one numbered self-test case (1..37) in an isolated temp directory for `--st-case` worker subprocesses.
+# Write one rendered C++20 test program to a temporary `.cpp` file, syntax-check via `g++ -std=c++20 -fsyntax-only`, and unlink it.
+# !caps: (!io !fs !exec)
+def xar_st_cpp_check_one(td, stem, src_cpp):
+    cp = xar_path_join(td, (stem + ".cpp"))
+    write_file(cp, src_cpp)
+    ok, err = xar_validate_cpp(cp)
+    xar_safe_unlink(cp)
+    return (ok, err)
+
+# Self-test verifying the C++20 renderer across `cpp`/`c++`/`cxx` aliases, namespaces, structs, `std::variant` ADTs,
+# `std::optional`, `std::get_if` matching, infix/bitwise ops, `sexp(...)` GPU AST literals, docblocks, and `g++ -std=c++20`.
+# !caps: (!io !fs !exec)
+def xar_st_cpp(td):
+    norm_ok = (
+        al_equal(xar_norm_lang("cpp"), "cpp") and
+        (
+            al_equal(xar_norm_lang("c++"), "cpp") and
+            (al_equal(xar_norm_lang("cxx"), "cpp") and al_equal(xar_norm_lang("C++"), "cpp"))
+        )
+    )
+    rich_src = (";;; ============================================================================\n" + ";;; Section 1: Banner comment should NOT attach as docblock\n" + ";;; ============================================================================\n" + "(def no-banner-doc ((x i64)) -> i64 x)\n\n" + ";; Detached comment before blank line.\n\n" + "(def detached-doc ((x i64)) -> i64 x)\n\n" + ";; Core GPU and ADT module.\n" + "(module adt.core\n" + "  ;; Generic option sum type.\n" + "  (data (Option a) (None) (Some (val a)))\n" + "  ;; Recursive integer list.\n" + "  (data IntList (Nil) (Cons (head i64) (tail IntList)))\n" + "  ;; Shape ADT via deftype.\n" + "  (deftype Shape (Circle (r f64)) (Rect (w f64) (h f64)))\n" + "  ;; Boxed value struct.\n" + "  (struct (Box a) (val a))\n" + "  ;; Self-recursive node struct.\n" + "  (defstruct Node (id i64) (next Node))\n" + "  ;; Unwraps positive option values.\n" + "  ;; Falls back when None or non-positive.\n" + "  (def unwrap-pos ((opt (Option i64)) (fb i64 (>= fb 0))) -> (i64 (>= result 0))\n" + "    (decreases fb)\n" + "    (match opt\n" + "      (None fb)\n" + "      ((Some v) :when (> v 0) v)\n" + "      ((Some _) fb)))\n" + "  ;; Optional lookup returning (? i64).\n" + "  (def safe-div ((a i64) (b i64)) -> (? i64)\n" + "    (if (= b 0) nil (/ a b)))\n" + "  ;; Bitwise and arithmetic helper.\n" + "  (def bit-mix ((a i64) (b i64)) -> i64\n" + "    (let* ((lo (fxand a 255))\n" + "           (hi (fxshl (fxor b 1) 4))\n" + "           (sh (fxshr hi 2))\n" + "           (xr (fxxor lo sh)))\n" + "      (+ (mod xr 97) (- a b))))\n" + "  ;; Computes grid dimensions as typed vector.\n" + "  (def launch-grid ((n i64) (bs i64)) -> (list i64)\n" + "    (list (/ (+ n (- bs 1)) bs) 1 1))\n" + "  ;; Pure macro inside module.\n" + "  (defmacro when-ok (c &rest body)\n" + "    `(if ,c (progn ,@body) nil)))\n\n" + "(import adt.core :as adt)\n\n" + ";; Mutual recursion forward-declaration test.\n" + "(def is-even ((n i64)) -> bool (if (= n 0) t (is-odd (- n 1))))\n" + "(def is-odd ((n i64)) -> bool (if (= n 0) nil (is-even (- n 1))))\n\n" + ";; Keyword mangling + effects + lambda + quoted GPU kernel AST.\n" + "(def foo-bar ((class i64) (template i64) (operator i64) (and i64)) -> i64 !io\n" + "  (let ((f (lambda (x) (+ x 1))))\n" + "    (progn\n" + "      (print (str (funcall f class)))\n" + "      (+ class template operator and))))\n" + "(def foo_bar (x) x)\n" + "(def gpu-kernel-ast () -> any\n" + "  '(def-kernel axpy\n" + "     ((alpha f32) (x (slice f32 global)) (out (slice f32 global mut)) (n i32))\n" + "     (:block (32 1 1))\n" + "     (let ((idx i64 (tid-x)))\n" + "       (if (< idx (cast i64 n))\n" + "         (put! out idx (* alpha (at x idx)))))))\n" + ";; Global entrypoint renamed safely away from C++ int ::main.\n" + "(def main () -> i64\n" + "  (let* (((opt (adt/Option i64)) (adt/Some (adt/box-val (adt/make-box 42))))\n" + "         ((v i64) (adt/unwrap-pos opt 0))\n" + "         (d (adt/safe-div v 2))\n" + "         (raw \"a\\nb\\t\\\"" + bytes_byte(255) + bytes_byte(128) + "ok\")\n" + "         (ast (gpu-kernel-ast)))\n" + "    (if (and (is-even 4) (!= v 0) (not (null d)) (not (null raw)) (not (null ast)))\n" + "      (+ v (adt/bit-mix 10 3))\n" + "      0)))\n")
+    pres1 = xar_parse_lisp(xar_st_synthetic_src())
+    pres2 = xar_parse_lisp(rich_src)
+    if ((head(pres1) is None) or (head(pres2) is None)):
+        return xar_st_report("cpp-renderer", None, "failed to parse cpp self-test sources")
+    else:
+        cpp_syn, _d1, _s1, _e1, _l1 = xar_render_program(tail(pres1), "cpp", True)
+        cpp_rich, _d2, _s2, _e2, _l2 = xar_render_program_src(rich_src, tail(pres2), "cpp", None)
+        cpp_rich_ann, _d3, _s3, _e3, _l3 = xar_render_program_src(rich_src, tail(pres2), "cpp", True)
+        ok1, err1 = xar_st_cpp_check_one(td, "cpp_syn", cpp_syn)
+        ok2, err2 = xar_st_cpp_check_one(td, "cpp_rich", cpp_rich)
+        ok3, err3 = xar_st_cpp_check_one(td, "cpp_rich_ann", cpp_rich_ann)
+        syn_chk = xar_has_all(cpp_syn, "// [Alien pure view (cpp)", "#include <cstdint>", "#include <variant>", "#include <optional>", "// Alien: ", "struct Pt {", "make_pt(", "switch (al_int(", "al_sym(")
+        rich_chk = (
+            (
+                al_bool((not al_truthy(xar_str_contains_p(cpp_rich, "/// Section 1:")))) and
+                al_bool((not al_truthy(xar_str_contains_p(cpp_rich, "/// Detached comment"))))
+            )
+            if al_truthy(xar_has_all(cpp_rich, "namespace adt::core {", "}  // namespace adt::core", "template <typename A>\nstruct None {};", "template <typename A>\nstruct Some {", "using Option = std::variant<None<A>, Some<A>>;", "using IntList = std::variant<Nil, Cons>;", "std::shared_ptr<IntList> tail;", "using Shape = std::variant<Circle, Rect>;", "std::shared_ptr<Node> next;", "std::optional<int64_t> safe_div(", "return std::nullopt;", "std::vector<int64_t> launch_grid(", "std::get_if<None<int64_t>>(&", "std::get_if<Some<int64_t>>(&", "/* effects: !io */", "[[nodiscard]] bool is_odd(int64_t n);", "class_", "template_", "operator_", "and_", "foo_bar(", "foo_bar_2(", "sexp(", "al_sym(\"def-kernel\")", "[&](auto x)", "int64_t main_()", "\\377\\200", "const auto ", "const int64_t "))
+            else None
+        )
+        doc_chk = xar_has_all(cpp_rich, "/// Core GPU and ADT module.\nnamespace adt::core {", "/// Generic option sum type.\ntemplate <typename A>\nstruct None", "/// Boxed value struct.\ntemplate <typename A>\nstruct Box", "/// Unwraps positive option values.\n/// Falls back when None or non-positive.\n[[nodiscard]] int64_t unwrap_pos(")
+        ann_chk = xar_str_contains_p(cpp_rich_ann, "// Alien: ")
+        all_ok = (
+            (
+                (
+                    (
+                        (
+                            ((ann_chk if al_truthy(doc_chk) else None) if al_truthy(rich_chk) else None)
+                            if al_truthy(syn_chk)
+                            else None
+                        )
+                        if al_truthy(ok3)
+                        else None
+                    )
+                    if al_truthy(ok2)
+                    else None
+                )
+                if al_truthy(ok1)
+                else None
+            )
+            if al_truthy(norm_ok)
+            else None
+        )
+        return xar_st_report("cpp-renderer", all_ok, (
+            ("g++ -std=c++20=" + ("t" if al_truthy(ok1) else "nil") + "/" + ("t" if al_truthy(ok2) else "nil") + "/" + ("t" if al_truthy(ok3) else "nil") + ", cpp/c++/cxx norm, namespace/variant/optional/get_if/sexp/docblocks ok")
+            if al_truthy(all_ok)
+            else ("norm=" + ("t" if al_truthy(norm_ok) else "nil") + " ok1=" + ("t" if al_truthy(ok1) else "nil") + " ok2=" + ("t" if al_truthy(ok2) else "nil") + " ok3=" + ("t" if al_truthy(ok3) else "nil") + " syn=" + ("t" if al_truthy(syn_chk) else "nil") + " rich=" + ("t" if al_truthy(rich_chk) else "nil") + " doc=" + ("t" if al_truthy(doc_chk) else "nil") + " ann=" + ("t" if al_truthy(ann_chk) else "nil") + " e1=" + err1 + " e2=" + err2 + " e3=" + err3)
+        ))
+
+# Dispatch one numbered self-test case (1..38) in an isolated temp directory for `--st-case` worker subprocesses.
 # !caps: (!io !fs !exec !try)
 def xar_st_run_one(idx, td):
     __xar_case_k = idx
@@ -23796,6 +27681,8 @@ def xar_st_run_one(idx, td):
         return xar_st_neon_adv_12(td)
     elif al_equal(__xar_case_k, 37):
         return xar_st_w8_bug_render(td)
+    elif al_equal(__xar_case_k, 38):
+        return xar_st_cpp(td)
     else:
         return None
 
@@ -23916,9 +27803,10 @@ def xar_run_self_test():
         self_exe = (argv0 if (stringp(argv0) and (string_find(argv0, "/", 0) >= 0)) else "/proc/self/exe")
         order = [
             15,
+            38,
+            37,
             35,
             36,
-            37,
             32,
             33,
             34,
@@ -23956,7 +27844,7 @@ def xar_run_self_test():
         pids = xar_st_spawn_workers(self(), self_exe, td, 6, None)
         rem, pend, active = xar_st_dispatch_init(pids, order, 0, {})
         rmap = xar_st_pool_loop(rem, pend, 6, {}, active)
-        all_ok, nskip = xar_st_collect(1, 37, td, rmap, True, 0)
+        all_ok, nskip = xar_st_collect(1, 38, td, rmap, True, 0)
         ms = xar_format_ms((sys_time_ns() - t0))
         print(("SUMMARY: " + ("all checks PASS" if al_truthy(all_ok) else "FAIL present") + "; SKIP=" + str(nskip) + " optional-tool checks skipped (not counted as PASS)"))
         xar_rm_temp_dir(td)
@@ -23969,20 +27857,20 @@ def xar_run_self_test():
 # Print CLI usage and flag documentation for `alien-render --help` and return exit code 0.
 # !caps: !io
 def xar_print_help():
-    print("Alien -> Python / JS / TS / Rust / Go / Erlang / Compact Alien Pure Code-Review Renderer")
+    print("Alien -> Python / JS / TS / Rust / Go / Erlang / C++20 / Compact Alien Pure Code-Review Renderer")
     print("")
     print("Usage: alien-render [options] [<in.aln>]")
     print("  --file <in.aln>     Input Alien source file (or pass positional <in.aln>)")
-    print("  --lang <L>           Target: py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|compact|alien (default: py)")
+    print("  --lang <L>           Target: py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|compact|alien (default: py)")
     print("  --out <out-file>     Output file path (default: stdout)")
     print("  --annotate           Emit # Alien: / // Alien: / % Alien: / ; Alien: comments above top-level defs")
     print("  --stats              Emit RENDER stats line (stderr if stdout, stdout if --out)")
-    print("  --self-test          Run built-in Python ast.parse, Node --check, gofmt -e, Erlang & compact self-test suite")
+    print("  --self-test          Run built-in Python ast.parse, Node --check, gofmt -e, Erlang, C++20 g++ & compact self-test suite")
     print("  --help, -h           Show this help message")
     return 0
 
 # Normalize CLI `--lang` target aliases (`python`->`py`, `javascript`->`js`, `typescript`->`ts`,
-# `rs`->`rust`, `alien`->`compact`).
+# `rs`->`rust`, `c++`/`cxx`->`cpp`, `alien`->`compact`).
 def xar_norm_lang(raw):
     low = string_downcase(raw)
     if al_truthy(xar_str_eq2(low, "py", "python")):
@@ -23997,6 +27885,8 @@ def xar_norm_lang(raw):
         return "go"
     elif al_truthy(xar_str_eq2(low, "erl", "erlang")):
         return "erl"
+    elif (al_equal(low, "cpp") or al_equal(low, "c++") or al_equal(low, "cxx")):
+        return "cpp"
     elif al_truthy(xar_str_eq2(low, "compact", "alien")):
         return "compact"
     else:
@@ -24138,8 +28028,8 @@ def xa_cli_main():
             return xar_err(("invalid --st-case index: " + sidx))
         else:
             idx = al_int(sidx)
-            if ((idx < 1) or (idx > 37)):
-                return xar_err(("invalid --st-case index (expected 1..37): " + sidx))
+            if ((idx < 1) or (idx > 38)):
+                return xar_err(("invalid --st-case index (expected 1..38): " + sidx))
             elif al_truthy(xar_st_run_one(idx, nth(2, args))):
                 return 0
             else:

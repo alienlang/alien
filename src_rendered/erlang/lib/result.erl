@@ -113,16 +113,17 @@ map_get_opt(M, Key) ->
         false -> {none}
     end.
 
-%% Safe vector lookup supporting negative and arbitrary-precision indices; errors on non-integer index.
-% -spec vec_get_opt(list(A), any()) -> option(A).
+%% Checks a generic index without narrowing exact BigInts to fixnums at the function boundary.
+% -spec vec_get_opt(list(A), Index) -> option(A).
 vec_get_opt(V, I) ->
     case al_null(is_number(I)) of
         true -> error("vec-get-opt: expected integer index");
         false ->
             N = al_len(V),
-            Idx = case (I < 0) of
-                true -> (I + N);
-                false -> I
+            Pos = al_int(I),
+            Idx = case (Pos < 0) of
+                true -> (Pos + N);
+                false -> Pos
             end,
             case ((Idx < 0) orelse (Idx >= N)) of
                 true -> {none};
@@ -132,15 +133,16 @@ vec_get_opt(V, I) ->
 
 %% Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
 %% Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
-% -spec pvec_get_opt(list(A), any()) -> option(A).
+% -spec pvec_get_opt(list(A), Index) -> option(A).
 pvec_get_opt(Pv, I) ->
     case al_null(is_number(I)) of
         true -> error("pvec-get-opt: expected integer index");
         false ->
             N = xa_pvec_len(Pv),
-            Idx = case (I < 0) of
-                true -> (I + N);
-                false -> I
+            Pos = al_int(I),
+            Idx = case (Pos < 0) of
+                true -> (Pos + N);
+                false -> Pos
             end,
             case ((Idx < 0) orelse (Idx >= N)) of
                 true -> {none};
@@ -202,6 +204,14 @@ al_len(B) when is_binary(B) -> byte_size(B).
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.
+
+al_int(X) when is_integer(X) -> X;
+al_int(X) when is_float(X) -> trunc(X);
+al_int(S) when is_list(S) ->
+    case string:to_integer(string:trim(S, leading)) of
+        {N, _} when is_integer(N) -> N;
+        _ -> 0
+    end.
 
 al_null(nil) -> true;
 al_null([]) -> true;

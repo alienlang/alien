@@ -93,23 +93,25 @@
       (Some (map-get m key))
       (None)))
 
-  ;; Safe vector lookup supporting negative and arbitrary-precision indices; errors on non-integer index.
-  (def (vec-get-opt a) ((v (vec a)) i) -> (Option a)
+  ;; Checks a generic index without narrowing exact BigInts to fixnums at the function boundary.
+  (def (vec-get-opt a index) ((v (vec a)) (i index)) -> (Option a)
     (if (null (numberp i))
       (error "vec-get-opt: expected integer index")
       (let* ((n (vec-len v))
-             (idx (if (< i 0) (+ i n) i)))
+             (pos (int i))
+             (idx (if (< pos 0) (+ pos n) pos)))
         (if (or (< idx 0) (>= idx n))
           (None)
           (Some (vec-ref v idx))))))
 
   ;; Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
   ;; Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
-  (def (pvec-get-opt a) ((pv (pvec a)) i) -> (Option a)
+  (def (pvec-get-opt a index) ((pv (pvec a)) (i index)) -> (Option a)
     (if (null (numberp i))
       (error "pvec-get-opt: expected integer index")
       (let* ((n (xa-pvec-len pv))
-             (idx (if (< i 0) (+ i n) i)))
+             (pos (int i))
+             (idx (if (< pos 0) (+ pos n) pos)))
         (if (or (< idx 0) (>= idx n))
           (None)
           (Some (xa-pvec-ref pv idx))))))

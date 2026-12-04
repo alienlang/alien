@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 79 fns, 0 structs | 27 effectful]
+# [Alien pure view (python) | 82 fns, 0 structs | 29 effectful]
 # effects: spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -55,6 +55,27 @@ import acr_net as net
 
 import acr_supervisor as sup
 
+# Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
+# detail), and rest the bytes already buffered past them.
+type AcrHttp__RdRes = tuple[str, str, str]
+
+# Parsed request line #(tag method path query version); an 'err result carries its detail as method.
+type AcrHttp__ReqLine = tuple[str, str, str, str, str]
+
+# Parsed status line #(tag version status reason); an 'err result carries its detail as version.
+type AcrHttp__StatusLine = tuple[str, str, int, str]
+
+# Header serialization state #(reversed-chunks has-content-length has-connection has-te has-host).
+type AcrHttp__HdrState = tuple[list[str], bool, bool, bool, bool]
+
+# Request, response, stream and server records are heterogeneous maps keyed by symbols. Under
+# --strict-types their value type is a type parameter: a record is built as a mixed literal, then
+# widened here at zero cost (the constant-false join only steers the type checker).
+# local
+def acr_http__hrec[U, V](m: dict[str, U]) -> dict[str, V]:
+    e = (sym("hrec") if al_num_eq(0, 1) else m)
+    return e
+
 # Returns t if ASCII byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
 # local
 def acr_http__ows_byte_p(b: int) -> bool:
@@ -75,7 +96,7 @@ def acr_http__find_upper_loop(s: str, i: int, n: int) -> int:
 
 # Builds lowercased byte chunks for s[i..n), copying unchanged runs as slices.
 # local
-def acr_http__lower_chunks_loop(s: str, i: int, n: int, acc: list[Any]) -> str:
+def acr_http__lower_chunks_loop(s: str, i: int, n: int, acc: list[str]) -> str:
     if (i >= n):
         return bytes_concat(reverse(acc))
     else:
@@ -230,7 +251,7 @@ def acr_http__nibble_to_hex(d: int) -> str:
 
 # Builds reversed lowercase hex digit chunks for positive integer n.
 # local
-def acr_http__int_to_hex_loop(n: int, acc: list[Any]) -> str:
+def acr_http__int_to_hex_loop(n: int, acc: list[str]) -> str:
     if al_num_eq(n, 0):
         return bytes_concat(acc)
     else:
@@ -352,11 +373,11 @@ def acr_http__format_status_line(code: int) -> str:
     else:
         return ("HTTP/1.1 " + str(code) + " " + acr_http__status_reason(code) + "\r\n")
 
-# Extracts an integer option from opts map or returns default-val.
+# Extracts an integer option from opts map or returns default-val (non-integer values fall back too).
 # local
-def acr_http__opt_i64(opts, key, default_val: int) -> int:
+def acr_http__opt_i64[U](opts: dict[str, U] | None, key: str, default_val: int) -> int:
     if (mapp(opts) and (key in opts)):
-        v = opts.get(key)
+        v = (sym("opt") if al_num_eq(0, 1) else opts.get(key))
         if (numberp(v) and (not f64p(v))):
             return v
         else:
@@ -549,7 +570,7 @@ def acr_http__head_framing_ok_p(blk: str) -> bool:
 
 # Prefixes ", " separators onto duplicate field values given newest-first, yielding arrival order.
 # local
-def acr_http__dup_chunks_loop(rev_extras: list[Any], acc: list[Any]) -> list[Any]:
+def acr_http__dup_chunks_loop(rev_extras: list[str], acc: list[str]) -> list[str]:
     if (rev_extras is None):
         return acc
     else:
@@ -557,7 +578,7 @@ def acr_http__dup_chunks_loop(rev_extras: list[Any], acc: list[Any]) -> list[Any
 
 # Rewrites each duplicated field in acc to its first value joined with later values by ", ".
 # local
-def acr_http__merge_dups_loop(acc: dict[Any, Any], dups: dict[Any, Any], keys: list[Any]) -> dict[Any, Any]:
+def acr_http__merge_dups_loop(acc: dict[str, str], dups: dict[str, list[str]], keys: list[str]) -> dict[str, str]:
     if (keys is None):
         return acc
     else:
@@ -570,7 +591,7 @@ def acr_http__merge_dups_loop(acc: dict[Any, Any], dups: dict[Any, Any], keys: l
 # whitespace before the colon), or a control byte in a value; lenient mode (client responses)
 # skips lines without a colon and trims whitespace around names.
 # local
-def acr_http__parse_headers_loop(raw: str, pos: int, n: int, acc: dict[Any, Any], dups: dict[Any, Any], ndups: int, strict: bool):
+def acr_http__parse_headers_loop(raw: str, pos: int, n: int, acc: dict[str, str], dups: dict[str, list[str]], ndups: int, strict: bool) -> dict[str, str] | None:
     if (pos >= n):
         if al_num_eq(ndups, 0):
             return acc
@@ -651,23 +672,23 @@ def acr_http__http1_version_range_p(raw: str, lo: int, hi: int) -> bool:
         else None
     )
 
-# Parses an HTTP/1.1 request line from raw[0..n) into (list 'ok method path query version) or
-# (cons 'err msg), requiring a token method, a target without SP or control bytes, and HTTP/1.x.
+# Parses an HTTP/1.1 request line from raw[0..n) into #('ok method path query version) or
+# #('err detail "" "" ""), requiring a token method, a target without SP or control bytes, and HTTP/1.x.
 # local
-def acr_http__parse_request_line_range(raw: str, n: int):
+def acr_http__parse_request_line_range(raw: str, n: int) -> AcrHttp__ReqLine:
     sp1 = bytes_find_byte(raw, 0, 32)
     if ((sp1 <= 0) or (sp1 >= n)):
-        return cons(sym("err"), "bad request line")
+        return [sym("err"), "bad request line", "", "", ""]
     else:
         sp2 = bytes_find_byte(raw, al_wrap((sp1 + 1)), 32)
         if ((sp2 <= al_wrap((sp1 + 1))) or (al_wrap((sp2 + 1)) >= n)):
-            return cons(sym("err"), "bad request line")
+            return [sym("err"), "bad request line", "", "", ""]
         else:
             tlo = al_wrap((sp1 + 1))
             if (not (al_truthy(acr_http__token_range_p(raw, 0, sp1)) and
                 al_truthy(acr_http__atom_loop(raw, tlo, sp2)) and
                 al_truthy(acr_http__http1_version_range_p(raw, al_wrap((sp2 + 1)), n)))):
-                return cons(sym("err"), "bad request line")
+                return [sym("err"), "bad request line", "", "", ""]
             else:
                 method = acr_http__intern_method(raw, 0, sp1)
                 qidx = bytes_find_byte(raw, tlo, 63)
@@ -677,13 +698,13 @@ def acr_http__parse_request_line_range(raw: str, n: int):
                 version = acr_http__intern_version(raw, al_wrap((sp2 + 1)), n)
                 return [sym("ok"), method, path, query, version]
 
-# Parses an HTTP/1.1 status line into (list 'ok version status-i64 reason) or (cons 'err msg).
+# Parses an HTTP/1.1 status line into #('ok version status reason) or #('err detail 0 "").
 # local
-def acr_http__parse_status_line(line: str):
+def acr_http__parse_status_line(line: str) -> AcrHttp__StatusLine:
     n = al_len(line)
     sp1 = bytes_find_byte(line, 0, 32)
     if (sp1 <= 0):
-        return cons(sym("err"), "bad status line")
+        return [sym("err"), "bad status line", 0, ""]
     else:
         version = al_sub(line, 0, sp1)
         sp2 = bytes_find_byte(line, al_wrap((sp1 + 1)), 32)
@@ -691,13 +712,13 @@ def acr_http__parse_status_line(line: str):
         reason = (al_sub(line, al_wrap((sp2 + 1)), n) if ((sp2 >= 0) and (al_wrap((sp2 + 1)) < n)) else "")
         code = acr_http__parse_nonneg_int(code_str)
         if ((code < 100) or (code > 999)):
-            return cons(sym("err"), "invalid status code")
+            return [sym("err"), "invalid status code", 0, ""]
         else:
             return [sym("ok"), version, code, reason]
 
 # Determines whether an HTTP connection should be kept alive given version and lowercased headers.
 # local
-def acr_http__should_keep_alive_p(version: str, headers: dict[Any, Any]) -> bool:
+def acr_http__should_keep_alive_p(version: str, headers: dict[str, str]) -> bool:
     conn = (headers.get("connection") if ("connection" in headers) else "")
     if al_num_eq(al_len(conn), 0):
         return al_bool((not al_equal(version, "HTTP/1.0")))
@@ -713,39 +734,39 @@ def acr_http__should_keep_alive_p(version: str, headers: dict[Any, Any]) -> bool
         return True
 
 # Reads bytes from fd until "\r\n\r\n" is found (bounded by max-bytes), returning
-# (list 'ok header-block rest-buf) or (cons err-tag detail).
+# #('ok header-block rest-buf) or #(err-tag detail "").
 # local
 # !caps: !io
-def acr_http__read_header_block(fd: int, buf: str, max_bytes: int, timeout_ms: int, scan_from: int):
+def acr_http__read_header_block(fd: int, buf: str, max_bytes: int, timeout_ms: int, scan_from: int) -> AcrHttp__RdRes:
     blen = al_len(buf)
     if al_num_eq(blen, 0):
         rem = al_wrap((max_bytes + 4))
         want = (rem if (rem < 4096) else 4096)
-        chunk = net.acr_tcp_read(fd, want, timeout_ms)
+        chunk = net.acr_tcp_read_opt(fd, want, timeout_ms)
         if (chunk is None):
-            return cons(sym("timeout"), "header read timeout")
+            return [sym("timeout"), "header read timeout", ""]
         elif al_num_eq(al_len(chunk), 0):
-            return cons(sym("eof"), "clean eof")
+            return [sym("eof"), "clean eof", ""]
         else:
             return acr_http__read_header_block(fd, chunk, max_bytes, timeout_ms, 0)
     else:
         idx = string_find(buf, "\r\n\r\n", scan_from)
         if (idx >= 0):
             if (idx > max_bytes):
-                return cons(sym("too-large"), "header too large")
+                return [sym("too-large"), "header too large", ""]
             else:
                 after = al_wrap((idx + 4))
                 return [sym("ok"), al_sub(buf, 0, idx), ("" if al_num_eq(after, blen) else al_sub(buf, after, blen))]
         elif (blen >= al_wrap((max_bytes + 4))):
-            return cons(sym("too-large"), "header too large")
+            return [sym("too-large"), "header too large", ""]
         else:
             rem = al_wrap((al_wrap((max_bytes + 4)) - blen))
             want = (rem if (rem < 4096) else 4096)
-            chunk = net.acr_tcp_read(fd, want, timeout_ms)
+            chunk = net.acr_tcp_read_opt(fd, want, timeout_ms)
             if (chunk is None):
-                return cons(sym("timeout"), "header read timeout")
+                return [sym("timeout"), "header read timeout", ""]
             elif al_num_eq(al_len(chunk), 0):
-                return cons(sym("eof-partial"), "unexpected eof in headers")
+                return [sym("eof-partial"), "unexpected eof in headers", ""]
             else:
                 next_buf = (buf + chunk)
                 next_scan = (al_wrap((blen - 3)) if (blen > 3) else 0)
@@ -754,22 +775,22 @@ def acr_http__read_header_block(fd: int, buf: str, max_bytes: int, timeout_ms: i
 # Reads remaining bytes into reversed chunk list until exactly want bytes are collected.
 # local
 # !caps: !io
-def acr_http__read_exact_loop(fd: int, want: int, got: int, timeout_ms: int, chunks: list[Any]):
+def acr_http__read_exact_loop(fd: int, want: int, got: int, timeout_ms: int, chunks: list[str]) -> AcrHttp__RdRes:
     if (got >= want):
         return [sym("ok"), bytes_concat(reverse(chunks)), ""]
     else:
         rem = al_wrap((want - got))
         ask = (rem if (rem < 16384) else 16384)
-        chunk = net.acr_tcp_read(fd, ask, timeout_ms)
+        chunk = net.acr_tcp_read_opt(fd, ask, timeout_ms)
         if ((chunk is None) or al_num_eq(al_len(chunk), 0)):
-            return cons(sym("err"), "unexpected eof or timeout reading body")
+            return [sym("err"), "unexpected eof or timeout reading body", ""]
         else:
             return acr_http__read_exact_loop(fd, want, al_wrap((got + al_len(chunk))), timeout_ms, cons(chunk, chunks))
 
-# Reads exactly want bytes starting from buf then fd, returning (list 'ok body rest-buf) or (cons 'err msg).
+# Reads exactly want bytes starting from buf then fd, returning #('ok body rest-buf) or #('err detail "").
 # local
 # !caps: !io
-def acr_http__read_exact_body(fd: int, buf: str, want: int, timeout_ms: int):
+def acr_http__read_exact_body(fd: int, buf: str, want: int, timeout_ms: int) -> AcrHttp__RdRes:
     blen = al_len(buf)
     if (want <= 0):
         return [sym("ok"), "", buf]
@@ -780,126 +801,126 @@ def acr_http__read_exact_body(fd: int, buf: str, want: int, timeout_ms: int):
     else:
         return acr_http__read_exact_loop(fd, want, blen, timeout_ms, [buf])
 
-# Reads bytes until "\r\n" (bounded by max-line), returning (list 'ok line rest-buf) or (cons 'err msg).
+# Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail "").
 # local
 # !caps: !io
-def acr_http__read_line_crlf(fd: int, buf: str, max_line: int, timeout_ms: int, scan_from: int):
+def acr_http__read_line_crlf(fd: int, buf: str, max_line: int, timeout_ms: int, scan_from: int) -> AcrHttp__RdRes:
     idx = string_find(buf, "\r\n", scan_from)
     if (idx >= 0):
         if (idx > max_line):
-            return cons(sym("err"), "line too long")
+            return [sym("err"), "line too long", ""]
         else:
             return [sym("ok"), al_sub(buf, 0, idx), al_sub(buf, al_wrap((idx + 2)), al_len(buf))]
     else:
         blen = al_len(buf)
         if (blen >= al_wrap((max_line + 2))):
-            return cons(sym("err"), "line too long")
+            return [sym("err"), "line too long", ""]
         else:
             rem = al_wrap((al_wrap((max_line + 2)) - blen))
             want = (rem if (rem < 1024) else 1024)
-            chunk = net.acr_tcp_read(fd, want, timeout_ms)
+            chunk = net.acr_tcp_read_opt(fd, want, timeout_ms)
             if ((chunk is None) or al_num_eq(al_len(chunk), 0)):
-                return cons(sym("err"), "unexpected eof or timeout reading line")
+                return [sym("err"), "unexpected eof or timeout reading line", ""]
             else:
                 next_buf = (chunk if al_num_eq(blen, 0) else (buf + chunk))
                 next_scan = (al_wrap((blen - 1)) if (blen > 1) else 0)
                 return acr_http__read_line_crlf(fd, next_buf, max_line, timeout_ms, next_scan)
 
-# Consumes trailing chunked headers until an empty CRLF line, returning (list 'ok rest-buf) or (cons 'err msg).
+# Consumes trailing chunked headers until an empty CRLF line, returning #('ok "" rest-buf) or #('err detail "").
 # Trailer lines holding control bytes (a bare CR or LF line end) are rejected so the trailer section
 # cannot end at a different offset for a recipient that honors bare LF.
 # local
 # !caps: !io
-def acr_http__consume_trailers(fd: int, buf: str, timeout_ms: int, max_lines: int):
+def acr_http__consume_trailers(fd: int, buf: str, timeout_ms: int, max_lines: int) -> AcrHttp__RdRes:
     if (max_lines <= 0):
-        return cons(sym("err"), "too many trailer lines")
+        return [sym("err"), "too many trailer lines", ""]
     else:
         lr = acr_http__read_line_crlf(fd, buf, 8192, timeout_ms, 0)
-        if (not al_eq(head(lr), sym("ok"))):
+        if (not al_eq(al_at(lr, 0), sym("ok"))):
             return lr
         else:
-            line = nth(1, lr)
-            rest = nth(2, lr)
+            line = al_at(lr, 1)
+            rest = al_at(lr, 2)
             if al_num_eq(al_len(line), 0):
-                return [sym("ok"), rest]
+                return [sym("ok"), "", rest]
             elif (not al_truthy(acr_http__no_ctl_loop(line, 0, al_len(line)))):
-                return cons(sym("err"), "invalid trailer line")
+                return [sym("err"), "invalid trailer line", ""]
             else:
                 return acr_http__consume_trailers(fd, rest, timeout_ms, al_wrap((max_lines - 1)))
 
-# Reads HTTP/1.1 chunked transfer-encoded body chunks, returning (list 'ok body rest-buf) or (cons 'err msg).
+# Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf) or #('err detail "").
 # The size bound is checked as sz > max-body - total so a 2^60-1 chunk size cannot wrap the sum.
 # local
 # !caps: !io
-def acr_http__read_chunked_loop(fd: int, buf: str, max_body: int, timeout_ms: int, total: int, parts: list[Any]):
+def acr_http__read_chunked_loop(fd: int, buf: str, max_body: int, timeout_ms: int, total: int, parts: list[str]) -> AcrHttp__RdRes:
     lr = acr_http__read_line_crlf(fd, buf, 1024, timeout_ms, 0)
-    if (not al_eq(head(lr), sym("ok"))):
+    if (not al_eq(al_at(lr, 0), sym("ok"))):
         return lr
     else:
-        sz_line = nth(1, lr)
-        buf1 = nth(2, lr)
+        sz_line = al_at(lr, 1)
+        buf1 = al_at(lr, 2)
         sz = acr_http__parse_hex_int(sz_line)
         if (sz < 0):
-            return cons(sym("err"), "invalid chunk size")
+            return [sym("err"), "invalid chunk size", ""]
         elif al_num_eq(sz, 0):
             tr = acr_http__consume_trailers(fd, buf1, timeout_ms, 64)
-            if (not al_eq(head(tr), sym("ok"))):
+            if (not al_eq(al_at(tr, 0), sym("ok"))):
                 return tr
             else:
-                return [sym("ok"), bytes_concat(reverse(parts)), nth(1, tr)]
+                return [sym("ok"), bytes_concat(reverse(parts)), al_at(tr, 2)]
         elif (sz > al_wrap((max_body - total))):
-            return cons(sym("err"), "chunked body too large")
+            return [sym("err"), "chunked body too large", ""]
         else:
             br = acr_http__read_exact_body(fd, buf1, sz, timeout_ms)
-            if (not al_eq(head(br), sym("ok"))):
+            if (not al_eq(al_at(br, 0), sym("ok"))):
                 return br
             else:
-                chunk_data = nth(1, br)
-                buf2 = nth(2, br)
+                chunk_data = al_at(br, 1)
+                buf2 = al_at(br, 2)
                 cr = acr_http__read_exact_body(fd, buf2, 2, timeout_ms)
-                if (not al_eq(head(cr), sym("ok"))):
+                if (not al_eq(al_at(cr, 0), sym("ok"))):
                     return cr
-                elif (not al_equal(nth(1, cr), "\r\n")):
-                    return cons(sym("err"), "missing chunk CRLF")
+                elif (not al_equal(al_at(cr, 1), "\r\n")):
+                    return [sym("err"), "missing chunk CRLF", ""]
                 else:
-                    return acr_http__read_chunked_loop(fd, nth(2, cr), max_body, timeout_ms, al_wrap((total + sz)), cons(chunk_data, parts))
+                    return acr_http__read_chunked_loop(fd, al_at(cr, 2), max_body, timeout_ms, al_wrap((total + sz)), cons(chunk_data, parts))
 
 # Reads all remaining bytes from fd until clean EOF, bounded by max-body.
 # local
 # !caps: !io
-def acr_http__read_until_eof_loop(fd: int, max_body: int, timeout_ms: int, total: int, chunks: list[Any]):
+def acr_http__read_until_eof_loop(fd: int, max_body: int, timeout_ms: int, total: int, chunks: list[str]) -> AcrHttp__RdRes:
     if (total >= max_body):
-        return cons(sym("err"), "body too large")
+        return [sym("err"), "body too large", ""]
     else:
         rem = al_wrap((max_body - total))
         ask = (rem if (rem < 16384) else 16384)
-        chunk = net.acr_tcp_read(fd, ask, timeout_ms)
+        chunk = net.acr_tcp_read_opt(fd, ask, timeout_ms)
         if (chunk is None):
-            return cons(sym("err"), "timeout reading body")
+            return [sym("err"), "timeout reading body", ""]
         elif al_num_eq(al_len(chunk), 0):
             return [sym("ok"), bytes_concat(reverse(chunks)), ""]
         else:
             return acr_http__read_until_eof_loop(fd, max_body, timeout_ms, al_wrap((total + al_len(chunk))), cons(chunk, chunks))
 
 # Builds an HTTP response map with :status, :headers, and :body fields.
-def acr_http__acr_http_response(status: int, headers, body: str) -> dict[Any, Any]:
-    return {
+def acr_http__acr_http_response[K, U, V](status: int, headers: dict[K, U] | None, body: str) -> dict[str, V]:
+    return acr_http__hrec({
         sym(":status"): status,
         sym(":headers"): (headers if mapp(headers) else {}),
         sym(":body"): (body if stringp(body) else "")
-    }
+    })
 
 # Builds a JSON HTTP response with Content-Type: application/json; charset=utf-8.
-def acr_http__acr_http_json(status: int, body: str) -> dict[Any, Any]:
+def acr_http__acr_http_json[V](status: int, body: str) -> dict[str, V]:
     return acr_http__acr_http_response(status, {"content-type": "application/json; charset=utf-8"}, body)
 
 # Builds a plain-text HTTP response with Content-Type: text/plain; charset=utf-8.
-def acr_http__acr_http_text(status: int, body: str) -> dict[Any, Any]:
+def acr_http__acr_http_text[V](status: int, body: str) -> dict[str, V]:
     return acr_http__acr_http_response(status, {"content-type": "text/plain; charset=utf-8"}, body)
 
 # Strip CR/LF/NUL bytes from header names/values to prevent HTTP response splitting / CRLF injection.
 # local
-def acr_http__strip_crlf_loop(s: str, i: int, n: int, acc: list[Any]) -> str:
+def acr_http__strip_crlf_loop(s: str, i: int, n: int, acc: list[str]) -> str:
     if (i >= n):
         return bytes_concat(reverse(acc))
     else:
@@ -921,15 +942,15 @@ def acr_http__sanitize_hdr_str(s: str) -> str:
         return acr_http__strip_crlf_loop(s, 0, al_len(s), None)
 
 # Serializes a headers map into reversed "Name: Value\r\n" chunks while tracking standard header presence.
-# Returns (list chunks has-cl has-conn has-te has-host).
+# Returns #(chunks has-cl has-conn has-te has-host).
 # local
-def acr_http__format_headers_tracked(hdrs: dict[Any, Any], keys: list[Any], acc: list[Any], has_cl: bool, has_conn: bool, has_te: bool, has_host: bool) -> list[Any]:
+def acr_http__format_headers_tracked[K, U](hdrs: dict[K, U], keys: list[K], acc: list[str], has_cl: bool, has_conn: bool, has_te: bool, has_host: bool) -> AcrHttp__HdrState:
     if (keys is None):
         return [acc, has_cl, has_conn, has_te, has_host]
     else:
-        k = head(keys)
-        ks = acr_http__sanitize_hdr_str(str(k))
-        vs = acr_http__sanitize_hdr_str(str(hdrs.get(k)))
+        k0 = head(keys)
+        ks = acr_http__sanitize_hdr_str(str(k0))
+        vs = acr_http__sanitize_hdr_str(str(hdrs.get(k0)))
         klen = al_len(ks)
         cl1 = (
             has_cl
@@ -955,14 +976,15 @@ def acr_http__format_headers_tracked(hdrs: dict[Any, Any], keys: list[Any], acc:
 
 # Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
 # local
-def acr_http__status_no_body_p(status) -> bool:
+def acr_http__status_no_body_p[A](status: A) -> bool:
+    s = (sym("status") if al_num_eq(0, 1) else status)
     return (
-        numberp(status) and
+        numberp(s) and
         (
-            al_bool((not f64p(status))) and
+            al_bool((not f64p(s))) and
             (
-                (al_bool((status >= 100)) and al_bool((status < 200))) or
-                (al_bool(al_num_eq(status, 204)) or al_bool(al_num_eq(status, 304)))
+                (al_bool((s >= 100)) and al_bool((s < 200))) or
+                (al_bool(al_num_eq(s, 204)) or al_bool(al_num_eq(s, 304)))
             )
         )
     )
@@ -973,7 +995,8 @@ def acr_http__status_no_body_p(status) -> bool:
 # response.
 # local
 # !caps: !io
-def acr_http__write_http_response(fd: int, resp: dict[Any, Any], keep_alive: bool, timeout_ms: int, head_p: bool) -> bool:
+def acr_http__write_http_response[V](fd: int, resp0: dict[str, V], keep_alive: bool, timeout_ms: int, head_p: bool) -> bool:
+    resp = (sym("resp") if al_num_eq(0, 1) else resp0)
     status = (resp.get(sym(":status")) if (sym(":status") in resp) else 200)
     hdrs = (
         resp.get(sym(":headers"))
@@ -1009,35 +1032,32 @@ def acr_http__write_http_response(fd: int, resp: dict[Any, Any], keep_alive: boo
                                                     else cons(("connection: keep-alive\r\n" if al_truthy(keep_alive) else "connection: close\r\n"), h2)
                                                 ))
                                     )((h1 if (al_truthy(no_body) or al_truthy(has_cl)) else cons(cl_line, h1)))
-                            )(nth(2, ft))
-                    )(nth(1, ft))
-            )(nth(0, ft))
+                            )(al_at(ft, 2))
+                    )(al_at(ft, 1))
+            )(al_at(ft, 0))
     )(acr_http__format_headers_tracked(hdrs, map_keys(hdrs), [status_line], None, None, None, None))))
-    nw = net.acr_tcp_write(fd, wire, timeout_ms)
+    nw = net.acr_tcp_write_opt(fd, wire, timeout_ms)
     return (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(wire))))
 
 # Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately.
 # Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
 # !caps: !io
-def acr_http__acr_http_stream_start(req_or_fd, status: int, headers) -> dict[Any, Any]:
-    is_req = mapp(req_or_fd)
-    fd = (req_or_fd.get(sym(":fd")) if al_truthy(is_req) else req_or_fd)
-    ka = (
-        req_or_fd.get(sym(":keep-alive"))
-        if (al_truthy(is_req) and (sym(":keep-alive") in req_or_fd))
-        else None
-    )
+def acr_http__acr_http_stream_start[A, K, U, V](req_or_fd: A, status: int, headers: dict[K, U] | None) -> dict[str, V]:
+    rq = (sym("req") if al_num_eq(0, 1) else req_or_fd)
+    is_req = mapp(rq)
+    fd = (rq.get(sym(":fd")) if al_truthy(is_req) else rq)
+    ka = (rq.get(sym(":keep-alive")) if (al_truthy(is_req) and (sym(":keep-alive") in rq)) else None)
     tmo = (
-        req_or_fd.get(sym(":write-timeout-ms"))
-        if (al_truthy(is_req) and (sym(":write-timeout-ms") in req_or_fd))
+        rq.get(sym(":write-timeout-ms"))
+        if (al_truthy(is_req) and (sym(":write-timeout-ms") in rq))
         else 15000
     )
     hdrs = (headers if mapp(headers) else {})
     status_line = acr_http__format_status_line(status)
     ft = acr_http__format_headers_tracked(hdrs, map_keys(hdrs), [status_line], None, None, None, None)
-    h1 = nth(0, ft)
-    has_conn = nth(2, ft)
-    has_te = nth(3, ft)
+    h1 = al_at(ft, 0)
+    has_conn = al_at(ft, 2)
+    has_te = al_at(ft, 3)
     h2 = (h1 if al_truthy(has_te) else cons("transfer-encoding: chunked\r\n", h1))
     h3 = (
         h2
@@ -1045,13 +1065,14 @@ def acr_http__acr_http_stream_start(req_or_fd, status: int, headers) -> dict[Any
         else cons(("connection: keep-alive\r\n" if al_truthy(ka) else "connection: close\r\n"), h2)
     )
     wire = bytes_concat(reverse(cons("\r\n", h3)))
-    nw = net.acr_tcp_write(fd, wire, tmo)
+    nw = net.acr_tcp_write_opt(fd, wire, tmo)
     ok = (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(wire))))
-    return {sym(":fd"): fd, sym(":keep-alive"): ka, sym(":timeout-ms"): tmo, sym(":ok"): ok}
+    return acr_http__hrec({sym(":fd"): fd, sym(":keep-alive"): ka, sym(":timeout-ms"): tmo, sym(":ok"): ok})
 
 # Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st, returning t on success or nil on error.
 # !caps: !io
-def acr_http__acr_http_stream_chunk(st: dict[Any, Any], data: str) -> bool:
+def acr_http__acr_http_stream_chunk[V](st0: dict[str, V], data: str) -> bool:
+    st = (sym("stream") if al_num_eq(0, 1) else st0)
     if (not al_truthy(st.get(sym(":ok")))):
         return None
     else:
@@ -1062,25 +1083,26 @@ def acr_http__acr_http_stream_chunk(st: dict[Any, Any], data: str) -> bool:
             fd = st.get(sym(":fd"))
             tmo = st.get(sym(":timeout-ms"))
             frame = (acr_http__int_to_hex(n) + "\r\n" + data + "\r\n")
-            nw = net.acr_tcp_write(fd, frame, tmo)
+            nw = net.acr_tcp_write_opt(fd, frame, tmo)
             return (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(frame))))
 
 # Finalizes a chunked HTTP/1.1 stream by writing the terminating "0\r\n\r\n" chunk.
 # Returns a streamed completion marker map so handlers can return it directly.
 # !caps: !io
-def acr_http__acr_http_stream_end(st: dict[Any, Any]) -> dict[Any, Any]:
+def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
+    st = (sym("stream") if al_num_eq(0, 1) else st0)
     if (not al_truthy(st.get(sym(":ok")))):
-        return {sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None}
+        return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None})
     else:
         fd = st.get(sym(":fd"))
         tmo = st.get(sym(":timeout-ms"))
-        nw = net.acr_tcp_write(fd, "0\r\n\r\n", tmo)
+        nw = net.acr_tcp_write_opt(fd, "0\r\n\r\n", tmo)
         ok = (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, 5)))
-        return {
+        return acr_http__hrec({
             sym(":streamed"): True,
             sym(":keep-alive"): (st.get(sym(":keep-alive")) if al_truthy(ok) else None),
             sym(":ok"): ok
-        }
+        })
 
 # Checks whether route method matches request method ("*" matches any method).
 # local
@@ -1091,24 +1113,24 @@ def acr_http__route_method_ok_p(route_method: str, req_method: str) -> bool:
 # and (list method pattern handler) where trailing "*" denotes a prefix route.
 # local
 # !caps: (!io !actors !dyn)
-def acr_http__router_dispatch_loop(routes, req: dict[Any, Any], method: str, path: str):
+def acr_http__router_dispatch_loop[R, V, W](routes: list[R], req: dict[str, V], method: str, path: str) -> dict[str, W]:
     if (routes is None):
         return acr_http__acr_http_text(404, "Not Found")
     else:
-        r = head(routes)
-        if (pairp(r) and al_eq(head(r), sym("prefix"))):
-            rm = nth(1, r)
-            rp = nth(2, r)
-            rfn = nth(3, r)
+        r0 = (sym("route") if al_num_eq(0, 1) else head(routes))
+        if (pairp(r0) and al_eq(head(r0), sym("prefix"))):
+            rm = nth(1, r0)
+            rp = nth(2, r0)
+            rfn = nth(3, r0)
             if (al_truthy(acr_http__route_method_ok_p(rm, method)) and
                 al_truthy(acr_http__starts_with_p(path, rp))):
                 return rfn(req)
             else:
                 return acr_http__router_dispatch_loop(tail(routes), req, method, path)
-        elif pairp(r):
-            rm = nth(0, r)
-            rp = nth(1, r)
-            rfn = nth(2, r)
+        elif pairp(r0):
+            rm = nth(0, r0)
+            rp = nth(1, r0)
+            rfn = nth(2, r0)
             rplen = al_len(rp)
             matched = (None if (not al_truthy(acr_http__route_method_ok_p(rm, method))) else (acr_http__starts_with_p(path, al_sub(rp, 0, al_wrap((rplen - 1)))) if ((rplen > 0) and al_num_eq(al_at(rp, al_wrap((rplen - 1))), 42)) else al_equal(path, rp)))
             if al_truthy(matched):
@@ -1120,25 +1142,28 @@ def acr_http__router_dispatch_loop(routes, req: dict[Any, Any], method: str, pat
 
 # Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
 # !caps: (!io !actors !dyn)
-def acr_http__acr_http_router(routes: list[Any]):
-    return (lambda req: acr_http__router_dispatch_loop(routes, req, req.get(sym(":method")), req.get(sym(":path"))))
+def acr_http__acr_http_router[R, V, W](routes: list[R]) -> Callable[[dict[str, V]], dict[str, W]]:
+    return (lambda req: (
+        lambda rq:
+            acr_http__router_dispatch_loop(routes, req, rq.get(sym(":method")), rq.get(sym(":path")))
+    )((sym("req") if al_num_eq(0, 1) else req)))
 
-# Parses one complete HTTP/1.1 request from fd + leftover buf, returning (list 'ok req next-buf)
-# or (cons err-tag detail). The request head is validated strictly (CRLF-only framing, no NUL,
+# Parses one complete HTTP/1.1 request from fd + leftover buf, returning #('ok "" req next-buf)
+# or #(err-tag detail nil ""). The request head is validated strictly (CRLF-only framing, no NUL,
 # token field names, no obs-fold) before any framing decision is taken from its fields.
 # local
 # !caps: !io
-def acr_http__read_http_request(fd: int, buf: str, cfg: dict[Any, Any]):
+def acr_http__read_http_request[V](fd: int, buf: str, cfg: dict[str, int]) -> tuple[str, str, dict[str, V] | None, str]:
     max_hdr = cfg.get(sym(":max-header-bytes"))
     max_body = cfg.get(sym(":max-body-bytes"))
     rd_tmo = cfg.get(sym(":read-timeout-ms"))
     wr_tmo = cfg.get(sym(":write-timeout-ms"))
     hr = acr_http__read_header_block(fd, buf, max_hdr, rd_tmo, 0)
-    if (not al_eq(head(hr), sym("ok"))):
-        return hr
+    if (not al_eq(al_at(hr, 0), sym("ok"))):
+        return [al_at(hr, 0), al_at(hr, 1), None, ""]
     else:
-        hdr_block = nth(1, hr)
-        rest0 = nth(2, hr)
+        hdr_block = al_at(hr, 1)
+        rest0 = al_at(hr, 2)
         hblen = al_len(hdr_block)
         first_crlf = string_find(hdr_block, "\r\n", 0)
         rline_end = (first_crlf if (first_crlf >= 0) else hblen)
@@ -1146,81 +1171,84 @@ def acr_http__read_http_request(fd: int, buf: str, cfg: dict[Any, Any]):
         rl = (
             acr_http__parse_request_line_range(hdr_block, rline_end)
             if al_truthy(acr_http__head_framing_ok_p(hdr_block))
-            else cons(sym("err"), "invalid header framing")
+            else [sym("err"), "invalid header framing", "", "", ""]
         )
         headers = (
             acr_http__parse_headers_loop(hdr_block, hdr_start, hblen, {}, {}, 0, True)
-            if al_eq(head(rl), sym("ok"))
+            if al_eq(al_at(rl, 0), sym("ok"))
             else None
         )
-        if (not al_eq(head(rl), sym("ok"))):
-            return cons(sym("bad-request"), tail(rl))
+        if (not al_eq(al_at(rl, 0), sym("ok"))):
+            return [sym("bad-request"), al_at(rl, 1), None, ""]
         elif (headers is None):
-            return cons(sym("bad-request"), "invalid header field")
+            return [sym("bad-request"), "invalid header field", None, ""]
         else:
-            method = nth(1, rl)
-            path = nth(2, rl)
-            query = nth(3, rl)
-            version = nth(4, rl)
+            method = al_at(rl, 1)
+            path = al_at(rl, 2)
+            query = al_at(rl, 3)
+            version = al_at(rl, 4)
             ka = acr_http__should_keep_alive_p(version, headers)
             has_te = al_bool(("transfer-encoding" in headers))
             te = (headers.get("transfer-encoding") if al_truthy(has_te) else "")
             has_cl = al_bool(("content-length" in headers))
             if (al_truthy(has_te) and al_truthy(has_cl)):
-                return cons(sym("bad-request"), "conflicting transfer-encoding and content-length")
+                return [sym("bad-request"), "conflicting transfer-encoding and content-length", None, ""]
             elif al_truthy(has_te):
                 if (not al_equal(acr_http__ascii_lower(acr_http__trim_ows(te)), "chunked")):
-                    return cons(sym("bad-request"), "unsupported transfer-encoding")
+                    return [sym("bad-request"), "unsupported transfer-encoding", None, ""]
                 else:
                     br = acr_http__read_chunked_loop(fd, rest0, max_body, rd_tmo, 0, None)
-                    if (not al_eq(head(br), sym("ok"))):
-                        return cons(sym("bad-request"), tail(br))
+                    if (not al_eq(al_at(br, 0), sym("ok"))):
+                        return [sym("bad-request"), al_at(br, 1), None, ""]
                     else:
                         return [
                             sym("ok"),
-                            {
+                            "",
+                            acr_http__hrec({
                                 sym(":method"): method,
                                 sym(":path"): path,
                                 sym(":query"): query,
                                 sym(":version"): version,
                                 sym(":headers"): headers,
-                                sym(":body"): nth(1, br),
+                                sym(":body"): al_at(br, 1),
                                 sym(":fd"): fd,
                                 sym(":keep-alive"): ka,
                                 sym(":write-timeout-ms"): wr_tmo
-                            },
-                            nth(2, br)
+                            }),
+                            al_at(br, 2)
                         ]
             elif al_truthy(has_cl):
                 cl = acr_http__parse_nonneg_int(headers.get("content-length"))
                 if (cl < 0):
-                    return cons(sym("bad-request"), "invalid content-length")
+                    return [sym("bad-request"), "invalid content-length", None, ""]
                 elif (cl > max_body):
-                    return cons(sym("too-large"), "body too large")
+                    return [sym("too-large"), "body too large", None, ""]
                 else:
                     br = acr_http__read_exact_body(fd, rest0, cl, rd_tmo)
-                    if (not al_eq(head(br), sym("ok"))):
-                        return cons(sym("bad-request"), tail(br))
+                    if (not al_eq(al_at(br, 0), sym("ok"))):
+                        return [sym("bad-request"), al_at(br, 1), None, ""]
                     else:
                         return [
                             sym("ok"),
-                            {
+                            "",
+                            acr_http__hrec({
                                 sym(":method"): method,
                                 sym(":path"): path,
                                 sym(":query"): query,
                                 sym(":version"): version,
                                 sym(":headers"): headers,
-                                sym(":body"): nth(1, br),
+                                sym(":body"): al_at(br, 1),
                                 sym(":fd"): fd,
                                 sym(":keep-alive"): ka,
                                 sym(":write-timeout-ms"): wr_tmo
-                            },
-                            nth(2, br)
+                            }),
+                            al_at(br, 2)
                         ]
             else:
                 return [
                     sym("ok"),
-                    {
+                    "",
+                    acr_http__hrec({
                         sym(":method"): method,
                         sym(":path"): path,
                         sym(":query"): query,
@@ -1230,20 +1258,21 @@ def acr_http__read_http_request(fd: int, buf: str, cfg: dict[Any, Any]):
                         sym(":fd"): fd,
                         sym(":keep-alive"): ka,
                         sym(":write-timeout-ms"): wr_tmo
-                    },
+                    }),
                     rest0
                 ]
 
 # Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection.
 # local
 # !caps: (!io !actors !dyn)
-def acr_http__conn_serve_loop(fd: int, buf: str, handler: Any, cfg: dict[Any, Any], rem_reqs: int):
+def acr_http__conn_serve_loop[V, W](fd: int, buf: str, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], rem_reqs: int) -> str:
     if (rem_reqs <= 0):
         return sym("max-requests")
     else:
         rr = acr_http__read_http_request(fd, buf, cfg)
-        if (not al_eq(head(rr), sym("ok"))):
-            tag = head(rr)
+        req0 = al_at(rr, 2)
+        if ((not al_eq(al_at(rr, 0), sym("ok"))) or (req0 is None)):
+            tag = al_at(rr, 0)
             wr_tmo = cfg.get(sym(":write-timeout-ms"))
             if al_eq(tag, sym("too-large")):
                 acr_http__write_http_response(fd, acr_http__acr_http_text(431, "Request Too Large"), None, wr_tmo, None)
@@ -1253,12 +1282,12 @@ def acr_http__conn_serve_loop(fd: int, buf: str, handler: Any, cfg: dict[Any, An
                 None
             return tag
         else:
-            req = nth(1, rr)
-            next_buf = nth(2, rr)
+            req = (sym("req") if al_num_eq(0, 1) else req0)
+            next_buf = al_at(rr, 3)
             ka = (al_bool((rem_reqs > 1)) if al_truthy(req.get(sym(":keep-alive"))) else None)
             wr_tmo = cfg.get(sym(":write-timeout-ms"))
             head_p = al_equal(req.get(sym(":method")), "HEAD")
-            resp = handler(req)
+            resp = (sym("resp") if al_num_eq(0, 1) else handler(req))
             if (mapp(resp) and al_truthy(resp.get(sym(":streamed")))):
                 if (al_truthy(ka) and al_truthy(resp.get(sym(":keep-alive")))):
                     return acr_http__conn_serve_loop(fd, next_buf, handler, cfg, al_wrap((rem_reqs - 1)))
@@ -1277,7 +1306,7 @@ def acr_http__conn_serve_loop(fd: int, buf: str, handler: Any, cfg: dict[Any, An
 # Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
 # local
 # !caps: (!io !actors !dyn)
-def acr_http__conn_actor(fd: int, handler: Any, cfg: dict[Any, Any], reaper: Pid):
+def acr_http__conn_actor[V, W](fd: int, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper: Pid) -> str:
     acr_http__conn_serve_loop(fd, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")))
     net.acr_tcp_close(fd)
     send(reaper, [sym("closed"), self()])
@@ -1287,7 +1316,7 @@ def acr_http__conn_actor(fd: int, handler: Any, cfg: dict[Any, Any], reaper: Pid
 # and immediately closes any client fd whose connection actor crashed before normal cleanup.
 # local
 # !caps: (!io !actors !dyn)
-def acr_http__conn_reaper_loop(handler: Any, cfg: dict[Any, Any], reaper_self: Pid, active: dict[Any, Any]):
+def acr_http__conn_reaper_loop[V, W](handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper_self: Pid, active: dict[Pid, int]) -> str:
     msg = recv()
     if (numberp(msg) and (not f64p(msg))):
         cfd = msg
@@ -1321,17 +1350,17 @@ def acr_http__conn_reaper_loop(handler: Any, cfg: dict[Any, Any], reaper_self: P
 # Supervised TCP accept loop forwarding each accepted client fd to the connection reaper.
 # local
 # !caps: (!io !actors)
-def acr_http__accept_loop_actor(lfd: int, reaper: Pid, poll_ms: int):
-    cfd = net.acr_tcp_accept(lfd, poll_ms)
+def acr_http__accept_loop_actor(lfd: int, reaper: Pid, poll_ms: int) -> str:
+    cfd = net.acr_tcp_accept_opt(lfd, poll_ms)
     if (not (cfd is None)):
         send(reaper, cfd)
     return acr_http__accept_loop_actor(lfd, reaper, poll_ms)
 
-# Starts a supervised green-actor HTTP/1.1 server on port (0 for ephemeral 127.0.0.1 port) with opts map.
-# Returns a server handle map on success, or nil if binding fails.
+# Binds, supervises and wires the server actors for acr-http-start, returning the handle map or nil.
+# local
 # !caps: (!io !actors !dyn)
-def acr_http__acr_http_start(port: int, handler: Any, opts):
-    lp = net.acr_tcp_listen(port)
+def acr_http__http_start_impl[U, V, W, X](port: int, handler: Callable[[dict[str, V]], dict[str, W]], opts: dict[str, U] | None) -> dict[str, X] | None:
+    lp = net.acr_tcp_listen_opt(port)
     if (lp is None):
         return None
     else:
@@ -1363,25 +1392,34 @@ def acr_http__acr_http_start(port: int, handler: Any, opts):
                     )(__xar_msg[1])
                 )
         )(recv_timeout(5000))
-        return {sym(":lfd"): lfd, sym(":port"): bound_port, sym(":sup"): sup_pid, sym(":reaper"): reaper}
+        return acr_http__hrec({sym(":lfd"): lfd, sym(":port"): bound_port, sym(":sup"): sup_pid, sym(":reaper"): reaper})
+
+# Starts a supervised green-actor HTTP/1.1 server on port (0 for ephemeral 127.0.0.1 port) with opts map.
+# Returns a server handle map on success, or nil if binding fails (gradual result, like acr_net's compat API).
+# !caps: (!io !actors !dyn)
+def acr_http__acr_http_start[U, V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]], opts: dict[str, U] | None) -> R:
+    srv = (sym("server") if al_num_eq(0, 1) else acr_http__http_start_impl(port, handler, opts))
+    return srv
 
 # Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
 # !caps: (!io !actors !dyn)
-def acr_http__acr_http_listen(port: int, handler: Any):
+def acr_http__acr_http_listen[V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]]) -> R:
     return acr_http__acr_http_start(port, handler, {})
 
 # Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
 # !caps: (!io !actors !dyn)
-def acr_http__acr_http_serve(port: int, handler: Any):
+def acr_http__acr_http_serve[V, W, R](port: int, handler: Callable[[dict[str, V]], dict[str, W]]) -> R:
     return acr_http__acr_http_start(port, handler, {})
 
 # Returns the bound TCP port number of a running HTTP server handle.
-def acr_http__acr_http_port(handle: dict[Any, Any]) -> int:
-    return handle.get(sym(":port"))
+def acr_http__acr_http_port[V](handle: dict[str, V]) -> int:
+    h = (sym("handle") if al_num_eq(0, 1) else handle)
+    return h.get(sym(":port"))
 
 # Cleanly stops a running HTTP server: shuts down supervisor, closes listener socket, and stops reaper.
 # !caps: (!io !actors)
-def acr_http__acr_http_stop(handle: dict[Any, Any]) -> bool:
+def acr_http__acr_http_stop[V](handle0: dict[str, V]) -> bool:
+    handle = (sym("handle") if al_num_eq(0, 1) else handle0)
     sup_pid = handle.get(sym(":sup"))
     lfd = handle.get(sym(":lfd"))
     reaper = handle.get(sym(":reaper"))
@@ -1410,25 +1448,26 @@ def acr_http__acr_http_stop(handle: dict[Any, Any]) -> bool:
 # Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
 # local
 # !caps: !io
-def acr_http__read_http_response(fd: int, method: str, timeout_ms: int):
+def acr_http__read_http_response[V](fd: int, method: str, timeout_ms: int) -> dict[str, V] | None:
     hr = acr_http__read_header_block(fd, "", 65536, timeout_ms, 0)
-    if (not al_eq(head(hr), sym("ok"))):
+    if (not al_eq(al_at(hr, 0), sym("ok"))):
         return None
     else:
-        hdr_block = nth(1, hr)
-        rest0 = nth(2, hr)
+        hdr_block = al_at(hr, 1)
+        rest0 = al_at(hr, 2)
         hblen = al_len(hdr_block)
         first_crlf = string_find(hdr_block, "\r\n", 0)
         sline = (al_sub(hdr_block, 0, first_crlf) if (first_crlf >= 0) else hdr_block)
         hdr_start = (al_wrap((first_crlf + 2)) if (first_crlf >= 0) else hblen)
         sl = acr_http__parse_status_line(sline)
-        if (not al_eq(head(sl), sym("ok"))):
+        if (not al_eq(al_at(sl, 0), sym("ok"))):
             return None
         else:
-            version = nth(1, sl)
-            status = nth(2, sl)
-            reason = nth(3, sl)
-            headers = acr_http__parse_headers_loop(hdr_block, hdr_start, hblen, {}, {}, 0, None)
+            version = al_at(sl, 1)
+            status = al_at(sl, 2)
+            reason = al_at(sl, 3)
+            headers0 = acr_http__parse_headers_loop(hdr_block, hdr_start, hblen, {}, {}, 0, None)
+            headers = ({} if (headers0 is None) else headers0)
             te = (headers.get("transfer-encoding") if ("transfer-encoding" in headers) else "")
             has_cl = al_bool(("content-length" in headers))
             no_body = (
@@ -1436,64 +1475,62 @@ def acr_http__read_http_response(fd: int, method: str, timeout_ms: int):
                 (al_bool(al_num_eq(status, 204)) or al_bool(al_num_eq(status, 304)))
             )
             if al_truthy(no_body):
-                return {
+                return acr_http__hrec({
                     sym(":status"): status,
                     sym(":reason"): reason,
                     sym(":version"): version,
                     sym(":headers"): headers,
                     sym(":body"): ""
-                }
+                })
             elif ((al_len(te) > 0) and al_truthy(acr_http__str_contains_ci(te, "chunked"))):
                 br = acr_http__read_chunked_loop(fd, rest0, 16777216, timeout_ms, 0, None)
-                if (not al_eq(head(br), sym("ok"))):
+                if (not al_eq(al_at(br, 0), sym("ok"))):
                     return None
                 else:
-                    return {
+                    return acr_http__hrec({
                         sym(":status"): status,
                         sym(":reason"): reason,
                         sym(":version"): version,
                         sym(":headers"): headers,
-                        sym(":body"): nth(1, br)
-                    }
+                        sym(":body"): al_at(br, 1)
+                    })
             elif al_truthy(has_cl):
                 cl = acr_http__parse_nonneg_int(headers.get("content-length"))
                 if ((cl < 0) or (cl > 16777216)):
                     return None
                 else:
                     br = acr_http__read_exact_body(fd, rest0, cl, timeout_ms)
-                    if (not al_eq(head(br), sym("ok"))):
+                    if (not al_eq(al_at(br, 0), sym("ok"))):
                         return None
                     else:
-                        return {
+                        return acr_http__hrec({
                             sym(":status"): status,
                             sym(":reason"): reason,
                             sym(":version"): version,
                             sym(":headers"): headers,
-                            sym(":body"): nth(1, br)
-                        }
+                            sym(":body"): al_at(br, 1)
+                        })
             else:
                 br = (
                     acr_http__read_until_eof_loop(fd, 16777216, timeout_ms, al_len(rest0), [rest0])
                     if (al_len(rest0) > 0)
                     else acr_http__read_until_eof_loop(fd, 16777216, timeout_ms, 0, None)
                 )
-                if (not al_eq(head(br), sym("ok"))):
+                if (not al_eq(al_at(br, 0), sym("ok"))):
                     return None
                 else:
-                    return {
+                    return acr_http__hrec({
                         sym(":status"): status,
                         sym(":reason"): reason,
                         sym(":version"): version,
                         sym(":headers"): headers,
-                        sym(":body"): nth(1, br)
-                    }
+                        sym(":body"): al_at(br, 1)
+                    })
 
-# Performs an HTTP/1.1 request to host:port with method, path, headers map, body, and timeout-ms.
-# Supports Content-Length and Transfer-Encoding: chunked responses; returns response map or nil.
-# Returns nil without connecting when method is not a token or path/host hold SP, CTL, or DEL bytes,
-# so caller-supplied strings can never inject extra header lines or a second pipelined request.
+# Validates the request target and performs the request for acr-http-request, returning the response or nil.
+# local
 # !caps: !io
-def acr_http__acr_http_request(host: str, port: int, method: str, path: str, headers, body: str, timeout_ms: int):
+def acr_http__http_request_impl[K, U, V](host: str, port: int, method: str, path: str, headers: dict[K, U] | None, body: str, timeout_ms: int) -> dict[str, V] | None:
     req_path = (path if (stringp(path) and (al_len(path) > 0)) else "/")
     if (not (stringp(method) and
         al_truthy(acr_http__token_range_p(method, 0, al_len(method))) and
@@ -1503,11 +1540,25 @@ def acr_http__acr_http_request(host: str, port: int, method: str, path: str, hea
     else:
         return acr_http__acr_http_send_request(host, port, method, req_path, headers, body, timeout_ms)
 
+# Performs an HTTP/1.1 request to host:port with method, path, headers map, body, and timeout-ms.
+# Supports Content-Length and Transfer-Encoding: chunked responses; returns response map or nil
+# (a gradual result, like acr_net's compat API, so callers keep using it without a nil check).
+# Returns nil without connecting when method is not a token or path/host hold SP, CTL, or DEL bytes,
+# so caller-supplied strings can never inject extra header lines or a second pipelined request.
+# !caps: !io
+def acr_http__acr_http_request[K, U, R](host: str, port: int, method: str, path: str, headers: dict[K, U] | None, body: str, timeout_ms: int) -> R:
+    resp = (
+        sym("resp")
+        if al_num_eq(0, 1)
+        else acr_http__http_request_impl(host, port, method, path, headers, body, timeout_ms)
+    )
+    return resp
+
 # Connects, writes one validated HTTP/1.1 request, and reads the response for acr-http-request.
 # local
 # !caps: !io
-def acr_http__acr_http_send_request(host: str, port: int, method: str, req_path: str, headers, body: str, timeout_ms: int):
-    fd = net.acr_tcp_connect(host, port, timeout_ms)
+def acr_http__acr_http_send_request[K, U, V](host: str, port: int, method: str, req_path: str, headers: dict[K, U] | None, body: str, timeout_ms: int) -> dict[str, V] | None:
+    fd = net.acr_tcp_connect_opt(host, port, timeout_ms)
     if (fd is None):
         return None
     else:
@@ -1515,10 +1566,10 @@ def acr_http__acr_http_send_request(host: str, port: int, method: str, req_path:
         req_body = (body if stringp(body) else "")
         req_line = (method + " " + req_path + " HTTP/1.1\r\n")
         ft = acr_http__format_headers_tracked(hdrs, map_keys(hdrs), [req_line], None, None, None, None)
-        h1 = nth(0, ft)
-        has_cl = nth(1, ft)
-        has_conn = nth(2, ft)
-        has_host = nth(4, ft)
+        h1 = al_at(ft, 0)
+        has_cl = al_at(ft, 1)
+        has_conn = al_at(ft, 2)
+        has_host = al_at(ft, 4)
         h2 = (h1 if al_truthy(has_host) else cons(("Host: " + host + ":" + str(port) + "\r\n"), h1))
         h3 = (h2 if al_truthy(has_conn) else cons("Connection: close\r\n", h2))
         h4 = (
@@ -1529,7 +1580,7 @@ def acr_http__acr_http_send_request(host: str, port: int, method: str, req_path:
         )
         parts = (cons(req_body, cons("\r\n", h4)) if (al_len(req_body) > 0) else cons("\r\n", h4))
         wire = bytes_concat(reverse(parts))
-        nw = net.acr_tcp_write(fd, wire, timeout_ms)
+        nw = net.acr_tcp_write_opt(fd, wire, timeout_ms)
         if ((nw is None) or (not al_num_eq(nw, al_len(wire)))):
             net.acr_tcp_close(fd)
             return None
@@ -1540,11 +1591,11 @@ def acr_http__acr_http_send_request(host: str, port: int, method: str, req_path:
 
 # Convenience HTTP/1.1 GET client returning response map or nil on error.
 # !caps: !io
-def acr_http__acr_http_get(host: str, port: int, path: str):
+def acr_http__acr_http_get[R](host: str, port: int, path: str) -> R:
     return acr_http__acr_http_request(host, port, "GET", path, {}, "", 10000)
 
 # Convenience HTTP/1.1 POST client returning response map or nil on error.
 # !caps: !io
-def acr_http__acr_http_post(host: str, port: int, path: str, headers, body: str):
+def acr_http__acr_http_post[K, U, R](host: str, port: int, path: str, headers: dict[K, U] | None, body: str) -> R:
     return acr_http__acr_http_request(host, port, "POST", path, headers, body, 10000)
 
