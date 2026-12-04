@@ -44,6 +44,8 @@ type PayloadVec = list[int]
 type TcpReplyTuple = tuple[str, Any, int]
 
 # Message protocol ADT exchanged between the TCP server and client actor nodes.
+# The n/doubled payloads stay gradual any: the wire carries arbitrary-precision integers that an
+# i64 guard, and therefore any closed union over i64, would reject.
 @dataclass(frozen=True)
 class TcpReq:
     n: Any
@@ -56,6 +58,15 @@ class TcpOk:
     count: int
 
 TcpMsg = TcpReq | TcpOk
+
+# Handle to a peer actor node speaking the TcpMsg protocol, making every send statically checked.
+type TcpPid = Pid[TcpMsg]
+
+# sys-exec reply list: the child exit code followed by its captured stdout and stderr.
+type ExecResult = list[int | str]
+
+# Handle to the actor collecting the launched server's ExecResult.
+type ExecPid = Pid[ExecResult]
 
 # Pure 0-tag helpers
 # Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
@@ -87,7 +98,8 @@ def run_server(server_port: Port, client_port: Port):
         match __xar_m:
             case TcpReq(n, vals) if al_truthy(valid_tcp_req_p(n, vals)):
                 node_connect(2, "127.0.0.1", client_port)
-                return send(make_pid(2, 1), build_tcp_reply(n, vals))
+                peer: TcpPid = make_pid(2, 1)
+                return send(peer, build_tcp_reply(n, vals))
             case _:
                 raise RuntimeError("Invalid actor request")
 
@@ -95,7 +107,8 @@ def run_server(server_port: Port, client_port: Port):
 # !caps: (!actors !net)
 def run_client(server_port: Port) -> TcpReplyTuple:
     node_connect(1, "127.0.0.1", server_port)
-    send(make_pid(1, 1), TcpReq(1000000000000000000000000000000, [10, 20, 30, 40]))
+    server: TcpPid = make_pid(1, 1)
+    send(server, TcpReq(1000000000000000000000000000000, [10, 20, 30, 40]))
     __xar_msg = recv_timeout(2000)  # recv-match
     if __xar_msg is None:
         raise RuntimeError("Actor client timed out")
@@ -126,7 +139,7 @@ def call_client(f: Callable[[Port], TcpReplyTuple], server_port: Port) -> TcpRep
 
 # Background actor that launches a server command and forwards its exit tuple.
 # !caps: (!actors !exec)
-def spawn_server(parent: Pid, argv: list[str], server_port: Port, client_port: Port):
+def spawn_server(parent: ExecPid, argv: list[str], server_port: Port, client_port: Port):
     return send(
         parent,
         sys_exec(
@@ -143,7 +156,7 @@ def spawn_server(parent: Pid, argv: list[str], server_port: Port, client_port: P
 def demo_with_server(argv: list[str]) -> list[Any]:
     server_port, client_port = choose_ports(sys_time_ns())
     _ = node_listen(2, client_port)
-    parent = self()
+    parent: ExecPid = self()
     _worker = spawn(spawn_server, [parent, argv, server_port, client_port])
     early_rc = await_server_exit(200)
     if (not (early_rc is None)):

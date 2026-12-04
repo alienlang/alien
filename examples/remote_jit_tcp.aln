@@ -33,10 +33,21 @@
 (type PayloadMap (map sym any))
 
 ;; Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
+;; The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
+;; integers, and sandbox results that no closed union over the typed scalars could describe.
 (data JitMsg
-  (JitReq (reply-pid pid) (reply-port Port) (code (list any)) (fn-name str) (payload PayloadMap))
-  (JitResp (tag sym) (worker pid) (ans any))
+  (JitReq (reply-pid JitPid) (reply-port Port) (code (list any)) (fn-name str) (payload PayloadMap))
+  (JitResp (tag sym) (worker JitPid) (ans any))
   (JitBye))
+
+;; Handle to a node speaking the JitMsg protocol, making every request and reply send statically checked.
+(type JitPid (pid JitMsg))
+
+;; sys-exec reply list: the server exit code followed by its captured stdout and stderr.
+(type ExecResult (list (or i64 str)))
+
+;; Handle to the actor collecting the launched server's ExecResult.
+(type ExecPid (pid ExecResult))
 
 ;; Pure 0-tag helpers
 ;; Pushes vector elements paired with depth d as (tuple any i64) onto the traversal stack for ast-bounded-loop.
@@ -137,7 +148,7 @@
 ;; Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
 (def run-client ((srv-port Port) (cli-port Port)) -> (list any) (!actors !net)
   (node-connect 1 "127.0.0.1" srv-port)
-  (let* ((remote-main (make-pid 1 1))
+  (let* (((remote-main JitPid) (make-pid 1 1))
          (code '((def agent-task (m)
                    (list (get m 'kind)
                          (* (get m 'n) 2)
@@ -153,7 +164,7 @@
     ans))
 
 ;; Launches the separate JIT server process and reports its exit tuple to the parent.
-(def spawn-srv ((parent pid) (comp str) (srv-lp str) (port Port) (ready str)) (!actors !exec)
+(def spawn-srv ((parent ExecPid) (comp str) (srv-lp str) (port Port) (ready str)) (!actors !exec)
   (send parent (sys-exec (list comp "--jit-aln" srv-lp "--call" "run-server"
                                "--args" (format-sexp (list port ready))) "")))
 

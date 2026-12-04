@@ -2,7 +2,8 @@
 ;;; Demonstrates all 16 macros exported by lib/macros.aln:
 ;;;   when, unless, if-let, when-let, ->, doto, let-ok, cond-let,
 ;;;   some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
-;;; Also showcases Wave-T7 nullable (? T) narrowing, (tuple ...), (values ...) + typed bind,
+;;; Also showcases Wave-T7 nullable (? T) narrowing, Wave-T9A closed unions (or i64 str) with
+;;; flow-sensitive narrowing, (tuple ...), (values ...) + typed bind,
 ;;; typed lambda, and effect-polymorphic (fn ... !e) helpers.
 ;;; Run:
 ;;;   build/alien --lib-dir lib --file examples/macros_demo.aln --out-elf /tmp/macros_demo && /tmp/macros_demo --call demo
@@ -18,6 +19,9 @@
 
 ;; Fixed-shape card pairing an entry label with its normalized score.
 (type ScoreCard (tuple str i64))
+
+;; Closed-union payload of a parse-positive result: the accepted score or its error message.
+(type ParseOut (or i64 str))
 
 ;; Nominal integer wrapper generated via `newtype` to demonstrate type-safe score values.
 (newtype Score i64)
@@ -52,11 +56,16 @@
 (def- (apply-score !e) ((f (fn (i64) i64 !e)) (n i64)) -> i64 !e
   (f n))
 
-;; Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
-(def- parse-positive ((n i64)) -> any
+;; Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping,
+;; widening each payload into the closed union (or i64 str).
+(def- parse-positive ((n i64)) -> (pair sym ParseOut)
   (if (> n 0)
-    (cons 'ok n)
-    (cons 'err "non-positive")))
+    (let (((v ParseOut) n)) (cons 'ok v))
+    (let (((v ParseOut) "non-positive")) (cons 'err v))))
+
+;; Narrows a let-ok payload to i64 by ruling out the str alternative, falling back to 0 on a message.
+(def- parse-out-i64 ((v ParseOut)) -> i64
+  (if (stringp v) 0 v))
 
 ;; Wraps positive integers in result/Ok and non-positive ones in result/Err for let-result demos.
 (def- check-pos-res ((n i64)) -> (result/Result i64 str)
@@ -79,8 +88,8 @@
          (e (-> 3 (+ 4) dbl))
          (f (doto (list 1 2) (car) (cdr)))
          (g (let-ok ((x (parse-positive 7))
-                     (y (parse-positive (+ x 3))))
-              (cons 'ok (* y 2))))
+                     (y (parse-positive (+ (parse-out-i64 x) 3))))
+              (cons 'ok (* (parse-out-i64 y) 2))))
          (h (cond-let
               (v (lookup-pos scores "beta") (+ v 100))
               (v (lookup-pos scores "alpha") (+ v 5))

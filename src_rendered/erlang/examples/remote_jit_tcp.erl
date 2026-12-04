@@ -2,7 +2,7 @@
 % effects: sys-exec=4, xa-jit-call=1, spawn=1
 -module(alien_mod).
 -export([srv_loop/0, run_server/2, run_client/2, spawn_srv/5, demo/1]).
--export_type([astworkitem/0, astworkstack/0, payloadmap/0]).
+-export_type([astworkitem/0, astworkstack/0, payloadmap/0, jitpid/0, execresult/0, execpid/0]).
 
 %% TCP port number used for local loopback actor node communication.
 %% -type port() :: integer().
@@ -17,7 +17,18 @@
 -type payloadmap() :: #{atom() => any()}.
 
 %% Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
-%% -type jitmsg() :: {jitreq, pid(), port(), list(any()), string(), payloadmap()} | {jitresp, atom(), pid(), any()} | {jitbye}.
+%% The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
+%% integers, and sandbox results that no closed union over the typed scalars could describe.
+%% -type jitmsg() :: {jitreq, jitpid(), port(), list(any()), string(), payloadmap()} | {jitresp, atom(), jitpid(), any()} | {jitbye}.
+
+%% Handle to a node speaking the JitMsg protocol, making every request and reply send statically checked.
+-type jitpid() :: pid().
+
+%% sys-exec reply list: the server exit code followed by its captured stdout and stderr.
+-type execresult() :: list(integer() | string()).
+
+%% Handle to the actor collecting the launched server's ExecResult.
+-type execpid() :: pid().
 
 %% Pure 0-tag helpers
 %% Pushes vector elements paired with depth d as (tuple any i64) onto the traversal stack for ast-bounded-loop.
@@ -190,7 +201,7 @@ run_client(SrvPort, CliPort) ->
 
 %% Launches the separate JIT server process and reports its exit tuple to the parent.
 % !caps: (!actors !exec)
-% -spec spawn_srv(pid(), string(), string(), port(), string()) -> any().
+% -spec spawn_srv(execpid(), string(), string(), port(), string()) -> any().
 spawn_srv(Parent, Comp, SrvLp, Port, Ready) ->
     (Parent ! sys_exec(
     [Comp, "--jit-aln", SrvLp, "--call", "run-server", "--args", format_sexp([Port, Ready])],
