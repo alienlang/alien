@@ -416,28 +416,26 @@ function macros__expandLetSome(bnds, body, ogs, idx, someCtor, noneCtor) {
 }
 
 /**
- * Builds the short-circuiting let/if chain for and-let*, yielding the last bound value when
- * body is empty or t when both bindings and body are empty.
+ * Expands only the required short-circuit checks. A user binding can be the test itself because nil is
+ * returned unconditionally on failure. A final body-less initializer is already the result.
  */
 // local
-function macros__expandAndLet(bnds, body, vgs, idx, lastVsym) {
+function macros__expandAndLet(bnds, body) {
   if ((bnds === null)) {
-    if ((!(body === null))) {
-      return macros__seqBody(body);
-    } else if ((lastVsym === null)) {
+    if ((body === null)) {
       return [sym("quote"), true];
     } else {
-      return lastVsym;
+      return macros__seqBody(body);
     }
   } else {
     const b = head(bnds);
-    const var_ = head(b);
-    const expr = nth(1n, b);
-    const vsym = stringToSymbol((String(vgs) + ("_" + String(idx))));
     const rem = tail(bnds);
-    const rest = macros__expandAndLet(rem, body, vgs, (idx + 1n), vsym);
-    const thenExpr = (((rem === null) && (body === null)) ? vsym : [sym("let"), [[var_, vsym]], rest]);
-    return [sym("let"), [[vsym, expr]], [sym("if"), vsym, thenExpr, null]];
+    const var_ = head(b);
+    if (((rem === null) && (body === null))) {
+      return head(tail(b));
+    } else {
+      return [sym("let"), [b], [sym("if"), var_, macros__expandAndLet(rem, body), null]];
+    }
   }
 }
 
@@ -687,7 +685,7 @@ function macros__andLetStar(bindings, ...body) {
     throw new Error("and-let*: body must be a proper list");
   } else {
     const _ok = macros__checkBndsFor(bindings, "and-let*");
-    return macros__expandAndLet(bindings, body, sym("a#"), 0n, null);
+    return macros__expandAndLet(bindings, body);
   }
 }
 

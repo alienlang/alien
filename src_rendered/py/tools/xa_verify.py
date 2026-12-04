@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 620 fns, 0 structs | 23 effectful]
+# [Alien pure view (python) | 622 fns, 0 structs | 23 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -5101,10 +5101,12 @@ def xan_lin_scale_coeffs(cs, w, acc):
         else:
             return xan_lin_scale_coeffs(tail(cs), w, cons(cons(head(p), nc), acc))
 
-# Multiply a canonical linear inequality by an exact BigInt scalar.
+# Multiply a canonical linear inequality by an exact BigInt scalar, sharing it for unit weight.
 def xan_lin_scale(lin, w):
     if al_num_eq(w, 0):
         return cons(0, None)
+    elif al_eq(w, 1):
+        return lin
     else:
         return cons((head(lin) * w), xan_lin_scale_coeffs(tail(lin), w, None))
 
@@ -6607,22 +6609,17 @@ def xan_s_emit_step(st, step, lin):
     nbank = map_put(bank, bn, lin)
     return [nbank, al_wrap((bn + 1)), cons(step, srev), cons(cons(bn, lin), act), lim]
 
-# Initialize the untrusted CG solver state from linear inequality hypotheses with a 6000-step budget.
-def xan_s_load_hyps(hyps: list[Any], idx: int, bank: XanIntAnyUMap, act_rev: list[Any]) -> list[Any]:
+# Load inequalities in bank order, or return the first constant contradiction without building its suffix.
+# local
+def xan_s_load_hyps(hyps: list[Any], idx: int, bank: XanIntAnyUMap, act_rev: list[Any]):
     if (hyps is None):
-        return [bank, idx, None, reverse(act_rev), 6000]
+        return cons(None, [bank, idx, None, reverse(act_rev), 6000])
     else:
         h = head(hyps)
-        return xan_s_load_hyps(tail(hyps), al_wrap((idx + 1)), map_put(bank, idx, h), cons(cons(idx, h), act_rev))
-
-# Return the bank index of the first constant contradiction (c0 <= 0, c0 > 0) in the active list.
-def xan_s_find_contra(act):
-    if (act is None):
-        return None
-    elif al_truthy(xan_lin_is_contra_p(tail(head(act)))):
-        return head(head(act))
-    else:
-        return xan_s_find_contra(tail(act))
+        if al_truthy(xan_lin_is_contra_p(h)):
+            return cons(idx, None)
+        else:
+            return xan_s_load_hyps(tail(hyps), al_wrap((idx + 1)), map_put(bank, idx, h), cons(cons(idx, h), act_rev))
 
 # Inject CC int equalities into CG bank
 def xan_s_inject_cc_eqs(eqs, st):
@@ -6729,7 +6726,31 @@ def xan_s_gcd_norm_loop(act, bank, bn, srev, out_act):
             else:
                 return xan_s_gcd_norm_loop(tail(act), bank, bn, srev, cons(item, out_act))
 
-# Deduplicate by structural coeff-alist key + instant 1-step opposite-sign contradiction check
+# Encode a unit singleton direction in one fixnum; other directions retain their exact structural keys.
+# Term IDs are nonnegative, so v and -1-v distinguish the two signs without fixnum overflow.
+# local
+def xan_s_cs_key(cs: list[Any]) -> Any:
+    if (pairp(cs) and (tail(cs) is None)):
+        p = head(cs)
+        v = head(p)
+        c = tail(p)
+        if al_num_eq(c, 1):
+            return v
+        elif al_num_eq(c, -1):
+            return al_wrap((-1 - v))
+        else:
+            return cs
+    else:
+        return cs
+
+# Look up the opposite direction using the fixnum encoding or exact coefficient negation.
+# local
+def xan_s_cs_opposite_key(key):
+    if numberp(key):
+        return al_wrap((-1 - key))
+    else:
+        return xan_lin_neg_coeffs(key, None)
+
 # Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
 def xan_s_dedup_active_loop(act: list[Any], best_map: XanAnyUMap, key_order: list[Any]):
     if (act is None):
@@ -6737,20 +6758,19 @@ def xan_s_dedup_active_loop(act: list[Any], best_map: XanAnyUMap, key_order: lis
     else:
         item = head(act)
         lin = tail(item)
-        cs = tail(lin)
-        neg_cs = xan_lin_neg_coeffs(cs, None)
-        opp = best_map.get(neg_cs)
+        key = xan_s_cs_key(tail(lin))
+        opp = best_map.get(xan_s_cs_opposite_key(key))
         if ((not (opp is None)) and ((head(lin) + head(tail(opp))) > 0)):
             return cons(cons(item, opp), None)
         else:
-            prev = best_map.get(cs)
+            prev = best_map.get(key)
             if (not (prev is None)):
                 if (head(lin) > head(tail(prev))):
-                    return xan_s_dedup_active_loop(tail(act), map_put(best_map, cs, item), key_order)
+                    return xan_s_dedup_active_loop(tail(act), map_put(best_map, key, item), key_order)
                 else:
                     return xan_s_dedup_active_loop(tail(act), best_map, key_order)
             else:
-                return xan_s_dedup_active_loop(tail(act), map_put(best_map, cs, item), cons(cs, key_order))
+                return xan_s_dedup_active_loop(tail(act), map_put(best_map, key, item), cons(key, key_order))
 
 # Materialize the deduplicated active inequality list from the best-per-direction map.
 def xan_s_dedup_collect(keys, best_map, acc):
@@ -6967,12 +6987,13 @@ def xan_s_find_eq_pairs(act: list[Any], tbl: XanAnyUMap, eqs: list[Any]) -> list
     else:
         it = head(act)
         lin = tail(it)
-        neg_lin = xan_lin_neg(lin)
-        hit = tbl.get(neg_lin)
+        cs_key = xan_s_cs_key(tail(lin))
+        opp_key = cons((0 - head(lin)), xan_s_cs_opposite_key(cs_key))
+        hit = tbl.get(opp_key)
         if (not (hit is None)):
             return xan_s_find_eq_pairs(tail(act), tbl, cons(cons(it, hit), eqs))
         else:
-            return xan_s_find_eq_pairs(tail(act), map_put(tbl, lin, it), eqs)
+            return xan_s_find_eq_pairs(tail(act), map_put(tbl, cons(head(lin), cs_key), it), eqs)
 
 # Iteratively extract acyclic lin-def and mul-def polynomial definitions for the polynomial contradiction shortcut.
 def xan_s_build_poly_defs(eq_pairs, mul_tids, terms, pmap, dsteps_rev, rounds):
@@ -7521,11 +7542,12 @@ def xan_s_prop_bounds_rounds(act, lom, him, st, rounds):
 
 # Top-level certifying refutation search (with B&B split depth limit & preclassified NL info)
 def xan_s_refute_lia_ex(hyps_le, hyps_teq, all_tids, terms, cc_eqs, nl_info, bb_depth):
-    st0 = xan_s_load_hyps(hyps_le, 0, {}, None)
-    c0 = xan_s_find_contra(al_at(st0, 3))
+    initial = xan_s_load_hyps(hyps_le, 0, {}, None)
+    c0 = head(initial)
     if (not (c0 is None)):
         return [sym("cg"), None, c0]
     else:
+        st0 = tail(initial)
         static_nl = al_at(nl_info, 0)
         dyn_nl = al_at(nl_info, 1)
         has_mul = al_at(nl_info, 2)
@@ -12381,6 +12403,49 @@ def xan_st_all_rejected(srcs: XanStrList, idx: int) -> XanResPair:
         else:
             return cons(None, ("case #" + str(idx) + " unexpectedly PASSED: " + head(srcs)))
 
+# Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
+# local
+def xan_st_solver_keys() -> bool:
+    vmax = xan_fx_max()
+    unit = tail(xan_lin_var(vmax))
+    nonunit = [cons(0, 1152921504606846976)]
+    mixed = [cons(0, -1), cons(1, 1)]
+    hyps = [xan_lin_var(0), xan_lin_const(7), xan_lin_const(8)]
+    first = xan_s_load_hyps(hyps, 0, {}, None)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    xan_k_check_refutation(hyps, None, None, {}, [sym("cg"), None, head(first)], 0)
+                                    if al_eq(head(first), 1)
+                                    else None
+                                )
+                                if al_equal(xan_s_cs_opposite_key(xan_s_cs_key(mixed)), [cons(0, 1), cons(1, -1)])
+                                else None
+                            )
+                            if al_equal(xan_s_cs_opposite_key(xan_s_cs_key(nonunit)), [cons(0, -1152921504606846976)])
+                            else None
+                        )
+                        if al_eq(xan_s_cs_key(tail(xan_lin_var_c(0, -1))), -1)
+                        else None
+                    )
+                    if al_eq(xan_s_cs_key(tail(xan_lin_var(0))), 0)
+                    else None
+                )
+                if al_eq(xan_s_cs_opposite_key(xan_fx_min()), vmax)
+                else None
+            )
+            if al_eq(xan_s_cs_opposite_key(vmax), xan_fx_min())
+            else None
+        )
+        if al_eq(xan_s_cs_key(unit), vmax)
+        else None
+    )
+
 # Test 1: Independent Kernel Forgery Rejection (direct attacks on xan-k-check-*)
 # !caps: !io
 def xan_st_kernel_forgeries():
@@ -12446,7 +12511,11 @@ def xan_st_kernel_forgeries():
                                                                                 (
                                                                                     (
                                                                                         (
-                                                                                            ((valid_d3 if al_truthy(valid_cg) else None) if (a23 is None) else None)
+                                                                                            (
+                                                                                                ((xan_st_solver_keys() if al_truthy(valid_d3) else None) if al_truthy(valid_cg) else None)
+                                                                                                if (a23 is None)
+                                                                                                else None
+                                                                                            )
                                                                                             if (a22 is None)
                                                                                             else None
                                                                                         )

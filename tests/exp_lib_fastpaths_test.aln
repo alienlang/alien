@@ -1,0 +1,118 @@
+;;; Regression checks for the experimental-library fast paths and filesystem error handling.
+(import exp.bench :as bench)
+(import exp.cli :as cli)
+(import exp.fs_safe :as fs)
+(import exp.json :as json)
+(import exp.jsonl :as jsonl)
+(import exp.jsonrpc :as rpc)
+(import exp.sh :as sh)
+(import exp.sjson :as sj)
+(import exp.sse :as sse)
+(import exp.str :as s)
+(import exp.testkit :as tk)
+(import macros :as m)
+(import result :as res)
+
+;; Stops at the first mismatch with the name of the invariant and both values.
+(def expect (name expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat name ": expected " (format-sexp expected) ", got " (format-sexp actual)))))
+
+;; Checks short integer boundaries, exact fallback, JSONL recovery and Unicode escape handling.
+(def check-json ()
+  (expect "18-digit integer" (cons t 999999999999999999) (json/parse "999999999999999999"))
+  (expect "negative 18-digit integer" (cons t -999999999999999999) (json/parse "-999999999999999999"))
+  (expect "minimum fixnum" (cons t -1152921504606846976) (json/parse "-1152921504606846976"))
+  (expect "first positive BigInt" (cons t 1152921504606846976) (json/parse "1152921504606846976"))
+  (expect "signed zero retains integer syntax" (cons t 0) (json/parse "-0"))
+  (expect "decimal and exponent retain float syntax" (list t t)
+          (list (f64p (cdr (json/parse "-0.0"))) (f64p (cdr (json/parse "1e0")))))
+  (expect "supplementary scalar" (cons t "😃") (json/parse "\"\\ud83d\\ude03\""))
+  (expect "supplementary scalar in strict parser" (cons 'ok "😃") (sj/decode "\"\\ud83d\\ude03\""))
+  (expect "strict integer fallback is exact" (cons 'ok 1152921504606846976) (sj/decode "1152921504606846976"))
+  (expect "bounded JSONL tail preserved" (list (cons t (list 21)) "\t{ ")
+          (bind (head tail) (jsonl/parse-lines-recover "21\r\n\t{ ") (list head tail))))
+
+;; Tests single-line batch-item validation and decoded null versus an absent member.
+(def check-rpc ()
+  (let* ((frame "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"\"}")
+         (p (rpc/parse-frame frame)))
+    (expect "explicit null id is present" 'request (get (cdr p) "kind"))
+    (expect "missing params are absent" nil (get (cdr p) "has-params"))
+    (expect "explicit null params are invalid" nil
+            (car (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"method\":\"\",\"params\":null}")))
+    (expect "valid batch input keeps original wire spelling" (cons t (cat "[ " frame " ]"))
+            (rpc/try-encode-batch (list (cat " " frame " "))))
+    (expect "a batch item must be exactly one value" nil
+            (car (rpc/try-encode-batch (list (cat frame "," frame)))))))
+
+;; Checks delimiter fast paths, empty fields, byte values and multi-byte tokens.
+(def check-strings ()
+  (let ((z (bytes-byte 0)))
+    (expect "single-byte split preserves empty fields" '("" "a" "" "") (s/split-str ",a,," ","))
+    (expect "byte-zero split" '("" "a" "") (s/split-str (cat z "a" z) z))
+    (expect "multibyte split preserves empty fields" '("" "b " "") (s/split-str "éb é" "é"))
+    (expect "byte-zero replace" "xax" (s/replace-all (cat z "a" z) z "x"))
+    (expect "adjacent deletion" "a" (s/replace-all ",,a,," "," ""))
+    (expect "ASCII vertical whitespace remains blank" t (s/blank-p (cat "\t " (bytes-byte 11) (bytes-byte 12))))
+    (expect "an embedded NUL is not blank" nil (s/blank-p (cat " " z)))))
+
+;; Tests CRLF/BOM splitting and reset of the event type while preserving the last seen id.
+(def check-sse ()
+  (let* ((bom (bytes-concat (list (bytes-byte 239) (bytes-byte 187) (bytes-byte 191))))
+         (raw (cat bom "id: 7\r\nevent: named\r\ndata: é\r\n\r\nevent: unused\r\n\r\ndata: tail\r\n\r\n"))
+         (wanted (list (map "event" "named" "id" "7" "data" "é")
+                       (map "event" "message" "id" "7" "data" "tail")))
+         (first (sse/sse-feed-chunk (sse/sse-chunk-state-init) (sub raw 0 2)))
+         (second (sse/sse-feed-chunk (car first) (sub raw 2 9)))
+         (third (sse/sse-feed-chunk (car second) (sub raw 9 (len raw)))))
+    (expect "whole SSE stream" wanted (sse/parse-events raw))
+    (expect "SSE stream split inside BOM and CRLF" wanted
+            (append (cdr first) (append (cdr second) (cdr third))))))
+
+;; Checks macro short circuiting, shadowing and the nil/absent distinction in Option.
+(def check-stdlib ()
+  (expect "bodyless zero bindings returns true" t (m/and-let* ()))
+  (expect "bodyless final result" 'value (m/and-let* ((x t) (x 'value))))
+  (expect "bodyless final nil" nil (m/and-let* ((x t) (x nil))))
+  (expect "later initializer and body are not reached" nil
+          (m/and-let* ((x nil) (y (error "unreachable initializer"))) (error "unreachable body")))
+  (expect "shadowed bindings use the preceding value" 5 (m/and-let* ((x 4) (x (+ x 1))) x))
+  (expect "a present nil is Some" t (res/some-p (res/map-get-opt (map "k" nil) "k")))
+  (expect "an absent key is None" t (res/none-p (res/map-get-opt (map "k" nil) "other"))))
+
+;; Covers helper behavior where the faster path skips a previously required generic operation.
+(def check-tools ()
+  (expect "two middle floating samples" 3.5 (bench/median-f64 '(9.0 1.0 4.0 3.0)))
+  (expect "non-middle NaN still propagates" nil
+          (let ((mid (bench/median-f64 (list 1.0 2.0 3.0 (f64/ 0.0 0.0))))) (f64= mid mid)))
+  (expect "long flag presence" t (get (cdr (cli/parse-args '("--ready") '(("ready" flag "r" nil "")))) "ready"))
+  (expect "dirname collapses trailing slash runs" "/a" (sh/dirname "/a////b////"))
+  (expect "dirname preserves root" "/" (sh/dirname "////"))
+  (expect "basename preserves root" "/" (sh/basename "////"))
+  (expect "normalized skip deduplication" '("[SKIP] test: bin not found")
+          (tk/skip-scan "[SKIP] /tmp/first/test: bin not found\n [SKIP] /tmp/second/test: bin not found\r\n")))
+
+;; Checks the CWD error contract when the harness has removed the empty current directory.
+(def deleted-cwd () (!fs-ro !try)
+  (expect "unreachable cwd is a tagged failure" (cons nil "current directory is not reachable")
+          (fs/realpath-m "relative")))
+
+;; Checks that non-integer split delimiters get the library's diagnostic.
+(def check-raises () !try
+  (let ((r (xa-try (lambda () (s/split-char "x" 120.0)))))
+    (expect "float delimiter is rejected" 'err (at r 0))
+    (expect "library-owned delimiter diagnostic" t
+            (fx>= (string-find (at r 1) "exp.str/split-char: expected" 0) 0))))
+
+;; Runs checks not needing a special filesystem fixture.
+(def main () !try
+  (check-json)
+  (check-rpc)
+  (check-strings)
+  (check-sse)
+  (check-stdlib)
+  (check-tools)
+  (check-raises)
+  "ALL_TESTS_PASSED")
