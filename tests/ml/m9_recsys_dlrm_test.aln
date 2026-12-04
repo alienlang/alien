@@ -6,6 +6,7 @@
 (import exp.str :as strx)
 (import exp.sh :as sh)
 (import exp.ml.num :as num)
+(import exp.ml.philox :as ph)
 (import exp.ml.bin_codec :as bc)
 (import exp.ml.tensor :as ten)
 (import exp.ml.ops :as ops)
@@ -226,8 +227,7 @@
     (assert-allclose "eb-wsum-fwd" out-wsum (json-f64-list (get eb "out_wsum")) 1e-5 1e-6)
     (assert-allclose "eb-wsum-bwd" grad-wsum (json-f64-list (get eb "grad_wsum")) 1e-5 1e-6)
     (assert-allclose "eb-all-empty-fwd" out-empty '(0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0.0 0.0)
-    (assert-true "eb-all-empty-bwd-len" (fx= (len grad-empty) 32))
-    (assert-allclose "eb-all-empty-bwd-0" (list (car grad-empty)) '(0.0) 0.0 0.0)
+    (assert-allclose "eb-all-empty-bwd" grad-empty (ten/tensor-to-list (ten/tensor-zeros '(8 4) 'f32)) 0.0 0.0)
     (print "  [OK] T1 EmbeddingBag (sum, mean, weighted, empty-bag, L=0) forward+backward == PyTorch")))
 
 ;; ---------------------------------------------------------------------------
@@ -554,11 +554,8 @@
     (cond
       ((not (fx= rc 0))
        (error (cat "ptxas failed (" label " " gpu-name "): " combined)))
-      ((or (strx/contains combined "spill stores") (strx/contains combined "spill loads"))
-       (if (and (strx/contains combined "0 bytes spill stores")
-                (strx/contains combined "0 bytes spill loads"))
-         t
-         (error (cat "ptxas spill detected (" label " " gpu-name "): " combined))))
+      ((not (strx/contains combined ", 0 bytes spill stores, 0 bytes spill loads"))
+       (error (cat "ptxas did not report zero spill stores and loads (" label " " gpu-name "): " combined)))
       (t t))))
 
 ;; Verifies kernel-embedding-bag-sum-f32 through gpu_verify, simt_sim, ptx_emit, ptx_interp, and real ptxas.
@@ -584,8 +581,10 @@
          (_p80 (assert-ok "parse-ptx-80" (pi/ptx-parse ptx-80)))
          (_p90 (assert-ok "parse-ptx-90" (pi/ptx-parse ptx-90)))
          (ptx-res (assert-ok "ptx-run-80" (pi/ptx-launch-for-kernel ptx-80 k grid args 200000)))
+         (ptx90-res (assert-ok "ptx-run-90" (pi/ptx-launch-for-kernel ptx-90 k grid args 200000)))
          (sim-out (sim/buf-f32-to-list (get (cadr sim-res) "out")))
          (ptx-out (sim/buf-f32-to-list (get (cadr ptx-res) "out")))
+         (ptx90-out (sim/buf-f32-to-list (get (cadr ptx90-res) "out")))
          (tmpdir (sh/mktemp-dir "m9-ptxas"))
          (env-ptxas (sh/getenv "ALIEN_ML_PTXAS"))
          (path-ptxas (sh/which "ptxas"))
@@ -594,7 +593,9 @@
          (c13 "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas"))
     (assert-true "sim-eb-errflag-0" (fx= (car sim-res) 0))
     (assert-true "ptx-eb-errflag-0" (fx= (car ptx-res) 0))
+    (assert-true "ptx90-eb-errflag-0" (fx= (car ptx90-res) 0))
     (f32-bits-equal-loop "eb-ptx-eq-simt" sim-out ptx-out 0)
+    (f32-bits-equal-loop "eb-ptx90-eq-simt" sim-out ptx90-out 0)
     (assert-allclose "eb-ptx-eq-pytorch" ptx-out (json-f64-list (get eb "out_sum")) 1e-6 1e-6)
     (let ((ptxas-res
             (xa-try
@@ -706,15 +707,154 @@
                          (sim/sim-arg-scalar 'i32 1)
                          (sim/sim-arg-scalar 'i32 1)
                          (sim/sim-arg-scalar 'i32 1)))
+         (huge-args (append (list-take 2 rev-args)
+                            (cons (sim/sim-arg-slice 'i32 (buf-i32-from-list '(0 2147483647)))
+                                  (list-drop 3 rev-args))))
          (sim-oob (assert-ok "sim-oob" (sim/sim-launch k '(1 1 1) oob-args 10000)))
          (ptx-oob (assert-ok "ptx-oob" (pi/ptx-launch-for-kernel ptx k '(1 1 1) oob-args 10000)))
          (sim-rev (assert-ok "sim-rev" (sim/sim-launch k '(1 1 1) rev-args 10000)))
-         (ptx-rev (assert-ok "ptx-rev" (pi/ptx-launch-for-kernel ptx k '(1 1 1) rev-args 10000))))
+         (ptx-rev (assert-ok "ptx-rev" (pi/ptx-launch-for-kernel ptx k '(1 1 1) rev-args 10000)))
+         (sim-huge (assert-ok "sim-huge" (sim/sim-launch k '(1 1 1) huge-args 10000)))
+         (ptx-huge (assert-ok "ptx-huge" (pi/ptx-launch-for-kernel ptx k '(1 1 1) huge-args 10000))))
     (assert-true "sim-oob-errflag" (not (fx= (car sim-oob) 0)))
     (assert-true "ptx-oob-errflag" (not (fx= (car ptx-oob) 0)))
     (assert-true "sim-rev-errflag" (not (fx= (car sim-rev) 0)))
     (assert-true "ptx-rev-errflag" (not (fx= (car ptx-rev) 0)))
+    (assert-true "sim-huge-offset-errflag" (not (fx= (car sim-huge) 0)))
+    (assert-true "ptx-huge-offset-errflag" (not (fx= (car ptx-huge) 0)))
     (print "  [OK] T6 Adversarial regressions (zero-L2 grad, NE f64/eps, BCE tail, shape guards, EBC, Adagrad, GPU OOB)")))
+
+;; Confirms singleton pooling follows the usual scatter semantics, including duplicate row gradients.
+(def- test-recsys-bag-edges () !try
+  (let* ((table (ten/tensor-from-f32-list '(3 2) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (bag (rec/jagged-bag-from-lengths '(1 1 1) '(2 0 2) nil))
+         (vg (ag/value-and-grad
+               (lambda (p) (ops/t-sum (rec/embedding-bag-fwd p bag 'mean) nil nil)) table))
+         (pooled (rec/embedding-bag-fwd table bag 'mean))
+         (bad (rec/jagged-bag-from-lengths '(1 1) '(0 3) nil))
+         (oob (xa-try (lambda () (ten/ml-eval-pure (rec/embedding-bag-fwd table bad 'sum)))))
+         (bad-offsets (xa-try (lambda () (rec/jagged-bag-from-offsets '(0 99999999 1) '(0) nil)))))
+    (assert-allclose "singleton mean" (ten/tensor-to-list (ten/ml-eval-pure pooled)) '(5.0 6.0 1.0 2.0 5.0 6.0) 0.0 0.0)
+    (assert-allclose "duplicate singleton row gradient" (ten/tensor-to-list (ten/ml-eval-pure (cdr vg)))
+                     '(1.0 1.0 0.0 0.0 2.0 2.0) 0.0 0.0)
+    (assert-true "singleton gather still checks bounds" (eq (at oob 0) 'err))
+    (assert-true "intermediate offset must be in bounds" (eq (at bad-offsets 0) 'err))))
+
+;; Checks NE at both endpoints, BCE's derivative at zero and in representable extreme tails.
+(def- test-recsys-loss-edges ()
+  (let* ((x (ten/tensor-from-f32-list '(4) '(0.0 0.0 -80.0 80.0)))
+         (y (ten/tensor-from-f32-list '(4) '(0.0 1.0 0.0 1.0)))
+         (vg (ag/value-and-grad (lambda (l) (rec/bce-with-logits l y nil 'sum)) x))
+         (g (ten/tensor-to-list (ten/ml-eval-pure (cdr vg))))
+         (gy (ag/grad (lambda (labels) (rec/bce-with-logits x labels nil 'sum)) y))
+         (zero (ten/tensor-zeros '(2) 'f32))
+         (one (ten/tensor-ones '(2) 'f32))
+         (p0 (car (ten/tensor-to-list (ten/ml-eval-pure (rec/normalized-entropy zero zero nil 1e-12)))))
+         (p1 (car (ten/tensor-to-list (ten/ml-eval-pure (rec/normalized-entropy zero one nil 1e-12)))))
+         (w0 (ten/tensor-to-list (ten/ml-eval-pure (rec/normalized-entropy zero one zero 1e-12)))))
+    (assert-allclose "BCE derivative at zero and near saturation" g '(0.5 -0.5 1.8048514e-35 -1.8048514e-35) 1e-5 0.0)
+    (assert-allclose "BCE target derivative at finite logits" (ten/tensor-to-list (ten/ml-eval-pure gy))
+                     '(0.0 0.0 80.0 -80.0) 0.0 0.0)
+    (assert-true "NE endpoints finite and positive" (and (num/f64-finite-p p0) (num/f64-finite-p p1) (f64> p0 1.0)))
+    (assert-allclose "NE endpoint symmetry" (list p1) (list p0) 1e-6 0.0)
+    (assert-allclose "NE all-zero weights" w0 '(0.0) 0.0 0.0)))
+
+;; Checks the single-batch interaction layout and rejects invalid selectors and optimizer state.
+(def- test-recsys-interaction-optimizer-edges () !try
+  (let* ((dense (ten/tensor-from-f32-list '(1 2) '(2.0 3.0)))
+         (sparse (ten/tensor-from-f32-list '(1 2 2) '(5.0 7.0 11.0 13.0)))
+         (idx (rec/dlrm-triu-indices 2))
+         (out (rec/dlrm-interaction-fwd dense sparse idx))
+         (rank-err (xa-try (lambda () (rec/dlrm-interaction-fwd dense sparse (ten/t-reshape idx '(1 3))))))
+         (oob-err (xa-try (lambda () (ten/ml-eval-pure
+                                     (rec/dlrm-interaction-fwd dense sparse (ten/tensor-from-i64-list '(1) '(9)))))))
+         (p (ten/tensor-from-f32-list '(3 1) '(1.0 2.0 3.0)))
+         (g (ten/tensor-from-f32-list '(3 1) '(0.0 -2.0 0.0)))
+         (upd (rec/rowwise-adagrad-step p g (rec/rowwise-adagrad-init p 0.0) 0.25 0.0 0.0 1e-20))
+         (state (cdr upd))
+         (bad-state (rec/make-adagradstate 0 (ten/tensor-zeros '(3) 'f32)))
+         (state-err (xa-try (lambda () (rec/rowwise-adagrad-step p g bad-state 0.25 0.0 0.0 1e-5)))))
+    (assert-allclose "strict upper triangle canonical indices" (ten/tensor-to-list idx) '(1 2 5) 0.0 0.0)
+    (assert-allclose "single-batch interaction" (ten/tensor-to-list (ten/ml-eval-pure out)) '(2.0 3.0 31.0 61.0 146.0) 0.0 0.0)
+    (assert-true "interaction selector rank" (eq (at rank-err 0) 'err))
+    (assert-true "interaction selector bounds" (eq (at oob-err 0) 'err))
+    (assert-true "rowwise state shape" (eq (at state-err 0) 'err))
+    (assert-true "rowwise state step" (fx= (rec/adagradstate-step state) 1))
+    (assert-allclose "rowwise sparse update with tiny eps" (ten/tensor-to-list (ten/ml-eval-pure (car upd))) '(1.0 2.25 3.0) 0.0 0.0)
+    (assert-allclose "rowwise untouched accumulators" (ten/tensor-to-list (ten/ml-eval-pure (rec/adagradstate-sums state)))
+                     '(0.0 4.0 0.0) 0.0 0.0)))
+
+;; Requires the optimizer or model to reject an invalid call before creating an update.
+(def- assert-recsys-error (name fail) !try
+  (assert-true name (eq (at (xa-try fail) 0) 'err)))
+
+;; Covers BCE hard-label target gradients at both infinities, without changing finite gradients.
+(def- test-bce-inf-target-grad ()
+  (let* ((pinf (num/f64-inf))
+         (ninf (num/f64-ninf))
+         (logits (ten/tensor-from-f64-list '(4) (list pinf ninf pinf ninf)))
+         (labels (ten/tensor-from-f64-list '(4) '(1.0 0.0 0.0 1.0)))
+         (grad (ag/grad (lambda (y) (rec/bce-with-logits logits y nil 'sum)) labels)))
+    (assert-allclose "hard-label target gradients at infinite logits" (ten/tensor-to-list (ten/ml-eval-pure grad))
+                     '(0.0 0.0 0.0 0.0) 0.0 0.0)))
+
+;; Checks epsilon underflow and scalar overflow in the optimizer's actual accumulation dtype.
+(def- test-optimizer-narrowing () !try
+  (let* ((p (ten/tensor-ones '(2 1) 'f32))
+         (g (ten/tensor-zeros '(2 1) 'f32))
+         (rs (rec/rowwise-adagrad-init p 0.0))
+         (as (rec/adagrad-init p 0.0))
+         (ms (opt/adamw-init p))
+         (huge 1e300))
+    (assert-recsys-error "Adam rejects epsilon underflow with no weight decay"
+                          (lambda () (rec/adam-step p g ms 0.1 0.9 0.99 1e-50 0.0)))
+    (assert-recsys-error "RowWiseAdagrad rejects f32 init-acc overflow" (lambda () (rec/rowwise-adagrad-init p huge)))
+    (assert-recsys-error "Adagrad rejects f32 init-acc overflow" (lambda () (rec/adagrad-init p huge)))
+    (assert-recsys-error "RowWiseAdagrad rejects f32 lr overflow" (lambda () (rec/rowwise-adagrad-step p g rs huge 0.0 0.0 1e-8)))
+    (assert-recsys-error "RowWiseAdagrad rejects f32 weight decay overflow"
+                          (lambda () (rec/rowwise-adagrad-step p g rs 0.1 0.0 huge 1e-8)))
+    (assert-recsys-error "Adagrad rejects f32 epsilon overflow" (lambda () (rec/adagrad-step p g as 0.1 0.0 0.0 huge)))
+    (assert-recsys-error "Adagrad rejects f32 lr overflow" (lambda () (rec/adagrad-step p g as huge 0.0 0.0 1e-8)))
+    (assert-recsys-error "Adam rejects f32 lr overflow without weight decay" (lambda () (rec/adam-step p g ms huge 0.9 0.99 1e-8 0.0)))
+    (assert-recsys-error "Adam rejects f32 weight decay overflow" (lambda () (rec/adam-step p g ms 0.1 0.9 0.99 1e-8 huge)))
+    (assert-recsys-error "Adam rejects f32 epsilon overflow" (lambda () (rec/adam-step p g ms 0.1 0.9 0.99 huge 0.0)))))
+
+;; Confirms widened L2 arithmetic avoids f32 square overflow and half-precision epsilon underflow.
+(def- test-l2-widening ()
+  (let* ((big (ten/tensor-from-f32-list '(1 2) '(1e20 -1e20)))
+         (half-zero (ten/tensor-zeros '(1 2) 'f16))
+         (bf-zero (ten/tensor-zeros '(1 2) 'bf16)))
+    (assert-allclose "l2 avoids f32 square overflow" (ten/tensor-to-list (rec/l2-normalize big 1e-12))
+                     '(0.7071067811865476 -0.7071067811865476) 1e-7 0.0)
+    (assert-allclose "l2 finite half zeros at f32 epsilon" (ten/tensor-to-list (rec/l2-normalize half-zero 1e-12)) '(0.0 0.0) 0.0 0.0)
+    (assert-allclose "l2 finite bf16 zeros" (ten/tensor-to-list (rec/l2-normalize bf-zero 1e-12)) '(0.0 0.0) 0.0 0.0)))
+
+;; Tests both eager weight rejection and a nested lazy tensor that cannot bypass validation.
+(def- test-ne-validation () !try
+  (let* ((logits (ten/tensor-zeros '(2) 'f32))
+         (labels (ten/tensor-from-f32-list '(2) '(0.0 1.0)))
+         (weights (ten/tensor-from-f32-list '(2) '(1.0 -0.5)))
+         (lazy (ops/t-add weights (ten/tensor-zeros '() 'f32))))
+    (assert-recsys-error "NE rejects 1-eps rounded to one" (lambda () (rec/normalized-entropy logits labels nil 1e-17)))
+    (assert-recsys-error "NE rejects negative concrete weights" (lambda () (rec/normalized-entropy logits labels weights 1e-7)))
+    (assert-true "NE cannot report a valid metric for negative lazy weights"
+                 (num/f64-nan-p (car (ten/tensor-to-list (rec/normalized-entropy logits labels lazy 1e-7)))))))
+
+;; Rejects invalid ESR temperatures and inputs and duplicate names before model allocation.
+(def- test-recsys-config-validation () !try
+  (let* ((key (ph/rng-key 3 4))
+         (duplicate (rec/make-dlrmcfg 2 2 '("x" "x") '(2 3) '(2) '(1) 'sum))
+         (collision (rec/make-esrcfg 2 2 1 1 '("x") '("x") '(2) '(3) '(2) '(2) 10.0 'sum))
+         (bad-scale (rec/make-esrcfg 2 2 1 1 '("u") '("i") '(2) '(2) '(2) '(2) 0.0 'sum))
+         (huge-scale (rec/make-esrcfg 2 2 1 1 '("u") '("i") '(2) '(2) '(2) '(2) 1e300 'sum))
+         (mismatched (rec/make-esrcfg 2 2 1 1 '("u") '("i") nil '(2) '(2) '(2) 10.0 'sum))
+         (bad-mlp (rec/make-esrcfg 2 2 1 1 '("u") '("i") '(2) '(2) '(0) '(2) 10.0 'sum)))
+    (assert-recsys-error "DLRM rejects duplicate table names" (lambda () (rec/init-dlrm duplicate key)))
+    (assert-recsys-error "ESR rejects table collisions across towers" (lambda () (rec/init-esr collision key)))
+    (assert-recsys-error "ESR rejects zero initial logit scale" (lambda () (rec/init-esr bad-scale key)))
+    (assert-recsys-error "ESR rejects initial logit scale that overflows f32" (lambda () (rec/init-esr huge-scale key)))
+    (assert-recsys-error "ESR rejects mismatched table specs" (lambda () (rec/init-esr mismatched key)))
+    (assert-recsys-error "ESR rejects zero-width MLP layer" (lambda () (rec/init-esr bad-mlp key)))))
 
 ;; Runs all M9 RecSys / DLRM / ESR parity and GPU PTX verification tests.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
@@ -732,6 +872,14 @@
          (_stop (rt/rt-stop sess))
          (_chk (if (eq (at rt-res 0) 'ok) t (error (cat "rt-tests failed: " (str (at rt-res 1))))))
          (_t5 (test-gpu-embedding-bag-ptx golden))
-         (_t6 (test-adversarial-regressions)))
+         (_t6 (test-adversarial-regressions))
+         (_bags (test-recsys-bag-edges))
+         (_loss (test-recsys-loss-edges))
+         (_opt (test-recsys-interaction-optimizer-edges))
+         (_bce-inf (test-bce-inf-target-grad))
+         (_narrow (test-optimizer-narrowing))
+         (_l2 (test-l2-widening))
+         (_ne (test-ne-validation))
+         (_cfg (test-recsys-config-validation)))
     (print "M9_RECSYS_DLRM_OK")
     0))

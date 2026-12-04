@@ -53,28 +53,40 @@
                 (gsz (cdr (cdr rs))))
            (if (and (fx> gsz 0) (not (fx= (fxmod k gsz) 0)))
              (cons 'err (cat "quantize-weight!: k=" (str k) " not divisible by group-size=" (str gsz)))
-             (let ((rw (rt/rt-quant-pack-w! sess pack-scheme w-handle n k gsz)))
-               (if (eq (car rw) 'err)
-                 rw
-                 (let* ((wh (cdr rw))
-                        (rsc (rt/rt-quant-pack-s! sess pack-scheme w-handle n k gsz)))
-                   (if (eq (car rsc) 'err)
-                     (let ((_fw (rt/rt-free sess wh)))
-                       rsc)
-                     (let* ((sh (cdr rsc))
-                            (w-bytes (if (fx= gsz 0)
-                                       (fx+ (fx* n k) (fx* n 4))
-                                       (fx+ (fx* n (fx/ k 2))
-                                            (fx* (fx* n (fx/ k gsz)) 4)))))
-                       (cons 'ok (make-quantweight pack-scheme n k gsz wh sh w-bytes)))))))))))))
+             (let* ((args (cat (symbol-to-string pack-scheme) " h:" (str w-handle)
+                               " " (str n) " " (str k) " " (str gsz)))
+                    ;; Publish both handles together; the daemon rolls back either failure.
+                    (r (rt/rt-batch-run sess nil (list 0 1)
+                                        (list (cat "QUANT_PACK_W " args) (cat "QUANT_PACK_S " args)))))
+               (if (eq (car r) 'err)
+                 r
+                 (let* ((hs (cdr r))
+                        ;; The daemon has already checked the source size and output allocations.
+                        (w-bytes (if (fx= gsz 0)
+                                   (fx+ (fx* n k) (fx* n 4))
+                                   (fx+ (fx* n (fx/ k 2))
+                                        (fx* (fx* n (fx/ k gsz)) 4)))))
+                   (cons 'ok (make-quantweight pack-scheme n k gsz (car hs) (cadr hs) w-bytes)))))))))))
 
-  ;; Validates that live bias-h has exact numel == n (without leaking handles) via a 1-element reduce check.
-  (def- validate-bias-len! ((sess rt/RtSession) (bias-h i64) (n i64)) -> (pair sym any) (!io !net !try)
-    (let ((rc (rt/rt-reduce-axis sess 'sum bias-h 1 n 1)))
-      (if (eq (car rc) 'err)
-        rc
-        (let ((_fc (rt/rt-free sess (cdr rc))))
-          (cons 'ok t)))))
+  ;; Keeps the exact bias-length check and frees intermediates inside one daemon round trip.
+  (def- quant-linear-bias! ((sess rt/RtSession) (mode sym) (x-h i64) (m i64)
+                             (qw QuantWeight) (bias-h i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((n (str (quantweight-n qw)))
+           (ms (str m))
+           (bias (cat "h:" (str bias-h)))
+           (check (cat "REDUCE_AXIS sum " bias " 1 " n " 1"))
+           (gemm (cat "QGEMM " (symbol-to-string mode) " h:" (str x-h)
+                      " h:" (str (quantweight-w-handle qw)) " h:" (str (quantweight-s-handle qw))
+                      " " ms " " n " " (str (quantweight-k qw))))
+           (r (if (fx= m 1)
+                (rt/rt-batch-run sess nil (list 2)
+                                 (list check gemm (cat "EW_BINARY add r:1 " bias)))
+                ;; Use exact multiplication: the daemon has not checked m*n yet.
+                (let ((copy (cat "COPY_STRIDED " bias " 2 0 " ms "," n " 0,1 "
+                                 (str (* m (quantweight-n qw))) " 0 " n ",1")))
+                  (rt/rt-batch-run sess nil (list 3)
+                                   (list check gemm copy "EW_BINARY add r:1 r:2"))))))
+      (if (eq (car r) 'err) r (cons 'ok (cadr r)))))
 
   ;; Executes quantized linear projection y = x @ dequant(qw)^T (+ bias if bias-h > 0).
   (def quant-linear! ((sess rt/RtSession)
@@ -83,9 +95,7 @@
                       (m i64)
                       (qw QuantWeight)
                       (bias-h i64)) -> (pair sym any) (!io !fs !net !try)
-    (let ((packed-scheme (quantweight-scheme qw))
-          (n (quantweight-n qw))
-          (k (quantweight-k qw)))
+    (let ((packed-scheme (quantweight-scheme qw)))
       (cond
         ((not (mode-compatible-p mode packed-scheme))
          (cons 'err (cat "quant-linear!: mode " (symbol-to-string mode)
@@ -94,35 +104,11 @@
          (cons 'err "quant-linear!: m must be >= 1"))
         ((fx< bias-h 0)
          (cons 'err "quant-linear!: bias-h must be >= 0"))
-        (t
-         (let ((bv (if (fx> bias-h 0) (validate-bias-len! sess bias-h n) (cons 'ok t))))
-           (if (eq (car bv) 'err)
-             bv
-             (let ((ry (rt/rt-qgemm! sess mode x-h
-                                     (quantweight-w-handle qw)
-                                     (quantweight-s-handle qw)
-                                     m n k)))
-               (cond
-                 ((eq (car ry) 'err) ry)
-                 ((fx= bias-h 0) ry)
-                 ((fx= m 1)
-                  (let* ((yh (cdr ry))
-                         (ra (rt/rt-ew-binary sess 'add yh bias-h))
-                         (_fy (rt/rt-free sess yh)))
-                    ra))
-                 (t
-                  (let* ((yh (cdr ry))
-                         (rb (rt/rt-copy-strided sess bias-h 0
-                                                 (list m n) (list 0 1)
-                                                 (fx* m n) 0 (list n 1))))
-                    (if (eq (car rb) 'err)
-                      (let ((_fy (rt/rt-free sess yh)))
-                        rb)
-                      (let* ((bh (cdr rb))
-                             (ra (rt/rt-ew-binary sess 'add yh bh))
-                             (_fy (rt/rt-free sess yh))
-                             (_fb (rt/rt-free sess bh)))
-                        ra))))))))))))
+        ((fx= bias-h 0)
+         (rt/rt-qgemm! sess mode x-h
+                      (quantweight-w-handle qw) (quantweight-s-handle qw)
+                      m (quantweight-n qw) (quantweight-k qw)))
+        (t (quant-linear-bias! sess mode x-h m qw bias-h)))))
 
   ;; Frees both packed weight and scale handles belonging to qw.
   (def quant-free-weight! ((sess rt/RtSession) (qw QuantWeight)) -> (pair sym any) (!io !fs !net !try)
