@@ -2954,7 +2954,11 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_ok(fd, req_id, NULL);
         return true;
     }
-    if (strcmp(verb, "TBE_BWD_ADAGRAD") == 0 && !(st->is_cuda && ntoks == 25)) {
+    /* The 25-token TBE_BWD_ADAGRAD (and 14-token TBE_FWD below) are the CUDA RecSys
+     * wire forms. They route to the CUDA extension dispatcher on every backend, as
+     * before the CPU TBE verbs existed, so a CPU session still reports that path's
+     * ERR_INVALID_ARG for host tensors instead of a CPU-arity ERR_PARSE. */
+    if (strcmp(verb, "TBE_BWD_ADAGRAD") == 0 && ntoks != 25) {
         if (ntoks != 18) {
             send_err(fd, req_id, 0, "ERR_PARSE", "TBE_BWD_ADAGRAD expects 15 args");
             return true;
@@ -3021,8 +3025,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         uint64_t hw = 0;
         int64_t rows = 0, D = 0, bits = 0;
+        /* Check bits before narrowing it: (int)4294967304 would wrap to 8. */
         if (!parse_opt_handle(toks[3], &hw) ||
-            !rt_parse_i64(toks[4], &rows) || !rt_parse_i64(toks[5], &D) || !rt_parse_i64(toks[6], &bits)) {
+            !rt_parse_i64(toks[4], &rows) || !rt_parse_i64(toks[5], &D) || !rt_parse_i64(toks[6], &bits) ||
+            (bits != 4 && bits != 8)) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad TBE_QUANT_PACK args");
             return true;
         }
@@ -3043,7 +3049,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_ok(fd, req_id, payload);
         return true;
     }
-    if (is_compute_verb(verb) && !(st->is_cuda && strcmp(verb, "TBE_FWD") == 0 && ntoks == 14)) {
+    if (is_compute_verb(verb) && !(strcmp(verb, "TBE_FWD") == 0 && ntoks == 14)) {
         uint64_t out_h = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
         if (!exec_compute_op(st, toks + 2, ntoks - 2, false, NULL, 0, &out_h, errcode, errbuf, sizeof(errbuf))) {

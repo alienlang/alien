@@ -166,16 +166,51 @@
                          (if (f64< v mn) v mn)
                          (if (f64> v mx) v mx)))))
 
-  ;; Quantizes one row of f64 values to u8 codes in [0, 255] using row-wise affine params.
+  ;; Rounds every weight to binary32, the precision TBE_QUANT_PACK reads from its f32 table.
+  (def- round-f32-loop ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs)
+      (reverse acc)
+      (round-f32-loop (cdr xs) (cons (num/f32-round (to-f64 (car xs))) acc))))
+
+  ;; Returns t iff every element of xs is finite.
+  (def- all-finite-p ((xs (list f64))) -> bool
+    (cond
+      ((null xs) t)
+      ((num/f64-finite-p (car xs)) (all-finite-p (cdr xs)))
+      (t nil)))
+
+  ;; Computes one f32-rounded row's (min . scale) with TBE_QUANT_PACK's f32 arithmetic (one f64 op
+  ;; then one f32 rounding is exact for + - * /), raising as it does on a non-finite weight or when the
+  ;; range or largest dequantized value (qmax * scale + min) overflows f32.
+  (def- quant-row-params ((row (list f64)) (qmax f64) (who str)) -> (pair f64 f64)
+    (if (not (all-finite-p row))
+      (error (cat who ": non-finite weight"))
+      (let* ((mm (row-minmax-loop (cdr row) (car row) (car row)))
+             (mn (car mm))
+             (rng (num/f32-round (f64- (cdr mm) mn)))
+             (scale (if (f64> rng 0.0) (num/f32-round (f64/ rng qmax)) 0.0))
+             (top (num/f32-round (f64* qmax scale))))
+        (if (and (num/f64-finite-p rng)
+                 (num/f64-finite-p top)
+                 (num/f64-finite-p (num/f32-round (f64+ top mn)))
+                 (num/f64-finite-p (num/f32-round (f64+ (f64* qmax scale) mn))))
+          (cons mn scale)
+          (error (cat who ": row range overflows f32"))))))
+
+  ;; Emulates TBE_QUANT_PACK's f32 code (int)floorf((x - min) / scale + 0.5f), clamped to [0, qmax].
+  (def- quant-code ((x f64) (mn f64) (scale f64) (qmax i64)) -> i64
+    (if (f64= scale 0.0)
+      0
+      (clamp-i64 (floor-i64 (num/f32-round (f64+ (num/f32-round (f64/ (num/f32-round (f64- x mn)) scale)) 0.5)))
+                 0 qmax)))
+
+  ;; Quantizes one row of f32-rounded values to u8 codes in [0, 255] using row-wise affine params.
   (def- quant-row-int8-loop ((xs (list f64)) (mn f64) (scale f64) (acc (list i64))) -> (list i64)
     (if (null xs)
       (reverse acc)
-      (let ((q (if (f64= scale 0.0)
-                 0
-                 (clamp-i64 (floor-i64 (f64+ (f64/ (f64- (to-f64 (car xs)) mn) scale) 0.5)) 0 255))))
-        (quant-row-int8-loop (cdr xs) mn scale (cons q acc)))))
+      (quant-row-int8-loop (cdr xs) mn scale (cons (quant-code (to-f64 (car xs)) mn scale 255) acc))))
 
-  ;; Quantizes rows x d f64 weights row-by-row into reversed INT8 codes and (scale, bias) params.
+  ;; Quantizes rows x d f32-rounded weights row-by-row into reversed INT8 codes and (scale, bias) params.
   (def- quant-int8-rows-loop ((rem (list f64)) (rows-left i64) (d i64)
                               (q-rev (list i64)) (p-rev (list f64))) -> (pair (list i64) (list f64))
     (if (fx<= rows-left 0)
@@ -183,18 +218,16 @@
       (let* ((sp (take-split-loop rem d '()))
              (row (car sp))
              (rest (cdr sp))
-             (v0 (to-f64 (car row)))
-             (mm (row-minmax-loop (cdr row) v0 v0))
-             (mn (car mm))
-             (mx (cdr mm))
-             (rng (f64- mx mn))
-             (scale (if (f64> rng 0.0) (f64/ rng 255.0) 0.0))
+             (prm (quant-row-params row 255.0 "tbe-quantize-int8-ref"))
+             (mn (car prm))
+             (scale (cdr prm))
              (qrow (quant-row-int8-loop row mn scale '())))
         (quant-int8-rows-loop rest (fx- rows-left 1) d
                               (rev-append qrow q-rev)
                               (cons mn (cons scale p-rev))))))
 
-  ;; Pure reference row-wise affine INT8 quantization: returns (pair u8-codes params-scale-bias).
+  ;; Pure reference row-wise affine INT8 quantization, bit-exact with TBE_QUANT_PACK (f32 arithmetic,
+  ;; same rejections): returns (pair u8-codes params-scale-bias).
   (def tbe-quantize-int8-ref ((weights (list f64)) (rows i64) (d i64)) -> (pair (list i64) (list f64))
     (cond
       ((or (fx< rows 0) (fx<= d 0))
@@ -202,7 +235,14 @@
       ((not (fx= (length weights) (fx* rows d)))
        (error "tbe-quantize-int8-ref: weights length must equal rows * d"))
       (t
-       (quant-int8-rows-loop weights rows d '() '()))))
+       (quant-int8-rows-loop (round-f32-loop weights '()) rows d '() '()))))
+
+  ;; Returns t iff every element of xs is a byte value in [0, 255].
+  (def- all-u8-p ((xs (list i64))) -> bool
+    (cond
+      ((null xs) t)
+      ((and (fx>= (car xs) 0) (fx<= (car xs) 255)) (all-u8-p (cdr xs)))
+      (t nil)))
 
   ;; Dequantizes one row of INT8 codes using scale and bias.
   (def- dequant-row-int8-loop ((qs (list i64)) (scale f64) (bias f64) (acc (list f64))) -> (list f64)
@@ -235,25 +275,23 @@
        (error "tbe-dequantize-int8-ref: q-bytes length must equal rows * d"))
       ((not (fx= (length q-params) (fx* rows 2)))
        (error "tbe-dequantize-int8-ref: q-params length must equal rows * 2"))
+      ((not (all-u8-p q-bytes))
+       (error "tbe-dequantize-int8-ref: q-bytes must be codes in [0, 255]"))
       (t
        (dequant-int8-rows-loop q-bytes q-params rows d '()))))
 
-  ;; Packs one row of f64 values into 4-bit nibble pairs: (q0 & 0xF) | ((q1 & 0xF) << 4).
+  ;; Packs one row of f32-rounded values into 4-bit nibble pairs: (q0 & 0xF) | ((q1 & 0xF) << 4).
   (def- quant-row-int4-loop ((xs (list f64)) (mn f64) (scale f64) (acc (list i64))) -> (list i64)
     (if (null xs)
       (reverse acc)
-      (let* ((q0 (if (f64= scale 0.0)
-                   0
-                   (clamp-i64 (floor-i64 (f64+ (f64/ (f64- (to-f64 (car xs)) mn) scale) 0.5)) 0 15)))
+      (let* ((q0 (quant-code (to-f64 (car xs)) mn scale 15))
              (rest1 (cdr xs))
-             (q1 (if (or (null rest1) (f64= scale 0.0))
-                   0
-                   (clamp-i64 (floor-i64 (f64+ (f64/ (f64- (to-f64 (car rest1)) mn) scale) 0.5)) 0 15)))
+             (q1 (if (null rest1) 0 (quant-code (to-f64 (car rest1)) mn scale 15)))
              (packed (fx+ q0 (fx* q1 16)))
              (next-xs (if (null rest1) '() (cdr rest1))))
         (quant-row-int4-loop next-xs mn scale (cons packed acc)))))
 
-  ;; Quantizes rows x d f64 weights row-by-row into packed INT4 bytes and (scale, bias) params.
+  ;; Quantizes rows x d f32-rounded weights row-by-row into packed INT4 bytes and (scale, bias) params.
   (def- quant-int4-rows-loop ((rem (list f64)) (rows-left i64) (d i64)
                               (q-rev (list i64)) (p-rev (list f64))) -> (pair (list i64) (list f64))
     (if (fx<= rows-left 0)
@@ -261,18 +299,16 @@
       (let* ((sp (take-split-loop rem d '()))
              (row (car sp))
              (rest (cdr sp))
-             (v0 (to-f64 (car row)))
-             (mm (row-minmax-loop (cdr row) v0 v0))
-             (mn (car mm))
-             (mx (cdr mm))
-             (rng (f64- mx mn))
-             (scale (if (f64> rng 0.0) (f64/ rng 15.0) 0.0))
+             (prm (quant-row-params row 15.0 "tbe-quantize-int4-ref"))
+             (mn (car prm))
+             (scale (cdr prm))
              (qrow (quant-row-int4-loop row mn scale '())))
         (quant-int4-rows-loop rest (fx- rows-left 1) d
                               (rev-append qrow q-rev)
                               (cons mn (cons scale p-rev))))))
 
-  ;; Pure reference row-wise affine INT4 quantization (2 nibbles/byte): returns (pair u8-bytes params).
+  ;; Pure reference row-wise affine INT4 quantization (2 nibbles/byte), bit-exact with TBE_QUANT_PACK:
+  ;; returns (pair u8-bytes params).
   (def tbe-quantize-int4-ref ((weights (list f64)) (rows i64) (d i64)) -> (pair (list i64) (list f64))
     (cond
       ((or (fx< rows 0) (fx<= d 0))
@@ -280,7 +316,7 @@
       ((not (fx= (length weights) (fx* rows d)))
        (error "tbe-quantize-int4-ref: weights length must equal rows * d"))
       (t
-       (quant-int4-rows-loop weights rows d '() '()))))
+       (quant-int4-rows-loop (round-f32-loop weights '()) rows d '() '()))))
 
   ;; Unpacks and dequantizes one row of packed INT4 bytes into exactly d-left f64 elements.
   (def- dequant-row-int4-loop ((qs (list i64)) (d-left i64) (scale f64) (bias f64)
@@ -322,6 +358,8 @@
          (error "tbe-dequantize-int4-ref: q-bytes length must equal rows * ((d + 1) / 2)"))
         ((not (fx= (length q-params) (fx* rows 2)))
          (error "tbe-dequantize-int4-ref: q-params length must equal rows * 2"))
+        ((not (all-u8-p q-bytes))
+         (error "tbe-dequantize-int4-ref: q-bytes must be bytes in [0, 255]"))
         (t
          (dequant-int4-rows-loop q-bytes q-params rows d q-stride '())))))
 
@@ -438,6 +476,21 @@
                   (next-loads (add-load-at loads best-r bytes)))
              (plan-shards-loop (cdr specs) world-size max-mem-per-rank next-loads (cons p acc))))))))
 
+  ;; Returns t iff name appears as a table name in specs.
+  (def- spec-name-member-p ((name str) (specs (list TbeTableSpec))) -> bool
+    (cond
+      ((null specs) nil)
+      ((equal (tbetablespec-name (car specs)) name) t)
+      (t (spec-name-member-p name (cdr specs)))))
+
+  ;; Returns t iff no two specs share a table name: placements are keyed by name, so a duplicate
+  ;; would let one table's shards stand in for another's.
+  (def- unique-spec-names-p ((specs (list TbeTableSpec))) -> bool
+    (cond
+      ((null specs) t)
+      ((spec-name-member-p (tbetablespec-name (car specs)) (cdr specs)) nil)
+      (t (unique-spec-names-p (cdr specs)))))
+
   ;; Deterministic greedy planner assigning table-wise, row-wise, or column-wise shards across ranks.
   (def plan-embedding-shards ((table-specs (list TbeTableSpec))
                               (world-size i64)
@@ -447,6 +500,8 @@
        (error "plan-embedding-shards: world-size must be positive"))
       ((fx<= max-mem-per-rank 0)
        (error "plan-embedding-shards: max-mem-per-rank must be positive"))
+      ((not (unique-spec-names-p table-specs))
+       (error "plan-embedding-shards: table names must be unique"))
       (t
        (plan-shards-loop (sort-specs-desc table-specs '())
                          world-size max-mem-per-rank
@@ -576,10 +631,12 @@
       ((verify-table-coverage (car specs) plan) (verify-specs-loop (cdr specs) plan))
       (t nil)))
 
-  ;; Proves exact non-overlapping full coverage of every (table, row, col) across [0, world-size).
+  ;; Proves exact non-overlapping full coverage of every (table, row, col) across [0, world-size);
+  ;; duplicate table names are rejected, since one table's placements would also cover its namesake.
   (def verify-shard-plan ((table-specs (list TbeTableSpec))
                           (world-size i64)
                           (plan (list ShardPlacement))) -> bool
     (and (fx> world-size 0)
+         (unique-spec-names-p table-specs)
          (verify-all-placements-basic plan table-specs world-size)
          (verify-specs-loop table-specs plan))))

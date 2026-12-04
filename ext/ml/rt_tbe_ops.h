@@ -42,11 +42,15 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
     if (psw && (psw->dtype != DT_F32 || psw->numel < indices->numel)) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE per_sample_weights must be f32 with numel >= indices.numel");
     }
-    int64_t tb = 0, tb1 = 0;
-    if (B < 0 || T < 0 || __builtin_mul_overflow(T, B, &tb) || __builtin_add_overflow(tb, 1, &tb1)) {
+    int64_t tb = 0, tb1 = 0, t1 = 0;
+    if (B < 0 || T < 0 || __builtin_mul_overflow(T, B, &tb) || __builtin_add_overflow(tb, 1, &tb1) ||
+        __builtin_add_overflow(T, 1, &t1)) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE invalid B/T dimensions");
     }
-    if (row_offs->numel < T + 1) {
+    /* T*B cannot overflow when B == 0, so T + 1 needs its own check: with
+     * T = INT64_MAX a wrapped bound would pass and the scan below would read
+     * table_row_offsets past its end. */
+    if (row_offs->numel < t1) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE table_row_offsets shorter than T+1");
     }
     if (bag_offs->numel < tb1) {
@@ -220,8 +224,8 @@ static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_
     ctx.D = D;
     ctx.mode = mode;
 
-    int nt = (out_numel >= 8192 && tb >= 4) ? st->pool.nthreads : 1;
-    if (nt <= 0) nt = 1;
+    /* One thread per bag at most; rt_pool_run lazily initializes and caps the pool. */
+    int nt = (out_numel >= 8192 && tb >= 4) ? (tb < RT_POOL_MAX_THREADS ? (int)tb : RT_POOL_MAX_THREADS) : 1;
     rt_pool_run(&st->pool, nt, rt_tbe_fwd_worker, &ctx);
     return true;
 }
@@ -525,6 +529,32 @@ static bool rt_op_tbe_bwd_adagrad_core(RtState *st,
  * 3. Row-Wise Affine INT8 & INT4 Quantization Packing (TBE_QUANT_PACK)
  * ------------------------------------------------------------------------- */
 
+/* Computes one row's affine params (min, scale) over qmax levels. Returns 0, 1 for
+ * a non-finite weight, or 2 when the row's range or its largest dequantized value
+ * (qmax * scale + min, rounded with or without FMA) overflows f32. A finite row
+ * such as {-3e38, 3e38} would otherwise get an infinite scale, which turns every
+ * code (x - min) / scale into NaN (an undefined int conversion) and every
+ * dequantized weight into NaN. */
+static inline int rt_tbe_quant_row_params(const float *row, int64_t D, float qmax_f,
+                                          float *out_mn, float *out_scale) {
+    float mn = row[0], mx = row[0];
+    for (int64_t d = 0; d < D; ++d) {
+        float v = row[d];
+        if (!isfinite(v)) return 1;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    float range = mx - mn;
+    float scale = (range > 0.0f) ? (range / qmax_f) : 0.0f;
+    float top = qmax_f * scale;
+    if (!isfinite(range) || !isfinite(top) || !isfinite(top + mn) || !isfinite(fmaf(qmax_f, scale, mn))) {
+        return 2;
+    }
+    *out_mn = mn;
+    *out_scale = scale;
+    return 0;
+}
+
 static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
                                  int64_t rows, int64_t D, int bits,
                                  uint64_t *out_q_h, uint64_t *out_p_h,
@@ -544,11 +574,18 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
         return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE_QUANT_PACK shape overflow or weights too small");
     }
 
-    /* Validate all values are finite before allocating outputs. */
+    /* Validate every value and every row's affine range before allocating outputs. */
     const float *wp = (const float *)weights->host_ptr;
-    for (int64_t i = 0; i < w_needed; ++i) {
-        if (!isfinite(wp[i])) {
+    float qmax_f = (bits == 8) ? 255.0f : 15.0f;
+    int qmax_i = (bits == 8) ? 255 : 15;
+    for (int64_t r = 0; r < rows; ++r) {
+        float mn = 0.0f, scale = 0.0f;
+        int rc = rt_tbe_quant_row_params(wp + r * D, D, qmax_f, &mn, &scale);
+        if (rc == 1) {
             return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
+        }
+        if (rc != 0) {
+            return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_QUANT_PACK row range overflows f32");
         }
     }
 
@@ -564,19 +601,11 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
 
     uint8_t *qp = (uint8_t *)st->slots[qslot].host_ptr;
     float *pp = (float *)st->slots[pslot].host_ptr;
-    float qmax_f = (bits == 8) ? 255.0f : 15.0f;
-    int qmax_i = (bits == 8) ? 255 : 15;
 
     for (int64_t r = 0; r < rows; ++r) {
         const float *row = wp + r * D;
-        float mn = row[0], mx = row[0];
-        for (int64_t d = 1; d < D; ++d) {
-            float v = row[d];
-            if (v < mn) mn = v;
-            if (v > mx) mx = v;
-        }
-        float range = mx - mn;
-        float scale = (range > 0.0f) ? (range / qmax_f) : 0.0f;
+        float mn = 0.0f, scale = 0.0f;
+        (void)rt_tbe_quant_row_params(row, D, qmax_f, &mn, &scale);
         pp[2 * r] = scale;
         pp[2 * r + 1] = mn;
 
@@ -796,8 +825,10 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
     ctx.bits = bits;
     ctx.mode = mode;
 
-    int nt = (out_numel >= 8192 && tb >= 4) ? st->pool.nthreads : 1;
-    if (nt <= 0) nt = 1;
+    /* Request up to one thread per bag, as the other pooled ops do. rt_pool_run
+     * initializes the pool lazily and caps this; st->pool.nthreads stays 0, and
+     * the op single-threaded, until some other op has initialized the pool. */
+    int nt = (out_numel >= 8192 && tb >= 4) ? (tb < RT_POOL_MAX_THREADS ? (int)tb : RT_POOL_MAX_THREADS) : 1;
     rt_pool_run(&st->pool, nt, rt_tbe_quant_fwd_worker, &ctx);
     return true;
 }
