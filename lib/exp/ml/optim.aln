@@ -175,6 +175,10 @@
                      params)))
       (make-adamstate 0 moments moments)))
 
+  ;; Returns prebuilt f32 scalar tensor if dt is f32, else constructs a scalar tensor of dtype dt.
+  (def- scalar-for-dtype ((dt sym) (f32-t ten/Tensor) (val f64)) -> ten/Tensor
+    (if (eq dt 'f32) f32-t (ten/tensor-full '() dt val)))
+
   ;; Performs one AdamW update with decoupled weight decay, returning (new-params . new-state).
   (def adamw-step ((params any) (grads any) (state AdamState) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (weight-decay f64)) -> (pair any AdamState)
     (let* ((step (adamstate-step state)))
@@ -193,34 +197,43 @@
                 (one-m-b1 (f64- 1.0 beta1))
                 (one-m-b2 (f64- 1.0 beta2))
                 (decay (f64- 1.0 (f64* lr weight-decay)))
+                (t-b1-f32 (ten/tensor-full '() 'f32 beta1))
+                (t-1mb1-f32 (ten/tensor-full '() 'f32 one-m-b1))
+                (t-b2-f32 (ten/tensor-full '() 'f32 beta2))
+                (t-1mb2-f32 (ten/tensor-full '() 'f32 one-m-b2))
+                (t-bc1-f32 (ten/tensor-full '() 'f32 bc1))
+                (t-bc2-f32 (ten/tensor-full '() 'f32 bc2))
+                (t-eps-f32 (ten/tensor-full '() 'f32 eps))
+                (t-lr-f32 (ten/tensor-full '() 'f32 lr))
+                (t-decay-f32 (ten/tensor-full '() 'f32 decay))
                 (aligned-grads (ag/tree-map2 adam-grad params grads))
                 (new-m (ag/tree-map2
                          (lambda ((m ten/Tensor) (g ten/Tensor)) -> ten/Tensor
                            (let* ((dt (ten/tensor-dtype g))
                                   (m0 (cast-if-needed m dt)))
-                             (ops/t-add (ops/t-mul (ten/tensor-full '() dt beta1) m0)
-                                        (ops/t-mul (ten/tensor-full '() dt one-m-b1) g))))
+                             (ops/t-add (ops/t-mul (scalar-for-dtype dt t-b1-f32 beta1) m0)
+                                        (ops/t-mul (scalar-for-dtype dt t-1mb1-f32 one-m-b1) g))))
                          (adamstate-m state) aligned-grads))
                 (new-v (ag/tree-map2
                          (lambda ((v ten/Tensor) (g ten/Tensor)) -> ten/Tensor
                            (let* ((dt (ten/tensor-dtype g))
                                   (v0 (cast-if-needed v dt)))
-                             (ops/t-add (ops/t-mul (ten/tensor-full '() dt beta2) v0)
-                                        (ops/t-mul (ten/tensor-full '() dt one-m-b2) (ops/t-mul g g)))))
+                             (ops/t-add (ops/t-mul (scalar-for-dtype dt t-b2-f32 beta2) v0)
+                                        (ops/t-mul (scalar-for-dtype dt t-1mb2-f32 one-m-b2) (ops/t-mul g g)))))
                          (adamstate-v state) aligned-grads))
                 (step-delta (ag/tree-map2
                               (lambda ((m1 ten/Tensor) (v1 ten/Tensor)) -> ten/Tensor
                                 (let* ((dt (ten/tensor-dtype m1))
-                                       (m-hat (ops/t-div m1 (ten/tensor-full '() dt bc1)))
-                                       (v-hat (ops/t-div v1 (ten/tensor-full '() dt bc2)))
-                                       (denom (ops/t-add (ops/t-sqrt v-hat) (ten/tensor-full '() dt eps))))
-                                  (ops/t-mul (ten/tensor-full '() dt lr) (ops/t-div m-hat denom))))
+                                       (m-hat (ops/t-div m1 (scalar-for-dtype dt t-bc1-f32 bc1)))
+                                       (v-hat (ops/t-div v1 (scalar-for-dtype dt t-bc2-f32 bc2)))
+                                       (denom (ops/t-add (ops/t-sqrt v-hat) (scalar-for-dtype dt t-eps-f32 eps))))
+                                  (ops/t-mul (scalar-for-dtype dt t-lr-f32 lr) (ops/t-div m-hat denom))))
                               new-m new-v))
                 (new-params (ag/tree-map2
                               (lambda ((p ten/Tensor) (delta ten/Tensor)) -> ten/Tensor
                                 (let* ((dt (ten/tensor-dtype delta))
                                        (p1 (cast-if-needed p dt)))
-                                  (cast-if-needed (ops/t-sub (ops/t-mul p1 (ten/tensor-full '() dt decay)) delta)
+                                  (cast-if-needed (ops/t-sub (ops/t-mul p1 (scalar-for-dtype dt t-decay-f32 decay)) delta)
                                                   (ten/tensor-dtype p))))
                               params step-delta)))
            (cons new-params (make-adamstate step1 new-m new-v)))))))
