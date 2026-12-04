@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in call-it: dynamic closure call requires !dyn when module has escaping effectful closures

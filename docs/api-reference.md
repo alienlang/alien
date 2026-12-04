@@ -184,7 +184,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`#(...)`](../src/xa_air_lower.aln#L4499) | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`). |
+| [`#(...)`](../src/xa_air_lower.aln#L4500) | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`). |
 | [`vec`](../src/xa_air_rt.aln#L5498) | `(vec x ...)` | `pure` | Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). |
 | [`vecp`](../src/xa_air_rt.aln#L3877) | `(vecp x)` | `pure` | `t` iff `x` is a flat vector (narrows `(? T)` / `any`). |
 | [`vec-len`](../src/xa_air_rt.aln#L5521) | `(vec-len v)` | `pure` | Number of elements in flat vector or tuple `v`. |
@@ -197,7 +197,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`map`](../src/xa_air_lower.aln#L3016) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). |
+| [`map`](../src/xa_air_lower.aln#L3017) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). |
 | [`make-map`](../src/xa_air_rt_w1_data.aln#L2093) | `(make-map)` | `pure` | Construct an empty HAMT map. |
 | [`map-get`](../src/xa_air_rt_w1_data.aln#L2199) | `(map-get m key)` | `pure` | HAMT map lookup returning value or `nil` (explicit equivalent of `get`). |
 | [`map-put`](../src/xa_air_rt_w1_data.aln#L2960) | `(map-put m key val)` | `pure` | Functional HAMT insert/update (in-place FBIP on `(!map K V)`; explicit equivalent of `put`). |
