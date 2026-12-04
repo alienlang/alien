@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1888 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1891 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2393,10 +2393,21 @@ def xa_mac_bnd_var(b):
 def xa_mac_even_len_p(xs):
     if (xs is None):
         return True
-    elif (tail(xs) is None):
+    elif (pairp(xs) is None):
+        return None
+    elif (pairp(tail(xs)) is None):
         return None
     else:
         return xa_mac_even_len_p(tail(tail(xs)))
+
+# Reverses elements of `xs` onto `acc`, tolerating improper dotted tails without crashing.
+def xa_rev_prepend_safe(xs, acc):
+    if (xs is None):
+        return acc
+    elif pairp(xs):
+        return xa_rev_prepend_safe(tail(xs), cons(head(xs), acc))
+    else:
+        return cons(xs, acc)
 
 # Desugars alternating key/value pairs from `(map ...)` into nested `(map-put ...)` calls.
 def xa_mac_build_map_put(kvs, acc):
@@ -2423,20 +2434,31 @@ def xa_mac_has_match_str(hn, args, rem):
     elif (al_equal(hn, "map") and al_truthy(xa_mac_even_len_p(args))):
         return True
     elif (al_equal(hn, "let") or al_equal(hn, "let*")):
-        if al_truthy(xa_mac_bnds_typed_p(head(args))):
+        if (pairp(args) is None):
+            return xa_mac_has_match_loop(rem)
+        elif al_truthy(xa_mac_bnds_typed_p(head(args))):
             return True
         else:
-            return xa_mac_has_match_loop(xa_rev_prepend(tail(args), xa_push_mc_rhss_safe(head(args), rem)))
+            return xa_mac_has_match_loop(xa_rev_prepend_safe(tail(args), xa_push_mc_rhss_safe(head(args), rem)))
     elif (al_equal(hn, "mv-let") or al_equal(hn, "lambda")):
-        return xa_mac_has_match_loop(xa_rev_prepend(tail(args), rem))
+        if (pairp(args) is None):
+            return xa_mac_has_match_loop(rem)
+        else:
+            return xa_mac_has_match_loop(xa_rev_prepend_safe(tail(args), rem))
     elif al_equal(hn, "case"):
-        return xa_mac_has_match_loop(cons(head(args), xa_ref_scan_push_case(tail(args), rem)))
+        if (pairp(args) is None):
+            return xa_mac_has_match_loop(rem)
+        else:
+            return xa_mac_has_match_loop(cons(head(args), xa_ref_scan_push_case(tail(args), rem)))
     elif al_equal(hn, "cond"):
         return xa_mac_has_match_loop(xa_leaf_cond_push(args, rem))
     elif al_equal(hn, "__xa_setq"):
-        return xa_mac_has_match_loop(cons(nth(1, args), rem))
+        if (pairp(args) and pairp(tail(args))):
+            return xa_mac_has_match_loop(cons(nth(1, args), rem))
+        else:
+            return xa_mac_has_match_loop(rem)
     else:
-        return xa_mac_has_match_loop(xa_rev_prepend(args, rem))
+        return xa_mac_has_match_loop(xa_rev_prepend_safe(args, rem))
 
 # Fast-path scan detecting whether an AST contains sugar forms (`match`, `bind`, `->>`, quasiquote, typed `let`, etc.).
 def xa_mac_has_match_loop(stk):
@@ -2451,7 +2473,7 @@ def xa_mac_has_match_loop(stk):
             hd = head(expr)
             args = tail(expr)
             if (symbolp(hd) is None):
-                return xa_mac_has_match_loop(xa_rev_prepend(expr, rem))
+                return xa_mac_has_match_loop(xa_rev_prepend_safe(expr, rem))
             else:
                 __xar_case_k = hd
                 if al_equal(__xar_case_k, sym("match")) or al_equal(__xar_case_k, sym("bind")) or al_equal(__xar_case_k, sym("recv-match")) or al_equal(__xar_case_k, sym("par-let")) or al_equal(__xar_case_k, sym("future")) or al_equal(__xar_case_k, sym("->>")) or al_equal(__xar_case_k, sym("quasiquote")) or al_equal(__xar_case_k, sym("unquote")) or al_equal(__xar_case_k, sym("unquote-splicing")):
@@ -2462,23 +2484,31 @@ def xa_mac_has_match_loop(stk):
                     if al_truthy(xa_mac_even_len_p(args)):
                         return True
                     else:
-                        return xa_mac_has_match_loop(xa_rev_prepend(args, rem))
+                        return xa_mac_has_match_loop(xa_rev_prepend_safe(args, rem))
                 elif al_equal(__xar_case_k, sym("let")) or al_equal(__xar_case_k, sym("let*")):
-                    if al_truthy(xa_mac_bnds_typed_p(head(args))):
+                    if (pairp(args) is None):
+                        return xa_mac_has_match_loop(rem)
+                    elif al_truthy(xa_mac_bnds_typed_p(head(args))):
                         return True
                     else:
-                        return xa_mac_has_match_loop(xa_rev_prepend(tail(args), xa_push_mc_rhss_safe(head(args), rem)))
+                        return xa_mac_has_match_loop(xa_rev_prepend_safe(tail(args), xa_push_mc_rhss_safe(head(args), rem)))
                 elif al_equal(__xar_case_k, sym("mv-let")) or al_equal(__xar_case_k, sym("lambda")):
-                    return xa_mac_has_match_loop(xa_rev_prepend(tail(args), rem))
+                    if (pairp(args) is None):
+                        return xa_mac_has_match_loop(rem)
+                    else:
+                        return xa_mac_has_match_loop(xa_rev_prepend_safe(tail(args), rem))
                 elif al_equal(__xar_case_k, sym("case")):
-                    return xa_mac_has_match_loop(cons(head(args), xa_ref_scan_push_case(tail(args), rem)))
+                    if (pairp(args) is None):
+                        return xa_mac_has_match_loop(rem)
+                    else:
+                        return xa_mac_has_match_loop(cons(head(args), xa_ref_scan_push_case(tail(args), rem)))
                 elif al_equal(__xar_case_k, sym("cond")):
                     return xa_mac_has_match_loop(xa_leaf_cond_push(args, rem))
                 else:
                     raw = str(hd)
                     n = al_len(raw)
                     if ((n < 3) or (n > 16)):
-                        return xa_mac_has_match_loop(xa_rev_prepend(args, rem))
+                        return xa_mac_has_match_loop(xa_rev_prepend_safe(args, rem))
                     else:
                         __xar_case_k_2 = al_at(raw, 0)
                         if al_equal(__xar_case_k_2, 95) or al_equal(__xar_case_k_2, 66) or al_equal(__xar_case_k_2, 67) or al_equal(__xar_case_k_2, 70) or al_equal(__xar_case_k_2, 76) or al_equal(__xar_case_k_2, 77) or al_equal(__xar_case_k_2, 80) or al_equal(__xar_case_k_2, 81) or al_equal(__xar_case_k_2, 82) or al_equal(__xar_case_k_2, 85):
@@ -2487,9 +2517,9 @@ def xa_mac_has_match_loop(stk):
                             if al_truthy(xa_str_has_upper_p(raw, 1, n)):
                                 return xa_mac_has_match_str(string_downcase(raw), args, rem)
                             else:
-                                return xa_mac_has_match_loop(xa_rev_prepend(args, rem))
+                                return xa_mac_has_match_loop(xa_rev_prepend_safe(args, rem))
                         else:
-                            return xa_mac_has_match_loop(xa_rev_prepend(args, rem))
+                            return xa_mac_has_match_loop(xa_rev_prepend_safe(args, rem))
 
 # Checks whether a `defun` signature tail begins with `-> <ret-type>` followed by body forms.
 def xa_defun_has_ret_p(rest):
@@ -3036,6 +3066,7 @@ def xa_mac_collect_hdrs(forms, stbl, alltp):
                     hinfo = xa_parse_type_hdr(nth(1, f), "Struct error")
                     nstr = nth(0, hinfo)
                     _bchk = xa_chk_user_type_name(nstr, "Struct error")
+                    _dupchk = (raise_err(("Struct error: type " + (nstr + " conflicts with existing data type"))) if (not (xa_sb_has_p(("__data_type:" + nstr), stbl) is None)) else (raise_err(("Struct error: duplicate struct type " + nstr)) if (not (xa_sb_has_p(("__typ_decl:" + nstr), stbl) is None)) else True))
                     ntparams = nth(1, hinfo)
                     tparams = nth(2, hinfo)
                     st1 = xa_avl_put(("__typ_decl:" + nstr), [None, ntparams, tparams], stbl)
@@ -3051,6 +3082,8 @@ def xa_mac_collect_hdrs(forms, stbl, alltp):
                     tparams = nth(2, hinfo)
                     if (not (xa_sb_has_p(("__data_type:" + tname), stbl) is None)):
                         raise RuntimeError(("Data error: duplicate data type " + tname))
+                    elif (not (xa_sb_has_p(("__typ_decl:" + tname), stbl) is None)):
+                        raise RuntimeError(("Data error: type " + (tname + " conflicts with existing struct type")))
                     else:
                         base = xa_data_alloc_base_tag(tname, stbl)
                         st0 = xa_avl_put(("__data_base:" + str(base)), tname, stbl)
@@ -5414,9 +5447,11 @@ def xa_mac_parse_recv_raw(clauses, seen_after, pcls, after_spec):
             raise RuntimeError("recv-match: expected at least one clause")
         else:
             return [reverse(pcls), seen_after, after_spec]
+    elif (pairp(clauses) is None):
+        raise RuntimeError("Malformed recv-match: improper argument list")
     else:
         cl = head(clauses)
-        if (pairp(cl) is None):
+        if ((pairp(cl) is None) or (xa_proper_list_p(cl) is None)):
             raise RuntimeError("recv-match: invalid clause")
         elif al_truthy(seen_after):
             raise RuntimeError("recv-match: :after clause must be last")
@@ -6538,6 +6573,24 @@ def xa_chk_push_exprs(xs, istop, acc):
     else:
         return cons(cons(xs, istop), acc)
 
+# Pushes all elements of a proper expression list onto the validation worklist, rejecting dotted tails.
+def xa_chk_push_proper_list(xs, acc):
+    if (xs is None):
+        return acc
+    elif pairp(xs):
+        return xa_chk_push_proper_list(tail(xs), cons(head(xs), acc))
+    else:
+        raise RuntimeError("Malformed expression: improper argument list")
+
+# Pushes expressions of a proper list tagged with top-level flag onto the validation stack, rejecting dotted tails.
+def xa_chk_push_proper_exprs(xs, istop, acc):
+    if (xs is None):
+        return acc
+    elif pairp(xs):
+        return xa_chk_push_proper_exprs(tail(xs), istop, cons(cons(head(xs), istop), acc))
+    else:
+        raise RuntimeError("Malformed expression: improper argument list")
+
 # Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols.
 def xa_chk_decl_loop(dstk):
     if (dstk is None):
@@ -6868,7 +6921,7 @@ def xa_chk_plen(xs, n):
 
 # Identifies special forms whose argument list shape and arity are strictly checked before expansion.
 def xa_chk_shape_special_p(hn):
-    return xa_str_in(hn, "if", "let", "par-let", "let*", "quote", "setq", "while", "lambda", "bind", "mv-let", "case", "cond", "defvar", "match", "def", "defun", "def-", "defun-local", "return-val", "progn", "and", "or", "with-arena", "catch-return", "values", "future", "->>", "quasiquote", "unquote", "unquote-splicing")
+    return xa_str_in(hn, "if", "let", "par-let", "let*", "quote", "setq", "while", "lambda", "bind", "mv-let", "case", "cond", "defvar", "match", "recv-match", "def", "defun", "def-", "defun-local", "return-val", "progn", "and", "or", "with-arena", "catch-return", "values", "future", "->>", "quasiquote", "unquote", "unquote-splicing")
 
 # Validates that a `let`/`let*`/`par-let` binding list is a proper list of 2-element `(binder init)` pairs.
 def xa_chk_shape_let_bnds(bnds, hn):
@@ -6963,6 +7016,11 @@ def xa_chk_shape_form_b(hn, args, n):
             raise RuntimeError("match requires a scrutinee expression")
         else:
             return xa_chk_shape_match_cls(tail(args))
+    elif al_equal(hn, "recv-match"):
+        if (n < 1):
+            raise RuntimeError("recv-match: expected at least one clause")
+        else:
+            return xa_chk_shape_match_cls(args)
     elif (al_equal(hn, "def") or
         al_equal(hn, "defun") or
         al_equal(hn, "def-") or
@@ -7253,7 +7311,7 @@ def xa_chk_internal_form_b(hd, hn, args, istop, rem, allow_stash):
     elif (al_truthy(istop) and al_equal(hn, "export")):
         return xa_check_internal_loop(xa_chk_syms_or_exprs(args, None, rem), allow_stash)
     else:
-        return xa_check_internal_loop(xa_chk_push_exprs(args, None, rem), allow_stash)
+        return xa_check_internal_loop(xa_chk_push_proper_exprs(args, None, rem), allow_stash)
 
 # Explicit-stack driver checking all user forms for malformed special forms, duplicate binders, and
 # forbidden `__xa_*` ops.
@@ -7278,7 +7336,7 @@ def xa_check_internal_loop(stk, allow_stash):
             if symbolp(hd):
                 return xa_chk_internal_form(hd, string_downcase(str(hd)), tail(expr), istop, rem, allow_stash)
             else:
-                return xa_check_internal_loop(xa_chk_push_exprs(expr, None, rem), allow_stash)
+                return xa_check_internal_loop(xa_chk_push_proper_exprs(expr, None, rem), allow_stash)
 
 # Preflight gate ensuring forms contain no malformed special forms, duplicate binders, or internal ops
 # (optionally allowing host stash ops in trusted evaluator builds).
@@ -13243,11 +13301,11 @@ def xa_fe_scan_expr(stk, flags):
                     raw = str(hd)
                     n = al_len(raw)
                     if al_num_eq(n, 0):
-                        return xa_fe_scan_expr(xa_chk_push_list(args, rem), flags)
+                        return xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), flags)
                     elif al_num_eq(al_at(raw, 0), 95):
                         return xa_fe_scan_expr(rem, xa_fe_scan_form(hd, string_downcase(raw), args, None, None, flags))
                     elif ((n < 2) or (n > 16)):
-                        return xa_fe_scan_expr(xa_chk_push_list(args, rem), flags)
+                        return xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), flags)
                     else:
                         __xar_case_k_2 = al_at(raw, 0)
                         if al_equal(__xar_case_k_2, 65) or al_equal(__xar_case_k_2, 66) or al_equal(__xar_case_k_2, 67) or al_equal(__xar_case_k_2, 68) or al_equal(__xar_case_k_2, 69) or al_equal(__xar_case_k_2, 70) or al_equal(__xar_case_k_2, 73) or al_equal(__xar_case_k_2, 76) or al_equal(__xar_case_k_2, 77) or al_equal(__xar_case_k_2, 79) or al_equal(__xar_case_k_2, 80) or al_equal(__xar_case_k_2, 81) or al_equal(__xar_case_k_2, 82) or al_equal(__xar_case_k_2, 83) or al_equal(__xar_case_k_2, 85) or al_equal(__xar_case_k_2, 86) or al_equal(__xar_case_k_2, 87):
@@ -13256,11 +13314,11 @@ def xa_fe_scan_expr(stk, flags):
                             if al_truthy(xa_str_has_upper_p(raw, 1, n)):
                                 return xa_fe_scan_expr(rem, xa_fe_scan_form(hd, string_downcase(raw), args, None, None, flags))
                             else:
-                                return xa_fe_scan_expr(xa_chk_push_list(args, rem), flags)
+                                return xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), flags)
                         else:
-                            return xa_fe_scan_expr(xa_chk_push_list(args, rem), flags)
+                            return xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), flags)
             else:
-                return xa_fe_scan_expr(xa_chk_push_list(expr, rem), flags)
+                return xa_fe_scan_expr(xa_chk_push_proper_list(expr, rem), flags)
 
 # Fused frontend validator/scanner for top-level `def`/`defun` forms checking internal ops, types, and pass-need flags.
 def xa_fe_scan_defun(hn, args, rem, flags):
@@ -13425,11 +13483,11 @@ def xa_fe_scan_form_b(hd, hn, args, istop, rem, flags):
         al_equal(hn, "unquote") or
         al_equal(hn, "unquote-splicing") or
         (al_equal(hn, "map") and al_truthy(xa_mac_even_len_p(args)))):
-        return xa_fe_scan_loop(xa_chk_push_exprs(args, None, rem), xa_fe_flag_set(flags, 4, True))
+        return xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), xa_fe_flag_set(flags, 4, True))
     elif al_equal(hn, "with-arena"):
-        return xa_fe_scan_loop(xa_chk_push_exprs(args, None, rem), xa_fe_flag_set(flags, 8, True))
+        return xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), xa_fe_flag_set(flags, 8, True))
     else:
-        return xa_fe_scan_loop(xa_chk_push_exprs(args, None, rem), flags)
+        return xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), flags)
 
 # Runs shape, duplicate-binder, and fused frontend checks on one compound form.
 def xa_fe_scan_form(hd, hn, args, istop, rem, flags):
@@ -13510,11 +13568,11 @@ def xa_fe_scan_loop(stk, flags):
                     raw = str(hd)
                     n = al_len(raw)
                     if ((n > 0) and (not al_num_eq(al_at(raw, 0), 95)) and (xa_str_has_upper_p(raw, 0, n) is None)):
-                        return xa_fe_scan_loop(xa_chk_push_exprs(args, None, rem), flags)
+                        return xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), flags)
                     else:
                         return xa_fe_scan_form(hd, string_downcase(raw), args, istop, rem, flags)
             else:
-                return xa_fe_scan_loop(xa_chk_push_exprs(expr, None, rem), flags)
+                return xa_fe_scan_loop(xa_chk_push_proper_exprs(expr, None, rem), flags)
 
 # Entry point executing the fused frontend validation and feature-flag scan (flag bit 8 allows host stash ops).
 def xa_fe_scan_forms_opts(forms, allow_stash):

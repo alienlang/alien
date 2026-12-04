@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k
+;; Dotted call expressions must fail with a syntax error instead of crashing xa-mac-has-match-loop/xa-rev-prepend.
+(def main () (+ 1 . 2))

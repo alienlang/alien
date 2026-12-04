@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1888 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1891 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -3166,10 +3166,23 @@ func xaMacBndVar(b any) any {
 func xaMacEvenLenP(xs any) any {
 	if (xs == nil) {
 		return true
-	} else if (alTail(xs) == nil) {
+	} else if (pairp(xs) == nil) {
+		return nil
+	} else if (pairp(alTail(xs)) == nil) {
 		return nil
 	} else {
 		return xaMacEvenLenP(alTail(alTail(xs)))
+	}
+}
+
+// Reverses elements of `xs` onto `acc`, tolerating improper dotted tails without crashing.
+func xaRevPrependSafe(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else if pairp(xs) {
+		return xaRevPrependSafe(alTail(xs), alCons(alHead(xs), acc))
+	} else {
+		return alCons(xs, acc)
 	}
 }
 
@@ -3203,21 +3216,35 @@ func xaMacHasMatchStr(hn any, args any, rem any) any {
 	} else if (alEqual(hn, "map") && alTruthy(xaMacEvenLenP(args))) {
 		return true
 	} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
-		if alTruthy(xaMacBndsTypedP(alHead(args))) {
+		if (pairp(args) == nil) {
+			return xaMacHasMatchLoop(rem)
+		} else if alTruthy(xaMacBndsTypedP(alHead(args))) {
 			return true
 		} else {
-			return xaMacHasMatchLoop(xaRevPrepend(alTail(args), xaPushMcRhssSafe(alHead(args), rem)))
+			return xaMacHasMatchLoop(xaRevPrependSafe(alTail(args), xaPushMcRhssSafe(alHead(args), rem)))
 		}
 	} else if (alEqual(hn, "mv-let") || alEqual(hn, "lambda")) {
-		return xaMacHasMatchLoop(xaRevPrepend(alTail(args), rem))
+		if (pairp(args) == nil) {
+			return xaMacHasMatchLoop(rem)
+		} else {
+			return xaMacHasMatchLoop(xaRevPrependSafe(alTail(args), rem))
+		}
 	} else if alEqual(hn, "case") {
-		return xaMacHasMatchLoop(alCons(alHead(args), xaRefScanPushCase(alTail(args), rem)))
+		if (pairp(args) == nil) {
+			return xaMacHasMatchLoop(rem)
+		} else {
+			return xaMacHasMatchLoop(alCons(alHead(args), xaRefScanPushCase(alTail(args), rem)))
+		}
 	} else if alEqual(hn, "cond") {
 		return xaMacHasMatchLoop(xaLeafCondPush(args, rem))
 	} else if alEqual(hn, "__xa_setq") {
-		return xaMacHasMatchLoop(alCons(nth(1, args), rem))
+		if (pairp(args) && pairp(alTail(args))) {
+			return xaMacHasMatchLoop(alCons(nth(1, args), rem))
+		} else {
+			return xaMacHasMatchLoop(rem)
+		}
 	} else {
-		return xaMacHasMatchLoop(xaRevPrepend(args, rem))
+		return xaMacHasMatchLoop(xaRevPrependSafe(args, rem))
 	}
 }
 
@@ -3234,7 +3261,7 @@ func xaMacHasMatchLoop(stk any) any {
 			hd := alHead(expr)
 			args := alTail(expr)
 			if (symbolp(hd) == nil) {
-				return xaMacHasMatchLoop(xaRevPrepend(expr, rem))
+				return xaMacHasMatchLoop(xaRevPrependSafe(expr, rem))
 			} else {
 				__xar_case_k := hd
 				switch __xar_case_k {
@@ -3246,25 +3273,35 @@ func xaMacHasMatchLoop(stk any) any {
 					if alTruthy(xaMacEvenLenP(args)) {
 						return true
 					} else {
-						return xaMacHasMatchLoop(xaRevPrepend(args, rem))
+						return xaMacHasMatchLoop(xaRevPrependSafe(args, rem))
 					}
 				case alSym("let"), alSym("let*"):
-					if alTruthy(xaMacBndsTypedP(alHead(args))) {
+					if (pairp(args) == nil) {
+						return xaMacHasMatchLoop(rem)
+					} else if alTruthy(xaMacBndsTypedP(alHead(args))) {
 						return true
 					} else {
-						return xaMacHasMatchLoop(xaRevPrepend(alTail(args), xaPushMcRhssSafe(alHead(args), rem)))
+						return xaMacHasMatchLoop(xaRevPrependSafe(alTail(args), xaPushMcRhssSafe(alHead(args), rem)))
 					}
 				case alSym("mv-let"), alSym("lambda"):
-					return xaMacHasMatchLoop(xaRevPrepend(alTail(args), rem))
+					if (pairp(args) == nil) {
+						return xaMacHasMatchLoop(rem)
+					} else {
+						return xaMacHasMatchLoop(xaRevPrependSafe(alTail(args), rem))
+					}
 				case alSym("case"):
-					return xaMacHasMatchLoop(alCons(alHead(args), xaRefScanPushCase(alTail(args), rem)))
+					if (pairp(args) == nil) {
+						return xaMacHasMatchLoop(rem)
+					} else {
+						return xaMacHasMatchLoop(alCons(alHead(args), xaRefScanPushCase(alTail(args), rem)))
+					}
 				case alSym("cond"):
 					return xaMacHasMatchLoop(xaLeafCondPush(args, rem))
 				default:
 					raw := alStr(hd)
 					n := alLen(raw)
 					if ((n < 3) || (n > 16)) {
-						return xaMacHasMatchLoop(xaRevPrepend(args, rem))
+						return xaMacHasMatchLoop(xaRevPrependSafe(args, rem))
 					} else {
 						__xar_case_k_2 := alAt(raw, 0)
 						switch __xar_case_k_2 {
@@ -3274,10 +3311,10 @@ func xaMacHasMatchLoop(stk any) any {
 							if alTruthy(xaStrHasUpperP(raw, 1, n)) {
 								return xaMacHasMatchStr(stringDowncase(raw), args, rem)
 							} else {
-								return xaMacHasMatchLoop(xaRevPrepend(args, rem))
+								return xaMacHasMatchLoop(xaRevPrependSafe(args, rem))
 							}
 						default:
-							return xaMacHasMatchLoop(xaRevPrepend(args, rem))
+							return xaMacHasMatchLoop(xaRevPrependSafe(args, rem))
 						}
 					}
 				}
@@ -3946,6 +3983,15 @@ func xaMacCollectHdrs(forms any, stbl any, alltp any) any {
 					hinfo := xaParseTypeHdr(nth(1, f), "Struct error")
 					nstr := nth(0, hinfo)
 					_bchk := xaChkUserTypeName(nstr, "Struct error")
+					_dupchk := func() any {
+						if (!(xaSbHasP(alCat("__data_type:", nstr), stbl) == nil)) {
+							panic(alCat("Struct error: type ", alCat(nstr, " conflicts with existing data type")))
+						} else if (!(xaSbHasP(alCat("__typ_decl:", nstr), stbl) == nil)) {
+							panic(alCat("Struct error: duplicate struct type ", nstr))
+						} else {
+							return true
+						}
+					}()
 					ntparams := nth(1, hinfo)
 					tparams := nth(2, hinfo)
 					st1 := xaAvlPut(alCat("__typ_decl:", nstr), []any{nil, ntparams, tparams}, stbl)
@@ -3962,6 +4008,8 @@ func xaMacCollectHdrs(forms any, stbl any, alltp any) any {
 					tparams := nth(2, hinfo)
 					if (!(xaSbHasP(alCat("__data_type:", tname), stbl) == nil)) {
 						panic(alCat("Data error: duplicate data type ", tname))
+					} else if (!(xaSbHasP(alCat("__typ_decl:", tname), stbl) == nil)) {
+						panic(alCat("Data error: type ", alCat(tname, " conflicts with existing struct type")))
 					} else {
 						base := xaDataAllocBaseTag(tname, stbl)
 						st0 := xaAvlPut(alCat("__data_base:", alStr(base)), tname, stbl)
@@ -6908,9 +6956,11 @@ func xaMacParseRecvRaw(clauses any, seenAfter any, pcls any, afterSpec any) any 
 		} else {
 			return []any{reverse(pcls), seenAfter, afterSpec}
 		}
+	} else if (pairp(clauses) == nil) {
+		panic("Malformed recv-match: improper argument list")
 	} else {
 		cl := alHead(clauses)
-		if (pairp(cl) == nil) {
+		if ((pairp(cl) == nil) || (xaProperListP(cl) == nil)) {
 			panic("recv-match: invalid clause")
 		} else if alTruthy(seenAfter) {
 			panic("recv-match: :after clause must be last")
@@ -8371,6 +8421,28 @@ func xaChkPushExprs(xs any, istop any, acc any) any {
 	}
 }
 
+// Pushes all elements of a proper expression list onto the validation worklist, rejecting dotted tails.
+func xaChkPushProperList(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else if pairp(xs) {
+		return xaChkPushProperList(alTail(xs), alCons(alHead(xs), acc))
+	} else {
+		panic("Malformed expression: improper argument list")
+	}
+}
+
+// Pushes expressions of a proper list tagged with top-level flag onto the validation stack, rejecting dotted tails.
+func xaChkPushProperExprs(xs any, istop any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else if pairp(xs) {
+		return xaChkPushProperExprs(alTail(xs), istop, alCons(alCons(alHead(xs), istop), acc))
+	} else {
+		panic("Malformed expression: improper argument list")
+	}
+}
+
 // Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols.
 func xaChkDeclLoop(dstk any) any {
 	if (dstk == nil) {
@@ -8792,6 +8864,7 @@ func xaChkShapeSpecialP(hn any) any {
 		"cond",
 		"defvar",
 		"match",
+		"recv-match",
 		"def",
 		"defun",
 		"def-",
@@ -8922,6 +8995,12 @@ func xaChkShapeFormB(hn any, args any, n any) any {
 			panic("match requires a scrutinee expression")
 		} else {
 			return xaChkShapeMatchCls(alTail(args))
+		}
+	} else if alEqual(hn, "recv-match") {
+		if (n < 1) {
+			panic("recv-match: expected at least one clause")
+		} else {
+			return xaChkShapeMatchCls(args)
 		}
 	} else if (alEqual(hn, "def") ||
 		alEqual(hn, "defun") ||
@@ -9258,7 +9337,7 @@ func xaChkInternalFormB(hd any, hn any, args any, istop any, rem any, allowStash
 	} else if (alTruthy(istop) && alEqual(hn, "export")) {
 		return xaCheckInternalLoop(xaChkSymsOrExprs(args, nil, rem), allowStash)
 	} else {
-		return xaCheckInternalLoop(xaChkPushExprs(args, nil, rem), allowStash)
+		return xaCheckInternalLoop(xaChkPushProperExprs(args, nil, rem), allowStash)
 	}
 }
 
@@ -9286,7 +9365,7 @@ func xaCheckInternalLoop(stk any, allowStash any) any {
 			if symbolp(hd) {
 				return xaChkInternalForm(hd, stringDowncase(alStr(hd)), alTail(expr), istop, rem, allowStash)
 			} else {
-				return xaCheckInternalLoop(xaChkPushExprs(expr, nil, rem), allowStash)
+				return xaCheckInternalLoop(xaChkPushProperExprs(expr, nil, rem), allowStash)
 			}
 		}
 	}
@@ -16803,11 +16882,11 @@ func xaFeScanExpr(stk any, flags any) any {
 					raw := alStr(hd)
 					n := alLen(raw)
 					if (n == 0) {
-						return xaFeScanExpr(xaChkPushList(args, rem), flags)
+						return xaFeScanExpr(xaChkPushProperList(args, rem), flags)
 					} else if (alAt(raw, 0) == 95) {
 						return xaFeScanExpr(rem, xaFeScanForm(hd, stringDowncase(raw), args, nil, nil, flags))
 					} else if ((n < 2) || (n > 16)) {
-						return xaFeScanExpr(xaChkPushList(args, rem), flags)
+						return xaFeScanExpr(xaChkPushProperList(args, rem), flags)
 					} else {
 						__xar_case_k_2 := alAt(raw, 0)
 						switch __xar_case_k_2 {
@@ -16817,15 +16896,15 @@ func xaFeScanExpr(stk any, flags any) any {
 							if alTruthy(xaStrHasUpperP(raw, 1, n)) {
 								return xaFeScanExpr(rem, xaFeScanForm(hd, stringDowncase(raw), args, nil, nil, flags))
 							} else {
-								return xaFeScanExpr(xaChkPushList(args, rem), flags)
+								return xaFeScanExpr(xaChkPushProperList(args, rem), flags)
 							}
 						default:
-							return xaFeScanExpr(xaChkPushList(args, rem), flags)
+							return xaFeScanExpr(xaChkPushProperList(args, rem), flags)
 						}
 					}
 				}
 			} else {
-				return xaFeScanExpr(xaChkPushList(expr, rem), flags)
+				return xaFeScanExpr(xaChkPushProperList(expr, rem), flags)
 			}
 		}
 	}
@@ -17017,11 +17096,11 @@ func xaFeScanFormB(hd any, hn any, args any, istop any, rem any, flags any) any 
 		alEqual(hn, "unquote") ||
 		alEqual(hn, "unquote-splicing") ||
 		(alEqual(hn, "map") && alTruthy(xaMacEvenLenP(args)))) {
-		return xaFeScanLoop(xaChkPushExprs(args, nil, rem), xaFeFlagSet(flags, 4, true))
+		return xaFeScanLoop(xaChkPushProperExprs(args, nil, rem), xaFeFlagSet(flags, 4, true))
 	} else if alEqual(hn, "with-arena") {
-		return xaFeScanLoop(xaChkPushExprs(args, nil, rem), xaFeFlagSet(flags, 8, true))
+		return xaFeScanLoop(xaChkPushProperExprs(args, nil, rem), xaFeFlagSet(flags, 8, true))
 	} else {
-		return xaFeScanLoop(xaChkPushExprs(args, nil, rem), flags)
+		return xaFeScanLoop(xaChkPushProperExprs(args, nil, rem), flags)
 	}
 }
 
@@ -17116,13 +17195,13 @@ func xaFeScanLoop(stk any, flags any) any {
 					raw := alStr(hd)
 					n := alLen(raw)
 					if ((n > 0) && (!(alAt(raw, 0) == 95)) && (xaStrHasUpperP(raw, 0, n) == nil)) {
-						return xaFeScanLoop(xaChkPushExprs(args, nil, rem), flags)
+						return xaFeScanLoop(xaChkPushProperExprs(args, nil, rem), flags)
 					} else {
 						return xaFeScanForm(hd, stringDowncase(raw), args, istop, rem, flags)
 					}
 				}
 			} else {
-				return xaFeScanLoop(xaChkPushExprs(expr, nil, rem), flags)
+				return xaFeScanLoop(xaChkPushProperExprs(expr, nil, rem), flags)
 			}
 		}
 	}

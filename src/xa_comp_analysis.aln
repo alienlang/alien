@@ -1828,8 +1828,16 @@
 (def xa-mac-even-len-p (xs)
   (cond
     ((null xs) t)
-    ((null (cdr xs)) nil)
+    ((null (pairp xs)) nil)
+    ((null (pairp (cdr xs))) nil)
     (t (xa-mac-even-len-p (cdr (cdr xs))))))
+
+;; Reverses elements of `xs` onto `acc`, tolerating improper dotted tails without crashing.
+(def xa-rev-prepend-safe (xs acc)
+  (cond
+    ((null xs) acc)
+    ((pairp xs) (xa-rev-prepend-safe (cdr xs) (cons (car xs) acc)))
+    (t (cons xs acc))))
 
 ;; Desugars alternating key/value pairs from `(map ...)` into nested `(map-put ...)` calls.
 (def xa-mac-build-map-put (kvs acc)
@@ -1857,18 +1865,26 @@
      (xa-mac-has-match-loop rem))
     ((and (equal hn "map") (xa-mac-even-len-p args)) t)
     ((or (equal hn "let") (equal hn "let*"))
-     (if (xa-mac-bnds-typed-p (car args))
-       t
-       (xa-mac-has-match-loop (xa-rev-prepend (cdr args) (xa-push-mc-rhss-safe (car args) rem)))))
+     (cond
+       ((null (pairp args)) (xa-mac-has-match-loop rem))
+       ((xa-mac-bnds-typed-p (car args)) t)
+       (t
+        (xa-mac-has-match-loop (xa-rev-prepend-safe (cdr args) (xa-push-mc-rhss-safe (car args) rem))))))
     ((or (equal hn "mv-let") (equal hn "lambda"))
-     (xa-mac-has-match-loop (xa-rev-prepend (cdr args) rem)))
+     (if (null (pairp args))
+       (xa-mac-has-match-loop rem)
+       (xa-mac-has-match-loop (xa-rev-prepend-safe (cdr args) rem))))
     ((equal hn "case")
-     (xa-mac-has-match-loop (cons (car args) (xa-ref-scan-push-case (cdr args) rem))))
+     (if (null (pairp args))
+       (xa-mac-has-match-loop rem)
+       (xa-mac-has-match-loop (cons (car args) (xa-ref-scan-push-case (cdr args) rem)))))
     ((equal hn "cond")
      (xa-mac-has-match-loop (xa-leaf-cond-push args rem)))
     ((equal hn "__xa_setq")
-     (xa-mac-has-match-loop (cons (nth 1 args) rem)))
-    (t (xa-mac-has-match-loop (xa-rev-prepend args rem)))))
+     (if (and (pairp args) (pairp (cdr args)))
+       (xa-mac-has-match-loop (cons (nth 1 args) rem))
+       (xa-mac-has-match-loop rem)))
+    (t (xa-mac-has-match-loop (xa-rev-prepend-safe args rem)))))
 
 ;; Fast-path scan detecting whether an AST contains sugar forms (`match`, `bind`, `->>`, quasiquote, typed `let`, etc.).
 (def xa-mac-has-match-loop (stk)
@@ -1881,31 +1897,39 @@
         (let* ((hd (car expr))
                (args (cdr expr)))
           (if (null (symbolp hd))
-            (xa-mac-has-match-loop (xa-rev-prepend expr rem))
+            (xa-mac-has-match-loop (xa-rev-prepend-safe expr rem))
             (case hd
               ((match bind recv-match par-let future ->> quasiquote unquote unquote-splicing) t)
               (quote (xa-mac-has-match-loop rem))
-              (map (if (xa-mac-even-len-p args) t (xa-mac-has-match-loop (xa-rev-prepend args rem))))
+              (map (if (xa-mac-even-len-p args) t (xa-mac-has-match-loop (xa-rev-prepend-safe args rem))))
               ((let let*)
-               (if (xa-mac-bnds-typed-p (car args))
-                 t
-                 (xa-mac-has-match-loop (xa-rev-prepend (cdr args) (xa-push-mc-rhss-safe (car args) rem)))))
-              ((mv-let lambda) (xa-mac-has-match-loop (xa-rev-prepend (cdr args) rem)))
-              (case (xa-mac-has-match-loop (cons (car args) (xa-ref-scan-push-case (cdr args) rem))))
+                (cond
+                  ((null (pairp args)) (xa-mac-has-match-loop rem))
+                  ((xa-mac-bnds-typed-p (car args)) t)
+                  (t
+                   (xa-mac-has-match-loop (xa-rev-prepend-safe (cdr args) (xa-push-mc-rhss-safe (car args) rem))))))
+              ((mv-let lambda)
+               (if (null (pairp args))
+                 (xa-mac-has-match-loop rem)
+                 (xa-mac-has-match-loop (xa-rev-prepend-safe (cdr args) rem))))
+              (case
+               (if (null (pairp args))
+                 (xa-mac-has-match-loop rem)
+                 (xa-mac-has-match-loop (cons (car args) (xa-ref-scan-push-case (cdr args) rem)))))
               (cond (xa-mac-has-match-loop (xa-leaf-cond-push args rem)))
               (else
                (let* ((raw (str hd))
                       (n (len raw)))
                  (if (or (fx< n 3) (fx> n 16))
-                   (xa-mac-has-match-loop (xa-rev-prepend args rem))
+                   (xa-mac-has-match-loop (xa-rev-prepend-safe args rem))
                    (case (at raw 0)
                      ((95 66 67 70 76 77 80 81 82 85)
                       (xa-mac-has-match-str (string-downcase raw) args rem))
                      ((98 99 102 108 109 112 113 114 117)
                       (if (xa-str-has-upper-p raw 1 n)
                         (xa-mac-has-match-str (string-downcase raw) args rem)
-                        (xa-mac-has-match-loop (xa-rev-prepend args rem))))
-                     (else (xa-mac-has-match-loop (xa-rev-prepend args rem))))))))))))))
+                        (xa-mac-has-match-loop (xa-rev-prepend-safe args rem))))
+                     (else (xa-mac-has-match-loop (xa-rev-prepend-safe args rem))))))))))))))
 
 ;; Checks whether a `defun` signature tail begins with `-> <ret-type>` followed by body forms.
 (def xa-defun-has-ret-p (rest)
@@ -2347,6 +2371,13 @@
                (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
                       (nstr (nth 0 hinfo))
                       (_bchk (xa-chk-user-type-name nstr "Struct error"))
+                      (_dupchk
+                        (cond
+                          ((not (null (xa-sb-has-p (cat "__data_type:" nstr) stbl)))
+                           (error (cat "Struct error: type " (cat nstr " conflicts with existing data type"))))
+                          ((not (null (xa-sb-has-p (cat "__typ_decl:" nstr) stbl)))
+                           (error (cat "Struct error: duplicate struct type " nstr)))
+                          (t t)))
                       (ntparams (nth 1 hinfo))
                       (tparams (nth 2 hinfo))
                       (st1 (xa-avl-put (cat "__typ_decl:" nstr) (list nil ntparams tparams) stbl)))
@@ -2359,13 +2390,17 @@
                       (_bchk (xa-chk-user-type-name tname "Data error"))
                       (ntparams (nth 1 hinfo))
                       (tparams (nth 2 hinfo)))
-                 (if (not (null (xa-sb-has-p (cat "__data_type:" tname) stbl)))
-                   (error (cat "Data error: duplicate data type " tname))
-                   (let* ((base (xa-data-alloc-base-tag tname stbl))
-                          (st0 (xa-avl-put (cat "__data_base:" (str base)) tname stbl))
-                          (st1 (xa-avl-put (cat "__data_type:" tname) (list tname base nil ntparams tparams nil) st0))
-                          (st2 (xa-avl-put (cat "__typ_decl:" tname) (list t ntparams tparams) st1)))
-                     (xa-mac-collect-hdrs (cdr forms) st2 (xa-str-list-to-avl tparams alltp)))))))
+                 (cond
+                   ((not (null (xa-sb-has-p (cat "__data_type:" tname) stbl)))
+                    (error (cat "Data error: duplicate data type " tname)))
+                   ((not (null (xa-sb-has-p (cat "__typ_decl:" tname) stbl)))
+                    (error (cat "Data error: type " (cat tname " conflicts with existing struct type"))))
+                   (t
+                    (let* ((base (xa-data-alloc-base-tag tname stbl))
+                           (st0 (xa-avl-put (cat "__data_base:" (str base)) tname stbl))
+                           (st1 (xa-avl-put (cat "__data_type:" tname) (list tname base nil ntparams tparams nil) st0))
+                           (st2 (xa-avl-put (cat "__typ_decl:" tname) (list t ntparams tparams) st1)))
+                      (xa-mac-collect-hdrs (cdr forms) st2 (xa-str-list-to-avl tparams alltp))))))))
             ((equal hn "__xa_struct_meta")
              (let* ((nstr (nth 1 f))
                     (ntparams (if (and (pairp (cdr (cdr (cdr (cdr f))))) (numberp (nth 4 f))) (nth 4 f) 0))
@@ -4270,36 +4305,41 @@
 
 ;; Parses `recv-match` clauses (patterns, `:when` guards, and final `((:after ms) ...)` timeout) with syntax checks.
 (def xa-mac-parse-recv-raw (clauses seen-after pcls after-spec)
-  (if (null clauses)
-    (if (and (null pcls) (null seen-after))
-      (error "recv-match: expected at least one clause")
-      (list (reverse pcls) seen-after after-spec))
-    (let ((cl (car clauses)))
-      (cond
-        ((null (pairp cl)) (error "recv-match: invalid clause"))
-        (seen-after (error "recv-match: :after clause must be last"))
-        (t
-         (let ((c0 (car cl)))
-           (cond
-             ((and (symbolp c0) (equal (string-downcase (str c0)) ":after"))
-              (error "recv-match: :after clause must be ((:after timeout-ms) body...)"))
-             ((and (pairp c0)
-                (symbolp (car c0))
-                (equal (string-downcase (str (car c0))) ":after"))
-              (if (or (null (pairp (cdr c0))) (not (null (cdr (cdr c0)))))
-                (error "recv-match: :after expects 1 timeout expression")
-                (xa-mac-parse-recv-raw (cdr clauses) t pcls (cons (nth 1 c0) (cdr cl)))))
-             (t
-              (let ((crest (cdr cl)))
-                (if (and (pairp crest)
-                      (symbolp (car crest))
-                      (equal (string-downcase (str (car crest))) ":when"))
-                  (if (null (pairp (cdr crest)))
-                    (error "recv-match: :when expects guard expression")
-                    (let ((item (list (xa-mac-norm-top-else c0) t (nth 1 crest) (cdr (cdr crest)))))
-                      (xa-mac-parse-recv-raw (cdr clauses) nil (cons item pcls) after-spec)))
-                  (let ((item (list (xa-mac-norm-top-else c0) nil t crest)))
-                    (xa-mac-parse-recv-raw (cdr clauses) nil (cons item pcls) after-spec))))))))))))
+  (cond
+    ((null clauses)
+     (if (and (null pcls) (null seen-after))
+       (error "recv-match: expected at least one clause")
+       (list (reverse pcls) seen-after after-spec)))
+    ((null (pairp clauses))
+     (error "Malformed recv-match: improper argument list"))
+    (t
+     (let ((cl (car clauses)))
+       (cond
+         ((or (null (pairp cl)) (null (xa-proper-list-p cl)))
+          (error "recv-match: invalid clause"))
+         (seen-after (error "recv-match: :after clause must be last"))
+         (t
+          (let ((c0 (car cl)))
+            (cond
+              ((and (symbolp c0) (equal (string-downcase (str c0)) ":after"))
+               (error "recv-match: :after clause must be ((:after timeout-ms) body...)"))
+              ((and (pairp c0)
+                 (symbolp (car c0))
+                 (equal (string-downcase (str (car c0))) ":after"))
+               (if (or (null (pairp (cdr c0))) (not (null (cdr (cdr c0)))))
+                 (error "recv-match: :after expects 1 timeout expression")
+                 (xa-mac-parse-recv-raw (cdr clauses) t pcls (cons (nth 1 c0) (cdr cl)))))
+              (t
+               (let ((crest (cdr cl)))
+                 (if (and (pairp crest)
+                       (symbolp (car crest))
+                       (equal (string-downcase (str (car crest))) ":when"))
+                   (if (null (pairp (cdr crest)))
+                     (error "recv-match: :when expects guard expression")
+                     (let ((item (list (xa-mac-norm-top-else c0) t (nth 1 crest) (cdr (cdr crest)))))
+                       (xa-mac-parse-recv-raw (cdr clauses) nil (cons item pcls) after-spec)))
+                   (let ((item (list (xa-mac-norm-top-else c0) nil t crest)))
+                     (xa-mac-parse-recv-raw (cdr clauses) nil (cons item pcls) after-spec)))))))))))))
 
 ;; Encodes parsed `recv-match` clauses as pseudo-clauses so `xa-mac-rw-clauses` expands guards and bodies uniformly.
 (def xa-mac-recv-to-clauses-loop (pcls acc)
@@ -5182,6 +5222,21 @@
      (xa-chk-push-exprs (cdr xs) istop (cons (cons (car xs) istop) acc)))
     (t (cons (cons xs istop) acc))))
 
+;; Pushes all elements of a proper expression list onto the validation worklist, rejecting dotted tails.
+(def xa-chk-push-proper-list (xs acc)
+  (cond
+    ((null xs) acc)
+    ((pairp xs) (xa-chk-push-proper-list (cdr xs) (cons (car xs) acc)))
+    (t (error "Malformed expression: improper argument list"))))
+
+;; Pushes expressions of a proper list tagged with top-level flag onto the validation stack, rejecting dotted tails.
+(def xa-chk-push-proper-exprs (xs istop acc)
+  (cond
+    ((null xs) acc)
+    ((pairp xs)
+     (xa-chk-push-proper-exprs (cdr xs) istop (cons (cons (car xs) istop) acc)))
+    (t (error "Malformed expression: improper argument list"))))
+
 ;; Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols.
 (def xa-chk-decl-loop (dstk)
   (if (null dstk)
@@ -5463,7 +5518,7 @@
 (def xa-chk-shape-special-p (hn)
   (xa-str-in hn
     "if" "let" "par-let" "let*" "quote" "setq" "while" "lambda" "bind" "mv-let"
-    "case" "cond" "defvar" "match" "def" "defun" "def-" "defun-local" "return-val"
+    "case" "cond" "defvar" "match" "recv-match" "def" "defun" "def-" "defun-local" "return-val"
     "progn" "and" "or" "with-arena" "catch-return" "values" "future" "->>"
     "quasiquote" "unquote" "unquote-splicing"))
 
@@ -5540,6 +5595,8 @@
        (error "defvar requires name and value")))
     ((equal hn "match")
      (if (< n 1) (error "match requires a scrutinee expression") (xa-chk-shape-match-cls (cdr args))))
+    ((equal hn "recv-match")
+     (if (< n 1) (error "recv-match: expected at least one clause") (xa-chk-shape-match-cls args)))
     ((or (equal hn "def")
        (equal hn "defun")
        (equal hn "def-")
@@ -5747,7 +5804,7 @@
        (xa-check-internal-loop rem allow-stash)))
     ((and istop (equal hn "export"))
      (xa-check-internal-loop (xa-chk-syms-or-exprs args nil rem) allow-stash))
-    (t (xa-check-internal-loop (xa-chk-push-exprs args nil rem) allow-stash))))
+    (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
 
 ;; Explicit-stack driver checking all user forms for malformed special forms, duplicate binders, and
 ;; forbidden `__xa_*` ops.
@@ -5769,7 +5826,7 @@
          (let ((hd (car expr)))
            (if (symbolp hd)
              (xa-chk-internal-form hd (string-downcase (str hd)) (cdr expr) istop rem allow-stash)
-             (xa-check-internal-loop (xa-chk-push-exprs expr nil rem) allow-stash))))))))
+             (xa-check-internal-loop (xa-chk-push-proper-exprs expr nil rem) allow-stash))))))))
 
 ;; Preflight gate ensuring forms contain no malformed special forms, duplicate binders, or internal ops
 ;; (optionally allowing host stash ops in trusted evaluator builds).
@@ -10604,11 +10661,11 @@
                 (let* ((raw (str hd))
                        (n (len raw)))
                   (cond
-                    ((fx= n 0) (xa-fe-scan-expr (xa-chk-push-list args rem) flags))
+                    ((fx= n 0) (xa-fe-scan-expr (xa-chk-push-proper-list args rem) flags))
                     ((fx= (at raw 0) 95)
                      (xa-fe-scan-expr rem (xa-fe-scan-form hd (string-downcase raw) args nil nil flags)))
                     ((or (fx< n 2) (fx> n 16))
-                     (xa-fe-scan-expr (xa-chk-push-list args rem) flags))
+                     (xa-fe-scan-expr (xa-chk-push-proper-list args rem) flags))
                     (t
                      (case (at raw 0)
                        ((65 66 67 68 69 70 73 76 77 79 80 81 82 83 85 86 87)
@@ -10616,9 +10673,9 @@
                        ((97 98 99 100 101 102 105 108 109 111 112 113 114 115 117 118 119)
                         (if (xa-str-has-upper-p raw 1 n)
                           (xa-fe-scan-expr rem (xa-fe-scan-form hd (string-downcase raw) args nil nil flags))
-                          (xa-fe-scan-expr (xa-chk-push-list args rem) flags)))
-                       (else (xa-fe-scan-expr (xa-chk-push-list args rem) flags))))))))
-             (xa-fe-scan-expr (xa-chk-push-list expr rem) flags))))))))
+                          (xa-fe-scan-expr (xa-chk-push-proper-list args rem) flags)))
+                       (else (xa-fe-scan-expr (xa-chk-push-proper-list args rem) flags))))))))
+             (xa-fe-scan-expr (xa-chk-push-proper-list expr rem) flags))))))))
 
 ;; Fused frontend validator/scanner for top-level `def`/`defun` forms checking internal ops, types, and pass-need flags.
 (def xa-fe-scan-defun (hn args rem flags)
@@ -10743,10 +10800,10 @@
        (equal hn "unquote")
        (equal hn "unquote-splicing")
        (and (equal hn "map") (xa-mac-even-len-p args)))
-     (xa-fe-scan-loop (xa-chk-push-exprs args nil rem) (xa-fe-flag-set flags 4 t)))
+     (xa-fe-scan-loop (xa-chk-push-proper-exprs args nil rem) (xa-fe-flag-set flags 4 t)))
     ((equal hn "with-arena")
-     (xa-fe-scan-loop (xa-chk-push-exprs args nil rem) (xa-fe-flag-set flags 8 t)))
-    (t (xa-fe-scan-loop (xa-chk-push-exprs args nil rem) flags))))
+     (xa-fe-scan-loop (xa-chk-push-proper-exprs args nil rem) (xa-fe-flag-set flags 8 t)))
+    (t (xa-fe-scan-loop (xa-chk-push-proper-exprs args nil rem) flags))))
 
 ;; Runs shape, duplicate-binder, and fused frontend checks on one compound form.
 (def xa-fe-scan-form (hd hn args istop rem flags)
@@ -10826,9 +10883,9 @@
                   (if (and (fx> n 0)
                         (not (fx= (at raw 0) 95))
                         (null (xa-str-has-upper-p raw 0 n)))
-                    (xa-fe-scan-loop (xa-chk-push-exprs args nil rem) flags)
+                    (xa-fe-scan-loop (xa-chk-push-proper-exprs args nil rem) flags)
                     (xa-fe-scan-form hd (string-downcase raw) args istop rem flags)))))
-             (xa-fe-scan-loop (xa-chk-push-exprs expr nil rem) flags))))))))
+             (xa-fe-scan-loop (xa-chk-push-proper-exprs expr nil rem) flags))))))))
 
 ;; Entry point executing the fused frontend validation and feature-flag scan (flag bit 8 allows host stash ops).
 (def xa-fe-scan-forms-opts (forms allow-stash)
