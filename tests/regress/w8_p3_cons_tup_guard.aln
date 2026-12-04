@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; W8-Rev-Perf3 MEDIUM: the plain boxed-vector guard emitted a raw `l.load i64 v -5` straight into AIR-H,
+;; which `xa-air-verify-mod` rejected whenever `v` carried a disjoint kind fact such as `(kind pair)` from
+;; `(cons 1 2)` ("Constant offset -5 (width 8) out of bounds for kind pair [-1..15]"). The guard now tests
+;; the vec family with `h.is` and reads the subtag through an `h.refine (kind vec)` justified by that test.
+;; It must still accept only a plain boxed vec (subtag 104): pairs and forged raw structs (subtag 120/152)
+;; have to trap.
+(struct ipt (a i64) (b i64))
+(struct fpt (a f64) (b f64))
+(def- id-any (x) x)
+(def ret-tup () -> (tuple i64 i64) (let ((p (cons 1 2))) (if (null p) (vec 1 2) (id-any p))))
+(def ok-tup () -> (tuple i64 i64) (let ((p (cons 1 2))) (if (null p) (id-any p) (vec 1 2))))
+(def forge-i64 () -> (tuple i64 i64) (id-any (make-ipt 1 2)))
+(def forge-f64 () -> (tuple i64 i64) (id-any (make-fpt 1.5 2.5)))
+;; True when a thunk aborted with a `LispError`. The trap is a type trap in every backend, but the native
+;; runtime renders it "Runtime type error" while `alien-air-eval` renders the AIR trap kind, so the regression
+;; asserts the trap itself and keeps the value shape exact across o1/o2/gc64k/eval/air/air-o2/m4b/a64.
+(def trapped (th) (!try) (let ((r (xa-try th))) (and (vecp r) (eq (at r 0) 'err))))
+(def main () (!try)
+  (list (ok-tup)
+        (trapped (lambda () (ret-tup)))
+        (trapped (lambda () (forge-i64)))
+        (trapped (lambda () (forge-f64)))))
