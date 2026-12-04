@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1052 fns, 0 structs | 142 effectful]
+# [Alien pure view (python) | 1056 fns, 0 structs | 143 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3419,21 +3419,21 @@ def xae_validate_type_expr_list(xs, allow_bang):
 # Validates !-uniqueness annotations (disallowing nested !), return-only (values ...), container arities, and non-type/reserved/wildcard args.
 def xae_validate_type_expr_bangs_in(texpr, allow_bang, allow_val):
     if (texpr is None):
-        if al_truthy(allow_bang):
+        if al_eq(allow_bang, True):
             return True
         else:
             return xae_raise("Type error: invalid type argument nil")
     elif symbolp(texpr):
         s = string_downcase(str(texpr))
         if al_truthy(xae_sym_bang_p(texpr)):
-            if al_truthy(allow_bang):
+            if al_eq(allow_bang, True):
                 xae_check_bang_type(texpr)
                 return True
             else:
                 return xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
         elif (al_equal(s, "?") or al_equal(s, "tuple")):
             return xae_raise(("Type error: invalid type expression " + s))
-        elif (not al_truthy(allow_bang)):
+        elif (not al_eq(allow_bang, True)):
             if (al_equal(s, "values") or
                 al_equal(s, "struct") or
                 al_equal(s, "data") or
@@ -3457,7 +3457,7 @@ def xae_validate_type_expr_bangs_in(texpr, allow_bang, allow_val):
             isb = xae_sym_bang_p(hd)
             s = (xae_check_bang_type(hd) if al_truthy(isb) else string_downcase(str(hd)))
             n = xae_proper_list_len_loop(args, 0)
-            if (al_truthy(isb) and (not al_truthy(allow_bang))):
+            if (al_truthy(isb) and (not al_eq(allow_bang, True))):
                 return xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
             elif (al_truthy(isb) and al_equal(s, "vec")):
                 if (not al_num_eq(n, 1)):
@@ -3518,7 +3518,7 @@ def xae_validate_type_expr_bangs_in(texpr, allow_bang, allow_val):
         else:
             return xae_raise(("Type error: invalid type expression " + xae_format_sexp(texpr)))
     else:
-        if al_truthy(allow_bang):
+        if al_eq(allow_bang, True):
             return xae_raise(("Type error: invalid type expression " + xae_format_sexp(texpr)))
         else:
             return xae_raise(("Type error: invalid type argument " + xae_format_sexp(texpr)))
@@ -4031,6 +4031,14 @@ def xae_validate_and_expand_type(texpr, smap, tpset, effset):
 def xae_validate_and_expand_ret_type(texpr, smap, tpset, effset):
     return xae_validate_and_expand_type_opts(texpr, smap, tpset, effset, True)
 
+# Rejects an alias-expanded top-level `(values ...)` type in a parameter, binding, binder, or field annotation (a slot
+# holds exactly one value) with the compiler's `xa-chk-not-values-type` message; returns `et` otherwise.
+def xae_chk_not_values_type(et):
+    if (pairp(et) and symbolp(head(et)) and al_equal(string_downcase(str(head(et))), "values")):
+        return xae_raise(("Type error: (values ...) is only allowed as a return type, got " + xae_format_sexp(et)))
+    else:
+        return et
+
 # Validates and expands a lambda/bind parameter type annotation while rejecting top-level ! uniqueness and `(values ...)`.
 def xae_validate_type_nobang(texpr, smap, tpset, effset):
     if al_truthy(xae_type_has_top_bang_p(texpr)):
@@ -4111,7 +4119,7 @@ def xae_validate_let_bnds_types(bnds, smap, tpset, effset):
         if (pairp(b) and pairp(tail(b)) and (tail(tail(b)) is None)):
             lhs = head(b)
             if (pairp(lhs) and symbolp(head(lhs)) and pairp(tail(lhs)) and (tail(tail(lhs)) is None)):
-                xae_validate_and_expand_type(head(tail(lhs)), smap, tpset, effset)
+                xae_chk_not_values_type(xae_validate_and_expand_type(head(tail(lhs)), smap, tpset, effset))
             else:
                 True
             xae_validate_expr_types(head(tail(b)), smap, tpset, effset)
@@ -4661,7 +4669,7 @@ def xae_strip_param_types_loop(xs, who: str, smap: XaeSymMap, tpset: XaeStrSet, 
         if symbolp(p):
             return xae_strip_param_types_loop(tail(xs), who, smap, tpset, cons(p, acc))
         elif (pairp(p) and symbolp(head(p)) and pairp(tail(p)) and (tail(tail(p)) is None)):
-            xae_validate_and_expand_type(head(tail(p)), smap, tpset, {})
+            xae_chk_not_values_type(xae_validate_and_expand_type(head(tail(p)), smap, tpset, {}))
             return xae_strip_param_types_loop(tail(xs), who, smap, tpset, cons(head(p), acc))
         else:
             return xae_raise((who + " expects symbol or (name type), got " + xae_format_sexp(p)))
@@ -4682,14 +4690,14 @@ def xae_parse_params_with_reqs_loop(xs, who, smap, tpset, effset, pacc, racc):
         if symbolp(p):
             return xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(p, pacc), racc)
         elif (pairp(p) and symbolp(head(p)) and pairp(tail(p)) and (tail(tail(p)) is None)):
-            xae_validate_and_expand_type(head(tail(p)), smap, tpset, effset)
+            xae_chk_not_values_type(xae_validate_and_expand_type(head(tail(p)), smap, tpset, effset))
             return xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), racc)
         elif (pairp(p) and
             symbolp(head(p)) and
             pairp(tail(p)) and
             pairp(tail(tail(p))) and
             (tail(tail(tail(p))) is None)):
-            xae_validate_and_expand_type(head(tail(p)), smap, tpset, effset)
+            xae_chk_not_values_type(xae_validate_and_expand_type(head(tail(p)), smap, tpset, effset))
             return xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), cons(nth(2, p), racc))
         elif (pairp(p) and (not al_truthy(xae_proper_list_p(p)))):
             return xae_raise("Malformed expression: improper argument list")
@@ -4720,7 +4728,7 @@ def xae_parse_lambda_bind_params_loop(xs, who, smap, tpset, effset, seen, acc):
             if (key in seen):
                 return xae_raise(("Duplicate " + ("parameter " if al_equal(who, "lambda") else "variable ") + str(nm) + " in " + who))
             else:
-                xae_validate_type_nobang(head(tail(p)), smap, tpset, effset)
+                xae_chk_not_values_type(xae_validate_type_nobang(head(tail(p)), smap, tpset, effset))
                 return xae_parse_lambda_bind_params_loop(tail(xs), who, smap, tpset, effset, map_put(seen, key, True), cons(nm, acc))
         else:
             return xae_raise((who + " expects symbol or (name type), got " + xae_format_sexp(p)))
@@ -6532,6 +6540,27 @@ def xae_eval_qq_vec_loop(v, i, n, depth, lenv, genv, acc):
             ev, ng1 = xae_eval_qq(el, depth, lenv, genv)
             return xae_eval_qq_vec_loop(v, al_wrap((i + 1)), n, depth, lenv, ng1, cons(ev, acc))
 
+# Evaluates quasiquoted __xa_vec_lit element list at nesting depth, handling ,@ splicing at depth 0.
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_eval_qq_veclit_loop(xs, depth, lenv, genv, acc):
+    if (xs is None):
+        return (vec(*reverse(acc)), genv)
+    elif (not pairp(xs)):
+        return xae_raise("Malformed vector literal")
+    else:
+        el = head(xs)
+        rest = tail(xs)
+        if (al_num_eq(depth, 0) and pairp(el) and al_eq(head(el), sym("unquote-splicing"))):
+            if (not (pairp(tail(el)) and (tail(tail(el)) is None))):
+                return xae_raise("Malformed unquote-splicing: expects 1 argument")
+            else:
+                sp, ng1 = xae_eval_nt(head(tail(el)), lenv, genv)
+                xae_check_proper_list(sp, "unquote-splicing")
+                return xae_eval_qq_veclit_loop(rest, depth, lenv, ng1, append(reverse(sp), acc))
+        else:
+            ev, ng1 = xae_eval_qq(el, depth, lenv, genv)
+            return xae_eval_qq_veclit_loop(rest, depth, lenv, ng1, cons(ev, acc))
+
 # Evaluates quasiquote templates tracking nesting depth for nested `, ,, and ,@ forms and vector literals.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_qq(form, depth, lenv, genv):
@@ -6542,10 +6571,8 @@ def xae_eval_qq(form, depth, lenv, genv):
     else:
         hd = head(form)
         tl = tail(form)
-        if (al_num_eq(depth, 0) and al_eq(hd, sym("__xa_vec_lit"))):
-            els, ng = xae_eval_qq(tl, 0, lenv, genv)
-            xae_check_proper_list(els, "quasiquote vector")
-            return (vec(*els), ng)
+        if al_eq(hd, sym("__xa_vec_lit")):
+            return xae_eval_qq_veclit_loop(tl, depth, lenv, genv, None)
         elif al_eq(hd, sym("unquote")):
             if (not (pairp(tl) and (tail(tl) is None))):
                 return xae_raise("Malformed unquote: expects 1 argument")
@@ -9391,6 +9418,13 @@ def xae_mfl_list_args(xs, fv, acc):
     else:
         return xae_mfl_list(xs, True, fv, acc)
 
+# Pushes elements of a quasiquoted vector onto the macro-hygiene flow worklist at the same nesting depth.
+def xae_mfl_push_vec(v, i, depth, stk):
+    if (i < 0):
+        return stk
+    else:
+        return xae_mfl_push_vec(v, al_wrap((i - 1)), depth, cons(cons(al_at(v, i), depth), stk))
+
 # Iterative quasiquote walker that propagates flow into depth-0 unquote holes except under quoted holes ',x.
 def xae_mfl_qq_loop(stk, fl, fv, acc):
     if (stk is None):
@@ -9400,7 +9434,9 @@ def xae_mfl_qq_loop(stk, fl, fv, acc):
         q = head(top)
         depth = tail(top)
         rem = tail(stk)
-        if (pairp(q) is None):
+        if vecp(q):
+            return xae_mfl_qq_loop(xae_mfl_push_vec(q, al_wrap((al_len(q) - 1)), depth, rem), fl, fv, acc)
+        elif (pairp(q) is None):
             return xae_mfl_qq_loop(rem, fl, fv, acc)
         else:
             hd = head(q)
@@ -13869,23 +13905,25 @@ def xae_nfl_pop_n(n: int, vals: list[Any], acc) -> tuple[Any, Any]:
     else:
         return xae_nfl_pop_n(al_wrap((n - 1)), tail(vals), cons(head(vals), acc))
 
-# Wraps an f64 literal as (quote x) in code position, leaves it bare in quoted data, and rejects it as a case key.
+# Wraps an f64 literal as (quote x) in code position, leaves it bare in quoted data and quasiquote templates, and rejects it as a case key.
 def xae_nfl_f64_atom(kind, x):
-    if al_num_eq(kind, 4):
+    if (al_num_eq(kind, 4) or (kind >= 10)):
         return x
     elif al_num_eq(kind, 6):
         return xae_raise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)")
     else:
         return [sym("quote"), x]
 
-# Keeps case-key rejection mode inside vectors while treating all other vector contents as quoted data.
+# Keeps case-key rejection mode and quasiquote nesting mode inside vectors while treating other vector contents as quoted data.
 def xae_nfl_vec_mode(kind):
     if al_num_eq(kind, 6):
+        return kind
+    elif (kind >= 10):
         return kind
     else:
         return 4
 
-# Selects child traversal modes (code, quoted data, case clause, case key) based on parent mode and head symbol.
+# Selects child traversal modes (code, quoted data, quasiquote template, case clause, case key) based on parent mode and head symbol.
 def xae_nfl_modes(kind, hn):
     if al_num_eq(kind, 4):
         return [4, 4, 4]
@@ -13895,6 +13933,8 @@ def xae_nfl_modes(kind, hn):
         return [6, 1, 1]
     elif al_equal(hn, "quote"):
         return [1, 4, 4]
+    elif al_equal(hn, "quasiquote"):
+        return [1, 10, 10]
     elif al_equal(hn, "case"):
         return [1, 1, 5]
     elif al_equal(hn, "__xa_vec_lit"):
@@ -13902,18 +13942,46 @@ def xae_nfl_modes(kind, hn):
     else:
         return [1, 1, 1]
 
+# Schedules child normalization for a pair inside a quasiquote template (kind >= 10), keeping __xa_vec_lit
+# elements at kind, stepping depth on 1-arg unquote/unquote-splicing/quasiquote, and walking ordinary pairs cons-by-cons.
+def xae_nfl_visit_qq_pair(kind, x, stk, vals):
+    hd = head(x)
+    tl = tail(x)
+    hn = (string_downcase(str(hd)) if symbolp(hd) else "")
+    if al_equal(hn, "__xa_vec_lit"):
+        n = xae_nfl_list_len(x, 0)
+        dtl = xae_nfl_list_tail(x)
+        stk1 = (
+            cons(cons(kind, dtl), cons(cons(7, n), stk))
+            if (not (dtl is None))
+            else cons(cons(2, cons(n, None)), stk)
+        )
+        return xae_nfl_loop(xae_nfl_pk3(xae_nfl_rev_kids(x, None), al_wrap((n - 1)), kind, kind, kind, stk1), vals)
+    elif ((al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")) and
+        pairp(tl) and
+        (tail(tl) is None)):
+        nk = (1 if al_num_eq(kind, 10) else al_wrap((kind - 1)))
+        return xae_nfl_loop(cons(cons(1, hd), cons(cons(nk, head(tl)), cons(cons(2, cons(2, None)), stk))), vals)
+    elif (al_equal(hn, "quasiquote") and pairp(tl) and (tail(tl) is None)):
+        return xae_nfl_loop(cons(cons(1, hd), cons(cons(al_wrap((kind + 1)), head(tl)), cons(cons(2, cons(2, None)), stk))), vals)
+    else:
+        return xae_nfl_loop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8, None), stk))), vals)
+
 # Expands a pair node into child work items and a reconstruction frame on the iterative f64-literal normalizer stack.
 def xae_nfl_visit_pair(kind, x, stk, vals):
-    n = xae_nfl_list_len(x, 0)
-    tl = xae_nfl_list_tail(x)
-    hn = (string_downcase(str(head(x))) if symbolp(head(x)) else "")
-    md = xae_nfl_modes(kind, hn)
-    stk1 = (
-        cons(cons(nth(2, md), tl), cons(cons(7, n), stk))
-        if ((not (tl is None)) and (al_num_eq(kind, 4) or (al_num_eq(kind, 6) and f64p(tl))))
-        else cons(cons(2, cons(n, tl)), stk)
-    )
-    return xae_nfl_loop(xae_nfl_pk3(xae_nfl_rev_kids(x, None), al_wrap((n - 1)), head(md), nth(1, md), nth(2, md), stk1), vals)
+    if (kind >= 10):
+        return xae_nfl_visit_qq_pair(kind, x, stk, vals)
+    else:
+        n = xae_nfl_list_len(x, 0)
+        tl = xae_nfl_list_tail(x)
+        hn = (string_downcase(str(head(x))) if symbolp(head(x)) else "")
+        md = xae_nfl_modes(kind, hn)
+        stk1 = (
+            cons(cons(nth(2, md), tl), cons(cons(7, n), stk))
+            if ((not (tl is None)) and (al_num_eq(kind, 4) or (al_num_eq(kind, 6) and f64p(tl))))
+            else cons(cons(2, cons(n, tl)), stk)
+        )
+        return xae_nfl_loop(xae_nfl_pk3(xae_nfl_rev_kids(x, None), al_wrap((n - 1)), head(md), nth(1, md), nth(2, md), stk1), vals)
 
 # Dispatches a single node (pair, vector, f64, or other atom) during iterative f64-literal normalization.
 def xae_nfl_visit(kind, x, stk, vals):
@@ -13944,6 +14012,8 @@ def xae_nfl_loop(stk, vals):
         elif al_num_eq(kind, 7):
             pr = xae_nfl_pop_n(x, tail(vals), head(vals))
             return xae_nfl_loop(tail(stk), cons(head(pr), tail(pr)))
+        elif al_num_eq(kind, 8):
+            return xae_nfl_loop(tail(stk), cons(cons(head(tail(vals)), head(vals)), tail(tail(vals))))
         else:
             return xae_nfl_visit(kind, x, tail(stk), vals)
 
@@ -15530,7 +15600,7 @@ def xae_eval_program(forms0, genv):
     privmap = tail(mpr)
     _pchk0 = (xae_mod_chk_all_privs_pre(expanded0, privmap) if al_truthy(hasm) else True)
     expanded1 = (
-        xae_mac_run_waves(expanded0, (xae_mac_max_mg([expanded0], 0) + 1), 0)
+        xae_norm_f64_lits(xae_mac_run_waves(expanded0, (xae_mac_max_mg([expanded0], 0) + 1), 0))
         if al_truthy(xae_has_defmacro_p(expanded0))
         else expanded0
     )
@@ -18774,7 +18844,15 @@ def xae_test_parity():
                                                                                                                                                                                                                                                                                                                                     ], xae_make_pure_env()))
                                                                                                                                                                                                                                                                                                                                     else None
                                                                                                                                                                                                                                                                                                                                 )
-                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_run("par-qq-f64", "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))", [None, True, True], xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_run("par-qq-f64", "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)) (f64p `2.0) (f64p (vec-ref (cdr `(a . #(1.5))) 0)) `#(a unquote 1) `#(1 `#(2 ,,(+ 1 2))))", [
+                                                                                                                                                                                                                                                                                                                                    True,
+                                                                                                                                                                                                                                                                                                                                    True,
+                                                                                                                                                                                                                                                                                                                                    True,
+                                                                                                                                                                                                                                                                                                                                    True,
+                                                                                                                                                                                                                                                                                                                                    True,
+                                                                                                                                                                                                                                                                                                                                    [sym("a"), sym("unquote"), 1],
+                                                                                                                                                                                                                                                                                                                                    [1, [sym("quasiquote"), [2, [sym("unquote"), 3]]]]
+                                                                                                                                                                                                                                                                                                                                ], xae_make_env()))
                                                                                                                                                                                                                                                                                                                                 else None
                                                                                                                                                                                                                                                                                                                             )
                                                                                                                                                                                                                                                                                                                             if al_truthy(xae_assert_run("par-mac-f64-ast", "(defmacro m (x) (f64p x)) (list (m 2.0) (m '2.0))", [None, None], xae_make_env()))

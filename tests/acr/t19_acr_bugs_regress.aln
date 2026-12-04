@@ -7,6 +7,8 @@
 ;;; 6. ACR unix-read-line-bounded rejects premature EOF without LF (returns nil, not partial bytes).
 ;;; 7. Linked parent crash cascades teardown through nested acr_supervisor and all its children.
 ;;; 8. Unlink/exit-actor/trap-exit concurrency remains clean across rapid link-unlink-crash cycles.
+;;; 9. ACR x86-64 -O2 accepts a tail call whose map lookup leaves a dead jump-threaded label (no false
+;;;    "unpolled external tail-jump" rejection); this file is compiled at -O1 and -O2 by the runner.
 
 (import acr_net :as net)
 (import acr_supervisor :as sup)
@@ -273,6 +275,19 @@
 (def test-unlink-and-trap-exit-race () (!io !actors)
   (unlink-exit-loop 0 32))
 
+;; Join the tail-call arguments so the dead-label shape below has an observable result.
+(def- dl-join ((b str) (x any) (n i64)) -> str (cat b (str x) (str n)))
+
+;; Tail call with an inlined map lookup: -O2 jump threading leaves an unreferenced trampoline label
+;; that the post-RA preemption verifier must not treat as an unpolled entry.
+(def- dl-tail ((b str) (m map)) -> str (dl-join b (get m 51) 3))
+
+;; Test 9: the dead-label tail-call shape compiles under ACR -O2 and computes both lookup outcomes.
+(def test-dead-label-tail () -> bool (!io)
+  (assert-ok "dead-label-hit" (equal (dl-tail "a" (map 51 "z")) "az3"))
+  (assert-ok "dead-label-miss" (equal (dl-tail "b" (map 7 "q")) "bnil3"))
+  t)
+
 ;; Run all ACR regression checks.
 (def xa-cli-main () (!io !net !fs !actors !dyn)
   (test-close-wakes-accept)
@@ -284,5 +299,6 @@
   (test-unix-bounded-eof)
   (test-sup-parent-exit-cascade)
   (test-unlink-and-trap-exit-race)
-  (print "PASS t19_acr_bugs_regress: close_accept=ok close_read=ok close_udp=ok self_kill=ok udp_excl=ok ux_eof=ok nested_sup=ok unlink_exit=ok")
+  (test-dead-label-tail)
+  (print "PASS t19_acr_bugs_regress: close_accept=ok close_read=ok close_udp=ok self_kill=ok udp_excl=ok ux_eof=ok nested_sup=ok unlink_exit=ok dead_label=ok")
   0)

@@ -167,11 +167,13 @@
   (def- trunc-str ((s str) (max-n i64)) -> str
     (if (fx<= (len s) max-n) s (cat (sub s 0 max-n) "...")))
 
-  ;; Check via sys-stat that path is a readable regular file before invoking read-file.
-  (def- readable-file-p (path) -> bool !fs-ro
+  ;; Check via sys-stat that path is a readable regular file before invoking read-file; the stat runs under xa-try
+  ;; because sys-stat raises on ELOOP/EACCES, which check-assembled must report as unreadable instead.
+  (def- readable-file-p (path) -> bool (!fs-ro !try)
     (if (not (valid-nonempty-str-p path))
       nil
-      (let ((st (sys-stat path)))
+      (let* ((r (xa-try (lambda () -> (? list) (sys-stat path))))
+             (st (if (eq (at r 0) 'ok) (at r 1) nil)))
         (and (not (null st))
              (not (nth 3 st))
              (fx= (fxand (nth 2 st) 61440) 32768)

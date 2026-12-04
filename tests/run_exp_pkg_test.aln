@@ -2,7 +2,7 @@
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths]   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
-;;;   fs    exp.fs_safe live suite
+;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
 ;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none) and their raising-path regressions
 ;;;   os    exp.sh/exp.bench/exp.testkit live suite (built ELF run with --call main; GC64K via --gc-size 65536)
 ;;;   fastpaths  cross-library regressions (tests/exp_lib_fastpaths_test.aln), plus atomic writes with a 255-byte
@@ -153,9 +153,11 @@
       nil
       nil)))
 
-;; Section fs: exp.fs_safe live suite in every mode.
+;; Section fs: exp.fs_safe live suite and the round-18 exp.sh/exp.testkit regressions, in every mode.
 (def run-fs (repo-dir alien tally) (!io !exec)
-  (run-modes repo-dir alien "exp_fs_safe" "tests/exp_fs_safe_test.aln" nil "ALL_TESTS_PASSED" (all-modes) tally))
+  (->> tally
+    (run-modes repo-dir alien "exp_fs_safe" "tests/exp_fs_safe_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_r18_audit" "tests/exp_r18_audit_test.aln" nil "ALL_TESTS_PASSED" (all-modes))))
 
 ;; Section pure: exp.str/exp.sjson/exp.cli suite under --caps none and the raising-path regressions, in every mode.
 (def run-pure (repo-dir alien tally) (!io !exec)

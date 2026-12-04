@@ -3984,6 +3984,8 @@
             (set! i (+ i 1))))
         (ret acc)))
 
+    ;; Variadic - (first-class or apply), alien-eval's xae-b-sub: one argument negates; when the first two of three or
+    ;; more arguments are boxed f64 the fold is f64 and a later non-f64 raises "expected an f64 value, got <type>".
     (routine "rt_b_sub" ((argc i64) (argv ptr)) -> (val)
       (attrs noguard)
       (if (< argc 1) (progn (call-void "rt_err_arity") (ret (nil))))
@@ -3992,9 +3994,14 @@
         (if (== argc 1)
           (tailcall "rt_sub2" (i64->val 0) first))
         (let ((acc val first)
+              (f64_fold i64 0)
               (i i64 1))
+          (if (and (>= argc 3) (!= (call "rt_variadic_f64p" first) 0))
+            (set! f64_fold (call "rt_variadic_f64p" (loadx val (i64->ptr av) 1 8 0))))
           (while (< i argc)
             (let ((elem val (loadx val (i64->ptr av) i 8 0)))
+              (if (and (!= f64_fold 0) (== (call "rt_variadic_f64p" elem) 0))
+                (progn (call-void "rt_err_expects" (data "rt_d_ef_f64") (val->i64 elem)) (ret (nil))))
               (set! acc (call "rt_sub2" acc elem))
               (set! i (+ i 1))))
           (ret acc))))

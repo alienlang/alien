@@ -54,7 +54,7 @@
     (requires (and (>= st 0) (<= st 3)))
     (ensures (and (>= result 0) (<= result 1)
                   (or (= result 0) (or (= st 1) (= st 2)))
-                  (or (= result 0) (not (= st 3)))))
+                  (or (= result 1) (and (not (= st 1)) (not (= st 2))))))
     (if (or (= st 1) (= st 2)) 1 0))
 
   ;; Increment a non-negative buffer refcount within safe bounds.

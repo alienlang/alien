@@ -1,0 +1,1 @@
+COMPILE-ERROR: Capability error in try-bad: calling f requires effect !e not declared on try-bad

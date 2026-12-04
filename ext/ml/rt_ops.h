@@ -324,7 +324,7 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                 __m512 vzero = _mm512_setzero_ps();
                 for (; i + 16 <= n; i += 16) {
                     __m512 vx = _mm512_loadu_ps(ip + i);
-                    __mmask16 m = _mm512_cmp_ps_mask(vx, vzero, _CMP_NLE_US);
+                    __mmask16 m = _mm512_cmp_ps_mask(vx, vzero, _CMP_NLE_UQ);
                     _mm512_storeu_ps(op_p + i, _mm512_mask_mov_ps(vzero, m, vx));
                 }
 #endif
@@ -382,7 +382,7 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                 for (; i + 16 <= n; i += 16) {
                     __m512 vx = _mm512_loadu_ps(ip + i);
                     __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), vabs_mask));
-                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_US);
+                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
                     if (__builtin_expect(bad == 0, 1)) {
                         _mm512_storeu_ps(op_p + i, rt_avx512_exp_ps(vx));
                     } else {
@@ -409,7 +409,7 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                     __m512 vx = _mm512_loadu_ps(ip + i);
                     __m512i vxi = _mm512_castps_si512(vx);
                     __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(vxi, vabs_mask));
-                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_US);
+                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
                     if (__builtin_expect(bad == 0, 1)) {
                         __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(vm2, ax));
                         __m512 t = _mm512_div_ps(_mm512_sub_ps(vone, e), _mm512_add_ps(vone, e));
@@ -418,7 +418,7 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                         __mmask16 sm = _mm512_cmp_ps_mask(ax, vtiny, _CMP_LT_OQ);
                         if (__builtin_expect(sm != 0, 0)) {
                             __m512 x2 = _mm512_mul_ps(vx, vx);
-                            __m512 poly = _mm512_add_ps(vx, _mm512_mul_ps(_mm512_mul_ps(vx, x2), vm_third));
+                            __m512 poly = _mm512_mul_ps(vx, _mm512_add_ps(vone, _mm512_mul_ps(x2, vm_third)));
                             res = _mm512_mask_mov_ps(res, sm, poly);
                         }
                         _mm512_storeu_ps(op_p + i, res);
@@ -440,7 +440,7 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                 for (; i + 16 <= n; i += 16) {
                     __m512 vx = _mm512_loadu_ps(ip + i);
                     __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), vabs_mask));
-                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_US);
+                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
                     if (__builtin_expect(bad == 0, 1)) {
                         __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(vm1, ax));
                         __m512 inv = _mm512_div_ps(vone, _mm512_add_ps(vone, e));
@@ -471,7 +471,7 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                 for (; i + 16 <= n; i += 16) {
                     __m512 vx = _mm512_loadu_ps(ip + i);
                     __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), vabs_mask));
-                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_US);
+                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
                     if (__builtin_expect(bad == 0, 1)) {
                         __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(vm1, ax));
                         __m512 inv = _mm512_div_ps(vone, _mm512_add_ps(vone, e));
@@ -514,7 +514,7 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                 for (; i + 16 <= n; i += 16) {
                     __m512 vx = _mm512_loadu_ps(ip + i);
                     __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), vabs_mask));
-                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_US);
+                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
                     if (__builtin_expect(bad == 0, 1)) {
                         __m512 y = _mm512_mul_ps(ax, vinv_s2);
                         __m512 t = _mm512_div_ps(vone, _mm512_add_ps(vone, _mm512_mul_ps(vp, y)));
@@ -559,7 +559,7 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
             __m512d vzero = _mm512_setzero_pd();
             for (; i + 8 <= n; i += 8) {
                 __m512d vx = _mm512_loadu_pd(ip + i);
-                __mmask8 m = _mm512_cmp_pd_mask(vx, vzero, _CMP_NLE_US);
+                __mmask8 m = _mm512_cmp_pd_mask(vx, vzero, _CMP_NLE_UQ);
                 _mm512_storeu_pd(op_p + i, _mm512_mask_mov_pd(vzero, m, vx));
             }
         } else if (uop == UOP_SQRT) {
@@ -1148,6 +1148,26 @@ static inline void rt_fill_row_u64(uint64_t * __restrict__ dst, int64_t n, uint6
     for (; i < n; ++i) dst[i] = v;
 }
 
+static inline void rt_copy_strided_advance(int d_start, int64_t *coord,
+                                           const int64_t *shape,
+                                           const int64_t *in_strides,
+                                           const int64_t *out_strides,
+                                           int64_t *si, int64_t *di) {
+    for (int d = d_start; d >= 0; --d) {
+        if (coord[d] + 1 < shape[d]) {
+            coord[d]++;
+            *si += in_strides[d];
+            *di += out_strides[d];
+            return;
+        }
+        if (coord[d] > 0) {
+            *si -= coord[d] * in_strides[d];
+            *di -= coord[d] * out_strides[d];
+            coord[d] = 0;
+        }
+    }
+}
+
 static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t in_off,
                                const int64_t *shape, const int64_t *in_strides,
                                int64_t out_numel, int64_t out_off, const int64_t *out_strides,
@@ -1249,15 +1269,7 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
         int64_t si = in_off, di = out_off;
         for (int64_t step = 0; step < outer_total; ++step) {
             memcpy(op_p + (size_t)di * esz, ip + (size_t)si * esz, row_bytes);
-            for (int d = rank - 2; d >= 0; --d) {
-                coord[d]++;
-                si += in_strides[d];
-                di += out_strides[d];
-                if (coord[d] < shape[d]) break;
-                si -= coord[d] * in_strides[d];
-                di -= coord[d] * out_strides[d];
-                coord[d] = 0;
-            }
+            rt_copy_strided_advance(rank - 2, coord, shape, in_strides, out_strides, &si, &di);
         }
         return true;
     }
@@ -1280,21 +1292,15 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
             } else {
                 memset(op_p + (size_t)di, ip[si], (size_t)inner_len);
             }
-            for (int d = rank - 2; d >= 0; --d) {
-                coord[d]++;
-                si += in_strides[d];
-                di += out_strides[d];
-                if (coord[d] < shape[d]) break;
-                si -= coord[d] * in_strides[d];
-                di -= coord[d] * out_strides[d];
-                coord[d] = 0;
-            }
+            rt_copy_strided_advance(rank - 2, coord, shape, in_strides, out_strides, &si, &di);
         }
         return true;
     }
 
-    /* Fast path 4: 2D / batched-2D 32-bit cache-tiled transpose */
-    if (esz == 4 && rank >= 2 && out_s_last == 1 && in_strides[rank - 2] == 1 && in_s_last > 1) {
+    /* Fast path 4: 2D / batched-2D 32-bit cache-tiled transpose (requires non-overlapping output rows) */
+    if (esz == 4 && rank >= 2 && out_s_last == 1 && in_strides[rank - 2] == 1 && in_s_last > 1 &&
+        shape[rank - 2] >= 2 &&
+        (out_strides[rank - 2] >= inner_len || out_strides[rank - 2] <= -inner_len)) {
         int64_t rows = shape[rank - 2];
         int64_t cols = inner_len;
         int64_t out_row_s = out_strides[rank - 2];
@@ -1319,15 +1325,7 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
                     }
                 }
             }
-            for (int d = rank - 3; d >= 0; --d) {
-                coord[d]++;
-                b_si += in_strides[d];
-                b_di += out_strides[d];
-                if (coord[d] < shape[d]) break;
-                b_si -= coord[d] * in_strides[d];
-                b_di -= coord[d] * out_strides[d];
-                coord[d] = 0;
-            }
+            rt_copy_strided_advance(rank - 3, coord, shape, in_strides, out_strides, &b_si, &b_di);
         }
         return true;
     }
@@ -1343,15 +1341,7 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
                 uint32_t * __restrict__ dst = uop + di;
                 const uint32_t *src = uip + si;
                 for (int64_t j = 0; j < inner_len; ++j) dst[j] = src[j * in_s_last];
-                for (int d = rank - 2; d >= 0; --d) {
-                    coord[d]++;
-                    si += in_strides[d];
-                    di += out_strides[d];
-                    if (coord[d] < shape[d]) break;
-                    si -= coord[d] * in_strides[d];
-                    di -= coord[d] * out_strides[d];
-                    coord[d] = 0;
-                }
+                rt_copy_strided_advance(rank - 2, coord, shape, in_strides, out_strides, &si, &di);
             }
             return true;
         }
@@ -1362,15 +1352,7 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
                 uint64_t * __restrict__ dst = uop + di;
                 const uint64_t *src = uip + si;
                 for (int64_t j = 0; j < inner_len; ++j) dst[j] = src[j * in_s_last];
-                for (int d = rank - 2; d >= 0; --d) {
-                    coord[d]++;
-                    si += in_strides[d];
-                    di += out_strides[d];
-                    if (coord[d] < shape[d]) break;
-                    si -= coord[d] * in_strides[d];
-                    di -= coord[d] * out_strides[d];
-                    coord[d] = 0;
-                }
+                rt_copy_strided_advance(rank - 2, coord, shape, in_strides, out_strides, &si, &di);
             }
             return true;
         }
@@ -1381,15 +1363,7 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
                 uint16_t * __restrict__ dst = uop + di;
                 const uint16_t *src = uip + si;
                 for (int64_t j = 0; j < inner_len; ++j) dst[j] = src[j * in_s_last];
-                for (int d = rank - 2; d >= 0; --d) {
-                    coord[d]++;
-                    si += in_strides[d];
-                    di += out_strides[d];
-                    if (coord[d] < shape[d]) break;
-                    si -= coord[d] * in_strides[d];
-                    di -= coord[d] * out_strides[d];
-                    coord[d] = 0;
-                }
+                rt_copy_strided_advance(rank - 2, coord, shape, in_strides, out_strides, &si, &di);
             }
             return true;
         }
@@ -1397,15 +1371,7 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
             uint8_t * __restrict__ dst = op_p + di;
             const uint8_t *src = ip + si;
             for (int64_t j = 0; j < inner_len; ++j) dst[j] = src[j * in_s_last];
-            for (int d = rank - 2; d >= 0; --d) {
-                coord[d]++;
-                si += in_strides[d];
-                di += out_strides[d];
-                if (coord[d] < shape[d]) break;
-                si -= coord[d] * in_strides[d];
-                di -= coord[d] * out_strides[d];
-                coord[d] = 0;
-            }
+            rt_copy_strided_advance(rank - 2, coord, shape, in_strides, out_strides, &si, &di);
         }
         return true;
     }
@@ -1431,15 +1397,7 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
             uint8_t *dst = op_p + di;
             for (int64_t j = 0; j < inner_len; ++j) dst[j * out_s_last] = src[j * in_s_last];
         }
-        for (int d = rank - 2; d >= 0; --d) {
-            coord[d]++;
-            si += in_strides[d];
-            di += out_strides[d];
-            if (coord[d] < shape[d]) break;
-            si -= coord[d] * in_strides[d];
-            di -= coord[d] * out_strides[d];
-            coord[d] = 0;
-        }
+        rt_copy_strided_advance(rank - 2, coord, shape, in_strides, out_strides, &si, &di);
     }
     return true;
 }

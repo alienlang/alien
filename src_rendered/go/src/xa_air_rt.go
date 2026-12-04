@@ -8501,7 +8501,28 @@ func xaAirRtCoreNumRoutines() any {
 				},
 				[]any{
 					alSym("let"),
-					[]any{[]any{alSym("acc"), alSym("val"), alSym("first")}, []any{alSym("i"), alSym("i64"), 1}},
+					[]any{
+						[]any{alSym("acc"), alSym("val"), alSym("first")},
+						[]any{alSym("f64_fold"), alSym("i64"), 0},
+						[]any{alSym("i"), alSym("i64"), 1},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("and"),
+							[]any{alSym(">="), alSym("argc"), 3},
+							[]any{alSym("!="), []any{alSym("call"), "rt_variadic_f64p", alSym("first")}, 0},
+						},
+						[]any{
+							alSym("set!"),
+							alSym("f64_fold"),
+							[]any{
+								alSym("call"),
+								"rt_variadic_f64p",
+								[]any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), alSym("av")}, 1, 8, 0},
+							},
+						},
+					},
 					[]any{
 						alSym("while"),
 						[]any{alSym("<"), alSym("i"), alSym("argc")},
@@ -8512,6 +8533,24 @@ func xaAirRtCoreNumRoutines() any {
 									alSym("elem"),
 									alSym("val"),
 									[]any{alSym("loadx"), alSym("val"), []any{alSym("i64->ptr"), alSym("av")}, alSym("i"), 8, 0},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym("!="), alSym("f64_fold"), 0},
+									[]any{alSym("=="), []any{alSym("call"), "rt_variadic_f64p", alSym("elem")}, 0},
+								},
+								[]any{
+									alSym("progn"),
+									[]any{
+										alSym("call-void"),
+										"rt_err_expects",
+										[]any{alSym("data"), "rt_d_ef_f64"},
+										[]any{alSym("val->i64"), alSym("elem")},
+									},
+									[]any{alSym("ret"), []any{nil}},
 								},
 							},
 							[]any{alSym("set!"), alSym("acc"), []any{alSym("call"), "rt_sub2", alSym("acc"), alSym("elem")}},

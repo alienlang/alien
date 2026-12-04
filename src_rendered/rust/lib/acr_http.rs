@@ -75,6 +75,7 @@ pub mod acr_http {
     }
 
     /// Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls.
+    /// The pattern lists every TLSConnection field (fd first, then keys, sequences, traffic secrets, KeyUpdate flag).
     // local
     fn tls_conn_fd(conn: tls::Tlsconnection) -> i64 {
         let __xar_m = conn;
