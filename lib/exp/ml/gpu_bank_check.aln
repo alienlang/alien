@@ -1,0 +1,530 @@
+;;; lib/exp/ml/gpu_bank_check.aln -- Static 32-bank shared-memory bank-conflict and bounds analyzer for GirKernel
+;;; Usage:
+;;;   (import exp.ml.gpu_bank_check :as gbc)
+;;;   (gbc/analyze-kernel-smem-banks verified-gir-kernel)
+;;;
+;;; 100% pure (--caps none). Evaluates GirKernel shared-memory index expressions over both
+;;; sound integer intervals (for OOB detection via verify_gpu/smem-addr-in-bounds-p) and
+;;; 32-lane warp concrete traces (for exact 32-bank conflict degree via verify_gpu/warp-bank-index
+;;; and verify_gpu/bank-hist-degree), while also checking cp.async and barrier uniformity invariants.
+
+(module exp.ml.gpu_bank_check
+  (import exp.ml.gpu_ir :as ir)
+  (import exp.ml.verify_gpu :as vgpu)
+  (export SmemAccessReport make-smemaccessreport smemaccessreport-p
+          smemaccessreport-smem-name smemaccessreport-op
+          smemaccessreport-elem-bytes smemaccessreport-count
+          smemaccessreport-min-idx smemaccessreport-max-idx
+          smemaccessreport-in-bounds-p smemaccessreport-conflict-degree
+          smemaccessreport-broadcast-p smemaccessreport-raw-max-hits
+          analyze-kernel-smem-banks)
+
+  ;; Per-access static analysis record for one shared-memory load, store, or cp.async site.
+  (struct SmemAccessReport
+    (smem-name str)
+    (op sym)
+    (elem-bytes i64)
+    (count i64)
+    (min-idx i64)
+    (max-idx i64)
+    (in-bounds-p bool)
+    (conflict-degree i64)
+    (broadcast-p bool)
+    (raw-max-hits i64))
+
+  ;; Mutable-style pure threaded analysis state carried across GirKernel statements.
+  (struct BankState
+    (bx i64)
+    (by i64)
+    (bz i64)
+    (active-lanes i64)
+    (smem-map any)
+    (intervals any)
+    (lanes any)
+    (div-depth i64)
+    (cp-uncommitted i64)
+    (cp-committed i64)
+    (bar-uniform-ok bool)
+    (cp-async-ok bool)
+    (accesses (list SmemAccessReport))
+    (oob-count i64)
+    (max-conflict i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Arithmetic and interval helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return minimum of two integers.
+  (def- min2 ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Return maximum of two integers.
+  (def- max2 ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Return minimum of four integers.
+  (def- min4 ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (min2 (min2 a b) (min2 c d)))
+
+  ;; Return maximum of four integers.
+  (def- max4 ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (max2 (max2 a b) (max2 c d)))
+
+  ;; Construct a sound closed interval (lo . hi).
+  (def- iv-make ((lo i64) (hi i64)) -> (pair i64 i64)
+    (if (fx<= lo hi) (cons lo hi) (cons hi lo)))
+
+  ;; Join (hull) two optional intervals; nil denotes unknown/top.
+  (def- iv-join ((a any) (b any)) -> any
+    (cond
+      ((or (null a) (null b)) nil)
+      (t (cons (min2 (car a) (car b)) (max2 (cdr a) (cdr b))))))
+
+  ;; Extract integer value from an IR literal payload (handles i64/i32 and u64 limb pairs).
+  (def- lit-to-int ((val any)) -> any
+    (cond
+      ((numberp val) val)
+      ((pairp val) (fx+ (car val) (fxshl (cdr val) 32)))
+      (t nil)))
+
+  ;; Build a map from shared-memory array name to GirSmem struct.
+  (def- build-smem-map ((ss (list ir/GirSmem)) (acc any)) -> any
+    (if (null ss)
+      acc
+      (let ((s (car ss)))
+        (build-smem-map (cdr ss) (put acc (ir/girsmem-name s) s)))))
+
+  ;; Evaluate an integer expression over the interval environment, returning (lo . hi) or nil.
+  (def- eval-interval ((st BankState) (e any)) -> any
+    (let ((tag (ir/expr-tag e)))
+      (cond
+        ((eq tag 'e-lit)
+         (let ((v (lit-to-int (nth 2 e))))
+           (if (null v) nil (cons v v))))
+        ((eq tag 'e-var)
+         (map-get-or (bankstate-intervals st) (nth 2 e) nil))
+        ((eq tag 'e-coord)
+         (let ((w (nth 2 e))
+               (bx (bankstate-bx st))
+               (by (bankstate-by st))
+               (bz (bankstate-bz st))
+               (al (bankstate-active-lanes st)))
+           (cond
+             ((eq w 'tid-x) (cons 0 (fx- bx 1)))
+             ((eq w 'tid-y) (cons 0 (fx- by 1)))
+             ((eq w 'tid-z) (cons 0 (fx- bz 1)))
+             ((eq w 'bdim-x) (cons bx bx))
+             ((eq w 'bdim-y) (cons by by))
+             ((eq w 'bdim-z) (cons bz bz))
+             ((eq w 'lane-id) (cons 0 (fx- al 1)))
+             ((eq w 'warp-id)
+              (let ((nw (fx/ (fx+ (fx* (fx* bx by) bz) 31) 32)))
+                (cons 0 (max2 0 (fx- nw 1)))))
+             (t nil))))
+        ((eq tag 'e-cast)
+         (eval-interval st (nth 3 e)))
+        ((eq tag 'e-unop)
+         (let ((op (nth 2 e))
+               (a (eval-interval st (nth 3 e))))
+           (cond
+             ((null a) nil)
+             ((eq op 'neg) (cons (fx- 0 (cdr a)) (fx- 0 (car a))))
+             ((eq op 'abs)
+              (if (and (fx<= (car a) 0) (fx>= (cdr a) 0))
+                (cons 0 (max2 (fx- 0 (car a)) (cdr a)))
+                (iv-make (if (fx< (car a) 0) (fx- 0 (car a)) (car a))
+                         (if (fx< (cdr a) 0) (fx- 0 (cdr a)) (cdr a)))))
+             (t nil))))
+        ((eq tag 'e-binop)
+         (let ((op (nth 2 e))
+               (a (eval-interval st (nth 3 e)))
+               (b (eval-interval st (nth 4 e))))
+           (cond
+             ((or (null a) (null b)) nil)
+             ((eq op 'add) (cons (fx+ (car a) (car b)) (fx+ (cdr a) (cdr b))))
+             ((eq op 'sub) (cons (fx- (car a) (cdr b)) (fx- (cdr a) (car b))))
+             ((eq op 'mul)
+              (let ((p1 (fx* (car a) (car b)))
+                    (p2 (fx* (car a) (cdr b)))
+                    (p3 (fx* (cdr a) (car b)))
+                    (p4 (fx* (cdr a) (cdr b))))
+                (cons (min4 p1 p2 p3 p4) (max4 p1 p2 p3 p4))))
+             ((and (eq op 'div) (fx= (car b) (cdr b)) (fx> (car b) 0) (fx>= (car a) 0))
+              (cons (fx/ (car a) (car b)) (fx/ (cdr a) (car b))))
+             ((and (eq op 'rem) (fx= (car b) (cdr b)) (fx> (car b) 0) (fx>= (car a) 0))
+              (cons 0 (min2 (cdr a) (fx- (car b) 1))))
+             ((and (eq op 'bit-and) (fx= (car b) (cdr b)) (fx>= (car b) 0) (fx>= (car a) 0))
+              (cons 0 (min2 (cdr a) (car b))))
+             ((and (eq op 'shl) (fx= (car b) (cdr b)) (fx>= (car b) 0) (fx<= (car b) 30) (fx>= (car a) 0))
+              (cons (fxshl (car a) (car b)) (fxshl (cdr a) (car b))))
+             ((and (eq op 'shr) (fx= (car b) (cdr b)) (fx>= (car b) 0) (fx<= (car b) 30) (fx>= (car a) 0))
+              (cons (fxshr (car a) (car b)) (fxshr (cdr a) (car b))))
+             ((eq op 'min) (cons (min2 (car a) (car b)) (min2 (cdr a) (cdr b))))
+             ((eq op 'max) (cons (max2 (car a) (car b)) (max2 (cdr a) (cdr b))))
+             (t nil))))
+        ((eq tag 'e-select)
+         (iv-join (eval-interval st (nth 3 e)) (eval-interval st (nth 4 e))))
+        (t nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 32-lane concrete warp expression evaluator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluate an integer expression concretely for a single warp lane l in [0, active-lanes).
+  (def- eval-lane ((st BankState) (e any) (l i64)) -> any
+    (let ((tag (ir/expr-tag e)))
+      (cond
+        ((eq tag 'e-lit) (lit-to-int (nth 2 e)))
+        ((eq tag 'e-var)
+         (let ((lv (map-get-or (bankstate-lanes st) (nth 2 e) nil)))
+           (if (null lv) nil (i64-vec-ref lv l))))
+        ((eq tag 'e-coord)
+         (let ((w (nth 2 e))
+               (bx (bankstate-bx st))
+               (by (bankstate-by st))
+               (bz (bankstate-bz st)))
+           (cond
+             ((eq w 'tid-x) (fxmod l bx))
+             ((eq w 'tid-y) (fxmod (fx/ l bx) by))
+             ((eq w 'tid-z) (fxmod (fx/ l (fx* bx by)) bz))
+             ((eq w 'bdim-x) bx)
+             ((eq w 'bdim-y) by)
+             ((eq w 'bdim-z) bz)
+             ((eq w 'lane-id) l)
+             ((eq w 'warp-id) 0)
+             ((or (eq w 'bid-x) (eq w 'bid-y) (eq w 'bid-z)) 0)
+             ((or (eq w 'gdim-x) (eq w 'gdim-y) (eq w 'gdim-z)) 1)
+             (t nil))))
+        ((eq tag 'e-cast) (eval-lane st (nth 3 e) l))
+        ((eq tag 'e-unop)
+         (let ((op (nth 2 e))
+               (a (eval-lane st (nth 3 e) l)))
+           (cond
+             ((null a) nil)
+             ((eq op 'neg) (fx- 0 a))
+             ((eq op 'abs) (if (fx< a 0) (fx- 0 a) a))
+             (t nil))))
+        ((eq tag 'e-binop)
+         (let ((op (nth 2 e))
+               (a (eval-lane st (nth 3 e) l))
+               (b (eval-lane st (nth 4 e) l)))
+           (cond
+             ((or (null a) (null b)) nil)
+             ((eq op 'add) (fx+ a b))
+             ((eq op 'sub) (fx- a b))
+             ((eq op 'mul) (fx* a b))
+             ((and (eq op 'div) (not (fx= b 0))) (fx/ a b))
+             ((and (eq op 'rem) (not (fx= b 0))) (fxmod a b))
+             ((and (eq op 'div-ceil) (fx> b 0)) (fx/ (fx+ a (fx- b 1)) b))
+             ((eq op 'bit-and) (fxand a b))
+             ((eq op 'bit-or) (fxor a b))
+             ((eq op 'bit-xor) (fxxor a b))
+             ((and (eq op 'shl) (fx>= b 0) (fx<= b 30)) (fxshl a b))
+             ((and (eq op 'shr) (fx>= b 0) (fx<= b 30)) (fxshr a b))
+             ((eq op 'min) (min2 a b))
+             ((eq op 'max) (max2 a b))
+             (t nil))))
+        (t nil))))
+
+  ;; Fill an affine i64-vec of length active-lanes with concrete lane values, returning (ok . vec) or nil.
+  (def- eval-all-lanes-loop ((st BankState) (e any) (l i64) (n i64) (v !i64-vec)) -> any
+    (if (fx>= l n)
+      v
+      (let ((val (eval-lane st e l)))
+        (if (null val)
+          nil
+          (eval-all-lanes-loop st e (fx+ l 1) n (put v l val))))))
+
+  ;; Evaluate expression e across all active warp lanes, returning an i64-vec or nil if symbolic.
+  (def- eval-all-lanes ((st BankState) (e any)) -> any
+    (let* ((n (bankstate-active-lanes st))
+           ((v !i64-vec) (i64-vec-make n 0)))
+      (eval-all-lanes-loop st e 0 n v)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 32-bank conflict histogram computation using verify_gpu verified contracts
+  ;; ---------------------------------------------------------------------------
+
+  ;; Count distinct 32-bit word addresses per bank and raw hits per bank across active lanes.
+  (def- fill-bank-hists ((lane-idxs i64-vec) (l i64) (n i64) (elem-bytes i64)
+                         (seen-words any) (distinct-hist !i64-vec) (raw-hist !i64-vec)
+                         (first-word i64) (all-same bool)) -> (list any)
+    (if (fx>= l n)
+      (list distinct-hist raw-hist all-same)
+      (let* ((idx (i64-vec-ref lane-idxs l))
+             (safe-idx (if (fx< idx 0) 0 idx))
+             (byte-addr (fx* safe-idx elem-bytes))
+             (word-addr (fx/ byte-addr 4))
+             (bank (vgpu/warp-bank-index byte-addr))
+             (raw-next (fx+ (i64-vec-ref raw-hist bank) 1))
+             ((raw1 !i64-vec) (put raw-hist bank raw-next))
+             (wkey (str word-addr))
+             (is-new (not (has seen-words wkey)))
+             (seen1 (if is-new (put seen-words wkey t) seen-words))
+             (dist-next (if is-new (fx+ (i64-vec-ref distinct-hist bank) 1) (i64-vec-ref distinct-hist bank)))
+             ((dist1 !i64-vec) (put distinct-hist bank dist-next))
+             (fw (if (fx= l 0) word-addr first-word))
+             (same1 (and all-same (fx= word-addr fw))))
+        (fill-bank-hists lane-idxs (fx+ l 1) n elem-bytes seen1 dist1 raw1 fw same1))))
+
+  ;; Record one shared-memory access (bounds via verify_gpu/smem-addr-in-bounds-p, conflicts via verify_gpu/bank-hist-degree).
+  (def- record-smem-access ((st BankState) (aname str) (op sym) (idx-e any)) -> BankState
+    (let* ((sm (map-get-or (bankstate-smem-map st) aname nil))
+           (eb (if (null sm) 4 (ir/ty-bytes (ir/girsmem-elem-ty sm))))
+           (cnt (if (null sm) 0 (ir/girsmem-count sm)))
+           (iv (eval-interval st idx-e))
+           (lvec (eval-all-lanes st idx-e))
+           (min-i (if (null iv) -1 (car iv)))
+           (max-i (if (null iv) cnt (cdr iv)))
+           (bounds-ok (and (not (null sm))
+                           (not (null iv))
+                           (fx= (vgpu/smem-addr-in-bounds-p min-i cnt) 1)
+                           (fx= (vgpu/smem-addr-in-bounds-p max-i cnt) 1)))
+           (n (bankstate-active-lanes st))
+           (bank-res (if (null lvec)
+                       (list 1 nil 1)
+                       (let* (((dh0 !i64-vec) (i64-vec-make 32 0))
+                              ((rh0 !i64-vec) (i64-vec-make 32 0))
+                              (hr (fill-bank-hists lvec 0 n eb (map) dh0 rh0 0 t))
+                              (dh (nth 0 hr))
+                              (rh (nth 1 hr))
+                              (all-same (nth 2 hr))
+                              (deg (vgpu/bank-hist-degree dh))
+                              (rmax (vgpu/bank-hist-degree rh)))
+                         (list deg (and all-same (fx> n 1)) rmax))))
+           (deg (nth 0 bank-res))
+           (bcast (nth 1 bank-res))
+           (rmax (nth 2 bank-res))
+           (rep (make-smemaccessreport aname op eb cnt min-i max-i bounds-ok deg bcast rmax))
+           (oob1 (if bounds-ok (bankstate-oob-count st) (fx+ (bankstate-oob-count st) 1)))
+           (mconf1 (max2 (bankstate-max-conflict st) deg)))
+      (bankstate-with-max-conflict
+        (bankstate-with-oob-count
+          (bankstate-with-accesses st (cons rep (bankstate-accesses st)))
+          oob1)
+        mconf1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Expression and statement traversal
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scan an expression tree for e-load-shared accesses and record each in state st.
+  (def- scan-expr ((st BankState) (e any)) -> BankState
+    (let ((tag (ir/expr-tag e)))
+      (cond
+        ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len)) st)
+        ((eq tag 'e-unop) (scan-expr st (nth 3 e)))
+        ((eq tag 'e-cast) (scan-expr st (nth 3 e)))
+        ((eq tag 'e-binop) (scan-expr (scan-expr st (nth 3 e)) (nth 4 e)))
+        ((eq tag 'e-fma) (scan-expr (scan-expr (scan-expr st (nth 2 e)) (nth 3 e)) (nth 4 e)))
+        ((eq tag 'e-select) (scan-expr (scan-expr (scan-expr st (nth 2 e)) (nth 3 e)) (nth 4 e)))
+        ((eq tag 'e-load-global) (scan-expr st (nth 3 e)))
+        ((eq tag 'e-load-shared)
+         (let ((st1 (scan-expr st (nth 3 e))))
+           (record-smem-access st1 (nth 2 e) 'load (nth 3 e))))
+        ((or (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor))
+         (scan-expr (scan-expr st (nth 2 e)) (nth 3 e)))
+        ((eq tag 'e-atomic-add)
+         (scan-expr (scan-expr st (nth 3 e)) (nth 4 e)))
+        (t st))))
+
+  ;; Scan a list of expressions in order.
+  (def- scan-exprs ((st BankState) (es (list any))) -> BankState
+    (if (null es)
+      st
+      (scan-exprs (scan-expr st (car es)) (cdr es))))
+
+  ;; Bind local variable name with interval and lane vector computed from init-e.
+  (def- bind-var ((st BankState) (name str) (init-e any)) -> BankState
+    (let* ((iv (eval-interval st init-e))
+           (lv (eval-all-lanes st init-e))
+           (ivs (bankstate-intervals st))
+           (lns (bankstate-lanes st))
+           (ivs1 (if (null iv) (map-del ivs name) (put ivs name iv)))
+           (lns1 (if (null lv) (map-del lns name) (put lns name lv))))
+      (bankstate-with-lanes (bankstate-with-intervals st ivs1) lns1)))
+
+  ;; Refine loop or branch variable upper bound from a (< var bound-expr) guard when statically bounded.
+  (def- refine-lt-guard ((st BankState) (cond-e any)) -> BankState
+    (if (and (eq (ir/expr-tag cond-e) 'e-binop)
+             (eq (nth 2 cond-e) 'lt)
+             (eq (ir/expr-tag (nth 3 cond-e)) 'e-var))
+      (let* ((vname (nth 2 (nth 3 cond-e)))
+             (cur-iv (map-get-or (bankstate-intervals st) vname nil))
+             (bnd-iv (eval-interval st (nth 4 cond-e))))
+        (if (and (not (null cur-iv)) (not (null bnd-iv)))
+          (let* ((lo (car cur-iv))
+                 (hi (fx- (cdr bnd-iv) 1))
+                 (new-iv (if (fx<= lo hi) (cons lo hi) cur-iv)))
+            (bankstate-with-intervals st (put (bankstate-intervals st) vname new-iv)))
+          st))
+      st))
+
+  ;; Collect variable names mutated by s-set inside a statement list.
+  (def- collect-mutated ((ss (list any)) (acc any)) -> any
+    (if (null ss)
+      acc
+      (let* ((s (car ss))
+             (tag (ir/stmt-tag s))
+             (acc1 (cond
+                     ((eq tag 's-set) (put acc (nth 1 s) t))
+                     ((eq tag 's-if)
+                      (collect-mutated (nth 3 s) (collect-mutated (nth 2 s) acc)))
+                     ((eq tag 's-while)
+                      (collect-mutated (nth 2 s) acc))
+                     (t acc))))
+        (collect-mutated (cdr ss) acc1))))
+
+  ;; Remove mutated loop variables from interval map except loop induction variable bounded by cond-e.
+  (def- widen-mutated-loop ((st BankState) (ks (list any)) (keep-var any)) -> BankState
+    (if (null ks)
+      st
+      (let ((k (car ks)))
+        (if (and (not (null keep-var)) (equal k keep-var))
+          (widen-mutated-loop st (cdr ks) keep-var)
+          (widen-mutated-loop
+            (bankstate-with-intervals st (map-del (bankstate-intervals st) k))
+            (cdr ks)
+            keep-var)))))
+
+  ;; Extract induction variable name from a (< var bound) loop condition, or nil.
+  (def- lt-cond-var ((cond-e any)) -> any
+    (if (and (eq (ir/expr-tag cond-e) 'e-binop)
+             (eq (nth 2 cond-e) 'lt)
+             (eq (ir/expr-tag (nth 3 cond-e)) 'e-var))
+      (nth 2 (nth 3 cond-e))
+      nil))
+
+  ;; Analyze a single GirKernel statement, returning updated BankState.
+  (def- analyze-stmt ((st BankState) (s any)) -> BankState
+    (let ((tag (ir/stmt-tag s)))
+      (cond
+        ((eq tag 's-let)
+         (let ((st1 (scan-expr st (nth 3 s))))
+           (bind-var st1 (nth 1 s) (nth 3 s))))
+        ((eq tag 's-set)
+         (let ((st1 (scan-expr st (nth 3 s))))
+           (bind-var st1 (nth 1 s) (nth 3 s))))
+        ((eq tag 's-store-global)
+         (scan-expr (scan-expr st (nth 3 s)) (nth 4 s)))
+        ((eq tag 's-store-shared)
+         (let* ((st1 (scan-expr st (nth 3 s)))
+                (st2 (scan-expr st1 (nth 4 s))))
+           (record-smem-access st2 (nth 1 s) 'store (nth 3 s))))
+        ((eq tag 's-atomic-add-void)
+         (scan-expr (scan-expr st (nth 3 s)) (nth 4 s)))
+        ((eq tag 's-cp-async)
+         (let* ((st1 (scan-expr (scan-expr st (nth 3 s)) (nth 5 s)))
+                (st2 (record-smem-access st1 (nth 1 s) 'cp-async (nth 3 s)))
+                (un1 (vgpu/cp-async-issue (bankstate-cp-uncommitted st2))))
+           (bankstate-with-cp-uncommitted st2 un1)))
+        ((eq tag 's-cp-async-commit)
+         (let ((c1 (vgpu/cp-async-commit (bankstate-cp-uncommitted st) (bankstate-cp-committed st))))
+           (bankstate-with-cp-committed (bankstate-with-cp-uncommitted st 0) c1)))
+        ((eq tag 's-cp-async-wait)
+         (let* ((wn (nth 1 s))
+                (w-nonneg (if (fx< wn 0) 0 wn))
+                (c1 (vgpu/cp-async-wait (bankstate-cp-committed st) w-nonneg)))
+           (bankstate-with-cp-committed st c1)))
+        ((eq tag 's-mma-m16n8k16)
+         (scan-exprs (scan-exprs (scan-exprs st (nth 1 s)) (nth 2 s)) (nth 3 s)))
+        ((eq tag 's-sync)
+         (let* ((bar-ok (and (bankstate-bar-uniform-ok st)
+                             (fx= (vgpu/bar-uniform-depth-safe (bankstate-div-depth st)) 1)))
+                (cp-ok (and (bankstate-cp-async-ok st)
+                            (fx= (vgpu/cp-async-outstanding-safe
+                                   (bankstate-cp-uncommitted st)
+                                   (bankstate-cp-committed st))
+                                 1))))
+           (bankstate-with-cp-async-ok (bankstate-with-bar-uniform-ok st bar-ok) cp-ok)))
+        ((eq tag 's-return)
+         (let ((cp-ok (and (bankstate-cp-async-ok st)
+                           (fx= (vgpu/cp-async-outstanding-safe
+                                  (bankstate-cp-uncommitted st)
+                                  (bankstate-cp-committed st))
+                                1))))
+           (bankstate-with-cp-async-ok st cp-ok)))
+        ((eq tag 's-if)
+         (let* ((cond-e (nth 1 s))
+                (t-ss (nth 2 s))
+                (e-ss (nth 3 s))
+                (unif-p (nth 4 s))
+                (st0 (scan-expr st cond-e))
+                (saved-ivs (bankstate-intervals st0))
+                (saved-lns (bankstate-lanes st0))
+                (div0 (bankstate-div-depth st0))
+                (div-in (if unif-p div0 (vgpu/bar-enter-div div0)))
+                (st-t0 (refine-lt-guard (bankstate-with-div-depth st0 div-in) cond-e))
+                (st-t1 (analyze-stmts st-t0 t-ss))
+                (st-e0 (bankstate-with-lanes
+                         (bankstate-with-intervals
+                           (bankstate-with-div-depth st-t1 div-in)
+                           saved-ivs)
+                         saved-lns))
+                (st-e1 (analyze-stmts st-e0 e-ss))
+                (div-out (if unif-p div0 (vgpu/bar-exit-div div-in))))
+           (bankstate-with-lanes
+             (bankstate-with-intervals
+               (bankstate-with-div-depth st-e1 div-out)
+               saved-ivs)
+             saved-lns)))
+        ((eq tag 's-while)
+         (let* ((cond-e (nth 1 s))
+                (b-ss (nth 2 s))
+                (unif-p (nth 3 s))
+                (st0 (scan-expr st cond-e))
+                (saved-ivs (bankstate-intervals st0))
+                (saved-lns (bankstate-lanes st0))
+                (div0 (bankstate-div-depth st0))
+                (div-in (if unif-p div0 (vgpu/bar-enter-div div0)))
+                (keep-v (lt-cond-var cond-e))
+                (muts (map-keys (collect-mutated b-ss (map))))
+                (st-w0 (widen-mutated-loop (bankstate-with-div-depth st0 div-in) muts keep-v))
+                (st-w1 (refine-lt-guard st-w0 cond-e))
+                (st-b1 (analyze-stmts st-w1 b-ss))
+                (div-out (if unif-p div0 (vgpu/bar-exit-div div-in))))
+           (bankstate-with-lanes
+             (bankstate-with-intervals
+               (bankstate-with-div-depth st-b1 div-out)
+               saved-ivs)
+             saved-lns)))
+        (t st))))
+
+  ;; Analyze a list of statements sequentially.
+  (def- analyze-stmts ((st BankState) (ss (list any))) -> BankState
+    (if (null ss)
+      st
+      (analyze-stmts (analyze-stmt st (car ss)) (cdr ss))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public GirKernel static shared-memory bank-conflict and bounds entry point
+  ;; ---------------------------------------------------------------------------
+
+  ;; Analyze a GirKernel for shared-memory bounds safety, 32-bank conflict degrees, and cp.async/barrier safety.
+  (def analyze-kernel-smem-banks ((k ir/GirKernel)) -> (pair sym any)
+    (let* ((bx (ir/girkernel-bx k))
+           (by (ir/girkernel-by k))
+           (bz (ir/girkernel-bz k))
+           (bsize (ir/gir-block-size k))
+           (al (min2 32 (max2 1 bsize)))
+           (smap (build-smem-map (ir/girkernel-smem k) (map)))
+           (st0 (make-bankstate bx by bz al smap (map) (map) 0 0 0 t t nil 0 1))
+           (st1 (analyze-stmts st0 (ir/girkernel-body k)))
+           (exit-cp-ok (and (bankstate-cp-async-ok st1)
+                            (fx= (vgpu/cp-async-outstanding-safe
+                                   (bankstate-cp-uncommitted st1)
+                                   (bankstate-cp-committed st1))
+                                 1)))
+           (total-bytes (ir/gir-smem-bytes k))
+           (smem-bytes-ok (fx= (vgpu/smem-total-bytes-ok total-bytes 49152) 1))
+           (accs (reverse (bankstate-accesses st1)))
+           (rep (put (put (put (put (put (put (put (put (map)
+                                                        "kernel" (ir/girkernel-name k))
+                                                   "smem-bytes" total-bytes)
+                                              "smem-bytes-ok" smem-bytes-ok)
+                                         "total-accesses" (length accs))
+                                    "oob-count" (bankstate-oob-count st1))
+                               "max-conflict-degree" (bankstate-max-conflict st1))
+                          "bar-uniform-ok" (bankstate-bar-uniform-ok st1))
+                     "cp-async-ok" exit-cp-ok)))
+      (cons 'ok (put rep "accesses" accs)))))
