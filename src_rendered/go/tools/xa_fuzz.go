@@ -1670,14 +1670,14 @@ func xafVerifyAdvCase(cfg XafzCfg, td string, caseId string, lp string, src stri
 		lpOpt := xafPathJoin(td, alCat(caseId, "_opt.aln"))
 		bpOpt := xafPathJoin(td, alCat(caseId, "_opt_o2"))
 		okC1, mC1 := xafRunCmd(
-	[]any{comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lp, "--out-elf", bp1},
+	[]any{comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lp, "--out-elf", bp1},
 	alCat(caseId, " compile -O1"),
 )
 		if (okC1 == nil) {
 			return mC1
 		} else {
 			okC2, mC2 := xafRunCmd(
-	[]any{comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lp, "--out-elf", bp2},
+	[]any{comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lp, "--out-elf", bp2},
 	alCat(caseId, " compile -O2"),
 )
 			if (okC2 == nil) {
@@ -1714,7 +1714,7 @@ func xafVerifyAdvCase(cfg XafzCfg, td string, caseId string, lp string, src stri
 											return mo
 										} else {
 											okco, mco := xafRunCmd(
-									[]any{comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lpOpt, "--out-elf", bpOpt},
+									[]any{comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lpOpt, "--out-elf", bpOpt},
 									alCat(caseId, " compile opt-O2"),
 								)
 											if (okco == nil) {
@@ -1773,8 +1773,8 @@ func xafVerifyPureCase(cfg XafzCfg, td string, caseId string, mode int64, lp str
 	comp := alGet(cfg, "compiler")
 	evalBin := alGet(cfg, "eval")
 	optBin := alGet(cfg, "opt")
-	cO1 := func() any { if (mode == 5) { return "xa-compile-to-elf-contracts" }; return "xa-compile-to-elf-packed" }()
-	cO2 := func() any { if (mode == 5) { return "xa-compile-to-elf-contracts-o2" }; return "xa-compile-to-elf-o2" }()
+	cO1 := func() any { if (mode == 5) { return "xa-compile-air-m4b-elf-contracts" }; return "xa-compile-air-m4b-elf-packed" }()
+	cO2 := func() any { if (mode == 5) { return "xa-compile-air-m4b-elf-contracts-o2" }; return "xa-compile-air-m4b-elf-o2" }()
 	bp1 := xafPathJoin(td, alCat(caseId, "_o1"))
 	bp2 := xafPathJoin(td, alCat(caseId, "_o2"))
 	lpOpt := xafPathJoin(td, alCat(caseId, "_opt.aln"))

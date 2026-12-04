@@ -53,7 +53,7 @@ abbrev FX_HALF : Int := 1152921504606846976  -- 2^60
 @[simp] def sar64 (w : UInt64) (s : UInt64) : UInt64 :=
   UInt64.ofBitVec (BitVec.sshiftRight w.toBitVec (s.toNat % 64))
 
-/-- Exact unguarded x86-64 machine operations from `src/xa_rt_num.aln`. -/
+/-- Exact unguarded x86-64 machine operations from `src/xa_air_rt_w1_num.aln`. -/
 @[simp] def rawFxAdd (a b : UInt64) : UInt64 := a + b
 @[simp] def rawFxSub (a b : UInt64) : UInt64 := a - b
 @[simp] def rawFxMul (a b : UInt64) : UInt64 := (sar64 a 3) * b
@@ -295,7 +295,7 @@ theorem unguarded_fxAdd_forges_pointer_tag :
     Invariant 2: Box Subtag Disjointness & Safe `vec-ref` Dispatch
     ============================================================================ -/
 
-/-- Exact 5-bit box subtags masked by `hdr &&& 248` (`0xF8`) in `src/xa_rt_gc_io.aln`. -/
+/-- Exact 5-bit box subtags masked by `hdr &&& 248` (`0xF8`) in `src/xa_air_rt*.aln`. -/
 abbrev SUBTAG_MASK           : UInt64 := 248  -- 0xF8 = 0b11111000
 abbrev SUBTAG_PID            : UInt64 := 72   -- 9  << 3
 abbrev SUBTAG_VEC            : UInt64 := 104  -- 13 << 3
@@ -403,7 +403,7 @@ structure BoxObj where
 @[simp] def BoxObj.header (obj : BoxObj) : UInt64 :=
   makeBoxHeader obj.sizeBytes obj.kind
 
-/-- Typed result of Alien's actual `rt_b_vec_ref` (`src/xa_rt_prims.aln:1047-1274`):
+/-- Typed result of Alien's actual `rt_b_vec_ref` (`src/xa_air_rt_w1_data.aln`):
     - `boxedVal w`   : tagged GC value read from a boxed vector (`subtag 104`)
     - `structTag w`  : tagged struct-type symbol at slot 0 of a raw struct (`subtag 120` / `152`)
     - `reboxedF64 b` : raw f64 field (`idx ≥ 1`) freshly wrapped via `rt_f64vec_box_r2` (`subtag 216`)
@@ -422,7 +422,7 @@ inductive VecRefResult where
   | .reboxedF64 _ => false
   | .reboxedI64 _ => false
 
-/-- Faithful `rt_b_vec_ref` runtime dispatch (`src/xa_rt_prims.aln:1047-1274`):
+/-- Faithful `rt_b_vec_ref` runtime dispatch (`src/xa_air_rt_w1_data.aln`):
     - `subtag 104` (`SUBTAG_VEC`)            -> `boxedVal` at `payload[idx]`
     - `subtag 120` (`SUBTAG_RAW_F64_STRUCT`) -> `structTag` at slot 0, or `reboxedF64` at `idx > 0`
     - `subtag 152` (`SUBTAG_RAW_I64_STRUCT`) -> `structTag` at slot 0, or `reboxedI64` at `idx > 0`
@@ -1453,7 +1453,7 @@ theorem legacy_prefixed_lin_table_collision :
     (LinTables.empty.markConsLin "__vlin:foo").isVecLin "foo" = false := by
   decide
 
-/-- Faithful 3-arg FBIP `rt_fbip_f64_vec_axpy (a, x, y)` (`src/xa_rt_prims.aln:5337-5349`):
+/-- Faithful 3-arg FBIP `rt_fbip_f64_vec_axpy (a, x, y)` (`src/xa_air_rt_w1_data.aln`):
     takes scalar `a`, source vector `xPtr`, and accumulator vector `yPtr`.
     When `yPtr` is linearly owned (`yLinear = true`, guaranteed disjoint from any other live root
     including any live `xPtr ≠ yPtr`) AND resides in `.nursery`, mutates `yPtr` in-place to
@@ -1656,7 +1656,7 @@ theorem boxed_vec_fbip_nursery_guard_sound
     Invariant 7: AVX2+FMA3 vs SSE2/Scalar Lane-Partition & CPUID/OSXSAVE/XGETBV
     ============================================================================ -/
 
-/-- Exact CPUID / XGETBV feature bitmasks matching `rt_detect_cpu_features` (`src/xa_rt_gc_io.aln`). -/
+/-- Exact CPUID / XGETBV feature bitmasks matching `rt_detect_cpu_features` (`src/xa_air_rt*.aln`). -/
 abbrev CPUID1_AVX_OSXSAVE_FMA_MASK : Nat := 0x18001000  -- 402657280: AVX (28) | OSXSAVE (27) | FMA3 (12)
 abbrev CPUID1_OSXSAVE_BIT          : Nat := 0x08000000  -- bit 27
 abbrev CPUID1_AVX_BIT              : Nat := 0x10000000  -- bit 28
@@ -1815,7 +1815,7 @@ theorem avx2_axpy_int_exact (a : Int) (xs ys : List Int) :
                  Stack Red-Zone Guard (`gs:[504]`)
     ============================================================================ -/
 
-/-- Exact TLS `gs:[320]` (`sbMode`) values in `src/xa_rt_gc_io.aln`:
+/-- Exact TLS `gs:[320]` (`sbMode`) values in `src/xa_air_rt*.aln`:
     `0` = normal host execution, `2` = `xa-jit-sandbox`, `3` = host `xa-try`. -/
 abbrev SB_MODE_NORMAL  : Nat := 0
 abbrev SB_MODE_SANDBOX : Nat := 2
@@ -1945,9 +1945,9 @@ theorem stack_guard_int_traps_without_underflow (floor rsp frameBytes : Int)
 
 /-! ============================================================================
     INVARIANT 7: HAMT FBIP Linear-Ownership & Nursery-Guard Soundness
-    Models `rt_fbip_map_put` / `rt_fbip_hnode_put` (`src/xa_rt_prims.aln`) and
+    Models `rt_fbip_map_put` / `rt_fbip_hnode_put` (`src/xa_air_rt_w1_data.aln`) and
     the `-O2` linear map analysis `xa-o2-mlin-*` / `xa-fp-can-seed-p`
-    (`src/xa_comp_analysis.aln`, `src/xa_comp_expr.aln`).
+    (`src/xa_comp_analysis.aln`, `src/xa_air_lower.aln`).
     Every object kind (`MAP` wrapper, `HNODE`, leaf `(k . v)` cons cell) carries
     its own `MemRegion`; in-place mutation occurs ONLY when linearly owned AND
     `nurseryCheck` holds AFTER any intervening allocating call / minor GC.
@@ -3262,7 +3262,7 @@ abbrev MAP_ANONYMOUS            : Nat := 0x20
 abbrev MMAP_NO_FD_WORD          : Nat := 0xffffffff
 
 /-- Classic BPF (cBPF) instruction subset executed by the Linux kernel seccomp filter VM
-    (exactly the 4 opcodes emitted by `rt_iso_seccomp_bpf` in `src/xa_rt_actors.aln`):
+    (exactly the 4 opcodes emitted by `rt_build_seccomp_bpf` in `src/xa_air_rt_w2_sb.aln`):
     - `ldW off`       : `BPF_LD | BPF_W | BPF_ABS` (`0x20` = 32) — load 32-bit word at `off` into `A`
     - `jeqK k jt jf`  : `BPF_JMP | BPF_JEQ | BPF_K` (`0x15` = 21) — if `A == k` jump `+1+jt` else `+1+jf`
     - `jsetK k jt jf` : `BPF_JMP | BPF_JSET | BPF_K` (`0x45` = 69) — if `(A &&& k) ≠ 0` jump `+1+jt` else `+1+jf`
@@ -3310,7 +3310,7 @@ def evalBpf (prog : List BpfInsn) (d : SeccompData) : Nat :=
   evalBpfStep prog d prog.length 0 0
 
 /-- Concrete 35-instruction Linux x86-64 `seccomp-bpf` filter — bit-for-bit identical to
-    `rt_iso_seccomp_bpf` in `src/xa_rt_actors.aln` (enforced by automated parity gate in
+    `rt_build_seccomp_bpf` in `src/xa_air_rt_w2_sb.aln` (enforced by automated parity gate in
     `bench/verify/run_verify.aln`):
     1. Enforce `arch == AUDIT_ARCH_X86_64` (blocks x32 / ia32 syscall-table confusion).
     2. Allow `read (0)` ONLY on stdin (`arg0Hi == 0 ∧ arg0Lo == 0`).
@@ -4621,7 +4621,7 @@ theorem arena_fbip_mark_prevents_outer_to_arena_write
   simp [arenaFbipWriteAllowed] at hallow
   exact hallow
 
-/-- Exact TLS slot layout invariant matching `src/xa_comp_expr.aln` & `src/xa_rt_gc_io.aln`:
+/-- Exact TLS slot layout invariant matching `src/xa_be_x64.aln` & `src/xa_air_rt*.aln`:
     catch-stack offsets remain strictly below `63392`, while all 64 active `with-arena`
     32-byte descriptors at `63424 + d * 32` remain strictly below `65472 < 65480` (`arenaDepth`/`flags` block). -/
 @[simp] def tlsArenaSlotOffset (d : Nat) : Nat := 63424 + d * 32

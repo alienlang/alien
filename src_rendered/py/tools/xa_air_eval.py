@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 440 fns, 0 structs | 27 effectful]
+# [Alien pure view (python) | 441 fns, 0 structs | 27 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1889,11 +1889,14 @@ def xaire_fmt_loop(stk: XaaeFmtStk, out: XaaeStrList) -> str:
             return xaire_fmt_loop(xaire_push_sep_items(es, cons(cons(0, ")"), rem)), cons("#(", out))
         elif pairp(item):
             col = xaire_collect_pair(item, None)
-            return xaire_fmt_loop(xaire_push_sep_items(reverse(head(col)), (
-                cons(cons(0, ")"), rem)
-                if (tail(col) is None)
-                else cons(cons(0, " . "), cons(cons(1, tail(col)), cons(cons(0, ")"), rem)))
-            )), cons("(", out))
+            if ((tail(col) is None) and al_truthy(xaire_quote_form_rev_p(head(col)))):
+                return xaire_fmt_loop(cons(cons(1, head(head(col))), rem), cons("'", out))
+            else:
+                return xaire_fmt_loop(xaire_push_sep_items(reverse(head(col)), (
+                    cons(cons(0, ")"), rem)
+                    if (tail(col) is None)
+                    else cons(cons(0, " . "), cons(cons(1, tail(col)), cons(cons(0, ")"), rem)))
+                )), cons("(", out))
         elif vecp(item):
             es = xaire_vec_to_list(item)
             return xaire_fmt_loop(xaire_push_sep_items(es, cons(cons(0, ")"), rem)), cons("#(", out))
@@ -1908,6 +1911,16 @@ def xaire_fmt_loop(stk: XaaeFmtStk, out: XaaeStrList) -> str:
             return xaire_fmt_loop(rem, cons(xaire_fmt_f64(item), out))
         else:
             return xaire_fmt_loop(rem, cons(format_sexp(item), out))
+
+# True when reversed proper-list elements spell `(quote x)`, which the native printer abbreviates as `'x`.
+def xaire_quote_form_rev_p(ritems: XaaeAnyList) -> bool:
+    return (
+        pairp(ritems) and
+        (
+            pairp(tail(ritems)) and
+            (al_bool((tail(tail(ritems)) is None)) and al_eq(head(tail(ritems)), sym("quote")))
+        )
+    )
 
 # Walks a cons spine (unwrapping arena objects) to separate list elements from any non-nil dotted tail.
 def xaire_collect_pair(p: Any, acc: XaaeAnyList) -> tuple[XaaeAnyList, Any]:

@@ -4,14 +4,14 @@
 -- Self-contained using Lean 4 Init only: zero Mathlib, zero custom axioms, zero sorry / sorryAx.
 --
 -- Grounded in:
---   * Part A: `src/xa_rt_actors.aln`
+--   * Part A: `src/xa_air_rt_w2_par.aln`
 --       - 64-bit `[msg+16]` remote-flag bit 62 & 16 MiB TCP frame cap (`rt_tcl_loop`)
 --       - Binary codec opcodes `0..8, 10` (`rt_msg_encode` / `rt_msg_decode`)
 --       - Remote opcode-10 (raw shared-binary pointer) rejection (`rt_mdv_chk10`)
 --       - BigInt canonicality validation (`rt_mdec_big`: sign ∈ {1, -1}, 1 ≤ nlimbs ≤ 65536, top ≠ 0)
 --       - Recursion depth cap `MAX_DEC_DEPTH = 256` (`gs:[456]`)
 --       - Strict cross-actor heap isolation (remote & local sends) + encode/decode roundtrip
---   * Part B: `src/xa_rt_gc_io.aln`
+--   * Part B: `src/xa_air_rt*.aln`
 --       - 32 MiB W^X JIT span evacuation (`rt_jit_evacuate_val`, depth cap `256` in `gs:[448]`)
 --       - Closure escape rejection (`rt_jev_clo`), zero dangling JIT pointers & `munmap` safety
 --       - Logical value preservation across all non-closure sandbox value representations
@@ -22,13 +22,13 @@ namespace AlienActorSandboxProofs
 
 /-! ============================================================================
     PART A: Binary Actor Message Codec & Cross-Actor Heap Isolation
-            (`src/xa_rt_actors.aln`)
+            (`src/xa_air_rt_w2_par.aln`)
     ============================================================================ -/
 
-/-- Exact runtime caps from `src/xa_rt_actors.aln`. -/
-abbrev MAX_TCP_FRAME : Nat := 16777216  -- 16 MiB (`xa-rt-act-emit-tcl-len-cap-onto`)
-abbrev MAX_DEC_DEPTH : Nat := 256       -- `gs:[456]` cap (`xa-rt-act-emit-mdec-pro-inc-onto`)
-abbrev MAX_BIG_LIMBS : Nat := 65536     -- `xa-rt-act-emit-mdb-nlimbs-chk-onto`
+/-- Exact runtime caps from `src/xa_air_rt_w2_par.aln`. -/
+abbrev MAX_TCP_FRAME : Nat := 16777216  -- 16 MiB
+abbrev MAX_DEC_DEPTH : Nat := 256       -- `gs:[456]` cap
+abbrev MAX_BIG_LIMBS : Nat := 65536     -- BigInt limb cap
 
 /-- Heap ownership regions in the Alien multicore actor runtime. -/
 inductive Region where
@@ -43,7 +43,7 @@ structure HeapPtr where
   addr   : Nat
   deriving DecidableEq, Repr
 
-/-- Runtime value model for Alien actor messages (`src/xa_rt_actors.aln`).
+/-- Runtime value model for Alien actor messages (`src/xa_air_rt_w2_par.aln`).
     `sharedBin p len` models zero-copy refcounted immutable binaries (`hdr | 128`,
     allocated in `Region.sharedImmutable`). -/
 inductive ActorVal where
@@ -279,7 +279,7 @@ theorem valEquiv_equivalence :
     (∀ v1 v2 v3, ValEquiv v1 v2 → ValEquiv v2 v3 → ValEquiv v1 v3) :=
   ⟨valEquiv_refl, valEquiv_symm, valEquiv_trans⟩
 
-/-- Binary wire format matching Alien's exact opcodes in `src/xa_rt_actors.aln`:
+/-- Binary wire format matching Alien's exact opcodes in `src/xa_air_rt_w2_par.aln`:
     `0=nil, 1=fix, 2=big, 3=str, 4=sym, 5=pair, 6=vec, 7=map, 8=pid, 10=sharedBinRawPtr`.
     `wInvalid` models any reserved/unknown opcode byte (`9`, `11..255`). -/
 inductive WireMsg where
@@ -295,7 +295,7 @@ inductive WireMsg where
   | wSharedBinRawPtr (p : HeapPtr) (len : Nat)
   | wInvalid (op : UInt8)
 
-/-- Exact wire opcode byte for each `WireMsg` constructor (`src/xa_rt_actors.aln`). -/
+/-- Exact wire opcode byte for each `WireMsg` constructor (`src/xa_air_rt_w2_par.aln`). -/
 @[simp] def wireOpcode : WireMsg → UInt8
   | .wNil                 => 0
   | .wFix _               => 1
@@ -334,7 +334,7 @@ mutual
     | (k, v) :: kvs => containsOpcode10 k || containsOpcode10 v || containsOpcode10Map kvs
 end
 
-/-- Frame header stored in `[msg+16]` (`src/xa_rt_actors.aln:29-40, 170-174`):
+/-- Frame header stored in `[msg+16]` (`src/xa_air_rt_w2_par.aln`):
     bit 62 is `isRemote`, bits `61..0` hold `frameLen`. -/
 structure FrameHeader where
   isRemote : Bool
@@ -344,12 +344,12 @@ structure FrameHeader where
 abbrev REMOTE_FLAG_BIT : UInt64 := (1 : UInt64) <<< 62
 abbrev FRAME_LEN_MASK  : UInt64 := REMOTE_FLAG_BIT - 1
 
-/-- Exact 64-bit `[msg+16]` header packing (`xa-rt-act-emit-tcl-mark-rem-onto`). -/
+/-- Exact 64-bit `[msg+16]` header packing. -/
 @[simp] def packFrameHeader (h : FrameHeader) : UInt64 :=
   let lenWord : UInt64 := UInt64.ofNat h.frameLen
   if h.isRemote then REMOTE_FLAG_BIT ||| lenWord else lenWord
 
-/-- Exact 64-bit `[msg+16]` header unpacking (`xa-rt-act-emit-mdec-hdr-onto`). -/
+/-- Exact 64-bit `[msg+16]` header unpacking. -/
 @[simp] def unpackFrameHeader (w : UInt64) : FrameHeader :=
   { isRemote := ((w >>> 62) &&& 1) != 0
     frameLen := (w &&& FRAME_LEN_MASK).toNat }
@@ -457,7 +457,7 @@ theorem frameHeader_bit62_roundtrip (h : FrameHeader) (hlen : h.frameLen ≤ MAX
         rw [hmaskEq, UInt64.toNat_ofNat', Nat.mod_eq_of_lt h64]
       simp [hrem, hmask]
 
-/-- Result of TCP frame ingress (`rt_tcl_loop` in `src/xa_rt_actors.aln:2295-2301`).
+/-- Result of TCP frame ingress (`rt_tcl_loop` in `src/xa_air_rt_w2_par.aln`).
     Enforces `rawLen ≤ MAX_TCP_FRAME` BEFORE calling `rt_msg_alloc`, and marks bit 62 (`isRemote = true`).
     Modeling note: this is post-authentication ingress. Every connection first passes the
     `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 challenge-response (`rt_nsec_server_hs`: nonce, constant-time MAC compare, 5 s
@@ -477,7 +477,7 @@ theorem remote_tcp_rejects_frame_over_16MiB (rawLen : Nat) (payload : WireMsg)
   have hnot : ¬ (rawLen ≤ MAX_TCP_FRAME) := by omega
   simp [receiveTcpFrame, hnot]
 
-/-- Exact BigInt canonicality predicate enforced by `rt_mdec_big` (`src/xa_rt_actors.aln:48-70`). -/
+/-- Exact BigInt canonicality predicate enforced by `rt_mdec_big` (`src/xa_air_rt_w2_par.aln`). -/
 @[simp] def isCanonicalBigProp (sign : Int) (limbs : List UInt32) : Prop :=
   (sign = 1 ∨ sign = -1) ∧
   1 ≤ limbs.length ∧
@@ -568,9 +568,9 @@ mutual
     | (k, v) :: kvs => max (max (valDepth k) (valDepth v)) (valDepthMap kvs)
 end
 
--- Binary serializer `rt_msg_encode` (`src/xa_rt_actors.aln:595-888`).
+-- Binary serializer `rt_msg_encode` (`src/xa_air_rt_w2_par.aln`).
 mutual
-  /-- Binary serializer `rt_msg_encode` (`src/xa_rt_actors.aln:595-888`).
+  /-- Binary serializer `rt_msg_encode` (`src/xa_air_rt_w2_par.aln`).
       When `isRemote = true`, `sharedBin` is serialized by copying string bytes as opcode `3`
       (`wStr`), NEVER emitting opcode `10` (`wSharedBinRawPtr`).
       When `isRemote = false`, `sharedBin` emits zero-copy opcode `10`. -/
@@ -601,9 +601,9 @@ end
 @[simp] def actorAllocPtr (targetActor : Nat) (tagAddr : Nat) : HeapPtr :=
   { region := .actorHeap targetActor, addr := tagAddr }
 
--- Binary deserializer `rt_msg_decode` (`src/xa_rt_actors.aln:891-1160`).
+-- Binary deserializer `rt_msg_decode` (`src/xa_air_rt_w2_par.aln`).
 mutual
-  /-- Binary deserializer `rt_msg_decode` (`src/xa_rt_actors.aln:891-1160`):
+  /-- Binary deserializer `rt_msg_decode` (`src/xa_air_rt_w2_par.aln`):
       * enforces `depth ≤ MAX_DEC_DEPTH` (and `depth + 1 ≤ MAX_DEC_DEPTH` on container entry),
       * rejects opcode `10` (`wSharedBinRawPtr`) unconditionally whenever `isRemote = true`,
       * enforces canonical BigInt encoding (`checkCanonicalBig`),
@@ -1292,13 +1292,13 @@ theorem encode_decode_preserves_value (isRemote : Bool) (B : Nat) (v : ActorVal)
 
 /-! ============================================================================
     PART B: W^X JIT Sandbox Evacuation, Unmap Safety, `gs:[320]` Trap-Unwind
-            & AF_UNIX FD Table Isolation (`src/xa_rt_gc_io.aln`)
+            & AF_UNIX FD Table Isolation (`src/xa_air_rt*.aln`)
     ============================================================================ -/
 
-/-- Exact sandbox & AF_UNIX runtime constants from `src/xa_rt_gc_io.aln`. -/
-abbrev JIT_REGION_SIZE : Nat := 33554432  -- 32 MiB W^X JIT span (`src/xa_rt_gc_io.aln:7078`)
+/-- Exact sandbox & AF_UNIX runtime constants from `src/xa_air_rt*.aln`. -/
+abbrev JIT_REGION_SIZE : Nat := 33554432  -- 32 MiB W^X JIT span (`src/xa_air_rt*.aln`)
 abbrev MAX_EVAC_DEPTH  : Nat := 256       -- `gs:[448]` cap (`rt_jev_depth_inc`)
-abbrev MAX_UNIX_FD     : Nat := 4096      -- `rt_unix_fd_tab` size (`src/xa_rt_gc_io.aln:58`)
+abbrev MAX_UNIX_FD     : Nat := 4096      -- `rt_unix_fd_tab` size (`src/xa_air_rt*.aln`)
 
 /-- Virtual address span of the 32 MiB W^X JIT sandbox mapping. -/
 structure JitSpan where
@@ -1314,7 +1314,7 @@ instance (j : JitSpan) (addr : Nat) : Decidable (inJit j addr) :=
   inferInstanceAs (Decidable (j.base ≤ addr ∧ addr < j.base + j.size))
 
 /-- All runtime value kinds that can be returned across the W^X JIT sandbox boundary
-    (`rt_jit_evacuate_val`, `src/xa_rt_gc_io.aln:5252-5540`). -/
+    (`rt_jit_evacuate_val`, `src/xa_air_rt*.aln`). -/
 inductive SVal where
   | fix (n : Int)
   | nil
@@ -1457,9 +1457,9 @@ private theorem evacAddr_noJit (j : JitSpan) (addr hostNext : Nat)
   · next hnot =>
     exact ⟨hnot, Nat.le_refl _⟩
 
--- Exact model of `rt_jit_evacuate_val` (`src/xa_rt_gc_io.aln:5252-5540`).
+-- Exact model of `rt_jit_evacuate_val` (`src/xa_air_rt*.aln`).
 mutual
-  /-- Exact model of `rt_jit_evacuate_val` (`src/xa_rt_gc_io.aln:5252-5540`):
+  /-- Exact model of `rt_jit_evacuate_val` (`src/xa_air_rt*.aln`):
       * rejects any `SVal.clo` anywhere (returns `none`),
       * rejects nesting deeper than `MAX_EVAC_DEPTH = 256` (`gs:[448]`),
       * copies any value (including `slice`'s underlying `baseAddr`) lying in `inJit j` to `hostNext`,
@@ -2032,7 +2032,7 @@ end
     PART B.4: Sandbox TLS `gs:[320]` Trap-Unwind Safety (`rt_b_xa_jit_sandbox`)
     ============================================================================ -/
 
-/-- Exact TLS `gs:[320]` mode encoding in `src/xa_rt_gc_io.aln`:
+/-- Exact TLS `gs:[320]` mode encoding in `src/xa_air_rt*.aln`:
     `0 = none`, `1 = compile/evac`, `2 = exec`, `3 = xa-try`. -/
 inductive SbMode where
   | none        -- gs:[320] = 0
@@ -2054,7 +2054,7 @@ inductive SbOutcome where
   | returnedErr (msg : String)
   | hostCrashed (exitCode : Nat)
 
-/-- Machine-level TLS & JIT-mapping state of `rt_b_xa_jit_sandbox` (`src/xa_rt_gc_io.aln:6914-7309`). -/
+/-- Machine-level TLS & JIT-mapping state of `rt_b_xa_jit_sandbox` (`src/xa_air_rt*.aln`). -/
 structure SandboxState where
   gs320     : SbMode     -- TLS gs:[320] trap-handler mode
   jitMapped : Bool       -- TLS gs:[400] != 0 (32 MiB W^X JIT region currently mapped)
@@ -2063,7 +2063,7 @@ structure SandboxState where
   evacDepth : Nat        -- TLS gs:[448] evacuation recursion depth counter
   outcome   : SbOutcome
 
-/-- Exact transition of `rt_fatal` → `rt_sb_unwind_cstr` → `rt_sb_catch` (`src/xa_rt_gc_io.aln:6914-7309`). -/
+/-- Exact transition of `rt_fatal` → `rt_sb_unwind_cstr` → `rt_sb_catch` (`src/xa_air_rt*.aln`). -/
 @[simp] def sandboxTrap (st : SandboxState) (msg : String) : SandboxState :=
   match st.gs320 with
   | .none =>
@@ -2097,7 +2097,7 @@ structure SandboxState where
         outcome   := .returnedErr msg }
 
 /-- Combined post-execution evacuation & unmap step in `rt_b_xa_jit_sandbox`
-    (`src/xa_rt_gc_io.aln:7218-7259`). -/
+    (`src/xa_air_rt*.aln`). -/
 @[simp] def sandboxEvacuateAndUnmap (st : SandboxState) (j : JitSpan)
     (v : SVal) (hostNext : Nat) : SandboxState :=
   match evacuateVal 0 j v hostNext with
@@ -2176,7 +2176,7 @@ theorem exec_trap_with_gs320_mode2_unmaps_jit_and_restores_memcap
     PART B.5: AF_UNIX FD Table Isolation (`rt_unix_fd_tab`)
     ============================================================================ -/
 
-/-- `rt_unix_fd_tab` (`src/xa_rt_gc_io.aln:57-59, 7513-7826`) together with the set of
+/-- `rt_unix_fd_tab` (`src/xa_air_rt*.aln, 7513-7826`) together with the set of
     host-owned file descriptors (`stdin=0`, `stdout=1`, `stderr=2`, open host files). -/
 structure UnixFdTab where
   tab     : Nat → Bool
@@ -2186,7 +2186,7 @@ structure UnixFdTab where
 @[simp] def UnixFdTabInv (u : UnixFdTab) : Prop :=
   ∀ fd : Nat, u.hostFds fd → u.tab fd = false
 
-/-- Exact `rt_ux_fd_chk` bounds & membership check (`src/xa_rt_gc_io.aln:7533-7543`) on signed
+/-- Exact `rt_ux_fd_chk` bounds & membership check (`src/xa_air_rt*.aln`) on signed
     61-bit fixnum `fd : Int` (rejecting negative FDs and FDs ≥ 4096). -/
 @[simp] def unixFdCheck (tab : Nat → Bool) (fd : Int) : Bool :=
   if 0 ≤ fd ∧ fd < (MAX_UNIX_FD : Int) then tab fd.toNat else false
@@ -2223,28 +2223,28 @@ structure UnixOpResult where
     fun k => if k == fd.toNat then false else tab k
   else tab
 
-/-- `rt_b_unix_close` (`src/xa_rt_gc_io.aln:7815-7826`). -/
+/-- `rt_b_unix_close` (`src/xa_air_rt*.aln`). -/
 @[simp] def unixClose (tab : Nat → Bool) (fd : Int) : UnixOpResult :=
   if unixFdCheck tab fd then
     { tab' := unixFdClr tab fd, syscall := some (.close fd.toNat) }
   else
     { tab' := tab, syscall := none }
 
-/-- `rt_b_unix_write` (`src/xa_rt_gc_io.aln:7786-7814`). -/
+/-- `rt_b_unix_write` (`src/xa_air_rt*.aln`). -/
 @[simp] def unixWrite (tab : Nat → Bool) (fd : Int) (data : String) : UnixOpResult :=
   if unixFdCheck tab fd then
     { tab' := tab, syscall := some (.sendto fd.toNat data) }
   else
     { tab' := tab, syscall := none }
 
-/-- `rt_b_unix_read_line` (`src/xa_rt_gc_io.aln:7700-7785`). -/
+/-- `rt_b_unix_read_line` (`src/xa_air_rt*.aln`). -/
 @[simp] def unixReadLine (tab : Nat → Bool) (fd : Int) : UnixOpResult :=
   if unixFdCheck tab fd then
     { tab' := tab, syscall := some (.readLine fd.toNat) }
   else
     { tab' := tab, syscall := none }
 
-/-- `rt_b_unix_accept` (`src/xa_rt_gc_io.aln:7680-7699`). -/
+/-- `rt_b_unix_accept` (`src/xa_air_rt*.aln`). -/
 @[simp] def unixAccept (tab : Nat → Bool) (fd : Int) (acceptedFd : Option Int) : UnixOpResult :=
   if unixFdCheck tab fd then
     let nextTab := match acceptedFd with

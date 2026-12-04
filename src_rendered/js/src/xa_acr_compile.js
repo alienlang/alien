@@ -180,7 +180,6 @@ function xaAcrCCompileTopFns(funcs, fnLblMap, dataMap, cmod, o2P, preemptP, acc)
 }
 
 /** Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln). */
-// local
 function xaAcrCDropDioEpollForms(forms, acc) {
   if ((forms === null)) {
     return reverse(acc);
@@ -198,7 +197,6 @@ function xaAcrCDropDioEpollForms(forms, acc) {
 }
 
 /** Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln). */
-// local
 function xaAcrCDropDioEpollSigs(sigs, acc) {
   if ((sigs === null)) {
     return reverse(acc);

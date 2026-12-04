@@ -7015,11 +7015,12 @@ xa_air_rt_core_list_routines() ->
             [val],
             [
                 'let',
-                [[cur, val, lst], [out, val, acc], [sb, i64, ['if', ['==', ['tc-load', sandbox], 2], 1, 0]]],
-                ['if', ['!=', sb, 0], ['call-void', "rt_sb_charge", 1]],
+                [[cur, val, lst], [out, val, acc], [sb, i64, ['tc-load', sandbox]]],
+                ['if', ['==', sb, 2], ['call-void', "rt_sandbox_tick"]],
                 [
                     while,
                     ['==', ['and', ['val->i64', cur], 7], 1],
+                    ['if', ['==', sb, 2], ['call-void', "rt_sandbox_tick"]],
                     [
                         'let',
                         [
@@ -7028,8 +7029,7 @@ xa_air_rt_core_list_routines() ->
                         ],
                         ['set!', out, [call, "rt_b_cons", hd, out]],
                         ['set!', cur, tl]
-                    ],
-                    ['if', ['!=', sb, 0], ['call-void', "rt_sb_charge", 1]]
+                    ]
                 ],
                 [ret, out]
             ]
@@ -12102,7 +12102,7 @@ xa_air_rt_jit_syms_dedup(Xs, Seen, Acc) ->
     end.
 
 %% Emits the x86-64 O(1)-stack return-guard and MV-truncation trampoline (`rt_tail_guard`, `rt_tail_guard_ret`,
-%% `rt_tail_guard_chk`) onto an xa-asm accumulator, shared by portable AIR (m4b/m4a) and legacy ELF with zero legacy deps.
+%% `rt_tail_guard_chk`) onto an xa-asm accumulator.
 %% Entry (via jmp after caller epilogue): rdi..r9 = args 0..5, r10 = clo, r11 = target code addr,
 %% rax = guard code (0 = MV truncation only, 1..21 = primitive type guard + MV truncation).
 %% Pushes at most one 0-GC-slot frame ([rbp-8] = 0, [rbp-16] = 45-bit exact-order guard state):

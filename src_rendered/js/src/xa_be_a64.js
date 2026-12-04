@@ -9557,7 +9557,7 @@ function xaBeA64ParMergePacked(codeChunks, dataForms, bssSize) {
 
 /**
  * Single-segment compatibility wrapper (for origin/arm64-style form lists)
- * Translate legacy/origin-style AArch64 mnemonic aliases (`label`, `adr`, `ldr`, `add`, etc.) to internal IR forms.
+ * Translate raw AArch64 mnemonic aliases (`label`, `adr`, `ldr`, `add`, etc.) to internal IR forms.
  */
 function xaBeA64NormRawForm(f) {
   const op = head(f);
@@ -9637,7 +9637,7 @@ function xaBeA64NormRawForm(f) {
   }
 }
 
-/** Normalize a list of legacy raw AArch64 assembly forms. */
+/** Normalize a list of raw AArch64 assembly forms. */
 function xaBeA64NormRawForms(fs, acc) {
   if ((fs === null)) {
     return reverse(acc);
@@ -9671,7 +9671,7 @@ function xaBeA64EmitRawElfNfs(nfs) {
 /**
  * Test support for tests/run_air_m5a_selftest.aln: compile the privileged `(air-module ...)` form that heads `forms`
  * (full RA, or the fast RA after a leading `(fast-ra)` form) and emit a raw ELF of the remaining raw driver forms
- * (which define `_start`) followed by the compiled code, which skips the legacy raw-form normalization (its
+ * (which define `_start`) followed by the compiled code, which skips the raw-form normalization (its
  * `movz`/`movk` operands are already internal). Raises on a parse or compile error.
  */
 function xaBeA64EmitAirRawElf(forms) {

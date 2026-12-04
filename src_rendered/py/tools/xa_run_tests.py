@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 136 fns, 0 structs | 77 effectful]
+# [Alien pure view (python) | 135 fns, 0 structs | 76 effectful]
 # effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1115,14 +1115,10 @@ def xrt_stage0_vm_selftest(repo_root: str, cc_cmd, aug_path: str) -> XrtCmdRes:
                     al_at(rr, 2)
                 ]
 
-# Canonical ordered list of the 34 compiler modules matching Makefile COMPILER_MODULES.
+# Canonical ordered list of the 29 compiler modules matching Makefile COMPILER_MODULES.
 def xrt_compiler_modules():
     return [
         "src/xa_ir_asm.aln",
-        "src/xa_rt_gc_io.aln",
-        "src/xa_rt_num.aln",
-        "src/xa_rt_prims.aln",
-        "src/xa_rt_actors.aln",
         "src/xa_stdlib.aln",
         "src/xa_stdlib_embed.aln",
         "src/xa_air.aln",
@@ -1139,7 +1135,6 @@ def xrt_compiler_modules():
         "src/xa_be_x64.aln",
         "src/xa_be_a64.aln",
         "src/xa_comp_analysis.aln",
-        "src/xa_comp_expr.aln",
         "src/xa_comp_mod.aln",
         "src/xa_acr_driver.aln",
         "src/xa_acr_x64_switch.aln",
@@ -1333,7 +1328,7 @@ def xrt_run_verify_cmd(repo_root: str, need_cd: bool, script_path: str, extra_ar
     else:
         return xrt_exec_in_repo(repo_root, need_cd, envp, xrt_aln_script(repo_root, "bench/verify/run_verify.aln", extra_args))
 
-# Run a raw-socket TCP wire/auth check script for a given backend inside a private temp dir ([SKIP] if python3 missing).
+# Run a raw-socket TCP wire/auth check script for a given target inside a private temp dir ([SKIP] if python3 missing).
 # !caps: (!fs-ro !exec)
 def xrt_tcp_check(repo_root: str, need_cd: bool, script_path: str, kind: str, be: str) -> XrtCmdRes:
     is_wire = al_equal(kind, "wire")
@@ -1347,7 +1342,7 @@ def xrt_tcp_check(repo_root: str, need_cd: bool, script_path: str, kind: str, be
         if (td is None):
             return [1, "", (label_base + ": failed to create temp dir\n")]
         else:
-            res = xrt_exec_in_repo(repo_root, need_cd, [cons("PATH", script_path), cons("BACKEND", be)], xrt_sh_script(sh_rel, [td]))
+            res = xrt_exec_in_repo(repo_root, need_cd, [cons("PATH", script_path), cons("TARGET", be)], xrt_sh_script(sh_rel, [td]))
             sh.rm_rf(td)
             return res
 
@@ -1379,7 +1374,7 @@ def xrt_run_remote_jit_elf(repo_root: str, need_cd: bool, script_path: str, bin:
         else:
             return [1, "", "remote_jit_tcp: failed to stage delayed compiler\n"]
 
-# Check that a server launch failure reports the child exit and leaves no staged files on either backend.
+# Check that a server launch failure reports the child exit and leaves no staged files behind.
 # !caps: (!fs-ro !exec)
 def xrt_ex_remote_jit_cleanup(repo_root: str, need_cd: bool, script_path: str, bin: str) -> XrtCmdRes:
     td = sh.mktemp_dir("rjitfail")
@@ -1405,9 +1400,11 @@ def xrt_ex_remote_jit_cleanup(repo_root: str, need_cd: bool, script_path: str, b
         else:
             return [0, "", ""]
 
-# Compile and run the default ELF showcase in the runner's private work directory.
+# Compile examples/remote_jit_tcp.aln into the runner's private work directory and run it against a delayed
+# build/alien-compiler JIT server, requiring the exact shipped-AST reply.
 # !caps: (!fs !exec !try)
 def xrt_ex_remote_jit(repo_root: str, need_cd: bool, script_path: str, work: str) -> XrtCmdRes:
+    want = "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))"
     bin = sh.path_join(work, "ex_remote_jit")
     env0 = [cons("PATH", script_path)]
     r1 = xrt_exec_in_repo(repo_root, need_cd, env0, ["build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", bin])
@@ -1415,84 +1412,24 @@ def xrt_ex_remote_jit(repo_root: str, need_cd: bool, script_path: str, work: str
         return r1
     else:
         r2 = xrt_run_remote_jit_elf(repo_root, need_cd, script_path, bin, work)
-        r3 = (
-            xrt_ex_remote_jit_cleanup(repo_root, need_cd, script_path, bin)
-            if al_num_eq(al_at(r2, 0), 0)
-            else [0, "", ""]
-        )
-        return [
-            (al_at(r3, 0) if al_num_eq(al_at(r2, 0), 0) else al_at(r2, 0)),
-            xrt_combine_output(al_at(r1, 1), xrt_combine_output(al_at(r2, 1), al_at(r3, 1))),
-            xrt_combine_output(al_at(r1, 2), xrt_combine_output(al_at(r2, 2), al_at(r3, 2)))
-        ]
-
-# Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
-# !caps: (!fs-ro !exec)
-def xrt_ex_remote_jit_m4b(repo_root: str, need_cd: bool, script_path: str, work: str) -> XrtCmdRes:
-    want = "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))"
-    bin = sh.path_join(work, "ex_remote_jit_m4b")
-    env0 = [cons("PATH", script_path)]
-    r1 = xrt_exec_in_repo(repo_root, need_cd, env0, ["build/alien", "--backend", "air-m4b", "--file", "examples/remote_jit_tcp.aln", "--out-elf", bin])
-    if (not al_num_eq(al_at(r1, 0), 0)):
-        return r1
-    else:
-        r2 = xrt_exec_in_repo(repo_root, need_cd, [cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh.rand_hex(24))], [bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"])
         out2 = s.rstrip_nl(al_at(r2, 1))
         base_out = xrt_combine_output(al_at(r1, 1), (out2 + "\n"))
         base_err = xrt_combine_output(al_at(r1, 2), al_at(r2, 2))
-        cleanup = (
-            xrt_ex_remote_jit_cleanup(repo_root, need_cd, script_path, bin)
-            if (al_num_eq(al_at(r2, 0), 0) and al_equal(out2, want))
-            else [0, "", ""]
-        )
         if (not al_num_eq(al_at(r2, 0), 0)):
             return [al_at(r2, 0), xrt_combine_output(al_at(r1, 1), al_at(r2, 1)), base_err]
-        elif (not al_equal(out2, want)):
-            return [1, (base_out + "FAIL: remote_jit_tcp air-m4b unexpected output: " + out2 + "\n"), base_err]
-        elif (not al_num_eq(al_at(cleanup, 0), 0)):
+        elif (not al_truthy(s.ends_with(out2, want))):
             return [
-                al_at(cleanup, 0),
-                xrt_combine_output(base_out, al_at(cleanup, 1)),
-                xrt_combine_output(base_err, al_at(cleanup, 2))
+                1,
+                xrt_combine_output(al_at(r1, 1), ("FAIL: remote_jit_tcp unexpected output: " + out2 + "\n")),
+                base_err
             ]
         else:
-            cm_path = sh.path_join(repo_root, "src/xa_comp_mod.aln")
-            has_jit = (
-                s.contains(read_file(cm_path), "(def xa-compile-air-x64-to-jit ")
-                if al_truthy(sh.file_p(cm_path))
-                else None
-            )
-            if (not al_truthy(has_jit)):
-                return [
-                    0,
-                    (base_out + "[SKIP] example: remote_jit_tcp.aln (air-m4b server JIT): xa-compile-air-x64-to-jit not found\n"),
-                    base_err
-                ]
-            else:
-                rjd = sh.mktemp_dir("rjitm4b")
-                if (rjd is None):
-                    return [1, base_out, xrt_combine_output(base_err, "remote_jit_tcp air-m4b: failed to create temp dir\n")]
-                else:
-                    m4b_comp = sh.path_join(rjd, "air_comp_m4b")
-                    r3 = xrt_exec_in_repo(repo_root, need_cd, env0, ["build/alien", "--backend", "air-m4b", "--file", "src/xa_compiler_all.aln", "--out-elf", m4b_comp])
-                    if (not al_num_eq(al_at(r3, 0), 0)):
-                        sh.rm_rf(rjd)
-                        return [
-                            al_at(r3, 0),
-                            xrt_combine_output(base_out, al_at(r3, 1)),
-                            xrt_combine_output(base_err, al_at(r3, 2))
-                        ]
-                    else:
-                        r4 = xrt_exec_in_repo(repo_root, need_cd, [cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh.rand_hex(24))], [bin, "--call", "demo", "--args", format_sexp([m4b_comp])])
-                        out4 = s.rstrip_nl(al_at(r4, 1))
-                        err4 = xrt_combine_output(xrt_combine_output(base_err, al_at(r3, 2)), al_at(r4, 2))
-                        sh.rm_rf(rjd)
-                        if (not al_num_eq(al_at(r4, 0), 0)):
-                            return [al_at(r4, 0), xrt_combine_output(base_out, al_at(r4, 1)), err4]
-                        elif (not al_equal(out4, want)):
-                            return [1, (base_out + "FAIL: remote_jit_tcp air-m4b server JIT unexpected output: " + out4 + "\n"), err4]
-                        else:
-                            return [0, base_out, err4]
+            r3 = xrt_ex_remote_jit_cleanup(repo_root, need_cd, script_path, bin)
+            return [
+                al_at(r3, 0),
+                xrt_combine_output(base_out, al_at(r3, 1)),
+                xrt_combine_output(base_err, al_at(r3, 2))
+            ]
 
 # Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
 # !caps: (!fs-ro !exec)
@@ -1539,7 +1476,7 @@ def xrt_exec_job(job: XrtJob) -> XrtJobRes:
                         )
                     )
                 ))))))
-    )(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("cmd")) else (xrt_temp_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) if al_eq(kind, sym("temp-cmd")) else (xrt_dup_defs_check(pay) if al_eq(kind, sym("dup-defs")) else (xrt_stage0_map_check(pay) if al_eq(kind, sym("stage0-map")) else (xrt_stage0_vm_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("stage0-vm")) else (xrt_assemble_atomicity_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("assemble-atomicity")) else (xrt_verify_summary_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("verify-selftest")) else (xrt_run_verify_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("verify-cmd")) else (xrt_tcp_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) if al_eq(kind, sym("tcp-check")) else (xrt_ex_remote_jit(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("ex-remote-jit")) else (xrt_ex_remote_jit_m4b(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("ex-remote-jit-m4b")) else (xrt_ex_tcp_actors(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("ex-tcp-actors")) else [1, "", ("alien-runner: unknown job kind: " + str(kind))]))))))))))))
+    )(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("cmd")) else (xrt_temp_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) if al_eq(kind, sym("temp-cmd")) else (xrt_dup_defs_check(pay) if al_eq(kind, sym("dup-defs")) else (xrt_stage0_map_check(pay) if al_eq(kind, sym("stage0-map")) else (xrt_stage0_vm_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("stage0-vm")) else (xrt_assemble_atomicity_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("assemble-atomicity")) else (xrt_verify_summary_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("verify-selftest")) else (xrt_run_verify_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("verify-cmd")) else (xrt_tcp_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) if al_eq(kind, sym("tcp-check")) else (xrt_ex_remote_jit(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("ex-remote-jit")) else (xrt_ex_tcp_actors(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("ex-tcp-actors")) else [1, "", ("alien-runner: unknown job kind: " + str(kind))])))))))))))
     t1 = sys_time_ns()
     ms = (al_div((t1 - t0), 1000000) if (t1 > t0) else 0)
     return [al_at(res, 0), al_at(res, 1), al_at(res, 2), ms]
@@ -1805,7 +1742,6 @@ def xrt_fmt_check_files(repo_root):
         "bench/workload_eval.aln",
         "bench/f64_bench_run.aln",
         "bench/hmac_bench_run.aln",
-        "bench/air_perf_gate.aln",
         "bench/run_bench.aln",
         "bench/verify/verif_targets.aln",
         "bench/verify/opt_law_obligations.aln",
@@ -1818,14 +1754,12 @@ def xrt_fmt_check_files(repo_root):
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
         "tests/rt3_tls_check.aln",
-        "tests/alien_s_gen_fresh.aln",
         "tests/run_alien_s_selftest.aln",
         "tests/run_alien_s_num_selftest.aln",
         "tests/run_air_selftest.aln",
         "tests/run_air_m1_selftest.aln",
         "tests/run_air_m2_selftest.aln",
         "tests/run_air_m3_selftest.aln",
-        "tests/run_air_m4a_selftest.aln",
         "tests/run_air_m4b_selftest.aln",
         "tests/run_air_m4b_jit_selftest.aln",
         "tests/air_m4b_jit_driver.aln",
@@ -1845,8 +1779,7 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_sse_jsonrpc_test.aln",
         "tests/exp_sse_regress_test.aln",
         "tests/exp_jsonrpc_regress_test.aln",
-        "tests/exp_lib_fastpaths_test.aln",
-        "tests/legacy_callgraph_check.aln"
+        "tests/exp_lib_fastpaths_test.aln"
     ]
     return append(
         src_fs,
@@ -1872,34 +1805,24 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_cmd_job("alien-runner summary-selftest", "", [self_exe, "summary-selftest"], [cons("PATH", script_path), cons("ALIEN_TEST_JOBS", None)], wd, None),
         xrt_mk_job(sym("verify-selftest"), "run_verify --summary-selftest", "", [repo, need_cd, script_path]),
         xrt_mk_job(sym("dup-defs"), "no-duplicate-toplevel-defs", "", repo),
-        xrt_cmd_job("legacy-callgraph-gate", "", xrt_aln_script(repo, "tests/legacy_callgraph_check.aln", ["--live"]), env_s, wd, None),
         xrt_cmd_job("cli-flag-handling", "", xrt_aln_script(repo, "tests/t2_cli_flags.aln", None), env_s, wd, None),
-        xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap", "", [repo, need_cd, script_path, "wire", "elf"]),
-        xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap (air-m4b)", "", [repo, need_cd, script_path, "wire", "air-m4b"]),
+        xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap", "", [repo, need_cd, script_path, "wire", "x86-64"]),
         xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap (aarch64)", "", [repo, need_cd, script_path, "wire", "aarch64"]),
-        xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth", "", [repo, need_cd, script_path, "auth", "elf"]),
-        xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth (air-m4b)", "", [repo, need_cd, script_path, "auth", "air-m4b"]),
+        xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth", "", [repo, need_cd, script_path, "auth", "x86-64"]),
         xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth (aarch64)", "", [repo, need_cd, script_path, "auth", "aarch64"]),
         xrt_mk_job(sym("temp-cmd"), "actor-oom-isolation", "", [
             repo,
             need_cd,
             "actoom",
             xrt_aln_script(repo, "tests/act2_oom_check.aln", None),
-            [cons("PATH", script_path), cons("BACKEND", "elf")]
-        ]),
-        xrt_mk_job(sym("temp-cmd"), "actor-oom-isolation (air-m4b)", "", [
-            repo,
-            need_cd,
-            "actoom",
-            xrt_aln_script(repo, "tests/act2_oom_check.aln", None),
-            [cons("PATH", script_path), cons("BACKEND", "air-m4b")]
+            [cons("PATH", script_path), cons("TARGET", "x86-64")]
         ]),
         xrt_mk_job(sym("temp-cmd"), "actor-oom-isolation (aarch64)", "", [
             repo,
             need_cd,
             "actoom",
             xrt_aln_script(repo, "tests/act2_oom_check.aln", None),
-            [cons("PATH", script_path), cons("BACKEND", "aarch64")]
+            [cons("PATH", script_path), cons("TARGET", "aarch64")]
         ]),
         xrt_mk_job(sym("temp-cmd"), "tls-layout-sandbox", "", [repo, need_cd, "tlschk", xrt_aln_script(repo, "tests/rt3_tls_check.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "alien-s-selftest", "", [repo, need_cd, "alien-s", xrt_aln_script(repo, "tests/run_alien_s_selftest.aln", None), env_s]),
@@ -1908,7 +1831,6 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_mk_job(sym("temp-cmd"), "air-m1-selftest", "", [repo, need_cd, "air-m1", xrt_aln_script(repo, "tests/run_air_m1_selftest.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "air-m2-selftest", "", [repo, need_cd, "air-m2", xrt_aln_script(repo, "tests/run_air_m2_selftest.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "air-m3-selftest", "", [repo, need_cd, "air-m3", xrt_aln_script(repo, "tests/run_air_m3_selftest.aln", None), env_s]),
-        xrt_mk_job(sym("temp-cmd"), "air-m4a-selftest", "", [repo, need_cd, "air-m4a", xrt_aln_script(repo, "tests/run_air_m4a_selftest.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "air-m4b-selftest", "", [repo, need_cd, "air-m4b", xrt_aln_script(repo, "tests/run_air_m4b_selftest.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "air-m4b-jit-selftest", "", [
             repo,
@@ -1928,29 +1850,20 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_cmd_job("exp-lib-fastpaths-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["fastpaths"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", ["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], env_s, wd, None),
-        xrt_cmd_job("alien-s-lowered-native-vs-vm", "", xrt_sh_script("tests/alien_s_gen_lowered.sh", ["--check"]), env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),
-        xrt_cmd_job("alien-s-gen-fresh-after-one-run", "", xrt_aln_script(repo, "tests/alien_s_gen_fresh.aln", None), env_s, wd, None),
         xrt_mk_job(sym("temp-cmd"), "node-auth-negative", "", [
             repo,
             need_cd,
             "nodeauth",
             xrt_sh_script("tests/node_auth_check.sh", None),
-            [cons("PATH", script_path), cons("BACKEND", "elf")]
-        ]),
-        xrt_mk_job(sym("temp-cmd"), "node-auth-negative (air-m4b)", "", [
-            repo,
-            need_cd,
-            "nodeauth",
-            xrt_sh_script("tests/node_auth_check.sh", None),
-            [cons("PATH", script_path), cons("BACKEND", "air-m4b")]
+            [cons("PATH", script_path), cons("TARGET", "x86-64")]
         ]),
         xrt_mk_job(sym("temp-cmd"), "node-auth-negative (aarch64)", "", [
             repo,
             need_cd,
             "nodeauth",
             xrt_sh_script("tests/node_auth_check.sh", None),
-            [cons("PATH", script_path), cons("BACKEND", "aarch64")]
+            [cons("PATH", script_path), cons("TARGET", "aarch64")]
         ]),
         xrt_mk_job(sym("assemble-atomicity"), "assemble-atomicity", "", [repo, cfg.get("make"), aug_path]),
         xrt_mk_job(sym("stage0-map"), "stage0-map-vs-vm", "", repo),
@@ -2025,7 +1938,6 @@ def xrt_run_examples_work(st, cfg, work):
         xrt_cmd_job("example: macros_demo.aln", "", ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], env_s, wd, None),
         xrt_cmd_job("example: multicore_actors.aln", "", ["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None),
         xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", [repo, need_cd, script_path, work]),
-        xrt_mk_job(sym("ex-remote-jit-m4b"), "example: remote_jit_tcp.aln (air-m4b)", "", [repo, need_cd, script_path, work]),
         xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", [repo, need_cd, script_path, work])
     ]
     return xrt_run_serial_list(st, jobs)

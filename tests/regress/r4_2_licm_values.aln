@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Return a secondary value through the optimization candidate.
 (def- pair2 ((x i64)) (values x (fx+ x 1)))
 ;; Consume secondary values from an invariant call in a self-recursive loop.

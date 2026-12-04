@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; C-05 & H-01: struct/generic types inside typed lambdas and strict fixnum/pvec/raw-struct runtime guards.
 (struct t7-pt (x i64) (y i64))
 (struct (t7-box a) (val a))

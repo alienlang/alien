@@ -562,6 +562,58 @@ def xa_air_rt_w1n_routines():
                     ],
                     [
                         sym("routine"),
+                        "rt_w1n_ws_prefix",
+                        [[sym("buf"), sym("i64")], [sym("n"), sym("i64")]],
+                        sym("->"),
+                        [sym("i64")],
+                        [sym("attrs"), sym("noguard")],
+                        [
+                            sym("let"),
+                            [[sym("i"), sym("i64"), 0]],
+                            [
+                                sym("while"),
+                                [sym("<"), sym("i"), sym("n")],
+                                [
+                                    sym("let"),
+                                    [
+                                        [
+                                            sym("c"),
+                                            sym("i64"),
+                                            [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("buf")], sym("i")]]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("and"),
+                                            [sym("!="), sym("c"), 32],
+                                            [sym("!="), sym("c"), 10],
+                                            [sym("!="), sym("c"), 9],
+                                            [sym("!="), sym("c"), 13]
+                                        ],
+                                        [sym("break")]
+                                    ],
+                                    [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                                ]
+                            ],
+                            [sym("ret"), sym("i")]
+                        ]
+                    ],
+                    [
+                        sym("routine"),
+                        "rt_w1n_s2n_ws_fuel",
+                        [[sym("buf"), sym("i64")], [sym("n"), sym("i64")]],
+                        sym("->"),
+                        None,
+                        [sym("attrs"), sym("noguard")],
+                        [
+                            sym("call-void"),
+                            "rt_w1n_sb_charge",
+                            [sym("+"), [sym("call"), "rt_w1n_ws_prefix", sym("buf"), sym("n")], 1]
+                        ]
+                    ],
+                    [
+                        sym("routine"),
                         "rt_w1n_sb_charge",
                         [[sym("cost"), sym("i64")]],
                         sym("->"),
@@ -3797,6 +3849,11 @@ def xa_air_rt_w1n_routines():
                         sym("->"),
                         [sym("val")],
                         [
+                            sym("if"),
+                            [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                            [sym("call-void"), "rt_w1n_s2n_ws_fuel", sym("buf"), sym("n")]
+                        ],
+                        [
                             sym("let"),
                             [[sym("fast"), sym("i64"), [sym("call"), "rt_w1n_parse_fixnum_fast", sym("buf"), sym("n")]]],
                             [
@@ -3868,6 +3925,16 @@ def xa_air_rt_w1n_routines():
                                 sym("if"),
                                 [sym("!="), [sym("and"), sym("ws"), 7], 2],
                                 [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [None]]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                                [
+                                    sym("call-void"),
+                                    "rt_w1n_s2n_ws_fuel",
+                                    [sym("+"), [sym("-"), sym("ws"), 2], 16],
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("ws"), 2]], 8]
+                                ]
                             ],
                             [
                                 sym("let*"),

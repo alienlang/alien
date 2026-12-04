@@ -76,8 +76,6 @@
     (data "rt_d_w1s_bad_call" "string" "Unknown exported function")
     (data "rt_d_w1s_dmn_pfx" "string" "xa-daemon-prefix")
     (data "rt_d_w1s_dmn_comp" "string" "xa-daemon-compile")
-    (data "rt_d_w1s_pfx_build" "string" "xa-rt-stream-prefix")
-    (data "rt_d_w1s_comp_pfx" "string" "xa-stream-compile-pfx")
     (data "rt_d_w1s_vcf_err" "string" "error: ")
     (data "rt_d_w1s_vcf_unk" "string" "unknown option '")
     (data "rt_d_w1s_vcf_unk2" "string" "'\nusage: <program> [--call <fn>] [--args '(<arg> ...)'] [--gc-size <bytes>] [--bench <n>] [--gc-stats] [--profile] [-- <user args>]\n")
@@ -160,8 +158,8 @@
       (let ((clo val (load val argv 0)))
         (tailcall "rt_call_clo" clo (- argc 1) (+ (ptr->i64 argv) 8))))
 
-    ;; apply with more than 1030 arguments: only the variadic builtins + * list vec append string-append accept it
-    ;; (legacy parity). `vec` is a heap vector holding all cnt arguments (rooted as a val across allocations).
+    ;; apply with more than 1030 arguments: only the variadic builtins + * list vec append string-append accept it.
+    ;; `vec` is a heap vector holding all cnt arguments (rooted as a val across allocations).
     (routine "rt_b_apply" ((argc i64) (argv ptr)) -> (val)
       (attrs noguard)
       (if (< argc 2)
@@ -396,11 +394,14 @@
             (set! cur (val->i64 (load val (i64->ptr cur) 15))))
           (ret (nil)))))
 
-    ;; Slow / GC-capable fallback for rt_w1s_rev_copy when the nursery runs low or in sandbox mode 2.
+        ;; Slow / GC-capable fallback for rt_w1s_rev_copy when the nursery runs low or in sandbox mode 2 (one fuel tick per cell).
     (routine "rt_w1s_rev_copy_slow" ((lst val) (acc_in val)) -> (val)
       (let ((cur val lst)
-            (acc val acc_in))
+            (acc val acc_in)
+            (sb i64 (tc-load sandbox)))
+        (if (== sb 2) (call-void "rt_sandbox_tick"))
         (while (== (and (val->i64 cur) 7) 1)
+          (if (== sb 2) (call-void "rt_sandbox_tick"))
           (let ((hd val (load val (i64->ptr (- (val->i64 cur) 1)) 8))
                 (tl val (load val (i64->ptr (- (val->i64 cur) 1)) 16)))
             (set! acc (call "rt_b_cons" hd acc))
@@ -1118,7 +1119,7 @@
                     (store i64 (i64->ptr (+ tc 408)) 0 cur_hp)))
                 (let ((orig_hl i64 (load i64 (i64->ptr (+ tc 368)) 0)))
                   (if (!= orig_hl 0) (hl-set orig_hl)))))
-            ;; A forced major GC (like legacy rt_ae_evac's rt_gc(-1)): it promotes the whole arena region, which
+            ;; A forced major GC (rt_gc(-1)): it promotes the whole arena region, which
             ;; its nursery-occupancy sizing already covers, and nothing is evacuated after it, so no extra request.
             (tc-store is-major 1)
             (call-void "rt_gc_entry")
@@ -2275,7 +2276,7 @@
               (ret))))
         ;; Path C: 2-Gen Major GC (compacts nursery + old-gen into fresh old-gen space). need0 is what the collection
         ;; and the pending request (is-major = its size) need; a large request also asks for room for a few more
-        ;; (rt_w1s_req_room, the 4 * request floor legacy rt_gc_major sizes with, capped by a sandbox budget). When
+        ;; (rt_w1s_req_room, a 4 * request floor capped by a sandbox budget). When
         ;; that larger to-space cannot be mapped (RLIMIT_AS, e.g. Tier-2 workers) the minimal one is retried.
         (let* ((old_used i64 (if (u>= ob os) (- ob os) 0))
                (extra_need i64 (if (> maj_req 1) maj_req 0))
@@ -3383,7 +3384,7 @@
         (ret 3)))
 
     ;; Poison an overflowed stream so it fails closed. ctx 0 is the stdin reader: set the process-wide writable
-    ;; rt_rl_stdin_poison global (declared in the m4b and a64 data lists, like the legacy runtime's flag). Otherwise ctx
+    ;; rt_rl_stdin_poison global (declared in the m4b and a64 data lists). Otherwise ctx
     ;; is a proc handle whose live slot gets bit 32 set in its out_r field. Both under rt_proc_lock.
     (routine "rt_w1s_rl_poison" ((ctx i64)) -> ()
       (call-void "rt_w1s_proc_lock")
@@ -5449,19 +5450,11 @@
                 (sys-void close fd)))))))
 
     ;; `--compile-daemon`: serve `f <src> <out>` / `m <manifest> <out>` lines (until `q` or EOF) through the
-    ;; backend-neutral `xa-daemon-prefix` / `xa-daemon-compile` exports, falling back to the legacy-runtime
-    ;; protocol names (`xa-rt-stream-prefix` / `xa-stream-compile-pfx`) only when the neutral pair is absent.
+    ;; compiler's `xa-daemon-prefix` / `xa-daemon-compile` exports.
     (routine "rt_cli_run_comp_daemon" () -> ()
       (let* ((etab i64 (sym-addr "xa_exports_table"))
-             (npfx_clo val (call "rt_find_export" etab (+ (- (val->i64 (data "rt_d_w1s_dmn_pfx")) 2) 16)))
-             (ncomp_clo val (call "rt_find_export" etab (+ (- (val->i64 (data "rt_d_w1s_dmn_comp")) 2) 16)))
-             (neutral i64 (if (and (!= (val->i64 npfx_clo) 0) (!= (val->i64 ncomp_clo) 0)) 1 0))
-             (pfx_clo val (if (!= neutral 0)
-                            npfx_clo
-                            (call "rt_find_export" etab (+ (- (val->i64 (data "rt_d_w1s_pfx_build")) 2) 16))))
-             (comp_clo val (if (!= neutral 0)
-                             ncomp_clo
-                             (call "rt_find_export" etab (+ (- (val->i64 (data "rt_d_w1s_comp_pfx")) 2) 16)))))
+             (pfx_clo val (call "rt_find_export" etab (+ (- (val->i64 (data "rt_d_w1s_dmn_pfx")) 2) 16)))
+             (comp_clo val (call "rt_find_export" etab (+ (- (val->i64 (data "rt_d_w1s_dmn_comp")) 2) 16))))
         (if (or (== (val->i64 pfx_clo) 0) (== (val->i64 comp_clo) 0))
           (progn (call-void "rt_fatal_str" (data "rt_d_w1s_bad_call")) (ret)))
         (let ((pfx val (call "rt_apply_list" pfx_clo (nil))))

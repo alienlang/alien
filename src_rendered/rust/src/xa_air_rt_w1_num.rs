@@ -640,6 +640,62 @@ pub fn xa_air_rt_w1n_routines() -> Val {
                     ],
                     vec![
                         sym("routine"),
+                        "rt_w1n_ws_prefix",
+                        vec![vec![sym("buf"), sym("i64")], vec![sym("n"), sym("i64")]],
+                        sym("->"),
+                        vec![sym("i64")],
+                        vec![sym("attrs"), sym("noguard")],
+                        vec![
+                            sym("let"),
+                            vec![vec![sym("i"), sym("i64"), 0]],
+                            vec![
+                                sym("while"),
+                                vec![sym("<"), sym("i"), sym("n")],
+                                vec![
+                                    sym("let"),
+                                    vec![
+                                        vec![
+                                            sym("c"),
+                                            sym("i64"),
+                                            vec![
+                                                sym("zext"),
+                                                sym("i64"),
+                                                vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("buf")], sym("i")]
+                                            ]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![
+                                            sym("and"),
+                                            vec![sym("!="), sym("c"), 32],
+                                            vec![sym("!="), sym("c"), 10],
+                                            vec![sym("!="), sym("c"), 9],
+                                            vec![sym("!="), sym("c"), 13]
+                                        ],
+                                        vec![sym("break")]
+                                    ],
+                                    vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                                ]
+                            ],
+                            vec![sym("ret"), sym("i")]
+                        ]
+                    ],
+                    vec![
+                        sym("routine"),
+                        "rt_w1n_s2n_ws_fuel",
+                        vec![vec![sym("buf"), sym("i64")], vec![sym("n"), sym("i64")]],
+                        sym("->"),
+                        None,
+                        vec![sym("attrs"), sym("noguard")],
+                        vec![
+                            sym("call-void"),
+                            "rt_w1n_sb_charge",
+                            vec![sym("+"), vec![sym("call"), "rt_w1n_ws_prefix", sym("buf"), sym("n")], 1]
+                        ]
+                    ],
+                    vec![
+                        sym("routine"),
                         "rt_w1n_sb_charge",
                         vec![vec![sym("cost"), sym("i64")]],
                         sym("->"),
@@ -4367,6 +4423,11 @@ pub fn xa_air_rt_w1n_routines() -> Val {
                         sym("->"),
                         vec![sym("val")],
                         vec![
+                            sym("if"),
+                            vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                            vec![sym("call-void"), "rt_w1n_s2n_ws_fuel", sym("buf"), sym("n")]
+                        ],
+                        vec![
                             sym("let"),
                             vec![vec![sym("fast"), sym("i64"), vec![sym("call"), "rt_w1n_parse_fixnum_fast", sym("buf"), sym("n")]]],
                             vec![
@@ -4438,6 +4499,16 @@ pub fn xa_air_rt_w1n_routines() -> Val {
                                 sym("if"),
                                 vec![sym("!="), vec![sym("and"), sym("ws"), 7], 2],
                                 vec![sym("progn"), vec![sym("call-void"), "rt_err_not_str"], vec![sym("ret"), vec![None]]]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                                vec![
+                                    sym("call-void"),
+                                    "rt_w1n_s2n_ws_fuel",
+                                    vec![sym("+"), vec![sym("-"), sym("ws"), 2], 16],
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("ws"), 2]], 8]
+                                ]
                             ],
                             vec![
                                 sym("let*"),

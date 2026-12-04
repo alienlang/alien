@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 950 fns, 0 structs | 142 effectful]
-% effects: sys-exec=2, xa-jit-call=2, io=8
+% [Alien pure view (erlang) | 704 fns, 0 structs | 94 effectful]
+% effects: sys-exec=2, xa-jit-call=2, io=5
 -module(alien_mod).
--export([xa_assign_params/6, xa_assign_param_reg/8, xa_assign_param_slot/8, xa_add_fvar_env/3, xa_emit_tg_tag/4, xa_emit_tg_box_sub/4, xa_struct_tag_sym_name/1, xa_emit_tg_struct_tag/7, xa_emit_tg_pvec/6, xa_emit_tg_anyvec/4, xa_emit_tg_pvec_fields/5, xa_emit_tg_pvec_shift_loop/4, xa_emit_tg_struct/6, xa_emit_raw_i64_guard/5, xa_tg_parse_uint_loop/4, xa_tg_parse_uint/1, xa_tg_strip_opt_pfx/1, xa_emit_type_guard_nonopt/8, xa_emit_type_guard_core/8, xa_emit_param_type_guard/7, xa_parlocs_has_ext_nonleaf_p/3, xa_emit_param_guards_pass/7, xa_cf_src_reg/1, xa_emit_param_stores_cf/3, xa_emit_param_entry_typed/7, xa_emit_param_entry/3, xa_emit_store_loc_acc/3, xa_emit_reset_extra/2, xa_orig_fn_body/3, xa_body_is_raw_i64_ref_p/1, xa_fn_returns_raw_i64_p/2, xa_body_is_raw_i64_ctor_p/3, xa_seed_param_fix_loop/6, xa_seed_uniq_param_fix_loop/4, xa_seed_uniq_param_fix/5, xa_seed_param_fix/5, xa_mk_dummy_env/2, xa_fn_ret_guard_type/7, xa_fn_needs_ret_guard_p/2, xa_emit_prof_entry/3, xa_emit_sandbox_fuel/2, xa_emit_prologue_stack_guard/2, xa_emit_sandbox_stackchk/3, xa_compile_fn_nonleaf/10, xa_fspecs_names/2, xa_f64abi_split_params/7, xa_f64abi_bind_f64s/5, xa_f64abi_bind_gprs/5, xa_f64abi_order_parlocs/3, xa_f64abi_emit_unbox_f64s/2, xa_f64abi_emit_pack_gprs/2, xa_f64abi_ir_has_calls_p/1, xa_f64abi_emit_thunks/3, xa_compile_f64abi_fn/5, xa_compile_fn_common/7, xa_o2_retguard_o2val/2, xa_compile_leaf_fn/5, xa_fn_emit_u_entry_p/4, xa_seed_bce_ge0_loop/3, xa_seed_bce_lelen_loop/3, xa_seed_o2_bce_facts/3, xa_fn_body_label/2, xa_compile_leaf_fn_o2/5, xa_emit_charstr_fn/3, xa_o2_alist_get/2, xa_o2_build_regmap/3, xa_assign_params_o2/7, xa_assign_params_o2_entry/7, xa_filter_nonf64_params/3, xa_filter_unboxed_names/3, xa_assign_params_xmm_loop/9, xa_assign_params_xmm/9, xa_o2_cf_loop_regs/5, xa_maybe_licm_fn/7, xa_compile_fn_setup/11, xa_rt_pro_noalloc/2, xa_sw_unshad_p/3, xa_sw_qval_atom/1, xa_sw_leaf_val/3, xa_sw_fx_operand/4, xa_sw_match_eq_args/4, xa_sw_match_fx_args/5, xa_sw_tag_of_pred/1, xa_sw_fxcmp_cc/1, xa_sw_push_args_depth/3, xa_sw_test_loop/5, xa_sw_is_if3_p/3, xa_sw_branch1/5, xa_sw_analyze/5, xa_sw_emit_val_into/3, xa_sw_flip_cmp_cc/1, xa_sw_emit_cmp_reg_val/5, xa_sw_emit_eq/5, xa_sw_emit_fxcmp/6, xa_sw_emit_nump/4, xa_sw_push_chain_brs/6, xa_sw_push_andor/6, xa_sw_emit_br_head/8, xa_sw_br_loop/5, xa_sw_plan_loop/6, xa_maybe_emit_shrinkwrap/5, xa_compile_fn_body/14, xa_rt_pro_dyn/5, xa_prof_raw_bytes/2, xa_emit_lam_clo_save/2, xa_emit_opt_label/2, xa_hex_digit/1, xa_json_u00/1, xa_json_esc_loop/4, xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cflags_with_no_tc/2, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_compile_defuns_loop/2, xa_compile_lambdas_loop/1, xa_compile_lam_batch/2, xa_emit_hook_alias/3, xa_emit_stdlib_hooks_in/1, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_par_quotes/7, xa_init_syms_loop/2, xa_init_bigs_loop/2, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_init_tops_loop/3, xa_emit_init_topcode/4, xa_compile_init_program_as/2, xa_compile_init_program/1, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_data_exports/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_build_user_data/1, xa_rt_build_prefix/0, xa_peephole_for_mod/2, xa_filter_untraced_names/3, xa_build_inline_tbl_mod/2, xa_build_user_ir/1, xa_build_user_ir_shk/2, xa_build_module_ir/1, xa_rt_stream_prefix/0, xa_stream_flush_mod/3, xa_stream_compile_lambdas/3, xa_stream_lam_batch/4, xa_stream_compile_defuns/4, xa_take_drop/3, xa_par_reset_code/1, xa_par_clear_lams/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3, xa_par_flush_ir/3, xa_par_lam_batch/4, xa_par_compile_lambdas/3, xa_par_compile_defuns_loop/4, xa_par_pack_cacc/4, xa_push_nops/2, xa_par_compile_chunk/1, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_head/1, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_opts/17, xa_par_merge_chunks/16, xa_par_mk_defun_tasks/8, xa_par_compile_defuns/4, xa_emit_pure_flag/4, xa_emit_sb_sort_hook/2, xa_stream_compile_init_as/4, xa_compile_stream_opts3/7, xa_compile_stream_opts3_pre/7, xa_o2_precheck_types_with/2, xa_o2_precheck_types/1, xa_o2_reuse_prety/2, xa_compile_stream_opts3_core_opts/8, xa_compile_stream_opts2/6, xa_compile_stream_opts/5, xa_compile_stream_core/4, xa_stream_compile_pfx/2, xa_compile_to_gas/1, xa_compile_to_elf_res/1, xa_compile_stream_opts3_core/7, xa_compile_to_elf_packed/1, xa_compile_to_elf_eval/1, xa_compile_to_elf_shaken/1, xa_compile_to_elf_o2/1, xa_compile_to_elf_shaken_o2/1, xa_compile_to_elf_profiled/1, xa_compile_to_elf_shaken_profiled/1, xa_compile_to_elf_contracts/1, xa_compile_to_elf_contracts_o2/1, xa_compile_to_elf_full_prof/8, xa_compile_to_elf_full/7, xa_compile_to_elf_caps/6, xa_compile_to_elf_hex_str/1, xa_compile_pfx/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_compile/3, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_xao_text_rel5/8, xa_xao_text_jcc/8, xa_xao_text_jcc_ext/8, xa_xao_text_ripop/9, xa_xao_text_ripop_ext/9, xa_xao_text_loop/6, xa_xao_text_lbl/7, xa_xao_enc_text_chs/1, xa_xao_enc_text/1, xa_xao_enc_text_bin/1, xa_xao_data_loop/5, xa_xao_data_lbl/6, xa_xao_enc_data_chs/1, xa_xao_enc_data/1, xa_xao_enc_data_bin/1, xa_xao_esc_rep/1, xa_xao_esc_loop/5, xa_xao_esc/1, xa_xao_fmt_defs/3, xa_xao_fmt_rels/3, xa_xao_fmt_exports/3, xa_xao_extract_user_text_end/3, xa_xao_fmt_btbl_funs/3, xa_xao_fmt_btbl_lams/3, xa_xao_fmt_user_text_end/2, xa_xao_pu_mask/3, xa_xao_fmt_uniq_exports/3, xa_xao_ins_pair_loop/3, xa_xao_sort_pairs/2, xa_xao_collect_checked_uniq/3, xa_xao_emit_uniq_checked/2, xa_xao_fmt_uniq_checked/2, xa_xao_fmt_cap_exports/3, xa_xao_collect_checked_caps/3, xa_xao_emit_cap_checked/2, xa_xao_fmt_cap_checked/2, xa_xao_fmt_glob_flag/4, xa_xao_format/9, xa_xao_seed_externs/2, xa_xao_ext_name/1, xa_xao_opt_hooks/2, xa_zero_bytes_loop/2, xa_pk_bytes_loop/3, xa_chunks_to_bytes_loop/2, xa_chunks_to_bytes/1, xa_xao6_hex_nib/1, xa_xao6_hex_dec_tail/4, xa_xao6_hex_dec_u32/5, xa_xao6_hex_decode/1, xa_xao6_str_cmp_loop/4, xa_xao6_str_lt_/2, xa_xao6_merge_str/3, xa_xao6_merge_str_pass/2, xa_xao6_runs_str/3, xa_xao6_msort_str_runs/1, xa_xao6_sort_str_list/1, xa_xao6_merge_fx/3, xa_xao6_merge_fx_pass/2, xa_xao6_runs_fx/3, xa_xao6_msort_fx_runs/1, xa_xao6_sort_by_car_fx/1, xa_xao6_has_start_def/1, xa_xao6_obj_has_local_pfx/1, xa_xao6_is_private_sym/4, xa_xao6_split_defs_loop/7, xa_xao6_split_cdata_defs_loop/8, xa_xao6_a64_rel_kind/1, xa_xao6_pack_a64_trels/2, xa_xao6_intern_rels_loop/6, xa_xao6_pack_rel_pairs_loop/2, xa_xao6_pack_rel_pairs/1, xa_xao6_tag_off29/2, xa_xao6_untag_rel_pairs/2, xa_xao6_pack_rel_pairs_a64/1, xa_xao6_pack_syms_loop/2, xa_xao6_pack_exports_loop/5, xa_xao6_pack_u64_map_loop/3, xa_xao6_pack_u64_map/1, xa_xao6_collect_uexp/3, xa_xao6_pairs_to_map/2, xa_xao6_collect_uchk/1, xa_xao6_collect_cexp/3, xa_xao6_collect_cchk/1, xa_xao6_glob_flag_p/2, xa_xao7_build_cdata_map/2, xa_xao7_pack_btbl_field/5, xa_xao7_pack_btbl_funs/5, xa_xao7_pack_btbl_lams/5, xa_xao7_format/11, xa_compile_xao_core_fmt/6, xa_xao_std_conflict/2, xa_xao_chk_reserved_defs/1, xa_xao_has_xa_def_p/1, xa_compile_xao_core/5, xa_compile_xao7_core/5, xa_compile_rt_xao/0, xa_compile_rt_xao7/0, xa_compile_stdlib_xao/0, xa_compile_stdlib_xao7/0, xa_xao_chk_extalist/1, xa_xao_chk_ifitems/1, xa_xao_unpack_extforms/1, xa_compile_xao/3, xa_compile_xao7/3, xa_xao_fmt_rels_a64/2, xa_xao_format_a64/9, xa_xao_a64_mv_ret_map/2, xa_xao_a64_ext_sigs_loop/4, xa_xao_a64_ext_lbls_loop/3, xa_xao_a64_overlay_map/3, xa_xao_opt_hooks_a64/2, xa_compile_xao_a64_core_fmt/6, xa_compile_xao_a64_core/5, xa_compile_xao7_a64_core/5, xa_compile_rt_xao_a64_fmt/1, xa_compile_rt_xao_a64/0, xa_compile_rt_xao7_a64/0, xa_compile_stdlib_xao_a64/0, xa_compile_stdlib_xao7_a64/0, xa_compile_xao_a64/3, xa_compile_xao7_a64/3, xa_xao_opt_hooks_air_x64/2, xa_air_xao_x64_flatten_irs/3, xa_air_xao_x64_quotes_buf/3, xa_air_xao_x64_init_ir_as/5, xa_air_xao_x64_par_chunk/1, xa_air_xao_x64_par_merge/14, xa_air_xao_x64_compile_par/5, xa_compile_xao_air_x64_core_fmt/6, xa_compile_xao_air_x64_core/5, xa_compile_xao7_air_x64_core/5, xa_compile_rt_xao_air_x64_fmt/1, xa_compile_rt_xao_air_x64/0, xa_compile_rt_xao7_air_x64/0, xa_compile_stdlib_xao_air_x64/0, xa_compile_stdlib_xao7_air_x64/0, xa_compile_xao_air_x64/3, xa_compile_xao7_air_x64/3, xa_xif_head_in_p/2, xa_xif_name_in_p/2, xa_xif_pick/3, xa_xif_strip_params/2, xa_xif_params_typed_p/1, xa_xif_strip_ret_ref/2, xa_xif_hdr_tpset/2, xa_xif_hdr_has_effvar_p/1, xa_xif_raw_has_fn_eff_p/1, xa_xif_esc_line_rep/1, xa_xif_esc_line_loop/5, xa_xif_esc_line/1, xa_xif_sig_line/3, xa_xif_sig_lines/5, xa_xif_variant_names/2, xa_xif_meta_triggers/2, xa_xif_def_triggers/2, xa_xif_mod_triggers/3, xa_xif_slash_mod_triggers/3, xa_xif_meta_lines/2, xa_xif_join_names/2, xa_xif_strip_forms/2, xa_xif_strip_def/1, xa_xao_iface/1, xa_xao_iface_with/2, xa_xao_iface_core/3, xa_xif_item_kind_p/2, xa_xif_pick_item_metas/2, xa_xif_record_xu/3, xa_xif_raw_has_param_p/2, xa_xif_record_gfn/7, xa_xif_type_known_p/3, xa_xif_chk_known_type/4, xa_xif_sanitize_params/5, xa_xif_apply_sig_if/4, xa_xif_apply_sig/3, xa_xif_put_extft/5, xa_xif_apply_sigs_loop/3, xa_xif_stub_raw_types/1, xa_xif_param_raw_types/2, xa_xif_sigs_need_gen_p/3, xa_xif_pre_mark_gen/3, xa_xif_apply_sigs/2, xa_xif_scan_unit/5, xa_uxd_ws_p/1, xa_uxd_skip_ws_l/3, xa_uxd_trim_ws_r/3, xa_uxd_join_path/2, xa_uxd_regfile_p/1, xa_uxd_man_loop/5, xa_uxd_read_manifest/2, xa_uxd_one_line_loop/4, xa_uxd_one_line/1, xa_uxd_reply_close/2, xa_uxd_eval_cap_safe_p/1, xa_uxd_eval_caps_list_ok_p/1, xa_uxd_eval_caps_ok_p/1, xa_uxd_absolute_path_p/1, xa_uxd_req_backend/1, xa_uxd_read_compile_req/3, xa_uxd_handle_compile_pre/3, xa_uxd_handle_compile_air/2, xa_uxd_err_text/1, xa_uxd_err_line/1, xa_uxd_compile_air_reply/2, xa_uxd_compile_elf_reply/4, xa_uxd_eval_parse/1, xa_uxd_run_eval/1, xa_uxd_eval_worker/0, xa_uxd_eval_tc_mode/1, xa_uxd_eval_no_tc_p/1, xa_uxd_handle_eval/2, xa_uxd_prep_compile/3, xa_uxd_dispatch_control/4, xa_uxd_dispatch_air/3, xa_uxd_dispatch/4, xa_uxd_shutdown/2, xa_uxd_loop_air/3, xa_uxd_loop/4, xa_uxd_self_fingerprint/0, xa_unix_daemon_serve_air/1, xa_unix_daemon_serve/1, xa_comp_filter_list/3, xa_comp_std_funname_p/1, xa_comp_user_funname_p/1, xa_filter_user_funnames/2, xa_filter_std_funnames/2, xa_lean_nat/1, xa_lean_int/1, xa_lean_push_invalid/2, xa_lean_push_br/5, xa_lean_push_br8/5, xa_lean_push_regreg/4, xa_lean_push_regmem/5, xa_lean_push_memimm/5, xa_lean_push_sib/7, xa_lean_push_vex/5, xa_lean_push_veximm/5, xa_lean_push_aluimm/4, xa_lean_push_shiftimm/4, xa_lean_push_movimm/3, xa_lean_inst_checks/4, xa_lean_collect_ir_raw/5, xa_lean_collect_ir_loop/5, xa_lean_collect_rt_vex_loop/5, xa_lean_fmt_items_loop/3, xa_lean_fmt_checks/1, xa_lean_format_live_ir/1, xa_build_user_ir_for_lean/2, xa_dump_ir_lean_core/2, xa_dump_ir_lean/1, xa_dump_ir_lean_o2/1, xa_dump_ir_lean_to/2, xa_dump_ir_lean_o2_to/2, xa_ir_sexp_esc_loop/5, xa_ir_sexp_esc/1, xa_ir_sexp_arg/1, xa_ir_sexp_args_loop/2, xa_ir_sexp_inst/1, xa_ir_sexp_list_loop/2, xa_ir_sexp_list/1, xa_dump_ir_sexp_core/2, xa_dump_ir_sexp_to/2, xa_dump_ir_sexp_o2_to/2, xa_assemble_raw_ir_elf/1, xa_emit_raw_ir_gas_to/2, xa_enc_chunk_len/1, xa_enc_chunks_len/2, xa_check_enc_sizes_loop/5, xa_check_enc_sizes/1, xa_umac_form_is_defmacro_p/1, xa_umac_has_defmacro_loop/1, xa_umac_has_defmacro_p/1, xa_umac_push_vec/4, xa_umac_xam_pfx_p/1, xa_umac_xam_pre_digits_p/3, xa_umac_xam_pre_p/1, xa_umac_xam_bad_p/2, xa_umac_chk_no_xam_in/2, xa_umac_chk_no_xam_pre_only/1, xa_umac_chk_no_xam_loop/1, xa_umac_cap_atom_p/1, xa_umac_cap_spec_p/1, xa_umac_reserved_p/1, xa_umac_parse_params_loop/4, xa_umac_gs_prefix/1, xa_umac_rw_gs_eval/4, xa_umac_rw_gs_cont/2, xa_umac_parse_mg_id_loop/4, xa_umac_max_mg_loop/2, xa_umac_mg_uniq_loop/3, xa_umac_list_to_avl/2, xa_umac_mg_ids_loop/2, xa_umac_add_struct_ops/4, xa_umac_add_data_ops/3, xa_umac_index_helpers_in/4, xa_umac_index_helpers/2, xa_umac_bind_one_avl/2, xa_umac_bind_ps_avl/2, xa_umac_pat_lex_avl/2, xa_umac_clause_pat_lex_avl/2, xa_umac_push_lex_list/3, xa_umac_push_qq_unq/3, xa_umac_scan_let_bnds/5, xa_umac_scan_case_cls/3, xa_umac_push_pat_ctors/3, xa_umac_scan_match_cls/4, xa_umac_scan_eval_syms/2, xa_umac_syms_hit_mset_p/2, xa_umac_all_syms_loop/2, xa_umac_tag_type_syms/2, xa_umac_tag_val_syms/2, xa_umac_struct_field_type_syms/2, xa_umac_data_var_type_syms/2, xa_umac_param_type_syms/2, xa_umac_param_ref_evals/3, xa_umac_ret_ref_p/1, xa_umac_ret_type_syms/2, xa_umac_ret_ref_evals/3, xa_umac_filter_data_syms/3, xa_umac_helper_extra_syms/2, xa_umac_reach_loop/7, xa_umac_merge_helpers/3, xa_umac_collect_macros/3, xa_umac_filter_type_syms/3, xa_umac_split_ready/8, xa_umac_build_bnds/4, xa_umac_compile_one/2, xa_umac_compile_ready/6, xa_umac_walker_src/0, xa_umac_ready_set/2, xa_umac_mentions_spine/3, xa_umac_mentions_any/2, xa_umac_partition/5, xa_umac_take_n/3, xa_umac_put_batch/2, xa_umac_splice_skel/3, xa_umac_is_oom_err_p/1, xa_umac_batch_fuel/0, xa_umac_total_fuel/0, xa_umac_site_fuel/0, xa_umac_fuel_cap/0, xa_umac_pair_fuel/0, xa_umac_fuel_err_p/1, xa_umac_unq_forms/2, xa_umac_count_sites/4, xa_umac_allow/2, xa_umac_exec_batches/10, xa_umac_chk_no_xam_defs_loop/1, xa_umac_chk_no_xam_defs/1, xa_umac_prep_opts/3, xa_umac_prep/1, xa_umac_top_macro_names/2, xa_umac_chk_fn_macro_clash/2, xa_umac_priv_def_name/1, xa_umac_any_def_name/1, xa_umac_mh_orig_name/1, xa_umac_record_priv_helpers/2, xa_umac_params_have_ref_p/1, xa_umac_def_has_spec_p/1, xa_umac_index_prune_cands/4, xa_umac_is_prunable_cand_p/3, xa_umac_all_syms_in_loop/3, xa_umac_collect_noncand_syms/4, xa_umac_live_priv_loop/4, xa_umac_filter_live_privs/5, xa_umac_prune_dead_helpers/2, xa_umac_plan_pass_in/2, xa_umac_plan_pass/1, xa_umac_run_pass_h/6, xa_umac_run_pass_in/5, xa_umac_run_pass/3, xa_umac_run_pass_try_h/5, xa_umac_run_pass_try/4, xa_mh_copy_form_p/1, xa_mh_strip_loop/2, xa_mh_strip/1, xa_expand_user_macros_safe_opts/3, xa_expand_user_macros_safe/1, xa_expand_user_macros_try/1, xa_expand_user_macros_opts/2, xa_expand_user_macros_if/3, xa_expand_user_macros/1, xa_expand_program/1, xa_expand_program_if/2, xa_fmt_f64_has_dot_exp_p/3, xa_fmt_src_f64/1, xa_fmt_src_is_veclit_p/1, xa_fmt_src_push_rev_elems/3, xa_fmt_src_push_vec_elems/3, xa_fmt_src_pair_tail/3, xa_fmt_src_collect_list/2, xa_fmt_src_pair/6, xa_fmt_src_loop/4, xa_fmt_src_sexp/1, xa_fmt_src_prog_loop/4, xa_expand_program_source/1, xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_pass1_units/5, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/2, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_type_code_to_sym/1, xa_air_in_str_list_p/2, xa_air_struct_guard_expr/3, xa_air_body_expr/1, xa_air_wrap_ret_guard/3, xa_air_rev_param_types/4, xa_air_wrap_param_guards_rev/4, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_rebuild_params/4, xa_air_caps_to_form/2, xa_air_has_struct_param_p/2, xa_air_reconstruct_def/3, xa_air_reconstruct_defs_loop/3, xa_air_reconstruct_forms/1, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/4, xa_air_needed_hook_mask/3, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_mod/4, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_air_lower_and_opt/3, xa_str_last_byte/3, xa_air_lam_owner/1, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_fns_loop/5, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/8, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_compile_one/7, xa_air_par_rt_lower_compile_loop/12, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_air_par_lower_compile_rt/9, xa_air_compile_init_program/3, xa_air_build_fn_hdr_map_loop/3, xa_air_par_flatten_vec/3, xa_air_par_vhl_list/4, xa_air_par_vhl_chunk/1, xa_air_par_opt_compile_chunk_loop/9, xa_air_par_opt_compile_chunk/1, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_par_lower_mod_opts/3, xa_air_par_lower_cmod_opts/3, xa_air_par_lower_mod/2, xa_air_rr_build_fused_loop/10, xa_air_split_fused_chunks_loop/12, xa_air_par_fused_chunk_loop/11, xa_air_par_fused_chunk/1, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_to_elf_full_prof/8, xa_compile_air_to_elf_full/7, xa_compile_air_to_elf_packed/1, xa_air_m4a_rt_data/0, xa_asm_m4a_tail/1, xa_air_m4a_trampoline_ir/0, xa_air_m4a_stream_rt_irs/3, xa_air_m4a_compile_init_program/3, xa_air_m4a_missing_rt_label_p/2, xa_air_m4a_missing_code_rt_p/2, xa_air_m4a_missing_data_rt_p/2, xa_air_m4a_finish_elf/5, xa_compile_air_m4a_elf_full_prof/8, xa_compile_air_m4a_elf_full/5, xa_compile_air_m4a_elf_packed/1, xa_compile_air_m4a_elf/1, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_data_z/3, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_rt_data_opts/2, xa_air_m4b_rt_data/1, xa_air_m4b_tramp_start_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir/0, xa_air_m4b_compile_init_program/3, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_extra_roots/3, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/5, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_fns/3, xa_air_m4b_inline_module/3, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_stage2_rt_from_refs/6, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_stage2_rt/4, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_compile_air_m4b_cmod_elf/2, xa_air_m4b_inline_elf/2, xa_compile_air_m4b_cmod_elf_plan/2, xa_air_m4b_finish_hmod/6, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2]).
+-export([xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_par_quotes/7, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_emit_init_topcode/4, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_build_user_data/1, xa_peephole_for_mod/2, xa_take_drop/3, xa_par_reset_code/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3, xa_par_pack_cacc/4, xa_push_nops/2, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_head/1, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_opts/17, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_compile/3, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_xao_text_rel5/8, xa_xao_text_jcc/8, xa_xao_text_jcc_ext/8, xa_xao_text_ripop/9, xa_xao_text_ripop_ext/9, xa_xao_text_loop/6, xa_xao_text_lbl/7, xa_xao_enc_text_chs/1, xa_xao_enc_text/1, xa_xao_enc_text_bin/1, xa_xao_data_loop/5, xa_xao_data_lbl/6, xa_xao_enc_data_chs/1, xa_xao_enc_data/1, xa_xao_enc_data_bin/1, xa_xao_esc_rep/1, xa_xao_esc_loop/5, xa_xao_esc/1, xa_xao_fmt_defs/3, xa_xao_fmt_rels/3, xa_xao_fmt_exports/3, xa_xao_extract_user_text_end/3, xa_xao_fmt_btbl_funs/3, xa_xao_fmt_btbl_lams/3, xa_xao_fmt_user_text_end/2, xa_xao_pu_mask/3, xa_xao_fmt_uniq_exports/3, xa_xao_ins_pair_loop/3, xa_xao_sort_pairs/2, xa_xao_collect_checked_uniq/3, xa_xao_emit_uniq_checked/2, xa_xao_fmt_uniq_checked/2, xa_xao_fmt_cap_exports/3, xa_xao_collect_checked_caps/3, xa_xao_emit_cap_checked/2, xa_xao_fmt_cap_checked/2, xa_xao_fmt_glob_flag/4, xa_xao_format/9, xa_xao_seed_externs/2, xa_xao_ext_name/1, xa_zero_bytes_loop/2, xa_pk_bytes_loop/3, xa_chunks_to_bytes_loop/2, xa_chunks_to_bytes/1, xa_xao6_str_cmp_loop/4, xa_xao6_str_lt_/2, xa_xao6_merge_str/3, xa_xao6_merge_str_pass/2, xa_xao6_runs_str/3, xa_xao6_msort_str_runs/1, xa_xao6_sort_str_list/1, xa_xao6_merge_fx/3, xa_xao6_merge_fx_pass/2, xa_xao6_runs_fx/3, xa_xao6_msort_fx_runs/1, xa_xao6_sort_by_car_fx/1, xa_xao6_has_start_def/1, xa_xao6_obj_has_local_pfx/1, xa_xao6_is_private_sym/4, xa_xao6_split_defs_loop/7, xa_xao6_split_cdata_defs_loop/8, xa_xao6_a64_rel_kind/1, xa_xao6_pack_a64_trels/2, xa_xao6_intern_rels_loop/6, xa_xao6_pack_rel_pairs_loop/2, xa_xao6_pack_rel_pairs/1, xa_xao6_tag_off29/2, xa_xao6_untag_rel_pairs/2, xa_xao6_pack_rel_pairs_a64/1, xa_xao6_pack_syms_loop/2, xa_xao6_pack_exports_loop/5, xa_xao6_pack_u64_map_loop/3, xa_xao6_pack_u64_map/1, xa_xao6_collect_uexp/3, xa_xao6_pairs_to_map/2, xa_xao6_collect_uchk/1, xa_xao6_collect_cexp/3, xa_xao6_collect_cchk/1, xa_xao6_glob_flag_p/2, xa_xao7_build_cdata_map/2, xa_xao7_pack_btbl_field/5, xa_xao7_pack_btbl_funs/5, xa_xao7_pack_btbl_lams/5, xa_xao7_format/11, xa_xao_std_conflict/2, xa_xao_chk_reserved_defs/1, xa_xao_has_xa_def_p/1, xa_xao_chk_extalist/1, xa_xao_chk_ifitems/1, xa_xao_unpack_extforms/1, xa_xao_fmt_rels_a64/2, xa_xao_format_a64/9, xa_xao_a64_mv_ret_map/2, xa_xao_a64_ext_sigs_loop/4, xa_xao_a64_ext_lbls_loop/3, xa_xao_a64_overlay_map/3, xa_xao_opt_hooks_a64/2, xa_compile_xao_a64_core_fmt/6, xa_compile_xao_a64_core/5, xa_compile_xao7_a64_core/5, xa_compile_rt_xao_a64_fmt/1, xa_compile_rt_xao_a64/0, xa_compile_rt_xao7_a64/0, xa_compile_stdlib_xao_a64/0, xa_compile_stdlib_xao7_a64/0, xa_compile_xao_a64/3, xa_compile_xao7_a64/3, xa_xao_opt_hooks_air_x64/2, xa_air_xao_x64_flatten_irs/3, xa_air_xao_x64_quotes_buf/3, xa_air_xao_x64_init_ir_as/5, xa_air_xao_x64_par_chunk/1, xa_air_xao_x64_par_merge/14, xa_air_xao_x64_compile_par/5, xa_compile_xao_air_x64_core_fmt/6, xa_compile_xao_air_x64_core/5, xa_compile_xao7_air_x64_core/5, xa_compile_rt_xao_air_x64_fmt/1, xa_compile_rt_xao_air_x64/0, xa_compile_rt_xao7_air_x64/0, xa_compile_stdlib_xao_air_x64/0, xa_compile_stdlib_xao7_air_x64/0, xa_compile_xao_air_x64/3, xa_compile_xao7_air_x64/3, xa_xif_head_in_p/2, xa_xif_name_in_p/2, xa_xif_pick/3, xa_xif_strip_params/2, xa_xif_params_typed_p/1, xa_xif_strip_ret_ref/2, xa_xif_hdr_tpset/2, xa_xif_hdr_has_effvar_p/1, xa_xif_raw_has_fn_eff_p/1, xa_xif_esc_line_rep/1, xa_xif_esc_line_loop/5, xa_xif_esc_line/1, xa_xif_sig_line/3, xa_xif_sig_lines/5, xa_xif_variant_names/2, xa_xif_meta_triggers/2, xa_xif_def_triggers/2, xa_xif_mod_triggers/3, xa_xif_slash_mod_triggers/3, xa_xif_meta_lines/2, xa_xif_join_names/2, xa_xif_strip_forms/2, xa_xif_strip_def/1, xa_xao_iface/1, xa_xao_iface_with/2, xa_xao_iface_core/3, xa_xif_item_kind_p/2, xa_xif_pick_item_metas/2, xa_xif_record_xu/3, xa_xif_raw_has_param_p/2, xa_xif_record_gfn/7, xa_xif_type_known_p/3, xa_xif_chk_known_type/4, xa_xif_sanitize_params/5, xa_xif_apply_sig_if/4, xa_xif_put_extft/5, xa_xif_apply_sigs_loop/3, xa_xif_stub_raw_types/1, xa_xif_param_raw_types/2, xa_xif_sigs_need_gen_p/3, xa_xif_pre_mark_gen/3, xa_xif_scan_unit/5, xa_uxd_ws_p/1, xa_uxd_skip_ws_l/3, xa_uxd_trim_ws_r/3, xa_uxd_join_path/2, xa_uxd_regfile_p/1, xa_uxd_man_loop/5, xa_uxd_read_manifest/2, xa_uxd_one_line_loop/4, xa_uxd_one_line/1, xa_uxd_reply_close/2, xa_uxd_eval_cap_safe_p/1, xa_uxd_eval_caps_list_ok_p/1, xa_uxd_eval_caps_ok_p/1, xa_uxd_absolute_path_p/1, xa_uxd_read_compile_req/2, xa_uxd_handle_compile_air/2, xa_uxd_err_text/1, xa_uxd_err_line/1, xa_uxd_compile_air_reply/2, xa_uxd_eval_parse/1, xa_uxd_run_eval/1, xa_uxd_eval_worker/0, xa_uxd_eval_tc_mode/1, xa_uxd_handle_eval/2, xa_uxd_prep_compile/2, xa_uxd_dispatch_control/3, xa_uxd_dispatch_air/3, xa_uxd_shutdown/2, xa_uxd_loop_air/3, xa_uxd_self_fingerprint/0, xa_unix_daemon_serve_air/1, xa_lean_nat/1, xa_lean_int/1, xa_lean_push_invalid/2, xa_lean_push_br/5, xa_lean_push_br8/5, xa_lean_push_regreg/4, xa_lean_push_regmem/5, xa_lean_push_memimm/5, xa_lean_push_sib/7, xa_lean_push_vex/5, xa_lean_push_veximm/5, xa_lean_push_aluimm/4, xa_lean_push_shiftimm/4, xa_lean_push_movimm/3, xa_lean_inst_checks/4, xa_lean_collect_ir_raw/5, xa_lean_collect_rt_vex_loop/5, xa_lean_fmt_items_loop/3, xa_lean_fmt_checks/1, xa_lean_format_live_ir/1, xa_ir_sexp_esc_loop/5, xa_ir_sexp_esc/1, xa_ir_sexp_arg/1, xa_ir_sexp_args_loop/2, xa_ir_sexp_inst/1, xa_ir_sexp_list_loop/2, xa_ir_sexp_list/1, xa_assemble_raw_ir_elf/1, xa_emit_raw_ir_gas_to/2, xa_enc_chunk_len/1, xa_enc_chunks_len/2, xa_check_enc_sizes_loop/5, xa_check_enc_sizes/1, xa_umac_form_is_defmacro_p/1, xa_umac_has_defmacro_loop/1, xa_umac_has_defmacro_p/1, xa_umac_push_vec/4, xa_umac_xam_pfx_p/1, xa_umac_xam_pre_digits_p/3, xa_umac_xam_pre_p/1, xa_umac_xam_bad_p/2, xa_umac_chk_no_xam_in/2, xa_umac_chk_no_xam_pre_only/1, xa_umac_cap_atom_p/1, xa_umac_cap_spec_p/1, xa_umac_reserved_p/1, xa_umac_parse_params_loop/4, xa_umac_gs_prefix/1, xa_umac_rw_gs_eval/4, xa_umac_rw_gs_cont/2, xa_umac_parse_mg_id_loop/4, xa_umac_max_mg_loop/2, xa_umac_mg_uniq_loop/3, xa_umac_list_to_avl/2, xa_umac_mg_ids_loop/2, xa_umac_add_struct_ops/4, xa_umac_add_data_ops/3, xa_umac_index_helpers_in/4, xa_umac_bind_one_avl/2, xa_umac_bind_ps_avl/2, xa_umac_pat_lex_avl/2, xa_umac_clause_pat_lex_avl/2, xa_umac_push_lex_list/3, xa_umac_push_qq_unq/3, xa_umac_scan_let_bnds/5, xa_umac_scan_case_cls/3, xa_umac_push_pat_ctors/3, xa_umac_scan_match_cls/4, xa_umac_scan_eval_syms/2, xa_umac_all_syms_loop/2, xa_umac_tag_type_syms/2, xa_umac_tag_val_syms/2, xa_umac_struct_field_type_syms/2, xa_umac_data_var_type_syms/2, xa_umac_param_type_syms/2, xa_umac_param_ref_evals/3, xa_umac_ret_ref_p/1, xa_umac_ret_type_syms/2, xa_umac_ret_ref_evals/3, xa_umac_filter_data_syms/3, xa_umac_helper_extra_syms/2, xa_umac_reach_loop/7, xa_umac_merge_helpers/3, xa_umac_collect_macros/3, xa_umac_filter_type_syms/3, xa_umac_split_ready/8, xa_umac_build_bnds/4, xa_umac_compile_one/2, xa_umac_compile_ready/6, xa_umac_walker_src/0, xa_umac_ready_set/2, xa_umac_mentions_spine/3, xa_umac_mentions_any/2, xa_umac_partition/5, xa_umac_take_n/3, xa_umac_put_batch/2, xa_umac_splice_skel/3, xa_umac_is_oom_err_p/1, xa_umac_batch_fuel/0, xa_umac_total_fuel/0, xa_umac_site_fuel/0, xa_umac_fuel_cap/0, xa_umac_pair_fuel/0, xa_umac_fuel_err_p/1, xa_umac_unq_forms/2, xa_umac_count_sites/4, xa_umac_allow/2, xa_umac_exec_batches/10, xa_umac_chk_no_xam_defs_loop/1, xa_umac_chk_no_xam_defs/1, xa_umac_prep_opts/3, xa_umac_prep/1, xa_umac_top_macro_names/2, xa_umac_chk_fn_macro_clash/2, xa_umac_priv_def_name/1, xa_umac_any_def_name/1, xa_umac_mh_orig_name/1, xa_umac_record_priv_helpers/2, xa_umac_params_have_ref_p/1, xa_umac_def_has_spec_p/1, xa_umac_index_prune_cands/4, xa_umac_is_prunable_cand_p/3, xa_umac_all_syms_in_loop/3, xa_umac_collect_noncand_syms/4, xa_umac_live_priv_loop/4, xa_umac_filter_live_privs/5, xa_umac_prune_dead_helpers/2, xa_umac_plan_pass_in/2, xa_umac_plan_pass/1, xa_umac_run_pass_h/6, xa_umac_run_pass_try_h/5, xa_mh_copy_form_p/1, xa_mh_strip_loop/2, xa_mh_strip/1, xa_expand_user_macros_safe_opts/3, xa_expand_user_macros_try/1, xa_expand_user_macros_opts/2, xa_expand_user_macros_if/3, xa_expand_user_macros/1, xa_expand_program/1, xa_expand_program_if/2, xa_fmt_f64_has_dot_exp_p/3, xa_fmt_src_f64/1, xa_fmt_src_is_veclit_p/1, xa_fmt_src_push_rev_elems/3, xa_fmt_src_push_vec_elems/3, xa_fmt_src_pair_tail/3, xa_fmt_src_collect_list/2, xa_fmt_src_pair/6, xa_fmt_src_loop/4, xa_fmt_src_prog_loop/4, xa_expand_program_source/1, xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_pass1_units/5, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/2, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/4, xa_air_needed_hook_mask/3, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_mod/4, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/12, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_air_lam_owner/1, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_fns_loop/5, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_air_lean_code_loop/5, xa_air_lean_concat_rev/2, xa_air_lean_label_sets/3, xa_air_lean_str_ops/2, xa_air_lean_seed_ext/4, xa_dump_air_lean_core/2, xa_dump_air_lean_to/2, xa_dump_air_lean_o2_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/8, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_compile_one/7, xa_air_par_rt_lower_compile_loop/12, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_air_par_lower_compile_rt/9, xa_air_par_vhl_list/4, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_rr_build_fused_loop/10, xa_air_split_fused_chunks_loop/12, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf_o2/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_data_z/3, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_rt_data_opts/2, xa_air_m4b_tramp_start_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir/0, xa_air_m4b_compile_init_program/3, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/5, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_fns/3, xa_air_m4b_inline_module/3, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_stage2_rt_from_refs/6, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_compile_air_m4b_cmod_elf/2, xa_air_m4b_inline_elf/2, xa_compile_air_m4b_cmod_elf_plan/2, xa_air_m4b_finish_hmod/6, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2]).
 -export_type([xa_comp_str_list/0, xa_comp_str_pair/0, xa_comp_u64_map/0, xa_comp_alist/2, xa_comp_str_alist/1, xa_comp_fx_alist/1, xa_comp_pred/1]).
 
 %% List of strings used across compiler-driver symbol, export, and path tables.
@@ -24,2419 +24,6 @@
 
 %% Checked unary predicate function type used by compiler-driver filters.
 -type xa_comp_pred(A) :: fun((A) -> boolean()).
-
-%% Assign function parameters to available GPRs or frame spill slots (always spilling boxed parameters).
-xa_assign_params(Params, Regs, Boxed, Slot, Env, Locs) ->
-    case (Params =:= nil orelse Params =:= []) of
-        true -> [Env, lists:reverse(Locs), Slot, Regs];
-        false ->
-            Pname = al_str(al_car(Params)),
-            Isbox = al_null(al_null(xa_avl_get(Pname, Boxed))),
-            case ((Isbox =:= nil orelse Isbox =:= []) andalso al_null((Regs =:= nil orelse Regs =:= []))) of
-                true -> xa_assign_param_reg(Pname, al_car(Regs), al_cdr(Params), al_cdr(Regs), Boxed, Slot, Env, Locs);
-                false ->
-                    Boxflag = 0,
-                    case al_truthy(Isbox) of
-                        true -> xa_assign_param_slot(Pname, 1, al_cdr(Params), Regs, Boxed, Slot, Env, Locs);
-                        false -> xa_assign_param_slot(Pname, 0, al_cdr(Params), Regs, Boxed, Slot, Env, Locs)
-                    end
-            end
-    end.
-
-%% Bind one parameter to a GPR location (`kind 0`) and recurse on the remaining parameters.
-xa_assign_param_reg(Pname, Reg, Rem, Rregs, Boxed, Slot, Env, Locs) ->
-    Loc = [0, Reg, 0],
-    Nenv = al_cons(al_cons(Pname, Loc), Env),
-    xa_assign_params(Rem, Rregs, Boxed, Slot, Nenv, al_cons(Loc, Locs)).
-
-%% Bind one parameter to a stack frame slot (`kind 1`, recording its boxed flag) and advance the slot counter.
-xa_assign_param_slot(Pname, Bflag, Rem, Regs, Boxed, Slot, Env, Locs) ->
-    Loc = [1, Slot, Bflag],
-    Nenv = al_cons(al_cons(Pname, Loc), Env),
-    xa_assign_params(Rem, Regs, Boxed, (Slot + 1), Nenv, al_cons(Loc, Locs)).
-
-%% Populate a lambda's initial lexical environment with closure-captured free-variable slots (`kind 2`).
-xa_add_fvar_env(Fspecs, Idx, Env) ->
-    case (Fspecs =:= nil orelse Fspecs =:= []) of
-        true -> Env;
-        false ->
-            Sp = al_car(Fspecs),
-            Nm = al_car(Sp),
-            Box = al_cdr(Sp),
-            Loc = [2, Idx, Box],
-            xa_add_fvar_env(al_cdr(Fspecs), (Idx + 1), al_cons(al_cons(Nm, Loc), Env))
-    end.
-
-%% Emit a 3-bit low-tag runtime type check on `reg`, jumping to `rt_err_type` on mismatch.
-xa_emit_tg_tag(Reg, Scr, Tag, Acc) ->
-    xa_asm(Acc, lea_rm(Scr, Reg, (0 - Tag)), test_ri(Scr, 7), jcc("ne", "rt_err_type")).
-
-%% Emit a tag-5 heap object + header subtag type check on `reg`, jumping to `rt_err_type` on mismatch.
-xa_emit_tg_box_sub(Reg, Scr, Sub, Acc) ->
-    xa_asm(
-        Acc,
-        xa_emit_tg_tag(Reg, Scr, 5),
-        mov_rm(Scr, Reg, -5),
-        and_ri(Scr, 248),
-        cmp_ri(Scr, Sub),
-        jcc("ne", "rt_err_type")
-    ).
-
-%% Map a `struct:<name>` type string to its runtime tag symbol name (`__struct_<name>`).
-xa_struct_tag_sym_name(Pt) ->
-    Low = string:lowercase(Pt),
-    case ((al_len(Low) >= 7) andalso (al_sub(Low, 0, 7) =:= "struct:")) of
-        true -> ("__struct_" ++ al_sub(Low, 7, al_len(Low)));
-        false -> ("__struct_" ++ Low)
-    end.
-
-%% Emit a struct-tag symbol pointer comparison at `off` against the interned `__struct_*` global slot.
-xa_emit_tg_struct_tag(Reg, Scr, Scr2, Off, Pt, Mod, Acc) ->
-    Symnm = xa_struct_tag_sym_name(Pt),
-    Hit = xa_sb_get(Symnm, xa_cmod_xcmsyms(Mod)),
-    case (Hit =:= nil orelse Hit =:= []) of
-        true -> Acc;
-        false ->
-            Slbl = xa_obj_sym("xsym_", al_cdr(Hit), Mod),
-            xa_asm(
-                Acc,
-                mov_rm(Scr, Reg, Off),
-                mov_rrip(Scr2, Slbl),
-                cmp_rr(Scr, Scr2),
-                jcc("ne", "rt_err_type")
-            )
-    end.
-
-%% Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`) that also
-%% enforces the `xa-pvec-ok-p` invariants (N-10): a forged pvec never passes a `(pvec T)` parameter/return guard.
-xa_emit_tg_pvec(Reg, Scr, Scr2, Lok, Mod, Acc) ->
-    Hit = case (Mod =:= nil orelse Mod =:= []) of
-        true -> nil;
-        false -> xa_sb_get("__pvec", xa_cmod_xcmsyms(Mod))
-    end,
-    B1 = xa_asm(
-        Acc,
-        xa_emit_tg_box_sub(Reg, Scr, 104),
-        mov_rm(Scr, Reg, 3),
-        cmp_ri(Scr, 5),
-        jcc("ne", "rt_err_type")
-    ),
-    B2 = case (not (Hit =:= nil orelse Hit =:= [])) of
-        true ->
-            Slbl = xa_obj_sym("xsym_", al_cdr(Hit), Mod),
-            xa_asm(B1, mov_rm(Scr, Reg, 11), mov_rrip(Scr2, Slbl), cmp_rr(Scr, Scr2), jcc("ne", "rt_err_type"));
-        false ->
-            xa_asm(
-                B1,
-                mov_rm(Scr, Reg, 11),
-                lea_rm(Scr2, Scr, -3),
-                test_ri(Scr2, 7),
-                jcc("ne", "rt_err_type"),
-                mov_rm(Scr, Scr, 5),
-                mov_rm(Scr2, Scr, 6),
-                cmp_ri(Scr2, 6),
-                jcc("ne", "rt_err_type"),
-                mov_rm(Scr2, Scr, 14),
-                shl_ri(Scr2, 16),
-                shr_ri(Scr2, 16),
-                mov_ri(Scr, 109287429922655),
-                cmp_rr(Scr2, Scr),
-                jcc("ne", "rt_err_type")
-            )
-    end,
-    xa_emit_tg_pvec_fields(Reg, Scr, Scr2, Lok, B2).
-
-%% Emit a heap vector check (tag 5, vec subtag 104/120/152, like the `vec` guard) on `reg` using scratch `scr`.
-xa_emit_tg_anyvec(Reg, Scr, Lok, Acc) ->
-    xa_asm(
-        Acc,
-        xa_emit_tg_tag(Reg, Scr, 5),
-        mov_rm(Scr, Reg, -5),
-        and_ri(Scr, 248),
-        cmp_ri(Scr, 104),
-        jcc("e", Lok),
-        cmp_ri(Scr, 120),
-        jcc("e", Lok),
-        cmp_ri(Scr, 152),
-        jcc("ne", "rt_err_type"),
-        label(Lok)
-    ).
-
-%% Emit the pvec field checks: `cnt` a non-negative fixnum, `shift` one of 5,10,...,60 (tagged 40..480), `tail` a
-%% 32-slot vector and `root` nil or a 32-slot vector; any violation jumps to `rt_err_type`. Local labels derive from
-%% the guard's unique label `lok` (a string or a numeric label id).
-xa_emit_tg_pvec_fields(Reg, Scr, Scr2, Lok, Acc) ->
-    Base = (".Lpv" ++ al_str(Lok)),
-    Ls = (Base ++ "s"),
-    Lt = (Base ++ "t"),
-    Lr = (Base ++ "r"),
-    Lr1 = (Base ++ "q"),
-    B1 = xa_asm(
-        Acc,
-        mov_rm(Scr, Reg, 19),
-        test_ri(Scr, 7),
-        jcc("ne", "rt_err_type"),
-        test_rr(Scr, Scr),
-        jcc("s", "rt_err_type"),
-        mov_rm(Scr, Reg, 27)
-    ),
-    B2 = xa_emit_tg_pvec_shift_loop(Scr, 40, Ls, B1),
-    xa_asm(
-        B2,
-        jmp("rt_err_type"),
-        label(Ls),
-        mov_rm(Scr, Reg, 43),
-        xa_emit_tg_anyvec(Scr, Scr2, Lt),
-        mov_rm(Scr2, Scr, 3),
-        cmp_ri(Scr2, 32),
-        jcc("ne", "rt_err_type"),
-        mov_rm(Scr, Reg, 35),
-        cmp_ri(Scr, 7),
-        jcc("e", Lr),
-        xa_emit_tg_anyvec(Scr, Scr2, Lr1),
-        mov_rm(Scr2, Scr, 3),
-        cmp_ri(Scr2, 32),
-        jcc("ne", "rt_err_type"),
-        label(Lr)
-    ).
-
-%% Emit `cmp scr, v; je ls` for every tagged shift value v = 40, 80, ..., 480 (shift 5..60 in steps of 5).
-xa_emit_tg_pvec_shift_loop(Scr, V, Ls, Acc) ->
-    case (V > 480) of
-        true -> Acc;
-        false -> xa_emit_tg_pvec_shift_loop(Scr, (V + 40), Ls, xa_asm(Acc, cmp_ri(Scr, V), jcc("e", Ls)))
-    end.
-
-%% Emit runtime type guards for raw `f64`/`i64` structs, boxed structs (length + tag symbol), and ADTs (variant tag range).
-xa_emit_tg_struct(Reg, Scr, Scr2, Pt, Mod, Acc) ->
-    Nf = xa_typ_struct_nf(Pt, Mod),
-    case is_number(Nf) of
-        true -> case al_truthy(xa_raw_f64_struct_p(Pt, Mod)) of
-            true -> xa_asm(
-                Acc,
-                xa_emit_tg_box_sub(Reg, Scr, 120),
-                mov_rm(Scr, Reg, -5),
-                shr_ri(Scr, 8),
-                cmp_ri(Scr, (16 + (Nf * 8))),
-                jcc("ne", "rt_err_type"),
-                xa_emit_tg_struct_tag(Reg, Scr, Scr2, 3, Pt, Mod)
-            );
-            false -> case al_truthy(xa_raw_i64_struct_p(Pt, Mod)) of
-                true -> xa_asm(
-                    Acc,
-                    xa_emit_tg_box_sub(Reg, Scr, 152),
-                    mov_rm(Scr, Reg, -5),
-                    shr_ri(Scr, 8),
-                    cmp_ri(Scr, (16 + (Nf * 8))),
-                    jcc("ne", "rt_err_type"),
-                    xa_emit_tg_struct_tag(Reg, Scr, Scr2, 3, Pt, Mod)
-                );
-                false -> xa_asm(
-                    Acc,
-                    xa_emit_tg_box_sub(Reg, Scr, 104),
-                    mov_rm(Scr, Reg, 3),
-                    cmp_ri(Scr, (Nf + 1)),
-                    jcc("ne", "rt_err_type"),
-                    xa_emit_tg_struct_tag(Reg, Scr, Scr2, 11, Pt, Mod)
-                )
-            end
-        end;
-        false -> case al_truthy(xa_adt_type_p(Pt, Mod)) of
-            true -> B1 = xa_emit_tg_box_sub(Reg, Scr, 104, Acc),
-            B2 = xa_asm(B1, mov_rm(Scr, Reg, 3)),
-            B3 = xa_asm(B2, cmp_ri(Scr, 1)),
-            B4 = xa_asm(B3, jcc("b", "rt_err_type")),
-            Drec = xa_typ_data_rec(Pt, Mod),
-            Base = al_car(Drec),
-            Nvars = xa_list_len(al_nth(1, Drec)),
-            xa_asm(
-                B4,
-                mov_rm(Scr, Reg, 11),
-                test_ri(Scr, 7),
-                jcc("ne", "rt_err_type"),
-                cmp_ri(Scr, (Base * 8)),
-                jcc("l", "rt_err_type"),
-                cmp_ri(Scr, ((Base + Nvars) * 8)),
-                jcc("ge", "rt_err_type")
-            );
-            false -> Acc
-        end
-    end.
-
-%% Parameter guard of a raw all-i64 struct constructor / -with- updater: the value must be a fixnum or a bignum that fits
-%% in 64 bits. A non-integer raises the same "Type error: expected i64, got <type>" as every other typed i64 field
-%% (rt_err_i64_r<reg>); a bignum outside the 64-bit range raises one "i64 overflow" message from every entry point.
-xa_emit_raw_i64_guard(Reg, Scr, Scr2, Lok, Acc) ->
-    Errn = ("rt_err_i64_r" ++ al_str(Reg)),
-    Lneg = (Lok ++ "n"),
-    xa_asm(
-        Acc,
-        test_ri(Reg, 7),
-        jcc("e", Lok),
-        lea_rm(Scr, Reg, -6),
-        test_ri(Scr, 7),
-        jcc("ne", Errn),
-        mov_rm(Scr, Reg, 10),
-        cmp_ri(Scr, 2),
-        jcc("a", "rt_err_i64raw_ovf"),
-        jcc("b", Lok),
-        mov_rm(Scr, Reg, 18),
-        mov_rm(Scr2, Reg, 2),
-        cmp_ri(Scr2, 0),
-        jcc("l", Lneg),
-        test_rr(Scr, Scr),
-        jcc("s", "rt_err_i64raw_ovf"),
-        jmp(Lok),
-        label(Lneg),
-        mov_ri(Scr2, -9223372036854775808),
-        cmp_rr(Scr, Scr2),
-        jcc("a", "rt_err_i64raw_ovf"),
-        label(Lok)
-    ).
-
-%% Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
-xa_tg_parse_uint_loop(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> Acc;
-        false ->
-            C = al_at(S, I),
-            case ((C >= 48) andalso (C =< 57)) of
-                true -> xa_tg_parse_uint_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + al_wrap((C - 48)))));
-                false -> nil
-            end
-    end.
-
-%% Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
-xa_tg_parse_uint(S) ->
-    case (is_list(S) andalso (al_len(S) > 0)) of
-        true -> xa_tg_parse_uint_loop(S, 0, al_len(S), 0);
-        false -> nil
-    end.
-
-%% Strip one or more leading `"opt:"` prefixes from a normalized optional runtime type string.
-xa_tg_strip_opt_pfx(S) ->
-    case (is_list(S) andalso (al_len(S) >= 5) andalso (al_sub(S, 0, 4) =:= "opt:")) of
-        true -> xa_tg_strip_opt_pfx(al_sub(S, 4, al_len(S)));
-        false -> S
-    end.
-
-%% Non-optional runtime type guard emitter for fixnums, raw i64s, primitives, futures, tuples, vectors, structs, and ADTs.
-xa_emit_type_guard_nonopt(Pt, Reg, Scr, Scr2, Lok, Allowbig, Mod, Acc) ->
-    case ((Pt =:= nil orelse Pt =:= []) orelse (Pt =:= 0) orelse (Pt =:= "bool")) of
-        true -> Acc;
-        false -> case (Pt =:= 1) of
-            true -> case al_truthy(Allowbig) of
-                true -> xa_emit_raw_i64_guard(Reg, Scr, Scr2, Lok, Acc);
-                false ->
-                    B1 = xa_asm(Acc, test_ri(Reg, 7)),
-                    xa_asm(B1, jcc("ne", ("rt_err_i64_r" ++ al_str(Reg))))
-            end;
-            false -> case (Pt =:= "f64") of
-                true -> xa_emit_tg_box_sub(Reg, Scr, 216, Acc);
-                false -> case (Pt =:= "str") of
-                    true -> xa_emit_tg_tag(Reg, Scr, 2, Acc);
-                    false -> case (Pt =:= "sym") of
-                        true -> xa_emit_tg_tag(Reg, Scr, 3, Acc);
-                        false -> case (Pt =:= "pair") of
-                            true -> xa_emit_tg_tag(Reg, Scr, 1, Acc);
-                            false -> case (Pt =:= "fn") of
-                                true -> xa_emit_tg_tag(Reg, Scr, 4, Acc);
-                                false -> case (Pt =:= "list") of
-                                    true -> xa_asm(Acc, cmp_ri(Reg, 7), jcc("e", Lok), xa_emit_tg_tag(Reg, Scr, 1), label(Lok));
-                                    false -> case (Pt =:= "f64-vec") of
-                                        true -> xa_emit_tg_box_sub(Reg, Scr, 56, Acc);
-                                        false -> case (Pt =:= "i64-vec") of
-                                            true -> xa_emit_tg_box_sub(Reg, Scr, 136, Acc);
-                                            false -> case (Pt =:= "f32-vec") of
-                                                true -> xa_emit_tg_box_sub(Reg, Scr, 88, Acc);
-                                                false -> case (Pt =:= "i32-vec") of
-                                                    true -> xa_emit_tg_box_sub(Reg, Scr, 184, Acc);
-                                                    false -> case (Pt =:= "u8-vec") of
-                                                        true -> xa_emit_tg_box_sub(Reg, Scr, 248, Acc);
-                                                        false -> case (Pt =:= "map") of
-                                                            true -> xa_emit_tg_box_sub(Reg, Scr, 168, Acc);
-                                                            false -> case (Pt =:= "slice") of
-                                                                true -> xa_emit_tg_box_sub(Reg, Scr, 200, Acc);
-                                                                false -> case (Pt =:= "pid") of
-                                                                    true -> xa_emit_tg_box_sub(Reg, Scr, 72, Acc);
-                                                                    false -> case (Pt =:= "future") of
-                                                                        true -> xa_emit_tg_box_sub(Reg, Scr, 176, Acc);
-                                                                        false -> case (Pt =:= "vec") of
-                                                                            true -> xa_asm(
-                                                                                Acc,
-                                                                                xa_emit_tg_tag(Reg, Scr, 5),
-                                                                                mov_rm(Scr, Reg, -5),
-                                                                                and_ri(Scr, 248),
-                                                                                cmp_ri(Scr, 104),
-                                                                                jcc("e", Lok),
-                                                                                cmp_ri(Scr, 120),
-                                                                                jcc("e", Lok),
-                                                                                cmp_ri(Scr, 152),
-                                                                                jcc("ne", "rt_err_type"),
-                                                                                label(Lok)
-                                                                            );
-                                                                            false -> case (Pt =:= "pvec") of
-                                                                                true -> xa_emit_tg_pvec(Reg, Scr, Scr2, Lok, Mod, Acc);
-                                                                                false -> case (is_list(Pt) andalso (al_len(Pt) >= 5) andalso (al_sub(Pt, 0, 4) =:= "tup:")) of
-                                                                                    true -> N = xa_tg_parse_uint(al_sub(Pt, 4, al_len(Pt))),
-                                                                                    case (N =:= nil orelse N =:= []) of
-                                                                                        true -> Acc;
-                                                                                        false ->
-                                                                                            xa_asm(
-                                                                                                Acc,
-                                                                                                xa_emit_tg_box_sub(Reg, Scr, 104),
-                                                                                                mov_rm(Scr, Reg, 3),
-                                                                                                cmp_ri(Scr, N),
-                                                                                                jcc("ne", "rt_err_type")
-                                                                                            )
-                                                                                    end;
-                                                                                    false -> case is_list(Pt) of
-                                                                                        true -> xa_emit_tg_struct(Reg, Scr, Scr2, Pt, Mod, Acc);
-                                                                                        false -> Acc
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
-
-%% Core emitter for declared parameter/return runtime type guards across fixnums, raw i64s, primitives, futures, tuples, optionals, vectors, structs, and ADTs.
-xa_emit_type_guard_core(Pt, Reg, Scr, Scr2, Lok, Allowbig, Mod, Acc) ->
-    case (is_list(Pt) andalso (al_len(Pt) >= 5) andalso (al_sub(Pt, 0, 4) =:= "opt:")) of
-        true ->
-            Inner = xa_tg_strip_opt_pfx(Pt),
-            case ((Inner =:= "") orelse (Inner =:= "any") orelse (Inner =:= "bool")) of
-                true -> Acc;
-                false ->
-                    InnerPt = case (Inner =:= "i64") of
-                        true -> 1;
-                        false -> Inner
-                    end,
-                    InnerLok = case is_list(Lok) of
-                        true -> (Lok ++ "o");
-                        false -> al_wrap((Lok + 536870912))
-                    end,
-                    B1 = xa_asm(Acc, cmp_ri(Reg, 7), jcc("e", Lok)),
-                    B2 = xa_emit_type_guard_nonopt(InnerPt, Reg, Scr, Scr2, InnerLok, nil, Mod, B1),
-                    xa_asm(B2, label(Lok))
-            end;
-        false -> xa_emit_type_guard_nonopt(Pt, Reg, Scr, Scr2, Lok, Allowbig, Mod, Acc)
-    end.
-
-%% Emit a labeled runtime type guard for a single function parameter at entry, choosing non-clobbering scratch registers.
-xa_emit_param_type_guard(Pt, Reg, Idx, Flbl, Allowbig, Mod, Acc) ->
-    case ((Pt =:= nil orelse Pt =:= []) orelse (Pt =:= 0) orelse (Pt =:= "bool")) of
-        true -> Acc;
-        false ->
-            Scr = case (Reg =:= 0) of
-                true -> 11;
-                false -> 0
-            end,
-            Scr2 = case (Reg =:= 0) of
-                true -> 7;
-                false -> 11
-            end,
-            Lok = xa_cat3(Flbl, "_tg", al_str(Idx)),
-            xa_emit_type_guard_core(Pt, Reg, Scr, Scr2, Lok, Allowbig, Mod, Acc)
-    end.
-
-%% Detect whether a call-free `-O2` self-TCO function allocates parameters into caller-saved `r8`/`r9`/`r11` (and not leaf `r10`).
-xa_parlocs_has_ext_nonleaf_p(Parlocs, Hasext, Has10) ->
-    case (Parlocs =:= nil orelse Parlocs =:= []) of
-        true -> case al_truthy(Hasext) of true -> (Has10 =:= nil orelse Has10 =:= []); false -> nil end;
-        false ->
-            Loc = al_car(Parlocs),
-            case (al_car(Loc) =:= 0) of
-                true ->
-                    R = al_nth(1, Loc),
-                    Nh10 = case Has10 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (R =:= 10) end,
-                    Nhext = case Hasext of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            ((R =:= 8) orelse (R =:= 9) orelse (R =:= 11))
-                    end,
-                    xa_parlocs_has_ext_nonleaf_p(al_cdr(Parlocs), Nhext, Nh10);
-                false -> xa_parlocs_has_ext_nonleaf_p(al_cdr(Parlocs), Hasext, Has10)
-            end
-    end.
-
-%% Run all parameter entry type guards on System V argument registers before moving arguments into their home locations.
-xa_emit_param_guards_pass(Ptypes, Idx, Flbl, Allowbig, Mod, Acc, Arity) ->
-    case (Idx >= Arity) of
-        true -> Acc;
-        false ->
-            Pt = case (Ptypes =:= nil orelse Ptypes =:= []) of
-                true -> 0;
-                false -> al_car(Ptypes)
-            end,
-            Rpt = case (Ptypes =:= nil orelse Ptypes =:= []) of
-                true -> nil;
-                false -> al_cdr(Ptypes)
-            end,
-            Reg = xa_arg_reg(Idx),
-            B1 = xa_emit_param_type_guard(Pt, Reg, Idx, Flbl, Allowbig, Mod, Acc),
-            xa_emit_param_guards_pass(Rpt, (Idx + 1), Flbl, Allowbig, Mod, B1, Arity)
-    end.
-
-%% Map parameter index to its staged source register (`r10` for arg 4, `rax` for arg 5) when `r8`/`r9` are used as parameter homes.
-xa_cf_src_reg(Idx) ->
-    case (Idx =:= 4) of
-        true -> 10;
-        false -> case (Idx =:= 5) of
-            true -> 0;
-            false -> xa_arg_reg(Idx)
-        end
-    end.
-
-%% Move staged arguments into their call-free extended parameter homes after preserving `r8`/`r9`.
-xa_emit_param_stores_cf(Parlocs, Idx, Acc) ->
-    case (Parlocs =:= nil orelse Parlocs =:= []) of
-        true -> Acc;
-        false ->
-            B1 = xa_emit_store_loc_acc(al_car(Parlocs), xa_cf_src_reg(Idx), Acc),
-            xa_emit_param_stores_cf(al_cdr(Parlocs), (Idx + 1), B1)
-    end.
-
-%% Emit function-entry parameter type guards and stores from System V regs (0..5) and thread-local extra-arg slots (`gs:[512+]`).
-xa_emit_param_entry_typed(Parlocs, Ptypes, Idx, Flbl, Allowbig, Mod, Acc) ->
-    case ((Idx =:= 0) andalso
-        (xa_list_len(Parlocs) =< 6) andalso
-        al_truthy(xa_parlocs_has_ext_nonleaf_p(Parlocs, nil, nil))) of
-        true -> Arity = xa_list_len(Parlocs),
-        B1 = xa_emit_param_guards_pass(Ptypes, 0, Flbl, Allowbig, Mod, Acc, Arity),
-        B2 = case (Arity >= 5) of
-            true -> xa_asm(B1, mov_rr(10, 8));
-            false -> B1
-        end,
-        B3 = case (Arity >= 6) of
-            true -> xa_asm(B2, mov_rr(0, 9));
-            false -> B2
-        end,
-        xa_emit_param_stores_cf(Parlocs, 0, B3);
-        false -> case (Parlocs =:= nil orelse Parlocs =:= []) of
-            true -> Acc;
-            false -> Loc = al_car(Parlocs),
-            Pt = case (Ptypes =:= nil orelse Ptypes =:= []) of
-                true -> 0;
-                false -> al_car(Ptypes)
-            end,
-            Rpt = case (Ptypes =:= nil orelse Ptypes =:= []) of
-                true -> nil;
-                false -> al_cdr(Ptypes)
-            end,
-            case (Idx < 6) of
-                true ->
-                    Reg = xa_arg_reg(Idx),
-                    _Th1 = Acc,
-                    _Th2 = xa_emit_param_type_guard(Pt, Reg, Idx, Flbl, Allowbig, Mod, _Th1),
-                    _Th3 = xa_emit_store_loc_acc(Loc, Reg, _Th2),
-                    xa_emit_param_entry_typed(al_cdr(Parlocs), Rpt, (Idx + 1), Flbl, Allowbig, Mod, _Th3);
-                false ->
-                    Xidx = (Idx - 6),
-                    case (Xidx >= 1024) of
-                        true -> error("Too many function parameters (max 1030)");
-                        false ->
-                            X8 = (Xidx * 8),
-                            Xoff = (512 + X8),
-                            xa_asm(
-                                Acc,
-                                mov_rgs(11, 0),
-                                mov_rm(0, 11, Xoff),
-                                xa_emit_param_type_guard(Pt, 0, Idx, Flbl, Allowbig, Mod),
-                                xa_emit_store_loc_acc(Loc, 0),
-                                xa_emit_param_entry_typed(al_cdr(Parlocs), Rpt, (Idx + 1), Flbl, Allowbig, Mod)
-                            )
-                    end
-            end
-        end
-    end.
-
-%% Emit unchecked function-entry parameter stores (used by `$u` unchecked entries after guards already ran).
-xa_emit_param_entry(Parlocs, Idx, Acc) ->
-    xa_emit_param_entry_typed(Parlocs, nil, Idx, "", nil, nil, Acc).
-
-%% Append a single parameter-entry move into a GPR, unboxed XMM (`movsd [reg+3]`), `rsp`-relative slot, or `rbp` frame slot.
-xa_emit_store_loc_acc(Loc, Reg, Acc) ->
-    Kind = al_car(Loc),
-    Idx = al_nth(1, Loc),
-    case (Kind =:= 0) of
-        true -> xa_asm(Acc, mov_rr(Idx, Reg));
-        false -> case (Kind =:= 3) of
-            true -> al_cons([95, Idx, Reg, 3], Acc);
-            false -> case (Kind =:= 4) of
-                true -> xa_asm(Acc, mov_mr(4, (Idx * 8), Reg));
-                false -> xa_asm(Acc, mov_mr(5, xa_slot_off(Idx), Reg))
-            end
-        end
-    end.
-
-%% Clear the thread-local extra-argument count (`gs:[200]`) after copying arguments beyond index 5.
-xa_emit_reset_extra(Arity, Acc) ->
-    case (Arity =< 6) of
-        true -> Acc;
-        false ->
-            Buf = xa_asm(Acc, mov_ri(0, 0)),
-            xa_asm(Buf, mov_gsr(200, 0))
-    end.
-
-%% Look up a function's original uninstrumented body in the module table (used when `--trace` wraps the compiled body).
-xa_orig_fn_body(Fname, Body, Mod) ->
-    case (al_len(Fname) =:= 0) of
-        true -> Body;
-        false ->
-            Fhit = xa_sb_get(Fname, xa_cmod_xcmfuns(Mod)),
-            case (Fhit =:= nil orelse Fhit =:= []) of
-                true -> Body;
-                false -> al_nth(3, al_cdr(Fhit))
-            end
-    end.
-
-%% Check whether a single-expression body is an internal `__xa_raw_i64_ref` getter (which may return a bignum outside fixnum range).
-xa_body_is_raw_i64_ref_p(Body) ->
-    case ((is_list(Body) andalso Body =/= []) andalso al_null(al_cdr(Body))) of
-        true ->
-            E = al_car(Body),
-            ((is_list(E) andalso E =/= []) andalso
-                is_atom(al_car(E)) andalso
-                (al_str(al_car(E)) =:= "__xa_raw_i64_ref"));
-        false -> nil
-    end.
-
-%% Check whether a named function is a raw `i64` struct field getter whose return value can promote to a bignum.
-xa_fn_returns_raw_i64_p(Fname, Mod) ->
-    Fhit = xa_sb_get(Fname, xa_cmod_xcmfuns(Mod)),
-    case (Fhit =:= nil orelse Fhit =:= []) of
-        true -> nil;
-        false -> xa_body_is_raw_i64_ref_p(al_nth(3, al_cdr(Fhit)))
-    end.
-
-%% Identify generated raw `i64` struct constructors and `-with-` updaters whose `i64` parameters accept 64-bit bignums.
-xa_body_is_raw_i64_ctor_p(Fname, Body, Mod) ->
-    case al_null(xa_raw_i64_struct_p(xa_typ_fn_ret(Fname, Mod), Mod)) of
-        true -> nil;
-        false -> case ((is_list(Body) andalso Body =/= []) andalso al_null(al_cdr(Body))) of
-            true -> E = al_car(Body),
-            case ((is_list(E) andalso E =/= []) andalso is_atom(al_car(E))) of
-                true ->
-                    Hn = al_str(al_car(E)),
-                    case (Hn =:= "__xa_raw_i64_struct") of
-                        true -> true;
-                        false -> case (Hn =:= "vec-set") of
-                            true -> ((xa_list_len(al_cdr(E)) =:= 3) andalso
-                                is_atom(al_nth(1, E)) andalso
-                                is_number(al_nth(2, E)) andalso
-                                is_atom(al_nth(3, E)));
-                            false -> nil
-                        end
-                    end;
-                false -> nil
-            end;
-            false -> nil
-        end
-    end.
-
-%% Seed the initial static type/fixnum table for function parameters from inferred fixnum flags and declared parameter types.
-xa_seed_param_fix_loop(Pnames, Flags, Typs, Mset, Allowbig, Acc) ->
-    case (Pnames =:= nil orelse Pnames =:= []) of
-        true -> Acc;
-        false ->
-            Pn = al_car(Pnames),
-            FpFlag = case (Flags =:= nil orelse Flags =:= []) of
-                true -> 0;
-                false -> al_car(Flags)
-            end,
-            DeclType = case (Typs =:= nil orelse Typs =:= []) of
-                true -> nil;
-                false -> al_car(Typs)
-            end,
-            RemFlags = case (Flags =:= nil orelse Flags =:= []) of
-                true -> nil;
-                false -> al_cdr(Flags)
-            end,
-            RemTyps = case (Typs =:= nil orelse Typs =:= []) of
-                true -> nil;
-                false -> al_cdr(Typs)
-            end,
-            Ismut = (not al_null(xa_avl_get(Pn, Mset))),
-            Val = case al_truthy(Ismut) of
-                true -> 0;
-                false -> case ((not (DeclType =:= nil orelse DeclType =:= [])) andalso (not (DeclType =:= 0))) of
-                    true -> case (al_truthy(Allowbig) andalso (DeclType =:= 1)) of
-                        true -> 0;
-                        false -> DeclType
-                    end;
-                    false -> case ((FpFlag =:= 1) andalso (Allowbig =:= nil orelse Allowbig =:= [])) of
-                        true -> 1;
-                        false -> 0
-                    end
-                end
-            end,
-            Ent = al_cons(Pn, Val),
-            xa_seed_param_fix_loop(al_cdr(Pnames), RemFlags, RemTyps, Mset, Allowbig, al_cons(Ent, Acc))
-    end.
-
-%% Seed initial FBIP unique-ownership entries (`__u:<param>`) at arena depth 0 for immutable `!`-annotated parameters.
-xa_seed_uniq_param_fix_loop(Pnames, Puniqs, Mset, Acc) ->
-    case ((Pnames =:= nil orelse Pnames =:= []) orelse (Puniqs =:= nil orelse Puniqs =:= [])) of
-        true -> Acc;
-        false ->
-            Pn = al_car(Pnames),
-            Ub = al_car(Puniqs),
-            Nacc = case ((not (Ub =:= nil orelse Ub =:= [])) andalso al_null(xa_avl_get(Pn, Mset))) of
-                true -> al_cons([("__u:" ++ Pn) | al_cons(Ub, 0)], Acc);
-                false -> Acc
-            end,
-            xa_seed_uniq_param_fix_loop(al_cdr(Pnames), al_cdr(Puniqs), Mset, Nacc)
-    end.
-
-%% Look up a function's uniqueness signature in `utbl` and add its unique-parameter entries to the initial fix map.
-xa_seed_uniq_param_fix(Fname, Pnames, Mset, Mod, Acc) ->
-    Uhit = xa_uq_utbl_get(Fname, xa_cmod_utbl(Mod)),
-    case ((Uhit =:= nil orelse Uhit =:= []) orelse al_null(al_cdr(Uhit))) of
-        true -> Acc;
-        false -> xa_seed_uniq_param_fix_loop(Pnames, al_car(al_cdr(Uhit)), Mset, Acc)
-    end.
-
-%% Build the complete initial flow-sensitive type and uniqueness fact table for compiling a function body.
-xa_seed_param_fix(Fname, Pnames, Mset, Allowbig, Mod) ->
-    case (al_len(Fname) =:= 0) of
-        true -> nil;
-        false ->
-            Hit = xa_sb_get(Fname, xa_cmod_xcmfixparams(Mod)),
-            Flags = case (Hit =:= nil orelse Hit =:= []) of
-                true -> nil;
-                false -> al_cdr(Hit)
-            end,
-            Typs = xa_typ_fn_params(Fname, Mod),
-            Base = case ((Flags =:= nil orelse Flags =:= []) andalso (Typs =:= nil orelse Typs =:= [])) of
-                true -> nil;
-                false -> xa_seed_param_fix_loop(Pnames, Flags, Typs, Mset, Allowbig, nil)
-            end,
-            xa_seed_uniq_param_fix(Fname, Pnames, Mset, Mod, Base)
-    end.
-
-%% Construct a placeholder lexical environment for a parameter list to support static return-type and call-free pre-checks.
-xa_mk_dummy_env(Pnames, Acc) ->
-    case (Pnames =:= nil orelse Pnames =:= []) of
-        true -> Acc;
-        false -> xa_mk_dummy_env(al_cdr(Pnames), al_cons([al_car(Pnames) | [0, 0, 0]], Acc))
-    end.
-
-%% Determine whether a function needs a runtime return-type guard or whether static inference already proves its declared return type.
-xa_fn_ret_guard_type(Fname, Params, Body, Origbody, Mset, Allowbig, Mod) ->
-    case ((al_len(Fname) =:= 0) orelse (Body =:= nil orelse Body =:= [])) of
-        true -> nil;
-        false ->
-            Rt = xa_typ_fn_ret(Fname, Mod),
-            case ((Rt =:= nil orelse Rt =:= []) orelse (Rt =:= 0) orelse (Rt =:= "bool")) of
-                true -> nil;
-                false -> case ((Rt =:= 1) andalso al_truthy(xa_body_is_raw_i64_ref_p(Origbody))) of
-                    true -> nil;
-                    false -> Pnames = xa_param_names_list(Params, nil),
-                    Pfix = xa_seed_param_fix(Fname, Pnames, Mset, Allowbig, Mod),
-                    Env = xa_mk_dummy_env(Pnames, nil),
-                    Tctx = make_xa_fnctx(Fname, "", Env, nil, 0, 0, nil, nil, Pnames, Mset, nil, nil, 0, Pfix),
-                    Bty = xa_expr_type(xa_type_last_expr(Body), Tctx, Mod),
-                    case (Bty =:= Rt) of
-                        true -> nil;
-                        false -> Rt
-                    end
-                end
-            end
-    end.
-
-%% Predicate checking whether calling/inlining a function requires enforcing a runtime return-type guard.
-xa_fn_needs_ret_guard_p(Fname, Mod) ->
-    Rt = xa_typ_fn_ret(Fname, Mod),
-    case ((Rt =:= nil orelse Rt =:= []) orelse (Rt =:= 0) orelse (Rt =:= "bool")) of
-        true -> nil;
-        false ->
-            Fhit = xa_sb_get(Fname, xa_cmod_xcmfuns(Mod)),
-            case (Fhit =:= nil orelse Fhit =:= []) of
-                true -> nil;
-                false ->
-                    Frec = al_cdr(Fhit),
-                    Params = al_nth(2, Frec),
-                    Body = al_nth(3, Frec),
-                    Mset = al_nth(2, xa_analyze_fn_body_with(Params, Body)),
-                    Allowbig = xa_body_is_raw_i64_ctor_p(Fname, Body, Mod),
-                    (not al_null(xa_fn_ret_guard_type(Fname, Params, Body, Body, Mset, Allowbig, Mod)))
-            end
-    end.
-
-%% Emit function-entry profiling instrumentation incrementing the call counter and recording entry RDTSC at `[rsp]`.
-xa_emit_prof_entry(Fname, Mod, Acc) ->
-    case al_null(xa_cmod_xcmprof(Mod)) of
-        true -> Acc;
-        false -> case (al_len(Fname) =:= 0) of
-            true -> Acc;
-            false -> Hit = xa_sb_get(Fname, xa_cmod_xcmfuns(Mod)),
-            case (Hit =:= nil orelse Hit =:= []) of
-                true -> Acc;
-                false ->
-                    Fid = al_car(al_cdr(Hit)),
-                    Clbl = xa_cat3("xpc_", al_str(Fid), "_c"),
-                    xa_asm(
-                        Acc,
-                        mov_rrip(10, Clbl),
-                        add_ri(10, 1),
-                        mov_ripr(Clbl, 10),
-                        rdtsc(),
-                        shl_ri(2, 32),
-                        or_rr(0, 2),
-                        mov_mr(4, 0, 0)
-                    )
-            end
-        end
-    end.
-
-%% Emit function-entry sandbox fuel decrement and stack-limit check into an accumulator.
-xa_emit_sandbox_fuel(Mod, Acc) ->
-    case al_null(xa_cmod_sandbox_p(Mod)) of
-        true -> Acc;
-        false ->
-            xa_asm(
-                Acc,
-                mov_rgs(0, 328),
-                sub_ri(0, 1),
-                mov_gsr(328, 0),
-                jcc("l", "rt_sandbox_fuel_err"),
-                mov_rgs(0, 504),
-                cmp_rr(4, 0),
-                jcc("be", "rt_sb_stack_err")
-            )
-    end.
-
-%% Emit a non-sandbox stack-overflow check comparing `rsp` against `gs:[504]` at function entry.
-xa_emit_prologue_stack_guard(Mod, Acc) ->
-    case al_truthy(xa_cmod_sandbox_p(Mod)) of
-        true -> Acc;
-        false -> xa_asm(Acc, mov_rgs(11, 504), cmp_rr(4, 11), jcc("be", "rt_sb_stack_err"))
-    end.
-
-%% Sandbox stack budget: reject huge frames (> 4096 slots) at compile time and before the frame
-%% is built check that rsp minus the frame size stays above gs:[65472] (the 16 MiB sandbox stack
-%% limit published by rt_b_xa_jit_sandbox); r11 is dead at function entry.
-xa_emit_sandbox_stackchk(Mod, Nslots, Acc) ->
-    case al_null(xa_cmod_sandbox_p(Mod)) of
-        true -> Acc;
-        false -> case (Nslots > 4096) of
-            true -> error("Sandbox frame size limit exceeded");
-            false -> xa_asm(
-                Acc,
-                mov_rgs(11, 65472),
-                add_ri(11, (8 * (Nslots + 4))),
-                cmp_rr(4, 11),
-                jcc("be", "rt_sb_stack_err")
-            )
-        end
-    end.
-
-%% Dispatch a non-leaf function or lambda to `xa-compile-fn-setup` (reserving frame slot 0 for a lambda's closure pointer).
-xa_compile_fn_nonleaf(Flbl, Fname, Params, Body, Fspecs, Islam, Boxed, Cset, Mset, Mod) ->
-    case al_truthy(Islam) of
-        true -> xa_compile_fn_setup(Flbl, Fname, Params, Body, Fspecs, true, Boxed, Cset, Mset, 1, Mod);
-        false -> xa_compile_fn_setup(Flbl, Fname, Params, Body, Fspecs, nil, Boxed, Cset, Mset, 0, Mod)
-    end.
-
-%% Extract the list of captured free-variable names from a lambda's `(name . boxed)` free-variable spec list.
-xa_fspecs_names(Fspecs, Acc) ->
-    case (Fspecs =:= nil orelse Fspecs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> xa_fspecs_names(al_cdr(Fspecs), al_cons(al_car(al_car(Fspecs)), Acc))
-    end.
-
-%% Partition a `$f64` ABI function's parameters into GPR parameters and unboxed XMM `f64` parameters with their ABI indices.
-xa_f64abi_split_params(Params, Ptypes, Idx, Gidx, Fidx, Gprs, F64s) ->
-    case (Params =:= nil orelse Params =:= []) of
-        true -> al_cons(lists:reverse(Gprs), lists:reverse(F64s));
-        false ->
-            Pn = al_str(al_car(Params)),
-            Pt = case (Ptypes =:= nil orelse Ptypes =:= []) of
-                true -> 0;
-                false -> al_car(Ptypes)
-            end,
-            Rpt = case (Ptypes =:= nil orelse Ptypes =:= []) of
-                true -> nil;
-                false -> al_cdr(Ptypes)
-            end,
-            case (Pt =:= "f64") of
-                true ->
-                    xa_f64abi_split_params(
-                        al_cdr(Params),
-                        Rpt,
-                        (Idx + 1),
-                        Gidx,
-                        (Fidx + 1),
-                        Gprs,
-                        al_cons([Pn, Idx, Fidx], F64s)
-                    );
-                false ->
-                    xa_f64abi_split_params(
-                        al_cdr(Params),
-                        Rpt,
-                        (Idx + 1),
-                        (Gidx + 1),
-                        Fidx,
-                        al_cons([Pn, Pt, Idx, Gidx], Gprs),
-                        F64s
-                    )
-            end
-    end.
-
-%% Allocate `rsp`-relative slots for unboxed `f64` parameters and emit entry stores from `xmm0..k-1`.
-xa_f64abi_bind_f64s(F64s, Slot, Env, Fix, Acc) ->
-    case (F64s =:= nil orelse F64s =:= []) of
-        true -> [Env, Fix, Slot, Acc];
-        false ->
-            It = al_car(F64s),
-            Pn = al_nth(0, It),
-            Fidx = al_nth(2, It),
-            Loc = [4, Slot, 0],
-            Nacc = xa_asm(Acc, movsd_mx(4, (Slot * 8), Fidx)),
-            xa_f64abi_bind_f64s(
-                al_cdr(F64s),
-                (Slot + 1),
-                al_cons(al_cons(Pn, Loc), Env),
-                al_cons(al_cons(Pn, "f64"), Fix),
-                Nacc
-            )
-    end.
-
-%% Allocate `rsp`-relative slots for GPR parameters of a `$f64` ABI function and emit entry stores from System V regs.
-xa_f64abi_bind_gprs(Gprs, Slot, Env, Fix, Acc) ->
-    case (Gprs =:= nil orelse Gprs =:= []) of
-        true -> [Env, Fix, Slot, Acc];
-        false ->
-            It = al_car(Gprs),
-            Pn = al_nth(0, It),
-            Pt = al_nth(1, It),
-            Gidx = al_nth(3, It),
-            Loc = [4, Slot, 0],
-            Ft = case ((Pt =:= nil orelse Pt =:= []) orelse (Pt =:= 0) orelse (Pt =:= "bool")) of
-                true -> 0;
-                false -> Pt
-            end,
-            Nacc = xa_asm(Acc, mov_mr(4, (Slot * 8), xa_arg_reg(Gidx))),
-            xa_f64abi_bind_gprs(
-                al_cdr(Gprs),
-                (Slot + 1),
-                al_cons(al_cons(Pn, Loc), Env),
-                al_cons(al_cons(Pn, Ft), Fix),
-                Nacc
-            )
-    end.
-
-%% Build the parameter-location vector in source parameter order from a `$f64` ABI lexical environment.
-xa_f64abi_order_parlocs(Params, Env, Acc) ->
-    case (Params =:= nil orelse Params =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            Loc = xa_lex_lookup(al_str(al_car(Params)), Env),
-            xa_f64abi_order_parlocs(al_cdr(Params), Env, al_cons(Loc, Acc))
-    end.
-
-%% Emit the boxed-wrapper stub instructions unboxing tagged `f64` arguments into `xmm0..k-1` before calling `$f64`.
-xa_f64abi_emit_unbox_f64s(F64s, Acc) ->
-    case (F64s =:= nil orelse F64s =:= []) of
-        true -> Acc;
-        false ->
-            It = al_car(F64s),
-            Oidx = al_nth(1, It),
-            Fidx = al_nth(2, It),
-            xa_f64abi_emit_unbox_f64s(al_cdr(F64s), xa_asm(Acc, movsd_xm(Fidx, xa_arg_reg(Oidx), 3)))
-    end.
-
-%% Compact remaining GPR arguments into contiguous System V registers for the boxed-to-`$f64` wrapper stub.
-xa_f64abi_emit_pack_gprs(Gprs, Acc) ->
-    case (Gprs =:= nil orelse Gprs =:= []) of
-        true -> Acc;
-        false ->
-            It = al_car(Gprs),
-            Oidx = al_nth(2, It),
-            Gidx = al_nth(3, It),
-            Nacc = case (Oidx =:= Gidx) of
-                true -> Acc;
-                false -> xa_asm(Acc, mov_rr(xa_arg_reg(Gidx), xa_arg_reg(Oidx)))
-            end,
-            xa_f64abi_emit_pack_gprs(al_cdr(Gprs), Nacc)
-    end.
-
-%% Scan compiled `$f64` ABI IR for `call` instructions (opcode 9) to decide whether 16-byte stack alignment padding is needed.
-xa_f64abi_ir_has_calls_p(Insts) ->
-    case (Insts =:= nil orelse Insts =:= []) of
-        true -> nil;
-        false -> case (al_car(al_car(Insts)) =:= 9) of
-            true -> true;
-            false -> xa_f64abi_ir_has_calls_p(al_cdr(Insts))
-        end
-    end.
-
-%% Emit deferred tail-call trampolines that deallocate the frameless `$f64` stack frame before jumping to callee `$f64` entries.
-xa_f64abi_emit_thunks(Thunks, Framesz, Acc) ->
-    case (Thunks =:= nil orelse Thunks =:= []) of
-        true -> Acc;
-        false ->
-            It = al_car(Thunks),
-            B1 = xa_asm(Acc, label(al_car(It))),
-            xa_asm(
-                case (Framesz > 0) of
-                    true -> xa_asm(B1, add_ri(4, Framesz));
-                    false -> B1
-                end,
-                jmp(al_cdr(It)),
-                xa_f64abi_emit_thunks(al_cdr(Thunks), Framesz)
-            )
-    end.
-
-%% Compile an `-O2` dual-entry `$f64` function: guarded boxed wrapper (`flbl`/`flbl$u`) plus unboxed XMM body (`flbl$f64`).
-xa_compile_f64abi_fn(Flbl, Fname, Params, Body, Mod) ->
-    Ptypes = xa_typ_fn_params(Fname, Mod),
-    Arity = xa_list_len(Params),
-    Pnames = xa_param_names_list(Params, nil),
-    Sp = xa_f64abi_split_params(Params, Ptypes, 0, 0, 0, nil, nil),
-    Gprs = al_car(Sp),
-    F64s = al_cdr(Sp),
-    Bf = xa_f64abi_bind_f64s(F64s, 0, nil, nil, nil),
-    Bg = xa_f64abi_bind_gprs(Gprs, al_nth(2, Bf), al_nth(0, Bf), al_nth(1, Bf), al_nth(3, Bf)),
-    Env1 = al_nth(0, Bg),
-    Pfix = xa_seed_uniq_param_fix(Fname, Pnames, nil, Mod, al_nth(1, Bg)),
-    Nslot0 = al_nth(2, Bg),
-    Psavecode = lists:reverse(al_nth(3, Bg)),
-    Parlocs = xa_f64abi_order_parlocs(Params, Env1, nil),
-    Bodylbl = (Flbl ++ "$f64_body"),
-    Retlbl = (Flbl ++ "$f64_ret"),
-    Ctx0 = make_xa_fnctx(
-        Fname,
-        Bodylbl,
-        Env1,
-        Parlocs,
-        Nslot0,
-        Nslot0,
-        nil,
-        nil,
-        Pnames,
-        nil,
-        nil,
-        nil,
-        0,
-        Pfix
-    ),
-    Savedcode = xa_cmod_xcmcode(Mod),
-    Savedcold = xa_cmod_xcmcold(Mod),
-    Bmod0 = xa_cmod_upd(Mod, ':code', nil, ':cold', nil),
-    Res = xa_cg_f64abi_fn(Body, Retlbl, Ctx0, Bmod0),
-    Ctxf = al_car(Res),
-    Thunks = al_nth(1, Res),
-    Bmod1 = al_nth(2, Res),
-    Bodycode = lists:reverse(xa_cmod_xcmcode(Bmod1)),
-    Coldcode = lists:reverse(xa_cmod_xcmcold(Bmod1)),
-    Mx = xa_fnctx_xfcmaxslot(Ctxf),
-    Hascalls = case xa_f64abi_ir_has_calls_p(Bodycode) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            xa_f64abi_ir_has_calls_p(Coldcode)
-    end,
-    Slots = case (al_truthy(Hascalls) andalso (al_mod(Mx, 2) =:= 0)) of
-        true -> (Mx + 1);
-        false -> Mx
-    end,
-    Framesz = (Slots * 8),
-    F64lbl = (Flbl ++ "$f64"),
-    Buf = xa_asm(Savedcode, label(Flbl)),
-    Buf_1 = xa_emit_param_guards_pass(Ptypes, 0, Flbl, nil, Bmod1, Buf, Arity),
-    Buf_2 = xa_asm(Buf_1, label((Flbl ++ "$u"))),
-    Buf_3 = xa_f64abi_emit_unbox_f64s(F64s, Buf_2),
-    Buf_4 = xa_f64abi_emit_pack_gprs(Gprs, Buf_3),
-    Buf_5 = xa_asm(Buf_4, sub_ri(4, 8)),
-    Buf_6 = xa_asm(Buf_5, call(F64lbl)),
-    Buf_7 = xa_asm(Buf_6, add_ri(4, 8)),
-    Buf_8 = xa_asm(Buf_7, jmp("rt_f64_box")),
-    Buf_9 = xa_asm(Buf_8, align16()),
-    Buf_10 = xa_asm(Buf_9, label(F64lbl)),
-    Buf_11 = xa_emit_prologue_stack_guard(Bmod1, Buf_10),
-    Buf_12 = case (Framesz > 0) of
-        true -> xa_asm(Buf_11, sub_ri(4, Framesz));
-        false -> Buf_11
-    end,
-    Buf_13 = xa_rev_prepend(Psavecode, Buf_12),
-    Buf_14 = xa_asm(Buf_13, label(Bodylbl)),
-    Buf_15 = xa_rev_prepend(Bodycode, Buf_14),
-    Buf_16 = xa_asm(Buf_15, label(Retlbl)),
-    Buf_17 = case (Framesz > 0) of
-        true -> xa_asm(Buf_16, add_ri(4, Framesz));
-        false -> Buf_16
-    end,
-    Buf_18 = xa_asm(Buf_17, ret()),
-    Buf_19 = xa_f64abi_emit_thunks(lists:reverse(Thunks), Framesz, Buf_18),
-    Buf_20 = xa_rev_prepend(Coldcode, Buf_19),
-    xa_cmod_upd(Bmod1, ':code', Buf_20, ':cold', Savedcold, ':o2', xa_cmod_xcmo2(Mod)).
-
-%% Top-level function/lambda compiler routing to charstr stubs, `$f64` dual-entry, leaf (`-O1`/`-O2`), or full frame setup.
-xa_compile_fn_common(Flbl, Fname, Params, Body, Fspecs, Islam, Mod) ->
-    case (Fname =:= "xa-std-lparen") of
-        true -> xa_emit_charstr_fn(Flbl, 33600, Mod);
-        false -> case (Fname =:= "xa-std-rparen") of
-            true -> xa_emit_charstr_fn(Flbl, 33608, Mod);
-            false -> Fres = xa_analyze_fn_body_with(xa_append_fast(Params, xa_fspecs_names(Fspecs, nil)), Body),
-            Boxed = al_car(Fres),
-            Cset = al_nth(1, Fres),
-            Mset = al_nth(2, Fres),
-            case al_null((Boxed =:= nil orelse Boxed =:= [])) of
-                true -> error("Pure error: TAG_CELL mutable closure box is not supported");
-                false -> case al_truthy(xa_cmod_sandbox_p(Mod)) of
-                    true -> xa_compile_fn_nonleaf(Flbl, Fname, Params, Body, Fspecs, Islam, Boxed, Cset, Mset, Mod);
-                    false -> Profon = case al_truthy(xa_cmod_xcmprof(Mod)) of true -> (al_len(Fname) > 0); false -> nil end,
-                    case ((Profon =:= nil orelse Profon =:= []) andalso
-                        al_truthy(xa_cmod_o2_p(Mod)) andalso
-                        (Islam =:= nil orelse Islam =:= []) andalso
-                        (Boxed =:= nil orelse Boxed =:= []) andalso
-                        (Cset =:= nil orelse Cset =:= []) andalso
-                        (al_len(xa_cmod_xcmobjpfx(Mod)) =:= 0) andalso
-                        al_null(xa_cmod_retguard(Mod)) andalso
-                        al_null(xa_cmod_contracts_p(Mod)) andalso
-                        al_truthy(xa_o2_fn_f64abi_p(Fname, Mod))) of
-                        true -> xa_compile_f64abi_fn(Flbl, Fname, Params, Body, Mod);
-                        false ->
-                            Isxmm = xa_xmm_tco_eligible_p(Fname, Params, Body, Mset, Boxed, Mod),
-                            case ((Profon =:= nil orelse Profon =:= []) andalso al_truthy(xa_cmod_o2_p(Mod))) of
-                                true ->
-                                    case ((Isxmm =:= nil orelse Isxmm =:= []) andalso
-                                        al_truthy(xa_is_leaf_fn_o2_p(Fname, Params, Body, Mset, Cset, Islam, xa_cmod_xcmfuns(Mod)))) of
-                                        true -> xa_compile_leaf_fn_o2(Flbl, Fname, Params, Body, Mod);
-                                        false -> xa_compile_fn_nonleaf(Flbl, Fname, Params, Body, Fspecs, Islam, Boxed, Cset, Mset, Mod)
-                                    end;
-                                false ->
-                                    Isleaf = case (Profon =:= nil orelse Profon =:= []) of
-                                        true ->
-                                            case (Isxmm =:= nil orelse Isxmm =:= []) of
-                                                true ->
-                                                    xa_is_leaf_fn_p(Params, Body, Mset, Cset, Islam, xa_cmod_xcmfuns(Mod));
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end,
-                                    case al_truthy(Isleaf) of
-                                        true -> xa_compile_leaf_fn(Flbl, Fname, Params, Body, Mod);
-                                        false -> xa_compile_fn_nonleaf(Flbl, Fname, Params, Body, Fspecs, Islam, Boxed, Cset, Mset, Mod)
-                                    end
-                            end
-                    end
-                end
-            end
-        end
-    end.
-
-%% Encode an optional return-type guard into the module's `o2` metadata word for expression codegen.
-xa_o2_retguard_o2val(Rg, Mod) ->
-    case (Rg =:= nil orelse Rg =:= []) of
-        true -> xa_cmod_xcmo2(Mod);
-        false -> xa_cmod_xcmo2(xa_cmod_set_retguard(Mod, Rg))
-    end.
-
-%% Compile a frameless `-O1` leaf function using scratch registers `r9`/`r10`/`r11` without building an `rbp` stack frame.
-xa_compile_leaf_fn(Flbl, Fname, Params, Body, Mod) ->
-    Lregs = [9, 10, 11],
-    Pas = xa_assign_params(Params, Lregs, nil, 0, nil, nil),
-    Env1 = al_car(Pas),
-    Parlocs = al_nth(1, Pas),
-    Pnames = xa_param_names_list(Params, nil),
-    Origbody = xa_orig_fn_body(Fname, Body, Mod),
-    Allowbig = xa_body_is_raw_i64_ctor_p(Fname, Origbody, Mod),
-    Pfix = xa_seed_param_fix(Fname, Pnames, nil, Allowbig, Mod),
-    Rg = xa_fn_ret_guard_type(Fname, Params, Body, Origbody, nil, Allowbig, Mod),
-    Ctx0 = make_xa_fnctx(Fname, "", Env1, Parlocs, 0, 0, nil, nil, Pnames, nil, true, nil, 0, Pfix),
-    Savedcode = xa_cmod_xcmcode(Mod),
-    Savedcold = xa_cmod_xcmcold(Mod),
-    Bo2 = xa_o2_retguard_o2val(Rg, Mod),
-    Bmod0 = xa_cmod_upd(Mod, ':code', nil, ':cold', nil, ':o2', Bo2),
-    Rb = xa_cg_seq(Body, true, Ctx0, Bmod0),
-    Bmod1 = al_cdr(Rb),
-    Bodycode = lists:reverse(xa_cmod_xcmcode(Bmod1)),
-    Coldcode = lists:reverse(xa_cmod_xcmcold(Bmod1)),
-    Buf = xa_asm(Savedcode, label(Flbl)),
-    Buf_1 = xa_emit_param_entry_typed(Parlocs, xa_typ_fn_params(Fname, Bmod1), 0, Flbl, Allowbig, Bmod1, Buf),
-    Buf_2 = xa_rev_prepend(Bodycode, Buf_1),
-    Buf_3 = xa_rev_prepend(Coldcode, Buf_2),
-    xa_cmod_upd(Bmod1, ':code', Buf_3, ':cold', Savedcold, ':o2', xa_cmod_xcmo2(Mod)).
-
-%% Decide whether to emit a dual unchecked `$u` entry point bypassing parameter type guards at `-O2`.
-xa_fn_emit_u_entry_p(Ptypes, Arity, Islam, Mod) ->
-    case al_truthy(xa_cmod_o2_p(Mod)) of
-        true ->
-            case (Islam =:= nil orelse Islam =:= []) of
-                true ->
-                    case (Arity =< 6) of
-                        true ->
-                            case al_null(xa_cmod_xcmprof(Mod)) of
-                                true ->
-                                    case al_null(xa_cmod_sandbox_p(Mod)) of
-                                        true ->
-                                            case al_null(xa_trace_active_p(Mod)) of true -> xa_ptypes_has_guard_p(Ptypes); false -> nil end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end.
-
-%% Seed interprocedural `-O2` non-negativity (`>= 0`) BCE facts onto function parameters at function entry.
-xa_seed_bce_ge0_loop(Ge0s, Fix, Ctx) ->
-    case (Ge0s =:= nil orelse Ge0s =:= []) of
-        true -> Fix;
-        false -> xa_seed_bce_ge0_loop(al_cdr(Ge0s), xa_bce_add_ge0(al_car(Ge0s), Fix, Ctx), Ctx)
-    end.
-
-%% Seed interprocedural `-O2` `n <= len v` BCE facts onto function parameters at function entry.
-xa_seed_bce_lelen_loop(Pairs, Fix, Ctx) ->
-    case (Pairs =:= nil orelse Pairs =:= []) of
-        true -> Fix;
-        false ->
-            P = al_car(Pairs),
-            Nnm = al_car(P),
-            Vnm = al_cdr(P),
-            Nst = xa_bce_var_stamp(Nnm, Ctx),
-            Nf = xa_bce_add_lelen(Nnm, Vnm, Nst, Fix, Ctx),
-            xa_seed_bce_lelen_loop(al_cdr(Pairs), Nf, Ctx)
-    end.
-
-%% Enrich a function's initial context with module-inferred interprocedural BCE parameter facts at `-O2`.
-xa_seed_o2_bce_facts(Fname, Ctx, Mod) ->
-    case (al_null(xa_cmod_o2_p(Mod)) orelse (al_len(Fname) =:= 0)) of
-        true -> Ctx;
-        false ->
-            Facts = xa_o2_fn_bce_facts(Fname, Mod),
-            case (Facts =:= nil orelse Facts =:= []) of
-                true -> Ctx;
-                false ->
-                    Fix1 = xa_seed_bce_ge0_loop(al_car(Facts), xa_fnctx_xfcfix(Ctx), Ctx),
-                    Fix2 = xa_seed_bce_lelen_loop(al_cdr(Facts), Fix1, Ctx),
-                    xa_ctx_with_fix(Ctx, Fix2)
-            end
-    end.
-
-%% Construct the self-TCO loop-target label (`<flbl>_body` or `xbody:<flbl>` in XAO object mode).
-xa_fn_body_label(Flbl, Mod) ->
-    case (al_len(xa_cmod_xcmobjpfx(Mod)) =:= 0) of
-        true -> (Flbl ++ "_body");
-        false -> ("xbody:" ++ Flbl)
-    end.
-
-%% Compile a frameless `-O2` leaf function with scratch regs `r8..r11`, `$u` entry, interprocedural BCE, and tight-TCO unrolling.
-xa_compile_leaf_fn_o2(Flbl, Fname, Params, Body, Mod) ->
-    Lregs = [8, 9, 10, 11],
-    Pas = xa_assign_params(Params, Lregs, nil, 0, nil, nil),
-    Env1 = al_car(Pas),
-    Parlocs = al_nth(1, Pas),
-    Freeregs = al_nth(3, Pas),
-    Pnames = xa_param_names_list(Params, nil),
-    Origbody = xa_orig_fn_body(Fname, Body, Mod),
-    Allowbig = xa_body_is_raw_i64_ctor_p(Fname, Origbody, Mod),
-    Pfix = xa_seed_param_fix(Fname, Pnames, nil, Allowbig, Mod),
-    Rg = xa_fn_ret_guard_type(Fname, Params, Body, Origbody, nil, Allowbig, Mod),
-    Bodylbl = case (al_len(Fname) > 0) of
-        true -> xa_fn_body_label(Flbl, Mod);
-        false -> ""
-    end,
-    Ctx00 = make_xa_fnctx(Fname, Bodylbl, Env1, Parlocs, 0, 0, nil, nil, Pnames, nil, true, Freeregs, 0, Pfix),
-    Ctx0 = xa_seed_o2_bce_facts(Fname, Ctx00, Mod),
-    Savedcode = xa_cmod_xcmcode(Mod),
-    Savedcold = xa_cmod_xcmcold(Mod),
-    Bo2 = xa_o2_retguard_o2val(Rg, Mod),
-    Bmod0 = xa_cmod_upd(Mod, ':code', nil, ':cold', nil, ':o2', Bo2),
-    Rb = xa_cg_tight_tco_seq(Body, true, Ctx0, Bmod0),
-    Bmod1 = al_cdr(Rb),
-    Bodycode = lists:reverse(xa_cmod_xcmcode(Bmod1)),
-    Coldcode = lists:reverse(xa_cmod_xcmcold(Bmod1)),
-    Ptypes = xa_typ_fn_params(Fname, Bmod1),
-    Arity = xa_list_len(Params),
-    Hasu = xa_fn_emit_u_entry_p(Ptypes, Arity, nil, Bmod1),
-    Buf = xa_asm(Savedcode, label(Flbl)),
-    Buf_1 = case al_truthy(Hasu) of
-        true ->
-            xa_asm(
-                xa_emit_param_guards_pass(Ptypes, 0, Flbl, Allowbig, Bmod1, Buf, Arity),
-                label((Flbl ++ "$u"))
-            );
-        false -> Buf
-    end,
-    Buf_2 = case al_truthy(Hasu) of
-        true -> xa_emit_param_entry(Parlocs, 0, Buf_1);
-        false -> xa_emit_param_entry_typed(Parlocs, Ptypes, 0, Flbl, Allowbig, Bmod1, Buf_1)
-    end,
-    Buf_3 = xa_emit_opt_label(Bodylbl, Buf_2),
-    Buf_4 = xa_rev_prepend(Bodycode, Buf_3),
-    Buf_5 = xa_rev_prepend(Coldcode, Buf_4),
-    xa_cmod_upd(Bmod1, ':code', Buf_5, ':cold', Savedcold, ':o2', xa_cmod_xcmo2(Mod)).
-
-%% Emit a tiny 3-instruction stub function returning the preallocated singleton `(` or `)` string from `xa_bss_base`.
-xa_emit_charstr_fn(Flbl, Bssoff, Mod) ->
-    xa_emit(Mod, label(Flbl), lea_rip(0, "xa_bss_base"), mov_rm(0, 0, Bssoff), ret()).
-
-%% Look up a parameter name in the `-O2` register-assignment alist.
-xa_o2_alist_get(K, Al) ->
-    case (Al =:= nil orelse Al =:= []) of
-        true -> nil;
-        false -> case (K =:= al_car(al_car(Al))) of
-            true -> al_car(Al);
-            false -> xa_o2_alist_get(K, al_cdr(Al))
-        end
-    end.
-
-%% Pair priority-ordered parameter names with available registers, returning the assignment alist and leftover registers.
-% -spec xa_o2_build_regmap(list(A), list(B), xa_comp_alist(A, B)) -> {xa_comp_alist(A, B), list(B)}.
-xa_o2_build_regmap(Names, Regs, Rmap) ->
-    case ((Names =:= nil orelse Names =:= []) orelse (Regs =:= nil orelse Regs =:= [])) of
-        true -> al_cons(Rmap, Regs);
-        false -> xa_o2_build_regmap(al_cdr(Names), al_cdr(Regs), al_cons(al_cons(al_car(Names), al_car(Regs)), Rmap))
-    end.
-
-%% Assign parameters using the `-O2` hotness-ordered register map, spilling remaining or boxed parameters to frame slots.
-xa_assign_params_o2(Params, Rmap, Boxed, Slot, Env, Locs, Remregs) ->
-    case (Params =:= nil orelse Params =:= []) of
-        true -> [Env, lists:reverse(Locs), Slot, Remregs];
-        false ->
-            Pname = al_str(al_car(Params)),
-            Isbox = al_null(al_null(xa_avl_get(Pname, Boxed))),
-            Hit = case al_truthy(Isbox) of
-                true -> nil;
-                false -> xa_o2_alist_get(Pname, Rmap)
-            end,
-            case al_null((Hit =:= nil orelse Hit =:= [])) of
-                true ->
-                    Loc = [0, al_cdr(Hit), 0],
-                    xa_assign_params_o2(
-                        al_cdr(Params),
-                        Rmap,
-                        Boxed,
-                        Slot,
-                        al_cons(al_cons(Pname, Loc), Env),
-                        al_cons(Loc, Locs),
-                        Remregs
-                    );
-                false ->
-                    Bflag = case al_truthy(Isbox) of
-                        true -> 1;
-                        false -> 0
-                    end,
-                    Loc_1 = [1, Slot, Bflag],
-                    xa_assign_params_o2(
-                        al_cdr(Params),
-                        Rmap,
-                        Boxed,
-                        (Slot + 1),
-                        al_cons(al_cons(Pname, Loc_1), Env),
-                        al_cons(Loc_1, Locs),
-                        Remregs
-                    )
-            end
-    end.
-
-%% Order function parameters by `-O2` hotness/usage frequency and assign the hottest ones to available registers.
-xa_assign_params_o2_entry(Fname, Params, Body, Regs, Boxed, Startslot, Env0) ->
-    Ordered = xa_o2_order_params(Fname, Params, Body, Boxed),
-    Mp = xa_o2_build_regmap(Ordered, Regs, nil),
-    xa_assign_params_o2(Params, al_car(Mp), Boxed, Startslot, Env0, nil, al_cdr(Mp)).
-
-%% Filter out `f64`-typed parameters so GPR register prioritization runs only on non-`f64` parameters.
-xa_filter_nonf64_params(Params, Ptypes, Acc) ->
-    case (Params =:= nil orelse Params =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            Pt = case (Ptypes =:= nil orelse Ptypes =:= []) of
-                true -> 0;
-                false -> al_car(Ptypes)
-            end,
-            Rpt = case (Ptypes =:= nil orelse Ptypes =:= []) of
-                true -> nil;
-                false -> al_cdr(Ptypes)
-            end,
-            case (Pt =:= "f64") of
-                true -> xa_filter_nonf64_params(al_cdr(Params), Rpt, Acc);
-                false -> xa_filter_nonf64_params(al_cdr(Params), Rpt, al_cons(al_car(Params), Acc))
-            end
-    end.
-
-%% Collect parameter names that do not require heap boxing for linear register assignment.
-xa_filter_unboxed_names(Params, Boxed, Acc) ->
-    case (Params =:= nil orelse Params =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            Pn = al_str(al_car(Params)),
-            case al_null(xa_avl_get(Pn, Boxed)) of
-                true -> xa_filter_unboxed_names(al_cdr(Params), Boxed, al_cons(Pn, Acc));
-                false -> xa_filter_unboxed_names(al_cdr(Params), Boxed, Acc)
-            end
-    end.
-
-%% Assign `f64` parameters to unboxed `xmm8+` registers (`kind 3`) and remaining parameters to GPRs or frame slots.
-xa_assign_params_xmm_loop(Params, Ptypes, Rmap, Boxed, Slot, Env, Locs, Xmmreg, Remregs) ->
-    case (Params =:= nil orelse Params =:= []) of
-        true -> [Env, lists:reverse(Locs), Slot, Remregs];
-        false ->
-            Pname = al_str(al_car(Params)),
-            Pt = case (Ptypes =:= nil orelse Ptypes =:= []) of
-                true -> 0;
-                false -> al_car(Ptypes)
-            end,
-            Rpt = case (Ptypes =:= nil orelse Ptypes =:= []) of
-                true -> nil;
-                false -> al_cdr(Ptypes)
-            end,
-            case (Pt =:= "f64") of
-                true ->
-                    Loc = [3, Xmmreg, 0],
-                    xa_assign_params_xmm_loop(
-                        al_cdr(Params),
-                        Rpt,
-                        Rmap,
-                        Boxed,
-                        Slot,
-                        al_cons(al_cons(Pname, Loc), Env),
-                        al_cons(Loc, Locs),
-                        (Xmmreg + 1),
-                        Remregs
-                    );
-                false ->
-                    Isbox = al_null(al_null(xa_avl_get(Pname, Boxed))),
-                    Hit = case al_truthy(Isbox) of
-                        true -> nil;
-                        false -> xa_o2_alist_get(Pname, Rmap)
-                    end,
-                    case al_null((Hit =:= nil orelse Hit =:= [])) of
-                        true ->
-                            Loc_1 = [0, al_cdr(Hit), 0],
-                            xa_assign_params_xmm_loop(
-                                al_cdr(Params),
-                                Rpt,
-                                Rmap,
-                                Boxed,
-                                Slot,
-                                al_cons(al_cons(Pname, Loc_1), Env),
-                                al_cons(Loc_1, Locs),
-                                Xmmreg,
-                                Remregs
-                            );
-                        false ->
-                            Bflag = case al_truthy(Isbox) of
-                                true -> 1;
-                                false -> 0
-                            end,
-                            Loc_2 = [1, Slot, Bflag],
-                            xa_assign_params_xmm_loop(
-                                al_cdr(Params),
-                                Rpt,
-                                Rmap,
-                                Boxed,
-                                (Slot + 1),
-                                al_cons(al_cons(Pname, Loc_2), Env),
-                                al_cons(Loc_2, Locs),
-                                Xmmreg,
-                                Remregs
-                            )
-                    end
-            end
-    end.
-
-%% Entry point assigning mixed XMM (`f64`) and GPR/slot parameter locations for XMM-TCO functions.
-xa_assign_params_xmm(Fname, Params, Body, Ptypes, Regs, Boxed, Startslot, Env0, Mod) ->
-    Nonf64 = xa_filter_nonf64_params(Params, Ptypes, nil),
-    Mp = case (al_truthy(xa_cmod_o2_p(Mod)) andalso (xa_list_len(Nonf64) > 3)) of
-        true -> xa_o2_build_regmap(xa_o2_order_params(Fname, Nonf64, Body, Boxed), Regs, nil);
-        false -> xa_o2_build_regmap(xa_filter_unboxed_names(Nonf64, Boxed, nil), Regs, nil)
-    end,
-    xa_assign_params_xmm_loop(Params, Ptypes, al_car(Mp), Boxed, Startslot, Env0, nil, 8, al_cdr(Mp)).
-
-%% Determine whether a 4-6 arg self-TCO function is call-free and can safely use caller-saved `r11`/`r9`/`r8` as parameter homes.
-xa_o2_cf_loop_regs(Fname, Params, Body, Mset, Mod) ->
-    Pnames = xa_param_names_list(Params, nil),
-    Origbody = xa_orig_fn_body(Fname, Body, Mod),
-    Allowbig = xa_body_is_raw_i64_ctor_p(Fname, Origbody, Mod),
-    Pfix = xa_seed_param_fix(Fname, Pnames, Mset, Allowbig, Mod),
-    Env = xa_mk_dummy_env(Pnames, nil),
-    Ctx0 = make_xa_fnctx(Fname, "", Env, nil, 0, 0, nil, nil, Pnames, Mset, nil, nil, 0, Pfix),
-    xa_o2_cf_loop_ext_regs(Fname, Body, Ctx0, Mod).
-
-%% Run `-O2` self-TCO LICM on a function body: collect hoistable candidates, emit preheader code, and rewrite the body.
-xa_maybe_licm_fn(Body, Bodylbl, Pnames, Mset, Boxed, Ctx0, Bmod0) ->
-    case (al_null(xa_cmod_o2_p(Bmod0)) orelse (al_len(Bodylbl) =:= 0)) of
-        true -> [Body, Ctx0, nil, nil, Bmod0];
-        false -> case (al_truthy(xa_str_is_licm_p(xa_fnctx_xfcfn(Ctx0))) orelse
-            al_truthy(xa_str_list_mentions_licm_p(Pnames)) orelse
-            al_truthy(xa_expr_mentions_licm_p(Body))) of
-            true -> [Body, Ctx0, nil, nil, Bmod0];
-            false -> Invset = xa_licm_inv_params(xa_fnctx_xfcfn(Ctx0), Pnames, Mset, Boxed, Body),
-            case (Invset =:= nil orelse Invset =:= []) of
-                true -> [Body, Ctx0, nil, nil, Bmod0];
-                false ->
-                    Cands = xa_licm_collect_cands(Body, Invset, Ctx0, Bmod0),
-                    case (Cands =:= nil orelse Cands =:= []) of
-                        true -> [Body, Ctx0, nil, nil, Bmod0];
-                        false ->
-                            Al = xa_licm_assign_locs(Cands, 0, Ctx0, nil),
-                            Acands = al_car(Al),
-                            Ctxa = al_cdr(Al),
-                            Pr = xa_licm_emit_preheader(Acands, xa_fnctx_xfcslot(Ctxa), Ctxa, Bmod0),
-                            Bm = al_cdr(Pr),
-                            Licmcode = lists:reverse(xa_cmod_xcmcode(Bm)),
-                            Licmcold = lists:reverse(xa_cmod_xcmcold(Bm)),
-                            Bmod1 = xa_cmod_upd(Bm, ':code', nil, ':cold', nil),
-                            Ctx1 = xa_licm_bind_ctx(Acands, 0, al_car(Pr), Bmod1),
-                            Compbody = xa_licm_subst_seq(Body, xa_licm_extract_exprs(Acands, nil)),
-                            [Compbody, Ctx1, Licmcode, Licmcold, Bmod1]
-                    end
-            end
-        end
-    end.
-
-%% Choose parameter register strategy (XMM-TCO, call-free extended regs, `-O2` hotness ordering, or default) and invoke body compilation.
-xa_compile_fn_setup(Flbl, Fname, Params, Body, Fspecs, Islam, Boxed, Cset, Mset, Startslot, Mod) ->
-    Env0 = xa_add_fvar_env(Fspecs, 0, nil),
-    Isxmm = xa_xmm_tco_eligible_p(Fname, Params, Body, Mset, Boxed, Mod),
-    Arity = xa_list_len(Params),
-    Cfregs = case (al_truthy(xa_cmod_o2_p(Mod)) andalso
-        (Islam =:= nil orelse Islam =:= []) andalso
-        (Cset =:= nil orelse Cset =:= []) andalso
-        (Mset =:= nil orelse Mset =:= []) andalso
-        (Boxed =:= nil orelse Boxed =:= []) andalso
-        al_null(xa_cmod_xcmprof(Mod)) andalso
-        al_null(xa_cmod_sandbox_p(Mod)) andalso
-        (xa_cmod_trace_fn(Mod) =:= nil) andalso
-        (al_len(Fname) > 0) andalso
-        (Isxmm =:= nil orelse Isxmm =:= []) andalso
-        (Arity >= 4) andalso
-        (Arity =< 6) andalso
-        al_truthy(xa_fn_has_self_tco(Fname, Arity, Body))) of
-        true -> xa_o2_cf_loop_regs(Fname, Params, Body, Mset, Mod);
-        false -> nil
-    end,
-    Regs = case (Cfregs =:= nil orelse Cfregs =:= []) of
-        true -> [3, 14, 15];
-        false -> Cfregs
-    end,
-    Pas = case al_truthy(Isxmm) of
-        true -> xa_assign_params_xmm(
-            Fname,
-            Params,
-            Body,
-            xa_typ_fn_params(Fname, Mod),
-            Regs,
-            Boxed,
-            Startslot,
-            Env0,
-            Mod
-        );
-        false -> case (al_truthy(xa_cmod_o2_p(Mod)) andalso (Arity > 3)) of
-            true -> xa_assign_params_o2_entry(Fname, Params, Body, Regs, Boxed, Startslot, Env0);
-            false -> xa_assign_params(Params, Regs, Boxed, Startslot, Env0, nil)
-        end
-    end,
-    Env1 = al_car(Pas),
-    Parlocs = al_nth(1, Pas),
-    Nextslot = al_nth(2, Pas),
-    Freeregs = al_nth(3, Pas),
-    Canself = ((Islam =:= nil orelse Islam =:= []) andalso (Cset =:= nil orelse Cset =:= [])),
-    case al_truthy(Canself) of
-        true ->
-            xa_compile_fn_body(
-                Flbl,
-                Fname,
-                xa_fn_body_label(Flbl, Mod),
-                Params,
-                Body,
-                Islam,
-                Boxed,
-                Cset,
-                Mset,
-                Env1,
-                Parlocs,
-                Nextslot,
-                Freeregs,
-                Mod
-            );
-        false ->
-            xa_compile_fn_body(
-                Flbl,
-                Fname,
-                "",
-                Params,
-                Body,
-                Islam,
-                Boxed,
-                Cset,
-                Mset,
-                Env1,
-                Parlocs,
-                Nextslot,
-                Freeregs,
-                Mod
-            )
-    end.
-
-%% Emit a streamlined `-O2` function prologue for proven non-allocating functions without zero-initializing GC spill slots.
-xa_rt_pro_noalloc(Nslots, Acc) ->
-    Buf = xa_asm(Acc, push(5)),
-    Buf_1 = xa_asm(Buf, mov_rr(5, 4)),
-    Buf_2 = xa_asm(Buf_1, push_i(0)),
-    Buf_3 = xa_asm(Buf_2, push(3)),
-    Buf_4 = xa_asm(Buf_3, push(14)),
-    Buf_5 = xa_asm(Buf_4, push(15)),
-    Extra = (Nslots - 3),
-    case (Extra > 0) of
-        true -> xa_asm(Buf_5, sub_ri(4, (Extra * 8)));
-        false -> Buf_5
-    end.
-
-%% Check that a form or builtin name is not shadowed by function parameters, module functions, or globals for shrink-wrapping.
-xa_sw_unshad_p(Hn, Pnames, Mod) ->
-    Low = string:lowercase(Hn),
-    (al_null(xa_pnames_find_idx(Hn, Pnames, 0)) andalso
-        al_null(xa_pnames_find_idx(Low, Pnames, 0)) andalso
-        al_null(xa_sb_get(Hn, xa_cmod_xcmfuns(Mod))) andalso
-        al_null(xa_sb_get(Low, xa_cmod_xcmfuns(Mod))) andalso
-        al_null(xa_sb_get(Low, xa_cmod_xcmglobs(Mod)))).
-
-%% Classify a quoted datum (`nil`, fixnum, or symbol) as a shrink-wrap fast-return atom descriptor.
-xa_sw_qval_atom(Qv) ->
-    case (Qv =:= nil orelse Qv =:= []) of
-        true -> [imm, 7];
-        false -> case (is_number(Qv) andalso al_truthy(xa_fixnum_fits(Qv))) of
-            true -> [imm, (Qv * 8)];
-            false -> case is_atom(Qv) of
-                true -> Low = string:lowercase(al_str(Qv)),
-                case (Low =:= "t") of
-                    true -> ['rt-t'];
-                    false -> [sym, Low]
-                end;
-                false -> nil
-            end
-        end
-    end.
-
-%% Classify a trivial expression (parameter register, `nil`, `t`, fixnum, or quoted atom) returnable without building a frame.
-xa_sw_leaf_val(Expr, Pnames, Mod) ->
-    case (Expr =:= nil orelse Expr =:= []) of
-        true -> [imm, 7];
-        false -> case (is_number(Expr) andalso al_truthy(xa_fixnum_fits(Expr))) of
-            true -> [imm, (Expr * 8)];
-            false -> case is_atom(Expr) of
-                true -> Nm = al_str(Expr),
-                Pidx = xa_pnames_find_idx(Nm, Pnames, 0),
-                case al_null((Pidx =:= nil orelse Pidx =:= [])) of
-                    true -> [reg, xa_arg_reg(Pidx)];
-                    false -> case ((Nm =:= "nil") andalso al_null(xa_sb_get("nil", xa_cmod_xcmglobs(Mod)))) of
-                        true -> [imm, 7];
-                        false -> case ((Nm =:= "t") andalso al_null(xa_sb_get("t", xa_cmod_xcmglobs(Mod)))) of
-                            true -> ['rt-t'];
-                            false -> nil
-                        end
-                    end
-                end;
-                false -> case ((is_list(Expr) andalso Expr =/= []) andalso
-                    is_atom(al_car(Expr)) andalso
-                    (al_str(al_car(Expr)) =:= "quote") andalso
-                    al_pairp(al_cdr(Expr)) andalso
-                    al_null(al_cdr(al_cdr(Expr)))) of
-                    true -> xa_sw_qval_atom(al_nth(1, Expr));
-                    false -> nil
-                end
-            end
-        end
-    end.
-
-%% Match a shrink-wrap fixnum comparison operand (literal or unboxed fixnum-typed parameter register).
-xa_sw_fx_operand(E, Pnames, Ctx, Allowbig) ->
-    case (is_number(E) andalso al_truthy(xa_fixnum_fits(E))) of
-        true -> [imm, (E * 8)];
-        false -> case is_atom(E) of
-            true -> Nm = al_str(E),
-            Pidx = xa_pnames_find_idx(Nm, Pnames, 0),
-            case (al_null((Pidx =:= nil orelse Pidx =:= [])) andalso
-                (Allowbig =:= nil orelse Allowbig =:= []) andalso
-                (xa_lex_lookup(Nm, xa_fnctx_xfcfix(Ctx)) =:= 1)) of
-                true -> [reg, xa_arg_reg(Pidx)];
-                false -> nil
-            end;
-            false -> case ((is_list(E) andalso E =/= []) andalso
-                is_atom(al_car(E)) andalso
-                (al_str(al_car(E)) =:= "quote") andalso
-                al_pairp(al_cdr(E)) andalso
-                al_null(al_cdr(al_cdr(E))) andalso
-                is_number(al_nth(1, E)) andalso
-                al_truthy(xa_fixnum_fits(al_nth(1, E)))) of
-                true -> [imm, (al_nth(1, E) * 8)];
-                false -> nil
-            end
-        end
-    end.
-
-%% Match both operands of an `(eq a b)` shrink-wrap guard as register/immediate/symbol atoms.
-xa_sw_match_eq_args(E1, E2, Pnames, Mod) ->
-    V1 = xa_sw_leaf_val(E1, Pnames, Mod),
-    case (V1 =:= nil orelse V1 =:= []) of
-        true -> nil;
-        false ->
-            V2 = xa_sw_leaf_val(E2, Pnames, Mod),
-            case (V2 =:= nil orelse V2 =:= []) of
-                true -> nil;
-                false -> al_cons(V1, V2)
-            end
-    end.
-
-%% Match both operands of a fixnum comparison shrink-wrap guard as fixnum literals or fixnum-typed parameters.
-xa_sw_match_fx_args(E1, E2, Pnames, Ctx, Allowbig) ->
-    V1 = xa_sw_fx_operand(E1, Pnames, Ctx, Allowbig),
-    case (V1 =:= nil orelse V1 =:= []) of
-        true -> nil;
-        false ->
-            V2 = xa_sw_fx_operand(E2, Pnames, Ctx, Allowbig),
-            case (V2 =:= nil orelse V2 =:= []) of
-                true -> nil;
-                false -> al_cons(V1, V2)
-            end
-    end.
-
-%% Map a low-tag predicate name (`pairp`/`stringp`/`symbolp`/`functionp`) to its 3-bit runtime tag for shrink-wrapping.
-xa_sw_tag_of_pred(Hn) ->
-    case (Hn =:= "pairp") of
-        true -> 1;
-        false -> case (Hn =:= "stringp") of
-            true -> 2;
-            false -> case (Hn =:= "symbolp") of
-                true -> 3;
-                false -> case (Hn =:= "functionp") of
-                    true -> 4;
-                    false -> nil
-                end
-            end
-        end
-    end.
-
-%% Map a fixnum comparison builtin name to its x86-64 condition code string for shrink-wrapping.
-xa_sw_fxcmp_cc(Hn) ->
-    case (Hn =:= "fx<") of
-        true -> "l";
-        false -> case (Hn =:= "fx<=") of
-            true -> "le";
-            false -> case (Hn =:= "fx>") of
-                true -> "g";
-                false -> case (Hn =:= "fx>=") of
-                    true -> "ge";
-                    false -> case (Hn =:= "fx=") of
-                        true -> "e";
-                        false -> nil
-                    end
-                end
-            end
-        end
-    end.
-
-%% Push sub-conditions of `and`/`or` with incremented nesting depth onto the shrink-wrap guard validator worklist.
-xa_sw_push_args_depth(Args, Depth, Wl) ->
-    case (Args =:= nil orelse Args =:= []) of
-        true -> Wl;
-        false -> xa_sw_push_args_depth(al_cdr(Args), Depth, al_cons(al_cons(al_car(Args), Depth), Wl))
-    end.
-
-%% Validate that an entry branch condition (up to depth 4) can execute framelessly using only argument registers and `r10`.
-xa_sw_test_loop(Wl, Pnames, Ctx, Allowbig, Mod) ->
-    case (Wl =:= nil orelse Wl =:= []) of
-        true -> true;
-        false ->
-            It = al_car(Wl),
-            Rem = al_cdr(Wl),
-            Expr = al_car(It),
-            Depth = al_cdr(It),
-            case (Depth > 4) of
-                true -> nil;
-                false -> case ((Expr =:= nil orelse Expr =:= []) orelse
-                    (is_number(Expr) andalso al_truthy(xa_fixnum_fits(Expr)))) of
-                    true -> xa_sw_test_loop(Rem, Pnames, Ctx, Allowbig, Mod);
-                    false -> case is_atom(Expr) of
-                        true -> Nm = al_str(Expr),
-                        case (al_null(al_null(xa_pnames_find_idx(Nm, Pnames, 0))) orelse
-                            (((Nm =:= "t") orelse (Nm =:= "nil")) andalso
-                                al_null(xa_sb_get(string:lowercase(Nm), xa_cmod_xcmglobs(Mod))))) of
-                            true -> xa_sw_test_loop(Rem, Pnames, Ctx, Allowbig, Mod);
-                            false -> nil
-                        end;
-                        false -> case (al_null((is_list(Expr) andalso Expr =/= [])) orelse al_null(is_atom(al_car(Expr)))) of
-                            true -> nil;
-                            false -> Hn = al_str(al_car(Expr)),
-                            Args = al_cdr(Expr),
-                            Argc = xa_list_len(Args),
-                            case al_null(xa_sw_unshad_p(Hn, Pnames, Mod)) of
-                                true -> nil;
-                                false -> case ((Hn =:= "and") orelse (Hn =:= "or")) of
-                                    true -> xa_sw_test_loop(xa_sw_push_args_depth(Args, (Depth + 1), Rem), Pnames, Ctx, Allowbig, Mod);
-                                    false -> case ((Argc =:= 1) andalso ((Hn =:= "null") orelse (Hn =:= "not"))) of
-                                        true -> xa_sw_test_loop(al_cons(al_cons(al_car(Args), (Depth + 1)), Rem), Pnames, Ctx, Allowbig, Mod);
-                                        false -> case ((Argc =:= 1) andalso (not al_null(xa_sw_tag_of_pred(Hn)))) of
-                                            true -> case (is_atom(al_car(Args)) andalso
-                                                (not al_null(xa_pnames_find_idx(al_str(al_car(Args)), Pnames, 0)))) of
-                                                true -> xa_sw_test_loop(Rem, Pnames, Ctx, Allowbig, Mod);
-                                                false -> nil
-                                            end;
-                                            false -> case ((Argc =:= 1) andalso (Hn =:= "numberp")) of
-                                                true -> case (is_atom(al_car(Args)) andalso
-                                                    (not al_null(xa_pnames_find_idx(al_str(al_car(Args)), Pnames, 0)))) of
-                                                    true -> xa_sw_test_loop(Rem, Pnames, Ctx, Allowbig, Mod);
-                                                    false -> nil
-                                                end;
-                                                false -> case ((Argc =:= 2) andalso (Hn =:= "eq")) of
-                                                    true -> case al_null(al_null(xa_sw_match_eq_args(al_car(Args), al_nth(1, Args), Pnames, Mod))) of
-                                                        true -> xa_sw_test_loop(Rem, Pnames, Ctx, Allowbig, Mod);
-                                                        false -> nil
-                                                    end;
-                                                    false -> case ((Argc =:= 2) andalso
-                                                        (not al_null(xa_sw_fxcmp_cc(Hn))) andalso
-                                                        al_null(al_null(xa_sw_match_fx_args(al_car(Args), al_nth(1, Args), Pnames, Ctx, Allowbig)))) of
-                                                        true -> xa_sw_test_loop(Rem, Pnames, Ctx, Allowbig, Mod);
-                                                        false -> nil
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-    end.
-
-%% Recognize an unshadowed 3-argument `(if test then else)` form for shrink-wrap analysis.
-xa_sw_is_if3_p(Expr, Pnames, Mod) ->
-    case (is_list(Expr) andalso Expr =/= []) of
-        true ->
-            case is_atom(al_car(Expr)) of
-                true ->
-                    case (al_str(al_car(Expr)) =:= "if") of
-                        true ->
-                            case (xa_list_len(al_cdr(Expr)) =:= 3) of
-                                true ->
-                                    xa_sw_unshad_p("if", Pnames, Mod);
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end.
-
-%% Recognize a frameless leaf return or 1-level nested `(if ...)` with at least one frameless leaf arm for shrink-wrapping.
-xa_sw_branch1(E, Pnames, Ctx, Allowbig, Mod) ->
-    Lv = xa_sw_leaf_val(E, Pnames, Mod),
-    case al_null((Lv =:= nil orelse Lv =:= [])) of
-        true -> [leaf, Lv];
-        false -> case al_truthy(xa_sw_is_if3_p(E, Pnames, Mod)) of
-            true -> Tst = al_nth(1, E),
-            case al_null(xa_sw_test_loop([al_cons(Tst, 0)], Pnames, Ctx, Allowbig, Mod)) of
-                true -> nil;
-                false ->
-                    L1 = xa_sw_leaf_val(al_nth(2, E), Pnames, Mod),
-                    L2 = xa_sw_leaf_val(al_nth(3, E), Pnames, Mod),
-                    case ((L1 =:= nil orelse L1 =:= []) andalso (L2 =:= nil orelse L2 =:= [])) of
-                        true -> nil;
-                        false ->
-                            P1 = case (L1 =:= nil orelse L1 =:= []) of
-                                true -> nil;
-                                false -> [leaf, L1]
-                            end,
-                            P2 = case (L2 =:= nil orelse L2 =:= []) of
-                                true -> nil;
-                                false -> [leaf, L2]
-                            end,
-                            ['if', Tst, P1, P2]
-                    end
-            end;
-            false -> nil
-        end
-    end.
-
-%% Analyze a function body for `-O2` shrink-wrapping: detect an entry `(if ...)` whose fast path returns without a stack frame.
-xa_sw_analyze(Body, Pnames, Ctx, Allowbig, Mod) ->
-    case (al_null((is_list(Body) andalso Body =/= [])) orelse (not al_null(al_cdr(Body)))) of
-        true -> nil;
-        false ->
-            E0 = al_car(Body),
-            case al_null(xa_sw_is_if3_p(E0, Pnames, Mod)) of
-                true -> nil;
-                false ->
-                    Tst = al_nth(1, E0),
-                    case al_null(xa_sw_test_loop([al_cons(Tst, 0)], Pnames, Ctx, Allowbig, Mod)) of
-                        true -> nil;
-                        false ->
-                            Tp = xa_sw_branch1(al_nth(2, E0), Pnames, Ctx, Allowbig, Mod),
-                            Ep = xa_sw_branch1(al_nth(3, E0), Pnames, Ctx, Allowbig, Mod),
-                            case ((Tp =:= nil orelse Tp =:= []) andalso (Ep =:= nil orelse Ep =:= [])) of
-                                true -> nil;
-                                false -> ['if', Tst, Tp, Ep]
-                            end
-                    end
-            end
-    end.
-
-%% Emit frameless shrink-wrap code loading an atom descriptor (`reg`/`imm`/`rt-t`/`sym`) into a register.
-xa_sw_emit_val_into(Val, Reg, Mod) ->
-    K = al_car(Val),
-    case (K =:= reg) of
-        true -> case (al_nth(1, Val) =:= Reg) of
-            true -> Mod;
-            false -> xa_emit(Mod, mov_rr(Reg, al_nth(1, Val)))
-        end;
-        false -> case (K =:= imm) of
-            true -> xa_emit(Mod, mov_ri(Reg, al_nth(1, Val)));
-            false -> case (K =:= 'rt-t') of
-                true -> xa_emit(Mod, mov_rrip(Reg, "rt_val_t"));
-                false -> Pair = xa_cmod_intern_sym(al_nth(1, Val), Mod),
-                Slbl = xa_obj_sym("xsym_", al_car(Pair), al_cdr(Pair)),
-                xa_emit(al_cdr(Pair), mov_rrip(Reg, Slbl))
-            end
-        end
-    end.
-
-%% Swap `<`/`>` and `<=`/`>=` condition codes when commuting operands of a shrink-wrap comparison.
-xa_sw_flip_cmp_cc(Cc) ->
-    case (Cc =:= "l") of
-        true -> "g";
-        false -> case (Cc =:= "g") of
-            true -> "l";
-            false -> case (Cc =:= "le") of
-                true -> "ge";
-                false -> case (Cc =:= "ge") of
-                    true -> "le";
-                    false -> Cc
-                end
-            end
-        end
-    end.
-
-%% Emit a shrink-wrap comparison between an argument register and a register/immediate/symbol value followed by `jcc`.
-xa_sw_emit_cmp_reg_val(Reg, Val, Cc, Lbl, Mod) ->
-    K = al_car(Val),
-    case (K =:= reg) of
-        true -> M1 = xa_emit(Mod, cmp_rr(Reg, al_nth(1, Val))),
-        xa_emit(M1, jcc(Cc, Lbl));
-        false -> case ((K =:= imm) andalso al_truthy(xa_i32_fits(al_nth(1, Val)))) of
-            true -> M1_1 = xa_emit(Mod, cmp_ri(Reg, al_nth(1, Val))),
-            xa_emit(M1_1, jcc(Cc, Lbl));
-            false -> xa_emit(Mod, xa_sw_emit_val_into(Val, 10), cmp_rr(Reg, 10), jcc(Cc, Lbl))
-        end
-    end.
-
-%% Emit a frameless `(eq a b)` shrink-wrap conditional branch.
-xa_sw_emit_eq(V1, V2, Wanttrue, Lbl, Mod) ->
-    Cc = case al_truthy(Wanttrue) of
-        true -> "e";
-        false -> "ne"
-    end,
-    case (al_car(V1) =:= reg) of
-        true -> xa_sw_emit_cmp_reg_val(al_nth(1, V1), V2, Cc, Lbl, Mod);
-        false -> case (al_car(V2) =:= reg) of
-            true -> xa_sw_emit_cmp_reg_val(al_nth(1, V2), V1, Cc, Lbl, Mod);
-            false -> xa_emit(Mod, xa_sw_emit_val_into(V1, 0), xa_sw_emit_val_into(V2, 10), cmp_rr(0, 10), jcc(Cc, Lbl))
-        end
-    end.
-
-%% Emit a frameless fixnum comparison shrink-wrap conditional branch.
-xa_sw_emit_fxcmp(V1, V2, Cc, Wanttrue, Lbl, Mod) ->
-    Jcc = case al_truthy(Wanttrue) of
-        true -> Cc;
-        false -> xa_inv_cc(Cc)
-    end,
-    case (al_car(V1) =:= reg) of
-        true -> xa_sw_emit_cmp_reg_val(al_nth(1, V1), V2, Jcc, Lbl, Mod);
-        false -> case (al_car(V2) =:= reg) of
-            true -> xa_sw_emit_cmp_reg_val(al_nth(1, V2), V1, xa_sw_flip_cmp_cc(Jcc), Lbl, Mod);
-            false -> xa_emit(Mod, xa_sw_emit_val_into(V1, 0), xa_sw_emit_val_into(V2, 10), cmp_rr(0, 10), Jcc(Jcc, Lbl))
-        end
-    end.
-
-%% Emit a frameless `numberp` (fixnum tag 0 or bignum tag 6) shrink-wrap conditional branch.
-xa_sw_emit_nump(Reg, Wanttrue, Lbl, Mod) ->
-    case al_truthy(Wanttrue) of
-        true -> xa_emit(Mod, test_ri(Reg, 7), jcc("e", Lbl), lea_rm(10, Reg, -6), test_ri(10, 7), jcc("e", Lbl));
-        false ->
-            Lp = xa_cmod_label(".Lsn", Mod),
-            Lok = al_car(Lp),
-            xa_emit(
-                xa_emit(al_cdr(Lp), test_ri(Reg, 7)),
-                jcc("e", Lok),
-                lea_rm(10, Reg, -6),
-                test_ri(10, 7),
-                jcc("ne", Lbl),
-                label(Lok)
-            )
-    end.
-
-%% Push a sequence of short-circuit branch items onto the shrink-wrap branch emission stack.
-xa_sw_push_chain_brs(Revargs, Lastwt, Lastlbl, Midwt, Midlbl, Rem) ->
-    case (Revargs =:= nil orelse Revargs =:= []) of
-        true -> Rem;
-        false ->
-            It = [
-                br,
-                al_car(Revargs),
-                case (Rem =:= nil orelse Rem =:= []) of
-                    true -> Lastwt;
-                    false -> Midwt
-                end,
-                case (Rem =:= nil orelse Rem =:= []) of
-                    true -> Lastlbl;
-                    false -> Midlbl
-                end
-            ],
-            xa_sw_push_chain_brs(al_cdr(Revargs), Lastwt, Lastlbl, Midwt, Midlbl, al_cons(It, Rem))
-    end.
-
-%% Expand `and`/`or` into short-circuit branch items and optional skip labels for shrink-wrap emission.
-xa_sw_push_andor(Isand, Args, Wanttrue, Lbl, Rem, Mod) ->
-    case (Args =:= nil orelse Args =:= []) of
-        true -> Hits = case al_truthy(Isand) of
-            true -> Wanttrue;
-            false -> (Wanttrue =:= nil orelse Wanttrue =:= [])
-        end,
-        al_cons(case al_truthy(Hits) of
-    true -> xa_emit(Mod, jmp(Lbl));
-    false -> Mod
-end, Rem);
-        false -> case al_null(al_cdr(Args)) of
-            true -> [Mod | al_cons([br, al_car(Args), Wanttrue, Lbl], Rem)];
-            false -> case al_truthy(case al_truthy(Isand) of
-                true -> (Wanttrue =:= nil orelse Wanttrue =:= []);
-                false -> Wanttrue
-            end) of
-                true -> al_cons(Mod, xa_sw_push_chain_brs(lists:reverse(Args), Wanttrue, Lbl, Wanttrue, Lbl, Rem));
-                false -> Lp = xa_cmod_label(".Lsws", Mod),
-                Lskip = al_car(Lp),
-                Nrem = al_cons([lbl, Lskip], Rem),
-                Midwt = case al_truthy(Isand) of
-                    true -> nil;
-                    false -> true
-                end,
-                S1 = al_cons([br, al_car(lists:reverse(Args)), Wanttrue, Lbl], Nrem),
-                al_cons(al_cdr(Lp), xa_sw_push_chain_brs(al_cdr(lists:reverse(Args)), Midwt, Lskip, Midwt, Lskip, S1))
-            end
-        end
-    end.
-
-%% Emit frameless shrink-wrap branch instructions for `and`/`or`/`not`/tag-pred/`numberp`/`eq`/`fx*` comparisons.
-xa_sw_emit_br_head(Expr, Wanttrue, Lbl, Rem, Pnames, Ctx, Allowbig, Mod) ->
-    Hn = al_str(al_car(Expr)),
-    Args = al_cdr(Expr),
-    case (Hn =:= "and") of
-        true -> Ar = xa_sw_push_andor(true, Args, Wanttrue, Lbl, Rem, Mod),
-        xa_sw_br_loop(al_cdr(Ar), Pnames, Ctx, Allowbig, al_car(Ar));
-        false -> case (Hn =:= "or") of
-            true -> Ar_1 = xa_sw_push_andor(nil, Args, Wanttrue, Lbl, Rem, Mod),
-            xa_sw_br_loop(al_cdr(Ar_1), Pnames, Ctx, Allowbig, al_car(Ar_1));
-            false -> case ((Hn =:= "null") orelse (Hn =:= "not")) of
-                true -> xa_sw_br_loop(
-                    al_cons([br, al_car(Args), (Wanttrue =:= nil orelse Wanttrue =:= []), Lbl], Rem),
-                    Pnames,
-                    Ctx,
-                    Allowbig,
-                    Mod
-                );
-                false -> Tag = xa_sw_tag_of_pred(Hn),
-                case al_null((Tag =:= nil orelse Tag =:= [])) of
-                    true -> Reg = xa_arg_reg(xa_pnames_find_idx(al_str(al_car(Args)), Pnames, 0)),
-                    xa_emit(
-                        Mod,
-                        lea_rm(10, Reg, (0 - Tag)),
-                        test_ri(10, 7),
-                        jcc(
-                            case al_truthy(Wanttrue) of
-                                true -> "e";
-                                false -> "ne"
-                            end,
-                            Lbl
-                        ),
-                        xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig)
-                    );
-                    false -> case (Hn =:= "numberp") of
-                        true -> Reg_1 = xa_arg_reg(xa_pnames_find_idx(al_str(al_car(Args)), Pnames, 0)),
-                        xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig, xa_sw_emit_nump(Reg_1, Wanttrue, Lbl, Mod));
-                        false -> case (Hn =:= "eq") of
-                            true -> Ep = xa_sw_match_eq_args(al_car(Args), al_nth(1, Args), Pnames, Mod),
-                            xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig, xa_sw_emit_eq(al_car(Ep), al_cdr(Ep), Wanttrue, Lbl, Mod));
-                            false -> Cc = xa_sw_fxcmp_cc(Hn),
-                            Fp = xa_sw_match_fx_args(al_car(Args), al_nth(1, Args), Pnames, Ctx, Allowbig),
-                            xa_sw_br_loop(
-                                Rem,
-                                Pnames,
-                                Ctx,
-                                Allowbig,
-                                xa_sw_emit_fxcmp(al_car(Fp), al_cdr(Fp), Cc, Wanttrue, Lbl, Mod)
-                            )
-                        end
-                    end
-                end
-            end
-        end
-    end.
-
-%% Worklist emitter lowering validated shrink-wrap test expressions into conditional branches without clobbering arg regs.
-xa_sw_br_loop(Stk, Pnames, Ctx, Allowbig, Mod) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> Mod;
-        false ->
-            It = al_car(Stk),
-            Rem = al_cdr(Stk),
-            case (al_car(It) =:= lbl) of
-                true -> xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig, xa_emit(Mod, label(al_nth(1, It))));
-                false ->
-                    Expr = al_nth(1, It),
-                    Wanttrue = al_nth(2, It),
-                    Lbl = al_nth(3, It),
-                    case (Expr =:= nil orelse Expr =:= []) of
-                        true -> M1 = case (Wanttrue =:= nil orelse Wanttrue =:= []) of
-                            true -> xa_emit(Mod, jmp(Lbl));
-                            false -> Mod
-                        end,
-                        xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig, M1);
-                        false -> case is_number(Expr) of
-                            true -> M1_1 = case al_truthy(Wanttrue) of
-                                true -> xa_emit(Mod, jmp(Lbl));
-                                false -> Mod
-                            end,
-                            xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig, M1_1);
-                            false -> case is_atom(Expr) of
-                                true -> Nm = al_str(Expr),
-                                Pidx = xa_pnames_find_idx(Nm, Pnames, 0),
-                                case al_null((Pidx =:= nil orelse Pidx =:= [])) of
-                                    true ->
-                                        xa_emit(
-                                            Mod,
-                                            cmp_ri(xa_arg_reg(Pidx), 7),
-                                            jcc(
-                                                case al_truthy(Wanttrue) of
-                                                    true -> "ne";
-                                                    false -> "e"
-                                                end,
-                                                Lbl
-                                            ),
-                                            xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig)
-                                        );
-                                    false ->
-                                        Truthy = (Nm =:= "t"),
-                                        M1_2 = case (Truthy =:= Wanttrue) of
-                                            true -> xa_emit(Mod, jmp(Lbl));
-                                            false -> Mod
-                                        end,
-                                        xa_sw_br_loop(Rem, Pnames, Ctx, Allowbig, M1_2)
-                                end;
-                                false -> xa_sw_emit_br_head(Expr, Wanttrue, Lbl, Rem, Pnames, Ctx, Allowbig, Mod)
-                            end
-                        end
-                    end
-            end
-    end.
-
-%% Lower a shrink-wrap decision tree into frameless fast-return `ret` paths and jumps to the heavy prologue label `lheavy`.
-xa_sw_plan_loop(Stk, Lheavy, Pnames, Ctx, Allowbig, Mod) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> Mod;
-        false ->
-            It = al_car(Stk),
-            Rem = al_cdr(Stk),
-            case (al_car(It) =:= lbl) of
-                true -> xa_sw_plan_loop(Rem, Lheavy, Pnames, Ctx, Allowbig, xa_emit(Mod, label(al_nth(1, It))));
-                false ->
-                    P = al_nth(1, It),
-                    case (P =:= nil orelse P =:= []) of
-                        true -> xa_sw_plan_loop(Rem, Lheavy, Pnames, Ctx, Allowbig, xa_emit(Mod, jmp(Lheavy)));
-                        false -> case (al_car(P) =:= leaf) of
-                            true -> M1 = xa_sw_emit_val_into(al_nth(1, P), 0, Mod),
-                            xa_sw_plan_loop(Rem, Lheavy, Pnames, Ctx, Allowbig, xa_emit(M1, ret()));
-                            false -> Tst = al_nth(1, P),
-                            Tp = al_nth(2, P),
-                            Ep = al_nth(3, P),
-                            case (Tp =:= nil orelse Tp =:= []) of
-                                true -> M1_1 = xa_sw_br_loop([[br, Tst, true, Lheavy]], Pnames, Ctx, Allowbig, Mod),
-                                xa_sw_plan_loop(al_cons([plan, Ep], Rem), Lheavy, Pnames, Ctx, Allowbig, M1_1);
-                                false -> case (Ep =:= nil orelse Ep =:= []) of
-                                    true -> M1_2 = xa_sw_br_loop([[br, Tst, nil, Lheavy]], Pnames, Ctx, Allowbig, Mod),
-                                    xa_sw_plan_loop(al_cons([plan, Tp], Rem), Lheavy, Pnames, Ctx, Allowbig, M1_2);
-                                    false -> Lp = xa_cmod_label(".Lswe", Mod),
-                                    Lels = al_car(Lp),
-                                    M1_3 = xa_sw_br_loop([[br, Tst, nil, Lels]], Pnames, Ctx, Allowbig, al_cdr(Lp)),
-                                    S1 = [[plan, Tp] | [[lbl, Lels] | al_cons([plan, Ep], Rem)]],
-                                    xa_sw_plan_loop(S1, Lheavy, Pnames, Ctx, Allowbig, M1_3)
-                                end
-                            end
-                        end
-                    end
-            end
-    end.
-
-%% Attempt `-O2` shrink-wrapping on a function body, returning `(lheavy . swmod)` when a frameless fast path is emitted.
-xa_maybe_emit_shrinkwrap(Compbody, Pnames, Ctx0, Allowbig, Mod) ->
-    Plan = xa_sw_analyze(Compbody, Pnames, Ctx0, Allowbig, Mod),
-    case (Plan =:= nil orelse Plan =:= []) of
-        true -> nil;
-        false ->
-            Swmod0 = xa_cmod_upd(Mod, ':code', nil, ':cold', nil),
-            Lp = xa_cmod_label(".LswH", Swmod0),
-            Lheavy = al_car(Lp),
-            Swmod1 = xa_sw_plan_loop([[plan, Plan]], Lheavy, Pnames, Ctx0, Allowbig, al_cdr(Lp)),
-            al_cons(Lheavy, Swmod1)
-    end.
-
-%% Compile a full non-leaf function: LICM preheader, body + cold paths, `$u` entry, shrink-wrap prefix, prologue, and entry guards.
-xa_compile_fn_body(Flbl, Fname, Bodylbl, Params, Body, Islam, Boxed, Cset, Mset, Env1, Parlocs, Nextslot, Freeregs, Mod) ->
-    Pnames = xa_param_names_list(Params, nil),
-    Origbody = xa_orig_fn_body(Fname, Body, Mod),
-    Allowbig = xa_body_is_raw_i64_ctor_p(Fname, Origbody, Mod),
-    Pfix = xa_seed_param_fix(Fname, Pnames, Mset, Allowbig, Mod),
-    Rg = xa_fn_ret_guard_type(Fname, Params, Body, Origbody, Mset, Allowbig, Mod),
-    Ctx00 = make_xa_fnctx(
-        Fname,
-        Bodylbl,
-        Env1,
-        Parlocs,
-        Nextslot,
-        Nextslot,
-        Boxed,
-        Cset,
-        Pnames,
-        Mset,
-        nil,
-        Freeregs,
-        0,
-        Pfix
-    ),
-    Ctx0 = xa_seed_o2_bce_facts(Fname, Ctx00, Mod),
-    Savedcode = xa_cmod_xcmcode(Mod),
-    Savedcold = xa_cmod_xcmcold(Mod),
-    Bo2 = xa_o2_retguard_o2val(Rg, Mod),
-    Bmod0 = xa_cmod_upd(Mod, ':code', nil, ':cold', nil, ':o2', Bo2),
-    Lr = xa_maybe_licm_fn(Body, Bodylbl, Pnames, Mset, Boxed, Ctx0, Bmod0),
-    Compbody = al_car(Lr),
-    CtxIn = al_nth(1, Lr),
-    Licmcode = al_nth(2, Lr),
-    Licmcold = al_nth(3, Lr),
-    BmodIn = al_nth(4, Lr),
-    Rb = xa_cg_tight_tco_seq(Compbody, true, CtxIn, BmodIn),
-    Ctxf = al_car(Rb),
-    Bmod1 = al_cdr(Rb),
-    Bodycode = lists:reverse(xa_cmod_xcmcode(Bmod1)),
-    Coldcode = lists:reverse(xa_cmod_xcmcold(Bmod1)),
-    Nslots = (3 + xa_fnctx_xfcmaxslot(Ctxf)),
-    Arity = xa_list_len(Params),
-    Profraw = xa_prof_raw_bytes(Fname, Bmod1),
-    Ptypes = xa_typ_fn_params(Fname, Bmod1),
-    Hasu = xa_fn_emit_u_entry_p(Ptypes, Arity, Islam, Bmod1),
-    Cansw = case al_truthy(xa_cmod_o2_p(Bmod1)) of
-        true ->
-            (al_null(xa_cmod_xcmprof(Bmod1)) andalso
-                al_null(xa_cmod_sandbox_p(Bmod1)) andalso
-                al_null(xa_trace_active_p(Bmod1)) andalso
-                (Islam =:= nil orelse Islam =:= []) andalso
-                (Boxed =:= nil orelse Boxed =:= []) andalso
-                (Cset =:= nil orelse Cset =:= []) andalso
-                al_null(xa_parlocs_has_kind3_p(Parlocs)) andalso
-                (Rg =:= nil orelse Rg =:= []) andalso
-                (Arity =< 6));
-        false -> nil
-    end,
-    Swres = case al_truthy(Cansw) of
-        true -> xa_maybe_emit_shrinkwrap(Compbody, Pnames, Ctx0, Allowbig, Bmod1);
-        false -> nil
-    end,
-    Bmod2 = case (Swres =:= nil orelse Swres =:= []) of
-        true -> Bmod1;
-        false -> al_cdr(Swres)
-    end,
-    Buf = xa_asm(Savedcode, label(Flbl)),
-    Buf_1 = case al_truthy(Hasu) of
-        true ->
-            xa_asm(
-                xa_emit_param_guards_pass(Ptypes, 0, Flbl, Allowbig, Bmod2, Buf, Arity),
-                label((Flbl ++ "$u"))
-            );
-        false -> Buf
-    end,
-    Buf_2 = case (Swres =:= nil orelse Swres =:= []) of
-        true -> Buf_1;
-        false -> xa_asm(xa_rev_prepend(lists:reverse(xa_cmod_xcmcode(Bmod2)), Buf_1), label(al_car(Swres)))
-    end,
-    Isnoalloc = case al_truthy(xa_cmod_o2_p(Bmod2)) of
-        true ->
-            case al_null(xa_cmod_xcmprof(Bmod2)) of
-                true ->
-                    case al_null(xa_cmod_sandbox_p(Bmod2)) of
-                        true ->
-                            case (Islam =:= nil orelse Islam =:= []) of
-                                true ->
-                                    case (Boxed =:= nil orelse Boxed =:= []) of
-                                        true ->
-                                            case (Cset =:= nil orelse Cset =:= []) of
-                                                true ->
-                                                    case al_null(xa_parlocs_has_kind3_p(Parlocs)) of
-                                                        true ->
-                                                            case (not al_truthy(xa_trace_matches_p(xa_cmod_trace_fn(Bmod2), Fname))) of
-                                                                true ->
-                                                                    xa_o2_fn_noalloc_p(Fname, Bmod2);
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end,
-    Pfx = xa_emit_prologue_stack_guard(Bmod2, nil),
-    Pfx_1 = xa_emit_lam_clo_save(Islam, Pfx),
-    Pfx_2 = case al_truthy(Hasu) of
-        true -> xa_emit_param_entry(Parlocs, 0, Pfx_1);
-        false -> xa_emit_param_entry_typed(Parlocs, Ptypes, 0, Flbl, Allowbig, Bmod2, Pfx_1)
-    end,
-    Pfx_3 = xa_emit_reset_extra(Arity, Pfx_2),
-    Pfx_4 = xa_emit_prof_entry(Fname, Bmod2, Pfx_3),
-    Pfx_5 = xa_rev_prepend(Licmcode, Pfx_4),
-    Pfx_6 = xa_emit_opt_label(Bodylbl, Pfx_5),
-    Pfx_7 = xa_emit_sandbox_fuel(Bmod2, Pfx_6),
-    Chunks = [lists:reverse(Pfx_7), Bodycode, Coldcode, Licmcold],
-    Dyn = case (al_truthy(Isnoalloc) orelse (not al_truthy(xa_cmod_o2_p(Bmod2)))) of
-        true -> nil;
-        false ->
-            xa_gcd_run(
-                Chunks,
-                Nslots,
-                3,
-                xa_cmod_xcmdata(Bmod2),
-                xa_cmod_xcmdata(Mod),
-                #{},
-                al_wrap((al_len(al_car(Chunks)) + al_len(Bodycode)))
-            )
-    end,
-    Buf_3 = case al_truthy(Isnoalloc) of
-        true -> xa_rt_pro_noalloc(Nslots, Buf_2);
-        false -> case (Dyn =:= nil orelse Dyn =:= []) of
-            true -> xa_rt_pro_with(Nslots, Profraw, xa_emit_sandbox_stackchk(Bmod2, Nslots, Buf_2));
-            false -> xa_rt_pro_dyn(
-                Nslots,
-                Profraw,
-                al_nth(2, Dyn),
-                al_car(Dyn),
-                xa_emit_sandbox_stackchk(Bmod2, Nslots, Buf_2)
-            )
-        end
-    end,
-    Buf_4 = case (Dyn =:= nil orelse Dyn =:= []) of
-        true -> xa_gcd_push_chunks(Chunks, Buf_3);
-        false -> xa_gcd_rewrite(al_car(Chunks), al_cdr(Chunks), 0, al_nth(1, Dyn), Buf_3)
-    end,
-    xa_cmod_upd(Bmod2, ':code', Buf_4, ':cold', Savedcold, ':o2', xa_cmod_xcmo2(Mod)).
-
-%% Emit the counted-frame prologue of xa-gcd-run: push rbp, the initial count (3 = rbx/r14/r15 in running mode, the
-%% largest needed count in static mode) and rbx/r14/r15, then reserve the other GC slots and raw scratch without
-%% nil-filling them, nil-filling only the slots in INITMASK.
-xa_rt_pro_dyn(Nslots, Rawb, Count, Initmask, Acc) ->
-    Buf = xa_asm(Acc, push(5)),
-    Buf_1 = xa_asm(Buf, mov_rr(5, 4)),
-    Buf_2 = xa_asm(Buf_1, push_i(Count)),
-    Buf_3 = xa_asm(Buf_2, push(3)),
-    Buf_4 = xa_asm(Buf_3, push(14)),
-    Buf_5 = xa_asm(Buf_4, push(15)),
-    Sub = ((8 * (Nslots - 3)) + Rawb),
-    Buf_6 = case (Sub > 0) of
-        true -> xa_asm(Buf_5, sub_ri(4, Sub));
-        false -> Buf_5
-    end,
-    xa_gcd_emit_fills(Initmask, 0, Buf_6).
-
-%% Reserve 8 raw stack bytes for the entry RDTSC timestamp when profiling a named function.
-xa_prof_raw_bytes(Fname, Mod) ->
-    case (al_truthy(xa_cmod_xcmprof(Mod)) andalso (al_len(Fname) > 0)) of
-        true -> 8;
-        false -> 0
-    end.
-
-%% Store a lambda's incoming closure pointer (`r10`) into frame slot 0 (`[rbp-40]`) at lambda entry.
-xa_emit_lam_clo_save(Islam, Acc) ->
-    case (Islam =:= nil orelse Islam =:= []) of
-        true -> Acc;
-        false -> xa_asm(Acc, mov_mr(5, -40, 10))
-    end.
-
-%% Emit a 16-byte-aligned label when non-empty (used for self-TCO loop headers).
-xa_emit_opt_label(Lbl, Acc) ->
-    case (al_len(Lbl) =:= 0) of
-        true -> Acc;
-        false ->
-            Buf = xa_asm(Acc, align16()),
-            xa_asm(Buf, label(Lbl))
-    end.
-
-%% Convert a 0..15 nibble to its lowercase hexadecimal character for JSON string escaping.
-xa_hex_digit(D) ->
-    al_sub("0123456789abcdef", D, (D + 1)).
-
-%% Format a control character code (`< 32`) as a JSON `\u00xx` escape sequence.
-xa_json_u00(C) ->
-    Hi = al_div(C, 16),
-    Lo = al_mod(C, 16),
-    ("\\u00" ++ (xa_hex_digit(Hi) ++ xa_hex_digit(Lo))).
-
-%% Iteratively escape quotes, backslashes, and control characters for `--trace` JSON output.
-xa_json_esc_loop(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> xa_join_rev(Acc);
-        false ->
-            C = al_at(S, I),
-            P = case (C =:= 34) of
-                true -> "\\\"";
-                false -> case (C =:= 92) of
-                    true -> "\\\\";
-                    false -> case (C =:= 10) of
-                        true -> "\\n";
-                        false -> case (C =:= 13) of
-                            true -> "\\r";
-                            false -> case (C =:= 9) of
-                                true -> "\\t";
-                                false -> case (C < 32) of
-                                    true -> xa_json_u00(C);
-                                    false -> al_sub(S, I, (I + 1))
-                                end
-                            end
-                        end
-                    end
-                end
-            end,
-            xa_json_esc_loop(S, (I + 1), N, al_cons(P, Acc))
-    end.
 
 %% Escape a string for embedding in a JSON literal (delegating to `xa-std-jx-loop`).
 xa_json_esc_str(S) ->
@@ -2660,13 +247,6 @@ xa_cflags_with_tc(Cflags, NoTc, StrictTc) ->
         end
     end.
 
-%% Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5, slot 7 (`pend`), and slot 8 (`strict-tc`).
-xa_cflags_with_no_tc(Cflags, NoTc) ->
-    case (NoTc =:= nil orelse NoTc =:= []) of
-        true -> Cflags;
-        false -> xa_cflags_with_tc(Cflags, true, xa_nth_safe(8, Cflags))
-    end.
-
 %% Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 xa_cmod_no_typecheck_p(Mod) ->
     (not al_null(xa_nth_safe(6, xa_cmod_cflags(Mod)))).
@@ -2781,73 +361,6 @@ xa_maybe_trace_fn(Fname, Params, Body, Mod) ->
             al_cons(Tparams, xa_wrap_trace_body(Fname, Params, Tparams, Body, Retcnt));
         false -> al_cons(Params, Body)
     end.
-
-%% Compile every top-level function and its immediate lifted lambdas in module order into the module's IR buffer.
-xa_compile_defuns_loop(Names, Mod) ->
-    case (Names =:= nil orelse Names =:= []) of
-        true -> Mod;
-        false ->
-            Fname = al_car(Names),
-            Frec = al_cdr(xa_sb_get(Fname, xa_cmod_xcmfuns(Mod))),
-            Fid = al_car(Frec),
-            Params = al_nth(2, Frec),
-            Body = al_nth(3, Frec),
-            Flbl = xa_fn_lbl_of(Fid, Fname, Mod),
-            Tr = xa_maybe_trace_fn(Fname, Params, Body, Mod),
-            _Th1 = Mod,
-            _Th2 = xa_compile_fn_common(Flbl, Fname, al_car(Tr), al_cdr(Tr), nil, nil, _Th1),
-            _Th3 = xa_compile_lambdas_loop(_Th2),
-            xa_compile_defuns_loop(al_cdr(Names), _Th3)
-    end.
-
-%% Drain and compile all lifted lambda bodies (including nested lambdas discovered during lambda compilation) until empty.
-xa_compile_lambdas_loop(Mod) ->
-    Lams = xa_cmod_xcmlams(Mod),
-    case (Lams =:= nil orelse Lams =:= []) of
-        true -> Mod;
-        false ->
-            _Th1 = xa_cmod_upd(Mod, ':lams', nil),
-            _Th2 = xa_compile_lam_batch(lists:reverse(Lams), _Th1),
-            xa_compile_lambdas_loop(_Th2)
-    end.
-
-%% Compile one batch of lifted `(lid params body fspecs)` lambda records into `xlam_*` functions.
-xa_compile_lam_batch(Lams, Mod) ->
-    case (Lams =:= nil orelse Lams =:= []) of
-        true -> Mod;
-        false ->
-            Lr = al_car(Lams),
-            Lid = al_car(Lr),
-            Ps = al_nth(1, Lr),
-            Body = al_nth(2, Lr),
-            Fspecs = al_nth(3, Lr),
-            Llbl = xa_obj_sym("xlam_", Lid, Mod),
-            Mod2 = xa_compile_fn_common(Llbl, "", Ps, Body, Fspecs, true, Mod),
-            xa_compile_lam_batch(al_cdr(Lams), Mod2)
-    end.
-
-%% Emit a fixed runtime-hook trampoline (`xfn___xa_*`) jumping to the stdlib implementation or `rt_err_type` if shaken out.
-xa_emit_hook_alias(Hlbl, Fname, Mod) ->
-    case al_truthy(xa_str_in_list_p(Fname, xa_cmod_xcmfunord(Mod))) of
-        true ->
-            Hit = xa_sb_get(Fname, xa_cmod_xcmfuns(Mod)),
-            Fid = al_car(al_cdr(Hit)),
-            Flbl = xa_fn_lbl_of(Fid, Fname, Mod),
-            M1 = xa_emit(Mod, label(Hlbl)),
-            xa_emit(M1, jmp(Flbl));
-        false ->
-            M1_1 = xa_emit(Mod, label(Hlbl)),
-            xa_emit(M1_1, jmp("rt_err_type"))
-    end.
-
-%% Emit all fixed runtime-to-stdlib bridge hooks (`parse-lisp`, `format-sexp`, `format-program`, `sort-keys`, `f64-parse`).
-xa_emit_stdlib_hooks_in(Mod) ->
-    _Th1 = Mod,
-    _Th2 = xa_emit_hook_alias("xfn___xa_parse_lisp", "xa-std-parse-lisp", _Th1),
-    _Th3 = xa_emit_hook_alias("xfn___xa_format_sexp", "xa-std-format-sexp", _Th2),
-    _Th4 = xa_emit_hook_alias("xfn___xa_format_program", "xa-std-format-program", _Th3),
-    _Th5 = xa_emit_hook_alias("xfn___xa_sort_keys", "xa-std-sort-keys", _Th4),
-    xa_emit_hook_alias("xfn___xa_f64_parse", "xa-std-f64-parse", _Th5).
 
 %% Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes.
 xa_obj_sym(Pfx, Id, Mod) ->
@@ -3380,46 +893,6 @@ xa_init_stream_par_quotes(Wquos, Totw, Slot, O2p, Mod, Vbase, Sst) ->
     ResVec = pmap_vec(fun xa_init_par_quote_chunk/1, Tasks),
     xa_init_merge_qchunks(ResVec, 0, al_len(ResVec), Vbase, al_car(Sst), al_nth(1, Sst), al_nth(2, Sst)).
 
-%% Emit startup code interning every module symbol literal via `rt_intern_buf` into its `xsym_*` global slot.
-xa_init_syms_loop(Symord, Mod) ->
-    case (Symord =:= nil orelse Symord =:= []) of
-        true -> Mod;
-        false ->
-            Ent = al_car(Symord),
-            Sid = al_car(Ent),
-            Nm = al_cdr(Ent),
-            Slbl = xa_obj_sym("xsym_", Sid, Mod),
-            Nlbl = xa_obj_sym("xsymn_", Sid, Mod),
-            xa_emit(
-                Mod,
-                lea_rip(7, Nlbl),
-                mov_ri(6, al_len(Nm)),
-                call("rt_intern_buf"),
-                mov_ripr(Slbl, 0),
-                xa_init_syms_loop(al_cdr(Symord))
-            )
-    end.
-
-%% Emit startup code parsing every module bignum literal via `rt_cstr_to_num` into its `xbig_*` global slot.
-xa_init_bigs_loop(Bigord, Mod) ->
-    case (Bigord =:= nil orelse Bigord =:= []) of
-        true -> Mod;
-        false ->
-            Ent = al_car(Bigord),
-            Bid = al_car(Ent),
-            Dec = al_cdr(Ent),
-            Blbl = xa_obj_sym("xbig_", Bid, Mod),
-            Nlbl = xa_obj_sym("xbign_", Bid, Mod),
-            xa_emit(
-                Mod,
-                lea_rip(7, Nlbl),
-                mov_ri(6, al_len(Dec)),
-                call("rt_cstr_to_num"),
-                mov_ripr(Blbl, 0),
-                xa_init_bigs_loop(al_cdr(Bigord))
-            )
-    end.
-
 %% Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
 %% An f64 is rebuilt from its shortest decimal text by `rt_b_f64` (string in rdi), exactly like `xa-init-emit-qval-buf`.
 xa_init_build_qval(Qv, Ctx, Mod) ->
@@ -3554,18 +1027,6 @@ xa_init_quotes_loop(Quos, Ctx, Mod) ->
             xa_init_quotes_loop(al_cdr(Quos), Ctx1, M1)
     end.
 
-%% Emit startup code executing top-level expressions in source order (with sandbox fuel checks when sandboxed).
-xa_init_tops_loop(Tops, Ctx, Mod) ->
-    case (Tops =:= nil orelse Tops =:= []) of
-        true -> al_cons(Ctx, Mod);
-        false ->
-            Saved = xa_fnctx_xfcslot(Ctx),
-            M0 = xa_cg_emit_sandbox_fuel(Mod),
-            Rr = xa_cg_expr(al_car(Tops), nil, Ctx, M0),
-            Ctx1 = xa_ctx_restore_slot(Saved, al_car(Rr)),
-            xa_init_tops_loop(al_cdr(Tops), Ctx1, al_cdr(Rr))
-    end.
-
 %% Append top-level expression code to the init function, skipping it in sandbox-worker child processes when `rt_opt_sbworker != 0`.
 xa_emit_init_topcode(Topcode, Allowskip, Mod, Buf) ->
     case (Topcode =:= nil orelse Topcode =:= []) of
@@ -3582,90 +1043,6 @@ xa_emit_init_topcode(Topcode, Allowskip, Mod, Buf) ->
             al_cons(al_cons([0, Skiplbl], B4), Mod2)
         end
     end.
-
-%% Compile module initialization under `initlbl`; for XAO units, split top-level exprs into `xa_top_<objid>` so the linker freezes all units' constants first.
-xa_compile_init_program_as(Initlbl, Mod) ->
-    Fres = xa_analyze_fn_body_with(nil, xa_cmod_xcmtops(Mod)),
-    Boxed = al_car(Fres),
-    Cset = al_nth(1, Fres),
-    Mset = al_nth(2, Fres),
-    case (al_truthy(xa_cmod_xcmpure(Mod)) andalso al_null((Boxed =:= nil orelse Boxed =:= []))) of
-        true -> error("Pure mode forbids captured mutable cell");
-        false ->
-            Initregs = [3, 14, 15],
-            Ctx0 = make_xa_fnctx("", "", nil, nil, 0, 0, Boxed, Cset, nil, Mset, nil, Initregs, 0, nil),
-            Savedcode = xa_cmod_xcmcode(Mod),
-            Tmod0 = xa_cmod_upd(Mod, ':code', nil, ':cold', nil),
-            Rtop = xa_init_tops_loop(xa_cmod_xcmtops(Tmod0), Ctx0, Tmod0),
-            Ctx1 = al_car(Rtop),
-            Tmod1 = al_cdr(Rtop),
-            Topcode = lists:reverse(xa_cmod_xcmcode(Tmod1)),
-            Topcold = lists:reverse(xa_cmod_xcmcold(Tmod1)),
-            HasTlam = ((Initlbl =:= "xa_init_program") andalso (not al_null(xa_cmod_xcmlams(Tmod1)))),
-            Tmod2 = xa_cmod_upd(
-                Tmod1,
-                ':code',
-                case al_truthy(HasTlam) of
-                    true -> al_cons([0, "xa_bt_top_bar"], Savedcode);
-                    false -> Savedcode
-                end,
-                ':cold',
-                nil
-            ),
-            Tmod2b = case al_truthy(HasTlam) of
-                true -> xa_cmod_emit_data([0, "xa_bt_top_bar_mark"], Tmod2);
-                false -> Tmod2
-            end,
-            Tmod3 = xa_compile_lambdas_loop(Tmod2b),
-            Savedcode2 = xa_cmod_xcmcode(Tmod3),
-            Qmod0 = xa_cmod_upd(Tmod3, ':code', nil),
-            Rq = xa_init_quotes_loop(lists:reverse(xa_cmod_xcmquos(Qmod0)), Ctx1, Qmod0),
-            Ctx2 = al_car(Rq),
-            Qmod1 = al_cdr(Rq),
-            Quocode = lists:reverse(xa_cmod_xcmcode(Qmod1)),
-            Smod0 = xa_cmod_upd(Qmod1, ':code', nil),
-            Smod1 = xa_init_syms_loop(lists:reverse(xa_cmod_xcmsymord(Smod0)), Smod0),
-            Smod2 = xa_init_bigs_loop(lists:reverse(xa_cmod_xcmbigord(Smod1)), Smod1),
-            Symbigcode = lists:reverse(xa_cmod_xcmcode(Smod2)),
-            Nslots0 = (3 + xa_fnctx_xfcmaxslot(Ctx2)),
-            Nslots = case ((Nslots0 band 1) =:= 0) of
-                true -> al_wrap((Nslots0 + 1));
-                false -> Nslots0
-            end,
-            SplitXao = (al_null(xa_cmod_sandbox_p(Smod2)) andalso (not (Initlbl =:= "xa_init_program"))),
-            Buf = xa_asm(Savedcode2, label(Initlbl)),
-            Buf_1 = xa_emit_sandbox_stackchk(Smod2, Nslots, Buf),
-            Buf_2 = xa_rt_pro_with(Nslots, 0, Buf_1),
-            Buf_3 = xa_rev_prepend(Symbigcode, Buf_2),
-            Buf_4 = xa_rev_prepend(Quocode, Buf_3),
-            case al_truthy(SplitXao) of
-                true ->
-                    Buf1 = xa_rt_epi_onto(Buf_4),
-                    case (Topcode =:= nil orelse Topcode =:= []) of
-                        true -> xa_cmod_upd(Smod2, ':code', Buf1);
-                        false ->
-                            Toplbl = ("xa_top_" ++ xa_cmod_xcmobjpfx(Smod2)),
-                            Buf2 = xa_rt_pro_with(Nslots, 0, xa_asm(Buf1, label(Toplbl))),
-                            Tpr = xa_emit_init_topcode(Topcode, true, Smod2, Buf2),
-                            Smod2b = al_cdr(Tpr),
-                            Buf3 = xa_rev_prepend(Topcold, xa_rt_epi_onto(al_car(Tpr))),
-                            xa_cmod_upd(Smod2b, ':code', Buf3)
-                    end;
-                false ->
-                    Buf1_1 = case (al_null(xa_cmod_sandbox_p(Smod2)) andalso (Initlbl =:= "xa_init_program")) of
-                        true -> xa_asm(Buf_4, call("rt_freeze_const_globals"));
-                        false -> Buf_4
-                    end,
-                    Tpr_1 = xa_emit_init_topcode(Topcode, al_null(xa_cmod_sandbox_p(Smod2)), Smod2, Buf1_1),
-                    Smod2b_1 = al_cdr(Tpr_1),
-                    Buf2_1 = xa_rev_prepend(Topcold, xa_rt_epi_onto(al_car(Tpr_1))),
-                    xa_cmod_upd(Smod2b_1, ':code', Buf2_1)
-            end
-    end.
-
-%% Compile the standard standalone program entry initializer `xa_init_program`.
-xa_compile_init_program(Mod) ->
-    xa_compile_init_program_as("xa_init_program", Mod).
 
 %% Reject any mutable top-level globals at data-emission time under Alien's strict purity guarantee.
 xa_emit_data_globs(Globord, Mod, Acc) ->
@@ -3845,10 +1222,6 @@ xa_emit_data_exports_body(Names, Mod, Acc) ->
             )
     end.
 
-%% Emit the function exports table entries followed by the three-qword zero terminator.
-xa_emit_data_exports(Names, Mod, Acc) ->
-    xa_emit_exports_term_onto(xa_emit_data_exports_body(Names, Mod, Acc)).
-
 %% Emit the three-qword zero terminator closing an exports or profiling table.
 xa_emit_exports_term_onto(Acc) ->
     xa_asm(Acc, quad_data(0), quad_data(0), quad_data(0)).
@@ -3993,153 +1366,11 @@ xa_build_user_data(Mod) ->
     _Th7 = xa_emit_data_prof_table(Mod, _Th6),
     lists:reverse(_Th7).
 
-%% Pre-emit and relax the shared runtime code and data prefix once at virtual base `0x400000` for fast repeated compiles.
-xa_rt_build_prefix() ->
-    Rtcode = lists:reverse(xa_rt_emit_all_code_onto(nil)),
-    Rel = xa_relax_code_chunk(Rtcode, 176, 4194304, nil),
-    Rtend = al_car(Rel),
-    Rttbl = al_nth(1, Rel),
-    Rtrcode = al_nth(2, Rel),
-    Rtdata = lists:reverse(xa_rt_emit_all_data_onto(nil)),
-    [Rtrcode, Rtend, Rttbl, Rtdata].
-
 %% Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
 xa_peephole_for_mod(Insts, Mod) ->
     case al_truthy(xa_cmod_o2_p(Mod)) of
         true -> xa_peephole_o2(Insts);
         false -> xa_peephole(Insts)
-    end.
-
-%% Exclude functions matched by `--trace` from the inline table so traced calls are never silently inlined away.
-xa_filter_untraced_names(Names, Tfn, Acc) ->
-    case (Names =:= nil orelse Names =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            Nm = al_car(Names),
-            case al_truthy(xa_trace_matches_p(Tfn, Nm)) of
-                true -> xa_filter_untraced_names(al_cdr(Names), Tfn, Acc);
-                false -> xa_filter_untraced_names(al_cdr(Names), Tfn, al_cons(Nm, Acc))
-            end
-    end.
-
-%% Build the module's function-inlining table (`-O1` or `-O2`), excluding traced functions.
-xa_build_inline_tbl_mod(Mod, O2) ->
-    Tfn = xa_cmod_trace_fn(Mod),
-    Names = case ((Tfn =:= nil orelse Tfn =:= []) orelse (al_len(Tfn) =:= 0)) of
-        true -> xa_cmod_xcmfunord(Mod);
-        false -> xa_filter_untraced_names(xa_cmod_xcmfunord(Mod), Tfn, nil)
-    end,
-    case al_truthy(O2) of
-        true -> xa_build_inline_tbl_o2(Names, xa_cmod_xcmfuns(Mod), nil);
-        false -> xa_build_inline_tbl_loop(Names, xa_cmod_xcmfuns(Mod), nil)
-    end.
-
-%% Compile user S-expression forms into `(code-ir . data-ir)` without tree-shaking.
-% !caps: (!jit !io !try)
-xa_build_user_ir(Forms) ->
-    xa_build_user_ir_shk(Forms, nil).
-
-%% Full non-streaming frontend+codegen pipeline compiling user forms (with optional tree-shaking) into `(code-ir . data-ir)`.
-% !caps: (!jit !io !try)
-xa_build_user_ir_shk(Forms, Shk) ->
-    Uforms = xa_expand_user_macros(Forms),
-    Pforms = xa_prep_forms(Uforms),
-    NoTc = xa_cli_no_typecheck_p(),
-    StrictTc = xa_cli_strict_types_p(),
-    Mod0a = xa_cmod_new(),
-    Mod0 = case (al_truthy(NoTc) orelse al_truthy(StrictTc)) of
-        true -> xa_cmod_upd(Mod0a, ':o2', [nil, nil, nil, xa_cflags_with_tc(nil, NoTc, StrictTc)]);
-        false -> Mod0a
-    end,
-    Mod1 = xa_scan_top_loop_pre(Pforms, Mod0),
-    Mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(Mod1, nil)), Shk),
-    Mod1f = xa_infer_fixparams(Mod1s),
-    Mod1ty = xa_infer_types_mod(Mod1f),
-    Inltbl = xa_build_inline_tbl_mod(Mod1ty, nil),
-    Mod1b = xa_cmod_upd(Mod1ty, ':inline', Inltbl),
-    Mod2 = xa_compile_defuns_loop(xa_cmod_xcmfunord(Mod1b), Mod1b),
-    Mod3 = xa_compile_lambdas_loop(Mod2),
-    Mod4 = xa_emit_stdlib_hooks_in(Mod3),
-    Mod5 = xa_compile_init_program(Mod4),
-    Optuser = xa_peephole_for_mod(lists:reverse(xa_cmod_xcmcode(Mod5)), Mod5),
-    Udata = xa_build_user_data(Mod5),
-    al_cons(Optuser, Udata).
-
-%% Combine user-compiled IR with the full runtime code and data IR into a standalone `(fullcode . fulldata)` pair.
-% !caps: (!jit !io !try)
-xa_build_module_ir(Forms) ->
-    Uir = xa_build_user_ir(Forms),
-    Rtcode = xa_rt_emit_all_code_onto(nil),
-    Fullcode = xa_rev_prepend(Rtcode, al_car(Uir)),
-    Rtdata = xa_rt_emit_all_data_onto(nil),
-    Fulldata = xa_rev_prepend(Rtdata, al_cdr(Uir)),
-    al_cons(Fullcode, Fulldata).
-
-%% Pre-stream the runtime code IR into a reusable streaming-assembler state paired with runtime data IR.
-xa_rt_stream_prefix() ->
-    Rtcode = lists:reverse(xa_rt_emit_all_code_onto(nil)),
-    Sst0 = xa_stream_new(176, nil),
-    Sst1 = xa_stream_add_ir(Rtcode, 4194304, Sst0),
-    Rtdata = lists:reverse(xa_rt_emit_all_data_onto(nil)),
-    al_cons(Sst1, Rtdata).
-
-%% Peephole-optimize and feed the module's accumulated code IR into the streaming assembler, then clear the buffer.
-xa_stream_flush_mod(Mod, Vbase, Sst) ->
-    Raw = xa_cmod_xcmcode(Mod),
-    case (Raw =:= nil orelse Raw =:= []) of
-        true -> al_cons(Mod, Sst);
-        false ->
-            Opt = xa_peephole_for_mod(lists:reverse(Raw), Mod),
-            Nsst = xa_stream_add_ir(Opt, Vbase, Sst),
-            Mod2 = xa_cmod_upd(Mod, ':code', nil),
-            al_cons(Mod2, Nsst)
-    end.
-
-%% Compile and stream all lifted lambda bodies (including nested ones) into the streaming assembler.
-xa_stream_compile_lambdas(Mod, Vbase, Sst) ->
-    Lams = xa_cmod_xcmlams(Mod),
-    case (Lams =:= nil orelse Lams =:= []) of
-        true -> al_cons(Mod, Sst);
-        false ->
-            Mod0 = xa_cmod_upd(Mod, ':lams', nil),
-            Pr = xa_stream_lam_batch(lists:reverse(Lams), Mod0, Vbase, Sst),
-            xa_stream_compile_lambdas(al_car(Pr), Vbase, al_cdr(Pr))
-    end.
-
-%% Compile and flush one batch of lifted lambda bodies into the streaming assembler.
-xa_stream_lam_batch(Lams, Mod, Vbase, Sst) ->
-    case (Lams =:= nil orelse Lams =:= []) of
-        true -> al_cons(Mod, Sst);
-        false ->
-            Lr = al_car(Lams),
-            Lid = al_car(Lr),
-            Ps = al_nth(1, Lr),
-            Body = al_nth(2, Lr),
-            Fspecs = al_nth(3, Lr),
-            Llbl = xa_obj_sym("xlam_", Lid, Mod),
-            M0 = xa_cmod_upd(Mod, ':code', nil),
-            M1 = xa_compile_fn_common(Llbl, "", Ps, Body, Fspecs, true, M0),
-            Fl = xa_stream_flush_mod(M1, Vbase, Sst),
-            xa_stream_lam_batch(al_cdr(Lams), al_car(Fl), Vbase, al_cdr(Fl))
-    end.
-
-%% Compile each top-level function and its nested lambdas one at a time, streaming bytes incrementally to bound memory.
-xa_stream_compile_defuns(Names, Mod, Vbase, Sst) ->
-    case (Names =:= nil orelse Names =:= []) of
-        true -> al_cons(Mod, Sst);
-        false ->
-            Fname = al_car(Names),
-            Frec = al_cdr(xa_sb_get(Fname, xa_cmod_xcmfuns(Mod))),
-            Fid = al_car(Frec),
-            Params = al_nth(2, Frec),
-            Body = al_nth(3, Frec),
-            Flbl = xa_fn_lbl_of(Fid, Fname, Mod),
-            M0 = xa_cmod_upd(Mod, ':code', nil),
-            Tr = xa_maybe_trace_fn(Fname, Params, Body, M0),
-            M1 = xa_compile_fn_common(Flbl, Fname, al_car(Tr), al_cdr(Tr), nil, nil, M0),
-            Fl = xa_stream_flush_mod(M1, Vbase, Sst),
-            Lm = xa_stream_compile_lambdas(al_car(Fl), Vbase, al_cdr(Fl)),
-            xa_stream_compile_defuns(al_cdr(Names), al_car(Lm), Vbase, al_cdr(Lm))
     end.
 
 %% Split a list into its first `k` elements and remaining tail for parallel chunk partitioning.
@@ -4152,11 +1383,6 @@ xa_take_drop(Xs, K, Acc) ->
 %% Fast-clear the module's code buffer (`car`) without rebuilding the outer `cmod` tuple during parallel chunk compilation.
 xa_par_reset_code(Mod) ->
     al_cons(nil, al_cdr(Mod)).
-
-%% Clear the pending lambda list in `cmod` slot 5 during parallel chunk compilation.
-xa_par_clear_lams(Mod) ->
-    V = al_cdr(al_cdr(al_cdr(Mod))),
-    xa_cmod_with_v(Mod, al_put(V, 5, nil)).
 
 %% Extract string-named label definitions and chunk-relative offsets from a compiled instruction sequence.
 xa_par_collect_str_defs(Insts, Tbl, Acc) ->
@@ -4236,64 +1462,6 @@ xa_par_add_event_defs(Evts, Tbl, Acc) ->
             end
     end.
 
-%% Peephole-optimize and assemble one function into a parallel worker's chunk stream, recording exported string label offsets.
-xa_par_flush_ir(Mod, Sst, Sdefs) ->
-    Raw = xa_cmod_xcmcode(Mod),
-    case (Raw =:= nil orelse Raw =:= []) of
-        true -> [Mod, Sst, Sdefs];
-        false ->
-            Opt = xa_peephole_for_mod(lists:reverse(Raw), Mod),
-            Out = xa_par_stream_fn(Opt, Sst, Sdefs),
-            [xa_par_reset_code(Mod), al_car(Out), al_cdr(Out)]
-    end.
-
-%% Compile and flush a batch of lifted lambdas inside a parallel chunk worker.
-xa_par_lam_batch(Lams, Mod, Sst, Sdefs) ->
-    case (Lams =:= nil orelse Lams =:= []) of
-        true -> [Mod, Sst, Sdefs];
-        false ->
-            Lr = al_car(Lams),
-            Lid = al_car(Lr),
-            Ps = al_nth(1, Lr),
-            Body = al_nth(2, Lr),
-            Fspecs = al_nth(3, Lr),
-            Llbl = xa_obj_sym("xlam_", Lid, Mod),
-            M0 = xa_par_reset_code(Mod),
-            M1 = xa_compile_fn_common(Llbl, "", Ps, Body, Fspecs, true, M0),
-            Fl = xa_par_flush_ir(M1, Sst, Sdefs),
-            xa_par_lam_batch(al_cdr(Lams), al_car(Fl), al_nth(1, Fl), al_nth(2, Fl))
-    end.
-
-%% Drain and compile all lifted lambdas generated inside a parallel chunk worker.
-xa_par_compile_lambdas(Mod, Sst, Sdefs) ->
-    Lams = xa_cmod_xcmlams(Mod),
-    case (Lams =:= nil orelse Lams =:= []) of
-        true -> [Mod, Sst, Sdefs];
-        false ->
-            Mod0 = xa_par_clear_lams(Mod),
-            Pr = xa_par_lam_batch(lists:reverse(Lams), Mod0, Sst, Sdefs),
-            xa_par_compile_lambdas(al_car(Pr), al_nth(1, Pr), al_nth(2, Pr))
-    end.
-
-%% Compile a worker's assigned slice of top-level functions and their lambdas into a relocatable chunk byte stream.
-xa_par_compile_defuns_loop(Names, Mod, Sst, Sdefs) ->
-    case (Names =:= nil orelse Names =:= []) of
-        true -> [Mod, Sst, Sdefs];
-        false ->
-            Fname = al_car(Names),
-            Frec = al_cdr(xa_sb_get(Fname, xa_cmod_xcmfuns(Mod))),
-            Fid = al_car(Frec),
-            Params = al_nth(2, Frec),
-            Body = al_nth(3, Frec),
-            Flbl = xa_fn_lbl_of(Fid, Fname, Mod),
-            M0 = xa_par_reset_code(Mod),
-            Tr = xa_maybe_trace_fn(Fname, Params, Body, M0),
-            M1 = xa_compile_fn_common(Flbl, Fname, al_car(Tr), al_cdr(Tr), nil, nil, M0),
-            Fl = xa_par_flush_ir(M1, Sst, Sdefs),
-            Lm = xa_par_compile_lambdas(al_car(Fl), al_nth(1, Fl), al_nth(2, Fl)),
-            xa_par_compile_defuns_loop(al_cdr(Names), al_car(Lm), al_nth(1, Lm), al_nth(2, Lm))
-    end.
-
 %% Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 xa_par_pack_cacc(Cacc, RevIdx, PkFwd, RelsFwd) ->
     case (Cacc =:= nil orelse Cacc =:= []) of
@@ -4318,55 +1486,6 @@ xa_push_nops(N, Acc) ->
         true -> Acc;
         false -> xa_push_nops(al_wrap((N - 1)), al_cons(xa_pk1(144), Acc))
     end.
-
-%% Parallel worker entry point compiling one slice of defuns into packed code bytes, relocations, label offsets, and interned tables.
-xa_par_compile_chunk(Task) ->
-    BaseId = al_car(Task),
-    ChunkNames = al_nth(1, Task),
-    Mod1b = al_nth(2, Task),
-    M0 = xa_cmod_upd(
-        Mod1b,
-        ':code',
-        nil,
-        ':cold',
-        nil,
-        ':id',
-        BaseId,
-        ':lams',
-        nil,
-        ':symord',
-        nil,
-        ':strord',
-        nil,
-        ':bigord',
-        nil,
-        ':quos',
-        nil,
-        ':data',
-        nil
-    ),
-    Res = xa_par_compile_defuns_loop(ChunkNames, M0, xa_stream_new(0, nil), nil),
-    Mf = al_car(Res),
-    Csst = al_nth(1, Res),
-    Sdefs = al_nth(2, Res),
-    Cpos0 = al_car(Csst),
-    Cpad = xa_align16_pad(Cpos0),
-    Cpos = al_wrap((Cpos0 + Cpad)),
-    Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
-    Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
-    [
-        Cpos,
-        al_nth(0, Packed),
-        al_nth(1, Packed),
-        al_nth(2, Packed),
-        Sdefs,
-        xa_cmod_xcmcold(Mf),
-        xa_cmod_xcmsymord(Mf),
-        xa_cmod_xcmstrord(Mf),
-        xa_cmod_xcmbigord(Mf),
-        xa_cmod_xcmquos(Mf),
-        xa_cmod_xcmdata(Mf)
-    ].
 
 %% Relocate a worker chunk's label definitions by adding `chunk-vbase` into the global assembler label table.
 xa_par_shift_defs(Sdefs, ChunkVbase, Gtbl) ->
@@ -4528,10 +1647,7 @@ xa_par_preintern_node(Cur, Rem, Mod) ->
                     false -> case ((Name =:= "case") andalso (is_list(Tl) andalso Tl =/= [])) of
                         true -> Pr = xa_par_preintern_case_cls(al_cdr(Tl), Mod, al_cons(al_car(Tl), Rem)),
                         xa_par_preintern_loop(al_cdr(Pr), al_car(Pr));
-                        false -> case is_atom(Hd) of
-                            true -> xa_par_preintern_node(Tl, Rem, Mod);
-                            false -> xa_par_preintern_node(Hd, al_cons(Tl, Rem), Mod)
-                        end
+                        false -> xa_par_preintern_node(Hd, al_cons(Tl, Rem), Mod)
                     end
                 end;
                 false -> case (is_tuple(Cur) andalso element(1, Cur) =:= al_vec) of
@@ -4642,249 +1758,6 @@ xa_par_merge_chunks_opts(ResVec, Idx, Mod1b, Vbase, Pos, Gtbl, Acc, Cold, Syms, 
             )
     end.
 
-%% Merge parallel worker chunks unpacking each chunk's `i64-vec` directly into the streaming code accumulator.
-xa_par_merge_chunks(ResVec, Idx, Mod1b, Vbase, Pos, Gtbl, Acc, Cold, Syms, Symord, Strs, Strord, Bigs, Bigord, Quos, Data) ->
-    xa_par_merge_chunks_opts(
-        ResVec,
-        Idx,
-        Mod1b,
-        Vbase,
-        Pos,
-        Gtbl,
-        Acc,
-        Cold,
-        Syms,
-        Symord,
-        Strs,
-        Strord,
-        Bigs,
-        Bigord,
-        Quos,
-        Data,
-        nil
-    ).
-
-%% Partition top-level function names into `nw` contiguous parallel codegen tasks with disjoint label ID ranges.
-xa_par_mk_defun_tasks(Names, Idx, Nw, Q, R, Id0, Mod1p, Acc) ->
-    case (Idx >= Nw) of
-        true -> xa_air_list_to_vec(lists:reverse(Acc));
-        false ->
-            Sz = al_wrap((Q + case (Idx < R) of
-    true -> 1;
-    false -> 0
-end)),
-            Sp = xa_take_drop(Names, Sz, nil),
-            BaseId = (Id0 + ((Idx + 1) * 10000000)),
-            xa_par_mk_defun_tasks(
-                al_cdr(Sp),
-                al_wrap((Idx + 1)),
-                Nw,
-                Q,
-                R,
-                Id0,
-                Mod1p,
-                al_cons([BaseId, al_car(Sp), Mod1p], Acc)
-            )
-    end.
-
-%% Compile top-level functions via parallel `pmap-vec` workers (16-way work-stealing for >=640 defs, 8-way for >=320, 4-way for >=160) when non-sandbox, else stream sequentially.
-xa_par_compile_defuns(Names, Mod1b, Vbase, Sst0) ->
-    NDefuns = xa_list_len(Names),
-    case ((NDefuns >= 160) andalso al_null(xa_cmod_sandbox_p(Mod1b))) of
-        true ->
-            Mod1p = xa_par_preintern_defuns(Names, Mod1b),
-            Nw = case (NDefuns >= 640) of
-                true -> 16;
-                false -> case (NDefuns >= 320) of
-                    true -> 8;
-                    false -> 4
-                end
-            end,
-            Q = al_wrap(al_div(NDefuns, Nw)),
-            R = al_mod(NDefuns, Nw),
-            Tasks = xa_par_mk_defun_tasks(Names, 0, Nw, Q, R, xa_cmod_xcmid(Mod1p), Mod1p, nil),
-            ResVec = pmap_vec(fun xa_par_compile_chunk/1, Tasks),
-            Pos0 = al_car(Sst0),
-            Pad0 = xa_align16_pad(Pos0),
-            Pos0a = al_wrap((Pos0 + Pad0)),
-            Acc0a = xa_push_nops(Pad0, al_nth(2, Sst0)),
-            xa_par_merge_chunks_opts(
-                ResVec,
-                0,
-                Mod1p,
-                Vbase,
-                Pos0a,
-                al_nth(1, Sst0),
-                Acc0a,
-                xa_cmod_xcmcold(Mod1p),
-                xa_cmod_xcmsyms(Mod1p),
-                xa_cmod_xcmsymord(Mod1p),
-                xa_cmod_xcmstrs(Mod1p),
-                xa_cmod_xcmstrord(Mod1p),
-                xa_cmod_xcmbigs(Mod1p),
-                xa_cmod_xcmbigord(Mod1p),
-                xa_cmod_xcmquos(Mod1p),
-                xa_cmod_xcmdata(Mod1p),
-                true
-            );
-        false -> xa_stream_compile_defuns(Names, Mod1b, Vbase, Sst0)
-    end.
-
-%% Emit startup code setting `rt_flag_pure_binary = 1` in standalone `--pure` ELF binaries.
-xa_emit_pure_flag(Initlbl, Vbase, Mod, Acc) ->
-    case (al_truthy(xa_cmod_xcmpure(Mod)) andalso
-        al_null(xa_cmod_sandbox_p(Mod)) andalso
-        (Initlbl =:= "xa_init_program") andalso
-        (Vbase =:= 4194304)) of
-        true -> xa_asm(Acc, mov_ri(0, 1), mov_ripr("rt_flag_pure_binary", 0));
-        false -> Acc
-    end.
-
-%% Install the compiled `xa-std-sort-keys` function pointer into the sandbox TLS hook slot at sandbox unit initialization.
-xa_emit_sb_sort_hook(Mod, Acc) ->
-    case al_null(xa_cmod_sandbox_p(Mod)) of
-        true -> Acc;
-        false ->
-            Hit = xa_sb_get("xa-std-sort-keys", xa_cmod_xcmfuns(Mod)),
-            case (Hit =:= nil orelse Hit =:= []) of
-                true -> Acc;
-                false ->
-                    Flbl = xa_fn_lbl_of(al_car(al_cdr(Hit)), "xa-std-sort-keys", Mod),
-                    xa_asm(Acc, lea_rip(0, Flbl), mov_gsr(xa_rt_tls_sortkeys_off(), 0))
-            end
-    end.
-
-%% Compile and stream the module init routine (`initlbl`) along with its lambdas, quotes, symbols, bignums, and top-level forms.
-xa_stream_compile_init_as(Initlbl, Mod, Vbase, Sst) ->
-    Fres = xa_analyze_fn_body_with(nil, xa_cmod_xcmtops(Mod)),
-    Boxed = al_car(Fres),
-    Cset = al_nth(1, Fres),
-    Mset = al_nth(2, Fres),
-    case (al_truthy(xa_cmod_xcmpure(Mod)) andalso al_null((Boxed =:= nil orelse Boxed =:= []))) of
-        true -> error("Pure mode forbids captured mutable cell");
-        false ->
-            Initregs = [3, 14, 15],
-            Ctx0 = make_xa_fnctx("", "", nil, nil, 0, 0, Boxed, Cset, nil, Mset, nil, Initregs, 0, nil),
-            Tmod0 = xa_cmod_upd(Mod, ':code', nil, ':cold', nil),
-            Rtop = xa_init_tops_loop(xa_cmod_xcmtops(Tmod0), Ctx0, Tmod0),
-            Ctx1 = al_car(Rtop),
-            Tmod1 = al_cdr(Rtop),
-            Topcode = lists:reverse(xa_cmod_xcmcode(Tmod1)),
-            Topcold = lists:reverse(xa_cmod_xcmcold(Tmod1)),
-            Tmod2 = xa_cmod_upd(Tmod1, ':code', nil, ':cold', nil),
-            HasTlam = ((Initlbl =:= "xa_init_program") andalso (not al_null(xa_cmod_xcmlams(Tmod2)))),
-            Sst0b = case al_truthy(HasTlam) of
-                true -> xa_stream_add_ir([[0, "xa_bt_top_bar"]], Vbase, Sst);
-                false -> Sst
-            end,
-            Tmod2b = case al_truthy(HasTlam) of
-                true -> xa_cmod_emit_data([0, "xa_bt_top_bar_mark"], Tmod2);
-                false -> Tmod2
-            end,
-            Lpr = xa_stream_compile_lambdas(Tmod2b, Vbase, Sst0b),
-            Tmod3 = al_car(Lpr),
-            Sst1 = al_cdr(Lpr),
-            Qmod0 = xa_cmod_upd(Tmod3, ':code', nil),
-            Rquos = lists:reverse(xa_cmod_xcmquos(Qmod0)),
-            Allowskip = (al_null(xa_cmod_sandbox_p(Qmod0)) andalso
-                (Initlbl =:= "xa_init_program") andalso
-                (Vbase =:= 4194304)),
-            case (al_null(xa_cmod_sandbox_p(Qmod0)) andalso
-                (Vbase =:= 4194304) andalso
-                (xa_list_len(Rquos) >= 16)) of
-                true ->
-                    Pi = xa_init_preintern_quotes(Rquos, xa_fnctx_xfcslot(Ctx1), xa_fnctx_xfcmaxslot(Ctx1), 0, nil, Qmod0),
-                    Maxs = al_nth(0, Pi),
-                    Totw = al_nth(1, Pi),
-                    Wquos = al_nth(2, Pi),
-                    Smod2 = al_nth(3, Pi),
-                    Nslots0 = (3 + Maxs),
-                    Nslots = case ((Nslots0 band 1) =:= 0) of
-                        true -> al_wrap((Nslots0 + 1));
-                        false -> Nslots0
-                    end,
-                    Objpfx = xa_cmod_xcmobjpfx(Smod2),
-                    Pbuf0 = xa_asm(nil, label(Initlbl)),
-                    Pbuf1 = xa_rt_pro_with(Nslots, 0, Pbuf0),
-                    Pbuf2 = xa_emit_sb_sort_hook(Smod2, xa_emit_pure_flag(Initlbl, Vbase, Smod2, Pbuf1)),
-                    Pbuf3 = xa_init_syms_buf(lists:reverse(xa_cmod_xcmsymord(Smod2)), Objpfx, Pbuf2),
-                    Pbuf4 = xa_init_bigs_buf(lists:reverse(xa_cmod_xcmbigord(Smod2)), Objpfx, Pbuf3),
-                    Sst2 = xa_stream_add_ir(xa_peephole_for_mod(lists:reverse(Pbuf4), Smod2), Vbase, Sst1),
-                    Sst3 = xa_init_stream_par_quotes(
-                        Wquos,
-                        Totw,
-                        xa_fnctx_xfcslot(Ctx1),
-                        xa_cmod_o2_p(Smod2),
-                        Smod2,
-                        Vbase,
-                        Sst2
-                    ),
-                    Fbuf = case al_truthy(Allowskip) of
-                        true -> xa_asm(nil, call("rt_freeze_const_globals"));
-                        false -> nil
-                    end,
-                    Tpr = xa_emit_init_topcode(Topcode, Allowskip, Smod2, Fbuf),
-                    Smod2b = al_cdr(Tpr),
-                    Tbuf = xa_rev_prepend(Topcold, xa_rt_epi_onto(al_car(Tpr))),
-                    Sst4 = xa_stream_add_ir(xa_peephole_for_mod(lists:reverse(Tbuf), Smod2b), Vbase, Sst3),
-                    Smod3 = xa_cmod_upd(Smod2b, ':code', nil),
-                    al_cons(Smod3, Sst4);
-                false ->
-                    Rq = xa_init_quotes_loop(Rquos, Ctx1, Qmod0),
-                    Ctx2 = al_car(Rq),
-                    Qmod1 = al_cdr(Rq),
-                    Quocode = lists:reverse(xa_cmod_xcmcode(Qmod1)),
-                    Smod2_1 = xa_cmod_upd(Qmod1, ':code', nil),
-                    Objpfx_1 = xa_cmod_xcmobjpfx(Smod2_1),
-                    Nslots0_1 = (3 + xa_fnctx_xfcmaxslot(Ctx2)),
-                    Nslots_1 = case ((Nslots0_1 band 1) =:= 0) of
-                        true -> al_wrap((Nslots0_1 + 1));
-                        false -> Nslots0_1
-                    end,
-                    Buf = xa_asm(nil, label(Initlbl)),
-                    Buf_1 = xa_emit_sandbox_stackchk(Smod2_1, Nslots_1, Buf),
-                    Buf_2 = xa_rt_pro_with(Nslots_1, 0, Buf_1),
-                    Buf_3 = xa_emit_sb_sort_hook(Smod2_1, xa_emit_pure_flag(Initlbl, Vbase, Smod2_1, Buf_2)),
-                    Buf_4 = xa_init_syms_buf(lists:reverse(xa_cmod_xcmsymord(Smod2_1)), Objpfx_1, Buf_3),
-                    Buf_5 = xa_init_bigs_buf(lists:reverse(xa_cmod_xcmbigord(Smod2_1)), Objpfx_1, Buf_4),
-                    Buf_6 = xa_rev_prepend(Quocode, Buf_5),
-                    Buf_7 = case al_truthy(Allowskip) of
-                        true -> xa_asm(Buf_6, call("rt_freeze_const_globals"));
-                        false -> Buf_6
-                    end,
-                    Tpr_1 = xa_emit_init_topcode(Topcode, Allowskip, Smod2_1, Buf_7),
-                    Smod2b_1 = al_cdr(Tpr_1),
-                    Buf_8 = xa_rt_epi_onto(al_car(Tpr_1)),
-                    Buf_9 = xa_rev_prepend(Topcold, Buf_8),
-                    Opt = xa_peephole_for_mod(lists:reverse(Buf_9), Smod2b_1),
-                    Sst2_1 = xa_stream_add_ir(Opt, Vbase, Sst1),
-                    Smod3_1 = xa_cmod_upd(Smod2b_1, ':code', nil),
-                    al_cons(Smod3_1, Sst2_1)
-            end
-    end.
-
-%% Expand user macros and compile forms into a streaming ELF/JIT image with full option flags (`pfx`, `shk`, `prof`, `pure`, `o2`, `cflags`).
-% !caps: (!jit !io !try)
-xa_compile_stream_opts3(Forms, Pfx, Shk, Prof, Pure, O2, Cflags) ->
-    Cf = xa_cflags_with_tc(
-        Cflags,
-        case xa_nth_safe(6, Cflags) of
-            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-            _ ->
-                xa_cli_no_typecheck_p()
-        end,
-        case xa_nth_safe(8, Cflags) of
-            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-            _ ->
-                xa_cli_strict_types_p()
-        end
-    ),
-    xa_compile_stream_opts3_core(xa_expand_user_macros(Forms), Pfx, Shk, Prof, Pure, O2, Cf).
-
-%% Compile pre-macro-expanded forms into a streaming ELF/JIT image with full option flags.
-xa_compile_stream_opts3_pre(Forms, Pfx, Shk, Prof, Pure, O2, Cflags) ->
-    xa_compile_stream_opts3_core(Forms, Pfx, Shk, Prof, Pure, O2, Cflags).
-
 %% Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away,
 %% reusing precomputed `mres-tbl` entries during fixparam inference.
 xa_o2_precheck_types_with(Mod, MresTbl) ->
@@ -4893,225 +1766,6 @@ xa_o2_precheck_types_with(Mod, MresTbl) ->
         true -> nil;
         false -> xa_infer_types_mod_opts(xa_infer_fixparams_with(Mod, MresTbl), true, nil)
     end.
-
-%% Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
-xa_o2_precheck_types(Mod) ->
-    xa_o2_precheck_types_with(Mod, nil).
-
-%% Transfer precomputed fixparams and inferred types from `prety` onto an unchanged `-O2` module and attach `$f64` ABI.
-xa_o2_reuse_prety(Mod1t, Prety) ->
-    V = al_cdr(al_cdr(al_cdr(Mod1t))),
-    Mod1f = xa_cmod_with_v(Mod1t, al_put(V, 17, xa_cmod_xcmfixparams(Prety))),
-    Mod1ty = xa_cmod_set_typtbl(Mod1f, xa_cmod_typtbl(Prety)),
-    xa_o2_attach_f64abi(Mod1ty).
-
-%% Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference,
-%% parallel codegen, and ELF finish (optionally allowing host stash ops in trusted evaluator builds).
-xa_compile_stream_opts3_core_opts(Forms, Pfx, Shk, Prof, Pure, O2, Cflags, AllowStash) ->
-    Pforms = xa_prep_forms_opts(Forms, true, AllowStash),
-    Mod0a = xa_cmod_new(),
-    Xcmo2 = case (al_truthy(O2) orelse (not (Cflags =:= nil orelse Cflags =:= []))) of
-        true -> [O2, nil, nil, Cflags];
-        false -> nil
-    end,
-    Mod0 = xa_cmod_upd(Mod0a, ':prof', Prof, ':pure', true, ':o2', Xcmo2),
-    Mod1 = xa_scan_top_loop_pre(Pforms, Mod0),
-    Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(Mod1, (Shk =:= nil orelse Shk =:= []))),
-    Mod1s = xa_shake_mod(Mod1u, Shk),
-    Mod1c = xa_check_caps_mod(
-        case ((Shk =:= nil orelse Shk =:= []) orelse al_null(xa_cmod_caps(Mod1s))) of
-            true -> Mod1s;
-            false -> xa_check_fn_caps_mod(Mod1s, true)
-        end
-    ),
-    Mres0 = case al_truthy(O2) of
-        true -> xa_o2_mres_build(xa_cmod_xcmfunord(Mod1c), xa_cmod_xcmfuns(Mod1c), nil);
-        false -> nil
-    end,
-    Prety = case al_truthy(O2) of
-        true -> xa_o2_precheck_types_with(Mod1c, Mres0);
-        false -> nil
-    end,
-    Mod1pre = case al_truthy(O2) of
-        true -> xa_o2_precheck_mod_with(Mod1c, Mres0);
-        false -> Mod1c
-    end,
-    Tr = case al_truthy(O2) of
-        true -> xa_o2_transform_mod_mres_opts(Mod1pre, Mres0, (not (Prety =:= nil orelse Prety =:= [])));
-        false -> [Mod1pre, true, nil]
-    end,
-    Mod1t = al_nth(0, Tr),
-    Rwchg = al_nth(1, Tr),
-    Mres1 = al_nth(2, Tr),
-    Mod1ty = case (al_truthy(O2) andalso
-        (not (Prety =:= nil orelse Prety =:= [])) andalso
-        (Rwchg =:= nil orelse Rwchg =:= [])) of
-        true -> xa_o2_reuse_prety(Mod1t, Prety);
-        false ->
-            xa_infer_types_mod_opts(
-                xa_infer_fixparams_with(Mod1t, Mres1),
-                (Prety =:= nil orelse Prety =:= []),
-                true
-            )
-    end,
-    Inltbl = xa_build_inline_tbl_mod(Mod1ty, O2),
-    Mod1b = xa_cmod_upd(Mod1ty, ':inline', Inltbl),
-    Sst0 = al_car(Pfx),
-    Rtdata = al_cdr(Pfx),
-    Dpr = xa_par_compile_defuns(xa_cmod_xcmfunord(Mod1b), xa_trace_cache_retcounts(Mod1b), 4194304, Sst0),
-    Mod2 = al_car(Dpr),
-    Sst1 = al_cdr(Dpr),
-    Mod2c = xa_cmod_upd(Mod2, ':code', nil),
-    Hmod = xa_emit_stdlib_hooks_in(Mod2c),
-    Hpr = xa_stream_flush_mod(Hmod, 4194304, Sst1),
-    Ipr = xa_stream_compile_init_as("xa_init_program", al_car(Hpr), 4194304, al_cdr(Hpr)),
-    Modf = al_car(Ipr),
-    Sstf = al_cdr(Ipr),
-    Udata = xa_build_user_data(Modf),
-    xa_stream_finish_elf(Sstf, Rtdata, Udata, 180224).
-
-%% Compile forms into a streaming ELF image with optional shaking, profiling, purity, and `-O2` (no extra `cflags`).
-% !caps: (!jit !io !try)
-xa_compile_stream_opts2(Forms, Pfx, Shk, Prof, Pure, O2) ->
-    xa_compile_stream_opts3(Forms, Pfx, Shk, Prof, Pure, O2, nil).
-
-%% Compile forms into a streaming ELF image at `-O1` with shaking, profiling, and purity options.
-% !caps: (!jit !io !try)
-xa_compile_stream_opts(Forms, Pfx, Shk, Prof, Pure) ->
-    xa_compile_stream_opts2(Forms, Pfx, Shk, Prof, Pure, nil).
-
-%% Compile forms into a pure streaming ELF image at `-O1` using a pre-built runtime stream prefix.
-% !caps: (!jit !io !try)
-xa_compile_stream_core(Forms, Pfx, Shk, Prof) ->
-    xa_compile_stream_opts(Forms, Pfx, Shk, Prof, true).
-
-%% Compile forms at `-O1` without shaking or profiling against a pre-built runtime stream prefix.
-% !caps: (!jit !io !try)
-xa_stream_compile_pfx(Forms, Pfx) ->
-    xa_compile_stream_core(Forms, Pfx, nil, nil).
-
-%% Compile forms into GNU assembler (`.s`) text using the non-streaming full module IR builder.
-% !caps: (!jit !io !try)
-xa_compile_to_gas(Forms) ->
-    Ir = xa_build_module_ir(Forms),
-    Code = al_car(Ir),
-    Data = al_cdr(Ir),
-    xa_emit_gas(Code, Data, 180224).
-
-%% Compile forms into a hex-encoded ELF64 binary string via the non-streaming module IR path.
-% !caps: (!jit !io !try)
-xa_compile_to_elf_res(Forms) ->
-    Ir = xa_build_module_ir(Forms),
-    Code = al_car(Ir),
-    Data = al_cdr(Ir),
-    xa_emit_elf_hex(Code, Data, 180224).
-
-%% Core streaming compilation pipeline for normal user code (strict internal-op checks).
-xa_compile_stream_opts3_core(Forms, Pfx, Shk, Prof, Pure, O2, Cflags) ->
-    xa_compile_stream_opts3_core_opts(Forms, Pfx, Shk, Prof, Pure, O2, Cflags, nil).
-
-%% Compile forms at `-O1` into a packed `(size . byte-chunks)` ELF64 image with a fresh runtime stream prefix.
-% !caps: (!jit !io !try)
-xa_compile_to_elf_packed(Forms) ->
-    Pfx = xa_rt_stream_prefix(),
-    xa_compile_stream_core(Forms, Pfx, nil, nil).
-
-%% Compile trusted `tools/xa_eval_ext.aln` into a packed ELF64 image with host `TLS[65480]` stash ops enabled.
-% !caps: (!jit !io !try)
-xa_compile_to_elf_eval(Forms) ->
-    Pfx = xa_rt_stream_prefix(),
-    Cf = xa_cflags_with_tc(nil, xa_cli_no_typecheck_p(), xa_cli_strict_types_p()),
-    xa_compile_stream_opts3_core_opts(
-        xa_expand_user_macros_opts(Forms, true),
-        Pfx,
-        nil,
-        nil,
-        nil,
-        nil,
-        Cf,
-        true
-    ).
-
-%% Compile forms at `-O1` with tree-shaking enabled into a packed ELF64 image.
-% !caps: (!jit !io !try)
-xa_compile_to_elf_shaken(Forms) ->
-    Pfx = xa_rt_stream_prefix(),
-    xa_compile_stream_core(Forms, Pfx, true, nil).
-
-%% Compile forms at `-O2` without tree-shaking into a packed ELF64 image.
-% !caps: (!jit !io !try)
-xa_compile_to_elf_o2(Forms) ->
-    Pfx = xa_rt_stream_prefix(),
-    xa_compile_stream_opts2(Forms, Pfx, nil, nil, nil, true).
-
-%% Compile forms at `-O2` with tree-shaking enabled into a packed ELF64 image.
-% !caps: (!jit !io !try)
-xa_compile_to_elf_shaken_o2(Forms) ->
-    Pfx = xa_rt_stream_prefix(),
-    xa_compile_stream_opts2(Forms, Pfx, true, nil, nil, true).
-
-%% Compile forms at `-O1` with `--profile` RDTSC instrumentation into a packed ELF64 image.
-% !caps: (!jit !io !try)
-xa_compile_to_elf_profiled(Forms) ->
-    Pfx = xa_rt_stream_prefix(),
-    xa_compile_stream_core(Forms, Pfx, nil, true).
-
-%% Compile forms at `-O1` with both tree-shaking and `--profile` enabled into a packed ELF64 image.
-% !caps: (!jit !io !try)
-xa_compile_to_elf_shaken_profiled(Forms) ->
-    Pfx = xa_rt_stream_prefix(),
-    xa_compile_stream_core(Forms, Pfx, true, true).
-
-%% Compile forms at `-O1` with runtime `requires`/`ensures` contract checks enabled.
-% !caps: (!jit !io !try)
-xa_compile_to_elf_contracts(Forms) ->
-    Pfx = xa_rt_stream_prefix(),
-    xa_compile_stream_opts3(Forms, Pfx, nil, nil, nil, nil, [true, nil, nil]).
-
-%% Compile forms at `-O2` with runtime `requires`/`ensures` contract checks enabled.
-% !caps: (!jit !io !try)
-xa_compile_to_elf_contracts_o2(Forms) ->
-    Pfx = xa_rt_stream_prefix(),
-    xa_compile_stream_opts3(Forms, Pfx, nil, nil, nil, true, [true, nil, nil]).
-
-%% Full-featured ELF64 entrypoint accepting capability specs, shaking, profiling, purity, `-O2`, contracts, and `--trace`.
-% !caps: (!jit !io !try)
-xa_compile_to_elf_full_prof(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn) ->
-    Cspec = xa_parse_caps_spec(CapsStr),
-    Tfn = case (is_list(TraceFn) andalso (al_len(TraceFn) > 0)) of
-        true -> TraceFn;
-        false -> nil
-    end,
-    Cflags = case (al_truthy(Contracts) orelse
-        (not (Cspec =:= nil orelse Cspec =:= [])) orelse
-        (not (Tfn =:= nil orelse Tfn =:= []))) of
-        true -> [Contracts, Cspec, nil, Tfn];
-        false -> nil
-    end,
-    Pfx = xa_rt_stream_prefix(),
-    xa_compile_stream_opts3(Forms, Pfx, Shk, Prof, Pure, O2, Cflags).
-
-%% ELF64 compilation entrypoint with capability, shaking, purity, `-O2`, contracts, and `--trace` flags (profiling off).
-% !caps: (!jit !io !try)
-xa_compile_to_elf_full(Forms, CapsStr, Shk, Pure, O2, Contracts, TraceFn) ->
-    xa_compile_to_elf_full_prof(Forms, CapsStr, Shk, nil, Pure, O2, Contracts, TraceFn).
-
-%% ELF64 compilation entrypoint with capability, shaking, purity, `-O2`, and contracts flags (profiling and tracing off).
-% !caps: (!jit !io !try)
-xa_compile_to_elf_caps(Forms, CapsStr, Shk, Pure, O2, Contracts) ->
-    xa_compile_to_elf_full(Forms, CapsStr, Shk, Pure, O2, Contracts, nil).
-
-%% Compile forms at `-O1` and serialize the resulting ELF64 image to a lowercase hex string.
-% !caps: (!jit !io !try)
-xa_compile_to_elf_hex_str(Forms) ->
-    Packed = xa_compile_to_elf_packed(Forms),
-    xa_chunks_to_hex_loop(al_cdr(Packed), nil).
-
-%% Compile forms via non-streaming user IR against a pre-relaxed runtime prefix into an ELF64 image.
-% !caps: (!jit !io !try)
-xa_compile_pfx(Forms, Pfx) ->
-    Uir = xa_build_user_ir(Forms),
-    xa_emit_elf_pfx(Pfx, al_car(Uir), al_cdr(Uir), 180224).
 
 %% Dispatch AArch64 W^X JIT compilation to the AIR AArch64 backend.
 % !caps: (!jit !io !try)
@@ -5133,14 +1787,14 @@ xa_compile_air_x64_to_jit(Forms, Symalist, Jitvbase) ->
 xa_compile_air_x64_to_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps).
 
-%% Find the two runtime architecture markers without building a throwaway assembler label map.
-%% AArch64 takes precedence if both markers are present, just as in the legacy table lookup.
+%% Find the JIT host's runtime architecture marker in its `rt_jit_symtab` alist: `air-a64` (AArch64 takes precedence
+%% if both markers are present), `air-x64`, or nil when the table carries neither marker.
 xa_jit_host_kind(Symalist, AirX64P) ->
     case (Symalist =:= nil orelse Symalist =:= []) of
         true ->
             case al_truthy(AirX64P) of
                 true -> 'air-x64';
-                false -> legacy
+                false -> nil
             end;
         false ->
             Nm = al_car(al_car(Symalist)),
@@ -5153,36 +1807,14 @@ xa_jit_host_kind(Symalist, AirX64P) ->
             end
     end.
 
-%% Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase`, routed by the host runtime's
-%% `rt_jit_symtab` marker. Only the legacy path needs an assembler label map here.
+%% W^X JIT entry the runtime looks up by name: compile user forms into a relocatable code/data payload at `jitvbase`
+%% with the AIR backend matching the host runtime's architecture marker; raises when the host carries no marker.
 % !caps: (!jit !io !try)
 xa_jit_compile(Forms, Symalist, Jitvbase) ->
     case xa_jit_host_kind(Symalist, nil) of
         'air-a64' -> xa_be_a64_compile_jit(Forms, Symalist, Jitvbase);
         'air-x64' -> xa_be_x64_compile_jit(Forms, Symalist, Jitvbase);
-        _ -> Seedtbl = xa_build_sym_tbl_loop(Symalist, nil),
-        Uforms = xa_expand_user_macros(Forms),
-        Mforms = xa_prep_forms_with(Uforms, xa_forms_use_std_p([Uforms])),
-        NoTc = xa_cli_no_typecheck_p(),
-        StrictTc = xa_cli_strict_types_p(),
-        Mod0a = xa_cmod_new(),
-        Mod0 = case (al_truthy(NoTc) orelse al_truthy(StrictTc)) of
-            true -> xa_cmod_upd(Mod0a, ':o2', [nil, nil, nil, xa_cflags_with_tc(nil, NoTc, StrictTc)]);
-            false -> Mod0a
-        end,
-        Mod1 = xa_scan_top_loop_pre(Mforms, Mod0),
-        Mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(Mod1), nil)), nil),
-        Mod1f = xa_infer_fixparams(Mod1s),
-        Mod1ty = xa_infer_types_mod(Mod1f),
-        Inltbl = xa_build_inline_tbl_mod(Mod1ty, nil),
-        Mod1b = xa_cmod_upd(Mod1ty, ':inline', Inltbl),
-        Sst0 = xa_stream_new(0, Seedtbl),
-        Dpr = xa_stream_compile_defuns(xa_cmod_xcmfunord(Mod1b), Mod1b, Jitvbase, Sst0),
-        Ipr = xa_stream_compile_init_as("xa_init_program", al_car(Dpr), Jitvbase, al_cdr(Dpr)),
-        Modf = al_car(Ipr),
-        Sstf = al_cdr(Ipr),
-        Udata = xa_build_user_data(Modf),
-        xa_stream_finish_jit(Sstf, Udata, Jitvbase)
+        _ -> error("xa-jit-compile: the JIT host runtime carries no architecture marker")
     end.
 
 %% Sandbox source shape/cost guard. Compilation runs before fuel applies and the compiler recurses over the
@@ -5318,55 +1950,14 @@ xa_sbx_check_depth(Forms) ->
         false -> true
     end.
 
-%% Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and
-%% no-defmacro rules, routed like `xa-jit-compile` (AIR AArch64, AIR x86-64 on air-m4b hosts, else legacy x86-64).
+%% Sandbox JIT entry the runtime looks up by name: the hardened AIR sandbox compile (AST shape/cost limits, purity,
+%% capability isolation, fuel checks, no defmacro) for the host runtime's architecture, routed like `xa-jit-compile`.
 % !caps: !io
 xa_jit_compile_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     case xa_jit_host_kind(Symalist, nil) of
         'air-a64' -> xa_be_a64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps);
         'air-x64' -> xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps);
-        _ -> Seedtbl = xa_build_sym_tbl_loop(Symalist, nil),
-        Forms = xa_norm_vec_lits(Forms0),
-        _Dchk = xa_sbx_check_depth(Forms),
-        _Chk = xa_check_no_internal_ops(Forms),
-        _Pchk = xa_check_pure_syntax(Forms),
-        _Sbok = xa_sb_validate_ast(Forms),
-        _Nchk = xa_mod_chk_nested_modimp(Forms),
-        Mforms = case al_truthy(xa_mod_has_forms_p(Forms)) of
-            true -> xa_expand_modules(Forms);
-            false -> Forms
-        end,
-        _Nomac = case al_truthy(xa_umac_has_defmacro_p(Mforms)) of
-            true -> error("defmacro is not supported inside xa-jit-sandbox; pre-expand macros first");
-            false -> true
-        end,
-        Expanded = xa_expand_macros_lim(Mforms, 20000),
-        _Dchk2 = xa_sbx_check_depth(Expanded),
-        _Nstd = xa_sb_check_no_std_redef(Expanded),
-        Pforms = xa_append_fast(xa_prep_std_forms(Expanded), Expanded),
-        Cspec = xa_sandbox_caps_spec(Caps),
-        Cf = xa_cflags_with_tc(
-            [nil, Cspec, true],
-            xa_cli_no_typecheck_direct_p(),
-            xa_cli_strict_types_direct_p()
-        ),
-        Mod0a = xa_cmod_new(),
-        Mod0 = xa_cmod_upd(Mod0a, ':pure', true, ':o2', [nil, nil, nil, Cf]),
-        Mod1 = xa_scan_top_loop(Pforms, Mod0),
-        Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(Mod1), true)),
-        Mod1s = xa_shake_mod(Mod1u, nil),
-        Mod1c = xa_check_caps_mod(Mod1s),
-        Mod1f = xa_infer_fixparams(Mod1c),
-        Mod1ty = xa_infer_types_mod(Mod1f),
-        Inltbl = nil,
-        Mod1b = xa_cmod_upd(Mod1ty, ':inline', Inltbl),
-        Sst0 = xa_stream_new(0, Seedtbl),
-        Dpr = xa_stream_compile_defuns(xa_cmod_xcmfunord(Mod1b), Mod1b, Jitvbase, Sst0),
-        Ipr = xa_stream_compile_init_as("xa_init_program", al_car(Dpr), Jitvbase, al_cdr(Dpr)),
-        Modf = al_car(Ipr),
-        Sstf = al_cdr(Ipr),
-        Udata = xa_build_user_data(Modf),
-        xa_stream_finish_jit(Sstf, Udata, Jitvbase)
+        _ -> error("xa-jit-compile-sandbox: the JIT host runtime carries no architecture marker")
     end.
 
 %% Encode a 5-byte relative `jmp`/`call` in an XAO `.text` stream, emitting a 32-bit relocation when `lbl` is external.
@@ -5943,21 +2534,6 @@ xa_xao_ext_name(Sym) ->
         false -> string:lowercase(Sym)
     end.
 
-%% Emit stdlib runtime-bridge hooks into an XAO unit when forced or when the unit defines `xa-std-parse-lisp`.
-xa_xao_opt_hooks(Mod, Force) ->
-    case al_truthy(Force) of
-        true -> xa_emit_stdlib_hooks_in(Mod);
-        false ->
-            Hit = xa_sb_get("xa-std-parse-lisp", xa_cmod_xcmfuns(Mod)),
-            case (Hit =:= nil orelse Hit =:= []) of
-                true -> Mod;
-                false -> case (al_car(al_cdr(Hit)) > 0) of
-                    true -> xa_emit_stdlib_hooks_in(Mod);
-                    false -> Mod
-                end
-            end
-    end.
-
 %% Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO7` payloads.
 xa_zero_bytes_loop(N, Acc) ->
     case (N =< 0) of
@@ -6007,59 +2583,6 @@ xa_chunks_to_bytes_loop(Xs, Acc) ->
 %% Entry point materializing an assembler chunk list into a contiguous raw binary string.
 xa_chunks_to_bytes(Xs) ->
     xa_chunks_to_bytes_loop(Xs, nil).
-
-%% Decode one ASCII hexadecimal character into its 0..15 nibble value.
-xa_xao6_hex_nib(C) ->
-    case ((C >= 48) andalso (C =< 57)) of
-        true -> al_wrap((C - 48));
-        false -> case ((C >= 97) andalso (C =< 102)) of
-            true -> al_wrap((C - 87));
-            false -> case ((C >= 65) andalso (C =< 70)) of
-                true -> al_wrap((C - 55));
-                false -> error("Invalid hex digit in XAO7")
-            end
-        end
-    end.
-
-%% Decode the trailing `< 4` bytes of a hex string into raw bytes.
-xa_xao6_hex_dec_tail(S, I, End, Acc) ->
-    case (I >= End) of
-        true ->
-            case (Acc =:= nil orelse Acc =:= []) of
-                true -> "";
-                false -> bytes_concat(lists:reverse(Acc))
-            end;
-        false ->
-            Hi = xa_xao6_hex_nib(al_at(S, I)),
-            Lo = xa_xao6_hex_nib(al_at(S, al_wrap((I + 1)))),
-            xa_xao6_hex_dec_tail(
-                S,
-                al_wrap((I + 2)),
-                End,
-                al_cons(bytes_byte((al_wrap((Hi bsl 4)) bor Lo)), Acc)
-            )
-    end.
-
-%% Fast-path decode 8 hex characters at a time into little-endian 32-bit binary chunks.
-xa_xao6_hex_dec_u32(S, I, Lim, End, Acc) ->
-    case (I > Lim) of
-        true -> xa_xao6_hex_dec_tail(S, I, End, Acc);
-        false ->
-            B0 = (al_wrap((xa_xao6_hex_nib(al_at(S, I)) bsl 4)) bor xa_xao6_hex_nib(al_at(S, al_wrap((I + 1))))),
-            B1 = (al_wrap((xa_xao6_hex_nib(al_at(S, al_wrap((I + 2)))) bsl 4)) bor xa_xao6_hex_nib(al_at(S, al_wrap((I + 3))))),
-            B2 = (al_wrap((xa_xao6_hex_nib(al_at(S, al_wrap((I + 4)))) bsl 4)) bor xa_xao6_hex_nib(al_at(S, al_wrap((I + 5))))),
-            B3 = (al_wrap((xa_xao6_hex_nib(al_at(S, al_wrap((I + 6)))) bsl 4)) bor xa_xao6_hex_nib(al_at(S, al_wrap((I + 7))))),
-            W = (B0 bor (al_wrap((B1 bsl 8)) bor (al_wrap((B2 bsl 16)) bor al_wrap((B3 bsl 24))))),
-            xa_xao6_hex_dec_u32(S, al_wrap((I + 8)), Lim, End, al_cons(bytes_u32(W), Acc))
-    end.
-
-%% Decode an even-length hexadecimal string into a raw byte string.
-xa_xao6_hex_decode(S) ->
-    N = al_len(S),
-    case (N =:= 0) of
-        true -> "";
-        false -> xa_xao6_hex_dec_u32(S, 0, al_wrap((N - 8)), N, nil)
-    end.
 
 %% Lexicographically compare two strings byte-by-byte up to `lim`.
 xa_xao6_str_cmp_loop(A, B, I, Lim) ->
@@ -6830,78 +3353,6 @@ end)))),
         ]
     ).
 
-%% Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO7` binary.
-% !caps: (!jit !io !try)
-xa_compile_xao_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P) ->
-    Ifm = xa_xif_pick_item_metas(Ifitems, nil),
-    Mforms = xa_expand_program_if(Forms0, Ifm),
-    _Pchk = xa_check_pure_syntax(Mforms),
-    NoTc = xa_cli_no_typecheck_p(),
-    StrictTc = xa_cli_strict_types_p(),
-    Mod0a = xa_cmod_new(),
-    Mod0b = case (al_truthy(NoTc) orelse al_truthy(StrictTc)) of
-        true -> xa_cmod_upd(Mod0a, ':o2', [nil, nil, nil, xa_cflags_with_tc(nil, NoTc, StrictTc)]);
-        false -> Mod0a
-    end,
-    Mod0 = xa_cmod_upd(Mod0b, ':objpfx', Objid),
-    Mod0e = xa_xao_seed_externs(Extalist, Mod0),
-    Mod1a = xa_xif_scan_unit(Mforms, Objid, Ifitems, Ifm, Mod0e),
-    Mod1 = case (not al_null(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(Mod1a)))) of
-        true -> Mod1a;
-        false -> xa_xao_seed_externs([al_cons("xa-std-proper-list-p", 1)], Mod1a)
-    end,
-    Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(Mod1, nil)),
-    Mod1s0 = xa_shake_mod(Mod1u, nil),
-    Mod1s = case (xa_cmod_xcmfunord(Mod1s0) =:= xa_cmod_xcmfunord(Mod1u)) of
-        true -> Mod1s0;
-        false -> xa_check_fn_caps_mod(Mod1s0, nil)
-    end,
-    Mod1f = xa_infer_fixparams(Mod1s),
-    Mod1ty = xa_infer_types_mod(Mod1f),
-    Inltbl = xa_build_inline_tbl_mod(Mod1ty, nil),
-    Mod1b = xa_cmod_upd(Mod1ty, ':inline', Inltbl),
-    Mod2 = xa_compile_defuns_loop(xa_cmod_xcmfunord(Mod1b), Mod1b),
-    Mod3 = xa_compile_lambdas_loop(Mod2),
-    BtEndLbl = (Objid ++ "xbt_end"),
-    Mod3b = xa_emit(Mod3, label(BtEndLbl)),
-    Mod4 = xa_xao_opt_hooks(Mod3b, Forcehooks),
-    Initlbl = ("xa_init_" ++ Objid),
-    Mod5 = xa_compile_init_program_as(Initlbl, Mod4),
-    Optcode = xa_peephole_for_mod(lists:reverse(xa_cmod_xcmcode(Mod5)), Mod5),
-    Tres0 = case al_truthy(Xao7P) of
-        true -> xa_xao_enc_text_bin(Optcode);
-        false -> xa_xao_enc_text(Optcode)
-    end,
-    UtePr = xa_xao_extract_user_text_end(al_nth(2, Tres0), BtEndLbl, nil),
-    UserTextEnd = al_car(UtePr),
-    Tres = [al_nth(0, Tres0), al_nth(1, Tres0), al_cdr(UtePr), al_nth(3, Tres0)],
-    G2 = xa_emit_data_bigslots(lists:reverse(xa_cmod_xcmbigord(Mod5)), Mod5, nil),
-    G3 = xa_emit_data_quoslots(lists:reverse(xa_cmod_xcmquos(Mod5)), Mod5, G2),
-    G4 = xa_emit_data_symslots(lists:reverse(xa_cmod_xcmsymord(Mod5)), Mod5, G3),
-    Gres = case al_truthy(Xao7P) of
-        true -> xa_xao_enc_data_bin(lists:reverse(G4));
-        false -> xa_xao_enc_data(lists:reverse(G4))
-    end,
-    M1 = xa_emit_data_globs(lists:reverse(xa_cmod_xcmglobord(Mod5)), Mod5, nil),
-    Mres = case al_truthy(Xao7P) of
-        true -> xa_xao_enc_data_bin(lists:reverse(M1));
-        false -> xa_xao_enc_data(lists:reverse(M1))
-    end,
-    C1 = xa_emit_data_symstrs(lists:reverse(xa_cmod_xcmsymord(Mod5)), Mod5, nil),
-    C2 = xa_emit_data_bigstrs(lists:reverse(xa_cmod_xcmbigord(Mod5)), Mod5, C1),
-    C3 = xa_emit_data_strs(lists:reverse(xa_cmod_xcmstrord(Mod5)), Mod5, C2),
-    C4 = xa_rev_prepend(lists:reverse(xa_cmod_xcmdata(Mod5)), C3),
-    C5 = xa_emit_data_fnclos(xa_cmod_xcmfunord(Mod5), Mod5, C4),
-    Cres = case al_truthy(Xao7P) of
-        true -> xa_xao_enc_data_bin(lists:reverse(C5));
-        false -> xa_xao_enc_data(lists:reverse(C5))
-    end,
-    Expnames = xa_export_names_for(Mod5),
-    case al_truthy(Xao7P) of
-        true -> xa_xao7_format(Objid, Initlbl, nil, Tres, Gres, Mres, Cres, Expnames, Mod5, nil, UserTextEnd);
-        false -> xa_xao_format(Objid, Initlbl, Tres, Gres, Mres, Cres, Expnames, Mod5, UserTextEnd)
-    end.
-
 %% Find a user definition owned by the embedded parser/stdlib, not merely a name sharing its prefix.
 xa_xao_std_conflict(Std, Defs) ->
     case (Std =:= nil orelse Std =:= []) of
@@ -6963,46 +3414,6 @@ xa_xao_has_xa_def_p(Forms) ->
                 false -> xa_xao_has_xa_def_p(al_cdr(Forms))
             end
     end.
-
-%% Compile one x86-64 module into text-format `XAO1` object representation.
-% !caps: (!jit !io !try)
-xa_compile_xao_core(Forms0, Objid, Extalist, Forcehooks, Ifitems) ->
-    xa_compile_xao_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, nil).
-
-%% Compile one x86-64 module into compact binary `XAO7` object representation.
-% !caps: (!jit !io !try)
-xa_compile_xao7_core(Forms0, Objid, Extalist, Forcehooks, Ifitems) ->
-    xa_compile_xao_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, true).
-
-%% Compile the standalone x86-64 runtime into a linkable `_runtime` `XAO1` text object.
-xa_compile_rt_xao() ->
-    Rtcode = lists:reverse(xa_rt_emit_all_code_onto(nil)),
-    Rtdata = lists:reverse(xa_rt_emit_all_data_onto(nil)),
-    Tres = xa_xao_enc_text(Rtcode),
-    Gres = [0, "", nil, nil],
-    Mres = [0, "", nil, nil],
-    Cres = xa_xao_enc_data(Rtdata),
-    xa_xao_format("_runtime", "NONE", Tres, Gres, Mres, Cres, nil, xa_cmod_new(), 0).
-
-%% Compile the standalone x86-64 runtime into a linkable `_runtime` `XAO7` binary object.
-xa_compile_rt_xao7() ->
-    Rtcode = lists:reverse(xa_rt_emit_all_code_onto(nil)),
-    Rtdata = lists:reverse(xa_rt_emit_all_data_onto(nil)),
-    Tres = xa_xao_enc_text_bin(Rtcode),
-    Gres = [0, "", nil, nil],
-    Mres = [0, "", nil, nil],
-    Cres = xa_xao_enc_data_bin(Rtdata),
-    xa_xao7_format("_runtime", nil, true, Tres, Gres, Mres, Cres, nil, xa_cmod_new(), nil, 0).
-
-%% Compile the embedded standard library into a linkable `std_` `XAO1` text object with stdlib hooks enabled.
-% !caps: (!jit !io !try)
-xa_compile_stdlib_xao() ->
-    xa_compile_xao_core(xa_std_embedded_forms(), "std_", nil, true, nil).
-
-%% Compile the embedded standard library into a linkable `std_` `XAO7` binary object with stdlib hooks enabled.
-% !caps: (!jit !io !try)
-xa_compile_stdlib_xao7() ->
-    xa_compile_xao7_core(xa_std_embedded_forms(), "std_", nil, true, nil).
 
 %% Validate that every entry of an XAO externs alist is a well-formed `(name . arity|mask-spec)` pair.
 xa_xao_chk_extalist(Xs) ->
@@ -7143,18 +3554,6 @@ xa_xao_unpack_extforms(Extforms) ->
             end
         end
     end.
-
-%% Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO1` text object.
-% !caps: (!jit !io !try)
-xa_compile_xao(Forms, Objid, Extforms) ->
-    U = xa_xao_unpack_extforms(Extforms),
-    xa_compile_xao_core(Forms, Objid, al_car(U), nil, al_cdr(U)).
-
-%% Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO7` binary object.
-% !caps: (!jit !io !try)
-xa_compile_xao7(Forms, Objid, Extforms) ->
-    U = xa_xao_unpack_extforms(Extforms),
-    xa_compile_xao7_core(Forms, Objid, al_car(U), nil, al_cdr(U)).
 
 %% Format AArch64 `(tag offset sym)` relocations as `XAO1` text lines.
 xa_xao_fmt_rels_a64(Rels, Acc) ->
@@ -7576,7 +3975,7 @@ xa_air_xao_x64_flatten_irs(Irs, Mod, Acc) ->
     end.
 
 %% Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
-%% accumulator, using M4b's buffer-based quote emitter so AIR XAO7 init never reaches the legacy code generator.
+%% accumulator, using M4b's buffer-based quote emitter for AIR XAO7 init.
 xa_air_xao_x64_quotes_buf(Wquos, Qenv, Acc) ->
     case (Wquos =:= nil orelse Wquos =:= []) of
         true -> Acc;
@@ -8614,7 +5013,7 @@ xa_xif_chk_known_type(Rawt, Stypes, Fntpset, Name) ->
         false -> error(("Link error: interface of " ++ (Name ++ (" references unknown type " ++ xa_std_format_sexp(Rawt)))))
     end.
 
-%% Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a legacy string-spelled type
+%% Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a string-spelled type
 %% (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
 xa_xif_sanitize_params(Ps, Stypes, Fntpset, Name, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
@@ -8765,10 +5164,6 @@ xa_xif_apply_sig_if(Name, Stub0, Ifm, Mod) ->
         false -> xa_scan_record_fneff(Sname, Fneff, Fneffdecl, Mod6)
     end.
 
-%% Wrapper registering a single `xif-sig` stub without sibling type-alias metas.
-xa_xif_apply_sig(Name, Stub, Mod) ->
-    xa_xif_apply_sig_if(Name, Stub, nil, Mod).
-
 %% Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
 xa_xif_put_extft(Name, Ptypes, Rtype, Hastyp, Mod) ->
     case (al_truthy(Hastyp) orelse (not (Rtype =:= 0))) of
@@ -8893,10 +5288,6 @@ xa_xif_pre_mark_gen(Items, Ifm, Mod) ->
             false -> Mod
         end
     end.
-
-%% Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
-xa_xif_apply_sigs(Items, Mod) ->
-    xa_xif_apply_sigs_loop(Items, xa_xif_pick_item_metas(Items, nil), Mod).
 
 %% Expand built-in macros (`struct`/`data`/type aliases) against sibling metas, enforce reserved stdlib names on
 %% expanded defs (unless compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
@@ -9069,85 +5460,33 @@ xa_uxd_eval_caps_ok_p(Caps) ->
 xa_uxd_absolute_path_p(Path) ->
     (is_list(Path) andalso (al_len(Path) > 0) andalso (al_at(Path, 0) =:= 47)).
 
-%% Backend a `compile-v2` request selects: its optional 15th element ("elf" or "air-m4b"), "elf" for the 13- and
-%% 14-element forms, or nil for any other value.
-xa_uxd_req_backend(Req) ->
-    B = xa_nth_safe(14, Req),
-    case ((B =:= nil orelse B =:= []) orelse (B =:= "elf")) of
-        true -> "elf";
-        false -> case (B =:= "air-m4b") of
-            true -> "air-m4b";
-            false -> nil
-        end
-    end.
-
-%% Validate a 13-, 14- or 15-element `compile-v2` daemon request (compiler binary fingerprint, a backend this daemon
-%% serves: `elf` needs the legacy daemon, `legacy-p`) and read/parse its source or manifest.
+%% Validate a 13- or 14-element `compile-v2` daemon request (compiler binary fingerprint and absolute paths) and
+%% read/parse its source or manifest.
 % !caps: !fs
-xa_uxd_read_compile_req(Req, Fingerprint, LegacyP) ->
+xa_uxd_read_compile_req(Req, Fingerprint) ->
     Rlen = xa_list_len(Req),
-    Backend = xa_uxd_req_backend(Req),
-    case (((not (Rlen =:= 13)) andalso (not (Rlen =:= 14)) andalso (not (Rlen =:= 15))) orelse
+    case (((not (Rlen =:= 13)) andalso (not (Rlen =:= 14))) orelse
         (not (al_nth(11, Req) =:= Fingerprint))) of
         true -> al_cons(nil, "bad compile request or compiler identity mismatch");
-        false -> case (Backend =:= nil orelse Backend =:= []) of
-            true -> al_cons(nil, "unsupported compile backend");
-            false -> case ((Backend =:= "elf") andalso (not al_truthy(LegacyP))) of
-                true -> al_cons(nil, "backend elf unavailable: this daemon serves --backend air-m4b only");
-                false -> SrcPath = al_nth(1, Req),
-                OutPath = al_nth(2, Req),
-                IsMan = al_nth(9, Req),
-                case (al_null(xa_uxd_absolute_path_p(SrcPath)) orelse
-                    al_null(xa_uxd_absolute_path_p(OutPath)) orelse
-                    al_null(xa_uxd_absolute_path_p(al_nth(12, Req)))) of
-                    true -> al_cons(nil, "bad compile paths");
-                    false -> case al_truthy(IsMan) of
-                        true -> xa_uxd_read_manifest(SrcPath, al_nth(12, Req));
-                        false -> case al_null(xa_uxd_regfile_p(SrcPath)) of
-                            true -> al_cons(nil, "file not found");
-                            false -> al_cons(true, xa_std_parse_lisp(read_file(SrcPath)))
-                        end
-                    end
+        false -> SrcPath = al_nth(1, Req),
+        OutPath = al_nth(2, Req),
+        IsMan = al_nth(9, Req),
+        case (al_null(xa_uxd_absolute_path_p(SrcPath)) orelse
+            al_null(xa_uxd_absolute_path_p(OutPath)) orelse
+            al_null(xa_uxd_absolute_path_p(al_nth(12, Req)))) of
+            true -> al_cons(nil, "bad compile paths");
+            false -> case al_truthy(IsMan) of
+                true -> xa_uxd_read_manifest(SrcPath, al_nth(12, Req));
+                false -> case al_null(xa_uxd_regfile_p(SrcPath)) of
+                    true -> al_cons(nil, "file not found");
+                    false -> al_cons(true, xa_std_parse_lisp(read_file(SrcPath)))
                 end
             end
         end
     end.
 
-%% Compile pre-macro-expanded forms for a daemon `compile-v2` request against the cached runtime prefix and write the ELF output.
-% !caps: !fs
-xa_uxd_handle_compile_pre(Forms, Req, Pfx) ->
-    OutPath = al_nth(2, Req),
-    Caps = al_nth(3, Req),
-    Shk = al_nth(4, Req),
-    Pure = al_nth(5, Req),
-    O2 = al_nth(6, Req),
-    Contracts = al_nth(7, Req),
-    TraceFn = al_nth(8, Req),
-    Prof = al_nth(10, Req),
-    TcRaw = xa_nth_safe(13, Req),
-    StrictTc = (TcRaw =:= strict),
-    NoTc = ((not al_truthy(StrictTc)) andalso (not (TcRaw =:= nil orelse TcRaw =:= []))),
-    Cspec = case (Caps =:= nil orelse Caps =:= []) of
-        true -> nil;
-        false -> xa_parse_caps_spec(Caps)
-    end,
-    Tfn = case (is_list(TraceFn) andalso (al_len(TraceFn) > 0)) of
-        true -> TraceFn;
-        false -> nil
-    end,
-    Cflags0 = case (al_truthy(Contracts) orelse
-        (not (Cspec =:= nil orelse Cspec =:= [])) orelse
-        (not (Tfn =:= nil orelse Tfn =:= []))) of
-        true -> [Contracts, Cspec, nil, Tfn];
-        false -> nil
-    end,
-    Cflags = xa_cflags_with_tc(Cflags0, NoTc, StrictTc),
-    Packed = xa_compile_stream_opts3_pre(Forms, Pfx, Shk, Prof, Pure, O2, Cflags),
-    _ = xa_write_elf_raw(OutPath, Packed),
-    ("OK " ++ (al_str(al_car(Packed)) ++ "\n")).
-
-%% Compile pre-macro-expanded forms for an `air-m4b` daemon request through the portable M4b pipeline (request caps,
-%% shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold `alien --backend air-m4b` build) and write the ELF.
+%% Compile pre-macro-expanded forms for a daemon `compile-v2` request through the AIR x86-64 pipeline (request caps,
+%% shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold `alien` build) and write the ELF.
 % !caps: (!jit !try !fs)
 xa_uxd_handle_compile_air(Forms, Req) ->
     Caps = al_nth(3, Req),
@@ -9195,38 +5534,13 @@ xa_uxd_err_text(V) ->
 xa_uxd_err_line(V) ->
     ("ERR " ++ (xa_uxd_one_line(xa_uxd_err_text(V)) ++ "\n")).
 
-%% Compile a prepared `air-m4b` request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
+%% Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
 % !caps: (!jit !try !fs)
 xa_uxd_compile_air_reply(Req, Forms) ->
     Res = al_try(fun() -> xa_uxd_handle_compile_air(Forms, Req) end),
     case (al_at(Res, 0) =:= ok) of
         true -> al_at(Res, 1);
         false -> xa_uxd_err_line(al_at(Res, 1))
-    end.
-
-%% Compile a prepared `elf` request against the legacy runtime prefix `pfx` (built under `xa-try` on the first `elf`
-%% request), reply, and return the prefix boxed in a list so the daemon keeps it warm for later `elf` requests.
-% !caps: (!try !fs !net)
-xa_uxd_compile_elf_reply(Cfd, Req, Forms, Pfx) ->
-    Pres = case (Pfx =:= nil orelse Pfx =:= []) of
-        true -> al_try(fun() -> xa_rt_stream_prefix() end);
-        false -> al_vec([ok, Pfx])
-    end,
-    case (not (al_at(Pres, 0) =:= ok)) of
-        true ->
-            _ = xa_uxd_reply_close(Cfd, xa_uxd_err_line(al_at(Pres, 1))),
-            [nil];
-        false ->
-            P = al_at(Pres, 1),
-            Res = al_try(fun() -> xa_uxd_handle_compile_pre(Forms, Req, P) end),
-            _ = xa_uxd_reply_close(
-                Cfd,
-                case (al_at(Res, 0) =:= ok) of
-                    true -> al_at(Res, 1);
-                    false -> xa_uxd_err_line(al_at(Res, 1))
-                end
-            ),
-            [P]
     end.
 
 %% Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
@@ -9367,11 +5681,6 @@ xa_uxd_eval_tc_mode(Line) ->
             end
     end.
 
-%% Inspect a raw daemon `(eval ...)` wire line to check whether its optional 8th element requests `--no-typecheck`.
-% -spec xa_uxd_eval_no_tc_p(string()) -> boolean().
-xa_uxd_eval_no_tc_p(Line) ->
-    (xa_uxd_eval_tc_mode(Line) =:= true).
-
 %% Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
 % !caps: (!exec !net)
 % -spec xa_uxd_handle_eval(any(), string()) -> any().
@@ -9391,11 +5700,11 @@ xa_uxd_handle_eval(Cfd, Line) ->
         false -> xa_uxd_reply_close(Cfd, "ERR eval worker failed or exceeded a resource limit\n")
     end.
 
-%% Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try` (`legacy-p`: this
-%% daemon also serves `elf`), read its sources and expand user macros: `(t req . forms)` or `(nil . err-msg)`.
+%% Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
+%% and expand user macros: `(t req . forms)` or `(nil . err-msg)`.
 % !caps: (!try !fs !jit)
-% -spec xa_uxd_prep_compile(string(), any(), any()) -> any().
-xa_uxd_prep_compile(Line, Fingerprint, LegacyP) ->
+% -spec xa_uxd_prep_compile(string(), any()) -> any().
+xa_uxd_prep_compile(Line, Fingerprint) ->
     Pres = xa_std_parse_lisp_try(Line),
     case (not (al_at(Pres, 0) =:= ok)) of
         true -> al_cons(nil, "parse error");
@@ -9407,7 +5716,7 @@ xa_uxd_prep_compile(Line, Fingerprint, LegacyP) ->
                 true -> al_cons(nil, "bad compile request");
                 false ->
                     Req = al_car(Parsed),
-                    Rres = al_try(fun() -> xa_uxd_read_compile_req(Req, Fingerprint, LegacyP) end),
+                    Rres = al_try(fun() -> xa_uxd_read_compile_req(Req, Fingerprint) end),
                     case (not (al_at(Rres, 0) =:= ok)) of
                         true -> al_cons(nil, xa_uxd_err_text(al_at(Rres, 1)));
                         false -> case al_null(al_car(al_at(Rres, 1))) of
@@ -9422,34 +5731,29 @@ xa_uxd_prep_compile(Line, Fingerprint, LegacyP) ->
             end
     end.
 
-%% Handle the backend-neutral daemon commands of one request line (`(ping)`, `(identity)`, `(flavor)` (the backend the
-%% daemon compiles: "elf" or "air-m4b"), `(eval ...)`, oversized and unknown requests reply and return t; `(quit)`
-%% replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
+%% Handle the control commands of one request line (`(ping)`, `(identity)`, `(eval ...)`, oversized and unknown
+%% requests reply and return t; `(quit)` replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
 % !caps: (!exec !net)
-xa_uxd_dispatch_control(Cfd, Line, Fingerprint, Flavor) ->
+xa_uxd_dispatch_control(Cfd, Line, Fingerprint) ->
     case (Line =:= "(ping)") of
         true -> _ = xa_uxd_reply_close(Cfd, "PONG\n"),
         true;
         false -> case (Line =:= "(identity)") of
             true -> _ = xa_uxd_reply_close(Cfd, ("PONG " ++ (Fingerprint ++ "\n"))),
             true;
-            false -> case (Line =:= "(flavor)") of
-                true -> _ = xa_uxd_reply_close(Cfd, ("FLAVOR " ++ (Flavor ++ "\n"))),
-                true;
-                false -> case (Line =:= "(quit)") of
-                    true -> _ = xa_uxd_reply_close(Cfd, "BYE\n"),
-                    nil;
-                    false -> case (al_len(Line) > 65535) of
-                        true -> _ = xa_uxd_reply_close(Cfd, "ERR daemon request too large\n"),
+            false -> case (Line =:= "(quit)") of
+                true -> _ = xa_uxd_reply_close(Cfd, "BYE\n"),
+                nil;
+                false -> case (al_len(Line) > 65535) of
+                    true -> _ = xa_uxd_reply_close(Cfd, "ERR daemon request too large\n"),
+                    true;
+                    false -> case al_truthy(string_eq_at(Line, 0, "(eval ")) of
+                        true -> _ = xa_uxd_handle_eval(Cfd, Line),
                         true;
-                        false -> case al_truthy(string_eq_at(Line, 0, "(eval ")) of
-                            true -> _ = xa_uxd_handle_eval(Cfd, Line),
-                            true;
-                            false -> case al_truthy(string_eq_at(Line, 0, "(compile-v2 ")) of
-                                true -> compile;
-                                false -> _ = xa_uxd_reply_close(Cfd, "ERR unknown command\n"),
-                                true
-                            end
+                        false -> case al_truthy(string_eq_at(Line, 0, "(compile-v2 ")) of
+                            true -> compile;
+                            false -> _ = xa_uxd_reply_close(Cfd, "ERR unknown command\n"),
+                            true
                         end
                     end
                 end
@@ -9457,15 +5761,14 @@ xa_uxd_dispatch_control(Cfd, Line, Fingerprint, Flavor) ->
         end
     end.
 
-%% Route one portable-daemon request: control and eval commands plus `air-m4b` compiles (an `elf` compile is refused,
-%% so the client falls back to a cold compile); returns nil after `(quit)`.
+%% Route one daemon request: control and eval commands plus compiles; returns nil after `(quit)`.
 % !caps: (!exec !net !try !fs !jit)
 xa_uxd_dispatch_air(Cfd, Line, Fingerprint) ->
-    Ctl = xa_uxd_dispatch_control(Cfd, Line, Fingerprint, "air-m4b"),
+    Ctl = xa_uxd_dispatch_control(Cfd, Line, Fingerprint),
     case (not (Ctl =:= compile)) of
         true -> Ctl;
         false ->
-            Pr = xa_uxd_prep_compile(Line, Fingerprint, nil),
+            Pr = xa_uxd_prep_compile(Line, Fingerprint),
             _ = xa_uxd_reply_close(
                 Cfd,
                 case al_truthy(al_car(Pr)) of
@@ -9476,28 +5779,6 @@ xa_uxd_dispatch_air(Cfd, Line, Fingerprint) ->
             true
     end.
 
-%% Route one legacy-daemon request like `xa-uxd-dispatch-air`, also serving `elf` compiles against the lazily built
-%% legacy runtime prefix `pfx`; returns nil after `(quit)`, else the (possibly new) prefix boxed in a list.
-% !caps: (!exec !net !try !fs !jit)
-xa_uxd_dispatch(Cfd, Line, Pfx, Fingerprint) ->
-    Ctl = xa_uxd_dispatch_control(Cfd, Line, Fingerprint, "elf"),
-    case (Ctl =:= nil orelse Ctl =:= []) of
-        true -> nil;
-        false -> case (not (Ctl =:= compile)) of
-            true -> [Pfx];
-            false -> Pr = xa_uxd_prep_compile(Line, Fingerprint, true),
-            case al_null(al_car(Pr)) of
-                true -> _ = xa_uxd_reply_close(Cfd, xa_uxd_err_line(al_cdr(Pr))),
-                [Pfx];
-                false -> case (xa_uxd_req_backend(al_car(al_cdr(Pr))) =:= "air-m4b") of
-                    true -> _ = xa_uxd_reply_close(Cfd, xa_uxd_compile_air_reply(al_car(al_cdr(Pr)), al_cdr(al_cdr(Pr)))),
-                    [Pfx];
-                    false -> xa_uxd_compile_elf_reply(Cfd, al_car(al_cdr(Pr)), al_cdr(al_cdr(Pr)), Pfx)
-                end
-            end
-        end
-    end.
-
 %% Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0.
 % !caps: (!net !fs)
 xa_uxd_shutdown(Lfd, SockPath) ->
@@ -9505,7 +5786,7 @@ xa_uxd_shutdown(Lfd, SockPath) ->
     _2 = sys_unlink(SockPath),
     0.
 
-%% Accept loop of the portable warm daemon: serve one bounded request line per connection until `(quit)`.
+%% Accept loop of the warm compile daemon: serve one bounded request line per connection until `(quit)`.
 % !caps: (!exec !net !try !fs !jit)
 xa_uxd_loop_air(Lfd, SockPath, Fingerprint) ->
     Cfd = unix_accept(Lfd),
@@ -9523,27 +5804,6 @@ xa_uxd_loop_air(Lfd, SockPath, Fingerprint) ->
             end
     end.
 
-%% Accept loop of the legacy warm daemon, threading the lazily built legacy runtime prefix `pfx` between requests.
-% !caps: (!exec !net !try !fs !jit)
-xa_uxd_loop(Lfd, SockPath, Pfx, Fingerprint) ->
-    Cfd = unix_accept(Lfd),
-    case (Cfd =:= nil orelse Cfd =:= []) of
-        true -> xa_uxd_shutdown(Lfd, SockPath);
-        false ->
-            Line = unix_read_line_bounded(Cfd, 65535, 2000),
-            case ((Line =:= nil orelse Line =:= []) orelse (al_len(Line) =:= 0)) of
-                true ->
-                    _ = unix_close(Cfd),
-                    xa_uxd_loop(Lfd, SockPath, Pfx, Fingerprint);
-                false ->
-                    St = xa_uxd_dispatch(Cfd, Line, Pfx, Fingerprint),
-                    case (St =:= nil orelse St =:= []) of
-                        true -> xa_uxd_shutdown(Lfd, SockPath);
-                        false -> xa_uxd_loop(Lfd, SockPath, al_car(St), Fingerprint)
-                    end
-            end
-    end.
-
 %% Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime`.
 % !caps: !exec
 xa_uxd_self_fingerprint() ->
@@ -9555,8 +5815,8 @@ xa_uxd_self_fingerprint() ->
             al_sub(Fp, 0, (al_len(Fp) - 1))
     end.
 
-%% Portable warm compiler daemon (`alien --backend air-m4b --daemon-start`): listens on `sock-path` and serves
-%% `air-m4b` compiles, evals and control requests with zero legacy x86-64 codegen.
+%% Warm compiler daemon (`alien --daemon-start`): listens on `sock-path` and serves AIR x86-64 compiles, evals and
+%% control requests.
 % !caps: (!exec !net !try !fs !jit)
 xa_unix_daemon_serve_air(SockPath) ->
     Fingerprint = xa_uxd_self_fingerprint(),
@@ -9565,50 +5825,6 @@ xa_unix_daemon_serve_air(SockPath) ->
         true -> error(("unix-listen failed: " ++ SockPath));
         false -> xa_uxd_loop_air(Lfd, SockPath, Fingerprint)
     end.
-
-%% Legacy warm compiler daemon (`alien --daemon-start`): like `xa-unix-daemon-serve-air`, plus `elf` compiles against
-%% the legacy runtime prefix, built on the first `elf` request.
-% !caps: (!exec !net !try !fs !jit)
-xa_unix_daemon_serve(SockPath) ->
-    Fingerprint = xa_uxd_self_fingerprint(),
-    Lfd = unix_listen(SockPath),
-    case (Lfd =:= nil orelse Lfd =:= []) of
-        true -> error(("unix-listen failed: " ++ SockPath));
-        false -> xa_uxd_loop(Lfd, SockPath, nil, Fingerprint)
-    end.
-
-%% Tail-recursive generic list filter retaining elements satisfying `pred` in original order.
-% -spec xa_comp_filter_list(xa_comp_pred(A), list(A), list(A)) -> list(A).
-xa_comp_filter_list(Pred, Xs, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            X = al_car(Xs),
-            case al_truthy(Pred(X)) of
-                true -> xa_comp_filter_list(Pred, al_cdr(Xs), al_cons(X, Acc));
-                false -> xa_comp_filter_list(Pred, al_cdr(Xs), Acc)
-            end
-    end.
-
-%% Predicate recognizing embedded `xa-std-*` stdlib function names.
-% -spec xa_comp_std_funname_p(string()) -> boolean().
-xa_comp_std_funname_p(Nm) ->
-    ((al_len(Nm) >= 7) andalso (al_sub(Nm, 0, 7) =:= "xa-std-")).
-
-%% Predicate recognizing non-stdlib (user/compiler) function names.
-% -spec xa_comp_user_funname_p(string()) -> boolean().
-xa_comp_user_funname_p(Nm) ->
-    (not al_truthy(xa_comp_std_funname_p(Nm))).
-
-%% Filter module function names to exclude embedded `xa-std-*` stdlib functions for Lean 4 IR export.
-% -spec xa_filter_user_funnames(xa_comp_str_list(), xa_comp_str_list()) -> xa_comp_str_list().
-xa_filter_user_funnames(Names, Acc) ->
-    xa_comp_filter_list(fun xa_comp_user_funname_p/1, Names, Acc).
-
-%% Filter module function names to keep only embedded `xa-std-*` stdlib functions for Lean 4 IR export.
-% -spec xa_filter_std_funnames(xa_comp_str_list(), xa_comp_str_list()) -> xa_comp_str_list().
-xa_filter_std_funnames(Names, Acc) ->
-    xa_comp_filter_list(fun xa_comp_std_funname_p/1, Names, Acc).
 
 %% Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed).
 xa_lean_nat(N) ->
@@ -9696,7 +5912,9 @@ xa_lean_push_shiftimm(Op, Dst, Imm, Acc) ->
 xa_lean_push_movimm(Dst, Imm, Acc) ->
     al_cons(xa_cat4(".movImm64 ", xa_lean_nat(Dst), " ", xa_lean_int(Imm)), Acc).
 
-%% Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations.
+%% Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations
+%% (`setcc r8` / `movzx r32, r8` / `bswap r32` as one-register `.regReg`; `lea` with base+index*2^scale+disp32 as `.sibOp`;
+%% `vmovapd ymm, ymm` as a two-register `.vexOp`; `mov qword gs:[disp32], imm32` as a base-0 `.memImm32`).
 xa_lean_inst_checks(Ins, Va, Tbl, Acc) ->
     Op = al_car(Ins),
     case Op of
@@ -9705,9 +5923,9 @@ xa_lean_inst_checks(Ins, Va, Tbl, Acc) ->
             true -> xa_lean_push_invalid(47, Acc);
             false -> Acc
         end;
-        AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 37; AlCase_2 =:= 56; AlCase_2 =:= 69; AlCase_2 =:= 78; AlCase_2 =:= 139; AlCase_2 =:= 79; AlCase_2 =:= 80; AlCase_2 =:= 82; AlCase_2 =:= 83; AlCase_2 =:= 84; AlCase_2 =:= 85; AlCase_2 =:= 86; AlCase_2 =:= 87; AlCase_2 =:= 88; AlCase_2 =:= 89; AlCase_2 =:= 90; AlCase_2 =:= 91; AlCase_2 =:= 92; AlCase_2 =:= 93; AlCase_2 =:= 94; AlCase_2 =:= 99; AlCase_2 =:= 100; AlCase_2 =:= 101; AlCase_2 =:= 102; AlCase_2 =:= 116; AlCase_2 =:= 117; AlCase_2 =:= 118; AlCase_2 =:= 119; AlCase_2 =:= 132; AlCase_2 =:= 133; AlCase_2 =:= 152; AlCase_2 =:= 153; AlCase_2 =:= 154; AlCase_2 =:= 156; AlCase_2 =:= 158; AlCase_2 =:= 159; AlCase_2 =:= 160; AlCase_2 =:= 163 -> xa_lean_push_regreg(Op, al_nth(1, Ins), al_nth(2, Ins), Acc);
-        AlCase_3 when AlCase_3 =:= 2; AlCase_3 =:= 14; AlCase_3 =:= 38; AlCase_3 =:= 81; AlCase_3 =:= 95; AlCase_3 =:= 97; AlCase_3 =:= 106; AlCase_3 =:= 111; AlCase_3 =:= 114; AlCase_3 =:= 121; AlCase_3 =:= 126; AlCase_3 =:= 127; AlCase_3 =:= 134; AlCase_3 =:= 135 -> xa_lean_push_regmem(Op, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
-        AlCase_4 when AlCase_4 =:= 3; AlCase_4 =:= 39; AlCase_4 =:= 72; AlCase_4 =:= 73; AlCase_4 =:= 74; AlCase_4 =:= 96; AlCase_4 =:= 98; AlCase_4 =:= 107; AlCase_4 =:= 115; AlCase_4 =:= 122; AlCase_4 =:= 128; AlCase_4 =:= 151 -> xa_lean_push_regmem(Op, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
+        AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 37; AlCase_2 =:= 56; AlCase_2 =:= 69; AlCase_2 =:= 78; AlCase_2 =:= 139; AlCase_2 =:= 79; AlCase_2 =:= 80; AlCase_2 =:= 82; AlCase_2 =:= 83; AlCase_2 =:= 84; AlCase_2 =:= 85; AlCase_2 =:= 86; AlCase_2 =:= 87; AlCase_2 =:= 88; AlCase_2 =:= 89; AlCase_2 =:= 90; AlCase_2 =:= 91; AlCase_2 =:= 92; AlCase_2 =:= 93; AlCase_2 =:= 94; AlCase_2 =:= 99; AlCase_2 =:= 100; AlCase_2 =:= 101; AlCase_2 =:= 102; AlCase_2 =:= 116; AlCase_2 =:= 117; AlCase_2 =:= 118; AlCase_2 =:= 119; AlCase_2 =:= 132; AlCase_2 =:= 133; AlCase_2 =:= 152; AlCase_2 =:= 153; AlCase_2 =:= 154; AlCase_2 =:= 156; AlCase_2 =:= 158; AlCase_2 =:= 159; AlCase_2 =:= 160; AlCase_2 =:= 163; AlCase_2 =:= 168 -> xa_lean_push_regreg(Op, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        AlCase_3 when AlCase_3 =:= 2; AlCase_3 =:= 14; AlCase_3 =:= 38; AlCase_3 =:= 81; AlCase_3 =:= 95; AlCase_3 =:= 97; AlCase_3 =:= 106; AlCase_3 =:= 111; AlCase_3 =:= 114; AlCase_3 =:= 121; AlCase_3 =:= 126; AlCase_3 =:= 127; AlCase_3 =:= 134; AlCase_3 =:= 135; AlCase_3 =:= 143 -> xa_lean_push_regmem(Op, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
+        AlCase_4 when AlCase_4 =:= 3; AlCase_4 =:= 39; AlCase_4 =:= 72; AlCase_4 =:= 73; AlCase_4 =:= 74; AlCase_4 =:= 96; AlCase_4 =:= 98; AlCase_4 =:= 107; AlCase_4 =:= 115; AlCase_4 =:= 122; AlCase_4 =:= 128; AlCase_4 =:= 136; AlCase_4 =:= 144; AlCase_4 =:= 151 -> xa_lean_push_regmem(Op, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
         4 -> xa_lean_push_movimm(al_nth(1, Ins), al_nth(2, Ins), Acc);
         142 -> xa_lean_push_memimm(142, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         5 -> xa_lean_push_br(5, al_nth(2, Ins), (Va + 6), Tbl, Acc);
@@ -9720,9 +5938,9 @@ xa_lean_inst_checks(Ins, Va, Tbl, Acc) ->
         xa_lean_push_br(Op, al_nth(2, Ins), (Va + 7), Tbl, A1);
         17 -> A1_1 = xa_lean_push_regreg(17, al_nth(2, Ins), al_nth(2, Ins), Acc),
         xa_lean_push_br(17, al_nth(1, Ins), (Va + 7), Tbl, A1_1);
-        AlCase_7 when AlCase_7 =:= 18; AlCase_7 =:= 19; AlCase_7 =:= 57; AlCase_7 =:= 58; AlCase_7 =:= 59; AlCase_7 =:= 60; AlCase_7 =:= 61; AlCase_7 =:= 62; AlCase_7 =:= 63; AlCase_7 =:= 64; AlCase_7 =:= 65; AlCase_7 =:= 66; AlCase_7 =:= 67 -> xa_lean_push_regreg(Op, al_nth(1, Ins), al_nth(1, Ins), Acc);
+        AlCase_7 when AlCase_7 =:= 18; AlCase_7 =:= 19; AlCase_7 =:= 57; AlCase_7 =:= 58; AlCase_7 =:= 59; AlCase_7 =:= 60; AlCase_7 =:= 61; AlCase_7 =:= 62; AlCase_7 =:= 63; AlCase_7 =:= 64; AlCase_7 =:= 65; AlCase_7 =:= 66; AlCase_7 =:= 67; AlCase_7 =:= 138 -> xa_lean_push_regreg(Op, al_nth(1, Ins), al_nth(1, Ins), Acc);
         20 -> xa_lean_push_aluimm(20, 0, al_nth(1, Ins), Acc);
-        AlCase_8 when AlCase_8 =:= 34; AlCase_8 =:= 35; AlCase_8 =:= 36 -> xa_lean_push_shiftimm(Op, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        AlCase_8 when AlCase_8 =:= 34; AlCase_8 =:= 35; AlCase_8 =:= 36; AlCase_8 =:= 137 -> xa_lean_push_shiftimm(Op, al_nth(1, Ins), al_nth(2, Ins), Acc);
         40 -> xa_lean_push_sib(40, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), 0, xa_idx_disp(Ins), Acc);
         41 -> xa_lean_push_sib(41, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), 0, xa_idx_disp(Ins), Acc);
         42 -> xa_lean_push_sib(42, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), 2, xa_idx_disp(Ins), Acc);
@@ -9731,11 +5949,24 @@ xa_lean_inst_checks(Ins, Va, Tbl, Acc) ->
         44 -> xa_lean_push_sib(44, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), 3, xa_idx_disp(Ins), Acc);
         45 -> xa_lean_push_sib(45, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), 3, xa_idx_disp(Ins), Acc);
         71 -> xa_lean_push_aluimm(71, al_nth(2, Ins), al_nth(1, Ins), Acc);
-        76 -> xa_lean_push_regreg(76, al_nth(2, Ins), al_nth(3, Ins), Acc);
+        AlCase_9 when AlCase_9 =:= 76; AlCase_9 =:= 145 -> xa_lean_push_regreg(Op, al_nth(2, Ins), al_nth(3, Ins), Acc);
+        148 -> xa_lean_push_sib(
+            148,
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            al_nth(4, Ins),
+            al_nth(5, Ins),
+            Acc
+        );
         77 -> A1_2 = xa_lean_push_regreg(77, al_nth(1, Ins), al_nth(2, Ins), Acc),
         xa_lean_push_aluimm(77, al_nth(1, Ins), al_nth(3, Ins), A1_2);
-        AlCase_9 when AlCase_9 =:= 108; AlCase_9 =:= 109; AlCase_9 =:= 110; AlCase_9 =:= 113; AlCase_9 =:= 123; AlCase_9 =:= 124; AlCase_9 =:= 125; AlCase_9 =:= 129; AlCase_9 =:= 130; AlCase_9 =:= 131; AlCase_9 =:= 161; AlCase_9 =:= 162 -> xa_lean_push_vex(Op, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
-        AlCase_10 when AlCase_10 =:= 112; AlCase_10 =:= 155; AlCase_10 =:= 157 -> xa_lean_push_veximm(Op, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
+        AlCase_10 when AlCase_10 =:= 108; AlCase_10 =:= 109; AlCase_10 =:= 110; AlCase_10 =:= 113; AlCase_10 =:= 123; AlCase_10 =:= 124; AlCase_10 =:= 125; AlCase_10 =:= 129; AlCase_10 =:= 130; AlCase_10 =:= 131; AlCase_10 =:= 161; AlCase_10 =:= 162 -> xa_lean_push_vex(Op, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
+        AlCase_11 when AlCase_11 =:= 112; AlCase_11 =:= 155; AlCase_11 =:= 157 -> xa_lean_push_veximm(Op, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
+        164 -> xa_lean_push_vex(164, al_nth(1, Ins), al_nth(2, Ins), al_nth(2, Ins), Acc);
+        140 -> xa_lean_push_regreg(140, al_nth(2, Ins), al_nth(2, Ins), Acc);
+        141 -> xa_lean_push_regreg(141, al_nth(1, Ins), al_nth(1, Ins), Acc);
+        150 -> xa_lean_push_memimm(150, 0, al_nth(1, Ins), al_nth(2, Ins), Acc);
         _ -> xa_lean_push_invalid(Op, Acc)
     end.
 
@@ -9750,10 +5981,6 @@ xa_lean_collect_ir_raw(Insts, Pos, Vbase, Tbl, Acc) ->
             Nacc = xa_lean_inst_checks(Ins, Va, Tbl, Acc),
             xa_lean_collect_ir_raw(al_cdr(Insts), al_wrap((Pos + Sz)), Vbase, Tbl, Nacc)
     end.
-
-%% Collect Lean 4 `RawEncCheck` items for an IR stream in forward instruction order.
-xa_lean_collect_ir_loop(Insts, Pos, Vbase, Tbl, Acc) ->
-    lists:reverse(xa_lean_collect_ir_raw(Insts, Pos, Vbase, Tbl, Acc)).
 
 %% Collect Lean 4 `RawEncCheck` items for VEX/SIMD, SHA-NI, SIB, and extended runtime instructions emitted by the shared runtime.
 xa_lean_collect_rt_vex_loop(Insts, Pos, Vbase, Tbl, Acc) ->
@@ -9800,127 +6027,6 @@ xa_lean_format_live_ir(Items) ->
     Body = xa_lean_fmt_checks(Items),
     Ftr = "\ntheorem live_ir_encoding_valid :\n    verifyRawIRStream liveIRChecks = true /\\\n    allRawEncBoundsOK liveIRChecks := by\n  have h : verifyRawIRStream liveIRChecks = true := by decide\n  exact And.intro h (verifyRawIRStream_sound liveIRChecks h)\n\n#print axioms live_ir_encoding_valid\n\nend AlienLiveIR\n",
     xa_cat3(Hdr, Body, Ftr).
-
-%% Compile forms separating stdlib (`optstd`) and user (`optuser`) IR + `udata` for Lean 4 live-IR verification.
-% !caps: (!jit !io !try)
-xa_build_user_ir_for_lean(Forms, O2) ->
-    Uforms = xa_expand_user_macros(Forms),
-    Pforms = xa_prep_forms(Uforms),
-    NoTc = xa_cli_no_typecheck_p(),
-    StrictTc = xa_cli_strict_types_p(),
-    Cflags = xa_cflags_with_tc(nil, NoTc, StrictTc),
-    Mod0a = xa_cmod_new(),
-    Xcmo2 = case (al_truthy(O2) orelse (not (Cflags =:= nil orelse Cflags =:= []))) of
-        true -> [O2, nil, nil, Cflags];
-        false -> nil
-    end,
-    Mod0 = xa_cmod_upd(Mod0a, ':o2', Xcmo2),
-    Mod1 = xa_scan_top_loop_pre(Pforms, Mod0),
-    Mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(Mod1, nil)), nil),
-    _Prety = case al_truthy(O2) of
-        true -> xa_o2_precheck_types(Mod1s);
-        false -> nil
-    end,
-    Mod1t = case al_truthy(O2) of
-        true -> al_nth(0, xa_o2_transform_mod_mres_opts(Mod1s, nil, (not (_Prety =:= nil orelse _Prety =:= []))));
-        false -> Mod1s
-    end,
-    Mod1f = xa_infer_fixparams(Mod1t),
-    Mod1ty = xa_infer_types_mod(Mod1f),
-    Inltbl = xa_build_inline_tbl_mod(Mod1ty, O2),
-    Mod1b = xa_cmod_upd(Mod1ty, ':inline', Inltbl),
-    Allnames = xa_cmod_xcmfunord(Mod1b),
-    Unames = xa_filter_user_funnames(Allnames, nil),
-    Snames = case (Unames =:= nil orelse Unames =:= []) of
-        true -> nil;
-        false -> xa_filter_std_funnames(Allnames, nil)
-    end,
-    Cnames = case (Unames =:= nil orelse Unames =:= []) of
-        true -> Allnames;
-        false -> Unames
-    end,
-    Mods1 = xa_compile_defuns_loop(Snames, Mod1b),
-    Mods2 = xa_compile_lambdas_loop(Mods1),
-    Mods3 = case (Snames =:= nil orelse Snames =:= []) of
-        true -> Mods2;
-        false -> xa_emit_stdlib_hooks_in(Mods2)
-    end,
-    Rawstd = xa_append_fast(lists:reverse(xa_cmod_xcmcode(Mods3)), lists:reverse(xa_cmod_xcmcold(Mods3))),
-    Optstd = xa_peephole_for_mod(Rawstd, Mods3),
-    Modu0 = xa_cmod_upd(Mods3, ':code', nil, ':cold', nil),
-    Mod2 = xa_compile_defuns_loop(Cnames, Modu0),
-    Mod3 = xa_compile_lambdas_loop(Mod2),
-    Mod3h = case (Snames =:= nil orelse Snames =:= []) of
-        true -> xa_emit_stdlib_hooks_in(Mod3);
-        false -> Mod3
-    end,
-    Mod4 = xa_compile_init_program(Mod3h),
-    Rawuser = xa_append_fast(lists:reverse(xa_cmod_xcmcode(Mod4)), lists:reverse(xa_cmod_xcmcold(Mod4))),
-    Optuser = xa_peephole_for_mod(Rawuser, Mod4),
-    Udata = xa_build_user_data(Mod4),
-    [Optstd, Optuser, Udata].
-
-%% Relax full runtime, stdlib, user code, and data sections to compute exact VAs and emit a Lean 4 verification file.
-% !caps: (!jit !io !try)
-xa_dump_ir_lean_core(Forms, O2) ->
-    Pfx = xa_rt_build_prefix(),
-    Rtrcode = al_car(Pfx),
-    Rtend = al_nth(1, Pfx),
-    Rttbl = al_nth(2, Pfx),
-    Rtdata = al_nth(3, Pfx),
-    Uir = xa_build_user_ir_for_lean(Forms, O2),
-    Optstd = al_car(Uir),
-    Optuser = al_nth(1, Uir),
-    Udata = al_nth(2, Uir),
-    Srel = xa_relax_code_chunk(Optstd, Rtend, 4194304, Rttbl),
-    Stdend = al_car(Srel),
-    Tbls = al_nth(1, Srel),
-    Urel = xa_relax_code_chunk(Optuser, Stdend, 4194304, Tbls),
-    Codeend = al_car(Urel),
-    Tbl1 = al_nth(1, Urel),
-    Rcode = al_nth(2, Urel),
-    Rtnorm = xa_norm_insts(Rtdata),
-    Unorm = xa_norm_insts(Udata),
-    Dataoff = xa_page_align(Codeend),
-    Datavaddr = (4194304 + Dataoff),
-    P1rd = xa_pass1_loop(Rtnorm, 0, Datavaddr, Tbl1),
-    Rtdsz = al_car(P1rd),
-    P1ud = xa_pass1_loop(Unorm, Rtdsz, Datavaddr, al_cdr(P1rd)),
-    Datasz = al_car(P1ud),
-    Tbl2 = al_cdr(P1ud),
-    Bsspad = xa_align8_pad(Datasz),
-    Bssvaddr = ((Datavaddr + Datasz) + Bsspad),
-    Fulltbl = xa_lbl_put("xa_bss_base", Bssvaddr, Tbl2),
-    _Th1 = nil,
-    _Th2 = xa_lean_collect_rt_vex_loop(Rtrcode, 176, 4194304, Fulltbl, _Th1),
-    _Th3 = xa_lean_collect_ir_raw(Rcode, Stdend, 4194304, Fulltbl, _Th2),
-    _Th4 = xa_lean_collect_ir_raw(Unorm, Rtdsz, Datavaddr, Fulltbl, _Th3),
-    _Th5 = lists:reverse(_Th4),
-    xa_lean_format_live_ir(_Th5).
-
-%% Generate a Lean 4 live-IR encoding proof module for forms compiled at `-O1`.
-% !caps: (!jit !io !try)
-xa_dump_ir_lean(Forms) ->
-    xa_dump_ir_lean_core(Forms, nil).
-
-%% Generate a Lean 4 live-IR encoding proof module for forms compiled at `-O2`.
-% !caps: (!jit !io !try)
-xa_dump_ir_lean_o2(Forms) ->
-    xa_dump_ir_lean_core(Forms, true).
-
-%% Compile forms at `-O1` and write the generated Lean 4 live-IR verification module to `out-path`.
-% !caps: (!fs-rw !jit !io !try)
-xa_dump_ir_lean_to(Forms, OutPath) ->
-    Src = xa_dump_ir_lean_core(Forms, nil),
-    _ = write_file(OutPath, Src),
-    "OK".
-
-%% Compile forms at `-O2` and write the generated Lean 4 live-IR verification module to `out-path`.
-% !caps: (!fs-rw !jit !io !try)
-xa_dump_ir_lean_o2_to(Forms, OutPath) ->
-    Src = xa_dump_ir_lean_core(Forms, true),
-    _ = write_file(OutPath, Src),
-    "OK".
 
 %% Escape backslashes, quotes, and control characters when serializing IR string operands to S-expressions.
 xa_ir_sexp_esc_loop(S, I, Start, N, Acc) ->
@@ -10043,34 +6149,6 @@ xa_ir_sexp_list(Insts) ->
         true -> "()";
         false -> xa_ir_sexp_list_loop(Insts, ["(\n"])
     end.
-
-%% Build `(xa-ir-dump <o2?> <std-ir> <user-ir>)` S-expression text for differential and encoder tooling.
-% !caps: (!jit !io !try)
-xa_dump_ir_sexp_core(Forms, O2) ->
-    Uir = xa_build_user_ir_for_lean(Forms, O2),
-    Optstd = xa_norm_insts(al_car(Uir)),
-    Optuser = xa_norm_insts(al_nth(1, Uir)),
-    Flag = case al_truthy(O2) of
-        true -> "t";
-        false -> "nil"
-    end,
-    Sstd = xa_ir_sexp_list(Optstd),
-    Susr = xa_ir_sexp_list(Optuser),
-    xa_cat5(xa_cat3("(xa-ir-dump ", Flag, "\n"), Sstd, "\n", Susr, ")\n").
-
-%% Dump `-O1` compiled IR as S-expressions to `out-path`.
-% !caps: (!fs-rw !jit !io !try)
-xa_dump_ir_sexp_to(Forms, OutPath) ->
-    Src = xa_dump_ir_sexp_core(Forms, nil),
-    _ = write_file(OutPath, Src),
-    "OK".
-
-%% Dump `-O2` compiled IR as S-expressions to `out-path`.
-% !caps: (!fs-rw !jit !io !try)
-xa_dump_ir_sexp_o2_to(Forms, OutPath) ->
-    Src = xa_dump_ir_sexp_core(Forms, true),
-    _ = write_file(OutPath, Src),
-    "OK".
 
 %% Assemble a raw code-IR instruction list directly into a minimal packed ELF64 binary (used by encoder/oracle tests).
 xa_assemble_raw_ir_elf(Codeinsts) ->
@@ -10260,10 +6338,6 @@ xa_umac_chk_no_xam_pre_only(Stk) ->
                 end
             end
     end.
-
-%% Reject every `__xam_*` symbol anywhere in user source before macro expansion.
-xa_umac_chk_no_xam_loop(Stk) ->
-    xa_umac_chk_no_xam_in(Stk, nil).
 
 %% Recognize a capability annotation symbol starting with `!` (such as `!fs` or `!net`).
 xa_umac_cap_atom_p(X) ->
@@ -10710,10 +6784,6 @@ xa_umac_index_helpers_in(Forms, Vmap, Tmap, AllowPre) ->
             end
     end.
 
-%% Wrapper around `xa-umac-index-helpers-in` disallowing `__xam_p*` placeholder names.
-xa_umac_index_helpers(Forms, Vmap) ->
-    xa_umac_index_helpers_in(Forms, Vmap, nil, nil).
-
 %% Add one parameter or binding symbol (ignoring `&rest`) into a lexical-shadowing AVL set for macro dependency analysis.
 xa_umac_bind_one_avl(P, Lex) ->
     S = case (is_list(P) andalso P =/= []) of
@@ -10987,16 +7057,6 @@ xa_umac_scan_eval_syms(Stk, Out) ->
                     end
                 end
             end
-    end.
-
-%% Check whether any symbol in a list matches an active macro name in `mset`.
-xa_umac_syms_hit_mset_p(Syms, Mset) ->
-    case (Syms =:= nil orelse Syms =:= []) of
-        true -> nil;
-        false -> case (not al_null(xa_avl_get(al_car(Syms), Mset))) of
-            true -> true;
-            false -> xa_umac_syms_hit_mset_p(al_cdr(Syms), Mset)
-        end
     end.
 
 %% Collect all symbols appearing anywhere (including inside quotes/types/vectors) in an AST subtree.
@@ -12135,20 +8195,6 @@ xa_umac_run_pass_h(Forms, StartId, PassNum, AllowPre, Hset, Left) ->
         end
     end.
 
-%% Run macro-expansion waves returning `(t . expanded-forms)` or `(nil . err-msg)` without exposing the helper set.
-% !caps: !jit
-xa_umac_run_pass_in(Forms, StartId, PassNum, AllowPre, Left) ->
-    R = xa_umac_run_pass_h(Forms, StartId, PassNum, AllowPre, nil, Left),
-    case al_truthy(al_car(R)) of
-        true -> al_cons(true, al_car(al_cdr(R)));
-        false -> R
-    end.
-
-%% Standard macro-expansion wave driver starting with the full per-compilation fuel budget.
-% !caps: !jit
-xa_umac_run_pass(Forms, StartId, PassNum) ->
-    xa_umac_run_pass_in(Forms, StartId, PassNum, nil, xa_umac_total_fuel()).
-
 %% Exception-safe (`xa-try`) variant of `xa-umac-run-pass-h` used by the compiler daemon so bad macros never crash the server.
 % !caps: (!try !jit)
 xa_umac_run_pass_try_h(Forms, StartId, PassNum, Hset, Left) ->
@@ -12202,15 +8248,6 @@ end);
                 end
             end
         end
-    end.
-
-%% Exception-safe macro-expansion wave driver returning `(t . expanded-forms)` or `(nil . err-msg)`.
-% !caps: (!try !jit)
-xa_umac_run_pass_try(Forms, StartId, PassNum, Left) ->
-    R = xa_umac_run_pass_try_h(Forms, StartId, PassNum, nil, Left),
-    case al_truthy(al_car(R)) of
-        true -> al_cons(true, al_car(al_cdr(R)));
-        false -> R
     end.
 
 %% macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
@@ -12275,11 +8312,6 @@ xa_expand_user_macros_safe_opts(Forms0, AllowStash, Ifm) ->
                     al_cons(true, Out)
             end
     end.
-
-%% Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune dead private helpers.
-% !caps: !jit
-xa_expand_user_macros_safe(Forms0) ->
-    xa_expand_user_macros_safe_opts(Forms0, nil, nil).
 
 %% Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t . forms)` or `(nil . err-msg)`.
 % !caps: (!try !jit)
@@ -12551,13 +8583,6 @@ xa_fmt_src_loop(Stk, Out, Lp, Rp) ->
                     end
             end
     end.
-
-%% Format a single expanded AST expression as Alien source text.
-xa_fmt_src_sexp(Val) ->
-    Lp = xa_std_lparen(),
-    Rp = xa_std_rparen(),
-    Job = [1 | al_cons(1, Val)],
-    xa_fmt_src_loop([Job], nil, Lp, Rp).
 
 %% Format a sequence of top-level expanded forms separated by blank lines into a source program string.
 xa_fmt_src_prog_loop(Forms, Acc, Lp, Rp) ->
@@ -14409,59 +10434,6 @@ xa_air_drv_join_errs(Errs, Acc) ->
         end
     end.
 
-%% Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool/pvec/future/tup/opt) for AIR def reconstruction.
-xa_air_type_code_to_sym(Tc) ->
-    case ((Tc =:= nil orelse Tc =:= []) orelse
-        (Tc =:= 0) orelse
-        (Tc =:= "bool") orelse
-        (Tc =:= "pvec") orelse
-        (Tc =:= "future")) of
-        true -> nil;
-        false -> case (Tc =:= 1) of
-            true -> i64;
-            false -> case is_list(Tc) of
-                true -> case (((al_len(Tc) >= 7) andalso (al_sub(Tc, 0, 7) =:= "struct:")) orelse
-                    ((al_len(Tc) >= 4) andalso (al_sub(Tc, 0, 4) =:= "adt:")) orelse
-                    ((al_len(Tc) >= 5) andalso (al_sub(Tc, 0, 4) =:= "tup:")) orelse
-                    ((al_len(Tc) >= 5) andalso (al_sub(Tc, 0, 4) =:= "opt:"))) of
-                    true -> nil;
-                    false -> al_sym(Tc)
-                end;
-                false -> nil
-            end
-        end
-    end.
-
-%% Linear membership test for a string in a capability list.
-xa_air_in_str_list_p(S, Xs) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> nil;
-        false -> case (S =:= al_car(Xs)) of
-            true -> true;
-            false -> xa_air_in_str_list_p(S, al_cdr(Xs))
-        end
-    end.
-
-%% Synthesize an explicit S-expression runtime type-check predicate for a struct, ADT, or `pvec` annotation lowered to AIR.
-xa_air_struct_guard_expr(VarSym, Pt, Cmod) ->
-    xa_air_l_cmod_struct_guard_expr(VarSym, Pt, Cmod).
-
-%% Wrap a multi-expression function body list in `(progn ...)` (or return its single expression / `nil`).
-xa_air_body_expr(Body) ->
-    xa_air_l_cmod_body_expr(Body).
-
-%% Wrap a function body with an explicit runtime struct/ADT return-type check when lowering to AIR.
-xa_air_wrap_ret_guard(Body, Rtype, Cmod) ->
-    xa_air_l_cmod_wrap_ret_guard(Body, Rtype, Cmod).
-
-%% Pair and reverse parameter names with their declared types for nested guard wrapping.
-xa_air_rev_param_types(Params, Ptypes, Pacc, Tacc) ->
-    xa_air_l_cmod_rev_param_types(Params, Ptypes, Pacc, Tacc).
-
-%% Wrap a function body in nested `(if guard ... (__xa_b_error ...))` checks for struct/ADT parameter annotations in AIR.
-xa_air_wrap_param_guards_rev(Rparams, Rptypes, Body, Cmod) ->
-    xa_air_l_cmod_wrap_param_guards_rev(Rparams, Rptypes, Body, Cmod).
-
 %% Pick a collision-free synthetic top-level init function name (`__air_top_init[_N]`) not present in `funs`.
 xa_air_pick_top_fn(Funs, Idx) ->
     Cand = case (Idx =:= 0) of
@@ -14485,185 +10457,6 @@ xa_air_pick_top_fn_pfx(Funs, ExtMap, Pfx, Idx) ->
         true -> Cand;
         false -> xa_air_pick_top_fn_pfx(Funs, ExtMap, Pfx, al_wrap((Idx + 1)))
     end.
-
-%% Reattach non-struct/non-ADT type annotations onto parameter names for AIR frontend reconstruction.
-xa_air_rebuild_params(Params, Ptypes, Allowbig, Acc) ->
-    case (Params =:= nil orelse Params =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            P = al_car(Params),
-            Pt = case (is_list(Ptypes) andalso Ptypes =/= []) of
-                true -> al_car(Ptypes);
-                false -> 0
-            end,
-            Tsym = case (al_truthy(Allowbig) andalso (Pt =:= 1)) of
-                true -> nil;
-                false -> xa_air_type_code_to_sym(Pt)
-            end,
-            Item = case (Tsym =:= nil orelse Tsym =:= []) of
-                true -> P;
-                false -> [P, Tsym]
-            end,
-            Npt = case (is_list(Ptypes) andalso Ptypes =/= []) of
-                true -> al_cdr(Ptypes);
-                false -> nil
-            end,
-            xa_air_rebuild_params(al_cdr(Params), Npt, Allowbig, al_cons(Item, Acc))
-    end.
-
-%% Format a list of capability names as `!cap` or `(!cap ...)` syntax for AIR def reconstruction.
-xa_air_caps_to_form(Dcaps, Acc) ->
-    case (Dcaps =:= nil orelse Dcaps =:= []) of
-        true ->
-            Cs = lists:reverse(Acc),
-            case al_null(al_cdr(Cs)) of
-                true -> al_car(Cs);
-                false -> Cs
-            end;
-        false -> xa_air_caps_to_form(al_cdr(Dcaps), al_cons(al_sym(("!" ++ al_car(Dcaps))), Acc))
-    end.
-
-%% Check whether any parameter type in `ptypes` needs a reconstructed struct, ADT, or `pvec` runtime guard.
-xa_air_has_struct_param_p(Ptypes, Cmod) ->
-    case (Ptypes =:= nil orelse Ptypes =:= []) of
-        true -> nil;
-        false ->
-            Pt = al_car(Ptypes),
-            case (is_list(Pt) andalso (not al_null(xa_air_struct_guard_expr(p, Pt, Cmod)))) of
-                true -> true;
-                false -> xa_air_has_struct_param_p(al_cdr(Ptypes), Cmod)
-            end
-    end.
-
-%% Reconstruct a standalone typed, capability-annotated, guard-wrapped, optionally traced `(def ...)` form for AIR lowering.
-xa_air_reconstruct_def(Fname, Frec, Cmod) ->
-    case (Fname =:= "xa-std-lparen") of
-        true -> [def, al_sym(Fname), nil, xa_std_lparen()];
-        false -> case (Fname =:= "xa-std-rparen") of
-            true -> [def, al_sym(Fname), nil, xa_std_rparen()];
-            false -> Oparams0 = al_nth(2, Frec),
-            Body0 = al_nth(3, Frec),
-            Obody1 = case (Body0 =:= nil orelse Body0 =:= []) of
-                true -> [nil];
-                false -> Body0
-            end,
-            Tt = xa_cmod_typtbl(Cmod),
-            Ftypes = case (Tt =:= nil orelse Tt =:= []) of
-                true -> nil;
-                false -> al_car(Tt)
-            end,
-            Fthit = case (Ftypes =:= nil orelse Ftypes =:= []) of
-                true -> nil;
-                false -> xa_sb_get(Fname, Ftypes)
-            end,
-            Ptypes = case (Fthit =:= nil orelse Fthit =:= []) of
-                true -> nil;
-                false -> al_car(al_cdr(Fthit))
-            end,
-            Rtype = case (Fthit =:= nil orelse Fthit =:= []) of
-                true -> 0;
-                false -> al_cdr(al_cdr(Fthit))
-            end,
-            GuardP = case xa_air_l_cmod_has_struct_param_p(Ptypes, Cmod) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    (not al_null(xa_air_struct_guard_expr('__air_ret', Rtype, Cmod)))
-            end,
-            RenameP = case al_truthy(GuardP) of true -> xa_air_l_cmod_any_reserved_param_p(Oparams0); false -> nil end,
-            Params0 = case al_truthy(RenameP) of
-                true -> xa_air_l_cmod_guard_fresh_params(Oparams0, 0, nil);
-                false -> Oparams0
-            end,
-            Body1 = case al_truthy(RenameP) of
-                true -> [['let' | al_cons(xa_trace_param_bnds(Oparams0, Params0, nil), Obody1)]];
-                false -> Obody1
-            end,
-            Body2 = xa_air_wrap_ret_guard(Body1, Rtype, Cmod),
-            Tfn = xa_cmod_trace_fn(Cmod),
-            TracedP = xa_trace_matches_p(Tfn, Fname),
-            Tr = case al_truthy(TracedP) of
-                true -> xa_maybe_trace_fn(Fname, Params0, Body2, Cmod);
-                false -> al_cons(Params0, Body2)
-            end,
-            UseParams = al_car(Tr),
-            Body3 = al_cdr(Tr),
-            Body = case al_null(xa_air_l_cmod_has_struct_param_p(Ptypes, Cmod)) of
-                true -> Body3;
-                false ->
-                    Rp = xa_air_rev_param_types(UseParams, Ptypes, nil, nil),
-                    xa_air_wrap_param_guards_rev(al_car(Rp), al_cdr(Rp), Body3, Cmod)
-            end,
-            Allowbig = xa_body_is_raw_i64_ctor_p(Fname, Obody1, Cmod),
-            Tparams = xa_air_rebuild_params(UseParams, Ptypes, Allowbig, nil),
-            Rsym = case ((Rtype =:= 1) andalso al_truthy(xa_body_is_raw_i64_ref_p(Obody1))) of
-                true -> nil;
-                false -> case ((Rtype =:= 0) andalso (xa_cmod_declared_retcnt(Fname, Cmod) =:= 1)) of
-                    true -> any;
-                    false -> xa_air_type_code_to_sym(Rtype)
-                end
-            end,
-            Fncaps = xa_cmod_fncaps(Cmod),
-            Chit = case (Fncaps =:= nil orelse Fncaps =:= []) of
-                true -> nil;
-                false -> xa_sb_get(Fname, Fncaps)
-            end,
-            Cspec = case ((Chit =:= nil orelse Chit =:= []) orelse al_null(al_cdr(Chit))) of
-                true -> nil;
-                false -> al_cdr(Chit)
-            end,
-            Dcaps0 = case (Cspec =:= nil orelse Cspec =:= []) of
-                true -> nil;
-                false -> al_car(Cspec)
-            end,
-            NeedIo = case (not (Tfn =:= nil orelse Tfn =:= [])) of
-                true ->
-                    case TracedP of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            ((al_len(Fname) < 7) orelse (not (al_sub(Fname, 0, 7) =:= "xa-std-")))
-                    end;
-                false -> nil
-            end,
-            Dcaps = case (al_truthy(NeedIo) andalso al_null(xa_air_in_str_list_p("io", Dcaps0))) of
-                true -> al_cons("io", Dcaps0);
-                false -> Dcaps0
-            end,
-            Tail1 = case (Dcaps =:= nil orelse Dcaps =:= []) of
-                true -> Body;
-                false -> al_cons(xa_air_caps_to_form(Dcaps, nil), Body)
-            end,
-            Tail2 = case (Rsym =:= nil orelse Rsym =:= []) of
-                true -> Tail1;
-                false -> ['->' | al_cons(Rsym, Tail1)]
-            end,
-            [def | [al_sym(Fname) | al_cons(Tparams, Tail2)]]
-        end
-    end.
-
-%% Reconstruct all top-level function definitions from a scanned `cmod` in declaration order for AIR lowering.
-xa_air_reconstruct_defs_loop(Names, Cmod, Acc) ->
-    case (Names =:= nil orelse Names =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            Fname = al_car(Names),
-            Fhit = xa_sb_get(Fname, xa_cmod_xcmfuns(Cmod)),
-            case (Fhit =:= nil orelse Fhit =:= []) of
-                true -> xa_air_reconstruct_defs_loop(al_cdr(Names), Cmod, Acc);
-                false ->
-                    xa_air_reconstruct_defs_loop(
-                        al_cdr(Names),
-                        Cmod,
-                        al_cons(xa_air_reconstruct_def(Fname, al_cdr(Fhit), Cmod), Acc)
-                    )
-            end
-    end.
-
-%% Reconstruct the full list of top-level defs and init expressions from a `cmod` for AIR lowering.
-xa_air_reconstruct_forms(Cmod) ->
-    xa_append_fast(
-        xa_air_reconstruct_defs_loop(xa_cmod_xcmfunord(Cmod), Cmod, nil),
-        xa_cmod_xcmtops(Cmod)
-    ).
 
 %% Build a map from function name to `(fn-label clo-label arity)` for AIR code generation.
 xa_air_build_fn_lbl_map_loop(Names, Cmod, Acc) ->
@@ -14755,7 +10548,8 @@ xa_air_collect_user_roots(Names, Locals, Acc) ->
             )
     end.
 
-%% Set bit flags indicating which runtime-to-stdlib hooks (`parse-lisp`, `format-program`, `map-keys`, `eval`/`xa-jit-*`, `pvec`) a symbol needs.
+%% Set bit flags indicating which runtime-to-stdlib hooks (`parse-lisp`, `format-program`, `map-keys`, `eval`/`xa-jit-*`, `pvec`) a
+%% symbol needs; 64 marks a direct reference to an embedded stdlib function (`xa-std-*`), which needs the stdlib embedded.
 xa_air_hook_mask_sym(Sn0, Mask) ->
     Sn = xa_bi_name(Sn0),
     case (Sn =:= "parse-lisp") of
@@ -14774,7 +10568,10 @@ xa_air_hook_mask_sym(Sn0, Mask) ->
                                 al_truthy(xa_air_extra_pub_std_p(Sn)) orelse
                                 (Sn =:= "unquote-splicing")) of
                                 true -> (Mask bor 32);
-                                false -> Mask
+                                false -> case ((al_len(Sn) >= 7) andalso (al_sub(Sn, 0, 7) =:= "xa-std-")) of
+                                    true -> (Mask bor 64);
+                                    false -> Mask
+                                end
                             end
                         end
                     end
@@ -14810,8 +10607,8 @@ xa_air_needed_hook_mask(Forms, NoStdHooksP, HasUserStd) ->
                 nil,
                 0,
                 case al_truthy(NoStdHooksP) of
-                    true -> 32;
-                    false -> 53
+                    true -> 96;
+                    false -> 117
                 end
             )
     end.
@@ -14946,6 +10743,25 @@ xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, N
 %% instead of reading process argv (so it needs no `!io`), and `pre-p` for pre-macro-expanded forms.
 % !caps: (!jit !try)
 xa_air_prep_cmod_tc(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoStdHooksP, TcMode, PreP) ->
+    xa_air_prep_cmod_core(
+        Forms,
+        CapsStr,
+        Shk,
+        Prof,
+        Pure,
+        O2,
+        Contracts,
+        TraceFn,
+        NoStdHooksP,
+        TcMode,
+        PreP,
+        nil
+    ).
+
+%% AIR frontend preparation shared by every x86-64 / AArch64 build; `allow-stash` admits the host actor stash ops
+%% (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only.
+% !caps: (!jit !try)
+xa_air_prep_cmod_core(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoStdHooksP, TcMode, PreP, AllowStash) ->
     Cspec = xa_parse_caps_spec(CapsStr),
     Tfn = case (is_list(TraceFn) andalso (al_len(TraceFn) > 0)) of
         true -> TraceFn;
@@ -14962,7 +10778,7 @@ xa_air_prep_cmod_tc(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoS
     Cflags = xa_cflags_with_tc(Cflags0, NoTc, StrictTc),
     Uforms = case al_truthy(PreP) of
         true -> Forms;
-        false -> xa_expand_user_macros(Forms)
+        false -> xa_expand_user_macros_opts(Forms, AllowStash)
     end,
     HasUserStd = (not al_null(xa_prep_user_std_defs(Uforms, nil))),
     Hmask = xa_air_needed_hook_mask(Uforms, NoStdHooksP, HasUserStd),
@@ -14972,10 +10788,10 @@ xa_air_prep_cmod_tc(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoS
             case HasUserStd of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    ((not (Tfn =:= nil orelse Tfn =:= [])) orelse (not ((Hmask band 32) =:= 0)))
+                    ((not (Tfn =:= nil orelse Tfn =:= [])) orelse (not ((Hmask band 96) =:= 0)))
             end
     end,
-    Pforms = xa_prep_forms_with(Uforms, NeedEmbed),
+    Pforms = xa_prep_forms_opts(Uforms, NeedEmbed, AllowStash),
     StdRoots = xa_air_std_roots(NoStdHooksP, Hmask, Tfn),
     Mod0a = xa_cmod_new(),
     Xcmo2 = case (al_truthy(O2) orelse (not (Cflags =:= nil orelse Cflags =:= []))) of
@@ -15106,14 +10922,6 @@ xa_air_opt_verify_hmod_opts(Sb, Hmod, NoInlineP) ->
 %% Optimize, lower, and verify an AIR-H module with inlining enabled.
 xa_air_opt_verify_hmod(Sb, Hmod) ->
     xa_air_opt_verify_hmod_opts(Sb, Hmod, nil).
-
-%% Lower reconstructed forms into AIR-H and run verified H->L optimization for AIR text emission.
-xa_air_lower_and_opt(Cmod, Rforms, TopFn) ->
-    Lr = xa_air_lower_mod_forms_opts("module", Rforms, TopFn, xa_air_l_cmod_pure_clo_p(Cmod, true)),
-    case al_truthy(xa_air_err_p(Lr)) of
-        true -> error(al_cdr(Lr));
-        false -> xa_air_opt_verify_hmod(xa_cmod_sandbox_p(Cmod), al_cdr(Lr))
-    end.
 
 %% Find the last index `<= i` in `s` whose byte equals `ch`, returning `-1` if absent.
 xa_str_last_byte(S, Ch, I) ->
@@ -15439,6 +11247,110 @@ xa_dump_air_mir_o2_to(Forms, OutPath) ->
 % !caps: (!fs-rw !jit !io !try)
 xa_dump_air_m4b_mir_to(Forms, OutPath) ->
     Src = xa_dump_air_mir_sexp_core(Forms, true, nil),
+    _ = write_file(OutPath, Src),
+    "OK".
+
+%% Compile each AIR-L function through the x86-64 backend as the shipped build does (peephole, normalize), returning
+%% the reversed list of per-function instruction chunks.
+xa_air_lean_code_loop(Funcs, FnLblMap, DataMap, Cmod, Acc) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true -> Acc;
+        false ->
+            Afn = al_car(Funcs),
+            Res = xa_be_x64_compile_fn_opts(Afn, FnLblMap, DataMap, Cmod, nil, true),
+            case al_truthy(xa_air_err_p(Res)) of
+                true -> error(al_cdr(Res));
+                false ->
+                    Payload = al_cdr(Res),
+                    NewCmod = al_nth(1, Payload),
+                    Opt = xa_peephole_for_mod(al_nth(0, Payload), NewCmod),
+                    xa_air_lean_code_loop(al_cdr(Funcs), FnLblMap, DataMap, NewCmod, al_cons(xa_norm_insts(Opt), Acc))
+            end
+    end.
+
+%% Concatenate reversed per-function chunks into one forward instruction stream.
+xa_air_lean_concat_rev(Chunks, Acc) ->
+    case (Chunks =:= nil orelse Chunks =:= []) of
+        true -> Acc;
+        false -> xa_air_lean_concat_rev(al_cdr(Chunks), xa_append_fast(al_car(Chunks), Acc))
+    end.
+
+%% Record every string operand of insts as a referenced name and every `(0 lbl)` as a defined label, returning
+%% `(refs . defs)` sets (non-label strings such as condition codes are harmless extra references).
+xa_air_lean_label_sets(Insts, Refs, Defs) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> al_cons(Refs, Defs);
+        false ->
+            Ins = al_car(Insts),
+            case ((al_car(Ins) =:= 0) andalso is_list(al_nth(1, Ins))) of
+                true -> xa_air_lean_label_sets(al_cdr(Insts), Refs, xa_sb_put(al_nth(1, Ins), true, Defs));
+                false -> xa_air_lean_label_sets(al_cdr(Insts), xa_air_lean_str_ops(al_cdr(Ins), Refs), Defs)
+            end
+    end.
+
+%% Add the string operands of one instruction to the reference set.
+xa_air_lean_str_ops(Ops, Refs) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Refs;
+        false -> case is_list(al_car(Ops)) of
+            true -> xa_air_lean_str_ops(al_cdr(Ops), xa_sb_put(al_car(Ops), true, Refs));
+            false -> xa_air_lean_str_ops(al_cdr(Ops), Refs)
+        end
+    end.
+
+%% Seed the label table with a distinct 16-byte-spaced address past the code region for every referenced name the
+%% stream does not define (runtime routines, data and runtime-template labels), so external branches stay rel32.
+xa_air_lean_seed_ext(Names, Defs, Va, Tbl) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Tbl;
+        false -> case al_truthy(xa_sb_has_p(al_car(Names), Defs)) of
+            true -> xa_air_lean_seed_ext(al_cdr(Names), Defs, Va, Tbl);
+            false -> xa_air_lean_seed_ext(al_cdr(Names), Defs, al_wrap((Va + 16)), xa_lbl_put(al_car(Names), Va, Tbl))
+        end
+    end.
+
+%% Lower forms through the shaken `air-m4b` x86-64 pipeline (`-O1` or `-O2`), relax the user code exactly like the
+%% ELF writer, and render every MIR instruction as a Lean 4 `RawEncCheck` obligation (`.invalidOp` fails closed for
+%% any opcode the model does not cover).
+% !caps: (!jit !io !try)
+xa_dump_air_lean_core(Forms, O2) ->
+    Cmod0 = xa_air_prep_cmod_opts(Forms, "all", true, nil, true, O2, nil, nil, true),
+    TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
+    FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
+    Lr = xa_air_l_lower_mod_cmod_opts(Cmod0, TopFn, ["module", true, nil]),
+    Hmod = case al_truthy(xa_air_err_p(Lr)) of
+        true -> error(al_cdr(Lr));
+        false -> al_cdr(Lr)
+    end,
+    Hfuncs0 = xa_air_mod_funcs(Hmod),
+    FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
+    Cmod0b = xa_air_emit_lam_clos(Hfuncs0, FnLblMap, TopFn, Cmod0),
+    DataMap = xa_air_build_data_map_loop(xa_air_mod_data(Hmod), #{}),
+    Lmod = xa_air_opt_compile_hmod(nil, Hmod),
+    Code = xa_air_lean_concat_rev(
+        xa_air_lean_code_loop(xa_air_mod_funcs(Lmod), FnLblMap, DataMap, Cmod0b, nil),
+        nil
+    ),
+    Sets = xa_air_lean_label_sets(Code, #{}, #{}),
+    Seed = xa_air_lean_seed_ext(maps:keys(al_car(Sets)), al_cdr(Sets), 71303168, nil),
+    Rel = xa_relax_code_chunk(Code, 176, 4194304, Seed),
+    Tbl = al_nth(1, Rel),
+    _Th1 = nil,
+    _Th2 = xa_lean_collect_ir_raw(al_nth(2, Rel), 176, 4194304, Tbl, _Th1),
+    _Th3 = lists:reverse(_Th2),
+    xa_lean_format_live_ir(_Th3).
+
+%% Compile forms through AIR at `-O1` and write the generated Lean 4 live-IR verification module to `out-path`.
+% !caps: (!fs-rw !jit !io !try)
+xa_dump_air_lean_to(Forms, OutPath) ->
+    Src = xa_dump_air_lean_core(Forms, nil),
+    _ = write_file(OutPath, Src),
+    "OK".
+
+%% Compile forms through AIR at `-O2` and write the generated Lean 4 live-IR verification module to `out-path`.
+% !caps: (!fs-rw !jit !io !try)
+xa_dump_air_lean_o2_to(Forms, OutPath) ->
+    Src = xa_dump_air_lean_core(Forms, true),
     _ = write_file(OutPath, Src),
     "OK".
 
@@ -15912,79 +11824,6 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
             ]
     end.
 
-%% Compile the AIR ELF `xa_init_program` routine initializing symbols, bignums, quotes, pure/sandbox hooks, and calling `top-fn`.
-xa_air_compile_init_program(Cmod, TopFn, Sst) ->
-    Initregs = [3, 14, 15],
-    Ctx0 = make_xa_fnctx("", "", nil, nil, 0, 0, nil, nil, nil, nil, nil, Initregs, 0, nil),
-    Qmod0 = xa_cmod_upd(Cmod, ':code', nil, ':cold', nil),
-    Rq = xa_init_quotes_loop(lists:reverse(xa_cmod_xcmquos(Qmod0)), Ctx0, Qmod0),
-    Ctx2 = al_car(Rq),
-    Qmod1 = al_cdr(Rq),
-    Quocode = lists:reverse(xa_cmod_xcmcode(Qmod1)),
-    Smod0 = xa_cmod_upd(Qmod1, ':code', nil),
-    Smod1 = xa_init_syms_loop(lists:reverse(xa_cmod_xcmsymord(Smod0)), Smod0),
-    Smod2 = xa_init_bigs_loop(lists:reverse(xa_cmod_xcmbigord(Smod1)), Smod1),
-    Symbigcode = lists:reverse(xa_cmod_xcmcode(Smod2)),
-    Nslots0 = (3 + xa_fnctx_xfcmaxslot(Ctx2)),
-    Nslots = case ((Nslots0 band 1) =:= 0) of
-        true -> al_wrap((Nslots0 + 1));
-        false -> Nslots0
-    end,
-    Buf = xa_asm(nil, label("xa_init_program")),
-    Buf_1 = xa_emit_sandbox_stackchk(Smod2, Nslots, Buf),
-    Buf_2 = xa_rt_pro_with(Nslots, 0, Buf_1),
-    Buf_3 = xa_emit_sb_sort_hook(Smod2, xa_emit_pure_flag("xa_init_program", 4194304, Smod2, Buf_2)),
-    Buf_4 = xa_rev_prepend(Symbigcode, Buf_3),
-    Buf_5 = xa_rev_prepend(Quocode, Buf_4),
-    Allowskip = al_null(xa_cmod_sandbox_p(Smod2)),
-    Buf_6 = case al_truthy(Allowskip) of
-        true -> xa_asm(Buf_5, call("rt_freeze_const_globals"));
-        false -> Buf_5
-    end,
-    Topcode = case al_null(xa_cmod_xcmtops(Smod2)) of
-        true -> nil;
-        false -> xa_asm(nil, call(("xfn_" ++ TopFn)))
-    end,
-    Tpr = xa_emit_init_topcode(Topcode, Allowskip, Smod2, Buf_6),
-    Smod2b = al_cdr(Tpr),
-    Buf_7 = xa_rt_epi_onto(al_car(Tpr)),
-    Opt = xa_peephole_for_mod(lists:reverse(Buf_7), Smod2b),
-    Sst2 = xa_stream_add_ir(Opt, 4194304, Sst),
-    Smod3 = xa_cmod_upd(Smod2b, ':code', nil),
-    al_cons(Smod3, Sst2).
-
-%% Build a signature-only function header map (checking for duplicate names) for parallel per-function AIR verification.
-xa_air_build_fn_hdr_map_loop(Fns, Fm, Errs) ->
-    case (Fns =:= nil orelse Fns =:= []) of
-        true -> al_cons(Fm, Errs);
-        false ->
-            F = al_car(Fns),
-            Nm = xa_air_fn_name(F),
-            Stub = xa_air_mk_fn(
-                Nm,
-                xa_air_fn_params(F),
-                xa_air_fn_rets(F),
-                xa_air_fn_effects(F),
-                xa_air_fn_caps(F),
-                al_vec([]),
-                #{},
-                #{},
-                #{},
-                xa_air_fn_attrs(F)
-            ),
-            case (not al_null(xa_sb_get(Nm, Fm))) of
-                true -> xa_air_build_fn_hdr_map_loop(al_cdr(Fns), Fm, al_cons(("Duplicate AIR function: " ++ Nm), Errs));
-                false -> xa_air_build_fn_hdr_map_loop(al_cdr(Fns), xa_sb_put(Nm, Stub, Fm), Errs)
-            end
-    end.
-
-%% Concatenate a vector of worker-produced function lists back into a single flat list in chunk order.
-xa_air_par_flatten_vec(V, Idx, AccRev) ->
-    case (Idx >= al_len(V)) of
-        true -> lists:reverse(AccRev);
-        false -> xa_air_par_flatten_vec(V, al_wrap((Idx + 1)), xa_rev_prepend(al_at(V, Idx), AccRev))
-    end.
-
 %% Run AIR-H opt, optional AIR-H verification, H-to-L lowering, and AIR-L opt over one chunk of functions.
 xa_air_par_vhl_list(Fns, DataKinds, Vctx, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
@@ -16004,120 +11843,6 @@ xa_air_par_vhl_list(Fns, DataKinds, Vctx, Acc) ->
             Afn3 = xa_air_opt_l_fn(Afn2),
             xa_air_par_vhl_list(al_cdr(Fns), DataKinds, Vctx, al_cons(Afn3, Acc))
     end.
-
-%% Parallel worker entrypoint running H-opt -> verify -> H2L -> L-opt on one slice of AIR functions.
-xa_air_par_vhl_chunk(Task) ->
-    Fns = al_nth(1, Task),
-    DataKinds = al_nth(2, Task),
-    Vctx = al_nth(3, Task),
-    xa_air_par_vhl_list(Fns, DataKinds, Vctx, nil).
-
-%% Worker inner loop verifying AIR-L functions (when `vctx` is set) and compiling them to x86-64 IR/bytes.
-xa_air_par_opt_compile_chunk_loop(Funcs, FnLblMap, DataMap, Vctx, Mod, FastRaP, Sst, Sdefs, Target) ->
-    case (Funcs =:= nil orelse Funcs =:= []) of
-        true -> [Mod, Sst, Sdefs];
-        false ->
-            Afn = al_car(Funcs),
-            _Vr = case (Vctx =:= nil orelse Vctx =:= []) of
-                true -> nil;
-                false ->
-                    Vr = xa_air_v_verify_fn_opts(Afn, al_nth(0, Vctx), al_nth(1, Vctx), al_nth(2, Vctx), nil),
-                    case al_null(al_car(Vr)) of
-                        true -> error(xa_air_drv_join_errs(al_nth(1, Vr), ""));
-                        false -> nil
-                    end
-            end,
-            Res = xa_be_x64_compile_fn_with_tgt(Afn, FnLblMap, DataMap, Mod, FastRaP, nil, Target),
-            case al_truthy(xa_air_err_p(Res)) of
-                true -> error(al_cdr(Res));
-                false ->
-                    Payload = al_cdr(Res),
-                    IrList = al_nth(0, Payload),
-                    NewMod = al_nth(1, Payload),
-                    Opt = case al_truthy(xa_cmod_sandbox_p(NewMod)) of
-                        true -> xa_peephole_for_mod(IrList, NewMod);
-                        false -> xa_peephole_o2(IrList)
-                    end,
-                    Streamed = xa_par_stream_fn(Opt, Sst, Sdefs),
-                    Nsst = al_car(Streamed),
-                    Nsdefs = al_cdr(Streamed),
-                    xa_air_par_opt_compile_chunk_loop(
-                        al_cdr(Funcs),
-                        FnLblMap,
-                        DataMap,
-                        Vctx,
-                        xa_par_reset_code(NewMod),
-                        FastRaP,
-                        Nsst,
-                        Nsdefs,
-                        Target
-                    )
-            end
-    end.
-
-%% Parallel worker entrypoint combining optional AIR-L verification with x86-64 backend compilation into a packed chunk.
-xa_air_par_opt_compile_chunk(Task) ->
-    BaseId = al_nth(0, Task),
-    ChunkFuncs = al_nth(1, Task),
-    Mod1b = al_nth(2, Task),
-    FnLblMap = al_nth(3, Task),
-    DataMap = al_nth(4, Task),
-    Vctx = al_nth(5, Task),
-    FastRaP = al_nth(6, Task),
-    M0 = xa_cmod_upd(
-        Mod1b,
-        ':code',
-        nil,
-        ':cold',
-        nil,
-        ':id',
-        BaseId,
-        ':lams',
-        nil,
-        ':symord',
-        nil,
-        ':strord',
-        nil,
-        ':bigord',
-        nil,
-        ':quos',
-        nil,
-        ':data',
-        nil
-    ),
-    Target = xa_air_ra_target_x64(),
-    Res = xa_air_par_opt_compile_chunk_loop(
-        ChunkFuncs,
-        FnLblMap,
-        DataMap,
-        Vctx,
-        M0,
-        FastRaP,
-        xa_stream_new(0, nil),
-        nil,
-        Target
-    ),
-    Mf = al_car(Res),
-    Csst = al_nth(1, Res),
-    Sdefs = al_nth(2, Res),
-    Cpos0 = al_car(Csst),
-    Cpad = xa_align16_pad(Cpos0),
-    Cpos = al_wrap((Cpos0 + Cpad)),
-    Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
-    Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
-    [
-        Cpos,
-        al_nth(0, Packed),
-        al_nth(1, Packed),
-        al_nth(2, Packed),
-        Sdefs,
-        xa_cmod_xcmcold(Mf),
-        xa_cmod_xcmsymord(Mf),
-        xa_cmod_xcmstrord(Mf),
-        xa_cmod_xcmbigord(Mf),
-        xa_cmod_xcmquos(Mf),
-        xa_cmod_xcmdata(Mf)
-    ].
 
 %% Partition `items` evenly across `nworkers` tasks with disjoint base IDs for `pmap-vec` execution.
 xa_air_split_chunks_loop(Items, K, Nworkers, Q, R, Id0, IdStep, A1, A2, A3, A4, A5, Acc) ->
@@ -16177,67 +11902,6 @@ xa_air_merge_lower_chunks(ResVec, Idx, FaccRev, DaccRev) ->
             end
     end.
 
-%% Scan top-level forms and lower definitions in 8-way parallel into AIR-H, optionally running cross-function effect fixpoint.
-xa_air_par_lower_mod_opts(Rforms, TopFn, FixEffP) ->
-    Sr = xa_air_l_scan_top_loop(Rforms, #{}, nil, nil, TopFn),
-    case al_truthy(xa_air_err_p(Sr)) of
-        true -> error(al_cdr(Sr));
-        false ->
-            FnSigs = al_nth(0, al_cdr(Sr)),
-            Defs = al_nth(1, al_cdr(Sr)),
-            NDefs = xa_list_len(Defs),
-            Nworkers = 8,
-            Qd = al_div(NDefs, Nworkers),
-            Rd = al_mod(NDefs, Nworkers),
-            Tasks = xa_air_split_chunks_loop(Defs, 0, Nworkers, Qd, Rd, 0, 1000000, FnSigs, TopFn, nil, nil, nil, nil),
-            ResVec = pmap_vec(fun xa_air_par_lower_chunk/1, Tasks),
-            Mpr = xa_air_merge_lower_chunks(ResVec, 0, nil, nil),
-            al_cons(case al_truthy(FixEffP) of
-    true -> xa_air_l_fix_effects(al_car(Mpr));
-    false -> al_car(Mpr)
-end, al_cdr(Mpr))
-    end.
-
-%% Scan a compiled module (`cmod0`) directly and lower definitions in 8-way parallel into AIR-H with optional effect fixpoint.
-xa_air_par_lower_cmod_opts(Cmod0, TopFn, FixEffP) ->
-    Sr = xa_air_l_scan_cmod(Cmod0, TopFn, nil),
-    case al_truthy(xa_air_err_p(Sr)) of
-        true -> error(al_cdr(Sr));
-        false ->
-            FnSigs = al_nth(0, al_cdr(Sr)),
-            Defs = al_nth(1, al_cdr(Sr)),
-            PureCloP = xa_air_l_cmod_pure_clo_p(Cmod0, true),
-            NDefs = xa_list_len(Defs),
-            Nworkers = 8,
-            Qd = al_div(NDefs, Nworkers),
-            Rd = al_mod(NDefs, Nworkers),
-            Tasks = xa_air_split_chunks_loop(
-                Defs,
-                0,
-                Nworkers,
-                Qd,
-                Rd,
-                0,
-                1000000,
-                FnSigs,
-                TopFn,
-                PureCloP,
-                nil,
-                nil,
-                nil
-            ),
-            ResVec = pmap_vec(fun xa_air_par_lower_chunk/1, Tasks),
-            Mpr = xa_air_merge_lower_chunks(ResVec, 0, nil, nil),
-            al_cons(case al_truthy(FixEffP) of
-    true -> xa_air_l_fix_effects(al_car(Mpr));
-    false -> al_car(Mpr)
-end, al_cdr(Mpr))
-    end.
-
-%% Parallel AIR-H module lowering wrapper with cross-function effect fixpoint enabled.
-xa_air_par_lower_mod(Rforms, TopFn) ->
-    xa_air_par_lower_mod_opts(Rforms, TopFn, true).
-
 %% Partition definitions into 8 fused worker tasks carrying disjoint code IDs and data-label ID ranges.
 xa_air_rr_build_fused_loop(Bmap, K, Nworkers, Id0, Cmodp, FnSigs, FnLblMap0, TopFn, Prof, Acc) ->
     case (K >= Nworkers) of
@@ -16272,134 +11936,6 @@ xa_air_rr_build_fused_loop(Bmap, K, Nworkers, Id0, Cmodp, FnSigs, FnLblMap0, Top
 xa_air_split_fused_chunks_loop(Items, K, Nworkers, Q, R, Id0, Cmodp, FnSigs, FnLblMap0, TopFn, Prof, Acc) ->
     Bmap = xa_air_rr_deal_loop(Items, 0, Nworkers, #{}),
     xa_air_rr_build_fused_loop(Bmap, 0, Nworkers, Id0, Cmodp, FnSigs, FnLblMap0, TopFn, Prof, nil).
-
-%% Inner loop of a fused worker: H-opt -> H2L -> L-opt -> optional prof-fid -> x86-64 codegen -> peephole -> stream.
-xa_air_par_fused_chunk_loop(Hfuncs, DataKinds, Funs, TopFn, Prof, FnLblMap, DataMap, Mod, Sst, Sdefs, Target) ->
-    case (Hfuncs =:= nil orelse Hfuncs =:= []) of
-        true -> [Mod, Sst, Sdefs];
-        false ->
-            Afn1 = xa_air_opt_h_fn(al_car(Hfuncs)),
-            Afn2 = xa_air_h2l_fn_with_data(Afn1, DataKinds),
-            Afn3 = xa_air_opt_l_fn(Afn2),
-            Afn4 = case (Prof =:= nil orelse Prof =:= []) of
-                true -> Afn3;
-                false -> xa_air_attach_prof_fid_one(Afn3, Funs, TopFn)
-            end,
-            Res = xa_be_x64_compile_fn_with_tgt(Afn4, FnLblMap, DataMap, Mod, nil, nil, Target),
-            case al_truthy(xa_air_err_p(Res)) of
-                true -> error(al_cdr(Res));
-                false ->
-                    Payload = al_cdr(Res),
-                    IrList = al_nth(0, Payload),
-                    NewMod = al_nth(1, Payload),
-                    Opt = case al_truthy(xa_cmod_sandbox_p(NewMod)) of
-                        true -> xa_peephole_for_mod(IrList, NewMod);
-                        false -> xa_peephole_o2(IrList)
-                    end,
-                    Streamed = xa_par_stream_fn(Opt, Sst, Sdefs),
-                    Nsst = al_car(Streamed),
-                    Nsdefs = al_cdr(Streamed),
-                    xa_air_par_fused_chunk_loop(
-                        al_cdr(Hfuncs),
-                        DataKinds,
-                        Funs,
-                        TopFn,
-                        Prof,
-                        FnLblMap,
-                        DataMap,
-                        xa_par_reset_code(NewMod),
-                        Nsst,
-                        Nsdefs,
-                        Target
-                    )
-            end
-    end.
-
-%% Fused 8-way worker performing lowering, lifted-lambda registration, H/L optimization, and x86-64 codegen in one pass.
-xa_air_par_fused_chunk(Task) ->
-    K = al_nth(0, Task),
-    BaseId = al_nth(1, Task),
-    BaseDid = al_nth(2, Task),
-    ChunkDefs = al_nth(3, Task),
-    Cmodp = al_nth(4, Task),
-    FnSigs = al_nth(5, Task),
-    FnLblMap0 = al_nth(6, Task),
-    TopFn = al_nth(7, Task),
-    Prof = al_nth(8, Task),
-    St0 = xa_air_l_mk_st(FnSigs, #{}, nil, BaseDid),
-    St0a = xa_air_l_st_set_opts(St0, xa_air_l_cmod_pure_clo_p(Cmodp, true), nil, nil, TopFn),
-    Lr = xa_air_l_lower_defs_loop(ChunkDefs, St0a, nil),
-    case al_truthy(xa_air_err_p(Lr)) of
-        true -> error(al_cdr(Lr));
-        false ->
-            Hfuncs = al_car(al_cdr(Lr)),
-            ChunkData = al_cdr(al_cdr(Lr)),
-            DataMap = xa_air_build_data_map_loop(ChunkData, #{}),
-            DataKinds = xa_air_h2l_build_data_kinds(ChunkData, #{}),
-            Objpfx = xa_cat3("_c", al_str(K), "_"),
-            FnLblMap = xa_air_reg_lifted_lams_pfx_loop(Hfuncs, FnLblMap0, Objpfx, 0),
-            M0a = xa_cmod_upd(
-                Cmodp,
-                ':code',
-                nil,
-                ':cold',
-                nil,
-                ':id',
-                BaseId,
-                ':lams',
-                nil,
-                ':symord',
-                nil,
-                ':strord',
-                nil,
-                ':bigord',
-                nil,
-                ':quos',
-                nil,
-                ':data',
-                nil
-            ),
-            M0 = xa_cmod_upd(
-                M0a,
-                ':data',
-                xa_air_emit_lam_clos_loop(Hfuncs, FnLblMap, TopFn, FnLblMap0, xa_cmod_xcmdata(M0a))
-            ),
-            Target = xa_air_ra_target_x64(),
-            Res = xa_air_par_fused_chunk_loop(
-                Hfuncs,
-                DataKinds,
-                xa_cmod_xcmfuns(M0),
-                TopFn,
-                Prof,
-                FnLblMap,
-                DataMap,
-                M0,
-                xa_stream_new(0, nil),
-                nil,
-                Target
-            ),
-            Mf = al_car(Res),
-            Csst = al_nth(1, Res),
-            Sdefs = al_nth(2, Res),
-            Cpos0 = al_car(Csst),
-            Cpad = xa_align16_pad(Cpos0),
-            Cpos = al_wrap((Cpos0 + Cpad)),
-            Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
-            Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
-            [
-                Cpos,
-                al_nth(0, Packed),
-                al_nth(1, Packed),
-                al_nth(2, Packed),
-                Sdefs,
-                xa_cmod_xcmcold(Mf),
-                xa_cmod_xcmsymord(Mf),
-                xa_cmod_xcmstrord(Mf),
-                xa_cmod_xcmbigord(Mf),
-                xa_cmod_xcmquos(Mf),
-                xa_cmod_xcmdata(Mf)
-            ]
-    end.
 
 %% Predicate recognizing the synthetic `top-fn` or its non-user-defined lifted lambdas so they emit after `xa_init_program`.
 xa_air_top_fn_p(Fname, TopFn, Funs) ->
@@ -16528,764 +12064,6 @@ xa_air_append_chunk_code(Cres, Vbase, Sst) ->
     end,
     [al_wrap((Pos0a + Cpos)), Gtbl1, Acc1].
 
-%% Full x86-64 AIR-to-ELF64 compiler choosing fused parallel, split parallel-verified, or sequential pipelines with full flags.
-% !caps: (!jit !io !try)
-xa_compile_air_to_elf_full_prof(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn) ->
-    Cmod0 = xa_air_prep_cmod(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn),
-    TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
-    NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
-    FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
-    Sb = xa_cmod_sandbox_p(Cmod0),
-    VerifyP = case Sb of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            (not al_null(xa_cmod_caps(Cmod0)))
-    end,
-    ParLowerP = ((Sb =:= nil orelse Sb =:= []) andalso (NF0 >= 160)),
-    Pfx = xa_rt_stream_prefix(),
-    Sst0 = al_car(Pfx),
-    Rtdata = al_cdr(Pfx),
-    FastRaP = Sb,
-    Fpr = case (al_truthy(ParLowerP) andalso (VerifyP =:= nil orelse VerifyP =:= [])) of
-        true ->
-            Sr = xa_air_l_scan_cmod(Cmod0, TopFn, nil),
-            case al_truthy(xa_air_err_p(Sr)) of
-                true -> error(al_cdr(Sr));
-                false ->
-                    FnSigs = al_nth(0, al_cdr(Sr)),
-                    DSp = xa_air_split_top_defs(al_nth(1, al_cdr(Sr)), TopFn, nil, nil),
-                    Defs = al_car(DSp),
-                    TopDefs = al_cdr(DSp),
-                    NDefs = xa_list_len(Defs),
-                    Nworkers = 8,
-                    Qd = al_div(NDefs, Nworkers),
-                    Rd = al_mod(NDefs, Nworkers),
-                    Cmodp = xa_par_preintern_loop(
-                        xa_cmod_xcmtops(Cmod0),
-                        xa_par_preintern_defuns(xa_cmod_xcmfunord(Cmod0), Cmod0)
-                    ),
-                    Cmodw = xa_air_strip_cmod_worker(Cmodp, Prof),
-                    Id0 = xa_cmod_xcmid(Cmodp),
-                    Tasks = xa_air_split_fused_chunks_loop(
-                        Defs,
-                        0,
-                        Nworkers,
-                        Qd,
-                        Rd,
-                        Id0,
-                        Cmodw,
-                        FnSigs,
-                        FnLblMap0,
-                        TopFn,
-                        Prof,
-                        nil
-                    ),
-                    ResVec = pmap_vec(fun xa_air_par_fused_chunk/1, Tasks),
-                    TopCres = case (TopDefs =:= nil orelse TopDefs =:= []) of
-                        true -> nil;
-                        false ->
-                            xa_air_par_fused_chunk(
-                                [
-                                    Nworkers,
-                                    (Id0 + ((Nworkers + 1) * 10000000)),
-                                    ((Nworkers + 1) * 1000000),
-                                    TopDefs,
-                                    Cmodw,
-                                    FnSigs,
-                                    FnLblMap0,
-                                    TopFn,
-                                    Prof
-                                ]
-                            )
-                    end,
-                    Pos0 = al_car(Sst0),
-                    Pad0 = xa_align16_pad(Pos0),
-                    Pos0a = al_wrap((Pos0 + Pad0)),
-                    Acc0a = xa_push_nops(Pad0, al_nth(2, Sst0)),
-                    Mpr = xa_par_merge_chunks_opts(
-                        ResVec,
-                        0,
-                        Cmodp,
-                        4194304,
-                        Pos0a,
-                        al_nth(1, Sst0),
-                        Acc0a,
-                        xa_cmod_xcmcold(Cmodp),
-                        xa_cmod_xcmsyms(Cmodp),
-                        xa_cmod_xcmsymord(Cmodp),
-                        xa_cmod_xcmstrs(Cmodp),
-                        xa_cmod_xcmstrord(Cmodp),
-                        xa_cmod_xcmbigs(Cmodp),
-                        xa_cmod_xcmbigord(Cmodp),
-                        xa_cmod_xcmquos(Cmodp),
-                        xa_cmod_xcmdata(Cmodp),
-                        true
-                    ),
-                    Cm1 = case (TopCres =:= nil orelse TopCres =:= []) of
-                        true -> al_car(Mpr);
-                        false -> xa_air_merge_chunk_cmod(TopCres, al_car(Mpr))
-                    end,
-                    [
-                        Cm1,
-                        al_cdr(Mpr),
-                        case (TopCres =:= nil orelse TopCres =:= []) of
-                            true -> nil;
-                            false -> chunk
-                        end,
-                        TopCres
-                    ]
-            end;
-        false ->
-            Lres = case al_truthy(ParLowerP) of
-                true ->
-                    Pr = xa_air_par_lower_cmod_opts(Cmod0, TopFn, VerifyP),
-                    [nil, al_car(Pr), al_cdr(Pr)];
-                false ->
-                    Lr = xa_air_l_lower_mod_cmod_opts(Cmod0, TopFn, ["module", true, nil]),
-                    case al_truthy(xa_air_err_p(Lr)) of
-                        true -> error(al_cdr(Lr));
-                        false ->
-                            Hm = al_cdr(Lr),
-                            [Hm, xa_air_mod_funcs(Hm), xa_air_mod_data(Hm)]
-                    end
-            end,
-            Hmod = al_nth(0, Lres),
-            Hfuncs0 = al_nth(1, Lres),
-            ModData = al_nth(2, Lres),
-            NAirFns = xa_list_len(Hfuncs0),
-            FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
-            Cmod0b = xa_air_emit_lam_clos(Hfuncs0, FnLblMap, TopFn, Cmod0),
-            DataMap = xa_air_build_data_map_loop(ModData, #{}),
-            case ((Sb =:= nil orelse Sb =:= []) andalso (al_truthy(ParLowerP) orelse (NAirFns >= 160))) of
-                true ->
-                    ModAttrs = case al_truthy(VerifyP) of
-                        true -> ["target-independent"];
-                        false -> nil
-                    end,
-                    VDataMap = case al_truthy(VerifyP) of
-                        true ->
-                            DmRes = xa_air_v_build_data_map(ModData, #{}, nil),
-                            case al_null(al_cdr(DmRes)) of
-                                true -> al_car(DmRes);
-                                false -> error(xa_air_drv_join_errs(lists:reverse(al_cdr(DmRes)), ""))
-                            end;
-                        false -> nil
-                    end,
-                    DataKinds = xa_air_h2l_build_data_kinds(ModData, #{}),
-                    VctxH = case al_truthy(VerifyP) of
-                        true ->
-                            FmRes = xa_air_build_fn_hdr_map_loop(Hfuncs0, #{}, nil),
-                            case al_null(al_cdr(FmRes)) of
-                                true -> [ModAttrs, al_car(FmRes), VDataMap];
-                                false -> error(xa_air_drv_join_errs(lists:reverse(al_cdr(FmRes)), ""))
-                            end;
-                        false -> nil
-                    end,
-                    Nworkers_1 = 8,
-                    Q = al_div(NAirFns, Nworkers_1),
-                    R = al_mod(NAirFns, Nworkers_1),
-                    TVhl = xa_air_split_chunks_loop(Hfuncs0, 0, Nworkers_1, Q, R, 0, 1, DataKinds, VctxH, nil, nil, nil, nil),
-                    Lfuncs0 = begin
-                        Lf0 = xa_air_par_flatten_vec(pmap_vec(fun xa_air_par_vhl_chunk/1, TVhl), 0, nil),
-                        case al_truthy(VerifyP) of
-                            true -> xa_air_l_fix_effects(Lf0);
-                            false -> Lf0
-                        end
-                    end,
-                    Lfuncs = case (Prof =:= nil orelse Prof =:= []) of
-                        true -> Lfuncs0;
-                        false -> xa_air_attach_prof_fids_loop(Lfuncs0, xa_cmod_xcmfuns(Cmod0b), TopFn, nil)
-                    end,
-                    FSp = xa_air_split_top_fn(Lfuncs, TopFn, xa_cmod_xcmfuns(Cmod0b), nil, nil),
-                    Vctx = case al_truthy(VerifyP) of
-                        true ->
-                            LfmRes = xa_air_build_fn_hdr_map_loop(Lfuncs, #{}, nil),
-                            case al_null(al_cdr(LfmRes)) of
-                                true -> [ModAttrs, al_car(LfmRes), VDataMap];
-                                false -> error(xa_air_drv_join_errs(lists:reverse(al_cdr(LfmRes)), ""))
-                            end;
-                        false -> nil
-                    end,
-                    Cmodp_1 = xa_air_preintern_data_loop(ModData, Cmod0b),
-                    Cmodw_1 = xa_air_strip_cmod_worker(Cmodp_1, Prof),
-                    Id0_1 = xa_cmod_xcmid(Cmodp_1),
-                    NMain = xa_list_len(al_car(FSp)),
-                    Qm = al_div(NMain, Nworkers_1),
-                    Rm = al_mod(NMain, Nworkers_1),
-                    Tasks_1 = xa_air_split_chunks_loop(
-                        al_car(FSp),
-                        0,
-                        Nworkers_1,
-                        Qm,
-                        Rm,
-                        Id0_1,
-                        10000000,
-                        Cmodw_1,
-                        FnLblMap,
-                        DataMap,
-                        Vctx,
-                        FastRaP,
-                        nil
-                    ),
-                    ResVec_1 = pmap_vec(fun xa_air_par_opt_compile_chunk/1, Tasks_1),
-                    TopCres_1 = case al_null(al_cdr(FSp)) of
-                        true -> nil;
-                        false -> xa_air_par_opt_compile_chunk([(Id0_1 + ((Nworkers_1 + 1) * 10000000)), al_cdr(FSp), Cmodw_1, FnLblMap, DataMap, Vctx, FastRaP])
-                    end,
-                    Pos0_1 = al_car(Sst0),
-                    Pad0_1 = xa_align16_pad(Pos0_1),
-                    Pos0a_1 = al_wrap((Pos0_1 + Pad0_1)),
-                    Acc0a_1 = xa_push_nops(Pad0_1, al_nth(2, Sst0)),
-                    Mpr_1 = xa_par_merge_chunks_opts(
-                        ResVec_1,
-                        0,
-                        Cmodp_1,
-                        4194304,
-                        Pos0a_1,
-                        al_nth(1, Sst0),
-                        Acc0a_1,
-                        xa_cmod_xcmcold(Cmodp_1),
-                        xa_cmod_xcmsyms(Cmodp_1),
-                        xa_cmod_xcmsymord(Cmodp_1),
-                        xa_cmod_xcmstrs(Cmodp_1),
-                        xa_cmod_xcmstrord(Cmodp_1),
-                        xa_cmod_xcmbigs(Cmodp_1),
-                        xa_cmod_xcmbigord(Cmodp_1),
-                        xa_cmod_xcmquos(Cmodp_1),
-                        xa_cmod_xcmdata(Cmodp_1),
-                        true
-                    ),
-                    Cm1_1 = case (TopCres_1 =:= nil orelse TopCres_1 =:= []) of
-                        true -> al_car(Mpr_1);
-                        false -> xa_air_merge_chunk_cmod(TopCres_1, al_car(Mpr_1))
-                    end,
-                    [
-                        Cm1_1,
-                        al_cdr(Mpr_1),
-                        case (TopCres_1 =:= nil orelse TopCres_1 =:= []) of
-                            true -> nil;
-                            false -> chunk
-                        end,
-                        TopCres_1
-                    ];
-                false ->
-                    NoInl = (not (Prof =:= nil orelse Prof =:= [])),
-                    Lmod = case al_truthy(VerifyP) of
-                        true -> xa_air_opt_verify_hmod_opts(Sb, Hmod, NoInl);
-                        false -> xa_air_opt_compile_hmod_opts(nil, Hmod, NoInl)
-                    end,
-                    Lfuncs0_1 = xa_air_mod_funcs(Lmod),
-                    Lfuncs_1 = case (Prof =:= nil orelse Prof =:= []) of
-                        true -> Lfuncs0_1;
-                        false -> xa_air_attach_prof_fids_loop(Lfuncs0_1, xa_cmod_xcmfuns(Cmod0b), TopFn, nil)
-                    end,
-                    FSp_1 = xa_air_split_top_fn(Lfuncs_1, TopFn, xa_cmod_xcmfuns(Cmod0b), nil, nil),
-                    Mpr_2 = xa_air_compile_fns_loop(al_car(FSp_1), FnLblMap, DataMap, Cmod0b, FastRaP, Sst0),
-                    Tpr = xa_air_compile_top_irs(al_cdr(FSp_1), FnLblMap, DataMap, al_car(Mpr_2), FastRaP, nil),
-                    [
-                        al_car(Tpr),
-                        al_cdr(Mpr_2),
-                        case al_null(al_cdr(Tpr)) of
-                            true -> nil;
-                            false -> irs
-                        end,
-                        al_cdr(Tpr)
-                    ]
-            end
-    end,
-    Cmod1 = xa_cmod_upd(al_nth(0, Fpr), ':code', nil),
-    Sst1 = al_nth(1, Fpr),
-    TopKind = al_nth(2, Fpr),
-    TopVal = al_nth(3, Fpr),
-    HmodIr = xa_emit_stdlib_hooks_in(Cmod1),
-    Hpr = xa_stream_flush_mod(HmodIr, 4194304, Sst1),
-    Ipr = xa_air_compile_init_program(al_car(Hpr), TopFn, al_cdr(Hpr)),
-    Modf = al_car(Ipr),
-    SstInit = al_cdr(Ipr),
-    Sstf = case (TopKind =:= chunk) of
-        true -> xa_air_append_chunk_code(TopVal, 4194304, SstInit);
-        false -> case (TopKind =:= irs) of
-            true -> xa_air_stream_irs(TopVal, SstInit);
-            false -> SstInit
-        end
-    end,
-    Udata = xa_build_user_data(Modf),
-    xa_stream_finish_elf(Sstf, Rtdata, Udata, 180224).
-
-%% x86-64 AIR-to-ELF64 entrypoint with caps, shaking, purity, `-O2`, contracts, and `--trace` (profiling off).
-% !caps: (!jit !io !try)
-xa_compile_air_to_elf_full(Forms, CapsStr, Shk, Pure, O2, Contracts, TraceFn) ->
-    xa_compile_air_to_elf_full_prof(Forms, CapsStr, Shk, nil, Pure, O2, Contracts, TraceFn).
-
-%% Default x86-64 AIR-to-ELF64 packed-binary entrypoint (`--caps all`, pure, `-O1`).
-% !caps: (!jit !io !try)
-xa_compile_air_to_elf_packed(Forms) ->
-    xa_compile_air_to_elf_full(Forms, "all", nil, true, nil, nil, nil).
-
-%% Emit minimal static runtime `.data` symbols (`rt_str_empty`, `rt_val_empty_str`, `rt_val_t`) for M4a ELF binaries.
-xa_air_m4a_rt_data() ->
-    lists:reverse(begin
-    _Th1 = xa_asm(nil, align8(), label("m4a_str_t_raw"), ascii("t"), zero_bytes(7)),
-    _Th2 = xa_rt_data_cstr("m4a_fl_dashdash", "--", _Th1),
-    _Th3 = xa_rt_data_cstr("m4a_fl_gcsize", "--gc-size", _Th2),
-    _Th4 = xa_rt_data_cstr("m4a_fl_gcs", "-s", _Th3),
-    _Th5 = xa_rt_data_cstr("m4a_fl_call", "--call", _Th4),
-    _Th6 = xa_rt_data_cstr("m4a_fl_profile", "--profile", _Th5),
-    _Th7 = xa_rt_data_cstr("m4a_fl_profjson", "--profile-json", _Th6),
-    _Th8 = xa_air_m4b_data_tstr("m4a_msg_nl", "\n", _Th7),
-    _Th9 = xa_air_m4b_data_tstr("m4a_msg_bad_call", "Unknown exported function", _Th8),
-    _Th10 = xa_air_m4b_data_tstr("m4a_msg_bad_cli", "Invalid CLI option\n", _Th9),
-    _Th11 = xa_rt_data_q("rt_cli_envp", 0, _Th10),
-    _Th12 = xa_rt_data_q("m4a_opt_call_cstr", 0, _Th11),
-    _Th13 = xa_rt_data_q("m4a_opt_profile", 0, _Th12),
-    _Th14 = xa_rt_data_q("m4a_opt_profjson", 0, _Th13),
-    xa_asm_m4a_tail(_Th14)
-end).
-
-%% Append the M4a static GC-root region (`rt_str_empty`, `rt_val_empty_str`, `m4a_static_roots_start`, `rt_val_t`).
-xa_asm_m4a_tail(Acc) ->
-    xa_asm(
-        Acc,
-        align8(),
-        label("rt_str_empty"),
-        quad_data(6160),
-        quad_data(0),
-        quad_data(0),
-        label("rt_val_empty_str"),
-        quad_data(7),
-        label("m4a_static_roots_start"),
-        label("rt_val_t"),
-        quad_data(7)
-    ).
-
-%% Emit the minimal M4a `_start` bootstrap (parsing `-s`/`--gc-size`, mmap TC+nursery, init, exit) and `rt_gc_entry`.
-xa_air_m4a_trampoline_ir() ->
-    lists:reverse(xa_asm(
-    nil,
-    label("_start"),
-    mov_rm(14, 4, 0),
-    lea_rm(15, 4, 8),
-    mov_rr(2, 14),
-    add_ri(2, 1),
-    shl_ri(2, 3),
-    add_rr(2, 15),
-    mov_ripr("rt_cli_envp", 2),
-    and_ri(4, -16),
-    mov_ri(3, 4194304),
-    mov_ri(8, 1),
-    label(".Lm4a_arg_lp"),
-    cmp_rr(8, 14),
-    jcc("ge", ".Lm4a_arg_dn"),
-    mov_rx64(9, 15, 8),
-    cmp_ri(9, 0),
-    jcc("e", ".Lm4a_arg_dn"),
-    mov_rr(7, 9),
-    lea_rip(6, "m4a_fl_dashdash"),
-    call("m4a_cstr_eq"),
-    cmp_ri(0, 0),
-    jcc("ne", ".Lm4a_arg_dn"),
-    mov_rr(7, 9),
-    lea_rip(6, "m4a_fl_profile"),
-    call("m4a_cstr_eq"),
-    cmp_ri(0, 0),
-    jcc("e", ".Lm4a_arg_pj"),
-    mov_ri(0, 1),
-    mov_ripr("m4a_opt_profile", 0),
-    jmp(".Lm4a_arg_nx"),
-    label(".Lm4a_arg_pj"),
-    mov_rr(7, 9),
-    lea_rip(6, "m4a_fl_profjson"),
-    call("m4a_cstr_eq"),
-    cmp_ri(0, 0),
-    jcc("e", ".Lm4a_arg_cl"),
-    mov_ri(0, 1),
-    mov_ripr("m4a_opt_profile", 0),
-    mov_ripr("m4a_opt_profjson", 0),
-    jmp(".Lm4a_arg_nx"),
-    label(".Lm4a_arg_cl"),
-    mov_rr(7, 9),
-    lea_rip(6, "m4a_fl_call"),
-    call("m4a_cstr_eq"),
-    cmp_ri(0, 0),
-    jcc("e", ".Lm4a_arg_gc"),
-    add_ri(8, 1),
-    cmp_rr(8, 14),
-    jcc("ge", ".Lm4a_bad_cli"),
-    mov_rx64(0, 15, 8),
-    mov_ripr("m4a_opt_call_cstr", 0),
-    jmp(".Lm4a_arg_nx"),
-    label(".Lm4a_arg_gc"),
-    mov_rr(7, 9),
-    lea_rip(6, "m4a_fl_gcsize"),
-    call("m4a_cstr_eq"),
-    cmp_ri(0, 0),
-    jcc("ne", ".Lm4a_arg_sz"),
-    mov_rr(7, 9),
-    lea_rip(6, "m4a_fl_gcs"),
-    call("m4a_cstr_eq"),
-    cmp_ri(0, 0),
-    jcc("e", ".Lm4a_arg_nx"),
-    label(".Lm4a_arg_sz"),
-    add_ri(8, 1),
-    cmp_rr(8, 14),
-    jcc("ge", ".Lm4a_bad_cli"),
-    mov_rx64(9, 15, 8),
-    cmp_ri(9, 0),
-    jcc("e", ".Lm4a_arg_dn"),
-    mov_ri(0, 0),
-    mov_ri(1, 0),
-    label(".Lm4a_num_lp"),
-    movzx_rx8(2, 9, 1),
-    sub_ri(2, 48),
-    cmp_ri(2, 0),
-    jcc("l", ".Lm4a_num_dn"),
-    cmp_ri(2, 9),
-    jcc("g", ".Lm4a_num_dn"),
-    imul_rri(0, 0, 10),
-    add_rr(0, 2),
-    cmp_ri(0, 1073741824),
-    jcc("le", ".Lm4a_num_nx"),
-    mov_ri(0, 1073741824),
-    label(".Lm4a_num_nx"),
-    add_ri(1, 1),
-    jmp(".Lm4a_num_lp"),
-    label(".Lm4a_num_dn"),
-    cmp_ri(1, 0),
-    jcc("e", ".Lm4a_arg_nx"),
-    cmp_ri(0, 65536),
-    jcc("ae", ".Lm4a_num_ok"),
-    mov_ri(0, 65536),
-    label(".Lm4a_num_ok"),
-    add_ri(0, 4095),
-    and_ri(0, -4096),
-    mov_rr(3, 0),
-    label(".Lm4a_arg_nx"),
-    add_ri(8, 1),
-    jmp(".Lm4a_arg_lp"),
-    label(".Lm4a_arg_dn"),
-    mov_ri(7, 0),
-    mov_ri(6, 131072),
-    mov_ri(2, 3),
-    mov_ri(10, 34),
-    mov_ri(8, -1),
-    mov_ri(9, 0),
-    mov_ri(0, 9),
-    syscall(),
-    cmp_ri(0, 0),
-    jcc("le", ".Lm4a_oom"),
-    mov_rr(14, 0),
-    mov_ri(7, 4097),
-    mov_rr(6, 14),
-    mov_ri(0, 158),
-    syscall(),
-    cmp_ri(0, 0),
-    jcc("l", ".Lm4a_oom"),
-    mov_gsr(0, 14),
-    mov_ri(7, 0),
-    mov_rr(6, 3),
-    mov_ri(2, 3),
-    mov_ri(10, 34),
-    mov_ri(8, -1),
-    mov_ri(9, 0),
-    mov_ri(0, 9),
-    syscall(),
-    cmp_ri(0, 0),
-    jcc("le", ".Lm4a_oom"),
-    mov_rr(2, 0),
-    add_rr(2, 3),
-    mov_gsr(16, 0),
-    mov_gsr(24, 2),
-    mov_gsr(32, 3),
-    mov_rr(12, 0),
-    mov_rr(13, 2),
-    mov_rr(0, 4),
-    sub_ri(0, 6291456),
-    mov_gsr(504, 0),
-    lea_rip(0, "m4a_static_roots_start"),
-    mov_gsr(280, 0),
-    lea_rip(0, "xa_const_globals_end"),
-    mov_gsr(288, 0),
-    lea_rip(0, "rt_str_empty"),
-    add_ri(0, 2),
-    mov_ripr("rt_val_empty_str", 0),
-    mov_ri(5, 0),
-    mov_ri(3, 7),
-    mov_ri(14, 7),
-    mov_ri(15, 7),
-    call("rt_cli_env_telemetry"),
-    test_ri(0, 2),
-    jcc("e", ".Lm4a_env_noprof"),
-    mov_ri(1, 1),
-    mov_ripr("m4a_opt_profile", 1),
-    mov_ripr("m4a_opt_profjson", 1),
-    label(".Lm4a_env_noprof"),
-    lea_rip(7, "m4a_str_t_raw"),
-    mov_ri(6, 1),
-    call("rt_intern_buf"),
-    mov_ripr("rt_val_t", 0),
-    call("xa_init_program"),
-    mov_rrip(0, "m4a_opt_call_cstr"),
-    cmp_ri(0, 0),
-    jcc("e", ".Lm4a_after_call"),
-    call("m4a_run_call"),
-    label(".Lm4a_after_call"),
-    mov_rrip(0, "m4a_opt_profile"),
-    mov_rrip(1, "m4a_opt_profjson"),
-    or_rr(0, 1),
-    cmp_ri(0, 0),
-    jcc("e", ".Lm4a_exit0"),
-    mov_rr(7, 1),
-    call("rt_print_profile"),
-    label(".Lm4a_exit0"),
-    mov_ri(7, 0),
-    mov_ri(0, 231),
-    syscall(),
-    label(".Lm4a_bad_cli"),
-    mov_ri(7, 2),
-    lea_rip(6, "m4a_msg_bad_cli"),
-    add_ri(6, 16),
-    mov_ri(2, 19),
-    mov_ri(0, 1),
-    syscall(),
-    mov_ri(7, 2),
-    mov_ri(0, 231),
-    syscall(),
-    label(".Lm4a_oom"),
-    mov_ri(7, 1),
-    mov_ri(0, 231),
-    syscall(),
-    label("m4a_cstr_eq"),
-    mov_ri(2, 0),
-    label(".Lm4a_ce_lp"),
-    movzx_rx8(0, 7, 2),
-    movzx_rx8(1, 6, 2),
-    cmp_rr(0, 1),
-    jcc("ne", ".Lm4a_ce_no"),
-    cmp_ri(0, 0),
-    jcc("e", ".Lm4a_ce_yes"),
-    add_ri(2, 1),
-    jmp(".Lm4a_ce_lp"),
-    label(".Lm4a_ce_yes"),
-    mov_ri(0, 1),
-    ret(),
-    label(".Lm4a_ce_no"),
-    mov_ri(0, 0),
-    ret(),
-    label("m4a_run_call"),
-    push(5),
-    mov_rr(5, 4),
-    push_i(0),
-    sub_ri(4, 8),
-    lea_rip(8, "xa_exports_table"),
-    label(".Lm4a_fe_lp"),
-    mov_rm(7, 8, 0),
-    cmp_ri(7, 0),
-    jcc("e", ".Lm4a_fe_miss"),
-    mov_rrip(6, "m4a_opt_call_cstr"),
-    call("m4a_cstr_eq"),
-    cmp_ri(0, 0),
-    jcc("ne", ".Lm4a_fe_hit"),
-    add_ri(8, 24),
-    jmp(".Lm4a_fe_lp"),
-    label(".Lm4a_fe_miss"),
-    lea_rip(7, "m4a_msg_bad_call"),
-    add_ri(7, 2),
-    call("rt_fatal_str"),
-    label(".Lm4a_fe_hit"),
-    mov_rm(0, 8, 16),
-    cmp_ri(0, 0),
-    jcc("e", ".Lm4a_fe_ar_ok"),
-    call("rt_err_arity"),
-    label(".Lm4a_fe_ar_ok"),
-    mov_rm(10, 8, 8),
-    mov_rm(11, 10, 8),
-    add_ri(10, 4),
-    call_r(11),
-    mov_rr(7, 0),
-    call("rt_b_format_sexp"),
-    mov_ri(7, 1),
-    mov_rr(6, 0),
-    call("rt_write_cstr"),
-    mov_ri(7, 1),
-    lea_rip(6, "m4a_msg_nl"),
-    add_ri(6, 2),
-    call("rt_write_cstr"),
-    mov_rr(4, 5),
-    pop(5),
-    ret(),
-    label("rt_gc_entry"),
-    push(5),
-    mov_rr(5, 4),
-    push_i(3),
-    push(3),
-    push(14),
-    push(15),
-    call("rt_gc_run"),
-    pop(15),
-    pop(14),
-    pop(3),
-    add_ri(4, 8),
-    pop(5),
-    ret(),
-    'xa-air-rt-emit-tail-guard-x64-onto'
-)).
-
-%% Peephole-optimize and stream compiled M4a AIR core-runtime IR lists into the streaming assembler.
-xa_air_m4a_stream_rt_irs(Irs, Cmod, Sst) ->
-    case (Irs =:= nil orelse Irs =:= []) of
-        true -> al_cons(Cmod, Sst);
-        false ->
-            Opt = xa_peephole_for_mod(al_car(Irs), Cmod),
-            Nsst = xa_stream_add_ir(Opt, 4194304, Sst),
-            xa_air_m4a_stream_rt_irs(al_cdr(Irs), Cmod, Nsst)
-    end.
-
-%% Compile `xa_init_program` for M4a standalone AIR-runtime ELF binaries with odd-slot 16-byte stack alignment.
-xa_air_m4a_compile_init_program(Cmod, TopFn, Sst) ->
-    Initregs = [3, 14, 15],
-    Ctx0 = make_xa_fnctx("", "", nil, nil, 0, 0, nil, nil, nil, nil, nil, Initregs, 0, nil),
-    Qmod0 = xa_cmod_upd(Cmod, ':code', nil, ':cold', nil),
-    Rq = xa_init_quotes_loop(lists:reverse(xa_cmod_xcmquos(Qmod0)), Ctx0, Qmod0),
-    Ctx2 = al_car(Rq),
-    Qmod1 = al_cdr(Rq),
-    Quocode = lists:reverse(xa_cmod_xcmcode(Qmod1)),
-    Smod0 = xa_cmod_upd(Qmod1, ':code', nil),
-    Smod1 = xa_init_syms_loop(lists:reverse(xa_cmod_xcmsymord(Smod0)), Smod0),
-    Smod2 = xa_init_bigs_loop(lists:reverse(xa_cmod_xcmbigord(Smod1)), Smod1),
-    Symbigcode = lists:reverse(xa_cmod_xcmcode(Smod2)),
-    Nslots0 = (3 + xa_fnctx_xfcmaxslot(Ctx2)),
-    Nslots = case ((Nslots0 band 1) =:= 0) of
-        true -> al_wrap((Nslots0 + 1));
-        false -> Nslots0
-    end,
-    Buf = xa_asm(nil, label("xa_init_program")),
-    Buf_1 = xa_rt_pro_with(Nslots, 0, Buf),
-    Buf_2 = xa_rev_prepend(Symbigcode, Buf_1),
-    Buf_3 = xa_rev_prepend(Quocode, Buf_2),
-    Topcode = case al_null(xa_cmod_xcmtops(Smod2)) of
-        true -> nil;
-        false -> xa_asm(nil, call(("xfn_" ++ TopFn)))
-    end,
-    Tpr = xa_emit_init_topcode(Topcode, nil, Smod2, Buf_3),
-    Smod2b = al_cdr(Tpr),
-    Buf_4 = xa_rt_epi_onto(al_car(Tpr)),
-    Opt = xa_peephole_for_mod(lists:reverse(Buf_4), Smod2b),
-    Sst2 = xa_stream_add_ir(Opt, 4194304, Sst),
-    Smod3 = xa_cmod_upd(Smod2b, ':code', nil),
-    al_cons(Smod3, Sst2).
-
-%% True if a relocation names a runtime symbol that the minimal M4a image does not define.
-xa_air_m4a_missing_rt_label_p(Lbl, Tbl) ->
-    (is_list(Lbl) andalso
-        (al_len(Lbl) >= 3) andalso
-        (al_sub(Lbl, 0, 3) =:= "rt_") andalso
-        al_null(xa_lbl_get_val(Lbl, Tbl))).
-
-%% Scan the serial M4a code stream's deferred rel32/RIP-relative references.
-xa_air_m4a_missing_code_rt_p(RevCode, Tbl) ->
-    case (RevCode =:= nil orelse RevCode =:= []) of
-        true -> nil;
-        false ->
-            Chunk = al_car(RevCode),
-            case ((is_list(Chunk) andalso Chunk =/= []) andalso
-                al_truthy(xa_air_m4a_missing_rt_label_p(al_car(Chunk), Tbl))) of
-                true -> true;
-                false -> xa_air_m4a_missing_code_rt_p(al_cdr(RevCode), Tbl)
-            end
-    end.
-
-%% Include absolute runtime relocations in static closure and export data.
-xa_air_m4a_missing_data_rt_p(Data, Tbl) ->
-    case (Data =:= nil orelse Data =:= []) of
-        true -> nil;
-        false ->
-            Ins = al_car(Data),
-            case ((al_car(Ins) =:= 47) andalso al_truthy(xa_air_m4a_missing_rt_label_p(al_nth(1, Ins), Tbl))) of
-                true -> true;
-                false -> xa_air_m4a_missing_data_rt_p(al_cdr(Data), Tbl)
-            end
-    end.
-
-%% Keep the historical small runtime for core-only binaries; link the shared full runtime on demand.
-%% Inspect emitted relocations rather than maintaining a separate list of AIR-lowering dependencies.
-% !caps: (!jit !try)
-xa_air_m4a_finish_elf(Sst, Rtdata, Udata, Cmod, Prof) ->
-    Rt = xa_norm_insts(Rtdata),
-    User = xa_norm_insts(Udata),
-    Tbl = xa_air_m4b_collect_data_lbls(User, xa_air_m4b_collect_data_lbls(Rt, al_nth(1, Sst))),
-    case (al_truthy(xa_air_m4a_missing_code_rt_p(al_nth(2, Sst), Tbl)) orelse
-        al_truthy(xa_air_m4a_missing_data_rt_p(Rt, Tbl)) orelse
-        al_truthy(xa_air_m4a_missing_data_rt_p(User, Tbl))) of
-        true -> xa_compile_air_m4b_cmod_elf(Cmod, Prof);
-        false -> xa_stream_finish_elf(Sst, Rt, User, 0)
-    end.
-
-%% Compile forms into a self-contained M4a x86-64 ELF64 binary, honoring
-%% `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
-% !caps: (!jit !io !try)
-xa_compile_air_m4a_elf_full_prof(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn) ->
-    Cmod0 = xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, true),
-    TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
-    FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
-    Lr = xa_air_l_lower_mod_cmod_opts(Cmod0, TopFn, ["module", true, nil]),
-    Hmod = case al_truthy(xa_air_err_p(Lr)) of
-        true -> error(al_cdr(Lr));
-        false -> al_cdr(Lr)
-    end,
-    Hfuncs0 = xa_air_mod_funcs(Hmod),
-    ModData = xa_air_mod_data(Hmod),
-    FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
-    Cmod0b = xa_air_emit_lam_clos(Hfuncs0, FnLblMap, TopFn, Cmod0),
-    DataMap = xa_air_build_data_map_loop(ModData, #{}),
-    Sst0 = xa_stream_new(176, nil),
-    Sst1 = xa_stream_add_ir(xa_air_m4a_trampoline_ir(), 4194304, Sst0),
-    RtMod = xa_air_rt_core_mod("x86-64"),
-    RtFnLblMap = xa_air_rt_core_fn_lbl_map(),
-    RtRes = xa_be_x64_compile_mod_full_opts(RtMod, RtFnLblMap, Cmod0b, nil, true, nil, nil),
-    RtPl = case al_truthy(xa_air_err_p(RtRes)) of
-        true -> error(al_cdr(RtRes));
-        false -> al_cdr(RtRes)
-    end,
-    RtIrs = al_nth(0, RtPl),
-    Cmod0c = al_nth(1, RtPl),
-    Rpr = xa_air_m4a_stream_rt_irs(RtIrs, Cmod0c, Sst1),
-    Cmod0d = al_car(Rpr),
-    Sst2 = al_cdr(Rpr),
-    Rtdata = xa_air_m4a_rt_data(),
-    NoInl = ((not (Prof =:= nil orelse Prof =:= [])) orelse (not al_null(xa_cmod_trace_fn(Cmod0)))),
-    Lmod = xa_air_opt_compile_hmod_opts(nil, Hmod, NoInl),
-    Lfuncs0 = xa_air_mod_funcs(Lmod),
-    Lfuncs = case (Prof =:= nil orelse Prof =:= []) of
-        true -> Lfuncs0;
-        false -> xa_air_attach_prof_fids_loop(Lfuncs0, xa_cmod_xcmfuns(Cmod0d), TopFn, nil)
-    end,
-    FSp = xa_air_split_top_fn(Lfuncs, TopFn, xa_cmod_xcmfuns(Cmod0d), nil, nil),
-    Fpr = xa_air_compile_fns_loop(al_car(FSp), FnLblMap, DataMap, Cmod0d, nil, Sst2),
-    Cmod1 = xa_cmod_upd(al_car(Fpr), ':code', nil),
-    Sst3 = al_cdr(Fpr),
-    Tpr = xa_air_compile_top_irs(al_cdr(FSp), FnLblMap, DataMap, Cmod1, nil, nil),
-    Ipr = xa_air_m4a_compile_init_program(al_car(Tpr), TopFn, Sst3),
-    Modf = al_car(Ipr),
-    Sstf = xa_air_stream_irs(al_cdr(Tpr), al_cdr(Ipr)),
-    Udata = xa_build_user_data(Modf),
-    xa_air_m4a_finish_elf(Sstf, Rtdata, Udata, Cmod0, Prof).
-
-%% Default-option M4a build (no profiling, contracts, or tracing).
-% !caps: (!jit !io !try)
-xa_compile_air_m4a_elf_full(Forms, CapsStr, Shk, Pure, O2) ->
-    xa_compile_air_m4a_elf_full_prof(Forms, CapsStr, Shk, nil, Pure, O2, nil, nil).
-
-%% Compile forms into a packed shaken M4a AIR-runtime ELF64 binary.
-% !caps: (!jit !io !try)
-xa_compile_air_m4a_elf_packed(Forms) ->
-    xa_compile_air_m4a_elf_full(Forms, "all", true, true, nil).
-
-%% Compile forms into a hex-encoded M4a AIR-runtime ELF64 binary.
-% !caps: (!jit !io !try)
-xa_compile_air_m4a_elf(Forms) ->
-    Packed = xa_compile_air_m4a_elf_packed(Forms),
-    xa_chunks_to_hex_loop(al_cdr(Packed), nil).
-
 %% Compile forms through the AIR AArch64 backend with full flags plus `--profile`, `--check-contracts`, and `--trace`.
 % !caps: (!jit !io !try)
 xa_compile_air_a64_to_elf_full_prof(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn) ->
@@ -17300,6 +12078,11 @@ xa_compile_air_a64_to_elf_full(Forms, CapsStr, Shk, Pure, O2) ->
 % !caps: (!jit !io !try)
 xa_compile_air_a64_to_elf_packed(Forms) ->
     xa_be_a64_compile_elf_packed(Forms).
+
+%% Compile forms at `-O2` through the AIR AArch64 backend into a packed shaken AArch64 ELF64 binary.
+% !caps: (!jit !io !try)
+xa_compile_air_a64_to_elf_o2(Forms) ->
+    xa_compile_air_a64_to_elf_full(Forms, "all", true, true, true).
 
 %% Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex.
 % !caps: (!jit !io !try)
@@ -17498,7 +12281,7 @@ xa_air_m4b_rt_jsym_ents(Syms, Idx, Acc) ->
     end.
 
 %% Emit the `rt_jit_symtab` lookup table: an `__xa_arch_x64_air` sentinel entry (routing `xa-jit-compile` to the
-%% AIR x86-64 JIT, never the legacy codegen) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
+%% AIR x86-64 JIT) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
 xa_air_m4b_rt_symtab_onto(JitSyms, Acc) ->
     case (JitSyms =:= nil orelse JitSyms =:= []) of
         true -> xa_asm(Acc, label("rt_jit_symtab"), quad_data(0), quad_data(0));
@@ -17581,10 +12364,6 @@ xa_air_m4b_rt_data_opts(BcloRefs, JitSyms) ->
     _Th4 = xa_air_m4b_data_bclos(BcloRefs, xa_air_rt_bclo_table(), _Th3),
     _Th5 = xa_air_m4b_rt_symtab_onto(JitSyms, _Th4),
     lists:reverse(_Th5).
-
-%% Assemble M4b runtime `.data` without a JIT symbol table.
-xa_air_m4b_rt_data(BcloRefs) ->
-    xa_air_m4b_rt_data_opts(BcloRefs, nil).
 
 %% Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
 xa_air_m4b_tramp_start_ir(Acc) ->
@@ -19663,10 +14442,6 @@ xa_air_m4b_extra_roots_opts(Cmod, BcloRefs, BcloTbl, UsesJitP) ->
     end,
     xa_air_m4b_bclo_target_fns(BcloRefs, BcloTbl, R2).
 
-%% Wrapper returning M4b non-JIT runtime tree-shaking roots.
-xa_air_m4b_extra_roots(Cmod, BcloRefs, BcloTbl) ->
-    xa_air_m4b_extra_roots_opts(Cmod, BcloRefs, BcloTbl, nil).
-
 %% Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
 %% `rt-names` is the name -> t membership map of the kept runtime routines.
 xa_air_m4b_nonjit_stubs_ir(RtNames) ->
@@ -19696,7 +14471,7 @@ xa_air_m4b_jit_err_i64_stubs(I, Acc) ->
             )
     end.
 
-%% Emit legacy-JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) for M4b.
+%% Emit JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) for M4b.
 xa_air_m4b_jit_compat_ir() ->
     lists:reverse(xa_air_m4b_jit_err_i64_stubs(
     0,
@@ -19821,7 +14596,7 @@ xa_air_m4b_no_inline_p(Cmod, Prof) ->
             end
     end.
 
-%% Find private inlinees using the legacy 95-node AST screen, without admitting a self-recursive peel.
+%% Find private inlinees using the -O2 inliner's 95-node AST screen, without admitting a self-recursive peel.
 xa_air_m4b_inline_candidates(Names, Funs, Counts, Utbl, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
@@ -19854,7 +14629,7 @@ xa_air_m4b_inline_candidates(Names, Funs, Counts, Utbl, Acc) ->
             )
     end.
 
-%% Reuse the legacy call-site cost estimate. Dead-definition removal separately proves there are no references.
+%% Reuse the -O2 inliner's call-site cost estimate. Dead-definition removal separately proves there are no references.
 xa_air_m4b_inline_plan(Cmod) ->
     Locals = xa_cmod_xcmlocals(Cmod),
     Names = xa_cmod_xcmfunord(Cmod),
@@ -20813,12 +15588,8 @@ xa_air_m4b_stage2_rt_opts(Lmod, Cmod0b, UsesJitP, BcloRefs0, JitNoteP) ->
     end,
     xa_air_m4b_stage2_rt_from_refs(URefs, Cmod0b, UsesJitP, BcloRefs0, nil, JitNoteP).
 
-%% M4b Stage 2: select full or shaken AIR runtime, emit trampolines + compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
-xa_air_m4b_stage2_rt(Lmod, Cmod0b, UsesJitP, BcloRefs0) ->
-    xa_air_m4b_stage2_rt_opts(Lmod, Cmod0b, UsesJitP, BcloRefs0, nil).
-
 %% True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
-%% so it carries the `M4B_X64_JIT_V01` ELF note that `alien --backend air-m4b --jit-aln` requires.
+%% so it carries the `M4B_X64_JIT_V01` ELF note that `alien --jit-aln` requires.
 %% Get the named export's membership without rebuilding the full ordered exports list.
 xa_air_m4b_jit_note_p(UsesJitP, Cmod) ->
     case al_truthy(UsesJitP) of
@@ -21169,6 +15940,37 @@ xa_compile_air_m4b_elf_full(Forms, CapsStr, Shk, Pure, O2) ->
 xa_compile_air_m4b_elf_packed(Forms) ->
     xa_compile_air_m4b_elf_full(Forms, "all", true, true, nil).
 
+%% Compile forms at `-O2` into a packed shaken M4b AIR-runtime ELF64 binary (the `alien -O2` build).
+% !caps: (!jit !io !try)
+xa_compile_air_m4b_elf_o2(Forms) ->
+    xa_compile_air_m4b_elf_full(Forms, "all", true, true, true).
+
+%% Compile forms into a packed shaken M4b AIR-runtime ELF64 binary with runtime `requires`/`ensures` checks enabled.
+% !caps: (!jit !io !try)
+xa_compile_air_m4b_elf_contracts(Forms) ->
+    xa_compile_air_m4b_elf_full_prof(Forms, "all", true, nil, true, nil, true, nil).
+
+%% `-O2` twin of `xa-compile-air-m4b-elf-contracts` (runtime contract checks on the `-O2` build).
+% !caps: (!jit !io !try)
+xa_compile_air_m4b_elf_contracts_o2(Forms) ->
+    xa_compile_air_m4b_elf_full_prof(Forms, "all", true, nil, true, true, true, nil).
+
+%% Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed M4b ELF64 binary with the host actor stash ops
+%% (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
+% !caps: (!jit !io !try)
+xa_compile_air_m4b_elf_eval(Forms) ->
+    TcMode = case al_truthy(xa_cli_no_typecheck_p()) of
+        true -> true;
+        false -> case al_truthy(xa_cli_strict_types_p()) of
+            true -> strict;
+            false -> nil
+        end
+    end,
+    xa_compile_air_m4b_cmod_elf(
+        xa_air_prep_cmod_core(Forms, "all", true, nil, true, nil, nil, nil, true, TcMode, nil, true),
+        nil
+    ).
+
 %% Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary.
 % !caps: (!jit !io !try)
 xa_compile_air_m4b_elf(Forms) ->
@@ -21181,7 +15983,7 @@ xa_daemon_prefix() ->
     nil.
 
 %% Portable `--compile-daemon` compile hook: build one packed, shaken M4b x86-64 ELF64 per request (the
-%% prefix is unused), so a portable-runtime compiler's daemon never reaches the legacy x86-64 pipeline.
+%% prefix is unused).
 % !caps: (!jit !io !try)
 xa_daemon_compile(Forms, _Pfx) ->
     xa_compile_air_m4b_elf_packed(Forms).

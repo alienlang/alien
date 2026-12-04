@@ -690,6 +690,62 @@ func xaAirRtW1nRoutines() any {
 			},
 			[]any{
 				alSym("routine"),
+				"rt_w1n_ws_prefix",
+				[]any{[]any{alSym("buf"), alSym("i64")}, []any{alSym("n"), alSym("i64")}},
+				alSym("->"),
+				[]any{alSym("i64")},
+				[]any{alSym("attrs"), alSym("noguard")},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("i"), alSym("i64"), 0}},
+					[]any{
+						alSym("while"),
+						[]any{alSym("<"), alSym("i"), alSym("n")},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("c"),
+									alSym("i64"),
+									[]any{
+										alSym("zext"),
+										alSym("i64"),
+										[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("buf")}, alSym("i")},
+									},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym("!="), alSym("c"), 32},
+									[]any{alSym("!="), alSym("c"), 10},
+									[]any{alSym("!="), alSym("c"), 9},
+									[]any{alSym("!="), alSym("c"), 13},
+								},
+								[]any{alSym("break")},
+							},
+							[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+						},
+					},
+					[]any{alSym("ret"), alSym("i")},
+				},
+			},
+			[]any{
+				alSym("routine"),
+				"rt_w1n_s2n_ws_fuel",
+				[]any{[]any{alSym("buf"), alSym("i64")}, []any{alSym("n"), alSym("i64")}},
+				alSym("->"),
+				nil,
+				[]any{alSym("attrs"), alSym("noguard")},
+				[]any{
+					alSym("call-void"),
+					"rt_w1n_sb_charge",
+					[]any{alSym("+"), []any{alSym("call"), "rt_w1n_ws_prefix", alSym("buf"), alSym("n")}, 1},
+				},
+			},
+			[]any{
+				alSym("routine"),
 				"rt_w1n_sb_charge",
 				[]any{[]any{alSym("cost"), alSym("i64")}},
 				alSym("->"),
@@ -5214,6 +5270,11 @@ func xaAirRtW1nRoutines() any {
 				alSym("->"),
 				[]any{alSym("val")},
 				[]any{
+					alSym("if"),
+					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+					[]any{alSym("call-void"), "rt_w1n_s2n_ws_fuel", alSym("buf"), alSym("n")},
+				},
+				[]any{
 					alSym("let"),
 					[]any{
 						[]any{
@@ -5306,6 +5367,21 @@ func xaAirRtW1nRoutines() any {
 							alSym("progn"),
 							[]any{alSym("call-void"), "rt_err_not_str"},
 							[]any{alSym("ret"), []any{nil}},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+						[]any{
+							alSym("call-void"),
+							"rt_w1n_s2n_ws_fuel",
+							[]any{alSym("+"), []any{alSym("-"), alSym("ws"), 2}, 16},
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("ws"), 2}},
+								8,
+							},
 						},
 					},
 					[]any{

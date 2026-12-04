@@ -4215,28 +4215,31 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                     sym("if"),
                     vec![sym("=="), sym("n"), 5],
                     vec![
-                        sym("if"),
+                        sym("progn"),
                         vec![
-                            sym("and"),
-                            vec![sym("=="), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("p"), 0]], 102],
-                            vec![sym("=="), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("p"), 1]], 115],
-                            vec![sym("=="), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("p"), 2]], 45],
-                            vec![sym("=="), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("p"), 3]], 114]
-                        ],
-                        vec![
-                            sym("let"),
+                            sym("if"),
                             vec![
-                                vec![
-                                    sym("c4"),
-                                    sym("i64"),
-                                    vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("p"), 4]]
-                                ]
+                                sym("and"),
+                                vec![sym("=="), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("p"), 0]], 102],
+                                vec![sym("=="), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("p"), 1]], 115],
+                                vec![sym("=="), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("p"), 2]], 45],
+                                vec![sym("=="), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("p"), 3]], 114]
                             ],
-                            vec![sym("if"), vec![sym("=="), sym("c4"), 111], vec![sym("ret"), 2]],
-                            vec![sym("if"), vec![sym("=="), sym("c4"), 119], vec![sym("ret"), 6]]
-                        ]
-                    ],
-                    vec![sym("ret"), 0]
+                            vec![
+                                sym("let"),
+                                vec![
+                                    vec![
+                                        sym("c4"),
+                                        sym("i64"),
+                                        vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("p"), 4]]
+                                    ]
+                                ],
+                                vec![sym("if"), vec![sym("=="), sym("c4"), 111], vec![sym("ret"), 2]],
+                                vec![sym("if"), vec![sym("=="), sym("c4"), 119], vec![sym("ret"), 6]]
+                            ]
+                        ],
+                        vec![sym("ret"), 0]
+                    ]
                 ],
                 vec![
                     sym("if"),

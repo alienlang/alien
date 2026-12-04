@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; P3-PERF: SSE2/SWAR string-find, string-eq-at, slice-eq, bytes-find-byte across all length boundaries,
 ;; page-sized buffers, embedded NUL & 0x80..0xFF bytes, false-positive first/last matches, OOB & type errors,
 ;; plus -O2 inline FBIP i64-vec-set, i64-vec-make SSE2 fill, dead scratch reuse, r10 ALU pair & fx cmp narrowing.
@@ -12,10 +12,10 @@
 
 (def- mk-bytes (n b)
   (let* ((one (bytes-byte b))
-         (c16 (bytes-concat (list one one one one one one one one one one one one one one one one))))
-    (let ((q (fx/ n 16))
-          (r (fxmod n 16)))
-      (cat (mk-rep-loop q c16 nil) (mk-rep-loop r one nil)))))
+         (c16 (bytes-concat (list one one one one one one one one one one one one one one one one)))
+         (q (fx/ n 16))
+         (r (fxmod n 16)))
+    (cat (mk-rep-loop q c16 nil) (mk-rep-loop r one nil))))
 
 ;; Build a deterministic byte pattern of length n with embedded NUL (0), ASCII, and high bytes (0x80..0xFF).
 (def- mk-pat-loop (i n acc)
@@ -87,11 +87,10 @@
     (and eq1 eq-wrap find-self find-neg-start find-wrap find-past mm-ok bfb-ok)))
 
 (def- test-all-lengths (lens)
-  (if (null lens)
-    t
-    (if (test-len-one (car lens))
-      (test-all-lengths (cdr lens))
-      (car lens))))
+  (cond
+    ((null lens) t)
+    ((test-len-one (car lens)) (test-all-lengths (cdr lens)))
+    (t (car lens))))
 
 ;; Test page-boundary (4096B) searches, false-positive first+last byte matches, NUL & 0x80..0xFF bytes.
 (def- test-simd-edges ()
@@ -175,7 +174,11 @@
   (if (fx>= i n)
     acc
     (let* ((cp (at av i))
-           (mask (if (fx< cp 128) (at av i) (if (has em cp) (get em cp) 0))))
+           (mask
+             (cond
+               ((fx< cp 128) (at av i))
+               ((has em cp) (get em cp))
+               (t 0))))
       (if (fx= mask 0)
         (dyn-mask-loop av em (fx+ i 1) n acc)
         (let* ((u (fxand acc mask))

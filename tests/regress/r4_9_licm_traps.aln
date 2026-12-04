@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Expose a pure operation that can exhaust the structural comparison depth.
 (def- compare (a b) (equal a b))
 ;; Provide a distinct trap to check error ordering.

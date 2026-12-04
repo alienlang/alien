@@ -180,8 +180,7 @@ function xaAcrCCompileTopFns(funcs: unknown, fnLblMap: unknown, dataMap: unknown
 }
 
 /** Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln). */
-// local
-function xaAcrCDropDioEpollForms(forms: unknown, acc: unknown): unknown {
+export function xaAcrCDropDioEpollForms(forms: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return reverse(acc);
   } else {
@@ -198,8 +197,7 @@ function xaAcrCDropDioEpollForms(forms: unknown, acc: unknown): unknown {
 }
 
 /** Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln). */
-// local
-function xaAcrCDropDioEpollSigs(sigs: unknown, acc: unknown): unknown {
+export function xaAcrCDropDioEpollSigs(sigs: unknown, acc: unknown): unknown {
   if ((sigs === null)) {
     return reverse(acc);
   } else {

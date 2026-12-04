@@ -1,11 +1,10 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Rev-W2+W6 fixes: W2-1 lifted lambda BTBL attribution, W2-3 user __air_lam___air_top_init_0 not omitted, W2-4 parse-lisp newline parity.
 (def- has-all (s toks)
-  (if (null toks)
-    t
-    (if (< (string-find s (car toks) 0) 0)
-      nil
-      (has-all s (cdr toks)))))
+  (cond
+    ((null toks) t)
+    ((< (string-find s (car toks) 0) 0) nil)
+    (t (has-all s (cdr toks)))))
 
 (def- count-sub (s sub pos acc)
   (let ((i (string-find s sub pos)))

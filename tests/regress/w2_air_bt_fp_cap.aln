@@ -1,11 +1,10 @@
-;; regress: modes=m4b,a64
+;; regress: modes=o1,a64
 ;; Rev-W2+W6 W2-5: corrupted high aligned prev_fp (> 16 MiB delta) terminates backtrace cleanly instead of SIGSEGV.
 (def- has-all (s toks)
-  (if (null toks)
-    t
-    (if (< (string-find s (car toks) 0) 0)
-      nil
-      (has-all s (cdr toks)))))
+  (cond
+    ((null toks) t)
+    ((< (string-find s (car toks) 0) 0) nil)
+    (t (has-all s (cdr toks)))))
 
 (def- run-self (fn) (!exec !io)
   (let* ((bin (car (sys-argv)))
@@ -80,11 +79,11 @@
 
 (def xa-jit-compile (forms symalist jitvbase)
   (let ((eh (assoc "rt_err_pair" symalist)))
-    (if (null eh)
-      (error "missing rt_err_pair in rt_jit_symtab")
-      (if (not (null (assoc "__xa_arch_a64" symalist)))
-        (mk-a64-fpcap-pkg (cdr eh) jitvbase)
-        (mk-x64-fpcap-pkg (cdr eh) jitvbase)))))
+    (cond
+      ((null eh) (error "missing rt_err_pair in rt_jit_symtab"))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-fpcap-pkg (cdr eh) jitvbase))
+      (t (mk-x64-fpcap-pkg (cdr eh) jitvbase)))))
 
 (def run-corrupt-fp () !jit
   (cons 1 (xa-jit-call nil "corrupt_fp" nil)))

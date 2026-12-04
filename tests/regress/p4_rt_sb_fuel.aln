@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; P4-RT sandbox fuel regression: verify R3-3 proportional sandbox fuel metering is strictly preserved on
 ;; frameless zero-copy/nursery rt_b_substring, rt_b_string_join (0/1/many, nosep/sep), and 8B/4B rt_val_hash.
 

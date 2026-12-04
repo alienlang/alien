@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; P5 BigInt stack/heap scratch buffer regression across fixnum boundaries, 18-digit chunk boundaries
 ;; (19..30, 35..38, 53..56, 60..90), legacy 250-digit mmap fallback, AIR 32/33-limb (2^1024) & 350-digit
 ;; (guarded 256-limb stack scratch) formatting, leading signs/zeros/whitespace, invalid inputs under xa-try, and

@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; SIMD and byte-scan kernels: f64/f32/i32 vector add/mul/scale/axpy/dot/sum at every length 0..70 and block edges
 ;; (AVX2 16-lane and SSE2 blocks, scalar tails, exact DF-8 reduction order on mixed magnitudes and signed zeros), and
 ;; u8-vec-find / bytes-find-byte / bytes-skip-ws / bytes-scan-atom / slice-eq / string-eq-at over 0..130-byte ranges

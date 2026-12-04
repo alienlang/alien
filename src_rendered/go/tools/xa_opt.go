@@ -12620,7 +12620,7 @@ func xaoStE2eParity(laws any, tmpDir any) any {
 				[]any{
 					comp,
 					"--call",
-					"xa-compile-to-elf-packed",
+					"xa-compile-air-m4b-elf-packed",
 					"--aln-file-arg",
 					origSrcP,
 					"--out-elf",
@@ -12632,7 +12632,7 @@ func xaoStE2eParity(laws any, tmpDir any) any {
 				[]any{
 					comp,
 					"--call",
-					"xa-compile-to-elf-packed",
+					"xa-compile-air-m4b-elf-packed",
 					"--aln-file-arg",
 					optSrcP,
 					"--out-elf",
@@ -19270,11 +19270,11 @@ func xaoStTestOptE2eLean(laws any, tmpDir any) any {
 			_w1 := writeFile(sp, src)
 			_w2 := writeFile(op, xaoFormatOut(oforms))
 			c1 := sysExec(
-				[]any{comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", sp, "--out-elf", sb},
+				[]any{comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", sp, "--out-elf", sb},
 				"",
 			)
 			c2 := sysExec(
-				[]any{comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", op, "--out-elf", ob},
+				[]any{comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", op, "--out-elf", ob},
 				"",
 			)
 			r1 := func() any { if (alHead(c1) == 0) { return sysExec([]any{sb, "--call", "main"}, "") }; return []any{1, ""} }()
@@ -19343,11 +19343,11 @@ func xaoStE2ePair(comp any, tmpDir any, tag any, src any, laws any) any {
 		_w1 := writeFile(sp, src)
 		_w2 := writeFile(op, xaoFormatOut(oforms))
 		c1 := sysExec(
-			[]any{comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", sp, "--out-elf", sb},
+			[]any{comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", sp, "--out-elf", sb},
 			"",
 		)
 		c2 := sysExec(
-			[]any{comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", op, "--out-elf", ob},
+			[]any{comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", op, "--out-elf", ob},
 			"",
 		)
 		if (!(alHead(c1) == 0)) {

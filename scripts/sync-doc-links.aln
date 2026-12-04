@@ -952,27 +952,25 @@
           idx2)))))
 
 ;; Tail-recursively indexes all lines of a source file with stateful multi-line comment/string tracking.
-(def- index-source-loop ((lines StrList) (ln i64) (kind sym) (tmpl-mode sym) (stop-gen bool)
+(def- index-source-loop ((lines StrList) (ln i64) (kind sym) (tmpl-mode sym)
                          state (idx SymIndex)) -> FileIdxEntry
   (if (null lines)
     (cons idx (fx- ln 1))
     (let ((raw (car lines)))
       (cond
-        ((and stop-gen (s/starts-with (s/trim-left raw) ";; ==== BEGIN GENERATED"))
-         (cons idx (fx+ (fx- ln 1) (length lines))))
         ((eq kind 'lean)
          (let* ((idx0 (index-lean-invariant raw ln idx))
                 (st (lean-strip-loop raw 0 (len raw) state 0 nil))
                 (idx1 (index-lean-decl (car st) ln idx0)))
-           (index-source-loop (cdr lines) (fx+ ln 1) kind tmpl-mode stop-gen (cdr st) idx1)))
+           (index-source-loop (cdr lines) (fx+ ln 1) kind tmpl-mode (cdr st) idx1)))
         ((eq kind 'c)
          (let* ((st (c-strip-loop raw 0 (len raw) state 0 nil))
                 (idx1 (if state idx (index-c-line (at st 0) ln idx))))
-           (index-source-loop (cdr lines) (fx+ ln 1) kind tmpl-mode stop-gen (at st 1) idx1)))
+           (index-source-loop (cdr lines) (fx+ ln 1) kind tmpl-mode (at st 1) idx1)))
         (t
          (let* ((st (aln-strip-line raw state))
                 (idx1 (index-aln-line (at st 0) state ln tmpl-mode idx)))
-           (index-source-loop (cdr lines) (fx+ ln 1) kind tmpl-mode stop-gen (at st 1) idx1)))))))
+           (index-source-loop (cdr lines) (fx+ ln 1) kind tmpl-mode (at st 1) idx1)))))))
 
 ;; Classifies a source file extension into 'lean, 'c, or 'aln for symbol indexing.
 (def- source-file-kind ((rel-path str)) -> sym
@@ -995,12 +993,10 @@
 
 ;; Builds the complete symbol-to-lines index and total line count for a source file.
 (def- index-source-file ((rel-path str) (content str)) -> FileIdxEntry
-  (let* ((stop-gen (or (equal rel-path "src/xa_rt_prims.aln")
-                       (s/ends-with rel-path "/xa_rt_prims.aln")))
-         (kind (source-file-kind rel-path))
+  (let* ((kind (source-file-kind rel-path))
          (tmpl-mode (if (eq kind 'aln) (aln-template-mode rel-path) 'none))
          (init-state (if (eq kind 'lean) 0 nil)))
-    (index-source-loop (s/split-lines content) 1 kind tmpl-mode stop-gen init-state (map))))
+    (index-source-loop (s/split-lines content) 1 kind tmpl-mode init-state (map))))
 
 ;; ===========================================================================
 ;; Pure Core: Symbol Normalization, Alias Table & Candidate Selection
