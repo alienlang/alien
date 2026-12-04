@@ -52,9 +52,11 @@ type AstWorkStack = list[AstWorkItem]
 type PayloadMap = dict[str, Any]
 
 # Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
+# The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
+# integers, and sandbox results that no closed union over the typed scalars could describe.
 @dataclass(frozen=True)
 class JitReq:
-    reply_pid: Pid
+    reply_pid: JitPid
     reply_port: Port
     code: list[Any]
     fn_name: str
@@ -63,7 +65,7 @@ class JitReq:
 @dataclass(frozen=True)
 class JitResp:
     tag: str
-    worker: Pid
+    worker: JitPid
     ans: Any
 
 @dataclass(frozen=True)
@@ -71,6 +73,15 @@ class JitBye:
     pass
 
 JitMsg = JitReq | JitResp | JitBye
+
+# Handle to a node speaking the JitMsg protocol, making every request and reply send statically checked.
+type JitPid = Pid[JitMsg]
+
+# sys-exec reply list: the server exit code followed by its captured stdout and stderr.
+type ExecResult = list[int | str]
+
+# Handle to the actor collecting the launched server's ExecResult.
+type ExecPid = Pid[ExecResult]
 
 # Pure 0-tag helpers
 # Pushes vector elements paired with depth d as (tuple any i64) onto the traversal stack for ast-bounded-loop.
@@ -199,7 +210,7 @@ def run_server(port: Port, ready: str):
 # !caps: (!actors !net)
 def run_client(srv_port: Port, cli_port: Port) -> list[Any]:
     node_connect(1, "127.0.0.1", srv_port)
-    remote_main = make_pid(1, 1)
+    remote_main: JitPid = make_pid(1, 1)
     code = [
         [
             sym("def"),
@@ -239,7 +250,7 @@ def run_client(srv_port: Port, cli_port: Port) -> list[Any]:
 
 # Launches the separate JIT server process and reports its exit tuple to the parent.
 # !caps: (!actors !exec)
-def spawn_srv(parent: Pid, comp: str, srv_lp: str, port: Port, ready: str):
+def spawn_srv(parent: ExecPid, comp: str, srv_lp: str, port: Port, ready: str):
     return send(
         parent,
         sys_exec(

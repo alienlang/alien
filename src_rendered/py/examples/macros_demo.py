@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 12 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 13 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -36,6 +36,9 @@ type OptScore = int | None
 
 # Fixed-shape card pairing an entry label with its normalized score.
 type ScoreCard = tuple[str, int]
+
+# Closed-union payload of a parse-positive result: the accepted score or its error message.
+type ParseOut = int | str
 
 newtype(score, i64)
 
@@ -90,13 +93,24 @@ def make_score_card(label: str, v: OptScore) -> ScoreCard:
 def apply_score(f: Callable[[int], int], n: int) -> int:
     return f(n)
 
-# Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
+# Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping,
+# widening each payload into the closed union (or i64 str).
 # local
-def parse_positive(n: int) -> Any:
+def parse_positive(n: int) -> tuple[str, ParseOut]:
     if (n > 0):
-        return cons(sym("ok"), n)
+        v: ParseOut = n
+        return cons(sym("ok"), v)
     else:
-        return cons(sym("err"), "non-positive")
+        v: ParseOut = "non-positive"
+        return cons(sym("err"), v)
+
+# Narrows a let-ok payload to i64 by ruling out the str alternative, falling back to 0 on a message.
+# local
+def parse_out_i64(v: ParseOut) -> int:
+    if stringp(v):
+        return 0
+    else:
+        return v
 
 # Wraps positive integers in result/Ok and non-positive ones in result/Err for let-result demos.
 # local
@@ -124,7 +138,10 @@ def demo() -> list[Any]:
     d = when_let(v(lookup_pos(scores, "alpha")), (v + 5))
     e = _to_(3, 4, dbl)
     f = doto([1, 2], car(), cdr())
-    g = let_ok(x(parse_positive(7))(y(parse_positive((x + 3)))), cons(sym("ok"), (y * 2)))
+    g = let_ok(
+        x(parse_positive(7))(y(parse_positive((parse_out_i64(x) + 3)))),
+        cons(sym("ok"), (parse_out_i64(y) * 2))
+    )
     h = cond_let(
         v(lookup_pos(scores, "beta"), (v + 100)),
         v(lookup_pos(scores, "alpha"), (v + 5)),

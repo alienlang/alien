@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 12 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 13 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19,6 +19,9 @@ pub type OptScore = Option<i64>;
 
 /// Fixed-shape card pairing an entry label with its normalized score.
 pub type ScoreCard = (String, i64);
+
+/// Closed-union payload of a parse-positive result: the accepted score or its error message.
+pub type ParseOut = AlienVal<(i64, String)>;
 
 /// Increments a number by 1; used as a bare-symbol step in some-> demos.
 // local
@@ -82,13 +85,26 @@ fn apply_score(f: impl Fn(i64) -> i64, n: i64) -> i64 {
     f(n)
 }
 
-/// Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
+/// Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping,
+/// widening each payload into the closed union (or i64 str).
 // local
-fn parse_positive(n: i64) -> Val {
+fn parse_positive(n: i64) -> (Symbol, ParseOut) {
     if (n > 0) {
-        cons(sym("ok"), n)
+        let v: ParseOut = n;
+        cons(sym("ok"), v)
     } else {
-        cons(sym("err"), "non-positive")
+        let v: ParseOut = "non-positive";
+        cons(sym("err"), v)
+    }
+}
+
+/// Narrows a let-ok payload to i64 by ruling out the str alternative, falling back to 0 on a message.
+// local
+fn parse_out_i64(v: ParseOut) -> i64 {
+    if stringp(v) {
+        0
+    } else {
+        v
     }
 }
 
@@ -122,7 +138,10 @@ pub fn demo() -> Vec<Val> {
     let d = when_let(v(lookup_pos(scores, "alpha")), (v + 5));
     let e = _to_(3, 4, dbl);
     let f = doto(vec![1, 2], car(), cdr());
-    let g = let_ok(x(parse_positive(7))(y(parse_positive((x + 3)))), cons(sym("ok"), (y * 2)));
+    let g = let_ok(
+        x(parse_positive(7))(y(parse_positive((parse_out_i64(x) + 3)))),
+        cons(sym("ok"), (parse_out_i64(y) * 2))
+    );
     let h = cond_let(
         v(lookup_pos(scores, "beta"), (v + 100)),
         v(lookup_pos(scores, "alpha"), (v + 5)),

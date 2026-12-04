@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 12 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 13 fns, 0 structs | 1 effectful]
 -module(alien_mod).
 -export([demo/0, al_toplevel/0]).
--export_type([scoremap/0, optscore/0, scorecard/0]).
+-export_type([scoremap/0, optscore/0, scorecard/0, parseout/0]).
 
 %% Map associating string keys with 64-bit integer scores for lookup demos.
 -type scoremap() :: #{string() => integer()}.
@@ -11,6 +11,9 @@
 
 %% Fixed-shape card pairing an entry label with its normalized score.
 -type scorecard() :: {string(), integer()}.
+
+%% Closed-union payload of a parse-positive result: the accepted score or its error message.
+-type parseout() :: integer() | string().
 
 %% Increments a number by 1; used as a bare-symbol step in some-> demos.
 % local
@@ -71,13 +74,27 @@ make_score_card(Label, V) ->
 apply_score(F, N) ->
     F(N).
 
-%% Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
+%% Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping,
+%% widening each payload into the closed union (or i64 str).
 % local
-% -spec parse_positive(integer()) -> any().
+% -spec parse_positive(integer()) -> {atom(), parseout()}.
 parse_positive(N) ->
     case (N > 0) of
-        true -> al_cons(ok, N);
-        false -> al_cons(err, "non-positive")
+        true ->
+            V = N,
+            al_cons(ok, V);
+        false ->
+            V_1 = "non-positive",
+            al_cons(err, V_1)
+    end.
+
+%% Narrows a let-ok payload to i64 by ruling out the str alternative, falling back to 0 on a message.
+% local
+% -spec parse_out_i64(parseout()) -> integer().
+parse_out_i64(V) ->
+    case is_list(V) of
+        true -> 0;
+        false -> V
     end.
 
 %% Wraps positive integers in result/Ok and non-positive ones in result/Err for let-result demos.
@@ -109,7 +126,10 @@ demo() ->
     D = when_let(v(lookup_pos(Scores, "alpha")), (v + 5)),
     E = a__to_(3, 4, fun dbl/1),
     F = doto([1, 2], car(), cdr()),
-    G = let_ok((x(parse_positive(7)))(y(parse_positive((x + 3)))), al_cons(ok, (y * 2))),
+    G = let_ok(
+        (x(parse_positive(7)))(y(parse_positive((parse_out_i64(x) + 3)))),
+        al_cons(ok, (parse_out_i64(y) * 2))
+    ),
     H = cond_let(
         v(lookup_pos(Scores, "beta"), (v + 100)),
         v(lookup_pos(Scores, "alpha"), (v + 5)),
