@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 90 fns, 0 structs | 30 effectful]
+// [Alien pure view (rust) | 91 fns, 0 structs | 30 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -186,11 +186,28 @@ pub mod acr_http {
         (((b < 32) && (!(b == 9))) || (b == 127))
     }
 
-    /// Returns t if s[i..n) holds no control bytes other than HTAB.
+    /// Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
+    /// With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
+    /// adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+    // local
+    fn visible_ascii_word_p(w: i64) -> bool {
+        let high = 2155905152;
+        (
+            ((w & high) == 0) &&
+            (
+                ((al_wrap(((w | high) - 538976288)) & high) == high) &&
+                ((al_wrap((w + 16843009)) & high) == 0)
+            )
+        )
+    }
+
+    /// Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid).
     // local
     fn no_ctl_loop(s: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
+        } else if ((al_wrap((i + 4)) <= n) && al_truthy(visible_ascii_word_p(bytes_u32_at(s, i)))) {
+            no_ctl_loop(s, al_wrap((i + 4)), n)
         } else if al_truthy(ctl_byte_p(al_at(s, i))) {
             None
         } else {
@@ -471,7 +488,11 @@ pub mod acr_http {
     // local
     fn eq_ci_slice_p(raw: String, lo: i64, hi: i64, target: String) -> bool {
         let n = target.len();
-        (if (al_wrap((hi - lo)) == n) { eq_ci_slice_loop(raw, lo, target, 0, n) } else { None })
+        if (al_wrap((hi - lo)) == n) {
+            al_or(string_eq_at(raw, lo, target), || eq_ci_slice_loop(raw, lo, target, 0, n))
+        } else {
+            None
+        }
     }
 
     /// Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
@@ -696,11 +717,8 @@ pub mod acr_http {
                 parse_headers_loop(raw, next_pos, n, acc, dups, ndups, strict)
             } else {
                 let colon = bytes_find_byte(raw, pos, 58);
-                let b0 = al_at(raw, pos);
                 if (al_truthy(strict) &&
-                    ((b0 == 32) ||
-                        (b0 == 9) ||
-                        (colon < 0) ||
+                    ((colon < 0) ||
                         (colon >= eol) ||
                         (!(al_truthy(token_range_p(raw, pos, colon)))) ||
                         (!(al_truthy(no_ctl_loop(raw, al_wrap((colon + 1)), eol)))))) {
@@ -708,8 +726,8 @@ pub mod acr_http {
                 } else if ((colon < 0) || (colon >= eol)) {
                     parse_headers_loop(raw, next_pos, n, acc, dups, ndups, strict)
                 } else {
-                    let klo = trim_left_idx(raw, pos, colon);
-                    let khi = trim_right_idx(raw, klo, colon);
+                    let klo = (if al_truthy(strict) { pos } else { trim_left_idx(raw, pos, colon) });
+                    let khi = (if al_truthy(strict) { colon } else { trim_right_idx(raw, klo, colon) });
                     if (khi <= klo) {
                         parse_headers_loop(raw, next_pos, n, acc, dups, ndups, strict)
                     } else {

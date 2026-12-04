@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 56 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -143,15 +143,20 @@ def xa_acr_collect_air_data_names(items, acc):
     else:
         return xa_acr_collect_air_data_names(tail(items), xa_sb_put(nth(0, head(items)), True, acc))
 
-# Build the complete set of stock runtime routine, alias, and trampoline symbol names.
-def xa_acr_stock_rt_names():
-    return xa_sb_put("_start", True, xa_sb_put("xa_bss_base", True, xa_air_rt_full_fn_lbl_map()))
-
 # Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
-def xa_acr_stock_data_names():
-    rt_d0 = xa_air_m4b_collect_data_lbls(xa_air_m4b_rt_data_opts(None, None), {})
-    raw = xa_air_rt_full_raw_and_lbl_map()
-    return xa_acr_collect_air_data_names(nth(0, raw), rt_d0)
+# local
+def xa_acr_stock_data_names_from(items):
+    return xa_acr_collect_air_data_names(items, xa_air_m4b_collect_data_lbls(xa_air_m4b_rt_data_opts(None, None), {}))
+
+# Index trusted stock symbols once and pass the same snapshot to validation and runtime lowering.
+# Returns (validation-result . stock-raw), so no caller can supply a competing stock symbol set.
+def xa_acr_prepare_manifest(man):
+    stock_raw = xa_air_rt_full_raw_and_lbl_map()
+    return cons(xa_acr_validate_manifest_with_stock(man, stock_raw), stock_raw)
+
+# Validate a standalone optional runtime manifest using the compiler's bundled stock runtime.
+def xa_acr_validate_manifest(man):
+    return head(xa_acr_prepare_manifest(man))
 
 # Index expected signature allowlist ((name ptypes rtypes) ...) into a map; fail closed on duplicates.
 def xa_acr_index_expected_sigs(xs, seen):
@@ -415,8 +420,9 @@ def xa_acr_val_bridge_map(bmap, rt_ptypes, seen_users):
             else:
                 return xa_acr_val_bridge_map(tail(bmap), rt_ptypes, xa_sb_put(ufn, it, seen_users))
 
-# Validate an entire P0 optional runtime manifest; fail closed on any collision, mismatch, or unresolved reference.
-def xa_acr_validate_manifest(man):
+# Validate against stock labels and data indexed from the compiler's own bundled runtime.
+# local
+def xa_acr_validate_manifest_with_stock(man, stock_raw):
     if (not (pairp(man) and
         al_truthy(xa_air_proper_list_p(man)) and
         al_num_eq(xa_list_len(man), 9) and
@@ -428,8 +434,8 @@ def xa_acr_validate_manifest(man):
             return esr
         else:
             exp_sigs = tail(esr)
-            stock_rt = xa_acr_stock_rt_names()
-            stock_data = xa_acr_stock_data_names()
+            stock_rt = xa_sb_put("_start", True, xa_sb_put("xa_bss_base", True, nth(3, stock_raw)))
+            stock_data = xa_acr_stock_data_names_from(nth(0, stock_raw))
             rtr = xa_acr_val_rt_forms(xa_acr_man_rt_forms(man), exp_sigs, stock_rt, stock_data, None, None, {}, {}, {}, {}, {})
             if (not al_truthy(xa_acr_ok_p(rtr))):
                 return rtr

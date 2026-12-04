@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 25 fns, 0 structs | 7 effectful]
+// [Alien pure view (go) | 26 fns, 0 structs | 7 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -191,13 +191,13 @@ func xaAcrCPeephole(irList any, cmod any, o2P any) any {
 	}
 }
 
-// Run post-RA preemption CFG verification on one user function IR list when preempt-p is truthy.
+// Verify post-RA CFG directly on the numeric peephole output; the public entry still normalizes symbolic fixtures.
 // local
 func xaAcrCVerifyUserIr(fname any, irList any, jtblMap any, preemptP any) any {
 	if (preemptP == nil) {
 		return true
 	} else {
-		vr := xaAcrVerifyPostRaCfgOpts(fname, irList, jtblMap)
+		vr := xaAcrVerifyPostRaCfgNorm(fname, irList, jtblMap)
 		if (pairp(vr) && alTruthy(alHead(vr))) {
 			return true
 		} else {
@@ -217,21 +217,38 @@ func xaAcrCFrameBytes(irList any, acc any) any {
 		ins := alHead(irList)
 		op := func() any { if pairp(ins) { return alHead(ins) }; return -1 }()
 		add := func() any {
-			if (alEqual(op, 18) || alEqual(op, 20)) {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case 18, 20:
 				return 8
-			} else if (alEqual(op, 12) && alEqual(nth(1, ins), 4) && numberp(nth(2, ins)) && (nth(2, ins) > 0)) {
-				return nth(2, ins)
-			} else if (alEqual(op, 11) && alEqual(nth(1, ins), 4) && numberp(nth(2, ins)) && (nth(2, ins) < 0)) {
-				return (0 - nth(2, ins))
-			} else if (alEqual(op, 14) &&
-				alEqual(nth(1, ins), 4) &&
-				alEqual(nth(2, ins), 4) &&
-				numberp(nth(3, ins)) &&
-				(nth(3, ins) < 0)) {
-				return (0 - nth(3, ins))
-			} else if (alEqual(op, 31) && alEqual(nth(1, ins), 4)) {
-				return 16
-			} else {
+			case 12:
+				k := nth(2, ins)
+				if (alEqual(nth(1, ins), 4) && numberp(k) && (k > 0)) {
+					return k
+				} else {
+					return 0
+				}
+			case 11:
+				k := nth(2, ins)
+				if (alEqual(nth(1, ins), 4) && numberp(k) && (k < 0)) {
+					return (0 - k)
+				} else {
+					return 0
+				}
+			case 14:
+				k := nth(3, ins)
+				if (alEqual(nth(1, ins), 4) && alEqual(nth(2, ins), 4) && numberp(k) && (k < 0)) {
+					return (0 - k)
+				} else {
+					return 0
+				}
+			case 31:
+				if alEqual(nth(1, ins), 4) {
+					return 16
+				} else {
+					return 0
+				}
+			default:
 				return 0
 			}
 		}()
@@ -250,71 +267,62 @@ func xaAcrCMaxFrame(mf any, irList any) any {
 	}
 }
 
-// Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-// peephole-optimize, and stream into sst; returns (cmod sst max-frame-bytes).
+// Compile and check one function before handing IR to either assembler path.
+// local
+func xaAcrCCompileOne(afn any, fnLblMap any, dataMap any, cmod any, o2P any, preemptP any) any {
+	oldData := xaCmodXcmdata(cmod)
+	res := xaBeX64CompileFn(afn, fnLblMap, dataMap, cmod, nil)
+	if alTruthy(xaAirErrP(res)) {
+		panic(alTail(res))
+	} else {
+		payload := alTail(res)
+		newCmod := nth(1, payload)
+		opt := xaAcrCPeephole(alHead(payload), newCmod, o2P)
+		jtblMap := func() any { if alTruthy(preemptP) { return xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, nil, map[any]any{}) }; return nil }()
+		xaAcrCVerifyUserIr(xaAirFnName(afn), opt, jtblMap, preemptP)
+		return alCons(opt, xaParResetCode(newCmod))
+	}
+}
+
+// Stream checked non-top user definitions, retaining their maximum frame claim.
 // local
 func xaAcrCCompileUserFns(funcs any, fnLblMap any, dataMap any, cmod any, o2P any, preemptP any, sst any, mf any) any {
 	if (funcs == nil) {
 		return []any{cmod, sst, mf}
 	} else {
-		afn := alHead(funcs)
-		fname := xaAirFnName(afn)
-		oldData := xaCmodXcmdata(cmod)
-		res := xaBeX64CompileFn(afn, fnLblMap, dataMap, cmod, nil)
-		if alTruthy(xaAirErrP(res)) {
-			panic(alTail(res))
-		} else {
-			payload := alTail(res)
-			irList := nth(0, payload)
-			newCmod := nth(1, payload)
-			opt := xaAcrCPeephole(irList, newCmod, o2P)
-			jtblMap := func() any { if alTruthy(preemptP) { return xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, nil, map[any]any{}) }; return nil }()
-			xaAcrCVerifyUserIr(fname, opt, jtblMap, preemptP)
-			return xaAcrCCompileUserFns(
-				alTail(funcs),
-				fnLblMap,
-				dataMap,
-				xaCmodUpd(newCmod, _code, nil),
-				o2P,
-				preemptP,
-				xaStreamAddFnIr(opt, 4194304, sst),
-				xaAcrCMaxFrame(mf, opt),
-			)
-		}
+		r := xaAcrCCompileOne(alHead(funcs), fnLblMap, dataMap, cmod, o2P, preemptP)
+		ir := alHead(r)
+		return xaAcrCCompileUserFns(
+			alTail(funcs),
+			fnLblMap,
+			dataMap,
+			alTail(r),
+			o2P,
+			preemptP,
+			xaStreamAddFnIr(ir, 4194304, sst),
+			xaAcrCMaxFrame(mf, ir),
+		)
 	}
 }
 
-// Compile separated top-init user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-// and collect peepholed IR lists while accumulating interned literals in cmod; returns (cmod irs max-frame-bytes).
+// Collect sequential top-init IR while retaining its contribution to the frame guard.
 // local
 func xaAcrCCompileTopFns(funcs any, fnLblMap any, dataMap any, cmod any, o2P any, preemptP any, acc any, mf any) any {
 	if (funcs == nil) {
 		return []any{cmod, reverse(acc), mf}
 	} else {
-		afn := alHead(funcs)
-		fname := xaAirFnName(afn)
-		oldData := xaCmodXcmdata(cmod)
-		res := xaBeX64CompileFn(afn, fnLblMap, dataMap, cmod, nil)
-		if alTruthy(xaAirErrP(res)) {
-			panic(alTail(res))
-		} else {
-			payload := alTail(res)
-			irList := nth(0, payload)
-			newCmod := nth(1, payload)
-			opt := xaAcrCPeephole(irList, newCmod, o2P)
-			jtblMap := func() any { if alTruthy(preemptP) { return xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, nil, map[any]any{}) }; return nil }()
-			xaAcrCVerifyUserIr(fname, opt, jtblMap, preemptP)
-			return xaAcrCCompileTopFns(
-				alTail(funcs),
-				fnLblMap,
-				dataMap,
-				xaCmodUpd(newCmod, _code, nil),
-				o2P,
-				preemptP,
-				alCons(opt, acc),
-				xaAcrCMaxFrame(mf, opt),
-			)
-		}
+		r := xaAcrCCompileOne(alHead(funcs), fnLblMap, dataMap, cmod, o2P, preemptP)
+		ir := alHead(r)
+		return xaAcrCCompileTopFns(
+			alTail(funcs),
+			fnLblMap,
+			dataMap,
+			alTail(r),
+			o2P,
+			preemptP,
+			alCons(ir, acc),
+			xaAcrCMaxFrame(mf, ir),
+		)
 	}
 }
 
@@ -445,7 +453,9 @@ func xaAcrCompileUserForms(forms any, o2P any, preemptP any) any {
 		bcloRefs1 := nth(1, passRes)
 		fnLblMap := xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))))
 		man := xaAcrCFullManifest()
-		vr := xaAcrValidateManifest(man)
+		manifest := xaAcrPrepareManifest(man)
+		stockRaw := alTail(manifest)
+		vr := alHead(manifest)
 		if (!alTruthy(xaAcrOkP(vr))) {
 			panic(alTail(vr))
 		} else if (!(xaAcrManBridgeMap(man) == nil)) {
@@ -458,7 +468,6 @@ func xaAcrCompileUserForms(forms any, o2P any, preemptP any) any {
 			optLbls := nth(3, vv)
 			asmNorm := nth(4, vv)
 			dataNorm := nth(5, vv)
-			stockRaw := xaAirRtFullRawAndLblMap()
 			mergedSigs := xaAcrMergeMap(optSigs, nth(2, stockRaw))
 			mergedLbls := xaAcrMergeMap(optLbls, nth(3, stockRaw))
 			optFns0 := xaAirRtLowerRoutines(optRforms, "x86-64", mergedSigs)

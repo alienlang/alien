@@ -6,24 +6,25 @@
 ;;; 1. Stage-0 String & Table Helpers
 ;;; ============================================================================
 
-;; Return t iff string s begins with prefix pfx.
+;; Compare internal label prefixes without allocating slices for every audit or branch.
 (def- xa-acr-p-starts-with-p (s pfx)
-  (and (stringp s)
-       (let ((np (len pfx)))
-         (and (fx>= (len s) np) (equal (sub s 0 np) pfx)))))
+  (and (stringp s) (string-eq-at s 0 pfx)))
 
-;; Return t iff string s ends with suffix sfx.
+;; Compare a hook suffix at its exact byte offset without copying part of the name.
 (def- xa-acr-p-ends-with-p (s sfx)
   (and (stringp s)
-       (let ((ns (len s))
-             (nx (len sfx)))
-         (and (fx>= ns nx) (equal (sub s (fx- ns nx) ns) sfx)))))
+       (let ((off (fx- (len s) (len sfx))))
+         (and (fx>= off 0) (string-eq-at s off sfx)))))
+
+;; Look for the reserved hook marker before consulting the exact tagged-entry allowlist.
+(def- xa-acr-p-rewrite-link-hook (nm)
+  (if (and (stringp nm) (fx>= (string-find nm "__acr_rt_" 0) 0))
+    (xa-acr-p-rewrite-link-hook-allowlist nm)
+    nil))
 
 ;; Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
-;; Every target takes and returns tagged values; no raw-i64 routine (such as rt_acr_epoll_wait_fd) may
-;; be reachable here, or a user function with that name would pass fixnums as raw fds and leak raw
-;; results into the value world.
-(def- xa-acr-p-rewrite-link-hook (nm)
+;; Only targets with the tagged ABI are allowed; raw-i64 routines are never reachable here.
+(def- xa-acr-p-rewrite-link-hook-allowlist (nm)
   (cond
     ((xa-acr-p-ends-with-p nm "__acr_rt_link") "rt_acr_link")
     ((xa-acr-p-ends-with-p nm "__acr_rt_unlink") "rt_acr_unlink")
@@ -75,7 +76,8 @@
 
 ;; Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label.
 (def- xa-acr-p-forbidden-sym-p (nm)
-  (and (stringp nm) (or (xa-acr-p-forbidden-rt-p nm) (xa-acr-p-forbidden-clo-p nm))))
+  (and (xa-acr-p-starts-with-p nm "rt_")
+       (or (xa-acr-p-forbidden-rt-p nm) (xa-acr-p-forbidden-clo-p nm))))
 
 ;; Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
 (def- xa-acr-p-rewrite-actor-rt (nm)
@@ -825,14 +827,19 @@
         (t
          (xa-acr-extract-jtbls (cdr cur) stop-tail nil acc))))))
 
-;; Resolve one jump table's target label list against lbl-map into deduplicated block IDs, failing closed on missing targets.
-(def- xa-acr-cfg-resolve-jtbl-tgts (tgts lbl-map fn-name tlbl acc)
+;; Resolve a table's target labels to unique blocks, including repeated default slots and aliases.
+(def- xa-acr-cfg-resolve-jtbl-tgts (tgts lbl-map fn-name tlbl seen acc)
   (if (null tgts)
     (reverse acc)
-    (let ((hit (xa-sb-get (car tgts) lbl-map)))
-      (if (null hit)
-        (error (xa-cat4 "acr-cfg: jump table " tlbl " references unknown label in " fn-name))
-        (xa-acr-cfg-resolve-jtbl-tgts (cdr tgts) lbl-map fn-name tlbl (xa-acr-cfg-add-succ (cdr hit) acc))))))
+    (let ((bid (xa-sb-get-val (car tgts) lbl-map)))
+      (cond
+        ((null bid)
+         (error (xa-cat4 "acr-cfg: jump table " tlbl " references unknown label in " fn-name)))
+        ((xa-sb-has-p bid seen)
+         (xa-acr-cfg-resolve-jtbl-tgts (cdr tgts) lbl-map fn-name tlbl seen acc))
+        (t
+         (xa-acr-cfg-resolve-jtbl-tgts (cdr tgts) lbl-map fn-name tlbl
+           (xa-sb-put bid t seen) (cons bid acc)))))))
 
 ;; Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
 (def- xa-acr-cfg-resolve (raw-vec i nb lbl-map jtbl-map fn-name ic-acc sc-acc ex-acc)
@@ -863,7 +870,7 @@
                    (let ((jhit (if (null jtbl-map) nil (xa-sb-get targ jtbl-map))))
                      (cond
                        ((not (null jhit))
-                        (let ((tgts (xa-acr-cfg-resolve-jtbl-tgts (cdr jhit) lbl-map fn-name (str targ) nil)))
+                        (let ((tgts (xa-acr-cfg-resolve-jtbl-tgts (cdr jhit) lbl-map fn-name (str targ) nil nil)))
                           (if (null tgts)
                             (error (cat "acr-cfg: empty jump table " (cat (str targ) (cat " in " fn-name))))
                             (cons tgts nil))))
@@ -933,59 +940,52 @@
             (xa-acr-cfg-check-entry-tail (xa-append-fast (at succs-v u) rest)
               (xa-sb-put u t seen) succs-v ext-v fn-name)))))))
 
-;; Explicit-stack 3-color DFS over the poll-free CFG: reject any cycle and collect postorder nodes.
-(def- xa-acr-cfg-dfs-cycles (stk state post succs-v fn-name)
+;; Reject a poll-free cycle and compute longest paths in one DFS. A node absent from state is
+;; unvisited, -1 is on the current DFS stack, and a nonnegative entry is its finished path length.
+(def- xa-acr-cfg-dfs-paths (stk state mx icnt-v succs-v fn-name prefix)
   (if (null stk)
-    (cons state post)
+    (cons state mx)
     (let* ((top (car stk))
            (u (car top))
-           (rem (cdr top)))
+           (best (nth 1 top))
+           (rem (cdr (cdr top)))
+           (rest (cdr stk)))
       (if (null rem)
-        (xa-acr-cfg-dfs-cycles (cdr stk) (xa-sb-put u 2 state) (cons u post) succs-v fn-name)
+        (let* ((du (fx+ (at icnt-v u) best))
+               (parent (if (null rest) nil (car rest)))
+               (next (if (and (not (null parent)) (fx> du (nth 1 parent)))
+                       (cons (cons (car parent) (cons du (cdr (cdr parent)))) (cdr rest))
+                       rest)))
+          (xa-acr-cfg-dfs-paths next (xa-sb-put u du state) (if (fx> du mx) du mx)
+            icnt-v succs-v fn-name prefix))
         (let* ((v (car rem))
-               (stk1 (cons (cons u (cdr rem)) (cdr stk)))
-               (vhit (xa-sb-get v state)))
+               (dv (xa-sb-get-val v state)))
           (cond
-            ((null vhit)
-             (xa-acr-cfg-dfs-cycles (cons (cons v (at succs-v v)) stk1)
-               (xa-sb-put v 1 state) post succs-v fn-name))
-            ((fx= (cdr vhit) 1)
-             (error (xa-cat4 "acr-cfg: poll-free cycle detected in " fn-name " at block " (str v))))
-            (t (xa-acr-cfg-dfs-cycles stk1 state post succs-v fn-name))))))))
+            ((null dv)
+             (xa-acr-cfg-dfs-paths
+               (cons (cons v (cons 0 (at succs-v v))) (cons (cons u (cons best (cdr rem))) rest))
+               (xa-sb-put v -1 state) mx icnt-v succs-v fn-name prefix))
+            ((fx= dv -1)
+             (error (xa-cat4 prefix fn-name " at block " (str v))))
+            (t
+             (xa-acr-cfg-dfs-paths (cons (cons u (cons (if (fx> dv best) dv best) (cdr rem))) rest)
+               state mx icnt-v succs-v fn-name prefix))))))))
 
-;; Run cycle detection across every machine block 0..nb-1, returning reverse-postorder list.
-(def- xa-acr-cfg-all-cycles (b nb state post succs-v fn-name)
+;; Verify every block, not just entry-reachable blocks, and return the longest poll-free path.
+(def xa-acr-cfg-all-paths (b nb state mx icnt-v succs-v fn-name prefix)
   (cond
-    ((fx>= b nb) (reverse post))
+    ((fx>= b nb) mx)
     ((xa-sb-has-p b state)
-     (xa-acr-cfg-all-cycles (fx+ b 1) nb state post succs-v fn-name))
+     (xa-acr-cfg-all-paths (fx+ b 1) nb state mx icnt-v succs-v fn-name prefix))
     (t
-     (let ((r (xa-acr-cfg-dfs-cycles (list (cons b (at succs-v b)))
-                (xa-sb-put b 1 state) post succs-v fn-name)))
-       (xa-acr-cfg-all-cycles (fx+ b 1) nb (car r) (cdr r) succs-v fn-name)))))
+     (let ((r (xa-acr-cfg-dfs-paths (list (cons b (cons 0 (at succs-v b))))
+                (xa-sb-put b -1 state) mx icnt-v succs-v fn-name prefix)))
+       (xa-acr-cfg-all-paths (fx+ b 1) nb (car r) (cdr r) icnt-v succs-v fn-name prefix)))))
 
-;; Compute max dp[v] across successor block IDs succs (0 when succs is empty).
-(def- xa-acr-cfg-max-succ-dp (succs dp best)
-  (if (null succs)
-    best
-    (let* ((v (car succs))
-           (dv (xa-sb-get-val v dp))
-           (d (if (null dv) 0 dv)))
-      (xa-acr-cfg-max-succ-dp (cdr succs) dp (if (fx> d best) d best)))))
-
-;; Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
-(def- xa-acr-cfg-longest-path (rtopo icnt-v succs-v dp best)
-  (if (null rtopo)
-    best
-    (let* ((u (car rtopo))
-           (du (fx+ (at icnt-v u) (xa-acr-cfg-max-succ-dp (at succs-v u) dp 0)))
-           (nbest (if (fx> du best) du best)))
-      (xa-acr-cfg-longest-path (cdr rtopo) icnt-v succs-v (xa-sb-put u du dp) nbest))))
-
-;; Verify post-RA x86-64 machine CFG of one user function with optional exact .data jump-table map: reject any
-;; poll-free cycle or unpolled external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
-(def xa-acr-verify-post-ra-cfg-opts (fn-name ir-list jtbl-map)
-  (let ((insts (xa-norm-insts ir-list)))
+;; Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+;; An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
+(def xa-acr-verify-post-ra-cfg-norm (fn-name insts jtbl-map)
+  (let ((insts insts))
     (if (null insts)
       (error (cat "acr-cfg: empty IR for " fn-name))
       (let* ((sr (xa-acr-cfg-split insts 0 0 nil nil (map) nil))
@@ -1003,11 +1003,15 @@
                  (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb has-in fn-name))
                  (roots (xa-acr-cfg-collect-roots raw-vec 0 nb has-in nil))
                  (_e (xa-acr-cfg-check-entry-tail roots (map) succs-v ext-v fn-name))
-                 (rtopo (xa-acr-cfg-all-cycles 0 nb (map) nil succs-v fn-name))
-                 (mx (xa-acr-cfg-longest-path rtopo icnt-v succs-v (map) 0)))
+                 (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
+                       "acr-cfg: poll-free cycle detected in ")))
             (if (fx> mx 100000)
               (error (xa-cat4 "acr-cfg: straight-line non-poll bound exceeded in " fn-name " max=" (str mx)))
               (cons t mx))))))))
+
+;; Normalize symbolic and mixed-opcode fixtures before using the numeric verifier.
+(def xa-acr-verify-post-ra-cfg-opts (fn-name ir-list jtbl-map)
+  (xa-acr-verify-post-ra-cfg-norm fn-name (xa-norm-insts ir-list) jtbl-map))
 
 ;; Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
 (def xa-acr-verify-post-ra-cfg (fn-name ir-list)
@@ -1252,7 +1256,12 @@
              (ptr-mod (xa-air-mk-mod "ptr_bad" nil (list ptr-fn) nil))
              (ptr-r (xa-try (lambda () (xa-acr-audit-and-rewrite-mod ptr-mod nil nil t)))))
         (xa-acr-st-assert (eq (at ptr-r 0) 'err) "cycle header with raw ptr param was not rejected"))
-      ;; 5. Post-RA CFG verifier mutant rejections!
+      ;; 5. Check exact path accounting on a shared join and an independent post-poll segment.
+      (xa-acr-st-assert
+        (fx= (xa-acr-cfg-all-paths 0 5 nil 0 (vec 1 2 4 3 7)
+               (vec '(1 2) '(3) '(3) nil nil) "decimal_diamond" "acr-cfg: poll-free cycle detected in ") 8)
+        "longest post-RA path did not include the longer arm and shared join")
+      ;; 6. Post-RA CFG verifier mutant rejections!
       (xa-acr-st-expect-cfg-err "poll-free-loop-after-entry" "mut_loop"
         (list (list 0 "xfn_mut_loop") (list 18 5) (list 9 "rt_acr_poll")
               (list 0 ".Lhdr") (list 12 7 8) (list 10 7 0) (list 5 "ne" ".Lhdr")
