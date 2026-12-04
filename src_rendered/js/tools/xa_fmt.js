@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 418 fns, 0 structs | 24 effectful]
+// [Alien pure view (js) | 439 fns, 0 structs | 24 effectful]
 // effects: sys-exec=24, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -616,23 +616,60 @@ function xafSkipLitLoop(src, i, n, term, ls) {
   }
 }
 
-/** Consume horizontal whitespace and an optional trailing `;` comment on the same line. */
-/** @param {string} src @param {bigint} i @param {bigint} n */
-function xafScanEolCmt(src, i, n) {
+/** Check whether an ASCII string contains any uppercase A..Z byte, avoiding string-downcase allocation when already lowercase. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function xafHasUpperP(s, i, n) {
   if ((i >= n)) {
-    return ["", i];
+    return null;
+  } else {
+    const c = al_at(s, i);
+    if (((c >= 65n) && (c <= 90n))) {
+      return true;
+    } else {
+      return xafHasUpperP(s, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Return `s` unchanged when already lowercase, falling back to `string-downcase` only when A..Z is present. */
+// local
+/** @param {string} s @returns {string} */
+function xafFastDowncase(s) {
+  if (al_truthy(xafHasUpperP(s, 0n, al_len(s)))) {
+    return stringDowncase(s);
+  } else {
+    return s;
+  }
+}
+
+/** Advance past contiguous horizontal ASCII whitespace (` `, `\t`, `\r`) in a tight loop. */
+// local
+/** @param {string} src @param {bigint} i @param {bigint} n @returns {bigint} */
+function xafSkipHorizWs(src, i, n) {
+  if ((i >= n)) {
+    return n;
   } else {
     const c = al_at(src, i);
     if (((c === 32n) || (c === 9n) || (c === 13n))) {
-      return xafScanEolCmt(src, al_wrap((i + 1n)), n);
-    } else if ((c === 59n)) {
-      const nl = bytesFindByte(src, i, 10n);
-      const end = ((nl < 0n) ? n : nl);
-      const txt = xafTrimRight(al_sub(src, i, end));
-      return [txt, end];
+      return xafSkipHorizWs(src, al_wrap((i + 1n)), n);
     } else {
-      return ["", i];
+      return i;
     }
+  }
+}
+
+/** Consume horizontal whitespace and an optional trailing `;` comment on the same line. */
+/** @param {string} src @param {bigint} i @param {bigint} n */
+function xafScanEolCmt(src, i, n) {
+  const p = xafSkipHorizWs(src, i, n);
+  if (((p < n) && (al_at(src, p) === 59n))) {
+    const nl = bytesFindByte(src, p, 10n);
+    const end = ((nl < 0n) ? n : nl);
+    const txt = xafTrimRight(al_sub(src, p, end));
+    return [txt, end];
+  } else {
+    return ["", p];
   }
 }
 
@@ -647,7 +684,7 @@ function xafScanTriviaLoop(src, i, n, nls, ls, acc) {
   } else {
     const c = al_at(src, i);
     if (((c === 32n) || (c === 9n) || (c === 13n))) {
-      return xafScanTriviaLoop(src, al_wrap((i + 1n)), n, nls, ls, acc);
+      return xafScanTriviaLoop(src, xafSkipHorizWs(src, al_wrap((i + 1n)), n), n, nls, ls, acc);
     } else if ((c === 10n)) {
       const next = bytesSkipWs(src, al_wrap((i + 1n)));
       const last = xafFindLastNl(src, al_wrap((next - 1n)));
@@ -722,11 +759,45 @@ function xafParseAddNode(src, endPos, n, ls, frames, quotes, triv, ritems, node)
   return xafParseLoop(src, next, n, ls, frames, null, cons(item, ritems));
 }
 
+/** Fast inline EOL scan + attach for unquoted nodes, skipping `xaf-scan-eol-cmt` on `)`, `\n`, EOF, or single-space-before-token. */
+// local
+/** @param {string} src @param {bigint} endPos @param {bigint} n @param {bigint} ls @param {readonly (readonly unknown[])[]} frames @param {readonly (readonly unknown[])[]} quotes @param {readonly [unknown, unknown][]} triv @param {readonly (readonly unknown[])[]} ritems @param {readonly unknown[]} node */
+function xafParseAddFast(src, endPos, n, ls, frames, quotes, triv, ritems, node) {
+  if ((!(quotes === null))) {
+    return xafParseAddNode(src, endPos, n, ls, frames, quotes, triv, ritems, node);
+  } else if ((endPos >= n)) {
+    return xafParseLoop(src, n, n, ls, frames, null, cons([sym("item"), triv, node, ""], ritems));
+  } else {
+    const c1 = al_at(src, endPos);
+    if (((c1 === 41n) || (c1 === 10n))) {
+      return xafParseLoop(src, endPos, n, ls, frames, null, cons([sym("item"), triv, node, ""], ritems));
+    } else if (((c1 === 32n) &&
+      (al_wrap((endPos + 1n)) < n) &&
+      al_truthy((() => {
+        const c2 = al_at(src, al_wrap((endPos + 1n)));
+        return (al_bool((c2 > 32n)) && al_bool((!(c2 === 59n))));
+      })()))) {
+      return xafParseLoop(src, al_wrap((endPos + 1n)), n, ls, frames, null, cons([sym("item"), triv, node, ""], ritems));
+    } else {
+      const [eol, next] = xafScanEolCmt(src, endPos, n);
+      return xafParseLoop(src, next, n, ls, frames, null, cons([sym("item"), triv, node, eol], ritems));
+    }
+  }
+}
+
 /** Save only suspended parents on the stack. The current items and quotes stay in the loop arguments. */
 // local
 /** @param {string} src @param {bigint} i @param {bigint} n @param {bigint} ls @param {readonly (readonly unknown[])[]} frames @param {readonly (readonly unknown[])[]} quotes @param {readonly (readonly unknown[])[]} ritems */
 function xafParseLoop(src, i, n, ls, frames, quotes, ritems) {
-  const [triv, p, ls1] = xafScanTriviaLoop(src, i, n, 0n, ls, null);
+  const [triv, p, ls1] = (
+  ((i < n) &&
+    al_truthy((() => {
+      const c0 = al_at(src, i);
+      return (al_bool((c0 > 32n)) && al_bool((!(c0 === 59n))));
+    })()))
+    ? [null, i, ls]
+    : xafScanTriviaLoop(src, i, n, 0n, ls, null)
+);
   if ((p >= n)) {
     if ((pairp(frames) || pairp(quotes))) {
       return [null, "Unclosed '(' or '#(' or dangling quote", null];
@@ -773,7 +844,7 @@ function xafParseLoop(src, i, n, ls, frames, quotes, ritems) {
               ]
               : [kind, reverse(ritems), triv, start, endPos, col]
           );
-          return xafParseAddNode(src, endPos, n, ls1, tail(frames), al_at(fr, 4n), al_at(fr, 5n), al_at(fr, 3n), node);
+          return xafParseAddFast(src, endPos, n, ls1, tail(frames), al_at(fr, 4n), al_at(fr, 5n), al_at(fr, 3n), node);
         }
       }
     } else if (((c === 34n) || (c === 124n))) {
@@ -791,7 +862,7 @@ function xafParseLoop(src, i, n, ls, frames, quotes, ritems) {
           al_wrap((p - ls1)),
           al_bool((!(c === 34n)))
         ];
-        return xafParseAddNode(src, endPos, n, ls2, frames, quotes, triv, ritems, node);
+        return xafParseAddFast(src, endPos, n, ls2, frames, quotes, triv, ritems, node);
       }
     } else {
       const endPos = bytesScanAtom(src, p);
@@ -800,18 +871,161 @@ function xafParseLoop(src, i, n, ls, frames, quotes, ritems) {
       const node = [
         sym("atom"),
         raw,
-        stringDowncase(raw),
+        xafFastDowncase(raw),
         p,
         endPos,
         al_wrap((p - ls1)),
         al_bool((!al_truthy(numeric)))
       ];
-      if ((quotes === null)) {
-        const [eol, next] = xafScanEolCmt(src, endPos, n);
-        return xafParseLoop(src, next, n, ls1, frames, null, cons(xafMkItem(triv, node, eol), ritems));
+      return xafParseAddFast(src, endPos, n, ls1, frames, quotes, triv, ritems, node);
+    }
+  }
+}
+
+/** Attach one completed item in single-form streaming mode: returns immediately at top level (`frames` = nil), else continues inside enclosing frame. */
+// local
+/** @param {string} src @param {bigint} endPos @param {bigint} n @param {bigint} ls @param {readonly (readonly unknown[])[]} frames @param {readonly (readonly unknown[])[]} quotes @param {readonly [unknown, unknown][]} triv @param {readonly (readonly unknown[])[]} ritems @param {readonly unknown[]} node */
+function xafParseOneAdd(src, endPos, n, ls, frames, quotes, triv, ritems, node) {
+  if ((!(quotes === null))) {
+    const [next, item] = xafAttachNode(src, node, endPos, quotes, triv);
+    if ((frames === null)) {
+      return [sym("ok"), item, next, ls];
+    } else {
+      return xafParseOneLoop(src, next, n, ls, frames, null, cons(item, ritems));
+    }
+  } else if ((endPos >= n)) {
+    const item = [sym("item"), triv, node, ""];
+    if ((frames === null)) {
+      return [sym("ok"), item, n, ls];
+    } else {
+      return xafParseOneLoop(src, n, n, ls, frames, null, cons(item, ritems));
+    }
+  } else {
+    const c1 = al_at(src, endPos);
+    if (((c1 === 41n) || (c1 === 10n))) {
+      const item = [sym("item"), triv, node, ""];
+      if ((frames === null)) {
+        return [sym("ok"), item, endPos, ls];
       } else {
-        return xafParseAddNode(src, endPos, n, ls1, frames, quotes, triv, ritems, node);
+        return xafParseOneLoop(src, endPos, n, ls, frames, null, cons(item, ritems));
       }
+    } else if (((c1 === 32n) &&
+      (al_wrap((endPos + 1n)) < n) &&
+      al_truthy((() => {
+        const c2 = al_at(src, al_wrap((endPos + 1n)));
+        return (al_bool((c2 > 32n)) && al_bool((!(c2 === 59n))));
+      })()))) {
+      const item = [sym("item"), triv, node, ""];
+      if ((frames === null)) {
+        return [sym("ok"), item, al_wrap((endPos + 1n)), ls];
+      } else {
+        return xafParseOneLoop(src, al_wrap((endPos + 1n)), n, ls, frames, null, cons(item, ritems));
+      }
+    } else {
+      const [eol, next] = xafScanEolCmt(src, endPos, n);
+      const item = [sym("item"), triv, node, eol];
+      if ((frames === null)) {
+        return [sym("ok"), item, next, ls];
+      } else {
+        return xafParseOneLoop(src, next, n, ls, frames, null, cons(item, ritems));
+      }
+    }
+  }
+}
+
+/** Parse exactly one top-level CST item starting at `(i, ls)` so streaming mode can process each form inside a small per-form arena. */
+// local
+/** @param {string} src @param {bigint} i @param {bigint} n @param {bigint} ls @param {readonly (readonly unknown[])[]} frames @param {readonly (readonly unknown[])[]} quotes @param {readonly (readonly unknown[])[]} ritems */
+function xafParseOneLoop(src, i, n, ls, frames, quotes, ritems) {
+  const [triv, p, ls1] = (
+  ((i < n) &&
+    al_truthy((() => {
+      const c0 = al_at(src, i);
+      return (al_bool((c0 > 32n)) && al_bool((!(c0 === 59n))));
+    })()))
+    ? [null, i, ls]
+    : xafScanTriviaLoop(src, i, n, 0n, ls, null)
+);
+  if ((p >= n)) {
+    if ((pairp(frames) || pairp(quotes))) {
+      return [sym("err"), "Unclosed '(' or '#(' or dangling quote", n, ls1];
+    } else {
+      return [sym("eof"), null, n, ls1];
+    }
+  } else {
+    const c = al_at(src, p);
+    if (((c === 39n) || (c === 96n) || (c === 44n))) {
+      const splice = (
+        al_bool((c === 44n)) &&
+        (al_bool((al_wrap((p + 1n)) < n)) && al_bool((al_at(src, al_wrap((p + 1n))) === 64n)))
+      );
+      const qstr = ((c === 39n) ? "'" : ((c === 96n) ? "`" : (al_truthy(splice) ? ",@" : ",")));
+      const next = al_wrap((p + (al_truthy(splice) ? 2n : 1n)));
+      return xafParseOneLoop(src, next, n, ls1, frames, cons([qstr, p, al_wrap((p - ls1)), triv], quotes), ritems);
+    } else if (((c === 40n) ||
+      ((c === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n)))) {
+      const fr = [((c === 40n) ? sym("list") : sym("vec")), p, al_wrap((p - ls1)), ritems, quotes, triv];
+      return xafParseOneLoop(src, al_wrap((p + ((c === 40n) ? 1n : 2n))), n, ls1, cons(fr, frames), null, null);
+    } else if ((c === 41n)) {
+      if (((frames === null) || pairp(quotes))) {
+        return [sym("err"), "Unexpected ')'", p, ls1];
+      } else {
+        const fr = head(frames);
+        const kind = al_at(fr, 0n);
+        const start = al_at(fr, 1n);
+        const col = al_at(fr, 2n);
+        const endPos = al_wrap((p + 1n));
+        const dotted = xafDotPenultP(ritems);
+        if ((al_truthy(dotted) && al_eq(kind, sym("vec")))) {
+          return [sym("err"), "Dotted pair syntax not allowed inside vector literal", p, ls1];
+        } else {
+          const node = (
+            al_truthy(dotted)
+              ? [
+                sym("dot"),
+                reverse(tail(tail(ritems))),
+                xafMergeDotTail(head(tail(ritems)), head(ritems)),
+                triv,
+                start,
+                endPos,
+                col
+              ]
+              : [kind, reverse(ritems), triv, start, endPos, col]
+          );
+          return xafParseOneAdd(src, endPos, n, ls1, tail(frames), al_at(fr, 4n), al_at(fr, 5n), al_at(fr, 3n), node);
+        }
+      }
+    } else if (((c === 34n) || (c === 124n))) {
+      const [ok, endPos, ls2] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, c, ls1);
+      if ((ok === null)) {
+        return [sym("err"), endPos, p, ls1];
+      } else {
+        const raw = al_sub(src, p, endPos);
+        const node = [
+          sym("atom"),
+          raw,
+          ((c === 34n) ? raw : xafBarLow(raw)),
+          p,
+          endPos,
+          al_wrap((p - ls1)),
+          al_bool((!(c === 34n)))
+        ];
+        return xafParseOneAdd(src, endPos, n, ls2, frames, quotes, triv, ritems, node);
+      }
+    } else {
+      const endPos = bytesScanAtom(src, p);
+      const raw = al_sub(src, p, endPos);
+      const numeric = (((c === 45n) || (c === 43n) || ((c >= 48n) && (c <= 57n))) ? xafAtomIsNumP(raw) : null);
+      const node = [
+        sym("atom"),
+        raw,
+        xafFastDowncase(raw),
+        p,
+        endPos,
+        al_wrap((p - ls1)),
+        al_bool((!al_truthy(numeric)))
+      ];
+      return xafParseOneAdd(src, endPos, n, ls1, frames, quotes, triv, ritems, node);
     }
   }
 }
@@ -982,32 +1196,59 @@ function xafHasKwArgP(items) {
   }));
 }
 
+/** Test whether `name` is registered in `bound`'s macro set without allocating a prefixed lookup key. */
+// local
+/** @param {string} name @param {ReadonlyMap<unknown, unknown>} bound @returns {boolean} */
+function xafHasMacP(name, bound) {
+  const ms = bound.get("__xaf_mac_set__");
+  return (al_bool((!(ms === null))) && al_bool(ms.has(name)));
+}
+
+/** Record one macro name into `bound`'s `"__xaf_mac_set__"` sub-map. */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} bmap @param {string} name @returns {ReadonlyMap<unknown, unknown>} */
+function xafPutMac(bmap, name) {
+  const ms = bmap.get("__xaf_mac_set__");
+  return mapPut(bmap, "__xaf_mac_set__", mapPut(((ms === null) ? new Map() : ms), name, true));
+}
+
+/** Record one local top-level def name into `bound`'s `"__xaf_ldef_set__"` sub-map. */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} bmap @param {string} name @returns {ReadonlyMap<unknown, unknown>} */
+function xafPutLdef(bmap, name) {
+  const ls = bmap.get("__xaf_ldef_set__");
+  return mapPut(bmap, "__xaf_ldef_set__", mapPut(((ls === null) ? new Map() : ls), name, true));
+}
+
 /** Identify calls to user-defined, compiler-internal, or opaque imported macros to block unsafe rewrites. */
 function xafIsUserMacP(hn, bound) {
   return (
-    al_bool((!(hn === null))) &&
-    (
-      al_equal(hn, "xa-asm") ||
-      (
-        al_equal(hn, "xa-emit") ||
-        (
-          al_equal(hn, "xa-cmod-upd") ||
-          (
-            al_equal(hn, "xa-fnctx-upd") ||
-            (
-              al_bool(bound.has(("__xaf_mac__" + hn))) ||
-              (
-                al_bool(bound.has("__xaf_ext_imp__")) &&
-                (
-                  al_bool((!(bound.has(("__xaf_ldef__" + hn))))) &&
-                  (al_bool((!al_truthy(xafThreadBadHeadP(hn)))) && al_bool((!al_truthy(xafIsCoreFnP(hn)))))
+    (!(hn === null))
+      ? (
+        ((al_len(hn) > 2n) &&
+          (al_at(hn, 0n) === 120n) &&
+          (al_equal(hn, "xa-asm") ||
+            al_equal(hn, "xa-emit") ||
+            al_equal(hn, "xa-cmod-upd") ||
+            al_equal(hn, "xa-fnctx-upd")))
+          ? true
+          : al_or(
+            xafHasMacP(hn, bound),
+            () => (
+              bound.has("__xaf_ext_imp__")
+                ? (
+                  al_truthy((() => {
+                    const ls = bound.get("__xaf_ldef_set__");
+                    return (al_bool((ls === null)) || al_bool((!ls.has(hn))));
+                  })())
+                    ? (al_bool((!al_truthy(xafThreadBadHeadP(hn)))) && al_bool((!al_truthy(xafIsCoreFnP(hn)))))
+                    : null
                 )
-              )
+                : null
             )
           )
-        )
       )
-    )
+      : null
   );
 }
 
@@ -1183,7 +1424,7 @@ function xafAddMacNames(pfx, mns, acc) {
   if ((mns === null)) {
     return acc;
   } else {
-    return xafAddMacNames(pfx, tail(mns), mapPut(acc, ("__xaf_mac__" + ((pfx === null) ? head(mns) : (pfx + "/" + head(mns)))), true));
+    return xafAddMacNames(pfx, tail(mns), xafPutMac(acc, ((pfx === null) ? head(mns) : (pfx + "/" + head(mns)))));
   }
 }
 
@@ -1249,10 +1490,10 @@ function xafCollectTopPass1(items, bmap, mmods, mexports) {
       const hn = xafSymLow(xafItemNode(head(xs)));
       if ((al_equal(hn, "defmacro") && pairp(tail(xs)))) {
         const mn = xafSymLow(xafItemNode(head(tail(xs))));
-        return xafCollectTopPass1(tail(items), ((mn === null) ? bmap : mapPut(bmap, ("__xaf_mac__" + mn), true)), mmods, mexports);
+        return xafCollectTopPass1(tail(items), ((mn === null) ? bmap : xafPutMac(bmap, mn)), mmods, mexports);
       } else if ((al_truthy(xafDefunHeadP(hn)) && pairp(tail(xs)))) {
         const fn = xafTypeHdrName(xafItemNode(head(tail(xs))));
-        return xafCollectTopPass1(tail(items), ((fn === null) ? bmap : mapPut(bmap, ("__xaf_ldef__" + fn), true)), mmods, mexports);
+        return xafCollectTopPass1(tail(items), ((fn === null) ? bmap : xafPutLdef(bmap, fn)), mmods, mexports);
       } else if ((al_equal(hn, "module") && pairp(tail(xs)))) {
         const modn = xafSymLow(xafItemNode(head(tail(xs))));
         if ((modn === null)) {
@@ -2217,25 +2458,22 @@ function xafBindParamsMap(pitems, bmap) {
     return bmap;
   } else {
     const pn = xafItemNode(head(pitems));
-    const nm = (al_truthy(xafIsSymNode(pn)) ? (() => {
+    if (al_truthy(xafIsSymNode(pn))) {
       const s = al_at(pn, 2n);
-      if (al_equal(s, "&rest")) {
-        return null;
-      } else {
-        return s;
-      }
-    })() : ((al_eq(al_at(pn, 0n), sym("list")) &&
+      return xafBindParamsMap(tail(pitems), (al_equal(s, "&rest") ? bmap : mapPut(bmap, s, true)));
+    } else if ((al_eq(al_at(pn, 0n), sym("list")) &&
       pairp(al_at(pn, 1n)) &&
-      al_truthy(xafIsSymNode(xafItemNode(head(al_at(pn, 1n)))))) ? (() => {
-      const s = al_at(xafItemNode(head(al_at(pn, 1n))), 2n);
-      if (al_equal(s, "&rest")) {
-        return null;
+      al_truthy(xafIsSymNode(xafItemNode(head(al_at(pn, 1n))))))) {
+      const nm = al_at(xafItemNode(head(al_at(pn, 1n))), 2n);
+      if (al_equal(nm, "&rest")) {
+        return xafBindParamsMap(tail(pitems), bmap);
       } else {
-        return s;
+        const tag = (al_truthy(xafLhsIsUniqP(pn, bmap)) ? sym("uniq") : true);
+        return xafBindParamsMap(tail(pitems), mapPut(bmap, nm, tag));
       }
-    })() : null));
-    const tag = (al_truthy(xafLhsIsUniqP(pn, bmap)) ? sym("uniq") : true);
-    return xafBindParamsMap(tail(pitems), ((nm === null) ? bmap : mapPut(bmap, nm, tag)));
+    } else {
+      return xafBindParamsMap(tail(pitems), bmap);
+    }
   }
 }
 
@@ -2664,72 +2902,82 @@ function xafTryThreadLetstar(hdIt, bndsIt, bodyIt, trail, bound) {
  */
 function xafFlattenLetLoop(curNd, accBnds, accTrail, anyMerged, bound) {
   const items = al_at(curNd, 1n);
-  const hdIt = head(items);
-  const hn = xafSymLow(xafItemNode(hdIt));
-  const bndsIt = head(tail(items));
-  const bndsNd = xafItemNode(bndsIt);
   const body = tail(tail(items));
-  const curTrail = xafStripBlankTriv(al_at(curNd, 2n), null);
-  if (((!(al_eq(al_at(bndsNd, 0n), sym("list")))) ||
-    (body === null) ||
-    (!(al_truthy(xafAllBndsValidP(al_at(bndsNd, 1n))))))) {
+  if (((anyMerged === null) &&
+    ((body === null) ||
+      (!(tail(body) === null)) ||
+      al_truthy((() => {
+        const b0Hn = xafListHeadLow(xafItemNode(head(body)));
+        return al_bool((!(al_equal(b0Hn, "let") || al_equal(b0Hn, "let*"))));
+      })())))) {
     return [null, curNd];
   } else {
-    const bitems = al_at(bndsNd, 1n);
-    const isLet = al_equal(hn, "let");
-    const seqOk = (al_truthy(isLet) ? xafParLetSeqSafeP(bitems, bound) : true);
-    if (((anyMerged === null) && (!al_truthy(seqOk)))) {
+    const hdIt = head(items);
+    const hn = xafSymLow(xafItemNode(hdIt));
+    const bndsIt = head(tail(items));
+    const bndsNd = xafItemNode(bndsIt);
+    const curTrail = xafStripBlankTriv(al_at(curNd, 2n), null);
+    if (((!(al_eq(al_at(bndsNd, 0n), sym("list")))) ||
+      (body === null) ||
+      (!(al_truthy(xafAllBndsValidP(al_at(bndsNd, 1n))))))) {
       return [null, curNd];
     } else {
-      const preBnds = xafAppend(xafItemExtraCmts(hdIt), xafStripBlankTriv(xafItemTriv(bndsIt), null));
-      const bitems2 = (
-        (pairp(bitems) && (!(preBnds === null)))
-          ? cons(xafPrependTrivToItem(preBnds, head(bitems)), tail(bitems))
-          : bitems
-      );
-      const nacc = xafAppend(accBnds, bitems2);
-      const afterBnds0 = xafAppend(((bitems === null) ? preBnds : null), xafStripBlankTriv(al_at(bndsNd, 2n), null));
-      const afterBnds = (
-        (al_len(xafItemEol(bndsIt)) > 0n)
-          ? xafAppend(afterBnds0, [cons(sym("cmt"), xafItemEol(bndsIt))])
-          : afterBnds0
-      );
-      const ntrail = xafAppend(curTrail, accTrail);
-      if ((tail(body) === null)) {
-        const b0It = head(body);
-        const b0Nd = xafItemNode(b0It);
-        const b0Hn = xafListHeadLow(b0Nd);
-        if (((al_equal(b0Hn, "let") || al_equal(b0Hn, "let*")) &&
-          (xafListLen(al_at(b0Nd, 1n)) >= 3n) &&
-          al_truthy((() => {
-            const ib = xafItemNode(head(tail(al_at(b0Nd, 1n))));
-            return (
-              al_eq(al_at(ib, 0n), sym("list"))
-                ? (
-                  al_truthy(xafAllBndsValidP(al_at(ib, 1n)))
-                    ? (al_equal(b0Hn, "let*") ? true : xafParLetSeqSafeP(al_at(ib, 1n), bound))
-                    : null
-                )
-                : null
-            );
-          })()))) {
-          const b0Lead = xafAppend(afterBnds, xafStripBlankTriv(xafItemTriv(b0It), null));
-          const b0Eol = ((al_len(xafItemEol(b0It)) > 0n) ? [cons(sym("cmt"), xafItemEol(b0It))] : null);
-          const iitems = al_at(b0Nd, 1n);
-          const ihdIt = xafPrependTrivToItem(b0Lead, head(iitems));
-          const nextNd = xafMkListNode(cons(ihdIt, tail(iitems)), al_at(b0Nd, 2n));
-          return xafFlattenLetLoop(nextNd, nacc, xafAppend(b0Eol, ntrail), true, bound);
+      const bitems = al_at(bndsNd, 1n);
+      const isLet = al_equal(hn, "let");
+      const seqOk = (al_truthy(isLet) ? xafParLetSeqSafeP(bitems, bound) : true);
+      if (((anyMerged === null) && (!al_truthy(seqOk)))) {
+        return [null, curNd];
+      } else {
+        const preBnds = xafAppend(xafItemExtraCmts(hdIt), xafStripBlankTriv(xafItemTriv(bndsIt), null));
+        const bitems2 = (
+          (pairp(bitems) && (!(preBnds === null)))
+            ? cons(xafPrependTrivToItem(preBnds, head(bitems)), tail(bitems))
+            : bitems
+        );
+        const nacc = xafAppend(accBnds, bitems2);
+        const afterBnds0 = xafAppend(((bitems === null) ? preBnds : null), xafStripBlankTriv(al_at(bndsNd, 2n), null));
+        const afterBnds = (
+          (al_len(xafItemEol(bndsIt)) > 0n)
+            ? xafAppend(afterBnds0, [cons(sym("cmt"), xafItemEol(bndsIt))])
+            : afterBnds0
+        );
+        const ntrail = xafAppend(curTrail, accTrail);
+        if ((tail(body) === null)) {
+          const b0It = head(body);
+          const b0Nd = xafItemNode(b0It);
+          const b0Hn = xafListHeadLow(b0Nd);
+          if (((al_equal(b0Hn, "let") || al_equal(b0Hn, "let*")) &&
+            (xafListLen(al_at(b0Nd, 1n)) >= 3n) &&
+            al_truthy((() => {
+              const ib = xafItemNode(head(tail(al_at(b0Nd, 1n))));
+              return (
+                al_eq(al_at(ib, 0n), sym("list"))
+                  ? (
+                    al_truthy(xafAllBndsValidP(al_at(ib, 1n)))
+                      ? (al_equal(b0Hn, "let*") ? true : xafParLetSeqSafeP(al_at(ib, 1n), bound))
+                      : null
+                  )
+                  : null
+              );
+            })()))) {
+            const b0Lead = xafAppend(afterBnds, xafStripBlankTriv(xafItemTriv(b0It), null));
+            const b0Eol = ((al_len(xafItemEol(b0It)) > 0n) ? [cons(sym("cmt"), xafItemEol(b0It))] : null);
+            const iitems = al_at(b0Nd, 1n);
+            const ihdIt = xafPrependTrivToItem(b0Lead, head(iitems));
+            const nextNd = xafMkListNode(cons(ihdIt, tail(iitems)), al_at(b0Nd, 2n));
+            return xafFlattenLetLoop(nextNd, nacc, xafAppend(b0Eol, ntrail), true, bound);
+          } else if (al_truthy(anyMerged)) {
+            const body2 = ((afterBnds === null) ? body : cons(xafPrependTrivToItem(afterBnds, head(body)), tail(body)));
+            return [true, xafMkListNode(cons(xafMkSymItem("let*"), cons(xafMkItem(null, xafMkListNode(nacc, null), ""), body2)), ntrail)];
+          } else {
+            return [null, curNd];
+          }
         } else if (al_truthy(anyMerged)) {
           const body2 = ((afterBnds === null) ? body : cons(xafPrependTrivToItem(afterBnds, head(body)), tail(body)));
           return [true, xafMkListNode(cons(xafMkSymItem("let*"), cons(xafMkItem(null, xafMkListNode(nacc, null), ""), body2)), ntrail)];
         } else {
           return [null, curNd];
         }
-      } else if (al_truthy(anyMerged)) {
-        const body2 = ((afterBnds === null) ? body : cons(xafPrependTrivToItem(afterBnds, head(body)), tail(body)));
-        return [true, xafMkListNode(cons(xafMkSymItem("let*"), cons(xafMkItem(null, xafMkListNode(nacc, null), ""), body2)), ntrail)];
-      } else {
-        return [null, curNd];
       }
     }
   }
@@ -3169,7 +3417,7 @@ function xafCoreUnshadowedP(sym_2, bound, fctx) {
     al_bool((bound.get(sym_2) === null)) &&
     (
       al_bool((topdefs.get(sym_2) === null)) &&
-      (al_bool((mcnts.get(sym_2) === null)) && al_bool((bound.get(("__xaf_mac__" + sym_2)) === null)))
+      (al_bool((mcnts.get(sym_2) === null)) && al_bool((!(al_truthy(xafHasMacP(sym_2, bound))))))
     )
   );
 }
@@ -5836,20 +6084,37 @@ function xafXformLetBnds(bitems, evalBound, curBound, seqP, flags, acc, anyChg) 
   } else {
     const bi = head(bitems);
     const bnd = xafItemNode(bi);
-    if ((al_eq(al_at(bnd, 0n), sym("list")) && (xafListLen(al_at(bnd, 1n)) === 2n))) {
-      const lhsIt = head(al_at(bnd, 1n));
-      const rhsIt = head(tail(al_at(bnd, 1n)));
-      const nm = xafBndLhsSym(bnd);
-      const tag = (al_truthy(xafLhsIsUniqP(xafItemNode(lhsIt), curBound)) ? sym("uniq") : true);
+    if ((al_eq(al_at(bnd, 0n), sym("list")) &&
+      al_truthy((() => {
+        const bs = al_at(bnd, 1n);
+        return (pairp(bs) && (pairp(tail(bs)) && al_bool((tail(tail(bs)) === null))));
+      })()))) {
+      const bs = al_at(bnd, 1n);
+      const lhsIt = head(bs);
+      const rhsIt = head(tail(bs));
+      const lhsNd = xafItemNode(lhsIt);
+      const rhsNd = xafItemNode(rhsIt);
+      const nm = (al_truthy(xafIsSymNode(lhsNd)) ? al_at(lhsNd, 2n) : ((al_eq(al_at(lhsNd, 0n), sym("list")) &&
+        pairp(al_at(lhsNd, 1n)) &&
+        al_truthy(xafIsSymNode(xafItemNode(head(al_at(lhsNd, 1n)))))) ? al_at(xafItemNode(head(al_at(lhsNd, 1n))), 2n) : null));
+      const tag = (
+        (al_eq(al_at(lhsNd, 0n), sym("list")) && al_truthy(xafLhsIsUniqP(lhsNd, curBound)))
+          ? sym("uniq")
+          : true
+      );
       const eb = (al_truthy(seqP) ? curBound : evalBound);
       const nb = ((nm === null) ? curBound : mapPut(curBound, nm, tag));
-      const [chg, rhs2] = xafXformNode(xafItemNode(rhsIt), eb, flags);
-      const bi2 = (
-        al_truthy(chg)
-          ? xafItemWithNode(bi, xafMkListNode([lhsIt, xafItemWithNode(rhsIt, rhs2)], al_at(bnd, 2n)))
-          : bi
-      );
-      return xafXformLetBnds(tail(bitems), evalBound, nb, seqP, flags, cons(bi2, acc), (al_truthy(anyChg) ? anyChg : chg));
+      if (al_eq(al_at(rhsNd, 0n), sym("list"))) {
+        const [chg, rhs2] = xafXformNode(rhsNd, eb, flags);
+        const bi2 = (
+          al_truthy(chg)
+            ? xafItemWithNode(bi, xafMkListNode([lhsIt, xafItemWithNode(rhsIt, rhs2)], al_at(bnd, 2n)))
+            : bi
+        );
+        return xafXformLetBnds(tail(bitems), evalBound, nb, seqP, flags, cons(bi2, acc), (al_truthy(anyChg) ? anyChg : chg));
+      } else {
+        return xafXformLetBnds(tail(bitems), evalBound, nb, seqP, flags, cons(bi, acc), anyChg);
+      }
     } else {
       return xafXformLetBnds(tail(bitems), evalBound, curBound, seqP, flags, cons(bi, acc), anyChg);
     }
@@ -5973,7 +6238,8 @@ function xafXformLetForm(nd, hn, bound, flags) {
           : nd
       );
       const [flat2, fnd2] = (
-  (al_truthy(al_at(flags, 0n)) &&
+  (al_truthy(bdchg) &&
+    al_truthy(al_at(flags, 0n)) &&
     (!bound.has("let*")) &&
     (al_equal(fhn, "let") || al_equal(fhn, "let*")))
     ? xafFlattenLetLoop(cur, null, null, null, bound)
@@ -6134,140 +6400,268 @@ function xafXformNode(nd, bound, flags) {
   }
 }
 
+/** Check whether a head symbol belongs to the skip-untouched special/declaration forms (fast first-byte dispatch). */
+// local
+/** @param {string} hn @param {bigint} c0 @returns {boolean} */
+function xafSkipHeadP(hn, c0) {
+  switch (c0) {
+    case 113n:
+    {
+      return (al_equal(hn, "quote") || al_equal(hn, "quasiquote"));
+    }
+    case 117n:
+    {
+      return (al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing"));
+    }
+    case 100n:
+    {
+      return (al_equal(hn, "defmacro") || (al_equal(hn, "defstruct") || al_equal(hn, "data")));
+    }
+    case 95n:
+    {
+      return al_equal(hn, "__xa_vec_lit");
+    }
+    case 115n:
+    {
+      return al_equal(hn, "struct");
+    }
+    case 101n:
+    {
+      return (al_equal(hn, "export") || (al_equal(hn, "extern-c") || al_equal(hn, "export-c")));
+    }
+    case 105n:
+    {
+      return al_equal(hn, "import");
+    }
+    case 108n:
+    {
+      return al_equal(hn, "law");
+    }
+    case 98n:
+    {
+      return al_equal(hn, "bidi-law");
+    }
+    case 118n:
+    {
+      return al_equal(hn, "verify-theorem");
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Transform a normal function-call list node, skipping head inspection and `xaf-finish-list-node` in standard mode. */
+// local
+function xafXformCallDefault(nd, items, bound, flags) {
+  if (((!(al_truthy(al_at(flags, 4n)))) &&
+    (!(al_eq(al_at(xafItemNode(head(items)), 0n), sym("list")))))) {
+    const [chg, xs2] = xafXformItems(tail(items), bound, flags);
+    if (al_truthy(chg)) {
+      return [true, xafMkListNode(cons(head(items), xs2), al_at(nd, 2n))];
+    } else {
+      return [null, nd];
+    }
+  } else {
+    const [chg, xs2] = xafXformItems(items, bound, flags);
+    return xafFinishListNode(chg, xs2, al_at(nd, 2n), nd, bound, flags);
+  }
+}
+
 /** Dispatch lexical-scope-aware AST transformations across all Alien special forms and function calls. */
 function xafXformNodeInner(nd, bound, flags) {
   const k = al_at(nd, 0n);
-  if ((al_eq(k, sym("atom")) ||
-    al_eq(k, sym("quote")) ||
-    al_eq(k, sym("vec")) ||
-    al_eq(k, sym("dot")))) {
+  if ((!(al_eq(k, sym("list"))))) {
     return [null, nd];
-  } else if (al_eq(k, sym("list"))) {
+  } else {
     const items = al_at(nd, 1n);
     if ((items === null)) {
       return [null, nd];
     } else {
       const hn = xafSymLow(xafItemNode(head(items)));
-      if ((al_equal(hn, "quote") ||
-        al_equal(hn, "quasiquote") ||
-        al_equal(hn, "unquote") ||
-        al_equal(hn, "unquote-splicing") ||
-        al_equal(hn, "defmacro") ||
-        al_equal(hn, "__xa_vec_lit") ||
-        al_equal(hn, "struct") ||
-        al_equal(hn, "defstruct") ||
-        al_equal(hn, "data") ||
-        al_equal(hn, "export") ||
-        al_equal(hn, "import") ||
-        al_equal(hn, "extern-c") ||
-        al_equal(hn, "export-c") ||
-        al_equal(hn, "law") ||
-        al_equal(hn, "bidi-law") ||
-        al_equal(hn, "verify-theorem") ||
-        al_truthy(xafIsUserMacP(hn, bound)) ||
-        (al_truthy(al_at(flags, 4n)) &&
-          (al_equal(hn, "requires") ||
-            al_equal(hn, "ensures") ||
-            al_equal(hn, "decreases") ||
-            al_equal(hn, "invariant") ||
-            al_truthy(xafIsT1ActiveHeadP(hn, bound)))))) {
-        return [null, nd];
-      } else if ((al_truthy(xafDefunHeadP(hn)) &&
-        (xafListLen(items) >= 4n) &&
-        al_eq(al_at(xafItemNode(nth(2n, items)), 0n), sym("list")))) {
-        const hdrNd = xafItemNode(head(tail(items)));
-        const pitems = al_at(xafItemNode(nth(2n, items)), 1n);
-        const b1 = (
-          al_eq(al_at(hdrNd, 0n), sym("list"))
-            ? mapPut(bound, "__xaf_fn_tparams__", xafTypeHdrTparams(hdrNd))
-            : bound
-        );
-        const b2 = xafBindParamsMap(pitems, b1);
-        const [hdr, rest1] = xafSkipDefunHeader(tail(tail(tail(items))));
-        const [ctrs, body] = xafSkipDefunContracts(rest1, null);
-        const [chg, body2] = xafXformItems(body, b2, flags);
-        return xafRetListIf(chg, cons(
-          head(items),
-          cons(head(tail(items)), cons(nth(2n, items), xafAppend(hdr, xafAppend(ctrs, body2))))
-        ), al_at(nd, 2n), nd);
-      } else if ((al_equal(hn, "module") && (xafListLen(items) >= 3n))) {
-        const modn = xafSymLow(xafItemNode(head(tail(items))));
-        const mmacs = xafCollectModMacs(tail(tail(items)), null);
-        const mtypes = bound.get("__xaf_mtypes__");
-        const mb00 = xafAddMacNames(null, mmacs, bound);
-        const mb0 = (
-          ((!(modn === null)) && (!(mtypes === null)) && mtypes.has(modn))
-            ? mapPut(mb00, "__xaf_types__", mtypes.get(modn))
-            : mb00
-        );
-        if (al_truthy(al_at(flags, 4n))) {
-          const mmods = bound.get("__xaf_mmods__");
-          const mexports = bound.get("__xaf_mexports__");
-          const ftd = bound.get("__xaf_file_topdefs__");
-          const mfctx = xafBuildFoldCtxInit(tail(tail(items)), true, ftd);
-          const maconf = xafCollectAliasConflicts(tail(tail(items)), mmods, new Map());
-          const mb = mapPut(mb0, "__xaf_fold_ctx__", mfctx);
-          const [chg, b2] = xafXformScopeItems(tail(tail(items)), mb, flags, mmods, mexports, maconf, null, null);
-          return xafRetListIf(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2n), nd);
-        } else {
-          const [chg, b2] = xafXformDeclItems(tail(tail(items)), mb0, flags, null, null);
-          return xafRetListIf(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2n), nd);
-        }
-      } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
-        (xafListLen(items) >= 3n))) {
-        return xafXformLetForm(nd, hn, bound, flags);
-      } else if (((al_equal(hn, "mv-let") || al_equal(hn, "bind")) &&
-        (xafListLen(items) >= 4n) &&
-        al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
-        const vitems = al_at(xafItemNode(head(tail(items))), 1n);
-        const b2 = xafBindParamsMap(vitems, bound);
-        const [chg1, p2] = xafXformNode(xafItemNode(nth(2n, items)), bound, flags);
-        const [chg2, bd2] = xafXformItems(tail(tail(tail(items))), b2, flags);
-        return xafFinishListNode((al_truthy(chg1) ? chg1 : chg2), cons(head(items), cons(head(tail(items)), cons(xafItemWithNode(nth(2n, items), p2), bd2))), al_at(nd, 2n), nd, bound, flags);
-      } else if ((al_equal(hn, "lambda") &&
-        (xafListLen(items) >= 3n) &&
-        al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
-        const b2 = xafBindParamsMap(al_at(xafItemNode(head(tail(items))), 1n), bound);
-        const [lhdr, lbody] = xafSkipLambdaHeader(tail(tail(items)));
-        const [chg, bd2] = xafXformItems(lbody, b2, flags);
-        return xafFinishListNode(chg, cons(head(items), cons(head(tail(items)), xafAppend(lhdr, bd2))), al_at(nd, 2n), nd, bound, flags);
-      } else if (al_equal(hn, "if")) {
-        return xafXformIfForm(nd, bound, flags);
-      } else if ((al_equal(hn, "case") && (xafListLen(items) >= 2n))) {
-        const [chg1, k2] = xafXformNode(xafItemNode(head(tail(items))), bound, flags);
-        const [chg2, c2] = xafXformCaseCls(tail(tail(items)), bound, flags, null, null);
-        return xafFinishListNode((al_truthy(chg1) ? chg1 : chg2), cons(head(items), cons(xafItemWithNode(head(tail(items)), k2), c2)), al_at(nd, 2n), nd, bound, flags);
-      } else if ((al_equal(hn, "match") && (xafListLen(items) >= 2n))) {
-        const [chg1, s2] = xafXformNode(xafItemNode(head(tail(items))), bound, flags);
-        const [chg2, c2] = xafXformMatchCls(tail(tail(items)), bound, flags, null, null);
-        return xafFinishListNode((al_truthy(chg1) ? chg1 : chg2), cons(head(items), cons(xafItemWithNode(head(tail(items)), s2), c2)), al_at(nd, 2n), nd, bound, flags);
-      } else if (al_equal(hn, "recv-match")) {
-        const [chg, c2] = xafXformMatchCls(tail(items), bound, flags, null, null);
-        return xafFinishListNode(chg, cons(head(items), c2), al_at(nd, 2n), nd, bound, flags);
-      } else if ((al_equal(hn, "->>") && pairp(tail(items)))) {
-        const [chg1, init2] = xafXformNode(xafItemNode(head(tail(items))), bound, flags);
-        const [chg2, steps2] = xafXformThreadSteps(tail(tail(items)), bound, flags, null, null);
-        return xafFinishListNode((al_truthy(chg1) ? chg1 : chg2), cons(
-          head(items),
-          cons((al_truthy(chg1) ? xafItemWithNode(head(tail(items)), init2) : head(tail(items))), steps2)
-        ), al_at(nd, 2n), nd, bound, flags);
-      } else if (al_equal(hn, "cond")) {
-        const [chg, cls2] = xafXformCondCls(tail(items), bound, flags, null, null);
-        return xafFinishListNode(chg, cons(head(items), cls2), al_at(nd, 2n), nd, bound, flags);
-      } else if ((al_truthy(al_at(flags, 3n)) &&
-        (al_equal(hn, "and") || al_equal(hn, "or")) &&
-        (!bound.has(hn)) &&
-        pairp(tail(items)))) {
-        const [achg, a2] = xafXformItems(tail(items), bound, flags);
-        const [fchg, flatA, ftrail] = xafFlattenAndorItems(a2, hn, null, null, al_at(nd, 2n), null);
-        return xafFinishListNode((al_truthy(achg) ? achg : fchg), cons(head(items), flatA), ftrail, nd, bound, flags);
+      if (((hn === null) || (al_len(hn) === 0n))) {
+        return xafXformCallDefault(nd, items, bound, flags);
       } else {
-        const [chg, xs2] = xafXformItems(items, bound, flags);
-        return xafFinishListNode(chg, xs2, al_at(nd, 2n), nd, bound, flags);
+        const c0 = al_at(hn, 0n);
+        if ((al_truthy(xafSkipHeadP(hn, c0)) ||
+          al_truthy(xafIsUserMacP(hn, bound)) ||
+          (al_truthy(al_at(flags, 4n)) &&
+            (al_equal(hn, "requires") ||
+              al_equal(hn, "ensures") ||
+              al_equal(hn, "decreases") ||
+              al_equal(hn, "invariant") ||
+              al_truthy(xafIsT1ActiveHeadP(hn, bound)))))) {
+          return [null, nd];
+        } else {
+          switch (c0) {
+            case 100n:
+            {
+              if ((al_truthy(xafDefunHeadP(hn)) &&
+                (xafListLen(items) >= 4n) &&
+                al_eq(al_at(xafItemNode(nth(2n, items)), 0n), sym("list")))) {
+                const hdrNd = xafItemNode(head(tail(items)));
+                const pitems = al_at(xafItemNode(nth(2n, items)), 1n);
+                const b1 = (
+                  al_eq(al_at(hdrNd, 0n), sym("list"))
+                    ? mapPut(bound, "__xaf_fn_tparams__", xafTypeHdrTparams(hdrNd))
+                    : bound
+                );
+                const b2 = xafBindParamsMap(pitems, b1);
+                const [hdr, rest1] = xafSkipDefunHeader(tail(tail(tail(items))));
+                const [ctrs, body] = xafSkipDefunContracts(rest1, null);
+                const [chg, body2] = xafXformItems(body, b2, flags);
+                return xafRetListIf(chg, cons(
+                  head(items),
+                  cons(head(tail(items)), cons(nth(2n, items), xafAppend(hdr, xafAppend(ctrs, body2))))
+                ), al_at(nd, 2n), nd);
+              } else {
+                return xafXformCallDefault(nd, items, bound, flags);
+              }
+            }
+            case 109n:
+            {
+              if ((al_equal(hn, "module") && (xafListLen(items) >= 3n))) {
+                const modn = xafSymLow(xafItemNode(head(tail(items))));
+                const mmacs = xafCollectModMacs(tail(tail(items)), null);
+                const mtypes = bound.get("__xaf_mtypes__");
+                const mb00 = xafAddMacNames(null, mmacs, bound);
+                const mb0 = (
+                  ((!(modn === null)) && (!(mtypes === null)) && mtypes.has(modn))
+                    ? mapPut(mb00, "__xaf_types__", mtypes.get(modn))
+                    : mb00
+                );
+                if (al_truthy(al_at(flags, 4n))) {
+                  const mmods = bound.get("__xaf_mmods__");
+                  const mexports = bound.get("__xaf_mexports__");
+                  const ftd = bound.get("__xaf_file_topdefs__");
+                  const mfctx = xafBuildFoldCtxInit(tail(tail(items)), true, ftd);
+                  const maconf = xafCollectAliasConflicts(tail(tail(items)), mmods, new Map());
+                  const mb = mapPut(mb0, "__xaf_fold_ctx__", mfctx);
+                  const [chg, b2] = xafXformScopeItems(tail(tail(items)), mb, flags, mmods, mexports, maconf, null, null);
+                  return xafRetListIf(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2n), nd);
+                } else {
+                  const [chg, b2] = xafXformDeclItems(tail(tail(items)), mb0, flags, null, null);
+                  return xafRetListIf(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2n), nd);
+                }
+              } else if ((al_equal(hn, "mv-let") &&
+                (xafListLen(items) >= 4n) &&
+                al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
+                const vitems = al_at(xafItemNode(head(tail(items))), 1n);
+                const b2 = xafBindParamsMap(vitems, bound);
+                const [chg1, p2] = xafXformNode(xafItemNode(nth(2n, items)), bound, flags);
+                const [chg2, bd2] = xafXformItems(tail(tail(tail(items))), b2, flags);
+                return xafFinishListNode((al_truthy(chg1) ? chg1 : chg2), cons(head(items), cons(head(tail(items)), cons(xafItemWithNode(nth(2n, items), p2), bd2))), al_at(nd, 2n), nd, bound, flags);
+              } else if ((al_equal(hn, "match") && (xafListLen(items) >= 2n))) {
+                const [chg1, s2] = xafXformNode(xafItemNode(head(tail(items))), bound, flags);
+                const [chg2, c2] = xafXformMatchCls(tail(tail(items)), bound, flags, null, null);
+                return xafFinishListNode((al_truthy(chg1) ? chg1 : chg2), cons(head(items), cons(xafItemWithNode(head(tail(items)), s2), c2)), al_at(nd, 2n), nd, bound, flags);
+              } else {
+                return xafXformCallDefault(nd, items, bound, flags);
+              }
+            }
+            case 108n:
+            {
+              if (((al_equal(hn, "let") || al_equal(hn, "let*")) && (xafListLen(items) >= 3n))) {
+                return xafXformLetForm(nd, hn, bound, flags);
+              } else if ((al_equal(hn, "lambda") &&
+                (xafListLen(items) >= 3n) &&
+                al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
+                const b2 = xafBindParamsMap(al_at(xafItemNode(head(tail(items))), 1n), bound);
+                const [lhdr, lbody] = xafSkipLambdaHeader(tail(tail(items)));
+                const [chg, bd2] = xafXformItems(lbody, b2, flags);
+                return xafFinishListNode(chg, cons(head(items), cons(head(tail(items)), xafAppend(lhdr, bd2))), al_at(nd, 2n), nd, bound, flags);
+              } else {
+                return xafXformCallDefault(nd, items, bound, flags);
+              }
+            }
+            case 112n:
+            {
+              if ((al_equal(hn, "par-let") && (xafListLen(items) >= 3n))) {
+                return xafXformLetForm(nd, hn, bound, flags);
+              } else {
+                return xafXformCallDefault(nd, items, bound, flags);
+              }
+            }
+            case 98n:
+            {
+              if ((al_equal(hn, "bind") &&
+                (xafListLen(items) >= 4n) &&
+                al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
+                const vitems = al_at(xafItemNode(head(tail(items))), 1n);
+                const b2 = xafBindParamsMap(vitems, bound);
+                const [chg1, p2] = xafXformNode(xafItemNode(nth(2n, items)), bound, flags);
+                const [chg2, bd2] = xafXformItems(tail(tail(tail(items))), b2, flags);
+                return xafFinishListNode((al_truthy(chg1) ? chg1 : chg2), cons(head(items), cons(head(tail(items)), cons(xafItemWithNode(nth(2n, items), p2), bd2))), al_at(nd, 2n), nd, bound, flags);
+              } else {
+                return xafXformCallDefault(nd, items, bound, flags);
+              }
+            }
+            case 105n:
+            {
+              if (al_equal(hn, "if")) {
+                return xafXformIfForm(nd, bound, flags);
+              } else {
+                return xafXformCallDefault(nd, items, bound, flags);
+              }
+            }
+            case 99n:
+            {
+              if (al_equal(hn, "cond")) {
+                const [chg, cls2] = xafXformCondCls(tail(items), bound, flags, null, null);
+                return xafFinishListNode(chg, cons(head(items), cls2), al_at(nd, 2n), nd, bound, flags);
+              } else if ((al_equal(hn, "case") && (xafListLen(items) >= 2n))) {
+                const [chg1, k2] = xafXformNode(xafItemNode(head(tail(items))), bound, flags);
+                const [chg2, c2] = xafXformCaseCls(tail(tail(items)), bound, flags, null, null);
+                return xafFinishListNode((al_truthy(chg1) ? chg1 : chg2), cons(head(items), cons(xafItemWithNode(head(tail(items)), k2), c2)), al_at(nd, 2n), nd, bound, flags);
+              } else {
+                return xafXformCallDefault(nd, items, bound, flags);
+              }
+            }
+            case 114n:
+            {
+              if (al_equal(hn, "recv-match")) {
+                const [chg, c2] = xafXformMatchCls(tail(items), bound, flags, null, null);
+                return xafFinishListNode(chg, cons(head(items), c2), al_at(nd, 2n), nd, bound, flags);
+              } else {
+                return xafXformCallDefault(nd, items, bound, flags);
+              }
+            }
+            case 45n:
+            {
+              if ((al_equal(hn, "->>") && pairp(tail(items)))) {
+                const [chg1, init2] = xafXformNode(xafItemNode(head(tail(items))), bound, flags);
+                const [chg2, steps2] = xafXformThreadSteps(tail(tail(items)), bound, flags, null, null);
+                return xafFinishListNode((al_truthy(chg1) ? chg1 : chg2), cons(
+                  head(items),
+                  cons((al_truthy(chg1) ? xafItemWithNode(head(tail(items)), init2) : head(tail(items))), steps2)
+                ), al_at(nd, 2n), nd, bound, flags);
+              } else {
+                return xafXformCallDefault(nd, items, bound, flags);
+              }
+            }
+            case 97n:
+            case 111n:
+            {
+              if ((al_truthy(al_at(flags, 3n)) &&
+                (al_equal(hn, "and") || al_equal(hn, "or")) &&
+                (!bound.has(hn)) &&
+                pairp(tail(items)))) {
+                const [achg, a2] = xafXformItems(tail(items), bound, flags);
+                const [fchg, flatA, ftrail] = xafFlattenAndorItems(a2, hn, null, null, al_at(nd, 2n), null);
+                return xafFinishListNode((al_truthy(achg) ? achg : fchg), cons(head(items), flatA), ftrail, nd, bound, flags);
+              } else {
+                return xafXformCallDefault(nd, items, bound, flags);
+              }
+            }
+            default:
+            {
+              return xafXformCallDefault(nd, items, bound, flags);
+            }
+          }
+        }
       }
     }
-  } else {
-    return [null, nd];
   }
 }
 
@@ -6834,17 +7228,19 @@ function xafEmitChecked(src, sbPfx, items, trail) {
 }
 
 /**
- * The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. A source it rejects is
- * rejected with its message; a source it accepts but this CST reader does not is an internal reader disagreement (fail closed);
- * and a rewritten file that try-parse-lisp no longer reads is never returned.
+ * The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. Run it inside
+ * an arena and drop the parsed AST immediately on ok so large files never pin tens of MB on the GC heap.
  */
 /** @param {string} src @returns {XafParseRes} */
 function xafRefParse(src) {
-  const r = tryParseLisp(src);
-  if (al_eq(al_at(r, 0n), sym("ok"))) {
-    return cons(true, al_at(r, 1n));
-  } else {
-    return cons(null, al_at(r, 1n));
+  {
+    // with-arena
+    const r = tryParseLisp(src);
+    if (al_eq(al_at(r, 0n), sym("ok"))) {
+      return cons(true, null);
+    } else {
+      return cons(null, al_at(r, 1n));
+    }
   }
 }
 
@@ -6892,6 +7288,464 @@ function xafGuardLeadShebang(sbPfx, items) {
   }
 }
 
+/** Advance past ASCII whitespace and `;`-to-newline comments during zero-CST raw prescanning. */
+// local
+/** @param {string} src @param {bigint} i @param {bigint} n @returns {bigint} */
+function xafRawSkipWs(src, i, n) {
+  const p = bytesSkipWs(src, i);
+  if ((p >= n)) {
+    return n;
+  } else if ((al_at(src, p) === 59n)) {
+    const nl = bytesFindByte(src, al_wrap((p + 1n)), 10n);
+    if ((nl < 0n)) {
+      return n;
+    } else {
+      return xafRawSkipWs(src, al_wrap((nl + 1n)), n);
+    }
+  } else {
+    return p;
+  }
+}
+
+/** Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, returning `(values ok next-pos)` without CST allocation. */
+// local
+/** @param {string} src @param {bigint} i @param {bigint} n @param {bigint} depth */
+function xafRawSkipBalanced(src, i, n, depth) {
+  const p = xafRawSkipWs(src, i, n);
+  if ((p >= n)) {
+    return [null, n];
+  } else {
+    const c = al_at(src, p);
+    if ((c === 41n)) {
+      if ((depth <= 1n)) {
+        return [true, al_wrap((p + 1n))];
+      } else {
+        return xafRawSkipBalanced(src, al_wrap((p + 1n)), n, al_wrap((depth - 1n)));
+      }
+    } else if ((c === 40n)) {
+      return xafRawSkipBalanced(src, al_wrap((p + 1n)), n, al_wrap((depth + 1n)));
+    } else if (((c === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n))) {
+      return xafRawSkipBalanced(src, al_wrap((p + 2n)), n, al_wrap((depth + 1n)));
+    } else if (((c === 34n) || (c === 124n))) {
+      const [ok, endPos, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, c, 0n);
+      if ((ok === null)) {
+        return [null, n];
+      } else {
+        return xafRawSkipBalanced(src, endPos, n, depth);
+      }
+    } else if (((c === 39n) || (c === 96n))) {
+      return xafRawSkipBalanced(src, al_wrap((p + 1n)), n, depth);
+    } else if ((c === 44n)) {
+      const step = (((al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 64n)) ? 2n : 1n);
+      return xafRawSkipBalanced(src, al_wrap((p + step)), n, depth);
+    } else {
+      const end = bytesScanAtom(src, p);
+      return xafRawSkipBalanced(src, ((end <= p) ? al_wrap((p + 1n)) : end), n, depth);
+    }
+  }
+}
+
+/** Skip one single raw datum (used for quoted forms that `xaf-items-have-uq-or-imp-loop` does not descend into). */
+// local
+/** @param {string} src @param {bigint} i @param {bigint} n */
+function xafRawSkipDatum(src, i, n) {
+  const p = xafRawSkipWs(src, i, n);
+  if ((p >= n)) {
+    return [null, n];
+  } else {
+    const c = al_at(src, p);
+    if ((c === 41n)) {
+      return [null, p];
+    } else if ((c === 40n)) {
+      return xafRawSkipBalanced(src, al_wrap((p + 1n)), n, 1n);
+    } else if (((c === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n))) {
+      return xafRawSkipBalanced(src, al_wrap((p + 2n)), n, 1n);
+    } else if (((c === 34n) || (c === 124n))) {
+      const [ok, endPos, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, c, 0n);
+      if ((ok === null)) {
+        return [null, n];
+      } else {
+        return [true, endPos];
+      }
+    } else if (((c === 39n) || (c === 96n))) {
+      return xafRawSkipDatum(src, al_wrap((p + 1n)), n);
+    } else if ((c === 44n)) {
+      const step = (((al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 64n)) ? 2n : 1n);
+      return xafRawSkipDatum(src, al_wrap((p + step)), n);
+    } else {
+      const end = bytesScanAtom(src, p);
+      return [true, ((end <= p) ? al_wrap((p + 1n)) : end)];
+    }
+  }
+}
+
+/** Scan a balanced list body (`depth >= 1`) without building CST nodes, tracking whether any unquoted `(import ...)` or non-cap `!Type` appears. */
+// local
+/** @param {string} src @param {bigint} i @param {bigint} n @param {bigint} depth @param {boolean} atHead @param {boolean} hasUq */
+function xafScanUqAndSkip(src, i, n, depth, atHead, hasUq) {
+  const p = xafRawSkipWs(src, i, n);
+  if ((p >= n)) {
+    return [null, n, hasUq];
+  } else {
+    const c = al_at(src, p);
+    if ((c === 41n)) {
+      if ((depth <= 1n)) {
+        return [true, al_wrap((p + 1n)), hasUq];
+      } else {
+        return xafScanUqAndSkip(src, al_wrap((p + 1n)), n, al_wrap((depth - 1n)), null, hasUq);
+      }
+    } else if ((c === 40n)) {
+      if (al_truthy(hasUq)) {
+        const [ok, end] = xafRawSkipBalanced(src, al_wrap((p + 1n)), n, al_wrap((depth + 1n)));
+        return [ok, end, true];
+      } else {
+        return xafScanUqAndSkip(src, al_wrap((p + 1n)), n, al_wrap((depth + 1n)), true, null);
+      }
+    } else if (((c === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n))) {
+      const [ok, end] = xafRawSkipBalanced(src, al_wrap((p + 2n)), n, 1n);
+      if ((ok === null)) {
+        return [null, n, hasUq];
+      } else {
+        return xafScanUqAndSkip(src, end, n, depth, null, hasUq);
+      }
+    } else if (((c === 39n) || (c === 96n) || (c === 44n))) {
+      const step = (((c === 44n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 64n)) ? 2n : 1n);
+      const [ok, end] = xafRawSkipDatum(src, al_wrap((p + step)), n);
+      if ((ok === null)) {
+        return [null, n, hasUq];
+      } else {
+        return xafScanUqAndSkip(src, end, n, depth, null, hasUq);
+      }
+    } else if ((c === 34n)) {
+      const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 34n, 0n);
+      if ((ok === null)) {
+        return [null, n, hasUq];
+      } else {
+        return xafScanUqAndSkip(src, end, n, depth, null, hasUq);
+      }
+    } else if ((c === 124n)) {
+      const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 124n, 0n);
+      if ((ok === null)) {
+        return [null, n, hasUq];
+      } else {
+        const nuq = (
+          al_truthy(hasUq)
+            ? true
+            : (() => {
+              const low = xafBarLow(al_sub(src, p, end));
+              return al_or(
+                (al_truthy(atHead) ? al_equal(low, "import") : null),
+                () => (
+                  al_bool((al_len(low) > 1n)) &&
+                  (al_bool((al_at(low, 0n) === 33n)) && al_bool((!al_truthy(xafCapSymP(low)))))
+                )
+              );
+            })()
+        );
+        if (al_truthy(nuq)) {
+          const [ok2, end2] = xafRawSkipBalanced(src, end, n, depth);
+          return [ok2, end2, true];
+        } else {
+          return xafScanUqAndSkip(src, end, n, depth, null, null);
+        }
+      }
+    } else {
+      const end = bytesScanAtom(src, p);
+      const nuq = (al_truthy(hasUq) ? true : (((c === 33n) && (al_wrap((end - p)) > 1n)) ? al_bool((!(al_truthy(xafCapSymP(xafFastDowncase(al_sub(src, p, end))))))) : ((al_truthy(atHead) && (al_wrap((end - p)) === 6n) && ((c === 105n) || (c === 73n))) ? al_equal(xafFastDowncase(al_sub(src, p, end)), "import") : null)));
+      if (al_truthy(nuq)) {
+        const [ok2, end2] = xafRawSkipBalanced(src, end, n, depth);
+        return [ok2, end2, true];
+      } else {
+        return xafScanUqAndSkip(src, end, n, depth, null, null);
+      }
+    }
+  }
+}
+
+/** Extract the lowercased function name (second token or `(name ...)` head) from a raw `(def* ...)` header. */
+// local
+/** @param {string} src @param {bigint} i @param {bigint} n @returns {unknown} */
+function xafRawPeekDefunName(src, i, n) {
+  const p0 = xafRawSkipWs(src, i, n);
+  if ((p0 >= n)) {
+    return null;
+  } else {
+    const c0 = al_at(src, p0);
+    const p = ((c0 === 40n) ? xafRawSkipWs(src, al_wrap((p0 + 1n)), n) : p0);
+    if ((p >= n)) {
+      return null;
+    } else {
+      const c = al_at(src, p);
+      if (((c === 40n) || (c === 41n) || (c === 34n) || (c === 39n) || (c === 96n) || (c === 44n))) {
+        return null;
+      } else if ((c === 124n)) {
+        const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 124n, 0n);
+        if (al_truthy(ok)) {
+          return xafBarLow(al_sub(src, p, end));
+        } else {
+          return null;
+        }
+      } else {
+        const end = bytesScanAtom(src, p);
+        const raw = al_sub(src, p, end);
+        if ((((c === 45n) || (c === 43n) || ((c >= 48n) && (c <= 57n))) && al_truthy(xafAtomIsNumP(raw)))) {
+          return null;
+        } else {
+          return xafFastDowncase(raw);
+        }
+      }
+    }
+  }
+}
+
+/** Confirm a raw `has-uq` hit on one top-level form at offset `p` via exact CST `xaf-items-have-uq-or-imp-loop` inside an arena. */
+// local
+/** @param {string} src @param {bigint} p @param {bigint} n @returns {string} */
+function xafStreamConfirmUq(src, p, n) {
+  {
+    // with-arena
+    const [st, it, _end, _ls] = xafParseOneLoop(src, p, n, 0n, null, null, null);
+    if ((!(al_eq(st, sym("ok"))))) {
+      return sym("err");
+    } else if (al_truthy(xafItemsHaveUqOrImpLoop([it], null))) {
+      return sym("yes");
+    } else {
+      return sym("no");
+    }
+  }
+}
+
+/** Pass 1 of streaming formatter: scan top-level forms collecting declaration CST items, local def names, and `!Type`/`import` presence. */
+// local
+/** @param {string} src @param {bigint} i @param {bigint} n @param {readonly (readonly unknown[])[]} decls @param {ReadonlyMap<unknown, unknown>} ldefs @param {boolean} hasUq */
+function xafStreamPrescan(src, i, n, decls, ldefs, hasUq) {
+  const p = xafRawSkipWs(src, i, n);
+  if ((p >= n)) {
+    return [sym("ok"), reverse(decls), ldefs, hasUq];
+  } else {
+    const c = al_at(src, p);
+    if ((c === 41n)) {
+      return [sym("err"), null, ldefs, hasUq];
+    } else if (((c === 39n) || (c === 96n) || (c === 44n))) {
+      const step = (((c === 44n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 64n)) ? 2n : 1n);
+      const [ok, end] = xafRawSkipDatum(src, al_wrap((p + step)), n);
+      if ((ok === null)) {
+        return [sym("err"), null, ldefs, hasUq];
+      } else {
+        return xafStreamPrescan(src, end, n, decls, ldefs, hasUq);
+      }
+    } else if (((c === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n))) {
+      const [ok, end] = xafRawSkipBalanced(src, al_wrap((p + 2n)), n, 1n);
+      if ((ok === null)) {
+        return [sym("err"), null, ldefs, hasUq];
+      } else {
+        return xafStreamPrescan(src, end, n, decls, ldefs, hasUq);
+      }
+    } else if ((c === 34n)) {
+      const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 34n, 0n);
+      if ((ok === null)) {
+        return [sym("err"), null, ldefs, hasUq];
+      } else {
+        return xafStreamPrescan(src, end, n, decls, ldefs, hasUq);
+      }
+    } else if ((c === 124n)) {
+      const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 124n, 0n);
+      if ((ok === null)) {
+        return [sym("err"), null, ldefs, hasUq];
+      } else {
+        const nuq = (
+          al_truthy(hasUq)
+            ? hasUq
+            : (() => {
+              const low = xafBarLow(al_sub(src, p, end));
+              return (
+                al_bool((al_len(low) > 1n)) &&
+                (al_bool((al_at(low, 0n) === 33n)) && al_bool((!al_truthy(xafCapSymP(low)))))
+              );
+            })()
+        );
+        return xafStreamPrescan(src, end, n, decls, ldefs, nuq);
+      }
+    } else if ((c === 40n)) {
+      const hp = xafRawSkipWs(src, al_wrap((p + 1n)), n);
+      if ((hp >= n)) {
+        return [sym("err"), null, ldefs, hasUq];
+      } else {
+        const hc = al_at(src, hp);
+        if ((hc === 41n)) {
+          return xafStreamPrescan(src, al_wrap((hp + 1n)), n, decls, ldefs, hasUq);
+        } else if ((hc === 124n)) {
+          const [st, it, end, _ls] = xafParseOneLoop(src, p, n, 0n, null, null, null);
+          if (al_eq(st, sym("ok"))) {
+            return xafStreamPrescan(src, end, n, cons(it, decls), ldefs, hasUq);
+          } else {
+            return [sym("err"), null, ldefs, hasUq];
+          }
+        } else if (((hc === 40n) ||
+          (hc === 34n) ||
+          (hc === 39n) ||
+          (hc === 96n) ||
+          (hc === 44n) ||
+          ((hc === 35n) && (al_wrap((hp + 1n)) < n) && (al_at(src, al_wrap((hp + 1n))) === 40n)))) {
+          const [ok, end, nuq] = xafScanUqAndSkip(src, hp, n, 1n, null, hasUq);
+          if ((ok === null)) {
+            return [sym("err"), null, ldefs, hasUq];
+          } else if (((!al_truthy(hasUq)) && al_truthy(nuq))) {
+            const cf = xafStreamConfirmUq(src, p, n);
+            if (al_eq(cf, sym("err"))) {
+              return [sym("err"), null, ldefs, hasUq];
+            } else {
+              return xafStreamPrescan(src, end, n, decls, ldefs, al_eq(cf, sym("yes")));
+            }
+          } else {
+            return xafStreamPrescan(src, end, n, decls, ldefs, hasUq);
+          }
+        } else {
+          const hend = bytesScanAtom(src, hp);
+          const hlen = al_wrap((hend - hp));
+          const hn = xafFastDowncase(al_sub(src, hp, hend));
+          if (al_equal(hn, "module")) {
+            const [ok, end] = xafRawSkipBalanced(src, hend, n, 1n);
+            if ((ok === null)) {
+              return [sym("err"), null, ldefs, hasUq];
+            } else if ((al_wrap((al_wrap((end - p)) * 4n)) > n)) {
+              return [sym("fallback"), null, ldefs, hasUq];
+            } else {
+              const [st, it, end2, _ls] = xafParseOneLoop(src, p, n, 0n, null, null, null);
+              if (al_eq(st, sym("ok"))) {
+                return xafStreamPrescan(src, end2, n, cons(it, decls), ldefs, hasUq);
+              } else {
+                return [sym("err"), null, ldefs, hasUq];
+              }
+            }
+          } else if ((al_equal(hn, "defmacro") ||
+            al_equal(hn, "import") ||
+            al_equal(hn, "type") ||
+            al_equal(hn, "struct") ||
+            al_equal(hn, "defstruct") ||
+            al_equal(hn, "data"))) {
+            const [st, it, end, _ls] = xafParseOneLoop(src, p, n, 0n, null, null, null);
+            if (al_eq(st, sym("ok"))) {
+              return xafStreamPrescan(src, end, n, cons(it, decls), ldefs, hasUq);
+            } else {
+              return [sym("err"), null, ldefs, hasUq];
+            }
+          } else if (al_truthy(xafDefunHeadP(hn))) {
+            const fn = xafRawPeekDefunName(src, hend, n);
+            const ldefs2 = ((fn === null) ? ldefs : mapPut(ldefs, fn, true));
+            const [ok, end, nuq] = xafScanUqAndSkip(src, hend, n, 1n, null, hasUq);
+            if ((ok === null)) {
+              return [sym("err"), null, ldefs2, hasUq];
+            } else if (((!al_truthy(hasUq)) && al_truthy(nuq))) {
+              const cf = xafStreamConfirmUq(src, p, n);
+              if (al_eq(cf, sym("err"))) {
+                return [sym("err"), null, ldefs2, hasUq];
+              } else {
+                return xafStreamPrescan(src, end, n, decls, ldefs2, al_eq(cf, sym("yes")));
+              }
+            } else {
+              return xafStreamPrescan(src, end, n, decls, ldefs2, hasUq);
+            }
+          } else {
+            const nuq0 = (
+              al_truthy(hasUq)
+                ? hasUq
+                : (al_bool((hc === 33n)) && (al_bool((hlen > 1n)) && al_bool((!al_truthy(xafCapSymP(hn))))))
+            );
+            const [ok, end, nuq] = xafScanUqAndSkip(src, hend, n, 1n, null, nuq0);
+            if ((ok === null)) {
+              return [sym("err"), null, ldefs, hasUq];
+            } else if (((!al_truthy(hasUq)) && al_truthy(nuq))) {
+              const cf = xafStreamConfirmUq(src, p, n);
+              if (al_eq(cf, sym("err"))) {
+                return [sym("err"), null, ldefs, hasUq];
+              } else {
+                return xafStreamPrescan(src, end, n, decls, ldefs, al_eq(cf, sym("yes")));
+              }
+            } else {
+              return xafStreamPrescan(src, end, n, decls, ldefs, hasUq);
+            }
+          }
+        }
+      }
+    } else {
+      const end = bytesScanAtom(src, p);
+      const nuq = (
+        al_truthy(hasUq)
+          ? hasUq
+          : (
+            al_bool((c === 33n)) &&
+            (
+              al_bool((al_wrap((end - p)) > 1n)) &&
+              al_bool((!(al_truthy(xafCapSymP(xafFastDowncase(al_sub(src, p, end)))))))
+            )
+          )
+      );
+      return xafStreamPrescan(src, end, n, decls, ldefs, nuq);
+    }
+  }
+}
+
+/** Pass 2 of streaming formatter: parse and check one top-level form at a time inside its own small arena. */
+// local
+/** @param {string} src @param {bigint} pos @param {bigint} n @param {bigint} ls @param {ReadonlyMap<unknown, unknown>} b0 @param {readonly unknown[]} flags @returns {string} */
+function xafStreamCheckLoop(src, pos, n, ls, b0, flags) {
+  const step = (() => {
+    const [st, it, nextPos, nextLs] = xafParseOneLoop(src, pos, n, ls, null, null, null);
+    if (al_eq(st, sym("eof"))) {
+      return [sym("eof"), nextPos, nextLs];
+    } else if (al_eq(st, sym("err"))) {
+      return [sym("err"), 0n, 0n];
+    } else {
+      const nd = xafItemNode(it);
+      if (al_equal(xafListHeadLow(nd), "type")) {
+        return [sym("ok"), nextPos, nextLs];
+      } else {
+        const [chg, _nd2] = xafXformNode(nd, b0, flags);
+        return [(al_truthy(chg) ? sym("changed") : sym("ok")), nextPos, nextLs];
+      }
+    }
+  })();
+  const st = al_at(step, 0n);
+  if (al_eq(st, sym("ok"))) {
+    return xafStreamCheckLoop(src, al_at(step, 1n), n, al_at(step, 2n), b0, flags);
+  } else if (al_eq(st, sym("eof"))) {
+    return sym("clean");
+  } else if (al_eq(st, sym("changed"))) {
+    return sym("changed");
+  } else {
+    return sym("err");
+  }
+}
+
+/** Format already-parsed CST items (building scope tables, transforming, emitting, and checking rewritten output). */
+// local
+/** @param {string} src @param {readonly unknown[]} flags */
+function xafFormatParsed(src, flags, items, trail) {
+  const sbPfx = al_sub(src, 0n, xafShebangEnd(src));
+  const hasUq = xafItemsHaveUqOrImpLoop(items, null);
+  const initB = (al_truthy(hasUq) ? mapPut(new Map(), "__xaf_uq_file__", true) : new Map());
+  const [b0, mmods, mexports] = xafCollectMacrosWithMods(items, initB);
+  if (al_truthy(al_vec_get_or(flags, 4n, null))) {
+    const fctx0 = xafBuildFoldCtxInit(items, null, null);
+    const aconf = xafCollectAliasConflicts(items, mmods, new Map());
+    const b1 = mapPut(mapPut(mapPut(mapPut(b0, "__xaf_mmods__", mmods), "__xaf_mexports__", mexports), "__xaf_file_topdefs__", al_at(fctx0, 2n)), "__xaf_fold_ctx__", fctx0);
+    const [chg, items2] = xafXformScopeItems(items, b1, flags, mmods, mexports, aconf, null, null);
+    if ((!al_truthy(chg))) {
+      return [true, null, src];
+    } else {
+      return xafEmitChecked(src, sbPfx, items2, trail);
+    }
+  } else {
+    const [chg, items2] = xafXformDeclItems(items, b0, flags, null, null);
+    if ((!al_truthy(chg))) {
+      return [true, null, src];
+    } else {
+      return xafEmitChecked(src, sbPfx, items2, trail);
+    }
+  }
+}
+
 /** Parse, collect scope/macro tables, transform, emit, and re-parse-check a source string. */
 /** @param {string} src @param {readonly unknown[]} flags */
 function xafFormatChecked(src, flags) {
@@ -6899,28 +7753,32 @@ function xafFormatChecked(src, flags) {
   if ((ok === null)) {
     return [null, ("internal reader disagreement (parse-lisp accepts this source): " + items), null];
   } else {
-    const sbPfx = al_sub(src, 0n, xafShebangEnd(src));
-    const hasUq = xafItemsHaveUqOrImpLoop(items, null);
-    const initB = (al_truthy(hasUq) ? mapPut(new Map(), "__xaf_uq_file__", true) : new Map());
-    const [b0, mmods, mexports] = xafCollectMacrosWithMods(items, initB);
-    if (al_truthy(al_vec_get_or(flags, 4n, null))) {
-      const fctx0 = xafBuildFoldCtxInit(items, null, null);
-      const aconf = xafCollectAliasConflicts(items, mmods, new Map());
-      const b1 = mapPut(mapPut(mapPut(mapPut(b0, "__xaf_mmods__", mmods), "__xaf_mexports__", mexports), "__xaf_file_topdefs__", al_at(fctx0, 2n)), "__xaf_fold_ctx__", fctx0);
-      const [chg, items2] = xafXformScopeItems(items, b1, flags, mmods, mexports, aconf, null, null);
-      if ((!al_truthy(chg))) {
-        return [true, null, src];
-      } else {
-        return xafEmitChecked(src, sbPfx, items2, trail);
-      }
+    return xafFormatParsed(src, flags, items, trail);
+  }
+}
+
+/** Run full-file CST formatting inside an arena, deferring `xaf-ref-parse` to syntax-error fallback and rewritten-output validation. */
+// local
+/** @param {string} src @param {readonly unknown[]} flags */
+function xafFormatFull(src, flags) {
+  const res = (() => {
+    const [ok, items, trail] = xafParseCst(src);
+    if ((ok === null)) {
+      return [sym("parse-err"), items, null];
     } else {
-      const [chg, items2] = xafXformDeclItems(items, b0, flags, null, null);
-      if ((!al_truthy(chg))) {
-        return [true, null, src];
-      } else {
-        return xafEmitChecked(src, sbPfx, items2, trail);
-      }
+      const [fok, chg, out] = xafFormatParsed(src, flags, items, trail);
+      return [fok, chg, out];
     }
+  })();
+  if (al_eq(al_at(res, 0n), sym("parse-err"))) {
+    const ref = xafRefParse(src);
+    if (al_truthy(head(ref))) {
+      return [null, ("internal reader disagreement (parse-lisp accepts this source): " + al_at(res, 1n)), null];
+    } else {
+      return [null, tail(ref), null];
+    }
+  } else {
+    return [al_at(res, 0n), al_at(res, 1n), al_at(res, 2n)];
   }
 }
 
@@ -6938,14 +7796,32 @@ function xafCheckedOut(sbPfx, out) {
   }
 }
 
-/** Public formatting pipeline: validate input via pure `try-parse-lisp`, transform, and fail closed on any parse error. */
+/** Public formatting pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors. */
 /** @param {string} src @param {readonly unknown[]} flags */
 function xafFormatSource(src, flags) {
-  const ref = xafRefParse(src);
-  if (al_truthy(head(ref))) {
-    return xafFormatChecked(src, flags);
+  const n = al_len(src);
+  if ((al_truthy(al_vec_get_or(flags, 4n, null)) || (n <= 4096n))) {
+    return xafFormatFull(src, flags);
   } else {
-    return [null, tail(ref), null];
+    const sbEnd = xafShebangEnd(src);
+    const start = (((sbEnd > 0n) && (al_at(src, al_wrap((sbEnd - 1n))) === 10n)) ? al_wrap((sbEnd - 1n)) : sbEnd);
+    const [pst, decls, ldefs, hasUq0] = xafStreamPrescan(src, sbEnd, n, null, new Map(), null);
+    if (al_eq(pst, sym("err"))) {
+      return xafFormatFull(src, flags);
+    } else if (al_eq(pst, sym("fallback"))) {
+      return xafFormatFull(src, flags);
+    } else {
+      const hasUq = (al_truthy(hasUq0) ? hasUq0 : xafItemsHaveUqOrImpLoop(decls, null));
+      const initB0 = (al_truthy(hasUq) ? mapPut(new Map(), "__xaf_uq_file__", true) : new Map());
+      const initB = ((al_len(ldefs) > 0n) ? mapPut(initB0, "__xaf_ldef_set__", ldefs) : initB0);
+      const [b0, _mm, _me] = xafCollectMacrosWithMods(decls, initB);
+      const res = xafStreamCheckLoop(src, start, n, sbEnd, b0, flags);
+      if (al_eq(res, sym("clean"))) {
+        return [true, null, src];
+      } else {
+        return xafFormatFull(src, flags);
+      }
+    }
   }
 }
 
@@ -10421,7 +11297,7 @@ function xafProcessFiles(files, inPlace, checkOnly, flags, changedCnt) {
       const [ok, chg, out] = xafFormatSource(src, flags);
       if ((ok === null)) {
         throw new Error(("alien-fmt parse error in " + path + ": " + chg));
-      } else if ((!(al_truthy(xafCheckCommentsPreserved(src, out))))) {
+      } else if (((!(al_eq(src, out))) && (!(al_truthy(xafCheckCommentsPreserved(src, out)))))) {
         throw new Error(("alien-fmt internal error: comment drift in " + path));
       } else if (al_truthy(checkOnly)) {
         if (al_truthy(chg)) {

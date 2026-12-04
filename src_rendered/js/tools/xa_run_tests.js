@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 135 fns, 0 structs | 76 effectful]
+// [Alien pure view (js) | 152 fns, 0 structs | 79 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -361,22 +361,73 @@ function xrtListMatchingFiles(repoRoot, relDir, pfx, sfx, excl) {
   }
 }
 
-/** Load runner environment variables in a single subprocess call and construct the immutable config map. */
-/** @caps (!fs-ro !exec) */
-function xrtBuildConfig(argv0) {
-  const envm = sh.getenvMany(
-    [
-      "HOME",
-      "PATH",
-      "ALIEN_TEST_JOBS",
-      "ALIEN_DEPS_DONE",
-      "CC",
-      "MAKE",
-      "FULL_A64_COMPILER",
-      "ALIEN_REPO_ROOT",
-      "ALIEN_SCRIPT_PATH"
-    ]
+/** Parse NUL-delimited /proc/self/environ into a map keeping only keys in want-set (zero forks). */
+// local
+/** @param {string} buf @param {bigint} pos @param {bigint} n @param {XrtStrSet} want @param {ReadonlyMap<string, string>} acc @returns {ReadonlyMap<string, string>} */
+function xrtParseProcEnvLoop(buf, pos, n, want, acc) {
+  if ((pos >= n)) {
+    return acc;
+  } else {
+    const nul = bytesFindByte(buf, pos, 0n);
+    const end = ((nul < 0n) ? n : nul);
+    const eqp = bytesFindByte(buf, pos, 61n);
+    if (((eqp > pos) && (eqp < end))) {
+      const k = al_sub(buf, pos, eqp);
+      if (want.has(k)) {
+        return xrtParseProcEnvLoop(buf, al_wrap((end + 1n)), n, want, mapPut(acc, k, al_sub(buf, al_wrap((eqp + 1n)), end)));
+      } else {
+        return xrtParseProcEnvLoop(buf, al_wrap((end + 1n)), n, want, acc);
+      }
+    } else {
+      return xrtParseProcEnvLoop(buf, al_wrap((end + 1n)), n, want, acc);
+    }
+  }
+}
+
+/** Build a membership map from a list of environment variable names. */
+// local
+/** @param {XrtStrList} xs @param {XrtStrSet} acc @returns {XrtStrSet} */
+function xrtStrListToSet(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xrtStrListToSet(tail(xs), mapPut(acc, head(xs), true));
+  }
+}
+
+/** Read requested environment variables directly from /proc/self/environ without forking, falling back to exp.sh/getenv-many. */
+// local
+/** @param {XrtStrList} names @caps (!fs-ro !exec !try) @returns {ReadonlyMap<string, string>} */
+function xrtGetenvMany(names) {
+  const r = xaTry(
+    (() => {
+      return readFile("/proc/self/environ");
+    })
   );
+  if ((vecp(r) && al_eq(al_at(r, 0n), sym("ok")))) {
+    const buf = al_at(r, 1n);
+    return xrtParseProcEnvLoop(buf, 0n, al_len(buf), xrtStrListToSet(names, new Map()), new Map());
+  } else {
+    return sh.getenvMany(names);
+  }
+}
+
+/** Load runner environment variables without forking when procfs is available and construct the immutable config map. */
+/** @caps (!fs-ro !exec !try) */
+function xrtBuildConfig(argv0) {
+  const envm = xrtGetenvMany([
+    "HOME",
+    "PATH",
+    "ALIEN_TEST_JOBS",
+    "ALIEN_DEPS_DONE",
+    "CC",
+    "MAKE",
+    "FULL_A64_COMPILER",
+    "ALIEN_REPO_ROOT",
+    "ALIEN_SCRIPT_PATH",
+    "OMP_NUM_THREADS",
+    "OMP_THREAD_LIMIT"
+  ]);
   const cur = sysGetcwd();
   const home = (envm.has("HOME") ? envm.get("HOME") : "");
   const basePath = (envm.has("PATH") ? envm.get("PATH") : "/usr/bin:/bin");
@@ -396,6 +447,10 @@ function xrtBuildConfig(argv0) {
   const depsDone = (al_bool(envm.has("ALIEN_DEPS_DONE")) && al_bool((al_len(envm.get("ALIEN_DEPS_DONE")) > 0n)));
   const hasEnvJobs = al_bool(envm.has("ALIEN_TEST_JOBS"));
   const envJobs = (al_truthy(hasEnvJobs) ? envm.get("ALIEN_TEST_JOBS") : null);
+  const hasOmpEnv = (
+    (al_bool(envm.has("OMP_NUM_THREADS")) && al_bool((al_len(envm.get("OMP_NUM_THREADS")) > 0n))) ||
+    (al_bool(envm.has("OMP_THREAD_LIMIT")) && al_bool((al_len(envm.get("OMP_THREAD_LIMIT")) > 0n)))
+  );
   const needCd = al_bool((!(al_equal(cur, repo))));
   return new Map([
     ["repo", repo],
@@ -410,7 +465,8 @@ function xrtBuildConfig(argv0) {
     ["full-a64", fullA64],
     ["deps-done", depsDone],
     ["has-env-jobs", hasEnvJobs],
-    ["env-jobs", envJobs]
+    ["env-jobs", envJobs],
+    ["has-omp-env", hasOmpEnv]
   ]);
 }
 
@@ -503,10 +559,174 @@ function xrtCheckRawGcEq(args) {
   }
 }
 
-/** Auto-detect default parallel job count via exp.sh/nproc clamped to 1..8. */
-/** @caps (!fs-ro !exec) */
-function xrtDetectJobs() {
-  const n = sh.nproc();
+/** Parse comma-separated strictly ascending Linux CPU range tokens (e.g. "0,2-3") into inclusive (lo . hi) pairs, or nil on invalid syntax. */
+// local
+/** @param {XrtStrList} parts @param {bigint} prevHi @param {readonly [bigint, bigint][]} acc @returns {(readonly [bigint, bigint][] | null)} */
+function xrtParseCpuRangeList(parts, prevHi, acc) {
+  if ((parts === null)) {
+    if ((acc === null)) {
+      return null;
+    } else {
+      return reverse(acc);
+    }
+  } else {
+    const seg = s.trim(head(parts));
+    const dash = s.indexOf(seg, "-");
+    if ((al_len(seg) === 0n)) {
+      return null;
+    } else if ((dash < 0n)) {
+      if (al_truthy(s.digitsP(seg))) {
+        const v = stringToNumber(seg);
+        if (((v >= 0n) && (v <= 65536n) && (v > prevHi))) {
+          return xrtParseCpuRangeList(tail(parts), v, cons(cons(v, v), acc));
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else {
+      const loS = al_sub(seg, 0n, dash);
+      const hiS = al_sub(seg, al_wrap((dash + 1n)), al_len(seg));
+      if (((al_len(loS) > 0n) &&
+        (al_len(hiS) > 0n) &&
+        al_truthy(s.digitsP(loS)) &&
+        al_truthy(s.digitsP(hiS)))) {
+        const lo = stringToNumber(loS);
+        const hi = stringToNumber(hiS);
+        if (((lo >= 0n) && (hi >= lo) && (hi <= 65536n) && (lo > prevHi))) {
+          return xrtParseCpuRangeList(tail(parts), hi, cons(cons(lo, hi), acc));
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Sum the number of CPUs covered by a list of inclusive (lo . hi) ranges. */
+// local
+/** @param {readonly [bigint, bigint][]} rs @param {bigint} acc @returns {bigint} */
+function xrtSumCpuRanges(rs, acc) {
+  if ((rs === null)) {
+    return acc;
+  } else {
+    const r = head(rs);
+    return xrtSumCpuRanges(tail(rs), al_wrap((acc + al_wrap((al_wrap((tail(r) - head(r))) + 1n)))));
+  }
+}
+
+/** Count CPUs in the intersection of two sorted disjoint inclusive (lo . hi) range lists in O(|a| + |b|). */
+// local
+/** @param {readonly [bigint, bigint][]} a @param {readonly [bigint, bigint][]} b @param {bigint} acc @returns {bigint} */
+function xrtIntersectCpuRanges(a, b, acc) {
+  if (((a === null) || (b === null))) {
+    return acc;
+  } else {
+    const ra = head(a);
+    const rb = head(b);
+    const alo = head(ra);
+    const ahi = tail(ra);
+    const blo = head(rb);
+    const bhi = tail(rb);
+    const lo = ((alo > blo) ? alo : blo);
+    const hi = ((ahi < bhi) ? ahi : bhi);
+    const add = ((lo <= hi) ? al_wrap((al_wrap((hi - lo)) + 1n)) : 0n);
+    if ((ahi <= bhi)) {
+      return xrtIntersectCpuRanges(tail(a), b, al_wrap((acc + add)));
+    } else {
+      return xrtIntersectCpuRanges(a, tail(b), al_wrap((acc + add)));
+    }
+  }
+}
+
+/** Extract the trimmed Cpus_allowed_list value from /proc/self/status text, or nil. */
+// local
+/** @param {string} txt @returns {(string | null)} */
+function xrtExtractCpusAllowed(txt) {
+  const key = "\nCpus_allowed_list:";
+  const klen = al_len(key);
+  const p0 = (
+    al_truthy(s.startsWith(txt, "Cpus_allowed_list:"))
+      ? 18n
+      : (() => {
+        const hit = stringFind(txt, key, 0n);
+        if ((hit < 0n)) {
+          return -1n;
+        } else {
+          return al_wrap((hit + klen));
+        }
+      })()
+  );
+  if ((p0 < 0n)) {
+    return null;
+  } else {
+    const nl = bytesFindByte(txt, p0, 10n);
+    const end = ((nl < 0n) ? al_len(txt) : nl);
+    const val = s.trim(al_sub(txt, p0, end));
+    if ((al_len(val) > 0n)) {
+      return val;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Count effective affinity-allowed online CPUs via /proc/self/status Cpus_allowed_list intersected with sysfs online, or -1 if unavailable. */
+// local
+/** @caps (!fs-ro !try) @returns {bigint} */
+function xrtDetectAffinityCpus() {
+  const rs = xaTry(
+    (() => {
+      return readFile("/proc/self/status");
+    })
+  );
+  if ((!(vecp(rs) && al_eq(al_at(rs, 0n), sym("ok"))))) {
+    return -1n;
+  } else {
+    const allowedS = xrtExtractCpusAllowed(al_at(rs, 1n));
+    if ((allowedS === null)) {
+      return -1n;
+    } else {
+      const allowed = xrtParseCpuRangeList(s.splitChar(allowedS, ","), -1n, null);
+      if ((allowed === null)) {
+        return -1n;
+      } else {
+        const ro = xaTry(
+          (() => {
+            return readFile("/sys/devices/system/cpu/online");
+          })
+        );
+        const online = (
+          (vecp(ro) && al_eq(al_at(ro, 0n), sym("ok")))
+            ? (() => {
+              const ot = s.trim(al_at(ro, 1n));
+              if ((al_len(ot) > 0n)) {
+                return xrtParseCpuRangeList(s.splitChar(ot, ","), -1n, null);
+              } else {
+                return null;
+              }
+            })()
+            : null
+        );
+        if ((!(online === null))) {
+          return xrtIntersectCpuRanges(allowed, online, 0n);
+        } else {
+          return xrtSumCpuRanges(allowed, 0n);
+        }
+      }
+    }
+  }
+}
+
+/** Auto-detect default parallel job count honoring process CPU affinity (taskset/cpuset) and OMP_* env vars, clamped to 1..8. */
+// local
+/** @param {boolean} hasOmpEnv @caps (!fs-ro !exec !try) @returns {bigint} */
+function xrtDetectJobsWith(hasOmpEnv) {
+  const fastN = (al_truthy(hasOmpEnv) ? -1n : xrtDetectAffinityCpus());
+  const n = ((fastN > 0n) ? fastN : sh.nproc());
   if ((n < 1n)) {
     return 4n;
   } else if ((n > 8n)) {
@@ -514,6 +734,12 @@ function xrtDetectJobs() {
   } else {
     return n;
   }
+}
+
+/** Auto-detect default parallel job count honoring process CPU affinity (falling back to exp.sh/nproc), clamped to 1..8. */
+/** @caps (!fs-ro !exec !try) */
+function xrtDetectJobs() {
+  return xrtDetectJobsWith(null);
 }
 
 /** Clamp a parallel worker count to the 1..16 range accepted by Alien tool --jobs flags. */
@@ -991,28 +1217,146 @@ function xrtExtractDefName(ln) {
   }
 }
 
-/** Collect all column-0 top-level definition names from a list of source lines into acc. */
-/** @param {XrtStrList} lines @param {XrtStrList} acc @returns {XrtStrList} */
-function xrtCollectDefNamesLines(lines, acc) {
-  if ((lines === null)) {
-    return acc;
+/**
+ * Test whether byte c ends a bare atom for the builtin reader (xa-std-is-delim: tab, LF, CR, space, `"`, `'`, `(`,
+ * `)`, `,`, `;`, backtick), so the duplicate-definition scanner opens literals exactly where parse-lisp does.
+ */
+/** @param {bigint} c @returns {boolean} */
+function xrtReaderDelimP(c) {
+  return (
+    al_bool((c === 9n)) ||
+    (
+      al_bool((c === 10n)) ||
+      (
+        al_bool((c === 13n)) ||
+        (
+          al_bool((c === 32n)) ||
+          (
+            al_bool((c === 34n)) ||
+            (
+              al_bool((c === 39n)) ||
+              (
+                al_bool((c === 40n)) ||
+                (
+                  al_bool((c === 41n)) ||
+                  (al_bool((c === 44n)) || (al_bool((c === 59n)) || al_bool((c === 96n))))
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Test whether ln[i] exists and is byte b. */
+/** @param {string} ln @param {bigint} i @param {bigint} n @param {bigint} b @returns {boolean} */
+function xrtByteAtP(ln, i, n, b) {
+  return (al_bool((i < n)) && al_bool((al_at(ln, i) === b)));
+}
+
+/**
+ * Advance the reader's lexical state over ln[i..n): 0 = code, 34 = inside a "string", 124 = inside a |symbol| (both
+ * span lines; a backslash escapes one byte). `at-tok` marks a token start, the only place `|` opens a symbol.
+ */
+/** @param {string} ln @param {bigint} i @param {bigint} n @param {bigint} st @param {boolean} atTok @returns {bigint} */
+function xrtLexLineState(ln, i, n, st, atTok) {
+  if ((i >= n)) {
+    return st;
   } else {
-    const nm = xrtExtractDefName(head(lines));
-    return xrtCollectDefNamesLines(tail(lines), ((nm === null) ? acc : cons(nm, acc)));
+    const c = al_at(ln, i);
+    if ((!(st === 0n))) {
+      if ((c === 92n)) {
+        return xrtLexLineState(ln, al_wrap((i + 2n)), n, st, null);
+      } else if ((c === st)) {
+        return xrtLexLineState(ln, al_wrap((i + 1n)), n, 0n, true);
+      } else {
+        return xrtLexLineState(ln, al_wrap((i + 1n)), n, st, null);
+      }
+    } else if ((!al_truthy(atTok))) {
+      if (al_truthy(xrtReaderDelimP(c))) {
+        return xrtLexLineState(ln, i, n, 0n, true);
+      } else {
+        return xrtLexLineState(ln, al_wrap((i + 1n)), n, 0n, null);
+      }
+    } else if ((c === 59n)) {
+      return 0n;
+    } else if (((c === 34n) || (c === 124n))) {
+      return xrtLexLineState(ln, al_wrap((i + 1n)), n, c, null);
+    } else if ((((c === 44n) && al_truthy(xrtByteAtP(ln, al_wrap((i + 1n)), n, 64n))) ||
+      ((c === 35n) && al_truthy(xrtByteAtP(ln, al_wrap((i + 1n)), n, 40n))))) {
+      return xrtLexLineState(ln, al_wrap((i + 2n)), n, 0n, true);
+    } else if (al_truthy(xrtReaderDelimP(c))) {
+      return xrtLexLineState(ln, al_wrap((i + 1n)), n, 0n, true);
+    } else {
+      return xrtLexLineState(ln, al_wrap((i + 1n)), n, 0n, null);
+    }
   }
 }
 
-/** Collect all column-0 top-level definition names across a list of repo-relative files via pure read-file. */
-/** @param {string} rootDir @param {XrtStrList} relFiles @param {XrtStrList} acc @caps !fs-ro @returns {XrtStrList} */
-function xrtCollectDefNamesFiles(rootDir, relFiles, acc) {
-  if ((relFiles === null)) {
-    return acc;
+/** Return the lexical state after one whole line, skipping the byte walk when no byte can change it. */
+/** @param {string} ln @param {bigint} st @returns {bigint} */
+function xrtLineEndState(ln, st) {
+  if ((st === 0n)) {
+    if (((bytesFindByte(ln, 0n, 34n) < 0n) && (bytesFindByte(ln, 0n, 124n) < 0n))) {
+      return 0n;
+    } else {
+      return xrtLexLineState(ln, 0n, al_len(ln), 0n, true);
+    }
+  } else if (((bytesFindByte(ln, 0n, st) < 0n) && (bytesFindByte(ln, 0n, 92n) < 0n))) {
+    return st;
   } else {
-    const full = sh.pathJoin(rootDir, head(relFiles));
-    const src = (al_truthy(sh.fileP(full)) ? readFile(full) : "");
-    const acc2 = xrtCollectDefNamesLines(s.splitLines(src), acc);
-    return xrtCollectDefNamesFiles(rootDir, tail(relFiles), acc2);
+    return xrtLexLineState(ln, 0n, al_len(ln), st, null);
   }
+}
+
+/**
+ * Collect column-0 definition names from lines that start outside every multi-line string or |symbol| literal
+ * (embedded source payloads hold column-0 `(defun ...` text), returning (values names state-at-EOF).
+ */
+/** @param {XrtStrList} lines @param {bigint} st @param {XrtStrList} acc @returns {[XrtStrList, bigint]} */
+function xrtCollectDefNamesLines(lines, st, acc) {
+  if ((lines === null)) {
+    return [acc, st];
+  } else {
+    const ln = head(lines);
+    const nm = ((st === 0n) ? xrtExtractDefName(ln) : null);
+    return xrtCollectDefNamesLines(tail(lines), xrtLineEndState(ln, st), ((nm === null) ? acc : cons(nm, acc)));
+  }
+}
+
+/** Drop a line-0 `#!` shebang, which the builtin reader skips as a comment. */
+/** @param {XrtStrList} lines @returns {XrtStrList} */
+function xrtDropShebang(lines) {
+  if (((!(lines === null)) && al_truthy(s.startsWith(head(lines), "#!")))) {
+    return tail(lines);
+  } else {
+    return lines;
+  }
+}
+
+/**
+ * Collect column-0 definition names across repo-relative files via pure read-file, returning (values names bad)
+ * where bad lists the files that end inside a string or |symbol| literal (their line states cannot be trusted).
+ */
+/** @param {string} rootDir @param {XrtStrList} relFiles @param {XrtStrList} acc @param {XrtStrList} bad @caps !fs-ro @returns {[XrtStrList, XrtStrList]} */
+function xrtCollectDefNamesFiles(rootDir, relFiles, acc, bad) {
+  if ((relFiles === null)) {
+    return [acc, bad];
+  } else {
+    const rel = head(relFiles);
+    const full = sh.pathJoin(rootDir, rel);
+    const src = (al_truthy(sh.fileP(full)) ? readFile(full) : "");
+    const [acc2, st] = xrtCollectDefNamesLines(xrtDropShebang(s.splitLines(src)), 0n, acc);
+    return xrtCollectDefNamesFiles(rootDir, tail(relFiles), acc2, ((st === 0n) ? bad : cons(rel, bad)));
+  }
+}
+
+/** Format the failure for files whose source ends inside a string or |symbol| literal. */
+/** @param {XrtStrList} files @returns {string} */
+function xrtUnterminatedMsg(files) {
+  return ("unterminated string or |symbol| literal (duplicate-definition scan cannot trust its line state) in:\n" + stringJoin(reverse(files), "\n") + "\n");
 }
 
 /** Scan a sorted list of strings and return sorted unique names that appear at least twice (excluding whitelist). */
@@ -1040,21 +1384,22 @@ function xrtDupNamesOnly(names) {
   return xrtFindSortedDups(s.sortStrings(names), null, null, xrtDupDefsAllow(), null);
 }
 
-/** Check each tools/*.aln file individually for duplicate top-level definitions. */
+/** Check each tools/*.aln file individually for duplicate top-level definitions and unterminated literals. */
 /** @param {string} rootDir @param {XrtStrList} files @param {XrtStrList} outRev @param {boolean} failP @caps !fs-ro @returns {[boolean, XrtStrList]} */
 function xrtDupDefsToolsLoop(rootDir, files, outRev, failP) {
   if ((files === null)) {
     return [failP, outRev];
   } else {
     const rel = head(files);
-    const names = xrtCollectDefNamesFiles(rootDir, [rel], null);
+    const [names, bad] = xrtCollectDefNamesFiles(rootDir, [rel], null, null);
     const dups = xrtDupNamesOnly(names);
-    if ((dups === null)) {
-      return xrtDupDefsToolsLoop(rootDir, tail(files), outRev, failP);
-    } else {
-      const msg = ("duplicate top-level definition in " + rel + ":\n" + stringJoin(dups, "\n") + "\n");
-      return xrtDupDefsToolsLoop(rootDir, tail(files), cons(msg, outRev), true);
-    }
+    const out1 = ((bad === null) ? outRev : cons(xrtUnterminatedMsg(bad), outRev));
+    const out2 = (
+      (dups === null)
+        ? out1
+        : cons(("duplicate top-level definition in " + rel + ":\n" + stringJoin(dups, "\n") + "\n"), out1)
+    );
+    return xrtDupDefsToolsLoop(rootDir, tail(files), out2, (al_truthy(failP) ? failP : (al_bool((!(bad === null))) || al_bool((!(dups === null))))));
   }
 }
 
@@ -1064,15 +1409,16 @@ function xrtDupDefsCheck(rootDir) {
   const toolFiles = xrtListMatchingFiles(rootDir, "tools", "", ".aln", null);
   const srcFiles = xrtListMatchingFiles(rootDir, "src", "xa_", ".aln", "xa_compiler_all.aln");
   const [fail1, out1] = xrtDupDefsToolsLoop(rootDir, toolFiles, null, null);
-  const srcNames = xrtCollectDefNamesFiles(rootDir, srcFiles, null);
+  const [srcNames, srcBad] = xrtCollectDefNamesFiles(rootDir, srcFiles, null, null);
   const srcDups = xrtDupNamesOnly(srcNames);
-  const fail2 = (al_truthy(fail1) ? fail1 : al_bool((!(srcDups === null))));
+  const out1b = ((srcBad === null) ? out1 : cons(xrtUnterminatedMsg(srcBad), out1));
+  const fail2 = (al_truthy(fail1) ? fail1 : (al_bool((!(srcBad === null))) || al_bool((!(srcDups === null)))));
   const out2 = (
     (srcDups === null)
-      ? out1
+      ? out1b
       : cons(
         ("duplicate top-level definition across src/xa_*.aln:\n" + stringJoin(srcDups, "\n") + "\n"),
-        out1
+        out1b
       )
   );
   return [(al_truthy(fail2) ? 1n : 0n), bytesConcat(reverse(out2)), ""];
@@ -2005,7 +2351,82 @@ function xrtClampWaveJobs(n) {
   }
 }
 
-/** Execute a wave of jobs using the monitored OS-thread actor pool and record results in submission order. */
+/** Identify known multi-second Wave 1 and example jobs so LPT scheduling dispatches them first to minimize straggler tails. */
+// local
+/** @param {string} label @returns {boolean} */
+function xrtHeavyJobP(label) {
+  return (
+    al_equal(label, "air-m6-selfhost") ||
+    (
+      al_equal(label, "air-m4b-selftest") ||
+      (
+        al_equal(label, "air-m5b-selftest") ||
+        (
+          al_equal(label, "alien-fmt --check") ||
+          (
+            al_equal(label, "alien-ir-verify --self-test") ||
+            (
+              al_equal(label, "cli-flag-handling") ||
+              (
+                al_equal(label, "air-m3-selftest") ||
+                (
+                  al_equal(label, "air-m4b-jit-selftest") ||
+                  (
+                    al_equal(label, "air-m6-features") ||
+                    (
+                      al_equal(label, "alien-s-selftest") ||
+                      (
+                        al_equal(label, "alien-s-num-selftest") ||
+                        (
+                          al_equal(label, "sync-doc-links --check") ||
+                          (
+                            al_equal(label, "stage0_vm --self-test") ||
+                            (
+                              al_equal(label, "alien-opt --self-test") ||
+                              (
+                                al_equal(label, "alien-render --self-test") ||
+                                (
+                                  al_equal(label, "alien-verify --self-test") ||
+                                  (
+                                    al_equal(label, "example: remote_jit_tcp.aln") ||
+                                    (al_equal(label, "example: macros_demo.aln") || al_equal(label, "example: tcp_actors.aln"))
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Partition indexed wave items into heavy-first LPT dispatch order while keeping original 0-based indices for deterministic replay. */
+// local
+/** @param {readonly XrtIdxJob[]} items @param {readonly XrtIdxJob[]} heavy @param {readonly XrtIdxJob[]} light @returns {readonly XrtIdxJob[]} */
+function xrtPrioritizeItems(items, heavy, light) {
+  if ((items === null)) {
+    return append(reverse(heavy), reverse(light));
+  } else {
+    const it = head(items);
+    const lbl = al_at(al_at(it, 1n), 1n);
+    if (al_truthy(xrtHeavyJobP(lbl))) {
+      return xrtPrioritizeItems(tail(items), cons(it, heavy), light);
+    } else {
+      return xrtPrioritizeItems(tail(items), heavy, cons(it, light));
+    }
+  }
+}
+
+/** Execute a wave of jobs using the monitored OS-thread actor pool with LPT dispatch and deterministic submission-order replay. */
 /** @param {XrtState} st @param {readonly XrtJob[]} jobs @caps (!io !fs !exec !actors !try) @returns {XrtState} */
 function xrtRunWaveActors(st, maxJobs, jobs) {
   if ((jobs === null)) {
@@ -2013,10 +2434,11 @@ function xrtRunWaveActors(st, maxJobs, jobs) {
   } else {
     const mj = xrtClampWaveJobs(maxJobs);
     const [total, items] = xrtIndexJobs(jobs, 0n, null);
+    const dispatchItems = xrtPrioritizeItems(items, null, null);
     const nw = ((mj < total) ? mj : total);
     const pids = xrtSpawnWorkers(self(), nw, null);
     const live0 = xrtInitLive(pids, new Map());
-    const [rem, pend, active] = xrtDispatchInit(pids, items, 0n, new Map());
+    const [rem, pend, active] = xrtDispatchInit(pids, dispatchItems, 0n, new Map());
     const [resMap, liveRem] = xrtWaveCoordLoop(rem, pend, new Map(), active, live0);
     const _drain = xrtDrainDowns(liveRem);
     return xrtRecordActorResults(st, jobs, 0n, resMap);
@@ -2196,13 +2618,15 @@ function xrtWave1Jobs(cfg, irvLog) {
   ];
 }
 
-/** Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with sub-job count and fresh cookie. */
+/** Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie. */
 /** @caps !fs-ro */
-function xrtWave2Jobs(cfg, testConfig, subJobs, leanLog) {
+function xrtWave2Jobs(cfg, testConfig, testJobs, leanJobs, fuzzJobs, leanLog) {
   const repo = cfg.get("repo");
   const wd = (al_truthy(cfg.get("need-cd")) ? repo : null);
   const scriptPath = cfg.get("script-path");
-  const sjStr = String(xrtCap16(subJobs));
+  const tjStr = String(xrtCap16(testJobs));
+  const ljStr = String(xrtCap16(leanJobs));
+  const fjStr = String(xrtCap16(fuzzJobs));
   const envS = [cons("PATH", scriptPath)];
   const envTest = [
     cons("PATH", scriptPath),
@@ -2214,7 +2638,7 @@ function xrtWave2Jobs(cfg, testConfig, subJobs, leanLog) {
     xrtCmdJob("alien-test", "", [
       "build/alien-test",
       "--jobs",
-      sjStr,
+      tjStr,
       "--dir",
       "src",
       "--compiler",
@@ -2226,12 +2650,12 @@ function xrtWave2Jobs(cfg, testConfig, subJobs, leanLog) {
       "--cli",
       "build/alien"
     ], envTest, wd, null),
-    xrtCmdJob("alien-lean --self-test", leanLog, ["build/alien-lean", "--self-test", "--jobs", sjStr], envS, wd, null),
-    xrtCmdJob("alien-fuzz --self-test --ir-verify", "", ["build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", sjStr], envS, wd, null)
+    xrtCmdJob("alien-lean --self-test", leanLog, ["build/alien-lean", "--self-test", "--jobs", ljStr], envS, wd, null),
+    xrtCmdJob("alien-fuzz --self-test --ir-verify", "", ["build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", fjStr], envS, wd, null)
   ];
 }
 
-/** Run Wave 1 and Wave 2 test suites with CPU partitioning, returning updated runner state. */
+/** Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state. */
 /** @caps (!io !fs !exec !actors !try) */
 function xrtDoTestBody(st, cfg, jobs, leanLog, irvLog) {
   const testConfig = sh.mktempDir("alien-tcfg");
@@ -2240,38 +2664,52 @@ function xrtDoTestBody(st, cfg, jobs, leanLog, irvLog) {
   } else {
     const w1 = xrtWave1Jobs(cfg, irvLog);
     const st1 = ((jobs > 1n) ? xrtRunWave(st, jobs, w1) : xrtRunSerialList(st, w1));
-    const st2 = ((jobs >= 4n) ? xrtRunWave(st1, 2n, xrtWave2Jobs(cfg, testConfig, al_div(jobs, 2n), leanLog)) : ((jobs >= 2n) ? xrtRunWave(st1, 1n, xrtWave2Jobs(cfg, testConfig, jobs, leanLog)) : xrtRunSerialList(st1, xrtWave2Jobs(cfg, testConfig, 1n, leanLog))));
+    const st2 = ((jobs >= 6n) ? (() => {
+      const q = al_div(jobs, 4n);
+      const lj = ((q < 2n) ? 2n : q);
+      const fj = lj;
+      const r = (jobs - (lj + fj));
+      const tj = ((r < 2n) ? 2n : r);
+      return xrtRunWave(st1, 3n, xrtWave2Jobs(cfg, testConfig, tj, lj, fj, leanLog));
+    })() : ((jobs >= 4n) ? (() => {
+      const sj = al_div(jobs, 2n);
+      return xrtRunWave(st1, 2n, xrtWave2Jobs(cfg, testConfig, sj, sj, sj, leanLog));
+    })() : ((jobs >= 2n) ? xrtRunWave(st1, 1n, xrtWave2Jobs(cfg, testConfig, jobs, jobs, jobs, leanLog)) : xrtRunSerialList(st1, xrtWave2Jobs(cfg, testConfig, 1n, 1n, 1n, leanLog)))));
     sh.rmRf(testConfig);
     return st2;
   }
 }
 
-/** Build and execute the six showcase jobs inside a caller-owned private run directory. */
-/** @caps (!io !fs !exec !try) */
-function xrtRunExamplesWork(st, cfg, work) {
+/** Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1. */
+/** @caps (!io !fs !exec !actors !try) */
+function xrtRunExamplesWork(st, cfg, work, jobs) {
   const repo = cfg.get("repo");
   const needCd = cfg.get("need-cd");
   const wd = (al_truthy(needCd) ? repo : null);
   const scriptPath = cfg.get("script-path");
   const envS = [cons("PATH", scriptPath)];
-  const jobs = [
+  const exJobs = [
     xrtCmdJob("example: hello_pure.aln", "", ["build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"], envS, wd, null),
     xrtCmdJob("example: macros_demo.aln", "", ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], envS, wd, null),
     xrtCmdJob("example: multicore_actors.aln", "", ["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"], envS, wd, null),
     xrtMkJob(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", [repo, needCd, scriptPath, work]),
     xrtMkJob(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", [repo, needCd, scriptPath, work])
   ];
-  return xrtRunSerialList(st, jobs);
+  if ((jobs > 1n)) {
+    return xrtRunWave(st, jobs, exJobs);
+  } else {
+    return xrtRunSerialList(st, exJobs);
+  }
 }
 
 /** Clean example binaries on both passing and failing steps, keeping concurrent runs independent. */
-/** @caps (!io !fs !exec !try) */
-function xrtDoExamplesBody(st, cfg) {
+/** @caps (!io !fs !exec !actors !try) */
+function xrtDoExamplesBody(st, cfg, jobs) {
   const work = sh.mktempDir("alien-examples");
   if ((work === null)) {
     return xrtRecordStep(st, "examples workspace", "failed to create temp dir", 1n, "", "");
   } else {
-    const out = xrtRunExamplesWork(st, cfg, work);
+    const out = xrtRunExamplesWork(st, cfg, work, jobs);
     if (al_truthy(sh.rmRf(work))) {
       return out;
     } else {
@@ -2403,14 +2841,14 @@ function xrtCmdTest(cfg, jobs) {
   }
 }
 
-/** Run the `examples` command: deps preflight, all 6 examples, and summary. */
-/** @caps (!io !fs !exec !try) */
-function xrtCmdExamples(cfg) {
+/** Run the `examples` command: deps preflight, all examples (parallel when jobs > 1), and summary. */
+/** @caps (!io !fs !exec !actors !try) */
+function xrtCmdExamples(cfg, jobs) {
   const drc = xrtEnsureDeps(cfg);
   if ((!(drc === 0n))) {
     return drc;
   } else {
-    const st = xrtDoExamplesBody(xrtNewState(null), cfg);
+    const st = xrtDoExamplesBody(xrtNewState(null), cfg, jobs);
     return head(xrtSummary(st));
   }
 }
@@ -2443,7 +2881,7 @@ function xrtCmdAll(cfg, jobs) {
       const leanLog = sh.pathJoin(vdir, "alien_lean_selftest.log");
       const irvLog = sh.pathJoin(vdir, "alien_ir_verify_selftest.log");
       const st1 = xrtDoTestBody(xrtNewState(null), cfg, jobs, leanLog, irvLog);
-      const st2 = xrtDoExamplesBody(st1, cfg);
+      const st2 = xrtDoExamplesBody(st1, cfg, jobs);
       const vargs1 = (al_truthy(xrtLeanLogReusableP(leanLog)) ? ["--lean-selftest-log", leanLog] : null);
       const vargs2 = (al_truthy(xrtIrvLogReusableP(irvLog)) ? append(vargs1, ["--ir-verify-log", irvLog]) : vargs1);
       const vjob = xrtMkJob(sym("verify-cmd"), "bench/verify/run_verify", "", [cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), vargs2]);
@@ -2658,6 +3096,18 @@ function xrtCmdSummarySelftest(cfg) {
     const _w7b = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n");
     const dd3b = xrtDupDefsCheck(ddRoot);
     const f14 = xrtStCheck(al_bool((!(al_at(dd3b, 0n) === 0n))), "case3b dup_defs_check missed a generic cross-module repeat in src/", f14a);
+    const _w7c = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n");
+    const ddEmbed = (";; payload whose column-0 lines are string bytes\n" + "(def xa-c-embed () -> str\n" + "  \"(def q () 1)\n" + "(defun r () \\\"x\\\")\n" + "(def s () \\\"(\\\")\")\n" + ";; |bar| in a comment: \"quote\n" + "(def xa-c-sym () '|a\n" + "(def q () 2)|)\n" + "(def xa-c-after () 1)\n");
+    const _w7d = writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed);
+    const dd3c = xrtDupDefsCheck(ddRoot);
+    const f14c = xrtStCheck(al_bool((al_at(dd3c, 0n) === 0n)), "case3c dup_defs_check counted text inside a multi-line literal", f14);
+    const _w7e = writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), (ddEmbed + "(def q () 9)\n"));
+    const dd3d = xrtDupDefsCheck(ddRoot);
+    const f14d = xrtStCheck(((!(al_at(dd3d, 0n) === 0n)) ? s.contains(al_at(dd3d, 1n), "\nq\n") : null), "case3d dup_defs_check missed a repeat after a multi-line literal", f14c);
+    const _w7f = writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n");
+    const dd3e = xrtDupDefsCheck(ddRoot);
+    const f14e = xrtStCheck(((!(al_at(dd3e, 0n) === 0n)) ? s.contains(al_at(dd3e, 1n), "unterminated string") : null), "case3e dup_defs_check accepted a file that ends inside a string literal", f14d);
+    const _w7g = writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed);
     const p4Log = sh.pathJoin(tdir, "p4.log");
     const s4a = xrtRunWave(xrtNewState(true), 2n, [
       xrtCmdJob("fake-p1", "", ["/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"], null, null, null),
@@ -2679,7 +3129,7 @@ function xrtCmdSummarySelftest(cfg) {
     const i4b = xrtLineIndex(l4, ">>> fake-p2", 0n);
     const i4c = xrtLineIndex(l4, ">>> fake-p3", 0n);
     const i4d = xrtLineIndex(l4, ">>> fake-p4", 0n);
-    const f15 = xrtStCheck(xrtHasPassDurLineP(l4, "fake-p1"), "case4 wave clean PASS", f14);
+    const f15 = xrtStCheck(xrtHasPassDurLineP(l4, "fake-p1"), "case4 wave clean PASS", f14e);
     const f16 = xrtStCheck(xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"), "case4 wave ir skip", f15);
     const f17 = xrtStCheck(xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node"), "case4 wave two skips", f16);
     const f18 = xrtStCheck(xrtHasPassDurLineP(l4, "fake-p4"), "case4 wave throttled 4th job", f17);
@@ -2843,7 +3293,7 @@ function xaCliMain() {
             } else {
               const cfg = xrtBuildConfig(prog);
               const cliJobs = opts.get("jobs");
-              const jobsRes = ((!(cliJobs === null)) ? xrtValidateJobs(cliJobs) : (al_truthy(cfg.get("has-env-jobs")) ? xrtValidateJobs(cfg.get("env-jobs")) : cli.ok(xrtDetectJobs())));
+              const jobsRes = ((!(cliJobs === null)) ? xrtValidateJobs(cliJobs) : (al_truthy(cfg.get("has-env-jobs")) ? xrtValidateJobs(cfg.get("env-jobs")) : cli.ok(xrtDetectJobsWith(cfg.get("has-omp-env")))));
               if ((!al_truthy(cli.okP(jobsRes)))) {
                 printErr(tail(jobsRes));
                 return 2n;
@@ -2856,7 +3306,7 @@ function xaCliMain() {
                 } else if (al_equal(cmd, "test")) {
                   return xrtCmdTest(cfg, jobs);
                 } else if (al_equal(cmd, "examples")) {
-                  return xrtCmdExamples(cfg);
+                  return xrtCmdExamples(cfg, jobs);
                 } else if (al_equal(cmd, "verify")) {
                   return xrtCmdVerify(cfg);
                 } else if (al_equal(cmd, "all")) {
