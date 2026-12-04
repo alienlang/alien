@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 696 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 708 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3300,7 +3300,7 @@ def xa_air_ra_iv_fixed(iv):
 def xa_air_ra_iv_tied(iv):
     return iv[7]
 
-# Accessor for the positive arena region ID where this vreg was defined, used for arena-exit scrubbing.
+# Accessor for the positive arena region ID where this vreg was defined (nil when not arena-born), used for arena-exit scrubbing.
 def xa_air_ra_iv_arena_born(iv):
     return iv[8]
 
@@ -3480,17 +3480,15 @@ def xa_air_ra_arena_prop_handlers(h_edges, nblks, arena_in, q, vis):
         else:
             return xa_air_ra_arena_prop_handlers(tail(h_edges), nblks, arena_in, q, vis)
 
-# Propagates a block's exit arena stack to unvisited normal (non-handler) CFG successors on the BFS queue.
-# Catch handlers receive their entry stack strictly from `h.catch.enter` snapshots, never from abnormal block exits.
+# Propagates a block's exit arena stack to unvisited CFG successors on the BFS queue. Handler propagation runs
+# first and its catch frame dominates every block that can unwind, so a snapshotted handler is already seeded and
+# keeps its snapshot; one no `h.catch.enter` names takes this edge rather than going unvisited and untagged.
 def xa_air_ra_arena_prop_succs(succs, out_stk, blks, nblks, arena_in, q, vis):
     if (succs is None):
         return [arena_in, q, vis]
     else:
         s = head(succs)
-        if ((s >= 0) and
-            (s < nblks) and
-            (not al_truthy(xa_air_ra_mblk_handler_p(al_vec_ref(blks, s)))) and
-            (not (s in vis))):
+        if ((s >= 0) and (s < nblks) and (not (s in vis))):
             return xa_air_ra_arena_prop_succs(tail(succs), out_stk, blks, nblks, map_put(arena_in, s, out_stk), xa_air_ra_q_push(s, q), map_put(vis, s, True))
         else:
             return xa_air_ra_arena_prop_succs(tail(succs), out_stk, blks, nblks, arena_in, q, vis)
@@ -3513,20 +3511,120 @@ def xa_air_ra_arena_wl_loop(q, vis, blks, nblks, id_map, arena_in):
         res = xa_air_ra_arena_prop_succs(xa_air_ra_mblk_succs(blk), out_stk, blks, nblks, nth(0, r1), nth(1, r1), nth(2, r1))
         return xa_air_ra_arena_wl_loop(nth(1, res), nth(2, res), blks, nblks, id_map, nth(0, res))
 
-# Builds the `(id-map . arena-in)` arena region context needed to tag arena-born vregs and exit sites.
-def xa_air_ra_compute_arena_cfg(blks, order):
+# True when two arena region stacks are the same list of region ids.
+def xa_air_ra_arena_stk_eq_p(a, b):
+    if (a is None):
+        return al_bool((b is None))
+    elif (b is None):
+        return None
+    elif (not al_num_eq(head(a), head(b))):
+        return None
+    else:
+        return xa_air_ra_arena_stk_eq_p(tail(a), tail(b))
+
+# Collects the handler block ids every `h.catch.enter` in the function names, so the region pass can tell a
+# handler that owns a `h.catch.enter` snapshot from one that is only ever entered by an ordinary edge.
+def xa_air_ra_arena_snapped_loop(ces, acc):
+    if (ces is None):
+        return acc
+    else:
+        return xa_air_ra_arena_snapped_loop(tail(ces), map_put(acc, tail(head(ces)), True))
+
+# Walks every block's `h.catch.enter` list into one set of snapshot-seeded handler block ids.
+def xa_air_ra_arena_snapped_handlers(blks, i, nblks, acc):
+    if (i >= nblks):
+        return acc
+    else:
+        return xa_air_ra_arena_snapped_handlers(blks, al_wrap((i + 1)), nblks, xa_air_ra_arena_snapped_loop(xa_air_ra_mblk_catch_enters(al_vec_ref(blks, i)), acc))
+
+# True when the handler block of an `h.catch.enter` snapshot is in range but was either never reached by the
+# forward pass or reached with a different region stack, so its entry region is not determined.
+def xa_air_ra_arena_snap_conflict_p(s, stk, nblks, arena_in):
+    return (
+        al_bool((s >= 0)) and
+        (
+            al_bool((s < nblks)) and
+            (
+                al_bool((not (s in arena_in))) or
+                al_bool((not al_truthy(xa_air_ra_arena_stk_eq_p(arena_in.get(s), stk))))
+            )
+        )
+    )
+
+# True when any `h.catch.enter` snapshot of a block disagrees with the stack its handler block was given.
+def xa_air_ra_arena_hsnap_conflict_p(hsnaps, nblks, arena_in):
+    if (hsnaps is None):
+        return None
+    elif al_truthy(xa_air_ra_arena_snap_conflict_p(head(head(hsnaps)), tail(head(hsnaps)), nblks, arena_in)):
+        return True
+    else:
+        return xa_air_ra_arena_hsnap_conflict_p(tail(hsnaps), nblks, arena_in)
+
+# True when a successor edge invalidates the stack its target was given, by never reaching it or disagreeing with
+# it. Snapshot-seeded handlers are exempt because `xa-air-ra-mblk-succs` merges normal and abnormal edges and an
+# unwind leaves from a call inside the region, not from the block end; `-hsnap-conflict-p` settles those instead.
+def xa_air_ra_arena_succ_conflict_p(succs, stk, nblks, blks, snapped, arena_in):
+    if (succs is None):
+        return None
+    elif ((head(succs) < 0) or (head(succs) >= nblks)):
+        return xa_air_ra_arena_succ_conflict_p(tail(succs), stk, nblks, blks, snapped, arena_in)
+    elif (head(succs) in snapped):
+        return xa_air_ra_arena_succ_conflict_p(tail(succs), stk, nblks, blks, snapped, arena_in)
+    elif (not (head(succs) in arena_in)):
+        return True
+    elif (not al_truthy(xa_air_ra_arena_stk_eq_p(arena_in.get(head(succs)), stk))):
+        return True
+    else:
+        return xa_air_ra_arena_succ_conflict_p(tail(succs), stk, nblks, blks, snapped, arena_in)
+
+# Returns the id of the first reached block whose edges would have given a target a region stack the forward pass
+# did not record, else nil. The pass keeps the first stack seen, exact for the nested regions `with-arena` and
+# `catch-return` lower to but not for hand-written AIR that merges two region stacks into one block.
+def xa_air_ra_arena_conflict_blk(blks, i, nblks, id_map, snapped, arena_in):
+    if (i >= nblks):
+        return None
+    elif (not (i in arena_in)):
+        return xa_air_ra_arena_conflict_blk(blks, al_wrap((i + 1)), nblks, id_map, snapped, arena_in)
+    else:
+        blk = al_vec_ref(blks, i)
+        minsts = xa_air_ra_mblk_minsts(blk)
+        step = xa_air_ra_arena_blk_step(minsts, 0, al_len(minsts), i, id_map, arena_in.get(i), xa_air_ra_mblk_catch_enters(blk), None)
+        if (al_truthy(xa_air_ra_arena_hsnap_conflict_p(tail(step), nblks, arena_in)) or
+            al_truthy(xa_air_ra_arena_succ_conflict_p(xa_air_ra_mblk_succs(blk), head(step), nblks, blks, snapped, arena_in))):
+            return i
+        else:
+            return xa_air_ra_arena_conflict_blk(blks, al_wrap((i + 1)), nblks, id_map, snapped, arena_in)
+
+# Runs the forward region pass over a MIR block vector and returns `(id-map arena-in conflict-bid)` without
+# refusing anything, so the allocator can raise the refusal while self-tests assert the detection itself.
+def xa_air_ra_arena_cfg_probe(blks):
     nblks = al_len(blks)
     if al_num_eq(nblks, 0):
-        return cons({}, {})
+        return [{}, {}, None]
     else:
         id_map = xa_air_ra_assign_arena_ids_blks(blks, 0, nblks, 1, {})
         if al_num_eq(al_len(id_map), 0):
-            return cons(id_map, {})
+            return [id_map, {}, None]
         else:
             init_q = xa_air_ra_q_push(0, cons(None, None))
             init_vis = map_put({}, 0, True)
             arena_in = xa_air_ra_arena_wl_loop(init_q, init_vis, blks, nblks, id_map, map_put({}, 0, None))
-            return cons(id_map, arena_in)
+            return [
+                id_map,
+                arena_in,
+                xa_air_ra_arena_conflict_blk(blks, 0, nblks, id_map, xa_air_ra_arena_snapped_handlers(blks, 0, nblks, {}), arena_in)
+            ]
+
+# Builds the `(id-map . arena-in)` arena region context needed to tag arena-born vregs and exit sites, raising
+# when an edge disagrees about its target's stack. Guessing the first stack seen leaves dead roots of the other
+# region rooted into rewound memory, and widening every region into one lets the fast allocator zero live values.
+def xa_air_ra_compute_arena_cfg(blks, order):
+    pr = xa_air_ra_arena_cfg_probe(blks)
+    bid = nth(2, pr)
+    if (bid is None):
+        return cons(nth(0, pr), nth(1, pr))
+    else:
+        raise RuntimeError(("air-ra: ambiguous arena region stack at block " + (str(bid) + (" (" + (str(xa_air_ra_mblk_name(al_vec_ref(blks, bid))) + "): it is reached with two different enclosing with-arena regions")))))
 
 # Marks non-parameter vregs live-in to any catch handler block as must-spill so unwinding restores them safely.
 def xa_air_ra_compute_must_spill_loop(blks, ord, live_in, m):
@@ -8319,37 +8417,39 @@ def xa_air_ra_chk_arena_h_edges(h_edges, bid, arena_in, errs):
         else:
             return xa_air_ra_chk_arena_h_edges(tail(h_edges), bid, arena_in, errs)
 
-# Verifies every normal (non-handler) successor edge from `bid` agrees with `out-stk` on its entry arena stack.
-def xa_air_ra_chk_arena_succ_edges(succs, bid, out_stk, blks, nblks, arena_in, errs):
+# Verifies every successor edge from `bid` agrees with `out-stk` on its target's entry arena stack, exempting the
+# snapshot-seeded handlers `xa-air-ra-arena-succ-conflict-p` exempts for the same reason: their entry stack comes
+# from their own `h.catch.enter`, and an unwind leaves from a call inside the region rather than from `out-stk`.
+def xa_air_ra_chk_arena_succ_edges(succs, bid, out_stk, blks, nblks, snapped, arena_in, errs):
     if (succs is None):
         return errs
     else:
         s = head(succs)
         if ((s >= 0) and
             (s < nblks) and
-            (not al_truthy(xa_air_ra_mblk_handler_p(al_vec_ref(blks, s)))) and
+            (not (s in snapped)) and
             (s in arena_in) and
             (not al_equal(arena_in.get(s), out_stk))):
-            return xa_air_ra_chk_arena_succ_edges(tail(succs), bid, out_stk, blks, nblks, arena_in, cons(("arena-cfg edge stack mismatch from block " + (str(bid) + (" to " + str(s)))), errs))
+            return xa_air_ra_chk_arena_succ_edges(tail(succs), bid, out_stk, blks, nblks, snapped, arena_in, cons(("arena-cfg edge stack mismatch from block " + (str(bid) + (" to " + str(s)))), errs))
         else:
-            return xa_air_ra_chk_arena_succ_edges(tail(succs), bid, out_stk, blks, nblks, arena_in, errs)
+            return xa_air_ra_chk_arena_succ_edges(tail(succs), bid, out_stk, blks, nblks, snapped, arena_in, errs)
 
 # Walks reachable blocks in `ord` to confirm every normal and `h.catch.enter` edge agrees on arena-region stacks.
-def xa_air_ra_chk_arena_cfg_blks(ord, blks, nblks, id_map, arena_in, errs):
+def xa_air_ra_chk_arena_cfg_blks(ord, blks, nblks, id_map, snapped, arena_in, errs):
     if (ord is None):
         return errs
     else:
         bid = head(ord)
         if (not (bid in arena_in)):
-            return xa_air_ra_chk_arena_cfg_blks(tail(ord), blks, nblks, id_map, arena_in, errs)
+            return xa_air_ra_chk_arena_cfg_blks(tail(ord), blks, nblks, id_map, snapped, arena_in, errs)
         else:
             blk = al_vec_ref(blks, bid)
             minsts = xa_air_ra_mblk_minsts(blk)
             step = xa_air_ra_arena_blk_step(minsts, 0, al_len(minsts), bid, id_map, arena_in.get(bid), xa_air_ra_mblk_catch_enters(blk), None)
             __th_1 = errs
             __th_2 = xa_air_ra_chk_arena_h_edges(tail(step), bid, arena_in, __th_1)
-            __th_3 = xa_air_ra_chk_arena_succ_edges(xa_air_ra_mblk_succs(blk), bid, head(step), blks, nblks, arena_in, __th_2)
-            return xa_air_ra_chk_arena_cfg_blks(tail(ord), blks, nblks, id_map, arena_in, __th_3)
+            __th_3 = xa_air_ra_chk_arena_succ_edges(xa_air_ra_mblk_succs(blk), bid, head(step), blks, nblks, snapped, arena_in, __th_2)
+            return xa_air_ra_chk_arena_cfg_blks(tail(ord), blks, nblks, id_map, snapped, arena_in, __th_3)
 
 # Independent region-based scrub verification
 # Recomputes expected arena-exit scrub sets from the checker's precise live locations (`ae-m`: ae-pos -> locations of
@@ -8910,7 +9010,17 @@ def xa_air_ra_chk_plan_map(plan, m):
         return xa_air_ra_chk_plan_map(tail(plan), map_put(m, head(head(plan)), tail(head(plan))))
 
 # Independent post-allocation soundness verifier checking liveness, R1/R2/R4 invariants, overlaps, alignment, constraints, flags, parcopies, and scrubs.
+# Post-RA soundness checker entry point. The arena region pass refuses an ambiguous function by raising, which
+# must not escape a verifier whose contract is `(ok-p errs)`, so that case is reported here as an ordinary error.
 def xa_air_ra_check_result(mfn, target, res):
+    bid = nth(2, xa_air_ra_arena_cfg_probe(xa_air_ra_mfn_blks(mfn)))
+    if (bid is None):
+        return xa_air_ra_check_result_core(mfn, target, res)
+    else:
+        return [None, [("arena-cfg ambiguous region stack at block " + str(bid))]]
+
+# Full post-RA soundness check of one allocation, reached once the arena region CFG is known unambiguous.
+def xa_air_ra_check_result_core(mfn, target, res):
     order = xa_air_ra_lin_order(mfn)
     liv = xa_air_ra_liveness(mfn, order, 0)
     errs0 = (["liveness worklist truncated before fixpoint"] if (not (nth(3, liv) is None)) else None)
@@ -9019,7 +9129,7 @@ def xa_air_ra_check_result(mfn, target, res):
     errs16 = (
         errs16a
         if al_num_eq(al_len(head(acfg_chk)), 0)
-        else xa_air_ra_chk_arena_cfg_blks(order, xa_air_ra_mfn_blks(mfn), al_len(xa_air_ra_mfn_blks(mfn)), head(acfg_chk), tail(acfg_chk), errs16a)
+        else xa_air_ra_chk_arena_cfg_blks(order, xa_air_ra_mfn_blks(mfn), al_len(xa_air_ra_mfn_blks(mfn)), head(acfg_chk), xa_air_ra_arena_snapped_handlers(xa_air_ra_mfn_blks(mfn), 0, al_len(xa_air_ra_mfn_blks(mfn)), {}), tail(acfg_chk), errs16a)
     )
     errs18 = xa_air_ra_chk_save_plan(plan, -1, xa_air_ra_wl_set_loop(xa_air_ra_csp_positions(order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo), None), {}), gc_floor, n_gc_slots, owned_m, target, errs16)
     final_errs = reverse(errs18)
@@ -9435,6 +9545,35 @@ def xa_air_ra_compact_crossing_test(target):
         al_bool((xa_air_ra_xq_ranges([cons(2, 4)], next, kinds, masks, 0, 0) is None))
     )
 
+# The `(ae-pos res-vids closing-rid)` descriptor of the arena exit that closes region `rid`, for self-tests.
+def xa_air_ra_ae_with_rid(aes, rid):
+    if (aes is None):
+        return None
+    elif al_equal(nth(2, head(aes)), rid):
+        return head(aes)
+    else:
+        return xa_air_ra_ae_with_rid(tail(aes), rid)
+
+# True when the scrub plan of arena exit `ae` covers the allocated location of every vreg id in `vids`, which is
+# how a self-test asserts that a dead arena-born root is actually zeroed before the region is rewound.
+def xa_air_ra_ae_scrubs_p(res, ae, vids):
+    entry = xa_air_ra_chk_ae_find(nth(0, ae), xa_air_ra_res_scrub_plan(res))
+    if (entry is None):
+        return None
+    else:
+        return xa_air_ra_ae_scrubs_locs_p(xa_air_ra_res_loc_map(res), nth(1, entry), vids)
+
+# Tail-recursive membership half of the arena-exit scrub assertion over a vreg id list.
+def xa_air_ra_ae_scrubs_locs_p(loc_map, locs, vids):
+    if (vids is None):
+        return True
+    elif (loc_map.get(head(vids)) is None):
+        return None
+    elif (not al_truthy(xa_air_ra_in_list_p(loc_map.get(head(vids)), locs))):
+        return None
+    else:
+        return xa_air_ra_ae_scrubs_locs_p(loc_map, locs, tail(vids))
+
 # Self-test and benchmark suite covering parallel copies, AIR bridging, nested arenas, catch handlers, raw safepoints, RPO, allocas, tailcalls, copy chains, and 100-block stress.
 def xa_air_ra_bench_suite():
     tx64 = xa_air_ra_target_x64()
@@ -9527,6 +9666,97 @@ def xa_air_ra_bench_suite():
             else None
         )
         if al_truthy(nth(0, ac_x64))
+        else None
+    )
+    hvregs = xa_air_list_to_vec(
+        [
+            xa_air_ra_mk_vreg(0, "hv0", "val"),
+            xa_air_ra_mk_vreg(1, "hv_in", "val"),
+            xa_air_ra_mk_vreg(2, "hvd", "val"),
+            xa_air_ra_mk_vreg(3, "hv_t", "val"),
+            xa_air_ra_mk_vreg(4, "hv_h", "val"),
+            xa_air_ra_mk_vreg(5, "hv_c", "val"),
+            xa_air_ra_mk_vreg(6, "hv_e", "val")
+        ]
+    )
+    hb0_insts = [
+        xa_air_ra_mk_minst("h.arena.enter", None, None, None, 16),
+        xa_air_ra_mk_minst("call", None, [xa_air_ra_mk_def(0, sym("any"))], None, 3),
+        xa_air_ra_mk_minst("h.catch.enter", None, None, None, 64),
+        xa_air_ra_mk_minst("call", None, [xa_air_ra_mk_def(5, sym("any"))], None, 3),
+        xa_air_ra_mk_minst("call", [xa_air_ra_mk_use(0, sym("any")), xa_air_ra_mk_use(5, sym("any"))], [xa_air_ra_mk_def(1, sym("any"))], None, 3),
+        xa_air_ra_mk_minst("br", [xa_air_ra_mk_use(1, sym("any"))], None, None, 0)
+    ]
+    hb1 = xa_air_ra_mk_mblk_h(1, "hblk", None, True, [4], [
+        xa_air_ra_mk_minst("call", None, [xa_air_ra_mk_def(2, sym("any"))], None, 3),
+        xa_air_ra_mk_minst("call", [xa_air_ra_mk_use(4, sym("any"))], [xa_air_ra_mk_def(3, sym("any"))], None, 3),
+        xa_air_ra_mk_minst("call", [xa_air_ra_mk_use(2, sym("any")), xa_air_ra_mk_use(3, sym("any"))], [xa_air_ra_mk_def(1, sym("any"))], None, 3),
+        xa_air_ra_mk_minst("jump", [xa_air_ra_mk_use(1, sym("any"))], None, None, 0)
+    ], [2], None)
+    hb2 = xa_air_ra_mk_mblk(2, "join", None, [1], [
+        xa_air_ra_mk_minst("h.arena.exit", [xa_air_ra_mk_use(1, sym("any"))], [xa_air_ra_mk_def(6, sym("any"))], None, 33),
+        xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(6, sym("any"))], None, None, 0)
+    ], None, None)
+    hmfn_ce = xa_air_ra_mk_mfn("arena_handler_def_ce", hvregs, xa_air_list_to_vec(
+        [
+            xa_air_ra_mk_mblk_hc(0, "entry", None, None, None, hb0_insts, [1, 2], None, [cons(2, 1)]),
+            hb1,
+            hb2
+        ]
+    ), True, True, None)
+    hmfn_no = xa_air_ra_mk_mfn("arena_handler_def_no_ce", hvregs, xa_air_list_to_vec([xa_air_ra_mk_mblk_h(0, "entry", None, None, None, hb0_insts, [1, 2], None), hb1, hb2]), True, True, None)
+    hr_ce = xa_air_ra_allocate(hmfn_ce, tx64)
+    hr_no = xa_air_ra_allocate(hmfn_no, tx64)
+    hae_ce = xa_air_ra_ae_with_rid(xa_air_ra_ivinfo_arena_exits(xa_air_ra_res_ivinfo(hr_ce)), 1)
+    hae_no = xa_air_ra_ae_with_rid(xa_air_ra_ivinfo_arena_exits(xa_air_ra_res_ivinfo(hr_no)), 1)
+    arena_handler_ok = (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                al_bool((nth(2, xa_air_ra_arena_cfg_probe(xa_air_ra_mfn_blks(hmfn_ce))) is None)) and
+                                (
+                                    al_bool((nth(2, xa_air_ra_arena_cfg_probe(xa_air_ra_mfn_blks(hmfn_no))) is None)) and
+                                    al_bool((not (nth(
+                                        2,
+                                        xa_air_ra_arena_cfg_probe(xa_air_list_to_vec(
+                                            [
+                                                xa_air_ra_mk_mblk(0, "entry", None, None, [xa_air_ra_mk_minst("br", None, None, None, 0)], [1, 2], None),
+                                                xa_air_ra_mk_mblk(1, "left", None, None, [
+                                                    xa_air_ra_mk_minst("h.arena.enter", None, None, None, 16),
+                                                    xa_air_ra_mk_minst("jump", None, None, None, 0)
+                                                ], [3], None),
+                                                xa_air_ra_mk_mblk(2, "right", None, None, [
+                                                    xa_air_ra_mk_minst("h.arena.enter", None, None, None, 16),
+                                                    xa_air_ra_mk_minst("jump", None, None, None, 0)
+                                                ], [3], None),
+                                                xa_air_ra_mk_mblk(3, "join", None, [1], [
+                                                    xa_air_ra_mk_minst("h.arena.exit", [xa_air_ra_mk_use(1, sym("any"))], [xa_air_ra_mk_def(6, sym("any"))], None, 33),
+                                                    xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(6, sym("any"))], None, None, 0)
+                                                ], None, None)
+                                            ]
+                                        ))
+                                    ) is None)))
+                                )
+                            )
+                            if al_truthy(xa_air_ra_ae_scrubs_p(hr_no, hae_no, [0, 2]))
+                            else None
+                        )
+                        if al_truthy(xa_air_ra_ae_scrubs_p(hr_ce, hae_ce, [0, 2]))
+                        else None
+                    )
+                    if (not (hae_no is None))
+                    else None
+                )
+                if (not (hae_ce is None))
+                else None
+            )
+            if al_truthy(nth(0, xa_air_ra_check_result(hmfn_no, tx64, hr_no)))
+            else None
+        )
+        if al_truthy(nth(0, xa_air_ra_check_result(hmfn_ce, tx64, hr_ce)))
         else None
     )
     air_catch = "(func catch_test ((x val) (n i64)) -> (val)\n                       (attrs (effects alloc trap) (caps))\n                       (block entry ((x val) (n i64))\n                         (h.catch.enter (blk hblk))\n                         (= (sh i64) (l.shl (i 1) n))\n                         (= y (call.clo x sh))\n                         (h.catch.exit)\n                         (ret y))\n                       (block hblk () (attrs handler)\n                         (= r (h.cons x x))\n                         (ret r)))"
@@ -9990,56 +10220,60 @@ def xa_air_ra_bench_suite():
                                                                                                             (
                                                                                                                 (
                                                                                                                     (
-                                                                                                                        (nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None)
-                                                                                                                        if al_truthy(nth(1, b_stress_x64))
+                                                                                                                        (
+                                                                                                                            (nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None)
+                                                                                                                            if al_truthy(nth(1, b_stress_x64))
+                                                                                                                            else None
+                                                                                                                        )
+                                                                                                                        if al_truthy(nth(0, b_stress_x64))
                                                                                                                         else None
                                                                                                                     )
-                                                                                                                    if al_truthy(nth(0, b_stress_x64))
+                                                                                                                    if (nth(0, neg_chk) is None)
                                                                                                                     else None
                                                                                                                 )
-                                                                                                                if (nth(0, neg_chk) is None)
+                                                                                                                if al_truthy(xa_air_ra_compact_crossing_test(ta64))
                                                                                                                 else None
                                                                                                             )
-                                                                                                            if al_truthy(xa_air_ra_compact_crossing_test(ta64))
+                                                                                                            if al_truthy(xa_air_ra_compact_crossing_test(tx64))
                                                                                                             else None
                                                                                                         )
-                                                                                                        if al_truthy(xa_air_ra_compact_crossing_test(tx64))
+                                                                                                        if al_truthy(xa_air_ra_spill_homes_test())
                                                                                                         else None
                                                                                                     )
-                                                                                                    if al_truthy(xa_air_ra_spill_homes_test())
+                                                                                                    if al_truthy(ce_ar_ok)
                                                                                                     else None
                                                                                                 )
-                                                                                                if al_truthy(ce_ar_ok)
+                                                                                                if al_truthy(fast_ae_ok)
                                                                                                 else None
                                                                                             )
-                                                                                            if al_truthy(fast_ae_ok)
+                                                                                            if al_truthy(cc_chain_ok)
                                                                                             else None
                                                                                         )
-                                                                                        if al_truthy(cc_chain_ok)
+                                                                                        if al_truthy(csp_ok)
                                                                                         else None
                                                                                     )
-                                                                                    if al_truthy(csp_ok)
+                                                                                    if al_truthy(liv_eq_ok)
                                                                                     else None
                                                                                 )
-                                                                                if al_truthy(liv_eq_ok)
+                                                                                if al_truthy(raw_root_ok)
                                                                                 else None
                                                                             )
-                                                                            if al_truthy(raw_root_ok)
+                                                                            if al_truthy(tc_ok)
                                                                             else None
                                                                         )
-                                                                        if al_truthy(tc_ok)
+                                                                        if al_truthy(alloca_ok)
                                                                         else None
                                                                     )
-                                                                    if al_truthy(alloca_ok)
+                                                                    if al_truthy(rpo_ok)
                                                                     else None
                                                                 )
-                                                                if al_truthy(rpo_ok)
+                                                                if al_truthy(raw_sp_ok)
                                                                 else None
                                                             )
-                                                            if al_truthy(raw_sp_ok)
+                                                            if al_truthy(catch_ok)
                                                             else None
                                                         )
-                                                        if al_truthy(catch_ok)
+                                                        if al_truthy(arena_handler_ok)
                                                         else None
                                                     )
                                                     if al_truthy(arena_nested_ok)
@@ -10079,6 +10313,7 @@ def xa_air_ra_bench_suite():
         [sym("air-x64"), nth(0, b_air_x64), nth(1, b_air_x64), nth(4, b_air_x64)],
         [sym("air-a64"), nth(0, b_air_a64), nth(1, b_air_a64), nth(4, b_air_a64)],
         [sym("nested-arena"), arena_nested_ok],
+        [sym("arena-handler"), arena_handler_ok],
         [sym("catch"), catch_ok],
         [sym("raw-sp"), raw_sp_ok],
         [sym("rpo"), rpo_ok],
