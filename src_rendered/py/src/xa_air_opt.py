@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 506 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 509 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7119,10 +7119,12 @@ def xa_air_opt_gvn_in_edge(state, bname):
             if (nkey is None):
                 return av1
             else:
+                ndef = av[0].get(nkey)
+                origin = (def_ if (ndef is None) else ndef)
                 return xa_air_opt_pmap_put(av1, ("?" + nkey), [
-                    head(def_),
-                    nth(1, def_),
-                    nth(2, def_),
+                    head(origin),
+                    nth(1, origin),
+                    nth(2, origin),
                     (sym("false") if al_eq(truth, sym("true")) else sym("true"))
                 ])
 
@@ -9277,22 +9279,15 @@ def xa_air_opt_l_fd_count_want(blocks, b, nb, want, um):
         term = xa_air_blk_term(blk)
         return xa_air_opt_l_fd_count_want(blocks, al_wrap((b + 1)), nb, want, (u1 if (term is None) else xa_air_opt_l_fd_use_ops(xa_air_term_args(term), want, u1)))
 
-# Counts SSA var uses inside a single block (instructions and terminator).
-def xa_air_opt_l_fd_blk_uses(blk):
+# Counts only candidate join definitions used by an arm; unrelated SSA values need no counts.
+def xa_air_opt_l_fd_blk_uses(blk, want):
     insts = xa_air_blk_insts(blk)
-    u1 = xa_air_opt_l_fd_blk_inst_uses(insts, 0, al_len(insts), {})
+    u1 = xa_air_opt_l_fd_count_want_insts(insts, 0, al_len(insts), want, {})
     term = xa_air_blk_term(blk)
     if (term is None):
         return u1
     else:
-        return xa_air_opt_l_fd_use_ops(xa_air_term_args(term), None, u1)
-
-# Helper accumulating SSA var uses across a block's instructions.
-def xa_air_opt_l_fd_blk_inst_uses(insts, i, n, um):
-    if (i >= n):
-        return um
-    else:
-        return xa_air_opt_l_fd_blk_inst_uses(insts, al_wrap((i + 1)), n, xa_air_opt_l_fd_use_ops(xa_air_inst_args(al_vec_ref(insts, i)), None, um))
+        return xa_air_opt_l_fd_use_ops(xa_air_term_args(term), want, u1)
 
 # Partitions `j1`'s instructions into `(h-insts . c-insts)` (dropping the redundant `br` condition `c2`),
 # returning nil if any instruction has effects or escapes beyond a single successor arm (`h2` or `c2b`).
@@ -9519,7 +9514,12 @@ def xa_air_opt_l_fd_fuse_from(p, c1, h1, c1b, blocks, blkidx, ic, um, eq_m, blks
                                 al_truthy(xa_air_opt_l_fd_all_vars_p(tail(j1b)))))))):
                     return [blks_m, dead_m, fused]
                 else:
-                    sp = xa_air_opt_l_fd_split_j1(j1i, 0, al_len(j1i), c2, um, xa_air_opt_l_fd_blk_uses(bh2), xa_air_opt_l_fd_blk_uses(bc2), None, None)
+                    ni = al_len(j1i)
+                    sp = (
+                        cons(None, None)
+                        if al_num_eq(ni, 0)
+                        else xa_air_opt_l_fd_split_j1(j1i, 0, ni, c2, um, xa_air_opt_l_fd_blk_uses(bh2, um), xa_air_opt_l_fd_blk_uses(bc2, um), None, None)
+                    )
                     if (sp is None):
                         return [blks_m, dead_m, fused]
                     else:
@@ -9627,7 +9627,7 @@ def xa_air_opt_l_fuse_diamonds_core(blocks, blkidx, has_hnd, has_hcase):
         if (tail(wr) is None):
             return cons(blocks, None)
         else:
-            um = xa_air_opt_l_fd_count_want(blocks, 0, nb, want, {})
+            um = ({} if al_num_eq(al_len(want), 0) else xa_air_opt_l_fd_count_want(blocks, 0, nb, want, {}))
             lr = xa_air_opt_l_fd_loop(blocks, 0, nb, blkidx, ic, um, eq_m, {}, {}, None)
             if (tail(lr) is None):
                 return cons(blocks, None)
@@ -10021,6 +10021,187 @@ def xa_air_opt_st_dce_vector_p():
         (al_eq(head(kept), insts) and al_bool((nth(2, kept) is None)))
     )
 
+# Check every current shortcut member against the authoritative effects/flags, not the optimized path itself.
+def xa_air_opt_st_shortcuts_p(ops):
+    if (ops is None):
+        return True
+    else:
+        op = head(ops)
+        info = xa_air_op_info(op)
+        pure = xa_air_opt_dce_pure_fast_p(op)
+        return (
+            (
+                (
+                    (
+                        xa_air_opt_st_shortcuts_p(tail(ops))
+                        if ((not al_truthy(pure)) or
+                            (al_num_eq(nth(4, info), 0) and
+                                al_num_eq(nth(5, info), 0) and
+                                (not al_truthy(xa_air_opt_protected_op_p(op)))))
+                        else None
+                    )
+                    if (not al_truthy(xa_air_opt_gvn_barrier_p(op, [sym("test-metadata")])))
+                    else None
+                )
+                if al_truthy(xa_air_opt_gvn_nonbarrier_fast_p(op))
+                else None
+            )
+            if (not (info is None))
+            else None
+        )
+
+# Ensure shortcut opcodes keep their metadata contracts, including purity for the DCE subset.
+def xa_air_opt_st_op_shortcuts_p():
+    return xa_air_opt_st_shortcuts_p([
+        "h.const",
+        "h.car",
+        "h.cdr",
+        "h.eq",
+        "h.fx.add",
+        "h.fx.sub",
+        "h.fx.mul",
+        "h.fx.and",
+        "h.fx.or",
+        "h.fx.xor",
+        "h.fx.shl",
+        "h.fx.shr",
+        "h.fx.eq",
+        "h.fx.lt",
+        "h.fx.gt",
+        "h.fx.le",
+        "h.fx.ge",
+        "h.is",
+        "h.null?",
+        "h.refine",
+        "h.str.len",
+        "h.str.byte",
+        "h.vec.len",
+        "h.vec.ref",
+        "l.add",
+        "l.and",
+        "l.add.ovf",
+        "l.eq",
+        "l.fix.word",
+        "l.fadd",
+        "l.fsub",
+        "l.fmul",
+        "l.fdiv",
+        "l.fsqrt",
+        "l.fma",
+        "l.fcmp",
+        "l.gt",
+        "l.ge",
+        "l.load",
+        "l.loadx",
+        "l.load.imm",
+        "l.lt",
+        "l.le",
+        "l.mul",
+        "l.mul.ovf",
+        "l.ne",
+        "l.neg",
+        "l.not",
+        "l.or",
+        "l.sub",
+        "l.sub.ovf",
+        "l.shl",
+        "l.shr",
+        "l.sar",
+        "l.select",
+        "l.sext",
+        "l.tag",
+        "l.tc.load",
+        "l.ult",
+        "l.ule",
+        "l.ugt",
+        "l.uge",
+        "l.val.bits",
+        "l.xor",
+        "l.zext"
+    ])
+
+# Exercise GVN's own branch fold, not the later jump threader, on both edges and at their merge.
+def xa_air_opt_st_gvn_precomputed_complement_p():
+    lt = "h.fxcmp.lt:vi:x:0"
+    ge = "h.fxcmp.ge:vi:x:0"
+    av = xa_air_opt_pmap_add(xa_air_opt_pmap_add(xa_air_opt_pmap_empty(), lt, ["lt", "b1", None]), ge, ["ge", "b1", None])
+    state = cons(av, [lt, "taken", "untaken"])
+    tests = {"lt": lt, "ge": ge}
+    term = xa_air_mk_term(
+        "br",
+        [
+            [sym("var"), "ge"],
+            [sym("blk-ref"), "yes", [[sym("var"), "x"]]],
+            [sym("blk-ref"), "no", [[sym("var"), "y"]]]
+        ],
+        None,
+        None
+    )
+    yes = xa_air_opt_gvn_in_edge(state, "untaken")
+    no = xa_air_opt_gvn_in_edge(state, "taken")
+    jyes = xa_air_opt_gvn_term(term, yes, tests)
+    jno = xa_air_opt_gvn_term(term, no, tests)
+    return (
+        al_equal(xa_air_term_op(jyes), "jump") and
+        (
+            al_equal(xa_air_term_args(jyes), [[sym("blk-ref"), "yes", [[sym("var"), "x"]]]]) and
+            (
+                al_equal(xa_air_term_op(jno), "jump") and
+                (
+                    al_equal(xa_air_term_args(jno), [[sym("blk-ref"), "no", [[sym("var"), "y"]]]]) and
+                    al_eq(term, xa_air_opt_gvn_term(term, xa_air_opt_pmap_inter(yes, no), tests))
+                )
+            )
+        )
+    )
+
+# Verify that two successive fusions keep all three joins' edge values in SSA order.
+def xa_air_opt_st_fd_chain_p():
+    src = ("(air-module fd_chain\n" + "  (func f ((test b1) (x i64) (y i64)) -> (i64)\n" + "    (block entry ((test b1) (x i64) (y i64)) (br test h1 c1))\n" + "    (block h1 () (jump j1 x))\n" + "    (block c1 () (jump j1 y))\n" + "    (block j1 ((a i64)) (br test h2 c2))\n" + "    (block h2 () (= (xh i64) (l.add a x)) (jump j2 xh))\n" + "    (block c2 () (= (yc i64) (l.sub a x)) (jump j2 yc))\n" + "    (block j2 ((b i64)) (br test h3 c3))\n" + "    (block h3 () (= (rh i64) (l.add a b)) (jump j3 rh))\n" + "    (block c3 () (= (rc i64) (l.sub a b)) (jump j3 rc))\n" + "    (block j3 ((r i64)) (= (s i64) (l.add a b)) (= (v i64) (l.add s r)) (ret v))))")
+    pr = xa_air_parse_str(src)
+    m = (None if al_truthy(xa_air_err_p(pr)) else tail(pr))
+    fn = (None if (m is None) else xa_air_opt_st_find_fn(m, "f"))
+    return (
+        (
+            (
+                lambda idx:
+                    (
+                        lambda fd:
+                            (
+                                lambda p:
+                                    (
+                                        lambda f:
+                                            (
+                                                lambda j:
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    head(xa_air_verify_mod(xa_air_mk_mod("fd_chain", None, [f], None)))
+                                                                    if al_equal(xa_air_blk_params(al_vec_ref(xa_air_fn_blocks(f), j)), [["a", "i64", None], ["b", "i64", None], ["r", "i64", None]])
+                                                                    else None
+                                                                )
+                                                                if (not (j is None))
+                                                                else None
+                                                            )
+                                                            if al_num_eq(al_len(xa_air_fn_blocks(f)), 4)
+                                                            else None
+                                                        )
+                                                        if al_truthy(tail(fd))
+                                                        else None
+                                                    )
+                                            )(xa_air_fn_blkidx(f).get("j3"))
+                                    )(xa_air_opt_rebuild_fn(fn, nth(0, p)))
+                            )(xa_air_opt_prune_unreachable_core(head(fd), idx))
+                    )(xa_air_opt_l_fuse_diamonds_core(xa_air_fn_blocks(fn), idx, None, None))
+            )(xa_air_fn_blkidx(fn))
+            if al_truthy(head(xa_air_verify_mod(m)))
+            else None
+        )
+        if al_truthy(fn)
+        else None
+    )
+
 # End-to-end optimizer self-test suite verifying AIR-H (facts, check elision, catch isolation, subkinds, cfold,
 # inlining/caps), AIR-L (strength reduction, div/rem, tag0, f64 box forwarding, jump threading, coalescing), and H->L.
 def xa_air_opt_selftest():
@@ -10119,6 +10300,9 @@ def xa_air_opt_selftest():
     fn_eff_unpriv = (None if al_truthy(xa_air_err_p(eff_o)) else xa_air_opt_st_find_fn(tail(eff_o), "f"))
     checks = [
         xa_air_opt_st_check(xa_air_opt_st_dce_vector_p(), "dce-vector-reuse"),
+        xa_air_opt_st_check(xa_air_opt_st_op_shortcuts_p(), "op-shortcuts-match-metadata"),
+        xa_air_opt_st_check(xa_air_opt_st_gvn_precomputed_complement_p(), "h-gvn-precomputed-complement"),
+        xa_air_opt_st_check(xa_air_opt_st_fd_chain_p(), "l-fuse-diamond-chain"),
         xa_air_opt_st_check(al_bool((not (head(hver) is None))), "h-verify"),
         xa_air_opt_st_check((
             al_bool((not (fn_hf is None))) and
