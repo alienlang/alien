@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 375 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 446 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -809,7 +809,7 @@ pub fn xa_air_opt_blk_succs_insts(insts: Val, i: Val, n: Val, blkidx: Val, acc: 
 pub fn xa_air_opt_has_handler_p(blocks: Val, b: Val, nb: Val) -> Val {
     if (b >= nb) {
         None
-    } else if al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "handler")) {
+    } else if al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "handler")) {
         true
     } else {
         xa_air_opt_has_handler_p(blocks, al_wrap((b + 1)), nb)
@@ -1744,8 +1744,9 @@ pub fn xa_air_opt_h_add_carcdr_parents(v: Val, carcdr_m: Val, fm: Val, steps: Va
 }
 
 /// Refines a single-predecessor block's entry fact-map along the true edge of an h.is or h.null? branch,
-/// records internal `non-nil` along the false edge of an h.null? branch, and propagates (kind pair)
-/// up any h.car/h.cdr provenance chain when a value is proven non-nil.
+/// records internal `non-nil` along the false edge of an h.null? branch, propagates (kind pair) up any h.car/h.cdr
+/// provenance chain when a value is proven non-nil, and on the true edge of `h.eq a b` shares each operand's type
+/// facts with the other.
 pub fn xa_air_opt_h_branch_edge_fact(pred_blk: Val, cur_bname: Val, cond_m: Val, carcdr_m: Val, fm: Val) -> Val {
     let term = xa_air_blk_term(pred_blk);
     if ((!term.is_none()) && (xa_air_term_op(term).to_string() == "br")) {
@@ -1775,6 +1776,8 @@ pub fn xa_air_opt_h_branch_edge_fact(pred_blk: Val, cur_bname: Val, cond_m: Val,
                     }
                 } else if al_eq(head(ci), sym("null")) {
                     xa_air_opt_fmap_add(fm, nth(1, ci), vec!["tag", 7])
+                } else if al_eq(head(ci), sym("eq")) {
+                    xa_air_opt_h_eq_edge_facts(fm, carcdr_m, nth(1, ci), nth(2, ci))
                 } else {
                     fm
                 }
@@ -1790,6 +1793,57 @@ pub fn xa_air_opt_h_branch_edge_fact(pred_blk: Val, cur_bname: Val, cond_m: Val,
         }
     } else {
         fm
+    }
+}
+
+/// Keeps only representation facts (fix, kind, tag, non-nil) that hold for every word identical to a value.
+pub fn xa_air_opt_h_type_facts(flist: Val, acc: Val) -> Val {
+    if flist.is_none() {
+        acc
+    } else {
+        let f = head(flist);
+        xa_air_opt_h_type_facts(tail(flist), if ((f == "fix") || (f == "non-nil") || (pairp(f) && ((head(f) == "kind") || (head(f) == "tag")))) {
+            cons(f, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// True edge of `h.eq a b`: both operands are the same word, so each var operand inherits the other's representation
+/// facts, and a non-nil operand proves pair sources along both operands' h.car/h.cdr provenance chains.
+pub fn xa_air_opt_h_eq_edge_facts(fm: Val, carcdr_m: Val, a_op: Val, b_op: Val) -> Val {
+    let af = xa_air_opt_h_type_facts(xa_air_opt_h_op_facts(a_op, fm), None);
+    let bf = xa_air_opt_h_type_facts(xa_air_opt_h_op_facts(b_op, fm), None);
+    let an = (if al_eq(xa_air_v_op_tag(a_op), sym("var")) { xa_air_v_op_arg1(a_op) } else { None });
+    let bn = (if al_eq(xa_air_v_op_tag(b_op), sym("var")) { xa_air_v_op_arg1(b_op) } else { None });
+    let fm1 = (if an.is_none() { fm } else { xa_air_opt_fmap_add_list(fm, an, bf) });
+    let fm2 = (if bn.is_none() { fm1 } else { xa_air_opt_fmap_add_list(fm1, bn, af) });
+    if (al_truthy(xa_air_opt_h_facts_non_nil_p(af)) || al_truthy(xa_air_opt_h_facts_non_nil_p(bf))) {
+        let fm3 = (if an.is_none() { fm2 } else { xa_air_opt_h_add_carcdr_parents(an, carcdr_m, fm2, 0) });
+        if bn.is_none() {
+            fm3
+        } else {
+            xa_air_opt_h_add_carcdr_parents(bn, carcdr_m, fm3, 0)
+        }
+    } else {
+        fm2
+    }
+}
+
+/// Records the branch-condition descriptor of an `h.eq` result (keyed by its own SSA name, like the h.is and h.null?
+/// descriptors) so its true edge can share facts between the operands.
+pub fn xa_air_opt_h_note_cond_src(cond_m: Val, opstr: Val, d0: Val, args: Val) -> Val {
+    if (stringp(d0) &&
+        (opstr.len() == 4) &&
+        (opstr == "h.eq") &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        (al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) ||
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")))) {
+        map_put(cond_m, d0, vec![sym("eq"), nth(0, args), nth(1, args)])
+    } else {
+        cond_m
     }
 }
 
@@ -2082,7 +2136,7 @@ pub fn xa_air_opt_h_facts_insts(insts: Val, i: Val, n: Val, fm: Val, chk_m: Val,
             let x_op = nth(1, args);
             let xf = xa_air_opt_h_op_facts(x_op, fm);
             let can_elide = if al_truthy(xa_air_opt_h_facts_satisfy_p(xf, kind)) {
-                (!(al_truthy(xa_air_v_has_fact_p(facts0, "unique"))))
+                (!(al_truthy(xa_air_opt_tags_has_p(facts0, "unique"))))
             } else {
                 None
             };
@@ -2243,7 +2297,7 @@ pub fn xa_air_opt_h_facts_insts(insts: Val, i: Val, n: Val, fm: Val, chk_m: Val,
                 stringp(d0) &&
                 pairp(args) &&
                 al_truthy(xa_air_opt_h_op_shr1_p(head(args), shr1_m))) { xa_air_opt_pmap_put(shr1_m, d0, true) } else { shr1_m }) });
-            xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, nfm, chk_m, cond_m, ncarcdr, ncint, nshr1, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), (if al_truthy(chg) { chg } else { (if al_truthy(sub_chg) { sub_chg } else { fchg }) }))
+            xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, nfm, chk_m, xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args), ncarcdr, ncint, nshr1, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), (if al_truthy(chg) { chg } else { (if al_truthy(sub_chg) { sub_chg } else { fchg }) }))
         }
     }
 }
@@ -2534,7 +2588,7 @@ pub fn xa_air_opt_h_find_lh_bparams(rpo: Val, blocks: Val, preds_m: Val, in_edge
         let blk = al_vec_ref(blocks, b);
         if ((!(b == 0)) &&
             pairp(xa_air_blk_params(blk)) &&
-            (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")))) &&
+            (!(al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")))) &&
             (!al_truthy(xa_air_opt_h_has_handler_in_edge_p(in_edges_m.get(b)))) &&
             al_truthy(xa_air_opt_h_has_backedge_p(preds_m.get(b), rpo_num.get(b), rpo_num))) {
             xa_air_opt_h_find_lh_bparams(tail(rpo), blocks, preds_m, in_edges_m, rpo_num, cons(b, acc))
@@ -2634,7 +2688,7 @@ pub fn xa_air_opt_h_lh_scan_insts(insts: Val, i: Val, n: Val, fm: Val, cond_m: V
                     map_put(carcdr_m, d0, p)
                 }
             } } else { carcdr_m }) });
-            xa_air_opt_h_lh_scan_insts(insts, al_wrap((i + 1)), n, fm3, cond_m, ncarcdr, npre, nce)
+            xa_air_opt_h_lh_scan_insts(insts, al_wrap((i + 1)), n, fm3, xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args), ncarcdr, npre, nce)
         }
     }
 }
@@ -2652,7 +2706,7 @@ pub fn xa_air_opt_h_lh_scan_rpo(rpo: Val, blocks: Val, preds_m: Val, in_edges_m:
         let in_edges = in_edges_m.get(b);
         let is_handler = al_or(
             xa_air_opt_h_has_handler_in_edge_p(in_edges),
-            || xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")
+            || xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")
         );
         let rpreds = if ((b == 0) || al_truthy(is_handler)) {
             None
@@ -2793,7 +2847,7 @@ pub fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Val, preds_m: Val, in_edges
         let in_edges = in_edges_m.get(b);
         let is_handler = al_or(
             xa_air_opt_h_has_handler_in_edge_p(in_edges),
-            || xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")
+            || xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")
         );
         let rpreds = if ((b == 0) || al_truthy(is_handler)) {
             None
@@ -4606,7 +4660,8 @@ pub fn xa_air_opt_h_fn(fn_: Val) -> Val {
     let blkidx0 = xa_air_fn_blkidx(fn_);
     let fr = xa_air_opt_h_facts_with_rpo(blocks0, blkidx0);
     let rr0 = nth(2, fr);
-    let gv = xa_air_opt_gvn(nth(0, fr), blkidx0, rr0, true, xa_air_fn_valtbl(fn_));
+    let nbh = (nth(0, fr)).len();
+    let gv = xa_air_opt_gvn_jt(nth(0, fr), blkidx0, rr0, true, xa_air_fn_valtbl(fn_), (if (nbh <= 1) { None } else { xa_air_opt_has_handler_p(nth(0, fr), 0, nbh) }), true);
     let cr = xa_air_opt_h_cfold_with_rpo(nth(0, gv), blkidx0, {
         let gv_rr = nth(3, gv);
         if gv_rr.is_none() {
@@ -5791,7 +5846,7 @@ pub fn xa_air_opt_l_sr_insts(insts: Val, i: Val, n: Val, valtbl: Val, blocks: Va
                     let cr = xa_air_opt_l_copy_to_op(d0, x_op, "val", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst);
                     xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), ext1, tmp_id, cons(ins_2, acc), true)
                 } else if al_truthy(xa_air_opt_l_op_tag0_p(a0, tag0_m)) {
-                    let has_t0 = xa_air_v_has_attr_p(attrs, "tag0");
+                    let has_t0 = xa_air_opt_tags_has_p(attrs, "tag0");
                     let nattrs = (if al_truthy(has_t0) { attrs } else { xa_air_opt_attrs_set(attrs, "tag0", true) });
                     let nins = (if al_truthy(has_t0) { ins_2 } else { xa_air_mk_inst(dsts, op, args, facts, src, nattrs) });
                     let ndef = map_put(def_m, d0, vec![sym("fix-word"), a0]);
@@ -6664,8 +6719,8 @@ pub fn xa_air_opt_l_passthru_target(blk: Val) -> Val {
     if ((!(bid == 0)) &&
         xa_air_blk_params(blk).is_none() &&
         (xa_air_blk_insts(blk).len() == 0) &&
-        (!(al_truthy(xa_air_v_has_attr_p(battrs, "handler")))) &&
-        (!(al_truthy(xa_air_v_has_attr_p(battrs, "loop-header")))) &&
+        (!(al_truthy(xa_air_opt_tags_has_p(battrs, "handler")))) &&
+        (!(al_truthy(xa_air_opt_tags_has_p(battrs, "loop-header")))) &&
         (!term.is_none()) &&
         (xa_air_term_op(term).to_string() == "jump") &&
         pairp(xa_air_term_args(term))) {
@@ -6692,8 +6747,8 @@ pub fn xa_air_opt_l_cbr_candidate(blk: Val) -> Val {
     if ((!(bid == 0)) &&
         pairp(bparams) &&
         tail(bparams).is_none() &&
-        (!(al_truthy(xa_air_v_has_attr_p(battrs, "handler")))) &&
-        (!(al_truthy(xa_air_v_has_attr_p(battrs, "loop-header")))) &&
+        (!(al_truthy(xa_air_opt_tags_has_p(battrs, "handler")))) &&
+        (!(al_truthy(xa_air_opt_tags_has_p(battrs, "loop-header")))) &&
         (!term.is_none()) &&
         (xa_air_term_op(term).to_string() == "br") &&
         pairp(xa_air_term_args(term)) &&
@@ -7232,16 +7287,30 @@ pub fn xa_air_opt_gvn_barrier_p(op: Val, attrs: Val) -> Val {
 
 /// Explicit effects, reuse, or safepoints must not be discarded or crossed by GVN.
 pub fn xa_air_opt_gvn_special_attrs_p(attrs: Val) -> Val {
-    if pairp(attrs) {
-        al_or(
-            xa_air_v_has_attr_p(attrs, "eff"),
-            || al_or(
-                xa_air_v_has_attr_p(attrs, "effects"),
-                || al_or(xa_air_v_has_attr_p(attrs, "safepoint"), || xa_air_v_has_attr_p(attrs, "reuse"))
-            )
-        )
-    } else {
+    if (!pairp(attrs)) {
         None
+    } else if al_truthy(xa_air_opt_gvn_special_key_p(head(attrs))) {
+        true
+    } else {
+        xa_air_opt_gvn_special_attrs_p(tail(attrs))
+    }
+}
+
+/// Tests one attribute entry (an atom, or a list headed by its key) against eff/effects/safepoint/reuse.
+pub fn xa_air_opt_gvn_special_key_p(it: Val) -> Val {
+    let k = (if pairp(it) { head(it) } else { it }).to_string();
+    ((k == "eff") || ((k == "effects") || ((k == "safepoint") || (k == "reuse"))))
+}
+
+/// Tests whether an attribute or fact list has an entry keyed `key` (an atom, or a list headed by it), matching
+/// xa-air-v-has-tag-p without printing list entries.
+pub fn xa_air_opt_tags_has_p(items: Val, key: Val) -> Val {
+    if (!pairp(items)) {
+        None
+    } else if ((if pairp(head(items)) { head(head(items)) } else { head(items) }).to_string() == key) {
+        true
+    } else {
+        xa_air_opt_tags_has_p(tail(items), key)
     }
 }
 
@@ -7313,6 +7382,7 @@ pub fn xa_air_opt_gvn_key(op: Val, args: Val, hi: Val, valtbl: Val) -> Val {
         al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) &&
         ((op == "l.load.imm") ||
             al_eq(btag, sym("imm-data")) ||
+            al_truthy(xa_air_v_type_is_p(xa_air_v_val_type(xa_air_v_op_arg1(b), valtbl), "val")) ||
             al_truthy(xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(b), valtbl), "immutable")))) {
         let ty = xa_air_v_op_arg1(a);
         concat(op, (if al_eq(btag, sym("var")) { ":var:" } else { ":data:" }), (xa_air_v_op_arg1(nth(2, args))).to_string(), ":", (if stringp(ty) { ty } else { format_sexp(ty) }), ":", xa_air_v_op_arg1(b))
@@ -7454,8 +7524,8 @@ pub fn xa_air_opt_gvn_insts(insts: Val, i: Val, n: Val, av: Val, subst: Val, tes
                 tail(dsts).is_none() &&
                 al_truthy(xa_air_opt_gvn_op_p(op, hi)) &&
                 (facts.is_none() ||
-                    (!(al_truthy(xa_air_v_has_fact_p(facts, "unique")) ||
-                        al_truthy(xa_air_v_has_fact_p(facts, "young"))))) &&
+                    (!(al_truthy(xa_air_opt_tags_has_p(facts, "unique")) ||
+                        al_truthy(xa_air_opt_tags_has_p(facts, "young"))))) &&
                 (!al_truthy(xa_air_opt_gvn_special_attrs_p(attrs)))) {
             xa_air_opt_gvn_key(op, xa_air_inst_args(ins), hi, valtbl)
         } else {
@@ -7609,13 +7679,13 @@ pub fn xa_air_opt_gvn_term(term: Val, av: Val, tests: Val) -> Val {
 /// Visits reachable blocks in RPO, keeping separate availability, copy, and predicate tables.
 pub fn xa_air_opt_gvn_rpo_opt(rpo: Val, blocks: Val, pred_m: Val, exit_m: Val, subst: Val, tests: Val, edits: Val, cfg_chg: Val, hi: Val, valtbl: Val, has_hnd: Val) -> Val {
     if rpo.is_none() {
-        vec![subst, edits, cfg_chg]
+        vec![subst, edits, cfg_chg, exit_m, tests]
     } else {
         let b = head(rpo);
         let blk = al_vec_ref(blocks, b);
         let bname = xa_air_blk_name(blk);
         let preds = if ((b == 0) ||
-                (al_truthy(has_hnd) && al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")))) {
+                (al_truthy(has_hnd) && al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")))) {
             None
         } else {
             pred_m.get(b)
@@ -7669,24 +7739,26 @@ pub fn xa_air_opt_gvn_preds_opt(rpo: Val, blocks: Val, blkidx: Val, preds: Val, 
     }
 }
 
-/// Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p;
-/// returns (blocks changed cfg-changed rpo-pair) preserving any RPO rebuilt here when edges did not change.
-pub fn xa_air_opt_gvn_opt(blocks: Val, blkidx: Val, rr_opt: Val, hi: Val, valtbl: Val, has_hnd: Val, scan_body_p: Val) -> Val {
+/// Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p; returns (blocks changed
+/// cfg-changed rpo-pair aux), preserving any RPO rebuilt here when edges did not change. aux is the
+/// (exit-m tests pred-m rpo-pair cfg-changed) dataflow state for the jump threader whenever the RPO walk ran, else nil.
+pub fn xa_air_opt_gvn_opt_aux(blocks: Val, blkidx: Val, rr_opt: Val, hi: Val, valtbl: Val, has_hnd: Val, scan_body_p: Val) -> Val {
     let nb = blocks.len();
     if (!(al_truthy(xa_air_opt_gvn_cands_blks_p(blocks, 0, nb, 0, hi)))) {
-        vec![blocks, None, None, rr_opt]
+        vec![blocks, None, None, rr_opt, None]
     } else {
         let rr_in = (if rr_opt.is_none() { xa_air_opt_blks_rpo_opt(blocks, blkidx, has_hnd) } else { rr_opt });
         let rpo = head(rr_in);
         let pred_m = xa_air_opt_gvn_preds_opt(rpo, blocks, blkidx, HashMap::new(), (if al_truthy(hi) { hi } else { (if al_truthy(has_hnd) { has_hnd } else { scan_body_p }) }));
         if pred_m.is_none() {
-            vec![blocks, None, None, rr_in]
+            vec![blocks, None, None, rr_in, None]
         } else {
             let rr = xa_air_opt_gvn_rpo_opt(rpo, blocks, pred_m, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None, hi, valtbl, has_hnd);
             let subst = nth(0, rr);
             let edits = nth(1, rr);
+            let aux = vec![nth(3, rr), nth(4, rr), pred_m, rr_in, nth(2, rr)];
             if (edits.len() == 0) {
-                vec![blocks, None, None, rr_in]
+                vec![blocks, None, None, rr_in, aux]
             } else {
                 let merged = xa_air_opt_h_merge_blks(blocks, 0, nb, edits, None);
                 let all_vis = (xa_list_len(rpo) == nb);
@@ -7699,10 +7771,1075 @@ pub fn xa_air_opt_gvn_opt(blocks: Val, blkidx: Val, rr_opt: Val, hi: Val, valtbl
                     },
                     true,
                     cfg_chg,
-                    (if al_truthy(cfg_chg) { None } else { rr_in })
+                    (if al_truthy(cfg_chg) { None } else { rr_in }),
+                    aux
                 ]
             }
         }
+    }
+}
+
+/// Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p;
+/// returns (blocks changed cfg-changed rpo-pair) preserving any RPO rebuilt here when edges did not change.
+pub fn xa_air_opt_gvn_opt(blocks: Val, blkidx: Val, rr_opt: Val, hi: Val, valtbl: Val, has_hnd: Val, scan_body_p: Val) -> Val {
+    let r = xa_air_opt_gvn_opt_aux(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p);
+    vec![nth(0, r), nth(1, r), nth(2, r), nth(3, r)]
+}
+
+/// Jump threading over GVN facts (AIR-H and AIR-L)
+/// A join instruction can be bypassed only when it is pure: no effects, no op flags, not protected, no explicit effects.
+pub fn xa_air_opt_jt_pure_insts_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op0 = xa_air_inst_op(ins);
+        let op = (if stringp(op0) { op0 } else { op0.to_string() });
+        let info = xa_air_op_info(op);
+        if ((!info.is_none()) &&
+            (nth(4, info) == 0) &&
+            (nth(5, info) == 0) &&
+            (!al_truthy(xa_air_opt_protected_op_p(op))) &&
+            (!al_truthy(xa_air_opt_gvn_special_attrs_p(xa_air_inst_attrs(ins))))) {
+            xa_air_opt_jt_pure_insts_p(insts, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns (cond-name t-ref f-ref) when a block is a bypassable two-way join: not a handler or a loop header, at most
+/// `lim` pure instructions, and a `br` on a var between two distinct blk-refs that are not the block itself.
+pub fn xa_air_opt_jt_cand(blk: Val, lim: i64) -> Val {
+    let term = xa_air_blk_term(blk);
+    let insts = xa_air_blk_insts(blk);
+    let battrs = xa_air_blk_attrs(blk);
+    let bname = xa_air_blk_name(blk);
+    if ((!term.is_none()) &&
+        (xa_air_term_op(term).to_string() == "br") &&
+        (insts.len() <= lim) &&
+        (!(al_truthy(xa_air_opt_tags_has_p(battrs, "handler")))) &&
+        (!(al_truthy(xa_air_opt_tags_has_p(battrs, "loop-header"))))) {
+        let targs = xa_air_term_args(term);
+        let c = nth(0, targs);
+        let tr = nth(1, targs);
+        let fr = nth(2, targs);
+        if (al_eq(xa_air_v_op_tag(c), sym("var")) &&
+            al_eq(xa_air_v_op_tag(tr), sym("blk-ref")) &&
+            al_eq(xa_air_v_op_tag(fr), sym("blk-ref")) &&
+            (!(xa_air_v_op_arg1(tr) == xa_air_v_op_arg1(fr))) &&
+            (!(xa_air_v_op_arg1(tr) == bname)) &&
+            (!(xa_air_v_op_arg1(fr) == bname)) &&
+            al_truthy(xa_air_opt_jt_pure_insts_p(insts, 0, insts.len()))) {
+            vec![xa_air_v_op_arg1(c), tr, fr]
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Lists (b cond-name t-ref f-ref) for every non-entry candidate join with at least two normal predecessors: up to 8
+/// instructions at AIR-H, and at AIR-L only parameter-less joins with no instructions, so they define no names.
+pub fn xa_air_opt_jt_find_cands(blocks: Val, b: Val, nb: Val, pred_m: Val, hi: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        acc
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let lim = (if al_truthy(hi) { 8 } else { 0 });
+        let ps = if ((b > 0) &&
+                (xa_air_blk_insts(blk).len() <= lim) &&
+                (al_truthy(hi) || xa_air_blk_params(blk).is_none())) {
+            pred_m.get(b)
+        } else {
+            None
+        };
+        let cand = (if (pairp(ps) && pairp(tail(ps))) { xa_air_opt_jt_cand(blk, lim) } else { None });
+        xa_air_opt_jt_find_cands(blocks, al_wrap((b + 1)), nb, pred_m, hi, (if cand.is_none() { acc } else { cons(cons(b, cand), acc) }))
+    }
+}
+
+/// Low three bits (the tag) of an integer word, BigInt-safe so an out-of-range constant can never reach `fxand`.
+pub fn xa_air_opt_jt_low3(n: Val) -> Val {
+    if al_truthy(xa_air_l_fixnum_fits(n)) {
+        (n & 7)
+    } else {
+        let r = al_mod(n, 8);
+        if (r < 0) {
+            (r + 8)
+        } else {
+            r
+        }
+    }
+}
+
+/// Value info used by threading evaluation: ('b . n) exact word bits (always fixnum-sized), ('t . k) known low-3-bit
+/// tag, or nil. Reads an immediate as a raw i64 (`raw`, AIR-L ops) or as a tagged fixnum (AIR-H ops and h.const);
+/// a fixnum outside +-2^57 has a tagged word beyond the fixnum range, so it yields only its tag 0.
+pub fn xa_air_opt_jt_imm_info(o: Val, raw: Val) -> Val {
+    let tg = xa_air_v_op_tag(o);
+    if al_eq(tg, sym("imm-i")) {
+        let n = xa_air_v_op_arg1(o);
+        if (!(numberp(n) && (!f64p(n)) && al_truthy(xa_air_l_fixnum_fits(n)))) {
+            None
+        } else if al_truthy(raw) {
+            cons(sym("b"), n)
+        } else if ((n >= -144115188075855872) && (n <= 144115188075855871)) {
+            cons(sym("b"), (n * 8))
+        } else {
+            cons(true, 0)
+        }
+    } else if al_eq(tg, sym("imm-nil")) {
+        cons(sym("b"), 7)
+    } else if (al_eq(tg, sym("imm-t")) || al_eq(tg, sym("imm-sym"))) {
+        xa_air_opt_jt_facts_info(vec![vec!["kind", "symbol"]])
+    } else {
+        None
+    }
+}
+
+/// Derives value info from a fact list (fix, tag or kind facts); a tag-7 value is exactly nil.
+pub fn xa_air_opt_jt_facts_info(flist: Val) -> Val {
+    let tg = xa_air_opt_h_facts_known_tag(flist);
+    if (tg == 7) {
+        cons(sym("b"), 7)
+    } else if (tg >= 0) {
+        cons(true, tg)
+    } else {
+        None
+    }
+}
+
+/// Value info proven by a val-producing definition: constants, pointer tagging, fixnum words, or its facts.
+pub fn xa_air_opt_jt_def_info(ins: Val) -> Val {
+    let op0 = xa_air_inst_op(ins);
+    let op = (if stringp(op0) { op0 } else { op0.to_string() });
+    let args = xa_air_inst_args(ins);
+    if ((op == "h.const") && pairp(args)) {
+        let ci = xa_air_opt_jt_imm_info(head(args), None);
+        if ci.is_none() {
+            xa_air_opt_jt_facts_info(xa_air_inst_facts(ins))
+        } else {
+            ci
+        }
+    } else if ((op == "l.tag") &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i"))) {
+        let tg = xa_air_v_op_arg1(nth(1, args));
+        if (!(numberp(tg) && (tg >= 0) && (tg <= 6))) {
+            None
+        } else {
+            cons(true, tg)
+        }
+    } else if (op == "l.fix.word") {
+        cons(true, 0)
+    } else {
+        xa_air_opt_jt_facts_info(xa_air_inst_facts(ins))
+    }
+}
+
+/// Records value info for val block parameters carrying fix/tag/kind facts.
+pub fn xa_air_opt_jt_param_info(params: Val, cst: Val) -> Val {
+    if params.is_none() {
+        cst
+    } else {
+        let p = head(params);
+        let inf = if (xa_air_v_param_type(p).to_string() == "val") {
+            xa_air_opt_jt_facts_info(xa_air_v_param_facts(p))
+        } else {
+            None
+        };
+        xa_air_opt_jt_param_info(tail(params), (if inf.is_none() { cst } else { map_put(cst, xa_air_v_param_name(p), inf) }))
+    }
+}
+
+/// Records value info for every single-destination val definition in a block's instructions.
+pub fn xa_air_opt_jt_inst_info(insts: Val, i: Val, n: Val, cst: Val) -> Val {
+    if (i >= n) {
+        cst
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let dsts = xa_air_inst_dsts(ins);
+        let inf = if (pairp(dsts) && tail(dsts).is_none() && (xa_air_v_dst_type(head(dsts)).to_string() == "val")) {
+            xa_air_opt_jt_def_info(ins)
+        } else {
+            None
+        };
+        xa_air_opt_jt_inst_info(insts, al_wrap((i + 1)), n, (if inf.is_none() { cst } else { map_put(cst, xa_air_v_dst_name(head(dsts)), inf) }))
+    }
+}
+
+/// Records value info for one block's parameters and instructions unless the block was already scanned.
+pub fn xa_air_opt_jt_scan_blk(blocks: Val, b: Val, cst: Val) -> Val {
+    if (!cst.get(b).is_none()) {
+        cst
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let c1 = xa_air_opt_jt_param_info(xa_air_blk_params(blk), map_put(cst, b, true));
+        let insts = xa_air_blk_insts(blk);
+        xa_air_opt_jt_inst_info(insts, 0, insts.len(), c1)
+    }
+}
+
+/// Records value info for a list of block ids.
+pub fn xa_air_opt_jt_scan_blks(blocks: Val, bs: Val, cst: Val) -> Val {
+    if (!pairp(bs)) {
+        cst
+    } else {
+        xa_air_opt_jt_scan_blks(blocks, tail(bs), xa_air_opt_jt_scan_blk(blocks, head(bs), cst))
+    }
+}
+
+/// Builds the name -> value-info map from candidate joins and their predecessors only (where edge constants are
+/// defined), keeping the threader linear in the size of the candidate neighbourhoods. AIR-H only: AIR-L joins have no
+/// parameters, so constant operands could not differ between incoming edges.
+pub fn xa_air_opt_jt_const_scan(cands: Val, blocks: Val, pred_m: Val, cst: Val) -> Val {
+    if cands.is_none() {
+        cst
+    } else {
+        let b = head(head(cands));
+        xa_air_opt_jt_const_scan(tail(cands), blocks, pred_m, xa_air_opt_jt_scan_blks(blocks, pred_m.get(b), xa_air_opt_jt_scan_blk(blocks, b, cst)))
+    }
+}
+
+/// Resolves an operand to value info: evaluated join results first, then scanned definitions, declared facts, and
+/// immediates. `cst` is (info-map . valtbl).
+pub fn xa_air_opt_jt_info(o: Val, raw: Val, kap: Val, cst: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(o), sym("var")) {
+        let nm = xa_air_v_op_arg1(o);
+        let k = xa_air_opt_jt_aget(kap, nm);
+        if (!k.is_none()) {
+            k
+        } else {
+            let c = head(cst).get(nm);
+            if c.is_none() {
+                xa_air_opt_jt_val_facts_info(nm, tail(cst))
+            } else {
+                c
+            }
+        }
+    } else {
+        xa_air_opt_jt_imm_info(o, raw)
+    }
+}
+
+/// Value info from the declared facts of a val-typed SSA name, or nil for any other type.
+pub fn xa_air_opt_jt_val_facts_info(nm: Val, valtbl: Val) -> Val {
+    let e = xa_air_v_val_entry(nm, valtbl);
+    if (pairp(e) && al_truthy(xa_air_v_type_is_p(nth(1, e), "val"))) {
+        xa_air_opt_jt_facts_info(nth(2, e))
+    } else {
+        None
+    }
+}
+
+/// Wraps a boolean as exact b1 value info.
+pub fn xa_air_opt_jt_b1(v: Val) -> Val {
+    cons(sym("b"), (if al_truthy(v) { 1 } else { 0 }))
+}
+
+/// Equality (`eqp`) or inequality of two operands: same var, two exact words, or a word whose tag rules out the other.
+pub fn xa_air_opt_jt_eq_info(eqp: Val, a0: Val, a1: Val, a: Val, b: Val) -> Val {
+    let same = (if (al_eq(xa_air_v_op_tag(a0), sym("var")) &&
+        al_eq(xa_air_v_op_tag(a1), sym("var")) &&
+        (xa_air_v_op_arg1(a0) == xa_air_v_op_arg1(a1))) { sym("yes") } else { (if (a.is_none() || b.is_none()) { None } else { (if (al_eq(head(a), sym("b")) && al_eq(head(b), sym("b"))) { (if (tail(a) == tail(b)) { sym("yes") } else { sym("no") }) } else { (if (al_eq(head(a), sym("b")) && al_eq(head(b), true)) { (if (xa_air_opt_jt_low3(tail(a)) == tail(b)) { None } else { sym("no") }) } else { (if (al_eq(head(a), true) && al_eq(head(b), sym("b"))) { (if (xa_air_opt_jt_low3(tail(b)) == tail(a)) { None } else { sym("no") }) } else { (if (!(tail(a) == tail(b))) { sym("no") } else { None }) }) }) }) }) });
+    if same.is_none() {
+        None
+    } else {
+        xa_air_opt_jt_b1((if al_truthy(eqp) { al_eq(same, sym("yes")) } else { al_eq(same, sym("no")) }))
+    }
+}
+
+/// Bitwise and of two infos: fixnum-sized exact words fold, and masking a word with 7 yields its tag.
+pub fn xa_air_opt_jt_and_info(a: Val, b: Val) -> Val {
+    if (al_eq(head(a), sym("b")) && al_eq(head(b), sym("b"))) {
+        if (al_truthy(xa_air_l_fixnum_fits(tail(a))) && al_truthy(xa_air_l_fixnum_fits(tail(b)))) {
+            cons(sym("b"), (tail(a) & tail(b)))
+        } else if (tail(b) == 7) {
+            cons(sym("b"), xa_air_opt_jt_low3(tail(a)))
+        } else if (tail(a) == 7) {
+            cons(sym("b"), xa_air_opt_jt_low3(tail(b)))
+        } else {
+            None
+        }
+    } else if (al_eq(head(a), true) && al_eq(head(b), sym("b")) && (tail(b) == 7)) {
+        cons(sym("b"), tail(a))
+    } else if (al_eq(head(a), sym("b")) && al_eq(head(b), true) && (tail(a) == 7)) {
+        cons(sym("b"), tail(b))
+    } else {
+        None
+    }
+}
+
+/// Folds `h.is kind x` from x's value info through the AIR-H fact satisfaction and disjointness rules.
+pub fn xa_air_opt_jt_is_info(kind: Val, x: Val) -> Val {
+    if x.is_none() {
+        None
+    } else {
+        let tg = (if al_eq(head(x), sym("b")) { xa_air_opt_jt_low3(tail(x)) } else { tail(x) });
+        let f = (if (tg == 0) { "fix" } else { vec!["tag", tg] });
+        if al_truthy(xa_air_opt_h_fact_satisfy_p(f, kind)) {
+            xa_air_opt_jt_b1(true)
+        } else if al_truthy(xa_air_opt_h_fact_disjoint_p(f, kind)) {
+            xa_air_opt_jt_b1(None)
+        } else {
+            None
+        }
+    }
+}
+
+/// Evaluates one pure join instruction (operands already parameter-substituted) to value info, or nil when unknown.
+/// `dty` is the result type and `oty` the operand type of a raw AIR-L op: arithmetic, masking and ordered comparisons
+/// are evaluated only at i64, since narrower integer types wrap, and exact-word equality only on i64, val or ptr words.
+/// `l.fix.word` clears the low three bits (as both backends do).
+pub fn xa_air_opt_jt_eval_op(op: Val, args: Val, kap: Val, cst: Val, dty: Val, oty: Val) -> Val {
+    let raw = ((op.len() > 1) && (al_at(op, 0) == 108));
+    let a0 = (if pairp(args) { head(args) } else { None });
+    let a1 = (if (pairp(args) && pairp(tail(args))) { nth(1, args) } else { None });
+    let a = (if a0.is_none() { None } else { xa_air_opt_jt_info(a0, raw, kap, cst) });
+    let b = (if a1.is_none() { None } else { xa_air_opt_jt_info(a1, raw, kap, cst) });
+    if (op == "h.const") {
+        a
+    } else if (op == "l.val.bits") {
+        if al_eq(xa_air_v_op_tag(a0), sym("var")) {
+            a
+        } else {
+            None
+        }
+    } else if (op == "l.fix.word") {
+        if (pairp(a) && al_eq(head(a), sym("b"))) {
+            cons(sym("b"), (tail(a) - xa_air_opt_jt_low3(tail(a))))
+        } else {
+            cons(true, 0)
+        }
+    } else if (op == "h.null?") {
+        if a.is_none() {
+            None
+        } else if al_eq(head(a), sym("b")) {
+            xa_air_opt_jt_b1((tail(a) == 7))
+        } else {
+            xa_air_opt_jt_b1((tail(a) == 7))
+        }
+    } else if (op == "h.is") {
+        if al_eq(xa_air_v_op_tag(a0), sym("imm-kind")) {
+            xa_air_opt_jt_is_info(xa_air_v_op_arg1(a0), b)
+        } else {
+            None
+        }
+    } else if ((op == "h.eq") || (op == "h.ne")) {
+        xa_air_opt_jt_eq_info((op == "h.eq"), a0, a1, a, b)
+    } else if ((op == "l.eq") || (op == "l.ne")) {
+        let ok = al_or(
+            xa_air_v_type_is_p(oty, "i64"),
+            || al_or(xa_air_v_type_is_p(oty, "val"), || xa_air_v_type_is_p(oty, "ptr"))
+        );
+        xa_air_opt_jt_eq_info((op == "l.eq"), a0, a1, (if al_truthy(ok) { a } else { None }), (if al_truthy(ok) { b } else { None }))
+    } else if (a.is_none() || b.is_none()) {
+        None
+    } else if (op == "l.and") {
+        if al_truthy(xa_air_v_type_is_p(dty, "i64")) {
+            xa_air_opt_jt_and_info(a, b)
+        } else {
+            None
+        }
+    } else if (!(al_eq(head(a), sym("b")) && al_eq(head(b), sym("b")))) {
+        None
+    } else if al_truthy(xa_air_opt_l_cmp_op_p(op)) {
+        if al_truthy(xa_air_v_type_is_p(oty, "i64")) {
+            xa_air_opt_jt_b1(tail(xa_air_opt_l_eval_cmp(op, tail(a), tail(b))))
+        } else {
+            None
+        }
+    } else if al_truthy(xa_air_opt_l_bin_op_p(op)) {
+        if al_truthy(xa_air_v_type_is_p(dty, "i64")) {
+            let r = xa_air_opt_l_eval_bin(op, tail(a), tail(b));
+            if r.is_none() {
+                None
+            } else {
+                cons(sym("b"), tail(r))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Type of the first SSA var among an instruction's operands, or nil when it has none.
+pub fn xa_air_opt_jt_opnd_ty(args: Val, valtbl: Val) -> Val {
+    if args.is_none() {
+        None
+    } else if al_eq(xa_air_v_op_tag(head(args)), sym("var")) {
+        xa_air_v_val_type(xa_air_v_op_arg1(head(args)), valtbl)
+    } else {
+        xa_air_opt_jt_opnd_ty(tail(args), valtbl)
+    }
+}
+
+/// Looks up a name in a small association list of (name . value) bindings, or nil.
+pub fn xa_air_opt_jt_aget(al: Val, nm: Val) -> Val {
+    if al.is_none() {
+        None
+    } else if (head(head(al)) == nm) {
+        tail(head(al))
+    } else {
+        xa_air_opt_jt_aget(tail(al), nm)
+    }
+}
+
+/// Tests whether an operand list mentions a var bound in `sig`.
+pub fn xa_air_opt_jt_args_bound_p(args: Val, sig: Val) -> Val {
+    if args.is_none() {
+        None
+    } else if (al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
+        (!(xa_air_opt_jt_aget(sig, xa_air_v_op_arg1(head(args)))).is_none())) {
+        true
+    } else {
+        xa_air_opt_jt_args_bound_p(tail(args), sig)
+    }
+}
+
+/// Substitutes join parameters (and earlier reused join results) in an operand list, keeping it when none applies.
+pub fn xa_air_opt_jt_subst_args(args: Val, sig: Val) -> Val {
+    if (sig.is_none() || (!(al_truthy(xa_air_opt_jt_args_bound_p(args, sig))))) {
+        args
+    } else {
+        xa_air_opt_jt_subst_args_loop(args, sig, None)
+    }
+}
+
+/// Rebuilds an operand list with `sig` bindings applied.
+pub fn xa_air_opt_jt_subst_args_loop(args: Val, sig: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else {
+        let a = head(args);
+        let r = if al_eq(xa_air_v_op_tag(a), sym("var")) {
+            xa_air_opt_jt_aget(sig, xa_air_v_op_arg1(a))
+        } else {
+            None
+        };
+        xa_air_opt_jt_subst_args_loop(tail(args), sig, cons((if r.is_none() { a } else { r }), acc))
+    }
+}
+
+/// Truth of GVN predicate `key` on the edge from a predecessor with exit state `st` (av . branch) into block `bname`:
+/// a truth already recorded in av, else the predecessor's own branch outcome on that edge (as xa-air-opt-gvn-in-edge
+/// would record it), without building the edge state.
+pub fn xa_air_opt_jt_key_truth(st: Val, bname: Val, key: Val) -> Val {
+    let e = head(st)[0].get(concat("?", key));
+    let tr = (if pairp(e) { nth(3, e) } else { None });
+    let br = tail(st);
+    if (!tr.is_none()) {
+        tr
+    } else if (br.is_none() || (!(nth(0, br) == key)) || (nth(1, br) == nth(2, br))) {
+        None
+    } else if (bname == nth(1, br)) {
+        sym("true")
+    } else if (bname == nth(2, br)) {
+        sym("false")
+    } else {
+        None
+    }
+}
+
+/// Evaluates a join block's instructions along one edge: exact infos where computable, else GVN predicate truths and
+/// available equivalent values from the predecessor's exit state `st`. `sig` and `kap` are association lists.
+/// Returns (sig . kap).
+pub fn xa_air_opt_jt_eval_insts(insts: Val, i: Val, n: Val, sig: Val, kap: Val, st: Val, bname: Val, hi: Val, valtbl: Val, cst: Val) -> Val {
+    if (i >= n) {
+        cons(sig, kap)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op0 = xa_air_inst_op(ins);
+        let op = (if stringp(op0) { op0 } else { op0.to_string() });
+        let dsts = xa_air_inst_dsts(ins);
+        let d0 = (if (pairp(dsts) && tail(dsts).is_none()) { xa_air_v_dst_name(head(dsts)) } else { None });
+        let args0 = xa_air_inst_args(ins);
+        let args = xa_air_opt_jt_subst_args(args0, sig);
+        let raw_p = ((op.len() > 1) && (al_at(op, 0) == 108));
+        let info = if d0.is_none() {
+            None
+        } else {
+            xa_air_opt_jt_eval_op(op, args, kap, cst, (if al_truthy(raw_p) { xa_air_v_dst_type(head(dsts)) } else { None }), (if al_truthy(raw_p) { xa_air_opt_jt_opnd_ty(args0, valtbl) } else { None }))
+        };
+        let key = if (stringp(d0) && al_truthy(xa_air_opt_gvn_op_p(op, hi))) {
+            xa_air_opt_gvn_key(op, args, hi, valtbl)
+        } else {
+            None
+        };
+        let tr = (if key.is_none() { None } else { xa_air_opt_jt_key_truth(st, bname, key) });
+        let hit = (if key.is_none() { None } else { head(st)[0].get(key) });
+        xa_air_opt_jt_eval_insts(insts, al_wrap((i + 1)), n, (if pairp(hit) { cons(cons(d0, vec![sym("var"), head(hit)]), sig) } else { sig }), (if ((!info.is_none()) && pairp(hit)) { cons(cons(d0, info), cons(cons(head(hit), info), kap)) } else { (if (!info.is_none()) { cons(cons(d0, info), kap) } else { (if al_eq(tr, sym("true")) { cons(cons(d0, xa_air_opt_jt_b1(true)), kap) } else { (if al_eq(tr, sym("false")) { cons(cons(d0, xa_air_opt_jt_b1(None)), kap) } else { kap }) }) }) }), st, bname, hi, valtbl, cst)
+    }
+}
+
+/// Decides a join's branch condition on one edge: exact evaluated info, else the GVN predicate truth of the
+/// (substituted) condition on the edge. Returns 'true, 'false or nil.
+pub fn xa_air_opt_jt_cond_truth(c: Val, sig: Val, kap: Val, tests: Val, st: Val, bname: Val, cst: Val) -> Val {
+    let r = xa_air_opt_jt_aget(sig, c);
+    let cop = (if r.is_none() { vec![sym("var"), c] } else { r });
+    let inf = xa_air_opt_jt_info(cop, true, kap, cst);
+    if (pairp(inf) && al_eq(head(inf), sym("b")) && (tail(inf) == 0)) {
+        sym("false")
+    } else if (pairp(inf) && al_eq(head(inf), sym("b")) && (tail(inf) == 1)) {
+        sym("true")
+    } else if (!(al_eq(xa_air_v_op_tag(cop), sym("var")))) {
+        None
+    } else {
+        let tk = tests.get(xa_air_v_op_arg1(cop));
+        if stringp(tk) {
+            xa_air_opt_jt_key_truth(st, bname, tk)
+        } else if (al_eq(tk, sym("true")) || al_eq(tk, sym("false"))) {
+            tk
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns a predecessor terminator's single blk-ref to block `bname` (jump or br only), or nil.
+pub fn xa_air_opt_jt_edge_ref(pblk: Val, bname: Val) -> Val {
+    let term = xa_air_blk_term(pblk);
+    if term.is_none() {
+        None
+    } else {
+        let top = xa_air_term_op(term).to_string();
+        if (!((top == "jump") || (top == "br"))) {
+            None
+        } else {
+            xa_air_opt_jt_edge_ref_loop(xa_air_term_args(term), bname, None, 0)
+        }
+    }
+}
+
+/// Scans terminator operands for blk-refs to `bname`, returning the ref only when there is exactly one.
+pub fn xa_air_opt_jt_edge_ref_loop(args: Val, bname: Val, found: Val, cnt: i64) -> Val {
+    if args.is_none() {
+        if (cnt == 1) {
+            found
+        } else {
+            None
+        }
+    } else if (al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref")) && (xa_air_v_op_arg1(head(args)) == bname)) {
+        xa_air_opt_jt_edge_ref_loop(tail(args), bname, head(args), al_wrap((cnt + 1)))
+    } else {
+        xa_air_opt_jt_edge_ref_loop(tail(args), bname, found, cnt)
+    }
+}
+
+/// Binds join parameter names to a predecessor's edge arguments as an association list.
+pub fn xa_air_opt_jt_bind_params(params: Val, args: Val, sig: Val) -> Val {
+    if (params.is_none() || args.is_none()) {
+        sig
+    } else {
+        xa_air_opt_jt_bind_params(tail(params), tail(args), cons(cons(xa_air_v_param_name(head(params)), head(args)), sig))
+    }
+}
+
+/// Decides one predecessor edge into candidate `cand` = (b c t-ref f-ref): returns (p b s-ref o-name sig0) when the
+/// branch outcome is known on that edge, else nil.
+pub fn xa_air_opt_jt_decide_edge(p: Val, pref: Val, cand: Val, blk: Val, st: Val, tests: Val, cst: Val, hi: Val, valtbl: Val) -> Val {
+    let bparams = xa_air_blk_params(blk);
+    let pargs = xa_air_v_op_arg2(pref);
+    if (!(xa_list_len(bparams) == xa_list_len(pargs))) {
+        None
+    } else {
+        let sig0 = xa_air_opt_jt_bind_params(bparams, pargs, None);
+        let bname = xa_air_blk_name(blk);
+        let insts = xa_air_blk_insts(blk);
+        let ev = xa_air_opt_jt_eval_insts(insts, 0, insts.len(), sig0, None, st, bname, hi, valtbl, cst);
+        let truth = xa_air_opt_jt_cond_truth(nth(1, cand), head(ev), tail(ev), tests, st, bname, cst);
+        let tref = nth(2, cand);
+        let fref = nth(3, cand);
+        if al_eq(truth, sym("true")) {
+            vec![p, head(cand), tref, xa_air_v_op_arg1(fref), sig0]
+        } else if al_eq(truth, sym("false")) {
+            vec![p, head(cand), fref, xa_air_v_op_arg1(tref), sig0]
+        } else {
+            None
+        }
+    }
+}
+
+/// Collects the decided predecessor edges of one candidate join.
+pub fn xa_air_opt_jt_decide_preds(preds: Val, cand: Val, blk: Val, blocks: Val, exit_m: Val, tests: Val, cst: Val, hi: Val, valtbl: Val, acc: Val) -> Val {
+    if preds.is_none() {
+        acc
+    } else {
+        let p = head(preds);
+        let st = exit_m.get(p);
+        let pref = if (st.is_none() ||
+                (xa_air_blk_params(blk).is_none() && tail(st).is_none() && (head(st)[0].len() == 0))) {
+            None
+        } else {
+            xa_air_opt_jt_edge_ref(al_vec_ref(blocks, p), xa_air_blk_name(blk))
+        };
+        let dec = if pref.is_none() {
+            None
+        } else {
+            xa_air_opt_jt_decide_edge(p, pref, cand, blk, st, tests, cst, hi, valtbl)
+        };
+        xa_air_opt_jt_decide_preds(tail(preds), cand, blk, blocks, exit_m, tests, cst, hi, valtbl, (if dec.is_none() { acc } else { cons(dec, acc) }))
+    }
+}
+
+/// Collects decided edges across all candidate joins.
+pub fn xa_air_opt_jt_decide_cands(cands: Val, blocks: Val, exit_m: Val, tests: Val, pred_m: Val, cst: Val, hi: Val, valtbl: Val, acc: Val) -> Val {
+    if cands.is_none() {
+        acc
+    } else {
+        let cand = head(cands);
+        xa_air_opt_jt_decide_cands(tail(cands), blocks, exit_m, tests, pred_m, cst, hi, valtbl, xa_air_opt_jt_decide_preds(pred_m.get(head(cand)), cand, al_vec_ref(blocks, head(cand)), blocks, exit_m, tests, cst, hi, valtbl, acc))
+    }
+}
+
+/// Maps a block's parameter and destination names to its id.
+pub fn xa_air_opt_jt_blk_defs(insts: Val, i: Val, n: Val, b: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        xa_air_opt_jt_blk_defs(insts, al_wrap((i + 1)), n, b, xa_air_opt_jt_dsts_put(xa_air_inst_dsts(al_vec_ref(insts, i)), b, m))
+    }
+}
+
+/// Maps each destination name to block id `b`.
+pub fn xa_air_opt_jt_dsts_put(dsts: Val, b: Val, m: Val) -> Val {
+    if dsts.is_none() {
+        m
+    } else {
+        xa_air_opt_jt_dsts_put(tail(dsts), b, map_put(m, xa_air_v_dst_name(head(dsts)), b))
+    }
+}
+
+/// Maps each block parameter name to block id `b`.
+pub fn xa_air_opt_jt_params_put(params: Val, b: Val, m: Val) -> Val {
+    if params.is_none() {
+        m
+    } else {
+        xa_air_opt_jt_params_put(tail(params), b, map_put(m, xa_air_v_param_name(head(params)), b))
+    }
+}
+
+/// Maps every name defined by a decided join (parameters and instruction results) to the join's id.
+pub fn xa_air_opt_jt_defs_map(decs: Val, blocks: Val, m: Val) -> Val {
+    if decs.is_none() {
+        m
+    } else {
+        let b = nth(1, head(decs));
+        let blk = al_vec_ref(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        xa_air_opt_jt_defs_map(tail(decs), blocks, xa_air_opt_jt_blk_defs(insts, 0, insts.len(), b, xa_air_opt_jt_params_put(xa_air_blk_params(blk), b, m)))
+    }
+}
+
+/// Records block `b` as a use site of the decided join defining SSA name `nm` (other than the join itself).
+pub fn xa_air_opt_jt_use_name(nm: Val, b: Val, defs_m: Val, acc: Val) -> Val {
+    let d = defs_m.get(nm);
+    if (d.is_none() || (d == b)) {
+        acc
+    } else {
+        let prev = acc.get(d);
+        if (pairp(prev) && (head(prev) == b)) {
+            acc
+        } else {
+            map_put(acc, d, cons(b, prev))
+        }
+    }
+}
+
+/// Records use sites for the SSA names among a blk-ref's edge arguments.
+pub fn xa_air_opt_jt_use_args(args: Val, b: Val, defs_m: Val, acc: Val) -> Val {
+    if args.is_none() {
+        acc
+    } else if al_eq(xa_air_v_op_tag(head(args)), sym("var")) {
+        xa_air_opt_jt_use_args(tail(args), b, defs_m, xa_air_opt_jt_use_name(xa_air_v_op_arg1(head(args)), b, defs_m, acc))
+    } else {
+        xa_air_opt_jt_use_args(tail(args), b, defs_m, acc)
+    }
+}
+
+/// Records use sites for every SSA name in an operand list, including blk-ref and sw-arm edge arguments.
+pub fn xa_air_opt_jt_use_ops(ops: Val, b: Val, defs_m: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        acc
+    } else {
+        let op = head(ops);
+        let tag = (if pairp(op) { head(op) } else { None });
+        xa_air_opt_jt_use_ops(tail(ops), b, defs_m, (if al_eq(tag, sym("var")) { xa_air_opt_jt_use_name(nth(1, op), b, defs_m, acc) } else { (if al_eq(tag, sym("blk-ref")) { xa_air_opt_jt_use_args(nth(2, op), b, defs_m, acc) } else { (if (al_eq(tag, sym("sw-arm")) && pairp(nth(2, op)) && al_eq(head(nth(2, op)), sym("blk-ref"))) { xa_air_opt_jt_use_args(nth(2, nth(2, op)), b, defs_m, acc) } else { acc }) }) }))
+    }
+}
+
+/// Records the use sites in one block's instructions.
+pub fn xa_air_opt_jt_use_insts(insts: Val, i: Val, n: Val, b: Val, defs_m: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_air_opt_jt_use_insts(insts, al_wrap((i + 1)), n, b, defs_m, xa_air_opt_jt_use_ops(xa_air_inst_args(al_vec_ref(insts, i)), b, defs_m, acc))
+    }
+}
+
+/// Records the use sites in one block's instructions and terminator.
+pub fn xa_air_opt_jt_use_blk(blocks: Val, b: Val, defs_m: Val, acc: Val) -> Val {
+    let blk = al_vec_ref(blocks, b);
+    let insts = xa_air_blk_insts(blk);
+    let a1 = xa_air_opt_jt_use_insts(insts, 0, insts.len(), b, defs_m, acc);
+    let term = xa_air_blk_term(blk);
+    if term.is_none() {
+        a1
+    } else {
+        xa_air_opt_jt_use_ops(xa_air_term_args(term), b, defs_m, a1)
+    }
+}
+
+/// Maps each decided join id to the other blocks that use one of its names, scanning every block.
+pub fn xa_air_opt_jt_use_blocks(blocks: Val, b: Val, nb: Val, defs_m: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        acc
+    } else {
+        xa_air_opt_jt_use_blocks(blocks, al_wrap((b + 1)), nb, defs_m, xa_air_opt_jt_use_blk(blocks, b, defs_m, acc))
+    }
+}
+
+/// Same map, scanning only the RPO suffix after the earliest decided join: every reachable use of a join's names
+/// is dominated by that join and so follows it in RPO, and unreachable blocks stay unreachable after threading.
+pub fn xa_air_opt_jt_use_rpo(rpo: Val, skip: i64, blocks: Val, defs_m: Val, acc: Val) -> Val {
+    if rpo.is_none() {
+        acc
+    } else if (skip > 0) {
+        xa_air_opt_jt_use_rpo(tail(rpo), al_wrap((skip - 1)), blocks, defs_m, acc)
+    } else {
+        xa_air_opt_jt_use_rpo(tail(rpo), 0, blocks, defs_m, xa_air_opt_jt_use_blk(blocks, head(rpo), defs_m, acc))
+    }
+}
+
+/// Smallest RPO position among the decided joins.
+pub fn xa_air_opt_jt_min_rpo(decs: Val, rpo_num: Val, m: i64) -> Val {
+    if decs.is_none() {
+        m
+    } else {
+        let r = rpo_num.get(nth(1, head(decs)));
+        xa_air_opt_jt_min_rpo(tail(decs), rpo_num, (if ((!r.is_none()) && (r < m)) { r } else { m }))
+    }
+}
+
+/// Tests whether some decided edge bypasses a join whose names are used outside it (dominators are then needed).
+pub fn xa_air_opt_jt_need_dom_p(decs: Val, uses_m: Val) -> Val {
+    if decs.is_none() {
+        None
+    } else if pairp(uses_m.get(nth(1, head(decs)))) {
+        true
+    } else {
+        xa_air_opt_jt_need_dom_p(tail(decs), uses_m)
+    }
+}
+
+/// Substitutes the bypassed join's parameters in the chosen successor's edge arguments; 'bad if an argument names
+/// one of the join's instruction results, which the predecessor cannot supply.
+pub fn xa_air_opt_jt_subst_sargs(args: Val, sig0: Val, b: Val, defs_m: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else {
+        let a = head(args);
+        let nm = (if al_eq(xa_air_v_op_tag(a), sym("var")) { xa_air_v_op_arg1(a) } else { None });
+        let r = (if nm.is_none() { None } else { xa_air_opt_jt_aget(sig0, nm) });
+        if (!r.is_none()) {
+            xa_air_opt_jt_subst_sargs(tail(args), sig0, b, defs_m, cons(r, acc))
+        } else if (stringp(nm) && (defs_m.get(nm) == b)) {
+            sym("bad")
+        } else {
+            xa_air_opt_jt_subst_sargs(tail(args), sig0, b, defs_m, cons(a, acc))
+        }
+    }
+}
+
+/// Intersects two dominator-tree paths (Cooper-Harvey-Kennedy) by RPO number; -1 stands for the virtual root that
+/// joins the entry and handler roots.
+pub fn xa_air_opt_jt_isect(a: i64, b: i64, idom: Val, rpo_num: Val, fuel: i64) -> i64 {
+    if ((a < 0) || (b < 0) || (fuel <= 0)) {
+        -1
+    } else if (a == b) {
+        a
+    } else if (rpo_num.get(a) > rpo_num.get(b)) {
+        let pa = idom.get(a);
+        if (pa.is_none() || (pa == a)) {
+            -1
+        } else {
+            xa_air_opt_jt_isect(pa, b, idom, rpo_num, al_wrap((fuel - 1)))
+        }
+    } else {
+        let pb = idom.get(b);
+        if (pb.is_none() || (pb == b)) {
+            -1
+        } else {
+            xa_air_opt_jt_isect(a, pb, idom, rpo_num, al_wrap((fuel - 1)))
+        }
+    }
+}
+
+/// Folds the processed predecessors of a block into its immediate-dominator candidate.
+pub fn xa_air_opt_jt_idom_preds(ps: Val, cur: Val, idom: Val, rpo_num: Val, fuel: i64) -> Val {
+    if (!pairp(ps)) {
+        cur
+    } else if idom.get(head(ps)).is_none() {
+        xa_air_opt_jt_idom_preds(tail(ps), cur, idom, rpo_num, fuel)
+    } else if cur.is_none() {
+        xa_air_opt_jt_idom_preds(tail(ps), head(ps), idom, rpo_num, fuel)
+    } else {
+        xa_air_opt_jt_idom_preds(tail(ps), xa_air_opt_jt_isect(head(ps), cur, idom, rpo_num, fuel), idom, rpo_num, fuel)
+    }
+}
+
+/// One RPO pass of the iterative dominator computation; returns (idom . changed). Roots (entry, handler targets)
+/// are their own immediate dominators.
+pub fn xa_air_opt_jt_idom_pass(rpo: Val, pred_m: Val, idom: Val, rpo_num: Val, fuel: i64, chg: Val) -> Val {
+    if rpo.is_none() {
+        cons(idom, chg)
+    } else {
+        let b = head(rpo);
+        let ps = pred_m.get(b);
+        if ((b == 0) || (!pairp(ps))) {
+            xa_air_opt_jt_idom_pass(tail(rpo), pred_m, (if idom.get(b).is_none() { map_put(idom, b, b) } else { idom }), rpo_num, fuel, chg)
+        } else {
+            let nd = xa_air_opt_jt_idom_preds(ps, None, idom, rpo_num, fuel);
+            if (nd.is_none() || (nd == idom.get(b))) {
+                xa_air_opt_jt_idom_pass(tail(rpo), pred_m, idom, rpo_num, fuel, chg)
+            } else {
+                xa_air_opt_jt_idom_pass(tail(rpo), pred_m, map_put(idom, b, nd), rpo_num, fuel, true)
+            }
+        }
+    }
+}
+
+/// Computes immediate dominators over GVN's RPO and predecessor map, or nil if not stable within a few passes.
+pub fn xa_air_opt_jt_idom(rpo: Val, pred_m: Val, rpo_num: Val, idom: Val, rem: i64) -> Val {
+    let r = xa_air_opt_jt_idom_pass(rpo, pred_m, idom, rpo_num, al_wrap((rpo_num.len() + 2)), None);
+    if tail(r).is_none() {
+        head(r)
+    } else if (rem <= 1) {
+        None
+    } else {
+        xa_air_opt_jt_idom(rpo, pred_m, rpo_num, head(r), al_wrap((rem - 1)))
+    }
+}
+
+/// Tests whether `o` dominates block `x` by walking x's immediate-dominator chain.
+pub fn xa_air_opt_jt_dom_p(o: i64, x: i64, idom: Val, fuel: i64) -> Val {
+    if (o == x) {
+        true
+    } else if (fuel <= 0) {
+        None
+    } else {
+        let p = idom.get(x);
+        if (p.is_none() || (p < 0) || (p == x)) {
+            None
+        } else {
+            xa_air_opt_jt_dom_p(o, p, idom, al_wrap((fuel - 1)))
+        }
+    }
+}
+
+/// Tests whether every block in `us` is dominated by `o`.
+pub fn xa_air_opt_jt_all_dom_p(us: Val, o: Val, idom: Val, fuel: i64) -> Val {
+    if us.is_none() {
+        true
+    } else if al_truthy(xa_air_opt_jt_dom_p(o, head(us), idom, fuel)) {
+        xa_air_opt_jt_all_dom_p(tail(us), o, idom, fuel)
+    } else {
+        None
+    }
+}
+
+/// A bypass of join `b` toward `s` keeps every outside use of b's names fresh when those uses lie in the dominator
+/// subtree of the other successor `o`, `o` is entered only from `b`, and `s` is outside that subtree: any path from
+/// `s` to such a use must then pass through `b`. `dm` is (idom . pred-m) over the unthreaded CFG.
+pub fn xa_air_opt_jt_dom_ok_p(b: Val, o: Val, s: Val, us: Val, dm: Val) -> Val {
+    let idom = head(dm);
+    let ops = (if o.is_none() { None } else { tail(dm).get(o) });
+    let fuel = al_wrap((idom.len() + 2));
+    if (!o.is_none()) {
+        if (!s.is_none()) {
+            if pairp(ops) {
+                if tail(ops).is_none() {
+                    if (head(ops) == b) {
+                        if (!(al_truthy(xa_air_opt_jt_dom_p(o, s, idom, fuel)))) {
+                            xa_air_opt_jt_all_dom_p(us, o, idom, fuel)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Validates decided edges, returning (p join-name new-ref) rewrites for the threadable ones.
+pub fn xa_air_opt_jt_valid_loop(decs: Val, blocks: Val, blkidx: Val, defs_m: Val, uses_m: Val, cr: Val, acc: Val) -> Val {
+    if decs.is_none() {
+        acc
+    } else {
+        let dec = head(decs);
+        let b = nth(1, dec);
+        let s_ref = nth(2, dec);
+        let nargs = xa_air_opt_jt_subst_sargs(xa_air_v_op_arg2(s_ref), nth(4, dec), b, defs_m, None);
+        let us = uses_m.get(b);
+        let ok = (if al_eq(nargs, sym("bad")) { None } else { (if us.is_none() { true } else { (if cr.is_none() { None } else { xa_air_opt_jt_dom_ok_p(b, blkidx.get(nth(3, dec)), blkidx.get(xa_air_v_op_arg1(s_ref)), us, cr) }) }) });
+        xa_air_opt_jt_valid_loop(tail(decs), blocks, blkidx, defs_m, uses_m, cr, if al_truthy(ok) {
+            cons(
+                vec![
+                    nth(0, dec),
+                    xa_air_blk_name(al_vec_ref(blocks, b)),
+                    vec![sym("blk-ref"), xa_air_v_op_arg1(s_ref), nargs]
+                ],
+                acc
+            )
+        } else {
+            acc
+        })
+    }
+}
+
+/// Replaces terminator blk-refs to bypassed joins (assoc list name -> new ref) in one operand list.
+pub fn xa_air_opt_jt_rewrite_args(args: Val, reps: Val, acc: Val) -> Val {
+    if args.is_none() {
+        reverse(acc)
+    } else {
+        let a = head(args);
+        let hit = if al_eq(xa_air_v_op_tag(a), sym("blk-ref")) {
+            xa_air_opt_jt_rep_get(reps, xa_air_v_op_arg1(a))
+        } else {
+            None
+        };
+        xa_air_opt_jt_rewrite_args(tail(args), reps, cons((if hit.is_none() { a } else { hit }), acc))
+    }
+}
+
+/// Looks up the replacement blk-ref recorded for a bypassed join name in a (name . ref) list.
+pub fn xa_air_opt_jt_rep_get(reps: Val, nm: Val) -> Val {
+    if reps.is_none() {
+        None
+    } else if (head(head(reps)) == nm) {
+        tail(head(reps))
+    } else {
+        xa_air_opt_jt_rep_get(tail(reps), nm)
+    }
+}
+
+/// Groups threading rewrites by predecessor id: p -> assoc list (join-name . new-ref).
+pub fn xa_air_opt_jt_group(oks: Val, m: Val) -> Val {
+    if oks.is_none() {
+        m
+    } else {
+        let ok = head(oks);
+        let p = nth(0, ok);
+        xa_air_opt_jt_group(tail(oks), map_put(m, p, cons(cons(nth(1, ok), nth(2, ok)), m.get(p))))
+    }
+}
+
+/// Applies grouped terminator rewrites to the block vector.
+pub fn xa_air_opt_jt_apply(blocks: Val, b: Val, nb: Val, grp: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let reps = grp.get(b);
+        let nblk = if reps.is_none() {
+            blk
+        } else {
+            {
+                let term = xa_air_blk_term(blk);
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_blk_insts(blk),
+                    xa_air_mk_term(
+                        xa_air_term_op(term),
+                        xa_air_opt_jt_rewrite_args(xa_air_term_args(term), reps, None),
+                        xa_air_term_src(term),
+                        xa_air_term_attrs(term)
+                    ),
+                    xa_air_blk_attrs(blk)
+                )
+            }
+        };
+        xa_air_opt_jt_apply(blocks, al_wrap((b + 1)), nb, grp, cons(nblk, acc))
+    }
+}
+
+/// Threads every predecessor edge whose target join's branch the GVN dataflow state decides, sending it straight to
+/// the known successor; returns the rewritten blocks, or nil when nothing was threaded. AIR-H also bypasses joins
+/// whose names are used later (dominance-checked on GVN's unchanged CFG). AIR-L, run on many more blocks, keeps to
+/// instruction-free parameter-less joins (decided by GVN predicate truths alone), which define no names to check.
+pub fn xa_air_opt_jt(blocks: Val, blkidx: Val, aux: Val, hi: Val, valtbl: Val) -> Val {
+    let exit_m = nth(0, aux);
+    let tests = nth(1, aux);
+    let pred_m = nth(2, aux);
+    let nb = blocks.len();
+    let cands = xa_air_opt_jt_find_cands(blocks, 0, nb, pred_m, hi, None);
+    if cands.is_none() {
+        None
+    } else {
+        let cst = cons(
+            if al_truthy(hi) {
+                xa_air_opt_jt_const_scan(cands, blocks, pred_m, HashMap::new())
+            } else {
+                HashMap::new()
+            },
+            valtbl
+        );
+        let decs = xa_air_opt_jt_decide_cands(cands, blocks, exit_m, tests, pred_m, cst, hi, valtbl, None);
+        if decs.is_none() {
+            None
+        } else {
+            let defs_m = xa_air_opt_jt_defs_map(decs, blocks, HashMap::new());
+            let rr = nth(3, aux);
+            let rpo_ok = ((!(al_truthy(nth(4, aux)))) && pairp(rr));
+            let uses_m = (if (defs_m.len() == 0) { defs_m } else { (if al_truthy(rpo_ok) { xa_air_opt_jt_use_rpo(head(rr), al_wrap((xa_air_opt_jt_min_rpo(decs, tail(rr), nb) + 1)), blocks, defs_m, HashMap::new()) } else { xa_air_opt_jt_use_blocks(blocks, 0, nb, defs_m, HashMap::new()) }) });
+            let idom = if (al_truthy(hi) && al_truthy(rpo_ok) && al_truthy(xa_air_opt_jt_need_dom_p(decs, uses_m))) {
+                xa_air_opt_jt_idom(head(rr), pred_m, tail(rr), HashMap::new(), 6)
+            } else {
+                None
+            };
+            let cr = (if idom.is_none() { None } else { cons(idom, pred_m) });
+            let oks = xa_air_opt_jt_valid_loop(decs, blocks, blkidx, defs_m, uses_m, cr, None);
+            if oks.is_none() {
+                None
+            } else {
+                xa_air_opt_jt_apply(blocks, 0, nb, xa_air_opt_jt_group(oks, HashMap::new()), None)
+            }
+        }
+    }
+}
+
+/// GVN followed by one jump-threading pass over its dataflow facts; returns (blocks changed cfg-changed rpo-pair) like
+/// xa-air-opt-gvn-opt, with no RPO once edges were threaded. AIR-H reports the CFG change; AIR-L reports only GVN's
+/// own, so its callers skip re-running jump-thread cleanup (which finds nothing new there) yet still re-walk for pruning.
+pub fn xa_air_opt_gvn_jt(blocks: Val, blkidx: Val, rr_opt: Val, hi: Val, valtbl: Val, has_hnd: Val, scan_body_p: Val) -> Val {
+    let g = xa_air_opt_gvn_opt_aux(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p);
+    let gb = nth(0, g);
+    let aux = nth(4, g);
+    let jb = (if aux.is_none() { None } else { xa_air_opt_jt(gb, blkidx, aux, hi, valtbl) });
+    if jb.is_none() {
+        vec![gb, nth(1, g), nth(2, g), nth(3, g)]
+    } else if al_truthy(hi) {
+        vec![jb, true, true, None]
+    } else {
+        vec![jb, true, nth(2, g), None]
     }
 }
 
@@ -7883,9 +9020,9 @@ pub fn xa_air_opt_l_sc_params_loop(bparams: Val, j: Val, edges: Val, bp_set: Val
                         if al_truthy(xa_air_opt_l_sc_facts_compat_p(pfacts, nth(2, ve))) {
                             if al_truthy(xa_air_opt_l_sc_facts_compat_p(vfacts, nth(2, ve))) {
                                 (
-                                    (!(al_truthy(xa_air_v_has_fact_p(nth(2, ve), "unique")))) &&
+                                    (!(al_truthy(xa_air_opt_tags_has_p(nth(2, ve), "unique")))) &&
                                     (
-                                        (!(al_truthy(xa_air_v_has_fact_p(nth(2, ve), "young")))) &&
+                                        (!(al_truthy(xa_air_opt_tags_has_p(nth(2, ve), "young")))) &&
                                         (!(al_truthy(xa_air_v_val_immutable_p(root_nm, valtbl, orig_blocks))))
                                     )
                                 )
@@ -7926,7 +9063,7 @@ pub fn xa_air_opt_l_sc_find_elim(rpo: Val, blocks: Val, orig_blocks: Val, in_edg
         if ((b == 0) ||
             bparams.is_none() ||
             abnormal_m.contains_key(b) ||
-            al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) {
+            al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler"))) {
             xa_air_opt_l_sc_find_elim(tail(rpo), blocks, orig_blocks, in_edges_m, abnormal_m, rpo_num, valtbl, drop_m, new_bp_m, subst)
         } else {
             let edges = in_edges_m.get(b);
@@ -8060,7 +9197,7 @@ pub fn xa_air_opt_l_sc_merge_attrs_ok_p(tattrs: Val, cur_cold: Val) -> Val {
     } else {
         if al_truthy(cur_cold) {
             if pairp(tattrs) {
-                (if tail(tattrs).is_none() { xa_air_v_has_attr_p(tattrs, "cold") } else { None })
+                (if tail(tattrs).is_none() { xa_air_opt_tags_has_p(tattrs, "cold") } else { None })
             } else {
                 None
             }
@@ -8148,7 +9285,7 @@ pub fn xa_air_opt_l_sc_merge_rpo(rpo: Val, blocks: Val, blks_m: Val, blkidx: Val
             xa_air_opt_l_sc_merge_rpo(tail(rpo), blocks, blks_m, blkidx, in_cnt_m, abnormal_m, has_ce_m, merged_m, absorbed)
         } else {
             let blk = xa_air_opt_l_sc_blk_at(b, blocks, blks_m);
-            let cold_p = xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold");
+            let cold_p = xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "cold");
             let mc = xa_air_opt_l_sc_merge_chain(b, xa_air_blk_term(blk), cold_p, has_ce_m.contains_key(b), None, blocks, blks_m, blkidx, in_cnt_m, abnormal_m, has_ce_m, absorbed, None);
             if (nth(3, mc)).is_none() {
                 xa_air_opt_l_sc_merge_rpo(tail(rpo), blocks, blks_m, blkidx, in_cnt_m, abnormal_m, has_ce_m, merged_m, absorbed)
@@ -8274,7 +9411,7 @@ pub fn xa_air_opt_l_fn(fn_: Val) -> Val {
     let sc_blkidx = nth(1, sc);
     let sc_chg = nth(2, sc);
     let sc_rr = nth(3, sc);
-    let gv = xa_air_opt_gvn_opt(sc_blks, sc_blkidx, sc_rr, None, valtbl0, has_hnd, has_hcase);
+    let gv = xa_air_opt_gvn_jt(sc_blks, sc_blkidx, sc_rr, None, valtbl0, has_hnd, has_hcase);
     let tr1 = if al_truthy(nth(2, gv)) {
         xa_air_opt_l_jump_thread_core_opt(head(gv), has_hcase)
     } else {
@@ -8486,6 +9623,76 @@ pub fn xa_air_opt_st_all_heq_true_p(insts: Val, i: Val, n: Val) -> Val {
     }
 }
 
+/// Self-test helper returning the target block name of a named block's `jump` terminator, or nil.
+pub fn xa_air_opt_st_jump_target(fn_: Val, bname: Val) -> Val {
+    let b = xa_air_fn_blkidx(fn_).get(bname);
+    if b.is_none() {
+        None
+    } else {
+        let term = xa_air_blk_term(al_vec_ref(xa_air_fn_blocks(fn_), b));
+        if ((!term.is_none()) &&
+            (xa_air_term_op(term).to_string() == "jump") &&
+            al_eq(xa_air_v_op_tag(head(xa_air_term_args(term))), sym("blk-ref"))) {
+            xa_air_v_op_arg1(head(xa_air_term_args(term)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Self-test: tagged constants beyond +-2^57 only prove tag 0, raw words beyond the fixnum range give nothing, and
+/// tag extraction and masking stay BigInt-safe.
+pub fn xa_air_opt_st_jt_bigint_p() -> Val {
+    (
+        (xa_air_opt_jt_imm_info(vec![sym("imm-i"), 144115188075855872], None) == cons(true, 0)) &&
+        (
+            (xa_air_opt_jt_imm_info(vec![sym("imm-i"), -144115188075855872], None) == cons(sym("b"), -1152921504606846976)) &&
+            (
+                (xa_air_opt_jt_imm_info(vec![sym("imm-i"), 1152921504606846976], true)).is_none() &&
+                (
+                    (xa_air_opt_jt_low3(-9223372036854775807) == 1) &&
+                    (
+                        (xa_air_opt_jt_and_info(cons(sym("b"), 9223372036854775807), cons(sym("b"), 7)) == cons(sym("b"), 7)) &&
+                        (xa_air_opt_jt_and_info(cons(sym("b"), 9223372036854775807), cons(sym("b"), 12))).is_none()
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Self-test: `l.fix.word` clears the low three bits of an exact word and proves tag 0 otherwise.
+pub fn xa_air_opt_st_jt_fix_word_p() -> Val {
+    let cst = cons(HashMap::new(), HashMap::new());
+    (
+        (xa_air_opt_jt_eval_op("l.fix.word", vec![vec![sym("imm-i"), 7]], None, cst, "val", None) == cons(sym("b"), 0)) &&
+        (
+            (xa_air_opt_jt_eval_op("l.fix.word", vec![vec![sym("imm-i"), 13]], None, cst, "val", None) == cons(sym("b"), 8)) &&
+            (xa_air_opt_jt_eval_op("l.fix.word", vec![vec![sym("var"), "w"]], vec![cons("w", cons(true, 5))], cst, "val", "i64") == cons(true, 0))
+        )
+    )
+}
+
+/// Self-test: raw arithmetic and ordered comparisons fold only at i64, never at a narrower wrapping width.
+pub fn xa_air_opt_st_jt_narrow_p() -> Val {
+    let cst = cons(HashMap::new(), HashMap::new());
+    let big = vec![vec![sym("imm-i"), 2147483647], vec![sym("imm-i"), 1]];
+    let cmp = vec![vec![sym("imm-i"), 2147483648], vec![sym("imm-i"), 0]];
+    (
+        (xa_air_opt_jt_eval_op("l.add", big, None, cst, "i32", "i32")).is_none() &&
+        (
+            (xa_air_opt_jt_eval_op("l.add", big, None, cst, "i64", "i64") == cons(sym("b"), 2147483648)) &&
+            (
+                (xa_air_opt_jt_eval_op("l.lt", cmp, None, cst, "b1", "i32")).is_none() &&
+                (
+                    (xa_air_opt_jt_eval_op("l.lt", cmp, None, cst, "b1", "i64") == cons(sym("b"), 0)) &&
+                    (xa_air_opt_jt_eval_op("l.eq", cmp, None, cst, "b1", "i8")).is_none()
+                )
+            )
+        )
+    )
+}
+
 /// Converts a self-test boolean assertion into nil on pass or the check's name string on failure.
 pub fn xa_air_opt_st_check(ok: Val, name: Val) -> Val {
     if al_truthy(ok) {
@@ -8639,7 +9846,7 @@ pub fn xa_air_opt_st_dce_vector_p() -> Val {
 /// End-to-end optimizer self-test suite verifying AIR-H (facts, check elision, catch isolation, subkinds, cfold,
 /// inlining/caps), AIR-L (strength reduction, div/rem, tag0, f64 box forwarding, jump threading, coalescing), and H->L.
 pub fn xa_air_opt_selftest() -> Val {
-    let h_src = concat("(air-module opt_h_test\n", "  (func h_facts ((a val) (b val)) -> (val)\n", "    (attrs (effects alloc trap))\n", "    (block entry ((a val) (b val))\n", "      (= (s val) (h.fx.add a b))\n", "      (= (s2 val) (h.check (kind fix) s))\n", "      (= (c0 b1) (h.is (kind fix) s2))\n", "      (br c0 ok dead))\n", "    (block ok ()\n", "      (= (p val) (h.cons s2 b))\n", "      (= (p2 val) (h.check (kind pair) p))\n", "      (= (np b1) (h.null? p2))\n", "      (br np dead ok2))\n", "    (block ok2 ()\n", "      (= (v val) (h.vec.new s2 b))\n", "      (= (v2 val) (h.check (kind vec) v))\n", "      (ret v2))\n", "    (block dead ()\n", "      (= (z val) (h.const (i 99)))\n", "      (ret z)))\n", "  (func h_refine_no_hoist ((x val)) -> (val)\n", "    (attrs (effects trap))\n", "    (block entry ((x val))\n", "      (= (c0 b1) (h.is (kind pair) x))\n", "      (br c0 then_b else_b))\n", "    (block then_b ()\n", "      (= (xr val) (h.refine x (fact (kind pair))))\n", "      (= (xc val) (h.check (kind pair) xr))\n", "      (ret xc))\n", "    (block else_b ()\n", "      (= (xe val) (h.check (kind pair) x))\n", "      (ret xe)))\n", "  (func h_gvn_diamond ((x val) (f b1)) -> (val val)\n", "    (block entry ((x val) (f b1))\n", "      (= (a val) (h.car x))\n", "      (br f yes no))\n", "    (block yes () (jump join))\n", "    (block no () (jump join))\n", "    (block join ()\n", "      (= (b val) (h.car x))\n", "      (ret a b)))\n", "  (func h_gvn_false ((x val)) -> (b1)\n", "    (block entry ((x val))\n", "      (= (a b1) (h.is (kind pair) x))\n", "      (br a yes no))\n", "    (block yes () (ret a))\n", "    (block no ()\n", "      (= (b b1) (h.is (kind pair) x))\n", "      (ret b)))\n", "  (func h_cfold_wrap ((x val)) -> (val)\n", "    (attrs (effects alloc trap))\n", "    (block entry ((x val))\n", "      (= (hi val) (h.const (i 1152921504606846975)))\n", "      (= (one val) (h.const (i 1)))\n", "      (= (w val) (h.fx.add hi one))\n", "      (= (big val) (h.add hi one))\n", "      (= (c0 b1) (h.fx.lt w one))\n", "      (br c0 yes_b no_b))\n", "    (block yes_b ()\n", "      (= (s val) (h.fx.add w big))\n", "      (ret s))\n", "    (block no_b ()\n", "      (ret big)))\n", "  (func h_catch_keep () -> (val)\n", "    (attrs (effects alloc move hp trap))\n", "    (block entry ()\n", "      (h.catch.enter (blk hnd))\n", "      (= (c b1) (h.eq nil nil))\n", "      (br c ok dead))\n", "    (block ok ()\n", "      (h.catch.exit)\n", "      (= (r val) (h.const (i 7)))\n", "      (ret r))\n", "    (block dead ()\n", "      (h.catch.exit)\n", "      (= (d val) (h.const (i 8)))\n", "      (ret d))\n", "    (block hnd ((hv val)) (attrs handler)\n", "      (ret hv)))\n", "  (func catch_leak ((x val)) -> (val)\n", "    (attrs (effects alloc move hp trap))\n", "    (block entry ((x val))\n", "      (h.catch.enter (blk hnd))\n", "      (= (r val) (call may_throw))\n", "      (= (xf val) (h.check (kind fix) x))\n", "      (h.catch.exit)\n", "      (ret xf))\n", "    (block hnd ((hv val)) (attrs handler)\n", "      (= (x2 val) (h.check (kind fix) x))\n", "      (ret x2)))\n", "  (func vec_subkind ((s val)) -> (b1)\n", "    (attrs (effects trap))\n", "    (block entry ((s val))\n", "      (= (v val) (h.check (kind vec) s))\n", "      (= (is_rf b1) (h.is (kind raw-f64-struct) v))\n", "      (ret is_rf)))\n", "  (func h_eq_t_sym () -> (b1 b1)\n", "    (block entry ()\n", "      (= (ct val) (h.const t))\n", "      (= (cst val) (h.const (sym t)))\n", "      (= (e1 b1) (h.eq ct cst))\n", "      (= (cfoo_u val) (h.const (sym FOO)))\n", "      (= (cfoo_l val) (h.const (sym foo)))\n", "      (= (e2 b1) (h.eq cfoo_u cfoo_l))\n", "      (ret e1 e2)))\n", "  (func h_inl_leaf ((x val)) -> (val)\n", "    (attrs (effects alloc trap))\n", "    (block entry ((x val))\n", "      (= (c1 val) (h.const (i 1)))\n", "      (= (r val) (h.fx.add x c1))\n", "      (ret r)))\n", "  (func h_inl_ret_nil ((x val)) -> (val)\n", "    (block entry ((x val))\n", "      (ret nil)))\n", "  (func h_inl_noinline ((x val)) -> (val)\n", "    (attrs noinline)\n", "    (block entry ((x val))\n", "      (ret x)))\n", "  (func h_inl_cap_io ((x val)) -> (val)\n", "    (attrs (caps io))\n", "    (block entry ((x val))\n", "      (ret x)))\n", "  (func h_inl_2blk ((x val)) -> (val)\n", "    (block entry ((x val))\n", "      (jump (done x)))\n", "    (block done ((y val))\n", "      (ret y)))\n", "  (func h_inl_diamond ((x val)) -> (val)\n", "    (block entry ((x val))\n", "      (= (c b1) (h.null? x))\n", "      (br c tb fb))\n", "    (block tb ()\n", "      (= (t0 val) (h.const (i 10)))\n", "      (jump (join t0)))\n", "    (block fb ()\n", "      (= (f0 val) (h.const (i 20)))\n", "      (jump (join f0)))\n", "    (block join ((res val))\n", "      (ret res)))\n", "  (func h_inl_loop ((x val)) -> (val)\n", "    (block entry ((x val))\n", "      (jump (hdr x)))\n", "    (block hdr ((v val))\n", "      (= (c b1) (h.null? v))\n", "      (br c done hdr_loop))\n", "    (block hdr_loop ()\n", "      (jump (hdr v)))\n", "    (block done ()\n", "      (ret x)))\n", "  (func h_inl_mv ((x val)) -> (val val)\n", "    (block entry ((x val))\n", "      (jump (done x)))\n", "    (block done ((y val))\n", "      (ret y x)))\n", "  (func h_inl_caller ((a val) (b val)) -> (val val)\n", "    (attrs (effects read write alloc move hp trap) (caps))\n", "    (block entry ((a val) (b val))\n", "      (= (r1 val) (call (sym h_inl_leaf) a))\n", "      (= (r2 val) (call (sym h_inl_ret_nil) nil))\n", "      (= (r3 val) (call (sym h_inl_noinline) r1))\n", "      (= (r4 val) (call (sym h_inl_2blk) r2))\n", "      (= (r5 val) (call (sym h_inl_diamond) r4))\n", "      (= (r6 val) (h.cons r3 r5))\n", "      (ret r6 r1)))\n", "  (func h_inl_rej_multi ((x val)) -> (val val)\n", "    (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((x val))\n", "      (= (a val) (call (sym h_inl_loop) x))\n", "      (= ((b val) (c val)) (call (sym h_inl_mv) a))\n", "      (ret b c)))\n", "  (func h_fxshr_add_fix ((x val)) -> (val val)\n", "    (attrs (effects trap))\n", "    (block entry ((x val))\n", "      (= (xf val) (h.check (kind fix) x))\n", "      (= (k1 val) (h.const (i 1)))\n", "      (= (sh val) (h.fx.shr xf k1))\n", "      (= (c1 val) (h.const (i 10)))\n", "      (= (c5 val) (h.const (i 5)))\n", "      (= (s1 val) (h.add sh c1))\n", "      (= (s2 val) (h.sub c5 sh))\n", "      (= (c2 val) (h.check (kind fix) s1))\n", "      (= (c3 val) (h.check (kind fix) s2))\n", "      (ret c2 c3)))\n", "  (func h_inl_self ((n val)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((n val))\n", "      (= (r val) (call (sym h_inl_self) n))\n", "      (ret r)))\n", "  (func h_inl_cap_ok ((a val)) -> (val)\n", "    (attrs (effects trap) (caps io))\n", "    (block entry ((a val))\n", "      (= (r val) (call (sym h_inl_cap_io) a))\n", "      (ret r)))\n", "  (func h_rt_facts ((a val) (b val)) -> (val val val val val)\n", "    (attrs (effects read write alloc move hp trap div sync))\n", "    (block entry ((a val) (b val))\n", "      (= (f val) (call.rt (sym rt_b_f64_add) a b))\n", "      (= (fc val) (h.check (kind f64) f))\n", "      (= (s val) (call.rt (sym rt_b_f64_to_str) fc))\n", "      (= (sc val) (h.check (kind string) s))\n", "      (= (n val) (call.rt (sym rt_b_string_length) sc))\n", "      (= (nc val) (h.check (kind fix) n))\n", "      (= (m val) (call.rt (sym rt_b_make_map)))\n", "      (= (mc val) (h.check (kind map) m))\n", "      (= (y val) (call.rt (sym rt_b_sym) sc))\n", "      (= (yc val) (h.check (kind symbol) y))\n", "      (ret fc sc nc mc yc))))\n");
+    let h_src = concat("(air-module opt_h_test\n", "  (func h_facts ((a val) (b val)) -> (val)\n", "    (attrs (effects alloc trap))\n", "    (block entry ((a val) (b val))\n", "      (= (s val) (h.fx.add a b))\n", "      (= (s2 val) (h.check (kind fix) s))\n", "      (= (c0 b1) (h.is (kind fix) s2))\n", "      (br c0 ok dead))\n", "    (block ok ()\n", "      (= (p val) (h.cons s2 b))\n", "      (= (p2 val) (h.check (kind pair) p))\n", "      (= (np b1) (h.null? p2))\n", "      (br np dead ok2))\n", "    (block ok2 ()\n", "      (= (v val) (h.vec.new s2 b))\n", "      (= (v2 val) (h.check (kind vec) v))\n", "      (ret v2))\n", "    (block dead ()\n", "      (= (z val) (h.const (i 99)))\n", "      (ret z)))\n", "  (func h_refine_no_hoist ((x val)) -> (val)\n", "    (attrs (effects trap))\n", "    (block entry ((x val))\n", "      (= (c0 b1) (h.is (kind pair) x))\n", "      (br c0 then_b else_b))\n", "    (block then_b ()\n", "      (= (xr val) (h.refine x (fact (kind pair))))\n", "      (= (xc val) (h.check (kind pair) xr))\n", "      (ret xc))\n", "    (block else_b ()\n", "      (= (xe val) (h.check (kind pair) x))\n", "      (ret xe)))\n", "  (func h_caret_names ((x val)) -> (val)\n", "    (attrs (effects trap))\n", "    (block entry ((x val))\n", "      (= (^r b1) (h.null? x))\n", "      (= (r val) (h.cdr x))\n", "      (br ^r none some))\n", "    (block none ()\n", "      (= (e val) (h.const (i 0)))\n", "      (ret e))\n", "    (block some () (ret r)))\n", "  (func h_jt_join ((x val)) -> (val)\n", "    (attrs (effects trap))\n", "    (block entry ((x val))\n", "      (= (c0 b1) (h.is (kind pair) x))\n", "      (br c0 isp notp))\n", "    (block isp ()\n", "      (= (hd val) (h.car x))\n", "      (jump (join hd)))\n", "    (block notp ()\n", "      (= (nv val) (h.const nil))\n", "      (jump (join nv)))\n", "    (block join ((v val))\n", "      (= (z b1) (h.null? v))\n", "      (br z empty full))\n", "    (block empty ()\n", "      (= (e val) (h.const (i 0)))\n", "      (ret e))\n", "    (block full () (ret v)))\n", "  (func h_cc_chain ((x val)) -> (val)\n", "    (attrs (effects trap))\n", "    (block entry ((x val))\n", "      (= (r val) (h.cdr x))\n", "      (= (z b1) (h.null? r))\n", "      (br z none some))\n", "    (block none ()\n", "      (= (e val) (h.const (i 0)))\n", "      (ret e))\n", "    (block some ()\n", "      (= (a val) (h.car x))\n", "      (ret a)))\n", "  (func h_eq_facts ((x val) (y val)) -> (val)\n", "    (attrs (effects alloc trap))\n", "    (block entry ((x val) (y val))\n", "      (= (p val) (h.cons y y))\n", "      (= (e b1) (h.eq x p))\n", "      (br e same diff))\n", "    (block same ()\n", "      (= (a val) (h.car x))\n", "      (ret a))\n", "    (block diff () (ret y)))\n", "  (func h_gvn_diamond ((x val) (f b1)) -> (val val)\n", "    (block entry ((x val) (f b1))\n", "      (= (a val) (h.car x))\n", "      (br f yes no))\n", "    (block yes () (jump join))\n", "    (block no () (jump join))\n", "    (block join ()\n", "      (= (b val) (h.car x))\n", "      (ret a b)))\n", "  (func h_gvn_false ((x val)) -> (b1)\n", "    (block entry ((x val))\n", "      (= (a b1) (h.is (kind pair) x))\n", "      (br a yes no))\n", "    (block yes () (ret a))\n", "    (block no ()\n", "      (= (b b1) (h.is (kind pair) x))\n", "      (ret b)))\n", "  (func h_cfold_wrap ((x val)) -> (val)\n", "    (attrs (effects alloc trap))\n", "    (block entry ((x val))\n", "      (= (hi val) (h.const (i 1152921504606846975)))\n", "      (= (one val) (h.const (i 1)))\n", "      (= (w val) (h.fx.add hi one))\n", "      (= (big val) (h.add hi one))\n", "      (= (c0 b1) (h.fx.lt w one))\n", "      (br c0 yes_b no_b))\n", "    (block yes_b ()\n", "      (= (s val) (h.fx.add w big))\n", "      (ret s))\n", "    (block no_b ()\n", "      (ret big)))\n", "  (func h_catch_keep () -> (val)\n", "    (attrs (effects alloc move hp trap))\n", "    (block entry ()\n", "      (h.catch.enter (blk hnd))\n", "      (= (c b1) (h.eq nil nil))\n", "      (br c ok dead))\n", "    (block ok ()\n", "      (h.catch.exit)\n", "      (= (r val) (h.const (i 7)))\n", "      (ret r))\n", "    (block dead ()\n", "      (h.catch.exit)\n", "      (= (d val) (h.const (i 8)))\n", "      (ret d))\n", "    (block hnd ((hv val)) (attrs handler)\n", "      (ret hv)))\n", "  (func catch_leak ((x val)) -> (val)\n", "    (attrs (effects alloc move hp trap))\n", "    (block entry ((x val))\n", "      (h.catch.enter (blk hnd))\n", "      (= (r val) (call may_throw))\n", "      (= (xf val) (h.check (kind fix) x))\n", "      (h.catch.exit)\n", "      (ret xf))\n", "    (block hnd ((hv val)) (attrs handler)\n", "      (= (x2 val) (h.check (kind fix) x))\n", "      (ret x2)))\n", "  (func vec_subkind ((s val)) -> (b1)\n", "    (attrs (effects trap))\n", "    (block entry ((s val))\n", "      (= (v val) (h.check (kind vec) s))\n", "      (= (is_rf b1) (h.is (kind raw-f64-struct) v))\n", "      (ret is_rf)))\n", "  (func h_eq_t_sym () -> (b1 b1)\n", "    (block entry ()\n", "      (= (ct val) (h.const t))\n", "      (= (cst val) (h.const (sym t)))\n", "      (= (e1 b1) (h.eq ct cst))\n", "      (= (cfoo_u val) (h.const (sym FOO)))\n", "      (= (cfoo_l val) (h.const (sym foo)))\n", "      (= (e2 b1) (h.eq cfoo_u cfoo_l))\n", "      (ret e1 e2)))\n", "  (func h_inl_leaf ((x val)) -> (val)\n", "    (attrs (effects alloc trap))\n", "    (block entry ((x val))\n", "      (= (c1 val) (h.const (i 1)))\n", "      (= (r val) (h.fx.add x c1))\n", "      (ret r)))\n", "  (func h_inl_ret_nil ((x val)) -> (val)\n", "    (block entry ((x val))\n", "      (ret nil)))\n", "  (func h_inl_noinline ((x val)) -> (val)\n", "    (attrs noinline)\n", "    (block entry ((x val))\n", "      (ret x)))\n", "  (func h_inl_cap_io ((x val)) -> (val)\n", "    (attrs (caps io))\n", "    (block entry ((x val))\n", "      (ret x)))\n", "  (func h_inl_2blk ((x val)) -> (val)\n", "    (block entry ((x val))\n", "      (jump (done x)))\n", "    (block done ((y val))\n", "      (ret y)))\n", "  (func h_inl_diamond ((x val)) -> (val)\n", "    (block entry ((x val))\n", "      (= (c b1) (h.null? x))\n", "      (br c tb fb))\n", "    (block tb ()\n", "      (= (t0 val) (h.const (i 10)))\n", "      (jump (join t0)))\n", "    (block fb ()\n", "      (= (f0 val) (h.const (i 20)))\n", "      (jump (join f0)))\n", "    (block join ((res val))\n", "      (ret res)))\n", "  (func h_inl_loop ((x val)) -> (val)\n", "    (block entry ((x val))\n", "      (jump (hdr x)))\n", "    (block hdr ((v val))\n", "      (= (c b1) (h.null? v))\n", "      (br c done hdr_loop))\n", "    (block hdr_loop ()\n", "      (jump (hdr v)))\n", "    (block done ()\n", "      (ret x)))\n", "  (func h_inl_mv ((x val)) -> (val val)\n", "    (block entry ((x val))\n", "      (jump (done x)))\n", "    (block done ((y val))\n", "      (ret y x)))\n", "  (func h_inl_caller ((a val) (b val)) -> (val val)\n", "    (attrs (effects read write alloc move hp trap) (caps))\n", "    (block entry ((a val) (b val))\n", "      (= (r1 val) (call (sym h_inl_leaf) a))\n", "      (= (r2 val) (call (sym h_inl_ret_nil) nil))\n", "      (= (r3 val) (call (sym h_inl_noinline) r1))\n", "      (= (r4 val) (call (sym h_inl_2blk) r2))\n", "      (= (r5 val) (call (sym h_inl_diamond) r4))\n", "      (= (r6 val) (h.cons r3 r5))\n", "      (ret r6 r1)))\n", "  (func h_inl_rej_multi ((x val)) -> (val val)\n", "    (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((x val))\n", "      (= (a val) (call (sym h_inl_loop) x))\n", "      (= ((b val) (c val)) (call (sym h_inl_mv) a))\n", "      (ret b c)))\n", "  (func h_fxshr_add_fix ((x val)) -> (val val)\n", "    (attrs (effects trap))\n", "    (block entry ((x val))\n", "      (= (xf val) (h.check (kind fix) x))\n", "      (= (k1 val) (h.const (i 1)))\n", "      (= (sh val) (h.fx.shr xf k1))\n", "      (= (c1 val) (h.const (i 10)))\n", "      (= (c5 val) (h.const (i 5)))\n", "      (= (s1 val) (h.add sh c1))\n", "      (= (s2 val) (h.sub c5 sh))\n", "      (= (c2 val) (h.check (kind fix) s1))\n", "      (= (c3 val) (h.check (kind fix) s2))\n", "      (ret c2 c3)))\n", "  (func h_inl_self ((n val)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((n val))\n", "      (= (r val) (call (sym h_inl_self) n))\n", "      (ret r)))\n", "  (func h_inl_cap_ok ((a val)) -> (val)\n", "    (attrs (effects trap) (caps io))\n", "    (block entry ((a val))\n", "      (= (r val) (call (sym h_inl_cap_io) a))\n", "      (ret r)))\n", "  (func h_rt_facts ((a val) (b val)) -> (val val val val val)\n", "    (attrs (effects read write alloc move hp trap div sync))\n", "    (block entry ((a val) (b val))\n", "      (= (f val) (call.rt (sym rt_b_f64_add) a b))\n", "      (= (fc val) (h.check (kind f64) f))\n", "      (= (s val) (call.rt (sym rt_b_f64_to_str) fc))\n", "      (= (sc val) (h.check (kind string) s))\n", "      (= (n val) (call.rt (sym rt_b_string_length) sc))\n", "      (= (nc val) (h.check (kind fix) n))\n", "      (= (m val) (call.rt (sym rt_b_make_map)))\n", "      (= (mc val) (h.check (kind map) m))\n", "      (= (y val) (call.rt (sym rt_b_sym) sc))\n", "      (= (yc val) (h.check (kind symbol) y))\n", "      (ret fc sc nc mc yc))))\n");
     let hp = xa_air_parse_str(h_src);
     let hr = (if al_truthy(xa_air_err_p(hp)) { hp } else { xa_air_opt_h_mod(tail(hp)) });
     let hmod = (if al_truthy(xa_air_err_p(hr)) { None } else { tail(hr) });
@@ -8675,7 +9882,7 @@ pub fn xa_air_opt_selftest() -> Val {
     let fx_inst = (if fn_hf.is_none() { None } else { xa_air_opt_st_find_inst(fn_hf, "h.fx.add") });
     let cons_inst = (if fn_hf.is_none() { None } else { xa_air_opt_st_find_inst(fn_hf, "h.cons") });
     let vec_inst = (if fn_hf.is_none() { None } else { xa_air_opt_st_find_inst(fn_hf, "h.vec.new") });
-    let l_src = concat("(air-module opt_l_test\n", "  (func l_sr_tag0 ((x i64) (fv val fix)) -> (val val i64)\n", "    (attrs (effects trap))\n", "    (block entry ((x i64) (fv val fix))\n", "      (= (w0 i64) (l.val.bits fv))\n", "      (= (w1 i64) (l.mul x (i 8)))\n", "      (= (w2 i64) (l.add w0 w1))\n", "      (= (w3 i64) (l.add w2 (i 0)))\n", "      (= (fx0 val) (l.fix.word w3))\n", "      (= (rt1 i64) (l.val.bits fx0))\n", "      (= (rt2 val) (l.fix.word w0))\n", "      (= (dead i64) (l.add (i 10) (i 20)))\n", "      (= (cmp b1) (l.lt (i 3) (i 5)))\n", "      (br cmp pt deadb))\n", "    (block pt ()\n", "      (jump (done fx0 rt2 rt1)))\n", "    (block deadb ()\n", "      (= (z i64) (l.sdiv x (i 0)))\n", "      (ret fv fv x))\n", "    (block done ((r0 val) (r1 val) (r2 i64))\n", "      (ret r0 r1 r2)))\n", "  (func l_coalesce_ok ((a val) (b val) (c val)) -> (val)\n", "    (attrs (effects alloc move hp))\n", "    (block entry ((a val) (b val) (c val))\n", "      (= (p1 ptr) (l.alloc (i 24) (i 6152)))\n", "      (l.store (type val) p1 (i 8) a)\n", "      (l.store (type val) p1 (i 16) b)\n", "      (= (v1 val) (l.tag p1 (i 1)))\n", "      (= (p2 ptr) (l.alloc (i 24) (i 6152)))\n", "      (l.store (type val) p2 (i 8) v1)\n", "      (l.store (type val) p2 (i 16) c)\n", "      (= (v2 val) (l.tag p2 (i 1)))\n", "      (ret v2)))\n", "  (func l_coalesce_barrier ((a val) (b val) (d i64) (d2 i64)) -> (val)\n", "    (attrs (effects alloc move hp trap))\n", "    (block entry ((a val) (b val) (d i64) (d2 i64))\n", "      (= (p1 ptr) (l.alloc (i 24) (i 6152)))\n", "      (l.store (type val) p1 (i 8) a)\n", "      (l.store (type val) p1 (i 16) b)\n", "      (= (v1 val) (l.tag p1 (i 1)))\n", "      (= (q i64) (l.sdiv d d2))\n", "      (= (p2 ptr) (l.alloc (i 24) (i 6152)))\n", "      (l.store (type val) p2 (i 8) v1)\n", "      (l.store (type val) p2 (i 16) b)\n", "      (= (v2 val) (l.tag p2 (i 1)))\n", "      (ret v2)))\n", "  (func l_valbits_const ((x i64)) -> (i64)\n", "    (block entry ((x i64))\n", "      (= (c8 val) (h.const (i 8)))\n", "      (= (w8 i64) (l.val.bits c8))\n", "      (= (m i64) (l.mul x w8))\n", "      (= (c0 val) (h.const (i 0)))\n", "      (= (w0 i64) (l.val.bits c0))\n", "      (= (r i64) (l.add m w0))\n", "      (= (cn val) (h.const nil))\n", "      (= (wn i64) (l.val.bits cn))\n", "      (= (rn b1) (l.eq wn (i 7)))\n", "      (br rn then_b else_b))\n", "    (block then_b ()\n", "      (ret r))\n", "    (block else_b ()\n", "      (ret x)))\n", "  (func l_udivrem_sr ((x i64) (y i32)) -> (i64 i64 i64 i64 i64 i32)\n", "    (attrs (effects trap))\n", "    (block entry ((x i64) (y i32))\n", "      (= (q8 i64) (l.udiv x (i 8)))\n", "      (= (r8 i64) (l.urem x (i 8)))\n", "      (= (q3 i64) (l.udiv x (i 3)))\n", "      (= (r7 i64) (l.urem x (i 7)))\n", "      (= (q0 i64) (l.udiv x (i 0)))\n", "      (= (q32 i32) (l.udiv y (i 3)))\n", "      (ret q8 r8 q3 r7 q0 q32)))\n", "  (func l_cbr_select ((a f64) (b f64) (flag b1)) -> (i64)\n", "    (block entry ((a f64) (b f64) (flag b1))\n", "      (br flag fast slow))\n", "    (block fast ()\n", "      (= (c b1) (l.fcmp (sym ogt) a b))\n", "      (= (vt val) (h.const t))\n", "      (= (vn val) (h.const nil))\n", "      (= (s val) (l.select c vt vn))\n", "      (jump (join s)))\n", "    (block slow ()\n", "      (= (k b1) (l.fcmp (sym olt) a b))\n", "      (= (vt2 val) (h.const t))\n", "      (= (vn2 val) (h.const nil))\n", "      (= (sv val) (l.select k vt2 vn2))\n", "      (jump (join sv)))\n", "    (block join ((r0 val))\n", "      (= (bits i64) (l.val.bits r0))\n", "      (= (is_nil b1) (l.eq bits (i 7)))\n", "      (br is_nil f_blk t_blk))\n", "    (block t_blk ()\n", "      (ret (i 1)))\n", "    (block f_blk ()\n", "      (ret (i 0))))\n", "  (func l_cbr_keep_multi ((a f64) (b f64)) -> (val)\n", "    (block entry ((a f64) (b f64))\n", "      (= (c b1) (l.fcmp (sym ogt) a b))\n", "      (= (vt val) (h.const t))\n", "      (= (vn val) (h.const nil))\n", "      (= (s val) (l.select c vt vn))\n", "      (jump (join s)))\n", "    (block join ((r0 val))\n", "      (= (bits i64) (l.val.bits r0))\n", "      (= (is_nil b1) (l.eq bits (i 7)))\n", "      (br is_nil f_blk t_blk))\n", "    (block t_blk ()\n", "      (ret r0))\n", "    (block f_blk ()\n", "      (ret r0)))\n", "  (func l_tag_valbits_and7 () -> (i64)\n", "    (attrs (effects alloc move hp))\n", "    (block entry ()\n", "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n", "      (= (v val) (l.tag p (i 5)))\n", "      (= (b i64) (l.val.bits v))\n", "      (= (tg i64) (l.and b (i 7)))\n", "      (= (c b1) (l.eq tg (i 5)))\n", "      (br c ok bad))\n", "    (block ok ()\n", "      (ret tg))\n", "    (block bad ()\n", "      (ret (i 0))))\n", "  (func l_f64_box_fwd ((x f64)) -> (f64)\n", "    (attrs (effects read write alloc move hp))\n", "    (block entry ((x f64))\n", "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n", "      (l.store (type f64) p (i 8) x)\n", "      (= (v val) (l.tag p (i 5)))\n", "      (= (y f64) (l.load (type f64) v (i 3)))\n", "      (= (z f64) (l.fadd y x))\n", "      (ret z)))\n", "  (func l_f64_box_barrier ((x f64) (k i64)) -> (f64 val)\n", "    (attrs (effects read write alloc move hp))\n", "    (block entry ((x f64) (k i64))\n", "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n", "      (l.store (type f64) p (i 8) x)\n", "      (= (v val) (l.tag p (i 5)))\n", "      (= (p2 ptr) (l.alloc (i 16) (i 4312)))\n", "      (l.store (type i64) p2 (i 8) k)\n", "      (= (v2 val) (l.tag p2 (i 5)))\n", "      (= (y f64) (l.load (type f64) v (i 3)))\n", "      (ret y v2)))\n", "  (func l_sar_shl_61 ((b8 i8) (u i64)) -> (i64 i64)\n", "    (block entry ((b8 i8) (u i64))\n", "      (= (z i64) (l.zext (type i64) b8))\n", "      (= (s1 i64) (l.shl z (i 3)))\n", "      (= (r1 i64) (l.sar s1 (i 3)))\n", "      (= (s2 i64) (l.shl u (i 3)))\n", "      (= (r2 i64) (l.sar s2 (i 3)))\n", "      (ret r1 r2)))\n", "  (func l_masked_shifts ((x i64) (n i64) (w i32)) -> (i64 i32 i64)\n", "    (block entry ((x i64) (n i64) (w i32))\n", "      (= (m i64) (l.and (i 63) n))\n", "      (jump (shift)))\n", "    (block shift ()\n", "      (= (a i64) (l.shr x m))\n", "      (= (b i32) (l.sar w m))\n", "      (ret a b m)))\n", "  (func l_sdivrem_sr ((x i64) (fv val fix)) -> (i64 i64 i64 i64 i64 i64)\n", "    (attrs (effects trap))\n", "    (block entry ((x i64) (fv val fix))\n", "      (= (q2 i64) (l.sdiv x (i 2)))\n", "      (= (r4 i64) (l.srem x (i 4)))\n", "      (= (q3 i64) (l.sdiv x (i 3)))\n", "      (= (r7 i64) (l.srem x (i 7)))\n", "      (= (q1b i64) (l.sdiv x (i 1000000007)))\n", "      (= (wb i64) (l.val.bits fv))\n", "      (= (tg0 i64) (l.and wb (i 7)))\n", "      (ret q2 r4 q3 r7 q1b tg0)))\n", "  (func l_add_sub_reassoc ((x i64)) -> (i64 i64 i64 i64)\n", "    (block entry ((x i64))\n", "      (= (a1 i64) (l.add x (i 8)))\n", "      (= (a2 i64) (l.add a1 (i 16)))\n", "      (= (b1 i64) (l.add x (i 10)))\n", "      (= (b2 i64) (l.sub b1 (i 10)))\n", "      (= (c1 i64) (l.add x (i 5)))\n", "      (= (c2 i64) (l.sub c1 (i 12)))\n", "      (= (d1 i64) (l.add x (i 2000000000)))\n", "      (= (d2 i64) (l.add d1 (i 2000000000)))\n", "      (ret a2 b2 c2 d2)))\n", "  (func l_gvn_guard ((x i64) (n i64)) -> (i64)\n", "    (block entry ((x i64) (n i64))\n", "      (= (a b1) (l.ult x n))\n", "      (br a yes no))\n", "    (block yes ()\n", "      (= (yt b1) (l.ult x n))\n", "      (br yt (out (i 1)) wrong))\n", "    (block no ()\n", "      (= (nt b1) (l.ult x n))\n", "      (br nt wrong (out (i 2))))\n", "    (block wrong () (ret (i 3)))\n", "    (block out ((v i64)) (ret v)))\n", "  (func l_gvn_store ((p ptr)) -> (i64 i64)\n", "    (block entry ((p ptr))\n", "      (= (a i64) (l.load (type i64) p (i 0)))\n", "      (l.store (type i64) p (i 0) (i 42))\n", "      (= (b i64) (l.load (type i64) p (i 0)))\n", "      (ret a b)))\n", "  (func l_gvn_safepoint ((v val) (flag b1)) -> (i64 i64)\n", "    (block entry ((v val) (flag b1))\n", "      (= (a i64) (l.val.bits v))\n", "      (br flag call_arm join))\n", "    (block call_arm ()\n", "      (= (w val) (call.rt (sym rt_b_cons) v v))\n", "      (jump join))\n", "    (block join ()\n", "      (= (b i64) (l.val.bits v))\n", "      (ret a b)))\n", "  (func l_gvn_immutable ((v val (immutable))) -> (i64 i64)\n", "    (block entry ((v val (immutable)))\n", "      (= (a i64) (l.load.imm (type i64) v (i 0)))\n", "      (= (b i64) (l.load.imm (type i64) v (i 0)))\n", "      (ret a b)))\n", "  (func l_zext_cmp ((f b1)) -> (b1)\n", "    (block entry ((f b1))\n", "      (= (w i64) (l.zext (type i64) f))\n", "      (= (p b1) (l.eq (i 1) w))\n", "      (ret p)))\n", "  (func l_tag_cse_spred ((v val) (flag b1)) -> (i64 i64)\n", "    (block entry ((v val) (flag b1))\n", "      (= (b0 i64) (l.val.bits v))\n", "      (= (t0 i64) (l.and b0 (i 7)))\n", "      (br flag single_p other_p))\n", "    (block single_p ()\n", "      (= (b1 i64) (l.val.bits v))\n", "      (= (t1 i64) (l.and b1 (i 7)))\n", "      (jump (join t1)))\n", "    (block other_p ()\n", "      (jump (join t0)))\n", "    (block join ((jv i64))\n", "      (= (b2 i64) (l.val.bits v))\n", "      (ret jv b2)))\n", "  (func l_inv_bparam ((x val) (n i64)) -> (val i64)\n", "    (block entry ((x val) (n i64))\n", "      (jump (hdr x n)))\n", "    (block hdr ((px val) (pn i64)) (attrs loop-header)\n", "      (= (c b1) (l.gt pn (i 0)))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (n1 i64) (l.sub pn (i 1)))\n", "      (jump (hdr px n1)))\n", "    (block done ()\n", "      (ret px pn)))\n", "  (func l_merge_chain ((x i64)) -> (i64)\n", "    (block entry ((x i64))\n", "      (= (a i64) (l.add x (i 1)))\n", "      (jump (b1 a)))\n", "    (block b1 ((p1 i64))\n", "      (= (b i64) (l.add p1 (i 2)))\n", "      (jump (b2 b)))\n", "    (block b2 ((p2 i64))\n", "      (ret p2)))\n", "  (func l_merge_cold_split ((x i64) (f b1)) -> (i64)\n", "    (block entry ((x i64) (f b1))\n", "      (br f hot_b cold_pre))\n", "    (block hot_b ()\n", "      (jump cold_dst))\n", "    (block cold_pre ()\n", "      (ret x))\n", "    (block cold_dst () (attrs cold)\n", "      (ret (i 0))))\n", "  (func l_sc_imm_keep ((x val (immutable)) (v val)) -> (val)\n", "    (attrs (effects write) (caps))\n", "    (block entry ((x val (immutable)) (v val))\n", "      (jump (b1 x)))\n", "    (block b1 ((p val))\n", "      (l.store.wb p (i 8) v)\n", "      (ret p)))\n", "  (func l_sc_const_keep ((v val)) -> (val)\n", "    (attrs (effects write) (caps))\n", "    (block entry ((v val))\n", "      (= (c val) (h.const (i 0)))\n", "      (jump (b1 c)))\n", "    (block b1 ((p val))\n", "      (l.store.wb p (i 8) v)\n", "      (ret p)))\n", "  (func l_sc_hrefine_keep ((x val)) -> (val i64)\n", "    (attrs (effects) (caps))\n", "    (block entry ((x val))\n", "      (= (k i64) (l.val.bits x))\n", "      (jump b1))\n", "    (block b1 ()\n", "      (= (rx val) (h.refine x (fact fix)))\n", "      (ret rx k)))\n", "  (func l_sc_hcase_keep ((x val) (a i64) (b i64)) -> (i64)\n", "    (attrs (effects trap) (caps))\n", "    (block entry ((x val) (a i64) (b i64))\n", "      (h.case x (((i 1) (t1 b))) (default (t1 b)))\n", "      (jump (t1 a)))\n", "    (block t1 ((p i64))\n", "      (ret p)))\n", "  (func l_sc_lenof_rename ((x val) (base ptr)) -> (i64)\n", "    (attrs (effects read) (caps))\n", "    (block entry ((x val) (base ptr))\n", "      (jump (b1 x)))\n", "    (block b1 ((p val))\n", "      (= (n i64) (l.load (type i64) base (i 0)) (facts (len-of p)))\n", "      (ret n)))\n", "  (func l_sc_atomic_tag ((x val)) -> (i64)\n", "    (attrs (effects read sync) (caps))\n", "    (block entry ((x val))\n", "      (jump (b1 x)))\n", "    (block b1 ((p val (tag 1)))\n", "      (= (v i64) (l.load.acq (type i64) p (i 7)))\n", "      (ret v)))\n", "  (func l_sc_atomic_kind ((x val)) -> (i64)\n", "    (attrs (effects read sync) (caps))\n", "    (block entry ((x val))\n", "      (jump (b1 x)))\n", "    (block b1 ((p val (kind pair)))\n", "      (= (v i64) (l.load.acq (type i64) p (i 7)))\n", "      (ret v))))\n");
+    let l_src = concat("(air-module opt_l_test\n", "  (func l_sr_tag0 ((x i64) (fv val fix)) -> (val val i64)\n", "    (attrs (effects trap))\n", "    (block entry ((x i64) (fv val fix))\n", "      (= (w0 i64) (l.val.bits fv))\n", "      (= (w1 i64) (l.mul x (i 8)))\n", "      (= (w2 i64) (l.add w0 w1))\n", "      (= (w3 i64) (l.add w2 (i 0)))\n", "      (= (fx0 val) (l.fix.word w3))\n", "      (= (rt1 i64) (l.val.bits fx0))\n", "      (= (rt2 val) (l.fix.word w0))\n", "      (= (dead i64) (l.add (i 10) (i 20)))\n", "      (= (cmp b1) (l.lt (i 3) (i 5)))\n", "      (br cmp pt deadb))\n", "    (block pt ()\n", "      (jump (done fx0 rt2 rt1)))\n", "    (block deadb ()\n", "      (= (z i64) (l.sdiv x (i 0)))\n", "      (ret fv fv x))\n", "    (block done ((r0 val) (r1 val) (r2 i64))\n", "      (ret r0 r1 r2)))\n", "  (func l_coalesce_ok ((a val) (b val) (c val)) -> (val)\n", "    (attrs (effects alloc move hp))\n", "    (block entry ((a val) (b val) (c val))\n", "      (= (p1 ptr) (l.alloc (i 24) (i 6152)))\n", "      (l.store (type val) p1 (i 8) a)\n", "      (l.store (type val) p1 (i 16) b)\n", "      (= (v1 val) (l.tag p1 (i 1)))\n", "      (= (p2 ptr) (l.alloc (i 24) (i 6152)))\n", "      (l.store (type val) p2 (i 8) v1)\n", "      (l.store (type val) p2 (i 16) c)\n", "      (= (v2 val) (l.tag p2 (i 1)))\n", "      (ret v2)))\n", "  (func l_coalesce_barrier ((a val) (b val) (d i64) (d2 i64)) -> (val)\n", "    (attrs (effects alloc move hp trap))\n", "    (block entry ((a val) (b val) (d i64) (d2 i64))\n", "      (= (p1 ptr) (l.alloc (i 24) (i 6152)))\n", "      (l.store (type val) p1 (i 8) a)\n", "      (l.store (type val) p1 (i 16) b)\n", "      (= (v1 val) (l.tag p1 (i 1)))\n", "      (= (q i64) (l.sdiv d d2))\n", "      (= (p2 ptr) (l.alloc (i 24) (i 6152)))\n", "      (l.store (type val) p2 (i 8) v1)\n", "      (l.store (type val) p2 (i 16) b)\n", "      (= (v2 val) (l.tag p2 (i 1)))\n", "      (ret v2)))\n", "  (func l_valbits_const ((x i64)) -> (i64)\n", "    (block entry ((x i64))\n", "      (= (c8 val) (h.const (i 8)))\n", "      (= (w8 i64) (l.val.bits c8))\n", "      (= (m i64) (l.mul x w8))\n", "      (= (c0 val) (h.const (i 0)))\n", "      (= (w0 i64) (l.val.bits c0))\n", "      (= (r i64) (l.add m w0))\n", "      (= (cn val) (h.const nil))\n", "      (= (wn i64) (l.val.bits cn))\n", "      (= (rn b1) (l.eq wn (i 7)))\n", "      (br rn then_b else_b))\n", "    (block then_b ()\n", "      (ret r))\n", "    (block else_b ()\n", "      (ret x)))\n", "  (func l_udivrem_sr ((x i64) (y i32)) -> (i64 i64 i64 i64 i64 i32)\n", "    (attrs (effects trap))\n", "    (block entry ((x i64) (y i32))\n", "      (= (q8 i64) (l.udiv x (i 8)))\n", "      (= (r8 i64) (l.urem x (i 8)))\n", "      (= (q3 i64) (l.udiv x (i 3)))\n", "      (= (r7 i64) (l.urem x (i 7)))\n", "      (= (q0 i64) (l.udiv x (i 0)))\n", "      (= (q32 i32) (l.udiv y (i 3)))\n", "      (ret q8 r8 q3 r7 q0 q32)))\n", "  (func l_cbr_select ((a f64) (b f64) (flag b1)) -> (i64)\n", "    (block entry ((a f64) (b f64) (flag b1))\n", "      (br flag fast slow))\n", "    (block fast ()\n", "      (= (c b1) (l.fcmp (sym ogt) a b))\n", "      (= (vt val) (h.const t))\n", "      (= (vn val) (h.const nil))\n", "      (= (s val) (l.select c vt vn))\n", "      (jump (join s)))\n", "    (block slow ()\n", "      (= (k b1) (l.fcmp (sym olt) a b))\n", "      (= (vt2 val) (h.const t))\n", "      (= (vn2 val) (h.const nil))\n", "      (= (sv val) (l.select k vt2 vn2))\n", "      (jump (join sv)))\n", "    (block join ((r0 val))\n", "      (= (bits i64) (l.val.bits r0))\n", "      (= (is_nil b1) (l.eq bits (i 7)))\n", "      (br is_nil f_blk t_blk))\n", "    (block t_blk ()\n", "      (ret (i 1)))\n", "    (block f_blk ()\n", "      (ret (i 0))))\n", "  (func l_cbr_keep_multi ((a f64) (b f64)) -> (val)\n", "    (block entry ((a f64) (b f64))\n", "      (= (c b1) (l.fcmp (sym ogt) a b))\n", "      (= (vt val) (h.const t))\n", "      (= (vn val) (h.const nil))\n", "      (= (s val) (l.select c vt vn))\n", "      (jump (join s)))\n", "    (block join ((r0 val))\n", "      (= (bits i64) (l.val.bits r0))\n", "      (= (is_nil b1) (l.eq bits (i 7)))\n", "      (br is_nil f_blk t_blk))\n", "    (block t_blk ()\n", "      (ret r0))\n", "    (block f_blk ()\n", "      (ret r0)))\n", "  (func l_tag_valbits_and7 () -> (i64)\n", "    (attrs (effects alloc move hp))\n", "    (block entry ()\n", "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n", "      (= (v val) (l.tag p (i 5)))\n", "      (= (b i64) (l.val.bits v))\n", "      (= (tg i64) (l.and b (i 7)))\n", "      (= (c b1) (l.eq tg (i 5)))\n", "      (br c ok bad))\n", "    (block ok ()\n", "      (ret tg))\n", "    (block bad ()\n", "      (ret (i 0))))\n", "  (func l_f64_box_fwd ((x f64)) -> (f64)\n", "    (attrs (effects read write alloc move hp))\n", "    (block entry ((x f64))\n", "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n", "      (l.store (type f64) p (i 8) x)\n", "      (= (v val) (l.tag p (i 5)))\n", "      (= (y f64) (l.load (type f64) v (i 3)))\n", "      (= (z f64) (l.fadd y x))\n", "      (ret z)))\n", "  (func l_f64_box_barrier ((x f64) (k i64)) -> (f64 val)\n", "    (attrs (effects read write alloc move hp))\n", "    (block entry ((x f64) (k i64))\n", "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n", "      (l.store (type f64) p (i 8) x)\n", "      (= (v val) (l.tag p (i 5)))\n", "      (= (p2 ptr) (l.alloc (i 16) (i 4312)))\n", "      (l.store (type i64) p2 (i 8) k)\n", "      (= (v2 val) (l.tag p2 (i 5)))\n", "      (= (y f64) (l.load (type f64) v (i 3)))\n", "      (ret y v2)))\n", "  (func l_sar_shl_61 ((b8 i8) (u i64)) -> (i64 i64)\n", "    (block entry ((b8 i8) (u i64))\n", "      (= (z i64) (l.zext (type i64) b8))\n", "      (= (s1 i64) (l.shl z (i 3)))\n", "      (= (r1 i64) (l.sar s1 (i 3)))\n", "      (= (s2 i64) (l.shl u (i 3)))\n", "      (= (r2 i64) (l.sar s2 (i 3)))\n", "      (ret r1 r2)))\n", "  (func l_masked_shifts ((x i64) (n i64) (w i32)) -> (i64 i32 i64)\n", "    (block entry ((x i64) (n i64) (w i32))\n", "      (= (m i64) (l.and (i 63) n))\n", "      (jump (shift)))\n", "    (block shift ()\n", "      (= (a i64) (l.shr x m))\n", "      (= (b i32) (l.sar w m))\n", "      (ret a b m)))\n", "  (func l_sdivrem_sr ((x i64) (fv val fix)) -> (i64 i64 i64 i64 i64 i64)\n", "    (attrs (effects trap))\n", "    (block entry ((x i64) (fv val fix))\n", "      (= (q2 i64) (l.sdiv x (i 2)))\n", "      (= (r4 i64) (l.srem x (i 4)))\n", "      (= (q3 i64) (l.sdiv x (i 3)))\n", "      (= (r7 i64) (l.srem x (i 7)))\n", "      (= (q1b i64) (l.sdiv x (i 1000000007)))\n", "      (= (wb i64) (l.val.bits fv))\n", "      (= (tg0 i64) (l.and wb (i 7)))\n", "      (ret q2 r4 q3 r7 q1b tg0)))\n", "  (func l_add_sub_reassoc ((x i64)) -> (i64 i64 i64 i64)\n", "    (block entry ((x i64))\n", "      (= (a1 i64) (l.add x (i 8)))\n", "      (= (a2 i64) (l.add a1 (i 16)))\n", "      (= (b1 i64) (l.add x (i 10)))\n", "      (= (b2 i64) (l.sub b1 (i 10)))\n", "      (= (c1 i64) (l.add x (i 5)))\n", "      (= (c2 i64) (l.sub c1 (i 12)))\n", "      (= (d1 i64) (l.add x (i 2000000000)))\n", "      (= (d2 i64) (l.add d1 (i 2000000000)))\n", "      (ret a2 b2 c2 d2)))\n", "  (func l_gvn_guard ((x i64) (n i64)) -> (i64)\n", "    (block entry ((x i64) (n i64))\n", "      (= (a b1) (l.ult x n))\n", "      (br a yes no))\n", "    (block yes ()\n", "      (= (yt b1) (l.ult x n))\n", "      (br yt (out (i 1)) wrong))\n", "    (block no ()\n", "      (= (nt b1) (l.ult x n))\n", "      (br nt wrong (out (i 2))))\n", "    (block wrong () (ret (i 3)))\n", "    (block out ((v i64)) (ret v)))\n", "  (func l_gvn_valload ((v val)) -> (i64 i64)\n", "    (block entry ((v val))\n", "      (= (a i64) (l.load (type i64) v (i -5)))\n", "      (= (b i64) (l.load (type i64) v (i -5)))\n", "      (ret a b)))\n", "  (func l_jt_noparam ((x i64)) -> (i64)\n", "    (block entry ((x i64))\n", "      (= (c b1) (l.eq x (i 7)))\n", "      (br c pa j))\n", "    (block pa ()\n", "      (= (y i64) (l.add x (i 1)))\n", "      (= (e b1) (l.eq y (i 9)))\n", "      (br e out j))\n", "    (block out () (ret y))\n", "    (block j ()\n", "      (= (d b1) (l.eq x (i 7)))\n", "      (br d yes no))\n", "    (block yes () (ret (i 1)))\n", "    (block no () (ret (i 2))))\n", "  (func l_gvn_store ((p ptr)) -> (i64 i64)\n", "    (block entry ((p ptr))\n", "      (= (a i64) (l.load (type i64) p (i 0)))\n", "      (l.store (type i64) p (i 0) (i 42))\n", "      (= (b i64) (l.load (type i64) p (i 0)))\n", "      (ret a b)))\n", "  (func l_gvn_safepoint ((v val) (flag b1)) -> (i64 i64)\n", "    (block entry ((v val) (flag b1))\n", "      (= (a i64) (l.val.bits v))\n", "      (br flag call_arm join))\n", "    (block call_arm ()\n", "      (= (w val) (call.rt (sym rt_b_cons) v v))\n", "      (jump join))\n", "    (block join ()\n", "      (= (b i64) (l.val.bits v))\n", "      (ret a b)))\n", "  (func l_gvn_immutable ((v val (immutable))) -> (i64 i64)\n", "    (block entry ((v val (immutable)))\n", "      (= (a i64) (l.load.imm (type i64) v (i 0)))\n", "      (= (b i64) (l.load.imm (type i64) v (i 0)))\n", "      (ret a b)))\n", "  (func l_zext_cmp ((f b1)) -> (b1)\n", "    (block entry ((f b1))\n", "      (= (w i64) (l.zext (type i64) f))\n", "      (= (p b1) (l.eq (i 1) w))\n", "      (ret p)))\n", "  (func l_tag_cse_spred ((v val) (flag b1)) -> (i64 i64)\n", "    (block entry ((v val) (flag b1))\n", "      (= (b0 i64) (l.val.bits v))\n", "      (= (t0 i64) (l.and b0 (i 7)))\n", "      (br flag single_p other_p))\n", "    (block single_p ()\n", "      (= (b1 i64) (l.val.bits v))\n", "      (= (t1 i64) (l.and b1 (i 7)))\n", "      (jump (join t1)))\n", "    (block other_p ()\n", "      (jump (join t0)))\n", "    (block join ((jv i64))\n", "      (= (b2 i64) (l.val.bits v))\n", "      (ret jv b2)))\n", "  (func l_inv_bparam ((x val) (n i64)) -> (val i64)\n", "    (block entry ((x val) (n i64))\n", "      (jump (hdr x n)))\n", "    (block hdr ((px val) (pn i64)) (attrs loop-header)\n", "      (= (c b1) (l.gt pn (i 0)))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (n1 i64) (l.sub pn (i 1)))\n", "      (jump (hdr px n1)))\n", "    (block done ()\n", "      (ret px pn)))\n", "  (func l_merge_chain ((x i64)) -> (i64)\n", "    (block entry ((x i64))\n", "      (= (a i64) (l.add x (i 1)))\n", "      (jump (b1 a)))\n", "    (block b1 ((p1 i64))\n", "      (= (b i64) (l.add p1 (i 2)))\n", "      (jump (b2 b)))\n", "    (block b2 ((p2 i64))\n", "      (ret p2)))\n", "  (func l_merge_cold_split ((x i64) (f b1)) -> (i64)\n", "    (block entry ((x i64) (f b1))\n", "      (br f hot_b cold_pre))\n", "    (block hot_b ()\n", "      (jump cold_dst))\n", "    (block cold_pre ()\n", "      (ret x))\n", "    (block cold_dst () (attrs cold)\n", "      (ret (i 0))))\n", "  (func l_sc_imm_keep ((x val (immutable)) (v val)) -> (val)\n", "    (attrs (effects write) (caps))\n", "    (block entry ((x val (immutable)) (v val))\n", "      (jump (b1 x)))\n", "    (block b1 ((p val))\n", "      (l.store.wb p (i 8) v)\n", "      (ret p)))\n", "  (func l_sc_const_keep ((v val)) -> (val)\n", "    (attrs (effects write) (caps))\n", "    (block entry ((v val))\n", "      (= (c val) (h.const (i 0)))\n", "      (jump (b1 c)))\n", "    (block b1 ((p val))\n", "      (l.store.wb p (i 8) v)\n", "      (ret p)))\n", "  (func l_sc_hrefine_keep ((x val)) -> (val i64)\n", "    (attrs (effects) (caps))\n", "    (block entry ((x val))\n", "      (= (k i64) (l.val.bits x))\n", "      (jump b1))\n", "    (block b1 ()\n", "      (= (rx val) (h.refine x (fact fix)))\n", "      (ret rx k)))\n", "  (func l_sc_hcase_keep ((x val) (a i64) (b i64)) -> (i64)\n", "    (attrs (effects trap) (caps))\n", "    (block entry ((x val) (a i64) (b i64))\n", "      (h.case x (((i 1) (t1 b))) (default (t1 b)))\n", "      (jump (t1 a)))\n", "    (block t1 ((p i64))\n", "      (ret p)))\n", "  (func l_sc_lenof_rename ((x val) (base ptr)) -> (i64)\n", "    (attrs (effects read) (caps))\n", "    (block entry ((x val) (base ptr))\n", "      (jump (b1 x)))\n", "    (block b1 ((p val))\n", "      (= (n i64) (l.load (type i64) base (i 0)) (facts (len-of p)))\n", "      (ret n)))\n", "  (func l_sc_atomic_tag ((x val)) -> (i64)\n", "    (attrs (effects read sync) (caps))\n", "    (block entry ((x val))\n", "      (jump (b1 x)))\n", "    (block b1 ((p val (tag 1)))\n", "      (= (v i64) (l.load.acq (type i64) p (i 7)))\n", "      (ret v)))\n", "  (func l_sc_atomic_kind ((x val)) -> (i64)\n", "    (attrs (effects read sync) (caps))\n", "    (block entry ((x val))\n", "      (jump (b1 x)))\n", "    (block b1 ((p val (kind pair)))\n", "      (= (v i64) (l.load.acq (type i64) p (i 7)))\n", "      (ret v))))\n");
     let lp = xa_air_parse_str(l_src);
     let lr = (if al_truthy(xa_air_err_p(lp)) { lp } else { xa_air_opt_l_mod(tail(lp)) });
     let lmod = (if al_truthy(xa_air_err_p(lr)) { None } else { tail(lr) });
@@ -8701,6 +9908,12 @@ pub fn xa_air_opt_selftest() -> Val {
     let fn_gvs = (if lmod.is_none() { None } else { xa_air_opt_st_find_fn(lmod, "l_gvn_store") });
     let fn_gva = (if lmod.is_none() { None } else { xa_air_opt_st_find_fn(lmod, "l_gvn_safepoint") });
     let fn_gvi = (if lmod.is_none() { None } else { xa_air_opt_st_find_fn(lmod, "l_gvn_immutable") });
+    let fn_jtj = (if hmod.is_none() { None } else { xa_air_opt_st_find_fn(hmod, "h_jt_join") });
+    let fn_crt = (if hmod.is_none() { None } else { xa_air_opt_st_find_fn(hmod, "h_caret_names") });
+    let fn_ccc = (if hmod.is_none() { None } else { xa_air_opt_st_find_fn(hmod, "h_cc_chain") });
+    let fn_eqf = (if hmod.is_none() { None } else { xa_air_opt_st_find_fn(hmod, "h_eq_facts") });
+    let fn_gvv = (if lmod.is_none() { None } else { xa_air_opt_st_find_fn(lmod, "l_gvn_valload") });
+    let fn_jtl = (if lmod.is_none() { None } else { xa_air_opt_st_find_fn(lmod, "l_jt_noparam") });
     let fn_zb = (if lmod.is_none() { None } else { xa_air_opt_st_find_fn(lmod, "l_zext_cmp") });
     let fn_invp = (if lmod.is_none() { None } else { xa_air_opt_st_find_fn(lmod, "l_inv_bparam") });
     let fn_mch = (if lmod.is_none() { None } else { xa_air_opt_st_find_fn(lmod, "l_merge_chain") });
@@ -8948,6 +10161,34 @@ pub fn xa_air_opt_selftest() -> Val {
         xa_air_opt_st_check((if al_truthy(fn_gvs) { (xa_air_opt_st_count_op(fn_gvs, "l.load") == 2) } else { None }), "l-gvn-mutable-load"),
         xa_air_opt_st_check((if al_truthy(fn_gva) { (xa_air_opt_st_count_op(fn_gva, "l.val.bits") == 2) } else { None }), "l-gvn-safepoint-arm"),
         xa_air_opt_st_check((if al_truthy(fn_gvi) { (xa_air_opt_st_count_op(fn_gvi, "l.load.imm") == 1) } else { None }), "l-gvn-immutable-load"),
+        xa_air_opt_st_check(if al_truthy(fn_jtj) {
+            (
+                (xa_air_opt_st_jump_target(fn_jtj, "notp") == "empty") &&
+                (xa_air_opt_st_count_op(fn_jtj, "h.null?") == 1)
+            )
+        } else {
+            None
+        }, "h-jt-decided-nil-edge"),
+        xa_air_opt_st_check(if al_truthy(fn_ccc) {
+            (xa_air_opt_st_count_attr(fn_ccc, "h.car", "k0", "pair") == 1)
+        } else {
+            None
+        }, "h-cdr-non-nil-pair-src"),
+        xa_air_opt_st_check(if al_truthy(fn_eqf) {
+            (xa_air_opt_st_count_attr(fn_eqf, "h.car", "k0", "pair") == 1)
+        } else {
+            None
+        }, "h-eq-edge-shares-facts"),
+        xa_air_opt_st_check((if al_truthy(fn_gvv) { (xa_air_opt_st_count_op(fn_gvv, "l.load") == 1) } else { None }), "l-gvn-val-base-load"),
+        xa_air_opt_st_check(if al_truthy(fn_jtl) {
+            (xa_air_fn_blkidx(fn_jtl).get("j").is_none() && (xa_air_opt_st_count_op(fn_jtl, "l.eq") == 2))
+        } else {
+            None
+        }, "l-jt-paramless-join"),
+        xa_air_opt_st_check((if al_truthy(fn_crt) { (xa_air_opt_st_count_op(fn_crt, "h.cdr") == 1) } else { None }), "h-caret-ssa-names"),
+        xa_air_opt_st_check(xa_air_opt_st_jt_bigint_p(), "jt-bigint-words"),
+        xa_air_opt_st_check(xa_air_opt_st_jt_fix_word_p(), "jt-fix-word-masks"),
+        xa_air_opt_st_check(xa_air_opt_st_jt_narrow_p(), "jt-narrow-int-no-fold"),
         xa_air_opt_st_check(if al_truthy(fn_zb) {
             ((xa_air_opt_st_count_op(fn_zb, "l.zext") == 0) && (xa_air_opt_st_count_op(fn_zb, "l.eq") == 0))
         } else {
