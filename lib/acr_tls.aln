@@ -169,8 +169,24 @@
         (not (null (parse-ipv4-bytes s)))
         (not (null (parse-ipv6-bytes s)))))
 
-  ;; Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
-  (def- hostname-pattern-match ((host str) (pattern str)) -> bool
+  ;; Match one RFC 6125 DNS identity (exact or single left-most wildcard), rejecting IP literals and NULs.
+  (def- hostname-dns-pattern-match ((host str) (pattern str)) -> bool
+    (cond
+      ((or (fx= (len host) 0) (fx= (len pattern) 0)
+           (fx>= (bytes-find-byte host 0 0) 0) (fx>= (bytes-find-byte pattern 0 0) 0)
+           (hostname-ip-literal host) (hostname-ip-literal pattern)) nil)
+      ((not (and (fx> (len pattern) 2) (fx= (byte pattern 0) 42) (fx= (byte pattern 1) 46)))
+       (dns-equal host pattern))
+      (t
+       (let* ((suffix (sub pattern 1 (len pattern)))
+              (dot2 (bytes-find-byte suffix 1 46))
+              (split (bytes-find-byte host 0 46)))
+         (and (fx>= dot2 0) (fx> split 0)
+              (fx= (fx- (len host) split) (len suffix))
+              (dns-equal (sub host split (len host)) suffix))))))
+
+  ;; Match one IPv4 or IPv6 literal against a presented iPAddress SAN string.
+  (def- hostname-ip-pattern-match ((host str) (pattern str)) -> bool
     (cond
       ((or (fx= (len host) 0) (fx= (len pattern) 0)
            (fx>= (bytes-find-byte host 0 0) 0) (fx>= (bytes-find-byte pattern 0 0) 0)) nil)
@@ -182,27 +198,41 @@
        (let ((hb (parse-ipv4-bytes host))
              (pb (parse-ipv4-bytes pattern)))
          (and (not (null hb)) (not (null pb)) (equal hb pb))))
-      ((not (and (fx> (len pattern) 2) (fx= (byte pattern 0) 42) (fx= (byte pattern 1) 46)))
-       (dns-equal host pattern))
-      ((hostname-ip-literal host) nil)
-      (t
-       (let* ((suffix (sub pattern 1 (len pattern)))
-              (dot2 (bytes-find-byte suffix 1 46))
-              (split (bytes-find-byte host 0 46)))
-         (and (fx>= dot2 0) (fx> split 0)
-              (fx= (fx- (len host) split) (len suffix))
-              (dns-equal (sub host split (len host)) suffix))))))
+      (t nil)))
+
+  ;; Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
+  (def- hostname-pattern-match ((host str) (pattern str)) -> bool
+    (if (hostname-ip-literal host)
+      (hostname-ip-pattern-match host pattern)
+      (hostname-dns-pattern-match host pattern)))
+
+  ;; Match an endpoint against typed SAN dNSName and iPAddress lists per RFC 6125 section 6.4.4.
+  (def- x509-endpoint-match ((host str) (san-dns (list str)) (san-ips (list str))
+                              (common-name str) (san-present bool)) -> bool
+    (cond
+      ((hostname-ip-literal host) (hostname-ip-any-match host san-ips))
+      (san-present (hostname-dns-any-match host san-dns))
+      (t (hostname-dns-pattern-match host common-name))))
 
   ;; Match a host against SAN identities, falling back to CN only when SAN is absent.
   (def acr-tls-hostname-match ((host str) (san-names (list str)) (common-name str) (san-present bool)) -> bool
-    (if san-present (hostname-any-match host san-names)
-      (hostname-pattern-match host common-name)))
+    (cond
+      ((hostname-ip-literal host)
+       (and san-present (hostname-ip-any-match host san-names)))
+      (san-present (hostname-dns-any-match host san-names))
+      (t (hostname-dns-pattern-match host common-name))))
 
-  ;; Match a host against any presented SAN identity.
-  (def- hostname-any-match ((host str) (names (list str))) -> bool
+  ;; Match a DNS host against any presented dNSName SAN identity.
+  (def- hostname-dns-any-match ((host str) (names (list str))) -> bool
     (and (not (null names))
-         (or (hostname-pattern-match host (car names))
-             (hostname-any-match host (cdr names)))))
+         (or (hostname-dns-pattern-match host (car names))
+             (hostname-dns-any-match host (cdr names)))))
+
+  ;; Match an IP literal against any presented iPAddress SAN identity.
+  (def- hostname-ip-any-match ((host str) (names (list str))) -> bool
+    (and (not (null names))
+         (or (hostname-ip-pattern-match host (car names))
+             (hostname-ip-any-match host (cdr names)))))
 
   ;; Decode one Base64 character, returning -1 for whitespace and -2 for invalid input.
   (def- base64-value ((c i64)) -> i64
@@ -1754,15 +1784,17 @@
 
   ;; Parsed extension state accumulated while walking an Extensions sequence.
   (struct X509Extensions
-    (san-names (list str)) (san-present bool) (is-ca bool) (path-len i64)
-    (key-usage-present bool) (key-cert-sign bool))
+    (san-dns-names (list str)) (san-ip-names (list str)) (san-present bool) (is-ca bool) (path-len i64)
+    (key-usage-present bool) (key-cert-sign bool) (digital-signature bool)
+    (eku-server-auth bool))
 
   ;; Parsed certificate fields required by path and endpoint validation.
   (struct X509Certificate
     (der str) (tbs str) (sig-alg sym) (signature str)
     (issuer str) (subject str) (not-before i64) (not-after i64)
-    (common-name str) (san-names (list str)) (san-present bool)
+    (common-name str) (san-dns-names (list str)) (san-ip-names (list str)) (san-present bool)
     (is-ca bool) (path-len i64) (key-usage-present bool) (key-cert-sign bool)
+    (digital-signature bool) (eku-server-auth bool)
     (public-key X509PublicKey))
 
   ;; Compare an OID value against its compact DER value octets.
@@ -1806,7 +1838,8 @@
     (let* ((alg (der-read-tlv buf (nth 1 spki) (nth 2 spki)))
            (bits (if (null alg) nil (der-read-tlv buf (nth 3 alg) (nth 2 spki)))))
       (if (or (null alg) (null bits) (not (fx= (nth 0 alg) 48))
-              (not (fx= (nth 0 bits) 3)) (not (fx= (byte buf (nth 1 bits)) 0))
+              (not (fx= (nth 0 bits) 3)) (fx<= (nth 2 bits) (nth 1 bits))
+              (not (fx= (byte buf (nth 1 bits)) 0))
               (not (fx= (nth 3 bits) (nth 2 spki)))) nil
         (let* ((oid (der-read-tlv buf (nth 1 alg) (nth 2 alg)))
                (key (sub buf (fx+ (nth 1 bits) 1) (nth 2 bits))))
@@ -1845,13 +1878,12 @@
                    (n-len (fx- (nth 2 nt) n-start)))
               (if (or (null e)
                     (not (fx= (nth 0 nt) 2))
-                    (fx= (nth 1 nt) (nth 2 nt))
-                    (not (fx= (byte wire (nth 1 nt)) 0))
-                    (not (fx= (fxand (byte wire n-start) 128) 128))
-                    (fx= (fx- (nth 2 nt) (nth 1 nt)) 1)
-                    (fx= (fxand (byte wire (fx+ (nth 1 nt) 1)) 128) 0)
                     (fx< n-len 256)
                     (fx> n-len 512)
+                    (fx<= (fx- (nth 2 nt) (nth 1 nt)) 1)
+                    (not (fx= (byte wire (nth 1 nt)) 0))
+                    (not (fx= (fxand (byte wire n-start) 128) 128))
+                    (fx= (fxand (byte wire (fx+ (nth 1 nt) 1)) 128) 0)
                     (fx<= e 1)
                     (fx= (fxand e 1) 0))
                 nil
@@ -1932,31 +1964,59 @@
                   (sub buf (nth 1 val) (nth 2 val))
                   (x509-name-cn buf name (nth 3 setv))))))))))
 
-  ;; Default extension state: SANs, SAN-presence, CA, pathLen, KU-presence and keyCertSign.
+  ;; Default extension state: DNS/IP SANs, SAN-presence, CA, pathLen, KU, keyCertSign, digitalSignature, EKU.
   (def- x509-extension-defaults () -> X509Extensions
-    (make-x509extensions nil nil nil -1 nil nil))
+    (make-x509extensions nil nil nil nil -1 nil nil nil t))
 
-  ;; Decode dNSName and IPv4/IPv6 iPAddress GeneralNames, returning (cons t names) or nil on malformed SAN DER.
-  (def- x509-san-loop ((buf str) (off i64) (end i64) (acc (list str))) -> (? (pair bool (list str)))
+  ;; Decode dNSName and IPv4/IPv6 iPAddress GeneralNames into typed lists, or nil on malformed SAN DER.
+  (def- x509-san-loop ((buf str) (off i64) (end i64) (dns-acc (list str)) (ip-acc (list str)))
+    -> (? (pair (list str) (list str)))
     (if (fx= off end)
-      (cons t (reverse acc))
+      (cons (reverse dns-acc) (reverse ip-acc))
       (let ((name (der-read-tlv buf off end)))
         (cond
           ((null name) nil)
           ((fx= (nth 0 name) 130)
-           (x509-san-loop buf (nth 3 name) end (cons (sub buf (nth 1 name) (nth 2 name)) acc)))
+           (x509-san-loop buf (nth 3 name) end (cons (sub buf (nth 1 name) (nth 2 name)) dns-acc) ip-acc))
           ((fx= (nth 0 name) 135)
            (let ((n (fx- (nth 2 name) (nth 1 name))))
              (cond
                ((fx= n 4)
-                (x509-san-loop buf (nth 3 name) end
+                (x509-san-loop buf (nth 3 name) end dns-acc
                   (cons (cat (str (byte buf (nth 1 name))) "." (str (byte buf (fx+ (nth 1 name) 1))) "."
-                             (str (byte buf (fx+ (nth 1 name) 2))) "." (str (byte buf (fx+ (nth 1 name) 3)))) acc)))
+                             (str (byte buf (fx+ (nth 1 name) 2))) "." (str (byte buf (fx+ (nth 1 name) 3)))) ip-acc)))
                ((fx= n 16)
-                (x509-san-loop buf (nth 3 name) end
-                  (cons (format-ipv6-hex (sub buf (nth 1 name) (nth 2 name)) 0 nil) acc)))
+                (x509-san-loop buf (nth 3 name) end dns-acc
+                  (cons (format-ipv6-hex (sub buf (nth 1 name) (nth 2 name)) 0 nil) ip-acc)))
                (t nil))))
-          (t (x509-san-loop buf (nth 3 name) end acc))))))
+          (t (x509-san-loop buf (nth 3 name) end dns-acc ip-acc))))))
+
+  ;; Validate X.690 DER OID value octets: non-empty, terminated, no leading 0x80 subidentifier padding.
+  (def- der-oid-valid-loop ((buf str) (off i64) (end i64) (at-start bool)) -> bool
+    (if (fx>= off end)
+      at-start
+      (let ((b (byte buf off)))
+        (cond
+          ((and at-start (fx= b 128)) nil)
+          ((fx>= b 128) (der-oid-valid-loop buf (fx+ off 1) end nil))
+          (t (der-oid-valid-loop buf (fx+ off 1) end t))))))
+
+  ;; Validate all EKU OID TLVs in a SEQUENCE and return (cons t has-server-auth), or nil on malformed DER.
+  (def- x509-eku-walk ((buf str) (off i64) (end i64) (found bool)) -> (? (pair bool bool))
+    (if (fx>= off end)
+      (cons t found)
+      (let ((tlv (der-read-tlv buf off end)))
+        (if (or (null tlv) (not (fx= (nth 0 tlv) 6))
+                (fx>= (nth 1 tlv) (nth 2 tlv))
+                (not (der-oid-valid-loop buf (nth 1 tlv) (nth 2 tlv) t)))
+          nil
+          (let* ((ov (sub buf (nth 1 tlv) (nth 2 tlv)))
+                 (hit (or found
+                          (equal ov (cat (bytes-byte 43) (bytes-byte 6) (bytes-byte 1)
+                                         (bytes-byte 5) (bytes-byte 5) (bytes-byte 7)
+                                         (bytes-byte 3) (bytes-byte 1)))
+                          (equal ov (cat (bytes-byte 85) (bytes-byte 29) (bytes-byte 37) (bytes-byte 0))))))
+            (x509-eku-walk buf (nth 3 tlv) end hit))))))
 
   ;; Apply one recognized X.509 extension to the path-validation state.
   (def- x509-apply-extension ((buf str) (ext (list i64)) (state X509Extensions)) -> (? X509Extensions)
@@ -1972,20 +2032,48 @@
             ((equal ov (cat (bytes-byte 85) (bytes-byte 29) (bytes-byte 17)))
              (let ((seq (der-read-tlv buf inner-start inner-end)))
                (if (or (null seq) (not (fx= (nth 0 seq) 48)) (not (fx= (nth 3 seq) inner-end))) nil
-                 (let ((parsed (x509-san-loop buf (nth 1 seq) (nth 2 seq) nil)))
+                 (let ((parsed (x509-san-loop buf (nth 1 seq) (nth 2 seq) nil nil)))
                    (if (null parsed)
                      nil
-                     (make-x509extensions (cdr parsed) t (x509extensions-is-ca state) (x509extensions-path-len state)
-                       (x509extensions-key-usage-present state) (x509extensions-key-cert-sign state)))))))
+                     (make-x509extensions (car parsed) (cdr parsed) t (x509extensions-is-ca state)
+                       (x509extensions-path-len state)
+                       (x509extensions-key-usage-present state) (x509extensions-key-cert-sign state)
+                       (x509extensions-digital-signature state) (x509extensions-eku-server-auth state)))))))
             ((equal ov (cat (bytes-byte 85) (bytes-byte 29) (bytes-byte 19)))
              (x509-parse-basic-constraints buf inner-start inner-end state))
+            ((equal ov (cat (bytes-byte 85) (bytes-byte 29) (bytes-byte 30)))
+             nil)
             ((equal ov (cat (bytes-byte 85) (bytes-byte 29) (bytes-byte 15)))
              (let ((bits (der-read-tlv buf inner-start inner-end)))
-               (if (or (null bits) (not (fx= (nth 0 bits) 3))
-                       (fx< (fx- (nth 2 bits) (nth 1 bits)) 2)) nil
-                 (make-x509extensions (x509extensions-san-names state) (x509extensions-san-present state)
-                   (x509extensions-is-ca state) (x509extensions-path-len state) t
-                   (not (fx= (fxand (byte buf (fx+ (nth 1 bits) 1)) 4) 0))))))
+               (if (or (null bits) (not (fx= (nth 0 bits) 3)) (not (fx= (nth 3 bits) inner-end))
+                       (fx< (fx- (nth 2 bits) (nth 1 bits)) 2))
+                 nil
+                 (let ((unused (byte buf (nth 1 bits)))
+                       (last (byte buf (fx- (nth 2 bits) 1)))
+                       (b0 (byte buf (fx+ (nth 1 bits) 1))))
+                   (if (or (fx> unused 7)
+                           (not (fx= (fxand last (fx- (fxshl 1 unused) 1)) 0))
+                           (fx= (fxand last (fxshl 1 unused)) 0))
+                     nil
+                     (make-x509extensions (x509extensions-san-dns-names state) (x509extensions-san-ip-names state)
+                       (x509extensions-san-present state)
+                       (x509extensions-is-ca state) (x509extensions-path-len state) t
+                       (not (fx= (fxand b0 4) 0))
+                       (not (fx= (fxand b0 128) 0))
+                       (x509extensions-eku-server-auth state)))))))
+            ((equal ov (cat (bytes-byte 85) (bytes-byte 29) (bytes-byte 37)))
+             (let ((seq (der-read-tlv buf inner-start inner-end)))
+               (if (or (null seq) (not (fx= (nth 0 seq) 48)) (not (fx= (nth 3 seq) inner-end))
+                       (fx>= (nth 1 seq) (nth 2 seq)))
+                 nil
+                 (let ((ek (x509-eku-walk buf (nth 1 seq) (nth 2 seq) nil)))
+                   (if (null ek)
+                     nil
+                     (make-x509extensions (x509extensions-san-dns-names state) (x509extensions-san-ip-names state)
+                       (x509extensions-san-present state)
+                       (x509extensions-is-ca state) (x509extensions-path-len state)
+                       (x509extensions-key-usage-present state) (x509extensions-key-cert-sign state)
+                       (x509extensions-digital-signature state) (cdr ek)))))))
             (critical nil)
             (t state))))))
 
@@ -2004,9 +2092,11 @@
                (pv (if (null pt) -1 (der-unsigned-value buf pt))))
           (if (or (and (not (null pt)) (null pv))
                   (and (not (null pt)) (not (fx= (nth 3 pt) (nth 2 seq))))) nil
-            (make-x509extensions (x509extensions-san-names state) (x509extensions-san-present state)
+            (make-x509extensions (x509extensions-san-dns-names state) (x509extensions-san-ip-names state)
+              (x509extensions-san-present state)
               ca (if (null pt) -1 (int pv)) (x509extensions-key-usage-present state)
-              (x509extensions-key-cert-sign state)))))))
+              (x509extensions-key-cert-sign state)
+              (x509extensions-digital-signature state) (x509extensions-eku-server-auth state)))))))
 
   ;; Walk the Extensions SEQUENCE and reject duplicates.
   (def- x509-extensions-loop ((buf str) (off i64) (end i64) (seen (map str bool)) (state X509Extensions)) -> (? X509Extensions)
@@ -2039,6 +2129,7 @@
                (sigbits (if (null outer-alg) nil (der-read-tlv der (nth 3 outer-alg) (nth 2 cert)))))
           (if (or (null tbs) (null outer-alg) (null sigbits) (not (fx= (nth 0 tbs) 48))
                   (not (fx= (nth 0 outer-alg) 48)) (not (fx= (nth 0 sigbits) 3))
+                  (fx<= (nth 2 sigbits) (nth 1 sigbits))
                   (not (fx= (nth 3 sigbits) (nth 2 cert))) (not (fx= (byte der (nth 1 sigbits)) 0))) nil
             (let* ((first (der-read-tlv der (nth 1 tbs) (nth 2 tbs)))
                    (base (if (and (not (null first)) (fx= (nth 0 first) 160)) (nth 3 first) (nth 1 tbs)))
@@ -2070,9 +2161,11 @@
                       (sub der (nth 3 validity) (nth 3 subject))
                       nb-sec na-sec
                       (x509-name-cn der subject (nth 1 subject))
-                      (x509extensions-san-names ext) (x509extensions-san-present ext)
+                      (x509extensions-san-dns-names ext) (x509extensions-san-ip-names ext)
+                      (x509extensions-san-present ext)
                       (x509extensions-is-ca ext) (x509extensions-path-len ext)
-                      (x509extensions-key-usage-present ext) (x509extensions-key-cert-sign ext) key))))))))))
+                      (x509extensions-key-usage-present ext) (x509extensions-key-cert-sign ext)
+                      (x509extensions-digital-signature ext) (x509extensions-eku-server-auth ext) key))))))))))
 
   ;; Extract Ed25519 32-byte public key structurally from X.509 Certificate -> TBSCertificate -> SubjectPublicKeyInfo.
   (def- tls-extract-cert-ed25519-pub ((cert-der str)) -> (? str)
@@ -2182,7 +2275,8 @@
                                 (now i64) (ca-below i64) (depth i64)) -> bool
     (cond
       ((null cands) nil)
-      ((and (x509-issuer-signs-cert cert (car cands) now ca-below)
+      ((and (x509certificate-eku-server-auth (car cands))
+            (x509-issuer-signs-cert cert (car cands) now ca-below)
             (x509-validate-path-loop (car cands) all-inter roots now (fx+ ca-below 1) (fx+ depth 1)))
        t)
       (t (x509-try-intermediates cert (cdr cands) all-inter roots now ca-below depth))))
@@ -2195,13 +2289,20 @@
       (or (x509-try-roots cert roots now ca-below)
           (x509-try-intermediates cert intermediates intermediates roots now ca-below depth))))
 
-  ;; Validate endpoint identity, validity and its path to one PEM trust anchor.
+  ;; Require leaf digitalSignature when keyUsage is present and EKU serverAuth when EKU is present.
+  (def- x509-leaf-usage-ok ((cert X509Certificate)) -> bool
+    (and (or (not (x509certificate-key-usage-present cert)) (x509certificate-digital-signature cert))
+         (x509certificate-eku-server-auth cert)))
+
+  ;; Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor.
   (def- x509-validate-chain ((chain (list X509Certificate)) (roots (list X509Certificate))
                              (hostname str) (now i64)) -> bool
     (and (not (null chain)) (not (null roots)) (fx>= now 0)
          (let ((leaf (car chain)))
            (and (fx>= now (x509certificate-not-before leaf)) (fx<= now (x509certificate-not-after leaf))
-                (acr-tls-hostname-match hostname (x509certificate-san-names leaf)
+                (x509-leaf-usage-ok leaf)
+                (x509-endpoint-match hostname (x509certificate-san-dns-names leaf)
+                  (x509certificate-san-ip-names leaf)
                   (x509certificate-common-name leaf) (x509certificate-san-present leaf))
                 (x509-validate-path-loop leaf (cdr chain) roots now 0 0)))))
 
