@@ -1463,8 +1463,8 @@ Round 4 (independent review of v0.3), resolved in v0.4:
   constraints (`Use`/`Def`/`Tied`/`Fixed`/`Clobber`/
   `FlagDef`/`FlagUse`), flag liveness, and reserved
   reload/cycle temps (`x16`/`x17`, `r11`) → §1, §2, §7.3
-- separate compilation (`.xao2`/`XAO6` arch tag, extern
-  effect defaults, A64 split relocs/veneers) + Stage-0
+- separate compilation (`.xao2` architecture tag, extern
+  effect defaults, A64 split relocs/veneers; see §2 for the current `XAO7` format) + Stage-0
   bootstrap budget + `origin/main` `make lowered`
   pre-lowered runtime workflow → §2, §9, §11, §13
 - A64 tagged field offsets use `ldur`/`stur` (`-256..255`)

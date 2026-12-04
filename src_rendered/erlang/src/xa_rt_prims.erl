@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 292 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 294 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_sys_cxr_routine/3, xa_sys_tag_test/2, xa_sys_rev_copy_routine/3, xa_sys_ported_routines/0, xa_sys_registered_p/2, xa_sys_last_form/1, xa_sys_next_in_group/2, xa_sys_fall_ok/3, xa_sys_emit_registry/3, xa_sys_emit_group_live/2, xa_sys_emit_group/2, xa_sys_fn_onto/4, xa_rt_emit_pairs_sys_onto/1, xa_rt_emit_pairs_preds_onto/1, xa_rt_emit_eqb_depth_inc_onto/1, xa_rt_emit_eqb_ret_val_onto/3, xa_rt_emit_list_ops_onto/1, xa_rt_emit_eqb_strfuel_onto/2, xa_rt_emit_eqb_identity_onto/6, xa_rt_emit_eqb_self_onto/1, xa_rt_emit_hn_fuel_onto/2, xa_rt_emit_hn_sbmem_chk_onto/4, xa_rt_emit_has_nan_helpers_onto/1, xa_rt_emit_has_nan_onto/1, xa_rt_emit_append_equal_onto/1, xa_rt_emit_eqb_cross_152_elem_onto/1, xa_rt_emit_eqb_cross_120_elem_onto/1, xa_rt_emit_eqb_cross_struct_onto/3, xa_rt_emit_eqb_extra_onto/1, xa_rt_emit_eqb_pvec_disp_onto/1, xa_rt_emit_eqb_rawpvec_onto/3, xa_rt_emit_eqb_pvec_onto/1, xa_rt_emit_eqb_i64s_onto/1, xa_rt_emit_closures_apply_onto/1, xa_rt_emit_al_cnt_chk_onto/1, xa_rt_emit_al_nil_chk_onto/1, xa_rt_emit_ap_pfx_chk_onto/1, xa_rt_emit_ap_cnt_step_onto/1, xa_rt_emit_ap_nil_chk_onto/1, xa_rt_emit_apply_stk_chk_onto/2, xa_rt_emit_call_aligned_onto/2, xa_rt_emit_al_call_aligned_onto/1, xa_rt_emit_funcall_apply_unwind_onto/1, xa_rt_emit_cclo_xcap_onto/1, xa_rt_emit_apply_cap_onto/1, xa_rt_emit_unwind_chk_onto/1, xa_rt_emit_vec_cap_onto/1, xa_rt_emit_vset120_rem_onto/1, xa_rt_emit_fnv_init_r11_onto/1, xa_rt_emit_vh_imm_seed_onto/1, xa_rt_emit_bwf_nul_onto/1, xa_rt_emit_bwf_mode_onto/1, xa_rt_emit_fxsubv1_chk_onto/1, xa_rt_emit_fxsubv2_chk_onto/1, xa_rt_emit_i64vm_cap_onto/1, xa_rt_emit_vec_ops_onto/1, xa_rt_emit_f64s_vec_interop_onto/1, xa_rt_emit_i64s_vec_interop_onto/1, xa_rt_emit_i64s_val_unbox_onto/1, xa_rt_emit_i64s_vset_onto/1, xa_rt_emit_raws_vset_box_onto/4, xa_rt_emit_i64s_vset_box_onto/1, xa_rt_emit_vh_charge_onto/2, xa_rt_emit_map_hash_onto/1, xa_rt_emit_vh_raw_elems_onto/1, xa_rt_emit_vh_raws_struct_onto/3, xa_rt_emit_val_hash_extra_onto/1, xa_rt_emit_vh_pvec_disp_onto/1, xa_rt_emit_vh_pvec_kind_onto/6, xa_rt_emit_vh_pvec_onto/1, xa_rt_emit_vh_i64s_onto/1, xa_rt_emit_map_helpers_onto/1, xa_rt_emit_map_eq_body_onto/1, xa_rt_emit_hns_ret_onto/1, xa_rt_emit_hash_rsi_r9_onto/2, xa_rt_emit_eq_skip_rsi_onto/2, xa_rt_emit_hamt_step_onto/3, xa_rt_emit_coll_hdr_onto/3, xa_rt_emit_map_hit_onto/3, xa_rt_emit_map_miss_onto/3, xa_rt_emit_map_lookup_onto/4, xa_rt_emit_map_sym_lookup_onto/4, xa_rt_emit_map_find_onto/1, xa_rt_emit_map_put_onto/1, xa_rt_emit_fbip_rdx_added_onto/2, xa_rt_emit_fbip_slot_upd_onto/3, xa_rt_emit_fbip_own_chk_onto/4, xa_rt_emit_fbip_hnode_coll_onto/1, xa_rt_emit_fbip_hnode_put_onto/1, xa_rt_emit_fbip_map_onto/1, xa_rt_emit_map_del_onto/1, xa_rt_emit_mk_tail_sort_onto/1, xa_rt_emit_map_extra_onto/1, xa_rt_emit_map_ops_onto/1, xa_rt_emit_val_to_num_onto/1, xa_rt_emit_bytes_ops_onto/1, xa_rt_emit_bytes_patch_io_onto/1, xa_rt_emit_bytes_read_onto/1, xa_rt_emit_bytes_at_onto/1, xa_rt_emit_bytes_i64_at_onto/1, xa_rt_emit_bytes_scan_entry_onto/3, xa_rt_emit_lut_probe_ptr_onto/4, xa_rt_emit_lut_unroll4_onto/6, xa_rt_emit_bytes_scan_sb_onto/4, xa_rt_emit_sse_skip_ws_onto/1, xa_rt_emit_sse_scan_atom_onto/1, xa_rt_emit_sse_find_byte_onto/1, xa_rt_emit_sse_scan_ops_onto/1, xa_rt_emit_slice_core_onto/1, xa_rt_emit_slice_conv_eq_onto/1, xa_rt_emit_o2_range_prims_onto/1, xa_rt_emit_slice_ops_onto/1, xa_rt_range_strict_hdr_onto/3, xa_rt_emit_o2_range_strict_onto/1, xa_rt_emit_fvfl_chk_nil_onto/1, xa_rt_emit_fl_sb_route_onto/2, xa_rt_emit_fvfl_cnt_onto/3, xa_rt_emit_fvfl_big_onto/1, xa_rt_emit_f64vec_ops_onto/1, xa_rt_emit_f64vecp_onto/1, xa_rt_emit_eqb_f64v_onto/1, xa_rt_emit_vh_f64v_onto/1, xa_rt_emit_frame_teardown_onto/1, xa_rt_emit_par_chunk_bounds_onto/4, xa_rt_emit_par_call4_onto/4, xa_rt_emit_par_run4_det_onto/4, xa_rt_emit_par_fp_combine4_onto/2, xa_rt_emit_par_int_combine4_onto/2, xa_rt_emit_par_red_setup_onto/5, xa_rt_emit_ymm_zero4_onto/1, xa_rt_emit_ymm_red4_onto/2, xa_rt_emit_ymm_fold16_onto/3, xa_rt_emit_fvdot_avx_step/3, xa_rt_emit_f64vec_dot_avx_onto/2, xa_rt_emit_f64vec_dot_core_onto/3, xa_rt_emit_simd_fuel_onto/4, xa_rt_emit_f64vec_dot_onto/1, xa_rt_emit_f64vec_dot_sse_onto/3, xa_rt_emit_f64vec_dot_tail_onto/3, xa_rt_emit_i64vec_ops_onto/1, xa_rt_emit_i64fl_cnt_onto/4, xa_rt_emit_i64vec_ops2_onto/1, xa_rt_emit_i64vec_ops3_onto/1, xa_rt_emit_i64sum_big_onto/1, xa_rt_emit_i64sum_par_step_onto/2, xa_rt_emit_i64sum_par_add_onto/2, xa_rt_emit_i64sum_par_onto/1, xa_rt_emit_i64sum_parkern_onto/1, xa_rt_emit_f64vec_extra_onto/1, xa_rt_emit_f64vec_binop_onto/6, xa_rt_emit_fvbin_avx_step/5, xa_rt_emit_f64vec_binop_avx_onto/3, xa_rt_emit_f64vec_binop_core_onto/6, xa_rt_emit_f64vec_binop_body_onto/5, xa_rt_emit_f64vec_binop_parkern_onto/5, xa_rt_emit_f64vec_binop_loop_onto/5, xa_rt_emit_f64vec_scale_onto/1, xa_rt_emit_fvsc_avx_step/3, xa_rt_emit_f64vec_scale_avx_onto/4, xa_rt_emit_f64vec_scale_core_onto/5, xa_rt_emit_f64vec_scale_body_onto/1, xa_rt_emit_f64vec_scale_parkern_onto/1, xa_rt_emit_f64vec_scale_loop_onto/3, xa_rt_emit_fvsum_avx_step/3, xa_rt_emit_f64vec_sum_avx_onto/2, xa_rt_emit_f64vec_sum_core_onto/3, xa_rt_emit_f64vec_sum_onto/1, xa_rt_emit_f64vec_sum_sse_onto/3, xa_rt_emit_f64vec_sum_tail_onto/3, xa_rt_emit_f64vec_axpy_chk_onto/2, xa_rt_emit_f64vec_axpy_onto/1, xa_rt_emit_f64vec_axpy_body_onto/1, xa_rt_emit_f64vec_axpy_parkern_onto/1, xa_rt_emit_fvaxpy_avx_step/4, xa_rt_emit_fvaxpy_ld4_onto/6, xa_rt_emit_fvaxpy_adv_onto/2, xa_rt_emit_f64vec_axpy_avx_onto/4, xa_rt_emit_f64vec_axpy_core_onto/5, xa_rt_emit_f64vec_axpy_done_onto/3, xa_rt_emit_f64vec_axpy_loop_onto/3, xa_rt_emit_idx_bounds_r6_r1_onto/2, xa_rt_emit_fvset_unbox_onto/3, xa_rt_emit_f64vec_set_onto/1, xa_rt_emit_f64vec_set_alloc_onto/1, xa_rt_emit_nursery_chk_onto/4, xa_rt_emit_fbip_vecs_onto/1, xa_rt_emit_fbip_vec_set_onto/1, xa_rt_emit_fbip_f64s_onto/1, xa_rt_emit_fbip_axpy_onto/1, xa_rt_emit_builtin_clos_part4_onto/1, xa_rt_emit_builtin_clos_onto/1, xa_rt_emit_builtin_clos_part2_onto/1, xa_rt_emit_builtin_clos_part3_onto/1, xa_rt_jit_syms_core/0, xa_rt_jit_concat_rev/2, xa_rt_jit_all_syms/0, xa_rt_emit_jit_symstrs/3, xa_rt_emit_jit_syments/3, xa_rt_emit_jit_symtab_onto/1, xa_rt_emit_pvec_chk5_onto/4, xa_rt_emit_pvec_pred_len_onto/4, xa_rt_emit_pvec_make_fill_onto/3, xa_rt_emit_pvec_make_onto/7, xa_rt_emit_pvec_from_list_onto/7, xa_rt_emit_pvec_ref_onto/5, xa_rt_emit_pvec_set_onto/7, xa_rt_emit_pvec_add32_step_onto/7, xa_rt_emit_pvec_add32_core_onto/7, xa_rt_emit_pvec_add32_onto/8, xa_rt_emit_pvec_add32_parkern_onto/6, xa_rt_emit_f32sc_avx_step_onto/3, xa_rt_emit_f32vec_scale_core_onto/5, xa_rt_emit_f32vec_scale_onto/1, xa_rt_emit_f32vec_scale_parkern_onto/1, xa_rt_emit_ymm0_f64_hsum_onto/3, xa_rt_emit_f32dot_avx_step_onto/3, xa_rt_emit_f32vec_dot_core_onto/3, xa_rt_emit_f32vec_dot_onto/1, xa_rt_emit_f32sum_avx_step_onto/3, xa_rt_emit_f32vec_sum_core_onto/3, xa_rt_emit_f32vec_sum_onto/1, xa_rt_emit_i32vec_dot_core_onto/3, xa_rt_emit_i32vec_dot_par_onto/1, xa_rt_emit_i32vec_dot_onto/1, xa_rt_emit_i32vec_sum_core_onto/3, xa_rt_emit_i32vec_sum_onto/1, xa_rt_emit_u8vec_find_onto/1, xa_rt_emit_u8vec_sum_core_onto/3, xa_rt_emit_u8vec_sum_onto/1, xa_rt_emit_pvec_all_onto/1, xa_rt_emit_poly_pvec_r0_onto/4, xa_rt_emit_poly_len_onto/1, xa_rt_emit_poly_at_put_onto/1, xa_rt_emit_poly_conv_onto/1, xa_rt_emit_poly_ops_onto/1, xa_rt_emit_prims_all_onto/1, xa_rt_emit_all_code_onto/1, xa_rt_lut_has_p/2, xa_rt_lut_quad_loop/4, xa_rt_emit_lut256_loop/3, xa_rt_emit_lut256_onto/3, xa_rt_emit_sse_bcast16_onto/3, xa_rt_emit_prims_data_onto/1, xa_rt_emit_all_data_onto/1, xa_rt_emit_rtfix_fmt_onto/1, xa_rt_emit_rtfix_arity_onto/1, xa_rt_emit_apb_chk_list_onto/2, xa_rt_emit_apb_f64_seed_onto/5, xa_rt_emit_rtfix_apply_a_onto/1, xa_rt_emit_rtfix_apply_b_onto/1, xa_rt_emit_i64raw_ovf_onto/1, xa_rt_emit_rtfix_i64_stubs/2, xa_rt_emit_rtfix_stub_onto/4, xa_rt_emit_rtfix_stubs_onto/1, xa_rt_emit_rtfix_onto/1, xa_rt_emit_rtfix_data_onto/1, xa_rt_emit_rtfix_data_a_onto/1, xa_rt_ef_buf/2, xa_rt_ef_st/3, xa_rt_ef_ld/3, xa_sys_lowered_pairs/0, xa_sys_lowered_preds/0, xa_sys_lowered_length/0, xa_sys_lowered_member/0, xa_sys_lowered_sha_core/0, xa_sys_lowered_sha_builtins/0, xa_sys_lowered_list_bulk/0, xa_sys_lowered_reverse/0, xa_sys_lowered_fbip_reverse/0, xa_sys_lowered_nth_elt/0, xa_sys_lowered_vec_head/0, xa_sys_lowered_vec_ref/0, xa_sys_lowered_vec_lenp/0, xa_sys_lowered_nsec_env/0, xa_sys_lowered_nsec_cookie/0, xa_sys_lowered_nsec_mac/0, xa_sys_lowered_nsec_server_hs/0, xa_sys_lowered_nsec_client_hs/0, xa_sys_lowered_hs_slots/0, xa_sys_lowered_hs_rel/0, xa_sys_lowered_os_cold/0, xa_sys_lowered_ux_write_bounded/0, xa_sys_lowered_ux_write_close/0, xa_sys_lowered_f64_el/0, xa_sys_lowered_f64_ryu/0, xa_sys_lowered_steps/1, al_toplevel/0]).
+-export([xa_sys_cxr_routine/3, xa_sys_tag_test/2, xa_sys_rev_copy_routine/3, xa_sys_ported_routines/0, xa_sys_registered_p/2, xa_sys_last_form/1, xa_sys_next_in_group/2, xa_sys_fall_ok/3, xa_sys_emit_registry/3, xa_sys_emit_group_live/2, xa_sys_emit_group/2, xa_sys_fn_onto/4, xa_rt_emit_pairs_sys_onto/1, xa_rt_emit_pairs_preds_onto/1, xa_rt_emit_eqb_depth_inc_onto/1, xa_rt_emit_eqb_ret_val_onto/3, xa_rt_emit_list_ops_onto/1, xa_rt_emit_eqb_strfuel_onto/2, xa_rt_emit_eqb_identity_onto/6, xa_rt_emit_eqb_self_onto/1, xa_rt_emit_hn_fuel_onto/2, xa_rt_emit_hn_sbmem_chk_onto/4, xa_rt_emit_has_nan_helpers_onto/1, xa_rt_emit_has_nan_onto/1, xa_rt_emit_append_equal_onto/1, xa_rt_emit_eqb_cross_152_elem_onto/1, xa_rt_emit_eqb_cross_120_elem_onto/1, xa_rt_emit_eqb_cross_struct_onto/3, xa_rt_emit_eqb_extra_onto/1, xa_rt_emit_eqb_pvec_disp_onto/1, xa_rt_emit_eqb_rawpvec_onto/3, xa_rt_emit_eqb_pvec_onto/1, xa_rt_emit_eqb_i64s_onto/1, xa_rt_emit_closures_apply_onto/1, xa_rt_emit_al_cnt_chk_onto/1, xa_rt_emit_al_nil_chk_onto/1, xa_rt_emit_ap_pfx_chk_onto/1, xa_rt_emit_ap_cnt_step_onto/1, xa_rt_emit_ap_nil_chk_onto/1, xa_rt_emit_apply_stk_chk_onto/2, xa_rt_emit_call_aligned_onto/2, xa_rt_emit_al_call_aligned_onto/1, xa_rt_emit_funcall_apply_unwind_onto/1, xa_rt_emit_cclo_xcap_onto/1, xa_rt_emit_apply_cap_onto/1, xa_rt_emit_unwind_chk_onto/1, xa_rt_emit_vec_cap_onto/1, xa_rt_emit_vset120_rem_onto/1, xa_rt_emit_fnv_init_r11_onto/1, xa_rt_emit_vh_imm_seed_onto/1, xa_rt_emit_bwf_nul_onto/1, xa_rt_emit_bwf_mode_onto/1, xa_rt_emit_fxsubv1_chk_onto/1, xa_rt_emit_fxsubv2_chk_onto/1, xa_rt_emit_i64vm_cap_onto/1, xa_rt_emit_vec_ops_onto/1, xa_rt_emit_f64s_vec_interop_onto/1, xa_rt_emit_i64s_vec_interop_onto/1, xa_rt_emit_i64s_val_unbox_onto/1, xa_rt_emit_i64s_vset_onto/1, xa_rt_emit_raws_vset_box_onto/4, xa_rt_emit_i64s_vset_box_onto/1, xa_rt_emit_vh_charge_onto/2, xa_rt_emit_vh_take_onto/1, xa_rt_emit_vh_take_len_onto/3, xa_rt_emit_map_hash_onto/1, xa_rt_emit_vh_raw_elems_onto/1, xa_rt_emit_vh_raws_struct_onto/3, xa_rt_emit_val_hash_extra_onto/1, xa_rt_emit_vh_pvec_disp_onto/1, xa_rt_emit_vh_pvec_kind_onto/6, xa_rt_emit_vh_pvec_onto/1, xa_rt_emit_vh_i64s_onto/1, xa_rt_emit_map_helpers_onto/1, xa_rt_emit_map_eq_body_onto/1, xa_rt_emit_hns_ret_onto/1, xa_rt_emit_hash_rsi_r9_onto/2, xa_rt_emit_eq_skip_rsi_onto/2, xa_rt_emit_hamt_step_onto/3, xa_rt_emit_coll_hdr_onto/3, xa_rt_emit_map_hit_onto/3, xa_rt_emit_map_miss_onto/3, xa_rt_emit_map_lookup_onto/4, xa_rt_emit_map_sym_lookup_onto/4, xa_rt_emit_map_find_onto/1, xa_rt_emit_map_put_onto/1, xa_rt_emit_fbip_rdx_added_onto/2, xa_rt_emit_fbip_slot_upd_onto/3, xa_rt_emit_fbip_own_chk_onto/4, xa_rt_emit_fbip_hnode_coll_onto/1, xa_rt_emit_fbip_hnode_put_onto/1, xa_rt_emit_fbip_map_onto/1, xa_rt_emit_map_del_onto/1, xa_rt_emit_mk_tail_sort_onto/1, xa_rt_emit_map_extra_onto/1, xa_rt_emit_map_ops_onto/1, xa_rt_emit_val_to_num_onto/1, xa_rt_emit_bytes_ops_onto/1, xa_rt_emit_bytes_patch_io_onto/1, xa_rt_emit_bytes_read_onto/1, xa_rt_emit_bytes_at_onto/1, xa_rt_emit_bytes_i64_at_onto/1, xa_rt_emit_bytes_scan_entry_onto/3, xa_rt_emit_lut_probe_ptr_onto/4, xa_rt_emit_lut_unroll4_onto/6, xa_rt_emit_bytes_scan_sb_onto/4, xa_rt_emit_sse_skip_ws_onto/1, xa_rt_emit_sse_scan_atom_onto/1, xa_rt_emit_sse_find_byte_onto/1, xa_rt_emit_sse_scan_ops_onto/1, xa_rt_emit_slice_core_onto/1, xa_rt_emit_slice_conv_eq_onto/1, xa_rt_emit_o2_range_prims_onto/1, xa_rt_emit_slice_ops_onto/1, xa_rt_range_strict_hdr_onto/3, xa_rt_emit_o2_range_strict_onto/1, xa_rt_emit_fvfl_chk_nil_onto/1, xa_rt_emit_fl_sb_route_onto/2, xa_rt_emit_fvfl_cnt_onto/3, xa_rt_emit_fvfl_big_onto/1, xa_rt_emit_f64vec_ops_onto/1, xa_rt_emit_f64vecp_onto/1, xa_rt_emit_eqb_f64v_onto/1, xa_rt_emit_vh_f64v_onto/1, xa_rt_emit_frame_teardown_onto/1, xa_rt_emit_par_chunk_bounds_onto/4, xa_rt_emit_par_call4_onto/4, xa_rt_emit_par_run4_det_onto/4, xa_rt_emit_par_fp_combine4_onto/2, xa_rt_emit_par_int_combine4_onto/2, xa_rt_emit_par_red_setup_onto/5, xa_rt_emit_ymm_zero4_onto/1, xa_rt_emit_ymm_red4_onto/2, xa_rt_emit_ymm_fold16_onto/3, xa_rt_emit_fvdot_avx_step/3, xa_rt_emit_f64vec_dot_avx_onto/2, xa_rt_emit_f64vec_dot_core_onto/3, xa_rt_emit_simd_fuel_onto/4, xa_rt_emit_f64vec_dot_onto/1, xa_rt_emit_f64vec_dot_sse_onto/3, xa_rt_emit_f64vec_dot_tail_onto/3, xa_rt_emit_i64vec_ops_onto/1, xa_rt_emit_i64fl_cnt_onto/4, xa_rt_emit_i64vec_ops2_onto/1, xa_rt_emit_i64vec_ops3_onto/1, xa_rt_emit_i64sum_big_onto/1, xa_rt_emit_i64sum_par_step_onto/2, xa_rt_emit_i64sum_par_add_onto/2, xa_rt_emit_i64sum_par_onto/1, xa_rt_emit_i64sum_parkern_onto/1, xa_rt_emit_f64vec_extra_onto/1, xa_rt_emit_f64vec_binop_onto/6, xa_rt_emit_fvbin_avx_step/5, xa_rt_emit_f64vec_binop_avx_onto/3, xa_rt_emit_f64vec_binop_core_onto/6, xa_rt_emit_f64vec_binop_body_onto/5, xa_rt_emit_f64vec_binop_parkern_onto/5, xa_rt_emit_f64vec_binop_loop_onto/5, xa_rt_emit_f64vec_scale_onto/1, xa_rt_emit_fvsc_avx_step/3, xa_rt_emit_f64vec_scale_avx_onto/4, xa_rt_emit_f64vec_scale_core_onto/5, xa_rt_emit_f64vec_scale_body_onto/1, xa_rt_emit_f64vec_scale_parkern_onto/1, xa_rt_emit_f64vec_scale_loop_onto/3, xa_rt_emit_fvsum_avx_step/3, xa_rt_emit_f64vec_sum_avx_onto/2, xa_rt_emit_f64vec_sum_core_onto/3, xa_rt_emit_f64vec_sum_onto/1, xa_rt_emit_f64vec_sum_sse_onto/3, xa_rt_emit_f64vec_sum_tail_onto/3, xa_rt_emit_f64vec_axpy_chk_onto/2, xa_rt_emit_f64vec_axpy_onto/1, xa_rt_emit_f64vec_axpy_body_onto/1, xa_rt_emit_f64vec_axpy_parkern_onto/1, xa_rt_emit_fvaxpy_avx_step/4, xa_rt_emit_fvaxpy_ld4_onto/6, xa_rt_emit_fvaxpy_adv_onto/2, xa_rt_emit_f64vec_axpy_avx_onto/4, xa_rt_emit_f64vec_axpy_core_onto/5, xa_rt_emit_f64vec_axpy_done_onto/3, xa_rt_emit_f64vec_axpy_loop_onto/3, xa_rt_emit_idx_bounds_r6_r1_onto/2, xa_rt_emit_fvset_unbox_onto/3, xa_rt_emit_f64vec_set_onto/1, xa_rt_emit_f64vec_set_alloc_onto/1, xa_rt_emit_nursery_chk_onto/4, xa_rt_emit_fbip_vecs_onto/1, xa_rt_emit_fbip_vec_set_onto/1, xa_rt_emit_fbip_f64s_onto/1, xa_rt_emit_fbip_axpy_onto/1, xa_rt_emit_builtin_clos_part4_onto/1, xa_rt_emit_builtin_clos_onto/1, xa_rt_emit_builtin_clos_part2_onto/1, xa_rt_emit_builtin_clos_part3_onto/1, xa_rt_jit_syms_core/0, xa_rt_jit_concat_rev/2, xa_rt_jit_all_syms/0, xa_rt_emit_jit_symstrs/3, xa_rt_emit_jit_syments/3, xa_rt_emit_jit_symtab_onto/1, xa_rt_emit_pvec_chk5_onto/4, xa_rt_emit_pvec_pred_len_onto/4, xa_rt_emit_pvec_make_fill_onto/3, xa_rt_emit_pvec_make_onto/7, xa_rt_emit_pvec_from_list_onto/7, xa_rt_emit_pvec_ref_onto/5, xa_rt_emit_pvec_set_onto/7, xa_rt_emit_pvec_add32_step_onto/7, xa_rt_emit_pvec_add32_core_onto/7, xa_rt_emit_pvec_add32_onto/8, xa_rt_emit_pvec_add32_parkern_onto/6, xa_rt_emit_f32sc_avx_step_onto/3, xa_rt_emit_f32vec_scale_core_onto/5, xa_rt_emit_f32vec_scale_onto/1, xa_rt_emit_f32vec_scale_parkern_onto/1, xa_rt_emit_ymm0_f64_hsum_onto/3, xa_rt_emit_f32dot_avx_step_onto/3, xa_rt_emit_f32vec_dot_core_onto/3, xa_rt_emit_f32vec_dot_onto/1, xa_rt_emit_f32sum_avx_step_onto/3, xa_rt_emit_f32vec_sum_core_onto/3, xa_rt_emit_f32vec_sum_onto/1, xa_rt_emit_i32vec_dot_core_onto/3, xa_rt_emit_i32vec_dot_par_onto/1, xa_rt_emit_i32vec_dot_onto/1, xa_rt_emit_i32vec_sum_core_onto/3, xa_rt_emit_i32vec_sum_onto/1, xa_rt_emit_u8vec_find_onto/1, xa_rt_emit_u8vec_sum_core_onto/3, xa_rt_emit_u8vec_sum_onto/1, xa_rt_emit_pvec_all_onto/1, xa_rt_emit_poly_pvec_r0_onto/4, xa_rt_emit_poly_len_onto/1, xa_rt_emit_poly_at_put_onto/1, xa_rt_emit_poly_conv_onto/1, xa_rt_emit_poly_ops_onto/1, xa_rt_emit_prims_all_onto/1, xa_rt_emit_all_code_onto/1, xa_rt_lut_has_p/2, xa_rt_lut_quad_loop/4, xa_rt_emit_lut256_loop/3, xa_rt_emit_lut256_onto/3, xa_rt_emit_sse_bcast16_onto/3, xa_rt_emit_prims_data_onto/1, xa_rt_emit_all_data_onto/1, xa_rt_emit_rtfix_fmt_onto/1, xa_rt_emit_rtfix_arity_onto/1, xa_rt_emit_apb_chk_list_onto/2, xa_rt_emit_apb_f64_seed_onto/5, xa_rt_emit_rtfix_apply_a_onto/1, xa_rt_emit_rtfix_apply_b_onto/1, xa_rt_emit_i64raw_ovf_onto/1, xa_rt_emit_rtfix_i64_stubs/2, xa_rt_emit_rtfix_stub_onto/4, xa_rt_emit_rtfix_stubs_onto/1, xa_rt_emit_rtfix_onto/1, xa_rt_emit_rtfix_data_onto/1, xa_rt_emit_rtfix_data_a_onto/1, xa_rt_ef_buf/2, xa_rt_ef_st/3, xa_rt_ef_ld/3, xa_sys_lowered_pairs/0, xa_sys_lowered_preds/0, xa_sys_lowered_length/0, xa_sys_lowered_member/0, xa_sys_lowered_sha_core/0, xa_sys_lowered_sha_builtins/0, xa_sys_lowered_list_bulk/0, xa_sys_lowered_reverse/0, xa_sys_lowered_fbip_reverse/0, xa_sys_lowered_nth_elt/0, xa_sys_lowered_vec_head/0, xa_sys_lowered_vec_ref/0, xa_sys_lowered_vec_lenp/0, xa_sys_lowered_nsec_env/0, xa_sys_lowered_nsec_cookie/0, xa_sys_lowered_nsec_mac/0, xa_sys_lowered_nsec_server_hs/0, xa_sys_lowered_nsec_client_hs/0, xa_sys_lowered_hs_slots/0, xa_sys_lowered_hs_rel/0, xa_sys_lowered_os_cold/0, xa_sys_lowered_ux_write_bounded/0, xa_sys_lowered_ux_write_close/0, xa_sys_lowered_f64_el/0, xa_sys_lowered_f64_ryu/0, xa_sys_lowered_steps/1, al_toplevel/0]).
 
 %% Alien-S ports of runtime routines (were hand-written xa-asm; byte-identical, see xa-sys-selftest).
 %% The routines are DATA in one registry: (name params body group). Emission goes through xa-sys-emit-group, and the
@@ -6375,6 +6375,42 @@ xa_rt_emit_vh_charge_onto(Oklbl, Acc) ->
         label(Oklbl)
     ).
 
+%% Structural-hash work budget: rt_val_hash resets TLS[63416] to 262144 units and every pair/vec/struct/map/hnode node
+%% (1 + hashed slots) and string/slice/BigInt payload over 512 bytes takes units through rt_vh_take, so shared DAG keys
+%% ((get m (dag 8 7)), 32^8 paths) stop after bounded work. rt_vh_take: r8 = units; r8 := 1 after taking them, or
+%% r8 := 0 and a sticky budget of -1 when they do not fit (callers then hash to the depth-limit constant). Clobbers r9.
+xa_rt_emit_vh_take_onto(Acc) ->
+    xa_asm(
+        Acc,
+        label("rt_vh_take"),
+        mov_rgs(9, 63416),
+        cmp_rr(9, 8),
+        jcc("l", "rt_vh_take_no"),
+        sub_rr(9, 8),
+        mov_gsr(63416, 9),
+        mov_ri(8, 1),
+        ret(),
+        label("rt_vh_take_no"),
+        mov_ri(9, -1),
+        mov_gsr(63416, 9),
+        mov_ri(8, 0),
+        ret()
+    ).
+
+%% Takes (r8 >> shift) budget units for a byte/limb payload whose length is in r8, hashing to the depth-limit constant
+%% when they do not fit; payloads under one unit are free. Clobbers r8, r9.
+xa_rt_emit_vh_take_len_onto(Shift, Oklbl, Acc) ->
+    xa_asm(
+        Acc,
+        shr_ri(8, Shift),
+        test_rr(8, 8),
+        jcc("e", Oklbl),
+        call("rt_vh_take"),
+        test_rr(8, 8),
+        jcc("e", "rt_vh_dlim"),
+        label(Oklbl)
+    ).
+
 %% Emits GC-stable structural hashing (rt_val_hash / rt_val_hash_d) across symbols, strings, numbers, pairs, vecs, maps, slices, and f64.
 xa_rt_emit_map_hash_onto(Acc) ->
     xa_asm(
@@ -6389,6 +6425,8 @@ xa_rt_emit_map_hash_onto(Acc) ->
         jcc("ne", "rt_vh_str_body"),
         label("rt_vh_full"),
         mov_ri(6, 16),
+        mov_ri(0, 262144),
+        mov_gsr(63416, 0),
         label("rt_val_hash_d"),
         call("rt_sandbox_tick"),
         mov_rr(1, 7),
@@ -6402,6 +6440,8 @@ xa_rt_emit_map_hash_onto(Acc) ->
         jcc("ne", "rt_vh_chkfix"),
         mov_rm(9, 7, 6),
         xa_rt_emit_vh_charge_onto("rt_vh_sfok"),
+        mov_rm(8, 7, 6),
+        xa_rt_emit_vh_take_len_onto(9, "rt_vh_sbok"),
         label("rt_vh_str_body"),
         mov_rrip(11, "rt_hash_seed"),
         mov_rm(9, 7, 6),
@@ -6510,6 +6550,8 @@ xa_rt_emit_map_hash_onto(Acc) ->
         label("rt_vh_big"),
         mov_rm(9, 7, 10),
         xa_rt_emit_vh_charge_onto("rt_vh_bfok"),
+        mov_rm(8, 7, 10),
+        xa_rt_emit_vh_take_len_onto(7, "rt_vh_bbok"),
         fun xa_rt_emit_fnv_init_r11_onto/1,
         mov_ri(8, 1099511628211),
         mov_rm(2, 7, 2),
@@ -6531,6 +6573,10 @@ xa_rt_emit_map_hash_onto(Acc) ->
         label("rt_vh_pair"),
         cmp_ri(6, 0),
         jcc("le", "rt_vh_dlim"),
+        mov_ri(8, 1),
+        call("rt_vh_take"),
+        test_rr(8, 8),
+        jcc("e", "rt_vh_dlim"),
         sub_ri(6, 1),
         push(7),
         push(6),
@@ -6578,6 +6624,15 @@ xa_rt_emit_map_hash_onto(Acc) ->
         jcc("ne", "rt_vh_tag5_identity"),
         cmp_ri(6, 0),
         jcc("le", "rt_vh_dlim"),
+        mov_rm(8, 7, 3),
+        cmp_ri(8, 32),
+        jcc("be", "rt_vh_vtk"),
+        mov_ri(8, 32),
+        label("rt_vh_vtk"),
+        add_ri(8, 1),
+        call("rt_vh_take"),
+        test_rr(8, 8),
+        jcc("e", "rt_vh_dlim"),
         sub_ri(6, 1),
         mov_rm(9, 7, 3),
         fun xa_rt_emit_fnv_init_r11_onto/1,
@@ -6621,6 +6676,8 @@ xa_rt_emit_map_hash_onto(Acc) ->
         label("rt_vh_slice"),
         mov_rm(9, 7, 19),
         xa_rt_emit_vh_charge_onto("rt_vh_slfok"),
+        mov_rm(8, 7, 19),
+        xa_rt_emit_vh_take_len_onto(9, "rt_vh_slbok"),
         mov_rrip(11, "rt_hash_seed"),
         mov_rm(9, 7, 19),
         mov_rm(1, 7, 11),
@@ -6639,6 +6696,10 @@ xa_rt_emit_map_hash_onto(Acc) ->
         label("rt_vh_map"),
         cmp_ri(6, 0),
         jcc("le", "rt_vh_dlim"),
+        mov_ri(8, 1),
+        call("rt_vh_take"),
+        test_rr(8, 8),
+        jcc("e", "rt_vh_dlim"),
         sub_ri(6, 1),
         mov_rm(0, 7, 3),
         mov_ri(8, 1099511628211),
@@ -6649,11 +6710,25 @@ xa_rt_emit_map_hash_onto(Acc) ->
         cmp_ri(7, 7),
         jcc("e", "rt_vh_ret"),
         mov_rr(2, 0),
+        push(0),
+        call("rt_hnode_hash_acc"),
+        pop(2),
+        mov_rgs(8, 63416),
+        cmp_ri(8, 0),
+        jcc("ge", "rt_vh_ret"),
+        mov_rr(0, 2),
+        ret(),
         label("rt_hnode_hash_acc"),
         mov_rm(8, 7, -5),
         shr_ri(8, 8),
         sub_ri(8, 16),
         shr_ri(8, 3),
+        push(8),
+        add_ri(8, 1),
+        call("rt_vh_take"),
+        test_rr(8, 8),
+        pop(8),
+        jcc("e", "rt_vhm_done"),
         mov_ri(9, 0),
         label("rt_vhm_loop"),
         call("rt_sandbox_tick"),
@@ -6709,6 +6784,7 @@ xa_rt_emit_map_hash_onto(Acc) ->
         label("rt_vhm_done"),
         mov_rr(0, 2),
         ret(),
+        fun xa_rt_emit_vh_take_onto/1,
         fun xa_rt_emit_val_hash_extra_onto/1
     ).
 
@@ -6761,6 +6837,18 @@ xa_rt_emit_vh_raws_struct_onto(Lbl, ElemFn, Acc) ->
         label(Lbl),
         cmp_ri(6, 0),
         jcc("le", "rt_vh_dlim"),
+        mov_rm(8, 7, -5),
+        shr_ri(8, 8),
+        sub_ri(8, 8),
+        shr_ri(8, 3),
+        cmp_ri(8, 32),
+        jcc("be", (Lbl ++ "_tk")),
+        mov_ri(8, 32),
+        label((Lbl ++ "_tk")),
+        add_ri(8, 1),
+        call("rt_vh_take"),
+        test_rr(8, 8),
+        jcc("e", "rt_vh_dlim"),
         sub_ri(6, 1),
         mov_rm(9, 7, -5),
         shr_ri(9, 8),
@@ -6910,6 +6998,9 @@ xa_rt_emit_map_helpers_onto(Acc) ->
         Acc,
         label("rt_err_not_map"),
         lea_rip(7, "rt_msg_not_map"),
+        jmp("rt_fatal"),
+        label("rt_err_not_slice"),
+        lea_rip(7, "rt_msg_not_slice"),
         jmp("rt_fatal"),
         label("rt_hnode_finish"),
         mov_rgs(8, 16),
@@ -9518,11 +9609,11 @@ xa_rt_emit_slice_core_onto(Acc) ->
         mov_rr(0, 7),
         and_ri(0, 7),
         cmp_ri(0, 5),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(0, 7, -5),
         and_ri(0, 248),
         cmp_ri(0, 200),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(0, 7, 19),
         shl_ri(0, 3),
         ret(),
@@ -9530,11 +9621,11 @@ xa_rt_emit_slice_core_onto(Acc) ->
         mov_rr(0, 7),
         and_ri(0, 7),
         cmp_ri(0, 5),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(0, 7, -5),
         and_ri(0, 248),
         cmp_ri(0, 200),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         test_ri(6, 7),
         jcc("ne", "rt_prim_oob"),
         sar_ri(6, 3),
@@ -9564,11 +9655,11 @@ xa_rt_emit_slice_conv_eq_onto(Acc) ->
         mov_rr(0, 7),
         and_ri(0, 7),
         cmp_ri(0, 5),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(0, 7, -5),
         and_ri(0, 248),
         cmp_ri(0, 200),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(1, 7, 19),
         cmp_ri(1, 0),
         jcc("ne", "rt_sl2s_chk1"),
@@ -9615,11 +9706,11 @@ xa_rt_emit_slice_conv_eq_onto(Acc) ->
         mov_rr(0, 7),
         and_ri(0, 7),
         cmp_ri(0, 5),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(0, 7, -5),
         and_ri(0, 248),
         cmp_ri(0, 200),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(8, 7, 3),
         mov_rm(9, 7, 11),
         mov_rm(6, 7, 19),
@@ -12244,7 +12335,7 @@ xa_rt_def_jit_bc_cat(Name, Sfxs) ->
 
 %% Returns the core non-builtin runtime, allocator, GC, sandbox, error-stub, stdlib, and FBIP symbols exported to JIT code.
 xa_rt_jit_syms_core() ->
-    xa_rt_jit_sym_list(["xa_bss_base", "rt_val_t", "rt_val_empty_str", "rt_val_empty_map", "rt_alloc", "rt_cons_slow", "rt_alloc_cell", "rt_sandbox_fuel_err", "rt_sandbox_mem_err", "rt_sandbox_tick", "rt_sb_stack_err", "rt_sandbox_stack_err", "rt_sb_cap_err", "rt_sb_chk_cap", "rt_cell_set", "rt_rem_slot", "rt_memcpy_fast", "rt_alloc_clo", "rt_call_clo", "rt_tail_guard", "rt_tail_guard_chk", "rt_unwind_return", "rt_intern_buf", "rt_cstr_to_num", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_equal_bool", "rt_str_append2", "rt_parse_lisp", "rt_parse_lisp_val", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_i64_to_val", "rt_f64_box_slow", "rt_map_get_str_range", "rt_str_range_eq", "rt_str_range_to_sym", "rt_b_write_elf_raw", "rt_clo_write_elf_raw", "rt_err_type", a__range("rt_err_i64_r", 0, 7), "rt_err_i64raw_ovf", a__range("rt_err_i64_r", 8, 15), "rt_bytes_notstr", "rt_ux_notnum", "rt_str_range_to_str", "rt_slice_chk", "rt_err_unbound", "rt_err_not_num", "rt_prim_oob", "rt_err_arity", "rt_err_catch_depth", "rt_err_arena_depth", "rt_arena_enter", "rt_arena_exit", "rt_arena_exit_mv", "rt_arena_unwind_to", "rt_f64_xmm0_to_int", "rt_f64_to_str_raw", "rt_b_print_err", "rt_clo_print_err", "rt_b_xa_try", "rt_clo_xa_try", "xfn___xa_parse_lisp", "xfn___xa_format_sexp", "xfn___xa_format_program", "xfn___xa_sort_keys", "xfn___xa_f64_parse", "rt_has_avx2_fma", "rt_has_sha_ni", "rt_pool_run_avx2", "rt_b_f64_vec_set", "rt_clo_f64_vec_set", "rt_fbip_i64_vec_set", "rt_fbip_vec_set", "rt_fbip_f64_vec_set", "rt_fbip_f32_vec_set", "rt_fbip_i32_vec_set", "rt_fbip_u8_vec_set", "rt_fbip_f64_vec_axpy", "rt_fbip_map_put", "rt_fbip_reverse", "rt_b_bytes_find_byte_raw"]).
+    xa_rt_jit_sym_list(["xa_bss_base", "rt_val_t", "rt_val_empty_str", "rt_val_empty_map", "rt_alloc", "rt_cons_slow", "rt_alloc_cell", "rt_sandbox_fuel_err", "rt_sandbox_mem_err", "rt_sandbox_tick", "rt_sb_stack_err", "rt_sandbox_stack_err", "rt_sb_cap_err", "rt_sb_chk_cap", "rt_cell_set", "rt_rem_slot", "rt_memcpy_fast", "rt_alloc_clo", "rt_call_clo", "rt_tail_guard", "rt_tail_guard_chk", "rt_unwind_return", "rt_intern_buf", "rt_cstr_to_num", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_equal_bool", "rt_str_append2", "rt_parse_lisp", "rt_parse_lisp_val", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_i64_to_val", "rt_f64_box_slow", "rt_map_get_str_range", "rt_str_range_eq", "rt_str_range_to_sym", "rt_b_write_elf_raw", "rt_clo_write_elf_raw", "rt_err_type", a__range("rt_err_i64_r", 0, 7), "rt_err_i64raw_ovf", a__range("rt_err_i64_r", 8, 15), "rt_bytes_notstr", "rt_ux_notnum", "rt_str_range_to_str", "rt_slice_chk", "rt_err_unbound", "rt_err_not_num", "rt_prim_oob", "rt_err_not_slice", "rt_err_arity", "rt_err_catch_depth", "rt_err_arena_depth", "rt_arena_enter", "rt_arena_exit", "rt_arena_exit_mv", "rt_arena_unwind_to", "rt_f64_xmm0_to_int", "rt_f64_to_str_raw", "rt_b_print_err", "rt_clo_print_err", "rt_b_xa_try", "rt_clo_xa_try", "xfn___xa_parse_lisp", "xfn___xa_format_sexp", "xfn___xa_format_program", "xfn___xa_sort_keys", "xfn___xa_f64_parse", "rt_has_avx2_fma", "rt_has_sha_ni", "rt_pool_run_avx2", "rt_b_f64_vec_set", "rt_clo_f64_vec_set", "rt_fbip_i64_vec_set", "rt_fbip_vec_set", "rt_fbip_f64_vec_set", "rt_fbip_f32_vec_set", "rt_fbip_i32_vec_set", "rt_fbip_u8_vec_set", "rt_fbip_f64_vec_axpy", "rt_fbip_map_put", "rt_fbip_reverse", "rt_b_bytes_find_byte_raw"]).
 
 %% Tail-recursively concatenates reversed lists of JIT symbol names into one flat list.
 xa_rt_jit_concat_rev(Revlists, Acc) ->
@@ -14667,6 +14758,7 @@ xa_rt_emit_rtfix_data_a_onto(Acc) ->
         ),
         xa_rt_data_cstr("rt_efs_strbig", "String length limit exceeded (limit 67108864 bytes)\n"),
         xa_rt_data_cstr("rt_efs_aplist", "apply expects a proper list as its last argument, got "),
+        xa_rt_data_cstr("rt_efs_spawnl", "spawn: expected proper list, got "),
         xa_rt_data_cstr("rt_efs_append", "append expects lists, got "),
         xa_rt_data_cstr("rt_efs_sapp", "string-append expects strings, got "),
         xa_rt_data_cstr("rt_efs_arpfx", "Arity mismatch: "),

@@ -911,24 +911,43 @@
       (xan-mod-rw-type-list (cdr xs) cur-mod local-typs impenv mods tparams (cons r acc)))))
 
 ;; Rewrite symbol references across a list of expressions in module scope.
-(def xan-mod-rw-expr-list (xs cur-mod ldefs ltyps impenv mods bnd acc)
+(def xan-mod-rw-expr-list (xs cur-mod ldefs ltyps impenv mods tparams bnd acc)
   (if (null xs)
     (cons t (reverse acc))
-    (xan-let-ok ((r (xan-mod-rw-expr (car xs) cur-mod ldefs ltyps impenv mods bnd)))
-      (xan-mod-rw-expr-list (cdr xs) cur-mod ldefs ltyps impenv mods bnd (cons r acc)))))
+    (xan-let-ok ((r (xan-mod-rw-expr (car xs) cur-mod ldefs ltyps impenv mods tparams bnd)))
+      (xan-mod-rw-expr-list (cdr xs) cur-mod ldefs ltyps impenv mods tparams bnd (cons r acc)))))
 
-;; Rewrite let/let*/par-let binding RHSes and extend the local binder mask.
-(def xan-mod-rw-let-binds (binds cur-mod ldefs ltyps impenv mods eval-bnd body-bnd seq-p acc)
+;; Parse a let/let*/par-let binding LHS as either a bare symbol or a typed `(sym type)` pair.
+(def xan-let-lhs-parts (lhs)
+  (cond
+    ((and (symbolp lhs) (not (null lhs)) (not (eq lhs t)))
+     (cons lhs nil))
+    ((and (pairp lhs)
+          (fx= (xan-proper-list-len lhs) 2)
+          (not (null (cadr lhs)))
+          (symbolp (car lhs))
+          (not (null (car lhs)))
+          (not (eq (car lhs) t)))
+     (cons (car lhs) (cadr lhs)))
+    (t nil)))
+
+;; Rewrite let/let*/par-let binding RHSes and optional type annotations, extending the local binder mask.
+(def xan-mod-rw-let-binds (binds cur-mod ldefs ltyps impenv mods tparams eval-bnd body-bnd seq-p acc)
   (if (null binds)
     (cons t (cons (reverse acc) body-bnd))
-    (let ((b (car binds)))
-      (if (not (and (pairp b) (fx= (xan-proper-list-len b) 2) (symbolp (car b))))
+    (let* ((b (car binds))
+           (lp (if (and (pairp b) (fx= (xan-proper-list-len b) 2)) (xan-let-lhs-parts (car b)) nil)))
+      (if (null lp)
         (cons nil "Module error: malformed let binding")
-        (xan-let-ok ((vr (xan-mod-rw-expr (cadr b) cur-mod ldefs ltyps impenv mods eval-bnd)))
-          (let* ((nbnd (put body-bnd (car b) t))
+        (xan-let-ok ((nlhs (if (null (cdr lp))
+                             (cons t (car lp))
+                             (xan-let-ok ((nty (xan-mod-rw-type (cdr lp) cur-mod ltyps impenv mods tparams)))
+                               (cons t (list (car lp) nty)))))
+                     (vr (xan-mod-rw-expr (cadr b) cur-mod ldefs ltyps impenv mods tparams eval-bnd)))
+          (let* ((nbnd (put body-bnd (car lp) t))
                  (neval (if seq-p nbnd eval-bnd)))
-            (xan-mod-rw-let-binds (cdr binds) cur-mod ldefs ltyps impenv mods neval nbnd seq-p
-              (cons (list (car b) vr) acc))))))))
+            (xan-mod-rw-let-binds (cdr binds) cur-mod ldefs ltyps impenv mods tparams neval nbnd seq-p
+              (cons (list nlhs vr) acc))))))))
 
 ;; Rewrite match patterns in module scope, distinguishing nullary ADT constructors from pattern variables (patterns are
 ;; pre-normalized by `xan-mnorm-eval`, so an `else` left here is an ordinary binder).
@@ -994,7 +1013,7 @@
       (xan-mod-rw-pat-list (cdr ps) cur-mod ldefs ltyps impenv mods (cdr r) (cons (car r) acc)))))
 
 ;; Rewrite match clause patterns, :when guards, and bodies in module scope.
-(def xan-mod-rw-match-clauses (cls cur-mod ldefs ltyps impenv mods bnd acc)
+(def xan-mod-rw-match-clauses (cls cur-mod ldefs ltyps impenv mods tparams bnd acc)
   (if (null cls)
     (cons t (reverse acc))
     (let ((sr (xan-split-match-clause (car cls))))
@@ -1002,37 +1021,37 @@
         (cons nil "Module error: malformed match clause")
         (xan-let-ok ((pr (xan-mod-rw-pat (at sr 1) cur-mod ldefs ltyps impenv mods bnd))
                      (g1 (if (at sr 2)
-                           (xan-mod-rw-expr (at sr 3) cur-mod ldefs ltyps impenv mods (cdr pr))
+                           (xan-mod-rw-expr (at sr 3) cur-mod ldefs ltyps impenv mods tparams (cdr pr))
                            (cons t nil)))
-                     (b1 (xan-mod-rw-expr-list (at sr 4) cur-mod ldefs ltyps impenv mods (cdr pr) nil)))
+                     (b1 (xan-mod-rw-expr-list (at sr 4) cur-mod ldefs ltyps impenv mods tparams (cdr pr) nil)))
           (let ((cl1 (if (at sr 2)
                        (cons (car pr) (cons ':when (cons g1 b1)))
                        (cons (car pr) b1))))
-            (xan-mod-rw-match-clauses (cdr cls) cur-mod ldefs ltyps impenv mods bnd (cons cl1 acc))))))))
+            (xan-mod-rw-match-clauses (cdr cls) cur-mod ldefs ltyps impenv mods tparams bnd (cons cl1 acc))))))))
 
 ;; Rewrite all test and body expressions in cond clauses within module scope.
-(def xan-mod-rw-cond-clauses (cls cur-mod ldefs ltyps impenv mods bnd acc)
+(def xan-mod-rw-cond-clauses (cls cur-mod ldefs ltyps impenv mods tparams bnd acc)
   (if (null cls)
     (cons t (reverse acc))
     (let ((cl (car cls)))
       (if (not (and (pairp cl) (xan-proper-list-p cl)))
         (cons nil "Module error: malformed cond clause")
-        (xan-let-ok ((e1 (xan-mod-rw-expr-list cl cur-mod ldefs ltyps impenv mods bnd nil)))
-          (xan-mod-rw-cond-clauses (cdr cls) cur-mod ldefs ltyps impenv mods bnd (cons e1 acc)))))))
+        (xan-let-ok ((e1 (xan-mod-rw-expr-list cl cur-mod ldefs ltyps impenv mods tparams bnd nil)))
+          (xan-mod-rw-cond-clauses (cdr cls) cur-mod ldefs ltyps impenv mods tparams bnd (cons e1 acc)))))))
 
 ;; Rewrite case branch bodies while keeping literal dispatch keys untouched.
-(def xan-mod-rw-case-clauses (cls cur-mod ldefs ltyps impenv mods bnd acc)
+(def xan-mod-rw-case-clauses (cls cur-mod ldefs ltyps impenv mods tparams bnd acc)
   (if (null cls)
     (cons t (reverse acc))
     (let ((cl (car cls)))
       (if (not (and (pairp cl) (xan-proper-list-p cl) (pairp (cdr cl))))
         (cons nil "Module error: malformed case clause")
-        (xan-let-ok ((e1 (xan-mod-rw-expr-list (cdr cl) cur-mod ldefs ltyps impenv mods bnd nil)))
-          (xan-mod-rw-case-clauses (cdr cls) cur-mod ldefs ltyps impenv mods bnd
+        (xan-let-ok ((e1 (xan-mod-rw-expr-list (cdr cl) cur-mod ldefs ltyps impenv mods tparams bnd nil)))
+          (xan-mod-rw-case-clauses (cdr cls) cur-mod ldefs ltyps impenv mods tparams bnd
             (cons (cons (car cl) e1) acc)))))))
 
 ;; Rewrite an expression in module or top-level scope, resolving qualified/imported names and rejecting builtin shadowing.
-(def xan-mod-rw-expr (expr cur-mod ldefs ltyps impenv mods bnd)
+(def xan-mod-rw-expr (expr cur-mod ldefs ltyps impenv mods tparams bnd)
   (cond
     ((symbolp expr)
      (xan-mod-rewrite-sym expr cur-mod ldefs (if (null cur-mod) (map) ltyps) impenv mods bnd))
@@ -1048,31 +1067,31 @@
          ((or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*))
           (if (or (fx< (xan-proper-list-len expr) 3) (not (xan-proper-list-p (cadr expr))))
             (xan-err-cat "Module error: malformed " (str hd))
-            (xan-let-ok ((br (xan-mod-rw-let-binds (cadr expr) cur-mod ldefs ltyps impenv mods bnd bnd (eq hd 'let*) nil))
-                         (bd (xan-mod-rw-expr-list (cddr expr) cur-mod ldefs ltyps impenv mods (cdr br) nil)))
+            (xan-let-ok ((br (xan-mod-rw-let-binds (cadr expr) cur-mod ldefs ltyps impenv mods tparams bnd bnd (eq hd 'let*) nil))
+                         (bd (xan-mod-rw-expr-list (cddr expr) cur-mod ldefs ltyps impenv mods tparams (cdr br) nil)))
               (cons t (cons hd (cons (car br) bd))))))
          ((or (eq hd 'bind) (eq hd 'mv-let))
           (if (or (fx< (xan-proper-list-len expr) 4) (not (xan-proper-list-p (cadr expr)))
                   (not (xan-all-symbols-p (cadr expr))))
             (xan-err-cat "Module error: malformed " (str hd))
-            (xan-let-ok ((p1 (xan-mod-rw-expr (nth 2 expr) cur-mod ldefs ltyps impenv mods bnd))
-                         (bd (xan-mod-rw-expr-list (cdr (cddr expr)) cur-mod ldefs ltyps impenv mods
+            (xan-let-ok ((p1 (xan-mod-rw-expr (nth 2 expr) cur-mod ldefs ltyps impenv mods tparams bnd))
+                         (bd (xan-mod-rw-expr-list (cdr (cddr expr)) cur-mod ldefs ltyps impenv mods tparams
                                (xan-mod-bind-syms (cadr expr) bnd) nil)))
               (cons t (cons hd (cons (cadr expr) (cons p1 bd)))))))
          ((eq hd 'cond)
-          (xan-let-ok ((c1 (xan-mod-rw-cond-clauses (cdr expr) cur-mod ldefs ltyps impenv mods bnd nil)))
+          (xan-let-ok ((c1 (xan-mod-rw-cond-clauses (cdr expr) cur-mod ldefs ltyps impenv mods tparams bnd nil)))
             (cons t (cons 'cond c1))))
          ((eq hd 'case)
           (if (fx< (xan-proper-list-len expr) 2)
             (cons nil "Module error: malformed case")
-            (xan-let-ok ((s1 (xan-mod-rw-expr (cadr expr) cur-mod ldefs ltyps impenv mods bnd))
-                         (c1 (xan-mod-rw-case-clauses (cddr expr) cur-mod ldefs ltyps impenv mods bnd nil)))
+            (xan-let-ok ((s1 (xan-mod-rw-expr (cadr expr) cur-mod ldefs ltyps impenv mods tparams bnd))
+                         (c1 (xan-mod-rw-case-clauses (cddr expr) cur-mod ldefs ltyps impenv mods tparams bnd nil)))
               (cons t (cons 'case (cons s1 c1))))))
          ((eq hd 'match)
           (if (fx< (xan-proper-list-len expr) 2)
             (cons nil "Module error: malformed match")
-            (xan-let-ok ((s1 (xan-mod-rw-expr (cadr expr) cur-mod ldefs ltyps impenv mods bnd))
-                         (c1 (xan-mod-rw-match-clauses (cddr expr) cur-mod ldefs ltyps impenv mods bnd nil)))
+            (xan-let-ok ((s1 (xan-mod-rw-expr (cadr expr) cur-mod ldefs ltyps impenv mods tparams bnd))
+                         (c1 (xan-mod-rw-match-clauses (cddr expr) cur-mod ldefs ltyps impenv mods tparams bnd nil)))
               (cons t (cons 'match (cons s1 c1))))))
          (t
           (let* ((hs (string-downcase (str hd)))
@@ -1084,7 +1103,7 @@
               (xan-let-ok ((h1 (if (xan-reserved-op-p hd)
                                  (cons t hd)
                                  (xan-mod-rewrite-sym hd cur-mod ldefs (if (null cur-mod) (map) ltyps) impenv mods bnd)))
-                           (a1 (xan-mod-rw-expr-list (cdr expr) cur-mod ldefs ltyps impenv mods bnd nil)))
+                           (a1 (xan-mod-rw-expr-list (cdr expr) cur-mod ldefs ltyps impenv mods tparams bnd nil)))
                 (cons t (cons h1 a1)))))))))))
 
 ;; Insert a list of bound local variable symbols into a lexical binder set.
@@ -1110,7 +1129,7 @@
          ((and (pairp p) (fx= (xan-proper-list-len p) 3) (symbolp (car p)))
           (xan-let-ok ((tr (xan-mod-rw-type (cadr p) cur-mod ltyps impenv mods tparams)))
             (let ((nbnd (put bnd (car p) t)))
-              (xan-let-ok ((pr (xan-mod-rw-expr (nth 2 p) cur-mod ldefs ltyps impenv mods nbnd)))
+              (xan-let-ok ((pr (xan-mod-rw-expr (nth 2 p) cur-mod ldefs ltyps impenv mods tparams nbnd)))
                 (xan-mod-rw-params (cdr ps) cur-mod ldefs ltyps impenv mods tparams nbnd
                   (cons (list (car p) tr pr) acc))))))
          (t (cons nil "Module error: malformed parameter")))))))
@@ -1211,22 +1230,22 @@
            (or (xan-ret-mentions-result-p (cadr spec) cur-mod ltyps impenv mods)
                (not (xan-mod-is-type-head-p (car (cadr spec)) cur-mod ltyps impenv mods))))
     (xan-let-ok ((tr (xan-mod-rw-type (car spec) cur-mod ltyps impenv mods tparams))
-                 (er (xan-mod-rw-expr (cadr spec) cur-mod ldefs ltyps impenv mods (put bnd 'result t))))
+                 (er (xan-mod-rw-expr (cadr spec) cur-mod ldefs ltyps impenv mods tparams (put bnd 'result t))))
       (cons t (list tr er)))
     (xan-mod-rw-type spec cur-mod ltyps impenv mods tparams)))
 
 ;; Rewrite leading requires/ensures/decreases contract clauses and body expressions in module scope.
-(def xan-mod-rw-clauses-and-body (rest cur-mod ldefs ltyps impenv mods bnd acc)
+(def xan-mod-rw-clauses-and-body (rest cur-mod ldefs ltyps impenv mods tparams bnd acc)
   (if (null rest)
     (cons t (reverse acc))
     (let ((f (car rest)))
       (if (and (pairp f) (xan-proper-list-p f) (symbolp (car f))
                (or (eq (car f) 'requires) (eq (car f) 'ensures) (eq (car f) 'decreases)))
         (let ((ebnd (if (eq (car f) 'ensures) (put bnd 'result t) bnd)))
-          (xan-let-ok ((er (xan-mod-rw-expr-list (cdr f) cur-mod ldefs ltyps impenv mods ebnd nil)))
-            (xan-mod-rw-clauses-and-body (cdr rest) cur-mod ldefs ltyps impenv mods bnd
+          (xan-let-ok ((er (xan-mod-rw-expr-list (cdr f) cur-mod ldefs ltyps impenv mods tparams ebnd nil)))
+            (xan-mod-rw-clauses-and-body (cdr rest) cur-mod ldefs ltyps impenv mods tparams bnd
               (cons (cons (car f) er) acc))))
-        (xan-let-ok ((br (xan-mod-rw-expr-list rest cur-mod ldefs ltyps impenv mods bnd nil)))
+        (xan-let-ok ((br (xan-mod-rw-expr-list rest cur-mod ldefs ltyps impenv mods tparams bnd nil)))
           (cons t (xan-rev-append acc br)))))))
 
 ;; Flatten one top-level or module-body declaration (def, struct, data, law) into qualified top-level form.
@@ -1261,7 +1280,7 @@
                             (has-cap (and (pairp rest1) (xan-cap-form-p (car rest1)) (pairp (cdr rest1))))
                             (cap-tok (if has-cap (car rest1) nil))
                             (rest2 (if has-cap (cdr rest1) rest1)))
-                       (xan-let-ok ((br (xan-mod-rw-clauses-and-body rest2 cur-mod ldefs ltyps impenv mods bnd nil)))
+                       (xan-let-ok ((br (xan-mod-rw-clauses-and-body rest2 cur-mod ldefs ltyps impenv mods tp-set bnd nil)))
                          (let* ((tail1 (if has-cap (cons cap-tok br) br))
                                 (tail2 (if has-ret (cons '-> (cons rr tail1)) tail1)))
                            (cons t (list (cons hd (cons nhdr (cons ps1 tail2)))))))))))))))
@@ -1307,11 +1326,11 @@
                   (lvars (nth 2 f)))
              (xan-let-ok ((_vchk (xan-check-unique-syms lvars (map) (cat "law " (str nlnm)))))
                (let ((lbnd (xan-mod-bind-syms lvars (map))))
-                 (xan-let-ok ((lr (xan-mod-rw-expr (nth 3 f) cur-mod ldefs ltyps impenv mods lbnd))
-                              (rr (xan-mod-rw-expr (nth 4 f) cur-mod ldefs ltyps impenv mods lbnd)))
+                 (xan-let-ok ((lr (xan-mod-rw-expr (nth 3 f) cur-mod ldefs ltyps impenv mods (map) lbnd))
+                              (rr (xan-mod-rw-expr (nth 4 f) cur-mod ldefs ltyps impenv mods (map) lbnd)))
                    (cons t (list (list hd nlnm lvars lr rr)))))))))
         (t
-         (xan-let-ok ((er (xan-mod-rw-expr f cur-mod ldefs ltyps impenv mods (map))))
+         (xan-let-ok ((er (xan-mod-rw-expr f cur-mod ldefs ltyps impenv mods (map) (map))))
            (cons t (list er))))))))
 
 ;; Flatten a list of module or top-level forms into a single flat form stream.
@@ -1527,12 +1546,15 @@
 (def xan-thread-expand-bnds (bnds n used eval-bnd body-bnd seq-p acc)
   (if (null bnds)
     (values t (reverse acc) n used body-bnd)
-    (let ((b (car bnds)))
-      (if (and (pairp b) (xan-proper-list-p b) (fx= (xan-proper-list-len b) 2) (symbolp (car b)))
+    (let* ((b (car bnds))
+           (lp (if (and (pairp b) (xan-proper-list-p b) (fx= (xan-proper-list-len b) 2))
+                 (xan-let-lhs-parts (car b))
+                 nil)))
+      (if (not (null lp))
         (bind (ok rv n1 u1) (xan-thread-expand-expr (cadr b) n used eval-bnd)
           (if (null ok)
             (values nil rv n1 u1 body-bnd)
-            (let* ((nbnd (put body-bnd (car b) t))
+            (let* ((nbnd (put body-bnd (car lp) t))
                    (neval (if seq-p nbnd eval-bnd)))
               (xan-thread-expand-bnds (cdr bnds) n1 u1 neval nbnd seq-p (cons (list (car b) rv) acc)))))
         (xan-thread-expand-bnds (cdr bnds) n used eval-bnd body-bnd seq-p (cons b acc))))))
@@ -2467,6 +2489,104 @@
                     (cons pn names) (cons ept types) t nreqs))))))
          (t (xan-err-cat "Malformed parameter spec in " ctx)))))))
 
+;; Resolve annotations now, retaining them on binders for the symbolic RHS check.
+(def xan-norm-let-binds (binds tmap norm-amap tp-set ctx acc)
+  (cond
+    ((null binds) (cons t (reverse acc)))
+    ((not (pairp binds)) (xan-err-cat "Malformed let bindings in " ctx))
+    (t
+     (let* ((b (car binds))
+            (lp (if (and (pairp b) (fx= (xan-proper-list-len b) 2)) (xan-let-lhs-parts (car b)) nil)))
+       (if (null lp)
+         (xan-err-cat "Malformed let binding in " ctx)
+         (xan-let-ok ((nlhs (if (symbolp (car b))
+                             (cons t (car lp))
+                             (xan-let-ok ((ty (xan-resolve-type-expr (cdr lp) tmap norm-amap tp-set ctx)))
+                               (cons t (list (car lp) ty)))))
+                      (nrhs (xan-norm-let-expr (cadr b) tmap norm-amap tp-set ctx)))
+           (xan-norm-let-binds (cdr binds) tmap norm-amap tp-set ctx (cons (list nlhs nrhs) acc))))))))
+
+;; Resolve annotations on typed let/let*/par-let bindings across a list of expressions.
+(def xan-norm-let-list (xs tmap norm-amap tp-set ctx acc)
+  (if (null xs)
+    (cons t (reverse acc))
+    (xan-let-ok ((r (xan-norm-let-expr (car xs) tmap norm-amap tp-set ctx)))
+      (xan-norm-let-list (cdr xs) tmap norm-amap tp-set ctx (cons r acc)))))
+
+;; Resolve annotations on typed let bindings inside cond clauses.
+(def xan-norm-let-cond (cls tmap norm-amap tp-set ctx acc)
+  (if (null cls)
+    (cons t (reverse acc))
+    (let ((cl (car cls)))
+      (if (and (pairp cl) (xan-proper-list-p cl))
+        (xan-let-ok ((r (xan-norm-let-list cl tmap norm-amap tp-set ctx nil)))
+          (xan-norm-let-cond (cdr cls) tmap norm-amap tp-set ctx (cons r acc)))
+        (xan-norm-let-cond (cdr cls) tmap norm-amap tp-set ctx (cons cl acc))))))
+
+;; Resolve annotations on typed let bindings inside case clause bodies while preserving literal keys.
+(def xan-norm-let-case (cls tmap norm-amap tp-set ctx acc)
+  (if (null cls)
+    (cons t (reverse acc))
+    (let ((cl (car cls)))
+      (if (and (pairp cl) (xan-proper-list-p cl) (pairp (cdr cl)))
+        (xan-let-ok ((r (xan-norm-let-list (cdr cl) tmap norm-amap tp-set ctx nil)))
+          (xan-norm-let-case (cdr cls) tmap norm-amap tp-set ctx (cons (cons (car cl) r) acc)))
+        (xan-norm-let-case (cdr cls) tmap norm-amap tp-set ctx (cons cl acc))))))
+
+;; Resolve annotations on typed let bindings inside match :when guards and clause bodies while preserving patterns.
+(def xan-norm-let-match (cls tmap norm-amap tp-set ctx acc)
+  (if (null cls)
+    (cons t (reverse acc))
+    (let* ((cl (car cls))
+           (sr (xan-split-match-clause cl)))
+      (if (null (at sr 0))
+        (xan-norm-let-match (cdr cls) tmap norm-amap tp-set ctx (cons cl acc))
+        (xan-let-ok ((ng (if (at sr 2)
+                           (xan-norm-let-expr (at sr 3) tmap norm-amap tp-set ctx)
+                           (cons t nil)))
+                     (nb (xan-norm-let-list (at sr 4) tmap norm-amap tp-set ctx nil)))
+          (let ((ncl (if (at sr 2)
+                       (cons (at sr 1) (cons ':when (cons ng nb)))
+                       (cons (at sr 1) nb))))
+            (xan-norm-let-match (cdr cls) tmap norm-amap tp-set ctx (cons ncl acc))))))))
+
+;; Recursively resolve typed let/let*/par-let binding annotations in an expression, skipping quotes/patterns.
+(def xan-norm-let-expr (expr tmap norm-amap tp-set ctx)
+  (if (not (and (pairp expr) (xan-proper-list-p expr)))
+    (cons t expr)
+    (let ((hd (car expr))
+          (args (cdr expr)))
+      (cond
+        ((not (symbolp hd))
+         (xan-norm-let-list expr tmap norm-amap tp-set ctx nil))
+        ((or (eq hd 'quote) (eq hd '__xa_vec_lit) (eq hd '__xan_float))
+         (cons t expr))
+        ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (pairp args))
+         (xan-let-ok ((nb (xan-norm-let-binds (car args) tmap norm-amap tp-set ctx nil))
+                      (nbody (xan-norm-let-list (cdr args) tmap norm-amap tp-set ctx nil)))
+           (cons t (cons hd (cons nb nbody)))))
+        ((and (or (eq hd 'bind) (eq hd 'mv-let)) (pairp args) (pairp (cdr args)))
+         (xan-let-ok ((np (xan-norm-let-expr (cadr args) tmap norm-amap tp-set ctx))
+                      (nbody (xan-norm-let-list (cddr args) tmap norm-amap tp-set ctx nil)))
+           (cons t (cons hd (cons (car args) (cons np nbody))))))
+        ((and (eq hd 'cond) (pairp args))
+         (xan-let-ok ((nc (xan-norm-let-cond args tmap norm-amap tp-set ctx nil)))
+           (cons t (cons hd nc))))
+        ((and (eq hd 'case) (pairp args))
+         (xan-let-ok ((ns (xan-norm-let-expr (car args) tmap norm-amap tp-set ctx))
+                      (nc (xan-norm-let-case (cdr args) tmap norm-amap tp-set ctx nil)))
+           (cons t (cons hd (cons ns nc)))))
+        ((and (eq hd 'match) (pairp args))
+         (xan-let-ok ((ns (xan-norm-let-expr (car args) tmap norm-amap tp-set ctx))
+                      (nc (xan-norm-let-match (cdr args) tmap norm-amap tp-set ctx nil)))
+           (cons t (cons hd (cons ns nc)))))
+        ((and (eq hd 'lambda) (pairp args))
+         (xan-let-ok ((nbody (xan-norm-let-list (cdr args) tmap norm-amap tp-set ctx nil)))
+           (cons t (cons hd (cons (car args) nbody)))))
+        (t
+         (xan-let-ok ((na (xan-norm-let-list args tmap norm-amap tp-set ctx nil)))
+           (cons t (cons hd na))))))))
+
 ;; Parse contract clauses (requires / ensures / decreases) before function body
 (def xan-parse-clauses (rest reqs ens decs)
   (if (null rest)
@@ -2584,8 +2704,12 @@
                             (body (at clv 3)))
                        (if (null body)
                          (cons nil (cat "Empty function body in " (str nm)))
-                         (cons t (vec nm pnames ptypes ret-ty (at cinfo 0) (at cinfo 2)
-                                      reqs ens decs body tps)))))))))))))))
+                         (xan-let-ok ((reqs1 (xan-norm-let-list reqs tmap norm-amap tp-set (str nm) nil))
+                                      (ens1 (xan-norm-let-list ens tmap norm-amap tp-set (str nm) nil))
+                                      (decs1 (xan-norm-let-list decs tmap norm-amap tp-set (str nm) nil))
+                                      (body1 (xan-norm-let-list body tmap norm-amap tp-set (str nm) nil)))
+                           (cons t (vec nm pnames ptypes ret-ty (at cinfo 0) (at cinfo 2)
+                                        reqs1 ens1 decs1 body1 tps))))))))))))))))
 
 ;; Collect all declarations: structs, datas, defuns, laws
 ;; Returns (cons t (vec smap snames dmap vmap defuns dmap-fns laws effects allowed))
@@ -2723,9 +2847,13 @@
             ((or (eq hd 'law) (eq hd 'bidi-law) (eq hd 'verify-theorem))
              (if (not (xan-law-form-valid-p f))
                (cons nil "Malformed law/verify-theorem form")
-               (xan-let-ok ((vchk (xan-check-unique-syms (nth 2 f) (map) (cat "law " (str (cadr f))))))
-                 (xan-collect-decls (cdr forms) tmap norm-amap smap snames dmap vmap defuns fnmap
-                   (cons f laws) effects allowed used))))
+               (let ((lctx (cat "law " (str (cadr f)))))
+                 (xan-let-ok ((vchk (xan-check-unique-syms (nth 2 f) (map) lctx))
+                              (nlhs (xan-norm-let-expr (nth 3 f) tmap norm-amap (map) lctx))
+                              (nrhs (xan-norm-let-expr (nth 4 f) tmap norm-amap (map) lctx)))
+                   (let ((nf (list (car f) (cadr f) (nth 2 f) nlhs nrhs)))
+                     (xan-collect-decls (cdr forms) tmap norm-amap smap snames dmap vmap defuns fnmap
+                       (cons nf laws) effects allowed used))))))
             ((eq hd 'export)
              (xan-collect-decls (cdr forms) tmap norm-amap smap snames dmap vmap defuns fnmap laws effects allowed used))
             (t
@@ -3135,11 +3263,11 @@
     ((null binds) (cons t bnd))
     ((not (pairp binds)) (xan-err-cat "Malformed let bindings in " ctx))
     (t
-     (let ((b (car binds)))
-       (if (not (and (pairp b) (fx= (xan-proper-list-len b) 2)
-                     (symbolp (car b)) (not (null (car b))) (not (eq (car b) t))))
+     (let* ((b (car binds))
+            (lp (if (and (pairp b) (fx= (xan-proper-list-len b) 2)) (xan-let-lhs-parts (car b)) nil)))
+       (if (null lp)
          (xan-err-cat "Malformed let binding in " ctx)
-         (let ((nm (car b)))
+         (let ((nm (car lp)))
            (if (and (not seq-p) (has seen nm))
              (cons nil (cat "Duplicate binder '" (str nm) "' in parallel let/par-let in " ctx))
              (xan-let-ok ((vr (xan-audit-expr (cadr b) (if seq-p bnd bnd) ctx allowed effects dmap smap vmap)))
@@ -3295,7 +3423,7 @@
 
 ;; Add all variable names from a let binding list into the lexical shadow map during call collection.
 (def xan-bind-let-names (bs bnd)
-  (if (null bs) bnd (xan-bind-let-names (cdr bs) (put bnd (car (car bs)) t))))
+  (if (null bs) bnd (xan-bind-let-names (cdr bs) (put bnd (car (xan-let-lhs-parts (car (car bs)))) t))))
 
 ;; Collect user function calls inside let/let*/par-let binding RHS expressions.
 (def xan-collect-calls-binds (bs fnmap bnd seq-p acc)
@@ -3303,7 +3431,7 @@
     acc
     (let* ((b (car bs))
            (a1 (xan-collect-calls-expr (cadr b) fnmap bnd acc))
-           (nb (if seq-p (put bnd (car b) t) bnd)))
+           (nb (if seq-p (put bnd (car (xan-let-lhs-parts (car b))) t) bnd)))
       (xan-collect-calls-binds (cdr bs) fnmap nb seq-p a1))))
 
 ;; Collect user function calls across a list of expressions.
@@ -5908,10 +6036,13 @@
 ;; Return the struct operator lookup table (make-S, S-f, S-with-f) from the global VC environment.
 (def xan-ge-sopmap (g) (at g 11))
 
-;; Clone the global VC environment with an updated non-recursive call inlining depth.
-(def xan-ge-with-idepth (g d)
+;; Return type parameter kinds for annotations in the current function's expressions.
+(def xan-ge-tparams (g) (vec-get-or g 12 nil))
+
+;; Change lexical type scope when entering a callee while preserving the verification context.
+(def xan-ge-with-scope (g depth tp-bind)
   (vec (at g 0) (at g 1) (at g 2) (at g 3) (at g 4) (at g 5)
-       (at g 6) (at g 7) (at g 8) (at g 9) d (at g 11)))
+       (at g 6) (at g 7) (at g 8) (at g 9) depth (at g 11) tp-bind))
 
 ;; Build type-param binding map from formal tparams and actual type-arg kinds
 (def xan-bind-tparams (tps ks m)
@@ -6451,24 +6582,41 @@
   (if (null binds)
     (cons t ests)
     (let* ((b (car binds))
-           (nm (car b))
+           (lp (xan-let-lhs-parts (car b)))
+           (nm (car lp))
+           (ty (cdr lp))
+           (want (if ty (xan-type-kind ty (xan-ge-smap genv) (xan-ge-dmap genv) (xan-ge-tparams genv)) nil))
            (rhs (cadr b)))
-      (xan-let-ok ((r (xan-vc-eval-one-bind nm rhs outer-env ests seq-p genv nil)))
+      (xan-let-ok ((_ty (if (and ty (null want))
+                          (xan-err-cat "Unsupported typed let binding: " (str nm))
+                          (cons t nil)))
+                   (r (xan-vc-eval-one-bind nm rhs want outer-env ests seq-p genv nil)))
         (if (fx> (xan-proper-list-len r) 128)
           (cons nil "Verification failed: branch explosion limit (128) exceeded in let")
           (xan-vc-eval-let-binds (cdr binds) outer-env r seq-p genv))))))
 
 ;; Symbolically evaluate one let/let*/par-let binding RHS across active (env . state) pairs and bind its result.
-(def xan-vc-eval-one-bind (nm rhs outer-env ests seq-p genv acc)
+(def xan-vc-eval-one-bind (nm rhs want outer-env ests seq-p genv acc)
   (if (null ests)
     (cons t (reverse acc))
     (let* ((es (car ests))
            (cur-env (car es))
            (st (cdr es))
            (eval-env (if seq-p cur-env outer-env)))
-      (xan-let-ok ((er (xan-vc-eval rhs eval-env st genv nil)))
+      (xan-let-ok ((er (xan-vc-eval rhs eval-env st genv (if (eq want 'any) nil want)))
+                   (_ty (xan-vc-check-let-kinds nm want er)))
         (let ((nacc (xan-vc-bind-results nm cur-env er acc)))
-          (xan-vc-eval-one-bind nm rhs outer-env (cdr ests) seq-p genv nacc))))))
+          (xan-vc-eval-one-bind nm rhs want outer-env (cdr ests) seq-p genv nacc))))))
+
+;; Check all RHS exit kinds without granting runtime validation that a let annotation does not perform.
+(def xan-vc-check-let-kinds (nm want brs)
+  (if (or (null want) (eq want 'any) (null brs))
+    (cons t nil)
+    (let ((got (xan-strip-utd (at (car brs) 1))))
+      (if (or (xan-kind-compat-p got want)
+              (and (pairp got) (eq (car got) want)))
+        (xan-vc-check-let-kinds nm want (cdr brs))
+        (cons nil (cat "Type mismatch in let binding " (str nm) ": expected " (str want) ", got " (str got)))))))
 
 ;; Extend a lexical symbolic environment with a newly bound variable across all result branches.
 (def xan-vc-bind-results (nm base-env brs acc)
@@ -8205,7 +8353,7 @@
 (def xan-vc-inst-fn-sig (sig aks exp-k smap dmap fname)
   (let ((fn-tps (at sig 8)))
     (if (null fn-tps)
-      (cons t (cons (at sig 1) (at sig 2)))
+      (cons t (list (at sig 1) (at sig 2) nil))
       (let* ((ptypes (at sig 9))
              (ret-ty (at sig 10))
              (tp-set (xan-mod-bind-syms fn-tps (map)))
@@ -8225,7 +8373,7 @@
                          (rk (xan-type-kind ret-ty smap dmap tp-bind)))
                     (if (or (null (car pkr)) (null rk))
                       (xan-err-cat "Could not instantiate polymorphic signature of " (str fname))
-                      (cons t (cons (cdr pkr) rk)))))))))))))
+                      (cons t (list (cdr pkr) rk tp-bind)))))))))))))
 
 ;; User Function Call Evaluator (Preconditions, Termination, IH / Non-Rec Inlining)
 (def xan-vc-eval-fn-call (fname brs genv exp-k acc)
@@ -8242,7 +8390,8 @@
            (is-rec (at sig 6)))
       (xan-let-ok ((inst (xan-vc-inst-fn-sig sig aks exp-k (xan-ge-smap genv) (xan-ge-dmap genv) fname)))
         (let* ((pkinds (car inst))
-               (ret-k (cdr inst))
+               (ret-k (nth 1 inst))
+               (g-call (xan-ge-with-scope genv (xan-ge-idepth genv) (nth 2 inst)))
                (gs (xan-sig-param-guards sig))
                ;; A bare type-parameter result has no return guard and may be a payload of an argument.
                (res-k (if (xan-sig-ret-bare-tparam-p sig) (xan-utd-kind ret-k) ret-k)))
@@ -8251,12 +8400,12 @@
                                (cat "call to " (str fname) " i64 arg fix61"))))
             (let ((cenv (xan-vc-bind-call-env pnames aids aks pkinds gs (map))))
               ;; 1. ALWAYS prove callee preconditions at call site!
-              (xan-let-ok ((st1 (xan-vc-prove-preds-on-st reqs cenv st-a genv (cat "requires of " (str fname)))))
+              (xan-let-ok ((st1 (xan-vc-prove-preds-on-st reqs cenv st-a g-call (cat "requires of " (str fname)))))
                 (cond
                   ;; Self-recursive call: verify termination + assume Inductive Hypothesis!
                   ((eq fname (xan-ge-cur-fn genv))
                    (xan-let-ok ((s3 (if (not (null (xan-ge-cur-decs genv)))
-                                      (xan-let-ok ((mr (xan-vc-eval-measures decs cenv st1 genv nil)))
+                                      (xan-let-ok ((mr (xan-vc-eval-measures decs cenv st1 g-call nil)))
                                         (let* ((arg-decs (car mr))
                                                (s2 (cdr mr)))
                                           (xan-let-ok ((nn1 (xan-vc-prove-all-nonneg (xan-ge-cur-decs genv) s2 "decreases current"))
@@ -8267,13 +8416,13 @@
                             (rid (car ar)) (s4a (cdr ar))
                             (s4 (if (eq formal-ret-k 'int) (xan-st-assume-range s4a rid (xan-fx-min) (xan-fx-max)) s4a))
                             (ih-env (put cenv 'result (cons rid res-k))))
-                       (xan-let-ok ((ihr (xan-vc-assume-preds ens ih-env (list s4) genv)))
+                       (xan-let-ok ((ihr (xan-vc-assume-preds ens ih-env (list s4) g-call)))
                          (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
                            (xan-rev-append (xan-vc-sts-to-brs ihr rid res-k nil) acc))))))
                   ;; Non-recursive callee: inline up to depth 4 for exact semantics!
                   ((and (not is-rec) (fx< (xan-ge-idepth genv) 4) (has (xan-ge-fnmap genv) fname))
                    (let* ((d (get (xan-ge-fnmap genv) fname))
-                          (genv-in (xan-ge-with-idepth genv (fx+ (xan-ge-idepth genv) 1))))
+                          (genv-in (xan-ge-with-scope g-call (fx+ (xan-ge-idepth genv) 1) (nth 2 inst))))
                      (xan-let-ok ((ir (xan-vc-eval-progn (at d 9) cenv st1 genv-in ret-k)))
                        (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
                          (xan-rev-append
@@ -8285,7 +8434,7 @@
                           (rid (car ar)) (s2a (cdr ar))
                           (s2 (if (eq formal-ret-k 'int) (xan-st-assume-range s2a rid (xan-fx-min) (xan-fx-max)) s2a))
                           (e-env (put cenv 'result (cons rid res-k))))
-                     (xan-let-ok ((er (xan-vc-assume-preds ens e-env (list s2) genv)))
+                     (xan-let-ok ((er (xan-vc-assume-preds ens e-env (list s2) g-call)))
                        (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
                          (xan-rev-append (xan-vc-sts-to-brs er rid res-k nil) acc))))))))))))))
 
@@ -8356,10 +8505,11 @@
               (env0 (at pv 1))
               (pids (at pv 2))
               (adt-ps (at pv 3))
+              (tp-bind (xan-bind-fn-tparams (at sig 8) (map)))
               ;; Contract genv has cur-fn = nil so requires/decreases/ensures NEVER trigger self-recursive IH!
-              (g-ct (vec smap dmap vmap fnmap tsigs cg nil pids nil adt-ps 0 sopmap))
+              (g-ct (vec smap dmap vmap fnmap tsigs cg nil pids nil adt-ps 0 sopmap tp-bind))
               ;; Body genv carries cur-fn = nm for termination + IH on body calls
-              (g0 (vec smap dmap vmap fnmap tsigs cg nm pids nil adt-ps 0 sopmap)))
+              (g0 (vec smap dmap vmap fnmap tsigs cg nm pids nil adt-ps 0 sopmap tp-bind)))
          ;; Assume requires progressively (checking safety inside requires!)
          (xan-let-ok ((req-sts (xan-vc-assume-preds reqs env0 (list st1) g-ct)))
            (if (null req-sts)
@@ -8383,7 +8533,7 @@
                    (st-m (if (null decs) (cons t (cdr mr)) (xan-vc-prove-entry-measures decs env0 (cdr mr) g-ct nm))))
         (let* ((cur-decs (car mr))
                (g1 (vec (at g0 0) (at g0 1) (at g0 2) (at g0 3) (at g0 4) (at g0 5)
-                        (at g0 6) (at g0 7) cur-decs (at g0 9) 0 (at g0 11))))
+                        (at g0 6) (at g0 7) cur-decs (at g0 9) 0 (at g0 11) (xan-ge-tparams g0))))
           (xan-let-ok ((br (xan-vc-eval-progn (at d 9) env0 st-m g1 ret-k))
                        (er (xan-vc-check-ensures-on-brs br ret-k ens env0 g-ct nm 0 0)))
             (xan-vc-verify-defun-on-req-sts d sig env0 (cdr req-sts) g0 g-ct decs ens ret-k
@@ -8556,15 +8706,26 @@
   (if (null bs)
     (cons t (cons out-bvars out-env))
     (let* ((b (car bs))
-           (nm (car b))
+           (lp (xan-let-lhs-parts (car b)))
+           (nm (car lp))
+           (ty (cdr lp))
            (rhs (cadr b))
            (cur-bv (if seq-p out-bvars bvars))
            (cur-env (if seq-p out-env env)))
       (xan-let-ok ((r (xan-untyped-safety-expr rhs cur-bv cur-env tsigs vmap sopmap fnmap ctx)))
         (let* ((vi (xan-untyped-const-vec-info rhs cur-env))
+               (want (if ty (xan-type-kind ty nil nil nil) nil))
+               (got (cond
+                      ((not (null vi)) (car vi))
+                      ((stringp rhs) 'str)
+                      ((or (null rhs) (eq rhs t)) 'bool)
+                      ((xan-untyped-int-const-expr-p rhs) 'int)
+                      (t nil)))
                (nbv (put out-bvars nm t))
                (nenv (if (not (null vi)) (put out-env nm vi) (del out-env nm))))
-          (xan-untyped-safety-binds (cdr bs) bvars nbv env nenv seq-p tsigs vmap sopmap fnmap ctx))))))
+          (if (and ty (not (or (eq want 'any) (and want got (xan-kind-compat-p got want)))))
+            (cons nil (cat "Cannot verify typed let binding " (str nm) " in untyped " ctx))
+            (xan-untyped-safety-binds (cdr bs) bvars nbv env nenv seq-p tsigs vmap sopmap fnmap ctx)))))))
 
 ;; Strict fail-closed safety checker for untyped pure functions, rejecting trapping ops, recursion, and typed-callee calls.
 (def xan-untyped-safety-expr (expr bvars env tsigs vmap sopmap fnmap ctx)
@@ -9166,9 +9327,10 @@
          (env0 (at pv 1))
          (pids (at pv 2))
          (adt-ps (at pv 3))
-         (g-ct (vec smap dmap vmap fnmap tsigs cg nil pids nil adt-ps 0 sopmap))
+         (tp-bind (xan-bind-fn-tparams (at sig 8) (map)))
+         (g-ct (vec smap dmap vmap fnmap tsigs cg nil pids nil adt-ps 0 sopmap tp-bind))
          ;; idepth = 4, cur-fn = nil => every user fn call becomes a deterministic uninterpreted CC term!
-         (g-eq (vec smap dmap vmap fnmap tsigs cg nil pids nil adt-ps 4 sopmap)))
+         (g-eq (vec smap dmap vmap fnmap tsigs cg nil pids nil adt-ps 4 sopmap tp-bind)))
     (xan-let-ok ((req-sts (xan-vc-assume-preds reqs env0 (list st1) g-ct)))
       (if (null req-sts)
         (cons nil (cat "Equivalence error in " (str nm) ": requires precondition is unsatisfiable"))
@@ -10472,8 +10634,61 @@
         ((null (car ok-r)) (cat "positive suite failed: " (str (cdr ok-r))))
         (t (cdr bad-r))))))
 
-;; Execute all 14 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
-;; CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, R6 soundness/regressions).
+;; Verify typed let/let*/par-let bindings (plain, !unique, with-arena, aliased, and module-qualified) and reject invalid let types.
+(def xan-st-typed-lets () (!io !try)
+  (let* ((ok-src
+           (cat
+             "(type Pos i64)\n"
+             "(def (typed-id a) ((x a)) -> a (let (((y a) x)) y))\n"
+             "(def typed-let-any () -> i64 (let (((unused any) (typed-id 1))) 0))\n"
+             "(module tm\n"
+             "  (export wrap-id Box)\n"
+             "  (struct Box (v i64))\n"
+             "  (def wrap-id ((n i64 (>= n 0))) -> (i64 (>= result 0))\n"
+             "    (let (((a i64) n)) a)))\n"
+             "(module tm2\n"
+             "  (import tm)\n"
+             "  (export gid gid-imp)\n"
+             "  (struct a (x i64))\n"
+             "  (def (gid a) ((v a)) -> a\n"
+             "    (let (((y a) v)) y))\n"
+             "  (def (gid-imp Box) ((v Box)) -> Box\n"
+             "    (if t (let* (((y Box) v)) y) v)))\n"
+             "(import tm)\n"
+             "(import tm2)\n"
+             "(def typed-let-mod-gen ((n i64)) -> (i64 (= result n))\n"
+             "  (gid-imp (gid n)))\n"
+             "(def typed-let-i64 ((n i64 (and (>= n 0) (<= n 1000)))) -> (i64 (>= result 1))\n"
+             "  (let (((a Pos) (+ n 1)))\n"
+             "    (let* (((b i64) (+ a 1)))\n"
+             "      (par-let (((c i64) a) ((d i64) b))\n"
+             "        (+ (wrap-id c) (- d b))))))\n"
+             "(def arena-typed-let ((n i64 (and (>= n 1) (<= n 1024)))) -> (i64 (= result n))\n"
+             "  (with-arena\n"
+             "    (let* (((v0 !i64-vec) (i64-vec-make n 0))\n"
+             "           ((v1 !i64-vec) (i64-vec-set v0 0 42)))\n"
+             "      (i64-vec-len v1))))\n"))
+         (ok-r (xan-verify-source ok-src))
+         (bad-srcs
+           (list
+             "(def f () (let (((x i64) \"bad\")) 0))"
+             "(def f () -> i64 (let (((x i64) \"bad\")) 0))"
+             "(def f () -> i64 (let* (((x i64) 1) ((x str) x)) 0))"
+             "(def f () -> i64 (par-let (((x i64) 1) ((y str) 2)) x))"
+             "(def f ((n i64)) -> i64 (let (((x NoSuchType) n)) x))"
+             "(def f ((v (vec i64))) -> i64 (let (((x (!vec !vec)) v)) 0))"
+             "(def f ((n i64)) -> i64 (let (((x i64 extra) n)) x))"))
+         (bad-r (xan-st-all-rejected bad-srcs 0))
+         (ok (and (car ok-r) (car bad-r))))
+    (xan-st-report "typed-let-bindings" ok
+      (cond
+        (ok (cat "typed let/let*/par-let/!unique/with-arena proved, invalid let types and RHS mismatches rejected="
+                 (str (cdr bad-r)) "/" (str (xan-proper-list-len bad-srcs))))
+        ((null (car ok-r)) (cat "valid typed-let suite failed: " (str (cdr ok-r))))
+        (t (cdr bad-r))))))
+
+;; Execute all 15 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
+;; CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, R6 soundness, typed let bindings).
 (def xan-run-self-test () (!io !try)
   (let* ((t0 (sys-time-ns))
          (p1 (xan-st-kernel-forgeries))
@@ -10490,7 +10705,8 @@
          (p12 (xan-st-types-audit-soundness))
          (p13 (xan-st-else-or-patterns))
          (p14 (xan-st-r6-soundness-and-regressions))
-         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14))
+         (p15 (xan-st-typed-lets))
+         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15))
          (ms (xan-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat (if ok "SELF-TEST ALL PASSED in " "SELF-TEST FAILED in ") ms " ms"))

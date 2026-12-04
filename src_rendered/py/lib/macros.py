@@ -32,6 +32,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 
 # module macros
 
@@ -313,6 +316,8 @@ def macros__parse_adt_let(arg1, rest, def_c1, def_c2, who):
     if (al_truthy(hc) and
         (not (al_truthy(macros__valid_fn_sym_p(c1)) and al_truthy(macros__valid_fn_sym_p(c2))))):
         raise RuntimeError((who + ": invalid constructor pair " + format_sexp(arg1)))
+    elif (al_truthy(hc) and al_equal(string_downcase(str(c1)), string_downcase(str(c2)))):
+        raise RuntimeError((who + ": constructor pair must be distinct " + format_sexp(arg1)))
     elif (macros__proper_list_p(bnds) is None):
         raise RuntimeError((who + ": bindings must be a proper list"))
     elif (macros__proper_list_p(body) is None):
@@ -437,7 +442,37 @@ def macros__valid_type_sym_p(s):
                             (
                                 (
                                     (
-                                        (al_bool((n > 1)) if al_num_eq(al_at(low, 0), 33) else macros__valid_sym_p(s))
+                                        (
+                                            (
+                                                (
+                                                    lambda base:
+                                                        (
+                                                            lambda p:
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                macros__valid_sym_p(string_to_symbol(base))
+                                                                                if al_equal(al_at(p, 1), [string_to_symbol(base)])
+                                                                                else None
+                                                                            )
+                                                                            if al_eq(al_at(p, 0), sym("ok"))
+                                                                            else None
+                                                                        )
+                                                                        if (not al_num_eq(al_at(base, 0), 47))
+                                                                        else None
+                                                                    )
+                                                                    if (not al_equal(base, "_"))
+                                                                    else None
+                                                                )
+                                                        )(try_parse_lisp(base))
+                                                )(al_sub(low, 1, n))
+                                                if (n > 1)
+                                                else None
+                                            )
+                                            if al_num_eq(al_at(low, 0), 33)
+                                            else macros__valid_sym_p(s)
+                                        )
                                         if (not al_num_eq(al_at(low, (n - 1)), 47))
                                         else None
                                     )

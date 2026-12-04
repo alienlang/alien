@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 648 fns, 0 structs | 311 effectful]
-// effects: sys-exec=112, spawn=14, io=2
+// [Alien pure view (go) | 653 fns, 0 structs | 316 effectful]
+// effects: sys-exec=113, spawn=14, io=2
 package alien
 
 // Alien semantics helpers used below
@@ -1090,7 +1090,7 @@ func xatFirstErr(errs any) any {
 	}
 }
 
-// Return the canonical 33-module concatenation order for assembling `src/xa_compiler_all.aln`.
+// Return the canonical 34-module concatenation order for assembling `src/xa_compiler_all.aln`.
 func xatCompilerModules() any {
 	return []any{
 		"xa_ir_asm",
@@ -1123,6 +1123,7 @@ func xatCompilerModules() any {
 		"xa_acr_runtime",
 		"xa_acr_dirty_io",
 		"xa_acr_reactor",
+		"xa_acr_par",
 		"xa_acr_pass",
 		"xa_acr_compile",
 		"xa_acr_compile_a64",
@@ -2741,7 +2742,7 @@ func xatPhase0Wave12Selfcheck() any {
 	}
 }
 
-// Phase 0: verify 33-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
+// Phase 0: verify 34-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 // !caps: (!io !fs-ro !exec)
 func xatRunPhase0(cfg any) any {
 	t0 := sysTimeNs()
@@ -2752,7 +2753,7 @@ func xatRunPhase0(cfg any) any {
 	assembled := xatReadModsLoop(dir, xatCompilerModules(), nil)
 	existing := func() any { if alTruthy(xatStatExists(allPath)) { return readFile(allPath) }; return "" }()
 	if ((!(alEqual(existing, ""))) && (!(alEqual(assembled, existing)))) {
-		return alCat("Phase 0: 33-module concat != xa_compiler_all.aln (", alStr(alLen(assembled)), " vs ", alStr(alLen(existing)), ")")
+		return alCat("Phase 0: 34-module concat != xa_compiler_all.aln (", alStr(alLen(assembled)), " vs ", alStr(alLen(existing)), ")")
 	} else {
 		rawForms := xaStdParseLisp(assembled)
 		hasMac := xatFormsHasDefmacro(rawForms)
@@ -2821,7 +2822,7 @@ func xatRunPhase0(cfg any) any {
 					} else if (fcnt < 8) {
 						return alCat("Phase 0 tools scan found only ", alStr(fcnt), " tools/*.aln files (expected >= 8) in ", toolsDir)
 					} else {
-						print(alCat("  [PASS] Phase 0 (", alStr(ms), " ms): ", alStr(ndefs), " defuns (", alStr(alLen(assembled)), " B), ", "33-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", alStr(alLen(sibMap)), " tool defuns (", alStr(fcnt), " tools/*.aln files)"))
+						print(alCat("  [PASS] Phase 0 (", alStr(ms), " ms): ", alStr(ndefs), " defuns (", alStr(alLen(assembled)), " B), ", "34-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", alStr(alLen(sibMap)), " tool defuns (", alStr(fcnt), " tools/*.aln files)"))
 						return nil
 					}
 				}
@@ -17929,6 +17930,107 @@ func xatCheckP17aXaoXif2(linkerBin any, comp any, td any) any {
 	)
 }
 
+// Check the installed macro definitions without embedding copies or relying on a later type error.
+// !caps: (!fs !exec)
+func xatCheckP17MacroValidation(cliBin any, comp any, libd any, td any) any {
+	dupR := xatPathJoin(td, "p17_let_result_dup.aln")
+	dupO := xatPathJoin(td, "p17_let_some_dup.aln")
+	badType := xatPathJoin(td, "p17_newtype_bad_bang.aln")
+	numType := xatPathJoin(td, "p17_newtype_numeric_bang.aln")
+	goodType := xatPathJoin(td, "p17_newtype_valid_bang.aln")
+	writeFile(dupR, "(import macros)\n(def main () (let-result (Ok oK) () 42))\n")
+	writeFile(dupO, "(import macros)\n(def main () (let-some (Some sOmE) () 42))\n")
+	writeFile(badType, "(import macros)\n(newtype Bad !nil)\n(def main () 42)\n")
+	writeFile(numType, "(import macros)\n(newtype Bad !123)\n(def main () 42)\n")
+	writeFile(goodType, "(import macros)\n(newtype Good !vec)\n(def main () 42)\n")
+	return xatFirstErr(
+		[]any{
+			xatExpectFailTokens(
+				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", dupR, "--macroexpand"},
+				[]any{"let-result: constructor pair must be distinct"},
+				"Phase17 let-result duplicate constructors",
+			),
+			xatExpectFailTokens(
+				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", dupO, "--macroexpand"},
+				[]any{"let-some: constructor pair must be distinct"},
+				"Phase17 let-some duplicate constructors",
+			),
+			xatExpectFailTokens(
+				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", badType, "--macroexpand"},
+				[]any{"newtype: invalid base type"},
+				"Phase17 newtype invalid !base type",
+			),
+			xatExpectFailTokens(
+				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", numType, "--macroexpand"},
+				[]any{"newtype: invalid base type"},
+				"Phase17 newtype numeric !base type",
+			),
+			xatExpectOkTokens(
+				[]any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", goodType, "--macroexpand"},
+				[]any{"!vec"},
+				"Phase17 newtype valid !base type",
+			),
+		},
+	)
+}
+
+// The old result_io locals already avoided this capture at runtime. Check the generated bindings too so
+// dropping the explicit gensyms fails even if the runtime output remains correct.
+// !caps: (!fs !exec)
+func xatCheckP17ResultIoHygiene(cliBin any, comp any, libd any, td any) any {
+	src := xatPathJoin(td, "p17_result_io_hygiene.aln")
+	dst := xatPathJoin(td, "p17_result_io_data")
+	bin := xatPathJoin(td, "p17_result_io_hygiene.elf")
+	argv := []any{cliBin, "--compiler", comp, "--lib-dir", libd, "--file", src}
+	writeFile(
+		src,
+		alCat("(import result)\n(import result_io)\n", "(def main ((rio-path str) (rio-data str) (rio-stdin str) (rio-argv (list str))) (!fs !exec !try)\n", "  (let ((rio-res \"outer\"))\n", "    (list (ok-p (try-write-file rio-data rio-path))\n", "          (ok-val (try-read-file rio-data))\n", "          (ok-val (try-mmap-file rio-data))\n", "          (ok-val (try-sys-exec rio-argv rio-stdin))\n", "          rio-res)))\n"),
+	)
+	expanded := sysExec(append(argv, []any{"--macroexpand"}), "")
+	out := alHead(alTail(expanded))
+	if (!(alHead(expanded) == 0)) {
+		return alCat("Phase17 result_io --macroexpand failed: ", nth(2, expanded))
+	} else if alTruthy(xatCheckAllTokens(
+		out,
+		[]any{
+			"_rio-path str)",
+			"_rio-data str)",
+			"_rio-argv (list str))",
+			"_rio-stdin str)",
+			"_rio-res (result/result",
+		},
+	)) {
+		return "Phase17 result_io --macroexpand missing gensymed macro-local bindings"
+	} else if ((stringFind(out, "((rio-path str) rio-data)", 0) >= 0) ||
+		(stringFind(out, "((rio-data str) rio-path)", 0) >= 0) ||
+		(stringFind(out, "((rio-res (result/result", 0) >= 0) ||
+		(stringFind(out, "((rio-argv (list str)) rio-argv)", 0) >= 0) ||
+		(stringFind(out, "((rio-stdin str) rio-stdin)", 0) >= 0)) {
+		return "Phase17 result_io --macroexpand emitted an ordinary macro-local binding"
+	} else {
+		return alOr(
+			xatExpectOkTokens(
+				append(argv, []any{"--bin", bin}),
+				nil,
+				"Phase17 build result_io hygiene fixture",
+			),
+			func() any {
+				return xatExpectOkExact(
+					[]any{
+						bin,
+						"--call",
+						"main",
+						"--args",
+						formatSexp([]any{"payload", dst, "stdin", []any{"/bin/cat"}}),
+					},
+					"(t \"payload\" \"payload\" (0 \"stdin\" \"\") \"outer\")",
+					"Phase17 result_io caller names and swapped args",
+				)
+			},
+		)
+	}
+}
+
 // Phase 17 standard-library checks: let-ok in a Wave-2 typed module (N-11), (import result_io) under restricted
 // --caps (N-12), and lib/result.aln immune to user pvec-len / try-parse-lisp overrides (N-13).
 // !caps: (!fs !exec)
@@ -18045,6 +18147,8 @@ func xatCheckP17NeonLib(cfg any, cliBin any, comp any, td any) any {
 				[]any{"let binding expected str, got i64"},
 				"Phase17 N-12 result_io macros keep static argument types",
 			),
+			xatCheckP17MacroValidation(cliBin, comp, libd, td),
+			xatCheckP17ResultIoHygiene(cliBin, comp, libd, td),
 		},
 	)
 }
@@ -18595,6 +18699,7 @@ func xatCheckP17b(cliBin any, comp any, td any) any {
 	bO1 := xatPathJoin(td, "p17b_o1_elf")
 	bO2 := xatPathJoin(td, "p17b_o2_elf")
 	bChk := xatPathJoin(td, "p17b_chk_elf")
+	bChk1 := xatPathJoin(td, "p17b_chk1_elf")
 	lpVok := xatPathJoin(td, "p17b_v_inline_ok.aln")
 	lpVbadRet := xatPathJoin(td, "p17b_v_inline_bad.aln")
 	lpVbadI32 := xatPathJoin(td, "p17b_v_bad_i32.aln")
@@ -18603,6 +18708,7 @@ func xatCheckP17b(cliBin any, comp any, td any) any {
 	lpVbadParlet := xatPathJoin(td, "p17b_v_parlet.aln")
 	lpVbadOrt := xatPathJoin(td, "p17b_v_ort.aln")
 	lpVbadIo := xatPathJoin(td, "p17b_v_io_skip.aln")
+	lpVbadJson2 := xatPathJoin(td, "p17b_v_json2.aln")
 	src := stringJoin(
 		[]any{
 			"(struct p17pt (x i64))",
@@ -18614,11 +18720,28 @@ func xatCheckP17b(cliBin any, comp any, td any) any {
 			"  (make-p17pt x))",
 			"(def p17-nonempty ((x i64)) -> (list (pairp result))",
 			"  (if (> x 0) (list x) nil))",
+			"(def p17-patch-u8 ((buf !u8-vec) (idx i64) (b i64)) -> i64",
+			"  (requires (and (>= idx 0) (< idx (u8-vec-len buf)) (>= b 0) (<= b 255)))",
+			"  (ensures (= result (u8-vec-len buf)))",
+			"  (u8-vec-len (u8-vec-set buf idx b)))",
+			"(def p17-bump-u ((v !i64-vec)) -> !i64-vec",
+			"  (requires (> (i64-vec-len v) 0))",
+			"  (ensures (= (i64-vec-ref result 0) (+ (i64-vec-ref v 0) 1)))",
+			"  (i64-vec-set v 0 (+ (i64-vec-ref v 0) 1)))",
+			"(def p17-bump-u-guard ((v !i64-vec)) -> !i64-vec",
+			"  (ensures (or (<= (i64-vec-len v) 0) (= (i64-vec-ref result 0) (+ (i64-vec-ref v 0) 1))))",
+			"  (if (<= (i64-vec-len v) 0) v (i64-vec-set v 0 (+ (i64-vec-ref v 0) 1))))",
+			"(def p17-bump-u-buggy ((v !i64-vec)) -> !i64-vec",
+			"  (requires (> (i64-vec-len v) 0))",
+			"  (ensures (= (i64-vec-ref result 0) (+ (i64-vec-ref v 0) 1)))",
+			"  (i64-vec-set v 0 (+ (i64-vec-ref v 0) 2)))",
 			"(def p17b-ok () (list (p17-safe-at (vec 10 20 30) 1) (p17-clamp 25) (p17pt-x (p17-mkpt 9)) (p17-nonempty 4)))",
+			"(def p17b-uniq-ok () (let* ((n (p17-patch-u8 (u8-vec-from-list '(10 20 30)) 1 99)) ((v1 !i64-vec) (p17-bump-u (i64-vec-make 4 10))) ((v2 !i64-vec) (p17-bump-u-guard (i64-vec-make 0 0))) ((v3 !i64-vec) (p17-bump-u-guard (i64-vec-make 2 20)))) (list n (i64-vec-ref v1 0) (i64-vec-len v2) (i64-vec-ref v3 0))))",
 			"(def p17b-bad-param () (p17-safe-at (vec 10 20) 5))",
 			"(def p17b-bad-ret () (p17-clamp 5))",
 			"(def p17b-bad-mkpt () (p17-mkpt -1))",
 			"(def p17b-bad-nonempty () (p17-nonempty 0))",
+			"(def p17b-bad-uniq-ens () (i64-vec-ref (p17-bump-u-buggy (i64-vec-make 4 10)) 0))",
 		},
 		"\n",
 	)
@@ -18648,6 +18771,10 @@ func xatCheckP17b(cliBin any, comp any, td any) any {
 		"(data OptR2 (NoneR2) (SomeR2 (v i64)))\n(def bad-ort ((x OptR2)) -> i64 (ensures (= result 1)) (match x ((or NoneR2 t) 1)))\n",
 	)
 	writeFile(lpVbadIo, "(def u-skip (x) (ensures (> result 0)) (+ x 1))\n")
+	writeFile(
+		lpVbadJson2,
+		"(def ok-first ((x i64 (>= x 0))) -> (i64 (>= result 0)) x)\n(def bad-second ((x i64 (>= x 0))) -> (i64 (> result 0)) x)\n",
+	)
 	eb := xatFirstErr(
 		[]any{
 			xatExpectOkTokens(
@@ -18659,6 +18786,11 @@ func xatCheckP17b(cliBin any, comp any, td any) any {
 				[]any{cliBin, "--compiler", comp, "--file", lp, "-O2", "--bin", bO2},
 				[]any{"Built"},
 				"Phase17B build -O2",
+			),
+			xatExpectOkTokens(
+				[]any{cliBin, "--compiler", comp, "--file", lp, "-O1", "--check-contracts", "--bin", bChk1},
+				[]any{"Built"},
+				"Phase17B build -O1 --check-contracts",
 			),
 			xatExpectOkTokens(
 				[]any{cliBin, "--compiler", comp, "--file", lp, "-O2", "--check-contracts", "--bin", bChk},
@@ -18680,6 +18812,18 @@ func xatCheckP17b(cliBin any, comp any, td any) any {
 				xatCallOk(bO1, "p17b-ok", "(20 25 9 (4))", "Phase17B valid -O1"),
 				xatCallOk(bO2, "p17b-ok", "(20 25 9 (4))", "Phase17B valid -O2"),
 				xatCallOk(bChk, "p17b-ok", "(20 25 9 (4))", "Phase17B valid --check-contracts"),
+				xatCallOk(bChk1, "p17b-uniq-ok", "(3 11 0 21)", "Phase17B unique+ensures -O1 --check-contracts"),
+				xatCallOk(bChk, "p17b-uniq-ok", "(3 11 0 21)", "Phase17B unique+ensures -O2 --check-contracts"),
+				xatExpectFailTokens(
+					[]any{bChk1, "--call", "p17b-bad-uniq-ens"},
+					[]any{"Contract violation", "ensures"},
+					"Phase17B unique+ensures -O1 violation trap",
+				),
+				xatExpectFailTokens(
+					[]any{bChk, "--call", "p17b-bad-uniq-ens"},
+					[]any{"Contract violation", "ensures"},
+					"Phase17B unique+ensures -O2 violation trap",
+				),
 				xatCallOk(bO2, "p17b-bad-ret", "5", "Phase17B unchecked bad-ret"),
 				xatExpectFailTokens(
 					[]any{bChk, "--call", "p17b-bad-param"},
@@ -18738,6 +18882,11 @@ func xatCheckP17b(cliBin any, comp any, td any) any {
 						[]any{cliBin, "--verify", "--file", lpVbadRet, "--json"},
 						[]any{"\"ok\":false"},
 						"Phase17B --verify broken inline-refinement fails",
+					),
+					xatExpectFailStdoutTokens(
+						[]any{cliBin, "--verify", "--file", lpVbadJson2, "--json"},
+						[]any{"\"ok\":false", "error: unsolved goals"},
+						"Phase17B --verify --json reports Lean error line after passing theorem",
 					),
 					xatExpectFailStdoutTokens(
 						[]any{cliBin, "--verify", "--file", lpVbadI32, "--json"},
@@ -19843,6 +19992,131 @@ func xatCheckFrontendEvalfast(cliBin any, comp any, td any) any {
 	}
 }
 
+// Compiles each negative contract-type fixture both with and without `--check-contracts` at `-O1` and `-O2`.
+// !caps: (!io !fs !exec)
+func xatCheckUniqueContractTypesLoop(cli any, comp any, td any, cases any) any {
+	if (cases == nil) {
+		return nil
+	} else {
+		c := alHead(cases)
+		nm := nth(0, c)
+		src := nth(1, c)
+		tok := nth(2, c)
+		lp := xatPathJoin(td, alCat("n4_ct_", nm, ".aln"))
+		bp := xatPathJoin(td, alCat("n4_ct_", nm, "_bin"))
+		_w := writeFile(lp, src)
+		err := xatFirstErr(
+			[]any{
+				xatExpectFailTokens(
+					[]any{cli, "--compiler", comp, "--file", lp, "-O1", "--bin", bp},
+					[]any{"Type error", tok},
+					alCat("Phase18B contract type ", nm, " -O1"),
+				),
+				xatExpectFailTokens(
+					[]any{cli, "--compiler", comp, "--file", lp, "-O1", "--check-contracts", "--bin", bp},
+					[]any{"Type error", tok},
+					alCat("Phase18B contract type ", nm, " -O1 --check-contracts"),
+				),
+				xatExpectFailTokens(
+					[]any{cli, "--compiler", comp, "--file", lp, "-O2", "--check-contracts", "--bin", bp},
+					[]any{"Type error", tok},
+					alCat("Phase18B contract type ", nm, " -O2 --check-contracts"),
+				),
+			},
+		)
+		if (!(err == nil)) {
+			return err
+		} else {
+			return xatCheckUniqueContractTypesLoop(cli, comp, td, alTail(cases))
+		}
+	}
+}
+
+// Verifies `--check-contracts` preserves parameterized `(!vec T)`/`(!map K V)` and gradual `!T` static types.
+// !caps: (!io !fs !exec)
+func xatCheckUniqueContractTypes(cfg any, td any) any {
+	cli := alGet(cfg, "cli")
+	comp := alGet(cfg, "compiler")
+	cases := []any{
+		[]any{
+			"bad_map",
+			"(def bad-map ((m (!map str i64))) -> (!map str i64) (ensures (= (map-get m \"a\") 10)) (map-put m 123 \"wrong\"))\n(def main () (bad-map (map-put (make-map) \"a\" 10)))\n",
+			"expected str, got i64",
+		},
+		[]any{
+			"bad_vec",
+			"(def bad-vec ((v (!vec i64))) -> (!vec i64) (requires (> (vec-len v) 0)) (ensures (> (vec-len v) 0)) (vec-set v 0 \"not-an-int\"))\n(def main () (bad-vec (vec 1 2)))\n",
+			"expected i64, got str",
+		},
+		[]any{
+			"bad_f64_box",
+			"(def bad-f64-box ((v (!vec f64))) -> (!vec f64) (requires (> (vec-len v) 0)) (ensures (> (vec-len v) 0)) (vec-set v 0 \"not-a-float\"))\n(def main () (+ (vec-ref (bad-f64-box (vec 1.5 2.5)) 0) 1.0))\n",
+			"expected f64, got str",
+		},
+		[]any{
+			"bad_read",
+			"(def needs-str ((s str)) -> i64 (len s))\n(def bad-read ((v (!vec i64))) -> (!vec i64) (requires (> (vec-len v) 0)) (ensures (> (vec-len v) 0)) (let ((_ (needs-str (vec-ref v 0)))) (vec-set v 0 1)))\n(def main () (bad-read (vec 1 2)))\n",
+			"expected str, got i64",
+		},
+		[]any{
+			"bad_poly_ret",
+			"(def (first-elem a) ((v (vec a))) -> a (vec-ref v 0))\n(def bad-poly-ret ((v (!vec i64))) -> str (requires (> (vec-len v) 0)) (ensures (> (vec-len v) 0)) (first-elem (vec-set v 0 1)))\n(def main () (bad-poly-ret (vec 1 2)))\n",
+			"expected str, got i64",
+		},
+		[]any{
+			"bad_gradual",
+			"(def bad-gradual ((v !i64-vec)) -> !i64-vec (requires (> (i64-vec-len v) 0)) (ensures (> (i64-vec-len v) 0)) (let ((_ (f64-vec-len v))) (i64-vec-set v 0 1)))\n(def main () (bad-gradual (i64-vec-make 1 1)))\n",
+			"expected f64-vec, got i64-vec",
+		},
+	}
+	return xatCheckUniqueContractTypesLoop(cli, comp, td, cases)
+}
+
+// Run each pre-state regression with runtime checks and assert both value and failure precedence.
+// !caps: (!io !fs !exec)
+func xatCheckUniqueContractOrder(cfg any, td any, modes any) any {
+	if (modes == nil) {
+		return nil
+	} else {
+		mode := alHead(modes)
+		flags := alTail(mode)
+		cli := alGet(cfg, "cli")
+		comp := alGet(cfg, "compiler")
+		srcDir := alGet(cfg, "dir")
+		lp := xatPathJoin(
+			func() any { if alEqual(srcDir, "src") { return "." }; return xatDirname(srcDir) }(),
+			"tests/n4_unique_contract_order.aln",
+		)
+		bp := xatPathJoin(td, alCat("n4_contract_", alHead(mode)))
+		label := alCat("Phase18B unique contract order ", alHead(mode))
+		buildErr := xatExpectOkTokens(
+			append([]any{cli, "--compiler", comp, "--file", lp, "--check-contracts", "--bin", bp}, flags),
+			[]any{"Built"},
+			alCat(label, " build"),
+		)
+		if (!(buildErr == nil)) {
+			return buildErr
+		} else {
+			okErr := xatExpectOkExact(
+				[]any{bp, "--call", "main"},
+				"(#(err \"empty input\") 7 11 0 11 7 8 5 99 21)",
+				label,
+			)
+			badErr := xatExpectFailTokens(
+				[]any{bp, "--call", "bad"},
+				[]any{"Contract violation: ensures in check-first"},
+				label,
+			)
+			return alOr(
+				okErr,
+				func() any {
+					return alOr(badErr, func() any { return xatCheckUniqueContractOrder(cfg, td, alTail(modes)) })
+				},
+			)
+		}
+	}
+}
+
 // Phase 18: run generics (18A), inline refinements (18B), deep `match` (18C), modules/imports (18D), and frontend/parser fixes (18F).
 // !caps: (!io !fs !exec)
 func xatRunPhase18(cfg any, td any) any {
@@ -19854,7 +20128,27 @@ func xatRunPhase18(cfg any, td any) any {
 	if (!(e17a == nil)) {
 		return e17a
 	} else {
-		e17b := xatCheckP17b(cliBin, comp, td)
+		e17b := alOr(
+			xatCheckP17b(cliBin, comp, td),
+			func() any {
+				return alOr(
+					xatCheckUniqueContractOrder(
+						cfg,
+						td,
+						[]any{
+							[]any{"o1", "-O1"},
+							[]any{"o2", "-O2"},
+							[]any{"air", "--backend", "air"},
+							[]any{"air-o2", "--backend", "air", "-O2"},
+							[]any{"m4b", "--backend", "air-m4b"},
+						},
+					),
+					func() any {
+						return xatCheckUniqueContractTypes(cfg, td)
+					},
+				)
+			},
+		)
 		if (!(e17b == nil)) {
 			return e17b
 		} else {

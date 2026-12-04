@@ -3934,6 +3934,21 @@ func xaRtActEmitSpawnOnto(acc any) any {
 		andRi(0, 7),
 		cmpRi(0, 4),
 		jcc("ne", "rt_act_err_not_fn"),
+		movRr(0, 6),
+		label("rt_spw_lchk"),
+		movRr(1, 0),
+		andRi(1, 7),
+		cmpRi(1, 1),
+		jcc("ne", "rt_spw_ltail"),
+		movRm(0, 0, 15),
+		jmp("rt_spw_lchk"),
+		label("rt_spw_ltail"),
+		cmpRi(0, 7),
+		jcc("e", "rt_spw_lok"),
+		movRr(6, 0),
+		leaRip(7, "rt_efs_spawnl"),
+		jmp("rt_err_expects"),
+		label("rt_spw_lok"),
 		xaRtProWith(5, 80),
 		movMr(5, -40, 7),
 		movMr(5, -48, 6),
@@ -4467,7 +4482,8 @@ func xaRtActEmitSendRecvOnto(acc any) any {
 	)
 }
 
-// Pop and return the head of the actor's selective-receive stash list (TLS[65480]) if non-empty.
+// Pop the head envelope `(msg . nil)` of the actor's selective-receive stash list (TLS[65480]) and return its message
+// if non-empty; `rt_b_recv_stash_put` guarantees every stash element is such a pair (recv-match identity token).
 func xaRtActEmitStashHitOnto(nostash_lbl any, acc any) any {
 	return xaAsm(
 		acc,
@@ -4478,6 +4494,7 @@ func xaRtActEmitStashHitOnto(nostash_lbl any, acc any) any {
 		jcc("ne", nostash_lbl),
 		movRm(1, 0, 15),
 		movGsr(65480, 1),
+		movRm(0, 0, 7),
 		movRm(0, 0, 7),
 	)
 }
@@ -4602,7 +4619,8 @@ func xaRtActEmitRecvTimeoutMonOnto(acc any) any {
 	)
 }
 
-// Emit selective-receive stash builtins rt_b_recv_stash_take and rt_b_recv_stash_put (marking arena escape if needed).
+// Emit selective-receive stash builtins rt_b_recv_stash_take and rt_b_recv_stash_put (a proper list of pair envelopes,
+// else a type error; marking arena escape if needed).
 func xaRtActEmitRecvMatchOnto(acc any) any {
 	return xaAsm(
 		acc,
@@ -4622,6 +4640,10 @@ func xaRtActEmitRecvMatchOnto(acc any) any {
 		movRi(9, 0),
 		label("rt_rsp_walk"),
 		movRr(0, 8),
+		andRi(0, 7),
+		cmpRi(0, 1),
+		jcc("ne", "rt_err_type"),
+		movRm(0, 8, 7),
 		andRi(0, 7),
 		cmpRi(0, 1),
 		jcc("ne", "rt_err_type"),

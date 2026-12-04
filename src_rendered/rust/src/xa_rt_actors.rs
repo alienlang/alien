@@ -3920,6 +3920,21 @@ pub fn xa_rt_act_emit_spawn_onto(acc: Val) -> Val {
         and_ri(0, 7),
         cmp_ri(0, 4),
         jcc("ne", "rt_act_err_not_fn"),
+        mov_rr(0, 6),
+        label("rt_spw_lchk"),
+        mov_rr(1, 0),
+        and_ri(1, 7),
+        cmp_ri(1, 1),
+        jcc("ne", "rt_spw_ltail"),
+        mov_rm(0, 0, 15),
+        jmp("rt_spw_lchk"),
+        label("rt_spw_ltail"),
+        cmp_ri(0, 7),
+        jcc("e", "rt_spw_lok"),
+        mov_rr(6, 0),
+        lea_rip(7, "rt_efs_spawnl"),
+        jmp("rt_err_expects"),
+        label("rt_spw_lok"),
         xa_rt_pro_with(5, 80),
         mov_mr(5, -40, 7),
         mov_mr(5, -48, 6),
@@ -4453,7 +4468,8 @@ pub fn xa_rt_act_emit_send_recv_onto(acc: Val) -> Val {
     )
 }
 
-/// Pop and return the head of the actor's selective-receive stash list (TLS[65480]) if non-empty.
+/// Pop the head envelope `(msg . nil)` of the actor's selective-receive stash list (TLS[65480]) and return its message
+/// if non-empty; `rt_b_recv_stash_put` guarantees every stash element is such a pair (recv-match identity token).
 pub fn xa_rt_act_emit_stash_hit_onto(nostash_lbl: Val, acc: Val) -> Val {
     xa_asm(
         acc,
@@ -4464,6 +4480,7 @@ pub fn xa_rt_act_emit_stash_hit_onto(nostash_lbl: Val, acc: Val) -> Val {
         jcc("ne", nostash_lbl),
         mov_rm(1, 0, 15),
         mov_gsr(65480, 1),
+        mov_rm(0, 0, 7),
         mov_rm(0, 0, 7)
     )
 }
@@ -4588,7 +4605,8 @@ pub fn xa_rt_act_emit_recv_timeout_mon_onto(acc: Val) -> Val {
     )
 }
 
-/// Emit selective-receive stash builtins rt_b_recv_stash_take and rt_b_recv_stash_put (marking arena escape if needed).
+/// Emit selective-receive stash builtins rt_b_recv_stash_take and rt_b_recv_stash_put (a proper list of pair envelopes,
+/// else a type error; marking arena escape if needed).
 pub fn xa_rt_act_emit_recv_match_onto(acc: Val) -> Val {
     xa_asm(
         acc,
@@ -4608,6 +4626,10 @@ pub fn xa_rt_act_emit_recv_match_onto(acc: Val) -> Val {
         mov_ri(9, 0),
         label("rt_rsp_walk"),
         mov_rr(0, 8),
+        and_ri(0, 7),
+        cmp_ri(0, 1),
+        jcc("ne", "rt_err_type"),
+        mov_rm(0, 8, 7),
         and_ri(0, 7),
         cmp_ri(0, 1),
         jcc("ne", "rt_err_type"),

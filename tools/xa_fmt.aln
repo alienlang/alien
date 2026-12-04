@@ -7225,13 +7225,14 @@
                     all))
              (xaf-st-atomic-guards)
              (xaf-st-shebang-eof-stdout)
+             (xaf-st-cli-discovery-modes)
              (xaf-run-fold-self-tests)
              (xaf-run-discover-self-tests)
              (xaf-run-audit-regression-tests)
              (xaf-run-wave2-typing-self-tests)
              (xaf-run-n08-n09-self-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 165/165 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 166/166 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
 
 ;;; ============================================================================
@@ -7312,7 +7313,7 @@
           (and (fx>= (len next) 2) (fx= (at next 0) 45) (fx= (at next 1) 45))))))
 
 ;; Parse CLI flags (`-i`, `--check`, `--self-test`, `--no-*`, `--fold-*`, `--discover-*`) and file arguments.
-;; Slot 5 of dcfg records explicit tuning, independently of the tuning values or the discovery mode.
+;; Slot 6 of dcfg records explicit tuning (slots 4/5 track higher-order vs standard discovery), independently of the tuning values or the discovery mode.
 (def xaf-parse-cli (args in-place check-only self-test flags dcfg files)
   (if (null args)
     (vec in-place check-only self-test flags (reverse files) dcfg)
@@ -7341,7 +7342,7 @@
         ((equal a "--fold-discovered")
          (xaf-parse-cli (cdr args) in-place check-only self-test (vec nil nil nil nil t t) dcfg files))
         ((equal a "--discover-macros")
-         (xaf-parse-cli (cdr args) in-place check-only self-test flags (put dcfg 0 t) files))
+         (xaf-parse-cli (cdr args) in-place check-only self-test flags (put (put dcfg 0 t) 5 t) files))
         ((equal a "--discover-higher-order")
          (xaf-parse-cli (cdr args) in-place check-only self-test flags (put (put dcfg 0 t) 4 t) files))
         ((equal a "--discover-prefix")
@@ -7350,7 +7351,7 @@
            (let ((pfx (cadr args)))
              (if (not (xaf-disc-valid-prefix-p pfx))
                (vec 'usage-error (cat "invalid --discover-prefix: " pfx) nil flags nil dcfg)
-               (xaf-parse-cli (cddr args) in-place check-only self-test flags (put (put dcfg 1 pfx) 5 t) files)))))
+               (xaf-parse-cli (cddr args) in-place check-only self-test flags (put (put dcfg 1 pfx) 6 t) files)))))
         ((or (equal a "--discover-min-gain") (equal a "--discover-max"))
          (if (xaf-disc-value-missing-p args)
            (vec 'usage-error (cat a " requires an argument") nil flags nil dcfg)
@@ -7358,7 +7359,7 @@
              (if (null ok)
                (vec 'usage-error (cat "invalid " a ": " (cadr args)) nil flags nil dcfg)
                (let ((slot (if (equal a "--discover-min-gain") 2 3)))
-                 (xaf-parse-cli (cddr args) in-place check-only self-test flags (put (put dcfg slot v) 5 t) files))))))
+                 (xaf-parse-cli (cddr args) in-place check-only self-test flags (put (put dcfg slot v) 6 t) files))))))
         ((and (fx> (len a) 1) (fx= (at a 0) 45))
          (vec 'usage-error (cat "unknown option: " a) nil flags nil dcfg))
         (t
@@ -7366,7 +7367,7 @@
 
 ;; Return the one-line CLI usage summary for `alien-fmt`.
 (def xaf-usage-line () -> str
-  "Usage: alien-fmt [--self-test | -i | --check] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-macros | --discover-higher-order] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>")
+  "Usage: alien-fmt [--self-test | -i | --check | --discover-macros | --discover-higher-order] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>")
 
 ;; Print full CLI help text describing formatting, folding, and discovery options.
 (def xaf-print-help () -> i64 !io
@@ -7378,48 +7379,92 @@
     (print "  --self-test      Run the built-in self-test")
     (print "  --fold-macros    Fold repeated shapes into lib/macros.aln (Tier 1) and in-file macros (Tier 2) calls")
     (print "  --fold-discovered  Fold the macros defined at the top of the input (see --discover-macros) back into the code")
-    (print "  --discover-macros / --discover-higher-order  Print suggested macro definitions instead of formatting")
-    (print "  --discover-prefix <pfx>, --discover-min-gain <n>, --discover-max <n>  Require a discovery mode")
-    (print "  --check, -i and discovery require at least one input file; discovery cannot be combined with --self-test, --check or -i")
+    (print "  --discover-macros / --discover-higher-order  Choose one; cannot combine with -i, --check, or formatting flags")
+    (print "  --discover-prefix <pfx>, --discover-min-gain <n>, --discover-max <n>  Tune macro discovery")
     (print "  --help, -h       Show this help message")
     0))
 
-;; Print a usage error to stderr, distinct from --check finding an unformatted file (exit 1).
-(def xaf-cli-usage-error ((msg str)) -> i64 !io
+;; Reports CLI usage errors without a Lisp backtrace.
+(def xaf-cli-error ((msg str)) -> i64 !io
   (print-err (cat "alien-fmt: " msg " (try --help)"))
   2)
+
+;; Parse argv using shared CLI defaults; discovery tracks explicit mode/tuning even when values equal defaults.
+(def xaf-cli-config (args)
+  (xaf-parse-cli args nil nil nil (vec t t t t nil nil) (vec nil "auto-mac-" 25 15 nil nil nil) nil))
+
+;; Reject combinations that would silently ignore a requested CLI action or setting.
+(def xaf-cli-mode-error (in-place check-only self-test flags dcfg files)
+  (let ((formatting (or (not (at flags 0)) (not (at flags 1)) (not (at flags 2))
+                        (not (at flags 3)) (at flags 4)))
+        (discovery (at dcfg 0))
+        (tuning (at dcfg 6)))
+    (cond
+      ((and self-test (or in-place check-only discovery tuning formatting (not (null files))))
+       "--self-test cannot be combined with formatting, discovery, or file arguments")
+      ((and in-place check-only)
+       "-i/--in-place and --check are mutually exclusive")
+      ((and (at dcfg 4) (at dcfg 5))
+       "--discover-macros and --discover-higher-order are mutually exclusive")
+      ((and tuning (not discovery))
+       "discovery tuning requires --discover-macros or --discover-higher-order")
+      ((and discovery (or in-place check-only formatting))
+       "macro discovery cannot be combined with -i/--in-place, --check, or formatting flags")
+      ((and (null files) (or in-place check-only discovery formatting))
+       "at least one input file is required")
+      (t nil))))
+
+;; Check self-test conflicts at the parser boundary to avoid recursively invoking the self-test on failure.
+(def xaf-st-self-test-conflict-p (args)
+  (let ((cfg (xaf-cli-config (cons "--self-test" args))))
+    (equal (xaf-cli-mode-error (at cfg 0) (at cfg 1) (at cfg 2) (at cfg 3) (at cfg 5) (at cfg 4))
+           "--self-test cannot be combined with formatting, discovery, or file arguments")))
+
+;; Checks that discovery cannot mask a conflicting check, rewrite, fold, or self-test request.
+(def xaf-st-cli-discovery-modes () (!io !fs-ro !exec)
+  (let* ((self (sys-readlink "/proc/self/exe"))
+         (r-check (sys-exec (list self "--check" "--discover-macros" "unused.aln") ""))
+         (r-write (sys-exec (list self "-i" "--discover-higher-order" "unused.aln") ""))
+         (r-fold (sys-exec (list self "--fold-discovered" "--discover-macros" "unused.aln") ""))
+         (r-both (sys-exec (list self "--discover-macros" "--discover-higher-order" "unused.aln") ""))
+         (r-reversed (sys-exec (list self "--discover-higher-order" "--discover-macros" "unused.aln") ""))
+         (r-tuning (sys-exec (list self "--discover-prefix" "foo" "unused.aln") ""))
+         (r-empty (sys-exec (list self "--check") ""))
+         (ok (and (fx= (nth 0 r-check) 2) (fx>= (string-find (nth 2 r-check) "macro discovery cannot be combined" 0) 0)
+                  (fx= (nth 0 r-write) 2) (fx>= (string-find (nth 2 r-write) "macro discovery cannot be combined" 0) 0)
+                  (fx= (nth 0 r-fold) 2) (fx>= (string-find (nth 2 r-fold) "macro discovery cannot be combined" 0) 0)
+                  (fx= (nth 0 r-both) 2) (fx>= (string-find (nth 2 r-both) "mutually exclusive" 0) 0)
+                  (fx= (nth 0 r-reversed) 2) (equal (nth 2 r-reversed) (nth 2 r-both))
+                  (fx= (nth 0 r-tuning) 2) (fx>= (string-find (nth 2 r-tuning) "discovery tuning requires" 0) 0)
+                  (xaf-st-self-test-conflict-p (list "--discover-macros"))
+                  (xaf-st-self-test-conflict-p (list "--no-letstar"))
+                  (xaf-st-self-test-conflict-p (list "--discover-prefix" "foo"))
+                  (xaf-st-self-test-conflict-p (list "--discover-min-gain" "25"))
+                  (fx= (nth 0 r-empty) 2) (fx>= (string-find (nth 2 r-empty) "at least one input file is required" 0) 0))))
+    (print (cat (if ok "  [PASS] " "[FAIL] ") "cli-discovery-modes-and-empty-check"))
+    ok))
 
 ;; Top-level `alien-fmt` CLI entrypoint dispatching help, self-test, macro discovery, and file formatting.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((argv (sys-argv))
          (args (if (null argv) nil (cdr argv)))
-         (cfg (xaf-parse-cli args nil nil nil (vec t t t t nil nil) (vec nil "auto-mac-" 25 15 nil nil) nil))
+         (cfg (xaf-cli-config args))
          (in-place (at cfg 0))
          (check-only (at cfg 1))
          (self-test (at cfg 2))
          (flags (at cfg 3))
          (files (at cfg 4))
-         (dcfg (at cfg 5))
-         (discover (at dcfg 0))
-         (tuned (at dcfg 5)))
+         (dcfg (at cfg 5)))
     (cond
       ((eq in-place (quote help)) (xaf-print-help))
-      ((eq in-place 'usage-error) (xaf-cli-usage-error check-only))
-      ((and in-place check-only)
-       (xaf-cli-usage-error "-i/--in-place and --check are mutually exclusive"))
-      ((and (or discover tuned) (or in-place check-only self-test))
-       (xaf-cli-usage-error "macro discovery cannot be combined with -i/--in-place, --check, or --self-test"))
-      ((and tuned (not discover))
-       (xaf-cli-usage-error "discovery tuning flags require --discover-macros or --discover-higher-order"))
-      ((and self-test (or in-place check-only (not (null files))))
-       (xaf-cli-usage-error "--self-test cannot be combined with -i/--check or file arguments"))
-      (self-test (xaf-run-self-test))
-      ((and (null files) (or check-only in-place discover))
-       (xaf-cli-usage-error (cat (cond (check-only "--check") (in-place "-i/--in-place") (t "macro discovery"))
-                             " requires at least one input file")))
-      ((null files)
-       (progn
-         (print (xaf-usage-line))
-         0))
-      (discover (xaf-discover-files files dcfg))
-      (t (xaf-process-files files in-place check-only flags 0)))))
+      ((eq in-place 'usage-error) (xaf-cli-error check-only))
+      (t
+       (let ((err (xaf-cli-mode-error in-place check-only self-test flags dcfg files)))
+         (cond
+           (err (xaf-cli-error err))
+           (self-test (xaf-run-self-test))
+           ((null files)
+            (print (xaf-usage-line))
+            0)
+           ((at dcfg 0) (xaf-discover-files files dcfg))
+           (t (xaf-process-files files in-place check-only flags 0))))))))

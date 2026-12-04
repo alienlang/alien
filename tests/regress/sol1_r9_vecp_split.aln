@@ -1,0 +1,36 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Sol-1 R9: pins the c688636 -O2 `(vecp v)` split, which compiles the then-branch twice (a subtag-104 fast copy that
+;; drops vec-len/vec-ref tag checks, and a raw f64/i64 struct copy), against regular structs, typed vectors and
+;; non-vectors, in `if` and `cond`, tail and non-tail position, and with closures inside the then-branch.
+
+(defstruct rf (x f64) (y f64))
+(defstruct ri (a i64) (b i64))
+(defstruct pt (a any) (b any))
+
+;; Opaque identity so the compiler cannot see the argument types.
+(def- hide ((x any)) -> any x)
+
+;; Tail `if` split reading length, first, last, `len` and `at`.
+(def- g1 (v)
+  (if (vecp v) (list (vec-len v) (vec-ref v 0) (vec-ref v (- (vec-len v) 1)) (len v) (at v 1)) 'not-vec))
+
+;; Non-tail `if` split.
+(def- g2 (v) (list 'x (if (vecp v) (list (vec-len v) (vec-ref v 0) (len v)) 'nv) 'y))
+
+;; `cond` split followed by further clauses.
+(def- g3 (v) (cond ((vecp v) (list (vec-len v) (vec-ref v 1) (at v 0))) ((stringp v) (len v)) (t 'other)))
+
+;; Split whose then-branch builds and calls a closure capturing v.
+(def- g4 (v) (if (vecp v) (let ((f (lambda () (vec-ref v 0)))) (list (funcall f) (vec-len v) (vec-ref v 1))) 'nv))
+
+;; Non-tail `cond` split with a multi-form clause body.
+(def- g5 (v) (list (cond ((vecp v) (vec-len v) (vec-ref v 0)) (t 'nv)) 'end))
+
+;; Applies gf to every element of xs.
+(def- tst (gf xs acc) (if (null xs) (reverse acc) (tst gf (cdr xs) (cons (funcall gf (car xs)) acc))))
+
+;; Run all fast-path checks.
+(def main ()
+  (let ((xs (hide (list #(1 2 3) (make-rf 1.5 2.5) (make-ri 3 4) (make-pt 'a 'b) "str" nil (i64-vec-make 3 7) (map) 5
+                    #(9 8)))))
+    (list (tst g1 xs nil) (tst g2 xs nil) (tst g3 xs nil) (tst g4 xs nil) (tst g5 xs nil))))

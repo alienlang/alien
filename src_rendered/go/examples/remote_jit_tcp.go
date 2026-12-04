@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 15 fns, 1 structs | 9 effectful]
+// [Alien pure view (go) | 16 fns, 1 structs | 9 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=1
 package alien
 
@@ -407,7 +407,7 @@ func waitSrvReady(ready string, deadline int64) any {
 				_ = _out
 				err := alHead(alTail(alTail(__xar_m)))
 				_ = err
-				panic(alCat("remote JIT server exited before readiness (", alStr(rc), "): ", err))
+				return serverExitError(rc, err)
 			}
 			return nil
 		}
@@ -455,38 +455,55 @@ func randomPort() Port {
 	}
 }
 
-// Runs the client only after the staged server has bound the listener.
+// Report the launched server's exit status and stderr instead of a backend-specific client error.
+// local
+func serverExitError(rc int64, err string) any {
+	panic(alCat("Remote JIT server exited (rc=", alStr(rc), "): ", err))
+}
+
+// Runs the client only after the staged server has bound the listener, reporting early server exits cleanly.
 // local
 // !caps: (!actors !io !net !fs !exec !try)
 func runDemo(compilerBin string, td string, p1 Port, p2 Port) any {
 	srvLp := alCat(td, "/srv.aln")
 	ready := alCat(td, "/ready")
-	_w := writeFile(srvLp, readFile("examples/remote_jit_tcp.aln"))
+	_w := bytesWriteFile(readFile("examples/remote_jit_tcp.aln"), srvLp, 384)
 	_l := nodeListen(2, p2)
 	_bg := spawn(spawnSrv, []any{self(), compilerBin, srvLp, p1, ready})
 	_wait := waitSrvReady(ready, (sysTimeNs() + 10000000000))
-	res := runClient(p1, p2)
-	_srvDone := func() any {
+	attempt := xaTry(
+		func() any {
+			return runClient(p1, p2)
+		},
+	)
+	{
 		__xar_msg := alRecvTimeout(2000) // recv-match
 		if __xar_msg == nil {
-			return nil
+			_ = nil
 		} else {
 			__xar_m := alAt(__xar_msg, 1)
 			if (alIsPair(__xar_m) &&
 				(alIsPair(alTail(__xar_m)) &&
 					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-				_rc := alHead(__xar_m)
-				_ = _rc
+				rc := alHead(__xar_m)
+				_ = rc
 				_out := alHead(alTail(__xar_m))
 				_ = _out
-				_err := alHead(alTail(alTail(__xar_m)))
-				_ = _err
-				return true
+				err := alHead(alTail(alTail(__xar_m)))
+				_ = err
+				if (rc == 0) {
+					_ = nil
+				} else {
+					serverExitError(rc, err)
+				}
 			}
-			return nil
 		}
-	}()
-	return res
+	}
+	if alEq(alAt(attempt, 0), alSym("ok")) {
+		return alAt(attempt, 1)
+	} else {
+		panic(alAt(attempt, 1))
+	}
 }
 
 // Orchestrates the two-process demo and removes its private staging directory on success or error.
@@ -500,11 +517,13 @@ func demo(compilerBin string) any {
 			return runDemo(compilerBin, td, p1, p2)
 		},
 	)
-	_rm := sysExec([]any{"/bin/rm", "-rf", "--", td}, "")
-	if alEq(alAt(res, 0), alSym("ok")) {
-		return alAt(res, 1)
-	} else {
+	cleanup := sysExec([]any{"/bin/rm", "-rf", "--", td}, "")
+	if (!(alEq(alAt(res, 0), alSym("ok")))) {
 		panic(alAt(res, 1))
+	} else if (!(alHead(cleanup) == 0)) {
+		panic(alCat("Could not remove remote JIT scratch directory: ", td))
+	} else {
+		return alAt(res, 1)
 	}
 }
 

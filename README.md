@@ -148,7 +148,7 @@ build/alien --lib-dir lib --file scores.aln --caps none --run demo
 # => ((42 . "ok") 42 -1)
 ```
 
-If you are coming from TypeScript, the declarations above read directly as (run `build/alien --lib-dir lib --file scores.aln --render ts` to render the full module live):
+If you are coming from TypeScript, the declarations above look like this with simplified names. Run `build/alien --lib-dir lib --file scores.aln --render ts` to see the full module and its generated names.
 
 ```ts
 export type Scores = ReadonlyMap<string, bigint>;
