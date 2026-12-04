@@ -6321,19 +6321,110 @@
 (def xal-xif-sd-needs-refine-p ((self i64) (rec vec) (ictx vec)) -> bool
   (xal-xif-sd-needs-refine-loop (at rec 1) (at rec 2) self (at ictx 1)))
 
-;; Plan interface phase 2: for each unit whose own struct/data metas reference a sibling trigger, reuse the cached
-;; refined interface keyed by its header key + sibling meta items, or queue an 'iface job carrying the items.
-;; Returns (values jobs plan) where plan is a list of (idx . ('hit . text)) / (idx . ('miss . path)).
-(def xal-xif-refine-plan (idx imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map jobs plan) (!fs-ro !try)
+;;; ---------------------------------------------------------------------------
+;;; Whole-program ADT tag bases. A unit's interface and object compiles allocate
+;;; its own `data` tag bases (xa-data-alloc-base-tag: slot 1000 + 64 * name hash,
+;;; probing past slots taken by types the compile already knows) without seeing
+;;; sibling declarations, so two units can give different types the same base
+;;; (and a unit's object compile, seeded with sibling metas, can probe past a base
+;;; its isolated interface published). The linker replays the whole-program
+;;; allocation over every unit's data metas in manifest order and pins each unit
+;;; whose interface bases differ (`(__xa_data_base "name" base)` items), so all
+;;; units agree with a whole-program build of the same manifest.
+;;; ---------------------------------------------------------------------------
+;; Polynomial ADT name hash mod 100000 seeded with 7, mirroring the compiler's xa-data-str-hash over the name bytes.
+(def xal-dbase-hash ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (xal-dbase-hash s (fx+ i 1) n (fxmod (fx+ (fx* acc 31) (at s i)) 100000))))
+
+;; First free 64-tag slot base at or after hash slot `h` (wrapping), mirroring xa-data-alloc-base-loop; -1 if exhausted.
+(def xal-dbase-alloc ((h i64) (cnt i64) (taken xal-IdxSet)) -> i64
+  (if (fx>= cnt 100000)
+    -1
+    (let ((base (fx+ 1000 (fx* h 64))))
+      (if (has taken base)
+        (xal-dbase-alloc (fxmod (fx+ h 1) 100000) (fx+ cnt 1) taken)
+        base))))
+
+;; (name . base) of an XIF1 `__xa_data_meta` metadata text, or nil for any other meta.
+(def xal-dbase-meta-nb ((m str))
+  (if (not (string-eq-at m 0 "(__xa_data_meta"))
+    nil
+    (let ((r (try-parse-lisp m)))
+      (if (not (eq (at r 0) 'ok))
+        nil
+        (let* ((fs (at r 1))
+               (f (if (pairp fs) (car fs) nil)))
+          (if (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f))) (stringp (nth 1 f)) (numberp (nth 2 f)))
+            (cons (nth 1 f) (nth 2 f))
+            nil))))))
+
+;; Allocate one unit's data metas (declaration order) against the bases already taken; returns
+;; (vec taken pin-items-rev mismatch) where mismatch is true when any allocated base differs from the interface's.
+(def xal-dbase-unit ((metas xal-StrList) (taken xal-IdxSet) (items xal-StrList) (mismatch bool)) -> vec
+  (if (null metas)
+    (vec taken items mismatch)
+    (let ((nb (xal-dbase-meta-nb (car metas))))
+      (if (null nb)
+        (xal-dbase-unit (cdr metas) taken items mismatch)
+        (let* ((nm (string-downcase (car nb)))
+               (cb (xal-dbase-alloc (xal-dbase-hash nm 0 (len nm) 7) 0 taken)))
+          (xal-dbase-unit (cdr metas) (put taken cb t)
+            (cons (cat "(xif-meta (__xa_data_base " (format-sexp nm) " " (str cb) "))") items)
+            (or mismatch (not (equal cb (cdr nb))))))))))
+
+;; Replay the whole-program tag-base allocation over units 0..n-1 in manifest order; a unit whose isolated interface
+;; bases differ gets pins for ALL its data types.
+(def xal-dbase-pins-loop ((i i64) (n i64) (imap xal-IdxVecMap) (taken xal-IdxSet) (pins xal-IdxStrMap)) -> xal-IdxStrMap
+  (if (fx>= i n)
+    pins
+    (let* ((rec (get imap i))
+           (r (xal-dbase-unit (if (null rec) nil (at rec 1)) taken nil nil)))
+      (xal-dbase-pins-loop (fx+ i 1) n imap (at r 0)
+        (if (at r 2) (put pins i (string-join (reverse (at r 1)) " ")) pins)))))
+
+;; Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items for every unit whose phase-1 interface bases
+;; are not the whole-program ones (empty map in the common no-collision case).
+(def xal-dbase-pins ((imap xal-IdxVecMap) (n i64)) -> xal-IdxStrMap
+  (xal-dbase-pins-loop 0 n imap (map) (map)))
+
+;; Splice pin items into a "(item ...)\n" interface item list (creating the list when it is empty).
+(def xal-xif-items-with-pins ((txt str) (pin str)) -> str
+  (cond
+    ((fx= (len pin) 0) txt)
+    ((fx= (len txt) 0) (cat "(" pin ")\n"))
+    (t (cat (sub txt 0 (fx- (len txt) 2)) " " pin ")\n"))))
+
+;; Interface context extended with the unit index -> pin items map (slot 5) for object compiles.
+(def xal-xif-with-pins ((ictx vec) (pins xal-IdxStrMap)) -> vec
+  (vec (at ictx 0) (at ictx 1) (at ictx 2) (at ictx 3) (at ictx 4) pins))
+
+;; Pin items of unit `idx` from an interface context ("" when the context carries none).
+(def xal-xif-pin-for ((ictx vec) (idx i64)) -> str
+  (let ((pm (vec-get-or ictx 5 nil)))
+    (if (null pm) "" (map-get-or pm idx ""))))
+
+;; Plan one interface re-derivation round. Mode 'pin re-derives every pinned unit from its pins alone (its isolated
+;; phase-1 interface with whole-program ADT tag bases, never sibling metas); mode 'rest re-derives every unit whose
+;; struct/data metas reference a sibling trigger with the sibling metas of `ictx`, plus its pins when pinned. Cached
+;; refined interfaces are keyed by the header key + items, else an 'iface job carries the items. Returns
+;; (values jobs plan), plan a list of (idx . ('hit . text)) / (idx . ('miss . path)).
+(def xal-xif-refine-plan (idx mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map jobs plan) (!fs-ro !try)
   (if (null paths)
     (values (reverse jobs) (reverse plan))
     (let* ((rec (get imap idx))
            (sum (car sums))
-           (items (if (and rec (xal-xif-sd-needs-refine-p idx rec ictx))
-                    (xal-xif-meta-text-for idx (at sum 5) (at sum 10) (at sum 6) ictx)
-                    "")))
+           (pin (map-get-or pins idx ""))
+           (sib (if (and (not (eq mode 'pin)) rec (xal-xif-sd-needs-refine-p idx rec ictx))
+                  (xal-xif-meta-text-for idx (at sum 5) (at sum 10) (at sum 6) ictx)
+                  ""))
+           (items (cond
+                    ((eq mode 'pin) (xal-xif-items-with-pins "" pin))
+                    ((fx= (len sib) 0) "")
+                    (t (xal-xif-items-with-pins sib pin)))))
       (if (fx= (len items) 0)
-        (xal-xif-refine-plan (fx+ idx 1) imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
+        (xal-xif-refine-plan (fx+ idx 1) mode pins imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
           comp-key cache-dir compiler-bin secret src-map jobs plan)
         (let* ((p (car paths))
                (h16 (car hashes))
@@ -6343,9 +6434,9 @@
             (let* ((xp (xal-xif-path cache-dir comp-key (xal-hash16-multi (list "xifr1" hkey items))))
                    (txt (xal-read-authentic secret xp)))
               (if txt
-                (xal-xif-refine-plan (fx+ idx 1) imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
+                (xal-xif-refine-plan (fx+ idx 1) mode pins imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
                   comp-key cache-dir compiler-bin secret src-map jobs (cons (cons idx (cons 'hit txt)) plan))
-                (xal-xif-refine-plan (fx+ idx 1) imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
+                (xal-xif-refine-plan (fx+ idx 1) mode pins imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
                   comp-key cache-dir compiler-bin secret src-map
                   (cons (vec 'iface compiler-bin p items (vec cache-dir idx h16 (car orig-paths)) xp (car sizes) secret) jobs)
                   (cons (cons idx (cons 'miss xp)) plan))))))))))
@@ -6364,17 +6455,30 @@
             (values nil (cat perr ": refined interface"))
             (xal-xif-refine-load (cdr plan) (put imap idx rec) secret)))))))
 
-;; Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields without sibling `type`
-;; aliases or struct names, while its compile sees them; re-derive such interfaces with exactly the sibling metas
-;; the unit's compile receives so dependents get the same raw-f64/raw-i64 layout and single-field arity.
-(def xal-xif-refine (imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw) (!io !fs !exec !actors !try)
-  (bind (jobs plan) (xal-xif-refine-plan 0 imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nil nil)
+;; Run one planned interface re-derivation round (`mode` 'pin or 'rest) and load its interfaces into `imap`.
+(def xal-xif-refine-round (mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw) (!io !fs !exec !actors !try)
+  (bind (jobs plan) (xal-xif-refine-plan 0 mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nil nil)
     (if (null plan)
       (values imap nil)
       (let ((jerr (xal-run-compile-jobs jobs nw)))
         (if jerr
           (values nil jerr)
           (xal-xif-refine-load plan imap secret))))))
+
+;; Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields without sibling `type`
+;; aliases or struct names, while its compile sees them; re-derive such interfaces with exactly the sibling metas
+;; the unit's compile receives so dependents get the same raw-f64/raw-i64 layout and single-field arity. When some
+;; unit's isolated ADT tag bases are not the whole-program ones, a pins-only round first gives every unit its
+;; whole-program bases, so the sibling refinement round (and every object compile) never sees a colliding base.
+(def xal-xif-refine (imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw) (!io !fs !exec !actors !try)
+  (let ((pins (xal-dbase-pins imap (xal-list-len paths))))
+    (if (fx= (len pins) 0)
+      (xal-xif-refine-round 'rest pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw)
+      (bind (imap1 perr) (xal-xif-refine-round 'pin pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map nw)
+        (if perr
+          (values nil perr)
+          (xal-xif-refine-round 'rest pins imap1 (xal-xif-context imap1 (xal-list-len paths) (map)) sums orig-paths paths hashes sizes
+            comp-key cache-dir compiler-bin secret src-map nw))))))
 
 ;;; Ensure every module's interface exists (compile misses in parallel) and load them: (values imap err)
 (def xal-ensure-ifaces ((orig-paths xal-StrList) (paths xal-StrList) (hashes xal-StrList) (sizes xal-IntList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (workers i64)) (!io !fs !exec !actors !try)
@@ -7030,7 +7134,8 @@
                          (xal-map-to-alist (map-keys em1) em1 nil))))
            (selfrec (get (at ictx 0) idx))
            (exts (xal-sort-by-car-str (xal-xif-drop-self exts-raw (xal-xif-self-names (at selfrec 2) (map)) nil)))
-           (ext-bytes (cat (xal-format-externs exts) (xal-xif-text-for idx cbin pbin ibin ictx)))
+           (ext-bytes (cat (xal-format-externs exts)
+                        (xal-xif-items-with-pins (xal-xif-text-for idx cbin pbin ibin ictx) (xal-xif-pin-for ictx idx))))
            (key-parts (if (fx= (len global-decls-h16) 0)
                         (list compiler-key "xif3" obj-id src-h16 ext-bytes)
                         (list compiler-key "xif3" obj-id src-h16 ext-bytes global-decls-h16)))
@@ -8026,7 +8131,8 @@
                                                                 compiler-bin secret eff-src-map nw)
                                              (if rerr
                                               (vec nil nil 0 0 rerr nil)
-                                            (let* ((ictx (xal-xif-context imap n-user (xal-stdlib-overrides sums gmap0 (map))))
+                                            (let* ((ictx (xal-xif-with-pins (xal-xif-context imap n-user (xal-stdlib-overrides sums gmap0 (map)))
+                                                           (xal-dbase-pins imap0 n-user)))
                                                    (gmap (xal-xif-seed-gmap (map-keys (at ictx 2)) (at ictx 2) gmap1))
                                                    (raws0 (let* ((m0 (if rt-raw (put (map) rt-x2 rt-raw) (map))))
                                                             (if std-raw (put m0 std-x2 std-raw) m0))))
@@ -10250,35 +10356,69 @@
            (_w (bytes-write-file (car sources) path 384)))
       (xal-st-xif-write-units td (cdr sources) (fx+ i 1) (cons (cat path "\n") paths)))))
 
-;; Run one manifest through each listed native target and check the value or specific build error.
-(def xal-st-xif-backends ((td str) (comp str) (man str) (targets xal-StrList) (want str) (bad bool)) (!io !fs !exec !actors !try)
+;; Run one manifest through each target and check the value `main` prints or the specific build error. An
+;; aarch64-linux binary runs under `qemu`; with `qemu` "" it is only built (the caller reports the run as [SKIP]).
+(def xal-st-xif-backends ((td str) (comp str) (man str) (targets xal-StrList) (want str) (bad bool) (qemu str)) (!io !fs !exec !actors !try)
   (if (null targets)
     nil
     (let* ((target (car targets))
+           (a64 (equal target "aarch64-linux"))
            (out (xal-path-join td (cat target ".elf")))
            (cache (xal-path-join td (cat "cache-" target))))
       (bind (_stats err) (xal-build-manifest-target man out comp cache (cons 0 180224) target)
         (let ((problem (cond
                          (bad (if (and err (fx>= (string-find err want 0) 0)) nil (cat "expected " want ", got " (or err "success"))))
                          (err err)
-                         (t (let ((r (sys-exec (list out "--call" "main") "")))
+                         ((and a64 (equal qemu "")) nil)
+                         (t (let ((r (sys-exec (if a64 (list qemu out "--call" "main") (list out "--call" "main")) "")))
                               (if (and (fx= (car r) 0) (equal (cadr r) (cat want "\n"))) nil
                                 (cat "expected " want ", got " (cadr r) (nth 2 r))))))))
           (if problem
             (cat target ": " problem)
-            (xal-st-xif-backends td comp man (cdr targets) want bad)))))))
+            (xal-st-xif-backends td comp man (cdr targets) want bad qemu)))))))
 
-;; Exercise the real XIF1/XAO7 stages in an isolated manifest and cache.
-(def xal-st-xif-build ((comp str) (label str) (sources xal-StrList) (want str) (bad bool)) (!io !fs !exec !actors !try)
+;; Exercise the real XIF1/XAO7 stages in an isolated manifest and cache on `targets` (AArch64 runs under `qemu`).
+(def xal-st-xif-build-on ((comp str) (label str) (sources xal-StrList) (want str) (bad bool) (targets xal-StrList) (qemu str)) (!io !fs !exec !actors !try)
   (bind (td temp-err) (xal-mktemp-dir "xa_xif_test")
     (if temp-err
       temp-err
       (let* ((man (xal-path-join td "test.manifest"))
              (paths (xal-st-xif-write-units td sources 0 nil))
              (_w (bytes-write-file (bytes-concat paths) man 384))
-             (problem (xal-st-xif-backends td comp man '("x86_64-linux") want bad)))
+             (problem (xal-st-xif-backends td comp man targets want bad qemu)))
         (xal-rm-temp-dir td)
         (if problem (cat label ": " problem) nil)))))
+
+;; Exercise the real XIF1/XAO7 stages in an isolated manifest and cache on x86-64 AIR.
+(def xal-st-xif-build ((comp str) (label str) (sources xal-StrList) (want str) (bad bool)) (!io !fs !exec !actors !try)
+  (xal-st-xif-build-on comp label sources want bad '("x86_64-linux") ""))
+
+;; First executable regular file `nm` in `dirs` (the system bin dirs `sys-exec` resolves bare names in), or "".
+(def xal-st-which-in ((nm str) (dirs xal-StrList)) -> str !fs-ro
+  (if (null dirs)
+    ""
+    (let* ((p (cat (car dirs) "/" nm))
+           (st (sys-stat p)))
+      (if (and st (not (nth 3 st)) (not (fx= (fxand (nth 2 st) 73) 0)))
+        p
+        (xal-st-which-in nm (cdr dirs))))))
+
+;; Probe `$HOME/.local/bin/<nm>` for an optional tool only when it and that directory are owned by the user and not
+;; group- (unless the user's own group) or world-writable; "" otherwise.
+(def xal-st-which-local ((nm str)) -> str !exec
+  (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac")
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" nm) "")))
+    (if (fx= (car ex) 0) (cadr ex) "")))
+
+;; Absolute path of optional tool `nm` in the system bin dirs, else a safe `$HOME/.local/bin` entry; "" when absent.
+(def xal-st-which ((nm str)) -> str (!fs-ro !exec)
+  (let ((p (xal-st-which-in nm '("/usr/bin" "/bin" "/usr/local/bin"))))
+    (if (equal p "") (xal-st-which-local nm) p)))
+
+;; Locate qemu-aarch64 (else qemu-aarch64-static) to run the AArch64 XIF self-test binaries; "" when absent.
+(def xal-st-find-qemu () -> str (!fs-ro !exec)
+  (let ((q (xal-st-which "qemu-aarch64")))
+    (if (equal q "") (xal-st-which "qemu-aarch64-static") q)))
 
 ;; Cover provisional fields, late Wave-2 activation, reserved twin defs/structs/ADTs/macros, and module flattening.
 (def xal-st-xif-resolution ((comp str)) (!io !fs !exec !actors !try)
@@ -10346,7 +10486,77 @@
       (list "(module a (export wrap-real) (def wrap-real () 99))
          (module b (export Wrap make-wrap wrap-x call-a) (import a) (struct Wrap (x real)) (def call-a () (wrap-real)))"
         "(def main () (list (b/wrap-x (b/make-wrap 2.5 1)) (b/call-a)))")
-      "conflicts with local definition in b" t)))
+      "conflicts with local definition in b" t)
+    (xal-st-xif-build comp "cross-unit effect-poly direct effectful fn arg"
+      (list "(module mh (export apply1) (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x)))"
+        "(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))"
+        "(def main () -> i64 !io (mh/apply1 mio/bump-io 41))")
+      "42" nil)
+    (xal-st-xif-build comp "cross-unit effect-poly missing caller cap rejected"
+      (list "(module mh (export apply1) (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x)))"
+        "(module mio (export bump-io) (def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1)))"
+        "(def main () -> i64 (mh/apply1 mio/bump-io 41))")
+      "requires !io" t)
+    ;; An untyped sibling's inferred `values` arity is not exported: AIR callers (and a local function tail-calling it)
+    ;; must receive dynamically, and cross-unit tail calls between untyped functions keep O(1) stack.
+    (xal-st-xif-build comp "untyped cross-unit multiple values"
+      (list "(def two () (values 1 2)) (def three (x) (if (> x 0) (values x (+ x 1) (+ x 2)) (values 0 0 0)))
+         (def spin-a (n) (if (= n 0) 'done (spin-b (- n 1))))"
+        "(def fwd () (two)) (def spin-b (n) (spin-a n))"
+        "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))
+           (spin-a 1000000)))")
+      "((1 2) (1 2) (5 6 7) done)" nil)))
+
+;; Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):
+;; taa/tguh share hash slot 23117, tab/tgui slot 23118 and tac slot 23119, so later units' isolated bases are pinned to
+;; the whole-program ones and sibling metas must carry the pinned bases when a pinned unit is refined or compiled.
+(def xal-st-xif-adt-bases ((comp str) (qemu str)) (!io !fs !exec !actors !try)
+  (let ((tgts '("x86_64-linux" "aarch64-linux")))
+    (or
+      ;; Every unit (including unit 2, whose own tab would probe only past its seeded taa) uses the whole-program bases.
+      (xal-st-xif-build-on comp "whole-program ADT tag bases across colliding units"
+        (list "(data Taa (A1) (A2 (x i64)))"
+          "(data Tguh (G1) (G2 (y i64))) (def mk-g2 (n) (G2 n)) (def tg (v) (match v ((G1) 'g1) ((G2 y) (list 'g2 y)) (_ 'other)))"
+          "(def ta (v) (match v ((A1) 'a1) ((A2 x) (list 'a2 x)) (_ 'other))) (data Tab (B1) (B2 (z i64)))"
+          "(def main () (list (A2 1) (mk-g2 2) (B2 3) (ta (mk-g2 4)) (tg (A2 5)) (tg (B2 6)) (taa-p (mk-g2 7)) (tab-p (B2 8))))")
+        "(#(1480489 1) #(1480553 2) #(1480617 3) other other other nil t)" nil tgts qemu)
+      ;; Trigger A: pinned tguh (1480552) has a field of sibling tab, whose isolated base is that same 1480552.
+      (xal-st-xif-build-on comp "pinned ADT field naming a sibling isolated at its pinned base"
+        (list "(data Taa (A1) (A2 (x i64)))"
+          "(data Tguh (G1) (G2 (b Tab))) (def tg (v) (match v ((G1) 'g1) ((G2 b) (list 'g2 (tab-p b))) (_ 'other)))"
+          "(data Tab (B1) (B2 (z i64)))"
+          "(def main () (list (A2 1) (G2 (B2 2)) (B2 3) (tg (G2 (B1))) (tg (B2 4)) (taa-p (G1)) (tguh-p (B1)) (tab-p (G2 (B1)))
+             (match (G2 (B2 5)) ((G2 (B2 z)) z) (_ 0))))")
+        "(#(1480489 1) #(1480553 #(1480617 2)) #(1480617 3) (g2 t) other nil nil nil 5)" nil tgts qemu)
+      ;; The same with a generic sibling: tguh's pins-only round must leave `(Tab i64)` provisional, not reject it.
+      (xal-st-xif-build-on comp "pinned ADT field naming a generic sibling"
+        (list "(data Taa (A1) (A2 (x i64)))"
+          "(data Tguh (G1) (G2 (b (Tab i64)))) (def tg ((v Tguh)) (match v ((G1) 'g1) ((G2 (B2 z)) (list 'g2 z)) ((G2 b) (list 'g2b (tab-p b)))))"
+          "(data (Tab a) (B1) (B2 (z a)))"
+          "(def main () (list (G2 (B2 2)) (B2 3) (tg (G2 (B2 4))) (tg (G2 (B1))) (tg (G1)) (tab-p (G1)) (tguh-p (B1)) (taa-p (G1))))")
+        "(#(1480553 #(1480617 2)) #(1480617 3) (g2 4) (g2b t) g1 nil nil nil)" nil tgts qemu)
+      ;; Trigger B: pinned tab has fields of siblings taa and tguh, whose isolated bases are both 1480488.
+      (xal-st-xif-build-on comp "pinned ADT fields naming two siblings isolated at one base"
+        (list "(data Taa (A1) (A2 (x i64)))" "(data Tguh (G1) (G2 (y i64)))"
+          "(data Tab (B1 (a Taa) (g Tguh)) (B2)) (def tb (v) (match v ((B1 a g) (list (taa-p a) (tguh-p g) (tguh-p a))) ((B2) 'b2) (_ 'other)))"
+          "(def main () (list (A2 1) (G2 2) (B1 (A1) (G2 3)) (tb (B1 (A2 4) (G1))) (tb (G2 5)) (tb (B2)) (taa-p (G1)) (tguh-p (A1))
+             (match (B1 (A2 6) (G2 7)) ((B1 (A2 x) (G2 y)) (list x y)) (_ 0))))")
+        "(#(1480489 1) #(1480553 2) #(1480616 #(1480488) #(1480553 3)) (t t nil) other b2 nil nil (6 7))" nil tgts qemu)
+      ;; Mutual (tguh <-> tab) and chained (tab -> tac -> taa -> tgui -> tac) references across five units, four pinned
+      ;; by cascading probes (tgui's slot 23118 holds tguh, then tab and tac, so it lands on 23121), and unpinned taa
+      ;; naming pinned tgui.
+      (xal-st-xif-build-on comp "mutual and chained colliding ADTs across units"
+        (list "(data Taa (A1) (A2 (i Tgui)))"
+          "(data Tguh (G1) (G2 (b Tab))) (def tg (v) (match v ((G1) 'g1) ((G2 b) (list 'g2 (tab-p b))) (_ 'other)))"
+          "(data Tab (B1) (B2 (g Tguh)) (B3 (c Tac)))
+           (def tb (v) (match v ((B1) 'b1) ((B2 g) (list 'b2 (tguh-p g))) ((B3 c) (list 'b3 (tac-p c))) (_ 'other)))"
+          "(data Tac (C1 (a Taa)) (C2))"
+          "(data Tgui (I1) (I2 (c Tac))) (def ti (v) (match v ((I1) 'i1) ((I2 c) (list 'i2 (tac-p c))) (_ 'other)))"
+          "(def main () (list (A2 (I2 (C2))) (G2 (B2 (G1))) (B3 (C1 (A1))) (I1) (tg (B1)) (tg (G2 (B3 (C2)))) (tb (G2 (B1)))
+             (tb (B2 (G1))) (tb (B3 (C2))) (ti (C2)) (ti (I2 (C1 (A1)))) (taa-p (I1)) (tab-p (G1)) (tac-p (I1)) (tgui-p (B1))
+             (match (A2 (I2 (C1 (A2 (I1))))) ((A2 (I2 (C1 (A2 (I1))))) 'deep) (_ 'flat))))")
+        "(#(1480489 #(1480745 #(1480681))) #(1480553 #(1480617 #(1480552))) #(1480618 #(1480680 #(1480488))) #(1480744) other (g2 t) other (b2 t) (b3 t) other (i2 t) nil nil nil nil deep)"
+        nil tgts qemu))))
 
 ;; Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 (def xal-run-self-test-all ((comp str)) (!io !fs !exec !actors !try)
@@ -10365,8 +10575,21 @@
                     (rerr rerr)
                     ((and (not (equal comp "")) (null (sys-stat comp))) (cat "Compiler not found: " comp))
                     ((or (not (equal comp "")) (sys-stat "build/alien-compiler"))
-                     (let ((err (xal-st-xif-resolution (if (equal comp "") "build/alien-compiler" comp))))
-                       (if err err (progn (print "[PASS] XIF field resolution, Wave-2 aliases, and reserved names (x86-64 AIR)") nil))))
+                     (let* ((c (if (equal comp "") "build/alien-compiler" comp))
+                            (err (xal-st-xif-resolution c)))
+                       (if err
+                         err
+                         (let* ((_p (print "[PASS] XIF field resolution, Wave-2 aliases, reserved names and untyped cross-unit values (x86-64 AIR)"))
+                                (qemu (xal-st-find-qemu))
+                                (aerr (xal-st-xif-adt-bases c qemu)))
+                           (cond
+                             (aerr aerr)
+                             ((equal qemu "")
+                              (progn
+                                (print "[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)")
+                                (print "[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found")
+                                nil))
+                             (t (progn (print "[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)") nil)))))))
                     (t (progn (print "[SKIP] XIF integration: build/alien-compiler not found; pass --compiler") nil)))))
         (if ierr
           (values nil ierr)

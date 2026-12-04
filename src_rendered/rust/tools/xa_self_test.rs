@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 637 fns, 0 structs | 309 effectful]
+// [Alien pure view (rust) | 639 fns, 0 structs | 311 effectful]
 // effects: sys-exec=113, spawn=14, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -14819,6 +14819,122 @@ pub fn xat_p17ovr_case(linker_bin: Val, comp: Val, xd: Val, tag: Val, units: Val
     }
 }
 
+/// Builds one multi-unit program through the CLI route (`alien --aln-manifest M --xao-cache D --run main`, which
+/// drives alien-link), expecting the build to fail with `want` (fail-p) or the run to print output containing it.
+// !caps: (!fs !exec)
+pub fn xat_o4r9_cli_xao_case(cli_bin: Val, comp: Val, linker_bin: Val, xd: Val, tag: Val, units: Val, fail_p: Val, want: Val) -> Val {
+    let cd = xat_path_join(xd, tag);
+    let _d = sys_mkdir(cd);
+    let man = xat_path_join(cd, "manifest");
+    let _m = write_file(man, xat_p17ovr_write(cd, units, ""));
+    let argv = vec![
+        cli_bin,
+        "--aln-manifest",
+        man,
+        "--xao-cache",
+        xat_path_join(cd, "xc"),
+        "--compiler",
+        comp,
+        "--xao-linker",
+        linker_bin,
+        "--run",
+        "main"
+    ];
+    let label = concat("Phase17A-cli-xao-", tag);
+    if al_truthy(fail_p) {
+        xat_expect_fail_tokens(argv, vec![want], label)
+    } else {
+        let (ok, out, _err) = xat_exec_check(argv, "", label);
+        if ok.is_none() {
+            out
+        } else if al_truthy(xat_contains(out, want)) {
+            None
+        } else {
+            concat(label, " expected output containing '", want, "', got: ", xat_trunc(out, 200))
+        }
+    }
+}
+
+/// XAO shape preservation: module expansion (with or without a defmacro prelude) and type-alias expansion keep
+/// malformed parameter specs, typed let binders, field specs and dotted return types verbatim, so alien-link and
+/// `alien --xao-cache` reject them with the whole-program diagnostics instead of linking or crashing.
+// !caps: (!fs !exec)
+pub fn xat_check_o4r9_xao(cli_bin: Val, comp: Val, linker_bin: Val, td: Val) -> Val {
+    let xd = xat_path_join(td, "o4r9_xao");
+    let mac = "(defmacro twice (x) `(* 2 ,x))\n";
+    sys_mkdir(xd);
+    xat_first_err(vec![
+        xat_p17ovr_case(linker_bin, comp, xd, "o4r9-mm-param-no-type", vec![
+            cons(
+                "u1.aln",
+                concat(mac, "(module m (export f) (def f ((x)) x))\n(import m)\n(def main () (twice (f 1)))\n")
+            )
+        ], true, "Invalid parameter specification"),
+        xat_p17ovr_case(linker_bin, comp, xd, "o4r9-mm-param-dotted", vec![
+            cons(
+                "u1.aln",
+                concat(mac, "(module m (export f) (def f ((x i64 . 3)) x))\n(import m)\n(def main () (twice (f 1)))\n")
+            )
+        ], true, "Malformed expression: improper argument list"),
+        xat_p17ovr_case(linker_bin, comp, xd, "o4r9-mod-param-extra", vec![
+            cons(
+                "u1.aln",
+                "(module m (export f) (def f ((x i64 (> x 0) 99)) x))\n(import m)\n(def main () (f 1))\n"
+            )
+        ], true, "Invalid parameter specification"),
+        xat_p17ovr_case(linker_bin, comp, xd, "o4r9-mm-let-binder", vec![
+            cons(
+                "u1.aln",
+                concat(mac, "(module m (export g) (def g (y) (let (((x) y)) x)))\n(import m)\n(def main () (twice (g 1)))\n")
+            )
+        ], true, "Invalid typed binding in let/let*"),
+        xat_p17ovr_case(linker_bin, comp, xd, "o4r9-alias-param-extra", vec![
+            cons("u1.aln", "(type myint i64)\n(def f ((x myint (> x 0) 99)) x)\n"),
+            cons("u2.aln", "(def main () (f 1))\n")
+        ], true, "Invalid parameter specification"),
+        xat_p17ovr_case(linker_bin, comp, xd, "o4r9-alias-struct-extra", vec![
+            cons("u1.aln", "(type myint i64)\n(struct s (a myint) (f i64 99))\n"),
+            cons("u2.aln", "(def main () 1)\n")
+        ], true, "Struct error: invalid field specification in s"),
+        xat_p17ovr_case(linker_bin, comp, xd, "o4r9-mod-ret-dotted", vec![cons("u1.aln", "(module m (export f) (def f () -> (i64 . 1) 1))\n(import m)\n(def main () (f))\n")], true, "Type error: invalid type expression (i64 . 1)"),
+        xat_p17ovr_case(linker_bin, comp, xd, "o4r9-ret-dotted", vec![cons("u1.aln", "(def f () -> (i64 . 1) 1)\n"), cons("u2.aln", "(def main () (f))\n")], true, "Type error: invalid type expression (i64 . 1)"),
+        xat_p17ovr_case(linker_bin, comp, xd, "o4r9-mm-data-dotted", vec![
+            cons(
+                "u1.aln",
+                concat(mac, "(module m (export dd V) (data dd (V (f i64 . 2))))\n(import m)\n(def main () (twice 1))\n")
+            )
+        ], true, "Data error: invalid field specification in m/dd/m/v"),
+        xat_p17ovr_case(linker_bin, comp, xd, "o4r9-mac-struct-dotted", vec![cons("u1.aln", concat(mac, "(struct s (f . i64))\n(def main () (twice 1))\n"))], true, "Struct error: malformed field list in s"),
+        xat_p17ovr_case(linker_bin, comp, xd, "o4r9-mm-ok", vec![
+            cons(
+                "u1.aln",
+                concat(mac, "(module m (export f) (def f ((x i64 (> x 0))) -> i64 x))\n(import m)\n(def main () (twice (f 21)))\n")
+            )
+        ], None, "42"),
+        xat_p17ovr_case(linker_bin, comp, xd, "o4r9-alias-ok", vec![
+            cons(
+                "u1.aln",
+                "(type myint i64)\n(struct s (a myint) (b i64))\n(def f ((x myint (> x 0))) -> myint (let (((y myint) x)) y))\n"
+            ),
+            cons("u2.aln", "(def main () (+ (f 2) (s-b (make-s 1 40))))\n")
+        ], None, "42"),
+        xat_o4r9_cli_xao_case(cli_bin, comp, linker_bin, xd, "o4r9-cli-mm-param-no-type", vec![
+            cons(
+                "u1.aln",
+                concat(mac, "(module m (export f) (def f ((x)) x))\n(import m)\n(def main () (twice (f 1)))\n")
+            )
+        ], true, "Invalid parameter specification"),
+        xat_o4r9_cli_xao_case(cli_bin, comp, linker_bin, xd, "o4r9-cli-mod-ret-dotted", vec![cons("u1.aln", "(module m (export f) (def f () -> (i64 . 1) 1))\n(import m)\n(def main () (f))\n")], true, "Type error: invalid type expression (i64 . 1)"),
+        xat_o4r9_cli_xao_case(cli_bin, comp, linker_bin, xd, "o4r9-cli-alias-let-binder", vec![cons("u1.aln", "(type myint i64)\n(def g (y) (let (((x myint 7) y)) x))\n(def main () (g 1))\n")], true, "Invalid typed binding in let/let*"),
+        xat_o4r9_cli_xao_case(cli_bin, comp, linker_bin, xd, "o4r9-cli-mm-ok", vec![
+            cons(
+                "u1.aln",
+                concat(mac, "(module m (export f) (def f ((x i64 (> x 0))) -> i64 x))\n(import m)\n(def main () (twice (f 21)))\n")
+            )
+        ], None, "42")
+    ])
+}
+
 /// Phase 17A XAO stdlib-override and transitive-alias checks: a sibling's user `vec-get-or`/`map-get-or`/`get-or`
 /// (typed or not) is never borrowed like the builtin (U4), and a `!T` alias from a third unit expands in stubs (U7).
 // !caps: (!fs !exec)
@@ -15596,12 +15712,13 @@ pub fn xat_run_phase17(cfg: Val, td: Val) -> Val {
         xat_check_p17a_xao_xif2(linker_bin, comp, td),
         xat_check_p17_neon_lib(cfg, cli_bin, comp, td),
         xat_check_p16b(comp, td),
+        xat_check_o4r9_xao(cli_bin, comp, linker_bin, td),
         xat_check_p16c(cli_bin, comp, linker_bin, td),
         xat_check_p16d(cli_bin, comp, td),
         xat_check_p16e(cli_bin, comp, td)
     ]);
     if e.is_none() {
-        print(concat("  [PASS] Phase 17 (", xat_ms_since(t0).to_string(), " ms): ", "!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+", "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+", "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg) OK"));
+        print(concat("  [PASS] Phase 17 (", xat_ms_since(t0).to_string(), " ms): ", "!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+", "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+", "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK"));
         None
     } else {
         e
@@ -18322,7 +18439,7 @@ pub fn xat_p21_xao_and_lib_macros_run(cfg: Val, td: Val) -> Val {
     let _wlb2 = write_file(lib_bad2, "(import macros)\n(def f () (if-let (macros/when 1) 1 0))\n");
     let _wl16 = write_file(
         lib_lp16,
-        concat("(import macros)\n", "(import result)\n", "(newtype UserId i64)\n", "(newtype Price f64 amount)\n", "(newtype (Tagged a) a)\n", "(newtype Scores (vec i64))\n", "(data MyRes (MOk (v i64)) (MErr (e str)))\n", "(data MyOpt (MSome (v i64)) MNone)\n", "(def add-uid ((u UserId) (d i64)) -> UserId (make-userid (+ (userid-val u) d)))\n", "(def test-lib16 ()\n", "  (let* ((u (add-uid (make-userid 40) 2))\n", "         (p (make-price 3.5))\n", "         (tg (make-tagged \"hi\"))\n", "         (sc (make-scores (vec 10 20)))\n", "         (r-ok (let-result ((a (Ok 10)) (b (Ok (+ a 5)))) (Ok (* a b))))\n", "         (r-err (let-result ((a (Ok 10)) (_ (Err \"stop\")) (b (error \"never\"))) (Ok b)))\n", "         (r-cust (let-result (MOk MErr) ((a (MOk 3)) (b (MOk (+ a 4)))) (MOk (+ a b))))\n", "         (o-ok (let-some ((a (Some 6)) (b (Some (+ a 1)))) (Some (* a b))))\n", "         (o-no (let-some ((a (Some 6)) (_ (None)) (b (error \"never\"))) (Some b)))\n", "         (o-cust (let-some (MSome MNone) ((a (MSome 9)) (b (MSome (+ a 1)))) (MSome (+ a b))))\n", "         (d1 (do-with option-and-then ((a (Some 3)) (_ (Some 99)) (b (Some (+ a 4)))) (Some (* a b))))\n", "         (d2 (let ((my-b option-and-then)) (do-with my-b ((my-b (Some 10)) (y (Some (+ my-b 5)))) (Some (+ my-b y)))))\n", "         (d3 (do-with (lambda (o k) (option-and-then o k)) ((x (Some 7))) (Some (+ x 1))))\n", "         (d4 (do-with (lambda (o k) (error \"not-called\")) () (Some 123))))\n", "    (list (userid-p u) (userid-val u) (price-amount p) (tagged-val tg) (at (scores-val sc) 1)\n", "          (result-unwrap-or r-ok 0) (match r-err ((Ok _) \"ok\") ((Err e) e))\n", "          (match r-cust ((MOk v) v) ((MErr _) 0))\n", "          (option-unwrap-or o-ok 0) (none-p o-no) (match o-cust ((MSome v) v) (MNone 0))\n", "          (option-unwrap-or d1 0) (option-unwrap-or d2 0) (option-unwrap-or d3 0) (option-unwrap-or d4 0))))\n")
+        concat("(import macros)\n", "(import result)\n", "(newtype UserId i64)\n", "(newtype Price f64 amount)\n", "(newtype (Tagged a) a)\n", "(newtype Scores (vec i64))\n", "(data MyRes (MOk (v i64)) (MErr (e str)))\n", "(data MyOpt (MSome (v i64)) MNone)\n", "(def add-uid ((u UserId) (d i64)) -> UserId (make-userid (+ (userid-val u) d)))\n", "(def test-lib16 ()\n", "  (let* ((u (add-uid (make-userid 40) 2))\n", "         (p (make-price 3.5))\n", "         (tg (make-tagged \"hi\"))\n", "         (sc (make-scores (vec 10 20)))\n", "         (r-ok (let-result ((a (Ok 10)) (b (Ok (+ a 5)))) (Ok (* a b))))\n", "         (r-err (let-result ((a (Ok 10)) (_ (Err \"stop\")) (b (error \"never\"))) (Ok b)))\n", "         (r-cust (let-result (MOk MErr) ((a (MOk 3)) (b (MOk (+ a 4)))) (MOk (+ a b))))\n", "         (o-ok (let-some ((a (Some 6)) (b (Some (+ a 1)))) (Some (* a b))))\n", "         (o-no (let-some ((a (Some 6)) (_ (None)) (b (error \"never\"))) (Some b)))\n", "         (o-cust (let-some (MSome MNone) ((a (MSome 9)) (b (MSome (+ a 1)))) (MSome (+ a b))))\n", "         (d1 (do-with option-and-then ((a (Some 3)) (_ (Some 99)) (b (Some (+ a 4)))) (Some (* a b))))\n", "         (d2 (let ((my-b option-and-then)) (do-with my-b ((my-b (Some 10)) (y (Some (+ my-b 5)))) (Some (+ my-b y)))))\n", "         (d3 (do-with (lambda (o k) (option-and-then o k)) ((x (Some 7))) (Some (+ x 1))))\n", "         (d4 (do-with (lambda (o k) (error \"not-called\")) () (Some 123)))\n", "         (r-under (let ((_ 90)) (let-result ((_ (Ok 0)) (next (Ok (+ _ 7)))) (Ok (+ _ next)))))\n", "         (o-under (let ((_ 91)) (let-some (MSome MNone) ((_ (MSome 4)) (next (MSome (+ _ 1)))) (MSome (+ _ next))))))\n", "    (list (userid-p u) (userid-val u) (price-amount p) (tagged-val tg) (at (scores-val sc) 1)\n", "          (result-unwrap-or r-ok 0) (match r-err ((Ok _) \"ok\") ((Err e) e))\n", "          (match r-cust ((MOk v) v) ((MErr _) 0))\n", "          (option-unwrap-or o-ok 0) (none-p o-no) (match o-cust ((MSome v) v) (MNone 0))\n", "          (option-unwrap-or d1 0) (option-unwrap-or d2 0) (option-unwrap-or d3 0) (option-unwrap-or d4 0)\n", "          (ok-val r-under) (match o-under ((MSome v) v) (MNone 0)))))\n")
     );
     let _wlb3 = write_file(
         lib_bad3,
@@ -18390,8 +18507,8 @@ pub fn xat_p21_xao_and_lib_macros_run(cfg: Val, td: Val) -> Val {
                 },
                 xat_expect_fail_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_bad1, "--run", "f"], vec!["valid variable symbol"], "Phase21 lib/macros.aln rejects !x binder"),
                 xat_expect_fail_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_bad2, "--run", "f"], vec!["valid variable symbol"], "Phase21 lib/macros.aln rejects m/x binder"),
-                xat_expect_ok_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_lp16, "--run", "test-lib16"], vec!["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O1"),
-                xat_expect_ok_tokens(vec![cli, "--compiler", comp, "-O2", "--lib-dir", libd, "--file", lib_lp16, "--run", "test-lib16"], vec!["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O2"),
+                xat_expect_ok_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_lp16, "--run", "test-lib16"], vec!["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O1"),
+                xat_expect_ok_tokens(vec![cli, "--compiler", comp, "-O2", "--lib-dir", libd, "--file", lib_lp16, "--run", "test-lib16"], vec!["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O2"),
                 if (xat_which("qemu-aarch64") == "") {
                     xat_skip("qemu-aarch64", "Phase21 lib/macros.aln aarch64", td)
                 } else {
@@ -18407,7 +18524,7 @@ pub fn xat_p21_xao_and_lib_macros_run(cfg: Val, td: Val) -> Val {
                         lib_lp16,
                         "--run",
                         "test-lib16"
-                    ], vec!["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with aarch64")
+                    ], vec!["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with aarch64")
                 },
                 xat_expect_fail_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_bad3, "--run", "main"], vec!["Type error"], "Phase21 newtype rejects raw i64 for nominal wrapper"),
                 xat_expect_fail_tokens(vec![cli, "--compiler", comp, "--lib-dir", libd, "--file", lib_bad4, "--run", "main"], vec!["invalid field name p"], "Phase21 newtype rejects reserved field p"),

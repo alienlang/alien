@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A cons pattern without exactly two subpatterns is a static error even in an uncalled function.
+(def unused (l) (match l ((cons a) a) (_ 0)))
+(def main () 0)

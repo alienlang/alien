@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 883 fns, 0 structs | 141 effectful]
+// [Alien pure view (go) | 985 fns, 0 structs | 141 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -3171,9 +3171,20 @@ func xaeMatchPat(pat any, val any, lenv any, genv any) any {
 					return xaeRaise(alCat("match: wrong arity for struct ", alStr(hd)))
 				} else if vecp(val) {
 					if symbolp(tag) {
-						iv := xaeVecUnwrap(val)
-						if ((alLen(iv) == alWrap((nf + 1))) && alEq(alAt(iv, 0), tag)) {
-							return xaeMatchVecElems(pargs, iv, 1, alWrap((nf + 1)), lenv, genv)
+						rk := alMapGetOr(xaeGenvStructs(genv), alSym(alCat("__raw_tag:", alStr(tag))), nil)
+						if (!(rk == nil)) {
+							if (alTruthy(xaeRawStructP(val)) && alEq(xaeRawStructRkind(val), rk)) {
+								iv := xaeRawStructInner(val)
+								if ((alLen(iv) == alWrap((nf + 1))) && alEq(alAt(iv, 0), tag)) {
+									return xaeMatchVecElems(pargs, iv, 1, alWrap((nf + 1)), lenv, genv)
+								} else {
+									return nil
+								}
+							} else {
+								return nil
+							}
+						} else if ((!alTruthy(xaeRawStructP(val))) && (alLen(val) == alWrap((nf + 1))) && alEq(alAt(val, 0), tag)) {
+							return xaeMatchVecElems(pargs, val, 1, alWrap((nf + 1)), lenv, genv)
 						} else {
 							return nil
 						}
@@ -5076,7 +5087,8 @@ func xaeStripParamTypes(xs any, who string, smap XaeSymMap, tpset XaeStrSet) Xae
 	return xaeStripParamTypesLoop(xs, who, smap, tpset, nil)
 }
 
-// Parses def parameters of shape x, (x T), or refined (x T pred), validating types/effects and collecting inline requires.
+// Parses def parameters of shape x, (x T), or refined (x T pred), validating types/effects and collecting inline requires;
+// any other entry raises the compiler's xa-parse-typed-params-tp diagnostic (a dotted entry, its frontend-scan one).
 func xaeParseParamsWithReqsLoop(xs any, who any, smap any, tpset any, effset any, pacc any, racc any) any {
 	if (xs == nil) {
 		return alCons(reverse(pacc), reverse(racc))
@@ -5102,11 +5114,13 @@ func xaeParseParamsWithReqsLoop(xs any, who any, smap any, tpset any, effset any
 				alCons(alHead(p), pacc),
 				alCons(nth(2, p), racc),
 			)
+		} else if (pairp(p) && (!alTruthy(xaeProperListP(p)))) {
+			return xaeRaise("Malformed expression: improper argument list")
 		} else {
-			return xaeRaise(alCat(who, " expects symbol, (name type), or (name type pred), got ", xaeFormatSexp(p)))
+			return xaeRaise("Invalid parameter specification")
 		}
 	} else {
-		return xaeRaise(alCat(who, " expects proper list"))
+		return xaeRaise("Malformed argument list")
 	}
 }
 
@@ -5979,19 +5993,27 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 			xaeMakeClo(
 				[]any{alSym("v")},
 				[]any{
-					[]any{
-						alSym("and"),
-						[]any{alSym("__xae_b_vecp"), alSym("v")},
-						[]any{
-							alSym("and"),
-							[]any{alSym("__xae_b_fx="), []any{alSym("__xae_b_vec-len"), alSym("v")}, alWrap((nf + 1))},
-							[]any{
-								alSym("__xae_b_eq"),
-								[]any{alSym("__xae_b_vec-ref"), alSym("v"), 0},
-								[]any{alSym("quote"), tag},
-							},
-						},
-					},
+					func() any {
+						if alEq(rawKind, alSym("raw-f64")) {
+							return []any{alSym("__xae_b_raw-f64-struct-p"), alSym("v"), nf, []any{alSym("quote"), tag}}
+						} else if alEq(rawKind, alSym("raw-i64")) {
+							return []any{alSym("__xae_b_raw-i64-struct-p"), alSym("v"), nf, []any{alSym("quote"), tag}}
+						} else {
+							return []any{
+								alSym("and"),
+								[]any{alSym("__xae_b_plain-vec-p"), alSym("v")},
+								[]any{
+									alSym("and"),
+									[]any{alSym("__xae_b_fx="), []any{alSym("__xae_b_vec-len"), alSym("v")}, alWrap((nf + 1))},
+									[]any{
+										alSym("__xae_b_eq"),
+										[]any{alSym("__xae_b_vec-ref"), alSym("v"), 0},
+										[]any{alSym("quote"), tag},
+									},
+								},
+							}
+						}
+					}(),
 				},
 				nil,
 				g2,
@@ -6013,10 +6035,25 @@ func xaeDataHashLoop(s any, i any, n any, acc any) any {
 	}
 }
 
-// Derives an ADT's deterministic integer base tag (1000 + hash*64) reserving a 64-tag slot per type.
-func xaeDataBaseTag(tlow any) any {
-	h := xaeDataHashLoop(tlow, 0, alLen(tlow), 7)
-	return (1000 + (alMod(h, 100000) * 64))
+// Allocates an ADT base tag exactly like the compiler's xa-data-alloc-base-loop: the slot 1000 + 64 * hash, linearly
+// probing to the next slot when an earlier data type owns it, so colliding names evaluate with the compiled tags.
+func xaeDataAllocBaseLoop(h any, cnt any, smap any) any {
+	if (cnt >= 100000) {
+		return xaeRaise("Data error: exhausted ADT tag space")
+	} else {
+		base := (1000 + (h * 64))
+		if (alGet(smap, alSym(alCat("__data_base:", alStr(base)))) == nil) {
+			return base
+		} else {
+			return xaeDataAllocBaseLoop(alMod((h + 1), 100000), alWrap((cnt + 1)), smap)
+		}
+	}
+}
+
+// Derives an ADT's deterministic integer base tag (1000 + hash*64, reserving a 64-tag slot per type) in declaration
+// order against the data types already evaluated in `smap`.
+func xaeDataBaseTag(tlow any, smap any) any {
+	return xaeDataAllocBaseLoop(xaeDataHashLoop(tlow, 0, alLen(tlow), 7), 0, smap)
 }
 
 // Defines variant-checked field accessor closures (V-f) for one ADT variant in global scope.
@@ -6186,7 +6223,8 @@ func xaeDataCommitLoop(vspecs any, baseTag any, k any, genv any, aritiesRev any,
 	}
 }
 
-// Evaluates (data ...), checking duplicate/hash-collision tags and defining the type predicate plus all variants.
+// Evaluates (data ...), rejecting a duplicate type, allocating its tag base as the compiler does, and defining the type
+// predicate plus all variants.
 func xaeEvalData(args any, genv any) (any, any) {
 	if (!pairp(args)) {
 		return xaeRaise("data requires type name")
@@ -6195,16 +6233,12 @@ func xaeEvalData(args any, genv any) (any, any) {
 		tlow := alAt(hinfo, 0)
 		ntparams := alAt(hinfo, 1)
 		tname := alSym(tlow)
-		baseTag := xaeDataBaseTag(tlow)
-		bkey := alSym(alCat("__data_base:", alStr(baseTag)))
 		smap := xaeGenvStructs(genv)
-		bhit := alGet(smap, bkey)
+		baseTag := xaeDataBaseTag(tlow, smap)
+		bkey := alSym(alCat("__data_base:", alStr(baseTag)))
+		bhit := alGet(smap, alSym(alCat("__dtype:", tlow)))
 		if (!(bhit == nil)) {
-			if alEqual(bhit, tlow) {
-				return xaeRaise(alCat("Data error: duplicate data type ", tlow))
-			} else {
-				return xaeRaise(alCat("Data error: tag hash collision for ", tlow))
-			}
+			return xaeRaise(alCat("Data error: duplicate data type ", tlow))
 		} else {
 			_sclash := func() any { if (alGet(smap, alSym(alCat("__stype:", tlow))) == nil) { return true }; return xaeRaise(alCat("Data error: type ", tlow, " conflicts with existing struct type")) }()
 			tpredsym := alSym(alCat(tlow, "-p"))
@@ -7184,7 +7218,7 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeRaise("Module error: import must be at top level")
 	case alSym("__xa_vec_lit"):
 		return alValues(alApply(vec, args), genv)
-	case alSym("__xae_b_vec"), alSym("__xae_b_vecp"), alSym("__xae_b_vec-len"), alSym("__xae_b_vec-ref"), alSym("__xae_b_vec-set"), alSym("__xae_b_eq"), alSym("__xae_b_fx="), alSym("__xae_b_fx>="), alSym("__xae_b_fx<"), alSym("__xae_b_fx-"), alSym("__xae_b_fx+"), alSym("__xae_b_>="), alSym("__xae_b_<"), alSym("__xae_b_numberp"):
+	case alSym("__xae_b_vec"), alSym("__xae_b_vecp"), alSym("__xae_b_vec-len"), alSym("__xae_b_vec-ref"), alSym("__xae_b_vec-set"), alSym("__xae_b_plain-vec-p"), alSym("__xae_b_raw-f64-struct-p"), alSym("__xae_b_raw-i64-struct-p"), alSym("__xae_b_eq"), alSym("__xae_b_fx="), alSym("__xae_b_fx>="), alSym("__xae_b_fx<"), alSym("__xae_b_fx-"), alSym("__xae_b_fx+"), alSym("__xae_b_>="), alSym("__xae_b_<"), alSym("__xae_b_numberp"):
 		argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
 		s := alStr(hd)
 		return xaeDispatchBuiltinD(alSym(alSub(s, 8, alLen(s))), argVals, ng1, d)
@@ -8040,8 +8074,15 @@ func init() {
 	xaeDefB(xaeBReverse, "reverse", reverse, any)
 }
 
-func init() {
-	xaeDefB(xaeBLength, "length", length, any)
+// Builtin handler for length unwrapping raw-struct wrappers so raw structs report `nf + 1` matching AOT.
+func xaeBLength(args any, genv any) any {
+	xaeArity1(args, "length")
+	v := alHead(args)
+	if alTruthy(xaeRawStructP(v)) {
+		return alLen(xaeRawStructInner(v))
+	} else {
+		return alLen(v)
+	}
 }
 
 // Walks a list up to index idx, tolerating non-list tails by returning nil for out-of-range positions.
@@ -8070,11 +8111,14 @@ func xaeBNth(args any, genv any) any {
 }
 
 // Builtin handler for polymorphic sequence indexing across vectors, strings (with negative index), and lists.
+// Raw structs (AOT subtags 120/152) return nil to match compiled `rt_elt`.
 func xaeBElt(args any, genv any) any {
 	xaeArity2(args, "elt")
 	seq := alHead(args)
 	idx := xaeExpectIdx(alHead(alTail(args)), "elt")
-	if vecp(seq) {
+	if alTruthy(xaeRawStructP(seq)) {
+		return nil
+	} else if vecp(seq) {
 		return xaeBVecRef(args, genv)
 	} else if stringp(seq) {
 		n := alLen(seq)
@@ -10152,12 +10196,13 @@ func xaeModAddSymsLex(xs []any, lex XaeStrSet) XaeStrSet {
 	}
 }
 
-// Rewrites the optional type annotation on a let/let* binding LHS without renaming the bound variable.
+// Rewrites the optional type annotation on a let/let* binding LHS without renaming the bound variable; a malformed typed
+// binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it.
 func xaeModRwBndPair(b any, lex any, env any) any {
 	if pairp(b) {
 		lhs := alHead(b)
-		if pairp(lhs) {
-			return []any{alHead(lhs), xaeModRwType(alHead(alTail(lhs)), xaeModEnvTpset(env), env)}
+		if (pairp(lhs) && pairp(alTail(lhs))) {
+			return alCons(alHead(lhs), alCons(xaeModRwType(alHead(alTail(lhs)), xaeModEnvTpset(env), env), alTail(alTail(lhs))))
 		} else {
 			return lhs
 		}
@@ -10246,29 +10291,38 @@ func xaeModRwMatchCls(cls any, isrecv any, lex any, env any, acc any) any {
 	}
 }
 
-// Extends lexical scope with function parameter names and rewrites parameter type/refinement expressions.
+// Extends lexical scope with function parameter names and rewrites parameter type/refinement expressions (a bare-symbol
+// or dotted parameter list adds no names and keeps its tail, so the post-expansion validation rejects it like the compiler).
 func xaeModRwParams(ps any, lex any, env any) any {
-	nlex := xaeModAddSymsLex(ps, lex)
+	nlex := func() any { if alTruthy(xaeProperListP(ps)) { return xaeModAddSymsLex(ps, lex) }; return lex }()
 	return alCons(xaeModRwParamsLoop(ps, nlex, env, nil), nlex)
 }
 
-// Rewrites parameter type annotations and optional refinement predicates for each parameter entry.
+// Rewrites parameter type annotations and optional refinement predicates for each parameter entry, keeping a
+// bare-symbol or dotted tail verbatim.
 func xaeModRwParamsLoop(ps any, lex any, env any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
+	} else if (!pairp(ps)) {
+		return xaeRevOnto(acc, ps)
 	} else {
-		p := alHead(ps)
-		if pairp(p) {
-			nt := xaeModRwType(alHead(alTail(p)), xaeModEnvTpset(env), env)
-			if (pairp(alTail(p)) && pairp(alTail(alTail(p)))) {
-				np := xaeModRwExpr(nth(2, p), lex, env)
-				return xaeModRwParamsLoop(alTail(ps), lex, env, alCons([]any{alHead(p), nt, np}, acc))
-			} else {
-				return xaeModRwParamsLoop(alTail(ps), lex, env, alCons([]any{alHead(p), nt}, acc))
-			}
+		return xaeModRwParamsLoop(alTail(ps), lex, env, alCons(xaeModRwParamSpec(alHead(ps), lex, env), acc))
+	}
+}
+
+// Rewrites one `(x T [pred])` parameter's type and refinement predicate, keeping any other shape verbatim (`(x)`,
+// `(x . T)`, extra elements, a dotted tail), like the compiler's xa-mod-rw-param-spec, so validation still rejects it.
+func xaeModRwParamSpec(p any, lex any, env any) any {
+	if (pairp(p) && pairp(alTail(p))) {
+		nt := xaeModRwType(alHead(alTail(p)), xaeModEnvTpset(env), env)
+		tl := alTail(alTail(p))
+		if pairp(tl) {
+			return alCons(alHead(p), alCons(nt, alCons(xaeModRwExpr(alHead(tl), lex, env), alTail(tl))))
 		} else {
-			return xaeModRwParamsLoop(alTail(ps), lex, env, alCons(p, acc))
+			return alCons(alHead(p), alCons(nt, tl))
 		}
+	} else {
+		return p
 	}
 }
 
@@ -13121,6 +13175,7 @@ func xaePvShapeSpecialP(hn any) any {
 			"cond",
 			"defvar",
 			"match",
+			"recv-match",
 			"def",
 			"defun",
 			"def-",
@@ -13250,7 +13305,7 @@ func xaePvShapeMatchCls(cls any) any {
 	}
 }
 
-// Validates arity and sub-clause structure for case, cond, defvar, match, def*, return-val, future, and ->>.
+// Validates arity and sub-clause structure for case, cond, defvar, match, recv-match, def*, return-val, future, and ->>.
 func xaePvShapeFormB(hn any, args any, n any) any {
 	if alEqual(hn, "case") {
 		if (n < 1) {
@@ -13271,6 +13326,12 @@ func xaePvShapeFormB(hn any, args any, n any) any {
 			return xaeRaise("match requires a scrutinee expression")
 		} else {
 			return xaePvShapeMatchCls(alTail(args))
+		}
+	} else if alEqual(hn, "recv-match") {
+		if (n < 1) {
+			return xaeRaise("recv-match: expected at least one clause")
+		} else {
+			return xaePvShapeMatchCls(args)
 		}
 	} else if (alEqual(hn, "def") ||
 		alEqual(hn, "defun") ||
@@ -13592,7 +13653,8 @@ func xaePvParamListP(ps any) any {
 	}
 }
 
-// Validates a top-level def/defun name (or generic header), parameter list, optional -> return type, and body expressions.
+// Validates a top-level def/defun name (or generic header), parameter list, optional -> return type, and body expressions;
+// a dotted parameter entry such as `(x i64 . 3)` gets the compiler frontend scan's improper-list diagnostic.
 func xaePvDefForm(args any) any {
 	fn := func() any { if pairp(args) { return xaeDefHdrName(alHead(args)) }; return nil }()
 	if ((!(fn == nil)) && pairp(alTail(args)) && alTruthy(xaePvParamListP(nth(1, args)))) {
@@ -13610,7 +13672,28 @@ func xaePvDefForm(args any) any {
 			return xaePvExprs(rest, nil)
 		}
 	} else {
+		_d := func() any { if pairp(args) { return xaePvChkDottedParams(alTail(args)) }; return true }()
 		return xaePvExprs(args, nil)
+	}
+}
+
+// Rejects a dotted entry in a proper def parameter list (the head of the forms after the def name) with the compiler's message.
+func xaePvChkDottedParams(rest any) any {
+	if (pairp(rest) && alTruthy(xaeProperListP(alHead(rest)))) {
+		return xaePvChkDottedEntries(alHead(rest))
+	} else {
+		return true
+	}
+}
+
+// Walks parameter entries, raising "Malformed expression: improper argument list" at the first improper pair.
+func xaePvChkDottedEntries(ps any) any {
+	if (!pairp(ps)) {
+		return true
+	} else if (pairp(alHead(ps)) && (!alTruthy(xaeProperListP(alHead(ps))))) {
+		return xaeRaise("Malformed expression: improper argument list")
+	} else {
+		return xaePvChkDottedEntries(alTail(ps))
 	}
 }
 
@@ -16040,7 +16123,1991 @@ func xaeMhStripLoop(forms any, acc any) any {
 	}
 }
 
-// Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, and eval.
+// Builds the struct/ADT table the compiler's xa-mac-collect-structs gives match expansion, from top-level forms only:
+// "s:<name>" -> struct field count, "v:<variant>" -> #(type nfields), "d:<type>" -> #(type variants tparams) with
+// variants #(name nfields field-types) in declaration order, " tp" -> every generic struct/data tparam, and for the
+// alias pass "n:<name>" -> struct/data tparam count, "t:<alias>" -> #(tparams target), " al" -> t when aliases exist.
+func xaeSmvTable(forms any, smap any) any {
+	return xaeSmvTableLoop(forms, smap, xaeSmvDeclLoop(forms, alPut(map[any]any{}, " tp", map[any]any{})))
+}
+
+// Pass 1: records struct/data tparam counts and generic tparams, and top-level type aliases (xa-ta-collect-sd-loop,
+// xa-ta-collect-aliases); malformed declarations are skipped, their own validation reports them.
+func xaeSmvDeclLoop(forms any, tbl any) any {
+	if pairp(forms) {
+		f := alHead(forms)
+		hn := func() any { if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f)) && alTruthy(xaeProperListP(f))) { return stringDowncase(alStr(alHead(f))) }; return "" }()
+		hdr := func() any { if alEqual(hn, "") { return nil }; return xaeSmvTypeHdr(alHead(alTail(f))) }()
+		return xaeSmvDeclLoop(
+			alTail(forms),
+			func() any {
+				if (hdr == nil) {
+					return tbl
+				} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) {
+					return xaeSmvAddTps(
+						alPut(tbl, alCat("n:", alHead(hdr)), xaeProperListLenLoop(alTail(hdr), 0)),
+						alTail(hdr),
+					)
+				} else if (alEqual(hn, "type") && (xaeProperListLenLoop(f, 0) == 3)) {
+					return alPut(alPut(tbl, alCat("t:", alHead(hdr)), []any{alTail(hdr), nth(2, f)}), " al", true)
+				} else {
+					return tbl
+				}
+			}(),
+		)
+	} else {
+		return tbl
+	}
+}
+
+// Pass 2: folds xae-smv-table-form over the top-level forms.
+func xaeSmvTableLoop(forms any, smap any, tbl any) any {
+	if pairp(forms) {
+		return xaeSmvTableLoop(alTail(forms), smap, xaeSmvTableForm(alHead(forms), smap, tbl))
+	} else {
+		return tbl
+	}
+}
+
+// Adds one top-level struct or data declaration; a malformed one is skipped (its own validation reports it) and the
+// first declaration of a name wins.
+func xaeSmvTableForm(f any, smap any, tbl any) any {
+	if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f)) && alTruthy(xaeProperListP(f))) {
+		hn := stringDowncase(alStr(alHead(f)))
+		hdr := xaeSmvTypeHdr(alHead(alTail(f)))
+		if (hdr == nil) {
+			return tbl
+		} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
+			return xaeSmvTableStruct(f, hdr, smap, tbl)
+		} else if alEqual(hn, "data") {
+			return xaeSmvTableData(f, hdr, tbl)
+		} else {
+			return tbl
+		}
+	} else {
+		return tbl
+	}
+}
+
+// Leniently parses a struct/data/alias header into (lowercase-name . lowercase-tparams), or nil when malformed.
+func xaeSmvTypeHdr(hdr any) any {
+	if (symbolp(hdr) && (!(hdr == nil))) {
+		return alCons(stringDowncase(alStr(hdr)), nil)
+	} else if (pairp(hdr) &&
+		symbolp(alHead(hdr)) &&
+		(!(alHead(hdr) == nil)) &&
+		pairp(alTail(hdr)) &&
+		alTruthy(xaeProperListP(hdr))) {
+		return alCons(stringDowncase(alStr(alHead(hdr))), reverse(xaeCollectSymStrs(alTail(hdr), nil)))
+	} else {
+		return nil
+	}
+}
+
+// Records every generic type parameter name in the table's " tp" set (the compiler's __all_tparams).
+func xaeSmvAddTps(tbl any, tps any) any {
+	if (tps == nil) {
+		return tbl
+	} else {
+		return alPut(tbl, " tp", xaeTparamSet(tps, alGet(tbl, " tp")))
+	}
+}
+
+// Registers a struct's field count, using the evaluator's struct field-list reading (one `(f T)` spec vs a field list).
+func xaeSmvTableStruct(f any, hdr any, smap any, tbl any) any {
+	key := alCat("s:", alHead(hdr))
+	fields := xaeDefstructRawFields(alTail(alTail(f)), xaeTparamSet(alTail(hdr), map[any]any{}), smap)
+	nf := xaeProperListLenLoop(fields, 0)
+	if (alHas(tbl, key) || (nf < 0)) {
+		return tbl
+	} else {
+		return alPut(tbl, key, nf)
+	}
+}
+
+// Registers an ADT with its variants (field counts and alias-expanded field types); a declaration with a malformed
+// variant or field spec is skipped.
+func xaeSmvTableData(f any, hdr any, tbl any) any {
+	tname := alHead(hdr)
+	vs := func() any { if alHas(tbl, alCat("d:", tname)) { return alSym("bad") }; return xaeSmvVariants(alTail(alTail(f)), xaeSmvIdSub(alTail(hdr), map[any]any{}), tbl, nil) }()
+	if alEq(vs, alSym("bad")) {
+		return tbl
+	} else {
+		return xaeSmvPutVars(vs, tname, alPut(tbl, alCat("d:", tname), []any{tname, vs, alTail(hdr)}))
+	}
+}
+
+// Parses the variant specs of a data declaration into #(name nfields field-types), or the symbol `bad`.
+func xaeSmvVariants(vars any, sub any, tbl any, acc any) any {
+	if (vars == nil) {
+		return reverse(acc)
+	} else if (!pairp(vars)) {
+		return alSym("bad")
+	} else {
+		v := alHead(vars)
+		if (symbolp(v) && (!(v == nil))) {
+			return xaeSmvVariants(alTail(vars), sub, tbl, alCons([]any{stringDowncase(alStr(v)), 0, nil}, acc))
+		} else if (pairp(v) && symbolp(alHead(v)) && (!(alHead(v) == nil)) && alTruthy(xaeProperListP(v))) {
+			raws := xaeSmvRawFtypes(alTail(v), sub, tbl, nil)
+			if alEq(raws, alSym("bad")) {
+				return alSym("bad")
+			} else {
+				return xaeSmvVariants(
+					alTail(vars),
+					sub,
+					tbl,
+					alCons([]any{stringDowncase(alStr(alHead(v))), xaeProperListLenLoop(raws, 0), raws}, acc),
+				)
+			}
+		} else {
+			return alSym("bad")
+		}
+	}
+}
+
+// Field types of a variant's field specs (0 for an untyped field, as xa-mac-struct-rawftypes) after the compiler's
+// alias pass, or `bad` for a malformed spec.
+func xaeSmvRawFtypes(specs any, sub any, tbl any, acc any) any {
+	if (specs == nil) {
+		return reverse(acc)
+	} else {
+		sp := alHead(specs)
+		if (symbolp(sp) && (!(sp == nil))) {
+			return xaeSmvRawFtypes(alTail(specs), sub, tbl, alCons(0, acc))
+		} else if (pairp(sp) && symbolp(alHead(sp)) && pairp(alTail(sp)) && (alTail(alTail(sp)) == nil)) {
+			return xaeSmvRawFtypes(
+				alTail(specs),
+				sub,
+				tbl,
+				alCons(xaeSmvExpandType(alHead(alTail(sp)), sub, tbl), acc),
+			)
+		} else {
+			return alSym("bad")
+		}
+	}
+}
+
+// Registers each variant name of an ADT as "v:<name>" -> #(type nfields), keeping the first owner of a name.
+func xaeSmvPutVars(vs any, tname any, tbl any) any {
+	if (vs == nil) {
+		return tbl
+	} else {
+		key := alCat("v:", alAt(alHead(vs), 0))
+		return xaeSmvPutVars(
+			alTail(vs),
+			tname,
+			func() any { if alHas(tbl, key) { return tbl }; return alPut(tbl, key, []any{tname, alAt(alHead(vs), 1)}) }(),
+		)
+	}
+}
+
+// Identity substitution of enclosing type parameters, which shadow aliases (xa-ta-tpset-submap).
+func xaeSmvIdSub(tps any, acc any) any {
+	if pairp(tps) {
+		return xaeSmvIdSub(alTail(tps), alPut(acc, alHead(tps), alSym(alHead(tps))))
+	} else {
+		return acc
+	}
+}
+
+// Applies the compiler's alias pass to a declared type when the program has aliases (it skips the pass otherwise).
+func xaeSmvExpandType(te any, sub any, tbl any) any {
+	if alTruthy(alGet(tbl, " al")) {
+		return xaeSmvTa(te, sub, map[any]any{}, tbl, 64)
+	} else {
+		return te
+	}
+}
+
+// Mirrors the compiler's type-alias expansion (xa-ta-exp-eval), which rewrites declared types before match expansion:
+// aliases are substituted (`submap` binds shadowing type parameters and alias parameters) and, inside an alias body, a
+// bare non-generic struct/data name becomes `(struct Name)`, an opaque domain for exhaustiveness. Expansion errors
+// (arity, cycles) keep the type as written; the evaluator's alias validation reports them.
+func xaeSmvTa(te any, submap any, vis any, tbl any, fuel int64) any {
+	if (fuel <= 0) {
+		return te
+	} else if (symbolp(te) && (!(te == nil))) {
+		low := stringDowncase(alStr(te))
+		ent := alGet(tbl, alCat("t:", low))
+		if alHas(submap, low) {
+			return alGet(submap, low)
+		} else if (ent == nil) {
+			if ((alLen(vis) > 0) && alEqual(alGet(tbl, alCat("n:", low)), 0)) {
+				return []any{alSym("struct"), te}
+			} else {
+				return te
+			}
+		} else if ((!(alAt(ent, 0) == nil)) || alHas(vis, low)) {
+			return te
+		} else {
+			return xaeSmvTa(alAt(ent, 1), map[any]any{}, alPut(vis, low, true), tbl, alWrap((fuel - 1)))
+		}
+	} else if (pairp(te) && symbolp(alHead(te)) && (!(alHead(te) == nil)) && alTruthy(xaeProperListP(te))) {
+		hs := stringDowncase(alStr(alHead(te)))
+		ent := alGet(tbl, alCat("t:", hs))
+		if (alEqual(hs, "struct") || alEqual(hs, "fn")) {
+			return te
+		} else if (ent == nil) {
+			if (alTail(te) == nil) {
+				return te
+			} else {
+				return alCons(alHead(te), xaeSmvTaList(alTail(te), submap, vis, tbl, fuel))
+			}
+		} else if (alHas(vis, hs) ||
+			(!(xaeProperListLenLoop(alAt(ent, 0), 0) == xaeProperListLenLoop(alTail(te), 0)))) {
+			return te
+		} else {
+			return xaeSmvTa(
+				alAt(ent, 1),
+				xaeSmvBindSub(alAt(ent, 0), xaeSmvTaList(alTail(te), submap, vis, tbl, fuel), map[any]any{}),
+				alPut(vis, hs, true),
+				tbl,
+				alWrap((fuel - 1)),
+			)
+		}
+	} else {
+		return te
+	}
+}
+
+// Expands each type of a list (alias arguments or constructor arguments) under the current substitution.
+func xaeSmvTaList(xs any, submap any, vis any, tbl any, fuel int64) any {
+	if pairp(xs) {
+		return alCons(xaeSmvTa(alHead(xs), submap, vis, tbl, fuel), xaeSmvTaList(alTail(xs), submap, vis, tbl, fuel))
+	} else {
+		return nil
+	}
+}
+
+// Binds alias parameters to their expanded argument types (xa-ta-bind-submap).
+func xaeSmvBindSub(tps any, vals any, acc any) any {
+	if (pairp(tps) && pairp(vals)) {
+		return xaeSmvBindSub(alTail(tps), alTail(vals), alPut(acc, alHead(tps), alHead(vals)))
+	} else {
+		return acc
+	}
+}
+
+// Variant record #(type nfields) of a lowercase name, or nil.
+func xaeSmvVar(tbl any, nm string) any {
+	return alGet(tbl, alCat("v:", nm))
+}
+
+// Mirrors xa-mac-pat-var-sym-p: a symbol other than `_`, `nil` and `t` binds a variable unless, in an ADT match, it
+// names a variant.
+func xaeSmvPvarP(p any, allowAdt any, tbl any) bool {
+	return alAnd(
+		symbolp(p),
+		func() any {
+			return func() any {
+				nm := stringDowncase(alStr(p))
+				return ((!(alEqual(nm, "_"))) &&
+					(!(alEqual(nm, "nil"))) &&
+					(!(alEqual(nm, "t"))) &&
+					((!alTruthy(allowAdt)) || (xaeSmvVar(tbl, nm) == nil)))
+			}()
+		},
+	)
+}
+
+// Mirrors xa-mac-pat-dup-loop: no pattern binds a variable twice along any `or` path, within the compiler's limits
+// (65536 steps, 512 `or` patterns, 64 queued alternatives).
+func xaeSmvDupLoop(stk any, seen any, alts any, allowAdt any, tbl any, brcnt int64, orsteps int64, steps int64) any {
+	if (steps > 65536) {
+		return xaeRaise("Match pattern complexity limit exceeded")
+	} else {
+		nsteps := alWrap((steps + 1))
+		if (stk == nil) {
+			if (alts == nil) {
+				return true
+			} else {
+				return xaeSmvDupLoop(
+					alHead(alHead(alts)),
+					alTail(alHead(alts)),
+					alTail(alts),
+					allowAdt,
+					tbl,
+					brcnt,
+					orsteps,
+					nsteps,
+				)
+			}
+		} else if alTruthy(xaeSmvPvarP(alHead(stk), allowAdt, tbl)) {
+			low := stringDowncase(alStr(alHead(stk)))
+			if alHas(seen, low) {
+				return xaeRaise(alCat("Match error: duplicate pattern variable ", alStr(alHead(stk))))
+			} else {
+				return xaeSmvDupLoop(alTail(stk), alPut(seen, low, true), alts, allowAdt, tbl, brcnt, orsteps, nsteps)
+			}
+		} else if ((!pairp(alHead(stk))) || (!symbolp(alHead(alHead(stk))))) {
+			return xaeSmvDupLoop(alTail(stk), seen, alts, allowAdt, tbl, brcnt, orsteps, nsteps)
+		} else {
+			p := alHead(stk)
+			rem := alTail(stk)
+			hn := stringDowncase(alStr(alHead(p)))
+			if (!alTruthy(xaeProperListP(alTail(p)))) {
+				return xaeRaise(func() any { if alEqual(hn, "or") { return "match: invalid or pattern" }; return "match: invalid pattern list" }())
+			} else if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+				return xaeSmvDupLoop(rem, seen, alts, allowAdt, tbl, brcnt, orsteps, nsteps)
+			} else if alEqual(hn, "or") {
+				nos := alWrap((orsteps + 1))
+				if (nos > 512) {
+					return xaeRaise("Match error: pattern or-expansion limit exceeded")
+				} else if (alTail(p) == nil) {
+					return xaeSmvDupLoop(rem, seen, alts, allowAdt, tbl, brcnt, nos, nsteps)
+				} else {
+					pr := xaeSmvDupPushOr(alTail(alTail(p)), rem, seen, alts, brcnt)
+					return xaeSmvDupLoop(
+						alCons(alHead(alTail(p)), rem),
+						seen,
+						alHead(pr),
+						allowAdt,
+						tbl,
+						alTail(pr),
+						nos,
+						nsteps,
+					)
+				}
+			} else {
+				return xaeSmvDupLoop(xaeRevOnto(alTail(p), rem), seen, alts, allowAdt, tbl, brcnt, orsteps, nsteps)
+			}
+		}
+	}
+}
+
+// Mirrors xa-mac-pat-dup-push-or: queues the other `or` alternatives with the current binder set (64-branch cap).
+func xaeSmvDupPushOr(args any, rem any, seen any, alts any, brcnt int64) any {
+	if pairp(args) {
+		nb := alWrap((brcnt + 1))
+		if (nb > 64) {
+			return xaeRaise("Match error: pattern or-expansion limit exceeded")
+		} else {
+			return xaeSmvDupPushOr(
+				alTail(args),
+				rem,
+				seen,
+				alCons(alCons(alCons(alHead(args), rem), seen), alts),
+				nb,
+			)
+		}
+	} else {
+		return alCons(alts, brcnt)
+	}
+}
+
+// Mirrors xa-mac-pat-flat-vars-loop: the set of variables a pattern binds (the first alternative of each `or`).
+func xaeSmvFlatVars(stk any, allowAdt any, tbl any, vset any) any {
+	if (stk == nil) {
+		return vset
+	} else if alTruthy(xaeSmvPvarP(alHead(stk), allowAdt, tbl)) {
+		return xaeSmvFlatVars(
+			alTail(stk),
+			allowAdt,
+			tbl,
+			alPut(vset, stringDowncase(alStr(alHead(stk))), true),
+		)
+	} else if ((!pairp(alHead(stk))) || (!symbolp(alHead(alHead(stk))))) {
+		return xaeSmvFlatVars(alTail(stk), allowAdt, tbl, vset)
+	} else {
+		p := alHead(stk)
+		hn := stringDowncase(alStr(alHead(p)))
+		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+			return xaeSmvFlatVars(alTail(stk), allowAdt, tbl, vset)
+		} else if alEqual(hn, "or") {
+			return xaeSmvFlatVars(
+				func() any { if pairp(alTail(p)) { return alCons(alHead(alTail(p)), alTail(stk)) }; return alTail(stk) }(),
+				allowAdt,
+				tbl,
+				vset,
+			)
+		} else {
+			return xaeSmvFlatVars(xaeRevOnto(alTail(p), alTail(stk)), allowAdt, tbl, vset)
+		}
+	}
+}
+
+// Mirrors xa-mac-collect-ors-loop: the alternative lists of every `or` subpattern, nested ones included.
+func xaeSmvCollectOrs(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else if ((!pairp(alHead(stk))) || (!symbolp(alHead(alHead(stk))))) {
+		return xaeSmvCollectOrs(alTail(stk), acc)
+	} else {
+		p := alHead(stk)
+		hn := stringDowncase(alStr(alHead(p)))
+		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+			return xaeSmvCollectOrs(alTail(stk), acc)
+		} else {
+			return xaeSmvCollectOrs(
+				xaeRevOnto(alTail(p), alTail(stk)),
+				func() any { if alEqual(hn, "or") { return alCons(alTail(p), acc) }; return acc }(),
+			)
+		}
+	}
+}
+
+// Mirrors xa-mac-check-or-vars-pat: every `or` subpattern is a non-empty proper list whose alternatives all bind the
+// variables of its first alternative.
+func xaeSmvCheckOrVars(pat any, allowAdt any, tbl any) any {
+	return xaeSmvCheckOrList(xaeSmvCollectOrs([]any{pat}, nil), allowAdt, tbl)
+}
+
+// Checks each collected `or` alternative list in turn (xa-mac-check-one-or).
+func xaeSmvCheckOrList(ors any, allowAdt any, tbl any) any {
+	if (ors == nil) {
+		return true
+	} else if ((alHead(ors) == nil) || (!alTruthy(xaeProperListP(alHead(ors))))) {
+		return xaeRaise("Match error: invalid or-pattern")
+	} else {
+		alts := alHead(ors)
+		ref := xaeSmvFlatVars([]any{alHead(alts)}, allowAdt, tbl, map[any]any{})
+		_ok := xaeSmvCheckOrAlts(alTail(alts), ref, allowAdt, tbl)
+		return xaeSmvCheckOrList(alTail(ors), allowAdt, tbl)
+	}
+}
+
+// Rejects an `or` alternative whose binder set differs from the first alternative's (xa-mac-check-or-alts-loop).
+func xaeSmvCheckOrAlts(alts any, ref any, allowAdt any, tbl any) any {
+	if (alts == nil) {
+		return true
+	} else if alTruthy(func() any {
+		vs := xaeSmvFlatVars([]any{alHead(alts)}, allowAdt, tbl, map[any]any{})
+		return alAnd((alLen(vs) == alLen(ref)), func() any { return xaeVarKeysInP(mapKeys(vs), ref) })
+	}()) {
+		return xaeSmvCheckOrAlts(alTail(alts), ref, allowAdt, tbl)
+	} else {
+		return xaeRaise("Match error: or-pattern alternatives must bind identical variables")
+	}
+}
+
+// Mirrors xa-mac-split-all-clauses: #(pat hasg guard body) per clause, with a bare top-level `else` read as `_`.
+func xaeSmvSplitAll(cls any, acc any) any {
+	if pairp(cls) {
+		sc := xaeSplitMatchClause(alHead(cls))
+		return xaeSmvSplitAll(
+			alTail(cls),
+			alCons([]any{xaeNormTopPat(alAt(sc, 0), nil), alAt(sc, 1), alAt(sc, 2), alAt(sc, 3)}, acc),
+		)
+	} else {
+		return reverse(acc)
+	}
+}
+
+// Mirrors xa-mac-check-clause-dups: binder uniqueness then `or` consistency for every split clause, in order.
+func xaeSmvCheckDups(scls any, allowAdt any, tbl any) any {
+	if (scls == nil) {
+		return true
+	} else {
+		pat := alAt(alHead(scls), 0)
+		_d := xaeSmvDupLoop([]any{pat}, map[any]any{}, nil, allowAdt, tbl, 1, 0, 0)
+		_o := xaeSmvCheckOrVars(pat, allowAdt, tbl)
+		return xaeSmvCheckDups(alTail(scls), allowAdt, tbl)
+	}
+}
+
+// Mirrors xa-mac-adt-detect-pat: the data record of the first variant a top-level pattern (or a top-level `or`
+// alternative) names, or nil.
+func xaeSmvDetectPat(stk any, tbl any) any {
+	if (stk == nil) {
+		return nil
+	} else if (pairp(alHead(stk)) && symbolp(alHead(alHead(stk)))) {
+		pat := alHead(stk)
+		hn := stringDowncase(alStr(alHead(pat)))
+		if alEqual(hn, "or") {
+			return xaeSmvDetectPat(
+				append(
+					func() any { if alTruthy(xaeProperListP(alTail(pat))) { return alTail(pat) }; return nil }(),
+					alTail(stk),
+				),
+				tbl,
+			)
+		} else {
+			v := xaeSmvVar(tbl, hn)
+			if (v == nil) {
+				return xaeSmvDetectPat(alTail(stk), tbl)
+			} else {
+				return alGet(tbl, alCat("d:", alAt(v, 0)))
+			}
+		}
+	} else if symbolp(alHead(stk)) {
+		sn := stringDowncase(alStr(alHead(stk)))
+		if (alEqual(sn, "_") || alEqual(sn, "else") || alEqual(sn, "t") || alEqual(sn, "nil")) {
+			return xaeSmvDetectPat(alTail(stk), tbl)
+		} else {
+			v := xaeSmvVar(tbl, sn)
+			if (v == nil) {
+				return xaeSmvDetectPat(alTail(stk), tbl)
+			} else {
+				return alGet(tbl, alCat("d:", alAt(v, 0)))
+			}
+		}
+	} else {
+		return xaeSmvDetectPat(alTail(stk), tbl)
+	}
+}
+
+// Mirrors xa-mac-adt-detect: the data record of the first clause whose top-level pattern names a variant.
+func xaeSmvDetect(cls any, tbl any) any {
+	if pairp(cls) {
+		hit := func() any { if pairp(alHead(cls)) { return xaeSmvDetectPat([]any{alHead(alHead(cls))}, tbl) }; return nil }()
+		if (hit == nil) {
+			return xaeSmvDetect(alTail(cls), tbl)
+		} else {
+			return hit
+		}
+	} else {
+		return nil
+	}
+}
+
+// Mirrors xa-mac-has-any-adt-pat: does a variant name appear at any depth of a pattern (outside quoted data)?
+func xaeSmvAnyAdtPat(stk any, tbl any) any {
+	if (stk == nil) {
+		return nil
+	} else if (pairp(alHead(stk)) && symbolp(alHead(alHead(stk)))) {
+		pat := alHead(stk)
+		hn := stringDowncase(alStr(alHead(pat)))
+		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+			return xaeSmvAnyAdtPat(alTail(stk), tbl)
+		} else if (!(xaeSmvVar(tbl, hn) == nil)) {
+			return true
+		} else {
+			return xaeSmvAnyAdtPat(
+				append(
+					func() any { if alTruthy(xaeProperListP(alTail(pat))) { return alTail(pat) }; return nil }(),
+					alTail(stk),
+				),
+				tbl,
+			)
+		}
+	} else if symbolp(alHead(stk)) {
+		sn := stringDowncase(alStr(alHead(stk)))
+		if (alEqual(sn, "_") || alEqual(sn, "else") || alEqual(sn, "t") || alEqual(sn, "nil")) {
+			return xaeSmvAnyAdtPat(alTail(stk), tbl)
+		} else if (!(xaeSmvVar(tbl, sn) == nil)) {
+			return true
+		} else {
+			return xaeSmvAnyAdtPat(alTail(stk), tbl)
+		}
+	} else {
+		return xaeSmvAnyAdtPat(alTail(stk), tbl)
+	}
+}
+
+// Mirrors xa-mac-has-any-adt-p over raw match clauses.
+func xaeSmvAnyAdt(cls any, tbl any) any {
+	if (!pairp(cls)) {
+		return nil
+	} else if (pairp(alHead(cls)) && alTruthy(xaeSmvAnyAdtPat([]any{alHead(alHead(cls))}, tbl))) {
+		return true
+	} else {
+		return xaeSmvAnyAdt(alTail(cls), tbl)
+	}
+}
+
+// Mirrors xa-mac-adt-simple-fields-p: every field pattern is a plain variable or `_` (no literal or variant).
+func xaeSmvSimpleFieldsP(pats any, tbl any) any {
+	if (!pairp(pats)) {
+		return true
+	} else if symbolp(alHead(pats)) {
+		nm := stringDowncase(alStr(alHead(pats)))
+		if (alEqual(nm, "nil") || alEqual(nm, "t") || (!(xaeSmvVar(tbl, nm) == nil))) {
+			return nil
+		} else {
+			return xaeSmvSimpleFieldsP(alTail(pats), tbl)
+		}
+	} else {
+		return nil
+	}
+}
+
+// Structural membership (`equal`) of a pattern among earlier unguarded arm patterns (xa-mac-adt-pat-in-list-p).
+func xaeSmvMemberP(p any, ps any) any {
+	if (ps == nil) {
+		return nil
+	} else if alEqual(p, alHead(ps)) {
+		return true
+	} else {
+		return xaeSmvMemberP(p, alTail(ps))
+	}
+}
+
+// Field-count check shared by ADT arm validation: raises the compiler's "expects N fields" message on a mismatch.
+func xaeSmvChkArity(hn string, v any, got int64) any {
+	if (got == alAt(v, 1)) {
+		return true
+	} else {
+		return xaeRaise(alCat("Match error: variant ", hn, " expects ", alStr(alAt(v, 1)), " fields, got ", alStr(got)))
+	}
+}
+
+// Mirrors xa-mac-adt-or-check2: validates the alternatives of a top-level ADT `or` arm (variant membership, field
+// counts, duplicates against earlier arms) and returns #(seen seenpats owild).
+func xaeSmvOrCheck(stk any, tname any, tbl any, hasg any, preseen any, seen any, seenpats any, owild any) any {
+	if (stk == nil) {
+		return []any{seen, seenpats, owild}
+	} else {
+		p := alHead(stk)
+		rem := alTail(stk)
+		if ((p == nil) || (symbolp(p) && alEqual(stringDowncase(alStr(p)), "nil"))) {
+			return xaeRaise("Match error: invalid nil pattern in data match")
+		} else if (pairp(p) && symbolp(alHead(p))) {
+			hn := stringDowncase(alStr(alHead(p)))
+			fargs := alTail(p)
+			if (!alTruthy(xaeProperListP(fargs))) {
+				return xaeRaise("Match error: invalid pattern list in data match")
+			} else if alEqual(hn, "or") {
+				if (fargs == nil) {
+					return xaeRaise("Match error: empty or-pattern in data match")
+				} else {
+					return xaeSmvOrCheck(append(fargs, rem), tname, tbl, hasg, preseen, seen, seenpats, owild)
+				}
+			} else {
+				v := xaeSmvVar(tbl, hn)
+				if (v == nil) {
+					return xaeRaise(alCat("Match error: unknown variant ", hn))
+				} else if (!(alEqual(alAt(v, 0), tname))) {
+					return xaeRaise(alCat("Match error: variant ", hn, " does not belong to data type ", tname))
+				} else if (!(alTruthy(xaeSmvChkArity(hn, v, xaeProperListLenLoop(fargs, 0))))) {
+					return nil
+				} else if alHas(preseen, hn) {
+					return xaeRaise(alCat("Match error: duplicate pattern for variant ", hn))
+				} else if ((!alTruthy(hasg)) && alTruthy(xaeSmvMemberP(p, seenpats))) {
+					return xaeRaise(alCat("Match error: duplicate pattern for variant ", hn))
+				} else {
+					return xaeSmvOrCheck(
+						rem,
+						tname,
+						tbl,
+						hasg,
+						preseen,
+						func() any { if ((!alTruthy(hasg)) && alTruthy(xaeSmvSimpleFieldsP(fargs, tbl))) { return alPut(seen, hn, true) }; return seen }(),
+						func() any { if alTruthy(hasg) { return seenpats }; return alCons(p, seenpats) }(),
+						owild,
+					)
+				}
+			}
+		} else if symbolp(p) {
+			sn := stringDowncase(alStr(p))
+			v := func() any { if alEqual(sn, "t") { return nil }; return xaeSmvVar(tbl, sn) }()
+			if alEqual(sn, "t") {
+				return xaeSmvOrCheck(rem, tname, tbl, hasg, preseen, seen, seenpats, owild)
+			} else if (v == nil) {
+				return xaeSmvOrCheck(rem, tname, tbl, hasg, preseen, seen, seenpats, true)
+			} else if (!(alEqual(alAt(v, 0), tname))) {
+				return xaeRaise(alCat("Match error: variant ", sn, " does not belong to data type ", tname))
+			} else if (!(alAt(v, 1) == 0)) {
+				return xaeRaise(alCat("Match error: variant ", sn, " expects ", alStr(alAt(v, 1)), " fields, got 0"))
+			} else if alHas(preseen, sn) {
+				return xaeRaise(alCat("Match error: duplicate pattern for variant ", sn))
+			} else if ((!alTruthy(hasg)) && alTruthy(xaeSmvMemberP(p, seenpats))) {
+				return xaeRaise(alCat("Match error: duplicate pattern for variant ", sn))
+			} else {
+				return xaeSmvOrCheck(
+					rem,
+					tname,
+					tbl,
+					hasg,
+					preseen,
+					func() any { if alTruthy(hasg) { return seen }; return alPut(seen, sn, true) }(),
+					func() any { if alTruthy(hasg) { return seenpats }; return alCons(p, seenpats) }(),
+					owild,
+				)
+			}
+		} else {
+			return xaeRaise("Match error: invalid pattern in data match")
+		}
+	}
+}
+
+// Mirrors xa-mac-adt-validate-scls over clauses whose top-level `t`/`else` read as `_`: rejects `nil` patterns,
+// unknown or foreign variants, wrong field counts, duplicate variant arms and arms after an unguarded wildcard, and
+// returns #(seen haswild) for the exhaustiveness check.
+func xaeSmvAdtValidate(scls any, tname any, tbl any, seen any, seenpats any, haswild any) any {
+	if (scls == nil) {
+		return []any{seen, haswild}
+	} else if alTruthy(haswild) {
+		return xaeRaise("Match error: unreachable arm after wildcard")
+	} else {
+		sc := alHead(scls)
+		pat := alAt(sc, 0)
+		hasg := alAt(sc, 1)
+		if ((pat == nil) || (symbolp(pat) && alEqual(stringDowncase(alStr(pat)), "nil"))) {
+			return xaeRaise("Match error: invalid nil pattern in data match")
+		} else if (pairp(pat) && symbolp(alHead(pat))) {
+			hn := stringDowncase(alStr(alHead(pat)))
+			fargs := alTail(pat)
+			if (!alTruthy(xaeProperListP(fargs))) {
+				return xaeRaise("Match error: invalid pattern list in data match")
+			} else if alEqual(hn, "or") {
+				if (fargs == nil) {
+					return xaeRaise("Match error: empty or-pattern in data match")
+				} else {
+					ores := xaeSmvOrCheck(fargs, tname, tbl, hasg, seen, seen, seenpats, nil)
+					return xaeSmvAdtValidate(
+						alTail(scls),
+						tname,
+						tbl,
+						alAt(ores, 0),
+						alAt(ores, 1),
+						func() any { if ((!alTruthy(hasg)) && alTruthy(alAt(ores, 2))) { return true }; return haswild }(),
+					)
+				}
+			} else {
+				v := xaeSmvVar(tbl, hn)
+				if (v == nil) {
+					return xaeRaise(alCat("Match error: unknown variant ", hn))
+				} else if (!(alEqual(alAt(v, 0), tname))) {
+					return xaeRaise(alCat("Match error: variant ", hn, " does not belong to data type ", tname))
+				} else if (!(alTruthy(xaeSmvChkArity(hn, v, xaeProperListLenLoop(fargs, 0))))) {
+					return nil
+				} else if alHas(seen, hn) {
+					return xaeRaise(alCat("Match error: duplicate pattern for variant ", hn))
+				} else if ((!alTruthy(hasg)) && alTruthy(xaeSmvMemberP(pat, seenpats))) {
+					return xaeRaise(alCat("Match error: duplicate pattern for variant ", hn))
+				} else {
+					return xaeSmvAdtValidate(
+						alTail(scls),
+						tname,
+						tbl,
+						func() any { if ((!alTruthy(hasg)) && alTruthy(xaeSmvSimpleFieldsP(fargs, tbl))) { return alPut(seen, hn, true) }; return seen }(),
+						func() any { if alTruthy(hasg) { return seenpats }; return alCons(pat, seenpats) }(),
+						haswild,
+					)
+				}
+			}
+		} else if symbolp(pat) {
+			sn := stringDowncase(alStr(pat))
+			wild := (alEqual(sn, "_") || alEqual(sn, "else") || alEqual(sn, "t"))
+			v := func() any { if alTruthy(wild) { return nil }; return xaeSmvVar(tbl, sn) }()
+			if (v == nil) {
+				return xaeSmvAdtValidate(
+					alTail(scls),
+					tname,
+					tbl,
+					seen,
+					seenpats,
+					func() any { if alTruthy(hasg) { return haswild }; return true }(),
+				)
+			} else if (!(alEqual(alAt(v, 0), tname))) {
+				return xaeRaise(alCat("Match error: variant ", sn, " does not belong to data type ", tname))
+			} else if (!(alAt(v, 1) == 0)) {
+				return xaeRaise(alCat("Match error: variant ", sn, " expects ", alStr(alAt(v, 1)), " fields, got 0"))
+			} else if alHas(seen, sn) {
+				return xaeRaise(alCat("Match error: duplicate pattern for variant ", sn))
+			} else if ((!alTruthy(hasg)) && alTruthy(xaeSmvMemberP(pat, seenpats))) {
+				return xaeRaise(alCat("Match error: duplicate pattern for variant ", sn))
+			} else {
+				return xaeSmvAdtValidate(
+					alTail(scls),
+					tname,
+					tbl,
+					func() any { if alTruthy(hasg) { return seen }; return alPut(seen, sn, true) }(),
+					func() any { if alTruthy(hasg) { return seenpats }; return alCons(pat, seenpats) }(),
+					haswild,
+				)
+			}
+		} else {
+			return xaeRaise("Match error: invalid pattern in data match")
+		}
+	}
+}
+
+// Mirrors xa-mac-adt-collect-sub-or for one variant: the field-pattern lists of the matching `or` alternatives.
+func xaeSmvSubOr(alts any, vn string, acc any) any {
+	if pairp(alts) {
+		p := alHead(alts)
+		if (pairp(p) && symbolp(alHead(p)) && alEqual(stringDowncase(alStr(alHead(p))), "or")) {
+			return xaeSmvSubOr(append(alTail(p), alTail(alts)), vn, acc)
+		} else if (pairp(p) && symbolp(alHead(p)) && alEqual(stringDowncase(alStr(alHead(p))), vn)) {
+			return xaeSmvSubOr(alTail(alts), vn, alCons(alTail(p), acc))
+		} else if (symbolp(p) && alEqual(stringDowncase(alStr(p)), vn)) {
+			return xaeSmvSubOr(alTail(alts), vn, alCons(nil, acc))
+		} else {
+			return xaeSmvSubOr(alTail(alts), vn, acc)
+		}
+	} else {
+		return acc
+	}
+}
+
+// Mirrors xa-mac-adt-ung-vrows: the field-pattern rows of the unguarded arms naming variant `vn` (in any order).
+func xaeSmvUngRows(scls any, vn string, acc any) any {
+	if (scls == nil) {
+		return acc
+	} else {
+		pat := alAt(alHead(scls), 0)
+		return xaeSmvUngRows(
+			alTail(scls),
+			vn,
+			func() any {
+				if alTruthy(alAt(alHead(scls), 1)) {
+					return acc
+				} else if (pairp(pat) && symbolp(alHead(pat))) {
+					hn := stringDowncase(alStr(alHead(pat)))
+					if alEqual(hn, "or") {
+						return xaeSmvSubOr(alTail(pat), vn, acc)
+					} else if alEqual(hn, vn) {
+						return alCons(alTail(pat), acc)
+					} else {
+						return acc
+					}
+				} else if (symbolp(pat) && alEqual(stringDowncase(alStr(pat)), vn)) {
+					return alCons(nil, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Mirrors xa-mac-mat-targ-for: the type argument bound to ADT type parameter `s` (0 when unknown), else `rt`.
+func xaeSmvTargFor(s string, rt any, tps any, targs any) any {
+	if (!pairp(tps)) {
+		return rt
+	} else if alEqual(s, alHead(tps)) {
+		if pairp(targs) {
+			return alHead(targs)
+		} else {
+			return 0
+		}
+	} else {
+		return xaeSmvTargFor(
+			s,
+			rt,
+			alTail(tps),
+			func() any { if pairp(targs) { return alTail(targs) }; return nil }(),
+		)
+	}
+}
+
+// Mirrors xa-mac-mat-subst-eval: substitutes an ADT's type parameters in a raw field type (heads are kept).
+func xaeSmvSubst(rt any, tps any, targs any) any {
+	if (symbolp(rt) && (!(rt == nil))) {
+		return xaeSmvTargFor(stringDowncase(alStr(rt)), rt, tps, targs)
+	} else if (pairp(rt) && pairp(alTail(rt)) && alTruthy(xaeProperListP(rt))) {
+		return alCons(alHead(rt), xaeSmvDomains(alTail(rt), tps, targs))
+	} else {
+		return rt
+	}
+}
+
+// Mirrors xa-mac-mat-field-domains for source declarations: raw field types instantiated with type arguments.
+func xaeSmvDomains(raws any, tps any, targs any) any {
+	if pairp(raws) {
+		return alCons(xaeSmvSubst(alHead(raws), tps, targs), xaeSmvDomains(alTail(raws), tps, targs))
+	} else {
+		return nil
+	}
+}
+
+// Mirrors xa-mac-mat-resolve: (data-record . type-args) for a column type naming a declared ADT; a type parameter
+// (any generic struct/data tparam or the definition's own), a builtin, a struct, an alias-wrapped `(struct Name)` or an
+// unknown (0) type is an open domain (nil).
+func xaeSmvResolve(rt any, tbl any, fntps any) any {
+	if (rt == nil) {
+		return nil
+	} else if symbolp(rt) {
+		s := stringDowncase(alStr(rt))
+		if (alHas(alGet(tbl, " tp"), s) || alHas(fntps, s)) {
+			return nil
+		} else {
+			d := alGet(tbl, alCat("d:", s))
+			if (d == nil) {
+				return nil
+			} else {
+				return alCons(d, nil)
+			}
+		}
+	} else if (pairp(rt) && symbolp(alHead(rt)) && (!(alHead(rt) == nil)) && alTruthy(xaeProperListP(rt))) {
+		d := alGet(tbl, alCat("d:", stringDowncase(alStr(alHead(rt)))))
+		if (d == nil) {
+			return nil
+		} else {
+			return alCons(d, alTail(rt))
+		}
+	} else {
+		return nil
+	}
+}
+
+// Mirrors xa-mac-mat-is-wild-p: `_` and binder symbols are wildcards; `nil`, `t`, literals and variants are not.
+func xaeSmvWildP(p any, tbl any) bool {
+	if symbolp(p) {
+		sn := stringDowncase(alStr(p))
+		if alEqual(sn, "_") {
+			return true
+		} else if (alEqual(sn, "nil") || alEqual(sn, "t")) {
+			return nil
+		} else {
+			return (xaeSmvVar(tbl, sn) == nil)
+		}
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Tests whether some matrix row holds only wildcards (xa-mac-mat-any-wild-row-p).
+func xaeSmvWildRowP(rows any, tbl any) any {
+	if (rows == nil) {
+		return nil
+	} else if alTruthy(xaeSmvAllWildP(alHead(rows), tbl)) {
+		return true
+	} else {
+		return xaeSmvWildRowP(alTail(rows), tbl)
+	}
+}
+
+// Tests whether every cell of a matrix row is a wildcard (xa-mac-mat-row-wild-p).
+func xaeSmvAllWildP(row any, tbl any) any {
+	if (!pairp(row)) {
+		return true
+	} else if alTruthy(xaeSmvWildP(alHead(row), tbl)) {
+		return xaeSmvAllWildP(alTail(row), tbl)
+	} else {
+		return nil
+	}
+}
+
+// Builds `n` wildcard cells (xa-mac-mat-mk-wilds).
+func xaeSmvWilds(n int64, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaeSmvWilds(alWrap((n - 1)), alCons(alSym("_"), acc))
+	}
+}
+
+// Mirrors xa-mac-mat-replace-col: replaces column `c` of a row with the spliced list `sub`.
+func xaeSmvReplaceCol(row any, c int64, sub any, acc any) any {
+	if (!pairp(row)) {
+		return reverse(acc)
+	} else if (c == 0) {
+		return xaeSmvReplaceCol(alTail(row), alWrap((c - 1)), sub, xaeRevOnto(sub, acc))
+	} else {
+		return xaeSmvReplaceCol(alTail(row), alWrap((c - 1)), sub, alCons(alHead(row), acc))
+	}
+}
+
+// Mirrors xa-mac-mat-flat-ors: nested `or` cells flattened into one alternative list.
+func xaeSmvFlatOrs(stk any, acc any) any {
+	if (stk == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(stk)) &&
+		symbolp(alHead(alHead(stk))) &&
+		alEqual(stringDowncase(alStr(alHead(alHead(stk)))), "or")) {
+		return xaeSmvFlatOrs(append(alTail(alHead(stk)), alTail(stk)), acc)
+	} else {
+		return xaeSmvFlatOrs(alTail(stk), alCons(alHead(stk), acc))
+	}
+}
+
+// Mirrors xa-mac-mat-expand-col-rows: one row per `or` alternative in column `c`.
+func xaeSmvExpandRows(rows any, c int64, acc any) any {
+	if (rows == nil) {
+		return reverse(acc)
+	} else {
+		pc := nth(c, alHead(rows))
+		if (pairp(pc) && symbolp(alHead(pc)) && alEqual(stringDowncase(alStr(alHead(pc))), "or")) {
+			return xaeSmvExpandRows(
+				alTail(rows),
+				c,
+				xaeSmvExpandAlts(alHead(rows), c, xaeSmvFlatOrs(alTail(pc), nil), acc),
+			)
+		} else {
+			return xaeSmvExpandRows(alTail(rows), c, alCons(alHead(rows), acc))
+		}
+	}
+}
+
+// Pushes one copy of `row` per alternative placed in column `c` (xa-mac-mat-expand-col-alts).
+func xaeSmvExpandAlts(row any, c int64, alts any, acc any) any {
+	if (alts == nil) {
+		return acc
+	} else {
+		return xaeSmvExpandAlts(
+			row,
+			c,
+			alTail(alts),
+			alCons(xaeSmvReplaceCol(row, c, []any{alHead(alts)}, nil), acc),
+		)
+	}
+}
+
+// Mirrors xa-mac-mat-find-col: the leftmost column holding a non-wildcard cell, or -1.
+func xaeSmvFindCol(rows any, c int64, ncols int64, tbl any) any {
+	if (c >= ncols) {
+		return -1
+	} else if alTruthy(xaeSmvColNonwildP(rows, c, tbl)) {
+		return c
+	} else {
+		return xaeSmvFindCol(rows, alWrap((c + 1)), ncols, tbl)
+	}
+}
+
+// Tests whether column `c` holds a non-wildcard cell in some row (xa-mac-mat-col-has-nonwild-p).
+func xaeSmvColNonwildP(rows any, c int64, tbl any) any {
+	if (rows == nil) {
+		return nil
+	} else if alTruthy(xaeSmvWildP(nth(c, alHead(rows)), tbl)) {
+		return xaeSmvColNonwildP(alTail(rows), c, tbl)
+	} else {
+		return true
+	}
+}
+
+// Mirrors xa-mac-mat-spec-rows: specializes column `c` on variant `vname` of arity `varity`; a nil `vname` keeps
+// only the wildcard rows (the default matrix of an open domain).
+func xaeSmvSpecRows(rows any, c int64, vname any, varity int64, tbl any, acc any) any {
+	if (rows == nil) {
+		return reverse(acc)
+	} else {
+		row := alHead(rows)
+		pc := nth(c, row)
+		if alTruthy(xaeSmvWildP(pc, tbl)) {
+			return xaeSmvSpecRows(
+				alTail(rows),
+				c,
+				vname,
+				varity,
+				tbl,
+				alCons(xaeSmvReplaceCol(row, c, xaeSmvWilds(varity, nil), nil), acc),
+			)
+		} else if (alTruthy(vname) &&
+			pairp(pc) &&
+			symbolp(alHead(pc)) &&
+			alEqual(stringDowncase(alStr(alHead(pc))), vname) &&
+			(xaeProperListLenLoop(alTail(pc), 0) == varity)) {
+			return xaeSmvSpecRows(
+				alTail(rows),
+				c,
+				vname,
+				varity,
+				tbl,
+				alCons(xaeSmvReplaceCol(row, c, alTail(pc), nil), acc),
+			)
+		} else if (alTruthy(vname) && symbolp(pc) && alEqual(stringDowncase(alStr(pc)), vname) && (varity == 0)) {
+			return xaeSmvSpecRows(
+				alTail(rows),
+				c,
+				vname,
+				varity,
+				tbl,
+				alCons(xaeSmvReplaceCol(row, c, nil, nil), acc),
+			)
+		} else {
+			return xaeSmvSpecRows(alTail(rows), c, vname, varity, tbl, acc)
+		}
+	}
+}
+
+// Mirrors xa-mac-mat-push-vmeta: one specialized sub-problem per constructor of the resolved column ADT.
+func xaeSmvPushVars(vs any, drec any, targs any, rows any, types any, c int64, tbl any, work any) any {
+	if pairp(vs) {
+		fields := xaeSmvDomains(alAt(alHead(vs), 2), alAt(drec, 2), targs)
+		srows := xaeSmvSpecRows(rows, c, alAt(alHead(vs), 0), xaeProperListLenLoop(fields, 0), tbl, nil)
+		return xaeSmvPushVars(
+			alTail(vs),
+			drec,
+			targs,
+			rows,
+			types,
+			c,
+			tbl,
+			alCons(alCons(srows, xaeSmvReplaceCol(types, c, fields, nil)), work),
+		)
+	} else {
+		return work
+	}
+}
+
+// Mirrors xa-mac-mat-exhaust-loop: proves coverage of declared field domains over a pattern-matrix worklist.
+func xaeSmvExhaust(work any, tbl any, fntps any) any {
+	if (work == nil) {
+		return true
+	} else {
+		rows := alHead(alHead(work))
+		types := alTail(alHead(work))
+		rem := alTail(work)
+		if (rows == nil) {
+			return nil
+		} else if alTruthy(xaeSmvWildRowP(rows, tbl)) {
+			return xaeSmvExhaust(rem, tbl, fntps)
+		} else {
+			c := xaeSmvFindCol(rows, 0, xaeProperListLenLoop(types, 0), tbl)
+			erows := xaeSmvExpandRows(rows, c, nil)
+			dr := xaeSmvResolve(nth(c, types), tbl, fntps)
+			if alTruthy(dr) {
+				return xaeSmvExhaust(
+					xaeSmvPushVars(alAt(alHead(dr), 1), alHead(dr), alTail(dr), erows, types, c, tbl, rem),
+					tbl,
+					fntps,
+				)
+			} else {
+				return xaeSmvExhaust(
+					alCons(alCons(xaeSmvSpecRows(erows, c, nil, 0, tbl, nil), xaeSmvReplaceCol(types, c, nil, nil)), rem),
+					tbl,
+					fntps,
+				)
+			}
+		}
+	}
+}
+
+// Mirrors xa-mac-adt-check-exhaust: every variant of the matched ADT is covered by a simple unguarded arm or by a
+// matrix proof over its field domains instantiated with the scrutinee's type arguments.
+func xaeSmvCheckExhaust(vs any, seen any, tname string, scls any, targs any, drec any, tbl any, fntps any) any {
+	if (!pairp(vs)) {
+		return true
+	} else if alHas(seen, alAt(alHead(vs), 0)) {
+		return xaeSmvCheckExhaust(alTail(vs), seen, tname, scls, targs, drec, tbl, fntps)
+	} else {
+		vn := alAt(alHead(vs), 0)
+		rows := xaeSmvUngRows(scls, vn, nil)
+		if ((!(rows == nil)) &&
+			alTruthy(xaeSmvExhaust(
+				[]any{alCons(rows, xaeSmvDomains(alAt(alHead(vs), 2), alAt(drec, 2), targs))},
+				tbl,
+				fntps,
+			))) {
+			return xaeSmvCheckExhaust(alTail(vs), seen, tname, scls, targs, drec, tbl, fntps)
+		} else {
+			return xaeRaise(alCat("Non-exhaustive match on ", tname, ": missing variant ", vn))
+		}
+	}
+}
+
+// Mirrors the error behavior of xa-mac-pt-eval: walks a pattern as the compiler lowers it, rejecting a non-symbol
+// head, a `cons` without exactly 2 parts, an unknown head and wrong struct or variant field counts.
+func xaeSmvPtChk(pat any, allowAdt any, tbl any) any {
+	if ((pat == nil) || alEq(pat, true) || numberp(pat) || stringp(pat)) {
+		return true
+	} else if symbolp(pat) {
+		nm := stringDowncase(alStr(pat))
+		v := func() any { if ((!alTruthy(allowAdt)) || alEqual(nm, "nil") || alEqual(nm, "t")) { return nil }; return xaeSmvVar(tbl, nm) }()
+		if ((v == nil) || (alAt(v, 1) == 0)) {
+			return true
+		} else {
+			return xaeRaise(alCat("Match error: variant ", nm, " expects ", alStr(alAt(v, 1)), " fields, got 0"))
+		}
+	} else if (!pairp(pat)) {
+		return true
+	} else if (!symbolp(alHead(pat))) {
+		return xaeRaise("match: invalid pattern")
+	} else {
+		hn := stringDowncase(alStr(alHead(pat)))
+		args := alTail(pat)
+		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+			return true
+		} else if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "or")) {
+			return xaeSmvPtChkList(args, allowAdt, tbl)
+		} else if alEqual(hn, "cons") {
+			if (xaeProperListLenLoop(args, 0) == 2) {
+				return xaeSmvPtChkList(args, allowAdt, tbl)
+			} else {
+				return xaeRaise("match: cons pattern expects 2 args")
+			}
+		} else if (!(alGet(tbl, alCat("s:", hn)) == nil)) {
+			if (xaeProperListLenLoop(args, 0) == alGet(tbl, alCat("s:", hn))) {
+				return xaeSmvPtChkList(args, allowAdt, tbl)
+			} else {
+				return xaeRaise(alCat("match: wrong arity for struct ", hn))
+			}
+		} else {
+			v := xaeSmvVar(tbl, hn)
+			if (v == nil) {
+				return xaeRaise(alCat("match: unknown pattern head: ", hn))
+			} else {
+				xaeSmvChkArity(hn, v, xaeProperListLenLoop(args, 0))
+				return xaeSmvPtChkList(args, allowAdt, tbl)
+			}
+		}
+	}
+}
+
+// Applies xae-smv-pt-chk to each subpattern in order.
+func xaeSmvPtChkList(xs any, allowAdt any, tbl any) any {
+	if pairp(xs) {
+		xaeSmvPtChk(alHead(xs), allowAdt, tbl)
+		return xaeSmvPtChkList(alTail(xs), allowAdt, tbl)
+	} else {
+		return true
+	}
+}
+
+// Mirrors xa-mac-pat-has-or-vars-p: does some `or` subpattern bind variables (its arm then lowers per disjunct)?
+func xaeSmvHasOrVars(stk any, allowAdt any, tbl any) any {
+	if (stk == nil) {
+		return nil
+	} else if ((!pairp(alHead(stk))) || (!symbolp(alHead(alHead(stk))))) {
+		return xaeSmvHasOrVars(alTail(stk), allowAdt, tbl)
+	} else {
+		p := alHead(stk)
+		hn := stringDowncase(alStr(alHead(p)))
+		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+			return xaeSmvHasOrVars(alTail(stk), allowAdt, tbl)
+		} else if alEqual(hn, "or") {
+			if (alLen(xaeSmvFlatVars([]any{p}, allowAdt, tbl, map[any]any{})) > 0) {
+				return true
+			} else {
+				return xaeSmvHasOrVars(alTail(stk), allowAdt, tbl)
+			}
+		} else {
+			return xaeSmvHasOrVars(xaeRevOnto(alTail(p), alTail(stk)), allowAdt, tbl)
+		}
+	}
+}
+
+// Mirrors xa-mac-pat-find-or: the one-step expansion of the leftmost `or` subpattern (nil when there is none).
+func xaeSmvFindOr(cur any, ctx any) any {
+	if pairp(cur) {
+		hd := alHead(cur)
+		if (symbolp(hd) &&
+			(alEqual(stringDowncase(alStr(hd)), "quote") || alEqual(alStr(hd), "__xa_vec_lit"))) {
+			return xaeSmvFindOrCont(cur, ctx)
+		} else if (symbolp(hd) && alEqual(stringDowncase(alStr(hd)), "or")) {
+			return xaeSmvPlugAlts(alTail(cur), ctx, nil)
+		} else {
+			return xaeSmvFindOr(alHead(cur), alCons(alCons(nil, alTail(cur)), ctx))
+		}
+	} else {
+		return xaeSmvFindOrCont(cur, ctx)
+	}
+}
+
+// Continuation of xae-smv-find-or across sibling elements and enclosing zipper frames (xa-mac-pat-find-or-cont).
+func xaeSmvFindOrCont(val any, ctx any) any {
+	if (ctx == nil) {
+		return nil
+	} else {
+		ndone := alCons(val, alHead(alHead(ctx)))
+		todo := alTail(alHead(ctx))
+		if pairp(todo) {
+			return xaeSmvFindOr(alHead(todo), alCons(alCons(ndone, alTail(todo)), alTail(ctx)))
+		} else {
+			return xaeSmvFindOrCont(reverse(ndone), alTail(ctx))
+		}
+	}
+}
+
+// Plugs each `or` alternative back into its zipper context (xa-mac-pat-plug-or-alts).
+func xaeSmvPlugAlts(alts any, ctx any, acc any) any {
+	if pairp(alts) {
+		return xaeSmvPlugAlts(alTail(alts), ctx, alCons(xaeSmvPlug(alHead(alts), ctx), acc))
+	} else {
+		return reverse(acc)
+	}
+}
+
+// Rebuilds a pattern around a replacement subpattern through its zipper frames (xa-mac-pat-plug-ctx).
+func xaeSmvPlug(val any, ctx any) any {
+	if (ctx == nil) {
+		return val
+	} else {
+		return xaeSmvPlug(xaeRevOnto(alHead(alHead(ctx)), alCons(val, alTail(alHead(ctx)))), alTail(ctx))
+	}
+}
+
+// Mirrors xa-mac-pat-dist-ors: distributes nested `or` patterns into disjuncts, rejecting more than 128 branches.
+func xaeSmvDistOrs(todo any, done any, cnt int64) any {
+	if (todo == nil) {
+		return reverse(done)
+	} else {
+		ex := xaeSmvFindOr(alHead(todo), nil)
+		if (ex == nil) {
+			return xaeSmvDistOrs(alTail(todo), alCons(alHead(todo), done), cnt)
+		} else {
+			nc := alWrap((cnt + xaeProperListLenLoop(ex, 0)))
+			if (nc > 128) {
+				return xaeRaise("Match error: or-pattern expansion exceeds 128 branches")
+			} else {
+				return xaeSmvDistOrs(append(ex, alTail(todo)), done, nc)
+			}
+		}
+	}
+}
+
+// Mirrors one arm's lowering (xa-mac-match-clause-one): an arm whose `or` subpatterns bind variables is distributed
+// into disjuncts lowered last-first, any other pattern is lowered as is.
+func xaeSmvArmChk(pat any, allowAdt any, tbl any) any {
+	if alTruthy(xaeSmvHasOrVars([]any{pat}, allowAdt, tbl)) {
+		return xaeSmvPtChkList(reverse(xaeSmvDistOrs([]any{pat}, nil, 0)), allowAdt, tbl)
+	} else {
+		return xaeSmvPtChk(pat, allowAdt, tbl)
+	}
+}
+
+// Lowers the split arms in the compiler's order (xa-mac-match-scls-loop folds them from the last one).
+func xaeSmvArmsChk(rscls any, allowAdt any, tbl any) any {
+	if (rscls == nil) {
+		return true
+	} else {
+		xaeSmvArmChk(alAt(alHead(rscls), 0), allowAdt, tbl)
+		return xaeSmvArmsChk(alTail(rscls), allowAdt, tbl)
+	}
+}
+
+// Rewrites top-level `t`/`else` arm patterns of an ADT match to `_` (xa-mac-adt-norm-scls).
+func xaeSmvNormAdt(scls any, acc any) any {
+	if (scls == nil) {
+		return reverse(acc)
+	} else {
+		sc := alHead(scls)
+		pat := alAt(sc, 0)
+		low := func() any { if symbolp(pat) { return stringDowncase(alStr(pat)) }; return "" }()
+		return xaeSmvNormAdt(
+			alTail(scls),
+			alCons([]any{
+				func() any { if (alEqual(low, "t") || alEqual(low, "else")) { return alSym("_") }; return pat }(),
+				alAt(sc, 1),
+				alAt(sc, 2),
+				alAt(sc, 3),
+			}, acc),
+		)
+	}
+}
+
+// Mirrors xa-mac-scrut-targs: the declared type arguments of a scrutinee naming a typed, never-rebound parameter
+// whose (alias-pass) type is the matched ADT, else nil (type-parameter fields then stay open domains).
+func xaeSmvScrutTargs(scrut any, tname string, mtp any) any {
+	if (symbolp(scrut) && (!(scrut == nil)) && (!(mtp == nil))) {
+		rt := alGet(mtp, stringDowncase(alStr(scrut)))
+		if (pairp(rt) &&
+			symbolp(alHead(rt)) &&
+			(!(alHead(rt) == nil)) &&
+			alEqual(stringDowncase(alStr(alHead(rt))), tname)) {
+			return alTail(rt)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Mirrors the checks of xa-mac-expand-match for one `match` (ctx #(table fn-tparams scoped-typed-params)): clause
+// shapes, binder rules, ADT arm validation and exhaustiveness (when no unguarded wildcard arm), then pattern lowering.
+func xaeSmvMatch(scrut any, cls any, ctx any) any {
+	tbl := alAt(ctx, 0)
+	scls0 := xaeSmvSplitAll(cls, nil)
+	drec := xaeSmvDetect(cls, tbl)
+	allowAdt := alOr((!(drec == nil)), func() any { return xaeSmvAnyAdt(cls, tbl) })
+	_d := xaeSmvCheckDups(scls0, allowAdt, tbl)
+	if (drec == nil) {
+		return xaeSmvArmsChk(reverse(scls0), allowAdt, tbl)
+	} else {
+		tname := alAt(drec, 0)
+		scls := xaeSmvNormAdt(scls0, nil)
+		vr := xaeSmvAdtValidate(scls, tname, tbl, map[any]any{}, nil, nil)
+		_e := func() any {
+			if alTruthy(alAt(vr, 1)) {
+				return true
+			} else {
+				return xaeSmvCheckExhaust(
+					alAt(drec, 1),
+					alAt(vr, 0),
+					tname,
+					scls,
+					xaeSmvScrutTargs(scrut, tname, alAt(ctx, 2)),
+					drec,
+					tbl,
+					alAt(ctx, 1),
+				)
+			}
+		}()
+		return xaeSmvArmsChk(reverse(scls), true, tbl)
+	}
+}
+
+// Mirrors xa-mac-parse-recv-raw: #(clauses has-after after-spec) of a recv-match (clauses #(pat hasg guard body),
+// after-spec (timeout-expr . body)), raising its syntax errors.
+func xaeSmvParseRecv(cls any, seenAfter any, pcls any, after any) any {
+	if (cls == nil) {
+		if ((pcls == nil) && (!alTruthy(seenAfter))) {
+			return xaeRaise("recv-match: expected at least one clause")
+		} else {
+			return []any{reverse(pcls), seenAfter, after}
+		}
+	} else if (!pairp(cls)) {
+		return xaeRaise("Malformed recv-match: improper argument list")
+	} else if ((!pairp(alHead(cls))) || (!alTruthy(xaeProperListP(alHead(cls))))) {
+		return xaeRaise("recv-match: invalid clause")
+	} else if alTruthy(seenAfter) {
+		return xaeRaise("recv-match: :after clause must be last")
+	} else {
+		cl := alHead(cls)
+		c0 := alHead(cl)
+		crest := alTail(cl)
+		if (symbolp(c0) && alEqual(stringDowncase(alStr(c0)), ":after")) {
+			return xaeRaise("recv-match: :after clause must be ((:after timeout-ms) body...)")
+		} else if (pairp(c0) && symbolp(alHead(c0)) && alEqual(stringDowncase(alStr(alHead(c0))), ":after")) {
+			if ((!pairp(alTail(c0))) || (!(alTail(alTail(c0)) == nil))) {
+				return xaeRaise("recv-match: :after expects 1 timeout expression")
+			} else {
+				return xaeSmvParseRecv(alTail(cls), true, pcls, alCons(alHead(alTail(c0)), crest))
+			}
+		} else if (pairp(crest) &&
+			symbolp(alHead(crest)) &&
+			alEqual(stringDowncase(alStr(alHead(crest))), ":when")) {
+			if pairp(alTail(crest)) {
+				return xaeSmvParseRecv(
+					alTail(cls),
+					nil,
+					alCons([]any{xaeNormTopPat(c0, nil), true, alHead(alTail(crest)), alTail(alTail(crest))}, pcls),
+					after,
+				)
+			} else {
+				return xaeRaise("recv-match: :when expects guard expression")
+			}
+		} else {
+			return xaeSmvParseRecv(
+				alTail(cls),
+				nil,
+				alCons([]any{xaeNormTopPat(c0, nil), nil, true, crest}, pcls),
+				after,
+			)
+		}
+	}
+}
+
+// Mirrors xa-mac-adt-detect-recv: the ADT named by the first recv-match clause whose top-level pattern is a variant.
+func xaeSmvDetectRecv(pcls any, tbl any) any {
+	if (pcls == nil) {
+		return nil
+	} else {
+		hit := xaeSmvDetectPat([]any{alAt(alHead(pcls), 0)}, tbl)
+		if (hit == nil) {
+			return xaeSmvDetectRecv(alTail(pcls), tbl)
+		} else {
+			return hit
+		}
+	}
+}
+
+// Mirrors xa-mac-has-any-adt-p as the compiler applies it to recv-match's encoded clauses, whose head is the list
+// (pattern has-guard): only a top-level variant symbol is found there.
+func xaeSmvAnyAdtRecv(pcls any, tbl any) any {
+	if (pcls == nil) {
+		return nil
+	} else if alTruthy(xaeSmvAnyAdtPat([]any{[]any{alAt(alHead(pcls), 0), alAt(alHead(pcls), 1)}}, tbl)) {
+		return true
+	} else {
+		return xaeSmvAnyAdtRecv(alTail(pcls), tbl)
+	}
+}
+
+// Mirrors the per-clause checks of xa-mac-expand-recv-match from the last clause: binder rules, then pattern lowering
+// (unmatched messages stay queued, so there is no exhaustiveness check).
+func xaeSmvRecvLoop(rcls any, allowAdt any, tbl any) any {
+	if (rcls == nil) {
+		return true
+	} else {
+		pat := alAt(alHead(rcls), 0)
+		_d := xaeSmvDupLoop([]any{pat}, map[any]any{}, nil, allowAdt, tbl, 1, 0, 0)
+		_o := xaeSmvCheckOrVars(pat, allowAdt, tbl)
+		_p := xaeSmvArmChk(pat, allowAdt, tbl)
+		return xaeSmvRecvLoop(alTail(rcls), allowAdt, tbl)
+	}
+}
+
+// Mirrors the shape check of xa-mac-rw-bnd-type-in: a typed let binder `(name T)` needs a symbol name and one type.
+func xaeSmvChkBnd(b any) any {
+	if (pairp(b) && pairp(alHead(b))) {
+		lhs := alHead(b)
+		if ((!symbolp(alHead(lhs))) || (!pairp(alTail(lhs))) || (!(alTail(alTail(lhs)) == nil))) {
+			return xaeRaise("Invalid typed binding in let/let*")
+		} else {
+			return true
+		}
+	} else {
+		return true
+	}
+}
+
+// Walks one expression in the compiler macro pass's order: every match/recv-match is validated after its scrutinee,
+// guards and bodies, typed let binders before their initializers; quoted data and quasiquote templates are skipped.
+func xaeSmvWalk(e any, ctx any) any {
+	if (!pairp(e)) {
+		return true
+	} else {
+		args := alTail(e)
+		if (!symbolp(alHead(e))) {
+			return xaeSmvWalkList(e, ctx)
+		} else {
+			hn := stringDowncase(alStr(alHead(e)))
+			if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+				return true
+			} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
+				if pairp(args) {
+					xaeSmvWalkBnds(alHead(args), ctx)
+					return xaeSmvWalkList(alTail(args), ctx)
+				} else {
+					return true
+				}
+			} else if alEqual(hn, "par-let") {
+				if pairp(args) {
+					xaeSmvChkBnds(alHead(args))
+					xaeSmvWalkBndInits(alHead(args), ctx)
+					return xaeSmvWalkList(alTail(args), ctx)
+				} else {
+					return true
+				}
+			} else if alEqual(hn, "quasiquote") {
+				if pairp(args) {
+					return xaeSmvWalkQq(alHead(args), 0, ctx)
+				} else {
+					return true
+				}
+			} else if alEqual(hn, "cond") {
+				return xaeSmvWalkCond(args, ctx)
+			} else if alEqual(hn, "lambda") {
+				return xaeSmvWalkList(xaeSmvLambdaBody(args), ctx)
+			} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind") || alEqual(hn, "__xa_setq")) {
+				if pairp(args) {
+					return xaeSmvWalkList(alTail(args), ctx)
+				} else {
+					return true
+				}
+			} else if alEqual(hn, "case") {
+				if pairp(args) {
+					xaeSmvWalk(alHead(args), ctx)
+					return xaeSmvWalkBodies(alTail(args), ctx)
+				} else {
+					return true
+				}
+			} else if alEqual(hn, "match") {
+				if pairp(args) {
+					xaeSmvWalk(alHead(args), ctx)
+					xaeSmvWalkBodies(alTail(args), ctx)
+					return xaeSmvMatch(alHead(args), alTail(args), ctx)
+				} else {
+					return true
+				}
+			} else if alEqual(hn, "recv-match") {
+				pr := xaeSmvParseRecv(args, nil, nil, nil)
+				xaeSmvWalkRecvBodies(alAt(pr, 0), ctx)
+				xaeSmvWalkList(alAt(pr, 2), ctx)
+				return xaeSmvRecvLoop(
+					reverse(alAt(pr, 0)),
+					alOr(
+						(!(xaeSmvDetectRecv(alAt(pr, 0), alAt(ctx, 0)) == nil)),
+						func() any {
+							return xaeSmvAnyAdtRecv(alAt(pr, 0), alAt(ctx, 0))
+						},
+					),
+					alAt(ctx, 0),
+				)
+			} else {
+				return xaeSmvWalkList(args, ctx)
+			}
+		}
+	}
+}
+
+// Walks every element of a list as an expression.
+func xaeSmvWalkList(xs any, ctx any) any {
+	if pairp(xs) {
+		xaeSmvWalk(alHead(xs), ctx)
+		return xaeSmvWalkList(alTail(xs), ctx)
+	} else {
+		return true
+	}
+}
+
+// Walks `cond` clauses, each clause's test and body being expressions (xa-mac-rw-cond).
+func xaeSmvWalkCond(cls any, ctx any) any {
+	if pairp(cls) {
+		if pairp(alHead(cls)) {
+			xaeSmvWalkList(alHead(cls), ctx)
+		} else {
+			xaeSmvWalk(alHead(cls), ctx)
+		}
+		return xaeSmvWalkCond(alTail(cls), ctx)
+	} else {
+		return true
+	}
+}
+
+// Walks the bodies of case/match clauses (guards included), leaving keys and patterns alone (xa-mac-rw-clauses).
+func xaeSmvWalkBodies(cls any, ctx any) any {
+	if pairp(cls) {
+		if pairp(alHead(cls)) {
+			xaeSmvWalkList(alTail(alHead(cls)), ctx)
+		} else {
+			_ = true
+		}
+		return xaeSmvWalkBodies(alTail(cls), ctx)
+	} else {
+		return true
+	}
+}
+
+// Walks the guards and bodies of parsed recv-match clauses.
+func xaeSmvWalkRecvBodies(pcls any, ctx any) any {
+	if (pcls == nil) {
+		return true
+	} else {
+		xaeSmvWalk(alAt(alHead(pcls), 2), ctx)
+		xaeSmvWalkList(alAt(alHead(pcls), 3), ctx)
+		return xaeSmvWalkRecvBodies(alTail(pcls), ctx)
+	}
+}
+
+// Mirrors xa-mac-rw-let: checks each typed binder, then walks its initializer, binding by binding.
+func xaeSmvWalkBnds(bnds any, ctx any) any {
+	if pairp(bnds) {
+		xaeSmvChkBnd(alHead(bnds))
+		if (pairp(alHead(bnds)) && pairp(alTail(alHead(bnds)))) {
+			xaeSmvWalk(alHead(alTail(alHead(bnds))), ctx)
+		} else {
+			_ = true
+		}
+		return xaeSmvWalkBnds(alTail(bnds), ctx)
+	} else {
+		return true
+	}
+}
+
+// Checks every typed binder of a binding list (par-let validates all of them before its initializers).
+func xaeSmvChkBnds(bnds any) any {
+	if pairp(bnds) {
+		xaeSmvChkBnd(alHead(bnds))
+		return xaeSmvChkBnds(alTail(bnds))
+	} else {
+		return true
+	}
+}
+
+// Walks the initializers of a binding list.
+func xaeSmvWalkBndInits(bnds any, ctx any) any {
+	if pairp(bnds) {
+		if (pairp(alHead(bnds)) && pairp(alTail(alHead(bnds)))) {
+			xaeSmvWalk(alHead(alTail(alHead(bnds))), ctx)
+		} else {
+			_ = true
+		}
+		return xaeSmvWalkBndInits(alTail(bnds), ctx)
+	} else {
+		return true
+	}
+}
+
+// Walks the depth-0 unquote holes of a quasiquote template (the template itself is data).
+func xaeSmvWalkQq(e any, depth int64, ctx any) any {
+	if (!pairp(e)) {
+		return true
+	} else if (symbolp(alHead(e)) &&
+		pairp(alTail(e)) &&
+		(alTail(alTail(e)) == nil) &&
+		(alEqual(stringDowncase(alStr(alHead(e))), "unquote") ||
+			alEqual(stringDowncase(alStr(alHead(e))), "unquote-splicing"))) {
+		if (depth == 0) {
+			return xaeSmvWalk(alHead(alTail(e)), ctx)
+		} else {
+			return xaeSmvWalkQq(alHead(alTail(e)), alWrap((depth - 1)), ctx)
+		}
+	} else if (symbolp(alHead(e)) &&
+		pairp(alTail(e)) &&
+		(alTail(alTail(e)) == nil) &&
+		alEqual(stringDowncase(alStr(alHead(e))), "quasiquote")) {
+		return xaeSmvWalkQq(alHead(alTail(e)), alWrap((depth + 1)), ctx)
+	} else {
+		xaeSmvWalkQq(alHead(e), depth, ctx)
+		return xaeSmvWalkQq(alTail(e), depth, ctx)
+	}
+}
+
+// The body of a `lambda` after its parameter list and optional `-> T` (xa-parse-lambda-hdr).
+func xaeSmvLambdaBody(args any) any {
+	if pairp(args) {
+		rest := alTail(args)
+		if (pairp(rest) &&
+			symbolp(alHead(rest)) &&
+			alEqual(alStr(alHead(rest)), "->") &&
+			pairp(alTail(rest)) &&
+			pairp(alTail(alTail(rest)))) {
+			return alTail(alTail(rest))
+		} else {
+			return rest
+		}
+	} else {
+		return nil
+	}
+}
+
+// Mirrors xa-mac-body-binders: every name a definition body may rebind (let/lambda/bind binders, nested definition
+// names and parameters, setq/defvar targets, and every symbol of a match/recv-match pattern).
+func xaeSmvBinders(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else if (!pairp(alHead(stk))) {
+		return xaeSmvBinders(alTail(stk), acc)
+	} else {
+		e := alHead(stk)
+		args := alTail(e)
+		hn := func() any { if (symbolp(alHead(e)) && (!(alHead(e) == nil))) { return stringDowncase(alStr(alHead(e))) }; return "" }()
+		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+			return xaeSmvBinders(alTail(stk), acc)
+		} else {
+			return xaeSmvBinders(
+				xaeSmvPushAny(e, alTail(stk)),
+				func() any {
+					if (!pairp(args)) {
+						return acc
+					} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) {
+						return xaeSmvBndNames(alHead(args), acc)
+					} else if (alEqual(hn, "lambda") || alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
+						return xaeSmvParamNames(alHead(args), acc)
+					} else if (alEqual(hn, "def") ||
+						alEqual(hn, "defun") ||
+						alEqual(hn, "def-") ||
+						alEqual(hn, "defun-local") ||
+						alEqual(hn, "defmacro")) {
+						return xaeSmvParamNames(
+							func() any { if pairp(alTail(args)) { return alHead(alTail(args)) }; return nil }(),
+							xaeSmvParamNames([]any{alHead(args)}, acc),
+						)
+					} else if (alEqual(hn, "setq") || alEqual(hn, "defvar")) {
+						return xaeSmvParamNames([]any{alHead(args)}, acc)
+					} else if alEqual(hn, "match") {
+						return xaeSmvClsPatSyms(alTail(args), acc)
+					} else if alEqual(hn, "recv-match") {
+						return xaeSmvClsPatSyms(args, acc)
+					} else {
+						return acc
+					}
+				}(),
+			)
+		}
+	}
+}
+
+// Pushes every element of a list, an improper tail included, onto a worklist (xa-mod-push-any).
+func xaeSmvPushAny(xs any, stk any) any {
+	if (xs == nil) {
+		return stk
+	} else if pairp(xs) {
+		return xaeSmvPushAny(alTail(xs), alCons(alHead(xs), stk))
+	} else {
+		return alCons(xs, stk)
+	}
+}
+
+// Adds the names a parameter list binds (bare symbols, `(name T ...)` entries, a dotted rest name) to a set.
+func xaeSmvParamNames(ps any, acc any) any {
+	if pairp(ps) {
+		p := alHead(ps)
+		return xaeSmvParamNames(
+			alTail(ps),
+			func() any {
+				if (symbolp(p) && (!(p == nil))) {
+					return alPut(acc, stringDowncase(alStr(p)), true)
+				} else if (pairp(p) && symbolp(alHead(p)) && (!(alHead(p) == nil))) {
+					return alPut(acc, stringDowncase(alStr(alHead(p))), true)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	} else if (symbolp(ps) && (!(ps == nil))) {
+		return alPut(acc, stringDowncase(alStr(ps)), true)
+	} else {
+		return acc
+	}
+}
+
+// Adds the binder names of a let/let*/par-let binding list (plain or typed binders) to a set.
+func xaeSmvBndNames(bnds any, acc any) any {
+	if pairp(bnds) {
+		b := alHead(bnds)
+		v := func() any {
+			if symbolp(b) {
+				return b
+			} else if pairp(b) {
+				if pairp(alHead(b)) {
+					return alHead(alHead(b))
+				} else {
+					return alHead(b)
+				}
+			} else {
+				return nil
+			}
+		}()
+		return xaeSmvBndNames(
+			alTail(bnds),
+			func() any { if (symbolp(v) && (!(v == nil))) { return alPut(acc, stringDowncase(alStr(v)), true) }; return acc }(),
+		)
+	} else {
+		return acc
+	}
+}
+
+// Adds every symbol of the patterns of match/recv-match clauses to a set (any of them may be a binder).
+func xaeSmvClsPatSyms(cls any, acc any) any {
+	if (!pairp(cls)) {
+		return acc
+	} else if pairp(alHead(cls)) {
+		return xaeSmvClsPatSyms(alTail(cls), xaeSmvPatSyms([]any{alHead(alHead(cls))}, acc))
+	} else {
+		return xaeSmvClsPatSyms(alTail(cls), acc)
+	}
+}
+
+// Adds every symbol of a pattern tree to a set.
+func xaeSmvPatSyms(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else if pairp(alHead(stk)) {
+		return xaeSmvPatSyms(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), acc)
+	} else if (symbolp(alHead(stk)) && (!(alHead(stk) == nil))) {
+		return xaeSmvPatSyms(alTail(stk), alPut(acc, stringDowncase(alStr(alHead(stk))), true))
+	} else {
+		return xaeSmvPatSyms(alTail(stk), acc)
+	}
+}
+
+// Mirrors xa-mac-typed-params: name -> alias-pass type of each `(name T ...)` parameter whose name is not in `rebound`.
+func xaeSmvTypedParams(params any, rebound any, acc any, sub any, tbl any) any {
+	if pairp(params) {
+		p := alHead(params)
+		return xaeSmvTypedParams(
+			alTail(params),
+			rebound,
+			func() any {
+				if (pairp(p) &&
+					symbolp(alHead(p)) &&
+					(!(alHead(p) == nil)) &&
+					pairp(alTail(p)) &&
+					(!(alHas(rebound, stringDowncase(alStr(alHead(p))))))) {
+					return alPut(acc, stringDowncase(alStr(alHead(p))), xaeSmvExpandType(alHead(alTail(p)), sub, tbl))
+				} else {
+					return acc
+				}
+			}(),
+			sub,
+			tbl,
+		)
+	} else {
+		return acc
+	}
+}
+
+// Mirrors xa-mac-def-scope-stbl: the typed parameters a definition body never rebinds (nil when none is typed, so
+// untyped definitions skip the binder scan); `sub` shadows aliases with the definition's own type parameters.
+func xaeSmvScope(params any, body any, sub any, tbl any) any {
+	typed := xaeSmvTypedParams(params, map[any]any{}, map[any]any{}, sub, tbl)
+	if (alLen(typed) == 0) {
+		return nil
+	} else {
+		rebound := xaeSmvBinders(body, map[any]any{})
+		if (alLen(rebound) == 0) {
+			return typed
+		} else {
+			return xaeSmvTypedParams(params, rebound, map[any]any{}, sub, tbl)
+		}
+	}
+}
+
+// Walks a top-level definition like xa-mac-expand-top-counted: parameter refinement predicates and a return
+// refinement under the definition's type parameters, then the body with its never-rebound typed parameters.
+func xaeSmvDef(f any, tbl any) any {
+	if (pairp(alTail(f)) && pairp(alTail(alTail(f))) && alTruthy(xaeProperListP(f))) {
+		hinfo := func() any { if pairp(alHead(alTail(f))) { return xaeParseFnHdr(alHead(alTail(f))) }; return nil }()
+		fntps := func() any { if (hinfo == nil) { return map[any]any{} }; return alAt(hinfo, 2) }()
+		params := nth(2, f)
+		after := alTail(alTail(alTail(f)))
+		hasRet := (pairp(after) &&
+			symbolp(alHead(after)) &&
+			alEqual(alStr(alHead(after)), "->") &&
+			pairp(alTail(after)) &&
+			pairp(alTail(alTail(after))))
+		after1 := func() any { if alTruthy(hasRet) { return alTail(alTail(after)) }; return after }()
+		body := func() any { if (pairp(after1) && pairp(alTail(after1)) && alTruthy(xaeMacCapSpecP(alHead(after1)))) { return alTail(after1) }; return after1 }()
+		pctx := []any{tbl, fntps, nil}
+		_p := xaeSmvWalkParamPreds(params, pctx)
+		_r := func() any { if (alTruthy(hasRet) && alTruthy(xaeMacRetRefinementP(alHead(alTail(after))))) { return xaeSmvWalk(alHead(alTail(alHead(alTail(after)))), pctx) }; return true }()
+		return xaeSmvWalkList(
+			body,
+			[]any{
+				tbl,
+				fntps,
+				xaeSmvScope(
+					params,
+					body,
+					xaeSmvIdSub(
+						func() any { if (hinfo == nil) { return nil }; return alAt(hinfo, 1) }(),
+						map[any]any{},
+					),
+					tbl,
+				),
+			},
+		)
+	} else {
+		return xaeSmvWalkList(alTail(f), []any{tbl, map[any]any{}, nil})
+	}
+}
+
+// Walks the refinement predicate of every `(name T pred ...)` parameter (xa-mac-rw-param-preds).
+func xaeSmvWalkParamPreds(ps any, ctx any) any {
+	if pairp(ps) {
+		if (pairp(alHead(ps)) && pairp(alTail(alHead(ps))) && pairp(alTail(alTail(alHead(ps))))) {
+			xaeSmvWalk(nth(2, alHead(ps)), ctx)
+		} else {
+			_ = true
+		}
+		return xaeSmvWalkParamPreds(alTail(ps), ctx)
+	} else {
+		return true
+	}
+}
+
+// Validates one top-level form as xa-mac-expand-top-counted dispatches it (declarations hold no code to check).
+func xaeSmvTopForm(f any, tbl any) any {
+	hn := func() any { if (pairp(f) && symbolp(alHead(f))) { return alStr(alHead(f)) }; return "" }()
+	if (alEqual(hn, "defstruct") ||
+		alEqual(hn, "struct") ||
+		alEqual(hn, "data") ||
+		alEqual(hn, "export") ||
+		alEqual(hn, "type") ||
+		alEqual(hn, "defmacro") ||
+		alEqual(hn, "__xa_mod_priv_meta") ||
+		alEqual(hn, "__xa_type_meta")) {
+		return true
+	} else if alEqual(hn, "__xa_mod_top") {
+		if (pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
+			return xaeSmvWalk(nth(2, f), []any{tbl, map[any]any{}, nil})
+		} else {
+			return true
+		}
+	} else if (alEqual(hn, "defun") ||
+		alEqual(hn, "defun-local") ||
+		alEqual(hn, "def") ||
+		alEqual(hn, "def-")) {
+		return xaeSmvDef(f, tbl)
+	} else {
+		return xaeSmvWalk(f, []any{tbl, map[any]any{}, nil})
+	}
+}
+
+// Validates every top-level form in order.
+func xaeSmvTop(forms any, tbl any) any {
+	if pairp(forms) {
+		xaeSmvTopForm(alHead(forms), tbl)
+		return xaeSmvTop(alTail(forms), tbl)
+	} else {
+		return true
+	}
+}
+
+// Entry point of the static macro-pass validation: builds the struct/ADT table from the expanded program and checks
+// every top-level form before anything is evaluated.
+func xaeSmvProgram(forms any, smap any) any {
+	return xaeSmvTop(forms, xaeSmvTable(forms, smap))
+}
+
+// Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
+// compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalProgram(forms0 any, genv any) any {
 	forms := xaeNormF64Lits(forms0)
@@ -16056,6 +18123,7 @@ func xaeEvalProgram(forms0 any, genv any) any {
 	expanded := func() any { if alTruthy(hasm) { return xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, nil), privmap, nil) }; return expanded1 }()
 	_pv1 := func() any { if alTruthy(hasmac) { return xaePrevalidate(expanded) }; return true }()
 	smap1 := xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv))
+	_smv := xaeSmvProgram(expanded, smap1)
 	_tchk := xaeValidateTopTypes(expanded, smap1)
 	g1 := xaeGenvWithStructs(genv, smap1)
 	return xaeEvalFormsLoop(expanded, g1, nil)
@@ -17711,6 +19779,45 @@ func xaeDispatchPure1(bname any, argVals any, genv any) any {
 		return xaeBVecLen(argVals, genv)
 	case alSym("vecp"):
 		return xaeBVecp(argVals, genv)
+	case alSym("plain-vec-p"):
+		v := alHead(argVals)
+		return (vecp(v) && (!alTruthy(xaeRawStructP(v))))
+	case alSym("raw-f64-struct-p"):
+		v := alHead(argVals)
+		nf := alHead(alTail(argVals))
+		tag := nth(2, argVals)
+		return alAnd(
+			xaeRawStructP(v),
+			func() any {
+				return alAnd(
+					alEq(xaeRawStructRkind(v), alSym("raw-f64")),
+					func() any {
+						return func() any {
+							iv := xaeRawStructInner(v)
+							return ((alLen(iv) == alWrap((nf + 1))) && alEq(alAt(iv, 0), tag))
+						}()
+					},
+				)
+			},
+		)
+	case alSym("raw-i64-struct-p"):
+		v := alHead(argVals)
+		nf := alHead(alTail(argVals))
+		tag := nth(2, argVals)
+		return alAnd(
+			xaeRawStructP(v),
+			func() any {
+				return alAnd(
+					alEq(xaeRawStructRkind(v), alSym("raw-i64")),
+					func() any {
+						return func() any {
+							iv := xaeRawStructInner(v)
+							return ((alLen(iv) == alWrap((nf + 1))) && alEq(alAt(iv, 0), tag))
+						}()
+					},
+				)
+			},
+		)
 	case alSym("make-map"):
 		return xaeBMakeMap(argVals, genv)
 	case alSym("map-get"):
@@ -19243,7 +21350,12 @@ func xaeTestV2() any {
 																																),
 																																func() any {
 																																	return alAnd(
-																																		xaeAssertErr("v2-data-hash-collision", "(data aaaa (V1)) (data dlbz (V2))", xaeMakeEnv()),
+																																		xaeAssertRun(
+																																			"v2-data-hash-collision-probes",
+																																			"(data aaaa (V1)) (data dlbz (V2) (V3 (x i64)))\n       (list (at (V1) 0) (at (V2) 0) (at (V3 7) 0) (aaaa-p (V2)) (dlbz-p (V1)) (dlbz-p (V3 1))\n             (match (V3 9) ((V2) 2) ((V3 x) x)))",
+																																			[]any{3245480, 3245544, 3245545, nil, nil, true, 9},
+																																			xaeMakeEnv(),
+																																		),
 																																		func() any {
 																																			return xaeAssertErr(
 																																				"v2-data-over-64-variants",
@@ -22029,7 +24141,7 @@ func xaeParityT7Types() any {
 																																																																																																																																													return alAnd(
 																																																																																																																																														xaeAssertRun(
 																																																																																																																																															"t7-m3-raw-vs-boxed-both-directions",
-																																																																																																																																															"(struct Pt (x i64) (y i64))\n       (struct FPt (x f64) (y f64))\n       (struct Pt1 (x i64))\n       (struct Pt4 (a i64) (b i64) (c i64) (d i64))\n       (def take-pt ((p Pt)) -> i64 (Pt-x p))\n       (def take-fpt ((p FPt)) -> f64 (FPt-x p))\n       (def take-tup3 ((t (tuple any any any))) -> i64 99)\n       (def take-opt-pt ((p (? Pt))) -> i64 (if (null p) -1 (Pt-x p)))\n       (def ok-val (th) !try\n         (let ((r (xa-try th)))\n           (if (and (vecp r) (eq (at r 0) 'ok)) (list 'ok (at r 1)) 'err)))\n       (let* ((rp (make-Pt 1 2))\n              (rfp (make-FPt 1.0 2.0))\n              (fp (vec '__struct_Pt 1 2))\n              (ffp (vec '__struct_FPt 1.0 2.0))\n              (rp2 (Pt-with-x rp 10))\n              (rfp2 (FPt-with-x rfp 10.0))\n              (vs-keep (vec-set rp 1 77))\n              (vs-prom0 (vec-set rp 0 '__struct_Pt))\n              (vs-proms (vec-set rp 1 \"hi\"))\n              (vs-fkeep (vec-set rfp 1 77.0))\n              (vs-fprom (vec-set rfp 1 5))\n              (f-lam-pt (lambda ((p Pt)) -> i64 (Pt-x p)))\n              (f-lam-tup3 (lambda ((t (tuple any any any))) -> i64 99))\n              (m1 (put (map) rp 'from-rp))\n              (m2 (put (map) fp 'from-fp)))\n         (list\n           ;; Forge rejection & real acceptance\n           (ok-val (lambda () (take-pt fp)))\n           (ok-val (lambda () (take-fpt ffp)))\n           (ok-val (lambda () (take-tup3 fp)))\n           (ok-val (lambda () (take-tup3 ffp)))\n           (ok-val (lambda () (take-pt rp)))\n           (ok-val (lambda () (take-tup3 rp)))\n           (ok-val (lambda () (take-tup3 rfp)))\n           (ok-val (lambda () (take-opt-pt fp)))\n           (ok-val (lambda () (take-opt-pt rp)))\n           (ok-val (lambda () (Pt-x fp)))\n           (ok-val (lambda () (FPt-x ffp)))\n           (ok-val (lambda () (Pt-with-x fp 10)))\n           (ok-val (lambda () (FPt-with-x ffp 10.0)))\n           ;; Updaters stay raw\n           (ok-val (lambda () (take-pt rp2)))\n           (ok-val (lambda () (take-tup3 rp2)))\n           (ok-val (lambda () (take-tup3 rfp2)))\n           ;; vec-set preserves on representable field write and promotes on slot-0 / non-representable write\n           (ok-val (lambda () (take-pt vs-keep)))\n           (ok-val (lambda () (take-tup3 vs-keep)))\n           (ok-val (lambda () (take-tup3 vs-prom0)))\n           (ok-val (lambda () (take-pt vs-prom0)))\n           (ok-val (lambda () (take-tup3 vs-proms)))\n           (ok-val (lambda () (take-pt vs-proms)))\n           (ok-val (lambda () (take-tup3 vs-fkeep)))\n           (ok-val (lambda () (take-tup3 vs-fprom)))\n           (ok-val (lambda () (take-fpt vs-fprom)))\n           ;; Typed lambda\n           (ok-val (lambda () (f-lam-pt rp)))\n           (ok-val (lambda () (f-lam-pt fp)))\n           (ok-val (lambda () (f-lam-tup3 rp)))\n           (ok-val (lambda () (f-lam-tup3 fp)))\n           ;; Vector interop, lengths (1/2/4 fields), equal, format-sexp/str, predicates, match, pmap-vec/pfold, maps\n           (vecp rp) (vec-len rp) (len rp) (vec-len (make-Pt1 9)) (vec-len (make-Pt4 1 2 3 4))\n           (vec-ref rp 0) (vec-ref rp 1) (at rp -1) (vec-get-or rp 2 -1)\n           (equal rp fp) (equal fp rp) (equal rfp ffp) (equal (list rp) (list fp))\n           (format-sexp rp) (str rp)\n           (Pt-p rp) (Pt-p fp) (FPt-p rfp) (FPt-p ffp)\n           (match rp ((Pt x y) (+ x y)) (_ -1))\n           (match fp ((Pt x y) (+ x y)) (_ -1))\n           (ok-val (lambda () (pmap-vec (lambda (x) (str x)) rp)))\n           (ok-val (lambda () (pfold (lambda (a b) (cat a b)) (lambda (x) (str x)) \"\" rp)))\n           (get m1 (make-Pt 1 2)) (get m1 fp) (get m2 rp)\n           (ok-val (lambda () (take-pt (car (map-keys m1)))))))",
+																																																																																																																																															"(struct Pt (x i64) (y i64))\n       (struct FPt (x f64) (y f64))\n       (struct Pt1 (x i64))\n       (struct Pt4 (a i64) (b i64) (c i64) (d i64))\n       (def take-pt ((p Pt)) -> i64 (Pt-x p))\n       (def take-fpt ((p FPt)) -> f64 (FPt-x p))\n       (def take-tup3 ((t (tuple any any any))) -> i64 99)\n       (def take-opt-pt ((p (? Pt))) -> i64 (if (null p) -1 (Pt-x p)))\n       (def ok-val (th) !try\n         (let ((r (xa-try th)))\n           (if (and (vecp r) (eq (at r 0) 'ok)) (list 'ok (at r 1)) 'err)))\n       (let* ((rp (make-Pt 1 2))\n              (rfp (make-FPt 1.0 2.0))\n              (fp (vec '__struct_Pt 1 2))\n              (ffp (vec '__struct_FPt 1.0 2.0))\n              (rp2 (Pt-with-x rp 10))\n              (rfp2 (FPt-with-x rfp 10.0))\n              (vs-keep (vec-set rp 1 77))\n              (vs-prom0 (vec-set rp 0 '__struct_Pt))\n              (vs-proms (vec-set rp 1 \"hi\"))\n              (vs-fkeep (vec-set rfp 1 77.0))\n              (vs-fprom (vec-set rfp 1 5))\n              (f-lam-pt (lambda ((p Pt)) -> i64 (Pt-x p)))\n              (f-lam-tup3 (lambda ((t (tuple any any any))) -> i64 99))\n              (m1 (put (map) rp 'from-rp))\n              (m2 (put (map) fp 'from-fp)))\n         (list\n           ;; Forge rejection & real acceptance\n           (ok-val (lambda () (take-pt fp)))\n           (ok-val (lambda () (take-fpt ffp)))\n           (ok-val (lambda () (take-tup3 fp)))\n           (ok-val (lambda () (take-tup3 ffp)))\n           (ok-val (lambda () (take-pt rp)))\n           (ok-val (lambda () (take-tup3 rp)))\n           (ok-val (lambda () (take-tup3 rfp)))\n           (ok-val (lambda () (take-opt-pt fp)))\n           (ok-val (lambda () (take-opt-pt rp)))\n           (ok-val (lambda () (Pt-x fp)))\n           (ok-val (lambda () (FPt-x ffp)))\n           (ok-val (lambda () (Pt-with-x fp 10)))\n           (ok-val (lambda () (FPt-with-x ffp 10.0)))\n           ;; Updaters stay raw\n           (ok-val (lambda () (take-pt rp2)))\n           (ok-val (lambda () (take-tup3 rp2)))\n           (ok-val (lambda () (take-tup3 rfp2)))\n           ;; vec-set preserves on representable field write and promotes on slot-0 / non-representable write\n           (ok-val (lambda () (take-pt vs-keep)))\n           (ok-val (lambda () (take-tup3 vs-keep)))\n           (ok-val (lambda () (take-tup3 vs-prom0)))\n           (ok-val (lambda () (take-pt vs-prom0)))\n           (ok-val (lambda () (take-tup3 vs-proms)))\n           (ok-val (lambda () (take-pt vs-proms)))\n           (ok-val (lambda () (take-tup3 vs-fkeep)))\n           (ok-val (lambda () (take-tup3 vs-fprom)))\n           (ok-val (lambda () (take-fpt vs-fprom)))\n           ;; Typed lambda\n           (ok-val (lambda () (f-lam-pt rp)))\n           (ok-val (lambda () (f-lam-pt fp)))\n           (ok-val (lambda () (f-lam-tup3 rp)))\n           (ok-val (lambda () (f-lam-tup3 fp)))\n           ;; Vector interop, lengths (1/2/4 fields), elt, equal, format-sexp/str, predicates, match, pmap-vec/pfold, maps\n           (vecp rp) (vec-len rp) (len rp) (vec-len (make-Pt1 9)) (vec-len (make-Pt4 1 2 3 4))\n           (length rp) (length (make-Pt1 9)) (length (make-Pt4 1 2 3 4)) (elt rp 0) (elt (make-Pt4 1 2 3 4) 0)\n           (vec-ref rp 0) (vec-ref rp 1) (at rp -1) (vec-get-or rp 2 -1)\n           (equal rp fp) (equal fp rp) (equal rfp ffp) (equal (list rp) (list fp))\n           (format-sexp rp) (str rp)\n           (Pt-p rp) (Pt-p fp) (FPt-p rfp) (FPt-p ffp)\n           (match rp ((Pt x y) (+ x y)) (_ -1))\n           (match fp ((Pt x y) (+ x y)) (_ -1))\n           (ok-val (lambda () (pmap-vec (lambda (x) (str x)) rp)))\n           (ok-val (lambda () (pfold (lambda (a b) (cat a b)) (lambda (x) (str x)) \"\" rp)))\n           (get m1 (make-Pt 1 2)) (get m1 fp) (get m2 rp)\n           (ok-val (lambda () (take-pt (car (map-keys m1)))))))",
 																																																																																																																																															[]any{
 																																																																																																																																																alSym("err"),
 																																																																																																																																																alSym("err"),
@@ -22065,6 +24177,11 @@ func xaeParityT7Types() any {
 																																																																																																																																																3,
 																																																																																																																																																2,
 																																																																																																																																																5,
+																																																																																																																																																3,
+																																																																																																																																																2,
+																																																																																																																																																5,
+																																																																																																																																																nil,
+																																																																																																																																																nil,
 																																																																																																																																																alSym("__struct_pt"),
 																																																																																																																																																1,
 																																																																																																																																																2,
@@ -22076,11 +24193,11 @@ func xaeParityT7Types() any {
 																																																																																																																																																"#(__struct_pt 1 2)",
 																																																																																																																																																"#(__struct_pt 1 2)",
 																																																																																																																																																true,
+																																																																																																																																																nil,
 																																																																																																																																																true,
-																																																																																																																																																true,
-																																																																																																																																																true,
+																																																																																																																																																nil,
 																																																																																																																																																3,
-																																																																																																																																																3,
+																																																																																																																																																-1,
 																																																																																																																																																alSym("err"),
 																																																																																																																																																alSym("err"),
 																																																																																																																																																alSym("from-rp"),

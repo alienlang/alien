@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 728 fns, 0 structs | 26 effectful]
+// [Alien pure view (go) | 729 fns, 0 structs | 26 effectful]
 // effects: pmap=2
 package alien
 
@@ -12356,16 +12356,26 @@ func xanVcCondAnd(args any, env any, tsts any, fsts any, genv any) any {
 	return xanVcCondAndEsts(args, xanVcTagEnv(env, tsts, nil), fsts, genv)
 }
 
-// Symbolically split states across short-circuiting (or ...), collecting surviving true and false path sets.
-func xanVcCondOr(args any, env any, tsts any, fsts any, genv any) any {
-	if ((args == nil) || (fsts == nil)) {
-		return alCons(true, alCons(tsts, fsts))
+// Symbolically split states across short-circuiting (or ...), narrowing non-null vars across falsy disjuncts.
+func xanVcCondOrEsts(args any, tsts any, fests any, genv any) any {
+	if ((args == nil) || (fests == nil)) {
+		return alCons(true, alCons(tsts, xanVcEstsStates(fests, nil)))
 	} else {
 		return xanLetOk(
-			(r(xanVcCondMapList(alHead(args), env, fsts, genv, nil, nil)))(),
-			xanVcCondOr(alTail(args), env, xanAppendFast(tsts, alHead(r)), alTail(r), genv),
+			(r(xanVcCondMapEsts(alHead(args), fests, genv, nil, nil)))(),
+			xanVcCondOrEsts(
+				alTail(args),
+				xanAppendFast(tsts, xanVcEstsStates(alHead(r), nil)),
+				alTail(r),
+				genv,
+			),
 		)
 	}
+}
+
+// Symbolically split states across short-circuiting (or ...), collecting surviving true and false path sets.
+func xanVcCondOr(args any, env any, tsts any, fsts any, genv any) any {
+	return xanVcCondOrEsts(args, tsts, xanVcTagEnv(env, fsts, nil), genv)
 }
 
 // Evaluate a boolean predicate across a list of states and partition into true- and false-state lists.
@@ -14914,6 +14924,7 @@ func xanVcGuardRetBrs(brs any, retK any, guarded any, acc any) any {
 		k := alAt(b, 1)
 		effRet := xanUnwrapSingleVal(retK)
 		if (alTruthy(guarded) &&
+			(!alTruthy(xanValuesKindP(retK))) &&
 			alTruthy(xanUtdP(k)) &&
 			(!alTruthy(xanBoolOrOptBoolP(effRet))) &&
 			(!alTruthy(xanOptKindP(effRet))) &&
@@ -15571,9 +15582,10 @@ func xanVcEvalBind(hd any, args any, env any, st any, genv any, expK any) any {
 }
 
 // Resolve mixed bare/typed lambda parameter specs against optional expected fn parameter kinds, rejecting unique '!'.
-func xanVcResolveLambdaParams(pspecs any, expPks any, genv any, acc any) any {
+// Returns `(cons t (cons fn-pkinds env-pkinds))`: unannotated params emit zero AOT entry guard, so `env-pkinds` binds them as unvalidated (`utd`).
+func xanVcResolveLambdaParams(pspecs any, expPks any, genv any, fnAcc any, envAcc any) any {
 	if (pspecs == nil) {
-		return alCons(true, reverse(acc))
+		return alCons(true, alCons(reverse(fnAcc), reverse(envAcc)))
 	} else {
 		sp := alHead(pspecs)
 		epk := func() any { if pairp(expPks) { return alHead(expPks) }; return nil }()
@@ -15588,21 +15600,31 @@ func xanVcResolveLambdaParams(pspecs any, expPks any, genv any, acc any) any {
 						alCat("lambda parameter '", alStr(alAt(sp, 0)), "'"),
 					),
 				))(),
-				func() any { if alTruthy(xanTypeIsUniqueP(alHead(rk))) { return alCons(nil, alCat("Unique '!' type is forbidden in lambda parameter '", alStr(alAt(sp, 0)), "'")) }; return xanVcResolveLambdaParams(alTail(pspecs), nextEpks, genv, alCons(alTail(rk), acc)) }(),
+				func() any {
+					if alTruthy(xanTypeIsUniqueP(alHead(rk))) {
+						return alCons(nil, alCat("Unique '!' type is forbidden in lambda parameter '", alStr(alAt(sp, 0)), "'"))
+					} else {
+						return xanVcResolveLambdaParams(
+							alTail(pspecs),
+							nextEpks,
+							genv,
+							alCons(alTail(rk), fnAcc),
+							alCons(alTail(rk), envAcc),
+						)
+					}
+				}(),
 			)
 		} else {
-			return xanVcResolveLambdaParams(
-				alTail(pspecs),
-				nextEpks,
-				genv,
-				alCons(func() any { if (epk == nil) { return alSym("any") }; return epk }(), acc),
-			)
+			fk := func() any { if (epk == nil) { return alSym("any") }; return epk }()
+			ek := func() any { if (epk == nil) { return alSym("any") }; return xanUtdKind(epk) }()
+			return xanVcResolveLambdaParams(alTail(pspecs), nextEpks, genv, alCons(fk, fnAcc), alCons(ek, envAcc))
 		}
 	}
 }
 
 // Validate one exit branch against an expected return kind (handling 1-arg/multi-arg values, (? i64), utd, and fix61).
-func xanVcCheckRetValue(rid any, rk any, retK any, st any, nm any) any {
+// `guarded-ret-p` is true only when AOT emits a runtime return guard (`def` non-`values` return or `lambda` with explicit `-> RetType`).
+func xanVcCheckRetValue(rid any, rk any, retK any, guardedRetP any, st any, nm any) any {
 	effRet := xanUnwrapSingleVal(retK)
 	effRk := xanUnwrapSingleVal(rk)
 	if (!(alTruthy(xanKindGuardCompatP(effRk, effRet, nil)))) {
@@ -15610,7 +15632,9 @@ func xanVcCheckRetValue(rid any, rk any, retK any, st any, nm any) any {
 	} else if (alTruthy(xanValuesKindP(effRet)) && alTruthy(xanValuesKindP(effRk))) {
 		rd := alGet(alAt(st, 1), rid)
 		if (alEq(alAt(rd, 0), alSym("app")) && alEq(alAt(rd, 1), alSym("values"))) {
-			return xanVcCheckValuesRetRanges(alAt(rd, 2), alTail(effRk), alTail(effRet), st, nm)
+			return xanVcCheckValuesRetRanges(alAt(rd, 2), alTail(effRk), alTail(effRet), guardedRetP, st, nm)
+		} else if ((guardedRetP == nil) && alTruthy(xanAnyUtdP(alTail(effRk)))) {
+			return alCons(nil, alCat("Unvalidated value cannot be returned in unguarded (values ...) in ", nm))
 		} else {
 			return alCons(true, st)
 		}
@@ -15622,6 +15646,8 @@ func xanVcCheckRetValue(rid any, rk any, retK any, st any, nm any) any {
 		} else {
 			return alCons(true, st)
 		}
+	} else if ((guardedRetP == nil) && alTruthy(xanUtdP(effRk)) && (!alTruthy(xanBoolOrOptBoolP(effRet)))) {
+		return alCons(nil, alCat("Unvalidated value cannot be returned without runtime return guard in ", nm))
 	} else if (!(alEq(effRet, alSym("int")))) {
 		return alCons(true, st)
 	} else if alTruthy(xanUtdP(effRk)) {
@@ -15632,7 +15658,7 @@ func xanVcCheckRetValue(rid any, rk any, retK any, st any, nm any) any {
 }
 
 // Verify all exit branches of a lambda body against an explicit or inferred return kind, utd soundness, and fix61 bounds.
-func xanVcCheckLambdaBrs(brs any, retK any, infK any, vcAcc any, certAcc any) any {
+func xanVcCheckLambdaBrs(brs any, retK any, hasRet any, infK any, vcAcc any, certAcc any) any {
 	if (brs == nil) {
 		if (infK == nil) {
 			return alCons(nil, "Lambda body produced no reachable branches")
@@ -15646,10 +15672,11 @@ func xanVcCheckLambdaBrs(brs any, retK any, infK any, vcAcc any, certAcc any) an
 		st := alAt(b, 2)
 		if (!(retK == nil)) {
 			return xanLetOk(
-				(stR(xanVcCheckRetValue(rid, rk, retK, st, "lambda")))(),
+				(stR(xanVcCheckRetValue(rid, rk, retK, hasRet, st, "lambda")))(),
 				xanVcCheckLambdaBrs(
 					alTail(brs),
 					retK,
+					hasRet,
 					retK,
 					alWrap((vcAcc + alAt(stR, 6))),
 					alWrap((certAcc + alAt(stR, 7))),
@@ -15676,9 +15703,10 @@ func xanVcCheckLambdaBrs(brs any, retK any, infK any, vcAcc any, certAcc any) an
 					return alCons(nil, alCat("Lambda branches have incompatible or unmodeled return types: ", alStr(infK), " vs ", alStr(rk)))
 				} else {
 					return xanLetOk(
-						(stR(xanVcCheckRetValue(rid, effRk, nextK, st, "lambda")))(),
+						(stR(xanVcCheckRetValue(rid, effRk, nextK, nil, st, "lambda")))(),
 						xanVcCheckLambdaBrs(
 							alTail(brs),
+							nil,
 							nil,
 							nextK,
 							alWrap((vcAcc + alAt(stR, 6))),
@@ -15715,7 +15743,7 @@ func xanVcEvalLambda(expr any, env any, st any, genv any, expK any) any {
 			expPks := func() any { if (pairp(ekBody) && (xanProperListLen(alHead(ekBody)) == np)) { return alHead(ekBody) }; return nil }()
 			expRk := func() any { if pairp(ekBody) { return alTail(ekBody) }; return nil }()
 			return xanLetOk(
-				(pkinds(xanVcResolveLambdaParams(pspecs, expPks, genv, nil)))(
+				(pkPair(xanVcResolveLambdaParams(pspecs, expPks, genv, nil, nil)))(
 					retK(
 						func() any {
 							if alTruthy(hasRet) {
@@ -15730,15 +15758,17 @@ func xanVcEvalLambda(expr any, env any, st any, genv any, expK any) any {
 					),
 				),
 				func() any {
+					pkinds := alHead(pkPair)
+					envPkinds := alTail(pkPair)
 					baseVc := alAt(st, 6)
 					baseCert := alAt(st, 7)
 					stIn := xanStWithCounts(st, 0, 0)
-					pv := xanVcAllocParams(pnames, pkinds, 0, stIn, env, nil, nil, true)
+					pv := xanVcAllocParams(pnames, envPkinds, 0, stIn, env, nil, nil, true)
 					st1 := alAt(pv, 0)
 					lamEnv := alAt(pv, 1)
 					gLam := xanGeForLambda(genv)
 					return xanLetOk(
-						(brs(xanVcEvalProgn(body, lamEnv, st1, gLam, retK)))(chk(xanVcCheckLambdaBrs(brs, retK, nil, 0, 0))),
+						(brs(xanVcEvalProgn(body, lamEnv, st1, gLam, retK)))(chk(xanVcCheckLambdaBrs(brs, retK, hasRet, nil, 0, 0))),
 						func() any {
 							finalRk := alAt(chk, 0)
 							fnK := alCons(alSym("fn"), alCons(pkinds, finalRk))
@@ -16239,7 +16269,7 @@ func xanVcEvalCondClauses(cls any, ests any, genv any, expK any, acc any) any {
 	if (ests == nil) {
 		return alCons(true, reverse(acc))
 	} else if (cls == nil) {
-		if ((!(expK == nil)) && alTruthy(xanListKindP(expK))) {
+		if ((!(expK == nil)) && (alTruthy(xanListKindP(expK)) || alTruthy(xanOptKindP(expK)))) {
 			return xanLetOk(
 				(fr(xanVcEvalOverEsts([]any{nil}, ests, genv, expK, nil)))(),
 				alCons(true, xanRevAppend(acc, fr)),
@@ -17075,7 +17105,7 @@ func xanVcAllocParams(pnames any, pkinds any, idx any, st any, env any, pids any
 	} else {
 		pn := alHead(pnames)
 		pk := alHead(pkinds)
-		ar := xanStAllocFresh(st, []any{alSym("var"), alStr(pn), pk})
+		ar := xanStAllocFresh(st, []any{alSym("var"), alStr(pn), xanStripUtd(pk)})
 		vid := alHead(ar)
 		s1 := func() any {
 			if (alTruthy(boundI64P) && alEq(pk, alSym("int"))) {
@@ -17101,7 +17131,8 @@ func xanVcAllocParams(pnames any, pkinds any, idx any, st any, env any, pids any
 }
 
 // Discharge return compatibility and fix61 bounds across all slots of a multi-value (values T1 ... TN) return.
-func xanVcCheckValuesRetRanges(aids any, aks any, rks any, st any, nm any) any {
+// Only guarded lambda `-> (values ...)` may promote `(utd . int)` via its runtime slot guard; unguarded `def -> (values ...)` rejects unvalidated slots.
+func xanVcCheckValuesRetRanges(aids any, aks any, rks any, guardedRetP any, st any, nm any) any {
 	if ((aids == nil) && (rks == nil)) {
 		return alCons(true, st)
 	} else if ((aids == nil) || (rks == nil)) {
@@ -17112,11 +17143,15 @@ func xanVcCheckValuesRetRanges(aids any, aks any, rks any, st any, nm any) any {
 		rk := alHead(rks)
 		if (!(alTruthy(xanKindGuardCompatP(ak, rk, nil)))) {
 			return alCons(nil, alCat("Return values slot type mismatch in ", nm, ": expected ", alStr(rk), ", got ", alStr(ak)))
+		} else if (alTruthy(xanOptKindP(rk)) && alEq(alTail(rk), alSym("int")) && alTruthy(xanUtdP(ak))) {
+			return alCons(nil, alCat("Unvalidated value cannot be returned as (? i64) in ", nm))
+		} else if ((guardedRetP == nil) && alTruthy(xanUtdP(ak)) && (!alTruthy(xanBoolOrOptBoolP(rk)))) {
+			return alCons(nil, alCat("Unvalidated value cannot be returned in unguarded (values ...) slot in ", nm))
 		} else {
 			return xanLetOk(
 				(s1(
 					func() any {
-						if (alEq(rk, alSym("int")) && alTruthy(xanUtdP(ak))) {
+						if (alTruthy(guardedRetP) && alEq(rk, alSym("int")) && alTruthy(xanUtdP(ak))) {
 							return alCons(true, xanStAssumeRange(st, aid, xanFxMin(), xanFxMax()))
 						} else if (alEq(ak, alSym("int")) &&
 							(alEq(rk, alSym("int")) || (alTruthy(xanOptKindP(rk)) && alEq(alTail(rk), alSym("int"))))) {
@@ -17126,7 +17161,7 @@ func xanVcCheckValuesRetRanges(aids any, aks any, rks any, st any, nm any) any {
 						}
 					}(),
 				))(),
-				xanVcCheckValuesRetRanges(alTail(aids), alTail(aks), alTail(rks), s1, nm),
+				xanVcCheckValuesRetRanges(alTail(aids), alTail(aks), alTail(rks), guardedRetP, s1, nm),
 			)
 		}
 	}
@@ -17142,8 +17177,9 @@ func xanVcCheckEnsuresOnBrs(brs any, retK any, ens any, baseEnv any, genv any, n
 		rk := alAt(b, 1)
 		st := alAt(b, 2)
 		effRet := xanUnwrapSingleVal(retK)
+		guardedRetP := (!alTruthy(xanValuesKindP(retK)))
 		return xanLetOk(
-			(stR(xanVcCheckRetValue(rid, rk, retK, st, alStr(nm))))(),
+			(stR(xanVcCheckRetValue(rid, rk, retK, guardedRetP, st, alStr(nm))))(),
 			func() any {
 				if (ens == nil) {
 					return xanVcCheckEnsuresOnBrs(
@@ -17159,7 +17195,15 @@ func xanVcCheckEnsuresOnBrs(brs any, retK any, ens any, baseEnv any, genv any, n
 				} else if alTruthy(xanMultiValuesKindP(effRet)) {
 					return alCons(nil, alCat("Verification error in ", alStr(nm), ": ensures is not supported on multi-value (values ...) return"))
 				} else {
-					eenv := alPut(baseEnv, alSym("result"), alCons(rid, effRet))
+					resEnvK := func() any {
+						if (alTruthy(xanOptKindP(effRet)) &&
+							(alEq(rk, alSym("null")) || alTruthy(xanNonnullValidatedKindP(rk)))) {
+							return rk
+						} else {
+							return effRet
+						}
+					}()
+					eenv := alPut(baseEnv, alSym("result"), alCons(rid, resEnvK))
 					return xanLetOk(
 						(sf(xanVcProvePredsOnSt(ens, eenv, stR, genv, alCat("ensures in ", alStr(nm)))))(),
 						xanVcCheckEnsuresOnBrs(
@@ -18756,7 +18800,16 @@ func xanVcCheckEquivBrs2(id1 any, k1 any, brs2 any, retK any, smap any, dmap any
 			return alCons(nil, alCat("Equivalence failed in ", alStr(nm), ": optimized branch type mismatch"))
 		} else {
 			return xanLetOk(
-				(st2b(xanVcCheckRetValue(id2, k2, retK, st2, alCat("opt ", alStr(nm)))))(),
+				(st2b(
+					xanVcCheckRetValue(
+						id2,
+						k2,
+						retK,
+						(!alTruthy(xanValuesKindP(retK))),
+						st2,
+						alCat("opt ", alStr(nm)),
+					),
+				))(),
 				func() any {
 					if alEq(xanStripUtd(k1), alSym("int")) {
 						eqr := xanVcProveIntEq(st2b, id1, id2, alCat("opt equivalence in ", alStr(nm)))
@@ -18842,7 +18895,16 @@ func xanVcCheckEquivBrs1(brs1 any, body2 any, env0 any, gEq any, retK any, smap 
 		k1 := alAt(b1, 1)
 		st1 := alAt(b1, 2)
 		return xanLetOk(
-			(rrng(xanVcCheckRetValue(id1, k1, retK, st1, alCat("orig ", alStr(nm)))))(
+			(rrng(
+				xanVcCheckRetValue(
+					id1,
+					k1,
+					retK,
+					(!alTruthy(xanValuesKindP(retK))),
+					st1,
+					alCat("orig ", alStr(nm)),
+				),
+			))(
 				br2(xanVcEvalProgn(body2, env0, rrng, gEq, retK)),
 				er(xanVcCheckEquivBrs2(id1, k1, br2, retK, smap, dmap, nm, polyOk, 0, 0)),
 			),
@@ -20325,7 +20387,7 @@ func xanStElseOrPatterns() any {
 // Test 14: T7 typing and effect parity ((? T), (tuple ...), future/(future T), 3-arg fn & !e, typed lambda, values + bind/mv-let).
 // !caps: !io
 func xanStT7Types() any {
-	okSrc := alCat("(type MaybeI (? i64))\n", "(type (OptA a) (? a))\n", "(def opt-val ((flag bool) (x i64)) -> (? i64) (if flag x nil))\n", "(def opt-nil () -> (? i64) nil)\n", "(def opt-col-direct ((x (? (? i64)))) -> (? i64) x)\n", "(def opt-col-alias ((x (? MaybeI))) -> (? i64) x)\n", "(def opt-col-param ((x (OptA (OptA i64)))) -> (? i64) x)\n", "(def opt-narrow-if ((x (? i64))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (null x) 0 (if (>= x 0) x 0)))\n", "(def opt-narrow-not ((x (? i64))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (not (null x)) (if (and (>= x 0) (< x 1000)) (+ x 1) 0) 0))\n", "(def opt-narrow-cond ((x (? i64))) -> i64\n", "  (ensures (>= result 0))\n", "  (cond ((null x) 0) ((>= x 0) x) (t 0)))\n", "(def opt-narrow-req ((x (? i64))) -> i64\n", "  (requires (not (null x)))\n", "  (ensures (>= result 0))\n", "  (if (>= x 0) x 0))\n", "(def opt-and-narrow ((x (? i64))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (and (not (null x)) (> x 0)) x 0))\n", "(def opt-req-multi ((x (? i64))) -> i64\n", "  (requires (not (null x)) (>= x 0) (< x 100))\n", "  (ensures (= result (+ x 1)))\n", "  (+ x 1))\n", "(def io-case-shadow ((s sym)) -> i64 !io\n", "  (let ((lambda 1)) (case s (bind lambda) (else 0))))\n", "(def opt-bool-ok ((b (? bool))) -> (? bool)\n", "  (if (null b) nil (if b t nil)))\n", "(def opt-bool-truth ((b (? bool))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (null b) 0 (if b 1 2)))\n", "(def one-val-ok ((x i64)) -> (values i64)\n", "  (requires (and (>= x 0) (< x 100)))\n", "  (ensures (= result (+ x 1)))\n", "  (values (+ x 1)))\n", "(def one-val-lam-ok () -> (fn (i64) (values i64))\n", "  (lambda ((x i64)) -> (values i64) (values x)))\n", "(type PairRet (values i64 str))\n", "(def pair-ret-alias ((x i64)) -> PairRet (values x \"a\"))\n", "(def use-pair-ret-alias ((x i64)) -> i64\n", "  (requires (and (>= x 0) (< x 100)))\n", "  (ensures (= result (+ x 1)))\n", "  (bind ((n i64) (s str)) (pair-ret-alias x) (+ n 1)))\n", "(def (poly-rec-opt a) ((n i64) (x a)) -> (? a)\n", "  (requires (>= n 0))\n", "  (decreases n)\n", "  (if (= n 0) x (poly-rec-opt (- n 1) x)))\n", "(struct SFutOk (f (future i64)))\n", "(data DFutOk (DFOkNone) (DFOkSome (f (future i64))))\n", "(def async-sfut ((s SFutOk)) -> SFutOk !actors s)\n", "(def async-dfut ((d DFutOk)) -> DFutOk !actors d)\n", "(module t7shadow\n", "  (export sh-eff)\n", "  (def sh-eff () -> i64 !io\n", "    (let ((lambda 1) (bind 2) (mv-let 3))\n", "      (+ lambda (+ bind mv-let)))))\n", "(def opt-call-narrow ((flag bool) (x i64)) -> i64\n", "  (requires (and (>= x 0) (< x 100)))\n", "  (ensures (>= result 0))\n", "  (let ((m (opt-val flag x))) (if (null m) 0 m)))\n", "(type IntStr (tuple i64 str))\n", "(def mk-tup ((x i64)) -> IntStr (vec x \"ok\"))\n", "(def mk-tup-lit () -> (tuple i64 str) #(10 \"hi\"))\n", "(def tup-len-vc ((tp (tuple i64 str))) -> i64\n", "  (ensures (= result 2))\n", "  (vec-len tp))\n", "(def tup-len-poly ((tp (tuple i64 str bool))) -> i64\n", "  (ensures (and (= result 3) (= (length tp) 3)))\n", "  (len tp))\n", "(def tup-ref-const ((x i64)) -> i64\n", "  (requires (and (>= x 0) (< x 100)))\n", "  (ensures (= result (+ x 1)))\n", "  (let ((tp (mk-tup x))) (+ (vec-ref tp 0) 1)))\n", "(def tup-ref-param ((tp (tuple i64 str))) -> i64\n", "  (requires (and (>= (vec-ref tp 0) 0) (< (vec-ref tp 0) 100)))\n", "  (ensures (>= result 1))\n", "  (+ (vec-ref tp 0) 1))\n", "(def tup-ref-str ((tp (tuple i64 str))) -> str (vec-ref tp 1))\n", "(def tup-homog-dyn ((tp (tuple i64 i64)) (i i64)) -> i64\n", "  (requires (and (>= i 0) (< i 2)))\n", "  (vec-ref tp i))\n", "(def tup-nested () -> (tuple i64 (tuple i64 str)) (vec 1 (vec 2 \"z\")))\n", "(def tup-opt-slot ((flag bool)) -> (tuple (? i64) str) (vec (if flag 5 nil) \"a\"))\n", "(type FutI (future i64))\n", "(def async-bare ((f future)) -> future !actors f)\n", "(def async-typed ((f (future i64))) -> FutI !actors f)\n", "(def fn-empty-eff ((g (fn (i64) i64 ()))) -> (fn (i64) i64) g)\n", "(def fn-pure-eff ((g (fn (i64) i64 !pure))) -> (fn (i64) i64 ()) g)\n", "(def fn-io-eff ((g (fn (i64) i64 !io))) -> (fn (i64) i64 !io) g)\n", "(def fn-pure-to-io ((g (fn (i64) i64))) -> (fn (i64) i64 !io) g)\n", "(def (id-eff a !e) ((g (fn (a) a !e))) -> (fn (a) a !e) g)\n", "(def- (eff-order !e) ((g (fn (i64) i64 (!e !io)))) -> (fn (i64) i64 (!io !e)) g)\n", "(defun (run-eff a !e) ((g (fn (a) a !e)) (x a)) -> a !e x)\n", "(defun-local (run-io-eff a !e) ((g (fn (a) a (!io !e))) (x a)) -> a (!io !e) (print x) x)\n", "(def mk-adder () -> (fn (i64) i64)\n", "  (lambda ((x i64)) -> i64 (if (and (>= x -1000) (< x 1000)) (+ x 1) 0)))\n", "(def mk-id-lam () -> (fn (i64) i64) (lambda ((x i64)) x))\n", "(def mk-mixed-lam () -> (fn (i64 str) i64) (lambda ((x i64) y) -> i64 x))\n", "(def use-mixed-let () -> i64 (ensures (= result 1)) (let ((g (lambda ((x i64) y) -> i64 x))) 1))\n", "(def mk-thread-lam () -> (fn (i64) i64)\n", "  (lambda ((x i64)) -> i64 (if (and (>= x 0) (< x 100)) (->> x (+ 1)) 0)))\n", "(def pair-val ((x i64)) -> (values i64 str) (values x \"ok\"))\n", "(def use-bind-vc ((x i64)) -> i64\n", "  (requires (and (>= x 0) (< x 100)))\n", "  (ensures (= result (+ x 1)))\n", "  (bind ((n i64) (s str)) (pair-val x) (+ n 1)))\n", "(def use-mvlet-mixed ((x i64)) -> i64\n", "  (requires (and (>= x 0) (< x 100)))\n", "  (ensures (= result (+ x 2)))\n", "  (mv-let (n (s str)) (pair-val x) (->> n (+ 2))))\n", "(def divmod-v ((a i64) (b i64)) -> (values i64 i64)\n", "  (requires (and (> b 0) (>= a 0) (< a 1000)))\n", "  (values (/ a b) (mod a b)))\n", "(def use-divmod ((a i64) (b i64)) -> i64\n", "  (requires (and (> b 0) (< b 100) (>= a 0) (< a 1000)))\n", "  (ensures (= result a))\n", "  (bind ((q i64) (r i64)) (divmod-v a b) (+ (* q b) r)))\n", "(def bind-opt-slot () -> i64\n", "  (ensures (= result 10))\n", "  (bind ((a i64) (b (? i64))) (values 10 nil) (if (null b) a (+ a b))))\n", "(module t7m\n", "  (export NumM wrap-m)\n", "  (type NumM i64)\n", "  (def (eff-m !e) ((g (fn (NumM) NumM !e)) (x NumM)) -> NumM !e x)\n", "  (def wrap-m ((x NumM)) -> (tuple (? NumM) str)\n", "    (bind ((a NumM) (s str)) (values x \"m\")\n", "      (let ((f (lambda ((z NumM)) -> NumM z))) (vec a s)))))\n", "(import t7m :as m7)\n", "(def use-m7 ((x m7/NumM)) -> i64\n", "  (ensures (= result 2))\n", "  (vec-len (m7/wrap-m x)))\n")
+	okSrc := alCat("(type MaybeI (? i64))\n", "(type (OptA a) (? a))\n", "(def opt-val ((flag bool) (x i64)) -> (? i64) (if flag x nil))\n", "(def opt-nil () -> (? i64) nil)\n", "(def opt-col-direct ((x (? (? i64)))) -> (? i64) x)\n", "(def opt-col-alias ((x (? MaybeI))) -> (? i64) x)\n", "(def opt-col-param ((x (OptA (OptA i64)))) -> (? i64) x)\n", "(def opt-narrow-if ((x (? i64))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (null x) 0 (if (>= x 0) x 0)))\n", "(def opt-narrow-not ((x (? i64))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (not (null x)) (if (and (>= x 0) (< x 1000)) (+ x 1) 0) 0))\n", "(def opt-narrow-cond ((x (? i64))) -> i64\n", "  (ensures (>= result 0))\n", "  (cond ((null x) 0) ((>= x 0) x) (t 0)))\n", "(def opt-narrow-req ((x (? i64))) -> i64\n", "  (requires (not (null x)))\n", "  (ensures (>= result 0))\n", "  (if (>= x 0) x 0))\n", "(def opt-and-narrow ((x (? i64))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (and (not (null x)) (> x 0)) x 0))\n", "(def opt-req-multi ((x (? i64))) -> i64\n", "  (requires (not (null x)) (>= x 0) (< x 100))\n", "  (ensures (= result (+ x 1)))\n", "  (+ x 1))\n", "(def io-case-shadow ((s sym)) -> i64 !io\n", "  (let ((lambda 1)) (case s (bind lambda) (else 0))))\n", "(def opt-bool-ok ((b (? bool))) -> (? bool)\n", "  (if (null b) nil (if b t nil)))\n", "(def opt-bool-truth ((b (? bool))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (null b) 0 (if b 1 2)))\n", "(def one-val-ok ((x i64)) -> (values i64)\n", "  (requires (and (>= x 0) (< x 100)))\n", "  (ensures (= result (+ x 1)))\n", "  (values (+ x 1)))\n", "(def one-val-lam-ok () -> (fn (i64) (values i64))\n", "  (lambda ((x i64)) -> (values i64) (values x)))\n", "(type PairRet (values i64 str))\n", "(def pair-ret-alias ((x i64)) -> PairRet (values x \"a\"))\n", "(def use-pair-ret-alias ((x i64)) -> i64\n", "  (requires (and (>= x 0) (< x 100)))\n", "  (ensures (= result (+ x 1)))\n", "  (bind ((n i64) (s str)) (pair-ret-alias x) (+ n 1)))\n", "(def (poly-rec-opt a) ((n i64) (x a)) -> (? a)\n", "  (requires (>= n 0))\n", "  (decreases n)\n", "  (if (= n 0) x (poly-rec-opt (- n 1) x)))\n", "(struct SFutOk (f (future i64)))\n", "(data DFutOk (DFOkNone) (DFOkSome (f (future i64))))\n", "(def async-sfut ((s SFutOk)) -> SFutOk !actors s)\n", "(def async-dfut ((d DFutOk)) -> DFutOk !actors d)\n", "(module t7shadow\n", "  (export sh-eff)\n", "  (def sh-eff () -> i64 !io\n", "    (let ((lambda 1) (bind 2) (mv-let 3))\n", "      (+ lambda (+ bind mv-let)))))\n", "(def opt-call-narrow ((flag bool) (x i64)) -> i64\n", "  (requires (and (>= x 0) (< x 100)))\n", "  (ensures (>= result 0))\n", "  (let ((m (opt-val flag x))) (if (null m) 0 m)))\n", "(type IntStr (tuple i64 str))\n", "(def mk-tup ((x i64)) -> IntStr (vec x \"ok\"))\n", "(def mk-tup-lit () -> (tuple i64 str) #(10 \"hi\"))\n", "(def tup-len-vc ((tp (tuple i64 str))) -> i64\n", "  (ensures (= result 2))\n", "  (vec-len tp))\n", "(def tup-len-poly ((tp (tuple i64 str bool))) -> i64\n", "  (ensures (and (= result 3) (= (length tp) 3)))\n", "  (len tp))\n", "(def tup-ref-const ((x i64)) -> i64\n", "  (requires (and (>= x 0) (< x 100)))\n", "  (ensures (= result (+ x 1)))\n", "  (let ((tp (mk-tup x))) (+ (vec-ref tp 0) 1)))\n", "(def tup-ref-param ((tp (tuple i64 str))) -> i64\n", "  (requires (and (>= (vec-ref tp 0) 0) (< (vec-ref tp 0) 100)))\n", "  (ensures (>= result 1))\n", "  (+ (vec-ref tp 0) 1))\n", "(def tup-ref-str ((tp (tuple i64 str))) -> str (vec-ref tp 1))\n", "(def tup-homog-dyn ((tp (tuple i64 i64)) (i i64)) -> i64\n", "  (requires (and (>= i 0) (< i 2)))\n", "  (vec-ref tp i))\n", "(def tup-nested () -> (tuple i64 (tuple i64 str)) (vec 1 (vec 2 \"z\")))\n", "(def tup-opt-slot ((flag bool)) -> (tuple (? i64) str) (vec (if flag 5 nil) \"a\"))\n", "(type FutI (future i64))\n", "(def async-bare ((f future)) -> future !actors f)\n", "(def async-typed ((f (future i64))) -> FutI !actors f)\n", "(def fn-empty-eff ((g (fn (i64) i64 ()))) -> (fn (i64) i64) g)\n", "(def fn-pure-eff ((g (fn (i64) i64 !pure))) -> (fn (i64) i64 ()) g)\n", "(def fn-io-eff ((g (fn (i64) i64 !io))) -> (fn (i64) i64 !io) g)\n", "(def fn-pure-to-io ((g (fn (i64) i64))) -> (fn (i64) i64 !io) g)\n", "(def (id-eff a !e) ((g (fn (a) a !e))) -> (fn (a) a !e) g)\n", "(def- (eff-order !e) ((g (fn (i64) i64 (!e !io)))) -> (fn (i64) i64 (!io !e)) g)\n", "(defun (run-eff a !e) ((g (fn (a) a !e)) (x a)) -> a !e x)\n", "(defun-local (run-io-eff a !e) ((g (fn (a) a (!io !e))) (x a)) -> a (!io !e) (print x) x)\n", "(def mk-adder () -> (fn (i64) i64)\n", "  (lambda ((x i64)) -> i64 (if (and (>= x -1000) (< x 1000)) (+ x 1) 0)))\n", "(def mk-id-lam () -> (fn (i64) i64) (lambda ((x i64)) x))\n", "(def mk-mixed-lam () -> (fn (i64 str) i64) (lambda ((x i64) y) -> i64 x))\n", "(def use-mixed-let () -> i64 (ensures (= result 1)) (let ((g (lambda ((x i64) y) -> i64 x))) 1))\n", "(def mk-thread-lam () -> (fn (i64) i64)\n", "  (lambda ((x i64)) -> i64 (if (and (>= x 0) (< x 100)) (->> x (+ 1)) 0)))\n", "(def pair-val ((x i64)) -> (values i64 str) (values x \"ok\"))\n", "(def use-bind-vc ((x i64)) -> i64\n", "  (requires (and (>= x 0) (< x 100)))\n", "  (ensures (= result (+ x 1)))\n", "  (bind ((n i64) (s str)) (pair-val x) (+ n 1)))\n", "(def use-mvlet-mixed ((x i64)) -> i64\n", "  (requires (and (>= x 0) (< x 100)))\n", "  (ensures (= result (+ x 2)))\n", "  (mv-let (n (s str)) (pair-val x) (->> n (+ 2))))\n", "(def divmod-v ((a i64) (b i64)) -> (values i64 i64)\n", "  (requires (and (> b 0) (>= a 0) (< a 1000)))\n", "  (values (/ a b) (mod a b)))\n", "(def use-divmod ((a i64) (b i64)) -> i64\n", "  (requires (and (> b 0) (< b 100) (>= a 0) (< a 1000)))\n", "  (ensures (= result a))\n", "  (bind ((q i64) (r i64)) (divmod-v a b) (+ (* q b) r)))\n", "(def bind-opt-slot () -> i64\n", "  (ensures (= result 10))\n", "  (bind ((a i64) (b (? i64))) (values 10 nil) (if (null b) a (+ a b))))\n", "(def cond-opt-fall ((x i64)) -> ((? i64) (or (null result) (> result 0)))\n", "  (cond ((> x 0) x)))\n", "(module t7m\n", "  (export NumM wrap-m)\n", "  (type NumM i64)\n", "  (def (eff-m !e) ((g (fn (NumM) NumM !e)) (x NumM)) -> NumM !e x)\n", "  (def wrap-m ((x NumM)) -> (tuple (? NumM) str)\n", "    (bind ((a NumM) (s str)) (values x \"m\")\n", "      (let ((f (lambda ((z NumM)) -> NumM z))) (vec a s)))))\n", "(import t7m :as m7)\n", "(def use-m7 ((x m7/NumM)) -> i64\n", "  (ensures (= result 2))\n", "  (vec-len (m7/wrap-m x)))\n")
 	okR := xanVerifySource(okSrc)
 	badSrcs := []any{
 		"(def bad ((x ?)) -> i64 0)",
@@ -20483,6 +20545,10 @@ func xanStT7Types() any {
 		"(def m3-eff-bare () -> i64 !io (let ((g (lambda ((x i64)) -> !vec x))) 0))",
 		"(def m3-eff-param () -> i64 !io (let ((g (lambda ((x i64)) -> (!vec i64) x))) 0))",
 		"(type UV (!vec i64)) (def m3-eff-alias () -> i64 !io (let ((g (lambda ((x i64)) -> UV x))) 0))",
+		"(def launder-v1 ((v (vec i64))) -> (values i64) (vec-get-or v 0 0)) (def bad-v1 ((v (vec i64))) -> (i64 (= result 0)) (if (> (launder-v1 v) 1152921504606846975) 1 0))",
+		"(def launder-mv ((n i64) (v (vec i64))) -> (values i64 i64) (requires (>= n 0)) (decreases n) (if (= n 0) (values (vec-get-or v 0 0) 0) (launder-mv (- n 1) v))) (def bad-mv ((v (vec i64))) -> (i64 (= result 0)) (bind ((x i64) (y i64)) (launder-mv 0 v) (if (> x 1152921504606846975) 1 0)))",
+		"(def bad-lam-unann-param () -> (fn (i64) i64) (lambda (x) -> i64 (if (> x 1152921504606846975) (/ 1 0) 0)))",
+		"(def bad-lam-unann-ret ((v (vec i64))) -> (fn () i64) (lambda () (vec-get-or v 0 0)))",
 	}
 	badR := xanStAllRejected(badSrcs, 0)
 	eqM1 := xanVerifyOptEquiv(
