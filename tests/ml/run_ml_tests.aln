@@ -497,7 +497,7 @@
        "      \"M7_PURE_CAPS_NONE_OK\"\n"
        "      (error \"m7 pure probe failed\"))))\n"))
 
-;; Run the M7 suite: --caps none purity check on all 7 pure M7/Track 3 modules plus all 4 M7 tests across all modes.
+;; Run the M7 suite: --caps none purity check on all 7 pure M7/Track 3 modules plus all 4 M7 tests and the GPT-2 LoRA demo across all modes.
 (def run-m7 (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
   (let* ((probe-path (sh/path-join tmp-dir "m7_pure_probe.aln"))
          (wr (sh/write-atomic probe-path (m7-pure-probe-src) 384)))
@@ -532,6 +532,13 @@
         "tests/ml/m7_track3_test.aln"
         nil
         "M7_TRACK3_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m7_audit_r15_test"
+        "tests/ml/m7_audit_r15_test.aln"
+        nil
+        "M7_AUDIT_R15_ALL_PASSED"
         (ml-modes))
       (run-modes repo-dir
         alien

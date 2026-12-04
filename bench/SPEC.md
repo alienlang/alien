@@ -10,6 +10,12 @@ All 6 implementations (`mini_alien.aln`, `mini_alien.py`, `mini_alien.c`, `mini_
 <bin> live-codegen <n-funcs> <iters-per-func>
 ```
 
+The first three Alien workloads run from an ordinary compiled binary. For `live-codegen`, use the compiler-linked ELF that [`run_bench.aln`](run_bench.aln) builds; a plain `alien --file ... --out-elf ...` build does not embed the JIT compiler. To run the one-shot Alien arm from the repository root:
+
+```bash
+build/alien-compiler --jit-aln bench/mini_alien.aln --call bm-live-codegen --args '(20 50000)' --raw
+```
+
 ## Exact Output Formats & Semantics
 
 ### 1. `parse-audit <aln-file>`
@@ -41,7 +47,7 @@ All 6 implementations (`mini_alien.aln`, `mini_alien.py`, `mini_alien.c`, `mini_
 ### 3. `parallel-batch <repo-root> <workers>`
 - Fixed 14-file list repeated 4 times (`56` jobs total):
   `src/xa_ir_asm.aln`, `src/xa_stdlib.aln`, `src/xa_stdlib_embed.aln`, `src/xa_air.aln`, `src/xa_air_lower.aln`, `src/xa_air_rt_w1_data.aln`, `src/xa_be_x64.aln`, `src/xa_be_a64.aln`, `src/xa_comp_analysis.aln`, `src/xa_comp_mod.aln`, `tools/xa_cli.aln`, `tools/xa_xao_linker.aln`, `tools/xa_eval_ext.aln`, `tools/xa_self_test.aln`.
-- Dispatch all 56 jobs across `<workers>` true OS-level parallel workers (Alien `spawn`, Python `ProcessPoolExecutor`, C `pthreads`, Rust `std::thread::scope`, Go goroutines with `sync.WaitGroup` + `atomic.Int64`, Erlang BEAM `spawn_link` process pool).
+- Dispatch all 56 jobs across parallel workers (Alien's persistent work-stealing `pmap` pool, Python `ProcessPoolExecutor`, C `pthreads`, Rust scoped threads, Go goroutines with `sync.WaitGroup` + `atomic.Int64`, Erlang BEAM `spawn_link` process pool). For Alien, `<workers>` selects the serial path at `1` or below and the runtime-managed pool otherwise; it does not set that pool's size.
 - **Erlang scheduler fairness (`+S 4:4`)**: The harness compiles (`ERL_AFLAGS="+S 4:4" erlc ...`) and runs (`erl +S 4:4 -noshell ...`) Erlang with 4 BEAM schedulers online so BEAM does not pay an artificial startup/coordination tax spawning 100+ idle schedulers on high-vCPU hosts, while matching the 4-worker concurrency of `parallel-batch`.
 - Each worker reads the file, parses all S-expressions, counts `(defuns, forms, nodes)` using the exact `count_nodes` rule above.
 - Sum across all 56 jobs and print exact line:

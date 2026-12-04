@@ -783,12 +783,91 @@
           (t (err (cat "air_ptx: unsupported statement form: " (str hd))))))))
 
   ;; ---------------------------------------------------------------------------
+  ;; par-for composition rules (a grid-stride loop has no grid-wide barrier)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Counts par-for forms outside par-for bodies as (cons count under-while-p) for the composition rules.
+  (def- pf-count-forms ((forms any) (in-while bool) (acc (pair i64 bool))) -> (pair i64 bool)
+    (if (not (pairp forms))
+      acc
+      (let ((f (car forms)))
+        (pf-count-forms (cdr forms)
+                        in-while
+                        (cond
+                          ((not (and (pairp f) (proper-list-p f))) acc)
+                          ((eq (car f) 'par-for) (cons (fx+ (car acc) 1) (or (cdr acc) in-while)))
+                          ((eq (car f) 'while) (pf-count-forms (cdr f) t acc))
+                          (t (pf-count-forms f in-while acc)))))))
+
+  ;; Returns the first par-for form in forms (not descending into par-for bodies), or nil.
+  (def- pf-find ((forms any)) -> any
+    (if (not (pairp forms))
+      nil
+      (let* ((f (car forms))
+             (hit (cond
+                    ((not (and (pairp f) (proper-list-p f))) nil)
+                    ((eq (car f) 'par-for) f)
+                    (t (pf-find f)))))
+        (if (null hit) (pf-find (cdr forms)) hit))))
+
+  ;; Collects the slice names a par-for body writes (put!/atomic-add) and flags any (return) inside it.
+  (def- pf-body-scan ((forms any) (acc (pair any bool))) -> (pair any bool)
+    (if (not (pairp forms))
+      acc
+      (let ((f (car forms)))
+        (pf-body-scan (cdr forms)
+                      (cond
+                        ((not (and (pairp f) (proper-list-p f))) acc)
+                        ((and (eq (car f) 'return) (null (cdr f))) (cons (car acc) t))
+                        ((and (or (eq (car f) 'put!) (eq (car f) 'atomic-add))
+                              (pairp (cdr f))
+                              (symbolp (cadr f)))
+                         (pf-body-scan (cddr f) (cons (put (car acc) (str (cadr f)) t) (cdr acc))))
+                        (t (pf-body-scan f acc)))))))
+
+  ;; Rejects global writes, and reads of slices the par-for writes, outside the par-for body.
+  ;; Every GPU thread runs that code, so such writes repeat per thread and such reads race.
+  (def- pf-outside-check ((forms any) (written any)) -> (pair sym any)
+    (if (not (pairp forms))
+      (ok t)
+      (let* ((f (car forms))
+             (r (cond
+                  ((not (and (pairp f) (proper-list-p f))) (ok t))
+                  ((eq (car f) 'par-for)
+                   (if (pairp (cdr f)) (pf-outside-check (list (cadr f)) written) (ok t)))
+                  ((or (eq (car f) 'put!) (eq (car f) 'atomic-add))
+                   (err (cat "air_ptx: " (str (car f))
+                             " outside the par-for body would run once per GPU thread; move it into the par-for")))
+                  ((and (eq (car f) 'at) (pairp (cdr f)) (symbolp (cadr f)) (has written (str (cadr f))))
+                   (err (cat "air_ptx: reading slice " (str (cadr f))
+                             " outside the par-for races with the par-for writes to it (no grid-wide barrier)")))
+                  (t (pf-outside-check f written)))))
+        (if (not (ok-p r)) r (pf-outside-check (cdr forms) written)))))
+
+  ;; Enforces the grid-stride composition rules on a routine body, returning (ok t) or (err msg):
+  ;; at most one par-for, never under while, no return inside it, and no conflicting code around it.
+  (def- pf-composition-check ((forms any)) -> (pair sym any)
+    (let ((cnt (pf-count-forms forms nil (cons 0 nil))))
+      (cond
+        ((fx= (car cnt) 0) (ok t))
+        ((fx> (car cnt) 1)
+         (err "air_ptx: a routine may contain at most one par-for: consecutive grid-stride loops need a grid-wide barrier between them"))
+        ((cdr cnt)
+         (err "air_ptx: par-for inside while is not supported: every iteration needs a grid-wide barrier"))
+        (t
+         (let* ((pf (pf-find forms))
+                (scan (pf-body-scan (cddr pf) (cons (map) nil))))
+           (if (cdr scan)
+             (err "air_ptx: return inside a par-for body is not supported: it would skip the thread's remaining grid-stride iterations")
+             (pf-outside-check forms (car scan))))))))
+
+  ;; ---------------------------------------------------------------------------
   ;; Public entry points
   ;; ---------------------------------------------------------------------------
 
   ;; Lowers a Typed Alien-S / AIR-L (routine name (params...) body...) into a verified GirKernel.
-  ;; Parallel (par-for ...) routines use the x grid on the y=z=0 plane. Sequential
-  ;; routines lower to lane-0 single-thread GPU kernels.
+  ;; Parallel routines lower to one coalesced grid-stride par-for on the x grid of the y=z=0 plane
+  ;; (all global writes inside it); sequential routines lower to lane-0 single-thread GPU kernels.
   (def air-routine->gir ((form any) (block-size i64)) -> (pair sym any)
     (cond
       ((or (not (numberp block-size)) (fx<= block-size 0) (fx> block-size 1024))
@@ -808,7 +887,8 @@
            (let* ((gparams (car (cdr pr)))
                   (tenv (cdr (cdr pr)))
                   (body-forms (cddr (cdr form)))
-                  (br (lower-stmt-list tenv body-forms nil 0 nil nil)))
+                  (pc (pf-composition-check body-forms))
+                  (br (if (ok-p pc) (lower-stmt-list tenv body-forms nil 0 nil nil) pc)))
              (if (not (ok-p br))
                br
                (let* ((binfo (cdr br))

@@ -10567,13 +10567,18 @@ pub fn xa_be_a64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids:
         let abn_succs = abn_edges_m.get(i);
         let succs = xa_air_ra_iset_from_list(xa_append_fast(abn_succs, xa_append_fast(head(hcase_refs), head(trefs))));
         let ecs = xa_append_fast(tail(hcase_refs), tail(trefs));
+        let ce_targets = if (!((body_fmask & 64) == 0)) {
+            xa_air_ra_bridge_catch_enters_insts(insts, 0, ni, bmap, None)
+        } else {
+            None
+        };
         let blk_catch = if al_truthy(handler_p) {
             handler_p
         } else {
             (if (!((all_fmask & 192) == 0)) { true } else { cret_p })
         };
         let blk_sp = (if al_truthy(blk_catch) { blk_catch } else { (!((all_fmask & 1) == 0)) });
-        let mblk = xa_air_ra_mk_mblk_h(i, bname, cold_p, handler_p, params, minsts, succs, ecs);
+        let mblk = xa_air_ra_mk_mblk_hc(i, bname, cold_p, handler_p, params, minsts, succs, ecs, ce_targets);
         xa_be_a64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, clo_self_vids, cons(mblk, blk_acc), (if al_truthy(sp_p) { sp_p } else { blk_sp }), (if al_truthy(catch_p) { catch_p } else { blk_catch }))
     }
 }

@@ -5,7 +5,7 @@
 ;;; and nested Siskind-Pearlmutter closures.
 
 (module exp.ml.autograd
-  (import exp.str :as s)
+  (import exp.ml.pytree_keys :as keys)
   (import exp.ml.num :as num)
   (import exp.ml.shape :as sh)
   (import exp.ml.tensor :as ten)
@@ -55,26 +55,6 @@
       seg
       (cat prefix (cat "/" seg))))
 
-  ;; Builds a sorted list of string keys and a map from string key to original map key.
-  (def- sorted-map-keys ((m any)) -> (pair (list str) any)
-    (let* ((raw-ks (map-keys m))
-           (pair-res (build-key-lookup raw-ks '() (map)))
-           (str-ks (s/sort-strings (car pair-res)))
-           (lookup (cdr pair-res)))
-      (cons str-ks lookup)))
-
-  ;; Populates the list of type-prefixed stringified keys and lookup map from raw map keys.
-  (def- build-key-lookup ((ks (list any)) (str-ks (list str)) (lookup any)) -> (pair (list str) any)
-    (if (null ks)
-      (cons str-ks lookup)
-      (let* ((k (car ks))
-             (ks-str (cond
-                       ((stringp k) (cat "S:" k))
-                       ((symbolp k) (cat "Y:" (str k)))
-                       ((numberp k) (cat "I:" (str k)))
-                       (t (cat "O:" (format-sexp k))))))
-        (build-key-lookup (cdr ks) (cons ks-str str-ks) (put lookup ks-str k)))))
-
   ;; Returns t iff dtype is a floating-point tensor dtype.
   (def- float-dtype-p ((dt sym)) -> bool
     (or (eq dt 'f32) (eq dt 'f64) (eq dt 'bf16) (eq dt 'f16)))
@@ -91,8 +71,7 @@
       ((null x)
        acc)
       ((mapp x)
-       (let* ((sk (sorted-map-keys x)))
-         (leaves-map-loop x (car sk) (cdr sk) path acc)))
+       (leaves-map-loop x (keys/pytree-map-entries x) path acc))
       ((vecp x)
        (leaves-vec-loop x 0 (len x) path acc))
       ((pairp x)
@@ -103,14 +82,12 @@
       (t acc)))
 
   ;; Collects leaves from a map in sorted string key order.
-  (def- leaves-map-loop ((m any) (ks (list str)) (lookup any) (path str) (acc (list (pair str ten/Tensor)))) -> (list (pair str ten/Tensor))
-    (if (null ks)
+  (def- leaves-map-loop ((m any) (entries (list (pair str any))) (path str) (acc (list (pair str ten/Tensor)))) -> (list (pair str ten/Tensor))
+    (if (null entries)
       acc
-      (let* ((kstr (car ks))
-             (orig-k (get lookup kstr))
-             (seg (cat "m" (cat (str (len kstr)) (cat ":" kstr))))
-             (acc1 (leaves-with-paths-loop (get m orig-k) (join-path path seg) acc)))
-        (leaves-map-loop m (cdr ks) lookup path acc1))))
+      (let* ((entry (car entries))
+             (acc1 (leaves-with-paths-loop (get m (cdr entry)) (join-path path (car entry)) acc)))
+        (leaves-map-loop m (cdr entries) path acc1))))
 
   ;; Collects leaves from a vector in index order.
   (def- leaves-vec-loop ((v any) (i i64) (n i64) (path str) (acc (list (pair str ten/Tensor)))) -> (list (pair str ten/Tensor))
@@ -126,7 +103,7 @@
       (let* ((acc1 (leaves-with-paths-loop (car xs) (join-path path (cat "l" (str i))) acc)))
         (leaves-list-loop (cdr xs) (fx+ i 1) path acc1))))
 
-  ;; Returns all leaf Tensors paired with their canonical dotted paths.
+  ;; Returns all leaf Tensors paired with their canonical slash-delimited paths.
   (def tree-leaves-with-paths ((tree any)) -> (list (pair str ten/Tensor))
     (reverse (leaves-with-paths-loop tree "" '())))
 
@@ -148,8 +125,7 @@
       ((null x)
        nil)
       ((mapp x)
-       (let* ((sk (sorted-map-keys x)))
-         (map-map-loop f x (car sk) (cdr sk) path (map))))
+       (map-map-loop f x (keys/pytree-map-entries x) path (map)))
       ((vecp x)
        (apply vec (reverse (map-vec-loop f x 0 (len x) path '()))))
       ((pairp x)
@@ -160,14 +136,13 @@
       (t x)))
 
   ;; Maps f over map entries in sorted key order, preserving original keys.
-  (def- (map-map-loop !e) ((f (fn (str ten/Tensor) any !e)) (m any) (ks (list str)) (lookup any) (path str) (acc any)) -> any !e
-    (if (null ks)
+  (def- (map-map-loop !e) ((f (fn (str ten/Tensor) any !e)) (m any) (entries (list (pair str any))) (path str) (acc any)) -> any !e
+    (if (null entries)
       acc
-      (let* ((kstr (car ks))
-             (orig-k (get lookup kstr))
-             (seg (cat "m" (cat (str (len kstr)) (cat ":" kstr))))
-             (nv (tree-map-with-path-loop f (get m orig-k) (join-path path seg))))
-        (map-map-loop f m (cdr ks) lookup path (put acc orig-k nv)))))
+      (let* ((entry (car entries))
+             (orig-k (cdr entry))
+             (nv (tree-map-with-path-loop f (get m orig-k) (join-path path (car entry)))))
+        (map-map-loop f m (cdr entries) path (put acc orig-k nv)))))
 
   ;; Maps f over vector elements in index order, collecting reversed results.
   (def- (map-vec-loop !e) ((f (fn (str ten/Tensor) any !e)) (v any) (i i64) (n i64) (path str) (acc (list any))) -> (list any) !e
@@ -192,15 +167,14 @@
     (tree-map-with-path-loop (lambda ((_p str) (leaf ten/Tensor)) -> any (f leaf)) tree ""))
 
   ;; Zips two structurally identical maps in sorted key order with f.
-  (def- (map2-map-loop !e) ((f (fn (ten/Tensor ten/Tensor) any !e)) (a any) (b any) (ks (list str)) (lookup any) (acc any)) -> any !e
-    (if (null ks)
+  (def- (map2-map-loop !e) ((f (fn (ten/Tensor ten/Tensor) any !e)) (a any) (b any) (entries (list (pair str any))) (acc any)) -> any !e
+    (if (null entries)
       acc
-      (let* ((kstr (car ks))
-             (orig-k (get lookup kstr)))
+      (let ((orig-k (cdr (car entries))))
         (if (not (has b orig-k))
           (error "tree-map2: map key mismatch")
-          (let* ((nv (tree-map2 f (get a orig-k) (get b orig-k))))
-            (map2-map-loop f a b (cdr ks) lookup (put acc orig-k nv)))))))
+          (let ((nv (tree-map2 f (get a orig-k) (get b orig-k))))
+            (map2-map-loop f a b (cdr entries) (put acc orig-k nv)))))))
 
   ;; Zips two equal-length vectors elementwise with f, collecting reversed results.
   (def- (map2-vec-loop !e) ((f (fn (ten/Tensor ten/Tensor) any !e)) (a any) (b any) (i i64) (n i64) (acc (list any))) -> (list any) !e
@@ -223,12 +197,9 @@
       ((and (null a) (null b))
        nil)
       ((and (mapp a) (mapp b))
-       (let* ((ka (map-keys a))
-              (kb (map-keys b)))
-         (if (not (fx= (length ka) (length kb)))
-           (error "tree-map2: map size mismatch")
-           (let* ((sk (sorted-map-keys a)))
-             (map2-map-loop f a b (car sk) (cdr sk) (map))))))
+       (if (not (fx= (map-len a) (map-len b)))
+         (error "tree-map2: map size mismatch")
+         (map2-map-loop f a b (keys/pytree-map-entries a) (map))))
       ((and (vecp a) (vecp b))
        (let* ((na (len a))
               (nb (len b)))

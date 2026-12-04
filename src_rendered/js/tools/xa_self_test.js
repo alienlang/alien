@@ -13144,6 +13144,14 @@ function xatP15bSrc() {
       "    (if (< (let ((b w)) b) y) (f64+ w (f64 1)) (f64+ w (f64 2)))))",
       "(def p15b-f64-only ()",
       "  (f64->int (p15-f64-loop 0 3000 (f64 0))))",
+      "(def p15-g64-k (x y z n)",
+      "  (if (fx<= n 0) (f64+ x (f64* y z))",
+      "    (p15-g64-k (f64+ x (f64/ (f64 1) (f64 8))) (f64+ y (f64/ (f64 1) (f64 4))) z (fx- n 1))))",
+      "(def p15-g64-loop (i n acc)",
+      "  (if (fx>= i n) acc",
+      "    (p15-g64-loop (fx+ i 1) n (p15-g64-k acc (f64/ (f64 1) (f64 2)) (f64/ (f64 1) (f64 2)) 3))))",
+      "(def p15b-f64-boxed ()",
+      "  (f64->int (p15-g64-loop 0 3000 (f64 0))))",
       "(def p15b-run () (!actors !try)",
       "  (let ((tle (xa-try (lambda () (p15-f64-le-trap (f64 -3) (vec 1 2 3))))))",
       "    (list (f64->int (p15-f64-loop 0 3000 (f64 0)))",
@@ -13388,8 +13396,8 @@ function xatCheckP15a(comp, td) {
 }
 
 /**
- * Phase 16B: verify `$f64` ABI + SRA parity and assert -O2 keeps `p15b-f64-only` `ALLOC_BYTES` under a tenth of the
- * boxed baseline (the larger of -O1 and 50000 B, ~16 B per boxed f64 over 3000 iterations; AIR -O1 may already unbox).
+ * Phase 16B: verify `$f64` ABI + SRA parity and assert the typed `p15b-f64-only` loop allocates >10x less than its
+ * untyped boxed twin `p15b-f64-boxed` at both -O1 and -O2 (AIR applies the unboxed `f64` internal ABI at -O1 too).
  */
 /** @caps (!io !fs !exec) */
 function xatCheckP15b(comp, td) {
@@ -13402,17 +13410,26 @@ function xatCheckP15b(comp, td) {
   } else {
     const bp1 = xatPathJoin(td, "p15b_f64_sra_o1_elf");
     const bp2 = xatPathJoin(td, "p15b_f64_sra_o2_elf");
-    const [e1, _g1, ab1, _o1, _er1] = xatRunEnvStats(bp1, ["--call", "p15b-f64-only"], "Phase15B -O1 f64abi alloc");
+    const [e1, _g1, ab1, o1, _er1] = xatRunEnvStats(bp1, ["--call", "p15b-f64-only"], "Phase15B -O1 f64abi alloc");
     if ((!(e1 === null))) {
       return [e1, 0n];
     } else {
-      const [e2, _g2, ab2, _o2, _er2] = xatRunEnvStats(bp2, ["--call", "p15b-f64-only"], "Phase15B -O2 f64abi alloc");
+      const [e2, _g2, ab2, o2, _er2] = xatRunEnvStats(bp2, ["--call", "p15b-f64-only"], "Phase15B -O2 f64abi alloc");
       if ((!(e2 === null))) {
         return [e2, 0n];
-      } else if ((al_wrap((ab2 * 10n)) >= ((ab1 > 50000n) ? ab1 : 50000n))) {
-        return [("Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=" + String(ab1) + " vs O2 ALLOC_BYTES=" + String(ab2)), 0n];
       } else {
-        return [null, gc];
+        const [e3, _g3, abb, ob, _er3] = xatRunEnvStats(bp2, ["--call", "p15b-f64-boxed"], "Phase15B -O2 boxed f64 alloc");
+        if ((!(e3 === null))) {
+          return [e3, 0n];
+        } else if ((!(al_equal(xatTrim(o1), "3000") &&
+          al_equal(xatTrim(o2), "3000") &&
+          al_equal(xatTrim(ob), "3000")))) {
+          return [("Phase15B $f64 ABI result mismatch: O1=" + xatTrim(o1) + " O2=" + xatTrim(o2) + " boxed=" + xatTrim(ob) + " (expected 3000)"), 0n];
+        } else if (((abb < 50000n) || (al_wrap((ab1 * 10n)) >= abb) || (al_wrap((ab2 * 10n)) >= abb))) {
+          return [("Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=" + String(ab1) + " O2 ALLOC_BYTES=" + String(ab2) + " vs boxed ALLOC_BYTES=" + String(abb)), 0n];
+        } else {
+          return [null, gc];
+        }
       }
     }
   }
