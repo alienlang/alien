@@ -74,11 +74,11 @@
     (xa-peephole-o2 ir-list)
     (xa-peephole-for-mod ir-list cmod)))
 
-;; Run post-RA preemption CFG verification on one user function IR list when preempt-p is truthy.
+;; Verify post-RA CFG directly on the numeric peephole output; the public entry still normalizes symbolic fixtures.
 (def- xa-acr-c-verify-user-ir (fname ir-list jtbl-map preempt-p)
   (if (null preempt-p)
     t
-    (let ((vr (xa-acr-verify-post-ra-cfg-opts fname ir-list jtbl-map)))
+    (let ((vr (xa-acr-verify-post-ra-cfg-norm fname ir-list jtbl-map)))
       (if (and (pairp vr) (car vr))
         t
         (error (cat "acr-compile: post-RA CFG verification failed in " fname))))))
@@ -91,15 +91,16 @@
     acc
     (let* ((ins (car ir-list))
            (op (if (pairp ins) (car ins) -1))
-           (add (cond
-                  ((or (equal op 18) (equal op 20)) 8)
-                  ((and (equal op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (> (nth 2 ins) 0)) (nth 2 ins))
-                  ((and (equal op 11) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (< (nth 2 ins) 0)) (- 0 (nth 2 ins)))
-                  ((and (equal op 14) (equal (nth 1 ins) 4) (equal (nth 2 ins) 4)
-                        (numberp (nth 3 ins)) (< (nth 3 ins) 0))
-                   (- 0 (nth 3 ins)))
-                  ((and (equal op 31) (equal (nth 1 ins) 4)) 16)
-                  (t 0))))
+           (add (case op
+                  ((18 20) 8)
+                  (12 (let ((k (nth 2 ins)))
+                        (if (and (equal (nth 1 ins) 4) (numberp k) (> k 0)) k 0)))
+                  (11 (let ((k (nth 2 ins)))
+                        (if (and (equal (nth 1 ins) 4) (numberp k) (< k 0)) (- 0 k) 0)))
+                  (14 (let ((k (nth 3 ins)))
+                        (if (and (equal (nth 1 ins) 4) (equal (nth 2 ins) 4) (numberp k) (< k 0)) (- 0 k) 0)))
+                  (31 (if (equal (nth 1 ins) 4) 16 0))
+                  (else 0))))
       (xa-acr-c-frame-bytes (cdr ir-list) (+ acc add)))))
 
 ;; Larger of the running maximum frame claim `mf` and the claim of one compiled function IR list.
@@ -107,51 +108,38 @@
   (let ((fb (xa-acr-c-frame-bytes ir-list 8)))
     (if (> fb mf) fb mf)))
 
-;; Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-;; peephole-optimize, and stream into sst; returns (cmod sst max-frame-bytes).
+;; Compile and check one function before handing IR to either assembler path.
+(def- xa-acr-c-compile-one (afn fn-lbl-map data-map cmod o2-p preempt-p)
+  (let* ((old-data (xa-cmod-xcmdata cmod))
+         (res (xa-be-x64-compile-fn afn fn-lbl-map data-map cmod nil)))
+    (if (xa-air-err-p res)
+      (error (cdr res))
+      (let* ((payload (cdr res))
+             (new-cmod (nth 1 payload))
+             (opt (xa-acr-c-peephole (car payload) new-cmod o2-p))
+             (jtbl-map (if preempt-p
+                         (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
+                         nil)))
+        (xa-acr-c-verify-user-ir (xa-air-fn-name afn) opt jtbl-map preempt-p)
+        (cons opt (xa-par-reset-code new-cmod))))))
+
+;; Stream checked non-top user definitions, retaining their maximum frame claim.
 (def- xa-acr-c-compile-user-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p sst mf)
   (if (null funcs)
     (list cmod sst mf)
-    (let* ((afn (car funcs))
-           (fname (xa-air-fn-name afn))
-           (old-data (xa-cmod-xcmdata cmod))
-           (res (xa-be-x64-compile-fn afn fn-lbl-map data-map cmod nil)))
-      (if (xa-air-err-p res)
-        (error (cdr res))
-        (let* ((payload (cdr res))
-               (ir-list (nth 0 payload))
-               (new-cmod (nth 1 payload))
-               (opt (xa-acr-c-peephole ir-list new-cmod o2-p))
-               (jtbl-map (if preempt-p
-                           (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
-                           nil)))
-          (xa-acr-c-verify-user-ir fname opt jtbl-map preempt-p)
-          (xa-acr-c-compile-user-fns (cdr funcs) fn-lbl-map data-map
-            (xa-cmod-upd new-cmod :code nil) o2-p preempt-p
-            (xa-stream-add-fn-ir opt 4194304 sst) (xa-acr-c-max-frame mf opt)))))))
+    (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p))
+           (ir (car r)))
+      (xa-acr-c-compile-user-fns (cdr funcs) fn-lbl-map data-map (cdr r) o2-p preempt-p
+        (xa-stream-add-fn-ir ir 4194304 sst) (xa-acr-c-max-frame mf ir)))))
 
-;; Compile separated top-init user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-;; and collect peepholed IR lists while accumulating interned literals in cmod; returns (cmod irs max-frame-bytes).
+;; Collect sequential top-init IR while retaining its contribution to the frame guard.
 (def- xa-acr-c-compile-top-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p acc mf)
   (if (null funcs)
     (list cmod (reverse acc) mf)
-    (let* ((afn (car funcs))
-           (fname (xa-air-fn-name afn))
-           (old-data (xa-cmod-xcmdata cmod))
-           (res (xa-be-x64-compile-fn afn fn-lbl-map data-map cmod nil)))
-      (if (xa-air-err-p res)
-        (error (cdr res))
-        (let* ((payload (cdr res))
-               (ir-list (nth 0 payload))
-               (new-cmod (nth 1 payload))
-               (opt (xa-acr-c-peephole ir-list new-cmod o2-p))
-               (jtbl-map (if preempt-p
-                           (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
-                           nil)))
-          (xa-acr-c-verify-user-ir fname opt jtbl-map preempt-p)
-          (xa-acr-c-compile-top-fns (cdr funcs) fn-lbl-map data-map
-            (xa-cmod-upd new-cmod :code nil) o2-p preempt-p
-            (cons opt acc) (xa-acr-c-max-frame mf opt)))))))
+    (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p))
+           (ir (car r)))
+      (xa-acr-c-compile-top-fns (cdr funcs) fn-lbl-map data-map (cdr r) o2-p preempt-p
+        (cons ir acc) (xa-acr-c-max-frame mf ir)))))
 
 ;; Rewrite the normalized ACR .data so the quad after (label "acr_max_frame") holds `mf`; fails closed when the
 ;; label or its quad is missing (the runtime would otherwise size the guard margin for a zero-byte frame).
@@ -245,7 +233,9 @@
                            (xa-acr-reactor-bclo-fn-lbls
                              (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))))
              (man (xa-acr-c-full-manifest))
-             (vr (xa-acr-validate-manifest man)))
+             (manifest (xa-acr-prepare-manifest man))
+             (stock-raw (cdr manifest))
+             (vr (car manifest)))
         (cond
           ((not (xa-acr-ok-p vr))
            (error (cdr vr)))
@@ -260,7 +250,6 @@
                   (asm-norm (nth 4 vv))
                   (data-norm (nth 5 vv))
                   ;; Live-lower optional Alien-S v2 runtime routines (never touching x64 templates).
-                  (stock-raw (xa-air-rt-full-raw-and-lbl-map))
                   (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
                   (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
                   (opt-fns0 (xa-air-rt-lower-routines opt-rforms "x86-64" merged-sigs))

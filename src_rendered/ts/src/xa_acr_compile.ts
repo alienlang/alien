@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 25 fns, 0 structs | 7 effectful]
+// [Alien pure view (ts) | 26 fns, 0 structs | 7 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -136,13 +136,13 @@ function xaAcrCPeephole(irList: unknown, cmod: unknown, o2P: unknown): unknown {
   }
 }
 
-/** Run post-RA preemption CFG verification on one user function IR list when preempt-p is truthy. */
+/** Verify post-RA CFG directly on the numeric peephole output; the public entry still normalizes symbolic fixtures. */
 // local
 function xaAcrCVerifyUserIr(fname: unknown, irList: unknown, jtblMap: unknown, preemptP: unknown): unknown {
   if ((preemptP === null)) {
     return true;
   } else {
-    const vr = xaAcrVerifyPostRaCfgOpts(fname, irList, jtblMap);
+    const vr = xaAcrVerifyPostRaCfgNorm(fname, irList, jtblMap);
     if ((pairp(vr) && al_truthy(head(vr)))) {
       return true;
     } else {
@@ -163,17 +163,54 @@ function xaAcrCFrameBytes(irList: unknown, acc: unknown): unknown {
   } else {
     const ins = head(irList);
     const op = (pairp(ins) ? head(ins) : -1n);
-    const add = ((al_equal(op, 18n) || al_equal(op, 20n)) ? 8n : ((al_equal(op, 12n) &&
-      al_equal(nth(1n, ins), 4n) &&
-      numberp(nth(2n, ins)) &&
-      (nth(2n, ins) > 0n)) ? nth(2n, ins) : ((al_equal(op, 11n) &&
-      al_equal(nth(1n, ins), 4n) &&
-      numberp(nth(2n, ins)) &&
-      (nth(2n, ins) < 0n)) ? (0n - nth(2n, ins)) : ((al_equal(op, 14n) &&
-      al_equal(nth(1n, ins), 4n) &&
-      al_equal(nth(2n, ins), 4n) &&
-      numberp(nth(3n, ins)) &&
-      (nth(3n, ins) < 0n)) ? (0n - nth(3n, ins)) : ((al_equal(op, 31n) && al_equal(nth(1n, ins), 4n)) ? 16n : 0n)))));
+    const add = (() => {
+      switch (op) {
+        case 18n:
+        case 20n:
+        {
+          return 8n;
+        }
+        case 12n:
+        {
+          const k = nth(2n, ins);
+          if ((al_equal(nth(1n, ins), 4n) && numberp(k) && (k > 0n))) {
+            return k;
+          } else {
+            return 0n;
+          }
+        }
+        case 11n:
+        {
+          const k = nth(2n, ins);
+          if ((al_equal(nth(1n, ins), 4n) && numberp(k) && (k < 0n))) {
+            return (0n - k);
+          } else {
+            return 0n;
+          }
+        }
+        case 14n:
+        {
+          const k = nth(3n, ins);
+          if ((al_equal(nth(1n, ins), 4n) && al_equal(nth(2n, ins), 4n) && numberp(k) && (k < 0n))) {
+            return (0n - k);
+          } else {
+            return 0n;
+          }
+        }
+        case 31n:
+        {
+          if (al_equal(nth(1n, ins), 4n)) {
+            return 16n;
+          } else {
+            return 0n;
+          }
+        }
+        default:
+        {
+          return 0n;
+        }
+      }
+    })();
     return xaAcrCFrameBytes(tail(irList), (acc + add));
   }
 }
@@ -189,65 +226,48 @@ function xaAcrCMaxFrame(mf: unknown, irList: unknown): unknown {
   }
 }
 
-/**
- * Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
- * peephole-optimize, and stream into sst; returns (cmod sst max-frame-bytes).
- */
+/** Compile and check one function before handing IR to either assembler path. */
+// local
+function xaAcrCCompileOne(afn: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, o2P: unknown, preemptP: unknown): unknown {
+  const oldData = xaCmodXcmdata(cmod);
+  const res = xaBeX64CompileFn(afn, fnLblMap, dataMap, cmod, null);
+  if (al_truthy(xaAirErrP(res))) {
+    throw new Error(tail(res));
+  } else {
+    const payload = tail(res);
+    const newCmod = nth(1n, payload);
+    const opt = xaAcrCPeephole(head(payload), newCmod, o2P);
+    const jtblMap = (
+      al_truthy(preemptP)
+        ? xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map())
+        : null
+    );
+    xaAcrCVerifyUserIr(xaAirFnName(afn), opt, jtblMap, preemptP);
+    return cons(opt, xaParResetCode(newCmod));
+  }
+}
+
+/** Stream checked non-top user definitions, retaining their maximum frame claim. */
 // local
 function xaAcrCCompileUserFns(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, o2P: unknown, preemptP: unknown, sst: unknown, mf: unknown): unknown {
   if ((funcs === null)) {
     return [cmod, sst, mf];
   } else {
-    const afn = head(funcs);
-    const fname = xaAirFnName(afn);
-    const oldData = xaCmodXcmdata(cmod);
-    const res = xaBeX64CompileFn(afn, fnLblMap, dataMap, cmod, null);
-    if (al_truthy(xaAirErrP(res))) {
-      throw new Error(tail(res));
-    } else {
-      const payload = tail(res);
-      const irList = nth(0n, payload);
-      const newCmod = nth(1n, payload);
-      const opt = xaAcrCPeephole(irList, newCmod, o2P);
-      const jtblMap = (
-        al_truthy(preemptP)
-          ? xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map())
-          : null
-      );
-      xaAcrCVerifyUserIr(fname, opt, jtblMap, preemptP);
-      return xaAcrCCompileUserFns(tail(funcs), fnLblMap, dataMap, xaCmodUpd(newCmod, _code, null), o2P, preemptP, xaStreamAddFnIr(opt, 4194304n, sst), xaAcrCMaxFrame(mf, opt));
-    }
+    const r = xaAcrCCompileOne(head(funcs), fnLblMap, dataMap, cmod, o2P, preemptP);
+    const ir = head(r);
+    return xaAcrCCompileUserFns(tail(funcs), fnLblMap, dataMap, tail(r), o2P, preemptP, xaStreamAddFnIr(ir, 4194304n, sst), xaAcrCMaxFrame(mf, ir));
   }
 }
 
-/**
- * Compile separated top-init user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
- * and collect peepholed IR lists while accumulating interned literals in cmod; returns (cmod irs max-frame-bytes).
- */
+/** Collect sequential top-init IR while retaining its contribution to the frame guard. */
 // local
 function xaAcrCCompileTopFns(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, o2P: unknown, preemptP: unknown, acc: unknown, mf: unknown): unknown {
   if ((funcs === null)) {
     return [cmod, reverse(acc), mf];
   } else {
-    const afn = head(funcs);
-    const fname = xaAirFnName(afn);
-    const oldData = xaCmodXcmdata(cmod);
-    const res = xaBeX64CompileFn(afn, fnLblMap, dataMap, cmod, null);
-    if (al_truthy(xaAirErrP(res))) {
-      throw new Error(tail(res));
-    } else {
-      const payload = tail(res);
-      const irList = nth(0n, payload);
-      const newCmod = nth(1n, payload);
-      const opt = xaAcrCPeephole(irList, newCmod, o2P);
-      const jtblMap = (
-        al_truthy(preemptP)
-          ? xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map())
-          : null
-      );
-      xaAcrCVerifyUserIr(fname, opt, jtblMap, preemptP);
-      return xaAcrCCompileTopFns(tail(funcs), fnLblMap, dataMap, xaCmodUpd(newCmod, _code, null), o2P, preemptP, cons(opt, acc), xaAcrCMaxFrame(mf, opt));
-    }
+    const r = xaAcrCCompileOne(head(funcs), fnLblMap, dataMap, cmod, o2P, preemptP);
+    const ir = head(r);
+    return xaAcrCCompileTopFns(tail(funcs), fnLblMap, dataMap, tail(r), o2P, preemptP, cons(ir, acc), xaAcrCMaxFrame(mf, ir));
   }
 }
 
@@ -379,7 +399,9 @@ function xaAcrCompileUserForms(forms: unknown, o2P: unknown, preemptP: unknown):
     const bcloRefs1 = nth(1n, passRes);
     const fnLblMap = xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))));
     const man = xaAcrCFullManifest();
-    const vr = xaAcrValidateManifest(man);
+    const manifest = xaAcrPrepareManifest(man);
+    const stockRaw = tail(manifest);
+    const vr = head(manifest);
     if ((!al_truthy(xaAcrOkP(vr)))) {
       throw new Error(tail(vr));
     } else if ((!(xaAcrManBridgeMap(man) === null))) {
@@ -392,7 +414,6 @@ function xaAcrCompileUserForms(forms: unknown, o2P: unknown, preemptP: unknown):
       const optLbls = nth(3n, vv);
       const asmNorm = nth(4n, vv);
       const dataNorm = nth(5n, vv);
-      const stockRaw = xaAirRtFullRawAndLblMap();
       const mergedSigs = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
       const mergedLbls = xaAcrMergeMap(optLbls, nth(3n, stockRaw));
       const optFns0 = xaAirRtLowerRoutines(optRforms, "x86-64", mergedSigs);
