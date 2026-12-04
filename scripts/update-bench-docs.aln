@@ -520,6 +520,22 @@
       ((j/json-false-p v) 'false)
       (t nil))))
 
+;; Tests whether byte b may appear in interpolated JSON metadata: printable ASCII minus | ` < > \ (table, code-span, marker, and escape breakers).
+(def- meta-safe-byte-p (b)
+  (and (fx>= b 32) (fx<= b 126)
+       (not (fx= b 124)) (not (fx= b 96)) (not (fx= b 60)) (not (fx= b 62)) (not (fx= b 92))))
+
+;; Tail-recursively tests whether every byte of txt[i..n) is a safe metadata byte.
+(def- meta-safe-loop (txt i n)
+  (cond
+    ((fx>= i n) t)
+    ((meta-safe-byte-p (byte txt i)) (meta-safe-loop txt (fx+ i 1) n))
+    (t nil)))
+
+;; Tests whether a metadata string (versions, ldd, commit) is 1..40 safe bytes, so it cannot break Markdown tables, BENCH markers, SVG XML, or the chart footer width.
+(def- meta-safe-p (txt)
+  (and (stringp txt) (fx> (len txt) 0) (fx<= (len txt) 40) (meta-safe-loop txt 0 (len txt))))
+
 ;; Formats an optional millisecond value with commas and decimals, or "n/a" when invalid.
 (def- fmt-ms (val decimals)
   (let ((f (valid-nonneg-float val)))
@@ -694,15 +710,16 @@
   (let ((entry (jget-raw (j/jget-map results "compile" (map)) arm)))
     (if (mapp entry) (valid-nonneg-int (jget-raw entry "bin_bytes")) nil)))
 
-;; Returns sanitized dependency/runtime label for arm with +meta suffixes removed.
+;; Returns sanitized dependency/runtime label for arm with +meta suffixes removed, or default when blank or unsafe (meta-safe-p).
 (def- get-compile-ldd (results arm default)
   (let ((entry (jget-raw (j/jget-map results "compile" (map)) arm)))
     (if (not (mapp entry))
       default
       (let ((v (jget-raw entry "ldd")))
         (if (and (stringp v) (not (s/blank-p v)))
-          (let ((tr (s/trim v)))
-            (strip-plus-meta-loop tr 0 (len tr) 0 nil))
+          (let* ((tr (s/trim v))
+                 (stripped (strip-plus-meta-loop tr 0 (len tr) 0 nil)))
+            (if (meta-safe-p stripped) stripped default))
           default)))))
 
 ;; Scans raw Go version string for \b(go\d+\.\d+(?:\.\d+)?)\b with backtracking on optional .patch.
@@ -2025,18 +2042,23 @@
 ;; Chart 7: 5-Language ACR Concurrency Comparison (2x2 Grid)
 ;; ===========================================================================
 
-;; Reads a trimmed non-blank metadata string from conc.meta, or returns default.
-(def- get-conc-meta-str (conc key default)
-  (let* ((meta (j/jget-map conc "meta" (map)))
-         (v (jget-raw meta key)))
-    (if (and (stringp v) (not (s/blank-p v))) (s/trim v) default)))
+;; Returns the trimmed string v when it passes meta-safe-p, or default for non-strings, blanks, and unsafe text.
+(def- conc-safe-str (v default)
+  (if (stringp v)
+    (let ((tr (s/trim v)))
+      (if (meta-safe-p tr) tr default))
+    default))
 
-;; Reads a short language version string from conc.meta.versions, or returns default.
+;; Reads a trimmed safe (meta-safe-p) metadata string from conc.meta, or returns default.
+(def- get-conc-meta-str (conc key default)
+  (let ((meta (j/jget-map conc "meta" (map))))
+    (conc-safe-str (jget-raw meta key) default)))
+
+;; Reads a short safe (meta-safe-p) language version string from conc.meta.versions, or returns default.
 (def- get-conc-ver (conc key default)
   (let* ((meta (j/jget-map conc "meta" (map)))
-         (vers (j/jget-map meta "versions" (map)))
-         (v (jget-raw vers key)))
-    (if (and (stringp v) (not (s/blank-p v))) (s/trim v) default)))
+         (vers (j/jget-map meta "versions" (map))))
+    (conc-safe-str (jget-raw vers key) default)))
 
 ;; Reads a positive integer workload parameter from conc.workloads.<wkey>.params, or default.
 (def- get-conc-param-int (conc wkey pkey default)
@@ -2061,34 +2083,61 @@
 (def- get-conc-nonneg-int (conc wkey lkey fkey)
   (valid-nonneg-int (jget-raw (get-conc-result conc wkey lkey) fkey)))
 
-;; Formats an extreme positive float (>= 1e9) in compact scientific notation for SVG labels.
+;; Tests whether every listed language result of workload wkey reports exactly its expected checksum (OS-limited fanout rows use os-chk).
+(def- conc-wl-checksums-ok-p (conc wkey langs exp-chk os-chk)
+  (if (null langs)
+    t
+    (let* ((res (get-conc-result conc wkey (car langs)))
+           (want (if (eq (jget-bool-tri res "os_thread_limit") 'true) os-chk exp-chk))
+           (got (valid-nonneg-int (jget-raw res "checksum"))))
+      (if (and (pos-int-p want) (not (null got)) (= got want))
+        (conc-wl-checksums-ok-p conc wkey (cdr langs) exp-chk os-chk)
+        nil))))
+
+;; Tests whether the checksum-parity claim holds: meta.checksum_parity_verified is true and all 25 results carry their expected checksums.
+(def- conc-checksums-verified-p (conc)
+  (let ((meta (j/jget-map conc "meta" (map)))
+        (langs (list "alien" "go" "erl" "c" "rust")))
+    (and (eq (jget-bool-tri meta "checksum_parity_verified") 'true)
+         (conc-wl-checksums-ok-p conc "pingpong" langs (get-conc-param-int conc "pingpong" "expected_checksum" 0) 0)
+         (conc-wl-checksums-ok-p conc "ring" langs (get-conc-param-int conc "ring" "expected_checksum" 0) 0)
+         (conc-wl-checksums-ok-p conc "fanout" langs
+           (get-conc-param-int conc "fanout" "expected_green_checksum" 0)
+           (get-conc-param-int conc "fanout" "expected_os_checksum" 0))
+         (conc-wl-checksums-ok-p conc "churn" langs (get-conc-param-int conc "churn" "expected_checksum" 0) 0)
+         (conc-wl-checksums-ok-p conc "http_ka" langs (get-conc-param-int conc "http_ka" "expected_checksum" 0) 0))))
+
+;; Formats an extreme positive float in compact scientific notation, renormalizing a mantissa that rounds to 10.0 (9.96e9 -> "1.0e10").
 (def- conc-fmt-sci (v unit)
   (let* ((e (f64-floor-log10 v))
-         (m (f64/ v (f64-pow10 e))))
-    (cat (fmt1 m) "e" (str e) " " unit)))
+         (ms (fmt1 (f64/ v (f64-pow10 e)))))
+    (if (equal ms "10.0")
+      (cat "1.0e" (str (+ e 1)) " " unit)
+      (cat ms "e" (str e) " " unit))))
 
-;; Formats a nanosecond latency figure cleanly (1 decimal under 1,000 ns, comma integer under 1e9).
+;; Formats a nanosecond latency (1 decimal, comma integer once that rounds to 1,000, scientific once the integer rounds to 1e9).
 (def- conc-fmt-ns (v)
   (cond
     ((null v) "n/a")
-    ((f64-ge v 1.0e9) (conc-fmt-sci v "ns"))
-    ((f64-ge v 1000.0) (cat (fmt-f64-dec v 0 t) " ns"))
+    ((f64-ge (round-even-f64 v 0) 1.0e9) (conc-fmt-sci v "ns"))
+    ((f64-ge (round-even-f64 v 1) 1000.0) (cat (fmt-f64-dec v 0 t) " ns"))
     (t (cat (fmt1 v) " ns"))))
 
-;; Formats a microsecond latency figure cleanly (2 decimals under 1,000 us, comma integer under 1e9).
+;; Formats a microsecond latency (2 decimals, comma integer once that rounds to 1,000, scientific once the integer rounds to 1e9).
 (def- conc-fmt-us (v)
   (cond
     ((null v) "n/a")
-    ((f64-ge v 1.0e9) (conc-fmt-sci v "us"))
-    ((f64-ge v 1000.0) (cat (fmt-f64-dec v 0 t) " us"))
+    ((f64-ge (round-even-f64 v 0) 1.0e9) (conc-fmt-sci v "us"))
+    ((f64-ge (round-even-f64 v 2) 1000.0) (cat (fmt-f64-dec v 0 t) " us"))
     (t (cat (fmt2 v) " us"))))
 
-;; Formats HTTP throughput in compact req/s notation (1-decimal k suffix at or above 1,000).
+;; Formats HTTP throughput as req/s, k req/s, M req/s, or scientific, promoting a tier whenever rounding would print 1000 of it.
 (def- conc-fmt-rps (v)
   (cond
     ((null v) "n/a")
-    ((f64-ge v 1.0e9) (conc-fmt-sci v "req/s"))
-    ((f64-ge v 1000.0) (cat (fmt1 (f64/ v 1000.0)) "k req/s"))
+    ((f64-ge (round-even-f64 (f64/ v 1000000.0) 1) 1000.0) (conc-fmt-sci v "req/s"))
+    ((f64-ge (round-even-f64 (f64/ v 1000.0) 1) 1000.0) (cat (fmt1 (f64/ v 1000000.0)) "M req/s"))
+    ((f64-ge (round-even-f64 v 0) 1000.0) (cat (fmt1 (f64/ v 1000.0)) "k req/s"))
     (t (cat (fmt0 v) " req/s"))))
 
 ;; Tests whether num/den is a finite ratio at least 1.0051 (displaying >= 1.01x).
@@ -2241,7 +2290,7 @@
          (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
          (runs (if (pos-int-p runs-v) runs-v 3))
          (commit (get-conc-meta-str conc "alien_commit" ""))
-         (chk-ok (eq (jget-bool-tri meta "checksum_parity_verified") 'true))
+         (chk-ok (conc-checksums-verified-p conc))
          (go-ver (get-conc-ver conc "go" ""))
          (erl-ver (get-conc-ver conc "erlang" ""))
          (lang-specs (list
@@ -3947,10 +3996,10 @@
           rps-fmt
           (cat rps-fmt " (" (string-join parts ", ") ")"))))))
 
-;; Formats a compact integer speedup ratio ("85x" at or above 10, else "2.47x") for prose.
+;; Formats a compact speedup ratio for prose: integer "85x" once 2-decimal rounding reaches 10.00, else "2.47x".
 (def- conc-fmt-speedup (num den)
   (let ((r (f64/ num den)))
-    (if (f64-ge r 10.0)
+    (if (f64-ge (round-even-f64 r 2) 10.0)
       (cat (fmt0 r) "x")
       (cat (fmt2 r) "x"))))
 
@@ -3962,7 +4011,7 @@
          (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
          (runs (if (pos-int-p runs-v) runs-v 3))
          (commit (get-conc-meta-str conc "alien_commit" ""))
-         (chk-ok (eq (jget-bool-tri meta "checksum_parity_verified") 'true))
+         (chk-ok (conc-checksums-verified-p conc))
          (go-ver (get-conc-ver conc "go" ""))
          (erl-ver (get-conc-ver conc "erlang" ""))
          (go-hdr (if (fx> (len go-ver) 0) (cat "Go (`" go-ver "`)") "Go"))
@@ -4079,7 +4128,7 @@
          (workers (if (pos-int-p workers-v) workers-v 4))
          (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
          (runs (if (pos-int-p runs-v) runs-v 3))
-         (chk-ok (eq (jget-bool-tri meta "checksum_parity_verified") 'true))
+         (chk-ok (conc-checksums-verified-p conc))
          (pp-a (get-conc-float conc "pingpong" "alien" "ns_per_hop"))
          (pp-g (get-conc-float conc "pingpong" "go" "ns_per_hop"))
          (pp-e (get-conc-float conc "pingpong" "erl" "ns_per_hop"))
@@ -4147,8 +4196,10 @@
                                       " with full actor-per-connection isolation)"))))
                     (cat "delivers **" (conc-fmt-rps ht-a) "** on HTTP/1.1 keep-alive" win-s))
                   nil))
-         (rg-beats-erl (and (pos-f64-p rg-a) (pos-f64-p rg-e) (f64> rg-e rg-a)))
-         (ch-beats-erl (and (pos-f64-p ch-a) (pos-f64-p ch-e) (f64> ch-e ch-a)))
+         (rg-beats-erl (and (pos-f64-p rg-a) (pos-f64-p rg-e)
+                            (f64> (round-even-f64 rg-e 1) (round-even-f64 rg-a 1))))
+         (ch-beats-erl (and (pos-f64-p ch-a) (pos-f64-p ch-e)
+                            (f64> (round-even-f64 ch-e 2) (round-even-f64 ch-a 2))))
          (rc-has-rg (pos-f64-p rg-a))
          (rc-has-ch (pos-f64-p ch-a))
          (erl-in-verb (cond
@@ -4260,25 +4311,36 @@
 ;; Marker Block Replacement, Safe Confinement, Atomic Write & Diff Reporting
 ;; ===========================================================================
 
-;; Replaces the unique <!-- BENCH:NAME:START --> ... <!-- BENCH:NAME:END --> block in text.
+;; Replaces the unique <!-- BENCH:NAME:START --> ... <!-- BENCH:NAME:END --> block in text, failing closed on
+;; missing, duplicate, misordered, or nested markers and on a generated body that itself contains a BENCH marker.
 (def- replace-marker-block (text name body path-str)
   (let* ((start-tag (cat "<!-- BENCH:" name ":START -->"))
          (end-tag (cat "<!-- BENCH:" name ":END -->"))
          (st-pos (string-find text start-tag 0)))
-    (if (fx< st-pos 0)
-      (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag))
-      (let* ((after-start (fx+ st-pos (len start-tag)))
-             (en-pos (string-find text end-tag after-start)))
-        (if (fx< en-pos 0)
-          (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag))
-          (let ((dup-st (string-find text start-tag after-start)))
-            (if (fx>= dup-st 0)
-              (cons 'err (cat path-str ": duplicate marker block " start-tag))
-              (let ((after-end (fx+ en-pos (len end-tag))))
-                (cons 'ok
-                  (cat (sub text 0 st-pos)
-                       start-tag "\n" body "\n" end-tag
-                       (sub text after-end (len text))))))))))))
+    (cond
+      ((fx>= (string-find body "<!-- BENCH:" 0) 0)
+       (cons 'err (cat path-str ": generated " name " block contains a BENCH marker comment")))
+      ((fx< st-pos 0)
+       (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag)))
+      (t
+       (let* ((after-start (fx+ st-pos (len start-tag)))
+              (en-pos (string-find text end-tag after-start)))
+         (cond
+           ((fx< en-pos 0)
+            (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag)))
+           ((fx>= (string-find text start-tag after-start) 0)
+            (cons 'err (cat path-str ": duplicate marker block " start-tag)))
+           ((fx< (string-find text end-tag 0) st-pos)
+            (cons 'err (cat path-str ": stray " end-tag " before " start-tag)))
+           ((fx>= (string-find text end-tag (fx+ en-pos (len end-tag))) 0)
+            (cons 'err (cat path-str ": duplicate marker block " end-tag)))
+           ((fx< (string-find text "<!-- BENCH:" after-start) en-pos)
+            (cons 'err (cat path-str ": nested BENCH marker inside " start-tag " ... " end-tag)))
+           (t
+            (cons 'ok
+              (cat (sub text 0 st-pos)
+                   start-tag "\n" body "\n" end-tag
+                   (sub text (fx+ en-pos (len end-tag)) (len text)))))))))))
 
 ;; Applies a sequence of marker block replacements to Markdown text, stopping on first error.
 (def- apply-marker-blocks (text bnames blocks path-str)

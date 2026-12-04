@@ -360,6 +360,31 @@
 (def- unescape-md-path ((p str)) -> str
   (s/replace-all (s/replace-all p "\\(" "(") "\\)" ")"))
 
+;; Decodes one ASCII hex digit byte to 0..15, or -1 when it is not [0-9A-Fa-f].
+(def- hex-digit-val ((b i64)) -> i64
+  (cond
+    ((digit-byte-p b) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    (t -1)))
+
+;; Copies s[i..n) decoding every well-formed %HH escape to its byte; malformed escapes stay literal.
+(def- percent-decode-loop ((s str) (i i64) (n i64) (seg i64) (acc StrList)) -> str
+  (cond
+    ((fx>= i n)
+     (bytes-concat (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc))))
+    ((and (fx= (byte s i) 37) (fx< (fx+ i 2) n)
+          (fx>= (hex-digit-val (byte s (fx+ i 1))) 0)
+          (fx>= (hex-digit-val (byte s (fx+ i 2))) 0))
+     (let ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+           (v (fx+ (fx* (hex-digit-val (byte s (fx+ i 1))) 16) (hex-digit-val (byte s (fx+ i 2))))))
+       (percent-decode-loop s (fx+ i 3) n (fx+ i 3) (cons (bytes-byte v) acc1))))
+    (t (percent-decode-loop s (fx+ i 1) n seg acc))))
+
+;; Percent-decodes a link path or fragment the way browsers resolve GitHub links (%20 -> space, %C3%A9 -> e-acute).
+(def- percent-decode ((s str)) -> str
+  (if (fx< (bytes-find-byte s 0 37) 0) s (percent-decode-loop s 0 (len s) 0 nil)))
+
 ;; Parses a positive bounded line number (1..1000000000) without overflowing fixnum i64.
 (def- parse-bounded-line ((dstr str)) -> (pair sym any)
   (cond
@@ -448,13 +473,139 @@
                    (unwrap-md-links-loop txt (fx+ (at pt 2) 1) n (cons inner acc1)))))
              (unwrap-md-links-loop txt (fx+ lb 1) n (cons (sub txt i (fx+ lb 1)) acc)))))))))
 
-;; Filters heading bytes to GFM slug bytes: lowercase [a-z0-9_-], non-ASCII UTF-8 bytes, and space -> '-'.
+;; Tests whether codepoint cp is in a punctuation, symbol, separator, or format range dropped by GitHub's
+;; [^\p{Word}\- ] heading-anchor filter (Latin-1 symbols, general punctuation, arrows, math, dingbats, CJK/fullwidth punctuation, emoji).
+(def- slug-drop-cp-p ((cp i64)) -> bool
+  (or (and (fx>= cp 160) (fx<= cp 191) (not (fx= cp 170)) (not (fx= cp 181)) (not (fx= cp 186)))
+      (fx= cp 215)
+      (fx= cp 247)
+      (and (fx>= cp 8192) (fx<= cp 8303)
+           (not (fx= cp 8204)) (not (fx= cp 8205)) (not (fx= cp 8255)) (not (fx= cp 8256)) (not (fx= cp 8276)))
+      (and (fx>= cp 8352) (fx<= cp 8399))
+      (and (fx>= cp 8592) (fx<= cp 9397))
+      (and (fx>= cp 9450) (fx<= cp 11263))
+      (and (fx>= cp 12288) (fx<= cp 12292))
+      (and (fx>= cp 12296) (fx<= cp 12320))
+      (fx= cp 12336)
+      (fx= cp 12342)
+      (fx= cp 12343)
+      (and (fx>= cp 12349) (fx<= cp 12351))
+      (fx= cp 65279)
+      (and (fx>= cp 65281) (fx<= cp 65295))
+      (and (fx>= cp 65306) (fx<= cp 65312))
+      (and (fx>= cp 65339) (fx<= cp 65342))
+      (fx= cp 65344)
+      (and (fx>= cp 65371) (fx<= cp 65381))
+      (and (fx>= cp 65504) (fx<= cp 65518))
+      (and (fx>= cp 126976) (fx<= cp 127231))
+      (and (fx>= cp 127462) (fx<= cp 129791))))
+
+;; Tests whether byte b is a UTF-8 continuation byte (10xxxxxx).
+(def- utf8-cont-p ((b i64)) -> bool
+  (fx= (fxand b 192) 128))
+
+;; Decodes the UTF-8 sequence led by txt[i] (byte >= 0xC2) into #(cp byte-len), or nil when malformed or truncated.
+(def- utf8-cp-at ((txt str) (i i64) (n i64))
+  (let ((b0 (byte txt i)))
+    (cond
+      ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n) (utf8-cont-p (byte txt (fx+ i 1))))
+       (vec (fx+ (fx* (fxand b0 31) 64) (fxand (byte txt (fx+ i 1)) 63)) 2))
+      ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n)
+            (utf8-cont-p (byte txt (fx+ i 1))) (utf8-cont-p (byte txt (fx+ i 2))))
+       (vec (fx+ (fx* (fxand b0 15) 4096)
+                 (fx+ (fx* (fxand (byte txt (fx+ i 1)) 63) 64) (fxand (byte txt (fx+ i 2)) 63)))
+            3))
+      ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n)
+            (utf8-cont-p (byte txt (fx+ i 1))) (utf8-cont-p (byte txt (fx+ i 2)))
+            (utf8-cont-p (byte txt (fx+ i 3))))
+       (vec (fx+ (fx* (fxand b0 7) 262144)
+                 (fx+ (fx* (fxand (byte txt (fx+ i 1)) 63) 4096)
+                      (fx+ (fx* (fxand (byte txt (fx+ i 2)) 63) 64) (fxand (byte txt (fx+ i 3)) 63))))
+            4))
+      (t nil))))
+
+;; Encodes a Unicode scalar value (0..0x10FFFF) as UTF-8 bytes.
+(def- utf8-encode-cp ((cp i64)) -> str
+  (cond
+    ((fx< cp 128) (bytes-byte cp))
+    ((fx< cp 2048)
+     (bytes-concat (list (bytes-byte (fx+ 192 (fxshr cp 6))) (bytes-byte (fx+ 128 (fxand cp 63))))))
+    ((fx< cp 65536)
+     (bytes-concat (list (bytes-byte (fx+ 224 (fxshr cp 12)))
+                         (bytes-byte (fx+ 128 (fxand (fxshr cp 6) 63)))
+                         (bytes-byte (fx+ 128 (fxand cp 63))))))
+    (t
+     (bytes-concat (list (bytes-byte (fx+ 240 (fxshr cp 18)))
+                         (bytes-byte (fx+ 128 (fxand (fxshr cp 12) 63)))
+                         (bytes-byte (fx+ 128 (fxand (fxshr cp 6) 63)))
+                         (bytes-byte (fx+ 128 (fxand cp 63))))))))
+
+;; Parses body[i..n) as a decimal (base 10) or hex (base 16) character-reference number, returning a valid scalar or -1.
+(def- char-ref-num ((body str) (i i64) (n i64) (base i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i n)
+     (if (and (fx> acc 0) (fx<= acc 1114111) (not (and (fx>= acc 55296) (fx<= acc 57343)))) acc -1))
+    ((fx> acc 1114111) -1)
+    (t
+     (let ((d (hex-digit-val (byte body i))))
+       (if (or (fx< d 0) (fx>= d base))
+         -1
+         (char-ref-num body (fx+ i 1) n base (fx+ (fx* acc base) d)))))))
+
+;; Decodes the character reference at txt[i] ('&') into #(utf8 next) for &amp; &lt; &gt; &quot; &apos; &nbsp; &#N; and &#xH;, or nil.
+(def- decode-char-ref ((txt str) (i i64) (n i64))
+  (let ((semi (if (fx< (fx+ i 1) n) (bytes-find-byte txt (fx+ i 1) 59) -1)))
+    (if (or (fx< semi 0) (fx> (fx- semi i) 10))
+      nil
+      (let* ((body (sub txt (fx+ i 1) semi))
+             (nb (len body))
+             (nxt (fx+ semi 1)))
+        (cond
+          ((equal body "amp") (vec "&" nxt))
+          ((equal body "lt") (vec "<" nxt))
+          ((equal body "gt") (vec ">" nxt))
+          ((equal body "quot") (vec "\"" nxt))
+          ((equal body "apos") (vec "'" nxt))
+          ((equal body "nbsp") (vec (utf8-encode-cp 160) nxt))
+          ((and (fx>= nb 2) (fx= (byte body 0) 35))
+           (let ((cp (if (or (fx= (byte body 1) 120) (fx= (byte body 1) 88))
+                       (char-ref-num body 2 nb 16 0)
+                       (char-ref-num body 1 nb 10 0))))
+             (if (fx< cp 0) nil (vec (utf8-encode-cp cp) nxt))))
+          (t nil))))))
+
+;; Decodes character references outside inline code spans and backslash escapes so heading text matches GitHub's rendered text.
+(def- decode-char-refs-loop ((txt str) (i i64) (n i64) (seg i64) (acc StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse (if (fx> i seg) (cons (sub txt seg i) acc) acc)))
+    (let ((c (byte txt i)))
+      (cond
+        ((fx= c 92) (decode-char-refs-loop txt (if (fx< (fx+ i 1) n) (fx+ i 2) n) n seg acc))
+        ((fx= c 96)
+         (let* ((end-run (skip-byte-run txt i n 96))
+                (close-bt (find-closing-backticks txt end-run n (fx- end-run i))))
+           (decode-char-refs-loop txt (if (fx>= close-bt 0) close-bt end-run) n seg acc)))
+        ((fx= c 38)
+         (let ((r (decode-char-ref txt i n)))
+           (if (null r)
+             (decode-char-refs-loop txt (fx+ i 1) n seg acc)
+             (decode-char-refs-loop txt (at r 1) n (at r 1)
+               (cons (at r 0) (if (fx> i seg) (cons (sub txt seg i) acc) acc))))))
+        (t (decode-char-refs-loop txt (fx+ i 1) n seg acc))))))
+
+;; Filters heading bytes to GFM slug bytes: lowercase [a-z0-9_-], space -> '-', and non-ASCII characters except dropped punctuation/symbols.
 (def- gfm-filter-loop ((txt str) (i i64) (n i64) (acc StrList)) -> str
   (if (fx>= i n)
     (bytes-concat (reverse acc))
     (let ((b (lower-byte (byte txt i))))
       (cond
-        ((or (lower-byte-p b) (digit-byte-p b) (fx= b 95) (fx= b 45) (fx>= b 128))
+        ((fx>= b 128)
+         (let ((u (utf8-cp-at txt i n)))
+           (cond
+             ((null u) (gfm-filter-loop txt (fx+ i 1) n (cons (bytes-byte b) acc)))
+             ((slug-drop-cp-p (at u 0)) (gfm-filter-loop txt (fx+ i (at u 1)) n acc))
+             (t (gfm-filter-loop txt (fx+ i (at u 1)) n (cons (sub txt i (fx+ i (at u 1))) acc))))))
+        ((or (lower-byte-p b) (digit-byte-p b) (fx= b 95) (fx= b 45))
          (gfm-filter-loop txt (fx+ i 1) n (cons (bytes-byte b) acc)))
         ((fx= b 32)
          (gfm-filter-loop txt (fx+ i 1) n (cons "-" acc)))
@@ -476,11 +627,14 @@
       t1
       (strip-atx-closing-scan t1 (fx- n 1)))))
 
-;; Computes the base GitHub-Flavored Markdown anchor slug for a heading text string.
+;; Computes the base GitHub-Flavored Markdown anchor slug for a heading text string (tags stripped, links unwrapped, entities decoded).
 (def- gfm-slug-base ((heading str)) -> str
   (let* ((no-html (strip-html-tags-loop heading 0 (len heading) nil))
-         (unwrapped (unwrap-md-links-loop no-html 0 (len no-html) nil)))
-    (gfm-filter-loop unwrapped 0 (len unwrapped) nil)))
+         (unwrapped (unwrap-md-links-loop no-html 0 (len no-html) nil))
+         (decoded (if (fx< (bytes-find-byte unwrapped 0 38) 0)
+                    unwrapped
+                    (decode-char-refs-loop unwrapped 0 (len unwrapped) 0 nil))))
+    (gfm-filter-loop decoded 0 (len decoded) nil)))
 
 ;; Extracts ATX heading text from a line (0..3 leading spaces, 1..6 '#' followed by space/tab), or nil.
 (def- parse-atx-heading ((line str))
@@ -1337,7 +1491,7 @@
          (fp-raw (car sp))
          (frag (cdr sp))
          (fp-noq (car (split-query fp-raw)))
-         (fp-clean (unescape-md-path fp-noq))
+         (fp-clean (percent-decode (unescape-md-path fp-noq)))
          (want-dir (and (fx> (len fp-clean) 0) (fx= (byte fp-clean (fx- (len fp-clean) 1)) 47)))
          (rel-r (resolve-doc-rel doc-rel fp-clean)))
     (if (not (eq (car rel-r) 'ok))
@@ -1379,7 +1533,7 @@
                         drifts-rev bench-drifts-rev)
                    (let ((sc2 (at sr 2))
                          (slugs (at sr 1)))
-                     (if (has slugs frag)
+                     (if (has slugs (percent-decode frag))
                        (vec idx-cache sc2 edits-rev errs-rev drifts-rev bench-drifts-rev)
                        (vec idx-cache sc2 edits-rev
                             (cons (cat "[ERROR] " loc ": bad anchor '#" frag "' in " rel " (link: [" lbl "](" tgt "))") errs-rev)
