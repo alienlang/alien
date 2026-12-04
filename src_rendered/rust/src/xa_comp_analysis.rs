@@ -3985,7 +3985,7 @@ pub fn xa_mac_data_build_vmeta_in(tname: Val, vars: Val, base: Val, idx: Val, ac
             if ((vname == "nil") || (vname == "t") || (vname == "_")) {
                 panic!("{}", concat("Data error: reserved variant name ", vname));
             } else {
-                let fspecs = (if symbolp(v) { None } else { tail(v) });
+                let fspecs = (if pairp(v) { tail(v) } else { None });
                 let _fchk = xa_mac_validate_fields(fspecs, "Data error", concat(tname, concat("/", vname)), None);
                 let fnames = xa_mac_struct_fnames(fspecs, None);
                 let ftypes = xa_mac_struct_ftypes_in(fspecs, stbl, tpset, None);
@@ -10241,9 +10241,10 @@ pub fn xa_mod_check_no_slash_sym(sym_2: Val, what: Val) -> Val {
     }
 }
 
-/// Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table.
+/// Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table, stopping
+/// at an improper tail so the field validator (not a car of a non-pair) reports a malformed field list.
 pub fn xa_mod_add_struct_defs(nstr: Val, fields: Val, defmap: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         defmap
     } else {
         let fnm = string_downcase(xa_mac_field_name(head(fields)).to_string());
@@ -10254,9 +10255,10 @@ pub fn xa_mod_add_struct_defs(nstr: Val, fields: Val, defmap: Val) -> Val {
     }
 }
 
-/// Registers generated `<variant>-<field>` accessor names in a module's definition table.
+/// Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
+/// tail so the post-expansion variant validator reports the malformed spec.
 pub fn xa_mod_add_data_var_defs(vname: Val, fspecs: Val, defmap: Val) -> Val {
-    if fspecs.is_none() {
+    if (!pairp(fspecs)) {
         defmap
     } else {
         let fnm = string_downcase(xa_mac_field_name(head(fspecs)).to_string());
@@ -10264,9 +10266,10 @@ pub fn xa_mod_add_data_var_defs(vname: Val, fspecs: Val, defmap: Val) -> Val {
     }
 }
 
-/// Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module.
+/// Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
+/// (an improper variant list is left to the post-expansion `data` validator).
 pub fn xa_mod_add_data_vars(tname: Val, vars: Val, defmap: Val, adtset: Val, mname: Val) -> Val {
-    if vars.is_none() {
+    if (!pairp(vars)) {
         cons(defmap, adtset)
     } else {
         let v = head(vars);
@@ -10554,6 +10557,11 @@ pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: V
                         true
                     };
                     let _bchk = xa_mod_chk_type_name(sname, mname);
+                    let _pchk = if al_truthy(xa_proper_list_p(f)) {
+                        true
+                    } else {
+                        panic!("{}", "Struct error: malformed struct form")
+                    };
                     let mp = xa_split_mod_prefix(sname);
                     let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
                     let stbl = xa_mod_put_tdecls(xa_avl_keys_stk(vec![typmap], None), typmap, field_decls);
@@ -13121,34 +13129,42 @@ pub fn xa_mod_rw_ret_sig(rawret: Val, lex: Val, env: Val) -> Val {
 }
 
 /// Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters.
+/// Extra spec elements and an improper tail are kept verbatim, so the field validator still rejects them after expansion.
 pub fn xa_mod_rw_struct_fields(fields: Val, tpset: Val, env: Val, acc: Val) -> Val {
     if fields.is_none() {
         reverse(acc)
+    } else if (!pairp(fields)) {
+        xa_rev_prepend(acc, fields)
     } else {
         let sp = head(fields);
         if (pairp(sp) && pairp(tail(sp))) {
-            xa_mod_rw_struct_fields(tail(fields), tpset, env, cons(vec![head(sp), xa_mod_rw_type(nth(1, sp), tpset, env)], acc))
+            xa_mod_rw_struct_fields(tail(fields), tpset, env, cons(cons(head(sp), cons(xa_mod_rw_type(nth(1, sp), tpset, env), tail(tail(sp)))), acc))
         } else {
             xa_mod_rw_struct_fields(tail(fields), tpset, env, cons(sp, acc))
         }
     }
 }
 
-/// Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types.
+/// Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
+/// keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
 pub fn xa_mod_rw_data_vars(vars: Val, curmod: Val, tpset: Val, env: Val, acc: Val) -> Val {
     if vars.is_none() {
         reverse(acc)
+    } else if (!pairp(vars)) {
+        xa_rev_prepend(acc, vars)
     } else {
         let v = head(vars);
         if symbolp(v) {
             let vn = string_downcase(v.to_string());
             let nv = (if curmod.is_none() { v } else { string_to_symbol(concat(curmod, concat("/", vn))) });
             xa_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(nv, acc))
-        } else {
+        } else if pairp(v) {
             let vn = string_downcase(head(v).to_string());
             let nv = (if curmod.is_none() { head(v) } else { string_to_symbol(concat(curmod, concat("/", vn))) });
             let rfs = xa_mod_rw_struct_fields(tail(v), tpset, env, None);
             xa_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(cons(nv, rfs), acc))
+        } else {
+            xa_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(v, acc))
         }
     }
 }
@@ -13393,10 +13409,17 @@ pub fn xa_mod_rw_top_list(global_decls: Val, partial: Val, forms: Val, env: Val,
                 xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
             } else if ((hn == "struct") || (hn == "defstruct")) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
+                let _pchk = if al_truthy(xa_proper_list_p(f)) {
+                    true
+                } else {
+                    panic!("{}", "Struct error: malformed struct form")
+                };
                 let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
                 let alltypmap = xa_mod_all_types_env(env);
                 let alltyps = xa_mod_put_tdecls(xa_avl_keys_stk(vec![alltypmap], None), alltypmap, xa_avl_put("__all_tparams", tpset, global_decls));
                 let fields = xa_mac_struct_fields_in_with(f, alltyps, tpset);
+                let qname = (if curmod.is_none() { nth(0, hinfo) } else { concat(curmod, concat("/", nth(0, hinfo))) });
+                let _fchk = xa_mac_validate_fields(fields, "Struct error", qname, None);
                 let nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod);
                 let nfs = xa_mod_rw_struct_fields(fields, tpset, env, None);
                 xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
@@ -13484,9 +13507,10 @@ pub fn xa_mod_ac_consume(key: Val, acc: Val) -> Val {
     }
 }
 
-/// Generates authorized `fn:` keys for a module-qualified struct's `<name>-<field>` and `<name>-with-<field>` functions.
+/// Generates authorized `fn:` keys for a module-qualified struct's `<name>-<field>` and `<name>-with-<field>` functions
+/// (an improper tail is skipped: the expanded declaration is rejected later by the field validator).
 pub fn xa_mod_struct_field_keys(sname: Val, fields: Val, acc: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         acc
     } else {
         let fnm = string_downcase(xa_mac_field_name(head(fields)).to_string());
@@ -13505,9 +13529,10 @@ pub fn xa_mod_struct_gen_keys(sname: Val, fields: Val) -> Val {
     xa_mod_struct_field_keys(sname, fields, vec![mk, pr])
 }
 
-/// Generates authorized `fn:` keys for an ADT variant's `<variant>-<field>` accessors.
+/// Generates authorized `fn:` keys for an ADT variant's `<variant>-<field>` accessors, skipping an improper tail that the
+/// expanded `data` validator rejects.
 pub fn xa_mod_data_field_keys(vname: Val, fspecs: Val, acc: Val) -> Val {
-    if fspecs.is_none() {
+    if (!pairp(fspecs)) {
         acc
     } else {
         let fnm = string_downcase(xa_mac_field_name(head(fspecs)).to_string());
@@ -13515,13 +13540,14 @@ pub fn xa_mod_data_field_keys(vname: Val, fspecs: Val, acc: Val) -> Val {
     }
 }
 
-/// Generates authorized `fn:` keys for every ADT variant's constructor, `-p` predicate, and field accessors.
+/// Generates authorized `fn:` keys for every ADT variant's constructor, `-p` predicate, and field accessors, tolerating
+/// malformed variants (rejected later by the expanded `data` validator).
 pub fn xa_mod_data_var_keys(vars: Val, acc: Val) -> Val {
-    if vars.is_none() {
+    if (!pairp(vars)) {
         acc
     } else {
         let v = head(vars);
-        let vname = string_downcase((if symbolp(v) { v } else { head(v) }).to_string());
+        let vname = string_downcase((if pairp(v) { head(v) } else { v }).to_string());
         let fspecs = (if symbolp(v) { None } else { tail(v) });
         let a1 = cons(concat("fn:", vname), cons(concat("fn:", concat(vname, "-p")), acc));
         xa_mod_data_var_keys(tail(vars), xa_mod_data_field_keys(vname, fspecs, a1))

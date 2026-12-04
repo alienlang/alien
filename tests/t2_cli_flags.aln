@@ -979,6 +979,18 @@
     (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "7 benchmark output files"))
          "update-bench-docs counts charts plus Markdown files, not seven SVGs" f4)))
 
+;; Assemble real sources in scratch and compare the fresh output with the Makefile aggregate.
+(def- run-assemble-parity ((alien str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((dir (sh/path-join tdir "assemble"))
+         (out (sh/path-join dir "xa_compiler_all.aln"))
+         (reference "src/xa_compiler_all.aln")
+         (copy (sh/exec-cmd (list "cp" "-R" "--" "src" dir) "")))
+    (if (and (fx= (at copy 0) 0) (sys-unlink out))
+      (let ((r (sh/exec-env env-base (list alien "--assemble" dir) "")))
+        (chk (and (fx= (at r 0) 0) (sh/file-p out) (equal (read-file out) (read-file reference)))
+          "--assemble matches make assemble byte for byte" fail))
+      (chk nil "stage compiler modules for --assemble" fail))))
+
 ;; Entry point creating an isolated scratch directory and executing the CLI/tool regression groups.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((b-env (env-nonempty "BUILD" "build"))
@@ -1027,6 +1039,7 @@
              (f20 (run-input-selection-group alien io-aln tdir env-base f19))
              (f21 (run-eq-path-shellopts-group alien-run tdir env-base f20))
              (f22 (run-script-cli-group alien-run tdir env-base f21))
+             (f23 (run-assemble-parity alien tdir env-base f22))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
-        (if (fx= f22 0) 0 1)))))
+        (if (fx= f23 0) 0 1)))))
