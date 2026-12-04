@@ -12,7 +12,7 @@
 
 (module acr_cluster
   (export
-    ClusterNode ClusterTlsListener
+    ClusterNode ClusterTlsListener RegistryPid
     demonitor
     cluster-start cluster-reg-pid cluster-connect cluster-register cluster-whereis
     cluster-unregister cluster-nodes cluster-stop
@@ -21,11 +21,21 @@
   (import acr_net :as net)
   (import acr_tls :as tls)
 
+  ;; Opaque handles in registry snapshots are monitored, not sent service messages.
+  (type ServicePid (pid sym))
+
+  ;; Wire snapshots carry rows of the form (name target-pid).
+  (type NameSnapshot (list (pair str (list ServicePid))))
+
+  ;; Registry lists are a fixed-arity protocol between trusted cookie-sharing nodes.
+  ;; Embedded handles are erased on the wire and recovered at the receiving boundary.
+  (type RegistryPid (pid (list (or sym str i64 ServicePid NameSnapshot))))
+
   ;; Handle to a running local ACR cluster registry node.
   (struct ClusterNode
     (node-id i64)
     (port i64)
-    (reg-pid pid))
+    (reg-pid RegistryPid))
 
   ;; Handle to a running TLS 1.3 encrypted inter-node RPC listener.
   (struct ClusterTlsListener
@@ -33,10 +43,16 @@
     (port i64)
     (cert-der str)
     (pub-key str)
-    (srv-pid pid))
+    (srv-pid (pid sym)))
 
-  ;; Frame read result pairing the updated TLS connection with payload and buffered tail bytes.
-  (type TlsReadChunk (pair tls/TLSConnection (pair str str)))
+  ;; Keep a cursor into the last decrypted record so pipelined frames do not copy its suffix.
+  (type TlsCursor (pair str i64))
+
+  ;; Frame read result pairing updated TLS state and payload with the next record cursor.
+  (type TlsReadChunk (pair tls/TLSConnection (pair str TlsCursor)))
+
+  ;; Keep the name table and both directions of the remote-monitor index in step.
+  (type RegistryNames (tuple (map str ServicePid) (map i64 str) (map str i64)))
 
   ;; ============================================================================
   ;; 1. Remote Monitor Cancellation Hook
@@ -57,7 +73,7 @@
   ;; ============================================================================
 
   ;; Convert a name->pid registry map into a serializable list of (list name pid) entries.
-  (def- names-to-alist-loop ((ks (list str)) (names (map str pid)) (acc (list (pair str (list pid))))) -> (list (pair str (list pid)))
+  (def- names-to-alist-loop ((ks (list str)) (names (map str ServicePid)) (acc NameSnapshot)) -> NameSnapshot
     (if (null ks)
       acc
       (let ((k (car ks)))
@@ -66,22 +82,32 @@
           (names-to-alist-loop (cdr ks) names acc)))))
 
   ;; Serialize all active registry name bindings for initial peer synchronization.
-  (def- names-to-alist ((names (map str pid))) -> (list (pair str (list pid)))
+  (def- names-to-alist ((names (map str ServicePid))) -> NameSnapshot
     (names-to-alist-loop (map-keys names) names nil))
 
+  ;; Preserve the existing heterogeneous wire lists at the gradual mailbox boundary.
+  (def- (send-wire m n) ((p (pid m)) (msg n)) -> bool (!actors !dyn)
+    (let ((wire (if (fx= 0 1) 'wire msg)))
+      (send p wire)
+      t))
+
+  ;; Keep a failed asynchronous reply or gossip send from taking down the registry.
+  (def- (reg-send m n) ((p (pid m)) (msg n)) -> bool (!actors !try !dyn)
+    (let ((res (xa-try (lambda () (send-wire p msg)))))
+      (eq (at res 0) 'ok)))
+
   ;; Broadcast a wire message to every connected peer registry actor in peers.
-  (def- (broadcast-peers-loop m) ((ks (list i64)) (peers (map i64 pid)) (msg m)) -> bool (!actors !try)
+  (def- (broadcast-peers-loop m) ((ks (list i64)) (peers (map i64 RegistryPid)) (msg m)) -> bool (!actors !try !dyn)
     (if (null ks)
       t
       (let ((nid (car ks)))
         (if (has peers nid)
-          (let ((pp (get peers nid)))
-            (xa-try (lambda () (send pp msg))))
+          (reg-send (get peers nid) msg)
           nil)
         (broadcast-peers-loop (cdr ks) peers msg))))
 
   ;; Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
-  (def- (broadcast-peers m) ((peers (map i64 pid)) (msg m)) -> bool (!actors !try)
+  (def- (broadcast-peers m) ((peers (map i64 RegistryPid)) (msg m)) -> bool (!actors !try !dyn)
     (broadcast-peers-loop (map-keys peers) peers msg))
 
   ;; Demonitor every remote monitor ref stored in a string->ref map.
@@ -101,7 +127,7 @@
         (demonitor-i64-refs (cdr ks) m))))
 
   ;; Collect all registered names currently bound to target-pid.
-  (def- find-names-for-pid ((ks (list str)) (names (map str pid)) (target pid) (acc (list str))) -> (list str)
+  (def- find-names-for-pid ((ks (list str)) (names (map str ServicePid)) (target ServicePid) (acc (list str))) -> (list str)
     (if (null ks)
       acc
       (let ((k (car ks)))
@@ -109,40 +135,51 @@
           (find-names-for-pid (cdr ks) names target (cons k acc))
           (find-names-for-pid (cdr ks) names target acc)))))
 
-  ;; Remove a list of names from names and broadcast peer-unreg notices for dead-pid.
-  (def- evict-names-loop ((ks (list str)) (names (map str pid)) (peers (map i64 pid)) (dead-pid pid)) -> (map str pid) (!actors !try)
-    (if (null ks)
-      names
-      (let ((k (car ks)))
-        (broadcast-peers peers (list 'peer-unreg k dead-pid))
-        (evict-names-loop (cdr ks) (del names k) peers dead-pid))))
+  ;; Remove a binding and retire both sides of its remote-monitor index together.
+  (def- reg-unbind-name ((name str) (names (map str ServicePid)) (rmon-names (map i64 str)) (name-rmons (map str i64))) -> RegistryNames !actors
+    (let ((ref (get-or name-rmons name 0)))
+      (if (fx= ref 0)
+        (vec (del names name) rmon-names name-rmons)
+        (progn
+          (demonitor ref)
+          (vec (del names name) (del rmon-names ref) (del name-rmons name))))))
 
-  ;; Install a monitor on target-pid (local or remote) and update name/monitor tracking maps.
-  ;; Returns (vec names2 rmon-names2 name-rmons2).
-  (def- reg-bind-name ((name str) (target pid) (names (map str pid)) (rmon-names (map i64 str)) (name-rmons (map str i64)))
-                      -> (tuple (map str pid) (map i64 str) (map str i64)) (!actors !dyn)
-    (let* ((had-old (has name-rmons name))
-           (old-ref (if had-old (get name-rmons name) 0))
-           (_dm (if had-old (demonitor old-ref) nil))
-           (rmon-names1 (if had-old (del rmon-names old-ref) rmon-names))
-           (name-rmons1 (if had-old (del name-rmons name) name-rmons))
-           (mref (monitor target))
-           (names2 (put names name target)))
-      (if (numberp mref)
-        (let (((r i64) (fx+ mref 0)))
-          (vec names2 (put rmon-names1 r name) (put name-rmons1 name r)))
-        (vec names2 rmon-names1 name-rmons1))))
+  ;; Retire all bindings for an exited local actor, including any monitor index entries.
+  (def- evict-names-loop ((ks (list str)) (names (map str ServicePid)) (peers (map i64 RegistryPid)) (dead-pid ServicePid)
+                         (rmon-names (map i64 str)) (name-rmons (map str i64))) -> RegistryNames (!actors !try !dyn)
+    (if (null ks)
+      (vec names rmon-names name-rmons)
+      (let* ((k (car ks)) (upd (reg-unbind-name k names rmon-names name-rmons)))
+        (broadcast-peers peers (list 'peer-unreg k dead-pid))
+        (evict-names-loop (cdr ks) (at upd 0) peers dead-pid (at upd 1) (at upd 2)))))
+
+  ;; Replace a binding and rearm remote monitors across reconnects. An unchanged local binding
+  ;; already has a runtime watcher, which cannot be explicitly cancelled by reference.
+  (def- reg-bind-name ((name str) (target ServicePid) (names (map str ServicePid)) (rmon-names (map i64 str)) (name-rmons (map str i64)))
+                      -> RegistryNames (!actors !dyn)
+    (let ((old-ref (get-or name-rmons name 0)))
+      (if (and (fx= old-ref 0) (equal (get-or names name nil) target))
+        (vec names rmon-names name-rmons)
+        (let* ((_dm (if (fx> old-ref 0) (demonitor old-ref) nil))
+               (rmon-names1 (if (fx> old-ref 0) (del rmon-names old-ref) rmon-names))
+               (name-rmons1 (if (fx> old-ref 0) (del name-rmons name) name-rmons))
+               (mref (monitor target))
+               (names2 (put names name target)))
+          (if (numberp mref)
+            (let (((r i64) (fx+ mref 0)))
+              (vec names2 (put rmon-names1 r name) (put name-rmons1 name r)))
+            (vec names2 rmon-names1 name-rmons1))))))
 
   ;; Merge a synced (list (list name pid) ...) alist from a peer into local registry state.
-  (def- reg-merge-alist ((entries (list (pair str (list pid))))
-                         (names (map str pid))
+  (def- reg-merge-alist ((entries NameSnapshot)
+                         (names (map str ServicePid))
                          (rmon-names (map i64 str))
                          (name-rmons (map str i64)))
-                        -> (tuple (map str pid) (map i64 str) (map str i64)) (!actors !dyn)
-    (if (null entries)
+                        -> RegistryNames (!actors !dyn)
+    (if (not (pairp entries))
       (vec names rmon-names name-rmons)
       (let ((ent (car entries)))
-        (if (and (pairp ent) (stringp (car ent)) (pairp (cdr ent)) (pidp (car (cdr ent))))
+        (if (and (pairp ent) (stringp (car ent)) (pairp (cdr ent)) (pidp (car (cdr ent))) (null (cdr (cdr ent))))
           (let* ((nm (car ent))
                  (tp (car (cdr ent)))
                  (upd (reg-bind-name nm tp names rmon-names name-rmons)))
@@ -151,9 +188,9 @@
 
   ;; Add or replace a peer registry actor entry, installing a remote monitor on peer-reg-pid.
   ;; Returns (vec peers2 peer-rmons2 node-rmons2).
-  (def- reg-track-peer ((peer-nid i64) (peer-reg pid)
-                        (peers (map i64 pid)) (peer-rmons (map i64 i64)) (node-rmons (map i64 i64)))
-                       -> (tuple (map i64 pid) (map i64 i64) (map i64 i64)) (!actors !dyn)
+  (def- reg-track-peer ((peer-nid i64) (peer-reg RegistryPid)
+                        (peers (map i64 RegistryPid)) (peer-rmons (map i64 i64)) (node-rmons (map i64 i64)))
+                       -> (tuple (map i64 RegistryPid) (map i64 i64) (map i64 i64)) (!actors !dyn)
     (let* ((had-old (has node-rmons peer-nid))
            (old-ref (if had-old (get node-rmons peer-nid) 0))
            (_dm (if had-old (demonitor old-ref) nil))
@@ -170,167 +207,132 @@
   ;; 3. Cluster Registry Coordinator Actor Loop
   ;; ============================================================================
 
+  ;; Bound dynamic wire integers before passing them to fixnum operations.
+  (def- (wire-id-ok a) ((field a) (min-val i64) (max-val i64)) -> bool !dyn
+    (let ((n (if (fx= 0 1) 'wire field)))
+      (and (numberp n) (>= n min-val) (<= n max-val))))
+
   ;; Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
   (def- reg-loop ((my-nid i64)
                   (my-port i64)
-                  (names (map str pid))
-                  (peers (map i64 pid))
+                  (names (map str ServicePid))
+                  (peers (map i64 RegistryPid))
                   (rmon-names (map i64 str))
                   (name-rmons (map str i64))
                   (peer-rmons (map i64 i64))
                   (node-rmons (map i64 i64))) -> sym (!net !actors !try !dyn)
-    (let ((msg (recv)))
-      (if (not (pairp msg))
-        (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons)
-        (let ((tag (car msg)))
-          (cond
+    (match (recv)
             ;; Local command: (cmd-register reply-to name target-pid)
-            ((eq tag 'cmd-register)
-             (let* ((reply-to (nth 1 msg))
-                    (nm (nth 2 msg))
-                    (tp (nth 3 msg))
-                    (upd (reg-bind-name nm tp names rmon-names name-rmons))
+            ((list 'cmd-register reply-to nm tp) :when (and (pidp reply-to) (stringp nm) (pidp tp))
+             (let* ((upd (reg-bind-name nm tp names rmon-names name-rmons))
                     (names2 (at upd 0))
                     (rmon-names2 (at upd 1))
                     (name-rmons2 (at upd 2)))
                (broadcast-peers peers (list 'peer-reg nm tp))
-               (send reply-to (list 'reg-ok t))
+               (reg-send reply-to (list 'reg-ok t))
                (reg-loop my-nid my-port names2 peers rmon-names2 name-rmons2 peer-rmons node-rmons)))
 
             ;; Local command: (cmd-whereis reply-to name)
-            ((eq tag 'cmd-whereis)
-             (let* ((reply-to (nth 1 msg))
-                    (nm (nth 2 msg))
-                    (res (if (has names nm) (get names nm) nil)))
-               (send reply-to (list 'whereis-reply res))
+            ((list 'cmd-whereis reply-to nm) :when (and (pidp reply-to) (stringp nm))
+             (let ((res (get-or names nm nil)))
+               (reg-send reply-to (list 'whereis-reply res))
                (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons)))
 
             ;; Local command: (cmd-unregister reply-to name)
-            ((eq tag 'cmd-unregister)
-             (let* ((reply-to (nth 1 msg))
-                    (nm (nth 2 msg))
-                    (had (has names nm))
-                    (old-pid (if had (get names nm) (self)))
-                    (had-r (has name-rmons nm))
-                    (old-ref (if had-r (get name-rmons nm) 0))
-                    (_dm (if had-r (demonitor old-ref) nil))
-                    (names2 (if had (del names nm) names))
-                    (rmon-names2 (if had-r (del rmon-names old-ref) rmon-names))
-                    (name-rmons2 (if had-r (del name-rmons nm) name-rmons)))
-               (if had (broadcast-peers peers (list 'peer-unreg nm old-pid)) nil)
-               (send reply-to (list 'unreg-ok had))
-               (reg-loop my-nid my-port names2 peers rmon-names2 name-rmons2 peer-rmons node-rmons)))
+            ((list 'cmd-unregister reply-to nm) :when (and (pidp reply-to) (stringp nm))
+             (let* ((old-pid (get-or names nm nil))
+                    (upd (reg-unbind-name nm names rmon-names name-rmons)))
+               (if (pidp old-pid) (broadcast-peers peers (list 'peer-unreg nm old-pid)) nil)
+               (reg-send reply-to (list 'unreg-ok (pidp old-pid)))
+               (reg-loop my-nid my-port (at upd 0) peers (at upd 1) (at upd 2) peer-rmons node-rmons)))
 
             ;; Local command: (cmd-nodes reply-to)
-            ((eq tag 'cmd-nodes)
-             (let ((reply-to (nth 1 msg)))
-               (send reply-to (list 'nodes-reply (cons my-nid (map-keys peers))))
-               (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons)))
+            ((list 'cmd-nodes reply-to) :when (pidp reply-to)
+             (reg-send reply-to (list 'nodes-reply (cons my-nid (map-keys peers))))
+             (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons))
 
             ;; Local command: (cmd-add-peer reply-to peer-nid peer-host peer-reg-pid)
-            ((eq tag 'cmd-add-peer)
-             (let* ((reply-to (nth 1 msg))
-                    (peer-nid (nth 2 msg))
-                    (peer-host (nth 3 msg))
-                    (peer-reg (nth 4 msg))
-                    (pupd (reg-track-peer peer-nid peer-reg peers peer-rmons node-rmons))
-                    (peers2 (at pupd 0))
-                    (peer-rmons2 (at pupd 1))
-                    (node-rmons2 (at pupd 2)))
-               (xa-try (lambda ()
-                         (send peer-reg (list 'peer-hello my-nid peer-host my-port (self) (names-to-alist names) reply-to))))
-               (reg-loop my-nid my-port names peers2 rmon-names name-rmons peer-rmons2 node-rmons2)))
+            ((list 'cmd-add-peer reply-to peer-nid peer-host peer-reg)
+             :when (and (pidp reply-to) (wire-id-ok peer-nid 1 4294967294) (not (equal peer-nid my-nid))
+                        (stringp peer-host) (pidp peer-reg))
+             (if (reg-send peer-reg (list 'peer-hello my-nid peer-host my-port (self) (names-to-alist names) reply-to))
+               (let ((pupd (reg-track-peer peer-nid peer-reg peers peer-rmons node-rmons)))
+                 (reg-loop my-nid my-port names (at pupd 0) rmon-names name-rmons (at pupd 1) (at pupd 2)))
+               (progn
+                 (reg-send reply-to (list 'peer-connected nil))
+                 (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons))))
 
             ;; Remote peer handshake: (peer-hello from-nid from-host from-port from-reg from-alist waiter-pid)
-            ((eq tag 'peer-hello)
-             (let* ((from-nid (nth 1 msg))
-                    (from-host (nth 2 msg))
-                    (from-port (nth 3 msg))
-                    (from-reg (nth 4 msg))
-                    (from-alist (nth 5 msg))
-                    (waiter (nth 6 msg))
-                    (_conn (if (and (not (has peers from-nid)) (stringp from-host) (numberp from-port) (fx> from-port 0))
-                             (xa-try (lambda () (node-connect from-nid from-host from-port)))
-                             nil))
-                    (pupd (reg-track-peer from-nid from-reg peers peer-rmons node-rmons))
-                    (peers2 (at pupd 0))
-                    (peer-rmons2 (at pupd 1))
-                    (node-rmons2 (at pupd 2))
-                    (mupd (reg-merge-alist from-alist names rmon-names name-rmons))
-                    (names2 (at mupd 0))
-                    (rmon-names2 (at mupd 1))
-                    (name-rmons2 (at mupd 2)))
-               (xa-try (lambda ()
-                         (send from-reg (list 'peer-hello-ack my-nid (self) (names-to-alist names) waiter))))
-               (reg-loop my-nid my-port names2 peers2 rmon-names2 name-rmons2 peer-rmons2 node-rmons2)))
+            ((list 'peer-hello from-nid from-host from-port from-reg from-alist waiter)
+             :when (and (wire-id-ok from-nid 1 4294967294) (not (equal from-nid my-nid))
+                        (stringp from-host) (wire-id-ok from-port 0 65535)
+                        (pidp from-reg) (or (pairp from-alist) (null from-alist)) (pidp waiter))
+             (if (and (not (has peers from-nid)) (> from-port 0))
+               (xa-try (lambda () (node-connect from-nid from-host from-port)))
+               nil)
+             ;; A reverse dial can fail even if an existing connection can carry the ack.
+             ;; Do not publish the peer or its snapshot without a usable return route.
+             (if (reg-send from-reg (list 'peer-hello-ack my-nid (self) (names-to-alist names) waiter))
+               (let* ((pupd (reg-track-peer from-nid from-reg peers peer-rmons node-rmons))
+                      (mupd (reg-merge-alist from-alist names rmon-names name-rmons)))
+                 (reg-loop my-nid my-port (at mupd 0) (at pupd 0) (at mupd 1) (at mupd 2) (at pupd 1) (at pupd 2)))
+               (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons)))
 
             ;; Remote peer handshake ack: (peer-hello-ack from-nid from-reg from-alist waiter-pid)
-            ((eq tag 'peer-hello-ack)
-             (let* ((from-alist (nth 3 msg))
-                    (waiter (nth 4 msg))
-                    (mupd (reg-merge-alist from-alist names rmon-names name-rmons))
+            ((list 'peer-hello-ack from-nid from-reg from-alist waiter)
+             :when (and (wire-id-ok from-nid 1 4294967294) (pidp from-reg) (has peers from-nid)
+                        (equal from-reg (get peers from-nid))
+                        (or (pairp from-alist) (null from-alist)) (pidp waiter))
+             (let* ((mupd (reg-merge-alist from-alist names rmon-names name-rmons))
                     (names2 (at mupd 0))
                     (rmon-names2 (at mupd 1))
                     (name-rmons2 (at mupd 2)))
-               (if (pidp waiter) (send waiter (list 'peer-connected t)) nil)
+               (reg-send waiter (list 'peer-connected t))
                (reg-loop my-nid my-port names2 peers rmon-names2 name-rmons2 peer-rmons node-rmons)))
 
             ;; Peer gossip register: (peer-reg name target-pid)
-            ((eq tag 'peer-reg)
-             (let* ((nm (nth 1 msg))
-                    (tp (nth 2 msg))
-                    (upd (reg-bind-name nm tp names rmon-names name-rmons)))
+            ((list 'peer-reg nm tp) :when (and (stringp nm) (pidp tp))
+             (let ((upd (reg-bind-name nm tp names rmon-names name-rmons)))
                (reg-loop my-nid my-port (at upd 0) peers (at upd 1) (at upd 2) peer-rmons node-rmons)))
 
             ;; Peer gossip unregister: (peer-unreg name target-pid)
-            ((eq tag 'peer-unreg)
-             (let* ((nm (nth 1 msg))
-                    (tp (nth 2 msg))
-                    (matches (and (has names nm) (equal (get names nm) tp)))
-                    (had-r (and matches (has name-rmons nm)))
-                    (old-ref (if had-r (get name-rmons nm) 0))
-                    (_dm (if had-r (demonitor old-ref) nil))
-                    (names2 (if matches (del names nm) names))
-                    (rmon-names2 (if had-r (del rmon-names old-ref) rmon-names))
-                    (name-rmons2 (if had-r (del name-rmons nm) name-rmons)))
-               (reg-loop my-nid my-port names2 peers rmon-names2 name-rmons2 peer-rmons node-rmons)))
+            ((list 'peer-unreg nm tp) :when (and (stringp nm) (pidp tp))
+             (if (equal (get-or names nm nil) tp)
+               (let ((upd (reg-unbind-name nm names rmon-names name-rmons)))
+                 (reg-loop my-nid my-port (at upd 0) peers (at upd 1) (at upd 2) peer-rmons node-rmons))
+               (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons)))
 
             ;; Local actor exit notice: (down dead-pid reason)
-            ((eq tag 'down)
-             (let* ((dead-pid (nth 1 msg))
-                    (victims (if (pidp dead-pid) (find-names-for-pid (map-keys names) names dead-pid nil) nil))
-                    (names2 (if (null victims) names (evict-names-loop victims names peers dead-pid))))
-               (reg-loop my-nid my-port names2 peers rmon-names name-rmons peer-rmons node-rmons)))
+            ((list 'down dead-pid _reason) :when (pidp dead-pid)
+             (let* ((victims (find-names-for-pid (map-keys names) names dead-pid nil))
+                    (upd (evict-names-loop victims names peers dead-pid rmon-names name-rmons)))
+               (reg-loop my-nid my-port (at upd 0) peers (at upd 1) (at upd 2) peer-rmons node-rmons)))
 
             ;; Remote actor / peer disconnect notice: (:DOWN ref dead-pid reason)
-            ((eq tag ':DOWN)
-             (let* ((ref (nth 1 msg))
-                    (dead-pid (nth 2 msg))
-                    (is-name (and (numberp ref) (has rmon-names ref)))
-                    (nm (if is-name (get rmon-names ref) ""))
-                    (rmon-names1 (if is-name (del rmon-names ref) rmon-names))
-                    (evict-nm (and is-name (has names nm) (equal (get names nm) dead-pid)))
+            ((list ':DOWN ref dead-pid _reason) :when (and (numberp ref) (pidp dead-pid))
+             (let* ((nm (get-or rmon-names ref ""))
+                    (evict-nm (and (has rmon-names ref) (equal (get-or name-rmons nm nil) ref)
+                                   (equal (get-or names nm nil) dead-pid)))
+                    (rmon-names1 (if evict-nm (del rmon-names ref) rmon-names))
                     (names1 (if evict-nm (del names nm) names))
                     (name-rmons1 (if evict-nm (del name-rmons nm) name-rmons))
-                    (is-peer (and (numberp ref) (has peer-rmons ref)))
-                    (pnid (if is-peer (get peer-rmons ref) -1))
-                    (peer-rmons1 (if is-peer (del peer-rmons ref) peer-rmons))
-                    (peers1 (if (and is-peer (has peers pnid) (equal (get peers pnid) dead-pid))
-                              (del peers pnid) peers))
-                    (node-rmons1 (if (and is-peer (has node-rmons pnid) (fx= (get node-rmons pnid) ref))
-                                   (del node-rmons pnid) node-rmons)))
+                    (pnid (get-or peer-rmons ref -1))
+                    (evict-peer (and (fx>= pnid 0) (equal (get-or node-rmons pnid nil) ref)
+                                     (equal (get-or peers pnid nil) dead-pid)))
+                    (peer-rmons1 (if evict-peer (del peer-rmons ref) peer-rmons))
+                    (peers1 (if evict-peer (del peers pnid) peers))
+                    (node-rmons1 (if evict-peer (del node-rmons pnid) node-rmons)))
                (reg-loop my-nid my-port names1 peers1 rmon-names1 name-rmons1 peer-rmons1 node-rmons1)))
 
             ;; Local command: (cmd-stop reply-to)
-            ((eq tag 'cmd-stop)
-             (let ((reply-to (nth 1 msg)))
-               (demonitor-str-refs (map-keys name-rmons) name-rmons)
-               (demonitor-i64-refs (map-keys node-rmons) node-rmons)
-               (send reply-to (list 'stopped t))
-               'stopped))
+            ((list 'cmd-stop reply-to) :when (pidp reply-to)
+             (demonitor-str-refs (map-keys name-rmons) name-rmons)
+             (demonitor-i64-refs (map-keys node-rmons) node-rmons)
+             (reg-send reply-to (list 'stopped t))
+             'stopped)
 
-            (t
-             (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons)))))))
+            (else
+             (reg-loop my-nid my-port names peers rmon-names name-rmons peer-rmons node-rmons))))
 
   ;; ============================================================================
   ;; 4. Public Cluster Registry API
@@ -351,48 +353,50 @@
          (error "cluster-start: registry startup timeout")))))
 
   ;; Return the registry coordinator actor pid of a running ClusterNode.
-  (def cluster-reg-pid ((cluster ClusterNode)) -> pid
+  (def cluster-reg-pid ((cluster ClusterNode)) -> RegistryPid
     (clusternode-reg-pid cluster))
 
   ;; Connect this cluster node to a remote peer node, install bidirectional remote monitors, and sync names.
-  (def cluster-connect ((cluster ClusterNode) (peer-node-id i64) (host str) (peer-port i64) (peer-reg-pid pid)) -> bool (!net !actors !dyn)
-    (node-connect peer-node-id host peer-port)
-    (send (clusternode-reg-pid cluster) (list 'cmd-add-peer (self) peer-node-id host peer-reg-pid))
-    (recv-match
-      ((list 'peer-connected ok) (not (null ok)))
-      ((:after 5000) nil)))
+  (def cluster-connect ((cluster ClusterNode) (peer-node-id i64) (host str) (peer-port i64) (peer-reg-pid RegistryPid)) -> bool (!net !actors !dyn)
+    (if (fx= peer-node-id (clusternode-node-id cluster)) nil
+      (progn
+        (node-connect peer-node-id host peer-port)
+        (send-wire (clusternode-reg-pid cluster) (list 'cmd-add-peer (self) peer-node-id host peer-reg-pid))
+        (recv-match
+          ((list 'peer-connected ok) (not (null ok)))
+          ((:after 5000) nil)))))
 
   ;; Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
-  (def cluster-register ((cluster ClusterNode) (name str) (target-pid pid)) -> bool (!actors !dyn)
-    (send (clusternode-reg-pid cluster) (list 'cmd-register (self) name target-pid))
+  (def (cluster-register m) ((cluster ClusterNode) (name str) (target-pid (pid m))) -> bool (!actors !dyn)
+    (send-wire (clusternode-reg-pid cluster) (list 'cmd-register (self) name target-pid))
     (recv-match
       ((list 'reg-ok ok) (not (null ok)))
       ((:after 5000) nil)))
 
   ;; Look up the live pid (local or remote) registered under name across the cluster, or return nil.
-  (def cluster-whereis ((cluster ClusterNode) (name str)) -> (? pid) (!actors !dyn)
-    (send (clusternode-reg-pid cluster) (list 'cmd-whereis (self) name))
+  (def (cluster-whereis m) ((cluster ClusterNode) (name str)) -> (? (pid m)) (!actors !dyn)
+    (send-wire (clusternode-reg-pid cluster) (list 'cmd-whereis (self) name))
     (recv-match
       ((list 'whereis-reply res) (if (pidp res) res nil))
       ((:after 5000) nil)))
 
   ;; Remove name from the cluster registry and propagate unregistration to connected peers.
   (def cluster-unregister ((cluster ClusterNode) (name str)) -> bool (!actors !dyn)
-    (send (clusternode-reg-pid cluster) (list 'cmd-unregister (self) name))
+    (send-wire (clusternode-reg-pid cluster) (list 'cmd-unregister (self) name))
     (recv-match
       ((list 'unreg-ok ok) (not (null ok)))
       ((:after 5000) nil)))
 
   ;; Return the list of currently connected live cluster node IDs (including this node).
   (def cluster-nodes ((cluster ClusterNode)) -> (list i64) (!actors !dyn)
-    (send (clusternode-reg-pid cluster) (list 'cmd-nodes (self)))
+    (send-wire (clusternode-reg-pid cluster) (list 'cmd-nodes (self)))
     (recv-match
       ((list 'nodes-reply ns) ns)
       ((:after 5000) (list (clusternode-node-id cluster)))))
 
   ;; Cleanly stop the local cluster registry actor and cancel its active remote monitors.
   (def cluster-stop ((cluster ClusterNode)) -> bool (!actors !dyn)
-    (send (clusternode-reg-pid cluster) (list 'cmd-stop (self)))
+    (send-wire (clusternode-reg-pid cluster) (list 'cmd-stop (self)))
     (recv-match
       ((list 'stopped ok) (not (null ok)))
       ((:after 5000) nil)))
@@ -401,24 +405,36 @@
   ;; 5. Optional TLS 1.3 Encrypted Inter-Node Bridge (Built on lib/acr_tls.aln)
   ;; ============================================================================
 
-  ;; Encode an unsigned 32-bit frame length in big-endian byte order.
-  (def- tls-encode-u32-be ((n i64)) -> str
-    (cat (bytes-byte (fxand (fxshr n 24) 255))
-         (bytes-byte (fxand (fxshr n 16) 255))
-         (bytes-byte (fxand (fxshr n 8) 255))
-         (bytes-byte (fxand n 255))))
+  ;; Reverse the low four bytes for big-endian frame lengths using one word read or write.
+  (def- tls-swap-u32 ((n i64)) -> i64
+    (fxor (fxshl (fxand n 255) 24)
+      (fxor (fxshl (fxand n 65280) 8)
+        (fxor (fxand (fxshr n 8) 65280) (fxshr n 24)))))
 
-  ;; Decode a 4-byte big-endian unsigned integer from the front of s.
-  (def- tls-decode-u32-be ((s str)) -> i64
-    (fxor (fxshl (byte s 0) 24)
-      (fxor (fxshl (byte s 1) 16)
-        (fxor (fxshl (byte s 2) 8)
-          (byte s 3)))))
+  ;; Share one monotonic budget across the header and all payload fragments.
+  (def- tls-frame-deadline ((timeout-ms i64)) -> i64 !io
+    (if (fx<= timeout-ms 0) timeout-ms
+      (fx+ (sys-time-ns) (fx* (if (fx> timeout-ms 86400000) 86400000 timeout-ms) 1000000))))
 
-  ;; Gather decrypted records in reverse order, then join once. Keep only the final record's suffix
-  ;; as the next frame's buffer. Bound consecutive empty records, which do not advance the frame.
-  (def- tls-read-chunks ((conn tls/TLSConnection) (want i64) (timeout-ms i64) (parts (list str)) (empty-left i64)) -> (? TlsReadChunk) !io
-    (let ((rd (tls/acr-tls-read conn timeout-ms)))
+  ;; Round positive remaining time up for TLS reads, preserving poll and unlimited modes.
+  (def- tls-frame-ms-left ((deadline i64)) -> i64 !io
+    (if (fx<= deadline 0) deadline
+      (let ((left (fx- deadline (sys-time-ns))))
+        (if (fx<= left 0) 0 (fx+ (fx/ (fx- left 1) 1000000) 1)))))
+
+  ;; Read one application record without restarting the frame's timeout budget.
+  (def- (tls-read-before r) ((conn tls/TLSConnection) (deadline i64)) -> (? (pair tls/TLSConnection r)) !io
+    (let ((ms (tls-frame-ms-left deadline)))
+      (if (and (fx> deadline 0) (fx= ms 0)) nil (tls/acr-tls-read conn ms))))
+
+  ;; Keep the last decrypted record only if it contains unread bytes.
+  (def- tls-cursor ((buf str) (off i64) (n i64)) -> TlsCursor
+    (if (fx= off n) '("" . 0) (cons buf off)))
+
+  ;; Gather decrypted records in reverse order, then join once. Bound consecutive empty records,
+  ;; which do not advance the frame.
+  (def- tls-read-chunks ((conn tls/TLSConnection) (want i64) (deadline i64) (parts (list str)) (empty-left i64)) -> (? TlsReadChunk) !io
+    (let ((rd (tls-read-before conn deadline)))
       (cond
         ((null rd) nil)
         ((eq (cdr rd) 'eof) nil)
@@ -429,37 +445,45 @@
            (cond
              ((fx= n 0)
               (if (fx= empty-left 0) nil
-                (tls-read-chunks next want timeout-ms parts (fx- empty-left 1))))
+                (tls-read-chunks next want deadline parts (fx- empty-left 1))))
              ((fx< n want)
-              (tls-read-chunks next (fx- want n) timeout-ms (cons chunk parts) 16))
+              (tls-read-chunks next (fx- want n) deadline (cons chunk parts) 16))
              (t
               (let* ((piece (if (fx= want n) chunk (sub chunk 0 want)))
-                     (rest (if (fx= want n) "" (sub chunk want n)))
                      (payload (if (null parts) piece (bytes-concat (reverse (cons piece parts))))))
-                (cons next (cons payload rest))))))))))
+                (cons next (cons payload (tls-cursor chunk want n)))))))))))
 
-  ;; Consume an already-buffered frame without joining or copying bytes beyond its end.
-  (def- tls-read-exact ((conn tls/TLSConnection) (want i64) (timeout-ms i64) (acc str)) -> (? TlsReadChunk) !io
-    (let ((n (len acc)))
+  ;; Validate the decoded length before accumulating any payload. Consume buffered data in place.
+  (def- tls-frame-payload ((conn tls/TLSConnection) (deadline i64) (want i64) (buf str) (off i64)) -> (? TlsReadChunk) !io
+    (let* ((n (len buf)) (end (fx+ off want)))
       (cond
-        ((fx= want n) (cons conn (cons acc "")))
-        ((fx= want 0) (cons conn (cons "" acc)))
-        ((fx< want n) (cons conn (cons (sub acc 0 want) (sub acc want n))))
-        (t (tls-read-chunks conn (fx- want n) timeout-ms (if (fx= n 0) nil (list acc)) 16)))))
+        ((fx> want 4194304) nil)
+        ((fx<= end n)
+         (cons conn (cons (if (fx= want 0) "" (sub buf off end)) (tls-cursor buf end n))))
+        (t (tls-read-chunks conn (fx- end n) deadline
+             (if (fx= off n) nil (list (sub buf off n))) 16)))))
 
-  ;; Read one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
-  ;; Caller retains ownership of conn on nil and must close it.
-  (def- tls-read-frame ((conn tls/TLSConnection) (timeout-ms i64) (buf str)) -> (? TlsReadChunk) !io
-    (let ((hdr (tls-read-exact conn 4 timeout-ms buf)))
-      (if (null hdr)
-        nil
-        (let* ((conn1 (car hdr))
-               (hlen-str (car (cdr hdr)))
-               (rest1 (cdr (cdr hdr)))
-               (plen (tls-decode-u32-be hlen-str)))
-          (if (or (fx< plen 0) (fx> plen 4194304))
-            nil
-            (tls-read-exact conn1 plen timeout-ms rest1))))))
+  ;; Read the length at the cursor, assembling a separate header only if split across records.
+  (def- tls-frame-in-buffer ((conn tls/TLSConnection) (deadline i64) (buf str) (off i64) (empty-left i64)) -> (? TlsReadChunk) !io
+    (let* ((n (len buf)) (have (fx- n off)))
+      (cond
+        ((fx>= have 4)
+         (tls-frame-payload conn deadline (tls-swap-u32 (bytes-u32-at buf off)) buf (fx+ off 4)))
+        ((fx> have 0)
+         (let ((header (tls-read-chunks conn (fx- 4 have) deadline (list (sub buf off n)) 16)))
+           (if (null header) nil
+             (let* ((data (cdr header)) (cursor (cdr data)))
+               (tls-frame-payload (car header) deadline (tls-swap-u32 (bytes-u32-at (car data) 0))
+                 (car cursor) (cdr cursor))))))
+        ((fx= empty-left 0) nil)
+        (t
+         (let ((rd (tls-read-before conn deadline)))
+           (if (or (null rd) (eq (cdr rd) 'eof)) nil
+             (tls-frame-in-buffer (car rd) deadline (cdr rd) 0 (fx- empty-left 1))))))))
+
+  ;; Bound the entire frame read; nil is terminal and the caller must release the socket.
+  (def- tls-read-frame ((conn tls/TLSConnection) (timeout-ms i64) (cursor TlsCursor)) -> (? TlsReadChunk) !io
+    (tls-frame-in-buffer conn (tls-frame-deadline timeout-ms) (car cursor) (cdr cursor) 16))
 
   ;; Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
   ;; Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
@@ -469,12 +493,12 @@
         (progn
           (tls/acr-tls-close conn)
           nil)
-        (tls/acr-tls-write conn (cat (tls-encode-u32-be plen) payload)))))
+        (tls/acr-tls-write conn (cat (bytes-u32 (tls-swap-u32 plen)) payload)))))
 
   ;; Serve persistent length-prefixed encrypted RPC frames on one accepted TLS 1.3 connection.
   ;; Closes the accepted socket on EOF, read/frame errors, handler exceptions, and >4 MiB replies.
-  (def- tls-conn-loop ((conn tls/TLSConnection) (handler (fn (str) str)) (buf str)) -> bool (!io !try !dyn)
-    (let ((fr (tls-read-frame conn 30000 buf)))
+  (def- tls-conn-loop ((conn tls/TLSConnection) (handler (fn (str) str)) (cursor TlsCursor)) -> bool (!io !try !dyn)
+    (let ((fr (tls-read-frame conn 30000 cursor)))
       (if (null fr)
         (tls/acr-tls-close conn)
         (let* ((conn1 (car fr))
@@ -501,7 +525,7 @@
                (conn (tls/acr-tls-accept lfd cert-der priv-seed 60000)))
           (if (not (null conn))
             (progn
-              (spawn (lambda () (tls-conn-loop conn handler "")) nil)
+              (spawn (lambda () (tls-conn-loop conn handler '("" . 0))) nil)
               (tls-accept-loop lfd cert-der priv-seed handler 0))
             (let ((stop2 (recv-timeout 0))
                   (elapsed (fx- (sys-time-ns) t0)))
@@ -554,12 +578,18 @@
     (let ((conn1 (tls-write-frame conn payload)))
       (if (null conn1)
         nil
-        (let ((fr (tls-read-frame conn1 timeout-ms "")))
+        (let ((fr (tls-read-frame conn1 timeout-ms '("" . 0))))
           (if (null fr)
             (progn
               (tls/acr-tls-close conn1)
               nil)
-            (cons (car fr) (car (cdr fr))))))))
+            (let* ((data (cdr fr)) (cursor (cdr data)))
+              (if (equal (car cursor) "")
+                (cons (car fr) (car data))
+                (progn
+                  ;; This API has one outstanding request and nowhere to retain unsolicited bytes.
+                  (tls/acr-tls-close (car fr))
+                  nil))))))))
 
   ;; Send TLS 1.3 close_notify and close the encrypted inter-node tunnel socket.
   (def cluster-tls-close ((conn tls/TLSConnection)) -> bool !io
