@@ -111,6 +111,8 @@ type PayloadVec = []int64
 type TcpReplyTuple = []any
 
 // Message protocol ADT exchanged between the TCP server and client actor nodes.
+// The n/doubled payloads stay gradual any: the wire carries arbitrary-precision integers that an
+// i64 guard, and therefore any closed union over i64, would reject.
 type TcpMsg interface {
 	isTcpMsg()
 }
@@ -129,6 +131,15 @@ type TcpOk struct {
 }
 
 func (TcpOk) isTcpMsg() {}
+
+// Handle to a peer actor node speaking the TcpMsg protocol, making every send statically checked.
+type TcpPid = AlPid[TcpMsg]
+
+// sys-exec reply list: the child exit code followed by its captured stdout and stderr.
+type ExecResult = []any /* int64 | string */
+
+// Handle to the actor collecting the launched server's ExecResult.
+type ExecPid = AlPid[ExecResult]
 
 // Pure 0-tag helpers
 // Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
@@ -167,7 +178,8 @@ func runServer(serverPort Port, clientPort Port) any {
 			_ = vals
 			if alTruthy(validTcpReqP(n, vals)) {
 				nodeConnect(2, "127.0.0.1", clientPort)
-				return send(makePid(2, 1), buildTcpReply(n, vals))
+				var peer TcpPid = makePid(2, 1)
+				return send(peer, buildTcpReply(n, vals))
 			}
 		}
 		panic("Invalid actor request")
@@ -178,10 +190,13 @@ func runServer(serverPort Port, clientPort Port) any {
 // !caps: (!actors !net)
 func runClient(serverPort Port) TcpReplyTuple {
 	nodeConnect(1, "127.0.0.1", serverPort)
-	send(
-		makePid(1, 1),
-		TcpReq{N: alBigInt("1000000000000000000000000000000"), Values: []any{10, 20, 30, 40}},
-	)
+	{
+		var server TcpPid = makePid(1, 1)
+		send(
+			server,
+			TcpReq{N: alBigInt("1000000000000000000000000000000"), Values: []any{10, 20, 30, 40}},
+		)
+	}
 	__xar_msg := alRecvTimeout(2000) // recv-match
 	if __xar_msg == nil {
 		panic("Actor client timed out")
@@ -235,7 +250,7 @@ func callClient(f func(Port) TcpReplyTuple, serverPort Port) TcpReplyTuple {
 
 // Background actor that launches a server command and forwards its exit tuple.
 // !caps: (!actors !exec)
-func spawnServer(parent AlPid[any], argv []string, serverPort Port, clientPort Port) any {
+func spawnServer(parent ExecPid, argv []string, serverPort Port, clientPort Port) any {
 	return send(
 		parent,
 		sysExec(
@@ -258,7 +273,7 @@ func spawnServer(parent AlPid[any], argv []string, serverPort Port, clientPort P
 func demoWithServer(argv []string) []any {
 	serverPort, clientPort := choosePorts(sysTimeNs())
 	_ = nodeListen(2, clientPort)
-	parent := self()
+	var parent ExecPid = self()
 	_worker := spawn(spawnServer, []any{parent, argv, serverPort, clientPort})
 	earlyRc := awaitServerExit(200)
 	if (!(earlyRc == nil)) {

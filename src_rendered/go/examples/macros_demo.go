@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 12 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 13 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -63,6 +63,9 @@ type OptScore = *int64
 
 // Fixed-shape card pairing an entry label with its normalized score.
 type ScoreCard = []any
+
+// Closed-union payload of a parse-positive result: the accepted score or its error message.
+type ParseOut = any /* int64 | string */
 
 func init() {
 	newtype(score, i64)
@@ -130,13 +133,26 @@ func applyScore(f func(int64) int64, n int64) int64 {
 	return f(n)
 }
 
-// Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
+// Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping,
+// widening each payload into the closed union (or i64 str).
 // local
-func parsePositive(n int64) any {
+func parsePositive(n int64) struct{ Head AlSym; Tail ParseOut } {
 	if (n > 0) {
-		return alCons(alSym("ok"), n)
+		var v ParseOut = n
+		return alCons(alSym("ok"), v)
 	} else {
-		return alCons(alSym("err"), "non-positive")
+		var v ParseOut = "non-positive"
+		return alCons(alSym("err"), v)
+	}
+}
+
+// Narrows a let-ok payload to i64 by ruling out the str alternative, falling back to 0 on a message.
+// local
+func parseOutI64(v ParseOut) int64 {
+	if stringp(v) {
+		return 0
+	} else {
+		return v
 	}
 }
 
@@ -170,7 +186,10 @@ func demo() []any {
 	d := whenLet(v(lookupPos(scores, "alpha")), (v + 5))
 	e := to(3, 4, dbl)
 	f := doto([]any{1, 2}, car(), cdr())
-	g := letOk(x(parsePositive(7))(y(parsePositive((x + 3)))), alCons(alSym("ok"), (y * 2)))
+	g := letOk(
+		x(parsePositive(7))(y(parsePositive((parseOutI64(x) + 3)))),
+		alCons(alSym("ok"), (parseOutI64(y) * 2)),
+	)
 	h := condLet(
 		v(lookupPos(scores, "beta"), (v + 100)),
 		v(lookupPos(scores, "alpha"), (v + 5)),

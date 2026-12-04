@@ -9,9 +9,6 @@
 /// Integer identifier assigned to each spawned Fibonacci worker actor.
 pub type WorkerId = i64;
 
-/// Ordered list of spawned worker actor PIDs.
-pub type WorkerPids = Vec<Pid>;
-
 /// Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 pub type EchoTuple = (i64, i64, String, Vec<f32>, Vec<u8>);
 
@@ -31,6 +28,18 @@ pub enum ActorMsg {
     BinBatch(String, Vec<f32>, Vec<u8>),
     EchoReply(i64, i64, String, Vec<f32>, Vec<u8>),
 }
+
+/// Parent mailbox protocol: ActorMsg replies plus the raw binary the demo self-sends to promote SHARED_BIN.
+pub type ParentMsg = AlienVal<(ActorMsg, String)>;
+
+/// Handle to the demo parent actor, which accepts ParentMsg.
+pub type ParentPid = Pid<ParentMsg>;
+
+/// Handle to a spawned worker or echo actor, which accepts the ActorMsg protocol.
+pub type WorkerPid = Pid<ActorMsg>;
+
+/// Ordered list of spawned worker actor PIDs.
+pub type WorkerPids = Vec<WorkerPid>;
 
 /// Pure 0-tag compute helpers
 /// Tail-recursive Fibonacci accumulator run concurrently across OS-thread worker actors.
@@ -75,7 +84,7 @@ fn await_opt_future(f: Option<Future<i64>>) -> i64 {
 /// Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 // local
 // !caps: !actors
-fn worker(parent: Pid, id: WorkerId, n: i64) -> Symbol {
+fn worker(parent: ParentPid, id: WorkerId, n: i64) -> Symbol {
     send(parent, ActorMsg::WorkResult(id, fib(n, 0, 1)));
     sym("sent")
 }
@@ -83,7 +92,7 @@ fn worker(parent: Pid, id: WorkerId, n: i64) -> Symbol {
 /// Spawns one Fibonacci worker actor per worker id and returns their collected pids.
 // local
 // !caps: !actors
-fn spawn_fib_workers(parent: Pid, ids: Vec<WorkerId>, n: i64, acc: WorkerPids) -> WorkerPids {
+fn spawn_fib_workers(parent: ParentPid, ids: Vec<WorkerId>, n: i64, acc: WorkerPids) -> WorkerPids {
     if ids.is_none() {
         reverse(acc)
     } else {
@@ -118,7 +127,7 @@ fn collect_results(k: i64, acc: i64) -> i64 {
 /// Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
 // local
 // !caps: !actors
-fn echo_bin(parent: Pid) -> Symbol {
+fn echo_bin(parent: ParentPid) -> Symbol {
     let __xar_msg = recv_timeout(5000); // recv-match
     match __xar_msg {
         None => {
@@ -158,7 +167,7 @@ fn recv_echo() -> EchoTuple {
 /// Runs 4 parallel Fibonacci workers plus a typed (future i64) and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD check.
 // !caps: !actors
 pub fn demo() -> ActorDemoResult {
-    let me = self_();
+    let me: ParentPid = self_();
     let fut_fib: Future<i64> = spawn_fib_future(30);
     let _workers = spawn_fib_workers(me, vec![1, 2, 3, 4], 30, None);
     let total = collect_results(4, 0);
@@ -172,8 +181,8 @@ pub fn demo() -> ActorDemoResult {
     let sb = recv();
     let fv = (vec![f64(1), f64(2), f64(3), f64(4)]).clone();
     let uv = (vec![65, 76, 73, 69, 78]).clone();
-    let w1 = spawn(echo_bin, vec![me]);
-    let w2 = spawn(echo_bin, vec![me]);
+    let w1: WorkerPid = spawn(echo_bin, vec![me]);
+    let w2: WorkerPid = spawn(echo_bin, vec![me]);
     send(w1, ActorMsg::BinBatch(sb, fv, uv));
     send(w2, ActorMsg::BinBatch(sb, fv, uv));
     let r1 = recv_echo();

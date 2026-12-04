@@ -59,12 +59,25 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 /** Reply fields keep the doubled arbitrary-precision integer unconstrained by an i64 guard. */
 /** @typedef {[string, unknown, bigint]} TcpReplyTuple */
 
-/** Message protocol ADT exchanged between the TCP server and client actor nodes. */
+/**
+ * Message protocol ADT exchanged between the TCP server and client actor nodes.
+ * The n/doubled payloads stay gradual any: the wire carries arbitrary-precision integers that an
+ * i64 guard, and therefore any closed union over i64, would reject.
+ */
 /** @typedef {{ _tag: "TcpReq", n: unknown, values: PayloadVec } | { _tag: "TcpOk", tag: string, doubled: unknown, count: bigint }} TcpMsg */
 /** @param {unknown} n @param {PayloadVec} values @returns {TcpMsg} */
 function TcpReq(n, values) { return { _tag: "TcpReq", n, values }; }
 /** @param {string} tag @param {unknown} doubled @param {bigint} count @returns {TcpMsg} */
 function TcpOk(tag, doubled, count) { return { _tag: "TcpOk", tag, doubled, count }; }
+
+/** Handle to a peer actor node speaking the TcpMsg protocol, making every send statically checked. */
+/** @typedef {Pid<TcpMsg>} TcpPid */
+
+/** sys-exec reply list: the child exit code followed by its captured stdout and stderr. */
+/** @typedef {readonly (bigint | string)[]} ExecResult */
+
+/** Handle to the actor collecting the launched server's ExecResult. */
+/** @typedef {Pid<ExecResult>} ExecPid */
 
 /**
  * Pure 0-tag helpers
@@ -108,7 +121,8 @@ function runServer(serverPort, clientPort) {
       const vals = __xar_m.values;
       if (al_truthy(validTcpReqP(n, vals))) {
         nodeConnect(2n, "127.0.0.1", clientPort);
-        return send(makePid(2n, 1n), buildTcpReply(n, vals));
+        const peer = makePid(2n, 1n);
+        return send(peer, buildTcpReply(n, vals));
       }
     }
     throw new Error("Invalid actor request");
@@ -119,7 +133,10 @@ function runServer(serverPort, clientPort) {
 /** @param {Port} serverPort @caps (!actors !net) @returns {TcpReplyTuple} */
 function runClient(serverPort) {
   nodeConnect(1n, "127.0.0.1", serverPort);
-  send(makePid(1n, 1n), TcpReq(1000000000000000000000000000000n, [10n, 20n, 30n, 40n]));
+  {
+    const server = makePid(1n, 1n);
+    send(server, TcpReq(1000000000000000000000000000000n, [10n, 20n, 30n, 40n]));
+  }
   const __xar_msg = recvTimeout(2000n); // recv-match
   if (__xar_msg === null) {
     throw new Error("Actor client timed out");
@@ -164,7 +181,7 @@ function callClient(f, serverPort) {
 }
 
 /** Background actor that launches a server command and forwards its exit tuple. */
-/** @param {Pid} parent @param {readonly string[]} argv @param {Port} serverPort @param {Port} clientPort @caps (!actors !exec) */
+/** @param {ExecPid} parent @param {readonly string[]} argv @param {Port} serverPort @param {Port} clientPort @caps (!actors !exec) */
 function spawnServer(parent, argv, serverPort, clientPort) {
   return send(
     parent,

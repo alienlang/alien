@@ -20,12 +20,23 @@ pub type AstWorkStack = Vec<AstWorkItem>;
 pub type PayloadMap = HashMap<Symbol, Val>;
 
 /// Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
+/// The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
+/// integers, and sandbox results that no closed union over the typed scalars could describe.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JitMsg {
-    JitReq(Pid, Port, Vec<Val>, String, PayloadMap),
-    JitResp(Symbol, Pid, Val),
+    JitReq(JitPid, Port, Vec<Val>, String, PayloadMap),
+    JitResp(Symbol, JitPid, Val),
     JitBye,
 }
+
+/// Handle to a node speaking the JitMsg protocol, making every request and reply send statically checked.
+pub type JitPid = Pid<JitMsg>;
+
+/// sys-exec reply list: the server exit code followed by its captured stdout and stderr.
+pub type ExecResult = Vec<AlienVal<(i64, String)>>;
+
+/// Handle to the actor collecting the launched server's ExecResult.
+pub type ExecPid = Pid<ExecResult>;
 
 /// Pure 0-tag helpers
 /// Pushes vector elements paired with depth d as (tuple any i64) onto the traversal stack for ast-bounded-loop.
@@ -181,7 +192,7 @@ pub fn run_server(port: Port, ready: String) -> Val {
 // !caps: (!actors !net)
 pub fn run_client(srv_port: Port, cli_port: Port) -> Vec<Val> {
     node_connect(1, "127.0.0.1", srv_port);
-    let remote_main = make_pid(1, 1);
+    let remote_main: JitPid = make_pid(1, 1);
     let code = vec![
         vec![
             sym("def"),
@@ -222,7 +233,7 @@ pub fn run_client(srv_port: Port, cli_port: Port) -> Vec<Val> {
 
 /// Launches the separate JIT server process and reports its exit tuple to the parent.
 // !caps: (!actors !exec)
-pub fn spawn_srv(parent: Pid, comp: String, srv_lp: String, port: Port, ready: String) -> Val {
+pub fn spawn_srv(parent: ExecPid, comp: String, srv_lp: String, port: Port, ready: String) -> Val {
     send(
         parent,
         sys_exec(

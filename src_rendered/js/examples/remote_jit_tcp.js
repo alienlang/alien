@@ -54,14 +54,27 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 /** Symbol-keyed map holding untrusted remote request arguments. */
 /** @typedef {ReadonlyMap<string, unknown>} PayloadMap */
 
-/** Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes. */
-/** @typedef {{ _tag: "JitReq", replyPid: Pid, replyPort: Port, code: readonly unknown[], fnName: string, payload: PayloadMap } | { _tag: "JitResp", tag: string, worker: Pid, ans: unknown } | { _tag: "JitBye" }} JitMsg */
-/** @param {Pid} replyPid @param {Port} replyPort @param {readonly unknown[]} code @param {string} fnName @param {PayloadMap} payload @returns {JitMsg} */
+/**
+ * Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
+ * The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
+ * integers, and sandbox results that no closed union over the typed scalars could describe.
+ */
+/** @typedef {{ _tag: "JitReq", replyPid: JitPid, replyPort: Port, code: readonly unknown[], fnName: string, payload: PayloadMap } | { _tag: "JitResp", tag: string, worker: JitPid, ans: unknown } | { _tag: "JitBye" }} JitMsg */
+/** @param {JitPid} replyPid @param {Port} replyPort @param {readonly unknown[]} code @param {string} fnName @param {PayloadMap} payload @returns {JitMsg} */
 function JitReq(replyPid, replyPort, code, fnName, payload) { return { _tag: "JitReq", replyPid, replyPort, code, fnName, payload }; }
-/** @param {string} tag @param {Pid} worker @param {unknown} ans @returns {JitMsg} */
+/** @param {string} tag @param {JitPid} worker @param {unknown} ans @returns {JitMsg} */
 function JitResp(tag, worker, ans) { return { _tag: "JitResp", tag, worker, ans }; }
 /** @returns {JitMsg} */
 function JitBye() { return { _tag: "JitBye" }; }
+
+/** Handle to a node speaking the JitMsg protocol, making every request and reply send statically checked. */
+/** @typedef {Pid<JitMsg>} JitPid */
+
+/** sys-exec reply list: the server exit code followed by its captured stdout and stderr. */
+/** @typedef {readonly (bigint | string)[]} ExecResult */
+
+/** Handle to the actor collecting the launched server's ExecResult. */
+/** @typedef {Pid<ExecResult>} ExecPid */
 
 /**
  * Pure 0-tag helpers
@@ -270,7 +283,7 @@ function runClient(srvPort, cliPort) {
 }
 
 /** Launches the separate JIT server process and reports its exit tuple to the parent. */
-/** @param {Pid} parent @param {string} comp @param {string} srvLp @param {Port} port @param {string} ready @caps (!actors !exec) */
+/** @param {ExecPid} parent @param {string} comp @param {string} srvLp @param {Port} port @param {string} ready @caps (!actors !exec) */
 function spawnSrv(parent, comp, srvLp, port, ready) {
   return send(
     parent,

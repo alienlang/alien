@@ -33,9 +33,6 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 /** Integer identifier assigned to each spawned Fibonacci worker actor. */
 export type WorkerId = bigint;
 
-/** Ordered list of spawned worker actor PIDs. */
-export type WorkerPids = readonly Pid[];
-
 /** Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors. */
 export type EchoTuple = [bigint, bigint, string, Float32Array, Uint8Array];
 
@@ -53,6 +50,18 @@ export type ActorMsg = { tag: "WorkResult"; id: WorkerId; val: bigint } | { tag:
 export function WorkResult(id: WorkerId, val: bigint): ActorMsg { return { tag: "WorkResult", id, val }; }
 export function BinBatch(buf: string, f32s: Float32Array, u8s: Uint8Array): ActorMsg { return { tag: "BinBatch", buf, f32s, u8s }; }
 export function EchoReply(nbytes: bigint, b0: bigint, buf: string, f32s: Float32Array, u8s: Uint8Array): ActorMsg { return { tag: "EchoReply", nbytes, b0, buf, f32s, u8s }; }
+
+/** Parent mailbox protocol: ActorMsg replies plus the raw binary the demo self-sends to promote SHARED_BIN. */
+export type ParentMsg = ActorMsg | string;
+
+/** Handle to the demo parent actor, which accepts ParentMsg. */
+export type ParentPid = Pid<ParentMsg>;
+
+/** Handle to a spawned worker or echo actor, which accepts the ActorMsg protocol. */
+export type WorkerPid = Pid<ActorMsg>;
+
+/** Ordered list of spawned worker actor PIDs. */
+export type WorkerPids = readonly WorkerPid[];
 
 /**
  * Pure 0-tag compute helpers
@@ -101,7 +110,7 @@ function awaitOptFuture(f: Promise<bigint> | null): bigint {
 /** Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent. */
 // local
 /** @caps !actors */
-function worker(parent: Pid, id: WorkerId, n: bigint): string {
+function worker(parent: ParentPid, id: WorkerId, n: bigint): string {
   send(parent, WorkResult(id, fib(n, 0n, 1n)));
   return sym("sent");
 }
@@ -109,7 +118,7 @@ function worker(parent: Pid, id: WorkerId, n: bigint): string {
 /** Spawns one Fibonacci worker actor per worker id and returns their collected pids. */
 // local
 /** @caps !actors */
-function spawnFibWorkers(parent: Pid, ids: readonly WorkerId[], n: bigint, acc: WorkerPids): WorkerPids {
+function spawnFibWorkers(parent: ParentPid, ids: readonly WorkerId[], n: bigint, acc: WorkerPids): WorkerPids {
   if ((ids === null)) {
     return reverse(acc);
   } else {
@@ -144,7 +153,7 @@ function collectResults(k: bigint, acc: bigint): bigint {
 /** Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers. */
 // local
 /** @caps !actors */
-function echoBin(parent: Pid): string {
+function echoBin(parent: ParentPid): string {
   const __xar_msg = recvTimeout(5000n); // recv-match
   if (__xar_msg === null) {
     throw new Error("Timed out waiting for BinBatch");
@@ -187,7 +196,7 @@ function recvEcho(): EchoTuple {
 /** Runs 4 parallel Fibonacci workers plus a typed (future i64) and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD check. */
 /** @caps !actors */
 export function demo(): ActorDemoResult {
-  const me = self();
+  const me: ParentPid = self();
   const futFib: Promise<bigint> = spawnFibFuture(30n);
   const _workers = spawnFibWorkers(me, [1n, 2n, 3n, 4n], 30n, null);
   const total = collectResults(4n, 0n);
@@ -201,8 +210,8 @@ export function demo(): ActorDemoResult {
   const sb = recv();
   const fv = new Float32Array([f64(1n), f64(2n), f64(3n), f64(4n)]);
   const uv = Uint8Array.from([65n, 76n, 73n, 69n, 78n], Number);
-  const w1 = spawn(echoBin, [me]);
-  const w2 = spawn(echoBin, [me]);
+  const w1: WorkerPid = spawn(echoBin, [me]);
+  const w2: WorkerPid = spawn(echoBin, [me]);
   send(w1, BinBatch(sb, fv, uv));
   send(w2, BinBatch(sb, fv, uv));
   const r1 = recvEcho();

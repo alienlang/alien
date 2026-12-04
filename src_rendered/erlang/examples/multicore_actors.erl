@@ -2,13 +2,10 @@
 % effects: spawn=3
 -module(alien_mod).
 -export([demo/0]).
--export_type([workerid/0, workerpids/0, echotuple/0, workersummary/0, zerocopysummary/0, actordemoresult/0]).
+-export_type([workerid/0, echotuple/0, workersummary/0, zerocopysummary/0, actordemoresult/0, parentpid/0, workerpid/0, workerpids/0]).
 
 %% Integer identifier assigned to each spawned Fibonacci worker actor.
 -type workerid() :: integer().
-
-%% Ordered list of spawned worker actor PIDs.
--type workerpids() :: list(pid()).
 
 %% Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 -type echotuple() :: {integer(), integer(), string(), list(float()), list(integer())}.
@@ -24,6 +21,18 @@
 
 %% Message protocol ADT exchanged between the demo parent and worker/echo actors.
 %% -type actormsg() :: {workresult, workerid(), integer()} | {binbatch, string(), list(float()), list(integer())} | {echoreply, integer(), integer(), string(), list(float()), list(integer())}.
+
+%% Parent mailbox protocol: ActorMsg replies plus the raw binary the demo self-sends to promote SHARED_BIN.
+%% -type parentmsg() :: actormsg() | string().
+
+%% Handle to the demo parent actor, which accepts ParentMsg.
+-type parentpid() :: pid().
+
+%% Handle to a spawned worker or echo actor, which accepts the ActorMsg protocol.
+-type workerpid() :: pid().
+
+%% Ordered list of spawned worker actor PIDs.
+-type workerpids() :: list(workerpid()).
 
 %% Pure 0-tag compute helpers
 %% Tail-recursive Fibonacci accumulator run concurrently across OS-thread worker actors.
@@ -65,7 +74,7 @@ await_opt_future(F) ->
 %% Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 % local
 % !caps: !actors
-% -spec worker(pid(), workerid(), integer()) -> atom().
+% -spec worker(parentpid(), workerid(), integer()) -> atom().
 worker(Parent, Id, N) ->
     (Parent ! {workresult, Id, fib(N, 0, 1)}),
     sent.
@@ -73,7 +82,7 @@ worker(Parent, Id, N) ->
 %% Spawns one Fibonacci worker actor per worker id and returns their collected pids.
 % local
 % !caps: !actors
-% -spec spawn_fib_workers(pid(), list(workerid()), integer(), workerpids()) -> workerpids().
+% -spec spawn_fib_workers(parentpid(), list(workerid()), integer(), workerpids()) -> workerpids().
 spawn_fib_workers(Parent, Ids, N, Acc) ->
     case (Ids =:= nil orelse Ids =:= []) of
         true -> lists:reverse(Acc);
@@ -104,7 +113,7 @@ collect_results(K, Acc) ->
 %% Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
 % local
 % !caps: !actors
-% -spec echo_bin(pid()) -> atom().
+% -spec echo_bin(parentpid()) -> atom().
 echo_bin(Parent) ->
     receive
         {binbatch, B, Fv, Uv} -> (Parent ! {echoreply, al_len(B), al_at(B, 0), B, Fv, Uv}),

@@ -23,9 +23,6 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 # Integer identifier assigned to each spawned Fibonacci worker actor.
 type WorkerId = int
 
-# Ordered list of spawned worker actor PIDs.
-type WorkerPids = list[Pid]
-
 # Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 type EchoTuple = tuple[int, int, str, list[float], list[int]]
 
@@ -59,6 +56,18 @@ class EchoReply:
     u8s: list[int]
 
 ActorMsg = WorkResult | BinBatch | EchoReply
+
+# Parent mailbox protocol: ActorMsg replies plus the raw binary the demo self-sends to promote SHARED_BIN.
+type ParentMsg = ActorMsg | str
+
+# Handle to the demo parent actor, which accepts ParentMsg.
+type ParentPid = Pid[ParentMsg]
+
+# Handle to a spawned worker or echo actor, which accepts the ActorMsg protocol.
+type WorkerPid = Pid[ActorMsg]
+
+# Ordered list of spawned worker actor PIDs.
+type WorkerPids = list[WorkerPid]
 
 # Pure 0-tag compute helpers
 # Tail-recursive Fibonacci accumulator run concurrently across OS-thread worker actors.
@@ -96,14 +105,14 @@ def await_opt_future(f: Future[int] | None) -> int:
 # Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 # local
 # !caps: !actors
-def worker(parent: Pid, id: WorkerId, n: int) -> str:
+def worker(parent: ParentPid, id: WorkerId, n: int) -> str:
     send(parent, WorkResult(id, fib(n, 0, 1)))
     return sym("sent")
 
 # Spawns one Fibonacci worker actor per worker id and returns their collected pids.
 # local
 # !caps: !actors
-def spawn_fib_workers(parent: Pid, ids: list[WorkerId], n: int, acc: WorkerPids) -> WorkerPids:
+def spawn_fib_workers(parent: ParentPid, ids: list[WorkerId], n: int, acc: WorkerPids) -> WorkerPids:
     if (ids is None):
         return reverse(acc)
     else:
@@ -128,7 +137,7 @@ def collect_results(k: int, acc: int) -> int:
 # Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
 # local
 # !caps: !actors
-def echo_bin(parent: Pid) -> str:
+def echo_bin(parent: ParentPid) -> str:
     __xar_msg = recv_timeout(5000)  # recv-match
     if __xar_msg is None:
         raise RuntimeError("Timed out waiting for BinBatch")
@@ -155,7 +164,7 @@ def recv_echo() -> EchoTuple:
 # Runs 4 parallel Fibonacci workers plus a typed (future i64) and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD check.
 # !caps: !actors
 def demo() -> ActorDemoResult:
-    me = self()
+    me: ParentPid = self()
     fut_fib: Future[int] = spawn_fib_future(30)
     _workers = spawn_fib_workers(me, [1, 2, 3, 4], 30, None)
     total = collect_results(4, 0)
@@ -167,8 +176,8 @@ def demo() -> ActorDemoResult:
     sb = recv()
     fv = list([f64(1), f64(2), f64(3), f64(4)])
     uv = list([65, 76, 73, 69, 78])
-    w1 = spawn(echo_bin, [me])
-    w2 = spawn(echo_bin, [me])
+    w1: WorkerPid = spawn(echo_bin, [me])
+    w2: WorkerPid = spawn(echo_bin, [me])
     send(w1, BinBatch(sb, fv, uv))
     send(w2, BinBatch(sb, fv, uv))
     r1 = recv_echo()

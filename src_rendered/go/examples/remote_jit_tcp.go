@@ -119,12 +119,14 @@ type AstWorkStack = []AstWorkItem
 type PayloadMap = map[AlSym]any
 
 // Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
+// The code/payload/ans fields stay gradual any: they carry untrusted remote ASTs, arbitrary-precision
+// integers, and sandbox results that no closed union over the typed scalars could describe.
 type JitMsg interface {
 	isJitMsg()
 }
 
 type JitReq struct {
-	ReplyPid AlPid[any]
+	ReplyPid JitPid
 	ReplyPort Port
 	Code []any
 	FnName string
@@ -135,7 +137,7 @@ func (JitReq) isJitMsg() {}
 
 type JitResp struct {
 	Tag AlSym
-	Worker AlPid[any]
+	Worker JitPid
 	Ans any
 }
 
@@ -144,6 +146,15 @@ func (JitResp) isJitMsg() {}
 type JitBye struct{}
 
 func (JitBye) isJitMsg() {}
+
+// Handle to a node speaking the JitMsg protocol, making every request and reply send statically checked.
+type JitPid = AlPid[JitMsg]
+
+// sys-exec reply list: the server exit code followed by its captured stdout and stderr.
+type ExecResult = []any /* int64 | string */
+
+// Handle to the actor collecting the launched server's ExecResult.
+type ExecPid = AlPid[ExecResult]
 
 // Pure 0-tag helpers
 // Pushes vector elements paired with depth d as (tuple any i64) onto the traversal stack for ast-bounded-loop.
@@ -311,7 +322,7 @@ func runServer(port Port, ready string) any {
 // !caps: (!actors !net)
 func runClient(srvPort Port, cliPort Port) []any {
 	nodeConnect(1, "127.0.0.1", srvPort)
-	remoteMain := makePid(1, 1)
+	var remoteMain JitPid = makePid(1, 1)
 	code := []any{
 		[]any{
 			alSym("def"),
@@ -358,7 +369,7 @@ func runClient(srvPort Port, cliPort Port) []any {
 
 // Launches the separate JIT server process and reports its exit tuple to the parent.
 // !caps: (!actors !exec)
-func spawnSrv(parent AlPid[any], comp string, srvLp string, port Port, ready string) any {
+func spawnSrv(parent ExecPid, comp string, srvLp string, port Port, ready string) any {
 	return send(
 		parent,
 		sysExec(
