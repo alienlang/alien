@@ -617,6 +617,7 @@
          ((equal hs "list") "list")
          ((or (equal hs "vec") (equal hs "vector") (equal hs "!vec")) "vec")
          ((or (equal hs "map") (equal hs "!map")) "map")
+         ((equal hs "future") "future")
          (t nil))))
     (t nil)))
 
@@ -784,6 +785,9 @@
       (equal hn "__xa_raw_f64_ref")
       (equal hn "__xa_raw_i64_struct")
       (equal hn "__xa_raw_i64_ref")
+      (equal hn "__xa_plain_vec_p")
+      (equal hn "__xa_raw_f64_struct_p")
+      (equal hn "__xa_raw_i64_struct_p")
       (equal hn "lambda")
       (equal hn "->>")
       (equal hn "progn")
@@ -965,7 +969,9 @@
                 (xa-air-l-infer-retcnt-loop rem fn-ret-map has-mv nc)))
              ((or (equal hn "__xa_vec_lit") (equal hn "__xa_while")
                   (equal hn "__xa_raw_f64_struct") (equal hn "__xa_raw_f64_ref")
-                  (equal hn "__xa_raw_i64_struct") (equal hn "__xa_raw_i64_ref"))
+                  (equal hn "__xa_raw_i64_struct") (equal hn "__xa_raw_i64_ref")
+                  (equal hn "__xa_plain_vec_p") (equal hn "__xa_raw_f64_struct_p")
+                  (equal hn "__xa_raw_i64_struct_p"))
               (let* ((s1 (if in-catch (xa-air-l-push-all-mode args 'scan-ret env t rem) rem))
                      (nc (if (and (eq mode 'tail) (fx< max-cnt 1)) 1 max-cnt)))
                 (xa-air-l-infer-retcnt-loop s1 fn-ret-map has-mv nc)))
@@ -1173,7 +1179,9 @@
               (xa-air-l-expr-can-mv-loop rem mv-set fn-ret-map))
              ((or (equal hn "__xa_vec_lit") (equal hn "__xa_while")
                   (equal hn "__xa_raw_f64_struct") (equal hn "__xa_raw_f64_ref")
-                  (equal hn "__xa_raw_i64_struct") (equal hn "__xa_raw_i64_ref"))
+                  (equal hn "__xa_raw_i64_struct") (equal hn "__xa_raw_i64_ref")
+                  (equal hn "__xa_plain_vec_p") (equal hn "__xa_raw_f64_struct_p")
+                  (equal hn "__xa_raw_i64_struct_p"))
               (xa-air-l-expr-can-mv-loop
                 (if in-catch (xa-air-l-push-all-mode args 'scan-ret env t rem) rem)
                 mv-set fn-ret-map))
@@ -1410,7 +1418,9 @@
              ((or (equal hn "quote") (equal hn "lambda") (equal hn "values")
                   (equal hn "__xa_vec_lit") (equal hn "__xa_while") (equal hn "__xa_setq")
                   (equal hn "__xa_raw_f64_struct") (equal hn "__xa_raw_f64_ref")
-                  (equal hn "__xa_raw_i64_struct") (equal hn "__xa_raw_i64_ref"))
+                  (equal hn "__xa_raw_i64_struct") (equal hn "__xa_raw_i64_ref")
+                  (equal hn "__xa_plain_vec_p") (equal hn "__xa_raw_f64_struct_p")
+                  (equal hn "__xa_raw_i64_struct_p"))
               (xa-air-l-exact-mv-loop rem n fn-ret-map sigs exact-m))
              ((equal hn "__xa_uniq")
               (xa-air-l-exact-mv-loop (if (pairp (cdr args)) (cons (list 'tail (nth 1 args) env nil) rem) rem)
@@ -1961,8 +1971,37 @@
     (list (list 'var cvar) (list 'blk-ref t-blk nil) (list 'blk-ref f-blk nil))
     nil nil))
 
-;; Emit one return-type guard (scalar `h.check`, boxed/raw struct kind+len+tag check, or ADT tag-range check) on `v`.
-(def xa-air-l-emit-one-retguard (v gk st)
+;; Branch to `bok` iff `v` is a plain tag-5 boxed vector (subtag 104 only, rejecting raw structs 120/152), else `btr`.
+(def xa-air-l-emit-plain-vec-guard-br (v bok btr st)
+  (let* ((kr (xa-air-l-emit1 "pvk" "b1" "h.is" (list (list 'imm-kind "vec") (list 'var v)) st))
+         (b1 (xa-air-l-fresh-blk "pvg1_" (cdr kr)))
+         (b2 (xa-air-l-fresh-blk "pvg2_" (cdr b1)))
+         (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car b1) btr) (cdr b2)))
+         (st2 (xa-air-l-open-blk (car b1) nil nil st1))
+         (r1 (xa-air-l-emit1 "pvf64" "b1" "h.is" (list (list 'imm-kind "raw-f64-struct") (list 'var v)) st2))
+         (st3 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car r1) btr (car b2)) (cdr r1)))
+         (st4 (xa-air-l-open-blk (car b2) nil nil st3))
+         (r2 (xa-air-l-emit1 "pvi64" "b1" "h.is" (list (list 'imm-kind "raw-i64-struct") (list 'var v)) st4)))
+    (xa-air-l-close-blk (xa-air-l-emit-br-plain (car r2) btr bok) (cdr r2))))
+
+;; Emit a runtime return guard validating a `(tuple ...)` plain boxed vector (subtag 104) of exact length `n`.
+(def xa-air-l-emit-tup-retguard (v n st)
+  (let* ((bl (xa-air-l-fresh-blk "tgl_" st))
+         (bok (xa-air-l-fresh-blk "tgok_" (cdr bl)))
+         (btr (xa-air-l-fresh-blk "tgtr_" (cdr bok)))
+         (st1 (xa-air-l-emit-plain-vec-guard-br v (car bl) (car btr) (cdr btr)))
+         (st2 (xa-air-l-open-blk (car bl) nil nil st1))
+         (lnr (xa-air-l-emit1 "tgln" "val" "h.vec.len" (list (list 'var v)) st2))
+         (cnr (xa-air-l-emit-int n (cdr lnr)))
+         (lck (xa-air-l-emit1 "tglk" "b1" "h.fx.eq" (list (list 'var (car lnr)) (list 'var (car cnr))) (cdr cnr))))
+    (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) (car bok) (car btr)) (cdr lck))
+      (xa-air-l-open-blk (car btr) nil (list "cold"))
+      (xa-air-l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil))
+      (xa-air-l-open-blk (car bok) nil nil)
+      (cons v))))
+
+;; Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, or `tup`) on `v`.
+(def xa-air-l-emit-one-retguard-nonopt (v gk st)
   (cond
     ((stringp gk)
      (xa-air-l-emit1 "rg" "val" "h.check"
@@ -1970,14 +2009,13 @@
     ((and (pairp gk) (eq (car gk) 'adt))
      (let* ((base (nth 1 gk))
             (nvars (nth 2 gk))
-            (kr (xa-air-l-emit1 "agk" "b1" "h.is" (list (list 'imm-kind "vec") (list 'var v)) st))
-            (bl (xa-air-l-fresh-blk "agl_" (cdr kr)))
+            (bl (xa-air-l-fresh-blk "agl_" st))
             (bt (xa-air-l-fresh-blk "agt_" (cdr bl)))
             (blo (xa-air-l-fresh-blk "aglo_" (cdr bt)))
             (bhi (xa-air-l-fresh-blk "aghi_" (cdr blo)))
             (bok (xa-air-l-fresh-blk "agok_" (cdr bhi)))
             (btr (xa-air-l-fresh-blk "agtr_" (cdr bok)))
-            (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car bl) (car btr)) (cdr btr)))
+            (st1 (xa-air-l-emit-plain-vec-guard-br v (car bl) (car btr) (cdr btr)))
             (st2 (xa-air-l-open-blk (car bl) nil nil st1))
             (vvr (xa-air-l-emit1 "agv" "val" "h.refine" (list (list 'var v) (list 'imm-fact (list "kind" "vec"))) st2))
             (lnr (xa-air-l-emit1 "agln" "val" "h.vec.len" (list (list 'var (car vvr))) (cdr vvr)))
@@ -2004,18 +2042,21 @@
          (xa-air-l-open-blk (car bok) nil nil)
          (cons (car vvr)))))
     ((and (pairp gk) (or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct)))
-     (let* ((kstr (cond
+     (let* ((is-boxed (eq (car gk) 'struct))
+            (kstr (cond
                     ((eq (car gk) 'raw-f64-struct) "raw-f64-struct")
                     ((eq (car gk) 'raw-i64-struct) "raw-i64-struct")
                     (t "vec")))
             (nf (nth 1 gk))
             (tsym-str (nth 2 gk))
-            (kr (xa-air-l-emit1 "sgk" "b1" "h.is" (list (list 'imm-kind kstr) (list 'var v)) st))
-            (bl (xa-air-l-fresh-blk "sgl_" (cdr kr)))
+            (bl (xa-air-l-fresh-blk "sgl_" st))
             (bt (xa-air-l-fresh-blk "sgt_" (cdr bl)))
             (bok (xa-air-l-fresh-blk "sgok_" (cdr bt)))
             (btr (xa-air-l-fresh-blk "sgtr_" (cdr bok)))
-            (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car bl) (car btr)) (cdr btr)))
+            (st1 (if is-boxed
+                   (xa-air-l-emit-plain-vec-guard-br v (car bl) (car btr) (cdr btr))
+                   (let ((kr (xa-air-l-emit1 "sgk" "b1" "h.is" (list (list 'imm-kind kstr) (list 'var v)) (cdr btr))))
+                     (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car bl) (car btr)) (cdr kr)))))
             (st2 (xa-air-l-open-blk (car bl) nil nil st1))
             (raw-p (not (eq (car gk) 'struct)))
             ;; raw structs: exact header size `8 * (nf + 2)` bytes and slot 0 read directly (the generic vec ops treat
@@ -2043,7 +2084,23 @@
          (cons v))))
     ((and (pairp gk) (eq (car gk) 'pvec))
      (xa-air-l-emit-pvec-retguard v st))
+    ((and (pairp gk) (eq (car gk) 'tup))
+     (xa-air-l-emit-tup-retguard v (nth 1 gk) st))
     (t (cons v st))))
+
+;; Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`.
+(def xa-air-l-emit-one-retguard (v gk st)
+  (if (and (pairp gk) (eq (car gk) 'opt))
+    (let* ((knil (xa-air-l-emit1 "ogn" "b1" "h.null?" (list (list 'var v)) st))
+           (bchk (xa-air-l-fresh-blk "ogc_" (cdr knil)))
+           (bok (xa-air-l-fresh-blk "ogok_" (cdr bchk)))
+           (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car knil) (car bok) (car bchk)) (cdr bok)))
+           (st2 (xa-air-l-open-blk (car bchk) nil nil st1))
+           (ir (xa-air-l-emit-one-retguard-nonopt v (nth 1 gk) st2)))
+      (->> (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car bok) nil)) nil nil) (cdr ir))
+        (xa-air-l-open-blk (car bok) nil nil)
+        (cons v)))
+    (xa-air-l-emit-one-retguard-nonopt v gk st)))
 
 ;; Emit a full AIR-H return guard validating all `xa-pvec-ok-p` invariants (N-10) on value `v`:
 ;; 5-slot plain vec tagged `'__pvec`, fixnum `cnt >= 0`, fixnum `shift` in `{5,10,...,60}`,
@@ -4513,6 +4570,11 @@
                       (eval-list (if (null ci) args (list (car args)))))
                  (xa-air-l-eval-args eval-list env 'raw-i64-ref
                    (list ci in-tail want-mv (and (numberp knf) (fx<= ci knf))) kstk st))))
+            ((equal hn "__xa_plain_vec_p")
+             (if (not (fx= argc 1))
+               (xa-air-l-cont (list 'err "air-lower: __xa_plain_vec_p expects 1 arg") kstk st)
+               (xa-air-l-eval (nth 0 args) env nil 1
+                 (cons (list 'plain-vec-p in-tail want-mv) kstk) st)))
             ((or (equal hn "__xa_raw_f64_struct_p") (equal hn "__xa_raw_i64_struct_p"))
              (let ((sub (if (equal hn "__xa_raw_f64_struct_p") 120 152)))
                (if (not (fx= argc 3))
@@ -5132,7 +5194,35 @@
       (eq tag 'val-cmp)
       (eq tag 'bin-with-val)
       (eq tag 'pair2)
+      (eq tag 'plain-vec-p)
       (eq tag 'raw-struct-p)))
+
+;; Lower `__xa_plain_vec_p`: return `t` iff `v` is a tag-5 boxed vector with subtag 104 (excluding raw structs 120/152).
+(def xa-air-l-emit-plain-vec-p (v in-tail want-mv rem st)
+  (let* ((kr (xa-air-l-emit1 "pvk" "b1" "h.is" (list (list 'imm-kind "vec") (list 'var v)) st))
+         (b1 (xa-air-l-fresh-blk "pv1_" (cdr kr)))
+         (b2 (xa-air-l-fresh-blk "pv2_" (cdr b1)))
+         (bok (xa-air-l-fresh-blk "pvo_" (cdr b2)))
+         (bf (xa-air-l-fresh-blk "pvf_" (cdr bok)))
+         (bj (xa-air-l-fresh-blk "pvj_" (cdr bf)))
+         (st1 (xa-air-l-close-blk (xa-air-l-br-term (car kr) (car b1) (car bf) (cdr bj)) (cdr bj)))
+         (st2 (xa-air-l-open-blk-mut (car b1) nil nil st1))
+         (r1 (xa-air-l-emit1 "pvf64" "b1" "h.is" (list (list 'imm-kind "raw-f64-struct") (list 'var v)) st2))
+         (st3 (xa-air-l-close-blk (xa-air-l-br-term (car r1) (car bf) (car b2) (cdr r1)) (cdr r1)))
+         (st4 (xa-air-l-open-blk-mut (car b2) nil nil st3))
+         (r2 (xa-air-l-emit1 "pvi64" "b1" "h.is" (list (list 'imm-kind "raw-i64-struct") (list 'var v)) st4))
+         (st5 (xa-air-l-close-blk (xa-air-l-br-term (car r2) (car bf) (car bok) (cdr r2)) (cdr r2)))
+         (st6 (xa-air-l-open-blk-mut (car bok) nil nil st5))
+         (tvr (xa-air-l-emit-t st6))
+         (st7 (xa-air-l-close-blk (xa-air-l-jump-term (car bj) (list (car tvr)) (cdr tvr)) (cdr tvr)))
+         (st8 (xa-air-l-open-blk-mut (car bf) nil nil st7))
+         (nvr (xa-air-l-emit-nil st8))
+         (st9 (xa-air-l-close-blk (xa-air-l-jump-term (car bj) (list (car nvr)) (cdr nvr)) (cdr nvr)))
+         (vr (xa-air-l-fresh-vals-loop "mr_" 1 st9 nil))
+         (pnames (car vr))
+         (jparams (xa-air-l-params-add-nil-facts (xa-air-l-mk-dst-specs pnames nil) nil))
+         (st10 (xa-air-l-open-blk-mut (car bj) jparams nil (cdr vr))))
+    (xa-air-l-return (list 'ok (car pnames)) in-tail want-mv rem st10)))
 
 ;; Lower `__xa_raw_{f64,i64}_struct_p`: emit short-circuiting kind (`h.is`, foldable by facts), exact header size
 ;; (`8 * (nf + 2)` bytes, i.e. `nf + 1` slots) and slot-0 tag checks, reading the object directly; returns `t` or `nil`.
@@ -5966,6 +6056,9 @@
                             st1)))
                 (xa-air-l-cont (list 'term) rem st2)))))
 
+         ((eq tag 'plain-vec-p)
+          (xa-air-l-emit-plain-vec-p (nth 1 vres) (nth 1 fr) (nth 2 fr) rem st))
+
          ((eq tag 'raw-struct-p)
           (xa-air-l-emit-raw-struct-p (nth 1 vres) (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) rem st))
 
@@ -6627,13 +6720,67 @@
     ((null (cdr body)) (car body))
     (t (cons 'progn body))))
 
-;; Synthesize a source-level runtime guard expression validating a struct (boxed or raw-f64/raw-i64) or
-;; ADT value against its tag and arity.
-(def xa-air-l-cmod-struct-guard-expr (var-sym pt cmod)
+;; Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
+(def xa-air-l-parse-uint-loop (s i n acc)
+  (if (fx>= i n)
+    acc
+    (let ((c (char-code-at s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (xa-air-l-parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        nil))))
+
+;; Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
+(def xa-air-l-parse-uint (s)
+  (if (and (stringp s) (fx> (len s) 0))
+    (xa-air-l-parse-uint-loop s 0 (len s) 0)
+    nil))
+
+;; Strip one or more leading `"opt:"` prefixes from a normalized optional runtime type string.
+(def xa-air-l-strip-opt-pfx (s)
+  (if (and (stringp s) (fx>= (len s) 5) (equal (sub s 0 4) "opt:"))
+    (xa-air-l-strip-opt-pfx (sub s 4 (len s)))
+    s))
+
+;; Synthesize an inline primitive predicate expression for the inner type of an `"opt:<inner>"` guard.
+(def xa-air-l-cmod-prim-guard-expr (var-sym pt)
+  (cond
+    ((equal pt "i64")
+     (list 'and (list '__xa_b_numberp var-sym)
+           (list '__xa_b_>= var-sym -1152921504606846976)
+           (list '__xa_b_<= var-sym 1152921504606846975)))
+    ((equal pt "f64") (list '__xa_b_f64p var-sym))
+    ((equal pt "str") (list '__xa_b_stringp var-sym))
+    ((equal pt "sym") (list '__xa_b_symbolp var-sym))
+    ((equal pt "pair") (list '__xa_b_pairp var-sym))
+    ((equal pt "list") (list 'or (list '__xa_b_null var-sym) (list '__xa_b_pairp var-sym)))
+    ((equal pt "fn") (list '__xa_b_functionp var-sym))
+    ((equal pt "vec") (list '__xa_b_vecp var-sym))
+    ((equal pt "map") (list '__xa_b_mapp var-sym))
+    ((equal pt "slice") (list '__xa_b_slicep var-sym))
+    ((equal pt "pid") (list '__xa_b_pidp var-sym))
+    ((equal pt "future") (list '__xa_b_futurep var-sym))
+    ((equal pt "i64-vec") (list '__xa_b_i64-vecp var-sym))
+    ((equal pt "f64-vec") (list '__xa_b_f64-vecp var-sym))
+    ((equal pt "f32-vec") (list '__xa_b_f32-vecp var-sym))
+    ((equal pt "i32-vec") (list '__xa_b_i32-vecp var-sym))
+    ((equal pt "u8-vec") (list '__xa_b_u8-vecp var-sym))
+    (t nil)))
+
+;; Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `future`,
+;; `tup:<N>`, boxed/raw structs, and ADTs).
+(def xa-air-l-cmod-struct-guard-nonopt (var-sym pt cmod)
   (cond
     ((not (stringp pt)) nil)
+    ((equal pt "future")
+     (list '__xa_b_futurep var-sym))
+    ((and (fx>= (len pt) 5) (equal (sub pt 0 4) "tup:"))
+     (let ((n (xa-air-l-parse-uint (sub pt 4 (len pt)))))
+       (if (null n)
+         nil
+         (list 'and (list '__xa_plain_vec_p var-sym)
+               (list '__xa_b_fx= (list '__xa_b_vec-len var-sym) n)))))
     ((equal pt "pvec")
-     (list 'and (list '__xa_b_vecp var-sym)
+     (list 'and (list '__xa_plain_vec_p var-sym)
            (list '__xa_b_fx= (list '__xa_b_vec-len var-sym) 5)
            (list '__xa_b_eq (list '__xa_b_vec-ref var-sym 0) (list 'quote '__pvec))
            (list 'let (list (list '__air_pcnt (list '__xa_b_vec-ref var-sym 1))
@@ -6665,7 +6812,7 @@
               ((and (xa-typ-struct-all-i64-p pt cmod) (fx>= nf 1))
                (list '__xa_raw_i64_struct_p var-sym nf (list 'quote tsym)))
               (t
-               (list 'and (list '__xa_b_vecp var-sym)
+               (list 'and (list '__xa_plain_vec_p var-sym)
                      (list '__xa_b_fx= (list '__xa_b_vec-len var-sym) (+ nf 1))
                      (list '__xa_b_eq (list '__xa_b_vec-ref var-sym 0) (list 'quote tsym)))))))
          ((or (not (null (xa-typ-data-rec pt cmod)))
@@ -6681,7 +6828,7 @@
                 ;; Slot 0 is let-bound in test position (the let body still lowers to direct branches): a fixnum tag
                 ;; (the `__xa_fixp` fast arm, refining the tag to fix) takes two fixnum compares; any other tag takes
                 ;; the generic `numberp`/`>=`/`<` arm, exactly the check this guard always performed.
-                (list 'and (list '__xa_b_vecp var-sym)
+                (list 'and (list '__xa_plain_vec_p var-sym)
                       (list '__xa_b_fx>= (list '__xa_b_vec-len var-sym) 1)
                       (list 'let (list (list '__air_tag (list '__xa_b_vec-ref var-sym 0)))
                         (list 'or
@@ -6692,6 +6839,20 @@
                                     (list '__xa_b_>= '__air_tag base)
                                     (list '__xa_b_< '__air_tag (+ base nvars))))))))))
          (t nil))))))
+
+;; Synthesize a source-level runtime guard expression validating a struct, ADT, `pvec`, `future`,
+;; `tup:<N>`, or `opt:<inner>` value.
+(def xa-air-l-cmod-struct-guard-expr (var-sym pt cmod)
+  (cond
+    ((not (stringp pt)) nil)
+    ((and (fx>= (len pt) 5) (equal (sub pt 0 4) "opt:"))
+     (let* ((inner (xa-air-l-strip-opt-pfx pt))
+            (ig (or (xa-air-l-cmod-prim-guard-expr var-sym inner)
+                    (xa-air-l-cmod-struct-guard-nonopt var-sym inner cmod))))
+       (if (null ig)
+         nil
+         (list 'or (list '__xa_b_null var-sym) ig))))
+    (t (xa-air-l-cmod-struct-guard-nonopt var-sym pt cmod))))
 
 ;; Wrap a compiler-module function body in a `let` checking its struct/ADT return guard before returning.
 (def xa-air-l-cmod-wrap-ret-guard (body rtype cmod)
@@ -6737,10 +6898,13 @@
 ;; are alpha-renamed first.
 (def xa-air-l-cmod-guard-reserved-names () -> xa-air-l-str-list
   (list "__xa_b_vecp" "__xa_b_vec-len" "__xa_b_vec-ref" "__xa_b_eq" "__xa_b_fx=" "__xa_b_fx>="
-    "__xa_b_numberp" "__xa_b_>=" "__xa_b_<" "__xa_b_<=" "__xa_b_fxand" "__xa_b_fxshr" "__xa_b_null"
-    "__xa_b_error" "__xa_b_fx<" "__xa_fixp" "and" "or" "if" "let" "quote"
+    "__xa_b_fx<" "__xa_fixp" "__xa_b_numberp" "__xa_b_>=" "__xa_b_<" "__xa_b_<=" "__xa_b_fxand"
+    "__xa_b_fxshr" "__xa_b_null" "__xa_b_f64p" "__xa_b_stringp" "__xa_b_symbolp" "__xa_b_pairp"
+    "__xa_b_functionp" "__xa_b_mapp" "__xa_b_slicep" "__xa_b_pidp" "__xa_b_futurep"
+    "__xa_b_i64-vecp" "__xa_b_f64-vecp" "__xa_b_f32-vecp" "__xa_b_i32-vecp" "__xa_b_u8-vecp"
+    "__xa_b_error" "and" "or" "if" "let" "quote"
     "__air_ret" "__air_tag" "__air_pcnt" "__air_pshf" "__air_proot" "__air_ptail"
-    "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
+    "__xa_plain_vec_p" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
 
 ;; Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 ;; struct/ADT guards.
@@ -6788,15 +6952,17 @@
     (t nil)))
 
 ;; Map a compiler-module type code (`1` -> `i64`, primitive type string) to a scalar AIR guard name,
-;; excluding `any`/`bool`/struct/ADT types.
+;; excluding `any`/`bool`/struct/ADT/`pvec`/`future`/`tup:`/`opt:` types.
 (def xa-air-l-cmod-type-sym-name (tc allowbig)
   (cond
     ((and allowbig (equal tc 1)) nil)
-    ((or (null tc) (equal tc 0) (equal tc "bool") (equal tc "pvec")) nil)
+    ((or (null tc) (equal tc 0) (equal tc "bool") (equal tc "pvec") (equal tc "future")) nil)
     ((equal tc 1) "i64")
     ((stringp tc)
      (if (or (and (fx>= (len tc) 7) (equal (sub tc 0 7) "struct:"))
-             (and (fx>= (len tc) 4) (equal (sub tc 0 4) "adt:")))
+             (and (fx>= (len tc) 4) (equal (sub tc 0 4) "adt:"))
+             (and (fx>= (len tc) 5) (equal (sub tc 0 4) "tup:"))
+             (and (fx>= (len tc) 5) (equal (sub tc 0 4) "opt:")))
        nil
        tc))
     (t nil)))
@@ -6840,12 +7006,15 @@
          (xa-air-err (cat "air-lower: unknown capability !" raw)))
         (t (xa-air-l-cmod-caps-mask (cdr dcaps) (fxor mask bit)))))))
 
-;; Build a structured return-guard descriptor for a struct (`struct`/`raw-f64-struct`/`raw-i64-struct`),
-;; persistent vector (`pvec`), or ADT return type.
-(def xa-air-l-cmod-struct-ret-guard (pt cmod)
+;; Build a non-optional structured return-guard descriptor for structs, `pvec`, `future`, `tup:<N>`, or ADTs.
+(def xa-air-l-cmod-struct-ret-guard-nonopt (pt cmod)
   (cond
     ((not (stringp pt)) nil)
     ((equal pt "pvec") (list 'pvec))
+    ((equal pt "future") "future")
+    ((and (fx>= (len pt) 5) (equal (sub pt 0 4) "tup:"))
+     (let ((n (xa-air-l-parse-uint (sub pt 4 (len pt)))))
+       (if (null n) nil (list 'tup n))))
     (t
      (let ((nf (xa-typ-struct-nf pt cmod)))
        (cond
@@ -6867,6 +7036,17 @@
               nil
               (list 'adt (car drec) (xa-list-len (nth 1 drec))))))
          (t nil))))))
+
+;; Build a structured return-guard descriptor for a struct, `pvec`, `future`, `tup:<N>`, `opt:<inner>`, or ADT return type.
+(def xa-air-l-cmod-struct-ret-guard (pt cmod)
+  (cond
+    ((not (stringp pt)) nil)
+    ((and (fx>= (len pt) 5) (equal (sub pt 0 4) "opt:"))
+     (let* ((inner (xa-air-l-strip-opt-pfx pt))
+            (ig (or (xa-air-l-cmod-struct-ret-guard-nonopt inner cmod)
+                    (xa-air-l-guard-kind-sym inner))))
+       (if (null ig) nil (list 'opt ig))))
+    (t (xa-air-l-cmod-struct-ret-guard-nonopt pt cmod))))
 
 ;; Convert one compiled-module (`cmod`) function record into an AIR-lowerable def record with struct/ADT
 ;; guards, tracing, and caps.
@@ -7422,6 +7602,10 @@
                    (symbol-to-string (xa-air-l-unwrap-tag-sym (nth 3 tst))))
              env)
            env))
+    ((and (pairp tst) (symbolp (car tst)) (xa-air-proper-list-p tst) (fx= (xa-list-len tst) 2)
+          (equal (str (car tst)) "__xa_plain_vec_p")
+          (symbolp (nth 1 tst)) (not (null (nth 1 tst))) (not (eq (nth 1 tst) t)))
+     (cons (xa-air-l-cw-narrow (nth 1 tst) "vec" env) env))
     ((and (symbolp tst) (not (null tst)) (not (eq tst t))
           (equal (xa-sb-get-val (symbol-to-string tst) (car env)) "list"))
      (cons (xa-air-l-cw-narrow tst "pair" env) env))
@@ -7639,7 +7823,8 @@
          (if (fx= argc 2)
            (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'rawref (nth 1 args)) ks)) vs ctx)
            (xa-air-l-cw-run ks (cons 'none vs) ctx)))
-        ((or (equal hn "__xa_raw_i64_ref") (equal hn "__xa_raw_f64_struct_p") (equal hn "__xa_raw_i64_struct_p"))
+        ((or (equal hn "__xa_raw_i64_ref") (equal hn "__xa_plain_vec_p")
+             (equal hn "__xa_raw_f64_struct_p") (equal hn "__xa_raw_i64_struct_p"))
          (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs ctx))
         ((equal hn "->>")
          (if (fx< argc 1)
