@@ -15145,12 +15145,15 @@
          ((and (equal argc 2) (equal idx 0) (equal hn "has")) "map")
          (t 0)))
       ((100 103 109)
-       (if (or (and (equal argc 1) (xa-str-in hn "map-len" "map-keys"))
-               (and (equal argc 2)
-                 (or (equal hn "map-merge")
-                     (and (equal idx 0) (xa-str-in hn "map-get" "get" "map-has" "map-del" "del"))))
-               (and (equal argc 3) (equal idx 0) (xa-str-in hn "map-put" "map-get-or" "get-or")))
-         "map" 0))
+       (cond
+         ((and (equal argc 2) (equal hn "mod")) 1)
+         ((or (and (equal argc 1) (xa-str-in hn "map-len" "map-keys"))
+              (and (equal argc 2)
+                (or (equal hn "map-merge")
+                    (and (equal idx 0) (xa-str-in hn "map-get" "get" "map-has" "map-del" "del"))))
+              (and (equal argc 3) (equal idx 0) (xa-str-in hn "map-put" "map-get-or" "get-or")))
+          "map")
+         (t 0)))
       (112
        (cond
          ((or (and (equal argc 1) (equal hn "pvec-len"))
@@ -17486,6 +17489,43 @@
   (and (stringp t0)
     (xa-str-in t0 "i64" "f64" "bool" "str" "sym" "slice" "pid" "fn" "future" "nil")))
 
+;; Tests whether a dereferenced type can never hold a flat vector, tuple, struct or ADT value (the only values the
+;; runtime `vec-len` accepts), so the call is rejected statically; unknown and rigid types stay gradual.
+(def xa-gtyp-nonvec-known-p (t0)
+  (cond
+    ((stringp t0)
+     (not (or (equal t0 "vec") (equal t0 "__err__") (equal t0 "__het__") (xa-typ-is-struct-p t0))))
+    ((and (pairp t0) (equal (car t0) "fn")) t)
+    ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m")))
+     (xa-str-in (nth 1 t0) "list" "pair" "map" "pvec" "future"))
+    ((and (pairp t0) (equal (car t0) "h")) (not (equal (nth 1 t0) "vec")))
+    (t nil)))
+
+;; Tests whether a dereferenced type (or a nullable type's payload) is a scalar, function or future, which the runtime
+;; `len` always rejects; strings, slices, lists, maps, vectors and packed vectors stay legal.
+(def xa-gtyp-nolen-known-p (t0)
+  (cond
+    ((and (pairp t0) (equal (car t0) "?")) (xa-gtyp-nolen-known-p (nth 1 t0)))
+    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "pid" "fn" "future"))
+    ((and (pairp t0) (equal (car t0) "fn")) t)
+    ((and (pairp t0) (equal (car t0) "g")) (equal (nth 1 t0) "future"))
+    (t nil)))
+
+;; Tests whether a dereferenced type is a scalar, function, future or map, which the runtime `at` never indexes;
+;; strings, slices, lists, pairs, vectors and packed vectors stay legal.
+(def xa-gtyp-noidx-known-p (t0)
+  (cond
+    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "pid" "fn" "future" "map"))
+    ((and (pairp t0) (equal (car t0) "fn")) t)
+    ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m"))) (xa-str-in (nth 1 t0) "map" "future"))
+    (t nil)))
+
+;; Tests whether the module runs full generic checking (`--strict-types` or any parameterized annotation), where a
+;; builtin argument of a statically known wrong kind is rejected instead of left to the runtime check; untyped
+;; modules stay gradual even when inference derives a precise type.
+(def xa-gtyp-gen-ctx-p (state)
+  (not (null (xa-sb-has-p " ?has_gen" (vec-ref state 3)))))
+
 ;; Infers element/field types of `vec-ref`/`at`, handling `(tuple T1 ... TN)` constant-index bounds and slot types,
 ;; rejecting nullable `(? T)` and `pvec` (and non-vec targets on `vec-ref`), plus structs/ADTs/containers.
 (def xa-gtyp-eval-vecref (hn args_orig arg_vals env state dyn)
@@ -17578,6 +17618,12 @@
          (cat "Type error in "
            (cat (vec-ref state 0)
              (cat ": argument to vec-ref expected vec, got "
+               (xa-gtyp-fmt-eval t0 (car dyn) nil))))))
+      ((and (equal hn "at") (xa-gtyp-noidx-known-p t0) (xa-gtyp-gen-ctx-p state))
+       (error
+         (cat "Type error in "
+           (cat (vec-ref state 0)
+             (cat ": argument to at expected str, list, vec, typed vec, or slice, got "
                (xa-gtyp-fmt-eval t0 (car dyn) nil))))))
       ((and (numberp idx) (>= idx 1))
        (let* ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list "i64") state dyn))
@@ -18166,8 +18212,8 @@
     (and (pairp e) (equal (car e) 'quote) (pairp (cdr e)) (null (nth 1 e)))
     (and (pairp e) (equal (car e) 'list) (null (cdr e)))))
 
-;; Polymorphic type inference and checking for built-in list, pair, and map primitives (`list`, `cons`,
-;; `car`/`cdr`/`cadr`/`cddr`, `nth`/`elt`, `reverse`, `append`, `make-map`/`map-*`); returns `nil` if unhandled.
+;; Polymorphic type inference and checking for built-in length, list, pair, and map primitives (`vec-len`, `len`,
+;; `list`, `cons`, `car`/`cdr`/`cadr`/`cddr`, `nth`/`elt`, `reverse`, `append`, `make-map`/`map-*`); returns `nil` if unhandled.
 (def xa-gtyp-eval-bi-poly (hn argc args_orig arg_vals state dyn)
   (cond
     ((and (equal hn "vec-len") (equal argc 1))
@@ -18187,18 +18233,28 @@
                   (xa-gtyp-fmt-eval t0 (car dyn) nil))))))
          ((or (xa-gtyp-vec-tp-p t0)
               (equal t0 "__err__")
-              (equal t0 "i64-vec")
-              (equal t0 "i32-vec")
-              (equal t0 "u8-vec")
-              (equal t0 "f64-vec")
-              (equal t0 "f32-vec")
               (and (pairp t0) (equal (car t0) "g")
                    (not (xa-str-in (nth 1 t0) "list" "pair" "map" "pvec" "future"))))
           (cons "i64" dyn))
          ((and (pairp t0) (equal (car t0) "tp"))
           (let ((dyn1 (xa-gtyp-chk-arg-pairs hn arg_vals (list "vec") state dyn)))
             (cons "i64" dyn1)))
+         ((and (xa-gtyp-nonvec-known-p t0) (xa-gtyp-gen-ctx-p state))
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to vec-len expected vec, got "
+                  (xa-gtyp-fmt-eval t0 (car dyn) nil))))))
          (t (cons "i64" dyn)))))
+    ((and (equal hn "len") (equal argc 1))
+     (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+       (if (and (xa-gtyp-nolen-known-p t0) (xa-gtyp-gen-ctx-p state))
+         (error
+           (cat "Type error in "
+             (cat (vec-ref state 0)
+               (cat ": argument to len expected str, vec, map, slice, or list, got "
+                 (xa-gtyp-fmt-eval t0 (car dyn) nil)))))
+         (cons "i64" dyn))))
     ((and (equal hn "force") (equal argc 1))
      (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
        (cond

@@ -5,10 +5,11 @@
   (ensures (= result (i64-vec-ref v 0)))
   (if (= (i64-vec-len v) 0) (error "empty input") (i64-vec-ref v 0)))
 
-;; A type-specific operation on a borrow-only argument must stay behind its result guard.
+;; An operation that fails at runtime (index 1 of the 1-element input) on a borrow-only argument must stay behind its
+;; result guard.
 (def peekz ((v !i64-vec)) -> i64
   (requires (> (i64-vec-len v) 0))
-  (ensures (if (> result 100) (> (vec-len v) 0) t))
+  (ensures (if (> result 100) (> (i64-vec-ref v 1) 0) t))
   (i64-vec-ref v 0))
 
 ;; A failing earlier clause takes precedence over an out-of-bounds read in the next clause.
