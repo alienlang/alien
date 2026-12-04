@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 772 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 782 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1131,6 +1131,8 @@ def xa_air_l_guard_kind(typ):
             return "vec"
         elif (al_equal(hs, "map") or al_equal(hs, "!map")):
             return "map"
+        elif al_equal(hs, "future"):
+            return "future"
         else:
             return None
     else:
@@ -1355,42 +1357,51 @@ def xa_air_l_special_form_p(hn):
                                     (
                                         al_equal(hn, "__xa_raw_i64_ref") or
                                         (
-                                            al_equal(hn, "lambda") or
+                                            al_equal(hn, "__xa_plain_vec_p") or
                                             (
-                                                al_equal(hn, "->>") or
+                                                al_equal(hn, "__xa_raw_f64_struct_p") or
                                                 (
-                                                    al_equal(hn, "progn") or
+                                                    al_equal(hn, "__xa_raw_i64_struct_p") or
                                                     (
-                                                        al_equal(hn, "let") or
+                                                        al_equal(hn, "lambda") or
                                                         (
-                                                            al_equal(hn, "let*") or
+                                                            al_equal(hn, "->>") or
                                                             (
-                                                                al_equal(hn, "if") or
+                                                                al_equal(hn, "progn") or
                                                                 (
-                                                                    al_equal(hn, "cond") or
+                                                                    al_equal(hn, "let") or
                                                                     (
-                                                                        al_equal(hn, "case") or
+                                                                        al_equal(hn, "let*") or
                                                                         (
-                                                                            al_equal(hn, "and") or
+                                                                            al_equal(hn, "if") or
                                                                             (
-                                                                                al_equal(hn, "or") or
+                                                                                al_equal(hn, "cond") or
                                                                                 (
-                                                                                    al_equal(hn, "values") or
+                                                                                    al_equal(hn, "case") or
                                                                                     (
-                                                                                        al_equal(hn, "mv-let") or
+                                                                                        al_equal(hn, "and") or
                                                                                         (
-                                                                                            al_equal(hn, "bind") or
+                                                                                            al_equal(hn, "or") or
                                                                                             (
-                                                                                                al_equal(hn, "with-arena") or
+                                                                                                al_equal(hn, "values") or
                                                                                                 (
-                                                                                                    al_equal(hn, "catch-return") or
+                                                                                                    al_equal(hn, "mv-let") or
                                                                                                     (
-                                                                                                        al_equal(hn, "return-val") or
+                                                                                                        al_equal(hn, "bind") or
                                                                                                         (
-                                                                                                            al_equal(hn, "def") or
+                                                                                                            al_equal(hn, "with-arena") or
                                                                                                             (
-                                                                                                                al_equal(hn, "def-") or
-                                                                                                                (al_equal(hn, "defun") or (al_equal(hn, "defun-local") or al_equal(hn, "export")))
+                                                                                                                al_equal(hn, "catch-return") or
+                                                                                                                (
+                                                                                                                    al_equal(hn, "return-val") or
+                                                                                                                    (
+                                                                                                                        al_equal(hn, "def") or
+                                                                                                                        (
+                                                                                                                            al_equal(hn, "def-") or
+                                                                                                                            (al_equal(hn, "defun") or (al_equal(hn, "defun-local") or al_equal(hn, "export")))
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
                                                                                                             )
                                                                                                         )
                                                                                                     )
@@ -1627,7 +1638,10 @@ def xa_air_l_infer_retcnt_loop(stk, fn_ret_map, has_mv, max_cnt):
                 al_equal(hn, "__xa_raw_f64_struct") or
                 al_equal(hn, "__xa_raw_f64_ref") or
                 al_equal(hn, "__xa_raw_i64_struct") or
-                al_equal(hn, "__xa_raw_i64_ref")):
+                al_equal(hn, "__xa_raw_i64_ref") or
+                al_equal(hn, "__xa_plain_vec_p") or
+                al_equal(hn, "__xa_raw_f64_struct_p") or
+                al_equal(hn, "__xa_raw_i64_struct_p")):
                 s1 = (xa_air_l_push_all_mode(args, sym("scan-ret"), env, True, rem) if al_truthy(in_catch) else rem)
                 nc = (1 if (al_eq(mode, sym("tail")) and (max_cnt < 1)) else max_cnt)
                 return xa_air_l_infer_retcnt_loop(s1, fn_ret_map, has_mv, nc)
@@ -1884,7 +1898,10 @@ def xa_air_l_expr_can_mv_loop(stk, mv_set, fn_ret_map):
                 al_equal(hn, "__xa_raw_f64_struct") or
                 al_equal(hn, "__xa_raw_f64_ref") or
                 al_equal(hn, "__xa_raw_i64_struct") or
-                al_equal(hn, "__xa_raw_i64_ref")):
+                al_equal(hn, "__xa_raw_i64_ref") or
+                al_equal(hn, "__xa_plain_vec_p") or
+                al_equal(hn, "__xa_raw_f64_struct_p") or
+                al_equal(hn, "__xa_raw_i64_struct_p")):
                 return xa_air_l_expr_can_mv_loop((xa_air_l_push_all_mode(args, sym("scan-ret"), env, True, rem) if al_truthy(in_catch) else rem), mv_set, fn_ret_map)
             elif al_equal(hn, "__xa_setq"):
                 return xa_air_l_expr_can_mv_loop((
@@ -2172,7 +2189,10 @@ def xa_air_l_exact_mv_loop(stk, n, fn_ret_map, sigs, exact_m):
                 al_equal(hn, "__xa_raw_f64_struct") or
                 al_equal(hn, "__xa_raw_f64_ref") or
                 al_equal(hn, "__xa_raw_i64_struct") or
-                al_equal(hn, "__xa_raw_i64_ref")):
+                al_equal(hn, "__xa_raw_i64_ref") or
+                al_equal(hn, "__xa_plain_vec_p") or
+                al_equal(hn, "__xa_raw_f64_struct_p") or
+                al_equal(hn, "__xa_raw_i64_struct_p")):
                 return xa_air_l_exact_mv_loop(rem, n, fn_ret_map, sigs, exact_m)
             elif al_equal(hn, "__xa_uniq"):
                 return xa_air_l_exact_mv_loop((cons([sym("tail"), nth(1, args), env, None], rem) if pairp(tail(args)) else rem), n, fn_ret_map, sigs, exact_m)
@@ -2895,21 +2915,49 @@ def xa_air_l_emit_br_plain(cvar, t_blk, f_blk):
         None
     )
 
-# Emit one return-type guard (scalar `h.check`, boxed/raw struct kind+len+tag check, or ADT tag-range check) on `v`.
-def xa_air_l_emit_one_retguard(v, gk, st):
+# Branch to `bok` iff `v` is a plain tag-5 boxed vector (subtag 104 only, rejecting raw structs 120/152), else `btr`.
+def xa_air_l_emit_plain_vec_guard_br(v, bok, btr, st):
+    kr = xa_air_l_emit1("pvk", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), v]], st)
+    b1 = xa_air_l_fresh_blk("pvg1_", tail(kr))
+    b2 = xa_air_l_fresh_blk("pvg2_", tail(b1))
+    st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(b1), btr), tail(b2))
+    st2 = xa_air_l_open_blk(head(b1), None, None, st1)
+    r1 = xa_air_l_emit1("pvf64", "b1", "h.is", [[sym("imm-kind"), "raw-f64-struct"], [sym("var"), v]], st2)
+    st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(r1), btr, head(b2)), tail(r1))
+    st4 = xa_air_l_open_blk(head(b2), None, None, st3)
+    r2 = xa_air_l_emit1("pvi64", "b1", "h.is", [[sym("imm-kind"), "raw-i64-struct"], [sym("var"), v]], st4)
+    return xa_air_l_close_blk(xa_air_l_emit_br_plain(head(r2), btr, bok), tail(r2))
+
+# Emit a runtime return guard validating a `(tuple ...)` plain boxed vector (subtag 104) of exact length `n`.
+def xa_air_l_emit_tup_retguard(v, n, st):
+    bl = xa_air_l_fresh_blk("tgl_", st)
+    bok = xa_air_l_fresh_blk("tgok_", tail(bl))
+    btr = xa_air_l_fresh_blk("tgtr_", tail(bok))
+    st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), head(btr), tail(btr))
+    st2 = xa_air_l_open_blk(head(bl), None, None, st1)
+    lnr = xa_air_l_emit1("tgln", "val", "h.vec.len", [[sym("var"), v]], st2)
+    cnr = xa_air_l_emit_int(n, tail(lnr))
+    lck = xa_air_l_emit1("tglk", "b1", "h.fx.eq", [[sym("var"), head(lnr)], [sym("var"), head(cnr)]], tail(cnr))
+    __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bok), head(btr)), tail(lck))
+    __th_2 = xa_air_l_open_blk(head(btr), None, ["cold"], __th_1)
+    __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "type"]], None, None), __th_2)
+    __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3)
+    return cons(v, __th_4)
+
+# Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, or `tup`) on `v`.
+def xa_air_l_emit_one_retguard_nonopt(v, gk, st):
     if stringp(gk):
         return xa_air_l_emit1("rg", "val", "h.check", [[sym("imm-kind"), gk], [sym("var"), v]], st)
     elif (pairp(gk) and al_eq(head(gk), sym("adt"))):
         base = nth(1, gk)
         nvars = nth(2, gk)
-        kr = xa_air_l_emit1("agk", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), v]], st)
-        bl = xa_air_l_fresh_blk("agl_", tail(kr))
+        bl = xa_air_l_fresh_blk("agl_", st)
         bt = xa_air_l_fresh_blk("agt_", tail(bl))
         blo = xa_air_l_fresh_blk("aglo_", tail(bt))
         bhi = xa_air_l_fresh_blk("aghi_", tail(blo))
         bok = xa_air_l_fresh_blk("agok_", tail(bhi))
         btr = xa_air_l_fresh_blk("agtr_", tail(bok))
-        st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), head(btr)), tail(btr))
+        st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), head(btr), tail(btr))
         st2 = xa_air_l_open_blk(head(bl), None, None, st1)
         vvr = xa_air_l_emit1("agv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "vec"]]], st2)
         lnr = xa_air_l_emit1("agln", "val", "h.vec.len", [[sym("var"), head(vvr)]], tail(vvr))
@@ -2938,15 +2986,22 @@ def xa_air_l_emit_one_retguard(v, gk, st):
         (al_eq(head(gk), sym("struct")) or
             al_eq(head(gk), sym("raw-f64-struct")) or
             al_eq(head(gk), sym("raw-i64-struct")))):
+        is_boxed = al_eq(head(gk), sym("struct"))
         kstr = ("raw-f64-struct" if al_eq(head(gk), sym("raw-f64-struct")) else ("raw-i64-struct" if al_eq(head(gk), sym("raw-i64-struct")) else "vec"))
         nf = nth(1, gk)
         tsym_str = nth(2, gk)
-        kr = xa_air_l_emit1("sgk", "b1", "h.is", [[sym("imm-kind"), kstr], [sym("var"), v]], st)
-        bl = xa_air_l_fresh_blk("sgl_", tail(kr))
+        bl = xa_air_l_fresh_blk("sgl_", st)
         bt = xa_air_l_fresh_blk("sgt_", tail(bl))
         bok = xa_air_l_fresh_blk("sgok_", tail(bt))
         btr = xa_air_l_fresh_blk("sgtr_", tail(bok))
-        st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), head(btr)), tail(btr))
+        st1 = (
+            xa_air_l_emit_plain_vec_guard_br(v, head(bl), head(btr), tail(btr))
+            if al_truthy(is_boxed)
+            else (
+                lambda kr:
+                    xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), head(btr)), tail(kr))
+            )(xa_air_l_emit1("sgk", "b1", "h.is", [[sym("imm-kind"), kstr], [sym("var"), v]], tail(btr)))
+        )
         st2 = xa_air_l_open_blk(head(bl), None, None, st1)
         raw_p = al_bool((not al_eq(head(gk), sym("struct"))))
         lck = (
@@ -2985,8 +3040,25 @@ def xa_air_l_emit_one_retguard(v, gk, st):
         return cons(v, __th_4)
     elif (pairp(gk) and al_eq(head(gk), sym("pvec"))):
         return xa_air_l_emit_pvec_retguard(v, st)
+    elif (pairp(gk) and al_eq(head(gk), sym("tup"))):
+        return xa_air_l_emit_tup_retguard(v, nth(1, gk), st)
     else:
         return cons(v, st)
+
+# Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`.
+def xa_air_l_emit_one_retguard(v, gk, st):
+    if (pairp(gk) and al_eq(head(gk), sym("opt"))):
+        knil = xa_air_l_emit1("ogn", "b1", "h.null?", [[sym("var"), v]], st)
+        bchk = xa_air_l_fresh_blk("ogc_", tail(knil))
+        bok = xa_air_l_fresh_blk("ogok_", tail(bchk))
+        st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(knil), head(bok), head(bchk)), tail(bok))
+        st2 = xa_air_l_open_blk(head(bchk), None, None, st1)
+        ir = xa_air_l_emit_one_retguard_nonopt(v, nth(1, gk), st2)
+        __th_1 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), head(bok), None]], None, None), tail(ir))
+        __th_2 = xa_air_l_open_blk(head(bok), None, None, __th_1)
+        return cons(v, __th_2)
+    else:
+        return xa_air_l_emit_one_retguard_nonopt(v, gk, st)
 
 # Emit a full AIR-H return guard validating all `xa-pvec-ok-p` invariants (N-10) on value `v`:
 # 5-slot plain vec tagged `'__pvec`, fixnum `cnt >= 0`, fixnum `shift` in `{5,10,...,60}`,
@@ -5793,6 +5865,11 @@ def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
                     knf = (None if (ci is None) else xa_air_l_known_raw_struct_nf(152, head(args), env, st))
                     eval_list = (args if (ci is None) else [head(args)])
                     return xa_air_l_eval_args(eval_list, env, sym("raw-i64-ref"), [ci, in_tail, want_mv, (numberp(knf) and al_bool((ci <= knf)))], kstk, st)
+            elif al_equal(hn, "__xa_plain_vec_p"):
+                if (not al_num_eq(argc, 1)):
+                    return xa_air_l_cont([sym("err"), "air-lower: __xa_plain_vec_p expects 1 arg"], kstk, st)
+                else:
+                    return xa_air_l_eval(nth(0, args), env, None, 1, cons([sym("plain-vec-p"), in_tail, want_mv], kstk), st)
             elif (al_equal(hn, "__xa_raw_f64_struct_p") or al_equal(hn, "__xa_raw_i64_struct_p")):
                 sub = (120 if al_equal(hn, "__xa_raw_f64_struct_p") else 152)
                 if (not al_num_eq(argc, 3)):
@@ -6567,7 +6644,10 @@ def xa_air_l_cont_term_pass_p(tag):
                                                                                         al_eq(tag, sym("val-cmp")) or
                                                                                         (
                                                                                             al_eq(tag, sym("bin-with-val")) or
-                                                                                            (al_eq(tag, sym("pair2")) or al_eq(tag, sym("raw-struct-p")))
+                                                                                            (
+                                                                                                al_eq(tag, sym("pair2")) or
+                                                                                                (al_eq(tag, sym("plain-vec-p")) or al_eq(tag, sym("raw-struct-p")))
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )
@@ -6590,6 +6670,33 @@ def xa_air_l_cont_term_pass_p(tag):
             )
         )
     )
+
+# Lower `__xa_plain_vec_p`: return `t` iff `v` is a tag-5 boxed vector with subtag 104 (excluding raw structs 120/152).
+def xa_air_l_emit_plain_vec_p(v, in_tail, want_mv, rem, st):
+    kr = xa_air_l_emit1("pvk", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), v]], st)
+    b1 = xa_air_l_fresh_blk("pv1_", tail(kr))
+    b2 = xa_air_l_fresh_blk("pv2_", tail(b1))
+    bok = xa_air_l_fresh_blk("pvo_", tail(b2))
+    bf = xa_air_l_fresh_blk("pvf_", tail(bok))
+    bj = xa_air_l_fresh_blk("pvj_", tail(bf))
+    st1 = xa_air_l_close_blk(xa_air_l_br_term(head(kr), head(b1), head(bf), tail(bj)), tail(bj))
+    st2 = xa_air_l_open_blk_mut(head(b1), None, None, st1)
+    r1 = xa_air_l_emit1("pvf64", "b1", "h.is", [[sym("imm-kind"), "raw-f64-struct"], [sym("var"), v]], st2)
+    st3 = xa_air_l_close_blk(xa_air_l_br_term(head(r1), head(bf), head(b2), tail(r1)), tail(r1))
+    st4 = xa_air_l_open_blk_mut(head(b2), None, None, st3)
+    r2 = xa_air_l_emit1("pvi64", "b1", "h.is", [[sym("imm-kind"), "raw-i64-struct"], [sym("var"), v]], st4)
+    st5 = xa_air_l_close_blk(xa_air_l_br_term(head(r2), head(bf), head(bok), tail(r2)), tail(r2))
+    st6 = xa_air_l_open_blk_mut(head(bok), None, None, st5)
+    tvr = xa_air_l_emit_t(st6)
+    st7 = xa_air_l_close_blk(xa_air_l_jump_term(head(bj), [head(tvr)], tail(tvr)), tail(tvr))
+    st8 = xa_air_l_open_blk_mut(head(bf), None, None, st7)
+    nvr = xa_air_l_emit_nil(st8)
+    st9 = xa_air_l_close_blk(xa_air_l_jump_term(head(bj), [head(nvr)], tail(nvr)), tail(nvr))
+    vr = xa_air_l_fresh_vals_loop("mr_", 1, st9, None)
+    pnames = head(vr)
+    jparams = xa_air_l_params_add_nil_facts(xa_air_l_mk_dst_specs(pnames, None), None)
+    st10 = xa_air_l_open_blk_mut(head(bj), jparams, None, tail(vr))
+    return xa_air_l_return([sym("ok"), head(pnames)], in_tail, want_mv, rem, st10)
 
 # Lower `__xa_raw_{f64,i64}_struct_p`: emit short-circuiting kind (`h.is`, foldable by facts), exact header size
 # (`8 * (nf + 2)` bytes, i.e. `nf + 1` slots) and slot-0 tag checks, reading the object directly; returns `t` or `nil`.
@@ -7382,6 +7489,8 @@ def xa_air_l_cont(vres, kstk, st):
                 jargs = (vargs if (margs is None) else xa_append_fast(vargs, margs))
                 st2 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), jblk, jargs]], None, None), st1)
                 return xa_air_l_cont([sym("term")], rem, st2)
+        elif al_eq(tag, sym("plain-vec-p")):
+            return xa_air_l_emit_plain_vec_p(nth(1, vres), nth(1, fr), nth(2, fr), rem, st)
         elif al_eq(tag, sym("raw-struct-p")):
             return xa_air_l_emit_raw_struct_p(nth(1, vres), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), rem, st)
         else:
@@ -8121,15 +8230,96 @@ def xa_air_l_cmod_body_expr(body: list[Any]):
     else:
         return cons(sym("progn"), body)
 
-# Synthesize a source-level runtime guard expression validating a struct (boxed or raw-f64/raw-i64) or
-# ADT value against its tag and arity.
-def xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod):
+# Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
+def xa_air_l_parse_uint_loop(s, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        c = al_at(s, i)
+        if ((c >= 48) and (c <= 57)):
+            return xa_air_l_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+        else:
+            return None
+
+# Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
+def xa_air_l_parse_uint(s):
+    if (stringp(s) and (al_len(s) > 0)):
+        return xa_air_l_parse_uint_loop(s, 0, al_len(s), 0)
+    else:
+        return None
+
+# Strip one or more leading `"opt:"` prefixes from a normalized optional runtime type string.
+def xa_air_l_strip_opt_pfx(s):
+    if (stringp(s) and (al_len(s) >= 5) and al_equal(al_sub(s, 0, 4), "opt:")):
+        return xa_air_l_strip_opt_pfx(al_sub(s, 4, al_len(s)))
+    else:
+        return s
+
+# Synthesize an inline primitive predicate expression for the inner type of an `"opt:<inner>"` guard.
+def xa_air_l_cmod_prim_guard_expr(var_sym, pt):
+    if al_equal(pt, "i64"):
+        return [
+            sym("and"),
+            [sym("__xa_b_numberp"), var_sym],
+            [sym("__xa_b_>="), var_sym, -1152921504606846976],
+            [sym("__xa_b_<="), var_sym, 1152921504606846975]
+        ]
+    elif al_equal(pt, "f64"):
+        return [sym("__xa_b_f64p"), var_sym]
+    elif al_equal(pt, "str"):
+        return [sym("__xa_b_stringp"), var_sym]
+    elif al_equal(pt, "sym"):
+        return [sym("__xa_b_symbolp"), var_sym]
+    elif al_equal(pt, "pair"):
+        return [sym("__xa_b_pairp"), var_sym]
+    elif al_equal(pt, "list"):
+        return [sym("or"), [sym("__xa_b_null"), var_sym], [sym("__xa_b_pairp"), var_sym]]
+    elif al_equal(pt, "fn"):
+        return [sym("__xa_b_functionp"), var_sym]
+    elif al_equal(pt, "vec"):
+        return [sym("__xa_b_vecp"), var_sym]
+    elif al_equal(pt, "map"):
+        return [sym("__xa_b_mapp"), var_sym]
+    elif al_equal(pt, "slice"):
+        return [sym("__xa_b_slicep"), var_sym]
+    elif al_equal(pt, "pid"):
+        return [sym("__xa_b_pidp"), var_sym]
+    elif al_equal(pt, "future"):
+        return [sym("__xa_b_futurep"), var_sym]
+    elif al_equal(pt, "i64-vec"):
+        return [sym("__xa_b_i64-vecp"), var_sym]
+    elif al_equal(pt, "f64-vec"):
+        return [sym("__xa_b_f64-vecp"), var_sym]
+    elif al_equal(pt, "f32-vec"):
+        return [sym("__xa_b_f32-vecp"), var_sym]
+    elif al_equal(pt, "i32-vec"):
+        return [sym("__xa_b_i32-vecp"), var_sym]
+    elif al_equal(pt, "u8-vec"):
+        return [sym("__xa_b_u8-vecp"), var_sym]
+    else:
+        return None
+
+# Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `future`,
+# `tup:<N>`, boxed/raw structs, and ADTs).
+def xa_air_l_cmod_struct_guard_nonopt(var_sym, pt, cmod):
     if (not stringp(pt)):
         return None
+    elif al_equal(pt, "future"):
+        return [sym("__xa_b_futurep"), var_sym]
+    elif ((al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "tup:")):
+        n = xa_air_l_parse_uint(al_sub(pt, 4, al_len(pt)))
+        if (n is None):
+            return None
+        else:
+            return [
+                sym("and"),
+                [sym("__xa_plain_vec_p"), var_sym],
+                [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), var_sym], n]
+            ]
     elif al_equal(pt, "pvec"):
         return [
             sym("and"),
-            [sym("__xa_b_vecp"), var_sym],
+            [sym("__xa_plain_vec_p"), var_sym],
             [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), var_sym], 5],
             [sym("__xa_b_eq"), [sym("__xa_b_vec-ref"), var_sym, 0], [sym("quote"), sym("__pvec")]],
             [
@@ -8183,7 +8373,7 @@ def xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod):
             else:
                 return [
                     sym("and"),
-                    [sym("__xa_b_vecp"), var_sym],
+                    [sym("__xa_plain_vec_p"), var_sym],
                     [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), var_sym], (nf + 1)],
                     [sym("__xa_b_eq"), [sym("__xa_b_vec-ref"), var_sym, 0], [sym("quote"), tsym]]
                 ]
@@ -8202,7 +8392,7 @@ def xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod):
                 nvars = xa_list_len(nth(1, drec))
                 return [
                     sym("and"),
-                    [sym("__xa_b_vecp"), var_sym],
+                    [sym("__xa_plain_vec_p"), var_sym],
                     [sym("__xa_b_fx>="), [sym("__xa_b_vec-len"), var_sym], 1],
                     [
                         sym("let"),
@@ -8226,6 +8416,24 @@ def xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod):
                 ]
         else:
             return None
+
+# Synthesize a source-level runtime guard expression validating a struct, ADT, `pvec`, `future`,
+# `tup:<N>`, or `opt:<inner>` value.
+def xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod):
+    if (not stringp(pt)):
+        return None
+    elif ((al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "opt:")):
+        inner = xa_air_l_strip_opt_pfx(pt)
+        ig = al_or(
+            xa_air_l_cmod_prim_guard_expr(var_sym, inner),
+            lambda: xa_air_l_cmod_struct_guard_nonopt(var_sym, inner, cmod)
+        )
+        if (ig is None):
+            return None
+        else:
+            return [sym("or"), [sym("__xa_b_null"), var_sym], ig]
+    else:
+        return xa_air_l_cmod_struct_guard_nonopt(var_sym, pt, cmod)
 
 # Wrap a compiler-module function body in a `let` checking its struct/ADT return guard before returning.
 def xa_air_l_cmod_wrap_ret_guard(body, rtype, cmod):
@@ -8288,6 +8496,8 @@ def xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList:
         "__xa_b_eq",
         "__xa_b_fx=",
         "__xa_b_fx>=",
+        "__xa_b_fx<",
+        "__xa_fixp",
         "__xa_b_numberp",
         "__xa_b_>=",
         "__xa_b_<",
@@ -8295,9 +8505,21 @@ def xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList:
         "__xa_b_fxand",
         "__xa_b_fxshr",
         "__xa_b_null",
+        "__xa_b_f64p",
+        "__xa_b_stringp",
+        "__xa_b_symbolp",
+        "__xa_b_pairp",
+        "__xa_b_functionp",
+        "__xa_b_mapp",
+        "__xa_b_slicep",
+        "__xa_b_pidp",
+        "__xa_b_futurep",
+        "__xa_b_i64-vecp",
+        "__xa_b_f64-vecp",
+        "__xa_b_f32-vecp",
+        "__xa_b_i32-vecp",
+        "__xa_b_u8-vecp",
         "__xa_b_error",
-        "__xa_b_fx<",
-        "__xa_fixp",
         "and",
         "or",
         "if",
@@ -8309,6 +8531,7 @@ def xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList:
         "__air_pshf",
         "__air_proot",
         "__air_ptail",
+        "__xa_plain_vec_p",
         "__xa_raw_f64_struct_p",
         "__xa_raw_i64_struct_p"
     ]
@@ -8365,17 +8588,23 @@ def xa_air_l_cmod_raw_i64_ctor_p(rtype, body, cmod):
         return None
 
 # Map a compiler-module type code (`1` -> `i64`, primitive type string) to a scalar AIR guard name,
-# excluding `any`/`bool`/struct/ADT types.
+# excluding `any`/`bool`/struct/ADT/`pvec`/`future`/`tup:`/`opt:` types.
 def xa_air_l_cmod_type_sym_name(tc, allowbig):
     if (al_truthy(allowbig) and al_equal(tc, 1)):
         return None
-    elif ((tc is None) or al_equal(tc, 0) or al_equal(tc, "bool") or al_equal(tc, "pvec")):
+    elif ((tc is None) or
+        al_equal(tc, 0) or
+        al_equal(tc, "bool") or
+        al_equal(tc, "pvec") or
+        al_equal(tc, "future")):
         return None
     elif al_equal(tc, 1):
         return "i64"
     elif stringp(tc):
         if (((al_len(tc) >= 7) and al_equal(al_sub(tc, 0, 7), "struct:")) or
-            ((al_len(tc) >= 4) and al_equal(al_sub(tc, 0, 4), "adt:"))):
+            ((al_len(tc) >= 4) and al_equal(al_sub(tc, 0, 4), "adt:")) or
+            ((al_len(tc) >= 5) and al_equal(al_sub(tc, 0, 4), "tup:")) or
+            ((al_len(tc) >= 5) and al_equal(al_sub(tc, 0, 4), "opt:"))):
             return None
         else:
             return tc
@@ -8425,13 +8654,20 @@ def xa_air_l_cmod_caps_mask(dcaps, mask):
         else:
             return xa_air_l_cmod_caps_mask(tail(dcaps), (mask | bit))
 
-# Build a structured return-guard descriptor for a struct (`struct`/`raw-f64-struct`/`raw-i64-struct`),
-# persistent vector (`pvec`), or ADT return type.
-def xa_air_l_cmod_struct_ret_guard(pt, cmod):
+# Build a non-optional structured return-guard descriptor for structs, `pvec`, `future`, `tup:<N>`, or ADTs.
+def xa_air_l_cmod_struct_ret_guard_nonopt(pt, cmod):
     if (not stringp(pt)):
         return None
     elif al_equal(pt, "pvec"):
         return [sym("pvec")]
+    elif al_equal(pt, "future"):
+        return "future"
+    elif ((al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "tup:")):
+        n = xa_air_l_parse_uint(al_sub(pt, 4, al_len(pt)))
+        if (n is None):
+            return None
+        else:
+            return [sym("tup"), n]
     else:
         nf = xa_typ_struct_nf(pt, cmod)
         if numberp(nf):
@@ -8456,6 +8692,23 @@ def xa_air_l_cmod_struct_ret_guard(pt, cmod):
                 return [sym("adt"), head(drec), xa_list_len(nth(1, drec))]
         else:
             return None
+
+# Build a structured return-guard descriptor for a struct, `pvec`, `future`, `tup:<N>`, `opt:<inner>`, or ADT return type.
+def xa_air_l_cmod_struct_ret_guard(pt, cmod):
+    if (not stringp(pt)):
+        return None
+    elif ((al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "opt:")):
+        inner = xa_air_l_strip_opt_pfx(pt)
+        ig = al_or(
+            xa_air_l_cmod_struct_ret_guard_nonopt(inner, cmod),
+            lambda: xa_air_l_guard_kind_sym(inner)
+        )
+        if (ig is None):
+            return None
+        else:
+            return [sym("opt"), ig]
+    else:
+        return xa_air_l_cmod_struct_ret_guard_nonopt(pt, cmod)
 
 # Convert one compiled-module (`cmod`) function record into an AIR-lowerable def record with struct/ADT
 # guards, tracing, and caps.
@@ -9192,6 +9445,15 @@ def xa_air_l_cw_refine_atom(tst, env, ctx):
             ], env),
             env
         )
+    elif (pairp(tst) and
+        symbolp(head(tst)) and
+        al_truthy(xa_air_proper_list_p(tst)) and
+        al_num_eq(xa_list_len(tst), 2) and
+        al_equal(str(head(tst)), "__xa_plain_vec_p") and
+        symbolp(nth(1, tst)) and
+        (not (nth(1, tst) is None)) and
+        (not al_eq(nth(1, tst), True))):
+        return cons(xa_air_l_cw_narrow(nth(1, tst), "vec", env), env)
     elif (symbolp(tst) and
         (not (tst is None)) and
         (not al_eq(tst, True)) and
@@ -9461,6 +9723,7 @@ def xa_air_l_cw_ev_list(e, env, ks, vs, ctx):
             else:
                 return xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
         elif (al_equal(hn, "__xa_raw_i64_ref") or
+            al_equal(hn, "__xa_plain_vec_p") or
             al_equal(hn, "__xa_raw_f64_struct_p") or
             al_equal(hn, "__xa_raw_i64_struct_p")):
             return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, ctx)

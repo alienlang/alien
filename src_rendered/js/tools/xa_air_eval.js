@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 440 fns, 0 structs | 24 effectful]
+// [Alien pure view (js) | 440 fns, 0 structs | 27 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -122,6 +122,12 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 /** Homogeneous flat vector of arbitrary runtime or AST values. */
 /** @typedef {readonly unknown[]} XaaeAnyVec */
+
+/** Self-test case outcome #(name passed-p got-str expected-str). */
+/** @typedef {[string, boolean, string, string]} XaaeStResult */
+
+/** List of recorded self-test case outcomes. */
+/** @typedef {readonly XaaeStResult[]} XaaeStList */
 
 /** Minimum signed 61-bit Alien fixnum (-2^60), lower bound for unboxed fixnum arithmetic. */
 function xaireFxMin() {
@@ -533,8 +539,8 @@ function xaireListSet(xs, idx, v) {
   return xaireListSetLoop(xs, idx, v, 0n, null);
 }
 
-/** Tail-recursively checks whether every element of a list satisfies a checked unary predicate. */
-/** @template A @param {XaaePred<A>} pred @param {readonly A[]} xs @returns {boolean} */
+/** Tail-recursively checks whether every element of a list satisfies an effect-polymorphic unary predicate. */
+/** @template A @param {((a0: A) => boolean)} pred @param {readonly A[]} xs @caps !e @returns {boolean} */
 function xaireListEvery(pred, xs) {
   if ((xs === null)) {
     return true;
@@ -545,8 +551,8 @@ function xaireListEvery(pred, xs) {
   }
 }
 
-/** Tail-recursively maps a checked unary function over a list, preserving element order. */
-/** @template A, B @param {((a0: A) => B)} f @param {readonly A[]} xs @param {readonly B[]} acc @returns {readonly B[]} */
+/** Tail-recursively maps an effect-polymorphic unary function over a list, preserving element order. */
+/** @template A, B @param {((a0: A) => B)} f @param {readonly A[]} xs @param {readonly B[]} acc @caps !e @returns {readonly B[]} */
 function xaireListMapLoop(f, xs, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -681,6 +687,7 @@ function xaireToHex(u) {
 }
 
 /** Normalizes an AIR symbol or string token to a non-empty identifier string (lowercasing strings). */
+/** @param {unknown} x @returns {(string | null)} */
 function xaireIdentStr(x) {
   if (symbolp(x)) {
     const s = symbolToString(x);
@@ -701,6 +708,7 @@ function xaireIdentStr(x) {
 }
 
 /** Extracts a valid AIR SSA variable or parameter identifier, rejecting the reserved boolean symbol t. */
+/** @param {unknown} x @returns {(string | null)} */
 function xaireValIdentStr(x) {
   const s = xaireIdentStr(x);
   if (((s === null) || al_equal(s, "t"))) {
@@ -1429,7 +1437,7 @@ function xaireB1TrueP(v) {
 }
 
 /** Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap). */
-/** @param {unknown} v @param {XaaeGenSet} deadGens */
+/** @param {unknown} v @param {XaaeGenSet} deadGens @returns {[boolean, unknown]} */
 function xaireDeref(v, deadGens) {
   if (al_truthy(xaireTagHeadP(v, sym("xaire-aobj")))) {
     const gen = nth(1n, v);
@@ -1479,7 +1487,7 @@ function xairePushMapWl(ks, m, wl) {
 }
 
 /** Iteratively walks nested values and hrefs via an explicit worklist, trapping on any dead arena generation. */
-/** @param {XaaeAnyList} wl @param {XaaeGenSet} deadGens @param {XaaeIntMap} agen */
+/** @param {XaaeAnyList} wl @param {XaaeGenSet} deadGens @param {XaaeIntMap} agen @returns {[boolean, unknown]} */
 function xaireCheckNoDeadWl(wl, deadGens, agen) {
   if ((wl === null)) {
     return [true, null];
@@ -1529,7 +1537,7 @@ function xairePushZipWl(xs, ys, wl) {
 }
 
 /** Verifies matching map keys and pushes corresponding value pairs onto the deep equality worklist. */
-/** @template Kt, Vt @param {readonly Kt[]} ks @param {ReadonlyMap<Kt, Vt>} m1 @param {ReadonlyMap<Kt, Vt>} m2 @param {XaaePairList<Vt, Vt>} wl */
+/** @template Kt, Vt @param {readonly Kt[]} ks @param {ReadonlyMap<Kt, Vt>} m1 @param {ReadonlyMap<Kt, Vt>} m2 @param {XaaePairList<Vt, Vt>} wl @returns {[boolean, XaaePairList<Vt, Vt>]} */
 function xairePushMapCmpWl(ks, m1, m2, wl) {
   if ((ks === null)) {
     return [true, wl];
@@ -1588,7 +1596,7 @@ function xaireHrefRawStructFields(mem, addr, off, totb, isF64, acc) {
 }
 
 /** Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64, BigInt) from virtual memory. */
-/** @param {unknown} v @param {XaaeGenSet} deadGens @param {XaaeMemMap} mem */
+/** @param {unknown} v @param {XaaeGenSet} deadGens @param {XaaeMemMap} mem @returns {[boolean, unknown]} */
 function xaireDerefMem(v, deadGens, mem) {
   const [ok, dv] = xaireDeref(v, deadGens);
   if ((ok === null)) {
@@ -3191,8 +3199,8 @@ function xaireErrP(r) {
   return al_bool((head(r) === null));
 }
 
-/** Tail-recursively maps a fallible parser function over a list, short-circuiting on the first error. */
-/** @template A @param {((a0: A) => XaaeParseRes)} parseFn @param {readonly A[]} xs @param {XaaeAnyList} acc @returns {XaaeParseRes} */
+/** Tail-recursively maps an effect-polymorphic fallible parser function over a list, short-circuiting on the first error. */
+/** @template A @param {((a0: A) => XaaeParseRes)} parseFn @param {readonly A[]} xs @param {XaaeAnyList} acc @caps !e @returns {XaaeParseRes} */
 function xaireParseMapLoop(parseFn, xs, acc) {
   if ((xs === null)) {
     return xaireOk(reverse(acc));
@@ -7939,7 +7947,7 @@ function xaireAllStrsP(xs) {
 }
 
 /** Dereferences every element of a list against `dead-gens`, trapping immediately on any dead arena object. */
-/** @param {XaaeAnyList} xs @param {XaaeGenSet} deadGens @param {XaaeAnyList} acc */
+/** @param {XaaeAnyList} xs @param {XaaeGenSet} deadGens @param {XaaeAnyList} acc @returns {[boolean, unknown]} */
 function xaireDerefList(xs, deadGens, acc) {
   if ((xs === null)) {
     return [true, reverse(acc)];
@@ -13310,7 +13318,7 @@ function xaireTcCapturedStdout(tc) {
  * Materializes raw data, selects the entry function, binds coerced CLI args, and runs the step loop
  * with optional stdout capture into TC slot -3 (returning `(values outcome captured-stdout)`).
  */
-/** @param {XaaeAnyList} mod @param {unknown} fnNameOpt @param {XaaeAnyList} cliArgs @param {unknown} fuel @param {boolean} checkFacts @param {boolean} captureIo @caps (!io !try) */
+/** @param {XaaeAnyList} mod @param {(string | null)} fnNameOpt @param {XaaeAnyList} cliArgs @param {unknown} fuel @param {boolean} checkFacts @param {boolean} captureIo @caps (!io !try) @returns {[XaaeAnyList, string]} */
 function xaireEvalModuleOpts(mod, fnNameOpt, cliArgs, fuel, checkFacts, captureIo) {
   const mdata0 = nth(2n, mod);
   const fmap = nth(3n, mod);
@@ -13380,14 +13388,14 @@ function xaireEvalModuleOpts(mod, fnNameOpt, cliArgs, fuel, checkFacts, captureI
  * Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
  * binds coerced CLI args, and starts the trampoline step loop.
  */
-/** @param {XaaeAnyList} mod @param {unknown} fnNameOpt @param {XaaeAnyList} cliArgs @param {unknown} fuel @param {boolean} checkFacts @caps (!io !try) @returns {XaaeAnyList} */
+/** @param {XaaeAnyList} mod @param {(string | null)} fnNameOpt @param {XaaeAnyList} cliArgs @param {unknown} fuel @param {boolean} checkFacts @caps (!io !try) @returns {XaaeAnyList} */
 function xaireEvalModule(mod, fnNameOpt, cliArgs, fuel, checkFacts) {
   const [res, _out] = xaireEvalModuleOpts(mod, fnNameOpt, cliArgs, fuel, checkFacts, null);
   return res;
 }
 
 /** Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results. */
-/** @param {unknown} src @param {unknown} fnName @param {XaaeAnyList} args @param {unknown} fuel @param {boolean} checkFacts @caps (!io !try) @returns {XaaeAnyList} */
+/** @param {unknown} src @param {(string | null)} fnName @param {XaaeAnyList} args @param {unknown} fuel @param {boolean} checkFacts @caps (!io !try) @returns {XaaeAnyList} */
 function xaireRunSrc(src, fnName, args, fuel, checkFacts) {
   const mr = xaireParseModule(src);
   if (al_truthy(xaireErrP(mr))) {
@@ -13398,7 +13406,7 @@ function xaireRunSrc(src, fnName, args, fuel, checkFacts) {
 }
 
 /** Parses and runs an AIR module with stdout capture enabled, returning `(values outcome captured-stdout)`. */
-/** @param {unknown} src @param {unknown} fnName @param {XaaeAnyList} args @param {unknown} fuel @param {boolean} checkFacts @caps (!io !try) */
+/** @param {unknown} src @param {(string | null)} fnName @param {XaaeAnyList} args @param {unknown} fuel @param {boolean} checkFacts @caps (!io !try) @returns {[XaaeAnyList, string]} */
 function xaireRunSrcIo(src, fnName, args, fuel, checkFacts) {
   const mr = xaireParseModule(src);
   if (al_truthy(xaireErrP(mr))) {
@@ -13428,7 +13436,7 @@ function xaireResOkStr(res) {
 }
 
 /** Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry. */
-/** @param {string} name @param {string} src @param {unknown} fn @param {XaaeAnyList} args @param {unknown} fuel @param {boolean} chk @param {string} expTag @param {string} expVal @param {XaaeAnyList} acc @caps (!io !try) @returns {XaaeAnyList} */
+/** @param {string} name @param {string} src @param {(string | null)} fn @param {XaaeAnyList} args @param {unknown} fuel @param {boolean} chk @param {string} expTag @param {string} expVal @param {XaaeStList} acc @caps (!io !try) @returns {XaaeStList} */
 function xaireStCheck(name, src, fn, args, fuel, chk, expTag, expVal, acc) {
   const [res, _out] = xaireRunSrcIo(src, fn, args, fuel, chk);
   const tag = head(res);
@@ -13437,7 +13445,7 @@ function xaireStCheck(name, src, fn, args, fuel, chk, expTag, expVal, acc) {
 }
 
 /** Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes. */
-/** @param {string} name @param {string} src @param {unknown} fn @param {XaaeAnyList} args @param {unknown} fuel @param {boolean} chk @param {string} expTag @param {string} expVal @param {string} expOut @param {XaaeAnyList} acc @caps (!io !try) @returns {XaaeAnyList} */
+/** @param {string} name @param {string} src @param {(string | null)} fn @param {XaaeAnyList} args @param {unknown} fuel @param {boolean} chk @param {string} expTag @param {string} expVal @param {string} expOut @param {XaaeStList} acc @caps (!io !try) @returns {XaaeStList} */
 function xaireStCheckIo(name, src, fn, args, fuel, chk, expTag, expVal, expOut, acc) {
   const [res, out] = xaireRunSrcIo(src, fn, args, fuel, chk);
   const tag = head(res);
@@ -13458,7 +13466,7 @@ function xaireStCheckIo(name, src, fn, args, fuel, chk, expTag, expVal, expOut, 
  * Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
  * fact-check, and privileged-op regression suite.
  */
-/** @caps (!io !try) @returns {XaaeAnyList} */
+/** @caps (!io !try) @returns {XaaeStList} */
 function xaireRunAllSelfTests() {
   const acc = null;
   const m1 = "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))";
@@ -13691,7 +13699,7 @@ function xaireStrWord(s, idx, k, mul, acc) {
 }
 
 /** Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1. */
-/** @param {XaaeAnyList} results @param {bigint} passCnt @param {bigint} failCnt @caps !io @returns {bigint} */
+/** @param {XaaeStList} results @param {bigint} passCnt @param {bigint} failCnt @caps !io @returns {bigint} */
 function xaireReportSelfTests(results, passCnt, failCnt) {
   if ((results === null)) {
     print(("AIR-EVAL SELF-TEST: " + (String(passCnt) + ("/" + (String((passCnt + failCnt)) + " passed")))));
@@ -13702,10 +13710,10 @@ function xaireReportSelfTests(results, passCnt, failCnt) {
     }
   } else {
     const r = head(results);
-    const nm = nth(0n, r);
-    const ok = nth(1n, r);
-    const got = nth(2n, r);
-    const exp = nth(3n, r);
+    const nm = al_at(r, 0n);
+    const ok = al_at(r, 1n);
+    const got = al_at(r, 2n);
+    const exp = al_at(r, 3n);
     if (al_truthy(ok)) {
       return xaireReportSelfTests(tail(results), al_wrap((passCnt + 1n)), failCnt);
     } else {
@@ -13812,7 +13820,7 @@ function xaireParseCli(args, cfg) {
 }
 
 /** Parses the `--args` S-expression string into a proper list of entry arguments, rejecting malformed or dotted lists. */
-/** @param {unknown} s @returns {XaaeParseRes} */
+/** @param {(string | null)} s @returns {XaaeParseRes} */
 function xaireParseCliArgsStr(s) {
   if ((s === null)) {
     return xaireOk(null);

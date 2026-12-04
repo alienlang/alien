@@ -146,12 +146,12 @@ pub fn xa_std_is_quote_form(v: Val) -> Val {
     }
 }
 
-/// Splits a proper or improper list into (reversed-elements . final-tail) iteratively.
-pub fn xa_std_collect_list(cur: Val, acc: Val) -> Val {
+/// Splits a proper or improper list into (values reversed-elements final-tail) iteratively.
+pub fn xa_std_collect_list(cur: Val, acc: Vec<Val>) -> (Vec<Val>, Val) {
     if pairp(cur) {
         xa_std_collect_list(tail(cur), cons(head(cur), acc))
     } else {
-        cons(acc, cur)
+        (acc, cur)
     }
 }
 
@@ -175,9 +175,7 @@ pub fn xa_std_fmt_pair(item: Val, stk: Val, out: Val, lp: Val, rp: Val) -> Val {
     if al_truthy(xa_std_is_quote_form(item)) {
         xa_std_fmt_loop(cons(cons(1, nth(1, item)), stk), cons("'", out), lp, rp)
     } else {
-        let col = xa_std_collect_list(item, None);
-        let relems = head(col);
-        let tail_2 = tail(col);
+        let (relems, tail_2): (Vec<Val>, _) = xa_std_collect_list(item, None);
         let s1 = cons(cons(0, rp), stk);
         let s2 = xa_std_fmt_pair_tail(tail_2, s1);
         let s3 = xa_std_push_rev_elems(relems, s2);
@@ -500,8 +498,8 @@ pub fn xa_std_scan_run(s: Val, idx: Val, n: Val, term: Val) -> Val {
     }
 }
 
-/// Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated.
-pub fn xa_std_scan_str(s: Val, idx: Val, n: Val, acc: Val, term: Val) -> Val {
+/// Scans a delimited string (34) or |symbol| (124) into (values next-idx text), or (values nil msg) if unterminated.
+pub fn xa_std_scan_str(s: String, idx: i64, n: i64, acc: Vec<Val>, term: i64) -> (Option<i64>, String) {
     let e = xa_std_scan_run(s, idx, n, term);
     let acc2 = if (e > idx) {
         cons((&s[idx..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
@@ -510,34 +508,31 @@ pub fn xa_std_scan_str(s: Val, idx: Val, n: Val, acc: Val, term: Val) -> Val {
     };
     if ((e + 1) >= n) {
         if ((e < n) && (al_at(s, e) == term)) {
-            cons((e + 1), xa_std_join_rev(acc2))
+            ((e + 1), xa_std_join_rev(acc2))
         } else {
-            cons(None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }))
+            (None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }))
         }
     } else if (al_at(s, e) == term) {
-        cons((e + 1), xa_std_join_rev(acc2))
+        ((e + 1), xa_std_join_rev(acc2))
     } else {
         xa_std_scan_str_esc(s, e, n, acc2, term)
     }
 }
 
 /// Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
-pub fn xa_std_scan_str_esc(s: Val, idx: Val, n: Val, acc: Val, term: Val) -> Val {
+pub fn xa_std_scan_str_esc(s: String, idx: i64, n: i64, acc: Vec<Val>, term: i64) -> (Option<i64>, String) {
     let nxtch = string_ref(s, (idx + 1));
     let rep = xa_std_unesc(nxtch);
     xa_std_scan_str(s, (idx + 2), n, cons(rep, acc), term)
 }
 
 /// Slices one delimited token with no temporary chunk list on the common unescaped path.
-pub fn xa_std_read_delimited(s: Val, idx: Val, n: Val, term: Val) -> Val {
+pub fn xa_std_read_delimited(s: String, idx: i64, n: i64, term: i64) -> (Option<i64>, String) {
     let end = xa_std_scan_run(s, idx, n, term);
     if (end >= n) {
         xa_std_unclosed_token(term)
     } else if (al_at(s, end) == term) {
-        cons(
-            al_wrap((end + 1)),
-            (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        )
+        (al_wrap((end + 1)), (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else if (al_wrap((end + 1)) >= n) {
         xa_std_unclosed_token(term)
     } else {
@@ -550,17 +545,17 @@ pub fn xa_std_read_delimited(s: Val, idx: Val, n: Val, term: Val) -> Val {
 }
 
 /// Reads one string token, preserving its case and bytes.
-pub fn xa_std_tok_str(s: Val, idx: Val, n: Val) -> Val {
+pub fn xa_std_tok_str(s: String, idx: i64, n: i64) -> (Option<i64>, String) {
     xa_std_read_delimited(s, idx, n, 34)
 }
 
 /// Reads one bar symbol token; the caller interns the text after a successful read.
-pub fn xa_std_tok_bar(s: Val, idx: Val, n: Val) -> Val {
+pub fn xa_std_tok_bar(s: String, idx: i64, n: i64) -> (Option<i64>, String) {
     xa_std_read_delimited(s, idx, n, 124)
 }
 
 /// Advances from the start of a comment's body to EOF or the next line.
-pub fn xa_std_tok_comment(s: Val, idx: Val, n: Val) -> Val {
+pub fn xa_std_tok_comment(s: String, idx: i64, n: i64) -> i64 {
     let end = xa_std_skip_comment(s, idx, n);
     if (end < n) {
         al_wrap((end + 1))
@@ -570,13 +565,13 @@ pub fn xa_std_tok_comment(s: Val, idx: Val, n: Val) -> Val {
 }
 
 /// Selects the same diagnostic at EOF whether or not the token contained escapes.
-pub fn xa_std_unclosed_token(term: Val) -> Val {
-    cons(None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }))
+pub fn xa_std_unclosed_token(term: i64) -> (Option<i64>, String) {
+    (None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }))
 }
 
 /// Checks the suffix for lexical errors, which take precedence over an earlier structural error.
 /// Kept under the tokenizer's name so an older compiler can bootstrap this stdlib.
-pub fn xa_std_tok_loop(s: Val, idx: Val, n: Val, msg: Val) -> Val {
+pub fn xa_std_tok_loop(s: String, idx: i64, n: i64, msg: String) -> (Symbol, Val) {
     if (idx >= n) {
         vec![sym("err"), msg]
     } else {
@@ -585,11 +580,11 @@ pub fn xa_std_tok_loop(s: Val, idx: Val, n: Val, msg: Val) -> Val {
         if (cc == 59) {
             xa_std_tok_loop(s, xa_std_skip_comment(s, next, n), n, msg)
         } else if ((cc == 34) || (cc == 124)) {
-            let tok = xa_std_read_delimited(s, next, n, cc);
-            if head(tok).is_none() {
-                vec![sym("err"), tail(tok)]
+            let (nidx, sv): (Option<i64>, String) = xa_std_read_delimited(s, next, n, cc);
+            if nidx.is_none() {
+                vec![sym("err"), sv]
             } else {
-                xa_std_tok_loop(s, head(tok), n, msg)
+                xa_std_tok_loop(s, nidx, n, msg)
             }
         } else if ((cc == 44) && (next < n) && (al_at(s, next) == 64)) {
             xa_std_tok_loop(s, al_wrap((next + 1)), n, msg)
@@ -773,12 +768,12 @@ pub fn xa_std_close_list(ritems: Val) -> Val {
 }
 
 /// Closes a vector after the caller has rejected dotted-pair syntax.
-pub fn xa_std_close_vec(items: Val) -> Val {
+pub fn xa_std_close_vec(items: Vec<Val>) -> Val {
     apply(vec, xa_std_fix_dots(items, None))
 }
 
 /// Constructs the active frame's value after its delimiter and prefixes have been checked.
-pub fn xa_std_close_frame(kind: Val, items: Val) -> Val {
+pub fn xa_std_close_frame(kind: i64, items: Vec<Val>) -> Val {
     if (kind == 2) {
         xa_std_close_vec(items)
     } else {
@@ -787,7 +782,7 @@ pub fn xa_std_close_frame(kind: Val, items: Val) -> Val {
 }
 
 /// Finalizes the top-level frame or reports an unmatched opening delimiter or prefix.
-pub fn xa_std_parse_end(items: Val, pfx: Val, parents: Val) -> Val {
+pub fn xa_std_parse_end(items: Val, pfx: Val, parents: Val) -> (Symbol, Val) {
     if ((!parents.is_none()) || (!pfx.is_none())) {
         vec![sym("err"), "Unclosed '(' or '#(' or dangling quote"]
     } else {
@@ -796,13 +791,13 @@ pub fn xa_std_parse_end(items: Val, pfx: Val, parents: Val) -> Val {
 }
 
 /// Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame.
-pub fn xa_std_attach(val: Val, s: Val, idx: Val, n: Val, items: Val, pfx: Val, kind: Val, parents: Val) -> Val {
+pub fn xa_std_attach(val: Val, s: String, idx: i64, n: i64, items: Val, pfx: Val, kind: i64, parents: Val) -> (Symbol, Val) {
     let v = (if pfx.is_none() { val } else { xa_std_wrap_quotes(xa_std_undot(val), pfx) });
     xa_std_parse_loop(s, idx, n, cons(v, items), None, kind, parents)
 }
 
 /// Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
-pub fn xa_std_parse_rparen(s: Val, idx: Val, n: Val, items: Val, pfx: Val, kind: Val, parents: Val) -> Val {
+pub fn xa_std_parse_rparen(s: String, idx: i64, n: i64, items: Val, pfx: Val, kind: i64, parents: Val) -> (Symbol, Val) {
     if parents.is_none() {
         xa_std_tok_loop(s, idx, n, "Unexpected ')'")
     } else if (!pfx.is_none()) {
@@ -818,17 +813,17 @@ pub fn xa_std_parse_rparen(s: Val, idx: Val, n: Val, items: Val, pfx: Val, kind:
 }
 
 /// Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
-pub fn xa_std_parse_delimited(s: Val, idx: Val, n: Val, items: Val, pfx: Val, kind: Val, parents: Val, cc: Val) -> Val {
-    let tok = (if (cc == 124) { xa_std_tok_bar(s, idx, n) } else { xa_std_tok_str(s, idx, n) });
-    if head(tok).is_none() {
-        vec![sym("err"), tail(tok)]
+pub fn xa_std_parse_delimited(s: String, idx: i64, n: i64, items: Val, pfx: Val, kind: i64, parents: Val, cc: i64) -> (Symbol, Val) {
+    let (nidx, sv): (Option<i64>, String) = xa_std_read_delimited(s, idx, n, cc);
+    if nidx.is_none() {
+        vec![sym("err"), sv]
     } else {
-        xa_std_attach((if (cc == 124) { string_to_symbol(tail(tok)) } else { tail(tok) }), s, head(tok), n, items, pfx, kind, parents)
+        xa_std_attach((if (cc == 124) { string_to_symbol(sv) } else { sv }), s, nidx, n, items, pfx, kind, parents)
     }
 }
 
 /// Reads directly into reversed frame elements instead of building and then walking a token list.
-pub fn xa_std_parse_loop(s: Val, idx: Val, n: Val, items: Val, pfx: Val, kind: Val, parents: Val) -> Val {
+pub fn xa_std_parse_loop(s: String, idx: i64, n: i64, items: Val, pfx: Val, kind: i64, parents: Val) -> (Symbol, Val) {
     if (idx >= n) {
         xa_std_parse_end(items, pfx, parents)
     } else {
@@ -866,7 +861,7 @@ pub fn xa_std_parse_loop(s: Val, idx: Val, n: Val, items: Val, pfx: Val, kind: V
 }
 
 /// Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
-pub fn xa_std_parse_lisp_try(src: Val) -> Val {
+pub fn xa_std_parse_lisp_try(src: Val) -> (Symbol, Val) {
     let n = src.len();
     let start = if ((n >= 2) && al_truthy(string_eq_at(src, 0, "#!"))) {
         xa_std_tok_comment(src, 2, n)
@@ -877,7 +872,7 @@ pub fn xa_std_parse_lisp_try(src: Val) -> Val {
 }
 
 /// Tail-recursive Lisp reader that raises the shared reader's syntax diagnostic.
-pub fn xa_std_parse_lisp(src: Val) -> Val {
+pub fn xa_std_parse_lisp(src: Val) -> Vec<Val> {
     let r = xa_std_parse_lisp_try(src);
     if al_eq(r[0], sym("ok")) {
         r[1]
@@ -1014,11 +1009,11 @@ pub fn xa_std_bitlen(n: Val, acc: Val, p64: Val) -> Val {
 }
 
 /// Scales an exact ratio (num/den) by 2^k, shifting numerator for k >= 0 or denominator for k < 0.
-pub fn xa_std_nd_scaled(num: Val, den: Val, k: Val) -> Val {
+pub fn xa_std_nd_scaled(num: Val, den: Val, k: i64) -> (Val, Val) {
     if (k >= 0) {
-        cons((num * xa_std_pow(2, k, 1)), den)
+        ((num * xa_std_pow(2, k, 1)), den)
     } else {
-        cons(num, (den * xa_std_pow(2, (0 - k), 1)))
+        (num, (den * xa_std_pow(2, (0 - k), 1)))
     }
 }
 
@@ -1048,10 +1043,8 @@ pub fn xa_std_f64_build(q: Val, k: Val, neg: Val) -> Val {
 }
 
 /// Rounds exact scaled ratio (num/den)*2^k via IEEE-754 nearest-even before assembling the f64.
-pub fn xa_std_f64_round(num: Val, den: Val, k: Val, neg: Val) -> Val {
-    let nd = xa_std_nd_scaled(num, den, k);
-    let nn = head(nd);
-    let dd = tail(nd);
+pub fn xa_std_f64_round(num: Val, den: Val, k: i64, neg: Val) -> Val {
+    let (nn, dd) = xa_std_nd_scaled(num, den, k);
     let q = al_div(nn, dd);
     let r2 = (al_mod(nn, dd) * 2);
     xa_std_f64_build((if (r2 > dd) { (q + 1) } else { (if (r2 < dd) { q } else { (if (al_mod(q, 2) == 1) { (q + 1) } else { q }) }) }), k, neg)
@@ -1061,8 +1054,8 @@ pub fn xa_std_f64_round(num: Val, den: Val, k: Val, neg: Val) -> Val {
 pub fn xa_std_f64_from_ratio(num: Val, den: Val, neg: Val) -> Val {
     let p64 = xa_std_pow(2, 64, 1);
     let k0 = (52 - (xa_std_bitlen(num, 0, p64) - xa_std_bitlen(den, 0, p64)));
-    let nd = xa_std_nd_scaled(num, den, k0);
-    let k1 = (if (al_div(head(nd), tail(nd)) < 4503599627370496) { (k0 + 1) } else { k0 });
+    let (nn, dd) = xa_std_nd_scaled(num, den, k0);
+    let k1 = (if (al_div(nn, dd) < 4503599627370496) { (k0 + 1) } else { k0 });
     xa_std_f64_round(num, den, (if (k1 > 1074) { 1074 } else { k1 }), neg)
 }
 

@@ -216,64 +216,65 @@ export function xaRtEmitDataMsgsOnto(acc: unknown): unknown {
   const __th_65 = xaRtDataCstr("rt_fl_compd", "--compile-daemon", __th_64);
   const __th_66 = xaRtDataCstr("rt_fl_sbworker", "--sandbox-worker", __th_65);
   const __th_67 = xaRtDataCstr("rt_fl_notypecheck", "--no-typecheck", __th_66);
-  const __th_68 = xaRtDataCstr("rt_msg_prof_hdr", "PROFILE_TOP:\n", __th_67);
-  const __th_69 = xaRtDataCstr("rt_msg_prof_calls", " calls=", __th_68);
-  const __th_70 = xaRtDataCstr("rt_msg_prof_cyc", " cycles=", __th_69);
-  const __th_71 = xaRtDataCstr("rt_msg_profj_hdr", "{\"profile\":[", __th_70);
-  const __th_72 = xaRtDataCstr("rt_msg_profj_fn", "{\"fn\":\"", __th_71);
-  const __th_73 = xaRtDataCstr("rt_msg_profj_calls", "\",\"calls\":", __th_72);
-  const __th_74 = xaRtDataCstr("rt_msg_profj_cyc", ",\"cycles\":", __th_73);
-  const __th_75 = xaRtDataCstr("rt_msg_profj_rbrace", "}", __th_74);
-  const __th_76 = xaRtDataCstr("rt_msg_profj_comma", ",", __th_75);
-  const __th_77 = xaRtDataCstr("rt_msg_profj_end", "]}\n", __th_76);
-  const __th_78 = xaRtDataCstr("rt_msg_profj_esc_q", "\\\"", __th_77);
-  const __th_79 = xaRtDataCstr("rt_msg_profj_esc_bs", "\\\\", __th_78);
-  const __th_80 = xaRtDataCstr("rt_msg_profj_qmark", "?", __th_79);
-  const __th_81 = xaRtDataQ("rt_msg_vec_open", 10275n, __th_80);
-  const __th_82 = xaRtDataQ("rt_msg_vec_close", 41n, __th_81);
-  const __th_83 = xaRtDataCstr("rt_msg_map_pfx", "#<map:", __th_82);
-  const __th_84 = xaRtDataCstr("rt_msg_pid_pfx", "#<pid:", __th_83);
-  const __th_85 = xaRtDataCstr("rt_msg_i64v_pfx", "#<i64-vec:", __th_84);
-  const __th_86 = xaRtDataCstr("rt_msg_f32v_pfx", "#<f32-vec:", __th_85);
-  const __th_87 = xaRtDataCstr("rt_msg_i32v_pfx", "#<i32-vec:", __th_86);
-  const __th_88 = xaRtDataCstr("rt_msg_f64v_pfx", "#<f64-vec:", __th_87);
-  const __th_89 = xaRtDataCstr("rt_msg_u8v_pfx", "#<u8-vec:", __th_88);
-  const __th_90 = xaRtDataCstr("rt_msg_gt", ">", __th_89);
-  const __th_91 = xaRtDataCstr("rt_msg_not_map", "Expected map\n", __th_90);
-  const __th_92 = xaRtDataCstr("rt_msg_not_slice", "Expected slice\n", __th_91);
-  const __th_93 = xaRtDataCstr("rt_msg_not_pid", "Expected pid\n", __th_92);
-  const __th_94 = xaRtDataCstr("rt_msg_clone_err", "Actor clone failed\n", __th_93);
-  const __th_95 = xaRtDataCstr("rt_msg_net_err", "Network syscall error\n", __th_94);
-  const __th_96 = xaRtDataCstr("rt_msg_msg_err", "Unserializable message value\n", __th_95);
-  const __th_97 = xaRtDataCstr("rt_sym_down_cstr", "down", __th_96);
-  const __th_98 = xaRtDataCstr("rt_sym_normal_cstr", "normal", __th_97);
-  const __th_99 = xaRtDataCstr("rt_sym_timeout_cstr", "timeout", __th_98);
-  const __th_100 = xaRtDataCstr("rt_sym_ok_cstr", "ok", __th_99);
-  const __th_101 = xaRtDataCstr("rt_sym_error_cstr", "error", __th_100);
-  const __th_102 = xaRtDataCstr("rt_sym_noproc_cstr", "noproc", __th_101);
-  const __th_103 = xaRtPlErrdata(__th_102);
-  const __th_104 = xaRtDataCstr(
+  const __th_68 = xaRtDataCstr("rt_fl_strict_types", "--strict-types", __th_67);
+  const __th_69 = xaRtDataCstr("rt_msg_prof_hdr", "PROFILE_TOP:\n", __th_68);
+  const __th_70 = xaRtDataCstr("rt_msg_prof_calls", " calls=", __th_69);
+  const __th_71 = xaRtDataCstr("rt_msg_prof_cyc", " cycles=", __th_70);
+  const __th_72 = xaRtDataCstr("rt_msg_profj_hdr", "{\"profile\":[", __th_71);
+  const __th_73 = xaRtDataCstr("rt_msg_profj_fn", "{\"fn\":\"", __th_72);
+  const __th_74 = xaRtDataCstr("rt_msg_profj_calls", "\",\"calls\":", __th_73);
+  const __th_75 = xaRtDataCstr("rt_msg_profj_cyc", ",\"cycles\":", __th_74);
+  const __th_76 = xaRtDataCstr("rt_msg_profj_rbrace", "}", __th_75);
+  const __th_77 = xaRtDataCstr("rt_msg_profj_comma", ",", __th_76);
+  const __th_78 = xaRtDataCstr("rt_msg_profj_end", "]}\n", __th_77);
+  const __th_79 = xaRtDataCstr("rt_msg_profj_esc_q", "\\\"", __th_78);
+  const __th_80 = xaRtDataCstr("rt_msg_profj_esc_bs", "\\\\", __th_79);
+  const __th_81 = xaRtDataCstr("rt_msg_profj_qmark", "?", __th_80);
+  const __th_82 = xaRtDataQ("rt_msg_vec_open", 10275n, __th_81);
+  const __th_83 = xaRtDataQ("rt_msg_vec_close", 41n, __th_82);
+  const __th_84 = xaRtDataCstr("rt_msg_map_pfx", "#<map:", __th_83);
+  const __th_85 = xaRtDataCstr("rt_msg_pid_pfx", "#<pid:", __th_84);
+  const __th_86 = xaRtDataCstr("rt_msg_i64v_pfx", "#<i64-vec:", __th_85);
+  const __th_87 = xaRtDataCstr("rt_msg_f32v_pfx", "#<f32-vec:", __th_86);
+  const __th_88 = xaRtDataCstr("rt_msg_i32v_pfx", "#<i32-vec:", __th_87);
+  const __th_89 = xaRtDataCstr("rt_msg_f64v_pfx", "#<f64-vec:", __th_88);
+  const __th_90 = xaRtDataCstr("rt_msg_u8v_pfx", "#<u8-vec:", __th_89);
+  const __th_91 = xaRtDataCstr("rt_msg_gt", ">", __th_90);
+  const __th_92 = xaRtDataCstr("rt_msg_not_map", "Expected map\n", __th_91);
+  const __th_93 = xaRtDataCstr("rt_msg_not_slice", "Expected slice\n", __th_92);
+  const __th_94 = xaRtDataCstr("rt_msg_not_pid", "Expected pid\n", __th_93);
+  const __th_95 = xaRtDataCstr("rt_msg_clone_err", "Actor clone failed\n", __th_94);
+  const __th_96 = xaRtDataCstr("rt_msg_net_err", "Network syscall error\n", __th_95);
+  const __th_97 = xaRtDataCstr("rt_msg_msg_err", "Unserializable message value\n", __th_96);
+  const __th_98 = xaRtDataCstr("rt_sym_down_cstr", "down", __th_97);
+  const __th_99 = xaRtDataCstr("rt_sym_normal_cstr", "normal", __th_98);
+  const __th_100 = xaRtDataCstr("rt_sym_timeout_cstr", "timeout", __th_99);
+  const __th_101 = xaRtDataCstr("rt_sym_ok_cstr", "ok", __th_100);
+  const __th_102 = xaRtDataCstr("rt_sym_error_cstr", "error", __th_101);
+  const __th_103 = xaRtDataCstr("rt_sym_noproc_cstr", "noproc", __th_102);
+  const __th_104 = xaRtPlErrdata(__th_103);
+  const __th_105 = xaRtDataCstr(
     "rt_msg_parse_vdot",
     "Dotted pair syntax not allowed inside vector literal\n",
-    __th_103
+    __th_104
   );
-  const __th_105 = xaRtDataCstr("rt_msg_parse_err", "Lisp parse error\n", __th_104);
-  const __th_106 = xaRtDataCstr("rt_msg_ok_pfx", "OK ", __th_105);
-  const __th_107 = xaRtDataCstr("rt_sym_quote_cstr", "quote", __th_106);
-  const __th_108 = xaRtDataCstr("rt_sym_qq_cstr", "quasiquote", __th_107);
-  const __th_109 = xaRtDataCstr("rt_sym_unq_cstr", "unquote", __th_108);
-  const __th_110 = xaRtDataCstr("rt_sym_unqs_cstr", "unquote-splicing", __th_109);
-  const __th_111 = xaRtDataCstr("rt_sym_dot_cstr", ".", __th_110);
-  const __th_112 = xaRtDataCstr("rt_sym_veclit_cstr", "__xa_vec_lit", __th_111);
-  const __th_113 = xaRtDataCstr("rt_fl_dashdash", "--", __th_112);
-  const __th_114 = xaRtDataCstr("rt_cstr_xa_cli_main", "xa-cli-main", __th_113);
-  const __th_115 = xaRtDataCstr("rt_cstr_pfx_usrbin", "/usr/bin/", __th_114);
-  const __th_116 = xaRtDataCstr("rt_cstr_pfx_bin", "/bin/", __th_115);
-  const __th_117 = xaRtDataCstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_116);
-  const __th_118 = xaRtDataCstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_117);
-  const __th_119 = xaRtDataCstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_118);
-  const __th_120 = xaRtDataCstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_119);
-  return xaRtEmitSandboxDataOnto(__th_120);
+  const __th_106 = xaRtDataCstr("rt_msg_parse_err", "Lisp parse error\n", __th_105);
+  const __th_107 = xaRtDataCstr("rt_msg_ok_pfx", "OK ", __th_106);
+  const __th_108 = xaRtDataCstr("rt_sym_quote_cstr", "quote", __th_107);
+  const __th_109 = xaRtDataCstr("rt_sym_qq_cstr", "quasiquote", __th_108);
+  const __th_110 = xaRtDataCstr("rt_sym_unq_cstr", "unquote", __th_109);
+  const __th_111 = xaRtDataCstr("rt_sym_unqs_cstr", "unquote-splicing", __th_110);
+  const __th_112 = xaRtDataCstr("rt_sym_dot_cstr", ".", __th_111);
+  const __th_113 = xaRtDataCstr("rt_sym_veclit_cstr", "__xa_vec_lit", __th_112);
+  const __th_114 = xaRtDataCstr("rt_fl_dashdash", "--", __th_113);
+  const __th_115 = xaRtDataCstr("rt_cstr_xa_cli_main", "xa-cli-main", __th_114);
+  const __th_116 = xaRtDataCstr("rt_cstr_pfx_usrbin", "/usr/bin/", __th_115);
+  const __th_117 = xaRtDataCstr("rt_cstr_pfx_bin", "/bin/", __th_116);
+  const __th_118 = xaRtDataCstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_117);
+  const __th_119 = xaRtDataCstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_118);
+  const __th_120 = xaRtDataCstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_119);
+  const __th_121 = xaRtDataCstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_120);
+  return xaRtEmitSandboxDataOnto(__th_121);
 }
 
 /** Emit sandbox, capability, stack-overflow, file-I/O, and sys-exec error message C strings in .data. */
@@ -6009,7 +6010,8 @@ export function xaRtEmitVcfBodyOnto(acc: unknown): unknown {
       "rt_fl_profjson",
       "rt_fl_sbworker",
       "rt_fl_compd",
-      "rt_fl_notypecheck"
+      "rt_fl_notypecheck",
+      "rt_fl_strict_types"
     ], "rt_vcf_next"),
     label("rt_vcf_unknown"),
     xaRtEmitVcfWriteOnto("rt_msg_vcf_err", null),

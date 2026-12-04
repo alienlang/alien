@@ -533,7 +533,7 @@
     (assert-true "EXP-9 status ok" (car st9))
     (assert-equal "EXP-9 record count" 1 (len (cdr st9)))
     (assert-equal "EXP-9 tail keeps trailing space" "{\"msg\":\"hello " tail9)
-    (let ((rejoined (json/parse (cat tail9 "world\"}"))))
+    (let ((rejoined (json/parse (cat (or tail9 "") "world\"}"))))
       (assert-true "EXP-9 rejoined parses" (car rejoined))
       (assert-equal "EXP-9 rejoined msg" "hello world" (json/get-str (cdr rejoined) "msg" ""))))
   (bind (st9b tail9b) (jsonl/parse-lines-recover "  {\"msg\":\"a ")

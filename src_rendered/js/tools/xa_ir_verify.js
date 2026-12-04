@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 400 fns, 0 structs | 57 effectful]
+// [Alien pure view (js) | 400 fns, 0 structs | 60 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -190,13 +190,13 @@ function xavNegFramed(name, noalloc, fnName, nslots, ...body) {
 }
 
 /** Return a 2-value failure tuple for xav-bind-ok error-chaining. */
-/** @param {string} msg */
+/** @param {string} msg @returns {[boolean, string]} */
 function xavFail2(msg) {
   return [null, msg];
 }
 
 /** Return a 3-value failure tuple for xav-bind-ok error-chaining. */
-/** @param {string} msg */
+/** @param {string} msg @returns {[boolean, unknown, string]} */
 function xavFail3(msg) {
   return [null, null, msg];
 }
@@ -254,8 +254,8 @@ function xavAppendFast(xs, ys) {
   return xavRevAppend(reverse(xs), ys);
 }
 
-/** Return true if every element of a list satisfies a checked predicate. */
-/** @template A @param {XaiPred<A>} pred @param {readonly A[]} xs @returns {boolean} */
+/** Return true if every element of a list satisfies an effect-polymorphic predicate. */
+/** @template A @param {((a0: A) => boolean)} pred @param {readonly A[]} xs @caps !e @returns {boolean} */
 function xavListAllP(pred, xs) {
   if ((xs === null)) {
     return true;
@@ -266,8 +266,8 @@ function xavListAllP(pred, xs) {
   }
 }
 
-/** Return true if any element of a list satisfies a checked predicate. */
-/** @template A @param {XaiPred<A>} pred @param {readonly A[]} xs @returns {boolean} */
+/** Return true if any element of a list satisfies an effect-polymorphic predicate. */
+/** @template A @param {((a0: A) => boolean)} pred @param {readonly A[]} xs @caps !e @returns {boolean} */
 function xavListAnyP(pred, xs) {
   if ((xs === null)) {
     return null;
@@ -278,8 +278,8 @@ function xavListAnyP(pred, xs) {
   }
 }
 
-/** Left-fold a list using a checked accumulator step function. */
-/** @template A, B @param {((a0: B, a1: A) => B)} f @param {B} acc @param {readonly A[]} xs @returns {B} */
+/** Left-fold a list using an effect-polymorphic accumulator step function. */
+/** @template A, B @param {((a0: B, a1: A) => B)} f @param {B} acc @param {readonly A[]} xs @caps !e @returns {B} */
 function xavListFold(f, acc, xs) {
   if ((xs === null)) {
     return acc;
@@ -560,7 +560,7 @@ function xavExecutableP(path) {
 }
 
 /** Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH. */
-/** @param {string} name @caps (!fs-ro !exec) */
+/** @param {string} name @caps (!fs-ro !exec) @returns {(string | null)} */
 function xavResolveTool(name) {
   if (al_truthy(xavExecutableP(("/usr/bin/" + name)))) {
     return ("/usr/bin/" + name);
@@ -597,7 +597,7 @@ function xavMktempDir() {
 }
 
 /** Recursively delete an absolute scratch directory after verification completes. */
-/** @caps !exec */
+/** @param {(string | null)} td @caps !exec */
 function xavRmRf(td) {
   if (((!(td === null)) && (al_len(td) > 0n) && (al_at(td, 0n) === 47n))) {
     return sysExec(["/bin/rm", "-rf", "--", td], "");
@@ -607,7 +607,7 @@ function xavRmRf(td) {
 }
 
 /** Run a subprocess via sys-exec and flag signal crashes or non-zero exits with truncated diagnostics. */
-/** @param {XaiStrList} argv @param {string} label @caps !exec */
+/** @param {XaiStrList} argv @param {string} label @caps !exec @returns {[boolean, string]} */
 function xavRunCmd(argv, label) {
   const res = sysExec(argv, "");
   const rc = nth(0n, res);
@@ -896,7 +896,7 @@ function xavScanStrFast(s, start, n) {
 }
 
 /** Parse a short decimal integer slice directly into a fixnum without intermediate substrings. */
-/** @param {string} s @param {bigint} idx @param {bigint} end @param {bigint} acc */
+/** @param {string} s @param {bigint} idx @param {bigint} end @param {bigint} acc @returns {(bigint | null)} */
 function xavScanFixnum(s, idx, end, acc) {
   if ((idx >= end)) {
     return acc;
@@ -911,7 +911,7 @@ function xavScanFixnum(s, idx, end, acc) {
 }
 
 /** Intern a symbol slice case-insensitively using a slice-keyed cache to avoid duplicate allocations. */
-/** @param {string} s @param {bigint} idx @param {bigint} end @param {XaiSymCache} symtab */
+/** @param {string} s @param {bigint} idx @param {bigint} end @param {XaiSymCache} symtab @returns {[string, XaiSymCache]} */
 function xavInternSym(s, idx, end, symtab) {
   const sl = al_sub(s, idx, end);
   const hit = symtab.get(sl);
@@ -925,7 +925,7 @@ function xavInternSym(s, idx, end, symtab) {
 }
 
 /** Decode an unquoted S-expression atom slice into a fixnum, bigint, nil, t, or interned symbol. */
-/** @param {string} s @param {bigint} idx @param {bigint} end @param {XaiSymCache} symtab */
+/** @param {string} s @param {bigint} idx @param {bigint} end @param {XaiSymCache} symtab @returns {[unknown, XaiSymCache]} */
 function xavParseAtomSlice(s, idx, end, symtab) {
   const nlen = al_wrap((end - idx));
   const c0 = al_at(s, idx);
@@ -1733,7 +1733,7 @@ function xavNormCalleeFn(lbl) {
 }
 
 /** Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target */
-/** @param {readonly unknown[]} rtTbls @param {XaiStrIntMap} fnMvMin */
+/** @param {readonly unknown[]} rtTbls @param {XaiStrIntMap} fnMvMin @returns {[bigint, bigint, bigint, bigint]} */
 function xavCallClobberMasks(lbl, rtTbls, fnMvMin) {
   const raxOnly = nth(1n, rtTbls);
   const ccaSet = nth(2n, rtTbls);
@@ -2542,7 +2542,7 @@ function xavMinTailMvLoop(tcs, cur, acc) {
 }
 
 /** Run one relaxation pass propagating minimum MV return counts across interprocedural tail calls. */
-/** @param {XaiStrList} names @param {ReadonlyMap<string, [bigint, XaiStrList]>} info @param {XaiStrIntMap} cur @param {boolean} changed */
+/** @param {XaiStrList} names @param {ReadonlyMap<string, [bigint, XaiStrList]>} info @param {XaiStrIntMap} cur @param {boolean} changed @returns {[XaiStrIntMap, boolean]} */
 function xavMvFixptPass(names, info, cur, changed) {
   if ((names === null)) {
     return [cur, changed];
@@ -8124,7 +8124,7 @@ function xavAirInitFpTy(ps, m) {
 }
 
 /** Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms, rejecting dotted tails. */
-/** @param {unknown} items @param {readonly unknown[]} fns @param {XaiStrSet} fnEffMap */
+/** @param {unknown} items @param {readonly unknown[]} fns @param {XaiStrSet} fnEffMap @returns {[boolean, readonly unknown[], XaiStrSet, (string | null)]} */
 function xavAirScanModItems(items, fns, fnEffMap) {
   if ((items === null)) {
     return [true, reverse(fns), fnEffMap, null];
@@ -8154,7 +8154,7 @@ function xavAirScanModItems(items, fns, fnEffMap) {
 }
 
 /** Verify every AIR `(func ...)` form in a module against `fn-eff-map`, stopping on the first failure and counting verified functions. */
-/** @param {readonly unknown[]} fns @param {XaiStrSet} fnEffMap @param {bigint} cnt */
+/** @param {readonly unknown[]} fns @param {XaiStrSet} fnEffMap @param {bigint} cnt @returns {[boolean, string, bigint]} */
 function xavAirVerifyFnsLoop(fns, fnEffMap, cnt) {
   if ((fns === null)) {
     return [true, "OK", cnt];
@@ -8836,7 +8836,7 @@ function xavAmirStEqP(s1, s2) {
 }
 
 /** Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match! */
-/** @param {readonly unknown[]} old @param {readonly unknown[]} new_ @param {string} fnName @param {bigint} blk */
+/** @param {readonly unknown[]} old @param {readonly unknown[]} new_ @param {string} fnName @param {bigint} blk @returns {[boolean, unknown]} */
 function xavAmirStMerge(old, new_, fnName, blk) {
   const rsp1 = nth(0n, old);
   const rsp2 = nth(0n, new_);
@@ -10374,7 +10374,7 @@ function xavVerifyAirForm(form) {
 }
 
 /** Read, parse via try-parse-lisp, and verify an `.airdump` S-expression file using pre-built runtime tables. */
-/** @param {string} airPath @param {readonly unknown[]} rtTbls @caps (!fs-ro !try) */
+/** @param {string} airPath @param {readonly unknown[]} rtTbls @caps (!fs-ro !try) @returns {[boolean, string, bigint, bigint, bigint]} */
 function xavVerifyAirFileRt(airPath, rtTbls) {
   if ((!al_truthy(xavFileExistsP(airPath)))) {
     return [null, ("AIR file not found: " + airPath), 0n, 0n, 0n];
@@ -10403,7 +10403,7 @@ function xavVerifyAirFileRt(airPath, rtTbls) {
 }
 
 /** Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR. */
-/** @param {string} airPath @caps (!fs-ro !try) */
+/** @param {string} airPath @caps (!fs-ro !try) @returns {[boolean, string, bigint, bigint, bigint]} */
 function xavVerifyAirFile(airPath) {
   return xavVerifyAirFileRt(airPath, xavMakeRtTables());
 }
@@ -10999,7 +10999,7 @@ function xavStRunOneRaw(job, comp, td, rtTbls, verbose) {
 }
 
 /** Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors. */
-/** @param {string} comp @param {string} td @param {readonly unknown[]} rtTbls @caps (!fs !exec !try) */
+/** @param {string} comp @param {string} td @param {readonly unknown[]} rtTbls @caps (!fs !exec !try) @returns {readonly unknown[]} */
 function xavStRunOne(job, comp, td, rtTbls, verbose) {
   const kind = al_at(job, 0n);
   const tr = xaTry(
@@ -11050,7 +11050,7 @@ function xavStInitLive(pids, m) {
 }
 
 /** Deal the initial wave of self-test jobs to spawned worker actors, recording active job vectors and shutting down excess workers. */
-/** @param {bigint} pend @caps !actors */
+/** @param {readonly Pid[]} pids @param {readonly unknown[]} jobs @param {bigint} pend @param {ReadonlyMap<Pid, readonly unknown[]>} active @caps !actors @returns {[readonly unknown[], bigint, ReadonlyMap<Pid, readonly unknown[]>]} */
 function xavStDispatchInit(pids, jobs, pend, active) {
   if ((pids === null)) {
     return [jobs, pend, active];

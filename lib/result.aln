@@ -29,14 +29,14 @@
       ((None) default)
       ((Some v) v)))
 
-  ;; Transforms a Some payload with a pure unary function while preserving None.
-  (def (option-map a b) ((o (Option a)) (f (fn (a) b))) -> (Option b)
+  ;; Transforms a Some payload with a unary function (propagating its effects) while preserving None.
+  (def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e
     (match o
       ((None) (None))
       ((Some v) (Some (f v)))))
 
-  ;; Chains a fallible Option-returning step over Some, short-circuiting on None.
-  (def (option-and-then a b) ((o (Option a)) (f (fn (a) (Option b)))) -> (Option b)
+  ;; Chains a fallible Option-returning step over Some (propagating its effects), short-circuiting on None.
+  (def (option-and-then a b !e) ((o (Option a)) (f (fn (a) (Option b) !e))) -> (Option b) !e
     (match o
       ((None) (None))
       ((Some v) (f v))))
@@ -55,20 +55,20 @@
       ((Ok v) v)
       ((Err _) default)))
 
-  ;; Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged.
-  (def (result-map ok ok2 err) ((r (Result ok err)) (f (fn (ok) ok2))) -> (Result ok2 err)
+  ;; Transforms an Ok payload with a unary function (propagating its effects) while re-wrapping Err unchanged.
+  (def (result-map ok ok2 err !e) ((r (Result ok err)) (f (fn (ok) ok2 !e))) -> (Result ok2 err) !e
     (match r
       ((Ok v) (Ok (f v)))
       ((Err e) (Err e))))
 
-  ;; Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged.
-  (def (result-map-err ok err err2) ((r (Result ok err)) (f (fn (err) err2))) -> (Result ok err2)
+  ;; Transforms an Err payload with a unary function (propagating its effects) while re-wrapping Ok unchanged.
+  (def (result-map-err ok err err2 !e) ((r (Result ok err)) (f (fn (err) err2 !e))) -> (Result ok err2) !e
     (match r
       ((Ok v) (Ok v))
       ((Err e) (Err (f e)))))
 
-  ;; Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err.
-  (def (result-and-then ok ok2 err) ((r (Result ok err)) (f (fn (ok) (Result ok2 err)))) -> (Result ok2 err)
+  ;; Chains a fallible Result-returning step over Ok (propagating its effects), short-circuiting and re-wrapping Err.
+  (def (result-and-then ok ok2 err !e) ((r (Result ok err)) (f (fn (ok) (Result ok2 err) !e))) -> (Result ok2 err) !e
     (match r
       ((Ok v) (f v))
       ((Err e) (Err e))))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 411 fns, 0 structs | 22 effectful]
+// [Alien pure view (ts) | 416 fns, 0 structs | 23 effectful]
 // effects: sys-exec=24, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2025,16 +2025,25 @@ export function xafIsBuiltinTypeNameP(s: unknown): unknown {
                                                             (
                                                               al_equal(s, "list") ||
                                                               (
-                                                                al_equal(s, "fn") ||
+                                                                al_equal(s, "?") ||
                                                                 (
-                                                                  al_equal(s, "function") ||
+                                                                  al_equal(s, "tuple") ||
                                                                   (
-                                                                    al_equal(s, "values") ||
+                                                                    al_equal(s, "future") ||
                                                                     (
-                                                                      al_equal(s, "struct") ||
+                                                                      al_equal(s, "fn") ||
                                                                       (
-                                                                        al_equal(s, "data") ||
-                                                                        (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                        al_equal(s, "function") ||
+                                                                        (
+                                                                          al_equal(s, "values") ||
+                                                                          (
+                                                                            al_equal(s, "struct") ||
+                                                                            (
+                                                                              al_equal(s, "data") ||
+                                                                              (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                            )
+                                                                          )
+                                                                        )
                                                                       )
                                                                     )
                                                                   )
@@ -2249,13 +2258,20 @@ export function xafLhsIsUniqP(lhsNd: unknown, bmap: unknown): unknown {
   );
 }
 
-/** Record function/lambda/bind parameter names (tagging unique `!Type` params) in the lexical scope map. */
+/** Record function/lambda/bind parameter names (tagging unique `!Type` params and skipping `&rest`) in the lexical scope map. */
 export function xafBindParamsMap(pitems: unknown, bmap: unknown): unknown {
   if ((pitems === null)) {
     return bmap;
   } else {
     const pn = xafItemNode(head(pitems));
-    const nm = (al_truthy(xafIsSymNode(pn)) ? al_at(pn, 2n) : ((al_eq(al_at(pn, 0n), sym("list")) &&
+    const nm = (al_truthy(xafIsSymNode(pn)) ? (() => {
+      const s = al_at(pn, 2n);
+      if (al_equal(s, "&rest")) {
+        return null;
+      } else {
+        return s;
+      }
+    })() : ((al_eq(al_at(pn, 0n), sym("list")) &&
       pairp(al_at(pn, 1n)) &&
       al_truthy(xafIsSymNode(xafItemNode(head(al_at(pn, 1n)))))) ? al_at(xafItemNode(head(al_at(pn, 1n))), 2n) : null));
     const tag = (al_truthy(xafLhsIsUniqP(pn, bmap)) ? sym("uniq") : true);
@@ -3690,10 +3706,28 @@ export function xafTypeHdrName(nd: unknown): unknown {
   }
 }
 
-/** Collect generic type parameter names from a parameterized `struct`/`data` header. */
+/** Collect value type parameter names from a header list, skipping `!`-prefixed effect variables. */
+export function xafBindTparamsMap(pitems: unknown, bmap: unknown): unknown {
+  if ((pitems === null)) {
+    return bmap;
+  } else {
+    const pn = xafItemNode(head(pitems));
+    if ((al_truthy(xafIsSymNode(pn)) &&
+      al_truthy((() => {
+        const s = al_at(pn, 2n);
+        return (al_bool((al_len(s) > 0n)) && al_bool((!(al_at(s, 0n) === 33n))));
+      })()))) {
+      return xafBindTparamsMap(tail(pitems), mapPut(bmap, al_at(pn, 2n), true));
+    } else {
+      return xafBindTparamsMap(tail(pitems), bmap);
+    }
+  }
+}
+
+/** Collect generic value type parameter names from a parameterized `def`/`struct`/`data` header (excluding `!e` effect vars). */
 export function xafTypeHdrTparams(nd: unknown): unknown {
   if ((al_eq(al_at(nd, 0n), sym("list")) && pairp(al_at(nd, 1n)) && pairp(tail(al_at(nd, 1n))))) {
-    return xafBindParamsMap(tail(al_at(nd, 1n)), new Map());
+    return xafBindTparamsMap(tail(al_at(nd, 1n)), new Map());
   } else {
     return new Map();
   }
@@ -3734,20 +3768,26 @@ export function xafIsBuiltinTypeNodeP(nd: unknown, tparams: unknown): unknown {
                               (
                                 al_equal(s, "pair") ||
                                 (
-                                  al_equal(s, "f64-vec") ||
+                                  al_equal(s, "tuple") ||
                                   (
-                                    al_equal(s, "i64-vec") ||
+                                    al_equal(s, "future") ||
                                     (
-                                      al_equal(s, "f32-vec") ||
+                                      al_equal(s, "f64-vec") ||
                                       (
-                                        al_equal(s, "i32-vec") ||
+                                        al_equal(s, "i64-vec") ||
                                         (
-                                          al_equal(s, "u8-vec") ||
+                                          al_equal(s, "f32-vec") ||
                                           (
-                                            al_equal(s, "bytes") ||
+                                            al_equal(s, "i32-vec") ||
                                             (
-                                              al_equal(s, "chan") ||
-                                              (al_equal(s, "pid") || (al_equal(s, "symbol") || (al_equal(s, "sym") || al_equal(s, "fn"))))
+                                              al_equal(s, "u8-vec") ||
+                                              (
+                                                al_equal(s, "bytes") ||
+                                                (
+                                                  al_equal(s, "chan") ||
+                                                  (al_equal(s, "pid") || (al_equal(s, "symbol") || (al_equal(s, "sym") || al_equal(s, "fn"))))
+                                                )
+                                              )
                                             )
                                           )
                                         )
@@ -4304,6 +4344,44 @@ export function xafT2ValidateLetBnds(bitems: unknown, pset: unknown, gsScope: un
   }
 }
 
+/** Verify that a list of CST items inside a Tier-2 `lambda` return-type header contains no unquotes, splices, quasiquotes, or gensyms. */
+export function xafT2StaticTypeItemsOkP(items: unknown): unknown {
+  if ((items === null)) {
+    return true;
+  } else if (al_truthy(xafT2StaticTypeOkP(xafItemNode(head(items))))) {
+    return xafT2StaticTypeItemsOkP(tail(items));
+  } else {
+    return null;
+  }
+}
+
+/** Verify that a Tier-2 template `lambda` return-type CST node is purely static (no `,`, `,@`, `` ` ``, or `x#`). */
+export function xafT2StaticTypeOkP(nd: unknown): unknown {
+  if ((!(xafUnqInner(nd) === null))) {
+    return null;
+  } else if (al_truthy(xafIsUnqSpliceP(nd))) {
+    return null;
+  } else if (al_truthy(xafIsAnyQqP(nd))) {
+    return null;
+  } else if (al_truthy(xafHasTrailingHashNodeP(nd))) {
+    return null;
+  } else if (al_eq(al_at(nd, 0n), sym("quote"))) {
+    return null;
+  } else if (al_eq(al_at(nd, 0n), sym("atom"))) {
+    return true;
+  } else if ((al_eq(al_at(nd, 0n), sym("list")) || al_eq(al_at(nd, 0n), sym("vec")))) {
+    return xafT2StaticTypeItemsOkP(al_at(nd, 1n));
+  } else if (al_eq(al_at(nd, 0n), sym("dot"))) {
+    return (
+      al_truthy(xafT2StaticTypeItemsOkP(al_at(nd, 1n)))
+        ? xafT2StaticTypeOkP(xafItemNode(al_at(nd, 2n)))
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
 /** Validate `lambda`/`bind` parameter lists in a Tier 2 template for unique gensyms and safe literal binders. */
 export function xafT2ValidateSymBinders(vitems: unknown, pset: unknown, gsScope: unknown, used: unknown, seenLhs: unknown, newGs: unknown, fctx: unknown): unknown {
   if ((vitems === null)) {
@@ -4491,7 +4569,12 @@ export function xafT2ValidateTmpl(nd: unknown, pset: unknown, gsScope: unknown, 
           if ((okp === null)) {
             return [null, null];
           } else {
-            return xafT2ValidateItems(tail(tail(items)), pset, gs2, up, fctx);
+            const [lhdr, lbody] = xafSkipLambdaHeader(tail(tail(items)));
+            if ((!al_truthy(xafT2StaticTypeItemsOkP(lhdr)))) {
+              return [null, null];
+            } else {
+              return xafT2ValidateItems(lbody, pset, gs2, up, fctx);
+            }
           }
         } else if (((al_equal(hn, "mv-let") || al_equal(hn, "bind")) &&
           (xafListLen(items) >= 4n) &&
@@ -5353,11 +5436,17 @@ export function xafMatchTmpl(tnd: unknown, nd: unknown, menv: unknown, mst: unkn
               al_eq(al_at(xafItemNode(head(tail(tits))), 0n), sym("list")) &&
               al_eq(al_at(xafItemNode(head(tail(nits))), 0n), sym("list")) &&
               al_truthy(xafCoreUnshadowedP("lambda", bound, fctx)))) {
-              const [mst2, bmenv] = xafMatchSymBinders(al_at(xafItemNode(head(tail(tits))), 1n), al_at(xafItemNode(head(tail(nits))), 1n), menv, menv, mst1, null, new Map());
-              if ((mst2 === null)) {
+              const [lhdrT, lbodyT] = xafSkipLambdaHeader(tail(tail(tits)));
+              const [lhdrN, lbodyN] = xafSkipLambdaHeader(tail(tail(nits)));
+              if ((!(al_truthy(xafNodeStructEqList(lhdrT, lhdrN))))) {
                 return null;
               } else {
-                return xafMatchTmplItems(tail(tail(tits)), tail(tail(nits)), bmenv, mst2);
+                const [mst2, bmenv] = xafMatchSymBinders(al_at(xafItemNode(head(tail(tits))), 1n), al_at(xafItemNode(head(tail(nits))), 1n), menv, menv, mst1, null, new Map());
+                if ((mst2 === null)) {
+                  return null;
+                } else {
+                  return xafMatchTmplItems(lbodyT, lbodyN, bmenv, mst2);
+                }
               }
             } else if (((al_equal(thn, "mv-let") || al_equal(thn, "bind")) &&
               (tlen >= 4n) &&
@@ -5944,6 +6033,18 @@ export function xafSkipDefunHeader(rest: unknown): unknown {
   }
 }
 
+/** Partition an optional `-> RetType` return-type annotation from a `lambda` body list. */
+export function xafSkipLambdaHeader(rest: unknown): unknown {
+  if ((pairp(rest) &&
+    al_equal(xafSymLow(xafItemNode(head(rest))), "->") &&
+    pairp(tail(rest)) &&
+    pairp(tail(tail(rest))))) {
+    return [[head(rest), head(tail(rest))], tail(tail(rest))];
+  } else {
+    return [null, rest];
+  }
+}
+
 /** Separate leading `requires`/`ensures`/`decreases`/`invariant` contracts so formatting does not rewrite them. */
 export function xafSkipDefunContracts(rest: unknown, acc: unknown): unknown {
   if ((pairp(rest) && pairp(tail(rest)))) {
@@ -6075,8 +6176,9 @@ export function xafXformNodeInner(nd: unknown, bound: unknown, flags: unknown): 
         (xafListLen(items) >= 3n) &&
         al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
         const b2 = xafBindParamsMap(al_at(xafItemNode(head(tail(items))), 1n), bound);
-        const [chg, bd2] = xafXformItems(tail(tail(items)), b2, flags);
-        return xafFinishListNode(chg, cons(head(items), cons(head(tail(items)), bd2)), al_at(nd, 2n), nd, bound, flags);
+        const [lhdr, lbody] = xafSkipLambdaHeader(tail(tail(items)));
+        const [chg, bd2] = xafXformItems(lbody, b2, flags);
+        return xafFinishListNode(chg, cons(head(items), cons(head(tail(items)), xafAppend(lhdr, bd2))), al_at(nd, 2n), nd, bound, flags);
       } else if (al_equal(hn, "if")) {
         return xafXformIfForm(nd, bound, flags);
       } else if ((al_equal(hn, "case") && (xafListLen(items) >= 2n))) {
@@ -6573,10 +6675,19 @@ export function xafEmitNode(src: unknown, nd: unknown, col: unknown): unknown {
               : ("(" + hdS + " " + vsS + "\n" + xafEmitTriv(xafItemTriv(prIt), al_wrap((col + 2n)), null) + xafSpaces(al_wrap((col + 2n))) + xafEmitItemBody(src, prIt, al_wrap((col + 2n))) + "\n")
           );
           return xafEmitClose((hdr + bS), trail, al_wrap((col + 2n)));
-        } else if (((al_equal(hn, "lambda") ||
-            al_equal(hn, "case") ||
-            al_equal(hn, "match") ||
-            al_equal(hn, "module")) &&
+        } else if ((al_equal(hn, "lambda") && pairp(args) && (!al_truthy(xafItemHasCmtsP(head(args)))))) {
+          const [lhdr, lbody] = xafSkipLambdaHeader(tail(args));
+          const psCol = (col + al_len(hn) + 2n);
+          const psS = xafEmitItemBody(src, head(args), psCol);
+          const hdrCol = (
+            al_truthy(xafHasNl(psS))
+              ? al_wrap((col + 2n))
+              : al_wrap((al_wrap((psCol + al_len(psS))) + 1n))
+          );
+          const hdrS = xafEmitDefunHdr(src, lhdr, col, hdrCol);
+          const restS = ((lbody === null) ? "" : ("\n" + xafEmitLinesLoop(src, lbody, al_wrap((col + 2n)), null)));
+          return xafEmitClose(("(" + hdS + " " + psS + hdrS + restS), trail, al_wrap((col + 2n)));
+        } else if (((al_equal(hn, "case") || al_equal(hn, "match") || al_equal(hn, "module")) &&
           pairp(args) &&
           (!al_truthy(xafItemHasCmtsP(head(args)))))) {
           const a0S = xafEmitItemBody(src, head(args), (col + al_len(hn) + 2n));
@@ -7166,10 +7277,12 @@ export function xafDiscAlphaNode(nd: unknown, rmap: unknown, usedOrig: unknown, 
         (xafListLen(items) >= 3n) &&
         al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
         const [ps2, rmap2, u1, g1] = xafDiscAlphaParams(al_at(xafItemNode(head(tail(items))), 1n), rmap, usedOrig, gcnt, null);
-        const [bd2, u2, g2] = xafDiscAlphaItems(tail(tail(items)), rmap2, u1, g1, null);
+        const [lhdr, lbody] = xafSkipLambdaHeader(tail(tail(items)));
+        const lhdr2 = xafDiscStripSpansItems(lhdr, null);
+        const [bd2, u2, g2] = xafDiscAlphaItems(lbody, rmap2, u1, g1, null);
         return [xafMkListNode(cons(
           xafMkItem(null, xafDiscStripSpans(xafItemNode(head(items))), ""),
-          cons(xafMkItem(null, ps2, ""), bd2)
+          cons(xafMkItem(null, ps2, ""), xafAppend(lhdr2, bd2))
         ), null), u2, g2];
       } else if (((al_equal(hn, "mv-let") || al_equal(hn, "bind")) &&
         (xafListLen(items) >= 4n) &&
@@ -7481,7 +7594,8 @@ export function xafDiscWalkLoop(stk: unknown, fileIdx: unknown, fnHasCmts: unkno
               (xafListLen(items) >= 3n) &&
               al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list"))) ? (() => {
               const b2 = xafBindParamsMap(al_at(xafItemNode(head(tail(items))), 1n), bound);
-              return xafDiscPushItems(tail(tail(items)), b2, fctx, rem1);
+              const [_lhdr, lbody] = xafSkipLambdaHeader(tail(tail(items)));
+              return xafDiscPushItems(lbody, b2, fctx, rem1);
             })() : ((al_equal(hn, "case") && (xafListLen(items) >= 2n)) ? (() => {
               const s1 = xafDiscPushCaseCls(reverse(tail(tail(items))), bound, fctx, rem1);
               return cons([sym("enter"), xafItemNode(head(tail(items))), bound, fctx], s1);
@@ -8289,14 +8403,20 @@ export function xafDiscLggPair(a: unknown, b: unknown, hcnt: unknown): unknown {
       } else if ((al_equal(ahn, "lambda") &&
         (xafListLen(aitems) >= 3n) &&
         al_truthy(xafDiscExactEq(xafItemNode(head(tail(aitems))), xafItemNode(head(tail(bitems))))))) {
-        const [okbd, bd2, hc1] = xafDiscLggItems(tail(tail(aitems)), tail(tail(bitems)), hcnt, null);
-        if ((okbd === null)) {
+        const [lhdrA, lbodyA] = xafSkipLambdaHeader(tail(tail(aitems)));
+        const [lhdrB, lbodyB] = xafSkipLambdaHeader(tail(tail(bitems)));
+        if ((!(al_truthy(xafDiscExactEqList(lhdrA, lhdrB))))) {
           return [[sym("hole"), hcnt], al_wrap((hcnt + 1n))];
         } else {
-          return [xafMkListNode(cons(
-            xafMkItem(null, [sym("atom"), al_at(ahd, 1n), ahn, -1n, -1n, -1n, true], ""),
-            cons(head(tail(aitems)), bd2)
-          ), null), hc1];
+          const [okbd, bd2, hc1] = xafDiscLggItems(lbodyA, lbodyB, hcnt, null);
+          if ((okbd === null)) {
+            return [[sym("hole"), hcnt], al_wrap((hcnt + 1n))];
+          } else {
+            return [xafMkListNode(cons(
+              xafMkItem(null, [sym("atom"), al_at(ahd, 1n), ahn, -1n, -1n, -1n, true], ""),
+              cons(head(tail(aitems)), xafAppend(lhdrA, bd2))
+            ), null), hc1];
+          }
         }
       } else if (((al_equal(ahn, "mv-let") || al_equal(ahn, "bind")) &&
         (xafListLen(aitems) >= 4n) &&
@@ -8539,7 +8659,9 @@ export function xafDiscExtractHoles(tnd: unknown, nd: unknown, gsMap: unknown, c
         al_eq(al_at(xafItemNode(head(tail(nits))), 0n), sym("list")))) {
         const b2 = xafBindParamsMap(al_at(xafItemNode(head(tail(nits))), 1n), curB);
         const gs2 = xafDiscParamGensyms(al_at(xafItemNode(head(tail(tits))), 1n), gsMap);
-        return xafDiscExtractItems(tail(tail(tits)), tail(tail(nits)), gs2, b2, hmap);
+        const [_lhdrT, lbodyT] = xafSkipLambdaHeader(tail(tail(tits)));
+        const [_lhdrN, lbodyN] = xafSkipLambdaHeader(tail(tail(nits)));
+        return xafDiscExtractItems(lbodyT, lbodyN, gs2, b2, hmap);
       } else if (((al_equal(thn, "mv-let") || al_equal(thn, "bind")) &&
         (xafListLen(tits) >= 4n) &&
         al_eq(al_at(xafItemNode(head(tail(nits))), 0n), sym("list")))) {
@@ -8815,8 +8937,9 @@ export function xafDiscRenumGs(nd: unknown, ren: unknown, gcnt: unknown): unknow
         (xafListLen(items) >= 3n) &&
         al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
         const [params, ren2, g1] = xafDiscRenumParams(al_at(xafItemNode(head(tail(items))), 1n), ren, gcnt, null);
-        const [body, g2] = xafDiscRenumItems(tail(tail(items)), ren2, g1, null);
-        return [xafMkListNode(cons(head(items), cons(xafMkItem(null, params, ""), body)), null), g2];
+        const [lhdr, lbody] = xafSkipLambdaHeader(tail(tail(items)));
+        const [body, g2] = xafDiscRenumItems(lbody, ren2, g1, null);
+        return [xafMkListNode(cons(head(items), cons(xafMkItem(null, params, ""), xafAppend(lhdr, body))), null), g2];
       } else if (((al_equal(hn, "mv-let") || al_equal(hn, "bind")) &&
         (xafListLen(items) >= 4n) &&
         al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
@@ -8928,7 +9051,8 @@ export function xafDiscTmplFreeSyms(nd: unknown, tloc: unknown, acc: unknown): u
       } else if ((al_equal(hn, "lambda") &&
         (xafListLen(items) >= 3n) &&
         al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
-        return xafDiscTmplFreeItems(tail(tail(items)), xafBindParamsMap(al_at(xafItemNode(head(tail(items))), 1n), tloc), acc);
+        const [_lhdr, lbody] = xafSkipLambdaHeader(tail(tail(items)));
+        return xafDiscTmplFreeItems(lbody, xafBindParamsMap(al_at(xafItemNode(head(tail(items))), 1n), tloc), acc);
       } else if (((al_equal(hn, "mv-let") || al_equal(hn, "bind")) &&
         (xafListLen(items) >= 4n) &&
         al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list")))) {
@@ -9945,6 +10069,29 @@ export function xafRunN08N09SelfTests(): unknown {
   ));
 }
 
+/**
+ * Self-test suite covering Wave-T7 typing & effect enhancements: typed `lambda` with `-> RetType`,
+ * typed `bind`/`mv-let`, effect-polymorphic `(def (f a !e) ... !e)`, `(? T)`, `(tuple ...)`, `(future T)`,
+ * `(values ...)`, and 3-arg `(fn ... eff)` across flattening, folding, and macro discovery.
+ */
+/** @caps (!io !fs !exec) */
+export function xafRunWaveT7SelfTests(): unknown {
+  const all = [true, true, true, true, null, null];
+  const allFold = [true, true, true, true, true, null];
+  const dcfgLow = [true, "auto-mac-", 1n, 15n, null];
+  return xafAllPass(xafStUnchanged("t7-typed-lambda-unchanged", "(def make-fn () -> (fn (i64 any) (? i64))\n  (lambda ((x i64) y) -> (? i64)\n    (if (null y) nil (+ x y))))\n", all), xafStCase("t7-typed-lambda-letstar-and-header", "(def mk ()\n  (lambda ((x i64) y) -> (tuple i64 str)\n    (let ((a (+ x 1)))\n      (let ((b (* a 2)))\n        #(b \"ok\")))))\n", "(def mk ()\n  (lambda ((x i64) y) -> (tuple i64 str)\n    (let* ((a (+ x 1))\n           (b (* a 2)))\n      #(b \"ok\"))))\n", all), xafStCase("t7-typed-lambda-shadowing-safe", "(def f (a b)\n  (list\n    (lambda ((t i64) (x str)) -> i64\n      (if a 1 (if b 2 t)))\n    (lambda ((x t)) -> i64\n      (if a 1 (if b 2 3)))))\n", "(def f (a b)\n  (list\n    (lambda ((t i64) (x str)) -> i64\n      (if a 1 (if b 2 t)))\n    (lambda ((x t)) -> i64\n      (cond\n        (a 1)\n        (b 2)\n        (t 3)))))\n", all), xafStCase("t7-typed-bind-and-mvlet-flatten", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"hi\")\n    (mv-let ((c (? i64)) d) (values a (len b))\n      (let ((x (+ c 1)))\n        (let ((y (+ x d)))\n          y)))))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"hi\")\n    (mv-let ((c (? i64)) d) (values a (len b))\n      (let* ((x (+ c 1))\n             (y (+ x d)))\n        y))))\n", all), xafStCase("t7-typed-bind-shadowing-safe", "(def f (a b)\n  (list\n    (bind ((t i64) (x str)) (values 1 \"a\")\n      (if a 1 (if b 2 t)))\n    (bind ((x t) (y i64)) (values 1 2)\n      (if a 1 (if b 2 3)))))\n", "(def f (a b)\n  (list\n    (bind ((t i64) (x str)) (values 1 \"a\")\n      (if a 1 (if b 2 t)))\n    (bind ((x t) (y i64)) (values 1 2)\n      (cond\n        (a 1)\n        (b 2)\n        (t 3)))))\n", all), xafStCase("t7-effect-poly-def-and-3arg-fn", "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e\n  (let ((x o))\n    (let ((y x))\n      (match y\n        (None None)\n        ((Some v) (Some (funcall f v)))))))\n\n(def (with-io a !e) ((f (fn (a) a (!io !e))) (g (fn () i64 ())) (x a)) -> a (!io !e)\n  (funcall f x))\n", "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e\n  (let* ((x o)\n         (y x))\n    (match y\n      (None None)\n      ((Some v) (Some (funcall f v))))))\n\n(def (with-io a !e) ((f (fn (a) a (!io !e))) (g (fn () i64 ())) (x a)) -> a (!io !e)\n  (funcall f x))\n", all), xafStUnchanged("t7-new-types-no-false-fold", "(defmacro mk-tup (a b) `(tuple ,a ,b))\n(type MaybeInt (? i64))\n(type Triple (tuple i64 str bool))\n(type IntFut (future i64))\n(type AnyFut future)\n(type Cb (fn (i64) str !io))\n(type PureCb (fn () i64 ()))\n(type Ret (values i64 str))\n(def f ((x (? i64))) -> (tuple i64 str)\n  (funcall (lambda ((a (? i64))) -> (tuple i64 str) #(1 \"ok\")) x))\n", allFold), (() => {
+    const sDisc = ("(def f ()\n" + "  (list\n" + "    (lambda ((a i64)) -> (tuple i64 str) #(a \"a\"))\n" + "    (lambda ((b str)) -> (tuple i64 str) #(1 b))\n" + "    (lambda ((c i64) (d str)) -> (tuple i64 str) #(c d))\n" + "    (lambda () -> (tuple i64 str) #(0 \"\"))))\n");
+    const [ok, out, top] = xafDiscoverSources([cons("t7.aln", sDisc)], dcfgLow);
+    if ((al_truthy(ok) && (top === null))) {
+      print("  [PASS] t7-typed-lambda-skip-discover");
+      return true;
+    } else {
+      print(("[FAIL] t7-typed-lambda-skip-discover:\n" + out));
+      return null;
+    }
+  })(), xafStCase("t7-ext-import-new-types-thread", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (let* ((a (step1 x))\n         (b (step2 a)))\n    (step3 b)))\n", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (->> x\n    step1\n    step2\n    step3))\n", all), xafStCase("t7-typed-lambda-and-bind-thread", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (let* ((p (g1 x))\n               (q (g2 p)))\n          (g3 q)))\n      a\n      b)))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (->> x\n          g1\n          g2\n          g3))\n      a\n      b)))\n", all), xafStUnchanged("t7-t2-reject-unquote-in-lambda-ret-type", "(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n", allFold));
+}
+
 /** Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery. */
 /** @caps (!io !fs !exec !try) */
 export function xafRunSelfTest(): unknown {
@@ -10102,9 +10249,9 @@ export function xafRunSelfTest(): unknown {
           : null
       )
       : null
-  ), xafStAtomicGuards(), xafStShebangEofStdout(), xafStCliDiscoveryModes(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests(), xafRunWave2TypingSelfTests(), xafRunN08N09SelfTests());
+  ), xafStAtomicGuards(), xafStShebangEofStdout(), xafStCliDiscoveryModes(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests(), xafRunWave2TypingSelfTests(), xafRunN08N09SelfTests(), xafRunWaveT7SelfTests());
   if (al_truthy(ok)) {
-    print("[PASS] alien-fmt self-test: 166/166 cases passed");
+    print("[PASS] alien-fmt self-test: 177/177 cases passed");
     return 0n;
   } else {
     print("[FAIL] alien-fmt self-test failed");

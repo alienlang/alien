@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 135 fns, 0 structs | 77 effectful]
+// [Alien pure view (rust) | 136 fns, 0 structs | 77 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -16,9 +16,47 @@ use exp::sh as sh;
 
 use exp::testkit as tk;
 
+/// List of string tokens (argv, lines, file paths, tool names).
+pub type XrtStrList = Vec<String>;
+
+/// Fixed-arity command result triple #(rc stdout stderr).
+pub type XrtCmdRes = (i64, String, String);
+
+/// Timed job execution result #(rc stdout stderr elapsed-ms).
+pub type XrtJobRes = (i64, String, String, i64);
+
+/// Immutable runner accounting state #(fails-rev skipped-rev skiplines-rev capture-p captured-rev).
+pub type XrtState = (XrtStrList, XrtStrList, XrtStrList, bool, XrtStrList);
+
+/// Tagged job specification #(kind label log-save payload).
+pub type XrtJob = (Symbol, String, String, Val);
+
+/// Indexed actor-wave work item #(idx job).
+pub type XrtIdxJob = (i64, XrtJob);
+
+/// Map from string keys to boolean membership flags.
+pub type XrtStrSet = HashMap<String, bool>;
+
+/// Map from worker actor PID to boolean live-monitor membership.
+pub type XrtPidSet = HashMap<Pid, bool>;
+
+/// Map from worker actor PID to its active indexed job item.
+pub type XrtActiveMap = HashMap<Pid, XrtIdxJob>;
+
+/// Map from 0-based submission index to settled timed job result.
+pub type XrtResMap = HashMap<i64, XrtJobRes>;
+
+/// Immutable runner configuration map.
+pub type XrtCfg = HashMap<String, Val>;
+
+/// Convert a dynamic exp.sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
+pub fn xrt_as_cmd_res(r: Vec<Val>) -> XrtCmdRes {
+    vec![al_at(r, 0), al_at(r, 1), al_at(r, 2)]
+}
+
 /// Write non-empty text to stdout without adding a duplicate trailing newline.
 // !caps: !io
-pub fn xrt_write_stdout(text: Val) -> Val {
+pub fn xrt_write_stdout(text: String) -> Val {
     let n = text.len();
     if (n == 0) {
         None
@@ -31,7 +69,7 @@ pub fn xrt_write_stdout(text: Val) -> Val {
 
 /// Write non-empty text to stderr via print-err without adding a duplicate trailing newline.
 // !caps: !io
-pub fn xrt_write_stderr(text: Val) -> Val {
+pub fn xrt_write_stderr(text: String) -> Val {
     let n = text.len();
     if (n == 0) {
         None
@@ -43,7 +81,7 @@ pub fn xrt_write_stderr(text: Val) -> Val {
 }
 
 /// Combine captured stdout and stderr strings without gluing adjacent lines when stdout lacks a trailing LF.
-pub fn xrt_combine_output(out: Val, err: Val) -> Val {
+pub fn xrt_combine_output(out: String, err: String) -> String {
     if (err.len() == 0) {
         out
     } else if (out.len() == 0) {
@@ -117,7 +155,7 @@ pub fn xrt_repo_root_p(dir: Val) -> Val {
 
 /// Walk upward from dir (bounded to 16 levels) to locate an enclosing Alien repository root, or nil.
 // !caps: !fs-ro
-pub fn xrt_walk_up_repo(dir: Val, depth: Val) -> Val {
+pub fn xrt_walk_up_repo(dir: Option<String>, depth: i64) -> Option<String> {
     if (dir.is_none() || (depth <= 0)) {
         None
     } else if al_truthy(xrt_repo_root_p(dir)) {
@@ -134,7 +172,7 @@ pub fn xrt_walk_up_repo(dir: Val, depth: Val) -> Val {
 
 /// Scan colon-separated absolute PATH directories in order for an executable regular file matching name.
 // !caps: !fs-ro
-pub fn xrt_which_in_dirs(name: Val, dirs: Val) -> Val {
+pub fn xrt_which_in_dirs(name: String, dirs: XrtStrList) -> Option<String> {
     if dirs.is_none() {
         None
     } else {
@@ -154,7 +192,7 @@ pub fn xrt_which_in_dirs(name: Val, dirs: Val) -> Val {
 
 /// Locate a bare executable strictly along search-path in PATH precedence order with zero forks.
 // !caps: !fs-ro
-pub fn xrt_which_in_path(name: Val, search_path: Val) -> Val {
+pub fn xrt_which_in_path(name: Val, search_path: Val) -> Option<String> {
     if ((!stringp(name)) ||
         (name.len() == 0) ||
         (name == ".") ||
@@ -170,20 +208,20 @@ pub fn xrt_which_in_path(name: Val, search_path: Val) -> Val {
 
 /// Resolve the canonical path of the running executable via /proc/self/exe with PATH/slash-safe argv0 fallback.
 // !caps: (!fs-ro !exec)
-pub fn xrt_self_exe(argv0: Val, base_path: Val) -> Val {
+pub fn xrt_self_exe(argv0: String, base_path: String) -> String {
     let lnk = sys_readlink("/proc/self/exe");
     if (stringp(lnk) && (lnk.len() > 1) && (al_at(lnk, 0) == 47) && al_truthy(sh::file_p(lnk))) {
         lnk
-    } else if (stringp(argv0) && (argv0.len() > 0) && al_truthy(s::contains(argv0, "/"))) {
+    } else if ((argv0.len() > 0) && al_truthy(s::contains(argv0, "/"))) {
         let rp = sh::realpath(argv0);
         if (stringp(rp) && al_truthy(sh::file_p(rp))) {
             rp
         } else {
             ""
         }
-    } else if (stringp(argv0) && (argv0.len() > 0)) {
+    } else if (argv0.len() > 0) {
         let hit = xrt_which_in_path(argv0, base_path);
-        if stringp(hit) {
+        if (!hit.is_none()) {
             hit
         } else {
             ""
@@ -195,24 +233,24 @@ pub fn xrt_self_exe(argv0: Val, base_path: Val) -> Val {
 
 /// Detect the Alien repository root from ALIEN_REPO_ROOT, CWD, ALIEN_SCRIPT_PATH ancestors, executable ancestors, or CWD ancestors.
 // !caps: !fs-ro
-pub fn xrt_detect_repo_root(env_repo: Val, cur_dir: Val, self_exe: Val, env_script: Val) -> Val {
-    let d_sp = (if (stringp(env_script) && (env_script.len() > 0)) { sh::dirname(env_script) } else { "" });
-    let d1 = (if (stringp(self_exe) && (self_exe.len() > 0)) { sh::dirname(self_exe) } else { "" });
-    if (stringp(env_repo) && (env_repo.len() > 0) && al_truthy(xrt_repo_root_p(env_repo))) {
+pub fn xrt_detect_repo_root(env_repo: Option<String>, cur_dir: String, self_exe: String, env_script: Option<String>) -> String {
+    let d_sp = (if ((!env_script.is_none()) && (env_script.len() > 0)) { sh::dirname(env_script) } else { "" });
+    let d1 = (if (self_exe.len() > 0) { sh::dirname(self_exe) } else { "" });
+    if ((!env_repo.is_none()) && (env_repo.len() > 0) && al_truthy(xrt_repo_root_p(env_repo))) {
         env_repo
     } else if al_truthy(xrt_repo_root_p(cur_dir)) {
         cur_dir
     } else {
         let from_sp = (if (d_sp.len() > 0) { xrt_walk_up_repo(d_sp, 16) } else { None });
-        if stringp(from_sp) {
+        if (!from_sp.is_none()) {
             from_sp
         } else {
             let from_exe = (if (d1.len() > 0) { xrt_walk_up_repo(d1, 16) } else { None });
-            if stringp(from_exe) {
+            if (!from_exe.is_none()) {
                 from_exe
             } else {
                 let up = xrt_walk_up_repo(cur_dir, 16);
-                if stringp(up) {
+                if (!up.is_none()) {
                     up
                 } else {
                     cur_dir
@@ -483,9 +521,9 @@ pub fn xrt_required_bins() -> Val {
 
 /// Probe an optional tool along aug-path in PATH order (checking qemu-aarch64-static fallback for qemu-aarch64).
 // !caps: !fs-ro
-pub fn xrt_probe_path_tool(name: Val, aug_path: Val) -> Val {
+pub fn xrt_probe_path_tool(name: String, aug_path: String) -> Option<String> {
     let hit = xrt_which_in_path(name, aug_path);
-    if stringp(hit) {
+    if (!hit.is_none()) {
         hit
     } else if (name == "qemu-aarch64") {
         xrt_which_in_path("qemu-aarch64-static", aug_path)
@@ -562,13 +600,13 @@ pub fn xrt_run_deps(repo_root: Val, aug_path: Val) -> Val {
 }
 
 /// Construct a fresh immutable runner state #(fails-rev skipped-rev skiplines-rev capture-p captured-rev).
-pub fn xrt_new_state(capture_p: Val) -> Val {
+pub fn xrt_new_state(capture_p: bool) -> XrtState {
     vec![None, None, None, capture_p, None]
 }
 
 /// Emit one line either directly to stdout (normal mode) or into the state capture buffer (selftest mode).
 // !caps: !io
-pub fn xrt_emit_line(st: Val, line: Val) -> Val {
+pub fn xrt_emit_line(st: XrtState, line: String) -> XrtState {
     if al_truthy(al_at(st, 3)) {
         vec![al_at(st, 0), al_at(st, 1), al_at(st, 2), true, cons(line, al_at(st, 4))]
     } else {
@@ -578,7 +616,7 @@ pub fn xrt_emit_line(st: Val, line: Val) -> Val {
 }
 
 /// Emit captured multi-line step output directly to stdout or append its lines to the state capture buffer.
-pub fn xrt_emit_output_lines(lines: Val, cap_rev: Val) -> Val {
+pub fn xrt_emit_output_lines(lines: XrtStrList, cap_rev: XrtStrList) -> XrtStrList {
     if lines.is_none() {
         cap_rev
     } else {
@@ -588,7 +626,7 @@ pub fn xrt_emit_output_lines(lines: Val, cap_rev: Val) -> Val {
 
 /// Emit a step's combined output string to stdout or into the selftest capture buffer without extra blank lines.
 // !caps: !io
-pub fn xrt_emit_output(st: Val, text: Val) -> Val {
+pub fn xrt_emit_output(st: XrtState, text: String) -> XrtState {
     if (text.len() == 0) {
         st
     } else if al_truthy(al_at(st, 3)) {
@@ -606,12 +644,12 @@ pub fn xrt_emit_output(st: Val, text: Val) -> Val {
 }
 
 /// Return the full newline-joined text captured in a selftest state.
-pub fn xrt_captured_text(st: Val) -> Val {
+pub fn xrt_captured_text(st: XrtState) -> String {
     string_join(reverse(al_at(st, 4)), "\n")
 }
 
 /// Prepend formatted "  (<label>) <skip-line>" entries onto skiplines-rev in submission order.
-pub fn xrt_append_skiplines(label: Val, skips: Val, skiplines_rev: Val) -> Val {
+pub fn xrt_append_skiplines(label: String, skips: XrtStrList, skiplines_rev: XrtStrList) -> XrtStrList {
     if skips.is_none() {
         skiplines_rev
     } else {
@@ -621,7 +659,7 @@ pub fn xrt_append_skiplines(label: Val, skips: Val, skiplines_rev: Val) -> Val {
 
 /// Test whether path is a symbolic link without following it via sys-lstat (zero forks).
 // !caps: !fs-ro
-pub fn xrt_symlink_p(path: Val) -> Val {
+pub fn xrt_symlink_p(path: Val) -> bool {
     if ((!stringp(path)) || (path.len() == 0)) {
         None
     } else {
@@ -632,15 +670,15 @@ pub fn xrt_symlink_p(path: Val) -> Val {
 
 /// Save step output and exit code sidecar (<path> and <path>.rc) safely, refusing symlinks and catching I/O errors.
 // !caps: (!io !fs !try)
-pub fn xrt_save_log(log_save: Val, text: Val, rc: Val) -> Val {
-    if (stringp(log_save) && (log_save.len() > 0)) {
+pub fn xrt_save_log(log_save: String, text: String, rc: i64) -> Val {
+    if (log_save.len() > 0) {
         let rc_path = concat(log_save, ".rc");
         if (al_truthy(xrt_symlink_p(log_save)) || al_truthy(xrt_symlink_p(rc_path))) {
             print_err(concat("WARNING: refusing to write log through symlink: ", log_save));
             None
         } else {
             let tr = xa_try(
-                (|| {
+                (|| -> bool {
                     write_file(log_save, text);
                     write_file(rc_path, concat(rc.to_string(), "\n"));
                     true
@@ -660,13 +698,13 @@ pub fn xrt_save_log(log_save: Val, text: Val, rc: Val) -> Val {
 
 /// Emit a step's header, output, and [PASS]/[PASS-WITH-SKIPS]/[FAIL] verdict, updating runner state.
 // !caps: (!io !fs !try)
-pub fn xrt_record_step(st: Val, label: Val, combined: Val, rc: Val, dur_str: Val, log_save: Val) -> Val {
+pub fn xrt_record_step(st: XrtState, label: String, combined: String, rc: i64, dur_str: String, log_save: String) -> XrtState {
     let _sv = xrt_save_log(log_save, combined, rc);
     let st1 = xrt_emit_line(st, concat(">>> ", label));
     let st2 = xrt_emit_output(st1, combined);
     let skips = tk::skip_scan(combined);
     let nsk = skips.len();
-    let dur_sfx = (if (stringp(dur_str) && (dur_str.len() > 0)) { concat(" (", dur_str, ")") } else { "" });
+    let dur_sfx = (if (dur_str.len() > 0) { concat(" (", dur_str, ")") } else { "" });
     if (!(rc == 0)) {
         let st3 = xrt_emit_line(st2, concat("[FAIL] ", label, " (rc=", rc.to_string(), ")"));
         vec![cons(label, al_at(st3, 0)), al_at(st3, 1), al_at(st3, 2), al_at(st3, 3), al_at(st3, 4)]
@@ -691,7 +729,7 @@ pub fn xrt_record_step(st: Val, label: Val, combined: Val, rc: Val, dur_str: Val
 
 /// Emit every string in xs sequentially through xrt-emit-line.
 // !caps: !io
-pub fn xrt_emit_list(st: Val, xs: Val) -> Val {
+pub fn xrt_emit_list(st: XrtState, xs: XrtStrList) -> XrtState {
     if xs.is_none() {
         st
     } else {
@@ -701,7 +739,7 @@ pub fn xrt_emit_list(st: Val, xs: Val) -> Val {
 
 /// Emit failure labels prefixed with two spaces through xrt-emit-line.
 // !caps: !io
-pub fn xrt_emit_fails(st: Val, xs: Val) -> Val {
+pub fn xrt_emit_fails(st: XrtState, xs: XrtStrList) -> XrtState {
     if xs.is_none() {
         st
     } else {
@@ -711,7 +749,7 @@ pub fn xrt_emit_fails(st: Val, xs: Val) -> Val {
 
 /// Print the honest final runner summary and return (cons rc final-state); skips never yield plain all-passed.
 // !caps: !io
-pub fn xrt_summary(st: Val) -> Val {
+pub fn xrt_summary(st: XrtState) -> (i64, XrtState) {
     let fails = reverse(al_at(st, 0));
     let skipped = reverse(al_at(st, 1));
     let skiplines = reverse(al_at(st, 2));
@@ -848,7 +886,7 @@ pub fn xrt_scan_name_end(ln: Val, i: Val, n: Val) -> Val {
 }
 
 /// Extract the top-level defined symbol name from a column-0 source line (plain or generic header), or return nil if not a definition.
-pub fn xrt_extract_def_name(ln: Val) -> Val {
+pub fn xrt_extract_def_name(ln: String) -> Option<String> {
     let n = ln.len();
     if ((n < 5) || (!(al_at(ln, 0) == 40))) {
         None
@@ -877,7 +915,7 @@ pub fn xrt_extract_def_name(ln: Val) -> Val {
 }
 
 /// Collect all column-0 top-level definition names from a list of source lines into acc.
-pub fn xrt_collect_def_names_lines(lines: Val, acc: Val) -> Val {
+pub fn xrt_collect_def_names_lines(lines: XrtStrList, acc: XrtStrList) -> XrtStrList {
     if lines.is_none() {
         acc
     } else {
@@ -888,7 +926,7 @@ pub fn xrt_collect_def_names_lines(lines: Val, acc: Val) -> Val {
 
 /// Collect all column-0 top-level definition names across a list of repo-relative files via pure read-file.
 // !caps: !fs-ro
-pub fn xrt_collect_def_names_files(root_dir: Val, rel_files: Val, acc: Val) -> Val {
+pub fn xrt_collect_def_names_files(root_dir: String, rel_files: XrtStrList, acc: XrtStrList) -> XrtStrList {
     if rel_files.is_none() {
         acc
     } else {
@@ -900,12 +938,12 @@ pub fn xrt_collect_def_names_files(root_dir: Val, rel_files: Val, acc: Val) -> V
 }
 
 /// Scan a sorted list of strings and return sorted unique names that appear at least twice (excluding whitelist).
-pub fn xrt_find_sorted_dups(xs: Val, prev: Val, prev_dup: Val, allow: Val, acc: Val) -> Val {
+pub fn xrt_find_sorted_dups(xs: XrtStrList, prev: Option<String>, prev_dup: bool, allow: XrtStrList, acc: XrtStrList) -> XrtStrList {
     if xs.is_none() {
         reverse(acc)
     } else {
         let cur = head(xs);
-        if (stringp(prev) && (cur == prev)) {
+        if ((!prev.is_none()) && (cur == prev)) {
             if (al_truthy(prev_dup) || (!(member(cur, allow)).is_none())) {
                 xrt_find_sorted_dups(tail(xs), cur, true, allow, acc)
             } else {
@@ -918,15 +956,15 @@ pub fn xrt_find_sorted_dups(xs: Val, prev: Val, prev_dup: Val, allow: Val, acc: 
 }
 
 /// Compute sorted unique duplicate definition names from an unsorted list of extracted names.
-pub fn xrt_dup_names_only(names: Val) -> Val {
+pub fn xrt_dup_names_only(names: XrtStrList) -> XrtStrList {
     xrt_find_sorted_dups(s::sort_strings(names), None, None, xrt_dup_defs_allow(), None)
 }
 
 /// Check each tools/*.aln file individually for duplicate top-level definitions.
 // !caps: !fs-ro
-pub fn xrt_dup_defs_tools_loop(root_dir: Val, files: Val, out_rev: Val, fail_p: Val) -> Val {
+pub fn xrt_dup_defs_tools_loop(root_dir: String, files: XrtStrList, out_rev: XrtStrList, fail_p: bool) -> (bool, XrtStrList) {
     if files.is_none() {
-        cons(fail_p, out_rev)
+        (fail_p, out_rev)
     } else {
         let rel = head(files);
         let names = xrt_collect_def_names_files(root_dir, vec![rel], None);
@@ -942,12 +980,10 @@ pub fn xrt_dup_defs_tools_loop(root_dir: Val, files: Val, out_rev: Val, fail_p: 
 
 /// Check tools/*.aln (per file) and src/xa_*.aln (across modules, excluding xa_compiler_all.aln) for duplicate defs.
 // !caps: !fs-ro
-pub fn xrt_dup_defs_check(root_dir: Val) -> Val {
+pub fn xrt_dup_defs_check(root_dir: String) -> XrtCmdRes {
     let tool_files = xrt_list_matching_files(root_dir, "tools", "", ".aln", None);
     let src_files = xrt_list_matching_files(root_dir, "src", "xa_", ".aln", "xa_compiler_all.aln");
-    let t_res = xrt_dup_defs_tools_loop(root_dir, tool_files, None, None);
-    let fail1 = head(t_res);
-    let out1 = tail(t_res);
+    let (fail1, out1): (bool, XrtStrList) = xrt_dup_defs_tools_loop(root_dir, tool_files, None, None);
     let src_names = xrt_collect_def_names_files(root_dir, src_files, None);
     let src_dups = xrt_dup_names_only(src_names);
     let fail2 = (if al_truthy(fail1) { fail1 } else { (!src_dups.is_none()) });
@@ -1022,14 +1058,14 @@ pub fn xrt_lisp_comment_cut(ln: Val, i: Val, n: Val, in_str: Val, esc: Val) -> V
 }
 
 /// Extract every double-quoted string literal on a comment-stripped line, deduplicating via seen map.
-pub fn xrt_extract_quoted_loop(ln: Val, pos: Val, n: Val, seen: Val, acc_rev: Val) -> Val {
+pub fn xrt_extract_quoted_loop(ln: String, pos: i64, n: i64, seen: XrtStrSet, acc_rev: XrtStrList) -> (XrtStrSet, XrtStrList) {
     let q1 = bytes_find_byte(ln, pos, 34);
     if ((q1 < 0) || (al_wrap((q1 + 1)) >= n)) {
-        cons(seen, acc_rev)
+        (seen, acc_rev)
     } else {
         let q2 = bytes_find_byte(ln, al_wrap((q1 + 1)), 34);
         if (q2 < 0) {
-            cons(seen, acc_rev)
+            (seen, acc_rev)
         } else {
             let nm = (&ln[al_wrap((q1 + 1))..q2] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             if ((nm.len() > 0) && (!seen.contains_key(nm))) {
@@ -1042,9 +1078,9 @@ pub fn xrt_extract_quoted_loop(ln: Val, pos: Val, n: Val, seen: Val, acc_rev: Va
 }
 
 /// Parse xat-stage0-vm-names and xat-stage0-native-only-names from tools/xa_self_test.aln lines.
-pub fn xrt_parse_stage0_lists(lines: Val, sec: Val, seen_v: Val, vmn_rev: Val, seen_n: Val, nat_rev: Val) -> Val {
+pub fn xrt_parse_stage0_lists(lines: XrtStrList, sec: i64, seen_v: XrtStrSet, vmn_rev: XrtStrList, seen_n: XrtStrSet, nat_rev: XrtStrList) -> (XrtStrList, XrtStrList) {
     if lines.is_none() {
-        cons(reverse(vmn_rev), reverse(nat_rev))
+        (reverse(vmn_rev), reverse(nat_rev))
     } else {
         let ln = head(lines);
         let sec2 = (if al_truthy(s::contains(ln, "(def xat-stage0-vm-names")) { 1 } else { (if al_truthy(s::contains(ln, "(def xat-stage0-native-only-names")) { 2 } else { (if al_truthy(s::contains(ln, "(def xat-stage0-builtins-map")) { 0 } else { sec }) }) });
@@ -1057,11 +1093,11 @@ pub fn xrt_parse_stage0_lists(lines: Val, sec: Val, seen_v: Val, vmn_rev: Val, s
                 ln
             };
             if (sec2 == 1) {
-                let r = xrt_extract_quoted_loop(clean, 0, clean.len(), seen_v, vmn_rev);
-                xrt_parse_stage0_lists(tail(lines), sec2, head(r), tail(r), seen_n, nat_rev)
+                let (sv2, vr2): (XrtStrSet, XrtStrList) = xrt_extract_quoted_loop(clean, 0, clean.len(), seen_v, vmn_rev);
+                xrt_parse_stage0_lists(tail(lines), sec2, sv2, vr2, seen_n, nat_rev)
             } else {
-                let r = xrt_extract_quoted_loop(clean, 0, clean.len(), seen_n, nat_rev);
-                xrt_parse_stage0_lists(tail(lines), sec2, seen_v, vmn_rev, head(r), tail(r))
+                let (sn2, nr2): (XrtStrSet, XrtStrList) = xrt_extract_quoted_loop(clean, 0, clean.len(), seen_n, nat_rev);
+                xrt_parse_stage0_lists(tail(lines), sec2, seen_v, vmn_rev, sn2, nr2)
             }
         } else {
             xrt_parse_stage0_lists(tail(lines), sec2, seen_v, vmn_rev, seen_n, nat_rev)
@@ -1070,7 +1106,7 @@ pub fn xrt_parse_stage0_lists(lines: Val, sec: Val, seen_v: Val, vmn_rev: Val, s
 }
 
 /// Partition names into those missing from have (want-present = nil) or unexpectedly present (want-present = t).
-pub fn xrt_filter_have(names: Val, have: Val, want_present: Val, acc: Val) -> Val {
+pub fn xrt_filter_have(names: XrtStrList, have: XrtStrSet, want_present: bool, acc: XrtStrList) -> XrtStrList {
     if names.is_none() {
         reverse(acc)
     } else {
@@ -1086,7 +1122,7 @@ pub fn xrt_filter_have(names: Val, have: Val, want_present: Val, acc: Val) -> Va
 
 /// Pure Alien port of stage0_map_check: verify xat-stage0-vm-names vs bootstrap/stage0_vm.c builtins.
 // !caps: !fs-ro
-pub fn xrt_stage0_map_check(repo_root: Val) -> Val {
+pub fn xrt_stage0_map_check(repo_root: String) -> XrtCmdRes {
     let vm_path = sh::path_join(repo_root, "bootstrap/stage0_vm.c");
     let st_path = sh::path_join(repo_root, "tools/xa_self_test.aln");
     if (!al_truthy(sh::file_p(vm_path))) {
@@ -1097,9 +1133,7 @@ pub fn xrt_stage0_map_check(repo_root: Val) -> Val {
         let vm_src = read_file(vm_path);
         let have = xrt_scan_vm_builtins_lines(s::split_lines(vm_src), HashMap::new());
         let st_src = read_file(st_path);
-        let parsed = xrt_parse_stage0_lists(s::split_lines(st_src), 0, HashMap::new(), None, HashMap::new(), None);
-        let vmn = head(parsed);
-        let nat = tail(parsed);
+        let (vmn, nat): (XrtStrList, XrtStrList) = xrt_parse_stage0_lists(s::split_lines(st_src), 0, HashMap::new(), None, HashMap::new(), None);
         let miss = xrt_filter_have(vmn, have, None, None);
         let both = xrt_filter_have(nat, have, true, None);
         let m1 = if miss.is_none() {
@@ -1130,7 +1164,7 @@ pub fn xrt_stage0_map_check(repo_root: Val) -> Val {
 
 /// Resolve an executable command token (slash path or strict PATH-order lookup along search-path).
 // !caps: !fs-ro
-pub fn xrt_resolve_bin_in_path(bin: Val, search_path: Val) -> Val {
+pub fn xrt_resolve_bin_in_path(bin: Val, search_path: String) -> Option<String> {
     if ((!stringp(bin)) || (bin.len() == 0)) {
         None
     } else if al_truthy(s::contains(bin, "/")) {
@@ -1146,7 +1180,7 @@ pub fn xrt_resolve_bin_in_path(bin: Val, search_path: Val) -> Val {
 
 /// Compile bootstrap/stage0_vm.c with CC into a private temp dir and run --self-test ([SKIP] if CC absent).
 // !caps: (!fs !exec)
-pub fn xrt_stage0_vm_selftest(repo_root: Val, cc_cmd: Val, aug_path: Val) -> Val {
+pub fn xrt_stage0_vm_selftest(repo_root: String, cc_cmd: Val, aug_path: String) -> XrtCmdRes {
     let parts0 = s::split_ws((if stringp(cc_cmd) { cc_cmd } else { "" }));
     let parts = (if parts0.is_none() { vec!["cc"] } else { parts0 });
     let cc_bin = head(parts);
@@ -1165,12 +1199,12 @@ pub fn xrt_stage0_vm_selftest(repo_root: Val, cc_cmd: Val, aug_path: Val) -> Val
                 cons(resolved, tail(parts)),
                 vec!["-O2", "-std=c11", "-Wall", "-Wextra", "-o", out_bin, src_c, "-lm"]
             );
-            let cr = sh::exec_env(envp, compile_argv, "");
+            let cr = xrt_as_cmd_res(sh::exec_env(envp, compile_argv, ""));
             if (!(al_at(cr, 0) == 0)) {
                 sh::rm_rf(s0d);
                 cr
             } else {
-                let rr = sh::exec_env(envp, vec![out_bin, "--self-test"], "");
+                let rr = xrt_as_cmd_res(sh::exec_env(envp, vec![out_bin, "--self-test"], ""));
                 sh::rm_rf(s0d);
                 vec![
                     al_at(rr, 0),
@@ -1246,7 +1280,7 @@ pub fn xrt_files_eq_raw(p1: Val, p2: Val) -> Val {
 
 /// Run optional Makefile assemble stale-rebuild, failure-preservation, and SIGTERM interruption checks.
 // !caps: (!fs !exec)
-pub fn xrt_assemble_make_checks(repo_root: Val, d: Val, out: Val, expected: Val, last: Val, make_parts: Val, make_resolved: Val, to_resolved: Val, aug_path: Val) -> Val {
+pub fn xrt_assemble_make_checks(repo_root: String, d: String, out: String, expected: String, last: String, make_parts: XrtStrList, make_resolved: String, to_resolved: String, aug_path: String) -> XrtCmdRes {
     let envp = vec![cons("PATH", aug_path), cons("MAKEFLAGS", None), cons("MFLAGS", None), cons("MAKELEVEL", None)];
     let mk_argv = append(
         cons(make_resolved, tail(make_parts)),
@@ -1256,14 +1290,14 @@ pub fn xrt_assemble_make_checks(repo_root: Val, d: Val, out: Val, expected: Val,
     if (!al_truthy(cp_ok)) {
         vec![1, "", "assemble-atomicity: failed to copy Makefile\n"]
     } else {
-        let r1 = sh::exec_env(envp, mk_argv, "");
+        let r1 = xrt_as_cmd_res(sh::exec_env(envp, mk_argv, ""));
         if (!(al_at(r1, 0) == 0)) {
             r1
         } else if (!(al_truthy(xrt_files_eq_raw(out, expected)))) {
             vec![1, "", "assemble-atomicity: make assemble output mismatch\n"]
         } else {
             write_file(out, "stale\n");
-            let r2 = sh::exec_env(envp, mk_argv, "");
+            let r2 = xrt_as_cmd_res(sh::exec_env(envp, mk_argv, ""));
             if (!(al_at(r2, 0) == 0)) {
                 r2
             } else if (!(al_truthy(xrt_files_eq_raw(out, expected)))) {
@@ -1273,7 +1307,7 @@ pub fn xrt_assemble_make_checks(repo_root: Val, d: Val, out: Val, expected: Val,
                 if (!(al_truthy(sys_rename(last, last_bak)) && al_truthy(sys_mkdir(last)))) {
                     vec![1, "", "assemble-atomicity: failed to replace last module with directory\n"]
                 } else {
-                    let r3 = sh::exec_env(envp, mk_argv, "");
+                    let r3 = xrt_as_cmd_res(sh::exec_env(envp, mk_argv, ""));
                     if (al_at(r3, 0) == 0) {
                         vec![1, "", "make assemble unexpectedly succeeded on directory module\n"]
                     } else if (!(al_truthy(xrt_files_eq_raw(out, expected)))) {
@@ -1282,7 +1316,7 @@ pub fn xrt_assemble_make_checks(repo_root: Val, d: Val, out: Val, expected: Val,
                         sh::rm_rf(last);
                         let sig_sh = concat("set -eu; d=\"$1\"; last=\"$2\"; out=\"$3\"; exp=\"$4\"; to_bin=\"$5\"; shift 5; ", "writer=\"\"; cleanup_sig() { [ -z \"$writer\" ] || { kill -TERM \"$writer\" 2>/dev/null || true; wait \"$writer\" 2>/dev/null || true; }; rm -f -- \"$last\"; }; ", "trap 'cleanup_sig' EXIT; trap 'cleanup_sig; trap - EXIT; exit 1' HUP INT TERM; ", "mkfifo \"$last\"; ", "\"$to_bin\" 10s \"$@\" > \"$d/interruption\" 2>&1 & writer=$!; ", "while :; do set -- \"$d/src\"/.xa_compiler_all.*; [ ! -s \"$1\" ] || break; ", "if ! kill -0 \"$writer\" 2>/dev/null; then cat \"$d/interruption\"; exit 1; fi; ", "sleep 0.05 2>/dev/null || sleep 1; done; ", "kill -TERM \"$writer\"; if wait \"$writer\" 2>/dev/null; then exit 1; fi; writer=\"\"; ", "rm -f -- \"$last\"; cmp \"$out\" \"$exp\"");
                         let sig_argv = append(vec!["/bin/sh", "-c", sig_sh, "_", d, last, out, expected, to_resolved], mk_argv);
-                        let r4 = sh::exec_env(envp, sig_argv, "");
+                        let r4 = xrt_as_cmd_res(sh::exec_env(envp, sig_argv, ""));
                         sys_rename(last_bak, last);
                         r4
                     }
@@ -1294,7 +1328,7 @@ pub fn xrt_assemble_make_checks(repo_root: Val, d: Val, out: Val, expected: Val,
 
 /// Port of assemble_atomicity_check: test build/alien --assemble atomicity + optional make assemble checks.
 // !caps: (!fs !exec)
-pub fn xrt_assemble_atomicity_check(repo_root: Val, make_cmd: Val, aug_path: Val) -> Val {
+pub fn xrt_assemble_atomicity_check(repo_root: String, make_cmd: Val, aug_path: String) -> XrtCmdRes {
     let d = sh::mktemp_dir("alien-asm");
     if d.is_none() {
         vec![1, "", "assemble-atomicity: failed to create temp dir\n"]
@@ -1311,7 +1345,7 @@ pub fn xrt_assemble_atomicity_check(repo_root: Val, make_cmd: Val, aug_path: Val
             vec![1, "", "assemble-atomicity: failed to create src dir\n"]
         } else {
             xrt_write_stub_modules(d, xrt_compiler_modules());
-            let r0 = sh::exec_cmd(vec![alien_bin, "--assemble", src_dir], "");
+            let r0 = xrt_as_cmd_res(sh::exec_cmd(vec![alien_bin, "--assemble", src_dir], ""));
             if (!(al_at(r0, 0) == 0)) {
                 sh::rm_rf(d);
                 r0
@@ -1324,7 +1358,7 @@ pub fn xrt_assemble_atomicity_check(repo_root: Val, make_cmd: Val, aug_path: Val
                     sh::rm_rf(d);
                     vec![1, "", "assemble-atomicity: failed to stage directory module\n"]
                 } else {
-                    let r1 = sh::exec_cmd(vec![alien_bin, "--assemble", src_dir], "");
+                    let r1 = xrt_as_cmd_res(sh::exec_cmd(vec![alien_bin, "--assemble", src_dir], ""));
                     if (al_at(r1, 0) == 0) {
                         sh::rm_rf(d);
                         vec![1, "", "build/alien --assemble unexpectedly succeeded on directory module\n"]
@@ -1340,7 +1374,7 @@ pub fn xrt_assemble_atomicity_check(repo_root: Val, make_cmd: Val, aug_path: Val
                             write_file(out, "previous\n");
                             let hl_ok = sh::hardlink(out, old_link);
                             let r2 = if al_truthy(hl_ok) {
-                                sh::exec_cmd(vec![alien_bin, "--assemble", src_dir], "")
+                                xrt_as_cmd_res(sh::exec_cmd(vec![alien_bin, "--assemble", src_dir], ""))
                             } else {
                                 vec![1, "", "assemble-atomicity: hardlink failed\n"]
                             };
@@ -1359,7 +1393,7 @@ pub fn xrt_assemble_atomicity_check(repo_root: Val, make_cmd: Val, aug_path: Val
                                 let mbin = head(mp);
                                 let mres = xrt_resolve_bin_in_path(mbin, aug_path);
                                 let tres = xrt_which_in_path("timeout", aug_path);
-                                if (stringp(mres) && stringp(tres)) {
+                                if ((!mres.is_none()) && (!tres.is_none())) {
                                     let rm = xrt_assemble_make_checks(repo_root, d, out, expected, last, mp, mres, tres, aug_path);
                                     sh::rm_rf(d);
                                     rm
@@ -1397,17 +1431,17 @@ pub fn xrt_sh_script(sh_rel: Val, extra_args: Val) -> Val {
 
 /// Execute argv inside repo-root with env-pairs, skipping the cd shell wrapper when already in repo-root.
 // !caps: !exec
-pub fn xrt_exec_in_repo(repo_root: Val, need_cd: Val, env_pairs: Val, argv: Val) -> Val {
-    if al_truthy(need_cd) {
+pub fn xrt_exec_in_repo(repo_root: String, need_cd: bool, env_pairs: Val, argv: XrtStrList) -> XrtCmdRes {
+    xrt_as_cmd_res(if al_truthy(need_cd) {
         sh::exec_in_dir(repo_root, env_pairs, argv, "")
     } else {
         sh::exec_env(env_pairs, argv, "")
-    }
+    })
 }
 
 /// Run bench/verify/run_verify.aln --summary-selftest directly via build/alien-run (zero bash dependency).
 // !caps: (!fs-ro !exec)
-pub fn xrt_verify_summary_selftest(repo_root: Val, need_cd: Val, script_path: Val) -> Val {
+pub fn xrt_verify_summary_selftest(repo_root: String, need_cd: bool, script_path: String) -> XrtCmdRes {
     let aln_abs = sh::path_join(repo_root, "bench/verify/run_verify.aln");
     let envp = vec![cons("PATH", script_path)];
     if (!al_truthy(sh::file_p(aln_abs))) {
@@ -1419,7 +1453,7 @@ pub fn xrt_verify_summary_selftest(repo_root: Val, need_cd: Val, script_path: Va
 
 /// Run bench/verify/run_verify.aln directly via build/alien-run (zero bash dependency; fails closed if missing).
 // !caps: (!fs-ro !exec)
-pub fn xrt_run_verify_cmd(repo_root: Val, need_cd: Val, script_path: Val, extra_args: Val) -> Val {
+pub fn xrt_run_verify_cmd(repo_root: String, need_cd: bool, script_path: String, extra_args: XrtStrList) -> XrtCmdRes {
     let aln_abs = sh::path_join(repo_root, "bench/verify/run_verify.aln");
     let envp = vec![cons("PATH", script_path)];
     if (!al_truthy(sh::file_p(aln_abs))) {
@@ -1431,7 +1465,7 @@ pub fn xrt_run_verify_cmd(repo_root: Val, need_cd: Val, script_path: Val, extra_
 
 /// Run a raw-socket TCP wire/auth check script for a given backend inside a private temp dir ([SKIP] if python3 missing).
 // !caps: (!fs-ro !exec)
-pub fn xrt_tcp_check(repo_root: Val, need_cd: Val, script_path: Val, kind: Val, be: Val) -> Val {
+pub fn xrt_tcp_check(repo_root: String, need_cd: bool, script_path: String, kind: String, be: String) -> XrtCmdRes {
     let is_wire = (kind == "wire");
     let label_base = (if al_truthy(is_wire) { "tcp-wire-and-mailbox-cap" } else { "tcp-handshake-negative-auth" });
     let sh_rel = (if al_truthy(is_wire) { "tests/act_tcp_check.sh" } else { "tests/act_auth_check.sh" });
@@ -1452,7 +1486,7 @@ pub fn xrt_tcp_check(repo_root: Val, need_cd: Val, script_path: Val, kind: Val, 
 
 /// Run a script inside a private temp dir passed as its final argument, removing the temp dir afterward.
 // !caps: (!fs-ro !exec)
-pub fn xrt_temp_cmd(repo_root: Val, need_cd: Val, pfx: Val, argv_prefix: Val, env_pairs: Val) -> Val {
+pub fn xrt_temp_cmd(repo_root: String, need_cd: bool, pfx: String, argv_prefix: XrtStrList, env_pairs: Val) -> XrtCmdRes {
     let td = sh::mktemp_dir(pfx);
     if td.is_none() {
         vec![1, "", concat(pfx, ": failed to create temp dir\n")]
@@ -1465,7 +1499,7 @@ pub fn xrt_temp_cmd(repo_root: Val, need_cd: Val, pfx: Val, argv_prefix: Val, en
 
 /// Run the ELF showcase after delaying the compiler beyond the old fixed startup wait.
 // !caps: (!fs !exec !try)
-pub fn xrt_run_remote_jit_elf(repo_root: Val, need_cd: Val, script_path: Val, bin: Val, work: Val) -> Val {
+pub fn xrt_run_remote_jit_elf(repo_root: String, need_cd: bool, script_path: String, bin: String, work: String) -> XrtCmdRes {
     let ck = sh::rand_hex(24);
     let env = vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", ck)];
     let sleep_bin = sh::sys_which("sleep");
@@ -1489,7 +1523,7 @@ pub fn xrt_run_remote_jit_elf(repo_root: Val, need_cd: Val, script_path: Val, bi
 
 /// Check that a server launch failure reports the child exit and leaves no staged files on either backend.
 // !caps: (!fs-ro !exec)
-pub fn xrt_ex_remote_jit_cleanup(repo_root: Val, need_cd: Val, script_path: Val, bin: Val) -> Val {
+pub fn xrt_ex_remote_jit_cleanup(repo_root: String, need_cd: bool, script_path: String, bin: String) -> XrtCmdRes {
     let td = sh::mktemp_dir("rjitfail");
     if td.is_none() {
         vec![1, "", "remote_jit_tcp cleanup: failed to create temp dir"]
@@ -1522,7 +1556,7 @@ pub fn xrt_ex_remote_jit_cleanup(repo_root: Val, need_cd: Val, script_path: Val,
 
 /// Compile and run the default ELF showcase in the runner's private work directory.
 // !caps: (!fs !exec !try)
-pub fn xrt_ex_remote_jit(repo_root: Val, need_cd: Val, script_path: Val, work: Val) -> Val {
+pub fn xrt_ex_remote_jit(repo_root: String, need_cd: bool, script_path: String, work: String) -> XrtCmdRes {
     let bin = sh::path_join(work, "ex_remote_jit");
     let env0 = vec![cons("PATH", script_path)];
     let r1 = xrt_exec_in_repo(repo_root, need_cd, env0, vec!["build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", bin]);
@@ -1545,7 +1579,7 @@ pub fn xrt_ex_remote_jit(repo_root: Val, need_cd: Val, script_path: Val, work: V
 
 /// Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
 // !caps: (!fs-ro !exec)
-pub fn xrt_ex_remote_jit_m4b(repo_root: Val, need_cd: Val, script_path: Val, work: Val) -> Val {
+pub fn xrt_ex_remote_jit_m4b(repo_root: String, need_cd: bool, script_path: String, work: String) -> XrtCmdRes {
     let want = "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))";
     let bin = sh::path_join(work, "ex_remote_jit_m4b");
     let env0 = vec![cons("PATH", script_path)];
@@ -1644,7 +1678,7 @@ pub fn xrt_ex_remote_jit_m4b(repo_root: Val, need_cd: Val, script_path: Val, wor
 
 /// Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
 // !caps: (!fs-ro !exec)
-pub fn xrt_ex_tcp_actors(repo_root: Val, need_cd: Val, script_path: Val, work: Val) -> Val {
+pub fn xrt_ex_tcp_actors(repo_root: String, need_cd: bool, script_path: String, work: String) -> XrtCmdRes {
     let bin = sh::path_join(work, "ex_tcp_actors");
     let env0 = vec![cons("PATH", script_path)];
     let r1 = xrt_exec_in_repo(repo_root, need_cd, env0, vec!["build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", bin]);
@@ -1661,18 +1695,18 @@ pub fn xrt_ex_tcp_actors(repo_root: Val, need_cd: Val, script_path: Val, work: V
 }
 
 /// Construct a tagged job spec vector #(kind label log-save payload).
-pub fn xrt_mk_job(kind: Val, label: Val, log_save: Val, payload: Val) -> Val {
+pub fn xrt_mk_job(kind: Symbol, label: String, log_save: String, payload: Val) -> XrtJob {
     vec![kind, label, log_save, payload]
 }
 
 /// Construct a plain external command job spec #(cmd label log-save #(argv env-pairs cwd timeout-secs)).
-pub fn xrt_cmd_job(label: Val, log_save: Val, argv: Val, env_pairs: Val, cwd: Val, timeout_secs: Val) -> Val {
+pub fn xrt_cmd_job(label: String, log_save: String, argv: XrtStrList, env_pairs: Val, cwd: Val, timeout_secs: Val) -> XrtJob {
     xrt_mk_job(sym("cmd"), label, log_save, vec![argv, env_pairs, cwd, timeout_secs])
 }
 
 /// Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures.
 // !caps: (!io !fs !exec !try)
-pub fn xrt_exec_job(job: Val) -> Val {
+pub fn xrt_exec_job(job: XrtJob) -> XrtJobRes {
     let kind = al_at(job, 0);
     let pay = al_at(job, 3);
     let t0 = sys_time_ns();
@@ -1681,13 +1715,7 @@ pub fn xrt_exec_job(job: Val) -> Val {
         let envp = al_at(pay, 1);
         let dir = al_at(pay, 2);
         let tsecs = al_at(pay, 3);
-        if (dir.is_none() && tsecs.is_none()) {
-            sh::exec_env(envp, argv, "")
-        } else if dir.is_none() {
-            sh::exec_timeout(tsecs, envp, argv, "")
-        } else if tsecs.is_none() {
-            sh::exec_in_dir(dir, envp, argv, "")
-        } else {
+        xrt_as_cmd_res((if (dir.is_none() && tsecs.is_none()) { sh::exec_env(envp, argv, "") } else { (if dir.is_none() { sh::exec_timeout(tsecs, envp, argv, "") } else { (if tsecs.is_none() { sh::exec_in_dir(dir, envp, argv, "") } else { {
             let sh_argv = cons(
                 "/bin/sh",
                 cons(
@@ -1699,7 +1727,7 @@ pub fn xrt_exec_job(job: Val) -> Val {
                 )
             );
             sh::exec_timeout(tsecs, envp, sh_argv, "")
-        }
+        } }) }) }))
     } } else { (if al_eq(kind, sym("temp-cmd")) { xrt_temp_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) } else { (if al_eq(kind, sym("dup-defs")) { xrt_dup_defs_check(pay) } else { (if al_eq(kind, sym("stage0-map")) { xrt_stage0_map_check(pay) } else { (if al_eq(kind, sym("stage0-vm")) { xrt_stage0_vm_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("assemble-atomicity")) { xrt_assemble_atomicity_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("verify-selftest")) { xrt_verify_summary_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("verify-cmd")) { xrt_run_verify_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) } else { (if al_eq(kind, sym("tcp-check")) { xrt_tcp_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) } else { (if al_eq(kind, sym("ex-remote-jit")) { xrt_ex_remote_jit(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) } else { (if al_eq(kind, sym("ex-remote-jit-m4b")) { xrt_ex_remote_jit_m4b(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) } else { (if al_eq(kind, sym("ex-tcp-actors")) { xrt_ex_tcp_actors(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) } else { vec![1, "", concat("alien-runner: unknown job kind: ", kind.to_string())] }) }) }) }) }) }) }) }) }) }) }) });
     let t1 = sys_time_ns();
     let ms = (if (t1 > t0) { al_div((t1 - t0), 1000000) } else { 0 });
@@ -1708,10 +1736,10 @@ pub fn xrt_exec_job(job: Val) -> Val {
 
 /// Execute one job spec guarded by a single-depth xa-try boundary, returning #(rc out err elapsed-ms).
 // !caps: (!io !fs !exec !try)
-pub fn xrt_exec_job_safe(job: Val) -> Val {
+pub fn xrt_exec_job_safe(job: XrtJob) -> XrtJobRes {
     let t0 = sys_time_ns();
     let tr = xa_try(
-        (|| {
+        (|| -> XrtJobRes {
             xrt_exec_job(job)
         })
     );
@@ -1726,7 +1754,7 @@ pub fn xrt_exec_job_safe(job: Val) -> Val {
 
 /// Run one job serially and record its output and verdict in runner state (no duration suffix on serial runs).
 // !caps: (!io !fs !exec !try)
-pub fn xrt_run_serial_step(st: Val, job: Val) -> Val {
+pub fn xrt_run_serial_step(st: XrtState, job: XrtJob) -> XrtState {
     let res = xrt_exec_job_safe(job);
     let comb = xrt_combine_output(al_at(res, 1), al_at(res, 2));
     xrt_record_step(st, al_at(job, 1), comb, al_at(res, 0), "", al_at(job, 2))
@@ -1734,7 +1762,7 @@ pub fn xrt_run_serial_step(st: Val, job: Val) -> Val {
 
 /// Run a list of jobs serially in order, threading runner state.
 // !caps: (!io !fs !exec !try)
-pub fn xrt_run_serial_list(st: Val, jobs: Val) -> Val {
+pub fn xrt_run_serial_list(st: XrtState, jobs: Vec<XrtJob>) -> XrtState {
     if jobs.is_none() {
         st
     } else {
@@ -1743,7 +1771,7 @@ pub fn xrt_run_serial_list(st: Val, jobs: Val) -> Val {
 }
 
 /// Test whether every job in jobs has kind 'cmd so the wave can delegate directly to exp.sh/run-parallel.
-pub fn xrt_all_cmd_jobs_p(jobs: Val) -> Val {
+pub fn xrt_all_cmd_jobs_p(jobs: Vec<XrtJob>) -> bool {
     if jobs.is_none() {
         true
     } else if al_eq(al_at(head(jobs), 0), sym("cmd")) {
@@ -1754,7 +1782,7 @@ pub fn xrt_all_cmd_jobs_p(jobs: Val) -> Val {
 }
 
 /// Convert a list of 'cmd jobs into exp.sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
-pub fn xrt_jobs_to_sh_specs(jobs: Val, acc: Val) -> Val {
+pub fn xrt_jobs_to_sh_specs(jobs: Vec<XrtJob>, acc: Val) -> Val {
     if jobs.is_none() {
         reverse(acc)
     } else {
@@ -1766,7 +1794,7 @@ pub fn xrt_jobs_to_sh_specs(jobs: Val, acc: Val) -> Val {
 
 /// Replay submission-ordered exp.sh/run-parallel results #(id rc out err ms) against original jobs into state.
 // !caps: (!io !fs !try)
-pub fn xrt_record_sh_results(st: Val, jobs: Val, results: Val) -> Val {
+pub fn xrt_record_sh_results(st: XrtState, jobs: Vec<XrtJob>, results: Val) -> XrtState {
     if (jobs.is_none() || results.is_none()) {
         st
     } else {
@@ -1781,7 +1809,7 @@ pub fn xrt_record_sh_results(st: Val, jobs: Val, results: Val) -> Val {
 
 /// OS-thread worker actor loop executing heterogeneous wave jobs until receiving a nil shutdown sentinel.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xrt_wave_worker_loop(parent: Val) -> Val {
+pub fn xrt_wave_worker_loop(parent: Pid) -> Val {
     let msg = recv();
     if msg.is_none() {
         None
@@ -1794,10 +1822,10 @@ pub fn xrt_wave_worker_loop(parent: Val) -> Val {
     }
 }
 
-/// Tag each job with its 0-based submission index, returning (cons total indexed-items).
-pub fn xrt_index_jobs(jobs: Val, idx: Val, acc: Val) -> Val {
+/// Tag each job with its 0-based submission index, returning (values total indexed-items).
+pub fn xrt_index_jobs(jobs: Vec<XrtJob>, idx: i64, acc: Vec<XrtIdxJob>) -> (i64, Vec<XrtIdxJob>) {
     if jobs.is_none() {
-        cons(idx, reverse(acc))
+        (idx, reverse(acc))
     } else {
         xrt_index_jobs(tail(jobs), al_wrap((idx + 1)), cons(vec![idx, head(jobs)], acc))
     }
@@ -1805,7 +1833,7 @@ pub fn xrt_index_jobs(jobs: Val, idx: Val, acc: Val) -> Val {
 
 /// Spawn and monitor nw bounded OS-thread worker actors reporting back to parent.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xrt_spawn_workers(parent: Val, nw: Val, acc: Val) -> Val {
+pub fn xrt_spawn_workers(parent: Pid, nw: i64, acc: Vec<Pid>) -> Vec<Pid> {
     if (nw <= 0) {
         acc
     } else {
@@ -1816,7 +1844,7 @@ pub fn xrt_spawn_workers(parent: Val, nw: Val, acc: Val) -> Val {
 }
 
 /// Build a HAMT membership set tracking monitored worker PIDs whose DOWN notices have not yet been drained.
-pub fn xrt_init_live(pids: Val, acc: Val) -> Val {
+pub fn xrt_init_live(pids: Vec<Pid>, acc: XrtPidSet) -> XrtPidSet {
     if pids.is_none() {
         acc
     } else {
@@ -1824,11 +1852,11 @@ pub fn xrt_init_live(pids: Val, acc: Val) -> Val {
     }
 }
 
-/// Dispatch one initial job to each worker actor and return #(rem-jobs pending active-map).
+/// Dispatch one initial job to each worker actor and return (values rem-jobs pending active-map).
 // !caps: !actors
-pub fn xrt_dispatch_init(pids: Val, items: Val, pending: Val, active: Val) -> Val {
+pub fn xrt_dispatch_init(pids: Vec<Pid>, items: Vec<XrtIdxJob>, pending: i64, active: XrtActiveMap) -> (Vec<XrtIdxJob>, i64, XrtActiveMap) {
     if (pids.is_none() || items.is_none()) {
-        vec![items, pending, active]
+        (items, pending, active)
     } else {
         let wpid = head(pids);
         let item = head(items);
@@ -1838,7 +1866,7 @@ pub fn xrt_dispatch_init(pids: Val, items: Val, pending: Val, active: Val) -> Va
 }
 
 /// Synthesize failure results for queued items if every monitored worker crashes unexpectedly.
-pub fn xrt_fail_remaining(rem_items: Val, reason: Val, results: Val) -> Val {
+pub fn xrt_fail_remaining(rem_items: Vec<XrtIdxJob>, reason: Val, results: XrtResMap) -> XrtResMap {
     if rem_items.is_none() {
         results
     } else {
@@ -1856,9 +1884,9 @@ pub fn xrt_fail_remaining(rem_items: Val, reason: Val, results: Val) -> Val {
 
 /// Coordinator loop collecting OS-thread worker results and monitor DOWN notices while feeding queued jobs.
 // !caps: !actors
-pub fn xrt_wave_coord_loop(rem_items: Val, pending: Val, results: Val, active: Val, live: Val) -> Val {
+pub fn xrt_wave_coord_loop(rem_items: Vec<XrtIdxJob>, pending: i64, results: XrtResMap, active: XrtActiveMap, live: XrtPidSet) -> (XrtResMap, XrtPidSet) {
     if (pending <= 0) {
-        cons(results, live)
+        (results, live)
     } else {
         let ev = {
             let __xar_msg = recv(); // recv-match
@@ -1910,7 +1938,7 @@ pub fn xrt_wave_coord_loop(rem_items: Val, pending: Val, results: Val, active: V
                 let active1 = map_del(active, wpid);
                 let pending1 = al_wrap((pending - 1));
                 if ((pending1 <= 0) && pairp(rem_items)) {
-                    cons(xrt_fail_remaining(rem_items, reason, results1), live1)
+                    (xrt_fail_remaining(rem_items, reason, results1), live1)
                 } else {
                     xrt_wave_coord_loop(rem_items, pending1, results1, active1, live1)
                 }
@@ -1921,7 +1949,7 @@ pub fn xrt_wave_coord_loop(rem_items: Val, pending: Val, results: Val, active: V
 
 /// Drain remaining worker monitor DOWN notices so none leak into subsequent wave calls.
 // !caps: !actors
-pub fn xrt_drain_downs(live: Val) -> Val {
+pub fn xrt_drain_downs(live: XrtPidSet) -> Val {
     if (live.len() <= 0) {
         None
     } else {
@@ -1941,17 +1969,13 @@ pub fn xrt_drain_downs(live: Val) -> Val {
 
 /// Replay indexed actor-pool results 0..total-1 in deterministic submission order into runner state.
 // !caps: (!io !fs !try)
-pub fn xrt_record_actor_results(st: Val, jobs: Val, idx: Val, results: Val) -> Val {
+pub fn xrt_record_actor_results(st: XrtState, jobs: Vec<XrtJob>, idx: i64, results: XrtResMap) -> XrtState {
     if jobs.is_none() {
         st
     } else {
         let j = head(jobs);
         let raw = (if results.contains_key(idx) { results.get(idx) } else { None });
-        let r = if (vecp(raw) && (raw.len() >= 4)) {
-            raw
-        } else {
-            vec![1, "", "[FAIL] wave job produced no result\n", 0]
-        };
+        let r = (if (!raw.is_none()) { raw } else { vec![1, "", "[FAIL] wave job produced no result\n", 0] });
         let comb = xrt_combine_output(al_at(r, 1), al_at(r, 2));
         let sec_str = concat((al_div(al_at(r, 3), 1000)).to_string(), "s");
         let st2 = xrt_record_step(st, al_at(j, 1), comb, al_at(r, 0), sec_str, al_at(j, 2));
@@ -1960,7 +1984,7 @@ pub fn xrt_record_actor_results(st: Val, jobs: Val, idx: Val, results: Val) -> V
 }
 
 /// Clamp a wave worker count to 1..64 so high -j values are not artificially capped to 16 on Wave 1.
-pub fn xrt_clamp_wave_jobs(n: Val) -> Val {
+pub fn xrt_clamp_wave_jobs(n: Val) -> i64 {
     if (!numberp(n)) {
         1
     } else if (n < 1) {
@@ -1974,27 +1998,25 @@ pub fn xrt_clamp_wave_jobs(n: Val) -> Val {
 
 /// Execute a wave of jobs using the monitored OS-thread actor pool and record results in submission order.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xrt_run_wave_actors(st: Val, max_jobs: Val, jobs: Val) -> Val {
+pub fn xrt_run_wave_actors(st: XrtState, max_jobs: Val, jobs: Vec<XrtJob>) -> XrtState {
     if jobs.is_none() {
         st
     } else {
         let mj = xrt_clamp_wave_jobs(max_jobs);
-        let indexed = xrt_index_jobs(jobs, 0, None);
-        let total = head(indexed);
-        let items = tail(indexed);
+        let (total, items): (i64, Vec<XrtIdxJob>) = xrt_index_jobs(jobs, 0, None);
         let nw = (if (mj < total) { mj } else { total });
         let pids = xrt_spawn_workers(self_(), nw, None);
         let live0 = xrt_init_live(pids, Map::new());
-        let init = xrt_dispatch_init(pids, items, 0, Map::new());
-        let done = xrt_wave_coord_loop(al_at(init, 0), al_at(init, 1), Map::new(), al_at(init, 2), live0);
-        let _drain = xrt_drain_downs(tail(done));
-        xrt_record_actor_results(st, jobs, 0, head(done))
+        let (rem, pend, active): (Vec<XrtIdxJob>, i64, XrtActiveMap) = xrt_dispatch_init(pids, items, 0, Map::new());
+        let (res_map, live_rem): (XrtResMap, XrtPidSet) = xrt_wave_coord_loop(rem, pend, Map::new(), active, live0);
+        let _drain = xrt_drain_downs(live_rem);
+        xrt_record_actor_results(st, jobs, 0, res_map)
     }
 }
 
 /// Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to exp.sh/run-parallel).
 // !caps: (!io !fs !exec !actors !try)
-pub fn xrt_run_wave(st: Val, max_jobs: Val, jobs: Val) -> Val {
+pub fn xrt_run_wave(st: XrtState, max_jobs: Val, jobs: Vec<XrtJob>) -> XrtState {
     if jobs.is_none() {
         st
     } else if al_truthy(xrt_all_cmd_jobs_p(jobs)) {

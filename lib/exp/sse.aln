@@ -169,7 +169,7 @@
         (t 1))))
 
   ;; Replaces ill-formed UTF-8 sequences in s[i..n) with U+FFFD, returning (cons decoded trailing-prefix).
-  (def- utf8-decode-loop ((s str) (i i64) (n i64) (fffd str) (hold-tail bool) (acc list))
+  (def- utf8-decode-loop ((s str) (i i64) (n i64) (fffd str) (hold-tail bool) (acc list)) -> (pair str str)
     (let ((j (utf8-scan-valid s i n)))
       (if (fx>= j n)
         (let* ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc))
@@ -194,7 +194,7 @@
           (car (utf8-decode-loop s (fx+ j skip) n fffd nil (cons fffd acc0)))))))
 
   ;; Decodes one byte chunk using WHATWG UTF-8 replacement, holding any valid incomplete trailing UTF-8 prefix.
-  (def- utf8-decode-chunk ((s str))
+  (def- utf8-decode-chunk ((s str)) -> (pair str str)
     (let* ((n (len s))
            (j (utf8-scan-valid s 0 n)))
       (cond
@@ -329,7 +329,7 @@
     (parse-clean-line (strip-line-ending (utf8-decode-replace line))))
 
   ;; Creates an empty incremental SSE event parser state with default message event buffers and nil retry.
-  (def sse-state-init ()
+  (def sse-state-init () -> map
     (map "data-parts" nil
          "event-type" ""
          "last-id" ""
@@ -337,7 +337,7 @@
          "seen-line" nil))
 
   ;; Returns the last valid WHATWG retry interval in milliseconds from an SSE line or chunk state, or nil.
-  (def sse-state-retry ((st map))
+  (def sse-state-retry ((st map)) -> (? i64)
     (if (has st "sse")
       (get (get st "sse") "retry")
       (get st "retry")))
@@ -518,7 +518,7 @@
             (parse-events-scan clean 0 n init-lf init-cr st0 nil))))))
 
   ;; Creates an empty byte-chunk streaming SSE parser state handling split UTF-8, split BOM, and split CRLF.
-  (def sse-chunk-state-init ()
+  (def sse-chunk-state-init () -> map
     (map "sse" (put (sse-state-init) "seen-line" t)
          "utf8-pending" ""
          "line-parts" nil
@@ -530,10 +530,10 @@
   (def sse-chunk-events ((st map)) -> list
     (get st "last-events"))
 
-  ;; Scans one decoded chunk slice with monotonic CR/LF cursors, returning (list sse-st line-parts pending-cr evs-rev).
-  (def- scan-chunk-loop ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64) (sse-st map) (line-parts list) (ev-rev list))
+  ;; Scans one decoded chunk slice with monotonic CR/LF cursors, returning (values sse-st line-parts pending-cr evs-rev).
+  (def- scan-chunk-loop ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64) (sse-st map) (line-parts list) (ev-rev list)) -> (values map list bool list)
     (if (fx>= pos n)
-      (list sse-st line-parts nil ev-rev)
+      (values sse-st line-parts nil ev-rev)
       (let ((lf (if (and (fx>= next-lf 0) (fx< next-lf pos))
                   (bytes-find-byte s pos 10)
                   next-lf))
@@ -541,7 +541,7 @@
                   (bytes-find-byte s pos 13)
                   next-cr)))
         (if (and (fx< lf 0) (fx< cr 0))
-          (list sse-st (cons (sub s pos n) line-parts) nil ev-rev)
+          (values sse-st (cons (sub s pos n) line-parts) nil ev-rev)
           (let* ((use-cr (and (fx>= cr 0) (or (fx< lf 0) (fx< cr lf))))
                  (eol (if use-cr cr lf))
                  (is-crlf (and use-cr (fx= lf (fx+ cr 1))))
@@ -562,7 +562,7 @@
                  (ev (cdr step))
                  (next-ev-rev (if (null ev) ev-rev (cons ev ev-rev))))
             (if trail-cr
-              (list sse-st1 nil t next-ev-rev)
+              (values sse-st1 nil t next-ev-rev)
               (scan-chunk-loop s next-pos n lf cr sse-st1 nil next-ev-rev)))))))
 
   ;; Feeds one raw byte chunk into streaming SSE chunk state, returning (cons next-st emitted-events-list).
@@ -586,28 +586,25 @@
                      (start-pos (if (and pending-cr0 (fx= (char-code-at s0 0) 10)) 1 0)))
                 (if (fx>= start-pos n0)
                   (cons (put (put (put (put st "utf8-pending" next-utf8-pending) "bom-checked" t) "pending-cr" nil) "last-events" nil) nil)
-                  (let* ((init-lf (bytes-find-byte s0 start-pos 10))
-                         (init-cr (bytes-find-byte s0 start-pos 13))
-                         (scan-res (scan-chunk-loop s0 start-pos n0 init-lf init-cr (get st "sse") (get st "line-parts") nil))
-                         (sse-st1 (car scan-res))
-                         (next-parts (car (cdr scan-res)))
-                         (next-pending-cr (car (cdr (cdr scan-res))))
-                         (chunk-ev-rev (car (cdr (cdr (cdr scan-res)))))
-                         (chunk-events (reverse chunk-ev-rev))
-                         (next-st (map "sse" sse-st1
-                                       "utf8-pending" next-utf8-pending
-                                       "line-parts" next-parts
-                                       "pending-cr" next-pending-cr
-                                       "bom-checked" t
-                                       "last-events" chunk-events)))
-                    (cons next-st chunk-events))))))))))
+                  (let ((init-lf (bytes-find-byte s0 start-pos 10))
+                        (init-cr (bytes-find-byte s0 start-pos 13)))
+                    (bind ((sse-st1 map) (next-parts list) (next-pending-cr bool) (chunk-ev-rev list))
+                          (scan-chunk-loop s0 start-pos n0 init-lf init-cr (get st "sse") (get st "line-parts") nil)
+                      (let* ((chunk-events (reverse chunk-ev-rev))
+                             (next-st (map "sse" sse-st1
+                                           "utf8-pending" next-utf8-pending
+                                           "line-parts" next-parts
+                                           "pending-cr" next-pending-cr
+                                           "bom-checked" t
+                                           "last-events" chunk-events)))
+                        (cons next-st chunk-events))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; OpenAI Chat Completions streaming accumulator
   ;; ---------------------------------------------------------------------------
 
   ;; Initializes an empty accumulator state for OpenAI SSE chat completion chunks across one or more choices.
-  (def openai-state-init ()
+  (def openai-state-init () -> map
     (map "choices" (map)
          "content-parts" nil
          "tool-calls" (map)
@@ -615,7 +612,7 @@
          "finish-reason" ""))
 
   ;; Creates an empty per-choice accumulator slot for OpenAI n > 1 multi-choice streams.
-  (def- openai-empty-choice ()
+  (def- openai-empty-choice () -> map
     (map "content-parts" nil
          "tool-calls" (map)
          "finish-reason" ""))
@@ -655,7 +652,7 @@
       (finalize-tool-calls-loop tc-map sorted-idx nil)))
 
   ;; Finalizes one per-choice accumulator slot into a map with content, tool-calls, and finish-reason.
-  (def- finalize-choice-slot ((slot map))
+  (def- finalize-choice-slot ((slot map)) -> map
     (let* ((tc-map (get slot "tool-calls"))
            (sorted-idx (sort-int-keys (map-keys tc-map))))
       (map "content" (string-join (reverse (get slot "content-parts")) "")
@@ -663,7 +660,7 @@
            "finish-reason" (get slot "finish-reason"))))
 
   ;; Returns the finalized choice map (content, tool-calls, finish-reason) for a given integer choice index.
-  (def openai-state-choice ((state map) (index i64))
+  (def openai-state-choice ((state map) (index i64)) -> map
     (let ((choices-map (get state "choices")))
       (if (has choices-map index)
         (finalize-choice-slot (get choices-map index))
@@ -700,7 +697,7 @@
       (t (cat "SSE stream error: " (json/stringify err-val)))))
 
   ;; Validates an optional nullable string field in an OpenAI SSE object, returning (cons t str) or (cons nil err).
-  (def- opt-str-field ((obj map) (key str) (err-msg str))
+  (def- opt-str-field ((obj map) (key str) (err-msg str)) -> (pair bool str)
     (let ((v (get obj key)))
       (cond
         ((stringp v) (cons t v))

@@ -103,7 +103,7 @@ end, optimizer, runtime logic, GC and proofs are shared.
   and [`xa_verify`](../tools/xa_verify.aln) are about **source** semantics; the
   caps/uniqueness checkers already work on the AST.
 - Phase 1 keeps the AST `-O2` rewriter
-  ([`xa-o2-transform-mod`](../src/xa_comp_analysis.aln#L26854)) in front of AIR.
+  ([`xa-o2-transform-mod`](../src/xa_comp_analysis.aln#L29352)) in front of AIR.
 - `--trace <fn|*>` and `--profile`/`--profile-json` run
   as an H-level instrumentation pass before lowering
   (`--trace` disables leaf frames, exact-MV and inlining;
@@ -172,7 +172,7 @@ type inference proved `xs` is a list.)
 
 ### 3.2 In-memory representation (Stage-0)
 
-- [`vec-set`](api-reference.md#flat-vectors--vec) copies in [`stage0_vm.c`](../bootstrap/stage0_vm.c) and is only in-place
+- [`vec-set`](api-reference.md#flat-vectors--vec--fixed-arity-tuples-tuple-t1-t2-) copies in [`stage0_vm.c`](../bootstrap/stage0_vm.c) and is only in-place
   natively under FBIP, so AIR **never updates vectors per
   instruction**. Each pass builds new instruction vectors
   once (from lists) and keeps mutable-looking state in
@@ -201,7 +201,7 @@ type inference proved `xs` is a list.)
   `h.catch` region, every call and every `h.catch-ret`
   has an abnormal edge to that region's handler block,
   and calls in the region are **not** tail calls (as
-  [`xa-catch-sub-tail`](../src/xa_comp_expr.aln#L4133) already enforces). An unenclosed
+  [`xa-catch-sub-tail`](../src/xa_comp_expr.aln#L4143) already enforces). An unenclosed
   `h.catch-ret` (in a helper function) is a `noreturn`
   terminator that unwinds dynamically via TC `catch-top`.
   [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) is a `call.rt` that takes a thunk (§5.6).
@@ -247,7 +247,7 @@ Kept from x86 unchanged; every target uses it.
   are told apart by address, so headers have no GC bits.
 - A word is **GC-safe** if its tag is 0 or 7, or it is a
   valid tagged pointer, or it points outside every heap.
-  (Verified: [`rt_gc_copy`](../src/xa_air_rt.aln#L3521) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L558) both skip
+  (Verified: [`rt_gc_copy`](../src/xa_air_rt.aln#L3521) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L559) both skip
   tags 0 and 7.)
 
 ### 4.1 AIR representation types
@@ -493,7 +493,7 @@ Terminators: `jump B args`, `br c B1 B2`,
 - Loads/stores to `val` bases must stay within the
   object (the verifier checks constant offsets against
   known kinds).
-- The Lean model's [`aFxDiv`](../tools/xa_lean.aln#L2940) returns 0 for `b = 0`, while
+- The Lean model's [`aFxDiv`](../tools/xa_lean.aln#L3364) returns 0 for `b = 0`, while
   AIR traps. This is consistent with Lean's partial-
   correctness policy (a trap produces no result), and is
   documented as intentional.
@@ -512,7 +512,7 @@ Terminators: `jump B args`, `br c B1 B2`,
   Two different traps may not be reordered, and side
   effects may not move across a trap.
 - Every non-tail call (including frameless `$f64`
-  functions, which emit [`xa-emit-prologue-stack-guard`](../src/xa_comp_mod.aln#L571))
+  functions, which emit [`xa-emit-prologue-stack-guard`](../src/xa_comp_mod.aln#L615))
   may trap `stack` (prologue check against `stack-limit`).
 
 ### 5.5 Effects and memory ordering
@@ -559,7 +559,7 @@ Terminators: `jump B args`, `br c B1 B2`,
 
 - Caps: `io fs-ro fs-rw net exec actors jit try dyn`,
   using today's lattice (`fs` = `fs-ro|fs-rw`, and
-  `fs-rw` grants `fs-ro`; [`xa-cap-allowed-p`](../src/xa_comp_analysis.aln#L12583)), not a
+  `fs-rw` grants `fs-ro`; [`xa-cap-allowed-p`](../src/xa_comp_analysis.aln#L13123)), not a
   plain bit subset. `dyn` attaches to effectful indirect
   calls.
 - Caps stay attached to `call.rt`/`l.sys` even after a
@@ -567,7 +567,7 @@ Terminators: `jump B args`, `br c B1 B2`,
   explicitly privileged module.
 - The AIR verifier re-checks caps containment after
   optimization **in addition to** the source checkers
-  ([`xa-check-fn-caps-mod`](../src/xa_comp_analysis.aln#L29231), [`xa-check-caps-mod`](../src/xa_comp_analysis.aln#L12786)) and the
+  ([`xa-check-fn-caps-mod`](../src/xa_comp_analysis.aln#L32087), [`xa-check-caps-mod`](../src/xa_comp_analysis.aln#L13327)) and the
   runtime mask at TC `caps-mask`. A violation reports
   the `(src ID)` location as a normal compile error.
 - [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return)/[`return-val`](language-guide.md#conditionals-branching--non-local-return-catch-return): dynamically scoped across
@@ -577,12 +577,12 @@ Terminators: `jump B args`, `br c B1 B2`,
   `h.catch-ret` is a `noreturn` terminator that jumps to
   [`rt_unwind_return`](../src/xa_rt_prims.aln#L5532) via TC `catch-top`. The handler edge
   is a safepoint with `move` + `hp` effects, because
-  unwinding also unwinds arenas ([`rt_arena_unwind_to`](../src/xa_air_rt_w1_sys.aln#L614)).
+  unwinding also unwinds arenas ([`rt_arena_unwind_to`](../src/xa_air_rt_w1_sys.aln#L615)).
   Both `h.catch` and `h.catch-ret` forward **multiple
   values** (`h.catch-ret` rewrites `mv-marker` to the
   target record's `sp`, and a tail-position `h.catch`
   adjusts `mv-marker` to the caller's post-return `sp`,
-  matching [`xa-cg-catch-finish`](../src/xa_comp_expr.aln#L4136)).
+  matching [`xa-cg-catch-finish`](../src/xa_comp_expr.aln#L4146)).
 - At region entry the `h.catch` frame saves **every
   callee-saved register** (root registers into GC slots,
   `rawsave`/`fpsave` into the raw area) and restores them
@@ -597,10 +597,10 @@ Terminators: `jump B args`, `br c B1 B2`,
   (`and; cmp`; `fs-rw` does not include `fs-ro`). That is
   stricter than the static lattice, not a hole, so the
   two checks are not interchangeable.
-- [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) is `call.rt` [`rt_b_xa_try`](../src/xa_rt_gc_io.aln#L11656) with a thunk. It
+- [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) is `call.rt` [`rt_b_xa_try`](../src/xa_rt_gc_io.aln#L11657) with a thunk. It
   saves and restores its TC slots, the JIT state and the
   FBIP floor clamp, and catches runtime traps. On A64,
-  `rt_b_xa_try` and [`rt_sb_unwind_common`](../src/xa_rt_gc_io.aln#L10852) must save and
+  `rt_b_xa_try` and [`rt_sb_unwind_common`](../src/xa_rt_gc_io.aln#L10853) must save and
   restore `rawsave` (`x23–x25`) and `fpsave` (`d8–d15`)
   in the frame's raw area alongside the 4 root registers
   in GC slots. Effects: `hp`, `move`, `try` cap.
@@ -608,7 +608,7 @@ Terminators: `jump B args`, `br c B1 B2`,
   H lowering inserts `h.fuel` at every function entry and
   loop back edge; loop passes (unroll, TCO→loop, inlining)
   must keep the per-iteration charge identically at `-O1`
-  and `-O2`. Because [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L3604) runs
+  and `-O2`. Because [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L3711) runs
   **before fuel applies**, sandbox mode caps AIR basic
   blocks, SSA values and liveness iterations (or uses a
   guaranteed `O(N)` single-pass local allocator and skips
@@ -623,8 +623,8 @@ Terminators: `jump B args`, `br c B1 B2`,
 
 - **A safepoint is any op that may move or free objects
   or write hp/hl**: `l.alloc` slow paths, calls to
-  routines that may GC, arena exit ([`rt_arena_exit`](../src/xa_air_rt_w1_sys.aln#L1193)
-  evacuates and resets `r12` without calling [`rt_gc`](../src/xa_rt_gc_io.aln#L915)),
+  routines that may GC, arena exit ([`rt_arena_exit`](../src/xa_air_rt_w1_sys.aln#L1194)
+  evacuates and resets `r12` without calling [`rt_gc`](../src/xa_rt_gc_io.aln#L916)),
   [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) and sandbox entry/exit.
 - **Arena exit** takes **all** result values
   `(v0..vk -> v0'..vk')`: it evacuates every result (or
@@ -638,7 +638,7 @@ Terminators: `jump B args`, `br c B1 B2`,
   SSA value stops user reads but does NOT stop a later GC
   from scanning stale pointers left in dead GC slots or
   root registers after `hp` is rewound. Right before
-  [`rt_arena_exit`](../src/xa_air_rt_w1_sys.aln#L1193), frame/RA lowering MUST write `nil`
+  [`rt_arena_exit`](../src/xa_air_rt_w1_sys.aln#L1194), frame/RA lowering MUST write `nil`
   (`7`) to every GC slot and root register that may hold
   a dead arena value (matching today's
   [`xa-cg-arena-clear-slots`](../src/xa_comp_expr.aln#L923) + [`xa-cg-arena-clear-regs`](../src/xa_comp_expr.aln#L929)).
@@ -664,7 +664,7 @@ maps** and the GC walker is tiny:
   word `N` at `[fp-8]`, then `N` GC slots
   (`[fp-8(k+1)]`), then an unscanned raw area. Slots
   start as `nil`.
-- The GC walks the frame-pointer chain from [`rt_gc`](../src/xa_rt_gc_io.aln#L915)'s
+- The GC walks the frame-pointer chain from [`rt_gc`](../src/xa_rt_gc_io.aln#L916)'s
   caller to `fp = 0` and scans each frame's `N` slots.
 - **R1:** at a safepoint, every live `val` is in a GC
   slot or a **root register**, never in scratch.
@@ -678,7 +678,7 @@ maps** and the GC walker is tiny:
   epilogue, so a GC updates it. x86 does this today
   (slots 1–3 = `rbx/r14/r15`). A64 needs 4 slots and must
   **not** use AAPCS `stp` into the raw area. Routines
-  that call [`rt_gc`](../src/xa_rt_gc_io.aln#L915) save every root register this way.
+  that call [`rt_gc`](../src/xa_rt_gc_io.aln#L916) save every root register this way.
   Frameless functions never write root registers.
 - Raw values live across a safepoint go to the raw area
   or to `rawsave`/`fpsave` registers, never GC slots.
@@ -736,7 +736,7 @@ the front end never thinks about them.
 - The language is immutable, so barriers are needed only
   for in-place stores (inline FBIP self-stores, runtime
   routines) and non-young initialisation (§6.3).
-- `l.store.wb obj OFF v` = today's [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L558): store,
+- `l.store.wb obj OFF v` = today's [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L559): store,
   set the arena dirty bit if needed (this check runs
   **before** the slot-in-nursery test), then record the
   slot address if `obj` is outside the nursery and `v`
@@ -794,14 +794,14 @@ the front end never thinks about them.
   closure is a hidden first argument (x86 `r10`, code
   `r11`; A64 `x9`/`x10`). For variadic calls (`arity ==
   -1`), indirect slow-path `rt_call_clo`, and `apply` /
-  [`rt_apply_tp`](../src/xa_air_rt_w1_sys.aln#L292), the caller stages evaluated args in a
+  [`rt_apply_tp`](../src/xa_air_rt_w1_sys.aln#L293), the caller stages evaluated args in a
   contiguous counted-GC-slot array (or TC `extra-args`)
   and passes `(argc, argv_ptr)` in arg0/arg1; the
   dispatch stub is `nogc` until it jumps to the target.
 - `tailcall`, `tailcall.clo`, `tailcall.rt` are
   **guaranteed**: the verifier requires tail position
   outside `catch` **and arena** regions (today's
-  [`xa-catch-sub-tail`](../src/xa_comp_expr.aln#L4133) covers both), and every backend
+  [`xa-catch-sub-tail`](../src/xa_comp_expr.aln#L4143) covers both), and every backend
   implements them without stack growth, including with
   extra args.
 
@@ -879,7 +879,7 @@ intervals from a backward liveness worklist.
   pointer to `nil` (§6.1).
 - Block-parameter edges are deconstructed into parallel
   copies on MIR edges, resolved with topological peel +
-  cycle break ([`xa-self-pick-peel`](../src/xa_comp_expr.aln#L4857) + reserved temp).
+  cycle break ([`xa-self-pick-peel`](../src/xa_comp_expr.aln#L4867) + reserved temp).
   Edge-copy partner maps (`ein`/`eout`) supply
   copy-coalescing hints to linear scan, preferring
   adjacent copy sources ending at the block-parameter
@@ -888,7 +888,7 @@ intervals from a backward liveness worklist.
 - Hints carried over from today's allocator: frequency-
   ordered params, loop-carried values first, call-free
   loops may use `scratch`, float loop state pinned.
-- Huge functions and [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L3604) (§5.6)
+- Huge functions and [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L3711) (§5.6)
   may use a guaranteed `O(N)` single-pass local
   allocator to stay within compile-time and DoS budgets.
 
@@ -909,7 +909,7 @@ conventions. Each `call.rt` target therefore has a
   args + `jmp rt_err_*`; an optional x64 peephole
   collapses `jcc cold; ...; cold: jmp stub` directly to
   `jcc stub` when args are already in place;
-- frame expectations (e.g. [`rt_apply_tp`](../src/xa_air_rt_w1_sys.aln#L292) tears down
+- frame expectations (e.g. [`rt_apply_tp`](../src/xa_air_rt_w1_sys.aln#L293) tears down
   the caller's frame; catch records save `rbp/rsp`);
 - call-outs into AIR code (closure calls, pool workers,
   JIT entry): root registers must hold GC-safe words at
@@ -1007,26 +1007,26 @@ relaxed, but with no tearing of aligned words).
   2. mailbox push CAS → release; drain xchg → acquire
   3. pool job generation/descriptor reads → `load.acq`
   4. double-checked init (pool init,
-     [`rt_multicore_active`](../src/xa_be_a64.aln#L14922), [`rt_const_frozen`](../src/xa_be_a64.aln#L14914)) → acq/rel
+     [`rt_multicore_active`](../src/xa_be_a64.aln#L3160), [`rt_const_frozen`](../src/xa_be_a64.aln#L3148)) → acq/rel
   5. future/result publish before counter bump or futex
      wake → release; joiner → acquire
   6. refcount decrement → acq_rel before free
   7. `lock` ops used as full fences near futex
      wait/wake → RMW + `fence.sc`
-  8. symbol interning: [`rt_int_new`](../src/xa_rt_gc_io.aln#L2060) inserts under
-     [`rt_sym_lock`](../src/xa_be_a64.aln#L14918) while [`rt_int_fast_walk`](../src/xa_rt_gc_io.aln#L2349) reads
+  8. symbol interning: [`rt_int_new`](../src/xa_rt_gc_io.aln#L2061) inserts under
+     [`rt_sym_lock`](../src/xa_be_a64.aln#L3137) while [`rt_int_fast_walk`](../src/xa_rt_gc_io.aln#L2350) reads
      lock-free → `store.rel` publish and `load.acq`
      (`ldar`) reads (never `load.vol`, which does not
      guarantee optimizer dependency preservation)
   9. perm-heap objects ([`rt_perm_alloc`](../src/xa_air_rt_w2_par.aln#L260),
-     [`rt_freeze_val`](../src/xa_rt_gc_io.aln#L1761) for [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) published to other
+     [`rt_freeze_val`](../src/xa_rt_gc_io.aln#L1762) for [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) published to other
      threads → release/acquire
   10. JIT code handed to another thread: the consumer
       runs `isb` (or `membarrier` SYNC_CORE) before
       executing it
   11. error/sandbox lock release
-      ([`xa-rt-emit-sb-unlock-locks-onto`](../src/xa_rt_gc_io.aln#L10468)) unlocks
-      [`rt_perm_lock`](../src/xa_be_a64.aln#L14915), [`rt_sym_lock`](../src/xa_be_a64.aln#L14918) and both pool locks
+      ([`xa-rt-emit-sb-unlock-locks-onto`](../src/xa_rt_gc_io.aln#L10469)) unlocks
+      [`rt_perm_lock`](../src/xa_be_a64.aln#L3139), [`rt_sym_lock`](../src/xa_be_a64.aln#L3137) and both pool locks
       (`+40`, `+2176`) with plain stores → `store.rel`;
       also audit [`rt_pool_enter_steal`](../src/xa_rt_actors.aln#L6355) scratch-heap
       publication (`[pool+56]`) during M4
@@ -1054,7 +1054,7 @@ AIR-L:
 - `(syscall)` becomes `(sys NAME args...)` (§9.1).
 - `raw` x86 ops are allowed only inside
   `(impl x86-64 ...)`.
-- The collector itself ([`rt_gc`](../src/xa_rt_gc_io.aln#L915), copy/scan loops) runs
+- The collector itself ([`rt_gc`](../src/xa_rt_gc_io.aln#L916), copy/scan loops) runs
   with no `val` locals (raw `ptr`/`i64` only) in an
   N=0 frame, as today.
 - **Pre-lowered artifacts (`make lowered` & `make air-m4b-templates`).**
@@ -1117,8 +1117,8 @@ exists on x86-64:
 | f64 unboxing, `$f64` ABI | H: rep selection |
 | FBIP [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L3129) | H: reuse ops (§4.2) |
 | exact MV, MV leaf finish | H: static arity |
-| dense case jump tables | H→L: `switch` / balanced BST ([`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L4371)) |
-| symbol PHF / by-length | H→L: portable PHF `switch` + `h.eq` slot check ([`xa-air-l-symcase-emit`](../src/xa_air_lower.aln#L4143)) |
+| dense case jump tables | H→L: `switch` / balanced BST ([`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L4428)) |
+| symbol PHF / by-length | H→L: portable PHF `switch` + `h.eq` slot check ([`xa-air-l-symcase-emit`](../src/xa_air_lower.aln#L4200)) |
 | inline HAMT root probe | H→L: `h.map.get` |
 | magic div/mod + floor fixup | L: strength red. |
 | self-TCO, param peel | H: loop + par-copy |
@@ -1137,7 +1137,7 @@ exists on x86-64:
 | `--trace` / `--profile` | H: instrumentation |
 
 - **Portable O(1) `case` dispatch** ([`src/xa_air_lower.aln`](../src/xa_air_lower.aln),
-  [`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L4371)): lowers `case` portably for
+  [`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L4428)): lowers `case` portably for
   both x86-64 and AArch64 by tag-partitioning the
   scrutinee into (1) O(1) multiplicative perfect-hash
   symbol dispatch (name length + 0–3 sampled ASCII bytes,
@@ -1146,7 +1146,7 @@ exists on x86-64:
   slot verification, with non-PHF symbols falling through
   to a short chain), (2) unboxed fixnum dispatch via
   dense `switch` jump tables or O(log n) balanced binary
-  search trees ([`xa-air-l-case-fx-emit-bst`](../src/xa_air_lower.aln#L4250)), and (3) a
+  search trees ([`xa-air-l-case-fx-emit-bst`](../src/xa_air_lower.aln#L4307)), and (3) a
   linear fallback chain for remaining keys. On x86-64,
   `switch` indices proven masked into `[0, span)` by a
   preceding `l.and` that clears the result type's sign
@@ -1270,13 +1270,13 @@ check`, the Stage-2 == Stage-3 fixed point, and Lean.
 - **M0–M1** change no shipped output. M1 includes the
   measured compile-time prototype (§3.2) **including cold
   bootstrap time and memory under [`stage0_vm.c`](../bootstrap/stage0_vm.c)**
-  (`S0_MAX_DEPTH` / copying [`vec-set`](api-reference.md#flat-vectors--vec)).
+  (`S0_MAX_DEPTH` / copying [`vec-set`](api-reference.md#flat-vectors--vec--fixed-arity-tuples-tuple-t1-t2-)).
 - **M2–M3:** the old backend is the oracle, and AIR code
   talks to the hand-written runtime through §7.4
   descriptors. Gates: suite matches on both backends;
   [`bench/`](../bench/) ≤5% slower per benchmark (or justified);
   self-compile ≤1.5× today, measured with parallel
-  codegen and also on [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L3604) (with
+  codegen and also on [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L3711) (with
   hostile worst-case DoS inputs); the fixed point holds
   with AIR compiling itself.
 
@@ -1430,10 +1430,10 @@ CRITICAL/HIGH/MEDIUM finding is resolved above:
 - A64 TC offsets, thread stub, d8–d15, `bl` reach →
   §6.5, §7.3, §7.5
 
-Rejected: "tag 0 is not GC-safe in [`rt_gc_copy`](../src/xa_rt_gc_io.aln#L856)". The
+Rejected: "tag 0 is not GC-safe in [`rt_gc_copy`](../src/xa_rt_gc_io.aln#L857)". The
 routine starts with `test rdi,7; je rt_gcc_ret`, so
 fixnums are skipped ([`src/xa_rt_gc_io.aln`](../src/xa_rt_gc_io.aln),
-[`xa-rt-emit-gc-copy-onto`](../src/xa_rt_gc_io.aln#L854)).
+[`xa-rt-emit-gc-copy-onto`](../src/xa_rt_gc_io.aln#L855)).
 
 Round 3 (re-review of v0.2), all resolved in v0.3:
 
@@ -1473,12 +1473,12 @@ Round 4 (independent review of v0.3), resolved in v0.4:
 - dynamic cross-function [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return) + MV forwarding +
   A64 [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) unwind saving `rawsave`/`fpsave` → §3.3,
   §5.6
-- pre-fuel DoS bounds in [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L3604) → §5.6,
+- pre-fuel DoS bounds in [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L3711) → §5.6,
   §7.3, §13
 - `l.alloc.fill` rooting of `v`, coalescing barrier at
   `trap`, `nursery-size >= 65536` assertion → §4.2, §5.5,
   §6.3
-- [`rt_sb_unlock_locks`](../src/xa_air_rt_w2_sb.aln#L172) `store.rel` in TSO list; `load.acq`
+- [`rt_sb_unlock_locks`](../src/xa_air_rt_w2_sb.aln#L173) `store.rel` in TSO list; `load.acq`
   (not `load.vol`) for symbol walks → §8
 - `l.load.imm` barrier on all consuming ops (no alias
   analysis needed); split frame-live safepoint vs total

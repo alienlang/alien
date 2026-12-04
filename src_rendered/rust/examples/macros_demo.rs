@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 8 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 12 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14,6 +14,10 @@ use result as result;
 /// Map associating string keys with 64-bit integer scores for lookup demos.
 pub type ScoreMap = HashMap<String, i64>;
 
+pub type OptScore = Option<i64>;
+
+pub type ScoreCard = (String, i64);
+
 /// Increments a number by 1; used as a bare-symbol step in some-> demos.
 // local
 fn inc(n: i64) -> i64 {
@@ -26,9 +30,9 @@ fn dbl(n: i64) -> i64 {
     (n * 2)
 }
 
-/// Returns the map value only when strictly positive, yielding nil otherwise to drive conditional macros.
+/// Returns the map value only when strictly positive, yielding nil otherwise as a typed (? i64).
 // local
-fn lookup_pos(m: ScoreMap, key: String) -> Val {
+fn lookup_pos(m: ScoreMap, key: String) -> OptScore {
     let v = al_map_get_or(m, key, 0);
     if (v > 0) {
         v
@@ -37,14 +41,43 @@ fn lookup_pos(m: ScoreMap, key: String) -> Val {
     }
 }
 
-/// Halves even integers and returns nil for odd ones to exercise nil-short-circuiting pipelines.
+/// Halves even integers and returns nil for odd ones as (? i64) to drive nil-short-circuiting pipelines.
 // local
-fn safe_half(n: i64) -> Val {
+fn safe_half(n: i64) -> OptScore {
     if (al_mod(n, 2) == 0) {
         al_div(n, 2)
     } else {
         None
     }
+}
+
+/// Narrows a nullable OptScore to a guaranteed i64 via flow-sensitive null checking.
+// local
+fn score_or(v: OptScore, fallback: i64) -> i64 {
+    if (!v.is_none()) {
+        v
+    } else {
+        fallback
+    }
+}
+
+/// Splits an integer into quotient and remainder using statically checked multiple return values.
+// local
+fn split_score(n: i64) -> (i64, i64) {
+    (al_div(n, 2), al_mod(n, 2))
+}
+
+/// Packs a label and narrowed optional score into a fixed-arity heterogeneous (tuple str i64).
+// local
+fn make_score_card(label: String, v: OptScore) -> ScoreCard {
+    vec![label, score_or(v, 0)]
+}
+
+/// Applies an effect-polymorphic unary transform (fn (i64) i64 !e) to an integer score.
+// local
+// !caps: !e
+fn apply_score(f: impl Fn(i64) -> i64, n: i64) -> i64 {
+    f(n)
 }
 
 /// Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
@@ -78,8 +111,8 @@ fn lookup_pos_opt(m: ScoreMap, key: String) -> result::Option<i64> {
     }
 }
 
-/// Exercises all 16 standard macros from lib/macros.aln and returns a tagged summary list.
-pub fn demo() -> Val {
+/// Exercises all 16 standard macros from lib/macros.aln alongside T7 typed helpers and returns a tagged summary list.
+pub fn demo() -> Vec<Val> {
     let scores: ScoreMap = HashMap::from([("alpha", 10), ("beta", 0)]);
     let a = when((3 > 2), 10, 11);
     let b = unless(None, 22);
@@ -106,6 +139,14 @@ pub fn demo() -> Val {
         (x(lookup_pos_opt(scores, "alpha")))(_wild(result::some(0)), y(result::some(2))),
         result::some((x * y))
     );
+    let card = make_score_card("alpha", lookup_pos(scores, "alpha"));
+    let boosted = apply_score((|x: i64| -> i64 {
+        (x + 1)
+    }), al_at(card, 1));
+    let split_sum = {
+        let (q, r): (i64, i64) = split_score(boosted);
+        (q + r)
+    };
     vec![
         sym("macros-ok"),
         vec![sym("when"), a, sym("unless"), b, sym("if-let"), c, sym("when-let"), d],
@@ -120,7 +161,8 @@ pub fn demo() -> Val {
             result::option_unwrap_or(ls, 0),
             sym("do-with"),
             result::option_unwrap_or(dw, 0)
-        ]
+        ],
+        vec![sym("card-label"), al_at(card, 0), sym("boosted"), boosted, sym("split-sum"), split_sum]
     ]
 }
 

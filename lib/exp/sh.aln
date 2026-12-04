@@ -29,11 +29,35 @@
   ;; Map from active worker PIDs to their currently executing job descriptors.
   (type ActiveJobs (map pid vec))
 
-  ;; Map from integer job indices to completed execution result vectors.
-  (type ResultMap (map i64 vec))
+  ;; Subprocess execution result tuple carrying normalized exit code, stdout, and stderr.
+  (type ExecResult (tuple i64 str str))
 
-  ;; Subprocess execution result vector carrying status code, stdout, and stderr.
-  (type ExecRes (vec any))
+  ;; Timed subprocess execution result tuple carrying exit code, stdout, stderr, and elapsed ms.
+  (type TimedResult (tuple i64 str str i64))
+
+  ;; Timed execution result tuple adding optional GNU time max RSS in KiB.
+  (type TimedRssResult (tuple i64 str str i64 any))
+
+  ;; Parallel worker execution result tuple carrying job id, exit code, stdout, stderr, and elapsed ms.
+  (type ParallelResult (tuple any i64 str str i64))
+
+  ;; Map from integer job indices to completed parallel execution result tuples.
+  (type ResultMap (map i64 ParallelResult))
+
+  ;; Environment override tuple carrying mode tag ("s", "u", "i", or "k") and value string.
+  (type EnvOverride (tuple str str))
+
+  ;; Parent shell environment snapshot tuple carrying IFS mode, IFS value, and shell options.
+  (type ParentShEnv (tuple str str StrList))
+
+  ;; Bare argv resolution result tuple carrying ok flag, resolved argv list, and error message.
+  (type ResolvedArgv (tuple bool StrList str))
+
+  ;; Validated /usr/bin/env arguments tuple carrying ok flag, unset args, set args, and error message.
+  (type EnvArgsBuilt (tuple bool StrList StrList str))
+
+  ;; Initial parallel worker dispatch tuple carrying remaining jobs, pending count, and active job map.
+  (type InitialDispatch (tuple (list vec) i64 ActiveJobs))
 
   ;; -------------------------------------------------------------------------
   ;; Internal string, validation, and encoding helpers (pure, zero external imports)
@@ -146,10 +170,11 @@
         (if (> v 0) v nil))
       nil))
 
-  ;; Parse a non-negative decimal integer string strictly, returning nil on non-digits.
-  (def- parse-nonneg-int (s)
+  ;; Parse a non-negative fixnum decimal integer string strictly, returning nil on non-digits or overflow.
+  (def- parse-nonneg-int (s) -> (? i64)
     (if (and (stringp s) (fx> (len s) 0) (all-digits-loop s 0 (len s)))
-      (int s)
+      (let ((v (int s)))
+        (if (<= v 1152921504606846975) v nil))
       nil))
 
   ;; Find the last '/' byte at or before idx, or -1 if absent.
@@ -240,7 +265,7 @@
             (valid-chmod-sym-loop s 0 n 0)))))
 
   ;; Normalize a chmod mode (non-negative integer 0..4095 or validated octal/symbolic string) to a string or nil.
-  (def- normalize-chmod-mode (mode)
+  (def- normalize-chmod-mode (mode) -> (? str)
     (cond
       ((and (numberp mode) (>= mode 0) (<= mode 4095))
        (int-to-octal-loop mode nil))
@@ -287,7 +312,7 @@
         (make-map))))
 
   ;; Finds the first exact KEY=VALUE record without materializing unrelated environment entries.
-  (def- find-environ-value ((buf str) (pos i64) (n i64) (prefix str) (prefix-n i64))
+  (def- find-environ-value ((buf str) (pos i64) (n i64) (prefix str) (prefix-n i64)) -> (? str)
     (if (fx>= pos n)
       nil
       (let* ((nul (bytes-find-byte buf pos 0))
@@ -299,7 +324,7 @@
 
   ;; Read an exported environment variable by name, returning its exact string value or nil if unset (names must
   ;; match ^[A-Za-z_][A-Za-z0-9_]*$).
-  (def getenv (name) !exec
+  (def getenv (name) -> (? str) !exec
     (if (not (valid-env-name-p name))
       nil
       (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
@@ -362,7 +387,7 @@
       (t (cat a "/" b))))
 
   ;; Return the process's physical current working directory via sys-getcwd (zero forks), or nil if CWD is unlinked/too long.
-  (def cwd () !fs-ro
+  (def cwd () -> (? str) !fs-ro
     (let ((has-proc (not (null (sys-lstat "/proc/self/cwd")))))
       (if has-proc
         (let ((rl (sys-readlink "/proc/self/cwd")))
@@ -468,7 +493,7 @@
       (list-head-or (sys-stat path) nil)))
 
   ;; Check via sys-stat that path is a regular file with at least one read permission bit set.
-  (def- readable-reg-stat (path) !fs-ro
+  (def- readable-reg-stat (path) -> (? list) !fs-ro
     (if (not (valid-nonempty-str-p path))
       nil
       (let ((st (sys-stat path)))
@@ -481,7 +506,7 @@
 
   ;; Read path under xa-try so permission or transient I/O errors return (nil . err) instead of crashing.
   (def- try-read-file ((path str)) -> (pair bool any) (!fs-ro !try)
-    (let ((tr (xa-try (lambda () (read-file path)))))
+    (let ((tr (xa-try (lambda () -> str (read-file path)))))
       (if (eq (at tr 0) 'ok)
         (cons t (at tr 1))
         (cons nil (at tr 1)))))
@@ -514,7 +539,7 @@
             (if (car r) (cdr r) fallback))))))
 
   ;; Validate a write-atomic permission mode: nil defaults to 0644 (420), exact integers 0..511 pass through, all else fails closed with nil.
-  (def- normalize-write-mode (mode)
+  (def- normalize-write-mode (mode) -> (? i64)
     (cond
       ((null mode) 420)
       ((and (numberp mode) (not (f64p mode)) (>= mode 0) (<= mode 511)) mode)
@@ -535,7 +560,7 @@
                (tmp (path-join parent (cat ".tmp." base "." (rand-hex 8)))))
           (if (or (not (dir-p parent)) (exists-p tmp) (symlink-p tmp))
             nil
-            (let ((wr (xa-try (lambda () (bytes-write-file content tmp m)))))
+            (let ((wr (xa-try (lambda () -> bool (bytes-write-file content tmp m)))))
               (cond
                 ((not (eq (at wr 0) 'ok)) (progn (sys-unlink tmp) nil))
                 ((and (not (symlink-p path)) (sys-rename tmp path)) t)
@@ -606,7 +631,7 @@
           acc1))))
 
   ;; Looks up name in an environment map, returning nil when absent.
-  (def- env-get ((env EnvMap) (name str))
+  (def- env-get ((env EnvMap) (name str)) -> (? str)
     (if (has env name) (get env name) nil))
 
   ;; Tests whether canonical victim v is / or a top-level dir, or equals/contains $HOME, $TMPDIR, /tmp (their
@@ -635,7 +660,7 @@
       (let* ((env (environ-map))
              (trimmed (strip-trailing-slashes path))
              (home-raw (env-get env "HOME"))
-             (home-trim (if (valid-nonempty-str-p home-raw) (strip-trailing-slashes home-raw) nil))
+             (home-trim (if (and home-raw (valid-nonempty-str-p home-raw)) (strip-trailing-slashes home-raw) nil))
              (lst (sys-lstat trimmed)))
         (cond
           ((or (equal trimmed "")
@@ -702,7 +727,7 @@
           (if (and (fx= (car ex) 0) (fx> (len out) 0)) out nil)))))
 
   ;; Create a temporary file inside dir (or $TMPDIR / /tmp when dir is nil/empty), returning its path or nil.
-  (def mktemp-file (dir prefix) !exec
+  (def mktemp-file (dir prefix) -> (? str) !exec
     (let ((pfx (if (or (null prefix) (and (stringp prefix) (fx= (len prefix) 0))) "alien" prefix))
           (d (if (null dir) "" dir)))
       (if (or (not (valid-prefix-p pfx)) (not (valid-str-p d)))
@@ -712,9 +737,9 @@
                (out (chomp-nl (cadr ex))))
           (if (and (fx= (car ex) 0) (fx> (len out) 0)) out nil)))))
 
-  ;; Create a private temp dir, run (funcall thunk dir) under xa-try (non-nestable: avoid !try calls in thunk), then
+  ;; Create a private temp dir, run (funcall thunk dir) under xa-try (propagating thunk's effects without !dyn), then
   ;; remove it (restoring owner rwx first so locked subdirectories cannot block removal) and raise if it survives.
-  (def with-temp-dir (prefix (thunk (fn (str) any))) (!fs-ro !exec !try !dyn)
+  (def (with-temp-dir a !e) (prefix (thunk (fn (str) a !e))) -> a (!fs-ro !exec !try !e)
     (let ((dir (mktemp-dir prefix)))
       (if (null dir)
         (error "with-temp-dir: failed to create temporary directory")
@@ -733,7 +758,7 @@
   ;; -------------------------------------------------------------------------
 
   ;; Probe a list of trusted system directories for an executable regular file matching name.
-  (def- probe-sys-dirs ((name str) (dirs StrList)) !fs-ro
+  (def- probe-sys-dirs ((name str) (dirs StrList)) -> (? str) !fs-ro
     (if (null dirs)
       nil
       (let ((p (path-join (car dirs) name)))
@@ -743,7 +768,7 @@
 
   ;; Strictly locate a tool in /usr/bin:/bin:/usr/local/bin or an owner/mode/ancestor-verified $HOME/.local/bin
   ;; entry (its symlink target included), else nil.
-  (def sys-which (name) (!fs-ro !exec)
+  (def sys-which (name) -> (? str) (!fs-ro !exec)
     (if (not (valid-bare-name-p name))
       nil
       (let ((sys-hit (probe-sys-dirs name (list "/usr/bin" "/bin" "/usr/local/bin"))))
@@ -759,7 +784,7 @@
 
   ;; Locate an executable tool across system dirs, safe $HOME tool dirs, and validated absolute PATH entries (empty,
   ;; "." and relative entries never select a CWD binary), else nil.
-  (def which (name) (!fs-ro !exec)
+  (def which (name) -> (? str) (!fs-ro !exec)
     (if (not (valid-bare-name-p name))
       nil
       (let ((sys-hit (probe-sys-dirs name (list "/usr/bin" "/bin" "/usr/local/bin"))))
@@ -784,7 +809,7 @@
           (if (not (null n2)) n2 4)))))
 
   ;; Locate qemu-aarch64 or qemu-aarch64-static via which, or return nil.
-  (def find-qemu-aarch64 () (!fs-ro !exec)
+  (def find-qemu-aarch64 () -> (? str) (!fs-ro !exec)
     (let ((q1 (which "qemu-aarch64")))
       (if (not (null q1)) q1 (which "qemu-aarch64-static"))))
 
@@ -800,7 +825,7 @@
 
   ;; Return "/usr/bin/time" if GNU time is present and supports `-q -f "%M"`, else nil; the probe runs a resolved
   ;; absolute true (time itself would search $PATH, where an empty entry selects ./true).
-  (def find-gnu-time () (!fs-ro !exec)
+  (def find-gnu-time () -> (? str) (!fs-ro !exec)
     (let ((true-bin (resolve-exe "true")))
       (if (and (not (null true-bin)) (file-p "/usr/bin/time") (exec-p "/usr/bin/time"))
         (let ((ex (sys-exec (list "/usr/bin/time" "-q" "-f" "%M" "--" true-bin) "")))
@@ -836,7 +861,7 @@
   ;; Resolves a bare argv[0] exactly like sys-exec (first executable regular file in /usr/bin, /bin, /usr/local/bin;
   ;; never the CWD or $PATH, so empty PATH entries cannot select a planted binary), returning the absolute path, the
   ;; name itself when it already contains '/', or nil when not found.
-  (def- resolve-exe ((name str)) !fs-ro
+  (def- resolve-exe ((name str)) -> (? str) !fs-ro
     (if (fx>= (bytes-find-byte name 0 47) 0)
       name
       (probe-sys-dirs name (list "/usr/bin" "/bin" "/usr/local/bin"))))
@@ -849,7 +874,7 @@
 
   ;; Scans validated env-pairs for the effective override of target matching build-env-args precedence (last set wins
   ;; over unsets), returning #("s" val), #("u" ""), or #("i" "") for inherit.
-  (def- find-env-override (pairs (target str) (seen-unset bool) last-set) -> ExecRes
+  (def- find-env-override (pairs (target str) (seen-unset bool) last-set) -> EnvOverride
     (if (null pairs)
       (cond
         ((not (null last-set)) (vec "s" (cdr last-set)))
@@ -866,7 +891,7 @@
 
   ;; Reads the parent process's exported IFS, SHELLOPTS, and BASHOPTS via /usr/bin/env -0, returning
   ;; #(ifs-mode ifs-val sh-opts-sets) so wrapper shells can strip SHELLOPTS/BASHOPTS while preserving child env.
-  (def- read-parent-sh-env () -> ExecRes !exec
+  (def- read-parent-sh-env () -> ParentShEnv !exec
     (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
       (if (not (fx= (car ex) 0))
         (vec "k" "" nil)
@@ -901,7 +926,7 @@
 
   ;; Resolves a bare argv[0] (no '/') into an absolute executable path using system dirs then effective absolute PATH
   ;; entries, returning #(t resolved-argv "") or #(nil nil err-msg); explicit paths pass through unchanged.
-  (def- resolve-bare-argv (env-pairs (argv StrList)) -> ExecRes !exec
+  (def- resolve-bare-argv (env-pairs (argv StrList)) -> ResolvedArgv !exec
     (if (fx>= (bytes-find-byte (car argv) 0 47) 0)
       (vec t argv "")
       (let* ((p-ov (find-env-override env-pairs "PATH" nil nil))
@@ -916,7 +941,7 @@
                             (car argv) "\n"))))))
 
   ;; Execute argv with stdin string via sys-exec, returning #(norm-rc stdout stderr).
-  (def exec-cmd (argv stdin) -> ExecRes !exec
+  (def exec-cmd (argv stdin) -> ExecResult !exec
     (let ((in-s (if (null stdin) "" stdin)))
       (cond
         ((not (valid-argv-p argv))
@@ -928,36 +953,36 @@
            (vec (norm-rc (car ex)) (cadr ex) (nth 2 ex)))))))
 
   ;; Split env-pairs into validated unset flags (`-u KEY`) and assignments (`KEY=VAL`) for /usr/bin/env.
-  (def- build-env-args (pairs (unsets StrList) (sets StrList)) -> ExecRes
+  (def- build-env-args (pairs (unsets StrList) (sets StrList)) -> EnvArgsBuilt
     (cond
-      ((null pairs) (vec t (reverse unsets) (reverse sets)))
-      ((not (pairp pairs)) (vec nil nil "exec-env: env-pairs must be a proper list"))
+      ((null pairs) (vec t (reverse unsets) (reverse sets) ""))
+      ((not (pairp pairs)) (vec nil nil nil "exec-env: env-pairs must be a proper list"))
       (t
        (let ((ent (car pairs)))
          (if (not (pairp ent))
-           (vec nil nil "exec-env: each env entry must be (cons key val-or-nil)")
+           (vec nil nil nil "exec-env: each env entry must be (cons key val-or-nil)")
            (let ((k (car ent))
                  (v (cdr ent)))
              (cond
                ((not (valid-env-name-p k))
-                (vec nil nil (cat "exec-env: invalid environment variable name: " (str k))))
+                (vec nil nil nil (cat "exec-env: invalid environment variable name: " (str k))))
                ((null v)
                 (build-env-args (cdr pairs) (cons k (cons "-u" unsets)) sets))
                ((not (valid-str-p v))
-                (vec nil nil (cat "exec-env: invalid value for " k)))
+                (vec nil nil nil (cat "exec-env: invalid value for " k)))
                (t
                 (build-env-args (cdr pairs) unsets (cons (cat k "=" v) sets))))))))))
 
   ;; Execute argv with modified environment pairs ((k . val) to set, (k . nil) to unset) via /usr/bin/env; a bare
   ;; argv[0] is resolved first (system dirs, then effective absolute PATH entries; never CWD) so IFS is never clobbered.
-  (def exec-env (env-pairs argv stdin) -> ExecRes !exec
+  (def exec-env (env-pairs argv stdin) -> ExecResult !exec
     (cond
       ((not (valid-argv-p argv)) (vec 127 "" "exec-env: invalid argv"))
       ((null env-pairs) (exec-cmd argv stdin))
       (t
        (let ((built (build-env-args env-pairs nil nil)))
          (if (not (at built 0))
-           (vec 127 "" (at built 2))
+           (vec 127 "" (at built 3))
            (let ((res (resolve-bare-argv env-pairs argv)))
              (if (not (at res 0))
                (vec 127 "" (at res 2))
@@ -965,7 +990,7 @@
 
   ;; Builds the `/bin/sh -c` chdir trampoline around argv without assigning shell vars (preserving im/iv/d/CDPATH),
   ;; stripping SHELLOPTS/BASHOPTS from the wrapper shell and restoring exact IFS right before exec.
-  (def- in-dir-argv ((dir str) (argv StrList) (ifs ExecRes)) -> StrList
+  (def- in-dir-argv ((dir str) (argv StrList) (ifs EnvOverride)) -> StrList
     (append (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
                   "/bin/sh" "-c"
                   "unset -f cd 2>/dev/null; case \"$3\" in -) CDPATH= cd -- \"./-\";; *) CDPATH= cd -- \"$3\";; esac && { case \"$1\" in s) IFS=\"$2\"; export IFS;; u) unset IFS;; esac; shift 3; exec -- \"$@\"; }"
@@ -973,7 +998,7 @@
             argv))
 
   ;; Builds the chdir-wrapped command with validated env-pairs and resolved argv, preserving inherited IFS and SHELLOPTS/BASHOPTS.
-  (def- build-in-dir-cmd ((dir str) env-pairs (built ExecRes) (rargv StrList)) -> StrList !exec
+  (def- build-in-dir-cmd ((dir str) env-pairs (built EnvArgsBuilt) (rargv StrList)) -> StrList !exec
     (let* ((pe (read-parent-sh-env))
            (ifs-ov (find-env-override env-pairs "IFS" nil nil))
            (ifs (if (equal (at ifs-ov 0) "i") (vec (at pe 0) (at pe 1)) ifs-ov))
@@ -983,21 +1008,21 @@
 
   ;; Execute argv inside working directory dir with optional env-pairs; bare argv[0] is resolved beforehand (system
   ;; dirs, then effective absolute PATH entries; never dir/CWD) and IFS/SHELLOPTS/exported vars are preserved.
-  (def exec-in-dir (dir env-pairs argv stdin) -> ExecRes !exec
+  (def exec-in-dir (dir env-pairs argv stdin) -> ExecResult !exec
     (cond
       ((not (valid-nonempty-str-p dir)) (vec 127 "" "exec-in-dir: invalid working directory"))
       ((not (valid-argv-p argv)) (vec 127 "" "exec-in-dir: invalid argv"))
       (t
-       (let ((built (if (null env-pairs) (vec t nil nil) (build-env-args env-pairs nil nil))))
+       (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (build-env-args env-pairs nil nil))))
          (if (not (at built 0))
-           (vec 127 "" (at built 2))
+           (vec 127 "" (at built 3))
            (let ((res (resolve-bare-argv env-pairs argv)))
              (if (not (at res 0))
                (vec 127 "" (at res 2))
                (exec-cmd (build-in-dir-cmd dir env-pairs built (at res 1)) stdin))))))))
 
   ;; Convert a positive timeout value (int or decimal string) to a validated string, or nil.
-  (def- norm-pos-str (v)
+  (def- norm-pos-str (v) -> (? str)
     (cond
       ((and (numberp v) (> v 0)) (str v))
       ((and (stringp v) (not (null (parse-pos-int v)))) v)
@@ -1006,15 +1031,15 @@
   ;; Execute argv under `timeout -k 2 -- <secs>` (SIGTERM at secs, SIGKILL 2 s later) with optional env-pairs. Fails
   ;; closed with #(127 "" msg) when no trusted timeout binary exists instead of running without a limit. A
   ;; grandchild that escapes into its own session and keeps the output pipes open can still delay the return.
-  (def exec-timeout (secs env-pairs argv stdin) -> ExecRes (!fs-ro !exec)
+  (def exec-timeout (secs env-pairs argv stdin) -> ExecResult (!fs-ro !exec)
     (let ((sec-s (norm-pos-str secs)))
       (cond
         ((null sec-s) (vec 127 "" "exec-timeout: secs must be a positive integer"))
         ((not (valid-argv-p argv)) (vec 127 "" "exec-timeout: invalid argv"))
         (t
-         (let ((built (if (null env-pairs) (vec t nil nil) (build-env-args env-pairs nil nil))))
+         (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (build-env-args env-pairs nil nil))))
            (if (not (at built 0))
-             (vec 127 "" (at built 2))
+             (vec 127 "" (at built 3))
              (let ((tbin (sys-which "timeout")))
                (if (null tbin)
                  (vec 127 "" "exec-timeout: timeout not found (refusing to run without a time limit)")
@@ -1026,7 +1051,7 @@
                        (exec-cmd targv stdin))))))))))))
 
   ;; Execute argv and return #(norm-rc stdout stderr elapsed-ms) using monotonic sys-time-ns.
-  (def exec-timed (argv stdin) -> ExecRes (!io !exec)
+  (def exec-timed (argv stdin) -> TimedResult (!io !exec)
     (let* ((t0 (sys-time-ns))
            (res (exec-cmd argv stdin))
            (t1 (sys-time-ns))
@@ -1050,7 +1075,7 @@
            (and (fx>= c0 48) (fx<= c0 57) (valid-cpu-list-loop s 1 (len s))))))
 
   ;; Normalize a CPU pin specification (non-negative int or valid CPU list string), or nil if absent/invalid.
-  (def- norm-pin-cpu (pin-cpu)
+  (def- norm-pin-cpu (pin-cpu) -> (? str)
     (cond
       ((null pin-cpu) nil)
       ((and (numberp pin-cpu) (>= pin-cpu 0)) (str pin-cpu))
@@ -1060,7 +1085,7 @@
   ;; Execute argv with optional GNU time Max-RSS capture (`-q`) and CPU pinning (trusted taskset only), returning
   ;; #(rc out err ms max-rss-kb); a bare argv[0] is resolved directly so time/taskset never search unsafe PATH entries
   ;; and IFS is preserved.
-  (def exec-timed-rss (time-bin pin-cpu argv stdin) -> ExecRes (!io !fs !exec !try)
+  (def exec-timed-rss (time-bin pin-cpu argv stdin) -> TimedRssResult (!io !fs !exec !try)
     (let ((pin-s (norm-pin-cpu pin-cpu)))
       (cond
         ((not (valid-argv-p argv))
@@ -1094,7 +1119,7 @@
 
   ;; Execute argv under a virtual memory cap `ulimit -v <kb>` via positional-parameter `/bin/sh` while stripping
   ;; SHELLOPTS/BASHOPTS from the wrapper shell, preserving inherited IFS/SHELLOPTS/vars, and resolving bare argv[0].
-  (def exec-ulimit-v (kb argv stdin) -> ExecRes !exec
+  (def exec-ulimit-v (kb argv stdin) -> ExecResult !exec
     (let ((kb-s (norm-pos-str kb)))
       (cond
         ((null kb-s)
@@ -1116,7 +1141,7 @@
 
   ;; Execute one indexed parallel job spec #(idx id argv env-pairs cwd timeout-secs) inside a worker thread, resolving
   ;; bare argv[0] cleanly, preserving IFS/SHELLOPTS, and failing closed when a timeout is requested but unavailable.
-  (def- run-one-spec ((item ExecRes)) -> ExecRes (!io !fs-ro !exec)
+  (def- run-one-spec ((item vec)) -> ParallelResult (!io !fs-ro !exec)
     (let* ((id (at item 1))
            (argv (at item 2))
            (env-pairs (at item 3))
@@ -1130,9 +1155,9 @@
                ((and (not (null dir)) (not (valid-nonempty-str-p dir)))
                 (vec 127 "" "run-parallel: invalid cwd"))
                (t
-                (let ((built (if (null env-pairs) (vec t nil nil) (build-env-args env-pairs nil nil))))
+                (let (((built EnvArgsBuilt) (if (null env-pairs) (vec t nil nil "") (build-env-args env-pairs nil nil))))
                   (if (not (at built 0))
-                    (vec 127 "" (at built 2))
+                    (vec 127 "" (at built 3))
                     (let* ((sec-s (if (null tsecs) nil (norm-pos-str tsecs)))
                            (tbin
                              (cond
@@ -1167,7 +1192,7 @@
         (let* ((idx (at msg 0))
                (id (at msg 1))
                (t0 (sys-time-ns))
-               (tr (xa-try (lambda () (run-one-spec msg))))
+               (tr (xa-try (lambda () -> ParallelResult (run-one-spec msg))))
                (out (if (eq (at tr 0) 'ok)
                       (at tr 1)
                       (let* ((t1 (sys-time-ns))
@@ -1210,7 +1235,7 @@
       (init-live-workers (cdr pids) (put acc (car pids) t))))
 
   ;; Send one initial job to each spawned worker and return #(remaining-jobs pending-count active-map).
-  (def- dispatch-initial-jobs ((pids PidList) (jobs (list vec)) (pending i64) (active ActiveJobs)) -> ExecRes !actors
+  (def- dispatch-initial-jobs ((pids PidList) (jobs (list vec)) (pending i64) (active ActiveJobs)) -> InitialDispatch !actors
     (if (or (null pids) (null jobs))
       (vec jobs pending active)
       (let ((wpid (car pids))
@@ -1226,7 +1251,7 @@
       (let* ((item (car rem-jobs))
              (idx (at item 0))
              (id (at item 1))
-             (err-res (vec id 1 "" (cat "run-parallel: worker crashed: " (str reason)) 0)))
+             ((err-res ParallelResult) (vec id 1 "" (cat "run-parallel: worker crashed: " (str reason)) 0)))
         (fail-queued-jobs (cdr rem-jobs) reason (put results idx err-res)))))
 
   ;; Collect worker results and monitor DOWN notices into an index-keyed HAMT map while feeding queued jobs.
@@ -1258,7 +1283,7 @@
               (let* ((item (get active wpid))
                      (idx (at item 0))
                      (id (at item 1))
-                     (err-res (vec id 1 "" (cat "run-parallel: worker crashed: " (str reason)) 0))
+                     ((err-res ParallelResult) (vec id 1 "" (cat "run-parallel: worker crashed: " (str reason)) 0))
                      (results1 (put results idx err-res))
                      (active1 (del active wpid))
                      (pending1 (fx- pending 1)))
@@ -1275,13 +1300,13 @@
         (drain-worker-downs (del live wpid)))))
 
   ;; Reconstruct results in exact 0..n-1 submission order from the index-keyed HAMT map.
-  (def- collect-ordered-results ((results ResultMap) (i i64) (acc (list vec))) -> (list vec)
+  (def- collect-ordered-results ((results ResultMap) (i i64) (acc (list ParallelResult))) -> (list ParallelResult)
     (if (fx< i 0)
       acc
       (collect-ordered-results results (fx- i 1) (cons (get results i) acc))))
 
   ;; Run validated specs across a monitored OS-thread actor pool (1..16 workers), returning results in submission order.
-  (def run-parallel (jobs specs) -> (list vec) (!io !fs-ro !exec !actors !try)
+  (def run-parallel (jobs specs) -> (list ParallelResult) (!io !fs-ro !exec !actors !try)
     (cond
       ((null specs) nil)
       ((not (valid-specs-p specs))

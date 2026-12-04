@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 16 fns, 2 structs | 0 effectful]
+# [Alien pure view (python) | 16 fns, 2 structs | 5 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -55,7 +55,8 @@ def result__option_unwrap_or[A](o: Result__Option[A], default: A) -> A:
         case Result__Some(v):
             return v
 
-# Transforms a Some payload with a pure unary function while preserving None.
+# Transforms a Some payload with a unary function (propagating its effects) while preserving None.
+# !caps: !e
 def result__option_map[A, B](o: Result__Option[A], f: Callable[[A], B]) -> Result__Option[B]:
     match o:
         case Result__None():
@@ -63,7 +64,8 @@ def result__option_map[A, B](o: Result__Option[A], f: Callable[[A], B]) -> Resul
         case Result__Some(v):
             return Result__Some(f(v))
 
-# Chains a fallible Option-returning step over Some, short-circuiting on None.
+# Chains a fallible Option-returning step over Some (propagating its effects), short-circuiting on None.
+# !caps: !e
 def result__option_and_then[A, B](o: Result__Option[A], f: Callable[[A], Result__Option[B]]) -> Result__Option[B]:
     match o:
         case Result__None():
@@ -87,7 +89,8 @@ def result__result_unwrap_or[Ok, Err](r: Result__Result[Ok, Err], default: Ok) -
         case Result__Err(_):
             return default
 
-# Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged.
+# Transforms an Ok payload with a unary function (propagating its effects) while re-wrapping Err unchanged.
+# !caps: !e
 def result__result_map[Ok, Ok2, Err](r: Result__Result[Ok, Err], f: Callable[[Ok], Ok2]) -> Result__Result[Ok2, Err]:
     match r:
         case Result__Ok(v):
@@ -95,7 +98,8 @@ def result__result_map[Ok, Ok2, Err](r: Result__Result[Ok, Err], f: Callable[[Ok
         case Result__Err(e):
             return Result__Err(e)
 
-# Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged.
+# Transforms an Err payload with a unary function (propagating its effects) while re-wrapping Ok unchanged.
+# !caps: !e
 def result__result_map_err[Ok, Err, Err2](r: Result__Result[Ok, Err], f: Callable[[Err], Err2]) -> Result__Result[Ok, Err2]:
     match r:
         case Result__Ok(v):
@@ -103,7 +107,8 @@ def result__result_map_err[Ok, Err, Err2](r: Result__Result[Ok, Err], f: Callabl
         case Result__Err(e):
             return Result__Err(f(e))
 
-# Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err.
+# Chains a fallible Result-returning step over Ok (propagating its effects), short-circuiting and re-wrapping Err.
+# !caps: !e
 def result__result_and_then[Ok, Ok2, Err](r: Result__Result[Ok, Err], f: Callable[[Ok], Result__Result[Ok2, Err]]) -> Result__Result[Ok2, Err]:
     match r:
         case Result__Ok(v):

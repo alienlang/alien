@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 16 fns, 2 structs | 0 effectful]
+// [Alien pure view (go) | 16 fns, 2 structs | 5 effectful]
 package result
 
 // Alien semantics helpers used below
@@ -126,7 +126,8 @@ func optionUnwrapOr[A any](o Option[A], default_ A) A {
 	panic("non-exhaustive")
 }
 
-// Transforms a Some payload with a pure unary function while preserving None.
+// Transforms a Some payload with a unary function (propagating its effects) while preserving None.
+// !caps: !e
 func optionMap[A any, B any](o Option[A], f func(A) B) Option[B] {
 	__xar_m := o
 	if _, ok := __xar_m.(None[A]); ok {
@@ -140,7 +141,8 @@ func optionMap[A any, B any](o Option[A], f func(A) B) Option[B] {
 	panic("non-exhaustive")
 }
 
-// Chains a fallible Option-returning step over Some, short-circuiting on None.
+// Chains a fallible Option-returning step over Some (propagating its effects), short-circuiting on None.
+// !caps: !e
 func optionAndThen[A any, B any](o Option[A], f func(A) Option[B]) Option[B] {
 	__xar_m := o
 	if _, ok := __xar_m.(None[A]); ok {
@@ -180,7 +182,8 @@ func resultUnwrapOr[Ok any, Err any](r Result[Ok, Err], default_ Ok) Ok {
 	panic("non-exhaustive")
 }
 
-// Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged.
+// Transforms an Ok payload with a unary function (propagating its effects) while re-wrapping Err unchanged.
+// !caps: !e
 func resultMap[Ok any, Ok2 any, Err any](r Result[Ok, Err], f func(Ok) Ok2) Result[Ok2, Err] {
 	__xar_m := r
 	if __xar_v, ok := __xar_m.(Ok[Ok, Err]); ok {
@@ -196,7 +199,8 @@ func resultMap[Ok any, Ok2 any, Err any](r Result[Ok, Err], f func(Ok) Ok2) Resu
 	panic("non-exhaustive")
 }
 
-// Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged.
+// Transforms an Err payload with a unary function (propagating its effects) while re-wrapping Ok unchanged.
+// !caps: !e
 func resultMapErr[Ok any, Err any, Err2 any](r Result[Ok, Err], f func(Err) Err2) Result[Ok, Err2] {
 	__xar_m := r
 	if __xar_v, ok := __xar_m.(Ok[Ok, Err]); ok {
@@ -212,7 +216,8 @@ func resultMapErr[Ok any, Err any, Err2 any](r Result[Ok, Err], f func(Err) Err2
 	panic("non-exhaustive")
 }
 
-// Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err.
+// Chains a fallible Result-returning step over Ok (propagating its effects), short-circuiting and re-wrapping Err.
+// !caps: !e
 func resultAndThen[Ok any, Ok2 any, Err any](r Result[Ok, Err], f func(Ok) Result[Ok2, Err]) Result[Ok2, Err] {
 	__xar_m := r
 	if __xar_v, ok := __xar_m.(Ok[Ok, Err]); ok {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 937 fns, 0 structs | 140 effectful]
+// [Alien pure view (rust) | 950 fns, 0 structs | 142 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -315,8 +315,42 @@ pub fn xa_emit_raw_i64_guard(reg: Val, scr: Val, scr2: Val, lok: Val, acc: Val) 
     )
 }
 
-/// Core emitter for declared parameter/return runtime type guards across fixnums, raw i64s, primitives, vectors, structs, and ADTs.
-pub fn xa_emit_type_guard_core(pt: Val, reg: Val, scr: Val, scr2: Val, lok: Val, allowbig: Val, mod_: Val, acc: Val) -> Val {
+/// Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
+pub fn xa_tg_parse_uint_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            xa_tg_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+        } else {
+            None
+        }
+    }
+}
+
+/// Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
+pub fn xa_tg_parse_uint(s: Val) -> Val {
+    if (stringp(s) && (s.len() > 0)) {
+        xa_tg_parse_uint_loop(s, 0, s.len(), 0)
+    } else {
+        None
+    }
+}
+
+/// Strip one or more leading `"opt:"` prefixes from a normalized optional runtime type string.
+pub fn xa_tg_strip_opt_pfx(s: Val) -> Val {
+    if (stringp(s) &&
+        (s.len() >= 5) &&
+        ((&s[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:")) {
+        xa_tg_strip_opt_pfx((&s[4..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else {
+        s
+    }
+}
+
+/// Non-optional runtime type guard emitter for fixnums, raw i64s, primitives, futures, tuples, vectors, structs, and ADTs.
+pub fn xa_emit_type_guard_nonopt(pt: Val, reg: Val, scr: Val, scr2: Val, lok: Val, allowbig: Val, mod_: Val, acc: Val) -> Val {
     if (pt.is_none() || (pt == 0) || (pt == "bool")) {
         acc
     } else if (pt == 1) {
@@ -354,6 +388,8 @@ pub fn xa_emit_type_guard_core(pt: Val, reg: Val, scr: Val, scr2: Val, lok: Val,
         xa_emit_tg_box_sub(reg, scr, 200, acc)
     } else if (pt == "pid") {
         xa_emit_tg_box_sub(reg, scr, 72, acc)
+    } else if (pt == "future") {
+        xa_emit_tg_box_sub(reg, scr, 176, acc)
     } else if (pt == "vec") {
         xa_asm(
             acc,
@@ -370,10 +406,45 @@ pub fn xa_emit_type_guard_core(pt: Val, reg: Val, scr: Val, scr2: Val, lok: Val,
         )
     } else if (pt == "pvec") {
         xa_emit_tg_pvec(reg, scr, scr2, lok, mod_, acc)
+    } else if (stringp(pt) &&
+        (pt.len() >= 5) &&
+        ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "tup:")) {
+        let n = xa_tg_parse_uint((&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        if n.is_none() {
+            acc
+        } else {
+            xa_asm(
+                acc,
+                xa_emit_tg_box_sub(reg, scr, 104),
+                mov_rm(scr, reg, 3),
+                cmp_ri(scr, n),
+                jcc("ne", "rt_err_type")
+            )
+        }
     } else if stringp(pt) {
         xa_emit_tg_struct(reg, scr, scr2, pt, mod_, acc)
     } else {
         acc
+    }
+}
+
+/// Core emitter for declared parameter/return runtime type guards across fixnums, raw i64s, primitives, futures, tuples, optionals, vectors, structs, and ADTs.
+pub fn xa_emit_type_guard_core(pt: Val, reg: Val, scr: Val, scr2: Val, lok: Val, allowbig: Val, mod_: Val, acc: Val) -> Val {
+    if (stringp(pt) &&
+        (pt.len() >= 5) &&
+        ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:")) {
+        let inner = xa_tg_strip_opt_pfx(pt);
+        if ((inner == "") || (inner == "any") || (inner == "bool")) {
+            acc
+        } else {
+            let inner_pt = (if (inner == "i64") { 1 } else { inner });
+            let inner_lok = (if stringp(lok) { concat(lok, "o") } else { al_wrap((lok + 536870912)) });
+            let b1 = xa_asm(acc, cmp_ri(reg, 7), jcc("e", lok));
+            let b2 = xa_emit_type_guard_nonopt(inner_pt, reg, scr, scr2, inner_lok, None, mod_, b1);
+            xa_asm(b2, label(lok))
+        }
+    } else {
+        xa_emit_type_guard_nonopt(pt, reg, scr, scr2, lok, allowbig, mod_, acc)
     }
 }
 
@@ -2241,6 +2312,7 @@ pub fn xa_cli_val_flag_p(a: Val) -> Val {
         "--out",
         "--out-elf",
         "--out-elf-hex",
+        "--out-elf-raw",
         "--jit-aln",
         "--gc-size",
         "--gc-thresh",
@@ -2303,10 +2375,83 @@ pub fn xa_cli_no_typecheck_p() -> Val {
     }
 }
 
-/// Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5.
-pub fn xa_cflags_with_no_tc(cflags: Val, no_tc: Val) -> Val {
-    if no_tc.is_none() {
+/// Scan an argv tail (excluding `argv[0]`) before `--` for `--strict-types`, skipping values of value-taking flags.
+pub fn xa_cli_strict_types_loop(argv: Val) -> Val {
+    if pairp(argv).is_none() {
+        None
+    } else {
+        let a = head(argv);
+        if (a == "--") {
+            None
+        } else if (a == "--strict-types") {
+            true
+        } else if al_truthy(xa_cli_val_flag_p(a)) {
+            let rest = tail(argv);
+            if pairp(rest) {
+                xa_cli_strict_types_loop(tail(rest))
+            } else {
+                None
+            }
+        } else {
+            xa_cli_strict_types_loop(tail(argv))
+        }
+    }
+}
+
+/// Check the live compiler process argv (skipping `argv[0]`) for `--strict-types` directly (safe inside sandbox compile mode 1).
+// !caps: !io
+pub fn xa_cli_strict_types_direct_p() -> Val {
+    let av = sys_argv();
+    if pairp(av) {
+        xa_cli_strict_types_loop(tail(av))
+    } else {
+        None
+    }
+}
+
+/// Check the compiler process argv (skipping `argv[0]`) for `--strict-types`, falling back to `nil` under Stage-0 VM where `sys-argv` is absent.
+// !caps: (!io !try)
+pub fn xa_cli_strict_types_p() -> Val {
+    let r = xa_try(
+        (|| {
+            sys_argv()
+        })
+    );
+    if (al_eq(r[0], sym("ok")) && pairp(r[1])) {
+        xa_cli_strict_types_loop(tail(r[1]))
+    } else {
+        None
+    }
+}
+
+/// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5 and slot 7 (`pend`).
+pub fn xa_cflags_with_tc(cflags: Val, no_tc: Val, strict_tc: Val) -> Val {
+    let pend = xa_nth_safe(7, cflags);
+    if (no_tc.is_none() && strict_tc.is_none()) {
         cflags
+    } else if strict_tc.is_none() {
+        if pend.is_none() {
+            vec![
+                xa_nth_safe(0, cflags),
+                xa_nth_safe(1, cflags),
+                xa_nth_safe(2, cflags),
+                xa_nth_safe(3, cflags),
+                xa_nth_safe(4, cflags),
+                xa_nth_safe(5, cflags),
+                true
+            ]
+        } else {
+            vec![
+                xa_nth_safe(0, cflags),
+                xa_nth_safe(1, cflags),
+                xa_nth_safe(2, cflags),
+                xa_nth_safe(3, cflags),
+                xa_nth_safe(4, cflags),
+                xa_nth_safe(5, cflags),
+                true,
+                pend
+            ]
+        }
     } else {
         vec![
             xa_nth_safe(0, cflags),
@@ -2315,14 +2460,31 @@ pub fn xa_cflags_with_no_tc(cflags: Val, no_tc: Val) -> Val {
             xa_nth_safe(3, cflags),
             xa_nth_safe(4, cflags),
             xa_nth_safe(5, cflags),
+            (!no_tc.is_none()),
+            pend,
             true
         ]
+    }
+}
+
+/// Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5, slot 7 (`pend`), and slot 8 (`strict-tc`).
+pub fn xa_cflags_with_no_tc(cflags: Val, no_tc: Val) -> Val {
+    if no_tc.is_none() {
+        cflags
+    } else {
+        xa_cflags_with_tc(cflags, true, xa_nth_safe(8, cflags))
     }
 }
 
 /// Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 pub fn xa_cmod_no_typecheck_p(mod_: Val) -> Val {
     (!(xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none())
+}
+
+/// Report whether strict static type checking is enabled on `mod` (`cflags` slot 8 = `strict-tc`, unless `no-tc` is set).
+pub fn xa_cmod_strict_types_p(mod_: Val) -> Val {
+    let cf = xa_cmod_cflags(mod_);
+    ((xa_nth_safe(6, cf)).is_none() && (!(xa_nth_safe(8, cf)).is_none()))
 }
 
 /// Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
@@ -2333,7 +2495,16 @@ pub fn xa_trace_cache_retcounts(mod_: Val) -> Val {
         let cf = xa_cmod_cflags(mod_);
         xa_cmod_set_cflags(
             mod_,
-            xa_cflags_with_no_tc(vec![nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xa_trace_retcounts(mod_), xa_nth_safe(5, cf)], xa_nth_safe(6, cf))
+            xa_cflags_with_tc(vec![
+                nth(0, cf),
+                nth(1, cf),
+                nth(2, cf),
+                nth(3, cf),
+                xa_trace_retcounts(mod_),
+                xa_nth_safe(5, cf),
+                None,
+                xa_nth_safe(7, cf)
+            ], xa_nth_safe(6, cf), xa_nth_safe(8, cf))
         )
     }
 }
@@ -3703,9 +3874,10 @@ pub fn xa_build_user_ir_shk(forms: Val, shk: Val) -> Val {
     let uforms = xa_expand_user_macros(forms);
     let pforms = xa_prep_forms(uforms);
     let no_tc = xa_cli_no_typecheck_p();
+    let strict_tc = xa_cli_strict_types_p();
     let mod0a = xa_cmod_new();
-    let mod0 = if al_truthy(no_tc) {
-        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)])
+    let mod0 = if (al_truthy(no_tc) || al_truthy(strict_tc)) {
+        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
     } else {
         mod0a
     };
@@ -4444,7 +4616,7 @@ pub fn xa_stream_compile_init_as(initlbl: Val, mod_: Val, vbase: Val, sst: Val) 
 /// Expand user macros and compile forms into a streaming ELF/JIT image with full option flags (`pfx`, `shk`, `prof`, `pure`, `o2`, `cflags`).
 // !caps: (!jit !io !try)
 pub fn xa_compile_stream_opts3(forms: Val, pfx: Val, shk: Val, prof: Val, pure: Val, o2: Val, cflags: Val) -> Val {
-    let cf = xa_cflags_with_no_tc(cflags, al_or(xa_nth_safe(6, cflags), || xa_cli_no_typecheck_p()));
+    let cf = xa_cflags_with_tc(cflags, al_or(xa_nth_safe(6, cflags), || xa_cli_no_typecheck_p()), al_or(xa_nth_safe(8, cflags), || xa_cli_strict_types_p()));
     xa_compile_stream_opts3_core(xa_expand_user_macros(forms), pfx, shk, prof, pure, o2, cf)
 }
 
@@ -4589,7 +4761,7 @@ pub fn xa_compile_to_elf_packed(forms: Val) -> Val {
 // !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_eval(forms: Val) -> Val {
     let pfx = xa_rt_stream_prefix();
-    let cf = xa_cflags_with_no_tc(None, xa_cli_no_typecheck_p());
+    let cf = xa_cflags_with_tc(None, xa_cli_no_typecheck_p(), xa_cli_strict_types_p());
     xa_compile_stream_opts3_core_opts(xa_expand_user_macros_opts(forms, true), pfx, None, None, None, None, cf, true)
 }
 
@@ -4741,9 +4913,10 @@ pub fn xa_jit_compile(forms: Val, symalist: Val, jitvbase: Val) -> Val {
         let uforms = xa_expand_user_macros(forms);
         let mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p(vec![uforms]));
         let no_tc = xa_cli_no_typecheck_p();
+        let strict_tc = xa_cli_strict_types_p();
         let mod0a = xa_cmod_new();
-        let mod0 = if al_truthy(no_tc) {
-            xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)])
+        let mod0 = if (al_truthy(no_tc) || al_truthy(strict_tc)) {
+            xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
         } else {
             mod0a
         };
@@ -4907,7 +5080,7 @@ pub fn xa_jit_compile_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: V
         let _nstd = xa_sb_check_no_std_redef(expanded);
         let pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded);
         let cspec = xa_sandbox_caps_spec(caps);
-        let cf = xa_cflags_with_no_tc(vec![None, cspec, true], xa_cli_no_typecheck_direct_p());
+        let cf = xa_cflags_with_tc(vec![None, cspec, true], xa_cli_no_typecheck_direct_p(), xa_cli_strict_types_direct_p());
         let mod0a = xa_cmod_new();
         let mod0 = xa_cmod_upd(mod0a, _pure, true, _o2, vec![None, None, None, cf]);
         let mod1 = xa_scan_top_loop(pforms, mod0);
@@ -6267,9 +6440,10 @@ pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehook
     let mforms = xa_expand_program_if(forms0, ifm);
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
+    let strict_tc = xa_cli_strict_types_p();
     let mod0a = xa_cmod_new();
-    let mod0b = if al_truthy(no_tc) {
-        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)])
+    let mod0b = if (al_truthy(no_tc) || al_truthy(strict_tc)) {
+        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
     } else {
         mod0a
     };
@@ -6746,9 +6920,10 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     let mforms = xa_expand_program_if(forms0, ifm);
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
+    let strict_tc = xa_cli_strict_types_p();
     let mod0a = xa_cmod_new();
-    let mod0b = if al_truthy(no_tc) {
-        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)])
+    let mod0b = if (al_truthy(no_tc) || al_truthy(strict_tc)) {
+        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
     } else {
         mod0a
     };
@@ -7134,8 +7309,15 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let ifm = xa_xif_pick_item_metas(ifitems, None);
     let mforms = xa_expand_program_if(forms0, ifm);
     let _pchk = xa_check_pure_syntax(mforms);
+    let no_tc = xa_cli_no_typecheck_p();
+    let strict_tc = xa_cli_strict_types_p();
     let mod0a = xa_cmod_new();
-    let mod0 = xa_cmod_upd(mod0a, _objpfx, objid);
+    let mod0b = if (al_truthy(no_tc) || al_truthy(strict_tc)) {
+        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+    } else {
+        mod0a
+    };
+    let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, mod0e);
     let mod1 = if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
@@ -7399,7 +7581,10 @@ pub fn xa_xif_strip_ret_ref(rawret: Val, fntpset: Val) -> Val {
         if (symbolp(t0) &&
             ((string_downcase(t0.to_string()) == "values") ||
                 (string_downcase(t0.to_string()) == "fn") ||
-                (string_downcase(t0.to_string()) == "struct"))) {
+                (string_downcase(t0.to_string()) == "struct") ||
+                (string_downcase(t0.to_string()) == "?") ||
+                (string_downcase(t0.to_string()) == "tuple") ||
+                (string_downcase(t0.to_string()) == "future"))) {
             rawret
         } else if (al_truthy(ment_res) || al_truthy(xa_ret_pred_head_p(p0))) {
             t0
@@ -7408,6 +7593,57 @@ pub fn xa_xif_strip_ret_ref(rawret: Val, fntpset: Val) -> Val {
         }
     } else {
         rawret
+    }
+}
+
+/// Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect vars.
+pub fn xa_xif_hdr_tpset(ps: Val, acc: Val) -> Val {
+    if pairp(ps).is_none() {
+        acc
+    } else {
+        let p = head(ps);
+        if (symbolp(p) && xa_sym_bang_p(p).is_none()) {
+            xa_xif_hdr_tpset(tail(ps), xa_avl_put(string_downcase(p.to_string()), true, acc))
+        } else {
+            xa_xif_hdr_tpset(tail(ps), acc)
+        }
+    }
+}
+
+/// Test whether a generic function header tail declares any `!e` effect variable.
+pub fn xa_xif_hdr_has_effvar_p(ps: Val) -> Val {
+    if pairp(ps).is_none() {
+        None
+    } else if al_truthy(xa_sym_bang_p(head(ps))) {
+        true
+    } else {
+        xa_xif_hdr_has_effvar_p(tail(ps))
+    }
+}
+
+/// Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form.
+pub fn xa_xif_raw_has_fn_eff_p(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if (pairp(x) &&
+            symbolp(head(x)) &&
+            (string_downcase(head(x).to_string()) == "fn") &&
+            pairp(tail(x)) &&
+            pairp(tail(tail(x))) &&
+            pairp(tail(tail(tail(x)))) &&
+            al_truthy({
+                let ef = nth(3, x);
+                al_or(xa_sym_bang_p(ef), || (if pairp(ef) { xa_sym_bang_p(head(ef)) } else { None }))
+            })) {
+            true
+        } else if pairp(x) {
+            xa_xif_raw_has_fn_eff_p(cons(head(x), cons(tail(x), rem)))
+        } else {
+            xa_xif_raw_has_fn_eff_p(rem)
+        }
     }
 }
 
@@ -7443,28 +7679,36 @@ pub fn xa_xif_esc_line(s: Val) -> Val {
     xa_xif_esc_line_loop(s, 0, s.len(), 0, None)
 }
 
-/// Format a typed, generic, unique-annotated, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+/// Format a typed, generic, unique-annotated, effect-polymorphic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
 /// without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
 pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
     let hdr = nth(1, f);
     let isgenfn = pairp(hdr);
-    let hinfo = (if al_truthy(isgenfn) { xa_parse_type_hdr(hdr, "Function error") } else { None });
-    let fname = (if al_truthy(isgenfn) { nth(0, hinfo) } else { string_downcase(hdr.to_string()) });
-    let fntpset = (if al_truthy(isgenfn) { xa_str_list_to_avl(nth(2, hinfo), None) } else { None });
+    let hdn = xa_def_hdr_name(hdr);
+    let fname = (if symbolp(hdn) { string_downcase(hdn.to_string()) } else { string_downcase(hdr.to_string()) });
+    let fntpset = (if al_truthy(isgenfn) { xa_xif_hdr_tpset(tail(hdr), None) } else { None });
     let params = nth(2, f);
     let sig = xa_split_defun_sig(tail(tail(tail(f))));
     let hasret = head(sig);
     let rawret = (if al_truthy(hasret) { xa_xif_strip_ret_ref(nth(1, sig), fntpset) } else { None });
+    let hascap = nth(2, sig);
+    let rawcap = nth(3, sig);
     if (al_truthy(isgen) ||
         al_truthy(isgenfn) ||
         al_truthy(hasret) ||
         al_truthy(xa_xif_params_typed_p(params))) {
         let sp = xa_xif_strip_params(params, None);
-        let stub = if al_truthy(hasret) {
-            vec![sym("def"), hdr, sp, sym("->"), rawret, None]
+        let pts = xa_xif_param_raw_types(sp, None);
+        let rawtypes = (if al_truthy(hasret) { cons(rawret, pts) } else { pts });
+        let keep_cap = if al_truthy(hascap) {
+            al_or(
+                (if al_truthy(isgenfn) { xa_xif_hdr_has_effvar_p(tail(hdr)) } else { None }),
+                || xa_xif_raw_has_fn_eff_p(rawtypes)
+            )
         } else {
-            vec![sym("def"), hdr, sp, None]
+            None
         };
+        let stub = (if (al_truthy(hasret) && al_truthy(keep_cap)) { vec![sym("def"), hdr, sp, sym("->"), rawret, rawcap, None] } else { (if al_truthy(hasret) { vec![sym("def"), hdr, sp, sym("->"), rawret, None] } else { (if al_truthy(keep_cap) { vec![sym("def"), hdr, sp, rawcap, None] } else { vec![sym("def"), hdr, sp, None] }) }) });
         xa_cat5(
             "S ",
             xa_xao_esc(fname),
@@ -7595,7 +7839,7 @@ pub fn xa_xif_strip_forms(forms: Val, acc: Val) -> Val {
     }
 }
 
-/// Replace a `def`/`defun` body with `nil` while preserving its parameter list and return-type arrow for fast XIF extraction.
+/// Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction.
 pub fn xa_xif_strip_def(f: Val) -> Val {
     if (pairp(f) && symbolp(head(f))) {
         let hn = string_downcase(head(f).to_string());
@@ -7603,8 +7847,12 @@ pub fn xa_xif_strip_def(f: Val) -> Val {
             if (pairp(tail(f)) && pairp(tail(tail(f))) && pairp(tail(tail(tail(f))))) {
                 let tail_2 = tail(tail(tail(f)));
                 let sig = xa_split_defun_sig(tail_2);
-                if al_truthy(head(sig)) {
+                if (al_truthy(head(sig)) && al_truthy(nth(2, sig))) {
+                    vec![head(f), nth(1, f), nth(2, f), sym("->"), nth(1, sig), nth(3, sig), None]
+                } else if al_truthy(head(sig)) {
                     vec![head(f), nth(1, f), nth(2, f), sym("->"), nth(1, sig), None]
+                } else if al_truthy(nth(2, sig)) {
+                    vec![head(f), nth(1, f), nth(2, f), nth(3, sig), None]
                 } else {
                     vec![head(f), nth(1, f), nth(2, f), None]
                 }
@@ -7720,10 +7968,12 @@ pub fn xa_xif_raw_has_param_p(stk: Val, stypes: Val) -> Val {
                 (hs == "!map") ||
                 (hs == "pair") ||
                 (hs == "slice") ||
-                (hs == "fn")) {
+                (hs == "fn") ||
+                (hs == "?") ||
+                (hs == "tuple") ||
+                (hs == "future") ||
+                (hs == "values")) {
                 true
-            } else if (hs == "values") {
-                xa_xif_raw_has_param_p(xa_rev_prepend(tail(x), rem), stypes)
             } else if (hs == "struct") {
                 xa_xif_raw_has_param_p(rem, stypes)
             } else {
@@ -7819,9 +8069,11 @@ pub fn xa_xif_apply_sig_if(name: Val, stub0: Val, ifm: Val, mod_: Val) -> Val {
     let stypes = (if tt0.is_none() { None } else { head(tail(tt0)) });
     let hdr = (if pairp(tail(stub)) { nth(1, stub) } else { None });
     let isgenfn = pairp(hdr);
-    let hinfo = (if al_truthy(isgenfn) { xa_parse_type_hdr(hdr, "Function error") } else { None });
+    let hinfo = (if al_truthy(isgenfn) { xa_parse_fn_hdr(hdr, "Function error") } else { None });
     let fntps = (if al_truthy(isgenfn) { nth(2, hinfo) } else { None });
-    let fntpset = (if al_truthy(isgenfn) { xa_str_list_to_avl(fntps, None) } else { None });
+    let fneff = (if al_truthy(isgenfn) { nth(3, hinfo) } else { None });
+    let fntpset = (if fntps.is_none() { None } else { xa_str_list_to_avl(fntps, None) });
+    let effset = (if fneff.is_none() { None } else { xa_str_list_to_avl(fneff, None) });
     let rawparams = nth(2, stub);
     let pu = xa_parse_param_uniques(rawparams, None, None);
     let params = xa_xif_sanitize_params(rawparams, stypes, fntpset, name, None);
@@ -7846,10 +8098,24 @@ pub fn xa_xif_apply_sig_if(name: Val, stub0: Val, ifm: Val, mod_: Val) -> Val {
     };
     let sname = (if al_truthy(isgenfn) { head(hdr).to_string() } else { (if symbolp(hdr) { hdr.to_string() } else { name }) });
     let rawptypes = nth(4, pr);
+    let _effok = xa_validate_fn_type_effs(
+        (if al_truthy(ret_ok) { cons(rawret, rawptypes) } else { rawptypes }),
+        effset
+    );
+    let cres = (if al_truthy(nth(2, sig)) { xa_parse_fn_cap_spec_in(nth(3, sig), effset) } else { None });
+    let fneffdecl = (if cres.is_none() { None } else { nth(1, cres) });
     let need_gen = if al_truthy(isgenfn) {
         isgenfn
     } else {
-        xa_xif_raw_has_param_p((if al_truthy(ret_ok) { cons(rawret, rawptypes) } else { rawptypes }), stypes)
+        if (!fneff.is_none()) {
+            true
+        } else {
+            if (!fneffdecl.is_none()) {
+                true
+            } else {
+                xa_xif_raw_has_param_p((if al_truthy(ret_ok) { cons(rawret, rawptypes) } else { rawptypes }), stypes)
+            }
+        }
     };
     let mod1 = xa_xif_record_xu(name, head(pu), xa_scan_record_fnmeta(sname, cons(tail(pu), head(pu)), runiq, None, mod_));
     let mod2 = xa_xif_put_extft(name, nth(1, pr), rtype, nth(2, pr), mod1);
@@ -7859,10 +8125,16 @@ pub fn xa_xif_apply_sig_if(name: Val, stub0: Val, ifm: Val, mod_: Val) -> Val {
         xa_xif_put_extft(sname, nth(1, pr), rtype, nth(2, pr), mod2)
     };
     let mod4 = xa_xif_record_gfn(name, rawptypes, rawret, ret_ok, fntps, need_gen, mod3);
-    if (sname == name) {
+    let mod5 = if (sname == name) {
         mod4
     } else {
         xa_xif_record_gfn(sname, rawptypes, rawret, ret_ok, fntps, need_gen, mod4)
+    };
+    let mod6 = xa_scan_record_fneff(name, fneff, fneffdecl, mod5);
+    if (sname == name) {
+        mod6
+    } else {
+        xa_scan_record_fneff(sname, fneff, fneffdecl, mod6)
     }
 }
 
@@ -8206,7 +8478,9 @@ pub fn xa_uxd_handle_compile_pre(forms: Val, req: Val, pfx: Val) -> Val {
     let contracts = nth(7, req);
     let trace_fn = nth(8, req);
     let prof = nth(10, req);
-    let no_tc = (!(xa_nth_safe(13, req)).is_none());
+    let tc_raw = xa_nth_safe(13, req);
+    let strict_tc = al_eq(tc_raw, sym("strict"));
+    let no_tc = ((!al_truthy(strict_tc)) && (!tc_raw.is_none()));
     let cspec = (if caps.is_none() { None } else { xa_parse_caps_spec(caps) });
     let tfn = (if (stringp(trace_fn) && (trace_fn.len() > 0)) { trace_fn } else { None });
     let cflags0 = if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) {
@@ -8214,20 +8488,22 @@ pub fn xa_uxd_handle_compile_pre(forms: Val, req: Val, pfx: Val) -> Val {
     } else {
         None
     };
-    let cflags = xa_cflags_with_no_tc(cflags0, no_tc);
+    let cflags = xa_cflags_with_tc(cflags0, no_tc, strict_tc);
     let packed = xa_compile_stream_opts3_pre(forms, pfx, shk, prof, pure, o2, cflags);
     let _ = xa_write_elf_raw(out_path, packed);
     concat("OK ", concat(head(packed).to_string(), "\n"))
 }
 
 /// Compile pre-macro-expanded forms for an `air-m4b` daemon request through the portable M4b pipeline (request caps,
-/// shake, -O2, contracts, trace and `--no-typecheck`, as the cold `alien --backend air-m4b` build) and write the ELF.
+/// shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold `alien --backend air-m4b` build) and write the ELF.
 // !caps: (!jit !try !fs)
 pub fn xa_uxd_handle_compile_air(forms: Val, req: Val) -> Val {
     let caps = nth(3, req);
     let trace_fn = nth(8, req);
     let tfn = (if (stringp(trace_fn) && (trace_fn.len() > 0)) { trace_fn } else { None });
-    let cmod = xa_air_prep_cmod_tc(forms, (if caps.is_none() { "all" } else { caps }), nth(4, req), nth(10, req), nth(5, req), nth(6, req), nth(7, req), tfn, true, (!(xa_nth_safe(13, req)).is_none()), true);
+    let tc_raw = xa_nth_safe(13, req);
+    let tc_mode = (if al_eq(tc_raw, sym("strict")) { sym("strict") } else { (if (!tc_raw.is_none()) { true } else { None }) });
+    let cmod = xa_air_prep_cmod_tc(forms, (if caps.is_none() { "all" } else { caps }), nth(4, req), nth(10, req), nth(5, req), nth(6, req), nth(7, req), tfn, true, tc_mode, true);
     let packed = xa_compile_air_m4b_cmod_elf(cmod, nth(10, req));
     let _ = xa_write_elf_raw(nth(2, req), packed);
     concat("OK ", concat(head(packed).to_string(), "\n"))
@@ -8290,7 +8566,7 @@ pub fn xa_uxd_compile_elf_reply(cfd: Val, req: Val, forms: Val, pfx: Val) -> Val
     }
 }
 
-/// Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional `no-tc`).
+/// Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
 pub fn xa_uxd_eval_parse(req: Val) -> Val {
     let rlen = xa_list_len(req);
     if ((!(rlen == 7)) && (!(rlen == 8))) {
@@ -8302,7 +8578,8 @@ pub fn xa_uxd_eval_parse(req: Val) -> Val {
         let caps = nth(4, req);
         let mb_raw = nth(5, req);
         let ms_raw = nth(6, req);
-        let no_tc = (!(xa_nth_safe(7, req)).is_none());
+        let tc_raw = xa_nth_safe(7, req);
+        let tc_mode = (if al_eq(tc_raw, sym("strict")) { sym("strict") } else { (if (!tc_raw.is_none()) { true } else { None }) });
         if stringp(fn_name).is_none() {
             cons(None, "bad eval fn name")
         } else if xa_uxd_eval_caps_ok_p(caps).is_none() {
@@ -8344,7 +8621,7 @@ pub fn xa_uxd_eval_parse(req: Val) -> Val {
                     (if caps.is_none() { "none" } else { caps }),
                     max_bytes,
                     max_steps,
-                    no_tc
+                    tc_mode
                 ]
             )
         }
@@ -8382,29 +8659,38 @@ pub fn xa_uxd_eval_worker() -> Val {
     xa_uxd_run_eval(read_line())
 }
 
-/// Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to check whether its optional 8th element requests `--no-typecheck`.
-pub fn xa_uxd_eval_no_tc_p(line: String) -> bool {
+/// Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`).
+pub fn xa_uxd_eval_tc_mode(line: String) -> Val {
     let pres = xa_std_parse_lisp_try(line);
     if (!(al_eq(al_at(pres, 0), sym("ok")))) {
         None
     } else {
         let parsed = al_at(pres, 1);
         if (pairp(head(parsed)) && tail(parsed).is_none() && al_eq(head(head(parsed)), sym("eval"))) {
-            (!(xa_nth_safe(7, head(parsed))).is_none())
+            let v = xa_nth_safe(7, head(parsed));
+            if al_eq(v, sym("strict")) {
+                sym("strict")
+            } else if (!v.is_none()) {
+                true
+            } else {
+                None
+            }
         } else {
             None
         }
     }
 }
 
+/// Inspect a raw daemon `(eval ...)` wire line to check whether its optional 8th element requests `--no-typecheck`.
+pub fn xa_uxd_eval_no_tc_p(line: String) -> bool {
+    al_eq(xa_uxd_eval_tc_mode(line), true)
+}
+
 /// Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
 // !caps: (!exec !net)
 pub fn xa_uxd_handle_eval(cfd: Val, line: String) -> Val {
-    let cmd = if al_truthy(xa_uxd_eval_no_tc_p(line)) {
-        "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker"
-    } else {
-        "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker"
-    };
+    let tcm = xa_uxd_eval_tc_mode(line);
+    let cmd = (if al_eq(tcm, sym("strict")) { "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --strict-types --call xa-uxd-eval-worker" } else { (if (!tcm.is_none()) { "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker" } else { "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker" }) });
     let res = sys_exec(vec!["/bin/sh", "-c", cmd], concat(line, "\n"));
     let out = head(tail(res));
     if ((head(res) == 0) && (out.len() > 0) && (out.len() <= 262144)) {
@@ -8927,7 +9213,8 @@ pub fn xa_build_user_ir_for_lean(forms: Val, o2: Val) -> Val {
     let uforms = xa_expand_user_macros(forms);
     let pforms = xa_prep_forms(uforms);
     let no_tc = xa_cli_no_typecheck_p();
-    let cflags = xa_cflags_with_no_tc(None, no_tc);
+    let strict_tc = xa_cli_strict_types_p();
+    let cflags = xa_cflags_with_tc(None, no_tc, strict_tc);
     let mod0a = xa_cmod_new();
     let xcmo2 = (if (al_truthy(o2) || (!cflags.is_none())) { vec![o2, None, None, cflags] } else { None });
     let mod0 = xa_cmod_upd(mod0a, _o2, xcmo2);
@@ -13392,9 +13679,9 @@ pub fn xa_air_drv_join_errs(errs: Val, acc: Val) -> Val {
     }
 }
 
-/// Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool) for AIR def reconstruction.
+/// Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool/pvec/future/tup/opt) for AIR def reconstruction.
 pub fn xa_air_type_code_to_sym(tc: Val) -> Val {
-    if (tc.is_none() || (tc == 0) || (tc == "bool") || (tc == "pvec")) {
+    if (tc.is_none() || (tc == 0) || (tc == "bool") || (tc == "pvec") || (tc == "future")) {
         None
     } else if (tc == 1) {
         sym("i64")
@@ -13402,7 +13689,11 @@ pub fn xa_air_type_code_to_sym(tc: Val) -> Val {
         if (((tc.len() >= 7) &&
                 ((&tc[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:")) ||
             ((tc.len() >= 4) &&
-                ((&tc[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:"))) {
+                ((&tc[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:")) ||
+            ((tc.len() >= 5) &&
+                ((&tc[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "tup:")) ||
+            ((tc.len() >= 5) &&
+                ((&tc[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:"))) {
             None
         } else {
             string_to_symbol(tc)
@@ -13873,13 +14164,16 @@ pub fn xa_air_shake_mod(mod_: Val, force_2: Val, std_roots: Val, keep_all_std_p:
 /// Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 // !caps: (!jit !io !try)
 pub fn xa_air_prep_cmod_opts(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val, no_std_hooks_p: Val) -> Val {
-    xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, xa_cli_no_typecheck_p(), None)
+    let no_tc = xa_cli_no_typecheck_p();
+    let strict_tc = xa_cli_strict_types_p();
+    let tc_mode = (if (al_truthy(no_tc) && al_truthy(strict_tc)) { panic!("{}", "CLI error: --strict-types cannot be combined with --no-typecheck") } else { (if al_truthy(no_tc) { true } else { (if al_truthy(strict_tc) { sym("strict") } else { None }) }) });
+    xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, None)
 }
 
-/// `xa-air-prep-cmod-opts` with an explicit `no-tc` instead of the process argv `--no-typecheck` (so it needs no `!io`)
-/// and `pre-p` for forms whose user macros are already expanded: the warm daemon passes both per request.
+/// `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
+/// instead of reading process argv (so it needs no `!io`), and `pre-p` for pre-macro-expanded forms.
 // !caps: (!jit !try)
-pub fn xa_air_prep_cmod_tc(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val, no_std_hooks_p: Val, no_tc: Val, pre_p: Val) -> Val {
+pub fn xa_air_prep_cmod_tc(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val, no_std_hooks_p: Val, tc_mode: Val, pre_p: Val) -> Val {
     let cspec = xa_parse_caps_spec(caps_str);
     let tfn = (if (stringp(trace_fn) && (trace_fn.len() > 0)) { trace_fn } else { None });
     let cflags0 = if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) {
@@ -13887,7 +14181,9 @@ pub fn xa_air_prep_cmod_tc(forms: Val, caps_str: Val, shk: Val, prof: Val, pure:
     } else {
         None
     };
-    let cflags = xa_cflags_with_no_tc(cflags0, no_tc);
+    let strict_tc = al_eq(tc_mode, sym("strict"));
+    let no_tc = ((!al_truthy(strict_tc)) && (!tc_mode.is_none()));
+    let cflags = xa_cflags_with_tc(cflags0, no_tc, strict_tc);
     let uforms = (if al_truthy(pre_p) { forms } else { xa_expand_user_macros(forms) });
     let has_user_std = (!(xa_prep_user_std_defs(uforms, None)).is_none());
     let hmask = xa_air_needed_hook_mask(uforms, no_std_hooks_p, has_user_std);

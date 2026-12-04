@@ -24,7 +24,7 @@
 (type Port i64)
 
 ;; Iterative AST-validator worklist item pairing a subexpression with its nesting depth.
-(type AstWorkItem (pair any i64))
+(type AstWorkItem (tuple any i64))
 
 ;; Explicit stack of pending `AstWorkItem` nodes for bounded AST validation.
 (type AstWorkStack (list AstWorkItem))
@@ -39,11 +39,11 @@
   (JitBye))
 
 ;; Pure 0-tag helpers
-;; Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
+;; Pushes vector elements paired with depth d as (tuple any i64) onto the traversal stack for ast-bounded-loop.
 (def- ast-push-vec ((v vec) (i i64) (n i64) (d i64) (stk AstWorkStack)) -> AstWorkStack
   (if (fx>= i n)
     stk
-    (ast-push-vec v (fx+ i 1) n d (cons (cons (at v i) d) stk))))
+    (ast-push-vec v (fx+ i 1) n d (cons (vec (at v i) d) stk))))
 
 ;; Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
 (def- ast-bounded-loop ((stk AstWorkStack) (rem i64) (max-depth i64)) -> bool
@@ -53,14 +53,14 @@
     (t
      (let* ((item (car stk))
             (rest (cdr stk))
-            (node (car item))
-            (d (cdr item)))
+            (node (at item 0))
+            (d (at item 1)))
        (cond
          ((fx> d max-depth) nil)
          ((pairp node)
           (ast-bounded-loop
-            (cons (cons (car node) (fx+ d 1))
-                  (cons (cons (cdr node) d) rest))
+            (cons (vec (car node) (fx+ d 1))
+                  (cons (vec (cdr node) d) rest))
             (fx- rem 1)
             max-depth))
          ((vecp node)
@@ -79,7 +79,7 @@
 
 ;; Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
 (def- ast-bounded-p (form (max-nodes i64) (max-depth i64)) -> bool
-  (ast-bounded-loop (list (cons form 0)) max-nodes max-depth))
+  (ast-bounded-loop (list (vec form 0)) max-nodes max-depth))
 
 ;; Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
 ;; so malformed requests are dropped before reaching the JIT sandbox.
@@ -103,9 +103,9 @@
         (rstrip-nl-loop s (fx- end 1))
         (sub s 0 end)))))
 
-;; Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
-(def- parse-port-pair ((p1 Port) (p2-raw Port)) -> Port
-  (if (fx= p2-raw p1) (if (fx< p1 31999) (fx+ p1 1) 20000) p2-raw))
+;; Returns a distinct (server-port, client-port) pair as multiple return values in 20000..31999.
+(def- parse-port-pair ((p1 Port) (p2-raw Port)) -> (values Port Port)
+  (values p1 (if (fx= p2-raw p1) (if (fx< p1 31999) (fx+ p1 1) 20000) p2-raw)))
 
 ;; Server & Client shell functions with explicit minimal effect tags
 ;; Receives validated JitReq messages, executes their AST inside a zero-cap sandbox (1 MiB / 100k steps),
@@ -168,8 +168,8 @@
        ((list rc _out err) (server-exit-error rc err))
        ((:after 20) (wait-srv-ready ready deadline))))))
 
-;; Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
-(def- mk-priv-dir () -> str !exec
+;; Attempts to create a private 0700 temp directory (umask 077), returning nil on failure.
+(def- try-mk-priv-dir () -> (? str) !exec
   (let* ((ex (sys-exec
                (list "/bin/sh" "-c"
                      "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/alien_tcp_srv.XXXXXXXX\"")
@@ -178,42 +178,60 @@
          (td (rstrip-nl-loop (nth 1 ex) (len (nth 1 ex)))))
     (if (and (fx= rc 0) (fx> (len td) 0) (fx= (at td 0) 47))
       td
+      nil)))
+
+;; Creates a private 0700 temp directory for staging the server script, narrowing (? str) or erroring.
+(def- mk-priv-dir () -> str !exec
+  (let ((td (try-mk-priv-dir)))
+    (if (not (null td))
+      td
       (error "failed to create private temp dir"))))
 
-;; Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
-(def- random-port () -> Port !exec
+;; Draws a random port in 20000..31999 from the kernel CSPRNG, returning nil on command failure.
+(def- try-random-port () -> (? Port) !exec
   (let* ((r (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))") ""))
          (out (rstrip-nl-loop (nth 1 r) (len (nth 1 r)))))
     (if (and (fx= (nth 0 r) 0) (fx> (len out) 0))
       (int out)
+      nil)))
+
+;; Random port in 20000..31999 from the kernel CSPRNG, narrowing (? Port) or erroring.
+(def- random-port () -> Port !exec
+  (let ((p (try-random-port)))
+    (if (not (null p))
+      p
       (error "no random port"))))
 
 ;; Report the launched server's exit status and stderr instead of a backend-specific client error.
 (def- server-exit-error ((rc i64) (err str))
   (error (cat "Remote JIT server exited (rc=" (str rc) "): " err)))
 
+;; Invokes a client callback against server and client ports while tracking its static effect set.
+(def- run-client-fn ((f (fn (Port Port) (list any) (!actors !net))) (p1 Port) (p2 Port)) -> (list any) (!actors !net)
+  (f p1 p2))
+
 ;; Runs the client only after the staged server has bound the listener, reporting early server exits cleanly.
-(def- run-demo ((compiler-bin str) (td str) (p1 Port) (p2 Port)) (!actors !io !net !fs !exec !try)
+(def- run-demo ((compiler-bin str) (td str) (p1 Port) (p2 Port)) -> (list any) (!actors !io !net !fs !exec !try)
   (let* ((srv-lp (cat td "/srv.aln"))
          (ready (cat td "/ready"))
          (_w (bytes-write-file (read-file "examples/remote_jit_tcp.aln") srv-lp 384))
          (_l (node-listen 2 p2))
          (_bg (spawn spawn-srv (list (self) compiler-bin srv-lp p1 ready)))
          (_wait (wait-srv-ready ready (+ (sys-time-ns) 10000000000)))
-         (attempt (xa-try (lambda () (run-client p1 p2)))))
+         (attempt (xa-try (lambda () -> (list any)
+                            (run-client-fn (lambda ((sp Port) (cp Port)) -> (list any) (run-client sp cp)) p1 p2)))))
     (recv-match
       ((list rc _out err) (if (fx= rc 0) nil (server-exit-error rc err)))
       ((:after 2000) nil))
     (if (eq (at attempt 0) 'ok) (at attempt 1) (error (at attempt 1)))))
 
 ;; Orchestrates the two-process demo and removes its private staging directory on success or error.
-(def demo ((compiler-bin str)) (!actors !io !net !fs !exec !try)
-  (let* ((p1 (random-port))
-         (p2 (parse-port-pair p1 (random-port)))
-         (td (mk-priv-dir))
-         (res (xa-try (lambda () (run-demo compiler-bin td p1 p2))))
-         (cleanup (sys-exec (list "/bin/rm" "-rf" "--" td) "")))
-    (cond
-      ((not (eq (at res 0) 'ok)) (error (at res 1)))
-      ((not (fx= (car cleanup) 0)) (error (cat "Could not remove remote JIT scratch directory: " td)))
-      (t (at res 1)))))
+(def demo ((compiler-bin str)) -> (list any) (!actors !io !net !fs !exec !try)
+  (bind ((p1 Port) (p2 Port)) (parse-port-pair (random-port) (random-port))
+    (let* ((td (mk-priv-dir))
+           (res (xa-try (lambda () -> (list any) (run-demo compiler-bin td p1 p2))))
+           (cleanup (sys-exec (list "/bin/rm" "-rf" "--" td) "")))
+      (cond
+        ((not (eq (at res 0) 'ok)) (error (at res 1)))
+        ((not (fx= (car cleanup) 0)) (error (cat "Could not remove remote JIT scratch directory: " td)))
+        (t (at res 1))))))

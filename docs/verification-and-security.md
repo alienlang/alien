@@ -122,7 +122,7 @@ Rust is widely respected for compile-time safety, and its borrow checker genuine
 | Array / vector bounds without runtime panics | Runtime bounds checks panic on out-of-bounds access | Provable in-bounds indexing via `requires` / refinements ([`set_len_spec`](../bench/verify/contracts_demo.lean#L1064), [`ref_set_same_spec`](../bench/verify/contracts_demo.lean#L1078)) with zero runtime panic |
 | Arbitrary postconditions & business invariants | Runtime `assert!` / `debug_assert!` or unit tests only | Automatically proved for **all inputs** via `--verify-native` or Lean 4 (`0 sorry`) |
 | Termination of recursive functions | Not checked (infinite loops compile) | Kernel-checked via `(decreases ...)` ([`countdown_spec`](../bench/verify/contracts_demo.lean#L1111)) |
-| Proof-carrying optimizer rewrites | Trusted LLVM backend (miscompilations are unchecked) | 53/53 E-graph laws kernel-checked + live Lean 4 [`AlienOptCert`](../tools/xa_opt.aln#L6855) certificates |
+| Proof-carrying optimizer rewrites | Trusted LLVM backend (miscompilations are unchecked) | 53/53 E-graph laws kernel-checked + live Lean 4 [`AlienOptCert`](../tools/xa_opt.aln#L7089) certificates |
 | Direct 1-to-1 Lean 4 extraction | Requires heavy external translation pipelines (e.g. Charon/Aeneas) and ownership modeling | Built into the compiler (`~4–6 ms`, zero Mathlib) |
 
 ### Real Extracted Theorems in This Repository
@@ -184,13 +184,14 @@ build/alien-lean --self-test
 - `match` expressions -> native Lean 4 **`match`**
 - [`par-let`](api-reference.md#zero-capability-pure-concurrency) -> direct pure Lean 4 extraction
 - Typed scalar `def` -> native **`_typed`** Lean definitions
-- `(type ...)` aliases (cycle-checked and arity-checked expansion), explicit function-level type parameters `(def (name a b) ...)`, parameterized/unique containers `(pvec T)`, `(!vec T)`, `(!map K V)`, and `(fn (A ...) R)` type validation (rejecting nested `!` and invalid type arguments)
-- Safe stdlib helpers: [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) ([`aMapGetOr`](../tools/xa_lean.aln#L3078) + [`aMapGetOrList_remove_ne`](../tools/xa_lean.aln#L3109) with key-safety and NaN guards), [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) ([`aVecGetOr`](../tools/xa_lean.aln#L3140) with an [`aUnmodelled`](../tools/xa_lean.aln#L2892) ADT-tag guard), and [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) ([`aListHeadOr`](../tools/xa_lean.aln#L3042))
+- `(type ...)` aliases (cycle-checked and arity-checked expansion), explicit function-level type and effect parameters `(def (name a b !e) ...)`, parameterized/unique containers `(pvec T)`, `(!vec T)`, `(!map K V)`, and 3-arg `(fn (A ...) R eff)` type validation (rejecting nested `!`, undeclared `!e`, `!e` in `struct`/`data`/`type` headers, and invalid type arguments)
+- Nullable `(? T)` (collapsing `(? (? T))`, `AVal` runtime guards), fixed-arity `(tuple T1 T2 ...)` (`AVal.vec` exact length `N` guard), statically checked `(values T1 T2 ...)` and typed `bind`/`mv-let` (enforcing single-value vs multi-value boundaries and `AVal` guards; rejecting `!` unique binders), and typed `lambda` (`AVal` parameter and return guards with distinct closure tags; rejecting `!` unique params/returns)
+- Safe stdlib helpers: [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) ([`aMapGetOr`](../tools/xa_lean.aln#L3506) + [`aMapGetOrList_remove_ne`](../tools/xa_lean.aln#L3537) with key-safety and NaN guards), [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) ([`aVecGetOr`](../tools/xa_lean.aln#L3572) with an [`aUnmodelled`](../tools/xa_lean.aln#L3316) ADT-tag guard), and [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) ([`aListHeadOr`](../tools/xa_lean.aln#L3470))
 - Inline refinements and `requires`/`ensures`/`decreases` -> auto-discharged **`termination_by`** + **`theorem <fn>_spec`**
 - Enforces **lexical hygiene**, **value-position effect blocking**, and **contract domain checking**.
 - On Workload 5 ([`bench/verify/`](../bench/verify/)), Alien requires **5.09x less handwritten proof LOC** and **53x fewer hypotheses** than C11 (`101 LOC / 1 hypothesis / 0 hazards` vs C11 `514 LOC / 53 hypotheses / 967 hazards` across 7 universal theorems).
 
-*(CLI note: `--verify`, `--verify-native`, and `--lean` all reject `--no-typecheck`, `--target aarch64-linux`, `--backend gas`, and `--backend air*` fail-closed; `--verify` and `--verify-native` also reject `--aln-manifest`, non-`none` `--caps`, and `--opt-laws` because custom uncertified rewrite laws cannot be kernel-certified, and `--verify` additionally rejects `--xao-cache`.)*
+*(CLI note: `--verify` and `--verify-native` compose cleanly with `--strict-types` to enforce complete user annotations before formal verification; `--verify`, `--verify-native`, and `--lean` all reject `--no-typecheck`, `--target aarch64-linux`, `--backend gas`, and `--backend air*` fail-closed; `--verify` and `--verify-native` also reject `--aln-manifest`, non-`none` `--caps`, and `--opt-laws` because custom uncertified rewrite laws cannot be kernel-certified, and `--verify` additionally rejects `--xao-cache`.)*
 
 ### Model-Fidelity Policy
 
@@ -200,12 +201,12 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - Where the compiled runtime traps (type errors, out-of-range indices, division by zero, BigInt operands to `fx*` operations), the Lean 4 model returns an arbitrary total value.
    - A proven theorem therefore means: *"if the compiled program returns a value, it is this one."*
 2. **Exact value equality where the runtime returns**:
-   - **Symbols**: Interned with **ASCII-only case folding** (e.g. `(sym "ABC")` evaluates to `abc`). [`aPrint`](../tools/xa_lean.aln#L3536) / [`aSymRepr`](../tools/xa_lean.aln#L3523) escapes float-like and special symbols identically to the runtime [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) printer.
+   - **Symbols**: Interned with **ASCII-only case folding** (e.g. `(sym "ABC")` evaluates to `abc`). [`aPrint`](../tools/xa_lean.aln#L4033) / [`aSymRepr`](../tools/xa_lean.aln#L4019) escapes float-like and special symbols identically to the runtime [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) printer.
    - **String-to-int parsing**: `int` matches the runtime's lenient arbitrary-precision parser (`(int "12abc")` is `12`, `(int "abc")` is `0`).
    - **Compound `str`**: `str` on compound values matches the runtime printer (`(str (list 1 "a"))` is `"(1 \"a\")"`).
 3. **Kernel-opaque `aUnmodelled` and `aUtdInt` constants**:
-   - Results the Lean model cannot faithfully represent, specifically a `sub` that splits a UTF-8 byte sequence (where the runtime returns raw bytes), the printed form of a float, `NaN` equality/map lookups, or `at` on a map, evaluate to the kernel-opaque constant **[`aUnmodelled`](../tools/xa_lean.aln#L2892)**.
-   - Arithmetic on two unvalidated integer payloads (e.g. generic ADT payloads or container elements where float operands would not trap at runtime) lowers through **[`aUtdInt`](../tools/xa_lean.aln#L2896)** (built on [`aUnmodelled`](../tools/xa_lean.aln#L2892)) so no unsound integer identity can be proved over unvalidated payloads.
+   - Results the Lean model cannot faithfully represent, specifically a `sub` that splits a UTF-8 byte sequence (where the runtime returns raw bytes), the printed form of a float, `NaN` equality/map lookups, or `at` on a map, evaluate to the kernel-opaque constant **[`aUnmodelled`](../tools/xa_lean.aln#L3316)**.
+   - Arithmetic on two unvalidated integer payloads (e.g. generic ADT payloads or container elements where float operands would not trap at runtime) lowers through **[`aUtdInt`](../tools/xa_lean.aln#L3320)** (built on [`aUnmodelled`](../tools/xa_lean.aln#L3316)) so no unsound integer identity can be proved over unvalidated payloads.
    - No Lean theorem can prove or refute a concrete value for `aUnmodelled`.
    - Compiled `#eval` of an `aUnmodelled` value yields the `Inhabited` default `nil`, which **must not be read as the program result**.
    - The differential fuzzer ([`alien-fuzz`](../tools/xa_fuzz.aln) `--lean-oracle`) only generates integer/ADT programs, so its `decide`-based oracle never reaches `aUnmodelled`; a hand-written oracle theorem touching `aUnmodelled` simply fails to prove.
@@ -213,8 +214,9 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - `(values ...)` returning anything other than one value outside a direct `bind` producer.
    - Contracts over string or symbol operations.
    - **Float literals** anywhere in a program (parse error: `"not modelled"`).
-   - **All [`f64-vec-*`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23) operations, plus [`f32-vec-dot`](api-reference.md#packed-8-wide-avx2-f32-vec-10) and [`f32-vec-sum`](api-reference.md#packed-8-wide-avx2-f32-vec-10)** (fail closed as `"forbidden impure form"`; the predicate [`f64-vecp`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23) itself is accepted and maps to [`aF64VecP`](../tools/xa_lean.aln#L3057) over [`AVal.f64vec`](../tools/xa_lean.aln#L2834)).
-   - **[`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) and [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)** (fail closed as `"disallowed or unmodeled op"`; `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via [`aMapGetOr`](../tools/xa_lean.aln#L3078), [`aVecGetOr`](../tools/xa_lean.aln#L3140), and [`aListHeadOr`](../tools/xa_lean.aln#L3042)).
+   - **All [`f64-vec-*`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23) operations, plus [`f32-vec-dot`](api-reference.md#packed-8-wide-avx2-f32-vec-10) and [`f32-vec-sum`](api-reference.md#packed-8-wide-avx2-f32-vec-10)** (fail closed as `"forbidden impure form"`; the predicate [`f64-vecp`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23) itself is accepted and maps to [`aF64VecP`](../tools/xa_lean.aln#L3485) over [`AVal.f64vec`](../tools/xa_lean.aln#L3250)).
+   - **[`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) and [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)** (fail closed as `"disallowed or unmodeled op"`; `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via [`aMapGetOr`](../tools/xa_lean.aln#L3506), [`aVecGetOr`](../tools/xa_lean.aln#L3572), and [`aListHeadOr`](../tools/xa_lean.aln#L3470)).
+   - **`future` / `(future T)` / `force` and concrete impure `(fn (...) R !cap)` function types** (syntax is validated, then rejected fail-closed as impure concurrency or effectful function types in pure Lean extraction; pure effect-polymorphic instantiations with `!e = ()` are validated cleanly).
    - **Asymmetric `or`-patterns** and trailing/nested catch-all `match` arms over unvalidated ADT/struct payloads (fail closed in both `alien-lean` and `alien-verify`).
    - Programs whose result depends on **`eq` of two BigInts or heap values** (`eq` on heap objects is implementation-defined pointer identity; use `equal` instead).
    - **Functions used as bare values**: Call a zero-argument function explicitly with `(f)`.
@@ -231,7 +233,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 - **512 Lean 4.36.0 kernel-checked security and guarantee theorems** (`0 sorry`, `0 sorryAx`).
 - **`53/53` audited E-graph laws** verified live against [`alien_opt_rules.lean`](../bench/verify/alien_opt_rules.lean) via [`opt_law_obligations.aln`](../bench/verify/opt_law_obligations.aln).
 - **Live IR gate**: Verifies live compiler IR CFG and GC-root invariants (covers the legacy code generator; AIR-H/AIR-L/MIR CFG/SSA/P1/R1–R4 invariants are machine-checked by [`alien-ir-verify`](../tools/xa_ir_verify.aln) `--air`, and AIR lowering/selection is differentially tested).
-- **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/xa_opt.aln#L6855) optimization certificates emitted by `alien-opt --emit-lean-proof`.
+- **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/xa_opt.aln#L7089) optimization certificates emitted by `alien-opt --emit-lean-proof`.
 - **Live `seccomp-bpf` Bytecode Parity gate**: Verifies emitted 35-instruction `seccomp-bpf` filter bytecode matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L3221)**.
 - **Live CFG/Encoder gates**: Cross-checks encoder opcode sizing (`9,569` checks) and ELF64 vs GAS encoding (`9,541/9,541` exact match) across opcodes `0..176` (core `0..139`, R5 `140..150`, SHA-NI/SSE/SSSE3 `151..160`, VEX scalar FMA/zeroing `161..163`, and AIR SIMD `164..176`).
 
@@ -254,9 +256,9 @@ build/alien-verify --self-test
 ### Architecture & Checks
 
 - **Untrusted solver + independent kernel**: An untrusted solver combining **linear integer arithmetic (LIA)**, **congruence closure (CC)**, and **polynomial reasoning** produces proof objects that are independently checked by a small trusted kernel.
-- **Wave 1 + Wave 2 typing & safe stdlib support**: Expands `(type ...)` aliases with capture-avoiding substitution and cycle detection, verifies polymorphic `(def (name a b) ...)` functions by binding type parameters to opaque `(tparam . sym)` kinds, distinguishes `(pvec T)` from flat `(vec T)` via a dedicated kind, and emits sound verification conditions for all 6 safe stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`).
+- **Full typing, effect & safe stdlib support**: Expands `(type ...)` aliases with capture-avoiding substitution and cycle detection; verifies polymorphic and effect-polymorphic `(def (name a b !e) ...)` functions by separating type parameters `(tparam . sym)` from effect parameters and validating 3-arg `(fn (A ...) R eff)`; distinguishes `(pvec T)` from flat `(vec T)`; models nullable `(? T)` (collapsing `(? (? T))`, sound flow narrowing, and fix61 guards), fixed-arity `(tuple T1 T2 ...)` (sound `vec-len == N` and safe `vec-ref` VCs), `(values T1 T2 ...)` with typed `bind`/`mv-let`, and typed `lambda` (rejecting `!` unique annotations on `bind`/`lambda`); fails closed on `future` / `(future T)` / `force` as impure concurrency; and emits sound verification conditions for all 6 safe stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`).
 - **Properties checked**: Purity, static capabilities, types, `match` exhaustiveness, `requires`/`ensures` contracts, termination (`decreases`), algebraic laws, and optimizer equivalence (`--equiv-orig`).
-- **CLI requirements**: Requires `--caps none` (or omitted), built-in optimizer laws only (disallows `--opt-laws`), a single `--file` (no `--aln-manifest`), rejects `--no-typecheck` (fail-closed), and disallows `--backend gas` or `--backend air*`.
+- **CLI requirements**: Requires `--caps none` (or omitted), built-in optimizer laws only (disallows `--opt-laws`), a single `--file` (no `--aln-manifest`), composes cleanly with `--strict-types`, rejects `--no-typecheck` (fail-closed), and disallows `--backend gas` or `--backend air*`.
 
 ---
 
@@ -279,12 +281,12 @@ build/alien --file app.aln --opt --opt-stats --bin build/app
 ### Certified Built-in Rewrites & Safety Guarantees
 
 - **53 formally certified `eq`-safe built-in laws**: Verified live against [`alien_opt_rules.lean`](../bench/verify/alien_opt_rules.lean) via [`opt_law_obligations.aln`](../bench/verify/opt_law_obligations.aln) (53/53 unchanged across Wave 1 + Wave 2 additions).
-- **Typing & safe stdlib handling**: Preserves `(type ...)` declarations and explicit `(def (name a b) ...)` polymorphic headers, recognizes `(pvec T)`, `(!vec T)`, `(!map K V)`, and `(fn (A ...) R)` types, and classifies all 6 safe stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`) as **pure non-total** operations so they are never dropped or reordered across potential traps while remaining eligible for sound pure rewrites.
+- **Typing & safe stdlib handling**: Preserves `(type ...)` declarations, explicit `(def (name a b !e) ...)` polymorphic and effect-polymorphic headers, typed `lambda` and `bind`/`mv-let` annotations, nullable `(? T)`, fixed-arity `(tuple ...)`, parameterized `(future T)`, `(values ...)`, `(pvec T)`, `(!vec T)`, `(!map K V)`, and 3-arg `(fn (A ...) R eff)` types, and classifies all 6 safe stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`) as **pure non-total** operations so they are never dropped or reordered across potential traps while remaining eligible for sound pure rewrites.
 - **Optimization passes**: Greedy-trap escape, `fx*` strength reduction, dead-branch elimination, and stream fusion.
 - **Inter-procedural side-effect guards**: Prevents hoisting, reordering, or eliminating effectful expressions.
 - **Macro-calling functions untouched**: Because `alien-opt` operates on pre-expansion source, any `def`/`def-` that calls macros is left untouched.
 - **Zero `f64` rewrites**: All arithmetic laws require proven fixnum/integer operands, and the constant folder only folds integers. `0.0` and `-0.0` are kept distinct, and float literals are printed back verbatim as literals.
-- **Live Lean 4 certificates (`--emit-lean-proof`)**: Emits an [`AlienOptCert`](../tools/xa_opt.aln#L6855) Lean 4 proof artifact checkable by the Lean 4 kernel (automatically invoked and checked during `alien --verify --opt`).
+- **Live Lean 4 certificates (`--emit-lean-proof`)**: Emits an [`AlienOptCert`](../tools/xa_opt.aln#L7089) Lean 4 proof artifact checkable by the Lean 4 kernel (automatically invoked and checked during `alien --verify --opt`).
 
 ### Custom Agent Laws (`--opt-laws` / `--laws`)
 
@@ -318,7 +320,16 @@ Every `def` or `def-` with zero effect annotations is pure. Side effects require
 | `!actors` | `actors` | Actor concurrency ([`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`send`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`recv`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`recv-timeout`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`monitor`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`self`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) |
 | `!jit` | `jit` | In-process JIT & sandboxes ([`xa-jit-call`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4), [`xa-jit-sandbox*`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4)) |
 | `!try` | `try` | Error trapping ([`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)); **independent of `jit`** |
-| `!dyn` | *(annotation only)* | Required for first-class effectful closures and indirect calls to effectful functions |
+| `!dyn` | *(annotation only)* | Required only for dynamic effectful closures/indirect calls not statically bounded by an effect-annotated or effect-polymorphic `(fn (A ...) R eff)` type |
+
+### Effect-Annotated & Effect-Polymorphic Function Types (Static Capabilities Without `!dyn`)
+
+Higher-order functions no longer need `!dyn` to accept effectful callbacks safely:
+
+- **Guaranteed pure callbacks**: `(fn (A ...) R ())` or `(fn (A ...) R !pure)` statically rejects any effectful function or closure argument.
+- **Concrete capability bounds**: `(fn (A ...) R !io)` or `(fn (A ...) R (!io !fs))` permits pure callbacks or callbacks whose effects are a subset of the declared capabilities, while requiring the caller to hold those capabilities.
+- **Effect polymorphism**: Declaring an effect variable `!e` in `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)` propagates `f`'s exact capabilities to each call site statically. Pure callers instantiate `!e = ()` (passing `--caps none`), and effectful callers check `f`'s capabilities against their own declared caps and module `--caps` ceiling, including across separate `.xao` units via `XIF1`.
+- **Legacy gradual interop**: Existing 2-argument `(fn (A ...) R)` signatures retain gradual effect compatibility.
 
 ### Static & Cross-Module Enforcement
 
@@ -360,7 +371,7 @@ build/alien --jit-aln untrusted.aln --safe-jit --timeout-ms 5000 --run entry
 ### Tier 1: Hardened In-Process Sandbox (`xa-jit-sandbox` / `xa-jit-sandbox-stats` / `--sandbox`)
 
 - **Strict W^X**: JIT code pages are never simultaneously writable and executable.
-- **Hard fuel metering (`max-steps`)**: Enforces a strict execution step budget (CLI default `1,000,000`), including **BigInt** and **SHA-256** metering, plus **[`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map)** charging **4 fuel units per key** upfront for HAMT traversal and running the sandbox's own fuel-metered, stack-guarded [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1329) copy. Every O(n) runtime walk is charged in proportion to its size on both the legacy and portable runtimes, including map-key hashing (strings, slices, BigInts, maps and shared vector DAGs), structural `equal` on maps and packed vectors, and BigInt `=`/`<`/`>` comparisons.
+- **Hard fuel metering (`max-steps`)**: Enforces a strict execution step budget (CLI default `1,000,000`), including **BigInt** and **SHA-256** metering, plus **[`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map)** charging **4 fuel units per key** upfront for HAMT traversal and running the sandbox's own fuel-metered, stack-guarded [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1327) copy. Every O(n) runtime walk is charged in proportion to its size on both the legacy and portable runtimes, including map-key hashing (strings, slices, BigInts, maps and shared vector DAGs), structural `equal` on maps and packed vectors, and BigInt `=`/`<`/`>` comparisons.
 - **Cumulative memory limit (`max-bytes`)**: Bounds cumulative allocations across the **nursery + oldgen + `with-arena`** (CLI defaults: `4,194,304` bytes for `--sandbox`/`--safe-jit`, `1,048,576` bytes for `--eval-fast`).
 - **Isolated sandbox stack**: Runs on a dedicated **16 MiB `mmap`** stack.
 - **Pre- and post-macro AST/expansion budgets**: Caps input and expanded ASTs at **`<= 10,000` pre-expansion**, **`<= 20,000` post-expansion**, and **`<= 64` `or`-branches**.

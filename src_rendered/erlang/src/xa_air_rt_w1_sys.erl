@@ -156,7 +156,8 @@ xa_air_rt_w1s_data() ->
     [data, "rt_d_w1s_fl_profj", "string", "--profile-json"],
     [data, "rt_d_w1s_fl_sbw", "string", "--sandbox-worker"],
     [data, "rt_d_w1s_fl_compd", "string", "--compile-daemon"],
-    [data, "rt_d_w1s_fl_notc", "string", "--no-typecheck"]
+    [data, "rt_d_w1s_fl_notc", "string", "--no-typecheck"],
+    [data, "rt_d_w1s_fl_strict", "string", "--strict-types"]
 ]).
 
 %% Returns Wave 1 System closure allocation, funcall/apply (with >1030-arg streaming fast paths),
@@ -10572,6 +10573,7 @@ xa_air_rt_w1s_cli_routines() ->
             ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_sbw"]], 0], [ret, 1]],
             ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_compd"]], 0], [ret, 1]],
             ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_notc"]], 0], [ret, 1]],
+            ['if', ['!=', [call, "rt_cli_cstr_eq_str", arg, [data, "rt_d_w1s_fl_strict"]], 0], [ret, 1]],
             [ret, 0]
         ],
         [

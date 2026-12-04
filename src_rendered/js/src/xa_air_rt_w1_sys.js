@@ -165,7 +165,8 @@ function xaAirRtW1sData() {
       [sym("data"), "rt_d_w1s_fl_profj", "string", "--profile-json"],
       [sym("data"), "rt_d_w1s_fl_sbw", "string", "--sandbox-worker"],
       [sym("data"), "rt_d_w1s_fl_compd", "string", "--compile-daemon"],
-      [sym("data"), "rt_d_w1s_fl_notc", "string", "--no-typecheck"]
+      [sym("data"), "rt_d_w1s_fl_notc", "string", "--no-typecheck"],
+      [sym("data"), "rt_d_w1s_fl_strict", "string", "--strict-types"]
     ]
   );
 }
@@ -16747,6 +16748,15 @@ function xaAirRtW1sCliRoutines() {
       [
         sym("if"),
         [sym("!="), [sym("call"), "rt_cli_cstr_eq_str", sym("arg"), [sym("data"), "rt_d_w1s_fl_notc"]], 0n],
+        [sym("ret"), 1n]
+      ],
+      [
+        sym("if"),
+        [
+          sym("!="),
+          [sym("call"), "rt_cli_cstr_eq_str", sym("arg"), [sym("data"), "rt_d_w1s_fl_strict"]],
+          0n
+        ],
         [sym("ret"), 1n]
       ],
       [sym("ret"), 0n]

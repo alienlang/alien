@@ -38,6 +38,11 @@
           encode-batch)
   (import exp.json :as json)
 
+  (type FrameResult (pair bool (map str any)))
+  (type CheckResult (pair bool (? str)))
+  (type EncodeResult (pair bool str))
+  (type BatchEncodeResult (pair bool any))
+
   ;; ---------------------------------------------------------------------------
   ;; Standard JSON-RPC 2.0 error codes
   ;; ---------------------------------------------------------------------------
@@ -98,7 +103,7 @@
     (valid-json-int-with-limit-p v nil))
 
   ;; Tail-recursively verifies container nesting depth (<= max-depth) and exact integer digit bounds (<= 4300) across vecs and maps.
-  (def- check-payload-loop (work (max-depth i64) lim)
+  (def- check-payload-loop (work (max-depth i64) lim) -> CheckResult
     (if (null work)
       (cons t nil)
       (let* ((item (car work))
@@ -143,7 +148,7 @@
                (check-payload-loop (cons (vec 'val (get m (car ks)) d) (cons (vec 'map m (cdr ks) d) rest)) max-depth lim))))))))
 
   ;; Validates that val fits within max-depth nested JSON containers and exp.json's 4300-digit integer limit.
-  (def- check-json-payload (val (max-depth i64))
+  (def- check-json-payload (val (max-depth i64)) -> CheckResult
     (check-payload-loop (list (vec 'val val 0)) max-depth nil))
 
   ;; Validates an id already decoded by exp.json/parse (where integer literals are already bounded to <= 4300 digits).
@@ -180,7 +185,7 @@
     (if (null v) 'json-null v))
 
   ;; Constructs a structured protocol error return pair carrying code, message, and safe id.
-  (def- proto-err ((code i64) (msg str) safe-id)
+  (def- proto-err ((code i64) (msg str) safe-id) -> FrameResult
     (cons nil (map "code" code "message" msg "id" safe-id)))
 
   ;; Validates an already-decoded JSON-RPC 2.0 response error object requiring an exact integer code and string message.
@@ -203,7 +208,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Validates and classifies a JSON-RPC 2.0 request or notification object carrying "method".
-  (def- parse-method-frame ((obj map) (has-id bool) safe-id)
+  (def- parse-method-frame ((obj map) (has-id bool) safe-id) -> FrameResult
     (if (or (has obj "result") (has obj "error"))
       (proto-err (err-invalid-request) "frame cannot contain both method and result/error" safe-id)
       (let ((m (get obj "method")))
@@ -228,7 +233,7 @@
                                "raw" obj))))))))))
 
   ;; Validates and classifies a JSON-RPC 2.0 response object carrying "result" or "error".
-  (def- parse-response-frame ((obj map) (has-id bool) safe-id)
+  (def- parse-response-frame ((obj map) (has-id bool) safe-id) -> FrameResult
     (cond
       ((not has-id)
        (proto-err (err-invalid-request) "response frame must include id" 'json-null))
@@ -252,7 +257,7 @@
        (proto-err (err-invalid-request) "response error must be an object with integer code and string message" safe-id))))
 
   ;; Validates one already-decoded JSON value as a single JSON-RPC 2.0 object frame (checking id once).
-  (def- validate-object-frame (val)
+  (def- validate-object-frame (val) -> FrameResult
     (if (not (mapp val))
       (proto-err (err-invalid-request) "JSON-RPC frame must be a JSON object" 'json-null)
       ;; Decoded JSON null is a sentinel symbol, so nil unambiguously means an absent member.
@@ -280,7 +285,7 @@
 
   ;; Parses and strictly validates one single-object JSON-RPC 2.0 frame, rejecting batch arrays.
   ;; Returns (cons t frame-map) on success or (cons nil error-map) with -32700 or -32600 and safe id.
-  (def parse-single-frame ((line str))
+  (def parse-single-frame ((line str)) -> FrameResult
     (let ((pr (json/parse line)))
       (if (null (car pr))
         (proto-err (err-parse) (cat "JSON parse error: " (cdr pr)) 'json-null)
@@ -288,7 +293,7 @@
 
   ;; Parses and validates one JSON-RPC 2.0 frame string (single object or non-empty batch array).
   ;; Returns (cons t frame-map) on success or (cons nil error-map) with -32700 or -32600 and safe id.
-  (def parse-frame ((line str))
+  (def parse-frame ((line str)) -> FrameResult
     (let ((pr (json/parse line)))
       (if (null (car pr))
         (proto-err (err-parse) (cat "JSON parse error: " (cdr pr)) 'json-null)
@@ -311,7 +316,7 @@
 
   ;; Validates and encodes a JSON-RPC 2.0 request frame as a single JSON line; omits "params" when nil or 'json-null.
   ;; Enforces <= 127 nested containers on params (total frame depth <= 128) and returns (cons t str) or (cons nil err).
-  (def try-encode-request (id method params)
+  (def try-encode-request (id method params) -> EncodeResult
     (cond
       ((not (valid-id-p id))
        (cons nil "invalid JSON-RPC request id (expected number within 4300 digits, string, or null)"))
@@ -325,13 +330,13 @@
       (t
        (let ((pchk (check-json-payload params 127)))
          (if (null (car pchk))
-           pchk
+           (cons nil (or (cdr pchk) "invalid JSON-RPC params"))
            (let ((id-json (json/stringify (normalize-id id))))
              (cons t (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"method\":" (json/quote-str method) ",\"params\":" (json/stringify params) "}"))))))))
 
   ;; Validates and encodes a JSON-RPC 2.0 notification frame (no id); omits "params" when nil or 'json-null.
   ;; Enforces <= 127 nested containers on params (total frame depth <= 128) and returns (cons t str) or (cons nil err).
-  (def try-encode-notification (method params)
+  (def try-encode-notification (method params) -> EncodeResult
     (cond
       ((not (stringp method))
        (cons nil "JSON-RPC notification method must be a string"))
@@ -342,23 +347,23 @@
       (t
        (let ((pchk (check-json-payload params 127)))
          (if (null (car pchk))
-           pchk
+           (cons nil (or (cdr pchk) "invalid JSON-RPC params"))
            (cons t (cat "{\"jsonrpc\":\"2.0\",\"method\":" (json/quote-str method) ",\"params\":" (json/stringify params) "}")))))))
 
   ;; Validates and encodes a JSON-RPC 2.0 success response frame as a single JSON line.
   ;; Enforces <= 127 nested containers on result (total frame depth <= 128) and returns (cons t str) or (cons nil err).
-  (def try-encode-result (id result)
+  (def try-encode-result (id result) -> EncodeResult
     (if (not (valid-id-p id))
       (cons nil "invalid JSON-RPC response id (expected number within 4300 digits, string, or null)")
       (let ((rchk (check-json-payload result 127)))
         (if (null (car rchk))
-          rchk
+          (cons nil (or (cdr rchk) "invalid JSON-RPC result"))
           (let ((id-json (json/stringify (normalize-id id))))
             (cons t (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"result\":" (json/stringify result) "}")))))))
 
   ;; Validates and encodes a JSON-RPC 2.0 error response frame, coercing invalid ids to null per section 5.
   ;; Returns (cons t encoded-str) on success or (cons nil err-msg) on invalid code or non-string message.
-  (def try-encode-error (id code message)
+  (def try-encode-error (id code message) -> EncodeResult
     (cond
       ((not (valid-error-code-p code))
        (cons nil "JSON-RPC error code must be an exact integer within 4300 digits"))
@@ -371,7 +376,7 @@
 
   ;; Validates and encodes a JSON-RPC 2.0 error response frame with "data", coercing invalid ids to null per section 5.
   ;; Enforces <= 126 nested containers on data (total frame depth <= 128) and returns (cons t str) or (cons nil err).
-  (def try-encode-error-data (id code message data)
+  (def try-encode-error-data (id code message data) -> EncodeResult
     (cond
       ((not (valid-error-code-p code))
        (cons nil "JSON-RPC error code must be an exact integer within 4300 digits"))
@@ -380,7 +385,7 @@
       (t
        (let ((dchk (check-json-payload data 126)))
          (if (null (car dchk))
-           dchk
+           (cons nil (or (cdr dchk) "invalid JSON-RPC error data"))
            (let* ((safe-id (if (valid-id-p id) (normalize-id id) 'json-null))
                   (id-json (json/stringify safe-id)))
              (cons t (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-json ",\"error\":{\"code\":" (str code) ",\"message\":" (json/quote-str message) ",\"data\":" (json/stringify data) "}}"))))))))
@@ -411,7 +416,7 @@
 
   ;; Validates and encodes a proper list of pre-encoded single-line JSON-RPC object frames into a JSON batch array.
   ;; Returns (cons t nil) when empty (no wire response per section 6), (cons t "[...]") on success, or (cons nil err-msg).
-  (def try-encode-batch (frames)
+  (def try-encode-batch (frames) -> BatchEncodeResult
     (cond
       ((null frames) (cons t nil))
       ((not (string-list-p frames))
@@ -457,7 +462,7 @@
 
   ;; Encodes a proper list of pre-encoded single-line JSON-RPC object frames into a JSON batch array, returning nil if empty.
   ;; Raises an error if frames is not a proper list of valid single-line JSON-RPC object frame strings.
-  (def encode-batch (frames)
+  (def encode-batch (frames) -> (? str)
     (let ((r (try-encode-batch frames)))
       (if (car r) (cdr r) (error (cdr r)))))
 
@@ -466,7 +471,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Processes validated JSON-RPC 2.0 batch items in wire order, encoding per-item errors and suppressing notifications.
-  (def- dispatch-batch-loop (items handler (acc list))
+  (def- (dispatch-batch-loop !e) ((items list) (handler (fn (map) any !e)) (acc list)) -> (? str) !e
     (if (null items)
       (encode-batch (reverse acc))
       (let ((item (car items)))
@@ -484,9 +489,10 @@
                   (dispatch-batch-loop (cdr items) handler acc)
                   (dispatch-batch-loop (cdr items) handler (cons reply acc))))))))))
 
-  ;; Parses and dispatches a raw JSON-RPC 2.0 wire frame (single object or batch) via handler.
-  ;; Returns an encoded response string, or nil when suppressed; raises if a non-nil reply is not a valid single-line JSON-RPC object frame.
-  (def dispatch-frame ((line str) handler)
+  ;; Parses and dispatches a raw JSON-RPC 2.0 wire frame (single object or batch) via handler, propagating handler
+  ;; effects without !dyn. Returns an encoded response string, or nil when suppressed; raises if a non-nil reply is
+  ;; not a valid single-line JSON-RPC object frame.
+  (def (dispatch-frame !e) ((line str) (handler (fn (map) any !e))) !e
     (let ((parsed (parse-frame line)))
       (if (null (car parsed))
         (let ((err (cdr parsed)))

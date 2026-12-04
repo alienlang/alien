@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 653 fns, 0 structs | 316 effectful]
+// [Alien pure view (rust) | 661 fns, 0 structs | 316 effectful]
 // effects: sys-exec=113, spawn=14, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1131,6 +1131,10 @@ pub fn xat_stage0_vm_names() -> Val {
         "xa-try",
         "xa-jit-sandbox",
         "xa-jit-sandbox-stats",
+        "bytes-byte",
+        "bytes-u32",
+        "bytes-u64",
+        "bytes-concat",
         "pmap",
         "pmap-vec",
         "pfold",
@@ -1218,24 +1222,57 @@ pub fn xat_is_type_head(hd: Val) -> Val {
     al_eq(hd, sym("type"))
 }
 
-/// Validate that a generic header tail is a proper list of distinct non-reserved symbol type parameters.
-pub fn xat_tparams_valid_p(tps: Val, seen: Val) -> Val {
+/// Validate that a `!`-prefixed effect parameter has a non-empty suffix not colliding with builtin caps or unique bases.
+pub fn xat_eff_param_valid_p(nm: Val) -> Val {
+    if ((nm.len() <= 1) || (!(al_at(nm, 0) == 33))) {
+        None
+    } else {
+        let suf = (&nm[1..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        (!((suf == "io") ||
+            (suf == "fs") ||
+            (suf == "fs-ro") ||
+            (suf == "fs-rw") ||
+            (suf == "net") ||
+            (suf == "exec") ||
+            (suf == "actors") ||
+            (suf == "jit") ||
+            (suf == "try") ||
+            (suf == "dyn") ||
+            (suf == "pure") ||
+            (suf == "vec") ||
+            (suf == "map") ||
+            (suf == "i64-vec") ||
+            (suf == "f64-vec") ||
+            (suf == "f32-vec") ||
+            (suf == "i32-vec") ||
+            (suf == "u8-vec")))
+    }
+}
+
+/// Validate that a generic header tail is a proper list of distinct non-reserved type (and optionally effect) parameters.
+pub fn xat_tparams_valid_p(tps: Val, seen: Val, allow_eff: Val) -> Val {
     if tps.is_none() {
         true
     } else if (pairp(tps) && (!head(tps).is_none()) && symbolp(head(tps))) {
         let nm = string_downcase(head(tps).to_string());
         if ((nm == "t") || seen.contains_key(nm)) {
             None
+        } else if ((nm.len() > 0) && (al_at(nm, 0) == 33)) {
+            if (al_truthy(allow_eff) && al_truthy(xat_eff_param_valid_p(nm))) {
+                xat_tparams_valid_p(tail(tps), map_put(seen, nm, true), allow_eff)
+            } else {
+                None
+            }
         } else {
-            xat_tparams_valid_p(tail(tps), map_put(seen, nm, true))
+            xat_tparams_valid_p(tail(tps), map_put(seen, nm, true), allow_eff)
         }
     } else {
         None
     }
 }
 
-/// Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, or nil if invalid.
-pub fn xat_def_hdr_sym(hdr: Val) -> Val {
+/// Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars when enabled.
+pub fn xat_hdr_sym(hdr: Val, allow_eff: Val) -> Val {
     if ((!hdr.is_none()) && symbolp(hdr) && (!(string_downcase(hdr.to_string()) == "t"))) {
         hdr
     } else if (pairp(hdr) &&
@@ -1243,11 +1280,21 @@ pub fn xat_def_hdr_sym(hdr: Val) -> Val {
         symbolp(head(hdr)) &&
         (!(string_downcase(head(hdr).to_string()) == "t")) &&
         pairp(tail(hdr)) &&
-        al_truthy(xat_tparams_valid_p(tail(hdr), HashMap::new()))) {
+        al_truthy(xat_tparams_valid_p(tail(hdr), HashMap::new(), allow_eff))) {
         head(hdr)
     } else {
         None
     }
+}
+
+/// Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters.
+pub fn xat_def_hdr_sym(hdr: Val) -> Val {
+    xat_hdr_sym(hdr, true)
+}
+
+/// Extract the defined symbol from a `type`/`struct`/`data` header, rejecting `!`-prefixed parameters.
+pub fn xat_type_hdr_sym(hdr: Val) -> Val {
+    xat_hdr_sym(hdr, None)
 }
 
 /// Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
@@ -1334,7 +1381,19 @@ pub fn xat_is_type_spec(t0: Val, tpset: Val, tdecls: Val) -> Val {
                                                                                                                     (s == "pid") ||
                                                                                                                     (
                                                                                                                         (s == "bytes") ||
-                                                                                                                        ((s == "fn") || ((s == "function") || (tpset.contains_key(s) || tdecls.contains_key(s))))
+                                                                                                                        (
+                                                                                                                            (s == "fn") ||
+                                                                                                                            (
+                                                                                                                                (s == "function") ||
+                                                                                                                                (
+                                                                                                                                    (s == "?") ||
+                                                                                                                                    (
+                                                                                                                                        (s == "tuple") ||
+                                                                                                                                        ((s == "future") || ((s == "values") || (tpset.contains_key(s) || tdecls.contains_key(s))))
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
                                                                                                                     )
                                                                                                                 )
                                                                                                             )
@@ -1443,6 +1502,44 @@ pub fn xat_let_bind_sym(lhs: Val) -> Val {
     }
 }
 
+/// Check whether a type annotation carries a `!` uniqueness prefix (symbol, string, or parameterized `(!vec T)`).
+pub fn xat_type_is_unique_p(typ: Val) -> Val {
+    if symbolp(typ) {
+        let s = typ.to_string();
+        ((s.len() > 0) && (al_at(s, 0) == 33))
+    } else if stringp(typ) {
+        ((typ.len() > 0) && (al_at(typ, 0) == 33))
+    } else if pairp(typ) {
+        let hd = head(typ);
+        if symbolp(hd) {
+            let s = hd.to_string();
+            ((s.len() > 0) && (al_at(s, 0) == 33))
+        } else if stringp(hd) {
+            ((hd.len() > 0) && (al_at(hd, 0) == 33))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Extract the bound variable symbol from a bare `x` or typed `(x Type)` lambda/bind spec, rejecting `!` unique types.
+pub fn xat_lam_bind_sym(spec: Val) -> Val {
+    if ((!spec.is_none()) && symbolp(spec)) {
+        spec
+    } else if (pairp(spec) &&
+        (!head(spec).is_none()) &&
+        symbolp(head(spec)) &&
+        pairp(tail(spec)) &&
+        tail(tail(spec)).is_none() &&
+        (!al_truthy(xat_type_is_unique_p(head(tail(spec)))))) {
+        head(spec)
+    } else {
+        None
+    }
+}
+
 /// Strip an optional `-> ReturnType` annotation from a `lambda` body form list.
 pub fn xat_lambda_body(rest: Val) -> Val {
     if (pairp(rest) &&
@@ -1475,6 +1572,22 @@ pub fn xat_strip_contracts(rest: Val) -> Val {
     }
 }
 
+/// Verify every element of a parenthesized capability clause is a `!`-prefixed symbol in a proper list.
+pub fn xat_eff_list_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (pairp(xs) &&
+        symbolp(head(xs)) &&
+        al_truthy({
+            let s = head(xs).to_string();
+            ((s.len() > 0) && (al_at(s, 0) == 33))
+        })) {
+        xat_eff_list_p(tail(xs))
+    } else {
+        None
+    }
+}
+
 /// Strip an optional `!cap` or `(!cap ...)` annotation before auditing a function body.
 pub fn xat_strip_cap(rest: Val) -> Val {
     if (pairp(rest) && pairp(tail(rest))) {
@@ -1485,12 +1598,7 @@ pub fn xat_strip_cap(rest: Val) -> Val {
                 ((s.len() > 0) && (al_at(s, 0) == 33))
             })) {
             tail(rest)
-        } else if (pairp(c0) &&
-            symbolp(head(c0)) &&
-            al_truthy({
-                let s = head(c0).to_string();
-                ((s.len() > 0) && (al_at(s, 0) == 33))
-            })) {
+        } else if (pairp(c0) && al_truthy(xat_eff_list_p(c0))) {
             tail(rest)
         } else {
             rest
@@ -1533,7 +1641,7 @@ pub fn xat_collect_arities_loop(forms: Val, arities: Val, names: Val, tdecls: Va
                     xat_collect_arities_loop(tail(forms), arities, names, tdecls)
                 }
             } else if (al_truthy(xat_is_struct_head(head(f))) && pairp(tail(f))) {
-                let hsym = xat_def_hdr_sym(head(tail(f)));
+                let hsym = xat_type_hdr_sym(head(tail(f)));
                 if (!hsym.is_none()) {
                     let nstr = string_downcase(hsym.to_string());
                     let tpset = xat_hdr_tparams_map(head(tail(f)));
@@ -1567,14 +1675,14 @@ pub fn xat_collect_type_names_loop(forms: Val, acc: Val) -> Val {
                 pairp(tail(f)) &&
                 pairp(tail(tail(f))) &&
                 tail(tail(tail(f))).is_none()) {
-                let hsym = xat_def_hdr_sym(head(tail(f)));
+                let hsym = xat_type_hdr_sym(head(tail(f)));
                 if (!hsym.is_none()) {
                     xat_collect_type_names_loop(tail(forms), cons(string_downcase(hsym.to_string()), acc))
                 } else {
                     xat_collect_type_names_loop(tail(forms), acc)
                 }
             } else if (al_truthy(xat_is_struct_head(head(f))) && pairp(tail(f))) {
-                let hsym = xat_def_hdr_sym(head(tail(f)));
+                let hsym = xat_type_hdr_sym(head(tail(f)));
                 if (!hsym.is_none()) {
                     xat_collect_type_names_loop(tail(forms), cons(string_downcase(hsym.to_string()), acc))
                 } else {
@@ -1702,16 +1810,45 @@ pub fn xat_audit_case_push(cls: Val, bmap: Val, stk: Val) -> Val {
     }
 }
 
-/// Validate and bind target variable names of a `mv-let`/`bind` form.
-pub fn xat_audit_mv_vars(vars: Val, bmap: Val, fn_: Val, issues: Val) -> Val {
+/// Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope.
+pub fn xat_audit_lam_params(params: Val, bmap: Val, seen: Val, fn_: Val, issues: Val) -> Val {
+    if params.is_none() {
+        (bmap, issues)
+    } else if pairp(params).is_none() {
+        (bmap, cons(concat(fn_, ":bad_lambda"), issues))
+    } else {
+        let ps = xat_lam_bind_sym(head(params));
+        if ps.is_none() {
+            xat_audit_lam_params(tail(params), bmap, seen, fn_, cons(concat(fn_, ":bad_lambda"), issues))
+        } else {
+            let pnm = ps.to_string();
+            if seen.contains_key(pnm) {
+                xat_audit_lam_params(tail(params), bmap, seen, fn_, cons(concat(fn_, ":bad_lambda"), issues))
+            } else {
+                xat_audit_lam_params(tail(params), map_put(bmap, pnm, true), map_put(seen, pnm, true), fn_, issues)
+            }
+        }
+    }
+}
+
+/// Validate and bind bare or typed `(var Type)` target variable names of a `mv-let`/`bind` form.
+pub fn xat_audit_mv_vars(vars: Val, bmap: Val, seen: Val, fn_: Val, issues: Val) -> Val {
     if vars.is_none() {
         (bmap, issues)
     } else if pairp(vars).is_none() {
         (bmap, cons(concat(fn_, ":bad_mv_let"), issues))
-    } else if symbolp(head(vars)).is_none() {
-        xat_audit_mv_vars(tail(vars), bmap, fn_, cons(concat(fn_, ":bad_mv_let"), issues))
     } else {
-        xat_audit_mv_vars(tail(vars), map_put(bmap, head(vars).to_string(), true), fn_, issues)
+        let vs = xat_lam_bind_sym(head(vars));
+        if vs.is_none() {
+            xat_audit_mv_vars(tail(vars), bmap, seen, fn_, cons(concat(fn_, ":bad_mv_let"), issues))
+        } else {
+            let vnm = vs.to_string();
+            if seen.contains_key(vnm) {
+                xat_audit_mv_vars(tail(vars), bmap, seen, fn_, cons(concat(fn_, ":bad_mv_let"), issues))
+            } else {
+                xat_audit_mv_vars(tail(vars), map_put(bmap, vnm, true), map_put(seen, vnm, true), fn_, issues)
+            }
+        }
     }
 }
 
@@ -1956,7 +2093,7 @@ pub fn xat_audit_walk(fn_: Val, stk: Val, arities: Val, builtins: Val, specials:
                         (!al_truthy(xat_proper_list_p(tail(tail(args)))))) {
                         xat_audit_walk(fn_, rem, arities, builtins, specials, cons(concat(fn_, ":bad_mv_let"), issues))
                     } else {
-                        let (nb, iss1) = xat_audit_mv_vars(head(args), bound, fn_, issues);
+                        let (nb, iss1) = xat_audit_mv_vars(head(args), bound, HashMap::new(), fn_, issues);
                         xat_audit_walk(fn_, cons(cons(head(tail(args)), bound), xat_push_same_bound(tail(tail(args)), nb, rem)), arities, builtins, specials, iss1)
                     }
                 } else if (h == "lambda") {
@@ -1965,8 +2102,18 @@ pub fn xat_audit_walk(fn_: Val, stk: Val, arities: Val, builtins: Val, specials:
                         (!al_truthy(xat_proper_list_p(tail(args))))) {
                         xat_audit_walk(fn_, rem, arities, builtins, specials, cons(concat(fn_, ":bad_lambda"), issues))
                     } else {
-                        let (nb, iss1) = xat_audit_params(head(args), bound, fn_, issues);
-                        xat_audit_walk(fn_, xat_push_same_bound(xat_lambda_body(tail(args)), nb, rem), arities, builtins, specials, iss1)
+                        let (nb, iss1) = xat_audit_lam_params(head(args), bound, HashMap::new(), fn_, issues);
+                        let rest = tail(args);
+                        let has_arrow = (
+                            pairp(rest) &&
+                            (symbolp(head(rest)) && ((head(rest).to_string() == "->") && pairp(tail(rest))))
+                        );
+                        if (al_truthy(has_arrow) &&
+                            (pairp(tail(tail(rest))).is_none() || al_truthy(xat_type_is_unique_p(head(tail(rest)))))) {
+                            xat_audit_walk(fn_, rem, arities, builtins, specials, cons(concat(fn_, ":bad_lambda"), iss1))
+                        } else {
+                            xat_audit_walk(fn_, xat_push_same_bound(xat_lambda_body(rest), nb, rem), arities, builtins, specials, iss1)
+                        }
                     }
                 } else if (h == "cond") {
                     xat_audit_walk(fn_, xat_audit_cond_push(args, bound, rem), arities, builtins, specials, issues)
@@ -2023,10 +2170,22 @@ pub fn xat_static_audit_loop(forms: Val, arities: Val, builtins: Val, specials: 
                 if (pairp(tail(f)) &&
                     pairp(tail(tail(f))) &&
                     tail(tail(tail(f))).is_none() &&
-                    (!xat_def_hdr_sym(head(tail(f))).is_none())) {
+                    (!xat_type_hdr_sym(head(tail(f))).is_none())) {
                     xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
                 } else {
                     xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("type:bad_decl", issues))
+                }
+            } else if al_truthy(xat_is_struct_head(head(f))) {
+                if (pairp(tail(f)) && (!xat_type_hdr_sym(head(tail(f))).is_none())) {
+                    xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
+                } else {
+                    xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("struct:bad_hdr", issues))
+                }
+            } else if al_eq(head(f), sym("data")) {
+                if (pairp(tail(f)) && (!xat_type_hdr_sym(head(tail(f))).is_none())) {
+                    xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
+                } else {
+                    xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("data:bad_hdr", issues))
                 }
             } else {
                 xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
@@ -2572,6 +2731,63 @@ pub fn xat_phase0_wave12_selfcheck() -> Val {
     }
 }
 
+/// Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
+pub fn xat_phase0_t7_selfcheck() -> Val {
+    let ok_src = concat("(type xa-OptInt (? i64))\n", "(type xa-PairIS (tuple i64 str))\n", "(type xa-FutInt (future i64))\n", "(type xa-MvIS (values i64 str))\n", "(struct xa-s-opt (v ?))\n", "(struct xa-s-tup (v tuple))\n", "(struct xa-s-fut (v future))\n", "(struct xa-s-val (v values))\n", "(def (xa-t7-poly a !e) ((x a) (f (fn (a) a !e))) -> a !e (funcall f x))\n", "(def (xa-t7-poly2 a !e) ((x a) (f (fn (a) a !e))) -> a (!io !e) (funcall f x))\n", "(def xa-t7-tail-bind ((x i64)) -> i64\n", "  (if (fx<= x 0) 0 (bind ((a i64)) (values (fx- x 1)) (xa-t7-tail-bind a))))\n", "(def xa-t7-use ((o (? i64)) (p (tuple i64 str)) (fut (future i64))) -> (values i64 str)\n", "  (let ((inc (lambda ((n i64) d) -> i64 (+ n d)))\n", "        (so (make-xa-s-opt o))\n", "        (st (make-xa-s-tup p))\n", "        (sf (make-xa-s-fut fut))\n", "        (sv (make-xa-s-val (values 1 2))))\n", "    (bind ((a i64) (b str)) (values (funcall inc (if (null o) 0 o) (at p 0)) (at p 1))\n", "      (mv-let ((k i64) s) (values (+ a (force fut)) b)\n", "        (let ((_keep (list so st sf sv)))\n", "          (values (xa-t7-poly k inc) s))))))\n");
+    let ok_forms = xa_std_parse_lisp(ok_src);
+    let ok_tnames = xat_collect_type_names_loop(ok_forms, None);
+    let ok_tdecls = xat_map_put_list(HashMap::new(), ok_tnames);
+    let bad_tr_forms = xa_std_parse_lisp(concat("(def xa-t7-nt-lam ((x i64)) -> i64 (let ((f (lambda ((y i64)) -> i64 (xa-t7-nt-lam y)))) (funcall f x)))\n", "(def xa-t7-nt-bind1 ((x i64)) -> i64 (bind ((a i64)) (values (xa-t7-nt-bind1 x)) a))\n", "(def xa-t7-nt-bind2 ((x i64)) -> i64 (bind ((a i64)) (values x) (+ 1 (xa-t7-nt-bind2 a))))\n"));
+    let bad_st_forms = xa_std_parse_lisp(concat("(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n", "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n", "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n", "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n", "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n", "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n", "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n", "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n", "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n", "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n", "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n", "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n", "(type (xa-t7-bad-te !e) i64)\n", "(struct (xa-t7-bad-se !e) (x i64))\n", "(data (xa-t7-bad-de !e) (xa-c i64))\n"));
+    let bad_cap_forms = xa_std_parse_lisp("(def (xa-t7-bad-cap !io) ((x i64)) x)\n");
+    let bad_uniq_forms = xa_std_parse_lisp("(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n");
+    let bad_empty_forms = xa_std_parse_lisp("(def (xa-t7-bad-empty !) ((x i64)) x)\n");
+    let (ok_ar, ok_names) = xat_collect_arities_loop(ok_forms, HashMap::new(), None, ok_tdecls);
+    let (bs_ar, _bs_names) = xat_collect_arities_loop(bad_st_forms, HashMap::new(), None, HashMap::new());
+    let ok_iss = xat_static_audit(ok_forms, ok_ar);
+    let ok_tr = xat_audit_tail_rec(ok_forms);
+    let ok_ns = xat_append_list(xat_check_ns_loop(ok_names, None), xat_check_type_ns_loop(ok_tnames, None));
+    let btr = xat_audit_tail_rec(bad_tr_forms);
+    let bst = xat_static_audit(bad_st_forms, bs_ar);
+    let bcap = xat_static_audit(bad_cap_forms, HashMap::new());
+    let buniq = xat_static_audit(bad_uniq_forms, HashMap::new());
+    let bemp = xat_static_audit(bad_empty_forms, HashMap::new());
+    if (!ok_iss.is_none()) {
+        concat("t7 positive static issues: ", string_join(ok_iss, ", "))
+    } else if (!ok_tr.is_none()) {
+        concat("t7 positive false non-tail: ", head(ok_tr))
+    } else if (!ok_ns.is_none()) {
+        concat("t7 positive false ns: ", head(ok_ns))
+    } else if ((member("xa-t7-nt-lam", btr)).is_none() ||
+        (member("xa-t7-nt-bind1", btr)).is_none() ||
+        (member("xa-t7-nt-bind2", btr)).is_none()) {
+        "t7 missed non-tail self-rec in typed lambda or bind"
+    } else if ((member("xa-t7-ub-lam:unbound:z", bst)).is_none() ||
+        (member("xa-t7-ub-bind:unbound:w", bst)).is_none() ||
+        (member("xa-t7-bad-cl:unbound:missing-v", bst)).is_none()) {
+        "t7 missed unbound var in typed lambda, bind, or malformed cap list"
+    } else if ((member("xa-t7-bad-lu:bad_lambda", bst)).is_none() ||
+        (member("xa-t7-bad-lup:bad_lambda", bst)).is_none() ||
+        (member("xa-t7-bad-lus:bad_lambda", bst)).is_none() ||
+        (member("xa-t7-bad-lret:bad_lambda", bst)).is_none() ||
+        (member("xa-t7-bad-ldup:bad_lambda", bst)).is_none() ||
+        (member("xa-t7-bad-lnb:bad_lambda", bst)).is_none() ||
+        (member("xa-t7-bad-bu:bad_mv_let", bst)).is_none() ||
+        (member("xa-t7-bad-bus:bad_mv_let", bst)).is_none() ||
+        (member("xa-t7-bad-bd:bad_mv_let", bst)).is_none()) {
+        "t7 missed invalid typed lambda or bind form"
+    } else if ((member("def:bad_hdr", bcap)).is_none() ||
+        (member("def:bad_hdr", buniq)).is_none() ||
+        (member("def:bad_hdr", bemp)).is_none() ||
+        (member("type:bad_decl", bst)).is_none() ||
+        (member("struct:bad_hdr", bst)).is_none() ||
+        (member("data:bad_hdr", bst)).is_none()) {
+        "t7 missed invalid effect/type parameter header"
+    } else {
+        None
+    }
+}
+
 /// Phase 0: verify 34-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 // !caps: (!io !fs-ro !exec)
 pub fn xat_run_phase0(cfg: Val) -> Val {
@@ -2640,11 +2856,14 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                     let (sib_map, fcnt) = xat_scan_siblings_loop(tools_dir, entries, HashMap::new(), 0);
                     let dups = xat_find_collisions_loop(names, sib_map, None);
                     let w12_sc = xat_phase0_wave12_selfcheck();
+                    let t7_sc = xat_phase0_t7_selfcheck();
                     let ms = xat_ms_since(t0);
                     if (!dups.is_none()) {
                         concat("Phase 0 tools/src name collision: ", head(dups))
                     } else if (!w12_sc.is_none()) {
                         concat("Phase 0 Wave 1+2 auditor self-check: ", w12_sc)
+                    } else if (!t7_sc.is_none()) {
+                        concat("Phase 0 Wave T7 auditor self-check: ", t7_sc)
                     } else if (!xat_objdump_selfcheck().is_none()) {
                         concat("Phase 0 objdump sanity self-check: ", xat_objdump_selfcheck())
                     } else if (!xat_check_std_embed_parity(dir).is_none()) {
@@ -14013,7 +14232,7 @@ pub fn xat_check_p16a(cli_bin: Val, comp: Val, td: Val) -> Val {
                     "p16a_rej_lam",
                     "(def f () (lambda ((v !vec)) (at v 0)))\n",
                     None,
-                    vec!["typed parameters are not supported"],
+                    vec!["not supported in lambda/bind"],
                     "Phase16A-rej-lambda-uniq"
                 ]
             ])

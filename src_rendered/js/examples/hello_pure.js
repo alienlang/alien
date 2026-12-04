@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 11 fns, 3 structs | 0 effectful]
+// [Alien pure view (js) | 19 fns, 3 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -16,29 +16,33 @@ function al_idx(i) { // integer index (BigInt) -> JS Number for array/string acc
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
 }
-function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
-  if (v === null) return null;
-  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
-  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
-  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
-  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
-}
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
-function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
-  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
-  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
-}
-function al_map_get_or(m, k, d) { // preserves nil values when key is present
-  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
-  return m.has(k) ? m.get(k) : d;
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_vec_get_or(v, i, d) { // negative i counts from the end; out of range returns default
   if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
   const idx = al_idx(i);
   const k = idx < 0 ? v.length + idx : idx;
   return (k >= 0 && k < v.length) ? v[k] : d;
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a, b) { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 
 // module adt.core
@@ -94,47 +98,88 @@ function adt_core__scoreResult(opt) {
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AdtCore__None")) {
     return 0n;
   }
-  if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AdtCore__Some") && (__xar_m.val !== null && typeof __xar_m.val === "object" && __xar_m.val.tag === "AdtCore__Ok"))) {
-    const n = __xar_m.val.val;
-    if ((n > 10n)) {
-      return (n * 2n);
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AdtCore__Some")) {
+    const res = __xar_m.val;
+    const __xar_m_2 = res;
+    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AdtCore__Ok")) {
+      const n = __xar_m_2.val;
+      if (((n > 10n) && (n <= 1000000n))) {
+        return (n * 2n);
+      }
     }
-  }
-  if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AdtCore__Some") && (__xar_m.val !== null && typeof __xar_m.val === "object" && __xar_m.val.tag === "AdtCore__Ok"))) {
-    const n = __xar_m.val.val;
-    if ((n > 0n)) {
-      return n;
+    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AdtCore__Ok")) {
+      const n = __xar_m_2.val;
+      if ((n > 0n)) {
+        return n;
+      }
     }
-  }
-  if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AdtCore__Some") && (__xar_m.val !== null && typeof __xar_m.val === "object" && __xar_m.val.tag === "AdtCore__Ok"))) {
-    return 0n;
-  }
-  if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AdtCore__Some") && (__xar_m.val !== null && typeof __xar_m.val === "object" && __xar_m.val.tag === "AdtCore__Err"))) {
-    const _msg = __xar_m.val.msg;
-    return 0n;
+    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AdtCore__Ok")) {
+      return 0n;
+    }
+    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AdtCore__Err")) {
+      const _msg = __xar_m_2.msg;
+      return 0n;
+    }
+    return null;
   }
   return null;
 }
 
-/** Fixed-element integer vector representing one agent's `(index, index^2)` entry. */
-/** @typedef {readonly bigint[]} EntryVec */
+/** Optional integer score returning nil outside the supported tier range. */
+/** @typedef {(bigint | null)} OptScore */
 
-/** Map associating string keys with 64-bit integer scores. */
-/** @typedef {ReadonlyMap<string, bigint>} ScoreMap */
+/** Fixed 2-tuple pairing quotient and remainder scores. */
+/** @typedef {[bigint, bigint]} ScorePair */
 
-/** Map indexing agent name strings to their `EntryVec` pairs. */
-/** @typedef {ReadonlyMap<string, EntryVec>} EntryIndex */
+/** Fixed 6-tuple carrying budget, entry, and ADT scores produced inside the arena pass. */
+/** @typedef {[bigint, bigint, bigint, bigint, bigint, bigint]} ArenaReport */
 
-/** Generic polymorphic pair swap demonstrating explicit function-level type parameters. */
+/** Fixed 4-tuple summarizing arena budget quotient, remainder, entry id, and squared id. */
+/** @typedef {[bigint, bigint, bigint, bigint]} ArenaStats */
+
+/** Fixed 2-tuple pairing scored Some/Ok and None fallback ADT outcomes. */
+/** @typedef {[bigint, bigint]} AdtStats */
+
+/** Fixed 4-tuple summarizing packed i32-vec and u8-vec SIMD dot, sum, and find results. */
+/** @typedef {[bigint, bigint, bigint, bigint]} SimdStats */
+
+/** Fixed 3-tuple packing magic tag, version number, and payload value. */
+/** @typedef {[string, bigint, bigint]} HeaderInfo */
+
+/** Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries. */
+/** @typedef {[string, ArenaStats, AdtStats, SimdStats, HeaderInfo]} DemoResult */
+
+/** Generic polymorphic tuple swap demonstrating explicit function-level type parameters. */
 /** @template A, B @param {[A, B]} p @returns {[B, A]} */
 function swap(p) {
-  return cons(tail(p), head(p));
+  return [al_vec_ref(p, 1n), al_vec_ref(p, 0n)];
 }
 
-/** Applies a statically checked unary endomorphism twice to a polymorphic value. */
-/** @template A @param {((a0: A) => A)} f @param {A} x @returns {A} */
-function applyTwice(f, x) {
-  return f(f(x));
+/** Computes an optional tier bonus returning nil outside the supported 1..100 range. */
+// local
+/** @param {bigint} tier @returns {OptScore} */
+function lookupBonus(tier) {
+  if (((tier > 0n) && (tier <= 100n))) {
+    return (tier * 7n);
+  } else {
+    return null;
+  }
+}
+
+/** Unwraps a nullable score via flow-sensitive narrowing to a guaranteed i64. */
+/** @param {OptScore} opt @param {bigint} fallback @returns {bigint} */
+function scoreOr(opt, fallback) {
+  if ((!(opt === null))) {
+    return opt;
+  } else {
+    return fallback;
+  }
+}
+
+/** Accepts any effect-annotated endomorphism and returns its seed value while preserving effect !e. */
+/** @template A @param {((a0: A) => A)} _f @param {A} x @caps !e @returns {A} */
+function keepSeed(_f, x) {
+  return x;
 }
 
 /** Caps a refined positive integer at 100 while preserving the >= 0 postcondition. */
@@ -148,122 +193,156 @@ function clampPos(x) {
   }
 }
 
-/** Populates a linear (!map str EntryVec) with "agent-<i>" -> #(i, i^2) entries using in-place (!vec i64) updates. */
+/** Computes a boxed, clamped, and scored ADT value from a seed integer with verified refinements. */
 // local
-/** @param {bigint} i @param {bigint} n @param {ReadonlyMap<string, EntryVec>} m @unique m: (!map str entryvec), -> (!map str entryvec) @returns {ReadonlyMap<string, EntryVec>} */
-function buildUniqueIndex(i, n, m) {
-  if ((i >= n)) {
-    return m;
-  } else {
-    const k = ("agent-" + String(i));
-    const v0 = [0n, 0n]; // !unique
-    const v1 = mapPut(v0, 0n, i); // !unique
-    const v2 = mapPut(v1, 1n, (i * i)); // !unique
-    return buildUniqueIndex((i + 1n), n, mapPut(m, k, v2));
-  }
+/** @param {bigint} seed @returns {bigint} */
+function computeAdtScore(seed) {
+  const clamped = ((seed > 0n) ? clampPos(seed) : 0n);
+  const boxed = adt_core__makeBox(clamped);
+  return adt_core__scoreResult(AdtCore__Some(AdtCore__Ok(adt_core__boxVal(boxed))));
 }
 
-/** Increments every element in [i, n) of a linear !i32-vec in place via tail recursion. */
+/** Unwraps an empty Option against a non-negative fallback with verified refinements. */
 // local
-/** @param {Int32Array} iv @param {bigint} i @param {bigint} n @unique iv: !i32-vec, -> !i32-vec @returns {Int32Array} */
-function bumpI32(iv, i, n) {
-  if ((i >= n)) {
+/** @param {bigint} fallback @returns {bigint} */
+function computeAdtNone(fallback) {
+  return adt_core__unwrapOr(AdtCore__None(), ((fallback >= 0n) ? fallback : 0n));
+}
+
+/** Increments elements [0, rem) of a linear !i32-vec in place with verified bounds and termination. */
+// local
+/** @param {Int32Array} iv @param {bigint} rem @unique iv: !i32-vec, -> !i32-vec @requires (rem >= 0n) @returns {Int32Array} */
+function bumpI32(iv, rem) {
+  // decreases: rem
+  if ((rem <= 0n)) {
     return iv;
   } else {
-    return bumpI32(mapPut(iv, i, (al_at(iv, i) + 1n)), (i + 1n), n);
+    const idx = (rem - 1n);
+    if (((idx >= 0n) && (idx < al_len(iv)))) {
+      const cur = al_vec_ref(iv, idx);
+      return bumpI32(i32VecSet(iv, idx, (((cur >= -1000000n) && (cur <= 1000000n)) ? (cur + 1n) : cur)), idx);
+    } else {
+      return iv;
+    }
   }
 }
 
-/** Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results. */
+/** Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place. */
 // local
-/** @returns {readonly bigint[]} */
+/** @unique -> !i32-vec @returns {Int32Array} */
+function makeBumpedI32() {
+  return bumpI32(new Int32Array(al_idx(4n)).fill(Number(10n)), 4n);
+}
+
+/** Exercises packed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple. */
+// local
+/** @returns {SimdStats} */
 function simdSummary() {
-  const fv = new Float32Array([f64(1n), f64(2n), f64(3n), f64(4n)]);
-  const fv2 = f32VecScale(fv, f64(2n));
-  const fdot = f64ToInt(f32VecDot(fv, fv2));
-  const iv0 = new Int32Array(al_idx(4n)).fill(Number(10n)); // !unique
-  const iv1 = bumpI32(iv0, 0n, 4n); // !unique
-  const isum = iv1.reduce((a, b) => a + BigInt(b), 0n);
-  const uv = Uint8Array.from([65n, 76n, 73n, 69n, 78n], Number);
-  const uidx = u8VecFind(uv, 73n, 0n);
-  const usum = uv.reduce((a, b) => a + BigInt(b), 0n);
-  return [fdot, isum, uidx, usum];
+  const w0 = new Int32Array(al_idx(4n)).fill(Number(2n));
+  const iv1 = makeBumpedI32();
+  const idotRaw = ((al_len(w0) === al_len(iv1)) ? i32VecDot(w0, iv1) : 0n);
+  const idot = (((idotRaw >= 0n) && (idotRaw <= 1000000n)) ? idotRaw : 0n);
+  const isumRaw = iv1.reduce((a, b) => a + BigInt(b), 0n);
+  const isum = (((isumRaw >= 0n) && (isumRaw <= 1000000n)) ? isumRaw : 0n);
+  const uv0 = new Uint8Array(al_idx(5n)).fill(Number(65n));
+  const uv1 = u8VecSet(uv0, 2n, 73n);
+  const uidxRaw = u8VecFind(uv1, 73n, 0n);
+  const uidx = (((uidxRaw >= -1n) && (uidxRaw <= 1000000n)) ? uidxRaw : -1n);
+  const usumRaw = uv1.reduce((a, b) => a + BigInt(b), 0n);
+  const usum = (((usumRaw >= 0n) && (usumRaw <= 1000000n)) ? usumRaw : 0n);
+  return [idot, isum, uidx, usum];
 }
 
-/** Returns map length along with the indexed id and square for key as multiple return values. */
+/** Packs a fixed-arity heterogeneous header record as (tuple str i64 i64). */
 // local
-/** @param {EntryIndex} m @param {string} key */
-function stats(m, key) {
-  const v = al_map_get_or(m, key, [0n, 0n]);
-  return [al_len(m), al_vec_get_or(v, 0n, 0n), al_vec_get_or(v, 1n, 0n)];
+/** @param {string} magic @param {bigint} ver @param {bigint} val @returns {HeaderInfo} */
+function makeHeader(magic, ver, val) {
+  return [magic, ver, val];
 }
 
-/** Looks up a default score from a typed ScoreMap with a non-negative fallback. */
+/** Returns a pure typed closure incrementing bounded integers by 2. */
 // local
-/** @param {ScoreMap} m @param {string} key @returns {bigint} */
-function defaultScore(m, key) {
-  return al_map_get_or(m, key, 0n);
+/** @returns {((a0: bigint) => bigint)} */
+function makeStepper() {
+  return ((n) => {
+    if (((n >= -1000n) && (n <= 1000n))) {
+      return (n + 2n);
+    } else {
+      return 0n;
+    }
+  });
+}
+
+/** Splits a bounded total into quotient and remainder via typed bind over (values ...). */
+// local
+/** @param {bigint} total @returns {ScorePair} */
+function splitBudget(total) {
+  if (((total >= 0n) && (total <= 10000n))) {
+    const [q, r] = [al_div(total, 4n), al_mod(total, 4n)];
+    return [q, r];
+  } else {
+    return [0n, 0n];
+  }
+}
+
+/** Builds a 2-element (vec i64) holding (id, id^2) for bounded id values. */
+// local
+/** @param {bigint} id @returns {readonly bigint[]} */
+function makeEntry(id) {
+  if (((id >= 0n) && (id <= 100000n))) {
+    return [id, (id * id)];
+  } else {
+    return [0n, 0n];
+  }
+}
+
+/** Packs the 6 arena-pass integers into a fixed-arity ArenaReport tuple. */
+// local
+/** @param {bigint} q @param {bigint} r @param {bigint} id @param {bigint} sq @param {bigint} sScore @param {bigint} sNone @returns {ArenaReport} */
+function packArenaReport(q, r, id, sq, sScore, sNone) {
+  return [q, r, id, sq, sScore, sNone];
+}
+
+/** Runs the arena-scoped budget split, ADT scoring, and entry lookup, returning an ArenaReport tuple. */
+// local
+/** @param {bigint} seedVal @param {bigint} fallback @returns {ArenaReport} */
+function runArenaPass(seedVal, fallback) {
+  {
+    // with-arena
+    const budget = splitBudget(170n);
+    const sScore = computeAdtScore(seedVal);
+    const sNone = computeAdtNone(fallback);
+    const entry = makeEntry(42n);
+    const [q, r, id, sq] = [al_vec_ref(budget, 0n), al_vec_ref(budget, 1n), al_vec_get_or(entry, 0n, 0n), al_vec_get_or(entry, 1n, 0n)];
+    return packArenaReport(q, r, id, sq, sScore, sNone);
+  }
 }
 
 /**
- * End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
- * checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
+ * End-to-end pure showcase combining qualified ADTs, strict types, nullable narrowing,
+ * heterogeneous tuples, typed bind/lambda, effect polymorphism, arenas, and SIMD vecs.
  */
+/** @returns {DemoResult} */
 function demo() {
-  const seedPair = swap(cons(0n, 19n));
-  const seedVal = applyTwice(((n) => {
-    return (n + 1n);
-  }), head(seedPair));
-  const boxed = adt_core__makeBox(clampPos(seedVal));
-  const optHit = AdtCore__Some(AdtCore__Ok(adt_core__boxVal(boxed)));
-  const optMiss = AdtCore__None();
-  const defaults = new Map([["fallback", 7n]]);
-  const fallback = defaultScore(defaults, "fallback");
-  const arenaRes = (() => {
-    const m0 = new Map(); // !unique
-    const m1 = buildUniqueIndex(0n, 100n, m0); // !unique
-    const origCnt = al_len(m1);
-    const m2 = mapDel(m1, "agent-0"); // !unique
-    const sScore = adt_core__scoreResult(optHit);
-    const sNone = adt_core__unwrapOr(optMiss, fallback);
-    const [cnt, id, sq] = stats(m2, "agent-42");
-    return [origCnt, cnt, id, sq, sScore, sNone];
-  })();
-  const hdr = bytesConcat(["ALIN", bytesU32(1n), bytesU64(42n)]);
+  const seedPair = swap([0n, 19n]);
+  const _stepper = makeStepper();
+  const s0 = al_vec_ref(seedPair, 0n);
+  const seedVal = (((s0 > 0n) && (s0 <= 1000n)) ? (s0 + 2n) : 1n);
+  const fallback = scoreOr(lookupBonus(1n), 0n);
+  const arenaRes = runArenaPass(seedVal, fallback);
   const simd = simdSummary();
+  const hdr = makeHeader("ALIEN", 2n, al_vec_ref(arenaRes, 2n));
   return [
     sym("pure-ok"),
     [
-      sym("orig-len"),
-      nth(0n, arenaRes),
-      sym("after-del"),
-      nth(1n, arenaRes),
-      sym("id"),
-      nth(2n, arenaRes),
-      sym("sq"),
-      nth(3n, arenaRes)
+      al_vec_ref(arenaRes, 0n),
+      al_vec_ref(arenaRes, 1n),
+      al_vec_ref(arenaRes, 2n),
+      al_vec_ref(arenaRes, 3n)
     ],
-    [sym("adt-score"), nth(4n, arenaRes), sym("adt-none"), nth(5n, arenaRes)],
-    [
-      sym("simd-f32-dot"),
-      nth(0n, simd),
-      sym("i32-sum"),
-      nth(1n, simd),
-      sym("u8-find"),
-      nth(2n, simd),
-      sym("u8-sum"),
-      nth(3n, simd)
-    ],
-    [
-      sym("bytes-len"),
-      al_len(hdr),
-      sym("magic"),
-      al_sub(hdr, 0n, 4n),
-      sym("ver"),
-      bytesU32At(hdr, 4n),
-      sym("val"),
-      bytesU64At(hdr, 8n)
-    ]
+    [al_vec_ref(arenaRes, 4n), al_vec_ref(arenaRes, 5n)],
+    simd,
+    hdr
   ];
 }
 

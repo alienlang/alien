@@ -162,7 +162,7 @@ Extended measurements covering AVX2+FMA3 SIMD kernels, affine FBIP mutation, per
 | Compile speed vs `gcc -O2` | `2.0`–`15.8 s` | **`24.0`–`45.7 ms`** | **`44x`–`213x`** |
 | Live in-process W^X [`(xa-jit-call ...)`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4) | N/A | **`0.605 ms / call`** | strict W^X |
 | 2k-key lookup (10k ops) | `89.4 ms` (`assoc`) | **`< 1.9 ms`** (32-way HAMT) | **`47x+`** |
-| 130-field update (50k ops) | `84.1 ms` (list) | **`6.555 ms`** ([`vec-set`](api-reference.md#flat-vectors--vec)) | **`12.8x`** |
+| 130-field update (50k ops) | `84.1 ms` (list) | **`6.555 ms`** ([`vec-set`](api-reference.md#flat-vectors--vec--fixed-arity-tuples-tuple-t1-t2-)) | **`12.8x`** |
 | 67-way dispatch (2M ops) | `56.8 ms` (`cond`) | **`17.73 ms`** (`case` O(1)) | **`3.20x`** |
 | Multicore GC-heavy (4M allocs, `--pure`) | `32.1 ms` (1 core) | **`14.17 ms`** (2 cores) | **`2.26x`** |
 | 10,000-msg MPSC+futex ring (64KB GC) | N/A | **`47.1 ms`** (`212k+ msg/s`) | lock-free |

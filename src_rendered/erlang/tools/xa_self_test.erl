@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 653 fns, 0 structs | 316 effectful]
+% [Alien pure view (erlang) | 661 fns, 0 structs | 316 effectful]
 % effects: sys-exec=113, spawn=14, io=2
 -module(alien_mod).
--export([xat_contains/2, xat_startswith/2, xat_endswith/2, xat_is_ws_cc/1, xat_rstrip_nl_loop/2, xat_rstrip_nl/1, xat_trim_left/3, xat_trim_right/3, xat_trim/1, xat_last_slash_loop/2, xat_strip_trailing_slash/2, xat_dirname/1, xat_path_join/2, xat_scan_digits_end/3, xat_extract_int_after/2, xat_last_line_loop/2, xat_last_nonempty_line/1, xat_list_len_loop/2, xat_list_len/1, xat_rev_prepend/2, xat_append_list/2, xat_ms_since/1, xat_trunc/2, xat_gen_prefixed_loop/4, xat_gen_range_loop/3, xat_check_all_tokens/2, xat_map_put_list/2, xat_stat_exists/1, xat_which_loop/2, xat_which_local/1, xat_which/1, xat_td_of/1, xat_skip/3, xat_read_skips/1, xat_count_lines_loop/4, xat_lean_path/0, xat_lean_skip/2, xat_preflight_line/1, xat_preflight_loop/1, xat_preflight/0, xat_exec_check/3, xat_check_ldd_static/2, xat_min_objdump_insns/0, xat_count_insn_lines_loop/3, xat_objdump_verdict/2, xat_objdump_selfcheck/0, xat_objdump_note/0, xat_check_objdump_gas/2, xat_check_objdump_elf/2, xat_check_objdump_elf_run/3, xat_compile_elf/5, xat_dm_path_safe_loop/3, xat_dm_path_safe_p/1, xat_dm_escape_loop/5, xat_dm_escape/1, xat_dm_abs/2, xat_dm_rpc/3, xat_dm_kill_pid/3, xat_dm_start/3, xat_dm_stop/1, xat_dm_kill_leftovers/1, xat_dm_cold_compile/4, xat_dm_compile_ex/5, xat_dm_compile/5, xat_dm_compile_elf/6, xat_dm_expect_fail_tokens/7, xat_safe_unlink/1, xat_gas_available/0, xat_compile_gas/6, xat_oracle_check/6, xat_first_err/1, xat_compiler_modules/0, xat_read_mods_loop/3, xat_stage0_vm_names/0, xat_stage0_native_only_names/0, xat_stage0_builtins_map/0, xat_specials_map/0, xat_is_defun_head/1, xat_is_struct_head/1, xat_is_type_head/1, xat_tparams_valid_p/2, xat_def_hdr_sym/1, xat_hdr_tparams_map_loop/2, xat_hdr_tparams_map/1, xat_is_type_spec/3, xat_struct_fields/3, xat_add_struct_field_arities/4, xat_param_sym/1, xat_let_bind_sym/1, xat_lambda_body/1, xat_strip_contracts/1, xat_strip_cap/1, xat_defun_body/1, xat_collect_arities_loop/4, xat_collect_type_names_loop/2, xat_find_dup_names_loop/3, xat_audit_params/4, xat_push_same_bound/3, xat_audit_let_binds/6, xat_audit_letstar_binds/5, xat_audit_cond_push/3, xat_audit_case_push/3, xat_audit_mv_vars/4, xat_thread_bad_head_p/1, xat_proper_list_p/1, xat_audit_thread_steps/7, xat_push_qq_unq/3, xat_audit_walk/6, xat_static_audit_loop/5, xat_static_audit/2, xat_tr_push_all/3, xat_tr_push_seq/3, xat_tr_push_let_rhss/2, xat_tr_push_cond/3, xat_tr_push_case/3, xat_tr_push_thread_steps/3, xat_tr_push_thread/3, xat_tr_walk/2, xat_audit_tail_rec_loop/2, xat_audit_tail_rec/1, xat_check_ns_loop/2, xat_check_type_ns_loop/2, xat_skip_sp/3, xat_scan_sym_end/3, xat_scan_def_name_start/3, xat_scan_def_at/5, xat_scan_def_lines/5, xat_scan_file_defuns/3, xat_scan_siblings_loop/4, xat_find_collisions_loop/3, xat_collect_strs/2, xat_find_def_form/2, xat_decode_emb/6, xat_std_def_names/2, xat_first_missing/2, xat_check_std_embed_parity/1, xat_forms_has_defmacro/1, xat_check_defmacro_ns/1, xat_phase0_wave12_selfcheck/0, xat_run_phase0/1, xat_ir_test_args_str/0, xat_run_ir_gas/5, xat_run_ir_opcodes/2, xat_parity_lisp_src/0, xat_verify_parity_bin/3, xat_phase1_finish/5, xat_phase1_parity/6, xat_run_phase1/2, xat_run_phase2/2, xat_json_unesc_loop/4, xat_extract_h2_prose/1, xat_run_phase3/3, xat_p3_codegen_src/0, xat_p3_gc_src/0, xat_p3_bt_src/0, xat_run_phase4_part1/3, xat_run_phase4_part2/2, xat_run_phase4_part3/2, xat_run_phase4_part4/2, xat_p4g_src/0, xat_p4g_run/5, xat_p4g_stack/4, xat_p4g_flags/1, xat_p4g_files/2, xat_p4g_trace/4, xat_run_phase4_part5/3, xat_run_phase4/2, xat_p5_dialect_src/1, xat_check_p5_calls/5, xat_run_phase5_dialect/3, xat_check_pure_rejects/3, xat_run_phase5_tools/2, xat_p5_actors_src/0, xat_tcp_n1_worker/3, xat_check_p5_actor_captures/1, xat_run_phase5_actors_tcp/3, xat_sec_net_hexd/1, xat_sec_net_hex4/1, xat_sec_net_src/0, xat_sec_net_argv/4, xat_sec_net_srv_worker/3, xat_sec_net_idle_worker/2, xat_sec_net_inject/1, xat_sec_net_client/4, xat_sec_net_eval_client/5, xat_sec_net_battery/3, xat_sec_net_all_in/2, xat_sec_net_wait_listen/2, xat_sec_net_have_all/2, xat_sec_net_collect/2, xat_sec_net_srv_ok/2, xat_sec_net_neg/3, xat_sec_net_pos/3, xat_sec_net_run/3, xat_sec_kat_src/0, xat_sec_kat_expect_lens_loop/2, xat_sec_kat_rep/2, xat_sec_kat_all/4, xat_sec_kat_run/3, xat_sec_net_be16/1, xat_sec_net_fake_head/1, xat_sec_net_fake_tail0/0, xat_sec_net_fake_tail1/0, xat_sec_net_mk_fake/5, xat_sec_net_esc_loop/4, xat_sec_net_chat/2, xat_sec_net_frame/0, xat_sec_net_timed_client/6, xat_sec_net_hs_checks/11, xat_sec_net_hs/3, xat_tcp_source_section/3, xat_tcp_source_ordered/3, xat_check_p5_tcp_send/1, xat_p5_find_def/2, xat_check_p5_jit_callback/1, xat_run_phase5/2, xat_verify_os_builtins/1, xat_verify_eval_bin/1, xat_verify_linker_bin/3, xat_replace_first/3, xat_xm_link_argv/5, xat_xm_link/7, xat_xm_run/4, xat_xm_reject/7, xat_xm_a0/0, xat_xm_b/0, xat_verify_linker_xmod/3, xat_verify_cli_bin/3, xat_run_phase6/2, xat_p7_v2_src/0, xat_check_p7_calls/2, xat_run_phase7/2, xat_p8_o2_src/0, xat_verify_cli_o2/5, xat_run_phase8/2, xat_p9_types_src/0, xat_p9_err_cases/0, xat_check_p9_type_errs/3, xat_run_phase9/2, xat_sec_hide/0, xat_sec_d1_bad_cases/0, xat_sec_fn_defs_caps/4, xat_sec_fn_defs/3, xat_sec_run_bad/4, xat_sec_ok_src/0, xat_sec_cut_bt/1, xat_sec_run1/3, xat_sec_compile/6, xat_sec_d1_one/4, xat_sec_d1_ok_one/5, xat_sec_d2_unbound_cases/0, xat_sec_d2_names/0, xat_sec_d2_bad_loop/6, xat_sec_d2_ok_src/0, xat_sec_d2_pure_rej_src/0, xat_sec_d2_pure_rej_loop/5, xat_sec_d2_ok_one/4, xat_sec_d2_sandbox/2, xat_sec_d2_xao/3, xat_sec_d3_cases/0, xat_sec_d3_extra_defs/0, xat_sec_d3_cmp/4, xat_sec_par_caps/7, xat_sec_par/6, xat_sec_d3/3, xat_sec_sink_defs/0, xat_sec_sink_cases/0, xat_sec_gread_defs/0, xat_sec_gread_cases/0, xat_sec_else_defs/0, xat_sec_else_cases/0, xat_sec_par_extra/3, xat_sec_slice_user_fn/3, xat_sec_ar_cases/0, xat_sec_ar_loop/5, xat_sec_ar_ok/3, xat_sec_ar_sandbox/2, xat_sec_ar_xao/3, xat_sec_ax_build/7, xat_sec_ax_run/9, xat_private_group_p/2, xat_check_xao_ancestors/7, xat_check_xao_ancestors_shared/8, xat_check_xao_output_input_aliases/4, xat_check_xao_alias_exec_budget/4, xat_sec_xao_auth/3, xat_sec_arity/4, xat_sec_sh_entries/0, xat_sec_sh_plist/3, xat_sec_sh_lam/1, xat_sec_sh_binder_cases/4, xat_sec_sh_par_def/3, xat_sec_sh_batch_exprs/6, xat_sec_sh_batch_entries/4, xat_sec_sh_udef_cases/3, xat_sec_sh_udef_loop/4, xat_sec_sh_driver_calls/3, xat_count_sub_loop/5, xat_first_diff_idx/5, xat_diff_snippet/2, xat_sec_sh_run_batch/5, xat_sec_shadow/3, xat_sec_cap_src/1, xat_sec_cap_fns/0, xat_sec_cap_run_fns/3, xat_sec_cap_no_files/2, xat_sec_cap_one/4, xat_sec_cap_daemon/3, xat_sec_cap_evil/2, xat_sec_cap/3, xat_rtfix_dot_src/0, xat_rtfix_dot_ext_exp/0, xat_rtfix_sandbox_src/0, xat_rtfix_dot/3, xat_rtfix_dot_sandbox/2, xat_rtfix_apply_src/0, xat_rtfix_apply/3, xat_rtfix_prefix/0, xat_rtfix_err_cases/0, xat_rtfix_errs_one/4, xat_rtfix_try/3, xat_f64v_src/0, xat_f64v_one/4, xat_f64v_keys/1, xat_f64v_run/3, xat_rtfix_run/3, xat_sec_types_run/2, xat_p10_perf_src/0, xat_run_p10a/2, xat_expect_fail_tokens/3, xat_expect_fail_stdout_tokens/3, xat_expect_ok_tokens/3, xat_expect_ok_exact/3, xat_run_p10b/3, xat_run_p10c/3, xat_run_p10d/2, xat_run_p10e_daemon/4, xat_check_daemon_client_isolation/3, xat_check_daemon_client_deadline/3, xat_check_build_publication/3, xat_run_p10e/3, xat_check_compiler_safety_output/2, xat_run_compiler_safety/2, xat_native_runtime_safety_src/0, xat_check_native_runtime_safety/2, xat_run_native_runtime_safety/2, xat_run_phase10/2, xat_p11_simd_i64_src/0, xat_run_p11a/2, xat_p11_adt_src/0, xat_run_p11b/3, xat_run_p11c/2, xat_run_p11d/3, xat_run_p11e/3, xat_run_phase11/2, xat_p12_rt_src/0, xat_p12_sb_src/0, xat_run_phase12/2, xat_p13a_src/0, xat_run_p13a/2, xat_p13b_src/0, xat_run_p13b/2, xat_p13c_src/0, xat_run_p13c/2, xat_sec_sandbox_src/0, xat_sec_sandbox_run/2, xat_run_phase13_core/2, xat_run_phase13/2, xat_sec_toolchain_planted/2, xat_sec_toolchain_a1/2, xat_sec_toolchain_a2/3, xat_sec_toolchain_a3/2, xat_sec_toolchain_a4/2, xat_sec_toolchain_a5/1, xat_sec_toolchain_a6/3, xat_sec_toolchain_a7/2, xat_sec_toolchain_a8/2, xat_sec_toolchain_a9/2, xat_sec_toolchain_a10/2, xat_sec_toolchain_a11/2, xat_sec_toolchain_a12/2, xat_sec_toolchain_a13/2, xat_sec_toolchain_a14/3, xat_pg_fixtures_script/0, xat_sec_pg_fixtures/3, xat_sec_toolchain_a15/4, xat_sec_toolchain_a16/5, xat_run_sec_toolchain/2, xat_p14_check_parity/8, xat_p14a_src/0, xat_p14b_src/0, xat_p14c_axpy_src/0, xat_p14c_unroll_src/0, xat_p14c_pmap_src/0, xat_p14_axpy_exp/0, xat_p14_unroll_exp/0, xat_p14_pmap_round_exp_loop/3, xat_p14_pmap_exp/0, xat_p14b_exp/0, xat_p14d_export_fbip_src/0, xat_p14d_tco_leaf_f64_src/0, xat_p14d_pmap_try_src/0, xat_find_mini_alien/1, xat_p14d_mini_audit_run/4, xat_check_p14d_mini_alien/2, xat_p14d_r2_src/0, xat_p14d_r3_shad_typ_src/0, xat_p14d_r3_shad_fx_src/0, xat_p14d_r4_o2_src/0, xat_p14d_r5_s23_src/0, xat_check_p14d_r2/2, xat_p14e_src/0, xat_p14e_exp/0, xat_check_p14e/2, xat_run_phase14/2, xat_p15_tier1_src/0, xat_p15_tier2_src/0, xat_run_p15b_aot/2, xat_p15_repeat_chunk/3, xat_check_p15_seccomp_kernel/2, xat_run_p15d_cli/3, xat_p15u_err_p_src/0, xat_p15u_case_src/4, xat_p15u_names/0, xat_p15u_src/0, xat_p15u_checks/3, xat_p15u_names_loop/4, xat_run_p15e_uniq/2, xat_p15_iso_64m_src/0, xat_check_p15_peep_f3/1, xat_p15_f1_src/0, xat_check_p15_f1/2, xat_run_phase15/2, xat_check_cli_rejects_loop/4, xat_run_env_stats/3, xat_p15a_src/0, xat_p15a_exp/0, xat_p15b_src/0, xat_p15c_src/0, xat_p15d_src/0, xat_check_p15a/2, xat_check_p15b/2, xat_check_p15d_tcp/2, xat_p15e_src/0, xat_p15e_f5_src/0, xat_p15e_exp/0, xat_check_p15e/3, xat_run_phase16/2, xat_p16a_pos_src/0, xat_check_p16a/3, xat_p16b_pure_src/0, xat_p16b_jit_src/0, xat_p16b_grow_chk/2, xat_check_p16b/2, xat_check_p16c_xao/3, xat_check_p16c/4, xat_check_p16d/3, xat_check_p16a_xao/3, xat_p17ovr_write/3, xat_p17ovr_case/7, xat_check_p17a_xao_ovr/3, xat_check_p17a_xao_xif2/3, xat_check_p17_macro_validation/4, xat_check_p17_result_io_hygiene/4, xat_check_p17_neon_lib/4, xat_p16e_src/0, xat_p16e_jit_src/0, xat_p16e_mk_180_defuns/3, xat_p16e_reject_cases_at/2, xat_check_p16e/3, xat_run_phase17/2, xat_p17a_src/0, xat_check_p17a/3, xat_has_lean_p/0, xat_check_p17b/3, xat_p17c_src/0, xat_p17c_hygiene_src/0, xat_check_p17c/3, xat_p17d_single_src/0, xat_check_p17d_multifile/4, xat_check_p17d_rejects/3, xat_fe_src/0, xat_fe_parse_exp/0, xat_fe_sandbox_exp/0, xat_fe_reject_cases/0, xat_fe_jit_reject_src/1, xat_check_frontend_fixes/3, xat_check_frontend_evalfast/3, xat_check_unique_contract_types_loop/4, xat_check_unique_contract_types/2, xat_check_unique_contract_order/3, xat_run_phase18/2, xat_p19_nums/3, xat_p19_src/0, xat_p19_sb_src/0, xat_p19_calls/0, xat_p19_exp_sb/0, xat_p19_run_calls/5, xat_p19_collect_names/4, xat_p19_collect_std/3, xat_p19_builtin_defs/4, xat_p19_builtin_sum/4, xat_p19_drop_jit/2, xat_p19_builtin_parity/4, xat_p19_reject_cases/0, xat_p19_jit_reject_src/1, xat_p19_evalfast/3, xat_run_phase19/2, xat_p20_params/3, xat_p20_src/0, xat_p20_calls/0, xat_p20_fifo_src/1, xat_run_phase20/2, xat_p21_src/0, xat_p21_calls/0, xat_p21_shadow_src/0, xat_p21_shadow_calls/0, xat_p21_repeat/3, xat_p21_eval_calls/3, xat_p21_seed_of/1, xat_p21_seed_check/1, xat_p21_thread_src/0, xat_p21_thread_calls/0, xat_p21_thread_run/4, xat_p21_shadow_run/3, xat_p21_fmt_cli_run/2, xat_p21_defmacro_src/0, xat_p21_defmacro_calls/0, xat_p21_defmacro_run/3, xat_p21_xao_body_labels/2, xat_p21_xao_and_lib_macros_run/2, xat_p21_audit_regressions_run/3, xat_p21_audit2_regressions_run/3, xat_run_phase21_body/3, xat_run_phase21/2, xat_first_line/1, xat_rg_out_line/1, xat_rg_compile/4, xat_rg_expect_cerr/6, xat_rg_expect_eval_cerr/3, xat_rg_expect_line/3, xat_rg_run_compiled/8, xat_rg_note_line/3, xat_rg_collect_loop/3, xat_rg_air_mode_p/1, xat_rg_air_modes/0, xat_rg_any_air/1, xat_rg_drop_noair/2, xat_rg_effective_modes/1, xat_rg_tok/1, xat_rg_known_parse_loop/2, xat_rg_known_all/1, xat_rg_known_for/3, xat_rg_known_id/2, xat_rg_known_stale/3, xat_rg_air_argv/4, xat_rg_timeout/2, xat_rg_run_air/9, xat_rg_air_result/10, xat_rg_air_filter/2, xat_rg_print_lines/2, xat_sorted_strs_p/2, xat_str_lt/2, xat_sort_strs_split/3, xat_sort_strs_merge/3, xat_sort_strs/1, xat_rg_mode_valid/1, xat_rg_modes_loop/2, xat_rg_has/2, xat_rg_collect_files/2, xat_rg_known_index_loop/2, xat_rg_known_rev_map/2, xat_rg_known_map/1, xat_rg_known_check_loop/3, xat_rg_known_check_list/2, xat_rg_heavy_src_p/1, xat_rg_push_bkt/3, xat_rg_flatten_bkts/3, xat_rg_prepare_loop/6, xat_rg_prepare/2, xat_rg_check_cerr_res/4, xat_rg_exec_eval/6, xat_rg_exec_leg/9, xat_rg_exec_o2/8, xat_rg_kind_to_air_mode/1, xat_rg_unit_needs_dm_p/1, xat_rg_exec_unit/6, xat_rg_store_pairs/3, xat_rg_unit_fail_pairs/2, xat_rg_serial_loop/7, xat_rg_worker/8, xat_rg_spawn_workers/7, xat_rg_dispatch_init/4, xat_rg_fail_queued_units/3, xat_rg_pool_loop/5, xat_rg_filter_air_run/3, xat_rg_display_modes/2, xat_rg_collect_case_modes/5, xat_rg_finish_specs/6, xat_rg_aggregate/4, xat_run_regress/2, xat_default_cfg/0, xat_all_digits/3, xat_parse_only/2, xat_parse_jobs/2, xat_int_in_list/2, xat_parse_phases_loop/2, xat_parse_phases/2, xat_parse_args_loop/2, xat_parse_args/1, xat_mktemp_dir/1, xat_run_phase_n/4, xat_total_phases/0, xat_all_phase_nums/0, xat_order_phase_deps/2, xat_selected_phases/1, xat_print_skips_loop/3, xat_skip_count/1, xat_run_phase_list/8, xat_run_all/8, xat_print_fails/1, xat_flatten_str_loop/4, xat_strip_cr_loop/4, xat_flatten_fail/1, xat_map_flatten_fails/2, xat_write_worker_outs/6, xat_cleanup_and_finish_cfg/4, xat_cleanup_and_finish/3, xat_build_worker_base_args/1, xat_lpt_phase_buckets/0, xat_canonical_specs_22/0, xat_unified_worker/10, xat_unified_spawn_workers/9, xat_phase_crash_msg/2, xat_unified_fail_queued/4, xat_unified_pool_loop/6, xat_strip_one_nl/1, xat_append_skip_file/2, xat_split_lines_loop/4, xat_valid_uint_p/1, xat_filter_nonempty/2, xat_parse_summary_file/1, xat_aggregate_buckets/8, xat_run_parallel_phases/2, xat_usage_line/0, xat_main_run/2, xat_self_dir/0, xat_join_or_empty/2, xat_resolve_default/4, xat_resolve_defaults/1, xat_cookie_ok/0, xat_selected_has_6/1, xa_cli_main/0]).
+-export([xat_contains/2, xat_startswith/2, xat_endswith/2, xat_is_ws_cc/1, xat_rstrip_nl_loop/2, xat_rstrip_nl/1, xat_trim_left/3, xat_trim_right/3, xat_trim/1, xat_last_slash_loop/2, xat_strip_trailing_slash/2, xat_dirname/1, xat_path_join/2, xat_scan_digits_end/3, xat_extract_int_after/2, xat_last_line_loop/2, xat_last_nonempty_line/1, xat_list_len_loop/2, xat_list_len/1, xat_rev_prepend/2, xat_append_list/2, xat_ms_since/1, xat_trunc/2, xat_gen_prefixed_loop/4, xat_gen_range_loop/3, xat_check_all_tokens/2, xat_map_put_list/2, xat_stat_exists/1, xat_which_loop/2, xat_which_local/1, xat_which/1, xat_td_of/1, xat_skip/3, xat_read_skips/1, xat_count_lines_loop/4, xat_lean_path/0, xat_lean_skip/2, xat_preflight_line/1, xat_preflight_loop/1, xat_preflight/0, xat_exec_check/3, xat_check_ldd_static/2, xat_min_objdump_insns/0, xat_count_insn_lines_loop/3, xat_objdump_verdict/2, xat_objdump_selfcheck/0, xat_objdump_note/0, xat_check_objdump_gas/2, xat_check_objdump_elf/2, xat_check_objdump_elf_run/3, xat_compile_elf/5, xat_dm_path_safe_loop/3, xat_dm_path_safe_p/1, xat_dm_escape_loop/5, xat_dm_escape/1, xat_dm_abs/2, xat_dm_rpc/3, xat_dm_kill_pid/3, xat_dm_start/3, xat_dm_stop/1, xat_dm_kill_leftovers/1, xat_dm_cold_compile/4, xat_dm_compile_ex/5, xat_dm_compile/5, xat_dm_compile_elf/6, xat_dm_expect_fail_tokens/7, xat_safe_unlink/1, xat_gas_available/0, xat_compile_gas/6, xat_oracle_check/6, xat_first_err/1, xat_compiler_modules/0, xat_read_mods_loop/3, xat_stage0_vm_names/0, xat_stage0_native_only_names/0, xat_stage0_builtins_map/0, xat_specials_map/0, xat_is_defun_head/1, xat_is_struct_head/1, xat_is_type_head/1, xat_eff_param_valid_p/1, xat_tparams_valid_p/3, xat_hdr_sym/2, xat_def_hdr_sym/1, xat_type_hdr_sym/1, xat_hdr_tparams_map_loop/2, xat_hdr_tparams_map/1, xat_is_type_spec/3, xat_struct_fields/3, xat_add_struct_field_arities/4, xat_param_sym/1, xat_let_bind_sym/1, xat_type_is_unique_p/1, xat_lam_bind_sym/1, xat_lambda_body/1, xat_strip_contracts/1, xat_eff_list_p/1, xat_strip_cap/1, xat_defun_body/1, xat_collect_arities_loop/4, xat_collect_type_names_loop/2, xat_find_dup_names_loop/3, xat_audit_params/4, xat_push_same_bound/3, xat_audit_let_binds/6, xat_audit_letstar_binds/5, xat_audit_cond_push/3, xat_audit_case_push/3, xat_audit_lam_params/5, xat_audit_mv_vars/5, xat_thread_bad_head_p/1, xat_proper_list_p/1, xat_audit_thread_steps/7, xat_push_qq_unq/3, xat_audit_walk/6, xat_static_audit_loop/5, xat_static_audit/2, xat_tr_push_all/3, xat_tr_push_seq/3, xat_tr_push_let_rhss/2, xat_tr_push_cond/3, xat_tr_push_case/3, xat_tr_push_thread_steps/3, xat_tr_push_thread/3, xat_tr_walk/2, xat_audit_tail_rec_loop/2, xat_audit_tail_rec/1, xat_check_ns_loop/2, xat_check_type_ns_loop/2, xat_skip_sp/3, xat_scan_sym_end/3, xat_scan_def_name_start/3, xat_scan_def_at/5, xat_scan_def_lines/5, xat_scan_file_defuns/3, xat_scan_siblings_loop/4, xat_find_collisions_loop/3, xat_collect_strs/2, xat_find_def_form/2, xat_decode_emb/6, xat_std_def_names/2, xat_first_missing/2, xat_check_std_embed_parity/1, xat_forms_has_defmacro/1, xat_check_defmacro_ns/1, xat_phase0_wave12_selfcheck/0, xat_phase0_t7_selfcheck/0, xat_run_phase0/1, xat_ir_test_args_str/0, xat_run_ir_gas/5, xat_run_ir_opcodes/2, xat_parity_lisp_src/0, xat_verify_parity_bin/3, xat_phase1_finish/5, xat_phase1_parity/6, xat_run_phase1/2, xat_run_phase2/2, xat_json_unesc_loop/4, xat_extract_h2_prose/1, xat_run_phase3/3, xat_p3_codegen_src/0, xat_p3_gc_src/0, xat_p3_bt_src/0, xat_run_phase4_part1/3, xat_run_phase4_part2/2, xat_run_phase4_part3/2, xat_run_phase4_part4/2, xat_p4g_src/0, xat_p4g_run/5, xat_p4g_stack/4, xat_p4g_flags/1, xat_p4g_files/2, xat_p4g_trace/4, xat_run_phase4_part5/3, xat_run_phase4/2, xat_p5_dialect_src/1, xat_check_p5_calls/5, xat_run_phase5_dialect/3, xat_check_pure_rejects/3, xat_run_phase5_tools/2, xat_p5_actors_src/0, xat_tcp_n1_worker/3, xat_check_p5_actor_captures/1, xat_run_phase5_actors_tcp/3, xat_sec_net_hexd/1, xat_sec_net_hex4/1, xat_sec_net_src/0, xat_sec_net_argv/4, xat_sec_net_srv_worker/3, xat_sec_net_idle_worker/2, xat_sec_net_inject/1, xat_sec_net_client/4, xat_sec_net_eval_client/5, xat_sec_net_battery/3, xat_sec_net_all_in/2, xat_sec_net_wait_listen/2, xat_sec_net_have_all/2, xat_sec_net_collect/2, xat_sec_net_srv_ok/2, xat_sec_net_neg/3, xat_sec_net_pos/3, xat_sec_net_run/3, xat_sec_kat_src/0, xat_sec_kat_expect_lens_loop/2, xat_sec_kat_rep/2, xat_sec_kat_all/4, xat_sec_kat_run/3, xat_sec_net_be16/1, xat_sec_net_fake_head/1, xat_sec_net_fake_tail0/0, xat_sec_net_fake_tail1/0, xat_sec_net_mk_fake/5, xat_sec_net_esc_loop/4, xat_sec_net_chat/2, xat_sec_net_frame/0, xat_sec_net_timed_client/6, xat_sec_net_hs_checks/11, xat_sec_net_hs/3, xat_tcp_source_section/3, xat_tcp_source_ordered/3, xat_check_p5_tcp_send/1, xat_p5_find_def/2, xat_check_p5_jit_callback/1, xat_run_phase5/2, xat_verify_os_builtins/1, xat_verify_eval_bin/1, xat_verify_linker_bin/3, xat_replace_first/3, xat_xm_link_argv/5, xat_xm_link/7, xat_xm_run/4, xat_xm_reject/7, xat_xm_a0/0, xat_xm_b/0, xat_verify_linker_xmod/3, xat_verify_cli_bin/3, xat_run_phase6/2, xat_p7_v2_src/0, xat_check_p7_calls/2, xat_run_phase7/2, xat_p8_o2_src/0, xat_verify_cli_o2/5, xat_run_phase8/2, xat_p9_types_src/0, xat_p9_err_cases/0, xat_check_p9_type_errs/3, xat_run_phase9/2, xat_sec_hide/0, xat_sec_d1_bad_cases/0, xat_sec_fn_defs_caps/4, xat_sec_fn_defs/3, xat_sec_run_bad/4, xat_sec_ok_src/0, xat_sec_cut_bt/1, xat_sec_run1/3, xat_sec_compile/6, xat_sec_d1_one/4, xat_sec_d1_ok_one/5, xat_sec_d2_unbound_cases/0, xat_sec_d2_names/0, xat_sec_d2_bad_loop/6, xat_sec_d2_ok_src/0, xat_sec_d2_pure_rej_src/0, xat_sec_d2_pure_rej_loop/5, xat_sec_d2_ok_one/4, xat_sec_d2_sandbox/2, xat_sec_d2_xao/3, xat_sec_d3_cases/0, xat_sec_d3_extra_defs/0, xat_sec_d3_cmp/4, xat_sec_par_caps/7, xat_sec_par/6, xat_sec_d3/3, xat_sec_sink_defs/0, xat_sec_sink_cases/0, xat_sec_gread_defs/0, xat_sec_gread_cases/0, xat_sec_else_defs/0, xat_sec_else_cases/0, xat_sec_par_extra/3, xat_sec_slice_user_fn/3, xat_sec_ar_cases/0, xat_sec_ar_loop/5, xat_sec_ar_ok/3, xat_sec_ar_sandbox/2, xat_sec_ar_xao/3, xat_sec_ax_build/7, xat_sec_ax_run/9, xat_private_group_p/2, xat_check_xao_ancestors/7, xat_check_xao_ancestors_shared/8, xat_check_xao_output_input_aliases/4, xat_check_xao_alias_exec_budget/4, xat_sec_xao_auth/3, xat_sec_arity/4, xat_sec_sh_entries/0, xat_sec_sh_plist/3, xat_sec_sh_lam/1, xat_sec_sh_binder_cases/4, xat_sec_sh_par_def/3, xat_sec_sh_batch_exprs/6, xat_sec_sh_batch_entries/4, xat_sec_sh_udef_cases/3, xat_sec_sh_udef_loop/4, xat_sec_sh_driver_calls/3, xat_count_sub_loop/5, xat_first_diff_idx/5, xat_diff_snippet/2, xat_sec_sh_run_batch/5, xat_sec_shadow/3, xat_sec_cap_src/1, xat_sec_cap_fns/0, xat_sec_cap_run_fns/3, xat_sec_cap_no_files/2, xat_sec_cap_one/4, xat_sec_cap_daemon/3, xat_sec_cap_evil/2, xat_sec_cap/3, xat_rtfix_dot_src/0, xat_rtfix_dot_ext_exp/0, xat_rtfix_sandbox_src/0, xat_rtfix_dot/3, xat_rtfix_dot_sandbox/2, xat_rtfix_apply_src/0, xat_rtfix_apply/3, xat_rtfix_prefix/0, xat_rtfix_err_cases/0, xat_rtfix_errs_one/4, xat_rtfix_try/3, xat_f64v_src/0, xat_f64v_one/4, xat_f64v_keys/1, xat_f64v_run/3, xat_rtfix_run/3, xat_sec_types_run/2, xat_p10_perf_src/0, xat_run_p10a/2, xat_expect_fail_tokens/3, xat_expect_fail_stdout_tokens/3, xat_expect_ok_tokens/3, xat_expect_ok_exact/3, xat_run_p10b/3, xat_run_p10c/3, xat_run_p10d/2, xat_run_p10e_daemon/4, xat_check_daemon_client_isolation/3, xat_check_daemon_client_deadline/3, xat_check_build_publication/3, xat_run_p10e/3, xat_check_compiler_safety_output/2, xat_run_compiler_safety/2, xat_native_runtime_safety_src/0, xat_check_native_runtime_safety/2, xat_run_native_runtime_safety/2, xat_run_phase10/2, xat_p11_simd_i64_src/0, xat_run_p11a/2, xat_p11_adt_src/0, xat_run_p11b/3, xat_run_p11c/2, xat_run_p11d/3, xat_run_p11e/3, xat_run_phase11/2, xat_p12_rt_src/0, xat_p12_sb_src/0, xat_run_phase12/2, xat_p13a_src/0, xat_run_p13a/2, xat_p13b_src/0, xat_run_p13b/2, xat_p13c_src/0, xat_run_p13c/2, xat_sec_sandbox_src/0, xat_sec_sandbox_run/2, xat_run_phase13_core/2, xat_run_phase13/2, xat_sec_toolchain_planted/2, xat_sec_toolchain_a1/2, xat_sec_toolchain_a2/3, xat_sec_toolchain_a3/2, xat_sec_toolchain_a4/2, xat_sec_toolchain_a5/1, xat_sec_toolchain_a6/3, xat_sec_toolchain_a7/2, xat_sec_toolchain_a8/2, xat_sec_toolchain_a9/2, xat_sec_toolchain_a10/2, xat_sec_toolchain_a11/2, xat_sec_toolchain_a12/2, xat_sec_toolchain_a13/2, xat_sec_toolchain_a14/3, xat_pg_fixtures_script/0, xat_sec_pg_fixtures/3, xat_sec_toolchain_a15/4, xat_sec_toolchain_a16/5, xat_run_sec_toolchain/2, xat_p14_check_parity/8, xat_p14a_src/0, xat_p14b_src/0, xat_p14c_axpy_src/0, xat_p14c_unroll_src/0, xat_p14c_pmap_src/0, xat_p14_axpy_exp/0, xat_p14_unroll_exp/0, xat_p14_pmap_round_exp_loop/3, xat_p14_pmap_exp/0, xat_p14b_exp/0, xat_p14d_export_fbip_src/0, xat_p14d_tco_leaf_f64_src/0, xat_p14d_pmap_try_src/0, xat_find_mini_alien/1, xat_p14d_mini_audit_run/4, xat_check_p14d_mini_alien/2, xat_p14d_r2_src/0, xat_p14d_r3_shad_typ_src/0, xat_p14d_r3_shad_fx_src/0, xat_p14d_r4_o2_src/0, xat_p14d_r5_s23_src/0, xat_check_p14d_r2/2, xat_p14e_src/0, xat_p14e_exp/0, xat_check_p14e/2, xat_run_phase14/2, xat_p15_tier1_src/0, xat_p15_tier2_src/0, xat_run_p15b_aot/2, xat_p15_repeat_chunk/3, xat_check_p15_seccomp_kernel/2, xat_run_p15d_cli/3, xat_p15u_err_p_src/0, xat_p15u_case_src/4, xat_p15u_names/0, xat_p15u_src/0, xat_p15u_checks/3, xat_p15u_names_loop/4, xat_run_p15e_uniq/2, xat_p15_iso_64m_src/0, xat_check_p15_peep_f3/1, xat_p15_f1_src/0, xat_check_p15_f1/2, xat_run_phase15/2, xat_check_cli_rejects_loop/4, xat_run_env_stats/3, xat_p15a_src/0, xat_p15a_exp/0, xat_p15b_src/0, xat_p15c_src/0, xat_p15d_src/0, xat_check_p15a/2, xat_check_p15b/2, xat_check_p15d_tcp/2, xat_p15e_src/0, xat_p15e_f5_src/0, xat_p15e_exp/0, xat_check_p15e/3, xat_run_phase16/2, xat_p16a_pos_src/0, xat_check_p16a/3, xat_p16b_pure_src/0, xat_p16b_jit_src/0, xat_p16b_grow_chk/2, xat_check_p16b/2, xat_check_p16c_xao/3, xat_check_p16c/4, xat_check_p16d/3, xat_check_p16a_xao/3, xat_p17ovr_write/3, xat_p17ovr_case/7, xat_check_p17a_xao_ovr/3, xat_check_p17a_xao_xif2/3, xat_check_p17_macro_validation/4, xat_check_p17_result_io_hygiene/4, xat_check_p17_neon_lib/4, xat_p16e_src/0, xat_p16e_jit_src/0, xat_p16e_mk_180_defuns/3, xat_p16e_reject_cases_at/2, xat_check_p16e/3, xat_run_phase17/2, xat_p17a_src/0, xat_check_p17a/3, xat_has_lean_p/0, xat_check_p17b/3, xat_p17c_src/0, xat_p17c_hygiene_src/0, xat_check_p17c/3, xat_p17d_single_src/0, xat_check_p17d_multifile/4, xat_check_p17d_rejects/3, xat_fe_src/0, xat_fe_parse_exp/0, xat_fe_sandbox_exp/0, xat_fe_reject_cases/0, xat_fe_jit_reject_src/1, xat_check_frontend_fixes/3, xat_check_frontend_evalfast/3, xat_check_unique_contract_types_loop/4, xat_check_unique_contract_types/2, xat_check_unique_contract_order/3, xat_run_phase18/2, xat_p19_nums/3, xat_p19_src/0, xat_p19_sb_src/0, xat_p19_calls/0, xat_p19_exp_sb/0, xat_p19_run_calls/5, xat_p19_collect_names/4, xat_p19_collect_std/3, xat_p19_builtin_defs/4, xat_p19_builtin_sum/4, xat_p19_drop_jit/2, xat_p19_builtin_parity/4, xat_p19_reject_cases/0, xat_p19_jit_reject_src/1, xat_p19_evalfast/3, xat_run_phase19/2, xat_p20_params/3, xat_p20_src/0, xat_p20_calls/0, xat_p20_fifo_src/1, xat_run_phase20/2, xat_p21_src/0, xat_p21_calls/0, xat_p21_shadow_src/0, xat_p21_shadow_calls/0, xat_p21_repeat/3, xat_p21_eval_calls/3, xat_p21_seed_of/1, xat_p21_seed_check/1, xat_p21_thread_src/0, xat_p21_thread_calls/0, xat_p21_thread_run/4, xat_p21_shadow_run/3, xat_p21_fmt_cli_run/2, xat_p21_defmacro_src/0, xat_p21_defmacro_calls/0, xat_p21_defmacro_run/3, xat_p21_xao_body_labels/2, xat_p21_xao_and_lib_macros_run/2, xat_p21_audit_regressions_run/3, xat_p21_audit2_regressions_run/3, xat_run_phase21_body/3, xat_run_phase21/2, xat_first_line/1, xat_rg_out_line/1, xat_rg_compile/4, xat_rg_expect_cerr/6, xat_rg_expect_eval_cerr/3, xat_rg_expect_line/3, xat_rg_run_compiled/8, xat_rg_note_line/3, xat_rg_collect_loop/3, xat_rg_air_mode_p/1, xat_rg_air_modes/0, xat_rg_any_air/1, xat_rg_drop_noair/2, xat_rg_effective_modes/1, xat_rg_tok/1, xat_rg_known_parse_loop/2, xat_rg_known_all/1, xat_rg_known_for/3, xat_rg_known_id/2, xat_rg_known_stale/3, xat_rg_air_argv/4, xat_rg_timeout/2, xat_rg_run_air/9, xat_rg_air_result/10, xat_rg_air_filter/2, xat_rg_print_lines/2, xat_sorted_strs_p/2, xat_str_lt/2, xat_sort_strs_split/3, xat_sort_strs_merge/3, xat_sort_strs/1, xat_rg_mode_valid/1, xat_rg_modes_loop/2, xat_rg_has/2, xat_rg_collect_files/2, xat_rg_known_index_loop/2, xat_rg_known_rev_map/2, xat_rg_known_map/1, xat_rg_known_check_loop/3, xat_rg_known_check_list/2, xat_rg_heavy_src_p/1, xat_rg_push_bkt/3, xat_rg_flatten_bkts/3, xat_rg_prepare_loop/6, xat_rg_prepare/2, xat_rg_check_cerr_res/4, xat_rg_exec_eval/6, xat_rg_exec_leg/9, xat_rg_exec_o2/8, xat_rg_kind_to_air_mode/1, xat_rg_unit_needs_dm_p/1, xat_rg_exec_unit/6, xat_rg_store_pairs/3, xat_rg_unit_fail_pairs/2, xat_rg_serial_loop/7, xat_rg_worker/8, xat_rg_spawn_workers/7, xat_rg_dispatch_init/4, xat_rg_fail_queued_units/3, xat_rg_pool_loop/5, xat_rg_filter_air_run/3, xat_rg_display_modes/2, xat_rg_collect_case_modes/5, xat_rg_finish_specs/6, xat_rg_aggregate/4, xat_run_regress/2, xat_default_cfg/0, xat_all_digits/3, xat_parse_only/2, xat_parse_jobs/2, xat_int_in_list/2, xat_parse_phases_loop/2, xat_parse_phases/2, xat_parse_args_loop/2, xat_parse_args/1, xat_mktemp_dir/1, xat_run_phase_n/4, xat_total_phases/0, xat_all_phase_nums/0, xat_order_phase_deps/2, xat_selected_phases/1, xat_print_skips_loop/3, xat_skip_count/1, xat_run_phase_list/8, xat_run_all/8, xat_print_fails/1, xat_flatten_str_loop/4, xat_strip_cr_loop/4, xat_flatten_fail/1, xat_map_flatten_fails/2, xat_write_worker_outs/6, xat_cleanup_and_finish_cfg/4, xat_cleanup_and_finish/3, xat_build_worker_base_args/1, xat_lpt_phase_buckets/0, xat_canonical_specs_22/0, xat_unified_worker/10, xat_unified_spawn_workers/9, xat_phase_crash_msg/2, xat_unified_fail_queued/4, xat_unified_pool_loop/6, xat_strip_one_nl/1, xat_append_skip_file/2, xat_split_lines_loop/4, xat_valid_uint_p/1, xat_filter_nonempty/2, xat_parse_summary_file/1, xat_aggregate_buckets/8, xat_run_parallel_phases/2, xat_usage_line/0, xat_main_run/2, xat_self_dir/0, xat_join_or_empty/2, xat_resolve_default/4, xat_resolve_defaults/1, xat_cookie_ok/0, xat_selected_has_6/1, xa_cli_main/0]).
 
 %% Discovered pure test-assertion macros (via alien-fmt --discover-macros)
 %% Invoke a compiled binary's `--call` entrypoint and assert exact trimmed stdout.
@@ -1074,6 +1074,10 @@ xat_stage0_vm_names() ->
         "xa-try",
         "xa-jit-sandbox",
         "xa-jit-sandbox-stats",
+        "bytes-byte",
+        "bytes-u32",
+        "bytes-u64",
+        "bytes-concat",
         "pmap",
         "pmap-vec",
         "pfold",
@@ -1154,8 +1158,34 @@ xat_is_struct_head(Hd) ->
 xat_is_type_head(Hd) ->
     (Hd =:= type).
 
-%% Validate that a generic header tail is a proper list of distinct non-reserved symbol type parameters.
-xat_tparams_valid_p(Tps, Seen) ->
+%% Validate that a `!`-prefixed effect parameter has a non-empty suffix not colliding with builtin caps or unique bases.
+xat_eff_param_valid_p(Nm) ->
+    case ((al_len(Nm) =< 1) orelse (not (al_at(Nm, 0) =:= 33))) of
+        true -> nil;
+        false ->
+            Suf = al_sub(Nm, 1, al_len(Nm)),
+            (not ((Suf =:= "io") orelse
+    (Suf =:= "fs") orelse
+    (Suf =:= "fs-ro") orelse
+    (Suf =:= "fs-rw") orelse
+    (Suf =:= "net") orelse
+    (Suf =:= "exec") orelse
+    (Suf =:= "actors") orelse
+    (Suf =:= "jit") orelse
+    (Suf =:= "try") orelse
+    (Suf =:= "dyn") orelse
+    (Suf =:= "pure") orelse
+    (Suf =:= "vec") orelse
+    (Suf =:= "map") orelse
+    (Suf =:= "i64-vec") orelse
+    (Suf =:= "f64-vec") orelse
+    (Suf =:= "f32-vec") orelse
+    (Suf =:= "i32-vec") orelse
+    (Suf =:= "u8-vec")))
+    end.
+
+%% Validate that a generic header tail is a proper list of distinct non-reserved type (and optionally effect) parameters.
+xat_tparams_valid_p(Tps, Seen, AllowEff) ->
     case (Tps =:= nil orelse Tps =:= []) of
         true -> true;
         false -> case ((is_list(Tps) andalso Tps =/= []) andalso
@@ -1164,14 +1194,20 @@ xat_tparams_valid_p(Tps, Seen) ->
             true -> Nm = string:lowercase(al_str(al_car(Tps))),
             case ((Nm =:= "t") orelse maps:is_key(Nm, Seen)) of
                 true -> nil;
-                false -> xat_tparams_valid_p(al_cdr(Tps), al_put(Seen, Nm, true))
+                false -> case ((al_len(Nm) > 0) andalso (al_at(Nm, 0) =:= 33)) of
+                    true -> case (al_truthy(AllowEff) andalso al_truthy(xat_eff_param_valid_p(Nm))) of
+                        true -> xat_tparams_valid_p(al_cdr(Tps), al_put(Seen, Nm, true), AllowEff);
+                        false -> nil
+                    end;
+                    false -> xat_tparams_valid_p(al_cdr(Tps), al_put(Seen, Nm, true), AllowEff)
+                end
             end;
             false -> nil
         end
     end.
 
-%% Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, or nil if invalid.
-xat_def_hdr_sym(Hdr) ->
+%% Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars when enabled.
+xat_hdr_sym(Hdr, AllowEff) ->
     case ((not (Hdr =:= nil orelse Hdr =:= [])) andalso
         is_atom(Hdr) andalso
         (not (string:lowercase(al_str(Hdr)) =:= "t"))) of
@@ -1181,11 +1217,19 @@ xat_def_hdr_sym(Hdr) ->
             is_atom(al_car(Hdr)) andalso
             (not (string:lowercase(al_str(al_car(Hdr))) =:= "t")) andalso
             al_pairp(al_cdr(Hdr)) andalso
-            al_truthy(xat_tparams_valid_p(al_cdr(Hdr), #{}))) of
+            al_truthy(xat_tparams_valid_p(al_cdr(Hdr), #{}, AllowEff))) of
             true -> al_car(Hdr);
             false -> nil
         end
     end.
+
+%% Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters.
+xat_def_hdr_sym(Hdr) ->
+    xat_hdr_sym(Hdr, true).
+
+%% Extract the defined symbol from a `type`/`struct`/`data` header, rejecting `!`-prefixed parameters.
+xat_type_hdr_sym(Hdr) ->
+    xat_hdr_sym(Hdr, nil).
 
 %% Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
 xat_hdr_tparams_map_loop(Tps, Acc) ->
@@ -1244,6 +1288,10 @@ xat_is_type_spec(T0, Tpset, Tdecls) ->
                 (S =:= "bytes") orelse
                 (S =:= "fn") orelse
                 (S =:= "function") orelse
+                (S =:= "?") orelse
+                (S =:= "tuple") orelse
+                (S =:= "future") orelse
+                (S =:= "values") orelse
                 maps:is_key(S, Tpset) orelse
                 maps:is_key(S, Tdecls));
             false -> nil
@@ -1324,6 +1372,43 @@ xat_let_bind_sym(Lhs) ->
         end
     end.
 
+%% Check whether a type annotation carries a `!` uniqueness prefix (symbol, string, or parameterized `(!vec T)`).
+xat_type_is_unique_p(Typ) ->
+    case is_atom(Typ) of
+        true -> S = al_str(Typ),
+        ((al_len(S) > 0) andalso (al_at(S, 0) =:= 33));
+        false -> case is_list(Typ) of
+            true -> ((al_len(Typ) > 0) andalso (al_at(Typ, 0) =:= 33));
+            false -> case (is_list(Typ) andalso Typ =/= []) of
+                true -> Hd = al_car(Typ),
+                case is_atom(Hd) of
+                    true -> S_1 = al_str(Hd),
+                    ((al_len(S_1) > 0) andalso (al_at(S_1, 0) =:= 33));
+                    false -> case is_list(Hd) of
+                        true -> ((al_len(Hd) > 0) andalso (al_at(Hd, 0) =:= 33));
+                        false -> nil
+                    end
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Extract the bound variable symbol from a bare `x` or typed `(x Type)` lambda/bind spec, rejecting `!` unique types.
+xat_lam_bind_sym(Spec) ->
+    case ((not (Spec =:= nil orelse Spec =:= [])) andalso is_atom(Spec)) of
+        true -> Spec;
+        false -> case ((is_list(Spec) andalso Spec =/= []) andalso
+            (not al_null(al_car(Spec))) andalso
+            is_atom(al_car(Spec)) andalso
+            al_pairp(al_cdr(Spec)) andalso
+            al_null(al_cdr(al_cdr(Spec))) andalso
+            (not al_truthy(xat_type_is_unique_p(al_car(al_cdr(Spec)))))) of
+            true -> al_car(Spec);
+            false -> nil
+        end
+    end.
+
 %% Strip an optional `-> ReturnType` annotation from a `lambda` body form list.
 xat_lambda_body(Rest) ->
     case ((is_list(Rest) andalso Rest =/= []) andalso
@@ -1352,6 +1437,21 @@ xat_strip_contracts(Rest) ->
         false -> Rest
     end.
 
+%% Verify every element of a parenthesized capability clause is a `!`-prefixed symbol in a proper list.
+xat_eff_list_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso
+            is_atom(al_car(Xs)) andalso
+            al_truthy(begin
+                S = al_str(al_car(Xs)),
+                ((al_len(S) > 0) andalso (al_at(S, 0) =:= 33))
+            end)) of
+            true -> xat_eff_list_p(al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
 %% Strip an optional `!cap` or `(!cap ...)` annotation before auditing a function body.
 xat_strip_cap(Rest) ->
     case ((is_list(Rest) andalso Rest =/= []) andalso al_pairp(al_cdr(Rest))) of
@@ -1363,12 +1463,7 @@ xat_strip_cap(Rest) ->
                     ((al_len(S) > 0) andalso (al_at(S, 0) =:= 33))
                 end)) of
                 true -> al_cdr(Rest);
-                false -> case ((is_list(C0) andalso C0 =/= []) andalso
-                    is_atom(al_car(C0)) andalso
-                    al_truthy(begin
-                        S_1 = al_str(al_car(C0)),
-                        ((al_len(S_1) > 0) andalso (al_at(S_1, 0) =:= 33))
-                    end)) of
+                false -> case ((is_list(C0) andalso C0 =/= []) andalso al_truthy(xat_eff_list_p(C0))) of
                     true -> al_cdr(Rest);
                     false -> Rest
                 end
@@ -1410,7 +1505,7 @@ xat_collect_arities_loop(Forms, Arities, Names, Tdecls) ->
                             false -> xat_collect_arities_loop(al_cdr(Forms), Arities, Names, Tdecls)
                         end;
                         false -> case (al_truthy(xat_is_struct_head(al_car(F))) andalso al_pairp(al_cdr(F))) of
-                            true -> Hsym_1 = xat_def_hdr_sym(al_car(al_cdr(F))),
+                            true -> Hsym_1 = xat_type_hdr_sym(al_car(al_cdr(F))),
                             case (not (Hsym_1 =:= nil orelse Hsym_1 =:= [])) of
                                 true ->
                                     Nstr = string:lowercase(al_str(Hsym_1)),
@@ -1443,13 +1538,13 @@ xat_collect_type_names_loop(Forms, Acc) ->
                         al_pairp(al_cdr(F)) andalso
                         al_pairp(al_cdr(al_cdr(F))) andalso
                         al_null(al_cdr(al_cdr(al_cdr(F))))) of
-                        true -> Hsym = xat_def_hdr_sym(al_car(al_cdr(F))),
+                        true -> Hsym = xat_type_hdr_sym(al_car(al_cdr(F))),
                         case (not (Hsym =:= nil orelse Hsym =:= [])) of
                             true -> xat_collect_type_names_loop(al_cdr(Forms), al_cons(string:lowercase(al_str(Hsym)), Acc));
                             false -> xat_collect_type_names_loop(al_cdr(Forms), Acc)
                         end;
                         false -> case (al_truthy(xat_is_struct_head(al_car(F))) andalso al_pairp(al_cdr(F))) of
-                            true -> Hsym_1 = xat_def_hdr_sym(al_car(al_cdr(F))),
+                            true -> Hsym_1 = xat_type_hdr_sym(al_car(al_cdr(F))),
                             case (not (Hsym_1 =:= nil orelse Hsym_1 =:= [])) of
                                 true -> xat_collect_type_names_loop(al_cdr(Forms), al_cons(string:lowercase(al_str(Hsym_1)), Acc));
                                 false -> xat_collect_type_names_loop(al_cdr(Forms), Acc)
@@ -1573,15 +1668,40 @@ xat_audit_case_push(Cls, Bmap, Stk) ->
             end
     end.
 
-%% Validate and bind target variable names of a `mv-let`/`bind` form.
-xat_audit_mv_vars(Vars, Bmap, Fn, Issues) ->
+%% Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope.
+xat_audit_lam_params(Params, Bmap, Seen, Fn, Issues) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> {values, Bmap, Issues};
+        false -> case al_null((is_list(Params) andalso Params =/= [])) of
+            true -> {values, Bmap, al_cons((Fn ++ ":bad_lambda"), Issues)};
+            false -> Ps = xat_lam_bind_sym(al_car(Params)),
+            case (Ps =:= nil orelse Ps =:= []) of
+                true -> xat_audit_lam_params(al_cdr(Params), Bmap, Seen, Fn, al_cons((Fn ++ ":bad_lambda"), Issues));
+                false ->
+                    Pnm = al_str(Ps),
+                    case maps:is_key(Pnm, Seen) of
+                        true -> xat_audit_lam_params(al_cdr(Params), Bmap, Seen, Fn, al_cons((Fn ++ ":bad_lambda"), Issues));
+                        false -> xat_audit_lam_params(al_cdr(Params), al_put(Bmap, Pnm, true), al_put(Seen, Pnm, true), Fn, Issues)
+                    end
+            end
+        end
+    end.
+
+%% Validate and bind bare or typed `(var Type)` target variable names of a `mv-let`/`bind` form.
+xat_audit_mv_vars(Vars, Bmap, Seen, Fn, Issues) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> {values, Bmap, Issues};
         false -> case al_null((is_list(Vars) andalso Vars =/= [])) of
             true -> {values, Bmap, al_cons((Fn ++ ":bad_mv_let"), Issues)};
-            false -> case al_null(is_atom(al_car(Vars))) of
-                true -> xat_audit_mv_vars(al_cdr(Vars), Bmap, Fn, al_cons((Fn ++ ":bad_mv_let"), Issues));
-                false -> xat_audit_mv_vars(al_cdr(Vars), al_put(Bmap, al_str(al_car(Vars)), true), Fn, Issues)
+            false -> Vs = xat_lam_bind_sym(al_car(Vars)),
+            case (Vs =:= nil orelse Vs =:= []) of
+                true -> xat_audit_mv_vars(al_cdr(Vars), Bmap, Seen, Fn, al_cons((Fn ++ ":bad_mv_let"), Issues));
+                false ->
+                    Vnm = al_str(Vs),
+                    case maps:is_key(Vnm, Seen) of
+                        true -> xat_audit_mv_vars(al_cdr(Vars), Bmap, Seen, Fn, al_cons((Fn ++ ":bad_mv_let"), Issues));
+                        false -> xat_audit_mv_vars(al_cdr(Vars), al_put(Bmap, Vnm, true), al_put(Seen, Vnm, true), Fn, Issues)
+                    end
             end
         end
     end.
@@ -1824,7 +1944,7 @@ xat_audit_walk(Fn, Stk, Arities, Builtins, Specials, Issues) ->
                                                         (not al_truthy(xat_proper_list_p(al_cdr(al_cdr(Args)))))) of
                                                         true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, al_cons((Fn ++ ":bad_mv_let"), Issues));
                                                         false ->
-                                                            {values, Nb_2, Iss1_2} = xat_audit_mv_vars(al_car(Args), Bound, Fn, Issues),
+                                                            {values, Nb_2, Iss1_2} = xat_audit_mv_vars(al_car(Args), Bound, #{}, Fn, Issues),
                                                             xat_audit_walk(
                                                                 Fn,
                                                                 al_cons(al_cons(al_car(al_cdr(Args)), Bound), xat_push_same_bound(al_cdr(al_cdr(Args)), Nb_2, Rem)),
@@ -1840,15 +1960,26 @@ xat_audit_walk(Fn, Stk, Arities, Builtins, Specials, Issues) ->
                                                             (not al_truthy(xat_proper_list_p(al_cdr(Args))))) of
                                                             true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, al_cons((Fn ++ ":bad_lambda"), Issues));
                                                             false ->
-                                                                {values, Nb_3, Iss1_3} = xat_audit_params(al_car(Args), Bound, Fn, Issues),
-                                                                xat_audit_walk(
-                                                                    Fn,
-                                                                    xat_push_same_bound(xat_lambda_body(al_cdr(Args)), Nb_3, Rem),
-                                                                    Arities,
-                                                                    Builtins,
-                                                                    Specials,
-                                                                    Iss1_3
-                                                                )
+                                                                {values, Nb_3, Iss1_3} = xat_audit_lam_params(al_car(Args), Bound, #{}, Fn, Issues),
+                                                                Rest = al_cdr(Args),
+                                                                HasArrow = ((is_list(Rest) andalso Rest =/= []) andalso
+                                                                    is_atom(al_car(Rest)) andalso
+                                                                    (al_str(al_car(Rest)) =:= "->") andalso
+                                                                    al_pairp(al_cdr(Rest))),
+                                                                case (al_truthy(HasArrow) andalso
+                                                                    (al_null(al_pairp(al_cdr(al_cdr(Rest)))) orelse
+                                                                        al_truthy(xat_type_is_unique_p(al_car(al_cdr(Rest)))))) of
+                                                                    true -> xat_audit_walk(Fn, Rem, Arities, Builtins, Specials, al_cons((Fn ++ ":bad_lambda"), Iss1_3));
+                                                                    false ->
+                                                                        xat_audit_walk(
+                                                                            Fn,
+                                                                            xat_push_same_bound(xat_lambda_body(Rest), Nb_3, Rem),
+                                                                            Arities,
+                                                                            Builtins,
+                                                                            Specials,
+                                                                            Iss1_3
+                                                                        )
+                                                                end
                                                         end;
                                                         false -> case (H =:= "cond") of
                                                             true -> xat_audit_walk(Fn, xat_audit_cond_push(Args, Bound, Rem), Arities, Builtins, Specials, Issues);
@@ -1946,11 +2077,23 @@ xat_static_audit_loop(Forms, Arities, Builtins, Specials, Issues) ->
                             true -> case (al_pairp(al_cdr(F)) andalso
                                 al_pairp(al_cdr(al_cdr(F))) andalso
                                 al_null(al_cdr(al_cdr(al_cdr(F)))) andalso
-                                (not al_null(xat_def_hdr_sym(al_car(al_cdr(F)))))) of
+                                (not al_null(xat_type_hdr_sym(al_car(al_cdr(F)))))) of
                                 true -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, Issues);
                                 false -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, al_cons("type:bad_decl", Issues))
                             end;
-                            false -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, Issues)
+                            false -> case al_truthy(xat_is_struct_head(al_car(F))) of
+                                true -> case (al_pairp(al_cdr(F)) andalso (not al_null(xat_type_hdr_sym(al_car(al_cdr(F)))))) of
+                                    true -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, Issues);
+                                    false -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, al_cons("struct:bad_hdr", Issues))
+                                end;
+                                false -> case (al_car(F) =:= data) of
+                                    true -> case (al_pairp(al_cdr(F)) andalso (not al_null(xat_type_hdr_sym(al_car(al_cdr(F)))))) of
+                                        true -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, Issues);
+                                        false -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, al_cons("data:bad_hdr", Issues))
+                                    end;
+                                    false -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, Issues)
+                                end
+                            end
                         end
                     end;
                 false -> xat_static_audit_loop(al_cdr(Forms), Arities, Builtins, Specials, Issues)
@@ -2564,6 +2707,67 @@ xat_phase0_wave12_selfcheck() ->
         end
     end.
 
+%% Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
+xat_phase0_t7_selfcheck() ->
+    OkSrc = ("(type xa-OptInt (? i64))\n" ++ "(type xa-PairIS (tuple i64 str))\n" ++ "(type xa-FutInt (future i64))\n" ++ "(type xa-MvIS (values i64 str))\n" ++ "(struct xa-s-opt (v ?))\n" ++ "(struct xa-s-tup (v tuple))\n" ++ "(struct xa-s-fut (v future))\n" ++ "(struct xa-s-val (v values))\n" ++ "(def (xa-t7-poly a !e) ((x a) (f (fn (a) a !e))) -> a !e (funcall f x))\n" ++ "(def (xa-t7-poly2 a !e) ((x a) (f (fn (a) a !e))) -> a (!io !e) (funcall f x))\n" ++ "(def xa-t7-tail-bind ((x i64)) -> i64\n" ++ "  (if (fx<= x 0) 0 (bind ((a i64)) (values (fx- x 1)) (xa-t7-tail-bind a))))\n" ++ "(def xa-t7-use ((o (? i64)) (p (tuple i64 str)) (fut (future i64))) -> (values i64 str)\n" ++ "  (let ((inc (lambda ((n i64) d) -> i64 (+ n d)))\n" ++ "        (so (make-xa-s-opt o))\n" ++ "        (st (make-xa-s-tup p))\n" ++ "        (sf (make-xa-s-fut fut))\n" ++ "        (sv (make-xa-s-val (values 1 2))))\n" ++ "    (bind ((a i64) (b str)) (values (funcall inc (if (null o) 0 o) (at p 0)) (at p 1))\n" ++ "      (mv-let ((k i64) s) (values (+ a (force fut)) b)\n" ++ "        (let ((_keep (list so st sf sv)))\n" ++ "          (values (xa-t7-poly k inc) s))))))\n"),
+    OkForms = xa_std_parse_lisp(OkSrc),
+    OkTnames = xat_collect_type_names_loop(OkForms, nil),
+    OkTdecls = xat_map_put_list(#{}, OkTnames),
+    BadTrForms = xa_std_parse_lisp(("(def xa-t7-nt-lam ((x i64)) -> i64 (let ((f (lambda ((y i64)) -> i64 (xa-t7-nt-lam y)))) (funcall f x)))\n" ++ "(def xa-t7-nt-bind1 ((x i64)) -> i64 (bind ((a i64)) (values (xa-t7-nt-bind1 x)) a))\n" ++ "(def xa-t7-nt-bind2 ((x i64)) -> i64 (bind ((a i64)) (values x) (+ 1 (xa-t7-nt-bind2 a))))\n")),
+    BadStForms = xa_std_parse_lisp(("(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n" ++ "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n" ++ "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n" ++ "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n" ++ "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n" ++ "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n" ++ "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n" ++ "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n" ++ "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n" ++ "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n" ++ "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n" ++ "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n" ++ "(type (xa-t7-bad-te !e) i64)\n" ++ "(struct (xa-t7-bad-se !e) (x i64))\n" ++ "(data (xa-t7-bad-de !e) (xa-c i64))\n")),
+    BadCapForms = xa_std_parse_lisp("(def (xa-t7-bad-cap !io) ((x i64)) x)\n"),
+    BadUniqForms = xa_std_parse_lisp("(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n"),
+    BadEmptyForms = xa_std_parse_lisp("(def (xa-t7-bad-empty !) ((x i64)) x)\n"),
+    {values, OkAr, OkNames} = xat_collect_arities_loop(OkForms, #{}, nil, OkTdecls),
+    {values, BsAr, _BsNames} = xat_collect_arities_loop(BadStForms, #{}, nil, #{}),
+    OkIss = xat_static_audit(OkForms, OkAr),
+    OkTr = xat_audit_tail_rec(OkForms),
+    OkNs = xat_append_list(xat_check_ns_loop(OkNames, nil), xat_check_type_ns_loop(OkTnames, nil)),
+    Btr = xat_audit_tail_rec(BadTrForms),
+    Bst = xat_static_audit(BadStForms, BsAr),
+    Bcap = xat_static_audit(BadCapForms, #{}),
+    Buniq = xat_static_audit(BadUniqForms, #{}),
+    Bemp = xat_static_audit(BadEmptyForms, #{}),
+    case (not (OkIss =:= nil orelse OkIss =:= [])) of
+        true -> ("t7 positive static issues: " ++ string_join(OkIss, ", "));
+        false -> case (not (OkTr =:= nil orelse OkTr =:= [])) of
+            true -> ("t7 positive false non-tail: " ++ al_car(OkTr));
+            false -> case (not (OkNs =:= nil orelse OkNs =:= [])) of
+                true -> ("t7 positive false ns: " ++ al_car(OkNs));
+                false -> case (al_null(member("xa-t7-nt-lam", Btr)) orelse
+                    al_null(member("xa-t7-nt-bind1", Btr)) orelse
+                    al_null(member("xa-t7-nt-bind2", Btr))) of
+                    true -> "t7 missed non-tail self-rec in typed lambda or bind";
+                    false -> case (al_null(member("xa-t7-ub-lam:unbound:z", Bst)) orelse
+                        al_null(member("xa-t7-ub-bind:unbound:w", Bst)) orelse
+                        al_null(member("xa-t7-bad-cl:unbound:missing-v", Bst))) of
+                        true -> "t7 missed unbound var in typed lambda, bind, or malformed cap list";
+                        false -> case (al_null(member("xa-t7-bad-lu:bad_lambda", Bst)) orelse
+                            al_null(member("xa-t7-bad-lup:bad_lambda", Bst)) orelse
+                            al_null(member("xa-t7-bad-lus:bad_lambda", Bst)) orelse
+                            al_null(member("xa-t7-bad-lret:bad_lambda", Bst)) orelse
+                            al_null(member("xa-t7-bad-ldup:bad_lambda", Bst)) orelse
+                            al_null(member("xa-t7-bad-lnb:bad_lambda", Bst)) orelse
+                            al_null(member("xa-t7-bad-bu:bad_mv_let", Bst)) orelse
+                            al_null(member("xa-t7-bad-bus:bad_mv_let", Bst)) orelse
+                            al_null(member("xa-t7-bad-bd:bad_mv_let", Bst))) of
+                            true -> "t7 missed invalid typed lambda or bind form";
+                            false -> case (al_null(member("def:bad_hdr", Bcap)) orelse
+                                al_null(member("def:bad_hdr", Buniq)) orelse
+                                al_null(member("def:bad_hdr", Bemp)) orelse
+                                al_null(member("type:bad_decl", Bst)) orelse
+                                al_null(member("struct:bad_hdr", Bst)) orelse
+                                al_null(member("data:bad_hdr", Bst))) of
+                                true -> "t7 missed invalid effect/type parameter header";
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Phase 0: verify 34-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 % !caps: (!io !fs-ro !exec)
 xat_run_phase0(Cfg) ->
@@ -2634,19 +2838,23 @@ xat_run_phase0(Cfg) ->
                                                 {values, SibMap, Fcnt} = xat_scan_siblings_loop(ToolsDir, Entries, #{}, 0),
                                                 Dups = xat_find_collisions_loop(Names, SibMap, nil),
                                                 W12Sc = xat_phase0_wave12_selfcheck(),
+                                                T7Sc = xat_phase0_t7_selfcheck(),
                                                 Ms = xat_ms_since(T0),
                                                 case (not (Dups =:= nil orelse Dups =:= [])) of
                                                     true -> ("Phase 0 tools/src name collision: " ++ al_car(Dups));
                                                     false -> case (not (W12Sc =:= nil orelse W12Sc =:= [])) of
                                                         true -> ("Phase 0 Wave 1+2 auditor self-check: " ++ W12Sc);
-                                                        false -> case (not al_null(xat_objdump_selfcheck())) of
-                                                            true -> ("Phase 0 objdump sanity self-check: " ++ xat_objdump_selfcheck());
-                                                            false -> case (not al_null(xat_check_std_embed_parity(Dir))) of
-                                                                true -> xat_check_std_embed_parity(Dir);
-                                                                false -> case (Fcnt < 8) of
-                                                                    true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
-                                                                    false -> print(("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ "34-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln files)")),
-                                                                    nil
+                                                        false -> case (not (T7Sc =:= nil orelse T7Sc =:= [])) of
+                                                            true -> ("Phase 0 Wave T7 auditor self-check: " ++ T7Sc);
+                                                            false -> case (not al_null(xat_objdump_selfcheck())) of
+                                                                true -> ("Phase 0 objdump sanity self-check: " ++ xat_objdump_selfcheck());
+                                                                false -> case (not al_null(xat_check_std_embed_parity(Dir))) of
+                                                                    true -> xat_check_std_embed_parity(Dir);
+                                                                    false -> case (Fcnt < 8) of
+                                                                        true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
+                                                                        false -> print(("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ "34-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln files)")),
+                                                                        nil
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -15791,7 +15999,7 @@ xat_check_p16a(CliBin, Comp, Td) ->
                                 "p16a_rej_lam",
                                 "(def f () (lambda ((v !vec)) (at v 0)))\n",
                                 nil,
-                                ["typed parameters are not supported"],
+                                ["not supported in lambda/bind"],
                                 "Phase16A-rej-lambda-uniq"
                             ]
                         ]

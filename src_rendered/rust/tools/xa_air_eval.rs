@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 440 fns, 0 structs | 24 effectful]
+// [Alien pure view (rust) | 440 fns, 0 structs | 27 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -49,6 +49,12 @@ pub type XaaeAnyList = Vec<Val>;
 
 /// Homogeneous flat vector of arbitrary runtime or AST values.
 pub type XaaeAnyVec = Vec<Val>;
+
+/// Self-test case outcome #(name passed-p got-str expected-str).
+pub type XaaeStResult = (String, bool, String, String);
+
+/// List of recorded self-test case outcomes.
+pub type XaaeStList = Vec<XaaeStResult>;
 
 /// Minimum signed 61-bit Alien fixnum (-2^60), lower bound for unboxed fixnum arithmetic.
 pub fn xaire_fx_min() -> Val {
@@ -441,8 +447,9 @@ pub fn xaire_list_set<A>(xs: Vec<A>, idx: i64, v: A) -> Vec<A> {
     xaire_list_set_loop(xs, idx, v, 0, None)
 }
 
-/// Tail-recursively checks whether every element of a list satisfies a checked unary predicate.
-pub fn xaire_list_every<A>(pred: XaaePred<A>, xs: Vec<A>) -> bool {
+/// Tail-recursively checks whether every element of a list satisfies an effect-polymorphic unary predicate.
+// !caps: !e
+pub fn xaire_list_every<A>(pred: impl Fn(A) -> bool, xs: Vec<A>) -> bool {
     if xs.is_none() {
         true
     } else if al_truthy(pred(head(xs))) {
@@ -452,7 +459,8 @@ pub fn xaire_list_every<A>(pred: XaaePred<A>, xs: Vec<A>) -> bool {
     }
 }
 
-/// Tail-recursively maps a checked unary function over a list, preserving element order.
+/// Tail-recursively maps an effect-polymorphic unary function over a list, preserving element order.
+// !caps: !e
 pub fn xaire_list_map_loop<A, B>(f: impl Fn(A) -> B, xs: Vec<A>, acc: Vec<B>) -> Vec<B> {
     if xs.is_none() {
         reverse(acc)
@@ -577,7 +585,7 @@ pub fn xaire_to_hex(u: Val) -> String {
 }
 
 /// Normalizes an AIR symbol or string token to a non-empty identifier string (lowercasing strings).
-pub fn xaire_ident_str(x: Val) -> Val {
+pub fn xaire_ident_str(x: Val) -> Option<String> {
     if symbolp(x) {
         let s = symbol_to_string(x);
         if (s.len() > 0) {
@@ -597,7 +605,7 @@ pub fn xaire_ident_str(x: Val) -> Val {
 }
 
 /// Extracts a valid AIR SSA variable or parameter identifier, rejecting the reserved boolean symbol t.
-pub fn xaire_val_ident_str(x: Val) -> Val {
+pub fn xaire_val_ident_str(x: Val) -> Option<String> {
     let s = xaire_ident_str(x);
     if (s.is_none() || (s == "t")) {
         None
@@ -1298,7 +1306,7 @@ pub fn xaire_b1_true_p(v: Val) -> bool {
 }
 
 /// Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap).
-pub fn xaire_deref(v: Val, dead_gens: XaaeGenSet) -> Val {
+pub fn xaire_deref(v: Val, dead_gens: XaaeGenSet) -> (bool, Val) {
     if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))) {
         let gen = nth(1, v);
         let payload = nth(2, v);
@@ -1346,13 +1354,13 @@ pub fn xaire_push_map_wl<Kt, Vt>(ks: Vec<Kt>, m: HashMap<Kt, Vt>, wl: XaaeAnyLis
 }
 
 /// Iteratively walks nested values and hrefs via an explicit worklist, trapping on any dead arena generation.
-pub fn xaire_check_no_dead_wl(wl: XaaeAnyList, dead_gens: XaaeGenSet, agen: XaaeIntMap) -> Val {
+pub fn xaire_check_no_dead_wl(wl: XaaeAnyList, dead_gens: XaaeGenSet, agen: XaaeIntMap) -> (bool, Val) {
     if wl.is_none() {
         (true, None)
     } else {
         let cur = head(wl);
         let rem = tail(wl);
-        let (ok, dv) = xaire_deref(cur, dead_gens);
+        let (ok, dv): (bool, _) = xaire_deref(cur, dead_gens);
         if ok.is_none() {
             (None, dv)
         } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) {
@@ -1392,7 +1400,7 @@ pub fn xaire_push_zip_wl<A, B>(xs: Vec<A>, ys: Vec<B>, wl: XaaePairList<A, B>) -
 }
 
 /// Verifies matching map keys and pushes corresponding value pairs onto the deep equality worklist.
-pub fn xaire_push_map_cmp_wl<Kt, Vt>(ks: Vec<Kt>, m1: HashMap<Kt, Vt>, m2: HashMap<Kt, Vt>, wl: XaaePairList<Vt, Vt>) -> Val {
+pub fn xaire_push_map_cmp_wl<Kt, Vt>(ks: Vec<Kt>, m1: HashMap<Kt, Vt>, m2: HashMap<Kt, Vt>, wl: XaaePairList<Vt, Vt>) -> (bool, XaaePairList<Vt, Vt>) {
     if ks.is_none() {
         (true, wl)
     } else {
@@ -1447,8 +1455,8 @@ pub fn xaire_href_raw_struct_fields(mem: XaaeMemMap, addr: Val, off: i64, totb: 
 }
 
 /// Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64, BigInt) from virtual memory.
-pub fn xaire_deref_mem(v: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
-    let (ok, dv) = xaire_deref(v, dead_gens);
+pub fn xaire_deref_mem(v: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> (bool, Val) {
+    let (ok, dv): (bool, _) = xaire_deref(v, dead_gens);
     if ok.is_none() {
         (None, dv)
     } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (!mem.is_none())) {
@@ -2992,7 +3000,8 @@ pub fn xaire_err_p(r: XaaeParseRes) -> bool {
     head(r).is_none()
 }
 
-/// Tail-recursively maps a fallible parser function over a list, short-circuiting on the first error.
+/// Tail-recursively maps an effect-polymorphic fallible parser function over a list, short-circuiting on the first error.
+// !caps: !e
 pub fn xaire_parse_map_loop<A>(parse_fn: impl Fn(A) -> XaaeParseRes, xs: Vec<A>, acc: XaaeAnyList) -> XaaeParseRes {
     if xs.is_none() {
         xaire_ok(reverse(acc))
@@ -3685,7 +3694,7 @@ pub fn xaire_parse_sw_arms(xs: XaaeAnyList, rev_arms: XaaeAnyList) -> XaaeParseR
 
 /// Checks whether every element of a list has the 2-element shape of a switch arm.
 pub fn xaire_all_sw_arms_p(xs: XaaeAnyList) -> bool {
-    xaire_list_every((|x| {
+    xaire_list_every((|x: Val| -> bool {
         if pairp(x) {
             (if al_truthy(xaire_proper_list_p(x)) { (xaire_list_len(x) == 2) } else { None })
         } else {
@@ -7452,24 +7461,24 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
 
 /// Checks that every element in a list is a host number.
 pub fn xaire_all_nums_p(xs: XaaeAnyList) -> bool {
-    xaire_list_every((|x| {
+    xaire_list_every((|x: Val| -> bool {
         numberp(x)
     }), xs)
 }
 
 /// Checks that every element in a list is a host string for string concatenation routines.
 pub fn xaire_all_strs_p(xs: XaaeAnyList) -> bool {
-    xaire_list_every((|x| {
+    xaire_list_every((|x: Val| -> bool {
         stringp(x)
     }), xs)
 }
 
 /// Dereferences every element of a list against `dead-gens`, trapping immediately on any dead arena object.
-pub fn xaire_deref_list(xs: XaaeAnyList, dead_gens: XaaeGenSet, acc: XaaeAnyList) -> Val {
+pub fn xaire_deref_list(xs: XaaeAnyList, dead_gens: XaaeGenSet, acc: XaaeAnyList) -> (bool, Val) {
     if xs.is_none() {
         (true, reverse(acc))
     } else {
-        let (ok, dv) = xaire_deref(head(xs), dead_gens);
+        let (ok, dv): (bool, _) = xaire_deref(head(xs), dead_gens);
         if ok.is_none() {
             (None, dv)
         } else {
@@ -12731,7 +12740,7 @@ pub fn xaire_tc_captured_stdout(tc: XaaeMemMap) -> String {
 /// Materializes raw data, selects the entry function, binds coerced CLI args, and runs the step loop
 /// with optional stdout capture into TC slot -3 (returning `(values outcome captured-stdout)`).
 // !caps: (!io !try)
-pub fn xaire_eval_module_opts(mod_: XaaeAnyList, fn_name_opt: Val, cli_args: XaaeAnyList, fuel: Val, check_facts: bool, capture_io: bool) -> Val {
+pub fn xaire_eval_module_opts(mod_: XaaeAnyList, fn_name_opt: Option<String>, cli_args: XaaeAnyList, fuel: Val, check_facts: bool, capture_io: bool) -> (XaaeAnyList, String) {
     let mdata0 = nth(2, mod_);
     let fmap = nth(3, mod_);
     let forder = nth(4, mod_);
@@ -12799,14 +12808,14 @@ pub fn xaire_eval_module_opts(mod_: XaaeAnyList, fn_name_opt: Val, cli_args: Xaa
 /// Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
 /// binds coerced CLI args, and starts the trampoline step loop.
 // !caps: (!io !try)
-pub fn xaire_eval_module(mod_: XaaeAnyList, fn_name_opt: Val, cli_args: XaaeAnyList, fuel: Val, check_facts: bool) -> XaaeAnyList {
-    let (res, _out) = xaire_eval_module_opts(mod_, fn_name_opt, cli_args, fuel, check_facts, None);
+pub fn xaire_eval_module(mod_: XaaeAnyList, fn_name_opt: Option<String>, cli_args: XaaeAnyList, fuel: Val, check_facts: bool) -> XaaeAnyList {
+    let (res, _out): (XaaeAnyList, String) = xaire_eval_module_opts(mod_, fn_name_opt, cli_args, fuel, check_facts, None);
     res
 }
 
 /// Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
 // !caps: (!io !try)
-pub fn xaire_run_src(src: Val, fn_name: Val, args: XaaeAnyList, fuel: Val, check_facts: bool) -> XaaeAnyList {
+pub fn xaire_run_src(src: Val, fn_name: Option<String>, args: XaaeAnyList, fuel: Val, check_facts: bool) -> XaaeAnyList {
     let mr = xaire_parse_module(src);
     if al_truthy(xaire_err_p(mr)) {
         vec![sym("trap"), "parse", tail(mr)]
@@ -12817,7 +12826,7 @@ pub fn xaire_run_src(src: Val, fn_name: Val, args: XaaeAnyList, fuel: Val, check
 
 /// Parses and runs an AIR module with stdout capture enabled, returning `(values outcome captured-stdout)`.
 // !caps: (!io !try)
-pub fn xaire_run_src_io(src: Val, fn_name: Val, args: XaaeAnyList, fuel: Val, check_facts: bool) -> Val {
+pub fn xaire_run_src_io(src: Val, fn_name: Option<String>, args: XaaeAnyList, fuel: Val, check_facts: bool) -> (XaaeAnyList, String) {
     let mr = xaire_parse_module(src);
     if al_truthy(xaire_err_p(mr)) {
         (vec![sym("trap"), "parse", tail(mr)], "")
@@ -12846,8 +12855,8 @@ pub fn xaire_res_ok_str(res: XaaeAnyList) -> String {
 
 /// Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
 // !caps: (!io !try)
-pub fn xaire_st_check(name: String, src: String, fn_: Val, args: XaaeAnyList, fuel: Val, chk: bool, exp_tag: Symbol, exp_val: String, acc: XaaeAnyList) -> XaaeAnyList {
-    let (res, _out) = xaire_run_src_io(src, fn_, args, fuel, chk);
+pub fn xaire_st_check(name: String, src: String, fn_: Option<String>, args: XaaeAnyList, fuel: Val, chk: bool, exp_tag: Symbol, exp_val: String, acc: XaaeStList) -> XaaeStList {
+    let (res, _out): (XaaeAnyList, String) = xaire_run_src_io(src, fn_, args, fuel, chk);
     let tag = head(res);
     let pass = (if (!(al_eq(tag, exp_tag))) { None } else { (if al_eq(exp_tag, sym("done")) { (xaire_res_ok_str(res) == exp_val) } else { (if al_eq(exp_tag, sym("trap")) { (nth(1, res) == exp_val) } else { (if al_eq(exp_tag, sym("fact-fail")) { true } else { None }) }) }) });
     cons(vec![name, pass, xaire_res_ok_str(res), exp_val], acc)
@@ -12855,8 +12864,8 @@ pub fn xaire_st_check(name: String, src: String, fn_: Val, args: XaaeAnyList, fu
 
 /// Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
 // !caps: (!io !try)
-pub fn xaire_st_check_io(name: String, src: String, fn_: Val, args: XaaeAnyList, fuel: Val, chk: bool, exp_tag: Symbol, exp_val: String, exp_out: String, acc: XaaeAnyList) -> XaaeAnyList {
-    let (res, out) = xaire_run_src_io(src, fn_, args, fuel, chk);
+pub fn xaire_st_check_io(name: String, src: String, fn_: Option<String>, args: XaaeAnyList, fuel: Val, chk: bool, exp_tag: Symbol, exp_val: String, exp_out: String, acc: XaaeStList) -> XaaeStList {
+    let (res, out): (XaaeAnyList, String) = xaire_run_src_io(src, fn_, args, fuel, chk);
     let tag = head(res);
     let res_ok = (if (!(al_eq(tag, exp_tag))) { None } else { (if al_eq(exp_tag, sym("done")) { (xaire_res_ok_str(res) == exp_val) } else { (if al_eq(exp_tag, sym("trap")) { (nth(1, res) == exp_val) } else { (if al_eq(exp_tag, sym("fact-fail")) { true } else { None }) }) }) });
     let pass = (if al_truthy(res_ok) { (out == exp_out) } else { None });
@@ -12874,7 +12883,7 @@ pub fn xaire_st_check_io(name: String, src: String, fn_: Val, args: XaaeAnyList,
 /// Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 /// fact-check, and privileged-op regression suite.
 // !caps: (!io !try)
-pub fn xaire_run_all_self_tests() -> XaaeAnyList {
+pub fn xaire_run_all_self_tests() -> XaaeStList {
     let acc = None;
     let m1 = "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))";
     let acc_2 = xaire_st_check("1.airh_sum_list", m1, "xa_main", None, 100000, true, sym("done"), "100", acc);
@@ -13102,7 +13111,7 @@ pub fn xaire_str_word(s: String, idx: i64, k: i64, mul: Val, acc: Val) -> Val {
 
 /// Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1.
 // !caps: !io
-pub fn xaire_report_self_tests(results: XaaeAnyList, pass_cnt: i64, fail_cnt: i64) -> i64 {
+pub fn xaire_report_self_tests(results: XaaeStList, pass_cnt: i64, fail_cnt: i64) -> i64 {
     if results.is_none() {
         print(concat("AIR-EVAL SELF-TEST: ", concat(pass_cnt.to_string(), concat("/", concat((pass_cnt + fail_cnt).to_string(), " passed")))));
         if (fail_cnt == 0) {
@@ -13112,10 +13121,10 @@ pub fn xaire_report_self_tests(results: XaaeAnyList, pass_cnt: i64, fail_cnt: i6
         }
     } else {
         let r = head(results);
-        let nm = nth(0, r);
-        let ok = nth(1, r);
-        let got = nth(2, r);
-        let exp = nth(3, r);
+        let nm = al_at(r, 0);
+        let ok = al_at(r, 1);
+        let got = al_at(r, 2);
+        let exp = al_at(r, 3);
         if al_truthy(ok) {
             xaire_report_self_tests(tail(results), al_wrap((pass_cnt + 1)), fail_cnt)
         } else {
@@ -13218,7 +13227,7 @@ pub fn xaire_parse_cli(args: XaaeStrList, cfg: XaaeStrMap) -> XaaeParseRes {
 }
 
 /// Parses the `--args` S-expression string into a proper list of entry arguments, rejecting malformed or dotted lists.
-pub fn xaire_parse_cli_args_str(s: Val) -> XaaeParseRes {
+pub fn xaire_parse_cli_args_str(s: Option<String>) -> XaaeParseRes {
     if s.is_none() {
         xaire_ok(None)
     } else {

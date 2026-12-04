@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 440 fns, 0 structs | 24 effectful]
+// [Alien pure view (ts) | 440 fns, 0 structs | 27 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -122,6 +122,12 @@ export type XaaeAnyList = readonly unknown[];
 
 /** Homogeneous flat vector of arbitrary runtime or AST values. */
 export type XaaeAnyVec = readonly unknown[];
+
+/** Self-test case outcome #(name passed-p got-str expected-str). */
+export type XaaeStResult = [string, boolean, string, string];
+
+/** List of recorded self-test case outcomes. */
+export type XaaeStList = readonly XaaeStResult[];
 
 /** Minimum signed 61-bit Alien fixnum (-2^60), lower bound for unboxed fixnum arithmetic. */
 export function xaireFxMin(): unknown {
@@ -523,8 +529,9 @@ export function xaireListSet<A>(xs: readonly A[], idx: bigint, v: A): readonly A
   return xaireListSetLoop(xs, idx, v, 0n, null);
 }
 
-/** Tail-recursively checks whether every element of a list satisfies a checked unary predicate. */
-export function xaireListEvery<A>(pred: XaaePred<A>, xs: readonly A[]): boolean {
+/** Tail-recursively checks whether every element of a list satisfies an effect-polymorphic unary predicate. */
+/** @caps !e */
+export function xaireListEvery<A>(pred: ((a0: A) => boolean), xs: readonly A[]): boolean {
   if ((xs === null)) {
     return true;
   } else if (al_truthy(pred(head(xs)))) {
@@ -534,7 +541,8 @@ export function xaireListEvery<A>(pred: XaaePred<A>, xs: readonly A[]): boolean 
   }
 }
 
-/** Tail-recursively maps a checked unary function over a list, preserving element order. */
+/** Tail-recursively maps an effect-polymorphic unary function over a list, preserving element order. */
+/** @caps !e */
 export function xaireListMapLoop<A, B>(f: ((a0: A) => B), xs: readonly A[], acc: readonly B[]): readonly B[] {
   if ((xs === null)) {
     return reverse(acc);
@@ -659,7 +667,7 @@ export function xaireToHex(u: unknown): string {
 }
 
 /** Normalizes an AIR symbol or string token to a non-empty identifier string (lowercasing strings). */
-export function xaireIdentStr(x: unknown): unknown {
+export function xaireIdentStr(x: unknown): string | null {
   if (symbolp(x)) {
     const s = symbolToString(x);
     if ((al_len(s) > 0n)) {
@@ -679,7 +687,7 @@ export function xaireIdentStr(x: unknown): unknown {
 }
 
 /** Extracts a valid AIR SSA variable or parameter identifier, rejecting the reserved boolean symbol t. */
-export function xaireValIdentStr(x: unknown): unknown {
+export function xaireValIdentStr(x: unknown): string | null {
   const s = xaireIdentStr(x);
   if (((s === null) || al_equal(s, "t"))) {
     return null;
@@ -1378,7 +1386,7 @@ export function xaireB1TrueP(v: unknown): boolean {
 }
 
 /** Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap). */
-export function xaireDeref(v: unknown, deadGens: XaaeGenSet): unknown {
+export function xaireDeref(v: unknown, deadGens: XaaeGenSet): [boolean, unknown] {
   if (al_truthy(xaireTagHeadP(v, sym("xaire-aobj")))) {
     const gen = nth(1n, v);
     const payload = nth(2n, v);
@@ -1424,13 +1432,13 @@ export function xairePushMapWl<Kt, Vt>(ks: readonly Kt[], m: ReadonlyMap<Kt, Vt>
 }
 
 /** Iteratively walks nested values and hrefs via an explicit worklist, trapping on any dead arena generation. */
-export function xaireCheckNoDeadWl(wl: XaaeAnyList, deadGens: XaaeGenSet, agen: XaaeIntMap): unknown {
+export function xaireCheckNoDeadWl(wl: XaaeAnyList, deadGens: XaaeGenSet, agen: XaaeIntMap): [boolean, unknown] {
   if ((wl === null)) {
     return [true, null];
   } else {
     const cur = head(wl);
     const rem = tail(wl);
-    const [ok, dv] = xaireDeref(cur, deadGens);
+    const [ok, dv]: [boolean, unknown] = xaireDeref(cur, deadGens);
     if ((ok === null)) {
       return [null, dv];
     } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-href")))) {
@@ -1472,7 +1480,7 @@ export function xairePushZipWl<A, B>(xs: readonly A[], ys: readonly B[], wl: Xaa
 }
 
 /** Verifies matching map keys and pushes corresponding value pairs onto the deep equality worklist. */
-export function xairePushMapCmpWl<Kt, Vt>(ks: readonly Kt[], m1: ReadonlyMap<Kt, Vt>, m2: ReadonlyMap<Kt, Vt>, wl: XaaePairList<Vt, Vt>): unknown {
+export function xairePushMapCmpWl<Kt, Vt>(ks: readonly Kt[], m1: ReadonlyMap<Kt, Vt>, m2: ReadonlyMap<Kt, Vt>, wl: XaaePairList<Vt, Vt>): [boolean, XaaePairList<Vt, Vt>] {
   if ((ks === null)) {
     return [true, wl];
   } else {
@@ -1527,8 +1535,8 @@ export function xaireHrefRawStructFields(mem: XaaeMemMap, addr: unknown, off: bi
 }
 
 /** Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64, BigInt) from virtual memory. */
-export function xaireDerefMem(v: unknown, deadGens: XaaeGenSet, mem: XaaeMemMap): unknown {
-  const [ok, dv] = xaireDeref(v, deadGens);
+export function xaireDerefMem(v: unknown, deadGens: XaaeGenSet, mem: XaaeMemMap): [boolean, unknown] {
+  const [ok, dv]: [boolean, unknown] = xaireDeref(v, deadGens);
   if ((ok === null)) {
     return [null, dv];
   } else if ((al_truthy(xaireTagHeadP(dv, sym("xaire-href"))) && (!(mem === null)))) {
@@ -3072,7 +3080,8 @@ export function xaireErrP(r: XaaeParseRes): boolean {
   return al_bool((head(r) === null));
 }
 
-/** Tail-recursively maps a fallible parser function over a list, short-circuiting on the first error. */
+/** Tail-recursively maps an effect-polymorphic fallible parser function over a list, short-circuiting on the first error. */
+/** @caps !e */
 export function xaireParseMapLoop<A>(parseFn: ((a0: A) => XaaeParseRes), xs: readonly A[], acc: XaaeAnyList): XaaeParseRes {
   if ((xs === null)) {
     return xaireOk(reverse(acc));
@@ -3783,7 +3792,7 @@ export function xaireParseSwArms(xs: XaaeAnyList, revArms: XaaeAnyList): XaaePar
 
 /** Checks whether every element of a list has the 2-element shape of a switch arm. */
 export function xaireAllSwArmsP(xs: XaaeAnyList): boolean {
-  return xaireListEvery(((x) => {
+  return xaireListEvery(((x: unknown): boolean => {
     return (pairp(x) ? (al_truthy(xaireProperListP(x)) ? al_bool((xaireListLen(x) === 2n)) : null) : null);
   }), xs);
 }
@@ -7647,24 +7656,24 @@ export function xaireCallRt(rname: string, vals: XaaeAnyList, st: XaaeState): un
 
 /** Checks that every element in a list is a host number. */
 export function xaireAllNumsP(xs: XaaeAnyList): boolean {
-  return xaireListEvery(((x) => {
+  return xaireListEvery(((x: unknown): boolean => {
     return numberp(x);
   }), xs);
 }
 
 /** Checks that every element in a list is a host string for string concatenation routines. */
 export function xaireAllStrsP(xs: XaaeAnyList): boolean {
-  return xaireListEvery(((x) => {
+  return xaireListEvery(((x: unknown): boolean => {
     return stringp(x);
   }), xs);
 }
 
 /** Dereferences every element of a list against `dead-gens`, trapping immediately on any dead arena object. */
-export function xaireDerefList(xs: XaaeAnyList, deadGens: XaaeGenSet, acc: XaaeAnyList): unknown {
+export function xaireDerefList(xs: XaaeAnyList, deadGens: XaaeGenSet, acc: XaaeAnyList): [boolean, unknown] {
   if ((xs === null)) {
     return [true, reverse(acc)];
   } else {
-    const [ok, dv] = xaireDeref(head(xs), deadGens);
+    const [ok, dv]: [boolean, unknown] = xaireDeref(head(xs), deadGens);
     if ((ok === null)) {
       return [null, dv];
     } else {
@@ -12966,7 +12975,7 @@ export function xaireTcCapturedStdout(tc: XaaeMemMap): string {
  * with optional stdout capture into TC slot -3 (returning `(values outcome captured-stdout)`).
  */
 /** @caps (!io !try) */
-export function xaireEvalModuleOpts(mod: XaaeAnyList, fnNameOpt: unknown, cliArgs: XaaeAnyList, fuel: unknown, checkFacts: boolean, captureIo: boolean): unknown {
+export function xaireEvalModuleOpts(mod: XaaeAnyList, fnNameOpt: string | null, cliArgs: XaaeAnyList, fuel: unknown, checkFacts: boolean, captureIo: boolean): [XaaeAnyList, string] {
   const mdata0 = nth(2n, mod);
   const fmap = nth(3n, mod);
   const forder = nth(4n, mod);
@@ -13036,14 +13045,14 @@ export function xaireEvalModuleOpts(mod: XaaeAnyList, fnNameOpt: unknown, cliArg
  * binds coerced CLI args, and starts the trampoline step loop.
  */
 /** @caps (!io !try) */
-export function xaireEvalModule(mod: XaaeAnyList, fnNameOpt: unknown, cliArgs: XaaeAnyList, fuel: unknown, checkFacts: boolean): XaaeAnyList {
-  const [res, _out] = xaireEvalModuleOpts(mod, fnNameOpt, cliArgs, fuel, checkFacts, null);
+export function xaireEvalModule(mod: XaaeAnyList, fnNameOpt: string | null, cliArgs: XaaeAnyList, fuel: unknown, checkFacts: boolean): XaaeAnyList {
+  const [res, _out]: [XaaeAnyList, string] = xaireEvalModuleOpts(mod, fnNameOpt, cliArgs, fuel, checkFacts, null);
   return res;
 }
 
 /** Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results. */
 /** @caps (!io !try) */
-export function xaireRunSrc(src: unknown, fnName: unknown, args: XaaeAnyList, fuel: unknown, checkFacts: boolean): XaaeAnyList {
+export function xaireRunSrc(src: unknown, fnName: string | null, args: XaaeAnyList, fuel: unknown, checkFacts: boolean): XaaeAnyList {
   const mr = xaireParseModule(src);
   if (al_truthy(xaireErrP(mr))) {
     return [sym("trap"), "parse", tail(mr)];
@@ -13054,7 +13063,7 @@ export function xaireRunSrc(src: unknown, fnName: unknown, args: XaaeAnyList, fu
 
 /** Parses and runs an AIR module with stdout capture enabled, returning `(values outcome captured-stdout)`. */
 /** @caps (!io !try) */
-export function xaireRunSrcIo(src: unknown, fnName: unknown, args: XaaeAnyList, fuel: unknown, checkFacts: boolean): unknown {
+export function xaireRunSrcIo(src: unknown, fnName: string | null, args: XaaeAnyList, fuel: unknown, checkFacts: boolean): [XaaeAnyList, string] {
   const mr = xaireParseModule(src);
   if (al_truthy(xaireErrP(mr))) {
     return [[sym("trap"), "parse", tail(mr)], ""];
@@ -13083,8 +13092,8 @@ export function xaireResOkStr(res: XaaeAnyList): string {
 
 /** Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry. */
 /** @caps (!io !try) */
-export function xaireStCheck(name: string, src: string, fn: unknown, args: XaaeAnyList, fuel: unknown, chk: boolean, expTag: string, expVal: string, acc: XaaeAnyList): XaaeAnyList {
-  const [res, _out] = xaireRunSrcIo(src, fn, args, fuel, chk);
+export function xaireStCheck(name: string, src: string, fn: string | null, args: XaaeAnyList, fuel: unknown, chk: boolean, expTag: string, expVal: string, acc: XaaeStList): XaaeStList {
+  const [res, _out]: [XaaeAnyList, string] = xaireRunSrcIo(src, fn, args, fuel, chk);
   const tag = head(res);
   const pass = ((!(al_eq(tag, expTag))) ? null : (al_eq(expTag, sym("done")) ? al_equal(xaireResOkStr(res), expVal) : (al_eq(expTag, sym("trap")) ? al_equal(nth(1n, res), expVal) : (al_eq(expTag, sym("fact-fail")) ? true : null))));
   return cons([name, pass, xaireResOkStr(res), expVal], acc);
@@ -13092,8 +13101,8 @@ export function xaireStCheck(name: string, src: string, fn: unknown, args: XaaeA
 
 /** Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes. */
 /** @caps (!io !try) */
-export function xaireStCheckIo(name: string, src: string, fn: unknown, args: XaaeAnyList, fuel: unknown, chk: boolean, expTag: string, expVal: string, expOut: string, acc: XaaeAnyList): XaaeAnyList {
-  const [res, out] = xaireRunSrcIo(src, fn, args, fuel, chk);
+export function xaireStCheckIo(name: string, src: string, fn: string | null, args: XaaeAnyList, fuel: unknown, chk: boolean, expTag: string, expVal: string, expOut: string, acc: XaaeStList): XaaeStList {
+  const [res, out]: [XaaeAnyList, string] = xaireRunSrcIo(src, fn, args, fuel, chk);
   const tag = head(res);
   const resOk = ((!(al_eq(tag, expTag))) ? null : (al_eq(expTag, sym("done")) ? al_equal(xaireResOkStr(res), expVal) : (al_eq(expTag, sym("trap")) ? al_equal(nth(1n, res), expVal) : (al_eq(expTag, sym("fact-fail")) ? true : null))));
   const pass = (al_truthy(resOk) ? al_equal(out, expOut) : null);
@@ -13113,7 +13122,7 @@ export function xaireStCheckIo(name: string, src: string, fn: unknown, args: Xaa
  * fact-check, and privileged-op regression suite.
  */
 /** @caps (!io !try) */
-export function xaireRunAllSelfTests(): XaaeAnyList {
+export function xaireRunAllSelfTests(): XaaeStList {
   const acc = null;
   const m1 = "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))";
   const acc_2 = xaireStCheck("1.airh_sum_list", m1, "xa_main", null, 100000n, true, sym("done"), "100", acc);
@@ -13343,7 +13352,7 @@ export function xaireStrWord(s: string, idx: bigint, k: bigint, mul: unknown, ac
 
 /** Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1. */
 /** @caps !io */
-export function xaireReportSelfTests(results: XaaeAnyList, passCnt: bigint, failCnt: bigint): bigint {
+export function xaireReportSelfTests(results: XaaeStList, passCnt: bigint, failCnt: bigint): bigint {
   if ((results === null)) {
     print(("AIR-EVAL SELF-TEST: " + (String(passCnt) + ("/" + (String((passCnt + failCnt)) + " passed")))));
     if ((failCnt === 0n)) {
@@ -13353,10 +13362,10 @@ export function xaireReportSelfTests(results: XaaeAnyList, passCnt: bigint, fail
     }
   } else {
     const r = head(results);
-    const nm = nth(0n, r);
-    const ok = nth(1n, r);
-    const got = nth(2n, r);
-    const exp = nth(3n, r);
+    const nm = al_at(r, 0n);
+    const ok = al_at(r, 1n);
+    const got = al_at(r, 2n);
+    const exp = al_at(r, 3n);
     if (al_truthy(ok)) {
       return xaireReportSelfTests(tail(results), al_wrap((passCnt + 1n)), failCnt);
     } else {
@@ -13461,7 +13470,7 @@ export function xaireParseCli(args: XaaeStrList, cfg: XaaeStrMap): XaaeParseRes 
 }
 
 /** Parses the `--args` S-expression string into a proper list of entry arguments, rejecting malformed or dotted lists. */
-export function xaireParseCliArgsStr(s: unknown): XaaeParseRes {
+export function xaireParseCliArgsStr(s: string | null): XaaeParseRes {
   if ((s === null)) {
     return xaireOk(null);
   } else {

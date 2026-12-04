@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 452 fns, 0 structs | 175 effectful]
+// [Alien pure view (go) | 453 fns, 0 structs | 175 effectful]
 // effects: sys-exec=62, io=3
 package alien
 
@@ -1547,6 +1547,7 @@ func xacPrintHelp() int64 {
 	print("  --check-contracts         Enable runtime requires/ensures contract checks")
 	print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
 	print("                            (preserves runtime type/memory safety guards and capability checks)")
+	print("  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any")
 	print("  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try")
 	print("                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)")
 	print("  --                        End of options; arguments after -- are rejected (use --args for function arguments)")
@@ -1944,6 +1945,8 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacParseArgsLoop(rest, alPut(opts, "check-contracts", true))
 		} else if alEqual(a, "--no-typecheck") {
 			return xacParseArgsLoop(rest, alPut(opts, "no-typecheck", true))
+		} else if alEqual(a, "--strict-types") {
+			return xacParseArgsLoop(rest, alPut(opts, "strict-types", true))
 		} else if alEqual(a, "--caps") {
 			return xacTakeCaps(rest, opts)
 		} else if alEqual(a, "--backend") {
@@ -2320,7 +2323,8 @@ func xacDoDaemon(opts XacOpts, selfDir string, t0 int64) int64 {
 				gcszS := alGet(opts, "gc-size")
 				r2 := func() any { if alTruthy(xacPosUintStr(gcszS)) { return xacPushOptKv(r1, "--gc-size", gcszS) }; return r1 }()
 				r3 := xacPushOptFlag(r2, "--no-typecheck", alGet(opts, "no-typecheck"))
-				cmd := reverse(r3)
+				r4 := xacPushOptFlag(r3, "--strict-types", alGet(opts, "strict-types"))
+				cmd := reverse(r4)
 				ex := sysExec(cmd, inStr)
 				rc := nth(0, ex)
 				out := nth(1, ex)
@@ -2959,6 +2963,8 @@ func xacUnsupportedXaoFlagsErr(opts XacOpts, mode string) any {
 		return secErr
 	} else if alTruthy(alGet(opts, "no-typecheck")) {
 		return alCat(mode, " does not support --no-typecheck")
+	} else if alTruthy(alGet(opts, "strict-types")) {
+		return alCat(mode, " does not support --strict-types")
 	} else if alEqual(b, "air") {
 		return alCat(mode, " does not support --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)")
 	} else if alEqual(b, "air-m4a") {
@@ -2980,7 +2986,7 @@ func xacUnsupportedXaoFlagsErr(opts XacOpts, mode string) any {
 
 // Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values.
 func xacSjitArgsExpr(fargSnap any, hasLfarg bool) string {
-	e0 := "(if (and (pairp raw-args) (null (cdr raw-args)) (xac-proper-list-p (car raw-args))) (car raw-args) (error \"invalid --args: expected single proper list\"))"
+	e0 := "(if (and (pairp raw-args) (null (cdr raw-args)) (let ((a0 (car raw-args))) (or (null a0) (and (pairp a0) (xac-proper-list-p a0))))) (car raw-args) (error \"invalid --args: expected single proper list\"))"
 	e1 := func() any { if (fargSnap == nil) { return e0 }; return alCat("(append ", e0, " (list (read-file ", xacLispStr(fargSnap), ")))") }()
 	e2 := func() any { if (hasLfarg == nil) { return e1 }; return alCat("(append ", e1, " (list lfval))") }()
 	return e2
@@ -2989,17 +2995,30 @@ func xacSjitArgsExpr(fargSnap any, hasLfarg bool) string {
 // Generate the temporary Alien driver module invoking xa-jit-sandbox or xa-jit-sandbox-isolated (Tier-2 seccomp).
 func xacSjitDriverSrc(fargSnap any, hasLfarg bool, fnName string, capsStr string, maxBytes string, maxSteps string, timeoutMs string, safeJit bool) string {
 	argsExpr := xacSjitArgsExpr(fargSnap, hasLfarg)
-	progVar := func() any { if alTruthy(safeJit) { return "src-str" }; return "forms" }()
-	params := func() any { if alTruthy(hasLfarg) { return alCat("(", progVar, " raw-args lfval)") }; return alCat("(", progVar, " raw-args)") }()
+	hdr := func() any {
+		if (alTruthy(safeJit) && alTruthy(hasLfarg)) {
+			return "(xac-safe-jit-run b c r)"
+		} else if alTruthy(safeJit) {
+			return "(xac-safe-jit-run b r)"
+		} else if alTruthy(hasLfarg) {
+			return "(xac-safe-jit-run a b c r)"
+		} else {
+			return "(xac-safe-jit-run a b r)"
+		}
+	}()
+	progParam := func() any { if alTruthy(safeJit) { return "(src-str str)" }; return "(forms (list a))" }()
+	params := func() any { if alTruthy(hasLfarg) { return alCat("(", progParam, " (raw-args (list (list b))) (lfval (list c)))") }; return alCat("(", progParam, " (raw-args (list (list b))))") }()
 	capsAnn := func() any { if (fargSnap == nil) { return "!jit" }; return "(!jit !fs-ro)" }()
 	sbCall := func() any { if alTruthy(safeJit) { return alCat("(xa-jit-sandbox-isolated src-str ", xacLispStr(fnName), " args \"none\" ", maxBytes, " ", maxSteps, " ", timeoutMs, ")") }; return alCat("(xa-jit-sandbox forms ", xacLispStr(fnName), " args ", xacLispStr(capsStr), " ", maxBytes, " ", maxSteps, ")") }()
 	return bytesConcat(
 		[]any{
-			"(def xac-proper-list-p (xs)\n",
-			"  (if (null xs) t (if (pairp xs) (xac-proper-list-p (cdr xs)) nil)))\n",
-			"(def xac-safe-jit-run ",
-			params,
+			"(def (xac-proper-list-p a) ((xs (list a))) -> bool\n",
+			"  (if (null xs) t (let ((tl (cdr xs))) (if (null tl) t (if (pairp tl) (xac-proper-list-p tl) nil)))))\n",
+			"(def ",
+			hdr,
 			" ",
+			params,
+			" -> r ",
 			capsAnn,
 			"\n",
 			"  (let* ((args ",
@@ -3420,7 +3439,8 @@ func xacSjitRunDriver(opts XacOpts, execPfx XacStrList, compiler string, jitPath
 			gcszS := alGet(opts, "gc-size")
 			r4 := func() any { if alTruthy(xacPosUintStr(gcszS)) { return xacPushOptKv(r3, "--gc-size", gcszS) }; return r3 }()
 			r5 := xacPushOptFlag(r4, "--no-typecheck", alGet(opts, "no-typecheck"))
-			cmd := reverse(r5)
+			r6 := xacPushOptFlag(r5, "--strict-types", alGet(opts, "strict-types"))
+			cmd := reverse(r6)
 			ex := sysExec(cmd, "")
 			_rm := xacRmTempDir(tmpDir)
 			rc := nth(0, ex)
@@ -3646,7 +3666,15 @@ func xacDoJit(opts XacOpts, selfDir string, t0 int64) int64 {
 							runFn := alGet(opts, "run")
 							base0 := append(
 								alHead(runner),
-								func() any { if alTruthy(alGet(opts, "no-typecheck")) { return []any{compiler, "--no-typecheck", "--jit-aln", workPath} }; return []any{compiler, "--jit-aln", workPath} }(),
+								func() any {
+									if alTruthy(alGet(opts, "no-typecheck")) {
+										return []any{compiler, "--no-typecheck", "--jit-aln", workPath}
+									} else if alTruthy(alGet(opts, "strict-types")) {
+										return []any{compiler, "--strict-types", "--jit-aln", workPath}
+									} else {
+										return []any{compiler, "--jit-aln", workPath}
+									}
+								}(),
 							)
 							base1 := func() any { if (runFn == nil) { return base0 }; return append(base0, []any{"--call", runFn}) }()
 							cmd := xacAppendRunFlags(base1, opts)
@@ -3945,7 +3973,15 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 		inFlags := xacInputFlags(opts)
 		gcszS := alGet(opts, "gc-size")
 		tail0 := func() any { if alTruthy(xacPosUintStr(gcszS)) { return []any{"--out-elf", binPath, "--gc-size", gcszS} }; return []any{"--out-elf", binPath} }()
-		tail := func() any { if alTruthy(alGet(opts, "no-typecheck")) { return append(tail0, []any{"--no-typecheck"}) }; return tail0 }()
+		tail := func() any {
+			if alTruthy(alGet(opts, "no-typecheck")) {
+				return append(tail0, []any{"--no-typecheck"})
+			} else if alTruthy(alGet(opts, "strict-types")) {
+				return append(tail0, []any{"--strict-types"})
+			} else {
+				return tail0
+			}
+		}()
 		cmd := func() any {
 			if (alTruthy(alGet(opts, "acr")) && (alGet(opts, "acr-fastpath") == nil)) {
 				coop := alGet(opts, "acr-coop")
@@ -4148,6 +4184,8 @@ func xacTryBuildFast(opts XacOpts, compiler string, binPath string) bool {
 				noTcPart := func() any {
 					if alTruthy(alGet(opts, "no-typecheck")) {
 						return " t"
+					} else if alTruthy(alGet(opts, "strict-types")) {
+						return " strict"
 					} else if alTruthy(m4b) {
 						return " nil"
 					} else {
@@ -4265,7 +4303,15 @@ func xacCompileGas(opts XacOpts, compiler string, sPath string, binPath string, 
 	inFlags := xacInputFlags(opts)
 	gcszS := alGet(opts, "gc-size")
 	tail0 := func() any { if alTruthy(xacPosUintStr(gcszS)) { return []any{"--raw", "--out", sPath, "--gc-size", gcszS} }; return []any{"--raw", "--out", sPath} }()
-	tail := func() any { if alTruthy(alGet(opts, "no-typecheck")) { return append(tail0, []any{"--no-typecheck"}) }; return tail0 }()
+	tail := func() any {
+		if alTruthy(alGet(opts, "no-typecheck")) {
+			return append(tail0, []any{"--no-typecheck"})
+		} else if alTruthy(alGet(opts, "strict-types")) {
+			return append(tail0, []any{"--strict-types"})
+		} else {
+			return tail0
+		}
+	}()
 	cmd := append([]any{compiler, "--call", "xa-compile-to-gas"}, inFlags, tail)
 	ex := sysExec(cmd, "")
 	rc := alHead(ex)
@@ -5402,7 +5448,15 @@ func xacDoEvalFast(opts XacOpts, t0 int64) int64 {
 								t0,
 							)
 						} else {
-							noTcPart := func() any { if alTruthy(alGet(opts, "no-typecheck")) { return " t" }; return "" }()
+							noTcPart := func() any {
+								if alTruthy(alGet(opts, "no-typecheck")) {
+									return " t"
+								} else if alTruthy(alGet(opts, "strict-types")) {
+									return " strict"
+								} else {
+									return ""
+								}
+							}()
 							req := bytesConcat(
 								[]any{
 									"(eval ",
@@ -6218,6 +6272,7 @@ func xacEmitAirAllowedKeyP(k string) bool {
 		alEqual(k, "no-shake") ||
 		alEqual(k, "o2") ||
 		alEqual(k, "o1-set") ||
+		alEqual(k, "strict-types") ||
 		alEqual(k, "json") ||
 		alEqual(k, "backend") ||
 		alEqual(k, "assemble"))
@@ -6292,19 +6347,18 @@ func xacDoEmitAir(opts XacOpts, selfDir string, t0 int64) int64 {
 						return xacErrOpts(opts, stage, oerr, 1, t0)
 					} else {
 						entry := func() any { if alTruthy(isL) { return "xa-emit-air-l-text" }; return "xa-emit-air-text" }()
-						ex := sysExec(
-							[]any{
-								compiler,
-								"--call",
-								entry,
-								"--aln-file-arg",
-								workPath,
-								"--args",
-								xacEmitAirArgsStr(opts),
-								"--raw",
-							},
-							"",
-						)
+						cmd0 := []any{
+							compiler,
+							"--call",
+							entry,
+							"--aln-file-arg",
+							workPath,
+							"--args",
+							xacEmitAirArgsStr(opts),
+							"--raw",
+						}
+						cmd := func() any { if alTruthy(alGet(opts, "strict-types")) { return append(cmd0, []any{"--strict-types"}) }; return cmd0 }()
+						ex := sysExec(cmd, "")
 						rc := nth(0, ex)
 						out := nth(1, ex)
 						err := nth(2, ex)
@@ -9479,7 +9533,8 @@ func xacVerifyNativeAllowedKeyP(k string) bool {
 		alEqual(k, "lib-dir") ||
 		alEqual(k, "json") ||
 		alEqual(k, "o2") ||
-		alEqual(k, "o1-set"))
+		alEqual(k, "o1-set") ||
+		alEqual(k, "strict-types"))
 }
 
 // Find the first active CLI option key incompatible with --verify-native.
@@ -10437,6 +10492,33 @@ func xacReaderSelfTest() int64 {
 	}
 }
 
+// Reject --strict-types when combined with --no-typecheck or with non-compiling modes.
+func xacStrictTypesConflictErr(opts XacOpts) any {
+	if (alGet(opts, "strict-types") == nil) {
+		return nil
+	} else if alTruthy(alGet(opts, "no-typecheck")) {
+		return alCons("cli", "--strict-types cannot be combined with --no-typecheck")
+	} else if alTruthy(alGet(opts, "lean")) {
+		return alCons("lean", "--lean cannot be combined with --strict-types")
+	} else if (!(alGet(opts, "render") == nil)) {
+		return alCons("render", "--render cannot be combined with --strict-types")
+	} else if alTruthy(alGet(opts, "daemon-start")) {
+		return alCons("daemon-start", "--daemon-start cannot be combined with --strict-types (pass --strict-types per request on --fast or --eval-fast)")
+	} else if alTruthy(alGet(opts, "daemon-stop")) {
+		return alCons("daemon-stop", "--daemon-stop cannot be combined with --strict-types")
+	} else if alTruthy(alGet(opts, "daemon-status")) {
+		return alCons("daemon-status", "--daemon-status cannot be combined with --strict-types")
+	} else if (!(alGet(opts, "setup-git-diff") == nil)) {
+		return alCons("setup-git-diff", "--setup-git-diff cannot be combined with --strict-types")
+	} else if alTruthy(alGet(opts, "reader-self-test")) {
+		return alCons("cli", "--reader-self-test cannot be combined with --strict-types")
+	} else if ((!(alGet(opts, "assemble") == nil)) && (!alTruthy(xacHasActionAfterAssemble(opts)))) {
+		return alCons("assemble", "--assemble cannot be combined with --strict-types")
+	} else {
+		return nil
+	}
+}
+
 // Reject invalid --acr option combinations and ACR-only flags used without --acr.
 func xacAcrConflictErr(opts XacOpts) any {
 	if (alGet(opts, "acr") == nil) {
@@ -10545,6 +10627,8 @@ func xaCliMain() int64 {
 				preErr := func() any {
 					if alTruthy(alGet(opts0, "help")) {
 						return nil
+					} else if (alTruthy(alGet(opts0, "strict-types")) && alTruthy(alGet(opts0, "no-typecheck"))) {
+						return alCons("cli", "--strict-types cannot be combined with --no-typecheck")
 					} else if alTruthy(sourceOutputErr) {
 						return alCons("cli", sourceOutputErr)
 					} else if (alTruthy(alGet(opts0, "native")) &&
@@ -10559,6 +10643,8 @@ func xaCliMain() int64 {
 						} else {
 							return alCons("verify-native", ce)
 						}
+					} else if (!(xacStrictTypesConflictErr(opts0) == nil)) {
+						return xacStrictTypesConflictErr(opts0)
 					} else if (!(xacAcrConflictErr(opts0) == nil)) {
 						return xacAcrConflictErr(opts0)
 					} else if (!(xacNoTypecheckConflictErr(opts0) == nil)) {

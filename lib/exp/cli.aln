@@ -10,14 +10,20 @@
   ;; Tagged CLI parse result pair: `(ok . val)` on success, `(err . msg)` on failure.
   (type CliResult (pair sym any))
 
-  ;; Lookup map from normalized flag names to option specification vectors.
-  (type SpecMap (map str vec))
+  ;; Normalized option specification tuple carrying long name, kind, optional short flag, and default value.
+  (type SpecEntry (tuple str sym (? str) any))
+
+  ;; Lookup map from normalized flag names to option specification tuples.
+  (type SpecMap (map str SpecEntry))
 
   ;; Map of parsed single-value flag names to decoded option values.
   (type ValMap (map str any))
 
   ;; Map of repeatable flag names to accumulated argument lists.
   (type MultiMap (map str (list str)))
+
+  ;; Indexed option tables tuple carrying long-name map, short-name map, and initial value map.
+  (type IndexedSpecs (tuple SpecMap SpecMap ValMap))
 
   ;; Two-column usage row pairing a flag synopsis with its description string.
   (type UsageRow (pair str str))
@@ -158,7 +164,7 @@
       (t (err (cat "invalid short flag for --" name ": " short)))))
 
   ;; Checks a default without formatting diagnostics on success. A bare nil means invalid.
-  (def- valid-default ((name str) (kind sym) default)
+  (def- valid-default ((name str) (kind sym) default) -> (? CliResult)
     (cond
       ((null default) (ok nil))
       ((eq kind 'flag) (if (eq default t) (ok t) nil))
@@ -269,14 +275,14 @@
         (finalize-multis (cdr ks) multi-rev (put vals k (reverse (get multi-rev k)))))))
 
   ;; Looks up a long option entry, synthesizing the built-in "help" flag when not explicitly specified.
-  (def- lookup-long ((name str) (by-long SpecMap))
+  (def- lookup-long ((name str) (by-long SpecMap)) -> (? SpecEntry)
     (let ((entry (get by-long name)))
       (if (and (null entry) (equal name "help"))
         (vec "help" 'flag "-h" nil)
         entry)))
 
   ;; Looks up a short option entry, synthesizing built-in "-h" only when neither "-h" nor "help" is user-defined.
-  (def- lookup-short ((sh str) (by-short SpecMap) (by-long SpecMap))
+  (def- lookup-short ((sh str) (by-short SpecMap) (by-long SpecMap)) -> (? SpecEntry)
     (let ((entry (get by-short sh)))
       (if (and (null entry) (equal sh "-h") (not (has by-long "help")))
         (vec "help" 'flag "-h" nil)
@@ -388,7 +394,7 @@
       (let ((idx (index-specs-loop specs (map) (map) (map))))
         (if (not (ok-p idx))
           idx
-          (let ((iv (cdr idx)))
+          (let (((iv IndexedSpecs) (cdr idx)))
             (parse-args-loop args (at iv 0) (at iv 1) (at iv 2) (map) nil))))))
 
   ;; ---- Usage formatting ----
@@ -405,7 +411,7 @@
       (t "")))
 
   ;; Normalizes a validated short flag string to "-x" or nil for usage display.
-  (def- usage-short-norm (short)
+  (def- usage-short-norm (short) -> (? str)
     (cond
       ((or (null short) (and (stringp short) (fx= (len short) 0))) nil)
       ((and (stringp short) (fx= (len short) 1)) (cat "-" short))
@@ -413,7 +419,7 @@
       (t nil)))
 
   ;; Formats the left flag-signature column for one option spec.
-  (def- fmt-opt-lhs ((name str) (kind sym) sh-norm) -> str
+  (def- fmt-opt-lhs ((name str) (kind sym) (sh-norm (? str))) -> str
     (let ((meta (kind-metavar kind)))
       (if sh-norm
         (cat "  " sh-norm ", --" name meta)
@@ -485,7 +491,8 @@
       (let ((idx (index-specs-loop specs (map) (map) (map))))
         (if (not (ok-p idx))
           (error (cat "exp.cli/format-usage: " (cdr idx)))
-          (let* ((rows (build-usage-rows specs (at (cdr idx) 0) nil nil nil))
+          (let* (((iv IndexedSpecs) (cdr idx))
+                 (rows (build-usage-rows specs (at iv 0) nil nil nil))
                  (width (max-lhs-width rows 0))
                  (opt-lines (render-usage-rows rows width nil))
                  (hdr (cat "Usage: " prog " [OPTIONS] [ARGS...]"))

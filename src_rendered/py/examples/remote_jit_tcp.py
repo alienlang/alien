@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 16 fns, 1 structs | 9 effectful]
+# [Alien pure view (python) | 19 fns, 1 structs | 12 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -73,13 +73,13 @@ class JitBye:
 JitMsg = JitReq | JitResp | JitBye
 
 # Pure 0-tag helpers
-# Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
+# Pushes vector elements paired with depth d as (tuple any i64) onto the traversal stack for ast-bounded-loop.
 # local
 def ast_push_vec(v: list[Any], i: int, n: int, d: int, stk: AstWorkStack) -> AstWorkStack:
     if (i >= n):
         return stk
     else:
-        return ast_push_vec(v, al_wrap((i + 1)), n, d, cons(cons(al_at(v, i), d), stk))
+        return ast_push_vec(v, al_wrap((i + 1)), n, d, cons([al_at(v, i), d], stk))
 
 # Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
 # local
@@ -91,12 +91,12 @@ def ast_bounded_loop(stk: AstWorkStack, rem: int, max_depth: int) -> bool:
     else:
         item = head(stk)
         rest = tail(stk)
-        node = head(item)
-        d = tail(item)
+        node = al_at(item, 0)
+        d = al_at(item, 1)
         if (d > max_depth):
             return None
         elif pairp(node):
-            return ast_bounded_loop(cons(cons(head(node), al_wrap((d + 1))), cons(cons(tail(node), d), rest)), al_wrap((rem - 1)), max_depth)
+            return ast_bounded_loop(cons([head(node), al_wrap((d + 1))], cons([tail(node), d], rest)), al_wrap((rem - 1)), max_depth)
         elif vecp(node):
             n = al_len(node)
             if (n > rem):
@@ -114,7 +114,7 @@ def ast_bounded_loop(stk: AstWorkStack, rem: int, max_depth: int) -> bool:
 # Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
 # local
 def ast_bounded_p(form, max_nodes: int, max_depth: int) -> bool:
-    return ast_bounded_loop([cons(form, 0)], max_nodes, max_depth)
+    return ast_bounded_loop([[form, 0]], max_nodes, max_depth)
 
 # Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
 # so malformed requests are dropped before reaching the JIT sandbox.
@@ -158,16 +158,10 @@ def rstrip_nl_loop(s: str, end: int) -> str:
         else:
             return al_sub(s, 0, end)
 
-# Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
+# Returns a distinct (server-port, client-port) pair as multiple return values in 20000..31999.
 # local
-def parse_port_pair(p1: Port, p2_raw: Port) -> Port:
-    if al_num_eq(p2_raw, p1):
-        if (p1 < 31999):
-            return al_wrap((p1 + 1))
-        else:
-            return 20000
-    else:
-        return p2_raw
+def parse_port_pair(p1: Port, p2_raw: Port) -> tuple[Port, Port]:
+    return (p1, ((al_wrap((p1 + 1)) if (p1 < 31999) else 20000) if al_num_eq(p2_raw, p1) else p2_raw))
 
 # Server & Client shell functions with explicit minimal effect tags
 # Receives validated JitReq messages, executes their AST inside a zero-cap sandbox (1 MiB / 100k steps),
@@ -272,10 +266,10 @@ def wait_srv_ready(ready: str, deadline: int):
                 case [rc, _out, err]:
                     return server_exit_error(rc, err)
 
-# Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
+# Attempts to create a private 0700 temp directory (umask 077), returning nil on failure.
 # local
 # !caps: !exec
-def mk_priv_dir() -> str:
+def try_mk_priv_dir() -> str | None:
     ex = sys_exec(
         [
             "/bin/sh",
@@ -289,12 +283,22 @@ def mk_priv_dir() -> str:
     if (al_num_eq(rc, 0) and (al_len(td) > 0) and al_num_eq(al_at(td, 0), 47)):
         return td
     else:
-        raise RuntimeError("failed to create private temp dir")
+        return None
 
-# Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
+# Creates a private 0700 temp directory for staging the server script, narrowing (? str) or erroring.
 # local
 # !caps: !exec
-def random_port() -> Port:
+def mk_priv_dir() -> str:
+    td = try_mk_priv_dir()
+    if (not (td is None)):
+        return td
+    else:
+        raise RuntimeError("failed to create private temp dir")
+
+# Draws a random port in 20000..31999 from the kernel CSPRNG, returning nil on command failure.
+# local
+# !caps: !exec
+def try_random_port() -> Port | None:
     r = sys_exec(
         [
             "/bin/sh",
@@ -307,6 +311,16 @@ def random_port() -> Port:
     if (al_num_eq(nth(0, r), 0) and (al_len(out) > 0)):
         return al_int(out)
     else:
+        return None
+
+# Random port in 20000..31999 from the kernel CSPRNG, narrowing (? Port) or erroring.
+# local
+# !caps: !exec
+def random_port() -> Port:
+    p = try_random_port()
+    if (not (p is None)):
+        return p
+    else:
         raise RuntimeError("no random port")
 
 # Report the launched server's exit status and stderr instead of a backend-specific client error.
@@ -314,17 +328,23 @@ def random_port() -> Port:
 def server_exit_error(rc: int, err: str):
     raise RuntimeError(("Remote JIT server exited (rc=" + str(rc) + "): " + err))
 
+# Invokes a client callback against server and client ports while tracking its static effect set.
+# local
+# !caps: (!actors !net)
+def run_client_fn(f: Callable[[Port, Port], list[Any]], p1: Port, p2: Port) -> list[Any]:
+    return f(p1, p2)
+
 # Runs the client only after the staged server has bound the listener, reporting early server exits cleanly.
 # local
 # !caps: (!actors !io !net !fs !exec !try)
-def run_demo(compiler_bin: str, td: str, p1: Port, p2: Port):
+def run_demo(compiler_bin: str, td: str, p1: Port, p2: Port) -> list[Any]:
     srv_lp = (td + "/srv.aln")
     ready = (td + "/ready")
     _w = bytes_write_file(read_file("examples/remote_jit_tcp.aln"), srv_lp, 384)
     _l = node_listen(2, p2)
     _bg = spawn(spawn_srv, [self(), compiler_bin, srv_lp, p1, ready])
     _wait = wait_srv_ready(ready, (sys_time_ns() + 10000000000))
-    attempt = xa_try((lambda : run_client(p1, p2)))
+    attempt = xa_try((lambda : run_client_fn((lambda sp, cp: run_client(sp, cp)), p1, p2)))
     __xar_msg = recv_timeout(2000)  # recv-match
     if __xar_msg is None:
         None
@@ -343,9 +363,8 @@ def run_demo(compiler_bin: str, td: str, p1: Port, p2: Port):
 
 # Orchestrates the two-process demo and removes its private staging directory on success or error.
 # !caps: (!actors !io !net !fs !exec !try)
-def demo(compiler_bin: str):
-    p1 = random_port()
-    p2 = parse_port_pair(p1, random_port())
+def demo(compiler_bin: str) -> list[Any]:
+    p1, p2 = parse_port_pair(random_port(), random_port())
     td = mk_priv_dir()
     res = xa_try((lambda : run_demo(compiler_bin, td, p1, p2)))
     cleanup = sys_exec(["/bin/rm", "-rf", "--", td], "")

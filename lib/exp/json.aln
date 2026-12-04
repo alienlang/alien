@@ -140,7 +140,7 @@
          (fx= (fxand (fx- (fxxor w 1549556828) 16843009) 2155905152) 0)))
 
   ;; Accumulates unescaped segments and decodes escape sequences until closing quote or error.
-  (def- parse-str-loop ((s str) (i i64) (n i64) (acc StrParts))
+  (def- parse-str-loop ((s str) (i i64) (n i64) (acc StrParts)) -> (values bool str i64)
     (let ((j (scan-plain s i n)))
       (if (fx>= j n)
         (values nil "unterminated JSON string" j)
@@ -193,7 +193,7 @@
                  (else (values nil "unknown escape in JSON string" j))))))))))
 
   ;; Parses a quoted JSON string token starting at opening quote index i.
-  (def- parse-string ((s str) (i i64) (n i64))
+  (def- parse-string ((s str) (i i64) (n i64)) -> (values bool str i64)
     (parse-str-loop s (fx+ i 1) n nil))
 
   ;; ---------------------------------------------------------------------------
@@ -222,7 +222,7 @@
 
   ;; Parses an RFC 8259 strict numeric token, rejecting leading zeros, non-finite floats, and integer literals over
   ;; 4300 digits (the BigInt conversion is quadratic; the cap keeps parse linear in the input size).
-  (def- parse-number ((s str) (i i64) (n i64))
+  (def- parse-number ((s str) (i i64) (n i64)) -> (values bool any i64)
     (let* ((start i)
            (neg (fx= (byte s i) 45))
            (i1 (if neg (fx+ i 1) i))
@@ -272,8 +272,8 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Parses comma-separated array elements up to closing bracket, bounded by nesting depth.
-  (def- parse-array-loop ((s str) (i i64) (n i64) (acc (list any)) (depth i64))
-    (bind (ok val next) (parse-value s i n (fx+ depth 1))
+  (def- parse-array-loop ((s str) (i i64) (n i64) (acc (list any)) (depth i64)) -> (values bool any i64)
+    (bind ((ok bool) val (next i64)) (parse-value s i n (fx+ depth 1))
       (if (not ok)
         (values nil val next)
         (let ((j (skip-ws s next n)))
@@ -290,16 +290,16 @@
                  (values nil "expected ',' or ']' in JSON array" j)))))))))
 
   ;; Parses comma-separated string-key to value pairs into a HAMT map up to closing brace.
-  (def- parse-object-loop ((s str) (i i64) (n i64) (m JsonObj) (depth i64))
+  (def- parse-object-loop ((s str) (i i64) (n i64) (m JsonObj) (depth i64)) -> (values bool any i64)
     (if (or (fx>= i n) (not (fx= (byte s i) 34)))
       (values nil "expected string key in JSON object" i)
-      (bind (kok key k-next) (parse-string s i n)
+      (bind ((kok bool) (key str) (k-next i64)) (parse-string s i n)
         (if (not kok)
           (values nil key k-next)
           (let ((cpos (skip-ws s k-next n)))
             (if (or (fx>= cpos n) (not (fx= (byte s cpos) 58)))
               (values nil "expected ':' after JSON object key" cpos)
-              (bind (vok val v-next) (parse-value s (skip-ws s (fx+ cpos 1) n) n (fx+ depth 1))
+              (bind ((vok bool) val (v-next i64)) (parse-value s (skip-ws s (fx+ cpos 1) n) n (fx+ depth 1))
                 (if (not vok)
                   (values nil val v-next)
                   (let* ((j (skip-ws s v-next n))
@@ -320,7 +320,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Dispatches a value after whitespace has been skipped; depth counts enclosing containers.
-  (def- parse-value ((s str) (p i64) (n i64) (depth i64))
+  (def- parse-value ((s str) (p i64) (n i64) (depth i64)) -> (values bool any i64)
     (if (fx>= p n)
       (values nil "unexpected end of JSON input" p)
       (let ((b (byte s p)))
@@ -353,7 +353,7 @@
   ;; Parses a full document with a known number of enclosing containers.
   (def- parse-at-depth ((s str) (depth i64)) -> ParseResult
     (let ((n (len s)))
-      (bind (ok val pos) (parse-value s (bytes-skip-ws s 0) n depth)
+      (bind ((ok bool) val (pos i64)) (parse-value s (bytes-skip-ws s 0) n depth)
         (if (not ok)
           (cons nil val)
           (let ((end (skip-ws s pos n)))
