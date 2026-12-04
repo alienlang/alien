@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 150 fns, 0 structs | 34 effectful]
+// [Alien pure view (js) | 195 fns, 2 structs | 39 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -45,6 +45,15 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
 function al_int(x) { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
   if (typeof x === "bigint") return x;
   if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
@@ -69,7 +78,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls
 
-// export: x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-accept, acr-tls-read, acr-tls-write, acr-tls-close, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-request, acr-https-request-pinned
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-accept, acr-tls-read, acr-tls-write, acr-tls-close, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-request, acr-https-request-pinned
 
 // import acr_net
 
@@ -97,303 +106,484 @@ function acr_tls__bytesCtEq(a, b) {
   }
 }
 
-/** Convert integer to decimal string. */
+/** Format a decimal length or HTTP status on the wire. */
 // local
+/** @param {bigint} n @returns {string} */
 function acr_tls__numberToString(n) {
   return String(n);
 }
 
-/** Tail-recursive binary exponentiation helper (BigInt-safe). */
+/** Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure. */
 // local
-function acr_tls__exptLoop(b, e, acc) {
-  if ((e === 0n)) {
-    return acc;
+/** @caps !fs-ro @returns {string} */
+function acr_tls__randomUuid() {
+  const u = readFile("/proc/sys/kernel/random/uuid");
+  if ((al_len(u) === 37n)) {
+    return u;
   } else {
-    return acr_tls__exptLoop((b * b), al_div(e, 2n), ((al_mod(e, 2n) === 1n) ? (acc * b) : acc));
+    throw new Error("Could not read kernel random UUID");
   }
 }
 
-/** Compute integer power b^e (BigInt-safe). */
+/** Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits. */
 // local
-function acr_tls__expt(b, e) {
-  return acr_tls__exptLoop(b, e, 1n);
+/** @caps !fs-ro @returns {string} */
+function acr_tls__random32() {
+  return sha256((acr_tls__randomUuid() + acr_tls__randomUuid() + acr_tls__randomUuid()));
 }
 
-/** Tail-recursive helper converting a list of byte ints into single-byte strings. */
+/** XOR equal-length byte strings from end to front to produce a forward byte list. */
 // local
-function acr_tls__bytesFromListLoop(lst, acc) {
-  if ((lst === null)) {
-    return bytesConcat(reverse(acc));
+/** @param {string} a @param {string} b @param {bigint} i @param {readonly string[]} acc @returns {string} */
+function acr_tls__bytesXorLoop(a, b, i, acc) {
+  if ((i < 0n)) {
+    return bytesConcat(acc);
   } else {
-    return acr_tls__bytesFromListLoop(tail(lst), cons(bytesByte(head(lst)), acc));
+    return acr_tls__bytesXorLoop(a, b, al_wrap((i - 1n)), cons(bytesByte((al_at(a, i) ^ al_at(b, i))), acc));
   }
 }
 
-/** Build a byte string from a list of byte integers. */
+/** XOR equal-length byte strings for the per-record nonce. */
 // local
-function acr_tls__bytesFromList(lst) {
-  return acr_tls__bytesFromListLoop(lst, null);
-}
-
-/** Tail-recursive helper gathering random bytes from kernel CSPRNG. */
-// local
-/** @param {bigint} n @param {bigint} ctr @param {string} acc @caps !fs-ro */
-function acr_tls__randomBytesLoop(n, ctr, acc) {
-  if ((al_len(acc) >= n)) {
-    return al_sub(acc, 0n, n);
-  } else {
-    const u = readFile("/proc/sys/kernel/random/uuid");
-    const chunk = sha256((u + ":" + String(ctr)));
-    return acr_tls__randomBytesLoop(n, al_wrap((ctr + 1n)), (acc + chunk));
-  }
-}
-
-/** Return n bytes of cryptographic randomness using kernel CSPRNG with zero forks. */
-// local
-/** @param {bigint} n @caps !fs-ro */
-function acr_tls__randomBytes(n) {
-  return acr_tls__randomBytesLoop(n, 0n, "");
-}
-
-/** XOR two equal-length byte strings. */
-// local
-/** @param {string} a @param {string} b */
+/** @param {string} a @param {string} b @returns {string} */
 function acr_tls__bytesXor(a, b) {
-  const n = al_len(a);
-  return acr_tls__bytesFromList((() => {
-    const __nl = ((__nl, i, acc) => {
-      if ((i >= n)) {
-        return reverse(acc);
-      } else {
-        return __nl(__nl, al_wrap((i + 1n)), cons((al_at(a, i) ^ al_at(b, i)), acc));
-      }
-    });
-    return __nl(__nl, 0n, null);
-  })());
+  return acr_tls__bytesXorLoop(a, b, al_wrap((al_len(a) - 1n)), null);
 }
 
 /** Encode 16-bit big-endian. */
 // local
-/** @param {bigint} v */
+/** @param {bigint} v @returns {string} */
 function acr_tls__bytesU16Be(v) {
   return (bytesByte(((v >> 8n) & 255n)) + bytesByte((v & 255n)));
 }
 
 /** Encode 24-bit big-endian. */
 // local
-/** @param {bigint} v */
+/** @param {bigint} v @returns {string} */
 function acr_tls__bytesU24Be(v) {
   return (bytesByte(((v >> 16n) & 255n)) + bytesByte(((v >> 8n) & 255n)) + bytesByte((v & 255n)));
 }
 
-/** Encode 64-bit big-endian. */
+/** Serialize an unsigned 32-bit word without shifting BigInts. */
 // local
-/** @param {bigint} v */
-function acr_tls__bytesU64Be(v) {
-  return (bytesByte(((v >> 56n) & 255n)) + bytesByte(((v >> 48n) & 255n)) + bytesByte(((v >> 40n) & 255n)) + bytesByte(((v >> 32n) & 255n)) + bytesByte(((v >> 24n) & 255n)) + bytesByte(((v >> 16n) & 255n)) + bytesByte(((v >> 8n) & 255n)) + bytesByte((v & 255n)));
+/** @param {bigint} v @returns {string} */
+function acr_tls__bytesU32Be(v) {
+  return (bytesByte((v >> 24n)) + bytesByte((v >> 16n)) + bytesByte((v >> 8n)) + bytesByte(v));
+}
+
+/** Represent an unsigned 64-bit word as two independent fixnum lanes. */
+class AcrTls__Word64 {
+  constructor(hi, lo) {
+    this.hi = hi;
+    this.lo = lo;
+    Object.freeze(this);
+  }
+}
+
+/** Serialize the two lanes most-significant first, including values beyond the fixnum range. */
+// local
+/** @param {AcrTls__Word64} v @returns {string} */
+function acr_tls__word64Be(v) {
+  return (acr_tls__bytesU32Be(acr_tls__word64Hi(v)) + acr_tls__bytesU32Be(acr_tls__word64Lo(v)));
 }
 
 /** Read 16-bit big-endian from string. */
 // local
-/** @param {string} s @param {bigint} i */
+/** @param {string} s @param {bigint} i @returns {bigint} */
 function acr_tls__u16BeAt(s, i) {
   return (al_wrap((al_at(s, i) << 8n)) | al_at(s, al_wrap((i + 1n))));
 }
 
 /** Read 24-bit big-endian from string. */
 // local
-/** @param {string} s @param {bigint} i */
+/** @param {string} s @param {bigint} i @returns {bigint} */
 function acr_tls__u24BeAt(s, i) {
   return (al_wrap((al_at(s, i) << 16n)) | (al_wrap((al_at(s, al_wrap((i + 1n))) << 8n)) | al_at(s, al_wrap((i + 2n)))));
 }
 
-/** Encode BigInt as 32-byte little-endian string. */
-// local
-function acr_tls__bigintToBytes32(n) {
-  return acr_tls__bytesFromList((() => {
-    const __nl = ((__nl, i, v, acc) => {
-      if ((i >= 32n)) {
-        return reverse(acc);
-      } else {
-        return __nl(__nl, al_wrap((i + 1n)), al_div(v, 256n), cons(al_int(al_mod(v, 256n)), acc));
-      }
-    });
-    return __nl(__nl, 0n, n, null);
-  })());
+/**
+ * Ed25519 scalar reduction uses exact local arithmetic and crosses function boundaries as bytes.
+ * Each macro evaluates its input once; field arithmetic itself uses bounded fixnums.
+ */
+// macro
+function acr_tls__exactToBytes32(value) {
+  return [sym("let*"), [[sym("number#"), value], [sym("radix#"), 18446744073709551616n], [sym("hi#"), [sym("/"), sym("number#"), sym("radix#")]], [sym("hi2#"), [sym("/"), sym("hi#"), sym("radix#")]]], [sym("cat"), [sym("bytes-u64"), [sym("mod"), sym("number#"), sym("radix#")]], [sym("bytes-u64"), [sym("mod"), sym("hi#"), sym("radix#")]], [sym("bytes-u64"), [sym("mod"), sym("hi2#"), sym("radix#")]], [sym("bytes-u64"), [sym("/"), sym("hi2#"), sym("radix#")]]]];
 }
 
-/** Decode 32-byte little-endian string to BigInt. */
-// local
-/** @param {string} s */
-function acr_tls__bytes32ToBigint(s) {
-  const __nl = ((__nl, i, acc) => {
-    if ((i < 0n)) {
-      return acc;
-    } else {
-      return __nl(__nl, al_wrap((i - 1n)), ((acc * 256n) + al_at(s, i)));
-    }
-  });
-  return __nl(__nl, 31n, 0n);
+/** Load four exact little-endian words, without introducing a fixnum guard on the result. */
+// macro
+function acr_tls__bytes32ToExact(value) {
+  return [sym("let"), [[sym("input#"), value], [sym("radix#"), 18446744073709551616n]], [sym("+"), [sym("bytes-u64-at"), sym("input#"), 0n], [sym("*"), sym("radix#"), [sym("+"), [sym("bytes-u64-at"), sym("input#"), 8n], [sym("*"), sym("radix#"), [sym("+"), [sym("bytes-u64-at"), sym("input#"), 16n], [sym("*"), sym("radix#"), [sym("bytes-u64-at"), sym("input#"), 24n]]]]]]]];
 }
 
-/** Mask to 32 bits. */
+/** Mask a fixnum to the low 32 bits. */
 // local
+/** @param {bigint} x @returns {bigint} */
 function acr_tls__u32(x) {
   return (x & 4294967295n);
 }
 
-/** Wrapping 32-bit add. */
+/** Add words modulo 2^32 while staying in the fixnum range. */
 // local
+/** @param {bigint} a @param {bigint} b @returns {bigint} */
 function acr_tls__u32Plus(a, b) {
   return acr_tls__u32(al_wrap((a + b)));
 }
 
-/** 32-bit left rotate. */
+/** Rotate the 32-bit ChaCha word within the fixnum range. */
 // local
-/** @param {bigint} v @param {bigint} n */
+/** @param {bigint} v @param {bigint} n @returns {bigint} */
 function acr_tls__u32Rotl(v, n) {
-  return acr_tls__u32((al_wrap((v << (n & 63n))) | ((v & 4294967295n) >> (al_wrap((32n - n)) & 63n))));
+  return acr_tls__u32((al_wrap((v << (n & 63n))) | (v >> (al_wrap((32n - n)) & 63n))));
 }
 
-/** Make n zero bytes. */
+/** Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD. */
 // local
-/** @param {bigint} n */
+/** @param {bigint} n @returns {string} */
 function acr_tls__zeroBytes(n) {
-  return acr_tls__bytesFromList((() => {
-    const __nl = ((__nl, i, acc) => {
-      if ((i >= n)) {
-        return reverse(acc);
-      } else {
-        return __nl(__nl, al_wrap((i + 1n)), cons(0n, acc));
-      }
-    });
-    return __nl(__nl, 0n, null);
-  })());
+  if ((n <= 8n)) {
+    return al_sub(bytesU64(0n), 0n, n);
+  } else {
+    return (bytesU64(0n) + acr_tls__zeroBytes(al_wrap((n - 8n))));
+  }
 }
 
-/** Curve25519 prime p = 2^255 - 19. */
+/** Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p. */
+/** @typedef {bigint[]} AcrTls__Field */
+
+/** Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19. */
 // local
-function acr_tls__x25519P() {
-  return 57896044618658097711785492504343953926634992332820282019728792003956564819949n;
+/** @param {bigint[]} v @param {bigint} i @param {bigint} c @unique v: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function acr_tls__fpCarry(v, i, c) {
+  if ((i === 15n)) {
+    return mapPut(v, 0n, al_wrap((al_vec_ref(v, 0n) + al_wrap((c * 19n)))));
+  } else {
+    const x = al_wrap((al_vec_ref(v, i) + c));
+    const v_2 = mapPut(v, i, (x & 131071n)); // !unique
+    return acr_tls__fpCarry(v_2, al_wrap((i + 1n)), (x >> 17n));
+  }
 }
 
-/** Montgomery ladder constant a24 = 121665. */
+/** Normalize a convolution without any secret-dependent carry termination. */
 // local
-function acr_tls__x25519A24() {
-  return 121665n;
+/** @param {bigint[]} v @unique v: !i64-vec @returns {bigint[]} */
+function acr_tls__fpNormalize(v) {
+  const v_2 = acr_tls__fpCarry(v, 0n, 0n); // !unique
+  const v_3 = acr_tls__fpCarry(v_2, 0n, 0n); // !unique
+  return acr_tls__fpCarry(v_3, 0n, 0n);
 }
 
-/** Modular add mod p. */
+/** Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds. */
 // local
+/** @param {AcrTls__Field} a @param {AcrTls__Field} b @param {bigint} sign @param {bigint[]} v @param {bigint} i @unique v: !i64-vec @returns {AcrTls__Field} */
+function acr_tls__fpAddsub(a, b, sign, v, i) {
+  if ((i === 15n)) {
+    return acr_tls__fpNormalize(v);
+  } else {
+    const x = al_wrap((al_vec_ref(a, i) + al_wrap((sign * al_vec_ref(b, i)))));
+    const v_2 = mapPut(v, i, x); // !unique
+    return acr_tls__fpAddsub(a, b, sign, v_2, al_wrap((i + 1n)));
+  }
+}
+
+/** Add two field elements modulo p. */
+// local
+/** @param {AcrTls__Field} a @param {AcrTls__Field} b @returns {AcrTls__Field} */
 function acr_tls__fpAdd(a, b) {
-  return al_mod((a + b), acr_tls__x25519P());
+  return acr_tls__fpAddsub(a, b, 1n, new Array(al_idx(15n)).fill(0n), 0n);
 }
 
-/** Modular sub mod p. */
+/** Subtract two field elements modulo p. */
 // local
+/** @param {AcrTls__Field} a @param {AcrTls__Field} b @returns {AcrTls__Field} */
 function acr_tls__fpSub(a, b) {
-  return al_mod(((a - b) + acr_tls__x25519P()), acr_tls__x25519P());
+  return acr_tls__fpAddsub(a, b, -1n, new Array(al_idx(15n)).fill(0n), 0n);
 }
 
-/** Modular mul mod p. */
+/**
+ * Reduced schoolbook product. In coefficient k, terms with i+j=k+15 contribute 19*a[i]*b[j].
+ * Each coefficient is below 15*19*2^34 < 2^43, well within signed fixnums.
+ */
 // local
+/** @param {AcrTls__Field} a @param {AcrTls__Field} b @returns {AcrTls__Field} */
 function acr_tls__fpMul(a, b) {
-  return al_mod((a * b), acr_tls__x25519P());
+  const a0 = al_vec_ref(a, 0n);
+  const a1 = al_vec_ref(a, 1n);
+  const a2 = al_vec_ref(a, 2n);
+  const a3 = al_vec_ref(a, 3n);
+  const a4 = al_vec_ref(a, 4n);
+  const a5 = al_vec_ref(a, 5n);
+  const a6 = al_vec_ref(a, 6n);
+  const a7 = al_vec_ref(a, 7n);
+  const a8 = al_vec_ref(a, 8n);
+  const a9 = al_vec_ref(a, 9n);
+  const a10 = al_vec_ref(a, 10n);
+  const a11 = al_vec_ref(a, 11n);
+  const a12 = al_vec_ref(a, 12n);
+  const a13 = al_vec_ref(a, 13n);
+  const a14 = al_vec_ref(a, 14n);
+  const b0 = al_vec_ref(b, 0n);
+  const b1 = al_vec_ref(b, 1n);
+  const b2 = al_vec_ref(b, 2n);
+  const b3 = al_vec_ref(b, 3n);
+  const b4 = al_vec_ref(b, 4n);
+  const b5 = al_vec_ref(b, 5n);
+  const b6 = al_vec_ref(b, 6n);
+  const b7 = al_vec_ref(b, 7n);
+  const b8 = al_vec_ref(b, 8n);
+  const b9 = al_vec_ref(b, 9n);
+  const b10 = al_vec_ref(b, 10n);
+  const b11 = al_vec_ref(b, 11n);
+  const b12 = al_vec_ref(b, 12n);
+  const b13 = al_vec_ref(b, 13n);
+  const b14 = al_vec_ref(b, 14n);
+  const v = [...[
+    al_wrap((al_wrap((a0 * b0)) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a1 * b14)) + al_wrap((al_wrap((a2 * b13)) + al_wrap((a3 * b12)))))) + al_wrap((al_wrap((al_wrap((a4 * b11)) + al_wrap((a5 * b10)))) + al_wrap((al_wrap((a6 * b9)) + al_wrap((a7 * b8)))))))) + al_wrap((al_wrap((al_wrap((a8 * b7)) + al_wrap((al_wrap((a9 * b6)) + al_wrap((a10 * b5)))))) + al_wrap((al_wrap((al_wrap((a11 * b4)) + al_wrap((a12 * b3)))) + al_wrap((al_wrap((a13 * b2)) + al_wrap((a14 * b1)))))))))))))),
+    al_wrap((al_wrap((al_wrap((a0 * b1)) + al_wrap((a1 * b0)))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a2 * b14)) + al_wrap((al_wrap((a3 * b13)) + al_wrap((a4 * b12)))))) + al_wrap((al_wrap((a5 * b11)) + al_wrap((al_wrap((a6 * b10)) + al_wrap((a7 * b9)))))))) + al_wrap((al_wrap((al_wrap((a8 * b8)) + al_wrap((al_wrap((a9 * b7)) + al_wrap((a10 * b6)))))) + al_wrap((al_wrap((al_wrap((a11 * b5)) + al_wrap((a12 * b4)))) + al_wrap((al_wrap((a13 * b3)) + al_wrap((a14 * b2)))))))))))))),
+    al_wrap((al_wrap((al_wrap((a0 * b2)) + al_wrap((al_wrap((a1 * b1)) + al_wrap((a2 * b0)))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a3 * b14)) + al_wrap((al_wrap((a4 * b13)) + al_wrap((a5 * b12)))))) + al_wrap((al_wrap((a6 * b11)) + al_wrap((al_wrap((a7 * b10)) + al_wrap((a8 * b9)))))))) + al_wrap((al_wrap((al_wrap((a9 * b8)) + al_wrap((al_wrap((a10 * b7)) + al_wrap((a11 * b6)))))) + al_wrap((al_wrap((a12 * b5)) + al_wrap((al_wrap((a13 * b4)) + al_wrap((a14 * b3)))))))))))))),
+    al_wrap((al_wrap((al_wrap((al_wrap((a0 * b3)) + al_wrap((a1 * b2)))) + al_wrap((al_wrap((a2 * b1)) + al_wrap((a3 * b0)))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a4 * b14)) + al_wrap((a5 * b13)))) + al_wrap((al_wrap((a6 * b12)) + al_wrap((al_wrap((a7 * b11)) + al_wrap((a8 * b10)))))))) + al_wrap((al_wrap((al_wrap((a9 * b9)) + al_wrap((al_wrap((a10 * b8)) + al_wrap((a11 * b7)))))) + al_wrap((al_wrap((a12 * b6)) + al_wrap((al_wrap((a13 * b5)) + al_wrap((a14 * b4)))))))))))))),
+    al_wrap((al_wrap((al_wrap((al_wrap((a0 * b4)) + al_wrap((a1 * b3)))) + al_wrap((al_wrap((a2 * b2)) + al_wrap((al_wrap((a3 * b1)) + al_wrap((a4 * b0)))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a5 * b14)) + al_wrap((a6 * b13)))) + al_wrap((al_wrap((a7 * b12)) + al_wrap((al_wrap((a8 * b11)) + al_wrap((a9 * b10)))))))) + al_wrap((al_wrap((al_wrap((a10 * b9)) + al_wrap((a11 * b8)))) + al_wrap((al_wrap((a12 * b7)) + al_wrap((al_wrap((a13 * b6)) + al_wrap((a14 * b5)))))))))))))),
+    al_wrap((al_wrap((al_wrap((al_wrap((a0 * b5)) + al_wrap((al_wrap((a1 * b4)) + al_wrap((a2 * b3)))))) + al_wrap((al_wrap((a3 * b2)) + al_wrap((al_wrap((a4 * b1)) + al_wrap((a5 * b0)))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a6 * b14)) + al_wrap((a7 * b13)))) + al_wrap((al_wrap((a8 * b12)) + al_wrap((a9 * b11)))))) + al_wrap((al_wrap((al_wrap((a10 * b10)) + al_wrap((a11 * b9)))) + al_wrap((al_wrap((a12 * b8)) + al_wrap((al_wrap((a13 * b7)) + al_wrap((a14 * b6)))))))))))))),
+    al_wrap((al_wrap((al_wrap((al_wrap((a0 * b6)) + al_wrap((al_wrap((a1 * b5)) + al_wrap((a2 * b4)))))) + al_wrap((al_wrap((al_wrap((a3 * b3)) + al_wrap((a4 * b2)))) + al_wrap((al_wrap((a5 * b1)) + al_wrap((a6 * b0)))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a7 * b14)) + al_wrap((a8 * b13)))) + al_wrap((al_wrap((a9 * b12)) + al_wrap((a10 * b11)))))) + al_wrap((al_wrap((al_wrap((a11 * b10)) + al_wrap((a12 * b9)))) + al_wrap((al_wrap((a13 * b8)) + al_wrap((a14 * b7)))))))))))),
+    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b7)) + al_wrap((a1 * b6)))) + al_wrap((al_wrap((a2 * b5)) + al_wrap((a3 * b4)))))) + al_wrap((al_wrap((al_wrap((a4 * b3)) + al_wrap((a5 * b2)))) + al_wrap((al_wrap((a6 * b1)) + al_wrap((a7 * b0)))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((a8 * b14)) + al_wrap((al_wrap((a9 * b13)) + al_wrap((a10 * b12)))))) + al_wrap((al_wrap((al_wrap((a11 * b11)) + al_wrap((a12 * b10)))) + al_wrap((al_wrap((a13 * b9)) + al_wrap((a14 * b8)))))))))))),
+    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b8)) + al_wrap((a1 * b7)))) + al_wrap((al_wrap((a2 * b6)) + al_wrap((a3 * b5)))))) + al_wrap((al_wrap((al_wrap((a4 * b4)) + al_wrap((a5 * b3)))) + al_wrap((al_wrap((a6 * b2)) + al_wrap((al_wrap((a7 * b1)) + al_wrap((a8 * b0)))))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((a9 * b14)) + al_wrap((al_wrap((a10 * b13)) + al_wrap((a11 * b12)))))) + al_wrap((al_wrap((a12 * b11)) + al_wrap((al_wrap((a13 * b10)) + al_wrap((a14 * b9)))))))))))),
+    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b9)) + al_wrap((a1 * b8)))) + al_wrap((al_wrap((a2 * b7)) + al_wrap((al_wrap((a3 * b6)) + al_wrap((a4 * b5)))))))) + al_wrap((al_wrap((al_wrap((a5 * b4)) + al_wrap((a6 * b3)))) + al_wrap((al_wrap((a7 * b2)) + al_wrap((al_wrap((a8 * b1)) + al_wrap((a9 * b0)))))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((a10 * b14)) + al_wrap((a11 * b13)))) + al_wrap((al_wrap((a12 * b12)) + al_wrap((al_wrap((a13 * b11)) + al_wrap((a14 * b10)))))))))))),
+    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b10)) + al_wrap((a1 * b9)))) + al_wrap((al_wrap((a2 * b8)) + al_wrap((al_wrap((a3 * b7)) + al_wrap((a4 * b6)))))))) + al_wrap((al_wrap((al_wrap((a5 * b5)) + al_wrap((al_wrap((a6 * b4)) + al_wrap((a7 * b3)))))) + al_wrap((al_wrap((a8 * b2)) + al_wrap((al_wrap((a9 * b1)) + al_wrap((a10 * b0)))))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((a11 * b14)) + al_wrap((a12 * b13)))) + al_wrap((al_wrap((a13 * b12)) + al_wrap((a14 * b11)))))))))),
+    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b11)) + al_wrap((al_wrap((a1 * b10)) + al_wrap((a2 * b9)))))) + al_wrap((al_wrap((a3 * b8)) + al_wrap((al_wrap((a4 * b7)) + al_wrap((a5 * b6)))))))) + al_wrap((al_wrap((al_wrap((a6 * b5)) + al_wrap((al_wrap((a7 * b4)) + al_wrap((a8 * b3)))))) + al_wrap((al_wrap((a9 * b2)) + al_wrap((al_wrap((a10 * b1)) + al_wrap((a11 * b0)))))))))) + al_wrap((19n * al_wrap((al_wrap((a12 * b14)) + al_wrap((al_wrap((a13 * b13)) + al_wrap((a14 * b12)))))))))),
+    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b12)) + al_wrap((al_wrap((a1 * b11)) + al_wrap((a2 * b10)))))) + al_wrap((al_wrap((a3 * b9)) + al_wrap((al_wrap((a4 * b8)) + al_wrap((a5 * b7)))))))) + al_wrap((al_wrap((al_wrap((a6 * b6)) + al_wrap((al_wrap((a7 * b5)) + al_wrap((a8 * b4)))))) + al_wrap((al_wrap((al_wrap((a9 * b3)) + al_wrap((a10 * b2)))) + al_wrap((al_wrap((a11 * b1)) + al_wrap((a12 * b0)))))))))) + al_wrap((19n * al_wrap((al_wrap((a13 * b14)) + al_wrap((a14 * b13)))))))),
+    al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b13)) + al_wrap((al_wrap((a1 * b12)) + al_wrap((a2 * b11)))))) + al_wrap((al_wrap((al_wrap((a3 * b10)) + al_wrap((a4 * b9)))) + al_wrap((al_wrap((a5 * b8)) + al_wrap((a6 * b7)))))))) + al_wrap((al_wrap((al_wrap((a7 * b6)) + al_wrap((al_wrap((a8 * b5)) + al_wrap((a9 * b4)))))) + al_wrap((al_wrap((al_wrap((a10 * b3)) + al_wrap((a11 * b2)))) + al_wrap((al_wrap((a12 * b1)) + al_wrap((a13 * b0)))))))))) + al_wrap((19n * al_wrap((a14 * b14)))))),
+    al_wrap((al_wrap((al_wrap((al_wrap((a0 * b14)) + al_wrap((al_wrap((a1 * b13)) + al_wrap((a2 * b12)))))) + al_wrap((al_wrap((al_wrap((a3 * b11)) + al_wrap((a4 * b10)))) + al_wrap((al_wrap((a5 * b9)) + al_wrap((a6 * b8)))))))) + al_wrap((al_wrap((al_wrap((al_wrap((a7 * b7)) + al_wrap((a8 * b6)))) + al_wrap((al_wrap((a9 * b5)) + al_wrap((a10 * b4)))))) + al_wrap((al_wrap((al_wrap((a11 * b3)) + al_wrap((a12 * b2)))) + al_wrap((al_wrap((a13 * b1)) + al_wrap((a14 * b0))))))))))
+  ]]; // !unique
+  return acr_tls__fpNormalize(v);
 }
 
-/** Modular exponentiation (square-and-multiply). */
+/** Multiply by the public Montgomery coefficient without a full convolution. */
 // local
-function acr_tls__fpPow(base, expVal) {
-  const __nl = ((__nl, b, e, acc) => {
-    if ((e === 0n)) {
-      return acc;
-    } else {
-      return __nl(__nl, acr_tls__fpMul(b, b), al_div(e, 2n), ((al_mod(e, 2n) === 1n) ? acr_tls__fpMul(acc, b) : acc));
-    }
-  });
-  return __nl(__nl, al_mod(base, acr_tls__x25519P()), expVal, 1n);
+/** @param {AcrTls__Field} a @param {bigint} k @param {bigint[]} v @param {bigint} i @unique v: !i64-vec @returns {AcrTls__Field} */
+function acr_tls__fpScaleLoop(a, k, v, i) {
+  if ((i === 15n)) {
+    return acr_tls__fpNormalize(v);
+  } else {
+    const v_2 = mapPut(v, i, al_wrap((k * al_vec_ref(a, i)))); // !unique
+    return acr_tls__fpScaleLoop(a, k, v_2, al_wrap((i + 1n)));
+  }
 }
 
-/** Modular inverse via Fermat (z^(p-2) mod p). */
+/** Build the public field constants smaller than one limb. */
 // local
+/** @param {bigint} x @returns {AcrTls__Field} */
+function acr_tls__fpSmall(x) {
+  return mapPut(new Array(al_idx(15n)).fill(0n), 0n, x);
+}
+
+/** Load successive 17-bit little-endian digits, ignoring bit 255. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint[]} v @unique v: !i64-vec @returns {AcrTls__Field} */
+function acr_tls__fpLoad(s, i, v) {
+  if ((i === 15n)) {
+    return v;
+  } else {
+    const bit = al_wrap((i * 17n));
+    const off = (bit >> 3n);
+    const x = (al_at(s, off) | (al_wrap((al_at(s, al_wrap((off + 1n))) << 8n)) | al_wrap((al_at(s, al_wrap((off + 2n))) << 16n))));
+    const v_2 = mapPut(v, i, ((x >> ((bit & 7n) & 63n)) & 131071n)); // !unique
+    return acr_tls__fpLoad(s, al_wrap((i + 1n)), v_2);
+  }
+}
+
+/** Evaluate whether every limb above limb zero is all ones, without early exits. */
+// local
+/** @param {AcrTls__Field} v @param {bigint} i @param {bigint} d @returns {bigint} */
+function acr_tls__fpHighDifference(v, i, d) {
+  if ((i === 15n)) {
+    return d;
+  } else {
+    return acr_tls__fpHighDifference(v, al_wrap((i + 1n)), (d | (al_vec_ref(v, i) ^ 131071n)));
+  }
+}
+
+/** Serialize the field value one byte at a time; the subtraction mask selects v or v-p. */
+// local
+/** @param {AcrTls__Field} v @param {bigint} low @param {bigint} highMask @param {bigint} i @param {readonly string[]} acc @returns {string} */
+function acr_tls__fpStore(v, low, highMask, i, acc) {
+  if ((i < 0n)) {
+    return bytesConcat(acc);
+  } else {
+    const bit = al_wrap((i * 8n));
+    const j = al_wrap(al_div(bit, 17n));
+    const shift = al_mod(bit, 17n);
+    const a = ((j === 0n) ? low : (highMask & al_vec_ref(v, j)));
+    const b = ((j === 14n) ? 0n : (highMask & al_vec_ref(v, al_wrap((j + 1n)))));
+    const x = (a | al_wrap((b << 17n)));
+    return acr_tls__fpStore(v, low, highMask, al_wrap((i - 1n)), cons(bytesByte((x >> (shift & 63n))), acc));
+  }
+}
+
+/** Canonicalize [0, 2^255) by subtracting p precisely when all high limbs are full and low >= p mod 2^17. */
+// local
+/** @param {AcrTls__Field} v @returns {string} */
+function acr_tls__fpToBytes(v) {
+  const lo = al_vec_ref(v, 0n);
+  const subMask = ((al_wrap((acr_tls__fpHighDifference(v, 1n, 0n) - 1n)) >> 17n) & al_wrap((-(al_wrap((lo + 19n)) >> 17n))));
+  const low = al_wrap((lo - (subMask & 131053n)));
+  return acr_tls__fpStore(v, low, (subMask ^ -1n), 31n, null);
+}
+
+/** Public curve-point validation compares canonical field encodings. */
+// local
+/** @param {AcrTls__Field} a @param {AcrTls__Field} b @returns {boolean} */
+function acr_tls__fpEq(a, b) {
+  return al_equal(acr_tls__fpToBytes(a), acr_tls__fpToBytes(b));
+}
+
+/** Select complete field coordinates with a mask, not a branch on an X25519 scalar bit. */
+// local
+/** @param {AcrTls__Field} a @param {AcrTls__Field} b @param {bigint} mask @param {bigint[]} v @param {bigint} i @unique v: !i64-vec @returns {AcrTls__Field} */
+function acr_tls__fpSelectLoop(a, b, mask, v, i) {
+  if ((i === 15n)) {
+    return v;
+  } else {
+    const x = al_vec_ref(a, i);
+    const y = al_vec_ref(b, i);
+    const v_2 = mapPut(v, i, (x ^ (mask & (x ^ y)))); // !unique
+    return acr_tls__fpSelectLoop(a, b, mask, v_2, al_wrap((i + 1n)));
+  }
+}
+
+/** Keep the first coordinate for bit zero or the second for bit one. */
+// local
+/** @param {AcrTls__Field} a @param {AcrTls__Field} b @param {bigint} bit @returns {AcrTls__Field} */
+function acr_tls__fpSelect(a, b, bit) {
+  return acr_tls__fpSelectLoop(a, b, al_wrap((-bit)), new Array(al_idx(15n)).fill(0n), 0n);
+}
+
+/** Repeated squares over a fixed field exponent or addition-chain segment. */
+// local
+/** @param {AcrTls__Field} a @param {bigint} count @returns {AcrTls__Field} */
+function acr_tls__fpSquares(a, count) {
+  if ((count === 0n)) {
+    return a;
+  } else {
+    return acr_tls__fpSquares(acr_tls__fpMul(a, a), al_wrap((count - 1n)));
+  }
+}
+
+/** Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root. */
+// local
+/** @param {AcrTls__Field} z @returns {[AcrTls__Field, AcrTls__Field]} */
+function acr_tls__fpChain250(z) {
+  const z2 = acr_tls__fpMul(z, z);
+  const z8 = acr_tls__fpSquares(z2, 2n);
+  const z9 = acr_tls__fpMul(z, z8);
+  const z11 = acr_tls__fpMul(z2, z9);
+  const p5 = acr_tls__fpMul(acr_tls__fpMul(z11, z11), z9);
+  const p10 = acr_tls__fpMul(acr_tls__fpSquares(p5, 5n), p5);
+  const p20 = acr_tls__fpMul(acr_tls__fpSquares(p10, 10n), p10);
+  const p40 = acr_tls__fpMul(acr_tls__fpSquares(p20, 20n), p20);
+  const p50 = acr_tls__fpMul(acr_tls__fpSquares(p40, 10n), p10);
+  const p100 = acr_tls__fpMul(acr_tls__fpSquares(p50, 50n), p50);
+  const p200 = acr_tls__fpMul(acr_tls__fpSquares(p100, 100n), p100);
+  const p250 = acr_tls__fpMul(acr_tls__fpSquares(p200, 50n), p50);
+  return cons(p250, z11);
+}
+
+/** Invert with the fixed exponent p-2. Zero maps to zero for the X25519 ladder. */
+// local
+/** @param {AcrTls__Field} z @returns {AcrTls__Field} */
 function acr_tls__fpInv(z) {
-  return acr_tls__fpPow(z, (acr_tls__x25519P() - 2n));
+  const chain = acr_tls__fpChain250(z);
+  return acr_tls__fpMul(acr_tls__fpSquares(head(chain), 5n), tail(chain));
 }
 
-/** Clamp X25519 scalar per RFC 7748. */
+/** Read a scalar bit directly from a byte rather than repeatedly dividing a BigInt. */
 // local
-/** @param {string} k */
-function acr_tls__x25519ClampScalar(k) {
-  const b0 = (al_at(k, 0n) & 248n);
-  const b31 = ((al_at(k, 31n) & 127n) | 64n);
-  const clamped = (bytesByte(b0) + al_sub(k, 1n, 31n) + bytesByte(b31));
-  return acr_tls__bytes32ToBigint(clamped);
+/** @param {string} s @param {bigint} i @returns {bigint} */
+function acr_tls__scalarBit(s, i) {
+  return ((al_at(s, (i >> 3n)) >> ((i & 7n) & 63n)) & 1n);
 }
 
-/** X25519 Montgomery ladder scalar multiplication returning 32 bytes (RFC 7748 §5 masks bit 255 of u). */
-/** @param {string} k @param {string} u */
+/** Clear the low three bits and top bit, then set bit 254 (RFC 7748). */
+// local
+/** @param {string} k @returns {string} */
+function acr_tls__x25519ClampScalar(k) {
+  return (bytesByte((al_at(k, 0n) & 248n)) + al_sub(k, 1n, 31n) + bytesByte(((al_at(k, 31n) & 127n) | 64n)));
+}
+
+/**
+ * Advance the RFC 7748 Montgomery ladder in projective coordinates.
+ * The ladder uses fixed-width field operations and masked swaps on every scalar bit.
+ */
+// local
+/** @param {string} scalar @param {AcrTls__Field} u @param {bigint} i @param {AcrTls__Field} x2 @param {AcrTls__Field} z2 @param {AcrTls__Field} x3 @param {AcrTls__Field} z3 @param {bigint} swap @returns {string} */
+function acr_tls__x25519Ladder(scalar, u, i, x2, z2, x3, z3, swap) {
+  if ((i < 0n)) {
+    const x = acr_tls__fpSelect(x2, x3, swap);
+    const z = acr_tls__fpSelect(z2, z3, swap);
+    return acr_tls__fpToBytes(acr_tls__fpMul(x, acr_tls__fpInv(z)));
+  } else {
+    const bit = acr_tls__scalarBit(scalar, i);
+    const s = (swap ^ bit);
+    const nx2 = acr_tls__fpSelect(x2, x3, s);
+    const nz2 = acr_tls__fpSelect(z2, z3, s);
+    const nx3 = acr_tls__fpSelect(x3, x2, s);
+    const nz3 = acr_tls__fpSelect(z3, z2, s);
+    const a = acr_tls__fpAdd(nx2, nz2);
+    const aa = acr_tls__fpMul(a, a);
+    const b = acr_tls__fpSub(nx2, nz2);
+    const bb = acr_tls__fpMul(b, b);
+    const e = acr_tls__fpSub(aa, bb);
+    const c = acr_tls__fpAdd(nx3, nz3);
+    const d = acr_tls__fpSub(nx3, nz3);
+    const da = acr_tls__fpMul(d, a);
+    const cb = acr_tls__fpMul(c, b);
+    const sum_2 = acr_tls__fpAdd(da, cb);
+    const diff = acr_tls__fpSub(da, cb);
+    return acr_tls__x25519Ladder(scalar, u, al_wrap((i - 1n)), acr_tls__fpMul(aa, bb), acr_tls__fpMul(e, acr_tls__fpAdd(aa, acr_tls__fpScaleLoop(e, 121665n, new Array(al_idx(15n)).fill(0n), 0n))), acr_tls__fpMul(sum_2, sum_2), acr_tls__fpMul(u, acr_tls__fpMul(diff, diff)), bit);
+  }
+}
+
+/** Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys. */
+/** @param {string} k @param {string} u @returns {string} */
 function acr_tls__x25519Scalarmult(k, u) {
-  const scalar = acr_tls__x25519ClampScalar(k);
-  const uMasked = (al_sub(u, 0n, 31n) + bytesByte((al_at(u, 31n) & 127n)));
-  const uVal = al_mod(acr_tls__bytes32ToBigint(uMasked), acr_tls__x25519P());
-  const __nl = ((__nl, i, x2, z2, x3, z3, swap) => {
-    if ((i < 0n)) {
-      const rx2 = ((swap === 1n) ? x3 : x2);
-      const rz2 = ((swap === 1n) ? z3 : z2);
-      return acr_tls__bigintToBytes32(acr_tls__fpMul(rx2, acr_tls__fpInv(rz2)));
-    } else {
-      const bit = al_int(al_mod(al_div(scalar, acr_tls__expt(2n, i)), 2n));
-      const s = (swap ^ bit);
-      const nx2 = ((s === 1n) ? x3 : x2);
-      const nz2 = ((s === 1n) ? z3 : z2);
-      const nx3 = ((s === 1n) ? x2 : x3);
-      const nz3 = ((s === 1n) ? z2 : z3);
-      const a = acr_tls__fpAdd(nx2, nz2);
-      const aa = acr_tls__fpMul(a, a);
-      const b = acr_tls__fpSub(nx2, nz2);
-      const bb = acr_tls__fpMul(b, b);
-      const e = acr_tls__fpSub(aa, bb);
-      const c = acr_tls__fpAdd(nx3, nz3);
-      const d = acr_tls__fpSub(nx3, nz3);
-      const da = acr_tls__fpMul(d, a);
-      const cb = acr_tls__fpMul(c, b);
-      const rx3 = acr_tls__fpMul(acr_tls__fpAdd(da, cb), acr_tls__fpAdd(da, cb));
-      const rz3 = acr_tls__fpMul(uVal, acr_tls__fpMul(acr_tls__fpSub(da, cb), acr_tls__fpSub(da, cb)));
-      const rx2 = acr_tls__fpMul(aa, bb);
-      const rz2 = acr_tls__fpMul(e, acr_tls__fpAdd(aa, acr_tls__fpMul(acr_tls__x25519A24(), e)));
-      return __nl(__nl, al_wrap((i - 1n)), rx2, rz2, rx3, rz3, bit);
-    }
-  });
-  return __nl(__nl, 254n, 1n, 0n, uVal, 1n, 0n);
+  if (((!(al_len(k) === 32n)) || (!(al_len(u) === 32n)))) {
+    throw new Error("X25519 requires 32-byte inputs");
+  } else {
+    const coord = acr_tls__fpLoad(u, 0n, new Array(al_idx(15n)).fill(0n));
+    return acr_tls__x25519Ladder(acr_tls__x25519ClampScalar(k), coord, 254n, acr_tls__fpSmall(1n), acr_tls__fpSmall(0n), coord, acr_tls__fpSmall(1n), 0n);
+  }
 }
 
 /** X25519 base-point multiplication (u = 9). */
-/** @param {string} k */
+/** @param {string} k @returns {string} */
 function acr_tls__x25519Base(k) {
   const base9 = (bytesByte(9n) + acr_tls__zeroBytes(31n));
   return acr_tls__x25519Scalarmult(k, base9);
 }
 
-/** ChaCha20 quarter-round on 4 state words. */
+/** Update one ChaCha20 quarter-round in a uniquely owned, packed state. */
 // local
-/** @param {bigint} a @param {bigint} b @param {bigint} c @param {bigint} d */
-function acr_tls__qr(a, b, c, d) {
-  const a_2 = acr_tls__u32Plus(a, b);
-  const d_2 = acr_tls__u32Rotl((d ^ a_2), 16n);
-  const c_2 = acr_tls__u32Plus(c, d_2);
-  const b_2 = acr_tls__u32Rotl((b ^ c_2), 12n);
-  const a_3 = acr_tls__u32Plus(a_2, b_2);
-  const d_3 = acr_tls__u32Rotl((d_2 ^ a_3), 8n);
-  const c_3 = acr_tls__u32Plus(c_2, d_3);
-  const b_3 = acr_tls__u32Rotl((b_2 ^ c_3), 7n);
-  return [a_3, b_3, c_3, d_3];
+/** @param {bigint[]} s @param {bigint} a @param {bigint} b @param {bigint} c @param {bigint} d @unique s: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function acr_tls__qrState(s, a, b, c, d) {
+  const x = al_vec_ref(s, a);
+  const y = al_vec_ref(s, b);
+  const z = al_vec_ref(s, c);
+  const w = al_vec_ref(s, d);
+  const x_2 = acr_tls__u32Plus(x, y);
+  const w_2 = acr_tls__u32Rotl((w ^ x_2), 16n);
+  const z_2 = acr_tls__u32Plus(z, w_2);
+  const y_2 = acr_tls__u32Rotl((y ^ z_2), 12n);
+  const x_3 = acr_tls__u32Plus(x_2, y_2);
+  const w_3 = acr_tls__u32Rotl((w_2 ^ x_3), 8n);
+  const z_3 = acr_tls__u32Plus(z_2, w_3);
+  const y_3 = acr_tls__u32Rotl((y_2 ^ z_3), 7n);
+  return i64VecSet(i64VecSet(i64VecSet(i64VecSet(s, a, x_3), b, y_3), c, z_3), d, w_3);
 }
 
-/** Initialize ChaCha20 state from key(32), nonce(12), counter. */
+/** Pack constants, key, counter and nonce into the RFC 8439 layout. */
 // local
-/** @param {string} key @param {bigint} counter @param {string} nonce */
+/** @param {string} key @param {bigint} counter @param {string} nonce @unique -> !i64-vec @returns {bigint[]} */
 function acr_tls__chacha20InitState(key, counter, nonce) {
-  return [
+  return [...[
     1634760805n,
     857760878n,
     2036477234n,
@@ -410,134 +600,190 @@ function acr_tls__chacha20InitState(key, counter, nonce) {
     bytesU32At(nonce, 0n),
     bytesU32At(nonce, 4n),
     bytesU32At(nonce, 8n)
-  ];
+  ]];
 }
 
-/** Apply a quarter-round to 4 positions in a 16-word state vec. */
+/** Apply ten column/diagonal double rounds without allocating intermediate states. */
 // local
-/** @param {readonly unknown[]} s @param {bigint} a @param {bigint} b @param {bigint} c @param {bigint} d */
-function acr_tls__qrState(s, a, b, c, d) {
-  const q = acr_tls__qr(al_at(s, a), al_at(s, b), al_at(s, c), al_at(s, d));
-  return mapPut(mapPut(mapPut(mapPut(s, a, nth(0n, q)), b, nth(1n, q)), c, nth(2n, q)), d, nth(3n, q));
+/** @param {bigint} r @param {bigint[]} s @unique s: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function acr_tls__chacha20Rounds(r, s) {
+  if ((r === 10n)) {
+    return s;
+  } else {
+    const s_2 = acr_tls__qrState(s, 0n, 4n, 8n, 12n); // !unique
+    const s_3 = acr_tls__qrState(s_2, 1n, 5n, 9n, 13n); // !unique
+    const s_4 = acr_tls__qrState(s_3, 2n, 6n, 10n, 14n); // !unique
+    const s_5 = acr_tls__qrState(s_4, 3n, 7n, 11n, 15n); // !unique
+    const s_6 = acr_tls__qrState(s_5, 0n, 5n, 10n, 15n); // !unique
+    const s_7 = acr_tls__qrState(s_6, 1n, 6n, 11n, 12n); // !unique
+    const s_8 = acr_tls__qrState(s_7, 2n, 7n, 8n, 13n); // !unique
+    const s_9 = acr_tls__qrState(s_8, 3n, 4n, 9n, 14n); // !unique
+    return acr_tls__chacha20Rounds(al_wrap((r + 1n)), s_9);
+  }
 }
 
-/** Apply 20 rounds (10 double-rounds) of ChaCha20. */
+/** Add the initial state back into the mixed state and serialize little-endian. */
 // local
-/** @param {readonly unknown[]} st */
-function acr_tls__chacha20Rounds(st) {
-  const __nl = ((__nl, r, s) => {
-    if ((r >= 10n)) {
-      return s;
-    } else {
-      const s_2 = acr_tls__qrState(s, 0n, 4n, 8n, 12n);
-      const s_3 = acr_tls__qrState(s_2, 1n, 5n, 9n, 13n);
-      const s_4 = acr_tls__qrState(s_3, 2n, 6n, 10n, 14n);
-      const s_5 = acr_tls__qrState(s_4, 3n, 7n, 11n, 15n);
-      const s_6 = acr_tls__qrState(s_5, 0n, 5n, 10n, 15n);
-      const s_7 = acr_tls__qrState(s_6, 1n, 6n, 11n, 12n);
-      const s_8 = acr_tls__qrState(s_7, 2n, 7n, 8n, 13n);
-      const s_9 = acr_tls__qrState(s_8, 3n, 4n, 9n, 14n);
-      return __nl(__nl, al_wrap((r + 1n)), s_9);
-    }
-  });
-  return __nl(__nl, 0n, st);
+/** @param {bigint[]} init @param {bigint[]} mixed @param {bigint} i @param {readonly string[]} acc @returns {string} */
+function acr_tls__chacha20Serialize(init, mixed, i, acc) {
+  if ((i === 16n)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    return acr_tls__chacha20Serialize(init, mixed, al_wrap((i + 1n)), cons(bytesU32(acr_tls__u32Plus(al_vec_ref(init, i), al_vec_ref(mixed, i))), acc));
+  }
 }
 
-/** Produce 64-byte ChaCha20 block. */
-/** @param {string} key @param {bigint} counter @param {string} nonce */
-function acr_tls__chacha20Block(key, counter, nonce) {
-  const init = acr_tls__chacha20InitState(key, counter, nonce);
-  const mixed = acr_tls__chacha20Rounds(init);
-  return bytesConcat(
-    (() => {
-      const __nl = ((__nl, i, acc) => {
-        if ((i >= 16n)) {
-          return reverse(acc);
-        } else {
-          return __nl(__nl, al_wrap((i + 1n)), cons(bytesU32(acr_tls__u32Plus(al_at(init, i), al_at(mixed, i))), acc));
-        }
-      });
-      return __nl(__nl, 0n, null);
-    })()
+/** Produce a block after the caller has checked key, nonce and counter bounds. */
+// local
+/** @param {string} key @param {bigint} counter @param {string} nonce @returns {string} */
+function acr_tls__chacha20BlockCore(key, counter, nonce) {
+  return acr_tls__chacha20Serialize(acr_tls__chacha20InitState(key, counter, nonce), acr_tls__chacha20Rounds(0n, acr_tls__chacha20InitState(key, counter, nonce)), 0n, null);
+}
+
+/** Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter. */
+// local
+/** @param {string} key @param {bigint} ctr @param {string} nonce @param {bigint} n @returns {boolean} */
+function acr_tls__chacha20InputsOk(key, ctr, nonce, n) {
+  return (
+    al_bool((al_len(key) === 32n)) &&
+    (
+      al_bool((al_len(nonce) === 12n)) &&
+      (
+        al_bool((ctr >= 0n)) &&
+        (al_bool((ctr <= 4294967295n)) && al_bool((n <= ((4294967296n - ctr) * 64n))))
+      )
+    )
   );
 }
 
-/** Encrypt/decrypt with ChaCha20 stream cipher. */
-/** @param {string} key @param {bigint} counter @param {string} nonce @param {string} plaintext */
+/** Produce one 64-byte ChaCha20 block; reject invalid inputs before doing word arithmetic. */
+/** @param {string} key @param {bigint} counter @param {string} nonce @returns {string} */
+function acr_tls__chacha20Block(key, counter, nonce) {
+  if (al_truthy(acr_tls__chacha20InputsOk(key, counter, nonce, 64n))) {
+    return acr_tls__chacha20BlockCore(key, counter, nonce);
+  } else {
+    throw new Error("Invalid ChaCha20 key, nonce or counter");
+  }
+}
+
+/** XOR four stream bytes at a time, using byte-sized work only for the final short word. */
+// local
+/** @param {string} data @param {string} block @param {bigint} off @param {bigint} i @param {bigint} n @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_tls__chacha20XorBlock(data, block, off, i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else if ((al_wrap((i + 4n)) <= n)) {
+    return acr_tls__chacha20XorBlock(data, block, al_wrap((off + 4n)), al_wrap((i + 4n)), n, cons(bytesU32((bytesU32At(data, off) ^ bytesU32At(block, i))), acc));
+  } else {
+    return acr_tls__chacha20XorBlock(data, block, al_wrap((off + 1n)), al_wrap((i + 1n)), n, cons(bytesByte((al_at(data, off) ^ al_at(block, i))), acc));
+  }
+}
+
+/** Encrypt/decrypt without slicing or copying each input block. */
+// local
+/** @param {string} key @param {bigint} ctr @param {string} nonce @param {string} data @param {bigint} off @param {readonly string[]} acc @returns {string} */
+function acr_tls__chacha20Stream(key, ctr, nonce, data, off, acc) {
+  const rem = al_wrap((al_len(data) - off));
+  if ((rem <= 0n)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    return acr_tls__chacha20Stream(key, al_wrap((ctr + 1n)), nonce, data, al_wrap((off + 64n)), acr_tls__chacha20XorBlock(data, acr_tls__chacha20BlockCore(key, ctr, nonce), off, 0n, ((rem < 64n) ? rem : 64n), acc));
+  }
+}
+
+/** Encrypt/decrypt a stream without ever reusing block counter zero on overflow. */
+/** @param {string} key @param {bigint} counter @param {string} nonce @param {string} plaintext @returns {string} */
 function acr_tls__chacha20Encrypt(key, counter, nonce, plaintext) {
-  const n = al_len(plaintext);
-  const __nl = ((__nl, i, ctr, acc) => {
-    if ((i >= n)) {
-      return bytesConcat(reverse(acc));
-    } else {
-      const block = acr_tls__chacha20Block(key, ctr, nonce);
-      const remaining = al_wrap((n - i));
-      const chunkLen = ((remaining > 64n) ? 64n : remaining);
-      const ptChunk = al_sub(plaintext, i, al_wrap((i + chunkLen)));
-      const ksChunk = al_sub(block, 0n, chunkLen);
-      const ctChunk = acr_tls__bytesXor(ptChunk, ksChunk);
-      return __nl(__nl, al_wrap((i + 64n)), al_wrap((ctr + 1n)), cons(ctChunk, acc));
-    }
-  });
-  return __nl(__nl, 0n, counter, null);
+  if (al_truthy(acr_tls__chacha20InputsOk(key, counter, nonce, al_len(plaintext)))) {
+    return acr_tls__chacha20Stream(key, counter, nonce, plaintext, 0n, null);
+  } else {
+    throw new Error("Invalid ChaCha20 key, nonce or counter range");
+  }
 }
 
-/** Poly1305 prime p = 2^130 - 5. */
+/** Finish Poly1305 by fully carrying, selecting h or h-p without a branch, and adding s. */
 // local
-function acr_tls__poly1305P() {
-  return 1361129467683753853853498429727072845819n;
+/** @param {string} key @param {bigint} h0 @param {bigint} h1 @param {bigint} h2 @param {bigint} h3 @param {bigint} h4 @returns {string} */
+function acr_tls__poly1305Finish(key, h0, h1, h2, h3, h4) {
+  const mask = 67108863n;
+  const h2_2 = al_wrap((h2 + (h1 >> 26n)));
+  const h1_2 = (h1 & mask);
+  const h3_2 = al_wrap((h3 + (h2_2 >> 26n)));
+  const h2_3 = (h2_2 & mask);
+  const h4_2 = al_wrap((h4 + (h3_2 >> 26n)));
+  const h3_3 = (h3_2 & mask);
+  const h0_2 = al_wrap((h0 + al_wrap(((h4_2 >> 26n) * 5n))));
+  const h4_3 = (h4_2 & mask);
+  const h1_3 = al_wrap((h1_2 + (h0_2 >> 26n)));
+  const h0_3 = (h0_2 & mask);
+  const g0 = al_wrap((h0_3 + 5n));
+  const g1 = al_wrap((h1_3 + (g0 >> 26n)));
+  const g2 = al_wrap((h2_3 + (g1 >> 26n)));
+  const g3 = al_wrap((h3_3 + (g2 >> 26n)));
+  const g4 = al_wrap((al_wrap((h4_3 + (g3 >> 26n))) - 67108864n));
+  const keep = (g4 >> 26n);
+  const reduce = (keep ^ -1n);
+  const h0_4 = ((h0_3 & keep) | ((g0 & mask) & reduce));
+  const h1_4 = ((h1_3 & keep) | ((g1 & mask) & reduce));
+  const h2_4 = ((h2_3 & keep) | ((g2 & mask) & reduce));
+  const h3_4 = ((h3_3 & keep) | ((g3 & mask) & reduce));
+  const h4_4 = ((h4_3 & keep) | (g4 & reduce));
+  const f0 = al_wrap((acr_tls__u32((h0_4 | al_wrap((h1_4 << 26n)))) + bytesU32At(key, 16n)));
+  const f1 = al_wrap((al_wrap((acr_tls__u32(((h1_4 >> 6n) | al_wrap((h2_4 << 20n)))) + bytesU32At(key, 20n))) + (f0 >> 32n)));
+  const f2 = al_wrap((al_wrap((acr_tls__u32(((h2_4 >> 12n) | al_wrap((h3_4 << 14n)))) + bytesU32At(key, 24n))) + (f1 >> 32n)));
+  const f3 = al_wrap((al_wrap((acr_tls__u32(((h3_4 >> 18n) | al_wrap((h4_4 << 8n)))) + bytesU32At(key, 28n))) + (f2 >> 32n)));
+  return (bytesU32(f0) + bytesU32(f1) + bytesU32(f2) + bytesU32(f3));
 }
 
-/** Clamp Poly1305 r value per RFC 8439. */
+/** Multiply and carry five 26-bit limbs; folding 2^130 to 5 bounds all sums below 2^58. */
 // local
-/** @param {string} rBytes */
-function acr_tls__poly1305Clamp(rBytes) {
-  const b0 = al_at(rBytes, 0n);
-  const b1 = al_at(rBytes, 1n);
-  const b2 = al_at(rBytes, 2n);
-  const b3 = (al_at(rBytes, 3n) & 15n);
-  const b4 = (al_at(rBytes, 4n) & 252n);
-  const b5 = al_at(rBytes, 5n);
-  const b6 = al_at(rBytes, 6n);
-  const b7 = (al_at(rBytes, 7n) & 15n);
-  const b8 = (al_at(rBytes, 8n) & 252n);
-  const b9 = al_at(rBytes, 9n);
-  const b10 = al_at(rBytes, 10n);
-  const b11 = (al_at(rBytes, 11n) & 15n);
-  const b12 = (al_at(rBytes, 12n) & 252n);
-  const b13 = al_at(rBytes, 13n);
-  const b14 = al_at(rBytes, 14n);
-  const b15 = (al_at(rBytes, 15n) & 15n);
-  const clamped = (bytesByte(b0) + bytesByte(b1) + bytesByte(b2) + bytesByte(b3) + bytesByte(b4) + bytesByte(b5) + bytesByte(b6) + bytesByte(b7) + bytesByte(b8) + bytesByte(b9) + bytesByte(b10) + bytesByte(b11) + bytesByte(b12) + bytesByte(b13) + bytesByte(b14) + bytesByte(b15));
-  return acr_tls__bytes32ToBigint((clamped + acr_tls__zeroBytes(16n)));
+/** @param {string} key @param {string} msg @param {bigint} i @param {bigint} r0 @param {bigint} r1 @param {bigint} r2 @param {bigint} r3 @param {bigint} r4 @param {bigint} h0 @param {bigint} h1 @param {bigint} h2 @param {bigint} h3 @param {bigint} h4 @returns {string} */
+function acr_tls__poly1305Loop(key, msg, i, r0, r1, r2, r3, r4, h0, h1, h2, h3, h4) {
+  const remaining = al_wrap((al_len(msg) - i));
+  if ((remaining <= 0n)) {
+    return acr_tls__poly1305Finish(key, h0, h1, h2, h3, h4);
+  } else {
+    const mask = 67108863n;
+    const full = al_bool((remaining >= 16n));
+    const block = (al_truthy(full) ? msg : (al_sub(msg, i, al_len(msg)) + bytesU64(1n) + bytesU64(0n)));
+    const off = (al_truthy(full) ? i : 0n);
+    const hibit = (al_truthy(full) ? 16777216n : 0n);
+    const h0_2 = al_wrap((h0 + (bytesU32At(block, off) & mask)));
+    const h1_2 = al_wrap((h1 + ((bytesU32At(block, al_wrap((off + 3n))) >> 2n) & mask)));
+    const h2_2 = al_wrap((h2 + ((bytesU32At(block, al_wrap((off + 6n))) >> 4n) & mask)));
+    const h3_2 = al_wrap((h3 + ((bytesU32At(block, al_wrap((off + 9n))) >> 6n) & mask)));
+    const h4_2 = al_wrap((h4 + al_wrap(((bytesU32At(block, al_wrap((off + 12n))) >> 8n) + hibit))));
+    const s1 = al_wrap((r1 * 5n));
+    const s2 = al_wrap((r2 * 5n));
+    const s3 = al_wrap((r3 * 5n));
+    const s4 = al_wrap((r4 * 5n));
+    const d0 = al_wrap((al_wrap((al_wrap((h0_2 * r0)) + al_wrap((h1_2 * s4)))) + al_wrap((al_wrap((h2_2 * s3)) + al_wrap((al_wrap((h3_2 * s2)) + al_wrap((h4_2 * s1))))))));
+    const d1 = al_wrap((al_wrap((al_wrap((h0_2 * r1)) + al_wrap((h1_2 * r0)))) + al_wrap((al_wrap((h2_2 * s4)) + al_wrap((al_wrap((h3_2 * s3)) + al_wrap((h4_2 * s2))))))));
+    const d2 = al_wrap((al_wrap((al_wrap((h0_2 * r2)) + al_wrap((h1_2 * r1)))) + al_wrap((al_wrap((h2_2 * r0)) + al_wrap((al_wrap((h3_2 * s4)) + al_wrap((h4_2 * s3))))))));
+    const d3 = al_wrap((al_wrap((al_wrap((h0_2 * r3)) + al_wrap((h1_2 * r2)))) + al_wrap((al_wrap((h2_2 * r1)) + al_wrap((al_wrap((h3_2 * r0)) + al_wrap((h4_2 * s4))))))));
+    const d4 = al_wrap((al_wrap((al_wrap((h0_2 * r4)) + al_wrap((h1_2 * r3)))) + al_wrap((al_wrap((h2_2 * r2)) + al_wrap((al_wrap((h3_2 * r1)) + al_wrap((h4_2 * r0))))))));
+    const d1_2 = al_wrap((d1 + (d0 >> 26n)));
+    const d2_2 = al_wrap((d2 + (d1_2 >> 26n)));
+    const d3_2 = al_wrap((d3 + (d2_2 >> 26n)));
+    const d4_2 = al_wrap((d4 + (d3_2 >> 26n)));
+    const a0 = al_wrap(((d0 & mask) + al_wrap(((d4_2 >> 26n) * 5n))));
+    return acr_tls__poly1305Loop(key, msg, al_wrap((i + 16n)), r0, r1, r2, r3, r4, (a0 & mask), al_wrap(((d1_2 & mask) + (a0 >> 26n))), (d2_2 & mask), (d3_2 & mask), (d4_2 & mask));
+  }
 }
 
-/** Compute Poly1305 MAC (16 bytes) over msg with one-time key (32 bytes). */
-/** @param {string} key @param {string} msg */
+/** Clamp r as five limbs and authenticate msg with a 32-byte one-time key. */
+/** @param {string} key @param {string} msg @returns {string} */
 function acr_tls__poly1305Mac(key, msg) {
-  const r = acr_tls__poly1305Clamp(al_sub(key, 0n, 16n));
-  const s = acr_tls__bytes32ToBigint((al_sub(key, 16n, 32n) + acr_tls__zeroBytes(16n)));
-  const n = al_len(msg);
-  const __nl = ((__nl, i, acc) => {
-    if ((i >= n)) {
-      const final = al_mod((acc + s), acr_tls__expt(2n, 128n));
-      return al_sub(acr_tls__bigintToBytes32(final), 0n, 16n);
-    } else {
-      const remaining = al_wrap((n - i));
-      const chunkLen = ((remaining > 16n) ? 16n : remaining);
-      const chunk = al_sub(msg, i, al_wrap((i + chunkLen)));
-      const blockBytes = (chunk + bytesByte(1n));
-      const blockVal = acr_tls__bytes32ToBigint((blockBytes + acr_tls__zeroBytes(al_wrap((31n - chunkLen)))));
-      const acc_2 = al_mod(((acc + blockVal) * r), acr_tls__poly1305P());
-      return __nl(__nl, al_wrap((i + 16n)), acc_2);
-    }
-  });
-  return __nl(__nl, 0n, 0n);
+  if ((!(al_len(key) === 32n))) {
+    throw new Error("Poly1305 requires a 32-byte key");
+  } else {
+    return acr_tls__poly1305Loop(key, msg, 0n, (bytesU32At(key, 0n) & 67108863n), ((bytesU32At(key, 3n) >> 2n) & 67108611n), ((bytesU32At(key, 6n) >> 4n) & 67092735n), ((bytesU32At(key, 9n) >> 6n) & 66076671n), ((bytesU32At(key, 12n) >> 8n) & 1048575n), 0n, 0n, 0n, 0n, 0n);
+  }
 }
 
 /** Pad to 16-byte boundary. */
 // local
-/** @param {string} data */
+/** @param {string} data @returns {string} */
 function acr_tls__aeadPad16(data) {
   const rem = al_mod(al_len(data), 16n);
   if ((rem === 0n)) {
@@ -549,13 +795,13 @@ function acr_tls__aeadPad16(data) {
 
 /** Build AEAD construction: pad(aad) || pad(ct) || len(aad) || len(ct). */
 // local
-/** @param {string} aad @param {string} ct */
+/** @param {string} aad @param {string} ct @returns {string} */
 function acr_tls__aeadConstruct(aad, ct) {
   return (aad + acr_tls__aeadPad16(aad) + ct + acr_tls__aeadPad16(ct) + bytesU64(al_len(aad)) + bytesU64(al_len(ct)));
 }
 
 /** AEAD ChaCha20-Poly1305 encrypt: returns ciphertext || 16-byte tag. */
-/** @param {string} key @param {string} nonce @param {string} aad @param {string} plaintext */
+/** @param {string} key @param {string} nonce @param {string} aad @param {string} plaintext @returns {string} */
 function acr_tls__aeadEncrypt(key, nonce, aad, plaintext) {
   const polyKey = al_sub((acr_tls__chacha20Block(key, 0n, nonce)), 0n, 32n);
   const ct = acr_tls__chacha20Encrypt(key, 1n, nonce, plaintext);
@@ -566,10 +812,11 @@ function acr_tls__aeadEncrypt(key, nonce, aad, plaintext) {
 }
 
 /** AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on tag mismatch. */
-/** @param {string} key @param {string} nonce @param {string} aad @param {string} ciphertextTag */
+/** @param {string} key @param {string} nonce @param {string} aad @param {string} ciphertextTag @returns {(string | null)} */
 function acr_tls__aeadDecrypt(key, nonce, aad, ciphertextTag) {
   const total = al_len(ciphertextTag);
-  if ((total < 16n)) {
+  if (((total < 16n) ||
+    (!(al_truthy(acr_tls__chacha20InputsOk(key, 1n, nonce, al_wrap((total - 16n)))))))) {
     return null;
   } else {
     const ctLen = al_wrap((total - 16n));
@@ -587,48 +834,64 @@ function acr_tls__aeadDecrypt(key, nonce, aad, ciphertextTag) {
 }
 
 /** HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm). */
-/** @param {string} salt @param {string} ikm */
+/** @param {string} salt @param {string} ikm @returns {string} */
 function acr_tls__hkdfExtract(salt, ikm) {
   return hmacSha256(salt, ikm);
 }
 
-/** HKDF-Expand(prk, info, length). */
-/** @param {string} prk @param {string} info @param {bigint} length */
-function acr_tls__hkdfExpand(prk, info, length) {
-  const __nl = ((__nl, i, prev, acc) => {
-    if ((al_len(acc) >= length)) {
-      return al_sub(acc, 0n, length);
-    } else {
-      const block = hmacSha256(prk, (prev + info + bytesByte(i)));
-      return __nl(__nl, al_wrap((i + 1n)), block, (acc + block));
-    }
-  });
-  return __nl(__nl, 1n, "", "");
+/** Derive HKDF blocks with a one-byte counter that terminates before it can wrap. */
+// local
+/** @param {string} prk @param {string} info @param {bigint} n @param {bigint} i @param {string} prev @param {string} acc @returns {string} */
+function acr_tls__hkdfExpandLoop(prk, info, n, i, prev, acc) {
+  if ((al_len(acc) >= n)) {
+    return al_sub(acc, 0n, n);
+  } else {
+    const block = hmacSha256(prk, (prev + info + bytesByte(i)));
+    return acr_tls__hkdfExpandLoop(prk, info, n, al_wrap((i + 1n)), block, (acc + block));
+  }
 }
 
-/** TLS 1.3 HKDF-Expand-Label. */
-/** @param {string} secret @param {string} label @param {string} context @param {bigint} length */
+/** Expand up to 255 SHA-256 blocks as required by RFC 5869. */
+/** @param {string} prk @param {string} info @param {bigint} length @returns {string} */
+function acr_tls__hkdfExpand(prk, info, length) {
+  if (((length < 0n) || (length > 8160n))) {
+    throw new Error("Invalid HKDF output length");
+  } else {
+    return acr_tls__hkdfExpandLoop(prk, info, length, 1n, "", "");
+  }
+}
+
+/** Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding. */
+/** @param {string} secret @param {string} label @param {string} context @param {bigint} length @returns {string} */
 function acr_tls__hkdfExpandLabel(secret, label, context, length) {
   const tlsLabel = ("tls13 " + label);
-  const hkdfLabel = (acr_tls__bytesU16Be(length) + bytesByte(al_len(tlsLabel)) + tlsLabel + bytesByte(al_len(context)) + context);
-  return acr_tls__hkdfExpand(secret, hkdfLabel, length);
+  if ((al_equal(label, "") ||
+    (al_len(tlsLabel) > 255n) ||
+    (al_len(context) > 255n) ||
+    (length < 0n) ||
+    (length > 8160n))) {
+    throw new Error("Invalid TLS HKDF label or length");
+  } else {
+    return acr_tls__hkdfExpand(secret, (acr_tls__bytesU16Be(length) + bytesByte(al_len(tlsLabel)) + tlsLabel + bytesByte(al_len(context)) + context), length);
+  }
 }
 
 /** Derive-Secret for TLS 1.3 key schedule. */
-/** @param {string} secret @param {string} label @param {string} messages */
+/** @param {string} secret @param {string} label @param {string} messages @returns {string} */
 function acr_tls__deriveSecret(secret, label, messages) {
   return acr_tls__hkdfExpandLabel(secret, label, sha256(messages), 32n);
 }
 
 /** 32 zero bytes for HKDF inputs. */
 // local
+/** @returns {string} */
 function acr_tls__zeroKey() {
   return acr_tls__zeroBytes(32n);
 }
 
 /** Derive TLS 1.3 handshake secrets from shared secret and hello transcript hash. */
 // local
-/** @param {string} sharedSecret @param {string} helloHash */
+/** @param {string} sharedSecret @param {string} helloHash @returns {ReadonlyMap<string, string>} */
 function acr_tls__tls13DeriveHsSecrets(sharedSecret, helloHash) {
   const earlySecret = acr_tls__hkdfExtract(acr_tls__zeroKey(), acr_tls__zeroKey());
   const derived = acr_tls__deriveSecret(earlySecret, "derived", "");
@@ -652,7 +915,7 @@ function acr_tls__tls13DeriveHsSecrets(sharedSecret, helloHash) {
 
 /** Derive TLS 1.3 application secrets. */
 // local
-/** @param {string} hsSecret @param {string} fullHash */
+/** @param {string} hsSecret @param {string} fullHash @returns {ReadonlyMap<string, string>} */
 function acr_tls__tls13DeriveAppSecrets(hsSecret, fullHash) {
   const derived = acr_tls__deriveSecret(hsSecret, "derived", "");
   const master = acr_tls__hkdfExtract(derived, acr_tls__zeroKey());
@@ -674,252 +937,241 @@ function acr_tls__tls13DeriveAppSecrets(hsSecret, fullHash) {
 
 /** Compute finished verify data. */
 // local
-/** @param {string} baseKey @param {string} th */
+/** @param {string} baseKey @param {string} th @returns {string} */
 function acr_tls__tls13FinishedVerify(baseKey, th) {
   const fk = acr_tls__hkdfExpandLabel(baseKey, "finished", "", 32n);
   return hmacSha256(fk, th);
 }
 
-/** XOR two BigInts as 64-bit values. */
+/** Add two SHA-512 words, propagating the low-lane carry before truncating. */
 // local
-function acr_tls__bigXor64(a, b) {
-  const a_2 = al_mod(a, acr_tls__expt(2n, 64n));
-  const b_2 = al_mod(b, acr_tls__expt(2n, 64n));
-  const __nl = ((__nl, i, acc) => {
-    if ((i >= 64n)) {
-      return acc;
-    } else {
-      const ba = al_int(al_mod(al_div(a_2, acr_tls__expt(2n, i)), 2n));
-      const bb = al_int(al_mod(al_div(b_2, acr_tls__expt(2n, i)), 2n));
-      const bx = (ba ^ bb);
-      return __nl(__nl, al_wrap((i + 1n)), ((bx === 1n) ? (acc + acr_tls__expt(2n, i)) : acc));
-    }
-  });
-  return __nl(__nl, 0n, 0n);
+/** @param {AcrTls__Word64} a @param {AcrTls__Word64} b @returns {AcrTls__Word64} */
+function acr_tls__word64Add(a, b) {
+  const lo = al_wrap((acr_tls__word64Lo(a) + acr_tls__word64Lo(b)));
+  return acr_tls__makeWord64(
+    acr_tls__u32(al_wrap((al_wrap((acr_tls__word64Hi(a) + acr_tls__word64Hi(b))) + (lo >> 32n)))),
+    acr_tls__u32(lo)
+  );
 }
 
-/** BigInt right-rotate for 64-bit values. */
+/** Rotate right across the two lanes; SHA-512 never requests a multiple of 32. */
 // local
-function acr_tls__bigRotr64(v, n) {
-  return (al_div(al_mod(v, acr_tls__expt(2n, 64n)), acr_tls__expt(2n, n)) + (al_mod(v, acr_tls__expt(2n, n)) * acr_tls__expt(2n, (64n - n))));
+/** @param {AcrTls__Word64} v @param {bigint} n @returns {AcrTls__Word64} */
+function acr_tls__word64Rotr(v, n) {
+  const lo = acr_tls__word64Lo(v);
+  const hi = acr_tls__word64Hi(v);
+  const a = ((n < 32n) ? hi : lo);
+  const b = ((n < 32n) ? lo : hi);
+  const k = (n & 31n);
+  return acr_tls__makeWord64(
+    acr_tls__u32(((a >> (k & 63n)) | al_wrap((b << (al_wrap((32n - k)) & 63n))))),
+    acr_tls__u32(((b >> (k & 63n)) | al_wrap((a << (al_wrap((32n - k)) & 63n)))))
+  );
 }
 
-/** BigInt right-shift for 64-bit values. */
+/** Shift by the public schedule count, which is always strictly between zero and 32. */
 // local
-function acr_tls__bigShr64(v, n) {
-  return al_div(al_mod(v, acr_tls__expt(2n, 64n)), acr_tls__expt(2n, n));
+/** @param {AcrTls__Word64} v @param {bigint} n @returns {AcrTls__Word64} */
+function acr_tls__word64Shr(v, n) {
+  return acr_tls__makeWord64(
+    (acr_tls__word64Hi(v) >> (n & 63n)),
+    acr_tls__u32(((acr_tls__word64Lo(v) >> (n & 63n)) | al_wrap((acr_tls__word64Hi(v) << (al_wrap((32n - n)) & 63n)))))
+  );
 }
 
-/** BigInt 64-bit mask. */
+/** XOR the three outputs of a SHA-512 sigma function without extra intermediate words. */
 // local
-function acr_tls__bigMask64(v) {
-  return al_mod(v, acr_tls__expt(2n, 64n));
+/** @param {AcrTls__Word64} a @param {AcrTls__Word64} b @param {AcrTls__Word64} c @returns {AcrTls__Word64} */
+function acr_tls__word64Xor3(a, b, c) {
+  return acr_tls__makeWord64(
+    ((acr_tls__word64Hi(a) ^ acr_tls__word64Hi(b)) ^ acr_tls__word64Hi(c)),
+    ((acr_tls__word64Lo(a) ^ acr_tls__word64Lo(b)) ^ acr_tls__word64Lo(c))
+  );
 }
 
-/** XOR three 64-bit BigInts. */
+/** Select y or z bitwise with x as the per-lane mask. */
 // local
-function acr_tls__xor364(a, b, c) {
-  return acr_tls__bigXor64(acr_tls__bigXor64(a, b), c);
+/** @param {bigint} x @param {bigint} y @param {bigint} z @returns {bigint} */
+function acr_tls__choose32(x, y, z) {
+  return (z ^ (x & (y ^ z)));
 }
 
-/** SHA-512 Ch(x,y,z) bitwise. */
+/** Apply SHA-512's choose operation independently to the two lanes. */
 // local
+/** @param {AcrTls__Word64} x @param {AcrTls__Word64} y @param {AcrTls__Word64} z @returns {AcrTls__Word64} */
 function acr_tls__sha512Ch(x, y, z) {
-  const x_2 = al_mod(x, acr_tls__expt(2n, 64n));
-  const y_2 = al_mod(y, acr_tls__expt(2n, 64n));
-  const z_2 = al_mod(z, acr_tls__expt(2n, 64n));
-  const __nl = ((__nl, i, acc) => {
-    if ((i >= 64n)) {
-      return acc;
-    } else {
-      const bx = al_int(al_mod(al_div(x_2, acr_tls__expt(2n, i)), 2n));
-      const by = al_int(al_mod(al_div(y_2, acr_tls__expt(2n, i)), 2n));
-      const bz = al_int(al_mod(al_div(z_2, acr_tls__expt(2n, i)), 2n));
-      const bit = ((bx & by) ^ ((bx ^ 1n) & bz));
-      return __nl(__nl, al_wrap((i + 1n)), ((bit === 1n) ? (acc + acr_tls__expt(2n, i)) : acc));
-    }
-  });
-  return __nl(__nl, 0n, 0n);
+  return acr_tls__makeWord64(
+    acr_tls__choose32(acr_tls__word64Hi(x), acr_tls__word64Hi(y), acr_tls__word64Hi(z)),
+    acr_tls__choose32(acr_tls__word64Lo(x), acr_tls__word64Lo(y), acr_tls__word64Lo(z))
+  );
 }
 
-/** SHA-512 Maj(x,y,z) bitwise. */
+/** Take the majority of three bits in parallel across a lane. */
 // local
+/** @param {bigint} x @param {bigint} y @param {bigint} z @returns {bigint} */
+function acr_tls__majority32(x, y, z) {
+  return ((x & y) | ((x | y) & z));
+}
+
+/** Apply SHA-512's majority operation independently to the two lanes. */
+// local
+/** @param {AcrTls__Word64} x @param {AcrTls__Word64} y @param {AcrTls__Word64} z @returns {AcrTls__Word64} */
 function acr_tls__sha512Maj(x, y, z) {
-  const x_2 = al_mod(x, acr_tls__expt(2n, 64n));
-  const y_2 = al_mod(y, acr_tls__expt(2n, 64n));
-  const z_2 = al_mod(z, acr_tls__expt(2n, 64n));
-  const __nl = ((__nl, i, acc) => {
-    if ((i >= 64n)) {
-      return acc;
-    } else {
-      const bx = al_int(al_mod(al_div(x_2, acr_tls__expt(2n, i)), 2n));
-      const by = al_int(al_mod(al_div(y_2, acr_tls__expt(2n, i)), 2n));
-      const bz = al_int(al_mod(al_div(z_2, acr_tls__expt(2n, i)), 2n));
-      const bit = (((bx & by) ^ (bx & bz)) ^ (by & bz));
-      return __nl(__nl, al_wrap((i + 1n)), ((bit === 1n) ? (acc + acr_tls__expt(2n, i)) : acc));
-    }
-  });
-  return __nl(__nl, 0n, 0n);
+  return acr_tls__makeWord64(
+    acr_tls__majority32(acr_tls__word64Hi(x), acr_tls__word64Hi(y), acr_tls__word64Hi(z)),
+    acr_tls__majority32(acr_tls__word64Lo(x), acr_tls__word64Lo(y), acr_tls__word64Lo(z))
+  );
 }
 
-/** SHA-512 lowercase sigma0. */
+/** SHA-512 lowercase sigma0 combines shifts used by the message schedule. */
 // local
+/** @param {AcrTls__Word64} x @returns {AcrTls__Word64} */
 function acr_tls__sha512S0(x) {
-  return acr_tls__xor364(acr_tls__bigRotr64(x, 1n), acr_tls__bigRotr64(x, 8n), acr_tls__bigShr64(x, 7n));
+  return acr_tls__word64Xor3(acr_tls__word64Rotr(x, 1n), acr_tls__word64Rotr(x, 8n), acr_tls__word64Shr(x, 7n));
 }
 
-/** SHA-512 lowercase sigma1. */
+/** SHA-512 lowercase sigma1 combines shifts used by the message schedule. */
 // local
+/** @param {AcrTls__Word64} x @returns {AcrTls__Word64} */
 function acr_tls__sha512S1(x) {
-  return acr_tls__xor364(acr_tls__bigRotr64(x, 19n), acr_tls__bigRotr64(x, 61n), acr_tls__bigShr64(x, 6n));
+  return acr_tls__word64Xor3(acr_tls__word64Rotr(x, 19n), acr_tls__word64Rotr(x, 61n), acr_tls__word64Shr(x, 6n));
 }
 
-/** SHA-512 uppercase Sigma0. */
+/** SHA-512 uppercase Sigma0 mixes the a lane of the compressor. */
 // local
+/** @param {AcrTls__Word64} x @returns {AcrTls__Word64} */
 function acr_tls__sha512CapS0(x) {
-  return acr_tls__xor364(acr_tls__bigRotr64(x, 28n), acr_tls__bigRotr64(x, 34n), acr_tls__bigRotr64(x, 39n));
+  return acr_tls__word64Xor3(acr_tls__word64Rotr(x, 28n), acr_tls__word64Rotr(x, 34n), acr_tls__word64Rotr(x, 39n));
 }
 
-/** SHA-512 uppercase Sigma1. */
+/** SHA-512 uppercase Sigma1 mixes the e lane of the compressor. */
 // local
+/** @param {AcrTls__Word64} x @returns {AcrTls__Word64} */
 function acr_tls__sha512CapS1(x) {
-  return acr_tls__xor364(acr_tls__bigRotr64(x, 14n), acr_tls__bigRotr64(x, 18n), acr_tls__bigRotr64(x, 41n));
+  return acr_tls__word64Xor3(acr_tls__word64Rotr(x, 14n), acr_tls__word64Rotr(x, 18n), acr_tls__word64Rotr(x, 41n));
 }
 
-/** Read 64-bit big-endian from byte string. */
+/** Read a 32-bit word in SHA-512's big-endian wire order. */
 // local
-/** @param {string} s @param {bigint} i */
+/** @param {string} s @param {bigint} i @returns {bigint} */
+function acr_tls__u32BeAt(s, i) {
+  return (al_wrap((acr_tls__u16BeAt(s, i) << 16n)) | acr_tls__u16BeAt(s, al_wrap((i + 2n))));
+}
+
+/** Read a full packed word without needing an unsigned integer type. */
+// local
+/** @param {string} s @param {bigint} i @returns {AcrTls__Word64} */
 function acr_tls__getU64Be(s, i) {
-  const __nl = ((__nl, j, acc) => {
-    if ((j >= 8n)) {
-      return acc;
-    } else {
-      return __nl(__nl, al_wrap((j + 1n)), ((acc * 256n) + al_at(s, al_wrap((i + j)))));
-    }
-  });
-  return __nl(__nl, 0n, 0n);
-}
-
-/** Encode 64-bit BigInt as 8 big-endian bytes. */
-// local
-function acr_tls__putU64Be(v) {
-  return acr_tls__bytesFromList((() => {
-    const __nl = ((__nl, i, acc) => {
-      if ((i >= 8n)) {
-        return acc;
-      } else {
-        return __nl(__nl, al_wrap((i + 1n)), cons(al_int(al_mod(al_div(v, acr_tls__expt(2n, al_wrap((i * 8n)))), 256n)), acc));
-      }
-    });
-    return __nl(__nl, 0n, null);
-  })());
+  return acr_tls__makeWord64(acr_tls__u32BeAt(s, i), acr_tls__u32BeAt(s, al_wrap((i + 4n))));
 }
 
 /** SHA-512 round constants. */
 // local
+/** @returns {readonly AcrTls__Word64[]} */
 function acr_tls__sha512K() {
   return [
-    4794697086780616226n,
-    8158064640168781261n,
-    13096744586834688815n,
-    16840607885511220156n,
-    4131703408338449720n,
-    6480981068601479193n,
-    10538285296894168987n,
-    12329834152419229976n,
-    15566598209576043074n,
-    1334009975649890238n,
-    2608012711638119052n,
-    6128411473006802146n,
-    8268148722764581231n,
-    9286055187155687089n,
-    11230858885718282805n,
-    13951009754708518548n,
-    16472876342353939154n,
-    17275323862435702243n,
-    1135362057144423861n,
-    2597628984639134821n,
-    3308224258029322869n,
-    5365058923640841347n,
-    6679025012923562964n,
-    8573033837759648693n,
-    10970295158949994411n,
-    12119686244451234320n,
-    12683024718118986047n,
-    13788192230050041572n,
-    14330467153632333762n,
-    15395433587784984357n,
-    489312712824947311n,
-    1452737877330783856n,
-    2861767655752347644n,
-    3322285676063803686n,
-    5560940570517711597n,
-    5996557281743188959n,
-    7280758554555802590n,
-    8532644243296465576n,
-    9350256976987008742n,
-    10552545826968843579n,
-    11727347734174303076n,
-    12113106623233404929n,
-    14000437183269869457n,
-    14369950271660146224n,
-    15101387698204529176n,
-    15463397548674623760n,
-    17586052441742319658n,
-    1182934255886127544n,
-    1847814050463011016n,
-    2177327727835720531n,
-    2830643537854262169n,
-    3796741975233480872n,
-    4115178125766777443n,
-    5681478168544905931n,
-    6601373596472566643n,
-    7507060721942968483n,
-    8399075790359081724n,
-    8693463985226723168n,
-    9568029438360202098n,
-    10144078919501101548n,
-    10430055236837252648n,
-    11840083180663258601n,
-    13761210420658862357n,
-    14299343276471374635n,
-    14566680578165727644n,
-    15097957966210449927n,
-    16922976911328602910n,
-    17689382322260857208n,
-    500013540394364858n,
-    748580250866718886n,
-    1242879168328830382n,
-    1977374033974150939n,
-    2944078676154940804n,
-    3659926193048069267n,
-    4368137639120453308n,
-    4836135668995329356n,
-    5532061633213252278n,
-    6448918945643986474n,
-    6902733635092675308n,
-    7801388544844847127n
+    acr_tls__makeWord64(1116352408n, 3609767458n),
+    acr_tls__makeWord64(1899447441n, 602891725n),
+    acr_tls__makeWord64(3049323471n, 3964484399n),
+    acr_tls__makeWord64(3921009573n, 2173295548n),
+    acr_tls__makeWord64(961987163n, 4081628472n),
+    acr_tls__makeWord64(1508970993n, 3053834265n),
+    acr_tls__makeWord64(2453635748n, 2937671579n),
+    acr_tls__makeWord64(2870763221n, 3664609560n),
+    acr_tls__makeWord64(3624381080n, 2734883394n),
+    acr_tls__makeWord64(310598401n, 1164996542n),
+    acr_tls__makeWord64(607225278n, 1323610764n),
+    acr_tls__makeWord64(1426881987n, 3590304994n),
+    acr_tls__makeWord64(1925078388n, 4068182383n),
+    acr_tls__makeWord64(2162078206n, 991336113n),
+    acr_tls__makeWord64(2614888103n, 633803317n),
+    acr_tls__makeWord64(3248222580n, 3479774868n),
+    acr_tls__makeWord64(3835390401n, 2666613458n),
+    acr_tls__makeWord64(4022224774n, 944711139n),
+    acr_tls__makeWord64(264347078n, 2341262773n),
+    acr_tls__makeWord64(604807628n, 2007800933n),
+    acr_tls__makeWord64(770255983n, 1495990901n),
+    acr_tls__makeWord64(1249150122n, 1856431235n),
+    acr_tls__makeWord64(1555081692n, 3175218132n),
+    acr_tls__makeWord64(1996064986n, 2198950837n),
+    acr_tls__makeWord64(2554220882n, 3999719339n),
+    acr_tls__makeWord64(2821834349n, 766784016n),
+    acr_tls__makeWord64(2952996808n, 2566594879n),
+    acr_tls__makeWord64(3210313671n, 3203337956n),
+    acr_tls__makeWord64(3336571891n, 1034457026n),
+    acr_tls__makeWord64(3584528711n, 2466948901n),
+    acr_tls__makeWord64(113926993n, 3758326383n),
+    acr_tls__makeWord64(338241895n, 168717936n),
+    acr_tls__makeWord64(666307205n, 1188179964n),
+    acr_tls__makeWord64(773529912n, 1546045734n),
+    acr_tls__makeWord64(1294757372n, 1522805485n),
+    acr_tls__makeWord64(1396182291n, 2643833823n),
+    acr_tls__makeWord64(1695183700n, 2343527390n),
+    acr_tls__makeWord64(1986661051n, 1014477480n),
+    acr_tls__makeWord64(2177026350n, 1206759142n),
+    acr_tls__makeWord64(2456956037n, 344077627n),
+    acr_tls__makeWord64(2730485921n, 1290863460n),
+    acr_tls__makeWord64(2820302411n, 3158454273n),
+    acr_tls__makeWord64(3259730800n, 3505952657n),
+    acr_tls__makeWord64(3345764771n, 106217008n),
+    acr_tls__makeWord64(3516065817n, 3606008344n),
+    acr_tls__makeWord64(3600352804n, 1432725776n),
+    acr_tls__makeWord64(4094571909n, 1467031594n),
+    acr_tls__makeWord64(275423344n, 851169720n),
+    acr_tls__makeWord64(430227734n, 3100823752n),
+    acr_tls__makeWord64(506948616n, 1363258195n),
+    acr_tls__makeWord64(659060556n, 3750685593n),
+    acr_tls__makeWord64(883997877n, 3785050280n),
+    acr_tls__makeWord64(958139571n, 3318307427n),
+    acr_tls__makeWord64(1322822218n, 3812723403n),
+    acr_tls__makeWord64(1537002063n, 2003034995n),
+    acr_tls__makeWord64(1747873779n, 3602036899n),
+    acr_tls__makeWord64(1955562222n, 1575990012n),
+    acr_tls__makeWord64(2024104815n, 1125592928n),
+    acr_tls__makeWord64(2227730452n, 2716904306n),
+    acr_tls__makeWord64(2361852424n, 442776044n),
+    acr_tls__makeWord64(2428436474n, 593698344n),
+    acr_tls__makeWord64(2756734187n, 3733110249n),
+    acr_tls__makeWord64(3204031479n, 2999351573n),
+    acr_tls__makeWord64(3329325298n, 3815920427n),
+    acr_tls__makeWord64(3391569614n, 3928383900n),
+    acr_tls__makeWord64(3515267271n, 566280711n),
+    acr_tls__makeWord64(3940187606n, 3454069534n),
+    acr_tls__makeWord64(4118630271n, 4000239992n),
+    acr_tls__makeWord64(116418474n, 1914138554n),
+    acr_tls__makeWord64(174292421n, 2731055270n),
+    acr_tls__makeWord64(289380356n, 3203993006n),
+    acr_tls__makeWord64(460393269n, 320620315n),
+    acr_tls__makeWord64(685471733n, 587496836n),
+    acr_tls__makeWord64(852142971n, 1086792851n),
+    acr_tls__makeWord64(1017036298n, 365543100n),
+    acr_tls__makeWord64(1126000580n, 2618297676n),
+    acr_tls__makeWord64(1288033470n, 3409855158n),
+    acr_tls__makeWord64(1501505948n, 4234509866n),
+    acr_tls__makeWord64(1607167915n, 987167468n),
+    acr_tls__makeWord64(1816402316n, 1246189591n)
   ];
 }
 
 /** SHA-512 initial hash values. */
 // local
+/** @returns {readonly AcrTls__Word64[]} */
 function acr_tls__sha512H0() {
   return [
-    7640891576956012808n,
-    13503953896175478587n,
-    4354685564936845355n,
-    11912009170470909681n,
-    5840696475078001361n,
-    11170449401992604703n,
-    2270897969802886507n,
-    6620516959819538809n
+    acr_tls__makeWord64(1779033703n, 4089235720n),
+    acr_tls__makeWord64(3144134277n, 2227873595n),
+    acr_tls__makeWord64(1013904242n, 4271175723n),
+    acr_tls__makeWord64(2773480762n, 1595750129n),
+    acr_tls__makeWord64(1359893119n, 2917565137n),
+    acr_tls__makeWord64(2600822924n, 725511199n),
+    acr_tls__makeWord64(528734635n, 4215389547n),
+    acr_tls__makeWord64(1541459225n, 327033209n)
   ];
 }
 
 /** Pad message for SHA-512. */
 // local
-/** @param {string} msg */
+/** @param {string} msg @returns {string} */
 function acr_tls__sha512Pad(msg) {
   const ml = al_len(msg);
   const mlBits = (ml * 8n);
@@ -928,221 +1180,298 @@ function acr_tls__sha512Pad(msg) {
   const rem = al_mod(pl, 128n);
   const zerosNeeded = ((al_int(rem) > 112n) ? al_wrap((240n - al_int(rem))) : al_wrap((112n - al_int(rem))));
   const padded_2 = (padded + acr_tls__zeroBytes(zerosNeeded));
-  const padded_3 = (padded_2 + acr_tls__putU64Be(0n) + acr_tls__putU64Be(mlBits));
+  const padded_3 = (padded_2 + bytesU64(0n) + acr_tls__bytesU32Be(al_div(mlBits, 4294967296n)) + acr_tls__bytesU32Be(al_mod(mlBits, 4294967296n)));
   return padded_3;
 }
 
-/** Process one SHA-512 block (128 bytes). */
+/** Fill the 80-word message schedule, with the first 16 words loaded from the block. */
 // local
-/** @param {string} blk @param {readonly unknown[]} h */
-function acr_tls__sha512Block(blk, h) {
-  const k = acr_tls__sha512K();
-  const w = (() => {
-    const __nl = ((__nl, i, wv) => {
-      if ((i >= 80n)) {
-        return wv;
-      } else if ((i < 16n)) {
-        return __nl(__nl, al_wrap((i + 1n)), mapPut(wv, i, acr_tls__getU64Be(blk, al_wrap((i * 8n)))));
-      } else {
-        const w2 = al_at(wv, al_wrap((i - 2n)));
-        const w7 = al_at(wv, al_wrap((i - 7n)));
-        const w15 = al_at(wv, al_wrap((i - 15n)));
-        const w16 = al_at(wv, al_wrap((i - 16n)));
-        const val = acr_tls__bigMask64((acr_tls__sha512S1(w2) + (w7 + (acr_tls__sha512S0(w15) + w16))));
-        return __nl(__nl, al_wrap((i + 1n)), mapPut(wv, i, val));
-      }
-    });
-    return __nl(__nl, 0n, [
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n,
-      0n
+/** @param {string} msg @param {bigint} off @param {bigint} i @param {readonly AcrTls__Word64[]} w @returns {readonly AcrTls__Word64[]} */
+function acr_tls__sha512Schedule(msg, off, i, w) {
+  if ((i === 80n)) {
+    return w;
+  } else {
+    const x = (
+      (i < 16n)
+        ? acr_tls__getU64Be(msg, al_wrap((off + al_wrap((i * 8n)))))
+        : acr_tls__word64Add(acr_tls__word64Add(acr_tls__sha512S1(al_at(w, al_wrap((i - 2n)))), al_at(w, al_wrap((i - 7n)))), acr_tls__word64Add(acr_tls__sha512S0(al_at(w, al_wrap((i - 15n)))), al_at(w, al_wrap((i - 16n)))))
+    );
+    return acr_tls__sha512Schedule(msg, off, al_wrap((i + 1n)), mapPut(w, i, x));
+  }
+}
+
+/** Compress 80 rounds, then add the chaining state modulo 2^64. */
+// local
+/** @param {readonly AcrTls__Word64[]} k @param {readonly AcrTls__Word64[]} w @param {readonly AcrTls__Word64[]} h @param {bigint} i @param {AcrTls__Word64} a @param {AcrTls__Word64} b @param {AcrTls__Word64} c @param {AcrTls__Word64} d @param {AcrTls__Word64} e @param {AcrTls__Word64} f @param {AcrTls__Word64} g @param {AcrTls__Word64} hh @returns {readonly AcrTls__Word64[]} */
+function acr_tls__sha512Rounds(k, w, h, i, a, b, c, d, e, f, g, hh) {
+  if ((i === 80n)) {
+    return [
+      acr_tls__word64Add(al_at(h, 0n), a),
+      acr_tls__word64Add(al_at(h, 1n), b),
+      acr_tls__word64Add(al_at(h, 2n), c),
+      acr_tls__word64Add(al_at(h, 3n), d),
+      acr_tls__word64Add(al_at(h, 4n), e),
+      acr_tls__word64Add(al_at(h, 5n), f),
+      acr_tls__word64Add(al_at(h, 6n), g),
+      acr_tls__word64Add(al_at(h, 7n), hh)
+    ];
+  } else {
+    const t1 = acr_tls__word64Add(acr_tls__word64Add(acr_tls__word64Add(hh, acr_tls__sha512CapS1(e)), acr_tls__sha512Ch(e, f, g)), acr_tls__word64Add(al_at(k, i), al_at(w, i)));
+    const t2 = acr_tls__word64Add(acr_tls__sha512CapS0(a), acr_tls__sha512Maj(a, b, c));
+    return acr_tls__sha512Rounds(k, w, h, al_wrap((i + 1n)), acr_tls__word64Add(t1, t2), a, b, c, acr_tls__word64Add(d, t1), e, f, g);
+  }
+}
+
+/** Walk SHA-512 blocks without copying a block or rebuilding round constants. */
+// local
+/** @param {string} msg @param {bigint} off @param {readonly AcrTls__Word64[]} k @param {readonly AcrTls__Word64[]} h @returns {string} */
+function acr_tls__sha512Loop(msg, off, k, h) {
+  if ((off >= al_len(msg))) {
+    return (acr_tls__word64Be(al_at(h, 0n)) + acr_tls__word64Be(al_at(h, 1n)) + acr_tls__word64Be(al_at(h, 2n)) + acr_tls__word64Be(al_at(h, 3n)) + acr_tls__word64Be(al_at(h, 4n)) + acr_tls__word64Be(al_at(h, 5n)) + acr_tls__word64Be(al_at(h, 6n)) + acr_tls__word64Be(al_at(h, 7n)));
+  } else {
+    const z = acr_tls__makeWord64(0n, 0n);
+    const w = acr_tls__sha512Schedule(msg, off, 0n, [
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z,
+      z
     ]);
-  })();
-  const __nl = ((__nl, i, a, b, c, d, e, f, g, hh) => {
-    if ((i >= 80n)) {
-      return [
-        acr_tls__bigMask64((al_at(h, 0n) + a)),
-        acr_tls__bigMask64((al_at(h, 1n) + b)),
-        acr_tls__bigMask64((al_at(h, 2n) + c)),
-        acr_tls__bigMask64((al_at(h, 3n) + d)),
-        acr_tls__bigMask64((al_at(h, 4n) + e)),
-        acr_tls__bigMask64((al_at(h, 5n) + f)),
-        acr_tls__bigMask64((al_at(h, 6n) + g)),
-        acr_tls__bigMask64((al_at(h, 7n) + hh))
-      ];
-    } else {
-      const t1 = acr_tls__bigMask64((hh + (acr_tls__sha512CapS1(e) + (acr_tls__sha512Ch(e, f, g) + (al_at(k, i) + al_at(w, i))))));
-      const t2 = acr_tls__bigMask64((acr_tls__sha512CapS0(a) + acr_tls__sha512Maj(a, b, c)));
-      return __nl(__nl, al_wrap((i + 1n)), acr_tls__bigMask64((t1 + t2)), a, b, c, acr_tls__bigMask64((d + t1)), e, f, g);
-    }
-  });
-  return __nl(__nl, 0n, al_at(h, 0n), al_at(h, 1n), al_at(h, 2n), al_at(h, 3n), al_at(h, 4n), al_at(h, 5n), al_at(h, 6n), al_at(h, 7n));
+    return acr_tls__sha512Loop(msg, al_wrap((off + 128n)), k, acr_tls__sha512Rounds(k, w, h, 0n, al_at(h, 0n), al_at(h, 1n), al_at(h, 2n), al_at(h, 3n), al_at(h, 4n), al_at(h, 5n), al_at(h, 6n), al_at(h, 7n)));
+  }
 }
 
-/** Compute SHA-512 hash (64-byte raw digest). */
-/** @param {string} msg */
+/** Compute the raw, 64-byte SHA-512 digest. */
+/** @param {string} msg @returns {string} */
 function acr_tls__sha512(msg) {
-  const padded = acr_tls__sha512Pad(msg);
-  const nblocks = al_div(al_len(padded), 128n);
-  const __nl = ((__nl, i, h) => {
-    if ((i >= nblocks)) {
-      return bytesConcat(
-        (() => {
-          const __nl_2 = ((__nl_2, j, acc) => {
-            if ((j >= 8n)) {
-              return reverse(acc);
-            } else {
-              return __nl_2(__nl_2, al_wrap((j + 1n)), cons(acr_tls__putU64Be(al_at(h, j)), acc));
-            }
-          });
-          return __nl_2(__nl_2, 0n, null);
-        })()
-      );
-    } else {
-      return __nl(__nl, al_wrap((i + 1n)), acr_tls__sha512Block(al_sub(padded, al_wrap((i * 128n)), al_wrap((al_wrap((i + 1n)) * 128n))), h));
-    }
-  });
-  return __nl(__nl, 0n, acr_tls__sha512H0());
+  return acr_tls__sha512Loop(acr_tls__sha512Pad(msg), 0n, acr_tls__sha512K(), acr_tls__sha512H0());
 }
 
-/** Ed25519 prime (same as X25519). */
+/** Twice the Edwards constant, used in the extended-coordinate addition formula. */
 // local
-function acr_tls__edP() {
-  return acr_tls__x25519P();
+/** @returns {AcrTls__Field} */
+function acr_tls__edD2() {
+  return [...[
+    61785n,
+    4953n,
+    108261n,
+    56698n,
+    15125n,
+    54292n,
+    98386n,
+    24577n,
+    62417n,
+    31095n,
+    25504n,
+    105699n,
+    93695n,
+    52962n,
+    36891n
+  ]];
 }
 
 /** Ed25519 curve constant d = -121665 / 121666 mod p. */
 // local
+/** @returns {AcrTls__Field} */
 function acr_tls__edD() {
-  return 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+  return [...[
+    96419n,
+    68012n,
+    54130n,
+    93885n,
+    7562n,
+    27146n,
+    114729n,
+    77824n,
+    96744n,
+    15547n,
+    78288n,
+    118385n,
+    46847n,
+    92017n,
+    83981n
+  ]];
 }
 
 /** Ed25519 group order L. */
-// local
+// macro
 function acr_tls__edL() {
   return 7237005577332262213973186563042994240857116359379907606001950938285454250989n;
 }
 
 /** Ed25519 base point y coordinate (4/5 mod p). */
 // local
+/** @returns {AcrTls__Field} */
 function acr_tls__edBy() {
-  return 46316835694926478169428394003475163141307993866256225615783033603165251855960n;
+  return [...[
+    26200n,
+    78643n,
+    104857n,
+    52428n,
+    26214n,
+    78643n,
+    104857n,
+    52428n,
+    26214n,
+    78643n,
+    104857n,
+    52428n,
+    26214n,
+    78643n,
+    104857n
+  ]];
 }
 
-/** Recover x from y for Ed25519. */
+/** RFC 8032 square root of -1, used when the first root candidate has the opposite square. */
 // local
-function acr_tls__edRecoverX(y) {
-  const y2 = acr_tls__fpMul(y, y);
-  const num = acr_tls__fpSub(y2, 1n);
-  const den = acr_tls__fpAdd(acr_tls__fpMul(acr_tls__edD(), y2), 1n);
-  const x2 = acr_tls__fpMul(num, acr_tls__fpInv(den));
-  const x = acr_tls__fpPow(x2, al_div((acr_tls__edP() + 3n), 8n));
-  const x_2 = (
-    (!(acr_tls__fpMul(x, x) === x2))
-      ? acr_tls__fpMul(x, acr_tls__fpPow(2n, al_div((acr_tls__edP() - 1n), 4n)))
-      : x
-  );
-  const x_3 = ((al_mod(x_2, 2n) === 1n) ? acr_tls__fpSub(acr_tls__edP(), x_2) : x_2);
-  return x_3;
+/** @returns {AcrTls__Field} */
+function acr_tls__edSqrtMinusOne() {
+  return [...[
+    41136n,
+    107783n,
+    100041n,
+    71837n,
+    65095n,
+    13673n,
+    68704n,
+    85598n,
+    130007n,
+    19614n,
+    54080n,
+    123237n,
+    64541n,
+    74754n,
+    44556n
+  ]];
+}
+
+/** Compute v^((p-5)/8) using 251 squares and 11 general products. */
+// local
+/** @param {AcrTls__Field} v @returns {AcrTls__Field} */
+function acr_tls__edPow22523(v) {
+  return acr_tls__fpMul(acr_tls__fpSquares(head(acr_tls__fpChain250(v)), 2n), v);
 }
 
 /** Ed25519 base point x coordinate. */
 // local
+/** @returns {AcrTls__Field} */
 function acr_tls__edBx() {
-  return 15112221349535400772501151409588531511454012693041857206046113283949847762202n;
+  return [...[
+    120090n,
+    18322n,
+    101208n,
+    22826n,
+    23163n,
+    66729n,
+    45853n,
+    47314n,
+    120540n,
+    71934n,
+    10552n,
+    32728n,
+    55013n,
+    112286n,
+    34212n
+  ]];
 }
 
 /** Ed25519 base point in extended coordinates (x, y, z, t). */
 // local
+/** @returns {readonly AcrTls__Field[]} */
 function acr_tls__edB() {
-  return [acr_tls__edBx(), acr_tls__edBy(), 1n, acr_tls__fpMul(acr_tls__edBx(), acr_tls__edBy())];
+  return [
+    acr_tls__edBx(),
+    acr_tls__edBy(),
+    acr_tls__fpSmall(1n),
+    acr_tls__fpMul(acr_tls__edBx(), acr_tls__edBy())
+  ];
 }
 
 /** Ed25519 identity point. */
 // local
+/** @returns {readonly AcrTls__Field[]} */
 function acr_tls__edIdentity() {
-  return [0n, 1n, 1n, 0n];
+  return [acr_tls__fpSmall(0n), acr_tls__fpSmall(1n), acr_tls__fpSmall(1n), acr_tls__fpSmall(0n)];
 }
 
 /** Ed25519 extended point addition. */
 // local
+/** @param {readonly AcrTls__Field[]} p1 @param {readonly AcrTls__Field[]} p2 @returns {readonly AcrTls__Field[]} */
 function acr_tls__edPointAdd(p1, p2) {
   const x1 = nth(0n, p1);
   const y1 = nth(1n, p1);
@@ -1154,8 +1483,9 @@ function acr_tls__edPointAdd(p1, p2) {
   const t2 = nth(3n, p2);
   const a = acr_tls__fpMul(acr_tls__fpSub(y1, x1), acr_tls__fpSub(y2, x2));
   const b = acr_tls__fpMul(acr_tls__fpAdd(y1, x1), acr_tls__fpAdd(y2, x2));
-  const c = acr_tls__fpMul(acr_tls__fpMul(2n, acr_tls__fpMul(acr_tls__edD(), t1)), t2);
-  const dd = acr_tls__fpMul(2n, acr_tls__fpMul(z1, z2));
+  const c = acr_tls__fpMul(acr_tls__edD2(), acr_tls__fpMul(t1, t2));
+  const zz = acr_tls__fpMul(z1, z2);
+  const dd = acr_tls__fpAdd(zz, zz);
   const e = acr_tls__fpSub(b, a);
   const f = acr_tls__fpSub(dd, c);
   const g = acr_tls__fpAdd(dd, c);
@@ -1167,33 +1497,38 @@ function acr_tls__edPointAdd(p1, p2) {
   return [x3, y3, z3, t3];
 }
 
-/** Ed25519 scalar multiplication via double-and-add. */
+/** Double and add using direct byte indexing; secret scalars are still variable-time. */
 // local
+/** @param {string} scalar @param {readonly AcrTls__Field[]} point @param {bigint} i @param {readonly AcrTls__Field[]} acc @returns {readonly AcrTls__Field[]} */
+function acr_tls__edScalarmultLoop(scalar, point, i, acc) {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    const acc2 = acr_tls__edPointAdd(acc, acc);
+    const next = ((acr_tls__scalarBit(scalar, i) === 1n) ? acr_tls__edPointAdd(acc2, point) : acc2);
+    return acr_tls__edScalarmultLoop(scalar, point, al_wrap((i - 1n)), next);
+  }
+}
+
+/** Multiply an extended point by an exact scalar without per-bit BigInt division. */
+// local
+/** @param {string} scalar @param {readonly AcrTls__Field[]} point @returns {readonly AcrTls__Field[]} */
 function acr_tls__edScalarmult(scalar, point) {
-  const __nl = ((__nl, i, acc) => {
-    if ((i < 0n)) {
-      return acc;
-    } else {
-      const acc2 = acr_tls__edPointAdd(acc, acc);
-      const bit = al_int(al_mod(al_div(scalar, acr_tls__expt(2n, i)), 2n));
-      const acc2_2 = ((bit === 1n) ? acr_tls__edPointAdd(acc2, point) : acc2);
-      return __nl(__nl, al_wrap((i - 1n)), acc2_2);
-    }
-  });
-  return __nl(__nl, 255n, acr_tls__edIdentity());
+  return acr_tls__edScalarmultLoop(scalar, point, 255n, acr_tls__edIdentity());
 }
 
 /** Encode Ed25519 point to 32 bytes. */
 // local
+/** @param {readonly AcrTls__Field[]} pt @returns {string} */
 function acr_tls__edEncodePoint(pt) {
   const x = nth(0n, pt);
   const y = nth(1n, pt);
   const z = nth(2n, pt);
   const zi = acr_tls__fpInv(z);
-  const xn = acr_tls__fpMul(x, zi);
+  const xn = acr_tls__fpToBytes(acr_tls__fpMul(x, zi));
   const yn = acr_tls__fpMul(y, zi);
-  const enc = acr_tls__bigintToBytes32(yn);
-  if ((al_mod(xn, 2n) === 1n)) {
+  const enc = acr_tls__fpToBytes(yn);
+  if (((al_at(xn, 0n) & 1n) === 1n)) {
     return (al_sub(enc, 0n, 31n) + bytesByte((al_at(enc, 31n) | 128n)));
   } else {
     return enc;
@@ -1202,116 +1537,132 @@ function acr_tls__edEncodePoint(pt) {
 
 /** Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding. */
 // local
-/** @param {string} s */
+/** @param {string} s @returns {(readonly AcrTls__Field[] | null)} */
 function acr_tls__edDecodePoint(s) {
-  const y = acr_tls__bytes32ToBigint((al_sub(s, 0n, 31n) + bytesByte((al_at(s, 31n) & 127n))));
+  const rawY = (al_sub(s, 0n, 31n) + bytesByte((al_at(s, 31n) & 127n)));
+  const y = acr_tls__fpLoad(rawY, 0n, new Array(al_idx(15n)).fill(0n));
   const xSign = (al_at(s, 31n) & 128n);
-  if ((y >= acr_tls__edP())) {
+  if ((!(al_equal(rawY, acr_tls__fpToBytes(y))))) {
     return null;
   } else {
     const y2 = acr_tls__fpMul(y, y);
-    const num = acr_tls__fpSub(y2, 1n);
-    const den = acr_tls__fpAdd(acr_tls__fpMul(acr_tls__edD(), y2), 1n);
-    const x2 = acr_tls__fpMul(num, acr_tls__fpInv(den));
-    const x = acr_tls__fpPow(x2, al_div((acr_tls__edP() + 3n), 8n));
-    const x_2 = (
-      (!(acr_tls__fpMul(x, x) === x2))
-        ? acr_tls__fpMul(x, acr_tls__fpPow(2n, al_div((acr_tls__edP() - 1n), 4n)))
-        : x
-    );
-    if ((!(acr_tls__fpMul(x_2, x_2) === x2))) {
+    const num = acr_tls__fpSub(y2, acr_tls__fpSmall(1n));
+    const den = acr_tls__fpAdd(acr_tls__fpMul(acr_tls__edD(), y2), acr_tls__fpSmall(1n));
+    const v2 = acr_tls__fpMul(den, den);
+    const v3 = acr_tls__fpMul(v2, den);
+    const v7 = acr_tls__fpMul(acr_tls__fpMul(v3, v3), den);
+    const x = acr_tls__fpMul(acr_tls__fpMul(num, v3), acr_tls__edPow22523(acr_tls__fpMul(num, v7)));
+    const check = acr_tls__fpMul(den, acr_tls__fpMul(x, x));
+    const x_2 = (al_truthy(acr_tls__fpEq(check, num)) ? x : (al_truthy(acr_tls__fpEq(check, acr_tls__fpSub(acr_tls__fpSmall(0n), num))) ? acr_tls__fpMul(x, acr_tls__edSqrtMinusOne()) : null));
+    if ((x_2 === null)) {
       return null;
-    } else if (((x_2 === 0n) && (!(xSign === 0n)))) {
+    } else if ((al_truthy(acr_tls__fpEq(x_2, acr_tls__fpSmall(0n))) && (!(xSign === 0n)))) {
       return null;
     } else {
-      const x_3 = (((al_mod(x_2, 2n) === 0n) && (!(xSign === 0n))) ? acr_tls__fpSub(acr_tls__edP(), x_2) : (((al_mod(x_2, 2n) === 1n) && (xSign === 0n)) ? acr_tls__fpSub(acr_tls__edP(), x_2) : x_2));
-      return [x_3, y, 1n, acr_tls__fpMul(x_3, y)];
+      const x_3 = ((((al_at(acr_tls__fpToBytes(x_2), 0n) & 1n) === 0n) && (!(xSign === 0n))) ? acr_tls__fpSub(acr_tls__fpSmall(0n), x_2) : ((((al_at(acr_tls__fpToBytes(x_2), 0n) & 1n) === 1n) && (xSign === 0n)) ? acr_tls__fpSub(acr_tls__fpSmall(0n), x_2) : x_2));
+      return [x_3, y, acr_tls__fpSmall(1n), acr_tls__fpMul(x_3, y)];
     }
   }
 }
 
 /** Expand Ed25519 secret: returns (cons scalar prefix). */
 // local
-/** @param {string} seed */
+/** @param {string} seed @returns {[string, string]} */
 function acr_tls__edExpandSecret(seed) {
   const h = acr_tls__sha512(seed);
   const aBytes = al_sub(h, 0n, 32n);
   const b0 = (al_at(aBytes, 0n) & 248n);
   const b31 = ((al_at(aBytes, 31n) & 63n) | 64n);
-  const a = acr_tls__bytes32ToBigint((bytesByte(b0) + al_sub(aBytes, 1n, 31n) + bytesByte(b31)));
+  const a = (bytesByte(b0) + al_sub(aBytes, 1n, 31n) + bytesByte(b31));
   return cons(a, al_sub(h, 32n, 64n));
 }
 
 /** Compute Ed25519 public key from seed. */
 // local
-/** @param {string} seed */
+/** @param {string} seed @returns {string} */
 function acr_tls__ed25519Pubkey(seed) {
   const expanded = acr_tls__edExpandSecret(seed);
   const a = head(expanded);
   return acr_tls__edEncodePoint(acr_tls__edScalarmult(a, acr_tls__edB()));
 }
 
-/** Reduce 64-byte hash mod L. */
+/** Reduce the 64-byte little-endian hash modulo the group order. */
 // local
-/** @param {string} h */
+/** @param {string} h @returns {string} */
 function acr_tls__edHashToScalar(h) {
-  const __nl = ((__nl, i, acc) => {
-    if ((i < 0n)) {
-      return al_mod(acc, acr_tls__edL());
-    } else {
-      return __nl(__nl, al_wrap((i - 1n)), ((acc * 256n) + al_at(h, i)));
-    }
-  });
-  return __nl(__nl, 63n, 0n);
+  return acr_tls__exactToBytes32(al_mod((acr_tls__bytes32ToExact(al_sub(h, 0n, 32n)) + (115792089237316195423570985008687907853269984665640564039457584007913129639936n * acr_tls__bytes32ToExact(al_sub(h, 32n, 64n)))), acr_tls__edL()));
 }
 
 /** Sign a message with Ed25519 (returns 64-byte signature). */
-/** @param {string} seed @param {string} msg */
+/** @param {string} seed @param {string} msg @returns {string} */
 function acr_tls__ed25519Sign(seed, msg) {
-  const expanded = acr_tls__edExpandSecret(seed);
-  const a = head(expanded);
-  const prefix = tail(expanded);
-  const pub = acr_tls__edEncodePoint(acr_tls__edScalarmult(a, acr_tls__edB()));
-  const rHash = acr_tls__sha512((prefix + msg));
-  const rSc = acr_tls__edHashToScalar(rHash);
-  const rEnc = acr_tls__edEncodePoint(acr_tls__edScalarmult(rSc, acr_tls__edB()));
-  const kHash = acr_tls__sha512((rEnc + pub + msg));
-  const k = acr_tls__edHashToScalar(kHash);
-  const sv = al_mod((rSc + (k * a)), acr_tls__edL());
-  return (rEnc + acr_tls__bigintToBytes32(sv));
+  if ((!(al_len(seed) === 32n))) {
+    throw new Error("Ed25519 requires a 32-byte seed");
+  } else {
+    const expanded = acr_tls__edExpandSecret(seed);
+    const a = head(expanded);
+    const prefix = tail(expanded);
+    const pub = acr_tls__edEncodePoint(acr_tls__edScalarmult(a, acr_tls__edB()));
+    const rHash = acr_tls__sha512((prefix + msg));
+    const rSc = acr_tls__edHashToScalar(rHash);
+    const rEnc = acr_tls__edEncodePoint(acr_tls__edScalarmult(rSc, acr_tls__edB()));
+    const kHash = acr_tls__sha512((rEnc + pub + msg));
+    const k = acr_tls__edHashToScalar(kHash);
+    const sv = acr_tls__exactToBytes32(al_mod((acr_tls__bytes32ToExact(rSc) + (acr_tls__bytes32ToExact(k) * acr_tls__bytes32ToExact(a))), acr_tls__edL()));
+    return (rEnc + sv);
+  }
 }
 
-/** Verify Ed25519 signature with strict validation. */
-/** @param {string} pub @param {string} msg @param {string} sig */
+/** Three doublings detect pure torsion without a 256-step multiplication or affine encoding. */
+// local
+/** @param {readonly AcrTls__Field[]} p @returns {boolean} */
+function acr_tls__edSmallOrder(p) {
+  const q = acr_tls__edPointAdd(p, p);
+  const q_2 = acr_tls__edPointAdd(q, q);
+  const q_3 = acr_tls__edPointAdd(q_2, q_2);
+  return (
+    al_truthy(acr_tls__fpEq(nth(0n, q_3), acr_tls__fpSmall(0n)))
+      ? acr_tls__fpEq(nth(1n, q_3), nth(2n, q_3))
+      : null
+  );
+}
+
+/** Compare two extended points projectively without computing two field inverses. */
+// local
+/** @param {readonly AcrTls__Field[]} a @param {readonly AcrTls__Field[]} b @returns {boolean} */
+function acr_tls__edPointEq(a, b) {
+  const az = nth(2n, a);
+  const bz = nth(2n, b);
+  return (
+    al_truthy(acr_tls__fpEq(acr_tls__fpMul(nth(0n, a), bz), acr_tls__fpMul(nth(0n, b), az)))
+      ? acr_tls__fpEq(acr_tls__fpMul(nth(1n, a), bz), acr_tls__fpMul(nth(1n, b), az))
+      : null
+  );
+}
+
+/** Verify the exact (uncofactored) RFC 8032 equation using canonical inputs and rejecting torsion-only points. */
+/** @param {string} pub @param {string} msg @param {string} sig @returns {boolean} */
 function acr_tls__ed25519Verify(pub, msg, sig) {
   if (((!(al_len(pub) === 32n)) || (!(al_len(sig) === 64n)))) {
     return null;
   } else {
-    const rBytes = al_sub(sig, 0n, 32n);
-    const sv = acr_tls__bytes32ToBigint(al_sub(sig, 32n, 64n));
-    if (((sv < 0n) || (sv >= acr_tls__edL()))) {
+    const sv = al_sub(sig, 32n, 64n);
+    if ((acr_tls__bytes32ToExact(sv) >= acr_tls__edL())) {
       return null;
     } else {
-      const rPt = acr_tls__edDecodePoint(rBytes);
-      const aPt = acr_tls__edDecodePoint(pub);
-      if (((rPt === null) || (aPt === null))) {
-        return null;
-      } else if (((nth(0n, aPt) === 0n) && (nth(1n, aPt) === 1n))) {
+      const rBytes = al_sub(sig, 0n, 32n);
+      const r = acr_tls__edDecodePoint(rBytes);
+      const a = acr_tls__edDecodePoint(pub);
+      if (((r === null) ||
+        (a === null) ||
+        al_truthy(acr_tls__edSmallOrder(r)) ||
+        al_truthy(acr_tls__edSmallOrder(a)))) {
         return null;
       } else {
-        const cofactorEnc = acr_tls__edEncodePoint(acr_tls__edScalarmult(8n, aPt));
-        if (al_equal(cofactorEnc, acr_tls__edEncodePoint(acr_tls__edIdentity()))) {
-          return null;
-        } else {
-          const kHash = acr_tls__sha512((rBytes + pub + msg));
-          const k = acr_tls__edHashToScalar(kHash);
-          const sb = acr_tls__edScalarmult(sv, acr_tls__edB());
-          const ka = acr_tls__edScalarmult(k, aPt);
-          const rka = acr_tls__edPointAdd(rPt, ka);
-          const lhs = acr_tls__edEncodePoint(sb);
-          const rhs = acr_tls__edEncodePoint(rka);
-          return al_equal(lhs, rhs);
-        }
+        const k = acr_tls__edHashToScalar(acr_tls__sha512((rBytes + pub + msg)));
+        const sb = acr_tls__edScalarmult(sv, acr_tls__edB());
+        const ka = acr_tls__edScalarmult(k, a);
+        return acr_tls__edPointEq(sb, acr_tls__edPointAdd(r, ka));
       }
     }
   }
@@ -1319,7 +1670,7 @@ function acr_tls__ed25519Verify(pub, msg, sig) {
 
 /** DER encode length. */
 // local
-/** @param {bigint} n */
+/** @param {bigint} n @returns {string} */
 function acr_tls__derLength(n) {
   if ((n < 128n)) {
     return bytesByte(n);
@@ -1332,34 +1683,36 @@ function acr_tls__derLength(n) {
 
 /** DER wrap content with tag. */
 // local
-/** @param {bigint} tag @param {string} content */
+/** @param {bigint} tag @param {string} content @returns {string} */
 function acr_tls__derWrap(tag, content) {
   return (bytesByte(tag) + acr_tls__derLength(al_len(content)) + content);
 }
 
 /** DER SEQUENCE. */
 // local
+/** @param {string} content @returns {string} */
 function acr_tls__derSeq(content) {
   return acr_tls__derWrap(48n, content);
 }
 
 /** DER BIT STRING with 0 unused bits. */
 // local
-/** @param {string} content */
+/** @param {string} content @returns {string} */
 function acr_tls__derBitstring(content) {
   return acr_tls__derWrap(3n, (bytesByte(0n) + content));
 }
 
 /** Ed25519 OID: 1.3.101.112. */
 // local
+/** @returns {string} */
 function acr_tls__ed25519Oid() {
   return (bytesByte(6n) + bytesByte(3n) + bytesByte(43n) + bytesByte(101n) + bytesByte(112n));
 }
 
 /** Build self-signed Ed25519 X.509v3 cert. Returns (cons cert-der priv-seed). */
-/** @caps !fs-ro */
+/** @caps !fs-ro @returns {[string, string]} */
 function acr_tls__acrTlsSelfSignedCert() {
-  const seed = acr_tls__randomBytes(32n);
+  const seed = acr_tls__random32();
   const pub = acr_tls__ed25519Pubkey(seed);
   const version = acr_tls__derWrap(160n, acr_tls__derWrap(2n, bytesByte(2n)));
   const serial = acr_tls__derWrap(2n, bytesByte(1n));
@@ -1374,105 +1727,298 @@ function acr_tls__acrTlsSelfSignedCert() {
   return cons(cert, seed);
 }
 
-/** Write a TLS plaintext record to fd. */
+/** Record tuple preserves the exact transmitted header for AEAD additional data. */
+/** @typedef {[bigint, string, string]} AcrTls__TLSRecord */
+
+/** Opaque application traffic state; use only the latest returned state for each socket. */
+class AcrTls__TLSConnection {
+  constructor(fd, client, cKey, cIv, sKey, sIv, cSeq, sSeq) {
+    this.fd = fd;
+    this.client = client;
+    this.cKey = cKey;
+    this.cIv = cIv;
+    this.sKey = sKey;
+    this.sIv = sIv;
+    this.cSeq = cSeq;
+    this.sSeq = sSeq;
+    Object.freeze(this);
+  }
+}
+
+/** One reassembled handshake message, unconsumed data, and the next record sequence number. */
+/** @typedef {[string, string, AcrTls__Word64]} AcrTls__TLSHandshake */
+
+/** Build one record header, shared by framing and AEAD. */
 // local
-/** @param {bigint} fd @param {bigint} ct @param {string} body @caps !io */
+/** @param {bigint} ct @param {bigint} n @returns {string} */
+function acr_tls__tlsHeader(ct, n) {
+  return (bytesByte(ct) + bytesByte(3n) + bytesByte(3n) + acr_tls__bytesU16Be(n));
+}
+
+/** Write a bounded nonempty TLSPlaintext record. */
+// local
+/** @param {bigint} fd @param {bigint} ct @param {string} body @caps !io @returns {(bigint | null)} */
 function acr_tls__tlsWriteRecord(fd, ct, body) {
-  const hdr = (bytesByte(ct) + bytesByte(3n) + bytesByte(3n) + acr_tls__bytesU16Be(al_len(body)));
-  return acrTcpWrite(fd, (hdr + body), 10000n);
+  if (((al_len(body) === 0n) || (al_len(body) > 16384n))) {
+    return null;
+  } else {
+    return acrTcpWrite(fd, (acr_tls__tlsHeader(ct, al_len(body)) + body), 10000n);
+  }
 }
 
-/** Build nonce by XORing IV with sequence number. */
+/** Leave the final sequence number unused; this implementation does not negotiate a key update. */
 // local
-/** @param {string} iv @param {bigint} seq */
+/** @param {AcrTls__Word64} seq @returns {boolean} */
+function acr_tls__tlsSeqOk(seq) {
+  return al_bool((!((acr_tls__word64Hi(seq) === 4294967295n) && (acr_tls__word64Lo(seq) === 4294967295n))));
+}
+
+/** Advance one record after checking the sequence is not exhausted. */
+// local
+/** @param {AcrTls__Word64} seq @returns {AcrTls__Word64} */
+function acr_tls__tlsSeqNext(seq) {
+  return acr_tls__word64Add(seq, acr_tls__makeWord64(0n, 1n));
+}
+
+/** The first record at each encryption level uses the all-zero sequence number. */
+// local
+/** @returns {AcrTls__Word64} */
+function acr_tls__tlsSeqZero() {
+  return acr_tls__makeWord64(0n, 0n);
+}
+
+/** XOR the 96-bit IV with four zero bytes followed by the network-order sequence number. */
+// local
+/** @param {string} iv @param {AcrTls__Word64} seq @returns {string} */
 function acr_tls__tlsNonce(iv, seq) {
-  const seqBytes = (acr_tls__zeroBytes(4n) + acr_tls__bytesU64Be(seq));
-  return acr_tls__bytesXor(iv, seqBytes);
+  return acr_tls__bytesXor(iv, (bytesU32(0n) + acr_tls__word64Be(seq)));
 }
 
-/** Write an encrypted TLS 1.3 record. */
+/** Encrypt a bounded TLSInnerPlaintext and authenticate the exact outer header. */
 // local
-/** @param {bigint} fd @param {string} key @param {string} iv @param {bigint} seq @param {bigint} ct @param {string} body @caps !io */
+/** @param {bigint} fd @param {string} key @param {string} iv @param {AcrTls__Word64} seq @param {bigint} ct @param {string} body @caps !io @returns {(bigint | null)} */
 function acr_tls__tlsWriteEnc(fd, key, iv, seq, ct, body) {
-  const inner = (body + bytesByte(ct));
-  const nonce = acr_tls__tlsNonce(iv, seq);
-  const encLen = al_wrap((al_len(inner) + 16n));
-  const aad = (bytesByte(23n) + bytesByte(3n) + bytesByte(3n) + acr_tls__bytesU16Be(encLen));
-  const encrypted = acr_tls__aeadEncrypt(key, nonce, aad, inner);
-  return acrTcpWrite(fd, (aad + encrypted), 10000n);
+  if (((!al_truthy(acr_tls__tlsSeqOk(seq))) || (al_len(body) > 16384n))) {
+    return null;
+  } else {
+    const inner = (body + bytesByte(ct));
+    const aad = acr_tls__tlsHeader(23n, al_wrap((al_len(inner) + 16n)));
+    const encrypted = acr_tls__aeadEncrypt(key, acr_tls__tlsNonce(iv, seq), aad, inner);
+    return acrTcpWrite(fd, (aad + encrypted), 10000n);
+  }
 }
 
-/** Tail-recursive helper reading exact remaining bytes from fd. */
+/** Collect exact bytes without repeatedly copying partial reads. */
 // local
-/** @param {bigint} fd @param {bigint} remaining @param {bigint} timeoutMs @param {string} acc @caps !io */
+/** @param {bigint} fd @param {bigint} remaining @param {bigint} timeoutMs @param {readonly string[]} acc @caps !io @returns {(string | null)} */
 function acr_tls__tcpReadExactLoop(fd, remaining, timeoutMs, acc) {
   if ((remaining <= 0n)) {
-    return acc;
+    return bytesConcat(reverse(acc));
   } else {
     const chunk = acrTcpRead(fd, remaining, timeoutMs);
     if (((chunk === null) || al_equal(chunk, ""))) {
       return null;
     } else {
-      return acr_tls__tcpReadExactLoop(fd, al_wrap((remaining - al_len(chunk))), timeoutMs, (acc + chunk));
+      return acr_tls__tcpReadExactLoop(fd, al_wrap((remaining - al_len(chunk))), timeoutMs, cons(chunk, acc));
     }
   }
 }
 
-/** Read exactly n bytes from fd. */
+/** Check the framing bounds before allocating or reading an untrusted record body. */
 // local
-/** @param {bigint} fd @param {bigint} n @param {bigint} timeoutMs @caps !io */
-function acr_tls__tcpReadExact(fd, n, timeoutMs) {
-  return acr_tls__tcpReadExactLoop(fd, n, timeoutMs, "");
-}
-
-/** Read one TLS record. Returns (cons content-type body) or nil. */
-// local
-/** @param {bigint} fd @param {bigint} timeoutMs @caps !io */
-function acr_tls__tlsReadRecord(fd, timeoutMs) {
-  const hdr = acr_tls__tcpReadExact(fd, 5n, timeoutMs);
-  if ((hdr === null)) {
+/** @param {string} hdr @returns {boolean} */
+function acr_tls__tlsRecordHeaderOk(hdr) {
+  if ((!(al_len(hdr) === 5n))) {
     return null;
   } else {
     const ct = al_at(hdr, 0n);
-    const recLen = acr_tls__u16BeAt(hdr, 3n);
-    const body = acr_tls__tcpReadExact(fd, recLen, timeoutMs);
-    if ((body === null)) {
-      return null;
+    const n = acr_tls__u16BeAt(hdr, 3n);
+    if ((ct === 20n)) {
+      return al_bool((n === 1n));
+    } else if ((ct === 21n)) {
+      return al_bool((n === 2n));
+    } else if ((ct === 22n)) {
+      return (al_bool((n > 0n)) && al_bool((n <= 16384n)));
+    } else if ((ct === 23n)) {
+      return (
+        al_bool((acr_tls__u16BeAt(hdr, 1n) === 771n)) &&
+        (al_bool((n >= 17n)) && al_bool((n <= 16640n)))
+      );
     } else {
-      return cons(ct, body);
+      return null;
     }
   }
 }
 
-/** Decrypt a TLS 1.3 encrypted record. Returns (cons inner-ct plaintext) or nil. */
+/** Read exactly one bounded record, retaining the original five header bytes. */
 // local
-/** @param {string} body @param {string} key @param {string} iv @param {bigint} seq */
-function acr_tls__tlsDecryptRecord(body, key, iv, seq) {
-  const nonce = acr_tls__tlsNonce(iv, seq);
-  const aad = (bytesByte(23n) + bytesByte(3n) + bytesByte(3n) + acr_tls__bytesU16Be(al_len(body)));
-  const inner = acr_tls__aeadDecrypt(key, nonce, aad, body);
-  if ((inner === null)) {
+/** @param {bigint} fd @param {bigint} timeoutMs @caps !io @returns {(AcrTls__TLSRecord | null)} */
+function acr_tls__tlsReadRecord(fd, timeoutMs) {
+  const hdr = acr_tls__tcpReadExactLoop(fd, 5n, timeoutMs, null);
+  if (((hdr === null) || (!al_truthy(acr_tls__tlsRecordHeaderOk(hdr))))) {
     return null;
   } else {
-    const __nl = ((__nl, i) => {
-      if ((i < 0n)) {
-        return null;
-      } else {
-        const b = al_at(inner, i);
-        if ((b === 0n)) {
-          return __nl(__nl, al_wrap((i - 1n)));
-        } else {
-          return cons(b, al_sub(inner, 0n, i));
-        }
-      }
-    });
-    return __nl(__nl, al_wrap((al_len(inner) - 1n)));
+    const body = acr_tls__tcpReadExactLoop(fd, acr_tls__u16BeAt(hdr, 3n), timeoutMs, null);
+    if ((body === null)) {
+      return null;
+    } else {
+      return [al_at(hdr, 0n), hdr, body];
+    }
   }
+}
+
+/** Search only the padding suffix for the nonzero inner type; all-zero inner records are invalid. */
+// local
+/** @param {string} inner @param {bigint} i @returns {([bigint, string] | null)} */
+function acr_tls__tlsStripInner(inner, i) {
+  if ((i < 0n)) {
+    return null;
+  } else {
+    const ct = al_at(inner, i);
+    if ((ct === 0n)) {
+      return acr_tls__tlsStripInner(inner, al_wrap((i - 1n)));
+    } else if (((i > 16384n) || ((!(ct === 23n)) && (i === 0n)))) {
+      return null;
+    } else if (((ct === 21n) || (ct === 22n) || (ct === 23n))) {
+      return cons(ct, al_sub(inner, 0n, i));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Authenticate and decode one encrypted record, including its exact wire header. */
+// local
+/** @param {AcrTls__TLSRecord} rec @param {string} key @param {string} iv @param {AcrTls__Word64} seq @returns {([bigint, string] | null)} */
+function acr_tls__tlsDecryptRecord(rec, key, iv, seq) {
+  if (((!(al_at(rec, 0n) === 23n)) || (!al_truthy(acr_tls__tlsSeqOk(seq))))) {
+    return null;
+  } else {
+    const inner = acr_tls__aeadDecrypt(key, acr_tls__tlsNonce(iv, seq), al_at(rec, 1n), al_at(rec, 2n));
+    if (((inner === null) || (al_len(inner) > 16385n))) {
+      return null;
+    } else {
+      return acr_tls__tlsStripInner(inner, al_wrap((al_len(inner) - 1n)));
+    }
+  }
+}
+
+/** Drop exactly the compatibility-mode CCS defined by RFC 8446, during the handshake only. */
+// local
+/** @param {AcrTls__TLSRecord} rec @returns {boolean} */
+function acr_tls__tlsDummyCcs(rec) {
+  return (al_bool((al_at(rec, 0n) === 20n)) && al_bool((al_at(al_at(rec, 2n), 0n) === 1n)));
+}
+
+/** Read one handshake fragment under the current traffic keys (empty key means plaintext). */
+// local
+/** @param {bigint} fd @param {bigint} timeoutMs @param {string} key @param {string} iv @param {AcrTls__Word64} seq @param {boolean} allowCcs @caps !io @returns {([AcrTls__Word64, string] | null)} */
+function acr_tls__tlsReadHsFragment(fd, timeoutMs, key, iv, seq, allowCcs) {
+  const rec = acr_tls__tlsReadRecord(fd, timeoutMs);
+  if ((rec === null)) {
+    return null;
+  } else if ((al_truthy(allowCcs) && al_truthy(acr_tls__tlsDummyCcs(rec)))) {
+    return acr_tls__tlsReadHsFragment(fd, timeoutMs, key, iv, seq, allowCcs);
+  } else if (al_equal(key, "")) {
+    if ((al_at(rec, 0n) === 22n)) {
+      return cons(seq, al_at(rec, 2n));
+    } else {
+      return null;
+    }
+  } else {
+    const dec = acr_tls__tlsDecryptRecord(rec, key, iv, seq);
+    if (((!(dec === null)) && (head(dec) === 22n))) {
+      return cons(acr_tls__tlsSeqNext(seq), tail(dec));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Gather a known-length handshake body, copying all fragments only once at completion. */
+// local
+/** @param {bigint} fd @param {bigint} timeoutMs @param {string} key @param {string} iv @param {AcrTls__Word64} seq @param {bigint} want @param {readonly string[]} acc @param {boolean} allowCcs @caps !io @returns {(AcrTls__TLSHandshake | null)} */
+function acr_tls__tlsGatherHs(fd, timeoutMs, key, iv, seq, want, acc, allowCcs) {
+  const part = acr_tls__tlsReadHsFragment(fd, timeoutMs, key, iv, seq, allowCcs);
+  if ((part === null)) {
+    return null;
+  } else {
+    const seq_2 = head(part);
+    const body = tail(part);
+    const n = al_len(body);
+    if ((n < want)) {
+      return acr_tls__tlsGatherHs(fd, timeoutMs, key, iv, seq_2, al_wrap((want - n)), cons(body, acc), allowCcs);
+    } else {
+      return [bytesConcat(reverse(cons(al_sub(body, 0n, want), acc))), al_sub(body, want, n), seq_2];
+    }
+  }
+}
+
+/** Reassemble one expected message across record boundaries, with a 256 KiB message cap. */
+// local
+/** @param {bigint} fd @param {bigint} timeoutMs @param {string} key @param {string} iv @param {AcrTls__Word64} seq @param {string} buf @param {bigint} expectedType @param {boolean} allowCcs @caps !io @returns {(AcrTls__TLSHandshake | null)} */
+function acr_tls__tlsReadHs(fd, timeoutMs, key, iv, seq, buf, expectedType, allowCcs) {
+  const n = al_len(buf);
+  if (((n > 0n) && (!(al_at(buf, 0n) === expectedType)))) {
+    return null;
+  } else if ((n < 4n)) {
+    const part = acr_tls__tlsReadHsFragment(fd, timeoutMs, key, iv, seq, allowCcs);
+    if ((part === null)) {
+      return null;
+    } else {
+      return acr_tls__tlsReadHs(fd, timeoutMs, key, iv, head(part), (buf + tail(part)), expectedType, allowCcs);
+    }
+  } else {
+    const end = al_wrap((4n + acr_tls__u24BeAt(buf, 1n)));
+    if ((end > 262144n)) {
+      return null;
+    } else if ((n >= end)) {
+      return [al_sub(buf, 0n, end), al_sub(buf, end, n), seq];
+    } else {
+      return acr_tls__tlsGatherHs(fd, timeoutMs, key, iv, seq, al_wrap((end - n)), [buf], allowCcs);
+    }
+  }
+}
+
+/** Bound an outgoing record to at most 16 KiB of source bytes. */
+// local
+/** @param {string} data @param {bigint} off @returns {bigint} */
+function acr_tls__tlsChunkEnd(data, off) {
+  const end = al_wrap((off + 16384n));
+  if ((end < al_len(data))) {
+    return end;
+  } else {
+    return al_len(data);
+  }
+}
+
+/** Send a handshake message in one or more encrypted TLS records, returning the next sequence. */
+// local
+/** @param {bigint} fd @param {string} key @param {string} iv @param {AcrTls__Word64} seq @param {string} msg @param {bigint} off @caps !io @returns {(AcrTls__Word64 | null)} */
+function acr_tls__tlsWriteHs(fd, key, iv, seq, msg, off) {
+  if ((off === al_len(msg))) {
+    return seq;
+  } else {
+    const end = acr_tls__tlsChunkEnd(msg, off);
+    if ((acr_tls__tlsWriteEnc(fd, key, iv, seq, 22n, al_sub(msg, off, end)) === null)) {
+      return null;
+    } else {
+      return acr_tls__tlsWriteHs(fd, key, iv, acr_tls__tlsSeqNext(seq), msg, end);
+    }
+  }
+}
+
+/** Close an unsuccessful handshake exactly once and return failure to its owner. */
+// local
+/** @template R @param {bigint} fd @caps !io @returns {(R | null)} */
+function acr_tls__tlsAbort(fd) {
+  acrTcpClose(fd);
+  return null;
 }
 
 /** Build ClientHello handshake message. */
 // local
-/** @param {string} random @param {string} pubKey */
+/** @param {string} random @param {string} pubKey @returns {string} */
 function acr_tls__tlsBuildClientHello(random, pubKey) {
   const ciphers = (acr_tls__bytesU16Be(2n) + bytesByte(19n) + bytesByte(3n));
   const comp = (bytesByte(1n) + bytesByte(0n));
@@ -1491,7 +2037,7 @@ function acr_tls__tlsBuildClientHello(random, pubKey) {
 
 /** Build ServerHello handshake message. */
 // local
-/** @param {string} random @param {string} pubKey @param {string} sessionId */
+/** @param {string} random @param {string} pubKey @param {string} sessionId @returns {string} */
 function acr_tls__tlsBuildServerHello(random, pubKey, sessionId) {
   const extVer = (acr_tls__bytesU16Be(43n) + acr_tls__bytesU16Be(2n) + bytesByte(3n) + bytesByte(4n));
   const extKs = (acr_tls__bytesU16Be(51n) + acr_tls__bytesU16Be(36n) + acr_tls__bytesU16Be(29n) + acr_tls__bytesU16Be(32n) + pubKey);
@@ -1500,146 +2046,138 @@ function acr_tls__tlsBuildServerHello(random, pubKey, sessionId) {
   return (bytesByte(2n) + acr_tls__bytesU24Be(al_len(shBody)) + shBody);
 }
 
-/** Parse ServerHello to extract X25519 public key (fully bounds-checked). */
+/** Parse a vector of TLS extensions into a duplicate-free map of its raw contents. */
 // local
-/** @param {string} sh */
-function acr_tls__tlsParseServerHello(sh) {
-  const slen = al_len(sh);
-  if (((slen < 4n) || (!(al_at(sh, 0n) === 2n)))) {
+/** @param {string} s @param {bigint} off @param {bigint} end @param {ReadonlyMap<bigint, string>} out @returns {(ReadonlyMap<bigint, string> | null)} */
+function acr_tls__tlsExtensions(s, off, end, out) {
+  if ((off === end)) {
+    return out;
+  } else if ((al_wrap((off + 4n)) > end)) {
     return null;
   } else {
-    const blen = acr_tls__u24BeAt(sh, 1n);
-    if ((al_wrap((4n + blen)) > slen)) {
+    const tag = acr_tls__u16BeAt(s, off);
+    const start = al_wrap((off + 4n));
+    const next = al_wrap((start + acr_tls__u16BeAt(s, al_wrap((off + 2n)))));
+    if (((next > end) || out.has(tag))) {
       return null;
     } else {
-      const b = al_sub(sh, 4n, al_wrap((4n + blen)));
-      const bn = al_len(b);
-      if ((bn < 40n)) {
-        return null;
-      } else {
-        const sidLen = al_at(b, 34n);
-        const off = al_wrap((38n + sidLen));
-        if ((al_wrap((off + 2n)) > bn)) {
-          return null;
-        } else {
-          const extLen = acr_tls__u16BeAt(b, off);
-          const estart = al_wrap((off + 2n));
-          const eend = al_wrap((estart + extLen));
-          if ((eend > bn)) {
-            return null;
-          } else {
-            const __nl = ((__nl, i) => {
-              if ((i >= eend)) {
-                return null;
-              } else if ((al_wrap((i + 4n)) > eend)) {
-                return null;
-              } else {
-                const etype = acr_tls__u16BeAt(b, i);
-                const elen = acr_tls__u16BeAt(b, al_wrap((i + 2n)));
-                const eoff = al_wrap((i + 4n));
-                if ((al_wrap((eoff + elen)) > eend)) {
-                  return null;
-                } else if ((etype === 51n)) {
-                  if ((elen < 4n)) {
-                    return null;
-                  } else {
-                    const klen = acr_tls__u16BeAt(b, al_wrap((eoff + 2n)));
-                    if ((al_wrap((al_wrap((eoff + 4n)) + klen)) > al_wrap((eoff + elen)))) {
-                      return null;
-                    } else {
-                      return al_sub(b, al_wrap((eoff + 4n)), al_wrap((al_wrap((eoff + 4n)) + klen)));
-                    }
-                  }
-                } else {
-                  return __nl(__nl, al_wrap((eoff + elen)));
-                }
-              }
-            });
-            return __nl(__nl, estart);
-          }
-        }
-      }
+      return acr_tls__tlsExtensions(s, next, end, mapPut(out, tag, al_sub(s, start, next)));
     }
   }
 }
 
-/** Parse ClientHello to extract X25519 public key (bounds-checked). */
+/** Read the extension vector only when it consumes the remainder of the enclosing message. */
 // local
-/** @param {string} ch */
+/** @param {string} s @param {bigint} off @returns {(ReadonlyMap<bigint, string> | null)} */
+function acr_tls__tlsExtAt(s, off) {
+  const start = al_wrap((off + 2n));
+  if (((start > al_len(s)) || (!(acr_tls__u16BeAt(s, off) === al_wrap((al_len(s) - start)))))) {
+    return null;
+  } else {
+    return acr_tls__tlsExtensions(s, start, al_len(s), new Map());
+  }
+}
+
+/** Scan aligned big-endian identifiers in a vector that has already been bounds checked. */
+// local
+/** @param {string} s @param {bigint} off @param {bigint} end @param {bigint} code @returns {boolean} */
+function acr_tls__tlsU16Member(s, off, end, code) {
+  return (
+    (off < end)
+      ? (
+        (acr_tls__u16BeAt(s, off) === code)
+          ? true
+          : acr_tls__tlsU16Member(s, al_wrap((off + 2n)), end, code)
+      )
+      : null
+  );
+}
+
+/** Validate a one- or two-byte length prefixed vector of identifiers and check membership. */
+// local
+/** @param {string} wire @param {bigint} prefix @param {bigint} id @returns {boolean} */
+function acr_tls__tlsIdOffered(wire, prefix, id) {
+  const n = al_len(wire);
+  return (
+    (n >= al_wrap((prefix + 2n)))
+      ? (
+        ((al_wrap((n - prefix)) & 1n) === 0n)
+          ? (
+            (((prefix === 1n) ? al_at(wire, 0n) : acr_tls__u16BeAt(wire, 0n)) === al_wrap((n - prefix)))
+              ? acr_tls__tlsU16Member(wire, prefix, n, id)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Select a correctly sized X25519 share only after validating the entire key_share vector. */
+// local
+/** @param {string} s @param {bigint} off @param {string} pub @param {ReadonlyMap<bigint, boolean>} seen @returns {(string | null)} */
+function acr_tls__tlsChShare(s, off, pub, seen) {
+  const end = al_len(s);
+  const start = al_wrap((off + 4n));
+  if ((off === end)) {
+    if (al_equal(pub, "")) {
+      return null;
+    } else {
+      return pub;
+    }
+  } else if ((start > end)) {
+    return null;
+  } else {
+    const group = acr_tls__u16BeAt(s, off);
+    const n = acr_tls__u16BeAt(s, al_wrap((off + 2n)));
+    const next = al_wrap((start + n));
+    if (((next > end) || (n === 0n) || seen.has(group) || ((group === 29n) && (!(n === 32n))))) {
+      return null;
+    } else {
+      return acr_tls__tlsChShare(s, next, ((group === 29n) ? al_sub(s, start, next) : pub), mapPut(seen, group, true));
+    }
+  }
+}
+
+/** Parse the TLS 1.3 ClientHello profile and retain its compatibility-mode session ID. */
+// local
+/** @param {string} ch @returns {([string, string] | null)} */
 function acr_tls__tlsParseClientHello(ch) {
-  const clen = al_len(ch);
-  if (((clen < 4n) || (!(al_at(ch, 0n) === 1n)))) {
+  if (((al_len(ch) < 45n) || (!(acr_tls__u16BeAt(ch, 4n) === 771n)))) {
     return null;
   } else {
-    const blen = acr_tls__u24BeAt(ch, 1n);
-    if ((al_wrap((4n + blen)) > clen)) {
+    const sidLen = al_at(ch, 38n);
+    const off = al_wrap((39n + sidLen));
+    const csStart = al_wrap((off + 2n));
+    if (((sidLen > 32n) || (csStart > al_len(ch)))) {
       return null;
     } else {
-      const b = al_sub(ch, 4n, al_wrap((4n + blen)));
-      const bn = al_len(b);
-      if ((bn < 38n)) {
+      const csLen = acr_tls__u16BeAt(ch, off);
+      const cm = al_wrap((csStart + csLen));
+      if (((csLen < 2n) ||
+        ((csLen & 1n) === 1n) ||
+        (al_wrap((cm + 4n)) > al_len(ch)) ||
+        (!(al_truthy(acr_tls__tlsU16Member(ch, csStart, cm, 4867n)))) ||
+        (!(acr_tls__u16BeAt(ch, cm) === 256n)))) {
         return null;
       } else {
-        const sidLen = al_at(b, 34n);
-        const off = al_wrap((35n + sidLen));
-        if ((al_wrap((off + 2n)) > bn)) {
+        const ext = acr_tls__tlsExtAt(ch, al_wrap((cm + 2n)));
+        if (((ext === null) ||
+          (!(al_truthy(acr_tls__tlsIdOffered(al_map_get_or(ext, 43n, ""), 1n, 772n)))) ||
+          (!(al_truthy(acr_tls__tlsIdOffered(al_map_get_or(ext, 10n, ""), 2n, 29n)))) ||
+          (!(al_truthy(acr_tls__tlsIdOffered(al_map_get_or(ext, 13n, ""), 2n, 2055n)))))) {
           return null;
         } else {
-          const csLen = acr_tls__u16BeAt(b, off);
-          const off_2 = al_wrap((al_wrap((off + 2n)) + csLen));
-          if ((al_wrap((off_2 + 1n)) > bn)) {
+          const shares = al_map_get_or(ext, 51n, "");
+          const pub = (
+            ((al_len(shares) >= 2n) && (acr_tls__u16BeAt(shares, 0n) === al_wrap((al_len(shares) - 2n))))
+              ? acr_tls__tlsChShare(shares, 2n, "", new Map())
+              : null
+          );
+          if ((pub === null)) {
             return null;
           } else {
-            const cmLen = al_at(b, off_2);
-            const off_3 = al_wrap((al_wrap((off_2 + 1n)) + cmLen));
-            if ((al_wrap((off_3 + 2n)) > bn)) {
-              return null;
-            } else {
-              const extLen = acr_tls__u16BeAt(b, off_3);
-              const estart = al_wrap((off_3 + 2n));
-              const eend = al_wrap((estart + extLen));
-              if ((eend > bn)) {
-                return null;
-              } else {
-                const __nl = ((__nl, i) => {
-                  if ((i >= eend)) {
-                    return null;
-                  } else if ((al_wrap((i + 4n)) > eend)) {
-                    return null;
-                  } else {
-                    const etype = acr_tls__u16BeAt(b, i);
-                    const elen = acr_tls__u16BeAt(b, al_wrap((i + 2n)));
-                    const eoff = al_wrap((i + 4n));
-                    if ((al_wrap((eoff + elen)) > eend)) {
-                      return null;
-                    } else if ((etype === 51n)) {
-                      const si = al_wrap((eoff + 2n));
-                      const __nl_2 = ((__nl_2, j) => {
-                        if ((j >= al_wrap((eoff + elen)))) {
-                          return null;
-                        } else if ((al_wrap((j + 4n)) > eend)) {
-                          return null;
-                        } else {
-                          const grp = acr_tls__u16BeAt(b, j);
-                          const klen = acr_tls__u16BeAt(b, al_wrap((j + 2n)));
-                          if ((al_wrap((al_wrap((j + 4n)) + klen)) > eend)) {
-                            return null;
-                          } else if ((grp === 29n)) {
-                            return al_sub(b, al_wrap((j + 4n)), al_wrap((al_wrap((j + 4n)) + klen)));
-                          } else {
-                            return __nl_2(__nl_2, al_wrap((al_wrap((j + 4n)) + klen)));
-                          }
-                        }
-                      });
-                      return __nl_2(__nl_2, si);
-                    } else {
-                      return __nl(__nl, al_wrap((eoff + elen)));
-                    }
-                  }
-                });
-                return __nl(__nl, estart);
-              }
-            }
+            return cons(pub, al_sub(ch, 39n, off));
           }
         }
       }
@@ -1647,25 +2185,110 @@ function acr_tls__tlsParseClientHello(ch) {
   }
 }
 
-/** Extract session ID from ClientHello (bounds-checked). */
+/** Require the offered TLS version, cipher and group; this client sent an empty legacy session ID. */
 // local
-/** @param {string} ch */
-function acr_tls__tlsParseChSessionId(ch) {
-  if ((al_len(ch) < 39n)) {
-    return "";
+/** @param {string} sh @returns {(string | null)} */
+function acr_tls__tlsParseServerHello(sh) {
+  if (((al_len(sh) < 44n) ||
+    (!(acr_tls__u16BeAt(sh, 4n) === 771n)) ||
+    (!(al_at(sh, 38n) === 0n)) ||
+    (!(acr_tls__u16BeAt(sh, 39n) === 4867n)) ||
+    (!(al_at(sh, 41n) === 0n)))) {
+    return null;
   } else {
-    const b = al_sub(ch, 4n, al_len(ch));
-    const sidLen = al_at(b, 34n);
-    if (((sidLen === 0n) || (al_wrap((35n + sidLen)) > al_len(b)))) {
-      return "";
+    const ext = acr_tls__tlsExtAt(sh, 42n);
+    if (((ext === null) ||
+      (!(al_len(ext) === 2n)) ||
+      (!(al_equal(al_map_get_or(ext, 43n, ""), acr_tls__bytesU16Be(772n)))))) {
+      return null;
     } else {
-      return al_sub(b, 35n, al_wrap((35n + sidLen)));
+      const share = al_map_get_or(ext, 51n, "");
+      if (((al_len(share) === 36n) &&
+        (acr_tls__u16BeAt(share, 0n) === 29n) &&
+        (acr_tls__u16BeAt(share, 2n) === 32n))) {
+        return al_sub(share, 4n, 36n);
+      } else {
+        return null;
+      }
     }
   }
+}
+
+/** Derive the TLS shared secret only from a nonzero X25519 result, checked over all 32 bytes. */
+// local
+/** @param {string} priv @param {string} peer @returns {(string | null)} */
+function acr_tls__tlsSharedSecret(priv, peer) {
+  const shared = acr_tls__x25519Scalarmult(priv, peer);
+  if (al_truthy(acr_tls__bytesCtEq(shared, acr_tls__zeroKey()))) {
+    return null;
+  } else {
+    return shared;
+  }
+}
+
+/** Check profile invariants without sockets, random inputs, or unreproducible sequence counts. */
+/** @returns {boolean} */
+function acr_tls__acrTlsSelfCheck() {
+  const last = acr_tls__makeWord64(4294967295n, 4294967294n);
+  const spent = acr_tls__tlsSeqNext(last);
+  const carry = acr_tls__tlsSeqNext(acr_tls__makeWord64(0n, 4294967295n));
+  const pad = (bytesByte(0n) + "abc" + bytesByte(23n) + acr_tls__zeroBytes(5n));
+  const inner = acr_tls__tlsStripInner(pad, al_wrap((al_len(pad) - 1n)));
+  const priv = ("abcd" + acr_tls__zeroBytes(28n));
+  return (
+    al_truthy(acr_tls__tlsRecordHeaderOk(acr_tls__tlsHeader(22n, 16384n)))
+      ? (
+        (!(al_truthy(acr_tls__tlsRecordHeaderOk(acr_tls__tlsHeader(22n, 16385n)))))
+          ? (
+            al_truthy(acr_tls__tlsRecordHeaderOk(acr_tls__tlsHeader(23n, 16640n)))
+              ? (
+                (!(al_truthy(acr_tls__tlsRecordHeaderOk(acr_tls__tlsHeader(23n, 16641n)))))
+                  ? (
+                    (!(al_truthy(acr_tls__tlsRecordHeaderOk(acr_tls__tlsHeader(23n, 16n)))))
+                      ? (
+                        al_truthy(acr_tls__tlsSeqOk(last))
+                          ? (
+                            al_bool((!al_truthy(acr_tls__tlsSeqOk(spent)))) &&
+                            (
+                              al_equal(acr_tls__word64Be(carry), (acr_tls__bytesU32Be(1n) + acr_tls__bytesU32Be(0n))) &&
+                              (
+                                al_bool((!(inner === null))) &&
+                                (
+                                  al_bool((head(inner) === 23n)) &&
+                                  (
+                                    al_equal(tail(inner), (bytesByte(0n) + "abc")) &&
+                                    (
+                                      al_bool((acr_tls__tlsStripInner(acr_tls__zeroBytes(16n), 15n) === null)) &&
+                                      (
+                                        al_bool((acr_tls__tlsStripInner(bytesByte(20n), 0n) === null)) &&
+                                        (
+                                          al_bool((acr_tls__tlsSharedSecret(priv, acr_tls__zeroKey()) === null)) &&
+                                          al_bool((acr_tls__tlsSharedSecret(priv, (bytesByte(1n) + acr_tls__zeroBytes(31n))) === null))
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Build EncryptedExtensions (empty). */
 // local
+/** @returns {string} */
 function acr_tls__tlsBuildEe() {
   const body = acr_tls__bytesU16Be(0n);
   return (bytesByte(8n) + acr_tls__bytesU24Be(al_len(body)) + body);
@@ -1673,7 +2296,7 @@ function acr_tls__tlsBuildEe() {
 
 /** Build Certificate message. */
 // local
-/** @param {string} certDer */
+/** @param {string} certDer @returns {string} */
 function acr_tls__tlsBuildCert(certDer) {
   const entry = (acr_tls__bytesU24Be(al_len(certDer)) + certDer + acr_tls__bytesU16Be(0n));
   const clist = (bytesByte(0n) + acr_tls__bytesU24Be(al_len(entry)) + entry);
@@ -1682,18 +2305,9 @@ function acr_tls__tlsBuildCert(certDer) {
 
 /** Build CertificateVerify message. */
 // local
-/** @param {string} seed @param {string} th */
+/** @param {string} seed @param {string} th @returns {string} */
 function acr_tls__tlsBuildCv(seed, th) {
-  const ctx = (acr_tls__bytesFromList((() => {
-    const __nl = ((__nl, i, acc) => {
-      if ((i >= 64n)) {
-        return reverse(acc);
-      } else {
-        return __nl(__nl, al_wrap((i + 1n)), cons(32n, acc));
-      }
-    });
-    return __nl(__nl, 0n, null);
-  })()) + "TLS 1.3, server CertificateVerify" + bytesByte(0n) + th);
+  const ctx = acr_tls__tlsCvContext(th);
   const sig = acr_tls__ed25519Sign(seed, ctx);
   const body = (bytesByte(8n) + bytesByte(7n) + acr_tls__bytesU16Be(al_len(sig)) + sig);
   return (bytesByte(15n) + acr_tls__bytesU24Be(al_len(body)) + body);
@@ -1701,45 +2315,41 @@ function acr_tls__tlsBuildCv(seed, th) {
 
 /** Build Finished message. */
 // local
-/** @param {string} baseKey @param {string} th */
+/** @param {string} baseKey @param {string} th @returns {string} */
 function acr_tls__tlsBuildFinished(baseKey, th) {
   const verify = acr_tls__tls13FinishedVerify(baseKey, th);
   return (bytesByte(20n) + acr_tls__bytesU24Be(al_len(verify)) + verify);
 }
 
-/** Internal TLS 1.3 client connector with optional 32-byte pinned Ed25519 public key ("" disables pin). */
+/** Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys. */
 // local
-/** @param {string} host @param {bigint} port @param {string} pinPub @param {bigint} timeoutMs @caps (!io !fs-ro) */
+/** @param {string} host @param {bigint} port @param {string} pinPub @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
 function acr_tls__tlsConnectImpl(host, port, pinPub, timeoutMs) {
   const fd = acrTcpConnect(host, port, timeoutMs);
   if ((fd === null)) {
     return null;
   } else {
-    const priv = acr_tls__randomBytes(32n);
+    const priv = acr_tls__random32();
     const pub = acr_tls__x25519Base(priv);
-    const cr = acr_tls__randomBytes(32n);
-    const ch = acr_tls__tlsBuildClientHello(cr, pub);
+    const ch = acr_tls__tlsBuildClientHello(acr_tls__random32(), pub);
     const wr = acr_tls__tlsWriteRecord(fd, 22n, ch);
-    const rec = acr_tls__tlsReadRecord(fd, timeoutMs);
-    if ((rec === null)) {
-      const _ = acrTcpClose(fd);
-      return null;
+    const rec = (
+      (wr === null)
+        ? null
+        : acr_tls__tlsReadHs(fd, timeoutMs, "", "", acr_tls__tlsSeqZero(), "", 2n, true)
+    );
+    if (((rec === null) || (!(al_equal(al_at(rec, 1n), ""))))) {
+      return acr_tls__tlsAbort(fd);
     } else {
-      const sh = tail(rec);
+      const sh = al_at(rec, 0n);
       const spub = acr_tls__tlsParseServerHello(sh);
-      if (((spub === null) || (!(al_len(spub) === 32n)))) {
-        const _ = acrTcpClose(fd);
-        return null;
+      const shared = ((spub === null) ? null : acr_tls__tlsSharedSecret(priv, spub));
+      if ((shared === null)) {
+        return acr_tls__tlsAbort(fd);
       } else {
-        const shared = acr_tls__x25519Scalarmult(priv, spub);
-        if (al_truthy(acr_tls__bytesCtEq(shared, acr_tls__zeroBytes(32n)))) {
-          const _ = acrTcpClose(fd);
-          return null;
-        } else {
-          const hh = sha256((ch + sh));
-          const hk = acr_tls__tls13DeriveHsSecrets(shared, hh);
-          return acr_tls__tlsClientProcessHs(fd, hk, ch, sh, pinPub, timeoutMs);
-        }
+        const tr = (ch + sh);
+        const hk = acr_tls__tls13DeriveHsSecrets(shared, sha256(tr));
+        return acr_tls__tlsClientProcessHs(fd, hk, tr, pinPub, timeoutMs);
       }
     }
   }
@@ -1749,7 +2359,7 @@ function acr_tls__tlsConnectImpl(host, port, pinPub, timeoutMs) {
  * Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
  * Verifies X.509 SPKI key equality against expected-pub AND RFC 8446 CertificateVerify + Finished.
  */
-/** @param {string} host @param {bigint} port @param {string} expectedPub @param {bigint} timeoutMs @caps (!io !fs-ro) */
+/** @param {string} host @param {bigint} port @param {string} expectedPub @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
 function acr_tls__acrTlsConnectPinned(host, port, expectedPub, timeoutMs) {
   if ((!(al_len(expectedPub) === 32n))) {
     return null;
@@ -1762,14 +2372,14 @@ function acr_tls__acrTlsConnectPinned(host, port, expectedPub, timeoutMs) {
  * Establish TLS 1.3 connection verifying CertificateVerify + Finished without a PKI root pin.
  * Use acr-tls-connect-pinned when authenticating a specific server identity.
  */
-/** @param {string} host @param {bigint} port @param {bigint} timeoutMs @caps (!io !fs-ro) */
+/** @param {string} host @param {bigint} port @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
 function acr_tls__acrTlsConnect(host, port, timeoutMs) {
   return acr_tls__tlsConnectImpl(host, port, "", timeoutMs);
 }
 
 /** Parse one ASN.1 DER TLV at buf[off..end), returning (list tag val-start val-end next-off) or nil. */
 // local
-/** @param {string} buf @param {bigint} off @param {bigint} end */
+/** @param {string} buf @param {bigint} off @param {bigint} end @returns {(readonly bigint[] | null)} */
 function acr_tls__derReadTlv(buf, off, end) {
   if ((al_wrap((off + 2n)) > end)) {
     return null;
@@ -1834,11 +2444,11 @@ function acr_tls__derSkipN(buf, off, end, n) {
 
 /** Extract Ed25519 32-byte public key structurally from X.509 Certificate -> TBSCertificate -> SubjectPublicKeyInfo. */
 // local
-/** @param {string} certDer */
+/** @param {string} certDer @returns {(string | null)} */
 function acr_tls__tlsExtractCertEd25519Pub(certDer) {
   const n = al_len(certDer);
   const cTlv = acr_tls__derReadTlv(certDer, 0n, n);
-  if (((cTlv === null) || (!(nth(0n, cTlv) === 48n)))) {
+  if (((cTlv === null) || (!(nth(0n, cTlv) === 48n)) || (!(nth(3n, cTlv) === n)))) {
     return null;
   } else {
     const tbs = acr_tls__derReadTlv(certDer, nth(1n, cTlv), nth(2n, cTlv));
@@ -1870,6 +2480,8 @@ function acr_tls__tlsExtractCertEd25519Pub(certDer) {
               const bsEnd = nth(2n, bs);
               if (((oidTlv === null) ||
                 (!(nth(0n, oidTlv) === 6n)) ||
+                (!(nth(3n, oidTlv) === nth(2n, alg))) ||
+                (!(nth(3n, bs) === nth(2n, spki))) ||
                 (!(al_equal(al_sub(certDer, nth(1n, oidTlv), nth(2n, oidTlv)), bytesConcat([bytesByte(43n), bytesByte(101n), bytesByte(112n)])))) ||
                 (!(al_wrap((bsEnd - bsStart)) === 33n)) ||
                 (!(al_at(certDer, bsStart) === 0n)))) {
@@ -1886,47 +2498,71 @@ function acr_tls__tlsExtractCertEd25519Pub(certDer) {
 }
 
 /** Public helper returning the 32-byte Ed25519 SPKI public key from an X.509 DER certificate (or nil). */
-/** @param {string} certDer */
+/** @param {string} certDer @returns {(string | null)} */
 function acr_tls__acrTlsCertPubkey(certDer) {
   return acr_tls__tlsExtractCertEd25519Pub(certDer);
 }
 
-/** Extract leaf certificate DER bytes from a TLS Certificate handshake message. */
+/** Check each CertificateEntry length and extension vector without treating the chain as PKI trust. */
 // local
-/** @param {string} msg */
-function acr_tls__tlsExtractLeafCert(msg) {
-  const n = al_len(msg);
-  if ((n < 11n)) {
+/** @param {string} msg @param {bigint} i @param {bigint} end @returns {boolean} */
+function acr_tls__tlsCertEntriesOk(msg, i, end) {
+  if ((i === end)) {
+    return true;
+  } else if ((al_wrap((i + 5n)) > end)) {
     return null;
   } else {
-    const certLen = acr_tls__u24BeAt(msg, 8n);
-    if ((al_wrap((11n + certLen)) > n)) {
-      return null;
-    } else {
-      return al_sub(msg, 11n, al_wrap((11n + certLen)));
-    }
+    const n = acr_tls__u24BeAt(msg, i);
+    const ext = al_wrap((al_wrap((i + 3n)) + n));
+    const off = al_wrap((ext + 2n));
+    return (
+      (n > 0n)
+        ? (
+          (off <= end)
+            ? (() => {
+              const next = al_wrap((off + acr_tls__u16BeAt(msg, ext)));
+              return (
+                (next <= end)
+                  ? (
+                    (!(acr_tls__tlsExtensions(msg, off, next, new Map()) === null))
+                      ? acr_tls__tlsCertEntriesOk(msg, next, end)
+                      : null
+                  )
+                  : null
+              );
+            })()
+            : null
+        )
+        : null
+    );
   }
 }
 
-/** Build CertificateVerify context bytes for signature verification. */
+/** Extract leaf DER only from a well-framed server Certificate with an empty request context. */
 // local
-/** @param {string} thHash */
+/** @param {string} msg @returns {(string | null)} */
+function acr_tls__tlsExtractLeafCert(msg) {
+  const n = al_len(msg);
+  if (((n >= 14n) &&
+    (al_at(msg, 4n) === 0n) &&
+    (acr_tls__u24BeAt(msg, 5n) === al_wrap((n - 8n))) &&
+    al_truthy(acr_tls__tlsCertEntriesOk(msg, 8n, n)))) {
+    return al_sub(msg, 11n, al_wrap((11n + acr_tls__u24BeAt(msg, 8n))));
+  } else {
+    return null;
+  }
+}
+
+/** Bind the Ed25519 signature to the RFC 8446 server context and handshake hash. */
+// local
+/** @param {string} thHash @returns {string} */
 function acr_tls__tlsCvContext(thHash) {
-  return (acr_tls__bytesFromList((() => {
-    const __nl = ((__nl, i, acc) => {
-      if ((i >= 64n)) {
-        return reverse(acc);
-      } else {
-        return __nl(__nl, al_wrap((i + 1n)), cons(32n, acc));
-      }
-    });
-    return __nl(__nl, 0n, null);
-  })()) + "TLS 1.3, server CertificateVerify" + bytesByte(0n) + thHash);
+  return ("                                                                " + "TLS 1.3, server CertificateVerify" + bytesByte(0n) + thHash);
 }
 
 /** Parse and verify CertificateVerify message; returns t if valid, nil otherwise. */
 // local
-/** @param {string} msg @param {string} certPub @param {string} transcript */
+/** @param {string} msg @param {string} certPub @param {string} transcript @returns {boolean} */
 function acr_tls__tlsVerifyCv(msg, certPub, transcript) {
   if ((al_len(msg) < 8n)) {
     return null;
@@ -1938,7 +2574,7 @@ function acr_tls__tlsVerifyCv(msg, certPub, transcript) {
       return null;
     } else if ((!(sigLen === 64n))) {
       return null;
-    } else if ((al_len(msg) < al_wrap((8n + sigLen)))) {
+    } else if ((!(al_len(msg) === al_wrap((8n + sigLen))))) {
       return null;
     } else {
       const sig = al_sub(msg, 8n, al_wrap((8n + sigLen)));
@@ -1949,140 +2585,128 @@ function acr_tls__tlsVerifyCv(msg, certPub, transcript) {
 }
 
 /**
- * Parse handshake messages, authenticating Certificate (plus optional pubkey pin), CertificateVerify, and Finished.
- * Returns (list 'done full-tr) | (list 'more tr remaining seen-cert seen-cv cert-pub) | 'err.
+ * Read EncryptedExtensions, Certificate, CertificateVerify and Finished in exactly that order.
+ * Each complete message is hashed once, regardless of where records split or coalesce it.
  */
 // local
-/** @param {string} buf @param {bigint} off @param {string} tr @param {string} sHs @param {string} pinPub @param {boolean} seenCert @param {boolean} seenCv @param {string} certPub */
-function acr_tls__tlsClientConsumeHs(buf, off, tr, sHs, pinPub, seenCert, seenCv, certPub) {
-  const n = al_len(buf);
-  if ((off >= n)) {
-    return [sym("more"), tr, "", seenCert, seenCv, certPub];
-  } else if ((al_wrap((off + 4n)) > n)) {
-    return [sym("more"), tr, al_sub(buf, off, n), seenCert, seenCv, certPub];
+/** @param {bigint} fd @param {ReadonlyMap<string, string>} hk @param {string} tr @param {string} pin @param {bigint} timeoutMs @param {bigint} expected @param {AcrTls__Word64} seq @param {string} buf @param {string} pub @caps !io @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsClientFlight(fd, hk, tr, pin, timeoutMs, expected, seq, buf, pub) {
+  const part = acr_tls__tlsReadHs(fd, timeoutMs, hk.get(sym("s-key")), hk.get(sym("s-iv")), seq, buf, expected, true);
+  if ((part === null)) {
+    return acr_tls__tlsAbort(fd);
   } else {
-    const ht = al_at(buf, off);
-    const mlen = al_wrap((al_wrap((al_at(buf, al_wrap((off + 1n))) << 16n)) + al_wrap((al_wrap((al_at(buf, al_wrap((off + 2n))) << 8n)) + al_at(buf, al_wrap((off + 3n)))))));
-    const end = al_wrap((al_wrap((off + 4n)) + mlen));
-    if ((end > n)) {
-      return [sym("more"), tr, al_sub(buf, off, n), seenCert, seenCv, certPub];
-    } else {
-      const msg = al_sub(buf, off, end);
-      if ((ht === 11n)) {
-        const leaf = acr_tls__tlsExtractLeafCert(msg);
-        const pub = ((leaf === null) ? null : acr_tls__tlsExtractCertEd25519Pub(leaf));
-        if (((pub === null) || ((al_len(pinPub) > 0n) && (!(al_truthy(acr_tls__bytesCtEq(pub, pinPub))))))) {
-          return sym("err");
-        } else {
-          return acr_tls__tlsClientConsumeHs(buf, end, (tr + msg), sHs, pinPub, true, seenCv, pub);
-        }
-      } else if ((ht === 15n)) {
-        if ((!al_truthy(seenCert))) {
-          return sym("err");
-        } else if ((!(al_truthy(acr_tls__tlsVerifyCv(msg, certPub, tr))))) {
-          return sym("err");
-        } else {
-          return acr_tls__tlsClientConsumeHs(buf, end, (tr + msg), sHs, pinPub, seenCert, true, certPub);
-        }
-      } else if ((ht === 20n)) {
-        if (((!al_truthy(seenCert)) || (!al_truthy(seenCv)))) {
-          return sym("err");
-        } else {
-          const expected = acr_tls__tls13FinishedVerify(sHs, sha256(tr));
-          const got = al_sub(msg, 4n, al_len(msg));
-          if (al_truthy(acr_tls__bytesCtEq(got, expected))) {
-            return [sym("done"), (tr + msg)];
-          } else {
-            return sym("err");
-          }
-        }
+    const msg = al_at(part, 0n);
+    const rest = al_at(part, 1n);
+    const next = al_at(part, 2n);
+    if ((expected === 8n)) {
+      const ext = acr_tls__tlsExtAt(msg, 4n);
+      if (((ext === null) || (!al_truthy(acr_tls__tlsEeValid(ext))))) {
+        return acr_tls__tlsAbort(fd);
       } else {
-        return acr_tls__tlsClientConsumeHs(buf, end, (tr + msg), sHs, pinPub, seenCert, seenCv, certPub);
+        return acr_tls__tlsClientFlight(fd, hk, (tr + msg), pin, timeoutMs, 11n, next, rest, "");
       }
+    } else if ((expected === 11n)) {
+      const der = acr_tls__tlsExtractLeafCert(msg);
+      const key = ((der === null) ? null : acr_tls__tlsExtractCertEd25519Pub(der));
+      if (((key === null) || ((!(al_equal(pin, ""))) && (!(al_truthy(acr_tls__bytesCtEq(key, pin))))))) {
+        return acr_tls__tlsAbort(fd);
+      } else {
+        return acr_tls__tlsClientFlight(fd, hk, (tr + msg), pin, timeoutMs, 15n, next, rest, key);
+      }
+    } else if ((expected === 15n)) {
+      if (al_truthy(acr_tls__tlsVerifyCv(msg, pub, tr))) {
+        return acr_tls__tlsClientFlight(fd, hk, (tr + msg), pin, timeoutMs, 20n, next, rest, pub);
+      } else {
+        return acr_tls__tlsAbort(fd);
+      }
+    } else if ((expected === 20n)) {
+      if ((al_equal(rest, "") && al_truthy(acr_tls__tlsFinishedOk(msg, hk.get(sym("s-hs")), sha256(tr))))) {
+        return acr_tls__tlsClientSendFinished(fd, hk, sha256((tr + msg)));
+      } else {
+        return acr_tls__tlsAbort(fd);
+      }
+    } else {
+      return acr_tls__tlsAbort(fd);
     }
   }
 }
 
-/** Tail-recursive client handshake record reader with server authentication state. */
+/** This ClientHello requests only the optional SNI acknowledgement or supported group hint in EE. */
 // local
-/** @param {bigint} fd @param {ReadonlyMap<unknown, unknown>} hk @param {string} sk @param {string} siv @param {string} sHs @param {string} pinPub @param {bigint} seq @param {string} tr @param {string} hsBuf @param {bigint} timeoutMs @param {boolean} seenCert @param {boolean} seenCv @param {string} certPub @caps !io */
-function acr_tls__tlsClientHsLoop(fd, hk, sk, siv, sHs, pinPub, seq, tr, hsBuf, timeoutMs, seenCert, seenCv, certPub) {
-  const rec = acr_tls__tlsReadRecord(fd, timeoutMs);
-  if ((rec === null)) {
-    const _ = acrTcpClose(fd);
-    return null;
+/** @param {ReadonlyMap<bigint, string>} ext @returns {boolean} */
+function acr_tls__tlsEeValid(ext) {
+  const sni = al_bool(ext.has(0n));
+  const groups = al_bool(ext.has(10n));
+  return (
+    (al_len(ext) === al_wrap(((al_truthy(sni) ? 1n : 0n) + (al_truthy(groups) ? 1n : 0n))))
+      ? (
+        ((!al_truthy(sni)) || al_equal(ext.get(0n), ""))
+          ? (
+            (!al_truthy(groups))
+              ? true
+              : (() => {
+                const ids = ext.get(10n);
+                const n = al_len(ids);
+                return (
+                  al_bool((n >= 4n)) &&
+                  (al_bool(((n & 1n) === 0n)) && al_bool((acr_tls__u16BeAt(ids, 0n) === al_wrap((n - 2n)))))
+                );
+              })()
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Finished is exactly one SHA-256 HMAC. Comparison always scans all 32 verify bytes. */
+// local
+/** @param {string} msg @param {string} key @param {string} th @returns {boolean} */
+function acr_tls__tlsFinishedOk(msg, key, th) {
+  return (
+    (al_len(msg) === 36n)
+      ? acr_tls__bytesCtEq(al_sub(msg, 4n, 36n), acr_tls__tls13FinishedVerify(key, th))
+      : null
+  );
+}
+
+/** Start the authenticated server flight with EncryptedExtensions, before accepting any certificate. */
+// local
+/** @param {bigint} fd @param {ReadonlyMap<string, string>} hk @param {string} tr @param {string} pin @param {bigint} timeoutMs @caps !io @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsClientProcessHs(fd, hk, tr, pin, timeoutMs) {
+  return acr_tls__tlsClientFlight(fd, hk, tr, pin, timeoutMs, 8n, acr_tls__tlsSeqZero(), "", "");
+}
+
+/** Install application traffic keys only after the expected Finished is verified. */
+// local
+/** @param {bigint} fd @param {ReadonlyMap<string, string>} ak @param {boolean} client @returns {AcrTls__TLSConnection} */
+function acr_tls__tlsAppConnection(fd, ak, client) {
+  return acr_tls__makeTlsconnection(
+    fd,
+    client,
+    ak.get(sym("c-key")),
+    ak.get(sym("c-iv")),
+    ak.get(sym("s-key")),
+    ak.get(sym("s-iv")),
+    acr_tls__tlsSeqZero(),
+    acr_tls__tlsSeqZero()
+  );
+}
+
+/** Send the client Finished before installing application keys. */
+// local
+/** @param {bigint} fd @param {ReadonlyMap<string, string>} hk @param {string} fh @caps !io @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsClientSendFinished(fd, hk, fh) {
+  const msg = acr_tls__tlsBuildFinished(hk.get(sym("c-hs")), fh);
+  if ((acr_tls__tlsWriteEnc(fd, hk.get(sym("c-key")), hk.get(sym("c-iv")), acr_tls__tlsSeqZero(), 22n, msg) === null)) {
+    return acr_tls__tlsAbort(fd);
   } else {
-    const ct = head(rec);
-    const body = tail(rec);
-    if ((ct === 20n)) {
-      return acr_tls__tlsClientHsLoop(fd, hk, sk, siv, sHs, pinPub, seq, tr, hsBuf, timeoutMs, seenCert, seenCv, certPub);
-    } else if ((ct === 23n)) {
-      const dec = acr_tls__tlsDecryptRecord(body, sk, siv, seq);
-      if ((dec === null)) {
-        const _ = acrTcpClose(fd);
-        return null;
-      } else {
-        const ict = head(dec);
-        const ibody = tail(dec);
-        if ((!(ict === 22n))) {
-          return acr_tls__tlsClientHsLoop(fd, hk, sk, siv, sHs, pinPub, al_wrap((seq + 1n)), tr, hsBuf, timeoutMs, seenCert, seenCv, certPub);
-        } else {
-          const combined = (hsBuf + ibody);
-          const st = acr_tls__tlsClientConsumeHs(combined, 0n, tr, sHs, pinPub, seenCert, seenCv, certPub);
-          if (al_eq(st, sym("err"))) {
-            const _ = acrTcpClose(fd);
-            return null;
-          } else if (al_eq(head(st), sym("done"))) {
-            return acr_tls__tlsClientSendFinished(fd, hk, nth(1n, st), timeoutMs);
-          } else {
-            return acr_tls__tlsClientHsLoop(fd, hk, sk, siv, sHs, pinPub, al_wrap((seq + 1n)), nth(1n, st), nth(2n, st), timeoutMs, nth(3n, st), nth(4n, st), nth(5n, st));
-          }
-        }
-      }
-    } else {
-      const _ = acrTcpClose(fd);
-      return null;
-    }
+    return acr_tls__tlsAppConnection(fd, acr_tls__tls13DeriveAppSecrets(hk.get(sym("hs-secret")), fh), true);
   }
 }
 
-/** Process server handshake (EncryptedExtensions, Certificate, CertVerify, Finished). */
-// local
-/** @param {bigint} fd @param {ReadonlyMap<unknown, unknown>} hk @param {string} ch @param {string} sh @param {string} pinPub @param {bigint} timeoutMs @caps !io */
-function acr_tls__tlsClientProcessHs(fd, hk, ch, sh, pinPub, timeoutMs) {
-  const sk = hk.get(sym("s-key"));
-  const siv = hk.get(sym("s-iv"));
-  const sHs = hk.get(sym("s-hs"));
-  return acr_tls__tlsClientHsLoop(fd, hk, sk, siv, sHs, pinPub, 0n, (ch + sh), "", timeoutMs, null, null, "");
-}
-
-/** Send client Finished and derive app keys (RFC 8446 §7.1: app hash is up to server Finished). */
-// local
-/** @param {bigint} fd @param {ReadonlyMap<unknown, unknown>} hk @param {string} transcript @param {bigint} timeoutMs @caps !io */
-function acr_tls__tlsClientSendFinished(fd, hk, transcript, timeoutMs) {
-  const cHs = hk.get(sym("c-hs"));
-  const cKey = hk.get(sym("c-key"));
-  const cIv = hk.get(sym("c-iv"));
-  const hsSecret = hk.get(sym("hs-secret"));
-  const wr1 = acr_tls__tlsWriteRecord(fd, 20n, bytesByte(1n));
-  const fh = sha256(transcript);
-  const cFin = acr_tls__tlsBuildFinished(cHs, fh);
-  const wr2 = acr_tls__tlsWriteEnc(fd, cKey, cIv, 0n, 22n, cFin);
-  const ak = acr_tls__tls13DeriveAppSecrets(hsSecret, fh);
-  return new Map([
-    [sym("fd"), fd],
-    [sym("c-key"), ak.get(sym("c-key"))],
-    [sym("c-iv"), ak.get(sym("c-iv"))],
-    [sym("s-key"), ak.get(sym("s-key"))],
-    [sym("s-iv"), ak.get(sym("s-iv"))],
-    [sym("c-seq"), 0n],
-    [sym("s-seq"), 0n],
-    [sym("role"), sym("client")]
-  ]);
-}
-
-/** Accept TLS 1.3 connection as server. Returns conn map or nil. */
-/** @param {bigint} lfd @param {string} certDer @param {string} privSeed @param {bigint} timeoutMs @caps (!io !fs-ro) */
+/** Accept one TLS 1.3 connection as server; handshake failure closes the accepted socket. */
+/** @param {bigint} lfd @param {string} certDer @param {string} privSeed @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
 function acr_tls__acrTlsAccept(lfd, certDer, privSeed, timeoutMs) {
   const fd = acrTcpAccept(lfd, timeoutMs);
   if ((fd === null)) {
@@ -2092,237 +2716,233 @@ function acr_tls__acrTlsAccept(lfd, certDer, privSeed, timeoutMs) {
   }
 }
 
-/** Perform server-side TLS 1.3 handshake on accepted fd. */
+/** Reassemble and validate ClientHello before deriving keys or writing the server flight. */
 // local
-/** @param {bigint} fd @param {string} certDer @param {string} privSeed @param {bigint} timeoutMs @caps (!io !fs-ro) */
-function acr_tls__tlsServerHs(fd, certDer, privSeed, timeoutMs) {
-  const rec = acr_tls__tlsReadRecord(fd, timeoutMs);
-  if ((rec === null)) {
-    const _ = acrTcpClose(fd);
-    return null;
+/** @param {bigint} fd @param {string} certDer @param {string} seed @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsServerHs(fd, certDer, seed, timeoutMs) {
+  const rec = acr_tls__tlsReadHs(fd, timeoutMs, "", "", acr_tls__tlsSeqZero(), "", 1n, null);
+  if (((rec === null) ||
+    (!(al_equal(al_at(rec, 1n), ""))) ||
+    (al_len(certDer) > 262131n) ||
+    (!(al_len(seed) === 32n)))) {
+    return acr_tls__tlsAbort(fd);
   } else {
-    const ch = tail(rec);
-    const cpub = acr_tls__tlsParseClientHello(ch);
-    if (((cpub === null) || (!(al_len(cpub) === 32n)))) {
-      const _ = acrTcpClose(fd);
-      return null;
+    const ch = al_at(rec, 0n);
+    const hello = acr_tls__tlsParseClientHello(ch);
+    if ((hello === null)) {
+      return acr_tls__tlsAbort(fd);
     } else {
-      const sid = acr_tls__tlsParseChSessionId(ch);
-      const priv = acr_tls__randomBytes(32n);
-      const pub = acr_tls__x25519Base(priv);
-      const sr = acr_tls__randomBytes(32n);
-      const sh = acr_tls__tlsBuildServerHello(sr, pub, sid);
-      const wr1 = acr_tls__tlsWriteRecord(fd, 22n, sh);
-      const wr2 = acr_tls__tlsWriteRecord(fd, 20n, bytesByte(1n));
-      const shared = acr_tls__x25519Scalarmult(priv, cpub);
-      if (al_truthy(acr_tls__bytesCtEq(shared, acr_tls__zeroBytes(32n)))) {
-        const _ = acrTcpClose(fd);
-        return null;
+      const priv = acr_tls__random32();
+      const shared = acr_tls__tlsSharedSecret(priv, head(hello));
+      if ((shared === null)) {
+        return acr_tls__tlsAbort(fd);
       } else {
-        const hh = sha256((ch + sh));
-        const hk = acr_tls__tls13DeriveHsSecrets(shared, hh);
-        const sk = hk.get(sym("s-key"));
-        const siv = hk.get(sym("s-iv"));
-        const sHs = hk.get(sym("s-hs"));
-        const cHs = hk.get(sym("c-hs"));
-        const ck = hk.get(sym("c-key"));
-        const civ = hk.get(sym("c-iv"));
-        const hsSecret = hk.get(sym("hs-secret"));
+        const sh = acr_tls__tlsBuildServerHello(acr_tls__random32(), acr_tls__x25519Base(priv), tail(hello));
         const tr = (ch + sh);
-        const ee = acr_tls__tlsBuildEe();
-        const wr3 = acr_tls__tlsWriteEnc(fd, sk, siv, 0n, 22n, ee);
-        const tr_2 = (tr + ee);
-        const certMsg = acr_tls__tlsBuildCert(certDer);
-        const wr4 = acr_tls__tlsWriteEnc(fd, sk, siv, 1n, 22n, certMsg);
-        const tr_3 = (tr_2 + certMsg);
-        const cv = acr_tls__tlsBuildCv(privSeed, sha256(tr_3));
-        const wr5 = acr_tls__tlsWriteEnc(fd, sk, siv, 2n, 22n, cv);
-        const tr_4 = (tr_3 + cv);
-        const fh = sha256(tr_4);
-        const sFin = acr_tls__tlsBuildFinished(sHs, fh);
-        const wr6 = acr_tls__tlsWriteEnc(fd, sk, siv, 3n, 22n, sFin);
-        const tr_5 = (tr_4 + sFin);
-        return acr_tls__tlsServerReadFin(fd, ck, civ, cHs, hsSecret, tr_5, timeoutMs);
-      }
-    }
-  }
-}
-
-/** Tail-recursive helper reading client Finished record. */
-// local
-/** @param {bigint} fd @param {string} ck @param {string} civ @param {string} cHs @param {string} hsSecret @param {string} tr @param {bigint} timeoutMs @param {bigint} seq @caps !io */
-function acr_tls__tlsServerReadFinLoop(fd, ck, civ, cHs, hsSecret, tr, timeoutMs, seq) {
-  const rec = acr_tls__tlsReadRecord(fd, timeoutMs);
-  if ((rec === null)) {
-    const _ = acrTcpClose(fd);
-    return null;
-  } else {
-    const ct = head(rec);
-    const body = tail(rec);
-    if ((ct === 20n)) {
-      return acr_tls__tlsServerReadFinLoop(fd, ck, civ, cHs, hsSecret, tr, timeoutMs, seq);
-    } else if ((ct === 23n)) {
-      const dec = acr_tls__tlsDecryptRecord(body, ck, civ, seq);
-      if ((dec === null)) {
-        const _ = acrTcpClose(fd);
-        return null;
-      } else {
-        const ict = head(dec);
-        const ibody = tail(dec);
-        if (((ict === 22n) && (al_at(ibody, 0n) === 20n))) {
-          const fh = sha256(tr);
-          const expected = acr_tls__tls13FinishedVerify(cHs, fh);
-          const got = al_sub(ibody, 4n, al_len(ibody));
-          if (al_truthy(acr_tls__bytesCtEq(got, expected))) {
-            const ak = acr_tls__tls13DeriveAppSecrets(hsSecret, fh);
-            return new Map([
-              [sym("fd"), fd],
-              [sym("c-key"), ak.get(sym("c-key"))],
-              [sym("c-iv"), ak.get(sym("c-iv"))],
-              [sym("s-key"), ak.get(sym("s-key"))],
-              [sym("s-iv"), ak.get(sym("s-iv"))],
-              [sym("c-seq"), 0n],
-              [sym("s-seq"), 0n],
-              [sym("role"), sym("server")]
-            ]);
-          } else {
-            const _ = acrTcpClose(fd);
-            return null;
-          }
+        const hk = acr_tls__tls13DeriveHsSecrets(shared, sha256(tr));
+        if (((acr_tls__tlsWriteRecord(fd, 22n, sh) === null) ||
+          ((!(al_equal(tail(hello), ""))) && (acr_tls__tlsWriteRecord(fd, 20n, bytesByte(1n)) === null)))) {
+          return acr_tls__tlsAbort(fd);
         } else {
-          return acr_tls__tlsServerReadFinLoop(fd, ck, civ, cHs, hsSecret, tr, timeoutMs, al_wrap((seq + 1n)));
+          return acr_tls__tlsServerSendFlight(fd, hk, tr, certDer, seed, timeoutMs);
         }
       }
-    } else {
-      const _ = acrTcpClose(fd);
-      return null;
     }
   }
 }
 
-/** Read client Finished and derive app keys (RFC 8446 §7.1: app hash is up to server Finished). */
+/** Write server flight messages, splitting large messages without resetting their sequence number. */
 // local
-/** @param {bigint} fd @param {string} ck @param {string} civ @param {string} cHs @param {string} hsSecret @param {string} tr @param {bigint} timeoutMs @caps !io */
-function acr_tls__tlsServerReadFin(fd, ck, civ, cHs, hsSecret, tr, timeoutMs) {
-  return acr_tls__tlsServerReadFinLoop(fd, ck, civ, cHs, hsSecret, tr, timeoutMs, 0n);
+/** @param {bigint} fd @param {ReadonlyMap<string, string>} hk @param {string} tr @param {string} der @param {string} seed @param {bigint} timeoutMs @caps !io @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsServerSendFlight(fd, hk, tr, der, seed, timeoutMs) {
+  const sk = hk.get(sym("s-key"));
+  const iv = hk.get(sym("s-iv"));
+  const ee = acr_tls__tlsBuildEe();
+  const cert = acr_tls__tlsBuildCert(der);
+  const tr_2 = (tr + ee + cert);
+  const cv = acr_tls__tlsBuildCv(seed, sha256(tr_2));
+  const tr_3 = (tr_2 + cv);
+  const fin = acr_tls__tlsBuildFinished(hk.get(sym("s-hs")), sha256(tr_3));
+  const seq = acr_tls__tlsWriteHs(fd, sk, iv, acr_tls__tlsSeqZero(), ee, 0n);
+  const seq_2 = ((seq === null) ? null : acr_tls__tlsWriteHs(fd, sk, iv, seq, cert, 0n));
+  const seq_3 = ((seq_2 === null) ? null : acr_tls__tlsWriteHs(fd, sk, iv, seq_2, cv, 0n));
+  const seq_4 = ((seq_3 === null) ? null : acr_tls__tlsWriteHs(fd, sk, iv, seq_3, fin, 0n));
+  if ((seq_4 === null)) {
+    return acr_tls__tlsAbort(fd);
+  } else {
+    return acr_tls__tlsServerReadFin(fd, hk, sha256((tr_3 + fin)), timeoutMs);
+  }
 }
 
-/** Tail-recursive chunked TLS record writer (seq capped at 2^50; closes fd on error to prevent AEAD nonce reuse). */
+/** Verify the reassembled client Finished, then derive application keys up to server Finished. */
 // local
-/** @param {bigint} fd @param {string} role @param {string} key @param {string} iv @param {string} data @param {bigint} off @param {bigint} s @param {ReadonlyMap<unknown, unknown>} conn @caps !io */
-function acr_tls__tlsWriteLoop(fd, role, key, iv, data, off, s, conn) {
+/** @param {bigint} fd @param {ReadonlyMap<string, string>} hk @param {string} fh @param {bigint} timeoutMs @caps !io @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsServerReadFin(fd, hk, fh, timeoutMs) {
+  const fin = acr_tls__tlsReadHs(fd, timeoutMs, hk.get(sym("c-key")), hk.get(sym("c-iv")), acr_tls__tlsSeqZero(), "", 20n, true);
+  if (((!(fin === null)) &&
+    al_equal(al_at(fin, 1n), "") &&
+    al_truthy(acr_tls__tlsFinishedOk(al_at(fin, 0n), hk.get(sym("c-hs")), fh)))) {
+    return acr_tls__tlsAppConnection(fd, acr_tls__tls13DeriveAppSecrets(hk.get(sym("hs-secret")), fh), null);
+  } else {
+    return acr_tls__tlsAbort(fd);
+  }
+}
+
+/** Copy the state with one current direction's record sequence advanced. */
+// local
+/** @param {AcrTls__TLSConnection} conn @param {boolean} clientDirection @param {AcrTls__Word64} seq @returns {AcrTls__TLSConnection} */
+function acr_tls__tlsUpdateSeq(conn, clientDirection, seq) {
+  return acr_tls__makeTlsconnection(
+    acr_tls__tlsconnectionFd(conn),
+    acr_tls__tlsconnectionClient(conn),
+    acr_tls__tlsconnectionCKey(conn),
+    acr_tls__tlsconnectionCIv(conn),
+    acr_tls__tlsconnectionSKey(conn),
+    acr_tls__tlsconnectionSIv(conn),
+    (al_truthy(clientDirection) ? seq : acr_tls__tlsconnectionCSeq(conn)),
+    (al_truthy(clientDirection) ? acr_tls__tlsconnectionSSeq(conn) : seq)
+  );
+}
+
+/** Write application records without wrapping or resetting the current key's sequence. */
+// local
+/** @param {AcrTls__TLSConnection} conn @param {string} key @param {string} iv @param {string} data @param {bigint} off @param {AcrTls__Word64} seq @caps !io @returns {(AcrTls__TLSConnection | null)} */
+function acr_tls__tlsWriteLoop(conn, key, iv, data, off, seq) {
   if ((off >= al_len(data))) {
-    if (al_eq(role, sym("client"))) {
-      return mapPut(conn, sym("c-seq"), s);
-    } else {
-      return mapPut(conn, sym("s-seq"), s);
-    }
-  } else if ((s >= 1125899906842624n)) {
-    acrTcpClose(fd);
-    return null;
+    return acr_tls__tlsUpdateSeq(conn, acr_tls__tlsconnectionClient(conn), seq);
   } else {
-    const rem = al_wrap((al_len(data) - off));
-    const chunkLen = ((rem > 16384n) ? 16384n : rem);
-    const chunk = al_sub(data, off, al_wrap((off + chunkLen)));
-    const wr = acr_tls__tlsWriteEnc(fd, key, iv, s, 23n, chunk);
+    const fd = acr_tls__tlsconnectionFd(conn);
+    const end = acr_tls__tlsChunkEnd(data, off);
+    const wr = acr_tls__tlsWriteEnc(fd, key, iv, seq, 23n, al_sub(data, off, end));
     if ((wr === null)) {
-      acrTcpClose(fd);
-      return null;
+      return acr_tls__tlsAbort(fd);
     } else {
-      return acr_tls__tlsWriteLoop(fd, role, key, iv, data, al_wrap((off + chunkLen)), al_wrap((s + 1n)), conn);
+      return acr_tls__tlsWriteLoop(conn, key, iv, data, end, acr_tls__tlsSeqNext(seq));
     }
   }
 }
 
-/** Write application data over TLS. */
-/** @param {ReadonlyMap<unknown, unknown>} conn @param {string} data @caps !io */
+/** Write application data. Use only the returned state; nil is terminal and already closes the socket. */
+/** @param {AcrTls__TLSConnection} conn @param {string} data @caps !io @returns {(AcrTls__TLSConnection | null)} */
 function acr_tls__acrTlsWrite(conn, data) {
-  const role = conn.get(sym("role"));
-  const key = (al_eq(role, sym("client")) ? conn.get(sym("c-key")) : conn.get(sym("s-key")));
-  const iv = (al_eq(role, sym("client")) ? conn.get(sym("c-iv")) : conn.get(sym("s-iv")));
-  const seq = (al_eq(role, sym("client")) ? conn.get(sym("c-seq")) : conn.get(sym("s-seq")));
-  const fd = conn.get(sym("fd"));
-  return acr_tls__tlsWriteLoop(fd, role, key, iv, data, 0n, seq, conn);
+  const client = acr_tls__tlsconnectionClient(conn);
+  const seq = (al_truthy(client) ? acr_tls__tlsconnectionCSeq(conn) : acr_tls__tlsconnectionSSeq(conn));
+  if ((!al_truthy(acr_tls__tlsSeqOk(seq)))) {
+    return acr_tls__tlsAbort(acr_tls__tlsconnectionFd(conn));
+  } else {
+    return acr_tls__tlsWriteLoop(conn, (al_truthy(client) ? acr_tls__tlsconnectionCKey(conn) : acr_tls__tlsconnectionSKey(conn)), (al_truthy(client) ? acr_tls__tlsconnectionCIv(conn) : acr_tls__tlsconnectionSIv(conn)), data, 0n, seq);
+  }
 }
 
-/** Tail-recursive TLS application record reader. */
+/** Validate one NewSessionTicket's vectors. This profile intentionally discards tickets. */
 // local
-/** @param {bigint} fd @param {string} role @param {string} key @param {string} iv @param {ReadonlyMap<unknown, unknown>} conn @param {bigint} timeoutMs @param {bigint} s @caps !io */
-function acr_tls__tlsReadLoop(fd, role, key, iv, conn, timeoutMs, s) {
-  const rec = acr_tls__tlsReadRecord(fd, timeoutMs);
-  if ((rec === null)) {
+/** @param {string} msg @returns {boolean} */
+function acr_tls__tlsTicketOk(msg) {
+  const n = al_len(msg);
+  return (
+    (n >= 17n)
+      ? (() => {
+        const ticket = al_wrap((13n + al_at(msg, 12n)));
+        return (
+          (al_wrap((ticket + 2n)) <= n)
+            ? (() => {
+              const size = acr_tls__u16BeAt(msg, ticket);
+              return (
+                al_bool((size > 0n)) &&
+                al_bool((!(acr_tls__tlsExtAt(msg, al_wrap((al_wrap((ticket + 2n)) + size))) === null)))
+              );
+            })()
+            : null
+        );
+      })()
+      : null
+  );
+}
+
+/** Consume complete tickets and retain at most one partial ticket for the next record. */
+// local
+/** @param {string} buf @param {bigint} off @returns {(string | null)} */
+function acr_tls__tlsConsumeTickets(buf, off) {
+  const n = al_len(buf);
+  if ((off === n)) {
+    return "";
+  } else if ((!(al_at(buf, off) === 4n))) {
+    return null;
+  } else if ((al_wrap((off + 4n)) > n)) {
+    return al_sub(buf, off, n);
+  } else {
+    const end = al_wrap((al_wrap((off + 4n)) + acr_tls__u24BeAt(buf, al_wrap((off + 1n)))));
+    if ((al_wrap((end - off)) > 131850n)) {
+      return null;
+    } else if ((end > n)) {
+      return al_sub(buf, off, n);
+    } else if ((!(al_truthy(acr_tls__tlsTicketOk(al_sub(buf, off, end)))))) {
+      return null;
+    } else {
+      return acr_tls__tlsConsumeTickets(buf, end);
+    }
+  }
+}
+
+/** Consume application records or authenticated close_notify; reject other alerts and key transitions. */
+// local
+/** @template R @param {AcrTls__TLSConnection} conn @param {string} key @param {string} iv @param {bigint} timeoutMs @param {AcrTls__Word64} seq @param {string} pending @caps !io @returns {([AcrTls__TLSConnection, R] | null)} */
+function acr_tls__tlsReadLoop(conn, key, iv, timeoutMs, seq, pending) {
+  if ((!al_truthy(acr_tls__tlsSeqOk(seq)))) {
     return null;
   } else {
-    const ct = head(rec);
-    const body = tail(rec);
-    if ((ct === 20n)) {
-      return acr_tls__tlsReadLoop(fd, role, key, iv, conn, timeoutMs, s);
-    } else if ((ct === 23n)) {
-      const dec = acr_tls__tlsDecryptRecord(body, key, iv, s);
-      if ((dec === null)) {
-        return null;
-      } else {
-        const ict = head(dec);
-        const ibody = tail(dec);
-        if ((ict === 23n)) {
-          const c = (
-            al_eq(role, sym("client"))
-              ? mapPut(conn, sym("s-seq"), al_wrap((s + 1n)))
-              : mapPut(conn, sym("c-seq"), al_wrap((s + 1n)))
-          );
-          return cons(c, ibody);
-        } else if ((ict === 22n)) {
-          return acr_tls__tlsReadLoop(fd, role, key, iv, conn, timeoutMs, al_wrap((s + 1n)));
-        } else if ((ict === 21n)) {
-          if (((al_len(ibody) >= 2n) && (al_at(ibody, 1n) === 0n))) {
-            const c = (
-              al_eq(role, sym("client"))
-                ? mapPut(conn, sym("s-seq"), al_wrap((s + 1n)))
-                : mapPut(conn, sym("c-seq"), al_wrap((s + 1n)))
-            );
-            return cons(c, sym("eof"));
-          } else {
-            return null;
-          }
-        } else {
-          return acr_tls__tlsReadLoop(fd, role, key, iv, conn, timeoutMs, al_wrap((s + 1n)));
-        }
-      }
-    } else {
+    const rec = acr_tls__tlsReadRecord(acr_tls__tlsconnectionFd(conn), timeoutMs);
+    const dec = ((rec === null) ? null : acr_tls__tlsDecryptRecord(rec, key, iv, seq));
+    if ((dec === null)) {
       return null;
+    } else {
+      const ct = head(dec);
+      const body = tail(dec);
+      const next = acr_tls__tlsSeqNext(seq);
+      const client = acr_tls__tlsconnectionClient(conn);
+      if (((ct === 22n) && al_truthy(client))) {
+        const rest = acr_tls__tlsConsumeTickets((pending + body), 0n);
+        if ((rest === null)) {
+          return null;
+        } else {
+          return acr_tls__tlsReadLoop(conn, key, iv, timeoutMs, next, rest);
+        }
+      } else if ((!(al_equal(pending, "")))) {
+        return null;
+      } else if (((ct === 23n) || ((ct === 21n) && (al_len(body) === 2n) && (al_at(body, 1n) === 0n)))) {
+        return cons(
+          acr_tls__tlsUpdateSeq(conn, al_bool((!al_truthy(client))), next),
+          ((ct === 23n) ? body : sym("eof"))
+        );
+      } else {
+        return null;
+      }
     }
   }
 }
 
 /**
- * Read application data from TLS. Returns (cons updated-conn str), (cons updated-conn 'eof) on
- * authenticated close_notify, or nil on transport/timeout/AEAD error.
+ * Read application data or authenticated close_notify ('eof).
+ * nil is terminal, including timeout. The caller still owns and must close the socket.
  */
-/** @param {ReadonlyMap<unknown, unknown>} conn @param {bigint} timeoutMs @caps !io */
+/** @template R @param {AcrTls__TLSConnection} conn @param {bigint} timeoutMs @caps !io @returns {([AcrTls__TLSConnection, R] | null)} */
 function acr_tls__acrTlsRead(conn, timeoutMs) {
-  const role = conn.get(sym("role"));
-  const key = (al_eq(role, sym("client")) ? conn.get(sym("s-key")) : conn.get(sym("c-key")));
-  const iv = (al_eq(role, sym("client")) ? conn.get(sym("s-iv")) : conn.get(sym("c-iv")));
-  const seq = (al_eq(role, sym("client")) ? conn.get(sym("s-seq")) : conn.get(sym("c-seq")));
-  const fd = conn.get(sym("fd"));
-  return acr_tls__tlsReadLoop(fd, role, key, iv, conn, timeoutMs, seq);
+  const client = acr_tls__tlsconnectionClient(conn);
+  return acr_tls__tlsReadLoop(conn, (al_truthy(client) ? acr_tls__tlsconnectionSKey(conn) : acr_tls__tlsconnectionCKey(conn)), (al_truthy(client) ? acr_tls__tlsconnectionSIv(conn) : acr_tls__tlsconnectionCIv(conn)), timeoutMs, (al_truthy(client) ? acr_tls__tlsconnectionSSeq(conn) : acr_tls__tlsconnectionCSeq(conn)), "");
 }
 
-/** Close TLS connection with close_notify. */
-/** @param {ReadonlyMap<unknown, unknown>} conn @caps !io */
+/** Send close_notify when the write sequence is still usable, then release the socket once. */
+/** @param {AcrTls__TLSConnection} conn @caps !io @returns {boolean} */
 function acr_tls__acrTlsClose(conn) {
-  const fd = conn.get(sym("fd"));
-  const role = conn.get(sym("role"));
-  const key = (al_eq(role, sym("client")) ? conn.get(sym("c-key")) : conn.get(sym("s-key")));
-  const iv = (al_eq(role, sym("client")) ? conn.get(sym("c-iv")) : conn.get(sym("s-iv")));
-  const seq = (al_eq(role, sym("client")) ? conn.get(sym("c-seq")) : conn.get(sym("s-seq")));
-  acr_tls__tlsWriteEnc(fd, key, iv, seq, 21n, (bytesByte(1n) + bytesByte(0n)));
+  const fd = acr_tls__tlsconnectionFd(conn);
+  const client = acr_tls__tlsconnectionClient(conn);
+  acr_tls__tlsWriteEnc(fd, (al_truthy(client) ? acr_tls__tlsconnectionCKey(conn) : acr_tls__tlsconnectionSKey(conn)), (al_truthy(client) ? acr_tls__tlsconnectionCIv(conn) : acr_tls__tlsconnectionSIv(conn)), (al_truthy(client) ? acr_tls__tlsconnectionCSeq(conn) : acr_tls__tlsconnectionSSeq(conn)), 21n, acr_tls__bytesU16Be(256n));
   return acrTcpClose(fd);
 }
 
 /** Tail-recursive HTTPS accept loop. */
 // local
-/** @param {bigint} lfd @param {string} certDer @param {string} privSeed @caps (!io !fs-ro !actors !dyn) */
+/** @template R @param {bigint} lfd @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
 function acr_tls__acrHttpsAcceptLoop(lfd, certDer, privSeed, handler) {
   const fd = acrTcpAccept(lfd, 60000n);
   if ((!(fd === null))) {
@@ -2338,8 +2958,11 @@ function acr_tls__acrHttpsAcceptLoop(lfd, certDer, privSeed, handler) {
   }
 }
 
-/** Start HTTPS server. Returns handle map. */
-/** @param {bigint} port @param {string} certDer @param {string} privSeed @caps (!io !fs-ro !actors !dyn) */
+/**
+ * Start HTTPS with a handler receiving :method, :path, :query and :body strings.
+ * The returned listener handle supplies the bound port and supports stop.
+ */
+/** @template R @param {bigint} port @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {string} certDer @param {string} privSeed @caps (!io !fs-ro !actors !dyn) @returns {ReadonlyMap<string, bigint>} */
 function acr_tls__acrHttpsStart(port, handler, certDer, privSeed) {
   const lr = acrTcpListen(port);
   const lfd = head(lr);
@@ -2359,20 +2982,20 @@ function acr_tls__acrHttpsStart(port, handler, certDer, privSeed) {
     const __xar_m = __xar_msg[1];
     if ((isPair(__xar_m) && (head(__xar_m) === sym("ready")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
       const p = head(tail(__xar_m));
-      return new Map([[sym("lfd"), lfd], [sym("port"), p], [sym("pid"), srvPid]]);
+      return new Map([[sym("lfd"), lfd], [sym("port"), p]]);
     }
     return null;
   }
 }
 
 /** Get HTTPS server port. */
-/** @param {ReadonlyMap<unknown, unknown>} handle @returns {bigint} */
+/** @param {ReadonlyMap<string, bigint>} handle @returns {bigint} */
 function acr_tls__acrHttpsPort(handle) {
   return handle.get(sym("port"));
 }
 
 /** Stop HTTPS server. */
-/** @param {ReadonlyMap<unknown, unknown>} handle @caps (!io !actors) */
+/** @param {ReadonlyMap<string, bigint>} handle @caps (!io !actors) @returns {boolean} */
 function acr_tls__acrHttpsStop(handle) {
   acrTcpClose(handle.get(sym("lfd")));
   return true;
@@ -2380,7 +3003,7 @@ function acr_tls__acrHttpsStop(handle) {
 
 /** Read complete HTTP request (headers + declared Content-Length body) over TLS before dispatch. */
 // local
-/** @param {ReadonlyMap<unknown, unknown>} conn @param {bigint} timeoutMs @param {string} acc @param {bigint} maxLen @caps !io */
+/** @param {AcrTls__TLSConnection} conn @param {bigint} timeoutMs @param {string} acc @param {bigint} maxLen @caps !io @returns {([AcrTls__TLSConnection, string] | null)} */
 function acr_tls__acrHttpsReadReqLoop(conn, timeoutMs, acc, maxLen) {
   if ((al_len(acc) >= maxLen)) {
     return null;
@@ -2415,18 +3038,18 @@ function acr_tls__acrHttpsReadReqLoop(conn, timeoutMs, acc, maxLen) {
 
 /** Handle one HTTPS connection (reads complete HTTP request before dispatch; never reuses AEAD nonces). */
 // local
-/** @param {bigint} fd @param {string} certDer @param {string} privSeed @caps (!io !fs-ro !actors !dyn) */
+/** @template R @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
 function acr_tls__acrHttpsHandleConn(fd, certDer, privSeed, handler) {
   const conn = acr_tls__tlsServerHs(fd, certDer, privSeed, 10000n);
   if ((conn === null)) {
-    return acrTcpClose(fd);
+    return null;
   } else {
     const rd = acr_tls__acrHttpsReadReqLoop(conn, 10000n, "", 4194304n);
     if ((rd === null)) {
-      return acrTcpClose(conn.get(sym("fd")));
+      return acrTcpClose(acr_tls__tlsconnectionFd(conn));
     } else {
       const conn2 = head(rd);
-      const respWire = acr_tls__buildHttpResp(handler(acr_tls__parseHttpReq(tail(rd))));
+      const respWire = acr_tls__buildHttpResp(acr_tls__callHttpHandler(handler, tail(rd)));
       const conn3 = acr_tls__acrTlsWrite(conn2, respWire);
       if ((conn3 === null)) {
         return null;
@@ -2437,109 +3060,47 @@ function acr_tls__acrHttpsHandleConn(fd, certDer, privSeed, handler) {
   }
 }
 
-/** Parse simple HTTP request. */
+/** Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile. */
 // local
-/** @param {string} data */
-function acr_tls__parseHttpReq(data) {
-  const nl = (() => {
-    const __nl = ((__nl, i) => {
-      if ((i >= al_len(data))) {
-        return al_len(data);
-      } else if (((al_at(data, i) === 13n) &&
-        (al_wrap((i + 1n)) < al_len(data)) &&
-        (al_at(data, al_wrap((i + 1n))) === 10n))) {
-        return i;
-      } else {
-        return __nl(__nl, al_wrap((i + 1n)));
-      }
-    });
-    return __nl(__nl, 0n);
-  })();
-  const rl = al_sub(data, 0n, nl);
-  const sp1 = (() => {
-    const __nl = ((__nl, i) => {
-      if ((i >= al_len(rl))) {
-        return 0n;
-      } else if ((al_at(rl, i) === 32n)) {
-        return i;
-      } else {
-        return __nl(__nl, al_wrap((i + 1n)));
-      }
-    });
-    return __nl(__nl, 0n);
-  })();
-  const method = al_sub(rl, 0n, sp1);
-  const rest = al_sub(rl, al_wrap((sp1 + 1n)), al_len(rl));
-  const sp2 = (() => {
-    const __nl = ((__nl, i) => {
-      if ((i >= al_len(rest))) {
-        return al_len(rest);
-      } else if ((al_at(rest, i) === 32n)) {
-        return i;
-      } else {
-        return __nl(__nl, al_wrap((i + 1n)));
-      }
-    });
-    return __nl(__nl, 0n);
-  })();
-  const fpath = al_sub(rest, 0n, sp2);
-  const qpos = (() => {
-    const __nl = ((__nl, i) => {
-      if ((i >= al_len(fpath))) {
-        return al_len(fpath);
-      } else if ((al_at(fpath, i) === 63n)) {
-        return i;
-      } else {
-        return __nl(__nl, al_wrap((i + 1n)));
-      }
-    });
-    return __nl(__nl, 0n);
-  })();
-  const path = al_sub(fpath, 0n, qpos);
-  const query = ((qpos < al_len(fpath)) ? al_sub(fpath, al_wrap((qpos + 1n)), al_len(fpath)) : "");
-  const bstart = (() => {
-    const __nl = ((__nl, i) => {
-      if ((al_wrap((i + 3n)) >= al_len(data))) {
-        return al_len(data);
-      } else if (((al_at(data, i) === 13n) &&
-        (al_at(data, al_wrap((i + 1n))) === 10n) &&
-        (al_at(data, al_wrap((i + 2n))) === 13n) &&
-        (al_at(data, al_wrap((i + 3n))) === 10n))) {
-        return al_wrap((i + 4n));
-      } else {
-        return __nl(__nl, al_wrap((i + 1n)));
-      }
-    });
-    return __nl(__nl, 0n);
-  })();
-  const body = ((bstart < al_len(data)) ? al_sub(data, bstart, al_len(data)) : "");
-  return new Map([
+/** @template R @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {string} data @caps !dyn @returns {ReadonlyMap<string, R>} */
+function acr_tls__callHttpHandler(handler, data) {
+  const nl = stringFind(data, "\r\n", 0n);
+  const line = ((nl < 0n) ? "" : al_sub(data, 0n, nl));
+  const sp1 = bytesFindByte(line, 0n, 32n);
+  const sp2 = ((sp1 < 0n) ? -1n : bytesFindByte(line, al_wrap((sp1 + 1n)), 32n));
+  const method = ((sp1 < 0n) ? "" : al_sub(line, 0n, sp1));
+  const fpath = ((sp2 < 0n) ? "" : al_sub(line, al_wrap((sp1 + 1n)), sp2));
+  const qpos = bytesFindByte(fpath, 0n, 63n);
+  const path = ((qpos < 0n) ? fpath : al_sub(fpath, 0n, qpos));
+  const query = ((qpos < 0n) ? "" : al_sub(fpath, al_wrap((qpos + 1n)), al_len(fpath)));
+  const start = acr_tls__findHttpBodyStart(data, 0n);
+  const body = ((start < 0n) ? "" : al_sub(data, start, al_len(data)));
+  return handler(new Map([
     [sym(":method"), method],
     [sym(":path"), path],
     [sym(":query"), query],
-    [sym(":body"), body],
-    [sym(":headers"), new Map()]
-  ]);
+    [sym(":body"), body]
+  ]));
 }
 
 /** Build simple HTTP response. */
 // local
-/** @param {ReadonlyMap<unknown, unknown>} resp */
+/** @template V @param {ReadonlyMap<string, V>} resp @returns {string} */
 function acr_tls__buildHttpResp(resp) {
   const status = (resp.has(sym(":status")) ? resp.get(sym(":status")) : 200n);
   const body = (resp.has(sym(":body")) ? resp.get(sym(":body")) : "");
   const ct = (resp.has(sym(":content-type")) ? resp.get(sym(":content-type")) : "text/plain");
-  return ("HTTP/1.1 " + acr_tls__numberToString(status) + " OK\r\n" + "Content-Type: " + ct + "\r\n" + "Content-Length: " + acr_tls__numberToString(al_len(body)) + "\r\n" + "Connection: close\r\n\r\n" + body);
+  return ("HTTP/1.1 " + String(status) + " OK\r\n" + "Content-Type: " + ct + "\r\n" + "Content-Length: " + acr_tls__numberToString(al_len(body)) + "\r\n" + "Connection: close\r\n\r\n" + body);
 }
 
 /** Make HTTPS GET request (unpinned). */
-/** @param {string} host @param {bigint} port @param {string} path @caps (!io !fs-ro) */
+/** @param {string} host @param {bigint} port @param {string} path @caps (!io !fs-ro) @returns {(string | null)} */
 function acr_tls__acrHttpsGet(host, port, path) {
   return acr_tls__acrHttpsRequest(host, port, "GET", path, "", 10000n);
 }
 
 /** Make HTTPS GET request pinned to an expected 32-byte Ed25519 server public key (rejects non-32B pins). */
-/** @param {string} host @param {bigint} port @param {string} path @param {string} expectedPub @caps (!io !fs-ro) */
+/** @param {string} host @param {bigint} port @param {string} path @param {string} expectedPub @caps (!io !fs-ro) @returns {(string | null)} */
 function acr_tls__acrHttpsGetPinned(host, port, path, expectedPub) {
   if ((!(al_len(expectedPub) === 32n))) {
     return null;
@@ -2548,43 +3109,64 @@ function acr_tls__acrHttpsGetPinned(host, port, path, expectedPub) {
   }
 }
 
-/** Find the byte offset right after "\r\n\r\n" in an HTTP response (or -1 if incomplete). */
+/** Find the offset after the HTTP header terminator, or -1 when incomplete. */
 // local
 /** @param {string} resp @param {bigint} i @returns {bigint} */
 function acr_tls__findHttpBodyStart(resp, i) {
-  if ((al_wrap((i + 3n)) >= al_len(resp))) {
+  const end = stringFind(resp, "\r\n\r\n", i);
+  if ((end < 0n)) {
     return -1n;
-  } else if (((al_at(resp, i) === 13n) &&
-    (al_at(resp, al_wrap((i + 1n))) === 10n) &&
-    (al_at(resp, al_wrap((i + 2n))) === 13n) &&
-    (al_at(resp, al_wrap((i + 3n))) === 10n))) {
-    return al_wrap((i + 4n));
   } else {
-    return acr_tls__findHttpBodyStart(resp, al_wrap((i + 1n)));
+    return al_wrap((end + 4n));
   }
 }
 
-/** Parse decimal digits starting at s[i..end) after optional spaces/tabs, returning -1 on invalid. */
+/** Accept only trailing spaces/tabs after the decimal header value. */
 // local
-/** @param {string} s @param {bigint} i @param {bigint} end @param {bigint} acc @param {bigint} nd @returns {bigint} */
-function acr_tls__parseClDigits(s, i, end, acc, nd) {
+/** @param {string} s @param {bigint} i @param {bigint} end @returns {boolean} */
+function acr_tls__httpOwsOnly(s, i, end) {
+  return (
+    (i === end)
+      ? true
+      : (() => {
+        const c = al_at(s, i);
+        return (((c === 32n) || (c === 9n)) ? acr_tls__httpOwsOnly(s, al_wrap((i + 1n)), end) : null);
+      })()
+  );
+}
+
+/** Parse a bounded decimal Content-Length with optional whitespace on either side. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} end @param {bigint} acc @param {boolean} seen @returns {bigint} */
+function acr_tls__parseClDigits(s, i, end, acc, seen) {
   if ((i >= end)) {
-    if ((nd > 0n)) {
+    if (al_truthy(seen)) {
       return acc;
     } else {
       return -1n;
     }
   } else {
     const c = al_at(s, i);
-    if (((nd === 0n) && ((c === 32n) || (c === 9n)))) {
-      return acr_tls__parseClDigits(s, al_wrap((i + 1n)), end, acc, 0n);
-    } else if (((c >= 48n) && (c <= 57n))) {
-      return acr_tls__parseClDigits(s, al_wrap((i + 1n)), end, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))), al_wrap((nd + 1n)));
-    } else if (((c === 13n) || (c === 10n) || (c === 32n) || (c === 9n))) {
-      if ((nd > 0n)) {
-        return acc;
-      } else {
+    if (((c >= 48n) && (c <= 57n))) {
+      if ((acc > 419430n)) {
         return -1n;
+      } else {
+        const v = al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n))));
+        if ((v > 4194304n)) {
+          return -1n;
+        } else {
+          return acr_tls__parseClDigits(s, al_wrap((i + 1n)), end, v, true);
+        }
+      }
+    } else if (((c === 32n) || (c === 9n))) {
+      if (al_truthy(seen)) {
+        if (al_truthy(acr_tls__httpOwsOnly(s, al_wrap((i + 1n)), end))) {
+          return acc;
+        } else {
+          return -1n;
+        }
+      } else {
+        return acr_tls__parseClDigits(s, al_wrap((i + 1n)), end, acc, null);
       }
     } else {
       return -1n;
@@ -2629,7 +3211,11 @@ function acr_tls__parseHttpContentLength(hdrs, i, end, found) {
       if ((!(found === -2n))) {
         return -1n;
       } else {
-        const v = acr_tls__parseClDigits(hdrs, al_wrap((i + 15n)), end, 0n, 0n);
+        const v = (
+          ((nl0 < al_wrap((i + 16n))) || (!(al_at(hdrs, al_wrap((nl0 - 1n))) === 13n)))
+            ? -1n
+            : acr_tls__parseClDigits(hdrs, al_wrap((i + 15n)), al_wrap((nl0 - 1n)), 0n, null)
+        );
         if ((v < 0n)) {
           return -1n;
         } else {
@@ -2644,7 +3230,7 @@ function acr_tls__parseHttpContentLength(hdrs, i, end, found) {
 
 /** Read HTTPS response records until authenticated close_notify ('eof), rejecting truncated/error reads. */
 // local
-/** @param {ReadonlyMap<unknown, unknown>} conn @param {bigint} timeoutMs @param {string} acc @param {bigint} maxLen @caps !io */
+/** @param {AcrTls__TLSConnection} conn @param {bigint} timeoutMs @param {string} acc @param {bigint} maxLen @caps !io @returns {([AcrTls__TLSConnection, string] | null)} */
 function acr_tls__acrHttpsReadLoop(conn, timeoutMs, acc, maxLen) {
   if ((al_len(acc) >= maxLen)) {
     return null;
@@ -2677,7 +3263,7 @@ function acr_tls__acrHttpsReadLoop(conn, timeoutMs, acc, maxLen) {
 
 /** Internal HTTPS request implementation with optional Ed25519 pubkey pinning. */
 // local
-/** @param {string} host @param {bigint} port @param {string} method @param {string} path @param {string} body @param {string} pinPub @param {bigint} timeoutMs @caps (!io !fs-ro) */
+/** @param {string} host @param {bigint} port @param {string} method @param {string} path @param {string} body @param {string} pinPub @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(string | null)} */
 function acr_tls__acrHttpsRequestImpl(host, port, method, path, body, pinPub, timeoutMs) {
   const conn = (
     (al_len(pinPub) > 0n)
@@ -2694,7 +3280,7 @@ function acr_tls__acrHttpsRequestImpl(host, port, method, path, body, pinPub, ti
     } else {
       const rdResult = acr_tls__acrHttpsReadLoop(conn2, timeoutMs, "", 4194304n);
       if ((rdResult === null)) {
-        const _ = acrTcpClose(conn2.get(sym("fd")));
+        const _ = acrTcpClose(acr_tls__tlsconnectionFd(conn2));
         return null;
       } else {
         const conn3 = head(rdResult);
@@ -2720,13 +3306,13 @@ function acr_tls__acrHttpsRequestImpl(host, port, method, path, body, pinPub, ti
 }
 
 /** Make HTTPS request (unpinned). Returns verified response body or nil. */
-/** @param {string} host @param {bigint} port @param {string} method @param {string} path @param {string} body @param {bigint} timeoutMs @caps (!io !fs-ro) */
+/** @param {string} host @param {bigint} port @param {string} method @param {string} path @param {string} body @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(string | null)} */
 function acr_tls__acrHttpsRequest(host, port, method, path, body, timeoutMs) {
   return acr_tls__acrHttpsRequestImpl(host, port, method, path, body, "", timeoutMs);
 }
 
 /** Make HTTPS request pinned to an expected 32-byte Ed25519 server public key (rejects non-32B pins). */
-/** @param {string} host @param {bigint} port @param {string} method @param {string} path @param {string} body @param {string} expectedPub @param {bigint} timeoutMs @caps (!io !fs-ro) */
+/** @param {string} host @param {bigint} port @param {string} method @param {string} path @param {string} body @param {string} expectedPub @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(string | null)} */
 function acr_tls__acrHttpsRequestPinned(host, port, method, path, body, expectedPub, timeoutMs) {
   if ((!(al_len(expectedPub) === 32n))) {
     return null;
