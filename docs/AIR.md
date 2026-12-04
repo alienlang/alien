@@ -103,7 +103,7 @@ end, optimizer, runtime logic, GC and proofs are shared.
   and [`xa_verify`](../tools/xa_verify.aln) are about **source** semantics; the
   caps/uniqueness checkers already work on the AST.
 - Phase 1 keeps the AST `-O2` rewriter
-  ([`xa-o2-transform-mod`](../src/xa_comp_analysis.aln#L26322)) in front of AIR.
+  ([`xa-o2-transform-mod`](../src/xa_comp_analysis.aln#L26379)) in front of AIR.
 - `--trace <fn|*>` and `--profile`/`--profile-json` run
   as an H-level instrumentation pass before lowering
   (`--trace` disables leaf frames, exact-MV and inlining;
@@ -247,7 +247,7 @@ Kept from x86 unchanged; every target uses it.
   are told apart by address, so headers have no GC bits.
 - A word is **GC-safe** if its tag is 0 or 7, or it is a
   valid tagged pointer, or it points outside every heap.
-  (Verified: [`rt_gc_copy`](../src/xa_air_rt.aln#L3508) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L508) both skip
+  (Verified: [`rt_gc_copy`](../src/xa_air_rt.aln#L3509) and [`rt_rem_slot`](../src/xa_air_rt_w1_sys.aln#L508) both skip
   tags 0 and 7.)
 
 ### 4.1 AIR representation types
@@ -559,7 +559,7 @@ Terminators: `jump B args`, `br c B1 B2`,
 
 - Caps: `io fs-ro fs-rw net exec actors jit try dyn`,
   using today's lattice (`fs` = `fs-ro|fs-rw`, and
-  `fs-rw` grants `fs-ro`; [`xa-cap-allowed-p`](../src/xa_comp_analysis.aln#L12068)), not a
+  `fs-rw` grants `fs-ro`; [`xa-cap-allowed-p`](../src/xa_comp_analysis.aln#L12125)), not a
   plain bit subset. `dyn` attaches to effectful indirect
   calls.
 - Caps stay attached to `call.rt`/`l.sys` even after a
@@ -567,7 +567,7 @@ Terminators: `jump B args`, `br c B1 B2`,
   explicitly privileged module.
 - The AIR verifier re-checks caps containment after
   optimization **in addition to** the source checkers
-  ([`xa-check-fn-caps-mod`](../src/xa_comp_analysis.aln#L28699), [`xa-check-caps-mod`](../src/xa_comp_analysis.aln#L12271)) and the
+  ([`xa-check-fn-caps-mod`](../src/xa_comp_analysis.aln#L28756), [`xa-check-caps-mod`](../src/xa_comp_analysis.aln#L12328)) and the
   runtime mask at TC `caps-mask`. A violation reports
   the `(src ID)` location as a normal compile error.
 - [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return)/[`return-val`](language-guide.md#conditionals-branching--non-local-return-catch-return): dynamically scoped across
@@ -696,7 +696,7 @@ the front end never thinks about them.
 
 - `(= p (l.alloc N HDR))` bumps `hp` by `N`, compares
   against the pinned `hl` (never a TC slot: the sandbox
-  lowers `hl`), takes a cold slow path ([`rt_alloc`](../src/xa_air_rt.aln#L3475), a
+  lowers `hl`), takes a cold slow path ([`rt_alloc`](../src/xa_air_rt.aln#L3476), a
   safepoint) on overflow, writes the header, and returns
   a `ptr`.
 - The object is initialised by plain stores and tagged
@@ -722,7 +722,7 @@ the front end never thinks about them.
   bump fast path clobbers only `rax`/`rcx` (`r11` stays
   reserved), keeping other caller-saved registers live
   across allocations on the hot path. The out-of-line
-  [`rt_alloc`](../src/xa_air_rt.aln#L3475) slow path saves every caller-saved register
+  [`rt_alloc`](../src/xa_air_rt.aln#L3476) slow path saves every caller-saved register
   live across the safepoint into RA-planned save slots
   ([`xa-air-ra-res-save-plan`](../src/xa_air_ra.aln#L3370): counted GC slots for `val`,
   raw slots otherwise), calls `rt_alloc`, reloads those
@@ -902,7 +902,7 @@ conventions. Each `call.rt` target therefore has a
 - input and output registers (e.g. [`rt_fbip_*`](../src/xa_rt_prims.aln#L11523) take
   `rdi/rsi/rdx`; [`rt_call_clo`](../src/xa_rt_prims.aln#L5297) takes `rdx = rsp`);
 - clobber set (small for fast-path helpers like
-  [`rt_cons_slow`](../src/xa_air_rt.aln#L3970), [`rt_f64_box`](../src/xa_air_rt.aln#L5399); xmm preserved);
+  [`rt_cons_slow`](../src/xa_air_rt.aln#L3983), [`rt_f64_box`](../src/xa_air_rt.aln#L5501); xmm preserved);
 - GC class: `gc`, `nogc`, `fatal`, plus `move`/`hp`;
 - entry kind: `call` or `jmp` (tail). Traps lower to
   `(cold)` blocks ending in `(trap KIND args)` → `mov`
@@ -1115,7 +1115,7 @@ exists on x86-64:
 | BCE (IPA, seeded) | H: range facts |
 | `$u` entries, param guards | H: `call.u` |
 | f64 unboxing, `$f64` ABI | H: rep selection |
-| FBIP [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L2815) | H: reuse ops (§4.2) |
+| FBIP [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L2822) | H: reuse ops (§4.2) |
 | exact MV, MV leaf finish | H: static arity |
 | dense case jump tables | H→L: `switch` / balanced BST ([`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L4314)) |
 | symbol PHF / by-length | H→L: portable PHF `switch` + `h.eq` slot check ([`xa-air-l-symcase-emit`](../src/xa_air_lower.aln#L4086)) |

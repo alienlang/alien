@@ -14,7 +14,7 @@ This guide is the practical reference for writing concurrent, parallel, fault-to
 6. [Non-Blocking Networking & File I/O under ACR](#6-non-blocking-networking--file-io-under-acr)
 7. [Running, Cross-Compiling & Tuning ACR](#7-running-cross-compiling--tuning-acr)
 8. [Measured Benchmark Results](#8-measured-benchmark-results)
-9. [How to Utilize ACR Well - and When NOT to Bother](#9-how-to-utilize-acr-well---and-when-not-to-bother)
+9. [How to Use ACR Well - and When NOT to Bother](#9-how-to-use-acr-well---and-when-not-to-bother)
 
 ---
 
@@ -26,8 +26,8 @@ Alien gives you four concurrency tiers over one immutable language. Pick the sim
 |---|---|---|---|---|---|
 | **Sequential pure** | Plain `def`, `with-arena`, `!T` FBIP, AVX2/NEON SIMD | *(none)* | Single OS thread (+ auto 4-chunk SIMD for `>= 128 KB` vectors) | 1 thread, 32 MiB nursery | CLI tools, compilers, parsers, numeric kernels, formally verified pure code (`--verify`) |
 | **Pure fork-join** | `par-let`, `pmap-vec`, `pfold`, `par-run`, `future`/`force`, borrowed `pmap` | *(none)* (`pmap`: `!actors`) | Fixed OS worker pool (stock runtime) | Zero-copy read-only borrow; `<= 126` items zero `mmap` | Deterministic CPU-bound batch parallelism, divide-and-conquer, map-reduce |
-| **Stock OS-thread actors** | `spawn`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, `node-listen`/`node-connect` | `!actors` (plus `!net` for remote nodes) | 1 Linux `clone` OS thread per actor (default `build/alien`) | `256 KB` nursery + `2 MiB` guarded stack per actor; tens to hundreds of actors | Small actor scripts (`<= 16` actors), distributed multi-node TCP actors, programs mixing actors with `pmap`/`future`/`xa-jit-*`/`sys-exec` |
-| **ACR M:N green actors** | Core actor ops + `lib/acr_supervisor.aln` + `lib/acr_net.aln` + non-blocking `unix-*` & dirty file I/O | `!actors` (plus `!io`/`!net`/`!fs` as needed) | M:N preemptive green actors (`build/alien --acr`, x86-64 & AArch64) | `64 KB` initial nursery + `256 KB` guarded stack (~31.4 KB resident/actor at 100k live on 5 OS threads) | Hundreds to 100k+ concurrent actors, high-fanout TCP/Unix servers, fault-tolerant supervision trees, preemptive fairness on few cores, rapid actor churn |
+| **Stock OS-thread actors** | `spawn`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, `node-listen`/`node-connect` | `!actors` (plus `!net` for remote nodes) | 1 Linux `clone` OS thread per actor (default `build/alien`) | `256 KB` nursery + `2 MiB` guarded stack per actor; tens to hundreds of actors | Small actor scripts (`<= 16` actors), distributed multi-node TCP actors, programs mixing actors with `xa-jit-*` or `mmap-file` |
+| **ACR M:N green actors** | Core actor ops + unified `future`/`force`/`pmap`/`pmap-vec`/`pfold`/`par-run`/`par-let` + `lib/acr_supervisor.aln` + `lib/acr_net.aln` (IPv4/IPv6 TCP, UDP, DNS) + `lib/acr_http.aln` (HTTP/1.1 + SSE) + non-blocking `unix-*`, `sys-exec`/`proc-*`/`read-line` & dirty FS I/O | `!actors` (plus `!io`/`!net`/`!fs`/`!exec` as needed) | M:N preemptive green actors (`build/alien --acr`, x86-64 & AArch64) | `64 KB` initial nursery + `256 KB` guarded stack (~31.4 KB resident/actor at 100k live on 5 OS threads) | Hundreds to 100k+ concurrent actors, high-fanout HTTP/TCP/UDP/Unix servers, fault-tolerant supervision trees, preemptive fairness on few cores, rapid actor churn |
 
 Default stock builds (`build/alien` without `--acr`) never invoke ACR codegen or runtime code and pay **zero runtime overhead**.
 
@@ -57,9 +57,9 @@ Because every Alien value is strictly immutable and there are no mutable globals
 
 - **M:N workers**: ACR maps arbitrarily many green actors onto `ALIEN_ACR_WORKERS` OS worker threads (default `min(nproc, 8)`, range `1..64`) using power-of-two-choices spawn placement.
 - **Work-stealing with Dekker idle wakeup**: Idle workers steal runnable actors via non-blocking `cmpxchg` trylocks (`ALIEN_ACR_WORK_STEAL=1`) and are woken promptly via Dekker synchronization when work arrives, scaling CPU-bound actor fan-out to **3.59x** (up to **4.19x**) on 4 workers vs **2.42x** without stealing.
-- **Zero-syscall `(stack, TC)` pooling**: Reaped actor stacks and Thread Contexts are recycled into a bounded per-worker freelist (`ALIEN_ACR_POOL_CAP`, default `16`), eliminating `mmap`/`munmap` and page-fault churn on rapid spawn/exit workloads (**1.65x** speedup on `churn 5000`).
+- **Zero-syscall `(stack, TC, nursery, remset)` pooling**: Reaped actor stacks, Thread Contexts, 64 KiB nurseries, and 4 KiB remsets are recycled into a bounded per-worker freelist (`ALIEN_ACR_POOL_CAP`, default `16`), eliminating `mmap`/`munmap` and page-fault churn on rapid spawn/exit workloads (**6.23 us/actor** on `churn 5000` W=1, **41x** faster than stock OS threads).
 - **Zero-syscall context switches**:
-  - **x86-64**: Runtime-probes `/proc/self/auxv` (`AT_HWCAP2`) for `FSGSBASE`; when supported (`ALIEN_ACR_FSGSBASE=1`, default), switches `GS` with a single `wrgsbase rdx` instruction (**2.03x** faster ping-pong: `363 ns/hop` vs `737 ns/hop`), falling back automatically to `arch_prctl` on older kernels/CPUs.
+  - **x86-64**: Runtime-probes `/proc/self/auxv` (`AT_HWCAP2`) for `FSGSBASE`; when supported (`ALIEN_ACR_FSGSBASE=1`, default), switches `GS` with a single `wrgsbase rdx` instruction and Dekker-guarded futex skips (**161 ns/hop** on `pingpong 50000`, **53x** faster than stock OS threads), falling back automatically to `arch_prctl` on older kernels/CPUs.
   - **AArch64**: Switches the pinned TC register `x28` and mirrors it in `TPIDR_EL0` without syscalls, while preserving AAPCS64 integer and floating-point (`d8..d15`) callee-saves.
 
 ### Non-Blocking I/O: Dirty Pool vs. `epoll` Reactor & `ST_WAITING_IO`
@@ -67,16 +67,16 @@ Because every Alien value is strictly immutable and there are no mutable globals
 ACR keeps scheduler workers responsive under blocking I/O through two dedicated subsystems and a distinct actor park state:
 
 - **`ST_WAITING_IO` (state 5)**: Parks an actor specifically on an in-flight I/O completion rather than a mailbox receive, preventing incoming messages or exit signals from prematurely waking an actor while a kernel or dirty-worker operation owns its request.
-- **Bounded dirty I/O thread pool (`ALIEN_ACR_DIRTY_WORKERS`, default `2`, range `1..16`)**: Offloads blocking filesystem builtins (`read-file`, `write-file`, `append-file`, `bytes-write-file`, `sys-stat`, `sys-mkdir`, `sys-rename`, `sys-unlink`) off scheduler workers, marshaling arguments off-heap and reconstructing the Alien return value on the actor's own private heap on wake.
-- **Single dedicated Linux `epoll` + `eventfd2` reactor OS thread**: Multiplexes all non-blocking `unix-*` (all 8 builtins) and `lib/acr_net.aln` `acr-tcp-*` (all 6 primitives) sockets across both x86-64 (12-byte packed `epoll_event`) and AArch64 (16-byte aligned `epoll_event`) using ABA-free `fd + 1` event data, an owned 4,096-slot handle table, and `MSG_NOSIGNAL` - without stalling either scheduler workers or the dirty I/O pool.
+- **Bounded dirty I/O thread pool (`ALIEN_ACR_DIRTY_WORKERS`, default `2`, range `1..16`)**: Offloads blocking filesystem and subprocess builtins (`read-file`, `write-file`, `append-file`, `bytes-write-file`, `sys-stat`, `sys-lstat`, `sys-readlink`, `sys-getcwd`, `sys-readdir`, `sys-mkdir`, `sys-rename`, `sys-unlink`, `read-line`, `sys-exec`, `proc-spawn`, `proc-write`, `proc-read-line`, `proc-wait`) off scheduler workers, marshaling arguments off-heap and reconstructing the Alien return value on the actor's own private heap on wake.
+- **Single dedicated Linux `epoll` + `eventfd2` reactor OS thread**: Multiplexes all non-blocking `unix-*` (all 8 builtins), IPv4/IPv6 TCP (`acr-tcp-*`, `acr-tcp6-*`), IPv4/IPv6 UDP (`acr-udp-*`), pure-Alien RFC-1035 DNS (`acr-dns-*`), and green-actor HTTP/1.1 + SSE (`lib/acr_http.aln`) across both x86-64 (12-byte packed `epoll_event`) and AArch64 (16-byte aligned `epoll_event`) using ABA-free handle slots, `close_key` cancellation, and `MSG_NOSIGNAL` - without stalling either scheduler workers or the dirty I/O pool.
 
 ---
 
 ## 3. Pure Deterministic Parallelism
 
-Use pure fork-join constructs on the **stock runtime** whenever you have CPU-bound data parallelism and want **deterministic results** with zero locks and (except for `pmap`) zero capability tags.
+Use pure fork-join constructs whenever you have CPU-bound data parallelism and want **deterministic results** with zero locks and (except for `pmap`) zero capability tags.
 
-> **Important:** Pure fork-join primitives (`pmap`, `pmap-vec`, `pfold`, `par-run`, `future`, `force`) are designed for stock builds and are explicitly rejected fail-closed under `--acr`. Do not pass `--acr` to CPU-bound fork-join batch jobs.
+> **Note:** `future`, `force`, `pmap`, `pmap-vec`, `pfold`, `par-run`, and `par-let` now work identically on **both stock Alien and `--acr`** (where `src/xa_acr_par.aln` lowers them onto ACR green actors with exact stdout parity and `ST_WAITING_IO` parking in `force`). For standalone CPU-bound batch programs without actors, stock Alien still avoids scheduler init overhead.
 
 ### Structured Fork-Join: `par-let`, `pmap-vec`, `pfold`, `par-run`, `future`/`force`
 
@@ -295,21 +295,25 @@ build/alien --acr --lib-dir lib -O2 --file sup_demo.aln --run main
 
 Under `--acr`, network sockets and filesystem I/O never stall scheduler worker threads:
 
-- **IPv4 TCP (`lib/acr_net.aln`)** and **Unix domain sockets (`unix-*`)** share the dedicated single Linux `epoll` + `eventfd2` reactor OS thread.
-- **Filesystem operations** (`read-file`, `write-file`, `append-file`, `bytes-write-file`, `sys-stat`, `sys-mkdir`, `sys-rename`, `sys-unlink`) execute on the bounded dirty I/O thread pool.
+- **IPv4/IPv6 TCP, UDP & pure-Alien DNS (`lib/acr_net.aln`)**, **HTTP/1.1 + SSE (`lib/acr_http.aln`)**, and **Unix domain sockets (`unix-*`)** share the dedicated single Linux `epoll` + `eventfd2` reactor OS thread.
+- **Filesystem & subprocess operations** (`read-file`, `write-file`, `append-file`, `bytes-write-file`, `sys-stat`, `sys-lstat`, `sys-readlink`, `sys-getcwd`, `sys-readdir`, `sys-mkdir`, `sys-rename`, `sys-unlink`, `read-line`, `sys-exec`, `proc-*`) execute on the bounded dirty I/O thread pool.
 
-### IPv4 TCP Primitives (`lib/acr_net.aln`)
+### TCP, UDP, IPv6, DNS (`lib/acr_net.aln`) & HTTP/1.1 + SSE (`lib/acr_http.aln`)
 
-Import with `(import acr_net)` or `(import acr_net :as net)`. Backed by an owned 4,096-slot handle table and `MSG_NOSIGNAL` (no `SIGPIPE` process kills):
+Import with `(import acr_net :as net)` or `(import acr_http :as http)`. Backed by an owned 4,096-slot ABA-safe handle table (`CLOSING` sentinel + `close_key` cancellation) and `MSG_NOSIGNAL`:
 
 | Function | Signature | Return Value |
 |---|---|---|
-| `acr-tcp-listen` | `(port i64)` | `(cons lfd bound-port)` on success, or `nil` on error. `port = 0` picks an ephemeral port on `127.0.0.1`; `port < 0` binds `0.0.0.0:abs(port)`. |
-| `acr-tcp-accept` | `(lfd i64) (timeout-ms i64)` | Client `fd` on success, or `nil` on timeout/error (`timeout-ms < 0` waits indefinitely). |
-| `acr-tcp-connect` | `(host str) (port i64) (timeout-ms i64)` | Connected `fd` on success, or `nil` on timeout/error (`host` is dotted IPv4 or `"localhost"`). |
+| `acr-tcp-listen` / `acr-tcp6-listen` | `(port i64)` | `(cons lfd bound-port)` on success, or `nil` on error (`0` picks ephemeral on `127.0.0.1` / `[::1]`; `< 0` binds `0.0.0.0` / `[::]`). |
+| `acr-tcp-accept` | `(lfd i64) (timeout-ms i64)` | Client `fd` on success, or `nil` on timeout/error (`timeout-ms < 0` waits indefinitely). Works for both IPv4 and IPv6 listeners. |
+| `acr-tcp-connect` / `acr-tcp6-connect` | `(host str) (port i64) (timeout-ms i64)` | Connected `fd` on success, or `nil` on timeout/error (`host` is dotted IPv4 / IPv6 literal or `"localhost"`). |
 | `acr-tcp-read` | `(fd i64) (max-bytes i64) (timeout-ms i64)` | Non-empty `str` chunk, `""` on clean EOF, or `nil` on timeout/error. |
 | `acr-tcp-write` | `(fd i64) (data str) (timeout-ms i64)` | Total bytes written on success, or `nil` on timeout/error. |
-| `acr-tcp-close` | `(fd i64)` | `t` on success, or `nil` on invalid `fd`. |
+| `acr-tcp-close` | `(fd i64)` | `t` on success (immediately waking any parked accept/read/write actors with `nil`), or `nil` on invalid `fd`. |
+| `acr-udp-bind` | `(host str) (port i64)` | `(cons ufd bound-port)` for non-blocking IPv4/IPv6 UDP, or `nil`. |
+| `acr-udp-send-to` / `acr-udp-recv-from` / `acr-udp-close` | `(fd ...)` | Non-blocking datagram send/recv (`(list payload peer-ip peer-port)`) and close over the `epoll` reactor. |
+| `acr-dns-resolve` / `acr-dns-query-server` | `(host [server port qtype] timeout-ms)` | Pure-Alien non-blocking RFC-1035 DNS A/AAAA resolution (`/etc/hosts` + `/etc/resolv.conf` UDP queries, zero libc). |
+| `acr-http-start` / `acr-http-router` / `acr-http-get` / `acr-http-stream-*` | `(lib/acr_http.aln)` | Supervised green-actor HTTP/1.1 server (keep-alive, chunked/SSE streaming, per-connection crash isolation) & client (**14,388 req/s** keep-alive on 64 concurrent clients). |
 
 #### Example: Concurrent IPv4 TCP Echo Server
 
@@ -461,8 +465,8 @@ build/alien --acr --target aarch64-linux -O2 --lib-dir lib \
   --file server.aln --out-elf build/server_arm64
 
 # Run the full ACR test gates and benchmarks
-make test-acr      # x86-64 strict test suite (65/65)
-make test-acr-a64  # AArch64 QEMU E2E suite (14/14 + t12 + t13)
+make test-acr      # x86-64 strict test suite (91/91)
+make test-acr-a64  # AArch64 QEMU E2E suite (22/22)
 make bench-acr     # head-to-head ACR vs stock benchmark suite
 ```
 
@@ -492,8 +496,9 @@ All numbers below are verified head-to-head measurements from `bench/acr/run_acr
 
 | Workload | Stock OS Threads (`air-m4b`) | ACR Green Actors (`--acr`) | Speedup / Takeaway |
 |---|---:|---:|---|
-| `pingpong 50000` (hop latency) | `8,666 ns/hop` (`878 ms`) | **`363 ns/hop`** (`50 ms`, `FSGSBASE=1`) / `737 ns/hop` (`FSGSBASE=0`) | **23.9x faster** overall (**2.03x** from `wrgsbase`) |
-| `churn 5000` (spawn + exit) | `255.20 us/actor` (`1,291 ms`) | **`14.00 us/actor`** (`82 ms`, `POOL_CAP=16`) / `23.04 us` (`POOL_CAP=0`) | **18.2x faster** overall (**1.65x** from `(stack, TC)` pooling) |
+| `pingpong 50000` (hop latency) | `8,666 ns/hop` (`878 ms`) | **`161 ns/hop`** (`16 ms`, `W=4` & `W=1`, `FSGSBASE=1` + Dekker wake skip) | **53.8x faster** overall |
+| `churn 5000` (spawn + exit, `W=1`) | `255.20 us/actor` (`1,291 ms`) | **`6.23 us/actor`** (`31 ms`, pooled `(stack, TC, nursery, remset)`) | **41.0x faster** overall |
+| `acr_http_bench` (`64` clients, `W=4`) | *(OS-thread per conn)* | **`14,388 req/sec`** keep-alive (`p50 = 987 us`) / **`6,391 req/sec`** fresh-conn (`p50 = 4.2 ms`) | Supervised green-actor HTTP/1.1 + SSE |
 | `fanout 1000` (live actors) | `254 ms` (`1,001` OS threads) | **`157 ms`** (`5` OS threads) | **1.62x faster**, 200x fewer OS threads |
 | `fanout 100000` (live actors) | Cannot spawn on standard Linux thread limits | **`23.25 s`** (`4` workers / `5` OS threads, `VmHWM = 3.00 GiB`, `~31.4 KB/actor`) | 100,000 simultaneously live actors |
 | `hog 200` (CPU hog fairness, `W=1`) | `p50 = 20 us`, `p99 = 52 us` | **`p50 = 10 us`, `p99 = 33 us`** (vs `--acr-coop` starving `5,011 ms`) | Preemptive fairness beats cooperative starvation and matches/beats OS preemption |
@@ -502,35 +507,33 @@ All numbers below are verified head-to-head measurements from `bench/acr/run_acr
 ### Multicore Work-Stealing, `epoll` Reactor & Cross-Arch Gates
 
 - **Work-stealing scaling (`t09_work_stealing`, `W=4`)**: **`3.59x`** (up to **`4.19x`**) multicore speedup with Dekker idle-worker wakeup enabled (`WORK_STEAL=1`), vs `2.42x` with `WORK_STEAL=0` - and **`3.12x` to `3.65x`** on AArch64 under `qemu-aarch64`.
-- **Single-thread `epoll` reactor (`t13_tcp_epoll_reactor`)**: 64 simultaneous IPv4 TCP clients + 16 concurrent Unix domain socket clients + concurrent CPU ticker + 20 dirty file reads + accept/read timeouts **PASS** on both x86-64 (`W=1`/`W=4`, `-O1`/`-O2`) and AArch64 QEMU (`W=4`, `-O2`).
+- **Single-thread `epoll` reactor & HTTP/1.1 (`t13`..`t19`)**: 64 simultaneous TCP clients + 16 Unix domain socket clients + IPv6 TCP + 32 UDP datagram actors + RFC-1035 DNS + 256 concurrent HTTP/1.1 & SSE requests with handler crash isolation + non-blocking `sys-exec`/`proc-*`/`read-line` + unified `future`/`pmap`/`pfold`/`par-let` **PASS** on both x86-64 and AArch64 QEMU.
 - **Verification gates**:
-  - x86-64 `tests/acr/run-acr-tests.aln --strict`: **65/65 PASS, 0 FAIL, 0 SKIP**
-  - AArch64 `tests/acr/run-acr-a64-tests.aln`: **14/14 PASS** plus `t12` (links & supervisors) and `t13` (TCP/Unix `epoll` reactor) **PASS** under `qemu-aarch64`.
+  - x86-64 `tests/acr/run-acr-tests.aln --strict`: **91/91 PASS, 0 FAIL, 0 SKIP** (`t01`..`t19` + `t13_lifecycle`)
+  - AArch64 `tests/acr/run-acr-a64-tests.aln`: **22/22 PASS** under `qemu-aarch64` (`t01`..`t19`).
 
 ---
 
-## 9. How to Utilize ACR Well - and When NOT to Bother
+## 9. How to Use ACR Well - and When NOT to Bother
 
 ACR is a specialized server and concurrency runtime, not a blanket replacement for stock Alien. Both human developers and coding agents should choose it intentionally.
 
 ### When ACR Shines
 
 - **Hundreds to 100,000+ concurrent actors**: Connection-per-actor network servers, chat/pub-sub brokers, state machines, and fan-out coordinators where spawning OS threads hits kernel limits or wastes memory (`~31.4 KB/actor` at 100k live actors on 5 OS threads).
-- **High-fanout TCP and Unix domain socket servers**: Programs using `lib/acr_net.aln` (`acr-tcp-*`) and `unix-*` where many connections sit idle or stream concurrently on one `epoll` reactor thread.
+- **High-fanout HTTP/1.1, TCP, UDP, DNS, and Unix domain socket servers**: Programs using `lib/acr_http.aln`, `lib/acr_net.aln`, and `unix-*` where many connections sit idle or stream concurrently on one `epoll` reactor thread.
 - **Fairness under mixed CPU + latency-sensitive actors**: Workloads where long-running compute actors must share a small core budget (`W=1..4`) with low-latency message/socket handlers without starvation (`p99 = 33 us` on `W=1`).
 - **Fault-tolerant supervision trees**: Long-lived services that need `link`, `trap-exit`, `one-for-one`, `one-for-all`, `rest-for-one`, and sliding restart-intensity budgets (`lib/acr_supervisor.aln`).
-- **High actor churn & tight message ping-pong**: Request-per-actor architectures spawning thousands of short-lived actors (**18.2x** faster churn, **23.9x** faster hop latency than OS threads).
+- **High actor churn & tight message ping-pong**: Request-per-actor architectures spawning thousands of short-lived actors (**41x** faster churn W=1, **53.8x** faster hop latency than OS threads).
 
 ### When NOT to Bother with ACR
 
-- **CPU-bound batch parallelism**: For parsing batches of files, map-reduce, or divide-and-conquer compute, use **stock Alien** with `par-let`, `pmap-vec`, `pfold`, or zero-copy borrowed `pmap` + `with-arena` (plus AVX2/NEON auto-parallel SIMD). These are pure/deterministic, avoid message copying, and are intentionally rejected under `--acr`.
+- **Standalone CPU-bound batch parallelism (no actors)**: While `par-let`, `pmap`, `pmap-vec`, `pfold`, `par-run`, and `future`/`force` all work under `--acr`, standalone batch CPU jobs without actors run cleanly on **stock Alien** with zero scheduler startup cost and zero-copy borrowed `pmap` + `with-arena` (plus AVX2/NEON auto-parallel SIMD).
 - **Small, short-lived scripts (`<= 16` actors)**: For quick CLI tools like `examples/multicore_actors.aln`, stock OS threads finish in **10 ms** vs **14 ms** on ACR (because ACR initializes its scheduler workers). Stock Alien is simpler and faster to start.
-- **Programs requiring features that fail closed under `--acr`**: ACR explicitly rejects the following primitives at compile time (`acr-pass:`) so unsupported blocking or cross-runtime interactions never silently deadlock a worker:
-  - Distributed TCP actor nodes: `node-listen`, `node-connect` (use stock Alien for multi-node TCP actors, or `lib/acr_net.aln` for explicit IPv4 TCP protocols under ACR)
+- **Programs requiring features that fail closed under `--acr`**: ACR explicitly rejects the remaining unsupported primitives at compile time (`acr-pass:` / `acr-compile:`):
+  - Distributed TCP actor nodes: `node-listen`, `node-connect` (use stock Alien for multi-node TCP actors, or `lib/acr_net.aln` / `lib/acr_http.aln` for explicit IPv4/IPv6 TCP/UDP/HTTP protocols under ACR)
   - In-process JIT & sandboxes: `xa-jit-call`, `xa-jit-sandbox*`
-  - Stock fork-join / futures: `future`, `force`, `pmap`, `pmap-vec`, `pfold`, `par-run`
-  - Subprocesses: `proc-*`, `sys-exec`
-  - Unwired blocking I/O / filesystem inspection: `read-line`, `mmap-file`, `sys-lstat`, `sys-readlink`, `sys-getcwd`, `sys-readdir`
+  - Memory-mapped files: `mmap-file`
 - **Formally verified pure cores (`--verify` / `--verify-native`)**: Keep verification-critical algorithms in pure functions with no `!actors` tag; verify them directly with `--verify` / `--verify-native`, then call them from actors as needed.
 
 ### High-Leverage Patterns & Anti-Patterns
@@ -551,9 +554,9 @@ ACR is a specialized server and concurrency runtime, not a blanket replacement f
 
 Before choosing `build/alien --acr` for a task, verify all 6 items:
 
-1. **Does the program actually use actors (`!actors`) at scale, need supervision (`acr_supervisor`), or need concurrent TCP/Unix sockets (`acr_net` / `unix-*`)?** If it only needs parallel batch CPU work, stay on stock Alien with `par-let`/`pmap`/`pfold` + `with-arena`.
-2. **Are any fail-closed primitives used?** Check that the program does not call `node-listen`, `node-connect`, `xa-jit-*`, `future`/`force`/`pmap*`/`pfold`/`par-run`, `proc-*`/`sys-exec`, `read-line`, `mmap-file`, or `sys-{lstat,readlink,getcwd,readdir}`.
-3. **Is `--lib-dir lib` passed** whenever importing `acr_supervisor` or `acr_net`?
+1. **Does the program actually use actors (`!actors`) at scale, need supervision (`acr_supervisor`), or need concurrent HTTP/TCP/UDP/Unix sockets (`acr_http` / `acr_net` / `unix-*`)?** If it only needs parallel batch CPU work, stock Alien with `par-let`/`pmap`/`pfold` + `with-arena` is simpler and has zero scheduler startup cost.
+2. **Are any fail-closed primitives used?** Check that the program does not call `node-listen`, `node-connect`, `xa-jit-*`, or `mmap-file`.
+3. **Is `--lib-dir lib` passed** whenever importing `acr_supervisor`, `acr_net`, or `acr_http`?
 4. **Are timeouts and clean closes in place** on every `acr-tcp-*` / `unix-*` and `recv-match` path (`(:after ms ...)`) so actors never leak or hang?
 5. **Are capability annotations minimal and accurate** (`!actors`, `!io`, `!net`, `!fs`, plus `!dyn` when using `start-supervisor*`)?
 6. **Have you tested with both `ALIEN_ACR_WORKERS=1` and `ALIEN_ACR_WORKERS=4` (and `-O2`)** to catch any hidden ordering assumptions or race conditions?
