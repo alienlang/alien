@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 353 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 354 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4940,11 +4940,9 @@ pub fn xa_push_ascii_raw(s: Val, acc: Val) -> Val {
     }
 }
 
-/// Pack a REX.W register-register encoding directly; its prefix and ModR/M fields already fit in one byte.
+/// Pack a REX.W register-register encoding directly, without dispatching each REX and ModR/M field separately.
 pub fn xa_enc_rr_word(opc: i64, dst: i64, src: i64) -> i64 {
-    let rex = xa_rex_w1(xa_reg_hi(src), xa_reg_hi(dst));
-    let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
-    (216172782113783808 | (rex | (al_wrap((opc << 8)) | al_wrap((mrm << 16)))))
+    (216172782126366792 | ((if (src >= 8) { 4 } else { 0 }) | ((if (dst >= 8) { 1 } else { 0 }) | (al_wrap((opc << 8)) | (al_wrap(((src & 7) << 19)) | al_wrap(((dst & 7) << 16)))))))
 }
 
 /// Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
@@ -6643,12 +6641,18 @@ pub fn xa_can_short_br_pos_p(lbl: Val, pos: Val, acnt: Val, tbl: Val) -> Val {
     }
 }
 
-/// Fused pass-1 scan over one function's numeric IR that sizes instructions and records compact label,
-/// relaxable-branch, and align events in 5 registers (`meta` packs hasbr|acnt<<1|nlbls<<21); returns `nil`
-/// if symbolic opcodes require normalization.
+/// Fused pass-1 scan over one function's numeric IR. The public cursor is a byte run since the last event;
+/// the inner loop keeps the run's origin fixed and only computes its length when it records an event.
 pub fn xa_stream_pass1_align_fn(insts: Val, pos: Val, run: Val, evts: Val, meta: Val) -> Val {
+    xa_stream_pass1_align_cursor(insts, pos, al_wrap((pos - run)), evts, meta)
+}
+
+/// Sizes instructions and records compact label, branch and alignment events. `meta` packs
+/// hasbr|acnt<<1|nlbls<<21. Returns nil if symbolic opcodes require normalization.
+// local
+fn xa_stream_pass1_align_cursor(insts: Val, pos: Val, origin: Val, evts: Val, meta: Val) -> Val {
     if insts.is_none() {
-        vec![pos, run, evts, (meta >> 21), (!((meta & 1) == 0))]
+        vec![pos, al_wrap((pos - origin)), evts, (meta >> 21), (!((meta & 1) == 0))]
     } else {
         let ins = head(insts);
         let rest = tail(insts);
@@ -6657,10 +6661,10 @@ pub fn xa_stream_pass1_align_fn(insts: Val, pos: Val, run: Val, evts: Val, meta:
             0 => {
                 let lbl = head(tail(ins));
                 let pa = xa_pack_pos_acnt(pos, ((meta >> 1) & 1048575));
-                xa_stream_pass1_align_fn(rest, pos, 0, cons(cons(al_wrap((run << 6)), cons(pa, lbl)), evts), al_wrap((meta + 2097152)))
+                xa_stream_pass1_align_cursor(rest, pos, pos, cons(cons(al_wrap((al_wrap((pos - origin)) << 6)), cons(pa, lbl)), evts), al_wrap((meta + 2097152)))
             }
-            1 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 3)), al_wrap((run + 3)), evts, meta)
+            1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 => {
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + 3)), origin, evts, meta)
             }
             2 | 14 => {
                 let t1 = tail(ins);
@@ -6669,7 +6673,7 @@ pub fn xa_stream_pass1_align_fn(insts: Val, pos: Val, run: Val, evts: Val, meta:
                 let disp = head(tail(t2));
                 let sib = (if (bl == 4) { 1 } else { 0 });
                 let sz = (if ((disp == 0) && (!(bl == 5))) { al_wrap((3 + sib)) } else { (if ((disp >= -128) && (disp <= 127)) { al_wrap((4 + sib)) } else { al_wrap((7 + sib)) }) });
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
             }
             3 | 39 => {
                 let t1 = tail(ins);
@@ -6677,65 +6681,61 @@ pub fn xa_stream_pass1_align_fn(insts: Val, pos: Val, run: Val, evts: Val, meta:
                 let disp = head(tail(t1));
                 let sib = (if (bl == 4) { 1 } else { 0 });
                 let sz = (if ((disp == 0) && (!(bl == 5))) { al_wrap((3 + sib)) } else { (if ((disp >= -128) && (disp <= 127)) { al_wrap((4 + sib)) } else { al_wrap((7 + sib)) }) });
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
             }
             4 => {
                 let t1 = tail(ins);
                 let sz = xa_movri_size(head(t1), head(tail(t1)));
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
             }
             5 => {
                 let lbl = head(tail(tail(ins)));
                 let pa = xa_pack_pos_acnt(pos, ((meta >> 1) & 1048575));
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 6)), 0, cons(cons((al_wrap((run << 6)) | 5), cons(pa, lbl)), evts), (meta | 1))
+                let next = al_wrap((pos + 6));
+                xa_stream_pass1_align_cursor(rest, next, next, cons(cons((al_wrap((al_wrap((pos - origin)) << 6)) | 5), cons(pa, lbl)), evts), (meta | 1))
             }
             6 | 8 | 52 | 53 | 54 | 68 | 75 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 2)), al_wrap((run + 2)), evts, meta)
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + 2)), origin, evts, meta)
             }
             7 => {
                 let lbl = head(tail(ins));
                 let pa = xa_pack_pos_acnt(pos, ((meta >> 1) & 1048575));
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 5)), 0, cons(cons((al_wrap((run << 6)) | 7), cons(pa, lbl)), evts), (meta | 1))
+                let next = al_wrap((pos + 5));
+                xa_stream_pass1_align_cursor(rest, next, next, cons(cons((al_wrap((al_wrap((pos - origin)) << 6)) | 7), cons(pa, lbl)), evts), (meta | 1))
             }
             9 | 69 | 79 | 80 | 92 | 93 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 5)), al_wrap((run + 5)), evts, meta)
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + 5)), origin, evts, meta)
             }
             10 | 11 | 12 | 31 | 32 | 33 => {
                 let imm = head(tail(tail(ins)));
                 let sz = (if ((imm >= -128) && (imm <= 127)) { 4 } else { 7 });
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
             }
             13 => {
                 let t1 = tail(ins);
                 let sz = xa_testri_size(head(t1), head(tail(t1)));
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
             }
             15 | 16 | 17 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 7)), al_wrap((run + 7)), evts, meta)
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + 7)), origin, evts, meta)
             }
             18 | 19 => {
                 let sz = (if (head(tail(ins)) >= 8) { 2 } else { 1 });
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
             }
             21 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 1)), al_wrap((run + 1)), evts, meta)
-            }
-            22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 3)), al_wrap((run + 3)), evts, meta)
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + 1)), origin, evts, meta)
             }
             34 | 35 | 36 | 37 | 76 | 78 | 139 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + 4)), al_wrap((run + 4)), evts, meta)
+                xa_stream_pass1_align_cursor(rest, al_wrap((pos + 4)), origin, evts, meta)
             }
-            51 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + xa_align16_pad(pos))), 0, cons((al_wrap((run << 6)) | 51), evts), al_wrap((meta + 2)))
-            }
-            50 => {
-                xa_stream_pass1_align_fn(rest, al_wrap((pos + xa_align8_pad(pos))), 0, cons((al_wrap((run << 6)) | 50), evts), al_wrap((meta + 2)))
+            50 | 51 => {
+                let next = al_wrap((pos + (if (op == 51) { xa_align16_pad(pos) } else { xa_align8_pad(pos) })));
+                xa_stream_pass1_align_cursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6)) | op), evts), al_wrap((meta + 2)))
             }
             _ => {
                 if numberp(op) {
-                    let sz = xa_inst_size(ins, pos);
-                    xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta)
+                    xa_stream_pass1_align_cursor(rest, al_wrap((pos + xa_inst_size(ins, pos))), origin, evts, meta)
                 } else {
                     None
                 }
@@ -6917,12 +6917,8 @@ pub fn xa_stream_fn_pass2_loop(insts: Val, va: Val, gtbl: Val, ltbl: Val, brflag
                 xa_stream_fn_pass2_loop(rest, va, gtbl, ltbl, brflags, acc)
             }
             1 => {
-                let t1 = tail(ins);
-                let dst = head(t1);
-                let src = head(tail(t1));
-                let rex = xa_rex_w1(xa_reg_hi(src), xa_reg_hi(dst));
-                let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
-                xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons((216172782113818880 | (rex | al_wrap((mrm << 16)))), acc))
+                let fields = tail(ins);
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons(xa_enc_rr_word(137, head(fields), head(tail(fields))), acc))
             }
             2 | 14 => {
                 let t1 = tail(ins);
@@ -7139,13 +7135,8 @@ pub fn xa_stream_fn_pass2_loop(insts: Val, va: Val, gtbl: Val, ltbl: Val, brflag
                 xa_stream_fn_pass2_loop(rest, al_wrap((va + 1)), gtbl, ltbl, brflags, cons(xa_pk1(195), acc))
             }
             22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 => {
-                let t1 = tail(ins);
-                let dst = head(t1);
-                let src = head(tail(t1));
-                let opc = xa_alu_rr_opcode(op);
-                let rex = xa_rex_w1(xa_reg_hi(src), xa_reg_hi(dst));
-                let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
-                xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons((216172782113783808 | (rex | (al_wrap((opc << 8)) | al_wrap((mrm << 16))))), acc))
+                let fields = tail(ins);
+                xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons(xa_enc_rr_word(xa_alu_rr_opcode(op), head(fields), head(tail(fields))), acc))
             }
             34 | 35 | 36 => {
                 let t1 = tail(ins);

@@ -4808,6 +4808,10 @@
            (ns (nth 0 dres))
            (e3 (nth 1 dres))
            (fmask1 (nth 2 dres))
+           (is-catch-ent (or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter")))
+           ;; Track each catch op so CFG/region checks can skip only provably empty work.
+           (b32 (if is-catch-ent 32 0))
+           (b64 (if (or (not (fx= (fxand flags 256) 0)) (equal opstr "h.catch.exit")) 64 0))
            (b1 (if (or (not (fx= (fxand flags 96) 0)) (equal opstr "h.arena.enter") (equal opstr "h.arena.exit")) 1 0))
            (is-ptr-op (or (equal opstr "l.alloc") (equal opstr "l.alloc.fill") (equal opstr "l.addr") (equal opstr "l.tag")))
            (b2 (if is-ptr-op 2 0))
@@ -4819,14 +4823,13 @@
            (b8 (if (xa-air-v-consuming-op-p opstr flags attrs) 8 0))
            (unique-fact-p (xa-air-v-has-fact-p facts "unique"))
            (b16 (if unique-fact-p 16 0))
-           (nmask (fxor fmask1 (fxor (fxor b1 b2) (fxor (fxor b4 b8) b16))))
+           (nmask (fxor fmask1 (fxor (fxor b1 b2) (fxor (fxor b4 b8) (fxor b16 (fxor b32 b64))))))
            (e4a (if (null facts) e3
                   (xa-air-v-check-facts-list facts fn-name blk-name src (cat "inst " opstr) e3)))
            (e4 (if (null (xa-air-v-get-attr attrs "ret-guard"))
                  e4a
                  (xa-air-v-push-err e4a fn-name blk-name src
                    (cat "ret-guard attribute is only valid on tailcall terminators, not " opstr))))
-           (is-catch-ent (or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter")))
            (e5 (xa-air-v-check-op-list args blocks blkidx valtbl data-map fn-name blk-name src is-catch-ent e4))
            (e6 (cond
                  ((or (equal opstr "h.const")
@@ -4846,7 +4849,7 @@
                       ea)))
                  (t e5))))
       (->>
-        (if (or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter"))
+        (if is-catch-ent
           (if (and (fx= nargs 1) (eq (xa-air-v-op-tag (car args)) 'blk-ref))
             e6
             (xa-air-v-push-err e6 fn-name blk-name src
@@ -5184,27 +5187,32 @@
         (xa-air-v-rev-map-lists (fx+ b 1) nb (xa-sb-put b (reverse xs) m))))))
 
 ;; Builds the full CFG representation (edges, succs, preds, in-edges, handler-targets) across all blocks.
+;; Callers without a structural scan must always allow handler edges.
 (def xa-air-v-build-cfg-loop (blocks b nb blkidx edges-m succs-m preds-m in-edges-m htargets-m)
+  (xa-air-v-build-cfg-opts blocks b nb blkidx edges-m succs-m preds-m in-edges-m htargets-m t))
+
+;; Shares the CFG construction path while eliding the catch-edge rescan for a known catch-free function.
+(def xa-air-v-build-cfg-opts (blocks b nb blkidx edges-m succs-m preds-m in-edges-m htargets-m catch-p)
   (if (fx>= b nb)
     (list edges-m succs-m
           (xa-air-v-rev-map-lists 0 nb preds-m)
           (xa-air-v-rev-map-lists 0 nb in-edges-m)
           htargets-m)
     (let* ((blk (xa-air-v-blk-at blocks b))
-           (insts (xa-air-blk-insts blk))
            (term (xa-air-blk-term blk))
            (tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
-           (cres (xa-air-v-catch-edges-insts insts 0 (xa-air-v-ninsts insts) blkidx nil htargets-m))
-           (hedges (car cres))
-           (nhtm (cdr cres))
-           (alledges (xa-append-fast tedges hedges))
+           (cres (if catch-p
+                   (let ((insts (xa-air-blk-insts blk)))
+                     (xa-air-v-catch-edges-insts insts 0 (xa-air-v-ninsts insts) blkidx nil htargets-m))
+                   nil))
+           (alledges (if (null cres) tedges (xa-append-fast tedges (car cres))))
            (succs (xa-air-v-edges-to-succs alledges nil)))
-      (xa-air-v-build-cfg-loop blocks (fx+ b 1) nb blkidx
+      (xa-air-v-build-cfg-opts blocks (fx+ b 1) nb blkidx
         (xa-sb-put b alledges edges-m)
         (xa-sb-put b succs succs-m)
         (xa-air-v-add-preds b succs preds-m)
         (xa-air-v-add-in-edges b alledges in-edges-m)
-        nhtm))))
+        (if (null cres) htargets-m (cdr cres)) catch-p))))
 
 ;; Iterative DFS computing reverse postorder (RPO) over reachable CFG blocks from the entry block.
 (def xa-air-v-dfs-rpo-loop (stk visited post succs-m)
@@ -7499,7 +7507,8 @@
              (feat-mask (nth 2 sres))
              (e4 (xa-air-v-check-valtbl-entries ordered-vars valtbl seen-defs fn-name e3))
              (e5 (xa-air-v-check-unique-const-valtbl-blks ordered-vars valtbl blocks fn-name e4))
-             (cfg (xa-air-v-build-cfg-loop blocks 0 nb blkidx (map) (map) (map) (map) (map)))
+             (cfg (xa-air-v-build-cfg-opts blocks 0 nb blkidx (map) (map) (map) (map) (map)
+                    (not (fx= (fxand feat-mask 32) 0))))
              (edges-m (nth 0 cfg))
              (succs-m (nth 1 cfg))
              (preds-m (nth 2 cfg))
@@ -7514,7 +7523,11 @@
                        (xa-air-v-count-fn-uses blocks 0 nb valtbl (map))
                        (map)))
              (e7 (xa-air-v-check-unique-blks-uses blocks 0 nb in-edges-m valtbl uses-m fn-name e6))
-             (rres (xa-air-v-check-regions-cfg fn ordered-vars (not (fx= (fxand feat-mask 1) 0)) succs-m e7))
+             ;; No region instruction means every stack is empty. The later dataflow passes use
+             ;; rpo-num for reachability and read missing region stacks as nil.
+             (rres (if (and (null e7) (fx= (fxand feat-mask 97) 0))
+                     (cons (map) e7)
+                     (xa-air-v-check-regions-cfg fn ordered-vars (not (fx= (fxand feat-mask 1) 0)) succs-m e7)))
              (rstack-m (car rres))
              (e8 (cdr rres))
              (do-young-wb (or allow-priv-p (not (fx= (fxand feat-mask 4) 0))))

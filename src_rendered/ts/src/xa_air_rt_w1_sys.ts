@@ -5540,7 +5540,8 @@ export function xaAirRtW1sGcArenaRoutines(): unknown {
         sym("let"),
         [
           [sym("scan"), sym("i64"), sym("scan_s")],
-          [sym("to_p"), sym("ptr"), [sym("i64->ptr"), sym("to_p_in")]]
+          [sym("to_p"), sym("ptr"), [sym("i64->ptr"), sym("to_p_in")]],
+          [sym("tagged_span"), sym("i64"), [sym("and"), [sym("+"), sym("nsz"), 7n], -8n]]
         ],
         [
           sym("while"),
@@ -5632,7 +5633,7 @@ export function xaAirRtW1sGcArenaRoutines(): unknown {
                 [[sym("ov"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]]],
                 [
                   sym("if"),
-                  [sym("u<"), [sym("-"), sym("ov"), sym("ns")], sym("nsz")],
+                  [sym("u<"), [sym("-"), sym("ov"), sym("ns")], sym("tagged_span")],
                   [
                     sym("let"),
                     [[sym("tg"), sym("i64"), [sym("and"), sym("ov"), 7n]]],
@@ -5642,7 +5643,7 @@ export function xaAirRtW1sGcArenaRoutines(): unknown {
                       [
                         sym("let*"),
                         [
-                          [sym("op"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("ov"), sym("tg")]]],
+                          [sym("op"), sym("ptr"), [sym("i64->ptr"), [sym("and"), sym("ov"), -8n]]],
                           [sym("chdr"), sym("i64"), [sym("load"), sym("i64"), sym("op"), 0n]]
                         ],
                         [
@@ -14741,26 +14742,32 @@ export function xaAirRtW1sLispIoRoutines(): unknown {
                   sym("if"),
                   [sym("=="), sym("c"), 59n],
                   [
-                    sym("progn"),
-                    [sym("set!"), sym("idx"), [sym("+"), sym("idx"), 1n]],
+                    sym("let"),
                     [
-                      sym("while"),
-                      [sym("<"), sym("idx"), sym("slen")],
                       [
-                        sym("if"),
+                        sym("nl"),
+                        sym("i64"),
                         [
-                          sym("=="),
-                          [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("base_p")], sym("idx")]],
-                          10n
-                        ],
-                        [sym("break")]
-                      ],
-                      [sym("set!"), sym("idx"), [sym("+"), sym("idx"), 1n]]
+                          sym("sar"),
+                          [
+                            sym("val->i64"),
+                            [
+                              sym("call"),
+                              "rt_w1d_find_byte_short",
+                              [sym("i64->ptr"), sym("base_p")],
+                              [sym("+"), sym("idx"), 1n],
+                              sym("slen"),
+                              10n
+                            ]
+                          ],
+                          3n
+                        ]
+                      ]
                     ],
                     [
-                      sym("if"),
-                      [sym("<"), sym("idx"), sym("slen")],
-                      [sym("set!"), sym("idx"), [sym("+"), sym("idx"), 1n]]
+                      sym("set!"),
+                      sym("idx"),
+                      [sym("if"), [sym("<"), sym("nl"), 0n], sym("slen"), [sym("+"), sym("nl"), 1n]]
                     ],
                     [sym("continue")]
                   ]
@@ -15134,7 +15141,7 @@ export function xaAirRtW1sLispIoRoutines(): unknown {
                     [sym("=="), sym("have_item"), 0n],
                     [
                       sym("let"),
-                      [[sym("beg"), sym("i64"), sym("idx")], [sym("j"), sym("i64"), sym("idx")]],
+                      [[sym("beg"), sym("i64"), sym("idx")], [sym("j"), sym("i64"), [sym("+"), sym("idx"), 1n]]],
                       [
                         sym("while"),
                         [sym("<"), sym("j"), sym("slen")],
@@ -15165,11 +15172,7 @@ export function xaAirRtW1sLispIoRoutines(): unknown {
                         [
                           [sym("alen"), sym("i64"), [sym("-"), sym("j"), sym("beg")]],
                           [sym("ap"), sym("i64"), [sym("+"), sym("base_p"), sym("beg")]],
-                          [
-                            sym("c0"),
-                            sym("i64"),
-                            [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("ap")], 0n]]
-                          ]
+                          [sym("c0"), sym("i64"), sym("c")]
                         ],
                         [
                           sym("if"),

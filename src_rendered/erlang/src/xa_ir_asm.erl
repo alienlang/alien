@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 353 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 354 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len_loop/2, xa_list_len/1, xa_op_id_bad/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_memq/2, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_rt_data_cstr/3, xa_rt_data_q/3, xa_slot_off/1, xa_rt_data_bclo/4, xa_rt_act_emit_u32s_onto/2, xa_rt_act_sha_k_list/0, xa_rt_act_emit_shani_group_onto/2, xa_rt_act_emit_shani_groups_loop/2, xa_rt_act_emit_shani_64rounds_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_put/3, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_chk_i32_lbl/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_rb/3, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_fold_storeload/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_fwd_alist_to_map/2, xa_o2_fwd_put/4, xa_o2_build_fwd_loop/3, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_eflags_dead_p/2, xa_peep_next_real_ins/1, xa_peep_o2_dead_before_store/4, xa_peep_o2_emit_mov/4, xa_peep_o2_zero_ri/3, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_alu_ri_p/1, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_fold_storeload/4, xa_peep_o2_loop/5, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gcd_lowmask/1, xa_gcd_hibit/2, xa_gcd_memop/1, xa_gcd_regpos/1, xa_gcd_reg_at_p/3, xa_gcd_range_mask/3, xa_gcd_window_ok_p/2, xa_gcd_scratch_reg_p/1, xa_gcd_jtables/3, xa_gcd_new_data/3, xa_gcd_label_ids/6, xa_gcd_local_ids/3, xa_gcd_jt_touch_p/2, xa_gcd_jt_gap_ok_p/4, xa_gcd_jt_match_p/2, xa_gcd_table_ids/3, xa_gcd_flush/3, xa_gcd_fwd_rbp/6, xa_gcd_fwd_mem/5, xa_gcd_fwd_gen/6, xa_gcd_fwd_exit/6, xa_gcd_fwd/6, xa_gcd_lv/4, xa_gcd_lv_union/6, xa_gcd_iota/2, xa_gcd_bwd/6, xa_gcd_solve/5, xa_gcd_zeros/2, xa_gcd_decide/5, xa_gcd_emit_fills/3, xa_gcd_label_pos/2, xa_gcd_min_back/4, xa_gcd_back_edges/5, xa_gcd_loop_head_p/3, xa_gcd_loop_floor/5, xa_gcd_needs_above_p/2, xa_gcd_rewrite/5, xa_gcd_run/7, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xr_disp/6, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_xxx/4, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3, xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_pushi_size/1, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_aluri_size/1, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_rr_word/3, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f_xx_raw/4, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movri_raw/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_idxop_disp_raw/8, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_push_data_u64_raw/2, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_air_jit_code_off/0, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/4, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_packed/3, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/4, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_stream_fn_pass2/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/3, xa_stream_resolve_loop/3, xa_stream_finish_elf_opts/5, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2]).
 -export_type([xa_ir_str_list/0, xa_ir_int_list/0, xa_ir_str_pair/0, xa_ir_int_pair/0, xa_ir_id_map/0, xa_ir_str_set/0]).
@@ -4408,12 +4408,16 @@ xa_push_ascii_raw(S, Acc) ->
         false -> al_cons(S, Acc)
     end.
 
-%% Pack a REX.W register-register encoding directly; its prefix and ModR/M fields already fit in one byte.
+%% Pack a REX.W register-register encoding directly, without dispatching each REX and ModR/M field separately.
 % -spec xa_enc_rr_word(integer(), integer(), integer()) -> integer().
 xa_enc_rr_word(Opc, Dst, Src) ->
-    Rex = xa_rex_w1(xa_reg_hi(Src), xa_reg_hi(Dst)),
-    Mrm = xa_modrm(3, xa_reg_lo(Src), xa_reg_lo(Dst)),
-    (216172782113783808 bor (Rex bor (al_wrap((Opc bsl 8)) bor al_wrap((Mrm bsl 16))))).
+    (216172782126366792 bor (case (Src >= 8) of
+    true -> 4;
+    false -> 0
+end bor (case (Dst >= 8) of
+    true -> 1;
+    false -> 0
+end bor (al_wrap((Opc bsl 8)) bor (al_wrap(((Src band 7) bsl 19)) bor al_wrap(((Dst band 7) bsl 16))))))).
 
 %% Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
 xa_enc_movrr_raw(Dst, Src, Acc) ->
@@ -5777,12 +5781,17 @@ xa_can_short_br_pos_p(Lbl, Pos, Acnt, Tbl) ->
             (al_wrap((Dist + Pad)) =< 120)
     end.
 
-%% Fused pass-1 scan over one function's numeric IR that sizes instructions and records compact label,
-%% relaxable-branch, and align events in 5 registers (`meta` packs hasbr|acnt<<1|nlbls<<21); returns `nil`
-%% if symbolic opcodes require normalization.
+%% Fused pass-1 scan over one function's numeric IR. The public cursor is a byte run since the last event;
+%% the inner loop keeps the run's origin fixed and only computes its length when it records an event.
 xa_stream_pass1_align_fn(Insts, Pos, Run, Evts, Meta) ->
+    xa_stream_pass1_align_cursor(Insts, Pos, al_wrap((Pos - Run)), Evts, Meta).
+
+%% Sizes instructions and records compact label, branch and alignment events. `meta` packs
+%% hasbr|acnt<<1|nlbls<<21. Returns nil if symbolic opcodes require normalization.
+% local
+xa_stream_pass1_align_cursor(Insts, Pos, Origin, Evts, Meta) ->
     case (Insts =:= nil orelse Insts =:= []) of
-        true -> [Pos, Run, Evts, (Meta bsr 21), (not ((Meta band 1) =:= 0))];
+        true -> [Pos, al_wrap((Pos - Origin)), Evts, (Meta bsr 21), (not ((Meta band 1) =:= 0))];
         false ->
             Ins = al_car(Insts),
             Rest = al_cdr(Insts),
@@ -5790,15 +5799,15 @@ xa_stream_pass1_align_fn(Insts, Pos, Run, Evts, Meta) ->
             case Op of
                 0 -> Lbl = al_car(al_cdr(Ins)),
                 Pa = xa_pack_pos_acnt(Pos, ((Meta bsr 1) band 1048575)),
-                xa_stream_pass1_align_fn(
+                xa_stream_pass1_align_cursor(
                     Rest,
                     Pos,
-                    0,
-                    al_cons([al_wrap((Run bsl 6)) | al_cons(Pa, Lbl)], Evts),
+                    Pos,
+                    al_cons([al_wrap((al_wrap((Pos - Origin)) bsl 6)) | al_cons(Pa, Lbl)], Evts),
                     al_wrap((Meta + 2097152))
                 );
-                1 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 3)), al_wrap((Run + 3)), Evts, Meta);
-                AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14 -> T1 = al_cdr(Ins),
+                AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 29; AlCase_1 =:= 30 -> xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + 3)), Origin, Evts, Meta);
+                AlCase_2 when AlCase_2 =:= 2; AlCase_2 =:= 14 -> T1 = al_cdr(Ins),
                 T2 = al_cdr(T1),
                 Bl = (al_car(T2) band 7),
                 Disp = al_car(al_cdr(T2)),
@@ -5813,8 +5822,8 @@ xa_stream_pass1_align_fn(Insts, Pos, Run, Evts, Meta) ->
                         false -> al_wrap((7 + Sib))
                     end
                 end,
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz)), al_wrap((Run + Sz)), Evts, Meta);
-                AlCase_2 when AlCase_2 =:= 3; AlCase_2 =:= 39 -> T1_1 = al_cdr(Ins),
+                xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + Sz)), Origin, Evts, Meta);
+                AlCase_3 when AlCase_3 =:= 3; AlCase_3 =:= 39 -> T1_1 = al_cdr(Ins),
                 Bl_1 = (al_car(T1_1) band 7),
                 Disp_1 = al_car(al_cdr(T1_1)),
                 Sib_1 = case (Bl_1 =:= 4) of
@@ -5828,66 +5837,62 @@ xa_stream_pass1_align_fn(Insts, Pos, Run, Evts, Meta) ->
                         false -> al_wrap((7 + Sib_1))
                     end
                 end,
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_1)), al_wrap((Run + Sz_1)), Evts, Meta);
+                xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + Sz_1)), Origin, Evts, Meta);
                 4 -> T1_2 = al_cdr(Ins),
                 Sz_2 = xa_movri_size(al_car(T1_2), al_car(al_cdr(T1_2))),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_2)), al_wrap((Run + Sz_2)), Evts, Meta);
+                xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + Sz_2)), Origin, Evts, Meta);
                 5 -> Lbl_1 = al_car(al_cdr(al_cdr(Ins))),
                 Pa_1 = xa_pack_pos_acnt(Pos, ((Meta bsr 1) band 1048575)),
-                xa_stream_pass1_align_fn(
+                Next = al_wrap((Pos + 6)),
+                xa_stream_pass1_align_cursor(
                     Rest,
-                    al_wrap((Pos + 6)),
-                    0,
-                    al_cons([(al_wrap((Run bsl 6)) bor 5) | al_cons(Pa_1, Lbl_1)], Evts),
+                    Next,
+                    Next,
+                    al_cons([(al_wrap((al_wrap((Pos - Origin)) bsl 6)) bor 5) | al_cons(Pa_1, Lbl_1)], Evts),
                     (Meta bor 1)
                 );
-                AlCase_3 when AlCase_3 =:= 6; AlCase_3 =:= 8; AlCase_3 =:= 52; AlCase_3 =:= 53; AlCase_3 =:= 54; AlCase_3 =:= 68; AlCase_3 =:= 75 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 2)), al_wrap((Run + 2)), Evts, Meta);
+                AlCase_4 when AlCase_4 =:= 6; AlCase_4 =:= 8; AlCase_4 =:= 52; AlCase_4 =:= 53; AlCase_4 =:= 54; AlCase_4 =:= 68; AlCase_4 =:= 75 -> xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + 2)), Origin, Evts, Meta);
                 7 -> Lbl_2 = al_car(al_cdr(Ins)),
                 Pa_2 = xa_pack_pos_acnt(Pos, ((Meta bsr 1) band 1048575)),
-                xa_stream_pass1_align_fn(
+                Next_1 = al_wrap((Pos + 5)),
+                xa_stream_pass1_align_cursor(
                     Rest,
-                    al_wrap((Pos + 5)),
-                    0,
-                    al_cons([(al_wrap((Run bsl 6)) bor 7) | al_cons(Pa_2, Lbl_2)], Evts),
+                    Next_1,
+                    Next_1,
+                    al_cons([(al_wrap((al_wrap((Pos - Origin)) bsl 6)) bor 7) | al_cons(Pa_2, Lbl_2)], Evts),
                     (Meta bor 1)
                 );
-                AlCase_4 when AlCase_4 =:= 9; AlCase_4 =:= 69; AlCase_4 =:= 79; AlCase_4 =:= 80; AlCase_4 =:= 92; AlCase_4 =:= 93 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 5)), al_wrap((Run + 5)), Evts, Meta);
-                AlCase_5 when AlCase_5 =:= 10; AlCase_5 =:= 11; AlCase_5 =:= 12; AlCase_5 =:= 31; AlCase_5 =:= 32; AlCase_5 =:= 33 -> Imm = al_car(al_cdr(al_cdr(Ins))),
+                AlCase_5 when AlCase_5 =:= 9; AlCase_5 =:= 69; AlCase_5 =:= 79; AlCase_5 =:= 80; AlCase_5 =:= 92; AlCase_5 =:= 93 -> xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + 5)), Origin, Evts, Meta);
+                AlCase_6 when AlCase_6 =:= 10; AlCase_6 =:= 11; AlCase_6 =:= 12; AlCase_6 =:= 31; AlCase_6 =:= 32; AlCase_6 =:= 33 -> Imm = al_car(al_cdr(al_cdr(Ins))),
                 Sz_3 = case ((Imm >= -128) andalso (Imm =< 127)) of
                     true -> 4;
                     false -> 7
                 end,
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_3)), al_wrap((Run + Sz_3)), Evts, Meta);
+                xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + Sz_3)), Origin, Evts, Meta);
                 13 -> T1_3 = al_cdr(Ins),
                 Sz_4 = xa_testri_size(al_car(T1_3), al_car(al_cdr(T1_3))),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_4)), al_wrap((Run + Sz_4)), Evts, Meta);
-                AlCase_6 when AlCase_6 =:= 15; AlCase_6 =:= 16; AlCase_6 =:= 17 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 7)), al_wrap((Run + 7)), Evts, Meta);
-                AlCase_7 when AlCase_7 =:= 18; AlCase_7 =:= 19 -> Sz_5 = case (al_car(al_cdr(Ins)) >= 8) of
+                xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + Sz_4)), Origin, Evts, Meta);
+                AlCase_7 when AlCase_7 =:= 15; AlCase_7 =:= 16; AlCase_7 =:= 17 -> xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + 7)), Origin, Evts, Meta);
+                AlCase_8 when AlCase_8 =:= 18; AlCase_8 =:= 19 -> Sz_5 = case (al_car(al_cdr(Ins)) >= 8) of
                     true -> 2;
                     false -> 1
                 end,
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_5)), al_wrap((Run + Sz_5)), Evts, Meta);
-                21 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 1)), al_wrap((Run + 1)), Evts, Meta);
-                AlCase_8 when AlCase_8 =:= 22; AlCase_8 =:= 23; AlCase_8 =:= 24; AlCase_8 =:= 25; AlCase_8 =:= 26; AlCase_8 =:= 27; AlCase_8 =:= 28; AlCase_8 =:= 29; AlCase_8 =:= 30 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 3)), al_wrap((Run + 3)), Evts, Meta);
-                AlCase_9 when AlCase_9 =:= 34; AlCase_9 =:= 35; AlCase_9 =:= 36; AlCase_9 =:= 37; AlCase_9 =:= 76; AlCase_9 =:= 78; AlCase_9 =:= 139 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 4)), al_wrap((Run + 4)), Evts, Meta);
-                51 -> xa_stream_pass1_align_fn(
+                xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + Sz_5)), Origin, Evts, Meta);
+                21 -> xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + 1)), Origin, Evts, Meta);
+                AlCase_9 when AlCase_9 =:= 34; AlCase_9 =:= 35; AlCase_9 =:= 36; AlCase_9 =:= 37; AlCase_9 =:= 76; AlCase_9 =:= 78; AlCase_9 =:= 139 -> xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + 4)), Origin, Evts, Meta);
+                AlCase_10 when AlCase_10 =:= 50; AlCase_10 =:= 51 -> Next_2 = al_wrap((Pos + case (Op =:= 51) of
+    true -> xa_align16_pad(Pos);
+    false -> xa_align8_pad(Pos)
+end)),
+                xa_stream_pass1_align_cursor(
                     Rest,
-                    al_wrap((Pos + xa_align16_pad(Pos))),
-                    0,
-                    al_cons((al_wrap((Run bsl 6)) bor 51), Evts),
-                    al_wrap((Meta + 2))
-                );
-                50 -> xa_stream_pass1_align_fn(
-                    Rest,
-                    al_wrap((Pos + xa_align8_pad(Pos))),
-                    0,
-                    al_cons((al_wrap((Run bsl 6)) bor 50), Evts),
+                    Next_2,
+                    Next_2,
+                    al_cons((al_wrap((al_wrap((Pos - Origin)) bsl 6)) bor Op), Evts),
                     al_wrap((Meta + 2))
                 );
                 _ -> case is_number(Op) of
-                    true ->
-                        Sz_6 = xa_inst_size(Ins, Pos),
-                        xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_6)), al_wrap((Run + Sz_6)), Evts, Meta);
+                    true -> xa_stream_pass1_align_cursor(Rest, al_wrap((Pos + xa_inst_size(Ins, Pos))), Origin, Evts, Meta);
                     false -> nil
                 end
             end
@@ -6190,22 +6195,18 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
             Op = al_car(Ins),
             case Op of
                 0 -> xa_stream_fn_pass2_loop(Rest, Va, Gtbl, Ltbl, Brflags, Acc);
-                1 -> T1 = al_cdr(Ins),
-                Dst = al_car(T1),
-                Src = al_car(al_cdr(T1)),
-                Rex = xa_rex_w1(xa_reg_hi(Src), xa_reg_hi(Dst)),
-                Mrm = xa_modrm(3, xa_reg_lo(Src), xa_reg_lo(Dst)),
+                1 -> Fields = al_cdr(Ins),
                 xa_stream_fn_pass2_loop(
                     Rest,
                     al_wrap((Va + 3)),
                     Gtbl,
                     Ltbl,
                     Brflags,
-                    al_cons((216172782113818880 bor (Rex bor al_wrap((Mrm bsl 16)))), Acc)
+                    al_cons(xa_enc_rr_word(137, al_car(Fields), al_car(al_cdr(Fields))), Acc)
                 );
-                AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14 -> T1_1 = al_cdr(Ins),
-                T2 = al_cdr(T1_1),
-                R = al_car(T1_1),
+                AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14 -> T1 = al_cdr(Ins),
+                T2 = al_cdr(T1),
+                R = al_car(T1),
                 Base = al_car(T2),
                 Disp = al_car(al_cdr(T2)),
                 Opc8 = case (Op =:= 2) of
@@ -6284,9 +6285,9 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                         end
                     end
                 end;
-                AlCase_2 when AlCase_2 =:= 3; AlCase_2 =:= 39 -> T1_2 = al_cdr(Ins),
-                T2_1 = al_cdr(T1_2),
-                Base_1 = al_car(T1_2),
+                AlCase_2 when AlCase_2 =:= 3; AlCase_2 =:= 39 -> T1_1 = al_cdr(Ins),
+                T2_1 = al_cdr(T1_1),
+                Base_1 = al_car(T1_1),
                 Disp_1 = al_car(T2_1),
                 R_1 = al_car(al_cdr(T2_1)),
                 Is3 = (Op =:= 3),
@@ -6373,11 +6374,11 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                         end
                     end
                 end;
-                4 -> T1_3 = al_cdr(Ins),
-                Dst_1 = al_car(T1_3),
-                Imm = al_car(al_cdr(T1_3)),
-                Hi = xa_reg_hi(Dst_1),
-                Dlo = xa_reg_lo(Dst_1),
+                4 -> T1_2 = al_cdr(Ins),
+                Dst = al_car(T1_2),
+                Imm = al_car(al_cdr(T1_2)),
+                Hi = xa_reg_hi(Dst),
+                Dlo = xa_reg_lo(Dst),
                 case al_truthy(xa_u32_fits(Imm)) of
                     true ->
                         Opb = al_wrap((184 + Dlo)),
@@ -6402,7 +6403,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                 )
                         end;
                     false ->
-                        Rex_1 = xa_rex_b(Hi),
+                        Rex = xa_rex_b(Hi),
                         case al_truthy(xa_i32_fits(Imm)) of
                             true ->
                                 xa_stream_fn_pass2_loop(
@@ -6411,7 +6412,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    al_cons((504403158265546496 bor (Rex_1 bor (al_wrap((xa_modrm(3, 0, Dlo) bsl 16)) bor al_wrap(((Imm band 4294967295) bsl 24))))), Acc)
+                                    al_cons((504403158265546496 bor (Rex bor (al_wrap((xa_modrm(3, 0, Dlo) bsl 16)) bor al_wrap(((Imm band 4294967295) bsl 24))))), Acc)
                                 );
                             false ->
                                 xa_stream_fn_pass2_loop(
@@ -6420,13 +6421,13 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    xa_push_u64_raw(Imm, al_cons(xa_pk2(Rex_1, al_wrap((184 + Dlo))), Acc))
+                                    xa_push_u64_raw(Imm, al_cons(xa_pk2(Rex, al_wrap((184 + Dlo))), Acc))
                                 )
                         end
                 end;
-                5 -> T1_4 = al_cdr(Ins),
-                Cc = al_car(T1_4),
-                Lbl = al_car(al_cdr(T1_4)),
+                5 -> T1_3 = al_cdr(Ins),
+                Cc = al_car(T1_3),
+                Lbl = al_car(al_cdr(T1_3)),
                 Issh = case (is_list(Brflags) andalso Brflags =/= []) of true -> al_car(Brflags); false -> nil end,
                 Nbr = case (is_list(Brflags) andalso Brflags =/= []) of
                     true -> al_cdr(Brflags);
@@ -6470,9 +6471,9 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                             )
                         )
                 end;
-                6 -> T1_5 = al_cdr(Ins),
-                Cc_1 = al_car(T1_5),
-                Lbl_1 = al_car(al_cdr(T1_5)),
+                6 -> T1_4 = al_cdr(Ins),
+                Cc_1 = al_car(T1_4),
+                Lbl_1 = al_car(al_cdr(T1_4)),
                 xa_stream_fn_pass2_loop(
                     Rest,
                     al_wrap((Va + 2)),
@@ -6568,11 +6569,11 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                         Acc
                     )
                 );
-                AlCase_3 when AlCase_3 =:= 10; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33 -> T1_6 = al_cdr(Ins),
-                Dst_2 = al_car(T1_6),
-                Imm_1 = al_car(al_cdr(T1_6)),
-                Rex_2 = xa_rex_b(xa_reg_hi(Dst_2)),
-                Mrm_1 = xa_modrm(3, xa_alu_ri_ext(Op), xa_reg_lo(Dst_2)),
+                AlCase_3 when AlCase_3 =:= 10; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33 -> T1_5 = al_cdr(Ins),
+                Dst_1 = al_car(T1_5),
+                Imm_1 = al_car(al_cdr(T1_5)),
+                Rex_1 = xa_rex_b(xa_reg_hi(Dst_1)),
+                Mrm = xa_modrm(3, xa_alu_ri_ext(Op), xa_reg_lo(Dst_1)),
                 case ((Imm_1 >= -128) andalso (Imm_1 =< 127)) of
                     true ->
                         xa_stream_fn_pass2_loop(
@@ -6581,7 +6582,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                             Gtbl,
                             Ltbl,
                             Brflags,
-                            al_cons((288230376151745280 bor (Rex_2 bor (al_wrap((Mrm_1 bsl 16)) bor al_wrap(((Imm_1 band 255) bsl 24))))), Acc)
+                            al_cons((288230376151745280 bor (Rex_1 bor (al_wrap((Mrm bsl 16)) bor al_wrap(((Imm_1 band 255) bsl 24))))), Acc)
                         );
                     false ->
                         xa_stream_fn_pass2_loop(
@@ -6590,15 +6591,15 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                             Gtbl,
                             Ltbl,
                             Brflags,
-                            al_cons((504403158265528576 bor (Rex_2 bor (al_wrap((Mrm_1 bsl 16)) bor al_wrap(((xa_chk_i32(Imm_1, "alu-ri") band 4294967295) bsl 24))))), Acc)
+                            al_cons((504403158265528576 bor (Rex_1 bor (al_wrap((Mrm bsl 16)) bor al_wrap(((xa_chk_i32(Imm_1, "alu-ri") band 4294967295) bsl 24))))), Acc)
                         )
                 end;
-                13 -> T1_7 = al_cdr(Ins),
-                Dst_3 = al_car(T1_7),
-                Imm_2 = al_car(al_cdr(T1_7)),
+                13 -> T1_6 = al_cdr(Ins),
+                Dst_2 = al_car(T1_6),
+                Imm_2 = al_car(al_cdr(T1_6)),
                 case ((Imm_2 >= 0) andalso (Imm_2 =< 127)) of
                     true ->
-                        case (Dst_3 =:= 0) of
+                        case (Dst_2 =:= 0) of
                             true -> xa_stream_fn_pass2_loop(
                                 Rest,
                                 al_wrap((Va + 2)),
@@ -6607,23 +6608,23 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                 Brflags,
                                 al_cons(xa_pk2(168, Imm_2), Acc)
                             );
-                            false -> case (Dst_3 =< 3) of
+                            false -> case (Dst_2 =< 3) of
                                 true -> xa_stream_fn_pass2_loop(
                                     Rest,
                                     al_wrap((Va + 3)),
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    al_cons((216172782113784054 bor (al_wrap((xa_modrm(3, 0, Dst_3) bsl 8)) bor al_wrap((Imm_2 bsl 16)))), Acc)
+                                    al_cons((216172782113784054 bor (al_wrap((xa_modrm(3, 0, Dst_2) bsl 8)) bor al_wrap((Imm_2 bsl 16)))), Acc)
                                 );
-                                false -> case (Dst_3 =< 7) of
+                                false -> case (Dst_2 =< 7) of
                                     true -> xa_stream_fn_pass2_loop(
                                         Rest,
                                         al_wrap((Va + 4)),
                                         Gtbl,
                                         Ltbl,
                                         Brflags,
-                                        al_cons((288230376151774784 bor (al_wrap((xa_modrm(3, 0, Dst_3) bsl 16)) bor al_wrap((Imm_2 bsl 24)))), Acc)
+                                        al_cons((288230376151774784 bor (al_wrap((xa_modrm(3, 0, Dst_2) bsl 16)) bor al_wrap((Imm_2 bsl 24)))), Acc)
                                     );
                                     false -> xa_stream_fn_pass2_loop(
                                         Rest,
@@ -6631,26 +6632,26 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                         Gtbl,
                                         Ltbl,
                                         Brflags,
-                                        al_cons((288230376151774785 bor (al_wrap((xa_modrm(3, 0, xa_reg_lo(Dst_3)) bsl 16)) bor al_wrap((Imm_2 bsl 24)))), Acc)
+                                        al_cons((288230376151774785 bor (al_wrap((xa_modrm(3, 0, xa_reg_lo(Dst_2)) bsl 16)) bor al_wrap((Imm_2 bsl 24)))), Acc)
                                     )
                                 end
                             end
                         end;
                     false ->
-                        Rex_3 = xa_rex_b(xa_reg_hi(Dst_3)),
-                        Mrm_2 = xa_modrm(3, 0, xa_reg_lo(Dst_3)),
+                        Rex_2 = xa_rex_b(xa_reg_hi(Dst_2)),
+                        Mrm_1 = xa_modrm(3, 0, xa_reg_lo(Dst_2)),
                         xa_stream_fn_pass2_loop(
                             Rest,
                             al_wrap((Va + 7)),
                             Gtbl,
                             Ltbl,
                             Brflags,
-                            al_cons((504403158265558784 bor (Rex_3 bor (al_wrap((Mrm_2 bsl 16)) bor al_wrap(((xa_chk_i32(Imm_2, "test-ri") band 4294967295) bsl 24))))), Acc)
+                            al_cons((504403158265558784 bor (Rex_2 bor (al_wrap((Mrm_1 bsl 16)) bor al_wrap(((xa_chk_i32(Imm_2, "test-ri") band 4294967295) bsl 24))))), Acc)
                         )
                 end;
-                15 -> T1_8 = al_cdr(Ins),
-                R_2 = al_car(T1_8),
-                Lbl_5 = al_car(al_cdr(T1_8)),
+                15 -> T1_7 = al_cdr(Ins),
+                R_2 = al_car(T1_7),
+                Lbl_5 = al_car(al_cdr(T1_7)),
                 xa_stream_fn_pass2_loop(
                     Rest,
                     al_wrap((Va + 7)),
@@ -6669,9 +6670,9 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                         Acc
                     )
                 );
-                16 -> T1_9 = al_cdr(Ins),
-                R_3 = al_car(T1_9),
-                Lbl_6 = al_car(al_cdr(T1_9)),
+                16 -> T1_8 = al_cdr(Ins),
+                R_3 = al_car(T1_8),
+                Lbl_6 = al_car(al_cdr(T1_8)),
                 xa_stream_fn_pass2_loop(
                     Rest,
                     al_wrap((Va + 7)),
@@ -6690,9 +6691,9 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                         Acc
                     )
                 );
-                17 -> T1_10 = al_cdr(Ins),
-                Lbl_7 = al_car(T1_10),
-                R_4 = al_car(al_cdr(T1_10)),
+                17 -> T1_9 = al_cdr(Ins),
+                Lbl_7 = al_car(T1_9),
+                R_4 = al_car(al_cdr(T1_9)),
                 xa_stream_fn_pass2_loop(
                     Rest,
                     al_wrap((Va + 7)),
@@ -6742,46 +6743,41 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                     false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 1)), Gtbl, Ltbl, Brflags, al_cons(xa_pk1(Opb_2), Acc))
                 end;
                 21 -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 1)), Gtbl, Ltbl, Brflags, al_cons(xa_pk1(195), Acc));
-                AlCase_4 when AlCase_4 =:= 22; AlCase_4 =:= 23; AlCase_4 =:= 24; AlCase_4 =:= 25; AlCase_4 =:= 26; AlCase_4 =:= 27; AlCase_4 =:= 28; AlCase_4 =:= 29; AlCase_4 =:= 30 -> T1_11 = al_cdr(Ins),
-                Dst_4 = al_car(T1_11),
-                Src_1 = al_car(al_cdr(T1_11)),
-                Opc = xa_alu_rr_opcode(Op),
-                Rex_4 = xa_rex_w1(xa_reg_hi(Src_1), xa_reg_hi(Dst_4)),
-                Mrm_3 = xa_modrm(3, xa_reg_lo(Src_1), xa_reg_lo(Dst_4)),
+                AlCase_4 when AlCase_4 =:= 22; AlCase_4 =:= 23; AlCase_4 =:= 24; AlCase_4 =:= 25; AlCase_4 =:= 26; AlCase_4 =:= 27; AlCase_4 =:= 28; AlCase_4 =:= 29; AlCase_4 =:= 30 -> Fields_1 = al_cdr(Ins),
                 xa_stream_fn_pass2_loop(
                     Rest,
                     al_wrap((Va + 3)),
                     Gtbl,
                     Ltbl,
                     Brflags,
-                    al_cons((216172782113783808 bor (Rex_4 bor (al_wrap((Opc bsl 8)) bor al_wrap((Mrm_3 bsl 16))))), Acc)
+                    al_cons(xa_enc_rr_word(xa_alu_rr_opcode(Op), al_car(Fields_1), al_car(al_cdr(Fields_1))), Acc)
                 );
-                AlCase_5 when AlCase_5 =:= 34; AlCase_5 =:= 35; AlCase_5 =:= 36 -> T1_12 = al_cdr(Ins),
-                Dst_5 = al_car(T1_12),
-                Cnt = al_car(al_cdr(T1_12)),
+                AlCase_5 when AlCase_5 =:= 34; AlCase_5 =:= 35; AlCase_5 =:= 36 -> T1_10 = al_cdr(Ins),
+                Dst_3 = al_car(T1_10),
+                Cnt = al_car(al_cdr(T1_10)),
                 Ext = case Op of
                     34 -> 4;
                     35 -> 5;
                     _ -> 7
                 end,
-                Rex_5 = xa_rex_b(xa_reg_hi(Dst_5)),
-                Mrm_4 = xa_modrm(3, Ext, xa_reg_lo(Dst_5)),
+                Rex_3 = xa_rex_b(xa_reg_hi(Dst_3)),
+                Mrm_2 = xa_modrm(3, Ext, xa_reg_lo(Dst_3)),
                 xa_stream_fn_pass2_loop(
                     Rest,
                     al_wrap((Va + 4)),
                     Gtbl,
                     Ltbl,
                     Brflags,
-                    al_cons((288230376151761152 bor (Rex_5 bor (al_wrap((Mrm_4 bsl 16)) bor al_wrap(((Cnt band 255) bsl 24))))), Acc)
+                    al_cons((288230376151761152 bor (Rex_3 bor (al_wrap((Mrm_2 bsl 16)) bor al_wrap(((Cnt band 255) bsl 24))))), Acc)
                 );
-                37 -> T1_13 = al_cdr(Ins),
+                37 -> T1_11 = al_cdr(Ins),
                 xa_stream_fn_pass2_loop(
                     Rest,
                     al_wrap((Va + 4)),
                     Gtbl,
                     Ltbl,
                     Brflags,
-                    xa_enc_imulrr_raw(al_car(T1_13), al_car(al_cdr(T1_13)), Acc)
+                    xa_enc_imulrr_raw(al_car(T1_11), al_car(al_cdr(T1_11)), Acc)
                 );
                 _ -> Sz = xa_inst_size(Ins, Va),
                 Nacc = xa_stream_fn_enc_inst(Ins, Va, Gtbl, Ltbl, Acc),

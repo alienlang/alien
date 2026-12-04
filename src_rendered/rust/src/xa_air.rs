@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 497 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 498 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7665,6 +7665,9 @@ pub fn xa_air_v_check_insts_struct(insts: Val, i: Val, n: Val, b: Val, seen_non_
         let ns = nth(0, dres);
         let e3 = nth(1, dres);
         let fmask1 = nth(2, dres);
+        let is_catch_ent = ((!((flags & 128) == 0)) || (opstr == "h.catch.enter"));
+        let b32 = (if al_truthy(is_catch_ent) { 32 } else { 0 });
+        let b64 = (if ((!((flags & 256) == 0)) || (opstr == "h.catch.exit")) { 64 } else { 0 });
         let b1 = if ((!((flags & 96) == 0)) || (opstr == "h.arena.enter") || (opstr == "h.arena.exit")) {
             1
         } else {
@@ -7686,7 +7689,7 @@ pub fn xa_air_v_check_insts_struct(insts: Val, i: Val, n: Val, b: Val, seen_non_
         let b8 = (if al_truthy(xa_air_v_consuming_op_p(opstr, flags, attrs)) { 8 } else { 0 });
         let unique_fact_p = xa_air_v_has_fact_p(facts, "unique");
         let b16 = (if al_truthy(unique_fact_p) { 16 } else { 0 });
-        let nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)));
+        let nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | (b16 | (b32 | b64)))));
         let e4a = if facts.is_none() {
             e3
         } else {
@@ -7697,7 +7700,6 @@ pub fn xa_air_v_check_insts_struct(insts: Val, i: Val, n: Val, b: Val, seen_non_
         } else {
             xa_air_v_push_err(e4a, fn_name, blk_name, src, concat("ret-guard attribute is only valid on tailcall terminators, not ", opstr))
         };
-        let is_catch_ent = ((!((flags & 128) == 0)) || (opstr == "h.catch.enter"));
         let e5 = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, is_catch_ent, e4);
         let e6 = (if ((opstr == "h.const") ||
             (opstr == "h.refine") ||
@@ -7717,7 +7719,7 @@ pub fn xa_air_v_check_insts_struct(insts: Val, i: Val, n: Val, b: Val, seen_non_
                 ea
             }
         } } else { e5 }) });
-        let __th_1 = if ((!((flags & 128) == 0)) || (opstr == "h.catch.enter")) {
+        let __th_1 = if al_truthy(is_catch_ent) {
             if ((nargs == 1) && al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref"))) {
                 e6
             } else {
@@ -8143,7 +8145,13 @@ pub fn xa_air_v_rev_map_lists(b: Val, nb: Val, m: Val) -> Val {
 }
 
 /// Builds the full CFG representation (edges, succs, preds, in-edges, handler-targets) across all blocks.
+/// Callers without a structural scan must always allow handler edges.
 pub fn xa_air_v_build_cfg_loop(blocks: Val, b: Val, nb: Val, blkidx: Val, edges_m: Val, succs_m: Val, preds_m: Val, in_edges_m: Val, htargets_m: Val) -> Val {
+    xa_air_v_build_cfg_opts(blocks, b, nb, blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m, true)
+}
+
+/// Shares the CFG construction path while eliding the catch-edge rescan for a known catch-free function.
+pub fn xa_air_v_build_cfg_opts(blocks: Val, b: Val, nb: Val, blkidx: Val, edges_m: Val, succs_m: Val, preds_m: Val, in_edges_m: Val, htargets_m: Val, catch_p: Val) -> Val {
     if (b >= nb) {
         vec![
             edges_m,
@@ -8154,19 +8162,23 @@ pub fn xa_air_v_build_cfg_loop(blocks: Val, b: Val, nb: Val, blkidx: Val, edges_
         ]
     } else {
         let blk = xa_air_v_blk_at(blocks, b);
-        let insts = xa_air_blk_insts(blk);
         let term = xa_air_blk_term(blk);
         let tedges = if term.is_none() {
             None
         } else {
             xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None)
         };
-        let cres = xa_air_v_catch_edges_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, None, htargets_m);
-        let hedges = head(cres);
-        let nhtm = tail(cres);
-        let alledges = xa_append_fast(tedges, hedges);
+        let cres = if al_truthy(catch_p) {
+            {
+                let insts = xa_air_blk_insts(blk);
+                xa_air_v_catch_edges_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, None, htargets_m)
+            }
+        } else {
+            None
+        };
+        let alledges = (if cres.is_none() { tedges } else { xa_append_fast(tedges, head(cres)) });
         let succs = xa_air_v_edges_to_succs(alledges, None);
-        xa_air_v_build_cfg_loop(blocks, al_wrap((b + 1)), nb, blkidx, xa_sb_put(b, alledges, edges_m), xa_sb_put(b, succs, succs_m), xa_air_v_add_preds(b, succs, preds_m), xa_air_v_add_in_edges(b, alledges, in_edges_m), nhtm)
+        xa_air_v_build_cfg_opts(blocks, al_wrap((b + 1)), nb, blkidx, xa_sb_put(b, alledges, edges_m), xa_sb_put(b, succs, succs_m), xa_air_v_add_preds(b, succs, preds_m), xa_air_v_add_in_edges(b, alledges, in_edges_m), (if cres.is_none() { htargets_m } else { tail(cres) }), catch_p)
     }
 }
 
@@ -11397,7 +11409,7 @@ pub fn xa_air_v_verify_fn_opts(fn_: Val, mod_attrs: Val, fn_map: Val, data_map: 
         let feat_mask = nth(2, sres);
         let e4 = xa_air_v_check_valtbl_entries(ordered_vars, valtbl, seen_defs, fn_name, e3);
         let e5 = xa_air_v_check_unique_const_valtbl_blks(ordered_vars, valtbl, blocks, fn_name, e4);
-        let cfg = xa_air_v_build_cfg_loop(blocks, 0, nb, blkidx, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+        let cfg = xa_air_v_build_cfg_opts(blocks, 0, nb, blkidx, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), (!((feat_mask & 32) == 0)));
         let edges_m = nth(0, cfg);
         let succs_m = nth(1, cfg);
         let preds_m = nth(2, cfg);
@@ -11414,7 +11426,11 @@ pub fn xa_air_v_verify_fn_opts(fn_: Val, mod_attrs: Val, fn_map: Val, data_map: 
             HashMap::new()
         };
         let e7 = xa_air_v_check_unique_blks_uses(blocks, 0, nb, in_edges_m, valtbl, uses_m, fn_name, e6);
-        let rres = xa_air_v_check_regions_cfg(fn_, ordered_vars, (!((feat_mask & 1) == 0)), succs_m, e7);
+        let rres = if (e7.is_none() && ((feat_mask & 97) == 0)) {
+            cons(HashMap::new(), e7)
+        } else {
+            xa_air_v_check_regions_cfg(fn_, ordered_vars, (!((feat_mask & 1) == 0)), succs_m, e7)
+        };
         let rstack_m = head(rres);
         let e8 = tail(rres);
         let do_young_wb = (if al_truthy(allow_priv_p) { allow_priv_p } else { (!((feat_mask & 4) == 0)) });
