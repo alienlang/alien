@@ -1,8 +1,10 @@
 ;;; examples/ml/train_minigpt.aln -- End-to-end 2-layer MiniGPT training demo in pure Alien
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file examples/ml/train_minigpt.aln --run main
+;;;   build/alien -O1 --lib-dir lib --file examples/ml/train_minigpt.aln --out-elf /tmp/train_minigpt
+;;;   /tmp/train_minigpt --call main -- --backend cuda --device 0 --steps 50
 ;;; Render Python view:
-;;;   build/alien --render py --file examples/ml/train_minigpt.aln
+;;;   build/alien --render py --lib-dir lib --file examples/ml/train_minigpt.aln
 
 (import exp.str :as strx)
 (import exp.sh :as sh)
@@ -27,6 +29,24 @@
   (if cond-val
     t
     (error (cat "ASSERTION FAILED: " name))))
+
+;; Parses a CLI flag value (--flag val) from args, returning default-val if absent.
+(def cli-get (args flag default-val)
+  (cond
+    ((or (null args) (null (cdr args))) default-val)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (cli-get (cdr args) flag default-val))))
+
+;; Returns t if backend is one of "cpu", "cuda", or "auto".
+(def valid-backend-p (b)
+  (or (equal b "cpu") (equal b "cuda") (equal b "auto")))
+
+;; Parses a strict base-10 integer CLI flag and enforces a minimum bound min-val.
+(def parse-int-flag (flag raw min-val)
+  (let ((v (strx/parse-int-strict raw)))
+    (if (and (not (null v)) (fx>= v min-val))
+      v
+      (error (cat "Invalid " flag " value (expected integer >= " (str min-val) "): " raw)))))
 
 ;; Returns the first n elements of xs.
 (def list-take (n xs)
@@ -157,7 +177,7 @@
            (p1 (nth 1 res))
            (o1 (nth 2 res))
            (lf (if (fx= step 1) lv loss-first))
-           (_log (if (or (fx= step 1) (fx= (fxmod step 10) 0))
+           (_log (if (or (fx= step 1) (fx= (fxmod step 10) 0) (fx= step total-steps))
                    (print (cat "  step " (str step) "/" (str total-steps) " loss=" (str lv)))
                    t)))
       (train-loop! sess cfg ks p1 o1 x-ids y-ids (fx+ step 1) total-steps lf lv))))
@@ -179,7 +199,7 @@
       (verify-reloaded-params expected actual (cdr ks)))))
 
 ;; Runs the end-to-end 2-layer MiniGPT training demo and saves/reloads a .safetensors checkpoint.
-(def run-demo! (sess tmpdir) (!io !fs !fs-ro !net !try !dyn)
+(def run-demo! (sess tmpdir backend device total-steps) (!io !fs !fs-ro !net !try !dyn)
   (let* ((cfg (nn/make-minigptcfg 32 16 2 2 32 8 10000.0 1e-5))
          (key (ph/rng-key 42 7))
          (init-params (nn/init-minigpt cfg key))
@@ -192,16 +212,24 @@
          (batch (make-synthetic-batch 2 8 32))
          (x-ids (assert-ok "upload x-ids" (xrt/ml-upload-tensor! sess (car batch))))
          (y-ids (assert-ok "upload y-ids" (xrt/ml-upload-tensor! sess (cdr batch))))
-         (_hdr (print "Training 2-layer MiniGPT for 50 AdamW steps..."))
-         (res (train-loop! sess cfg ks rt-params rt-opt x-ids y-ids 1 50 0.0 0.0))
+         (_hdr (print (cat "Training 2-layer MiniGPT for " (str total-steps)
+                           " AdamW steps (backend=" backend ", device=" (str device) ")...")))
+         (res (train-loop! sess cfg ks rt-params rt-opt x-ids y-ids 1 total-steps 0.0 0.0))
          (loss-first (nth 0 res))
          (loss-last (nth 1 res))
          (final-params (nth 2 res))
          (final-opt (nth 3 res))
-         (_conv (assert-true "loss_50 < 0.5 * loss_1" (f64< loss-last (f64* 0.5 loss-first))))
+         (_conv (cond
+                  ((fx>= total-steps 50)
+                   (assert-true "loss_last < 0.5 * loss_1" (f64< loss-last (f64* 0.5 loss-first))))
+                  ((fx> total-steps 1)
+                   (assert-true "loss_last < loss_1" (f64< loss-last loss-first)))
+                  (t
+                   (assert-true "loss_last finite" (f64= loss-last loss-last)))))
          (host-params (download-param-map! sess final-params ks))
-         (ckpt-path (cat tmpdir "/minigpt_step50.safetensors"))
-         (meta (put (put (make-map) "model" "MiniGPT") "step" "50"))
+         (step-str (str total-steps))
+         (ckpt-path (cat tmpdir "/minigpt_step" step-str ".safetensors"))
+         (meta (put (put (make-map) "model" "MiniGPT") "step" step-str))
          (_sv (assert-ok "safetensors-save" (ckpt/safetensors-save ckpt-path host-params meta)))
          (reloaded (assert-ok "safetensors-load" (ckpt/safetensors-load ckpt-path)))
          (reloaded-params (car reloaded))
@@ -211,7 +239,7 @@
          (_rm1 (assert-true "reloaded meta model"
                             (equal (get reloaded-meta "model") "MiniGPT")))
          (_rm2 (assert-true "reloaded meta step"
-                            (equal (get reloaded-meta "step") "50")))
+                            (equal (get reloaded-meta "step") step-str)))
          (_rv (verify-reloaded-params host-params reloaded-params ks))
          (_fp (free-tensor-list! sess (map-vals-by-keys final-params ks)))
          (_fm (free-tensor-list! sess (map-vals-by-keys (opt/adamstate-m final-opt) ks)))
@@ -222,12 +250,22 @@
     (print (cat "Saved and reloaded checkpoint: " ckpt-path))
     t))
 
-;; Entry point for the MiniGPT training demo; returns 0 on success.
+;; Entry point for the MiniGPT training demo; supports --backend, --device, and --steps.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
-  (let* ((rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-         (sess (assert-ok "rt-start" (rt/rt-start rt-bin "cpu")))
+  (let* ((args (cdr (sys-argv)))
+         (backend (cli-get args "--backend" "cpu"))
+         (_vb (assert-true (cat "valid --backend (cpu|cuda|auto), got " backend)
+                           (valid-backend-p backend)))
+         (raw-device (cli-get args "--device" nil))
+         (device (if (null raw-device) 0 (parse-int-flag "--device" raw-device 0)))
+         (total-steps (parse-int-flag "--steps" (cli-get args "--steps" "50") 1))
+         (rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+         (sess (assert-ok "rt-start"
+                 (if (null raw-device)
+                   (rt/rt-start rt-bin backend)
+                   (rt/rt-start-device rt-bin backend device))))
          (tmpdir (sh/mktemp-dir "minigpt-demo"))
-         (tr (xa-try (lambda () (run-demo! sess tmpdir))))
+         (tr (xa-try (lambda () (run-demo! sess tmpdir backend device total-steps))))
          (_rm (sh/rm-rf tmpdir))
          (_st (rt/rt-stop sess)))
     (if (eq (at tr 0) 'ok)
