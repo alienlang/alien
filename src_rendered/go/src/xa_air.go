@@ -6672,7 +6672,9 @@ func xaAirVKnownSysP(sname any) any {
 		alEqual(sname, "execve") ||
 		alEqual(sname, "exit") ||
 		alEqual(sname, "wait4") ||
+		alEqual(sname, "waitid") ||
 		alEqual(sname, "kill") ||
+		alEqual(sname, "setpgid") ||
 		alEqual(sname, "fcntl") ||
 		alEqual(sname, "flock") ||
 		alEqual(sname, "fsync") ||

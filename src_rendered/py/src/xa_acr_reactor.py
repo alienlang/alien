@@ -3080,7 +3080,7 @@ def xa_acr_reactor_tcp_routines():
                                     sym("or"),
                                     [sym("=="), [sym("and"), sym("st"), 131071], 0],
                                     [sym("!="), [sym("and"), sym("st"), 131072], 0],
-                                    [sym("=="), [sym("and"), [sym("shr"), sym("st"), 20], 4294967295], 4294967295]
+                                    [sym(">="), [sym("and"), [sym("shr"), sym("st"), 20], 4294967295], 4294967294]
                                 ],
                                 [sym("ret"), -1]
                             ],
