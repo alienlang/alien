@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 294 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 300 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -548,7 +548,9 @@ pub fn xa_air_rt_default_sigs() -> Val {
     let m_10 = xa_sb_put("rt_sha256_blocks_shani", None, m_9);
     let m_11 = xa_sb_put("rt_b_xa_try", vec!["val"], m_10);
     let m_12 = xa_sb_put("rt_unwind_return", None, m_11);
-    m_12
+    let m_13 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_12);
+    let m_14 = xa_sb_put("xa_init_program", None, m_13);
+    m_14
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
@@ -1975,26 +1977,167 @@ pub fn xa_air_rt_fcmp_op(hd: Val) -> Val {
     }
 }
 
-/// Selects the matching target arm (or portable fallback) from an (impl ...) form.
-pub fn xa_air_rt_pick_impl(arms: Val, target: Val) -> Val {
-    xa_air_rt_pick_impl_loop(arms, target, None)
+/// Resolves an ISA string, canonical target triple, or target descriptor to its ordered (impl ...) fallback chain.
+/// Legacy ISA strings ("x86-64", "aarch64") prepend "static" so zero-libc --out-elf builds emit zero external C calls.
+pub fn xa_air_rt_target_chain(target: Val) -> Val {
+    if (pairp(target) && (xa_list_len(target) >= 8)) {
+        xa_tgt_impl_chain(target)
+    } else if (target == "x86-64") {
+        vec!["static", "x86-64-linux", "linux", "x86-64", "portable"]
+    } else if (target == "aarch64") {
+        vec!["static", "aarch64-linux", "linux", "aarch64", "portable"]
+    } else if stringp(target) {
+        let td = xa_tgt_lookup(target);
+        if (!td.is_none()) {
+            xa_tgt_impl_chain(td)
+        } else {
+            vec![target, "portable"]
+        }
+    } else {
+        vec!["portable"]
+    }
 }
 
-/// Scans (impl ...) target arms, returning an exact target match immediately or the portable fallback.
-pub fn xa_air_rt_pick_impl_loop(arms: Val, target: Val, fallback: Val) -> Val {
+/// Reports whether a target string or descriptor belongs to the Apple (Darwin/iOS) target family.
+pub fn xa_air_rt_target_apple_p(target: Val) -> Val {
+    (!(xa_air_rt_in_list_p("apple", xa_air_rt_target_chain(target))).is_none())
+}
+
+/// Maps a Linux syscall name to its Apple PAL compatibility bridge routine when lowering for Darwin/iOS.
+pub fn xa_air_rt_apple_sys_pal_name(sname: Val) -> Val {
+    if (sname == "mmap") {
+        "rt_pal_sys_mmap"
+    } else if (sname == "munmap") {
+        "rt_pal_munmap"
+    } else if (sname == "mprotect") {
+        "rt_pal_mprotect"
+    } else if (sname == "close") {
+        "rt_pal_close"
+    } else if (sname == "read") {
+        "rt_pal_read"
+    } else if (sname == "write") {
+        "rt_pal_write"
+    } else if (sname == "openat") {
+        "rt_pal_sys_openat"
+    } else if (sname == "exit_group") {
+        "rt_pal_exit"
+    } else if (sname == "sched_yield") {
+        "rt_pal_sched_yield"
+    } else if (sname == "gettid") {
+        "rt_pal_tid"
+    } else if (sname == "getrandom") {
+        "rt_pal_sys_getrandom"
+    } else if (sname == "clock_gettime") {
+        "rt_pal_sys_clock_gettime"
+    } else if (sname == "nanosleep") {
+        "rt_pal_sys_nanosleep"
+    } else if (sname == "futex") {
+        "rt_pal_sys_futex"
+    } else if (sname == "fcntl") {
+        "rt_pal_sys_fcntl"
+    } else if (sname == "socket") {
+        "rt_pal_socket"
+    } else if (sname == "bind") {
+        "rt_pal_bind"
+    } else if (sname == "listen") {
+        "rt_pal_listen"
+    } else if (sname == "accept4") {
+        "rt_pal_sys_accept4"
+    } else if (sname == "connect") {
+        "rt_pal_connect"
+    } else if (sname == "sendto") {
+        "rt_pal_sendto"
+    } else if (sname == "recvfrom") {
+        "rt_pal_recvfrom"
+    } else if (sname == "setsockopt") {
+        "rt_pal_setsockopt"
+    } else if (sname == "shutdown") {
+        "rt_pal_shutdown"
+    } else if (sname == "ppoll") {
+        "rt_pal_sys_ppoll"
+    } else if (sname == "pipe2") {
+        "rt_pal_sys_pipe2"
+    } else if (sname == "mkdirat") {
+        "rt_pal_sys_mkdirat"
+    } else if (sname == "unlinkat") {
+        "rt_pal_sys_unlinkat"
+    } else if (sname == "renameat") {
+        "rt_pal_sys_renameat"
+    } else if (sname == "readlinkat") {
+        "rt_pal_sys_readlinkat"
+    } else if (sname == "getcwd") {
+        "rt_pal_getcwd"
+    } else if (sname == "fchmod") {
+        "rt_pal_sys_fchmod"
+    } else if (sname == "fchmodat") {
+        "rt_pal_sys_fchmodat"
+    } else if (sname == "wait4") {
+        "rt_pal_sys_wait4"
+    } else if (sname == "kill") {
+        "rt_pal_sys_kill"
+    } else if (sname == "dup3") {
+        "rt_pal_sys_dup3"
+    } else if (sname == "ioctl") {
+        "rt_pal_sys_ioctl"
+    } else if (sname == "rt_sigaction") {
+        "rt_pal_sys_enosys4"
+    } else if (sname == "prlimit64") {
+        "rt_pal_sys_enosys4"
+    } else if (sname == "getrlimit") {
+        "rt_pal_sys_enosys2"
+    } else if (sname == "prctl") {
+        "rt_pal_sys_enosys5"
+    } else if (sname == "seccomp") {
+        "rt_pal_sys_enosys3"
+    } else if (sname == "close_range") {
+        "rt_pal_sys_enosys3"
+    } else if (sname == "clone") {
+        "rt_pal_sys_enosys5"
+    } else if (sname == "execve") {
+        "rt_pal_sys_enosys3"
+    } else if (sname == "statx") {
+        "rt_pal_sys_enosys5"
+    } else if (sname == "newfstatat") {
+        "rt_pal_sys_enosys4"
+    } else if (sname == "getdents64") {
+        "rt_pal_sys_enosys3"
+    } else {
+        "rt_pal_sys_enosys0"
+    }
+}
+
+/// Searches (impl ...) arms for the exact key string and returns its body list or nil.
+pub fn xa_air_rt_find_impl_arm(arms: Val, key: Val) -> Val {
     if arms.is_none() {
-        fallback
+        None
     } else {
         let a = head(arms);
         let k = (if pairp(a) { xa_air_rt_kw_str(head(a)) } else { None });
-        if (k == target) {
+        if (k == key) {
             tail(a)
-        } else if (k == "portable") {
-            xa_air_rt_pick_impl_loop(tail(arms), target, tail(a))
         } else {
-            xa_air_rt_pick_impl_loop(tail(arms), target, fallback)
+            xa_air_rt_find_impl_arm(tail(arms), key)
         }
     }
+}
+
+/// Walks an ordered target-chain list, returning the first matching (impl ...) arm body or nil.
+pub fn xa_air_rt_pick_impl_chain(arms: Val, chain: Val) -> Val {
+    if chain.is_none() {
+        None
+    } else {
+        let hit = xa_air_rt_find_impl_arm(arms, head(chain));
+        if (!hit.is_none()) {
+            hit
+        } else {
+            xa_air_rt_pick_impl_chain(arms, tail(chain))
+        }
+    }
+}
+
+/// Selects the highest-priority matching target arm from an (impl ...) form using the target's impl-chain.
+pub fn xa_air_rt_pick_impl(arms: Val, target: Val) -> Val {
+    xa_air_rt_pick_impl_chain(arms, xa_air_rt_target_chain(target))
 }
 
 /// Snapshots the current SSA operand for each listed slot ID to form branch/jump block arguments.
@@ -2617,9 +2760,25 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         let rty = (if pairp(rets) { head(rets) } else { "val" });
         let ops = xa_air_rt_collect_ops(vals, None);
         xa_air_rt_emit1("rt_", rty, "call.rt", cons(vec![sym("imm-sym"), fnm], ops), st)
+    } else if (kind == sym("call-ext-expr")) {
+        let csym = nth(0, extra);
+        let nfixed = nth(1, extra);
+        let rty = nth(2, extra);
+        let ops = xa_air_rt_collect_ops(vals, None);
+        xa_air_rt_emit1("cx_", rty, "call.ext", cons(vec![sym("imm-sym"), csym], cons(vec![sym("imm-i"), nfixed], ops)), st)
+    } else if (kind == sym("call-ext-raw-expr")) {
+        let csym = nth(0, extra);
+        let nfixed = nth(1, extra);
+        let rty = nth(2, extra);
+        let ops = xa_air_rt_collect_ops(vals, None);
+        xa_air_rt_emit1("cr_", rty, "call.ext.raw", cons(vec![sym("imm-sym"), csym], cons(vec![sym("imm-i"), nfixed], ops)), st)
     } else if (kind == sym("sys-expr")) {
         let ops = xa_air_rt_collect_ops(vals, None);
-        xa_air_rt_emit1("sy_", "i64", "l.sys", cons(vec![sym("imm-sym"), extra], ops), st)
+        if al_truthy(xa_air_rt_target_apple_p(xa_air_rt_st_target(st))) {
+            xa_air_rt_emit1("sy_", "i64", "call", cons(vec![sym("imm-sym"), xa_air_rt_apple_sys_pal_name(extra)], ops), st)
+        } else {
+            xa_air_rt_emit1("sy_", "i64", "l.sys", cons(vec![sym("imm-sym"), extra], ops), st)
+        }
     } else if (kind == sym("vload")) {
         xa_air_rt_emit1("vl_", extra, "v.load", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], st)
     } else if (kind == sym("vbin")) {
@@ -2728,7 +2887,28 @@ pub fn xa_air_rt_finish_stmt_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_bind_list_slots(vars, st1)
     } else if (kind == sym("sys-void")) {
         let ops = xa_air_rt_collect_ops(vals, None);
-        tail(xa_air_rt_emit1("sv_", "i64", "l.sys", cons(vec![sym("imm-sym"), extra], ops), st))
+        if al_truthy(xa_air_rt_target_apple_p(xa_air_rt_st_target(st))) {
+            let pnm = xa_air_rt_apple_sys_pal_name(extra);
+            let h = xa_sb_get(pnm, xa_air_rt_st_sigs(st));
+            let rets = (if h.is_none() { None } else { tail(h) });
+            if pairp(rets) {
+                tail(xa_air_rt_emit1("sv_", head(rets), "call", cons(vec![sym("imm-sym"), pnm], ops), st))
+            } else {
+                xa_air_rt_emit0("call", cons(vec![sym("imm-sym"), pnm], ops), st)
+            }
+        } else {
+            tail(xa_air_rt_emit1("sv_", "i64", "l.sys", cons(vec![sym("imm-sym"), extra], ops), st))
+        }
+    } else if (kind == sym("call-ext-void")) {
+        let csym = nth(0, extra);
+        let nfixed = nth(1, extra);
+        let ops = xa_air_rt_collect_ops(vals, None);
+        xa_air_rt_emit0("call.ext", cons(vec![sym("imm-sym"), csym], cons(vec![sym("imm-i"), nfixed], ops)), st)
+    } else if (kind == sym("call-ext-raw-void")) {
+        let csym = nth(0, extra);
+        let nfixed = nth(1, extra);
+        let ops = xa_air_rt_collect_ops(vals, None);
+        xa_air_rt_emit0("call.ext.raw", cons(vec![sym("imm-sym"), csym], cons(vec![sym("imm-i"), nfixed], ops)), st)
     } else if (kind == sym("call-void")) {
         let fnm = extra;
         let h = xa_sb_get(fnm, xa_air_rt_st_sigs(st));
@@ -3378,6 +3558,14 @@ pub fn xa_air_rt_step_expr(form: Val, kstk: Val, st: Val) -> Val {
             xa_air_rt_eval_args(sym("call-clo-expr"), None, tail(form), None, kstk, st)
         } else if (hd == "call-rt") {
             xa_air_rt_eval_args(sym("call-rt-expr"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), None, kstk, st)
+        } else if (hd == "call-ext") {
+            xa_air_rt_eval_args(sym("call-ext-expr"), vec![xa_air_rt_lbl_str(nth(1, form)), nth(2, form), "i64"], tail(tail(tail(form))), None, kstk, st)
+        } else if (hd == "call-ext-raw") {
+            xa_air_rt_eval_args(sym("call-ext-raw-expr"), vec![xa_air_rt_lbl_str(nth(1, form)), nth(2, form), "i64"], tail(tail(tail(form))), None, kstk, st)
+        } else if (hd == "call-ext-ty") {
+            xa_air_rt_eval_args(sym("call-ext-expr"), vec![xa_air_rt_lbl_str(nth(2, form)), nth(3, form), xa_air_rt_parse_ty(nth(1, form))], tail(tail(tail(tail(form)))), None, kstk, st)
+        } else if (hd == "call-ext-raw-ty") {
+            xa_air_rt_eval_args(sym("call-ext-raw-expr"), vec![xa_air_rt_lbl_str(nth(2, form)), nth(3, form), xa_air_rt_parse_ty(nth(1, form))], tail(tail(tail(tail(form)))), None, kstk, st)
         } else if (hd == "sys") {
             xa_air_rt_eval_args(sym("sys-expr"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), None, kstk, st)
         } else if (hd == "vload") {
@@ -3593,6 +3781,10 @@ pub fn xa_air_rt_step_stmt(form: Val, kstk: Val, st: Val) -> Val {
             xa_air_rt_eval_args(sym("ret"), None, tail(form), true, kstk, st)
         } else if ((hd == "call") || (hd == "call-void")) {
             xa_air_rt_eval_args(sym("call-void"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), true, kstk, st)
+        } else if ((hd == "call-ext") || (hd == "call-ext-void")) {
+            xa_air_rt_eval_args(sym("call-ext-void"), vec![xa_air_rt_lbl_str(nth(1, form)), nth(2, form)], tail(tail(tail(form))), true, kstk, st)
+        } else if ((hd == "call-ext-raw") || (hd == "call-ext-raw-void")) {
+            xa_air_rt_eval_args(sym("call-ext-raw-void"), vec![xa_air_rt_lbl_str(nth(1, form)), nth(2, form)], tail(tail(tail(form))), true, kstk, st)
         } else if (hd == "call-clo") {
             xa_air_rt_eval_args(sym("call-clo-void"), None, tail(form), true, kstk, st)
         } else if (hd == "tailcall") {
@@ -5780,6 +5972,66 @@ pub fn xa_air_rt_core_gc_routines() -> Val {
                                         sym("cur_fp"),
                                         vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur_fp")], 0]
                                     ]
+                                ]
+                            ],
+                            vec![
+                                sym("let"),
+                                vec![vec![sym("seg"), sym("i64"), vec![sym("tc-load"), sym("ffi-saved-fp")]]],
+                                vec![
+                                    sym("while"),
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("!="), sym("seg"), 0],
+                                        vec![sym("=="), vec![sym("and"), sym("seg"), 7], 0]
+                                    ],
+                                    vec![
+                                        sym("let"),
+                                        vec![vec![sym("sfp"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("seg")], 8]]],
+                                        vec![
+                                            sym("while"),
+                                            vec![
+                                                sym("and"),
+                                                vec![sym("!="), sym("sfp"), 0],
+                                                vec![sym("=="), vec![sym("and"), sym("sfp"), 7], 0]
+                                            ],
+                                            vec![
+                                                sym("let"),
+                                                vec![
+                                                    vec![
+                                                        sym("nslots"),
+                                                        sym("i64"),
+                                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("sfp"), 8]], 0]
+                                                    ]
+                                                ],
+                                                vec![
+                                                    sym("if"),
+                                                    vec![sym("and"), vec![sym(">"), sym("nslots"), 0], vec![sym("<"), sym("nslots"), 65536]],
+                                                    vec![
+                                                        sym("let"),
+                                                        vec![
+                                                            vec![
+                                                                sym("s_beg"),
+                                                                sym("i64"),
+                                                                vec![sym("-"), sym("sfp"), vec![sym("*"), vec![sym("+"), sym("nslots"), 1], 8]]
+                                                            ],
+                                                            vec![sym("s_end"), sym("i64"), vec![sym("-"), sym("sfp"), 8]]
+                                                        ],
+                                                        vec![
+                                                            sym("call-void"),
+                                                            "rt_gc_scan_range",
+                                                            sym("s_beg"),
+                                                            sym("s_end"),
+                                                            sym("from_s"),
+                                                            sym("from_e"),
+                                                            sym("to_slot")
+                                                        ]
+                                                    ]
+                                                ]
+                                            ],
+                                            vec![sym("set!"), sym("sfp"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sfp")], 0]]
+                                        ]
+                                    ],
+                                    vec![sym("set!"), sym("seg"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("seg")], 0]]
                                 ]
                             ],
                             vec![
@@ -14444,7 +14696,7 @@ pub fn xa_air_rt_core_fn_lbl_map() -> Val {
     xa_sb_put("rt_gc_entry", vec!["rt_gc_entry", None, 0], m0)
 }
 
-/// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), and W2 (sb/par).
+/// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 pub fn xa_air_rt_full_merged_forms() -> Val {
     let data_list = vec![
         xa_air_rt_core_data(),
@@ -14452,7 +14704,8 @@ pub fn xa_air_rt_full_merged_forms() -> Val {
         xa_air_rt_w1d_data(),
         xa_air_rt_w1s_data(),
         xa_air_rt_w2s_data(),
-        xa_air_rt_w2p_data()
+        xa_air_rt_w2p_data(),
+        xa_air_rt_pal_data()
     ];
     let routine_lists = vec![
         xa_air_rt_core_routines(),
@@ -14460,7 +14713,8 @@ pub fn xa_air_rt_full_merged_forms() -> Val {
         xa_air_rt_w1d_routines(),
         xa_air_rt_w1s_routines(),
         xa_air_rt_w2s_routines(),
-        xa_air_rt_w2p_routines()
+        xa_air_rt_w2p_routines(),
+        xa_air_rt_pal_routines()
     ];
     let dlist = xa_air_rt_flatten_data(data_list, None);
     let routines = xa_air_rt_merge_routine_groups(routine_lists, None);
@@ -14478,7 +14732,9 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
     let __th_7 = xa_sb_put("rt_clone_thread", vec!["rt_clone_thread", None, 4], __th_6);
     let __th_8 = xa_sb_put("rt_jit_invoke_tramp", vec!["rt_jit_invoke_tramp", None, 7], __th_7);
     let __th_9 = xa_sb_put("rt_sb_longjmp", vec!["rt_sb_longjmp", None, 1], __th_8);
-    xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_9)
+    let __th_10 = xa_sb_put("rt_lib_run_init_on_tc", vec!["rt_lib_run_init_on_tc", None, 1], __th_9);
+    let __th_11 = xa_sb_put("xa_init_program", vec!["xa_init_program", None, 0], __th_10);
+    xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_11)
 }
 
 /// Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
@@ -15236,6 +15492,20 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
                 let nm = xa_air_rt_lbl_str(nth(1, form));
                 let stk1 = xa_air_rt_raw_push_list(tail(tail(form)), rem);
                 xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, (if stringp(nm) { cons(nm, acc) } else { acc }))
+            } else if ((hd == "call-ext") ||
+                (hd == "call-ext-raw") ||
+                (hd == "call-ext-void") ||
+                (hd == "call-ext-raw-void")) {
+                xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(tail(form))), rem), target, bclo_tbl, acc)
+            } else if ((hd == "call-ext-ty") || (hd == "call-ext-raw-ty")) {
+                xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(tail(tail(form)))), rem), target, bclo_tbl, acc)
+            } else if ((hd == "sys") || (hd == "sys-void")) {
+                let stk1 = xa_air_rt_raw_push_list(tail(tail(form)), rem);
+                if al_truthy(xa_air_rt_target_apple_p(target)) {
+                    xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, cons(xa_air_rt_apple_sys_pal_name(xa_air_rt_lbl_str(nth(1, form))), acc))
+                } else {
+                    xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, acc)
+                }
             } else if ((hd == "sym-addr") || (hd == "data") || (hd == "sym")) {
                 let nm = xa_air_rt_lbl_str(nth(1, form));
                 xa_air_rt_raw_scan_body(rem, target, bclo_tbl, (if stringp(nm) { cons(nm, acc) } else { acc }))
@@ -15760,6 +16030,42 @@ pub fn xa_air_rt_emit_tail_guard_x64_onto(acc: Val) -> Val {
     )
 }
 
+/// Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table.
+pub fn xa_air_rt_jit_skip_key_p(s: Val) -> Val {
+    (
+        stringp(s) &&
+        (
+            (
+                (s.len() >= 7) &&
+                ((&s[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_lib_")
+            ) ||
+            (
+                (
+                    (s.len() >= 7) &&
+                    ((&s[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_pal_")
+                ) ||
+                (
+                    (
+                        (s.len() >= 7) &&
+                        ((&s[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_ffi_")
+                    ) ||
+                    (s == "rt_init_main_tc")
+                )
+            )
+        )
+    )
+}
+
+/// Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
+pub fn xa_air_rt_jit_filter_keys(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let x = head(xs);
+        xa_air_rt_jit_filter_keys(tail(xs), (if al_truthy(xa_air_rt_jit_skip_key_p(x)) { acc } else { cons(x, acc) }))
+    }
+}
+
 /// Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
 pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
     let bclo = xa_air_rt_bclo_table();
@@ -15881,7 +16187,10 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_has_avx2_fma",
         "rt_has_sha_ni"
     ];
-    let all = xa_append_fast(map_keys(lmap), xa_append_fast(tramps, xa_append_fast(globals, map_keys(bclo))));
+    let all = xa_append_fast(
+        xa_air_rt_jit_filter_keys(map_keys(lmap), None),
+        xa_append_fast(tramps, xa_append_fast(globals, map_keys(bclo)))
+    );
     xa_air_rt_jit_syms_dedup(all, HashMap::new(), None)
 }
 

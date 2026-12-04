@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 390 fns, 0 structs | 49 effectful]
+// [Alien pure view (js) | 391 fns, 0 structs | 49 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5716,6 +5716,34 @@ function xavAirParseDsts(dspec) {
   }
 }
 
+/** Validate the 2 leading metadata operands `(sym C_NAME) (i nfixed)` for `call.ext` and `call.ext.raw`. */
+function xavAirCheckCallExtArgs(op, args) {
+  if ((!(al_equal(op, "call.ext") || al_equal(op, "call.ext.raw")))) {
+    return null;
+  } else if ((xavListLen(args) < 2n)) {
+    return (op + " requires at least 2 metadata operands: (sym C_NAME) (i nfixed)");
+  } else {
+    const a0 = nth(0n, args);
+    const a1 = nth(1n, args);
+    if ((!(pairp(a0) &&
+      al_equal(xavAirId(head(a0)), "sym") &&
+      pairp(tail(a0)) &&
+      (tail(tail(a0)) === null) &&
+      (symbolp(nth(1n, a0)) || stringp(nth(1n, a0)))))) {
+      return (op + " operand 0 must be (sym C_NAME)");
+    } else if ((!(pairp(a1) &&
+      al_equal(xavAirId(head(a1)), "i") &&
+      pairp(tail(a1)) &&
+      (tail(tail(a1)) === null) &&
+      numberp(nth(1n, a1)) &&
+      (nth(1n, a1) >= 0n)))) {
+      return (op + " operand 1 must be non-negative (i nfixed)");
+    } else {
+      return null;
+    }
+  }
+}
+
 /** Parse a single AIR instruction form -> (values ok-p (list dsts op args clauses) err) */
 function xavAirParseInst(form) {
   if (((!pairp(form)) || (xavListLen(form) < 1n))) {
@@ -5745,7 +5773,12 @@ function xavAirParseInst(form) {
               if ((okS === null)) {
                 return [null, null, errS];
               } else {
-                return [true, [dsts, op, args, xavAppendFast(cls0, tcls)], null];
+                const ceErr = xavAirCheckCallExtArgs(op, args);
+                if ((!(ceErr === null))) {
+                  return [null, null, ceErr];
+                } else {
+                  return [true, [dsts, op, args, xavAppendFast(cls0, tcls)], null];
+                }
               }
             }
           }
@@ -5758,7 +5791,12 @@ function xavAirParseInst(form) {
       if ((okS === null)) {
         return [null, null, errS];
       } else {
-        return [true, [null, hd, args, cls], null];
+        const ceErr = xavAirCheckCallExtArgs(hd, args);
+        if ((!(ceErr === null))) {
+          return [null, null, ceErr];
+        } else {
+          return [true, [null, hd, args, cls], null];
+        }
       }
     }
   }
@@ -6441,8 +6479,10 @@ function xavAirInstIsSafepointP(ins, fnEffMap) {
     } else {
       return true;
     }
-  } else if ((al_equal(op, "call.clo") || al_equal(op, "h.mv.call"))) {
+  } else if ((al_equal(op, "call.clo") || al_equal(op, "h.mv.call") || al_equal(op, "call.ext"))) {
     return true;
+  } else if (al_equal(op, "call.ext.raw")) {
+    return null;
   } else if (al_equal(op, "call.rt")) {
     return al_bool((!(al_truthy(xavAirClausesHasAttrP(cls, "nogc")) &&
       (!(al_truthy(xavAirClausesHasAttrP(cls, "safepoint")))))));
@@ -6472,14 +6512,20 @@ function xavAirInstIsSafepointP(ins, fnEffMap) {
   }
 }
 
-/** Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `h.mv.call`) subject to Rule P1 call-argument checks. */
+/** Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `call.ext`, `call.ext.raw`, `h.mv.call`) subject to Rule P1 call-argument checks. */
 /** @param {string} op @returns {boolean} */
 function xavAirIsAnyCallP(op) {
   return (
     al_equal(op, "call") ||
     (
       al_equal(op, "call.u") ||
-      (al_equal(op, "call.clo") || (al_equal(op, "call.rt") || al_equal(op, "h.mv.call")))
+      (
+        al_equal(op, "call.clo") ||
+        (
+          al_equal(op, "call.rt") ||
+          (al_equal(op, "call.ext") || (al_equal(op, "call.ext.raw") || al_equal(op, "h.mv.call")))
+        )
+      )
     )
   );
 }

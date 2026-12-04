@@ -415,7 +415,7 @@
            (e1 (if (not (equal (fxand mask 2) 0)) (cons "write" e2) e2)))
       (if (not (equal (fxand mask 1) 0)) (cons "read" e1) e1))))
 
-;; Maps a capability name (io, fs-ro, fs-rw, fs, net, etc.) to its bitmask value.
+;; Maps a capability name (io, fs-ro, fs-rw, fs, net, ..., ffi) to its bitmask value.
 (def xa-air-cap-bit ((name str)) -> i64
   (cond
     ((equal name "io") 1)
@@ -428,13 +428,15 @@
     ((equal name "jit") 64)
     ((equal name "try") 128)
     ((equal name "dyn") 256)
+    ((equal name "ffi") 512)
     (t 0)))
 
-;; Decodes a 9-bit capability bitmask into its canonical ordered list of capability names.
+;; Decodes a 10-bit capability bitmask (0..1023) into its canonical ordered list of capability names.
 (def xa-air-cap-names (mask) -> xa-air-str-list
-  (if (or (not (numberp mask)) (< mask 0) (> mask 511))
+  (if (or (not (numberp mask)) (< mask 0) (> mask 1023))
     nil
-    (let* ((c8 (if (not (equal (fxand mask 256) 0)) (list "dyn") nil))
+    (let* ((c9 (if (not (equal (fxand mask 512) 0)) (list "ffi") nil))
+           (c8 (if (not (equal (fxand mask 256) 0)) (cons "dyn" c9) c9))
            (c7 (if (not (equal (fxand mask 128) 0)) (cons "try" c8) c8))
            (c6 (if (not (equal (fxand mask 64) 0)) (cons "jit" c7) c7))
            (c5 (if (not (equal (fxand mask 32) 0)) (cons "actors" c6) c6))
@@ -446,10 +448,62 @@
 
 ;; Checks whether required capabilities are permitted, treating fs-rw as implying fs-ro.
 (def xa-air-cap-allowed-p (req allowed) -> bool
-  (if (or (not (numberp req)) (not (numberp allowed)) (< req 0) (> req 511) (< allowed 0) (> allowed 511))
+  (if (or (not (numberp req)) (not (numberp allowed)) (< req 0) (> req 1023) (< allowed 0) (> allowed 1023))
     nil
     (let ((eff (if (not (equal (fxand allowed 4) 0)) (fxor allowed 2) allowed)))
       (equal (fxand req eff) req))))
+
+;; Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
+(def xa-tgt-lookup (raw-name)
+  (if (not (stringp raw-name))
+    nil
+    (let ((s (string-downcase raw-name)))
+      (cond
+        ((or (equal s "x86-64-linux") (equal s "x86_64-linux") (equal s "x86-64"))
+         (list "x86-64-linux" "x86-64" "linux" "elf64" "" 0 0
+               (list "x86-64-linux" "linux" "x86-64" "portable")))
+        ((or (equal s "aarch64-linux") (equal s "arm64-linux") (equal s "aarch64"))
+         (list "aarch64-linux" "aarch64" "linux" "elf64" "" 0 0
+               (list "aarch64-linux" "linux" "aarch64" "portable")))
+        ((or (equal s "aarch64-apple-darwin") (equal s "arm64-apple-darwin") (equal s "arm64-macos"))
+         (list "aarch64-apple-darwin" "aarch64" "darwin" "macho64" "_" 1 0
+               (list "aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")))
+        ((or (equal s "aarch64-apple-ios") (equal s "arm64-ios"))
+         (list "aarch64-apple-ios" "aarch64" "ios" "macho64" "_" 2 80
+               (list "aarch64-apple-ios" "ios" "apple" "aarch64" "portable")))
+        ((or (equal s "aarch64-apple-ios-sim") (equal s "arm64-ios-sim"))
+         (list "aarch64-apple-ios-sim" "aarch64" "ios-sim" "macho64" "_" 7 80
+               (list "aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")))
+        (t nil)))))
+
+;; Return the canonical triple name string of a target descriptor.
+(def xa-tgt-name (td) (nth 0 td))
+;; Return the ISA string ("x86-64" or "aarch64") of a target descriptor.
+(def xa-tgt-isa (td) (nth 1 td))
+;; Return the OS string ("linux", "darwin", "ios", or "ios-sim") of a target descriptor.
+(def xa-tgt-os (td) (nth 2 td))
+;; Return the object format string ("elf64" or "macho64") of a target descriptor.
+(def xa-tgt-obj-fmt (td) (nth 3 td))
+;; Return the C symbol prefix string ("" on Linux, "_" on Apple) of a target descriptor.
+(def xa-tgt-sym-pfx (td) (nth 4 td))
+;; Return the Mach-O LC_BUILD_VERSION platform ID (0 Linux, 1 macOS, 2 iOS, 7 iOS-sim).
+(def xa-tgt-macho-plat (td) (nth 5 td))
+;; Return the bitmask of capabilities denied at compile time on this target (e.g. !jit|!exec on iOS).
+(def xa-tgt-caps-deny (td) (nth 6 td))
+;; Return the ordered (impl ...) fallback key chain for this target descriptor.
+(def xa-tgt-impl-chain (td) (nth 7 td))
+;; Return true when target descriptor represents any Apple OS (macOS, iOS, or iOS Simulator).
+(def xa-tgt-apple-p (td) (equal (nth 3 td) "macho64"))
+;; Return true when target descriptor represents macOS (aarch64-apple-darwin).
+(def xa-tgt-darwin-p (td) (equal (nth 2 td) "darwin"))
+;; Return true when target descriptor represents iOS device or iOS Simulator.
+(def xa-tgt-ios-p (td) (or (equal (nth 2 td) "ios") (equal (nth 2 td) "ios-sim")))
+;; Return true when target descriptor represents Linux (x86-64 or AArch64).
+(def xa-tgt-linux-p (td) (equal (nth 2 td) "linux"))
+;; Return true when target descriptor uses the x86-64 ISA.
+(def xa-tgt-x64-p (td) (equal (nth 1 td) "x86-64"))
+;; Return true when target descriptor uses the AArch64 ISA.
+(def xa-tgt-a64-p (td) (equal (nth 1 td) "aarch64"))
 
 ;; Validates that a trap reason name belongs to the fixed set of AIR runtime traps.
 (def xa-air-trap-valid-p ((name str)) -> bool
@@ -531,6 +585,14 @@
     ((equal name "errbuf")         '(65536 nil))
     ((equal name "extra-argc")     '(200   nil))
     ((equal name "extra-args")     '(512   t))
+    ((equal name "ffi-cleanup-top") '(70064 nil))
+    ((equal name "ffi-depth")      '(70040 nil))
+    ((equal name "ffi-host-gs")    '(70032 nil))
+    ((equal name "ffi-last-err")   '(70048 nil))
+    ((equal name "ffi-saved-fp")   '(70056 nil))
+    ((equal name "ffi-saved-hl")   '(70024 nil))
+    ((equal name "ffi-saved-hp")   '(70016 nil))
+    ((equal name "ffi-tramp-prev") '(70072 nil))
     ((equal name "fmt-depth")      '(448   nil))
     ((equal name "gc-bytes-alloc") '(160   nil))
     ((equal name "gc-bytes-live")  '(168   nil))
@@ -897,13 +959,15 @@
     ((equal op "v.zeroupper") '("l" "op" 0 0 128 0))
     (t nil)))
 
-;; Operation metadata table for direct, unboxed, closure, and runtime call instructions.
+;; Operation metadata table for direct, unboxed, closure, runtime, and external C call instructions.
 (def xa-air-op-info-call (op)
   (cond
-    ((equal op "call")     '("both" "op" 1 -1 127 17))
-    ((equal op "call.u")   '("both" "op" 1 -1 127 17))
-    ((equal op "call.clo") '("both" "op" 1 -1 127 17))
-    ((equal op "call.rt")  '("both" "op" 1 -1 127 17))
+    ((equal op "call")         '("both" "op" 1 -1 127 17))
+    ((equal op "call.u")       '("both" "op" 1 -1 127 17))
+    ((equal op "call.clo")     '("both" "op" 1 -1 127 17))
+    ((equal op "call.rt")      '("both" "op" 1 -1 127 17))
+    ((equal op "call.ext")     '("l"    "op" 2 -1 127 1041))
+    ((equal op "call.ext.raw") '("l"    "op" 2 -1 35  1040))
     (t nil)))
 
 ;; Operation metadata table for all AIR block terminators (jump, br, switch, ret, tailcalls, trap, etc.).
@@ -1082,15 +1146,15 @@
                 (xa-air-err (cat "air-parse: unknown effect " s))
                 (xa-air-parse-effs-loop (cdr xs) (fxor mask b))))))))))
 
-;; Folds a list of capability names or integer masks into a validated 9-bit capability bitmask.
+;; Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023).
 (def xa-air-parse-caps-loop (xs mask)
   (if (null xs)
     (xa-air-ok mask)
     (let ((x (car xs)))
       (if (numberp x)
-        (if (and (>= x 0) (<= x 511))
+        (if (and (>= x 0) (<= x 1023))
           (xa-air-parse-caps-loop (cdr xs) (fxor mask x))
-          (xa-air-err "air-parse: cap mask out of range 0..511"))
+          (xa-air-err "air-parse: cap mask out of range 0..1023"))
         (let ((s (xa-air-ident-str x)))
           (if (null s)
             (xa-air-err "air-parse: invalid cap entry")
@@ -1351,6 +1415,8 @@
   (or (equal op "call")
       (equal op "call.u")
       (equal op "call.rt")
+      (equal op "call.ext")
+      (equal op "call.ext.raw")
       (equal op "tailcall")
       (equal op "tailcall.u")
       (equal op "tailcall.rt")
@@ -3087,12 +3153,14 @@
       (equal opstr "tailcall")
       (equal opstr "tailcall.u")))
 
-;; Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, h.mv.call).
+;; Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
 (def xa-air-v-any-call-op-p (opstr)
   (or (equal opstr "call")
       (equal opstr "call.u")
       (equal opstr "call.clo")
       (equal opstr "call.rt")
+      (equal opstr "call.ext")
+      (equal opstr "call.ext.raw")
       (equal opstr "h.mv.call")))
 
 ;; Tests whether a terminator opcode is any tailcall variant.
@@ -3129,6 +3197,8 @@
                 (or (not (fx= (fxand ceff 28) 0))
                     (xa-air-v-has-attr-p (xa-air-inst-attrs inst) "safepoint")))))))
     ((or (equal opstr "call.clo") (equal opstr "h.mv.call")) t)
+    ((equal opstr "call.ext") t)
+    ((equal opstr "call.ext.raw") nil)
     ((equal opstr "call.rt")
      (if (null priv-p)
        t
@@ -4701,34 +4771,91 @@
            e3 (xa-air-v-push-err e3 fn-name blk-name src "l.memset size must be i64"))))
 
       ((xa-air-v-any-call-op-p opstr)
-       (let* ((mvc (xa-air-v-count-mv-dsts dsts 0 0))
-              (e0 (xa-air-v-check-mv-counts (car mvc) (cdr mvc) (cat opstr " result") fn-name blk-name src errs))
-              (xargs (cond
-                       ((equal opstr "call.rt")
-                        (if (and (equal (xa-air-v-callee-name args) "rt_b_funcall")
-                                 (pairp args) (pairp (cdr args)))
-                          (cdr (cdr args))
-                          nil))
-                       ((pairp args) (cdr args))
-                       (t nil)))
-              (exqw (if (null xargs) 0 (xa-air-v-extra-qwords-ops xargs valtbl 0 0 0)))
-              (e1 (xa-air-v-check-extra-args exqw opstr fn-name blk-name src e0)))
-         (if (or (equal opstr "call") (equal opstr "call.u"))
-           (let* ((cname (xa-air-v-callee-name args))
-                  (callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
-             (if (null callee)
-               e1
-               (let ((e2 (xa-air-v-check-call-sig-args (cdr args) (xa-air-fn-params callee) 0
-                           cname valtbl fn-name blk-name src opstr e1)))
-                 (xa-air-v-check-call-sig-rets dsts (xa-air-fn-rets callee) 0
-                   cname fn-name blk-name src opstr e2))))
-           e1)))
+       (if (or (equal opstr "call.ext") (equal opstr "call.ext.raw"))
+         (xa-air-v-check-inst-types-call-ext-hook opstr args dsts valtbl fn-name blk-name src errs)
+         (let* ((mvc (xa-air-v-count-mv-dsts dsts 0 0))
+                (e0 (xa-air-v-check-mv-counts (car mvc) (cdr mvc) (cat opstr " result") fn-name blk-name src errs))
+                (xargs (cond
+                         ((equal opstr "call.rt")
+                          (if (and (equal (xa-air-v-callee-name args) "rt_b_funcall")
+                                   (pairp args) (pairp (cdr args)))
+                            (cdr (cdr args))
+                            nil))
+                         ((pairp args) (cdr args))
+                         (t nil)))
+                (exqw (if (null xargs) 0 (xa-air-v-extra-qwords-ops xargs valtbl 0 0 0)))
+                (e1 (xa-air-v-check-extra-args exqw opstr fn-name blk-name src e0)))
+           (if (or (equal opstr "call") (equal opstr "call.u"))
+             (let* ((cname (xa-air-v-callee-name args))
+                    (callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
+               (if (null callee)
+                 e1
+                 (let ((e2 (xa-air-v-check-call-sig-args (cdr args) (xa-air-fn-params callee) 0
+                             cname valtbl fn-name blk-name src opstr e1)))
+                   (xa-air-v-check-call-sig-rets dsts (xa-air-fn-rets callee) 0
+                     cname fn-name blk-name src opstr e2))))
+             e1))))
 
       (t errs))))
 
 ;;; ============================================================================
 ;;; Section 3c: Structural & Block-by-Block Verification
 ;;; ============================================================================
+
+;; Validate that every argument of call.ext/call.ext.raw is a raw machine scalar (never val), and variadic tail args are promoted (i64/ptr/f64).
+(def xa-air-v-check-ext-args (cargs idx nfixed valtbl fn-name blk-name src opstr errs)
+  (if (null cargs)
+    errs
+    (let* ((a (car cargs))
+           (aty (xa-air-v-op-type a valtbl))
+           (raw-ok (and (not (null aty))
+                        (or (xa-air-v-type-is-p aty "i64")
+                            (xa-air-v-type-is-p aty "ptr")
+                            (xa-air-v-type-is-p aty "f64")
+                            (xa-air-v-type-is-p aty "f32"))))
+           (e1 (if raw-ok
+                 errs
+                 (xa-air-v-push-err errs fn-name blk-name src
+                   (cat opstr " arg must be raw i64/ptr/f64/f32 (never val)"))))
+           (e2 (if (and (fx> nfixed 0) (fx>= idx nfixed) (not (null aty)) (xa-air-v-type-is-p aty "f32"))
+                 (xa-air-v-push-err e1 fn-name blk-name src
+                   (cat opstr " variadic arg must be promoted (i64/ptr/f64, not f32)"))
+                 e1)))
+      (xa-air-v-check-ext-args (cdr cargs) (fx+ idx 1) nfixed valtbl fn-name blk-name src opstr e2))))
+
+;; Validate call.ext / call.ext.raw metadata (sym name, non-negative i nfixed), raw args, and optional single raw return.
+(def xa-air-v-check-ext-call (args dsts valtbl fn-name blk-name src opstr errs)
+  (let* ((a0 (if (pairp args) (car args) nil))
+         (a1 (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
+         (e0 (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-sym))
+               errs
+               (xa-air-v-push-err errs fn-name blk-name src (cat opstr " arg0 must be (sym C_NAME)"))))
+         (nf-ok (and (not (null a1)) (eq (xa-air-v-op-tag a1) 'imm-i)
+                     (numberp (xa-air-v-op-arg1 a1)) (fx>= (xa-air-v-op-arg1 a1) 0)))
+         (nfixed (if nf-ok (xa-air-v-op-arg1 a1) 0))
+         (e1 (if nf-ok
+               e0
+               (xa-air-v-push-err e0 fn-name blk-name src (cat opstr " arg1 must be non-negative (i nfixed)"))))
+         (e2 (if (and (pairp dsts) (pairp (cdr dsts)))
+               (xa-air-v-push-err e1 fn-name blk-name src (cat opstr " supports at most 1 return value"))
+               (if (pairp dsts)
+                 (let ((rty (xa-air-v-dst-type (car dsts))))
+                   (if (or (xa-air-v-type-is-p rty "i64")
+                           (xa-air-v-type-is-p rty "ptr")
+                           (xa-air-v-type-is-p rty "f64")
+                           (xa-air-v-type-is-p rty "f32"))
+                     e1
+                     (xa-air-v-push-err e1 fn-name blk-name src
+                       (cat opstr " return must be raw i64/ptr/f64/f32 (never val)"))))
+                 e1)))
+         (cargs (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil)))
+    (xa-air-v-check-ext-args cargs 0 nfixed valtbl fn-name blk-name src opstr e2)))
+
+;; Verifies instruction operand/result types across arithmetic, memory, control, and call operations.
+(def xa-air-v-check-inst-types-call-ext-hook (opstr args dsts valtbl fn-name blk-name src errs)
+  (if (or (equal opstr "call.ext") (equal opstr "call.ext.raw"))
+    (xa-air-v-check-ext-call args dsts valtbl fn-name blk-name src opstr errs)
+    errs))
 
 ;; Verifies ret operand count and types against the function's return signature (honoring var-results).
 (def xa-air-v-check-ret-types (targs rets var-results idx fn-name blk-name src valtbl errs)

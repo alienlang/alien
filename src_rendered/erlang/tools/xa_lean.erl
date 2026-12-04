@@ -580,7 +580,16 @@ xal_impure_op_p(Sym) ->
                 (S =:= "f64-vec-dot") orelse
                 (S =:= "f64-vec-sum") orelse
                 (S =:= "f32-vec-dot") orelse
-                (S =:= "f32-vec-sum"))
+                (S =:= "f32-vec-sum") orelse
+                (S =:= "ffi-ptr-add") orelse
+                (S =:= "ffi-read-bytes") orelse
+                (S =:= "ffi-write-bytes") orelse
+                (S =:= "ffi-read-str") orelse
+                (S =:= "ffi-read-cstr") orelse
+                (S =:= "ffi-read-i64") orelse
+                (S =:= "ffi-write-i64") orelse
+                (S =:= "ffi-read-f64") orelse
+                (S =:= "ffi-write-f64"))
     end.
 
 %% Recognizes pure core special forms accepted by the Lean extractor.
@@ -1898,7 +1907,8 @@ xal_cap_name_valid_p(Low) ->
         (Low =:= "actors") orelse
         (Low =:= "jit") orelse
         (Low =:= "try") orelse
-        (Low =:= "dyn")).
+        (Low =:= "dyn") orelse
+        (Low =:= "ffi")).
 
 %% Tests whether a symbol is a valid effect variable (`!e` where `e` is not a builtin cap, `pure`, or unique base).
 xal_eff_var_sym_p(Sym) ->
@@ -3192,13 +3202,25 @@ xal_collect_allowed_ops_loop(Forms, Tmap, Allowed, Effects, Parsed) ->
                             Effects,
                             al_cons(al_vec([data, F, Darec]), Parsed)
                         );
-                        false -> xal_collect_allowed_ops_loop(
-                            al_cdr(Forms),
-                            Tmap,
-                            Allowed,
-                            Effects,
-                            al_cons(al_vec([other, F, nil]), Parsed)
-                        )
+                        false -> case ((is_list(F) andalso F =/= []) andalso
+                            al_truthy(xaln_tag_p(F, 'extern-c')) andalso
+                            al_pairp(al_cdr(F)) andalso
+                            is_atom(al_car(al_cdr(F)))) of
+                            true -> xal_collect_allowed_ops_loop(
+                                al_cdr(Forms),
+                                Tmap,
+                                Allowed,
+                                al_put(Effects, al_car(al_cdr(F)), "!ffi"),
+                                al_cons(al_vec([other, F, nil]), Parsed)
+                            );
+                            false -> xal_collect_allowed_ops_loop(
+                                al_cdr(Forms),
+                                Tmap,
+                                Allowed,
+                                Effects,
+                                al_cons(al_vec([other, F, nil]), Parsed)
+                            )
+                        end
                     end
                 end
             end
@@ -4388,7 +4410,7 @@ xal_verify_purity_with_parsed(Parsed, Tmap, FnTmap, Allowed, Effects, Vmap) ->
                             false -> Hd = al_car(F),
                             case al_truthy(xal_impure_op_p(Hd)) of
                                 true -> al_cons(nil, ("purity violation at top level: forbidden impure form (" ++ al_str(Hd) ++ " ...)"));
-                                false -> case (Hd =:= export) of
+                                false -> case ((Hd =:= export) orelse (Hd =:= 'extern-c') orelse (Hd =:= 'export-c')) of
                                     true -> xal_verify_purity_with_parsed(al_cdr(Parsed), Tmap, FnTmap, Allowed, Effects, Vmap);
                                     false -> case ((Hd =:= law) orelse (Hd =:= 'bidi-law') orelse (Hd =:= 'verify-theorem')) of
                                         true -> case al_truthy(xal_law_form_valid_p(F)) of
@@ -4614,7 +4636,10 @@ xal_collect_parsed_loop(Parsed, Defuns, Tdecls, Laws, TopOther, DefMap, StructMa
                                 VariantMap,
                                 SopMap
                             );
-                            false -> case ((is_list(F) andalso F =/= []) andalso al_truthy(xaln_tag_p(F, export))) of
+                            false -> case ((is_list(F) andalso F =/= []) andalso
+                                (al_truthy(xaln_tag_p(F, export)) orelse
+                                    al_truthy(xaln_tag_p(F, 'extern-c')) orelse
+                                    al_truthy(xaln_tag_p(F, 'export-c')))) of
                                 true -> xal_collect_parsed_loop(
                                     al_cdr(Parsed),
                                     Defuns,
@@ -17320,7 +17345,10 @@ xal_collect_match_stk_loop(Forms, Tmap, Acc) ->
                 false -> case ((not al_null(xal_parse_defstruct_form_with(F, Tmap))) orelse
                     (not al_null(xal_parse_data_form(F))) orelse
                     ((is_list(F) andalso F =/= []) andalso
-                        (al_truthy(xaln_tag_p(F, export)) orelse al_truthy(xaln_tag_p(F, type))))) of
+                        (al_truthy(xaln_tag_p(F, export)) orelse
+                            al_truthy(xaln_tag_p(F, type)) orelse
+                            al_truthy(xaln_tag_p(F, 'extern-c')) orelse
+                            al_truthy(xaln_tag_p(F, 'export-c'))))) of
                     true -> xal_collect_match_stk_loop(al_cdr(Forms), Tmap, Acc);
                     false -> case ((is_list(F) andalso F =/= []) andalso
                         (al_truthy(xaln_tag_p(F, law)) orelse
@@ -18413,7 +18441,10 @@ xal_check_i64vec_top_nondefuns(Forms, Tmap, Vmap) ->
                 (not al_null(xal_parse_defstruct_form_with(F, Tmap))) orelse
                 (not al_null(xal_parse_data_form(F))) orelse
                 ((is_list(F) andalso F =/= []) andalso
-                    (al_truthy(xaln_tag_p(F, export)) orelse al_truthy(xaln_tag_p(F, type))))) of
+                    (al_truthy(xaln_tag_p(F, export)) orelse
+                        al_truthy(xaln_tag_p(F, type)) orelse
+                        al_truthy(xaln_tag_p(F, 'extern-c')) orelse
+                        al_truthy(xaln_tag_p(F, 'export-c'))))) of
                 true -> xal_check_i64vec_top_nondefuns(al_cdr(Forms), Tmap, Vmap);
                 false -> case ((is_list(F) andalso F =/= []) andalso
                     (al_truthy(xaln_tag_p(F, law)) orelse
@@ -21158,7 +21189,9 @@ xal_thread_expand_top_loop(Forms, N, Used, Acc) ->
                     (Hn =:= "defstruct") orelse
                     (Hn =:= "data") orelse
                     (Hn =:= "type") orelse
-                    (Hn =:= "export")) of
+                    (Hn =:= "export") orelse
+                    (Hn =:= "extern-c") orelse
+                    (Hn =:= "export-c")) of
                     true -> xal_thread_expand_top_loop(al_cdr(Forms), N, Used, al_cons(F, Acc));
                     false -> case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
                         al_pairp(al_cdr(F)) andalso

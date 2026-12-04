@@ -216,17 +216,28 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 
 | Flag | Description |
 |---|---|
-| `--target <x86-64-linux\|aarch64-linux>` | Target OS/arch (default `x86-64-linux`; `x86_64-linux` and `arm64-linux` are accepted aliases; `aarch64-linux` cross-compiles a Linux AArch64 binary from any host, also under `--acr`). |
+| `--target <triple>` | Target OS/arch (default `x86-64-linux`). Supported: `x86-64-linux` (`x86_64-linux`), `aarch64-linux` (`arm64-linux`), `aarch64-apple-darwin` (`arm64-apple-darwin`, `arm64-macos`), `aarch64-apple-ios` (`arm64-ios`), `aarch64-apple-ios-sim` (`arm64-ios-sim`). Linux targets emit static ELF64 or relocatable `.o`; Apple targets emit Mach-O 64-bit `.o` (see [Multi-Target & C-ABI Guide](MULTI-TARGET.md)). |
 | `--acr` | Opt into the first-party **ACR** M:N preemptive green-actor runtime (shorthand for `--runtime=acr`; default builds never invoke ACR and pay zero runtime overhead). Fails closed on a restrictive `--caps` (anything but `all`), `--check-contracts`, `--trace` and `--profile`/`--profile-json`, which ACR builds cannot honor. See [Concurrency Guide](concurrency-guide.md) and [ACR Reference](ACR.md). |
 | `--runtime <stock\|acr>` | Explicitly select the default OS-thread runtime (`stock`) or the opt-in M:N green-actor runtime (`acr`). |
 | `--acr-workers <N>` | Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..64`). For a standalone binary, set that environment variable at launch; the flag is not embedded in the binary. |
 | `--acr-coop` | Omit preemption polls for ACR fairness ablations. Requires `--acr` and cannot be combined with `-O2`. |
 | `--no-actor-fastpath` | Disable [stock delegation](ACR.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files under `--acr`. |
-| `--bin`, `--out-elf <path>` | Output ELF64 path (default: temp file cleaned up after run). |
+| `--bin`, `--out-elf <path>` | Output static ELF64 path on Linux targets (default: temp file cleaned up after run; rejected on Apple targets). |
+| `--out-obj <path>` | Emit a standard relocatable `.o` file (`ELF64` on Linux, `Mach-O 64` on Apple Silicon) with zero external tools. |
+| `--lib` | Library mode (valid with `--out-obj`; implied on `aarch64-apple-ios*`, `--link-shared`, and `--link-staticlib`). Omits `_start`/`_main`, forbids mutable `defvar` globals, and exports only `(export-c ...)` plus the 5 lifecycle functions. |
+| `--lib-prefix <ident>` | Optional ASCII C identifier (`^[A-Za-z_][A-Za-z0-9_]*$`) prefixing the 5 lifecycle exports (`<pfx>alien_*`). User `(export-c ...)` names are not prefixed. |
+| `--emit-header <path>` | Emit a deterministic C99/C++ header declaring the 5 lifecycle exports and every `(export-c ...)`. |
+| `--minos <ver>` | Override Apple `LC_BUILD_VERSION.minos` (`major.minor[.patch]`, Apple targets only; defaults: `14.0.0` macOS, `17.0.0` iOS/iOS-sim). |
+| `--sdk-version <ver>` | Optional Apple `LC_BUILD_VERSION.sdk` (`major.minor[.patch]`, Apple targets only; default `0` / `n/a`). |
+| `--link-exe <path>` | Emit a temp `.o` and link a native executable via host `cc` (adds `-pthread` on Linux). |
+| `--link-shared <path>` | Emit a temp `.o` (`--lib`) and link a shared library (`.so` / `.dylib`) via host `cc`. |
+| `--link-staticlib <path>` | Emit a temp `.o` (`--lib`) and archive a static library (`.a`) via host `ar rcs`. |
+| `--link-lib <name>` | Repeatable library name (`-l<name>`) forwarded to `--link-exe` and `--link-shared`. |
+| `--link-dir <dir>` | Repeatable library search directory (`-L<dir>`) forwarded to `--link-exe` and `--link-shared`. |
 | `-O1`, `--O1` | Default fast optimization tier (full AIR-H/AIR-L optimizer and register allocator). |
 | `-O2`, `--O2` | Release optimization tier (AST CSE/SRA/BCE/inlining, FBIP reuse, known-closure specialization, running GC-slot counts). |
 | `--shake` / `--no-shake` | Dead-code elimination (tree-shaken ELF64) is on by default; `--no-shake` disables it. Dropped user definitions are still validated (compile-time name/arity checks, static types and `--strict-types` rules), so shaking never hides an error that `--no-shake` or `--jit-aln` reports. |
-| `--caps <list>` | Restrict static capabilities: `none`, `all`, or a comma list of `io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`, `jit`, `try` (unknown names are an error). |
+| `--caps <list>` | Restrict static capabilities: `none`, `all`, or a comma list of `io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`, `jit`, `try`, `ffi` (unknown names are an error). |
 | `--check-contracts` | Enable runtime `requires`/`ensures` contract checks (both targets; rejected with `--xao-cache`, `--jit-aln`, `--eval-fast`, `--compile-daemon` and the daemon controls). |
 | `--no-typecheck` | Skip offline static type checking and type-inference rounds for fast scripting/JIT iteration (see [`--no-typecheck` Reference](#--no-typecheck-reference--compatibility)). |
 | `--strict-types` | Require explicit type annotations on all top-level user defs and forbid implicit/explicit `any`, bare containers/generics, and unconstrained untyped lambdas (see [`--strict-types` Reference](#--strict-types-reference--compatibility)). |
@@ -371,7 +382,7 @@ Across all CLI modes, `--json` emits a single-line JSON object containing:
 
 ## 4. Runtime Flags & Telemetry of Compiled Binaries
 
-Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L9126)) accept the following runtime flags directly:
+Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L9201)) accept the following runtime flags directly:
 
 | Runtime Flag | Value / Range | Description |
 |---|---|---|
@@ -520,7 +531,7 @@ Rendered Python/JS/TS/Rust/Go/Erlang/C++20 (plus `compact`, all 8 targets) prese
 
 - **Safe stdlib lookup helpers ([`al_map_get_or`](../tools/xa_render.aln#L3596), [`al_vec_get_or`](../tools/xa_render.aln#L3600), [`al_list_head_or`](../tools/xa_render.aln#L3606))**: Emitted for the 6 pure stdlib helpers ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) with runtime container/index type guards matching Alien's strict error semantics (preserving `nil` values when a map key is present and supporting negative vector indices).
 
-- **Truthiness ([`al_truthy`](../tools/xa_render.aln#L3532) / [`alTruthy`](../tools/xa_render.aln#L12746))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
+- **Truthiness ([`al_truthy`](../tools/xa_render.aln#L3532) / [`alTruthy`](../tools/xa_render.aln#L12848))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
 - **Floored integer division ([`al_div`](../tools/xa_render.aln#L3560), [`al_mod`](../tools/xa_render.aln#L3714))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
 - **Structural equality ([`al_equal`](../tools/xa_render.aln#L3545))**: Preserves structural [`equal`](api-reference.md#predicates--equality-9) comparisons.
 - **Negative indexing**: [`at`](api-reference.md#1-1-token-type-directed-polymorphic-operations) preserves negative-index access.

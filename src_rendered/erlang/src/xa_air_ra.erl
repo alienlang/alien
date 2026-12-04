@@ -1940,29 +1940,35 @@ xa_air_ra_bridge_inst(Ins, Vmap, VrepM, Target) ->
     DefVids = xa_air_ra_bridge_dst_vids(xa_air_inst_dsts(Ins), Vmap, nil),
     Attrs = xa_air_inst_attrs(Ins),
     CallP = xa_air_v_any_call_op_p(Opstr),
+    ExtCallP = (Opstr =:= "call.ext"),
+    ExtRawP = (Opstr =:= "call.ext.raw"),
     CloCallP = ((Opstr =:= "call.clo") orelse (Opstr =:= "h.mv.call")),
     NgAttr = xa_air_v_get_attr(Attrs, "nogc"),
     Aeres = xa_air_v_attr_eff_mask(Attrs, 0, nil),
-    NogcCallP = ((Opstr =:= "call.rt") andalso
-        (not (NgAttr =:= nil orelse NgAttr =:= [])) andalso
-        (not al_null(al_cdr(NgAttr))) andalso
-        ((al_cdr(Aeres) band 28) =:= 0) andalso
-        al_null(xa_air_v_has_attr_p(Attrs, "safepoint"))),
+    NogcCallP = case ExtRawP of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((Opstr =:= "call.rt") andalso
+                (not (NgAttr =:= nil orelse NgAttr =:= [])) andalso
+                (not al_null(al_cdr(NgAttr))) andalso
+                ((al_cdr(Aeres) band 28) =:= 0) andalso
+                al_null(xa_air_v_has_attr_p(Attrs, "safepoint")))
+    end,
     ArenaEnterP = (Opstr =:= "h.arena.enter"),
     ArenaExitP = (Opstr =:= "h.arena.exit"),
     CatchEnterP = (Opstr =:= "h.catch.enter"),
     CatchExitP = (Opstr =:= "h.catch.exit"),
     SafepointP = case case al_truthy(CallP) of true -> (not al_truthy(NogcCallP)); false -> nil end of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
         _ ->
             case ArenaExitP of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                 _ ->
                     case CatchEnterP of
-                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                         _ ->
                             case CatchExitP of
-                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                 _ ->
                                     xa_air_ra_bridge_is_h_gc_op_p(Opstr)
                             end
@@ -2013,18 +2019,21 @@ xa_air_ra_bridge_inst(Ins, Vmap, VrepM, Target) ->
         (Opstr =:= "h.fx.div") orelse
         (Opstr =:= "h.fx.mod")),
     SysP = (Opstr =:= "l.sys"),
-    Clobbers = case (al_truthy(CallP) orelse
-        al_truthy(ArenaExitP) orelse
-        al_truthy(SafepointP) orelse
-        al_truthy(ArenaEnterP)) of
-        true -> xa_air_ra_tgt_all_caller(Target);
-        false -> case (al_truthy(X64P) andalso al_truthy(SysP)) of
-            true -> ["rax", "rcx", "r11"];
-            false -> case al_truthy(SysP) of
-                true -> xa_air_ra_tgt_scratch(Target);
-                false -> case (al_truthy(X64P) andalso (al_truthy(SdivP) orelse al_truthy(MulClobP))) of
-                    true -> ["rax", "rdx"];
-                    false -> nil
+    Clobbers = case al_truthy(ExtCallP) of
+        true -> (xa_air_ra_tgt_all_caller(Target) ++ xa_air_ra_tgt_root(Target));
+        false -> case (al_truthy(CallP) orelse
+            al_truthy(ArenaExitP) orelse
+            al_truthy(SafepointP) orelse
+            al_truthy(ArenaEnterP)) of
+            true -> xa_air_ra_tgt_all_caller(Target);
+            false -> case (al_truthy(X64P) andalso al_truthy(SysP)) of
+                true -> ["rax", "rcx", "r11"];
+                false -> case al_truthy(SysP) of
+                    true -> xa_air_ra_tgt_scratch(Target);
+                    false -> case (al_truthy(X64P) andalso (al_truthy(SdivP) orelse al_truthy(MulClobP))) of
+                        true -> ["rax", "rdx"];
+                        false -> nil
+                    end
                 end
             end
         end

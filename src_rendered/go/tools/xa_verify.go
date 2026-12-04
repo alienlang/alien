@@ -731,7 +731,8 @@ func xanCapNameValidP(low any) any {
 		alEqual(low, "actors") ||
 		alEqual(low, "jit") ||
 		alEqual(low, "try") ||
-		alEqual(low, "dyn"))
+		alEqual(low, "dyn") ||
+		alEqual(low, "ffi"))
 }
 
 // Recognize an effect variable (!e): '!' followed by a non-builtin-cap, non-pure, non-unique-base name.
@@ -1060,6 +1061,10 @@ func xanSpecialHeadP(op any) any {
 		return true
 	case alSym("export"):
 		return true
+	case alSym("extern-c"):
+		return true
+	case alSym("export-c"):
+		return true
 	case alSym("requires"):
 		return true
 	case alSym("ensures"):
@@ -1218,7 +1223,16 @@ func xanImpureOpP(sym any) any {
 			alEqual(s, "f64-vec-dot") ||
 			alEqual(s, "f64-vec-sum") ||
 			alEqual(s, "f32-vec-dot") ||
-			alEqual(s, "f32-vec-sum"))
+			alEqual(s, "f32-vec-sum") ||
+			alEqual(s, "ffi-ptr-add") ||
+			alEqual(s, "ffi-read-bytes") ||
+			alEqual(s, "ffi-write-bytes") ||
+			alEqual(s, "ffi-read-str") ||
+			alEqual(s, "ffi-read-cstr") ||
+			alEqual(s, "ffi-read-i64") ||
+			alEqual(s, "ffi-write-i64") ||
+			alEqual(s, "ffi-read-f64") ||
+			alEqual(s, "ffi-write-f64"))
 	}
 }
 
@@ -4239,7 +4253,9 @@ func xanThreadExpandTopLoop(forms any, n any, used any, acc any) any {
 				alEq(hd, alSym("defstruct")) ||
 				alEq(hd, alSym("data")) ||
 				alEq(hd, alSym("type")) ||
-				alEq(hd, alSym("export"))) {
+				alEq(hd, alSym("export")) ||
+				alEq(hd, alSym("extern-c")) ||
+				alEq(hd, alSym("export-c"))) {
 				return xanThreadExpandTopLoop(alTail(forms), n, used, alCons(f, acc))
 			} else if (alTruthy(xanDefHeadP(hd)) &&
 				pairp(alTail(f)) &&
@@ -6919,7 +6935,7 @@ func xanCollectDecls(forms any, tmap any, normAmap any, smap any, snames any, dm
 						}(),
 					)
 				}
-			} else if alEq(hd, alSym("export")) {
+			} else if (alEq(hd, alSym("export")) || alEq(hd, alSym("export-c"))) {
 				return xanCollectDecls(
 					alTail(forms),
 					tmap,
@@ -6932,6 +6948,23 @@ func xanCollectDecls(forms any, tmap any, normAmap any, smap any, snames any, dm
 					fnmap,
 					laws,
 					effects,
+					allowed,
+					used,
+				)
+			} else if alEq(hd, alSym("extern-c")) {
+				eff1 := func() any { if (pairp(alTail(f)) && symbolp(alHead(alTail(f)))) { return alPut(effects, alHead(alTail(f)), "!ffi") }; return effects }()
+				return xanCollectDecls(
+					alTail(forms),
+					tmap,
+					normAmap,
+					smap,
+					snames,
+					dmap,
+					vmap,
+					defuns,
+					fnmap,
+					laws,
+					eff1,
 					allowed,
 					used,
 				)

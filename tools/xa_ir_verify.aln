@@ -3226,6 +3226,25 @@
            (values nil nil "invalid '=' destination name")
            (values t (list (cons nm (xav-air-type-str (nth 1 dspec)))) nil)))))))
 
+;; Validate the 2 leading metadata operands `(sym C_NAME) (i nfixed)` for `call.ext` and `call.ext.raw`.
+(def xav-air-check-call-ext-args (op args)
+  (if (not (or (equal op "call.ext") (equal op "call.ext.raw")))
+    nil
+    (if (fx< (xav-list-len args) 2)
+      (cat op " requires at least 2 metadata operands: (sym C_NAME) (i nfixed)")
+      (let ((a0 (nth 0 args))
+            (a1 (nth 1 args)))
+        (cond
+          ((not (and (pairp a0) (equal (xav-air-id (car a0)) "sym")
+                     (pairp (cdr a0)) (null (cddr a0))
+                     (or (symbolp (nth 1 a0)) (stringp (nth 1 a0)))))
+           (cat op " operand 0 must be (sym C_NAME)"))
+          ((not (and (pairp a1) (equal (xav-air-id (car a1)) "i")
+                     (pairp (cdr a1)) (null (cddr a1))
+                     (numberp (nth 1 a1)) (>= (nth 1 a1) 0)))
+           (cat op " operand 1 must be non-negative (i nfixed)"))
+          (t nil))))))
+
 ;; Parse a single AIR instruction form -> (values ok-p (list dsts op args clauses) err)
 (def xav-air-parse-inst (form)
   (if (or (not (pairp form)) (fx< (xav-list-len form) 1))
@@ -3252,13 +3271,19 @@
                         (bind (ok-s args cls0 err-s) (xav-air-split-clauses-loop (cdr rhs) nil nil)
                           (if (null ok-s)
                             (values nil nil err-s)
-                            (values t (list dsts op args (xav-append-fast cls0 tcls)) nil))))))))))))
+                            (let ((ce-err (xav-air-check-call-ext-args op args)))
+                              (if (not (null ce-err))
+                                (values nil nil ce-err)
+                                (values t (list dsts op args (xav-append-fast cls0 tcls)) nil))))))))))))))
         ((null hd) (values nil nil "missing op in AIR instruction"))
         (t
          (bind (ok-s args cls err-s) (xav-air-split-clauses-loop (cdr form) nil nil)
            (if (null ok-s)
              (values nil nil err-s)
-             (values t (list nil hd args cls) nil))))))))
+             (let ((ce-err (xav-air-check-call-ext-args hd args)))
+               (if (not (null ce-err))
+                 (values nil nil ce-err)
+                 (values t (list nil hd args cls) nil))))))))))
 
 ;; Parse block-ref in br/switch: bare sym or (bname arg...) -> (values ok-p (cons bname args) err)
 (def xav-air-parse-blk-ref (x)
@@ -3731,7 +3756,8 @@
                (or (get fn-eff-map cn) (xav-air-clauses-has-attr-p cls "safepoint"))
                t))
            t)))
-      ((or (equal op "call.clo") (equal op "h.mv.call")) t)
+      ((or (equal op "call.clo") (equal op "h.mv.call") (equal op "call.ext")) t)
+      ((equal op "call.ext.raw") nil)
       ((equal op "call.rt")
        (not (and (xav-air-clauses-has-attr-p cls "nogc")
                  (not (xav-air-clauses-has-attr-p cls "safepoint")))))
@@ -3745,9 +3771,10 @@
        t)
       (t nil))))
 
-;; Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `h.mv.call`) subject to Rule P1 call-argument checks.
+;; Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `call.ext`, `call.ext.raw`, `h.mv.call`) subject to Rule P1 call-argument checks.
 (def xav-air-is-any-call-p ((op str)) -> bool
-  (or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "call.rt") (equal op "h.mv.call")))
+  (or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "call.rt")
+      (equal op "call.ext") (equal op "call.ext.raw") (equal op "h.mv.call")))
 
 ;; Rule P1 + Alloc->Init->Tag Forward CFG Dataflow
 ;; State at each block: (list defd-ptrs poisoned-ptrs untagged-allocs)

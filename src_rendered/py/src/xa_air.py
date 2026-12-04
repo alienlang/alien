@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 512 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 530 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -540,7 +540,7 @@ def xa_air_eff_names(mask) -> XaAirStrList:
         else:
             return e1
 
-# Maps a capability name (io, fs-ro, fs-rw, fs, net, etc.) to its bitmask value.
+# Maps a capability name (io, fs-ro, fs-rw, fs, net, ..., ffi) to its bitmask value.
 def xa_air_cap_bit(name: str) -> int:
     if al_equal(name, "io"):
         return 1
@@ -562,15 +562,18 @@ def xa_air_cap_bit(name: str) -> int:
         return 128
     elif al_equal(name, "dyn"):
         return 256
+    elif al_equal(name, "ffi"):
+        return 512
     else:
         return 0
 
-# Decodes a 9-bit capability bitmask into its canonical ordered list of capability names.
+# Decodes a 10-bit capability bitmask (0..1023) into its canonical ordered list of capability names.
 def xa_air_cap_names(mask) -> XaAirStrList:
-    if ((not numberp(mask)) or (mask < 0) or (mask > 511)):
+    if ((not numberp(mask)) or (mask < 0) or (mask > 1023)):
         return None
     else:
-        c8 = (["dyn"] if (not al_equal((mask & 256), 0)) else None)
+        c9 = (["ffi"] if (not al_equal((mask & 512), 0)) else None)
+        c8 = (cons("dyn", c9) if (not al_equal((mask & 256), 0)) else c9)
         c7 = (cons("try", c8) if (not al_equal((mask & 128), 0)) else c8)
         c6 = (cons("jit", c7) if (not al_equal((mask & 64), 0)) else c7)
         c5 = (cons("actors", c6) if (not al_equal((mask & 32), 0)) else c6)
@@ -588,13 +591,135 @@ def xa_air_cap_allowed_p(req, allowed) -> bool:
     if ((not numberp(req)) or
         (not numberp(allowed)) or
         (req < 0) or
-        (req > 511) or
+        (req > 1023) or
         (allowed < 0) or
-        (allowed > 511)):
+        (allowed > 1023)):
         return None
     else:
         eff = ((allowed | 2) if (not al_equal((allowed & 4), 0)) else allowed)
         return al_equal((req & eff), req)
+
+# Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
+def xa_tgt_lookup(raw_name):
+    if (not stringp(raw_name)):
+        return None
+    else:
+        s = string_downcase(raw_name)
+        if (al_equal(s, "x86-64-linux") or al_equal(s, "x86_64-linux") or al_equal(s, "x86-64")):
+            return [
+                "x86-64-linux",
+                "x86-64",
+                "linux",
+                "elf64",
+                "",
+                0,
+                0,
+                ["x86-64-linux", "linux", "x86-64", "portable"]
+            ]
+        elif (al_equal(s, "aarch64-linux") or al_equal(s, "arm64-linux") or al_equal(s, "aarch64")):
+            return [
+                "aarch64-linux",
+                "aarch64",
+                "linux",
+                "elf64",
+                "",
+                0,
+                0,
+                ["aarch64-linux", "linux", "aarch64", "portable"]
+            ]
+        elif (al_equal(s, "aarch64-apple-darwin") or
+            al_equal(s, "arm64-apple-darwin") or
+            al_equal(s, "arm64-macos")):
+            return [
+                "aarch64-apple-darwin",
+                "aarch64",
+                "darwin",
+                "macho64",
+                "_",
+                1,
+                0,
+                ["aarch64-apple-darwin", "darwin", "apple", "aarch64", "portable"]
+            ]
+        elif (al_equal(s, "aarch64-apple-ios") or al_equal(s, "arm64-ios")):
+            return [
+                "aarch64-apple-ios",
+                "aarch64",
+                "ios",
+                "macho64",
+                "_",
+                2,
+                80,
+                ["aarch64-apple-ios", "ios", "apple", "aarch64", "portable"]
+            ]
+        elif (al_equal(s, "aarch64-apple-ios-sim") or al_equal(s, "arm64-ios-sim")):
+            return [
+                "aarch64-apple-ios-sim",
+                "aarch64",
+                "ios-sim",
+                "macho64",
+                "_",
+                7,
+                80,
+                ["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
+            ]
+        else:
+            return None
+
+# Return the canonical triple name string of a target descriptor.
+def xa_tgt_name(td):
+    return nth(0, td)
+
+# Return the ISA string ("x86-64" or "aarch64") of a target descriptor.
+def xa_tgt_isa(td):
+    return nth(1, td)
+
+# Return the OS string ("linux", "darwin", "ios", or "ios-sim") of a target descriptor.
+def xa_tgt_os(td):
+    return nth(2, td)
+
+# Return the object format string ("elf64" or "macho64") of a target descriptor.
+def xa_tgt_obj_fmt(td):
+    return nth(3, td)
+
+# Return the C symbol prefix string ("" on Linux, "_" on Apple) of a target descriptor.
+def xa_tgt_sym_pfx(td):
+    return nth(4, td)
+
+# Return the Mach-O LC_BUILD_VERSION platform ID (0 Linux, 1 macOS, 2 iOS, 7 iOS-sim).
+def xa_tgt_macho_plat(td):
+    return nth(5, td)
+
+# Return the bitmask of capabilities denied at compile time on this target (e.g. !jit|!exec on iOS).
+def xa_tgt_caps_deny(td):
+    return nth(6, td)
+
+# Return the ordered (impl ...) fallback key chain for this target descriptor.
+def xa_tgt_impl_chain(td):
+    return nth(7, td)
+
+# Return true when target descriptor represents any Apple OS (macOS, iOS, or iOS Simulator).
+def xa_tgt_apple_p(td):
+    return al_equal(nth(3, td), "macho64")
+
+# Return true when target descriptor represents macOS (aarch64-apple-darwin).
+def xa_tgt_darwin_p(td):
+    return al_equal(nth(2, td), "darwin")
+
+# Return true when target descriptor represents iOS device or iOS Simulator.
+def xa_tgt_ios_p(td):
+    return (al_equal(nth(2, td), "ios") or al_equal(nth(2, td), "ios-sim"))
+
+# Return true when target descriptor represents Linux (x86-64 or AArch64).
+def xa_tgt_linux_p(td):
+    return al_equal(nth(2, td), "linux")
+
+# Return true when target descriptor uses the x86-64 ISA.
+def xa_tgt_x64_p(td):
+    return al_equal(nth(1, td), "x86-64")
+
+# Return true when target descriptor uses the AArch64 ISA.
+def xa_tgt_a64_p(td):
+    return al_equal(nth(1, td), "aarch64")
 
 # Validates that a trap reason name belongs to the fixed set of AIR runtime traps.
 def xa_air_trap_valid_p(name: str) -> bool:
@@ -725,6 +850,22 @@ def xa_air_tc_slot_info_lo(name):
         return [200, None]
     elif al_equal(name, "extra-args"):
         return [512, True]
+    elif al_equal(name, "ffi-cleanup-top"):
+        return [70064, None]
+    elif al_equal(name, "ffi-depth"):
+        return [70040, None]
+    elif al_equal(name, "ffi-host-gs"):
+        return [70032, None]
+    elif al_equal(name, "ffi-last-err"):
+        return [70048, None]
+    elif al_equal(name, "ffi-saved-fp"):
+        return [70056, None]
+    elif al_equal(name, "ffi-saved-hl"):
+        return [70024, None]
+    elif al_equal(name, "ffi-saved-hp"):
+        return [70016, None]
+    elif al_equal(name, "ffi-tramp-prev"):
+        return [70072, None]
     elif al_equal(name, "fmt-depth"):
         return [448, None]
     elif al_equal(name, "gc-bytes-alloc"):
@@ -1312,7 +1453,7 @@ def xa_air_op_info_v(op):
     else:
         return None
 
-# Operation metadata table for direct, unboxed, closure, and runtime call instructions.
+# Operation metadata table for direct, unboxed, closure, runtime, and external C call instructions.
 def xa_air_op_info_call(op):
     if al_equal(op, "call"):
         return ["both", "op", 1, -1, 127, 17]
@@ -1322,6 +1463,10 @@ def xa_air_op_info_call(op):
         return ["both", "op", 1, -1, 127, 17]
     elif al_equal(op, "call.rt"):
         return ["both", "op", 1, -1, 127, 17]
+    elif al_equal(op, "call.ext"):
+        return ["l", "op", 2, -1, 127, 1041]
+    elif al_equal(op, "call.ext.raw"):
+        return ["l", "op", 2, -1, 35, 1040]
     else:
         return None
 
@@ -1554,17 +1699,17 @@ def xa_air_parse_effs_loop(xs, mask):
                 else:
                     return xa_air_parse_effs_loop(tail(xs), (mask | b))
 
-# Folds a list of capability names or integer masks into a validated 9-bit capability bitmask.
+# Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023).
 def xa_air_parse_caps_loop(xs, mask):
     if (xs is None):
         return xa_air_ok(mask)
     else:
         x = head(xs)
         if numberp(x):
-            if ((x >= 0) and (x <= 511)):
+            if ((x >= 0) and (x <= 1023)):
                 return xa_air_parse_caps_loop(tail(xs), (mask | x))
             else:
-                return xa_air_err("air-parse: cap mask out of range 0..511")
+                return xa_air_err("air-parse: cap mask out of range 0..1023")
         else:
             s = xa_air_ident_str(x)
             if (s is None):
@@ -1905,16 +2050,22 @@ def xa_air_op_takes_sym0_p(op):
             (
                 al_equal(op, "call.rt") or
                 (
-                    al_equal(op, "tailcall") or
+                    al_equal(op, "call.ext") or
                     (
-                        al_equal(op, "tailcall.u") or
+                        al_equal(op, "call.ext.raw") or
                         (
-                            al_equal(op, "tailcall.rt") or
+                            al_equal(op, "tailcall") or
                             (
-                                al_equal(op, "h.clo.new") or
+                                al_equal(op, "tailcall.u") or
                                 (
-                                    al_equal(op, "l.cpu.has") or
-                                    (al_equal(op, "l.sys") or (al_equal(op, "l.sym.addr") or al_equal(op, "trap")))
+                                    al_equal(op, "tailcall.rt") or
+                                    (
+                                        al_equal(op, "h.clo.new") or
+                                        (
+                                            al_equal(op, "l.cpu.has") or
+                                            (al_equal(op, "l.sys") or (al_equal(op, "l.sym.addr") or al_equal(op, "trap")))
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -4165,13 +4316,22 @@ def xa_air_v_call_op_p(opstr):
         (al_equal(opstr, "call.u") or (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")))
     )
 
-# Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, h.mv.call).
+# Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
 def xa_air_v_any_call_op_p(opstr):
     return (
         al_equal(opstr, "call") or
         (
             al_equal(opstr, "call.u") or
-            (al_equal(opstr, "call.clo") or (al_equal(opstr, "call.rt") or al_equal(opstr, "h.mv.call")))
+            (
+                al_equal(opstr, "call.clo") or
+                (
+                    al_equal(opstr, "call.rt") or
+                    (
+                        al_equal(opstr, "call.ext") or
+                        (al_equal(opstr, "call.ext.raw") or al_equal(opstr, "h.mv.call"))
+                    )
+                )
+            )
         )
     )
 
@@ -4222,6 +4382,10 @@ def xa_air_v_safepoint_op_p(inst, opstr, flags, fn_map, priv_p):
             )
     elif (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call")):
         return True
+    elif al_equal(opstr, "call.ext"):
+        return True
+    elif al_equal(opstr, "call.ext.raw"):
+        return None
     elif al_equal(opstr, "call.rt"):
         if (priv_p is None):
             return True
@@ -6748,25 +6912,112 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, f
         else:
             return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.memset size must be i64")
     elif al_truthy(xa_air_v_any_call_op_p(opstr)):
-        mvc = xa_air_v_count_mv_dsts(dsts, 0, 0)
-        e0 = xa_air_v_check_mv_counts(head(mvc), tail(mvc), (opstr + " result"), fn_name, blk_name, src, errs)
-        xargs = ((
-            tail(tail(args))
-            if (al_equal(xa_air_v_callee_name(args), "rt_b_funcall") and pairp(args) and pairp(tail(args)))
-            else None
-        ) if al_equal(opstr, "call.rt") else (tail(args) if pairp(args) else None))
-        exqw = (0 if (xargs is None) else xa_air_v_extra_qwords_ops(xargs, valtbl, 0, 0, 0))
-        e1 = xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, e0)
-        if (al_equal(opstr, "call") or al_equal(opstr, "call.u")):
-            cname = xa_air_v_callee_name(args)
-            callee = (None if (cname is None) else xa_sb_get_val(cname, fn_map))
-            if (callee is None):
-                return e1
-            else:
-                e2 = xa_air_v_check_call_sig_args(tail(args), xa_air_fn_params(callee), 0, cname, valtbl, fn_name, blk_name, src, opstr, e1)
-                return xa_air_v_check_call_sig_rets(dsts, xa_air_fn_rets(callee), 0, cname, fn_name, blk_name, src, opstr, e2)
+        if (al_equal(opstr, "call.ext") or al_equal(opstr, "call.ext.raw")):
+            return xa_air_v_check_inst_types_call_ext_hook(opstr, args, dsts, valtbl, fn_name, blk_name, src, errs)
         else:
-            return e1
+            mvc = xa_air_v_count_mv_dsts(dsts, 0, 0)
+            e0 = xa_air_v_check_mv_counts(head(mvc), tail(mvc), (opstr + " result"), fn_name, blk_name, src, errs)
+            xargs = ((
+                tail(tail(args))
+                if (al_equal(xa_air_v_callee_name(args), "rt_b_funcall") and pairp(args) and pairp(tail(args)))
+                else None
+            ) if al_equal(opstr, "call.rt") else (tail(args) if pairp(args) else None))
+            exqw = (0 if (xargs is None) else xa_air_v_extra_qwords_ops(xargs, valtbl, 0, 0, 0))
+            e1 = xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, e0)
+            if (al_equal(opstr, "call") or al_equal(opstr, "call.u")):
+                cname = xa_air_v_callee_name(args)
+                callee = (None if (cname is None) else xa_sb_get_val(cname, fn_map))
+                if (callee is None):
+                    return e1
+                else:
+                    e2 = xa_air_v_check_call_sig_args(tail(args), xa_air_fn_params(callee), 0, cname, valtbl, fn_name, blk_name, src, opstr, e1)
+                    return xa_air_v_check_call_sig_rets(dsts, xa_air_fn_rets(callee), 0, cname, fn_name, blk_name, src, opstr, e2)
+            else:
+                return e1
+    else:
+        return errs
+
+# Validate that every argument of call.ext/call.ext.raw is a raw machine scalar (never val), and variadic tail args are promoted (i64/ptr/f64).
+def xa_air_v_check_ext_args(cargs, idx, nfixed, valtbl, fn_name, blk_name, src, opstr, errs):
+    if (cargs is None):
+        return errs
+    else:
+        a = head(cargs)
+        aty = xa_air_v_op_type(a, valtbl)
+        raw_ok = (
+            al_or(
+                xa_air_v_type_is_p(aty, "i64"),
+                lambda: al_or(
+                    xa_air_v_type_is_p(aty, "ptr"),
+                    lambda: al_or(xa_air_v_type_is_p(aty, "f64"), lambda: xa_air_v_type_is_p(aty, "f32"))
+                )
+            )
+            if (not (aty is None))
+            else None
+        )
+        e1 = (
+            errs
+            if al_truthy(raw_ok)
+            else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " arg must be raw i64/ptr/f64/f32 (never val)"))
+        )
+        e2 = (
+            xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " variadic arg must be promoted (i64/ptr/f64, not f32)"))
+            if ((nfixed > 0) and
+                (idx >= nfixed) and
+                (not (aty is None)) and
+                al_truthy(xa_air_v_type_is_p(aty, "f32")))
+            else e1
+        )
+        return xa_air_v_check_ext_args(tail(cargs), al_wrap((idx + 1)), nfixed, valtbl, fn_name, blk_name, src, opstr, e2)
+
+# Validate call.ext / call.ext.raw metadata (sym name, non-negative i nfixed), raw args, and optional single raw return.
+def xa_air_v_check_ext_call(args, dsts, valtbl, fn_name, blk_name, src, opstr, errs):
+    a0 = (head(args) if pairp(args) else None)
+    a1 = (nth(1, args) if (pairp(args) and pairp(tail(args))) else None)
+    e0 = (
+        errs
+        if ((not (a0 is None)) and al_eq(xa_air_v_op_tag(a0), sym("imm-sym")))
+        else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " arg0 must be (sym C_NAME)"))
+    )
+    nf_ok = (
+        al_bool((not (a1 is None))) and
+        (
+            al_eq(xa_air_v_op_tag(a1), sym("imm-i")) and
+            (numberp(xa_air_v_op_arg1(a1)) and al_bool((xa_air_v_op_arg1(a1) >= 0)))
+        )
+    )
+    nfixed = (xa_air_v_op_arg1(a1) if al_truthy(nf_ok) else 0)
+    e1 = (
+        e0
+        if al_truthy(nf_ok)
+        else xa_air_v_push_err(e0, fn_name, blk_name, src, (opstr + " arg1 must be non-negative (i nfixed)"))
+    )
+    e2 = (
+        xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " supports at most 1 return value"))
+        if (pairp(dsts) and pairp(tail(dsts)))
+        else (
+            (
+                lambda rty:
+                    (
+                        e1
+                        if (al_truthy(xa_air_v_type_is_p(rty, "i64")) or
+                            al_truthy(xa_air_v_type_is_p(rty, "ptr")) or
+                            al_truthy(xa_air_v_type_is_p(rty, "f64")) or
+                            al_truthy(xa_air_v_type_is_p(rty, "f32")))
+                        else xa_air_v_push_err(e1, fn_name, blk_name, src, (opstr + " return must be raw i64/ptr/f64/f32 (never val)"))
+                    )
+            )(xa_air_v_dst_type(head(dsts)))
+            if pairp(dsts)
+            else e1
+        )
+    )
+    cargs = (tail(tail(args)) if (pairp(args) and pairp(tail(args))) else None)
+    return xa_air_v_check_ext_args(cargs, 0, nfixed, valtbl, fn_name, blk_name, src, opstr, e2)
+
+# Verifies instruction operand/result types across arithmetic, memory, control, and call operations.
+def xa_air_v_check_inst_types_call_ext_hook(opstr, args, dsts, valtbl, fn_name, blk_name, src, errs):
+    if (al_equal(opstr, "call.ext") or al_equal(opstr, "call.ext.raw")):
+        return xa_air_v_check_ext_call(args, dsts, valtbl, fn_name, blk_name, src, opstr, errs)
     else:
         return errs
 

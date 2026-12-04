@@ -2363,6 +2363,22 @@ def xaire_tc_slot_info(name: str) -> XaaeAnyList:
         return [65536, None]
     elif al_equal(name, "efw"):
         return [66560, None]
+    elif al_equal(name, "ffi-saved-hp"):
+        return [70016, None]
+    elif al_equal(name, "ffi-saved-hl"):
+        return [70024, None]
+    elif al_equal(name, "ffi-host-gs"):
+        return [70032, None]
+    elif al_equal(name, "ffi-depth"):
+        return [70040, None]
+    elif al_equal(name, "ffi-last-err"):
+        return [70048, None]
+    elif al_equal(name, "ffi-saved-fp"):
+        return [70056, None]
+    elif al_equal(name, "ffi-cleanup-top"):
+        return [70064, None]
+    elif al_equal(name, "ffi-tramp-prev"):
+        return [70072, None]
     else:
         return None
 
@@ -2667,7 +2683,7 @@ def xaire_tc_init() -> XaaeMemMap:
     tc_6 = map_put(tc_5, 200, 0)
     tc_7 = map_put(tc_6, 208, 0)
     tc_8 = map_put(tc_7, 216, 0)
-    tc_9 = map_put(tc_8, 496, 511)
+    tc_9 = map_put(tc_8, 496, 1023)
     tc_10 = map_put(tc_9, 65496, 0)
     tc_11 = map_put(tc_10, -1, 268500992)
     tc_12 = map_put(tc_11, -2, 536870912)
@@ -3410,16 +3426,22 @@ def xaire_op_takes_sym0_p(op: str) -> bool:
             (
                 al_equal(op, "call.rt") or
                 (
-                    al_equal(op, "tailcall") or
+                    al_equal(op, "call.ext") or
                     (
-                        al_equal(op, "tailcall.u") or
+                        al_equal(op, "call.ext.raw") or
                         (
-                            al_equal(op, "tailcall.rt") or
+                            al_equal(op, "tailcall") or
                             (
-                                al_equal(op, "h.clo.new") or
+                                al_equal(op, "tailcall.u") or
                                 (
-                                    al_equal(op, "l.cpu.has") or
-                                    (al_equal(op, "l.sys") or (al_equal(op, "l.sym.addr") or al_equal(op, "trap")))
+                                    al_equal(op, "tailcall.rt") or
+                                    (
+                                        al_equal(op, "h.clo.new") or
+                                        (
+                                            al_equal(op, "l.cpu.has") or
+                                            (al_equal(op, "l.sys") or (al_equal(op, "l.sym.addr") or al_equal(op, "trap")))
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -10416,6 +10438,15 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                 return (None, vals)
             else:
                 return xaire_exec_clo_call(head(vals), tail(vals), dsts, None, st)
+    elif al_equal(__xar_case_k, sym("call.ext")) or al_equal(__xar_case_k, sym("call.ext.raw")):
+        if ((xaire_list_len(args) < 2) or
+            (not al_eq(head(nth(0, args)), sym("imm-sym"))) or
+            (not al_eq(head(nth(1, args)), sym("imm-i"))) or
+            (nth(1, nth(1, args)) < 0)):
+            return (None, [sym("trap"), "arity", (op + " expects (sym C_NAME) (i nfixed) metadata operands")])
+        else:
+            cname = nth(1, nth(0, args))
+            return (None, [sym("trap"), "cap", (op + " not supported in alien-air-eval interpreter: " + cname)])
     elif al_equal(__xar_case_k, sym("call.rt")):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", "call.rt expects runtime fn"])

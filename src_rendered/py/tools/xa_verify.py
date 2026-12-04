@@ -650,7 +650,10 @@ def xan_cap_name_valid_p(low):
                             al_equal(low, "exec") or
                             (
                                 al_equal(low, "actors") or
-                                (al_equal(low, "jit") or (al_equal(low, "try") or al_equal(low, "dyn")))
+                                (
+                                    al_equal(low, "jit") or
+                                    (al_equal(low, "try") or (al_equal(low, "dyn") or al_equal(low, "ffi")))
+                                )
                             )
                         )
                     )
@@ -942,6 +945,10 @@ def xan_special_head_p(op):
         return True
     elif al_equal(__xar_case_k, sym("export")):
         return True
+    elif al_equal(__xar_case_k, sym("extern-c")):
+        return True
+    elif al_equal(__xar_case_k, sym("export-c")):
+        return True
     elif al_equal(__xar_case_k, sym("requires")):
         return True
     elif al_equal(__xar_case_k, sym("ensures")):
@@ -1181,7 +1188,34 @@ def xan_impure_op_p(sym_2):
                                                                                                                                                                                                                                                                                                                                                         al_equal(s, "f64-vec-axpy") or
                                                                                                                                                                                                                                                                                                                                                         (
                                                                                                                                                                                                                                                                                                                                                             al_equal(s, "f64-vec-dot") or
-                                                                                                                                                                                                                                                                                                                                                            (al_equal(s, "f64-vec-sum") or (al_equal(s, "f32-vec-dot") or al_equal(s, "f32-vec-sum")))
+                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                al_equal(s, "f64-vec-sum") or
+                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                    al_equal(s, "f32-vec-dot") or
+                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                        al_equal(s, "f32-vec-sum") or
+                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                            al_equal(s, "ffi-ptr-add") or
+                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                al_equal(s, "ffi-read-bytes") or
+                                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                                    al_equal(s, "ffi-write-bytes") or
+                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                        al_equal(s, "ffi-read-str") or
+                                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                                            al_equal(s, "ffi-read-cstr") or
+                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                al_equal(s, "ffi-read-i64") or
+                                                                                                                                                                                                                                                                                                                                                                                                (al_equal(s, "ffi-write-i64") or (al_equal(s, "ffi-read-f64") or al_equal(s, "ffi-write-f64")))
+                                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                            )
                                                                                                                                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                                                                                                                                     )
                                                                                                                                                                                                                                                                                                                                                 )
@@ -3624,7 +3658,9 @@ def xan_thread_expand_top_loop(forms, n, used, acc):
                 al_eq(hd, sym("defstruct")) or
                 al_eq(hd, sym("data")) or
                 al_eq(hd, sym("type")) or
-                al_eq(hd, sym("export"))):
+                al_eq(hd, sym("export")) or
+                al_eq(hd, sym("extern-c")) or
+                al_eq(hd, sym("export-c"))):
                 return xan_thread_expand_top_loop(tail(forms), n, used, cons(f, acc))
             elif (al_truthy(xan_def_head_p(hd)) and
                 pairp(tail(f)) and
@@ -5793,8 +5829,15 @@ def xan_collect_decls(forms, tmap, norm_amap, smap, snames, dmap, vmap, defuns, 
                         lambda nf:
                             xan_collect_decls(tail(forms), tmap, norm_amap, smap, snames, dmap, vmap, defuns, fnmap, cons(nf, laws), effects, allowed, used)
                     )([head(f), head(tail(f)), nth(2, f), nlhs, nrhs]))
-            elif al_eq(hd, sym("export")):
+            elif (al_eq(hd, sym("export")) or al_eq(hd, sym("export-c"))):
                 return xan_collect_decls(tail(forms), tmap, norm_amap, smap, snames, dmap, vmap, defuns, fnmap, laws, effects, allowed, used)
+            elif al_eq(hd, sym("extern-c")):
+                eff1 = (
+                    map_put(effects, head(tail(f)), "!ffi")
+                    if (pairp(tail(f)) and symbolp(head(tail(f))))
+                    else effects
+                )
+                return xan_collect_decls(tail(forms), tmap, norm_amap, smap, snames, dmap, vmap, defuns, fnmap, laws, eff1, allowed, used)
             else:
                 return cons(None, ("Unsupported top-level form (" + str(hd) + ") in verified program"))
 

@@ -2093,15 +2093,15 @@ xal_validate_btbl_bin(Bin, Pos, N, Clen) ->
         end
     end.
 
-%% Accept only CAP_CHECKED masks built from defined capability bits (0..8 = 511) plus optional verified
+%% Accept only CAP_CHECKED masks built from defined capability bits (0..9 = 1023) plus optional verified
 %% effect-poly closure bit 16, which is meaningless without a non-zero capability mask. BigInt-safe range
 %% guards run first so a forged 64-bit word can never reach `fxand`.
 % -spec xal_cchk_mask_valid_p(any()) -> boolean().
 xal_cchk_mask_valid_p(V) ->
     ((V >= 0) andalso
         (V =< 131071) andalso
-        ((V band 66047) =:= V) andalso
-        (((V band 65536) =:= 0) orelse ((V band 511) > 0))).
+        ((V band 66559) =:= V) andalso
+        (((V band 65536) =:= 0) orelse ((V band 1023) > 0))).
 
 %% Walk a packed CAP_CHECKED section ([u32 slen, name, u64 cmask]*) rejecting bad framing, a non-zero mask
 %% high word, and any mask bit the linker never validated, so a stale or forged .xao2 cannot smuggle one in.
@@ -3456,7 +3456,7 @@ xal_scan_lisp_atom(S, I, N, HasUp) ->
             end
     end.
 
-%% Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn) to its bitmask.
+%% Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn, ffi) to its bitmask.
 % -spec xal_cap_name_mask(string()) -> integer().
 xal_cap_name_mask(C) ->
     case (C =:= "io") of
@@ -3479,7 +3479,10 @@ xal_cap_name_mask(C) ->
                                         true -> 128;
                                         false -> case (C =:= "dyn") of
                                             true -> 256;
-                                            false -> 0
+                                            false -> case (C =:= "ffi") of
+                                                true -> 512;
+                                                false -> 0
+                                            end
                                         end
                                     end
                                 end
@@ -4399,7 +4402,9 @@ xal_scan_loop(S, I, N, Depth, Tq, Hst, Hkind, Hname, Pc, Defuns, Ldefuns, TopOrd
                                                                         (Tok =:= "defstruct") orelse
                                                                         (Tok =:= "data") orelse
                                                                         (Tok =:= "type") orelse
-                                                                        (Tok =:= "defmacro")) of
+                                                                        (Tok =:= "defmacro") orelse
+                                                                        (Tok =:= "extern-c") orelse
+                                                                        (Tok =:= "export-c")) of
                                                                         true -> xal_scan_loop(
                                                                             S,
                                                                             E,
@@ -4852,7 +4857,7 @@ xal_pack_imports_loop(Keys, SelfMods, Acc) ->
 %% Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 % -spec xal_sig_scanner_ver() -> string().
 xal_sig_scanner_ver() ->
-    "xsg8-scan-v3".
+    "xsg8-scan-v4".
 
 %% Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 % -spec xal_sig_entry_hash(string()) -> string().
@@ -9590,10 +9595,10 @@ xal_sig_file_name_for(Target) ->
     end.
 
 %% Single source of truth for the .xao2 cache format version; bump whenever cached object metadata changes
-%% meaning (CAP_CHECKED bit 16 did), so every pre-existing cached object and plan misses instead of being reused.
+%% meaning (CAP_CHECKED bit 9 !ffi and bit 16 did), so every pre-existing cached object and plan misses instead of being reused.
 % -spec xal_cache_format_ver() -> string().
 xal_cache_format_ver() ->
-    "private-xao-v8".
+    "private-xao-v9".
 
 %% Derive the compiler coherence key by SHA-256 hashing the format tag, target, and SHA-256 of compiler binary bytes (zero 16 MiB copy).
 % -spec xal_compiler_cache_key(string(), string()) -> string().
@@ -10632,7 +10637,9 @@ xal_iface_head_kw_p(Tok) ->
         (Tok =:= "struct") orelse
         (Tok =:= "defstruct") orelse
         (Tok =:= "data") orelse
-        (Tok =:= "type")).
+        (Tok =:= "type") orelse
+        (Tok =:= "extern-c") orelse
+        (Tok =:= "export-c")).
 
 %% Conservatively scan source text to test whether xa-xao-iface could emit any non-empty triggers, metas, or sigs.
 % -spec xal_unit_may_have_iface_loop(string(), integer(), integer(), integer(), integer()) -> boolean().
@@ -11059,7 +11066,9 @@ end, MayIf};
                                                                             (Tok =:= "data") orelse
                                                                             (Tok =:= "type") orelse
                                                                             (Tok =:= "export") orelse
-                                                                            (Tok =:= "import")) of
+                                                                            (Tok =:= "import") orelse
+                                                                            (Tok =:= "extern-c") orelse
+                                                                            (Tok =:= "export-c")) of
                                                                             true -> xal_iface_hdr_loop(
                                                                                 S,
                                                                                 E,
@@ -15582,11 +15591,44 @@ xal_run_self_test_sigs() ->
                                                                                         1,
                                                                                         "9999999999999999999999999999999999999999999999999999999999999999"
                                                                                     ),
+                                                                                    SumFfi1 = xal_scan_summary(
+                                                                                        "(def f1 (p) !ffi (ffi-ptr-add p 8))\n",
+                                                                                        36,
+                                                                                        1,
+                                                                                        "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+                                                                                    ),
+                                                                                    SumFfi2 = xal_scan_summary(
+                                                                                        "(def f2 (p) (!ffi !ffi) (ffi-read-i64 p 0))\n",
+                                                                                        44,
+                                                                                        1,
+                                                                                        "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+                                                                                    ),
+                                                                                    SumFfi3 = xal_scan_summary(
+                                                                                        "(def f3 (p) (!io !ffi) (ffi-write-i64 p 0 1))\n",
+                                                                                        46,
+                                                                                        1,
+                                                                                        "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+                                                                                    ),
+                                                                                    SumExt1 = xal_scan_summary(
+                                                                                        "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n",
+                                                                                        52,
+                                                                                        1,
+                                                                                        "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4"
+                                                                                    ),
+                                                                                    SumExt2 = xal_scan_summary(
+                                                                                        "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> i64)\n",
+                                                                                        52,
+                                                                                        1,
+                                                                                        "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5"
+                                                                                    ),
                                                                                     CpmC0 = xal_unpack_u64_map(al_at(SumC0, 9)),
                                                                                     CpmC1 = xal_unpack_u64_map(al_at(SumC1, 9)),
                                                                                     CpmC2 = xal_unpack_u64_map(al_at(SumC2, 9)),
                                                                                     CpmC3 = xal_unpack_u64_map(al_at(SumC3, 9)),
                                                                                     CpmCm = xal_unpack_u64_map(al_at(SumCm, 9)),
+                                                                                    CpmF1 = xal_unpack_u64_map(al_at(SumFfi1, 9)),
+                                                                                    CpmF2 = xal_unpack_u64_map(al_at(SumFfi2, 9)),
+                                                                                    CpmF3 = xal_unpack_u64_map(al_at(SumFfi3, 9)),
                                                                                     Ccache0 = al_put(#{}, "c.aln", SumC1),
                                                                                     Cblob = xal_enc_sig_entries(["c.aln"], Ccache0, [bytes_u32(1), "XSG8"]),
                                                                                     Ccache1 = xal_dec_sig_entries(Cblob, 8, al_len(Cblob), 1, #{}),
@@ -15633,8 +15675,20 @@ xal_run_self_test_sigs() ->
                                                                                                         (not (maps:get("cnil", CpmC3, nil) =:= 129)) orelse
                                                                                                         (not (maps:get("cm/cpub", CpmCm, nil) =:= 16)) orelse
                                                                                                         maps:is_key("cm/chid", CpmCm) orelse
-                                                                                                        (not (al_at(maps:get("c.aln", Ccache1, nil), 9) =:= al_at(SumC1, 9)))) of
-                                                                                                        true -> "Self-test failed: effect cap cmask scan, hash invalidation, or XSG8 cap round-trip";
+                                                                                                        (not (al_at(maps:get("c.aln", Ccache1, nil), 9) =:= al_at(SumC1, 9))) orelse
+                                                                                                        (not (maps:get("f1", CpmF1, nil) =:= 512)) orelse
+                                                                                                        (not (maps:get("f2", CpmF2, nil) =:= 512)) orelse
+                                                                                                        (not (maps:get("f3", CpmF3, nil) =:= 513)) orelse
+                                                                                                        (al_at(SumExt1, 7) =:= al_at(SumExt2, 7)) orelse
+                                                                                                        (not al_truthy(xal_cchk_mask_valid_p(512))) orelse
+                                                                                                        (not al_truthy(xal_cchk_mask_valid_p(1023))) orelse
+                                                                                                        al_truthy(xal_cchk_mask_valid_p(1024)) orelse
+                                                                                                        (not al_truthy(xal_cchk_mask_valid_p(66048))) orelse
+                                                                                                        (not al_truthy(xal_cchk_mask_valid_p(66559))) orelse
+                                                                                                        al_truthy(xal_cchk_mask_valid_p(66560)) orelse
+                                                                                                        (not al_truthy(xal_unit_may_have_iface_p("(extern-c c-h \"hypot\" ((x f64)) -> f64)\n"))) orelse
+                                                                                                        (not al_truthy(xal_unit_may_have_iface_p("(export-c \"my_fn\" my-fn ((x i64)) -> i64)\n")))) of
+                                                                                                        true -> "Self-test failed: effect cap cmask scan, !ffi bit 9, hash invalidation, or XSG8 cap round-trip";
                                                                                                         false -> nil
                                                                                                     end
                                                                                                 end
@@ -15903,7 +15957,7 @@ xal_run_self_test_w8_fixes() ->
     CchkOk = al_put(#{}, "noisy", 65537),
     CchkHi = al_put(#{}, "noisy", 131073),
     CchkHiClo = al_put(#{}, "noisy", 196609),
-    CchkMid = al_put(#{}, "noisy", 513),
+    CchkMid = al_put(#{}, "noisy", 1025),
     CchkBare = al_put(#{}, "noisy", 65536),
     CchkNeg = al_put(#{}, "noisy", -1),
     CexpIo = al_put(#{}, "noisy", al_cons(1, 1)),
