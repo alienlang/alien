@@ -10,14 +10,17 @@
   ;; Tagged CLI parse result pair: `(ok . val)` on success, `(err . msg)` on failure.
   (type CliResult (pair sym any))
 
+  ;; Decoded option value: a parsed scalar, an accumulated repeatable list, or nil when the flag is unset.
+  (type OptVal (? (or str i64 f64 bool (list str))))
+
   ;; Normalized option specification tuple carrying long name, kind, optional short flag, and default value.
-  (type SpecEntry (tuple str sym (? str) any))
+  (type SpecEntry (tuple str sym (? str) OptVal))
 
   ;; Lookup map from normalized flag names to option specification tuples.
   (type SpecMap (map str SpecEntry))
 
-  ;; Map of parsed single-value flag names to decoded option values.
-  (type ValMap (map str any))
+  ;; Map of parsed flag names to decoded option values.
+  (type ValMap (map str OptVal))
 
   ;; Map of repeatable flag names to accumulated argument lists.
   (type MultiMap (map str (list str)))
