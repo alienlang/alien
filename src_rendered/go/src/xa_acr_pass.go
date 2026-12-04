@@ -205,9 +205,7 @@ func xaAcrPStripBPfx(nm any) any {
 // Return t iff rt-name is a stock runtime routine forbidden under the ACR green-actor runtime.
 // local
 func xaAcrPForbiddenRtP(nm any) any {
-	return (alEqual(nm, "rt_b_node_listen") ||
-		alEqual(nm, "rt_b_node_connect") ||
-		alEqual(nm, "rt_b_xa_jit_call") ||
+	return (alEqual(nm, "rt_b_xa_jit_call") ||
 		alEqual(nm, "rt_b_xa_jit_sandbox") ||
 		alEqual(nm, "rt_b_xa_jit_sandbox_stats") ||
 		alEqual(nm, "rt_b_xa_jit_sandbox_isolated") ||
@@ -217,9 +215,7 @@ func xaAcrPForbiddenRtP(nm any) any {
 // Return t iff lbl is a stock builtin-closure label forbidden under the ACR runtime.
 // local
 func xaAcrPForbiddenCloP(lbl any) any {
-	return (alEqual(lbl, "rt_clo_node_listen") ||
-		alEqual(lbl, "rt_clo_node_connect") ||
-		alEqual(lbl, "rt_clo_xa_jit_call") ||
+	return (alEqual(lbl, "rt_clo_xa_jit_call") ||
 		alEqual(lbl, "rt_clo_xa_jit_sandbox") ||
 		alEqual(lbl, "rt_clo_xa_jit_sandbox_stats") ||
 		alEqual(lbl, "rt_clo_xa_jit_sandbox_isolated") ||
@@ -229,9 +225,7 @@ func xaAcrPForbiddenCloP(lbl any) any {
 // Return t iff bare builtin name nm (after stripping __xa_b_) is forbidden under ACR.
 // local
 func xaAcrPForbiddenBareP(nm any) any {
-	return (alEqual(nm, "node-listen") ||
-		alEqual(nm, "node-connect") ||
-		alEqual(nm, "xa-jit-call") ||
+	return (alEqual(nm, "xa-jit-call") ||
 		alEqual(nm, "xa-jit-sandbox") ||
 		alEqual(nm, "xa-jit-sandbox-stats") ||
 		alEqual(nm, "xa-jit-sandbox-isolated") ||
@@ -330,6 +324,10 @@ func xaAcrPRewriteActorRt(nm any) any {
 		return "rt_acr_pfold"
 	} else if alEqual(nm, "rt_b_par_run") {
 		return "rt_acr_par_run"
+	} else if alEqual(nm, "rt_b_node_listen") {
+		return "rt_acr_node_listen"
+	} else if alEqual(nm, "rt_b_node_connect") {
+		return "rt_acr_node_connect"
 	} else {
 		return nil
 	}
@@ -512,6 +510,16 @@ func xaAcrPRewriteActorClo(nm any) any {
 		alEqual(s, "rt_b_par_run") ||
 		alEqual(s, "rt_clo_par_run")) {
 		return "__acr_b_par_run"
+	} else if (alEqual(s, "node-listen") ||
+		alEqual(s, "node_listen") ||
+		alEqual(s, "rt_b_node_listen") ||
+		alEqual(s, "rt_clo_node_listen")) {
+		return "__acr_b_node_listen"
+	} else if (alEqual(s, "node-connect") ||
+		alEqual(s, "node_connect") ||
+		alEqual(s, "rt_b_node_connect") ||
+		alEqual(s, "rt_clo_node_connect")) {
+		return "__acr_b_node_connect"
 	} else {
 		return nil
 	}
@@ -558,7 +566,9 @@ func xaAcrPActorStockCloP(lbl any) any {
 		alEqual(lbl, "rt_clo_pmap") ||
 		alEqual(lbl, "rt_clo_pmap_vec") ||
 		alEqual(lbl, "rt_clo_pfold") ||
-		alEqual(lbl, "rt_clo_par_run"))
+		alEqual(lbl, "rt_clo_par_run") ||
+		alEqual(lbl, "rt_clo_node_listen") ||
+		alEqual(lbl, "rt_clo_node_connect"))
 }
 
 // Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
@@ -1607,7 +1617,17 @@ func xaAcrStAddAcrBclos(fm any) any {
 	__th_11 := xaSbPut("__acr_b_pmap", []any{"rt_acr_pmap", "rt_acr_clo_pmap", 2}, __th_10)
 	__th_12 := xaSbPut("__acr_b_pmap_vec", []any{"rt_acr_pmap_vec", "rt_acr_clo_pmap_vec", 2}, __th_11)
 	__th_13 := xaSbPut("__acr_b_pfold", []any{"rt_acr_pfold", "rt_acr_clo_pfold", 4}, __th_12)
-	return xaSbPut("__acr_b_par_run", []any{"rt_acr_par_run", "rt_acr_clo_par_run", 1}, __th_13)
+	__th_14 := xaSbPut("__acr_b_par_run", []any{"rt_acr_par_run", "rt_acr_clo_par_run", 1}, __th_13)
+	__th_15 := xaSbPut(
+		"__acr_b_node_listen",
+		[]any{"rt_acr_node_listen", "rt_acr_clo_node_listen", 2},
+		__th_14,
+	)
+	return xaSbPut(
+		"__acr_b_node_connect",
+		[]any{"rt_acr_node_connect", "rt_acr_clo_node_connect", 3},
+		__th_15,
+	)
 }
 
 // Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
@@ -1747,18 +1767,6 @@ func xaAcrStNoStockActorBclos(refs any) any {
 // !caps: (!jit !io !try)
 func xaAcrSelftestPass() any {
 	xaAcrStExpectAuditErr(
-		"node-listen",
-		[]any{
-			[]any{
-				alSym("def"),
-				alSym("f"),
-				nil,
-				[]any{alSym("!net"), alSym("!actors")},
-				[]any{alSym("node-listen"), 1, 9000},
-			},
-		},
-	)
-	xaAcrStExpectAuditErr(
 		"mmap-file",
 		[]any{
 			[]any{
@@ -1799,6 +1807,24 @@ func xaAcrSelftestPass() any {
 			},
 		},
 	)
+	{
+		nlForms := []any{
+			[]any{
+				alSym("def"),
+				alSym("f"),
+				nil,
+				[]any{alSym("!net"), alSym("!actors")},
+				[]any{alSym("node-listen"), 1, 9000},
+			},
+		}
+		nlS1 := xaAirM4bStage1User(nlForms, "all", true, nil, nil)
+		nlR := xaTry(
+			func() any {
+				return xaAcrAuditAndRewriteMod(nth(4, nlS1), nth(2, nlS1), nth(6, nlS1), true)
+			},
+		)
+		xaAcrStAssert(alEq(alAt(nlR, 0), alSym("ok")), "node-listen should be accepted by acr-pass now")
+	}
 	{
 		sOk := xaAirM4bStage1User(
 			[]any{[]any{alSym("def"), alSym("id"), []any{alSym("x")}, alSym("x")}},

@@ -94,9 +94,7 @@ xa_acr_p_strip_b_pfx(Nm) ->
 %% Return t iff rt-name is a stock runtime routine forbidden under the ACR green-actor runtime.
 % local
 xa_acr_p_forbidden_rt_p(Nm) ->
-    ((Nm =:= "rt_b_node_listen") orelse
-        (Nm =:= "rt_b_node_connect") orelse
-        (Nm =:= "rt_b_xa_jit_call") orelse
+    ((Nm =:= "rt_b_xa_jit_call") orelse
         (Nm =:= "rt_b_xa_jit_sandbox") orelse
         (Nm =:= "rt_b_xa_jit_sandbox_stats") orelse
         (Nm =:= "rt_b_xa_jit_sandbox_isolated") orelse
@@ -105,9 +103,7 @@ xa_acr_p_forbidden_rt_p(Nm) ->
 %% Return t iff lbl is a stock builtin-closure label forbidden under the ACR runtime.
 % local
 xa_acr_p_forbidden_clo_p(Lbl) ->
-    ((Lbl =:= "rt_clo_node_listen") orelse
-        (Lbl =:= "rt_clo_node_connect") orelse
-        (Lbl =:= "rt_clo_xa_jit_call") orelse
+    ((Lbl =:= "rt_clo_xa_jit_call") orelse
         (Lbl =:= "rt_clo_xa_jit_sandbox") orelse
         (Lbl =:= "rt_clo_xa_jit_sandbox_stats") orelse
         (Lbl =:= "rt_clo_xa_jit_sandbox_isolated") orelse
@@ -116,9 +112,7 @@ xa_acr_p_forbidden_clo_p(Lbl) ->
 %% Return t iff bare builtin name nm (after stripping __xa_b_) is forbidden under ACR.
 % local
 xa_acr_p_forbidden_bare_p(Nm) ->
-    ((Nm =:= "node-listen") orelse
-        (Nm =:= "node-connect") orelse
-        (Nm =:= "xa-jit-call") orelse
+    ((Nm =:= "xa-jit-call") orelse
         (Nm =:= "xa-jit-sandbox") orelse
         (Nm =:= "xa-jit-sandbox-stats") orelse
         (Nm =:= "xa-jit-sandbox-isolated") orelse
@@ -218,7 +212,13 @@ xa_acr_p_rewrite_actor_rt(Nm) ->
                                                                                                                                                             true -> "rt_acr_pfold";
                                                                                                                                                             false -> case (Nm =:= "rt_b_par_run") of
                                                                                                                                                                 true -> "rt_acr_par_run";
-                                                                                                                                                                false -> nil
+                                                                                                                                                                false -> case (Nm =:= "rt_b_node_listen") of
+                                                                                                                                                                    true -> "rt_acr_node_listen";
+                                                                                                                                                                    false -> case (Nm =:= "rt_b_node_connect") of
+                                                                                                                                                                        true -> "rt_acr_node_connect";
+                                                                                                                                                                        false -> nil
+                                                                                                                                                                    end
+                                                                                                                                                                end
                                                                                                                                                             end
                                                                                                                                                         end
                                                                                                                                                     end
@@ -436,7 +436,19 @@ xa_acr_p_rewrite_actor_clo(Nm) ->
                                                                                                                                                                 (S =:= "rt_b_par_run") orelse
                                                                                                                                                                 (S =:= "rt_clo_par_run")) of
                                                                                                                                                                 true -> "__acr_b_par_run";
-                                                                                                                                                                false -> nil
+                                                                                                                                                                false -> case ((S =:= "node-listen") orelse
+                                                                                                                                                                    (S =:= "node_listen") orelse
+                                                                                                                                                                    (S =:= "rt_b_node_listen") orelse
+                                                                                                                                                                    (S =:= "rt_clo_node_listen")) of
+                                                                                                                                                                    true -> "__acr_b_node_listen";
+                                                                                                                                                                    false -> case ((S =:= "node-connect") orelse
+                                                                                                                                                                        (S =:= "node_connect") orelse
+                                                                                                                                                                        (S =:= "rt_b_node_connect") orelse
+                                                                                                                                                                        (S =:= "rt_clo_node_connect")) of
+                                                                                                                                                                        true -> "__acr_b_node_connect";
+                                                                                                                                                                        false -> nil
+                                                                                                                                                                    end
+                                                                                                                                                                end
                                                                                                                                                             end
                                                                                                                                                         end
                                                                                                                                                     end
@@ -518,7 +530,9 @@ xa_acr_p_actor_stock_clo_p(Lbl) ->
         (Lbl =:= "rt_clo_pmap") orelse
         (Lbl =:= "rt_clo_pmap_vec") orelse
         (Lbl =:= "rt_clo_pfold") orelse
-        (Lbl =:= "rt_clo_par_run")).
+        (Lbl =:= "rt_clo_par_run") orelse
+        (Lbl =:= "rt_clo_node_listen") orelse
+        (Lbl =:= "rt_clo_node_connect")).
 
 %% Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
 % local
@@ -1593,7 +1607,9 @@ xa_acr_st_add_acr_bclos(Fm) ->
     _Th11 = xa_sb_put("__acr_b_pmap", ["rt_acr_pmap", "rt_acr_clo_pmap", 2], _Th10),
     _Th12 = xa_sb_put("__acr_b_pmap_vec", ["rt_acr_pmap_vec", "rt_acr_clo_pmap_vec", 2], _Th11),
     _Th13 = xa_sb_put("__acr_b_pfold", ["rt_acr_pfold", "rt_acr_clo_pfold", 4], _Th12),
-    xa_sb_put("__acr_b_par_run", ["rt_acr_par_run", "rt_acr_clo_par_run", 1], _Th13).
+    _Th14 = xa_sb_put("__acr_b_par_run", ["rt_acr_par_run", "rt_acr_clo_par_run", 1], _Th13),
+    _Th15 = xa_sb_put("__acr_b_node_listen", ["rt_acr_node_listen", "rt_acr_clo_node_listen", 2], _Th14),
+    xa_sb_put("__acr_b_node_connect", ["rt_acr_node_connect", "rt_acr_clo_node_connect", 3], _Th15).
 
 %% Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
 % local
@@ -1718,10 +1734,6 @@ xa_acr_st_no_stock_actor_bclos(Refs) ->
 %% poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
 % !caps: (!jit !io !try)
 xa_acr_selftest_pass() ->
-    xa_acr_st_expect_audit_err(
-        "node-listen",
-        [[def, f, nil, ['!net', '!actors'], ['node-listen', 1, 9000]]]
-    ),
     xa_acr_st_expect_audit_err("mmap-file", [[def, f, nil, ['!fs-ro'], ['mmap-file', "/tmp/x"]]]),
     xa_acr_st_expect_audit_err(
         "xa-jit-call",
@@ -1739,6 +1751,12 @@ xa_acr_selftest_pass() ->
         "hclo-mmap-file",
         [[def, f, nil, ['!fs-ro', '!dyn'], ['let', [[g, 'mmap-file']], g]]]
     ),
+    begin
+        NlForms = [[def, f, nil, ['!net', '!actors'], ['node-listen', 1, 9000]]],
+        NlS1 = xa_air_m4b_stage1_user(NlForms, "all", true, nil, nil),
+        NlR = al_try(fun() -> xa_acr_audit_and_rewrite_mod(al_nth(4, NlS1), al_nth(2, NlS1), al_nth(6, NlS1), true) end),
+        xa_acr_st_assert((al_at(NlR, 0) =:= ok), "node-listen should be accepted by acr-pass now")
+    end,
     begin
         SOk = xa_air_m4b_stage1_user([[def, id, [x], x]], "all", true, nil, nil),
         RBclo = al_try(fun() -> xa_acr_audit_and_rewrite_mod(al_nth(4, SOk), al_nth(2, SOk), ["rt_clo_mmap_file"], true) end),
