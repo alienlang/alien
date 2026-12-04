@@ -445,7 +445,7 @@ Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`
 | [`spawn`](../src/xa_air_rt_w2_par.aln#L5593) | `(spawn fn args-list)` | `!actors` | Spawn a new OS-thread (`clone`) actor with a private `2 MiB` nursery running `(apply fn args-list)`; returns its `pid`. `args-list` must be a proper list (else `spawn: expected proper list, got <type>`, checked before the actor starts). |
 | [`self`](../src/xa_air_rt_w2_par.aln#L5446) | `(self)` | `!actors` | Return the calling actor's own `pid`. |
 | [`pidp`](../src/xa_air_rt_w2_par.aln#L5438) | `(pidp x)` | `pure` | `t` iff `x` is an actor handle (`pid` or `(pid M)`). Drives flow-sensitive narrowing on `(? (pid M))`, closed unions `(or ...)`, and `any`. |
-| [`send`](../src/xa_air_rt_w2_par.aln#L5776) | `(send p msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids.) |
+| [`send`](../src/xa_air_rt_w2_par.aln#L5776) | `(send p msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. With static type checking enabled, `msg` must match `M` when `p` has type `(pid M)`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids.) |
 | [`recv`](../src/xa_air_rt_w2_par.aln#L5888) | `(recv)` | `!actors` | Block (`futex`) until the next mailbox message arrives and return it. |
 | [`recv-timeout`](../src/xa_air_rt_w2_par.aln#L5901) | `(recv-timeout ms)` | `!actors` | Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout. |
 | `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_analysis.aln#L5271)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
@@ -453,6 +453,16 @@ Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`
 | [`make-pid`](../src/xa_air_rt_w2_par.aln#L5422) | `(make-pid node-id actor-id)` | `!net` | Construct a remote `pid` targeting `actor-id` on connected node `node-id`. |
 | [`node-listen`](../src/xa_air_rt_w2_par.aln#L6720) | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |
 | [`node-connect`](../src/xa_air_rt_w2_par.aln#L6781) | `(node-connect remote-node-id host port)` | `!net` | Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`). |
+
+### ACR-only networking modules
+
+Compile with `--acr --lib-dir lib`. These are imports, not additional builtins:
+
+- [`acr_ws`](../lib/acr_ws.aln): `acr-ws-serve(port, handler)` returns an optional `WsServer`; `acr-ws-port` gets the bound port (pass `0` to use an ephemeral port) and `acr-ws-stop` shuts down the server. `acr-ws-connect(host, port, path)` and `acr-ws-upgrade(fd, opts)` return an optional `WsConn`. Use `acr-ws-send-text`, `acr-ws-send-binary`, `acr-ws-send-fragment`, and `acr-ws-ping` to send. `acr-ws-recv` and `acr-ws-recv-timeout` return `nil` on EOF or timeout; otherwise inspect `wsmessage-kind`, `wsmessage-data`, and `wsmessage-code`. Call `acr-ws-close(conn, code, reason)` to close.
+- [`acr_http`](../lib/acr_http.aln): `acr-https-serve` and `acr-https-serve-routes` take an Ed25519 certificate and private seed. Use `acr-https-fetch-pinned` with the server's public key for one request. For keep-alive, use `acr-https-connect-pinned`, pass the updated session returned by `acr-https-session-request` to the next request, and close it with `acr-https-session-close`.
+- [`acr_cluster`](../lib/acr_cluster.aln): `cluster-start(node-id, port)` starts the local registry, `cluster-reg-pid` returns its PID for peers, and `cluster-connect(cluster, peer-node-id, host, peer-port, peer-reg-pid)` connects and synchronizes names. Use `cluster-register`, `cluster-whereis`, `cluster-unregister`, `cluster-nodes`, and `cluster-stop` to manage names and the local registry. Registry traffic uses the authenticated actor transport, not TLS. The separate `cluster-tls-listen` / `cluster-tls-connect-pinned` API uses a 32-byte Ed25519 server-key pin; pass the updated connection returned by `cluster-tls-send` to later calls, and close with `cluster-tls-close`.
+
+Under ACR, `monitor` of a remote PID returns a reference and delivers `(:DOWN ref pid reason)`; `acr_cluster/demonitor` cancels an active remote monitor by reference. Local monitors retain the `(down pid reason)` format. See the [ACR reference](ACR.md) and the runnable [WebSocket/HTTPS](../tests/acr/t29_acr_ws_https.aln) and [distributed registry](../tests/acr/t30_acr_dist_v2.aln) fixtures.
 
 ---
 
@@ -617,11 +627,13 @@ build/alien --lib-dir lib --file app.aln --run main
 
 ### `exp.json` ([`lib/exp/json.aln`](../lib/exp/json.aln))
 
-Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). When object keys repeat, the last decoded value wins; use [`exp.sjson`](../lib/exp/SCRIPTING.md#experimental-scripting-modules-libexp) to reject duplicates.
+Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). When object keys repeat, `parse` keeps the last decoded value; use `parse-unique` (or [`exp.sjson`](../lib/exp/SCRIPTING.md#experimental-scripting-modules-libexp)) to reject duplicates.
 
 | Function / Form | Signature | Cap | Description |
 |---|---|---|---|
 | [`parse`](../lib/exp/json.aln#L318) | `(parse s)` | `pure` | Parse JSON string into `(cons t val)` or `(cons nil err-msg)`. Enforces strict RFC 8259 (rejects leading zeros, non-finite floats, unpaired surrogates, control characters; nesting limit 128). |
+| [`parse-unique`](../lib/exp/json.aln#L324) | `(parse-unique s)` | `pure` | Like `parse`, but rejects any object whose decoded member names repeat (escapes are decoded first, so `"\u0061"` and `"a"` collide), at every depth. |
+| [`parse-array-item`](../lib/exp/json.aln#L321) | `(parse-array-item s)` | `pure` | Like `parse`, but reserves one nesting level for an enclosing array (127 levels inside); [`parse-unique-array-item`](../lib/exp/json.aln#L327) also rejects duplicate names. |
 | [`stringify`](../lib/exp/json.aln#L524) | `(stringify val)` | `pure` | Serialize Alien values (maps, vectors, strings, numbers, booleans, null) to RFC 8259 JSON string (non-finite floats serialize to `null`). |
 | [`get-str`](../lib/exp/json.aln#L536) | `(get-str m key fallback)` | `pure` | Safe string lookup from JSON map `m` returning `fallback` if key is missing or not a string. |
 | [`get-int`](../lib/exp/json.aln#L547) | `(get-int m key fallback)` | `pure` | Safe integer lookup with 61-bit fixnum bounds protection `[-1152921504606846976, 1152921504606846975]`, avoiding runtime integer conversion overflow. |

@@ -306,8 +306,8 @@ Use this table as a mental translation (run `build/alien --file app.aln --render
 | `(values T1 T2 ...)` + `(bind ((a T1) (b T2)) ...)` | `[T1, T2, ...]`, `const [a, b]: [T1, T2] = ...` | `(T1, T2, ...)`, `let (a, b): (T1, T2) = ...` | Direct `bind` destructuring with `AVal` guards |
 | `(lambda ((x T1)) -> T2 ...)` | `(x: T1): T2 => { ... }` | `\|x: T1\| -> T2 { ... }` | Pure closure with `AVal` param/return guards |
 | `(future T)` / `(force f)` | `Promise<T>` / `force(f)` | `Future<T>` / `force(f)` | Fail-closed (impure concurrency rejected in pure Lean) |
-| `(pid M)` | `Pid<M>` | `Pid<M>` | Fail-closed / unmodelled (pure Lean model has no actors) |
-| `&rest (xs (list T))` | `...xs: readonly T[]` | `xs: Vec<T>` | `List AVal` tail argument |
+| `(pid M)` | `Pid<M>` | `Pid<M>` | Model-dependent handle tag; actor operations are rejected |
+| `&rest (xs (list T))` | `...xs: readonly T[]` | `xs: Vec<T>` | Pure variadic extraction is rejected |
 | `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` | `function swap<A, B>(p: [A, B]): [B, A]` | `fn swap<A, B>(p: (A, B)) -> (B, A)` | Polymorphic extracted `def` over `AVal` |
 | `(fn (A B) R)` / `(fn (A) R !pure)` / `(fn (A) R !io)` | `(a0: A, a1: B) => R` (`/** @caps ... */`) | `impl Fn(A, B) -> R` (`// !caps: ...`) | Pure `fn` admitted; concrete impure `fn` fail-closed |
 | `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)` | `/** @caps !e */ function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B>` | `// !caps: !e fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B>` | Pure instantiation (`!e = ()`) validated cleanly |
@@ -536,7 +536,7 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
 `(or T1 T2 ...)` in type position declares a closed set of alternative types, for example `(type IntOrStr (or i64 str))` or `(def classify ((x (or i64 str))) -> str ...)`.
 
 - **Tagged runtime guards**: Membership is enforced at parameter and return boundaries by a tagged runtime guard over the union's alternatives.
-- **Flow-sensitive narrowing**: Narrowing works like `(? T)` narrowing in `if`, `cond`, `and`, and `or` branches via unshadowed type predicates (`numberp`, `stringp`, `f64p`, `symbolp`, `pidp`, `<struct>-p`, `<data>-p`, and other built-in predicates), refining the binding to the matching alternative in the true branch and excluding it in the false branch.
+- **Flow-sensitive narrowing**: Narrowing works like `(? T)` narrowing in `if`, `cond`, `and`, and `or` branches via unshadowed type predicates (`numberp`, `stringp`, `f64p`, `symbolp`, `pidp`, `<struct>-p`, `<data>-p`, and other built-in predicates), retaining compatible alternatives in the true branch and dropping an alternative in the false branch only when the predicate covers every value of that alternative.
 
 ### Statically Checked Multiple Values (`values`) & Typed `bind`/`mv-let`
 
@@ -715,7 +715,7 @@ Asynchronous pure computations carry their result type directly in `(future T)`:
 
 - **Checked sends**: `(send p msg)` requires `msg` to match `M` when `p` is typed `(pid M)`.
 - **Predicate & narrowing**: `(pidp x)` is the runtime predicate for both `pid` and `(pid M)`, narrowing `(? (pid M))`, closed unions `(or ...)`, and `any`.
-- **Gradual interop**: Bare `pid` remains the untyped actor handle type.
+- **Gradual interop**: Bare `pid` remains the untyped actor handle type. `(pid M)` is invariant in `M`; the runtime checks only the handle tag, not the mailbox message type.
 
 ### Typed Variadic Rest Parameters (`&rest`)
 
@@ -727,15 +727,15 @@ Variadic functions accept a trailing `&rest` parameter that collects all remaini
 
 ### Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)
 
-`alien-render` maps closed unions, typed actor handles, and typed `&rest` parameters across all 7 targets as follows:
+`alien-render` maps closed unions, typed actor handles, and typed `&rest` parameters across all 8 targets as follows:
 
-| Alien | Python | JS (JSDoc) | TypeScript | Rust | Go | Erlang | compact |
-|---|---|---|---|---|---|---|---|
-| `(or T1 T2)` | `T1 \| T2` | `(T1 \| T2)` | `T1 \| T2` | `AlienVal<(T1, T2)>` | `any /* T1 \| T2 */` | `T1 \| T2` | `(or T1 T2)` preserved |
-| `(pid M)` | `Pid[M]` | `Pid<M>` | `Pid<M>` | `Pid<M>` | `AlPid[M]` | `pid()` (message type erased) | `(pid M)` preserved |
-| `&rest (xs (list T))` | `*xs: T` | `...xs` | `...xs: readonly T[]` | `xs: Vec<T>` | `xs ...T` | `Xs` (callers pack the tail into one list) | preserved verbatim |
+| Alien | Python | JS (JSDoc) | TypeScript | Rust | Go | Erlang | C++20 | compact |
+|---|---|---|---|---|---|---|---|---|
+| `(or T1 T2)` | `T1 \| T2` | `(T1 \| T2)` | `T1 \| T2` | `AlienVal<(T1, T2)>` | `any /* T1 \| T2 */` | `T1 \| T2` | `AlVal /* T1 \| T2 */` | `(or T1 T2)` preserved |
+| `(pid M)` | `Pid[M]` | `Pid<M>` | `Pid<M>` | `Pid<M>` | `AlPid[M]` | `pid()` (message type erased) | `AlPid<M>` | `(pid M)` preserved |
+| `&rest (xs (list T))` | `*xs: T` | `...xs` | `...xs: readonly T[]` | `xs: Vec<T>` | `xs ...T` | `Xs` (one list) | `const std::vector<T>&` | preserved |
 
-Rust and Erlang have no variadic calls, so a call to a variadic function packs its trailing arguments into the single tail argument those views declare (`sum_all(1, vec![2, 3])`, `sum_all(1, [2, 3])`); Python, JS, TS, and Go call such functions natively.
+The Rust, Erlang, and C++20 views pack trailing arguments into a single collection. The Python, JS, TS, and Go views use the target language’s variadic syntax.
 
 `alien-fmt` formats all three constructs idempotently and never folds or discovers macros out of them.
 

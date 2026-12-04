@@ -497,7 +497,7 @@ build/alien --file your_app.aln --render compact --render-out app_compact.aln  #
 
 # Standalone alien-render
 build/alien-render --file app.aln --lang rust --annotate --out app_review.rs --stats
-build/alien-render --file app.aln --lang cpp --out app_review.cpp   # C++20 is standalone only
+build/alien-render --file app.aln --lang cpp --out app_review.cpp   # or build/alien --file app.aln --render cpp
 ```
 
 ### Supported Targets & Options
@@ -509,7 +509,7 @@ build/alien-render --file app.aln --lang cpp --out app_review.cpp   # C++20 is s
   - `rust` (`rs`): Rust-style view
   - `go` (`golang`): `gofmt`-clean Go with sealed-interface ADTs, generics, and multi-value returns
   - `erl` (`erlang`): Idiomatic Erlang with `-module`/`-export`/`-record`, tagged-tuple ADTs, single-assignment scoping, and native `spawn`/`!`/`receive ... after` actors
-  - `cpp` (`c++`, `cxx`): C++20 with `::` namespaces, `std::variant` ADTs, `std::optional`, `std::get_if` matching, and a selective `AlVal`/`AlSym`/`AlPid` prelude. Available on `alien-render --lang` only, not on the `alien --render` flag
+  - `cpp` (`c++`, `cxx`): C++20 with `::` namespaces, `std::variant` ADTs, `std::optional`, `std::get_if` matching, and a selective `AlVal`/`AlSym`/`AlPid` prelude.
   - `compact` (`alien`): Canonical 1-token Alien (`--render compact` only canonicalizes provably identical aliases)
 - **Docblock preservation**: All seven human targets automatically preserve contiguous Alien `;;` docblock comments directly above top-level and module-level declarations as native doc comments (`#` in Python, `/** ... */` in JS/TS, `///` in Rust and C++20, `//` in Go, `%%` in Erlang), while ignoring file banners and `;;; ====` section dividers.
 - **Options**: `--annotate` emits original Alien signature comments (`# Alien:` / `// Alien:` / `% Alien:` / `; Alien:`) above top-level definitions; `--stats` prints renderer statistics; `--self-test` runs Python `ast.parse`, Node `--check`, `gofmt -e`, `erlc` and `g++ -std=c++20 -fsyntax-only` (when present), structural Erlang, docblock, and compact round-trip checks (skipping missing optional tools with `[SKIP]`).

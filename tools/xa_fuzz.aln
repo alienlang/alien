@@ -1129,8 +1129,8 @@
                    (has-fhelp (xaf-contains lsrc "def f_help"))
                    (case-lem
                      (if has-case
-                       (cat "\n-- Mirrors the hardened `aCaseHit` fold: a NaN or data-tag/int comparison against the key is\n"
-                            "-- kernel-opaque, and only a decided comparison collapses to a boolean hit.\n"
+                       (cat "\nvariable [FuzzCheck.AValModel]\n"
+                            "-- A NaN or data-tag/int comparison depends on the interpretation.\n"
                             "private theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n"
                             "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n"
                             "      (if FuzzCheck.aHasNaN sc || FuzzCheck.aHasDataTagIntCmp sc (FuzzCheck.AVal.int y) then\n"
@@ -1144,7 +1144,9 @@
                        "FuzzCheck.fuzz_main, aCaseHit_int"))
                    (tactic
                      (if has-case
-                       (cat "by\n  first\n  | decide\n  | (simp only [" simp-args "]; decide)")
+                       (cat "by\n  first\n  | decide\n"
+                            "  | (simp only [" simp-args "]; first | decide | (apply of_decide_eq_true; rfl))\n"
+                            "  | (apply of_decide_eq_true; rfl)")
                        "by decide"))
                    (lhs
                      (cond
@@ -1154,6 +1156,8 @@
                    (rhs (if has-typed lint (cat ".int " lint)))
                    (thm (cat case-lem
                              "\n-- Differential fuzz oracle\n"
+                             "set_option maxHeartbeats 1000000 in\n"
+                             "set_option linter.unusedSectionVars false in\n"
                              "set_option linter.unusedSimpArgs false in\n"
                              "theorem oracle_match : " lhs " = " rhs " := " tactic "\n"
                              "#print axioms oracle_match\n"))

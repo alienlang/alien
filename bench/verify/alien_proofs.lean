@@ -6,6 +6,8 @@ open AlienExtracted
 
 namespace AlienProofs
 
+variable [AValModel]
+
 -- AST constructors matching bench/verify/verif_targets.aln
 abbrev eConst (n : Int) : AVal := aList [.sym "const", .int n]
 abbrev eVar   (s : String) : AVal := aList [.sym "var", .sym s]

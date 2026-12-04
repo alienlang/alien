@@ -115,7 +115,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 | **Total counted hazards** | **0** | 2 | 106 | 146 | 342 | 968 |
 | GC managed | **YES** | YES | YES | no | YES | no |
 | Compiler pure enforcement | **YES** | no | no | no | no | no |
-| Direct 1-to-1 Lean 4 extraction | **YES (`12.18 ms`)** | no | no | no *(Charon/Aeneas)* | no | no *(CompCert/VST)* |
+| Direct 1-to-1 Lean 4 extraction | **YES (`4.54 ms`)** | no | no | no *(Charon/Aeneas)* | no | no *(CompCert/VST)* |
 
 *\*C11 has no safe/unsafe boundary; raw pointers and undefined behavior apply throughout.*
 
@@ -123,9 +123,9 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 
 | Lean 4.36.0 Metric | **Alien** | C11 Machine Model | Ratio (C11 / Alien) |
 |---|---:|---:|---:|
-| Mechanical AST -> Lean 4 extraction | **12.18 ms** *(1,185 LOC auto)* | manual | automated |
-| Handwritten Lean 4 proof/model LOC | **101 LOC** *(76 code LOC)* | 514 LOC *(423 code LOC)* | **5.09x** *(5.57x code)* |
-| Total Lean LOC (auto + handwritten) | 1,286 LOC | 514 LOC | 0.40x |
+| Mechanical AST -> Lean 4 extraction | **4.54 ms** *(1,199 LOC auto)* | manual | automated |
+| Handwritten Lean 4 proof/model LOC | **103 LOC** *(77 code LOC)* | 514 LOC *(423 code LOC)* | **4.99x** *(5.49x code)* |
+| Total Lean LOC (auto + handwritten) | 1,302 LOC | 514 LOC | 0.39x |
 | Side-condition hypotheses (7 thms) | **1** *(`k1 != k2` only)* | 53 *(ptr/alias/frame/UB)* | **53.0x** |
 | Kernel result (`#print axioms`) | **7/7 PASS (+1 cor.) (`0 sorry`)** | 7/7 PASS (`0 sorry`) | exact parity |
 

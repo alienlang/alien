@@ -647,50 +647,6 @@
 (def rv-strip-lean-comments-and-strings (txt)
   (rv-strip-lean-loop txt 0 (len txt) 0 0 nil nil nil nil))
 
-;; Test whether a stripped Lean line matches the single permitted `opaque aUnmodelled (tag : String) (v : AVal) : AVal` signature.
-(def rv-extracted-aunmodelled-line-p (ln)
-  (let* ((n (len ln))
-         (p0 (rv-skip-htab ln 0 n)))
-    (if (not (and (fx<= (fx+ p0 6) n) (string-eq-at ln p0 "opaque") (fx< (fx+ p0 6) n) (rv-htab-sp-p (byte ln (fx+ p0 6)))))
-      nil
-      (let ((p1 (rv-skip-htab ln (fx+ p0 6) n)))
-        (if (not (and (fx<= (fx+ p1 11) n) (string-eq-at ln p1 "aUnmodelled") (fx< (fx+ p1 11) n) (rv-htab-sp-p (byte ln (fx+ p1 11)))))
-          nil
-          (let ((p2 (rv-skip-htab ln (fx+ p1 11) n)))
-            (if (not (and (fx<= (fx+ p2 4) n) (string-eq-at ln p2 "(tag")))
-              nil
-              (let ((p3 (rv-skip-htab ln (fx+ p2 4) n)))
-                (if (not (and (fx< p3 n) (fx= (byte ln p3) 58)))
-                  nil
-                  (let ((p4 (rv-skip-htab ln (fx+ p3 1) n)))
-                    (if (not (and (fx<= (fx+ p4 7) n) (string-eq-at ln p4 "String)") (fx< (fx+ p4 7) n) (rv-htab-sp-p (byte ln (fx+ p4 7)))))
-                      nil
-                      (let ((p5 (rv-skip-htab ln (fx+ p4 7) n)))
-                        (if (not (and (fx<= (fx+ p5 2) n) (string-eq-at ln p5 "(v")))
-                          nil
-                          (let ((p6 (rv-skip-htab ln (fx+ p5 2) n)))
-                            (if (not (and (fx< p6 n) (fx= (byte ln p6) 58)))
-                              nil
-                              (let ((p7 (rv-skip-htab ln (fx+ p6 1) n)))
-                                (if (not (and (fx<= (fx+ p7 5) n) (string-eq-at ln p7 "AVal)")))
-                                  nil
-                                  (let ((p8 (rv-skip-htab ln (fx+ p7 5) n)))
-                                    (if (not (and (fx< p8 n) (fx= (byte ln p8) 58)))
-                                      nil
-                                      (let ((p9 (rv-skip-htab ln (fx+ p8 1) n)))
-                                        (if (not (and (fx<= (fx+ p9 4) n) (string-eq-at ln p9 "AVal")))
-                                          nil
-                                          (fx= (rv-skip-htab ln (fx+ p9 4) n) n))))))))))))))))))))))
-
-;; Remove at most one matching `opaque aUnmodelled` line from stripped alien_extracted.lean text.
-(def rv-remove-one-aunmodelled (lines removed acc)
-  (if (null lines)
-    (string-join (reverse acc) "\n")
-    (let ((ln (car lines)))
-      (if (and (not removed) (rv-extracted-aunmodelled-line-p ln))
-        (rv-remove-one-aunmodelled (cdr lines) t (cons "" acc))
-        (rv-remove-one-aunmodelled (cdr lines) removed (cons ln acc))))))
-
 ;; Test whether word tok is one of the forbidden Lean 4 escape-hatch tokens.
 (def rv-forbidden-word-p (tok)
   (or (equal tok "sorry")
@@ -724,12 +680,9 @@
              (rv-find-forbidden-loop code ed n acc))))
         (t (rv-find-forbidden-loop code (fx+ i 1) n acc))))))
 
-;; Find all forbidden tokens in stripped Lean source (allowing the single extracted `opaque aUnmodelled` when requested).
-(def rv-find-forbidden-tokens (stripped allow-aunmodelled)
-  (let ((code (if allow-aunmodelled
-                (rv-remove-one-aunmodelled (s/split-lines stripped) nil nil)
-                stripped)))
-    (rv-find-forbidden-loop code 0 (len code) nil)))
+;; Applies the same escape-hatch policy to extracted and handwritten Lean source.
+(def rv-find-forbidden-tokens (stripped)
+  (rv-find-forbidden-loop stripped 0 (len stripped) nil))
 
 ;; Skip zero or more Lean 4 `@[...]` attribute blocks and trailing `[ \t\r\n]*` starting at index i.
 (def rv-skip-lean-attrs (code i n)
@@ -1697,7 +1650,7 @@
                           "-- \"\n"
                           "theorem legit : True := trivial\n"))
              (c1-st (rv-strip-lean-comments-and-strings c1-src))
-             (c1-bad (rv-find-forbidden-tokens c1-st nil))
+             (c1-bad (rv-find-forbidden-tokens c1-st))
              (c1-thms (rv-list-public-theorems c1-st))
              (ok (rv-st-check ok (and (not (null c1-bad)) (equal c1-thms (list "forged_thm" "legit")))
                    "UTF-8 char literal '«' must not desync string/comment stripping"))
@@ -1705,10 +1658,14 @@
                           "theorem\n  forged_thm : False := forged_ax\n"
                           "theorem legit : True := trivial\n"))
              (c2-st (rv-strip-lean-comments-and-strings c2-src))
-             (c2-bad (rv-find-forbidden-tokens c2-st nil))
+             (c2-bad (rv-find-forbidden-tokens c2-st))
              (c2-thms (rv-list-public-theorems c2-st))
              (ok (rv-st-check ok (and (not (null c2-bad)) (equal c2-thms (list "forged_thm" "legit")))
                    "block comment /-x-/ and newline-split theorem must not bypass audits"))
+             (old-marker "opaque aUnmodelled (tag : String) (v : AVal) : AVal\n")
+             (ok (rv-st-check ok (equal (rv-find-forbidden-tokens (rv-strip-lean-comments-and-strings old-marker))
+                                       (list "opaque"))
+                   "the old extraction marker is rejected like any other opaque declaration"))
              (h1-bad (rv-parse-and-verify-axioms "'foo'' depends on axioms: [evilAx]\n" 1 "h1-bad" nil))
              (h1-ok (rv-parse-and-verify-axioms "'foo'' does not depend on any axioms\n" 1 "h1-ok" (list "foo'")))
              (ok (rv-st-check ok (and (eq (car h1-bad) 'err) (eq (car h1-ok) 'ok))
@@ -1783,20 +1740,19 @@
           (rv-time-extraction-loop alien-lean verif-targets extracted-lean timeout-s
             (fx- rem 1) (cons ms times) (s/trim (at res 1))))))))
 
-;; Read and strip each Lean file in paths-specs `(name path allow-aunmodelled)`, caching (raw . stripped) and failing on forbidden tokens.
+;; Read and strip each Lean file in specs `(name path)`, caching (raw . stripped) and failing on forbidden tokens.
 (def rv-audit-lean-files-loop (specs raw-map strip-map) (!fs-ro !try)
   (if (null specs)
     (cons 'ok (cons raw-map strip-map))
     (let* ((sp (car specs))
            (key (at sp 0))
            (path (at sp 1))
-           (allow-au (at sp 2))
            (rd (rv-try-read-file path)))
       (if (not (car rd))
         (cons 'err (cat "Failed to read " path ": " (cdr rd)))
         (let* ((raw (cdr rd))
                (stripped (rv-strip-lean-comments-and-strings raw))
-               (bad (rv-find-forbidden-tokens stripped allow-au)))
+               (bad (rv-find-forbidden-tokens stripped)))
           (if (not (null bad))
             (cons 'err (cat "Found forbidden tokens ["
                             (string-join (s/uniq-sorted (s/sort-strings bad)) ", ")
@@ -1897,7 +1853,7 @@
         (cons 'err (cat "Failed to read " ir-path ": " (cdr rd)))
         (let* ((raw (cdr rd))
                (stripped (rv-strip-lean-comments-and-strings raw))
-               (bad (rv-find-forbidden-tokens stripped nil)))
+               (bad (rv-find-forbidden-tokens stripped)))
           (if (not (null bad))
             (cons 'err (cat "Found forbidden tokens ["
                             (string-join (s/uniq-sorted (s/sort-strings bad)) ", ")
@@ -1923,7 +1879,7 @@
         (cons 'err (cat "Failed to read " oc-path ": " (cdr rd)))
         (let* ((raw (cdr rd))
                (stripped (rv-strip-lean-comments-and-strings raw))
-               (bad (rv-find-forbidden-tokens stripped nil)))
+               (bad (rv-find-forbidden-tokens stripped)))
           (if (not (null bad))
             (cons 'err (cat "Found forbidden tokens ["
                             (string-join (s/uniq-sorted (s/sort-strings bad)) ", ")
@@ -2186,15 +2142,15 @@
                               (let* ((extract-ms (at (cdr ext-r) 0))
                                      (ext-stats (at (cdr ext-r) 1))
                                      (audit-specs (list
-                                                    (vec "extracted" extracted-lean t)
-                                                    (vec "alien_proofs" alien-proofs nil)
-                                                    (vec "c_proofs" c-proofs nil)
-                                                    (vec "security_invariants" (sh/path-join verify-dir "alien_security_invariants.lean") nil)
-                                                    (vec "opt_rules" opt-rules nil)
-                                                    (vec "compiler_proofs" (sh/path-join verify-dir "alien_compiler_proofs.lean") nil)
-                                                    (vec "gc_hamt_proofs" (sh/path-join verify-dir "alien_gc_hamt_proofs.lean") nil)
-                                                    (vec "actor_sandbox_proofs" (sh/path-join verify-dir "alien_actor_sandbox_proofs.lean") nil)
-                                                    (vec "macro_proofs" (sh/path-join verify-dir "alien_macro_proofs.lean") nil)))
+                                                    (vec "extracted" extracted-lean)
+                                                    (vec "alien_proofs" alien-proofs)
+                                                    (vec "c_proofs" c-proofs)
+                                                    (vec "security_invariants" (sh/path-join verify-dir "alien_security_invariants.lean"))
+                                                    (vec "opt_rules" opt-rules)
+                                                    (vec "compiler_proofs" (sh/path-join verify-dir "alien_compiler_proofs.lean"))
+                                                    (vec "gc_hamt_proofs" (sh/path-join verify-dir "alien_gc_hamt_proofs.lean"))
+                                                    (vec "actor_sandbox_proofs" (sh/path-join verify-dir "alien_actor_sandbox_proofs.lean"))
+                                                    (vec "macro_proofs" (sh/path-join verify-dir "alien_macro_proofs.lean"))))
                                      (audit-r (rv-audit-lean-files-loop audit-specs (map) (map))))
                                 (if (not (eq (car audit-r) 'ok))
                                   audit-r
