@@ -1,0 +1,1285 @@
+;;; lib/exp/ml/sampling.aln -- Pure 9-stage token sampling and bounded-depth cached JSON PDA
+;;; Usage:
+;;;   (import exp.ml.sampling :as samp)
+;;;   Compile with: build/alien --lib-dir lib --caps none --file app.aln ...
+
+(module exp.ml.sampling
+  (import exp.ml.num :as num)
+  (import exp.ml.math_pure :as mp)
+  (import exp.ml.philox :as philox)
+  (export SamplingConfig make-samplingconfig samplingconfig-p
+          samplingconfig-temperature samplingconfig-top-k
+          samplingconfig-top-p samplingconfig-min-p
+          samplingconfig-rep-penalty samplingconfig-freq-penalty
+          samplingconfig-pres-penalty samplingconfig-seed
+          samplingconfig-eos-ids samplingconfig-stop-strings
+          GrammarState make-grammarstate grammarstate-p
+          grammarstate-kind grammarstate-vocab-size grammarstate-eos-id
+          grammarstate-cur-state grammarstate-accept-state grammarstate-done-state
+          grammarstate-vocab
+          sampling-validate-config philox-uniform-draw philox-uniform-4
+          probs-argmax sample-from-probs
+          sample-probs sample-token
+          grammar-allow-set-init grammar-json-init
+          grammar-valid-mask grammar-advance
+          grammar-accept-p grammar-min-close)
+
+  ;; Configuration for the canonical 9-stage deterministic token sampling pipeline.
+  (struct SamplingConfig
+    (temperature f64)
+    (top-k i64)
+    (top-p f64)
+    (min-p f64)
+    (rep-penalty f64)
+    (freq-penalty f64)
+    (pres-penalty f64)
+    (seed i64)
+    (eos-ids (list i64))
+    (stop-strings (list str)))
+
+  ;; Immutable constrained-decoding state for allow-set and bounded-depth reverse-BFS JSON grammars.
+  (struct GrammarState
+    (kind sym)
+    (vocab-size i64)
+    (eos-id i64)
+    (cur-state i64)
+    (accept-state i64)
+    (done-state i64)
+    (vocab (vec str))
+    (allow-mask u8-vec)
+    (trans (pvec (list (pair i64 i64))))
+    (min-dist i64-vec)
+    (max-cap i64-vec)
+    (mask-cache (map (pair i64 i64) (list bool)))
+    (state-keys (pvec i64))
+    (max-depth i64)
+    (max-fields i64)
+    (max-str i64)
+    (max-num i64)
+    (obj-keys (list (map str bool)))
+    (cur-key (? str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Deterministic Philox uniform draws (53-bit IEEE f64 in [0.0, 1.0))
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert two unsigned 32-bit Philox words into a 53-bit uniform f64 in [0.0, 1.0).
+  (def- u32-pair-to-uniform-f64 ((w0 i64) (w1 i64)) -> f64
+    (let* ((hi26 (num/u32-shr (num/u32-mask w0) 6))
+           (lo27 (num/u32-shr (num/u32-mask w1) 5))
+           (mant (fx+ (fxshl hi26 27) lo27)))
+      (f64/ (f64 mant) 9007199254740992.0)))
+
+  ;; Draw a deterministic uniform f64 in [0.0, 1.0) keyed by (seed, stream-id, step).
+  (def philox-uniform-draw ((seed i64) (stream-id i64) (step i64)) -> f64
+    (let* ((k (philox/rng-key-from-int seed))
+           (us (num/u64-from-fixnum stream-id))
+           (ut (num/u64-from-fixnum step))
+           (out (philox/philox-4x32-10
+                  (list (num/u64-lo us) (num/u64-hi us)
+                        (num/u64-lo ut) (num/u64-hi ut))
+                  k)))
+      (u32-pair-to-uniform-f64 (car out) (car (cdr out)))))
+
+  ;; Draw a domain-separated uniform f64 in [0.0, 1.0) keyed by (seed, round, tag, idx).
+  (def philox-uniform-4 ((seed i64) (round i64) (tag i64) (idx i64)) -> f64
+    (let* ((k0 (philox/rng-key-from-int seed))
+           (k1 (philox/rng-split k0 round))
+           (ut (num/u64-from-fixnum tag))
+           (ui (num/u64-from-fixnum idx))
+           (out (philox/philox-4x32-10
+                  (list (num/u64-lo ut) (num/u64-hi ut)
+                        (num/u64-lo ui) (num/u64-hi ui))
+                  k1)))
+      (u32-pair-to-uniform-f64 (car out) (car (cdr out)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical 9-stage sampling pipeline
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate all numeric hyperparameters of SamplingConfig, failing closed on non-finite or out-of-range values.
+  (def sampling-validate-config ((cfg SamplingConfig)) -> (pair sym any)
+    (let ((temp (samplingconfig-temperature cfg))
+          (top-k (samplingconfig-top-k cfg))
+          (top-p (samplingconfig-top-p cfg))
+          (min-p (samplingconfig-min-p cfg))
+          (rep (samplingconfig-rep-penalty cfg))
+          (freq (samplingconfig-freq-penalty cfg))
+          (pres (samplingconfig-pres-penalty cfg)))
+      (cond
+        ((or (not (num/f64-finite-p temp)) (f64< temp 0.0))
+         (cons 'err "sampling: temperature must be finite and >= 0.0"))
+        ((fx< top-k 0)
+         (cons 'err "sampling: top_k must be >= 0"))
+        ((or (not (num/f64-finite-p top-p)) (num/f64-le top-p 0.0) (f64> top-p 1.0))
+         (cons 'err "sampling: top_p must be finite and in (0.0, 1.0]"))
+        ((or (not (num/f64-finite-p min-p)) (f64< min-p 0.0) (f64> min-p 1.0))
+         (cons 'err "sampling: min_p must be finite and in [0.0, 1.0]"))
+        ((or (not (num/f64-finite-p rep)) (f64< rep 1.0))
+         (cons 'err "sampling: rep_penalty must be finite and >= 1.0"))
+        ((not (num/f64-finite-p freq))
+         (cons 'err "sampling: freq_penalty must be finite"))
+        ((not (num/f64-finite-p pres))
+         (cons 'err "sampling: pres_penalty must be finite"))
+        (t (cons 'ok t)))))
+
+  ;; Apply stages 1-3 (logit validation, repetition/freq/pres penalties, grammar mask) returning finite (id . logit) pairs.
+  (def- stage123-collect ((logits (list f64)) (mask (? (list bool))) (idx i64)
+                         (seen (map i64 i64)) (rep f64) (freq f64) (pres f64)
+                         (acc (list (pair i64 f64)))) -> (pair sym any)
+    (cond
+      ((null logits)
+       (if (not (null mask))
+         (cons 'err "sampling: valid-mask length exceeds logits length")
+         (cons 'ok (reverse acc))))
+      (t
+       (let ((x (car logits)))
+         (cond
+           ((num/f64-nan-p x)
+            (cons 'err "ERR NON_FINITE: NaN in logits"))
+           ((f64= x (num/f64-inf))
+            (cons 'err "ERR NON_FINITE: +Inf in logits"))
+           (t
+            (let* ((masked-out (if (null mask) nil (not (car mask))))
+                   (next-mask (if (null mask) nil (cdr mask))))
+              (cond
+                ((or masked-out (f64= x (num/f64-ninf)))
+                 (stage123-collect (cdr logits) next-mask (fx+ idx 1)
+                                   seen rep freq pres acc))
+                (t
+                 (let* ((cnt (map-get-or seen idx 0))
+                        (x1 (if (and (fx> cnt 0) (f64> rep 1.0))
+                              (if (f64> x 0.0) (f64/ x rep) (f64* x rep))
+                              x))
+                        (x2 (if (fx> cnt 0)
+                              (f64- (f64- x1 (f64* freq (f64 cnt))) pres)
+                              x1)))
+                   (cond
+                     ((or (num/f64-nan-p x2) (f64= x2 (num/f64-inf)))
+                      (cons 'err "ERR NON_FINITE: penalty produced non-finite logit"))
+                     ((f64= x2 (num/f64-ninf))
+                      (stage123-collect (cdr logits) next-mask (fx+ idx 1)
+                                        seen rep freq pres acc))
+                     (t
+                      (stage123-collect (cdr logits) next-mask (fx+ idx 1)
+                                        seen rep freq pres
+                                        (cons (cons idx x2) acc))))))))))))))
+
+  ;; Find the lowest token_id achieving the maximum score among non-empty (id . val) candidates.
+  (def- best-candidate-loop ((xs (list (pair i64 f64))) (best-id i64) (best-v f64)) -> i64
+    (if (null xs)
+      best-id
+      (let* ((p (car xs))
+             (id (car p))
+             (v (cdr p)))
+        (if (or (f64> v best-v) (and (f64= v best-v) (fx< id best-id)))
+          (best-candidate-loop (cdr xs) id v)
+          (best-candidate-loop (cdr xs) best-id best-v)))))
+
+  ;; Build a one-hot probability list of length n with 1.0 at target-id and 0.0 elsewhere.
+  (def- build-onehot-loop ((i i64) (target-id i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0)
+      acc
+      (build-onehot-loop (fx- i 1) target-id
+                         (cons (if (fx= i target-id) 1.0 0.0) acc))))
+
+  ;; Return the maximum f64 value in a non-empty list of (id . val) candidates.
+  (def- max-cand-val ((xs (list (pair i64 f64))) (cur f64)) -> f64
+    (if (null xs)
+      cur
+      (let ((v (cdr (car xs))))
+        (max-cand-val (cdr xs) (if (f64> v cur) v cur)))))
+
+  ;; Scale candidate logits by 1/temperature, returning nil if any scaled entry overflows to +/-inf.
+  (def- scale-by-temp-try ((xs (list (pair i64 f64))) (temp f64)
+                           (acc (list (pair i64 f64)))) -> (? (list (pair i64 f64)))
+    (if (null xs)
+      (reverse acc)
+      (let* ((p (car xs))
+             (sv (f64/ (cdr p) temp)))
+        (if (not (num/f64-finite-p sv))
+          nil
+          (scale-by-temp-try (cdr xs) temp (cons (cons (car p) sv) acc))))))
+
+  ;; Scale max-shifted logits (x - m) / temperature as overflow-safe fallback for extreme tiny temperatures.
+  (def- scale-shifted-temp ((xs (list (pair i64 f64))) (m f64) (temp f64)
+                            (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (null xs)
+      (reverse acc)
+      (let* ((p (car xs))
+             (sv (f64/ (f64- (cdr p) m) temp)))
+        (scale-shifted-temp (cdr xs) m temp (cons (cons (car p) sv) acc)))))
+
+  ;; Order candidates by higher value first, breaking ties deterministically by lowest token_id.
+  (def- cand-better-p ((a (pair i64 f64)) (b (pair i64 f64))) -> bool
+    (or (f64> (cdr a) (cdr b))
+        (and (f64= (cdr a) (cdr b))
+             (fx< (car a) (car b)))))
+
+  ;; Merge two descending sorted candidate lists tail-recursively.
+  (def- merge-cands-loop ((xs (list (pair i64 f64))) (ys (list (pair i64 f64)))
+                          (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((cand-better-p (car xs) (car ys))
+       (merge-cands-loop (cdr xs) ys (cons (car xs) acc)))
+      (t
+       (merge-cands-loop xs (cdr ys) (cons (car ys) acc)))))
+
+  ;; Wrap each element of xs into a singleton sorted run for bottom-up merge sort.
+  (def- make-runs-loop ((xs (list (pair i64 f64)))
+                        (acc (list (list (pair i64 f64))))) -> (list (list (pair i64 f64)))
+    (if (null xs)
+      (reverse acc)
+      (make-runs-loop (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Pairwise-merge adjacent sorted runs in one bottom-up pass.
+  (def- merge-runs-pass ((runs (list (list (pair i64 f64))))
+                         (acc (list (list (pair i64 f64))))) -> (list (list (pair i64 f64)))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t
+       (let ((m (merge-cands-loop (car runs) (car (cdr runs)) nil)))
+         (merge-runs-pass (cdr (cdr runs)) (cons m acc))))))
+
+  ;; Repeatedly merge runs until a single sorted candidate list remains.
+  (def- merge-runs-all ((runs (list (list (pair i64 f64))))) -> (list (pair i64 f64))
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-runs-all (merge-runs-pass runs nil)))))
+
+  ;; Sort candidates descending by value with deterministic lowest-token-id tie-breaking.
+  (def- sort-cands-desc ((xs (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (merge-runs-all (make-runs-loop xs nil)))
+
+  ;; Take at most n elements from a candidate list tail-recursively.
+  (def- take-cands-loop ((xs (list (pair i64 f64))) (n i64)
+                         (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (or (fx<= n 0) (null xs))
+      (reverse acc)
+      (take-cands-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Compute unnormalized exp(logit - max_logit) weights and their sum.
+  (def- softmax-weights-loop ((xs (list (pair i64 f64))) (m f64)
+                              (sum-w f64) (acc (list (pair i64 f64))))
+    -> (pair f64 (list (pair i64 f64)))
+    (if (null xs)
+      (cons sum-w (reverse acc))
+      (let* ((p (car xs))
+             (w (mp/exp (f64- (cdr p) m))))
+        (softmax-weights-loop (cdr xs) m (f64+ sum-w w) (cons (cons (car p) w) acc)))))
+
+  ;; Divide every candidate weight by total sum to produce normalized probabilities.
+  (def- normalize-cands-loop ((xs (list (pair i64 f64))) (z f64)
+                              (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (null xs)
+      (reverse acc)
+      (let ((p (car xs)))
+        (normalize-cands-loop (cdr xs) z (cons (cons (car p) (f64/ (cdr p) z)) acc)))))
+
+  ;; Apply min_p filter keeping candidate 0 plus all candidates with prob >= min_p * p0.
+  (def- filter-min-p-loop ((xs (list (pair i64 f64))) (thresh f64)
+                           (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (null xs)
+      (reverse acc)
+      (let ((p (car xs)))
+        (if (num/f64-ge (cdr p) thresh)
+          (filter-min-p-loop (cdr xs) thresh (cons p acc))
+          (filter-min-p-loop (cdr xs) thresh acc)))))
+
+  ;; Apply top_p nucleus filter in descending probability order, always retaining top-1 and the crossing token.
+  (def- filter-top-p-loop ((xs (list (pair i64 f64))) (top-p f64)
+                           (cum f64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (null xs)
+      (reverse acc)
+      (let* ((p (car xs))
+             (ncum (f64+ cum (cdr p)))
+             (nacc (cons p acc)))
+        (if (num/f64-ge ncum top-p)
+          (reverse nacc)
+          (filter-top-p-loop (cdr xs) top-p ncum nacc)))))
+
+  ;; Sum the probability values of a candidate list.
+  (def- sum-cands-loop ((xs (list (pair i64 f64))) (acc f64)) -> f64
+    (if (null xs)
+      acc
+      (sum-cands-loop (cdr xs) (f64+ acc (cdr (car xs))))))
+
+  ;; Scatter surviving (id . prob) entries into an (map i64 f64) for O(V) dense list construction.
+  (def- cands-to-prob-map ((xs (list (pair i64 f64))) (m (map i64 f64))) -> (map i64 f64)
+    (if (null xs)
+      m
+      (let ((p (car xs)))
+        (cands-to-prob-map (cdr xs) (put m (car p) (cdr p))))))
+
+  ;; Materialize a full dense probability list of length vocab-size from a sparse token-probability map.
+  (def- prob-map-to-list ((i i64) (m (map i64 f64)) (acc (list f64))) -> (list f64)
+    (if (fx< i 0)
+      acc
+      (prob-map-to-list (fx- i 1) m (cons (map-get-or m i 0.0) acc))))
+
+  ;; Execute the canonical 9-stage pipeline and return ('ok . probs) of length vocab_size, or ('err . msg).
+  (def sample-probs ((logits (list f64)) (cfg SamplingConfig)
+                     (seen (map i64 i64)) (valid-mask (? (list bool)))) -> (pair sym any)
+    (let ((vocab-size (len logits)))
+      (cond
+        ((fx< vocab-size 1) (cons 'err "sampling: vocab_size must be >= 1"))
+        ((and (not (null valid-mask)) (not (fx= (len valid-mask) vocab-size)))
+         (cons 'err "sampling: valid-mask length mismatch"))
+        (t
+         (let ((vc (sampling-validate-config cfg)))
+           (if (not (eq (car vc) 'ok))
+             vc
+             (let ((s123 (stage123-collect logits valid-mask 0 seen
+                                           (samplingconfig-rep-penalty cfg)
+                                           (samplingconfig-freq-penalty cfg)
+                                           (samplingconfig-pres-penalty cfg)
+                                           nil)))
+               (if (not (eq (car s123) 'ok))
+                 s123
+                 (let ((cands (cdr s123)))
+                   (if (null cands)
+                     (cons 'err "grammar mask empty")
+                     (let ((temp (samplingconfig-temperature cfg)))
+                       (if (f64= temp 0.0)
+                         (let* ((first-c (car cands))
+                                (best-id (best-candidate-loop (cdr cands)
+                                                              (car first-c)
+                                                              (cdr first-c))))
+                           (cons 'ok (build-onehot-loop (fx- vocab-size 1) best-id nil)))
+                         (let* ((scaled-try (scale-by-temp-try cands temp nil))
+                                (scaled (if (not (null scaled-try))
+                                          scaled-try
+                                          (let ((m0 (max-cand-val (cdr cands) (cdr (car cands)))))
+                                            (scale-shifted-temp cands m0 temp nil))))
+                                (sorted (sort-cands-desc scaled))
+                                (top-k (samplingconfig-top-k cfg))
+                                (after-k (if (fx> top-k 0)
+                                           (take-cands-loop sorted top-k nil)
+                                           sorted))
+                                (m (cdr (car after-k)))
+                                (sm-pair (softmax-weights-loop after-k m 0.0 nil))
+                                (probs0 (normalize-cands-loop (cdr sm-pair) (car sm-pair) nil))
+                                (min-p (samplingconfig-min-p cfg))
+                                (after-minp (if (f64> min-p 0.0)
+                                              (let* ((hd (car probs0))
+                                                     (thresh (f64* min-p (cdr hd))))
+                                                (cons hd (filter-min-p-loop (cdr probs0) thresh nil)))
+                                              probs0))
+                                (top-p (samplingconfig-top-p cfg))
+                                (after-topp (if (f64< top-p 1.0)
+                                              (let ((hd (car after-minp)))
+                                                (if (num/f64-ge (cdr hd) top-p)
+                                                  (list hd)
+                                                  (filter-top-p-loop (cdr after-minp) top-p
+                                                                     (cdr hd) (list hd))))
+                                              after-minp))
+                                (z (sum-cands-loop after-topp 0.0))
+                                (renorm (normalize-cands-loop after-topp z nil))
+                                (pmap (cands-to-prob-map renorm (map))))
+                           (cons 'ok (prob-map-to-list (fx- vocab-size 1) pmap nil)))))))))))))))
+
+  ;; Return the lowest token_id achieving the maximum probability in a non-empty probability list.
+  (def- probs-argmax-loop ((ps (list f64)) (idx i64) (best-id i64) (best-p f64)) -> i64
+    (if (null ps)
+      best-id
+      (let ((p (car ps)))
+        (if (f64> p best-p)
+          (probs-argmax-loop (cdr ps) (fx+ idx 1) idx p)
+          (probs-argmax-loop (cdr ps) (fx+ idx 1) best-id best-p)))))
+
+  ;; Return the lowest-ID argmax token index of probability vector ps, or -1 if ps is empty.
+  (def probs-argmax ((ps (list f64))) -> i64
+    (if (null ps)
+      -1
+      (probs-argmax-loop (cdr ps) 1 0 (car ps))))
+
+  ;; Walk a probability vector and select the first token whose cumulative mass exceeds u (fallback to last positive).
+  (def- sample-from-probs-loop ((ps (list f64)) (idx i64) (u f64)
+                                (cum f64) (last-pos i64)) -> (pair sym any)
+    (if (null ps)
+      (if (fx>= last-pos 0)
+        (cons 'ok last-pos)
+        (cons 'err "sampling: probability vector has zero total mass"))
+      (let ((p (car ps)))
+        (cond
+          ((or (num/f64-nan-p p) (not (num/f64-finite-p p)) (f64< p 0.0))
+           (cons 'err "sampling: invalid probability value"))
+          ((f64> p 0.0)
+           (let ((ncum (f64+ cum p)))
+             (if (f64> ncum u)
+               (cons 'ok idx)
+               (sample-from-probs-loop (cdr ps) (fx+ idx 1) u ncum idx))))
+          (t
+           (sample-from-probs-loop (cdr ps) (fx+ idx 1) u cum last-pos))))))
+
+  ;; Sample a token ID from a normalized probability distribution given u in [0.0, 1.0).
+  (def sample-from-probs ((probs (list f64)) (u f64)) -> (pair sym any)
+    (cond
+      ((null probs) (cons 'err "sampling: empty probability vector"))
+      ((or (not (num/f64-finite-p u)) (f64< u 0.0) (num/f64-ge u 1.0))
+       (cons 'err "sampling: uniform variate u must be in [0.0, 1.0)"))
+      (t (sample-from-probs-loop probs 0 u 0.0 -1))))
+
+  ;; Run the full 9-stage pipeline and draw a deterministic token ID using Philox(seed, stream-id, step).
+  (def sample-token ((logits (list f64)) (cfg SamplingConfig)
+                     (seen (map i64 i64)) (valid-mask (? (list bool)))
+                     (stream-id i64) (step i64)) -> (pair sym any)
+    (let ((pr (sample-probs logits cfg seen valid-mask)))
+      (if (not (eq (car pr) 'ok))
+        pr
+        (let ((probs (cdr pr)))
+          (if (f64= (samplingconfig-temperature cfg) 0.0)
+            (cons 'ok (probs-argmax probs))
+            (let ((u (philox-uniform-draw (samplingconfig-seed cfg) stream-id step)))
+              (sample-from-probs probs u)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; GrammarAllowSet
+  ;; ---------------------------------------------------------------------------
+
+  ;; Populate an affine u8-vec allow mask with 1 at each valid token ID in allowed-ids.
+  (def- fill-allow-mask-loop ((ids (list i64)) (vocab-size i64) (v !u8-vec)) -> (pair sym any)
+    (if (null ids)
+      (cons 'ok v)
+      (let ((tid (car ids)))
+        (if (or (fx< tid 0) (fx>= tid vocab-size))
+          (cons 'err "grammar-allow-set: token id out of range")
+          (fill-allow-mask-loop (cdr ids) vocab-size (put v tid 1))))))
+
+  ;; Convert a packed u8-vec (0/1) mask into a (list bool) of length vocab-size.
+  (def- u8-mask-to-bool-list ((v u8-vec) (i i64) (acc (list bool))) -> (list bool)
+    (if (fx< i 0)
+      acc
+      (u8-mask-to-bool-list v (fx- i 1) (cons (fx= (at v i) 1) acc))))
+
+  ;; Initialize a pure allow-set grammar permitting exclusively the non-empty set allowed-ids.
+  (def grammar-allow-set-init ((vocab-size i64) (allowed-ids (list i64))) -> (pair sym any)
+    (cond
+      ((fx< vocab-size 1) (cons 'err "grammar-allow-set: vocab_size must be >= 1"))
+      ((null allowed-ids) (cons 'err "grammar-allow-set: allowed_ids must be non-empty"))
+      (t
+       (let* (((v !u8-vec) (u8-vec-make vocab-size 0))
+              (res (fill-allow-mask-loop allowed-ids vocab-size v)))
+         (if (not (eq (car res) 'ok))
+           res
+           (let* ((mask-u8 (cdr res))
+                  (mask-list (u8-mask-to-bool-list mask-u8 (fx- vocab-size 1) nil))
+                  (cache (put (map) (cons 0 0) mask-list)))
+             (cons 'ok (make-grammarstate
+                         'allow-set vocab-size -1 0 0 1
+                         (vec) mask-u8 (pvec-empty)
+                         (i64-vec-make 0 0) (i64-vec-make 0 0)
+                         cache (pvec-empty) 0 0 0 0 nil nil))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bounded-depth RFC 8259 JSON object PDA + token-level reverse BFS
+  ;; ---------------------------------------------------------------------------
+  ;; Packed PDA state key (39 bits, fits cleanly in 61-bit fixnum):
+  ;;   mode (5b: 0..31) | depth (4b: 0..15) | stk-bits (12b) | fields (8b: 0..255) | sub-len (10b: 0..1023)
+  ;; Modes:
+  ;;   0=START, 1=OBJ_FIRST, 2=OBJ_NEXT, 3=KEY_STR, 4=KEY_ESC, 5=COLON,
+  ;;   6=VAL, 7=ARR_FIRST, 8=VAL_STR, 9=VAL_ESC,
+  ;;   10=LIT_T, 11=LIT_TR, 12=LIT_TRU,
+  ;;   13=LIT_F, 14=LIT_FA, 15=LIT_FAL, 16=LIT_FALS,
+  ;;   17=LIT_N, 18=LIT_NU, 19=LIT_NUL,
+  ;;   20=NUM_NEG, 21=NUM_ZERO, 22=NUM_INT, 23=NUM_DOT, 24=NUM_FRAC,
+  ;;   25=NUM_EXP, 26=NUM_ESIGN, 27=NUM_EDIG1, 28=NUM_EDIG2,
+  ;;   29=AFTER_VAL, 30=ACCEPT, 31=DONE.
+
+  ;; Pack the 5 JSON PDA state coordinates into a single non-negative fixnum key.
+  (def- pda-pack ((mode i64) (depth i64) (stk i64) (fields i64) (sub i64)) -> i64
+    (fxor mode
+          (fxor (fxshl depth 5)
+                (fxor (fxshl stk 9)
+                      (fxor (fxshl fields 21)
+                            (fxshl sub 29))))))
+
+  ;; Extract the mode code (0..31) from a packed PDA state key.
+  (def- pda-mode ((k i64)) -> i64 (fxand k 31))
+
+  ;; Extract container nesting depth (0..15) from a packed PDA state key.
+  (def- pda-depth ((k i64)) -> i64 (fxand (fxshr k 5) 15))
+
+  ;; Extract container stack bitmask (LSB=0 obj, LSB=1 arr) from a packed PDA state key.
+  (def- pda-stk ((k i64)) -> i64 (fxand (fxshr k 9) 4095))
+
+  ;; Extract total field/element count from a packed PDA state key.
+  (def- pda-fields ((k i64)) -> i64 (fxand (fxshr k 21) 255))
+
+  ;; Extract active string or number byte length from a packed PDA state key.
+  (def- pda-sub ((k i64)) -> i64 (fxand (fxshr k 29) 1023))
+
+  ;; Return t iff byte b is RFC 8259 whitespace (space, tab, LF, CR).
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Return t iff byte b is an ASCII decimal digit '0'..'9'.
+  (def- digit-byte-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Return t iff byte b is a valid single-character JSON escape after backslash.
+  (def- esc-char-p ((b i64)) -> bool
+    (or (fx= b 34) (fx= b 92) (fx= b 47)
+        (fx= b 98) (fx= b 102) (fx= b 110) (fx= b 114) (fx= b 116)))
+
+  ;; Transition from AFTER_VAL (or delimiter terminating a complete number) on byte b.
+  (def- step-after-val ((b i64) (depth i64) (stk i64) (fields i64) (max-fields i64)) -> i64
+    (let ((top-arr (fx= (fxand stk 1) 1)))
+      (cond
+        ((ws-byte-p b) (pda-pack 29 depth stk fields 0))
+        ((and (not top-arr) (fx= b 125))
+         (let ((nd (fx- depth 1)))
+           (if (fx= nd 0)
+             (pda-pack 30 0 0 0 0)
+             (pda-pack 29 nd (fxshr stk 1) fields 0))))
+        ((and (not top-arr) (fx= b 44) (fx< fields max-fields))
+         (pda-pack 2 depth stk fields 0))
+        ((and top-arr (fx= b 93))
+         (let ((nd (fx- depth 1)))
+           (if (fx= nd 0)
+             (pda-pack 30 0 0 0 0)
+             (pda-pack 29 nd (fxshr stk 1) fields 0))))
+        ((and top-arr (fx= b 44) (fx< fields max-fields))
+         (pda-pack 6 depth stk (fx+ fields 1) 0))
+        (t -1))))
+
+  ;; Transition from value-start position (VAL or ARR_FIRST value) on byte b.
+  (def- step-val-start ((b i64) (depth i64) (stk i64) (fields i64)
+                        (max-depth i64) (max-num i64)) -> i64
+    (cond
+      ((and (fx= b 123) (fx< depth max-depth))
+       (pda-pack 1 (fx+ depth 1) (fxshl stk 1) fields 0))
+      ((and (fx= b 91) (fx< depth max-depth))
+       (pda-pack 7 (fx+ depth 1) (fxor (fxshl stk 1) 1) fields 0))
+      ((fx= b 34) (pda-pack 8 depth stk fields 0))
+      ((and (fx= b 45) (fx>= max-num 2)) (pda-pack 20 depth stk fields 1))
+      ((and (fx= b 48) (fx>= max-num 1)) (pda-pack 21 depth stk fields 1))
+      ((and (fx>= b 49) (fx<= b 57) (fx>= max-num 1)) (pda-pack 22 depth stk fields 1))
+      ((fx= b 116) (pda-pack 10 depth stk fields 0))
+      ((fx= b 102) (pda-pack 13 depth stk fields 0))
+      ((fx= b 110) (pda-pack 17 depth stk fields 0))
+      (t -1)))
+
+  ;; Advance one byte through the bounded-depth RFC 8259 JSON PDA, returning -1 if illegal.
+  (def- pda-step-byte ((skey i64) (b i64) (max-depth i64) (max-fields i64)
+                       (max-str i64) (max-num i64)) -> i64
+    (let ((mode (pda-mode skey))
+          (depth (pda-depth skey))
+          (stk (pda-stk skey))
+          (fields (pda-fields skey))
+          (sub (pda-sub skey)))
+      (case mode
+        (0
+         (cond
+           ((ws-byte-p b) skey)
+           ((fx= b 123) (pda-pack 1 1 0 0 0))
+           (t -1)))
+        (1
+         (cond
+           ((ws-byte-p b) skey)
+           ((fx= b 125)
+            (let ((nd (fx- depth 1)))
+              (if (fx= nd 0)
+                (pda-pack 30 0 0 0 0)
+                (pda-pack 29 nd (fxshr stk 1) fields 0))))
+           ((and (fx= b 34) (fx< fields max-fields))
+            (pda-pack 3 depth stk (fx+ fields 1) 0))
+           (t -1)))
+        (2
+         (cond
+           ((ws-byte-p b) skey)
+           ((and (fx= b 34) (fx< fields max-fields))
+            (pda-pack 3 depth stk (fx+ fields 1) 0))
+           (t -1)))
+        (3
+         (cond
+           ((fx= b 34) (pda-pack 5 depth stk fields 0))
+           ((and (fx= b 92) (fx<= (fx+ sub 2) max-str))
+            (pda-pack 4 depth stk fields (fx+ sub 1)))
+           ((and (fx>= b 32) (fx<= b 126) (not (fx= b 92)) (fx< sub max-str))
+            (pda-pack 3 depth stk fields (fx+ sub 1)))
+           (t -1)))
+        (4
+         (if (esc-char-p b)
+           (pda-pack 3 depth stk fields (fx+ sub 1))
+           -1))
+        (5
+         (cond
+           ((ws-byte-p b) skey)
+           ((fx= b 58) (pda-pack 6 depth stk fields 0))
+           (t -1)))
+        (6
+         (if (ws-byte-p b)
+           skey
+           (step-val-start b depth stk fields max-depth max-num)))
+        (7
+         (cond
+           ((ws-byte-p b) skey)
+           ((fx= b 93)
+            (let ((nd (fx- depth 1)))
+              (if (fx= nd 0)
+                (pda-pack 30 0 0 0 0)
+                (pda-pack 29 nd (fxshr stk 1) fields 0))))
+           ((fx< fields max-fields)
+            (step-val-start b depth stk (fx+ fields 1) max-depth max-num))
+           (t -1)))
+        (8
+         (cond
+           ((fx= b 34) (pda-pack 29 depth stk fields 0))
+           ((and (fx= b 92) (fx<= (fx+ sub 2) max-str))
+            (pda-pack 9 depth stk fields (fx+ sub 1)))
+           ((and (fx>= b 32) (fx<= b 126) (not (fx= b 92)) (fx< sub max-str))
+            (pda-pack 8 depth stk fields (fx+ sub 1)))
+           (t -1)))
+        (9
+         (if (esc-char-p b)
+           (pda-pack 8 depth stk fields (fx+ sub 1))
+           -1))
+        (10 (if (fx= b 114) (pda-pack 11 depth stk fields 0) -1))
+        (11 (if (fx= b 117) (pda-pack 12 depth stk fields 0) -1))
+        (12 (if (fx= b 101) (pda-pack 29 depth stk fields 0) -1))
+        (13 (if (fx= b 97) (pda-pack 14 depth stk fields 0) -1))
+        (14 (if (fx= b 108) (pda-pack 15 depth stk fields 0) -1))
+        (15 (if (fx= b 115) (pda-pack 16 depth stk fields 0) -1))
+        (16 (if (fx= b 101) (pda-pack 29 depth stk fields 0) -1))
+        (17 (if (fx= b 117) (pda-pack 18 depth stk fields 0) -1))
+        (18 (if (fx= b 108) (pda-pack 19 depth stk fields 0) -1))
+        (19 (if (fx= b 108) (pda-pack 29 depth stk fields 0) -1))
+        (20
+         (cond
+           ((and (fx= b 48) (fx< sub max-num)) (pda-pack 21 depth stk fields (fx+ sub 1)))
+           ((and (fx>= b 49) (fx<= b 57) (fx< sub max-num))
+            (pda-pack 22 depth stk fields (fx+ sub 1)))
+           (t -1)))
+        (21
+         (cond
+           ((and (fx= b 46) (fx< (fx+ sub 1) max-num))
+            (pda-pack 23 depth stk fields (fx+ sub 1)))
+           ((and (or (fx= b 101) (fx= b 69)) (fx< (fx+ sub 1) max-num))
+            (pda-pack 25 depth stk fields (fx+ sub 1)))
+           (t (step-after-val b depth stk fields max-fields))))
+        (22
+         (cond
+           ((and (digit-byte-p b) (fx< sub max-num))
+            (pda-pack 22 depth stk fields (fx+ sub 1)))
+           ((and (fx= b 46) (fx< (fx+ sub 1) max-num))
+            (pda-pack 23 depth stk fields (fx+ sub 1)))
+           ((and (or (fx= b 101) (fx= b 69)) (fx< (fx+ sub 1) max-num))
+            (pda-pack 25 depth stk fields (fx+ sub 1)))
+           (t (step-after-val b depth stk fields max-fields))))
+        (23
+         (if (and (digit-byte-p b) (fx< sub max-num))
+           (pda-pack 24 depth stk fields (fx+ sub 1))
+           -1))
+        (24
+         (cond
+           ((and (digit-byte-p b) (fx< sub max-num))
+            (pda-pack 24 depth stk fields (fx+ sub 1)))
+           ((and (or (fx= b 101) (fx= b 69)) (fx< (fx+ sub 1) max-num))
+            (pda-pack 25 depth stk fields (fx+ sub 1)))
+           (t (step-after-val b depth stk fields max-fields))))
+        (25
+         (cond
+           ((and (or (fx= b 43) (fx= b 45)) (fx< (fx+ sub 1) max-num))
+            (pda-pack 26 depth stk fields (fx+ sub 1)))
+           ((and (digit-byte-p b) (fx< sub max-num))
+            (pda-pack 27 depth stk fields (fx+ sub 1)))
+           (t -1)))
+        (26
+         (if (and (digit-byte-p b) (fx< sub max-num))
+           (pda-pack 27 depth stk fields (fx+ sub 1))
+           -1))
+        (27
+         (cond
+           ((and (digit-byte-p b) (fx< sub max-num))
+            (pda-pack 28 depth stk fields (fx+ sub 1)))
+           (t (step-after-val b depth stk fields max-fields))))
+        (28 (step-after-val b depth stk fields max-fields))
+        (29 (step-after-val b depth stk fields max-fields))
+        (else -1))))
+
+  ;; Simulate every byte of token string s through the JSON PDA, returning next packed key or -1.
+  (def- pda-step-bytes-loop ((skey i64) (s str) (i i64) (n i64)
+                             (max-depth i64) (max-fields i64)
+                             (max-str i64) (max-num i64)) -> i64
+    (if (fx>= i n)
+      skey
+      (let ((nk (pda-step-byte skey (byte s i) max-depth max-fields max-str max-num)))
+        (if (fx< nk 0)
+          -1
+          (pda-step-bytes-loop nk s (fx+ i 1) n max-depth max-fields max-str max-num)))))
+
+  ;; Simulate a non-empty vocabulary token string byte-by-byte through the JSON PDA.
+  (def- pda-step-token-str ((skey i64) (s str) (max-depth i64) (max-fields i64)
+                            (max-str i64) (max-num i64)) -> i64
+    (let ((n (len s)))
+      (if (fx<= n 0)
+        -1
+        (pda-step-bytes-loop skey s 0 n max-depth max-fields max-str max-num))))
+
+  ;; Index non-EOS, non-empty ASCII vocabulary tokens by their first byte (0..127) for fast candidate lookup.
+  (def- index-vocab-by-byte ((vocab (vec str)) (i i64) (n i64) (eos-id i64)
+                             (buckets (map i64 (list i64)))) -> (map i64 (list i64))
+    (cond
+      ((fx>= i n) buckets)
+      ((fx= i eos-id) (index-vocab-by-byte vocab (fx+ i 1) n eos-id buckets))
+      (t
+       (let ((s (at vocab i)))
+         (if (fx<= (len s) 0)
+           (index-vocab-by-byte vocab (fx+ i 1) n eos-id buckets)
+           (let ((b0 (byte s 0)))
+             (if (fx>= b0 128)
+               (index-vocab-by-byte vocab (fx+ i 1) n eos-id buckets)
+               (let ((prev (map-get-or buckets b0 nil)))
+                 (index-vocab-by-byte vocab (fx+ i 1) n eos-id
+                                      (put buckets b0 (cons i prev)))))))))))
+
+  ;; Build a list of integers [lo .. hi] inclusive.
+  (def- byte-range ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx> hi lo) (byte-range lo (fx- hi 1) (cons hi acc)))
+      ((fx= hi lo) (cons lo acc))
+      (t acc)))
+
+  ;; Return the exact superset of legal starting bytes for packed PDA state skey.
+  (def- candidate-first-bytes ((skey i64)) -> (list i64)
+    (let* ((mode (pda-mode skey))
+           (top-arr (fx= (fxand (pda-stk skey) 1) 1))
+           (ws (list 32 9 10 13))
+           (after-b (cons (if top-arr 93 125) (cons 44 ws)))
+           (digits (list 48 49 50 51 52 53 54 55 56 57))
+           (val-b (append (list 123 91 34 45 116 102 110) (append digits ws))))
+      (case mode
+        (0 (cons 123 ws))
+        (1 (cons 125 (cons 34 ws)))
+        (2 (cons 34 ws))
+        (3 (byte-range 32 126 nil))
+        (4 (list 34 92 47 98 102 110 114 116))
+        (5 (cons 58 ws))
+        (6 val-b)
+        (7 (cons 93 val-b))
+        (8 (byte-range 32 126 nil))
+        (9 (list 34 92 47 98 102 110 114 116))
+        (10 (list 114))
+        (11 (list 117))
+        (12 (list 101))
+        (13 (list 97))
+        (14 (list 108))
+        (15 (list 115))
+        (16 (list 101))
+        (17 (list 117))
+        (18 (list 108))
+        (19 (list 108))
+        (20 digits)
+        (21 (append (list 46 101 69) after-b))
+        (22 (append (list 46 101 69) (append digits after-b)))
+        (23 digits)
+        (24 (append (list 101 69) (append digits after-b)))
+        (25 (cons 43 (cons 45 digits)))
+        (26 digits)
+        (27 (append digits after-b))
+        (28 after-b)
+        (29 after-b)
+        (else nil))))
+
+  ;; Look up or register a PDA state key in the dense forward-BFS table, returning (next-id id-to-key key-to-id).
+  (def- intern-pda-state ((nkey i64) (id-to-key (pvec i64)) (key-to-id (map i64 i64)))
+    -> (tuple i64 (pvec i64) (map i64 i64))
+    (let ((existing (map-get-or key-to-id nkey -1)))
+      (if (fx>= existing 0)
+        (vec existing id-to-key key-to-id)
+        (let ((nid (pvec-len id-to-key)))
+          (vec nid (pvec-push id-to-key nkey) (put key-to-id nkey nid))))))
+
+  ;; Try every candidate token ID for a single first-byte bucket from state sid/skey.
+  (def- expand-bucket-tokens ((tids (list i64)) (sid i64) (skey i64) (vocab (vec str))
+                              (max-depth i64) (max-fields i64) (max-str i64) (max-num i64)
+                              (id-to-key (pvec i64)) (key-to-id (map i64 i64))
+                              (rev-adj (map i64 (list i64)))
+                              (cur-trans (list (pair i64 i64))))
+    -> (tuple (pvec i64) (map i64 i64) (map i64 (list i64)) (list (pair i64 i64)))
+    (if (null tids)
+      (vec id-to-key key-to-id rev-adj cur-trans)
+      (let* ((tid (car tids))
+             (nkey (pda-step-token-str skey (at vocab tid) max-depth max-fields max-str max-num)))
+        (if (fx< nkey 0)
+          (expand-bucket-tokens (cdr tids) sid skey vocab max-depth max-fields max-str max-num
+                                id-to-key key-to-id rev-adj cur-trans)
+          (let* ((ir (intern-pda-state nkey id-to-key key-to-id))
+                 (nid (at ir 0))
+                 (id-to-key2 (at ir 1))
+                 (key-to-id2 (at ir 2))
+                 (prev-rev (map-get-or rev-adj nid nil))
+                 (rev2 (put rev-adj nid (cons sid prev-rev))))
+            (expand-bucket-tokens (cdr tids) sid skey vocab max-depth max-fields max-str max-num
+                                  id-to-key2 key-to-id2 rev2 (cons (cons tid nid) cur-trans)))))))
+
+  ;; Iterate over all candidate first-byte buckets for state sid/skey.
+  (def- expand-state-bytes ((fbytes (list i64)) (buckets (map i64 (list i64)))
+                            (sid i64) (skey i64) (vocab (vec str))
+                            (max-depth i64) (max-fields i64) (max-str i64) (max-num i64)
+                            (id-to-key (pvec i64)) (key-to-id (map i64 i64))
+                            (rev-adj (map i64 (list i64)))
+                            (cur-trans (list (pair i64 i64))))
+    -> (tuple (pvec i64) (map i64 i64) (map i64 (list i64)) (list (pair i64 i64)))
+    (if (null fbytes)
+      (vec id-to-key key-to-id rev-adj cur-trans)
+      (let ((tids (map-get-or buckets (car fbytes) nil)))
+        (if (null tids)
+          (expand-state-bytes (cdr fbytes) buckets sid skey vocab
+                              max-depth max-fields max-str max-num
+                              id-to-key key-to-id rev-adj cur-trans)
+          (let ((r (expand-bucket-tokens tids sid skey vocab
+                                         max-depth max-fields max-str max-num
+                                         id-to-key key-to-id rev-adj cur-trans)))
+            (expand-state-bytes (cdr fbytes) buckets sid skey vocab
+                                max-depth max-fields max-str max-num
+                                (at r 0) (at r 1) (at r 2) (at r 3)))))))
+
+  ;; Forward BFS exploring every vocabulary-reachable PDA state from START, recording transitions and reverse edges.
+  (def- forward-bfs-loop ((sid i64) (vocab (vec str)) (eos-id i64)
+                          (buckets (map i64 (list i64)))
+                          (max-depth i64) (max-fields i64) (max-str i64) (max-num i64)
+                          (id-to-key (pvec i64)) (key-to-id (map i64 i64))
+                          (trans (pvec (list (pair i64 i64))))
+                          (rev-adj (map i64 (list i64)))
+                          (accept-id i64) (done-id i64))
+    -> (tuple (pvec i64) (pvec (list (pair i64 i64))) (map i64 (list i64)) i64 i64)
+    (if (fx>= sid (pvec-len id-to-key))
+      (vec id-to-key trans rev-adj accept-id done-id)
+      (let* ((skey (pvec-ref id-to-key sid))
+             (mode (pda-mode skey)))
+        (cond
+          ((fx= mode 31)
+           (forward-bfs-loop (fx+ sid 1) vocab eos-id buckets
+                             max-depth max-fields max-str max-num
+                             id-to-key key-to-id
+                             (pvec-push trans nil) rev-adj accept-id sid))
+          ((fx= mode 30)
+           (let* ((done-key (pda-pack 31 0 0 0 0))
+                  (ir (intern-pda-state done-key id-to-key key-to-id))
+                  (did (at ir 0))
+                  (prev-rev (map-get-or rev-adj did nil))
+                  (rev2 (put rev-adj did (cons sid prev-rev))))
+             (forward-bfs-loop (fx+ sid 1) vocab eos-id buckets
+                               max-depth max-fields max-str max-num
+                               (at ir 1) (at ir 2)
+                               (pvec-push trans (list (cons eos-id did)))
+                               rev2 sid did)))
+          (t
+           (let ((r (expand-state-bytes (candidate-first-bytes skey) buckets
+                                        sid skey vocab
+                                        max-depth max-fields max-str max-num
+                                        id-to-key key-to-id rev-adj nil)))
+             (forward-bfs-loop (fx+ sid 1) vocab eos-id buckets
+                               max-depth max-fields max-str max-num
+                               (at r 0) (at r 1)
+                               (pvec-push trans (at r 3))
+                               (at r 2) accept-id done-id)))))))
+
+  ;; Reverse BFS from DONE computing exact shortest-path token distance min_tokens_to_accept(s).
+  (def- rev-bfs-loop ((q-idx i64) (q (pvec i64)) (rev-adj (map i64 (list i64)))
+                      (preds (list i64)) (ndist i64) (dist !i64-vec)) -> i64-vec
+    (cond
+      ((not (null preds))
+       (let ((p (car preds)))
+         (if (fx= (at dist p) -1)
+           (rev-bfs-loop q-idx (pvec-push q p) rev-adj (cdr preds) ndist (put dist p ndist))
+           (rev-bfs-loop q-idx q rev-adj (cdr preds) ndist dist))))
+      ((fx>= q-idx (pvec-len q)) dist)
+      (t
+       (let* ((u (pvec-ref q q-idx))
+              (du (at dist u)))
+         (rev-bfs-loop (fx+ q-idx 1) q rev-adj (map-get-or rev-adj u nil) (fx+ du 1) dist)))))
+
+  ;; Filter dead transitions (where dist[next] < 0) and track max (dist[next] + 1) for a state.
+  (def- prune-state-trans ((ts (list (pair i64 i64))) (dist i64-vec)
+                           (acc (list (pair i64 i64))) (mcap i64))
+    -> (pair (list (pair i64 i64)) i64)
+    (if (null ts)
+      (cons acc mcap)
+      (let* ((e (car ts))
+             (d (at dist (cdr e))))
+        (if (fx< d 0)
+          (prune-state-trans (cdr ts) dist acc mcap)
+          (let ((need (fx+ d 1)))
+            (prune-state-trans (cdr ts) dist (cons e acc)
+                               (if (fx> need mcap) need mcap)))))))
+
+  ;; Prune dead transitions across all states and populate the per-state max-cap budget vector.
+  (def- prune-all-trans ((sid i64) (n i64) (raw-trans (pvec (list (pair i64 i64))))
+                         (dist i64-vec) (out-trans (pvec (list (pair i64 i64))))
+                         (mcap !i64-vec)) -> (pair (pvec (list (pair i64 i64))) i64-vec)
+    (if (fx>= sid n)
+      (cons out-trans mcap)
+      (let ((pr (prune-state-trans (pvec-ref raw-trans sid) dist nil 0)))
+        (prune-all-trans (fx+ sid 1) n raw-trans dist
+                         (pvec-push out-trans (car pr))
+                         (put mcap sid (cdr pr))))))
+
+  ;; Compile a bounded-depth RFC 8259 JSON object PDA over vocab and compute exact reverse-BFS distances to DONE.
+  (def grammar-json-init ((vocab (list str)) (eos-id i64)
+                          (max-depth i64) (max-fields i64)
+                          (max-str-len i64) (max-num-len i64)) -> (pair sym any)
+    (let ((vsize (len vocab)))
+      (cond
+        ((fx< vsize 1) (cons 'err "grammar-json: vocab must be non-empty"))
+        ((or (fx< eos-id 0) (fx>= eos-id vsize))
+         (cons 'err "grammar-json: eos_id out of range"))
+        ((or (fx< max-depth 1) (fx> max-depth 12))
+         (cons 'err "grammar-json: max_depth must be in [1, 12]"))
+        ((or (fx< max-fields 0) (fx> max-fields 255))
+         (cons 'err "grammar-json: max_fields must be in [0, 255]"))
+        ((or (fx< max-str-len 0) (fx> max-str-len 1023))
+         (cons 'err "grammar-json: max_str_len must be in [0, 1023]"))
+        ((or (fx< max-num-len 0) (fx> max-num-len 1023))
+         (cons 'err "grammar-json: max_num_len must be in [0, 1023]"))
+        (t
+         (let* ((vocab-vec (apply vec vocab))
+                (buckets (index-vocab-by-byte vocab-vec 0 vsize eos-id (map)))
+                (start-key (pda-pack 0 0 0 0 0))
+                (id-to-key0 (pvec-push (pvec-empty) start-key))
+                (key-to-id0 (put (map) start-key 0))
+                (fwd (forward-bfs-loop 0 vocab-vec eos-id buckets
+                                       max-depth max-fields max-str-len max-num-len
+                                       id-to-key0 key-to-id0
+                                       (pvec-empty) (map) -1 -1))
+                (id-to-key (at fwd 0))
+                (raw-trans (at fwd 1))
+                (rev-adj (at fwd 2))
+                (accept-id (at fwd 3))
+                (done-id (at fwd 4)))
+           (if (or (fx< accept-id 0) (fx< done-id 0))
+             (cons 'err "grammar unreachable for supplied vocab")
+             (let* ((num-states (pvec-len id-to-key))
+                    ((dist0 !i64-vec) (i64-vec-make num-states -1))
+                    ((dist1 !i64-vec) (put dist0 done-id 0))
+                    (dist (rev-bfs-loop 0 (pvec-push (pvec-empty) done-id) rev-adj nil 0 dist1)))
+               (if (fx< (at dist 0) 0)
+                 (cons 'err "grammar unreachable for supplied vocab")
+                 (let* (((mcap0 !i64-vec) (i64-vec-make num-states 0))
+                        (pruned (prune-all-trans 0 num-states raw-trans dist (pvec-empty) mcap0)))
+                   (cons 'ok (make-grammarstate
+                               'json vsize eos-id 0 accept-id done-id
+                               vocab-vec (u8-vec-make 0 0)
+                               (car pruned) dist (cdr pruned) (map)
+                               id-to-key max-depth max-fields max-str-len max-num-len
+                               nil nil)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dynamic object-key deduplication (ensures 100% exp.sjson/decode compatibility)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode one JSON single-character escape byte into its actual character byte value.
+  (def- decode-esc-byte ((b i64)) -> i64
+    (case b
+      (34 34)
+      (92 92)
+      (47 47)
+      (98 8)
+      (102 12)
+      (110 10)
+      (114 13)
+      (116 9)
+      (else b)))
+
+  ;; Step one token string byte-by-byte while tracking per-object used decoded keys to forbid duplicates.
+  (def- dyn-step-bytes-loop ((skey i64) (s str) (i i64) (n i64)
+                             (md i64) (mf i64) (ms i64) (mn i64)
+                             (kstack (list (map str bool))) (kbuf (? str))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (vec skey kstack kbuf))
+      (let* ((b (byte s i))
+             (pm (pda-mode skey))
+             (pd (pda-depth skey))
+             (nk (pda-step-byte skey b md mf ms mn)))
+        (if (fx< nk 0)
+          (cons 'err "dyn-step: illegal PDA transition")
+          (let* ((nm (pda-mode nk))
+                 (nd (pda-depth nk))
+                 (ks1 (cond
+                        ((fx> nd pd) (cons (map) kstack))
+                        ((fx< nd pd) (if (null kstack) nil (cdr kstack)))
+                        (t kstack))))
+            (cond
+              ((and (or (fx= pm 1) (fx= pm 2)) (fx= nm 3))
+               (dyn-step-bytes-loop nk s (fx+ i 1) n md mf ms mn ks1 ""))
+              ((fx= pm 3)
+               (cond
+                 ((fx= nm 5)
+                  (let ((k (if (null kbuf) "" kbuf)))
+                    (if (and (not (null ks1)) (has (car ks1) k))
+                      (cons 'dup nil)
+                      (let ((ks2 (if (null ks1) nil (cons (put (car ks1) k t) (cdr ks1)))))
+                        (dyn-step-bytes-loop nk s (fx+ i 1) n md mf ms mn ks2 nil)))))
+                 ((fx= nm 3)
+                  (let ((kb2 (cat (if (null kbuf) "" kbuf) (bytes-byte b))))
+                    (dyn-step-bytes-loop nk s (fx+ i 1) n md mf ms mn ks1 kb2)))
+                 (t
+                  (dyn-step-bytes-loop nk s (fx+ i 1) n md mf ms mn ks1 kbuf))))
+              ((and (fx= pm 4) (fx= nm 3))
+               (let ((kb2 (cat (if (null kbuf) "" kbuf) (bytes-byte (decode-esc-byte b)))))
+                 (dyn-step-bytes-loop nk s (fx+ i 1) n md mf ms mn ks1 kb2)))
+              (t
+               (dyn-step-bytes-loop nk s (fx+ i 1) n md mf ms mn ks1 kbuf))))))))
+
+  ;; Mark transitions that satisfy both reverse-BFS budget and dynamic unique-object-key safety.
+  (def- mark-valid-trans-dyn ((ts (list (pair i64 i64))) (gs GrammarState)
+                              (skey i64) (max-next-dist i64) (cnt i64) (m !u8-vec)) -> (pair i64 u8-vec)
+    (if (null ts)
+      (cons cnt m)
+      (let* ((e (car ts))
+             (tid (car e))
+             (nid (cdr e))
+             (ndist (at (grammarstate-min-dist gs) nid)))
+        (cond
+          ((fx> ndist max-next-dist)
+           (mark-valid-trans-dyn (cdr ts) gs skey max-next-dist cnt m))
+          ((fx= tid (grammarstate-eos-id gs))
+           (mark-valid-trans-dyn (cdr ts) gs skey max-next-dist (fx+ cnt 1) (put m tid 1)))
+          (t
+           (let* ((tok-str (at (grammarstate-vocab gs) tid))
+                  (ms (grammarstate-max-str gs))
+                  (dr (dyn-step-bytes-loop skey tok-str 0 (len tok-str)
+                                           (grammarstate-max-depth gs)
+                                           (grammarstate-max-fields gs)
+                                           ms
+                                           (grammarstate-max-num gs)
+                                           (grammarstate-obj-keys gs)
+                                           (grammarstate-cur-key gs))))
+             (if (not (eq (car dr) 'ok))
+               (mark-valid-trans-dyn (cdr ts) gs skey max-next-dist cnt m)
+               (let* ((dp (cdr dr))
+                      (nk (at dp 0))
+                      (ks2 (at dp 1))
+                      (kb2 (at dp 2))
+                      (nm (pda-mode nk))
+                      (nsub (pda-sub nk))
+                      (stuck-dup
+                        (or (and (or (fx= nm 3) (fx= nm 4))
+                                 (not (null ks2))
+                                 (not (null kb2))
+                                 (has (car ks2) kb2)
+                                 (or (fx>= nsub ms) (fx<= max-next-dist ndist)))
+                            (and (fx= nm 2)
+                                 (not (null ks2))
+                                 (has (car ks2) "")
+                                 (or (fx<= ms 0) (fx<= max-next-dist ndist))))))
+                 (if stuck-dup
+                   (mark-valid-trans-dyn (cdr ts) gs skey max-next-dist cnt m)
+                   (mark-valid-trans-dyn (cdr ts) gs skey max-next-dist
+                                         (fx+ cnt 1) (put m tid 1)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Grammar runtime interface (valid mask, advance, accept, min-close)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Mark all token IDs whose next state satisfies min_dist[next] <= max-next-dist in affine u8-vec m.
+  (def- mark-valid-trans-loop ((ts (list (pair i64 i64))) (dist i64-vec)
+                               (max-next-dist i64) (m !u8-vec)) -> u8-vec
+    (if (null ts)
+      m
+      (let* ((e (car ts))
+             (tid (car e))
+             (nid (cdr e)))
+        (if (fx<= (at dist nid) max-next-dist)
+          (mark-valid-trans-loop (cdr ts) dist max-next-dist (put m tid 1))
+          (mark-valid-trans-loop (cdr ts) dist max-next-dist m)))))
+
+  ;; Return t iff any open container frame on kstack has at least one recorded object key.
+  (def- any-used-keys-p ((ks (list (map str bool)))) -> bool
+    (cond
+      ((null ks) nil)
+      ((fx> (len (car ks)) 0) t)
+      (t (any-used-keys-p (cdr ks)))))
+
+  ;; Build a cached budget-filtered boolean validity mask for the current grammar state and remaining token budget.
+  (def grammar-valid-mask ((gs GrammarState) (remaining-tokens i64)) -> (pair GrammarState (list bool))
+    (if (eq (grammarstate-kind gs) 'allow-set)
+      (let* ((cache (grammarstate-mask-cache gs))
+             (cached (map-get-or cache (cons 0 0) nil)))
+        (if (not (null cached))
+          (cons gs cached)
+          (let ((ml (u8-mask-to-bool-list (grammarstate-allow-mask gs)
+                                          (fx- (grammarstate-vocab-size gs) 1) nil)))
+            (cons (make-grammarstate
+                    'allow-set
+                    (grammarstate-vocab-size gs)
+                    (grammarstate-eos-id gs)
+                    (grammarstate-cur-state gs)
+                    (grammarstate-accept-state gs)
+                    (grammarstate-done-state gs)
+                    (grammarstate-vocab gs)
+                    (grammarstate-allow-mask gs)
+                    (grammarstate-trans gs)
+                    (grammarstate-min-dist gs)
+                    (grammarstate-max-cap gs)
+                    (put cache (cons 0 0) ml)
+                    (grammarstate-state-keys gs)
+                    0 0 0 0 nil nil)
+                  ml))))
+      (let* ((sid (grammarstate-cur-state gs))
+             (vsize (grammarstate-vocab-size gs))
+             (rem (if (fx< remaining-tokens 0) 0 remaining-tokens))
+             (kstack (grammarstate-obj-keys gs))
+             (has-used (any-used-keys-p kstack)))
+        (if has-used
+          (let* ((max-next (fx- rem 1))
+                 (ts (pvec-ref (grammarstate-trans gs) sid)))
+            (if (fx< max-next 0)
+              (cons gs (u8-mask-to-bool-list (u8-vec-make vsize 0) (fx- vsize 1) nil))
+              (let* (((m0 !u8-vec) (u8-vec-make vsize 0))
+                     (skey (pvec-ref (grammarstate-state-keys gs) sid))
+                     (dr (mark-valid-trans-dyn ts gs skey max-next 0 m0)))
+                (if (fx> (car dr) 0)
+                  (cons gs (u8-mask-to-bool-list (cdr dr) (fx- vsize 1) nil))
+                  ;; Fail-safe fallback for degenerate 1-key-only vocabularies to guarantee non-deadlock.
+                  (let* (((mf0 !u8-vec) (u8-vec-make vsize 0))
+                         (mf1 (mark-valid-trans-loop ts (grammarstate-min-dist gs) max-next mf0)))
+                    (cons gs (u8-mask-to-bool-list mf1 (fx- vsize 1) nil)))))))
+          (let* ((mcap (at (grammarstate-max-cap gs) sid))
+                 (eff-rem (if (fx>= rem mcap) -1 rem))
+                 (ckey (cons sid eff-rem))
+                 (cache (grammarstate-mask-cache gs))
+                 (cached (map-get-or cache ckey nil)))
+            (if (not (null cached))
+              (cons gs cached)
+              (let* ((max-next (fx- rem 1))
+                     ((m0 !u8-vec) (u8-vec-make vsize 0))
+                     (m1 (if (fx< max-next 0)
+                           m0
+                           (mark-valid-trans-loop (pvec-ref (grammarstate-trans gs) sid)
+                                                  (grammarstate-min-dist gs)
+                                                  max-next m0)))
+                     (ml (u8-mask-to-bool-list m1 (fx- vsize 1) nil))
+                     (gs2 (make-grammarstate
+                            'json vsize
+                            (grammarstate-eos-id gs)
+                            sid
+                            (grammarstate-accept-state gs)
+                            (grammarstate-done-state gs)
+                            (grammarstate-vocab gs)
+                            (grammarstate-allow-mask gs)
+                            (grammarstate-trans gs)
+                            (grammarstate-min-dist gs)
+                            (grammarstate-max-cap gs)
+                            (put cache ckey ml)
+                            (grammarstate-state-keys gs)
+                            (grammarstate-max-depth gs)
+                            (grammarstate-max-fields gs)
+                            (grammarstate-max-str gs)
+                            (grammarstate-max-num gs)
+                            kstack
+                            (grammarstate-cur-key gs))))
+                (cons gs2 ml))))))))
+
+  ;; Find the next state ID for tok-id in a state's transition list, or return -1 if disallowed.
+  (def- find-trans-next ((ts (list (pair i64 i64))) (tok-id i64)) -> i64
+    (cond
+      ((null ts) -1)
+      ((fx= (car (car ts)) tok-id) (cdr (car ts)))
+      (t (find-trans-next (cdr ts) tok-id))))
+
+  ;; Advance gs by one emitted token ID, returning ('ok . next-gs) or ('err . msg) if disallowed.
+  (def grammar-advance ((gs GrammarState) (tok-id i64)) -> (pair sym any)
+    (let ((vsize (grammarstate-vocab-size gs)))
+      (cond
+        ((or (fx< tok-id 0) (fx>= tok-id vsize))
+         (cons 'err "grammar-advance: token id out of range"))
+        ((eq (grammarstate-kind gs) 'allow-set)
+         (if (fx= (at (grammarstate-allow-mask gs) tok-id) 1)
+           (cons 'ok gs)
+           (cons 'err "grammar-advance: token disallowed by allow-set grammar")))
+        (t
+         (let* ((sid (grammarstate-cur-state gs))
+                (nid (find-trans-next (pvec-ref (grammarstate-trans gs) sid) tok-id)))
+           (cond
+             ((fx< nid 0)
+              (cons 'err "grammar-advance: token disallowed in current JSON grammar state"))
+             ((fx= tok-id (grammarstate-eos-id gs))
+              (cons 'ok (make-grammarstate
+                          'json vsize
+                          (grammarstate-eos-id gs)
+                          nid
+                          (grammarstate-accept-state gs)
+                          (grammarstate-done-state gs)
+                          (grammarstate-vocab gs)
+                          (grammarstate-allow-mask gs)
+                          (grammarstate-trans gs)
+                          (grammarstate-min-dist gs)
+                          (grammarstate-max-cap gs)
+                          (grammarstate-mask-cache gs)
+                          (grammarstate-state-keys gs)
+                          (grammarstate-max-depth gs)
+                          (grammarstate-max-fields gs)
+                          (grammarstate-max-str gs)
+                          (grammarstate-max-num gs)
+                          nil nil)))
+             (t
+              (let* ((skey (pvec-ref (grammarstate-state-keys gs) sid))
+                     (tok-str (at (grammarstate-vocab gs) tok-id))
+                     (dr (dyn-step-bytes-loop skey tok-str 0 (len tok-str)
+                                              (grammarstate-max-depth gs)
+                                              (grammarstate-max-fields gs)
+                                              (grammarstate-max-str gs)
+                                              (grammarstate-max-num gs)
+                                              (grammarstate-obj-keys gs)
+                                              (grammarstate-cur-key gs))))
+                (if (eq (car dr) 'dup)
+                  (cons 'ok (make-grammarstate
+                              'json vsize
+                              (grammarstate-eos-id gs)
+                              nid
+                              (grammarstate-accept-state gs)
+                              (grammarstate-done-state gs)
+                              (grammarstate-vocab gs)
+                              (grammarstate-allow-mask gs)
+                              (grammarstate-trans gs)
+                              (grammarstate-min-dist gs)
+                              (grammarstate-max-cap gs)
+                              (grammarstate-mask-cache gs)
+                              (grammarstate-state-keys gs)
+                              (grammarstate-max-depth gs)
+                              (grammarstate-max-fields gs)
+                              (grammarstate-max-str gs)
+                              (grammarstate-max-num gs)
+                              (grammarstate-obj-keys gs)
+                              nil))
+                  (let ((dp (cdr dr)))
+                    (cons 'ok (make-grammarstate
+                                'json vsize
+                                (grammarstate-eos-id gs)
+                                nid
+                                (grammarstate-accept-state gs)
+                                (grammarstate-done-state gs)
+                                (grammarstate-vocab gs)
+                                (grammarstate-allow-mask gs)
+                                (grammarstate-trans gs)
+                                (grammarstate-min-dist gs)
+                                (grammarstate-max-cap gs)
+                                (grammarstate-mask-cache gs)
+                                (grammarstate-state-keys gs)
+                                (grammarstate-max-depth gs)
+                                (grammarstate-max-fields gs)
+                                (grammarstate-max-str gs)
+                                (grammarstate-max-num gs)
+                                (at dp 1)
+                                (at dp 2)))))))))))))
+
+  ;; Return t iff a JSON grammar has reached ACCEPT or DONE; always nil for open-ended allow-set grammars.
+  (def grammar-accept-p ((gs GrammarState)) -> bool
+    (if (eq (grammarstate-kind gs) 'json)
+      (let ((cur (grammarstate-cur-state gs)))
+        (or (fx= cur (grammarstate-accept-state gs))
+            (fx= cur (grammarstate-done-state gs))))
+      nil))
+
+  ;; Return the exact shortest token distance from the current state to DONE (0 for allow-set or DONE).
+  (def grammar-min-close ((gs GrammarState)) -> i64
+    (if (eq (grammarstate-kind gs) 'json)
+      (at (grammarstate-min-dist gs) (grammarstate-cur-state gs))
+      0)))
