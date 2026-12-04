@@ -3780,7 +3780,10 @@ function xatP4gRun(argv, stdinStr, wantRc, toks, label) {
   }
 }
 
-/** Verify stack overflow cleanly raises `LispError: Stack overflow` across -O1, -O2, GC64K, JIT, actors, pool workers, and message codec. */
+/**
+ * Verify stack overflow cleanly raises `LispError: Stack overflow` across -O1, -O2, GC64K, JIT, actors and pool workers, and
+ * that the message codec rejects a 3M-deep message cleanly (rc 1, `Unserializable message value`: 256-level depth cap).
+ */
 /** @caps !exec */
 function xatP4gStack(comp, bin1, bin2, lp) {
   return xatFirstErr([
@@ -3791,8 +3794,8 @@ function xatP4gStack(comp, bin1, bin2, lp) {
     xatP4gRun([comp, "--jit-aln", lp, "--call", "so-run"], "", 1n, ["LispError: Stack overflow", "  at so-deep"], "Phase4 stack overflow JIT"),
     xatP4gRun([bin1, "--call", "so-actor"], "", 0n, ["down"], "Phase4 stack overflow actor thread (actor dies alone, monitor gets down)"),
     xatP4gRun([bin1, "--call", "so-pool"], "", 1n, ["LispError: Stack overflow"], "Phase4 stack overflow pool thread"),
-    xatP4gRun([bin1, "--call", "so-send"], "", 1n, ["LispError: Stack overflow"], "Phase4 stack overflow message codec"),
-    xatP4gRun([comp, "--jit-aln", lp, "--call", "so-send"], "", 1n, ["LispError: Stack overflow"], "Phase4 stack overflow message codec JIT")
+    xatP4gRun([bin1, "--call", "so-send"], "", 1n, ["LispError: Unserializable message value"], "Phase4 deep message codec"),
+    xatP4gRun([comp, "--jit-aln", lp, "--call", "so-send"], "", 1n, ["LispError: Unserializable message value"], "Phase4 deep message codec JIT")
   ]);
 }
 
@@ -9591,7 +9594,7 @@ function xatP12SbSrc() {
       "      (and (p12-sb-ok s-map) (and (fx= (get (at s-map 1) 'a) 10) (fx= (get (at s-map 1) 'b) 20)))",
       "      (p12-sb-err s-spwn)",
       "      (p12-sb-err-loop 8)",
-      "      (and (p12-sb-err s-dag-err) (equal (at s-dag-err 1) \"Sandbox runtime error\"))",
+      "      (and (p12-sb-err s-dag-err) (equal (at s-dag-err 1) \"Sandbox memory limit exceeded\"))",
       "      (and (p12-sb-ok s-dag-ret) (and (eq (car (at s-dag-ret 1)) (cdr (at s-dag-ret 1))) (and (p12-sb-err s-oom-ret) (equal (at s-oom-ret 1) \"Sandbox memory limit exceeded\"))))",
       "      (and (p12-sb-err s-stk) (equal (at s-stk 1) \"Sandbox stack limit exceeded\"))",
       "      (and (p12-sb-err s-act-stk) (equal (at s-act-stk 1) \"Sandbox stack limit exceeded\"))",
@@ -10178,7 +10181,7 @@ function xatSecSandboxSrc() {
       "    (list r ms)))",
       "(def sec-fast-err (tr m) (and (sec-err (car tr) m) (< (car (cdr tr)) 2000)))",
       "(def sec-fast-ok (tr v) (and (sec-ok-val (car tr) v) (< (car (cdr tr)) 2000)))",
-      "(def sec-fast-clo (tr) (and (sec-err (car tr) \"Cannot return closure from JIT/sandbox\\n\") (< (car (cdr tr)) 2000)))",
+      "(def sec-fast-clo (tr) (and (sec-err (car tr) \"JIT function cannot return closure\") (< (car (cdr tr)) 2000)))",
       "(def sec-capbody (n) (list 'let (sec-binds n nil) (list 'len (list 'funcall (list 'lambda '() (cons 'list (sec-vars n nil)))))))",
       "(def sec-calls (n acc) (if (<= n 0) acc (sec-calls (- n 1) (cons (list (sec-an n)) acc))))",
       "(def sec-worker (parent) (!actors !jit) (send parent (sec-rec)))",
@@ -10232,7 +10235,7 @@ function xatSecSandboxSrc() {
       "      (sec-err r-rec \"Sandbox stack limit exceeded\")",
       "      (sec-ok-val r-ok 18)",
       "      (sec-err r-vec \"Sandbox stack limit exceeded\")",
-      "      (sec-err r-send \"Sandbox stack limit exceeded\")",
+      "      (sec-err r-send \"Unserializable message value\\n\")",
       "      (sec-err r-src \"Sandbox source too large (list nesting > 256, > 2048 elements per list or > 10000 in total)\")",
       "      (sec-err r-wide \"Sandbox source too large (list nesting > 256, > 2048 elements per list or > 10000 in total)\")",
       "      (sec-ok-val r-src-ok 100)",
@@ -13384,7 +13387,10 @@ function xatCheckP15a(comp, td) {
   }
 }
 
-/** Phase 16B: verify `$f64` ABI + SRA parity and assert -O2 cuts `p15b-f64-only` `ALLOC_BYTES` by >10x vs -O1. */
+/**
+ * Phase 16B: verify `$f64` ABI + SRA parity and assert -O2 keeps `p15b-f64-only` `ALLOC_BYTES` under a tenth of the
+ * boxed baseline (the larger of -O1 and 50000 B, ~16 B per boxed f64 over 3000 iterations; AIR -O1 may already unbox).
+ */
 /** @caps (!io !fs !exec) */
 function xatCheckP15b(comp, td) {
   const exp = "(3000 2050 (12 30 123 600 12 15 12 20 t) 32400 (t -2 4 4 9 4 9))";
@@ -13403,7 +13409,7 @@ function xatCheckP15b(comp, td) {
       const [e2, _g2, ab2, _o2, _er2] = xatRunEnvStats(bp2, ["--call", "p15b-f64-only"], "Phase15B -O2 f64abi alloc");
       if ((!(e2 === null))) {
         return [e2, 0n];
-      } else if (((ab1 < 50000n) || (al_wrap((ab2 * 10n)) >= ab1))) {
+      } else if ((al_wrap((ab2 * 10n)) >= ((ab1 > 50000n) ? ab1 : 50000n))) {
         return [("Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=" + String(ab1) + " vs O2 ALLOC_BYTES=" + String(ab2)), 0n];
       } else {
         return [null, gc];
@@ -17638,10 +17644,10 @@ function xatRunPhase20(cfg, td) {
       xatExpectFailTokens([
         "/bin/sh",
         "-c",
-        "ulimit -v 2000000; exec \"$0\" \"$@\"",
+        "ulimit -v 200000; exec \"$0\" \"$@\"",
         bp1,
         "--gc-size",
-        "3000000000",
+        "300000000",
         "--call",
         "p20-chain"
       ], ["cannot map the GC heap"], "Phase20 --gc-size mmap failure is a clean error")
@@ -17675,7 +17681,7 @@ function xatP21Src() {
       "(def p21-fuel-len () !jit (xa-jit-sandbox (p21-sb-body '(len (bld 0 300 (map)))) \"e\" nil \"none\" 100000000 1000))",
       "(def p21-fuel-keys () !jit (xa-jit-sandbox (p21-sb-body '(len (map-keys (bld 0 300 (map))))) \"e\" nil \"none\" 100000000 1000))",
       "(def p21-mem-len () !jit (xa-jit-sandbox (p21-sb-body '(len (bld 0 300 (map)))) \"e\" nil \"none\" 150000 10000000))",
-      "(def p21-mem-keys () !jit (xa-jit-sandbox (p21-sb-body '(len (map-keys (bld 0 300 (map))))) \"e\" nil \"none\" 150000 10000000))",
+      "(def p21-mem-keys () !jit (xa-jit-sandbox (p21-sb-body '(let ((m (bld 0 300 (map)))) (+ (len (map-keys m)) (len (map-keys m)) (len (map-keys m)) (len (map-keys m))))) \"e\" nil \"none\" 150000 10000000))",
       "(def p21-sb-shadow () !jit (xa-jit-sandbox '((def reverse (l) nil) (def get (m k) 0) (def e () (map-keys (map \"b\" 1 \"a\" 2 \"c\" 3)))) \"e\" nil \"none\" 10000000 1000000))",
       "(def p21-fuel-sort () !jit (xa-jit-sandbox (p21-sb-body '(len (map-keys (bld 0 300 (map))))) \"e\" nil \"none\" 100000000 4000))",
       "(def p21-fuel-sort-ok () !jit (xa-jit-sandbox (p21-sb-body '(len (map-keys (bld 0 300 (map))))) \"e\" nil \"none\" 100000000 20000))",

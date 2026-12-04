@@ -301,7 +301,13 @@ def acr_supervisor__sup_loop[E](parent: Pid, strategy: str, children: list[AcrSu
         dead_pid = nth(1, msg)
         reason = nth(2, msg)
         entry = (acr_supervisor__sup_find_child(children, dead_pid) if al_truthy(pidp(dead_pid)) else None)
-        if ((entry is None) or (not al_truthy(pidp(dead_pid)))):
+        if (al_truthy(pidp(dead_pid)) and al_equal(dead_pid, parent)):
+            acr_supervisor__sup_kill_all(reverse(children))
+            if al_eq(reason, sym("normal")):
+                return sym("parent-exit")
+            else:
+                raise RuntimeError(("supervisor: parent exited: " + str(reason)))
+        elif ((entry is None) or (not al_truthy(pidp(dead_pid)))):
             return acr_supervisor__sup_loop(parent, strategy, children, restart_ts, max_restarts, max_seconds)
         elif al_eq(reason, sym("normal")):
             send(parent, [sym("child-done"), al_at(entry, 1), dead_pid])

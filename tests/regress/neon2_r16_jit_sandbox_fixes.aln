@@ -1,0 +1,107 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; Neon-2 R16: verify (1) defmacro batch-halving OOM retry under --jit-aln does not unmap jit_buf via
+;; TC+88 (UAF SIGSEGV), (2) Tier-2 xa-jit-sandbox-isolated wire codec round-trips boolean t, f64, and
+;; raw-f64/raw-i64 structs in sync with rt_w2p_validate_wire, (3) Tier-1 xa-jit-sandbox maps compound
+;; DAG-bomb (error obj) straight to "Sandbox runtime error", and (4) the persistent AF_UNIX compile
+;; daemon ignores truncated "(quit)" frames without LF.
+
+;; Build source for a --jit-aln program whose defmacro hits 64 MiB batch OOM and succeeds on half-batch retry.
+(def- r16-defmacro-retry-src ()
+  (string-join
+    (list
+      "(defmacro heavy-const (v)"
+      "  (let* ((s \"0123456789abcdef\")"
+      "         (s (cat s s)) (s (cat s s)) (s (cat s s)) (s (cat s s))"
+      "         (s (cat s s)) (s (cat s s)) (s (cat s s)) (s (cat s s))"
+      "         (s (cat s s)) (s (cat s s)) (s (cat s s)) (s (cat s s))"
+      "         (s (cat s s)) (s (cat s s)) (s (cat s s)) (s (cat s s))"
+      "         (s (cat s s)) (s (cat s s)) (s (cat s s)) (s (cat s s)))"
+      "    (if (> (len s) 0) v 0)))"
+      "(def f1 () (heavy-const 10))"
+      "(def f2 () (heavy-const 20))"
+      "(def f3 () (heavy-const 30))"
+      "(def main () (+ (f1) (f2) (f3)))")
+    "\n"))
+
+;; Build source for the --jit-aln Tier-1 / Tier-2 sandbox wire-codec & DAG-error regression driver.
+(def- r16-sb-driver-src ()
+  (string-join
+    (list
+      "(def run-r16 () !jit"
+      "  (let* ((iso-t (xa-jit-sandbox-isolated '((def f () t)) \"f\" nil \"none\" 1048576 10000 5000))"
+      "         (iso-lst (xa-jit-sandbox-isolated '((def f (x) (list t nil (= x 5) (> x 3) (f64 3.5))))"
+      "                    \"f\" '(5) \"none\" 1048576 10000 5000))"
+      "         (iso-rf (xa-jit-sandbox-isolated"
+      "                   '((struct p (x f64) (y f64)) (def f () (make-p (f64 1.5) (f64 2.5))))"
+      "                   \"f\" nil \"none\" 1048576 10000 5000))"
+      "         (iso-ri (xa-jit-sandbox-isolated"
+      "                   '((struct q (a i64) (b i64)) (def f () (make-q 10 20)))"
+      "                   \"f\" nil \"none\" 1048576 10000 5000))"
+      "         (sb-dag (xa-jit-sandbox"
+      "                   '((def mk () (let* ((a (cons 1 1)) (a (cons a a)) (a (cons a a)) (a (cons a a))"
+      "                                       (a (cons a a)) (a (cons a a)) (a (cons a a)) (a (cons a a))"
+      "                                       (a (cons a a)) (a (cons a a)) (a (cons a a)) (a (cons a a))"
+      "                                       (a (cons a a)) (a (cons a a)) (a (cons a a)) (a (cons a a))"
+      "                                       (a (cons a a)) (a (cons a a)) (a (cons a a)) (a (cons a a))"
+      "                                       (a (cons a a)) (a (cons a a)) (a (cons a a)) (a (cons a a)))"
+      "                                  (error a))))"
+      "                   \"mk\" nil \"none\" 8192 200))"
+      "         (sb-str (xa-jit-sandbox '((def mk () (error \"sb-msg\"))) \"mk\" nil \"none\" 65536 1000))"
+      "         (sb-num (xa-jit-sandbox '((def mk () (error 42))) \"mk\" nil \"none\" 65536 1000)))"
+      "    (list"
+      "      (and (vecp iso-t) (eq (at iso-t 0) 'ok) (eq (at iso-t 1) t))"
+      "      (and (vecp iso-lst) (eq (at iso-lst 0) 'ok)"
+      "           (equal (at iso-lst 1) (list t nil t t (f64 3.5))))"
+      "      (and (vecp iso-rf) (eq (at iso-rf 0) 'ok)"
+      "           (equal (f64->str (at (at iso-rf 1) 1)) \"1.5\")"
+      "           (equal (f64->str (at (at iso-rf 1) 2)) \"2.5\"))"
+      "      (and (vecp iso-ri) (eq (at iso-ri 0) 'ok)"
+      "           (fx= (at (at iso-ri 1) 1) 10)"
+      "           (fx= (at (at iso-ri 1) 2) 20))"
+      "      (and (vecp sb-dag) (eq (at sb-dag 0) 'err) (equal (at sb-dag 1) \"Sandbox runtime error\"))"
+      "      (and (vecp sb-str) (eq (at sb-str 0) 'err) (equal (at sb-str 1) \"sb-msg\"))"
+      "      (and (vecp sb-num) (eq (at sb-num 0) 'err) (equal (at sb-num 1) \"42\")))))")
+    "\n"))
+
+;; Build source for a --jit-aln probe verifying the AF_UNIX compile daemon rejects truncated "(quit)".
+(def- r16-daemon-probe-src ()
+  (string-join
+    (list
+      "(def probe (sock) !net"
+      "  (let* ((c1 (unix-connect sock))"
+      "         (_w1 (unix-write-bounded c1 \"(quit)\" 1000))"
+      "         (_cl1 (unix-close c1))"
+      "         (c2 (unix-connect sock))"
+      "         (_w2 (unix-write-bounded c2 (cat \"(ping)\" (bytes-byte 10)) 1000))"
+      "         (r2 (unix-read-line-bounded c2 64 2000))"
+      "         (_cl2 (unix-close c2)))"
+      "    r2))")
+    "\n"))
+
+;; Run all 4 Neon-2 R16 JIT, sandbox, and daemon regressions and return their compact verdict tuple.
+(def main () (!io !fs !exec)
+  (let* ((tag (str (sys-time-ns)))
+         (f-mac (cat "/tmp/alien_r16_mac_" tag ".aln"))
+         (f-sb (cat "/tmp/alien_r16_sb_" tag ".aln"))
+         (f-dp (cat "/tmp/alien_r16_dp_" tag ".aln"))
+         (ddir (cat "/tmp/alien_r16_dm_" tag))
+         (_w1 (write-file f-mac (r16-defmacro-retry-src)))
+         (_w2 (write-file f-sb (r16-sb-driver-src)))
+         (_w3 (write-file f-dp (r16-daemon-probe-src)))
+         (r-mac (sys-exec (list "./build/alien-compiler" "--jit-aln" f-mac "--call" "main") ""))
+         (r-sb (sys-exec (list "./build/alien-compiler" "--jit-aln" f-sb "--call" "run-r16") ""))
+         (r-sb-gc (sys-exec (list "./build/alien-compiler" "--gc-size" "65536" "--jit-aln" f-sb "--call" "run-r16") ""))
+         (r-ds (sys-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "--daemon-start" "--daemon-dir" ddir) ""))
+         (r-dp (if (fx= (car r-ds) 0)
+                 (sys-exec (list "./build/alien-compiler" "--jit-aln" f-dp "--call" "probe" "--arg" (cat ddir "/alien.sock")) "")
+                 (list 1 "" "daemon-start failed")))
+         (_stop (sys-exec (list "./build/alien" "--daemon-stop" "--daemon-dir" ddir) ""))
+         (_rm (sys-exec (list "/bin/rm" "-rf" ddir) ""))
+         (_u1 (sys-unlink f-mac))
+         (_u2 (sys-unlink f-sb))
+         (_u3 (sys-unlink f-dp)))
+    (list
+      (and (fx= (car r-mac) 0) (equal (cadr r-mac) "60\n"))
+      (and (fx= (car r-sb) 0) (equal (cadr r-sb) "(t t t t t t t)\n"))
+      (and (fx= (car r-sb-gc) 0) (equal (cadr r-sb-gc) "(t t t t t t t)\n"))
+      (and (fx= (car r-dp) 0) (equal (cadr r-dp) "\"PONG\"\n")))))

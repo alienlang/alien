@@ -19954,7 +19954,9 @@ xa_be_x64_lv_call_use_mask(Tgt, CallArityM) ->
     end.
 
 %% Compute the 17-bit liveness mask (bits 0..15 = GPRs, bit 16 = RFLAGS) immediately BEFORE `ins` given `live` after.
-%% Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176.
+%% Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176. A call also
+%% reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
+%% dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.
 xa_be_x64_lv_step(Ins, Live, LblToBid, LiveInM, CallArityM, RetMask) ->
     Op = al_car(Ins),
     case Op of
@@ -19992,9 +19994,9 @@ xa_be_x64_lv_step(Ins, Live, LblToBid, LiveInM, CallArityM, RetMask) ->
         9 -> Tgt_2 = al_nth(1, Ins),
         case (Tgt_2 =:= "rt_tail_guard_chk") of
             true -> 65535;
-            false -> ((Live band 61496) bor xa_be_x64_lv_call_use_mask(Tgt_2, CallArityM))
+            false -> ((Live band 61496) bor (49160 bor xa_be_x64_lv_call_use_mask(Tgt_2, CallArityM)))
         end;
-        59 -> ((Live band 61496) bor (14326 bor al_wrap((1 bsl (al_nth(1, Ins) band 63)))));
+        59 -> ((Live band 61496) bor (63486 bor al_wrap((1 bsl (al_nth(1, Ins) band 63)))));
         1 -> ((Live band (131071 bxor al_wrap((1 bsl (al_nth(1, Ins) band 63))))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
         AlCase_4 when AlCase_4 =:= 2; AlCase_4 =:= 14; AlCase_4 =:= 38; AlCase_4 =:= 135; AlCase_4 =:= 143 -> ((Live band (131071 bxor al_wrap((1 bsl (al_nth(1, Ins) band 63))))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
         AlCase_5 when AlCase_5 =:= 3; AlCase_5 =:= 39; AlCase_5 =:= 136; AlCase_5 =:= 144 -> (Live bor (al_wrap((1 bsl (al_nth(1, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))));
@@ -20045,7 +20047,8 @@ xa_be_x64_lv_step(Ins, Live, LblToBid, LiveInM, CallArityM, RetMask) ->
     end.
 
 %% Summarize a straight-line basic-block body (reversed, excluding trailing terminator) in one O(|blk|) pass,
-%% returning a packed fixnum `(fxor blk-use (fxshl blk-kill 17))` for O(1)-per-block fixpoint iteration.
+%% returning a packed fixnum `(fxor blk-use (fxshl blk-kill 17))` for O(1)-per-block fixpoint iteration (calls read
+%% the GC root registers exactly as in xa-be-x64-lv-step).
 xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM) ->
     case (RevBody =:= nil orelse RevBody =:= []) of
         true -> (U bor al_wrap((K bsl 17)));
@@ -20061,14 +20064,14 @@ xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM) ->
                     false ->
                         xa_be_x64_lv_body_ud(
                             Rem,
-                            ((U band 61496) bor xa_be_x64_lv_call_use_mask(Tgt, CallArityM)),
+                            ((U band 61496) bor (49160 bor xa_be_x64_lv_call_use_mask(Tgt, CallArityM))),
                             (K bor 69575),
                             CallArityM
                         )
                 end;
                 59 -> xa_be_x64_lv_body_ud(
                     Rem,
-                    ((U band 61496) bor (14326 bor al_wrap((1 bsl (al_nth(1, Ins) band 63))))),
+                    ((U band 61496) bor (63486 bor al_wrap((1 bsl (al_nth(1, Ins) band 63))))),
                     (K bor 69575),
                     CallArityM
                 );

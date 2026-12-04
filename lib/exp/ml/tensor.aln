@@ -942,7 +942,7 @@
          (let* ((rows (if (pairp attrs) (car attrs) (car (tensor-shape x)))))
            (realize-with-pvec x (eval-scatter-add (car ins) (car (cdr ins)) rows))))
         ((eq op 'concat)
-         (realize-with-pvec x (eval-concat ins (car attrs))))
+         (realize-with-pvec x (if (fx= (tensor-numel x) 0) (pvec-empty) (eval-concat ins (car attrs)))))
         ((eq op 'tril-mask)
          (let* ((s (if (pairp attrs) (car attrs) (car (tensor-shape x)))))
            (realize-with-pvec x (eval-tril-mask-loop 0 0 s (num/f64-ninf) (pvec-empty)))))

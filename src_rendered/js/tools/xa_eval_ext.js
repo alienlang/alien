@@ -5240,11 +5240,6 @@ function xaeValidateExprTypes(expr, smap, tpset, effset) {
       } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
         if (pairp(args)) {
           xaeParseLambdaBindParams(head(args), hn, smap, tpset, effset);
-          if ((xaeProperListLenLoop(head(args), 0n) > 8n)) {
-            xaeRaise("air-lower: mv-let/bind exceeds max 8 values");
-          } else {
-            true;
-          }
           return xaeValidateExprsTypes(tail(args), smap, tpset, effset);
         } else {
           return true;

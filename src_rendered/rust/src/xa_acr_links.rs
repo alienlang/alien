@@ -42,7 +42,7 @@ pub fn xa_acr_links_routines() -> Val {
             "rt_acr_otp_link_remove_locked",
             vec![vec![sym("act"), sym("i64")], vec![sym("peer"), sym("i64")]],
             sym("->"),
-            None,
+            vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("let"),
@@ -69,13 +69,14 @@ pub fn xa_acr_links_routines() -> Val {
                                 ],
                                 vec![sym("call-void"), "rt_w2p_mon_free", sym("cur")],
                                 vec![sym("call-void"), "rt_acr_desc_release", sym("peer")],
-                                vec![sym("ret")]
+                                vec![sym("ret"), 1]
                             ]
                         ],
                         vec![sym("set!"), sym("prev"), sym("cur")],
                         vec![sym("set!"), sym("cur"), sym("nxt")]
                     ]
-                ]
+                ],
+                vec![sym("ret"), 0]
             ]
         ],
         vec![
@@ -115,7 +116,8 @@ pub fn xa_acr_links_routines() -> Val {
                         vec![
                             vec![sym("mlk"), sym("i64"), vec![sym("+"), sym("target"), 64]],
                             vec![sym("w"), sym("i64"), 0],
-                            vec![sym("need_wake"), sym("i64"), 0]
+                            vec![sym("need_wake"), sym("i64"), 0],
+                            vec![sym("marked"), sym("i64"), 0]
                         ],
                         vec![sym("call-void"), "rt_spin_lock", sym("mlk")],
                         vec![
@@ -124,6 +126,7 @@ pub fn xa_acr_links_routines() -> Val {
                             vec![
                                 sym("progn"),
                                 vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 192, 2],
+                                vec![sym("set!"), sym("marked"), 1],
                                 vec![
                                     sym("set!"),
                                     sym("widx"),
@@ -182,6 +185,11 @@ pub fn xa_acr_links_routines() -> Val {
                             sym("if"),
                             vec![sym("!="), sym("need_wake"), 0],
                             vec![sym("sys-void"), sym("futex"), vec![sym("+"), sym("w"), 32], 129, 1, 0, 0, 0]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), sym("marked"), 0],
+                            vec![sym("call-void"), "rt_acr_reactor_cancel_actor", sym("target")]
                         ]
                     ]
                 ]
@@ -527,10 +535,23 @@ pub fn xa_acr_links_routines() -> Val {
                                     ],
                                     vec![sym("call-void"), "rt_spin_lock", sym("lo_lk")],
                                     vec![sym("call-void"), "rt_spin_lock", sym("hi_lk")],
-                                    vec![sym("call-void"), "rt_acr_otp_link_remove_locked", sym("self_act"), sym("target")],
-                                    vec![sym("call-void"), "rt_acr_otp_link_remove_locked", sym("target"), sym("self_act")],
-                                    vec![sym("call-void"), "rt_spin_unlock", sym("hi_lk")],
-                                    vec![sym("call-void"), "rt_spin_unlock", sym("lo_lk")]
+                                    vec![
+                                        sym("let"),
+                                        vec![
+                                            vec![
+                                                sym("_r1"),
+                                                sym("i64"),
+                                                vec![sym("call"), "rt_acr_otp_link_remove_locked", sym("self_act"), sym("target")]
+                                            ],
+                                            vec![
+                                                sym("_r2"),
+                                                sym("i64"),
+                                                vec![sym("call"), "rt_acr_otp_link_remove_locked", sym("target"), sym("self_act")]
+                                            ]
+                                        ],
+                                        vec![sym("call-void"), "rt_spin_unlock", sym("hi_lk")],
+                                        vec![sym("call-void"), "rt_spin_unlock", sym("lo_lk")]
+                                    ]
                                 ]
                             ],
                             vec![
@@ -579,7 +600,7 @@ pub fn xa_acr_links_routines() -> Val {
             vec![vec![sym("target_pid_val"), sym("val")], vec![sym("reason_val"), sym("val")]],
             sym("->"),
             vec![sym("val")],
-            vec![sym("call-void"), "rt_w1s_chk_cap", 64],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 32],
             vec![
                 sym("let"),
                 vec![vec![sym("wp"), sym("i64"), vec![sym("val->i64"), sym("target_pid_val")]]],
@@ -765,16 +786,41 @@ pub fn xa_acr_links_routines() -> Val {
                                             vec![
                                                 sym("progn"),
                                                 vec![
-                                                    sym("set!"),
-                                                    sym("delivered"),
-                                                    vec![sym("call"), "rt_acr_deliver_msg", sym("dst"), sym("enc"), 0]
+                                                    sym("if"),
+                                                    vec![sym("!="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("dst")], 184], 0],
+                                                    vec![
+                                                        sym("set!"),
+                                                        sym("delivered"),
+                                                        vec![sym("call"), "rt_acr_deliver_msg", sym("dst"), sym("enc"), 0]
+                                                    ],
+                                                    vec![
+                                                        sym("if"),
+                                                        vec![sym("=="), sym("is_norm"), 0],
+                                                        vec![
+                                                            sym("if"),
+                                                            vec![
+                                                                sym("and"),
+                                                                vec![sym("=="), sym("dst"), sym("self_act")],
+                                                                vec![sym(">="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("dst")], 8], 0]
+                                                            ],
+                                                            vec![
+                                                                sym("progn"),
+                                                                vec![sym("call-void"), "rt_w2p_msg_free", sym("enc")],
+                                                                vec![sym("set!"), sym("enc"), 0],
+                                                                vec![sym("call-void"), "rt_acr_desc_release", sym("dst")],
+                                                                vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_msg_killed"]],
+                                                                vec![sym("ret"), vec![sym("true")]]
+                                                            ],
+                                                            vec![sym("call-void"), "rt_acr_otp_force_exit", sym("dst")]
+                                                        ]
+                                                    ]
                                                 ],
                                                 vec![sym("call-void"), "rt_acr_desc_release", sym("dst")]
                                             ]
                                         ],
                                         vec![
                                             sym("if"),
-                                            vec![sym("<="), sym("delivered"), 0],
+                                            vec![sym("and"), vec![sym("!="), sym("enc"), 0], vec![sym("<="), sym("delivered"), 0]],
                                             vec![sym("call-void"), "rt_w2p_msg_free", sym("enc")]
                                         ]
                                     ]
@@ -845,11 +891,16 @@ pub fn xa_acr_links_routines() -> Val {
                                     sym("let"),
                                     vec![
                                         vec![sym("plk"), sym("i64"), vec![sym("+"), sym("peer"), 64]],
+                                        vec![sym("removed"), sym("i64"), 0],
                                         vec![sym("palive"), sym("i64"), 0],
                                         vec![sym("ptrap"), sym("i64"), 0]
                                     ],
                                     vec![sym("call-void"), "rt_spin_lock", sym("plk")],
-                                    vec![sym("call-void"), "rt_acr_otp_link_remove_locked", sym("peer"), sym("dying_act")],
+                                    vec![
+                                        sym("set!"),
+                                        sym("removed"),
+                                        vec![sym("call"), "rt_acr_otp_link_remove_locked", sym("peer"), sym("dying_act")]
+                                    ],
                                     vec![
                                         sym("set!"),
                                         sym("palive"),
@@ -863,7 +914,7 @@ pub fn xa_acr_links_routines() -> Val {
                                     vec![sym("call-void"), "rt_spin_unlock", sym("plk")],
                                     vec![
                                         sym("if"),
-                                        vec![sym("!="), sym("palive"), 0],
+                                        vec![sym("and"), vec![sym("!="), sym("removed"), 0], vec![sym("!="), sym("palive"), 0]],
                                         vec![
                                             sym("if"),
                                             vec![sym("!="), sym("ptrap"), 0],
@@ -897,7 +948,7 @@ pub fn xa_acr_links_routines() -> Val {
 pub fn xa_acr_links_expected_sigs() -> Val {
     vec![
         vec!["rt_acr_otp_link_has_locked", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_otp_link_remove_locked", vec!["i64", "i64"], None],
+        vec!["rt_acr_otp_link_remove_locked", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_otp_force_exit", vec!["i64"], None],
         vec!["rt_acr_otp_deliver_exit_sym", vec!["i64", "i64", "i64"], None],
         vec!["rt_acr_link", vec!["val"], vec!["val"]],

@@ -549,12 +549,13 @@
 ;; of the new registration generation are delivered after every reuse.
 (def- phase-recycle () (!io !fs !actors)
   (let ((me (self)))
-    (spawn recycler (list me 8 100))
-    (spawn recycler (list me 8 100))
-    (spawn recycler (list me 8 100))
+    (spawn recycler (list me 8 300))
+    (spawn recycler (list me 8 300))
+    (spawn recycler (list me 8 300))
     (let ((worst (await-recyclers 3 0)))
-      ;; A spinning 100 ms read burns about 10 process ticks; a sleeping one 0 to 2.
-      (assert-ok (cat "recycle: idle reads sleep (worst " (str worst) " ticks)") (fx< worst 6))
+      ;; A spinning 300 ms read burns about 30 process ticks; a sleeping one 0 to 2, or up to about 8 on a
+      ;; heavily loaded host, where the other recyclers' socket work during the window counts as well.
+      (assert-ok (cat "recycle: idle reads sleep (worst " (str worst) " ticks)") (fx< worst 15))
       worst)))
 
 ;; Run every hardening phase and print the PASS line.

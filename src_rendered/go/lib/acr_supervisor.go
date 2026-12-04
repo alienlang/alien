@@ -444,7 +444,14 @@ func supLoop[E any](parent AlPid, strategy AlSym, children []ChildEntry[E], rest
 		deadPid := nth(1, msg)
 		reason := nth(2, msg)
 		entry := func() any { if alTruthy(pidp(deadPid)) { return supFindChild(children, deadPid) }; return nil }()
-		if ((entry == nil) || (!alTruthy(pidp(deadPid)))) {
+		if (alTruthy(pidp(deadPid)) && alEqual(deadPid, parent)) {
+			supKillAll(reverse(children))
+			if alEq(reason, alSym("normal")) {
+				return alSym("parent-exit")
+			} else {
+				panic(alCat("supervisor: parent exited: ", alStr(reason)))
+			}
+		} else if ((entry == nil) || (!alTruthy(pidp(deadPid)))) {
 			return supLoop(parent, strategy, children, restartTs, maxRestarts, maxSeconds)
 		} else if alEq(reason, alSym("normal")) {
 			send(parent, []any{alSym("child-done"), alAt(entry, 1), deadPid})

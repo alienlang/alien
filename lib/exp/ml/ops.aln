@@ -392,8 +392,10 @@
           ((not (concat-shapes-compatible-p ref-sh cur-sh 0 norm-axis))
            (error "t-concat: incompatible input shapes"))
           (t
-           (concat-validate-loop (cdr ts) dt ref-sh norm-axis
-                                 (fx+ acc (nth-i64 cur-sh norm-axis))))))))
+           (let ((next (+ acc (nth-i64 cur-sh norm-axis))))
+             (if (> next 1125899906842623)
+               (error "t-concat: output shape overflow")
+               (concat-validate-loop (cdr ts) dt ref-sh norm-axis next))))))))
 
   ;; Concatenates a non-empty list of Tensors along axis (supports negative axis).
   (def t-concat ((inputs (list ten/Tensor)) (axis i64)) -> ten/Tensor
@@ -408,7 +410,9 @@
           (error "t-concat: axis out of range")
           (let* ((total-dim (concat-validate-loop inputs dt ref-sh norm-axis 0))
                  (out-shape (set-nth-i64 ref-sh norm-axis total-dim)))
-            (ten/make-op-tensor 'concat dt out-shape inputs (list norm-axis)))))))
+            (if (sh/shape-valid-p out-shape)
+              (ten/make-op-tensor 'concat dt out-shape inputs (list norm-axis))
+              (error "t-concat: output shape overflow")))))))
 
   ;; Creates an (s, s) causal attention mask with -inf above diagonal and 0.0 on/below.
   (def t-tril-mask ((s i64) (dtype sym)) -> ten/Tensor

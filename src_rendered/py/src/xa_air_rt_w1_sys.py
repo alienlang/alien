@@ -13499,11 +13499,7 @@ def xa_air_rt_w1s_unix_routines():
                                             [sym("=="), sym("rc"), 0],
                                             [
                                                 sym("progn"),
-                                                [
-                                                    sym("if"),
-                                                    [sym("and"), [sym(">="), sym("deadline"), 0], [sym("=="), sym("got"), 0]],
-                                                    [sym("set!"), sym("failed"), 1]
-                                                ],
+                                                [sym("if"), [sym(">="), sym("deadline"), 0], [sym("set!"), sym("failed"), 1]],
                                                 [sym("break")]
                                             ]
                                         ],

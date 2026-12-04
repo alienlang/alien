@@ -4996,11 +4996,6 @@ func xaeValidateExprTypes(expr any, smap any, tpset any, effset any) any {
 			} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
 				if pairp(args) {
 					xaeParseLambdaBindParams(alHead(args), hn, smap, tpset, effset)
-					if (xaeProperListLenLoop(alHead(args), 0) > 8) {
-						xaeRaise("air-lower: mv-let/bind exceeds max 8 values")
-					} else {
-						_ = true
-					}
 					return xaeValidateExprsTypes(alTail(args), smap, tpset, effset)
 				} else {
 					return true

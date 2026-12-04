@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 843 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 847 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7886,8 +7886,84 @@ func xaBeA64PeepBwdFoldAddMem(ins any, ins1 any, dDead1 any) any {
 	}
 }
 
-// Attempt 2-instruction backward dead-temp fusion between `ins` and `ins1` (`(car out)`), given `d-dead1`.
-func xaBeA64PeepBwdFuse2(ins any, ins1 any, dDead1 any) any {
+// True when condition `cc` ignores the carry flag (every code except cs/cc/hi/ls), so its outcome is the same after
+// `cmp x, #0` (C=1, V=0) and after `tst`/`ands` (C=0, V=0) of operands with equal N and Z.
+func xaBeA64PeepCFreeCcP(cc any) any {
+	code := xaBeA64CcCode(cc)
+	return (!((code == 2) || (code == 3) || (code == 8) || (code == 9)))
+}
+
+// Scan up to `fuel` instructions after a `cmp x, #0` that would become `tst`, proving every NZCV reader before the
+// next flag sink uses a carry-free condition and no control transfer carries the flags to an unknown reader
+// (local targets must be in `flag-m`; falling off the block end needs `ft-fdead`). nil when unsure.
+func xaBeA64PeepCFreeReadersP(rest any, flagM any, ftFdead any, fuel any) any {
+	if (rest == nil) {
+		return ftFdead
+	} else if (fuel <= 0) {
+		return nil
+	} else {
+		ins := alHead(rest)
+		op := alHead(ins)
+		if alTruthy(xaBeA64PeepFlagSinkP(op)) {
+			return true
+		} else if (alEq(op, alSym("bcond")) || alEq(op, alSym("bcond-far"))) {
+			if (alTruthy(xaBeA64PeepCFreeCcP(nth(1, ins))) &&
+				((!(alTruthy(xaBeA64PeepLocalLblP(nth(2, ins))))) ||
+					((!(flagM == nil)) && alHas(flagM, nth(2, ins))))) {
+				return xaBeA64PeepCFreeReadersP(alTail(rest), flagM, ftFdead, alWrap((fuel - 1)))
+			} else {
+				return nil
+			}
+		} else if alEq(op, alSym("cset")) {
+			if alTruthy(xaBeA64PeepCFreeCcP(nth(2, ins))) {
+				return xaBeA64PeepCFreeReadersP(alTail(rest), flagM, ftFdead, alWrap((fuel - 1)))
+			} else {
+				return nil
+			}
+		} else if (alEq(op, alSym("csel")) ||
+			alEq(op, alSym("csinc")) ||
+			alEq(op, alSym("csinv")) ||
+			alEq(op, alSym("csneg"))) {
+			if alTruthy(xaBeA64PeepCFreeCcP(nth(4, ins))) {
+				return xaBeA64PeepCFreeReadersP(alTail(rest), flagM, ftFdead, alWrap((fuel - 1)))
+			} else {
+				return nil
+			}
+		} else if alTruthy(xaBeA64PeepFlagReaderP(op)) {
+			return nil
+		} else if alEq(op, alSym("b")) {
+			return ((!(flagM == nil)) && alHas(flagM, nth(1, ins)))
+		} else if (alEq(op, alSym("cbz")) ||
+			alEq(op, alSym("cbnz")) ||
+			alEq(op, alSym("cbz-far")) ||
+			alEq(op, alSym("cbnz-far"))) {
+			if ((!(flagM == nil)) &&
+				((!(alTruthy(xaBeA64PeepLocalLblP(nth(2, ins))))) || alHas(flagM, nth(2, ins)))) {
+				return xaBeA64PeepCFreeReadersP(alTail(rest), flagM, ftFdead, alWrap((fuel - 1)))
+			} else {
+				return nil
+			}
+		} else if (alEq(op, alSym("tbz")) ||
+			alEq(op, alSym("tbnz")) ||
+			alEq(op, alSym("tbz-far")) ||
+			alEq(op, alSym("tbnz-far"))) {
+			if ((!(flagM == nil)) &&
+				((!(alTruthy(xaBeA64PeepLocalLblP(nth(3, ins))))) || alHas(flagM, nth(3, ins)))) {
+				return xaBeA64PeepCFreeReadersP(alTail(rest), flagM, ftFdead, alWrap((fuel - 1)))
+			} else {
+				return nil
+			}
+		} else if (alEq(op, alSym("b-far")) || alEq(op, alSym("br")) || alEq(op, alSym("lbl"))) {
+			return nil
+		} else {
+			return xaBeA64PeepCFreeReadersP(alTail(rest), flagM, ftFdead, alWrap((fuel - 1)))
+		}
+	}
+}
+
+// Attempt 2-instruction backward dead-temp fusion between `ins` and `ins1` (`(car out)`), given `d-dead1`; `rest`
+// (the instructions after `ins1`), `flag-m` and `ft-fdead` let flag-changing folds prove the readers unaffected.
+func xaBeA64PeepBwdFuse2(ins any, ins1 any, dDead1 any, rest any, flagM any, ftFdead any) any {
 	op := alHead(ins)
 	op1 := alHead(ins1)
 	d := nth(1, ins)
@@ -8262,7 +8338,10 @@ func xaBeA64PeepBwdFuse2(ins any, ins1 any, dDead1 any) any {
 					return nil
 				}
 			case alSym("cmp-i"):
-				if (alTruthy(dDead1) && alEqual(nth(1, ins1), d) && alEqual(nth(2, ins1), 0)) {
+				if (alTruthy(dDead1) &&
+					alEqual(nth(1, ins1), d) &&
+					alEqual(nth(2, ins1), 0) &&
+					alTruthy(xaBeA64PeepCFreeReadersP(rest, flagM, ftFdead, 16))) {
 					return []any{
 						func() any { if alEq(op, alSym("and-bm")) { return alSym("tst-bm") }; return alSym("tst-bm0") }(),
 						rn,
@@ -8577,7 +8656,7 @@ func xaBeA64PeepBwdFoldAddrMiddle(ins any, mid any, mem any, laft any) any {
 		((!(xaBeA64PeepLoadWk(op) == nil)) || (!(alEqual(nth(3, mid), d)))) &&
 		pairp(alTail(alTail(mem))) &&
 		alEqual(nth(2, mem), d)) {
-		return xaBeA64PeepBwdFuse2(ins, mem, ((laft & xaBeA64PeepGbit(d)) == 0))
+		return xaBeA64PeepBwdFuse2(ins, mem, ((laft & xaBeA64PeepGbit(d)) == 0), nil, nil, nil)
 	} else {
 		return nil
 	}
@@ -8782,7 +8861,14 @@ func xaBeA64PeepBwdBlk(revInsns any, live any, out any, lout any, blUse any, tra
 							}()) &&
 							(nth(1, ins) >= 0) &&
 							(nth(1, ins) <= 25)) {
-							return xaBeA64PeepBwdFuse2(ins, alHead(out), ((alHead(lout) & xaBeA64PeepGbit(nth(1, ins))) == 0))
+							return xaBeA64PeepBwdFuse2(
+								ins,
+								alHead(out),
+								((alHead(lout) & xaBeA64PeepGbit(nth(1, ins))) == 0),
+								alTail(out),
+								flagM,
+								ftFdead,
+							)
 						} else {
 							return nil
 						}
@@ -26903,6 +26989,10 @@ func xaBeA64RtDataStrs() any {
 				xaBeA64RtCstrData("a64_msg_dot", "."),
 				xaBeA64RtCstrData("a64_msg_nl", "\n"),
 				xaBeA64RtCstrData("a64_msg_bad_call", "Unknown --call function\n"),
+				xaBeA64RtCstrData(
+					"a64_msg_init_oom",
+					"Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
+				),
 				xaBeA64RtCstrData("a64_msg_bad_cli", "Invalid CLI option\n"),
 			},
 			nil,
@@ -28165,6 +28255,9 @@ func xaBeA64TrampStartIr() any {
 		[]any{alSym("movz"), 8, 94, 0},
 		[]any{alSym("svc"), 0},
 		[]any{alSym("lbl"), ".La_m4a_oom"},
+		[]any{alSym("movz"), 0, 2, 0},
+		[]any{alSym("adr-lbl"), 1, "a64_msg_init_oom"},
+		[]any{alSym("bl"), "a64_write_cstr_raw"},
 		[]any{alSym("movz"), 0, 1, 0},
 		[]any{alSym("movz"), 8, 94, 0},
 		[]any{alSym("svc"), 0},
@@ -33135,11 +33228,84 @@ func xaBeA64R5LocalPeepSelftest() any {
 		}))
 }
 
+// Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit).
+func xaBeA64Cmp0TstCase(tail any) any {
+	return xaBeA64Peephole(
+		append(
+			[]any{
+				[]any{alSym("lbl"), "cmp0_fn"},
+				[]any{alSym("and-bm"), 9, 10, 0, 0},
+				[]any{alSym("cmp-i"), 9, 0},
+			},
+			tail,
+		),
+	)
+}
+
+// Regression: `and-bm d; cmp-i d 0` -> `tst-bm` clears C (cmp #0 leaves C=1), so it must not fire before a
+// carry-dependent reader (b.hi/b.ls/b.hs/b.lo, cset/csel) or a branch whose local target reads the flags.
+func xaBeA64Cmp0TstSelftest() any {
+	exitTail := []any{
+		[]any{alSym("movz"), 0, 1, 0},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), ".Lc0"},
+		[]any{alSym("movz"), 0, 2, 0},
+		[]any{alSym("ret")},
+	}
+	rHi := xaBeA64Cmp0TstCase(alCons([]any{alSym("bcond"), "hi", ".Lc0"}, exitTail))
+	rLs := xaBeA64Cmp0TstCase(alCons([]any{alSym("bcond"), "ls", ".Lc0"}, exitTail))
+	rHs := xaBeA64Cmp0TstCase(alCons([]any{alSym("bcond"), "hs", ".Lc0"}, exitTail))
+	rLo := xaBeA64Cmp0TstCase(alCons([]any{alSym("bcond"), "lo", ".Lc0"}, exitTail))
+	rCset := xaBeA64Cmp0TstCase([]any{[]any{alSym("cset"), 0, "hs"}, []any{alSym("ret")}})
+	rCsel := xaBeA64Cmp0TstCase([]any{[]any{alSym("csel"), 0, 1, 2, "hi"}, []any{alSym("ret")}})
+	rTgt := xaBeA64Cmp0TstCase(
+		[]any{
+			[]any{alSym("bcond"), "gt", ".Lc1"},
+			[]any{alSym("movz"), 0, 1, 0},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), ".Lc1"},
+			[]any{alSym("cset"), 0, "hi"},
+			[]any{alSym("ret")},
+		},
+	)
+	rGt := xaBeA64Cmp0TstCase(alCons([]any{alSym("bcond"), "gt", ".Lc0"}, exitTail))
+	rCsNe := xaBeA64Cmp0TstCase([]any{[]any{alSym("cset"), 0, "ne"}, []any{alSym("ret")}})
+	bad := func() any {
+		if alTruthy(xaBeA64IrHasOpP(rHi, alSym("tst-bm"))) {
+			return alSym("hi")
+		} else if alTruthy(xaBeA64IrHasOpP(rLs, alSym("tst-bm"))) {
+			return alSym("ls")
+		} else if alTruthy(xaBeA64IrHasOpP(rHs, alSym("tst-bm"))) {
+			return alSym("hs")
+		} else if alTruthy(xaBeA64IrHasOpP(rLo, alSym("tst-bm"))) {
+			return alSym("lo")
+		} else if alTruthy(xaBeA64IrHasOpP(rCset, alSym("tst-bm"))) {
+			return alSym("cset-hs")
+		} else if alTruthy(xaBeA64IrHasOpP(rCsel, alSym("tst-bm"))) {
+			return alSym("csel-hi")
+		} else if alTruthy(xaBeA64IrHasOpP(rTgt, alSym("tst-bm"))) {
+			return alSym("target-hi")
+		} else if (!(alTruthy(xaBeA64IrHasExactOpP(rGt, []any{alSym("tst-bm"), 10, 0, 0})))) {
+			return alSym("gt-fold")
+		} else if (!(alTruthy(xaBeA64IrHasExactOpP(rCsNe, []any{alSym("tst-bm"), 10, 0, 0})))) {
+			return alSym("cset-ne-fold")
+		} else {
+			return nil
+		}
+	}()
+	if (bad == nil) {
+		return true
+	} else {
+		panic(alCat("a64 cmp0->tst carry selftest failed: ", formatSexp([]any{bad, rHi, rLs, rHs, rLo, rCset, rCsel, rTgt, rGt, rCsNe})))
+	}
+}
+
 // Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 // full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 func xaBeA64Selftest() any {
 	_tailFrameCheck := xaBeX64TailFrameSelftest(true)
 	_localPeepCheck := func() any { if alTruthy(xaBeA64R5LocalPeepSelftest()) { return true }; return func() any { panic("a64 R5 local peephole selftest failed") }() }()
+	_cmp0TstCheck := xaBeA64Cmp0TstSelftest()
 	wRet := xaBeA64InstWord([]any{alSym("ret")}, 4194480, nil)
 	wSvc := xaBeA64InstWord([]any{alSym("svc"), 0}, 4194480, nil)
 	wCmpAsr63 := xaBeA64InstWord([]any{alSym("cmp-r-asr63"), 16, 0}, 4194480, nil)
@@ -35068,6 +35234,7 @@ func xaBeA64Selftest() any {
 		alTruthy(xaBeA64P4CodegenSelftest()) &&
 		alTruthy(xaBeA64R2CodegenSelftest()) &&
 		alTruthy(xaBeA64R3CodegenSelftest()) &&
+		alTruthy(xaBeA64Cmp0TstSelftest()) &&
 		(alHead(badChk) == nil) &&
 		(alHead(badBig) == nil) &&
 		(alHead(badStl) == nil) &&

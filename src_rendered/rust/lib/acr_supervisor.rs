@@ -326,7 +326,14 @@ pub mod acr_supervisor {
             let dead_pid = nth(1, msg);
             let reason = nth(2, msg);
             let entry = (if al_truthy(pidp(dead_pid)) { sup_find_child(children, dead_pid) } else { None });
-            if (entry.is_none() || (!al_truthy(pidp(dead_pid)))) {
+            if (al_truthy(pidp(dead_pid)) && (dead_pid == parent)) {
+                sup_kill_all(reverse(children));
+                if al_eq(reason, sym("normal")) {
+                    sym("parent-exit")
+                } else {
+                    panic!("{}", concat("supervisor: parent exited: ", reason.to_string()));
+                }
+            } else if (entry.is_none() || (!al_truthy(pidp(dead_pid)))) {
                 sup_loop(parent, strategy, children, restart_ts, max_restarts, max_seconds)
             } else if al_eq(reason, sym("normal")) {
                 send(parent, vec![sym("child-done"), al_at(entry, 1), dead_pid]);

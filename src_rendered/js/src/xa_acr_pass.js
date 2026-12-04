@@ -1138,7 +1138,7 @@ function xaAcrCfgStepJtbl(op, ins, jst) {
   if ((op === 15n)) {
     const r = nth(1n, ins);
     const lbl = nth(2n, ins);
-    if (al_truthy(xaAcrPStartsWithP(lbl, "xjtbl_"))) {
+    if ((stringp(lbl) && al_truthy(xaAcrPStartsWithP(lbl, "xjtbl_")))) {
       return [sym("lea"), r, lbl];
     } else {
       return null;
