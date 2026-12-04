@@ -7765,6 +7765,30 @@ pub fn xaire_host_load_shortcut(op: String, mty: Val, base: Val, off: Val, dgen:
             } else {
                 (None, None)
             }
+        } else if (i64_vecp(dv) && (off == 3)) {
+            (true, xaire_mk_i64(dv.len()))
+        } else if (i64_vecp(dv) && (mty == "i64") && (off >= 11) && (al_mod((off - 11), 8) == 0)) {
+            let idx = al_div((off - 11), 8);
+            if ((idx >= 0) && (idx < dv.len())) {
+                (true, xaire_mk_i64(al_vec_ref(dv, idx)))
+            } else {
+                (None, None)
+            }
+        } else if (f64_vecp(dv) && (off == 3)) {
+            (true, xaire_mk_i64(dv.len()))
+        } else if (f64_vecp(dv) && (mty == "f64") && (off >= 11) && (al_mod((off - 11), 8) == 0)) {
+            let idx = al_div((off - 11), 8);
+            if ((idx >= 0) && (idx < dv.len())) {
+                (true, xaire_mk_f64(al_vec_ref(dv, idx)))
+            } else {
+                (None, None)
+            }
+        } else if (f32_vecp(dv) && (off == 3)) {
+            (true, xaire_mk_i64(dv.len()))
+        } else if (i32_vecp(dv) && (off == 3)) {
+            (true, xaire_mk_i64(dv.len()))
+        } else if (u8_vecp(dv) && (off == 3)) {
+            (true, xaire_mk_i64(dv.len()))
         } else if (stringp(dv) && (off == 6)) {
             (true, xaire_mk_i64(dv.len()))
         } else if (stringp(dv) && (mty == "i8") && (off >= 14)) {
@@ -7815,6 +7839,20 @@ pub fn xaire_host_loadx_shortcut(base: Val, idx: Val, scale: Val, disp: Val, mty
         (sym("err"), dv)
     } else if (vecp(dv) && (mty == "val") && (scale == 8) && (disp == 11) && (idx >= 0) && (idx < dv.len())) {
         (true, al_vec_ref(dv, idx))
+    } else if (i64_vecp(dv) &&
+        (mty == "i64") &&
+        (scale == 8) &&
+        (disp == 11) &&
+        (idx >= 0) &&
+        (idx < dv.len())) {
+        (true, xaire_mk_i64(al_vec_ref(dv, idx)))
+    } else if (f64_vecp(dv) &&
+        (mty == "f64") &&
+        (scale == 8) &&
+        (disp == 11) &&
+        (idx >= 0) &&
+        (idx < dv.len())) {
+        (true, xaire_mk_f64(al_vec_ref(dv, idx)))
     } else if (stringp(dv) && (mty == "i8") && (scale == 1) && (disp == 14) && (idx >= 0) && (idx < dv.len())) {
         (true, xaire_mk_int_typed(al_at(dv, idx), "i8"))
     } else {

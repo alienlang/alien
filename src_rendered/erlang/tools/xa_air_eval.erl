@@ -8925,52 +8925,87 @@ xaire_host_load_shortcut(Op, Mty, Base, Off, Dgen) ->
                                         true -> {values, true, al_at(Dv, Idx_1)};
                                         false -> {values, nil, nil}
                                     end;
-                                    false -> case (is_list(Dv) andalso (Off == 6)) of
+                                    false -> case ((is_tuple(Dv) andalso element(1, Dv) =:= al_vec) andalso (Off == 3)) of
                                         true -> {values, true, xaire_mk_i64(al_len(Dv))};
-                                        false -> case (is_list(Dv) andalso (Mty =:= "i8") andalso (Off >= 14)) of
-                                            true -> Idx_2 = (Off - 14),
+                                        false -> case ((is_tuple(Dv) andalso element(1, Dv) =:= al_vec) andalso
+                                            (Mty =:= "i64") andalso
+                                            (Off >= 11) andalso
+                                            (al_mod((Off - 11), 8) == 0)) of
+                                            true -> Idx_2 = al_div((Off - 11), 8),
                                             case ((Idx_2 >= 0) andalso (Idx_2 < al_len(Dv))) of
-                                                true -> {values, true, xaire_mk_int_typed(al_at(Dv, Idx_2), "i8")};
+                                                true -> {values, true, xaire_mk_i64(al_at(Dv, Idx_2))};
                                                 false -> {values, nil, nil}
                                             end;
-                                            false -> case (is_list(Dv) andalso (Mty =:= "i64") andalso (Off >= 14) andalso ((Off - 14) < al_len(Dv))) of
-                                                true -> {values, true, xaire_mk_i64(xaire_str_word(Dv, (Off - 14), 0, 1, 0))};
-                                                false -> case (is_map(Dv) andalso (Off == 3)) of
-                                                    true -> {values, true, xaire_mk_i64(al_len(Dv))};
-                                                    false -> case (is_map(Dv) andalso (Off == 11)) of
-                                                        true -> case (al_len(Dv) == 0) of
-                                                            true -> {values, true, nil};
-                                                            false -> {values, true, ['xaire-hamt-fallback']}
-                                                        end;
-                                                        false -> case (al_truthy(xaire_tag_head_p(Dv, 'xaire-hamt-fallback')) andalso (Off == 3)) of
-                                                            true -> {values, true, xaire_mk_i64(4294967296)};
-                                                            false -> case (((Dv =:= true) orelse ((not (Dv =:= nil orelse Dv =:= [])) andalso is_atom(Dv))) andalso
-                                                                (Mty =:= "val") andalso
-                                                                (Off == 5)) of
-                                                                true -> {values, true, case (Dv =:= true) of
+                                            false -> case ((is_tuple(Dv) andalso element(1, Dv) =:= al_vec) andalso (Off == 3)) of
+                                                true -> {values, true, xaire_mk_i64(al_len(Dv))};
+                                                false -> case ((is_tuple(Dv) andalso element(1, Dv) =:= al_vec) andalso
+                                                    (Mty =:= "f64") andalso
+                                                    (Off >= 11) andalso
+                                                    (al_mod((Off - 11), 8) == 0)) of
+                                                    true -> Idx_3 = al_div((Off - 11), 8),
+                                                    case ((Idx_3 >= 0) andalso (Idx_3 < al_len(Dv))) of
+                                                        true -> {values, true, xaire_mk_f64(al_at(Dv, Idx_3))};
+                                                        false -> {values, nil, nil}
+                                                    end;
+                                                    false -> case ((is_tuple(Dv) andalso element(1, Dv) =:= al_vec) andalso (Off == 3)) of
+                                                        true -> {values, true, xaire_mk_i64(al_len(Dv))};
+                                                        false -> case ((is_tuple(Dv) andalso element(1, Dv) =:= al_vec) andalso (Off == 3)) of
+                                                            true -> {values, true, xaire_mk_i64(al_len(Dv))};
+                                                            false -> case ((is_tuple(Dv) andalso element(1, Dv) =:= al_vec) andalso (Off == 3)) of
+                                                                true -> {values, true, xaire_mk_i64(al_len(Dv))};
+                                                                false -> case (is_list(Dv) andalso (Off == 6)) of
+                                                                    true -> {values, true, xaire_mk_i64(al_len(Dv))};
+                                                                    false -> case (is_list(Dv) andalso (Mty =:= "i8") andalso (Off >= 14)) of
+                                                                        true -> Idx_4 = (Off - 14),
+                                                                        case ((Idx_4 >= 0) andalso (Idx_4 < al_len(Dv))) of
+                                                                            true -> {values, true, xaire_mk_int_typed(al_at(Dv, Idx_4), "i8")};
+                                                                            false -> {values, nil, nil}
+                                                                        end;
+                                                                        false -> case (is_list(Dv) andalso (Mty =:= "i64") andalso (Off >= 14) andalso ((Off - 14) < al_len(Dv))) of
+                                                                            true -> {values, true, xaire_mk_i64(xaire_str_word(Dv, (Off - 14), 0, 1, 0))};
+                                                                            false -> case (is_map(Dv) andalso (Off == 3)) of
+                                                                                true -> {values, true, xaire_mk_i64(al_len(Dv))};
+                                                                                false -> case (is_map(Dv) andalso (Off == 11)) of
+                                                                                    true -> case (al_len(Dv) == 0) of
+                                                                                        true -> {values, true, nil};
+                                                                                        false -> {values, true, ['xaire-hamt-fallback']}
+                                                                                    end;
+                                                                                    false -> case (al_truthy(xaire_tag_head_p(Dv, 'xaire-hamt-fallback')) andalso (Off == 3)) of
+                                                                                        true -> {values, true, xaire_mk_i64(4294967296)};
+                                                                                        false -> case (((Dv =:= true) orelse ((not (Dv =:= nil orelse Dv =:= [])) andalso is_atom(Dv))) andalso
+                                                                                            (Mty =:= "val") andalso
+                                                                                            (Off == 5)) of
+                                                                                            true -> {values, true, case (Dv =:= true) of
     true -> "t";
     false -> string:lowercase(symbol_to_string(Dv))
 end};
-                                                                false -> case ((not (Dv =:= nil orelse Dv =:= [])) andalso is_atom(Dv) andalso (Off == 13)) of
-                                                                    true -> {values, true, xaire_mk_i64(0)};
-                                                                    false -> case (Off == -5) of
-                                                                        true -> St5 = xaire_host_tag5_subtag(Dv),
-                                                                        case (St5 =:= nil orelse St5 =:= []) of
-                                                                            true -> {values, nil, nil};
-                                                                            false ->
-                                                                                Totb = case (is_tuple(Dv) andalso element(1, Dv) =:= al_vec) of
-                                                                                    true -> (16 + (al_len(Dv) * 8));
-                                                                                    false -> case al_truthy(xaire_tag_head_p(Dv, 'xaire-struct')) of
-                                                                                        true -> case (al_nth(1, Dv) =:= "vec") of
-                                                                                            true -> (16 + (xaire_list_len(al_nth(2, Dv)) * 8));
-                                                                                            false -> ((1 + xaire_list_len(al_nth(2, Dv))) * 8)
-                                                                                        end;
-                                                                                        false -> 16
+                                                                                            false -> case ((not (Dv =:= nil orelse Dv =:= [])) andalso is_atom(Dv) andalso (Off == 13)) of
+                                                                                                true -> {values, true, xaire_mk_i64(0)};
+                                                                                                false -> case (Off == -5) of
+                                                                                                    true -> St5 = xaire_host_tag5_subtag(Dv),
+                                                                                                    case (St5 =:= nil orelse St5 =:= []) of
+                                                                                                        true -> {values, nil, nil};
+                                                                                                        false ->
+                                                                                                            Totb = case (is_tuple(Dv) andalso element(1, Dv) =:= al_vec) of
+                                                                                                                true -> (16 + (al_len(Dv) * 8));
+                                                                                                                false -> case al_truthy(xaire_tag_head_p(Dv, 'xaire-struct')) of
+                                                                                                                    true -> case (al_nth(1, Dv) =:= "vec") of
+                                                                                                                        true -> (16 + (xaire_list_len(al_nth(2, Dv)) * 8));
+                                                                                                                        false -> ((1 + xaire_list_len(al_nth(2, Dv))) * 8)
+                                                                                                                    end;
+                                                                                                                    false -> 16
+                                                                                                                end
+                                                                                                            end,
+                                                                                                            {values, true, xaire_mk_i64(((Totb * 256) + St5))}
+                                                                                                    end;
+                                                                                                    false -> {values, nil, nil}
+                                                                                                end
+                                                                                            end
+                                                                                        end
                                                                                     end
-                                                                                end,
-                                                                                {values, true, xaire_mk_i64(((Totb * 256) + St5))}
-                                                                        end;
-                                                                        false -> {values, nil, nil}
+                                                                                end
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -9001,14 +9036,30 @@ xaire_host_loadx_shortcut(Base, Idx, Scale, Disp, Mty, Dgen) ->
             (Idx >= 0) andalso
             (Idx < al_len(Dv))) of
             true -> {values, true, al_at(Dv, Idx)};
-            false -> case (is_list(Dv) andalso
-                (Mty =:= "i8") andalso
-                (Scale == 1) andalso
-                (Disp == 14) andalso
+            false -> case ((is_tuple(Dv) andalso element(1, Dv) =:= al_vec) andalso
+                (Mty =:= "i64") andalso
+                (Scale == 8) andalso
+                (Disp == 11) andalso
                 (Idx >= 0) andalso
                 (Idx < al_len(Dv))) of
-                true -> {values, true, xaire_mk_int_typed(al_at(Dv, Idx), "i8")};
-                false -> {values, nil, nil}
+                true -> {values, true, xaire_mk_i64(al_at(Dv, Idx))};
+                false -> case ((is_tuple(Dv) andalso element(1, Dv) =:= al_vec) andalso
+                    (Mty =:= "f64") andalso
+                    (Scale == 8) andalso
+                    (Disp == 11) andalso
+                    (Idx >= 0) andalso
+                    (Idx < al_len(Dv))) of
+                    true -> {values, true, xaire_mk_f64(al_at(Dv, Idx))};
+                    false -> case (is_list(Dv) andalso
+                        (Mty =:= "i8") andalso
+                        (Scale == 1) andalso
+                        (Disp == 14) andalso
+                        (Idx >= 0) andalso
+                        (Idx < al_len(Dv))) of
+                        true -> {values, true, xaire_mk_int_typed(al_at(Dv, Idx), "i8")};
+                        false -> {values, nil, nil}
+                    end
+                end
             end
         end
     end.

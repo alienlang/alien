@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Length comparisons decided by dominating length facts: completed vector reads and length tests bound the length,
+;; while `at` past a list's end yields nil without bounding the list's length; strings keep their exact lengths.
+(def- vfacts (v)
+  (if (vecp v)
+    (let* ((a (vec-ref v 2)))
+      (list a (fx>= (vec-len v) 3) (fx> (vec-len v) 2) (fx< (vec-len v) 3) (fx= (vec-len v) 2) (fx<= (vec-len v) 2)
+            (>= (len v) 3) (fx> (len v) 3) (fx= 1 (vec-len v)) (fx< 2 (vec-len v))))
+    'not-vec))
+(def- lfacts (xs) (let ((e (at xs 4))) (list e (fx> (len xs) 4) (fx>= (len xs) 5) (fx= (len xs) 2))))
+(def- sfacts (s) (let ((c (at s 3))) (list c (fx> (len s) 3) (fx< (len s) 4))))
+(def- guard-len (v)
+  (if (and (vecp v) (fx>= (vec-len v) 2))
+    (list (fx>= (vec-len v) 1) (fx> (vec-len v) 1) (fx= (vec-len v) 1) (fx< (vec-len v) 2))
+    'short))
+(def- edge (v)
+  (if (fx> (len v) 3)
+    (list (fx>= (len v) 4) (fx> (len v) 4) (fx< (len v) 4))
+    (list (fx< (len v) 4) (fx>= (len v) 0) (fx< (len v) 0))))
+(def main ()
+  (list (vfacts (vec 1 2 3)) (vfacts (vec 1 2 3 4)) (vfacts 5) (lfacts (list 1 2)) (lfacts (list 1 2 3 4 5 6))
+        (sfacts "abcd") (sfacts "abcdefg") (guard-len (vec 1 2)) (guard-len (vec 1)) (guard-len (vec 1 2 3))
+        (edge (vec 1 2 3 4)) (edge (vec 1 2)) (edge (list 1 2 3 4 5)) (edge "ab")))
