@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 40 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 44 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -676,6 +676,100 @@ function xaAcrVerifyPostRaCfgA64(fnName, irList) {
   return xaAcrVerifyPostRaCfgA64Opts(fnName, irList, null);
 }
 
+/** Returns t when v is an exact integer (not an f64 float, NaN, or non-number). */
+// local
+function xaAcrA64IntP(v) {
+  return (numberp(v) && al_bool((!f64p(v))));
+}
+
+/**
+ * Conservative upper bound on the stack bytes one compiled AArch64 function claims below its entry sp:
+ * stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
+ * or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
+ */
+// local
+function xaAcrA64FrameBytes(irList, acc) {
+  if ((irList === null)) {
+    return acc;
+  } else {
+    const ins = head(irList);
+    const op = (pairp(ins) ? head(ins) : null);
+    const add = ((al_eq(op, sym("stp-pre")) && al_equal(nth(3n, ins), 31n)) ? (() => {
+      const imm = nth(4n, ins);
+      if (((!al_truthy(xaAcrA64IntP(imm))) || (imm < -64n) || (imm > 63n))) {
+        throw new Error("acr-compile-a64: malformed stp-pre sp immediate");
+      } else if ((imm < 0n)) {
+        return ((0n - imm) * 8n);
+      } else {
+        return 0n;
+      }
+    })() : ((al_eq(op, sym("sub-i")) && al_equal(nth(1n, ins), 31n)) ? (() => {
+      const imm = nth(3n, ins);
+      if (((!(al_equal(nth(2n, ins), 31n))) ||
+        (!al_truthy(xaAcrA64IntP(imm))) ||
+        (imm < 0n) ||
+        (imm > 4095n))) {
+        throw new Error("acr-compile-a64: malformed sub-i sp immediate");
+      } else {
+        return imm;
+      }
+    })() : ((al_eq(op, sym("sub-i12")) && al_equal(nth(1n, ins), 31n)) ? (() => {
+      const pg = nth(3n, ins);
+      if (((!(al_equal(nth(2n, ins), 31n))) ||
+        (!al_truthy(xaAcrA64IntP(pg))) ||
+        (pg < 0n) ||
+        (pg > 4095n))) {
+        throw new Error("acr-compile-a64: malformed sub-i12 sp immediate");
+      } else {
+        return (pg * 4096n);
+      }
+    })() : (((al_eq(op, sym("sub-ext")) ||
+        al_eq(op, sym("add-ext")) ||
+        al_eq(op, sym("sub-r")) ||
+        al_eq(op, sym("subs-i")) ||
+        al_eq(op, sym("subs-i12"))) &&
+      al_equal(nth(1n, ins), 31n)) ? (() => { throw new Error(("acr-compile-a64: unresolvable dynamic sp update: " + String(op))); })() : 0n))));
+    const next = (acc + add);
+    if ((next > 1073741824n)) {
+      throw new Error("acr-compile-a64: frame stack claim exceeds 1 GiB limit");
+    } else {
+      return xaAcrA64FrameBytes(tail(irList), next);
+    }
+  }
+}
+
+/** Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR. */
+// local
+function xaAcrA64MaxFrame(mf, irList) {
+  const fb = xaAcrA64FrameBytes(irList, 16n);
+  if ((fb > mf)) {
+    return fb;
+  } else {
+    return mf;
+  }
+}
+
+/**
+ * Rewrite normalized ACR .data so the quad after (label "acr_max_frame") holds mf; fails closed
+ * when the label or its quad is missing (the runtime would otherwise size the guard for a 0 frame).
+ */
+// local
+function xaAcrA64PatchMaxFrame(xs, mf, acc) {
+  if ((xs === null)) {
+    throw new Error("acr-compile-a64: acr_max_frame missing from the ACR runtime .data");
+  } else if ((pairp(head(xs)) &&
+    al_equal(head(head(xs)), 0n) &&
+    al_equal(nth(1n, head(xs)), "acr_max_frame"))) {
+    if ((pairp(tail(xs)) && pairp(head(tail(xs))) && al_equal(head(head(tail(xs))), 46n))) {
+      return xaAppendFast(reverse(acc), cons(head(xs), cons([46n, mf], tail(tail(xs)))));
+    } else {
+      throw new Error("acr-compile-a64: acr_max_frame is not followed by a quad");
+    }
+  } else {
+    return xaAcrA64PatchMaxFrame(tail(xs), mf, cons(head(xs), acc));
+  }
+}
+
 /**
  * Walk newly prepended cmod data entries (from cur down to stop-tail) and map each xjtbl_* label
  * to its list of target label strings for exact post-RA AArch64 jump-table CFG verification.
@@ -714,12 +808,12 @@ function xaAcrA64VerifyUserIr(fname, irList, jtblMap, preemptP) {
 
 /**
  * Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt,
- * verify post-RA CFG when preempt-p is truthy, and stream directly into one packed AArch64 chunk.
+ * verify post-RA CFG when preempt-p is truthy, track the max frame size, and stream into one chunk.
  */
 // local
-function xaAcrA64CompileUserLoop(funcs, fnLblMap, dataMap, cmod, preemptP, target, sst) {
+function xaAcrA64CompileUserLoop(funcs, fnLblMap, dataMap, cmod, preemptP, target, sst, mf) {
   if ((funcs === null)) {
-    return cons(xaBeA64StreamFinishChunk(sst), cmod);
+    return [xaBeA64StreamFinishChunk(sst), cmod, mf];
   } else {
     const afn = head(funcs);
     const fname = xaAirFnName(afn);
@@ -737,19 +831,19 @@ function xaAcrA64CompileUserLoop(funcs, fnLblMap, dataMap, cmod, preemptP, targe
           : null
       );
       xaAcrA64VerifyUserIr(fname, irList, jtblMap, preemptP);
-      return xaAcrA64CompileUserLoop(tail(funcs), fnLblMap, dataMap, xaBeA64CmodResetCode(newCmod), preemptP, target, xaBeA64StreamAddFnIr(irList, 0n, sst));
+      return xaAcrA64CompileUserLoop(tail(funcs), fnLblMap, dataMap, xaBeA64CmodResetCode(newCmod), preemptP, target, xaBeA64StreamAddFnIr(irList, 0n, sst), xaAcrA64MaxFrame(mf, irList));
     }
   }
 }
 
-/** Compile a possibly empty list of user AIR-L functions into a list of 0 or 1 packed AArch64 chunks. */
+/** Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes). */
 // local
-function xaAcrA64CompileUserChunks(funcs, fnLblMap, dataMap, cmod, preemptP, target) {
+function xaAcrA64CompileUserChunks(funcs, fnLblMap, dataMap, cmod, preemptP, target, mf) {
   if ((funcs === null)) {
-    return cons(null, cmod);
+    return [null, cmod, mf];
   } else {
-    const r = xaAcrA64CompileUserLoop(funcs, fnLblMap, dataMap, cmod, preemptP, target, xaBeA64StreamNew(0n, null));
-    return cons([head(r)], tail(r));
+    const r = xaAcrA64CompileUserLoop(funcs, fnLblMap, dataMap, cmod, preemptP, target, xaBeA64StreamNew(0n, null), mf);
+    return [[nth(0n, r)], nth(1n, r), nth(2n, r)];
   }
 }
 
@@ -805,12 +899,13 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP) {
         const cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b);
         const fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), null, null);
         const raTgt = xaAirRaTargetA64();
-        const uPr = xaAcrA64CompileUserChunks(head(fSp), fnLblMap, dataMap, cmod0p, preemptP, raTgt);
-        const uChunks = head(uPr);
-        const cmod0c1 = tail(uPr);
-        const tPr = xaAcrA64CompileUserChunks(tail(fSp), fnLblMap, dataMap, cmod0c1, preemptP, raTgt);
-        const topChunks = head(tPr);
-        const cmod0c = tail(tPr);
+        const uPr = xaAcrA64CompileUserChunks(head(fSp), fnLblMap, dataMap, cmod0p, preemptP, raTgt, 0n);
+        const uChunks = nth(0n, uPr);
+        const cmod0c1 = nth(1n, uPr);
+        const tPr = xaAcrA64CompileUserChunks(tail(fSp), fnLblMap, dataMap, cmod0c1, preemptP, raTgt, nth(2n, uPr));
+        const topChunks = nth(0n, tPr);
+        const cmod0c = nth(1n, tPr);
+        const mf = nth(2n, tPr);
         const bcloTbl = xaAirRtBcloTable();
         const bcloRefs2 = xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c));
         const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, null);
@@ -853,7 +948,7 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP) {
           )
         );
         const rtData = xaBeA64RtDataForOpts(bcloRefsF, null);
-        const acrData = ((dataNorm === null) ? null : cons([sym("align8")], xaBeA64X86dataToA64Loop(dataNorm, null)));
+        const acrData = cons([sym("align8")], xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(dataNorm, mf, null), null));
         const udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
         const dataForms = xaAppendFast(rtData, xaAppendFast(acrData, udata));
         return xaBeA64ParMergePackedOpts(codeChunks, dataForms, 0n, null);
@@ -944,7 +1039,109 @@ function xaAcrSelftestA64() {
       if ((!(pairp(pOk) && al_truthy(head(pOk))))) {
         throw new Error("acr-a64-selftest: positive CFG check failed");
       } else {
-        return ("acr-a64-selftest ok (" + String(xaListLen(optFns)) + " aarch64 routines, " + String(xaListLen(xaAcrManAsmRoots(man))) + " asm roots, CFG verified)");
+        const fgIr = [
+          [sym("lbl"), "xfn_fg"],
+          [sym("ldr-x"), 16n, 28n, 504n],
+          [sym("cmp-sp"), 31n, 16n],
+          [sym("bcond"), "ls", "rt_sb_stack_err"],
+          [sym("stp-pre"), 29n, 30n, 31n, -2n],
+          [sym("mov-rr"), 29n, 31n],
+          [sym("sub-i"), 31n, 31n, 4095n],
+          [sym("sub-i12"), 31n, 31n, 2n],
+          [sym("bl"), "rt_acr_poll"],
+          [sym("ret")]
+        ];
+        const fb = xaAcrA64FrameBytes(fgIr, 16n);
+        const expectedFb = (16n + (16n + (4095n + 8192n)));
+        const mf = xaAcrA64MaxFrame(xaAcrA64MaxFrame(0n, fgIr), [[sym("ret")]]);
+        const dn = xaNormInsts(xaAcrRtDataIr());
+        const pd = xaAcrA64PatchMaxFrame(dn, 54321n, null);
+        const miss = xaTry(
+          (() => {
+            return xaAcrA64PatchMaxFrame([[0n, "acr_other"], [46n, 0n]], 1n, null);
+          })
+        );
+        const missNil = xaTry(
+          (() => {
+            return xaAcrA64PatchMaxFrame(null, 1n, null);
+          })
+        );
+        const badQ = xaTry(
+          (() => {
+            return xaAcrA64PatchMaxFrame([[0n, "acr_max_frame"], [0n, "other"]], 1n, null);
+          })
+        );
+        const badExt = xaTry(
+          (() => {
+            return xaAcrA64FrameBytes([[sym("sub-ext"), 31n, 31n, 16n]], 16n);
+          })
+        );
+        const badAext = xaTry(
+          (() => {
+            return xaAcrA64FrameBytes([[sym("add-ext"), 31n, 31n, 16n]], 16n);
+          })
+        );
+        const badSubr = xaTry(
+          (() => {
+            return xaAcrA64FrameBytes([[sym("sub-r"), 31n, 31n, 16n]], 16n);
+          })
+        );
+        const badSubsi = xaTry(
+          (() => {
+            return xaAcrA64FrameBytes([[sym("subs-i"), 31n, 31n, 16n]], 16n);
+          })
+        );
+        const badSubsi12 = xaTry(
+          (() => {
+            return xaAcrA64FrameBytes([[sym("subs-i12"), 31n, 31n, 1n]], 16n);
+          })
+        );
+        const badFlt = xaTry(
+          (() => {
+            return xaAcrA64FrameBytes([[sym("sub-i"), 31n, 31n, 0.5]], 16n);
+          })
+        );
+        const badNeg = xaTry(
+          (() => {
+            return xaAcrA64FrameBytes([[sym("sub-i"), 31n, 31n, -16n]], 16n);
+          })
+        );
+        const badOvf = xaTry(
+          (() => {
+            return xaAcrA64FrameBytes([[sym("sub-i12"), 31n, 31n, 1n]], 1073741824n);
+          })
+        );
+        if ((!(al_equal(fb, expectedFb)))) {
+          throw new Error(("acr-a64-selftest: frame bytes " + (String(fb) + (" != " + String(expectedFb)))));
+        } else if ((!(al_equal(mf, expectedFb)))) {
+          throw new Error(("acr-a64-selftest: max frame " + (String(mf) + (" != " + String(expectedFb)))));
+        } else if ((!(al_truthy(xaAcrCQuadAfterP(pd, "acr_max_frame", 54321n))))) {
+          throw new Error("acr-a64-selftest: acr_max_frame was not patched");
+        } else if ((vecp(miss) && al_eq(al_at(miss, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: missing acr_max_frame label accepted");
+        } else if ((vecp(missNil) && al_eq(al_at(missNil, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: nil .data accepted");
+        } else if ((vecp(badQ) && al_eq(al_at(badQ, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: non-quad successor accepted");
+        } else if ((vecp(badExt) && al_eq(al_at(badExt, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: dynamic sub-ext sp update accepted");
+        } else if ((vecp(badAext) && al_eq(al_at(badAext, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: dynamic add-ext sp update accepted");
+        } else if ((vecp(badSubr) && al_eq(al_at(badSubr, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: dynamic sub-r sp update accepted");
+        } else if ((vecp(badSubsi) && al_eq(al_at(badSubsi, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: dynamic subs-i sp update accepted");
+        } else if ((vecp(badSubsi12) && al_eq(al_at(badSubsi12, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: dynamic subs-i12 sp update accepted");
+        } else if ((vecp(badFlt) && al_eq(al_at(badFlt, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: fractional f64 immediate accepted");
+        } else if ((vecp(badNeg) && al_eq(al_at(badNeg, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: negative sub-i immediate accepted");
+        } else if ((vecp(badOvf) && al_eq(al_at(badOvf, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: >1GiB frame overflow accepted");
+        } else {
+          return ("acr-a64-selftest ok (" + String(xaListLen(optFns)) + " aarch64 routines, " + String(xaListLen(xaAcrManAsmRoots(man))) + " asm roots, CFG + frame-guard verified)");
+        }
       }
     }
   }
