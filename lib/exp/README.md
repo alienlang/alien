@@ -106,9 +106,9 @@ Six additional opt-in modules support executable Alien scripts (`#!/usr/bin/env 
 | `exp.bench` | [`bench.aln`](bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 statistics, Ryu-backed formatting & ratio gates, `time-cmd-reps`, and interleaved A/B `run-ab-bench` |
 | `exp.testkit` | [`testkit.aln`](testkit.aln) | `pure` + `!fs-ro !exec !try` | Zero-fork `check-assembled`, `backend-entry`/`compile-aln`, `[SKIP]` log scanning (`skip-scan`/`skip-tools`), and `expect-*` assertions |
 
-## Experimental ML Extension (`exp.ml.*`, [`docs/EXP-ML.md`](../../docs/EXP-ML.md))
+## Experimental ML Extension (`exp.ml.*`, [`docs/ML-GUIDE.md`](../../docs/ML-GUIDE.md), [`docs/EXP-ML.md`](../../docs/EXP-ML.md))
 
-Opt-in full-stack machine learning extension under `lib/exp/ml/` (with optional native host-device runtime daemon under `ext/ml/` and standalone test runner `tests/ml/run_ml_tests.aln`):
+Opt-in full-stack machine learning extension under `lib/exp/ml/` (with optional native host-device runtime daemon under `ext/ml/`, standalone test runner `tests/ml/run_ml_tests.aln`, and step-by-step walkthrough examples under `examples/ml/guide/`):
 
 - **M0 Numeric Substrate (`--caps none`)**: `exp.ml.num`, `exp.ml.bin_codec` (exact Boldo-Melquiond round-to-odd `f32-fma` + IEEE LE codecs), `exp.ml.math_pure`, `exp.ml.philox`.
 - **M1 Alien-S-GPU & PTX (`--caps none`)**: `exp.ml.gpu_ir`, `exp.ml.gpu_fe`, `exp.ml.gpu_verify`, `exp.ml.simt_sim`, `exp.ml.kernels`, `exp.ml.ptx_emit`, `exp.ml.ptx_parse`, `exp.ml.ptx_interp`.
@@ -116,3 +116,4 @@ Opt-in full-stack machine learning extension under `lib/exp/ml/` (with optional 
 - **M3 Pure Autodiff & Kernel Fusion**: `exp.ml.autograd` (`--caps none`), `exp.ml.graph` (`--caps none`), `exp.ml.fuse` (`--caps none`), `exp.ml.fuse_rt`.
 - **M4 Models, Optimizers & Checkpoints**: `exp.ml.nn` (`--caps none`), `exp.ml.optim` (`--caps none`), `exp.ml.ckpt` (strict duplicate-key-rejecting `.safetensors` + resumable checkpoints), `examples/ml/train_minigpt.aln`.
 - **M5 Distributed Training**: `exp.ml.dist` (DDP, ZeRO-1, FSDP, 1D Tensor Parallel, 2x2 DPxTP, daemon TCP ring + `dlopen("libnccl.so.2")`), `examples/ml/train_ddp_minigpt.aln`.
+- **M6 CUDA Certification & Practical Guide**: `lib/exp/ml/cuda_ops.aln` (CUDA PTX op kernels), `ext/ml/rt_cublas.h` (dynamic `libcublas` GEMM/BMM loader), `ext/ml/mock_libcublas.c` (CPU-only mock cuBLAS harness), `tests/ml/m6_cuda_cert_test.aln` (CUDA certification test suite), `examples/ml/guide/` (guide examples), and [`docs/ML-GUIDE.md`](../../docs/ML-GUIDE.md).
