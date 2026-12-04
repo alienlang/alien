@@ -7964,6 +7964,33 @@ export function xaireHostLoadShortcut(op: string, mty: unknown, base: unknown, o
       } else {
         return [null, null];
       }
+    } else if ((Array.isArray(dv) && (off === 3n))) {
+      return [true, xaireMkI64(al_len(dv))];
+    } else if ((Array.isArray(dv) && al_equal(mty, "i64") && (off >= 11n) && (al_mod((off - 11n), 8n) === 0n))) {
+      const idx = al_div((off - 11n), 8n);
+      if (((idx >= 0n) && (idx < al_len(dv)))) {
+        return [true, xaireMkI64(al_vec_ref(dv, idx))];
+      } else {
+        return [null, null];
+      }
+    } else if (((dv instanceof Float64Array) && (off === 3n))) {
+      return [true, xaireMkI64(al_len(dv))];
+    } else if (((dv instanceof Float64Array) &&
+      al_equal(mty, "f64") &&
+      (off >= 11n) &&
+      (al_mod((off - 11n), 8n) === 0n))) {
+      const idx = al_div((off - 11n), 8n);
+      if (((idx >= 0n) && (idx < al_len(dv)))) {
+        return [true, xaireMkF64(al_vec_ref(dv, idx))];
+      } else {
+        return [null, null];
+      }
+    } else if (((dv instanceof Float32Array) && (off === 3n))) {
+      return [true, xaireMkI64(al_len(dv))];
+    } else if (((dv instanceof Int32Array) && (off === 3n))) {
+      return [true, xaireMkI64(al_len(dv))];
+    } else if (((dv instanceof Uint8Array) && (off === 3n))) {
+      return [true, xaireMkI64(al_len(dv))];
     } else if ((stringp(dv) && (off === 6n))) {
       return [true, xaireMkI64(al_len(dv))];
     } else if ((stringp(dv) && al_equal(mty, "i8") && (off >= 14n))) {
@@ -8019,6 +8046,20 @@ export function xaireHostLoadxShortcut(base: unknown, idx: unknown, scale: unkno
     (idx >= 0n) &&
     (idx < al_len(dv)))) {
     return [true, al_vec_ref(dv, idx)];
+  } else if ((Array.isArray(dv) &&
+    al_equal(mty, "i64") &&
+    (scale === 8n) &&
+    (disp === 11n) &&
+    (idx >= 0n) &&
+    (idx < al_len(dv)))) {
+    return [true, xaireMkI64(al_vec_ref(dv, idx))];
+  } else if (((dv instanceof Float64Array) &&
+    al_equal(mty, "f64") &&
+    (scale === 8n) &&
+    (disp === 11n) &&
+    (idx >= 0n) &&
+    (idx < al_len(dv)))) {
+    return [true, xaireMkF64(al_vec_ref(dv, idx))];
   } else if ((stringp(dv) &&
     al_equal(mty, "i8") &&
     (scale === 1n) &&

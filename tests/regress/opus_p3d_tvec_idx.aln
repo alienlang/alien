@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; Typed vector reads with a non-fixnum index (f64, BigInt, symbol, nil) take the runtime path and keep its exact error
+;; (the evaluator reports these differently, so it is not a mode here).
+(def- hide (x) (car (list x)))
+(def- fref ((v f64-vec) i) (f64-vec-ref v i))
+(def- iref ((v i64-vec) i) (at v i))
+(def- fat ((v f64-vec) i) (at v i))
+(def- try1 (f) (!try) (xa-try f))
+(def main () (!try)
+  (let ((fv (f64-vec-from-list (list 1.5 2.5)))
+        (iv (i64-vec-from-list (list 7 8))))
+    (list (try1 (lambda () (fref fv 1.0))) (try1 (lambda () (iref iv 1152921504606846976))) (try1 (lambda () (fat fv 'a)))
+          (try1 (lambda () (iref iv nil))) (fref fv (hide 1)) (iref iv (hide -1)) (fat fv (hide 0)))))
