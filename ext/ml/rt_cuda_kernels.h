@@ -275,6 +275,10 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.recsys_mod);
             st->cu.recsys_mod = NULL;
         }
+        if (st->cu.plan_ops_mod) {
+            st->cu.cuModuleUnload(st->cu.plan_ops_mod);
+            st->cu.plan_ops_mod = NULL;
+        }
         for (int g = 1; g < RT_MAX_CGRAPHS; ++g) {
             if (st->cgraphs[g].in_use) {
                 if (st->cgraphs[g].exec && st->cu.cuGraphExecDestroy) {

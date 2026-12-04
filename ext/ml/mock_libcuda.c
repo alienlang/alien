@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,9 @@
 #define CUDA_ERROR_INVALID_VALUE 1
 #define CUDA_ERROR_OUT_OF_MEMORY 2
 #define CUDA_ERROR_NOT_FOUND 500
+#define CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED 900
+#define MOCK_CAPTURE_MAX_NODES 16384
+#define MOCK_CAPTURE_MAX_PARAMS 32
 
 struct CUctx_st {
     int dev;
@@ -36,8 +40,42 @@ static int mock_ptx_has_entry(const char *image, const char *name) {
     return rt_ptx_find_entry(image, name) != NULL;
 }
 
+typedef enum {
+    MOCK_NODE_LAUNCH = 1,
+    MOCK_NODE_MEMCPY_D2D = 2,
+    MOCK_NODE_MEMSET_D32 = 3,
+    MOCK_NODE_MEMSET_D8 = 4
+} MockNodeKind;
+
+typedef struct {
+    int kind;
+    /* MOCK_NODE_LAUNCH */
+    struct CUfunc_st *func;
+    unsigned int gx, gy, gz, bx, by, bz;
+    int nparam;
+    uint64_t params[MOCK_CAPTURE_MAX_PARAMS];
+    /* MOCK_NODE_MEMCPY_D2D */
+    CUdeviceptr dst, src;
+    size_t nbytes;
+    /* MOCK_NODE_MEMSET_D{32,8} */
+    unsigned int memset_val;
+    size_t memset_n;
+} MockGraphNode;
+
+struct CUgraph_st {
+    int n_nodes;
+    MockGraphNode nodes[MOCK_CAPTURE_MAX_NODES];
+};
+
+struct CUgraphExec_st {
+    int n_nodes;
+    MockGraphNode *nodes; /* owned heap copy */
+};
+
 struct CUstream_st {
     unsigned int flags;
+    int is_capturing;
+    struct CUgraph_st *cap_graph;
 };
 
 struct CUevent_st {
@@ -48,6 +86,381 @@ struct CUevent_st {
 
 static struct CUctx_st g_primary_ctx = {0, 0};
 static CUstream g_stream;
+
+/* -------------------------------------------------------------------------
+ * CPU dispatch for the 9 built-in alien_plan_*_f32/i64 PTX kernels. Called
+ * both by eager cuLaunchKernel and during cuGraphLaunch replay.
+ *
+ * All kernels are deterministic, atomics-free (bwd uses sequential adds in
+ * the mock since there is only one thread), and match the CPU rt_op_*
+ * reference bit-for-bit for the dtypes they support.
+ * ------------------------------------------------------------------------- */
+
+static int32_t mock_read_s32(uint64_t raw) { return (int32_t)(raw & 0xffffffffu); }
+static float   mock_read_f32(uint64_t raw) { uint32_t u = (uint32_t)(raw & 0xffffffffu); float f; memcpy(&f, &u, 4); return f; }
+static int64_t mock_read_s64(uint64_t raw) { return (int64_t)raw; }
+
+static int64_t mock_read_idx(const void *base, int is_i64, int64_t i) {
+    if (!base) return 0;
+    if (is_i64) return ((const int64_t *)base)[i];
+    return (int64_t)((const int32_t *)base)[i];
+}
+
+static void mock_exec_embedding_bag_f32(const MockGraphNode *n) {
+    const float *tbl = (const float *)(uintptr_t)n->params[0];
+    const void *vals = (const void *)(uintptr_t)n->params[1];
+    const void *offs = (const void *)(uintptr_t)n->params[2];
+    const float *wts = (const float *)(uintptr_t)n->params[3];
+    float *out = (float *)(uintptr_t)n->params[4];
+    int64_t V = mock_read_s64(n->params[5]);
+    int64_t D = mock_read_s64(n->params[6]);
+    int64_t L = mock_read_s64(n->params[7]);
+    int32_t B = mock_read_s32(n->params[8]);
+    int32_t mode = mock_read_s32(n->params[9]);
+    int32_t has_w = mock_read_s32(n->params[10]);
+    int32_t idx_i64 = mock_read_s32(n->params[11]);
+    int32_t off_i64 = mock_read_s32(n->params[12]);
+    if (!tbl || !vals || !offs || !out || D <= 0 || B < 0) return;
+    for (int64_t b = 0; b < B; ++b) {
+        int64_t s0 = mock_read_idx(offs, off_i64, b);
+        int64_t s1 = mock_read_idx(offs, off_i64, b + 1);
+        float *dst = out + b * D;
+        for (int64_t d = 0; d < D; ++d) dst[d] = 0.0f;
+        if (s0 < 0 || s1 > L || s1 < s0) continue;
+        for (int64_t k = s0; k < s1; ++k) {
+            int64_t r = mock_read_idx(vals, idx_i64, k);
+            if (r < 0 || r >= V) continue;
+            float w = has_w && wts ? wts[k] : 1.0f;
+            for (int64_t d = 0; d < D; ++d) dst[d] += tbl[r * D + d] * w;
+        }
+        if (mode != 0 && (s1 - s0) > 1) {
+            float inv = 1.0f / (float)(s1 - s0);
+            for (int64_t d = 0; d < D; ++d) dst[d] *= inv;
+        }
+    }
+}
+
+static void mock_exec_embedding_bag_bwd_f32(const MockGraphNode *n) {
+    const float *dout = (const float *)(uintptr_t)n->params[0];
+    const void *vals = (const void *)(uintptr_t)n->params[1];
+    const void *offs = (const void *)(uintptr_t)n->params[2];
+    const float *wts = (const float *)(uintptr_t)n->params[3];
+    float *dtbl = (float *)(uintptr_t)n->params[4];
+    int64_t V = mock_read_s64(n->params[5]);
+    int64_t D = mock_read_s64(n->params[6]);
+    int64_t L = mock_read_s64(n->params[7]);
+    int32_t B = mock_read_s32(n->params[8]);
+    int32_t mode = mock_read_s32(n->params[9]);
+    int32_t has_w = mock_read_s32(n->params[10]);
+    int32_t idx_i64 = mock_read_s32(n->params[11]);
+    int32_t off_i64 = mock_read_s32(n->params[12]);
+    if (!dout || !vals || !offs || !dtbl || D <= 0 || B < 0 || V < 0) return;
+    for (int64_t v = 0; v < V * D; ++v) dtbl[v] = 0.0f;
+    for (int64_t b = 0; b < B; ++b) {
+        int64_t s0 = mock_read_idx(offs, off_i64, b);
+        int64_t s1 = mock_read_idx(offs, off_i64, b + 1);
+        if (s0 < 0 || s1 > L || s1 < s0) continue;
+        const float *gsrc = dout + b * D;
+        float mean_scale = (mode != 0 && (s1 - s0) > 1) ? (1.0f / (float)(s1 - s0)) : 1.0f;
+        for (int64_t k = s0; k < s1; ++k) {
+            int64_t r = mock_read_idx(vals, idx_i64, k);
+            if (r < 0 || r >= V) continue;
+            float sc = has_w && wts ? wts[k] : mean_scale;
+            for (int64_t d = 0; d < D; ++d) dtbl[r * D + d] += gsrc[d] * sc;
+        }
+    }
+}
+
+static void mock_exec_rwad_state_f32(const MockGraphNode *n) {
+    const float *acc = (const float *)(uintptr_t)n->params[0];
+    const float *grad = (const float *)(uintptr_t)n->params[1];
+    float *na = (float *)(uintptr_t)n->params[2];
+    int64_t V = mock_read_s64(n->params[3]);
+    int64_t D = mock_read_s64(n->params[4]);
+    if (!acc || !grad || !na || D <= 0 || V < 0) return;
+    float inv_d = 1.0f / (float)D;
+    for (int64_t v = 0; v < V; ++v) {
+        const float *gr = grad + v * D;
+        float s = 0.0f;
+        for (int64_t d = 0; d < D; ++d) s += gr[d] * gr[d];
+        na[v] = (s == 0.0f) ? acc[v] : (acc[v] + s * inv_d);
+    }
+}
+
+static void mock_exec_rwad_param_f32(const MockGraphNode *n) {
+    const float *w = (const float *)(uintptr_t)n->params[0];
+    const float *g = (const float *)(uintptr_t)n->params[1];
+    const float *na = (const float *)(uintptr_t)n->params[2];
+    float *out = (float *)(uintptr_t)n->params[3];
+    int64_t V = mock_read_s64(n->params[4]);
+    int64_t D = mock_read_s64(n->params[5]);
+    float lr = mock_read_f32(n->params[6]);
+    float eps = mock_read_f32(n->params[7]);
+    float wd = mock_read_f32(n->params[8]);
+    if (!w || !g || !na || !out || D <= 0 || V < 0) return;
+    /* Matches CPU rt_op_rowwise_adagrad_param: g_eff = g + wd*w; w' = w - lr*g_eff/denom. */
+    for (int64_t v = 0; v < V; ++v) {
+        float denom = sqrtf(na[v]) + eps;
+        float scale = lr / denom;
+        for (int64_t d = 0; d < D; ++d) {
+            int64_t k = v * D + d;
+            float g_eff = g[k] + wd * w[k];
+            out[k] = w[k] - g_eff * scale;
+        }
+    }
+}
+
+static void mock_exec_j2p_f32(const MockGraphNode *n) {
+    const float *vals = (const float *)(uintptr_t)n->params[0];
+    const void *offs = (const void *)(uintptr_t)n->params[1];
+    float *out = (float *)(uintptr_t)n->params[2];
+    int64_t D = mock_read_s64(n->params[3]);
+    int64_t L = mock_read_s64(n->params[4]);
+    int32_t B = mock_read_s32(n->params[5]);
+    int32_t max_len = mock_read_s32(n->params[6]);
+    int32_t off_i64 = mock_read_s32(n->params[7]);
+    float pad = mock_read_f32(n->params[8]);
+    if (!vals || !offs || !out || D <= 0 || max_len < 0 || B < 0) return;
+    int64_t total = (int64_t)B * max_len * D;
+    for (int64_t i = 0; i < total; ++i) out[i] = pad;
+    for (int64_t b = 0; b < B; ++b) {
+        int64_t s0 = mock_read_idx(offs, off_i64, b);
+        int64_t s1 = mock_read_idx(offs, off_i64, b + 1);
+        if (s0 < 0 || s1 > L || s1 < s0) continue;
+        int64_t cnt = s1 - s0;
+        if (cnt > max_len) cnt = max_len;
+        for (int64_t j = 0; j < cnt; ++j) {
+            for (int64_t d = 0; d < D; ++d)
+                out[b * max_len * D + j * D + d] = vals[(s0 + j) * D + d];
+        }
+    }
+}
+
+static void mock_exec_p2j_f32(const MockGraphNode *n) {
+    const float *padded = (const float *)(uintptr_t)n->params[0];
+    const void *offs = (const void *)(uintptr_t)n->params[1];
+    const int32_t *batch_id = (const int32_t *)(uintptr_t)n->params[2];
+    float *out = (float *)(uintptr_t)n->params[3];
+    int64_t D = mock_read_s64(n->params[4]);
+    int64_t L = mock_read_s64(n->params[5]);
+    int32_t B = mock_read_s32(n->params[6]);
+    int32_t max_len = mock_read_s32(n->params[7]);
+    int32_t off_i64 = mock_read_s32(n->params[8]);
+    if (!padded || !offs || !out || !batch_id || D <= 0 || L < 0) return;
+    for (int64_t l = 0; l < L; ++l) {
+        int64_t b = batch_id[l];
+        for (int64_t d = 0; d < D; ++d) out[l * D + d] = 0.0f;
+        /* Sentinel (-1) or out-of-range b: row stays zero (matches PTX bounds check). */
+        if (b < 0 || b >= B) continue;
+        int64_t s0 = mock_read_idx(offs, off_i64, b);
+        int64_t j = l - s0;
+        if (j < 0 || j >= max_len) continue;
+        for (int64_t d = 0; d < D; ++d)
+            out[l * D + d] = padded[b * max_len * D + j * D + d];
+    }
+}
+
+static void mock_exec_bucketize_f32_i64(const MockGraphNode *n) {
+    const float *x = (const float *)(uintptr_t)n->params[0];
+    const float *bnd = (const float *)(uintptr_t)n->params[1];
+    int64_t *out = (int64_t *)(uintptr_t)n->params[2];
+    int64_t N = mock_read_s64(n->params[3]);
+    int64_t M = mock_read_s64(n->params[4]);
+    int32_t right = mock_read_s32(n->params[5]);
+    if (!x || !bnd || !out) return;
+    for (int64_t i = 0; i < N; ++i) {
+        float v = x[i];
+        /* NaN bucketizes to M (matches CPU rt_op_bucketize and torch.bucketize). */
+        if (isnan(v)) { out[i] = M; continue; }
+        int64_t lo = 0, hi = M;
+        while (lo < hi) {
+            int64_t mid = lo + (hi - lo) / 2;
+            int cmp = right ? (bnd[mid] <= v) : (bnd[mid] < v);
+            if (cmp) lo = mid + 1; else hi = mid;
+        }
+        out[i] = lo;
+    }
+}
+
+static void mock_exec_argsort_i64(const MockGraphNode *n) {
+    const int64_t *x = (const int64_t *)(uintptr_t)n->params[0];
+    int64_t *out = (int64_t *)(uintptr_t)n->params[1];
+    int64_t N = mock_read_s64(n->params[2]);
+    int32_t desc = mock_read_s32(n->params[3]);
+    unsigned int outer = n->gx;
+    if (!x || !out || N < 0) return;
+    for (unsigned int o = 0; o < outer; ++o) {
+        const int64_t *row_x = x + (size_t)o * N;
+        int64_t *row_o = out + (size_t)o * N;
+        for (int64_t i = 0; i < N; ++i) row_o[i] = i;
+        for (int64_t i = 1; i < N; ++i) {
+            int64_t idx = row_o[i];
+            int64_t key = row_x[idx];
+            int64_t j = i;
+            while (j > 0) {
+                int64_t idx_prev = row_o[j - 1];
+                int64_t key_prev = row_x[idx_prev];
+                int cmp = desc ? (key_prev < key) : (key_prev > key);
+                if (!cmp) break;
+                row_o[j] = row_o[j - 1];
+                j--;
+            }
+            row_o[j] = idx;
+        }
+    }
+}
+
+static void mock_exec_unique_consecutive_i64(const MockGraphNode *n) {
+    const int64_t *in = (const int64_t *)(uintptr_t)n->params[0];
+    int64_t *out = (int64_t *)(uintptr_t)n->params[1];
+    int64_t *inv = (int64_t *)(uintptr_t)n->params[2];
+    int64_t *cnt = (int64_t *)(uintptr_t)n->params[3];
+    int64_t *n_unique = (int64_t *)(uintptr_t)n->params[4];
+    int64_t N = mock_read_s64(n->params[5]);
+    if (!in || !out || !inv || !cnt || !n_unique) return;
+    if (N <= 0) { *n_unique = 0; return; }
+    int64_t w = 0, c = 1;
+    int64_t cur = in[0];
+    inv[0] = 0;
+    for (int64_t i = 1; i < N; ++i) {
+        if (in[i] == cur) { c++; }
+        else { out[w] = cur; cnt[w] = c; w++; cur = in[i]; c = 1; }
+        inv[i] = w;
+    }
+    out[w] = cur; cnt[w] = c;
+    *n_unique = w + 1;
+}
+
+static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n) {
+    if (!func) return;
+    const char *name = func->name;
+    if (strcmp(name, "alien_plan_embedding_bag_f32") == 0) mock_exec_embedding_bag_f32(n);
+    else if (strcmp(name, "alien_plan_embedding_bag_bwd_f32") == 0) mock_exec_embedding_bag_bwd_f32(n);
+    else if (strcmp(name, "alien_plan_rowwise_adagrad_state_f32") == 0) mock_exec_rwad_state_f32(n);
+    else if (strcmp(name, "alien_plan_rowwise_adagrad_param_f32") == 0) mock_exec_rwad_param_f32(n);
+    else if (strcmp(name, "alien_plan_jagged_to_padded_f32") == 0) mock_exec_j2p_f32(n);
+    else if (strcmp(name, "alien_plan_padded_to_jagged_f32") == 0) mock_exec_p2j_f32(n);
+    else if (strcmp(name, "alien_plan_bucketize_f32_i64") == 0) mock_exec_bucketize_f32_i64(n);
+    else if (strcmp(name, "alien_plan_argsort_i64_insertion") == 0) mock_exec_argsort_i64(n);
+    else if (strcmp(name, "alien_plan_unique_consecutive_i64") == 0) mock_exec_unique_consecutive_i64(n);
+    /* Unknown kernels are silently ignored by the mock (other kernels under test
+     * use their own mock paths; the plan auto-capture path only launches the 9 above). */
+}
+
+/* Per-kernel parameter sizes (4 or 8 bytes) used when recording/replaying launches. */
+static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
+    static const int K1[13] = {8,8,8,8,8, 8,8,8, 4,4,4,4,4};
+    static const int K3[5]  = {8,8,8, 8,8};
+    static const int K4[9]  = {8,8,8,8, 8,8, 4,4,4};
+    static const int K5[9]  = {8,8,8, 8,8, 4,4,4, 4};
+    static const int K6[9]  = {8,8,8,8, 8,8, 4,4,4};
+    static const int K7[6]  = {8,8,8, 8,8, 4};
+    static const int K8[4]  = {8,8, 8, 4};
+    static const int K9[6]  = {8,8,8,8,8, 8};
+    const int *src = NULL; int n = 0;
+    if (strcmp(name, "alien_plan_embedding_bag_f32") == 0 ||
+        strcmp(name, "alien_plan_embedding_bag_bwd_f32") == 0) { src = K1; n = 13; }
+    else if (strcmp(name, "alien_plan_rowwise_adagrad_state_f32") == 0) { src = K3; n = 5; }
+    else if (strcmp(name, "alien_plan_rowwise_adagrad_param_f32") == 0) { src = K4; n = 9; }
+    else if (strcmp(name, "alien_plan_jagged_to_padded_f32") == 0) { src = K5; n = 9; }
+    else if (strcmp(name, "alien_plan_padded_to_jagged_f32") == 0) { src = K6; n = 9; }
+    else if (strcmp(name, "alien_plan_bucketize_f32_i64") == 0) { src = K7; n = 6; }
+    else if (strcmp(name, "alien_plan_argsort_i64_insertion") == 0) { src = K8; n = 4; }
+    else if (strcmp(name, "alien_plan_unique_consecutive_i64") == 0) { src = K9; n = 6; }
+    else return 0;
+    if (n > max_sizes) n = max_sizes;
+    for (int i = 0; i < n; ++i) out_sizes[i] = src[i];
+    return n;
+}
+
+static void mock_snapshot_params(MockGraphNode *node, const char *name,
+                                 void **kernelParams) {
+    int sizes[MOCK_CAPTURE_MAX_PARAMS];
+    int n = mock_kernel_schema(name, sizes, MOCK_CAPTURE_MAX_PARAMS);
+    node->nparam = n;
+    for (int i = 0; i < n; ++i) {
+        node->params[i] = 0;
+        if (kernelParams && kernelParams[i]) {
+            memcpy(&node->params[i], kernelParams[i], (size_t)sizes[i]);
+        }
+    }
+}
+
+static void mock_record_or_exec_launch(struct CUfunc_st *f,
+                                       unsigned int gx, unsigned int gy, unsigned int gz,
+                                       unsigned int bx, unsigned int by, unsigned int bz,
+                                       void **kernelParams) {
+    MockGraphNode node = {0};
+    node.kind = MOCK_NODE_LAUNCH;
+    node.func = f;
+    node.gx = gx; node.gy = gy; node.gz = gz;
+    node.bx = bx; node.by = by; node.bz = bz;
+    mock_snapshot_params(&node, f ? f->name : "", kernelParams);
+    if (g_stream && g_stream->is_capturing && g_stream->cap_graph) {
+        struct CUgraph_st *g = g_stream->cap_graph;
+        if (g->n_nodes < MOCK_CAPTURE_MAX_NODES) g->nodes[g->n_nodes++] = node;
+    } else {
+        mock_dispatch_kernel(f, &node);
+    }
+}
+
+static void mock_record_or_exec_memcpy_d2d(CUdeviceptr dst, CUdeviceptr src, size_t nbytes) {
+    if (g_stream && g_stream->is_capturing && g_stream->cap_graph) {
+        struct CUgraph_st *g = g_stream->cap_graph;
+        if (g->n_nodes >= MOCK_CAPTURE_MAX_NODES) return;
+        MockGraphNode *node = &g->nodes[g->n_nodes++];
+        node->kind = MOCK_NODE_MEMCPY_D2D;
+        node->dst = dst; node->src = src; node->nbytes = nbytes;
+    } else {
+        if (nbytes > 0 && dst && src)
+            memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, nbytes);
+    }
+}
+
+static void mock_record_or_exec_memset_d32(CUdeviceptr dst, unsigned int val, size_t n) {
+    if (g_stream && g_stream->is_capturing && g_stream->cap_graph) {
+        struct CUgraph_st *g = g_stream->cap_graph;
+        if (g->n_nodes >= MOCK_CAPTURE_MAX_NODES) return;
+        MockGraphNode *node = &g->nodes[g->n_nodes++];
+        node->kind = MOCK_NODE_MEMSET_D32;
+        node->dst = dst; node->memset_val = val; node->memset_n = n;
+    } else {
+        uint32_t *p = (uint32_t *)(uintptr_t)dst;
+        for (size_t i = 0; i < n; ++i) p[i] = val;
+    }
+}
+
+static void mock_record_or_exec_memset_d8(CUdeviceptr dst, unsigned char val, size_t n) {
+    if (g_stream && g_stream->is_capturing && g_stream->cap_graph) {
+        struct CUgraph_st *g = g_stream->cap_graph;
+        if (g->n_nodes >= MOCK_CAPTURE_MAX_NODES) return;
+        MockGraphNode *node = &g->nodes[g->n_nodes++];
+        node->kind = MOCK_NODE_MEMSET_D8;
+        node->dst = dst; node->memset_val = val; node->memset_n = n;
+    } else {
+        if (dst && n > 0) memset((void *)(uintptr_t)dst, val, n);
+    }
+}
+
+static void mock_replay_node(const MockGraphNode *node) {
+    switch (node->kind) {
+        case MOCK_NODE_LAUNCH: mock_dispatch_kernel(node->func, node); break;
+        case MOCK_NODE_MEMCPY_D2D:
+            if (node->dst && node->src && node->nbytes > 0)
+                memmove((void *)(uintptr_t)node->dst, (const void *)(uintptr_t)node->src, node->nbytes);
+            break;
+        case MOCK_NODE_MEMSET_D32: {
+            uint32_t *p = (uint32_t *)(uintptr_t)node->dst;
+            for (size_t i = 0; i < node->memset_n; ++i) p[i] = node->memset_val;
+            break;
+        }
+        case MOCK_NODE_MEMSET_D8:
+            if (node->dst && node->memset_n > 0)
+                memset((void *)(uintptr_t)node->dst, (int)node->memset_val, node->memset_n);
+            break;
+        default: break;
+    }
+}
 
 static int mock_fault(const char *name) {
     const char *setting = getenv(name);
@@ -178,6 +591,9 @@ CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
     if (!dptr) {
         return CUDA_ERROR_INVALID_VALUE;
     }
+    /* Real NVIDIA driver forbids cuMemAlloc_v2 during stream capture; enforce the
+     * same rule so a missed pool pre-warm is caught at test time. */
+    if (g_stream && g_stream->is_capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
     size_t sz = bytesize ? bytesize : 1;
     if (mock_fault("ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC") && sz > 256) {
         return CUDA_ERROR_OUT_OF_MEMORY;
@@ -192,6 +608,8 @@ CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
 
 CUresult cuMemFree_v2(CUdeviceptr dptr) {
     mock_log_call("cuMemFree_v2");
+    /* Real NVIDIA driver forbids cuMemFree_v2 during stream capture. */
+    if (g_stream && g_stream->is_capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
     if (dptr != 0) {
         free((void *)(uintptr_t)dptr);
     }
@@ -268,13 +686,17 @@ CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
 CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N, CUstream stream) {
     mock_log_call("cuMemsetD8Async");
     if (!stream || stream != g_stream) return CUDA_ERROR_INVALID_VALUE;
-    return cuMemsetD8_v2(dstDevice, uc, N);
+    if (N > 0 && dstDevice == 0) return CUDA_ERROR_INVALID_VALUE;
+    mock_record_or_exec_memset_d8(dstDevice, uc, N);
+    return CUDA_SUCCESS;
 }
 
 CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N, CUstream stream) {
     mock_log_call("cuMemsetD32Async");
     if (!stream || stream != g_stream) return CUDA_ERROR_INVALID_VALUE;
-    return cuMemsetD32_v2(dstDevice, ui, N);
+    if (N > 0 && dstDevice == 0) return CUDA_ERROR_INVALID_VALUE;
+    mock_record_or_exec_memset_d32(dstDevice, ui, N);
+    return CUDA_SUCCESS;
 }
 
 CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount) {
@@ -286,6 +708,15 @@ CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t By
         return CUDA_ERROR_INVALID_VALUE;
     }
     memmove((void *)(uintptr_t)dstDevice, (const void *)(uintptr_t)srcDevice, ByteCount);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream) {
+    mock_log_call("cuMemcpyDtoDAsync_v2");
+    if (!hStream || hStream != g_stream) return CUDA_ERROR_INVALID_VALUE;
+    if (ByteCount == 0) return CUDA_SUCCESS;
+    if (dstDevice == 0 || srcDevice == 0) return CUDA_ERROR_INVALID_VALUE;
+    mock_record_or_exec_memcpy_d2d(dstDevice, srcDevice, ByteCount);
     return CUDA_SUCCESS;
 }
 
@@ -324,6 +755,9 @@ CUresult cuModuleLoadDataEx(CUmodule *module, const void *image, unsigned int nu
     if (!module || !image) {
         return CUDA_ERROR_INVALID_VALUE;
     }
+    /* Real NVIDIA driver forbids cuModuleLoadDataEx during stream capture; enforce the
+     * same rule so a missing pre-capture ensure_mod call is caught at test time. */
+    if (g_stream && g_stream->is_capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
     struct CUmod_st *m = (struct CUmod_st *)calloc(1, sizeof(*m));
     if (!m) {
         return CUDA_ERROR_OUT_OF_MEMORY;
@@ -384,19 +818,84 @@ CUresult cuLaunchKernel(CUfunction f,
                         unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
                         unsigned int sharedMemBytes, CUstream hStream,
                         void **kernelParams, void **extra) {
-    (void)gridDimX;
-    (void)gridDimY;
-    (void)gridDimZ;
-    (void)blockDimX;
-    (void)blockDimY;
-    (void)blockDimZ;
     (void)sharedMemBytes;
-    (void)kernelParams;
     (void)extra;
     mock_log_call("cuLaunchKernel");
     if (!f || !hStream || hStream != g_stream) {
         return CUDA_ERROR_INVALID_VALUE;
     }
+    mock_record_or_exec_launch(f, gridDimX, gridDimY, gridDimZ,
+                               blockDimX, blockDimY, blockDimZ, kernelParams);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode) {
+    (void)mode;
+    mock_log_call("cuStreamBeginCapture_v2");
+    if (!hStream || hStream != g_stream || hStream->is_capturing) return CUDA_ERROR_INVALID_VALUE;
+    struct CUgraph_st *g = (struct CUgraph_st *)calloc(1, sizeof(*g));
+    if (!g) return CUDA_ERROR_OUT_OF_MEMORY;
+    hStream->is_capturing = 1;
+    hStream->cap_graph = g;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
+    mock_log_call("cuStreamEndCapture");
+    if (!hStream || hStream != g_stream || !hStream->is_capturing || !phGraph) return CUDA_ERROR_INVALID_VALUE;
+    *phGraph = hStream->cap_graph;
+    hStream->cap_graph = NULL;
+    hStream->is_capturing = 0;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamIsCapturing(CUstream hStream, int *captureStatus) {
+    mock_log_call("cuStreamIsCapturing");
+    if (!hStream || !captureStatus) return CUDA_ERROR_INVALID_VALUE;
+    *captureStatus = hStream->is_capturing ? 1 : 0;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphInstantiateWithFlags(CUgraphExec *phExec, CUgraph hGraph, unsigned long long flags) {
+    (void)flags;
+    mock_log_call("cuGraphInstantiateWithFlags");
+    if (!phExec || !hGraph) return CUDA_ERROR_INVALID_VALUE;
+    struct CUgraphExec_st *e = (struct CUgraphExec_st *)calloc(1, sizeof(*e));
+    if (!e) return CUDA_ERROR_OUT_OF_MEMORY;
+    e->n_nodes = hGraph->n_nodes;
+    if (e->n_nodes > 0) {
+        e->nodes = (MockGraphNode *)malloc((size_t)e->n_nodes * sizeof(MockGraphNode));
+        if (!e->nodes) { free(e); return CUDA_ERROR_OUT_OF_MEMORY; }
+        memcpy(e->nodes, hGraph->nodes, (size_t)e->n_nodes * sizeof(MockGraphNode));
+    }
+    *phExec = e;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphInstantiate(CUgraphExec *phExec, CUgraph hGraph, void *phErrorNode, char *log, size_t bufsz) {
+    (void)phErrorNode; (void)log; (void)bufsz;
+    return cuGraphInstantiateWithFlags(phExec, hGraph, 0ULL);
+}
+
+CUresult cuGraphLaunch(CUgraphExec hExec, CUstream hStream) {
+    mock_log_call("cuGraphLaunch");
+    if (!hExec || !hStream || hStream != g_stream) return CUDA_ERROR_INVALID_VALUE;
+    for (int i = 0; i < hExec->n_nodes; ++i) mock_replay_node(&hExec->nodes[i]);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphDestroy(CUgraph hGraph) {
+    mock_log_call("cuGraphDestroy");
+    if (!hGraph) return CUDA_ERROR_INVALID_VALUE;
+    free(hGraph);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphExecDestroy(CUgraphExec hExec) {
+    mock_log_call("cuGraphExecDestroy");
+    if (!hExec) return CUDA_ERROR_INVALID_VALUE;
+    free(hExec->nodes);
+    free(hExec);
     return CUDA_SUCCESS;
 }
 
@@ -421,6 +920,8 @@ CUresult cuStreamSynchronize(CUstream hStream) {
     if (!hStream || hStream != g_stream || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC")) {
         return CUDA_ERROR_INVALID_VALUE;
     }
+    /* Real NVIDIA driver forbids cuStreamSynchronize on a stream in capture mode. */
+    if (hStream->is_capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
     /* ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER=N lets the first N synchronizations
      * succeed and fails every later one (e.g. a batch commit that succeeds
      * followed by a pool-full free that does not). */

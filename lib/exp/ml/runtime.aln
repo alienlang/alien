@@ -30,7 +30,7 @@
           rt-upload-i64 rt-download-i64
           rt-upload-bytes rt-download-bytes
           rt-kernel-load rt-kernel-load-arch rt-kernel-list rt-kernel-launch rt-batch-run
-          rt-plan-create rt-plan-run rt-plan-free
+          rt-plan-create rt-plan-run rt-plan-free rt-plan-info
           rt-fill rt-arange rt-ew-unary rt-ew-binary rt-ew-ternary
           rt-cast rt-copy-strided rt-gemm rt-bmm
           rt-reduce-axis rt-gather rt-scatter-add
@@ -1654,6 +1654,10 @@
   (def rt-plan-free ((sess RtSession) (plan-id i64)) -> (pair sym any) (!io !net !try)
     (let ((r (rt-rpc sess (cat "PLAN_FREE " (str plan-id)))))
       (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Returns daemon-side PLAN_INFO diagnostic payload string: "ops=N cgraph=0|1 replays=R captures=C".
+  (def rt-plan-info ((sess RtSession) (plan-id i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc sess (cat "PLAN_INFO " (str plan-id))))
 
   ;; ---------------------------------------------------------------------------
   ;; Distributed process group and collective RPC wrappers (7 verbs)

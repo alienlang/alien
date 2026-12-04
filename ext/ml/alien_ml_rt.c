@@ -6,6 +6,7 @@
 #include "rt_dist.h"
 #include "rt_cuda_graph.h"
 #include "rt_cuda_recsys.h"
+#include "rt_cuda_plan_ops.h"
 #include "rt_shm.h"
 
 /* Forward decl for 64-bit async stream fill */
@@ -1272,6 +1273,9 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             (mode != 0 && mode != 1)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad EMBEDDING_BAG dims or mode"); return false;
         }
+        if (st->is_cuda) return rt_cuda_op_embedding_bag(st, rt_lookup_handle(st, ht), rt_lookup_handle(st, hv),
+                                                         rt_lookup_handle(st, ho), sw, V, B, D, (int)mode,
+                                                         out_h, errcode, errbuf, errsz);
         return rt_op_embedding_bag(st, rt_lookup_handle(st, ht), rt_lookup_handle(st, hv),
                                    rt_lookup_handle(st, ho), sw, V, B, D, (int)mode,
                                    out_h, errcode, errbuf, errsz);
@@ -1294,6 +1298,9 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             (mode != 0 && mode != 1)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad EMBEDDING_BAG_BWD dims or mode"); return false;
         }
+        if (st->is_cuda) return rt_cuda_op_embedding_bag_bwd(st, rt_lookup_handle(st, hg), rt_lookup_handle(st, hv),
+                                                             rt_lookup_handle(st, ho), sw, V, B, D, (int)mode,
+                                                             out_h, errcode, errbuf, errsz);
         return rt_op_embedding_bag_bwd(st, rt_lookup_handle(st, hg), rt_lookup_handle(st, hv),
                                        rt_lookup_handle(st, ho), sw, V, B, D, (int)mode,
                                        out_h, errcode, errbuf, errsz);
@@ -1309,6 +1316,9 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         if (!rt_parse_i64(toks[4], &V) || !rt_parse_i64(toks[5], &D) || !rt_parse_scalar_val(DT_F64, toks[6], &wd_a)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad ROWWISE_ADAGRAD_STATE args"); return false;
         }
+        if (st->is_cuda) return rt_cuda_op_rowwise_adagrad_state(st, rt_lookup_handle(st, hw), rt_lookup_handle(st, hg),
+                                                                 rt_lookup_handle(st, hs), V, D, wd_a.val.f64,
+                                                                 out_h, errcode, errbuf, errsz);
         return rt_op_rowwise_adagrad_state(st, rt_lookup_handle(st, hw), rt_lookup_handle(st, hg),
                                            rt_lookup_handle(st, hs), V, D, wd_a.val.f64,
                                            out_h, errcode, errbuf, errsz);
@@ -1327,6 +1337,10 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             !rt_parse_scalar_val(DT_F64, toks[8], &eps_a)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad ROWWISE_ADAGRAD_PARAM args"); return false;
         }
+        if (st->is_cuda) return rt_cuda_op_rowwise_adagrad_param(st, rt_lookup_handle(st, hw), rt_lookup_handle(st, hg),
+                                                                 rt_lookup_handle(st, hs), V, D,
+                                                                 lr_a.val.f64, wd_a.val.f64, eps_a.val.f64,
+                                                                 out_h, errcode, errbuf, errsz);
         return rt_op_rowwise_adagrad_param(st, rt_lookup_handle(st, hw), rt_lookup_handle(st, hg),
                                            rt_lookup_handle(st, hs), V, D,
                                            lr_a.val.f64, wd_a.val.f64, eps_a.val.f64,
@@ -1345,6 +1359,8 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             !rt_parse_scalar_val(dt, toks[7], &pv)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad JAGGED_TO_PADDED args"); return false;
         }
+        if (st->is_cuda) return rt_cuda_op_jagged_to_padded(st, rt_lookup_handle(st, hv), rt_lookup_handle(st, ho),
+                                                            B, ml, D, &pv, out_h, errcode, errbuf, errsz);
         return rt_op_jagged_to_padded(st, rt_lookup_handle(st, hv), rt_lookup_handle(st, ho),
                                       B, ml, D, &pv, out_h, errcode, errbuf, errsz);
     }
@@ -1358,6 +1374,8 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             !rt_parse_i64(toks[5], &D) || !rt_parse_i64(toks[6], &L)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad PADDED_TO_JAGGED args"); return false;
         }
+        if (st->is_cuda) return rt_cuda_op_padded_to_jagged(st, rt_lookup_handle(st, hd), rt_lookup_handle(st, ho),
+                                                            B, ml, D, L, out_h, errcode, errbuf, errsz);
         return rt_op_padded_to_jagged(st, rt_lookup_handle(st, hd), rt_lookup_handle(st, ho),
                                       B, ml, D, L, out_h, errcode, errbuf, errsz);
     }
@@ -1371,6 +1389,8 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             (desc != 0 && desc != 1)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad ARGSORT args"); return false;
         }
+        if (st->is_cuda) return rt_cuda_op_argsort(st, rt_lookup_handle(st, hi), outer, alen, inner, desc != 0,
+                                                   out_h, errcode, errbuf, errsz);
         return rt_op_argsort(st, rt_lookup_handle(st, hi), outer, alen, inner, desc != 0,
                              out_h, errcode, errbuf, errsz);
     }
@@ -1383,6 +1403,8 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         if (!rt_parse_i64(toks[3], &right) || (right != 0 && right != 1)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad BUCKETIZE args"); return false;
         }
+        if (st->is_cuda) return rt_cuda_op_bucketize(st, rt_lookup_handle(st, hi), rt_lookup_handle(st, hb), right != 0,
+                                                     out_h, errcode, errbuf, errsz);
         return rt_op_bucketize(st, rt_lookup_handle(st, hi), rt_lookup_handle(st, hb), right != 0,
                                out_h, errcode, errbuf, errsz);
     }
@@ -1390,6 +1412,7 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         if (ntoks != 2) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "UNIQUE_CONSECUTIVE expects 1 arg"); return false; }
         uint64_t hi = 0;
         if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
+        if (st->is_cuda) return rt_cuda_op_unique_consecutive(st, rt_lookup_handle(st, hi), out_h, errcode, errbuf, errsz);
         return rt_op_unique_consecutive(st, rt_lookup_handle(st, hi), out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "HSTU_ATTN_FWD") == 0) {
@@ -2735,8 +2758,20 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         st->plans[plan_id & (RT_MAX_PLANS - 1)] = NULL;
-        rt_plan_free_struct(pl);
+        rt_plan_free_with_cg(st, pl);
         send_ok(fd, req_id, NULL);
+        return true;
+    }
+    if (strcmp(verb, "PLAN_INFO") == 0) {
+        int plan_id = 0;
+        RtCompiledPlan *pl = NULL;
+        if (ntoks != 4 || !rt_parse_int(toks[3], &plan_id) || !(pl = rt_plan_lookup(st, plan_id))) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
+            return true;
+        }
+        char payload[128];
+        rt_plan_info_payload(pl, payload, sizeof(payload));
+        send_ok(fd, req_id, payload);
         return true;
     }
     if (strcmp(verb, "DIST_ALL_TO_ALL") == 0) {

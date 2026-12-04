@@ -226,6 +226,17 @@ typedef struct {
     CUfunction fn_copy_3d_to_2d;
     CUfunction fn_copy_2d_slice;
     CUfunction fn_fill_u64;
+    /* Built-in PTX 7.0 GPU plan op kernels (rt_cuda_plan_ops.h), lazy-loaded */
+    CUmodule plan_ops_mod;
+    CUfunction fn_plan_emb_bag;
+    CUfunction fn_plan_emb_bag_bwd;
+    CUfunction fn_plan_rwad_state;
+    CUfunction fn_plan_rwad_param;
+    CUfunction fn_plan_j2p;
+    CUfunction fn_plan_p2j;
+    CUfunction fn_plan_bucketize;
+    CUfunction fn_plan_argsort;
+    CUfunction fn_plan_unique_cons;
 } CudaApi;
 
 typedef struct {
