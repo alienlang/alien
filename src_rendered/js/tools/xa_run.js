@@ -3202,7 +3202,7 @@ function xarPrintHelp() {
   print("  --strict-types        Require explicit type annotations on all top-level defs and reject implicit any");
   print("  -O2, --O2, --o2       Compile script with -O2 optimization");
   print("  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap");
-  print("  --self-test           Run built-in 23-check self-test suite");
+  print("  --self-test           Run the built-in self-test suite");
   print("  -h, --help            Print usage and exit 0");
   return 0n;
 }
@@ -3300,16 +3300,17 @@ function xarParseArgsLoop(args, opts) {
   }
 }
 
-/** Record one self-test check result, printing [PASS] or [FAIL] and incrementing pass/fail counters. */
+/** Number each check from both counters so adding a check cannot duplicate or skip a diagnostic ID. */
 /** @param {boolean} ok @param {string} name @param {string} detail @param {readonly bigint[]} st @caps !io @returns {readonly bigint[]} */
 function xarStRecord(ok, name, detail, st) {
   const passed = al_vec_get_or(st, 0n, 0n);
   const failed = al_vec_get_or(st, 1n, 0n);
+  const label = (String(al_wrap((al_wrap((passed + failed)) + 1n))) + ". " + name);
   if (al_truthy(ok)) {
-    print(("[PASS] " + name + ((al_len(detail) > 0n) ? (" (" + detail + ")") : "")));
+    print(("[PASS] " + label + ((al_len(detail) > 0n) ? (" (" + detail + ")") : "")));
     return [al_wrap((passed + 1n)), failed];
   } else {
-    print(("[FAIL] " + name + ((al_len(detail) > 0n) ? (": " + detail) : "")));
+    print(("[FAIL] " + label + ((al_len(detail) > 0n) ? (": " + detail) : "")));
     return [passed, al_wrap((failed + 1n))];
   }
 }
@@ -3430,7 +3431,7 @@ function xarStInoNlink(path) {
   }
 }
 
-/** Run self-test checks 16..21 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11). */
+/** Check filesystem, tool discovery, script path, and environment invariants after the core runner checks. */
 /** @param {string} selfExe @param {string} cli @param {string} compiler @param {XarStrList} base @param {string} work @param {string} cacheDir @param {string} fastScript @param {readonly bigint[]} st0 @caps (!io !fs !exec !try) @returns {readonly bigint[]} */
 function xarStRunAuditChecks(selfExe, cli, compiler, base, work, cacheDir, fastScript, st0) {
   const mi1 = ("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n" + "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n" + "102 100 0:80 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n");
@@ -3453,7 +3454,7 @@ function xarStRunAuditChecks(selfExe, cli, compiler, base, work, cacheDir, fastS
       )
       : null
   );
-  const st15 = xarStRecord(ok15, "16. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)", (al_truthy(ok15) ? "5 over-mount cases verified" : "over-mount bypassed"), st0);
+  const st15 = xarStRecord(ok15, "mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)", (al_truthy(ok15) ? "5 over-mount cases verified" : "over-mount bypassed"), st0);
   const hlCache = xarPathJoin(work, "hl_cache");
   const hlOther = xarPathJoin(work, "hl_other");
   const hlScript = xarPathJoin(work, "hl_s.aln");
@@ -3525,7 +3526,7 @@ function xarStRunAuditChecks(selfExe, cli, compiler, base, work, cacheDir, fastS
       )
       : null
   );
-  const st16 = xarStRecord(ok16, "17. cache fast path enforces nlink == 1 on sentinel/binary/sidecar", (
+  const st16 = xarStRecord(ok16, "cache fast path enforces nlink == 1 on sentinel/binary/sidecar", (
     al_truthy(ok16)
       ? "hardlinks rejected & replaced"
       : (in1 + " -> " + in2 + " -> " + in3 + " / " + sh3 + " -> " + sh4)
@@ -3557,11 +3558,11 @@ function xarStRunAuditChecks(selfExe, cli, compiler, base, work, cacheDir, fastS
       )
     )
   );
-  const st17 = xarStRecord(ok17, "18. xar-realpath preserves trailing '/' on symlink targets", (al_truthy(ok17) ? "file/ -> nil, dir/ -> dir" : "trailing-slash mismatch"), st16);
+  const st17 = xarStRecord(ok17, "xar-realpath preserves trailing '/' on symlink targets", (al_truthy(ok17) ? "file/ -> nil, dir/ -> dir" : "trailing-slash mismatch"), st16);
   const f3Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; " + "mkdir -p \"$w/inst1/bin\" \"$w/evil1/build\" \"$w/inst2/bin\" \"$w/evil2/lib\"; " + "cp -- \"$self\" \"$w/inst1/bin/alien-run\"; " + "printf '#!/bin/sh\\ntouch -- \"%s/PWNED_TOOL\"\\nexit 1\\n' \"$w/evil1\" > \"$w/evil1/build/alien\"; " + "cp -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " + "chmod 755 -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " + "cli_dir=$(dirname -- \"$cli\"); comp_dir=$(dirname -- \"$comp\"); " + "out1=$(cd \"$w/evil1\" && PATH=\"$cli_dir:$comp_dir:/usr/bin:/bin\" \"$w/inst1/bin/alien-run\" --cache-dir \"$cdir\" \"$fast\"); " + "[ \"$out1\" = \"fast-ok\" ]; [ ! -e \"$w/evil1/PWNED_TOOL\" ]; " + "cp -- \"$self\" \"$w/inst2/bin/alien-run\"; cp -- \"$cli\" \"$w/inst2/bin/alien\"; cp -- \"$comp\" \"$w/inst2/bin/alien-compiler\"; " + "printf '; marker\\n' > \"$w/evil2/lib/macros.aln\"; " + "printf '(module evilmod (export evil-val) (def evil-val () 99))\\n' > \"$w/evil2/lib/evilmod.aln\"; " + "printf '(import evilmod)\\n(def xa-cli-main () !io (print (evil-val)) 0)\\n' > \"$w/imp_evil.aln\"; " + "if (cd \"$w/evil2\" && \"$w/inst2/bin/alien-run\" --cache-dir \"$w/c_evil2\" \"$w/imp_evil.aln\" >/dev/null 2>&1); then exit 9; fi; " + "exit 0");
   const r18 = xarStExec(["/bin/sh", "-c", f3Sh, "_", work, selfExe, cli, compiler, fastScript, cacheDir]);
   const ok18 = al_bool((al_vec_get_or(r18, 0n, 1n) === 0n));
-  const st18 = xarStRecord(ok18, "19. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)", (
+  const st18 = xarStRecord(ok18, "no untrusted CWD ./build/ tool or ./lib/ fallback (F3)", (
     al_truthy(ok18)
       ? "CWD hijack & lib injection blocked"
       : ("rc=" + String(al_vec_get_or(r18, 0n, -1n)) + " " + al_vec_get_or(r18, 2n, ""))
@@ -3569,7 +3570,7 @@ function xarStRunAuditChecks(selfExe, cli, compiler, base, work, cacheDir, fastS
   const f4Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; " + "mkdir -p \"$w/fp/build\"; " + "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; " + "printf '(def xa-cli-main () !io (print \"fp-v1\") 0)\\n' > \"$w/fp/s.aln\"; " + "out1=$(\"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\"); [ \"$out1\" = \"fp-v1\" ]; " + "sz=$(stat -c %s -- \"$w/fp/build/alien-compiler\"); mt=$(stat -c %Y -- \"$w/fp/build/alien-compiler\"); " + "head -c \"$sz\" /dev/zero > \"$w/fp/build/c.new\"; chmod 755 -- \"$w/fp/build/c.new\"; " + "mv -f -- \"$w/fp/build/c.new\" \"$w/fp/build/alien-compiler\"; touch -d \"@$mt\" -- \"$w/fp/build/alien-compiler\"; " + "if \"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\" >/dev/null 2>&1; then exit 9; fi; " + "exit 0");
   const r19 = xarStExec(["/bin/sh", "-c", f4Sh, "_", work, selfExe, cli, compiler]);
   const ok19 = al_bool((al_vec_get_or(r19, 0n, 1n) === 0n));
-  const st19 = xarStRecord(ok19, "20. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)", (
+  const st19 = xarStRecord(ok19, "compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)", (
     al_truthy(ok19)
       ? "same-size/mtime swap caused cache miss"
       : ("rc=" + String(al_vec_get_or(r19, 0n, -1n)))
@@ -3577,7 +3578,7 @@ function xarStRunAuditChecks(selfExe, cli, compiler, base, work, cacheDir, fastS
   const f11Sh = ("set -eu; w=\"$1\"; cdir=\"$2\"; shift 2; " + "d=\"$w/d$(printf '\\001')x\"; mkdir -p -- \"$d\"; ln -s -- \"d$(printf '\\001')x\" \"$w/ctrl_link\"; " + "printf '(def xa-cli-main () (!io !exec) (let ((ex (sys-exec (list \"/bin/sh\" \"-c\" \"printf %%s \\\\\\\"\\${ALIEN_SCRIPT_PATH-UNSET}\\\\\\\"\") \"\"))) (print (nth 1 ex)) 0))\\n' > \"$d/s.aln\"; " + "out=$(cd \"$w\" && ALIEN_SCRIPT_PATH=/outer/stale/caller.aln \"$@\" --cache-dir \"$cdir\" ctrl_link/s.aln); " + "[ \"$out\" = \"UNSET\" ]");
   const r20 = xarStExec(append(["/bin/sh", "-c", f11Sh, "_", work, cacheDir], base));
   const ok20 = al_bool((al_vec_get_or(r20, 0n, 1n) === 0n));
-  const st20 = xarStRecord(ok20, "21. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)", (
+  const st20 = xarStRecord(ok20, "stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)", (
     al_truthy(ok20)
       ? "ALIEN_SCRIPT_PATH=UNSET"
       : ("rc=" + String(al_vec_get_or(r20, 0n, -1n)) + " " + al_vec_get_or(r20, 2n, ""))
@@ -3585,7 +3586,7 @@ function xarStRunAuditChecks(selfExe, cli, compiler, base, work, cacheDir, fastS
   const bfSh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; " + "decoy=\"$w/bf_decoy\"; mkdir -p -m 700 -- \"$decoy\"; printf ok > \"$decoy/keep\"; " + "c0777=\"$w/bf_cache777\"; mkdir -p -- \"$c0777\"; chmod 777 -- \"$c0777\"; " + "pbin=\"$w/bf_priv\"; mkdir -p -m 700 -- \"$pbin\"; " + "cp -- \"$cli\" \"$pbin/alien\"; cp -- \"$comp\" \"$pbin/alien-compiler\"; " + "chmod 700 -- \"$pbin/alien\" \"$pbin/alien-compiler\"; " + "out1=$(env \"BASH_FUNC_mktemp%%=() { printf '%s' '$decoy'; }\" \"BASH_FUNC_chmod%%=() { return 0; }\" " + "  \"SHELLOPTS=noexec:nounset\" \"$self\" --no-cache --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " + "[ \"$out1\" = \"fast-ok\" ]; [ -f \"$decoy/keep\" ]; " + "out2=$(env \"BASH_FUNC_stat%%=() { case \\\"\\$2\\\" in '%u') /usr/bin/id -u;; '%a') echo 700;; '%u:%a') printf '%s:700' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%a:%h') printf '%s:600:1' \\\"\\$(/usr/bin/id -u)\\\";; '%u:%h') printf '%s:1' \\\"\\$(/usr/bin/id -u)\\\";; esac; }\" " + "  \"BASH_FUNC_chmod%%=() { return 0; }\" \"SHELLOPTS=noexec\" " + "  \"$self\" --cache-dir \"$c0777\" --cli \"$cli\" --compiler \"$comp\" \"$scr\"); " + "[ \"$out2\" = \"fast-ok\" ]; [ \"$(stat -c '%a' -- \"$c0777\")\" = \"700\" ]; " + "out3=$(env \"BASH_FUNC_[%%=() { return 1; }\" \"SHELLOPTS=noexec\" " + "  \"$self\" --no-cache --cli \"$pbin/alien\" --compiler \"$pbin/alien-compiler\" \"$scr\"); " + "[ \"$out3\" = \"fast-ok\" ]");
   const r21 = xarStExec(["/bin/sh", "-c", bfSh, "_", work, selfExe, cli, compiler, fastScript]);
   const ok21 = al_bool((al_vec_get_or(r21, 0n, 1n) === 0n));
-  const st21 = xarStRecord(ok21, "21. BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp, 0700 cache, or [ -x ]", (
+  const st21 = xarStRecord(ok21, "BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp, 0700 cache, or [ -x ]", (
     al_truthy(ok21)
       ? "mktemp/0700/exec-ok hardened"
       : ("rc=" + String(al_vec_get_or(r21, 0n, -1n)) + " " + al_vec_get_or(r21, 2n, ""))
@@ -3593,7 +3594,7 @@ function xarStRunAuditChecks(selfExe, cli, compiler, base, work, cacheDir, fastS
   const eqSh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; " + "ceq=\"$w/cache=eq\"; errf=\"$w/eq.err\"; " + "out=$(env SHELLOPTS=xtrace \"$self\" --cache-dir \"$ceq\" --cli \"$cli\" --compiler \"$comp\" \"$scr\" 2>\"$errf\"); " + "[ \"$out\" = \"fast-ok\" ]; [ ! -s \"$errf\" ]");
   const r22 = xarStExec(["/bin/sh", "-c", eqSh, "_", work, selfExe, cli, compiler, fastScript]);
   const ok22 = al_bool((al_vec_get_or(r22, 0n, 1n) === 0n));
-  const st22 = xarStRecord(ok22, "22. SHELLOPTS=xtrace does not pollute stderr on '=' cache paths", (
+  const st22 = xarStRecord(ok22, "SHELLOPTS=xtrace does not pollute stderr on '=' cache paths", (
     al_truthy(ok22)
       ? "stderr clean on '=' cache path"
       : ("rc=" + String(al_vec_get_or(r22, 0n, -1n)) + " " + al_vec_get_or(r22, 2n, ""))
@@ -3634,7 +3635,7 @@ function xarStRunSafetyAndSpeed(base, work, cacheDir, st0) {
       )
       : null
   );
-  const st10 = xarStRecord(ok10, "10. --caps static isolation (pure ok, !io rejected under none)", ("pure=" + String(al_vec_get_or(r10Pure, 0n, -1n)) + ", io/none=" + String(al_vec_get_or(r10Io, 0n, -1n)) + ", io/io=" + String(al_vec_get_or(r10IoOk, 0n, -1n))), st0);
+  const st10 = xarStRecord(ok10, "--caps static isolation (pure ok, !io rejected under none)", ("pure=" + String(al_vec_get_or(r10Pure, 0n, -1n)) + ", io/none=" + String(al_vec_get_or(r10Io, 0n, -1n)) + ", io/io=" + String(al_vec_get_or(r10IoOk, 0n, -1n))), st0);
   const r11Ok = xarStExec(append(base, ["--cache-dir", cacheDir, "--check-contracts", ccScript]));
   const r11Req = xarStExec(append(base, ["--cache-dir", cacheDir, "--check-contracts", ccScript, "req"]));
   const r11Ens = xarStExec(append(base, ["--cache-dir", cacheDir, "--check-contracts", ccScript, "ens"]));
@@ -3659,7 +3660,7 @@ function xarStRunSafetyAndSpeed(base, work, cacheDir, st0) {
       )
       : null
   );
-  const st11 = xarStRecord(ok11, "11. --check-contracts catches requires & ensures violations", ("ok=" + String(al_vec_get_or(r11Ok, 0n, -1n)) + ", req=" + String(al_vec_get_or(r11Req, 0n, -1n)) + ", ens=" + String(al_vec_get_or(r11Ens, 0n, -1n))), st10);
+  const st11 = xarStRecord(ok11, "--check-contracts catches requires & ensures violations", ("ok=" + String(al_vec_get_or(r11Ok, 0n, -1n)) + ", req=" + String(al_vec_get_or(r11Req, 0n, -1n)) + ", ens=" + String(al_vec_get_or(r11Ens, 0n, -1n))), st10);
   const bBase = xarStExec(append(base, ["--cache-dir", cacheDir, "--build-only", ioScript]));
   const bO2 = xarStExec(append(base, ["--cache-dir", cacheDir, "-O2", "--build-only", ioScript]));
   const bCaps = xarStExec(append(base, ["--cache-dir", cacheDir, "--caps", "io", "--build-only", ioScript]));
@@ -3713,7 +3714,7 @@ function xarStRunSafetyAndSpeed(base, work, cacheDir, st0) {
       )
       : null
   );
-  const st12 = xarStRecord(ok12, "12. distinct cache entries across -O2/--caps/--check-contracts/--shake/--fast", (al_truthy(ok12) ? "6 distinct 0700/0600 entries" : "cache key collision or build error"), st11);
+  const st12 = xarStRecord(ok12, "distinct cache entries across -O2/--caps/--check-contracts/--shake/--fast", (al_truthy(ok12) ? "6 distinct 0700/0600 entries" : "cache key collision or build error"), st11);
   const spScript = xarPathJoin(work, "script_path_check.aln");
   const _wsp = writeFile(
     spScript,
@@ -3748,7 +3749,7 @@ function xarStRunSafetyAndSpeed(base, work, cacheDir, st0) {
       )
     )
   );
-  const st13 = xarStRecord(ok13, "13. fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH", ("cold=" + xarFormatMs(al_vec_get_or(r13Cold, 3n, 0n)) + "ms, warm=" + xarFormatMs(al_vec_get_or(r13Warm, 3n, 0n)) + "ms"), st12);
+  const st13 = xarStRecord(ok13, "fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH", ("cold=" + xarFormatMs(al_vec_get_or(r13Cold, 3n, 0n)) + "ms, warm=" + xarFormatMs(al_vec_get_or(r13Warm, 3n, 0n)) + "ms"), st12);
   return st13;
 }
 
@@ -3829,7 +3830,7 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
         )
         : null
     );
-    const st1 = xarStRecord(ok1, "1. cold compile + transitive --lib-dir import", ("cold=" + xarFormatMs(al_vec_get_or(r1, 3n, 0n)) + "ms"), [0n, 0n]);
+    const st1 = xarStRecord(ok1, "cold compile + transitive --lib-dir import", ("cold=" + xarFormatMs(al_vec_get_or(r1, 3n, 0n)) + "ms"), [0n, 0n]);
     const r2 = xarStExec(cmdApp);
     const stamp2 = xarStInodeStamp(bin1);
     const ok2 = (
@@ -3842,7 +3843,7 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
         )
       )
     );
-    const st2 = xarStRecord(ok2, "2. warm cache hit (reused + faster)", ("warm=" + xarFormatMs(al_vec_get_or(r2, 3n, 0n)) + "ms vs cold=" + xarFormatMs(al_vec_get_or(r1, 3n, 0n)) + "ms"), st1);
+    const st2 = xarStRecord(ok2, "warm cache hit (reused + faster)", ("warm=" + xarFormatMs(al_vec_get_or(r2, 3n, 0n)) + "ms vs cold=" + xarFormatMs(al_vec_get_or(r1, 3n, 0n)) + "ms"), st1);
     writeFile(
       appScript,
       "(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val2=\" (str (wrap-val))))\n  0)\n"
@@ -3854,7 +3855,7 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
       al_bool((al_vec_get_or(r3, 0n, 1n) === 0n)) &&
       (al_equal(al_vec_get_or(r3, 1n, ""), "val2=15\n") && al_bool((!(al_equal(bin3, bin1)))))
     );
-    const st3 = xarStRecord(ok3, "3. cache invalidation on script change", (al_truthy(ok3) ? "new cache key" : ("out=" + al_vec_get_or(r3, 1n, ""))), st2);
+    const st3 = xarStRecord(ok3, "cache invalidation on script change", (al_truthy(ok3) ? "new cache key" : ("out=" + al_vec_get_or(r3, 1n, ""))), st2);
     writeFile(modLeaf, "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 37))\n");
     const r4 = xarStExec(cmdApp);
     const b4 = xarStExec(append(base, ["--lib-dir", libDir, "--cache-dir", cacheDir, "--build-only", appScript]));
@@ -3863,7 +3864,7 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
       al_bool((al_vec_get_or(r4, 0n, 1n) === 0n)) &&
       (al_equal(al_vec_get_or(r4, 1n, ""), "val2=42\n") && al_bool((!(al_equal(bin4, bin3)))))
     );
-    const st4 = xarStRecord(ok4, "4. cache invalidation on transitive module change", (al_truthy(ok4) ? "new cache key" : ("out=" + al_vec_get_or(r4, 1n, ""))), st3);
+    const st4 = xarStRecord(ok4, "cache invalidation on transitive module change", (al_truthy(ok4) ? "new cache key" : ("out=" + al_vec_get_or(r4, 1n, ""))), st3);
     const r5a = xarStExec(append(base, ["--cache-dir", cacheDir, argsScript, "--help", "--unknown", "-h", "--", "-j", "4"]));
     const r5b = xarStExec(append(base, ["--cache-dir", cacheDir, "--", argsScript, "--help"]));
     const ok5 = (
@@ -3876,7 +3877,7 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
         )
       )
     );
-    const st5 = xarStRecord(ok5, "5. verbatim argument forwarding (--help/--unknown/--)", (al_truthy(ok5) ? "forwarded exact" : ("out=" + al_vec_get_or(r5a, 1n, ""))), st4);
+    const st5 = xarStRecord(ok5, "verbatim argument forwarding (--help/--unknown/--)", (al_truthy(ok5) ? "forwarded exact" : ("out=" + al_vec_get_or(r5a, 1n, ""))), st4);
     const e0 = xarStExec(append(base, ["--cache-dir", cacheDir, exitScript, "0"]));
     const e1 = xarStExec(append(base, ["--cache-dir", cacheDir, exitScript, "1"]));
     const e2 = xarStExec(append(base, ["--cache-dir", cacheDir, exitScript, "2"]));
@@ -3888,7 +3889,7 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
         (al_bool((al_vec_get_or(e2, 0n, 0n) === 2n)) && al_bool((al_vec_get_or(e42, 0n, 0n) === 42n)))
       )
     );
-    const st6 = xarStRecord(ok6, "6. exact exit code propagation (0, 1, 2, 42)", (String(al_vec_get_or(e0, 0n, -1n)) + "," + String(al_vec_get_or(e1, 0n, -1n)) + "," + String(al_vec_get_or(e2, 0n, -1n)) + "," + String(al_vec_get_or(e42, 0n, -1n))), st5);
+    const st6 = xarStRecord(ok6, "exact exit code propagation (0, 1, 2, 42)", (String(al_vec_get_or(e0, 0n, -1n)) + "," + String(al_vec_get_or(e1, 0n, -1n)) + "," + String(al_vec_get_or(e2, 0n, -1n)) + "," + String(al_vec_get_or(e42, 0n, -1n))), st5);
     const b7 = xarStExec(append(base, ["--cache-dir", cacheDir, "--build-only", argsScript]));
     const bin7 = xarStripOneNl(al_vec_get_or(b7, 1n, ""));
     const d7 = (
@@ -3909,7 +3910,7 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
         )
       )
     );
-    const st7 = xarStRecord(ok7, "7. --build-only direct exec + --no-cache conflict (rc=2)", (
+    const st7 = xarStRecord(ok7, "--build-only direct exec + --no-cache conflict (rc=2)", (
       al_truthy(ok7)
         ? "verified"
         : ("rc=" + String(al_vec_get_or(b7, 0n, -1n)) + "/" + String(al_vec_get_or(d7, 0n, -1n)) + "/" + String(al_vec_get_or(bad7, 0n, -1n)))
@@ -3962,7 +3963,7 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
         )
         : null
     );
-    const st8 = xarStRecord(ok8, "8. --no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup", ("leftover=" + String(left8a) + "," + String(left8b) + "," + String(left8c)), st7);
+    const st8 = xarStRecord(ok8, "--no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup", ("leftover=" + String(left8a) + "," + String(left8b) + "," + String(left8c)), st7);
     const r9a = xarStExec(append(base, ["--cache-dir", symCache, argsScript]));
     const r9b = xarStExec(append(base, ["--cache-dir", (symCache + " "), argsScript]));
     const r9c = xarStExec(append(
@@ -4118,7 +4119,7 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
         )
         : null
     );
-    const st9 = xarStRecord(ok9, "9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)", ("rc=" + String(al_vec_get_or(r9a, 0n, -1n)) + "/" + String(al_vec_get_or(r9c, 0n, -1n)) + "/" + String(al_vec_get_or(r9e, 0n, -1n)) + "/" + String(al_vec_get_or(r9g, 0n, -1n)) + "/" + String(al_vec_get_or(r9h, 0n, -1n)) + "/" + String(al_vec_get_or(r9i, 0n, -1n)) + ", target-entries=" + String(tgtCnt)), st8);
+    const st9 = xarStRecord(ok9, "cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)", ("rc=" + String(al_vec_get_or(r9a, 0n, -1n)) + "/" + String(al_vec_get_or(r9c, 0n, -1n)) + "/" + String(al_vec_get_or(r9e, 0n, -1n)) + "/" + String(al_vec_get_or(r9g, 0n, -1n)) + "/" + String(al_vec_get_or(r9h, 0n, -1n)) + "/" + String(al_vec_get_or(r9i, 0n, -1n)) + ", target-entries=" + String(tgtCnt)), st8);
     const st13 = xarStRunSafetyAndSpeed(base, work, cacheDir, st9);
     const r14a = xarStExec(append(base, ["--cache-dir", cacheDir, notcScript]));
     const r14b = xarStExec(append(base, ["--cache-dir", cacheDir, "--no-typecheck", notcScript]));
@@ -4167,7 +4168,7 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
         )
         : null
     );
-    const st14 = xarStRecord(ok14, "14. --no-typecheck bypass + cache key separation", (
+    const st14 = xarStRecord(ok14, "--no-typecheck bypass + cache key separation", (
       al_truthy(ok14)
         ? "distinct cache keys"
         : ("rc=" + String(al_vec_get_or(r14a, 0n, -1n)) + "/" + String(al_vec_get_or(r14b, 0n, -1n)) + "/" + String(al_vec_get_or(r14c, 0n, -1n)))
@@ -4223,7 +4224,7 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
         )
         : null
     );
-    const st15s = xarStRecord(ok15s, "15. --strict-types flag parsing, --no-typecheck conflict, and distinct cache key", (
+    const st15s = xarStRecord(ok15s, "--strict-types flag parsing, --no-typecheck conflict, and distinct cache key", (
       al_truthy(ok15s)
         ? "3 distinct tc/no-tc/strict cache keys"
         : ("cf=" + String(al_vec_get_or(r15Cf, 0n, -1n)) + " run=" + String(al_vec_get_or(r15Run, 0n, -1n)))

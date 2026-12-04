@@ -705,12 +705,14 @@
            nil)
           (t t))))))
 
-;; Verify one optimization-level cell of the trace_mv multiple-value preservation matrix under GC64K.
+;; Verify one optimization-level cell of the trace_mv multiple-value preservation matrix under GC64K. `tuple-over` and
+;; `tuple-under` deliberately return more/fewer values than their `(values ...)` annotation, which Wave-T7 rejects
+;; statically, so both builds pass `--no-typecheck` to keep exercising the runtime guard and trace-wrapper paths.
 (def check-trace-mv-one (w comp alien src-path opt) (!io !fs !exec)
   (let* ((tr-bin (sh/path-join w (cat "trace_mv" opt)))
          (un-bin (sh/path-join w (cat "untraced_mv" opt)))
-         (c-tr (sh/exec-cmd (alien-compile-argv alien comp opt (list "--trace" "*") src-path tr-bin) ""))
-         (c-un (sh/exec-cmd (alien-compile-argv alien comp opt nil src-path un-bin) "")))
+         (c-tr (sh/exec-cmd (alien-compile-argv alien comp opt (list "--no-typecheck" "--trace" "*") src-path tr-bin) ""))
+         (c-un (sh/exec-cmd (alien-compile-argv alien comp opt (list "--no-typecheck") src-path un-bin) "")))
     (if (or (not (fx= (at c-tr 0) 0)) (not (fx= (at c-un 0) 0)))
       (progn
         (print (cat "FAIL: " opt " trace_mv compile failed"))

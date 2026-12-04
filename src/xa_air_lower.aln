@@ -335,12 +335,12 @@
 
 ;; Construct a fresh per-function lowering state for a lifted `lambda` while sharing module data and
 ;; lambda counters.
-(def xa-air-l-st-mk-lam (st lam-name arity retcnt fn-sigs0 self-tgt pguards nlam-id sq root0 used0)
+(def xa-air-l-st-mk-lam (st lam-name arity retcnt fn-sigs0 rguards self-tgt pguards nlam-id sq root0 used0)
   (let ((c (vec-ref st 4)))
     (vec 0 nil nil nil
       (vec lam-name arity retcnt fn-sigs0
         (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) 0
-        used0 nil 0 nil 0 (vec-ref c 13) nil (cons self-tgt pguards)
+        used0 nil 0 nil 0 (vec-ref c 13) rguards (cons self-tgt pguards)
         (vec-ref c 16) nil nlam-id (vec-ref c 19)
         sq nil (map) 0 root0 nil))))
 
@@ -875,6 +875,7 @@
       (equal hn "__xa_plain_vec_p")
       (equal hn "__xa_raw_f64_struct_p")
       (equal hn "__xa_raw_i64_struct_p")
+      (equal hn "__xa_lam_ret")
       (equal hn "lambda")
       (equal hn "->>")
       (equal hn "progn")
@@ -1058,7 +1059,7 @@
                   (equal hn "__xa_raw_f64_struct") (equal hn "__xa_raw_f64_ref")
                   (equal hn "__xa_raw_i64_struct") (equal hn "__xa_raw_i64_ref")
                   (equal hn "__xa_plain_vec_p") (equal hn "__xa_raw_f64_struct_p")
-                  (equal hn "__xa_raw_i64_struct_p"))
+                  (equal hn "__xa_raw_i64_struct_p") (equal hn "__xa_lam_ret"))
               (let* ((s1 (if in-catch (xa-air-l-push-all-mode args 'scan-ret env t rem) rem))
                      (nc (if (and (eq mode 'tail) (fx< max-cnt 1)) 1 max-cnt)))
                 (xa-air-l-infer-retcnt-loop s1 fn-ret-map has-mv nc)))
@@ -1268,7 +1269,7 @@
                   (equal hn "__xa_raw_f64_struct") (equal hn "__xa_raw_f64_ref")
                   (equal hn "__xa_raw_i64_struct") (equal hn "__xa_raw_i64_ref")
                   (equal hn "__xa_plain_vec_p") (equal hn "__xa_raw_f64_struct_p")
-                  (equal hn "__xa_raw_i64_struct_p"))
+                  (equal hn "__xa_raw_i64_struct_p") (equal hn "__xa_lam_ret"))
               (xa-air-l-expr-can-mv-loop
                 (if in-catch (xa-air-l-push-all-mode args 'scan-ret env t rem) rem)
                 mv-set fn-ret-map))
@@ -1508,7 +1509,7 @@
                   (equal hn "__xa_raw_f64_struct") (equal hn "__xa_raw_f64_ref")
                   (equal hn "__xa_raw_i64_struct") (equal hn "__xa_raw_i64_ref")
                   (equal hn "__xa_plain_vec_p") (equal hn "__xa_raw_f64_struct_p")
-                  (equal hn "__xa_raw_i64_struct_p"))
+                  (equal hn "__xa_raw_i64_struct_p") (equal hn "__xa_lam_ret"))
               (xa-air-l-exact-mv-loop rem n fn-ret-map sigs exact-m))
              ((equal hn "__xa_uniq")
               (xa-air-l-exact-mv-loop (if (pairp (cdr args)) (cons (list 'tail (nth 1 args) env nil) rem) rem)
@@ -2177,8 +2178,7 @@
 ;; 5-slot plain vec tagged `'__pvec`, fixnum `cnt >= 0`, fixnum `shift` in `{5,10,...,60}`,
 ;; 32-slot `tail` vec, and `nil` or 32-slot `root` vec.
 (def xa-air-l-emit-pvec-retguard (v st)
-  (let* ((kr (xa-air-l-emit1 "pvk" "b1" "h.is" (list (list 'imm-kind "vec") (list 'var v)) st))
-         (bl (xa-air-l-fresh-blk "pvl_" (cdr kr)))
+  (let* ((bl (xa-air-l-fresh-blk "pvl_" st))
          (bt (xa-air-l-fresh-blk "pvt_" (cdr bl)))
          (bc (xa-air-l-fresh-blk "pvc_" (cdr bt)))
          (bcg (xa-air-l-fresh-blk "pvcg_" (cdr bc)))
@@ -2193,8 +2193,8 @@
          (brvl (xa-air-l-fresh-blk "pvrvl_" (cdr brv)))
          (bok (xa-air-l-fresh-blk "pvok_" (cdr brvl)))
          (btr (xa-air-l-fresh-blk "pvtr_" (cdr bok)))
-         ;; 1. vecp(v) && vec-len(v) == 5 && vec-ref(v, 0) == '__pvec
-         (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car bl) (car btr)) (cdr btr)))
+         ;; 1. plain vec (subtag 104) && vec-len(v) == 5 && vec-ref(v, 0) == '__pvec
+         (st1 (xa-air-l-emit-plain-vec-guard-br v (car bl) (car btr) (cdr btr)))
          (st2 (xa-air-l-open-blk (car bl) nil nil st1))
          (lnr (xa-air-l-emit1 "pvln" "val" "h.vec.len" (list (list 'var v)) st2))
          (c5 (xa-air-l-emit-int 5 (cdr lnr)))
@@ -3563,6 +3563,18 @@
     (reverse acc)
     (xa-air-l-cap-vars-loop (cdr caps) (cons (list 'var (cdr (car caps))) acc))))
 
+;; Extract a compiler-injected leading `(__xa_lam_ret "<kind>")` return-guard directive from a lambda body,
+;; returning `(cons kind-str remaining-body)` or `(cons nil body0)` when absent.
+(def xa-air-l-extract-lam-ret (body0)
+  (if (and (pairp body0) (pairp (cdr body0)))
+    (let ((hd (car body0)))
+      (if (and (pairp hd) (xa-air-proper-list-p hd) (fx= (xa-list-len hd) 2)
+               (xa-air-l-sym-eq (car hd) "__xa_lam_ret")
+               (stringp (nth 1 hd)))
+        (cons (nth 1 hd) (cdr body0))
+        (cons nil body0)))
+    (cons nil body0)))
+
 ;; Lambda-lift an anonymous `(lambda params body...)` into a top-level AIR function, record it in module
 ;; state, and emit `h.clo.new` with its captures.
 (def xa-air-l-lower-lambda (pforms body0 env st)
@@ -3575,7 +3587,9 @@
                (params (nth 0 pinfo))
                (pguards (nth 1 pinfo))
                (raw-pnames (nth 2 pinfo))
-               (body (xa-air-l-strip-contracts body0)))
+               (lret (xa-air-l-extract-lam-ret body0))
+               (lam-ret-gk (car lret))
+               (body (xa-air-l-strip-contracts (cdr lret))))
           (cond
             ((fx> (xa-list-len params) 1030)
              (cons (xa-air-err "air-lower: Too many call arguments (max 1030)") st))
@@ -3591,8 +3605,14 @@
                     (lnr (xa-air-l-fresh-lam-name root0 (xa-air-l-st-lamid st) fn-sigs0))
                     (lam-name (car lnr))
                     (nlam-id (cdr lnr))
-                    (retcnt (xa-air-l-infer-fn-retcnt body (xa-append-fast raw-pnames caps)
-                              (xa-air-l-fnsigs-to-retmap fn-sigs0))))
+                    (retcnt (if (not (null lam-ret-gk))
+                              1
+                              (xa-air-l-infer-fn-retcnt body (xa-append-fast raw-pnames caps)
+                                (xa-air-l-fnsigs-to-retmap fn-sigs0))))
+                    (rguards (if (or (null lam-ret-gk) (equal lam-ret-gk "any"))
+                               nil
+                               (let ((gk (xa-air-l-guard-kind-sym lam-ret-gk)))
+                                 (if (null gk) nil (list gk))))))
                (if (fx> retcnt 8)
                  (cons (xa-air-err "values: more than 8 return values not supported") st)
                  (let* ((has-pguards (xa-air-l-has-nonnil-p pguards))
@@ -3602,7 +3622,7 @@
                    (eu (xa-air-l-seed-param-env params (map) (map)))
                    (used0 (cdr eu))
                    (st-lam1 (xa-air-l-st-mk-lam st lam-name (xa-list-len params) retcnt
-                              fn-sigs0 self-tgt (if has-pguards pguards nil) nlam-id sq root0 used0))
+                              fn-sigs0 rguards self-tgt (if has-pguards pguards nil) nlam-id sq root0 used0))
                    (st-ent0 (xa-air-l-open-blk "entry" params nil st-lam1))
                    (cap-res (if (null caps)
                               (cons (map) st-ent0)
@@ -3634,7 +3654,7 @@
                        (lam-fn (xa-air-mk-fn lam-name params rets 0 lam-caps
                                  (xa-air-list-to-vec (nth 0 bi))
                                  (nth 1 bi) (nth 2 bi) (nth 3 bi) (if (fx< retcnt 0) (list "var-results") nil)))
-                       (fn-sigs1 (xa-sb-put lam-name (list (xa-list-len params) retcnt lam-caps) (xa-air-l-st-fnsigs st-end)))
+                       (fn-sigs1 (xa-sb-put lam-name (list (xa-list-len params) retcnt lam-caps rguards) (xa-air-l-st-fnsigs st-end)))
                        (nlifted (cons lam-fn (xa-air-l-st-lifted st-end)))
                        ;; Restore outer fn state while keeping shared module fields
                        (st-back (xa-air-l-st-restore-lam st st-end fn-sigs1 nlifted))
@@ -4798,6 +4818,9 @@
                       (eval-list (if (null ci) args (list (car args)))))
                  (xa-air-l-eval-args eval-list env 'raw-i64-ref
                    (list ci in-tail want-mv (and (numberp knf) (fx<= ci knf))) kstk st))))
+            ((and (fx= c0 95) (equal hn "__xa_lam_ret"))
+             (let ((nr (xa-air-l-emit-nil st)))
+               (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr))))
             ((and (fx= c0 95) (equal hn "__xa_plain_vec_p"))
              (if (not (fx= argc 1))
                (xa-air-l-cont (list 'err "air-lower: __xa_plain_vec_p expects 1 arg") kstk st)
@@ -7232,33 +7255,21 @@
     (reverse acc)
     (xa-air-l-cmod-guard-fresh-params (cdr params) (+ idx 1) (cons (sym (cat "__xa_gp" (str idx))) acc))))
 
-;; Recognize a single-expression body calling `__xa_raw_i64_ref` (whose i64 result can be a bignum,
+;; Recognize a genuine pre-`-O2` generated `__xa_raw_i64_ref` field accessor (whose i64 result can be a bignum,
 ;; skipping a fixnum-only return guard).
-(def xa-air-l-cmod-raw-i64-ref-p ((body list)) -> bool
-  (if (and (pairp body) (null (cdr body)))
-    (let ((e (car body)))
-      (and (pairp e) (symbolp (car e)) (equal (str (car e)) "__xa_raw_i64_ref")))
-    nil))
+(def xa-air-l-cmod-raw-i64-ref-p ((fname str) (body list) cmod) -> bool
+  (let* ((tt (xa-cmod-typtbl cmod))
+         (st (if (null tt) nil (car (cdr tt)))))
+    (xa-typ-stypes-has-ri64-ref-p fname body st)))
 
-;; Recognize a raw-i64-struct constructor or single-field `vec-set` updater whose `i64` parameters accept
-;; bignums within 64-bit range.
-(def xa-air-l-cmod-raw-i64-ctor-p (rtype body cmod)
-  (cond
-    ((null (xa-typ-struct-all-i64-p rtype cmod)) nil)
-    ((and (pairp body) (null (cdr body)))
-     (let ((e (car body)))
-       (if (and (pairp e) (symbolp (car e)))
-         (let ((hn (str (car e))))
-           (cond
-             ((equal hn "__xa_raw_i64_struct") t)
-             ((equal hn "vec-set")
-              (and (equal (xa-list-len (cdr e)) 3)
-                (symbolp (nth 1 e))
-                (numberp (nth 2 e))
-                (symbolp (nth 3 e))))
-             (t nil)))
-         nil)))
-    (t nil)))
+;; Recognize a genuine pre-`-O2` generated raw-i64-struct constructor or single-field `vec-set` updater whose `i64`
+;; parameters accept bignums within 64-bit range.
+(def xa-air-l-cmod-raw-i64-ctor-p ((fname str) rtype body cmod)
+  (if (null (xa-typ-struct-all-i64-p rtype cmod))
+    nil
+    (let* ((tt (xa-cmod-typtbl cmod))
+           (st (if (null tt) nil (car (cdr tt)))))
+      (xa-typ-stypes-has-ri64-ctor-p fname body st))))
 
 ;; Map a compiler-module type code (`1` -> `i64`, primitive type string) to a scalar AIR guard name,
 ;; excluding `any`/`bool`/struct/ADT/`pvec`/`tup:`/`opt:` types (`future` uses scalar `h.check`).
@@ -7388,7 +7399,7 @@
                      (let ((rp (xa-air-l-cmod-rev-param-types use-params ptypes nil nil)))
                        (xa-air-l-cmod-wrap-param-guards-rev (car rp) (cdr rp) body3 cmod))))
             (body (xa-air-l-strip-contracts body4))
-            (allowbig (xa-air-l-cmod-raw-i64-ctor-p rtype obody1 cmod))
+            (allowbig (xa-air-l-cmod-raw-i64-ctor-p fname rtype obody1 cmod))
             (pr (xa-air-l-cmod-collect-params use-params ptypes allowbig (map) nil)))
        (cond
          ((xa-air-err-p pr) pr)
@@ -7411,7 +7422,7 @@
               (let* ((pinfo (xa-air-l-finalize-params-loop (car (cdr pr)) (cdr (cdr pr)) 0 nil nil nil))
                      (rsym-str (cond
                                  ((not (null sguard)) nil)
-                                 ((and (equal rtype 1) (xa-air-l-cmod-raw-i64-ref-p obody1)) nil)
+                                 ((and (equal rtype 1) (xa-air-l-cmod-raw-i64-ref-p fname obody1 cmod)) nil)
                                  ((and (or (equal rtype 0) (equal rtype "bool")) (equal (xa-cmod-declared-retcnt fname cmod) 1)) "any")
                                  (t (xa-air-l-cmod-type-sym-name rtype nil))))
                      (has-ret (or (not (null sguard)) (not (null rsym-str))))
@@ -8240,7 +8251,8 @@
            (xa-air-l-cw-run ks (cons 'none vs) ctx)))
         ((and (fx= c0 95)
               (or (equal hn "__xa_raw_i64_ref") (equal hn "__xa_plain_vec_p")
-                  (equal hn "__xa_raw_f64_struct_p") (equal hn "__xa_raw_i64_struct_p")))
+                  (equal hn "__xa_raw_f64_struct_p") (equal hn "__xa_raw_i64_struct_p")
+                  (equal hn "__xa_lam_ret")))
          (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs ctx))
         ((equal hn "->>")
          (if (fx< argc 1)

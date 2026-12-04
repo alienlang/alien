@@ -620,7 +620,11 @@
          (_29 (assert-eq "explicit --no-color wins" (list (get explicit-vals "color") (get explicit-vals "no-color")) (list t t)))
          (usage (cli/format-usage "app" "" explicit))
          (_30 (assert-true "usage keeps the explicit option and default" (and (s/contains usage "--no-color") (s/contains usage "(default: true)"))))
-         (_31 (assert-eq "usage does not advertise a shadowed alias" (s/contains usage "--no-color disables") nil)))
+         (_31 (assert-eq "usage does not advertise a shadowed alias" (s/contains usage "--no-color disables") nil))
+         (default "quote\"slash\\\nnext\tfield")
+         (escaped-usage (cli/format-usage "app" "" (list (list "out" 'str "o" default))))
+         (_32 (assert-true "usage renders a quoted string default on one line"
+                           (s/contains escaped-usage "(default: \"quote\\\"slash\\\\\\nnext\\tfield\")"))))
     'wave1-cli-ok))
 
 ;; Entry point running all pure module tests under --caps none and returning a summary list.

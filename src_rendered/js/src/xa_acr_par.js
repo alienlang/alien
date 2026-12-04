@@ -224,7 +224,11 @@ function xaAcrParHelperRoutines() {
                     sym("i64"),
                     [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_stack_bytes"]], 0n]
                   ],
-                  [sym("guard_off"), sym("i64"), [sym("if"), [sym(">="), sym("stk_bytes"), 131072n], 32768n, 12288n]],
+                  [
+                    sym("guard_off"),
+                    sym("i64"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_guard_bytes"]], 0n]
+                  ],
                   [sym("stk"), sym("i64"), 0n],
                   [sym("tc"), sym("i64"), 0n],
                   [sym("ns0"), sym("i64"), 0n],

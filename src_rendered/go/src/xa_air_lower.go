@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 825 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 826 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -956,7 +956,7 @@ func xaAirLStSetLam(st any, fnSigs any, lamId any, liftedFns any) any {
 
 // Construct a fresh per-function lowering state for a lifted `lambda` while sharing module data and
 // lambda counters.
-func xaAirLStMkLam(st any, lamName any, arity any, retcnt any, fnSigs0 any, selfTgt any, pguards any, nlamId any, sq any, root0 any, used0 any) any {
+func xaAirLStMkLam(st any, lamName any, arity any, retcnt any, fnSigs0 any, rguards any, selfTgt any, pguards any, nlamId any, sq any, root0 any, used0 any) any {
 	c := alVecRef(st, 4)
 	return []any{
 		0,
@@ -978,7 +978,7 @@ func xaAirLStMkLam(st any, lamName any, arity any, retcnt any, fnSigs0 any, self
 			nil,
 			0,
 			alVecRef(c, 13),
-			nil,
+			rguards,
 			alCons(selfTgt, pguards),
 			alVecRef(c, 16),
 			nil,
@@ -1816,6 +1816,7 @@ func xaAirLSpecialFormP(hn any) any {
 		alEqual(hn, "__xa_plain_vec_p") ||
 		alEqual(hn, "__xa_raw_f64_struct_p") ||
 		alEqual(hn, "__xa_raw_i64_struct_p") ||
+		alEqual(hn, "__xa_lam_ret") ||
 		alEqual(hn, "lambda") ||
 		alEqual(hn, "->>") ||
 		alEqual(hn, "progn") ||
@@ -2092,7 +2093,8 @@ func xaAirLInferRetcntLoop(stk any, fnRetMap any, hasMv any, maxCnt any) any {
 				alEqual(hn, "__xa_raw_i64_ref") ||
 				alEqual(hn, "__xa_plain_vec_p") ||
 				alEqual(hn, "__xa_raw_f64_struct_p") ||
-				alEqual(hn, "__xa_raw_i64_struct_p")) {
+				alEqual(hn, "__xa_raw_i64_struct_p") ||
+				alEqual(hn, "__xa_lam_ret")) {
 				s1 := func() any { if alTruthy(inCatch) { return xaAirLPushAllMode(args, alSym("scan-ret"), env, true, rem) }; return rem }()
 				nc := func() any { if (alEq(mode, alSym("tail")) && (maxCnt < 1)) { return 1 }; return maxCnt }()
 				return xaAirLInferRetcntLoop(s1, fnRetMap, hasMv, nc)
@@ -2443,7 +2445,8 @@ func xaAirLExprCanMvLoop(stk any, mvSet any, fnRetMap any) any {
 				alEqual(hn, "__xa_raw_i64_ref") ||
 				alEqual(hn, "__xa_plain_vec_p") ||
 				alEqual(hn, "__xa_raw_f64_struct_p") ||
-				alEqual(hn, "__xa_raw_i64_struct_p")) {
+				alEqual(hn, "__xa_raw_i64_struct_p") ||
+				alEqual(hn, "__xa_lam_ret")) {
 				return xaAirLExprCanMvLoop(
 					func() any { if alTruthy(inCatch) { return xaAirLPushAllMode(args, alSym("scan-ret"), env, true, rem) }; return rem }(),
 					mvSet,
@@ -2828,7 +2831,8 @@ func xaAirLExactMvLoop(stk any, n any, fnRetMap any, sigs any, exactM any) any {
 				alEqual(hn, "__xa_raw_i64_ref") ||
 				alEqual(hn, "__xa_plain_vec_p") ||
 				alEqual(hn, "__xa_raw_f64_struct_p") ||
-				alEqual(hn, "__xa_raw_i64_struct_p")) {
+				alEqual(hn, "__xa_raw_i64_struct_p") ||
+				alEqual(hn, "__xa_lam_ret")) {
 				return xaAirLExactMvLoop(rem, n, fnRetMap, sigs, exactM)
 			} else if alEqual(hn, "__xa_uniq") {
 				return xaAirLExactMvLoop(
@@ -4055,14 +4059,7 @@ func xaAirLEmitOneRetguard(v any, gk any, st any) any {
 // 5-slot plain vec tagged `'__pvec`, fixnum `cnt >= 0`, fixnum `shift` in `{5,10,...,60}`,
 // 32-slot `tail` vec, and `nil` or 32-slot `root` vec.
 func xaAirLEmitPvecRetguard(v any, st any) any {
-	kr := xaAirLEmit1(
-		"pvk",
-		"b1",
-		"h.is",
-		[]any{[]any{alSym("imm-kind"), "vec"}, []any{alSym("var"), v}},
-		st,
-	)
-	bl := xaAirLFreshBlk("pvl_", alTail(kr))
+	bl := xaAirLFreshBlk("pvl_", st)
 	bt := xaAirLFreshBlk("pvt_", alTail(bl))
 	bc := xaAirLFreshBlk("pvc_", alTail(bt))
 	bcg := xaAirLFreshBlk("pvcg_", alTail(bc))
@@ -4077,7 +4074,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 	brvl := xaAirLFreshBlk("pvrvl_", alTail(brv))
 	bok := xaAirLFreshBlk("pvok_", alTail(brvl))
 	btr := xaAirLFreshBlk("pvtr_", alTail(bok))
-	st1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(kr), alHead(bl), alHead(btr)), alTail(btr))
+	st1 := xaAirLEmitPlainVecGuardBr(v, alHead(bl), alHead(btr), alTail(btr))
 	st2 := xaAirLOpenBlk(alHead(bl), nil, nil, st1)
 	lnr := xaAirLEmit1("pvln", "val", "h.vec.len", []any{[]any{alSym("var"), v}}, st2)
 	c5 := xaAirLEmitInt(5, alTail(lnr))
@@ -6318,6 +6315,25 @@ func xaAirLCapVarsLoop(caps any, acc any) any {
 	}
 }
 
+// Extract a compiler-injected leading `(__xa_lam_ret "<kind>")` return-guard directive from a lambda body,
+// returning `(cons kind-str remaining-body)` or `(cons nil body0)` when absent.
+func xaAirLExtractLamRet(body0 any) any {
+	if (pairp(body0) && pairp(alTail(body0))) {
+		hd := alHead(body0)
+		if (pairp(hd) &&
+			alTruthy(xaAirProperListP(hd)) &&
+			(xaListLen(hd) == 2) &&
+			alTruthy(xaAirLSymEq(alHead(hd), "__xa_lam_ret")) &&
+			stringp(nth(1, hd))) {
+			return alCons(nth(1, hd), alTail(body0))
+		} else {
+			return alCons(nil, body0)
+		}
+	} else {
+		return alCons(nil, body0)
+	}
+}
+
 // Lambda-lift an anonymous `(lambda params body...)` into a top-level AIR function, record it in module
 // state, and emit `h.clo.new` with its captures.
 func xaAirLLowerLambda(pforms any, body0 any, env any, st any) any {
@@ -6332,7 +6348,9 @@ func xaAirLLowerLambda(pforms any, body0 any, env any, st any) any {
 			params := nth(0, pinfo)
 			pguards := nth(1, pinfo)
 			rawPnames := nth(2, pinfo)
-			body := xaAirLStripContracts(body0)
+			lret := xaAirLExtractLamRet(body0)
+			lamRetGk := alHead(lret)
+			body := xaAirLStripContracts(alTail(lret))
 			if (xaListLen(params) > 1030) {
 				return alCons(xaAirErr("air-lower: Too many call arguments (max 1030)"), st)
 			} else if (body == nil) {
@@ -6357,7 +6375,19 @@ func xaAirLLowerLambda(pforms any, body0 any, env any, st any) any {
 				lnr := xaAirLFreshLamName(root0, xaAirLStLamid(st), fnSigs0)
 				lamName := alHead(lnr)
 				nlamId := alTail(lnr)
-				retcnt := xaAirLInferFnRetcnt(body, xaAppendFast(rawPnames, caps), xaAirLFnsigsToRetmap(fnSigs0))
+				retcnt := func() any { if (!(lamRetGk == nil)) { return 1 }; return xaAirLInferFnRetcnt(body, xaAppendFast(rawPnames, caps), xaAirLFnsigsToRetmap(fnSigs0)) }()
+				rguards := func() any {
+					if ((lamRetGk == nil) || alEqual(lamRetGk, "any")) {
+						return nil
+					} else {
+						gk := xaAirLGuardKindSym(lamRetGk)
+						if (gk == nil) {
+							return nil
+						} else {
+							return []any{gk}
+						}
+					}
+				}()
 				if (retcnt > 8) {
 					return alCons(xaAirErr("values: more than 8 return values not supported"), st)
 				} else {
@@ -6372,6 +6402,7 @@ func xaAirLLowerLambda(pforms any, body0 any, env any, st any) any {
 						xaListLen(params),
 						retcnt,
 						fnSigs0,
+						rguards,
 						selfTgt,
 						func() any { if alTruthy(hasPguards) { return pguards }; return nil }(),
 						nlamId,
@@ -6438,7 +6469,7 @@ func xaAirLLowerLambda(pforms any, body0 any, env any, st any) any {
 							nth(3, bi),
 							func() any { if (retcnt < 0) { return []any{"var-results"} }; return nil }(),
 						)
-						fnSigs1 := xaSbPut(lamName, []any{xaListLen(params), retcnt, lamCaps}, xaAirLStFnsigs(stEnd))
+						fnSigs1 := xaSbPut(lamName, []any{xaListLen(params), retcnt, lamCaps, rguards}, xaAirLStFnsigs(stEnd))
 						nlifted := alCons(lamFn, xaAirLStLifted(stEnd))
 						stBack := xaAirLStRestoreLam(st, stEnd, fnSigs1, nlifted)
 						cattrs := xaAirLCapsAttrs(lamCaps)
@@ -8808,6 +8839,9 @@ func xaAirLEvalCall(expr any, env any, inTail any, wantMv any, kstk any, st any)
 						st,
 					)
 				}
+			} else if ((c0 == 95) && alEqual(hn, "__xa_lam_ret")) {
+				nr := xaAirLEmitNil(st)
+				return xaAirLReturn([]any{alSym("ok"), alHead(nr)}, inTail, wantMv, kstk, alTail(nr))
 			} else if ((c0 == 95) && alEqual(hn, "__xa_plain_vec_p")) {
 				if (!(argc == 1)) {
 					return xaAirLCont([]any{alSym("err"), "air-lower: __xa_plain_vec_p expects 1 arg"}, kstk, st)
@@ -12547,41 +12581,23 @@ func xaAirLCmodGuardFreshParams(params []any, idx int64, acc XaAirLSymList) XaAi
 	}
 }
 
-// Recognize a single-expression body calling `__xa_raw_i64_ref` (whose i64 result can be a bignum,
+// Recognize a genuine pre-`-O2` generated `__xa_raw_i64_ref` field accessor (whose i64 result can be a bignum,
 // skipping a fixnum-only return guard).
-func xaAirLCmodRawI64RefP(body []any) bool {
-	if (pairp(body) && (alTail(body) == nil)) {
-		e := alHead(body)
-		return (pairp(e) && symbolp(alHead(e)) && alEqual(alStr(alHead(e)), "__xa_raw_i64_ref"))
-	} else {
-		panic("non-exhaustive")
-	}
+func xaAirLCmodRawI64RefP(fname string, body []any, cmod any) bool {
+	tt := xaCmodTyptbl(cmod)
+	st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	return xaTypStypesHasRi64RefP(fname, body, st)
 }
 
-// Recognize a raw-i64-struct constructor or single-field `vec-set` updater whose `i64` parameters accept
-// bignums within 64-bit range.
-func xaAirLCmodRawI64CtorP(rtype any, body any, cmod any) any {
+// Recognize a genuine pre-`-O2` generated raw-i64-struct constructor or single-field `vec-set` updater whose `i64`
+// parameters accept bignums within 64-bit range.
+func xaAirLCmodRawI64CtorP(fname string, rtype any, body any, cmod any) any {
 	if (xaTypStructAllI64P(rtype, cmod) == nil) {
 		return nil
-	} else if (pairp(body) && (alTail(body) == nil)) {
-		e := alHead(body)
-		if (pairp(e) && symbolp(alHead(e))) {
-			hn := alStr(alHead(e))
-			if alEqual(hn, "__xa_raw_i64_struct") {
-				return true
-			} else if alEqual(hn, "vec-set") {
-				return (alEqual(xaListLen(alTail(e)), 3) &&
-					symbolp(nth(1, e)) &&
-					numberp(nth(2, e)) &&
-					symbolp(nth(3, e)))
-			} else {
-				return nil
-			}
-		} else {
-			return nil
-		}
 	} else {
-		return nil
+		tt := xaCmodTyptbl(cmod)
+		st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+		return xaTypStypesHasRi64CtorP(fname, body, st)
 	}
 }
 
@@ -12760,7 +12776,7 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 			}
 		}()
 		body := xaAirLStripContracts(body4)
-		allowbig := xaAirLCmodRawI64CtorP(rtype, obody1, cmod)
+		allowbig := xaAirLCmodRawI64CtorP(fname, rtype, obody1, cmod)
 		pr := xaAirLCmodCollectParams(useParams, ptypes, allowbig, map[any]any{}, nil)
 		if alTruthy(xaAirErrP(pr)) {
 			return pr
@@ -12792,7 +12808,7 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 				rsymStr := func() any {
 					if (!(sguard == nil)) {
 						return nil
-					} else if (alEqual(rtype, 1) && alTruthy(xaAirLCmodRawI64RefP(obody1))) {
+					} else if (alEqual(rtype, 1) && alTruthy(xaAirLCmodRawI64RefP(fname, obody1, cmod))) {
 						return nil
 					} else if ((alEqual(rtype, 0) || alEqual(rtype, "bool")) && alEqual(xaCmodDeclaredRetcnt(fname, cmod), 1)) {
 						return "any"
@@ -14232,7 +14248,8 @@ func xaAirLCwEvList(e any, env any, ks any, vs any, ctx any) any {
 			(alEqual(hn, "__xa_raw_i64_ref") ||
 				alEqual(hn, "__xa_plain_vec_p") ||
 				alEqual(hn, "__xa_raw_f64_struct_p") ||
-				alEqual(hn, "__xa_raw_i64_struct_p"))) {
+				alEqual(hn, "__xa_raw_i64_struct_p") ||
+				alEqual(hn, "__xa_lam_ret"))) {
 			return xaAirLCwRun(
 				xaAirLCwPushArgs(args, env, alCons([]any{alSym("popn"), argc, alSym("none")}, ks)),
 				vs,

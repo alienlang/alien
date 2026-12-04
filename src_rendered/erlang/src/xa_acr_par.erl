@@ -135,7 +135,7 @@ xa_acr_par_helper_routines() ->
                                 [
                                     [w, i64, ['+', warr, ['*', widx, 192]]],
                                     [stk_bytes, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_stack_bytes"]], 0]],
-                                    [guard_off, i64, ['if', ['>=', stk_bytes, 131072], 32768, 12288]],
+                                    [guard_off, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_guard_bytes"]], 0]],
                                     [stk, i64, 0],
                                     [tc, i64, 0],
                                     [ns0, i64, 0],

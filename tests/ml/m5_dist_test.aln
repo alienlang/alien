@@ -807,9 +807,14 @@
                             ""))
          (_crc (assert-eq (cat "compile train_ddp_minigpt failed: " (at comp 2)) 0 (at comp 0)))
          (run (sh/exec-cmd (list bin "--call" "main" "--" "--rt" rt-bin) ""))
+         (out (at run 1))
          (_rrc (assert-eq (cat "run train_ddp_minigpt failed: " (at run 2)) 0 (at run 0))))
     (assert-true "showcase stdout contains DDP_MINIGPT_SHOWCASE_OK"
-                 (strx/contains (at run 1) "DDP_MINIGPT_SHOWCASE_OK"))
+                 (strx/contains out "DDP_MINIGPT_SHOWCASE_OK"))
+    (assert-true "showcase reports successful native PTX checks" (strx/contains out "IR-verified PTX kernel(s)"))
+    (assert-eq "ptxas success is claimed only when its checks ran"
+               (not (strx/contains out "[SKIP] ptxas not found"))
+               (strx/contains out "ptxas checked sm_80 and sm_90"))
     (print "  [OK] Whole-stack showcase examples/ml/train_ddp_minigpt.aln (DDP_MINIGPT_SHOWCASE_OK)")
     t))
 

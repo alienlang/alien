@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 825 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 826 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -790,7 +790,7 @@ pub fn xa_air_l_st_set_lam(st: Val, fn_sigs: Val, lam_id: Val, lifted_fns: Val) 
 
 /// Construct a fresh per-function lowering state for a lifted `lambda` while sharing module data and
 /// lambda counters.
-pub fn xa_air_l_st_mk_lam(st: Val, lam_name: Val, arity: Val, retcnt: Val, fn_sigs0: Val, self_tgt: Val, pguards: Val, nlam_id: Val, sq: Val, root0: Val, used0: Val) -> Val {
+pub fn xa_air_l_st_mk_lam(st: Val, lam_name: Val, arity: Val, retcnt: Val, fn_sigs0: Val, rguards: Val, self_tgt: Val, pguards: Val, nlam_id: Val, sq: Val, root0: Val, used0: Val) -> Val {
     let c = st[4];
     vec![
         0,
@@ -812,7 +812,7 @@ pub fn xa_air_l_st_mk_lam(st: Val, lam_name: Val, arity: Val, retcnt: Val, fn_si
             None,
             0,
             c[13],
-            None,
+            rguards,
             cons(self_tgt, pguards),
             c[16],
             None,
@@ -1607,40 +1607,43 @@ pub fn xa_air_l_special_form_p(hn: Val) -> Val {
                                                 (
                                                     (hn == "__xa_raw_i64_struct_p") ||
                                                     (
-                                                        (hn == "lambda") ||
+                                                        (hn == "__xa_lam_ret") ||
                                                         (
-                                                            (hn == "->>") ||
+                                                            (hn == "lambda") ||
                                                             (
-                                                                (hn == "progn") ||
+                                                                (hn == "->>") ||
                                                                 (
-                                                                    (hn == "let") ||
+                                                                    (hn == "progn") ||
                                                                     (
-                                                                        (hn == "let*") ||
+                                                                        (hn == "let") ||
                                                                         (
-                                                                            (hn == "if") ||
+                                                                            (hn == "let*") ||
                                                                             (
-                                                                                (hn == "cond") ||
+                                                                                (hn == "if") ||
                                                                                 (
-                                                                                    (hn == "case") ||
+                                                                                    (hn == "cond") ||
                                                                                     (
-                                                                                        (hn == "and") ||
+                                                                                        (hn == "case") ||
                                                                                         (
-                                                                                            (hn == "or") ||
+                                                                                            (hn == "and") ||
                                                                                             (
-                                                                                                (hn == "values") ||
+                                                                                                (hn == "or") ||
                                                                                                 (
-                                                                                                    (hn == "mv-let") ||
+                                                                                                    (hn == "values") ||
                                                                                                     (
-                                                                                                        (hn == "bind") ||
+                                                                                                        (hn == "mv-let") ||
                                                                                                         (
-                                                                                                            (hn == "with-arena") ||
+                                                                                                            (hn == "bind") ||
                                                                                                             (
-                                                                                                                (hn == "catch-return") ||
+                                                                                                                (hn == "with-arena") ||
                                                                                                                 (
-                                                                                                                    (hn == "return-val") ||
+                                                                                                                    (hn == "catch-return") ||
                                                                                                                     (
-                                                                                                                        (hn == "def") ||
-                                                                                                                        ((hn == "def-") || ((hn == "defun") || ((hn == "defun-local") || (hn == "export"))))
+                                                                                                                        (hn == "return-val") ||
+                                                                                                                        (
+                                                                                                                            (hn == "def") ||
+                                                                                                                            ((hn == "def-") || ((hn == "defun") || ((hn == "defun-local") || (hn == "export"))))
+                                                                                                                        )
                                                                                                                     )
                                                                                                                 )
                                                                                                             )
@@ -1911,7 +1914,8 @@ pub fn xa_air_l_infer_retcnt_loop(stk: Val, fn_ret_map: Val, has_mv: Val, max_cn
                 (hn == "__xa_raw_i64_ref") ||
                 (hn == "__xa_plain_vec_p") ||
                 (hn == "__xa_raw_f64_struct_p") ||
-                (hn == "__xa_raw_i64_struct_p")) {
+                (hn == "__xa_raw_i64_struct_p") ||
+                (hn == "__xa_lam_ret")) {
                 let s1 = if al_truthy(in_catch) {
                     xa_air_l_push_all_mode(args, sym("scan-ret"), env, true, rem)
                 } else {
@@ -2222,7 +2226,8 @@ pub fn xa_air_l_expr_can_mv_loop(stk: Val, mv_set: Val, fn_ret_map: Val) -> Val 
                 (hn == "__xa_raw_i64_ref") ||
                 (hn == "__xa_plain_vec_p") ||
                 (hn == "__xa_raw_f64_struct_p") ||
-                (hn == "__xa_raw_i64_struct_p")) {
+                (hn == "__xa_raw_i64_struct_p") ||
+                (hn == "__xa_lam_ret")) {
                 xa_air_l_expr_can_mv_loop(if al_truthy(in_catch) {
                     xa_air_l_push_all_mode(args, sym("scan-ret"), env, true, rem)
                 } else {
@@ -2589,7 +2594,8 @@ pub fn xa_air_l_exact_mv_loop(stk: Val, n: Val, fn_ret_map: Val, sigs: Val, exac
                 (hn == "__xa_raw_i64_ref") ||
                 (hn == "__xa_plain_vec_p") ||
                 (hn == "__xa_raw_f64_struct_p") ||
-                (hn == "__xa_raw_i64_struct_p")) {
+                (hn == "__xa_raw_i64_struct_p") ||
+                (hn == "__xa_lam_ret")) {
                 xa_air_l_exact_mv_loop(rem, n, fn_ret_map, sigs, exact_m)
             } else if (hn == "__xa_uniq") {
                 xa_air_l_exact_mv_loop((if pairp(tail(args)) { cons(vec![sym("tail"), nth(1, args), env, None], rem) } else { rem }), n, fn_ret_map, sigs, exact_m)
@@ -3528,8 +3534,7 @@ pub fn xa_air_l_emit_one_retguard(v: Val, gk: Val, st: Val) -> Val {
 /// 5-slot plain vec tagged `'__pvec`, fixnum `cnt >= 0`, fixnum `shift` in `{5,10,...,60}`,
 /// 32-slot `tail` vec, and `nil` or 32-slot `root` vec.
 pub fn xa_air_l_emit_pvec_retguard(v: Val, st: Val) -> Val {
-    let kr = xa_air_l_emit1("pvk", "b1", "h.is", vec![vec![sym("imm-kind"), "vec"], vec![sym("var"), v]], st);
-    let bl = xa_air_l_fresh_blk("pvl_", tail(kr));
+    let bl = xa_air_l_fresh_blk("pvl_", st);
     let bt = xa_air_l_fresh_blk("pvt_", tail(bl));
     let bc = xa_air_l_fresh_blk("pvc_", tail(bt));
     let bcg = xa_air_l_fresh_blk("pvcg_", tail(bc));
@@ -3544,7 +3549,7 @@ pub fn xa_air_l_emit_pvec_retguard(v: Val, st: Val) -> Val {
     let brvl = xa_air_l_fresh_blk("pvrvl_", tail(brv));
     let bok = xa_air_l_fresh_blk("pvok_", tail(brvl));
     let btr = xa_air_l_fresh_blk("pvtr_", tail(bok));
-    let st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), head(btr)), tail(btr));
+    let st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), head(btr), tail(btr));
     let st2 = xa_air_l_open_blk(head(bl), None, None, st1);
     let lnr = xa_air_l_emit1("pvln", "val", "h.vec.len", vec![vec![sym("var"), v]], st2);
     let c5 = xa_air_l_emit_int(5, tail(lnr));
@@ -5240,6 +5245,25 @@ pub fn xa_air_l_cap_vars_loop(caps: Val, acc: Val) -> Val {
     }
 }
 
+/// Extract a compiler-injected leading `(__xa_lam_ret "<kind>")` return-guard directive from a lambda body,
+/// returning `(cons kind-str remaining-body)` or `(cons nil body0)` when absent.
+pub fn xa_air_l_extract_lam_ret(body0: Val) -> Val {
+    if (pairp(body0) && pairp(tail(body0))) {
+        let hd = head(body0);
+        if (pairp(hd) &&
+            al_truthy(xa_air_proper_list_p(hd)) &&
+            (xa_list_len(hd) == 2) &&
+            al_truthy(xa_air_l_sym_eq(head(hd), "__xa_lam_ret")) &&
+            stringp(nth(1, hd))) {
+            cons(nth(1, hd), tail(body0))
+        } else {
+            cons(None, body0)
+        }
+    } else {
+        cons(None, body0)
+    }
+}
+
 /// Lambda-lift an anonymous `(lambda params body...)` into a top-level AIR function, record it in module
 /// state, and emit `h.clo.new` with its captures.
 pub fn xa_air_l_lower_lambda(pforms: Val, body0: Val, env: Val, st: Val) -> Val {
@@ -5254,7 +5278,9 @@ pub fn xa_air_l_lower_lambda(pforms: Val, body0: Val, env: Val, st: Val) -> Val 
             let params = nth(0, pinfo);
             let pguards = nth(1, pinfo);
             let raw_pnames = nth(2, pinfo);
-            let body = xa_air_l_strip_contracts(body0);
+            let lret = xa_air_l_extract_lam_ret(body0);
+            let lam_ret_gk = head(lret);
+            let body = xa_air_l_strip_contracts(tail(lret));
             if (xa_list_len(params) > 1030) {
                 cons(xa_air_err("air-lower: Too many call arguments (max 1030)"), st)
             } else if body.is_none() {
@@ -5279,7 +5305,23 @@ pub fn xa_air_l_lower_lambda(pforms: Val, body0: Val, env: Val, st: Val) -> Val 
                 let lnr = xa_air_l_fresh_lam_name(root0, xa_air_l_st_lamid(st), fn_sigs0);
                 let lam_name = head(lnr);
                 let nlam_id = tail(lnr);
-                let retcnt = xa_air_l_infer_fn_retcnt(body, xa_append_fast(raw_pnames, caps), xa_air_l_fnsigs_to_retmap(fn_sigs0));
+                let retcnt = if (!lam_ret_gk.is_none()) {
+                    1
+                } else {
+                    xa_air_l_infer_fn_retcnt(body, xa_append_fast(raw_pnames, caps), xa_air_l_fnsigs_to_retmap(fn_sigs0))
+                };
+                let rguards = if (lam_ret_gk.is_none() || (lam_ret_gk == "any")) {
+                    None
+                } else {
+                    {
+                        let gk = xa_air_l_guard_kind_sym(lam_ret_gk);
+                        if gk.is_none() {
+                            None
+                        } else {
+                            vec![gk]
+                        }
+                    }
+                };
                 if (retcnt > 8) {
                     cons(xa_air_err("values: more than 8 return values not supported"), st)
                 } else {
@@ -5288,7 +5330,7 @@ pub fn xa_air_l_lower_lambda(pforms: Val, body0: Val, env: Val, st: Val) -> Val 
                     let sq = xa_air_l_scan_setq_names(body);
                     let eu = xa_air_l_seed_param_env(params, HashMap::new(), HashMap::new());
                     let used0 = tail(eu);
-                    let st_lam1 = xa_air_l_st_mk_lam(st, lam_name, xa_list_len(params), retcnt, fn_sigs0, self_tgt, (if al_truthy(has_pguards) { pguards } else { None }), nlam_id, sq, root0, used0);
+                    let st_lam1 = xa_air_l_st_mk_lam(st, lam_name, xa_list_len(params), retcnt, fn_sigs0, rguards, self_tgt, (if al_truthy(has_pguards) { pguards } else { None }), nlam_id, sq, root0, used0);
                     let st_ent0 = xa_air_l_open_blk("entry", params, None, st_lam1);
                     let cap_res = if caps.is_none() {
                         cons(HashMap::new(), st_ent0)
@@ -5340,7 +5382,11 @@ pub fn xa_air_l_lower_lambda(pforms: Val, body0: Val, env: Val, st: Val) -> Val 
                             nth(3, bi),
                             (if (retcnt < 0) { vec!["var-results"] } else { None })
                         );
-                        let fn_sigs1 = xa_sb_put(lam_name, vec![xa_list_len(params), retcnt, lam_caps], xa_air_l_st_fnsigs(st_end));
+                        let fn_sigs1 = xa_sb_put(
+                            lam_name,
+                            vec![xa_list_len(params), retcnt, lam_caps, rguards],
+                            xa_air_l_st_fnsigs(st_end)
+                        );
                         let nlifted = cons(lam_fn, xa_air_l_st_lifted(st_end));
                         let st_back = xa_air_l_st_restore_lam(st, st_end, fn_sigs1, nlifted);
                         let cattrs = xa_air_l_caps_attrs(lam_caps);
@@ -6942,6 +6988,9 @@ pub fn xa_air_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk:
                     let eval_list = (if ci.is_none() { args } else { vec![head(args)] });
                     xa_air_l_eval_args(eval_list, env, sym("raw-i64-ref"), vec![ci, in_tail, want_mv, (numberp(knf) && (ci <= knf))], kstk, st)
                 }
+            } else if ((c0 == 95) && (hn == "__xa_lam_ret")) {
+                let nr = xa_air_l_emit_nil(st);
+                xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, kstk, tail(nr))
             } else if ((c0 == 95) && (hn == "__xa_plain_vec_p")) {
                 if (!(argc == 1)) {
                     xa_air_l_cont(vec![sym("err"), "air-lower: __xa_plain_vec_p expects 1 arg"], kstk, st)
@@ -10006,41 +10055,23 @@ pub fn xa_air_l_cmod_guard_fresh_params(params: Vec<Val>, idx: i64, acc: XaAirLS
     }
 }
 
-/// Recognize a single-expression body calling `__xa_raw_i64_ref` (whose i64 result can be a bignum,
+/// Recognize a genuine pre-`-O2` generated `__xa_raw_i64_ref` field accessor (whose i64 result can be a bignum,
 /// skipping a fixnum-only return guard).
-pub fn xa_air_l_cmod_raw_i64_ref_p(body: Vec<Val>) -> bool {
-    if (pairp(body) && tail(body).is_none()) {
-        let e = head(body);
-        (pairp(e) && (symbolp(head(e)) && (head(e).to_string() == "__xa_raw_i64_ref")))
-    } else {
-        None
-    }
+pub fn xa_air_l_cmod_raw_i64_ref_p(fname: String, body: Vec<Val>, cmod: Val) -> bool {
+    let tt = xa_cmod_typtbl(cmod);
+    let st = (if tt.is_none() { None } else { head(tail(tt)) });
+    xa_typ_stypes_has_ri64_ref_p(fname, body, st)
 }
 
-/// Recognize a raw-i64-struct constructor or single-field `vec-set` updater whose `i64` parameters accept
-/// bignums within 64-bit range.
-pub fn xa_air_l_cmod_raw_i64_ctor_p(rtype: Val, body: Val, cmod: Val) -> Val {
+/// Recognize a genuine pre-`-O2` generated raw-i64-struct constructor or single-field `vec-set` updater whose `i64`
+/// parameters accept bignums within 64-bit range.
+pub fn xa_air_l_cmod_raw_i64_ctor_p(fname: String, rtype: Val, body: Val, cmod: Val) -> Val {
     if (xa_typ_struct_all_i64_p(rtype, cmod)).is_none() {
         None
-    } else if (pairp(body) && tail(body).is_none()) {
-        let e = head(body);
-        if (pairp(e) && symbolp(head(e))) {
-            let hn = head(e).to_string();
-            if (hn == "__xa_raw_i64_struct") {
-                true
-            } else if (hn == "vec-set") {
-                (
-                    (xa_list_len(tail(e)) == 3) &&
-                    (symbolp(nth(1, e)) && (numberp(nth(2, e)) && symbolp(nth(3, e))))
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        }
     } else {
-        None
+        let tt = xa_cmod_typtbl(cmod);
+        let st = (if tt.is_none() { None } else { head(tail(tt)) });
+        xa_typ_stypes_has_ri64_ctor_p(fname, body, st)
     }
 }
 
@@ -10233,7 +10264,7 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
             }
         };
         let body = xa_air_l_strip_contracts(body4);
-        let allowbig = xa_air_l_cmod_raw_i64_ctor_p(rtype, obody1, cmod);
+        let allowbig = xa_air_l_cmod_raw_i64_ctor_p(fname, rtype, obody1, cmod);
         let pr = xa_air_l_cmod_collect_params(use_params, ptypes, allowbig, HashMap::new(), None);
         if al_truthy(xa_air_err_p(pr)) {
             pr
@@ -10267,7 +10298,7 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
                 cr
             } else {
                 let pinfo = xa_air_l_finalize_params_loop(head(tail(pr)), tail(tail(pr)), 0, None, None, None);
-                let rsym_str = (if (!sguard.is_none()) { None } else { (if ((rtype == 1) && al_truthy(xa_air_l_cmod_raw_i64_ref_p(obody1))) { None } else { (if (((rtype == 0) || (rtype == "bool")) && (xa_cmod_declared_retcnt(fname, cmod) == 1)) { "any" } else { xa_air_l_cmod_type_sym_name(rtype, None) }) }) });
+                let rsym_str = (if (!sguard.is_none()) { None } else { (if ((rtype == 1) && al_truthy(xa_air_l_cmod_raw_i64_ref_p(fname, obody1, cmod))) { None } else { (if (((rtype == 0) || (rtype == "bool")) && (xa_cmod_declared_retcnt(fname, cmod) == 1)) { "any" } else { xa_air_l_cmod_type_sym_name(rtype, None) }) }) });
                 let has_ret = ((!sguard.is_none()) || (!rsym_str.is_none()));
                 let rgk = (if (!sguard.is_none()) { sguard } else { (if al_truthy(has_ret) { xa_air_l_cmod_guard_kind_str(rsym_str) } else { None }) });
                 let rguards = (if rgk.is_none() { None } else { vec![rgk] });
@@ -11521,7 +11552,8 @@ pub fn xa_air_l_cw_ev_list(e: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val 
             ((hn == "__xa_raw_i64_ref") ||
                 (hn == "__xa_plain_vec_p") ||
                 (hn == "__xa_raw_f64_struct_p") ||
-                (hn == "__xa_raw_i64_struct_p"))) {
+                (hn == "__xa_raw_i64_struct_p") ||
+                (hn == "__xa_lam_ret"))) {
             xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("popn"), argc, sym("none")], ks)), vs, ctx)
         } else if (hn == "->>") {
             if (argc < 1) {

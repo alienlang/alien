@@ -10990,15 +10990,25 @@ def xa_be_x64_emit_switch_arms(src_bid, op_scrut, scrut_val_p, arms, def_bref, n
             )(tail(lnxt_r))
             return xa_be_x64_emit_switch_arms(src_bid, op_scrut, scrut_val_p, tail(arms), def_bref, next_bid, air_fn, ctx, st2)
 
-# Collect target block ids of a switch's arms + default (resolved through bjoin-m) into a set map.
-def xa_be_x64_jtbl_collect_arms(arms, bmap, bjoin_m, acc):
+# Collect the block ids a switch's arms reach directly (resolved through bjoin-m): the first arm per key whose edge
+# needs no constant or move copies, matching xa-be-x64-jtbl-prep-arms; returns (cons seen-keys target-set).
+def xa_be_x64_jtbl_collect_arms(arms, bmap, bjoin_m, air_fn, ctx0, seen, acc):
     if (arms is None):
-        return acc
+        return cons(seen, acc)
     else:
+        key = xa_air_v_op_arg1(head(arms))
         bref0 = xa_air_v_op_arg2(head(arms))
         bref = (bref0 if (bjoin_m is None) else xa_be_x64_resolve_bref(bref0, bjoin_m, 6))
         bid = bmap.get(xa_air_v_op_arg1(bref))
-        return xa_be_x64_jtbl_collect_arms(tail(arms), bmap, bjoin_m, (acc if ((bid is None) or (bid in acc)) else map_put(acc, bid, True)))
+        direct_p = (
+            al_bool((not (key in seen))) and
+            al_bool((not al_truthy(xa_be_x64_bref_has_copies_p(bref, air_fn, ctx0))))
+        )
+        return xa_be_x64_jtbl_collect_arms(tail(arms), bmap, bjoin_m, air_fn, ctx0, map_put(seen, key, True), (
+            acc
+            if ((not al_truthy(direct_p)) or (bid is None) or (bid in acc))
+            else map_put(acc, bid, True)
+        ))
 
 # Scan blocks for jump-table switch terminators and allocate one global `xjta_b_*` label per unique target block
 # (starting with `xjta_` so `alien-ir-verify` resolves it as a jump-table target) with zero trampoline jumps.
@@ -11012,32 +11022,44 @@ def xa_be_x64_alloc_jtbl_blk_lbls_loop(bids, lbl_m, cmod):
         jbl = xa_obj_sym("xjta_b_", head(lp), cm1)
         return xa_be_x64_alloc_jtbl_blk_lbls_loop(tail(bids), map_put(lbl_m, bid, jbl), cm1)
 
-# Scan all blocks of `air-fn` for dense switch jump-table target blocks and allocate their global string labels.
-def xa_be_x64_scan_jtbl_targets(blks, i, n, valtbl, bmap, bjoin_m, acc):
-    if (i >= n):
+# Scan emitted blocks of `air-fn` for the blocks dense switch jump tables reference directly in .data (copy-free arms
+# and copy-free defaults of gapped tables only, so no alias is emitted unreferenced).
+def xa_be_x64_scan_jtbl_targets(ord, blks, valtbl, bmap, bjoin_m, air_fn, ctx0, acc):
+    if (ord is None):
         return acc
     else:
-        blk = xa_air_v_blk_at(blks, i)
+        blk = xa_air_v_blk_at(blks, head(ord))
         tm = xa_air_blk_term(blk)
         if ((not (tm is None)) and
             al_truthy((lambda top: (al_eq(top, sym("switch")) or al_equal(str(top), "switch")))(xa_air_term_op(tm)))):
             jinfo = xa_be_x64_switch_jtbl_info(xa_air_term_args(tm), valtbl)
             if (jinfo is None):
-                return xa_be_x64_scan_jtbl_targets(blks, al_wrap((i + 1)), n, valtbl, bmap, bjoin_m, acc)
+                return xa_be_x64_scan_jtbl_targets(tail(ord), blks, valtbl, bmap, bjoin_m, air_fn, ctx0, acc)
             else:
-                acc1 = xa_be_x64_jtbl_collect_arms(nth(4, jinfo), bmap, bjoin_m, acc)
+                ar = xa_be_x64_jtbl_collect_arms(nth(4, jinfo), bmap, bjoin_m, air_fn, ctx0, {}, acc)
+                seen = head(ar)
+                acc1 = tail(ar)
+                has_gap = al_bool((al_len(seen) < nth(3, jinfo)))
                 dbref0 = nth(5, jinfo)
                 dbref = (dbref0 if (bjoin_m is None) else xa_be_x64_resolve_bref(dbref0, bjoin_m, 6))
                 dbid = bmap.get(xa_air_v_op_arg1(dbref))
-                acc2 = (acc1 if ((dbid is None) or (dbid in acc1)) else map_put(acc1, dbid, True))
-                return xa_be_x64_scan_jtbl_targets(blks, al_wrap((i + 1)), n, valtbl, bmap, bjoin_m, acc2)
+                acc2 = (
+                    acc1
+                    if ((not al_truthy(has_gap)) or
+                        (dbid is None) or
+                        (dbid in acc1) or
+                        al_truthy(xa_be_x64_bref_has_copies_p(dbref, air_fn, ctx0)))
+                    else map_put(acc1, dbid, True)
+                )
+                return xa_be_x64_scan_jtbl_targets(tail(ord), blks, valtbl, bmap, bjoin_m, air_fn, ctx0, acc2)
         else:
-            return xa_be_x64_scan_jtbl_targets(blks, al_wrap((i + 1)), n, valtbl, bmap, bjoin_m, acc)
+            return xa_be_x64_scan_jtbl_targets(tail(ord), blks, valtbl, bmap, bjoin_m, air_fn, ctx0, acc)
 
-# Allocate global `xjta_b_*` entry alias labels for every block targeted by a dense jump-table switch.
-def xa_be_x64_alloc_jtbl_blk_lbls(air_fn, bmap, bjoin_m, cmod):
+# Allocate global `xjta_b_*` entry alias labels for exactly the blocks a dense jump table references directly in .data.
+# `ctx0` is the emission context without its alias map, enough to compute edge copies.
+def xa_be_x64_alloc_jtbl_blk_lbls(air_fn, emit_ord, bmap, bjoin_m, ctx0, cmod):
     blks = xa_air_fn_blocks(air_fn)
-    tset = xa_be_x64_scan_jtbl_targets(blks, 0, xa_air_v_nblks(blks), xa_air_fn_valtbl(air_fn), bmap, bjoin_m, {})
+    tset = xa_be_x64_scan_jtbl_targets(emit_ord, blks, xa_air_fn_valtbl(air_fn), bmap, bjoin_m, air_fn, ctx0, {})
     if al_num_eq(al_len(tset), 0):
         return cons(None, cmod)
     else:
@@ -11128,7 +11150,6 @@ def xa_be_x64_emit_switch_jtbl(src_bid, info, next_bid, air_fn, ctx, st):
         else None
     )
     def_has_ec = xa_be_x64_bref_has_copies_p(def_bref, air_fn, ctx)
-    direct_def_p = (al_bool((not al_truthy(def_has_ec))) and al_bool((not (def_jbl is None))))
     sg = (
         xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(op_scrut), loc_map, vmap, fr))
         if al_eq(xa_air_v_op_tag(op_scrut), sym("var"))
@@ -11146,17 +11167,19 @@ def xa_be_x64_emit_switch_jtbl(src_bid, info, next_bid, air_fn, ctx, st):
     )
     dl_r = (cons(None, st) if al_truthy(direct_reg_p) else xa_be_x64_new_lbl(".Lswdr_", st))
     def_entry = head(dl_r)
-    dt_r = (
-        cons(def_jbl, tail(dl_r))
-        if al_truthy(direct_def_p)
-        else xa_be_x64_new_data_lbl("xjtd_", tail(dl_r))
-    )
-    def_target = head(dt_r)
-    pr = xa_be_x64_jtbl_prep_arms(src_bid, arms, {}, None, air_fn, ctx, tail(dt_r))
+    pr = xa_be_x64_jtbl_prep_arms(src_bid, arms, {}, None, air_fn, ctx, tail(dl_r))
     kmap = nth(0, pr)
     tramps = nth(1, pr)
     st1 = nth(2, pr)
-    jlp = xa_be_x64_new_data_lbl("xjtbl_", st1)
+    has_gap = al_bool((al_len(kmap) < span))
+    direct_def_p = (
+        (al_bool((not al_truthy(def_has_ec))) and al_bool((not (def_jbl is None))))
+        if al_truthy(has_gap)
+        else al_bool((not al_truthy(def_has_ec)))
+    )
+    dt_r = (cons((def_jbl if al_truthy(has_gap) else def_lbl), st1) if al_truthy(direct_def_p) else (xa_be_x64_new_data_lbl("xjtd_", st1) if al_truthy(has_gap) else xa_be_x64_new_lbl(".Lswd_", st1)))
+    def_target = head(dt_r)
+    jlp = xa_be_x64_new_data_lbl("xjtbl_", tail(dt_r))
     jtbl_lbl = head(jlp)
     st2 = tail(jlp)
     cm1 = (
@@ -18424,7 +18447,21 @@ def xa_be_x64_emit_fn_body_sv(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, d
         else al_bool((not al_num_eq((fscan_fl & 4), 0)))
     )
     jbl_res = (
-        xa_be_x64_alloc_jtbl_blk_lbls(air_l_fn, bmap, bjoin_m, cmod1)
+        xa_be_x64_alloc_jtbl_blk_lbls(air_l_fn, emit_ord, bmap, bjoin_m, [
+            fn_lbl_map,
+            data_map,
+            loc_map,
+            vmap,
+            fr,
+            ra_res,
+            blk_lbl_map,
+            bmap,
+            use_cnt_m,
+            bjoin_m,
+            None,
+            None,
+            None
+        ], cmod1)
         if al_truthy(has_sw)
         else cons(None, cmod1)
     )

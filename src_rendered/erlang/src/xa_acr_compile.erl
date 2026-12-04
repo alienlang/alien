@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 20 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 25 fns, 0 structs | 7 effectful]
 -module(alien_mod).
--export([xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_selftest_all/0]).
+-export([xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_selftest_frame_guard/0, xa_acr_selftest_all/0]).
 
 %% Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
 % local
@@ -101,26 +101,78 @@ xa_acr_c_peephole(IrList, Cmod, O2P) ->
 
 %% Run post-RA preemption CFG verification on one user function IR list when preempt-p is truthy.
 % local
-xa_acr_c_verify_user_ir(Fname, IrList, PreemptP) ->
+xa_acr_c_verify_user_ir(Fname, IrList, JtblMap, PreemptP) ->
     case (PreemptP =:= nil orelse PreemptP =:= []) of
         true -> true;
         false ->
-            Vr = xa_acr_verify_post_ra_cfg(Fname, IrList),
+            Vr = xa_acr_verify_post_ra_cfg_opts(Fname, IrList, JtblMap),
             case ((is_list(Vr) andalso Vr =/= []) andalso al_truthy(al_car(Vr))) of
                 true -> true;
                 false -> error(("acr-compile: post-RA CFG verification failed in " ++ Fname))
             end
     end.
 
-%% Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-%% peephole-optimize, and stream into sst.
+%% Conservative upper bound on the stack bytes one compiled x86-64 function claims below its entry rsp: the return
+%% address plus every push / push-i, `sub rsp, +k`, `add rsp, -k`, `lea rsp, [rsp - k]`, and 16 bytes for `and rsp`.
+%% Sizes the green-stack guard margin so no guarded entry can step a frame over the guard page (rt_acr_ensure_sched).
 % local
-xa_acr_c_compile_user_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Sst) ->
+xa_acr_c_frame_bytes(IrList, Acc) ->
+    case (IrList =:= nil orelse IrList =:= []) of
+        true -> Acc;
+        false ->
+            Ins = al_car(IrList),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> -1
+            end,
+            Add = case ((Op =:= 18) orelse (Op =:= 20)) of
+                true -> 8;
+                false -> case ((Op =:= 12) andalso
+                    (al_nth(1, Ins) =:= 4) andalso
+                    is_number(al_nth(2, Ins)) andalso
+                    (al_nth(2, Ins) > 0)) of
+                    true -> al_nth(2, Ins);
+                    false -> case ((Op =:= 11) andalso
+                        (al_nth(1, Ins) =:= 4) andalso
+                        is_number(al_nth(2, Ins)) andalso
+                        (al_nth(2, Ins) < 0)) of
+                        true -> (0 - al_nth(2, Ins));
+                        false -> case ((Op =:= 14) andalso
+                            (al_nth(1, Ins) =:= 4) andalso
+                            (al_nth(2, Ins) =:= 4) andalso
+                            is_number(al_nth(3, Ins)) andalso
+                            (al_nth(3, Ins) < 0)) of
+                            true -> (0 - al_nth(3, Ins));
+                            false -> case ((Op =:= 31) andalso (al_nth(1, Ins) =:= 4)) of
+                                true -> 16;
+                                false -> 0
+                            end
+                        end
+                    end
+                end
+            end,
+            xa_acr_c_frame_bytes(al_cdr(IrList), (Acc + Add))
+    end.
+
+%% Larger of the running maximum frame claim `mf` and the claim of one compiled function IR list.
+% local
+xa_acr_c_max_frame(Mf, IrList) ->
+    Fb = xa_acr_c_frame_bytes(IrList, 8),
+    case (Fb > Mf) of
+        true -> Fb;
+        false -> Mf
+    end.
+
+%% Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
+%% peephole-optimize, and stream into sst; returns (cmod sst max-frame-bytes).
+% local
+xa_acr_c_compile_user_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Sst, Mf) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
-        true -> al_cons(Cmod, Sst);
+        true -> [Cmod, Sst, Mf];
         false ->
             Afn = al_car(Funcs),
             Fname = xa_air_fn_name(Afn),
+            OldData = xa_cmod_xcmdata(Cmod),
             Res = xa_be_x64_compile_fn(Afn, FnLblMap, DataMap, Cmod, nil),
             case al_truthy(xa_air_err_p(Res)) of
                 true -> error(al_cdr(Res));
@@ -129,7 +181,11 @@ xa_acr_c_compile_user_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Sst) ->
                     IrList = al_nth(0, Payload),
                     NewCmod = al_nth(1, Payload),
                     Opt = xa_acr_c_peephole(IrList, NewCmod, O2P),
-                    xa_acr_c_verify_user_ir(Fname, Opt, PreemptP),
+                    JtblMap = case al_truthy(PreemptP) of
+                        true -> xa_acr_extract_jtbls(xa_cmod_xcmdata(NewCmod), OldData, nil, #{});
+                        false -> nil
+                    end,
+                    xa_acr_c_verify_user_ir(Fname, Opt, JtblMap, PreemptP),
                     xa_acr_c_compile_user_fns(
                         al_cdr(Funcs),
                         FnLblMap,
@@ -137,20 +193,22 @@ xa_acr_c_compile_user_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Sst) ->
                         xa_cmod_upd(NewCmod, ':code', nil),
                         O2P,
                         PreemptP,
-                        xa_stream_add_fn_ir(Opt, 4194304, Sst)
+                        xa_stream_add_fn_ir(Opt, 4194304, Sst),
+                        xa_acr_c_max_frame(Mf, Opt)
                     )
             end
     end.
 
 %% Compile separated top-init user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-%% and collect peepholed IR lists while accumulating interned literals in cmod.
+%% and collect peepholed IR lists while accumulating interned literals in cmod; returns (cmod irs max-frame-bytes).
 % local
-xa_acr_c_compile_top_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Acc) ->
+xa_acr_c_compile_top_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Acc, Mf) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
-        true -> al_cons(Cmod, lists:reverse(Acc));
+        true -> [Cmod, lists:reverse(Acc), Mf];
         false ->
             Afn = al_car(Funcs),
             Fname = xa_air_fn_name(Afn),
+            OldData = xa_cmod_xcmdata(Cmod),
             Res = xa_be_x64_compile_fn(Afn, FnLblMap, DataMap, Cmod, nil),
             case al_truthy(xa_air_err_p(Res)) of
                 true -> error(al_cdr(Res));
@@ -159,7 +217,11 @@ xa_acr_c_compile_top_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Acc) ->
                     IrList = al_nth(0, Payload),
                     NewCmod = al_nth(1, Payload),
                     Opt = xa_acr_c_peephole(IrList, NewCmod, O2P),
-                    xa_acr_c_verify_user_ir(Fname, Opt, PreemptP),
+                    JtblMap = case al_truthy(PreemptP) of
+                        true -> xa_acr_extract_jtbls(xa_cmod_xcmdata(NewCmod), OldData, nil, #{});
+                        false -> nil
+                    end,
+                    xa_acr_c_verify_user_ir(Fname, Opt, JtblMap, PreemptP),
                     xa_acr_c_compile_top_fns(
                         al_cdr(Funcs),
                         FnLblMap,
@@ -167,9 +229,29 @@ xa_acr_c_compile_top_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Acc) ->
                         xa_cmod_upd(NewCmod, ':code', nil),
                         O2P,
                         PreemptP,
-                        al_cons(Opt, Acc)
+                        al_cons(Opt, Acc),
+                        xa_acr_c_max_frame(Mf, Opt)
                     )
             end
+    end.
+
+%% Rewrite the normalized ACR .data so the quad after (label "acr_max_frame") holds `mf`; fails closed when the
+%% label or its quad is missing (the runtime would otherwise size the guard margin for a zero-byte frame).
+% local
+xa_acr_c_patch_max_frame(Xs, Mf, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> error("acr-compile: acr_max_frame missing from the ACR runtime .data");
+        false -> case (al_pairp(al_car(Xs)) andalso
+            (al_car(al_car(Xs)) =:= 0) andalso
+            (al_nth(1, al_car(Xs)) =:= "acr_max_frame")) of
+            true -> case (al_pairp(al_cdr(Xs)) andalso
+                al_pairp(al_car(al_cdr(Xs))) andalso
+                (al_car(al_car(al_cdr(Xs))) =:= 46)) of
+                true -> xa_append_fast(lists:reverse(Acc), [al_car(Xs) | al_cons([46, Mf], al_cdr(al_cdr(Xs)))]);
+                false -> error("acr-compile: acr_max_frame is not followed by a quad")
+            end;
+            false -> xa_acr_c_patch_max_frame(al_cdr(Xs), Mf, al_cons(al_car(Xs), Acc))
+        end
     end.
 
 %% Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
@@ -332,18 +414,19 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP) ->
                                 false -> xa_stream_add_ir(AsmNorm, 4194304, SstOpt0)
                             end,
                             FSp = xa_air_split_top_fn(UserLfuncs, TopFn, xa_cmod_xcmfuns(CmodOpt), nil, nil),
-                            Fpr = xa_acr_c_compile_user_fns(al_car(FSp), FnLblMap, DataMap, CmodOpt, O2P, PreemptP, SstOpt),
-                            Cmod1 = xa_cmod_upd(al_car(Fpr), ':code', nil),
-                            Sst3 = al_cdr(Fpr),
-                            Tpr = xa_acr_c_compile_top_fns(al_cdr(FSp), FnLblMap, DataMap, Cmod1, O2P, PreemptP, nil),
-                            Ipr = xa_air_m4b_compile_init_program(al_car(Tpr), TopFn, Sst3),
+                            Fpr = xa_acr_c_compile_user_fns(al_car(FSp), FnLblMap, DataMap, CmodOpt, O2P, PreemptP, SstOpt, 0),
+                            Cmod1 = xa_cmod_upd(al_nth(0, Fpr), ':code', nil),
+                            Sst3 = al_nth(1, Fpr),
+                            Tpr = xa_acr_c_compile_top_fns(al_cdr(FSp), FnLblMap, DataMap, Cmod1, O2P, PreemptP, nil, al_nth(2, Fpr)),
+                            Ipr = xa_air_m4b_compile_init_program(al_nth(0, Tpr), TopFn, Sst3),
                             Modf = al_car(Ipr),
-                            Sstf = xa_air_stream_irs(al_cdr(Tpr), al_cdr(Ipr)),
+                            Sstf = xa_air_stream_irs(al_nth(1, Tpr), al_cdr(Ipr)),
                             BcloRefsF = xa_air_m4b_merge_bclos(BcloRefs, xa_air_rt_collect_bclo_refs(nil, Modf)),
                             Rtdata0 = xa_air_m4b_rt_data_opts(BcloRefsF, nil),
+                            Mf = al_nth(2, Tpr),
                             Rtdata = case (DataNorm =:= nil orelse DataNorm =:= []) of
                                 true -> Rtdata0;
-                                false -> xa_append_fast(Rtdata0, al_cons([xa_op_id("align8")], DataNorm))
+                                false -> xa_append_fast(Rtdata0, al_cons([xa_op_id("align8")], xa_acr_c_patch_max_frame(DataNorm, Mf, nil)))
                             end,
                             Udata = xa_build_user_data(Modf),
                             xa_stream_finish_elf_opts(Sstf, Rtdata, Udata, 0, nil)
@@ -378,7 +461,66 @@ xa_acr_c_show_selftest(Res) ->
         end
     ).
 
-%% Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass).
+%% True when the quad right after (label lbl) in normalized .data xs holds exactly v.
+% local
+xa_acr_c_quad_after_p(Xs, Lbl, V) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs))) of
+        true -> nil;
+        false -> case ((al_car(al_car(Xs)) =:= 0) andalso (al_nth(1, al_car(Xs)) =:= Lbl)) of
+            true -> ((al_car(al_car(al_cdr(Xs))) =:= 46) andalso (al_nth(1, al_car(al_cdr(Xs))) =:= V));
+            false -> xa_acr_c_quad_after_p(al_cdr(Xs), Lbl, V)
+        end
+    end.
+
+%% Self-test the green-stack frame accounting behind the guard margin: pushes, `sub rsp, +k`, `add rsp, -k`,
+%% `lea rsp, [rsp - k]`, `and rsp`, ignoring positive stack restores, running max, and fail-closed .data patching.
+% !caps: (!try)
+xa_acr_selftest_frame_guard() ->
+    Ir = [
+        [0, "xfn_fg"],
+        [70, 11, 504],
+        [22, 4, 11],
+        [5, "be", "rt_sb_stack_err"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 3],
+        [18, 3],
+        [20, 7],
+        [12, 4, 4096],
+        [11, 4, -64],
+        [11, 4, 64],
+        [14, 4, 4, -128],
+        [14, 4, 4, 128],
+        [31, 4, -16],
+        [9, "rt_acr_poll"],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
+    Fb = xa_acr_c_frame_bytes(Ir, 8),
+    Mf = xa_acr_c_max_frame(xa_acr_c_max_frame(0, Ir), [[21]]),
+    Dn = xa_norm_insts(xa_acr_rt_data_ir()),
+    Pd = xa_acr_c_patch_max_frame(Dn, 12345, nil),
+    Miss = al_try(fun() -> xa_acr_c_patch_max_frame([[0, "acr_other"], [46, 0]], 1, nil) end),
+    case (not (Fb =:= 4344)) of
+        true -> error(("acr-frame-guard-selftest: frame bytes " ++ al_str(Fb) ++ " != 4344"));
+        false -> case (not (Mf =:= 4344)) of
+            true -> error(("acr-frame-guard-selftest: max frame " ++ al_str(Mf) ++ " != 4344"));
+            false -> case (not al_truthy(xa_acr_c_quad_after_p(Pd, "acr_max_frame", 12345))) of
+                true -> error("acr-frame-guard-selftest: acr_max_frame was not patched");
+                false -> case (not (xa_list_len(Pd) =:= xa_list_len(Dn))) of
+                    true -> error("acr-frame-guard-selftest: patch changed the .data length");
+                    false -> case ((is_tuple(Miss) andalso element(1, Miss) =:= al_vec) andalso (al_at(Miss, 0) =:= ok)) of
+                        true -> error("acr-frame-guard-selftest: missing acr_max_frame label accepted");
+                        false -> "acr-frame-guard-selftest ok (frame=4344, patch + fail-closed)"
+                    end
+                end
+            end
+        end
+    end.
+
+%% Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
+%% par, and the green-stack frame-guard accounting).
 % !caps: (!jit !io !try)
 xa_acr_selftest_all() ->
     R1 = xa_acr_selftest_manifest(),
@@ -395,7 +537,9 @@ xa_acr_selftest_all() ->
     _6 = xa_acr_c_show_selftest(R6),
     R7 = xa_acr_selftest_par(),
     _7 = xa_acr_c_show_selftest(R7),
-    "acr-selftest-all ok (7/7)".
+    R8 = xa_acr_selftest_frame_guard(),
+    _8 = xa_acr_c_show_selftest(R8),
+    "acr-selftest-all ok (8/8)".
 
 %% Alien semantics helpers
 
@@ -405,6 +549,16 @@ al_truthy(_) -> true.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of
@@ -427,6 +581,11 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

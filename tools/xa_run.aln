@@ -2124,7 +2124,7 @@
     (print "  --strict-types        Require explicit type annotations on all top-level defs and reject implicit any")
     (print "  -O2, --O2, --o2       Compile script with -O2 optimization")
     (print "  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap")
-    (print "  --self-test           Run built-in 23-check self-test suite")
+    (print "  --self-test           Run the built-in self-test suite")
     (print "  -h, --help            Print usage and exit 0")
     0))
 
@@ -2205,16 +2205,17 @@
 ;; Built-In Self-Test Suite (--self-test)
 ;; ---------------------------------------------------------------------------
 
-;; Record one self-test check result, printing [PASS] or [FAIL] and incrementing pass/fail counters.
+;; Number each check from both counters so adding a check cannot duplicate or skip a diagnostic ID.
 (def xar-st-record ((ok bool) (name str) (detail str) (st (vec i64))) -> (vec i64) !io
-  (let ((passed (vec-get-or st 0 0))
-        (failed (vec-get-or st 1 0)))
+  (let* ((passed (vec-get-or st 0 0))
+         (failed (vec-get-or st 1 0))
+         (label (cat (str (fx+ (fx+ passed failed) 1)) ". " name)))
     (if ok
       (progn
-        (print (cat "[PASS] " name (if (fx> (len detail) 0) (cat " (" detail ")") "")))
+        (print (cat "[PASS] " label (if (fx> (len detail) 0) (cat " (" detail ")") "")))
         (vec (fx+ passed 1) failed))
       (progn
-        (print (cat "[FAIL] " name (if (fx> (len detail) 0) (cat ": " detail) "")))
+        (print (cat "[FAIL] " label (if (fx> (len detail) 0) (cat ": " detail) "")))
         (vec passed (fx+ failed 1))))))
 
 ;; Read stat inode:ctime for a path to verify whether a cached binary file was reused untouched.
@@ -2286,9 +2287,9 @@
          (out (xar-trim (nth 1 ex))))
     (if (fx= (nth 0 ex) 0) out "")))
 
-;; Run self-test checks 16..21 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11).
+;; Check filesystem, tool discovery, script path, and environment invariants after the core runner checks.
 (def xar-st-run-audit-checks ((self-exe str) (cli str) (compiler str) (base xar-StrList) (work str) (cache-dir str) (fast-script str) (st0 (vec i64))) -> (vec i64) (!io !fs !exec !try)
-  (let* (;; Test 16 (#7): Mount hierarchy over-mount handling for noexec and non-POSIX-DAC filesystems
+  (let* (;; Mount cases (#7): Mount hierarchy over-mount handling for noexec and non-POSIX-DAC filesystems
          (mi1 (cat "100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n"
                    "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n"
                    "102 100 0:80 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n"))
@@ -2305,10 +2306,10 @@
                     (not (xar-mount-exec-ok-p mi3 "/a/parent/sub/comp"))
                     (not (xar-posix-dac-mount-p mi4 "/a/parent/sub/c"))
                     (not (xar-posix-dac-mount-p mi5 "/a/parent/sub/c"))))
-         (st15 (xar-st-record ok15 "16. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)"
+         (st15 (xar-st-record ok15 "mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)"
                               (if ok15 "5 over-mount cases verified" "over-mount bypassed")
                               st0))
-         ;; Test 16 (#8): Hardlink guard (nlink == 1) on fast cache path (sentinel, binary, sidecar)
+         ;; Cache entry cases (#8): Hardlink guard (nlink == 1) on fast cache path (sentinel, binary, sidecar)
          (hl-cache (xar-path-join work "hl_cache"))
          (hl-other (xar-path-join work "hl_other"))
          (hl-script (xar-path-join work "hl_s.aln"))
@@ -2345,10 +2346,10 @@
                     (equal (vec-get-or r16-3 1 "") "hl-ok\n")
                     (not (equal sh3 sh4))
                     (xar-ends-with-p sh4 ":1")))
-         (st16 (xar-st-record ok16 "17. cache fast path enforces nlink == 1 on sentinel/binary/sidecar"
+         (st16 (xar-st-record ok16 "cache fast path enforces nlink == 1 on sentinel/binary/sidecar"
                               (if ok16 "hardlinks rejected & replaced" (cat in1 " -> " in2 " -> " in3 " / " sh3 " -> " sh4))
                               st15))
-         ;; Test 17 (#21): xar-realpath trailing '/' on symlink targets
+         ;; Realpath cases (#21): xar-realpath trailing '/' on symlink targets
          (rp-file (xar-path-join work "rp_reg_file"))
          (rp-dir (xar-path-join work "rp_real_dir"))
          (rp-bad (xar-path-join work "rp_bad_slash"))
@@ -2371,10 +2372,10 @@
                     (not (null rp-dir-c))
                     (equal (xar-realpath rp-good) rp-dir-c)
                     (equal (xar-realpath rp-good-ch) rp-dir-c)))
-         (st17 (xar-st-record ok17 "18. xar-realpath preserves trailing '/' on symlink targets"
+         (st17 (xar-st-record ok17 "xar-realpath preserves trailing '/' on symlink targets"
                               (if ok17 "file/ -> nil, dir/ -> dir" "trailing-slash mismatch")
                               st16))
-         ;; Test 18 (F3): Untrusted CWD ./build/ tool hijack & ./lib/ auto-detection blocked
+         ;; Tool discovery (F3): Untrusted CWD ./build/ tool hijack & ./lib/ auto-detection blocked
          (f3-sh (cat "set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; "
                      "mkdir -p \"$w/inst1/bin\" \"$w/evil1/build\" \"$w/inst2/bin\" \"$w/evil2/lib\"; "
                      "cp -- \"$self\" \"$w/inst1/bin/alien-run\"; "
@@ -2392,10 +2393,10 @@
                      "exit 0"))
          (r18 (xar-st-exec (list "/bin/sh" "-c" f3-sh "_" work self-exe cli compiler fast-script cache-dir)))
          (ok18 (fx= (vec-get-or r18 0 1) 0))
-         (st18 (xar-st-record ok18 "19. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)"
+         (st18 (xar-st-record ok18 "no untrusted CWD ./build/ tool or ./lib/ fallback (F3)"
                               (if ok18 "CWD hijack & lib injection blocked" (cat "rc=" (str (vec-get-or r18 0 -1)) " " (vec-get-or r18 2 "")))
                               st17))
-         ;; Test 19 (F4): Same-size same-mtime compiler swap invalidates cache (dev:ino:ctime fingerprint)
+         ;; Tool fingerprints (F4): Same-size same-mtime compiler swap invalidates cache (dev:ino:ctime fingerprint)
          (f4-sh (cat "set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; "
                      "mkdir -p \"$w/fp/build\"; "
                      "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; "
@@ -2408,10 +2409,10 @@
                      "exit 0"))
          (r19 (xar-st-exec (list "/bin/sh" "-c" f4-sh "_" work self-exe cli compiler)))
          (ok19 (fx= (vec-get-or r19 0 1) 0))
-         (st19 (xar-st-record ok19 "20. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)"
+         (st19 (xar-st-record ok19 "compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)"
                               (if ok19 "same-size/mtime swap caused cache miss" (cat "rc=" (str (vec-get-or r19 0 -1))))
                               st18))
-         ;; Test 20 (F11): Stale inherited ALIEN_SCRIPT_PATH is unset when script realpath cannot be resolved
+         ;; Script path (F11): Stale inherited ALIEN_SCRIPT_PATH is unset when script realpath cannot be resolved
          (f11-sh (cat "set -eu; w=\"$1\"; cdir=\"$2\"; shift 2; "
                       "d=\"$w/d$(printf '\\001')x\"; mkdir -p -- \"$d\"; ln -s -- \"d$(printf '\\001')x\" \"$w/ctrl_link\"; "
                       "printf '(def xa-cli-main () (!io !exec) (let ((ex (sys-exec (list \"/bin/sh\" \"-c\" \"printf %%s \\\\\\\"\\${ALIEN_SCRIPT_PATH-UNSET}\\\\\\\"\") \"\"))) (print (nth 1 ex)) 0))\\n' > \"$d/s.aln\"; "
@@ -2419,10 +2420,10 @@
                       "[ \"$out\" = \"UNSET\" ]"))
          (r20 (xar-st-exec (append (list "/bin/sh" "-c" f11-sh "_" work cache-dir) base)))
          (ok20 (fx= (vec-get-or r20 0 1) 0))
-         (st20 (xar-st-record ok20 "21. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)"
+         (st20 (xar-st-record ok20 "stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)"
                               (if ok20 "ALIEN_SCRIPT_PATH=UNSET" (cat "rc=" (str (vec-get-or r20 0 -1)) " " (vec-get-or r20 2 "")))
                               st19))
-         ;; Test 21: BASH_FUNC_* and SHELLOPTS=noexec cannot hijack mktemp-dir, cache 0700 enforcement, or [ -x ] checks
+         ;; Shell environment: BASH_FUNC_* and SHELLOPTS=noexec cannot hijack mktemp-dir, cache 0700 enforcement, or [ -x ] checks
          (bf-sh (cat "set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; "
                      "decoy=\"$w/bf_decoy\"; mkdir -p -m 700 -- \"$decoy\"; printf ok > \"$decoy/keep\"; "
                      "c0777=\"$w/bf_cache777\"; mkdir -p -- \"$c0777\"; chmod 777 -- \"$c0777\"; "
@@ -2441,17 +2442,17 @@
                      "[ \"$out3\" = \"fast-ok\" ]"))
          (r21 (xar-st-exec (list "/bin/sh" "-c" bf-sh "_" work self-exe cli compiler fast-script)))
          (ok21 (fx= (vec-get-or r21 0 1) 0))
-         (st21 (xar-st-record ok21 "21. BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp, 0700 cache, or [ -x ]"
+         (st21 (xar-st-record ok21 "BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp, 0700 cache, or [ -x ]"
                               (if ok21 "mktemp/0700/exec-ok hardened" (cat "rc=" (str (vec-get-or r21 0 -1)) " " (vec-get-or r21 2 "")))
                               st20))
-         ;; Test 22: SHELLOPTS=xtrace does not leak wrapper shell trace to stderr when cache path contains '='
+         ;; Shell diagnostics: SHELLOPTS=xtrace does not leak wrapper shell trace to stderr when cache path contains '='
          (eq-sh (cat "set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; scr=\"$5\"; "
                      "ceq=\"$w/cache=eq\"; errf=\"$w/eq.err\"; "
                      "out=$(env SHELLOPTS=xtrace \"$self\" --cache-dir \"$ceq\" --cli \"$cli\" --compiler \"$comp\" \"$scr\" 2>\"$errf\"); "
                      "[ \"$out\" = \"fast-ok\" ]; [ ! -s \"$errf\" ]"))
          (r22 (xar-st-exec (list "/bin/sh" "-c" eq-sh "_" work self-exe cli compiler fast-script)))
          (ok22 (fx= (vec-get-or r22 0 1) 0))
-         (st22 (xar-st-record ok22 "22. SHELLOPTS=xtrace does not pollute stderr on '=' cache paths"
+         (st22 (xar-st-record ok22 "SHELLOPTS=xtrace does not pollute stderr on '=' cache paths"
                               (if ok22 "stderr clean on '=' cache path" (cat "rc=" (str (vec-get-or r22 0 -1)) " " (vec-get-or r22 2 "")))
                               st21)))
     st22))
@@ -2490,7 +2491,7 @@
                         (xar-str-contains-p (vec-get-or r10-io 2 "") "Capability error")
                         (fx= (vec-get-or r10-io-ok 0 1) 0)
                         (equal (vec-get-or r10-io-ok 1 "") "io-ok\n")))
-             (st10 (xar-st-record ok10 "10. --caps static isolation (pure ok, !io rejected under none)"
+             (st10 (xar-st-record ok10 "--caps static isolation (pure ok, !io rejected under none)"
                                   (cat "pure=" (str (vec-get-or r10-pure 0 -1)) ", io/none=" (str (vec-get-or r10-io 0 -1)) ", io/io=" (str (vec-get-or r10-io-ok 0 -1)))
                                   st0))
              ;; Test 11: --check-contracts enforces both requires and ensures contracts
@@ -2503,7 +2504,7 @@
                         (xar-str-contains-p (vec-get-or r11-req 2 "") "Contract violation")
                         (not (fx= (vec-get-or r11-ens 0 0) 0))
                         (xar-str-contains-p (vec-get-or r11-ens 2 "") "Contract violation")))
-             (st11 (xar-st-record ok11 "11. --check-contracts catches requires & ensures violations"
+             (st11 (xar-st-record ok11 "--check-contracts catches requires & ensures violations"
                                   (cat "ok=" (str (vec-get-or r11-ok 0 -1)) ", req=" (str (vec-get-or r11-req 0 -1)) ", ens=" (str (vec-get-or r11-ens 0 -1)))
                                   st10))
              ;; Test 12: Separate cache entries for different flags (--caps, --check-contracts, -O2, --shake, --fast)
@@ -2532,7 +2533,7 @@
                         (fx= (fxand (nth 2 st-b0) 4095) 448)
                         (xar-reg-stat-p st-s0)
                         (fx= (fxand (nth 2 st-s0) 4095) 384)))
-             (st12 (xar-st-record ok12 "12. distinct cache entries across -O2/--caps/--check-contracts/--shake/--fast"
+             (st12 (xar-st-record ok12 "distinct cache entries across -O2/--caps/--check-contracts/--shake/--fast"
                                   (if ok12 "6 distinct 0700/0600 entries" "cache key collision or build error")
                                   st11))
              ;; Test 13: Zero-fork warm cache hit latency benchmark + ALIEN_SCRIPT_PATH injection
@@ -2551,7 +2552,7 @@
                         (equal (vec-get-or r13-warm 1 "") "fast-ok\n")
                         (< (vec-get-or r13-warm 3 0) (vec-get-or r13-cold 3 0))
                         (< (vec-get-or r13-warm 3 0) 50000000)))
-             (st13 (xar-st-record ok13 "13. fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH"
+             (st13 (xar-st-record ok13 "fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH"
                                   (cat "cold=" (xar-format-ms (vec-get-or r13-cold 3 0)) "ms, warm=" (xar-format-ms (vec-get-or r13-warm 3 0)) "ms")
                                   st12)))
         st13))))
@@ -2612,7 +2613,7 @@
                          (fx= (vec-get-or b1 0 1) 0)
                          (xar-regular-file-p bin1)
                          (xar-regular-file-p (cat bin1 ".sha256"))))
-               (st1 (xar-st-record ok1 "1. cold compile + transitive --lib-dir import"
+               (st1 (xar-st-record ok1 "cold compile + transitive --lib-dir import"
                                    (cat "cold=" (xar-format-ms (vec-get-or r1 3 0)) "ms")
                                    (vec 0 0)))
                ;; Test 2: Warm cache hit reuses cached binary untouched and runs faster
@@ -2623,7 +2624,7 @@
                          (fx> (len stamp1) 0)
                          (equal stamp1 stamp2)
                          (< (vec-get-or r2 3 0) (vec-get-or r1 3 0))))
-               (st2 (xar-st-record ok2 "2. warm cache hit (reused + faster)"
+               (st2 (xar-st-record ok2 "warm cache hit (reused + faster)"
                                    (cat "warm=" (xar-format-ms (vec-get-or r2 3 0)) "ms vs cold=" (xar-format-ms (vec-get-or r1 3 0)) "ms")
                                    st1)))
           ;; Test 3: Cache invalidation when script source changes
@@ -2634,7 +2635,7 @@
                  (ok3 (and (fx= (vec-get-or r3 0 1) 0)
                            (equal (vec-get-or r3 1 "") "val2=15\n")
                            (not (equal bin3 bin1))))
-                 (st3 (xar-st-record ok3 "3. cache invalidation on script change"
+                 (st3 (xar-st-record ok3 "cache invalidation on script change"
                                      (if ok3 "new cache key" (cat "out=" (vec-get-or r3 1 "")))
                                      st2)))
             ;; Test 4: Cache invalidation when a transitively imported module changes
@@ -2645,7 +2646,7 @@
                    (ok4 (and (fx= (vec-get-or r4 0 1) 0)
                              (equal (vec-get-or r4 1 "") "val2=42\n")
                              (not (equal bin4 bin3))))
-                   (st4 (xar-st-record ok4 "4. cache invalidation on transitive module change"
+                   (st4 (xar-st-record ok4 "cache invalidation on transitive module change"
                                        (if ok4 "new cache key" (cat "out=" (vec-get-or r4 1 "")))
                                        st3))
                    ;; Test 5: Verbatim argument forwarding including --help, --unknown, -h, --
@@ -2655,7 +2656,7 @@
                              (equal (vec-get-or r5a 1 "") "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n")
                              (fx= (vec-get-or r5b 0 1) 0)
                              (equal (vec-get-or r5b 1 "") "(\"--help\")\n")))
-                   (st5 (xar-st-record ok5 "5. verbatim argument forwarding (--help/--unknown/--)"
+                   (st5 (xar-st-record ok5 "verbatim argument forwarding (--help/--unknown/--)"
                                        (if ok5 "forwarded exact" (cat "out=" (vec-get-or r5a 1 "")))
                                        st4))
                    ;; Test 6: Exact exit code propagation (0, 1, 2, 42)
@@ -2667,7 +2668,7 @@
                              (fx= (vec-get-or e1 0 0) 1)
                              (fx= (vec-get-or e2 0 0) 2)
                              (fx= (vec-get-or e42 0 0) 42)))
-                   (st6 (xar-st-record ok6 "6. exact exit code propagation (0, 1, 2, 42)"
+                   (st6 (xar-st-record ok6 "exact exit code propagation (0, 1, 2, 42)"
                                        (cat (str (vec-get-or e0 0 -1)) "," (str (vec-get-or e1 0 -1)) "," (str (vec-get-or e2 0 -1)) "," (str (vec-get-or e42 0 -1)))
                                        st5))
                    ;; Test 7: --build-only prints executable path that runs directly; --build-only --no-cache exits 2
@@ -2681,7 +2682,7 @@
                              (fx= (vec-get-or d7 0 1) 0)
                              (equal (vec-get-or d7 1 "") "(\"direct\" \"--ok\")\n")
                              (fx= (vec-get-or bad7 0 0) 2)))
-                   (st7 (xar-st-record ok7 "7. --build-only direct exec + --no-cache conflict (rc=2)"
+                   (st7 (xar-st-record ok7 "--build-only direct exec + --no-cache conflict (rc=2)"
                                        (if ok7 "verified" (cat "rc=" (str (vec-get-or b7 0 -1)) "/" (str (vec-get-or d7 0 -1)) "/" (str (vec-get-or bad7 0 -1))))
                                        st6))
                    ;; Test 8: --no-cache & ALIEN_SCRIPT_NO_CACHE=1 clean up temp dirs without populating cache
@@ -2703,7 +2704,7 @@
                              (not (xar-dir-p unused-cache))
                              (fx= (vec-get-or r8d 0 1) 0)
                              (xar-regular-file-p (xar-strip-one-nl (vec-get-or r8d 1 "")))))
-                   (st8 (xar-st-record ok8 "8. --no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup"
+                   (st8 (xar-st-record ok8 "--no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup"
                                        (cat "leftover=" (str left8a) "," (str left8b) "," (str left8c))
                                        st7))
                    ;; Test 9: Cache & module symlink guards (cache rejects symlinked CWD; module-importing script in symlinked CWD succeeds)
@@ -2762,7 +2763,7 @@
                              (xar-str-contains-p (vec-get-or r9i 2 "") "symlink")
                              (not (fx= (vec-get-or r9m 0 0) 0))
                              (xar-str-contains-p (vec-get-or r9m 2 "") "symlink")))
-                   (st9 (xar-st-record ok9 "9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)"
+                   (st9 (xar-st-record ok9 "cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)"
                                        (cat "rc=" (str (vec-get-or r9a 0 -1)) "/" (str (vec-get-or r9c 0 -1)) "/" (str (vec-get-or r9e 0 -1)) "/" (str (vec-get-or r9g 0 -1)) "/" (str (vec-get-or r9h 0 -1)) "/" (str (vec-get-or r9i 0 -1)) ", target-entries=" (str tgt-cnt))
                                        st8))
                    (st13 (xar-st-run-safety-and-speed base work cache-dir st9))
@@ -2786,7 +2787,7 @@
                               (xar-regular-file-p bin14a)
                               (xar-regular-file-p bin14b)
                               (not (equal bin14a bin14b))))
-                   (st14 (xar-st-record ok14 "14. --no-typecheck bypass + cache key separation"
+                   (st14 (xar-st-record ok14 "--no-typecheck bypass + cache key separation"
                                         (if ok14
                                           "distinct cache keys"
                                           (cat "rc=" (str (vec-get-or r14a 0 -1)) "/" (str (vec-get-or r14b 0 -1)) "/" (str (vec-get-or r14c 0 -1))))
@@ -2814,7 +2815,7 @@
                                (xar-regular-file-p bin15s)
                                (not (equal bin15s bin15d))
                                (not (equal bin15s bin15n))))
-                   (st15s (xar-st-record ok15s "15. --strict-types flag parsing, --no-typecheck conflict, and distinct cache key"
+                   (st15s (xar-st-record ok15s "--strict-types flag parsing, --no-typecheck conflict, and distinct cache key"
                                          (if ok15s
                                            "3 distinct tc/no-tc/strict cache keys"
                                            (cat "cf=" (str (vec-get-or r15-cf 0 -1)) " run=" (str (vec-get-or r15-run 0 -1))))

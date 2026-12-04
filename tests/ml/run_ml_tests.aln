@@ -79,23 +79,36 @@
 (def tally-skip (tally)
   (list (at tally 0) (at tally 1) (fx+ (at tally 2) 1)))
 
-;; Run one test command in repo-dir requiring exit code 0 and marker in output, updating tally.
+;; Reports and counts optional subcheck skips even when their parent suite passes.
+(def- tally-skips ((lines (list str)) (tally (list i64)) (print-p bool)) -> (list i64) !io
+  (cond
+    ((null lines) tally)
+    ((s/starts-with (s/trim (car lines)) "[SKIP]")
+     (if print-p (print (car lines)) nil)
+     (tally-skips (cdr lines) (tally-skip tally) print-p))
+    (t (tally-skips (cdr lines) tally print-p))))
+
+;; Run one test command, requiring its success marker and reporting elapsed wall time.
 (def run-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
-  (let* ((res (sh/exec-in-dir repo-dir env-pairs argv ""))
+  (let* ((start (sys-time-ns))
+         (res (sh/exec-in-dir repo-dir env-pairs argv ""))
+         (ms (str (fx/ (fx- (sys-time-ns) start) 1000000)))
+         (label (cat desc " (" ms " ms)"))
          (rc (at res 0))
-         (out (cat (at res 1) (at res 2))))
+         (out (cat (at res 1) "\n" (at res 2)))
+         (lines (s/split-lines out)))
     (cond
       ((not (fx= rc 0))
-       (print (cat "[FAIL] " desc ": exited non-zero (" (str rc) ")"))
-       (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
-       (tally-fail tally))
+       (print (cat "[FAIL] " label ": exited non-zero (" (str rc) ")"))
+       (if (fx> (len out) 1) (print (s/rstrip-nl out)) nil)
+       (tally-skips lines (tally-fail tally) nil))
       ((and (stringp marker) (not (s/contains out marker)))
-       (print (cat "[FAIL] " desc ": missing " marker " marker"))
-       (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
-       (tally-fail tally))
+       (print (cat "[FAIL] " label ": missing " marker " marker"))
+       (if (fx> (len out) 1) (print (s/rstrip-nl out)) nil)
+       (tally-skips lines (tally-fail tally) nil))
       (t
-       (print (cat "[PASS] " desc))
-       (tally-pass tally)))))
+       (print (cat "[PASS] " label))
+       (tally-skips lines (tally-pass tally) t)))))
 
 ;; Return the alien CLI flags for one test mode: 'o1, 'o2, or 'o1gc.
 (def mode-flags (mode)
@@ -366,18 +379,37 @@
 ;; Run the M4 suite: --caps none purity check on nn+optim plus m4_model_train_test across all modes.
 (def run-m4 (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
   (let* ((probe-path (sh/path-join tmp-dir "m4_pure_probe.aln"))
-         (wr (sh/write-atomic probe-path (m4-pure-probe-src) 384))
-         (t1 (if (not wr)
-               (progn
-                 (print (cat "[FAIL] m4 pure probe write failed: " probe-path))
-                 (tally-fail tally))
-               (run-marker-check repo-dir
-                 "m4 pure --caps none (nn + optim)"
-                 (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
-                 nil
-                 "M4_PURE_CAPS_NONE_OK"
-                 tally))))
-    (run-modes repo-dir alien "m4_model_train_test" "tests/ml/m4_model_train_test.aln" nil "M4_ALL_TESTS_PASSED" (ml-modes) t1)))
+         (wr (sh/write-atomic probe-path (m4-pure-probe-src) 384)))
+    (->>
+      (if (not wr)
+        (progn
+          (print (cat "[FAIL] m4 pure probe write failed: " probe-path))
+          (tally-fail tally))
+        (run-marker-check repo-dir
+          "m4 pure --caps none (nn + optim)"
+          (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
+          nil
+          "M4_PURE_CAPS_NONE_OK"
+          tally))
+      (run-modes repo-dir
+        alien
+        "m4_model_train_test"
+        "tests/ml/m4_model_train_test.aln"
+        nil
+        "M4_ALL_TESTS_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m4_numerical_edges_test"
+        "tests/ml/m4_numerical_edges_test.aln"
+        nil
+        "ML_NUMERICAL_EDGES_OK"
+        (ml-modes))
+      (run-marker-check repo-dir
+        "100001-tensor safetensors decode -O1"
+        (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m4_model_train_test.aln" "--run" "stress-main")
+        nil
+        "ML_LARGE_SAFETENSORS_OK"))))
 
 ;; Build a pure --caps none probe source importing exp.ml.cuda_ops and verifying PTX emission.
 (def m6-pure-probe-src () -> str

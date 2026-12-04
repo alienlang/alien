@@ -6,6 +6,7 @@
 
 (import exp.str :as strx)
 (import exp.sh :as sh)
+(import exp.ml.num :as num)
 (import exp.ml.gpu_ir :as ir)
 (import exp.ml.gpu_verify :as gv)
 (import exp.ml.simt_sim :as sim)
@@ -272,11 +273,33 @@
          (out (verify-sim-eq-ptx "air-loop-vars" (car r) (cdr r) '(1 1 1) args "out")))
     (assert-allclose "par-for induction variable is distinct from loop end" '(3.0) out 0.0)))
 
+;; Verifies par-for does not wrap signed i64 near INT64_MAX and keeps generated names hygienic.
+(def test-air-int64-boundary () -> bool
+  (let* ((form '(routine air-int64-max ((start i64) (end i64) (out (slice f32 mut)))
+                 (par-for (i start end)
+                   (atomic-add out 0 1.0))))
+         (r (assert-ok "lower AIR int64 boundary" (ap/air-routine->ptx form 4 'sm_80)))
+         (start-u (num/u64-make 4294967293 2147483647))
+         (max-u (num/u64-make 4294967295 2147483647))
+         (args (list (sim/sim-arg-scalar 'i64 start-u)
+                     (sim/sim-arg-scalar 'i64 max-u)
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.0)))))
+         (out (verify-sim-eq-ptx "air-int64-max" (car r) (cdr r) '(1 1 1) args "out"))
+         (form-hyg '(routine air-hyg-count ((out (slice f32 mut)))
+                     (par-for (__air_pf_count_3 1 5)
+                       (atomic-add out 0 1.0))))
+         (rh (assert-ok "lower AIR count hygiene" (ap/air-routine->ptx form-hyg 2 'sm_80)))
+         (args-h (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.0)))))
+         (out-h (verify-sim-eq-ptx "air-hyg-count" (car rh) (cdr rh) '(2 2 2) args-h "out")))
+    (assert-allclose "par-for near INT64_MAX visits exactly 2 iterations" '(2.0) out 0.0)
+    (assert-allclose "par-for __air_pf_count_3 hygiene" '(4.0) out-h 0.0)))
+
 ;; Runs Gate 2: verifies saxpy, relu-inplace, dot-partial, and affine-transform via air_ptx, ptxas 0-spill, and sim==ptx.
 (def test-track2-air-ptx! (ptxas-bin tmpdir) (!io !fs !fs-ro !exec)
   (print "[Track 2] Testing air_ptx (saxpy, relu-inplace, dot-partial, affine-transform)...")
   (test-air-grid-ownership)
   (test-air-loop-vars)
+  (test-air-int64-boundary)
 
   ;; 2a. saxpy: y[i] = fma(a, x[i], y[i])
   (let* ((form-saxpy '(routine saxpy ((n i64) (a f32) (x (slice f32)) (y (slice f32 mut)))
@@ -500,7 +523,12 @@
     (assert-eq "overlapping identical pairs merge left to right" '(256 258) (bpe/bpe-encode tok "aaaaa"))
     (assert-eq "UTF-8 bytes round trip" raw (bpe/bpe-decode tok (bpe/bpe-encode tok raw)))
     (assert-eq "zero-merge tokenizer returns raw byte IDs" '(98 97 97 97 0 195 169) (bpe/bpe-encode plain raw))
-    (assert-eq "vocabulary includes specials" 261 (bpe/bpe-vocab-size tok))))
+    (assert-eq "vocabulary includes specials" 261 (bpe/bpe-vocab-size tok))
+    (let* ((eos-only (bpe/bpe-train "<|endoftext|><|endoftext|><|endoftext|>" 20))
+           (docs (bpe/bpe-train "ab<|endoftext|>ab<|endoftext|>ab" 10)))
+      (assert-eq "repeated EOS corpus reserves EOS without collision" 257 (bpe/bpe-vocab-size eos-only))
+      (assert-eq "document chunks learn ab without crossing EOS" 258 (bpe/bpe-vocab-size docs))
+      (assert-eq "document chunks encode ab as single merged token" '(256) (bpe/bpe-encode docs "ab")))))
 
 ;; Isolates GPT-2's activation with zeroed attention and one active MLP channel.
 (def- test-gpt2-hf-activation-and-cache () -> bool (!try)

@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-1 R10 bug #1 soundness: a local named `else` is an ordinary variable test, not the catch-all; bound to `nil` the
+;; typed `cond` falls through to `nil`, rejected statically by the compiler and by the `-> i64` guard in alien-eval.
+
+;; `else` shadowed by a nil local.
+(def f ((x i64)) -> i64
+  (let ((else nil))
+    (cond
+      ((fx< x 0) 0)
+      (else x))))
+
+;; Entry point: compilation fails; alien-eval raises the return guard.
+(def main () (f 5))

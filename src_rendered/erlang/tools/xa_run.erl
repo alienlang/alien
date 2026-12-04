@@ -3213,7 +3213,7 @@ xar_print_help() ->
     print("  --strict-types        Require explicit type annotations on all top-level defs and reject implicit any"),
     print("  -O2, --O2, --o2       Compile script with -O2 optimization"),
     print("  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap"),
-    print("  --self-test           Run built-in 23-check self-test suite"),
+    print("  --self-test           Run the built-in self-test suite"),
     print("  -h, --help            Print usage and exit 0"),
     0.
 
@@ -3316,16 +3316,17 @@ xar_parse_args_loop(Args, Opts) ->
             end
     end.
 
-%% Record one self-test check result, printing [PASS] or [FAIL] and incrementing pass/fail counters.
+%% Number each check from both counters so adding a check cannot duplicate or skip a diagnostic ID.
 % !caps: !io
 % -spec xar_st_record(boolean(), string(), string(), list(integer())) -> list(integer()).
 xar_st_record(Ok, Name, Detail, St) ->
     Passed = al_vec_get_or(St, 0, 0),
     Failed = al_vec_get_or(St, 1, 0),
+    Label = (al_str(al_wrap((al_wrap((Passed + Failed)) + 1))) ++ ". " ++ Name),
     case al_truthy(Ok) of
         true ->
             print(
-                ("[PASS] " ++ Name ++ case (al_len(Detail) > 0) of
+                ("[PASS] " ++ Label ++ case (al_len(Detail) > 0) of
                     true -> (" (" ++ Detail ++ ")");
                     false -> ""
                 end)
@@ -3333,7 +3334,7 @@ xar_st_record(Ok, Name, Detail, St) ->
             al_vec([al_wrap((Passed + 1)), Failed]);
         false ->
             print(
-                ("[FAIL] " ++ Name ++ case (al_len(Detail) > 0) of
+                ("[FAIL] " ++ Label ++ case (al_len(Detail) > 0) of
                     true -> (": " ++ Detail);
                     false -> ""
                 end)
@@ -3450,7 +3451,7 @@ xar_st_ino_nlink(Path) ->
         false -> ""
     end.
 
-%% Run self-test checks 16..21 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11).
+%% Check filesystem, tool discovery, script path, and environment invariants after the core runner checks.
 % !caps: (!io !fs !exec !try)
 % -spec xar_st_run_audit_checks(string(), string(), string(), xar_strlist(), string(), string(), string(), list(integer())) -> list(integer()).
 xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript, St0) ->
@@ -3472,7 +3473,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     end,
     St15 = xar_st_record(
         Ok15,
-        "16. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)",
+        "mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)",
         case al_truthy(Ok15) of
             true -> "5 over-mount cases verified";
             false -> "over-mount bypassed"
@@ -3552,7 +3553,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     end,
     St16 = xar_st_record(
         Ok16,
-        "17. cache fast path enforces nlink == 1 on sentinel/binary/sidecar",
+        "cache fast path enforces nlink == 1 on sentinel/binary/sidecar",
         case al_truthy(Ok16) of
             true -> "hardlinks rejected & replaced";
             false -> (In1 ++ " -> " ++ In2 ++ " -> " ++ In3 ++ " / " ++ Sh3 ++ " -> " ++ Sh4)
@@ -3583,7 +3584,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
         (xar_realpath(RpGoodCh) =:= RpDirC)),
     St17 = xar_st_record(
         Ok17,
-        "18. xar-realpath preserves trailing '/' on symlink targets",
+        "xar-realpath preserves trailing '/' on symlink targets",
         case al_truthy(Ok17) of
             true -> "file/ -> nil, dir/ -> dir";
             false -> "trailing-slash mismatch"
@@ -3595,7 +3596,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     Ok18 = (al_vec_get_or(R18, 0, 1) =:= 0),
     St18 = xar_st_record(
         Ok18,
-        "19. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)",
+        "no untrusted CWD ./build/ tool or ./lib/ fallback (F3)",
         case al_truthy(Ok18) of
             true -> "CWD hijack & lib injection blocked";
             false -> ("rc=" ++ al_str(al_vec_get_or(R18, 0, -1)) ++ " " ++ al_vec_get_or(R18, 2, ""))
@@ -3607,7 +3608,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     Ok19 = (al_vec_get_or(R19, 0, 1) =:= 0),
     St19 = xar_st_record(
         Ok19,
-        "20. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)",
+        "compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)",
         case al_truthy(Ok19) of
             true -> "same-size/mtime swap caused cache miss";
             false -> ("rc=" ++ al_str(al_vec_get_or(R19, 0, -1)))
@@ -3619,7 +3620,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     Ok20 = (al_vec_get_or(R20, 0, 1) =:= 0),
     St20 = xar_st_record(
         Ok20,
-        "21. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)",
+        "stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)",
         case al_truthy(Ok20) of
             true -> "ALIEN_SCRIPT_PATH=UNSET";
             false -> ("rc=" ++ al_str(al_vec_get_or(R20, 0, -1)) ++ " " ++ al_vec_get_or(R20, 2, ""))
@@ -3631,7 +3632,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     Ok21 = (al_vec_get_or(R21, 0, 1) =:= 0),
     St21 = xar_st_record(
         Ok21,
-        "21. BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp, 0700 cache, or [ -x ]",
+        "BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp, 0700 cache, or [ -x ]",
         case al_truthy(Ok21) of
             true -> "mktemp/0700/exec-ok hardened";
             false -> ("rc=" ++ al_str(al_vec_get_or(R21, 0, -1)) ++ " " ++ al_vec_get_or(R21, 2, ""))
@@ -3643,7 +3644,7 @@ xar_st_run_audit_checks(SelfExe, Cli, Compiler, Base, Work, CacheDir, FastScript
     Ok22 = (al_vec_get_or(R22, 0, 1) =:= 0),
     St22 = xar_st_record(
         Ok22,
-        "22. SHELLOPTS=xtrace does not pollute stderr on '=' cache paths",
+        "SHELLOPTS=xtrace does not pollute stderr on '=' cache paths",
         case al_truthy(Ok22) of
             true -> "stderr clean on '=' cache path";
             false -> ("rc=" ++ al_str(al_vec_get_or(R22, 0, -1)) ++ " " ++ al_vec_get_or(R22, 2, ""))
@@ -3685,7 +3686,7 @@ xar_st_run_safety_and_speed(Base, Work, CacheDir, St0) ->
     end,
     St10 = xar_st_record(
         Ok10,
-        "10. --caps static isolation (pure ok, !io rejected under none)",
+        "--caps static isolation (pure ok, !io rejected under none)",
         ("pure=" ++ al_str(al_vec_get_or(R10Pure, 0, -1)) ++ ", io/none=" ++ al_str(al_vec_get_or(R10Io, 0, -1)) ++ ", io/io=" ++ al_str(al_vec_get_or(R10IoOk, 0, -1))),
         St0
     ),
@@ -3715,7 +3716,7 @@ xar_st_run_safety_and_speed(Base, Work, CacheDir, St0) ->
     end,
     St11 = xar_st_record(
         Ok11,
-        "11. --check-contracts catches requires & ensures violations",
+        "--check-contracts catches requires & ensures violations",
         ("ok=" ++ al_str(al_vec_get_or(R11Ok, 0, -1)) ++ ", req=" ++ al_str(al_vec_get_or(R11Req, 0, -1)) ++ ", ens=" ++ al_str(al_vec_get_or(R11Ens, 0, -1))),
         St10
     ),
@@ -3778,7 +3779,7 @@ xar_st_run_safety_and_speed(Base, Work, CacheDir, St0) ->
     end,
     St12 = xar_st_record(
         Ok12,
-        "12. distinct cache entries across -O2/--caps/--check-contracts/--shake/--fast",
+        "distinct cache entries across -O2/--caps/--check-contracts/--shake/--fast",
         case al_truthy(Ok12) of
             true -> "6 distinct 0700/0600 entries";
             false -> "cache key collision or build error"
@@ -3805,7 +3806,7 @@ xar_st_run_safety_and_speed(Base, Work, CacheDir, St0) ->
         (al_vec_get_or(R13Warm, 3, 0) < 50000000)),
     St13 = xar_st_record(
         Ok13,
-        "13. fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH",
+        "fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH",
         ("cold=" ++ xar_format_ms(al_vec_get_or(R13Cold, 3, 0)) ++ "ms, warm=" ++ xar_format_ms(al_vec_get_or(R13Warm, 3, 0)) ++ "ms"),
         St12
     ),
@@ -3909,7 +3910,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
             end,
             St1 = xar_st_record(
                 Ok1,
-                "1. cold compile + transitive --lib-dir import",
+                "cold compile + transitive --lib-dir import",
                 ("cold=" ++ xar_format_ms(al_vec_get_or(R1, 3, 0)) ++ "ms"),
                 al_vec([0, 0])
             ),
@@ -3922,7 +3923,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 (al_vec_get_or(R2, 3, 0) < al_vec_get_or(R1, 3, 0))),
             St2 = xar_st_record(
                 Ok2,
-                "2. warm cache hit (reused + faster)",
+                "warm cache hit (reused + faster)",
                 ("warm=" ++ xar_format_ms(al_vec_get_or(R2, 3, 0)) ++ "ms vs cold=" ++ xar_format_ms(al_vec_get_or(R1, 3, 0)) ++ "ms"),
                 St1
             ),
@@ -3938,7 +3939,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 (not (Bin3 =:= Bin1))),
             St3 = xar_st_record(
                 Ok3,
-                "3. cache invalidation on script change",
+                "cache invalidation on script change",
                 case al_truthy(Ok3) of
                     true -> "new cache key";
                     false -> ("out=" ++ al_vec_get_or(R3, 1, ""))
@@ -3954,7 +3955,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 (not (Bin4 =:= Bin3))),
             St4 = xar_st_record(
                 Ok4,
-                "4. cache invalidation on transitive module change",
+                "cache invalidation on transitive module change",
                 case al_truthy(Ok4) of
                     true -> "new cache key";
                     false -> ("out=" ++ al_vec_get_or(R4, 1, ""))
@@ -3969,7 +3970,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 (al_vec_get_or(R5b, 1, "") =:= "(\"--help\")\n")),
             St5 = xar_st_record(
                 Ok5,
-                "5. verbatim argument forwarding (--help/--unknown/--)",
+                "verbatim argument forwarding (--help/--unknown/--)",
                 case al_truthy(Ok5) of
                     true -> "forwarded exact";
                     false -> ("out=" ++ al_vec_get_or(R5a, 1, ""))
@@ -3986,7 +3987,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 (al_vec_get_or(E42, 0, 0) =:= 42)),
             St6 = xar_st_record(
                 Ok6,
-                "6. exact exit code propagation (0, 1, 2, 42)",
+                "exact exit code propagation (0, 1, 2, 42)",
                 (al_str(al_vec_get_or(E0, 0, -1)) ++ "," ++ al_str(al_vec_get_or(E1, 0, -1)) ++ "," ++ al_str(al_vec_get_or(E2, 0, -1)) ++ "," ++ al_str(al_vec_get_or(E42, 0, -1))),
                 St5
             ),
@@ -4005,7 +4006,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 (al_vec_get_or(Bad7, 0, 0) =:= 2)),
             St7 = xar_st_record(
                 Ok7,
-                "7. --build-only direct exec + --no-cache conflict (rc=2)",
+                "--build-only direct exec + --no-cache conflict (rc=2)",
                 case al_truthy(Ok7) of
                     true -> "verified";
                     false -> ("rc=" ++ al_str(al_vec_get_or(B7, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(D7, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(Bad7, 0, -1)))
@@ -4065,7 +4066,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
             end,
             St8 = xar_st_record(
                 Ok8,
-                "8. --no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup",
+                "--no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup",
                 ("leftover=" ++ al_str(Left8a) ++ "," ++ al_str(Left8b) ++ "," ++ al_str(Left8c)),
                 St7
             ),
@@ -4238,7 +4239,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
             end,
             St9 = xar_st_record(
                 Ok9,
-                "9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)",
+                "cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)",
                 ("rc=" ++ al_str(al_vec_get_or(R9a, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R9c, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R9e, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R9g, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R9h, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R9i, 0, -1)) ++ ", target-entries=" ++ al_str(TgtCnt)),
                 St8
             ),
@@ -4294,7 +4295,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
             end,
             St14 = xar_st_record(
                 Ok14,
-                "14. --no-typecheck bypass + cache key separation",
+                "--no-typecheck bypass + cache key separation",
                 case al_truthy(Ok14) of
                     true -> "distinct cache keys";
                     false -> ("rc=" ++ al_str(al_vec_get_or(R14a, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R14b, 0, -1)) ++ "/" ++ al_str(al_vec_get_or(R14c, 0, -1)))
@@ -4357,7 +4358,7 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
             end,
             St15s = xar_st_record(
                 Ok15s,
-                "15. --strict-types flag parsing, --no-typecheck conflict, and distinct cache key",
+                "--strict-types flag parsing, --no-typecheck conflict, and distinct cache key",
                 case al_truthy(Ok15s) of
                     true -> "3 distinct tc/no-tc/strict cache keys";
                     false -> ("cf=" ++ al_str(al_vec_get_or(R15Cf, 0, -1)) ++ " run=" ++ al_str(al_vec_get_or(R15Run, 0, -1)))

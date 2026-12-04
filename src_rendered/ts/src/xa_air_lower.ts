@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 825 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 826 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -862,7 +862,7 @@ export function xaAirLStSetLam(st: unknown, fnSigs: unknown, lamId: unknown, lif
  * Construct a fresh per-function lowering state for a lifted `lambda` while sharing module data and
  * lambda counters.
  */
-export function xaAirLStMkLam(st: unknown, lamName: unknown, arity: unknown, retcnt: unknown, fnSigs0: unknown, selfTgt: unknown, pguards: unknown, nlamId: unknown, sq: unknown, root0: unknown, used0: unknown): unknown {
+export function xaAirLStMkLam(st: unknown, lamName: unknown, arity: unknown, retcnt: unknown, fnSigs0: unknown, rguards: unknown, selfTgt: unknown, pguards: unknown, nlamId: unknown, sq: unknown, root0: unknown, used0: unknown): unknown {
   const c = al_vec_ref(st, 4n);
   return [
     0n,
@@ -884,7 +884,7 @@ export function xaAirLStMkLam(st: unknown, lamName: unknown, arity: unknown, ret
       null,
       0n,
       al_vec_ref(c, 13n),
-      null,
+      rguards,
       cons(selfTgt, pguards),
       al_vec_ref(c, 16n),
       null,
@@ -1691,42 +1691,45 @@ export function xaAirLSpecialFormP(hn: unknown): unknown {
                         (
                           al_equal(hn, "__xa_raw_i64_struct_p") ||
                           (
-                            al_equal(hn, "lambda") ||
+                            al_equal(hn, "__xa_lam_ret") ||
                             (
-                              al_equal(hn, "->>") ||
+                              al_equal(hn, "lambda") ||
                               (
-                                al_equal(hn, "progn") ||
+                                al_equal(hn, "->>") ||
                                 (
-                                  al_equal(hn, "let") ||
+                                  al_equal(hn, "progn") ||
                                   (
-                                    al_equal(hn, "let*") ||
+                                    al_equal(hn, "let") ||
                                     (
-                                      al_equal(hn, "if") ||
+                                      al_equal(hn, "let*") ||
                                       (
-                                        al_equal(hn, "cond") ||
+                                        al_equal(hn, "if") ||
                                         (
-                                          al_equal(hn, "case") ||
+                                          al_equal(hn, "cond") ||
                                           (
-                                            al_equal(hn, "and") ||
+                                            al_equal(hn, "case") ||
                                             (
-                                              al_equal(hn, "or") ||
+                                              al_equal(hn, "and") ||
                                               (
-                                                al_equal(hn, "values") ||
+                                                al_equal(hn, "or") ||
                                                 (
-                                                  al_equal(hn, "mv-let") ||
+                                                  al_equal(hn, "values") ||
                                                   (
-                                                    al_equal(hn, "bind") ||
+                                                    al_equal(hn, "mv-let") ||
                                                     (
-                                                      al_equal(hn, "with-arena") ||
+                                                      al_equal(hn, "bind") ||
                                                       (
-                                                        al_equal(hn, "catch-return") ||
+                                                        al_equal(hn, "with-arena") ||
                                                         (
-                                                          al_equal(hn, "return-val") ||
+                                                          al_equal(hn, "catch-return") ||
                                                           (
-                                                            al_equal(hn, "def") ||
+                                                            al_equal(hn, "return-val") ||
                                                             (
-                                                              al_equal(hn, "def-") ||
-                                                              (al_equal(hn, "defun") || (al_equal(hn, "defun-local") || al_equal(hn, "export")))
+                                                              al_equal(hn, "def") ||
+                                                              (
+                                                                al_equal(hn, "def-") ||
+                                                                (al_equal(hn, "defun") || (al_equal(hn, "defun-local") || al_equal(hn, "export")))
+                                                              )
                                                             )
                                                           )
                                                         )
@@ -1998,7 +2001,8 @@ export function xaAirLInferRetcntLoop(stk: unknown, fnRetMap: unknown, hasMv: un
         al_equal(hn, "__xa_raw_i64_ref") ||
         al_equal(hn, "__xa_plain_vec_p") ||
         al_equal(hn, "__xa_raw_f64_struct_p") ||
-        al_equal(hn, "__xa_raw_i64_struct_p"))) {
+        al_equal(hn, "__xa_raw_i64_struct_p") ||
+        al_equal(hn, "__xa_lam_ret"))) {
         const s1 = (al_truthy(inCatch) ? xaAirLPushAllMode(args, sym("scan-ret"), env, true, rem) : rem);
         const nc = ((al_eq(mode, sym("tail")) && (maxCnt < 1n)) ? 1n : maxCnt);
         return xaAirLInferRetcntLoop(s1, fnRetMap, hasMv, nc);
@@ -2282,7 +2286,8 @@ export function xaAirLExprCanMvLoop(stk: unknown, mvSet: unknown, fnRetMap: unkn
         al_equal(hn, "__xa_raw_i64_ref") ||
         al_equal(hn, "__xa_plain_vec_p") ||
         al_equal(hn, "__xa_raw_f64_struct_p") ||
-        al_equal(hn, "__xa_raw_i64_struct_p"))) {
+        al_equal(hn, "__xa_raw_i64_struct_p") ||
+        al_equal(hn, "__xa_lam_ret"))) {
         return xaAirLExprCanMvLoop((al_truthy(inCatch) ? xaAirLPushAllMode(args, sym("scan-ret"), env, true, rem) : rem), mvSet, fnRetMap);
       } else if (al_equal(hn, "__xa_setq")) {
         return xaAirLExprCanMvLoop((
@@ -2616,7 +2621,8 @@ export function xaAirLExactMvLoop(stk: unknown, n: unknown, fnRetMap: unknown, s
         al_equal(hn, "__xa_raw_i64_ref") ||
         al_equal(hn, "__xa_plain_vec_p") ||
         al_equal(hn, "__xa_raw_f64_struct_p") ||
-        al_equal(hn, "__xa_raw_i64_struct_p"))) {
+        al_equal(hn, "__xa_raw_i64_struct_p") ||
+        al_equal(hn, "__xa_lam_ret"))) {
         return xaAirLExactMvLoop(rem, n, fnRetMap, sigs, exactM);
       } else if (al_equal(hn, "__xa_uniq")) {
         return xaAirLExactMvLoop((pairp(tail(args)) ? cons([sym("tail"), nth(1n, args), env, null], rem) : rem), n, fnRetMap, sigs, exactM);
@@ -3572,8 +3578,7 @@ export function xaAirLEmitOneRetguard(v: unknown, gk: unknown, st: unknown): unk
  * 32-slot `tail` vec, and `nil` or 32-slot `root` vec.
  */
 export function xaAirLEmitPvecRetguard(v: unknown, st: unknown): unknown {
-  const kr = xaAirLEmit1("pvk", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), v]], st);
-  const bl = xaAirLFreshBlk("pvl_", tail(kr));
+  const bl = xaAirLFreshBlk("pvl_", st);
   const bt = xaAirLFreshBlk("pvt_", tail(bl));
   const bc = xaAirLFreshBlk("pvc_", tail(bt));
   const bcg = xaAirLFreshBlk("pvcg_", tail(bc));
@@ -3588,7 +3593,7 @@ export function xaAirLEmitPvecRetguard(v: unknown, st: unknown): unknown {
   const brvl = xaAirLFreshBlk("pvrvl_", tail(brv));
   const bok = xaAirLFreshBlk("pvok_", tail(brvl));
   const btr = xaAirLFreshBlk("pvtr_", tail(bok));
-  const st1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(kr), head(bl), head(btr)), tail(btr));
+  const st1 = xaAirLEmitPlainVecGuardBr(v, head(bl), head(btr), tail(btr));
   const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
   const lnr = xaAirLEmit1("pvln", "val", "h.vec.len", [[sym("var"), v]], st2);
   const c5 = xaAirLEmitInt(5n, tail(lnr));
@@ -5261,6 +5266,27 @@ export function xaAirLCapVarsLoop(caps: unknown, acc: unknown): unknown {
 }
 
 /**
+ * Extract a compiler-injected leading `(__xa_lam_ret "<kind>")` return-guard directive from a lambda body,
+ * returning `(cons kind-str remaining-body)` or `(cons nil body0)` when absent.
+ */
+export function xaAirLExtractLamRet(body0: unknown): unknown {
+  if ((pairp(body0) && pairp(tail(body0)))) {
+    const hd = head(body0);
+    if ((pairp(hd) &&
+      al_truthy(xaAirProperListP(hd)) &&
+      (xaListLen(hd) === 2n) &&
+      al_truthy(xaAirLSymEq(head(hd), "__xa_lam_ret")) &&
+      stringp(nth(1n, hd)))) {
+      return cons(nth(1n, hd), tail(body0));
+    } else {
+      return cons(null, body0);
+    }
+  } else {
+    return cons(null, body0);
+  }
+}
+
+/**
  * Lambda-lift an anonymous `(lambda params body...)` into a top-level AIR function, record it in module
  * state, and emit `h.clo.new` with its captures.
  */
@@ -5276,7 +5302,9 @@ export function xaAirLLowerLambda(pforms: unknown, body0: unknown, env: unknown,
       const params = nth(0n, pinfo);
       const pguards = nth(1n, pinfo);
       const rawPnames = nth(2n, pinfo);
-      const body = xaAirLStripContracts(body0);
+      const lret = xaAirLExtractLamRet(body0);
+      const lamRetGk = head(lret);
+      const body = xaAirLStripContracts(tail(lret));
       if ((xaListLen(params) > 1030n)) {
         return cons(xaAirErr("air-lower: Too many call arguments (max 1030)"), st);
       } else if ((body === null)) {
@@ -5301,7 +5329,23 @@ export function xaAirLLowerLambda(pforms: unknown, body0: unknown, env: unknown,
         const lnr = xaAirLFreshLamName(root0, xaAirLStLamid(st), fnSigs0);
         const lamName = head(lnr);
         const nlamId = tail(lnr);
-        const retcnt = xaAirLInferFnRetcnt(body, xaAppendFast(rawPnames, caps), xaAirLFnsigsToRetmap(fnSigs0));
+        const retcnt = (
+          (!(lamRetGk === null))
+            ? 1n
+            : xaAirLInferFnRetcnt(body, xaAppendFast(rawPnames, caps), xaAirLFnsigsToRetmap(fnSigs0))
+        );
+        const rguards = (
+          ((lamRetGk === null) || al_equal(lamRetGk, "any"))
+            ? null
+            : (() => {
+              const gk = xaAirLGuardKindSym(lamRetGk);
+              if ((gk === null)) {
+                return null;
+              } else {
+                return [gk];
+              }
+            })()
+        );
         if ((retcnt > 8n)) {
           return cons(xaAirErr("values: more than 8 return values not supported"), st);
         } else {
@@ -5310,7 +5354,7 @@ export function xaAirLLowerLambda(pforms: unknown, body0: unknown, env: unknown,
           const sq = xaAirLScanSetqNames(body);
           const eu = xaAirLSeedParamEnv(params, new Map(), new Map());
           const used0 = tail(eu);
-          const stLam1 = xaAirLStMkLam(st, lamName, xaListLen(params), retcnt, fnSigs0, selfTgt, (al_truthy(hasPguards) ? pguards : null), nlamId, sq, root0, used0);
+          const stLam1 = xaAirLStMkLam(st, lamName, xaListLen(params), retcnt, fnSigs0, rguards, selfTgt, (al_truthy(hasPguards) ? pguards : null), nlamId, sq, root0, used0);
           const stEnt0 = xaAirLOpenBlk("entry", params, null, stLam1);
           const capRes = (
             (caps === null)
@@ -5362,7 +5406,7 @@ export function xaAirLLowerLambda(pforms: unknown, body0: unknown, env: unknown,
               nth(3n, bi),
               ((retcnt < 0n) ? ["var-results"] : null)
             );
-            const fnSigs1 = xaSbPut(lamName, [xaListLen(params), retcnt, lamCaps], xaAirLStFnsigs(stEnd));
+            const fnSigs1 = xaSbPut(lamName, [xaListLen(params), retcnt, lamCaps, rguards], xaAirLStFnsigs(stEnd));
             const nlifted = cons(lamFn, xaAirLStLifted(stEnd));
             const stBack = xaAirLStRestoreLam(st, stEnd, fnSigs1, nlifted);
             const cattrs = xaAirLCapsAttrs(lamCaps);
@@ -6867,6 +6911,9 @@ export function xaAirLEvalCall(expr: unknown, env: unknown, inTail: unknown, wan
           const evalList = ((ci === null) ? args : [head(args)]);
           return xaAirLEvalArgs(evalList, env, sym("raw-i64-ref"), [ci, inTail, wantMv, (numberp(knf) && al_bool((ci <= knf)))], kstk, st);
         }
+      } else if (((c0 === 95n) && al_equal(hn, "__xa_lam_ret"))) {
+        const nr = xaAirLEmitNil(st);
+        return xaAirLReturn([sym("ok"), head(nr)], inTail, wantMv, kstk, tail(nr));
       } else if (((c0 === 95n) && al_equal(hn, "__xa_plain_vec_p"))) {
         if ((!(argc === 1n))) {
           return xaAirLCont([sym("err"), "air-lower: __xa_plain_vec_p expects 1 arg"], kstk, st);
@@ -9940,44 +9987,26 @@ export function xaAirLCmodGuardFreshParams(params: readonly unknown[], idx: bigi
 }
 
 /**
- * Recognize a single-expression body calling `__xa_raw_i64_ref` (whose i64 result can be a bignum,
+ * Recognize a genuine pre-`-O2` generated `__xa_raw_i64_ref` field accessor (whose i64 result can be a bignum,
  * skipping a fixnum-only return guard).
  */
-export function xaAirLCmodRawI64RefP(body: readonly unknown[]): boolean {
-  if ((pairp(body) && (tail(body) === null))) {
-    const e = head(body);
-    return (pairp(e) && (symbolp(head(e)) && al_equal(String(head(e)), "__xa_raw_i64_ref")));
-  } else {
-    return null;
-  }
+export function xaAirLCmodRawI64RefP(fname: string, body: readonly unknown[], cmod: unknown): boolean {
+  const tt = xaCmodTyptbl(cmod);
+  const st = ((tt === null) ? null : head(tail(tt)));
+  return xaTypStypesHasRi64RefP(fname, body, st);
 }
 
 /**
- * Recognize a raw-i64-struct constructor or single-field `vec-set` updater whose `i64` parameters accept
- * bignums within 64-bit range.
+ * Recognize a genuine pre-`-O2` generated raw-i64-struct constructor or single-field `vec-set` updater whose `i64`
+ * parameters accept bignums within 64-bit range.
  */
-export function xaAirLCmodRawI64CtorP(rtype: unknown, body: unknown, cmod: unknown): unknown {
+export function xaAirLCmodRawI64CtorP(fname: string, rtype: unknown, body: unknown, cmod: unknown): unknown {
   if ((xaTypStructAllI64P(rtype, cmod) === null)) {
     return null;
-  } else if ((pairp(body) && (tail(body) === null))) {
-    const e = head(body);
-    if ((pairp(e) && symbolp(head(e)))) {
-      const hn = String(head(e));
-      if (al_equal(hn, "__xa_raw_i64_struct")) {
-        return true;
-      } else if (al_equal(hn, "vec-set")) {
-        return (
-          al_equal(xaListLen(tail(e)), 3n) &&
-          (symbolp(nth(1n, e)) && (numberp(nth(2n, e)) && symbolp(nth(3n, e))))
-        );
-      } else {
-        return null;
-      }
-    } else {
-      return null;
-    }
   } else {
-    return null;
+    const tt = xaCmodTyptbl(cmod);
+    const st = ((tt === null) ? null : head(tail(tt)));
+    return xaTypStypesHasRi64CtorP(fname, body, st);
   }
 }
 
@@ -10158,7 +10187,7 @@ export function xaAirLCmodBuildDef(fname: unknown, frec: unknown, cmod: unknown,
         })()
     );
     const body = xaAirLStripContracts(body4);
-    const allowbig = xaAirLCmodRawI64CtorP(rtype, obody1, cmod);
+    const allowbig = xaAirLCmodRawI64CtorP(fname, rtype, obody1, cmod);
     const pr = xaAirLCmodCollectParams(useParams, ptypes, allowbig, new Map(), null);
     if (al_truthy(xaAirErrP(pr))) {
       return pr;
@@ -10189,7 +10218,7 @@ export function xaAirLCmodBuildDef(fname: unknown, frec: unknown, cmod: unknown,
         return cr;
       } else {
         const pinfo = xaAirLFinalizeParamsLoop(head(tail(pr)), tail(tail(pr)), 0n, null, null, null);
-        const rsymStr = ((!(sguard === null)) ? null : ((al_equal(rtype, 1n) && al_truthy(xaAirLCmodRawI64RefP(obody1))) ? null : (((al_equal(rtype, 0n) || al_equal(rtype, "bool")) &&
+        const rsymStr = ((!(sguard === null)) ? null : ((al_equal(rtype, 1n) && al_truthy(xaAirLCmodRawI64RefP(fname, obody1, cmod))) ? null : (((al_equal(rtype, 0n) || al_equal(rtype, "bool")) &&
           al_equal(xaCmodDeclaredRetcnt(fname, cmod), 1n)) ? "any" : xaAirLCmodTypeSymName(rtype, null))));
         const hasRet = (al_bool((!(sguard === null))) || al_bool((!(rsymStr === null))));
         const rgk = ((!(sguard === null)) ? sguard : (al_truthy(hasRet) ? xaAirLCmodGuardKindStr(rsymStr) : null));
@@ -11478,7 +11507,8 @@ export function xaAirLCwEvList(e: unknown, env: unknown, ks: unknown, vs: unknow
       (al_equal(hn, "__xa_raw_i64_ref") ||
         al_equal(hn, "__xa_plain_vec_p") ||
         al_equal(hn, "__xa_raw_f64_struct_p") ||
-        al_equal(hn, "__xa_raw_i64_struct_p")))) {
+        al_equal(hn, "__xa_raw_i64_struct_p") ||
+        al_equal(hn, "__xa_lam_ret")))) {
       return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, ctx);
     } else if (al_equal(hn, "->>")) {
       if ((argc < 1n)) {

@@ -7726,15 +7726,18 @@
                       (xa-be-x64-emit (list 0 lnxt)))))
           (xa-be-x64-emit-switch-arms src-bid op-scrut scrut-val-p (cdr arms) def-bref next-bid air-fn ctx st2))))))
 
-;; Collect target block ids of a switch's arms + default (resolved through bjoin-m) into a set map.
-(def xa-be-x64-jtbl-collect-arms (arms bmap bjoin-m acc)
+;; Collect the block ids a switch's arms reach directly (resolved through bjoin-m): the first arm per key whose edge
+;; needs no constant or move copies, matching xa-be-x64-jtbl-prep-arms; returns (cons seen-keys target-set).
+(def xa-be-x64-jtbl-collect-arms (arms bmap bjoin-m air-fn ctx0 seen acc)
   (if (null arms)
-    acc
-    (let* ((bref0 (xa-air-v-op-arg2 (car arms)))
+    (cons seen acc)
+    (let* ((key (xa-air-v-op-arg1 (car arms)))
+           (bref0 (xa-air-v-op-arg2 (car arms)))
            (bref (if (null bjoin-m) bref0 (xa-be-x64-resolve-bref bref0 bjoin-m 6)))
-           (bid (get bmap (xa-air-v-op-arg1 bref))))
-      (xa-be-x64-jtbl-collect-arms (cdr arms) bmap bjoin-m
-        (if (or (null bid) (has acc bid)) acc (put acc bid t))))))
+           (bid (get bmap (xa-air-v-op-arg1 bref)))
+           (direct-p (and (not (has seen key)) (not (xa-be-x64-bref-has-copies-p bref air-fn ctx0)))))
+      (xa-be-x64-jtbl-collect-arms (cdr arms) bmap bjoin-m air-fn ctx0 (put seen key t)
+        (if (or (not direct-p) (null bid) (has acc bid)) acc (put acc bid t))))))
 
 ;; Scan blocks for jump-table switch terminators and allocate one global `xjta_b_*` label per unique target block
 ;; (starting with `xjta_` so `alien-ir-verify` resolves it as a jump-table target) with zero trampoline jumps.
@@ -7747,30 +7750,38 @@
            (jbl (xa-obj-sym "xjta_b_" (car lp) cm1)))
       (xa-be-x64-alloc-jtbl-blk-lbls-loop (cdr bids) (put lbl-m bid jbl) cm1))))
 
-;; Scan all blocks of `air-fn` for dense switch jump-table target blocks and allocate their global string labels.
-(def xa-be-x64-scan-jtbl-targets (blks i n valtbl bmap bjoin-m acc)
-  (if (fx>= i n)
+;; Scan emitted blocks of `air-fn` for the blocks dense switch jump tables reference directly in .data (copy-free arms
+;; and copy-free defaults of gapped tables only, so no alias is emitted unreferenced).
+(def xa-be-x64-scan-jtbl-targets (ord blks valtbl bmap bjoin-m air-fn ctx0 acc)
+  (if (null ord)
     acc
-    (let* ((blk (xa-air-v-blk-at blks i))
+    (let* ((blk (xa-air-v-blk-at blks (car ord)))
            (tm (xa-air-blk-term blk)))
       (if (and (not (null tm))
                (let ((top (xa-air-term-op tm)))
                  (or (eq top 'switch) (equal (str top) "switch"))))
         (let ((jinfo (xa-be-x64-switch-jtbl-info (xa-air-term-args tm) valtbl)))
           (if (null jinfo)
-            (xa-be-x64-scan-jtbl-targets blks (fx+ i 1) n valtbl bmap bjoin-m acc)
-            (let* ((acc1 (xa-be-x64-jtbl-collect-arms (nth 4 jinfo) bmap bjoin-m acc))
+            (xa-be-x64-scan-jtbl-targets (cdr ord) blks valtbl bmap bjoin-m air-fn ctx0 acc)
+            (let* ((ar (xa-be-x64-jtbl-collect-arms (nth 4 jinfo) bmap bjoin-m air-fn ctx0 (map) acc))
+                   (seen (car ar))
+                   (acc1 (cdr ar))
+                   (has-gap (fx< (map-len seen) (nth 3 jinfo)))
                    (dbref0 (nth 5 jinfo))
                    (dbref (if (null bjoin-m) dbref0 (xa-be-x64-resolve-bref dbref0 bjoin-m 6)))
                    (dbid (get bmap (xa-air-v-op-arg1 dbref)))
-                   (acc2 (if (or (null dbid) (has acc1 dbid)) acc1 (put acc1 dbid t))))
-              (xa-be-x64-scan-jtbl-targets blks (fx+ i 1) n valtbl bmap bjoin-m acc2))))
-        (xa-be-x64-scan-jtbl-targets blks (fx+ i 1) n valtbl bmap bjoin-m acc)))))
+                   (acc2 (if (or (not has-gap) (null dbid) (has acc1 dbid)
+                                 (xa-be-x64-bref-has-copies-p dbref air-fn ctx0))
+                           acc1
+                           (put acc1 dbid t))))
+              (xa-be-x64-scan-jtbl-targets (cdr ord) blks valtbl bmap bjoin-m air-fn ctx0 acc2))))
+        (xa-be-x64-scan-jtbl-targets (cdr ord) blks valtbl bmap bjoin-m air-fn ctx0 acc)))))
 
-;; Allocate global `xjta_b_*` entry alias labels for every block targeted by a dense jump-table switch.
-(def xa-be-x64-alloc-jtbl-blk-lbls (air-fn bmap bjoin-m cmod)
+;; Allocate global `xjta_b_*` entry alias labels for exactly the blocks a dense jump table references directly in .data.
+;; `ctx0` is the emission context without its alias map, enough to compute edge copies.
+(def xa-be-x64-alloc-jtbl-blk-lbls (air-fn emit-ord bmap bjoin-m ctx0 cmod)
   (let* ((blks (xa-air-fn-blocks air-fn))
-         (tset (xa-be-x64-scan-jtbl-targets blks 0 (xa-air-v-nblks blks) (xa-air-fn-valtbl air-fn) bmap bjoin-m (map))))
+         (tset (xa-be-x64-scan-jtbl-targets emit-ord blks (xa-air-fn-valtbl air-fn) bmap bjoin-m air-fn ctx0 (map))))
     (if (fx= (map-len tset) 0)
       (cons nil cmod)
       (xa-be-x64-alloc-jtbl-blk-lbls-loop (map-keys tset) (map) cmod))))
@@ -7847,20 +7858,24 @@
                     (get (at ctx 12) def-bid)
                     nil))
          (def-has-ec (xa-be-x64-bref-has-copies-p def-bref air-fn ctx))
-         (direct-def-p (and (not def-has-ec) (not (null def-jbl))))
          (sg (if (eq (xa-air-v-op-tag op-scrut) 'var)
                (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-scrut) loc-map vmap fr))
                -1))
          (direct-reg-p (and (fx= mn 0) (not scrut-val-p) (fx>= sg 0) (not (fx= sg 11)) (not (fx= (fxand sg 7) 4))))
          (dl-r (if direct-reg-p (cons nil st) (xa-be-x64-new-lbl ".Lswdr_" st)))
          (def-entry (car dl-r))
-         (dt-r (if direct-def-p (cons def-jbl (cdr dl-r)) (xa-be-x64-new-data-lbl "xjtd_" (cdr dl-r))))
-         (def-target (car dt-r))
-         (pr (xa-be-x64-jtbl-prep-arms src-bid arms (map) nil air-fn ctx (cdr dt-r)))
+         (pr (xa-be-x64-jtbl-prep-arms src-bid arms (map) nil air-fn ctx (cdr dl-r)))
          (kmap (nth 0 pr))
          (tramps (nth 1 pr))
          (st1 (nth 2 pr))
-         (jlp (xa-be-x64-new-data-lbl "xjtbl_" st1))
+         (has-gap (fx< (map-len kmap) span))
+         (direct-def-p (if has-gap (and (not def-has-ec) (not (null def-jbl))) (not def-has-ec)))
+         (dt-r (cond
+                 (direct-def-p (cons (if has-gap def-jbl def-lbl) st1))
+                 (has-gap (xa-be-x64-new-data-lbl "xjtd_" st1))
+                 (t (xa-be-x64-new-lbl ".Lswd_" st1))))
+         (def-target (car dt-r))
+         (jlp (xa-be-x64-new-data-lbl "xjtbl_" (cdr dt-r)))
          (jtbl-lbl (car jlp))
          (st2 (cdr jlp))
          (cm1 (->> (nth 2 st2)
@@ -13164,7 +13179,9 @@
                        (cdr (xa-be-x64-fn-has-jtbl-or-fp-p blks 0 (xa-air-v-nblks blks) nil nil))
                        (not (fx= (fxand fscan-fl 4) 0))))
          (jbl-res (if has-sw
-                    (xa-be-x64-alloc-jtbl-blk-lbls air-l-fn bmap bjoin-m cmod1)
+                    (xa-be-x64-alloc-jtbl-blk-lbls air-l-fn emit-ord bmap bjoin-m
+                      (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m nil nil nil)
+                      cmod1)
                     (cons nil cmod1)))
          (jtbl-blk-m (car jbl-res))
          (cmod2 (cdr jbl-res))

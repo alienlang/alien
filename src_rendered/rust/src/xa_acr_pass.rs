@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 63 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 66 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1096,22 +1096,22 @@ fn xa_acr_cfg_step_jtbl(op: Val, ins: Val, jst: Val) -> Val {
         let r = nth(1, ins);
         let lbl = nth(2, ins);
         if al_truthy(xa_acr_p_starts_with_p(lbl, "xjtbl_")) {
-            cons(sym("lea"), r)
+            vec![sym("lea"), r, lbl]
         } else {
             None
         }
     } else if (op == 44) {
         let dst = nth(1, ins);
         let base = nth(2, ins);
-        if (pairp(jst) && al_eq(head(jst), sym("lea")) && (tail(jst) == dst) && (tail(jst) == base)) {
-            cons(sym("loaded"), dst)
+        if (pairp(jst) && al_eq(head(jst), sym("lea")) && (nth(1, jst) == dst) && (nth(1, jst) == base)) {
+            vec![sym("loaded"), dst, nth(2, jst)]
         } else {
             None
         }
     } else if (op == 2) {
         let dst = nth(1, ins);
         let base = nth(2, ins);
-        if (pairp(jst) && al_eq(head(jst), sym("loaded")) && (base == 5) && (!(tail(jst) == dst))) {
+        if (pairp(jst) && al_eq(head(jst), sym("loaded")) && (base == 5) && (!(nth(1, jst) == dst))) {
             jst
         } else {
             None
@@ -1182,8 +1182,8 @@ fn xa_acr_cfg_split(xs: Val, bid: Val, icnt: Val, jst: Val, lbls_rev: Val, lbl_m
             xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
         } else if (op == 60) {
             let r = nth(1, ins);
-            let is_jtbl = (pairp(jst) && (tail(jst) == r));
-            let blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, (if al_truthy(is_jtbl) { sym("jtbl") } else { sym("jmp-r") }), r, None, lbls_rev);
+            let is_jtbl = (pairp(jst) && (al_eq(head(jst), sym("loaded")) && (nth(1, jst) == r)));
+            let blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, (if al_truthy(is_jtbl) { sym("jtbl") } else { sym("jmp-r") }), (if al_truthy(is_jtbl) { nth(2, jst) } else { r }), None, lbls_rev);
             xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
         } else {
             xa_acr_cfg_split(rest, bid, al_wrap((icnt + 1)), xa_acr_cfg_step_jtbl(op, ins, jst), lbls_rev, lbl_map, raw_acc)
@@ -1249,9 +1249,45 @@ fn xa_acr_cfg_add_succ(dst: Val, succs: Val) -> Val {
     }
 }
 
+/// Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each xjtbl_* label
+/// to its list of target label strings for exact post-RA x86-64 jump-table CFG verification.
+pub fn xa_acr_extract_jtbls(cur: Val, stop_tail: Val, tgts: Val, acc: Val) -> Val {
+    if (cur.is_none() || al_eq(cur, stop_tail)) {
+        acc
+    } else {
+        let it = head(cur);
+        let op = (if (pairp(it) && numberp(head(it))) { head(it) } else { -1 });
+        if ((op == 47) && pairp(tail(it)) && stringp(nth(1, it))) {
+            xa_acr_extract_jtbls(tail(cur), stop_tail, cons(nth(1, it), tgts), acc)
+        } else if ((op == 0) &&
+            pairp(tail(it)) &&
+            stringp(nth(1, it)) &&
+            al_truthy(xa_acr_p_starts_with_p(nth(1, it), "xjtbl_"))) {
+            xa_acr_extract_jtbls(tail(cur), stop_tail, None, xa_sb_put(nth(1, it), tgts, acc))
+        } else {
+            xa_acr_extract_jtbls(tail(cur), stop_tail, None, acc)
+        }
+    }
+}
+
+/// Resolve one jump table's target label list against lbl-map into deduplicated block IDs, failing closed on missing targets.
+// local
+fn xa_acr_cfg_resolve_jtbl_tgts(tgts: Val, lbl_map: Val, fn_name: Val, tlbl: Val, acc: Val) -> Val {
+    if tgts.is_none() {
+        reverse(acc)
+    } else {
+        let hit = xa_sb_get(head(tgts), lbl_map);
+        if hit.is_none() {
+            panic!("{}", xa_cat4("acr-cfg: jump table ", tlbl, " references unknown label in ", fn_name));
+        } else {
+            xa_acr_cfg_resolve_jtbl_tgts(tail(tgts), lbl_map, fn_name, tlbl, xa_acr_cfg_add_succ(tail(hit), acc))
+        }
+    }
+}
+
 /// Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
 // local
-fn xa_acr_cfg_resolve(raw_vec: Val, i: Val, nb: Val, lbl_map: Val, fn_name: Val, ic_acc: Val, sc_acc: Val, ex_acc: Val) -> Val {
+fn xa_acr_cfg_resolve(raw_vec: Val, i: Val, nb: Val, lbl_map: Val, jtbl_map: Val, fn_name: Val, ic_acc: Val, sc_acc: Val, ex_acc: Val) -> Val {
     if (i >= nb) {
         vec![
             xa_air_list_to_vec(reverse(ic_acc)),
@@ -1281,15 +1317,27 @@ fn xa_acr_cfg_resolve(raw_vec: Val, i: Val, nb: Val, lbl_map: Val, fn_name: Val,
                 cons(s0, targ)
             }
         } } else { (if al_eq(tkind, sym("jtbl")) { {
-            let loc = xa_acr_cfg_scan_local_jtbl(raw_vec, next_bid, nb, None);
-            let tgts = (if (!loc.is_none()) { loc } else { xa_acr_cfg_all_jtbl_targets(raw_vec, 0, nb, None) });
-            if tgts.is_none() {
-                panic!("{}", concat("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in ", fn_name));
+            let jhit = (if jtbl_map.is_none() { None } else { xa_sb_get(targ, jtbl_map) });
+            if (!jhit.is_none()) {
+                let tgts = xa_acr_cfg_resolve_jtbl_tgts(tail(jhit), lbl_map, fn_name, targ.to_string(), None);
+                if tgts.is_none() {
+                    panic!("{}", concat("acr-cfg: empty jump table ", concat(targ.to_string(), concat(" in ", fn_name))));
+                } else {
+                    cons(tgts, None)
+                }
+            } else if (!jtbl_map.is_none()) {
+                panic!("{}", xa_cat4("acr-cfg: jump table ", targ.to_string(), " missing from .data metadata in ", fn_name));
             } else {
-                cons(tgts, None)
+                let loc = xa_acr_cfg_scan_local_jtbl(raw_vec, next_bid, nb, None);
+                let tgts = (if (!loc.is_none()) { loc } else { xa_acr_cfg_all_jtbl_targets(raw_vec, 0, nb, None) });
+                if tgts.is_none() {
+                    panic!("{}", concat("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in ", fn_name));
+                } else {
+                    cons(tgts, None)
+                }
             }
         } } else { (if al_eq(tkind, sym("jmp-r")) { cons(None, concat("jmp-r:", targ.to_string())) } else { cons(s0, None) }) }) }) });
-        xa_acr_cfg_resolve(raw_vec, al_wrap((i + 1)), nb, lbl_map, fn_name, cons(icnt, ic_acc), cons(head(res), sc_acc), cons(tail(res), ex_acc))
+        xa_acr_cfg_resolve(raw_vec, al_wrap((i + 1)), nb, lbl_map, jtbl_map, fn_name, cons(icnt, ic_acc), cons(head(res), sc_acc), cons(tail(res), ex_acc))
     }
 }
 
@@ -1439,9 +1487,9 @@ fn xa_acr_cfg_longest_path(rtopo: Val, icnt_v: Val, succs_v: Val, dp: Val, best:
     }
 }
 
-/// Verify post-RA x86-64 machine CFG of one user function: reject any poll-free cycle or unpolled
-/// external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
-pub fn xa_acr_verify_post_ra_cfg(fn_name: Val, ir_list: Val) -> Val {
+/// Verify post-RA x86-64 machine CFG of one user function with optional exact .data jump-table map: reject any
+/// poll-free cycle or unpolled external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
+pub fn xa_acr_verify_post_ra_cfg_opts(fn_name: Val, ir_list: Val, jtbl_map: Val) -> Val {
     let insts = xa_norm_insts(ir_list);
     if insts.is_none() {
         panic!("{}", concat("acr-cfg: empty IR for ", fn_name));
@@ -1454,7 +1502,7 @@ pub fn xa_acr_verify_post_ra_cfg(fn_name: Val, ir_list: Val) -> Val {
         if (nb <= 0) {
             panic!("{}", concat("acr-cfg: no machine blocks for ", fn_name));
         } else {
-            let rr = xa_acr_cfg_resolve(raw_vec, 0, nb, lbl_map, fn_name, None, None, None);
+            let rr = xa_acr_cfg_resolve(raw_vec, 0, nb, lbl_map, jtbl_map, fn_name, None, None, None);
             let icnt_v = nth(0, rr);
             let succs_v = nth(1, rr);
             let ext_v = nth(2, rr);
@@ -1471,6 +1519,11 @@ pub fn xa_acr_verify_post_ra_cfg(fn_name: Val, ir_list: Val) -> Val {
             }
         }
     }
+}
+
+/// Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
+pub fn xa_acr_verify_post_ra_cfg(fn_name: Val, ir_list: Val) -> Val {
+    xa_acr_verify_post_ra_cfg_opts(fn_name, ir_list, None)
 }
 
 /// Register the 7 __acr_b_* actor closure labels in fn-lbl-map for backend compile-fn selftests.
@@ -1593,13 +1646,15 @@ fn xa_acr_st_compile_and_verify(fns: Val, fn_lbl_map: Val, data_map: Val, cmod: 
     } else {
         let fn_ = head(fns);
         let fname = xa_air_fn_name(fn_);
+        let old_data = xa_cmod_xcmdata(cmod);
         let cr = xa_be_x64_compile_fn(fn_, fn_lbl_map, data_map, cmod, None);
         if al_truthy(xa_air_err_p(cr)) {
             panic!("{}", xa_cat4("acr-pass-selftest: x64 compile failed for ", fname, ": ", tail(cr)));
         } else {
             let ir = nth(0, tail(cr));
             let ncmod = nth(1, tail(cr));
-            let vr = xa_acr_verify_post_ra_cfg(fname, ir);
+            let jtbl_map = xa_acr_extract_jtbls(xa_cmod_xcmdata(ncmod), old_data, None, HashMap::new());
+            let vr = xa_acr_verify_post_ra_cfg_opts(fname, ir, jtbl_map);
             if (head(vr).is_none() || (tail(vr) <= 0)) {
                 panic!("{}", concat("acr-pass-selftest: bad CFG verifier result for ", fname));
             } else {

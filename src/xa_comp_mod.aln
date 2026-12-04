@@ -7602,13 +7602,53 @@
   (let ((r (xa-air-lower-to-l-text "src_mod" src)))
     (if (xa-air-err-p r) (error (cdr r)) (cdr r))))
 
-;; Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --air).
+;; Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
+;; jump table as `(jtbl-lbl tgt1 tgt2 ...)` with deduplicated target labels in emission order.
+(def xa-dump-air-mir-extract-jtbls (cur stop-tail tgts tseen acc)
+  (if (or (null cur) (eq cur stop-tail))
+    acc
+    (let* ((it (car cur))
+           (op (if (and (pairp it) (numberp (car it))) (car it) -1)))
+      (cond
+        ((and (fx= op 47) (pairp (cdr it)) (stringp (nth 1 it)))
+         (let ((tgt (nth 1 it)))
+           (if (has tseen tgt)
+             (xa-dump-air-mir-extract-jtbls (cdr cur) stop-tail tgts tseen acc)
+             (xa-dump-air-mir-extract-jtbls (cdr cur) stop-tail (cons tgt tgts) (put tseen tgt t) acc))))
+        ((and (fx= op 0) (pairp (cdr it)) (stringp (nth 1 it))
+              (let ((s (nth 1 it))) (and (fx>= (len s) 6) (equal (sub s 0 6) "xjtbl_"))))
+         (xa-dump-air-mir-extract-jtbls (cdr cur) stop-tail nil (map) (cons (cons (nth 1 it) tgts) acc)))
+        (t
+         (xa-dump-air-mir-extract-jtbls (cdr cur) stop-tail nil (map) acc))))))
+
+;; Serialize a list of escaped string labels as space-separated S-expression elements, closing with `)`.
+(def xa-dump-air-mir-jtbl-strs (xs acc)
+  (if (null xs)
+    (xa-join-rev (cons ")" acc))
+    (xa-dump-air-mir-jtbl-strs (cdr xs) (cons (xa-ir-sexp-esc (car xs)) (cons " " acc)))))
+
+;; Serialize extracted jump-table entries `((jtbl-lbl tgt ...) ...)` for one MIR function entry.
+(def xa-dump-air-mir-jtbls-sexp-loop (jtbls acc)
+  (if (null jtbls)
+    (xa-join-rev (cons ")" acc))
+    (let* ((jt (car jtbls))
+           (item (xa-cat3 "(" (xa-ir-sexp-esc (car jt)) (xa-dump-air-mir-jtbl-strs (cdr jt) nil))))
+      (xa-dump-air-mir-jtbls-sexp-loop (cdr jtbls) (cons item (if (null (cdr acc)) acc (cons " " acc)))))))
+
+;; Serialize a function's emitted jump-table target lists (`nil` when none) for `(xa-air-mir-dump ...)`.
+(def xa-dump-air-mir-jtbls-sexp (jtbls)
+  (if (null jtbls)
+    "nil"
+    (xa-dump-air-mir-jtbls-sexp-loop jtbls (list "("))))
+
+;; Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify).
 ;; Format:
-;;   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts>) ...))
+;;   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
 (def xa-dump-air-mir-fns-loop (funcs fn-lbl-map data-map cmod acc)
   (if (null funcs)
     (xa-join-rev (cons ")" acc))
     (let* ((afn (car funcs))
+           (old-data (xa-cmod-xcmdata cmod))
            (res (xa-be-x64-compile-fn-opts afn fn-lbl-map data-map cmod nil t)))
       (if (xa-air-err-p res)
         (error (cdr res))
@@ -7622,12 +7662,13 @@
                (opt (xa-peephole-for-mod ir-list new-cmod))
                (ninsts (xa-norm-insts opt))
                (flbl (xa-be-x64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
+               (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil))
                (entry (xa-cat5
                         (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str n-gc-slots) " ")
                         (str tot-bytes)
                         (if noguard-p " t\n" " nil\n")
                         (xa-ir-sexp-list ninsts)
-                        ")\n")))
+                        (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
           (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod (cons entry acc)))))))
 
 ;; Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three

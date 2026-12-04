@@ -315,7 +315,12 @@ func xaAcrParHelperRoutines() any {
 									[]any{
 										alSym("guard_off"),
 										alSym("i64"),
-										[]any{alSym("if"), []any{alSym(">="), alSym("stk_bytes"), 131072}, 32768, 12288},
+										[]any{
+											alSym("load-acq"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_guard_bytes"}},
+											0,
+										},
 									},
 									[]any{alSym("stk"), alSym("i64"), 0},
 									[]any{alSym("tc"), alSym("i64"), 0},
