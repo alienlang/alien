@@ -824,7 +824,7 @@
           (let* ((alt_s i64 (tc-load old-alt-start))
                  (alt_e i64 (tc-load old-alt-end)))
             (if (!= (and alt_s 1) 0)
-              (call-void "rt_w1s_ring_leave" 0 0)
+              (call-void "rt_w1s_ring_leave" 0 0 0)
               (if (and (!= alt_s 0) (u> alt_e alt_s))
                 (progn
                   (sys-void munmap alt_s (- alt_e alt_s))
@@ -1103,7 +1103,7 @@
           (let* ((alt_s i64 (tc-load old-alt-start))
                  (alt_e i64 (tc-load old-alt-end)))
             (if (!= (and alt_s 1) 0)
-              (call-void "rt_w1s_ring_leave" 0 0)
+              (call-void "rt_w1s_ring_leave" 0 0 0)
               (if (and (!= alt_s 0) (u> alt_e alt_s))
                 (progn
                   (sys-void munmap alt_s (- alt_e alt_s))
@@ -2356,7 +2356,7 @@
         ;; that no longer starts at the with-arena reservation).
         (if (and (!= (and alt_s 1) 0) (or (== os 0) (== (call "rt_w1s_ring_ok" ns) 0)))
           (progn
-            (call-void "rt_w1s_ring_leave" os oe)
+            (call-void "rt_w1s_ring_leave" os oe 1)
             (set! alt_s 0)
             (set! alt_e 0)))
         (if (== maj_req 0)
@@ -2484,6 +2484,7 @@
                (semi0 i64 (tc-load semi-size))
                (new_sz i64 (if (u< (+ semi0 nsz) 65536) 65536 (+ semi0 nsz)))
                (ring_keep i64 (and alt_s 1))
+               (ring_left i64 0)
                (ring_use i64 0)
                (new_old i64 0))
           (while (u< new_sz need)
@@ -2496,8 +2497,9 @@
                 (set! new_old (and alt_s -2))
                 (set! ring_use 1))
               (progn
-                (call-void "rt_w1s_ring_leave" os oe)
+                (call-void "rt_w1s_ring_leave" os oe 0)
                 (set! ring_keep 0)
+                (set! ring_left 1)
                 (set! alt_s 0)
                 (set! alt_e 0))))
           (if (and (== new_old 0) (== alt_s 0) (u<= new_sz 1073741824) (!= (call "rt_w1s_ring_ok" ns) 0))
@@ -2516,7 +2518,13 @@
                       (set! new_sz min_sz)
                       (set! new_old (sys mmap 0 new_sz 3 34 -1 0))))))
               (if (or (<= new_old 0) (u> new_old -4096))
-                (progn (call-void "rt_gc_oom") (ret)))))
+                (progn
+                  (if (and (!= ring_left 0) (!= os 0))
+                    (let ((te i64 (and (+ oe 4095) -4096)))
+                      (if (and (u>= ob os) (u< ob te))
+                        (memset (i64->ptr ob) (trunc i8 0) (- te ob)))))
+                  (call-void "rt_gc_oom")
+                  (ret)))))
           (progn
             (let* ((tmp_slot ptr (alloca 8))
                    (to_slot i64 (ptr->i64 tmp_slot))
@@ -2648,7 +2656,9 @@
 
     ;; Leave the old-gen region ring: unmap the spare region and the unused tail of the current region above the
     ;; logical old-gen end oe (when os != 0), leaving a plain [os, oe) old-gen mapping and old-alt empty.
-    (routine "rt_w1s_ring_leave" ((os i64) (oe i64)) -> ()
+    ;; When zero_tail != 0, zero the retained free tail [old-bump, te) so plain-old-gen callers
+    ;; (rt_old_alloc / rt_w2s_alloc_old_large) never observe stale words from an earlier ring cycle.
+    (routine "rt_w1s_ring_leave" ((os i64) (oe i64) (zero_tail i64)) -> ()
       (attrs noguard)
       (let* ((rs i64 (tc-load old-alt-start))
              (sb i64 (and rs -2))
@@ -2659,9 +2669,12 @@
         (tc-store old-alt-end 0)
         (sys-void munmap sb rr)
         (if (!= os 0)
-          (let ((te i64 (and (+ oe 4095) -4096)))
+          (let ((te i64 (and (+ oe 4095) -4096))
+                (ob i64 (tc-load old-bump)))
             (if (u< te (+ os rr))
-              (sys-void munmap te (- (+ os rr) te)))))))
+              (sys-void munmap te (- (+ os rr) te)))
+            (if (and (!= zero_tail 0) (u>= ob os) (u< ob te))
+              (memset (i64->ptr ob) (trunc i8 0) (- te ob)))))))
 
     (routine "rt_gc_grow_for" ((nbytes i64)) -> ()
       (attrs noguard)
@@ -2678,7 +2691,7 @@
           (set! new_sz (shl new_sz 1)))
         ;; old-alt is about to hold the staged nursery: leave the old-gen region ring first (rt_w1s_ring_leave).
         (if (!= (and (tc-load old-alt-start) 1) 0)
-          (call-void "rt_w1s_ring_leave" (tc-load old-start) (tc-load old-end)))
+          (call-void "rt_w1s_ring_leave" (tc-load old-start) (tc-load old-end) 1))
         (let ((alt_s i64 (tc-load old-alt-start))
               (alt_e i64 (tc-load old-alt-end))
               (os i64 (tc-load old-start)))
@@ -3335,6 +3348,7 @@
              (pp ptr (i64->ptr p)))
         (store i64 pp 0 (or (shl totb 8) 16))
         (store i64 pp 8 nbytes)
+        (store i64 pp (- totb 8) 0)
         (store i8 pp (+ 16 nbytes) (trunc i8 0))
         (ret (i64->val (or p 2)))))
 

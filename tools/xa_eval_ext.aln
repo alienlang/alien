@@ -89,13 +89,17 @@
 (def xae-raw-struct-inner ((v vec)) -> vec
   (at v 2))
 
-;; Wraps a base host map and a non-empty list of (key . val) entries whose keys contain IEEE NaN.
+;; Wraps a base host map, NaN-key (key . val) entry list, and native HAMT probe index over those NaN keys.
+(def xae-make-nan-map-with-probe ((base map) (nans (list any)) (probe map)) -> vec
+  (vec xae-nan-map-tag base nans probe))
+
+;; Wraps a base host map and a list of (key . val) entries whose keys contain IEEE NaN, building its probe index.
 (def xae-make-nan-map ((base map) (nans (list any))) -> vec
-  (vec xae-nan-map-tag base nans))
+  (xae-make-nan-map-with-probe base nans (xae-nan-entries-to-probe nans (map) nil)))
 
 ;; Recognizes wrapped maps carrying NaN-containing keys without matching user-forged boxed vectors.
 (def xae-nan-map-p (v) -> bool
-  (and (vecp v) (fx= (len v) 3) (eq (at v 0) xae-nan-map-tag)))
+  (and (vecp v) (fx= (len v) 4) (eq (at v 0) xae-nan-map-tag)))
 
 ;; Returns the non-NaN host map inside a wrapped nan-map.
 (def xae-nan-map-base ((v vec)) -> map
@@ -104,6 +108,10 @@
 ;; Returns the (key . val) list of NaN-key entries inside a wrapped nan-map.
 (def xae-nan-map-entries ((v vec)) -> (list any)
   (at v 2))
+
+;; Returns the host HAMT probe index over the NaN-key entries inside a wrapped nan-map.
+(def xae-nan-map-probe ((v vec)) -> map
+  (at v 3))
 
 ;; Recognizes any user map value (native host map or wrapped nan-map).
 (def xae-mapp (v) -> bool
@@ -5629,12 +5637,100 @@
     ((xae-has-nan-p (get m (car ks))) t)
     (t (xae-host-map-vals-have-nan-p m (cdr ks)))))
 
-;; Looks up non-NaN key k in a host map m with raw-struct-vs-vec structural key parity, returning default on miss.
+;; Recursively unwraps raw-struct and nan-map wrappers inside a vector up to depth 520 for probe-index normalization.
+(def- xae-unwrap-raw-bounded-vec ((v vec) (i i64) (n i64) (d i64) (acc (list any)) (memo map))
+  (if (fx>= i n)
+    (values (apply vec (reverse acc)) memo)
+    (bind (ue m1) (xae-unwrap-raw-bounded (at v i) d memo)
+      (xae-unwrap-raw-bounded-vec v (fx+ i 1) n d (cons ue acc) m1))))
+
+;; Recursively unwraps raw-struct and nan-map wrappers inside a host map up to depth 520 for probe-index normalization.
+(def- xae-unwrap-raw-bounded-map ((m map) (ks (list any)) (d i64) (acc map) (memo map))
+  (if (null ks)
+    (values acc memo)
+    (let ((k (car ks)))
+      (bind (uk m1) (xae-unwrap-raw-bounded k d memo)
+        (bind (uv m2) (xae-unwrap-raw-bounded (get m k) d m1)
+          (xae-unwrap-raw-bounded-map m (cdr ks) d (put acc uk uv) m2))))))
+
+;; Inserts depth-bounded unwrapped (key . val) entries from a nan-map into a host map for probe-index normalization.
+(def- xae-unwrap-raw-bounded-entries ((entries (list any)) (d i64) (acc map) (memo map))
+  (if (null entries)
+    (values acc memo)
+    (let ((e (car entries)))
+      (bind (uk m1) (xae-unwrap-raw-bounded (car e) d memo)
+        (bind (uv m2) (xae-unwrap-raw-bounded (cdr e) d m1)
+          (xae-unwrap-raw-bounded-entries (cdr entries) d (put acc uk uv) m2))))))
+
+;; Depth-bounded (<= 520) DAG-safe unwrapping of raw-struct and nan-map wrappers into host containers for HAMT probing.
+(def- xae-unwrap-raw-bounded (v (d i64) (memo map))
+  (if (or (fx>= d 520) (not (or (pairp v) (vecp v) (mapp v))))
+    (values v memo)
+    (let ((hit (xae-eqt-get memo v)))
+      (if (not (null hit))
+        (values (cdr hit) memo)
+        (bind (res m1)
+          (cond
+            ((xae-raw-struct-p v) (xae-unwrap-raw-bounded (xae-raw-struct-inner v) d memo))
+            ((xae-nan-map-p v)
+             (let ((base (xae-nan-map-base v))
+                   (nd (fx+ d 1)))
+               (bind (ub m0) (xae-unwrap-raw-bounded-map base (map-keys base) nd (map) memo)
+                 (xae-unwrap-raw-bounded-entries (xae-nan-map-entries v) nd ub m0))))
+            ((pairp v)
+             (bind (ua m0) (xae-unwrap-raw-bounded (car v) (fx+ d 1) memo)
+               (bind (ud ma) (xae-unwrap-raw-bounded (cdr v) d m0)
+                 (values (if (and (eq ua (car v)) (eq ud (cdr v))) v (cons ua ud)) ma))))
+            ((vecp v) (xae-unwrap-raw-bounded-vec v 0 (len v) (fx+ d 1) nil memo))
+            (t (xae-unwrap-raw-bounded-map v (map-keys v) (fx+ d 1) (map) memo)))
+          (values res (xae-eqt-put m1 v res)))))))
+
+;; Normalizes a key for native host HAMT depth-error probing, with an O(1) fast path for atoms and plain keys.
+(def- xae-probe-key-norm (k (plain bool))
+  (cond
+    ((not (or (pairp k) (vecp k) (mapp k))) k)
+    ((and plain (not (xae-nan-map-p k))) k)
+    ((xae-raw-struct-p k) (xae-raw-struct-inner k))
+    ((or (xae-nan-map-p k) (and (not plain) (xae-val-has-raw-loop (list k) (xae-eqt-new))))
+     (bind (res _m) (xae-unwrap-raw-bounded k 0 (xae-eqt-new))
+       res))
+    (t k)))
+
+;; Builds a host HAMT probe index over nan-map entry keys so map ops trigger AOT-identical depth errors on collisions.
+(def- xae-nan-entries-to-probe ((entries (list any)) (acc map) (plain bool)) -> map
+  (if (null entries)
+    acc
+    (xae-nan-entries-to-probe (cdr entries)
+      (put acc (xae-probe-key-norm (car (car entries)) plain) nil)
+      plain)))
+
+;; Builds a depth-bounded raw-unwrapped probe map over host map keys ks for non-plain compound NaN key collisions.
+(def- xae-host-keys-raw-probe ((ks (list any)) (acc map)) -> map
+  (if (null ks)
+    acc
+    (xae-host-keys-raw-probe (cdr ks) (put acc (xae-probe-key-norm (car ks) nil) nil))))
+
+;; Probes a host map with k (and raw-unwrapped forms when non-plain) to trigger AOT-identical depth errors on collisions.
+(def- xae-host-map-probe-key ((base map) k (plain bool) (already-probed-raw bool)) -> bool
+  (let ((_h1 (if already-probed-raw nil (has base k))))
+    (if (or plain (not (or (pairp k) (vecp k) (mapp k))))
+      nil
+      (let* ((pk (xae-probe-key-norm k nil))
+             (_h2 (if (eq pk k) nil (has base pk)))
+             (ks (map-keys base)))
+        (if (and (not (null ks)) (xae-val-has-raw-loop ks (xae-eqt-new)))
+          (has (xae-host-keys-raw-probe ks (map)) pk)
+          nil)))))
+
+;; Looks up key k in a host map m, probing the host map first for AOT depth-error parity before raw-struct fallback.
 (def xae-host-map-get-eq ((m map) k default (plain bool))
   (let ((hit (get-or m k xae-unbound-sentinel)))
     (cond
       ((not (eq hit xae-unbound-sentinel)) hit)
       (plain default)
+      ((xae-has-nan-p k)
+       (if (fx> (len m) 0) (xae-host-map-probe-key m k nil t) nil)
+       default)
       ((xae-raw-struct-p k)
        (let ((h2 (get-or m (xae-raw-struct-inner k) xae-unbound-sentinel)))
          (if (not (eq h2 xae-unbound-sentinel))
@@ -5645,11 +5741,13 @@
          (if found (get m (cdr found)) default)))
       (t default))))
 
-;; Looks up key k in map m (host map or nan-map) with raw-struct-vs-vec and IEEE NaN key parity.
+;; Looks up key k in map m (host map or nan-map) with raw-struct-vs-vec, IEEE NaN, and AOT depth-error parity.
 (def xae-map-get-eq (m k default (plain bool))
-  (if (xae-has-nan-p k)
-    default
-    (xae-host-map-get-eq (if (xae-nan-map-p m) (xae-nan-map-base m) m) k default plain)))
+  (if (xae-nan-map-p m)
+    (let* ((probe (xae-nan-map-probe m))
+           (_pr (if (fx> (len probe) 0) (has probe (xae-probe-key-norm k plain)) nil)))
+      (xae-host-map-get-eq (xae-nan-map-base m) k default plain))
+    (xae-host-map-get-eq m k default plain)))
 
 ;; Tests whether map m contains any key structurally equal to k (including raw-struct/vec pairs).
 (def xae-map-has-eq (m k (plain bool)) -> bool
@@ -5668,50 +5766,59 @@
        (if found (put (del m (cdr found)) k v) (put m k v))))
     (t (put m k v))))
 
-;; Inserts k -> v into map m, maintaining the invariant that a map is a nan-map iff it contains any NaN key or value.
+;; Inserts k -> v into map m, maintaining nan-map invariants and probing both base and NaN keys for AOT depth-error parity.
 (def xae-map-put-eq (m k v (plain bool))
   (cond
     ((xae-has-nan-p k)
-     (if (xae-nan-map-p m)
-       (xae-make-nan-map (xae-nan-map-base m) (cons (cons k v) (xae-nan-map-entries m)))
-       (xae-make-nan-map m (list (cons k v)))))
+     (let* ((nm-p (xae-nan-map-p m))
+            (base (if nm-p (xae-nan-map-base m) m))
+            (_pb (if (fx> (len base) 0) (xae-host-map-probe-key base k plain nil) nil))
+            (probe0 (if nm-p (xae-nan-map-probe m) (map)))
+            (nprobe (put probe0 (xae-probe-key-norm k plain) nil))
+            (entries (if nm-p (xae-nan-map-entries m) nil)))
+       (xae-make-nan-map-with-probe base (cons (cons k v) entries) nprobe)))
     ((xae-nan-map-p m)
-     (let* ((nbase (xae-host-map-put-eq (xae-nan-map-base m) k v plain))
+     (let* ((probe (xae-nan-map-probe m))
+            (_pr (if (fx> (len probe) 0) (has probe (xae-probe-key-norm k plain)) nil))
+            (nbase (xae-host-map-put-eq (xae-nan-map-base m) k v plain))
             (entries (xae-nan-map-entries m)))
        (if (or (not (null entries)) (xae-has-nan-p v) (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
-         (xae-make-nan-map nbase entries)
+         (xae-make-nan-map-with-probe nbase entries probe)
          nbase)))
     ((xae-has-nan-p v)
-     (xae-make-nan-map (xae-host-map-put-eq m k v plain) nil))
+     (xae-make-nan-map-with-probe (xae-host-map-put-eq m k v plain) nil (map)))
     (t (xae-host-map-put-eq m k v plain))))
 
-;; Removes any key structurally equal to non-NaN key k from host map m.
+;; Removes any key structurally equal to key k from host map m, probing the host map first for AOT depth-error parity.
 (def xae-host-map-del-eq ((m map) k (plain bool)) -> map
-  (cond
-    ((or plain (not (or (pairp k) (vecp k) (mapp k)))) (del m k))
-    ((has m k) (del m k))
-    ((xae-raw-struct-p k)
-     (let ((iv (xae-raw-struct-inner k)))
-       (if (has m iv) (del m iv) m)))
-    ((or (vecp k) (pairp k) (mapp k))
-     (let ((found (xae-map-find-eq-key m k (map-keys m))))
-       (if found (del m (cdr found)) m)))
-    (t m)))
+  (let ((nm (del m k)))
+    (cond
+      ((not (eq nm m)) nm)
+      ((or plain (not (or (pairp k) (vecp k) (mapp k)))) m)
+      ((xae-has-nan-p k)
+       (if (fx> (len m) 0) (xae-host-map-probe-key m k nil t) nil)
+       m)
+      ((xae-raw-struct-p k)
+       (let ((iv (xae-raw-struct-inner k)))
+         (if (has m iv) (del m iv) m)))
+      (t
+       (let ((found (xae-map-find-eq-key m k (map-keys m))))
+         (if found (del m (cdr found)) m))))))
 
-;; Removes any key structurally equal to k from map m, unwrapping a value-only nan-map if no NaN values remain.
+;; Removes any key structurally equal to k from map m, probing NaN keys for depth-error parity and unwrapping value-only nan-maps.
 (def xae-map-del-eq (m k (plain bool))
-  (cond
-    ((xae-has-nan-p k) m)
-    ((xae-nan-map-p m)
-     (let* ((base (xae-nan-map-base m))
-            (entries (xae-nan-map-entries m))
-            (nbase (xae-host-map-del-eq base k plain)))
-       (cond
-         ((eq nbase base) m)
-         ((or (not (null entries)) (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
-          (xae-make-nan-map nbase entries))
-         (t nbase))))
-    (t (xae-host-map-del-eq m k plain))))
+  (if (xae-nan-map-p m)
+    (let* ((probe (xae-nan-map-probe m))
+           (_pr (if (fx> (len probe) 0) (has probe (xae-probe-key-norm k plain)) nil))
+           (base (xae-nan-map-base m))
+           (entries (xae-nan-map-entries m))
+           (nbase (xae-host-map-del-eq base k plain)))
+      (cond
+        ((eq nbase base) m)
+        ((or (not (null entries)) (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
+         (xae-make-nan-map-with-probe nbase entries probe))
+        (t nbase)))
+    (xae-host-map-del-eq m k plain)))
 
 ;; Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key.
 (def xae-push-eq-map ((ma map) (mb map) (ks (list any)) (nd i64) (stk (list any)) (plain bool))
@@ -6204,12 +6311,20 @@
 ;; Deletes a key, retaining NaN-key behavior and raw-key equivalence when applicable.
 (def- xae-b-map-del (args (genv vec))
   (xae-arity2 args "map-del")
-  (xae-map-del-eq (xae-expect-map (car args) "map-del") (cadr args) (xae-genv-plain-maps-p genv)))
+  (let ((m (xae-expect-map (car args) "map-del"))
+        (k (cadr args)))
+    (if (and (not (xae-nan-map-p m)) (xae-genv-plain-maps-p genv))
+      (del m k)
+      (xae-map-del-eq m k (xae-genv-plain-maps-p genv)))))
 
 ;; Distinguishes a stored nil from a missing key in either map representation.
 (def- xae-b-map-has (args (genv vec)) -> bool
   (xae-arity2 args "map-has")
-  (xae-map-has-eq (xae-expect-map (car args) "map-has") (cadr args) (xae-genv-plain-maps-p genv)))
+  (let ((m (xae-expect-map (car args) "map-has"))
+        (k (cadr args)))
+    (if (and (not (xae-nan-map-p m)) (xae-genv-plain-maps-p genv))
+      (has m k)
+      (xae-map-has-eq m k (xae-genv-plain-maps-p genv)))))
 (xae-def-b xae-b-map-len "map-len" xae-map-len-val map)
 ;; Tests whether a key value contains any nested raw-struct wrapper (DAG-safe via an eq-identity table).
 (def xae-val-has-raw-loop ((stk (list any)) (seen map)) -> bool
@@ -12822,9 +12937,11 @@
   (let ((m (car args))
         (k (cadr args))
         (default (nth 2 args)))
-    (if (not (xae-mapp m))
-      (xae-raise-nonl "map-get-or: expected map")
-      (xae-map-get-eq m k default (xae-genv-plain-maps-p genv)))))
+    (cond
+      ((not (xae-mapp m)) (xae-raise-nonl "map-get-or: expected map"))
+      ((and (not (xae-nan-map-p m)) (xae-genv-plain-maps-p genv))
+       (get-or m k default))
+      (t (xae-map-get-eq m k default (xae-genv-plain-maps-p genv))))))
 
 ;; Builtin handler for 3-arg vec-get-or supporting negative indices and returning default when out of bounds.
 (def xae-b-vec-get-or (args genv)

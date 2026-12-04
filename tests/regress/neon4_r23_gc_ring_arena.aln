@@ -1,0 +1,55 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Neon-4 R23 (#152): stress const-freeze, old-gen ring wraps, with-arena evacuation, and large allocations.
+
+;; Quoted constant structure retired by zero-copy startup const-freeze.
+(def- r23-const-tree ()
+  '((k1 . #(1 2 3 "abc" 123456789012345678901234567890))
+    (k2 . ("def" (nested #(4 5 6))))))
+
+;; Build a live graph of vectors, strings, and maps referencing the const-frozen tree.
+(def- r23-build-live ((n i64) (seed i64) acc)
+  (if (<= n 0)
+    acc
+    (r23-build-live (- n 1) seed
+      (cons (vec n (cat "s" (str (+ n seed))) (r23-const-tree)
+                 (put (map) (cat "k" (str (mod n 17))) (r23-const-tree)))
+            acc))))
+
+;; Exercise with-arena evacuation of fresh structures pointing to const-frozen objects and outer live data.
+(def- r23-arena-step ((k i64) keep)
+  (with-arena
+    (let* ((tmp (r23-build-live 200 k nil))
+           (v (put (cdr (car (r23-const-tree))) 0 (+ k 100)))
+           (m (put (put (map) 'ct (r23-const-tree)) 'k v)))
+      (vec k v m (len tmp) (car keep)))))
+
+;; Run multiple arena evacuations across GC cycles.
+(def- r23-loop-arena ((i i64) keep acc)
+  (if (<= i 0)
+    acc
+    (let ((r (r23-arena-step i keep)))
+      (r23-loop-arena (- i 1) (cons r keep) (cons (at r 0) acc)))))
+
+;; Verify const-frozen identity, arena evacuation, and large vector zero/fill integrity across ring cycles.
+(def main ()
+  (let* ((base (r23-build-live 1200 1 nil))
+         (r1 (r23-loop-arena 12 base nil))
+         (iv1 (i64-vec-make 12000 7))
+         (base2 (r23-build-live 1800 2 nil))
+         (r2 (r23-loop-arena 12 base2 nil))
+         (iv2 (i64-vec-make 14000 0))
+         (u8v (u8-vec-make 80000 0))
+         (ct (r23-const-tree))
+         (v0 (cdr (car ct))))
+    (list (len r1)
+          (len r2)
+          (len base)
+          (len base2)
+          (i64-vec-sum iv1)
+          (i64-vec-sum iv2)
+          (u8-vec-sum u8v)
+          (at v0 0)
+          (at v0 3)
+          (= (at v0 4) 123456789012345678901234567890)
+          (eq ct (r23-const-tree))
+          (equal (car (cdr (car (cdr (cdr (cadr ct)))))) #(4 5 6)))))

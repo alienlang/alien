@@ -1,0 +1,157 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Neon-1 R25 (#150, rev-3 HIGH-1): verify >=48-fn parallel compile pre-interns string, symbol, and BigInt data-map literals across -O1/-O2/gc64k/eval/a64.
+
+;; Private helper 01 padding function count past the 48-fn parallel codegen threshold.
+(def- h01 ((x i64)) -> i64 (fx+ x 1))
+;; Private helper 02.
+(def- h02 ((x i64)) -> i64 (fx+ x 2))
+;; Private helper 03.
+(def- h03 ((x i64)) -> i64 (fx+ x 3))
+;; Private helper 04.
+(def- h04 ((x i64)) -> i64 (fx+ x 4))
+;; Private helper 05.
+(def- h05 ((x i64)) -> i64 (fx+ x 5))
+;; Private helper 06.
+(def- h06 ((x i64)) -> i64 (fx+ x 6))
+;; Private helper 07.
+(def- h07 ((x i64)) -> i64 (fx+ x 7))
+;; Private helper 08.
+(def- h08 ((x i64)) -> i64 (fx+ x 8))
+;; Private helper 09.
+(def- h09 ((x i64)) -> i64 (fx+ x 9))
+;; Private helper 10.
+(def- h10 ((x i64)) -> i64 (fx+ x 10))
+;; Private helper 11.
+(def- h11 ((x i64)) -> i64 (fx+ x 11))
+;; Private helper 12.
+(def- h12 ((x i64)) -> i64 (fx+ x 12))
+;; Private helper 13.
+(def- h13 ((x i64)) -> i64 (fx+ x 13))
+;; Private helper 14.
+(def- h14 ((x i64)) -> i64 (fx+ x 14))
+;; Private helper 15.
+(def- h15 ((x i64)) -> i64 (fx+ x 15))
+;; Private helper 16.
+(def- h16 ((x i64)) -> i64 (fx+ x 16))
+;; Private helper 17.
+(def- h17 ((x i64)) -> i64 (fx+ x 17))
+;; Private helper 18.
+(def- h18 ((x i64)) -> i64 (fx+ x 18))
+;; Private helper 19.
+(def- h19 ((x i64)) -> i64 (fx+ x 19))
+;; Private helper 20.
+(def- h20 ((x i64)) -> i64 (fx+ x 20))
+;; Private helper 21.
+(def- h21 ((x i64)) -> i64 (fx+ x 21))
+;; Private helper 22.
+(def- h22 ((x i64)) -> i64 (fx+ x 22))
+;; Private helper 23.
+(def- h23 ((x i64)) -> i64 (fx+ x 23))
+;; Private helper 24.
+(def- h24 ((x i64)) -> i64 (fx+ x 24))
+;; Private helper 25.
+(def- h25 ((x i64)) -> i64 (fx+ x 25))
+;; Private helper 26.
+(def- h26 ((x i64)) -> i64 (fx+ x 26))
+;; Private helper 27.
+(def- h27 ((x i64)) -> i64 (fx+ x 27))
+;; Private helper 28.
+(def- h28 ((x i64)) -> i64 (fx+ x 28))
+;; Private helper 29.
+(def- h29 ((x i64)) -> i64 (fx+ x 29))
+;; Private helper 30.
+(def- h30 ((x i64)) -> i64 (fx+ x 30))
+
+;; Recursive worker-spread function 01 sharing string, symbol, and BigInt literals.
+(def f01 ((x int)) (if (fx< x -1000) (f01 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 02 sharing literals.
+(def f02 ((x int)) (if (fx< x -1000) (f02 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 03 sharing literals.
+(def f03 ((x int)) (if (fx< x -1000) (f03 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 04 sharing literals.
+(def f04 ((x int)) (if (fx< x -1000) (f04 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 05 sharing literals.
+(def f05 ((x int)) (if (fx< x -1000) (f05 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 06 sharing literals.
+(def f06 ((x int)) (if (fx< x -1000) (f06 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 07 sharing literals.
+(def f07 ((x int)) (if (fx< x -1000) (f07 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 08 sharing literals.
+(def f08 ((x int)) (if (fx< x -1000) (f08 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 09 sharing literals.
+(def f09 ((x int)) (if (fx< x -1000) (f09 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 10 sharing literals.
+(def f10 ((x int)) (if (fx< x -1000) (f10 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 11 sharing literals.
+(def f11 ((x int)) (if (fx< x -1000) (f11 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 12 sharing literals.
+(def f12 ((x int)) (if (fx< x -1000) (f12 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 13 sharing literals.
+(def f13 ((x int)) (if (fx< x -1000) (f13 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 14 sharing literals.
+(def f14 ((x int)) (if (fx< x -1000) (f14 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 15 sharing literals.
+(def f15 ((x int)) (if (fx< x -1000) (f15 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 16 sharing literals.
+(def f16 ((x int)) (if (fx< x -1000) (f16 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 17 sharing literals.
+(def f17 ((x int)) (if (fx< x -1000) (f17 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 18 sharing literals.
+(def f18 ((x int)) (if (fx< x -1000) (f18 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 19 sharing literals.
+(def f19 ((x int)) (if (fx< x -1000) (f19 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 20 sharing literals.
+(def f20 ((x int)) (if (fx< x -1000) (f20 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 21 sharing literals.
+(def f21 ((x int)) (if (fx< x -1000) (f21 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 22 sharing literals.
+(def f22 ((x int)) (if (fx< x -1000) (f22 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 23 sharing literals.
+(def f23 ((x int)) (if (fx< x -1000) (f23 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 24 sharing literals.
+(def f24 ((x int)) (if (fx< x -1000) (f24 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 25 sharing literals.
+(def f25 ((x int)) (if (fx< x -1000) (f25 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 26 sharing literals.
+(def f26 ((x int)) (if (fx< x -1000) (f26 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 27 sharing literals.
+(def f27 ((x int)) (if (fx< x -1000) (f27 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 28 sharing literals.
+(def f28 ((x int)) (if (fx< x -1000) (f28 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 29 sharing literals.
+(def f29 ((x int)) (if (fx< x -1000) (f29 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+;; Recursive worker-spread function 30 sharing literals.
+(def f30 ((x int)) (if (fx< x -1000) (f30 (fx+ x 1)) (list "shared_str_lit" 'shared_sym_lit 123456789012345678901234567890 x)))
+
+;; Check that every tuple in ys shares eq identity at slot idx with reference tuple r.
+(def- r25-all-eq (r ys (idx i64)) -> bool
+  (if (null ys)
+    t
+    (and (eq (nth idx r) (nth idx (car ys))) (r25-all-eq r (cdr ys) idx))))
+
+;; Verify string, symbol, and BigInt pointer identity across all 30 parallel-compiled functions.
+(def main ()
+  (let* ((s (+ 0 (h01 1) (h02 1) (h03 1) (h04 1) (h05 1) (h06 1) (h07 1) (h08 1) (h09 1) (h10 1)
+                 (h11 1) (h12 1) (h13 1) (h14 1) (h15 1) (h16 1) (h17 1) (h18 1) (h19 1) (h20 1)
+                 (h21 1) (h22 1) (h23 1) (h24 1) (h25 1) (h26 1) (h27 1) (h28 1) (h29 1) (h30 1)))
+         (xs (list (f01 1) (f02 2) (f03 3) (f04 4) (f05 5) (f06 6) (f07 7) (f08 8) (f09 9) (f10 10)
+                   (f11 11) (f12 12) (f13 13) (f14 14) (f15 15) (f16 16) (f17 17) (f18 18) (f19 19) (f20 20)
+                   (f21 21) (f22 22) (f23 23) (f24 24) (f25 25) (f26 26) (f27 27) (f28 28) (f29 29) (f30 30)))
+         (r0 (car xs)))
+    (list s
+          (if (eq (car r0) (car (f01 0))) 1 0) (if (eq (car r0) (car (f02 0))) 1 0)
+          (if (eq (car r0) (car (f03 0))) 1 0) (if (eq (car r0) (car (f04 0))) 1 0)
+          (if (eq (car r0) (car (f05 0))) 1 0) (if (eq (car r0) (car (f06 0))) 1 0)
+          (if (eq (car r0) (car (f07 0))) 1 0) (if (eq (car r0) (car (f08 0))) 1 0)
+          (if (eq (car r0) (car (f09 0))) 1 0) (if (eq (car r0) (car (f10 0))) 1 0)
+          (if (eq (car r0) (car (f11 0))) 1 0) (if (eq (car r0) (car (f12 0))) 1 0)
+          (if (eq (car r0) (car (f13 0))) 1 0) (if (eq (car r0) (car (f14 0))) 1 0)
+          (if (eq (car r0) (car (f15 0))) 1 0) (if (eq (car r0) (car (f16 0))) 1 0)
+          (if (eq (car r0) (car (f17 0))) 1 0) (if (eq (car r0) (car (f18 0))) 1 0)
+          (if (eq (car r0) (car (f19 0))) 1 0) (if (eq (car r0) (car (f20 0))) 1 0)
+          (if (eq (car r0) (car (f21 0))) 1 0) (if (eq (car r0) (car (f22 0))) 1 0)
+          (if (eq (car r0) (car (f23 0))) 1 0) (if (eq (car r0) (car (f24 0))) 1 0)
+          (if (eq (car r0) (car (f25 0))) 1 0) (if (eq (car r0) (car (f26 0))) 1 0)
+          (if (eq (car r0) (car (f27 0))) 1 0) (if (eq (car r0) (car (f28 0))) 1 0)
+          (if (eq (car r0) (car (f29 0))) 1 0) (if (eq (car r0) (car (f30 0))) 1 0)
+          (r25-all-eq r0 xs 0) (r25-all-eq r0 xs 1) (r25-all-eq r0 xs 2))))

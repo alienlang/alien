@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Neon-4 R23 (#150): verify parallel -O2 fused pipeline pre-interns shared symbols, strings, and BigInts across LPT chunks.
+
+;; Private inline candidate triggering single-pass -O2 AIR-H inlining and parallel fused codegen.
+(def- r23-priv-inc ((x i64)) -> i64
+  (fx+ x 1))
+
+;; Verify every entry in xs is eq to slot idx of reference tuple r.
+(def- r23-all-eq (r ys (idx i64)) -> bool
+  (if (null ys)
+    t
+    (and (eq (nth idx r) (nth idx (car ys))) (r23-all-eq r (cdr ys) idx))))
+
+;; Worker-spread functions sharing identical symbols, strings, and BigInt constants.
+(def- r23-f01 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 (r23-priv-inc 1)))
+;; Worker-spread function 2 sharing constants.
+(def- r23-f02 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 2))
+;; Worker-spread function 3 sharing constants.
+(def- r23-f03 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 3))
+;; Worker-spread function 4 sharing constants.
+(def- r23-f04 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 4))
+;; Worker-spread function 5 sharing constants.
+(def- r23-f05 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 5))
+;; Worker-spread function 6 sharing constants.
+(def- r23-f06 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 6))
+;; Worker-spread function 7 sharing constants.
+(def- r23-f07 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 7))
+;; Worker-spread function 8 sharing constants.
+(def- r23-f08 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 8))
+;; Worker-spread function 9 sharing constants.
+(def- r23-f09 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 9))
+;; Worker-spread function 10 sharing constants.
+(def- r23-f10 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 10))
+;; Worker-spread function 11 sharing constants.
+(def- r23-f11 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 11))
+;; Worker-spread function 12 sharing constants.
+(def- r23-f12 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 12))
+;; Worker-spread function 13 sharing constants.
+(def- r23-f13 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 13))
+;; Worker-spread function 14 sharing constants.
+(def- r23-f14 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 14))
+;; Worker-spread function 15 sharing constants.
+(def- r23-f15 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 15))
+;; Worker-spread function 16 sharing constants.
+(def- r23-f16 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 16))
+;; Worker-spread function 17 sharing constants.
+(def- r23-f17 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 17))
+;; Worker-spread function 18 sharing constants.
+(def- r23-f18 () (list "r23_shared_str" 'r23_shared_sym 123456789012345678901234567890 18))
+
+;; Check constant eq identity across all 18 functions compiled across parallel chunks.
+(def main ()
+  (let ((xs (list (r23-f01) (r23-f02) (r23-f03) (r23-f04) (r23-f05) (r23-f06)
+                  (r23-f07) (r23-f08) (r23-f09) (r23-f10) (r23-f11) (r23-f12)
+                  (r23-f13) (r23-f14) (r23-f15) (r23-f16) (r23-f17) (r23-f18)))
+        (r0 (r23-f01)))
+    (list (r23-all-eq r0 xs 0) (r23-all-eq r0 xs 1) (r23-all-eq r0 xs 2) (nth 3 r0))))
