@@ -1,7 +1,8 @@
 ;;; lib/exp/jsonrpc.aln -- Strict JSON-RPC 2.0 frame parser, validator, dispatcher & encoder
 ;;;
 ;;; 100% pure, --caps none compatible, depends on (import exp.json :as json).
-;;; Reusable across MSP servers, MCP clients, and LSP servers.
+;;; Reusable across MSP servers, MCP clients, and LSP servers. Pass only a JSON payload, not transport headers.
+;;; Duplicate decoded object names are rejected, including inside batch items and nested payloads.
 ;;;
 ;;; parse-frame return contract:
 ;;;   Valid single frame -> (cons t frame-map) where frame-map has "kind":
@@ -109,54 +110,38 @@
   (def- valid-json-int-p (v) -> bool
     (valid-json-int-with-limit-p v nil))
 
-  ;; Tail-recursively verifies container nesting depth (<= max-depth) and exact integer digit bounds (<= 4300) across vecs and maps.
-  (def- check-payload-loop (work (max-depth i64) lim) -> CheckResult
-    (if (null work)
-      (cons t nil)
-      (let* ((item (car work))
-             (rest (cdr work))
-             (tag (at item 0)))
-        (cond
-          ((eq tag 'val)
-           (let ((x (at item 1))
-                 (d (at item 2)))
-             (cond
-               ((or (vecp x) (mapp x))
-                (cond
-                  ((fx>= d max-depth)
-                   (cons nil (cat "JSON-RPC payload nesting depth exceeds limit (" (str max-depth) ")")))
-                  ((vecp x)
-                   (check-payload-loop (cons (vec 'vec x 0 (len x) (fx+ d 1)) rest) max-depth lim))
-                  (t
-                   (check-payload-loop (cons (vec 'map x (map-keys x) (fx+ d 1)) rest) max-depth lim))))
-               ((and (numberp x) (not (f64p x)))
-                (if (small-json-int-p x)
-                  (check-payload-loop rest max-depth lim)
-                  (let ((bound (if (null lim) (json-int-limit) lim)))
-                    (if (if (< x 0) (> x (- 0 bound)) (< x bound))
-                      (check-payload-loop rest max-depth bound)
-                      (cons nil "JSON-RPC payload integer exceeds 4300 digits")))))
-               (t
-                (check-payload-loop rest max-depth lim)))))
-          ((eq tag 'vec)
-           (let ((v (at item 1))
-                 (i (at item 2))
-                 (n (at item 3))
-                 (d (at item 4)))
-             (if (fx>= i n)
-               (check-payload-loop rest max-depth lim)
-               (check-payload-loop (cons (vec 'val (at v i) d) (cons (vec 'vec v (fx+ i 1) n d) rest)) max-depth lim))))
-          (t
-           (let ((m (at item 1))
-                 (ks (at item 2))
-                 (d (at item 3)))
-             (if (null ks)
-               (check-payload-loop rest max-depth lim)
-               (check-payload-loop (cons (vec 'val (get m (car ks)) d) (cons (vec 'map m (cdr ks) d) rest)) max-depth lim))))))))
+  ;; Checks a vector's children in order without allocating per-element work items.
+  (def- check-payload-vec ((v (vec any)) (i i64) (n i64) (left i64) (max-depth i64) limit) -> any
+    (if (fx>= i n)
+      limit
+      (let ((next (check-payload (at v i) left max-depth limit)))
+        (if (stringp next) next (check-payload-vec v (fx+ i 1) n left max-depth next)))))
 
-  ;; Validates that val fits within max-depth nested JSON containers and exp.json's 4300-digit integer limit.
+  ;; Checks a map's values in canonical key order without copying entries into a work list.
+  (def- check-payload-map ((m (map any any)) (keys (list any)) (left i64) (max-depth i64) limit) -> any
+    (if (null keys)
+      limit
+      (let ((next (check-payload (get m (car keys)) left max-depth limit)))
+        (if (stringp next) next (check-payload-map m (cdr keys) left max-depth next)))))
+
+  ;; Walks a JSON payload with stack depth bounded by the container limit. A string denotes an error;
+  ;; otherwise the result carries the lazily computed integer limit (or nil until needed).
+  (def- check-payload (x (left i64) (max-depth i64) limit) -> any
+    (cond
+      ((or (vecp x) (mapp x))
+       (cond
+         ((fx= left 0) (cat "JSON-RPC payload nesting depth exceeds limit (" (str max-depth) ")"))
+         ((vecp x) (check-payload-vec x 0 (len x) (fx- left 1) max-depth limit))
+         (t (check-payload-map x (map-keys x) (fx- left 1) max-depth limit))))
+      ((and (numberp x) (not (f64p x)) (not (small-json-int-p x)))
+       (let ((bound (if (null limit) (json-int-limit) limit)))
+         (if (if (< x 0) (> x (- 0 bound)) (< x bound)) bound "JSON-RPC payload integer exceeds 4300 digits")))
+      (t limit)))
+
+  ;; Validates a frame payload against the remaining depth and the JSON integer digit bound.
   (def- check-json-payload (val (max-depth i64)) -> CheckResult
-    (check-payload-loop (list (vec 'val val 0)) max-depth nil))
+    (let ((outcome (check-payload val max-depth max-depth nil)))
+      (if (stringp outcome) (cons nil outcome) (cons t nil))))
 
   ;; Validates an id already decoded by exp.json/parse (where integer literals are already bounded to <= 4300 digits).
   (def- valid-parsed-id-p (v) -> bool
@@ -293,7 +278,7 @@
   ;; Parses and strictly validates one single-object JSON-RPC 2.0 frame, rejecting batch arrays.
   ;; Returns (cons t frame-map) on success or (cons nil error-map) with -32700 or -32600 and safe id.
   (def parse-single-frame ((line str)) -> FrameResult
-    (let ((pr (json/parse line)))
+    (let ((pr (json/parse-unique line)))
       (if (null (car pr))
         (proto-err (err-parse) (cat "JSON parse error: " (cdr pr)) 'json-null)
         (validate-object-frame (cdr pr)))))
@@ -301,7 +286,7 @@
   ;; Parses and validates one JSON-RPC 2.0 frame string (single object or non-empty batch array).
   ;; Returns (cons t frame-map) on success or (cons nil error-map) with -32700 or -32600 and safe id.
   (def parse-frame ((line str)) -> FrameResult
-    (let ((pr (json/parse line)))
+    (let ((pr (json/parse-unique line)))
       (if (null (car pr))
         (proto-err (err-parse) (cat "JSON parse error: " (cdr pr)) 'json-null)
         (let ((val (cdr pr)))
@@ -411,7 +396,7 @@
          (fx> (len s) 0)
          (fx< (bytes-find-byte s 0 10) 0)
          (fx< (bytes-find-byte s 0 13) 0)
-         (let ((pr (json/parse-array-item s)))
+         (let ((pr (json/parse-unique-array-item s)))
            (and (car pr) (not (null (car (validate-object-frame (cdr pr)))))))))
 
   ;; Checks that every string element in a proper list satisfies valid-batch-item-str-p.

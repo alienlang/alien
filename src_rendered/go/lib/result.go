@@ -72,6 +72,16 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
+func alInt(x any) int64 {
+	switch v := x.(type) {
+	case int64:
+		return v
+	case float64:
+		return int64(v)
+	default:
+		return 0
+	}
+}
 func alHead(x any) any { return x.(AlPair).Head }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
@@ -272,13 +282,14 @@ func mapGetOpt[K any, V any](m map[K]V, key K) Option[V] {
 	}
 }
 
-// Safe vector lookup supporting negative and arbitrary-precision indices; errors on non-integer index.
-func vecGetOpt[A any](v []A, i any) Option[A] {
+// Checks a generic index without narrowing exact BigInts to fixnums at the function boundary.
+func vecGetOpt[A any, Index any](v []A, i Index) Option[A] {
 	if (numberp(i) == nil) {
 		panic("vec-get-opt: expected integer index")
 	} else {
 		n := alLen(v)
-		idx := func() any { if (i < 0) { return (i + n) }; return i }()
+		pos := alInt(i)
+		idx := func() any { if (pos < 0) { return (pos + n) }; return pos }()
 		if ((idx < 0) || (idx >= n)) {
 			return None[A]{}
 		} else {
@@ -289,12 +300,13 @@ func vecGetOpt[A any](v []A, i any) Option[A] {
 
 // Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
 // Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
-func pvecGetOpt[A any](pv []A, i any) Option[A] {
+func pvecGetOpt[A any, Index any](pv []A, i Index) Option[A] {
 	if (numberp(i) == nil) {
 		panic("pvec-get-opt: expected integer index")
 	} else {
 		n := xaPvecLen(pv)
-		idx := func() any { if (i < 0) { return (i + n) }; return i }()
+		pos := alInt(i)
+		idx := func() any { if (pos < 0) { return (pos + n) }; return pos }()
 		if ((idx < 0) || (idx >= n)) {
 			return None[A]{}
 		} else {
