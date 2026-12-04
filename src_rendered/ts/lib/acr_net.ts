@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 71 fns, 0 structs | 31 effectful]
+// [Alien pure view (ts) | 81 fns, 0 structs | 41 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -55,7 +55,19 @@ function al_div(a: any, b: any): any { // integers (BigInt): floored division (r
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 export namespace acr_net {
-  // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-dns-query-server, acr-dns-resolve
+  // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve
+
+  /** Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls. */
+  export type FdPort = [bigint, bigint];
+
+  /** UDP datagram list carrying payload string, peer IP string, and peer port integer. */
+  export type UdpDatagram = [string, [string, readonly bigint[]]];
+
+  /** Numeric scanner result pairing next byte offset (or run start) with parsed value (or run length). */
+  export type ParsePosVal = [bigint, bigint];
+
+  /** Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings. */
+  export type DnsParsedResp = [string, readonly string[]];
 
   /**
    * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_listen) port).
@@ -63,7 +75,7 @@ export namespace acr_net {
    */
   // local
   /** @caps !io */
-  function __acr_rt_tcp_listen(port: unknown): unknown {
+  function __acr_rt_tcp_listen(port: bigint): FdPort | null {
     const _t = sysTimeNs();
     if ((_t === 0n)) {
       return null;
@@ -78,7 +90,7 @@ export namespace acr_net {
    */
   // local
   /** @caps !io */
-  function __acr_rt_tcp_accept(lfd: unknown, timeoutMs: unknown): unknown {
+  function __acr_rt_tcp_accept(lfd: bigint, timeoutMs: bigint): bigint | null {
     const _t = sysTimeNs();
     if ((_t === 0n)) {
       return null;
@@ -95,7 +107,7 @@ export namespace acr_net {
    */
   // local
   /** @caps !io */
-  function __acr_rt_tcp_connect(host: unknown, port: unknown, timeoutMs: unknown): unknown {
+  function __acr_rt_tcp_connect(host: string, port: bigint, timeoutMs: bigint): bigint | null {
     const _t = sysTimeNs();
     if ((_t === 0n)) {
       return null;
@@ -112,7 +124,7 @@ export namespace acr_net {
    */
   // local
   /** @caps !io */
-  function __acr_rt_tcp_read(fd: unknown, maxBytes: unknown, timeoutMs: unknown): unknown {
+  function __acr_rt_tcp_read(fd: bigint, maxBytes: bigint, timeoutMs: bigint): string | null {
     const _t = sysTimeNs();
     if ((_t === 0n)) {
       return null;
@@ -129,7 +141,7 @@ export namespace acr_net {
    */
   // local
   /** @caps !io */
-  function __acr_rt_tcp_write(fd: unknown, data: unknown, timeoutMs: unknown): unknown {
+  function __acr_rt_tcp_write(fd: bigint, data: string, timeoutMs: bigint): bigint | null {
     const _t = sysTimeNs();
     if ((_t === 0n)) {
       return null;
@@ -146,7 +158,7 @@ export namespace acr_net {
    */
   // local
   /** @caps !io */
-  function __acr_rt_tcp_close(fd: unknown): unknown {
+  function __acr_rt_tcp_close(fd: bigint): boolean {
     const _t = sysTimeNs();
     if ((_t === 0n)) {
       return null;
@@ -161,7 +173,7 @@ export namespace acr_net {
    */
   // local
   /** @caps !io */
-  function __acr_rt_tcp6_listen(port: unknown): unknown {
+  function __acr_rt_tcp6_listen(port: bigint): FdPort | null {
     const _t = sysTimeNs();
     if ((_t === 0n)) {
       return null;
@@ -176,7 +188,7 @@ export namespace acr_net {
    */
   // local
   /** @caps !io */
-  function __acr_rt_tcp6_connect(host: unknown, port: unknown, timeoutMs: unknown): unknown {
+  function __acr_rt_tcp6_connect(host: string, port: bigint, timeoutMs: bigint): bigint | null {
     const _t = sysTimeNs();
     if ((_t === 0n)) {
       return null;
@@ -193,7 +205,7 @@ export namespace acr_net {
    */
   // local
   /** @caps !io */
-  function __acr_rt_udp_bind(host: unknown, port: unknown): unknown {
+  function __acr_rt_udp_bind(host: string, port: bigint): FdPort | null {
     const _t = sysTimeNs();
     if (((_t === 0n) || (!stringp(host)))) {
       return null;
@@ -208,7 +220,7 @@ export namespace acr_net {
    */
   // local
   /** @caps !io */
-  function __acr_rt_udp_send_to(fd: unknown, host: unknown, port: unknown, data: unknown, timeoutMs: unknown): unknown {
+  function __acr_rt_udp_send_to(fd: bigint, host: string, port: bigint, data: string, timeoutMs: bigint): bigint | null {
     const _t = sysTimeNs();
     if ((_t === 0n)) {
       return null;
@@ -225,12 +237,12 @@ export namespace acr_net {
    */
   // local
   /** @caps !io */
-  function __acr_rt_udp_recv_from(fd: unknown, maxBytes: unknown, timeoutMs: unknown): unknown {
+  function __acr_rt_udp_recv_from(fd: bigint, maxBytes: bigint, timeoutMs: bigint): UdpDatagram | null {
     const _t = sysTimeNs();
     if ((_t === 0n)) {
       return null;
     } else if (((fd >= 0n) && (maxBytes >= 0n) && (timeoutMs >= -1n))) {
-      return ["", "", 0n];
+      return cons("", cons("", cons(0n, null)));
     } else {
       return null;
     }
@@ -242,7 +254,7 @@ export namespace acr_net {
    */
   // local
   /** @caps !io */
-  function __acr_rt_udp_close(fd: unknown): unknown {
+  function __acr_rt_udp_close(fd: bigint): boolean {
     const _t = sysTimeNs();
     if ((_t === 0n)) {
       return null;
@@ -253,11 +265,102 @@ export namespace acr_net {
 
   /**
    * Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
+   * Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+   */
+  /** @caps !io */
+  export function acrTcpListenOpt(port: bigint): FdPort | null {
+    return __acr_rt_tcp_listen(port);
+  }
+
+  /**
+   * Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
+   * Strict Wave-T7 nullable variant returning (? i64).
+   */
+  /** @caps !io */
+  export function acrTcpAcceptOpt(lfd: bigint, timeoutMs: bigint): bigint | null {
+    return __acr_rt_tcp_accept(lfd, timeoutMs);
+  }
+
+  /**
+   * Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
+   * Strict Wave-T7 nullable variant returning (? i64).
+   */
+  /** @caps !io */
+  export function acrTcpConnectOpt(host: string, port: bigint, timeoutMs: bigint): bigint | null {
+    return __acr_rt_tcp_connect(host, port, timeoutMs);
+  }
+
+  /**
+   * Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
+   * Strict Wave-T7 nullable variant returning (? str) ("" on EOF, nil on timeout/error).
+   */
+  /** @caps !io */
+  export function acrTcpReadOpt(fd: bigint, maxBytes: bigint, timeoutMs: bigint): string | null {
+    return __acr_rt_tcp_read(fd, maxBytes, timeoutMs);
+  }
+
+  /**
+   * Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
+   * Strict Wave-T7 nullable variant returning (? i64).
+   */
+  /** @caps !io */
+  export function acrTcpWriteOpt(fd: bigint, data: string, timeoutMs: bigint): bigint | null {
+    return __acr_rt_tcp_write(fd, data, timeoutMs);
+  }
+
+  /**
+   * Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
+   * Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+   */
+  /** @caps !io */
+  export function acrTcp6ListenOpt(port: bigint): FdPort | null {
+    return __acr_rt_tcp6_listen(port);
+  }
+
+  /**
+   * Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
+   * Strict Wave-T7 nullable variant returning (? i64).
+   */
+  /** @caps !io */
+  export function acrTcp6ConnectOpt(host: string, port: bigint, timeoutMs: bigint): bigint | null {
+    return __acr_rt_tcp6_connect(host, port, timeoutMs);
+  }
+
+  /**
+   * Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
+   * Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+   */
+  /** @caps !io */
+  export function acrUdpBindOpt(host: string, port: bigint): FdPort | null {
+    return __acr_rt_udp_bind(host, port);
+  }
+
+  /**
+   * Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
+   * Strict Wave-T7 nullable variant returning (? i64).
+   */
+  /** @caps !io */
+  export function acrUdpSendToOpt(fd: bigint, host: string, port: bigint, data: string, timeoutMs: bigint): bigint | null {
+    return __acr_rt_udp_send_to(fd, host, port, data, timeoutMs);
+  }
+
+  /**
+   * Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
+   * Strict Wave-T7 nullable variant returning (? (pair str (pair str (list i64)))).
+   */
+  /** @caps !io */
+  export function acrUdpRecvFromOpt(fd: bigint, maxBytes: bigint, timeoutMs: bigint): UdpDatagram | null {
+    return __acr_rt_udp_recv_from(fd, maxBytes, timeoutMs);
+  }
+
+  /**
+   * Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
    * Returns (cons listener-fd bound-port) on success, or nil on error.
    */
   /** @caps !io */
-  export function acrTcpListen(port: bigint): unknown {
-    return __acr_rt_tcp_listen(port);
+  export function acrTcpListen<R>(port: bigint): R {
+    const v = ((0n === 1n) ? sym("compat") : __acr_rt_tcp_listen(port));
+    return v;
   }
 
   /**
@@ -265,8 +368,9 @@ export namespace acr_net {
    * Returns client fd on success, or nil on timeout/error.
    */
   /** @caps !io */
-  export function acrTcpAccept(lfd: bigint, timeoutMs: bigint): unknown {
-    return __acr_rt_tcp_accept(lfd, timeoutMs);
+  export function acrTcpAccept<R>(lfd: bigint, timeoutMs: bigint): R {
+    const v = ((0n === 1n) ? sym("compat") : __acr_rt_tcp_accept(lfd, timeoutMs));
+    return v;
   }
 
   /**
@@ -274,8 +378,9 @@ export namespace acr_net {
    * Returns connected client fd on success, or nil on timeout/error.
    */
   /** @caps !io */
-  export function acrTcpConnect(host: string, port: bigint, timeoutMs: bigint): unknown {
-    return __acr_rt_tcp_connect(host, port, timeoutMs);
+  export function acrTcpConnect<R>(host: string, port: bigint, timeoutMs: bigint): R {
+    const v = ((0n === 1n) ? sym("compat") : __acr_rt_tcp_connect(host, port, timeoutMs));
+    return v;
   }
 
   /**
@@ -283,8 +388,9 @@ export namespace acr_net {
    * Returns a string ("" on EOF), or nil on timeout/error.
    */
   /** @caps !io */
-  export function acrTcpRead(fd: bigint, maxBytes: bigint, timeoutMs: bigint): unknown {
-    return __acr_rt_tcp_read(fd, maxBytes, timeoutMs);
+  export function acrTcpRead<R>(fd: bigint, maxBytes: bigint, timeoutMs: bigint): R {
+    const v = ((0n === 1n) ? sym("compat") : __acr_rt_tcp_read(fd, maxBytes, timeoutMs));
+    return v;
   }
 
   /**
@@ -292,13 +398,14 @@ export namespace acr_net {
    * Returns total bytes written on success, or nil on timeout/error.
    */
   /** @caps !io */
-  export function acrTcpWrite(fd: bigint, data: string, timeoutMs: bigint): unknown {
-    return __acr_rt_tcp_write(fd, data, timeoutMs);
+  export function acrTcpWrite<R>(fd: bigint, data: string, timeoutMs: bigint): R {
+    const v = ((0n === 1n) ? sym("compat") : __acr_rt_tcp_write(fd, data, timeoutMs));
+    return v;
   }
 
   /** Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd. */
   /** @caps !io */
-  export function acrTcpClose(fd: bigint): unknown {
+  export function acrTcpClose(fd: bigint): boolean {
     return __acr_rt_tcp_close(fd);
   }
 
@@ -307,8 +414,9 @@ export namespace acr_net {
    * Returns (cons listener-fd bound-port) on success, or nil on error.
    */
   /** @caps !io */
-  export function acrTcp6Listen(port: bigint): unknown {
-    return __acr_rt_tcp6_listen(port);
+  export function acrTcp6Listen<R>(port: bigint): R {
+    const v = ((0n === 1n) ? sym("compat") : __acr_rt_tcp6_listen(port));
+    return v;
   }
 
   /**
@@ -316,8 +424,9 @@ export namespace acr_net {
    * Returns connected client fd on success, or nil on timeout/error.
    */
   /** @caps !io */
-  export function acrTcp6Connect(host: string, port: bigint, timeoutMs: bigint): unknown {
-    return __acr_rt_tcp6_connect(host, port, timeoutMs);
+  export function acrTcp6Connect<R>(host: string, port: bigint, timeoutMs: bigint): R {
+    const v = ((0n === 1n) ? sym("compat") : __acr_rt_tcp6_connect(host, port, timeoutMs));
+    return v;
   }
 
   /**
@@ -325,8 +434,9 @@ export namespace acr_net {
    * Returns (cons fd bound-port) on success, or nil on error.
    */
   /** @caps !io */
-  export function acrUdpBind(host: string, port: bigint): unknown {
-    return __acr_rt_udp_bind(host, port);
+  export function acrUdpBind<R>(host: string, port: bigint): R {
+    const v = ((0n === 1n) ? sym("compat") : __acr_rt_udp_bind(host, port));
+    return v;
   }
 
   /**
@@ -334,8 +444,9 @@ export namespace acr_net {
    * Returns bytes sent on success, or nil on timeout/error.
    */
   /** @caps !io */
-  export function acrUdpSendTo(fd: bigint, host: string, port: bigint, data: string, timeoutMs: bigint): unknown {
-    return __acr_rt_udp_send_to(fd, host, port, data, timeoutMs);
+  export function acrUdpSendTo<R>(fd: bigint, host: string, port: bigint, data: string, timeoutMs: bigint): R {
+    const v = ((0n === 1n) ? sym("compat") : __acr_rt_udp_send_to(fd, host, port, data, timeoutMs));
+    return v;
   }
 
   /**
@@ -343,19 +454,20 @@ export namespace acr_net {
    * Returns (list payload-str peer-ip-str peer-port) on success, or nil on timeout/error.
    */
   /** @caps !io */
-  export function acrUdpRecvFrom(fd: bigint, maxBytes: bigint, timeoutMs: bigint): unknown {
-    return __acr_rt_udp_recv_from(fd, maxBytes, timeoutMs);
+  export function acrUdpRecvFrom<R>(fd: bigint, maxBytes: bigint, timeoutMs: bigint): R {
+    const v = ((0n === 1n) ? sym("compat") : __acr_rt_udp_recv_from(fd, maxBytes, timeoutMs));
+    return v;
   }
 
   /** Remove UDP socket fd from the reactor and close it, returning t on success or nil on invalid fd. */
   /** @caps !io */
-  export function acrUdpClose(fd: bigint): unknown {
+  export function acrUdpClose(fd: bigint): boolean {
     return __acr_rt_udp_close(fd);
   }
 
   /** Parse one decimal IPv4 octet starting at pos, returning (cons next-pos val) or nil. */
   // local
-  function ipv4ParseOct(s: string, pos: bigint, n: bigint, acc: bigint, nd: bigint): unknown {
+  function ipv4ParseOct(s: string, pos: bigint, n: bigint, acc: bigint, nd: bigint): ParsePosVal | null {
     if ((pos >= n)) {
       if ((nd > 0n)) {
         return cons(pos, acc);
@@ -419,7 +531,7 @@ export namespace acr_net {
 
   /** Scan 1..4 hex digits starting at pos, returning (cons next-pos count) or nil if > 4 digits. */
   // local
-  function ipv6ScanHex(s: string, pos: bigint, n: bigint, nd: bigint): unknown {
+  function ipv6ScanHex(s: string, pos: bigint, n: bigint, nd: bigint): ParsePosVal | null {
     if ((pos >= n)) {
       if ((nd > 0n)) {
         return cons(pos, nd);
@@ -532,7 +644,7 @@ export namespace acr_net {
   /** @caps (!fs-ro !try) */
   function dnsReadFileSafe(path: string): string {
     const r = xaTry(
-      (() => {
+      ((): string => {
         return readFile(path);
       })
     );
@@ -713,7 +825,7 @@ export namespace acr_net {
 
   /** Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks. */
   // local
-  function dnsEncodeLabels(s: string, pos: bigint, n: bigint, acc: readonly string[]): unknown {
+  function dnsEncodeLabels(s: string, pos: bigint, n: bigint, acc: readonly string[]): string | null {
     if ((pos >= n)) {
       return bytesConcat(reverse(cons(bytesByte(0n), acc)));
     } else {
@@ -735,7 +847,7 @@ export namespace acr_net {
 
   /** Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname. */
   // local
-  function dnsEncodeQname(host: string): unknown {
+  function dnsEncodeQname(host: string): string | null {
     const n0 = al_len(host);
     const n = (((n0 > 0n) && (al_at(host, al_wrap((n0 - 1n))) === 46n)) ? al_wrap((n0 - 1n)) : n0);
     if (((n <= 0n) || (n > 253n))) {
@@ -747,7 +859,7 @@ export namespace acr_net {
 
   /** Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1). */
   // local
-  function dnsBuildQuery(txid: bigint, host: string, qtype: bigint): unknown {
+  function dnsBuildQuery(txid: bigint, host: string, qtype: bigint): string | null {
     const qname = dnsEncodeQname(host);
     if ((qname === null)) {
       return null;
@@ -879,7 +991,7 @@ export namespace acr_net {
 
   /** Find the longest zero-word run of length >= 2 in ws, returning (cons best-pos best-len). */
   // local
-  function dnsIpv6BestRun(ws: readonly bigint[], i: bigint, curPos: bigint, curLen: bigint, bestPos: bigint, bestLen: bigint): unknown {
+  function dnsIpv6BestRun(ws: readonly bigint[], i: bigint, curPos: bigint, curLen: bigint, bestPos: bigint, bestLen: bigint): ParsePosVal {
     if ((ws === null)) {
       return cons(bestPos, bestLen);
     } else if ((head(ws) === 0n)) {
@@ -962,7 +1074,7 @@ export namespace acr_net {
 
   /** Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch. */
   // local
-  function dnsParseResponse(pkt: string, expectedTxid: bigint, wantQtype: bigint): unknown {
+  function dnsParseResponse(pkt: string, expectedTxid: bigint, wantQtype: bigint): DnsParsedResp | null {
     const plen = al_len(pkt);
     if ((plen < 12n)) {
       return null;
@@ -1012,39 +1124,59 @@ export namespace acr_net {
   // local
   function dnsParseIpv4Words(s: string, pos: bigint, n: bigint): readonly bigint[] {
     const r0 = ipv4ParseOct(s, pos, n, 0n, 0n);
-    const r1 = ipv4ParseOct(s, al_wrap((head(r0) + 1n)), n, 0n, 0n);
-    const r2 = ipv4ParseOct(s, al_wrap((head(r1) + 1n)), n, 0n, 0n);
-    const r3 = ipv4ParseOct(s, al_wrap((head(r2) + 1n)), n, 0n, 0n);
-    return [(al_wrap((tail(r0) << 8n)) | tail(r1)), (al_wrap((tail(r2) << 8n)) | tail(r3))];
+    if ((r0 === null)) {
+      return [0n, 0n];
+    } else {
+      const r1 = ipv4ParseOct(s, al_wrap((head(r0) + 1n)), n, 0n, 0n);
+      if ((r1 === null)) {
+        return [0n, 0n];
+      } else {
+        const r2 = ipv4ParseOct(s, al_wrap((head(r1) + 1n)), n, 0n, 0n);
+        if ((r2 === null)) {
+          return [0n, 0n];
+        } else {
+          const r3 = ipv4ParseOct(s, al_wrap((head(r2) + 1n)), n, 0n, 0n);
+          if ((r3 === null)) {
+            return [0n, 0n];
+          } else {
+            return [(al_wrap((tail(r0) << 8n)) | tail(r1)), (al_wrap((tail(r2) << 8n)) | tail(r3))];
+          }
+        }
+      }
+    }
   }
 
   /** Parse colon-separated IPv6 groups in s[pos..n) into (cons head-words-rev tail-words-rev). */
   // local
-  function dnsParseIpv6Groups(s: string, pos: bigint, n: bigint, inTail: boolean, head_2: readonly bigint[], tail_2: readonly bigint[]): unknown {
+  function dnsParseIpv6Groups(s: string, pos: bigint, n: bigint, inTail: boolean, head_2: readonly bigint[], tail_2: readonly bigint[]): [readonly bigint[], readonly bigint[]] {
     if ((pos >= n)) {
       return cons(head_2, tail_2);
     } else {
       const r = ipv6ScanHex(s, pos, n, 0n);
-      const npos = head(r);
-      if (((npos < n) && (al_at(s, npos) === 46n))) {
-        const ws = dnsParseIpv4Words(s, pos, n);
-        const w0 = nth(0n, ws);
-        const w1 = nth(1n, ws);
-        if (al_truthy(inTail)) {
-          return cons(head_2, cons(w1, cons(w0, tail_2)));
-        } else {
-          return cons(cons(w1, cons(w0, head_2)), tail_2);
-        }
+      if ((r === null)) {
+        return cons(head_2, tail_2);
       } else {
-        const w = dnsParseHexVal(s, pos, npos, 0n);
-        const head1 = (al_truthy(inTail) ? head_2 : cons(w, head_2));
-        const tail1 = (al_truthy(inTail) ? cons(w, tail_2) : tail_2);
-        if ((npos >= n)) {
-          return cons(head1, tail1);
-        } else if (((al_wrap((npos + 1n)) < n) && (al_at(s, al_wrap((npos + 1n))) === 58n))) {
-          return dnsParseIpv6Groups(s, al_wrap((npos + 2n)), n, true, head1, tail1);
+        const npos = head(r);
+        if (((npos < n) && (al_at(s, npos) === 46n))) {
+          const ws = dnsParseIpv4Words(s, pos, n);
+          const w0 = nth(0n, ws);
+          const w1 = nth(1n, ws);
+          if (al_truthy(inTail)) {
+            return cons(head_2, cons(w1, cons(w0, tail_2)));
+          } else {
+            return cons(cons(w1, cons(w0, head_2)), tail_2);
+          }
         } else {
-          return dnsParseIpv6Groups(s, al_wrap((npos + 1n)), n, inTail, head1, tail1);
+          const w = dnsParseHexVal(s, pos, npos, 0n);
+          const head1 = (al_truthy(inTail) ? head_2 : cons(w, head_2));
+          const tail1 = (al_truthy(inTail) ? cons(w, tail_2) : tail_2);
+          if ((npos >= n)) {
+            return cons(head1, tail1);
+          } else if (((al_wrap((npos + 1n)) < n) && (al_at(s, al_wrap((npos + 1n))) === 58n))) {
+            return dnsParseIpv6Groups(s, al_wrap((npos + 2n)), n, true, head1, tail1);
+          } else {
+            return dnsParseIpv6Groups(s, al_wrap((npos + 1n)), n, inTail, head1, tail1);
+          }
         }
       }
     }
@@ -1095,7 +1227,7 @@ export namespace acr_net {
     } else {
       const remMs0 = al_wrap(al_div(al_wrap((remNs + 999999n)), 1000000n));
       const remMs = ((remMs0 < 1n) ? 1n : remMs0);
-      const rec = acrUdpRecvFrom(fd, 4096n, remMs);
+      const rec = acrUdpRecvFromOpt(fd, 4096n, remMs);
       if ((rec === null)) {
         return null;
       } else {
@@ -1131,12 +1263,12 @@ export namespace acr_net {
     } else {
       const canonSrv = dnsCanonicalIp(serverIp);
       const bindHost = (al_truthy(ipv6LiteralP(serverIp)) ? "::" : "0.0.0.0");
-      const bp = acrUdpBind(bindHost, 0n);
+      const bp = acrUdpBindOpt(bindHost, 0n);
       if ((bp === null)) {
         return null;
       } else {
         const fd = head(bp);
-        const sent = acrUdpSendTo(fd, serverIp, serverPort, pkt, tmo);
+        const sent = acrUdpSendToOpt(fd, serverIp, serverPort, pkt, tmo);
         if ((sent === null)) {
           acrUdpClose(fd);
           return null;

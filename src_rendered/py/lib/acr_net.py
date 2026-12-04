@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 71 fns, 0 structs | 31 effectful]
+# [Alien pure view (python) | 81 fns, 0 structs | 41 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -40,13 +40,25 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_net
 
-# export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-dns-query-server, acr-dns-resolve
+# export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve
+
+# Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
+type AcrNet__FdPort = tuple[int, int]
+
+# UDP datagram list carrying payload string, peer IP string, and peer port integer.
+type AcrNet__UdpDatagram = tuple[str, tuple[str, list[int]]]
+
+# Numeric scanner result pairing next byte offset (or run start) with parsed value (or run length).
+type AcrNet__ParsePosVal = tuple[int, int]
+
+# Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings.
+type AcrNet__DnsParsedResp = tuple[str, list[str]]
 
 # Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_listen) port).
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
-def acr_net____acr_rt_tcp_listen(port):
+def acr_net____acr_rt_tcp_listen(port: int) -> AcrNet__FdPort | None:
     _t = sys_time_ns()
     if al_num_eq(_t, 0):
         return None
@@ -57,7 +69,7 @@ def acr_net____acr_rt_tcp_listen(port):
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
-def acr_net____acr_rt_tcp_accept(lfd, timeout_ms):
+def acr_net____acr_rt_tcp_accept(lfd: int, timeout_ms: int) -> int | None:
     _t = sys_time_ns()
     if al_num_eq(_t, 0):
         return None
@@ -70,7 +82,7 @@ def acr_net____acr_rt_tcp_accept(lfd, timeout_ms):
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
-def acr_net____acr_rt_tcp_connect(host, port, timeout_ms):
+def acr_net____acr_rt_tcp_connect(host: str, port: int, timeout_ms: int) -> int | None:
     _t = sys_time_ns()
     if al_num_eq(_t, 0):
         return None
@@ -83,7 +95,7 @@ def acr_net____acr_rt_tcp_connect(host, port, timeout_ms):
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
-def acr_net____acr_rt_tcp_read(fd, max_bytes, timeout_ms):
+def acr_net____acr_rt_tcp_read(fd: int, max_bytes: int, timeout_ms: int) -> str | None:
     _t = sys_time_ns()
     if al_num_eq(_t, 0):
         return None
@@ -96,7 +108,7 @@ def acr_net____acr_rt_tcp_read(fd, max_bytes, timeout_ms):
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
-def acr_net____acr_rt_tcp_write(fd, data, timeout_ms):
+def acr_net____acr_rt_tcp_write(fd: int, data: str, timeout_ms: int) -> int | None:
     _t = sys_time_ns()
     if al_num_eq(_t, 0):
         return None
@@ -109,7 +121,7 @@ def acr_net____acr_rt_tcp_write(fd, data, timeout_ms):
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
-def acr_net____acr_rt_tcp_close(fd):
+def acr_net____acr_rt_tcp_close(fd: int) -> bool:
     _t = sys_time_ns()
     if al_num_eq(_t, 0):
         return None
@@ -120,7 +132,7 @@ def acr_net____acr_rt_tcp_close(fd):
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
-def acr_net____acr_rt_tcp6_listen(port):
+def acr_net____acr_rt_tcp6_listen(port: int) -> AcrNet__FdPort | None:
     _t = sys_time_ns()
     if al_num_eq(_t, 0):
         return None
@@ -131,7 +143,7 @@ def acr_net____acr_rt_tcp6_listen(port):
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
-def acr_net____acr_rt_tcp6_connect(host, port, timeout_ms):
+def acr_net____acr_rt_tcp6_connect(host: str, port: int, timeout_ms: int) -> int | None:
     _t = sys_time_ns()
     if al_num_eq(_t, 0):
         return None
@@ -144,7 +156,7 @@ def acr_net____acr_rt_tcp6_connect(host, port, timeout_ms):
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
-def acr_net____acr_rt_udp_bind(host, port):
+def acr_net____acr_rt_udp_bind(host: str, port: int) -> AcrNet__FdPort | None:
     _t = sys_time_ns()
     if (al_num_eq(_t, 0) or (not stringp(host))):
         return None
@@ -155,7 +167,7 @@ def acr_net____acr_rt_udp_bind(host, port):
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
-def acr_net____acr_rt_udp_send_to(fd, host, port, data, timeout_ms):
+def acr_net____acr_rt_udp_send_to(fd: int, host: str, port: int, data: str, timeout_ms: int) -> int | None:
     _t = sys_time_ns()
     if al_num_eq(_t, 0):
         return None
@@ -168,12 +180,12 @@ def acr_net____acr_rt_udp_send_to(fd, host, port, data, timeout_ms):
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
-def acr_net____acr_rt_udp_recv_from(fd, max_bytes, timeout_ms):
+def acr_net____acr_rt_udp_recv_from(fd: int, max_bytes: int, timeout_ms: int) -> AcrNet__UdpDatagram | None:
     _t = sys_time_ns()
     if al_num_eq(_t, 0):
         return None
     elif ((fd >= 0) and (max_bytes >= 0) and (timeout_ms >= -1)):
-        return ["", "", 0]
+        return cons("", cons("", cons(0, None)))
     else:
         return None
 
@@ -181,7 +193,7 @@ def acr_net____acr_rt_udp_recv_from(fd, max_bytes, timeout_ms):
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !io
-def acr_net____acr_rt_udp_close(fd):
+def acr_net____acr_rt_udp_close(fd: int) -> bool:
     _t = sys_time_ns()
     if al_num_eq(_t, 0):
         return None
@@ -189,78 +201,156 @@ def acr_net____acr_rt_udp_close(fd):
         return al_bool((fd >= 0))
 
 # Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
+# Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+# !caps: !io
+def acr_net__acr_tcp_listen_opt(port: int) -> AcrNet__FdPort | None:
+    return acr_net____acr_rt_tcp_listen(port)
+
+# Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
+# Strict Wave-T7 nullable variant returning (? i64).
+# !caps: !io
+def acr_net__acr_tcp_accept_opt(lfd: int, timeout_ms: int) -> int | None:
+    return acr_net____acr_rt_tcp_accept(lfd, timeout_ms)
+
+# Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
+# Strict Wave-T7 nullable variant returning (? i64).
+# !caps: !io
+def acr_net__acr_tcp_connect_opt(host: str, port: int, timeout_ms: int) -> int | None:
+    return acr_net____acr_rt_tcp_connect(host, port, timeout_ms)
+
+# Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
+# Strict Wave-T7 nullable variant returning (? str) ("" on EOF, nil on timeout/error).
+# !caps: !io
+def acr_net__acr_tcp_read_opt(fd: int, max_bytes: int, timeout_ms: int) -> str | None:
+    return acr_net____acr_rt_tcp_read(fd, max_bytes, timeout_ms)
+
+# Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
+# Strict Wave-T7 nullable variant returning (? i64).
+# !caps: !io
+def acr_net__acr_tcp_write_opt(fd: int, data: str, timeout_ms: int) -> int | None:
+    return acr_net____acr_rt_tcp_write(fd, data, timeout_ms)
+
+# Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
+# Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+# !caps: !io
+def acr_net__acr_tcp6_listen_opt(port: int) -> AcrNet__FdPort | None:
+    return acr_net____acr_rt_tcp6_listen(port)
+
+# Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
+# Strict Wave-T7 nullable variant returning (? i64).
+# !caps: !io
+def acr_net__acr_tcp6_connect_opt(host: str, port: int, timeout_ms: int) -> int | None:
+    return acr_net____acr_rt_tcp6_connect(host, port, timeout_ms)
+
+# Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
+# Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+# !caps: !io
+def acr_net__acr_udp_bind_opt(host: str, port: int) -> AcrNet__FdPort | None:
+    return acr_net____acr_rt_udp_bind(host, port)
+
+# Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
+# Strict Wave-T7 nullable variant returning (? i64).
+# !caps: !io
+def acr_net__acr_udp_send_to_opt(fd: int, host: str, port: int, data: str, timeout_ms: int) -> int | None:
+    return acr_net____acr_rt_udp_send_to(fd, host, port, data, timeout_ms)
+
+# Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
+# Strict Wave-T7 nullable variant returning (? (pair str (pair str (list i64)))).
+# !caps: !io
+def acr_net__acr_udp_recv_from_opt(fd: int, max_bytes: int, timeout_ms: int) -> AcrNet__UdpDatagram | None:
+    return acr_net____acr_rt_udp_recv_from(fd, max_bytes, timeout_ms)
+
+# Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
 # Returns (cons listener-fd bound-port) on success, or nil on error.
 # !caps: !io
-def acr_net__acr_tcp_listen(port: int):
-    return acr_net____acr_rt_tcp_listen(port)
+def acr_net__acr_tcp_listen[R](port: int) -> R:
+    v = (sym("compat") if al_num_eq(0, 1) else acr_net____acr_rt_tcp_listen(port))
+    return v
 
 # Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
 # Returns client fd on success, or nil on timeout/error.
 # !caps: !io
-def acr_net__acr_tcp_accept(lfd: int, timeout_ms: int):
-    return acr_net____acr_rt_tcp_accept(lfd, timeout_ms)
+def acr_net__acr_tcp_accept[R](lfd: int, timeout_ms: int) -> R:
+    v = (sym("compat") if al_num_eq(0, 1) else acr_net____acr_rt_tcp_accept(lfd, timeout_ms))
+    return v
 
 # Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
 # Returns connected client fd on success, or nil on timeout/error.
 # !caps: !io
-def acr_net__acr_tcp_connect(host: str, port: int, timeout_ms: int):
-    return acr_net____acr_rt_tcp_connect(host, port, timeout_ms)
+def acr_net__acr_tcp_connect[R](host: str, port: int, timeout_ms: int) -> R:
+    v = (sym("compat") if al_num_eq(0, 1) else acr_net____acr_rt_tcp_connect(host, port, timeout_ms))
+    return v
 
 # Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
 # Returns a string ("" on EOF), or nil on timeout/error.
 # !caps: !io
-def acr_net__acr_tcp_read(fd: int, max_bytes: int, timeout_ms: int):
-    return acr_net____acr_rt_tcp_read(fd, max_bytes, timeout_ms)
+def acr_net__acr_tcp_read[R](fd: int, max_bytes: int, timeout_ms: int) -> R:
+    v = (sym("compat") if al_num_eq(0, 1) else acr_net____acr_rt_tcp_read(fd, max_bytes, timeout_ms))
+    return v
 
 # Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
 # Returns total bytes written on success, or nil on timeout/error.
 # !caps: !io
-def acr_net__acr_tcp_write(fd: int, data: str, timeout_ms: int):
-    return acr_net____acr_rt_tcp_write(fd, data, timeout_ms)
+def acr_net__acr_tcp_write[R](fd: int, data: str, timeout_ms: int) -> R:
+    v = (sym("compat") if al_num_eq(0, 1) else acr_net____acr_rt_tcp_write(fd, data, timeout_ms))
+    return v
 
 # Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
 # !caps: !io
-def acr_net__acr_tcp_close(fd: int):
+def acr_net__acr_tcp_close(fd: int) -> bool:
     return acr_net____acr_rt_tcp_close(fd)
 
 # Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
 # Returns (cons listener-fd bound-port) on success, or nil on error.
 # !caps: !io
-def acr_net__acr_tcp6_listen(port: int):
-    return acr_net____acr_rt_tcp6_listen(port)
+def acr_net__acr_tcp6_listen[R](port: int) -> R:
+    v = (sym("compat") if al_num_eq(0, 1) else acr_net____acr_rt_tcp6_listen(port))
+    return v
 
 # Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
 # Returns connected client fd on success, or nil on timeout/error.
 # !caps: !io
-def acr_net__acr_tcp6_connect(host: str, port: int, timeout_ms: int):
-    return acr_net____acr_rt_tcp6_connect(host, port, timeout_ms)
+def acr_net__acr_tcp6_connect[R](host: str, port: int, timeout_ms: int) -> R:
+    v = (sym("compat") if al_num_eq(0, 1) else acr_net____acr_rt_tcp6_connect(host, port, timeout_ms))
+    return v
 
 # Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
 # Returns (cons fd bound-port) on success, or nil on error.
 # !caps: !io
-def acr_net__acr_udp_bind(host: str, port: int):
-    return acr_net____acr_rt_udp_bind(host, port)
+def acr_net__acr_udp_bind[R](host: str, port: int) -> R:
+    v = (sym("compat") if al_num_eq(0, 1) else acr_net____acr_rt_udp_bind(host, port))
+    return v
 
 # Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
 # Returns bytes sent on success, or nil on timeout/error.
 # !caps: !io
-def acr_net__acr_udp_send_to(fd: int, host: str, port: int, data: str, timeout_ms: int):
-    return acr_net____acr_rt_udp_send_to(fd, host, port, data, timeout_ms)
+def acr_net__acr_udp_send_to[R](fd: int, host: str, port: int, data: str, timeout_ms: int) -> R:
+    v = (
+        sym("compat")
+        if al_num_eq(0, 1)
+        else acr_net____acr_rt_udp_send_to(fd, host, port, data, timeout_ms)
+    )
+    return v
 
 # Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
 # Returns (list payload-str peer-ip-str peer-port) on success, or nil on timeout/error.
 # !caps: !io
-def acr_net__acr_udp_recv_from(fd: int, max_bytes: int, timeout_ms: int):
-    return acr_net____acr_rt_udp_recv_from(fd, max_bytes, timeout_ms)
+def acr_net__acr_udp_recv_from[R](fd: int, max_bytes: int, timeout_ms: int) -> R:
+    v = (
+        sym("compat")
+        if al_num_eq(0, 1)
+        else acr_net____acr_rt_udp_recv_from(fd, max_bytes, timeout_ms)
+    )
+    return v
 
 # Remove UDP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
 # !caps: !io
-def acr_net__acr_udp_close(fd: int):
+def acr_net__acr_udp_close(fd: int) -> bool:
     return acr_net____acr_rt_udp_close(fd)
 
 # Parse one decimal IPv4 octet starting at pos, returning (cons next-pos val) or nil.
 # local
-def acr_net__ipv4_parse_oct(s: str, pos: int, n: int, acc: int, nd: int):
+def acr_net__ipv4_parse_oct(s: str, pos: int, n: int, acc: int, nd: int) -> AcrNet__ParsePosVal | None:
     if (pos >= n):
         if (nd > 0):
             return cons(pos, acc)
@@ -313,7 +403,7 @@ def acr_net__hex_digit_p(c: int) -> bool:
 
 # Scan 1..4 hex digits starting at pos, returning (cons next-pos count) or nil if > 4 digits.
 # local
-def acr_net__ipv6_scan_hex(s: str, pos: int, n: int, nd: int):
+def acr_net__ipv6_scan_hex(s: str, pos: int, n: int, nd: int) -> AcrNet__ParsePosVal | None:
     if (pos >= n):
         if (nd > 0):
             return cons(pos, nd)
@@ -562,7 +652,7 @@ def acr_net__dns_read_u16(pkt: str, off: int) -> int:
 
 # Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks.
 # local
-def acr_net__dns_encode_labels(s: str, pos: int, n: int, acc: list[str]):
+def acr_net__dns_encode_labels(s: str, pos: int, n: int, acc: list[str]) -> str | None:
     if (pos >= n):
         return bytes_concat(reverse(cons(bytes_byte(0), acc)))
     else:
@@ -580,7 +670,7 @@ def acr_net__dns_encode_labels(s: str, pos: int, n: int, acc: list[str]):
 
 # Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname.
 # local
-def acr_net__dns_encode_qname(host: str):
+def acr_net__dns_encode_qname(host: str) -> str | None:
     n0 = al_len(host)
     n = (al_wrap((n0 - 1)) if ((n0 > 0) and al_num_eq(al_at(host, al_wrap((n0 - 1))), 46)) else n0)
     if ((n <= 0) or (n > 253)):
@@ -590,7 +680,7 @@ def acr_net__dns_encode_qname(host: str):
 
 # Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1).
 # local
-def acr_net__dns_build_query(txid: int, host: str, qtype: int):
+def acr_net__dns_build_query(txid: int, host: str, qtype: int) -> str | None:
     qname = acr_net__dns_encode_qname(host)
     if (qname is None):
         return None
@@ -700,7 +790,7 @@ def acr_net__dns_ipv6_words(pkt: str, off: int, i: int, acc: list[int]) -> list[
 
 # Find the longest zero-word run of length >= 2 in ws, returning (cons best-pos best-len).
 # local
-def acr_net__dns_ipv6_best_run(ws: list[int], i: int, cur_pos: int, cur_len: int, best_pos: int, best_len: int):
+def acr_net__dns_ipv6_best_run(ws: list[int], i: int, cur_pos: int, cur_len: int, best_pos: int, best_len: int) -> AcrNet__ParsePosVal:
     if (ws is None):
         return cons(best_pos, best_len)
     elif al_num_eq(head(ws), 0):
@@ -766,7 +856,7 @@ def acr_net__dns_parse_answers(pkt: str, off: int, plen: int, rem: int, want_qty
 
 # Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
 # local
-def acr_net__dns_parse_response(pkt: str, expected_txid: int, want_qtype: int):
+def acr_net__dns_parse_response(pkt: str, expected_txid: int, want_qtype: int) -> AcrNet__DnsParsedResp | None:
     plen = al_len(pkt)
     if (plen < 12):
         return None
@@ -808,37 +898,52 @@ def acr_net__dns_prepend_zeros(n: int, acc: list[int]) -> list[int]:
 # local
 def acr_net__dns_parse_ipv4_words(s: str, pos: int, n: int) -> list[int]:
     r0 = acr_net__ipv4_parse_oct(s, pos, n, 0, 0)
-    r1 = acr_net__ipv4_parse_oct(s, al_wrap((head(r0) + 1)), n, 0, 0)
-    r2 = acr_net__ipv4_parse_oct(s, al_wrap((head(r1) + 1)), n, 0, 0)
-    r3 = acr_net__ipv4_parse_oct(s, al_wrap((head(r2) + 1)), n, 0, 0)
-    return [(al_wrap((tail(r0) << 8)) | tail(r1)), (al_wrap((tail(r2) << 8)) | tail(r3))]
+    if (r0 is None):
+        return [0, 0]
+    else:
+        r1 = acr_net__ipv4_parse_oct(s, al_wrap((head(r0) + 1)), n, 0, 0)
+        if (r1 is None):
+            return [0, 0]
+        else:
+            r2 = acr_net__ipv4_parse_oct(s, al_wrap((head(r1) + 1)), n, 0, 0)
+            if (r2 is None):
+                return [0, 0]
+            else:
+                r3 = acr_net__ipv4_parse_oct(s, al_wrap((head(r2) + 1)), n, 0, 0)
+                if (r3 is None):
+                    return [0, 0]
+                else:
+                    return [(al_wrap((tail(r0) << 8)) | tail(r1)), (al_wrap((tail(r2) << 8)) | tail(r3))]
 
 # Parse colon-separated IPv6 groups in s[pos..n) into (cons head-words-rev tail-words-rev).
 # local
-def acr_net__dns_parse_ipv6_groups(s: str, pos: int, n: int, in_tail: bool, head_2: list[int], tail_2: list[int]):
+def acr_net__dns_parse_ipv6_groups(s: str, pos: int, n: int, in_tail: bool, head_2: list[int], tail_2: list[int]) -> tuple[list[int], list[int]]:
     if (pos >= n):
         return cons(head_2, tail_2)
     else:
         r = acr_net__ipv6_scan_hex(s, pos, n, 0)
-        npos = head(r)
-        if ((npos < n) and al_num_eq(al_at(s, npos), 46)):
-            ws = acr_net__dns_parse_ipv4_words(s, pos, n)
-            w0 = nth(0, ws)
-            w1 = nth(1, ws)
-            if al_truthy(in_tail):
-                return cons(head_2, cons(w1, cons(w0, tail_2)))
-            else:
-                return cons(cons(w1, cons(w0, head_2)), tail_2)
+        if (r is None):
+            return cons(head_2, tail_2)
         else:
-            w = acr_net__dns_parse_hex_val(s, pos, npos, 0)
-            head1 = (head_2 if al_truthy(in_tail) else cons(w, head_2))
-            tail1 = (cons(w, tail_2) if al_truthy(in_tail) else tail_2)
-            if (npos >= n):
-                return cons(head1, tail1)
-            elif ((al_wrap((npos + 1)) < n) and al_num_eq(al_at(s, al_wrap((npos + 1))), 58)):
-                return acr_net__dns_parse_ipv6_groups(s, al_wrap((npos + 2)), n, True, head1, tail1)
+            npos = head(r)
+            if ((npos < n) and al_num_eq(al_at(s, npos), 46)):
+                ws = acr_net__dns_parse_ipv4_words(s, pos, n)
+                w0 = nth(0, ws)
+                w1 = nth(1, ws)
+                if al_truthy(in_tail):
+                    return cons(head_2, cons(w1, cons(w0, tail_2)))
+                else:
+                    return cons(cons(w1, cons(w0, head_2)), tail_2)
             else:
-                return acr_net__dns_parse_ipv6_groups(s, al_wrap((npos + 1)), n, in_tail, head1, tail1)
+                w = acr_net__dns_parse_hex_val(s, pos, npos, 0)
+                head1 = (head_2 if al_truthy(in_tail) else cons(w, head_2))
+                tail1 = (cons(w, tail_2) if al_truthy(in_tail) else tail_2)
+                if (npos >= n):
+                    return cons(head1, tail1)
+                elif ((al_wrap((npos + 1)) < n) and al_num_eq(al_at(s, al_wrap((npos + 1))), 58)):
+                    return acr_net__dns_parse_ipv6_groups(s, al_wrap((npos + 2)), n, True, head1, tail1)
+                else:
+                    return acr_net__dns_parse_ipv6_groups(s, al_wrap((npos + 1)), n, in_tail, head1, tail1)
 
 # Canonicalize a nameserver literal into the text rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 report for its
 # replies: dotted decimal without leading zeros for IPv4 ("localhost" as 127.0.0.1) and RFC-5952
@@ -882,7 +987,7 @@ def acr_net__dns_recv_loop(fd: int, txid: int, qtype: int, server_ip: str, serve
     else:
         rem_ms0 = al_wrap((al_wrap((rem_ns + 999999)) // 1000000))
         rem_ms = (1 if (rem_ms0 < 1) else rem_ms0)
-        rec = acr_net__acr_udp_recv_from(fd, 4096, rem_ms)
+        rec = acr_net__acr_udp_recv_from_opt(fd, 4096, rem_ms)
         if (rec is None):
             return None
         else:
@@ -911,12 +1016,12 @@ def acr_net__acr_dns_query_server(host: str, server_ip: str, server_port: int, q
     else:
         canon_srv = acr_net__dns_canonical_ip(server_ip)
         bind_host = ("::" if al_truthy(acr_net__ipv6_literal_p(server_ip)) else "0.0.0.0")
-        bp = acr_net__acr_udp_bind(bind_host, 0)
+        bp = acr_net__acr_udp_bind_opt(bind_host, 0)
         if (bp is None):
             return None
         else:
             fd = head(bp)
-            sent = acr_net__acr_udp_send_to(fd, server_ip, server_port, pkt, tmo)
+            sent = acr_net__acr_udp_send_to_opt(fd, server_ip, server_port, pkt, tmo)
             if (sent is None):
                 acr_net__acr_udp_close(fd)
                 return None

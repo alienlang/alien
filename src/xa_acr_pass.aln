@@ -51,9 +51,7 @@
 
 ;; Return t iff rt-name is a stock runtime routine forbidden under the ACR green-actor runtime.
 (def- xa-acr-p-forbidden-rt-p (nm)
-  (or (equal nm "rt_b_node_listen")
-      (equal nm "rt_b_node_connect")
-      (equal nm "rt_b_xa_jit_call")
+  (or (equal nm "rt_b_xa_jit_call")
       (equal nm "rt_b_xa_jit_sandbox")
       (equal nm "rt_b_xa_jit_sandbox_stats")
       (equal nm "rt_b_xa_jit_sandbox_isolated")
@@ -61,9 +59,7 @@
 
 ;; Return t iff lbl is a stock builtin-closure label forbidden under the ACR runtime.
 (def- xa-acr-p-forbidden-clo-p (lbl)
-  (or (equal lbl "rt_clo_node_listen")
-      (equal lbl "rt_clo_node_connect")
-      (equal lbl "rt_clo_xa_jit_call")
+  (or (equal lbl "rt_clo_xa_jit_call")
       (equal lbl "rt_clo_xa_jit_sandbox")
       (equal lbl "rt_clo_xa_jit_sandbox_stats")
       (equal lbl "rt_clo_xa_jit_sandbox_isolated")
@@ -71,9 +67,7 @@
 
 ;; Return t iff bare builtin name nm (after stripping __xa_b_) is forbidden under ACR.
 (def- xa-acr-p-forbidden-bare-p (nm)
-  (or (equal nm "node-listen")
-      (equal nm "node-connect")
-      (equal nm "xa-jit-call")
+  (or (equal nm "xa-jit-call")
       (equal nm "xa-jit-sandbox")
       (equal nm "xa-jit-sandbox-stats")
       (equal nm "xa-jit-sandbox-isolated")
@@ -125,6 +119,8 @@
     ((equal nm "rt_b_pmap_vec") "rt_acr_pmap_vec")
     ((equal nm "rt_b_pfold") "rt_acr_pfold")
     ((equal nm "rt_b_par_run") "rt_acr_par_run")
+    ((equal nm "rt_b_node_listen") "rt_acr_node_listen")
+    ((equal nm "rt_b_node_connect") "rt_acr_node_connect")
     (t nil)))
 
 ;; Map a stock actor or dirty-I/O h.clo.new target (bare, __xa_b_*, rt_b_*, or rt_clo_*) to __acr_b_*, or nil.
@@ -243,6 +239,12 @@
       ((or (equal s "par-run") (equal s "par_run") (equal s "__xa_par_run")
            (equal s "rt_b_par_run") (equal s "rt_clo_par_run"))
        "__acr_b_par_run")
+      ((or (equal s "node-listen") (equal s "node_listen")
+           (equal s "rt_b_node_listen") (equal s "rt_clo_node_listen"))
+       "__acr_b_node_listen")
+      ((or (equal s "node-connect") (equal s "node_connect")
+           (equal s "rt_b_node_connect") (equal s "rt_clo_node_connect"))
+       "__acr_b_node_connect")
       (t nil))))
 
 ;; Return t iff lbl is a stock actor or dirty-I/O rt_clo_* label replaced by rt_acr_clo_*.
@@ -285,7 +287,9 @@
       (equal lbl "rt_clo_pmap")
       (equal lbl "rt_clo_pmap_vec")
       (equal lbl "rt_clo_pfold")
-      (equal lbl "rt_clo_par_run")))
+      (equal lbl "rt_clo_par_run")
+      (equal lbl "rt_clo_node_listen")
+      (equal lbl "rt_clo_node_connect")))
 
 ;; Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
 (def- xa-acr-p-forbidden-hclo-p (nm user-fns)
@@ -989,7 +993,9 @@
     (xa-sb-put "__acr_b_pmap" (list "rt_acr_pmap" "rt_acr_clo_pmap" 2))
     (xa-sb-put "__acr_b_pmap_vec" (list "rt_acr_pmap_vec" "rt_acr_clo_pmap_vec" 2))
     (xa-sb-put "__acr_b_pfold" (list "rt_acr_pfold" "rt_acr_clo_pfold" 4))
-    (xa-sb-put "__acr_b_par_run" (list "rt_acr_par_run" "rt_acr_clo_par_run" 1))))
+    (xa-sb-put "__acr_b_par_run" (list "rt_acr_par_run" "rt_acr_clo_par_run" 1))
+    (xa-sb-put "__acr_b_node_listen" (list "rt_acr_node_listen" "rt_acr_clo_node_listen" 2))
+    (xa-sb-put "__acr_b_node_connect" (list "rt_acr_node_connect" "rt_acr_clo_node_connect" 3))))
 
 ;; Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
 (def- xa-acr-st-expect-audit-err (label forms) (!jit !io !try)
@@ -1076,10 +1082,15 @@
 ;; poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
 (def xa-acr-selftest-pass () (!jit !io !try)
   ;; 1. Unsupported feature rejections through real Stage 1 lowering
-  (xa-acr-st-expect-audit-err "node-listen" '((def f () (!net !actors) (node-listen 1 9000))))
   (xa-acr-st-expect-audit-err "mmap-file" '((def f () (!fs-ro) (mmap-file "/tmp/x"))))
   (xa-acr-st-expect-audit-err "xa-jit-call" '((def f () (!jit !io !try) (xa-jit-call '((def g () 1)) 'g nil))))
   (xa-acr-st-expect-audit-err "hclo-mmap-file" '((def f () (!fs-ro !dyn) (let ((g mmap-file)) g))))
+  ;; 1b. node-listen/node-connect must now be ACCEPTED (not rejected)
+  (let* ((nl-forms '((def f () (!net !actors) (node-listen 1 9000))))
+         (nl-s1 (xa-air-m4b-stage1-user nl-forms "all" t nil nil))
+         (nl-r (xa-try (lambda ()
+                  (xa-acr-audit-and-rewrite-mod (nth 4 nl-s1) (nth 2 nl-s1) (nth 6 nl-s1) t)))))
+    (xa-acr-st-assert (eq (at nl-r 0) 'ok) "node-listen should be accepted by acr-pass now"))
   ;; 2. Synthetic bclo-refs0 and lmod-data rejections
   (let* ((s-ok (xa-air-m4b-stage1-user '((def id (x) x)) "all" t nil nil))
          (r-bclo (xa-try (lambda ()

@@ -3087,6 +3087,175 @@ function xaAcrDioPoolRoutines(): unknown {
           sym("if"),
           [sym("=="), sym("op"), 19n],
           [sym("progn"), [sym("call-void"), "rt_acr_dio_exec_proc_wait", sym("job")], [sym("ret")]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("op"), 20n],
+          [
+            sym("let*"),
+            [
+              [sym("fd"), sym("i64"), sym("arg0")],
+              [sym("ip"), sym("i64"), sym("arg1")],
+              [sym("pi"), sym("i64"), sym("arg2")],
+              [sym("peer"), sym("i64"), sym("arg3")],
+              [sym("one"), sym("ptr"), [sym("alloca"), 4n]],
+              [sym("tv"), sym("ptr"), [sym("alloca"), 16n]],
+              [sym("sa"), sym("ptr"), [sym("alloca"), 16n]]
+            ],
+            [sym("store"), sym("i32"), sym("one"), 0n, [sym("trunc"), sym("i32"), 1n]],
+            [sym("sys-void"), sym("setsockopt"), sym("fd"), 6n, 1n, [sym("ptr->i64"), sym("one")], 4n],
+            [sym("store"), sym("i64"), sym("tv"), 0n, 10n],
+            [sym("store"), sym("i64"), sym("tv"), 8n, 0n],
+            [sym("sys-void"), sym("setsockopt"), sym("fd"), 1n, 20n, [sym("ptr->i64"), sym("tv")], 16n],
+            [sym("sys-void"), sym("setsockopt"), sym("fd"), 1n, 21n, [sym("ptr->i64"), sym("tv")], 16n],
+            [sym("memset"), sym("sa"), [sym("trunc"), sym("i8"), 0n], 16n],
+            [sym("store"), sym("i16"), sym("sa"), 0n, [sym("trunc"), sym("i16"), 2n]],
+            [sym("store"), sym("i8"), sym("sa"), 2n, [sym("trunc"), sym("i8"), [sym("shr"), sym("pi"), 8n]]],
+            [sym("store"), sym("i8"), sym("sa"), 3n, [sym("trunc"), sym("i8"), sym("pi")]],
+            [sym("store"), sym("i32"), sym("sa"), 4n, [sym("trunc"), sym("i32"), sym("ip")]],
+            [
+              sym("let"),
+              [[sym("crc"), sym("i64"), 0n]],
+              [
+                sym("while"),
+                [sym("=="), 1n, 1n],
+                [
+                  sym("set!"),
+                  sym("crc"),
+                  [sym("sys"), sym("connect"), sym("fd"), [sym("ptr->i64"), sym("sa")], 16n]
+                ],
+                [sym("if"), [sym("=="), sym("crc"), -4n], [sym("continue")]],
+                [
+                  sym("if"),
+                  [sym("<"), sym("crc"), 0n],
+                  [
+                    sym("progn"),
+                    [sym("sys-void"), sym("close"), sym("fd")],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 1n],
+                    [sym("ret")]
+                  ]
+                ],
+                [sym("break")]
+              ],
+              [
+                sym("let"),
+                [[sym("hrc"), sym("i64"), [sym("call"), "rt_w2p_nsec_client_hs", sym("fd")]]],
+                [
+                  sym("if"),
+                  [sym("!="), sym("hrc"), 1n],
+                  [
+                    sym("progn"),
+                    [sym("sys-void"), sym("close"), sym("fd")],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 2n],
+                    [sym("ret")]
+                  ]
+                ]
+              ],
+              [sym("call-void"), "rt_spin_lock", [sym("+"), sym("peer"), 16n]],
+              [
+                sym("let"),
+                [[sym("old_fd"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("peer")], 8n]]],
+                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("peer")], 8n, sym("fd")],
+                [sym("if"), [sym(">="), sym("old_fd"), 0n], [sym("sys-void"), sym("close"), sym("old_fd")]]
+              ],
+              [sym("call-void"), "rt_spin_unlock", [sym("+"), sym("peer"), 16n]],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 0n],
+              [sym("ret")]
+            ]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("op"), 21n],
+          [
+            sym("let*"),
+            [
+              [sym("peer"), sym("i64"), sym("arg0")],
+              [sym("enc"), sym("i64"), sym("arg1")],
+              [sym("plen"), sym("i64"), sym("arg2")],
+              [sym("raw_pid"), sym("i64"), sym("arg3")],
+              [sym("hdr_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16n]]],
+              [sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]
+            ],
+            [
+              sym("if"),
+              [sym("<"), sym("now"), 0n],
+              [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 1n], [sym("ret")]]
+            ],
+            [
+              sym("let"),
+              [[sym("dl"), sym("i64"), [sym("+"), sym("now"), 999999999n]]],
+              [
+                sym("if"),
+                [sym("!="), [sym("call"), "rt_w2p_tcp_lock_until", [sym("+"), sym("peer"), 16n], sym("dl")], 0n],
+                [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 1n], [sym("ret")]]
+              ],
+              [
+                sym("let"),
+                [[sym("fd"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("peer")], 8n]]],
+                [
+                  sym("if"),
+                  [sym("<"), sym("fd"), 0n],
+                  [
+                    sym("progn"),
+                    [sym("call-void"), "rt_spin_unlock", [sym("+"), sym("peer"), 16n]],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 1n],
+                    [sym("ret")]
+                  ]
+                ],
+                [
+                  sym("store"),
+                  sym("i32"),
+                  [sym("i64->ptr"), sym("hdr_i")],
+                  0n,
+                  [sym("trunc"), sym("i32"), sym("plen")]
+                ],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("hdr_i")], 4n, sym("raw_pid")],
+                [
+                  sym("let*"),
+                  [
+                    [
+                      sym("ok1"),
+                      sym("i64"),
+                      [sym("call"), "rt_w2p_tcp_write_until", sym("fd"), sym("hdr_i"), 12n, sym("dl")]
+                    ],
+                    [
+                      sym("ok2"),
+                      sym("i64"),
+                      [
+                        sym("if"),
+                        [sym("=="), sym("ok1"), 0n],
+                        [
+                          sym("call"),
+                          "rt_w2p_tcp_write_until",
+                          sym("fd"),
+                          [sym("+"), sym("enc"), 24n],
+                          sym("plen"),
+                          sym("dl")
+                        ],
+                        -1n
+                      ]
+                    ]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("or"), [sym("!="), sym("ok1"), 0n], [sym("<"), sym("ok2"), 0n]],
+                    [
+                      sym("progn"),
+                      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("peer")], 8n, -1n],
+                      [sym("sys-void"), sym("close"), sym("fd")],
+                      [sym("call-void"), "rt_spin_unlock", [sym("+"), sym("peer"), 16n]],
+                      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 1n],
+                      [sym("ret")]
+                    ]
+                  ],
+                  [sym("call-void"), "rt_spin_unlock", [sym("+"), sym("peer"), 16n]],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 0n],
+                  [sym("ret")]
+                ]
+              ]
+            ]
+          ]
         ]
       ]
     ],

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 71 fns, 0 structs | 31 effectful]
+// [Alien pure view (go) | 81 fns, 0 structs | 41 effectful]
 package acr_net
 
 // Alien semantics helpers used below
@@ -125,13 +125,25 @@ func alTail(x any) any { return x.(AlPair).Tail }
 
 // module acr_net
 
-// export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-dns-query-server, acr-dns-resolve
+// export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve
+
+// Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
+type FdPort = struct{ Head int64; Tail int64 }
+
+// UDP datagram list carrying payload string, peer IP string, and peer port integer.
+type UdpDatagram = struct{ Head string; Tail struct{ Head string; Tail []int64 } }
+
+// Numeric scanner result pairing next byte offset (or run start) with parsed value (or run length).
+type ParsePosVal = struct{ Head int64; Tail int64 }
+
+// Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings.
+type DnsParsedResp = struct{ Head AlSym; Tail []string }
 
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_listen) port).
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
-func __acr_rt_tcp_listen(port any) any {
+func __acr_rt_tcp_listen(port int64) *FdPort {
 	_t := sysTimeNs()
 	if (_t == 0) {
 		return nil
@@ -144,7 +156,7 @@ func __acr_rt_tcp_listen(port any) any {
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
-func __acr_rt_tcp_accept(lfd any, timeoutMs any) any {
+func __acr_rt_tcp_accept(lfd int64, timeoutMs int64) *int64 {
 	_t := sysTimeNs()
 	if (_t == 0) {
 		return nil
@@ -159,7 +171,7 @@ func __acr_rt_tcp_accept(lfd any, timeoutMs any) any {
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
-func __acr_rt_tcp_connect(host any, port any, timeoutMs any) any {
+func __acr_rt_tcp_connect(host string, port int64, timeoutMs int64) *int64 {
 	_t := sysTimeNs()
 	if (_t == 0) {
 		return nil
@@ -174,7 +186,7 @@ func __acr_rt_tcp_connect(host any, port any, timeoutMs any) any {
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
-func __acr_rt_tcp_read(fd any, maxBytes any, timeoutMs any) any {
+func __acr_rt_tcp_read(fd int64, maxBytes int64, timeoutMs int64) *string {
 	_t := sysTimeNs()
 	if (_t == 0) {
 		return nil
@@ -189,7 +201,7 @@ func __acr_rt_tcp_read(fd any, maxBytes any, timeoutMs any) any {
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
-func __acr_rt_tcp_write(fd any, data any, timeoutMs any) any {
+func __acr_rt_tcp_write(fd int64, data string, timeoutMs int64) *int64 {
 	_t := sysTimeNs()
 	if (_t == 0) {
 		return nil
@@ -204,7 +216,7 @@ func __acr_rt_tcp_write(fd any, data any, timeoutMs any) any {
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
-func __acr_rt_tcp_close(fd any) any {
+func __acr_rt_tcp_close(fd int64) bool {
 	_t := sysTimeNs()
 	if (_t == 0) {
 		return nil
@@ -217,7 +229,7 @@ func __acr_rt_tcp_close(fd any) any {
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
-func __acr_rt_tcp6_listen(port any) any {
+func __acr_rt_tcp6_listen(port int64) *FdPort {
 	_t := sysTimeNs()
 	if (_t == 0) {
 		return nil
@@ -230,7 +242,7 @@ func __acr_rt_tcp6_listen(port any) any {
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
-func __acr_rt_tcp6_connect(host any, port any, timeoutMs any) any {
+func __acr_rt_tcp6_connect(host string, port int64, timeoutMs int64) *int64 {
 	_t := sysTimeNs()
 	if (_t == 0) {
 		return nil
@@ -245,7 +257,7 @@ func __acr_rt_tcp6_connect(host any, port any, timeoutMs any) any {
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
-func __acr_rt_udp_bind(host any, port any) any {
+func __acr_rt_udp_bind(host string, port int64) *FdPort {
 	_t := sysTimeNs()
 	if ((_t == 0) || (!stringp(host))) {
 		return nil
@@ -258,7 +270,7 @@ func __acr_rt_udp_bind(host any, port any) any {
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
-func __acr_rt_udp_send_to(fd any, host any, port any, data any, timeoutMs any) any {
+func __acr_rt_udp_send_to(fd int64, host string, port int64, data string, timeoutMs int64) *int64 {
 	_t := sysTimeNs()
 	if (_t == 0) {
 		return nil
@@ -273,12 +285,12 @@ func __acr_rt_udp_send_to(fd any, host any, port any, data any, timeoutMs any) a
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
-func __acr_rt_udp_recv_from(fd any, maxBytes any, timeoutMs any) any {
+func __acr_rt_udp_recv_from(fd int64, maxBytes int64, timeoutMs int64) *UdpDatagram {
 	_t := sysTimeNs()
 	if (_t == 0) {
 		return nil
 	} else if ((fd >= 0) && (maxBytes >= 0) && (timeoutMs >= -1)) {
-		return []any{"", "", 0}
+		return alCons("", alCons("", alCons(0, nil)))
 	} else {
 		return nil
 	}
@@ -288,7 +300,7 @@ func __acr_rt_udp_recv_from(fd any, maxBytes any, timeoutMs any) any {
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // !caps: !io
-func __acr_rt_udp_close(fd any) any {
+func __acr_rt_udp_close(fd int64) bool {
 	_t := sysTimeNs()
 	if (_t == 0) {
 		return nil
@@ -298,95 +310,175 @@ func __acr_rt_udp_close(fd any) any {
 }
 
 // Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
+// Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+// !caps: !io
+func acrTcpListenOpt(port int64) *FdPort {
+	return __acr_rt_tcp_listen(port)
+}
+
+// Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
+// Strict Wave-T7 nullable variant returning (? i64).
+// !caps: !io
+func acrTcpAcceptOpt(lfd int64, timeoutMs int64) *int64 {
+	return __acr_rt_tcp_accept(lfd, timeoutMs)
+}
+
+// Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
+// Strict Wave-T7 nullable variant returning (? i64).
+// !caps: !io
+func acrTcpConnectOpt(host string, port int64, timeoutMs int64) *int64 {
+	return __acr_rt_tcp_connect(host, port, timeoutMs)
+}
+
+// Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
+// Strict Wave-T7 nullable variant returning (? str) ("" on EOF, nil on timeout/error).
+// !caps: !io
+func acrTcpReadOpt(fd int64, maxBytes int64, timeoutMs int64) *string {
+	return __acr_rt_tcp_read(fd, maxBytes, timeoutMs)
+}
+
+// Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
+// Strict Wave-T7 nullable variant returning (? i64).
+// !caps: !io
+func acrTcpWriteOpt(fd int64, data string, timeoutMs int64) *int64 {
+	return __acr_rt_tcp_write(fd, data, timeoutMs)
+}
+
+// Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
+// Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+// !caps: !io
+func acrTcp6ListenOpt(port int64) *FdPort {
+	return __acr_rt_tcp6_listen(port)
+}
+
+// Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
+// Strict Wave-T7 nullable variant returning (? i64).
+// !caps: !io
+func acrTcp6ConnectOpt(host string, port int64, timeoutMs int64) *int64 {
+	return __acr_rt_tcp6_connect(host, port, timeoutMs)
+}
+
+// Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
+// Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+// !caps: !io
+func acrUdpBindOpt(host string, port int64) *FdPort {
+	return __acr_rt_udp_bind(host, port)
+}
+
+// Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
+// Strict Wave-T7 nullable variant returning (? i64).
+// !caps: !io
+func acrUdpSendToOpt(fd int64, host string, port int64, data string, timeoutMs int64) *int64 {
+	return __acr_rt_udp_send_to(fd, host, port, data, timeoutMs)
+}
+
+// Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
+// Strict Wave-T7 nullable variant returning (? (pair str (pair str (list i64)))).
+// !caps: !io
+func acrUdpRecvFromOpt(fd int64, maxBytes int64, timeoutMs int64) *UdpDatagram {
+	return __acr_rt_udp_recv_from(fd, maxBytes, timeoutMs)
+}
+
+// Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
 // Returns (cons listener-fd bound-port) on success, or nil on error.
 // !caps: !io
-func acrTcpListen(port int64) any {
-	return __acr_rt_tcp_listen(port)
+func acrTcpListen[R any](port int64) R {
+	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp_listen(port) }()
+	return v
 }
 
 // Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
 // Returns client fd on success, or nil on timeout/error.
 // !caps: !io
-func acrTcpAccept(lfd int64, timeoutMs int64) any {
-	return __acr_rt_tcp_accept(lfd, timeoutMs)
+func acrTcpAccept[R any](lfd int64, timeoutMs int64) R {
+	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp_accept(lfd, timeoutMs) }()
+	return v
 }
 
 // Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
 // Returns connected client fd on success, or nil on timeout/error.
 // !caps: !io
-func acrTcpConnect(host string, port int64, timeoutMs int64) any {
-	return __acr_rt_tcp_connect(host, port, timeoutMs)
+func acrTcpConnect[R any](host string, port int64, timeoutMs int64) R {
+	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp_connect(host, port, timeoutMs) }()
+	return v
 }
 
 // Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
 // Returns a string ("" on EOF), or nil on timeout/error.
 // !caps: !io
-func acrTcpRead(fd int64, maxBytes int64, timeoutMs int64) any {
-	return __acr_rt_tcp_read(fd, maxBytes, timeoutMs)
+func acrTcpRead[R any](fd int64, maxBytes int64, timeoutMs int64) R {
+	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp_read(fd, maxBytes, timeoutMs) }()
+	return v
 }
 
 // Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
 // Returns total bytes written on success, or nil on timeout/error.
 // !caps: !io
-func acrTcpWrite(fd int64, data string, timeoutMs int64) any {
-	return __acr_rt_tcp_write(fd, data, timeoutMs)
+func acrTcpWrite[R any](fd int64, data string, timeoutMs int64) R {
+	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp_write(fd, data, timeoutMs) }()
+	return v
 }
 
 // Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
 // !caps: !io
-func acrTcpClose(fd int64) any {
+func acrTcpClose(fd int64) bool {
 	return __acr_rt_tcp_close(fd)
 }
 
 // Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
 // Returns (cons listener-fd bound-port) on success, or nil on error.
 // !caps: !io
-func acrTcp6Listen(port int64) any {
-	return __acr_rt_tcp6_listen(port)
+func acrTcp6Listen[R any](port int64) R {
+	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp6_listen(port) }()
+	return v
 }
 
 // Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
 // Returns connected client fd on success, or nil on timeout/error.
 // !caps: !io
-func acrTcp6Connect(host string, port int64, timeoutMs int64) any {
-	return __acr_rt_tcp6_connect(host, port, timeoutMs)
+func acrTcp6Connect[R any](host string, port int64, timeoutMs int64) R {
+	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_tcp6_connect(host, port, timeoutMs) }()
+	return v
 }
 
 // Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
 // Returns (cons fd bound-port) on success, or nil on error.
 // !caps: !io
-func acrUdpBind(host string, port int64) any {
-	return __acr_rt_udp_bind(host, port)
+func acrUdpBind[R any](host string, port int64) R {
+	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_udp_bind(host, port) }()
+	return v
 }
 
 // Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
 // Returns bytes sent on success, or nil on timeout/error.
 // !caps: !io
-func acrUdpSendTo(fd int64, host string, port int64, data string, timeoutMs int64) any {
-	return __acr_rt_udp_send_to(fd, host, port, data, timeoutMs)
+func acrUdpSendTo[R any](fd int64, host string, port int64, data string, timeoutMs int64) R {
+	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_udp_send_to(fd, host, port, data, timeoutMs) }()
+	return v
 }
 
 // Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
 // Returns (list payload-str peer-ip-str peer-port) on success, or nil on timeout/error.
 // !caps: !io
-func acrUdpRecvFrom(fd int64, maxBytes int64, timeoutMs int64) any {
-	return __acr_rt_udp_recv_from(fd, maxBytes, timeoutMs)
+func acrUdpRecvFrom[R any](fd int64, maxBytes int64, timeoutMs int64) R {
+	v := func() any { if (0 == 1) { return alSym("compat") }; return __acr_rt_udp_recv_from(fd, maxBytes, timeoutMs) }()
+	return v
 }
 
 // Remove UDP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
 // !caps: !io
-func acrUdpClose(fd int64) any {
+func acrUdpClose(fd int64) bool {
 	return __acr_rt_udp_close(fd)
 }
 
 // Parse one decimal IPv4 octet starting at pos, returning (cons next-pos val) or nil.
 // local
-func ipv4ParseOct(s string, pos int64, n int64, acc int64, nd int64) any {
+func ipv4ParseOct(s string, pos int64, n int64, acc int64, nd int64) *ParsePosVal {
 	if (pos >= n) {
 		if (nd > 0) {
 			return alCons(pos, acc)
 		} else {
-			return nil
+			panic("non-exhaustive")
 		}
 	} else {
 		c := alAt(s, pos)
@@ -442,12 +534,12 @@ func hexDigitP(c int64) bool {
 
 // Scan 1..4 hex digits starting at pos, returning (cons next-pos count) or nil if > 4 digits.
 // local
-func ipv6ScanHex(s string, pos int64, n int64, nd int64) any {
+func ipv6ScanHex(s string, pos int64, n int64, nd int64) *ParsePosVal {
 	if (pos >= n) {
 		if (nd > 0) {
 			return alCons(pos, nd)
 		} else {
-			return nil
+			panic("non-exhaustive")
 		}
 	} else if alTruthy(hexDigitP(alAt(s, pos))) {
 		if (nd >= 4) {
@@ -558,7 +650,7 @@ func ipv4Octets(s string, pos int64, n int64, acc []int64) []int64 {
 // !caps: (!fs-ro !try)
 func dnsReadFileSafe(path string) string {
 	r := xaTry(
-		func() any {
+		func() string {
 			return readFile(path)
 		},
 	)
@@ -739,7 +831,7 @@ func dnsReadU16(pkt string, off int64) int64 {
 
 // Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks.
 // local
-func dnsEncodeLabels(s string, pos int64, n int64, acc []string) any {
+func dnsEncodeLabels(s string, pos int64, n int64, acc []string) *string {
 	if (pos >= n) {
 		return bytesConcat(reverse(alCons(bytesByte(0), acc)))
 	} else {
@@ -761,7 +853,7 @@ func dnsEncodeLabels(s string, pos int64, n int64, acc []string) any {
 
 // Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname.
 // local
-func dnsEncodeQname(host string) any {
+func dnsEncodeQname(host string) *string {
 	n0 := alLen(host)
 	n := func() any { if ((n0 > 0) && (alAt(host, alWrap((n0 - 1))) == 46)) { return alWrap((n0 - 1)) }; return n0 }()
 	if ((n <= 0) || (n > 253)) {
@@ -773,7 +865,7 @@ func dnsEncodeQname(host string) any {
 
 // Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1).
 // local
-func dnsBuildQuery(txid int64, host string, qtype int64) any {
+func dnsBuildQuery(txid int64, host string, qtype int64) *string {
 	qname := dnsEncodeQname(host)
 	if (qname == nil) {
 		return nil
@@ -910,7 +1002,7 @@ func dnsIpv6Words(pkt string, off int64, i int64, acc []int64) []int64 {
 
 // Find the longest zero-word run of length >= 2 in ws, returning (cons best-pos best-len).
 // local
-func dnsIpv6BestRun(ws []int64, i int64, curPos int64, curLen int64, bestPos int64, bestLen int64) any {
+func dnsIpv6BestRun(ws []int64, i int64, curPos int64, curLen int64, bestPos int64, bestLen int64) ParsePosVal {
 	if (ws == nil) {
 		return alCons(bestPos, bestLen)
 	} else if (alHead(ws) == 0) {
@@ -998,7 +1090,7 @@ func dnsParseAnswers(pkt string, off int64, plen int64, rem int64, wantQtype int
 
 // Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
 // local
-func dnsParseResponse(pkt string, expectedTxid int64, wantQtype int64) any {
+func dnsParseResponse(pkt string, expectedTxid int64, wantQtype int64) *DnsParsedResp {
 	plen := alLen(pkt)
 	if (plen < 12) {
 		return nil
@@ -1056,39 +1148,59 @@ func dnsPrependZeros(n int64, acc []int64) []int64 {
 // local
 func dnsParseIpv4Words(s string, pos int64, n int64) []int64 {
 	r0 := ipv4ParseOct(s, pos, n, 0, 0)
-	r1 := ipv4ParseOct(s, alWrap((alHead(r0) + 1)), n, 0, 0)
-	r2 := ipv4ParseOct(s, alWrap((alHead(r1) + 1)), n, 0, 0)
-	r3 := ipv4ParseOct(s, alWrap((alHead(r2) + 1)), n, 0, 0)
-	return []any{(alWrap(alShl(alTail(r0), 8)) | alTail(r1)), (alWrap(alShl(alTail(r2), 8)) | alTail(r3))}
+	if (r0 == nil) {
+		return []any{0, 0}
+	} else {
+		r1 := ipv4ParseOct(s, alWrap((alHead(r0) + 1)), n, 0, 0)
+		if (r1 == nil) {
+			return []any{0, 0}
+		} else {
+			r2 := ipv4ParseOct(s, alWrap((alHead(r1) + 1)), n, 0, 0)
+			if (r2 == nil) {
+				return []any{0, 0}
+			} else {
+				r3 := ipv4ParseOct(s, alWrap((alHead(r2) + 1)), n, 0, 0)
+				if (r3 == nil) {
+					return []any{0, 0}
+				} else {
+					return []any{(alWrap(alShl(alTail(r0), 8)) | alTail(r1)), (alWrap(alShl(alTail(r2), 8)) | alTail(r3))}
+				}
+			}
+		}
+	}
 }
 
 // Parse colon-separated IPv6 groups in s[pos..n) into (cons head-words-rev tail-words-rev).
 // local
-func dnsParseIpv6Groups(s string, pos int64, n int64, inTail bool, head []int64, tail []int64) any {
+func dnsParseIpv6Groups(s string, pos int64, n int64, inTail bool, head []int64, tail []int64) struct{ Head []int64; Tail []int64 } {
 	if (pos >= n) {
 		return alCons(head, tail)
 	} else {
 		r := ipv6ScanHex(s, pos, n, 0)
-		npos := alHead(r)
-		if ((npos < n) && (alAt(s, npos) == 46)) {
-			ws := dnsParseIpv4Words(s, pos, n)
-			w0 := nth(0, ws)
-			w1 := nth(1, ws)
-			if alTruthy(inTail) {
-				return alCons(head, alCons(w1, alCons(w0, tail)))
-			} else {
-				return alCons(alCons(w1, alCons(w0, head)), tail)
-			}
+		if (r == nil) {
+			return alCons(head, tail)
 		} else {
-			w := dnsParseHexVal(s, pos, npos, 0)
-			head1 := func() any { if alTruthy(inTail) { return head }; return alCons(w, head) }()
-			tail1 := func() any { if alTruthy(inTail) { return alCons(w, tail) }; return tail }()
-			if (npos >= n) {
-				return alCons(head1, tail1)
-			} else if ((alWrap((npos + 1)) < n) && (alAt(s, alWrap((npos + 1))) == 58)) {
-				return dnsParseIpv6Groups(s, alWrap((npos + 2)), n, true, head1, tail1)
+			npos := alHead(r)
+			if ((npos < n) && (alAt(s, npos) == 46)) {
+				ws := dnsParseIpv4Words(s, pos, n)
+				w0 := nth(0, ws)
+				w1 := nth(1, ws)
+				if alTruthy(inTail) {
+					return alCons(head, alCons(w1, alCons(w0, tail)))
+				} else {
+					return alCons(alCons(w1, alCons(w0, head)), tail)
+				}
 			} else {
-				return dnsParseIpv6Groups(s, alWrap((npos + 1)), n, inTail, head1, tail1)
+				w := dnsParseHexVal(s, pos, npos, 0)
+				head1 := func() any { if alTruthy(inTail) { return head }; return alCons(w, head) }()
+				tail1 := func() any { if alTruthy(inTail) { return alCons(w, tail) }; return tail }()
+				if (npos >= n) {
+					return alCons(head1, tail1)
+				} else if ((alWrap((npos + 1)) < n) && (alAt(s, alWrap((npos + 1))) == 58)) {
+					return dnsParseIpv6Groups(s, alWrap((npos + 2)), n, true, head1, tail1)
+				} else {
+					return dnsParseIpv6Groups(s, alWrap((npos + 1)), n, inTail, head1, tail1)
+				}
 			}
 		}
 	}
@@ -1131,7 +1243,7 @@ func dnsRecvLoop(fd int64, txid int64, qtype int64, serverIp string, serverPort 
 	} else {
 		remMs0 := alWrap(alDiv(alWrap((remNs + 999999)), 1000000))
 		remMs := func() any { if (remMs0 < 1) { return 1 }; return remMs0 }()
-		rec := acrUdpRecvFrom(fd, 4096, remMs)
+		rec := acrUdpRecvFromOpt(fd, 4096, remMs)
 		if (rec == nil) {
 			return nil
 		} else {
@@ -1165,12 +1277,12 @@ func acrDnsQueryServer(host string, serverIp string, serverPort int64, qtype int
 	} else {
 		canonSrv := dnsCanonicalIp(serverIp)
 		bindHost := func() any { if alTruthy(ipv6LiteralP(serverIp)) { return "::" }; return "0.0.0.0" }()
-		bp := acrUdpBind(bindHost, 0)
+		bp := acrUdpBindOpt(bindHost, 0)
 		if (bp == nil) {
 			return nil
 		} else {
 			fd := alHead(bp)
-			sent := acrUdpSendTo(fd, serverIp, serverPort, pkt, tmo)
+			sent := acrUdpSendToOpt(fd, serverIp, serverPort, pkt, tmo)
 			if (sent == nil) {
 				acrUdpClose(fd)
 				return nil
