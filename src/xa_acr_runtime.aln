@@ -94,6 +94,27 @@
         (quad-data 64)
         (label "acr_steal_enabled")
         (quad-data 1)
+        ;; Actor-region slab configuration and allocator state. Slab slots are
+        ;; page-aligned [stack | TC | nursery | remset] regions.
+        (label "acr_slab_enabled")
+        (quad-data 1)
+        (label "acr_nursery_bytes")
+        (quad-data 16384)
+        (label "acr_slab_free")
+        (quad-data 0)
+        (label "acr_slab_lock")
+        (quad-data 0)
+        (label "acr_slab_cur")
+        (quad-data 0)
+        (label "acr_slab_end")
+        (quad-data 0)
+        ;; Seeded simulator state is scheduler-worker local after startup.
+        (label "acr_sim_seed")
+        (quad-data 0)
+        (label "acr_sim_rng")
+        (quad-data 0)
+        (label "acr_sim_started")
+        (quad-data 0)
         (label "acr_rmon_lock")
         (quad-data 0)
         (label "acr_rmon_head")
@@ -135,6 +156,9 @@
     "acr_tbl_ptr" "acr_desc_lock" "acr_desc_ptr" "acr_desc_end" "acr_desc_free"
     "acr_live_actors" "acr_rr_seed" "acr_main_lock" "acr_main_act"
     "acr_use_fsgsbase" "acr_pool_cap" "acr_steal_enabled"
+    "acr_slab_enabled" "acr_nursery_bytes" "acr_slab_free"
+    "acr_slab_lock" "acr_slab_cur" "acr_slab_end"
+    "acr_sim_seed" "acr_sim_rng" "acr_sim_started"
     "acr_rmon_lock" "acr_rmon_head" "acr_rmon_next_ref"
     "acr_rmon_fl_lock" "acr_rmon_fl_head"
     "acr_rwatch_lock" "acr_rwatch_head" "acr_rwatch_cnt"
@@ -252,6 +276,9 @@
     (data "acr_d_env_fsgsbase" "raw" "ALIEN_ACR_FSGSBASE=")
     (data "acr_d_env_pool_cap" "raw" "ALIEN_ACR_POOL_CAP=")
     (data "acr_d_env_work_steal" "raw" "ALIEN_ACR_WORK_STEAL=")
+    (data "acr_d_env_slab" "raw" "ALIEN_ACR_SLAB=")
+    (data "acr_d_env_nursery_kb" "raw" "ALIEN_ACR_NURSERY_KB=")
+    (data "acr_d_env_sim_seed" "raw" "ALIEN_ACR_SIM_SEED=")
     (data "acr_d_auxv_path" "raw" "/proc/self/auxv")
     (data "acr_d_down_normal" "raw" (
       5 4 4 0 0 0 100 111 119 110 5 8 0 0 0 0 0 0 0 0 5 4 6 0 0 0 110 111 114 109 97 108))
@@ -298,6 +325,130 @@
           (if (< acc min_val) (ret min_val))
           (if (> acc max_val) (ret max_val))
           (ret acc))))
+
+    ;; Parse a positive simulator seed across the complete unsigned 64-bit range.
+    ;; Invalid, overflowing and zero values disable simulator mode.
+    (routine "rt_acr_parse_sim_seed" () -> (i64)
+      (attrs noguard)
+      (let-mv ((vp i64) (vl i64)) (call "rt_w2p_env_get" (val->i64 (data "acr_d_env_sim_seed")) 19)
+        (if (or (== vp 0) (<= vl 0)) (ret 0))
+        (let ((acc i64 0)
+              (i i64 0))
+          (while (< i vl)
+            (let* ((c i64 (zext i64 (load i8 (i64->ptr vp) i)))
+                   (digit i64 (- c 48)))
+              (if (or (< c 48) (> c 57)) (ret 0))
+              (if (u> acc (udiv (- -1 digit) 10)) (ret 0))
+              (set! acc (+ (* acc 10) digit)))
+            (set! i (+ i 1)))
+          (ret acc))))
+
+    ;; Advance and return the deterministic xorshift64* simulator stream.
+    ;; Only the single simulator scheduler worker mutates this state after startup.
+    (routine "rt_acr_sim_rand" () -> (i64)
+      (attrs noguard)
+      (let* ((rp i64 (sym-addr "acr_sim_rng"))
+             (x0 i64 (load i64 (i64->ptr rp) 0))
+             (x1 i64 (xor x0 (shr x0 12)))
+             (x2 i64 (xor x1 (shl x1 25)))
+             (x3 i64 (xor x2 (shr x2 27))))
+        (store i64 (i64->ptr rp) 0 x3)
+        (ret (* x3 2685821657736338717))))
+
+    ;; Allocate one page-aligned actor region. Slab mode reserves 128 adjacent
+    ;; slots per mmap and first consumes the lock-free global recycled-slot list;
+    ;; legacy mode keeps the per-actor mmap plus hardware guard page.
+    (routine "rt_acr_alloc_actor_region" () -> (i64 i64 i64 i64)
+      (attrs noguard)
+      (let* ((ssz i64 (load-acq i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0))
+             (nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
+             (slot_sz i64 (+ (+ ssz 135168) nsz))
+             (slab i64 (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0)))
+        (if (== slab 0)
+          (let ((m i64 (sys mmap 0 slot_sz 3 34 -1 0)))
+            (if (or (<= m 0) (u> m -4096)) (ret 0 0 0 0))
+            (if (< (sys mprotect m 4096 0) 0)
+              (progn (sys-void munmap m slot_sz) (ret 0 0 0 0)))
+            (let ((tc i64 (+ m ssz)))
+              (store i64 (i64->ptr (+ tc 123000)) 0 0)
+              (ret m tc (+ tc 131072) (+ (+ tc 131072) nsz)))))
+        (let ((fp i64 (sym-addr "acr_slab_free")))
+          (while (== 1 1)
+            (let ((head i64 (load-acq i64 (i64->ptr fp) 0)))
+              (if (== head 0) (break))
+              (let ((nxt i64 (load i64 (i64->ptr (+ head 122944)) 0)))
+                (let-mv ((_old i64) (got b1)) (cas i64 (i64->ptr fp) 0 head nxt)
+                  (if got
+                    (let ((stk i64 (load i64 (i64->ptr (+ head 122952)) 0))
+                          (ns i64 (load i64 (i64->ptr (+ head 122968)) 0))
+                          (rb i64 (load i64 (i64->ptr (+ head 122976)) 0)))
+                      ;; Retirement already cleared every reusable TC region.
+                      ;; Do not dirty its sparse pages a second time on allocation.
+                      (ret stk head ns rb))))))))
+        (let ((lk i64 (sym-addr "acr_slab_lock"))
+              (stk i64 0))
+          (call-void "rt_spin_lock" lk)
+          (let ((cur i64 (load i64 (i64->ptr (sym-addr "acr_slab_cur")) 0))
+                (end i64 (load i64 (i64->ptr (sym-addr "acr_slab_end")) 0)))
+            (if (or (== cur 0) (u> (+ cur slot_sz) end))
+              (let* ((chunk_sz i64 (* slot_sz 128))
+                     (m i64 (sys mmap 0 chunk_sz 3 34 -1 0)))
+                (if (or (<= m 0) (u> m -4096))
+                  (progn (call-void "rt_spin_unlock" lk) (ret 0 0 0 0)))
+                (set! cur m)
+                (set! end (+ m chunk_sz))
+                (store i64 (i64->ptr (sym-addr "acr_slab_end")) 0 end)))
+            (set! stk cur)
+            (store i64 (i64->ptr (sym-addr "acr_slab_cur")) 0 (+ cur slot_sz)))
+          (call-void "rt_spin_unlock" lk)
+          (let ((tc i64 (+ stk ssz)))
+            ;; Fresh anonymous pages are already zero. Initialization below writes
+            ;; only live fields, leaving unused TC, nursery, and remset pages clean.
+            (ret stk tc (+ tc 131072) (+ (+ tc 131072) nsz))))))
+
+    ;; Release an actor region after all actor-owned heap resources are detached.
+    ;; Slab slots remain mapped and are lock-free pushed for reuse; legacy slots
+    ;; are returned to the kernel as one contiguous mapping.
+    (routine "rt_acr_free_actor_region" ((stk i64) (tc i64) (ns i64) (rb i64) (ssz i64)) -> ()
+      (attrs noguard)
+      (if (or (== stk 0) (== tc 0) (<= ssz 0)) (ret))
+      (let ((nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0)))
+        (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0) 0)
+          (progn
+            ;; A growing GC may have unmapped the slot's original nursery or
+            ;; remset. Restore only those exceptional holes before recycling.
+            (let ((canon_ns i64 (+ tc 131072))
+                  (canon_rb i64 (+ (+ tc 131072) nsz)))
+              (if (!= ns canon_ns)
+                (progn
+                  (if (!= ns 0) (sys-void munmap ns nsz))
+                  (let ((mn i64 (sys mmap canon_ns nsz 3 50 -1 0)))
+                    (if (!= mn canon_ns) (progn (call-void "rt_gc_oom") (ret))))))
+              (if (!= rb canon_rb)
+                (progn
+                  (if (!= rb 0) (sys-void munmap rb 4096))
+                  (let ((mr i64 (sys mmap canon_rb 4096 3 50 -1 0)))
+                    (if (!= mr canon_rb) (progn (call-void "rt_gc_oom") (ret))))))
+              (set! ns canon_ns)
+              (set! rb canon_rb))
+            (call-void "rt_acr_clear_tc" tc)
+            (store i64 (i64->ptr (+ tc 122952)) 0 stk)
+            (store i64 (i64->ptr (+ tc 122960)) 0 ssz)
+            (store i64 (i64->ptr (+ tc 122968)) 0 ns)
+            (store i64 (i64->ptr (+ tc 122976)) 0 rb)
+            (let ((fp i64 (sym-addr "acr_slab_free")))
+              (while (== 1 1)
+                (let ((head i64 (load-acq i64 (i64->ptr fp) 0)))
+                  (store i64 (i64->ptr (+ tc 122944)) 0 head)
+                  (let-mv ((_old i64) (put b1)) (cas i64 (i64->ptr fp) 0 head tc)
+                    (if put (ret)))))))
+          (if (and (== tc (+ stk ssz)) (== ns (+ tc 131072)) (== rb (+ ns nsz)))
+            (sys-void munmap stk (+ (+ ssz 135168) nsz))
+            (progn
+              (if (!= ns 0) (sys-void munmap ns nsz))
+              (if (!= rb 0) (sys-void munmap rb 4096))
+              (sys-void munmap tc 131072)
+              (sys-void munmap stk ssz))))))
 
     ;; Recycle storage, never PIDs. The owner holds one ref through off-stack reap.
     (routine "rt_acr_desc_alloc" () -> (i64)
@@ -439,6 +590,50 @@
             (progn
               (store i64 (i64->ptr tl) 56 act)
               (store i64 wp 16 act))))))
+
+    ;; Pop one runnable actor while the caller holds w.lock. Normal mode keeps
+    ;; runnext/FIFO behavior; simulator mode chooses a seeded queue position.
+    (routine "rt_acr_pop_ready" ((w i64)) -> (i64)
+      (attrs noguard)
+      (let ((wp ptr (i64->ptr w))
+            (sim i64 (load i64 (i64->ptr w) 184)))
+        (if (== sim 0)
+          (let ((act i64 (load i64 wp 80)))
+            (if (!= act 0)
+              (store i64 wp 80 0)
+              (progn
+                (set! act (load i64 wp 8))
+                (if (!= act 0)
+                  (let ((nxt i64 (load i64 (i64->ptr act) 56)))
+                    (store i64 wp 8 nxt)
+                    (if (== nxt 0) (store i64 wp 16 0))))))
+            (if (!= act 0)
+              (progn
+                (store i64 (i64->ptr act) 56 0)
+                (store i64 (i64->ptr act) 16 1)))
+            (ret act)))
+        (let ((head i64 (load i64 wp 8)))
+          (if (== head 0) (ret 0))
+          (let ((qlen i64 0)
+                (cur i64 head))
+            (while (!= cur 0)
+              (set! qlen (+ qlen 1))
+              (set! cur (load i64 (i64->ptr cur) 56)))
+            (let ((pick i64 (urem (call "rt_acr_sim_rand") qlen))
+                  (prev i64 0))
+              (set! cur head)
+              (while (> pick 0)
+                (set! prev cur)
+                (set! cur (load i64 (i64->ptr cur) 56))
+                (set! pick (- pick 1)))
+              (let ((nxt i64 (load i64 (i64->ptr cur) 56)))
+                (if (== prev 0)
+                  (store i64 wp 8 nxt)
+                  (store i64 (i64->ptr prev) 56 nxt))
+                (if (== (load i64 wp 16) cur) (store i64 wp 16 prev))
+                (store i64 (i64->ptr cur) 56 0)
+                (store i64 (i64->ptr cur) 16 1)
+                (ret cur)))))))
 
     ;; Wake one idle sleeping peer worker (excluding skip_w) when work-stealing is enabled.
     ;; Caller MUST NOT hold any spinlock.
@@ -683,6 +878,17 @@
           (if (!= wake_peer 0) (call-void "rt_acr_wake_sleeping_peer" w))
           (ret 1))))
 
+    ;; Route simulator delivery through the runqueue by hiding the current worker
+    ;; for the duration of the ordinary delivery routine.
+    (routine "rt_acr_deliver_sim" ((act i64) (enc i64) (imm i64)) -> (i64)
+      (attrs noguard)
+      (let* ((tc i64 (tc-load base))
+             (w i64 (load i64 (i64->ptr (+ tc 122896)) 0)))
+        (store i64 (i64->ptr (+ tc 122896)) 0 0)
+        (let ((r i64 (call "rt_acr_deliver_msg" act enc imm)))
+          (store i64 (i64->ptr (+ tc 122896)) 0 w)
+          (ret r))))
+
     ;; Release the mailbox lock carried across a direct actor-to-actor recv handoff once the
     ;; outgoing actor's stack is saved in act+24 and off-CPU (Linux finish_task_switch pattern).
     (routine "rt_acr_finish_handoff" () -> ()
@@ -769,15 +975,7 @@
                   (set! pooled 1))))
             (call-void "rt_spin_unlock" w)))
         (if (== pooled 0)
-          (if (and (!= sb 0) (> ssz 0) (== atc (+ sb ssz))
-                   (== saved_ns (+ atc 131072)) (== saved_rb (+ atc 196608)))
-            ;; Fresh ACR actors colocate stack, TC, nursery, and remset in one mapping.
-            (sys-void munmap sb (+ ssz 200704))
-            (progn
-              (if (!= saved_ns 0) (sys-void munmap saved_ns 65536))
-              (if (!= saved_rb 0) (sys-void munmap saved_rb 4096))
-              (if (and (!= sb 0) (> ssz 0)) (sys-void munmap sb ssz))
-              (if (!= atc 0) (sys-void munmap atc 131072)))))
+          (call-void "rt_acr_free_actor_region" sb atc saved_ns saved_rb ssz))
         (call-void "rt_acr_tbl_unlink" act)
         (let ((mlk i64 (+ act 64))
               (mons i64 0)
@@ -892,20 +1090,25 @@
                           (if (or (== min_dl 0) (< dl min_dl))
                             (set! min_dl dl)))))
                     (set! cur nxt)))))
-            ;; Prefer the local LIFO handoff, then pop the FIFO runqueue head.
-            (set! act (load i64 (i64->ptr w) 80))
-            (if (!= act 0)
+            ;; Preserve the inlined runnext/FIFO production fast path. The
+            ;; simulator starts only after native main's deterministic batch.
+            (if (== (load i64 (i64->ptr w) 184) 0)
               (progn
-                (store i64 (i64->ptr w) 80 0)
-                (store i64 (i64->ptr act) 16 1))
-              (progn
-                (set! act (load i64 (i64->ptr w) 8))
+                (set! act (load i64 (i64->ptr w) 80))
                 (if (!= act 0)
-                  (let ((nxt i64 (load i64 (i64->ptr act) 56)))
-                    (store i64 (i64->ptr act) 56 0)
-                    (store i64 (i64->ptr w) 8 nxt)
-                    (if (== nxt 0) (store i64 (i64->ptr w) 16 0))
-                    (store i64 (i64->ptr act) 16 1)))))
+                  (progn
+                    (store i64 (i64->ptr w) 80 0)
+                    (store i64 (i64->ptr act) 16 1))
+                  (progn
+                    (set! act (load i64 (i64->ptr w) 8))
+                    (if (!= act 0)
+                      (let ((nxt i64 (load i64 (i64->ptr act) 56)))
+                        (store i64 (i64->ptr act) 56 0)
+                        (store i64 (i64->ptr w) 8 nxt)
+                        (if (== nxt 0) (store i64 (i64->ptr w) 16 0))
+                        (store i64 (i64->ptr act) 16 1))))))
+              (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_started")) 0) 0)
+                (set! act (call "rt_acr_pop_ready" w))))
             (if (and (!= pushed_timer 0) (!= (load i64 (i64->ptr w) 8) 0))
               (set! wake_peer_t 1))
             (call-void "rt_spin_unlock" w)
@@ -915,7 +1118,7 @@
             (if (== act 0)
               (set! act (call "rt_acr_try_steal" w)))
             ;; Brief adaptive spin (W=1 too: native main is its own thread) before committing to futex_wait.
-            (if (== act 0)
+            (if (and (== act 0) (== (load i64 (i64->ptr w) 184) 0))
               (let ((sp i64 0))
                 (while (< sp 512)
                   (if (or (!= (load-acq i64 (i64->ptr w) 80) 0)
@@ -961,8 +1164,11 @@
                       (continue))))))
             ;; Refill reduction budget and context-switch into the green actor.
             (let* ((atc i64 (load i64 (i64->ptr act) 32))
-                   (budget i64 (load-acq i64 (i64->ptr (sym-addr "acr_slice_budget")) 0)))
-              (store i64 (i64->ptr (+ atc 122880)) 0 budget)
+                   (budget i64 (load-acq i64 (i64->ptr (sym-addr "acr_slice_budget")) 0))
+                   (slice i64 (if (== (load i64 (i64->ptr w) 184) 0)
+                                budget
+                                (+ 1 (urem (call "rt_acr_sim_rand") budget)))))
+              (store i64 (i64->ptr (+ atc 122880)) 0 slice)
               (store i64 (i64->ptr (+ atc 122912)) 0 0)
               (store i64 (i64->ptr (+ atc 122928)) 0 0)
               (store i64 (i64->ptr w) 88 act)
@@ -1186,7 +1392,9 @@
           (if (>= tfd 0) (sys-void close tfd)))
         (let* ((ncpu i64 (call "rt_w2p_count_online_cpus"))
                (def_w i64 (if (<= ncpu 0) 1 (if (> ncpu 4) 4 ncpu)))
-               (nw i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18 def_w 1 64))
+               (sim_seed i64 (call "rt_acr_parse_sim_seed"))
+               (nw_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18 def_w 1 64))
+               (nw i64 (if (!= sim_seed 0) 1 nw_env))
                (budget i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_budget")) 17 2000 1 100000000))
                (stk_kb i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_stack_kb")) 19 256 64 2048))
                ;; Guard margin below the TC+504 stack limit: the 4 KiB PROT_NONE page, 256 KiB headroom for the stock
@@ -1199,10 +1407,19 @@
                (max_live i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_live")) 19 100000 1 1000000))
                (max_mbox i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_mbox")) 19 1000000 1 100000000))
                (pool_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_pool_cap")) 19 256 0 256))
-               (steal_en i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_work_steal")) 21 1 0 1))
+               (steal_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_work_steal")) 21 1 0 1))
+               (steal_en i64 (if (!= sim_seed 0) 0 steal_env))
+               (slab_en i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_slab")) 15 1 0 1))
+               (nur_kb i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_kb")) 21 16 16 256))
+               (nur_bytes i64 (and (+ (* nur_kb 1024) 4095) -4096))
                (fsgs_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_fsgsbase")) 19 1 0 1))
                (use_fsgs i64 (if (!= fsgs_env 0) (call "rt_acr_probe_fsgsbase") 0)))
           (store-rel i64 (i64->ptr (sym-addr "acr_use_fsgsbase")) 0 use_fsgs)
+          (store-rel i64 (i64->ptr (sym-addr "acr_sim_seed")) 0 sim_seed)
+          (store i64 (i64->ptr (sym-addr "acr_sim_rng")) 0 sim_seed)
+          (store i64 (i64->ptr (sym-addr "acr_sim_started")) 0 0)
+          (store-rel i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0 slab_en)
+          (store-rel i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0 nur_bytes)
           (store-rel i64 (i64->ptr (sym-addr "acr_pool_cap")) 0 pool_cap)
           (store-rel i64 (i64->ptr (sym-addr "acr_steal_enabled")) 0 steal_en)
           (store-rel i64 (i64->ptr (sym-addr "acr_nworkers")) 0 nw)
@@ -1242,6 +1459,7 @@
                         (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
                         (ret)))
                     (store i64 (i64->ptr w) 72 i)
+                    (store i64 (i64->ptr w) 184 sim_seed)
                     (store i64 (i64->ptr w) 48 tc)
                     (store i64 (i64->ptr (+ tc 122880)) 0 1125899906842624)
                     (store i64 (i64->ptr (+ tc 122888)) 0 0)
@@ -1295,13 +1513,14 @@
               (if (> rc 0) (sys-void munmap rb (shl rc 3)))
               (tc-store remset-buf 0)
               (tc-store remset-cap 0)))
-          (if (and (!= ns 0) (u> ne ns) (u> (- ne ns) 65536))
-            (let ((nend i64 (+ ns 65536)))
-              (sys-void munmap nend (- ne nend))
-              (tc-store nursery-end nend)
-              (tc-store nursery-size 65536)
-              (hl-set nend)))
-          (tc-store semi-size 65536))))
+          (let ((base_nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0)))
+            (if (and (!= ns 0) (u> ne ns) (u> (- ne ns) base_nsz))
+              (let ((nend i64 (+ ns base_nsz)))
+                (sys-void munmap nend (- ne nend))
+                (tc-store nursery-end nend)
+                (tc-store nursery-size base_nsz)
+                (hl-set nend)))
+            (tc-store semi-size base_nsz)))))
 
     ;; Green-actor error unwind hook installed at TC+63392. Restores TC+344..392 from TC+122920,
     ;; unlocks held runtime locks, reclaims private heap + rewinds hp/hl, and longjmps to outer xa-try.
@@ -1439,12 +1658,13 @@
             (tc-store remset-buf 0)
             (tc-store remset-count 0)
             (tc-store remset-cap 0)
-            ;; Retain standard 64 KiB nursery & 4 KiB remset across pooled actor reuse (zero mmap/munmap).
-            (if (and (!= ns 0) (== nsz 65536))
-              (store i64 (i64->ptr (+ tc1 122968)) 0 ns)
-              (progn
-                (store i64 (i64->ptr (+ tc1 122968)) 0 0)
-                (if (and (!= ns 0) (> nsz 0)) (sys-void munmap ns nsz))))
+            ;; Retain the configured initial nursery and standard 4 KiB remset across reuse.
+            (let ((base_nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0)))
+              (if (and (!= ns 0) (== nsz base_nsz))
+                (store i64 (i64->ptr (+ tc1 122968)) 0 ns)
+                (progn
+                  (store i64 (i64->ptr (+ tc1 122968)) 0 0)
+                  (if (and (!= ns 0) (> nsz 0)) (sys-void munmap ns nsz)))))
             (if (and (!= rb 0) (== rc 512))
               (store i64 (i64->ptr (+ tc1 122976)) 0 rb)
               (progn
@@ -1561,6 +1781,13 @@
                         (store i64 (i64->ptr (+ tc 122936)) 0 dl_ns)
                         (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
                         (call-void "rt_acr_finish_handoff"))
+                      ;; The deterministic simulator batches initial main-thread spawns. Its first recv
+                      ;; explicitly releases the sole scheduler worker after the whole ready set exists.
+                      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0)
+                        (let ((sw i64 (load-acq i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0)))
+                          (store-rel i64 (i64->ptr (sym-addr "acr_sim_started")) 0 1)
+                          (if (!= (call "rt_acr_claim_worker_wake" sw) 0)
+                            (sys-void futex (+ sw 32) 129 1 0 0 0))))
                       ;; Native main first spins briefly for mail, so a reply that lands within microseconds is
                       ;; taken without a futex sleep/wake pair. Only then does it publish its sleeping flag (act+120,
                       ;; which only the worker park paths of green actors otherwise touch) with a full barrier;
@@ -1650,6 +1877,7 @@
             (let* ((w i64 (+ warr (* widx 192)))
                    (stk_bytes i64 (load-acq i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0))
                    (guard_off i64 (load-acq i64 (i64->ptr (sym-addr "acr_guard_bytes")) 0))
+                   (nur_bytes i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
                    (stk i64 0)
                    (tc i64 0)
                    (ns0 i64 0)
@@ -1700,35 +1928,24 @@
                           (if (!= tc 0) (break)))))
                     (set! pk (+ pk 1)))))
               (if (== tc 0)
-                (progn
-                  ;; One mapping cuts cold spawn/reap from four mmap/munmap pairs to one.
-                  ;; The guarded stack grows down; TC, nursery, and remset follow its high end.
-                  (set! stk (sys mmap 0 (+ stk_bytes 200704) 3 34 -1 0))
-                  (if (or (<= stk 0) (u> stk -4096))
+                (let-mv ((astk i64) (atc i64) (ans i64) (arb i64)) (call "rt_acr_alloc_actor_region")
+                  (set! stk astk)
+                  (set! tc atc)
+                  (set! ns0 ans)
+                  (set! rb0 arb)
+                  (if (== tc 0)
                     (progn
                       (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
                       (call-void "rt_w2p_msg_free" amsg)
                       (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
-                      (ret (nil))))
-                  (if (< (sys mprotect stk 4096 0) 0)
-                    (progn
-                      (sys-void munmap stk (+ stk_bytes 200704))
-                      (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
-                      (call-void "rt_w2p_msg_free" amsg)
-                      (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
-                      (ret (nil))))
-                  (set! tc (+ stk stk_bytes))
-                  (set! ns0 (+ tc 131072))
-                  (set! rb0 (+ tc 196608))))
+                      (ret (nil))))))
               ;; A pooled actor that grew either region may return without the standard retained mapping.
               (if (== ns0 0)
                 (progn
-                  (set! ns0 (sys mmap 0 65536 3 34 -1 0))
+                  (set! ns0 (sys mmap 0 nur_bytes 3 34 -1 0))
                   (if (or (<= ns0 0) (u> ns0 -4096))
                     (progn
-                      (if (!= rb0 0) (sys-void munmap rb0 4096))
-                      (sys-void munmap tc 131072)
-                      (sys-void munmap stk stk_bytes)
+                      (call-void "rt_acr_free_actor_region" stk tc 0 rb0 stk_bytes)
                       (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
                       (call-void "rt_w2p_msg_free" amsg)
                       (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
@@ -1738,9 +1955,7 @@
                   (set! rb0 (sys mmap 0 4096 3 34 -1 0))
                   (if (or (<= rb0 0) (u> rb0 -4096))
                     (progn
-                      (sys-void munmap ns0 65536)
-                      (sys-void munmap tc 131072)
-                      (sys-void munmap stk stk_bytes)
+                      (call-void "rt_acr_free_actor_region" stk tc ns0 0 stk_bytes)
                       (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
                       (call-void "rt_w2p_msg_free" amsg)
                       (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
@@ -1754,9 +1969,9 @@
                 (store i64 tp 0 tc)
                 (store i64 tp 8 raw_pid)
                 (store i64 tp 16 ns0)
-                (store i64 tp 24 (+ ns0 65536))
-                (store i64 tp 32 65536)
-                (store i64 tp 80 65536)
+                (store i64 tp 24 (+ ns0 nur_bytes))
+                (store i64 tp 32 nur_bytes)
+                (store i64 tp 80 nur_bytes)
                 (store i64 tp 120 rb0)
                 (store i64 tp 136 512)
                 (store val tp 232 (nil))
@@ -1764,8 +1979,7 @@
                 (store val tp 248 (nil))
                 (store val tp 256 (nil))
                 (store i64 tp 272 1)
-                (store i64 tp 504 (+ stk guard_off))
-                (store val tp 65480 (nil)))
+                (store i64 tp 504 (+ stk guard_off)))
               (let-mv ((c_fn val) (cap_b i64) (cap_bump i64) (cap_e i64)) (call "rt_w2p_copy_capture" fn_keep tc)
                 (if (< cap_b 0)
                   (progn
@@ -1773,13 +1987,15 @@
                     (call-void "rt_w1s_fut_weak_release_all" tc 0)
                     (call-void "rt_w2p_fut_drain_dead" tc)
                     (call-void "rt_w1s_fut_weak_unmap_tab" tc)
-                    (let ((ns0 i64 (load i64 (i64->ptr tc) 16))
-                          (rb0 i64 (load i64 (i64->ptr tc) 120))
-                          (rc0 i64 (load i64 (i64->ptr tc) 136)))
-                      (if (!= ns0 0) (sys-void munmap ns0 65536))
-                      (if (and (!= rb0 0) (> rc0 0)) (sys-void munmap rb0 (shl rc0 3))))
-                    (sys-void munmap tc 131072)
-                    (sys-void munmap stk stk_bytes)
+                    (let ((fns i64 (load i64 (i64->ptr tc) 16))
+                          (fnsz i64 (load i64 (i64->ptr tc) 32))
+                          (frb i64 (load i64 (i64->ptr tc) 120))
+                          (frc i64 (load i64 (i64->ptr tc) 136)))
+                      (if (and (!= fns 0) (!= fnsz nur_bytes))
+                        (progn (sys-void munmap fns fnsz) (set! fns 0)))
+                      (if (and (!= frb 0) (!= frc 512))
+                        (progn (if (> frc 0) (sys-void munmap frb (shl frc 3))) (set! frb 0)))
+                      (call-void "rt_acr_free_actor_region" stk tc fns frb stk_bytes))
                     (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
                     (call-void "rt_w2p_msg_free" amsg)
                     (call-void "rt_fatal_str" (data "acr_d_msg_cap_err"))
@@ -1804,10 +2020,14 @@
                       (call-void "rt_w2p_fut_drain_dead" tc)
                       (call-void "rt_w1s_fut_weak_unmap_tab" tc)
                       (if (> cap_b 0) (sys-void munmap cap_b (- cap_e cap_b)))
-                      (sys-void munmap ns 65536)
-                      (sys-void munmap (load i64 (i64->ptr tc) 120) 4096)
-                      (sys-void munmap tc 131072)
-                      (sys-void munmap stk stk_bytes)
+                      (let ((frb i64 (load i64 (i64->ptr tc) 120))
+                            (frc i64 (load i64 (i64->ptr tc) 136))
+                            (fnsz i64 (load i64 (i64->ptr tc) 32)))
+                        (if (!= fnsz nur_bytes)
+                          (progn (sys-void munmap ns fnsz) (set! ns 0)))
+                        (if (and (!= frb 0) (!= frc 512))
+                          (progn (if (> frc 0) (sys-void munmap frb (shl frc 3))) (set! frb 0)))
+                        (call-void "rt_acr_free_actor_region" stk tc ns frb stk_bytes))
                       (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
                       (call-void "rt_w2p_msg_free" amsg)
                       (call-void "rt_gc_oom")
@@ -1835,11 +2055,15 @@
                   (call-void "rt_acr_tbl_insert" act)
                   (call-void "rt_spin_lock" w)
                   (call-void "rt_acr_runq_push_locked" w act)
-                  (let ((wake i64 (call "rt_acr_claim_worker_wake" w))
+                  (let ((sim_main b1 (and (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0)
+                                           (== (load i64 (i64->ptr (+ (tc-load base) 122888)) 0) 0)))
                         (queued b1 (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))))
-                    (call-void "rt_spin_unlock" w)
-                    (if (!= wake 0) (sys-void futex (+ w 32) 129 1 0 0 0))
-                    (if queued (call-void "rt_acr_wake_sleeping_peer" w)))
+                    ;; Batch native-main simulator spawns until its first recv;
+                    ;; this removes host timing from the initial ready set.
+                    (let ((wake i64 (if sim_main 0 (call "rt_acr_claim_worker_wake" w))))
+                      (call-void "rt_spin_unlock" w)
+                      (if (!= wake 0) (sys-void futex (+ w 32) 129 1 0 0 0))
+                      (if queued (call-void "rt_acr_wake_sleeping_peer" w))))
                   (ret pid_val)))))))))
 
     ;; (send pid msg) -> detached wire encode (with fixnum/nil/t immediate fast path), returns msg.
@@ -1862,6 +2086,7 @@
             (if (and (!= dst_node my_node) (!= dst_node 0))
               (tailcall "rt_acr_node_send_remote" raw_pid dst_node msg))
             (let* ((mw i64 (val->i64 msg))
+                   ;; Fixnums, permanent symbols, nil and t are process-global words and need no wire block.
                    (imm i64 (if (or (== (and mw 7) 0) (== (and mw 7) 3) (== mw 7) (== mw (val->i64 (true)))) 1 0))
                    ;; Raw sentinel 6 encodes t without sharing a heap pointer.
                    (enc i64 (if (!= imm 0) (if (== mw (val->i64 (true))) 6 mw) (call "rt_wire_encode" msg 256)))
@@ -1880,7 +2105,11 @@
                    (dres i64 0))
               (if (!= act 0)
                 (progn
-                  (set! dres (call "rt_acr_deliver_msg" act enc imm))
+                  ;; Keep normal ping-pong on one cached global mode check. Reading
+                  ;; worker+184 here pulled a third worker cache line into every send.
+                  (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0)
+                    (set! dres (call "rt_acr_deliver_sim" act enc imm))
+                    (set! dres (call "rt_acr_deliver_msg" act enc imm)))
                   (if (and (not is_main) (not cache_hit))
                     (if (!= cur_w 0)
                       (let ((old_cached i64 (load i64 (i64->ptr cur_w) 104)))
@@ -2022,6 +2251,10 @@
   (xa-append-fast
     (list
       (list "rt_acr_parse_env_u64" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
+      (list "rt_acr_parse_sim_seed" nil (list "i64"))
+      (list "rt_acr_sim_rand" nil (list "i64"))
+      (list "rt_acr_alloc_actor_region" nil (list "i64" "i64" "i64" "i64"))
+      (list "rt_acr_free_actor_region" (list "i64" "i64" "i64" "i64" "i64") nil)
       (list "rt_acr_desc_alloc" nil (list "i64"))
       (list "rt_acr_desc_recycle" (list "i64") nil)
       (list "rt_acr_tbl_ensure" nil (list "i64"))
@@ -2029,12 +2262,14 @@
       (list "rt_acr_tbl_lookup" (list "i64") (list "i64"))
       (list "rt_acr_tbl_unlink" (list "i64") nil)
       (list "rt_acr_runq_push_locked" (list "i64" "i64") nil)
+      (list "rt_acr_pop_ready" (list "i64") (list "i64"))
       (list "rt_acr_wake_sleeping_peer" (list "i64") nil)
       (list "rt_acr_try_steal" (list "i64") (list "i64"))
       (list "rt_acr_ensure_main" nil (list "i64"))
       (list "rt_acr_current_actor" nil (list "i64"))
       (list "rt_acr_claim_worker_wake" (list "i64") (list "i64"))
       (list "rt_acr_deliver_msg" (list "i64" "i64" "i64") (list "i64"))
+      (list "rt_acr_deliver_sim" (list "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_finish_handoff" nil nil)
       (list "rt_acr_try_recv_handoff" (list "i64") (list "i64"))
       (list "rt_acr_reap_actor" (list "i64" "i64" "i64") nil)

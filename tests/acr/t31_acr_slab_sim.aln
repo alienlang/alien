@@ -1,0 +1,175 @@
+;;; tests/acr/t31_acr_slab_sim.aln -- Slab actor regions and seeded scheduler simulation
+;;; Exercises 2,000-live fanout, 2,000-actor churn, isolated stack overflow,
+;;; nursery growth, and byte-for-byte deterministic seeded schedule traces.
+
+;; Abort with a test-specific diagnostic unless cond-ok is truthy.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok t (error (cat "t31 FAIL: " label))))
+
+;; Fanout child that remains live at a barrier before reporting its ID.
+(def- fan-child ((parent pid) (id i64)) !actors
+  (send parent 'ready)
+  (if (eq (recv) 'go) (send parent (list 'fan id)) (error "fan barrier")))
+
+;; Spawn n live fanout children and retain their PIDs for the release broadcast.
+(def- fan-spawn ((parent pid) (i i64) (n i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx>= i n)
+    acc
+    (fan-spawn parent (fx+ i 1) n (cons (spawn fan-child (list parent i)) acc))))
+
+;; Receive exactly n fanout readiness messages.
+(def- fan-ready ((n i64)) !actors
+  (if (fx<= n 0)
+    t
+    (let ((m (recv-timeout 30000)))
+      (assert-ok "fanout ready" (and (pairp m) (eq (cdr m) 'ready)))
+      (fan-ready (fx- n 1)))))
+
+;; Release all fanout children.
+(def- fan-release ((ps (list pid))) !actors
+  (if (null ps) t (progn (send (car ps) 'go) (fan-release (cdr ps)))))
+
+;; Collect n fanout IDs and return their sum.
+(def- fan-collect ((n i64) (sum i64)) -> i64 !actors
+  (if (fx<= n 0)
+    sum
+    (let ((m (recv-timeout 30000)))
+      (assert-ok "fanout reply" (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) 'fan)))
+      (fan-collect (fx- n 1) (fx+ sum (nth 1 (cdr m)))))))
+
+;; Run a 2,000-live-actor slab fanout barrier and verify every reply.
+(def- test-fanout ((me pid)) !actors
+  (let* ((n 2000)
+         (ps (fan-spawn me 0 n nil)))
+    (fan-ready n)
+    (fan-release ps)
+    (assert-ok "fanout checksum" (fx= (fan-collect n 0) (/ (* n (- n 1)) 2)))))
+
+;; Short-lived churn child reporting a deterministic checksum contribution.
+(def- churn-child ((parent pid) (id i64)) !actors
+  (send parent (list 'churn (fx+ (fx* id 3) 7))))
+
+;; Spawn one bounded churn wave.
+(def- churn-spawn-wave ((parent pid) (i i64) (end i64)) !actors
+  (if (fx>= i end) t (progn (spawn churn-child (list parent i)) (churn-spawn-wave parent (fx+ i 1) end))))
+
+;; Collect one bounded churn wave.
+(def- churn-collect-wave ((n i64) (sum i64)) -> i64 !actors
+  (if (fx<= n 0)
+    sum
+    (let ((m (recv-timeout 30000)))
+      (assert-ok "churn reply" (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) 'churn)))
+      (churn-collect-wave (fx- n 1) (fx+ sum (nth 1 (cdr m)))))))
+
+;; Run 2,000 short-lived actors in waves, exercising pool and slab freelists.
+(def- churn-waves ((me pid) (done i64) (n i64) (sum i64)) -> i64 !actors
+  (if (fx>= done n)
+    sum
+    (let* ((left (fx- n done))
+           (k (if (fx< left 64) left 64))
+           (end (fx+ done k)))
+      (churn-spawn-wave me done end)
+      (churn-waves me end n (churn-collect-wave k sum)))))
+
+;; Non-tail recursion deliberately overflows only its green actor stack.
+(def- overflow-rec ((n i64)) -> i64
+  (if (fx<= n 0) 0 (fx+ 1 (overflow-rec (fx- n 1)))))
+
+;; Overflow child starts only after its monitor is installed.
+(def- overflow-child ((parent pid)) !actors
+  (recv)
+  (send parent (list 'unexpected (overflow-rec 1000000))))
+
+;; Build enough live pairs to force growth beyond the default 16 KiB nursery.
+(def- nursery-grow-list ((n i64) acc)
+  (if (fx<= n 0) acc (nursery-grow-list (fx- n 1) (cons n acc))))
+
+;; Report the fully live list after nursery growth and collection.
+(def- nursery-child ((parent pid)) !actors
+  (let ((v (nursery-grow-list 5000 nil)))
+    (send parent (list 'nursery (len v) (car v)))))
+
+;; Verify stack-overflow isolation and continued operation after nursery growth.
+(def- test-isolation-growth ((me pid)) !actors
+  (let* ((p (spawn overflow-child (list me)))
+         (_m (monitor p))
+         (_g (send p 'go))
+         (down (recv-match
+                 ((list 'down who reason) :when (equal who p) reason)
+                 ((list 'unexpected _) 'unexpected)
+                 ((:after 30000) 'timeout))))
+    (assert-ok "stack overflow isolated" (eq down 'error)))
+  (spawn nursery-child (list me))
+  (let ((m (recv-timeout 30000)))
+    (assert-ok "nursery grew beyond 16 KiB"
+      (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) 'nursery)
+           (fx= (nth 1 (cdr m)) 5000) (fx= (nth 2 (cdr m)) 1)))))
+
+;; Trace worker reports each scheduler visit; budget=1 makes every recursive step yield.
+(def- trace-worker ((parent pid) (id i64) (i i64) (n i64)) !actors
+  (if (fx>= i n)
+    (send parent (list 'trace-done id))
+    (progn
+      (send parent (list 'trace id i))
+      (trace-worker parent id (fx+ i 1) n))))
+
+;; Spawn deterministic trace workers.
+(def- trace-spawn ((parent pid) (id i64) (n i64)) !actors
+  (if (fx>= id n) t (progn (spawn trace-worker (list parent id 0 16)) (trace-spawn parent (fx+ id 1) n))))
+
+;; Encode the observed interleaving as a stable byte string.
+(def- trace-collect ((left i64) (done i64) (acc (list str))) -> str !actors
+  (if (and (fx<= left 0) (fx>= done 8))
+    (string-join (reverse acc) "")
+    (let ((m (recv-timeout 30000)))
+      (assert-ok "trace progress" (pairp m))
+      (let ((v (cdr m)))
+        (cond
+          ((and (pairp v) (eq (car v) 'trace))
+           (trace-collect (fx- left 1) done
+             (cons (cat (str (nth 1 v)) ":" (str (nth 2 v)) ",") acc)))
+          ((and (pairp v) (eq (car v) 'trace-done))
+           (trace-collect left (fx+ done 1) acc))
+          (t (error "t31 FAIL: bad trace message")))))))
+
+;; Child-process mode prints only the seeded execution trace.
+(def- run-trace-mode () (!io !actors)
+  (let ((me (self)))
+    (trace-spawn me 0 8)
+    (print (trace-collect 128 0 nil))
+    0))
+
+;; Run this executable under one seed, retrying through qemu-aarch64 on Exec format error.
+(def- run-seed ((exe str) (seed str)) !exec
+  (let* ((env-argv (list "/usr/bin/env" (cat "ALIEN_ACR_SIM_SEED=" seed)
+                     "ALIEN_ACR_BUDGET=1" exe "--" "--trace"))
+         (direct (sys-exec env-argv "")))
+    (if (fx= (nth 0 direct) 0)
+      direct
+      (sys-exec (list "/usr/bin/env" (cat "ALIEN_ACR_SIM_SEED=" seed)
+                  "ALIEN_ACR_BUDGET=1" "/usr/local/bin/qemu-aarch64" exe "--" "--trace") ""))))
+
+;; Verify repeatability for one seed and exploration across two seeds.
+(def- test-simulator ((exe str)) !exec
+  (let* ((a (run-seed exe "42"))
+         (b (run-seed exe "42"))
+         (c (run-seed exe "999")))
+    (assert-ok "seed 42 child exit" (and (fx= (nth 0 a) 0) (fx= (nth 0 b) 0)))
+    (assert-ok "seed 999 child exit" (fx= (nth 0 c) 0))
+    (assert-ok "same seed same trace" (equal (nth 1 a) (nth 1 b)))
+    (assert-ok "different seeds explore" (not (equal (nth 1 a) (nth 1 c))))))
+
+;; Dispatch trace subprocesses or run the complete slab/simulator regression.
+(def xa-cli-main () -> i64 (!io !exec !actors)
+  (let ((args (cli-args)))
+    (if (and (not (null args)) (equal (car args) "--trace"))
+      (run-trace-mode)
+      (let* ((me (self))
+             (exe (nth 0 (sys-argv)))
+             (_f (test-fanout me))
+             (sum (churn-waves me 0 2000 0)))
+        (assert-ok "churn checksum" (fx= sum (+ (/ (* 3 (* 2000 1999)) 2) (* 7 2000))))
+        (test-isolation-growth me)
+        (test-simulator exe)
+        (print "PASS t31_acr_slab_sim: fanout=2000 churn=2000 overflow=isolated nursery=grown sim=deterministic")
+        0))))
