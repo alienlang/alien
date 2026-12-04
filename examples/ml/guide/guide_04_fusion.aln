@@ -49,7 +49,7 @@
   (string-join (take-n n (strx/split-lines s)) "\n"))
 
 ;; Compiles the residual block, compares fused vs eager outputs, and prints generated PTX.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((rt-bin (unwrap "build-rt" (rt/rt-build-daemon "." nil)))
          (sess (unwrap "rt-start" (rt/rt-start rt-bin "auto")))
          (specs (list (list "x" 'f32 '(4 16))

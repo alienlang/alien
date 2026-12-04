@@ -154,7 +154,7 @@
 
 ;; Runs one LoRA-only AdamW training step via ag/value-and-grad and whole-graph ml-run!.
 (def lora-train-step! (sess cfg lora-cfg rt-base ad-ks adapters opt-state x-ids y-ids)
-  (!io !fs !fs-ro !net !try !dyn)
+  (!io !fs !fs-ro !net !try)
   (let* ((vg (ag/value-and-grad
                (lambda (ad)
                  (let ((eff (lora/lora-apply-params rt-base ad lora-cfg)))
@@ -191,7 +191,7 @@
 ;; Runs total-steps LoRA fine-tuning steps, returning (loss-first loss-last final-adapters final-opt).
 (def lora-train-loop! (sess cfg lora-cfg rt-base ad-ks adapters opt-state x-ids y-ids
                        step total-steps loss-first loss-last)
-  (!io !fs !fs-ro !net !try !dyn)
+  (!io !fs !fs-ro !net !try)
   (if (fx> step total-steps)
     (list loss-first loss-last adapters opt-state)
     (let* ((res (lora-train-step! sess cfg lora-cfg rt-base ad-ks adapters opt-state x-ids y-ids))
@@ -204,7 +204,7 @@
                         (fx+ step 1) total-steps lf lv))))
 
 ;; Runs the full BPE + HuggingFace GPT-2 + KV-cache + LoRA fine-tuning and merge verification.
-(def run-demo! (sess tmpdir backend) (!io !fs !fs-ro !net !try !dyn)
+(def run-demo! (sess tmpdir backend) (!io !fs !fs-ro !net !try)
   (let* ((corpus (cat "alien builds pure tensors and fast transformers. "
                       "alien trains lora adapters on gpt2 weights. "
                       "pure tensors and fast transformers run everywhere. "
@@ -335,7 +335,7 @@
     t))
 
 ;; Entry point for the GPT-2 BPE + KV-cache + LoRA fine-tuning demo.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
          (backend (cli-get args "--backend" "cpu"))
          (rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
