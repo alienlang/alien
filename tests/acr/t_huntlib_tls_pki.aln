@@ -1,0 +1,780 @@
+;;; tests/acr/t_huntlib_tls_pki.aln -- Round 17 acr_tls X.509 path-validation, RFC 6125 identity and RSA hardening.
+;;; Each live case marked NEW failed on a7cca8a (whose PKI checks come from 7f516d9) before its fix:
+;;;   1. Path building is a bounded DFS (8 intermediates, 32 signature checks, no certificate repeated on a path):
+;;;      mutually signed same-name CAs no longer hang the client, and unusable extra chain certificates are skipped.
+;;;   2. RSA signatures are length-checked before exact conversion, so a 60000-byte certificate signature or
+;;;      CertificateVerify is rejected at once (both pinned a core for hours); RSA-PSS verification is ~20x faster.
+;;;   3. Trust anchors carrying ExtendedKeyUsage must permit serverAuth; an anchor self-signed with an algorithm
+;;;      this verifier lacks stays usable because its own signature is never checked.
+;;;   4. NameConstraints are enforced (dNSName and CIDR iPAddress subtrees, permitted and excluded, reference identity
+;;;      included) instead of rejecting every constrained CA; malformed constraints and CN fallback fail closed.
+;;;   5. DER strictness: an unparseable pathLenConstraint, non-DER BOOLEANs, high-tag-number form, v1 certificates with
+;;;      extensions, a non-INTEGER serial, AlgorithmIdentifier parameters and RSASSA-PSS parameter binding.
+;;;   6. RFC 6125 and SNI: IP-like names that are not canonical addresses never match as DNS names, one root dot is
+;;;      ignored, and an SNI acknowledgement is rejected when no server_name was sent.
+
+(import acr_net :as net)
+(import acr_tls :as tls)
+
+;; Record a check failure without aborting so every failure is visible.
+(def- check-ok ((label str) (ok bool) (fails i64)) -> i64 !io
+  (if ok
+    fails
+    (progn
+      (print (cat "FAIL: " label))
+      (fx+ fails 1))))
+
+;; Encode 16-bit big-endian.
+(def- u16-be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Encode 24-bit big-endian.
+(def- u24-be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Read 16-bit big-endian at offset i.
+(def- read-u16 ((s str) (i i64)) -> i64
+  (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
+
+;; Decode one hexadecimal digit.
+(def- hex-nib ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t 0)))
+
+;; Decode a hexadecimal fixture from right to left.
+(def- hex-loop ((s str) (i i64) (acc (list str))) -> str
+  (if (fx< i 0)
+    (bytes-concat acc)
+    (hex-loop s (fx- i 2) (cons (bytes-byte (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))) acc))))
+
+;; Decode an even-length hexadecimal fixture.
+(def- hex ((s str)) -> str
+  (hex-loop s (fx- (len s) 2) nil))
+
+;; Repeat one byte n times.
+(def- rep ((b i64) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (rep b (fx- n 1) (cons (bytes-byte b) acc))))
+
+;; Replace every occurrence of a byte pattern.
+(def- replace-all ((s str) (from str) (to str) (off i64) (acc (list str))) -> str
+  (let ((at (string-find s from off)))
+    (if (fx< at 0)
+      (bytes-concat (reverse (cons (sub s off (len s)) acc)))
+      (replace-all s from to (fx+ at (len from)) (cons to (cons (sub s off at) acc))))))
+
+;; Elapsed milliseconds since a sys-time-ns stamp.
+(def- ms-since ((t0 i64)) -> i64 !io
+  (/ (- (sys-time-ns) t0) 1000000))
+
+;; ---------------- TLS 1.3 test server ----------------
+
+;; XOR equal-length byte strings.
+(def- xor-loop ((a str) (b str) (i i64) (acc (list str))) -> str
+  (if (fx< i 0)
+    (bytes-concat acc)
+    (xor-loop a b (fx- i 1) (cons (bytes-byte (fxxor (byte a i) (byte b i))) acc))))
+
+;; Build a per-record nonce from a 12-byte IV and a 16-bit sequence number.
+(def- mk-nonce ((iv str) (seq i64)) -> str
+  (xor-loop iv (cat (bytes-u64 0) (bytes-byte 0) (bytes-byte 0) (u16-be seq)) 11 nil))
+
+;; Build a 5-byte TLS record header.
+(def- rec-hdr ((ct i64) (n i64)) -> str
+  (cat (bytes-byte ct) (bytes-byte 3) (bytes-byte 3) (u16-be n)))
+
+;; Encrypt one TLS 1.3 handshake record.
+(def- enc-rec ((key str) (iv str) (seq i64) (body str)) -> str
+  (let* ((inner (cat body (bytes-byte 22)))
+         (aad (rec-hdr 23 (fx+ (len inner) 16))))
+    (cat aad (tls/aead-encrypt key (mk-nonce iv seq) aad inner))))
+
+;; Split a handshake byte stream into encrypted records of at most 16000 bytes.
+(def- enc-stream ((key str) (iv str) (seq i64) (data str) (off i64) (acc (list str))) -> str
+  (if (fx>= off (len data))
+    (bytes-concat (reverse acc))
+    (let ((end (if (fx< (fx+ off 16000) (len data)) (fx+ off 16000) (len data))))
+      (enc-stream key iv (fx+ seq 1) data end (cons (enc-rec key iv seq (sub data off end)) acc)))))
+
+;; Read exactly want bytes from fd or return nil.
+(def- read-exact ((fd i64) (want i64) (tmo i64) (acc (list str))) -> (? str) !io
+  (if (fx<= want 0)
+    (bytes-concat (reverse acc))
+    (let ((chunk (net/acr-tcp-read-opt fd want tmo)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        nil
+        (read-exact fd (fx- want (len chunk)) tmo (cons chunk acc))))))
+
+;; Serialize Certificate entries with empty per-certificate extensions.
+(def- cert-entries ((chain (list str)) (acc str)) -> str
+  (if (null chain)
+    acc
+    (cert-entries (cdr chain) (cat acc (u24-be (len (car chain))) (car chain) (u16-be 0)))))
+
+;; Build a TLS 1.3 Certificate message carrying an arbitrary DER chain.
+(def- mk-cert-msg ((chain (list str))) -> str
+  (let* ((entries (cert-entries chain ""))
+         (body (cat (bytes-byte 0) (u24-be (len entries)) entries)))
+    (cat (bytes-byte 11) (u24-be (len body)) body)))
+
+;; Serve one handshake: EncryptedExtensions carrying ee-ext, the given chain, then a CertificateVerify signed
+;; with the Ed25519 leaf seed (or cv-raw verbatim when nonempty) and a valid Finished. The server share is the
+;; RFC 7748 section 6.1 key pair, so its public key is a constant.
+(def- serve-chain ((cfd i64) (chain (list str)) (seed str) (cv-raw str) (ee-ext str)) -> bool !io
+  (let ((hdr (read-exact cfd 5 30000 nil)))
+    (if (null hdr)
+      nil
+      (let ((ch (read-exact cfd (read-u16 hdr 3) 30000 nil)))
+        (if (null ch)
+          nil
+          (let* ((cpub (sub ch (fx- (len ch) 32) (len ch)))
+                 (spriv (hex "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))
+                 (spub (hex "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+                 (shared (tls/x25519-scalarmult spriv cpub))
+                 (body (cat (bytes-byte 3) (bytes-byte 3)
+                         (hex "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+                         (bytes-byte 0) (bytes-byte 19) (bytes-byte 3) (bytes-byte 0)
+                         (u16-be 46) (u16-be 43) (u16-be 2) (bytes-byte 3) (bytes-byte 4)
+                         (u16-be 51) (u16-be 36) (u16-be 29) (u16-be 32) spub))
+                 (sh (cat (bytes-byte 2) (u24-be (len body)) body))
+                 (z32 (rep 0 32 nil))
+                 (hs-sec (tls/hkdf-extract (tls/derive-secret (tls/hkdf-extract z32 z32) "derived" "") shared))
+                 (tr0 (cat ch sh))
+                 (s-hs (tls/hkdf-expand-label hs-sec "s hs traffic" (sha256 tr0) 32))
+                 (k (tls/hkdf-expand-label s-hs "key" "" 32))
+                 (iv (tls/hkdf-expand-label s-hs "iv" "" 12))
+                 (ee (cat (bytes-byte 8) (u24-be (fx+ 2 (len ee-ext))) (u16-be (len ee-ext)) ee-ext))
+                 (cert (mk-cert-msg chain))
+                 (tr1 (cat tr0 ee cert))
+                 (ctx (cat (rep 32 64 nil) "TLS 1.3, server CertificateVerify" (bytes-byte 0) (sha256 tr1)))
+                 (sig (tls/ed25519-sign seed ctx))
+                 (cvb (if (equal cv-raw "") (cat (bytes-byte 8) (bytes-byte 7) (u16-be (len sig)) sig) cv-raw))
+                 (cv (cat (bytes-byte 15) (u24-be (len cvb)) cvb))
+                 (tr2 (cat tr1 cv))
+                 (fv (hmac-sha256 (tls/hkdf-expand-label s-hs "finished" "" 32) (sha256 tr2)))
+                 (fin (cat (bytes-byte 20) (u24-be 32) fv)))
+            (net/acr-tcp-write-opt cfd (cat (rec-hdr 22 (len sh)) sh (enc-stream k iv 0 (cat ee cert cv fin) 0 nil)) 30000)
+            (let ((cfhdr (read-exact cfd 5 30000 nil)))
+              (if (null cfhdr) nil (not (null (read-exact cfd (read-u16 cfhdr 3) 30000 nil)))))))))))
+
+;; Accept one connection, serve it, and report completion to the parent.
+(def- chain-server ((lfd i64) (chain (list str)) (seed str) (cv-raw str) (ee-ext str) (parent pid)) -> bool (!io !actors)
+  (let ((cfd (net/acr-tcp-accept-opt lfd 60000)))
+    (if (null cfd)
+      (progn (send parent 'pki-srv-done) nil)
+      (let ((ok (serve-chain cfd chain seed cv-raw ee-ext)))
+        (net/acr-tcp-close cfd)
+        (send parent 'pki-srv-done)
+        ok))))
+
+;; Run one handshake on a private listener whose EncryptedExtensions carry ee-ext; returns 'accept, 'reject or
+;; 'crash. Without ca-mode the client dials sni (localhost maps to 127.0.0.1). A client that fails closed without
+;; connecting is detected by waking the waiting server with a bare connection.
+(def- run-case-ee ((chain (list str)) (seed str) (cv-raw str) (ee-ext str) (ca-mode bool) (sni str) (ca str))
+                   -> sym (!io !fs-ro !actors !try)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      'crash
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (me (self))
+             (_s (spawn chain-server (list lfd chain seed cv-raw ee-ext me)))
+             (r (xa-try (lambda () (if ca-mode (tls/acr-tls-connect-ca "127.0.0.1" port sni ca)
+                                     (tls/acr-tls-connect (if (equal sni "localhost") "127.0.0.1" sni) port 30000)))))
+             (outcome (cond ((not (eq (at r 0) 'ok)) 'crash) ((null (at r 1)) 'reject) (t 'accept))))
+        (if (eq outcome 'accept) (tls/acr-tls-close (at r 1)) nil)
+        (if (recv-match ('pki-srv-done t) ((:after 3000) nil))
+          nil
+          (let ((kick (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+            (if (null kick) nil (net/acr-tcp-close kick))
+            (recv-match ('pki-srv-done t) ((:after 60000) nil))))
+        (net/acr-tcp-close lfd)
+        outcome))))
+
+;; Run one CA-mode handshake.
+(def- run-case ((chain (list str)) (seed str) (sni str) (ca str)) -> sym (!io !fs-ro !actors !try)
+  (run-case-ee chain seed "" "" t sni ca))
+
+;; Report whether CA-mode connect and HTTPS GET fail closed at once, before any handshake, toward a private
+;; listener that never answers: a client that connected would instead wait out its timeout.
+(def- ca-fails-closed ((ca str)) -> bool (!io !fs-ro)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      nil
+      (let* ((t0 (sys-time-ns))
+             (c (tls/acr-tls-connect-ca "127.0.0.1" (cdr lp) "localhost" ca))
+             (r (tls/acr-https-get-ca "127.0.0.1" (cdr lp) "/" ca))
+             (ms (ms-since t0)))
+        (net/acr-tcp-close (car lp))
+        (and (null c) (null r) (fx< ms 2000))))))
+
+;; ---------------- DER / Ed25519 PKI builders ----------------
+
+;; DER length octets.
+(def- der-len ((n i64)) -> str
+  (cond
+    ((fx< n 128) (bytes-byte n))
+    ((fx< n 256) (cat (bytes-byte 129) (bytes-byte n)))
+    (t (cat (bytes-byte 130) (u16-be n)))))
+
+;; DER TLV.
+(def- tlv ((tag i64) (body str)) -> str
+  (cat (bytes-byte tag) (der-len (len body)) body))
+
+;; DER SEQUENCE.
+(def- dseq ((body str)) -> str
+  (tlv 48 body))
+
+;; DER OBJECT IDENTIFIER from hexadecimal value octets.
+(def- oid ((h str)) -> str
+  (tlv 6 (hex h)))
+
+;; Name with a single UTF8String commonName.
+(def- name-cn ((cn str)) -> str
+  (dseq (tlv 49 (dseq (cat (oid "550403") (tlv 12 cn))))))
+
+;; One Extension with an optional DER TRUE critical flag.
+(def- ext ((oid-hex str) (critical bool) (value str)) -> str
+  (dseq (cat (oid oid-hex) (if critical (hex "0101ff") "") (tlv 4 value))))
+
+;; Ed25519 AlgorithmIdentifier.
+(def- ed-alg () -> str
+  (dseq (oid "2b6570")))
+
+;; Ed25519 SubjectPublicKeyInfo.
+(def- spki ((pub str)) -> str
+  (dseq (cat (ed-alg) (tlv 3 (cat (bytes-byte 0) pub)))))
+
+;; A validity window around the present.
+(def- good-validity () -> str
+  (dseq (cat (tlv 23 "250101000000Z") (tlv 23 "491231235959Z"))))
+
+;; v3 TBSCertificate with an Ed25519 signature algorithm and key.
+(def- mk-tbs ((serial i64) (issuer str) (subject str) (pub str) (exts (list str))) -> str
+  (dseq (cat (hex "a003020102") (tlv 2 (bytes-byte serial)) (ed-alg) issuer (good-validity) subject (spki pub)
+          (if (null exts) "" (tlv 163 (dseq (bytes-concat exts)))))))
+
+;; Sign a TBSCertificate with an Ed25519 seed.
+(def- sign-cert ((tbs str) (seed str)) -> str
+  (dseq (cat tbs (ed-alg) (tlv 3 (cat (bytes-byte 0) (tls/ed25519-sign seed tbs))))))
+
+;; BasicConstraints with raw hexadecimal SEQUENCE content.
+(def- bc-ext ((body-hex str)) -> str
+  (ext "551d13" t (dseq (hex body-hex))))
+
+;; Critical KeyUsage keyCertSign and cRLSign.
+(def- ku-ca () -> str
+  (ext "551d0f" t (tlv 3 (hex "0106"))))
+
+;; Critical KeyUsage digitalSignature.
+(def- ku-ds () -> str
+  (ext "551d0f" t (tlv 3 (hex "0780"))))
+
+;; Standard CA extensions.
+(def- ca-exts () -> (list str)
+  (list (bc-ext "0101ff") (ku-ca)))
+
+;; subjectAltName with one dNSName.
+(def- san-dns ((h str)) -> str
+  (ext "551d11" nil (dseq (tlv 130 h))))
+
+;; subjectAltName with one iPAddress given as hexadecimal octets.
+(def- san-ip ((h str)) -> str
+  (ext "551d11" nil (dseq (tlv 135 (hex h)))))
+
+;; ExtendedKeyUsage with one purpose OID.
+(def- eku ((oid-hex str)) -> str
+  (ext "551d25" nil (dseq (oid oid-hex))))
+
+;; NameConstraints with raw permitted [0] and excluded [1] GeneralSubtrees contents ("" omits a list).
+(def- nc ((critical bool) (permitted str) (excluded str)) -> str
+  (ext "551d1e" critical (dseq (cat (if (equal permitted "") "" (tlv 160 permitted))
+                                    (if (equal excluded "") "" (tlv 161 excluded))))))
+
+;; One GeneralSubtree with a dNSName base.
+(def- st-dns ((h str)) -> str
+  (dseq (tlv 130 h)))
+
+;; One GeneralSubtree with an iPAddress base given as hexadecimal address-and-mask octets.
+(def- st-ip ((h str)) -> str
+  (dseq (tlv 135 (hex h))))
+
+;; Standard leaf extensions for localhost.
+(def- leaf-exts () -> (list str)
+  (list (san-dns "localhost") (ku-ds)))
+
+;; Fresh Ed25519 key pair as (public . seed).
+(def- keypair () -> (pair str str) !fs-ro
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (pub (tls/acr-tls-cert-pubkey (car cp))))
+    (if (null pub) (error "t_huntlib_tls_pki FAIL: no Ed25519 key") (cons pub (cdr cp)))))
+
+;; RSA sha256WithRSAEncryption AlgorithmIdentifier.
+(def- rsa-alg () -> str
+  (dseq (cat (oid "2a864886f70d01010b") (hex "0500"))))
+
+;; RSA SubjectPublicKeyInfo for a 2048-bit modulus and e = 65537.
+(def- rsa-spki ((m str)) -> str
+  (dseq (cat (dseq (cat (oid "2a864886f70d010101") (hex "0500")))
+          (tlv 3 (cat (bytes-byte 0) (dseq (cat (tlv 2 (cat (bytes-byte 0) m)) (tlv 2 (hex "010001")))))))))
+
+;; Synthetic odd 2048-bit modulus for RSA certificates whose signatures are never valid.
+(def- fake-modulus () -> str
+  (cat (bytes-byte 200) (rep 7 254 nil) (bytes-byte 1)))
+
+;; RSA-keyed v3 certificate with an arbitrary signature body (an anchor's self-signature is never checked).
+(def- rsa-cert ((issuer str) (subject str) (m str) (exts (list str)) (sigbody str)) -> str
+  (let ((tbs (dseq (cat (hex "a003020102") (tlv 2 (bytes-byte 7)) (rsa-alg) issuer (good-validity) subject (rsa-spki m)
+                     (tlv 163 (dseq (bytes-concat exts)))))))
+    (dseq (cat tbs (rsa-alg) (tlv 3 (cat (bytes-byte 0) sigbody))))))
+
+;; Base64 alphabet character.
+(def- b64c ((v i64)) -> str
+  (sub "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" v (fx+ v 1)))
+
+;; Base64-encode with padding.
+(def- b64-loop ((s str) (i i64) (acc (list str))) -> str
+  (let ((n (len s)))
+    (cond
+      ((fx>= i n) (bytes-concat (reverse acc)))
+      ((fx= (fx- n i) 1)
+       (let ((b0 (byte s i)))
+         (b64-loop s (fx+ i 3) (cons (cat (b64c (fxshr b0 2)) (b64c (fxand (fxshl b0 4) 63)) "==") acc))))
+      ((fx= (fx- n i) 2)
+       (let ((b0 (byte s i))
+             (b1 (byte s (fx+ i 1))))
+         (b64-loop s (fx+ i 3)
+           (cons (cat (b64c (fxshr b0 2)) (b64c (fxand (fxor (fxshl b0 4) (fxshr b1 4)) 63))
+                   (b64c (fxand (fxshl b1 2) 63)) "=") acc))))
+      (t
+       (let ((b0 (byte s i))
+             (b1 (byte s (fx+ i 1)))
+             (b2 (byte s (fx+ i 2))))
+         (b64-loop s (fx+ i 3)
+           (cons (cat (b64c (fxshr b0 2)) (b64c (fxand (fxor (fxshl b0 4) (fxshr b1 4)) 63))
+                   (b64c (fxand (fxor (fxshl b1 2) (fxshr b2 6)) 63)) (b64c (fxand b2 63))) acc)))))))
+
+;; Wrap DER as an inline PEM CERTIFICATE block.
+(def- pem ((der str)) -> str
+  (cat "-----BEGIN CERTIFICATE-----\n" (b64-loop der 0 nil) "\n-----END CERTIFICATE-----\n"))
+
+;; Shared Ed25519 test PKI: root, intermediate and leaf keys and names, plus the root as an inline PEM bundle.
+(struct Pki (rseed str) (rpub str) (iseed str) (ipub str) (lseed str) (lpub str) (rn str) (in str) (ln str) (rp str))
+
+;; Build the shared test PKI with fresh keys.
+(def- mk-pki () -> Pki !fs-ro
+  (let* ((rk (keypair)) (ik (keypair)) (lk (keypair))
+         (rn (name-cn "Hunt Root")))
+    (make-pki (cdr rk) (car rk) (cdr ik) (car ik) (cdr lk) (car lk) rn (name-cn "Hunt Int") (name-cn "localhost")
+      (pem (sign-cert (mk-tbs 1 rn rn (car rk) (ca-exts)) (cdr rk))))))
+
+;; Root bundle holding one self-signed root for the shared root key with the given extensions.
+(def- root-pem ((k Pki) (exts (list str))) -> str
+  (pem (sign-cert (mk-tbs 1 (pki-rn k) (pki-rn k) (pki-rpub k) exts) (pki-rseed k))))
+
+;; Leaf with the given subject and extensions, issued directly by the root.
+(def- root-leaf ((k Pki) (subject str) (exts (list str))) -> str
+  (sign-cert (mk-tbs 2 (pki-rn k) subject (pki-lpub k) exts) (pki-rseed k)))
+
+;; Intermediate CA issued by the root with the given extensions.
+(def- inter ((k Pki) (exts (list str))) -> str
+  (sign-cert (mk-tbs 3 (pki-rn k) (pki-in k) (pki-ipub k) exts) (pki-rseed k)))
+
+;; Leaf with the given subject and extensions, issued by the intermediate.
+(def- inter-leaf ((k Pki) (subject str) (exts (list str))) -> str
+  (sign-cert (mk-tbs 2 (pki-in k) subject (pki-lpub k) exts) (pki-iseed k)))
+
+;; Run one CA-mode handshake for host against a leaf issued directly by the root.
+(def- one ((k Pki) (cert str) (host str)) -> sym (!io !fs-ro !actors !try)
+  (run-case (list cert) (pki-lseed k) host (pki-rp k)))
+
+;; Run one CA-mode handshake for host: a prebuilt leaf issued by the intermediate, below an intermediate with int-exts.
+(def- via ((k Pki) (int-exts (list str)) (leaf str) (host str)) -> sym (!io !fs-ro !actors !try)
+  (run-case (list leaf (inter k int-exts)) (pki-lseed k) host (pki-rp k)))
+
+;; Report one handshake outcome against its expectation.
+(def- expect ((label str) (got sym) (want sym) (fails i64)) -> i64 !io
+  (check-ok (cat label " (got " (str got) ", want " (str want) ")") (eq got want) fails))
+
+;; ---------------- RFC 6125 identity matching ----------------
+
+;; Match a host against SAN strings only (SAN present, no CN).
+(def- san-match ((host str) (sans (list str))) -> bool
+  (tls/acr-tls-hostname-match host sans "" t))
+
+;; Reject IP-like names that are not canonical addresses, invalid DNS names and IPv6 edge forms, accept one trailing
+;; root dot, and keep 7f516d9's typed IP/DNS separation and digit-leading wildcard rules.
+(def- test-identity ((fails i64)) -> i64 !io
+  (let* ((v6one "0000:0000:0000:0000:0000:0000:0000:0001")
+         (long63 (cat (rep 97 63 nil) ".com"))
+         (long64 (cat (rep 97 64 nil) ".com"))
+         (f (check-ok "root-dot DNS host" (san-match "www.example.com." (list "www.example.com")) fails))
+         (f (check-ok "root-dot IPv4 host" (san-match "127.0.0.1." (list "127.0.0.1")) f))
+         (f (check-ok "two root dots" (not (san-match "www.example.com.." (list "www.example.com"))) f))
+         (f (check-ok "IP-like 127.000.000.001 is no DNS name" (not (san-match "127.000.000.001" (list "127.000.000.001"))) f))
+         (f (check-ok "IP-like 127.1 is no DNS name" (not (san-match "127.1" (list "127.1"))) f))
+         (f (check-ok "IP-like 256.0.0.1 is no DNS name" (not (san-match "256.0.0.1" (list "256.0.0.1"))) f))
+         (f (check-ok "IP-like 1.2.3.4.5 is no DNS name" (not (san-match "1.2.3.4.5" (list "1.2.3.4.5"))) f))
+         (f (check-ok "all-digit final label" (not (san-match "example.123" (list "example.123"))) f))
+         (f (check-ok "empty label" (not (san-match "a..example.com" (list "a..example.com"))) f))
+         (f (check-ok "host containing *" (not (san-match "*.example.com" (list "*.example.com"))) f))
+         (f (check-ok "host containing a space" (not (san-match "a b.example.com" (list "a b.example.com"))) f))
+         (f (check-ok "64-byte label" (not (san-match long64 (list long64))) f))
+         (f (check-ok "63-byte label" (san-match long63 (list long63)) f))
+         (f (check-ok "digit-leading host under a wildcard" (san-match "1a.example.com" (list "*.example.com")) f))
+         (f (check-ok "IPv4 literal vs wildcard" (not (san-match "127.0.0.1" (list "*.0.0.1"))) f))
+         (f (check-ok "bracketed IPv6 host" (san-match "[::1]" (list v6one)) f))
+         (f (check-ok "compressed IPv6 host" (san-match "::1" (list v6one)) f))
+         (f (check-ok "unbalanced IPv6 bracket" (not (san-match "[::1" (list v6one))) f))
+         (f (check-ok "IPv6 zone id" (not (san-match "::1%lo" (list v6one))) f))
+         (f (check-ok "IPv4-mapped IPv6 vs IPv4 SAN" (not (san-match "::ffff:127.0.0.1" (list "127.0.0.1"))) f))
+         (f (check-ok "IPv4 host vs IPv6 SAN" (not (san-match "0.0.0.1" (list v6one))) f))
+         (f (check-ok "CN fallback with a root dot" (tls/acr-tls-hostname-match "fallback.example." nil "fallback.example" nil) f))
+         (f (check-ok "IP never matches the CN" (not (tls/acr-tls-hostname-match "127.0.0.1" nil "127.0.0.1" nil)) f))
+         (f (check-ok "IP needs a SAN" (not (tls/acr-tls-hostname-match "127.0.0.1" (list "127.0.0.1") "" nil)) f)))
+    (print "  RFC 6125 identity matching: checked")
+    f))
+
+;; ---------------- Fixed OpenSSL-generated signature vectors ----------------
+
+;; OpenSSL RSA-2048 (e = 65537) modulus behind the RSA-PSS and PKCS #1 vectors.
+(def- vec-rsa-n () -> str
+  (hex (cat "9d2f54f2ef7257a1c241c6bd13ee76dc3211b3645ae040bd4d984a0b03fd8f5a9737450cd78cde2c090511f52cffc75395da8ad66eaf909487f1b926"
+            "253829a61875244f1aa9aa575b18abcbda5ef1aada22c0478d8b4f2d334d73b7f1a9394d8894719583ce44537e53e77836439b6da93f7f5cd07e2242"
+            "cd5beb858767cb5b7a2dd91e1b436ebcad4227663ea000284ff52b672c2e7738d1e7815f76c3137d2280a4c8cf85cbe5f0f72e713f86956cde37825c"
+            "26c6eda5c9e29f71ec2ed96689d7f4877609f10ec1198d89830d0658c02274e0b605c0d103884be2a624fabe68fa45a886e4219a1d1e6413d88da08d"
+            "8ee7ae93ee1dc01a0315cd0cf795d133")))
+
+;; Valid RSA-PSS-SHA256 signature (MGF1-SHA256, 32-byte salt) over vec-msg.
+(def- vec-pss-ok () -> str
+  (hex (cat "06d2208fdb48647925e7b0f6dd35a24c36bae172c250dfa96ea071c12b325253ece5c878809935ac4ded3541216f0458a9868818ab2bed1e5e61222d"
+            "dda6a883bc001600c9225841aa442a95e47994a7f445d67efa4fb29145dc87a65a05de08cfec3d101bd22bb99d19481a4c15a3031f035d8f5417a04d"
+            "3c3d21321d2b35c2bad1c017b50be97995ff7cef1ebcf7619ec0a2c446beb01f2d1041874dccd34f80447dfb7247e45da7292bc7215a0addd507a371"
+            "9848cd4b33b8dcbd4923db05fc2b385ec3555efc9873eea354301c5022f329a5458abc3b0de8f6397f6eb44aef1f566636f24c6709f19d7ba172122b"
+            "2cfad1e8a8f4ee7307dcacab0f1457e4")))
+
+;; RSA-PSS signature with a 20-byte salt, which TLS rsa_pss_rsae_sha256 forbids.
+(def- vec-pss-salt20 () -> str
+  (hex (cat "601469ecd460a49dcd959b8dd93b219101d91244183deccc7bba268a7978d731321423a55f017a18d0d338945411d9551869262ae4690044a529bc4e"
+            "3bf9ba6d0ba420c9474f93610c9af7650d042d8efe5cc52c400150a8720511e0ce679d55db04cfacc695ba1b482f629fae3654d0ad251c6cd7b008bd"
+            "a2d790ef35d8adee991dc5d6701b6cf5ac017344f087a702c24f151898af96a9371549ab2e345405c3b8d7202e2b1ab731a1e6c30803cea03c21d774"
+            "ecd7814c65ca6d6c2f1b83169d415b145adeb95142d635630f38a35b455a76be83818e07e8f32eb5ae8ad9f2766a88ea3aa185f2e8ddf119197f1327"
+            "e1c8ee53d8c9fe9395016dba09740baa")))
+
+;; Valid RSASSA-PKCS1-v1_5 SHA-256 signature over vec-msg.
+(def- vec-pkcs1-ok () -> str
+  (hex (cat "174aea60b844a9421ea9a7c90319f8c5617acbce9986308d0713517a3c92f3ecb4f542e88c03280ea67ce332ab3fa11b66ac612b246f280aa84c45c3"
+            "c155250e7196b7f93bda154c0fe974a668732a07df26a10391a363fe3bce215e31e7e7617238ef24088570cf96b1b089a3b9ad120f05bd3422022eba"
+            "84d21cf50d8a848e183fd6a2ec16b2452b404da2568e06c0605c7fb4026d0c0e5317e7167b239b95d9d20c224fba2642bb0a839268f54541eacd2a67"
+            "f0711f163ac4ec85a1b0827ba06c3ba3cf649f48c4e4de47424707b0822770476a703cb3840688855e7ace24e4dfed9bf2dc992c511ed9fe5931afcb"
+            "80098d6f98e8acf679a6c0903b0c05d0")))
+
+;; Raw RSA signature over an EMSA-PSS block whose leftmost (must-be-zero) bit is set.
+(def- vec-raw-topbit () -> str
+  (hex (cat "414b43fd9548106a0abc4d7056d2329bf2da02910b462cb3ec05850def3e3091baabc257bc766ba124e3394ed8d576a01228aac3c43e47a39f1058e4"
+            "2d91a05f081e38b12d1a5d4db154414b92d313de0637c665274604ffac14057be22fb7adf603d79a06accdb9da234e3f7b90d253eb935b2429aa5ca1"
+            "3e2879741f1e805300e39693f8d7212643e321af7f9d80786e0c1a636c943cd44282e93178862d18cbf8d55a3bc3eb9c488db6960cffe15e3d494e4b"
+            "80a6954a61c9071baea6d5a9e34df24750d2e2c6fa8646ec45d5f1448a93a30d0959dea7573215a2a6cd97d295f27ed44b0ff847517485dd682938af"
+            "ce009d5805aa9b39f65567e136edced6")))
+
+;; OpenSSL RSA-2048 modulus with public exponent 3.
+(def- vec-rsa3-n () -> str
+  (hex (cat "9e734b541ddd96f3940e0ad14e0ac83aa5baa79111d9198c89be392d727a7191ca3927d94f776240f480c5bf47ee79cf7a1ea83c473eb6979de269a3"
+            "65f03778b01b021a3b206ed8e03c97cce2eea856036d00e59dacfd71749d5f4423e5c98ad149dbb1d046f0665067fddf6d5dc010c29b8323bed6ad38"
+            "a227a9c1e1979c652ef66713461e00087f8673f826f44516bdaab8de3ed3761b8803624fa326b5bffebfd01f6d56fd6d606f3b61b222d190ada1c864"
+            "b0c429494fd3d1a62a74b995152d459aaff7adbbb6c2dcd03ae543bd1a61157d0c60cd58f8947b29b555068ad44fffe8fd04664ee45b108eab5fd712"
+            "7677d0bd6da50db55aef7730b1059a9b")))
+
+;; Valid RSA-PSS-SHA256 signature over vec-msg under the e = 3 modulus.
+(def- vec-rsa3-pss () -> str
+  (hex (cat "1beb9037a961abe28c5f150cde60af8dd6d0ee2753c08ca40ff02f0bc5b688c09b53427c783cdbd95077b72500584857a29fdc6d55a3c6a4901f9b00"
+            "cd0609a4ed556401c8bab9a2e57b7311c757f9f51161e8958d0333cbb4c3efffd1c5d5be9909d6a52b1edd1bb7979aa5ca2a45d3f6cf0df4817249fa"
+            "91dac58171373f52db3ea6a389905b81e226209c4cba49d0e38cc7c88c8e4ea6e55e40faea68786d8921f91e9a755a0d10cdc1caa54ade02d987463b"
+            "38b0acdc3aa805b3b381ab6205981f9101f9bc5a6ca6cff523a116bf3b2d3adce0175753f7bb852d9798bc10b6bf5ac253aed1b03ba6f54691da6328"
+            "029d3ecb5a7ec8ed12b1b2bfbf681ada")))
+
+;; Uncompressed SEC1 P-256 public point for the ECDSA vector.
+(def- vec-ec-pub () -> str
+  (hex (cat "04506edcaa48940942f25dbb0c7b24f81b6cba7b1c065124c6a5d5965e63cfa13c34c3c8f32d61d2b215672f1c22930e4fbb9cb405e1ec1a8274291a"
+            "aca544313c")))
+
+;; Valid DER ECDSA-P256-SHA256 signature over vec-msg.
+(def- vec-ec-sig () -> str
+  (hex (cat "3044022025b82757096ffef45c4ed9f1418ed27fc19d0095ce9040df9acf0f9621a5f09c0220652b4b21225e856c97697b7c4d54cfb38d504efc2254"
+            "9d50f5cb310c8fd90308")))
+
+;; Message signed by every fixed vector.
+(def- vec-msg () -> str
+  "acr-tls pss vector")
+
+;; Flip the lowest bit of the last byte.
+(def- flip-last ((s str)) -> str
+  (cat (sub s 0 (fx- (len s) 1)) (bytes-byte (fxxor (byte s (fx- (len s) 1)) 1))))
+
+;; Check RSA (PSS and PKCS #1 v1.5, e = 65537 and e = 3) and ECDSA-P256 vectors through the chunked exact-integer
+;; conversions, and bound the cost of rejecting 60000-byte RSA signatures (NEW: they took hours).
+(def- test-signatures ((fails i64)) -> i64 !io
+  (let* ((n (vec-rsa-n))
+         (msg (vec-msg))
+         (f (check-ok "RSA-PSS valid vector" (tls/rsa-pss-sha256-verify n 65537 msg (vec-pss-ok)) fails))
+         (f (check-ok "RSA-PSS wrong message" (not (tls/rsa-pss-sha256-verify n 65537 "x" (vec-pss-ok))) f))
+         (f (check-ok "RSA-PSS 20-byte salt" (not (tls/rsa-pss-sha256-verify n 65537 msg (vec-pss-salt20))) f))
+         (f (check-ok "RSA-PSS leftmost bit set" (not (tls/rsa-pss-sha256-verify n 65537 msg (vec-raw-topbit))) f))
+         (f (check-ok "RSA-PSS s = n" (not (tls/rsa-pss-sha256-verify n 65537 msg n)) f))
+         (f (check-ok "RSA-PSS short signature" (not (tls/rsa-pss-sha256-verify n 65537 msg (sub (vec-pss-ok) 1 256))) f))
+         (f (check-ok "RSA even modulus" (not (tls/rsa-pss-sha256-verify (cat (sub n 0 255) (bytes-byte 2)) 65537 msg (vec-pss-ok))) f))
+         (f (check-ok "RSA-PSS e = 3 valid" (tls/rsa-pss-sha256-verify (vec-rsa3-n) 3 msg (vec-rsa3-pss)) f))
+         (f (check-ok "PKCS #1 v1.5 valid vector" (tls/rsa-pkcs1-sha256-verify n 65537 msg (vec-pkcs1-ok)) f))
+         (f (check-ok "PKCS #1 v1.5 given PSS" (not (tls/rsa-pkcs1-sha256-verify n 65537 msg (vec-pss-ok))) f))
+         (f (check-ok "ECDSA-P256 valid vector" (tls/ecdsa-p256-verify (vec-ec-pub) msg (vec-ec-sig)) f))
+         (f (check-ok "ECDSA-P256 tampered s" (not (tls/ecdsa-p256-verify (vec-ec-pub) msg (flip-last (vec-ec-sig)))) f))
+         (big (rep 9 60000 nil))
+         (t0 (sys-time-ns))
+         (dos (or (tls/rsa-pss-sha256-verify n 65537 msg big) (tls/rsa-pkcs1-sha256-verify n 65537 msg big)))
+         (dos-ms (ms-since t0))
+         (f (check-ok (cat "60000-byte RSA signatures rejected in bounded time (" (str dos-ms) " ms)")
+              (and (not dos) (fx< dos-ms 1000)) f)))
+    (print "  RSA / ECDSA vectors and DoS bound: checked")
+    f))
+
+;; ---------------- Live PKI handshakes ----------------
+
+;; Path building, anchors and the RSA DoS bounds: a bounded DFS over capable issuers that skips unusable chain
+;; certificates, checks anchor EKU and never spends unbounded CPU on hostile chains or signatures.
+(def- test-paths ((k Pki) (fails i64)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((lseed (pki-lseed k))
+         (rp (pki-rp k))
+         (ln (pki-ln k))
+         (leaf (root-leaf k ln (leaf-exts)))
+         (std (inter-leaf k ln (leaf-exts)))
+         (xk (keypair))
+         (xn (name-cn "Loop CA"))
+         (loop-ca (lambda ((serial i64)) (sign-cert (mk-tbs serial xn xn (car xk) (ca-exts)) (cdr xk))))
+         (f (expect "baseline leaf" (one k leaf "localhost") 'accept fails))
+         (f (expect "baseline via intermediate" (via k (ca-exts) std "localhost") 'accept f))
+         (f (expect "wrong host" (one k leaf "evil.example") 'reject f))
+         (f (check-ok "empty CA bundles (/dev/null, \"\", no certificate) fail closed before connecting"
+              (and (ca-fails-closed "/dev/null") (ca-fails-closed "") (ca-fails-closed "-----BEGIN CERTIFICATE-----")) f))
+         (t0 (sys-time-ns))
+         (f (expect "NEW three mutually signed same-name CAs (exponential path search)"
+              (run-case (list (sign-cert (mk-tbs 2 xn ln (pki-lpub k) (leaf-exts)) (cdr xk))
+                              (funcall loop-ca 3) (funcall loop-ca 4) (funcall loop-ca 5))
+                lseed "localhost" rp) 'reject f))
+         (f (check-ok (cat "NEW mutually signed CAs rejected in bounded time (" (str (ms-since t0)) " ms)")
+              (fx< (ms-since t0) 30000) f))
+         (f (expect "NEW unsupported extra chain certificate" (run-case (list leaf (hex "3003020101")) lseed "localhost" rp) 'accept f))
+         (f (expect "decoy intermediate with the same name first"
+              (run-case (list std (sign-cert (mk-tbs 6 (pki-rn k) (pki-in k) (car xk) (ca-exts)) (pki-rseed k))
+                              (inter k (ca-exts)))
+                lseed "localhost" rp) 'accept f))
+         (f (expect "pathLenConstraint 0 above an intermediate"
+              (run-case (list std (inter k (ca-exts))) lseed "localhost"
+                (root-pem k (list (bc-ext "0101ff020100") (ku-ca)))) 'reject f))
+         (f (expect "NEW anchor EKU emailProtection only"
+              (run-case (list leaf) lseed "localhost" (root-pem k (list (bc-ext "0101ff") (ku-ca) (eku "2b06010505070304")))) 'reject f))
+         (f (expect "anchor EKU serverAuth"
+              (run-case (list leaf) lseed "localhost" (root-pem k (list (bc-ext "0101ff") (ku-ca) (eku "2b06010505070301")))) 'accept f))
+         (f (expect "NEW anchor self-signed with an unsupported algorithm (sha1WithRSAEncryption)"
+              (let* ((alg (dseq (cat (oid "2a864886f70d010105") (hex "0500"))))
+                     (tbs (dseq (cat (hex "a003020102") (tlv 2 (bytes-byte 1)) alg (pki-rn k) (good-validity) (pki-rn k)
+                                  (spki (pki-rpub k)) (tlv 163 (dseq (bytes-concat (ca-exts))))))))
+                (run-case (list leaf) lseed "localhost" (pem (dseq (cat tbs alg (tlv 3 (cat (bytes-byte 0) (rep 7 64 nil)))))))) 'accept f))
+         (t1 (sys-time-ns))
+         (rsa-root (name-cn "Hunt RSA Root"))
+         (f (expect "NEW RSA issuer with a 60000-byte certificate signature"
+              (let ((tbs (dseq (cat (hex "a003020102") (tlv 2 (bytes-byte 2)) (rsa-alg) rsa-root (good-validity) ln (spki (pki-lpub k))
+                                 (tlv 163 (dseq (bytes-concat (leaf-exts))))))))
+                (run-case (list (dseq (cat tbs (rsa-alg) (tlv 3 (cat (bytes-byte 0) (rep 9 60000 nil)))))) lseed "localhost"
+                  (cat rp (pem (rsa-cert rsa-root rsa-root (fake-modulus) (ca-exts) (rep 9 256 nil)))))) 'reject f))
+         (f (expect "NEW RSA leaf with a 60000-byte CertificateVerify (unauthenticated mode)"
+              (run-case-ee (list (rsa-cert ln ln (fake-modulus) (list (san-dns "localhost")) (rep 9 256 nil))) lseed
+                (cat (bytes-byte 8) (bytes-byte 4) (u16-be 60000) (rep 9 60000 nil)) "" nil "localhost" "") 'reject f))
+         (f (check-ok (cat "NEW oversized RSA signatures rejected promptly (" (str (ms-since t1)) " ms)")
+              (fx< (ms-since t1) 30000) f)))
+    (print "  path building, anchors and RSA DoS bounds: checked")
+    f))
+
+;; NameConstraints: dNSName and CIDR iPAddress subtrees, permitted and excluded, over SANs and the reference
+;; identity, with malformed constraints and CN fallback failing closed (NEW: 7f516d9 rejected every constrained CA).
+(def- test-name-constraints ((k Pki) (fails i64)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((lseed (pki-lseed k))
+         (rp (pki-rp k))
+         (ln (pki-ln k))
+         (bc (bc-ext "0101ff"))
+         (std (inter-leaf k ln (leaf-exts)))
+         (ip-leaf (inter-leaf k ln (list (san-ip "7f000001") (ku-ds))))
+         (wild-leaf (inter-leaf k ln (list (san-dns "*.example.com") (ku-ds))))
+         (f (expect "NEW critical NC permitting localhost" (via k (list bc (ku-ca) (nc t (st-dns "localhost") "")) std "localhost") 'accept fails))
+         (f (expect "NC permitting only example.org" (via k (list bc (ku-ca) (nc t (st-dns "example.org") "")) std "localhost") 'reject f))
+         (f (expect "NC excluding localhost" (via k (list bc (ku-ca) (nc t "" (st-dns "localhost"))) std "localhost") 'reject f))
+         (f (expect "NC .localhost excludes the base name" (via k (list bc (ku-ca) (nc t (st-dns ".localhost") "")) std "localhost") 'reject f))
+         (f (expect "NC excluded subtree reached through a wildcard SAN"
+              (via k (list bc (ku-ca) (nc t "" (st-dns "a.example.com"))) wild-leaf "a.example.com") 'reject f))
+         (f (expect "NEW NC excluded sibling leaves a wildcard usable"
+              (via k (list bc (ku-ca) (nc t "" (st-dns "a.example.com"))) wild-leaf "b.example.com") 'accept f))
+         (f (expect "NEW NC IPv4 127.0.0.0/8 permits 127.0.0.1"
+              (via k (list bc (ku-ca) (nc t (st-ip "7f000000ff000000") "")) ip-leaf "127.0.0.1") 'accept f))
+         (f (expect "NC IPv4 10.0.0.0/8 excludes 127.0.0.1"
+              (via k (list bc (ku-ca) (nc t (st-ip "0a000000ff000000") "")) ip-leaf "127.0.0.1") 'reject f))
+         (f (expect "NC IPv6-only permitted subtree excludes IPv4"
+              (via k (list bc (ku-ca) (nc t (st-ip (cat (rep-hex "00" 16) "ffffffffffffffffffffffffffffff00")) "")) ip-leaf "127.0.0.1")
+              'reject f))
+         (f (expect "NC excluded IPv6 ::1/128"
+              (via k (list bc (ku-ca) (nc t "" (st-ip (cat (rep-hex "00" 15) "01" (rep-hex "ff" 16)))))
+                (inter-leaf k ln (list (san-ip (cat (rep-hex "00" 15) "01")) (ku-ds))) "::1") 'reject f))
+         (f (expect "NEW NC IP-only subtree leaves DNS names free"
+              (via k (list bc (ku-ca) (nc t (st-ip "0a000000ff000000") "")) std "localhost") 'accept f))
+         (f (expect "NEW NC directoryName-only subtree is skipped"
+              (via k (list bc (ku-ca) (nc t (dseq (tlv 164 (pki-in k))) "")) std "localhost") 'accept f))
+         (f (expect "NC on the anchor permitting only example.org"
+              (run-case (list (root-leaf k (pki-ln k) (leaf-exts))) lseed "localhost"
+                (root-pem k (list bc (ku-ca) (nc t (st-dns "example.org") "")))) 'reject f))
+         (f (expect "NC with a leaf relying on the CN fallback"
+              (via k (list bc (ku-ca) (nc t (st-dns "localhost") "")) (inter-leaf k ln (list (ku-ds))) "localhost") 'reject f))
+         (f (expect "NC with a non-CIDR mask" (via k (list bc (ku-ca) (nc t (st-ip "7f000000ff00ff00") "")) ip-leaf "127.0.0.1") 'reject f))
+         (f (expect "NC with an empty-label dNSName" (via k (list bc (ku-ca) (nc t (st-dns "bad..example") "")) std "localhost") 'reject f))
+         (f (expect "NC GeneralSubtree carrying a minimum"
+              (via k (list bc (ku-ca) (nc t (dseq (cat (tlv 130 "localhost") (hex "800100"))) "")) std "localhost") 'reject f)))
+    (print "  name constraints: checked")
+    f))
+
+;; Repeat a two-digit hex unit n times.
+(def- rep-hex ((unit str) (n i64)) -> str
+  (if (fx<= n 0) "" (cat unit (rep-hex unit (fx- n 1)))))
+
+;; DER strictness, RFC 6125 identities and SNI handling over live CA-mode and unauthenticated handshakes.
+(def- test-der-identity ((k Pki) (fails i64)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((lseed (pki-lseed k))
+         (rp (pki-rp k))
+         (rn (pki-rn k))
+         (ln (pki-ln k))
+         (leaf (root-leaf k ln (leaf-exts)))
+         (std (inter-leaf k ln (leaf-exts)))
+         (lwith (lambda ((exts (list str))) (root-leaf k ln exts)))
+         (lext (lambda ((e str)) (root-leaf k ln (list (san-dns "localhost") (ku-ds) e))))
+         (f (expect "NEW pathLenConstraint with a non-minimal length (02 81 01 00)"
+              (let* ((i2n (name-cn "Hunt Int2")) (i2k (keypair)))
+                (run-case (list (sign-cert (mk-tbs 2 i2n ln (pki-lpub k) (leaf-exts)) (cdr i2k))
+                                (sign-cert (mk-tbs 4 (pki-in k) i2n (car i2k) (ca-exts)) (pki-iseed k))
+                                (inter k (list (bc-ext "0101ff02810100") (ku-ca))))
+                  lseed "localhost" rp)) 'reject fails))
+         (f (expect "NEW BasicConstraints cA encoded 0x01" (via k (list (bc-ext "010101") (ku-ca)) std "localhost") 'reject f))
+         (f (expect "BasicConstraints explicit cA FALSE is no CA" (via k (list (bc-ext "010100") (ku-ca)) std "localhost") 'reject f))
+         (f (expect "NEW critical flag encoded 0x01 on SAN"
+              (one k (funcall lwith (list (dseq (cat (oid "551d11") (hex "010101") (tlv 4 (dseq (tlv 130 "localhost"))))) (ku-ds))) "localhost")
+              'reject f))
+         (f (expect "NEW explicit critical FALSE on SAN (DER omits it)"
+              (one k (funcall lwith (list (dseq (cat (oid "551d11") (hex "010100") (tlv 4 (dseq (tlv 130 "localhost"))))) (ku-ds))) "localhost")
+              'reject f))
+         (f (expect "unknown critical extension" (one k (funcall lext (ext "2a0304" t (hex "0500"))) "localhost") 'reject f))
+         (f (expect "unknown noncritical extension" (one k (funcall lext (ext "2a0304" nil (hex "0500"))) "localhost") 'accept f))
+         (f (expect "NEW invalid high-tag-number GeneralName (9f 02 01 00)"
+              (one k (funcall lwith (list (ext "551d11" nil (dseq (cat (hex "9f020100") (tlv 130 "localhost")))) (ku-ds))) "localhost")
+              'reject f))
+         (f (expect "NEW v1 certificate carrying extensions"
+              (one k (sign-cert (dseq (cat (tlv 2 (bytes-byte 2)) (ed-alg) rn (good-validity) ln (spki (pki-lpub k))
+                                        (tlv 163 (dseq (bytes-concat (leaf-exts)))))) (pki-rseed k)) "localhost") 'reject f))
+         (f (expect "NEW serial that is no INTEGER"
+              (one k (sign-cert (dseq (cat (hex "a003020102") (tlv 4 (bytes-byte 2)) (ed-alg) rn (good-validity) ln
+                                        (spki (pki-lpub k)) (tlv 163 (dseq (bytes-concat (leaf-exts)))))) (pki-rseed k)) "localhost")
+              'reject f))
+         (f (expect "NEW Ed25519 AlgorithmIdentifier with NULL parameters"
+              (let* ((alg (dseq (cat (oid "2b6570") (hex "0500"))))
+                     (tbs (dseq (cat (hex "a003020102") (tlv 2 (bytes-byte 9)) alg rn (good-validity) ln (spki (pki-lpub k))
+                                  (tlv 163 (dseq (bytes-concat (leaf-exts))))))))
+                (one k (dseq (cat tbs alg (tlv 3 (cat (bytes-byte 0) (tls/ed25519-sign (pki-rseed k) tbs))))) "localhost")) 'reject f))
+         (f (expect "NEW root-dot host localhost." (one k leaf "localhost.") 'accept f))
+         (f (expect "NEW IP-like host 127.000.000.001 vs dNSName 127.000.000.001"
+              (one k (funcall lwith (list (san-dns "127.000.000.001") (ku-ds))) "127.000.000.001") 'reject f))
+         (f (expect "iPAddress 127.0.0.1 for an IP host" (one k (funcall lwith (list (san-ip "7f000001") (ku-ds))) "127.0.0.1") 'accept f))
+         (f (expect "iPAddress ::1 for an IPv6 host"
+              (one k (funcall lwith (list (san-ip (cat (rep-hex "00" 15) "01")) (ku-ds))) "[::1]") 'accept f))
+         (f (expect "SNI acknowledgement after a DNS server_name" (run-case-ee (list leaf) lseed "" (hex "00000000") t "localhost" rp) 'accept f))
+         (f (expect "NEW unsolicited SNI acknowledgement for an IP literal"
+              (run-case-ee (list leaf) lseed "" (hex "00000000") nil "127.0.0.1" "") 'reject f))
+         (f (expect "IP literal without SNI acknowledgement" (run-case-ee (list leaf) lseed "" "" nil "127.0.0.1" "") 'accept f)))
+    (print "  DER strictness, RFC 6125 identities and SNI: checked")
+    f))
+
+;; ---------------- Fixed OpenSSL RSA chain (RSASSA-PSS parameter binding) ----------------
+
+;; Modulus of the OpenSSL RSA-2048 root R17-PSS-Root that signed both fixed intermediates.
+(def- pss-root-modulus () -> str
+  (hex (cat "c07b945f655916307abd64932ad5a2e8fd23c0b35de2e2c8370c4128089e7fdd8808792c29416bb6b43c03cc62049f580399800d3969e7cf4fa6"
+            "9706dadf51121d4a000fca8ae022792e8bf35db64f22c308b907acfc4dc2f2687dc24d8e2fd1f726318474e7f678ccde7477a6fcd5d56d3dae3f"
+            "d75f88e0624ee213912b07d51a36e965d6c6368060fde1451b6693eb4ac3ae945fb7e14143398200dbabeefa1ef5e1c7e25a2d93f1d4b0c9c864"
+            "ceed50fca7b25ec7d9899c5d46e5d0018682922b9d4bf5b25546dbcfb194713d159e2d56aad6b367c2e62ab99fe48d02d585d7447dc282ebe37c"
+            "7975f159b37f5912b391eb770b855bb7b0c58c89070d7447")))
+
+;; Ed25519 seed of the fixed intermediate R17-PSS-Int (valid 2025..2049).
+(def- pss-int-seed () -> str
+  (hex "a92d4dbae4cc122cf1ce0d563c794d641fca44bbbe1c223612085b3fcb07b621"))
+
+;; R17-PSS-Int signed by the root with RSASSA-PSS (SHA-256, MGF1-SHA-256, 32-byte salt).
+(def- pss-int-der () -> str
+  (hex (cat "308202793082012da003020102020107304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886"
+            "f70d010108300d06096086480165030402010500a20302012030173115301306035504030c0c5231372d5053532d526f6f74301e170d32353031"
+            "30313030303030305a170d3439313233313233353935395a30163114301206035504030c0b5231372d5053532d496e74302a300506032b657003"
+            "2100f8dd1900e2df73b9b73febd689471ca49364568b738db050f9dc306c8fd09e44a3633061300f0603551d130101ff040530030101ff300e06"
+            "03551d0f0101ff040403020204301d0603551d0e04160414cdc9687e7668306b84e9a033f322f854db694b4e301f0603551d23041830168014e5"
+            "374a51fa3b909bfde14e79177ffa7e99646c67304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a"
+            "864886f70d010108300d06096086480165030402010500a20302012003820101007b2a6e1a7212b3c4ded14bcb268745c8c16bddf683ea826511"
+            "0ca6f38ccd44a14e7e250756ed5a2edd9b929c6ce40fe0c145895ff849dd3f406ff3fa1619dcd4ce7de5a3b8a7f63981825bc149378eb17cfebe"
+            "658d5cd2c788d3996348691f861ffac20a8e4ffcd02e490b22a62714f9fb83840f51b82f8d75ac4239dc04af2089187201357bbf17dbaa1197a2"
+            "bb9b2c62bbcee3ecb7da2cd5b060f0c5e81f6a9c33ba6e34e5c50864e484cb0bb84e587ef46dc46f915cde95cd2583cca4aa45b88a58df2a3789"
+            "c1579561094a8a4407a60716e839efc5e553ea9f56337c631cff459378b1ba129294c675849a0b192ea666af126295c5651e2114b8b2be4ad1")))
+
+;; The same intermediate signed by the root with RSASSA-PKCS1-v1_5 SHA-256.
+(def- pkcs1-int-der () -> str
+  (hex (cat "308202103081f9a003020102020108300d06092a864886f70d01010b050030173115301306035504030c0c5231372d5053532d526f6f74301e17"
+            "0d3235303130313030303030305a170d3439313233313233353935395a30163114301206035504030c0b5231372d5053532d496e74302a300506"
+            "032b6570032100f8dd1900e2df73b9b73febd689471ca49364568b738db050f9dc306c8fd09e44a3633061300f0603551d130101ff0405300301"
+            "01ff300e0603551d0f0101ff040403020204301d0603551d0e04160414cdc9687e7668306b84e9a033f322f854db694b4e301f0603551d230418"
+            "30168014e5374a51fa3b909bfde14e79177ffa7e99646c67300d06092a864886f70d01010b05000382010100a37c3a3ddb8e3fc7f10f43021776"
+            "03ebda287b08c2368d74269705a766fb13e392d026c30b22880f002b3cfd0d1077548f49e8f88e6cbea8cce598ecda3ce82910634031c871d987"
+            "61e2c476cb860ce1556e6ba14f37988c4f219533ff1ed4b552143dbe07c0502f36b159dec48683afde46e54c56b19cbd7428604102eb9044e7d2"
+            "eeb759c76238707bd2b8f5e97df9316a28e968acd8b62efb00b533489205b87d89718bcbfa86cad0e31447b5bb31f9ce51c933385a436a6e7d2c"
+            "0e2b17db39e7de32960c58e34f65c91ac7cdfa38499413033377d37a810b346f7b89322b6c64d80cf7ea05e949124b63b287ab2337af683420a4"
+            "4da656714e1864b63e05")))
+
+;; Genuine RSASSA-PSS salt-32 signature over the intermediate TBSCertificate relabelled to declare a 20-byte salt.
+(def- pss-relabel-sig () -> str
+  (hex (cat "2a6f18c68ebad0c92808e6623ae38091a197137e8b80f337d68c396f69a6ba03ac1650ed52436a58a11c0974edcff9851b1210c8e6fa334ab733"
+            "6a53d09071bbf0871f9365c3217781371faefc953bcff0d315f1c05a9c1d6e6ed3a3b9a0c949559053d8818987791ab00ccdad656a7acb3fc516"
+            "5ade68d4cbd6b37b87aec8b243b99fc8b1080e54af565291ad689003a17ece62ca44261a807a7501f4224cd203d3c04f44d92060a42d6582b6b1"
+            "4892c12e40b0936e8043b1135f8b32142feaedbd08cac2a89077f70428b48a4d00f3c17a406d425175f740fba79365e8eeee12389b04d53ca169"
+            "5af70dfacdee1f7191d372fa92cbee78348155ae366ac42e")))
+
+;; Verify RSA-signed X.509 intermediates end to end and reject a valid-signature RSASSA-PSS relabel forgery.
+(def- test-pss-chain ((k Pki) (fails i64)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((rn (name-cn "R17-PSS-Root"))
+         (root (pem (rsa-cert rn rn (pss-root-modulus) (ca-exts) (rep 5 256 nil))))
+         (leaf (sign-cert (mk-tbs 2 (name-cn "R17-PSS-Int") (pki-ln k) (pki-lpub k) (leaf-exts)) (pss-int-seed)))
+         (genuine (pss-int-der))
+         (forged (cat (replace-all (sub genuine 0 (fx- (len genuine) 256)) (hex "a203020120") (hex "a203020114") 0 nil)
+                      (pss-relabel-sig)))
+         (f (expect "RSASSA-PSS-signed intermediate" (run-case (list leaf genuine) (pki-lseed k) "localhost" root) 'accept fails))
+         (f (expect "PKCS #1 v1.5-signed intermediate" (run-case (list leaf (pkcs1-int-der)) (pki-lseed k) "localhost" root) 'accept f))
+         (f (expect "NEW RSASSA-PSS saltLength relabelled to 20 with a genuine salt-32 signature"
+              (run-case (list leaf forged) (pki-lseed k) "localhost" root) 'reject f)))
+    (print "  RSA-signed chains and RSASSA-PSS parameter binding: checked")
+    f))
+
+;; Run every Round 17 PKI, identity and signature regression; no external tools are required.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try !dyn)
+  (let* ((t0 (sys-time-ns))
+         (k (mk-pki))
+         (f (test-identity 0))
+         (f (test-signatures f))
+         (f (test-paths k f))
+         (f (test-name-constraints k f))
+         (f (test-der-identity k f))
+         (f (test-pss-chain k f)))
+    (if (fx= f 0)
+      (progn
+        (print (cat "PASS t_huntlib_tls_pki: path=ok nc=ok der=ok identity=ok rsa=ok pss=ok ("
+                    (str (ms-since t0)) " ms)"))
+        0)
+      (error (cat "t_huntlib_tls_pki FAIL: " (str f) " check(s) failed")))))
