@@ -1,0 +1,105 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Permanent AArch64 regression suite covering all 5 Opus differential-fuzzing findings on Round 6:
+;; (1) cold-call SW reading prologue x16 constant (mul by 7 + cons) and cross-edge x16 leakage,
+;; (2) early-exit SW renaming x0..x7 into scratch x10..x15/x8 without restoring before ret/tail/overflow,
+;; (3) inverted-split stub clobbering live NZCV flags before re-entering lbl,
+;; (4) MV-clear CFG forward meet dropping fallthrough predecessor of conditional branch,
+;; (5) hoisted prefix temp rename clobber protection on borrowed scratch register.
+
+;; Finding 1: cold-call SW must not drop prologue movz x16, #7 used by entry fx* by 7.
+(def f1-mul7 (a b c d e f h)
+  (cons (fx* h 7) 0))
+
+;; Finding 2 (repro 1): non-inlined helper forcing a framed slow path in `f2-pick`.
+(def f2-h ((p0 i64) (p1 i64))
+  (if (fx> p0 1000000)
+    (f2-h (fx- p0 1) p1)
+    (fx+ p0 p1)))
+
+;; Finding 2 (repro 1): early-exit SW renames x0 while `ret` returns renamed x0 (`e`).
+(def f2-pick ((a i64) (b i64) (c i64) (d i64) (e i64))
+  (let* ((t1 (fx- d a))
+         (t3 (fxand e b)))
+    (if (fx= c 0)
+      e
+      (fx+ (f2-h t1 a) (fxxor (fxxor a t1) (fxxor b t3))))))
+
+;; Finding 2 (repro 2): 4-arg tail callee checking renamed x3 argument restoration.
+(def f2-g1 (a b c d) d)
+
+;; Finding 2 (repro 2): framed slow-path helper with 7 args.
+(def- f2-side (a b c d e f g)
+  (not (fx= 0 0)))
+
+;; Finding 2 (repro 2): early-exit SW tail-calling `f2-g1` with renamed arg reg.
+(def f2-tail (x y z (w i64))
+  (cond
+    ((eq w 1) (list 0))
+    (y (f2-g1 1 0 0 y))
+    (t
+     (let* ((t0 (f2-side 0 0 0 0 0 0 0)))
+       w))))
+
+;; Finding 2 (repro 3): non-inlined helper forcing framed slow path for `-O2` overflow tail-call.
+(def- f2-ovf-helper ((x3 i64) x2)
+  (+ 0 4611686018427387903))
+
+;; Finding 2 (repro 3): `-O2` overflow `b rt_add2` with renamed `x0` operand.
+(def f2-ovf (x15 (x14 i64))
+  (cond
+    ((not (fx<= x14 0)) (+ x14 4095))
+    ((eq 0 0)
+     (cond
+       ((and 0 0)
+        (let ((k16 (f2-ovf-helper 0 0)))
+          (list x14)))))))
+
+;; Finding 3: helper called on slow path of `f3-flags`.
+(def- f3-helper (x3 x2) 0)
+
+;; Finding 3: inverted-split target label reading live NZCV flags from prefix comparison at `-O2`.
+(def f3-flags (x5 (x6 i64) x7)
+  (cond
+    ((not (fx> x6 2)) (+ 0 4611686018427387900))
+    ((or (fx<= x6 2) (not (and (fx>= x6 1) (fx<= x6 4)))) (f3-helper 0 0))
+    (t nil)))
+
+;; Finding 4: multi-value producer to test MV-clear CFG forward meet across conditional fallthrough.
+(def f4-mv ((k i64))
+  (if (fx= k 0)
+    (values 11 22)
+    (values 33 44)))
+
+;; Finding 4: conditional branch whose taken edge clears `[x28+224]` while fallthrough runs an MV producer.
+(def f4-cond-mv ((flag i64))
+  (let ((v (if (fx= flag 0)
+             (f4-mv 0)
+             (cons 1 2))))
+    (if (fx= flag 0) v (car v))))
+
+;; Finding 4: consumer checking whether `f4-cond-mv` properly cleared `[x28+224]` on return.
+(def f4-check-single ((flag i64))
+  (bind (a b) (f4-cond-mv flag)
+    (list a b)))
+
+;; Finding 5: high register pressure entry prefix exercising borrowed scratch temps (`x10..x15, x8`).
+(def f5-pressure ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64))
+  (let* ((u0 (fx+ a b))
+         (u1 (fx- c d))
+         (u2 (fxxor e f))
+         (u3 (fx+ u0 u1))
+         (u4 (fx- u2 a))
+         (u5 (fx+ u3 u4)))
+    (if (fx= u5 0)
+      (list u0 u1 u2 u3 u4)
+      (fx+ (f2-h u5 b) (fx+ u0 (fx+ u1 (fx+ u2 (fx+ u3 u4))))))))
+
+;; Verify all 5 adversarial-fuzzing reproducers across O1, O2, GC64K, and AArch64.
+(def main ()
+  (list (f1-mul7 0 0 0 0 0 0 255)
+        (list (f2-pick 1 2 0 4 5) (f2-pick 7 8 0 10 11) (f2-pick 1 2 3 4 5))
+        (f2-tail 0 5 0 0)
+        (f2-ovf 0 1152921504606846975)
+        (list (f3-flags 0 3 0) (f3-flags 0 5 0) (f3-flags 0 1 0))
+        (list (f4-check-single 0) (f4-check-single 1))
+        (list (f5-pressure 5 0 3 4 5 4) (f5-pressure 5 1 3 4 5 4))))

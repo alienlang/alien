@@ -1,7 +1,8 @@
-;;; lib/exp/ml/verify_infer.aln -- Formally verified quantization, VNNI, speculative decoding, grammar PDA, and sampling contracts
-;;; Standalone pure formal proof module (--caps none, 0 !dyn):
-;;;   Verify native: build/alien --verify-native --file lib/exp/ml/verify_infer.aln --json
-;;;   Verify Lean 4: build/alien --verify --file lib/exp/ml/verify_infer.aln --json
+;;; lib/exp/ml/verify_infer.aln -- Quantization, VNNI, speculative decoding, grammar PDA, and sampling contracts
+;;; Standalone pure arithmetic and control-flow models, not proofs of the native kernels,
+;;; floating-point sampler, decoder callbacks, or compiled grammar tables.
+;;; Verify native: build/alien --verify-native --file lib/exp/ml/verify_infer.aln --json
+;;; Verify Lean 4: build/alien --verify --file lib/exp/ml/verify_infer.aln --json
 
 ;; ---------------------------------------------------------------------------
 ;; Quantized weight packing, nibble roundtrip, symmetric clamping, and VNNI safety
@@ -72,13 +73,12 @@
     ((> x 127) 127)
     (t x)))
 
-;; Prove VNNI 16384-element chunk accumulation stays strictly below INT32_MAX (even for hostile -128 weights).
+;; Bound the magnitude of a 16384-element raw u8*i8 chunk, including weights of -128.
 (def q8-vnni-chunk-no-i32-overflow ((chunk-k i64)) -> i64
   (requires (and (>= chunk-k 0) (<= chunk-k 16384)))
-  (ensures (and (>= result 0)
-                (<= result 2147483647)
-                (<= (* chunk-k 32640) 2147483647)))
-  (* chunk-k 32385))
+  (ensures (and (= result (* chunk-k 32640))
+                (>= result 0) (<= result 2147483647) (>= (- 0 result) -2147483648)))
+  (* chunk-k 32640))
 
 ;; Prove single-step VNNI chunk accumulator update preserves raw-dot - 128 * w-sum == signed-dot.
 (def q8-vnni-bias-chunk-step ((raw-dot i64) (w-sum i64) (signed-dot i64)
@@ -97,7 +97,7 @@
 ;; Speculative decoding cursor conservation and rollback invariants
 ;; ---------------------------------------------------------------------------
 
-;; Compute tokens emitted in a speculative round with accepted in [0, K] and prove result in [1, K + 1].
+;; Model ordinary, non-terminal rounds; a stop or exhausted output budget may skip the bonus token.
 (def spec-accepted-bounds ((accepted i64) (k i64)) -> i64
   (requires (and (>= k 1) (<= k 1024) (>= accepted 0) (<= accepted k)))
   (ensures (and (>= result 1) (<= result (+ k 1))))
@@ -129,21 +129,26 @@
 ;; Constrained JSON PDA progress/depth and sampling top-k / top-p survival
 ;; ---------------------------------------------------------------------------
 
-;; Scan grammar validity mask[0 .. rem) to select a valid token index in [0, vocab) with termination proof.
-(def grammar-nonempty-mask-progress ((mask i64-vec) (rem i64) (fallback i64)) -> i64
-  (requires (and (>= (i64-vec-len mask) 1)
-                 (>= rem 0) (<= rem (i64-vec-len mask))
-                 (>= fallback 0) (< fallback (i64-vec-len mask))))
+;; Read a mask bit safely so proof preconditions and postconditions use the same total lookup.
+(def- grammar-mask-bit ((mask i64-vec) (idx i64)) -> i64
+  (if (and (>= idx 0) (< idx (i64-vec-len mask)))
+    (let ((bit (i64-vec-ref mask idx)))
+      (if (= bit 1) 1 0))
+    0))
+
+;; Find a valid grammar mask bit below rem when the caller has one concrete in-range witness.
+(def grammar-nonempty-mask-progress ((mask i64-vec) (rem i64) (witness i64)) -> i64
+  (requires (>= witness 0))
+  (requires (< witness rem))
+  (requires (<= rem (i64-vec-len mask)))
+  (requires (= (grammar-mask-bit mask witness) 1))
   (decreases rem)
-  (ensures (and (>= result 0) (< result (i64-vec-len mask))))
-  (if (<= rem 0)
-    fallback
-    (let ((idx (- rem 1)))
-      (if (and (>= idx 0) (< idx (i64-vec-len mask)))
-        (if (= (i64-vec-ref mask idx) 1)
-          idx
-          (grammar-nonempty-mask-progress mask (- rem 1) fallback))
-        fallback))))
+  (ensures (and (= (grammar-mask-bit mask result) 1) (>= result witness) (< result rem)))
+  (let ((idx (- rem 1)))
+    (cond
+      ((<= idx witness) witness)
+      ((= (grammar-mask-bit mask idx) 1) idx)
+      (t (grammar-nonempty-mask-progress mask idx witness)))))
 
 ;; Apply a guarded PDA nesting push (+1), stay (0), or pop (-1) and prove depth remains in [0, max-depth].
 (def grammar-depth-bound-preserved ((depth i64) (max-depth i64) (delta i64)) -> i64

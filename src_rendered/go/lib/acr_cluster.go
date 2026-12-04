@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 35 fns, 2 structs | 28 effectful]
+// [Alien pure view (go) | 36 fns, 2 structs | 29 effectful]
 // effects: spawn=3
 package acr_cluster
 
@@ -701,22 +701,56 @@ func tlsDecodeU32Be(s string) int64 {
 	return (alWrap(alShl(alAt(s, 0), 24)) | (alWrap(alShl(alAt(s, 1), 16)) | (alWrap(alShl(alAt(s, 2), 8)) | alAt(s, 3))))
 }
 
-// Read decrypted TLS 1.3 records until at least want bytes are buffered in acc.
+// Gather decrypted records in reverse order, then join once. Keep only the final record's suffix
+// as the next frame's buffer. Bound consecutive empty records, which do not advance the frame.
+// local
+// !caps: !io
+func tlsReadChunks(conn tls.Tlsconnection, want int64, timeoutMs int64, parts []string, emptyLeft int64) *TlsReadChunk {
+	rd := tls.acrTlsRead(conn, timeoutMs)
+	if (rd == nil) {
+		return nil
+	} else if alEq(alTail(rd), alSym("eof")) {
+		return nil
+	} else {
+		var chunk string = alTail(rd)
+		n := alLen(chunk)
+		next := alHead(rd)
+		if (n == 0) {
+			if (emptyLeft == 0) {
+				return nil
+			} else {
+				return tlsReadChunks(next, want, timeoutMs, parts, alWrap((emptyLeft - 1)))
+			}
+		} else if (n < want) {
+			return tlsReadChunks(next, alWrap((want - n)), timeoutMs, alCons(chunk, parts), 16)
+		} else {
+			piece := func() any { if (want == n) { return chunk }; return alSub(chunk, 0, want) }()
+			rest := func() any { if (want == n) { return "" }; return alSub(chunk, want, n) }()
+			payload := func() any { if (parts == nil) { return piece }; return bytesConcat(reverse(alCons(piece, parts))) }()
+			return alCons(next, alCons(payload, rest))
+		}
+	}
+}
+
+// Consume an already-buffered frame without joining or copying bytes beyond its end.
 // local
 // !caps: !io
 func tlsReadExact(conn tls.Tlsconnection, want int64, timeoutMs int64, acc string) *TlsReadChunk {
-	if (alLen(acc) >= want) {
-		return alCons(conn, alCons(alSub(acc, 0, want), alSub(acc, want, alLen(acc))))
+	n := alLen(acc)
+	if (want == n) {
+		return alCons(conn, alCons(acc, ""))
+	} else if (want == 0) {
+		return alCons(conn, alCons("", acc))
+	} else if (want < n) {
+		return alCons(conn, alCons(alSub(acc, 0, want), alSub(acc, want, n)))
 	} else {
-		rd := tls.acrTlsRead(conn, timeoutMs)
-		if (rd == nil) {
-			return nil
-		} else if alEq(alTail(rd), alSym("eof")) {
-			return nil
-		} else {
-			var chunk string = alTail(rd)
-			return tlsReadExact(alHead(rd), want, timeoutMs, alCat(acc, chunk))
-		}
+		return tlsReadChunks(
+			conn,
+			alWrap((want - n)),
+			timeoutMs,
+			func() any { if (n == 0) { return nil }; return []any{acc} }(),
+			16,
+		)
 	}
 }
 

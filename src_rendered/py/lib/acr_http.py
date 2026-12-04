@@ -738,20 +738,23 @@ def acr_http__parse_headers_loop(raw: str, pos: int, n: int, acc: dict[str, str]
                     else:
                         return acr_http__parse_headers_loop(raw, next_pos, n, map_put(acc, k, v), dups, ndups, strict)
 
-# Recognizes the dominant two-header keep-alive request shape while validating its only dynamic
-# field. Returns canonical header keys/values without generic map growth or lowercase allocations.
+# Recognizes the dominant two-header keep-alive request shape. Trim Host identically to the general
+# parser; the exact Connection line proves there are no body-framing fields or close tokens.
 # local
 def acr_http__parse_common_request_headers(raw: str, pos: int, n: int) -> dict[str, str] | None:
-    host_eol = string_find(raw, "\r\n", pos)
-    if ((host_eol < al_wrap((pos + 6))) or (not al_truthy(string_eq_at(raw, pos, "Host: ")))):
+    if (not al_truthy(string_eq_at(raw, pos, "Host: "))):
         return None
     else:
+        value_start = al_wrap((pos + 6))
+        host_eol = string_find(raw, "\r\n", value_start)
         conn_pos = al_wrap((host_eol + 2))
-        conn_len = 22
-        if (al_num_eq(n, al_wrap((conn_pos + conn_len))) and
+        if ((host_eol >= value_start) and
+            al_num_eq(n, al_wrap((conn_pos + 22))) and
             al_truthy(string_eq_at(raw, conn_pos, "Connection: keep-alive")) and
-            al_truthy(acr_http__no_ctl_loop(raw, al_wrap((pos + 6)), host_eol))):
-            return {"host": al_sub(raw, al_wrap((pos + 6)), host_eol), "connection": "keep-alive"}
+            al_truthy(acr_http__no_ctl_loop(raw, value_start, host_eol))):
+            lo = acr_http__trim_left_idx(raw, value_start, host_eol)
+            hi = acr_http__trim_right_idx(raw, lo, host_eol)
+            return {"host": ("" if al_num_eq(lo, hi) else al_sub(raw, lo, hi)), "connection": "keep-alive"}
         else:
             return None
 
@@ -1297,51 +1300,39 @@ def acr_http__format_cookies_loop[C](ks: str, cookies0: C, acc: list[str]) -> li
     else:
         return acc
 
-# Serializes a headers map into reversed "Name: Value\r\n" chunks, one line per cookie for a Set-Cookie list,
-# and returns #(chunks has-cl has-conn has-te has-host). drop-cl / drop-te omit Content-Length /
-# Transfer-Encoding fields (names compared OWS-trimmed) of a message whose framing the caller writes itself.
+# Emit only valid field names, and use the same OWS-trimmed spelling for wire output and framing.
+# Return #(chunks has-cl has-conn has-te has-host), with at most one caller-supplied Content-Length.
 # local
 def acr_http__format_headers_tracked[K, U](hdrs: dict[K, U], keys: list[K], acc: list[str], has_cl: bool, has_conn: bool, has_te: bool, has_host: bool, drop_cl: bool, drop_te: bool) -> AcrHttp__HdrState:
     if (keys is None):
         return [acc, has_cl, has_conn, has_te, has_host]
     else:
         k0 = head(keys)
-        ks = acr_http__sanitize_hdr_str(str(k0))
-        v = (sym("v") if al_num_eq(0, 1) else hdrs.get(k0))
-        klen = al_len(ks)
-        kt = acr_http__trim_ows(ks)
-        ktlen = al_len(kt)
-        if ((al_truthy(drop_cl) and
-                al_num_eq(ktlen, 14) and
-                al_truthy(acr_http__eq_ci_slice_p(kt, 0, 14, "content-length"))) or
-            (al_truthy(drop_te) and
-                al_num_eq(ktlen, 17) and
-                al_truthy(acr_http__eq_ci_slice_p(kt, 0, 17, "transfer-encoding")))):
+        name = acr_http__trim_ows(str(k0))
+        n = al_len(name)
+        cl = (acr_http__eq_ci_slice_p(name, 0, 14, "content-length") if al_num_eq(n, 14) else None)
+        te = (acr_http__eq_ci_slice_p(name, 0, 17, "transfer-encoding") if al_num_eq(n, 17) else None)
+        if ((al_truthy(cl) and (al_truthy(drop_cl) or al_truthy(has_cl))) or
+            (al_truthy(te) and al_truthy(drop_te)) or
+            (not al_truthy(acr_http__token_range_p(name, 0, n)))):
             return acr_http__format_headers_tracked(hdrs, tail(keys), acc, has_cl, has_conn, has_te, has_host, drop_cl, drop_te)
         else:
+            v = (sym("v") if al_num_eq(0, 1) else hdrs.get(k0))
             lines = (
-                acr_http__format_cookies_loop(ks, v, acc)
-                if (al_num_eq(klen, 10) and
-                    al_truthy(acr_http__eq_ci_slice_p(ks, 0, 10, "set-cookie")) and
+                acr_http__format_cookies_loop(name, v, acc)
+                if (al_num_eq(n, 10) and
+                    al_truthy(acr_http__eq_ci_slice_p(name, 0, 10, "set-cookie")) and
                     ((v is None) or pairp(v)))
-                else cons((ks + ": " + acr_http__sanitize_hdr_str(str(v)) + "\r\n"), acc)
+                else cons((name + ": " + acr_http__sanitize_hdr_str(str(v)) + "\r\n"), acc)
             )
-            return acr_http__format_headers_tracked(hdrs, tail(keys), lines, (
-                has_cl
-                if al_truthy(has_cl)
-                else (acr_http__eq_ci_slice_p(ks, 0, 14, "content-length") if al_num_eq(klen, 14) else None)
-            ), (
+            return acr_http__format_headers_tracked(hdrs, tail(keys), lines, (has_cl if al_truthy(has_cl) else cl), (
                 has_conn
                 if al_truthy(has_conn)
-                else (acr_http__eq_ci_slice_p(ks, 0, 10, "connection") if al_num_eq(klen, 10) else None)
-            ), (
-                has_te
-                if al_truthy(has_te)
-                else (acr_http__eq_ci_slice_p(ks, 0, 17, "transfer-encoding") if al_num_eq(klen, 17) else None)
-            ), (
+                else (acr_http__eq_ci_slice_p(name, 0, 10, "connection") if al_num_eq(n, 10) else None)
+            ), (has_te if al_truthy(has_te) else te), (
                 has_host
                 if al_truthy(has_host)
-                else (acr_http__eq_ci_slice_p(ks, 0, 4, "host") if al_num_eq(klen, 4) else None)
+                else (acr_http__eq_ci_slice_p(name, 0, 4, "host") if al_num_eq(n, 4) else None)
             ), drop_cl, drop_te)
 
 # Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
@@ -1372,9 +1363,9 @@ def acr_http__headers_close_loop[K, U](hdrs: dict[K, U], keys: list[K]) -> bool:
         return None
     else:
         k0 = head(keys)
-        ks = acr_http__sanitize_hdr_str(str(k0))
-        if (al_num_eq(al_len(ks), 10) and
-            al_truthy(acr_http__eq_ci_slice_p(ks, 0, 10, "connection")) and
+        name = acr_http__trim_ows(str(k0))
+        if (al_num_eq(al_len(name), 10) and
+            al_truthy(acr_http__eq_ci_slice_p(name, 0, 10, "connection")) and
             al_truthy(acr_http__header_has_token_ci_p(acr_http__sanitize_hdr_str(str(hdrs.get(k0))), "close"))):
             return True
         else:
@@ -1427,10 +1418,9 @@ def acr_http__format_http_response_wire[V](resp0: dict[str, V], keep_alive: bool
         else:
             return (status_line + "content-type: " + acr_http__sanitize_hdr_str(ct) + "\r\n" + cl_line + conn_hdr + body)
     else:
-        keep_cl = (
-            head_p
-            if al_truthy(head_p)
-            else (numberp(status) and (al_bool((not f64p(status))) and al_bool(al_num_eq(status, 304))))
+        keep_cl = al_or(
+            (al_bool((not al_truthy(no_body))) if al_truthy(head_p) else None),
+            lambda: (numberp(status) and (al_bool((not f64p(status))) and al_bool(al_num_eq(status, 304))))
         )
         ft = acr_http__format_headers_tracked(hdrs, map_keys(hdrs), [status_line], None, None, None, None, al_bool((not al_truthy(keep_cl))), True)
         h1 = al_at(ft, 0)
@@ -1496,39 +1486,37 @@ def acr_http__tls_stream_writer_loop(conn: tls.Tlsconnection | None, owner: Pid,
                 send(reply_to, AcrHttp__TlsStreamWriteRes(wself, al_bool((not (c2 is None)))))
                 return acr_http__tls_stream_writer_loop(c2, owner, reaper_owned)
         case AcrHttp__TlsStreamFinish(reply_to, wire):
-            if ((conn is None) or al_num_eq(al_len(wire), 0)):
-                acr_http__tls_close_raw_fd(conn)
+            c2 = (None if (conn is None) else (conn if al_num_eq(al_len(wire), 0) else tls.acr_tls_write(conn, wire)))
+            if (c2 is None):
                 send(reply_to, AcrHttp__TlsStreamFinishRes(wself, None, None))
                 return sym("done")
             else:
-                c2 = tls.acr_tls_write(conn, wire)
-                if (c2 is None):
-                    send(reply_to, AcrHttp__TlsStreamFinishRes(wself, None, None))
-                    return sym("done")
-                else:
-                    send(reply_to, AcrHttp__TlsStreamFinishRes(wself, True, c2))
-                    __xar_msg_2 = recv()  # recv-match
-                    match __xar_msg_2:
-                        case AcrHttp__TlsStreamFinishAck():
-                            return sym("done")
-                        case AcrHttp__TlsStreamCancel():
+                send(reply_to, AcrHttp__TlsStreamFinishRes(wself, True, c2))
+                __xar_msg_2 = recv()  # recv-match
+                match __xar_msg_2:
+                    case AcrHttp__TlsStreamFinishAck():
+                        return sym("done")
+                    case AcrHttp__TlsStreamCancel():
+                        acr_http__tls_close_raw_fd(c2)
+                        return sym("cancelled")
+                    case [_xa_m0, p, reason] if (_xa_m0 == sym("down") and al_equal(p, owner)):
+                        if ((not al_truthy(reaper_owned)) or al_eq(reason, sym("normal"))):
                             acr_http__tls_close_raw_fd(c2)
-                            return sym("cancelled")
-                        case [_xa_m0, p, reason] if (_xa_m0 == sym("down") and al_equal(p, owner)):
-                            if ((not al_truthy(reaper_owned)) or al_eq(reason, sym("normal"))):
-                                acr_http__tls_close_raw_fd(c2)
-                            return sym("owner-down")
+                        return sym("owner-down")
         case _:
             return acr_http__tls_stream_writer_loop(conn, owner, reaper_owned)
 
-# Starts a chunked HTTP/1.1 or SSE response stream on req (plain HTTP or HTTPS) or raw socket fd.
-# Handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps
-# the connection alive. Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+# Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
+# Handler framing fields are replaced; an informational status never keeps the connection alive.
 # !caps: (!io !actors)
 def acr_http__acr_http_stream_start[A, K, U, V](req_or_fd: A, status: int, headers: dict[K, U] | None) -> dict[str, V]:
     rq = (sym("req") if al_num_eq(0, 1) else req_or_fd)
     is_req = mapp(rq)
     fd = (rq.get(sym(":fd")) if al_truthy(is_req) else rq)
+    no_body = al_or(
+        acr_http__status_no_body_p(status),
+        lambda: (al_equal(rq.get(sym(":method")), "HEAD") if al_truthy(is_req) else None)
+    )
     ka = (
         rq.get(sym(":keep-alive"))
         if (al_truthy(is_req) and
@@ -1547,7 +1535,7 @@ def acr_http__acr_http_stream_start[A, K, U, V](req_or_fd: A, status: int, heade
     ft = acr_http__format_headers_tracked(hdrs, map_keys(hdrs), [status_line], None, None, None, None, True, True)
     h1 = al_at(ft, 0)
     has_conn = al_at(ft, 2)
-    h2 = cons("transfer-encoding: chunked\r\n", h1)
+    h2 = (h1 if al_truthy(no_body) else cons("transfer-encoding: chunked\r\n", h1))
     h3 = (
         h2
         if al_truthy(has_conn)
@@ -1595,12 +1583,19 @@ def acr_http__acr_http_stream_start[A, K, U, V](req_or_fd: A, status: int, heade
             sym(":keep-alive"): ka_eff,
             sym(":timeout-ms"): tmo,
             sym(":ok"): ok,
+            sym(":no-body"): no_body,
             sym(":tls-writer"): wpid
         })
     else:
         nw = net.acr_tcp_write_opt(fd, wire, tmo)
         ok = (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(wire))))
-        return acr_http__hrec({sym(":fd"): fd, sym(":keep-alive"): ka_eff, sym(":timeout-ms"): tmo, sym(":ok"): ok})
+        return acr_http__hrec({
+            sym(":fd"): fd,
+            sym(":keep-alive"): ka_eff,
+            sym(":timeout-ms"): tmo,
+            sym(":ok"): ok,
+            sym(":no-body"): no_body
+        })
 
 # Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success.
 # !caps: (!io !actors)
@@ -1610,7 +1605,7 @@ def acr_http__acr_http_stream_chunk[V](st0: dict[str, V], data: str) -> bool:
         return None
     else:
         n = al_len(data)
-        if al_num_eq(n, 0):
+        if (al_truthy(st.get(sym(":no-body"))) or al_num_eq(n, 0)):
             return True
         else:
             tmo = st.get(sym(":timeout-ms"))
@@ -1641,7 +1636,7 @@ def acr_http__acr_http_stream_chunk[V](st0: dict[str, V], data: str) -> bool:
                 nw = net.acr_tcp_write_opt(fd, frame, tmo)
                 return (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(frame))))
 
-# Finalizes a chunked HTTP/1.1 or HTTPS stream by writing the terminating "0\r\n\r\n" chunk.
+# Finish a chunked stream (no terminator on header-only responses) and hand back any TLS state.
 # Returns a streamed completion marker map so handlers can return it directly.
 # !caps: (!io !actors)
 def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
@@ -1656,7 +1651,10 @@ def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
         else:
             wait_ms = (tmo if (tmo > 0) else 15000)
             monitor(wpid)
-            send(wpid, AcrHttp__TlsStreamFinish(me, "0\r\n\r\n"))
+            send(
+                wpid,
+                AcrHttp__TlsStreamFinish(me, ("" if al_truthy(st.get(sym(":no-body"))) else "0\r\n\r\n"))
+            )
             __xar_msg = recv_timeout(wait_ms)  # recv-match
             if __xar_msg is None:
                 send(wpid, AcrHttp__TlsStreamCancel())
@@ -1685,6 +1683,8 @@ def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
                         return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None, sym(":tls-conn"): None})
     elif (not al_truthy(st.get(sym(":ok")))):
         return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None})
+    elif al_truthy(st.get(sym(":no-body"))):
+        return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): st.get(sym(":keep-alive")), sym(":ok"): True})
     else:
         fd = st.get(sym(":fd"))
         tmo = st.get(sym(":timeout-ms"))
@@ -1784,10 +1784,10 @@ def acr_http__read_http_request[V](fd: int, buf: str, cfg: dict[str, int]) -> tu
             path = al_at(rl, 2)
             query = al_at(rl, 3)
             version = al_at(rl, 4)
-            ka = acr_http__should_keep_alive_p(version, headers)
-            has_te = al_bool(("transfer-encoding" in headers))
+            ka = (True if (not (common_headers is None)) else acr_http__should_keep_alive_p(version, headers))
+            has_te = (al_bool((common_headers is None)) and al_bool(("transfer-encoding" in headers)))
             te = (headers.get("transfer-encoding") if al_truthy(has_te) else "")
-            has_cl = al_bool(("content-length" in headers))
+            has_cl = (al_bool((common_headers is None)) and al_bool(("content-length" in headers)))
             if (al_truthy(has_te) and al_truthy(has_cl)):
                 return [sym("bad-request"), "conflicting transfer-encoding and content-length", None, ""]
             elif al_truthy(has_te):
@@ -2257,7 +2257,14 @@ def acr_http__https_conn_serve_loop[V, W](conn: tls.Tlsconnection, buf: str, han
                 else:
                     return c2
             elif mapp(resp):
-                ka2 = (al_bool((not al_truthy(acr_http__resp_closes_conn_p(resp)))) if al_truthy(ka) else None)
+                ka2 = (
+                    (
+                        al_bool((not al_truthy(acr_http__status_interim_p(resp.get(sym(":status")))))) and
+                        al_bool((not al_truthy(acr_http__resp_closes_conn_p(resp))))
+                    )
+                    if al_truthy(ka)
+                    else None
+                )
                 c2 = acr_http__tls_write_http_response(c1, resp, ka2, head_p)
                 if (c2 is None):
                     return None

@@ -457,21 +457,23 @@
                          (fx+ ndups 1) strict)
                        (parse-headers-loop raw next-pos n (put acc k v) dups ndups strict))))))))))))
 
-  ;; Recognizes the dominant two-header keep-alive request shape while validating its only dynamic
-  ;; field. Returns canonical header keys/values without generic map growth or lowercase allocations.
+  ;; Recognizes the dominant two-header keep-alive request shape. Trim Host identically to the general
+  ;; parser; the exact Connection line proves there are no body-framing fields or close tokens.
   (def- parse-common-request-headers ((raw str) (pos i64) (n i64)) -> (? (map str str))
-    (let ((host-eol (string-find raw "\r\n" pos)))
-      (if (or (fx< host-eol (fx+ pos 6))
-              (not (string-eq-at raw pos "Host: ")))
-        nil
-        (let* ((conn-pos (fx+ host-eol 2))
-               (conn-len 22))
-          (if (and (fx= n (fx+ conn-pos conn-len))
-                   (string-eq-at raw conn-pos "Connection: keep-alive")
-                   (no-ctl-loop raw (fx+ pos 6) host-eol))
-            (map "host" (sub raw (fx+ pos 6) host-eol)
-                 "connection" "keep-alive")
-            nil)))))
+    (if (not (string-eq-at raw pos "Host: "))
+      nil
+      (let* ((value-start (fx+ pos 6))
+             (host-eol (string-find raw "\r\n" value-start))
+             (conn-pos (fx+ host-eol 2)))
+        (if (and (fx>= host-eol value-start)
+                 (fx= n (fx+ conn-pos 22))
+                 (string-eq-at raw conn-pos "Connection: keep-alive")
+                 (no-ctl-loop raw value-start host-eol))
+          (let* ((lo (trim-left-idx raw value-start host-eol))
+                 (hi (trim-right-idx raw lo host-eol)))
+            (map "host" (if (fx= lo hi) "" (sub raw lo hi))
+                 "connection" "keep-alive"))
+          nil))))
 
   ;; Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
   (def- intern-method ((raw str) (lo i64) (hi i64)) -> str
@@ -904,30 +906,29 @@
         (format-cookies-loop ks (cdr cookies) (cons (cat ks ": " (sanitize-hdr-str (str (car cookies))) "\r\n") acc))
         acc)))
 
-  ;; Serializes a headers map into reversed "Name: Value\r\n" chunks, one line per cookie for a Set-Cookie list,
-  ;; and returns #(chunks has-cl has-conn has-te has-host). drop-cl / drop-te omit Content-Length /
-  ;; Transfer-Encoding fields (names compared OWS-trimmed) of a message whose framing the caller writes itself.
+  ;; Emit only valid field names, and use the same OWS-trimmed spelling for wire output and framing.
+  ;; Return #(chunks has-cl has-conn has-te has-host), with at most one caller-supplied Content-Length.
   (def- (format-headers-tracked k u) ((hdrs (map k u)) (keys (list k)) (acc (list str)) (has-cl bool) (has-conn bool)
                                       (has-te bool) (has-host bool) (drop-cl bool) (drop-te bool)) -> HdrState
     (if (null keys)
       (vec acc has-cl has-conn has-te has-host)
       (let* ((k0 (car keys))
-             (ks (sanitize-hdr-str (str k0)))
-             (v (if (fx= 0 1) 'v (get hdrs k0)))
-             (klen (len ks))
-             (kt (trim-ows ks))
-             (ktlen (len kt)))
-        (if (or (and drop-cl (fx= ktlen 14) (eq-ci-slice-p kt 0 14 "content-length"))
-                (and drop-te (fx= ktlen 17) (eq-ci-slice-p kt 0 17 "transfer-encoding")))
+             (name (trim-ows (str k0)))
+             (n (len name))
+             (cl (and (fx= n 14) (eq-ci-slice-p name 0 14 "content-length")))
+             (te (and (fx= n 17) (eq-ci-slice-p name 0 17 "transfer-encoding"))))
+        (if (or (and cl (or drop-cl has-cl)) (and te drop-te)
+                (not (token-range-p name 0 n)))
           (format-headers-tracked hdrs (cdr keys) acc has-cl has-conn has-te has-host drop-cl drop-te)
-          (let ((lines (if (and (fx= klen 10) (eq-ci-slice-p ks 0 10 "set-cookie") (or (null v) (pairp v)))
-                         (format-cookies-loop ks v acc)
-                         (cons (cat ks ": " (sanitize-hdr-str (str v)) "\r\n") acc))))
+          (let* ((v (if (fx= 0 1) 'v (get hdrs k0)))
+                 (lines (if (and (fx= n 10) (eq-ci-slice-p name 0 10 "set-cookie") (or (null v) (pairp v)))
+                          (format-cookies-loop name v acc)
+                          (cons (cat name ": " (sanitize-hdr-str (str v)) "\r\n") acc))))
             (format-headers-tracked hdrs (cdr keys) lines
-              (or has-cl (and (fx= klen 14) (eq-ci-slice-p ks 0 14 "content-length")))
-              (or has-conn (and (fx= klen 10) (eq-ci-slice-p ks 0 10 "connection")))
-              (or has-te (and (fx= klen 17) (eq-ci-slice-p ks 0 17 "transfer-encoding")))
-              (or has-host (and (fx= klen 4) (eq-ci-slice-p ks 0 4 "host")))
+              (or has-cl cl)
+              (or has-conn (and (fx= n 10) (eq-ci-slice-p name 0 10 "connection")))
+              (or has-te te)
+              (or has-host (and (fx= n 4) (eq-ci-slice-p name 0 4 "host")))
               drop-cl drop-te))))))
 
   ;; Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
@@ -947,9 +948,9 @@
     (if (null keys)
       nil
       (let* ((k0 (car keys))
-             (ks (sanitize-hdr-str (str k0))))
-        (if (and (fx= (len ks) 10)
-                 (eq-ci-slice-p ks 0 10 "connection")
+             (name (trim-ows (str k0))))
+        (if (and (fx= (len name) 10)
+                 (eq-ci-slice-p name 0 10 "connection")
                  (header-has-token-ci-p (sanitize-hdr-str (str (get hdrs k0))) "close"))
           t
           (headers-close-loop hdrs (cdr keys))))))
@@ -1000,7 +1001,8 @@
              (cat status-line "content-type: " (sanitize-hdr-str ct)
                   "\r\n" cl-line conn-hdr body))))
         (t
-         (let* ((keep-cl (or head-p (and (numberp status) (not (f64p status)) (fx= status 304))))
+         (let* ((keep-cl (or (and head-p (not no-body))
+                             (and (numberp status) (not (f64p status)) (fx= status 304))))
                 (ft (format-headers-tracked hdrs (map-keys hdrs) (list status-line) nil nil nil nil
                       (not keep-cl) t))
                 (h1 (at ft 0))
@@ -1058,39 +1060,38 @@
              (send reply-to (TlsStreamWriteRes wself (not (null c2))))
              (tls-stream-writer-loop c2 owner reaper-owned))))
         ((TlsStreamFinish reply-to wire)
-         (if (or (null conn) (fx= (len wire) 0))
-           (progn
-             (tls-close-raw-fd conn)
-             (send reply-to (TlsStreamFinishRes wself nil nil))
-             'done)
-           (let ((c2 (tls/acr-tls-write conn wire)))
-             (if (null c2)
-               (progn
-                 (send reply-to (TlsStreamFinishRes wself nil nil))
-                 'done)
-               (progn
-                 (send reply-to (TlsStreamFinishRes wself t c2))
-                 (recv-match
-                   ((TlsStreamFinishAck)
-                    'done)
-                   ((TlsStreamCancel)
+         (let ((c2 (cond
+                     ((null conn) nil)
+                     ;; A header-only response hands back the advanced sequence state without writing.
+                     ((fx= (len wire) 0) conn)
+                     (t (tls/acr-tls-write conn wire)))))
+           (if (null c2)
+             (progn
+               (send reply-to (TlsStreamFinishRes wself nil nil))
+               'done)
+             (progn
+               (send reply-to (TlsStreamFinishRes wself t c2))
+               (recv-match
+                 ((TlsStreamFinishAck)
+                  'done)
+                 ((TlsStreamCancel)
+                  (tls-close-raw-fd c2)
+                  'cancelled)
+                 ((list 'down p reason) :when (equal p owner)
+                  (if (or (not reaper-owned) (eq reason 'normal))
                     (tls-close-raw-fd c2)
-                    'cancelled)
-                   ((list 'down p reason) :when (equal p owner)
-                    (if (or (not reaper-owned) (eq reason 'normal))
-                      (tls-close-raw-fd c2)
-                      nil)
-                    'owner-down)))))))
+                    nil)
+                  'owner-down))))))
         (_
          (tls-stream-writer-loop conn owner reaper-owned)))))
 
-  ;; Starts a chunked HTTP/1.1 or SSE response stream on req (plain HTTP or HTTPS) or raw socket fd.
-  ;; Handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps
-  ;; the connection alive. Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+  ;; Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
+  ;; Handler framing fields are replaced; an informational status never keeps the connection alive.
   (def (acr-http-stream-start a k u v) ((req-or-fd a) (status i64) (headers (? (map k u)))) -> (map sym v) (!io !actors)
     (let* ((rq (if (fx= 0 1) 'req req-or-fd))
            (is-req (mapp rq))
            (fd (if is-req (get rq ':fd) rq))
+           (no-body (or (status-no-body-p status) (and is-req (equal (get rq ':method) "HEAD"))))
            (ka (if (and is-req (has rq ':keep-alive) (not (status-interim-p status))) (get rq ':keep-alive) nil))
            (tmo (if (and is-req (has rq ':write-timeout-ms)) (get rq ':write-timeout-ms) 15000))
            (hdrs (if (mapp headers) headers (map)))
@@ -1099,7 +1100,7 @@
            (ft (format-headers-tracked hdrs (map-keys hdrs) (list status-line) nil nil nil nil t t))
            (h1 (at ft 0))
            (has-conn (at ft 2))
-           (h2 (cons "transfer-encoding: chunked\r\n" h1))
+           (h2 (if no-body h1 (cons "transfer-encoding: chunked\r\n" h1)))
            (h3 (if has-conn
                  h2
                  (cons (if ka-eff "connection: keep-alive\r\n" "connection: close\r\n") h2)))
@@ -1123,10 +1124,10 @@
                      ((:after wait-ms)
                       (send wpid (TlsStreamCancel))
                       nil))))
-          (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok ':tls-writer wpid)))
+          (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok ':no-body no-body ':tls-writer wpid)))
         (let* ((nw (net/acr-tcp-write-opt fd wire tmo))
                (ok (and (not (null nw)) (fx= nw (len wire)))))
-          (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok))))))
+          (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok ':no-body no-body))))))
 
   ;; Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success.
   (def (acr-http-stream-chunk v) ((st0 (map sym v)) (data str)) -> bool (!io !actors)
@@ -1134,7 +1135,7 @@
       (if (not (get st ':ok))
         nil
         (let ((n (len data)))
-          (if (fx= n 0)
+          (if (or (get st ':no-body) (fx= n 0))
             t
             (let ((tmo (get st ':timeout-ms))
                   (frame (cat (int-to-hex n) "\r\n" data "\r\n")))
@@ -1155,7 +1156,7 @@
                        (nw (net/acr-tcp-write-opt fd frame tmo)))
                   (and (not (null nw)) (fx= nw (len frame)))))))))))
 
-  ;; Finalizes a chunked HTTP/1.1 or HTTPS stream by writing the terminating "0\r\n\r\n" chunk.
+  ;; Finish a chunked stream (no terminator on header-only responses) and hand back any TLS state.
   ;; Returns a streamed completion marker map so handlers can return it directly.
   (def (acr-http-stream-end u v) ((st0 (map sym u))) -> (map sym v) (!io !actors)
     (let ((st (if (fx= 0 1) 'stream st0)))
@@ -1170,7 +1171,7 @@
                (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
              (let ((wait-ms (if (fx> tmo 0) tmo 15000)))
                (monitor wpid)
-               (send wpid (TlsStreamFinish me "0\r\n\r\n"))
+               (send wpid (TlsStreamFinish me (if (get st ':no-body) "" "0\r\n\r\n")))
                (recv-match
                  ((TlsStreamFinishRes from ok final-conn) :when (equal from wpid)
                   (if (not (null final-conn))
@@ -1188,6 +1189,8 @@
                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil))))))))
         ((not (get st ':ok))
          (hrec (map ':streamed t ':keep-alive nil ':ok nil)))
+        ((get st ':no-body)
+         (hrec (map ':streamed t ':keep-alive (get st ':keep-alive) ':ok t)))
         (t
          (let* ((fd (get st ':fd))
                 (tmo (get st ':timeout-ms))
@@ -1284,12 +1287,12 @@
                     (path (at rl 2))
                     (query (at rl 3))
                     (version (at rl 4))
-                    (ka (should-keep-alive-p version headers))
-                    ;; Presence, not value length, decides framing: an empty Transfer-Encoding beside a
-                    ;; Content-Length must be rejected (RFC 9112 6.3) rather than silently ignored.
-                    (has-te (has headers "transfer-encoding"))
+                    (ka (or (not (null common-headers)) (should-keep-alive-p version headers)))
+                    ;; The exact fast-path header shape cannot contain either body-framing field.
+                    ;; Otherwise presence, not length, is significant even for an empty field value.
+                    (has-te (and (null common-headers) (has headers "transfer-encoding")))
                     (te (if has-te (get headers "transfer-encoding") ""))
-                    (has-cl (has headers "content-length")))
+                    (has-cl (and (null common-headers) (has headers "content-length"))))
                (cond
                  ((and has-te has-cl)
                   (vec 'bad-request "conflicting transfer-encoding and content-length" nil ""))
@@ -1633,7 +1636,7 @@
                    (https-conn-serve-loop c2 next-buf handler cfg (fx- rem-reqs 1) reaper)
                    c2)))
               ((mapp resp)
-               (let* ((ka2 (and ka (not (resp-closes-conn-p resp))))
+               (let* ((ka2 (and ka (not (status-interim-p (get resp ':status))) (not (resp-closes-conn-p resp))))
                       (c2 (tls-write-http-response c1 resp ka2 head-p)))
                  (cond
                    ((null c2) nil)
