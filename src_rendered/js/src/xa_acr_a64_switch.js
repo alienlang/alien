@@ -402,20 +402,51 @@ function xaAcrA64DescReleaseIr() {
   ];
 }
 
-/** Clear a retired descriptor or TC in 16-byte pairs before publishing it for reuse. */
+/** Clear a retired descriptor or only the live control/root regions of a TC before reuse. */
 // local
 function xaAcrA64ClearIr() {
   return [
     [sym("lbl"), "rt_acr_clear_desc"],
     [sym("movz"), 1n, 14n, 0n],
-    [sym("b"), "rt_acr_clear_zero"],
-    [sym("lbl"), "rt_acr_clear_tc"],
-    [sym("movz"), 1n, 8192n, 0n],
-    [sym("lbl"), "rt_acr_clear_zero"],
+    [sym("lbl"), "rt_acr_clear_desc.loop"],
     [sym("stp-off"), 31n, 31n, 0n, 0n],
     [sym("add-i"), 0n, 0n, 16n],
     [sym("subs-i"), 1n, 1n, 1n],
-    [sym("bcond"), "ne", "rt_acr_clear_zero"],
+    [sym("bcond"), "ne", "rt_acr_clear_desc.loop"],
+    [sym("ret")],
+    [sym("lbl"), "rt_acr_clear_tc"],
+    [sym("mov-rr"), 9n, 0n],
+    [sym("movz"), 1n, 32n, 0n],
+    [sym("lbl"), "rt_acr_clear_tc.fixed"],
+    [sym("stp-off"), 31n, 31n, 0n, 0n],
+    [sym("add-i"), 0n, 0n, 16n],
+    [sym("subs-i"), 1n, 1n, 1n],
+    [sym("bcond"), "ne", "rt_acr_clear_tc.fixed"],
+    [sym("add-i12"), 0n, 9n, 15n],
+    [sym("add-i"), 0n, 0n, 1952n],
+    [sym("stp-off"), 31n, 31n, 0n, 0n],
+    [sym("stp-off"), 31n, 31n, 0n, 2n],
+    [sym("add-i12"), 0n, 9n, 15n],
+    [sym("add-i"), 0n, 0n, 4032n],
+    [sym("stp-off"), 31n, 31n, 0n, 0n],
+    [sym("stp-off"), 31n, 31n, 0n, 2n],
+    [sym("stp-off"), 31n, 31n, 0n, 4n],
+    [sym("stp-off"), 31n, 31n, 0n, 6n],
+    [sym("add-i12"), 0n, 9n, 17n],
+    [sym("movz"), 1n, 10n, 0n],
+    [sym("lbl"), "rt_acr_clear_tc.cache"],
+    [sym("stp-off"), 31n, 31n, 0n, 0n],
+    [sym("add-i"), 0n, 0n, 16n],
+    [sym("subs-i"), 1n, 1n, 1n],
+    [sym("bcond"), "ne", "rt_acr_clear_tc.cache"],
+    [sym("str-x"), 31n, 0n, 0n],
+    [sym("add-i12"), 0n, 9n, 30n],
+    [sym("movz"), 1n, 7n, 0n],
+    [sym("lbl"), "rt_acr_clear_tc.acr"],
+    [sym("stp-off"), 31n, 31n, 0n, 0n],
+    [sym("add-i"), 0n, 0n, 16n],
+    [sym("subs-i"), 1n, 1n, 1n],
+    [sym("bcond"), "ne", "rt_acr_clear_tc.acr"],
     [sym("ret")]
   ];
 }

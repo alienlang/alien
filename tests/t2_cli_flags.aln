@@ -1039,6 +1039,103 @@
              "alien --auto-xao builds in a setgid directory"
              f1)))))
 
+;; Assert that every flag vector in cases makes `alien` exit 1 with a "<mode> does not support" diagnostic.
+(def- chk-drop-cases ((alien str) (base (list str)) (mode str) (cases (list (list str))) (env-base (list any)) (fail i64)) -> i64 (!io !exec)
+  (if (null cases)
+    fail
+    (let* ((fl (car cases))
+           (r (sh/exec-env env-base (append (cons alien base) fl) ""))
+           (ok (and (fx= (at r 0) 1) (s/contains (combined-out r) (cat mode " does not support")))))
+      (chk-drop-cases alien base mode (cdr cases) env-base
+        (chk ok (cat mode " " (string-join fl " ") " fails closed instead of being silently dropped") fail)))))
+
+;; The batch compile daemon, the daemon controls, --eval-fast and --jit-aln fail closed on per-build flags they would
+;; otherwise silently drop (caps, contracts, tracing, profiling, -O2, AArch64, shaking), while still accepting the
+;; flags they honor.
+(def- run-daemon-flag-drop-group ((alien str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((din (sh/path-join tdir "daemon_batch.txt"))
+         (dd (sh/path-join tdir "dd_drop"))
+         (jit-aln (sh/path-join tdir "jit_trace.aln"))
+         (_w1 (write-file din "q\n"))
+         (_w2 (write-file jit-aln "(def g (x) (* x 2))\n(def main () (g 21))\n"))
+         (bad (list (list "--caps" "none") (list "--check-contracts") (list "--target" "aarch64-linux")
+                    (list "-O2") (list "--trace" "main") (list "--profile") (list "--no-shake")))
+         (f1 (chk-drop-cases alien (list "--compile-daemon" "--daemon-input" din) "--compile-daemon" bad env-base fail))
+         (r-ok (sh/exec-env env-base (list alien "--compile-daemon" "--daemon-input" din "--caps" "all" "--shake"
+                                       "--strict-types") ""))
+         (f2 (chk (fx= (at r-ok 0) 0) "--compile-daemon keeps honoring --caps all, --shake and --strict-types" f1))
+         (f3 (chk-drop-cases alien (list "--daemon-start" "--daemon-dir" dd) "--daemon-start"
+               (list (list "--caps" "none") (list "--check-contracts") (list "--shake")) env-base f2))
+         (started (sh/exists-p (sh/path-join dd "alien.sock")))
+         ;; Never leak a daemon from a regressed CLI that ignored the rejected flags.
+         (_stop (if started (sh/exec-env env-base (list alien "--daemon-stop" "--daemon-dir" dd) "") nil)))
+    (->> f3
+      (chk (not started) "a rejected --daemon-start never launches a daemon")
+      (chk-drop-cases alien
+        (list "--eval-fast" "(def main () 1)" "--run" "main" "--daemon-dir" dd)
+        "--eval-fast"
+        (list (list "--check-contracts") (list "--trace" "main") (list "-O2") (list "--target" "aarch64-linux"))
+        env-base)
+      (chk-drop-cases alien
+        (list "--jit-aln" jit-aln "--run" "main")
+        "--jit-aln"
+        (list (list "--trace" "g") (list "--sandbox" "--trace" "g") (list "--safe-jit" "--trace" "g"))
+        env-base))))
+
+;; A compiled `xa-cli-main` owns argv and ignores `--call`, so `--run <fn>` naming another top-level function fails
+;; closed instead of silently running the script entry, while `--run xa-cli-main`, exported helpers and script-only
+;; files keep working.
+(def- run-cli-main-shadow-group ((alien str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((both (sh/path-join tdir "shadow_both.aln"))
+         (exp (sh/path-join tdir "shadow_exp.aln"))
+         (only (sh/path-join tdir "shadow_only.aln"))
+         (_w1 (write-file both "(def main () 5)\n(def xa-cli-main () 7)\n"))
+         (_w2 (write-file exp "(export main)\n(def main () 5)\n(def xa-cli-main () 7)\n"))
+         (_w3 (write-file only "(def xa-cli-main () 7)\n"))
+         (r1 (sh/exec-env env-base (list alien "--file" both "--run" "main") ""))
+         (f1 (chk (and (fx= (at r1 0) 1) (s/contains (combined-out r1) "would run xa-cli-main instead"))
+                  "--run main fails closed when an exported xa-cli-main would run instead" fail))
+         (r2 (sh/exec-env env-base (list alien "--file" both "--run" "xa-cli-main") ""))
+         (f2 (chk (fx= (at r2 0) 7) "--run xa-cli-main still runs the script entry" f1))
+         (r3 (sh/exec-env env-base (list alien "--file" exp "--run" "main") ""))
+         (f3 (chk (and (fx= (at r3 0) 0) (has-line-prefix (at r3 1) "5"))
+                  "--run main calls main when the export list hides xa-cli-main" f2))
+         (r4 (sh/exec-env env-base (list alien "--file" only "--run" "main") "")))
+    (chk (fx= (at r4 0) 7) "--run on a script-only file still runs its xa-cli-main" f3)))
+
+;; Tree-shaking must not hide errors in unreachable def- helpers: --strict-types annotations and undefined calls in a
+;; dead helper fail the default (shaken) build exactly as they fail --no-shake and --jit-aln.
+(def- run-strict-dead-group ((alien str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((strict-src (sh/path-join tdir "dead_strict.aln"))
+         (unbound-src (sh/path-join tdir "dead_unbound.aln"))
+         (_w1 (write-file strict-src "(def- dead (x) (+ x 1))\n(def main () -> i64 42)\n"))
+         (_w2 (write-file unbound-src "(def- dead () (no-such-fn 1))\n(def main () 42)\n"))
+         (r1 (sh/exec-env env-base (list alien "--strict-types" "--file" strict-src "--run" "main") ""))
+         (r2 (sh/exec-env env-base (list alien "--strict-types" "--no-shake" "--file" strict-src "--run" "main") ""))
+         (r3 (sh/exec-env env-base (list alien "--strict-types" "--jit-aln" strict-src "--run" "main") ""))
+         (diag "Strict type error in dead: missing type annotation for parameter x")
+         (f1 (chk (and (fx= (at r1 0) 1) (s/contains (combined-out r1) diag)
+                       (fx= (at r2 0) 1) (s/contains (combined-out r2) diag)
+                       (not (fx= (at r3 0) 0)) (s/contains (combined-out r3) diag))
+                  "--strict-types checks an unreachable def- in the shaken build like --no-shake and --jit-aln" fail))
+         (r4 (sh/exec-env env-base (list alien "-O2" "--file" unbound-src "--run" "main") "")))
+    (chk (and (fx= (at r4 0) 1) (s/contains (combined-out r4) "Unbound variable: no-such-fn"))
+         "an undefined call in an unreachable def- fails the shaken -O2 build" f1)))
+
+;; `--acr` delegates only actor-free files to the stock runtime; the reader folds symbol case, so actor builtins
+;; spelled in upper or mixed case must still select the ACR build.
+(def- run-acr-case-group ((alien str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join tdir "acr_upper.aln"))
+         (out (sh/path-join tdir "acr_upper.bin"))
+         (_w (write-file src (cat "(def worker (parent n) !ACTORS (SEND parent (* n 2)))\n"
+                                  "(def main () !Actors\n  (let ((p (Spawn worker (list (SELF) 21))))\n    (RECV)))\n")))
+         (r (sh/exec-env env-base (list alien "--acr" "--file" src "--bin" out) ""))
+         (f1 (chk (and (fx= (at r 0) 0) (s/contains (combined-out r) "backend=acr"))
+                  "--acr keeps upper/mixed-case actor programs on the ACR runtime" fail))
+         (r2 (if (sh/exec-p out) (sh/exec-env env-base (list out "--call" "main") "") (vec 1 "" ""))))
+    (chk (and (fx= (at r2 0) 0) (has-line-prefix (at r2 1) "42"))
+         "--acr upper-case actor program runs on ACR" f1)))
+
 ;; Entry point creating an isolated scratch directory and executing the CLI/tool regression groups.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((b-env (env-nonempty "BUILD" "build"))
@@ -1091,6 +1188,10 @@
              (f24 (run-strict-macro-group alien tdir env-base f23))
              (f25 (run-strict-sandbox-group alien comp tdir env-base f24))
              (f26 (run-xao-setgid-group alien alien-link comp tdir env-base f25))
+             (f27 (run-daemon-flag-drop-group alien tdir env-base f26))
+             (f28 (run-acr-case-group alien tdir env-base f27))
+             (f29 (run-cli-main-shadow-group alien tdir env-base f28))
+             (f30 (run-strict-dead-group alien tdir env-base f29))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
-        (if (fx= f26 0) 0 1)))))
+        (if (fx= f30 0) 0 1)))))

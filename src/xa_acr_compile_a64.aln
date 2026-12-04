@@ -213,7 +213,7 @@
         ((or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far))
          (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 1) nil 'jcc (nth 3 ins) t lbls-rev)))
            (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
-        ((eq op 'b)
+        ((or (eq op 'b) (eq op 'b-far))
          (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 1) nil 'jmp (nth 1 ins) nil lbls-rev)))
            (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
         ((eq op 'ret)
@@ -328,35 +328,57 @@
       (xa-acr-a64-cfg-resolve raw-vec (fx+ i 1) nb lbl-map jtbl-map fn-name
         (cons icnt ic-acc) (cons (car res) sc-acc) (cons (cdr res) ex-acc)))))
 
-;; Mark all successor block IDs in has-in as having an incoming edge in the poll-free CFG.
-(def- xa-acr-a64-mark-succs (succs has-in)
-  (if (null succs)
-    has-in
-    (xa-acr-a64-mark-succs (cdr succs) (xa-sb-put (car succs) t has-in))))
+;; True iff an AArch64 label is function-local: a number or a ".L" string (as xa-be-a64-peep-local-lbl-p);
+;; any other string label is global and can be entered from outside the function.
+(def- xa-acr-a64-local-lbl-p (lbl)
+  (or (numberp lbl) (xa-acr-a64-starts-with-p lbl ".L")))
 
-;; Collect in-degree presence map across all blocks in the poll-free CFG.
-(def- xa-acr-a64-collect-indeg (raw-vec succs-v i nb has-in)
-  (if (fx>= i nb)
-    has-in
-    (let* ((rb (at raw-vec i))
-           (has1 (if (and (nth 2 rb) (fx< (fx+ i 1) nb))
-                   (xa-sb-put (fx+ i 1) t has-in)
-                   has-in)))
-      (xa-acr-a64-collect-indeg raw-vec succs-v (fx+ i 1) nb
-        (xa-acr-a64-mark-succs (at succs-v i) has1)))))
+;; True iff a block's labels include a global entry label other than a jump-table target (xjta_/xjtd_ trampolines and
+;; xjtb_ direct targets), which is entered only through a jtbl edge.
+(def- xa-acr-a64-lbls-global-p (lbls)
+  (cond
+    ((null lbls) nil)
+    ((and (not (xa-acr-a64-local-lbl-p (car lbls)))
+          (not (xa-acr-a64-starts-with-p (car lbls) "xjta_"))
+          (not (xa-acr-a64-starts-with-p (car lbls) "xjtd_"))
+          (not (xa-acr-a64-starts-with-p (car lbls) "xjtb_")))
+     t)
+    (t (xa-acr-a64-lbls-global-p (cdr lbls)))))
 
-;; Collect entry roots (block 0 plus any other non-jtbl block with in-degree 0).
-(def- xa-acr-a64-collect-roots (raw-vec i nb has-in acc)
+;; Collect AArch64 address-taken labels over every instruction, dead blocks included: the label operand of
+;; adr-lbl/adr-lbl-add/adr-ldr-x (2), adr-str-x (3), and u64-lbl/addr/bl (1). A catch frame's handler adr makes
+;; its landing pad enterable by runtime unwind; branch targets are CFG edges, not entries.
+(def- xa-acr-a64-addr-refs (xs refs)
+  (if (null xs)
+    refs
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((or (eq op 'adr-lbl) (eq op 'adr-lbl-add) (eq op 'adr-ldr-x))
+         (xa-acr-a64-addr-refs (cdr xs) (xa-sb-put (nth 2 ins) t refs)))
+        ((eq op 'adr-str-x)
+         (xa-acr-a64-addr-refs (cdr xs) (xa-sb-put (nth 3 ins) t refs)))
+        ((or (eq op 'u64-lbl) (eq op 'addr) (eq op 'bl))
+         (xa-acr-a64-addr-refs (cdr xs) (xa-sb-put (nth 1 ins) t refs)))
+        (t (xa-acr-a64-addr-refs (cdr xs) refs))))))
+
+;; True iff any label in lbls is in the address-taken label set refs.
+(def- xa-acr-a64-lbls-in-refs-p (lbls refs)
+  (cond
+    ((null lbls) nil)
+    ((xa-sb-has-p (car lbls) refs) t)
+    (t (xa-acr-a64-lbls-in-refs-p (cdr lbls) refs))))
+
+;; Collect the poll-free entry roots: block 0, every block with a global entry label, and every block with an
+;; address-taken label, regardless of incoming edges (an edge from a dead block or a polled path never shields a
+;; landing pad that runtime unwind enters directly). An unreferenced local label never executes: not a root.
+(def- xa-acr-a64-collect-roots (raw-vec i nb refs acc)
   (if (fx>= i nb)
     (reverse acc)
     (let ((lbls (nth 6 (at raw-vec i))))
-      (if (or (fx= i 0)
-              (and (not (xa-sb-has-p i has-in))
-                   (not (null lbls))
-                   (not (xa-acr-a64-lbls-has-pfx-p lbls "xjta_"))
-                   (not (xa-acr-a64-lbls-has-pfx-p lbls "xjtd_"))))
-        (xa-acr-a64-collect-roots raw-vec (fx+ i 1) nb has-in (cons i acc))
-        (xa-acr-a64-collect-roots raw-vec (fx+ i 1) nb has-in acc)))))
+      (if (or (fx= i 0) (xa-acr-a64-lbls-global-p lbls) (xa-acr-a64-lbls-in-refs-p lbls refs))
+        (xa-acr-a64-collect-roots raw-vec (fx+ i 1) nb refs (cons i acc))
+        (xa-acr-a64-collect-roots raw-vec (fx+ i 1) nb refs acc)))))
 
 ;; Reject any path from an entry root to an external tail-jump without an intervening rt_acr_poll.
 (def- xa-acr-a64-check-entry-tail (stk seen succs-v ext-v fn-name)
@@ -388,8 +410,7 @@
                (icnt-v (nth 0 rr))
                (succs-v (nth 1 rr))
                (ext-v (nth 2 rr))
-               (has-in (xa-acr-a64-collect-indeg raw-vec succs-v 0 nb (map)))
-               (roots (xa-acr-a64-collect-roots raw-vec 0 nb has-in nil))
+               (roots (xa-acr-a64-collect-roots raw-vec 0 nb (xa-acr-a64-addr-refs ir-list (map)) nil))
                (_e (xa-acr-a64-check-entry-tail roots (map) succs-v ext-v fn-name))
                (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
                      "acr-cfg-a64: poll-free cycle detected in ")))
@@ -711,8 +732,32 @@
                  ;; Mutant 2: unpolled external tail-jump must fail closed.
                  (_m2 (xa-acr-a64-st-expect-cfg-err "unpolled-tail" "f_bad_tail"
                         (list (list 'lbl "f_bad_tail")
-                              (list 'b "other_fn")))))
-            (if (not (and (pairp p-ok) (car p-ok)))
+                              (list 'b "other_fn"))))
+                 ;; Mutant 3: an address-taken (handler adr) landing pad stays a root when a dead block jumps in.
+                 (_m3 (xa-acr-a64-st-expect-cfg-err "shield-bypass-dead-edge-into-pad" "f_shield"
+                        (list (list 'lbl "f_shield") (list 'adr-lbl 0 90000002) (list 'bl "rt_acr_poll") (list 'ret)
+                              (list 'lbl 90000001) (list 'b 90000002)
+                              (list 'lbl 90000002) (list 'b "other_fn"))))
+                 ;; Mutant 4: ... and when a polled path reaches it, since runtime unwind skips that poll.
+                 (_m4 (xa-acr-a64-st-expect-cfg-err "polled-edge-into-pad" "f_polled_pad"
+                        (list (list 'lbl "f_polled_pad") (list 'adr-lbl 0 90000002) (list 'bl "rt_acr_poll")
+                              (list 'b 90000002) (list 'lbl 90000002) (list 'b "other_fn"))))
+                 ;; Positive: an unreferenced local trampoline label is dead code, not an entry root.
+                 (dt-ok (xa-acr-verify-post-ra-cfg-a64 "f_dead_tramp"
+                          (list (list 'lbl "f_dead_tramp") (list 'bl "rt_acr_poll") (list 'subs-i 0 0 7)
+                                (list 'bcond "ne" 90000040) (list 'b 90000042)
+                                (list 'lbl 90000039) (list 'b 90000040)
+                                (list 'lbl 90000042) (list 'b "other_fn")
+                                (list 'lbl 90000040) (list 'bl "rt_b_map_get_raw") (list 'b 90000042))))
+                 ;; Positive: a direct xjtb_ jump-table target tail-calling after the poll is reached only through
+                 ;; the exact table edge, so it is not an entry root.
+                 (jt-ok (xa-acr-verify-post-ra-cfg-a64-opts "f_jt"
+                          (list (list 'lbl "f_jt") (list 'bl "rt_acr_poll")
+                                (list 'adr-lbl 16 "xjtbl_1") (list 'ldr-rx 16 16 0 1) (list 'br 16)
+                                (list 'lbl "xjtb_2") (list 'b "other_fn")
+                                (list 'lbl "xjtb_3") (list 'ret))
+                          (xa-sb-put "xjtbl_1" (list "xjtb_2" "xjtb_3") (map)))))
+            (if (not (and (pairp p-ok) (car p-ok) (pairp dt-ok) (car dt-ok) (pairp jt-ok) (car jt-ok)))
               (error "acr-a64-selftest: positive CFG check failed")
               ;; Verify AArch64 green-stack frame guard accounting (positive + fail-closed negative cases).
               (let* ((fg-ir (list (list 'lbl "xfn_fg") (list 'ldr-x 16 28 504)

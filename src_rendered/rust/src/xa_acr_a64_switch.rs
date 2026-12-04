@@ -389,20 +389,51 @@ fn xa_acr_a64_desc_release_ir() -> Val {
     ]
 }
 
-/// Clear a retired descriptor or TC in 16-byte pairs before publishing it for reuse.
+/// Clear a retired descriptor or only the live control/root regions of a TC before reuse.
 // local
 fn xa_acr_a64_clear_ir() -> Val {
     vec![
         vec![sym("lbl"), "rt_acr_clear_desc"],
         vec![sym("movz"), 1, 14, 0],
-        vec![sym("b"), "rt_acr_clear_zero"],
-        vec![sym("lbl"), "rt_acr_clear_tc"],
-        vec![sym("movz"), 1, 8192, 0],
-        vec![sym("lbl"), "rt_acr_clear_zero"],
+        vec![sym("lbl"), "rt_acr_clear_desc.loop"],
         vec![sym("stp-off"), 31, 31, 0, 0],
         vec![sym("add-i"), 0, 0, 16],
         vec![sym("subs-i"), 1, 1, 1],
-        vec![sym("bcond"), "ne", "rt_acr_clear_zero"],
+        vec![sym("bcond"), "ne", "rt_acr_clear_desc.loop"],
+        vec![sym("ret")],
+        vec![sym("lbl"), "rt_acr_clear_tc"],
+        vec![sym("mov-rr"), 9, 0],
+        vec![sym("movz"), 1, 32, 0],
+        vec![sym("lbl"), "rt_acr_clear_tc.fixed"],
+        vec![sym("stp-off"), 31, 31, 0, 0],
+        vec![sym("add-i"), 0, 0, 16],
+        vec![sym("subs-i"), 1, 1, 1],
+        vec![sym("bcond"), "ne", "rt_acr_clear_tc.fixed"],
+        vec![sym("add-i12"), 0, 9, 15],
+        vec![sym("add-i"), 0, 0, 1952],
+        vec![sym("stp-off"), 31, 31, 0, 0],
+        vec![sym("stp-off"), 31, 31, 0, 2],
+        vec![sym("add-i12"), 0, 9, 15],
+        vec![sym("add-i"), 0, 0, 4032],
+        vec![sym("stp-off"), 31, 31, 0, 0],
+        vec![sym("stp-off"), 31, 31, 0, 2],
+        vec![sym("stp-off"), 31, 31, 0, 4],
+        vec![sym("stp-off"), 31, 31, 0, 6],
+        vec![sym("add-i12"), 0, 9, 17],
+        vec![sym("movz"), 1, 10, 0],
+        vec![sym("lbl"), "rt_acr_clear_tc.cache"],
+        vec![sym("stp-off"), 31, 31, 0, 0],
+        vec![sym("add-i"), 0, 0, 16],
+        vec![sym("subs-i"), 1, 1, 1],
+        vec![sym("bcond"), "ne", "rt_acr_clear_tc.cache"],
+        vec![sym("str-x"), 31, 0, 0],
+        vec![sym("add-i12"), 0, 9, 30],
+        vec![sym("movz"), 1, 7, 0],
+        vec![sym("lbl"), "rt_acr_clear_tc.acr"],
+        vec![sym("stp-off"), 31, 31, 0, 0],
+        vec![sym("add-i"), 0, 0, 16],
+        vec![sym("subs-i"), 1, 1, 1],
+        vec![sym("bcond"), "ne", "rt_acr_clear_tc.acr"],
         vec![sym("ret")]
     ]
 }

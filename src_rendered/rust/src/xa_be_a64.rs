@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 847 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 859 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -28850,6 +28850,374 @@ pub fn xa_be_a64_cmp0_tst_selftest() -> Val {
     }
 }
 
+/// Add one write to each of `k` consecutive 8-byte frame slots starting at offset `off` in the write-count map `m`.
+pub fn xa_be_a64_r11_nil_bump(m: Val, off: Val, k: Val) -> Val {
+    if (k <= 0) {
+        m
+    } else {
+        let c = m.get(off);
+        xa_be_a64_r11_nil_bump(map_put(m, off, (if c.is_none() { 1 } else { al_wrap((c + 1)) })), al_wrap((off + 8)), al_wrap((k - 1)))
+    }
+}
+
+/// Record the slots one entry nil-init store writes, tracking the `x17 = x29 - k` base of large offsets; returns
+/// `(cons m x17)`, or nil for a form, register or out-of-range immediate the prologue must never emit.
+pub fn xa_be_a64_r11_nil_mark(ins: Val, m: Val, x17: Val) -> Val {
+    let op = head(ins);
+    if (al_eq(op, sym("stur-x")) &&
+        (nth(1, ins) == 16) &&
+        (nth(2, ins) == 29) &&
+        (nth(3, ins) >= -256) &&
+        (nth(3, ins) <= 255)) {
+        cons(xa_be_a64_r11_nil_bump(m, nth(3, ins), 1), x17)
+    } else if (al_eq(op, sym("stp-off")) &&
+        (nth(1, ins) == 16) &&
+        (nth(2, ins) == 16) &&
+        (nth(3, ins) == 29) &&
+        (nth(4, ins) >= -64) &&
+        (nth(4, ins) <= 63)) {
+        cons(xa_be_a64_r11_nil_bump(m, al_wrap((nth(4, ins) * 8)), 2), x17)
+    } else if (al_eq(op, sym("stp-q-off")) &&
+        (nth(1, ins) == 31) &&
+        (nth(2, ins) == 31) &&
+        (nth(3, ins) == 29) &&
+        (nth(4, ins) >= -64) &&
+        (nth(4, ins) <= 63)) {
+        cons(xa_be_a64_r11_nil_bump(m, al_wrap((nth(4, ins) * 16)), 4), x17)
+    } else if (al_eq(op, sym("sub-i")) && (nth(1, ins) == 17) && (nth(2, ins) == 29)) {
+        cons(m, al_wrap((0 - nth(3, ins))))
+    } else if (al_eq(op, sym("str-x")) && (nth(1, ins) == 16) && (nth(2, ins) == 17) && (!x17.is_none())) {
+        cons(xa_be_a64_r11_nil_bump(m, al_wrap((x17 + nth(3, ins))), 1), x17)
+    } else {
+        None
+    }
+}
+
+/// Walk emitted nil-init instructions in order, requiring the nil broadcast before any vector pair store.
+/// Returns the slot write-count map, or nil when any instruction is rejected.
+pub fn xa_be_a64_r11_nil_walk(xs: Val, m: Val, x17: Val, dup: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else if (head(xs) == vec![sym("v-dup-gpr"), sym("d2"), 31, 16]) {
+        xa_be_a64_r11_nil_walk(tail(xs), m, x17, true)
+    } else if (al_eq(head(head(xs)), sym("stp-q-off")) && (!al_truthy(dup))) {
+        None
+    } else {
+        let r = xa_be_a64_r11_nil_mark(head(xs), m, x17);
+        if r.is_none() {
+            None
+        } else {
+            xa_be_a64_r11_nil_walk(tail(xs), head(r), tail(r), dup)
+        }
+    }
+}
+
+/// True when counted slots `idx..lim-1` each have exactly one write in `m`.
+pub fn xa_be_a64_r11_nil_once_p(m: Val, idx: Val, lim: Val) -> Val {
+    if (idx >= lim) {
+        true
+    } else if (m.get(xa_be_a64_gc_slot_off(idx)) == 1) {
+        xa_be_a64_r11_nil_once_p(m, al_wrap((idx + 1)), lim)
+    } else {
+        None
+    }
+}
+
+/// True when nil initialization of slots `idx..lim-1` writes each slot once and nothing else: no `N % 4` tail is
+/// missed and no store lands past the counted frame.
+pub fn xa_be_a64_r11_nil_exact_p(idx: Val, lim: Val) -> Val {
+    let m = xa_be_a64_r11_nil_walk(reverse(nth(0, xa_be_a64_init_nil_slots(idx, lim, vec![None, None, None]))), HashMap::new(), None, None);
+    if (!m.is_none()) {
+        (if (m.len() == al_wrap((lim - idx))) { xa_be_a64_r11_nil_once_p(m, idx, lim) } else { None })
+    } else {
+        None
+    }
+}
+
+/// Check every root-slot start `idx..9` against every frame size from `lim` through 140 (past the 127-slot imm7 edge).
+pub fn xa_be_a64_r11_nil_sweep(idx: Val, lim: Val) -> Val {
+    if (idx > 9) {
+        true
+    } else if (lim > 140) {
+        xa_be_a64_r11_nil_sweep(al_wrap((idx + 1)), al_wrap((idx + 1)))
+    } else if al_truthy(xa_be_a64_r11_nil_exact_p(idx, lim)) {
+        xa_be_a64_r11_nil_sweep(idx, al_wrap((lim + 1)))
+    } else {
+        None
+    }
+}
+
+/// Build `n` placeholder instructions so latch-search bounds can be exercised.
+pub fn xa_be_a64_r11_nops(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xa_be_a64_r11_nops(al_wrap((n - 1)), cons(vec![sym("nop")], acc))
+    }
+}
+
+/// Exercise branch-to-select acceptance for every arm form and each rejection guard (al/nv, cbz, non-unit or SP
+/// adds, shifted or wide constants, SP destinations and arms longer than one instruction).
+pub fn xa_be_a64_r11_select_edge_p() -> Val {
+    let j = vec![vec![sym("lbl"), 12]];
+    (
+        (xa_be_a64_peep_branch_select(vec![sym("bcond"), "lt", 12], cons(vec![sym("mov-rr"), 3, 4], j), 12) == vec![sym("csel"), 3, 3, 4, "lt"]) &&
+        (
+            (xa_be_a64_peep_branch_select(vec![sym("bcond"), "hi", 12], cons(vec![sym("neg-r"), 3, 4], j), 12) == vec![sym("csneg"), 3, 3, 4, "hi"]) &&
+            (
+                (xa_be_a64_peep_branch_select(vec![sym("bcond"), "vs", 12], cons(vec![sym("mvn-r"), 3, 3], j), 12) == vec![sym("csinv"), 3, 3, 3, "vs"]) &&
+                (
+                    (xa_be_a64_peep_branch_select(vec![sym("bcond"), "mi", 12], cons(vec![sym("movz"), 5, 0, 0], j), 12) == vec![sym("csel"), 5, 5, 31, "mi"]) &&
+                    (
+                        (xa_be_a64_peep_branch_select(vec![sym("bcond"), "pl", 12], cons(vec![sym("movz"), 5, 1, 0], j), 12) == vec![sym("csinc"), 5, 5, 31, "pl"]) &&
+                        (
+                            (xa_be_a64_peep_branch_select(vec![sym("bcond"), "ne", 12], vec![vec![sym("mov-rr"), 3, 4], vec![sym("lbl"), 13], vec![sym("lbl"), 12]], 12) == vec![sym("csel"), 3, 3, 4, "ne"]) &&
+                            (
+                                (xa_be_a64_peep_branch_select(vec![sym("bcond"), "al", 12], cons(vec![sym("mov-rr"), 3, 4], j), 12)).is_none() &&
+                                (
+                                    (xa_be_a64_peep_branch_select(vec![sym("bcond"), "nv", 12], cons(vec![sym("mov-rr"), 3, 4], j), 12)).is_none() &&
+                                    (
+                                        (xa_be_a64_peep_branch_select(vec![sym("cbz"), 3, 12], cons(vec![sym("mov-rr"), 3, 4], j), 12)).is_none() &&
+                                        (
+                                            (xa_be_a64_peep_branch_select(vec![sym("bcond"), "eq", 12], cons(vec![sym("add-i"), 3, 4, 2], j), 12)).is_none() &&
+                                            (
+                                                (xa_be_a64_peep_branch_select(vec![sym("bcond"), "eq", 12], cons(vec![sym("add-i"), 3, 31, 1], j), 12)).is_none() &&
+                                                (
+                                                    (xa_be_a64_peep_branch_select(vec![sym("bcond"), "eq", 12], cons(vec![sym("mov-rr"), 31, 4], j), 12)).is_none() &&
+                                                    (
+                                                        (xa_be_a64_peep_branch_select(vec![sym("bcond"), "eq", 12], cons(vec![sym("movz"), 3, 1, 1], j), 12)).is_none() &&
+                                                        (
+                                                            (xa_be_a64_peep_branch_select(vec![sym("bcond"), "eq", 12], cons(vec![sym("movz"), 3, 2, 0], j), 12)).is_none() &&
+                                                            (
+                                                                (xa_be_a64_peep_branch_select(vec![sym("bcond"), "eq", 12], cons(vec![sym("movn"), 3, 1, 0], j), 12)).is_none() &&
+                                                                (
+                                                                    (xa_be_a64_peep_branch_select(vec![sym("bcond"), "eq", 12], cons(vec![sym("sub-i"), 3, 4, 1], j), 12)).is_none() &&
+                                                                    (xa_be_a64_peep_branch_select(vec![sym("bcond"), "eq", 12], vec![vec![sym("mov-rr"), 3, 4], vec![sym("add-i"), 3, 3, 1], vec![sym("lbl"), 12]], 12)).is_none()
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Exercise loop rotation for cbz tests and terminator predecessors, and its al, compare-fuel, foreign-label,
+/// latch-adjacency and latch-distance guards.
+pub fn xa_be_a64_r11_rotate_edge_p() -> Val {
+    let cbz_ir = vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("movz"), 0, 3, 0],
+        vec![sym("lbl"), 10],
+        vec![sym("cbz"), 0, 12],
+        vec![sym("lbl"), 11],
+        vec![sym("sub-i"), 0, 0, 1],
+        vec![sym("b"), 10],
+        vec![sym("lbl"), 12],
+        vec![sym("ret")]
+    ];
+    let cbz_out = vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("movz"), 0, 3, 0],
+        vec![sym("b"), 10],
+        vec![sym("lbl"), 11],
+        vec![sym("sub-i"), 0, 0, 1],
+        vec![sym("lbl"), 10],
+        vec![sym("cbnz"), 0, 11],
+        vec![sym("lbl"), 12],
+        vec![sym("ret")]
+    ];
+    let ret_ir = vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("ret")],
+        vec![sym("lbl"), 10],
+        vec![sym("cmp-i"), 0, 3],
+        vec![sym("bcond"), "ge", 12],
+        vec![sym("lbl"), 11],
+        vec![sym("add-i"), 0, 0, 1],
+        vec![sym("b"), 10],
+        vec![sym("lbl"), 12],
+        vec![sym("ret")]
+    ];
+    let ret_out = vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("ret")],
+        vec![sym("lbl"), 11],
+        vec![sym("add-i"), 0, 0, 1],
+        vec![sym("lbl"), 10],
+        vec![sym("cmp-i"), 0, 3],
+        vec![sym("bcond"), "lt", 11],
+        vec![sym("lbl"), 12],
+        vec![sym("ret")]
+    ];
+    let al_ir = vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("lbl"), 10],
+        vec![sym("cmp-i"), 0, 3],
+        vec![sym("bcond"), "al", 12],
+        vec![sym("lbl"), 11],
+        vec![sym("add-i"), 0, 0, 1],
+        vec![sym("b"), 10],
+        vec![sym("lbl"), 12],
+        vec![sym("ret")]
+    ];
+    let fuel_ir = vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("lbl"), 10],
+        vec![sym("cmp-i"), 0, 3],
+        vec![sym("cmp-i"), 1, 3],
+        vec![sym("tst-r"), 0, 1],
+        vec![sym("bcond"), "ge", 12],
+        vec![sym("lbl"), 11],
+        vec![sym("b"), 10],
+        vec![sym("lbl"), 12],
+        vec![sym("ret")]
+    ];
+    let ext_ir = vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("lbl"), 10],
+        vec![sym("cmp-i"), 0, 3],
+        vec![sym("bcond"), "ge", 12],
+        vec![sym("lbl"), 11],
+        vec![sym("lbl"), "g"],
+        vec![sym("b"), 10],
+        vec![sym("lbl"), 12],
+        vec![sym("ret")]
+    ];
+    let gap_ir = vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("lbl"), 10],
+        vec![sym("cmp-i"), 0, 3],
+        vec![sym("bcond"), "ge", 12],
+        vec![sym("lbl"), 11],
+        vec![sym("b"), 10],
+        vec![sym("nop")],
+        vec![sym("lbl"), 12],
+        vec![sym("ret")]
+    ];
+    let far_ir = cons(
+        vec![sym("lbl"), "f"],
+        cons(
+            vec![sym("lbl"), 10],
+            cons(
+                vec![sym("cbz"), 0, 12],
+                cons(
+                    vec![sym("lbl"), 11],
+                    xa_be_a64_r11_nops(96, vec![vec![sym("b"), 10], vec![sym("lbl"), 12], vec![sym("ret")]])
+                )
+            )
+        )
+    );
+    (
+        (xa_be_a64_peep_rotate_loops(cbz_ir, None) == cbz_out) &&
+        (
+            (xa_be_a64_peep_rotate_loops(ret_ir, None) == ret_out) &&
+            (
+                (xa_be_a64_peep_rotate_loops(al_ir, None) == al_ir) &&
+                (
+                    (xa_be_a64_peep_rotate_loops(fuel_ir, None) == fuel_ir) &&
+                    (
+                        (xa_be_a64_peep_rotate_loops(ext_ir, None) == ext_ir) &&
+                        (
+                            (xa_be_a64_peep_rotate_loops(gap_ir, None) == gap_ir) &&
+                            (xa_be_a64_peep_rotate_loops(far_ir, None) == far_ir)
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Exercise address folding across an independent load against aliasing middles (writes to an address component,
+/// index reads of the temporary, stores), a stored address, nonzero displacements and a shift/width mismatch.
+pub fn xa_be_a64_r11_addr_edge_p() -> Val {
+    let adr = vec![sym("add-r"), 13, 8, 12];
+    let mem = vec![sym("ldur-x"), 15, 13, 0];
+    (
+        (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("ldur-x"), 14, 9, 8], mem, 0) == vec![sym("ldr-rx"), 15, 8, 12, 0]) &&
+        (
+            (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("ldur-x"), 12, 9, 8], mem, 0)).is_none() &&
+            (
+                (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("ldur-x"), 13, 9, 8], mem, 0)).is_none() &&
+                (
+                    (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("ldr-rx"), 14, 9, 13, 1], mem, 0)).is_none() &&
+                    (
+                        (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("str-x"), 14, 9, 8], mem, 0)).is_none() &&
+                        (
+                            (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("ldur-x"), 14, 9, 8], vec![sym("stur-x"), 13, 13, 0], 0)).is_none() &&
+                            (
+                                (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("ldur-x"), 14, 9, 8], vec![sym("ldur-x"), 15, 13, 8], 0)).is_none() &&
+                                (xa_be_a64_peep_bwd_fold_addr_middle(vec![sym("add-r-lsl"), 13, 8, 12, 2], vec![sym("ldur-x"), 14, 9, 8], mem, 0)).is_none()
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Exercise adjacent frame reload removal against register, width, pair-slot, header-word and alloca-floor mismatches.
+pub fn xa_be_a64_r11_reload_edge_p() -> Val {
+    let keep = vec![
+        vec![sym("stur-x"), 0, 29, -24],
+        vec![sym("ldur-x"), 1, 29, -24],
+        vec![sym("stur-w"), 2, 29, -32],
+        vec![sym("ldur-x"), 2, 29, -32],
+        vec![sym("stp-off"), 3, 4, 29, -6],
+        vec![sym("ldur-x"), 3, 29, -40],
+        vec![sym("stur-x"), 5, 29, -8],
+        vec![sym("ldur-x"), 5, 29, -8],
+        vec![sym("stur-x"), 6, 29, -72],
+        vec![sym("ldur-x"), 6, 29, -72],
+        vec![sym("ret")]
+    ];
+    let drop = vec![
+        vec![sym("stp-off"), 3, 3, 29, -6],
+        vec![sym("ldur-x"), 3, 29, -40],
+        vec![sym("ldur-x"), 3, 29, -48],
+        vec![sym("ret")]
+    ];
+    (
+        (xa_be_a64_peep_final_reloads(keep, -64, None) == keep) &&
+        (xa_be_a64_peep_final_reloads(drop, -64, None) == vec![vec![sym("stp-off"), 3, 3, 29, -6], vec![sym("ret")]])
+    )
+}
+
+/// Exhaustive and edge-case checks for the R5 late peepholes; returns the name of the first failing family, or nil.
+pub fn xa_be_a64_r11_peep_edge_selftest() -> Val {
+    if (!(al_truthy(xa_be_a64_r11_nil_sweep(0, 0)))) {
+        "nil-init sweep"
+    } else if (!(al_truthy(xa_be_a64_r11_nil_exact_p(0, 257)) &&
+        al_truthy(xa_be_a64_r11_nil_exact_p(3, 300)) &&
+        al_truthy(xa_be_a64_r11_nil_exact_p(119, 127)) &&
+        al_truthy(xa_be_a64_r11_nil_exact_p(122, 140)) &&
+        al_truthy(xa_be_a64_r11_nil_exact_p(126, 131)) &&
+        al_truthy(xa_be_a64_r11_nil_exact_p(127, 135)))) {
+        "nil-init edges"
+    } else if (!al_truthy(xa_be_a64_r11_select_edge_p())) {
+        "branch-select"
+    } else if (!al_truthy(xa_be_a64_r11_rotate_edge_p())) {
+        "loop rotation"
+    } else if (!al_truthy(xa_be_a64_r11_addr_edge_p())) {
+        "address folding"
+    } else if (!al_truthy(xa_be_a64_r11_reload_edge_p())) {
+        "frame reloads"
+    } else {
+        None
+    }
+}
+
 /// Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 /// full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 pub fn xa_be_a64_selftest() -> Val {
@@ -28860,6 +29228,12 @@ pub fn xa_be_a64_selftest() -> Val {
         panic!("{}", "a64 R5 local peephole selftest failed")
     };
     let _cmp0_tst_check = xa_be_a64_cmp0_tst_selftest();
+    let _r11_peep_fail = xa_be_a64_r11_peep_edge_selftest();
+    let _r11_peep_check = if _r11_peep_fail.is_none() {
+        true
+    } else {
+        panic!("{}", concat("a64 R11 peephole edge selftest failed: ", _r11_peep_fail))
+    };
     let w_ret = xa_be_a64_inst_word(vec![sym("ret")], 4194480, None);
     let w_svc = xa_be_a64_inst_word(vec![sym("svc"), 0], 4194480, None);
     let w_cmp_asr63 = xa_be_a64_inst_word(vec![sym("cmp-r-asr63"), 16, 0], 4194480, None);

@@ -9344,6 +9344,7 @@
          nil
          (xa-air-opt-st-w8-fd-joins-kept-p m (cdr names)))))))
 
+;; Filters a list of self-test check outcomes to collect only non-nil failure names.
 (def xa-air-opt-st-collect-fails (xs acc)
   (if (null xs)
     (reverse acc)

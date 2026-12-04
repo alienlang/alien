@@ -12346,6 +12346,7 @@ function xaAirOptStW8FdJoinsKeptP(m, names) {
   }
 }
 
+/** Filters a list of self-test check outcomes to collect only non-nil failure names. */
 function xaAirOptStCollectFails(xs, acc) {
   if ((xs === null)) {
     return reverse(acc);
