@@ -129,7 +129,7 @@
       (make-rank-tokens (fx+ i 1) total rank vocab-size shift pad-count (cons tok acc)))))
 
 ;; Runs n DDP MiniGPT steps on pg and returns (list loss-first loss-last params opt seq).
-(def ddp-train-loop! (sess pg seq cfg ks params opt-state x-ids y-ids step total-steps loss-first loss-last) (!io !fs !fs-ro !net !try !dyn)
+(def ddp-train-loop! (sess pg seq cfg ks params opt-state x-ids y-ids step total-steps loss-first loss-last) (!io !fs !fs-ro !net !try)
   (if (fx> step total-steps)
     (list loss-first loss-last params opt-state seq)
     (let* ((res (assert-ok (cat "ddp-minigpt-step! " (str step))
@@ -145,7 +145,7 @@
       (ddp-train-loop! sess pg seq1 cfg ks p1 o1 x-ids y-ids (fx+ step 1) total-steps lf lv))))
 
 ;; Runs one distributed worker rank for the DDP MiniGPT showcase and writes its result sexp.
-(def run-worker! (rank world port rt-bin out-path backend transport device) (!io !fs !fs-ro !net !exec !try !dyn)
+(def run-worker! (rank world port rt-bin out-path backend transport device) (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (assert-ok "worker rt-start"
                  (if (fx>= device 0)
                    (rt/rt-start-device rt-bin backend device)
@@ -240,7 +240,7 @@
       (verify-plan-kernels-loop! ptxas-bin tmpdir prefix (cdr ks) (fx+ idx 1)))))
 
 ;; Captures a fused MiniGPT subgraph and reports parsing separately from optional assembly.
-(def verify-minigpt-fused-ptx! (tmpdir) (!io !fs !fs-ro !exec !dyn)
+(def verify-minigpt-fused-ptx! (tmpdir) (!io !fs !fs-ro !exec)
   (let* ((ptxas-bin (find-ptxas))
          (sub-fn (lambda (ins)
                    (let* ((x (nth 0 ins))
@@ -319,7 +319,7 @@
       (verify-worker-results (cdr results) ref-w (fx+ rank 1)))))
 
 ;; Runs the multi-rank DDP MiniGPT coordinator showcase and fused PTX verification.
-(def run-coordinator! (rt-override backend transport world) (!io !fs !fs-ro !net !exec !try !dyn)
+(def run-coordinator! (rt-override backend transport world) (!io !fs !fs-ro !net !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "ddp-minigpt-showcase"))
          (tr (xa-try
                (lambda ()
@@ -355,7 +355,7 @@
       (error (cat "DDP_MINIGPT_SHOWCASE FAILED: " (str (at tr 1)))))))
 
 ;; Entry point supporting coordinator mode (default) and --worker rank mode.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
          (backend (cli-get args "--backend" "cpu"))
          (_vb (assert-true (cat "valid --backend (cpu|cuda|auto), got " backend)

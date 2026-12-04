@@ -27,7 +27,7 @@
     (make-seq (+ i 1) n base stride (cons (f64+ base (f64* (f64 i) stride)) acc))))
 
 ;; Runs rank's 2-process DDP + ZeRO-1 + 1D Tensor Parallel + schedule-mismatch check.
-(def run-worker! (rank port rt-bin out-path) (!io !fs !fs-ro !net !exec !try !dyn)
+(def run-worker! (rank port rt-bin out-path) (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (unwrap "rt-start" (rt/rt-start rt-bin "cpu")))
          (pg (unwrap "dist-init!" (dist/dist-init! sess 0 rank 2 "tcp" "127.0.0.1" port "guide05_tok" 15000)))
          ;; 1. DDP token-weighted gradient sync
@@ -70,7 +70,7 @@
     0))
 
 ;; Spawns 2 worker ranks, checks bit-exact parity across DDP/ZeRO-1/TP and deadlock detection.
-(def run-coordinator! () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+(def run-coordinator! () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "guide-05"))
          (rt-bin (unwrap "build-rt" (rt/rt-build-daemon "." nil)))
          (worker-bin (sh/path-join tmpdir "dist_worker"))
@@ -101,7 +101,7 @@
       (error "GUIDE_05_FAILED"))))
 
 ;; Dispatches coordinator mode (default) or worker mode (--rank N).
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
          (rank-s (cli-get args "--rank" "")))
     (if (> (len rank-s) 0)

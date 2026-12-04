@@ -47,7 +47,7 @@
   (nn/minigpt-loss cfg params x-ids y-ids -100))
 
 ;; Executes one AdamW training step with whole-graph :donate buffer reuse.
-(def train-step! (sess cfg ks params opt-state x-ids y-ids step total) (!io !fs !fs-ro !net !try !dyn)
+(def train-step! (sess cfg ks params opt-state x-ids y-ids step total) (!io !fs !fs-ro !net !try)
   (let* ((lr (optim/cosine-warmup-lr (- step 1) 4 total 0.04 0.005))
          (vg (ag/value-and-grad (lambda (p) (loss-fn cfg p x-ids y-ids)) params))
          (grads (car (optim/clip-grad-norm (cdr vg) 1.0)))
@@ -81,7 +81,7 @@
   (if (or (<= n 0) (null xs)) xs (drop (- n 1) (cdr xs))))
 
 ;; Trains MiniGPT for total steps, logging loss and returning (first last params opt).
-(def train-loop! (sess cfg ks params opt-state x-ids y-ids step total first-loss last-loss) (!io !fs !fs-ro !net !try !dyn)
+(def train-loop! (sess cfg ks params opt-state x-ids y-ids step total first-loss last-loss) (!io !fs !fs-ro !net !try)
   (if (> step total)
     (list first-loss last-loss params opt-state)
     (let* ((res (train-step! sess cfg ks params opt-state x-ids y-ids step total))
@@ -93,7 +93,7 @@
       (train-loop! sess cfg ks (nth 1 res) (nth 2 res) x-ids y-ids (+ step 1) total fl lv))))
 
 ;; Trains a 2-layer MiniGPT, verifies loss drops, and round-trips .safetensors weights.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((rt-bin (unwrap "build-rt" (rt/rt-build-daemon "." nil)))
          (sess (unwrap "rt-start" (rt/rt-start rt-bin "auto")))
          (tmpdir (sh/mktemp-dir "guide-01"))
