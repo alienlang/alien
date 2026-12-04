@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 669 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 670 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -517,6 +517,24 @@ def xa_air_ra_sort_by[A](xs: list[A], lt: XaAirRaCmp[A]) -> list[A]:
     else:
         return xa_air_ra_msort_outer_by(xa_air_ra_nat_runs(xs, lt, None), lt)
 
+# Merge intervals by (start, vreg ID), keeping the left run first on exact ties. This is the hot merge
+# path; avoid dispatching a comparator closure for each pair of interval heads.
+# local
+def xa_air_ra_ivsort_merge(a: list[Any], b: list[Any], acc: list[Any]) -> list[Any]:
+    if (a is None):
+        return xa_rev_prepend(acc, b)
+    elif (b is None):
+        return xa_rev_prepend(acc, a)
+    else:
+        av = head(a)
+        bv = head(b)
+        ap = av[2]
+        bp = bv[2]
+        if ((bp < ap) or (al_num_eq(bp, ap) and (bv[0] < av[0]))):
+            return xa_air_ra_ivsort_merge(a, tail(b), cons(bv, acc))
+        else:
+            return xa_air_ra_ivsort_merge(tail(a), b, cons(av, acc))
+
 # Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
 def xa_air_ra_msort_pass(runs: list[Any], cmp_kind, acc: list[Any]) -> list[Any]:
     if (runs is None):
@@ -524,7 +542,15 @@ def xa_air_ra_msort_pass(runs: list[Any], cmp_kind, acc: list[Any]) -> list[Any]
     elif (tail(runs) is None):
         return reverse(cons(head(runs), acc))
     else:
-        return xa_air_ra_msort_pass(tail(tail(runs)), cmp_kind, cons(xa_air_ra_msort_merge(head(runs), head(tail(runs)), cmp_kind, None), acc))
+        a = head(runs)
+        tail_2 = tail(runs)
+        b = head(tail_2)
+        ab = (
+            xa_air_ra_ivsort_merge(a, b, None)
+            if al_eq(cmp_kind, sym("iv-start"))
+            else xa_air_ra_msort_merge(a, b, cmp_kind, None)
+        )
+        return xa_air_ra_msort_pass(tail(tail_2), cmp_kind, cons(ab, acc))
 
 # Repeatedly merges runs until a single fully sorted list remains.
 def xa_air_ra_msort_outer(runs: list[Any], cmp_kind) -> list[Any]:
@@ -542,7 +568,7 @@ def xa_air_ra_sort(xs: list[Any], cmp_kind) -> list[Any]:
     elif al_eq(cmp_kind, sym("int")):
         return xa_air_ra_sort_by(xs, xa_air_ra_cmp_int_lt)
     elif al_eq(cmp_kind, sym("iv-start")):
-        return xa_air_ra_sort_by(xs, xa_air_ra_cmp_iv_start_lt)
+        return xa_air_ra_msort_outer(xa_air_ra_nat_runs(xs, xa_air_ra_cmp_iv_start_lt, None), cmp_kind)
     elif al_eq(cmp_kind, sym("pair-car-int")):
         return xa_air_ra_sort_by(xs, xa_air_ra_cmp_pair_car_lt)
     elif al_eq(cmp_kind, sym("str")):
@@ -4052,36 +4078,34 @@ def xa_air_ra_lm_keys(lm):
     else:
         return map_keys(lm)
 
-# Backward walk over one block's instructions from minsts[i] (`phase` 0: the def operands `ops` of minsts[i] at `ipos`,
-# 1: its use operands) with hybrid block-local runs `lm` (count `nlm`) and segments `lout`. Returns `(vec rng lm nlm lout)`.
-def xa_air_ra_rngl_insts(minsts, i, bs, phase, ops, ipos, rng, lm, nlm, lout):
-    if pairp(ops):
-        if al_num_eq(phase, 0):
-            d = head(ops)
-            vid = xa_air_ra_opnd_vid(d)
-            p = (ipos if al_eq(xa_air_ra_opnd_con(d), sym("early")) else al_wrap((ipos + 1)))
-            h = (None if al_num_eq(nlm, 0) else xa_air_ra_lm_get(lm, vid))
-            if (h is None):
-                return xa_air_ra_rngl_insts(minsts, i, bs, 0, tail(ops), ipos, xa_air_ra_rng_close(vid, p, p, rng), lm, nlm, lout)
-            else:
-                return xa_air_ra_rngl_insts(minsts, i, bs, 0, tail(ops), ipos, rng, xa_air_ra_lm_del(lm, vid), al_wrap((nlm - 1)), cons(cons(vid, cons(p, h)), lout))
+# Backward walk over one block, closing defs before opening uses at each instruction. Keep both
+# operand cursors to load each MIR instruction once. `i` counts instructions not yet loaded.
+def xa_air_ra_rngl_insts(minsts, i, defs, uses, ipos, rng, lm, nlm, lout):
+    if pairp(defs):
+        d = head(defs)
+        vid = xa_air_ra_opnd_vid(d)
+        p = (ipos if al_eq(xa_air_ra_opnd_con(d), sym("early")) else al_wrap((ipos + 1)))
+        h = (None if al_num_eq(nlm, 0) else xa_air_ra_lm_get(lm, vid))
+        if (h is None):
+            return xa_air_ra_rngl_insts(minsts, i, tail(defs), uses, ipos, xa_air_ra_rng_close(vid, p, p, rng), lm, nlm, lout)
         else:
-            vid = xa_air_ra_opnd_vid(head(ops))
-            if ((nlm > 0) and (not (xa_air_ra_lm_get(lm, vid) is None))):
-                return xa_air_ra_rngl_insts(minsts, i, bs, 1, tail(ops), ipos, rng, lm, nlm, lout)
+            return xa_air_ra_rngl_insts(minsts, i, tail(defs), uses, ipos, rng, xa_air_ra_lm_del(lm, vid), al_wrap((nlm - 1)), cons(cons(vid, cons(p, h)), lout))
+    elif pairp(uses):
+        vid = xa_air_ra_opnd_vid(head(uses))
+        if ((nlm > 0) and (not (xa_air_ra_lm_get(lm, vid) is None))):
+            return xa_air_ra_rngl_insts(minsts, i, None, tail(uses), ipos, rng, lm, nlm, lout)
+        else:
+            ent = rng.get(vid)
+            if ((not (ent is None)) and al_truthy(ent[0])):
+                return xa_air_ra_rngl_insts(minsts, i, None, tail(uses), ipos, rng, lm, nlm, lout)
             else:
-                ent = rng.get(vid)
-                if ((not (ent is None)) and al_truthy(ent[0])):
-                    return xa_air_ra_rngl_insts(minsts, i, bs, 1, tail(ops), ipos, rng, lm, nlm, lout)
-                else:
-                    return xa_air_ra_rngl_insts(minsts, i, bs, 1, tail(ops), ipos, rng, xa_air_ra_lm_put(lm, nlm, vid, ipos), al_wrap((nlm + 1)), lout)
-    elif al_num_eq(phase, 0):
-        return xa_air_ra_rngl_insts(minsts, i, bs, 1, xa_air_ra_minst_uses(al_vec_ref(minsts, i)), ipos, rng, lm, nlm, lout)
+                return xa_air_ra_rngl_insts(minsts, i, None, tail(uses), ipos, rng, xa_air_ra_lm_put(lm, nlm, vid, ipos), al_wrap((nlm + 1)), lout)
     elif (i <= 0):
         return [rng, lm, nlm, lout]
     else:
         j = al_wrap((i - 1))
-        return xa_air_ra_rngl_insts(minsts, j, bs, 0, xa_air_ra_minst_defs(al_vec_ref(minsts, j)), al_wrap((bs + al_wrap((2 * al_wrap((j + 1)))))), rng, lm, nlm, lout)
+        mi = al_vec_ref(minsts, j)
+        return xa_air_ra_rngl_insts(minsts, j, xa_air_ra_minst_defs(mi), xa_air_ra_minst_uses(mi), al_wrap((ipos - 2)), rng, lm, nlm, lout)
 
 # Closes the runs of the block parameters `ps` at block start `bs` (a never-sighted one covers [bs, bs+1]); returns
 # `(vec rng lm nlm lout)`.
@@ -4202,7 +4226,7 @@ def xa_air_ra_rng_blks(rord, blks, live_in, live_out, blk_spans, rng, lout):
         r1 = (
             [rng, None, 0, lout]
             if al_num_eq(n, 0)
-            else xa_air_ra_rngl_insts(minsts, al_wrap((n - 1)), bs, 0, xa_air_ra_minst_defs(al_vec_ref(minsts, al_wrap((n - 1)))), al_wrap((bs + al_wrap((2 * n)))), rng, None, 0, lout)
+            else xa_air_ra_rngl_insts(minsts, n, None, None, al_wrap((bs + al_wrap((2 * al_wrap((n + 1)))))), rng, None, 0, lout)
         )
         r2 = (r1 if (params is None) else xa_air_ra_rngl_params(params, bs, r1[0], r1[1], r1[2], r1[3]))
         rng2 = r2[0]

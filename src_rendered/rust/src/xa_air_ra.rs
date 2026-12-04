@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 669 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 670 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -590,6 +590,27 @@ pub fn xa_air_ra_sort_by<A>(xs: Vec<A>, lt: XaAirRaCmp<A>) -> Vec<A> {
     }
 }
 
+/// Merge intervals by (start, vreg ID), keeping the left run first on exact ties. This is the hot merge
+/// path; avoid dispatching a comparator closure for each pair of interval heads.
+// local
+fn xa_air_ra_ivsort_merge(a: Vec<Val>, b: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+    if a.is_none() {
+        xa_rev_prepend(acc, b)
+    } else if b.is_none() {
+        xa_rev_prepend(acc, a)
+    } else {
+        let av = head(a);
+        let bv = head(b);
+        let ap = av[2];
+        let bp = bv[2];
+        if ((bp < ap) || ((bp == ap) && (bv[0] < av[0]))) {
+            xa_air_ra_ivsort_merge(a, tail(b), cons(bv, acc))
+        } else {
+            xa_air_ra_ivsort_merge(tail(a), b, cons(av, acc))
+        }
+    }
+}
+
 /// Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
 pub fn xa_air_ra_msort_pass(runs: Vec<Val>, cmp_kind: Val, acc: Vec<Val>) -> Vec<Val> {
     if runs.is_none() {
@@ -597,7 +618,15 @@ pub fn xa_air_ra_msort_pass(runs: Vec<Val>, cmp_kind: Val, acc: Vec<Val>) -> Vec
     } else if tail(runs).is_none() {
         reverse(cons(head(runs), acc))
     } else {
-        xa_air_ra_msort_pass(tail(tail(runs)), cmp_kind, cons(xa_air_ra_msort_merge(head(runs), head(tail(runs)), cmp_kind, None), acc))
+        let a = head(runs);
+        let tail_2 = tail(runs);
+        let b = head(tail_2);
+        let ab = if al_eq(cmp_kind, sym("iv-start")) {
+            xa_air_ra_ivsort_merge(a, b, None)
+        } else {
+            xa_air_ra_msort_merge(a, b, cmp_kind, None)
+        };
+        xa_air_ra_msort_pass(tail(tail_2), cmp_kind, cons(ab, acc))
     }
 }
 
@@ -619,7 +648,7 @@ pub fn xa_air_ra_sort(xs: Vec<Val>, cmp_kind: Val) -> Vec<Val> {
     } else if al_eq(cmp_kind, sym("int")) {
         xa_air_ra_sort_by(xs, xa_air_ra_cmp_int_lt)
     } else if al_eq(cmp_kind, sym("iv-start")) {
-        xa_air_ra_sort_by(xs, xa_air_ra_cmp_iv_start_lt)
+        xa_air_ra_msort_outer(xa_air_ra_nat_runs(xs, xa_air_ra_cmp_iv_start_lt, None), cmp_kind)
     } else if al_eq(cmp_kind, sym("pair-car-int")) {
         xa_air_ra_sort_by(xs, xa_air_ra_cmp_pair_car_lt)
     } else if al_eq(cmp_kind, sym("str")) {
@@ -4658,40 +4687,37 @@ pub fn xa_air_ra_lm_keys(lm: Val) -> Val {
     }
 }
 
-/// Backward walk over one block's instructions from minsts[i] (`phase` 0: the def operands `ops` of minsts[i] at `ipos`,
-/// 1: its use operands) with hybrid block-local runs `lm` (count `nlm`) and segments `lout`. Returns `(vec rng lm nlm lout)`.
-pub fn xa_air_ra_rngl_insts(minsts: Val, i: Val, bs: Val, phase: Val, ops: Val, ipos: Val, rng: Val, lm: Val, nlm: Val, lout: Val) -> Val {
-    if pairp(ops) {
-        if (phase == 0) {
-            let d = head(ops);
-            let vid = xa_air_ra_opnd_vid(d);
-            let p = (if al_eq(xa_air_ra_opnd_con(d), sym("early")) { ipos } else { al_wrap((ipos + 1)) });
-            let h = (if (nlm == 0) { None } else { xa_air_ra_lm_get(lm, vid) });
-            if h.is_none() {
-                xa_air_ra_rngl_insts(minsts, i, bs, 0, tail(ops), ipos, xa_air_ra_rng_close(vid, p, p, rng), lm, nlm, lout)
-            } else {
-                xa_air_ra_rngl_insts(minsts, i, bs, 0, tail(ops), ipos, rng, xa_air_ra_lm_del(lm, vid), al_wrap((nlm - 1)), cons(cons(vid, cons(p, h)), lout))
-            }
+/// Backward walk over one block, closing defs before opening uses at each instruction. Keep both
+/// operand cursors to load each MIR instruction once. `i` counts instructions not yet loaded.
+pub fn xa_air_ra_rngl_insts(minsts: Val, i: Val, defs: Val, uses: Val, ipos: Val, rng: Val, lm: Val, nlm: Val, lout: Val) -> Val {
+    if pairp(defs) {
+        let d = head(defs);
+        let vid = xa_air_ra_opnd_vid(d);
+        let p = (if al_eq(xa_air_ra_opnd_con(d), sym("early")) { ipos } else { al_wrap((ipos + 1)) });
+        let h = (if (nlm == 0) { None } else { xa_air_ra_lm_get(lm, vid) });
+        if h.is_none() {
+            xa_air_ra_rngl_insts(minsts, i, tail(defs), uses, ipos, xa_air_ra_rng_close(vid, p, p, rng), lm, nlm, lout)
         } else {
-            let vid = xa_air_ra_opnd_vid(head(ops));
-            if ((nlm > 0) && (!(xa_air_ra_lm_get(lm, vid)).is_none())) {
-                xa_air_ra_rngl_insts(minsts, i, bs, 1, tail(ops), ipos, rng, lm, nlm, lout)
+            xa_air_ra_rngl_insts(minsts, i, tail(defs), uses, ipos, rng, xa_air_ra_lm_del(lm, vid), al_wrap((nlm - 1)), cons(cons(vid, cons(p, h)), lout))
+        }
+    } else if pairp(uses) {
+        let vid = xa_air_ra_opnd_vid(head(uses));
+        if ((nlm > 0) && (!(xa_air_ra_lm_get(lm, vid)).is_none())) {
+            xa_air_ra_rngl_insts(minsts, i, None, tail(uses), ipos, rng, lm, nlm, lout)
+        } else {
+            let ent = rng.get(vid);
+            if ((!ent.is_none()) && al_truthy(ent[0])) {
+                xa_air_ra_rngl_insts(minsts, i, None, tail(uses), ipos, rng, lm, nlm, lout)
             } else {
-                let ent = rng.get(vid);
-                if ((!ent.is_none()) && al_truthy(ent[0])) {
-                    xa_air_ra_rngl_insts(minsts, i, bs, 1, tail(ops), ipos, rng, lm, nlm, lout)
-                } else {
-                    xa_air_ra_rngl_insts(minsts, i, bs, 1, tail(ops), ipos, rng, xa_air_ra_lm_put(lm, nlm, vid, ipos), al_wrap((nlm + 1)), lout)
-                }
+                xa_air_ra_rngl_insts(minsts, i, None, tail(uses), ipos, rng, xa_air_ra_lm_put(lm, nlm, vid, ipos), al_wrap((nlm + 1)), lout)
             }
         }
-    } else if (phase == 0) {
-        xa_air_ra_rngl_insts(minsts, i, bs, 1, xa_air_ra_minst_uses(al_vec_ref(minsts, i)), ipos, rng, lm, nlm, lout)
     } else if (i <= 0) {
         vec![rng, lm, nlm, lout]
     } else {
         let j = al_wrap((i - 1));
-        xa_air_ra_rngl_insts(minsts, j, bs, 0, xa_air_ra_minst_defs(al_vec_ref(minsts, j)), al_wrap((bs + al_wrap((2 * al_wrap((j + 1)))))), rng, lm, nlm, lout)
+        let mi = al_vec_ref(minsts, j);
+        xa_air_ra_rngl_insts(minsts, j, xa_air_ra_minst_defs(mi), xa_air_ra_minst_uses(mi), al_wrap((ipos - 2)), rng, lm, nlm, lout)
     }
 }
 
@@ -4834,7 +4860,7 @@ pub fn xa_air_ra_rng_blks(rord: Val, blks: Val, live_in: Val, live_out: Val, blk
         let r1 = if (n == 0) {
             vec![rng, None, 0, lout]
         } else {
-            xa_air_ra_rngl_insts(minsts, al_wrap((n - 1)), bs, 0, xa_air_ra_minst_defs(al_vec_ref(minsts, al_wrap((n - 1)))), al_wrap((bs + al_wrap((2 * n)))), rng, None, 0, lout)
+            xa_air_ra_rngl_insts(minsts, n, None, None, al_wrap((bs + al_wrap((2 * al_wrap((n + 1)))))), rng, None, 0, lout)
         };
         let r2 = if params.is_none() {
             r1

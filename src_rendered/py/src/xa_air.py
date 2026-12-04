@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 497 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 498 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -6855,6 +6855,9 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
         ns = nth(0, dres)
         e3 = nth(1, dres)
         fmask1 = nth(2, dres)
+        is_catch_ent = (al_bool((not al_num_eq((flags & 128), 0))) or al_equal(opstr, "h.catch.enter"))
+        b32 = (32 if al_truthy(is_catch_ent) else 0)
+        b64 = (64 if ((not al_num_eq((flags & 256), 0)) or al_equal(opstr, "h.catch.exit")) else 0)
         b1 = (
             1
             if ((not al_num_eq((flags & 96), 0)) or
@@ -6878,7 +6881,7 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
         b8 = (8 if al_truthy(xa_air_v_consuming_op_p(opstr, flags, attrs)) else 0)
         unique_fact_p = xa_air_v_has_fact_p(facts, "unique")
         b16 = (16 if al_truthy(unique_fact_p) else 0)
-        nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)))
+        nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | (b16 | (b32 | b64)))))
         e4a = (
             e3
             if (facts is None)
@@ -6889,7 +6892,6 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
             if (xa_air_v_get_attr(attrs, "ret-guard") is None)
             else xa_air_v_push_err(e4a, fn_name, blk_name, src, ("ret-guard attribute is only valid on tailcall terminators, not " + opstr))
         )
-        is_catch_ent = (al_bool((not al_num_eq((flags & 128), 0))) or al_equal(opstr, "h.catch.enter"))
         e5 = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, is_catch_ent, e4)
         e6 = ((
             lambda ea:
@@ -6915,7 +6917,7 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
                 if (al_num_eq(nargs, 1) and al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref")))
                 else xa_air_v_push_err(e6, fn_name, blk_name, src, "h.catch.enter requires exactly 1 (blk HANDLER) argument")
             )
-            if ((not al_num_eq((flags & 128), 0)) or al_equal(opstr, "h.catch.enter"))
+            if al_truthy(is_catch_ent)
             else e6
         )
         __th_2 = xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, __th_1)
@@ -7323,7 +7325,12 @@ def xa_air_v_rev_map_lists(b, nb, m):
             return xa_air_v_rev_map_lists(al_wrap((b + 1)), nb, xa_sb_put(b, reverse(xs), m))
 
 # Builds the full CFG representation (edges, succs, preds, in-edges, handler-targets) across all blocks.
+# Callers without a structural scan must always allow handler edges.
 def xa_air_v_build_cfg_loop(blocks, b, nb, blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m):
+    return xa_air_v_build_cfg_opts(blocks, b, nb, blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m, True)
+
+# Shares the CFG construction path while eliding the catch-edge rescan for a known catch-free function.
+def xa_air_v_build_cfg_opts(blocks, b, nb, blkidx, edges_m, succs_m, preds_m, in_edges_m, htargets_m, catch_p):
     if (b >= nb):
         return [
             edges_m,
@@ -7334,15 +7341,19 @@ def xa_air_v_build_cfg_loop(blocks, b, nb, blkidx, edges_m, succs_m, preds_m, in
         ]
     else:
         blk = xa_air_v_blk_at(blocks, b)
-        insts = xa_air_blk_insts(blk)
         term = xa_air_blk_term(blk)
         tedges = (None if (term is None) else xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None))
-        cres = xa_air_v_catch_edges_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, None, htargets_m)
-        hedges = head(cres)
-        nhtm = tail(cres)
-        alledges = xa_append_fast(tedges, hedges)
+        cres = (
+            (
+                lambda insts:
+                    xa_air_v_catch_edges_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, None, htargets_m)
+            )(xa_air_blk_insts(blk))
+            if al_truthy(catch_p)
+            else None
+        )
+        alledges = (tedges if (cres is None) else xa_append_fast(tedges, head(cres)))
         succs = xa_air_v_edges_to_succs(alledges, None)
-        return xa_air_v_build_cfg_loop(blocks, al_wrap((b + 1)), nb, blkidx, xa_sb_put(b, alledges, edges_m), xa_sb_put(b, succs, succs_m), xa_air_v_add_preds(b, succs, preds_m), xa_air_v_add_in_edges(b, alledges, in_edges_m), nhtm)
+        return xa_air_v_build_cfg_opts(blocks, al_wrap((b + 1)), nb, blkidx, xa_sb_put(b, alledges, edges_m), xa_sb_put(b, succs, succs_m), xa_air_v_add_preds(b, succs, preds_m), xa_air_v_add_in_edges(b, alledges, in_edges_m), (htargets_m if (cres is None) else tail(cres)), catch_p)
 
 # Iterative DFS computing reverse postorder (RPO) over reachable CFG blocks from the entry block.
 def xa_air_v_dfs_rpo_loop(stk, visited, post, succs_m):
@@ -10126,7 +10137,7 @@ def xa_air_v_verify_fn_opts(fn, mod_attrs, fn_map, data_map, allow_priv_p):
         feat_mask = nth(2, sres)
         e4 = xa_air_v_check_valtbl_entries(ordered_vars, valtbl, seen_defs, fn_name, e3)
         e5 = xa_air_v_check_unique_const_valtbl_blks(ordered_vars, valtbl, blocks, fn_name, e4)
-        cfg = xa_air_v_build_cfg_loop(blocks, 0, nb, blkidx, {}, {}, {}, {}, {})
+        cfg = xa_air_v_build_cfg_opts(blocks, 0, nb, blkidx, {}, {}, {}, {}, {}, al_bool((not al_num_eq((feat_mask & 32), 0))))
         edges_m = nth(0, cfg)
         succs_m = nth(1, cfg)
         preds_m = nth(2, cfg)
@@ -10143,7 +10154,11 @@ def xa_air_v_verify_fn_opts(fn, mod_attrs, fn_map, data_map, allow_priv_p):
             else {}
         )
         e7 = xa_air_v_check_unique_blks_uses(blocks, 0, nb, in_edges_m, valtbl, uses_m, fn_name, e6)
-        rres = xa_air_v_check_regions_cfg(fn, ordered_vars, al_bool((not al_num_eq((feat_mask & 1), 0))), succs_m, e7)
+        rres = (
+            cons({}, e7)
+            if ((e7 is None) and al_num_eq((feat_mask & 97), 0))
+            else xa_air_v_check_regions_cfg(fn, ordered_vars, al_bool((not al_num_eq((feat_mask & 1), 0))), succs_m, e7)
+        )
         rstack_m = head(rres)
         e8 = tail(rres)
         do_young_wb = (allow_priv_p if al_truthy(allow_priv_p) else al_bool((not al_num_eq((feat_mask & 4), 0))))

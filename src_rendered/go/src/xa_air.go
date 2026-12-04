@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 497 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 498 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7988,6 +7988,9 @@ func xaAirVCheckInstsStruct(insts any, i any, n any, b any, seenNonRefine any, b
 		ns := nth(0, dres)
 		e3 := nth(1, dres)
 		fmask1 := nth(2, dres)
+		isCatchEnt := ((!((flags & 128) == 0)) || alEqual(opstr, "h.catch.enter"))
+		b32 := func() any { if alTruthy(isCatchEnt) { return 32 }; return 0 }()
+		b64 := func() any { if ((!((flags & 256) == 0)) || alEqual(opstr, "h.catch.exit")) { return 64 }; return 0 }()
 		b1 := func() any { if ((!((flags & 96) == 0)) || alEqual(opstr, "h.arena.enter") || alEqual(opstr, "h.arena.exit")) { return 1 }; return 0 }()
 		isPtrOp := (alEqual(opstr, "l.alloc") ||
 			alEqual(opstr, "l.alloc.fill") ||
@@ -8007,7 +8010,7 @@ func xaAirVCheckInstsStruct(insts any, i any, n any, b any, seenNonRefine any, b
 		b8 := func() any { if alTruthy(xaAirVConsumingOpP(opstr, flags, attrs)) { return 8 }; return 0 }()
 		uniqueFactP := xaAirVHasFactP(facts, "unique")
 		b16 := func() any { if alTruthy(uniqueFactP) { return 16 }; return 0 }()
-		nmask := (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)))
+		nmask := (fmask1 | ((b1 | b2) | ((b4 | b8) | (b16 | (b32 | b64)))))
 		e4a := func() any { if (facts == nil) { return e3 }; return xaAirVCheckFactsList(facts, fnName, blkName, src, alCat("inst ", opstr), e3) }()
 		e4 := func() any {
 			if (xaAirVGetAttr(attrs, "ret-guard") == nil) {
@@ -8022,7 +8025,6 @@ func xaAirVCheckInstsStruct(insts any, i any, n any, b any, seenNonRefine any, b
 				)
 			}
 		}()
-		isCatchEnt := ((!((flags & 128) == 0)) || alEqual(opstr, "h.catch.enter"))
 		e5 := xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, isCatchEnt, e4)
 		e6 := func() any {
 			if (alEqual(opstr, "h.const") ||
@@ -8053,7 +8055,7 @@ func xaAirVCheckInstsStruct(insts any, i any, n any, b any, seenNonRefine any, b
 			}
 		}()
 		__th_1 := func() any {
-			if ((!((flags & 128) == 0)) || alEqual(opstr, "h.catch.enter")) {
+			if alTruthy(isCatchEnt) {
 				if ((nargs == 1) && alEq(xaAirVOpTag(alHead(args)), alSym("blk-ref"))) {
 					return e6
 				} else {
@@ -8595,7 +8597,13 @@ func xaAirVRevMapLists(b any, nb any, m any) any {
 }
 
 // Builds the full CFG representation (edges, succs, preds, in-edges, handler-targets) across all blocks.
+// Callers without a structural scan must always allow handler edges.
 func xaAirVBuildCfgLoop(blocks any, b any, nb any, blkidx any, edgesM any, succsM any, predsM any, inEdgesM any, htargetsM any) any {
+	return xaAirVBuildCfgOpts(blocks, b, nb, blkidx, edgesM, succsM, predsM, inEdgesM, htargetsM, true)
+}
+
+// Shares the CFG construction path while eliding the catch-edge rescan for a known catch-free function.
+func xaAirVBuildCfgOpts(blocks any, b any, nb any, blkidx any, edgesM any, succsM any, predsM any, inEdgesM any, htargetsM any, catchP any) any {
 	if (b >= nb) {
 		return []any{
 			edgesM,
@@ -8606,15 +8614,19 @@ func xaAirVBuildCfgLoop(blocks any, b any, nb any, blkidx any, edgesM any, succs
 		}
 	} else {
 		blk := xaAirVBlkAt(blocks, b)
-		insts := xaAirBlkInsts(blk)
 		term := xaAirBlkTerm(blk)
 		tedges := func() any { if (term == nil) { return nil }; return xaAirVTermEdgesLoop(xaAirTermArgs(term), blkidx, nil) }()
-		cres := xaAirVCatchEdgesInsts(insts, 0, xaAirVNinsts(insts), blkidx, nil, htargetsM)
-		hedges := alHead(cres)
-		nhtm := alTail(cres)
-		alledges := xaAppendFast(tedges, hedges)
+		cres := func() any {
+			if alTruthy(catchP) {
+				insts := xaAirBlkInsts(blk)
+				return xaAirVCatchEdgesInsts(insts, 0, xaAirVNinsts(insts), blkidx, nil, htargetsM)
+			} else {
+				return nil
+			}
+		}()
+		alledges := func() any { if (cres == nil) { return tedges }; return xaAppendFast(tedges, alHead(cres)) }()
 		succs := xaAirVEdgesToSuccs(alledges, nil)
-		return xaAirVBuildCfgLoop(
+		return xaAirVBuildCfgOpts(
 			blocks,
 			alWrap((b + 1)),
 			nb,
@@ -8623,7 +8635,8 @@ func xaAirVBuildCfgLoop(blocks any, b any, nb any, blkidx any, edgesM any, succs
 			xaSbPut(b, succs, succsM),
 			xaAirVAddPreds(b, succs, predsM),
 			xaAirVAddInEdges(b, alledges, inEdgesM),
-			nhtm,
+			func() any { if (cres == nil) { return htargetsM }; return alTail(cres) }(),
+			catchP,
 		)
 	}
 }
@@ -13604,7 +13617,7 @@ func xaAirVVerifyFnOpts(fn any, modAttrs any, fnMap any, dataMap any, allowPrivP
 		featMask := nth(2, sres)
 		e4 := xaAirVCheckValtblEntries(orderedVars, valtbl, seenDefs, fnName, e3)
 		e5 := xaAirVCheckUniqueConstValtblBlks(orderedVars, valtbl, blocks, fnName, e4)
-		cfg := xaAirVBuildCfgLoop(
+		cfg := xaAirVBuildCfgOpts(
 			blocks,
 			0,
 			nb,
@@ -13614,6 +13627,7 @@ func xaAirVVerifyFnOpts(fn any, modAttrs any, fnMap any, dataMap any, allowPrivP
 			map[any]any{},
 			map[any]any{},
 			map[any]any{},
+			(!((featMask & 32) == 0)),
 		)
 		edgesM := nth(0, cfg)
 		succsM := nth(1, cfg)
@@ -13627,7 +13641,7 @@ func xaAirVVerifyFnOpts(fn any, modAttrs any, fnMap any, dataMap any, allowPrivP
 		e6 := xaAirVCheckDomBlks(blocks, 0, nb, rpoNum, valtbl, idom, htargetsM, fnName, e5)
 		usesM := func() any { if (!((featMask & 24) == 0)) { return xaAirVCountFnUses(blocks, 0, nb, valtbl, map[any]any{}) }; return map[any]any{} }()
 		e7 := xaAirVCheckUniqueBlksUses(blocks, 0, nb, inEdgesM, valtbl, usesM, fnName, e6)
-		rres := xaAirVCheckRegionsCfg(fn, orderedVars, (!((featMask & 1) == 0)), succsM, e7)
+		rres := func() any { if ((e7 == nil) && ((featMask & 97) == 0)) { return alCons(map[any]any{}, e7) }; return xaAirVCheckRegionsCfg(fn, orderedVars, (!((featMask & 1) == 0)), succsM, e7) }()
 		rstackM := alHead(rres)
 		e8 := alTail(rres)
 		doYoungWb := alOr(allowPrivP, func() any { return (!((featMask & 4) == 0)) })

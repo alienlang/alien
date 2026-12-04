@@ -1,0 +1,45 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Move highly shared mixed heap objects through multiple collections while exercising persistent HAMT updates.
+
+;; Fill multiple HAMT levels; a small number of pointer-bearing nodes is shared across every map value.
+(def- sol-r5-fill ((n i64) (m (map i64 any)) (payload any)) -> (map i64 any)
+  (if (= n 0) m
+    (sol-r5-fill (- n 1) (put m n (cons n payload)) payload)))
+
+;; Build a large vector from repeated references, not repeated allocations of the referenced value.
+(def- sol-r5-repeat ((n i64) x acc)
+  (if (= n 0) acc
+    (sol-r5-repeat (- n 1) x (cons x acc))))
+
+;; Keep the previous list spine live to force nursery promotion and old-space compaction.
+(def- sol-r5-ballast ((n i64) acc)
+  (if (= n 0) acc
+    (sol-r5-ballast (- n 1) (cons (vec n (str n) (i64-vec-make 1 n)) acc))))
+
+;; Check both versions of each changed branch, inclusive of the original node contents.
+(def- sol-r5-update ((n i64) (original (map i64 any)) (m (map i64 any)) payload) -> bool
+  (if (= n 0)
+    (and (= (map-len m) (map-len original)) (not (has m 0)))
+    (let ((next (put m n (cons (- 0 n) payload))))
+      (and (equal (get m n) (cons n payload))
+           (equal (get original n) (cons n payload))
+           (equal (get next n) (cons (- 0 n) payload))
+           (sol-r5-update (- n 1) original next payload)))))
+
+;; Verify restored closures, slices, vectors, symbols and deep references after GC, then mutate a fresh map version.
+(def main () -> bool
+  (let* ((tag (sym (cat "sol-r5-" "moved")))
+         (piece (slice (cat "<" "moving" ">") 1 7))
+         (shared (vec tag piece))
+         (captured (lambda () shared))
+         (payload (vec (apply vec (sol-r5-repeat 257 shared nil)) captured (list shared)))
+         (original (sol-r5-fill 384 (map) payload))
+         (ballast (sol-r5-ballast 20000 nil))
+         (restored (cdr (get original 207)))
+         (arr (at restored 0)))
+    (and (= (len ballast) 20000)
+         (= (at (car ballast) 0) 1)
+         (equal (at arr 256) (vec 'sol-r5-moved (slice "moving" 0 6)))
+         (eq (at arr 0) (funcall (at restored 1)))
+         (eq (at arr 256) (car (at restored 2)))
+         (sol-r5-update 384 original original payload))))
