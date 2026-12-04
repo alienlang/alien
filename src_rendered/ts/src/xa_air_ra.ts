@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 671 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 678 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1383,6 +1383,28 @@ export function xaAirRaMkMblkH(bid: unknown, name: unknown, coldP: unknown, hand
   return [bid, name, coldP, params, xaAirRaToVec(minsts), succs, edgeCopies, al_bool((!(handlerP === null)))];
 }
 
+/**
+ * Constructs a MIR basic block with an explicit catch-handler flag and optional `h.catch.enter` target list
+ * `((inst-idx . handler-bid) ...)` so arena-CFG analysis snapshots each handler's entry stack at `h.catch.enter`.
+ */
+export function xaAirRaMkMblkHc(bid: unknown, name: unknown, coldP: unknown, handlerP: unknown, params: unknown, minsts: unknown, succs: unknown, edgeCopies: unknown, catchEnters: unknown): unknown {
+  if (pairp(catchEnters)) {
+    return [
+      bid,
+      name,
+      coldP,
+      params,
+      xaAirRaToVec(minsts),
+      succs,
+      edgeCopies,
+      al_bool((!(handlerP === null))),
+      catchEnters
+    ];
+  } else {
+    return [bid, name, coldP, params, xaAirRaToVec(minsts), succs, edgeCopies, al_bool((!(handlerP === null)))];
+  }
+}
+
 /** Accessor for the dense integer block ID. */
 export function xaAirRaMblkId(b: unknown): unknown {
   return al_vec_ref(b, 0n);
@@ -1421,6 +1443,15 @@ export function xaAirRaMblkEdgeCopies(b: unknown): unknown {
 /** Returns true if the block carries the catch-handler flag at index 7. */
 export function xaAirRaMblkHandlerP(b: unknown): unknown {
   return al_vec_ref(b, 7n);
+}
+
+/** Returns the ascending `((inst-idx . handler-bid) ...)` list of `h.catch.enter` targets in `b`, or nil. */
+export function xaAirRaMblkCatchEnters(b: unknown): unknown {
+  if ((al_len(b) > 8n)) {
+    return al_vec_ref(b, 8n);
+  } else {
+    return null;
+  }
 }
 
 /**
@@ -2094,6 +2125,23 @@ export function xaAirRaBridgeCatchWl(q: unknown, vis: unknown, blocks: unknown, 
   }
 }
 
+/** Scans AIR block body instructions for `h.catch.enter` sites and returns `(inst-idx . handler-bid)` pairs in order. */
+export function xaAirRaBridgeCatchEntersInsts(insts: unknown, i: unknown, n: unknown, bmap: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = xaAirInstOp(ins);
+    if ((al_eq(op, sym("h.catch.enter")) || al_equal(op, "h.catch.enter"))) {
+      const refs = xaAirRaBridgeBlkRefsLoop(xaAirInstArgs(ins), bmap, [], new Map(), null, null);
+      const hid = (pairp(head(refs)) ? head(head(refs)) : null);
+      return xaAirRaBridgeCatchEntersInsts(insts, al_wrap((i + 1n)), n, bmap, ((hid === null) ? acc : cons(cons(i, hid), acc)));
+    } else {
+      return xaAirRaBridgeCatchEntersInsts(insts, al_wrap((i + 1n)), n, bmap, acc);
+    }
+  }
+}
+
 /** Returns true if any MIR instruction in a list has at least one bit set from the given flags mask. */
 export function xaAirRaBridgeAnyFlagP(minsts: unknown, mask: unknown): unknown {
   if ((minsts === null)) {
@@ -2137,16 +2185,19 @@ export function xaAirRaBridgeBlocksLoop(blocks: unknown, i: unknown, n: unknown,
     const abnSuccs = abnEdgesM.get(i);
     const succs = xaAirRaIsetFromList(xaAppendFast(abnSuccs, xaAppendFast(head(hcaseRefs), head(trefs))));
     const ecs = xaAppendFast(tail(hcaseRefs), tail(trefs));
+    const hasCe = xaAirRaBridgeAnyFlagP(minstsBody, 64n);
+    const ceTargets = (
+      al_truthy(hasCe)
+        ? xaAirRaBridgeCatchEntersInsts(insts, 0n, xaAirVNinsts(insts), bmap, null)
+        : null
+    );
     const blkCatch = (
       al_truthy(handlerP)
         ? handlerP
-        : al_or(
-          xaAirRaBridgeAnyFlagP(minsts, 64n),
-          () => al_or(xaAirRaBridgeAnyFlagP(minsts, 128n), () => cretP)
-        )
+        : (al_truthy(hasCe) ? hasCe : al_or(xaAirRaBridgeAnyFlagP(minsts, 128n), () => cretP))
     );
     const blkSp = (al_truthy(blkCatch) ? blkCatch : xaAirRaBridgeAnyFlagP(minsts, 1n));
-    const mblk = xaAirRaMkMblkH(i, bname, coldP, handlerP, params, minsts, succs, ecs);
+    const mblk = xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets);
     return xaAirRaBridgeBlocksLoop(blocks, al_wrap((i + 1n)), n, bmap, bpvids, vmap, vrepM, abnEdgesM, target, cons(mblk, blkAcc), (al_truthy(spP) ? spP : blkSp), (al_truthy(catchP) ? catchP : blkCatch));
   }
 }
@@ -3948,36 +3999,62 @@ export function xaAirRaAssignArenaIdsBlks(blks: unknown, i: unknown, n: unknown,
 }
 
 /**
- * Forward CFG propagation of explicit arena region stack (list of enclosing rid ints, innermost at car)
- * Steps the enclosing arena region stack through a block's `h.arena.enter` pushes and `h.arena.exit` pops.
+ * Forward CFG propagation of explicit arena region stack (list of enclosing rid ints, innermost at car).
+ * Steps the enclosing arena region stack through a block's `h.arena.enter` pushes and `h.arena.exit` pops while
+ * snapshotting the exact stack active at each `h.catch.enter` site (`ce-rem`: ascending `(inst-idx . handler-bid)`).
  */
-export function xaAirRaArenaBlkDeltaStk(minsts: unknown, i: unknown, n: unknown, bid: unknown, idMap: unknown, stk: unknown): unknown {
+export function xaAirRaArenaBlkStep(minsts: unknown, i: unknown, n: unknown, bid: unknown, idMap: unknown, stk: unknown, ceRem: unknown, hAcc: unknown): unknown {
   if ((i >= n)) {
-    return stk;
+    return cons(stk, reverse(hAcc));
   } else {
     const fl = xaAirRaMinstFlags(al_vec_ref(minsts, i));
+    const ceHit = (pairp(ceRem) && al_bool((head(head(ceRem)) === i)));
+    const ceNext = (al_truthy(ceHit) ? tail(ceRem) : ceRem);
+    const hAcc1 = (al_truthy(ceHit) ? cons(cons(tail(head(ceRem)), stk), hAcc) : hAcc);
     if ((!((fl & 16n) === 0n))) {
       const rid0 = idMap.get(xaAirRaArenaIdKey(bid, i));
       const rid = ((rid0 === null) ? 1n : rid0);
-      return xaAirRaArenaBlkDeltaStk(minsts, al_wrap((i + 1n)), n, bid, idMap, cons(rid, stk));
+      return xaAirRaArenaBlkStep(minsts, al_wrap((i + 1n)), n, bid, idMap, cons(rid, stk), ceNext, hAcc1);
     } else if ((!((fl & 32n) === 0n))) {
-      return xaAirRaArenaBlkDeltaStk(minsts, al_wrap((i + 1n)), n, bid, idMap, (pairp(stk) ? tail(stk) : null));
+      return xaAirRaArenaBlkStep(minsts, al_wrap((i + 1n)), n, bid, idMap, (pairp(stk) ? tail(stk) : null), ceNext, hAcc1);
     } else {
-      return xaAirRaArenaBlkDeltaStk(minsts, al_wrap((i + 1n)), n, bid, idMap, stk);
+      return xaAirRaArenaBlkStep(minsts, al_wrap((i + 1n)), n, bid, idMap, stk, ceNext, hAcc1);
     }
   }
 }
 
-/** Propagates a block's exit arena stack to unvisited CFG successors on the BFS queue. */
-export function xaAirRaArenaPropSuccs(succs: unknown, outStk: unknown, nblks: unknown, arenaIn: unknown, q: unknown, vis: unknown): unknown {
+/** Propagates handler entry arena stacks captured at `h.catch.enter` sites to unvisited handler blocks on the BFS queue. */
+export function xaAirRaArenaPropHandlers(hEdges: unknown, nblks: unknown, arenaIn: unknown, q: unknown, vis: unknown): unknown {
+  if ((hEdges === null)) {
+    return [arenaIn, q, vis];
+  } else {
+    const he = head(hEdges);
+    const s = head(he);
+    const hStk = tail(he);
+    if (((s >= 0n) && (s < nblks) && (!vis.has(s)))) {
+      return xaAirRaArenaPropHandlers(tail(hEdges), nblks, mapPut(arenaIn, s, hStk), xaAirRaQPush(s, q), mapPut(vis, s, true));
+    } else {
+      return xaAirRaArenaPropHandlers(tail(hEdges), nblks, arenaIn, q, vis);
+    }
+  }
+}
+
+/**
+ * Propagates a block's exit arena stack to unvisited normal (non-handler) CFG successors on the BFS queue.
+ * Catch handlers receive their entry stack strictly from `h.catch.enter` snapshots, never from abnormal block exits.
+ */
+export function xaAirRaArenaPropSuccs(succs: unknown, outStk: unknown, blks: unknown, nblks: unknown, arenaIn: unknown, q: unknown, vis: unknown): unknown {
   if ((succs === null)) {
     return [arenaIn, q, vis];
   } else {
     const s = head(succs);
-    if (((s >= 0n) && (s < nblks) && (!vis.has(s)))) {
-      return xaAirRaArenaPropSuccs(tail(succs), outStk, nblks, mapPut(arenaIn, s, outStk), xaAirRaQPush(s, q), mapPut(vis, s, true));
+    if (((s >= 0n) &&
+      (s < nblks) &&
+      (!(al_truthy(xaAirRaMblkHandlerP(al_vec_ref(blks, s))))) &&
+      (!vis.has(s)))) {
+      return xaAirRaArenaPropSuccs(tail(succs), outStk, blks, nblks, mapPut(arenaIn, s, outStk), xaAirRaQPush(s, q), mapPut(vis, s, true));
     } else {
-      return xaAirRaArenaPropSuccs(tail(succs), outStk, nblks, arenaIn, q, vis);
+      return xaAirRaArenaPropSuccs(tail(succs), outStk, blks, nblks, arenaIn, q, vis);
     }
   }
 }
@@ -3993,8 +4070,11 @@ export function xaAirRaArenaWlLoop(q: unknown, vis: unknown, blks: unknown, nblk
     const blk = al_vec_ref(blks, bid);
     const inStk = arenaIn.get(bid);
     const minsts = xaAirRaMblkMinsts(blk);
-    const outStk = xaAirRaArenaBlkDeltaStk(minsts, 0n, al_len(minsts), bid, idMap, inStk);
-    const res = xaAirRaArenaPropSuccs(xaAirRaMblkSuccs(blk), outStk, nblks, arenaIn, q1, vis);
+    const step = xaAirRaArenaBlkStep(minsts, 0n, al_len(minsts), bid, idMap, inStk, xaAirRaMblkCatchEnters(blk), null);
+    const outStk = head(step);
+    const hEdges = tail(step);
+    const r1 = xaAirRaArenaPropHandlers(hEdges, nblks, arenaIn, q1, vis);
+    const res = xaAirRaArenaPropSuccs(xaAirRaMblkSuccs(blk), outStk, blks, nblks, nth(0n, r1), nth(1n, r1), nth(2n, r1));
     return xaAirRaArenaWlLoop(nth(1n, res), nth(2n, res), blks, nblks, idMap, nth(0n, res));
   }
 }
@@ -9513,6 +9593,63 @@ export function xaAirRaChkAeLive(scrubLocs: unknown, liveLocs: unknown, aePos: u
   }
 }
 
+/** Verifies each `h.catch.enter` handler edge from `bid` agrees with the handler block's entry arena stack. */
+export function xaAirRaChkArenaHEdges(hEdges: unknown, bid: unknown, arenaIn: unknown, errs: unknown): unknown {
+  if ((hEdges === null)) {
+    return errs;
+  } else {
+    const he = head(hEdges);
+    const hid = head(he);
+    const hStk = tail(he);
+    if ((arenaIn.has(hid) && (!(al_equal(arenaIn.get(hid), hStk))))) {
+      return xaAirRaChkArenaHEdges(tail(hEdges), bid, arenaIn, cons(
+        ("arena-cfg handler stack mismatch from block " + (String(bid) + (" to " + String(hid)))),
+        errs
+      ));
+    } else {
+      return xaAirRaChkArenaHEdges(tail(hEdges), bid, arenaIn, errs);
+    }
+  }
+}
+
+/** Verifies every normal (non-handler) successor edge from `bid` agrees with `out-stk` on its entry arena stack. */
+export function xaAirRaChkArenaSuccEdges(succs: unknown, bid: unknown, outStk: unknown, blks: unknown, nblks: unknown, arenaIn: unknown, errs: unknown): unknown {
+  if ((succs === null)) {
+    return errs;
+  } else {
+    const s = head(succs);
+    if (((s >= 0n) &&
+      (s < nblks) &&
+      (!(al_truthy(xaAirRaMblkHandlerP(al_vec_ref(blks, s))))) &&
+      arenaIn.has(s) &&
+      (!(al_equal(arenaIn.get(s), outStk))))) {
+      return xaAirRaChkArenaSuccEdges(tail(succs), bid, outStk, blks, nblks, arenaIn, cons(("arena-cfg edge stack mismatch from block " + (String(bid) + (" to " + String(s)))), errs));
+    } else {
+      return xaAirRaChkArenaSuccEdges(tail(succs), bid, outStk, blks, nblks, arenaIn, errs);
+    }
+  }
+}
+
+/** Walks reachable blocks in `ord` to confirm every normal and `h.catch.enter` edge agrees on arena-region stacks. */
+export function xaAirRaChkArenaCfgBlks(ord: unknown, blks: unknown, nblks: unknown, idMap: unknown, arenaIn: unknown, errs: unknown): unknown {
+  if ((ord === null)) {
+    return errs;
+  } else {
+    const bid = head(ord);
+    if ((!arenaIn.has(bid))) {
+      return xaAirRaChkArenaCfgBlks(tail(ord), blks, nblks, idMap, arenaIn, errs);
+    } else {
+      const blk = al_vec_ref(blks, bid);
+      const minsts = xaAirRaMblkMinsts(blk);
+      const step = xaAirRaArenaBlkStep(minsts, 0n, al_len(minsts), bid, idMap, arenaIn.get(bid), xaAirRaMblkCatchEnters(blk), null);
+      const __th_1 = errs;
+      const __th_2 = xaAirRaChkArenaHEdges(tail(step), bid, arenaIn, __th_1);
+      const __th_3 = xaAirRaChkArenaSuccEdges(xaAirRaMblkSuccs(blk), bid, head(step), blks, nblks, arenaIn, __th_2);
+      return xaAirRaChkArenaCfgBlks(tail(ord), blks, nblks, idMap, arenaIn, __th_3);
+    }
+  }
+}
+
 /**
  * Independent region-based scrub verification
  * Recomputes expected arena-exit scrub sets from the checker's precise live locations (`ae-m`: ae-pos -> locations of
@@ -10276,7 +10413,13 @@ export function xaAirRaCheckResult(mfn: unknown, target: unknown, res: unknown):
   const ownedM = xaAirRaChkOwnedSlots(vregs, 0n, nv, locMap, new Map());
   const gcFloor = xaAirRaChkGcFloor(vregs, 0n, nv, locMap, kRoots);
   const prec = xaAirRaChkPreciseBlks(order, xaAirRaMfnBlks(mfn), xaAirRaIvinfoBlkSpans(ivinfo), nth(1n, liv), locMap, xaAirRaBuildVrepMap(vregs, 0n, nv, new Map()), target, countedP, xaAirRaChkPlanMap(plan, new Map()), xaAirRaChkCcRoots(mfn, order), new Map(), errs15);
-  const errs16 = xaAirRaChkArenaExits(xaAirRaIvinfoArenaExits(ivinfo), xaAirRaResScrubPlan(res), ivs, locMap, target, tail(prec), head(prec));
+  const errs16a = xaAirRaChkArenaExits(xaAirRaIvinfoArenaExits(ivinfo), xaAirRaResScrubPlan(res), ivs, locMap, target, tail(prec), head(prec));
+  const acfgChk = xaAirRaComputeArenaCfg(xaAirRaMfnBlks(mfn), order);
+  const errs16 = (
+    (al_len(head(acfgChk)) === 0n)
+      ? errs16a
+      : xaAirRaChkArenaCfgBlks(order, xaAirRaMfnBlks(mfn), al_len(xaAirRaMfnBlks(mfn)), head(acfgChk), tail(acfgChk), errs16a)
+  );
   const errs18 = xaAirRaChkSavePlan(plan, -1n, xaAirRaWlSetLoop(xaAirRaCspPositions(order, xaAirRaMfnBlks(mfn), xaAirRaIvinfoBlkSpans(ivinfo), null), new Map()), gcFloor, nGcSlots, ownedM, target, errs16);
   const finalErrs = reverse(errs18);
   return [al_bool((finalErrs === null)), finalErrs];
@@ -10322,7 +10465,7 @@ export function xaAirRaGenBlkInsts(vids: unknown, liveVal: unknown, liveI64: unk
         xaAirRaMkMinst("h.arena.exit", [xaAirRaMkUse(liveVal, sym("any"))], [xaAirRaMkDef(vid, sym("any"))], null, 33n),
         acc
       ));
-    } else if (((!al_truthy(inArena)) && (acc === null) && (al_mod(bid, 10n) === 6n))) {
+    } else if (((!al_truthy(inArena)) && (acc === null) && (al_mod(bid, 10n) === 4n))) {
       return xaAirRaGenBlkInsts(rest, vid, liveI64, liveF64, liveSimd, bid, true, cons(
         xaAirRaMkMinst("h.cons", [xaAirRaMkUse(liveVal, sym("any"))], [xaAirRaMkDef(vid, sym("any"))], null, 1n),
         cons(xaAirRaMkMinst("h.arena.enter", null, null, null, 16n), acc)
@@ -11177,6 +11320,68 @@ export function xaAirRaBenchSuite(): unknown {
       )
       : null
   );
+  const ceArMfn = xaAirRaMkMfn("catch_arena_snap", xaAirListToVec(
+    [
+      xaAirRaMkVreg(0n, "d0", "val"),
+      xaAirRaMkVreg(1n, "in_r", "val"),
+      xaAirRaMkVreg(2n, "out_r", "val")
+    ]
+  ), xaAirListToVec(
+    [
+      xaAirRaMkMblkHc(0n, "entry", null, null, null, [
+        xaAirRaMkMinst("h.arena.enter", null, null, null, 16n),
+        xaAirRaMkMinst("l.alloc", null, [xaAirRaMkDef(0n, sym("any"))], null, 257n),
+        xaAirRaMkMinst("h.catch.enter", null, null, null, 65n),
+        xaAirRaMkMinst("h.arena.enter", null, null, null, 16n),
+        xaAirRaMkMinst("jump", null, null, null, 0n)
+      ], [1n, 4n], null, [cons(2n, 4n)]),
+      xaAirRaMkMblkHc(1n, "inner_a", null, null, null, [xaAirRaMkMinst("call", null, null, null, 3n), xaAirRaMkMinst("jump", null, null, null, 0n)], [2n, 4n], null, null),
+      xaAirRaMkMblkHc(2n, "inner_b", null, null, null, [
+        xaAirRaMkMinst("h.arena.exit", [xaAirRaMkUse(0n, sym("any"))], [xaAirRaMkDef(1n, sym("any"))], null, 33n),
+        xaAirRaMkMinst("h.catch.exit", null, null, null, 129n),
+        xaAirRaMkMinst("jump", null, null, null, 0n)
+      ], [3n], null, null),
+      xaAirRaMkMblkHc(3n, "join_exit", null, null, null, [
+        xaAirRaMkMinst("h.arena.exit", [xaAirRaMkUse(1n, sym("any"))], [xaAirRaMkDef(2n, sym("any"))], null, 33n),
+        xaAirRaMkMinst("ret", [xaAirRaMkUse(2n, sym("any"))], null, null, 0n)
+      ], null, null, null),
+      xaAirRaMkMblkHc(4n, "catch_h", true, true, null, [xaAirRaMkMinst("jump", null, null, null, 0n)], [3n], null, null)
+    ]
+  ), true, true, null);
+  const ceArCfg = xaAirRaComputeArenaCfg(xaAirRaMfnBlks(ceArMfn), xaAirRaLinOrder(ceArMfn));
+  const ceArX64 = xaAirRaAllocate(ceArMfn, tx64);
+  const ceArA64 = xaAirRaAllocate(ceArMfn, ta64);
+  const ceArFx64 = xaAirRaAllocateFast(ceArMfn, tx64);
+  const ceArFa64 = xaAirRaAllocateFast(ceArMfn, ta64);
+  const ceArOk = (
+    al_equal(tail(ceArCfg).get(4n), [1n])
+      ? (
+        al_equal(tail(ceArCfg).get(3n), [1n])
+          ? (
+            al_truthy(nth(0n, xaAirRaCheckResult(ceArMfn, tx64, ceArX64)))
+              ? (
+                al_truthy(nth(0n, xaAirRaCheckResult(ceArMfn, ta64, ceArA64)))
+                  ? (
+                    al_truthy(nth(0n, xaAirRaCheckResult(ceArMfn, tx64, ceArFx64)))
+                      ? (
+                        al_truthy(nth(0n, xaAirRaCheckResult(ceArMfn, ta64, ceArFa64)))
+                          ? (
+                            al_truthy(xaAirRaInListP(xaAirRaResLocMap(ceArX64).get(0n), nth(1n, nth(1n, xaAirRaResScrubPlan(ceArX64)))))
+                              ? xaAirRaInListP(xaAirRaResLocMap(ceArA64).get(0n), nth(1n, nth(1n, xaAirRaResScrubPlan(ceArA64))))
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
   return [
     (
       al_truthy(pc1)
@@ -11221,18 +11426,22 @@ export function xaAirRaBenchSuite(): unknown {
                                                                                     ? (
                                                                                       al_truthy(fastAeOk)
                                                                                         ? (
-                                                                                          al_truthy(xaAirRaSpillHomesTest())
+                                                                                          al_truthy(ceArOk)
                                                                                             ? (
-                                                                                              al_truthy(xaAirRaCompactCrossingTest(tx64))
+                                                                                              al_truthy(xaAirRaSpillHomesTest())
                                                                                                 ? (
-                                                                                                  al_truthy(xaAirRaCompactCrossingTest(ta64))
+                                                                                                  al_truthy(xaAirRaCompactCrossingTest(tx64))
                                                                                                     ? (
-                                                                                                      (nth(0n, negChk) === null)
+                                                                                                      al_truthy(xaAirRaCompactCrossingTest(ta64))
                                                                                                         ? (
-                                                                                                          al_truthy(nth(0n, bStressX64))
+                                                                                                          (nth(0n, negChk) === null)
                                                                                                             ? (
-                                                                                                              al_truthy(nth(1n, bStressX64))
-                                                                                                                ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null)
+                                                                                                              al_truthy(nth(0n, bStressX64))
+                                                                                                                ? (
+                                                                                                                  al_truthy(nth(1n, bStressX64))
+                                                                                                                    ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null)
+                                                                                                                    : null
+                                                                                                                )
                                                                                                                 : null
                                                                                                             )
                                                                                                             : null
@@ -11300,6 +11509,7 @@ export function xaAirRaBenchSuite(): unknown {
     [sym("liv-bm-eq"), livEqOk],
     [sym("cc-chain"), ccChainOk],
     [sym("fast-ae"), fastAeOk, fastAeChkX64, fastAeChkA64],
+    [sym("catch-arena-snap"), ceArOk],
     [sym("neg-caught"), al_bool((nth(0n, negChk) === null))],
     [sym("stress-x64"), bStressX64],
     [sym("stress-a64"), bStressA64]

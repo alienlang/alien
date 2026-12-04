@@ -93,6 +93,12 @@
          (error (cat "lora: adapter shape does not match target and configured rank for " key)))
         (t t))))
 
+  ;; Keeps runtime-backed weights deferred and realizes host weights when merging.
+  (def- maybe-materialize-weight ((w ten/Tensor) (materialize-p bool) (has-rt bool)) -> ten/Tensor
+    (if (and materialize-p (not has-rt) (not (ten/tensor-is-pure-p w)))
+      (ten/ml-eval-pure w)
+      w))
+
   ;; Builds effective or materialized merged parameters from base-params and adapters.
   (def- apply-or-merge-loop ((ks (list str)) (base-params (map str ten/Tensor))
                              (adapters (map str ten/Tensor)) (lora-cfg LoraConfig)
@@ -106,31 +112,25 @@
              (kb (cat k ".lora_B"))
              (target (lora-target-key-p k lora-cfg))
              (has-a (has adapters ka))
-             (has-b (has adapters kb)))
+             (has-b (has adapters kb))
+             (base-rt (ten/tensor-is-rt-p w)))
         (if (and target (not (eq has-a has-b)))
           (error (cat "lora: missing A or B adapter for " k))
           nil)
-        (if (and target has-a)
-          (let* ((a (get adapters ka))
-                 (b (get adapters kb))
-                 (_ (validate-lora-update w a b (loraconfig-rank lora-cfg) k))
-                 (dt (ten/tensor-dtype w))
-                 (scale-t (ten/tensor-full '() dt scale))
-                 (delta (ops/t-mul (ops/t-matmul a b) scale-t))
-                 (combined (ops/t-add w delta))
-                 (has-rt (or (ten/tensor-is-rt-p w)
-                             (ten/tensor-is-rt-p a)
-                             (ten/tensor-is-rt-p b)))
-                 (out-w (if (and materialize-p (not has-rt))
-                          (ten/ml-eval-pure combined)
-                          combined)))
-            (apply-or-merge-loop (cdr ks) base-params adapters lora-cfg scale
-                                 materialize-p (put acc k out-w)))
-          (let ((out-w (if (and materialize-p (not (ten/tensor-is-rt-p w)) (not (ten/tensor-is-pure-p w)))
-                         (ten/ml-eval-pure w)
-                         w)))
-            (apply-or-merge-loop (cdr ks) base-params adapters lora-cfg scale
-                                 materialize-p (put acc k out-w)))))))
+        (let ((out-w
+               (if (and target has-a)
+                 (let* ((a (get adapters ka))
+                        (b (get adapters kb))
+                        (_ (validate-lora-update w a b (loraconfig-rank lora-cfg) k)))
+                   (if (f64= scale 0.0)
+                     (maybe-materialize-weight w materialize-p base-rt)
+                     (let* ((scale-t (ten/tensor-full '() (ten/tensor-dtype w) scale))
+                            (delta (ops/t-mul (ops/t-matmul a b) scale-t))
+                            (combined (ops/t-add w delta))
+                            (has-rt (or base-rt (ten/tensor-is-rt-p a) (ten/tensor-is-rt-p b))))
+                       (maybe-materialize-weight combined materialize-p has-rt))))
+                 (maybe-materialize-weight w materialize-p base-rt))))
+          (apply-or-merge-loop (cdr ks) base-params adapters lora-cfg scale materialize-p (put acc k out-w))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public LoRA API

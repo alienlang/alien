@@ -3865,6 +3865,7 @@ func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 		abnSuccs := alGet(abnEdgesM, i)
 		succs := xaAirRaIsetFromList(xaAppendFast(abnSuccs, xaAppendFast(alHead(hcaseRefs), alHead(trefs))))
 		ecs := xaAppendFast(alTail(hcaseRefs), alTail(trefs))
+		ceTargets := func() any { if (!((bodyFmask & 64) == 0)) { return xaAirRaBridgeCatchEntersInsts(insts, 0, ni, bmap, nil) }; return nil }()
 		blkCatch := alOr(
 			handlerP,
 			func() any {
@@ -3872,7 +3873,7 @@ func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 			},
 		)
 		blkSp := alOr(blkCatch, func() any { return (!((allFmask & 1) == 0)) })
-		mblk := xaAirRaMkMblkH(i, bname, coldP, handlerP, params, minsts, succs, ecs)
+		mblk := xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets)
 		return xaBeX64MirBlocksLoop(
 			blocks,
 			alWrap((i + 1)),
@@ -4224,14 +4225,14 @@ func xaBeX64ExtraArgSlotOkP(eidx any, rk any) any {
 	return (alWrap((eidx + nq)) <= 1024)
 }
 
-// Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM) and gs:[512..]
-// overflow loads, skipping dead parameters.
+// Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM), gs:[512..]
+// overflow loads (skipping dead parameters), and `has-extra-p` so stale gs:[200] is always cleared.
 func xaBeX64EntryParamSplit(params any, gidx any, fidx any, eidx any, locMap any, vmap any, liveM any, target any, regPairs any, extras any) any {
 	if (params == nil) {
 		if (eidx > 1024) {
 			panic(alCat("x64 entry extra-args overflow: max 1024 qwords, got ", alStr(eidx)))
 		} else {
-			return []any{reverse(regPairs), reverse(extras)}
+			return []any{reverse(regPairs), reverse(extras), (eidx > 0)}
 		}
 	} else {
 		p := alHead(params)
@@ -4314,9 +4315,10 @@ func xaBeX64EntryParamSplit(params any, gidx any, fidx any, eidx any, locMap any
 	}
 }
 
-// Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc.
-func xaBeX64LoadExtraParams(extras any, fr any, st any) any {
-	if (extras == nil) {
+// Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc whenever
+// any overflow slot exists, even if all overflow parameters are dead.
+func xaBeX64LoadExtraParams(hasExtraP any, extras any, fr any, st any) any {
+	if (!alTruthy(hasExtraP)) {
 		return st
 	} else {
 		__th_1 := st
@@ -4399,12 +4401,13 @@ func xaBeX64EmitEntryParams(airFn any, raRes any, locMap any, vmap any, fr any, 
 	cloPairs := xaBeX64CloSelfPairs(cloSelfVids, locMap, liveM, nil)
 	regPairs := xaAppendFast(nth(0, sp), cloPairs)
 	extras := nth(1, sp)
+	hasExtraP := nth(2, sp)
 	movs := func() any { if (regPairs == nil) { return nil }; return xaAirRaResolveParcopy(regPairs, "r11") }()
 	if (pairp(movs) && alEq(alHead(movs), alSym("err"))) {
 		panic(alCat("Entry parcopy error: ", nth(1, movs)))
 	} else {
 		st1 := xaBeX64EmitParcopyMovs(movs, fr, st)
-		return xaBeX64LoadExtraParams(extras, fr, st1)
+		return xaBeX64LoadExtraParams(hasExtraP, extras, fr, st1)
 	}
 }
 
@@ -26332,7 +26335,14 @@ func xaBeX64Selftest() any {
 	r2Ok := alEq(r2St, true)
 	cg3St := xaBeX64Cg3Selftest()
 	cg3Ok := alEq(cg3St, true)
-	rawOk := alAnd(xaBeX64RawStrAlignOkP(24), func() any { return xaBeX64BcloAlignOkP() })
+	lepSt := xaBeX64LoadExtraParams(true, nil, sxSpFr, []any{nil, nil, cmod0})
+	lepOk := xaBeX64IrHasExactOpP(nth(0, lepSt), []any{150, 200, 0})
+	rawOk := alAnd(
+		lepOk,
+		func() any {
+			return alAnd(xaBeX64RawStrAlignOkP(24), func() any { return xaBeX64BcloAlignOkP() })
+		},
+	)
 	jitRes := xaBeX64JitSelftest(cmod0)
 	jitOk := alEq(jitRes, true)
 	simdSt := xaBeX64SimdSelftest()

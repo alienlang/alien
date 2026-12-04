@@ -655,6 +655,13 @@
                                                       (append (map-vals-by-keys (opt/adamstate-m (nth 1 ref)) ks)
                                                               (map-vals-by-keys (opt/adamstate-v (nth 1 ref)) ks)))))))
     (assert-nested-allclose "fsdp vs single-rank ref" ref-vals fsdp-params 1e-4)
+    (let* ((edge-r0 (nth 3 (nth 0 fsdp-res)))
+           (edge-r1 (nth 3 (nth 1 fsdp-res)))
+           (full '((2.0 3.0 5.0 7.0 11.0) (13.0) nil)))
+      (assert-eq "FSDP uneven local rank 0" '((2.0 3.0) nil nil) (car edge-r0))
+      (assert-eq "FSDP uneven local rank 1" '((5.0 7.0 11.0) (13.0) nil) (car edge-r1))
+      (assert-eq "FSDP uneven gather rank 0" full (cadr edge-r0))
+      (assert-eq "FSDP uneven gather rank 1" full (cadr edge-r1)))
     (assert-true (cat "FSDP peak_bytes (" (str fsdp-peak) ") < DDP peak_bytes (" (str ddp-peak) ")")
                  (fx< fsdp-peak ddp-peak))
     (print (cat "  [OK] 2-rank FSDP matches single-rank ref within 1e-4 & peak_bytes "

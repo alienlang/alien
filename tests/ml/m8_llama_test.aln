@@ -50,8 +50,8 @@
     (t
      (let ((a (car xs))
            (b (car ys)))
-       (if (or (not (f64= a a)) (not (f64= b b)))
-         (error "max-abs-diff: NaN encountered")
+       (if (or (not (num/f64-finite-p a)) (not (num/f64-finite-p b)))
+         (error "max-abs-diff: non-finite element encountered")
          (let ((d (num/f64-abs (f64- a b))))
            (max-abs-diff-loop (cdr xs) (cdr ys) (if (f64> d acc) d acc))))))))
 
@@ -532,19 +532,192 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
+;; Checks absolute RoPE phases against independent cosine/sine reference values.
+(def- test-rope-precision ((dt sym) (tol f64)) -> bool !try
+  (let* ((x (ops/t-cast (ten/tensor-from-f32-list '(1 1 1 4) '(1.0 1.0 0.0 0.0)) dt))
+         (xs (ops/t-concat (list x x) 2))
+         (large (ops/t-rope-offset xs 500000.0 65536))
+         (ref (ten/tensor-from-f32-list '(1 1 2 4)
+                '(-0.721834751 0.004916723 0.692065454 -0.999987913
+                  -0.972361979 0.006330914 -0.233478438 -0.999979960)))
+         (scaled (ten/tensor-from-f32-list '(1 1 1 4) '(0.907446781 0.999831005 0.420167037 0.018383741)))
+         (unscaled (ten/tensor-from-f32-list '(1 1 1 4) '(0.907446781 0.991561894 0.420167037 0.129634143))))
+    (assert-eq "RoPE preserves dtype" dt (ten/tensor-dtype large))
+    (assert-tensor-close "RoPE position 0 is identity" x (ops/t-rope-offset x 500000.0 0) 0.0)
+    (assert-tensor-close "large adjacent RoPE positions" ref large tol)
+    (assert-tensor-close "large chunk and single-token phase agree"
+      (ten/t-slice large 2 1 2) (ops/t-rope-offset x 500000.0 65537) 0.0)
+    (assert-tensor-close "Llama theta (500000)" scaled (ops/t-rope-offset x 500000.0 13) tol)
+    (assert-tensor-close "alternate theta (10000)" unscaled (ops/t-rope-offset x 10000.0 13) tol)
+    (assert-true "zero theta rejected" (eq (at (xa-try (lambda () (ops/t-rope-offset x 0.0 0))) 0) 'err))))
+
+;; Checks half-precision RMS statistics and differentiates RMSNorm and SwiGLU against scalar formulas.
+(def- test-norm-swiglu-edges () -> bool
+  (let* ((x (ten/tensor-from-f32-list '(2 2) '(0.0 0.0 60000.0 60000.0)))
+         (rms-ref (ten/tensor-from-f32-list '(2 2) '(0.0 0.0 1.0 1.0)))
+         (w (ten/tensor-ones '(2) 'f32))
+         (constant (ten/tensor-full '(1 2) 'f32 3.0))
+         (rms-grad (ag/grad (lambda ((a any)) -> ten/Tensor
+                              (ops/t-sum (ops/t-rmsnorm a w 7.0) nil nil)) constant))
+         (sx (ten/tensor-from-f32-list '(2 1) '(0.0 1.0)))
+         (gate (ten/tensor-full '(1 1) 'f32 1.0))
+         (up (ten/tensor-full '(1 1) 'f32 2.0))
+         (down (ten/tensor-full '(1 1) 'f32 3.0))
+         (sw-grad (ag/grad (lambda ((a any)) -> ten/Tensor
+                             (ops/t-sum (llama/llama-swiglu a gate up down) nil nil)) sx))
+         (sig 0.7310585786300049)
+         (sw-ref (ten/tensor-from-f32-list '(2 1) (list 0.0 (f64* 6.0 sig))))
+         (sw-dref (ten/tensor-from-f32-list '(2 1)
+                    (list 0.0 (f64+ (f64* 12.0 sig) (f64* (f64* 6.0 sig) (f64- 1.0 sig)))))))
+    (assert-tensor-close "f16 RMSNorm zero and constant rows" rms-ref
+      (ops/t-rmsnorm (ops/t-cast x 'f16) (ops/t-cast w 'f16) 1e-8) 0.0)
+    (assert-tensor-close "bf16 RMSNorm zero and constant rows" rms-ref
+      (ops/t-rmsnorm (ops/t-cast x 'bf16) (ops/t-cast w 'bf16) 1e-8) 0.0)
+    (assert-tensor-close "RMSNorm backward" (ten/tensor-full '(1 2) 'f32 0.109375) rms-grad 1e-6)
+    (assert-tensor-close "SwiGLU scalar forward" sw-ref (llama/llama-swiglu sx gate up down) 1e-6)
+    (assert-tensor-close "SwiGLU backward" sw-dref sw-grad 1e-6)
+    (assert-tensor-close "f16 SwiGLU zero and nonzero rows" sw-ref
+      (llama/llama-swiglu (ops/t-cast sx 'f16) (ops/t-cast gate 'f16)
+        (ops/t-cast up 'f16) (ops/t-cast down 'f16)) 0.004)
+    (assert-tensor-close "bf16 SwiGLU zero and nonzero rows" sw-ref
+      (llama/llama-swiglu (ops/t-cast sx 'bf16) (ops/t-cast gate 'bf16)
+        (ops/t-cast up 'bf16) (ops/t-cast down 'bf16)) 0.032)
+    t))
+
+;; Materializes each parameter in the requested dtype for mixed-precision parity checks.
+(def- cast-params ((ks (list str)) (params (map str ten/Tensor)) (dt sym)
+                   (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (cast-params (cdr ks) params dt (put acc k (ten/ml-eval-pure (ops/t-cast (get params k) dt)))))))
+
+;; Checks prefill and incremental logits against a single causal reference at each requested length.
+(def- test-matrix-prefixes ((cfg llama/LlamaConfig) (params (map str ten/Tensor))
+                            (tokens (list i64)) (full ten/Tensor) (lengths (list i64))) -> bool
+  (if (null lengths)
+    t
+    (let* ((n (car lengths))
+           (prefix (list-take n tokens))
+           (pre (llama/llama-prefill cfg params prefix))
+           (reference (ten/t-slice full 1 0 n))
+           (_ (assert-tensor-close "full forward at requested prefix length" reference
+                (llama/llama-forward cfg params prefix) 0.0)))
+      (assert-tensor-close "prefill at requested prefix length" reference (car pre) 0.0)
+      (test-matrix-prefixes cfg params tokens full (cdr lengths)))))
+
+;; Verifies exact token-by-token parity through the last slot for one dtype and head grouping.
+(def- test-decode-matrix-case ((dt sym) (nkv i64)) -> bool
+  (let* ((cfg (llama/make-llamaconfig 16 16 24 1 4 nkv 13 1e-5 500000.0 nil))
+         (base (llama/llama-init-params cfg 9))
+         (params (cast-params (map-keys base) base dt (map)))
+         (tokens '(1 2 4 8 3 6 12 9 7 14 13 11 5))
+         (full (ten/ml-eval-pure (llama/llama-forward cfg params tokens)))
+         (cache (llama/llama-kvcache-init cfg 1 13 dt)))
+    (test-matrix-prefixes cfg params tokens full '(1 2 5 13))
+    (verify-kv-decode-loop cfg params full tokens 0 cache (list nkv 13 4) 0.0 0.0)
+    t))
+
+;; Crosses f32/f16/bf16 with single, grouped and per-query KV heads.
+(def- test-decode-matrix ((dtypes (list sym)) (heads (list i64))) -> bool
+  (cond
+    ((null dtypes) t)
+    ((null heads) (test-decode-matrix (cdr dtypes) '(1 2 4)))
+    (t
+     (test-decode-matrix-case (car dtypes) (car heads))
+     (test-decode-matrix dtypes (cdr heads)))))
+
+;; Tests malformed GQA/head dimensions, prompt bounds, cache capacity, and disabled LoRA.
+(def- test-llama-rejections () -> bool !try
+  (let* ((cfg (llama/make-llamaconfig 4 8 8 0 2 1 2 1e-5 500000.0 t))
+         (ps (llama/llama-init-params cfg 7))
+         (full-cache (cdr (llama/llama-prefill cfg ps '(1 2))))
+         (lc (llama/llama-default-lora-config 1 0.0 nil))
+         (key "model.layers.0.self_attn.q_proj.weight")
+         (w (ten/tensor-ones '(1 1) 'f16))
+         (base (put (map) key w))
+         (large (ten/tensor-full '(1 1) 'f16 256.0))
+         (ad (put (put (map) (cat key ".lora_A") large) (cat key ".lora_B") large)))
+    (assert-eq "invalid GQA head grouping" 'err (at (xa-try (lambda ()
+      (llama/llama-init-params (llama/make-llamaconfig 4 16 8 0 4 3 2 1e-5 10000.0 t) 7))) 0))
+    (assert-eq "odd RoPE head dimension" 'err (at (xa-try (lambda ()
+      (llama/llama-init-params (llama/make-llamaconfig 4 6 8 0 2 1 2 1e-5 10000.0 t) 7))) 0))
+    (assert-eq "empty prompt rejected" 'err (at (xa-try (lambda () (llama/llama-prefill cfg ps nil))) 0))
+    (assert-eq "empty batch rejected" 'err (at (xa-try (lambda ()
+      (llama/llama-prefill cfg ps (ten/tensor-zeros '(0 1) 'i64)))) 0))
+    (assert-eq "OOB token rejected" 'err (at (xa-try (lambda ()
+      (ten/tensor-to-list (llama/llama-forward cfg ps '(4))))) 0))
+    (assert-eq "zero-budget OOB prompt rejected" 'err (at (xa-try (lambda ()
+      (llama/llama-generate cfg ps '(-1) 0))) 0))
+    (assert-eq "full context yields no new tokens" '(1 2) (llama/llama-generate cfg ps '(1 2) 4))
+    (assert-eq "generation stops at context length" 2 (length (llama/llama-generate cfg ps '(1) 4)))
+    (assert-eq "full cache rejects another token" 'err (at (xa-try (lambda ()
+      (llama/llama-decode-step cfg ps 3 full-cache))) 0))
+    (assert-eq "invalid LoRA rank rejected" 'err (at (xa-try (lambda ()
+      (llama/llama-default-lora-config 0 1.0 t))) 0))
+    (assert-tensor-close "alpha=0 bypasses an overflowing adapter product" w
+      (get (lora/lora-apply-params base ad lc) key) 0.0)
+    (assert-tensor-close "alpha=0 merge preserves the base weight" w
+      (get (lora/lora-merge-into-base base ad lc) key) 0.0)
+    t))
+
+;; Exercises optional attention biases, missing weights and tied output using actual checkpoints.
+(def- test-hf-checkpoint-edges ((tmpdir str)) -> bool (!fs !fs-ro !try)
+  (let* ((cfg (llama/make-llamaconfig 8 8 8 1 2 1 4 1e-5 10000.0 t))
+         (untied (llama/make-llamaconfig 8 8 8 1 2 1 4 1e-5 10000.0 nil))
+         (ps (llama/llama-init-params cfg 7))
+         (key "model.layers.0.self_attn.v_proj.bias")
+         (bias (ten/tensor-ones '(4) 'f32))
+         (with-bias (put ps key bias))
+         (duplicate-head (put with-bias "lm_head.weight" (ten/tensor-zeros '(8 8) 'f32)))
+         (file (sh/path-join tmpdir "llama_checkpoint_edges.safetensors"))
+         (ref (llama/llama-forward cfg with-bias '(1 2)))
+         (_save (assert-ok "save biased checkpoint" (llama/llama-save-hf-safetensors file duplicate-head cfg)))
+         (loaded (assert-ok "load tied biased checkpoint" (llama/llama-load-hf-safetensors file cfg)))
+         (pre (llama/llama-prefill cfg loaded '(1)))
+         (step (llama/llama-decode-step cfg loaded 2 (cdr pre))))
+    (assert-true "bias changes logits" (f64> (tensor-max-abs-diff ref (llama/llama-forward cfg ps '(1 2))) 1e-4))
+    (assert-tensor-close "optional bias values survive load" bias (get loaded key) 0.0)
+    (assert-eq "tied checkpoint uses only the embedding" nil (has loaded "lm_head.weight"))
+    (assert-tensor-close "tied forward ignores a duplicate head" ref (llama/llama-forward cfg duplicate-head '(1 2)) 0.0)
+    (assert-tensor-close "biased decode matches full" (ten/t-slice ref 1 1 2) (car step) 0.0)
+    (assert-tensor-close "untied forward uses explicit zero head" (ten/tensor-zeros '(1 2 8) 'f32)
+      (llama/llama-forward untied duplicate-head '(1 2)) 0.0)
+    (assert-ok "save invalid bias fixture"
+      (llama/llama-save-hf-safetensors file (put ps key (ten/tensor-zeros '(2) 'f32)) cfg))
+    (assert-eq "wrong GQA bias shape rejected" 'err (car (llama/llama-load-hf-safetensors file cfg)))
+    (assert-ok "save missing-head fixture" (llama/llama-save-hf-safetensors file ps cfg))
+    (assert-eq "missing untied head rejected" 'err (car (llama/llama-load-hf-safetensors file untied)))
+    t))
+
+;; CLI entry point: run M8 rather than exiting after loading its definitions.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main)
+  0)
+
 ;; Runs the complete M8 Llama-3 / Qwen verification suite and prints M8_LLAMA_ALL_PASSED on success.
 (def main () -> str (!io !fs !fs-ro !net !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "m8-llama-test"))
-         (res (xa-try
-                (lambda ()
-                  (print "[M8 Llama] Running Llama-3 / Qwen architecture & LoRA verification suite...")
-                  (test-rope-offset)
-                  (test-gqa-repeat-kv)
-                  (test-rmsnorm-and-swiglu)
-                  (test-hf-safetensors-roundtrip! tmpdir)
-                  (test-causal-and-kvcache)
-                  (test-llama-lora-finetune-and-merge! tmpdir)
-                  t))))
+         (res (if (null tmpdir)
+                (error "M8 LLAMA TEST FAILED: could not create temporary directory")
+                (xa-try
+                  (lambda ()
+                    (print "[M8 Llama] Running Llama-3 / Qwen architecture & LoRA verification suite...")
+                    (test-rope-offset)
+                    (test-rope-precision 'f32 1e-5)
+                    (test-rope-precision 'f16 0.0005)
+                    (test-rope-precision 'bf16 0.004)
+                    (test-gqa-repeat-kv)
+                    (test-rmsnorm-and-swiglu)
+                    (test-norm-swiglu-edges)
+                    (test-hf-safetensors-roundtrip! tmpdir)
+                    (test-hf-checkpoint-edges tmpdir)
+                    (test-causal-and-kvcache)
+                    (test-decode-matrix '(f32 f16 bf16) '(1 2 4))
+                    (test-llama-rejections)
+                    (print "  [PASS] Mixed-precision RoPE/RMSNorm/SwiGLU, exact MHA/GQA/MQA decode, and boundary cases")
+                    (test-llama-lora-finetune-and-merge! tmpdir)
+                    t)))))
     (sh/rm-rf tmpdir)
     (if (not (eq (at res 0) 'ok))
       (error (cat "M8 LLAMA TEST FAILED: " (str (at res 1))))
