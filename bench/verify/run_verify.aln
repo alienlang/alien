@@ -1443,7 +1443,7 @@
       (let ((d0 (rv-scan-digits tr 16 n)))
         (if (not (and (fx> d0 16) (fx<= (fx+ d0 6) n) (string-eq-at tr d0 " ms): ")))
           nil
-          (let ((t-hit (string-find tr "targets=5x2+4xO2 " (fx+ d0 6))))
+          (let ((t-hit (string-find tr "targets=5x2+5xO2 " (fx+ d0 6))))
             (if (fx< t-hit 0)
               nil
               (let ((nr-hit (string-find tr "neg_rejected=" (fx+ t-hit 17))))
@@ -1667,8 +1667,8 @@
                    ok))
              (ok (rv-st-check ok (car (rv-validate-lean-selftest-log (sh/path-join tdir "lean_ok")))
                    "valid --lean-selftest-log must pass"))
-             (irp "IR-VERIFY PASS (5 ms): targets=5x2+4xO2 air_fns=2 mir_fns=1 mir_insts=1 neg_rejected=40/40 gcd_units=9/9 sizes=\"OK:3412\" elf_vs_gas=3384/3384 exact_match=100%")
-             (irs "IR-VERIFY PASS (5 ms): targets=5x2+4xO2 air_fns=2 mir_fns=1 mir_insts=1 neg_rejected=40/40 gcd_units=9/9 sizes=\"OK:3412\" elf_vs_gas=SKIPPED(objdump not found)")
+             (irp "IR-VERIFY PASS (5 ms): targets=5x2+5xO2 air_fns=2 mir_fns=1 mir_insts=1 neg_rejected=40/40 gcd_units=9/9 sizes=\"OK:3412\" elf_vs_gas=3384/3384 exact_match=100%")
+             (irs "IR-VERIFY PASS (5 ms): targets=5x2+5xO2 air_fns=2 mir_fns=1 mir_insts=1 neg_rejected=40/40 gcd_units=9/9 sizes=\"OK:3412\" elf_vs_gas=SKIPPED(objdump not found)")
              (_ (rv-try-write-file (sh/path-join tdir "ir_ok") (cat irp "\n")))
              (_ (rv-try-write-file (sh/path-join tdir "ir_skip_ok") (cat "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found\n" irs "\n")))
              (_ (rv-try-write-file (sh/path-join tdir "ir_fail") (cat "IR-VERIFY FAIL (10 ms): boom\n" irp "\n")))

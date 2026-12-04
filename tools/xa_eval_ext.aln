@@ -5747,54 +5747,245 @@
     ((eq x (car xs)) t)
     (t (xae-memq x (cdr xs)))))
 
-;; Iteratively compares depth-tagged pairs on stk matching AOT rt_equal_bool (512 depth limit, DAG-safe eq self-memo,
-;; IEEE NaN != NaN, and raw-struct vs boxed-vec structural equality).
+;; AOT tagged-word class of an evaluator value (docs/AIR.md: 0 fixnum, 1 pair, 2 string, 3 symbol, 4 closure,
+;; 5 boxed other, 6 BigInt, 7 nil): rt_w1d_eq_rec settles a tag mismatch or two fixnums before its depth budget.
+(def- xae-aot-tag (v) -> i64
+  (cond
+    ((null v) 7)
+    ((pairp v) 1)
+    ((stringp v) 2)
+    ((symbolp v) 3)
+    ((f64p v) 5)
+    ((numberp v) (if (xae-fix61p v) 0 6))
+    ((and (functionp v) (not (xae-futurep v))) 4)
+    (t 5)))
+
+;; Classifies an operand compared with itself like AOT rt_w1d_eq_self_kind: 0 equal outright, 2 equal iff NaN-free
+;; (pairs, plain vectors and maps, scanned with no depth budget), 1 IEEE float object compared field by field.
+(def- xae-eq-self-kind (v) -> i64
+  (cond
+    ((pairp v) 2)
+    ((xae-raw-struct-p v) (if (eq (xae-raw-struct-rkind v) 'raw-f64) 1 0))
+    ((or (xae-nan-map-p v) (mapp v) (vecp v)) 2)
+    ((or (f64p v) (f64-vecp v) (f32-vecp v)) 1)
+    (t 0)))
+
+;; Iteratively compares depth-tagged pairs on stk matching AOT rt_w1d_eq_rec: an identical container is equal iff it
+;; holds no NaN (no depth budget, memoized in ok-self), a tag mismatch or two distinct fixnums is unequal outright,
+;; and only a structural step at depth >= 512 raises, so leaves at the boundary resolve exactly as compiled code does.
 (def xae-equal-loop ((stk (list any)) (ok-self (list any)) (ok-cnt i64) (plain bool)) -> bool
   (if (null stk)
     t
     (let* ((ent (car stk))
            (rem (cdr stk))
            (d (car ent))
-           (p (cdr ent)))
-      (cond
-        ((fx< d 0)
-         (if (fx< ok-cnt 1024)
-           (xae-equal-loop rem (cons p ok-self) (fx+ ok-cnt 1) plain)
-           (xae-equal-loop rem ok-self ok-cnt plain)))
-        ((fx> d 512)
-         (xae-raise "Maximum recursion depth exceeded"))
-        (t
-         (let ((a (car p))
-               (b (cdr p)))
-           (cond
-             ((and (eq a b) (or (null a) (symbolp a) (stringp a) (and (numberp a) (not (f64p a)))))
-              (xae-equal-loop rem ok-self ok-cnt plain))
-             ((and (eq a b) (xae-memq a ok-self))
-              (xae-equal-loop rem ok-self ok-cnt plain))
-             (t
-              (let ((aa (if (xae-raw-struct-p a) (xae-raw-struct-inner a) a))
-                    (bb (if (xae-raw-struct-p b) (xae-raw-struct-inner b) b))
-                    (rem2 (if (eq a b) (cons (cons -1 a) rem) rem)))
-                (cond
-                  ((or (xae-nan-map-p a) (xae-nan-map-p b))
-                   nil)
-                  ((and (pairp aa) (pairp bb))
-                   (let ((nd (fx+ d 1)))
-                     (xae-equal-loop
-                       (cons (cons nd (cons (car aa) (car bb)))
-                             (cons (cons d (cons (cdr aa) (cdr bb))) rem2))
-                       ok-self ok-cnt plain)))
-                  ((and (vecp aa) (vecp bb))
-                   (if (fx= (len aa) (len bb))
-                     (xae-equal-loop (xae-push-eq-vec aa bb (fx- (len aa) 1) (fx+ d 1) rem2) ok-self ok-cnt plain)
-                     nil))
-                  ((and (mapp aa) (mapp bb))
-                   (if (fx= (len aa) (len bb))
-                     (let ((pushed (xae-push-eq-map aa bb (map-keys aa) (fx+ d 1) rem2 plain)))
-                       (if pushed (xae-equal-loop (cdr pushed) ok-self ok-cnt plain) nil))
-                     nil))
-                  ((equal aa bb) (xae-equal-loop rem ok-self ok-cnt plain))
-                  (t nil)))))))))))
+           (a (car (cdr ent)))
+           (b (cdr (cdr ent))))
+      (if (eq a b)
+        (let ((sk (xae-eq-self-kind a)))
+          (cond
+            ((fx= sk 0) (xae-equal-loop rem ok-self ok-cnt plain))
+            ((fx= sk 2)
+             (cond
+               ((xae-memq a ok-self) (xae-equal-loop rem ok-self ok-cnt plain))
+               ((xae-has-nan-p a) nil)
+               ((fx< ok-cnt 1024) (xae-equal-loop rem (cons a ok-self) (fx+ ok-cnt 1) plain))
+               (t (xae-equal-loop rem ok-self ok-cnt plain))))
+            ((fx>= d 512) (xae-raise "Maximum recursion depth exceeded"))
+            (t (xae-equal-node a b d rem ok-self ok-cnt plain))))
+        (let ((ta (xae-aot-tag a)))
+          (cond
+            ((or (fx= ta 0) (not (fx= ta (xae-aot-tag b)))) nil)
+            ((fx>= d 512) (xae-raise "Maximum recursion depth exceeded"))
+            (t (xae-equal-node a b d rem ok-self ok-cnt plain))))))))
+
+;; Flat AOT raw-struct field comparison from index i: raw-i64 fields equal only integer (non-float) peers of the same
+;; value and raw-f64 fields only f64 peers under IEEE `f64=` (so NaN never matches), with no depth budget.
+(def- xae-raw-fields-eq ((rkind sym) (ia vec) (ib vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((x (at ia i))
+          (y (at ib i)))
+      (if (if (eq rkind 'raw-f64)
+            (and (f64p x) (f64p y) (f64= x y))
+            (and (numberp x) (numberp y) (not (f64p x)) (not (f64p y)) (= x y)))
+        (xae-raw-fields-eq rkind ia ib (fx+ i 1) n)
+        nil))))
+
+;; Compares a raw struct against a raw struct or plain vector like AOT rt_w1d_eq_cross_struct: matching kind and
+;; length, then the tag slot one level deeper (two distinct symbols raise at depth >= 512), then the flat fields.
+(def- xae-equal-raw (a b (d i64) (rem (list any)) (ok-self (list any)) (ok-cnt i64) (plain bool)) -> bool
+  (let* ((ra (xae-raw-struct-p a))
+         (rb (xae-raw-struct-p b))
+         (rkind (xae-raw-struct-rkind (if ra a b))))
+    (cond
+      ((and ra rb (not (eq (xae-raw-struct-rkind a) (xae-raw-struct-rkind b)))) nil)
+      ((not (or ra (xae-plain-vec-p a))) nil)
+      ((not (or rb (xae-plain-vec-p b))) nil)
+      (t
+       (let ((ia (xae-vec-unwrap a))
+             (ib (xae-vec-unwrap b)))
+         (cond
+           ((not (fx= (len ia) (len ib))) nil)
+           ((fx= (len ia) 0) (xae-equal-loop rem ok-self ok-cnt plain))
+           (t
+            (let ((s0 (at ia 0))
+                  (v0 (at ib 0)))
+              (cond
+                ((and (not (eq s0 v0)) (fx= (xae-aot-tag s0) (xae-aot-tag v0)) (not (fx= (xae-aot-tag s0) 0))
+                      (fx>= (fx+ d 1) 512))
+                 (xae-raise "Maximum recursion depth exceeded"))
+                ((not (eq s0 v0)) nil)
+                ((xae-raw-fields-eq rkind ia ib 1 (len ia)) (xae-equal-loop rem ok-self ok-cnt plain))
+                (t nil))))))))))
+
+;; Compares two f64-vec prefixes up to n elements treating IEEE NaNs as matching for AOT hash-collision probing.
+(def- xae-nan-key-f64v-match-p ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((x (f64-vec-ref a i))
+          (y (f64-vec-ref b i)))
+      (if (or (f64= x y) (and (not (f64= x x)) (not (f64= y y))))
+        (xae-nan-key-f64v-match-p a b (fx+ i 1) n)
+        nil))))
+
+;; Compares two f32-vec prefixes up to n elements treating IEEE NaNs as matching for AOT hash-collision probing.
+(def- xae-nan-key-f32v-match-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((x (f32-vec-ref a i))
+          (y (f32-vec-ref b i)))
+      (if (or (f64= x y) (and (not (f64= x x)) (not (f64= y y))))
+        (xae-nan-key-f32v-match-p a b (fx+ i 1) n)
+        nil))))
+
+;; Compares two vector prefixes up to n elements modulo IEEE NaN equality at remaining hash depth d.
+(def- xae-nan-key-vec-match-p ((a vec) (b vec) (i i64) (n i64) (d i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((xae-nan-key-match-p (at a i) (at b i) d)
+     (xae-nan-key-vec-match-p a b (fx+ i 1) n d))
+    (t nil)))
+
+;; Checks whether every non-NaN key in base map ba matches its value in bb modulo IEEE NaN equality at depth d.
+(def- xae-nan-key-map-base-match-p ((ba map) (bb map) (ks (list any)) (d i64)) -> bool
+  (if (null ks)
+    t
+    (let* ((k (car ks))
+           (vb (xae-map-get-eq bb k xae-unbound-sentinel nil)))
+      (if (and (not (eq vb xae-unbound-sentinel))
+               (xae-nan-key-match-p (get ba k) vb d))
+        (xae-nan-key-map-base-match-p ba bb (cdr ks) d)
+        nil))))
+
+;; Checks whether NaN-key entry (ka . va) matches any entry in eb modulo IEEE NaN equality at depth d.
+(def- xae-nan-key-ent-in-p (ka va (eb (list any)) (d i64)) -> bool
+  (if (null eb)
+    nil
+    (let ((kb (car (car eb)))
+          (vb (cdr (car eb))))
+      (if (and (xae-nan-key-match-p ka kb d) (xae-nan-key-match-p va vb d))
+        t
+        (xae-nan-key-ent-in-p ka va (cdr eb) d)))))
+
+;; Checks whether every NaN-key entry in ea matches an entry in eb modulo IEEE NaN equality at depth d.
+(def- xae-nan-key-ents-match-p ((ea (list any)) (eb (list any)) (d i64)) -> bool
+  (cond
+    ((null ea) t)
+    ((xae-nan-key-ent-in-p (car (car ea)) (cdr (car ea)) eb d)
+     (xae-nan-key-ents-match-p (cdr ea) eb d))
+    (t nil)))
+
+;; Tests whether two map keys match up to IEEE NaN equality within AOT rt_w1d_hash_d's 16-level depth cap,
+;; identifying NaN-key pairs that land in the same HAMT slot and therefore reach rt_w1d_key_eq_rem during map equal.
+(def- xae-nan-key-match-p (a b (d i64)) -> bool
+  (cond
+    ((eq a b) t)
+    ((and (f64p a) (f64p b))
+     (or (f64= a b) (and (not (f64= a a)) (not (f64= b b)))))
+    ((or (xae-mapp a) (xae-mapp b))
+     (and (xae-mapp a) (xae-mapp b)
+          (or (fx<= d 0)
+              (let ((ba (if (xae-nan-map-p a) (xae-nan-map-base a) a))
+                    (bb (if (xae-nan-map-p b) (xae-nan-map-base b) b))
+                    (ea (if (xae-nan-map-p a) (xae-nan-map-entries a) nil))
+                    (eb (if (xae-nan-map-p b) (xae-nan-map-entries b) nil)))
+                (and (fx= (len ba) (len bb))
+                     (fx= (length ea) (length eb))
+                     (xae-nan-key-map-base-match-p ba bb (map-keys ba) (fx- d 1))
+                     (xae-nan-key-ents-match-p ea eb (fx- d 1)))))))
+    ((or (xae-raw-struct-p a) (xae-raw-struct-p b))
+     (let ((ia (if (xae-raw-struct-p a) (xae-raw-struct-inner a) a))
+           (ib (if (xae-raw-struct-p b) (xae-raw-struct-inner b) b)))
+       (and (vecp ia) (vecp ib)
+            (or (fx<= d 0)
+                (and (fx= (len ia) (len ib))
+                     (xae-nan-key-vec-match-p ia ib 0 (if (fx< (len ia) 32) (len ia) 32) (fx- d 1)))))))
+    ((and (pairp a) (pairp b))
+     (or (fx<= d 0)
+         (and (xae-nan-key-match-p (car a) (car b) (fx- d 1))
+              (xae-nan-key-match-p (cdr a) (cdr b) (fx- d 1)))))
+    ((and (xae-plain-vec-p a) (xae-plain-vec-p b))
+     (or (fx<= d 0)
+         (and (fx= (len a) (len b))
+              (xae-nan-key-vec-match-p a b 0 (if (fx< (len a) 32) (len a) 32) (fx- d 1)))))
+    ((and (f64-vecp a) (f64-vecp b))
+     (and (fx= (f64-vec-len a) (f64-vec-len b))
+          (xae-nan-key-f64v-match-p a b 0 (if (fx< (f64-vec-len a) 32) (f64-vec-len a) 32))))
+    ((and (f32-vecp a) (f32-vecp b))
+     (and (fx= (f32-vec-len a) (f32-vec-len b))
+          (xae-nan-key-f32v-match-p a b 0 (if (fx< (f32-vec-len a) 32) (f32-vec-len a) 32))))
+    (t (and (fx= (xae-aot-tag a) (xae-aot-tag b)) (equal a b)))))
+
+;; Probes one NaN key ka against eb at depth nd, raising on depth exhaustion like AOT rt_w1d_map_find_slow_eq.
+(def- xae-probe-nan-key-in (ka (eb (list any)) (nd i64) (plain bool)) -> bool
+  (if (null eb)
+    nil
+    (let ((kb (car (car eb))))
+      (if (xae-nan-key-match-p ka kb 16)
+        (progn
+          (xae-equal-loop (list (cons nd (cons ka kb))) nil 0 plain)
+          (xae-probe-nan-key-in ka (cdr eb) nd plain))
+        (xae-probe-nan-key-in ka (cdr eb) nd plain)))))
+
+;; Probes NaN-key entries ea against eb at child depth nd so equal-hash NaN keys raise at the 512 depth boundary.
+(def- xae-probe-nan-keys ((ea (list any)) (eb (list any)) (nd i64) (plain bool)) -> bool
+  (if (null ea)
+    nil
+    (progn
+      (xae-probe-nan-key-in (car (car ea)) eb nd plain)
+      (xae-probe-nan-keys (cdr ea) eb nd plain))))
+
+;; One structural step of `xae-equal-loop` for a same-class pair at depth d (cars, vector elements and map values one
+;; level deeper, the cdr at the same depth), with raw-struct vs boxed-vec parity and nan-map depth parity.
+(def xae-equal-node (a b (d i64) (rem (list any)) (ok-self (list any)) (ok-cnt i64) (plain bool)) -> bool
+  (cond
+    ((or (xae-mapp a) (xae-mapp b))
+     (if (and (xae-mapp a) (xae-mapp b) (fx= (xae-map-len-val a) (xae-map-len-val b)))
+       (let ((ea (if (xae-nan-map-p a) (xae-nan-map-entries a) nil))
+             (eb (if (xae-nan-map-p b) (xae-nan-map-entries b) nil)))
+         (if (or (not (null ea)) (not (null eb)))
+           (if (and (not (null ea)) (not (null eb)))
+             (xae-probe-nan-keys ea eb (fx+ d 1) plain)
+             nil)
+           (let* ((ba (if (xae-nan-map-p a) (xae-nan-map-base a) a))
+                  (bb (if (xae-nan-map-p b) (xae-nan-map-base b) b))
+                  (pushed (xae-push-eq-map ba bb (map-keys ba) (fx+ d 1) rem plain)))
+             (if pushed (xae-equal-loop (cdr pushed) ok-self ok-cnt plain) nil))))
+       nil))
+    ((or (xae-raw-struct-p a) (xae-raw-struct-p b))
+     (xae-equal-raw a b d rem ok-self ok-cnt plain))
+    ((and (pairp a) (pairp b))
+     (xae-equal-loop
+       (cons (cons (fx+ d 1) (cons (car a) (car b)))
+             (cons (cons d (cons (cdr a) (cdr b))) rem))
+       ok-self ok-cnt plain))
+    ((and (vecp a) (vecp b))
+     (if (fx= (len a) (len b))
+       (xae-equal-loop (xae-push-eq-vec a b (fx- (len a) 1) (fx+ d 1) rem) ok-self ok-cnt plain)
+       nil))
+    ((equal a b) (xae-equal-loop rem ok-self ok-cnt plain))
+    (t nil)))
 
 ;; Avoids setting up an equality worklist for atoms, keeping the depth and NaN rules for compound values.
 (def- xae-equal-mode (a b (plain bool)) -> bool

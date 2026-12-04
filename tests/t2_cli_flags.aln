@@ -1280,6 +1280,72 @@
     (chk (and (fx= (at ev 0) 0) (equal (s/rstrip-nl (at ev 1)) "(nil nil nil 1 nil (3.0 1.0))"))
          "alien-air-eval --check-facts evaluates emitted AIR-L for disjoint-kind and arena-check regress" f1)))
 
+;; R18 --verify / --verify-native pruning must never drop a def whose return spec the compiler splits into a refinement:
+;; user type arities are never trusted during pruning, so `(type ...)` aliases (local, top-level, shadowing a struct,
+;; or alongside an import of an unexported parameterized struct with the same name) fail closed on both `--verify` and
+;; `--verify-native`, while builtin compound heads stay prunable.
+(def- run-prune-alias-ref-group ((alien str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((alias-aln (sh/path-join tdir "prune_alias_ref.aln"))
+         (top-aln (sh/path-join tdir "prune_top_alias_ref.aln"))
+         (shadow-aln (sh/path-join tdir "prune_shadow_alias_ref.aln"))
+         (imp-local-aln (sh/path-join tdir "prune_imp_local_alias_ref.aln"))
+         (imp-top-aln (sh/path-join tdir "prune_imp_top_alias_ref.aln"))
+         (ok-aln (sh/path-join tdir "prune_builtin_ret.aln"))
+         (_w1 (write-file alias-aln
+                (cat "(module m\n  (export f g)\n  (type (Box a) (list a))\n"
+                     "  (def f ((x i64)) -> (Box (> 0 1)) (list x))\n  (def g () 1))\n"
+                     "(import m)\n(def main () (m/g))\n")))
+         (_w2 (write-file top-aln
+                (cat "(type (Box a) (list a))\n(module m\n  (export f g)\n"
+                     "  (def f ((x i64)) -> (Box (> 0 1)) (list x))\n  (def g () 1))\n"
+                     "(import m)\n(def main () (m/g))\n")))
+         (_w3 (write-file shadow-aln
+                (cat "(struct (Box a) (v a))\n(module m\n  (export f g)\n  (type (Box a) (list a))\n"
+                     "  (def f ((x i64)) -> (Box (> 0 1)) (list x))\n  (def g () 1))\n"
+                     "(import m)\n(def main () (m/g))\n")))
+         (_w4 (write-file imp-local-aln
+                (cat "(module a (export h) (struct (Wrap q) (v q)) (def h () 1))\n"
+                     "(module b (export f g) (import a) (type Wrap (list i64))\n"
+                     "  (def chk ((x i64)) -> bool (> x 100))\n"
+                     "  (def f ((x i64)) -> (Wrap (chk x)) (list x)) (def g () 1))\n"
+                     "(import b) (def main () (b/g))\n")))
+         (_w5 (write-file imp-top-aln
+                (cat "(type Wrap (list i64))\n"
+                     "(module a (export h) (struct (Wrap q) (v q)) (def h () 1))\n"
+                     "(module b (export f g) (import a)\n"
+                     "  (def chk ((x i64)) -> bool (> x 100))\n"
+                     "  (def f ((x i64)) -> (Wrap (chk x)) (list x)) (def g () 1))\n"
+                     "(import b) (def main () (b/g))\n")))
+         (_w6 (write-file ok-aln
+                (cat "(module m\n  (export f h g)\n"
+                     "  (def f (x) -> (? (list i64)) (member x (list 1 2)))\n"
+                     "  (def h (x) -> (list (? i64)) (member x (list 1 2)))\n  (def g () 1))\n"
+                     "(import m)\n(def main () (m/g))\n")))
+         (r1 (sh/exec-env env-base (list alien "--verify-native" "--file" alias-aln) ""))
+         (f1 (chk (and (not (fx= (at r1 0) 0)) (not (s/contains (combined-out r1) "VERIFIED")))
+                  "--verify-native keeps an unreachable def with a module-alias return refinement" fail))
+         (r2 (sh/exec-env env-base (list alien "--verify-native" "--file" top-aln) ""))
+         (f2 (chk (and (not (fx= (at r2 0) 0)) (not (s/contains (combined-out r2) "VERIFIED")))
+                  "--verify-native keeps an unreachable def with a top-level-alias return refinement" f1))
+         (r3 (sh/exec-env env-base (list alien "--verify-native" "--file" shadow-aln) ""))
+         (f3 (chk (and (not (fx= (at r3 0) 0)) (not (s/contains (combined-out r3) "VERIFIED")))
+                  "--verify-native keeps an unreachable def when a module type alias shadows a top-level struct" f2))
+         (r4 (sh/exec-env env-base (list alien "--verify-native" "--file" imp-local-aln) ""))
+         (f4 (chk (and (not (fx= (at r4 0) 0)) (not (s/contains (combined-out r4) "VERIFIED")))
+                  "--verify-native rejects unreachable local-alias refinement with unexported imported struct" f3))
+         (r5 (sh/exec-env env-base (list alien "--verify" "--file" imp-local-aln) ""))
+         (f5 (chk (and (not (fx= (at r5 0) 0)) (not (s/contains (combined-out r5) "VERIFIED")))
+                  "--verify rejects unreachable local-alias refinement with unexported imported struct" f4))
+         (r6 (sh/exec-env env-base (list alien "--verify-native" "--file" imp-top-aln) ""))
+         (f6 (chk (and (not (fx= (at r6 0) 0)) (not (s/contains (combined-out r6) "VERIFIED")))
+                  "--verify-native rejects unreachable top-level-alias refinement with unexported imported struct" f5))
+         (r7 (sh/exec-env env-base (list alien "--verify" "--file" imp-top-aln) ""))
+         (f7 (chk (and (not (fx= (at r7 0) 0)) (not (s/contains (combined-out r7) "VERIFIED")))
+                  "--verify rejects unreachable top-level-alias refinement with unexported imported struct" f6))
+         (r8 (sh/exec-env env-base (list alien "--verify-native" "--file" ok-aln) "")))
+    (chk (and (fx= (at r8 0) 0) (s/contains (combined-out r8) "[VERIFIED-NATIVE]"))
+         "--verify-native still prunes unreachable defs with builtin compound return types" f7)))
+
 ;; Entry point creating an isolated scratch directory and executing the CLI/tool regression groups.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((b-env (env-nonempty "BUILD" "build"))
@@ -1338,6 +1404,7 @@
              (f30 (run-strict-dead-group alien tdir env-base f29))
              (f31 (run-air-refine-and-guard-group alien comp tdir env-base f30))
              (f32 (run-emit-air-l-regress-group alien comp air-eval tdir env-base f31))
+             (f33 (run-prune-alias-ref-group alien tdir env-base f32))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
-        (if (fx= f32 0) 0 1)))))
+        (if (fx= f33 0) 0 1)))))
