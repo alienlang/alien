@@ -31,6 +31,7 @@ All persistent instructions for working in `/home/yariv/alien` live here.
 - **Use Subagents by Default for Complex Parallel Tasks**: Whenever a task is complex and splits into 2+ independent workstreams (e.g., disjoint compiler/tool modules, standard library additions, Lean 4 formal proofs, multi-angle adversarial red-team audits, or independent verification checks), ALWAYS spin up parallel subagents by default instead of doing everything sequentially.
 - **Disjoint Ownership & Clean Handoff**: Assign each worker subagent explicit, non-overlapping file ownership, exact worktree paths, and clear verification criteria (compile test binaries to `/tmp/` when sharing a build tree so workers never clobber `build/`).
 Each worker gets an isolated git worktree/branch, a disjoint file scope where possible, and the exact gates it must pass; the coordinating agent merges, re-verifies, and pushes.
+- **Push Topic Branches to GitHub Before Merge (2026-12-04)**: Every worker subagent MUST push its verified topic branch to GitHub (`git push -u origin <branch>`, using the host proxy when required; NEVER push directly to `main`) immediately after committing locally, before handoff or adversarial review. This protects completed branch work from devserver outages or disk loss. The coordinating agent deletes the remote topic branch (`git push origin --delete <branch>`) after merging and pushing it to `origin/main`.
 
 ## Mandatory Adversarial Review Rule (2026-11-27)
 
