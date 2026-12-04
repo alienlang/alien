@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; H-2 positive: a !dyn function may still pass a dynamic closure to an effect-polymorphic callee (direct or funcall),
+;; and a pure higher-order candidate still accepts plain pure functions and pure lambdas.
+(def (eff-apply a b !e) ((f (fn (a) b !e)) (x a)) -> b !e (f x))
+(def my-map (h xs) (if (null xs) nil (cons (h (car xs)) (my-map h (cdr xs)))))
+(def pinc ((x i64)) -> i64 (+ x 1))
+(def dyn ((v any)) -> any v)
+(def io-inc ((x i64)) -> i64 !io (progn (if nil (print x) nil) (+ x 1)))
+(def main () -> (list any) (!io !dyn)
+  (let ((g (dyn io-inc)))
+    (list (funcall eff-apply g 41) (eff-apply g 1) (my-map pinc (list 1 2)) (my-map (lambda (x) (* x 3)) (list 1 2)))))

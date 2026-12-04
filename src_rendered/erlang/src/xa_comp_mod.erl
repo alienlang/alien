@@ -7737,7 +7737,8 @@ xa_umac_allow(Stk, Rset) ->
         false -> B
     end.
 
-%% Run macro-expansion batches inside `--caps none` `xa-jit-sandbox-stats`, halving batch size on OOM and accounting fuel.
+%% Run macro-expansion batches inside capability-free (`xa-macro-scratch-caps`) `xa-jit-sandbox-stats`, halving batch
+%% size on OOM and accounting fuel.
 % !caps: !jit
 xa_umac_exec_batches(Bundle, Work, CurId, CurTot, Amap, FirstP, Bsize, Left, Rset, SeedMgs) ->
     case ((Work =:= nil orelse Work =:= []) andalso (FirstP =:= nil orelse FirstP =:= [])) of
@@ -7766,7 +7767,7 @@ xa_umac_exec_batches(Bundle, Work, CurId, CurTot, Amap, FirstP, Bsize, Left, Rse
                         Bundle,
                         "__xam_expand_batch",
                         [Chunk, CurId, CurTot, SeedMgs],
-                        "none",
+                        xa_macro_scratch_caps(),
                         67108864,
                         Cap
                     )
