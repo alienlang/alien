@@ -52,7 +52,7 @@ Modern ML stacks are split across Python (model authoring and orchestration), C+
 |   (lib/exp/ml/{shape,tensor,ops,autograd,graph,fuse}.aln)                   |
 |   - Pure graph-building Tensor ops (zero I/O); one effectful ml-run!        |
 |   - Pure reverse-mode AD: invocation-scoped TagLeaf(primal, path, tag) +    |
-|     122-bit content-addressed interior IDs (higher-order & sibling safe)    |
+|     120-bit content-addressed interior IDs (higher-order & sibling safe)    |
 |   - Static-shape ml-compile capture, IEEE-sound rewrites, pointwise &       |
 |     1-/2-pass innermost-row reduction fusion -> Alien-S-GPU synthesis       |
 +-----------------------------------------------------------------------------+
@@ -316,7 +316,7 @@ Every HAMT map in `autograd.aln` and `graph.aln` is keyed **strictly** by the 12
   - **Honest control-flow contract**: Extracting a scalar from a `SymbolTensor` via any `exp.ml` API (`ml-item`, `to-list`, `ml-argmax-int`) raises `ml-compile: data-dependent control flow on symbolic tensor`. Because raw Alien `(if tensor ...)` treats any struct as truthy without calling a tensor API, `ml-compile` explicitly documents this limitation (and recommends `ml-where` for tensor conditionals).
 - **Observable Trap & IEEE-Sound Rewrites (`graph.aln`)**:
   - Only traps on nodes **reachable from realized outputs** are guaranteed observable; unreachable dead ops may be pruned (except `Collective` nodes, which are never pruned!).
-  - CSE via 122-bit IDs (excluding `Collective` nodes); algebraic identities preserve IEEE-754 signed zeros and NaNs by default (`transpose(transpose(x, p1), p2) -> x` only when `p2 == inv(p1)`, contiguous `reshape` collapse; `x + 0.0 -> x` / `x * 1.0 -> x` only under explicit `:fast-math t`).
+  - CSE via 120-bit IDs (excluding `Collective` nodes); algebraic identities preserve IEEE-754 signed zeros and NaNs by default (`transpose(transpose(x, p1), p2) -> x` only when `p2 == inv(p1)`, contiguous `reshape` collapse; `x + 0.0 -> x` / `x * 1.0 -> x` only under explicit `:fast-math t`).
 - **v1 Fusion Rules (`fuse.aln`)**:
   1. **Maximal Pointwise + Broadcast Chains**: Fuses compatible iteration-domain elementwise/broadcast/cast chains into one 1D Alien-S-GPU kernel (preserving rounding points, materializing multi-consumer fan-out when recomputation exceeds threshold).
   2. **1-Pass & 2-Pass Innermost-Row Reductions + Prologue/Epilogue**: Supports arbitrary row widths (`D < 32` AND `D > block_size` via strided per-thread accumulation loops with `block_size % 32 == 0`), synthesizing single shared-memory/warp-shuffle Alien-S-GPU kernels for `RMSNorm`, `LayerNorm`, `Softmax`, and `CrossEntropy`!
