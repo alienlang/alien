@@ -1420,7 +1420,7 @@
                          "bench/verify/opt_law_obligations.aln"
                          "bench/verify/audit_verif.aln"
                          "bench/verify/run_verify.aln"))
-         (script-fs (list "scripts/render-src.aln" "scripts/update-bench-docs.aln"))
+         (script-fs (list "scripts/render-src.aln" "scripts/update-bench-docs.aln" "scripts/sync-doc-links.aln"))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/alien_s_gen_fresh.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
@@ -1567,7 +1567,9 @@
       (xrt-cmd-job "alien-verify --self-test" "" (list "build/alien-verify" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-fmt --self-test" "" (list "build/alien-fmt" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-fmt --check" ""
-        (cons "build/alien-fmt" (cons "--check" fmt-files)) env-s wd nil))))
+        (cons "build/alien-fmt" (cons "--check" fmt-files)) env-s wd nil)
+      (xrt-cmd-job "sync-doc-links --check" ""
+        (xrt-aln-script repo "scripts/sync-doc-links.aln" (list "--check")) env-s wd nil))))
 
 ;; Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with sub-job count and fresh cookie.
 (def xrt-wave2-jobs (cfg test-config sub-jobs lean-log) !fs-ro

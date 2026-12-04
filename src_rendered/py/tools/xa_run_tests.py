@@ -1741,7 +1741,7 @@ def xrt_fmt_check_files(repo_root):
         "bench/verify/audit_verif.aln",
         "bench/verify/run_verify.aln"
     ]
-    script_fs = ["scripts/render-src.aln", "scripts/update-bench-docs.aln"]
+    script_fs = ["scripts/render-src.aln", "scripts/update-bench-docs.aln", "scripts/sync-doc-links.aln"]
     test_fs = [
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
@@ -1888,7 +1888,8 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_cmd_job("alien-ir-verify --self-test", irv_log, ["build/alien-ir-verify", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], env_s, wd, None),
-        xrt_cmd_job("alien-fmt --check", "", cons("build/alien-fmt", cons("--check", fmt_files)), env_s, wd, None)
+        xrt_cmd_job("alien-fmt --check", "", cons("build/alien-fmt", cons("--check", fmt_files)), env_s, wd, None),
+        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "scripts/sync-doc-links.aln", ["--check"]), env_s, wd, None)
     ]
 
 # Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with sub-job count and fresh cookie.

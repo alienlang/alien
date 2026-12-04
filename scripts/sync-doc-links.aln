@@ -1,0 +1,1662 @@
+#!/usr/bin/env alien-run
+;;; scripts/sync-doc-links.aln -- Pure-Alien documentation link verifier & synchronizer
+;;;
+;;; Verifies and synchronizes local file links, Markdown #anchor links, and
+;;; source-code deep links (path#L<line> and path#L<start>-L<end>) across Alien
+;;; documentation without Python or external shell dependencies.
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.fs_safe :as fs)
+(import exp.path :as path)
+(import exp.cli :as cli)
+
+;; ===========================================================================
+;; Type Aliases
+;; ===========================================================================
+
+;; Ordered list of strings for lines, paths, and diagnostic messages.
+(type StrList (list str))
+
+;; Ordered list of 1-based line numbers for indexed symbol locations.
+(type IntList (list i64))
+
+;; Map from symbol keys to candidate 1-based line numbers in a source file.
+(type SymIndex (map str IntList))
+
+;; Set of valid lowercase GFM heading and HTML anchor slugs for a Markdown file.
+(type SlugSet (map str bool))
+
+;; Cached source index pairing symbol map with total file line count.
+(type FileIdxEntry (pair SymIndex i64))
+
+;; Cache mapping repo-relative source paths to parsed symbol indices.
+(type FileIdxCache (map str FileIdxEntry))
+
+;; Cache mapping repo-relative Markdown paths to valid anchor slug sets.
+(type SlugCache (map str SlugSet))
+
+;; Parsed local link record: #(label target target-start target-end).
+(type LinkSpan (vec any))
+
+;; Ordered list of parsed link spans on a single Markdown line.
+(type LinkList (list LinkSpan))
+
+;; Single line rewrite edit: #(start end replacement).
+(type LineEdit (vec any))
+
+;; Ordered list of non-overlapping edits for one Markdown line.
+(type EditList (list LineEdit))
+
+;; Pure map from builtin names to runtime routine aliases.
+(type AliasMap (map str str))
+
+;; ===========================================================================
+;; Pure Core: ASCII, String & Character Helpers
+;; ===========================================================================
+
+;; Tests whether an ASCII byte is space, tab, LF, VT, FF, or CR.
+(def- ws-byte-p ((b i64)) -> bool
+  (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+;; Tests whether an ASCII byte is a decimal digit ('0'..'9').
+(def- digit-byte-p ((b i64)) -> bool
+  (and (fx>= b 48) (fx<= b 57)))
+
+;; Tests whether an ASCII byte is an uppercase letter ('A'..'Z').
+(def- upper-byte-p ((b i64)) -> bool
+  (and (fx>= b 65) (fx<= b 90)))
+
+;; Tests whether an ASCII byte is a lowercase letter ('a'..'z').
+(def- lower-byte-p ((b i64)) -> bool
+  (and (fx>= b 97) (fx<= b 122)))
+
+;; Converts an ASCII uppercase letter byte to lowercase, leaving other bytes unchanged.
+(def- lower-byte ((b i64)) -> i64
+  (if (upper-byte-p b) (fx+ b 32) b))
+
+;; Tests whether an ASCII byte is legal in a Lean/C identifier ([A-Za-z0-9_]).
+(def- ident-byte-p ((b i64)) -> bool
+  (or (upper-byte-p b) (lower-byte-p b) (digit-byte-p b) (fx= b 95)))
+
+;; Tests whether an ASCII byte is legal in a Lean declaration name ([A-Za-z0-9_.']).
+(def- lean-ident-byte-p ((b i64)) -> bool
+  (or (ident-byte-p b) (fx= b 46) (fx= b 39)))
+
+;; Tests whether an ASCII byte stops an unquoted Alien symbol token.
+(def- alien-sym-stop-p ((b i64)) -> bool
+  (or (ws-byte-p b) (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 96) (fx= b 59)))
+
+;; Advances past consecutive ASCII whitespace bytes in a string starting at i.
+(def- skip-ws ((txt str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((ws-byte-p (byte txt i)) (skip-ws txt (fx+ i 1) n))
+    (t i)))
+
+;; Counts leading ASCII space bytes (0x20) capped at 4 so 4+ spaces or tabs are distinguished.
+(def- count-leading-spaces ((txt str) (i i64) (n i64)) -> i64
+  (cond
+    ((or (fx>= i n) (fx>= i 4)) i)
+    ((fx= (byte txt i) 32) (count-leading-spaces txt (fx+ i 1) n))
+    (t i)))
+
+;; Advances past consecutive matching bytes equal to target ch starting at i.
+(def- skip-byte-run ((txt str) (i i64) (n i64) (ch i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte txt i) ch) (skip-byte-run txt (fx+ i 1) n ch))
+    (t i)))
+
+;; Scans forward to the end of an Alien symbol token (stopping on whitespace, parens, quotes, or semicolon).
+(def- scan-alien-sym-end ((txt str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((alien-sym-stop-p (byte txt i)) i)
+    (t (scan-alien-sym-end txt (fx+ i 1) n))))
+
+;; Scans forward to the end of a Lean declaration identifier starting at i.
+(def- scan-lean-ident-end ((txt str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((lean-ident-byte-p (byte txt i)) (scan-lean-ident-end txt (fx+ i 1) n))
+    (t i)))
+
+;; Scans forward to the end of a C/JS/Go/Python identifier starting at i.
+(def- scan-ident-end ((txt str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((ident-byte-p (byte txt i)) (scan-ident-end txt (fx+ i 1) n))
+    (t i)))
+
+;; Scans forward over decimal digits starting at i and returns the first non-digit offset.
+(def- scan-digits-end ((txt str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((digit-byte-p (byte txt i)) (scan-digits-end txt (fx+ i 1) n))
+    (t i)))
+
+;; Converts ASCII uppercase letters to lowercase while keeping all other bytes unchanged.
+(def- ascii-lower-loop ((txt str) (i i64) (n i64) (acc StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (ascii-lower-loop txt (fx+ i 1) n (cons (bytes-byte (lower-byte (byte txt i))) acc))))
+
+;; Returns an ASCII-lowercased copy of a string.
+(def- ascii-lower ((txt str)) -> str
+  (ascii-lower-loop txt 0 (len txt) nil))
+
+;; Replaces every '-' byte with '_' so Alien names map to runtime rt_b_* identifiers.
+(def- underscored ((txt str)) -> str
+  (s/replace-all txt "-" "_"))
+
+;; Computes the absolute difference between two integers.
+(def- abs-diff ((a i64) (b i64)) -> i64
+  (if (fx>= a b) (fx- a b) (fx- b a)))
+
+;; Detects whether raw uses CRLF ("\r\n") or LF ("\n") line endings from its first newline.
+(def- detect-line-ending ((raw str)) -> str
+  (let ((lf (bytes-find-byte raw 0 10)))
+    (if (and (fx> lf 0) (fx= (byte raw (fx- lf 1)) 13)) "\r\n" "\n")))
+
+;; ===========================================================================
+;; Pure Core: Fenced Code Blocks & BENCH Marker Detection
+;; ===========================================================================
+
+;; Detects a CommonMark opening/closing fence (0..3 leading spaces followed by 3+ backticks or tildes).
+(def- fence-marker ((line str))
+  (let* ((n (len line))
+         (i (count-leading-spaces line 0 n)))
+    (if (or (fx> i 3) (fx>= i n))
+      nil
+      (let ((c (byte line i)))
+        (if (or (fx= c 96) (fx= c 126))
+          (let* ((j (skip-byte-run line i n c))
+                 (run (fx- j i)))
+            (if (fx>= run 3) (cons c (cons run (sub line j n))) nil))
+          nil)))))
+
+;; Advances fence state across one line, returning (in-fence-after . new-fence-state).
+;; Fence state is nil when outside a fence, or (fence-char . fence-len) when inside.
+(def- step-fence ((line str) fence-state) -> (pair bool any)
+  (let ((fm (fence-marker line)))
+    (cond
+      ((null fence-state)
+       (cond
+         ((null fm) (cons nil nil))
+         ;; Backtick info strings cannot contain backticks in CommonMark.
+         ((and (fx= (car fm) 96) (fx>= (bytes-find-byte (cdr (cdr fm)) 0 96) 0))
+          (cons nil nil))
+         (t (cons t (cons (car fm) (car (cdr fm)))))))
+      ((and (not (null fm))
+            (fx= (car fm) (car fence-state))
+            (fx>= (car (cdr fm)) (cdr fence-state))
+            (s/blank-p (cdr (cdr fm))))
+       (cons t nil))
+      (t (cons t fence-state)))))
+
+;; Returns t iff line contains a generated BENCH:*:START marker comment.
+(def- has-bench-start-p ((line str)) -> bool
+  (and (s/contains line "<!-- BENCH:") (s/contains line ":START -->")))
+
+;; Returns t iff line contains a generated BENCH:*:END marker comment.
+(def- has-bench-end-p ((line str)) -> bool
+  (and (s/contains line "<!-- BENCH:") (s/contains line ":END -->")))
+
+;; Computes #(line-in-bench next-in-bench) for a line, supporting single-line BENCH blocks.
+(def- step-bench ((line str) (in-bench bool)) -> (vec bool)
+  (let ((starts (has-bench-start-p line))
+        (ends (has-bench-end-p line)))
+    (cond
+      ((and starts ends)
+       (vec t (fx> (s/last-index-of line ":START -->") (s/last-index-of line ":END -->"))))
+      (starts (vec t t))
+      (ends (vec t nil))
+      (t (vec in-bench in-bench)))))
+
+;; ===========================================================================
+;; Pure Core: Markdown Inline Link Scanner
+;; ===========================================================================
+
+;; Finds the matching closing backtick run of exact length run-len starting at i, or -1 if absent.
+(def- find-closing-backticks ((line str) (i i64) (n i64) (run-len i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((hit (bytes-find-byte line i 96)))
+      (if (fx< hit 0)
+        -1
+        (let ((end (skip-byte-run line hit n 96)))
+          (if (fx= (fx- end hit) run-len)
+            end
+            (find-closing-backticks line end n run-len)))))))
+
+;; Scans balanced [...] starting after '[', respecting nested brackets, escapes, and backtick spans.
+;; Returns the index of the matching ']', or -1 if unmatched.
+(def- scan-bracket-close ((line str) (i i64) (n i64) (depth i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((c (byte line i)))
+      (cond
+        ((fx= c 92) (scan-bracket-close line (fx+ i 2) n depth))
+        ((fx= c 96)
+         (let* ((end-run (skip-byte-run line i n 96))
+                (rlen (fx- end-run i))
+                (close-bt (find-closing-backticks line end-run n rlen)))
+           (if (fx>= close-bt 0)
+             (scan-bracket-close line close-bt n depth)
+             (scan-bracket-close line end-run n depth))))
+        ((fx= c 91) (scan-bracket-close line (fx+ i 1) n (fx+ depth 1)))
+        ((fx= c 93)
+         (if (fx= depth 1) i (scan-bracket-close line (fx+ i 1) n (fx- depth 1))))
+        (t (scan-bracket-close line (fx+ i 1) n depth))))))
+
+;; Scans destination and optional quoted title inside (...) starting at k (after '(').
+;; Respects balanced parens in URLs and unbalanced parens inside quoted title strings.
+(def- scan-paren-target-loop ((line str) (k i64) (n i64) (pdepth i64) (tgt-start i64) (tgt-end i64) (qch i64))
+  (if (fx>= k n)
+    nil
+    (let ((c (byte line k)))
+      (cond
+        ((fx= c 92)
+         (scan-paren-target-loop line (fx+ k 2) n pdepth tgt-start tgt-end qch))
+        ((not (fx= qch 0))
+         (if (fx= c qch)
+           (scan-paren-target-loop line (fx+ k 1) n pdepth tgt-start tgt-end 0)
+           (scan-paren-target-loop line (fx+ k 1) n pdepth tgt-start tgt-end qch)))
+        ((and (fx>= tgt-end 0) (or (fx= c 34) (fx= c 39)))
+         (scan-paren-target-loop line (fx+ k 1) n pdepth tgt-start tgt-end c))
+        ((fx= c 40)
+         (scan-paren-target-loop line (fx+ k 1) n (fx+ pdepth 1) tgt-start tgt-end 0))
+        ((fx= c 41)
+         (if (fx= pdepth 1)
+           (let ((te (if (fx< tgt-end 0) k tgt-end))) (vec tgt-start te k))
+           (scan-paren-target-loop line (fx+ k 1) n (fx- pdepth 1) tgt-start tgt-end 0)))
+        ((and (fx< tgt-end 0) (ws-byte-p c))
+         (scan-paren-target-loop line (fx+ k 1) n pdepth tgt-start k 0))
+        (t
+         (scan-paren-target-loop line (fx+ k 1) n pdepth tgt-start tgt-end 0))))))
+
+;; Scans a parenthesized link target immediately after '](', handling <url> with optional titles.
+(def- scan-paren-target ((line str) (open-paren i64) (n i64))
+  (let ((k0 (skip-ws line (fx+ open-paren 1) n)))
+    (cond
+      ((fx>= k0 n) nil)
+      ((fx= (byte line k0) 60)
+       (let ((gt (bytes-find-byte line (fx+ k0 1) 62)))
+         (if (fx< gt 0)
+           nil
+           (let ((after (skip-ws line (fx+ gt 1) n)))
+             (cond
+               ((fx>= after n) nil)
+               ((fx= (byte line after) 41) (vec (fx+ k0 1) gt after))
+               (t (scan-paren-target-loop line after n 1 (fx+ k0 1) gt 0)))))))
+      (t (scan-paren-target-loop line k0 n 1 k0 -1 0)))))
+
+;; Tail-recursively extracts all non-image inline Markdown links from line outside inline code spans.
+(def- scan-md-links-loop ((line str) (i i64) (n i64) (acc LinkList)) -> LinkList
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((c (byte line i)))
+      (cond
+        ((fx= c 92) (scan-md-links-loop line (fx+ i 2) n acc))
+        ((fx= c 96)
+         (let* ((end-run (skip-byte-run line i n 96))
+                (rlen (fx- end-run i))
+                (close-bt (find-closing-backticks line end-run n rlen)))
+           (scan-md-links-loop line (if (fx>= close-bt 0) close-bt end-run) n acc)))
+        ((and (fx= c 33) (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 91))
+         ;; Skip image embeds ![alt](src) cleanly so inner text is not re-scanned as a link.
+         (let ((cl (scan-bracket-close line (fx+ i 2) n 1)))
+           (if (and (fx>= cl 0) (fx< (fx+ cl 1) n) (fx= (byte line (fx+ cl 1)) 40))
+             (let ((pt (scan-paren-target line (fx+ cl 1) n)))
+               (if (null pt)
+                 (scan-md-links-loop line (fx+ i 2) n acc)
+                 (scan-md-links-loop line (fx+ (at pt 2) 1) n acc)))
+             (scan-md-links-loop line (fx+ i 2) n acc))))
+        ((fx= c 91)
+         (let ((cl (scan-bracket-close line (fx+ i 1) n 1)))
+           (if (and (fx>= cl 0) (fx< (fx+ cl 1) n) (fx= (byte line (fx+ cl 1)) 40))
+             (let ((pt (scan-paren-target line (fx+ cl 1) n)))
+               (if (null pt)
+                 (scan-md-links-loop line (fx+ i 1) n acc)
+                 (let* ((tstart (at pt 0))
+                        (tend (at pt 1))
+                        (cparen (at pt 2))
+                        (lbl (sub line (fx+ i 1) cl))
+                        (tgt (sub line tstart tend)))
+                   (if (fx> (len tgt) 0)
+                     (scan-md-links-loop line (fx+ cparen 1) n (cons (vec lbl tgt tstart tend) acc))
+                     (scan-md-links-loop line (fx+ cparen 1) n acc)))))
+             (scan-md-links-loop line (fx+ i 1) n acc))))
+        (t (scan-md-links-loop line (fx+ i 1) n acc))))))
+
+;; Extracts all inline Markdown links [label](target) from a single line, ignoring images and inline code.
+(def- scan-md-links ((line str)) -> LinkList
+  (if (fx< (bytes-find-byte line 0 91) 0)
+    nil
+    (scan-md-links-loop line 0 (len line) nil)))
+
+;; Returns t iff a link target is an external URI scheme (http, https, mailto, ftp, tel, data).
+(def- external-url-p ((tgt str)) -> bool
+  (let ((lo (ascii-lower tgt)))
+    (or (s/starts-with lo "http://")
+        (s/starts-with lo "https://")
+        (s/starts-with lo "mailto:")
+        (s/starts-with lo "ftp://")
+        (s/starts-with lo "tel:")
+        (s/starts-with lo "data:"))))
+
+;; Splits target on the first '#' into (file-part . frag-or-nil).
+(def- split-target ((tgt str)) -> (pair str any)
+  (let ((h (bytes-find-byte tgt 0 35)))
+    (if (fx< h 0) (cons tgt nil) (cons (sub tgt 0 h) (sub tgt (fx+ h 1) (len tgt))))))
+
+;; Splits a target file path on the first '?' into (path-part . query-suffix).
+(def- split-query ((fp str)) -> (pair str str)
+  (let ((q (bytes-find-byte fp 0 63)))
+    (if (fx< q 0) (cons fp "") (cons (sub fp 0 q) (sub fp q (len fp))))))
+
+;; Unescapes Markdown backslash-escaped parentheses in a link destination path.
+(def- unescape-md-path ((p str)) -> str
+  (s/replace-all (s/replace-all p "\\(" "(") "\\)" ")"))
+
+;; Parses a positive bounded line number (1..1000000000) without overflowing fixnum i64.
+(def- parse-bounded-line ((dstr str)) -> (pair sym any)
+  (cond
+    ((fx> (len dstr) 9) (cons 'err (cat "line number out of range: L" dstr)))
+    (t
+     (let ((v (s/parse-pos-int dstr)))
+       (if (or (null v) (> v 1000000000))
+         (cons 'err (cat "line number out of range: L" dstr))
+         (cons 'ok v))))))
+
+;; Parses a '#L<n>' or '#L<start>-L<end>' fragment into #(ok start end-or-nil), #(err msg), or nil.
+(def- parse-line-spec ((frag str))
+  (let ((nf (len frag)))
+    (if (or (fx<= nf 1) (not (fx= (byte frag 0) 76)))
+      nil
+      (let ((dash (string-find frag "-L" 1)))
+        (if (fx< dash 0)
+          (let ((d1 (sub frag 1 nf)))
+            (if (not (s/digits-p d1))
+              nil
+              (let ((r1 (parse-bounded-line d1)))
+                (if (eq (car r1) 'ok) (vec 'ok (cdr r1) nil) (vec 'err (cdr r1))))))
+          (let ((d1 (sub frag 1 dash))
+                (d2 (sub frag (fx+ dash 2) nf)))
+            (if (or (not (s/digits-p d1)) (not (s/digits-p d2)))
+              nil
+              (let ((r1 (parse-bounded-line d1)))
+                (if (not (eq (car r1) 'ok))
+                  (vec 'err (cdr r1))
+                  (let ((r2 (parse-bounded-line d2)))
+                    (cond
+                      ((not (eq (car r2) 'ok)) (vec 'err (cdr r2)))
+                      ((fx< (cdr r2) (cdr r1))
+                       (vec 'err (cat "invalid line range (end < start): #" frag)))
+                      (t (vec 'ok (cdr r1) (cdr r2))))))))))))))
+
+;; ===========================================================================
+;; Pure Core: GFM Heading Slugging & HTML Anchor Indexing
+;; ===========================================================================
+
+;; Strips HTML tags (<...>) outside inline code spans so backticked generics like `Option<T>` stay intact.
+(def- strip-html-tags-loop ((txt str) (i i64) (n i64) (acc StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((lt (bytes-find-byte txt i 60))
+          (bt (bytes-find-byte txt i 96)))
+      (cond
+        ((and (fx>= bt 0) (or (fx< lt 0) (fx< bt lt)))
+         (let* ((end-run (skip-byte-run txt bt n 96))
+                (rlen (fx- end-run bt))
+                (close-bt (find-closing-backticks txt end-run n rlen))
+                (span-end (if (fx>= close-bt 0) close-bt end-run)))
+           (strip-html-tags-loop txt span-end n (cons (sub txt i span-end) acc))))
+        ((fx< lt 0)
+         (bytes-concat (reverse (cons (sub txt i n) acc))))
+        (t
+         (let ((gt (bytes-find-byte txt (fx+ lt 1) 62)))
+           (if (fx< gt 0)
+             (bytes-concat (reverse (cons (sub txt i n) acc)))
+             (let ((acc2 (if (fx> lt i) (cons (sub txt i lt) acc) acc)))
+               (strip-html-tags-loop txt (fx+ gt 1) n acc2)))))))))
+
+;; Unwraps inline Markdown links [text](url) inside headings while keeping backticked code spans literal.
+(def- unwrap-md-links-loop ((txt str) (i i64) (n i64) (acc StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((lb (bytes-find-byte txt i 91))
+          (bt (bytes-find-byte txt i 96)))
+      (cond
+        ((and (fx>= bt 0) (or (fx< lb 0) (fx< bt lb)))
+         (let* ((end-run (skip-byte-run txt bt n 96))
+                (rlen (fx- end-run bt))
+                (close-bt (find-closing-backticks txt end-run n rlen))
+                (span-end (if (fx>= close-bt 0) close-bt end-run)))
+           (unwrap-md-links-loop txt span-end n (cons (sub txt i span-end) acc))))
+        ((fx< lb 0)
+         (bytes-concat (reverse (cons (sub txt i n) acc))))
+        (t
+         (let ((cl (scan-bracket-close txt (fx+ lb 1) n 1)))
+           (if (and (fx>= cl 0) (fx< (fx+ cl 1) n) (fx= (byte txt (fx+ cl 1)) 40))
+             (let ((pt (scan-paren-target txt (fx+ cl 1) n)))
+               (if (null pt)
+                 (unwrap-md-links-loop txt (fx+ lb 1) n (cons (sub txt i (fx+ lb 1)) acc))
+                 (let* ((acc1 (if (fx> lb i) (cons (sub txt i lb) acc) acc))
+                        (inner (sub txt (fx+ lb 1) cl)))
+                   (unwrap-md-links-loop txt (fx+ (at pt 2) 1) n (cons inner acc1)))))
+             (unwrap-md-links-loop txt (fx+ lb 1) n (cons (sub txt i (fx+ lb 1)) acc)))))))))
+
+;; Filters heading bytes to GFM slug bytes: lowercase [a-z0-9_-], non-ASCII UTF-8 bytes, and space -> '-'.
+(def- gfm-filter-loop ((txt str) (i i64) (n i64) (acc StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (lower-byte (byte txt i))))
+      (cond
+        ((or (lower-byte-p b) (digit-byte-p b) (fx= b 95) (fx= b 45) (fx>= b 128))
+         (gfm-filter-loop txt (fx+ i 1) n (cons (bytes-byte b) acc)))
+        ((fx= b 32)
+         (gfm-filter-loop txt (fx+ i 1) n (cons "-" acc)))
+        (t (gfm-filter-loop txt (fx+ i 1) n acc))))))
+
+;; Walks backward over trailing '#' bytes and strips them only if preceded by whitespace or line start.
+(def- strip-atx-closing-scan ((txt str) (i i64)) -> str
+  (cond
+    ((fx< i 0) "")
+    ((fx= (byte txt i) 35) (strip-atx-closing-scan txt (fx- i 1)))
+    ((ws-byte-p (byte txt i)) (s/trim-right (sub txt 0 (fx+ i 1))))
+    (t txt)))
+
+;; Strips optional ATX closing hashes preceded by whitespace (e.g. "## Title ##" -> "Title").
+(def- strip-atx-closing ((txt str)) -> str
+  (let* ((t1 (s/trim txt))
+         (n (len t1)))
+    (if (or (fx= n 0) (not (fx= (byte t1 (fx- n 1)) 35)))
+      t1
+      (strip-atx-closing-scan t1 (fx- n 1)))))
+
+;; Computes the base GitHub-Flavored Markdown anchor slug for a heading text string.
+(def- gfm-slug-base ((heading str)) -> str
+  (let* ((no-html (strip-html-tags-loop heading 0 (len heading) nil))
+         (unwrapped (unwrap-md-links-loop no-html 0 (len no-html) nil)))
+    (gfm-filter-loop unwrapped 0 (len unwrapped) nil)))
+
+;; Extracts ATX heading text from a line (0..3 leading spaces, 1..6 '#' followed by space/tab), or nil.
+(def- parse-atx-heading ((line str))
+  (let* ((n (len line))
+         (i (count-leading-spaces line 0 n)))
+    (if (or (fx> i 3) (fx>= i n) (not (fx= (byte line i) 35)))
+      nil
+      (let* ((j (skip-byte-run line i n 35))
+             (hashes (fx- j i)))
+        (cond
+          ((or (fx< hashes 1) (fx> hashes 6)) nil)
+          ((or (fx>= j n) (fx= (byte line j) 32) (fx= (byte line j) 9))
+           (strip-atx-closing (sub line j n)))
+          (t nil))))))
+
+;; Scans tag attributes for id="..." or name="..." preceded by tag start or whitespace (ignoring data-id=).
+(def- add-html-attr-anchor-loop ((tag str) (pos i64) (attr str) (qbyte i64) (slugs SlugSet)) -> SlugSet
+  (let ((hit (string-find tag attr pos)))
+    (if (fx< hit 0)
+      slugs
+      (let* ((vstart (fx+ hit (len attr)))
+             (vend (bytes-find-byte tag vstart qbyte))
+             (boundary-ok (or (fx= hit 0) (ws-byte-p (byte tag (fx- hit 1))))))
+        (if (fx< vend 0)
+          slugs
+          (let ((slugs2 (if (and boundary-ok (fx> vend vstart))
+                          (put slugs (sub tag vstart vend) t)
+                          slugs)))
+            (add-html-attr-anchor-loop tag (fx+ vend 1) attr qbyte slugs2)))))))
+
+;; Scans a line for explicit HTML <a id="..."> or <a name="..."> anchors and adds them to slugs.
+(def- index-html-anchors-loop ((line str) (pos i64) (n i64) (slugs SlugSet)) -> SlugSet
+  (let ((hit (string-find line "<a " pos)))
+    (if (fx< hit 0)
+      slugs
+      (let ((gt (bytes-find-byte line (fx+ hit 3) 62)))
+        (if (fx< gt 0)
+          slugs
+          (let ((tag (sub line (fx+ hit 3) gt)))
+            (->> slugs
+              (add-html-attr-anchor-loop tag 0 "id=\"" 34)
+              (add-html-attr-anchor-loop tag 0 "id='" 39)
+              (add-html-attr-anchor-loop tag 0 "name=\"" 34)
+              (add-html-attr-anchor-loop tag 0 "name='" 39)
+              (index-html-anchors-loop line (fx+ gt 1) n))))))))
+
+;; Allocates the first unused GFM slug (base, base-1, base-2, ...) against all previously emitted slugs.
+(def- alloc-unique-slug ((base str) (n i64) (used SlugSet)) -> str
+  (let ((cand (if (fx= n 0) base (cat base "-" (str n)))))
+    (if (has used cand) (alloc-unique-slug base (fx+ n 1) used) cand)))
+
+;; Walks all Markdown lines outside code fences to build the exact GFM slug + HTML anchor set.
+(def- index-md-anchors-loop ((lines StrList) fence-state (used SlugSet) (slugs SlugSet)) -> SlugSet
+  (if (null lines)
+    slugs
+    (let* ((line (car lines))
+           (fres (step-fence line fence-state))
+           (in-fence (car fres))
+           (next-fence (cdr fres)))
+      (if in-fence
+        (index-md-anchors-loop (cdr lines) next-fence used slugs)
+        (let* ((slugs1 (if (fx>= (bytes-find-byte line 0 60) 0)
+                         (index-html-anchors-loop line 0 (len line) slugs)
+                         slugs))
+               (hdr (parse-atx-heading line)))
+          (if (null hdr)
+            (index-md-anchors-loop (cdr lines) next-fence used slugs1)
+            (let* ((base (gfm-slug-base hdr))
+                   (slug (alloc-unique-slug base 0 used))
+                   (used2 (put used slug t))
+                   (slugs2 (put slugs1 slug t)))
+              (index-md-anchors-loop (cdr lines) next-fence used2 slugs2))))))))
+
+;; Indexes all GFM heading slugs and HTML <a id/name> anchors in a Markdown document string.
+(def- index-md-anchors ((content str)) -> SlugSet
+  (index-md-anchors-loop (s/split-lines content) nil (map) (map)))
+
+;; ===========================================================================
+;; Pure Core: Comment & String-Aware Source Line Strippers
+;; ===========================================================================
+
+;; Finds the closing '|' of a bar-quoted Alien symbol starting at i, skipping \| escapes.
+(def- scan-bar-sym-end ((raw str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte raw i) 92) (scan-bar-sym-end raw (fx+ i 2) n))
+    ((fx= (byte raw i) 124) (fx+ i 1))
+    (t (scan-bar-sym-end raw (fx+ i 1) n))))
+
+;; Scans an Alien line outside/inside multi-line double-quoted strings, stripping trailing ';' comments.
+;; Returns #(code-str next-in-str).
+(def- aln-strip-loop ((raw str) (i i64) (n i64) (in-str bool) (start i64)) -> (vec any)
+  (if (fx>= i n)
+    (vec (if (fx< start n) (sub raw start n) "") in-str)
+    (let ((c (byte raw i)))
+      (cond
+        (in-str
+         (cond
+           ((fx= c 92) (aln-strip-loop raw (fx+ i 2) n t start))
+           ((fx= c 34) (aln-strip-loop raw (fx+ i 1) n nil start))
+           (t (aln-strip-loop raw (fx+ i 1) n t start))))
+        ((fx= c 59)
+         (vec (if (fx> i start) (sub raw start i) "") nil))
+        ((fx= c 34) (aln-strip-loop raw (fx+ i 1) n t start))
+        ((fx= c 124)
+         (aln-strip-loop raw (scan-bar-sym-end raw (fx+ i 1) n) n nil start))
+        (t (aln-strip-loop raw (fx+ i 1) n nil start))))))
+
+;; Strips Alien ';' comments outside strings and skips content belonging to an open multi-line string.
+(def- aln-strip-line ((raw str) (in-str bool)) -> (vec any)
+  (let ((n (len raw)))
+    (if in-str
+      (let ((qend (scan-str-lit-end raw 0 n)))
+        (if (fx< qend 0)
+          (vec "" t)
+          (aln-strip-loop raw (fx+ qend 1) n nil (fx+ qend 1))))
+      (aln-strip-loop raw 0 n nil 0))))
+
+;; Tests whether byte offset target in an Alien code line lies inside a double-quoted string literal.
+(def- in-aln-str-at-p ((s str) (i i64) (target i64) (in-str bool)) -> bool
+  (if (fx>= i target)
+    in-str
+    (let ((c (byte s i)))
+      (cond
+        (in-str
+         (cond
+           ((fx= c 92) (in-aln-str-at-p s (fx+ i 2) target t))
+           ((fx= c 34) (in-aln-str-at-p s (fx+ i 1) target nil))
+           (t (in-aln-str-at-p s (fx+ i 1) target t))))
+        ((fx= c 34) (in-aln-str-at-p s (fx+ i 1) target t))
+        ((fx= c 124) (in-aln-str-at-p s (scan-bar-sym-end s (fx+ i 1) target) target nil))
+        (t (in-aln-str-at-p s (fx+ i 1) target nil))))))
+
+;; Finds the closing quote byte qch in a C/Lean literal starting at i, skipping backslash escapes.
+(def- scan-quoted-end ((raw str) (i i64) (n i64) (qch i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte raw i) 92) (scan-quoted-end raw (fx+ i 2) n qch))
+    ((fx= (byte raw i) qch) (fx+ i 1))
+    (t (scan-quoted-end raw (fx+ i 1) n qch))))
+
+;; Strips C /* ... */ block comments and // line comments while preserving string and char literals.
+(def- c-strip-loop ((raw str) (i i64) (n i64) (in-blk bool) (seg i64) (acc StrList)) -> (vec any)
+  (if (fx>= i n)
+    (let ((acc2 (if (and (not in-blk) (fx> i seg)) (cons (sub raw seg i) acc) acc)))
+      (vec (bytes-concat (reverse acc2)) in-blk))
+    (let ((c (byte raw i)))
+      (cond
+        (in-blk
+         (if (and (fx= c 42) (fx< (fx+ i 1) n) (fx= (byte raw (fx+ i 1)) 47))
+           (c-strip-loop raw (fx+ i 2) n nil (fx+ i 2) (cons " " acc))
+           (c-strip-loop raw (fx+ i 1) n t seg acc)))
+        ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte raw (fx+ i 1)) 47))
+         (let ((acc2 (if (fx> i seg) (cons (sub raw seg i) acc) acc)))
+           (vec (bytes-concat (reverse acc2)) nil)))
+        ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte raw (fx+ i 1)) 42))
+         (let ((acc2 (if (fx> i seg) (cons (sub raw seg i) acc) acc)))
+           (c-strip-loop raw (fx+ i 2) n t (fx+ i 2) acc2)))
+        ((or (fx= c 34) (fx= c 39))
+         (c-strip-loop raw (scan-quoted-end raw (fx+ i 1) n c) n nil seg acc))
+        (t (c-strip-loop raw (fx+ i 1) n nil seg acc))))))
+
+;; Strips nested Lean 4 /- ... -/ block comments and -- line comments, returning (code . next-depth).
+(def- lean-strip-loop ((raw str) (i i64) (n i64) (depth i64) (seg i64) (acc StrList)) -> (pair str i64)
+  (if (fx>= i n)
+    (let ((acc2 (if (and (fx= depth 0) (fx> i seg)) (cons (sub raw seg i) acc) acc)))
+      (cons (bytes-concat (reverse acc2)) depth))
+    (let ((c (byte raw i)))
+      (cond
+        ((fx> depth 0)
+         (cond
+           ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte raw (fx+ i 1)) 45))
+            (lean-strip-loop raw (fx+ i 2) n (fx+ depth 1) seg acc))
+           ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (byte raw (fx+ i 1)) 47))
+            (let ((nd (fx- depth 1)))
+              (lean-strip-loop raw (fx+ i 2) n nd (if (fx= nd 0) (fx+ i 2) seg)
+                (if (fx= nd 0) (cons " " acc) acc))))
+           (t (lean-strip-loop raw (fx+ i 1) n depth seg acc))))
+        ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (byte raw (fx+ i 1)) 45))
+         (let ((acc2 (if (fx> i seg) (cons (sub raw seg i) acc) acc)))
+           (cons (bytes-concat (reverse acc2)) 0)))
+        ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte raw (fx+ i 1)) 45))
+         (let ((acc2 (if (fx> i seg) (cons (sub raw seg i) acc) acc)))
+           (lean-strip-loop raw (fx+ i 2) n 1 (fx+ i 2) acc2)))
+        ((fx= c 34)
+         (lean-strip-loop raw (scan-quoted-end raw (fx+ i 1) n 34) n 0 seg acc))
+        (t (lean-strip-loop raw (fx+ i 1) n 0 seg acc))))))
+
+;; ===========================================================================
+;; Pure Core: Source File Symbol Indexing
+;; ===========================================================================
+
+;; Records a 1-based line number under key in the symbol index, skipping empty keys and duplicate lines.
+(def- idx-add ((idx SymIndex) (key str) (ln i64)) -> SymIndex
+  (if (fx= (len key) 0)
+    idx
+    (let ((prev (map-get-or idx key nil)))
+      (if (and (pairp prev) (fx= (car prev) ln))
+        idx
+        (put idx key (cons ln prev))))))
+
+;; Extracts the symbol defined by an Alien form after its keyword prefix (supporting parameterized heads).
+(def- extract-alien-def-sym ((s str) (kw-len i64)) -> str
+  (let* ((n (len s))
+         (i0 (skip-ws s kw-len n))
+         (i1 (if (and (fx< i0 n) (fx= (byte s i0) 40)) (skip-ws s (fx+ i0 1) n) i0)))
+    (if (fx>= i1 n) "" (sub s i1 (scan-alien-sym-end s i1 n)))))
+
+;; Matches any Alien top-level or module-level definition keyword at the start of s, returning its symbol or "".
+(def- match-alien-def-kw ((s str)) -> str
+  (cond
+    ((s/starts-with s "(def ") (extract-alien-def-sym s 5))
+    ((s/starts-with s "(def- ") (extract-alien-def-sym s 6))
+    ((s/starts-with s "(defun ") (extract-alien-def-sym s 7))
+    ((s/starts-with s "(defun-local ") (extract-alien-def-sym s 13))
+    ((s/starts-with s "(defmacro ") (extract-alien-def-sym s 10))
+    ((s/starts-with s "(struct ") (extract-alien-def-sym s 8))
+    ((s/starts-with s "(defstruct ") (extract-alien-def-sym s 11))
+    ((s/starts-with s "(data ") (extract-alien-def-sym s 6))
+    ((s/starts-with s "(type ") (extract-alien-def-sym s 6))
+    (t "")))
+
+;; Indexes Alien definitions on a line: indent <= 2 for unquoted forms, or any indent for quoted Alien-S forms.
+(def- index-alien-def ((trimmed str) (indent i64) (ln i64) (idx SymIndex)) -> SymIndex
+  (cond
+    ((and (fx> (len trimmed) 1) (fx= (byte trimmed 0) 39) (fx= (byte trimmed 1) 40))
+     (let ((sym (match-alien-def-kw (sub trimmed 1 (len trimmed)))))
+       (if (fx> (len sym) 0) (idx-add idx sym ln) idx)))
+    ((and (fx<= indent 2) (fx> (len trimmed) 1) (fx= (byte trimmed 0) 40))
+     (let ((sym (match-alien-def-kw trimmed)))
+       (if (fx> (len sym) 0) (idx-add idx sym ln) idx)))
+    (t idx)))
+
+;; Scans all occurrences of backtick-quoted stdlib forms (`defun-local, `defun, `def-, `def) on one line.
+(def- index-embed-forms-loop ((raw str) (pos i64) (n i64) (ln i64) (idx SymIndex)) -> SymIndex
+  (let ((hit (bytes-find-byte raw pos 96)))
+    (if (fx< hit 0)
+      idx
+      (let* ((next (fx+ hit 1))
+             (kw-len (cond
+                       ((string-eq-at raw next "defun-local ") 12)
+                       ((string-eq-at raw next "defun ") 6)
+                       ((string-eq-at raw next "def- ") 5)
+                       ((string-eq-at raw next "def ") 4)
+                       (t 0))))
+        (if (fx= kw-len 0)
+          (index-embed-forms-loop raw next n ln idx)
+          (let* ((s0 (skip-ws raw (fx+ next kw-len) n))
+                 (s1 (if (and (fx< s0 n) (fx= (byte raw s0) 40))
+                       (skip-ws raw (fx+ s0 1) n)
+                       s0))
+                 (e (scan-alien-sym-end raw s1 n))
+                 (idx2 (if (fx> e s1) (idx-add idx (sub raw s1 e) ln) idx)))
+            (index-embed-forms-loop raw (if (fx> e s1) e next) n ln idx2)))))))
+
+;; Scans all occurrences of needle outside Alien string literals followed by a double-quoted name.
+(def- index-quoted-needle-loop ((raw str) (pos i64) (n i64) (needle str) (nlen i64) (prefix str) (ln i64) (idx SymIndex)) -> SymIndex
+  (let ((hit (string-find raw needle pos)))
+    (cond
+      ((fx< hit 0) idx)
+      ((in-aln-str-at-p raw 0 hit nil)
+       (index-quoted-needle-loop raw (fx+ hit 1) n needle nlen prefix ln idx))
+      (t
+       (let* ((qstart (fx+ hit nlen))
+              (qend (bytes-find-byte raw qstart 34)))
+         (if (fx< qend 0)
+           idx
+           (let* ((name (sub raw qstart qend))
+                  (idx2 (if (fx> (len name) 0)
+                          (idx-add idx (if (fx> (len prefix) 0) (cat prefix name) name) ln)
+                          idx)))
+             (index-quoted-needle-loop raw (fx+ qend 1) n needle nlen prefix ln idx2))))))))
+
+;; Scans all (xa-rt-data-* "<lbl>" ["<str>"]) declarations outside strings, indexing label and cstr alias.
+(def- index-rt-data-loop ((raw str) (pos i64) (n i64) (ln i64) (idx SymIndex)) -> SymIndex
+  (let ((hit (string-find raw "(xa-rt-data-" pos)))
+    (cond
+      ((fx< hit 0) idx)
+      ((in-aln-str-at-p raw 0 hit nil)
+       (index-rt-data-loop raw (fx+ hit 1) n ln idx))
+      (t
+       (let* ((sp (bytes-find-byte raw (fx+ hit 12) 32))
+              (q1 (if (fx>= sp 0) (bytes-find-byte raw (fx+ sp 1) 34) -1)))
+         (if (fx< q1 0)
+           idx
+           (let ((q1e (bytes-find-byte raw (fx+ q1 1) 34)))
+             (if (fx< q1e 0)
+               idx
+               (let* ((lbl (sub raw (fx+ q1 1) q1e))
+                      (idx1 (idx-add idx lbl ln))
+                      (after (skip-ws raw (fx+ q1e 1) n))
+                      (idx2 (if (and (fx< after n) (fx= (byte raw after) 34))
+                              (let ((q2e (bytes-find-byte raw (fx+ after 1) 34)))
+                                (if (fx> q2e (fx+ after 1))
+                                  (let ((cstr (sub raw (fx+ after 1) q2e)))
+                                    (idx-add (idx-add idx1 cstr ln) (underscored cstr) ln))
+                                  idx1))
+                              idx1)))
+                 (index-rt-data-loop raw (fx+ q1e 1) n ln idx2))))))))))
+
+;; Scans a line for a Lean Invariant <N>: header (may appear inside -- or /- ... -/ comments).
+(def- index-lean-invariant ((txt str) (ln i64) (idx SymIndex)) -> SymIndex
+  (let ((inv-hit (string-find txt "Invariant " 0)))
+    (if (fx>= inv-hit 0)
+      (let* ((d0 (skip-ws txt (fx+ inv-hit 10) (len txt)))
+             (d1 (scan-digits-end txt d0 (len txt))))
+        (if (and (fx> d1 d0) (fx< d1 (len txt)) (fx= (byte txt d1) 58))
+          (idx-add idx (cat "inv:" (sub txt d0 d1)) ln)
+          idx))
+      idx)))
+
+;; Indexes Lean 4 declaration keywords and constructor lines on comment-stripped Lean code text.
+(def- index-lean-decl ((txt str) (ln i64) (idx SymIndex)) -> SymIndex
+  (let* ((s (s/trim-left txt))
+         (n (len s))
+         (kw-len (cond
+                   ((s/starts-with s "private theorem ") 16)
+                   ((s/starts-with s "@[simp] theorem ") 16)
+                   ((s/starts-with s "theorem ") 8)
+                   ((s/starts-with s "@[simp] def ") 12)
+                   ((s/starts-with s "def ") 4)
+                   ((s/starts-with s "inductive ") 10)
+                   ((s/starts-with s "structure ") 10)
+                   ((s/starts-with s "abbrev ") 7)
+                   ((s/starts-with s "opaque ") 7)
+                   ((s/starts-with s "namespace ") 10)
+                   (t 0)))
+         (idx1 (if (fx> kw-len 0)
+                 (let* ((i0 (skip-ws s kw-len n))
+                        (e (scan-lean-ident-end s i0 n)))
+                   (if (fx> e i0) (idx-add idx (sub s i0 e) ln) idx))
+                 idx)))
+    (if (and (fx> n 2) (fx= (byte s 0) 124))
+      (let* ((i0 (skip-ws s 1 n))
+             (e (scan-ident-end s i0 n))
+             (after (skip-ws s e n)))
+        (if (and (fx> e i0) (fx< after n) (fx= (byte s after) 58))
+          (idx-add idx1 (cat "ctor:" (sub s i0 e)) ln)
+          idx1))
+      idx1)))
+
+;; Indexes Python/Go/JS renderer helper templates ("def name(", "func name(", "function name(").
+(def- index-render-tmpl ((s str) (ln i64) (idx SymIndex)) -> SymIndex
+  (let* ((n (len s))
+         (kw-len (cond
+                   ((s/starts-with s "def ") 4)
+                   ((s/starts-with s "func ") 5)
+                   ((s/starts-with s "function ") 9)
+                   (t 0))))
+    (if (fx= kw-len 0)
+      idx
+      (let* ((i0 (skip-ws s kw-len n))
+             (e (scan-ident-end s i0 n))
+             (after (skip-ws s e n)))
+        (if (and (fx> e i0) (fx< after n) (fx= (byte s after) 40))
+          (idx-add idx (sub s i0 e) ln)
+          idx)))))
+
+;; Finds the closing double-quote of an Alien string literal starting at i, skipping escaped bytes.
+(def- scan-str-lit-end ((raw str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte raw i) 92) (scan-str-lit-end raw (fx+ i 2) n))
+    ((fx= (byte raw i) 34) i)
+    (t (scan-str-lit-end raw (fx+ i 1) n))))
+
+;; Extracts double-quoted strings in generator files (xa_lean/xa_opt/xa_render) to index template decls.
+(def- index-quoted-templates-loop ((raw str) (pos i64) (n i64) (ln i64) (tmpl-mode sym) (idx SymIndex)) -> SymIndex
+  (let ((q0 (bytes-find-byte raw pos 34)))
+    (if (fx< q0 0)
+      idx
+      (let ((q1 (scan-str-lit-end raw (fx+ q0 1) n)))
+        (if (fx< q1 0)
+          idx
+          (let* ((qs (sub raw (fx+ q0 1) q1))
+                 (idx2 (cond
+                         ((eq tmpl-mode 'lean)
+                          (index-lean-invariant qs ln (index-lean-decl qs ln idx)))
+                         ((eq tmpl-mode 'render)
+                          (index-render-tmpl (s/trim-left qs) ln idx))
+                         (t idx))))
+            (index-quoted-templates-loop raw (fx+ q1 1) n ln tmpl-mode idx2)))))))
+
+;; Tests whether an identifier is a C keyword that should not be indexed as a function name.
+(def- c-keyword-p ((name str)) -> bool
+  (or (equal name "if")
+      (equal name "for")
+      (equal name "while")
+      (equal name "switch")
+      (equal name "return")
+      (equal name "sizeof")
+      (equal name "typedef")
+      (equal name "struct")
+      (equal name "enum")
+      (equal name "union")
+      (equal name "else")))
+
+;; Walks backward from index i to skip spaces before a C function's opening parenthesis.
+(def- rskip-ws ((raw str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((ws-byte-p (byte raw i)) (rskip-ws raw (fx- i 1)))
+    (t i)))
+
+;; Walks backward over C identifier bytes to locate the start offset of a function name.
+(def- rscan-ident-start ((raw str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) 0)
+    ((ident-byte-p (byte raw i)) (rscan-ident-start raw (fx- i 1)))
+    (t (fx+ i 1))))
+
+;; Indexes top-level C function definitions and #define macros on a comment-stripped C line.
+(def- index-c-line ((code str) (ln i64) (idx SymIndex)) -> SymIndex
+  (let ((n (len code)))
+    (if (fx= n 0)
+      idx
+      (let ((b0 (byte code 0)))
+        (cond
+          ((s/starts-with code "#define ")
+           (let* ((i0 (skip-ws code 8 n))
+                  (e (scan-ident-end code i0 n)))
+             (if (fx> e i0) (idx-add idx (sub code i0 e) ln) idx)))
+          ((or (ws-byte-p b0) (fx= b0 35) (fx= b0 47) (fx= b0 42) (fx= b0 123) (fx= b0 125))
+           idx)
+          (t
+           (let ((lp (bytes-find-byte code 0 40)))
+             (if (fx<= lp 0)
+               idx
+               (let* ((tr (s/trim-right code))
+                      (trn (len tr)))
+                 (if (and (fx> trn 0) (fx= (byte tr (fx- trn 1)) 59))
+                   idx
+                   (let* ((end-i (rskip-ws code (fx- lp 1)))
+                          (start-i (if (fx>= end-i 0) (rscan-ident-start code end-i) 1)))
+                     (if (and (fx>= end-i start-i) (not (digit-byte-p (byte code start-i))))
+                       (let ((name (sub code start-i (fx+ end-i 1))))
+                         (if (c-keyword-p name) idx (idx-add idx name ln)))
+                       idx))))))))))))
+
+;; Indexes runtime, special-form, data, and generator-only template markers on a stripped Alien line.
+(def- index-aln-quoted-forms ((code str) (n i64) (ln i64) (tmpl-mode sym) (idx SymIndex)) -> SymIndex
+  (let* ((i1 (index-quoted-needle-loop code 0 n "(routine \"" 10 "" ln idx))
+         (i2 (index-quoted-needle-loop code 0 n "(entry \"" 8 "" ln i1))
+         (i3 (index-quoted-needle-loop code 0 n "(label \"" 8 "" ln i2))
+         (i4 (index-quoted-needle-loop code 0 n "(list 'label \"" 14 "" ln i3))
+         (i5 (index-quoted-needle-loop code 0 n "(list 'lbl \"" 12 "" ln i4))
+         (i6 (index-quoted-needle-loop code 0 n "(list \"rt_" 7 "" ln i5))
+         (i7 (index-quoted-needle-loop code 0 n "(equal lbl \"" 12 "" ln i6))
+         (i8 (index-quoted-needle-loop code 0 n "(equal hn \"" 11 "form:" ln i7))
+         (i9 (index-quoted-needle-loop code 0 n "(equal fn-name \"" 16 "form:" ln i8))
+         (i10 (index-rt-data-loop code 0 n ln i9)))
+    (if (eq tmpl-mode 'none)
+      i10
+      (index-quoted-templates-loop code 0 n ln tmpl-mode i10))))
+
+;; Indexes one comment-stripped Alien line, skipping comment-only lines and quote-free lines fast.
+(def- index-aln-line ((code str) (started-in-str bool) (ln i64) (tmpl-mode sym) (idx SymIndex)) -> SymIndex
+  (let* ((n (len code))
+         (indent (skip-ws code 0 n)))
+    (if (fx>= indent n)
+      idx
+      (let* ((trimmed (if (fx= indent 0) code (sub code indent n)))
+             (idx1 (if started-in-str idx (index-alien-def trimmed indent ln idx)))
+             (idx2 (if (fx>= (bytes-find-byte code indent 96) 0)
+                     (index-embed-forms-loop code indent n ln idx1)
+                     idx1)))
+        (if (fx>= (bytes-find-byte code indent 34) 0)
+          (index-aln-quoted-forms code n ln tmpl-mode idx2)
+          idx2)))))
+
+;; Tail-recursively indexes all lines of a source file with stateful multi-line comment/string tracking.
+(def- index-source-loop ((lines StrList) (ln i64) (kind sym) (tmpl-mode sym) (stop-gen bool)
+                         state (idx SymIndex)) -> FileIdxEntry
+  (if (null lines)
+    (cons idx (fx- ln 1))
+    (let ((raw (car lines)))
+      (cond
+        ((and stop-gen (s/starts-with (s/trim-left raw) ";; ==== BEGIN GENERATED"))
+         (cons idx (fx+ (fx- ln 1) (length lines))))
+        ((eq kind 'lean)
+         (let* ((idx0 (index-lean-invariant raw ln idx))
+                (st (lean-strip-loop raw 0 (len raw) state 0 nil))
+                (idx1 (index-lean-decl (car st) ln idx0)))
+           (index-source-loop (cdr lines) (fx+ ln 1) kind tmpl-mode stop-gen (cdr st) idx1)))
+        ((eq kind 'c)
+         (let* ((st (c-strip-loop raw 0 (len raw) state 0 nil))
+                (idx1 (if state idx (index-c-line (at st 0) ln idx))))
+           (index-source-loop (cdr lines) (fx+ ln 1) kind tmpl-mode stop-gen (at st 1) idx1)))
+        (t
+         (let* ((st (aln-strip-line raw state))
+                (idx1 (index-aln-line (at st 0) state ln tmpl-mode idx)))
+           (index-source-loop (cdr lines) (fx+ ln 1) kind tmpl-mode stop-gen (at st 1) idx1)))))))
+
+;; Classifies a source file extension into 'lean, 'c, or 'aln for symbol indexing.
+(def- source-file-kind ((rel-path str)) -> sym
+  (cond
+    ((s/ends-with rel-path ".lean") 'lean)
+    ((or (s/ends-with rel-path ".c") (s/ends-with rel-path ".h")) 'c)
+    (t 'aln)))
+
+;; Classifies whether an Alien file is a Lean or renderer template generator ('lean, 'render, or 'none).
+(def- aln-template-mode ((rel-path str)) -> sym
+  (cond
+    ((or (equal rel-path "tools/xa_lean.aln")
+         (s/ends-with rel-path "/xa_lean.aln")
+         (equal rel-path "tools/xa_opt.aln")
+         (s/ends-with rel-path "/xa_opt.aln"))
+     'lean)
+    ((or (equal rel-path "tools/xa_render.aln") (s/ends-with rel-path "/xa_render.aln"))
+     'render)
+    (t 'none)))
+
+;; Builds the complete symbol-to-lines index and total line count for a source file.
+(def- index-source-file ((rel-path str) (content str)) -> FileIdxEntry
+  (let* ((stop-gen (or (equal rel-path "src/xa_rt_prims.aln")
+                       (s/ends-with rel-path "/xa_rt_prims.aln")))
+         (kind (source-file-kind rel-path))
+         (tmpl-mode (if (eq kind 'aln) (aln-template-mode rel-path) 'none))
+         (init-state (if (eq kind 'lean) 0 nil)))
+    (index-source-loop (s/split-lines content) 1 kind tmpl-mode stop-gen init-state (map))))
+
+;; ===========================================================================
+;; Pure Core: Symbol Normalization, Alias Table & Candidate Selection
+;; ===========================================================================
+
+;; Returns the builtin-to-runtime alias map for operators and 1-token defaults.
+(def- builtin-alias-map () -> AliasMap
+  (let* ((m0 (map))
+         (m1 (put (put (put (put (put (put (put (put m0 "+" "rt_b_add") "-" "rt_b_sub") "*" "rt_b_mul") "/" "rt_div2")
+                          "mod" "rt_mod2") "<" "rt_b_lt") ">" "rt_b_gt") "<=" "rt_b_le"))
+         (m2 (put (put (put (put (put (put (put (put m1 ">=" "rt_b_ge") "=" "rt_b_num_eq")
+                          "cat" "rt_b_string_append") "byte" "rt_b_char_code_at")
+                          "sub" "rt_b_substring") "get" "rt_b_map_get")
+                          "has" "rt_b_map_has") "del" "rt_b_map_del"))
+         (m3 (put (put (put (put (put (put (put (put m2 "fx+" "rt_b_fx_add") "fx-" "rt_b_fx_sub")
+                          "fx*" "rt_b_fx_mul") "fx/" "rt_b_fx_div")
+                          "fxmod" "rt_b_fx_mod") "fx<" "rt_b_fx_lt")
+                          "fx>" "rt_b_fx_gt") "fx<=" "rt_b_fx_le"))
+         (m4 (put (put (put (put (put (put (put (put m3 "fx>=" "rt_b_fx_ge") "fx=" "rt_b_fx_eq")
+                          "f64+" "rt_b_f64_add") "f64-" "rt_b_f64_sub")
+                          "f64*" "rt_b_f64_mul") "f64/" "rt_b_f64_div")
+                          "f64<" "rt_b_f64_lt") "f64>" "rt_b_f64_gt"))
+         (m5 (put (put (put (put (put m4 "f64=" "rt_b_f64_eq") "f64sqrt" "rt_b_f64_sqrt")
+                          "f64->int" "rt_b_f64_to_int") "f64->str" "rt_b_f64_to_str")
+                          "xa-write-elf-raw" "rt_b_write_elf_raw")))
+    m5))
+
+;; Strips balanced wrapping backticks and surrounding whitespace from a Markdown link label.
+(def- strip-backticks ((txt str)) -> str
+  (let* ((t1 (s/trim txt))
+         (n (len t1)))
+    (if (and (fx>= n 2) (fx= (byte t1 0) 96) (fx= (byte t1 (fx- n 1)) 96))
+      (strip-backticks (sub t1 1 (fx- n 1)))
+      t1)))
+
+;; Extracts the canonical lookup symbol key from a Markdown link label.
+(def- extract-sym ((label str)) -> str
+  (let ((s (strip-backticks label)))
+    (cond
+      ((and (s/starts-with s "Lean 4 Invariant ") (s/digits-p (sub s 17 (len s))))
+       (cat "inv:" (sub s 17 (len s))))
+      ((and (s/starts-with s "Invariant ") (s/digits-p (sub s 10 (len s))))
+       (cat "inv:" (sub s 10 (len s))))
+      ((equal s "#(...)") "form:__xa_vec_lit")
+      ((s/starts-with s "AVal.") (cat "ctor:" (sub s 5 (len s))))
+      ((and (fx> (len s) 1) (fx= (byte s 0) 40))
+       (let ((dsym (match-alien-def-kw s))) (if (fx> (len dsym) 0) dsym s)))
+      (t s))))
+
+;; Prepends all elements of src onto dst in O(|src|) time without allocation overhead.
+(def- prepend-ints ((src IntList) (dst IntList)) -> IntList
+  (if (null src) dst (prepend-ints (cdr src) (cons (car src) dst))))
+
+;; Collects all candidate line numbers across indexed keys beginning with wildcard prefix pfx.
+(def- collect-prefix-lines ((keys StrList) (idx SymIndex) (pfx str) (acc IntList)) -> IntList
+  (if (null keys)
+    acc
+    (let ((k (car keys)))
+      (if (s/starts-with k pfx)
+        (collect-prefix-lines (cdr keys) idx pfx (prepend-ints (get idx k) acc))
+        (collect-prefix-lines (cdr keys) idx pfx acc)))))
+
+;; Looks up candidate line numbers for sym in idx using the 5-tier priority cascade.
+(def- lookup-symbol-lines ((idx SymIndex) (aliases AliasMap) (sym str)) -> IntList
+  (let ((c1 (map-get-or idx sym nil)))
+    (if (not (null c1))
+      c1
+      (let* ((al (map-get-or aliases sym nil))
+             (c2 (if (null al) nil (map-get-or idx al nil))))
+        (if (not (null c2))
+          c2
+          (let ((c3 (map-get-or idx (cat "rt_b_" (underscored sym)) nil)))
+            (if (not (null c3))
+              c3
+              (let ((c4 (map-get-or idx (cat "form:" sym) nil)))
+                (cond
+                  ((not (null c4)) c4)
+                  ((and (fx> (len sym) 2)
+                        (or (s/ends-with sym "_*") (s/ends-with sym "-*")))
+                   (collect-prefix-lines (map-keys idx) idx (sub sym 0 (fx- (len sym) 1)) nil))
+                  (t nil))))))))))
+
+;; Returns t iff sym looks like a path-labeled source link (contains '/' and a source extension).
+(def- path-labeled-sym-p ((sym str)) -> bool
+  (and (fx>= (bytes-find-byte sym 0 47) 0)
+       (or (s/ends-with sym ".aln")
+           (s/ends-with sym ".lean")
+           (s/ends-with sym ".c")
+           (s/ends-with sym ".h")
+           (s/ends-with sym ".sh"))))
+
+;; Tests whether integer target appears in an IntList.
+(def- int-member-p ((target i64) (xs IntList)) -> bool
+  (cond
+    ((null xs) nil)
+    ((fx= (car xs) target) t)
+    (t (int-member-p target (cdr xs)))))
+
+;; Scans remaining candidates to find the line closest to old-ln (tie-breaking on smaller line number).
+(def- nearest-line-loop ((xs IntList) (old-ln i64) (best i64) (best-dist i64)) -> i64
+  (if (null xs)
+    best
+    (let* ((c (car xs))
+           (d (abs-diff c old-ln)))
+      (if (or (fx< d best-dist) (and (fx= d best-dist) (fx< c best)))
+        (nearest-line-loop (cdr xs) old-ln c d)
+        (nearest-line-loop (cdr xs) old-ln best best-dist)))))
+
+;; Selects old-ln if present in candidates, otherwise the candidate closest to old-ln (smaller tie-break).
+(def- select-nearest-line ((cands IntList) (old-ln i64)) -> i64
+  (if (int-member-p old-ln cands)
+    old-ln
+    (let ((c0 (car cands))) (nearest-line-loop (cdr cands) old-ln c0 (abs-diff c0 old-ln)))))
+
+;; ===========================================================================
+;; Pure Core: Line Rewriting & Path Resolution
+;; ===========================================================================
+
+;; Rebuilds a single line by applying ascending non-overlapping #(start end replacement) edits.
+(def- apply-edits-loop ((line str) (pos i64) (n i64) (edits EditList) (acc StrList)) -> str
+  (if (null edits)
+    (let ((tail (if (fx< pos n) (cons (sub line pos n) acc) acc)))
+      (bytes-concat (reverse tail)))
+    (let* ((ed (car edits))
+           (st (at ed 0))
+           (en (at ed 1))
+           (rep (at ed 2))
+           (acc1 (if (fx> st pos) (cons (sub line pos st) acc) acc)))
+      (apply-edits-loop line en n (cdr edits) (cons rep acc1)))))
+
+;; Applies ordered non-overlapping edits to a Markdown line, returning it unchanged if edits is nil.
+(def- apply-line-rewrites ((line str) (edits EditList)) -> str
+  (if (null edits) line (apply-edits-loop line 0 (len line) edits nil)))
+
+;; Resolves a relative link file path against doc-rel lexically, returning (ok . rel) or (err . msg).
+(def- resolve-doc-rel ((doc-rel str) (fp str)) -> (pair sym str)
+  (cond
+    ((fx= (len fp) 0) (cons 'ok doc-rel))
+    ((path/has-nul-p fp) (cons 'err "link path contains NUL byte"))
+    ((fx= (byte fp 0) 47) (cons 'err (cat "absolute link path escapes repo root: " fp)))
+    (t
+     (let* ((doc-dir (sh/dirname doc-rel))
+            (joined (if (equal doc-dir ".") fp (cat doc-dir "/" fp)))
+            (norm (path/normalize-lexical joined)))
+       (if (or (equal norm "..") (s/starts-with norm "../"))
+         (cons 'err (cat "link path escapes repo root: " fp))
+         (cons 'ok norm))))))
+
+;; Rejoins modified lines using the original file's EOL string and trailing-newline presence.
+(def- rejoin-lines ((lines StrList) (eol str) (had-nl bool)) -> str
+  (let ((body (string-join lines eol))) (if had-nl (cat body eol) body)))
+
+;; Formats a rewritten #L<start> or #L<start>-L<end> target preserving original file path and query.
+(def- format-line-target ((fp str) (start-ln i64) end-ln) -> str
+  (if (null end-ln)
+    (cat fp "#L" (str start-ln))
+    (cat fp "#L" (str start-ln) "-L" (str end-ln))))
+
+;; ===========================================================================
+;; Imperative Shell: Repo Discovery, Caching & Safe Atomic I/O
+;; ===========================================================================
+
+;; Checks whether dir looks like the Alien repository root (contains README.md and docs/).
+(def- repo-root-p ((dir str)) -> bool !fs-ro
+  (and (sh/file-p (sh/path-join dir "README.md")) (sh/dir-p (sh/path-join dir "docs"))))
+
+;; Walks upward from dir looking for README.md + docs/, returning the matching dir or nil.
+(def- walk-up-root (dir) !fs-ro
+  (cond
+    ((or (null dir) (not (stringp dir)) (fx= (len dir) 0)) nil)
+    ((repo-root-p dir) dir)
+    (t
+     (let ((par (sh/dirname dir))) (if (equal par dir) nil (walk-up-root par))))))
+
+;; Resolves the parent directory of ALIEN_SCRIPT_PATH via exp.fs_safe/realpath-m, or nil if unset.
+(def- script-parent-dir () (!fs-ro !exec !try)
+  (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
+    (if (and (stringp sp) (fx> (len sp) 0))
+      (let ((rp (fs/realpath-m sp))) (sh/dirname (if (car rp) (cdr rp) sp)))
+      nil)))
+
+;; Resolves the parent directory of argv[0] via exp.fs_safe/realpath-m, or nil if unavailable.
+(def- argv0-parent-dir () (!io !fs-ro !try)
+  (let ((a0 (car (sys-argv))))
+    (if (and (stringp a0) (fx> (len a0) 0))
+      (let ((rp (fs/realpath-m a0))) (sh/dirname (if (car rp) (cdr rp) a0)))
+      nil)))
+
+;; Auto-detects the default repository root walking up from CWD, ALIEN_SCRIPT_PATH, then argv[0].
+(def- find-default-root () -> str (!io !fs-ro !exec !try)
+  (let* ((cw (sys-getcwd))
+         (r1 (walk-up-root cw))
+         (r2 (if (null r1) (walk-up-root (script-parent-dir)) r1))
+         (r3 (if (null r2) (walk-up-root (argv0-parent-dir)) r2)))
+    (if (not (null r3)) r3 cw)))
+
+;; Checks that doc-rel is a real non-symlink file inside root whose canonical path matches raw path.
+(def- verify-direct-doc ((root str) (doc-rel str)) -> (pair sym str) (!fs-ro !try)
+  (let* ((raw-path (path/normalize-lexical (sh/path-join root doc-rel)))
+         (canon-r (fs/resolve-canonical root doc-rel)))
+    (cond
+      ((fs/symlink-p raw-path) (cons 'err (cat "refusing symlinked documentation file: " doc-rel)))
+      ((null (car canon-r))
+       (cons 'err (cat "refusing unsafe documentation path '" doc-rel "': " (cdr canon-r))))
+      ((not (equal (cdr canon-r) raw-path))
+       (cons 'err (cat "refusing documentation path traversing symlink: " doc-rel)))
+      (t (cons 'ok raw-path)))))
+
+;; Filters a sys-readdir listing of docs/ to sorted regular *.md paths, failing closed on any symlink.
+(def- collect-docs-md-loop ((root str) (ents StrList) (docs-dir str) (acc StrList)) -> (vec any) (!fs-ro !try)
+  (if (null ents)
+    (vec 'ok (s/sort-strings acc))
+    (let ((e (car ents)))
+      (if (and (s/ends-with e ".md") (not (s/starts-with e ".")))
+        (let* ((rel (cat "docs/" e))
+               (raw-p (sh/path-join docs-dir e)))
+          (cond
+            ((fs/symlink-p raw-p)
+             (vec 'err (cat "refusing symlinked documentation file: " rel)))
+            ((sh/file-p raw-p)
+             (let ((vr (verify-direct-doc root rel)))
+               (if (eq (car vr) 'ok)
+                 (collect-docs-md-loop root (cdr ents) docs-dir (cons rel acc))
+                 (vec 'err (cdr vr)))))
+            (t (collect-docs-md-loop root (cdr ents) docs-dir acc))))
+        (collect-docs-md-loop root (cdr ents) docs-dir acc)))))
+
+;; Appends an optional top-level doc file if present on disk, failing closed if it is a symlink.
+(def- maybe-add-doc ((root str) (rel str) (docs StrList)) -> (vec any) (!fs-ro !try)
+  (let ((raw-p (path/normalize-lexical (sh/path-join root rel))))
+    (cond
+      ((fs/symlink-p raw-p) (vec 'err (cat "refusing symlinked documentation file: " rel)))
+      ((sh/file-p raw-p)
+       (let ((vr (verify-direct-doc root rel)))
+         (if (eq (car vr) 'ok) (vec 'ok (cons rel docs)) (vec 'err (cdr vr)))))
+      (t (vec 'ok docs)))))
+
+;; Discovers all target documentation files under root in deterministic order, refusing symlinks.
+(def- discover-doc-files ((root str)) -> (vec any) (!fs-ro !try)
+  (let* ((docs-dir (path/normalize-lexical (sh/path-join root "docs")))
+         (docs-cr (fs/resolve-canonical root "docs")))
+    (cond
+      ((fs/symlink-p docs-dir) (vec 'err "refusing symlinked docs/ directory"))
+      ((and (sh/dir-p docs-dir) (or (null (car docs-cr)) (not (equal (cdr docs-cr) docs-dir))))
+       (vec 'err "refusing docs/ directory traversing symlink"))
+      (t
+       (let* ((doc-ents (if (sh/dir-p docs-dir) (sys-readdir docs-dir) nil))
+              (dr (if (null doc-ents) (vec 'ok nil) (collect-docs-md-loop root doc-ents docs-dir nil))))
+         (if (not (eq (at dr 0) 'ok))
+           dr
+           (let* ((sr-dir (path/normalize-lexical (sh/path-join root "src_rendered")))
+                  (r3 (if (fs/symlink-p sr-dir)
+                        dr
+                        (maybe-add-doc root "src_rendered/README.md" (at dr 1)))))
+             (if (not (eq (at r3 0) 'ok))
+               r3
+               (let ((r2 (maybe-add-doc root "AGENTS.md" (at r3 1))))
+                 (if (not (eq (at r2 0) 'ok))
+                   r2
+                   (maybe-add-doc root "README.md" (at r2 1))))))))))))
+
+;; Loads and caches the symbol index for a source file, returning #(ok-p entry-or-err new-cache).
+(def- get-source-index ((rel str) (abs-path str) (cache FileIdxCache)) -> (vec any) (!fs-ro !try)
+  (if (has cache rel)
+    (vec t (get cache rel) cache)
+    (let ((raw (sh/read-file-or abs-path nil)))
+      (if (null raw)
+        (vec nil (cat "failed to read source file: " rel) cache)
+        (let ((entry (index-source-file rel raw))) (vec t entry (put cache rel entry)))))))
+
+;; Loads and caches the GFM anchor slug set for a Markdown file, returning #(ok-p slugs-or-err new-cache).
+(def- get-md-slugs ((rel str) (abs-path str) (cache SlugCache)) -> (vec any) (!fs-ro !try)
+  (if (has cache rel)
+    (vec t (get cache rel) cache)
+    (let ((raw (sh/read-file-or abs-path nil)))
+      (if (null raw)
+        (vec nil (cat "failed to read Markdown file: " rel) cache)
+        (let ((slugs (index-md-anchors raw))) (vec t slugs (put cache rel slugs)))))))
+
+;; Validates a resolved #L<start> or #L<start>-L<end> link against sym-idx and nlines.
+(def- check-source-line-link ((loc str) (lbl str) (tgt str) (fp str) (rel str) (in-bench bool)
+                              (tstart i64) (tend i64) (old-start i64) old-end
+                              (sym-idx SymIndex) (nlines i64) (aliases AliasMap)
+                              (idx-cache FileIdxCache) (slug-cache SlugCache)
+                              (edits-rev EditList) (errs-rev StrList)
+                              (drifts-rev StrList) (bench-drifts-rev StrList)) -> (vec any)
+  (let* ((sym (extract-sym lbl))
+         (cands (lookup-symbol-lines sym-idx aliases sym)))
+    (cond
+      ((not (null cands))
+       (let ((best (select-nearest-line cands old-start)))
+         (if (fx= best old-start)
+           (if (and (not (null old-end)) (fx> old-end nlines))
+             (vec idx-cache slug-cache edits-rev
+                  (cons (cat "[ERROR] " loc ": line range end #L" (str old-end) " out of bounds (1.." (str nlines) ") in " rel) errs-rev)
+                  drifts-rev bench-drifts-rev)
+             (vec idx-cache slug-cache edits-rev errs-rev drifts-rev bench-drifts-rev))
+           (let ((new-end (if (null old-end) nil (fx+ best (fx- old-end old-start)))))
+             (if (and (not (null new-end)) (fx> new-end nlines))
+               (vec idx-cache slug-cache edits-rev
+                    (cons (cat "[ERROR] " loc ": shifted line range #L" (str best) "-L" (str new-end) " exceeds " rel " (" (str nlines) " lines)") errs-rev)
+                    drifts-rev bench-drifts-rev)
+               (let ((new-tgt (format-line-target fp best new-end)))
+                 (if in-bench
+                   (vec idx-cache slug-cache edits-rev errs-rev drifts-rev
+                        (cons (cat "[DRIFT] " loc ": [" lbl "](" tgt ") -> " new-tgt " (inside BENCH block; not rewritten)") bench-drifts-rev))
+                   (vec idx-cache slug-cache
+                        (cons (vec tstart tend new-tgt) edits-rev)
+                        errs-rev
+                        (cons (cat "[DRIFT] " loc ": [" lbl "](" tgt ") -> " new-tgt) drifts-rev)
+                        bench-drifts-rev))))))))
+      ((path-labeled-sym-p sym)
+       (let ((hi (if (null old-end) old-start old-end)))
+         (if (and (fx>= old-start 1) (fx<= hi nlines))
+           (vec idx-cache slug-cache edits-rev errs-rev drifts-rev bench-drifts-rev)
+           (vec idx-cache slug-cache edits-rev
+                (cons (cat "[ERROR] " loc ": line #L" (str hi) " out of bounds (1.." (str nlines) ") in " rel) errs-rev)
+                drifts-rev bench-drifts-rev))))
+      (t
+       (vec idx-cache slug-cache edits-rev
+            (cons (cat "[ERROR] " loc ": unresolved symbol '" sym "' in " rel " (link: [" lbl "](" tgt "))") errs-rev)
+            drifts-rev bench-drifts-rev)))))
+
+;; Validates and optionally queues a rewrite for one local Markdown link on a line.
+;; Returns #(idx-cache slug-cache edits-rev errs-rev drifts-rev bench-drifts-rev).
+(def- check-one-link ((root str) (doc-rel str) (ln i64) (in-bench bool) (link LinkSpan)
+                      (aliases AliasMap) (idx-cache FileIdxCache) (slug-cache SlugCache)
+                      (edits-rev EditList) (errs-rev StrList) (drifts-rev StrList)
+                      (bench-drifts-rev StrList)) -> (vec any) (!fs-ro !try)
+  (let* ((lbl (at link 0))
+         (tgt (at link 1))
+         (tstart (at link 2))
+         (tend (at link 3))
+         (loc (cat doc-rel ":" (str ln)))
+         (sp (split-target tgt))
+         (fp-raw (car sp))
+         (frag (cdr sp))
+         (fp-noq (car (split-query fp-raw)))
+         (fp-clean (unescape-md-path fp-noq))
+         (want-dir (and (fx> (len fp-clean) 0) (fx= (byte fp-clean (fx- (len fp-clean) 1)) 47)))
+         (rel-r (resolve-doc-rel doc-rel fp-clean)))
+    (if (not (eq (car rel-r) 'ok))
+      (vec idx-cache slug-cache edits-rev
+           (cons (cat "[ERROR] " loc ": " (cdr rel-r) " in [" lbl "](" tgt ")") errs-rev)
+           drifts-rev bench-drifts-rev)
+      (let* ((rel (cdr rel-r))
+             (canon-r (fs/resolve-canonical root rel)))
+        (if (null (car canon-r))
+          (vec idx-cache slug-cache edits-rev
+               (cons (cat "[ERROR] " loc ": " (cdr canon-r) " in [" lbl "](" tgt ")") errs-rev)
+               drifts-rev bench-drifts-rev)
+          (let ((canon (cdr canon-r)))
+            (cond
+              ((not (sh/exists-p canon))
+               (vec idx-cache slug-cache edits-rev
+                    (cons (cat "[ERROR] " loc ": missing target '" rel "' in [" lbl "](" tgt ")") errs-rev)
+                    drifts-rev bench-drifts-rev))
+              ((and want-dir (not (sh/dir-p canon)))
+               (vec idx-cache slug-cache edits-rev
+                    (cons (cat "[ERROR] " loc ": trailing slash on non-directory '" rel "' in [" lbl "](" tgt ")") errs-rev)
+                    drifts-rev bench-drifts-rev))
+              ((null frag)
+               (vec idx-cache slug-cache edits-rev errs-rev drifts-rev bench-drifts-rev))
+              ((fx= (len frag) 0)
+               (vec idx-cache slug-cache edits-rev
+                    (cons (cat "[ERROR] " loc ": empty fragment in [" lbl "](" tgt ")") errs-rev)
+                    drifts-rev bench-drifts-rev))
+              ((not (sh/file-p canon))
+               (vec idx-cache slug-cache edits-rev
+                    (cons (cat "[ERROR] " loc ": fragment '#" frag "' on non-file '" rel "'") errs-rev)
+                    drifts-rev bench-drifts-rev))
+              ((s/ends-with rel ".md")
+               ;; Markdown #anchor links always resolve against GFM headings and <a id/name> anchors.
+               (let ((sr (get-md-slugs rel canon slug-cache)))
+                 (if (not (at sr 0))
+                   (vec idx-cache (at sr 2) edits-rev
+                        (cons (cat "[ERROR] " loc ": " (at sr 1)) errs-rev)
+                        drifts-rev bench-drifts-rev)
+                   (let ((sc2 (at sr 2))
+                         (slugs (at sr 1)))
+                     (if (has slugs frag)
+                       (vec idx-cache sc2 edits-rev errs-rev drifts-rev bench-drifts-rev)
+                       (vec idx-cache sc2 edits-rev
+                            (cons (cat "[ERROR] " loc ": bad anchor '#" frag "' in " rel " (link: [" lbl "](" tgt "))") errs-rev)
+                            drifts-rev bench-drifts-rev))))))
+              (t
+               (let ((lspec (parse-line-spec frag)))
+                 (cond
+                   ((null lspec)
+                    (vec idx-cache slug-cache edits-rev
+                         (cons (cat "[ERROR] " loc ": non-line fragment '#" frag "' on non-Markdown file '" rel "'") errs-rev)
+                         drifts-rev bench-drifts-rev))
+                   ((eq (at lspec 0) 'err)
+                    (vec idx-cache slug-cache edits-rev
+                         (cons (cat "[ERROR] " loc ": " (at lspec 1) " in [" lbl "](" tgt ")") errs-rev)
+                         drifts-rev bench-drifts-rev))
+                   (t
+                    (let ((ir (get-source-index rel canon idx-cache)))
+                      (if (not (at ir 0))
+                        (vec (at ir 2) slug-cache edits-rev
+                             (cons (cat "[ERROR] " loc ": " (at ir 1)) errs-rev)
+                             drifts-rev bench-drifts-rev)
+                        (let ((ic2 (at ir 2))
+                              (entry (at ir 1)))
+                          (check-source-line-link loc lbl tgt fp-raw rel in-bench tstart tend
+                            (at lspec 1) (at lspec 2) (car entry) (cdr entry) aliases
+                            ic2 slug-cache edits-rev errs-rev drifts-rev bench-drifts-rev)))))))))))))))
+
+;; Processes all links found on a single Markdown line, accumulating edits and diagnostics.
+(def- check-line-links-loop ((root str) (doc-rel str) (ln i64) (in-bench bool) (links LinkList)
+                             (aliases AliasMap) (idx-cache FileIdxCache) (slug-cache SlugCache)
+                             (edits-rev EditList) (errs-rev StrList) (drifts-rev StrList)
+                             (bench-drifts-rev StrList) (link-cnt i64)) -> (vec any) (!fs-ro !try)
+  (if (null links)
+    (vec idx-cache slug-cache (reverse edits-rev) errs-rev drifts-rev bench-drifts-rev link-cnt)
+    (let* ((lk (car links))
+           (tgt (at lk 1)))
+      (if (external-url-p tgt)
+        (check-line-links-loop root doc-rel ln in-bench (cdr links) aliases idx-cache slug-cache
+          edits-rev errs-rev drifts-rev bench-drifts-rev link-cnt)
+        (let ((r (check-one-link root doc-rel ln in-bench lk aliases idx-cache slug-cache
+                   edits-rev errs-rev drifts-rev bench-drifts-rev)))
+          (check-line-links-loop root doc-rel ln in-bench (cdr links) aliases
+            (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (fx+ link-cnt 1)))))))
+
+;; Walks every line of one Markdown document, tracking fences and BENCH blocks while checking links.
+(def- process-doc-lines ((root str) (doc-rel str) (lines StrList) (ln i64) fence-state (in-bench bool)
+                         (aliases AliasMap) (idx-cache FileIdxCache) (slug-cache SlugCache)
+                         (out-rev StrList) (changed-cnt i64) (errs-rev StrList)
+                         (drifts-rev StrList) (bench-drifts-rev StrList) (link-cnt i64)) -> (vec any) (!fs-ro !try)
+  (if (null lines)
+    (vec idx-cache slug-cache (reverse out-rev) changed-cnt errs-rev drifts-rev bench-drifts-rev link-cnt)
+    (let* ((line (car lines))
+           (fres (step-fence line fence-state))
+           (in-fence (car fres))
+           (next-fence (cdr fres)))
+      (if in-fence
+        (process-doc-lines root doc-rel (cdr lines) (fx+ ln 1) next-fence in-bench aliases
+          idx-cache slug-cache (cons line out-rev) changed-cnt errs-rev drifts-rev bench-drifts-rev link-cnt)
+        (let* ((bres (step-bench line in-bench))
+               (line-in-bench (at bres 0))
+               (next-bench (at bres 1))
+               (links (scan-md-links line)))
+          (if (null links)
+            (process-doc-lines root doc-rel (cdr lines) (fx+ ln 1) next-fence next-bench aliases
+              idx-cache slug-cache (cons line out-rev) changed-cnt errs-rev drifts-rev bench-drifts-rev link-cnt)
+            (let* ((lr (check-line-links-loop root doc-rel ln line-in-bench links aliases
+                         idx-cache slug-cache nil errs-rev drifts-rev bench-drifts-rev link-cnt))
+                   (edits (at lr 2))
+                   (new-line (apply-line-rewrites line edits))
+                   (chg2 (fx+ changed-cnt (length edits))))
+              (process-doc-lines root doc-rel (cdr lines) (fx+ ln 1) next-fence next-bench aliases
+                (at lr 0) (at lr 1) (cons new-line out-rev) chg2 (at lr 3) (at lr 4) (at lr 5) (at lr 6)))))))))
+
+;; Processes all target Markdown files in memory before deciding whether to report or write updates.
+;; Returns #(updates-rev errs-rev drifts-rev bench-drifts-rev link-cnt).
+(def- process-all-docs ((root str) (docs StrList) (aliases AliasMap)
+                        (idx-cache FileIdxCache) (slug-cache SlugCache)
+                        (updates-rev (list any)) (errs-rev StrList) (drifts-rev StrList)
+                        (bench-drifts-rev StrList) (link-cnt i64)) -> (vec any) (!fs-ro !try)
+  (if (null docs)
+    (vec (reverse updates-rev) (reverse errs-rev) (reverse drifts-rev) (reverse bench-drifts-rev) link-cnt)
+    (let* ((doc-rel (car docs))
+           (vr (verify-direct-doc root doc-rel)))
+      (if (not (eq (car vr) 'ok))
+        (process-all-docs root (cdr docs) aliases idx-cache slug-cache updates-rev
+          (cons (cat "[ERROR] " doc-rel ": " (cdr vr)) errs-rev)
+          drifts-rev bench-drifts-rev link-cnt)
+        (let* ((raw-doc (cdr vr))
+               (raw (sh/read-file-or raw-doc nil)))
+          (if (null raw)
+            (process-all-docs root (cdr docs) aliases idx-cache slug-cache updates-rev
+              (cons (cat "[ERROR] " doc-rel ": failed to read file") errs-rev)
+              drifts-rev bench-drifts-rev link-cnt)
+            (let* ((had-nl (and (fx> (len raw) 0) (fx= (byte raw (fx- (len raw) 1)) 10)))
+                   (eol (detect-line-ending raw))
+                   (res (process-doc-lines root doc-rel (s/split-lines raw) 1 nil nil aliases
+                          idx-cache slug-cache nil 0 errs-rev drifts-rev bench-drifts-rev link-cnt))
+                   (chg (at res 3))
+                   (upd2 (if (fx> chg 0)
+                           (cons (vec doc-rel raw-doc (rejoin-lines (at res 2) eol had-nl) chg) updates-rev)
+                           updates-rev)))
+              (process-all-docs root (cdr docs) aliases (at res 0) (at res 1)
+                upd2 (at res 4) (at res 5) (at res 6) (at res 7)))))))))
+
+;; Prints every diagnostic line in xs to stderr.
+(def- print-err-lines ((xs StrList)) !io
+  (if (null xs)
+    nil
+    (progn
+      (print-err (car xs))
+      (print-err-lines (cdr xs)))))
+
+;; Preflights every planned Markdown rewrite for non-symlink raw path and exact canonical match.
+(def- preflight-writes ((updates (list any)) (root str)) -> (pair sym str) (!fs-ro !try)
+  (if (null updates)
+    (cons 'ok "")
+    (let* ((u (car updates))
+           (doc-rel (at u 0))
+           (raw-path (path/normalize-lexical (sh/path-join root doc-rel)))
+           (canon-r (fs/resolve-canonical root doc-rel)))
+      (cond
+        ((fs/symlink-p raw-path) (cons 'err (cat "refusing to overwrite symlink: " doc-rel)))
+        ((null (car canon-r))
+         (cons 'err (cat "refusing unsafe write path '" doc-rel "': " (cdr canon-r))))
+        ((not (equal (cdr canon-r) raw-path))
+         (cons 'err (cat "refusing write path traversing symlink: " doc-rel)))
+        (t (preflight-writes (cdr updates) root))))))
+
+;; Atomically writes all updated Markdown files, returning (ok . total-links-updated) or (err . msg).
+(def- apply-writes ((updates (list any)) (quiet bool) (n-links i64)) -> (pair sym any) (!io !fs !try)
+  (if (null updates)
+    (cons 'ok n-links)
+    (let* ((u (car updates))
+           (doc-rel (at u 0))
+           (abs-doc (at u 1))
+           (content (at u 2))
+           (chg (at u 3)))
+      (if (not (sh/write-atomic abs-doc content nil))
+        (cons 'err (cat "atomic write failed for " doc-rel))
+        (progn
+          (if (not quiet)
+            (print (cat "[UPDATED] " doc-rel " (" (str chg) " link(s))"))
+            nil)
+          (apply-writes (cdr updates) quiet (fx+ n-links chg)))))))
+
+;; Executes the full check or synchronization pipeline for the resolved repository root.
+(def- run-sync ((root str) (check-mode bool) (quiet bool)) -> i64 (!io !fs !try)
+  (let ((docs-r (discover-doc-files root)))
+    (if (not (eq (at docs-r 0) 'ok))
+      (progn
+        (print-err (cat "ERROR: " (at docs-r 1)))
+        1)
+      (let ((docs (at docs-r 1)))
+        (if (null docs)
+          (progn
+            (print-err (cat "ERROR: no target documentation files found under " root))
+            1)
+          (let* ((aliases (builtin-alias-map))
+                 (res (process-all-docs root docs aliases (map) (map) nil nil nil nil 0))
+                 (updates (at res 0))
+                 (errs (at res 1))
+                 (drifts (at res 2))
+                 (bench-drifts (at res 3))
+                 (link-cnt (at res 4))
+                 (doc-cnt (length docs)))
+            (cond
+              (check-mode
+               (cond
+                 ((or (not (null errs)) (not (null drifts)) (not (null bench-drifts)))
+                  (progn
+                    (print-err-lines errs)
+                    (print-err-lines drifts)
+                    (print-err-lines bench-drifts)
+                    (let* ((n-err (length errs))
+                           (n-dr (length drifts))
+                           (n-bdr (length bench-drifts))
+                           (hint (cond
+                                   ((and (fx> n-dr 0) (fx> n-bdr 0))
+                                    " Run `make sync-doc-links` (or `./scripts/sync-doc-links.aln`) to sync doc links, and `make update-bench-docs` for BENCH blocks.")
+                                   ((fx> n-dr 0)
+                                    " Run `make sync-doc-links` (or `./scripts/sync-doc-links.aln`) to sync.")
+                                   ((fx> n-bdr 0)
+                                    " Run `make update-bench-docs` to regenerate drifted BENCH blocks.")
+                                   (t ""))))
+                      (print-err (cat "[FAIL] " (str n-dr) " drifted link(s), "
+                                      (str n-bdr) " BENCH drift(s), and "
+                                      (str n-err) " error(s) across " (str doc-cnt)
+                                      " docs." hint)))
+                    1))
+                 (t
+                  (if (not quiet)
+                    (print (cat "[OK] Verified " (str link-cnt) " local links across "
+                                (str doc-cnt) " docs (0 errors, 0 drift)."))
+                    nil)
+                  0)))
+              ;; Update mode: fail closed before writing if any hard errors exist.
+              ((not (null errs))
+               (progn
+                 (print-err-lines errs)
+                 (print-err-lines drifts)
+                 (print-err-lines bench-drifts)
+                 (print-err (cat "[FAIL] Aborting update without modifying files due to "
+                                 (str (length errs)) " hard error(s)."))
+                 1))
+              ((null updates)
+               (if (not (null bench-drifts))
+                 (progn
+                   (print-err-lines bench-drifts)
+                   (print-err "[FAIL] Drifted link(s) found inside generated BENCH blocks; regenerate via `make update-bench-docs`.")
+                   1)
+                 (progn
+                   (if (not quiet)
+                     (print (cat "[OK] All " (str link-cnt) " local links across "
+                                 (str doc-cnt) " docs are already synchronized."))
+                     nil)
+                   0)))
+              (t
+               (let ((pf (preflight-writes updates root)))
+                 (if (not (eq (car pf) 'ok))
+                   (progn
+                     (print-err (cat "ERROR: " (cdr pf)))
+                     1)
+                   (let ((wr (apply-writes updates quiet 0)))
+                     (cond
+                       ((not (eq (car wr) 'ok))
+                        (progn
+                          (print-err (cat "ERROR: " (cdr wr)))
+                          1))
+                       ((not (null bench-drifts))
+                        (progn
+                          (print-err-lines bench-drifts)
+                          (print-err "[FAIL] Updated non-BENCH links, but drifted link(s) remain inside generated BENCH blocks; run `make update-bench-docs`.")
+                          1))
+                       (t
+                        (progn
+                          (if (not quiet)
+                            (print (cat "[PASS] Synchronized " (str (cdr wr)) " link(s) in "
+                                        (str (length updates)) " file(s) ("
+                                        (str link-cnt) " total links checked)."))
+                            nil)
+                          0))))))))))))))
+
+;; Standalone CLI entrypoint for scripts/sync-doc-links.aln.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((specs (list
+                  (list "root" 'str nil nil "Repository root directory (default: auto-detected repo root)")
+                  (list "check" 'flag nil nil "Verify all doc links without writing files (exit 1 on drift or errors)")
+                  (list "quiet" 'flag "-q" nil "Suppress routine [OK] status output")))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p parsed))
+      (progn
+        (print-err (cat "ERROR: " (cdr parsed)))
+        (print-err (cli/format-usage "sync-doc-links.aln"
+                     "Verify and synchronize source-code #L<line>, #anchor, and file links across Alien docs." specs))
+        2)
+      (let ((opts (cdr parsed)))
+        (cond
+          ((get opts "help")
+           (print (cli/format-usage "sync-doc-links.aln"
+                    "Verify and synchronize source-code #L<line>, #anchor, and file links across Alien docs." specs))
+           0)
+          ((not (null (get opts "_pos")))
+           (print-err (cat "ERROR: unexpected positional arguments: "
+                           (string-join (get opts "_pos") " ")))
+           2)
+          (t
+           (let* ((raw-root (if (null (get opts "root")) (find-default-root) (get opts "root")))
+                  (rp (fs/realpath-m raw-root)))
+             (if (null (car rp))
+               (progn
+                 (print-err (cat "ERROR: failed to resolve --root '" raw-root "': " (cdr rp)))
+                 1)
+               (let ((root (path/strip-trailing-slash (cdr rp))))
+                 (if (not (sh/dir-p root))
+                   (progn
+                     (print-err (cat "ERROR: --root is not a directory: " root))
+                     1)
+                   (run-sync root (not (null (get opts "check"))) (not (null (get opts "quiet"))))))))))))))
