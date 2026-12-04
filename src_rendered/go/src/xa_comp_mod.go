@@ -7758,7 +7758,8 @@ func xaUmacAllow(stk any, rset any) any {
 	}
 }
 
-// Run macro-expansion batches inside `--caps none` `xa-jit-sandbox-stats`, halving batch size on OOM and accounting fuel.
+// Run macro-expansion batches inside capability-free (`xa-macro-scratch-caps`) `xa-jit-sandbox-stats`, halving batch
+// size on OOM and accounting fuel.
 // !caps: !jit
 func xaUmacExecBatches(bundle any, work any, curId any, curTot any, amap any, firstP any, bsize any, left any, rset any, seedMgs any) any {
 	if ((work == nil) && (firstP == nil)) {
@@ -7786,7 +7787,7 @@ func xaUmacExecBatches(bundle any, work any, curId any, curTot any, amap any, fi
 					bundle,
 					"__xam_expand_batch",
 					[]any{chunk, curId, curTot, seedMgs},
-					"none",
+					xaMacroScratchCaps(),
 					67108864,
 					cap_2,
 				)

@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T7 m5a_lists_quotes regression: nil is the empty list, so car/cdr/cadr/cddr of nil are nil even when a
+;; typed def turns on the gradual checker (which types the literal nil as "nil").
+(def- keep ((n i64) h) h)
+(def car-of ((xs (list i64))) -> (list any) (list (car xs) (cdr xs)))
+(def main ()
+  (list (car nil) (cdr nil) (cadr nil) (cddr nil) (car (cdr nil)) (keep 1 (cdr nil)) (car-of nil)))

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; H-2: par-let thunks funcalling a pure-callback function with a dynamic closure must be rejected.
+(def run-pure ((f (fn (i64) i64 ())) (x i64)) -> i64 (f x))
+(def dyn ((v any)) -> any v)
+(def io-inc ((x i64)) -> i64 !io (progn (print "IO-FROM-PARLET") (+ x 1)))
+(def main () (!io !dyn !actors)
+  (let ((g (dyn io-inc)))
+    (par-let ((a (funcall run-pure g 1)) (b (funcall run-pure g 2))) (+ a b))))

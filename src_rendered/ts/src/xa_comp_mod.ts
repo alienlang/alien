@@ -7737,7 +7737,10 @@ export function xaUmacAllow(stk: unknown, rset: unknown): unknown {
   }
 }
 
-/** Run macro-expansion batches inside `--caps none` `xa-jit-sandbox-stats`, halving batch size on OOM and accounting fuel. */
+/**
+ * Run macro-expansion batches inside capability-free (`xa-macro-scratch-caps`) `xa-jit-sandbox-stats`, halving batch
+ * size on OOM and accounting fuel.
+ */
 /** @caps !jit */
 export function xaUmacExecBatches(bundle: unknown, work: unknown, curId: unknown, curTot: unknown, amap: unknown, firstP: unknown, bsize: unknown, left: unknown, rset: unknown, seedMgs: unknown): unknown {
   if (((work === null) && (firstP === null))) {
@@ -7760,7 +7763,7 @@ export function xaUmacExecBatches(bundle: unknown, work: unknown, curId: unknown
     const res = (
       (cap <= 0n)
         ? [sym("err"), "Macro expansion step budget exceeded", 0n, 0n]
-        : xaJitSandboxStats(bundle, "__xam_expand_batch", [chunk, curId, curTot, seedMgs], "none", 67108864n, cap)
+        : xaJitSandboxStats(bundle, "__xam_expand_batch", [chunk, curId, curTot, seedMgs], xaMacroScratchCaps(), 67108864n, cap)
     );
     const used = ((vecp(res) && (al_len(res) > 2n) && numberp(al_at(res, 2n))) ? al_at(res, 2n) : 0n);
     const left2 = (avail - used);
