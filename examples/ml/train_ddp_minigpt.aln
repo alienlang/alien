@@ -1,6 +1,8 @@
-;;; examples/ml/train_ddp_minigpt.aln -- Whole-stack 2-rank DDP MiniGPT showcase
+;;; examples/ml/train_ddp_minigpt.aln -- Whole-stack multi-rank DDP MiniGPT showcase
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file examples/ml/train_ddp_minigpt.aln --run main
+;;;   build/alien -O1 --lib-dir lib --file examples/ml/train_ddp_minigpt.aln --out-elf /tmp/train_ddp_minigpt
+;;;   /tmp/train_ddp_minigpt --call main -- --backend cuda --transport nccl --world 2
 
 (import exp.str :as strx)
 (import exp.sh :as sh)
@@ -47,6 +49,21 @@
     ((null args) nil)
     ((equal (car args) flag) t)
     (t (cli-has-p (cdr args) flag))))
+
+;; Returns t if backend is one of "cpu", "cuda", or "auto".
+(def valid-backend-p (b)
+  (or (equal b "cpu") (equal b "cuda") (equal b "auto")))
+
+;; Returns t if transport is one of "tcp" or "nccl".
+(def valid-transport-p (tr)
+  (or (equal tr "tcp") (equal tr "nccl")))
+
+;; Parses a strict base-10 integer CLI flag and enforces a minimum bound min-val.
+(def parse-int-flag (flag raw min-val)
+  (let ((v (strx/parse-int-strict raw)))
+    (if (and (not (null v)) (fx>= v min-val))
+      v
+      (error (cat "Invalid " flag " value (expected integer >= " (str min-val) "): " raw)))))
 
 ;; Collects values from map m in the exact order of key list ks.
 (def map-vals-by-keys (m ks)
@@ -128,12 +145,15 @@
       (ddp-train-loop! sess pg seq1 cfg ks p1 o1 x-ids y-ids (fx+ step 1) total-steps lf lv))))
 
 ;; Runs one distributed worker rank for the DDP MiniGPT showcase and writes its result sexp.
-(def run-worker! (rank world port rt-bin out-path) (!io !fs !fs-ro !net !exec !try !dyn)
-  (let* ((sess (assert-ok "worker rt-start" (rt/rt-start rt-bin "cpu")))
+(def run-worker! (rank world port rt-bin out-path backend transport device) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (assert-ok "worker rt-start"
+                 (if (fx>= device 0)
+                   (rt/rt-start-device rt-bin backend device)
+                   (rt/rt-start rt-bin backend))))
          (tr (xa-try
                (lambda ()
                  (let* ((pg (assert-ok "worker dist-init!"
-                              (dist/dist-init! sess 0 rank world "tcp" "127.0.0.1" port "ddp_showcase_tok" 15000)))
+                              (dist/dist-init! sess 0 rank world transport "127.0.0.1" port "ddp_showcase_tok" 15000)))
                         (cfg (nn/make-minigptcfg 32 16 2 2 32 8 10000.0 1e-5))
                         (init-params (nn/init-minigpt cfg (ph/rng-key 42 7)))
                         (ks (map-keys init-params))
@@ -238,8 +258,62 @@
     (print (cat "  [OK] Fused MiniGPT subgraph into " (str (length fks)) " ptxas-verified kernel(s)"))
     t))
 
-;; Runs the 2-rank DDP MiniGPT coordinator showcase and fused PTX verification.
-(def run-coordinator! (rt-override) (!io !fs !fs-ro !net !exec !try !dyn)
+;; Spawns world DDP worker processes, pinning ALIEN_ML_DEVICE_ID=rank on cuda/auto backends.
+(def spawn-ddp-workers! (worker-bin rt-bin tmpdir rank world port backend transport acc) (!exec)
+  (if (fx>= rank world)
+    (reverse acc)
+    (let* ((out-path (sh/path-join tmpdir (cat "rank" (str rank) ".sexp")))
+           (base-argv (list worker-bin "--call" "main" "--" "--worker"
+                            "--rank" (str rank) "--world" (str world)
+                            "--port" (str port) "--rt" rt-bin "--out" out-path
+                            "--backend" backend "--transport" transport
+                            "--device" (str rank)))
+           (argv (if (equal backend "cpu")
+                   base-argv
+                   (cons "/usr/bin/env" (cons (cat "ALIEN_ML_DEVICE_ID=" (str rank)) base-argv))))
+           (ph (proc-spawn argv)))
+      (spawn-ddp-workers! worker-bin rt-bin tmpdir (fx+ rank 1) world port backend transport
+                          (cons (cons ph out-path) acc)))))
+
+;; Waits on all spawned worker handles before any assertion so no worker is orphaned.
+(def wait-ddp-workers! (entries acc) (!exec)
+  (if (null entries)
+    (reverse acc)
+    (let* ((entry (car entries))
+           (rc (proc-wait (car entry))))
+      (wait-ddp-workers! (cdr entries) (cons (cons rc (cdr entry)) acc)))))
+
+;; Asserts every worker exited 0 and parses each worker's output S-expr into a list.
+(def parse-worker-results! (rc-entries rank acc) (!fs-ro)
+  (if (null rc-entries)
+    (reverse acc)
+    (let* ((entry (car rc-entries))
+           (rc (car entry))
+           (out-path (cdr entry))
+           (_r (assert-true (cat "rank " (str rank) " exit 0, got " (str rc)) (fx= rc 0)))
+           (sexp (car (parse-lisp (read-file out-path)))))
+      (parse-worker-results! (cdr rc-entries) (fx+ rank 1) (cons sexp acc)))))
+
+;; Verifies finite decreasing loss on all ranks and bit-identical weights across all ranks.
+(def verify-worker-results (results ref-w rank)
+  (if (null results)
+    t
+    (let* ((res (car results))
+           (l-first (nth 0 res))
+           (l-last (nth 1 res))
+           (w (nth 2 res))
+           (_eq (if (fx> rank 0)
+                  (assert-true (cat "rank 0 and rank " (str rank) " weights bit-identical")
+                               (equal ref-w w))
+                  t))
+           (_fin (assert-true (cat "rank " (str rank) " final loss finite")
+                              (and (f64= l-last l-last) (f64< l-last 1e30) (f64> l-last -1e30))))
+           (_dec (assert-true (cat "rank " (str rank) " DDP MiniGPT loss decreased")
+                              (f64< l-last l-first))))
+      (verify-worker-results (cdr results) ref-w (fx+ rank 1)))))
+
+;; Runs the multi-rank DDP MiniGPT coordinator showcase and fused PTX verification.
+(def run-coordinator! (rt-override backend transport world) (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((tmpdir (sh/mktemp-dir "ddp-minigpt-showcase"))
          (tr (xa-try
                (lambda ()
@@ -253,33 +327,18 @@
                                            ""))
                         (_crc (assert-true (cat "compile worker failed: " (at comp 2)) (fx= (at comp 0) 0)))
                         (port (fx+ 20000 (fxmod (sys-time-ns) 8000)))
-                        (out0 (sh/path-join tmpdir "rank0.sexp"))
-                        (out1 (sh/path-join tmpdir "rank1.sexp"))
-                        (_hdr (print (cat "Launching 2-rank DDP MiniGPT showcase on port " (str port) "...")))
-                        (p0 (proc-spawn (list worker-bin "--call" "main" "--" "--worker" "--rank" "0" "--world" "2"
-                                              "--port" (str port) "--rt" rt-bin "--out" out0)))
-                        (p1 (proc-spawn (list worker-bin "--call" "main" "--" "--worker" "--rank" "1" "--world" "2"
-                                              "--port" (str port) "--rt" rt-bin "--out" out1)))
-                        (rc0 (proc-wait p0))
-                        (rc1 (proc-wait p1))
-                        (_r0 (assert-true (cat "rank 0 exit 0, got " (str rc0)) (fx= rc0 0)))
-                        (_r1 (assert-true (cat "rank 1 exit 0, got " (str rc1)) (fx= rc1 0)))
-                        (res0 (car (parse-lisp (read-file out0))))
-                        (res1 (car (parse-lisp (read-file out1))))
+                        (_hdr (print (cat "Launching " (str world) "-rank DDP MiniGPT showcase (backend="
+                                          backend ", transport=" transport ") on port " (str port) "...")))
+                        (spawned (spawn-ddp-workers! worker-bin rt-bin tmpdir 0 world port backend transport nil))
+                        (waited (wait-ddp-workers! spawned nil))
+                        (results (parse-worker-results! waited 0 nil))
+                        (res0 (car results))
                         (l0-first (nth 0 res0))
                         (l0-last (nth 1 res0))
-                        (l1-first (nth 0 res1))
-                        (l1-last (nth 1 res1))
                         (w0 (nth 2 res0))
-                        (w1 (nth 2 res1))
-                        (_eq (assert-true "rank 0 and rank 1 weights bit-identical" (equal w0 w1)))
-                        (_fin0 (assert-true "rank 0 final loss finite"
-                                 (and (f64= l0-last l0-last) (f64< l0-last 1e30) (f64> l0-last -1e30))))
-                        (_fin1 (assert-true "rank 1 final loss finite"
-                                 (and (f64= l1-last l1-last) (f64< l1-last 1e30) (f64> l1-last -1e30))))
-                        (_dec0 (assert-true "rank 0 DDP MiniGPT loss decreased" (f64< l0-last l0-first)))
-                        (_dec1 (assert-true "rank 1 DDP MiniGPT loss decreased" (f64< l1-last l1-first)))
-                        (_log (print (cat "  [OK] 2-rank DDP MiniGPT loss: " (str l0-first) " -> " (str l0-last))))
+                        (_ver (verify-worker-results results w0 0))
+                        (_log (print (cat "  [OK] " (str world) "-rank DDP MiniGPT loss: "
+                                          (str l0-first) " -> " (str l0-last))))
                         (_ptx (verify-minigpt-fused-ptx! tmpdir)))
                    t))))
          (_rm (sh/rm-rf tmpdir)))
@@ -291,12 +350,23 @@
 
 ;; Entry point supporting coordinator mode (default) and --worker rank mode.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
-  (let ((args (cdr (sys-argv))))
+  (let* ((args (cdr (sys-argv)))
+         (backend (cli-get args "--backend" "cpu"))
+         (_vb (assert-true (cat "valid --backend (cpu|cuda|auto), got " backend)
+                           (valid-backend-p backend)))
+         (transport (cli-get args "--transport" "tcp"))
+         (_vt (assert-true (cat "valid --transport (tcp|nccl), got " transport)
+                           (valid-transport-p transport)))
+         (world (parse-int-flag "--world" (cli-get args "--world" "2") 1)))
     (if (cli-has-p args "--worker")
-      (let ((rank (strx/parse-int-strict (cli-get args "--rank" "0")))
-            (world (strx/parse-int-strict (cli-get args "--world" "2")))
-            (port (strx/parse-int-strict (cli-get args "--port" "29100")))
-            (rt-bin (cli-get args "--rt" ""))
-            (out-path (cli-get args "--out" "")))
-        (run-worker! rank world port rt-bin out-path))
-      (run-coordinator! (cli-get args "--rt" "")))))
+      (let* ((rank (parse-int-flag "--rank" (cli-get args "--rank" "0") 0))
+             (port (parse-int-flag "--port" (cli-get args "--port" "29100") 1))
+             (rt-bin (cli-get args "--rt" ""))
+             (out-path (cli-get args "--out" ""))
+             (raw-device (cli-get args "--device" nil))
+             (device (cond
+                       ((not (null raw-device)) (parse-int-flag "--device" raw-device 0))
+                       ((not (equal backend "cpu")) rank)
+                       (t -1))))
+        (run-worker! rank world port rt-bin out-path backend transport device))
+      (run-coordinator! (cli-get args "--rt" "") backend transport world))))

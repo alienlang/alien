@@ -25,6 +25,7 @@ static size_t mock_dtype_size(ncclDataType_t dt) {
         case 6: return 2;         /* float16 */
         case 7: return 4;         /* float32 */
         case 8: return 8;         /* float64 */
+        case 9: return 2;         /* bfloat16 */
         default: return 0;
     }
 }

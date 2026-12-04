@@ -29,7 +29,8 @@ typedef enum {
     ncclUint64 = 5,
     ncclFloat16 = 6,
     ncclFloat32 = 7,
-    ncclFloat64 = 8
+    ncclFloat64 = 8,
+    ncclBfloat16 = 9
 } ncclDataType_t;
 
 typedef enum {
@@ -96,14 +97,15 @@ static bool rt_nccl_load(char *errbuf, size_t errsz) {
 
 static bool rt_dtype_to_nccl(RtDtype dt, ncclDataType_t *out) {
     switch (dt) {
-        case DT_F32: *out = ncclFloat32; return true;
-        case DT_F64: *out = ncclFloat64; return true;
-        case DT_I32: *out = ncclInt32; return true;
-        case DT_U32: *out = ncclUint32; return true;
-        case DT_I64: *out = ncclInt64; return true;
-        case DT_U64: *out = ncclUint64; return true;
-        case DT_F16: *out = ncclFloat16; return true;
-        case DT_U8:  *out = ncclUint8; return true;
+        case DT_F32:  *out = ncclFloat32; return true;
+        case DT_F64:  *out = ncclFloat64; return true;
+        case DT_I32:  *out = ncclInt32; return true;
+        case DT_U32:  *out = ncclUint32; return true;
+        case DT_I64:  *out = ncclInt64; return true;
+        case DT_U64:  *out = ncclUint64; return true;
+        case DT_F16:  *out = ncclFloat16; return true;
+        case DT_BF16: *out = ncclBfloat16; return true;
+        case DT_U8:   *out = ncclUint8; return true;
         default: return false;
     }
 }
@@ -565,6 +567,14 @@ static bool dist_preflight_ring(RtDistGroup *pg, const DistPreflight *local,
 
 static bool dist_slot_to_host(RtState *st, const RtSlot *s, void *dst, size_t nbytes,
                               char *errcode, char *errbuf, size_t errsz) {
+    if (s->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
+        if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "cuStreamSynchronize failed before dist read");
+            return false;
+        }
+        st->cuda_syncs++;
+    }
     if (nbytes == 0) return true;
     if (s->is_cuda) {
         if (st->cu.cuMemcpyDtoH_v2(dst, s->dev_ptr, nbytes) != CUDA_SUCCESS) {
@@ -635,7 +645,6 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                          const char *backend, const char *master_host, int master_port,
                          const char *auth_token, int timeout_ms,
                          char *errcode, char *errbuf, size_t errsz) {
-    (void)st;
     if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "pg_id out of range 0..%d", RT_MAX_DIST_GROUPS - 1);
@@ -796,6 +805,13 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                     return false;
                 }
                 close(cfd);
+            }
+        }
+        if (st && st->is_cuda && st->cu.loaded && st->cu.cuCtxSetCurrent && st->cu.ctx) {
+            if (st->cu.cuCtxSetCurrent(st->cu.ctx) != CUDA_SUCCESS) {
+                strcpy(errcode, "ERR_CUDA");
+                snprintf(errbuf, errsz, "cuCtxSetCurrent failed before ncclCommInitRank");
+                return false;
             }
         }
         if (g_nccl.ncclCommInitRank(&pg->nccl_comm, world_size, uid, rank) != ncclSuccess) {
@@ -1061,7 +1077,8 @@ static bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const cha
         snprintf(errbuf, errsz, "unsupported allreduce op: %s", op_str);
         return false;
     }
-    if (in->dtype != DT_F32 && in->dtype != DT_F64 && in->dtype != DT_I32 && in->dtype != DT_I64) {
+    if (!pg->is_nccl &&
+        in->dtype != DT_F32 && in->dtype != DT_F64 && in->dtype != DT_I32 && in->dtype != DT_I64) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "unsupported dtype for allreduce");
         return false;
@@ -1082,14 +1099,15 @@ static bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const cha
         ncclRedOp_t nop = (red_op == 0) ? ncclSum : (red_op == 1 ? ncclAvg : ncclMax);
         const void *sb = in->is_cuda ? (const void *)(uintptr_t)in->dev_ptr : in->host_ptr;
         void *rb = out->is_cuda ? (void *)(uintptr_t)out->dev_ptr : out->host_ptr;
-        if (g_nccl.ncclAllReduce(sb, rb, (size_t)in->numel, ndt, nop, pg->nccl_comm, st->cu.stream) != ncclSuccess) {
+        CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
+        if (g_nccl.ncclAllReduce(sb, rb, (size_t)in->numel, ndt, nop, pg->nccl_comm, stream) != ncclSuccess) {
             pg->aborted = true;
             rt_free_slot_idx(st, out_slot);
             strcpy(errcode, "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclAllReduce failed");
             return false;
         }
-        if (st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
+        if (st && st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
             if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
                 pg->aborted = true;
                 rt_free_slot_idx(st, out_slot);
@@ -1097,6 +1115,7 @@ static bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const cha
                 snprintf(errbuf, errsz, "cuStreamSynchronize failed after ncclAllReduce");
                 return false;
             }
+            st->cuda_syncs++;
         }
         return true;
     }
@@ -1233,14 +1252,15 @@ static bool rt_dist_allgather(RtState *st, int pg_id, int64_t seq_num,
         RtSlot *out = &st->slots[out_slot];
         const void *sb = in->is_cuda ? (const void *)(uintptr_t)in->dev_ptr : in->host_ptr;
         void *rb = out->is_cuda ? (void *)(uintptr_t)out->dev_ptr : out->host_ptr;
-        if (g_nccl.ncclAllGather(sb, rb, (size_t)in->numel, ndt, pg->nccl_comm, st->cu.stream) != ncclSuccess) {
+        CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
+        if (g_nccl.ncclAllGather(sb, rb, (size_t)in->numel, ndt, pg->nccl_comm, stream) != ncclSuccess) {
             pg->aborted = true;
             rt_free_slot_idx(st, out_slot);
             strcpy(errcode, "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclAllGather failed");
             return false;
         }
-        if (st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
+        if (st && st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
             if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
                 pg->aborted = true;
                 rt_free_slot_idx(st, out_slot);
@@ -1248,6 +1268,7 @@ static bool rt_dist_allgather(RtState *st, int pg_id, int64_t seq_num,
                 snprintf(errbuf, errsz, "cuStreamSynchronize failed after ncclAllGather");
                 return false;
             }
+            st->cuda_syncs++;
         }
         return true;
     }
@@ -1343,7 +1364,8 @@ static bool rt_dist_reducescatter(RtState *st, int pg_id, int64_t seq_num, const
         snprintf(errbuf, errsz, "unsupported reducescatter op: %s", op_str);
         return false;
     }
-    if (in->dtype != DT_F32 && in->dtype != DT_F64 && in->dtype != DT_I32 && in->dtype != DT_I64) {
+    if (!pg->is_nccl &&
+        in->dtype != DT_F32 && in->dtype != DT_F64 && in->dtype != DT_I32 && in->dtype != DT_I64) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "unsupported dtype for reducescatter");
         return false;
@@ -1376,14 +1398,15 @@ static bool rt_dist_reducescatter(RtState *st, int pg_id, int64_t seq_num, const
         ncclRedOp_t nop = (red_op == 0) ? ncclSum : ncclAvg;
         const void *sb = in->is_cuda ? (const void *)(uintptr_t)in->dev_ptr : in->host_ptr;
         void *rb = out->is_cuda ? (void *)(uintptr_t)out->dev_ptr : out->host_ptr;
-        if (g_nccl.ncclReduceScatter(sb, rb, (size_t)my_numel, ndt, nop, pg->nccl_comm, st->cu.stream) != ncclSuccess) {
+        CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
+        if (g_nccl.ncclReduceScatter(sb, rb, (size_t)my_numel, ndt, nop, pg->nccl_comm, stream) != ncclSuccess) {
             pg->aborted = true;
             rt_free_slot_idx(st, out_slot);
             strcpy(errcode, "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclReduceScatter failed");
             return false;
         }
-        if (st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
+        if (st && st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
             if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
                 pg->aborted = true;
                 rt_free_slot_idx(st, out_slot);
@@ -1391,6 +1414,7 @@ static bool rt_dist_reducescatter(RtState *st, int pg_id, int64_t seq_num, const
                 snprintf(errbuf, errsz, "cuStreamSynchronize failed after ncclReduceScatter");
                 return false;
             }
+            st->cuda_syncs++;
         }
         return true;
     }
@@ -1501,14 +1525,15 @@ static bool rt_dist_broadcast(RtState *st, int pg_id, int64_t seq_num, int src_r
         }
         const void *sb = in->is_cuda ? (const void *)(uintptr_t)in->dev_ptr : in->host_ptr;
         void *rb = out->is_cuda ? (void *)(uintptr_t)out->dev_ptr : out->host_ptr;
-        if (g_nccl.ncclBroadcast(sb, rb, (size_t)in->numel, ndt, src_rank, pg->nccl_comm, st->cu.stream) != ncclSuccess) {
+        CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
+        if (g_nccl.ncclBroadcast(sb, rb, (size_t)in->numel, ndt, src_rank, pg->nccl_comm, stream) != ncclSuccess) {
             pg->aborted = true;
             rt_free_slot_idx(st, out_slot);
             strcpy(errcode, "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclBroadcast failed");
             return false;
         }
-        if (st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
+        if (st && st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
             if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) {
                 pg->aborted = true;
                 rt_free_slot_idx(st, out_slot);
@@ -1516,6 +1541,7 @@ static bool rt_dist_broadcast(RtState *st, int pg_id, int64_t seq_num, int src_r
                 snprintf(errbuf, errsz, "cuStreamSynchronize failed after ncclBroadcast");
                 return false;
             }
+            st->cuda_syncs++;
         }
         return true;
     }
@@ -1601,6 +1627,16 @@ static bool rt_dist_barrier(RtState *st, int pg_id, int64_t seq_num,
                 snprintf(errbuf, errsz, "cuMemAlloc_v2 failed for NCCL barrier");
                 return false;
             }
+            CUresult zr = st->cu.cuMemsetD32_v2
+                              ? st->cu.cuMemsetD32_v2(dev_dummy, 0u, 1)
+                              : st->cu.cuMemcpyHtoD_v2(dev_dummy, &host_dummy, sizeof(int32_t));
+            if (zr != CUDA_SUCCESS) {
+                (void)st->cu.cuMemFree_v2(dev_dummy);
+                pg->aborted = true;
+                strcpy(errcode, "ERR_CUDA");
+                snprintf(errbuf, errsz, "failed to zero CUDA barrier buffer");
+                return false;
+            }
             buf = (void *)(uintptr_t)dev_dummy;
         }
         ncclResult_t nr = g_nccl.ncclAllReduce(buf, buf, 1, ncclInt32, ncclSum, pg->nccl_comm,
@@ -1608,6 +1644,9 @@ static bool rt_dist_barrier(RtState *st, int pg_id, int64_t seq_num,
         CUresult cr = CUDA_SUCCESS;
         if (nr == ncclSuccess && st && st->is_cuda && st->cu.loaded && st->cu.cuStreamSynchronize) {
             cr = st->cu.cuStreamSynchronize(st->cu.stream);
+            if (cr == CUDA_SUCCESS) {
+                st->cuda_syncs++;
+            }
         }
         if (dev_dummy && st && st->cu.cuMemFree_v2) {
             (void)st->cu.cuMemFree_v2(dev_dummy);
