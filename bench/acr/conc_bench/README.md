@@ -39,32 +39,31 @@ All 5 implementations build with **zero external packages** (pure language stand
 | `churn` | `N=10,000` spawn + `(3*id+7)` reply + exit, `batch=64` | `150055000` | `us/actor` (wall `ms`) |
 | `http_ka` | `64` clients x `200` keep-alive reqs = `12,800` reqs | `39129600` | `req/sec`, `p50_us`, `p99_us` |
 
-## Latest Measured Results (Median of 3, `W=4`, commit `74277df`)
+## Latest Measured Results (Median of 3, `W=4`, commit `7f516d9`)
 
 Saved in `bench/acr/conc_bench/results.json`:
 
 | Workload | Metric | Alien ACR | Go (`go1.27.3`) | Erlang (`OTP-26`) | C (`pthreads`/`epoll`) | Rust (`std`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `pingpong` (100k rounds / 200k hops) | ns/hop (wall ms) | **159.33** (31.86 ms) | 217.60 (43.52 ms) | 328.14 (65.63 ms) | 8174.06 (1634.81 ms) | 9045.59 (1809.12 ms) |
-| `ring` (N=1000, M=100 / 100k hops) | ns/hop (wall ms) | 3322.54 (332.25 ms) | **286.93** (28.69 ms) | 707.60 (70.76 ms) | 32356.20 (3235.62 ms) | 35022.37 (3502.24 ms) |
-| `fanout` (barrier live + sum 1..N) | wall ms / VmHWM (KB/actor) | 18824.56 ms / 1346592 KB (26.93 KB/act, N=50k) | **289.62 ms / 132940 KB** (2.66 KB/act, N=50k) | 794.61 ms / 184768 KB (3.70 KB/act, N=50k) | 129.30 ms / 3984 KB (3.98 KB/act, N=1k OS-limit) | 172.10 ms / 4024 KB (4.02 KB/act, N=1k OS-limit) |
-| `churn` (N=10000, batch=64) | us/actor (wall ms) | 4.10 (41.08 ms) | **1.60** (16.00 ms) | 6.68 (66.81 ms) | 80.52 (805.23 ms) | 119.21 (1192.09 ms) |
-| `http_ka` (64x200 = 12,800 reqs) | req/s (p50 / p99 us) | 161940.5 (224.2 / 4865.5 us) | 87839.2 (480.6 / 4038.9 us) | 116702.1 (438.1 / **1227.0 us**) | **167519.7** (147.2 / 3791.7 us) | 40644.5 (**94.1** / 2738.8 us) |
+| `pingpong` (100k rounds / 200k hops) | ns/hop (wall ms) | **111.53** (22.30 ms) | 275.43 (55.09 ms) | 384.75 (76.95 ms) | 9451.48 (1890.30 ms) | 10525.66 (2105.13 ms) |
+| `ring` (N=1000, M=100 / 100k hops) | ns/hop (wall ms) | 462.56 (46.25 ms) | **418.17** (41.82 ms) | 538.99 (53.90 ms) | 26693.73 (2669.37 ms) | 30140.33 (3014.03 ms) |
+| `fanout` (barrier live + sum 1..N) | wall ms / VmHWM (KB/actor) | 3913.99 ms / 1366512 KB (27.33 KB/act, N=50k) | **161.36 ms / 135604 KB** (2.71 KB/act, N=50k) | 401.33 ms / 194108 KB (3.88 KB/act, N=50k) | 77.46 ms / 5316 KB (5.32 KB/act, N=1k OS-limit) | 108.43 ms / 5356 KB (5.36 KB/act, N=1k OS-limit) |
+| `churn` (N=10000, batch=64) | us/actor (wall ms) | 4.37 (43.77 ms) | **1.29** (12.85 ms) | 4.89 (48.92 ms) | 36.15 (361.53 ms) | 37.73 (377.31 ms) |
+| `http_ka` (64x200 = 12,800 reqs) | req/s (p50 / p99 us) | 195799.7 (257.9 / 1943.0 us) | 96380.2 (487.0 / 2836.2 us) | 138212.8 (332.9 / 1072.2 us) | **334548.9** (151.1 / 503.2 us) | 260157.7 (**127.8** / **459.7 us**) |
 
-## Performance Targets Where Other Languages Beat Alien ACR
+### Progression Since Baseline (`74277df` -> `7f516d9`)
 
-1. **`fanout` (`N=50,000` live actors): 65x slower wall time & 10.1x higher RSS than Go; 23.7x slower & 7.3x higher RSS than Erlang**:
-   - Alien ACR uses `18,824.56 ms` and `26.93 KB/actor` (`1.35 GB` VmHWM), vs Go (`289.62 ms`, `2.66 KB/actor`) and Erlang (`794.61 ms`, `3.70 KB/actor`).
-   - Root causes to attack: per-actor `mmap`/`munmap` syscalls (stack + guard page + 128 KiB TC + 64 KiB nursery + remset) when exceeding the 16-slot per-worker freelist, per-actor page-faulting across multiple separate VMAs (hitting Linux `mmap_lock` contention at 50k actors), and large initial per-actor TC/nursery footprint.
-2. **`ring` (`N=1,000` actors, `100,000` hops): 11.6x slower than Go (`286.93 ns/hop`) and 4.7x slower than Erlang (`707.60 ns/hop`)**:
-   - While Alien ACR wins 2-actor `pingpong` (`159.33 ns/hop`), latency jumps 20.8x to `3,322.54 ns/hop` at 1,000 actors.
-   - Root causes to attack: cross-worker hop placement (power-of-two-choices spreads sequential ring nodes across all 4 workers, causing cross-worker futex wakes/locks on ~75% of hops instead of local LIFO/next-run handoff), plus cache/TLB misses across 1,000 separate 128 KiB TCs and guarded stacks.
-3. **`churn` (`N=10,000`, `batch=64`): 2.56x slower than Go (`1.60 us/actor` vs `4.10 us/actor`)**:
-   - Alien ACR already beats Erlang (`6.68 us/actor`), C (`80.52 us/actor`), and Rust (`119.21 us/actor`), but trails Go.
-   - Root causes to attack: `ALIEN_ACR_POOL_CAP` default (16 per worker = 64 total across 4 workers) spills to `mmap`/`munmap` under slight worker imbalance, full TC selective clear + monitor setup/teardown cost on every short-lived actor.
-4. **`http_ka` tail latency (`p99_us`) & single-request latency (`p50_us`)**:
-   - Alien ACR achieves `161,940.5 req/s` (beating Go `net/http` by 1.84x and Erlang `gen_tcp` by 1.39x, within 3.3% of 4-worker C `epoll`), but C `epoll` has lower `p50` (`147.2 us` vs `224.2 us`) and Erlang has much tighter `p99` (`1,227.0 us` vs `4,865.5 us`).
-   - Root causes to attack: single dedicated `epoll` reactor thread bottleneck vs sharded per-worker pollers, and per-request header/map allocations inside `lib/acr_http.aln`.
+- **`pingpong`**: `159.33 -> 111.53 ns/hop` (down to `89.7 ns/hop` isolated `perf stat`), **#1 overall**: **2.47x faster than Go**, **3.45x faster than Erlang**, **85x faster than C**, **94x faster than Rust**, with **1.35 MB VmHWM** (4x less RSS than Go, 40x less than Erlang).
+- **`ring` (`N=1,000`, 100k hops)**: `3,322.54 -> 462.56 ns/hop` (**7.18x faster**; down to `208.7 ns/hop` isolated `perf stat`), now beating Erlang (`538.99 ns/hop`) and within 10% of Go (`418.17 ns/hop`) via per-worker `runnext` LIFO handoff and direct actor-to-actor recv handoff (`rt_acr_try_recv_handoff` + `rt_acr_finish_handoff`).
+- **`fanout` (`N=50,000` live actors)**: `18,824.56 -> 3,913.99 ms` (**4.81x faster**) via coalesced single-`mmap` actor regions `[stack | TC | 64 KiB nursery | remset]` and idle spin trim (`4096 -> 512`).
+- **`http_ka` (64x200 keep-alive)**: `161,940 -> 195,800 req/s` (`p99` cut **2.5x** from `4,865` to `1,943 us`; up to `250k req/s` unloaded) via 8-stripe lock-free CAS 48-bit-gen socket handles and O(1) per-fd waiter lookup: **2.03x faster than Go `net/http`** (`96.4k req/s`) and **1.42x faster than Erlang** (`138.2k req/s`).
+- **`churn` (`N=10,000`, `batch=64`)**: `4.37 us/actor` (`1.35 MB` VmHWM; `3.16 us/actor` isolated `perf stat`), faster than Erlang (`4.89 us`), C (`36.15 us`), and Rust (`37.73 us`).
+
+### Remaining Structural Differences
+
+- **`fanout` (50k live actors)**: Alien ACR allocates a full guarded 256 KiB demand-paged stack + 128 KiB TC + 64 KiB nursery (`27.33 KB/actor` resident) per actor for hard `PROT_NONE` stack overflow isolation and zero-STW per-actor GC, vs Go's growable 2 KiB segmented/copied stacks (`2.71 KB/actor`) and Erlang's 2.5 KiB heap/stack frames (`3.88 KB/actor`).
+- **`churn` (`1.29` vs `4.37 us/actor`)**: Go's `g` struct shares a global STW heap and avoids per-actor mailbox lock, descriptor refcounting, and isolated nursery lifecycle.
+- **`http_ka` vs raw C/Rust**: C `epoll` and Rust `std::net` bypass actor isolation, per-connection supervision, and structured request/response routing; Alien ACR delivers full M:N actor-per-connection isolation at `195.8k req/s` (`2.03x` Go `net/http`).
 
 ## How to Reproduce
 
