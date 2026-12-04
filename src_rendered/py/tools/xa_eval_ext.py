@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1082 fns, 0 structs | 143 effectful]
+# [Alien pure view (python) | 1083 fns, 0 structs | 143 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3528,6 +3528,8 @@ def xae_validate_type_expr_bangs_in(texpr, allow_bang, allow_val):
             elif al_equal(s, "or"):
                 if (n < 2):
                     return xae_raise("Type error: or expects at least 2 type arguments")
+                elif (not al_truthy(xae_union_has_nonnil_p(args))):
+                    return xae_raise("Type error: union type or cannot contain only nil")
                 else:
                     return xae_validate_union_members_shape(args)
             elif al_equal(s, "values"):
@@ -3834,6 +3836,16 @@ def xae_alias_check_all(names: XaeStrList, done: XaeStrSet, smap: XaeSymMap) -> 
     else:
         return xae_alias_check_all(tail(names), xae_alias_check_dfs(head(names), {}, done, smap), smap)
 
+# True when a closed union's member list has a non-nil member: `nil` only spells nullability, so the
+# all-nil `(or nil nil)` names no type and is rejected exactly as the compiler rejects it.
+def xae_union_has_nonnil_p(xs) -> bool:
+    if (not pairp(xs)):
+        return None
+    elif (not (head(xs) is None)):
+        return True
+    else:
+        return xae_union_has_nonnil_p(tail(xs))
+
 # Validates closed-union members: the nullable `nil` member is allowed, every other member is an ordinary
 # type argument (so a !unique member is rejected like any other nested uniqueness annotation).
 def xae_validate_union_members(xs, smap, tpset, effset):
@@ -3950,6 +3962,8 @@ def xae_validate_type_expr(texpr, smap, tpset, effset, intarg, allow_val):
             elif al_equal(s, "or"):
                 if (n < 2):
                     return xae_raise("Type error: or expects at least 2 type arguments")
+                elif (not al_truthy(xae_union_has_nonnil_p(args))):
+                    return xae_raise("Type error: union type or cannot contain only nil")
                 else:
                     return xae_validate_union_members(args, smap, tpset, effset)
             elif al_equal(s, "values"):

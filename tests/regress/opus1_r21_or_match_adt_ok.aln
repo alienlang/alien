@@ -1,0 +1,37 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-1 R21: `match` with ADT patterns over a closed-union or nullable scrutinee (`(or (Opt i64) str)`,
+;; `(? Sh)`) narrows the scrutinee to the ADT member inside each variant arm, through the jump-table and
+;; sequential lowerings. A union that also holds a plain vector cannot be narrowed by the tag (a `(vec i64)`
+;; may carry the tag fixnum in slot 0), so its arm binders stay unchecked and runtime-checked.
+(data (Opt a) (Non) (Som (v a)))
+
+(data Sh (Ci (r i64)) (Sq (s i64)) (Tr (a i64)))
+
+(struct Pt (x i64) (y i64))
+
+;; A gradual hop that hides a value's static type.
+(def id ((x any)) -> any x)
+
+;; Reads an ADT value's variant tag from slot 0.
+(def tagof ((x any)) -> i64 (vec-ref x 0))
+
+(def opt-or-str ((x (or (Opt i64) str))) -> i64 (match x ((Som v) v) ((Non) 0) (_ -1)))
+
+(def sh-or-int ((x (or Sh i64))) -> i64 (match x ((Ci r) r) ((Sq s) s) ((Tr a) a) (n 99)))
+
+(def nullable-sh ((x (? Sh))) -> i64 (match x ((Ci r) r) ((Sq s) s) ((Tr a) a) (_ -1)))
+
+(def nullable-opt ((x (? (Opt i64)))) -> i64 (match x ((Som v) v) ((Non) 0) (_ -1)))
+
+(def mixed ((x (or (Opt i64) Pt str nil))) -> i64
+  (cond ((null x) -2) ((stringp x) (string-length x)) ((Pt-p x) (Pt-x x)) (t (match x ((Som v) v) ((Non) 0)))))
+
+(def with-vec ((x (or (Opt str) (vec i64)))) -> i64 (match x ((Som v) (string-length v)) ((Non) 0) (_ -1)))
+
+(def main () -> (list any) !try
+  (let ((k (tagof (id (Som "q")))))
+    (list (opt-or-str (Som 4)) (opt-or-str (Non)) (opt-or-str "s")
+          (sh-or-int (Ci 4)) (sh-or-int (Tr 7)) (sh-or-int 5)
+          (nullable-sh (Sq 3)) (nullable-sh nil) (nullable-opt (Som 6)) (nullable-opt nil)
+          (mixed (Som 8)) (mixed (Non)) (mixed "ab") (mixed (make-Pt 7 8)) (mixed nil)
+          (with-vec (Som "abc")) (with-vec (vec 1 2)) (xa-try (lambda () (with-vec (vec k 5)))))))

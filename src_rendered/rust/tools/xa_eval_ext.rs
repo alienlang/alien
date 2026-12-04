@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1082 fns, 0 structs | 143 effectful]
+// [Alien pure view (rust) | 1083 fns, 0 structs | 143 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4059,6 +4059,8 @@ pub fn xae_validate_type_expr_bangs_in(texpr: Val, allow_bang: Val, allow_val: V
             } else if (s == "or") {
                 if (n < 2) {
                     xae_raise("Type error: or expects at least 2 type arguments")
+                } else if (!al_truthy(xae_union_has_nonnil_p(args))) {
+                    xae_raise("Type error: union type or cannot contain only nil")
                 } else {
                     xae_validate_union_members_shape(args)
                 }
@@ -4422,6 +4424,18 @@ pub fn xae_alias_check_all(names: XaeStrList, done: XaeStrSet, smap: XaeSymMap) 
     }
 }
 
+/// True when a closed union's member list has a non-nil member: `nil` only spells nullability, so the
+/// all-nil `(or nil nil)` names no type and is rejected exactly as the compiler rejects it.
+pub fn xae_union_has_nonnil_p(xs: Val) -> bool {
+    if (!pairp(xs)) {
+        None
+    } else if (!head(xs).is_none()) {
+        true
+    } else {
+        xae_union_has_nonnil_p(tail(xs))
+    }
+}
+
 /// Validates closed-union members: the nullable `nil` member is allowed, every other member is an ordinary
 /// type argument (so a !unique member is rejected like any other nested uniqueness annotation).
 pub fn xae_validate_union_members(xs: Val, smap: Val, tpset: Val, effset: Val) -> Val {
@@ -4550,6 +4564,8 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
             } else if (s == "or") {
                 if (n < 2) {
                     xae_raise("Type error: or expects at least 2 type arguments")
+                } else if (!al_truthy(xae_union_has_nonnil_p(args))) {
+                    xae_raise("Type error: union type or cannot contain only nil")
                 } else {
                     xae_validate_union_members(args, smap, tpset, effset)
                 }

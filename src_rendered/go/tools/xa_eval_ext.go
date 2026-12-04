@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1082 fns, 0 structs | 143 effectful]
+// [Alien pure view (go) | 1083 fns, 0 structs | 143 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -4226,6 +4226,8 @@ func xaeValidateTypeExprBangsIn(texpr any, allowBang any, allowVal any) any {
 			} else if alEqual(s, "or") {
 				if (n < 2) {
 					return xaeRaise("Type error: or expects at least 2 type arguments")
+				} else if (!alTruthy(xaeUnionHasNonnilP(args))) {
+					return xaeRaise("Type error: union type or cannot contain only nil")
 				} else {
 					return xaeValidateUnionMembersShape(args)
 				}
@@ -4582,6 +4584,18 @@ func xaeAliasCheckAll(names XaeStrList, done XaeStrSet, smap XaeSymMap) XaeStrSe
 	}
 }
 
+// True when a closed union's member list has a non-nil member: `nil` only spells nullability, so the
+// all-nil `(or nil nil)` names no type and is rejected exactly as the compiler rejects it.
+func xaeUnionHasNonnilP(xs any) bool {
+	if (!pairp(xs)) {
+		return nil
+	} else if (!(alHead(xs) == nil)) {
+		return true
+	} else {
+		return xaeUnionHasNonnilP(alTail(xs))
+	}
+}
+
 // Validates closed-union members: the nullable `nil` member is allowed, every other member is an ordinary
 // type argument (so a !unique member is rejected like any other nested uniqueness annotation).
 func xaeValidateUnionMembers(xs any, smap any, tpset any, effset any) any {
@@ -4714,6 +4728,8 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any,
 			} else if alEqual(s, "or") {
 				if (n < 2) {
 					return xaeRaise("Type error: or expects at least 2 type arguments")
+				} else if (!alTruthy(xaeUnionHasNonnilP(args))) {
+					return xaeRaise("Type error: union type or cannot contain only nil")
 				} else {
 					return xaeValidateUnionMembers(args, smap, tpset, effset)
 				}

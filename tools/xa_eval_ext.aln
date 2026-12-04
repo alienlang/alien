@@ -2621,9 +2621,10 @@
               (xae-raise "Type error: pid expects 1 type argument")
               (xae-validate-type-expr-list args nil)))
            ((equal s "or")
-            (if (fx< n 2)
-              (xae-raise "Type error: or expects at least 2 type arguments")
-              (xae-validate-union-members-shape args)))
+            (cond
+              ((fx< n 2) (xae-raise "Type error: or expects at least 2 type arguments"))
+              ((not (xae-union-has-nonnil-p args)) (xae-raise "Type error: union type or cannot contain only nil"))
+              (t (xae-validate-union-members-shape args))))
            ((equal s "values")
             (cond
               ((not allow-val)
@@ -2865,6 +2866,14 @@
     done
     (xae-alias-check-all (cdr names) (xae-alias-check-dfs (car names) (map) done smap) smap)))
 
+;; True when a closed union's member list has a non-nil member: `nil` only spells nullability, so the
+;; all-nil `(or nil nil)` names no type and is rejected exactly as the compiler rejects it.
+(def xae-union-has-nonnil-p (xs) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((not (null (car xs))) t)
+    (t (xae-union-has-nonnil-p (cdr xs)))))
+
 ;; Validates closed-union members: the nullable `nil` member is allowed, every other member is an ordinary
 ;; type argument (so a !unique member is rejected like any other nested uniqueness annotation).
 (def xae-validate-union-members (xs smap tpset effset)
@@ -2960,9 +2969,10 @@
               (xae-raise "Type error: pid expects 1 type argument")
               (xae-validate-type-expr (car args) smap tpset effset t nil)))
            ((equal s "or")
-            (if (fx< n 2)
-              (xae-raise "Type error: or expects at least 2 type arguments")
-              (xae-validate-union-members args smap tpset effset)))
+            (cond
+              ((fx< n 2) (xae-raise "Type error: or expects at least 2 type arguments"))
+              ((not (xae-union-has-nonnil-p args)) (xae-raise "Type error: union type or cannot contain only nil"))
+              (t (xae-validate-union-members args smap tpset effset))))
            ((equal s "values")
             (cond
               ((not allow-val)

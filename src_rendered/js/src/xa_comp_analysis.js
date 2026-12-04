@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 2125 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 2141 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2143,6 +2143,34 @@ function xaLookupTdeclInfo(nm, stbl, isstypes) {
   }
 }
 
+/**
+ * Non-nil members of a closed union's member list, in order. A `nil` member spells nullability, so
+ * `(or nil T ...)` is exactly `(? (or T ...))`; only the other members are type arguments.
+ */
+function xaOrNonnilArgs(xs, acc) {
+  if ((pairp(xs) === null)) {
+    return reverse(acc);
+  } else if ((head(xs) === null)) {
+    return xaOrNonnilArgs(tail(xs), acc);
+  } else {
+    return xaOrNonnilArgs(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/**
+ * Maps every `nil` member of a closed union's member list to the `"nil"` type the canonicalizer hoists into
+ * the surrounding `(? ...)`, so a raw `(or nil T)` infers as `(? T)` instead of being poisoned to `any`.
+ */
+function xaOrNilMembersAsType(xs, acc) {
+  if ((pairp(xs) === null)) {
+    return reverse(acc);
+  } else if ((head(xs) === null)) {
+    return xaOrNilMembersAsType(tail(xs), cons("nil", acc));
+  } else {
+    return xaOrNilMembersAsType(tail(xs), cons(head(xs), acc));
+  }
+}
+
 /** Checks whether a name appears in the module-wide set of declared generic type parameter names. */
 function xaAllTparamsHasP(low, stbl, isstypes) {
   if ((stbl === null)) {
@@ -2298,8 +2326,9 @@ function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
             return null;
           }
         } else if (al_equal(s, "or")) {
-          if ((argc >= 2n)) {
-            return xaIsTypeExprLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, strict);
+          const nn = xaOrNonnilArgs(args, null);
+          if (((argc >= 2n) && pairp(nn))) {
+            return xaIsTypeExprLoop(xaPushTargsTag(reverse(nn), true, rem), stbl, isstypes, tpset, allow_alltp, strict);
           } else {
             return null;
           }
@@ -2444,10 +2473,13 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
             return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
           }
         } else if (al_equal(hs, "or")) {
+          const nn = xaOrNonnilArgs(args, null);
           if ((got < 2n)) {
             throw new Error(("Type error: Type or expects at least 2 type arguments, got " + String(got)));
+          } else if ((nn === null)) {
+            throw new Error("Type error: union type or cannot contain only nil");
           } else {
-            return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
+            return xaNormTypeValidateCore(xaPushTargsTag(reverse(nn), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
           }
         } else if ((al_equal(hs, "map") || al_equal(hs, "pair"))) {
           if ((!(al_equal(got, 2n)))) {
@@ -2612,11 +2644,14 @@ function xaNormOrFin(rs, optp) {
 
 /**
  * Normalizes `(or T1 T2 ...)` to its runtime descriptor: `0` when any member is trivial (`any`/`bool`),
- * otherwise the deduplicated, nullability-hoisted `(or ...)` / `(opt or ...)` descriptor.
+ * otherwise the deduplicated, nullability-hoisted `(or ...)` / `(opt or ...)` descriptor (a `nil` member
+ * only marks the union nullable).
  */
 function xaNormOrMembers(ms, stbl, isstypes, tpset, allow_alltp, acc) {
   if ((ms === null)) {
     return xaNormOrFin(reverse(head(acc)), tail(acc));
+  } else if ((head(ms) === null)) {
+    return xaNormOrMembers(tail(ms), stbl, isstypes, tpset, allow_alltp, cons(head(acc), true));
   } else {
     const c = xaNormTypeIn(head(ms), stbl, isstypes, tpset, allow_alltp);
     if (al_truthy(xaNormOrTrivialP(c))) {
@@ -3584,10 +3619,45 @@ function xaRetPredHeadSymP(hd) {
 }
 
 /**
- * Tests whether one argument of an `(or ...)` form reads as a type rather than as a predicate call:
- * a bare symbol (`i64`), a builtin container application, or a capitalized user type.
+ * Tests whether `hd` names a declared parameterized user type (a generic struct, ADT, or type alias) in the
+ * caller's declaration context `ctx`: `(tbl stbl isstypes)` for the scanner's type table, `(env env)` for
+ * module and template rewriting, `(ta sdmap tamap)` for the alias pass, or `nil` (no user types known).
+ * The reader folds symbol case, so only the declarations can tell `(Box i64)` from a predicate call.
  */
-function xaRetOrTypeArgP(a) {
+function xaRetUserTypeHeadP(hd, ctx) {
+  if (((ctx === null) || (hd === null) || (symbolp(hd) === null))) {
+    return null;
+  } else {
+    const nm = stringDowncase(String(hd));
+    const k = head(ctx);
+    if (al_eq(k, sym("tbl"))) {
+      const td = xaLookupTdeclInfo(nm, nth(1n, ctx), nth(2n, ctx));
+      return (al_bool((!(td === null))) && (numberp(nth(1n, td)) && al_bool((nth(1n, td) > 0n))));
+    } else if (al_eq(k, sym("env"))) {
+      const ar = xaModTypeArity(hd, nth(1n, ctx));
+      return (numberp(ar) && al_bool((ar > 0n)));
+    } else if (al_eq(k, sym("ta"))) {
+      const sh = xaAvlGet(nm, nth(1n, ctx));
+      const ah = xaAvlGet(nm, nth(2n, ctx));
+      return (
+        (al_bool((!(sh === null))) && (numberp(tail(sh)) && al_bool((tail(sh) > 0n)))) ||
+        (
+          al_bool((!(ah === null))) &&
+          (pairp(tail(ah)) && (numberp(nth(0n, tail(ah))) && al_bool((nth(0n, tail(ah)) > 0n))))
+        )
+      );
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Tests whether one argument of an `(or ...)` form reads as a type rather than as a predicate call:
+ * a bare symbol (`i64`), a builtin container application, or an application of a user type declared
+ * in `ctx` (see `xa-ret-user-type-head-p`).
+ */
+function xaRetOrTypeArgP(a, ctx) {
   if (symbolp(a)) {
     return true;
   } else if ((pairp(a) === null)) {
@@ -3598,14 +3668,10 @@ function xaRetOrTypeArgP(a) {
     return null;
   } else if (al_truthy(xaRetPredHeadSymP(head(a)))) {
     return null;
+  } else if (al_truthy(xaRetUserTypeHeadP(head(a), ctx))) {
+    return true;
   } else {
-    const raw = String(head(a));
-    const low = stringDowncase(raw);
-    const c0 = ((al_len(raw) > 0n) ? al_at(raw, 0n) : 0n);
-    return al_or(
-      xaStrIn(low, "list", "vec", "pvec", "!vec", "map", "!map", "pair", "tuple", "fn", "?", "or", "pid", "future", "slice", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec", "!i64-vec", "!f64-vec", "!f32-vec", "!i32-vec", "!u8-vec"),
-      () => (al_bool((c0 >= 65n)) && al_bool((c0 <= 90n)))
-    );
+    return xaStrIn(stringDowncase(String(head(a))), "list", "vec", "pvec", "!vec", "map", "!map", "pair", "tuple", "fn", "?", "or", "pid", "future", "slice", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec", "!i64-vec", "!f64-vec", "!f32-vec", "!i32-vec", "!u8-vec");
   }
 }
 
@@ -3613,13 +3679,13 @@ function xaRetOrTypeArgP(a) {
  * Tests whether every argument of an `(or ...)` form reads as a type, so a closed union type argument
  * is never mistaken for a predicate disjunction.
  */
-function xaRetOrTypeArgsP(as) {
+function xaRetOrTypeArgsP(as, ctx) {
   if ((as === null)) {
     return true;
   } else if ((pairp(as) === null)) {
     return null;
-  } else if (al_truthy(xaRetOrTypeArgP(head(as)))) {
-    return xaRetOrTypeArgsP(tail(as));
+  } else if (al_truthy(xaRetOrTypeArgP(head(as), ctx))) {
+    return xaRetOrTypeArgsP(tail(as), ctx);
   } else {
     return null;
   }
@@ -3629,7 +3695,7 @@ function xaRetOrTypeArgsP(as) {
  * Recognizes a closed union TYPE argument `(or T1 T2 ...)`, so the `or` refinement head never swallows
  * the element type of `-> (<container> (or ...))`.
  */
-function xaRetOrTypeUnionP(p0) {
+function xaRetOrTypeUnionP(p0, ctx) {
   return (
     pairp(p0)
       ? (
@@ -3640,7 +3706,7 @@ function xaRetOrTypeUnionP(p0) {
                 al_equal(stringDowncase(String(head(p0))), "or")
                   ? (
                     al_truthy(xaProperListP(p0))
-                      ? ((xaListLen(tail(p0)) >= 2n) ? xaRetOrTypeArgsP(tail(p0)) : null)
+                      ? ((xaListLen(tail(p0)) >= 2n) ? xaRetOrTypeArgsP(tail(p0), ctx) : null)
                       : null
                   )
                   : null
@@ -3655,14 +3721,20 @@ function xaRetOrTypeUnionP(p0) {
 
 /**
  * Tests whether a 2-element return spec's second item starts with a known refinement predicate head,
- * distinguishing `(list (= x 999))` refinements from nested type arguments like `(list (or i64 str))`.
+ * distinguishing `(list (= x 999))` refinements from nested type arguments like `(list (or i64 str))` and
+ * `(list (or (Box i64) str))` (whose user type `ctx` declares; see `xa-ret-user-type-head-p`).
  */
-function xaRetPredHeadP(p0) {
+function xaRetPredHeadCtxP(p0, ctx) {
   return (
     pairp(p0)
-      ? (al_truthy(xaRetPredHeadSymP(head(p0))) ? al_bool((xaRetOrTypeUnionP(p0) === null)) : null)
+      ? (al_truthy(xaRetPredHeadSymP(head(p0))) ? al_bool((xaRetOrTypeUnionP(p0, ctx) === null)) : null)
       : null
   );
+}
+
+/** Context-free `xa-ret-pred-head-ctx-p`, for callers that know no user type declarations. */
+function xaRetPredHeadP(p0) {
+  return xaRetPredHeadCtxP(p0, null);
 }
 
 /** Splits a return refinement `(T (pred result ...))` under optional local `tpset` while leaving generic return types intact. */
@@ -3703,7 +3775,7 @@ function xaSplitRetRefinementTp(rawret, stbl, isstypes, tpset) {
           al_equal(ts, "!vec") ||
           al_equal(ts, "future") ||
           al_equal(ts, "pid"))) {
-          if ((al_truthy(mentRes) || al_truthy(xaRetPredHeadP(p0)))) {
+          if ((al_truthy(mentRes) || al_truthy(xaRetPredHeadCtxP(p0, [sym("tbl"), stbl, isstypes])))) {
             return cons(t0, p0);
           } else {
             return cons(rawret, null);
@@ -13284,7 +13356,7 @@ function xaMtpRetRefinedP(rawret, env, tpset) {
   if (((pairp(p0) === null) || al_truthy(xaMtpHoleP(p0)))) {
     return null;
   } else if (al_truthy(xaMtpHoleP(t0))) {
-    return (al_truthy(mentRes) ? mentRes : xaRetPredHeadP(p0));
+    return (al_truthy(mentRes) ? mentRes : xaRetPredHeadCtxP(p0, [sym("env"), env]));
   } else if (symbolp(t0)) {
     const ts = stringDowncase(String(t0));
     if ((al_equal(ts, "values") ||
@@ -13302,7 +13374,7 @@ function xaMtpRetRefinedP(rawret, env, tpset) {
         al_equal(ts, "future") ||
         al_equal(ts, "pid")) &&
       (mentRes === null) &&
-      (xaRetPredHeadP(p0) === null))) {
+      (xaRetPredHeadCtxP(p0, [sym("env"), env]) === null))) {
       return null;
     } else {
       return true;
@@ -14317,7 +14389,7 @@ function xaModRwRetSig(rawret, lex, env) {
               al_equal(ts, "future") ||
               al_equal(ts, "pid")) &&
             (mentRes === null) &&
-            (xaRetPredHeadP(p0) === null)))) {
+            (xaRetPredHeadCtxP(p0, [sym("env"), env]) === null)))) {
           return xaModRwType(rawret, fntps, env);
         } else {
           return [xaModRwType(t0, fntps, env), xaModRwExpr(p0, xaAvlPut("result", true, lex), env)];
@@ -16849,7 +16921,7 @@ function xaTaRwRet(rawret, submap, sdmap, tamap, tlim) {
         al_equal(ts, "!vec") ||
         al_equal(ts, "future") ||
         al_equal(ts, "pid"))) {
-        if ((al_truthy(mentRes) || al_truthy(xaRetPredHeadP(p0)))) {
+        if ((al_truthy(mentRes) || al_truthy(xaRetPredHeadCtxP(p0, [sym("ta"), sdmap, tamap])))) {
           return [xaTaRwType(t0, submap, sdmap, tamap, tlim), xaTaRwExprEval(p0, submap, sdmap, tamap, tlim, null)];
         } else {
           return xaTaRwType(rawret, submap, sdmap, tamap, tlim);
@@ -23916,7 +23988,7 @@ function xaGtypRawEval(rawt, tmap, st0, kstk) {
         return xaGtypRawEval(head(args), tmap, st0, cons([0n, hs, null, tail(args)], kstk));
       }
     } else if (al_equal(hs, "or")) {
-      const args = tail(rawt);
+      const args = xaOrNilMembersAsType(tail(rawt), null);
       if ((args === null)) {
         return xaGtypRawCont(null, tmap, st0, kstk);
       } else if ((tail(args) === null)) {
@@ -24581,6 +24653,48 @@ function xaGtypHetCompatGP(h, g, subst) {
   } else {
     return null;
   }
+}
+
+/**
+ * Element types a heterogeneous literal type `("h" ctor elems)` carries (one per literal slot), or `nil` when it
+ * carries none (an `append` result): only a type with elements may be checked member-by-member.
+ */
+function xaGtypHetElems(h) {
+  const es = xaNthSafe(2n, h);
+  if (pairp(es)) {
+    return es;
+  } else {
+    return null;
+  }
+}
+
+/** Appends the element types of `bs` missing from `as` (structural equality), keeping `as` first. */
+function xaGtypHetMerge(as, bs, acc) {
+  if ((bs === null)) {
+    return xaAppendFast(as, reverse(acc));
+  } else if ((al_truthy(xaGtypOrMemberP(head(bs), as)) || al_truthy(xaGtypOrMemberP(head(bs), acc)))) {
+    return xaGtypHetMerge(as, tail(bs), acc);
+  } else {
+    return xaGtypHetMerge(as, tail(bs), cons(head(bs), acc));
+  }
+}
+
+/**
+ * Heterogeneous literal type `("h" ctor ...)` carrying the element type set `ds` only while it stays small
+ * enough to check member by member against a closed union element type (at most `xa-gtyp-or-lim` types of
+ * at most 256 nodes in all); a larger set carries no element types, which only a bare `list`/`vec` accepts.
+ */
+function xaGtypMkHetSet(c, ds, subst) {
+  if (((xaListLen(ds) <= xaGtypOrLim()) && (xaGtypSizeN(ds, subst, 0n, 256n) <= 256n))) {
+    return ["h", c, ds];
+  } else {
+    return ["h", c];
+  }
+}
+
+/** Type of a heterogeneous list literal from its element types (deduplicated; see `xa-gtyp-mk-het-set`). */
+function xaGtypHetListType(elems, subst) {
+  return xaGtypMkHetSet("list", xaGtypHetMerge(null, elems, null), subst);
 }
 
 /** Tests whether every rigid effect variable string in `evs1` appears in `evs2`. */
@@ -25696,13 +25810,81 @@ function xaGtypEnvBindParams(params, ptypes, env) {
   }
 }
 
-/** Refines a generic or concrete ADT variable's per-field types in `env` for discriminant `tagk` via `__xa_data_meta`. */
-function xaGtypRefineAdtVar(vnm, tagk, env, state, dyn) {
-  const vhit = xaAvlGet(vnm, head(env));
-  if ((vhit === null)) {
-    return env;
+/** Tests whether union member `m` is an instance of the ADT `dstr` (`"struct:<name>"`) a variant tag belongs to. */
+function xaGtypAdtOfTagP(m, dstr) {
+  return (
+    (stringp(m) && al_equal(m, dstr)) ||
+    (pairp(m) && (al_equal(head(m), "g") && al_equal(("struct:" + nth(1n, m)), dstr)))
+  );
+}
+
+/**
+ * Tests whether a closed-union member other than the matched ADT can never pass that ADT's `match` discriminant
+ * test (a vector holding the variant's tag fixnum in slot 0): non-vectors fail `vecp`, a struct or persistent
+ * vector keeps a header symbol in slot 0, and another ADT's variants carry other tags. A plain vector or tuple
+ * (or a member of unknown kind) may hold that fixnum, so it blocks narrowing.
+ */
+function xaGtypAdtTagOtherSafeP(m) {
+  const k = xaGtypMemberKind(m);
+  return (al_bool((!(k === null))) && al_bool((!(al_truthy(xaStrIn(k, "vec", "tuple"))))));
+}
+
+/**
+ * Scans a closed union's members for the single instance of ADT `dstr`, returning it when every other member
+ * is safe per `xa-gtyp-adt-tag-other-safe-p`, else nil.
+ */
+function xaGtypAdtTagMemberLoop(ms, dstr, subst, hit) {
+  if ((ms === null)) {
+    return hit;
   } else {
-    const vt = xaGtypDeref(tail(vhit), head(dyn));
+    const m = xaGtypDeref(head(ms), subst);
+    if (al_truthy(xaGtypAdtOfTagP(m, dstr))) {
+      if ((hit === null)) {
+        return xaGtypAdtTagMemberLoop(tail(ms), dstr, subst, m);
+      } else {
+        return null;
+      }
+    } else if (al_truthy(xaGtypAdtTagOtherSafeP(m))) {
+      return xaGtypAdtTagMemberLoop(tail(ms), dstr, subst, hit);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Member of a closed-union or nullable scrutinee type `vt` that a passed discriminant test for variant tag
+ * `tagk` proves the value has (`(? (Opt i64))` or `(or (Opt i64) str)` -> `(Opt i64)`), or nil when `vt`
+ * is neither or the tag cannot single one member out soundly.
+ */
+function xaGtypAdtTagMember(vt, tagk, st0, subst) {
+  const dstr = xaSbGetVal(("datatag:" + String(tagk)), st0);
+  const isopt = (pairp(vt) && al_equal(head(vt), "?"));
+  const inner = (al_truthy(isopt) ? xaGtypDeref(nth(1n, vt), subst) : vt);
+  if ((!stringp(dstr))) {
+    return null;
+  } else if (al_truthy(xaGtypOrP(inner))) {
+    return xaGtypAdtTagMemberLoop(nth(1n, inner), dstr, subst, null);
+  } else if ((al_truthy(isopt) && al_truthy(xaGtypAdtOfTagP(inner, dstr)))) {
+    return inner;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Refines a generic or concrete ADT variable's per-field types in `env` for discriminant `tagk` via `__xa_data_meta`.
+ * A nullable or closed-union variable is first narrowed to the ADT member the passed tag test proves.
+ */
+function xaGtypRefineAdtVar(vnm, tagk, env0, state, dyn) {
+  const vhit = xaAvlGet(vnm, head(env0));
+  if ((vhit === null)) {
+    return env0;
+  } else {
+    const vt0 = xaGtypDeref(tail(vhit), head(dyn));
+    const um = xaGtypAdtTagMember(vt0, tagk, al_vec_ref(state, 3n), head(dyn));
+    const vt = ((um === null) ? vt0 : um);
+    const env = ((um === null) ? env0 : xaGtypEnvPut(vnm, um, env0));
     if (((pairp(vt) && al_equal(head(vt), "g")) || (stringp(vt) && al_truthy(xaTypIsStructP(vt))))) {
       const isgen = (pairp(vt) && al_equal(head(vt), "g"));
       const tname = (al_truthy(isgen) ? nth(1n, vt) : al_sub(vt, 7n, al_len(vt)));
@@ -26662,6 +26844,100 @@ function xaGtypChkArgPairs(hn, args, exps, state, dyn) {
 }
 
 /**
+ * Recognizes an unshadowed list/vector literal constructor (`(list ...)`, `(vec ...)`, a quoted proper list or
+ * vector, or a `#(...)` literal). The type the checker infers for such an expression lists exactly the element
+ * types it is built from, so a heterogeneous one may be checked element by element against its expected type.
+ */
+function xaGtypLitCtorExprP(e, env, state) {
+  return (
+    pairp(e)
+      ? (
+        al_truthy(xaProperListP(e))
+          ? (
+            symbolp(head(e))
+              ? (
+                (!(head(e) === null))
+                  ? (() => {
+                    const hs = stringDowncase(String(head(e)));
+                    if ((al_equal(hs, "list") || al_equal(hs, "vec"))) {
+                      return xaGtypBuiltinHeadP(hs, env, state);
+                    } else if (al_equal(hs, "quote")) {
+                      return (pairp(tail(e)) ? (pairp(nth(1n, e)) ? xaProperListP(nth(1n, e)) : null) : null);
+                    } else if (al_equal(hs, "__xa_vec_lit")) {
+                      return true;
+                    } else {
+                      return null;
+                    }
+                  })()
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Checks a heterogeneous literal's element types `es` one by one against the element type `u` of its expected
+ * immutable `(list u)` / `(vec u)` container, returning `(ok . dyn)`.
+ */
+function xaGtypLitElemsFit(es, u, dyn) {
+  if ((es === null)) {
+    return cons(true, dyn);
+  } else {
+    const ur = xaGtypCompatOne(head(es), u, dyn);
+    if (al_truthy(head(ur))) {
+      return xaGtypLitElemsFit(tail(es), u, tail(ur));
+    } else {
+      return cons(null, dyn);
+    }
+  }
+}
+
+/**
+ * Accepts the list/vector literal `e`, whose inferred heterogeneous type is `ta`, as the expected `(list U)` /
+ * `(vec U)` type `tk` of the same constructor when every element fits `U`, so `(list 1 "a")` is a
+ * `(list (or i64 str))`. Only a literal qualifies: a bound variable's heterogeneous type may come from a join
+ * that kept one branch's element types. Returns `(ok . dyn)`, `ok` nil when the rule does not apply.
+ */
+function xaGtypLitFit(e, ta, tk, env, state, dyn) {
+  const da = xaGtypDeref(ta, head(dyn));
+  const dk = xaGtypDeref(tk, head(dyn));
+  if ((pairp(da) &&
+    al_equal(head(da), "h") &&
+    (!(xaGtypHetElems(da) === null)) &&
+    pairp(dk) &&
+    al_equal(head(dk), "g") &&
+    al_equal(nth(1n, da), nth(1n, dk)) &&
+    (al_equal(nth(1n, da), "list") || al_equal(nth(1n, da), "vec")) &&
+    al_equal(xaListLen(nth(2n, dk)), 1n) &&
+    al_truthy(xaGtypLitCtorExprP(e, env, state)))) {
+    return xaGtypLitElemsFit(xaGtypHetElems(da), head(nth(2n, dk)), dyn);
+  } else {
+    return cons(null, dyn);
+  }
+}
+
+/**
+ * Replaces the type of every list/vector literal argument that `xa-gtyp-lit-fit` accepts with its expected type,
+ * so the ordinary argument check that follows sees a fitting container; returns `(arg-types . dyn)`.
+ */
+function xaGtypLitArgs(exprs, tas, tks, env, state, dyn, acc) {
+  if (((pairp(exprs) === null) || (tas === null) || (tks === null))) {
+    return cons(xaAppendFast(reverse(acc), tas), dyn);
+  } else {
+    const fr = xaGtypLitFit(head(exprs), head(tas), head(tks), env, state, dyn);
+    if (al_truthy(head(fr))) {
+      return xaGtypLitArgs(tail(exprs), tail(tas), tail(tks), env, state, tail(fr), cons(head(tks), acc));
+    } else {
+      return xaGtypLitArgs(tail(exprs), tail(tas), tail(tks), env, state, dyn, cons(head(tas), acc));
+    }
+  }
+}
+
+/**
  * Unifies builtin call arguments, skipping unconstrained actuals before consulting the signature table.
  * `symbol-to-string` also accepts the bool and nil singletons alongside symbols.
  */
@@ -27493,7 +27769,7 @@ function xaGtypQuoteCont(val, kstk, dyn) {
         const jt = head(jr);
         const dyn1 = tail(jr);
         if (al_equal(jt, "__het__")) {
-          return xaGtypQuoteCont((al_equal(ctor, "vec") ? ["h", ctor, elems] : ["h", ctor]), rem, dyn1);
+          return xaGtypQuoteCont((al_equal(ctor, "vec") ? ["h", ctor, elems] : xaGtypHetListType(elems, head(dyn1))), rem, dyn1);
         } else if (al_equal(jt, "__err__")) {
           const gid = tail(dyn1);
           return xaGtypQuoteCont((al_equal(ctor, "vec") ? ["g", ctor, [["uv", gid]], elems] : ["g", ctor, [["uv", gid]]]), rem, cons(head(dyn1), (gid + 1n)));
@@ -28111,7 +28387,7 @@ function xaGtypEvalBiPoly(hn, argc, args_orig, arg_vals, state, dyn) {
       const jt = head(jr);
       const dyn1 = tail(jr);
       if (al_equal(jt, "__het__")) {
-        return cons(["h", "list"], dyn1);
+        return cons(xaGtypHetListType(arg_vals, head(dyn1)), dyn1);
       } else if (al_equal(jt, "__err__")) {
         const gid = tail(dyn1);
         return cons(["g", "list", [["uv", gid]]], cons(head(dyn1), (gid + 1n)));
@@ -31069,7 +31345,10 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals0, env, state, dyn) {
         const _sl = xaGtypChkStrictLamArgs(args_orig, ptypes, state, dyn);
         const dyn1 = (
           ((!(fhit === null)) && al_equal(argc, xaListLen(ptypes)))
-            ? xaGtypChkArgPairs(hn, arg_vals, ptypes, state, dyn)
+            ? (() => {
+              const la = xaGtypLitArgs(args_orig, arg_vals, ptypes, env, state, dyn, null);
+              return xaGtypChkArgPairs(hn, head(la), ptypes, state, tail(la));
+            })()
             : dyn
         );
         if (al_truthy(xaGtypWidenedP(grhit))) {
@@ -31100,7 +31379,8 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals0, env, state, dyn) {
           const dyn1 = cons(head(dyn), tail(fr));
           const iptypes0 = xaGtypRawList(rawps, tmap1, st0, null);
           const iptypes = ((fneff === null) ? iptypes0 : xaGtypInstEffPtypes(iptypes0, fneff, null));
-          const dyn2a = xaGtypChkArgPairs(hn, arg_vals, iptypes, state, dyn1);
+          const la = xaGtypLitArgs(args_orig, arg_vals, iptypes, env, state, dyn1, null);
+          const dyn2a = xaGtypChkArgPairs(hn, head(la), iptypes, state, tail(la));
           const _sl = xaGtypChkStrictLamArgs(args_orig, iptypes, state, dyn2a);
           const dyn2 = xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, iptypes, env, state, dyn2a);
           const emap = (
@@ -31488,7 +31768,7 @@ function xaGtypEvalUniq(args, env, kstk, state, dyn) {
       const dyn1 = xaGtypChkLoop([[rhs, env, declt]], state, dyn);
       return xaGtypCont(xaGtypResolveEval(declt, head(dyn1), null), env, kstk, state, dyn1);
     } else {
-      return xaGtypEval(rhs, env, cons([11n, declt, env], kstk), state, dyn);
+      return xaGtypEval(rhs, env, cons([11n, declt, env, rhs], kstk), state, dyn);
     }
   } else if (pairp(tail(args))) {
     return xaGtypEval(nth(1n, args), env, kstk, state, dyn);
@@ -31969,7 +32249,8 @@ function xaGtypContAt(val, env, kstk, state, dyn) {
         } else if (al_equal(cval, "__err__")) {
           return xaGtypCont(declt, oenv, rem, state, dyn);
         } else {
-          const ur = xaGtypCompatOne(cval, declt, dyn);
+          const ur0 = xaGtypCompatOne(cval, declt, dyn);
+          const ur = (al_truthy(head(ur0)) ? ur0 : xaGtypLitFit(al_vec_ref(fr, 3n), cval, declt, oenv, state, dyn));
           if (al_truthy(head(ur))) {
             const dyn1 = tail(ur);
             return xaGtypCont(xaGtypResolveEval(declt, head(dyn1), null), oenv, rem, state, dyn1);
@@ -32061,7 +32342,8 @@ function xaGtypChkRet(expr, env, exp, state, dyn) {
         ? (pairp(nth(1n, dtr)) ? head(nth(1n, dtr)) : "nil")
         : tr
     );
-    const ur = xaGtypCompatOne(chkTr, exp, dyn1);
+    const ur0 = xaGtypCompatOne(chkTr, exp, dyn1);
+    const ur = (al_truthy(head(ur0)) ? ur0 : xaGtypLitFit(expr, chkTr, exp, env, state, dyn1));
     if (al_truthy(head(ur))) {
       return tail(ur);
     } else if ((pairp(dtr) &&
@@ -50750,7 +51032,8 @@ function xaRstlApplyNames(lead, i, acc) {
 
 /**
  * Diagnostic for an `apply` whose rest list is too short to cover the callee's fixed parameters, worded
- * exactly as the evaluator words an arity mismatch. A tail that is not a proper list never reaches here:
+ * exactly as the evaluator and the runtime's own arity errors word it, trailing newline included, so an
+ * `xa-try` sees the same message in every mode. A tail that is not a proper list never reaches here:
  * `xa-rstl-apply-guard` has already raised `apply`'s own diagnostic for it.
  */
 function xaRstlApplyErr(shape, k, nlead) {
@@ -50758,11 +51041,15 @@ function xaRstlApplyErr(shape, k, nlead) {
     sym("__xa_b_error"),
     [
       sym("__xa_b_cat"),
-      ("Arity mismatch: " + ((al_equal(head(shape), "d") ? String(tail(shape)) : "function") + (" expects at least " + (String(k) + (al_equal(k, 1n) ? " argument, got " : " arguments, got "))))),
       [
-        sym("__xa_b_number-to-string"),
-        [sym("__xa_b_fx+"), nlead, [sym("__xa_b_len"), sym("__xa_rest_apply_tail")]]
-      ]
+        sym("__xa_b_cat"),
+        ("Arity mismatch: " + ((al_equal(head(shape), "d") ? String(tail(shape)) : "function") + (" expects at least " + (String(k) + (al_equal(k, 1n) ? " argument, got " : " arguments, got "))))),
+        [
+          sym("__xa_b_number-to-string"),
+          [sym("__xa_b_fx+"), nlead, [sym("__xa_b_len"), sym("__xa_rest_apply_tail")]]
+        ]
+      ],
+      "\n"
     ]
   ];
 }

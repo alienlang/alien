@@ -326,6 +326,9 @@ struct Proto {
     size_t name_len; /* byte length of name (symbol names may contain NUL bytes) */
     uint16_t arity;
     uint16_t max_stack;
+    /* 1 for a def/lambda declaring `&rest`: the last of its `arity` slots is the rest list, and a call
+       packs every argument past the `arity - 1` fixed ones into it, exactly like the native frontend */
+    uint8_t has_rest;
     uint32_t *code;
     uint32_t code_len;
     uint32_t code_cap;
@@ -3624,15 +3627,16 @@ static uint32_t s0_extract_lambda_or_bind_sym(VM *vm, Val spec, const char *err_
 
 /* Parse a def/defun/def-/defun-local/lambda parameter list into params[0..*out_np-1].
    &rest is a marker (never a bound parameter) followed by exactly one rest spec
-   placed in the last parameter slot. Stage-0 keeps fixed Proto arity (fixed + 1)
-   with no variadic calling convention because the native toolchain has none yet
-   (variadic call lowering belongs to the frontend); stage0 only binds the rest name. */
+   placed in the last parameter slot, and *out_rest reports whether one was seen. The Proto
+   keeps arity fixed + 1 and is flagged has_rest, so a call packs its surplus arguments into that
+   last slot as a list: the native frontend (xa-rstl-*) packs every variadic call site the same way. */
 static uint32_t *s0_parse_fn_params(VM *vm, Val plist, const char *form_name, bool is_lambda,
                                     uint32_t *pbuf, uint32_t pbuf_cap, CompCleanup *cc_par,
-                                    uint32_t *out_np) {
+                                    uint32_t *out_np, bool *out_rest) {
     SpecialSyms *ss = &vm->sp_syms;
     uint32_t *params = pbuf;
     uint32_t np = 0, pcap = pbuf_cap;
+    bool saw_rest = false;
     Val pc = plist;
     while (is_pair(pc)) {
         Val pe = as_pair(pc)->car;
@@ -3677,6 +3681,7 @@ static uint32_t *s0_parse_fn_params(VM *vm, Val plist, const char *form_name, bo
                 }
             }
             is_rest_param = true;
+            saw_rest = true;
             pc = VAL_NIL;
         } else {
             if (is_lambda) {
@@ -3712,6 +3717,7 @@ static uint32_t *s0_parse_fn_params(VM *vm, Val plist, const char *form_name, bo
         vm_errorf(vm, "Too many parameters in %s (>65535)", form_name);
     }
     *out_np = np;
+    *out_rest = saw_rest;
     return params;
 }
 
@@ -5101,9 +5107,10 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             Val body = as_pair(args)->cdr;
             uint32_t pbuf[64];
             uint32_t np = 0;
+            bool prest = false;
             CompCleanup cc_par;
             vm_cleanup_push(vm, &cc_par, NULL);
-            uint32_t *params = s0_parse_fn_params(vm, plist, "lambda", true, pbuf, 64, &cc_par, &np);
+            uint32_t *params = s0_parse_fn_params(vm, plist, "lambda", true, pbuf, 64, &cc_par, &np, &prest);
             if (is_pair(body) && is_sym(as_pair(body)->car) &&
                 sym_id(as_pair(body)->car) == ss->sym_arrow) {
                 if (!is_pair(as_pair(body)->cdr)) {
@@ -5119,6 +5126,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                 body = as_pair(as_pair(body)->cdr)->cdr;
             }
             Proto *sub = compile_fn_proto(c, "<lambda>", 8u, np ? params : NULL, (uint16_t)np, body);
+            sub->has_rest = prest ? 1u : 0u;
             vm_cleanup_pop(vm, &cc_par);
             if (params != pbuf) free(params);
             uint32_t sidx = proto_add_subproto(c->proto, sub);
@@ -5150,9 +5158,10 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
 
             uint32_t pbuf[64];
             uint32_t np = 0;
+            bool prest = false;
             CompCleanup cc_par;
             vm_cleanup_push(vm, &cc_par, NULL);
-            uint32_t *params = s0_parse_fn_params(vm, plist, vm->syms[hid].name, false, pbuf, 64, &cc_par, &np);
+            uint32_t *params = s0_parse_fn_params(vm, plist, vm->syms[hid].name, false, pbuf, 64, &cc_par, &np, &prest);
 
             /* Strip optional return type (-> T), effect (!eff), and contracts */
             if (is_pair(body) && is_sym(as_pair(body)->car) &&
@@ -5176,6 +5185,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
 
             Proto *sub = compile_fn_proto(c, vm->syms[fn_sym].name, vm->syms[fn_sym].len,
                                           np ? params : NULL, (uint16_t)np, body);
+            sub->has_rest = prest ? 1u : 0u;
             vm_cleanup_pop(vm, &cc_par);
             if (params != pbuf) free(params);
             uint32_t sidx = proto_add_subproto(c->proto, sub);
@@ -5269,7 +5279,11 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
  * 12. Builtin Implementations
  * ========================================================================= */
 
-static Val vm_call(VM *vm, Val fn, const Val *args, uint32_t argc);
+static Val vm_call_ex(VM *vm, Val fn, const Val *args, uint32_t argc, bool pack_rest);
+/* Call `fn` exactly as a source-level call would, packing a `&rest` closure's surplus arguments. */
+static inline Val vm_call(VM *vm, Val fn, const Val *args, uint32_t argc) {
+    return vm_call_ex(vm, fn, args, argc, true);
+}
 static Val vm_eval_top(VM *vm, Val form);
 static void vm_init(VM *vm, bool gc_stress);
 static void vm_destroy(VM *vm);
@@ -5865,7 +5879,7 @@ static Val exec_sandbox_vm(VM *parent, VM *sb, Val sb_forms,
             int fl = (fn_len > 256u) ? 256 : (int)fn_len;
             vm_errorf(sb, "Unknown sandbox function: %.*s", fl, fn_name);
         }
-        Val sb_res = unwrap_mv(vm_call(sb, fn_obj, sb_call_args, sb_argc));
+        Val sb_res = unwrap_mv(vm_call_ex(sb, fn_obj, sb_call_args, sb_argc, false));
         vm_trap_pop(sb, &sb_tf);
 
         char cerr[256];
@@ -8240,7 +8254,26 @@ start_dispatch:;
             }
             ObjClo *target_clo = (ObjClo *)as_obj(fn);
             Proto *target_proto = target_clo->proto;
-            if (argc != target_proto->arity) {
+            if (target_proto->has_rest) {
+                /* Pack the surplus arguments into the trailing rest-list slot (fixed + 1 arity) */
+                uint32_t nfix = (uint32_t)target_proto->arity - 1u;
+                SYNC_ALL();
+                if (argc < nfix) {
+                    vm_errorf(vm, "Function %s expects at least %u args, got %u",
+                              target_proto->name ? target_proto->name : "<lambda>", nfix, argc);
+                }
+                Val rest_list = VAL_NIL;
+                for (uint32_t ri = argc; ri > nfix; ri--) rest_list = alloc_pair(vm, args[ri - 1u], rest_list);
+                if (fn_pos + 2u + (size_t)nfix > vm->vstack_cap) {
+                    vstack_ensure(vm, 1u);
+                    vstack = vm->vstack;
+                    args = vstack + fn_pos + 1;
+                }
+                args[nfix] = rest_list;
+                argc = nfix + 1u;
+                sp = fn_pos + 1 + argc;
+                vm->sp = sp;
+            } else if (argc != target_proto->arity) {
                 SYNC_ALL();
                 vm_errorf(vm, "Function %s expects %u args, got %u",
                           target_proto->name ? target_proto->name : "<lambda>",
@@ -8464,7 +8497,10 @@ start_dispatch:;
    let data-built chains such as (apply funcall (list funcall funcall ... f)) exhaust the C stack), and
    other builtins run under the S0_MAX_C_DEPTH nesting cap, which also bounds builtin-only recursion
    such as pfold -> apply -> pfold that never enters vm_run. */
-static Val vm_call(VM *vm, Val fn, const Val *args, uint32_t argc) {
+/* Call `fn` on `argc` arguments. A `&rest` closure packs its surplus arguments into the rest list unless
+   `pack_rest` is false: a by-name sandbox entry then takes the rest list itself as its last argument (fixed + 1),
+   which is the calling convention the native JIT sandbox applies to an entry function. */
+static Val vm_call_ex(VM *vm, Val fn, const Val *args, uint32_t argc, bool pack_rest) {
     size_t rsave = vm->root_top;
     size_t fn_root = SIZE_MAX;
     while (is_builtin(fn)) {
@@ -8521,7 +8557,13 @@ static Val vm_call(VM *vm, Val fn, const Val *args, uint32_t argc) {
     }
     ObjClo *clo = (ObjClo *)as_obj(fn);
     Proto *pr = clo->proto;
-    if (argc != pr->arity) {
+    bool pack = pack_rest && pr->has_rest;
+    uint32_t nfix = pack ? (uint32_t)pr->arity - 1u : (uint32_t)pr->arity;
+    if (pack && argc < nfix) {
+        vm_errorf(vm, "Function %s expects at least %u args, got %u",
+                  pr->name ? pr->name : "<lambda>", nfix, argc);
+    }
+    if (!pack && argc != pr->arity) {
         vm_errorf(vm, "Function %s expects %u args, got %u",
                   pr->name ? pr->name : "<lambda>", pr->arity, argc);
     }
@@ -8533,7 +8575,16 @@ static Val vm_call(VM *vm, Val fn, const Val *args, uint32_t argc) {
     frames_ensure(vm, 1);
     size_t fn_slot = vm->sp;
     vm->vstack[vm->sp++] = fn;
-    for (uint32_t i = 0; i < argc; i++) vm->vstack[vm->sp++] = args[i];
+    if (pack) {
+        /* argc >= nfix, so fn + nfix fixed args + the rest list fit the argc + 32 slots ensured above */
+        for (uint32_t i = 0; i < nfix; i++) vm->vstack[vm->sp++] = args[i];
+        Val rest_list = VAL_NIL;
+        for (uint32_t ri = argc; ri > nfix; ri--) rest_list = alloc_pair(vm, args[ri - 1u], rest_list);
+        vm->vstack[vm->sp++] = rest_list;
+        argc = nfix + 1u;
+    } else {
+        for (uint32_t i = 0; i < argc; i++) vm->vstack[vm->sp++] = args[i];
+    }
     /* fn and its arguments now live on the (rooted) value stack */
     vm->root_top = rsave;
     size_t target = vm->frame_top + 1;
@@ -10704,21 +10755,29 @@ static int run_self_test(bool gc_stress) {
         "(def t9-unbound-rest (&rest xs) &rest)\n"
         "(def t9-mac-r1 (a &rest my-when) (my-when a))\n"
         "(def t9-mac-r2 (a &rest (my-when (fn (i64) i64))) (my-when a))\n"
-        "(assert-eq \"t9-r0\" (t9-r0 '(1 2 3)) '(1 2 3))\n"
-        "(assert-eq \"t9-r1\" (t9-r1 1 '(2 3)) '(1 2 3))\n"
-        "(assert-eq \"t9-r2\" (t9-r2 10 20 '(30 40)) '(30 30 40))\n"
-        "(assert-eq \"t9-r3\" (t9-r3 7 '(8 9)) '(7 8 9))\n"
-        "(assert-eq \"t9-r4\" (t9-r4 '(1 \"a\")) '(1 \"a\"))\n"
-        "(assert-eq \"t9-rgen\" (t9-rgen 'k '(v1 v2)) '(k v1 v2))\n"
-        "(assert-eq \"t9-lam-r0\" ((lambda (&rest xs) xs) '(4 5)) '(4 5))\n"
-        "(assert-eq \"t9-lam-r1\" ((lambda ((a i64) &rest (xs (list i64))) -> (list i64) (cons a xs)) 1 '(2 3)) '(1 2 3))\n"
-        "(assert-eq \"t9-arity-fixed\" (xa-try (lambda () (t9-r1 1 2 3))) #(err \"Function t9-r1 expects 2 args, got 3\"))\n"
-        "(assert-eq \"t9-lam-arity\" (xa-try (lambda () ((lambda (a &rest xs) (cons a xs)) 1 2 3))) #(err \"Function <lambda> expects 2 args, got 3\"))\n"
+        ";; A call packs every argument past the fixed ones into the rest list, as the native frontend does\n"
+        "(assert-eq \"t9-r0\" (t9-r0 1 2 3) '(1 2 3))\n"
+        "(assert-eq \"t9-r0-empty\" (t9-r0) nil)\n"
+        "(assert-eq \"t9-r1\" (t9-r1 1 2 3) '(1 2 3))\n"
+        "(assert-eq \"t9-r1-list-arg\" (t9-r1 1 '(2 3)) '(1 (2 3)))\n"
+        "(assert-eq \"t9-r1-no-rest\" (t9-r1 1) '(1))\n"
+        "(assert-eq \"t9-r2\" (t9-r2 10 20 30 40) '(30 30 40))\n"
+        "(assert-eq \"t9-r3\" (t9-r3 7 8 9) '(7 8 9))\n"
+        "(assert-eq \"t9-r4\" (t9-r4 1 \"a\") '(1 \"a\"))\n"
+        "(assert-eq \"t9-rgen\" (t9-rgen 'k 'v1 'v2) '(k v1 v2))\n"
+        "(assert-eq \"t9-apply-rest\" (apply t9-r1 1 2 '(3 4)) '(1 2 3 4))\n"
+        "(assert-eq \"t9-funcall-rest\" (funcall t9-r1 1 2 3) '(1 2 3))\n"
+        "(assert-eq \"t9-lam-r0\" ((lambda (&rest xs) xs) 4 5) '(4 5))\n"
+        "(assert-eq \"t9-lam-r1\" ((lambda ((a i64) &rest (xs (list i64))) -> (list i64) (cons a xs)) 1 2 3) '(1 2 3))\n"
+        "(assert-eq \"t9-arity-min\" (xa-try (lambda () (t9-r1))) #(err \"Function t9-r1 expects at least 1 args, got 0\"))\n"
+        "(assert-eq \"t9-lam-arity\" (xa-try (lambda () ((lambda (a b &rest xs) xs) 1))) #(err \"Function <lambda> expects at least 2 args, got 1\"))\n"
         "(assert-eq \"t9-rest-unbound-def\" (xa-try (lambda () (t9-unbound-rest '(1)))) #(err \"Unbound symbol: &rest\"))\n"
         "(assert-eq \"t9-rest-unbound-lam\" (xa-try (lambda () ((lambda (&rest xs) &rest) '(1)))) #(err \"Unbound symbol: &rest\"))\n"
-        "(assert-eq \"t9-mac-r1\" (t9-mac-r1 5 (lambda (z) (* z 2))) 10)\n"
-        "(assert-eq \"t9-mac-r2\" (t9-mac-r2 5 (lambda (z) (* z 3))) 15)\n"
-        "(assert-eq \"t9-mac-lam-r\" ((lambda (a &rest (my-when (fn (i64) i64))) (my-when a)) 5 (lambda (z) (* z 4))) 20)\n"
+        ";; A rest binder named like the my-when macro shadows it: (my-when a) calls the packed rest list, which\n"
+        ";; is not callable, where a wrongly expanded macro would quietly return nil\n"
+        "(assert-eq \"t9-mac-r1\" (vec-ref (xa-try (lambda () (t9-mac-r1 5 (lambda (z) (* z 2))))) 0) 'err)\n"
+        "(assert-eq \"t9-mac-r2\" (vec-ref (xa-try (lambda () (t9-mac-r2 5 (lambda (z) (* z 3))))) 0) 'err)\n"
+        "(assert-eq \"t9-mac-lam-r\" (vec-ref (xa-try (lambda () ((lambda (a &rest (my-when (fn (i64) i64))) (my-when a)) 5 (lambda (z) (* z 4))))) 0) 'err)\n"
         "(def t9-pid-or ((p (pid i64)) (u (or i64 str bool) (not (null u))) &rest (xs (list (or i64 str))))\n"
         "  -> (or (pid (or i64 str)) i64) !actors (requires (> p 0))\n"
         "  (or nil (+ p (+ u (len xs)))))\n"
@@ -10727,15 +10786,16 @@ static int run_self_test(bool gc_stress) {
         "  (+ u 1))\n"
         "(def (t9-poly-pid m !e) ((p (pid m)) (u (or m str)) (f (fn ((pid m)) (or m str) !e))) -> (or m str) (!io !e)\n"
         "  (or nil (funcall f p)))\n"
-        "(assert-eq \"t9-pid-or\" (t9-pid-or 10 30 '(1 \"x\")) 42)\n"
+        "(assert-eq \"t9-pid-or\" (t9-pid-or 10 30 1 \"x\") 42)\n"
         "(assert-eq \"t9-or-body\" (t9-or-body 41) 42)\n"
         "(assert-eq \"t9-poly-pid\" (t9-poly-pid 40 \"hi\" (lambda ((q (pid i64))) -> (or i64 str) (+ q 2))) 42)\n"
-        "(assert-eq \"t9-lam-pid-or\" ((lambda ((p (pid i64)) (u (or i64 str)) &rest (xs (list (or i64 str)))) -> (pid (or i64 str)) (+ p (+ u (len xs)))) 10 30 '(1 2)) 42)\n"
+        "(assert-eq \"t9-lam-pid-or\" ((lambda ((p (pid i64)) (u (or i64 str)) &rest (xs (list (or i64 str)))) -> (pid (or i64 str)) (+ p (+ u (len xs)))) 10 30 1 2) 42)\n"
         "(assert-eq \"t9-bind-pid-or\" (bind ((p (pid i64)) (u (or i64 str bool))) (values 10 32) (+ p u)) 42)\n"
         "(assert-eq \"t9-mvlet-pid-or\" (mv-let ((p (pid (or i64 str))) (u (or i64 str))) (values 20 22) (+ p u)) 42)\n"
         "(assert-eq \"t9-let-pid-or\" (let (((p (pid i64)) 10) ((u (or i64 str bool)) 32)) (+ p u)) 42)\n"
         "(assert-eq \"t9-let*-pid-or\" (let* (((p (pid (or i64 str))) 10) ((u (or i64 str)) (+ p 32))) u) 42)\n"
         "(assert-eq \"t9-parlet-pid-or\" (par-let (((p (pid i64)) 20) ((u (or i64 str)) 22)) (+ p u)) 42)\n"
+        ";; A by-name sandbox entry takes its rest list as its last argument (fixed + 1), as the native JIT sandbox does\n"
         "(assert-eq \"t9-sb-pid-or\" (xa-jit-sandbox\n"
         "  '((type M (or i64 defmacro))\n"
         "    (type P (pid (or i64 defmacro)))\n"
@@ -11001,7 +11061,7 @@ static int run_self_test(bool gc_stress) {
                 "      (par-let (((c (pid i64)) b))\n"
                 "        (bind ((d (pid i64))) (values c)\n"
                 "          ((lambda ((e (pid i64))) -> (pid str) e) d))))))\n"
-                "(t9m-f 40 '(1 2))\n";
+                "(t9m-f 40 1 2)\n";
             VM pvm;
             vm_init(&pvm, gc_stress);
             Val pr = vm_run_source(&pvm, pid_mac_src, strlen(pid_mac_src), NULL);

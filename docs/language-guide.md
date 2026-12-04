@@ -537,6 +537,9 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
 
 - **Tagged runtime guards**: Membership is enforced at parameter and return boundaries by a tagged runtime guard over the union's alternatives.
 - **Flow-sensitive narrowing**: Narrowing works like `(? T)` narrowing in `if`, `cond`, `and`, and `or` branches via unshadowed type predicates (`numberp`, `stringp`, `f64p`, `symbolp`, `pidp`, `<struct>-p`, `<data>-p`, and other built-in predicates), refining the binding to the matching alternative in the true branch and excluding it in the false branch.
+- **`match` narrowing**: In a `match` arm whose pattern names an ADT variant, a closed-union or nullable scrutinee such as `(or (Opt i64) str)` or `(? Shape)` narrows to that ADT member, so the arm's binders get the variant's field types. A union that also holds a plain vector or tuple is not narrowed (such a value may carry the variant tag in slot 0), and its binders stay unchecked.
+- **Nullable members**: A `nil` member makes the union nullable, so `(or nil T ...)` is exactly `(? (or T ...))` and `(or nil T)` is `(? T)`. A union of nothing but `nil`, such as `(or nil nil)`, is rejected.
+- **Heterogeneous literals**: A `(list ...)`, `(vec ...)`, quoted list or `#(...)` literal whose elements are all union members fits `(list (or ...))` or `(vec (or ...))` where it is returned, passed as an argument, or bound by a typed `let`. A variable bound to such a literal by an untyped `let` keeps the plain heterogeneous type, so annotate that binding.
 
 ### Statically Checked Multiple Values (`values`) & Typed `bind`/`mv-let`
 

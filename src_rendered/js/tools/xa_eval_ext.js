@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1082 fns, 0 structs | 143 effectful]
+// [Alien pure view (js) | 1083 fns, 0 structs | 143 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4494,6 +4494,8 @@ function xaeValidateTypeExprBangsIn(texpr, allowBang, allowVal) {
       } else if (al_equal(s, "or")) {
         if ((n < 2n)) {
           return xaeRaise("Type error: or expects at least 2 type arguments");
+        } else if ((!al_truthy(xaeUnionHasNonnilP(args)))) {
+          return xaeRaise("Type error: union type or cannot contain only nil");
         } else {
           return xaeValidateUnionMembersShape(args);
         }
@@ -4859,6 +4861,21 @@ function xaeAliasCheckAll(names, done, smap) {
 }
 
 /**
+ * True when a closed union's member list has a non-nil member: `nil` only spells nullability, so the
+ * all-nil `(or nil nil)` names no type and is rejected exactly as the compiler rejects it.
+ */
+/** @returns {boolean} */
+function xaeUnionHasNonnilP(xs) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if ((!(head(xs) === null))) {
+    return true;
+  } else {
+    return xaeUnionHasNonnilP(tail(xs));
+  }
+}
+
+/**
  * Validates closed-union members: the nullable `nil` member is allowed, every other member is an ordinary
  * type argument (so a !unique member is rejected like any other nested uniqueness annotation).
  */
@@ -4992,6 +5009,8 @@ function xaeValidateTypeExpr(texpr, smap, tpset, effset, intarg, allowVal) {
       } else if (al_equal(s, "or")) {
         if ((n < 2n)) {
           return xaeRaise("Type error: or expects at least 2 type arguments");
+        } else if ((!al_truthy(xaeUnionHasNonnilP(args)))) {
+          return xaeRaise("Type error: union type or cannot contain only nil");
         } else {
           return xaeValidateUnionMembers(args, smap, tpset, effset);
         }
