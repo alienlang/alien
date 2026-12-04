@@ -6720,6 +6720,34 @@ def xaire_host_load_shortcut(op: str, mty: Any, base: Any, off: Any, dgen: XaaeG
                 return (True, al_vec_ref(dv, idx))
             else:
                 return (None, None)
+        elif (isinstance(dv, list) and al_num_eq(off, 3)):
+            return (True, xaire_mk_i64(al_len(dv)))
+        elif (isinstance(dv, list) and
+            al_equal(mty, "i64") and
+            (off >= 11) and
+            al_num_eq(((off - 11) % 8), 0)):
+            idx = al_div((off - 11), 8)
+            if ((idx >= 0) and (idx < al_len(dv))):
+                return (True, xaire_mk_i64(al_vec_ref(dv, idx)))
+            else:
+                return (None, None)
+        elif (isinstance(dv, list) and al_num_eq(off, 3)):
+            return (True, xaire_mk_i64(al_len(dv)))
+        elif (isinstance(dv, list) and
+            al_equal(mty, "f64") and
+            (off >= 11) and
+            al_num_eq(((off - 11) % 8), 0)):
+            idx = al_div((off - 11), 8)
+            if ((idx >= 0) and (idx < al_len(dv))):
+                return (True, xaire_mk_f64(al_vec_ref(dv, idx)))
+            else:
+                return (None, None)
+        elif (isinstance(dv, list) and al_num_eq(off, 3)):
+            return (True, xaire_mk_i64(al_len(dv)))
+        elif (isinstance(dv, list) and al_num_eq(off, 3)):
+            return (True, xaire_mk_i64(al_len(dv)))
+        elif (isinstance(dv, list) and al_num_eq(off, 3)):
+            return (True, xaire_mk_i64(al_len(dv)))
         elif (stringp(dv) and al_num_eq(off, 6)):
             return (True, xaire_mk_i64(al_len(dv)))
         elif (stringp(dv) and al_equal(mty, "i8") and (off >= 14)):
@@ -6771,6 +6799,20 @@ def xaire_host_loadx_shortcut(base: Any, idx: Any, scale: Any, disp: Any, mty: A
         (idx >= 0) and
         (idx < al_len(dv))):
         return (True, al_vec_ref(dv, idx))
+    elif (isinstance(dv, list) and
+        al_equal(mty, "i64") and
+        al_num_eq(scale, 8) and
+        al_num_eq(disp, 11) and
+        (idx >= 0) and
+        (idx < al_len(dv))):
+        return (True, xaire_mk_i64(al_vec_ref(dv, idx)))
+    elif (isinstance(dv, list) and
+        al_equal(mty, "f64") and
+        al_num_eq(scale, 8) and
+        al_num_eq(disp, 11) and
+        (idx >= 0) and
+        (idx < al_len(dv))):
+        return (True, xaire_mk_f64(al_vec_ref(dv, idx)))
     elif (stringp(dv) and
         al_equal(mty, "i8") and
         al_num_eq(scale, 1) and
