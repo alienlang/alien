@@ -12770,16 +12770,14 @@ def xa_air_h2l_emit_pow2_divmod_body(is_div, wa_op, k, dst_opt, attrs, st):
     else:
         return xa_air_h2l_emit_dst(dst_opt, "val", "l.fix.word", [[sym("var"), head(rr)]], fattrs, tail(rr))
 
-# Condition for adjusting a truncated quotient/remainder to the floored one (variable divisor): `rem` is non-zero
-# with the opposite sign of the divisor. Returns (b1-var . st).
-def xa_air_h2l_floor_adjust_cond(rem, bu_op, st):
-    rnzr = xa_air_h2l_emit_fresh("b1", "l.ne", [[sym("var"), rem], [sym("imm-i"), 0]], st)
-    xrr = xa_air_h2l_emit_fresh("i64", "l.xor", [[sym("var"), rem], bu_op], tail(rnzr))
-    oppr = xa_air_h2l_emit_fresh("b1", "l.lt", [[sym("var"), head(xrr)], [sym("imm-i"), 0]], tail(xrr))
-    z1r = xa_air_h2l_emit_fresh("i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(rnzr)]], tail(oppr))
-    z2r = xa_air_h2l_emit_fresh("i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(oppr)]], tail(z1r))
-    adjr = xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), head(z1r)], [sym("var"), head(z2r)]], tail(z2r))
-    return xa_air_h2l_emit_fresh("b1", "l.ne", [[sym("var"), head(adjr)], [sym("imm-i"), 0]], tail(adjr))
+# Produce -1 when the truncated remainder must be adjusted for a variable divisor, else 0.
+# A fixnum remainder cannot be INT64_MIN: xor/sub can select rem or -rem before testing its sign.
+def xa_air_h2l_floor_adjust_mask(rem, bu_op, st):
+    sign = xa_air_h2l_emit_fresh("i64", "l.sar", [bu_op, [sym("imm-i"), 63]], st)
+    sop = [sym("var"), head(sign)]
+    flip = xa_air_h2l_emit_fresh("i64", "l.xor", [[sym("var"), rem], sop], tail(sign))
+    dir = xa_air_h2l_emit_fresh("i64", "l.sub", [[sym("var"), head(flip)], sop], tail(flip))
+    return xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(dir)], [sym("imm-i"), 63]], tail(dir))
 
 # Branch-free floor fix for a constant divisor d != 0: m = (d > 0 ? rem : -rem) >> 63 is -1 iff rem's sign opposes d
 # (|rem| < |d|, no overflow); the floored result is q + m or rem + (m & d). Returns (i64-var . st).
@@ -12843,19 +12841,19 @@ def xa_air_h2l_emit_floored_divmod_body(is_div, wa_op, wb_op, a_const, b_const, 
         xa_air_h2l_floor_adjust_const(is_div, q, rem, tail(b_const), nth(2, qrr))
         if ((not (b_const is None)) and (not al_num_eq(tail(b_const), 0)))
         else (
-            lambda needr:
+            lambda mr:
                 (
-                    lambda altr:
+                    lambda mask:
                         (
-                            lambda basev:
-                                xa_air_h2l_emit_fresh("i64", "l.select", [[sym("var"), head(needr)], [sym("var"), head(altr)], [sym("var"), basev]], tail(altr))
-                        )((q if al_truthy(is_div) else rem))
-                )((
-                        xa_air_h2l_emit_fresh("i64", "l.sub", [[sym("var"), q], [sym("imm-i"), 1]], tail(needr))
-                        if al_truthy(is_div)
-                        else xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), rem], bu_op], tail(needr))
-                    ))
-        )(xa_air_h2l_floor_adjust_cond(rem, bu_op, nth(2, qrr)))
+                            xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), q], mask], tail(mr))
+                            if al_truthy(is_div)
+                            else (
+                                lambda ar:
+                                    xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), rem], [sym("var"), head(ar)]], tail(ar))
+                            )(xa_air_h2l_emit_fresh("i64", "l.and", [mask, bu_op], tail(mr)))
+                        )
+                )([sym("var"), head(mr)])
+        )(xa_air_h2l_floor_adjust_mask(rem, bu_op, nth(2, qrr)))
     )
     shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(selr)], [sym("imm-i"), 3]], tail(selr))
     fattrs = (attrs if al_truthy(xa_air_v_has_attr_p(attrs, "tag0")) else cons(["tag0", True], attrs))
@@ -16379,100 +16377,98 @@ def xa_air_h2l_vs_const_idx(io, valtbl, blocks):
 
 # Vector-read descriptor `(tag root k)` of a single-destination AIR-H instruction: "L" `h.vec.len`, "N" `rt_b_len`,
 # "R" constant-index `h.vec.ref`, "A" constant-index `rt_b_at`, "V" `h.vec.new` (root = its result, k = its length).
-def xa_air_h2l_vs_desc(ins, subst, valtbl, blocks):
-    op0 = xa_air_inst_op(ins)
-    op = (op0 if stringp(op0) else str(op0))
-    args = xa_air_inst_args(ins)
-    dsts = xa_air_inst_dsts(ins)
-    if ((not pairp(dsts)) or pairp(tail(dsts)) or (not al_equal(xa_air_v_dst_type(head(dsts)), "val"))):
+def xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks):
+    if (not (al_equal(op, "call.rt") or al_truthy(string_eq_at(op, 0, "h.vec.")))):
         return None
-    elif al_equal(op, "h.vec.len"):
-        r = (xa_air_h2l_vs_root(head(args), subst) if pairp(args) else None)
-        if (r is None):
+    else:
+        args = xa_air_inst_args(ins)
+        dsts = xa_air_inst_dsts(ins)
+        if ((not pairp(dsts)) or pairp(tail(dsts)) or (not al_equal(xa_air_v_dst_type(head(dsts)), "val"))):
             return None
-        else:
-            return ["L", r, None]
-    elif al_equal(op, "h.vec.ref"):
-        if (pairp(args) and pairp(tail(args))):
-            r = xa_air_h2l_vs_root(head(args), subst)
-            k = xa_air_h2l_vs_const_idx(nth(1, args), valtbl, blocks)
-            if ((r is None) or (k is None)):
-                return None
-            else:
-                return ["R", r, k]
-        else:
-            return None
-    elif al_equal(op, "h.vec.new"):
-        return ["V", head(head(dsts)), xa_list_len(args)]
-    elif (al_equal(op, "call.rt") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))):
-        cn = str(xa_air_v_op_arg1(head(args)))
-        if (al_equal(cn, "rt_b_len") and al_num_eq(xa_list_len(args), 2)):
-            r = xa_air_h2l_vs_root(nth(1, args), subst)
+        elif al_equal(op, "h.vec.len"):
+            r = (xa_air_h2l_vs_root(head(args), subst) if pairp(args) else None)
             if (r is None):
                 return None
             else:
-                return ["N", r, None]
-        elif (al_equal(cn, "rt_b_at") and al_num_eq(xa_list_len(args), 3)):
-            r = xa_air_h2l_vs_root(nth(1, args), subst)
-            k = xa_air_h2l_vs_const_idx(nth(2, args), valtbl, blocks)
-            if ((r is None) or (k is None)):
-                return None
+                return ["L", r, None]
+        elif al_equal(op, "h.vec.ref"):
+            if (pairp(args) and pairp(tail(args))):
+                r = xa_air_h2l_vs_root(head(args), subst)
+                k = xa_air_h2l_vs_const_idx(nth(1, args), valtbl, blocks)
+                if ((r is None) or (k is None)):
+                    return None
+                else:
+                    return ["R", r, k]
             else:
-                return ["A", r, k]
+                return None
+        elif al_equal(op, "h.vec.new"):
+            return ["V", head(head(dsts)), xa_list_len(args)]
+        elif (al_equal(op, "call.rt") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))):
+            cn = str(xa_air_v_op_arg1(head(args)))
+            if (al_equal(cn, "rt_b_len") and al_num_eq(xa_list_len(args), 2)):
+                r = xa_air_h2l_vs_root(nth(1, args), subst)
+                if (r is None):
+                    return None
+                else:
+                    return ["N", r, None]
+            elif (al_equal(cn, "rt_b_at") and al_num_eq(xa_list_len(args), 3)):
+                r = xa_air_h2l_vs_root(nth(1, args), subst)
+                k = xa_air_h2l_vs_const_idx(nth(2, args), valtbl, blocks)
+                if ((r is None) or (k is None)):
+                    return None
+                else:
+                    return ["A", r, k]
+            else:
+                return None
         else:
             return None
-    else:
-        return None
 
-# Blocker class of an instruction: 'off when it names blocks through its operands (catch handlers, `h.case` arms:
-# edges the dominator tree would miss), 'fbip when it updates a container in place (`*.reuse` ops, `rt_fbip_*`
-# routines: no read reuse), else nil.
-def xa_air_h2l_vs_blocker(ins):
-    op0 = xa_air_inst_op(ins)
-    op = (op0 if stringp(op0) else str(op0))
-    args = xa_air_inst_args(ins)
-    if (not (xa_air_h2l_mark_inst_blkrefs(args, None) is None)):
-        return sym("off")
-    elif ((al_len(op) >= 6) and al_equal(al_sub(op, al_wrap((al_len(op) - 6)), al_len(op)), ".reuse")):
-        return sym("fbip")
-    elif (al_equal(op, "call.rt") and
-        pairp(args) and
-        al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
-        al_truthy((
-            lambda cn:
-                (al_bool((al_len(cn) >= 8)) and al_equal(al_sub(cn, 0, 8), "rt_fbip_"))
-        )(str(xa_air_v_op_arg1(head(args)))))):
-        return sym("fbip")
-    else:
-        return None
+# In-place FBIP updates disable vector read reuse, but not length facts or header-subtag checks.
+def xa_air_h2l_vs_fbip_p(op, args):
+    return al_or(
+        (string_eq_at(op, al_wrap((al_len(op) - 6)), ".reuse") if (al_len(op) >= 6) else None),
+        lambda: (
+            (
+                (
+                    string_eq_at(str(xa_air_v_op_arg1(head(args))), 0, "rt_fbip_")
+                    if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+                    else None
+                )
+                if pairp(args)
+                else None
+            )
+            if al_equal(op, "call.rt")
+            else None
+        )
+    )
 
-# Classify a function for vector shape facts: 'off (operand block references), 'none (no vector reads), 'fbip
-# (in-place updates: no read reuse), else 'ok. `cls` is the class so far ('none, 'ok or 'fbip).
+# Classify the vector-shape analysis: 'none (no vector reads), 'ok, or 'fbip (no read reuse).
+# Callers exclude body-level control transfers using the block-reference set from xa-air-h2l-scan-edges.
 def xa_air_h2l_vs_scan_blks(blocks, b, nb, subst, valtbl, cls):
     if (b >= nb):
         return cls
     else:
-        r = xa_air_h2l_vs_scan_insts(xa_air_blk_insts(al_vec_ref(blocks, b)), 0, subst, valtbl, blocks, cls)
-        if al_eq(r, sym("off")):
-            return sym("off")
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        r = xa_air_h2l_vs_scan_insts(insts, 0, al_len(insts), subst, valtbl, blocks, cls)
+        if al_eq(r, sym("fbip")):
+            return r
         else:
             return xa_air_h2l_vs_scan_blks(blocks, al_wrap((b + 1)), nb, subst, valtbl, r)
 
-# Scan one block's instructions, updating the class ('fbip is sticky; a vector read turns 'none into 'ok).
-def xa_air_h2l_vs_scan_insts(insts, i, subst, valtbl, blocks, cls):
-    if (i >= al_len(insts)):
+# Scan a block for vector reads or FBIP. The latter decides the function's classification immediately.
+def xa_air_h2l_vs_scan_insts(insts, i, n, subst, valtbl, blocks, cls):
+    if (i >= n):
         return cls
     else:
         ins = al_vec_ref(insts, i)
-        bk = xa_air_h2l_vs_blocker(ins)
-        if al_eq(bk, sym("off")):
-            return sym("off")
-        elif al_eq(bk, sym("fbip")):
-            return xa_air_h2l_vs_scan_insts(insts, al_wrap((i + 1)), subst, valtbl, blocks, sym("fbip"))
-        elif (al_eq(cls, sym("none")) and (not (xa_air_h2l_vs_desc(ins, subst, valtbl, blocks) is None))):
-            return xa_air_h2l_vs_scan_insts(insts, al_wrap((i + 1)), subst, valtbl, blocks, sym("ok"))
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        if al_truthy(xa_air_h2l_vs_fbip_p(op, xa_air_inst_args(ins))):
+            return sym("fbip")
+        elif (al_eq(cls, sym("none")) and (not (xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks) is None))):
+            return xa_air_h2l_vs_scan_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, sym("ok"))
         else:
-            return xa_air_h2l_vs_scan_insts(insts, al_wrap((i + 1)), subst, valtbl, blocks, cls)
+            return xa_air_h2l_vs_scan_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, cls)
 
 # Read-key string of descriptor tag `tag` on `root` (with constant index `k` for element reads).
 def xa_air_h2l_vs_key(tag, root, k):
@@ -16599,8 +16595,8 @@ def xa_air_h2l_vs_edge_fact(p, b, blocks, valtbl, lenof, ml):
 # Truth of comparison `ins` (a length read against a fixnum constant, either operand order) implied by the proven
 # minimum lengths `ml` (lengths are never negative): 't, 'f, or nil when undecided. Only plain `ml` keys count: the
 # `A|` keys that `at` reads raise do not bound list lengths (`at` past a list's end yields nil).
-def xa_air_h2l_vs_cmp_truth(ins, valtbl, blocks, lenof, ml):
-    rel = xa_air_h2l_vs_rel(str(xa_air_inst_op(ins)))
+def xa_air_h2l_vs_cmp_truth(op, ins, valtbl, blocks, lenof, ml):
+    rel = xa_air_h2l_vs_rel(op)
     args = xa_air_inst_args(ins)
     dsts = xa_air_inst_dsts(ins)
     if ((rel is None) or
@@ -16816,21 +16812,26 @@ def xa_air_h2l_vs_vne_get(root, k, vne):
 # Walk one block's instructions with the reads available (`avail`: key -> result), length bounds (`ml`),
 # proven plain-vector (`subtag 104`) set (`plain`), and intra-block `h.vec.new` elements (`vne`).
 # `acc` is `(vec cse inb lenof cmpk plain-insts)`. Returns `((list avail ml plain) . acc)`.
-def xa_air_h2l_vs_insts(insts, i, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, acc):
-    if (i >= al_len(insts)):
+def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, acc):
+    if (i >= n):
         return cons([avail, ml, plain], acc)
     else:
         ins = al_vec_ref(insts, i)
-        d = xa_air_h2l_vs_desc(ins, subst, valtbl, blocks)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        d = xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks)
         if (d is None):
             vl = (xa_air_h2l_vs_vload_slot(ins, subst) if (al_truthy(cse_ok) and (al_len(vne) > 0)) else None)
             fwd = (None if (vl is None) else xa_air_h2l_vs_vne_get(head(vl), tail(vl), vne))
             if (not (fwd is None)):
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [xa_sb_put(head(head(xa_air_inst_dsts(ins))), fwd, acc[0]), acc[1], acc[2], acc[3], acc[4]])
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [xa_sb_put(head(head(xa_air_inst_dsts(ins))), fwd, acc[0]), acc[1], acc[2], acc[3], acc[4]])
             else:
-                ct = xa_air_h2l_vs_cmp_truth(ins, valtbl, blocks, acc[2], ml)
-                op0 = xa_air_inst_op(ins)
-                op = (op0 if stringp(op0) else str(op0))
+                lenof = acc[2]
+                ct = (
+                    None
+                    if al_num_eq(al_len(lenof), 0)
+                    else xa_air_h2l_vs_cmp_truth(op, ins, valtbl, blocks, lenof, ml)
+                )
                 dsts = xa_air_inst_dsts(ins)
                 args = xa_air_inst_args(ins)
                 is_const_vec = (
@@ -16862,7 +16863,7 @@ def xa_air_h2l_vs_insts(insts, i, subst, valtbl, blocks, data_map, cse_ok, avail
                     if ((ct is None) and al_eq(pi, acc[4]))
                     else [acc[0], acc[1], acc[2], (acc[3] if (ct is None) else xa_sb_put(head(head(dsts)), ct, acc[3])), pi]
                 )
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), subst, valtbl, blocks, data_map, cse_ok, avail, ml, nplain, nvne, nacc)
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, nplain, nvne, nacc)
         else:
             tag = nth(0, d)
             root = nth(1, d)
@@ -16889,18 +16890,18 @@ def xa_air_h2l_vs_insts(insts, i, subst, valtbl, blocks, data_map, cse_ok, avail
                     else None
                 )
                 nvne = (vne if (ev is None) else xa_sb_put(root, ev, vne))
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), subst, valtbl, blocks, data_map, cse_ok, avail, xa_air_h2l_vs_raise(root, k, ml), xa_sb_put(root, True, plain), nvne, acc)
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, xa_air_h2l_vs_raise(root, k, ml), xa_sb_put(root, True, plain), nvne, acc)
             elif (not (prev is None)):
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [xa_sb_put(dst, prev, acc[0]), acc[1], lenof, acc[3], pi])
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [xa_sb_put(dst, prev, acc[0]), acc[1], lenof, acc[3], pi])
             elif (al_equal(tag, "L") or al_equal(tag, "N")):
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), subst, valtbl, blocks, data_map, cse_ok, (xa_sb_put(key, dst, avail) if al_truthy(cse_ok) else avail), ml, plain, vne, [acc[0], acc[1], lenof, acc[3], pi])
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, (xa_sb_put(key, dst, avail) if al_truthy(cse_ok) else avail), ml, plain, vne, [acc[0], acc[1], lenof, acc[3], pi])
             else:
                 akey = ("A|" + root)
                 h0 = xa_sb_get_val(root, ml)
                 h1 = xa_sb_get_val(akey, ml)
                 have = (h0 if (h1 is None) else (h1 if (h0 is None) else (h1 if (h1 > h0) else h0)))
                 inb = (xa_sb_put(dst, True, acc[1]) if ((not (have is None)) and (have > k)) else acc[1])
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), subst, valtbl, blocks, data_map, cse_ok, (xa_sb_put(key, dst, avail) if al_truthy(cse_ok) else avail), xa_air_h2l_vs_raise((akey if al_equal(tag, "A") else root), al_wrap((k + 1)), ml), plain, vne, [acc[0], inb, lenof, acc[3], pi])
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, (xa_sb_put(key, dst, avail) if al_truthy(cse_ok) else avail), xa_air_h2l_vs_raise((akey if al_equal(tag, "A") else root), al_wrap((k + 1)), ml), plain, vne, [acc[0], inb, lenof, acc[3], pi])
 
 # Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
 # plus its single-predecessor edge facts (the entry block starts empty). Returns `acc`.
@@ -16922,7 +16923,8 @@ def xa_air_h2l_vs_walk(rpo, blocks, idom, preds_m, subst, valtbl, data_map, cse_
             if al_truthy(single_p)
             else plain0
         )
-        r = xa_air_h2l_vs_insts(xa_air_blk_insts(al_vec_ref(blocks, b)), 0, subst, valtbl, blocks, data_map, cse_ok, avail0, ml1, plain1, {}, acc)
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        r = xa_air_h2l_vs_insts(insts, 0, al_len(insts), subst, valtbl, blocks, data_map, cse_ok, avail0, ml1, plain1, {}, acc)
         return xa_air_h2l_vs_walk(tail(rpo), blocks, idom, preds_m, subst, valtbl, data_map, cse_ok, xa_sb_put(b, head(r), ends), tail(r))
 
 # Vector shape facts of a region-free AIR-H function: `(cse . vs)` where `cse` maps each skipped read's result to the
@@ -16936,7 +16938,7 @@ def xa_air_h2l_vs_analyze(fn, subst, valtbl, data_map):
         if al_num_eq(nb, 0)
         else xa_air_h2l_vs_scan_blks(blocks, 0, nb, subst, valtbl, sym("none"))
     )
-    if (al_eq(cls, sym("none")) or al_eq(cls, sym("off"))):
+    if al_eq(cls, sym("none")):
         return None
     else:
         cr = xa_air_opt_blks_cfg_rpo(blocks, xa_air_fn_blkidx(fn))
@@ -17236,7 +17238,11 @@ def xa_air_h2l_fn_with_data(fn, data_map):
     kmap1 = xa_air_h2l_prop_multi_pred(blocks, nb, escan, xa_air_h2l_prop_single_pred(blocks, 1, nb, head(preds), tail(preds), tail(escan), nth(3, sr)))
     valtbl = xa_air_fn_valtbl(fn)
     has_reg = xa_air_h2l_fn_has_region_p(blocks, 0, nb)
-    vsr = (None if al_truthy(has_reg) else xa_air_h2l_vs_analyze(fn, nth(2, sr), valtbl, data_map))
+    vsr = (
+        None
+        if (al_truthy(has_reg) or (al_len(tail(escan)) > 0))
+        else xa_air_h2l_vs_analyze(fn, nth(2, sr), valtbl, data_map)
+    )
     subst0 = (
         nth(2, sr)
         if (vsr is None)
