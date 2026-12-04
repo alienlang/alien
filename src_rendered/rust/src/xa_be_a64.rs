@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 982 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 988 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -11096,7 +11096,8 @@ pub fn xa_be_a64_pick_fpr_temp(forbid: XaBeA64I64List) -> i64 {
     xa_be_a64_pick_temp_loop(vec![29, 28, 27, 26, 25, 24, 23, 22, 0, 1, 2, 3, 4, 5], forbid)
 }
 
-/// Load a resolved GPR, `x29`-relative stack slot, or FPR operand into GPR `reg`.
+/// Load a resolved GPR, any `x29`-relative slot (8 bytes, the low lane of a 16-byte `mem-simd`/`mem-16tmp` slot such as
+/// a parcopy FP cycle temp), or FPR operand into GPR `reg`; a dead (nil) location is a no-op, anything else fails closed.
 pub fn xa_be_a64_load_gpr(xloc: Val, reg: Val, st: Val) -> Val {
     let tag = head(xloc);
     let val = tail(xloc);
@@ -11106,17 +11107,19 @@ pub fn xa_be_a64_load_gpr(xloc: Val, reg: Val, st: Val) -> Val {
         } else {
             xa_be_a64_emit(vec![sym("mov-rr"), reg, val], st)
         }
-    } else if al_eq(tag, sym("mem")) {
+    } else if (al_eq(tag, sym("mem")) || al_eq(tag, sym("mem-simd")) || al_eq(tag, sym("mem-16tmp"))) {
         xa_be_a64_emit_load_off(sym("x"), reg, 29, val, (if (reg == 17) { 16 } else { 17 }), st)
     } else if al_eq(tag, sym("fpr")) {
         xa_be_a64_emit(vec![sym("fmov-xd"), reg, val], st)
-    } else {
+    } else if tag.is_none() {
         st
+    } else {
+        panic!("{}", concat("a64: GPR load from unsupported location ", format_sexp(xloc)));
     }
 }
 
-/// Store GPR `reg` into a resolved GPR, `x29`-relative stack slot, or FPR, preserving `x16`
-/// via a temporary stack push if storing `x17` to a deep frame offset.
+/// Store GPR `reg` into a resolved GPR, any `x29`-relative slot (8 bytes, including `mem-simd`/`mem-16tmp`), or FPR,
+/// preserving `x16` via a temporary stack push if storing `x17` to a deep frame offset; nil is a no-op, else fail closed.
 pub fn xa_be_a64_store_gpr(xloc: Val, reg: Val, st: Val) -> Val {
     let tag = head(xloc);
     let val = tail(xloc);
@@ -11126,7 +11129,7 @@ pub fn xa_be_a64_store_gpr(xloc: Val, reg: Val, st: Val) -> Val {
         } else {
             xa_be_a64_emit(vec![sym("mov-rr"), val, reg], st)
         }
-    } else if al_eq(tag, sym("mem")) {
+    } else if (al_eq(tag, sym("mem")) || al_eq(tag, sym("mem-simd")) || al_eq(tag, sym("mem-16tmp"))) {
         if ((reg == 17) && (!(al_truthy(xa_be_a64_off_direct_p(val, 8))))) {
             let __th_1 = st;
             let __th_2 = xa_be_a64_emit(vec![sym("sub-i"), 31, 31, 16], __th_1);
@@ -11140,12 +11143,15 @@ pub fn xa_be_a64_store_gpr(xloc: Val, reg: Val, st: Val) -> Val {
         }
     } else if al_eq(tag, sym("fpr")) {
         xa_be_a64_emit(vec![sym("fmov-dx"), val, reg], st)
-    } else {
+    } else if tag.is_none() {
         st
+    } else {
+        panic!("{}", concat("a64: GPR store to unsupported location ", format_sexp(xloc)));
     }
 }
 
-/// Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active.
+/// Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active. A dead
+/// (nil) location is a no-op and any unknown location fails closed.
 pub fn xa_be_a64_load_fpr(xloc: Val, freg: Val, fr: Val, st: Val) -> Val {
     let tag = head(xloc);
     let val = tail(xloc);
@@ -11163,8 +11169,10 @@ pub fn xa_be_a64_load_fpr(xloc: Val, freg: Val, fr: Val, st: Val) -> Val {
         xa_be_a64_emit_load_off(sym("q"), freg, 29, val, 17, st)
     } else if al_eq(tag, sym("gpr")) {
         xa_be_a64_emit(vec![sym("fmov-dx"), freg, val], st)
-    } else {
+    } else if tag.is_none() {
         st
+    } else {
+        panic!("{}", concat("a64: FPR load from unsupported location ", format_sexp(xloc)));
     }
 }
 
@@ -11178,7 +11186,8 @@ pub fn xa_be_a64_fpr_rest_st(fr: Val, freg: Val, base: Val, off: Val, st: Val) -
     xa_be_a64_emit_load_off((if al_truthy(xa_be_a64_fr_has_simd(fr)) { sym("q") } else { sym("d") }), freg, base, off, 17, st)
 }
 
-/// Store FPR `freg` into a resolved destination, preserving full 128-bit lanes when SIMD is active.
+/// Store FPR `freg` into a resolved destination, preserving full 128-bit lanes when SIMD is active. A dead (nil)
+/// location is a no-op and any unknown location fails closed.
 pub fn xa_be_a64_store_fpr(xloc: Val, freg: Val, fr: Val, st: Val) -> Val {
     let tag = head(xloc);
     let val = tail(xloc);
@@ -11196,8 +11205,10 @@ pub fn xa_be_a64_store_fpr(xloc: Val, freg: Val, fr: Val, st: Val) -> Val {
         xa_be_a64_emit_store_off(sym("q"), freg, 29, val, 17, st)
     } else if al_eq(tag, sym("gpr")) {
         xa_be_a64_emit(vec![sym("fmov-xd"), val, freg], st)
-    } else {
+    } else if tag.is_none() {
         st
+    } else {
+        panic!("{}", concat("a64: FPR store to unsupported location ", format_sexp(xloc)));
     }
 }
 
@@ -30484,10 +30495,11 @@ pub fn xa_be_a64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
 // !caps: !io
 pub fn xa_be_a64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: Val) -> Val {
     let forms = xa_norm_vec_lits(forms0);
-    let _dchk = xa_sbx_check_depth(forms);
+    let mscratch = xa_macro_scratch_caps_p(caps);
+    let _dchk = (if al_truthy(mscratch) { true } else { xa_sbx_check_depth(forms) });
     let _chk = xa_check_no_internal_ops(forms);
     let _pchk = xa_check_pure_syntax(forms);
-    let _sbok = xa_sb_validate_ast(forms);
+    let _sbok = (if al_truthy(mscratch) { true } else { xa_sb_validate_ast(forms) });
     let _nchk = xa_mod_chk_nested_modimp(forms);
     let mforms = (if al_truthy(xa_mod_has_forms_p(forms)) { xa_expand_modules(forms) } else { forms });
     let _nomac = if al_truthy(xa_umac_has_defmacro_p(mforms)) {
@@ -30495,8 +30507,8 @@ pub fn xa_be_a64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
     } else {
         true
     };
-    let expanded = xa_expand_macros_lim(mforms, 20000);
-    let _dchk2 = xa_sbx_check_depth(expanded);
+    let expanded = xa_expand_macros_lim(mforms, (if al_truthy(mscratch) { 0 } else { 20000 }));
+    let _dchk2 = (if al_truthy(mscratch) { true } else { xa_sbx_check_depth(expanded) });
     let _nstd = xa_sb_check_no_std_redef(expanded);
     let pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded);
     let cspec = xa_sandbox_caps_spec(caps);
@@ -32779,6 +32791,172 @@ pub fn xa_be_a64_r5_local_peep_selftest() -> Val {
     )
 }
 
+/// Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
+/// initially holds the location itself as a unique token.
+pub fn xa_be_a64_pcmix_seed(loc: Val, regs: Val, mem: Val, fr: Val) -> Val {
+    if stringp(loc) {
+        cons(map_put(regs, loc, loc), mem)
+    } else {
+        cons(regs, map_put(mem, xa_be_a64_fr_raw_map(fr).get(nth(1, loc)), loc))
+    }
+}
+
+/// Seed every destination and source location of a parallel copy `copies` (`(dst . src)` pairs) with its own token.
+pub fn xa_be_a64_pcmix_init(copies: Val, regs: Val, mem: Val, fr: Val) -> Val {
+    if copies.is_none() {
+        cons(regs, mem)
+    } else {
+        let s1 = xa_be_a64_pcmix_seed(head(head(copies)), regs, mem, fr);
+        let s2 = xa_be_a64_pcmix_seed(tail(head(copies)), head(s1), tail(s1), fr);
+        xa_be_a64_pcmix_init(tail(copies), head(s2), tail(s2), fr)
+    }
+}
+
+/// Execute the `x29`-relative move subset a lowered parallel copy may contain over register map `regs` and 8-byte slot
+/// map `mem` (a 16-byte `q` store also writes `hi` into the upper lane); returns `(cons regs mem)`, or nil on other ops.
+pub fn xa_be_a64_pcmix_sim(xs: Val, regs: Val, mem: Val) -> Val {
+    if xs.is_none() {
+        cons(regs, mem)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let a = nth(1, ins);
+        let b = nth(2, ins);
+        let off = (if pairp(tail(tail(tail(ins)))) { nth(3, ins) } else { 0 });
+        let mem_p = (b == 29);
+        let __xar_case_k = op;
+        if __xar_case_k == sym("mov-rr") {
+            xa_be_a64_pcmix_sim(tail(xs), map_put(regs, concat("x", a.to_string()), regs.get(concat("x", b.to_string()))), mem)
+        } else if __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("v-mov") {
+            xa_be_a64_pcmix_sim(tail(xs), map_put(regs, concat("d", a.to_string()), regs.get(concat("d", b.to_string()))), mem)
+        } else if __xar_case_k == sym("fmov-xd") {
+            xa_be_a64_pcmix_sim(tail(xs), map_put(regs, concat("x", a.to_string()), regs.get(concat("d", b.to_string()))), mem)
+        } else if __xar_case_k == sym("fmov-dx") {
+            xa_be_a64_pcmix_sim(tail(xs), map_put(regs, concat("d", a.to_string()), regs.get(concat("x", b.to_string()))), mem)
+        } else if __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldr-x") {
+            if al_truthy(mem_p) {
+                xa_be_a64_pcmix_sim(tail(xs), map_put(regs, concat("x", a.to_string()), mem.get(off)), mem)
+            } else {
+                None
+            }
+        } else if __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-x") {
+            if al_truthy(mem_p) {
+                xa_be_a64_pcmix_sim(tail(xs), regs, map_put(mem, off, regs.get(concat("x", a.to_string()))))
+            } else {
+                None
+            }
+        } else if __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("ldr-q") {
+            if al_truthy(mem_p) {
+                xa_be_a64_pcmix_sim(tail(xs), map_put(regs, concat("d", a.to_string()), mem.get(off)), mem)
+            } else {
+                None
+            }
+        } else if __xar_case_k == sym("stur-d") || __xar_case_k == sym("str-d") {
+            if al_truthy(mem_p) {
+                xa_be_a64_pcmix_sim(tail(xs), regs, map_put(mem, off, regs.get(concat("d", a.to_string()))))
+            } else {
+                None
+            }
+        } else if __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-q") {
+            if al_truthy(mem_p) {
+                xa_be_a64_pcmix_sim(tail(xs), regs, map_put(map_put(mem, off, regs.get(concat("d", a.to_string()))), al_wrap((off + 8)), sym("hi")))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when every `(dst . src)` copy in `rem` finds `src`'s initial token at `dst` in the final simulator state.
+pub fn xa_be_a64_pcmix_check(rem: Val, regs: Val, mem: Val, fr: Val) -> Val {
+    if rem.is_none() {
+        true
+    } else if al_truthy({
+        let d = head(head(rem));
+        ((if stringp(d) { regs.get(d) } else { mem.get(xa_be_a64_fr_raw_map(fr).get(nth(1, d))) }) == tail(head(rem)))
+    }) {
+        xa_be_a64_pcmix_check(tail(rem), regs, mem, fr)
+    } else {
+        None
+    }
+}
+
+/// Resolve, lower and simulate one AArch64 parallel copy, returning true when it delivers every source to its destination.
+pub fn xa_be_a64_pcmix_run(copies: Val, fr: Val) -> Val {
+    let movs = xa_air_ra_resolve_parcopy(copies, "x16");
+    let ins = reverse(head(xa_be_a64_emit_parcopy_movs(movs, fr, vec![None, None, None])));
+    let init = xa_be_a64_pcmix_init(copies, HashMap::new(), HashMap::new(), fr);
+    let fin = xa_be_a64_pcmix_sim(ins, head(init), tail(init));
+    (if (!fin.is_none()) { xa_be_a64_pcmix_check(copies, head(fin), tail(fin), fr) } else { None })
+}
+
+/// Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
+/// instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
+pub fn xa_be_a64_parcopy_mixed_selftest() -> Val {
+    let fr = vec![
+        sym("a64-frame"),
+        None,
+        None,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        None,
+        None,
+        map_put(map_put(HashMap::new(), 0, -96), 1, -104),
+        -32,
+        -48,
+        -64,
+        -80,
+        112,
+        HashMap::new(),
+        None,
+        HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        HashMap::new()
+    ];
+    let s0 = vec![None, None, None];
+    let c1 = vec![cons("d3", vec![sym("raw-slot"), 0]), cons(vec![sym("raw-slot"), 0], "x5"), cons("x5", "d3")];
+    let c2 = vec![cons("x5", vec![sym("raw-slot"), 0]), cons(vec![sym("raw-slot"), 0], "d3"), cons("d3", "x5")];
+    let c3 = vec![
+        cons("x5", vec![sym("raw-slot"), 1]),
+        cons(vec![sym("raw-slot"), 1], "d2"),
+        cons("d2", vec![sym("raw-slot"), 0]),
+        cons(vec![sym("raw-slot"), 0], "x5"),
+        cons("x6", "x7"),
+        cons("x7", "x6")
+    ];
+    if (head(xa_be_a64_mov_xloc(cons(sym("gpr"), 5), cons(sym("mem-16tmp"), -32), fr, s0)) == vec![vec![sym("ldur-x"), 5, 29, -32]]) {
+        if (head(xa_be_a64_mov_xloc(cons(sym("mem-16tmp"), -48), cons(sym("gpr"), 6), fr, s0)) == vec![vec![sym("stur-x"), 6, 29, -48]]) {
+            if (head(xa_be_a64_mov_xloc(cons(sym("gpr"), 7), cons(sym("mem-simd"), -64), fr, s0)) == vec![vec![sym("ldur-x"), 7, 29, -64]]) {
+                if (head(xa_be_a64_mov_xloc(cons(sym("mem-simd"), -80), cons(sym("gpr"), 8), fr, s0)) == vec![vec![sym("stur-x"), 8, 29, -80]]) {
+                    if al_truthy(xa_be_a64_pcmix_run(c1, fr)) {
+                        (if al_truthy(xa_be_a64_pcmix_run(c2, fr)) { xa_be_a64_pcmix_run(c3, fr) } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit).
 pub fn xa_be_a64_cmp0_tst_case(tail_2: Val) -> Val {
     xa_be_a64_peephole(append(
@@ -33629,6 +33807,11 @@ pub fn xa_be_a64_selftest() -> Val {
         true
     } else {
         panic!("{}", "a64 R5 local peephole selftest failed")
+    };
+    let _pc_mixed_check = if al_truthy(xa_be_a64_parcopy_mixed_selftest()) {
+        true
+    } else {
+        panic!("{}", "a64 mixed GPR/FP parcopy selftest failed")
     };
     let _cmp0_tst_check = xa_be_a64_cmp0_tst_selftest();
     let _r11_peep_fail = xa_be_a64_r11_peep_edge_selftest();

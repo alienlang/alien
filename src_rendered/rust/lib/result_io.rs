@@ -37,8 +37,8 @@ pub mod result_io {
         vec![sym("let"), vec![vec![vec![sym("rio-path#"), sym("str")], path], vec![vec![sym("rio-data#"), sym("str")], data]], vec![sym("let"), vec![vec![vec![sym("rio-res#"), vec![sym("result"), sym("bool"), sym("str")]], vec![sym("from-try"), vec![sym("xa-try"), vec![sym("lambda"), None, sym("->"), sym("bool"), vec![sym("write-file"), sym("rio-path#"), sym("rio-data#")]]]]]], sym("rio-res#")]]
     }
 
-    /// Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure
-    /// (caller needs !exec !try).
+    /// Executes an external command and wraps its (exit-code stdout stderr) in Ok, even for a nonzero
+    /// exit status (including 127 on failed execve). Returns Err only when sys-exec raises (!exec !try).
     // macro
     pub fn try_sys_exec(argv: Val, stdin_str: Val) -> Val {
         vec![sym("let"), vec![vec![vec![sym("rio-argv#"), vec![sym("list"), sym("str")]], argv], vec![vec![sym("rio-stdin#"), sym("str")], stdin_str]], vec![sym("let"), vec![vec![vec![sym("rio-res#"), vec![sym("result"), sym("list"), sym("str")]], vec![sym("from-try"), vec![sym("xa-try"), vec![sym("lambda"), None, sym("->"), sym("list"), vec![sym("sys-exec"), sym("rio-argv#"), sym("rio-stdin#")]]]]]], sym("rio-res#")]]

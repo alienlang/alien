@@ -579,6 +579,7 @@
     (let ((m (normalize-write-mode mode)))
       (if (or (null m)
               (not (valid-nonempty-str-p path))
+              (fx= (at path (fx- (len path) 1)) 47)
               (not (stringp content)))
         nil
         (let ((pre (xa-try (lambda () -> (? str) (atomic-tmp-path path)))))

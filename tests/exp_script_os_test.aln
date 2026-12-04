@@ -1438,6 +1438,48 @@
          (_rm (sh/rm-rf td)))
     (check-eq "BASH_FUNC_* & SHELLOPTS=noexec cannot hijack mktemp-dir/file/with-temp-dir" ok-run t acc)))
 
+;; Verifies last-entry-wins env override semantics (set-then-unset never leaks earlier value) and write-atomic trailing slash rejection.
+(def test-sh-env-precedence (acc) (!io !fs !exec !actors !try)
+  (let* ((td (sh/mktemp-dir "exp-env-prec"))
+         (sh-cmd (list "/bin/sh" "-c" "printf '%s' \"${ALIEN_R17_VAR-UNSET}\""))
+         (r-su (sh/exec-env (list (cons "ALIEN_R17_VAR" "leaked") (cons "ALIEN_R17_VAR" nil)) sh-cmd ""))
+         (r-us (sh/exec-env (list (cons "ALIEN_R17_VAR" nil) (cons "ALIEN_R17_VAR" "kept")) sh-cmd ""))
+         (r-ss (sh/exec-env (list (cons "ALIEN_R17_VAR" "first") (cons "ALIEN_R17_VAR" "second")) sh-cmd ""))
+         (r-dir (sh/exec-in-dir td (list (cons "ALIEN_R17_VAR" "leaked") (cons "ALIEN_R17_VAR" nil)) sh-cmd ""))
+         (r-to (sh/exec-timeout 10 (list (cons "ALIEN_R17_VAR" "leaked") (cons "ALIEN_R17_VAR" nil)) sh-cmd ""))
+         (r-par (sh/run-parallel 1
+                  (list (vec "su" sh-cmd
+                             (list (cons "ALIEN_R17_VAR" "leaked") (cons "ALIEN_R17_VAR" nil))
+                             td nil))))
+         (r-bad (sh/exec-env (list (cons "BAD=NAME" "x") (cons "ALIEN_R17_VAR" nil)) sh-cmd ""))
+         (wa-dir (sh/mktemp-dir "exp-wa-slash"))
+         (_t (sh/exec-cmd (list "/bin/sh" "-c" "touch -t 202001010000 \"$1\"" "_" wa-dir) ""))
+         (mt0 (nth 1 (sys-lstat wa-dir)))
+         (wa-slash (sh/write-atomic (cat wa-dir "/sub/") "x" 420))
+         (mt1 (nth 1 (sys-lstat wa-dir)))
+         (leftover (at (sh/exec-cmd (list "/bin/ls" "-A" wa-dir) "") 1))
+         (_rm1 (sh/rm-rf wa-dir))
+         (_rm (sh/rm-rf td)))
+    (->> acc
+      (check-eq "exec-env set-then-unset unsets variable" (at r-su 1) "UNSET")
+      (check-eq "exec-env unset-then-set sets variable" (at r-us 1) "kept")
+      (check-eq "exec-env set-then-set keeps last value" (at r-ss 1) "second")
+      (check-eq "exec-in-dir set-then-unset unsets variable"
+        (at r-dir 1)
+        "UNSET")
+      (check-eq "exec-timeout set-then-unset unsets variable"
+        (at r-to 1)
+        "UNSET")
+      (check-eq "run-parallel set-then-unset unsets variable"
+        (at (car r-par) 2)
+        "UNSET")
+      (check-eq "exec-env still rejects invalid shadowed env name"
+        (fx= (at r-bad 0) 0)
+        nil)
+      (check-eq "write-atomic rejects trailing slash path with valid mode and existing parent" wa-slash nil)
+      (check-eq "write-atomic trailing slash rejects up front without mutating parent dir" mt1 mt0)
+      (check-eq "write-atomic trailing slash leaves no temp files" leftover ""))))
+
 ;; Run every exp.sh, exp.bench, and exp.testkit test group and raise an error on any failure.
 (def main () (!io !fs !exec !actors !try !dyn)
   (let* ((a0 (cons 0 0))
@@ -1453,8 +1495,9 @@
          (a10 (test-exp-audit-os a9))
          (a11 (test-sh-equals-env a10))
          (a12 (test-sh-mktemp-hardening a11))
-         (passed (car a12))
-         (failed (cdr a12)))
+         (a13 (test-sh-env-precedence a12))
+         (passed (car a13))
+         (failed (cdr a13)))
     (print (cat "EXP_SCRIPT_OS_TEST: " (str passed) " passed, " (str failed) " failed"))
     (if (fx> failed 0)
       (error (cat "exp_script_os_test failed with " (str failed) " failures"))

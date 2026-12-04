@@ -14,6 +14,7 @@
 (import exp.ml.gpu_fe :as fe)
 (import exp.ml.gpu_verify :as gv)
 (import exp.ml.gpu_bank_check :as gbc)
+(import exp.ml.simt_sim :as sim)
 (import exp.ml.flash_attn :as fa)
 (import exp.ml.kernels :as kr)
 (import exp.ml.tensor :as ten)
@@ -278,8 +279,365 @@
                 ", oob=0, max-conflict=" (str mdeg) "-way, smem-bytes="
                 (str (get rep "smem-bytes")) ", bar-ok=t, cp-async-ok=t"))))
 
+;; Verify that clipped loops prove both endpoints without hiding negative or stale indices.
+(def- check-clipped-loop-bounds! () -> bool
+  (let* ((ast '(def-kernel clipped-loop-bounds
+                 ((lo i32) (hi i32))
+                 (:block (1 1 1) :smem ((scratch f32 4)))
+                 (let* ((i i32 (max lo 0))
+                        (stop i32 (min hi 4))
+                        (j i32 1)
+                        (k i32 0))
+                   (while (< i stop)
+                     (shared-put! scratch i 1.0)
+                     (set! i (+ i 1)))
+                   (while (< j stop)
+                     (shared-put! scratch j 1.0)
+                     (set! j (- j 1)))
+                   (while (< k hi)
+                     (set! k (+ k 1)))
+                   (shared-put! scratch k 1.0))))
+         (k0 (assert-ok "clipped loops parse" (fe/parse-kernel ast)))
+         (k1 (assert-ok "clipped loops verify" (gv/verify-kernel k0)))
+         (rep (assert-ok "clipped loops bank-check" (gbc/analyze-kernel-smem-banks k1)))
+         (accs (get rep "accesses"))
+         (safe (nth 0 accs)))
+    (assert-eq "clipped increasing loop lower bound" 0 (gbc/smemaccessreport-min-idx safe))
+    (assert-eq "clipped increasing loop upper bound" 3 (gbc/smemaccessreport-max-idx safe))
+    (assert-eq "clipped increasing loop bounds proved" t (gbc/smemaccessreport-in-bounds-p safe))
+    (assert-eq "decreasing loop not proved" nil (gbc/smemaccessreport-in-bounds-p (nth 1 accs)))
+    (assert-eq "post-loop initializer is stale" nil (gbc/smemaccessreport-in-bounds-p (nth 2 accs)))
+    (assert-eq "only two accesses unproved" 2 (get rep "oob-count"))
+    t))
+
+;; Bank-check a one-access, one-thread kernel and run it in simt_sim; the analyzer may prove it only when the run stays in bounds.
+(def- check-bounds-vs-sim! ((name str) (ast any) (args (list any)) (expect-oob bool)) -> any
+  (let* ((k0 (assert-ok (cat name " parse") (fe/parse-kernel ast)))
+         (k1 (assert-ok (cat name " verify") (gv/verify-kernel k0)))
+         (rep (assert-ok (cat name " bank-check") (gbc/analyze-kernel-smem-banks k1)))
+         (acc (nth 0 (get rep "accesses")))
+         (run (assert-ok (cat name " simt_sim") (sim/sim-launch k1 (list 1 1 1) args 100000))))
+    (assert-eq (cat name " simt_sim OOB flag") (if expect-oob 1 0) (car run))
+    (assert-eq (cat name " single access") 1 (get rep "total-accesses"))
+    (assert-eq (cat name " in-bounds proof") (not expect-oob) (gbc/smemaccessreport-in-bounds-p acc))
+    (assert-eq (cat name " oob-count") (if expect-oob 1 0) (get rep "oob-count"))
+    acc))
+
+;; Verify that wrapping i32/u32 arithmetic, 64-bit literal, and branch-join counterexamples stay unproved while exact clamps prove.
+(def- check-wraparound-soundness! () -> i64
+  (let* ((x-max (list (sim/sim-arg-scalar 'i32 2147483647)))
+         (x-min (list (sim/sim-arg-scalar 'i32 -2147483648)))
+         (x-zero (list (sim/sim-arg-scalar 'i32 0)))
+         (x-neg (list (sim/sim-arg-scalar 'i32 -1))))
+    ;; (2^31-1)^2 overflows a 61-bit fx* even though x=y=10 never overflows i32 (idx=100).
+    (check-bounds-vs-sim! "mul past fixnum range"
+      '(def-kernel wrap-mul-max ((x i32) (y i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((a i32 (max x 0)) (b i32 (max y 0)) (c i32 (* a b)) (idx i32 (max c 0)))
+           (shared-put! scratch idx 1.0)))
+      (list (sim/sim-arg-scalar 'i32 10) (sim/sim-arg-scalar 'i32 10)) t)
+    (check-bounds-vs-sim! "i32 add wrap then min"
+      '(def-kernel wrap-add-min ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((a i32 (max x 0)) (b i32 (+ a 1)) (idx i32 (min b 3)))
+           (shared-put! scratch idx 1.0)))
+      x-max t)
+    (check-bounds-vs-sim! "i32 add wrap then rem"
+      '(def-kernel wrap-add-rem ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((a i32 (max x 0)) (b i32 (+ a 3)) (idx i32 (% b 4)))
+           (shared-put! scratch idx 1.0)))
+      (list (sim/sim-arg-scalar 'i32 2147483646)) t)
+    ;; The early returns only bound the simulated trip count; the analyzer still sees the wrapped loop bound or step.
+    (check-bounds-vs-sim! "i32 sub wrap in loop bound"
+      '(def-kernel wrap-sub-loop-end ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((a i32 (min x 0)) (b i32 (- a 1)) (stop i32 (max b 4)) (i i32 0))
+           (while (< i stop)
+             (if (> i 4) (return))
+             (shared-put! scratch i 1.0)
+             (set! i (+ i 1)))))
+      x-min t)
+    (check-bounds-vs-sim! "i32 add wrap in loop step"
+      '(def-kernel wrap-add-loop-step ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((a i32 (max x 0)) (b i32 (+ a 1)) (step i32 (min b 1)) (i i32 0) (n i32 0))
+           (while (< i 4)
+             (if (> n 1) (return))
+             (shared-put! scratch i 1.0)
+             (set! n (+ n 1))
+             (set! i (+ i step)))))
+      x-max t)
+    (check-bounds-vs-sim! "i32 abs of INT_MIN"
+      '(def-kernel wrap-abs ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((a i32 (min x 3)) (b i32 (abs a)) (idx i32 (min b 3)))
+           (shared-put! scratch idx 1.0)))
+      x-min t)
+    (check-bounds-vs-sim! "i32 neg of INT_MIN"
+      '(def-kernel wrap-neg ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((a i32 (min x 0)) (b i32 (- a)) (idx i32 (min b 3)))
+           (shared-put! scratch idx 1.0)))
+      x-min t)
+    (check-bounds-vs-sim! "i32 sub wrap from constant"
+      '(def-kernel wrap-sub-const ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((a i32 (min x 3)) (b i32 (- 3 a)) (idx i32 (min b 3)))
+           (shared-put! scratch idx 1.0)))
+      x-min t)
+    (check-bounds-vs-sim! "i32 shl wrap"
+      '(def-kernel wrap-shl ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((a i32 (max x 0)) (b i32 (shl a 1)) (idx i32 (min b 3)))
+           (shared-put! scratch idx 1.0)))
+      (list (sim/sim-arg-scalar 'i32 1073741824)) t)
+    (check-bounds-vs-sim! "i32 add wrap then div"
+      '(def-kernel wrap-add-div ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((a i32 (max x 0)) (b i32 (+ a 1)) (idx i32 (/ b 1073741824)))
+           (shared-put! scratch idx 1.0)))
+      x-max t)
+    (check-bounds-vs-sim! "u32 to i32 cast wrap"
+      '(def-kernel wrap-u32-cast ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((a i32 (max x 0))
+                (u u32 (+ (cast u32 a) 2147483648))
+                (idx i32 (min (cast i32 u) 3)))
+           (shared-put! scratch idx 1.0)))
+      x-zero t)
+    ;; 2^61+2 is the i64 limb pair (2 . 2^29); a 61-bit fxshl decoded it as 2.
+    (check-bounds-vs-sim! "i64 BigInt literal loop bound"
+      '(def-kernel wrap-i64-lit-loop ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((i i64 0))
+           (while (< i 2305843009213693954)
+             (if (> i 4) (return))
+             (shared-put! scratch (cast i32 i) 1.0)
+             (set! i (+ i 1)))))
+      x-zero t)
+    (let ((big (check-bounds-vs-sim! "i64 BigInt literal clamp"
+                 '(def-kernel wrap-i64-lit-min ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+                    (let* ((big i64 2305843009213693954) (idx i32 (cast i32 (min big 100))))
+                      (shared-put! scratch idx 1.0)))
+                 x-zero t))
+          (umax (check-bounds-vs-sim! "u64 max literal clamp proves"
+                  '(def-kernel u64-max-lit-min ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+                     (let* ((big u64 18446744073709551615) (idx i32 (cast i32 (min big 3))))
+                       (shared-put! scratch idx 1.0)))
+                  x-zero nil)))
+      (assert-eq "i64 BigInt literal decoded exactly" (list 100 100)
+                 (list (gbc/smemaccessreport-min-idx big) (gbc/smemaccessreport-max-idx big)))
+      (assert-eq "u64 max literal decoded exactly" (list 3 3)
+                 (list (gbc/smemaccessreport-min-idx umax) (gbc/smemaccessreport-max-idx umax))))
+    ;; A branch assignment must reach the code after the if, including a loop's entry bound.
+    (check-bounds-vs-sim! "branch assignment before loop"
+      '(def-kernel branch-join-loop ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((i i32 0))
+           (if (< x 0) (set! i -10))
+           (while (< i 4)
+             (shared-put! scratch i 1.0)
+             (set! i (+ i 1)))))
+      x-neg t)
+    (check-bounds-vs-sim! "branch assignments joined"
+      '(def-kernel branch-join ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+         (let* ((i i32 0))
+           (if (< x 0) (set! i 9) (set! i 1))
+           (shared-put! scratch i 1.0)))
+      x-neg t)
+    (let ((joined (check-bounds-vs-sim! "in-range branch join proves"
+                    '(def-kernel branch-join-ok ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+                       (let* ((i i32 0))
+                         (if (< x 0) (set! i 2))
+                         (shared-put! scratch i 1.0)))
+                    x-neg nil))
+          (clamped (check-bounds-vs-sim! "in-range clamp arithmetic proves"
+                     '(def-kernel clamp-add-ok ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+                        (let* ((a i32 (max x 0)) (b i32 (min a 2)) (c i32 (+ b 1)))
+                          (shared-put! scratch c 1.0)))
+                     x-max nil)))
+      (assert-eq "branch join interval" (list 0 2)
+                 (list (gbc/smemaccessreport-min-idx joined) (gbc/smemaccessreport-max-idx joined)))
+      (assert-eq "clamp arithmetic interval" (list 1 3)
+                 (list (gbc/smemaccessreport-min-idx clamped) (gbc/smemaccessreport-max-idx clamped))))
+    18))
+
+;; Verify that bit-or/bit-xor bounds use an exact BigInt mask for operands at or above 2^31 (u32, i64) against simt_sim.
+(def- check-bitmask-bounds! () -> i64
+  (let ((x-zero (list (sim/sim-arg-scalar 'i32 0))))
+    ;; A 2^31-1 mask clamp would prove v / 2^31 == 0, but v = 2^31 + 1 here, so the index is 1 (out of bounds).
+    (check-bounds-vs-sim! "u32 bit-or above 2^31"
+      '(def-kernel bitmask-u32-or ((x i32)) (:block (1 1 1) :smem ((scratch f32 1)))
+         (let* ((a i32 (min (max x 0) 1))
+                (u u32 (+ (cast u32 a) 2147483648))
+                (v u32 (bit-or u 1))
+                (idx i32 (cast i32 (/ v 2147483648))))
+           (shared-put! scratch idx 1.0)))
+      x-zero t)
+    ;; 2^62 is a BigInt literal; v = 2^62 ^ 0 divides to index 1.
+    (check-bounds-vs-sim! "i64 bit-xor above 2^62"
+      '(def-kernel bitmask-i64-xor ((x i32)) (:block (1 1 1) :smem ((scratch f32 1)))
+         (let* ((a i32 (min (max x 0) 1))
+                (b i64 (+ (cast i64 a) 4611686018427387904))
+                (v i64 (bit-xor b 0))
+                (idx i32 (cast i32 (/ v 4611686018427387904))))
+           (shared-put! scratch idx 1.0)))
+      x-zero t)
+    (let ((acc (check-bounds-vs-sim! "u32 bit-or above 2^31 still proves"
+                 '(def-kernel bitmask-u32-or-ok ((x i32)) (:block (1 1 1) :smem ((scratch f32 4)))
+                    (let* ((a i32 (min (max x 0) 1))
+                           (u u32 (+ (cast u32 a) 2147483648))
+                           (v u32 (bit-or u 1))
+                           (idx i32 (cast i32 (/ v 1073741824))))
+                      (shared-put! scratch idx 1.0)))
+                 x-zero nil)))
+      (assert-eq "u32 bit-or exact mask interval" (list 0 3)
+                 (list (gbc/smemaccessreport-min-idx acc) (gbc/smemaccessreport-max-idx acc))))
+    3))
+
+;; Bank-check a parsed cp.async kernel; gpu_verify and the analyzer's cp-async-ok must both match the expected verdict.
+(def- check-cp-async-case! ((name str) (ast any) (expect-ok bool)) -> bool
+  (let* ((k0 (assert-ok (cat name " parse") (fe/parse-kernel ast)))
+         (vr (gv/verify-kernel k0))
+         (rep (assert-ok (cat name " bank-check") (gbc/analyze-kernel-smem-banks k0))))
+    (assert-eq (cat name " gpu_verify verdict") expect-ok (eq (car vr) 'ok))
+    (assert-eq (cat name " cp-async-ok") expect-ok (get rep "cp-async-ok"))
+    t))
+
+;; Verify that cp.async counts join across both if arms and every loop trip count (zero trips, later-iteration barriers).
+(def- check-cp-async-joins! () -> i64
+  ;; rev-1 R33 HIGH-1: the else arm starts from the pre-branch counts, so the then arm's copy reaches the barrier.
+  (check-cp-async-case! "then-arm copy, else-arm wait"
+    '(def-kernel cp-if-leak
+       ((a (slice f32 global)) (out (slice f32 global mut)) (flag i32))
+       (:block (32 1 1) :smem ((sa f32 32)))
+       (let ((tid i32 (tid-x)))
+         (if (= flag 1)
+           (cp-async sa tid a (cast i64 tid))
+           (progn (cp-async-commit) (cp-async-wait 0)))
+         (sync-threads)
+         (put! out (cast i64 tid) (shared-at sa tid))))
+    nil)
+  (check-cp-async-case! "group drained by the then arm only"
+    '(def-kernel cp-if-then-wait
+       ((a (slice f32 global)) (out (slice f32 global mut)) (flag i32))
+       (:block (32 1 1) :smem ((sa f32 32)))
+       (let ((tid i32 (tid-x)))
+         (cp-async sa tid a (cast i64 tid))
+         (cp-async-commit)
+         (if (= flag 1) (cp-async-wait 0))
+         (sync-threads)
+         (put! out (cast i64 tid) (shared-at sa tid))))
+    nil)
+  (check-cp-async-case! "group drained by both arms"
+    '(def-kernel cp-if-both-wait
+       ((a (slice f32 global)) (out (slice f32 global mut)) (flag i32))
+       (:block (32 1 1) :smem ((sa f32 32)))
+       (let ((tid i32 (tid-x)))
+         (cp-async sa tid a (cast i64 tid))
+         (cp-async-commit)
+         (if (= flag 1) (cp-async-wait 0) (cp-async-wait 0))
+         (sync-threads)
+         (put! out (cast i64 tid) (shared-at sa tid))))
+    t)
+  ;; With n = 0 the body never runs, so the copy issued before the loop is still outstanding at the barrier.
+  (check-cp-async-case! "loop that may run zero times"
+    '(def-kernel cp-loop-zero-trip
+       ((a (slice f32 global)) (out (slice f32 global mut)) (n i32))
+       (:block (32 1 1) :smem ((sa f32 32)))
+       (let ((tid i32 (tid-x)) (i i32 0))
+         (cp-async sa tid a (cast i64 tid))
+         (while (< i n)
+           (cp-async-commit)
+           (cp-async-wait 0)
+           (set! i (+ i 1)))
+         (sync-threads)
+         (put! out (cast i64 tid) (shared-at sa tid))))
+    nil)
+  ;; The second iteration's barrier runs while the first iteration's copy is still uncommitted.
+  (check-cp-async-case! "barrier in a later loop iteration"
+    '(def-kernel cp-loop-later-barrier
+       ((a (slice f32 global)) (out (slice f32 global mut)) (n i32))
+       (:block (32 1 1) :smem ((sa f32 32)))
+       (let ((tid i32 (tid-x)) (i i32 0))
+         (while (< i n)
+           (sync-threads)
+           (cp-async sa tid a (cast i64 tid))
+           (set! i (+ i 1)))
+         (cp-async-commit)
+         (cp-async-wait 0)
+         (sync-threads)
+         (put! out (cast i64 tid) (shared-at sa tid))))
+    nil)
+  (check-cp-async-case! "loop draining every iteration"
+    '(def-kernel cp-loop-drained
+       ((a (slice f32 global)) (out (slice f32 global mut)) (n i32))
+       (:block (32 1 1) :smem ((sa f32 32)))
+       (let ((tid i32 (tid-x)) (i i32 0))
+         (while (< i n)
+           (cp-async sa tid a (cast i64 tid))
+           (cp-async-commit)
+           (cp-async-wait 0)
+           (sync-threads)
+           (set! i (+ i 1)))
+         (put! out (cast i64 tid) (shared-at sa tid))))
+    t)
+  6)
+
+;; Parse, verify, and bank-check one kernel AST, returning the analyzer report.
+(def- bank-check-verified! ((name str) (ast any)) -> any
+  (let* ((k0 (assert-ok (cat name " parse") (fe/parse-kernel ast)))
+         (k1 (assert-ok (cat name " verify") (gv/verify-kernel k0))))
+    (assert-ok (cat name " bank-check") (gbc/analyze-kernel-smem-banks k1))))
+
+;; Verify that loop-assigned locals lose stale pre-loop lane values (rev-1 R33 MED-1) and that lane div/rem truncate like PTX.
+(def- check-loop-lane-facts! () -> i64
+  (let* ((rep-j (bank-check-verified! "loop-assigned stride"
+                  '(def-kernel loop-stride-lanes
+                     ((out (slice f32 global mut)))
+                     (:block (32 1 1) :smem ((sa f32 1024)))
+                     (let ((tid i32 (tid-x)) (j i32 0) (i i32 0))
+                       (while (< i 2)
+                         (shared-put! sa j 1.0)
+                         (set! j (* tid 32))
+                         (set! i (+ i 1)))
+                       (shared-put! sa j 1.0)
+                       (put! out (cast i64 tid) 0.0)))))
+         (accs-j (get rep-j "accesses"))
+         (rep-i (bank-check-verified! "induction variable lanes"
+                  '(def-kernel loop-ivar-lanes
+                     ((out (slice f32 global mut)))
+                     (:block (32 1 1) :smem ((sa f32 64)))
+                     (let ((tid i32 (tid-x)) (i i32 0))
+                       (while (< i 2)
+                         (shared-put! sa (* i tid) 1.0)
+                         (set! i (+ i 1)))
+                       (put! out (cast i64 tid) 0.0)))))
+         (acc-i (nth 0 (get rep-i "accesses")))
+         ;; (rem (- tid 16) 2) is -1, 0, or 1, so idx is 0, 16, or 32: words 0 and 32 share bank 0.
+         (rep-r (bank-check-verified! "truncating lane remainder"
+                  '(def-kernel lane-trunc-rem
+                     ((out (slice f32 global mut)))
+                     (:block (32 1 1) :smem ((sa f32 64)))
+                     (let* ((tid i32 (tid-x))
+                            (idx i32 (+ (* (% (- tid 16) 2) 16) 16)))
+                       (shared-put! sa idx 1.0)
+                       (put! out (cast i64 tid) 0.0))))))
+    ;; On iteration 2 and after the loop, j = tid * 32 (a 32-way conflict), never the pre-loop broadcast of 0.
+    (assert-eq "loop-assigned stride accesses" 2 (length accs-j))
+    (assert-eq "in-loop access is not a stale broadcast" nil (gbc/smemaccessreport-broadcast-p (nth 0 accs-j)))
+    (assert-eq "post-loop access is not a stale broadcast" nil (gbc/smemaccessreport-broadcast-p (nth 1 accs-j)))
+    ;; i is 1 on the second trip, so (* i tid) is not always the first trip's broadcast of 0.
+    (assert-eq "induction variable access is not a stale broadcast" nil (gbc/smemaccessreport-broadcast-p acc-i))
+    (assert-eq "induction variable access still proves bounds" (list 0 31 t)
+               (list (gbc/smemaccessreport-min-idx acc-i) (gbc/smemaccessreport-max-idx acc-i)
+                     (gbc/smemaccessreport-in-bounds-p acc-i)))
+    (assert-eq "truncating lane remainder conflict degree" 2 (get rep-r "max-conflict-degree"))
+    3))
+
 ;; Run static 32-bank conflict and bounds analyzer across flash_attn.aln and kernels.aln.
 (def test-gpu-bank-analyzer! () -> any !io
+  (check-clipped-loop-bounds!)
+  (let ((n (check-wraparound-soundness!)))
+    (print (cat "  [PASS] smem-bank-check soundness: " (str n)
+                " i32/u32 wrap, i64/u64 literal, and branch-join kernels match simt_sim (15 OOB unproved, 3 proved)")))
+  (let ((n (check-bitmask-bounds!)))
+    (print (cat "  [PASS] smem-bank-check exact bit-or/bit-xor masks: " (str n)
+                " u32/i64 kernels with operands >= 2^31 match simt_sim (2 OOB unproved, 1 proved)")))
+  (let ((n (check-cp-async-joins!)))
+    (print (cat "  [PASS] smem-bank-check cp.async joins: " (str n)
+                " if-arm and loop-trip kernels (4 hazards flagged, 2 drained kernels accepted)")))
+  (let ((n (check-loop-lane-facts!)))
+    (print (cat "  [PASS] smem-bank-check lane facts: " (str n)
+                " kernels (loop-assigned and induction lanes forgotten, truncating lane rem 2-way)")))
   (check-real-kernel-banks! "flash-attn-fwd(32,32,32,non-causal)"
                             (fa/flash-attn-fwd-kernel 32 32 32 nil) 1)
   (check-real-kernel-banks! "flash-attn-fwd(32,32,32,causal)"

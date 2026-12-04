@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 536 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 547 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2108,7 +2108,10 @@ def xa_air_opt_h_facts_insts(insts, i, n, fm, chk_m, cond_m, carcdr_m, cint_m, s
                     al_eq(xa_air_v_op_tag(head(args)), sym("var")))
                 else fm1p
             )
-            ncarcdr = (map_put(carcdr_m, d0, xa_air_v_op_arg1(nth(0, args))) if (al_truthy(single_dst) and
+            is_aexit = al_equal(opstr, "h.arena.exit")
+            nchk = (xa_air_opt_fmap_empty() if al_truthy(is_aexit) else chk_m)
+            npre_chk2 = (xa_air_opt_fmap_empty() if (al_truthy(is_aexit) and al_truthy(nhas_ce)) else npre_chk)
+            ncarcdr = ({} if al_truthy(is_aexit) else (map_put(carcdr_m, d0, xa_air_v_op_arg1(nth(0, args))) if (al_truthy(single_dst) and
                 stringp(d0) and
                 (al_equal(opstr, "h.car") or al_equal(opstr, "h.cdr")) and
                 pairp(args) and
@@ -2119,7 +2122,7 @@ def xa_air_opt_h_facts_insts(insts, i, n, fm, chk_m, cond_m, carcdr_m, cint_m, s
                 stringp(d0) and
                 al_equal(opstr, "h.refine") and
                 pairp(args) and
-                al_eq(xa_air_v_op_tag(head(args)), sym("var"))) else carcdr_m))
+                al_eq(xa_air_v_op_tag(head(args)), sym("var"))) else carcdr_m)))
             ncint = (
                 (
                     lambda c0:
@@ -2139,7 +2142,7 @@ def xa_air_opt_h_facts_insts(insts, i, n, fm, chk_m, cond_m, carcdr_m, cint_m, s
                 stringp(d0) and
                 pairp(args) and
                 al_truthy(xa_air_opt_h_op_shr1_p(head(args), shr1_m))) else shr1_m))
-            return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, nfm, chk_m, xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args), ncarcdr, ncint, nshr1, subst, npre_fm, npre_chk, nhas_ce, cons(nins, acc), (chg if al_truthy(chg) else (sub_chg if al_truthy(sub_chg) else fchg)))
+            return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, nfm, nchk, xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args), ncarcdr, ncint, nshr1, subst, npre_fm, npre_chk2, nhas_ce, cons(nins, acc), (chg if al_truthy(chg) else (sub_chg if al_truthy(sub_chg) else fchg)))
 
 # Checks whether an AIR-H opcode consumes two fixnum-fast-path operands (for k0/k1 fixnum attribute hints).
 def xa_air_opt_h_fix2_op_p(opstr):
@@ -9893,10 +9896,216 @@ def xa_air_opt_l_fuse_diamonds_core(blocks, blkidx, has_hnd, has_hcase):
             else:
                 return cons(xa_air_opt_l_fd_rebuild(blocks, 0, nb, head(lr), None), True)
 
+# Kind-Contradicted Guard Folding
+# Defining instruction of SSA value `vname` from its valtbl block/index, or nil for params and unknown names.
+def xa_air_opt_l_kgf_def(vname, valtbl, blocks):
+    ve = xa_air_v_val_entry(vname, valtbl)
+    if (ve is None):
+        return None
+    else:
+        db = nth(3, ve)
+        di = nth(4, ve)
+        if (numberp(db) and numberp(di) and (db >= 0) and (di >= 0) and (db < al_len(blocks))):
+            insts = xa_air_blk_insts(al_vec_ref(blocks, db))
+            if (di < xa_air_v_ninsts(insts)):
+                return xa_air_v_inst_at(insts, di)
+            else:
+                return None
+        else:
+            return None
+
+# Mnemonic string of an instruction whose op may be a string or a symbol ("" for nil).
+def xa_air_opt_l_kgf_op(ins):
+    if (ins is None):
+        return ""
+    else:
+        op = xa_air_inst_op(ins)
+        if stringp(op):
+            return op
+        else:
+            return str(op)
+
+# `(var-name . imm)` for a two-operand list holding one SSA var and one `imm-i` in either order, else nil.
+def xa_air_opt_l_kgf_var_imm(args):
+    if (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None)):
+        a = head(args)
+        b = nth(1, args)
+        if (al_eq(xa_air_v_op_tag(a), sym("var")) and al_eq(xa_air_v_op_tag(b), sym("imm-i"))):
+            return cons(xa_air_v_op_arg1(a), xa_air_v_op_arg1(b))
+        elif (al_eq(xa_air_v_op_tag(b), sym("var")) and al_eq(xa_air_v_op_tag(a), sym("imm-i"))):
+            return cons(xa_air_v_op_arg1(b), xa_air_v_op_arg1(a))
+        else:
+            return None
+    else:
+        return None
+
+# Base SSA name of a raw tag-5 header read `(l.load (type i64) x (i -5))`, or nil for any other load.
+def xa_air_opt_l_kgf_hdr_base(args):
+    if (pairp(args) and
+        pairp(tail(args)) and
+        pairp(tail(tail(args))) and
+        (tail(tail(tail(args))) is None) and
+        al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) and
+        al_equal(str(xa_air_v_op_arg1(head(args))), "i64") and
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
+        al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) and
+        al_equal(xa_air_v_op_arg1(nth(2, args)), -5)):
+        return xa_air_v_op_arg1(nth(1, args))
+    else:
+        return None
+
+# True when integer `x` is one of the subtag codes in `xs`.
+def xa_air_opt_l_kgf_memq(x, xs):
+    if (xs is None):
+        return None
+    elif al_equal(x, head(xs)):
+        return True
+    else:
+        return xa_air_opt_l_kgf_memq(x, tail(xs))
+
+# True when every value admitted by kind spec `spec` (xa-air-h2l-kind-spec, the representation test `h.is`/`h.check`
+# lower to) fails a guard comparing the masked low tag (`mask` 7) or header subtag (`mask` 248) with `want`. A family
+# kind admits each of its members: "vec" and "struct" cover subtags 104, 120 and 152 (raw structs pass `vec` checks
+# and keep their raw subtag through `vec-set`), so a raw-struct predicate on a `vec` value never folds.
+def xa_air_opt_l_kgf_contra_p(spec, mask, want):
+    if (not pairp(spec)):
+        return None
+    elif al_equal(mask, 7):
+        if al_eq(head(spec), sym("tag")):
+            return al_bool((not al_equal(tail(spec), want)))
+        elif al_eq(head(spec), sym("subtags")):
+            return al_bool((not al_equal(want, 5)))
+        elif al_eq(head(spec), sym("word")):
+            return al_bool((not al_equal((tail(spec) & 7), want)))
+        else:
+            return None
+    else:
+        return (
+            al_eq(head(spec), sym("subtags")) and
+            al_bool((not al_truthy(xa_air_opt_l_kgf_memq(want, tail(spec)))))
+        )
+
+# Static value of branch condition `cname` when it is an H-to-L fast-path guard that the tested value's `kind`
+# fact (the verifier's h.refine chain lookup) contradicts: `(l.eq (l.and (l.val.bits x) 7) tag)` or
+# `(l.eq (l.and (l.load i64 x -5) 248) subtag)` gives 'false (`l.ne` gives 'true); nil otherwise.
+def xa_air_opt_l_kgf_cond(cname, valtbl, blocks):
+    ci = xa_air_opt_l_kgf_def(cname, valtbl, blocks)
+    cop = xa_air_opt_l_kgf_op(ci)
+    is_eq = al_equal(cop, "l.eq")
+    if (not (al_truthy(is_eq) or al_equal(cop, "l.ne"))):
+        return None
+    else:
+        vk = xa_air_opt_l_kgf_var_imm(xa_air_inst_args(ci))
+        if (vk is None):
+            return None
+        else:
+            mi = xa_air_opt_l_kgf_def(head(vk), valtbl, blocks)
+            mk = (
+                xa_air_opt_l_kgf_var_imm(xa_air_inst_args(mi))
+                if al_equal(xa_air_opt_l_kgf_op(mi), "l.and")
+                else None
+            )
+            mask = (None if (mk is None) else tail(mk))
+            si = (
+                xa_air_opt_l_kgf_def(head(mk), valtbl, blocks)
+                if (al_equal(mask, 7) or al_equal(mask, 248))
+                else None
+            )
+            sop = xa_air_opt_l_kgf_op(si)
+            sargs = (None if (si is None) else xa_air_inst_args(si))
+            x = (xa_air_v_op_arg1(head(sargs)) if (al_equal(mask, 7) and
+                al_equal(sop, "l.val.bits") and
+                pairp(sargs) and
+                (tail(sargs) is None) and
+                al_eq(xa_air_v_op_tag(head(sargs)), sym("var"))) else (xa_air_opt_l_kgf_hdr_base(sargs) if (al_equal(mask, 248) and al_equal(sop, "l.load")) else None))
+            kf = (None if (x is None) else xa_air_v_chain_get_fact_loop(x, "kind", valtbl, blocks, {}, 0))
+            spec = (None if ((kf is None) or (not stringp(tail(kf)))) else xa_air_h2l_kind_spec(tail(kf)))
+            contra = xa_air_opt_l_kgf_contra_p(spec, mask, tail(vk))
+            if (not al_truthy(contra)):
+                return None
+            elif al_truthy(is_eq):
+                return sym("false")
+            else:
+                return sym("true")
+
+# Collects `(block-index . folded-term)` for every `br` on a kind-contradicted guard (nil when none folds).
+def xa_air_opt_l_kgf_scan(blocks, b, nb, valtbl, acc):
+    if (b >= nb):
+        return acc
+    else:
+        term = xa_air_blk_term(al_vec_ref(blocks, b))
+        args = (
+            xa_air_term_args(term)
+            if ((not (term is None)) and al_equal(str(xa_air_term_op(term)), "br"))
+            else None
+        )
+        c_op = (head(args) if pairp(args) else None)
+        cv = (
+            xa_air_opt_l_kgf_cond(xa_air_v_op_arg1(c_op), valtbl, blocks)
+            if al_eq(xa_air_v_op_tag(c_op), sym("var"))
+            else None
+        )
+        return xa_air_opt_l_kgf_scan(blocks, al_wrap((b + 1)), nb, valtbl, (
+            acc
+            if (cv is None)
+            else cons(cons(b, xa_air_opt_cfold_term(term, map_put({}, xa_air_v_op_arg1(c_op), cv))), acc)
+        ))
+
+# Copies the block vector, replacing the terminator of each block listed in `fm` (a block-index -> term map).
+def xa_air_opt_l_kgf_rebuild(blocks, b, nb, fm, acc):
+    if (b >= nb):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        blk = al_vec_ref(blocks, b)
+        nt = fm.get(b)
+        return xa_air_opt_l_kgf_rebuild(blocks, al_wrap((b + 1)), nb, fm, cons(
+            (
+                blk
+                if (nt is None)
+                else xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_blk_insts(blk),
+                    nt,
+                    xa_air_blk_attrs(blk)
+                )
+            ),
+            acc
+        ))
+
+# Converts a `(block-index . term)` list into a block-index -> term map.
+def xa_air_opt_l_kgf_pairs_map(fl, m):
+    if (fl is None):
+        return m
+    else:
+        return xa_air_opt_l_kgf_pairs_map(tail(fl), map_put(m, head(head(fl)), tail(head(fl))))
+
+# Folds fast-path guards whose tested tag or header subtag contradicts the operand's kind fact into jumps to the
+# generic path, so statically dead inline fast paths (fixed-offset loads past the known kind's bounds, e.g. `at`
+# on a map or a symbol-key `get` with an f64 key) are pruned before the AIR verifier sees them. Only contradicted
+# guards fold, never a passing one, so every surviving path keeps its dynamic checks. A folding function is cleaned
+# (xa-air-opt-l-cfg-dce) at once, so a guard block left with only its dead test empties into a pass-through the main
+# pipeline threads away; a surviving empty block would reach the backend as an orphan label after its branch
+# threading, which the ACR post-RA CFG check must treat as a possible landing-pad root.
+def xa_air_opt_l_kind_guard_fold(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = al_len(blocks)
+    if (nb <= 1):
+        return fn
+    else:
+        fl = xa_air_opt_l_kgf_scan(blocks, 0, nb, xa_air_fn_valtbl(fn), None)
+        if (fl is None):
+            return fn
+        else:
+            return xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(fn, xa_air_opt_l_kgf_rebuild(blocks, 0, nb, xa_air_opt_l_kgf_pairs_map(fl, {}), None)))
+
 # Public AIR-L Entry Points
-# Main AIR-L pipeline: strength reduction, jump threading, CFG/param simplification, availability GVN,
-# consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE, and alloc coalescing.
-def xa_air_opt_l_fn(fn):
+# Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
+# availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
+# and alloc coalescing.
+def xa_air_opt_l_fn(fn0):
+    fn = xa_air_opt_l_kind_guard_fold(fn0)
     blocks0 = xa_air_fn_blocks(fn)
     valtbl0 = xa_air_fn_valtbl(fn)
     blkidx0 = xa_air_fn_blkidx(fn)

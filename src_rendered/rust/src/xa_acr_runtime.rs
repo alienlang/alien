@@ -1751,7 +1751,9 @@ fn xa_acr_rt_sched_routines() -> Val {
                     vec![sym("pooled"), sym("i64"), 0]
                 ],
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 24, 0],
+                vec![sym("call-void"), "rt_spin_lock", vec![sym("+"), sym("act"), 64]],
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 32, 0],
+                vec![sym("call-void"), "rt_spin_unlock", vec![sym("+"), sym("act"), 64]],
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 40, 0],
                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 48, 0],
                 vec![

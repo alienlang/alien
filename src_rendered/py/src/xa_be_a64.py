@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 982 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 988 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -9523,7 +9523,8 @@ def xa_be_a64_pick_gpr_temp(forbid: XaBeA64I64List) -> int:
 def xa_be_a64_pick_fpr_temp(forbid: XaBeA64I64List) -> int:
     return xa_be_a64_pick_temp_loop([29, 28, 27, 26, 25, 24, 23, 22, 0, 1, 2, 3, 4, 5], forbid)
 
-# Load a resolved GPR, `x29`-relative stack slot, or FPR operand into GPR `reg`.
+# Load a resolved GPR, any `x29`-relative slot (8 bytes, the low lane of a 16-byte `mem-simd`/`mem-16tmp` slot such as
+# a parcopy FP cycle temp), or FPR operand into GPR `reg`; a dead (nil) location is a no-op, anything else fails closed.
 def xa_be_a64_load_gpr(xloc, reg, st):
     tag = head(xloc)
     val = tail(xloc)
@@ -9532,15 +9533,17 @@ def xa_be_a64_load_gpr(xloc, reg, st):
             return st
         else:
             return xa_be_a64_emit([sym("mov-rr"), reg, val], st)
-    elif al_eq(tag, sym("mem")):
+    elif (al_eq(tag, sym("mem")) or al_eq(tag, sym("mem-simd")) or al_eq(tag, sym("mem-16tmp"))):
         return xa_be_a64_emit_load_off(sym("x"), reg, 29, val, (16 if al_num_eq(reg, 17) else 17), st)
     elif al_eq(tag, sym("fpr")):
         return xa_be_a64_emit([sym("fmov-xd"), reg, val], st)
-    else:
+    elif (tag is None):
         return st
+    else:
+        raise RuntimeError(("a64: GPR load from unsupported location " + format_sexp(xloc)))
 
-# Store GPR `reg` into a resolved GPR, `x29`-relative stack slot, or FPR, preserving `x16`
-# via a temporary stack push if storing `x17` to a deep frame offset.
+# Store GPR `reg` into a resolved GPR, any `x29`-relative slot (8 bytes, including `mem-simd`/`mem-16tmp`), or FPR,
+# preserving `x16` via a temporary stack push if storing `x17` to a deep frame offset; nil is a no-op, else fail closed.
 def xa_be_a64_store_gpr(xloc, reg, st):
     tag = head(xloc)
     val = tail(xloc)
@@ -9549,7 +9552,7 @@ def xa_be_a64_store_gpr(xloc, reg, st):
             return st
         else:
             return xa_be_a64_emit([sym("mov-rr"), val, reg], st)
-    elif al_eq(tag, sym("mem")):
+    elif (al_eq(tag, sym("mem")) or al_eq(tag, sym("mem-simd")) or al_eq(tag, sym("mem-16tmp"))):
         if (al_num_eq(reg, 17) and (not al_truthy(xa_be_a64_off_direct_p(val, 8)))):
             __th_1 = st
             __th_2 = xa_be_a64_emit([sym("sub-i"), 31, 31, 16], __th_1)
@@ -9562,10 +9565,13 @@ def xa_be_a64_store_gpr(xloc, reg, st):
             return xa_be_a64_emit_store_off(sym("x"), reg, 29, val, (16 if al_num_eq(reg, 17) else 17), st)
     elif al_eq(tag, sym("fpr")):
         return xa_be_a64_emit([sym("fmov-dx"), val, reg], st)
-    else:
+    elif (tag is None):
         return st
+    else:
+        raise RuntimeError(("a64: GPR store to unsupported location " + format_sexp(xloc)))
 
-# Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active.
+# Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active. A dead
+# (nil) location is a no-op and any unknown location fails closed.
 def xa_be_a64_load_fpr(xloc, freg, fr, st):
     tag = head(xloc)
     val = tail(xloc)
@@ -9582,8 +9588,10 @@ def xa_be_a64_load_fpr(xloc, freg, fr, st):
         return xa_be_a64_emit_load_off(sym("q"), freg, 29, val, 17, st)
     elif al_eq(tag, sym("gpr")):
         return xa_be_a64_emit([sym("fmov-dx"), freg, val], st)
-    else:
+    elif (tag is None):
         return st
+    else:
+        raise RuntimeError(("a64: FPR load from unsupported location " + format_sexp(xloc)))
 
 # Save an FPR to `[base + off]` using 16B `str-q`/`stur-q` when SIMD is active, else 8B `str-d`/`stur-d`.
 def xa_be_a64_fpr_save_st(fr, base, off, freg, st):
@@ -9593,7 +9601,8 @@ def xa_be_a64_fpr_save_st(fr, base, off, freg, st):
 def xa_be_a64_fpr_rest_st(fr, freg, base, off, st):
     return xa_be_a64_emit_load_off((sym("q") if al_truthy(xa_be_a64_fr_has_simd(fr)) else sym("d")), freg, base, off, 17, st)
 
-# Store FPR `freg` into a resolved destination, preserving full 128-bit lanes when SIMD is active.
+# Store FPR `freg` into a resolved destination, preserving full 128-bit lanes when SIMD is active. A dead (nil)
+# location is a no-op and any unknown location fails closed.
 def xa_be_a64_store_fpr(xloc, freg, fr, st):
     tag = head(xloc)
     val = tail(xloc)
@@ -9610,8 +9619,10 @@ def xa_be_a64_store_fpr(xloc, freg, fr, st):
         return xa_be_a64_emit_store_off(sym("q"), freg, 29, val, 17, st)
     elif al_eq(tag, sym("gpr")):
         return xa_be_a64_emit([sym("fmov-xd"), val, freg], st)
-    else:
+    elif (tag is None):
         return st
+    else:
+        raise RuntimeError(("a64: FPR store to unsupported location " + format_sexp(xloc)))
 
 # Never clobbers x16 (parcopy cycle temp)!
 # Emit a move between any two resolved AArch64 locations (routing mem-to-mem via x17 or q30)
@@ -27748,10 +27759,11 @@ def xa_be_a64_compile_jit(forms, symalist, jitvbase):
 # !caps: !io
 def xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     forms = xa_norm_vec_lits(forms0)
-    _dchk = xa_sbx_check_depth(forms)
+    mscratch = xa_macro_scratch_caps_p(caps)
+    _dchk = (True if al_truthy(mscratch) else xa_sbx_check_depth(forms))
     _chk = xa_check_no_internal_ops(forms)
     _pchk = xa_check_pure_syntax(forms)
-    _sbok = xa_sb_validate_ast(forms)
+    _sbok = (True if al_truthy(mscratch) else xa_sb_validate_ast(forms))
     _nchk = xa_mod_chk_nested_modimp(forms)
     mforms = (xa_expand_modules(forms) if al_truthy(xa_mod_has_forms_p(forms)) else forms)
     _nomac = (
@@ -27759,8 +27771,8 @@ def xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
         if al_truthy(xa_umac_has_defmacro_p(mforms))
         else True
     )
-    expanded = xa_expand_macros_lim(mforms, 20000)
-    _dchk2 = xa_sbx_check_depth(expanded)
+    expanded = xa_expand_macros_lim(mforms, (0 if al_truthy(mscratch) else 20000))
+    _dchk2 = (True if al_truthy(mscratch) else xa_sbx_check_depth(expanded))
     _nstd = xa_sb_check_no_std_redef(expanded)
     pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded)
     cspec = xa_sandbox_caps_spec(caps)
@@ -29942,6 +29954,156 @@ def xa_be_a64_r5_local_peep_selftest():
         )
     )
 
+# Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
+# initially holds the location itself as a unique token.
+def xa_be_a64_pcmix_seed(loc, regs, mem, fr):
+    if stringp(loc):
+        return cons(map_put(regs, loc, loc), mem)
+    else:
+        return cons(regs, map_put(mem, xa_be_a64_fr_raw_map(fr).get(nth(1, loc)), loc))
+
+# Seed every destination and source location of a parallel copy `copies` (`(dst . src)` pairs) with its own token.
+def xa_be_a64_pcmix_init(copies, regs, mem, fr):
+    if (copies is None):
+        return cons(regs, mem)
+    else:
+        s1 = xa_be_a64_pcmix_seed(head(head(copies)), regs, mem, fr)
+        s2 = xa_be_a64_pcmix_seed(tail(head(copies)), head(s1), tail(s1), fr)
+        return xa_be_a64_pcmix_init(tail(copies), head(s2), tail(s2), fr)
+
+# Execute the `x29`-relative move subset a lowered parallel copy may contain over register map `regs` and 8-byte slot
+# map `mem` (a 16-byte `q` store also writes `hi` into the upper lane); returns `(cons regs mem)`, or nil on other ops.
+def xa_be_a64_pcmix_sim(xs, regs, mem):
+    if (xs is None):
+        return cons(regs, mem)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        a = nth(1, ins)
+        b = nth(2, ins)
+        off = (nth(3, ins) if pairp(tail(tail(tail(ins)))) else 0)
+        mem_p = al_equal(b, 29)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, sym("mov-rr")):
+            return xa_be_a64_pcmix_sim(tail(xs), map_put(regs, ("x" + str(a)), regs.get(("x" + str(b)))), mem)
+        elif al_equal(__xar_case_k, sym("fmov-dd")) or al_equal(__xar_case_k, sym("v-mov")):
+            return xa_be_a64_pcmix_sim(tail(xs), map_put(regs, ("d" + str(a)), regs.get(("d" + str(b)))), mem)
+        elif al_equal(__xar_case_k, sym("fmov-xd")):
+            return xa_be_a64_pcmix_sim(tail(xs), map_put(regs, ("x" + str(a)), regs.get(("d" + str(b)))), mem)
+        elif al_equal(__xar_case_k, sym("fmov-dx")):
+            return xa_be_a64_pcmix_sim(tail(xs), map_put(regs, ("d" + str(a)), regs.get(("x" + str(b)))), mem)
+        elif al_equal(__xar_case_k, sym("ldur-x")) or al_equal(__xar_case_k, sym("ldr-x")):
+            if al_truthy(mem_p):
+                return xa_be_a64_pcmix_sim(tail(xs), map_put(regs, ("x" + str(a)), mem.get(off)), mem)
+            else:
+                return None
+        elif al_equal(__xar_case_k, sym("stur-x")) or al_equal(__xar_case_k, sym("str-x")):
+            if al_truthy(mem_p):
+                return xa_be_a64_pcmix_sim(tail(xs), regs, map_put(mem, off, regs.get(("x" + str(a)))))
+            else:
+                return None
+        elif al_equal(__xar_case_k, sym("ldur-d")) or al_equal(__xar_case_k, sym("ldr-d")) or al_equal(__xar_case_k, sym("ldur-q")) or al_equal(__xar_case_k, sym("ldr-q")):
+            if al_truthy(mem_p):
+                return xa_be_a64_pcmix_sim(tail(xs), map_put(regs, ("d" + str(a)), mem.get(off)), mem)
+            else:
+                return None
+        elif al_equal(__xar_case_k, sym("stur-d")) or al_equal(__xar_case_k, sym("str-d")):
+            if al_truthy(mem_p):
+                return xa_be_a64_pcmix_sim(tail(xs), regs, map_put(mem, off, regs.get(("d" + str(a)))))
+            else:
+                return None
+        elif al_equal(__xar_case_k, sym("stur-q")) or al_equal(__xar_case_k, sym("str-q")):
+            if al_truthy(mem_p):
+                return xa_be_a64_pcmix_sim(tail(xs), regs, map_put(map_put(mem, off, regs.get(("d" + str(a)))), al_wrap((off + 8)), sym("hi")))
+            else:
+                return None
+        else:
+            return None
+
+# True when every `(dst . src)` copy in `rem` finds `src`'s initial token at `dst` in the final simulator state.
+def xa_be_a64_pcmix_check(rem, regs, mem, fr):
+    if (rem is None):
+        return True
+    elif al_truthy((
+        lambda d:
+            al_equal((regs.get(d) if stringp(d) else mem.get(xa_be_a64_fr_raw_map(fr).get(nth(1, d)))), tail(head(rem)))
+    )(head(head(rem)))):
+        return xa_be_a64_pcmix_check(tail(rem), regs, mem, fr)
+    else:
+        return None
+
+# Resolve, lower and simulate one AArch64 parallel copy, returning true when it delivers every source to its destination.
+def xa_be_a64_pcmix_run(copies, fr):
+    movs = xa_air_ra_resolve_parcopy(copies, "x16")
+    ins = reverse(head(xa_be_a64_emit_parcopy_movs(movs, fr, [None, None, None])))
+    init = xa_be_a64_pcmix_init(copies, {}, {}, fr)
+    fin = xa_be_a64_pcmix_sim(ins, head(init), tail(init))
+    return (xa_be_a64_pcmix_check(copies, head(fin), tail(fin), fr) if (not (fin is None)) else None)
+
+# Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
+# instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
+def xa_be_a64_parcopy_mixed_selftest():
+    fr = [
+        sym("a64-frame"),
+        None,
+        None,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        None,
+        None,
+        map_put(map_put({}, 0, -96), 1, -104),
+        -32,
+        -48,
+        -64,
+        -80,
+        112,
+        {},
+        None,
+        {},
+        None,
+        None,
+        None,
+        None,
+        None,
+        {}
+    ]
+    s0 = [None, None, None]
+    c1 = [cons("d3", [sym("raw-slot"), 0]), cons([sym("raw-slot"), 0], "x5"), cons("x5", "d3")]
+    c2 = [cons("x5", [sym("raw-slot"), 0]), cons([sym("raw-slot"), 0], "d3"), cons("d3", "x5")]
+    c3 = [
+        cons("x5", [sym("raw-slot"), 1]),
+        cons([sym("raw-slot"), 1], "d2"),
+        cons("d2", [sym("raw-slot"), 0]),
+        cons([sym("raw-slot"), 0], "x5"),
+        cons("x6", "x7"),
+        cons("x7", "x6")
+    ]
+    return (
+        (
+            (
+                (
+                    (
+                        (xa_be_a64_pcmix_run(c3, fr) if al_truthy(xa_be_a64_pcmix_run(c2, fr)) else None)
+                        if al_truthy(xa_be_a64_pcmix_run(c1, fr))
+                        else None
+                    )
+                    if al_equal(head(xa_be_a64_mov_xloc(cons(sym("mem-simd"), -80), cons(sym("gpr"), 8), fr, s0)), [[sym("stur-x"), 8, 29, -80]])
+                    else None
+                )
+                if al_equal(head(xa_be_a64_mov_xloc(cons(sym("gpr"), 7), cons(sym("mem-simd"), -64), fr, s0)), [[sym("ldur-x"), 7, 29, -64]])
+                else None
+            )
+            if al_equal(head(xa_be_a64_mov_xloc(cons(sym("mem-16tmp"), -48), cons(sym("gpr"), 6), fr, s0)), [[sym("stur-x"), 6, 29, -48]])
+            else None
+        )
+        if al_equal(head(xa_be_a64_mov_xloc(cons(sym("gpr"), 5), cons(sym("mem-16tmp"), -32), fr, s0)), [[sym("ldur-x"), 5, 29, -32]])
+        else None
+    )
+
 # Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit).
 def xa_be_a64_cmp0_tst_case(tail_2):
     return xa_be_a64_peephole(append([[sym("lbl"), "cmp0_fn"], [sym("and-bm"), 9, 10, 0, 0], [sym("cmp-i"), 9, 0]], tail_2))
@@ -30754,6 +30916,11 @@ def xa_be_a64_selftest():
         True
         if al_truthy(xa_be_a64_r5_local_peep_selftest())
         else raise_err("a64 R5 local peephole selftest failed")
+    )
+    _pc_mixed_check = (
+        True
+        if al_truthy(xa_be_a64_parcopy_mixed_selftest())
+        else raise_err("a64 mixed GPR/FP parcopy selftest failed")
     )
     _cmp0_tst_check = xa_be_a64_cmp0_tst_selftest()
     _r11_peep_fail = xa_be_a64_r11_peep_edge_selftest()
