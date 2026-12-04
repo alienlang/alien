@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,a64
+;;; The internal trace writer isn't exported by alien-eval. The package scanner is tested separately.
+
+;; Exercises every lane and scalar tail with a quoted byte amid otherwise ordinary text.
+(def- check-lanes ((i i64) (b str) (escaped str)) -> bool
+  (or (fx= i 8)
+      (let ((prefix (sub "abcdefgh" 0 i)))
+        (and (equal (xa-std-json-str (cat prefix b "ABCD")) (cat "\"" prefix escaped "ABCD\""))
+             (check-lanes (fx+ i 1) b escaped)))))
+
+;; Pins the compiler's JSON byte policy: preserve valid UTF-8 and escape every invalid byte separately.
+(def main () -> bool
+  (and (equal (xa-std-json-str "") "\"\"")
+       (equal (xa-std-json-str "plain-0123456789雪😀") "\"plain-0123456789雪😀\"")
+       (check-lanes 0 "\"" "\\\"")
+       (check-lanes 0 "\\" "\\\\")
+       (check-lanes 0 "\n" "\\n")
+       (check-lanes 0 (bytes-byte 0) "\\u0000")
+       (check-lanes 0 (bytes-byte 31) "\\u001f")
+       (check-lanes 0 (bytes-byte 127) (bytes-byte 127))
+       (check-lanes 0 (bytes-byte 128) "\\u0080")
+       (check-lanes 0 (bytes-byte 255) "\\u00ff")
+       (equal (xa-std-json-str (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "x" (bytes-byte 226)))
+              "\"\\u00ed\\u00a0\\u0080x\\u00e2\"")))
