@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 696 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 708 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3909,7 +3909,7 @@ export function xaAirRaIvTied(iv: unknown): unknown {
   return al_vec_ref(iv, 7n);
 }
 
-/** Accessor for the positive arena region ID where this vreg was defined, used for arena-exit scrubbing. */
+/** Accessor for the positive arena region ID where this vreg was defined (nil when not arena-born), used for arena-exit scrubbing. */
 export function xaAirRaIvArenaBorn(iv: unknown): unknown {
   return al_vec_ref(iv, 8n);
 }
@@ -4147,18 +4147,16 @@ export function xaAirRaArenaPropHandlers(hEdges: unknown, nblks: unknown, arenaI
 }
 
 /**
- * Propagates a block's exit arena stack to unvisited normal (non-handler) CFG successors on the BFS queue.
- * Catch handlers receive their entry stack strictly from `h.catch.enter` snapshots, never from abnormal block exits.
+ * Propagates a block's exit arena stack to unvisited CFG successors on the BFS queue. Handler propagation runs
+ * first and its catch frame dominates every block that can unwind, so a snapshotted handler is already seeded and
+ * keeps its snapshot; one no `h.catch.enter` names takes this edge rather than going unvisited and untagged.
  */
 export function xaAirRaArenaPropSuccs(succs: unknown, outStk: unknown, blks: unknown, nblks: unknown, arenaIn: unknown, q: unknown, vis: unknown): unknown {
   if ((succs === null)) {
     return [arenaIn, q, vis];
   } else {
     const s = head(succs);
-    if (((s >= 0n) &&
-      (s < nblks) &&
-      (!(al_truthy(xaAirRaMblkHandlerP(al_vec_ref(blks, s))))) &&
-      (!vis.has(s)))) {
+    if (((s >= 0n) && (s < nblks) && (!vis.has(s)))) {
       return xaAirRaArenaPropSuccs(tail(succs), outStk, blks, nblks, mapPut(arenaIn, s, outStk), xaAirRaQPush(s, q), mapPut(vis, s, true));
     } else {
       return xaAirRaArenaPropSuccs(tail(succs), outStk, blks, nblks, arenaIn, q, vis);
@@ -4186,21 +4184,146 @@ export function xaAirRaArenaWlLoop(q: unknown, vis: unknown, blks: unknown, nblk
   }
 }
 
-/** Builds the `(id-map . arena-in)` arena region context needed to tag arena-born vregs and exit sites. */
-export function xaAirRaComputeArenaCfg(blks: unknown, order: unknown): unknown {
+/** True when two arena region stacks are the same list of region ids. */
+export function xaAirRaArenaStkEqP(a: unknown, b: unknown): unknown {
+  if ((a === null)) {
+    return al_bool((b === null));
+  } else if ((b === null)) {
+    return null;
+  } else if ((!(head(a) === head(b)))) {
+    return null;
+  } else {
+    return xaAirRaArenaStkEqP(tail(a), tail(b));
+  }
+}
+
+/**
+ * Collects the handler block ids every `h.catch.enter` in the function names, so the region pass can tell a
+ * handler that owns a `h.catch.enter` snapshot from one that is only ever entered by an ordinary edge.
+ */
+export function xaAirRaArenaSnappedLoop(ces: unknown, acc: unknown): unknown {
+  if ((ces === null)) {
+    return acc;
+  } else {
+    return xaAirRaArenaSnappedLoop(tail(ces), mapPut(acc, tail(head(ces)), true));
+  }
+}
+
+/** Walks every block's `h.catch.enter` list into one set of snapshot-seeded handler block ids. */
+export function xaAirRaArenaSnappedHandlers(blks: unknown, i: unknown, nblks: unknown, acc: unknown): unknown {
+  if ((i >= nblks)) {
+    return acc;
+  } else {
+    return xaAirRaArenaSnappedHandlers(blks, al_wrap((i + 1n)), nblks, xaAirRaArenaSnappedLoop(xaAirRaMblkCatchEnters(al_vec_ref(blks, i)), acc));
+  }
+}
+
+/**
+ * True when the handler block of an `h.catch.enter` snapshot is in range but was either never reached by the
+ * forward pass or reached with a different region stack, so its entry region is not determined.
+ */
+export function xaAirRaArenaSnapConflictP(s: unknown, stk: unknown, nblks: unknown, arenaIn: unknown): unknown {
+  return (
+    al_bool((s >= 0n)) &&
+    (
+      al_bool((s < nblks)) &&
+      (al_bool((!arenaIn.has(s))) || al_bool((!(al_truthy(xaAirRaArenaStkEqP(arenaIn.get(s), stk))))))
+    )
+  );
+}
+
+/** True when any `h.catch.enter` snapshot of a block disagrees with the stack its handler block was given. */
+export function xaAirRaArenaHsnapConflictP(hsnaps: unknown, nblks: unknown, arenaIn: unknown): unknown {
+  if ((hsnaps === null)) {
+    return null;
+  } else if (al_truthy(xaAirRaArenaSnapConflictP(head(head(hsnaps)), tail(head(hsnaps)), nblks, arenaIn))) {
+    return true;
+  } else {
+    return xaAirRaArenaHsnapConflictP(tail(hsnaps), nblks, arenaIn);
+  }
+}
+
+/**
+ * True when a successor edge invalidates the stack its target was given, by never reaching it or disagreeing with
+ * it. Snapshot-seeded handlers are exempt because `xa-air-ra-mblk-succs` merges normal and abnormal edges and an
+ * unwind leaves from a call inside the region, not from the block end; `-hsnap-conflict-p` settles those instead.
+ */
+export function xaAirRaArenaSuccConflictP(succs: unknown, stk: unknown, nblks: unknown, blks: unknown, snapped: unknown, arenaIn: unknown): unknown {
+  if ((succs === null)) {
+    return null;
+  } else if (((head(succs) < 0n) || (head(succs) >= nblks))) {
+    return xaAirRaArenaSuccConflictP(tail(succs), stk, nblks, blks, snapped, arenaIn);
+  } else if (snapped.has(head(succs))) {
+    return xaAirRaArenaSuccConflictP(tail(succs), stk, nblks, blks, snapped, arenaIn);
+  } else if ((!arenaIn.has(head(succs)))) {
+    return true;
+  } else if ((!(al_truthy(xaAirRaArenaStkEqP(arenaIn.get(head(succs)), stk))))) {
+    return true;
+  } else {
+    return xaAirRaArenaSuccConflictP(tail(succs), stk, nblks, blks, snapped, arenaIn);
+  }
+}
+
+/**
+ * Returns the id of the first reached block whose edges would have given a target a region stack the forward pass
+ * did not record, else nil. The pass keeps the first stack seen, exact for the nested regions `with-arena` and
+ * `catch-return` lower to but not for hand-written AIR that merges two region stacks into one block.
+ */
+export function xaAirRaArenaConflictBlk(blks: unknown, i: unknown, nblks: unknown, idMap: unknown, snapped: unknown, arenaIn: unknown): unknown {
+  if ((i >= nblks)) {
+    return null;
+  } else if ((!arenaIn.has(i))) {
+    return xaAirRaArenaConflictBlk(blks, al_wrap((i + 1n)), nblks, idMap, snapped, arenaIn);
+  } else {
+    const blk = al_vec_ref(blks, i);
+    const minsts = xaAirRaMblkMinsts(blk);
+    const step = xaAirRaArenaBlkStep(minsts, 0n, al_len(minsts), i, idMap, arenaIn.get(i), xaAirRaMblkCatchEnters(blk), null);
+    if ((al_truthy(xaAirRaArenaHsnapConflictP(tail(step), nblks, arenaIn)) ||
+      al_truthy(xaAirRaArenaSuccConflictP(xaAirRaMblkSuccs(blk), head(step), nblks, blks, snapped, arenaIn)))) {
+      return i;
+    } else {
+      return xaAirRaArenaConflictBlk(blks, al_wrap((i + 1n)), nblks, idMap, snapped, arenaIn);
+    }
+  }
+}
+
+/**
+ * Runs the forward region pass over a MIR block vector and returns `(id-map arena-in conflict-bid)` without
+ * refusing anything, so the allocator can raise the refusal while self-tests assert the detection itself.
+ */
+export function xaAirRaArenaCfgProbe(blks: unknown): unknown {
   const nblks = al_len(blks);
   if ((nblks === 0n)) {
-    return cons(new Map(), new Map());
+    return [new Map(), new Map(), null];
   } else {
     const idMap = xaAirRaAssignArenaIdsBlks(blks, 0n, nblks, 1n, new Map());
     if ((al_len(idMap) === 0n)) {
-      return cons(idMap, new Map());
+      return [idMap, new Map(), null];
     } else {
       const initQ = xaAirRaQPush(0n, cons(null, null));
       const initVis = mapPut(new Map(), 0n, true);
       const arenaIn = xaAirRaArenaWlLoop(initQ, initVis, blks, nblks, idMap, mapPut(new Map(), 0n, null));
-      return cons(idMap, arenaIn);
+      return [
+        idMap,
+        arenaIn,
+        xaAirRaArenaConflictBlk(blks, 0n, nblks, idMap, xaAirRaArenaSnappedHandlers(blks, 0n, nblks, new Map()), arenaIn)
+      ];
     }
+  }
+}
+
+/**
+ * Builds the `(id-map . arena-in)` arena region context needed to tag arena-born vregs and exit sites, raising
+ * when an edge disagrees about its target's stack. Guessing the first stack seen leaves dead roots of the other
+ * region rooted into rewound memory, and widening every region into one lets the fast allocator zero live values.
+ */
+export function xaAirRaComputeArenaCfg(blks: unknown, order: unknown): unknown {
+  const pr = xaAirRaArenaCfgProbe(blks);
+  const bid = nth(2n, pr);
+  if ((bid === null)) {
+    return cons(nth(0n, pr), nth(1n, pr));
+  } else {
+    throw new Error(("air-ra: ambiguous arena region stack at block " + (String(bid) + (" (" + (String(xaAirRaMblkName(al_vec_ref(blks, bid))) + "): it is reached with two different enclosing with-arena regions")))));
   }
 }
 
@@ -9955,40 +10078,44 @@ export function xaAirRaChkArenaHEdges(hEdges: unknown, bid: unknown, arenaIn: un
   }
 }
 
-/** Verifies every normal (non-handler) successor edge from `bid` agrees with `out-stk` on its entry arena stack. */
-export function xaAirRaChkArenaSuccEdges(succs: unknown, bid: unknown, outStk: unknown, blks: unknown, nblks: unknown, arenaIn: unknown, errs: unknown): unknown {
+/**
+ * Verifies every successor edge from `bid` agrees with `out-stk` on its target's entry arena stack, exempting the
+ * snapshot-seeded handlers `xa-air-ra-arena-succ-conflict-p` exempts for the same reason: their entry stack comes
+ * from their own `h.catch.enter`, and an unwind leaves from a call inside the region rather than from `out-stk`.
+ */
+export function xaAirRaChkArenaSuccEdges(succs: unknown, bid: unknown, outStk: unknown, blks: unknown, nblks: unknown, snapped: unknown, arenaIn: unknown, errs: unknown): unknown {
   if ((succs === null)) {
     return errs;
   } else {
     const s = head(succs);
     if (((s >= 0n) &&
       (s < nblks) &&
-      (!(al_truthy(xaAirRaMblkHandlerP(al_vec_ref(blks, s))))) &&
+      (!snapped.has(s)) &&
       arenaIn.has(s) &&
       (!(al_equal(arenaIn.get(s), outStk))))) {
-      return xaAirRaChkArenaSuccEdges(tail(succs), bid, outStk, blks, nblks, arenaIn, cons(("arena-cfg edge stack mismatch from block " + (String(bid) + (" to " + String(s)))), errs));
+      return xaAirRaChkArenaSuccEdges(tail(succs), bid, outStk, blks, nblks, snapped, arenaIn, cons(("arena-cfg edge stack mismatch from block " + (String(bid) + (" to " + String(s)))), errs));
     } else {
-      return xaAirRaChkArenaSuccEdges(tail(succs), bid, outStk, blks, nblks, arenaIn, errs);
+      return xaAirRaChkArenaSuccEdges(tail(succs), bid, outStk, blks, nblks, snapped, arenaIn, errs);
     }
   }
 }
 
 /** Walks reachable blocks in `ord` to confirm every normal and `h.catch.enter` edge agrees on arena-region stacks. */
-export function xaAirRaChkArenaCfgBlks(ord: unknown, blks: unknown, nblks: unknown, idMap: unknown, arenaIn: unknown, errs: unknown): unknown {
+export function xaAirRaChkArenaCfgBlks(ord: unknown, blks: unknown, nblks: unknown, idMap: unknown, snapped: unknown, arenaIn: unknown, errs: unknown): unknown {
   if ((ord === null)) {
     return errs;
   } else {
     const bid = head(ord);
     if ((!arenaIn.has(bid))) {
-      return xaAirRaChkArenaCfgBlks(tail(ord), blks, nblks, idMap, arenaIn, errs);
+      return xaAirRaChkArenaCfgBlks(tail(ord), blks, nblks, idMap, snapped, arenaIn, errs);
     } else {
       const blk = al_vec_ref(blks, bid);
       const minsts = xaAirRaMblkMinsts(blk);
       const step = xaAirRaArenaBlkStep(minsts, 0n, al_len(minsts), bid, idMap, arenaIn.get(bid), xaAirRaMblkCatchEnters(blk), null);
       const __th_1 = errs;
       const __th_2 = xaAirRaChkArenaHEdges(tail(step), bid, arenaIn, __th_1);
-      const __th_3 = xaAirRaChkArenaSuccEdges(xaAirRaMblkSuccs(blk), bid, head(step), blks, nblks, arenaIn, __th_2);
-      return xaAirRaChkArenaCfgBlks(tail(ord), blks, nblks, idMap, arenaIn, __th_3);
+      const __th_3 = xaAirRaChkArenaSuccEdges(xaAirRaMblkSuccs(blk), bid, head(step), blks, nblks, snapped, arenaIn, __th_2);
+      return xaAirRaChkArenaCfgBlks(tail(ord), blks, nblks, idMap, snapped, arenaIn, __th_3);
     }
   }
 }
@@ -10655,8 +10782,22 @@ export function xaAirRaChkPlanMap(plan: unknown, m: unknown): unknown {
   }
 }
 
-/** Independent post-allocation soundness verifier checking liveness, R1/R2/R4 invariants, overlaps, alignment, constraints, flags, parcopies, and scrubs. */
+/**
+ * Independent post-allocation soundness verifier checking liveness, R1/R2/R4 invariants, overlaps, alignment, constraints, flags, parcopies, and scrubs.
+ * Post-RA soundness checker entry point. The arena region pass refuses an ambiguous function by raising, which
+ * must not escape a verifier whose contract is `(ok-p errs)`, so that case is reported here as an ordinary error.
+ */
 export function xaAirRaCheckResult(mfn: unknown, target: unknown, res: unknown): unknown {
+  const bid = nth(2n, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(mfn)));
+  if ((bid === null)) {
+    return xaAirRaCheckResultCore(mfn, target, res);
+  } else {
+    return [null, [("arena-cfg ambiguous region stack at block " + String(bid))]];
+  }
+}
+
+/** Full post-RA soundness check of one allocation, reached once the arena region CFG is known unambiguous. */
+export function xaAirRaCheckResultCore(mfn: unknown, target: unknown, res: unknown): unknown {
   const order = xaAirRaLinOrder(mfn);
   const liv = xaAirRaLiveness(mfn, order, 0n);
   const errs0 = ((!(nth(3n, liv) === null)) ? ["liveness worklist truncated before fixpoint"] : null);
@@ -10761,7 +10902,7 @@ export function xaAirRaCheckResult(mfn: unknown, target: unknown, res: unknown):
   const errs16 = (
     (al_len(head(acfgChk)) === 0n)
       ? errs16a
-      : xaAirRaChkArenaCfgBlks(order, xaAirRaMfnBlks(mfn), al_len(xaAirRaMfnBlks(mfn)), head(acfgChk), tail(acfgChk), errs16a)
+      : xaAirRaChkArenaCfgBlks(order, xaAirRaMfnBlks(mfn), al_len(xaAirRaMfnBlks(mfn)), head(acfgChk), xaAirRaArenaSnappedHandlers(xaAirRaMfnBlks(mfn), 0n, al_len(xaAirRaMfnBlks(mfn)), new Map()), tail(acfgChk), errs16a)
   );
   const errs18 = xaAirRaChkSavePlan(plan, -1n, xaAirRaWlSetLoop(xaAirRaCspPositions(order, al_vec_ref(mfn, 3n), xaAirRaIvinfoBlkSpans(ivinfo), null), new Map()), gcFloor, nGcSlots, ownedM, target, errs16);
   const finalErrs = reverse(errs18);
@@ -11217,6 +11358,43 @@ export function xaAirRaCompactCrossingTest(target: unknown): unknown {
   );
 }
 
+/** The `(ae-pos res-vids closing-rid)` descriptor of the arena exit that closes region `rid`, for self-tests. */
+export function xaAirRaAeWithRid(aes: unknown, rid: unknown): unknown {
+  if ((aes === null)) {
+    return null;
+  } else if (al_equal(nth(2n, head(aes)), rid)) {
+    return head(aes);
+  } else {
+    return xaAirRaAeWithRid(tail(aes), rid);
+  }
+}
+
+/**
+ * True when the scrub plan of arena exit `ae` covers the allocated location of every vreg id in `vids`, which is
+ * how a self-test asserts that a dead arena-born root is actually zeroed before the region is rewound.
+ */
+export function xaAirRaAeScrubsP(res: unknown, ae: unknown, vids: unknown): unknown {
+  const entry = xaAirRaChkAeFind(nth(0n, ae), xaAirRaResScrubPlan(res));
+  if ((entry === null)) {
+    return null;
+  } else {
+    return xaAirRaAeScrubsLocsP(xaAirRaResLocMap(res), nth(1n, entry), vids);
+  }
+}
+
+/** Tail-recursive membership half of the arena-exit scrub assertion over a vreg id list. */
+export function xaAirRaAeScrubsLocsP(locMap: unknown, locs: unknown, vids: unknown): unknown {
+  if ((vids === null)) {
+    return true;
+  } else if ((locMap.get(head(vids)) === null)) {
+    return null;
+  } else if ((!(al_truthy(xaAirRaInListP(locMap.get(head(vids)), locs))))) {
+    return null;
+  } else {
+    return xaAirRaAeScrubsLocsP(locMap, locs, tail(vids));
+  }
+}
+
 /** Self-test and benchmark suite covering parallel copies, AIR bridging, nested arenas, catch handlers, raw safepoints, RPO, allocas, tailcalls, copy chains, and 100-block stress. */
 export function xaAirRaBenchSuite(): unknown {
   const tx64 = xaAirRaTargetX64();
@@ -11304,6 +11482,91 @@ export function xaAirRaBenchSuite(): unknown {
               ? (
                 al_bool((!(al_truthy(xaAirRaInListP(v0Loc, ae0Scrubs))))) &&
                 al_bool((!(al_truthy(xaAirRaInListP(v1Loc, ae0Scrubs)))))
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const hvregs = xaAirListToVec(
+    [
+      xaAirRaMkVreg(0n, "hv0", "val"),
+      xaAirRaMkVreg(1n, "hv_in", "val"),
+      xaAirRaMkVreg(2n, "hvd", "val"),
+      xaAirRaMkVreg(3n, "hv_t", "val"),
+      xaAirRaMkVreg(4n, "hv_h", "val"),
+      xaAirRaMkVreg(5n, "hv_c", "val"),
+      xaAirRaMkVreg(6n, "hv_e", "val")
+    ]
+  );
+  const hb0Insts = [
+    xaAirRaMkMinst("h.arena.enter", null, null, null, 16n),
+    xaAirRaMkMinst("call", null, [xaAirRaMkDef(0n, sym("any"))], null, 3n),
+    xaAirRaMkMinst("h.catch.enter", null, null, null, 64n),
+    xaAirRaMkMinst("call", null, [xaAirRaMkDef(5n, sym("any"))], null, 3n),
+    xaAirRaMkMinst("call", [xaAirRaMkUse(0n, sym("any")), xaAirRaMkUse(5n, sym("any"))], [xaAirRaMkDef(1n, sym("any"))], null, 3n),
+    xaAirRaMkMinst("br", [xaAirRaMkUse(1n, sym("any"))], null, null, 0n)
+  ];
+  const hb1 = xaAirRaMkMblkH(1n, "hblk", null, true, [4n], [
+    xaAirRaMkMinst("call", null, [xaAirRaMkDef(2n, sym("any"))], null, 3n),
+    xaAirRaMkMinst("call", [xaAirRaMkUse(4n, sym("any"))], [xaAirRaMkDef(3n, sym("any"))], null, 3n),
+    xaAirRaMkMinst("call", [xaAirRaMkUse(2n, sym("any")), xaAirRaMkUse(3n, sym("any"))], [xaAirRaMkDef(1n, sym("any"))], null, 3n),
+    xaAirRaMkMinst("jump", [xaAirRaMkUse(1n, sym("any"))], null, null, 0n)
+  ], [2n], null);
+  const hb2 = xaAirRaMkMblk(2n, "join", null, [1n], [
+    xaAirRaMkMinst("h.arena.exit", [xaAirRaMkUse(1n, sym("any"))], [xaAirRaMkDef(6n, sym("any"))], null, 33n),
+    xaAirRaMkMinst("ret", [xaAirRaMkUse(6n, sym("any"))], null, null, 0n)
+  ], null, null);
+  const hmfnCe = xaAirRaMkMfn("arena_handler_def_ce", hvregs, xaAirListToVec([xaAirRaMkMblkHc(0n, "entry", null, null, null, hb0Insts, [1n, 2n], null, [cons(2n, 1n)]), hb1, hb2]), true, true, null);
+  const hmfnNo = xaAirRaMkMfn("arena_handler_def_no_ce", hvregs, xaAirListToVec([xaAirRaMkMblkH(0n, "entry", null, null, null, hb0Insts, [1n, 2n], null), hb1, hb2]), true, true, null);
+  const hrCe = xaAirRaAllocate(hmfnCe, tx64);
+  const hrNo = xaAirRaAllocate(hmfnNo, tx64);
+  const haeCe = xaAirRaAeWithRid(xaAirRaIvinfoArenaExits(xaAirRaResIvinfo(hrCe)), 1n);
+  const haeNo = xaAirRaAeWithRid(xaAirRaIvinfoArenaExits(xaAirRaResIvinfo(hrNo)), 1n);
+  const arenaHandlerOk = (
+    al_truthy(nth(0n, xaAirRaCheckResult(hmfnCe, tx64, hrCe)))
+      ? (
+        al_truthy(nth(0n, xaAirRaCheckResult(hmfnNo, tx64, hrNo)))
+          ? (
+            (!(haeCe === null))
+              ? (
+                (!(haeNo === null))
+                  ? (
+                    al_truthy(xaAirRaAeScrubsP(hrCe, haeCe, [0n, 2n]))
+                      ? (
+                        al_truthy(xaAirRaAeScrubsP(hrNo, haeNo, [0n, 2n]))
+                          ? (
+                            al_bool((nth(2n, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(hmfnCe))) === null)) &&
+                            (
+                              al_bool((nth(2n, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(hmfnNo))) === null)) &&
+                              al_bool((!(nth(
+                                2n,
+                                xaAirRaArenaCfgProbe(xaAirListToVec(
+                                  [
+                                    xaAirRaMkMblk(0n, "entry", null, null, [xaAirRaMkMinst("br", null, null, null, 0n)], [1n, 2n], null),
+                                    xaAirRaMkMblk(1n, "left", null, null, [
+                                      xaAirRaMkMinst("h.arena.enter", null, null, null, 16n),
+                                      xaAirRaMkMinst("jump", null, null, null, 0n)
+                                    ], [3n], null),
+                                    xaAirRaMkMblk(2n, "right", null, null, [
+                                      xaAirRaMkMinst("h.arena.enter", null, null, null, 16n),
+                                      xaAirRaMkMinst("jump", null, null, null, 0n)
+                                    ], [3n], null),
+                                    xaAirRaMkMblk(3n, "join", null, [1n], [
+                                      xaAirRaMkMinst("h.arena.exit", [xaAirRaMkUse(1n, sym("any"))], [xaAirRaMkDef(6n, sym("any"))], null, 33n),
+                                      xaAirRaMkMinst("ret", [xaAirRaMkUse(6n, sym("any"))], null, null, 0n)
+                                    ], null, null)
+                                  ]
+                                ))
+                              ) === null)))
+                            )
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
               )
               : null
           )
@@ -11749,40 +12012,44 @@ export function xaAirRaBenchSuite(): unknown {
                                             ? (
                                               al_truthy(arenaNestedOk)
                                                 ? (
-                                                  al_truthy(catchOk)
+                                                  al_truthy(arenaHandlerOk)
                                                     ? (
-                                                      al_truthy(rawSpOk)
+                                                      al_truthy(catchOk)
                                                         ? (
-                                                          al_truthy(rpoOk)
+                                                          al_truthy(rawSpOk)
                                                             ? (
-                                                              al_truthy(allocaOk)
+                                                              al_truthy(rpoOk)
                                                                 ? (
-                                                                  al_truthy(tcOk)
+                                                                  al_truthy(allocaOk)
                                                                     ? (
-                                                                      al_truthy(rawRootOk)
+                                                                      al_truthy(tcOk)
                                                                         ? (
-                                                                          al_truthy(livEqOk)
+                                                                          al_truthy(rawRootOk)
                                                                             ? (
-                                                                              al_truthy(cspOk)
+                                                                              al_truthy(livEqOk)
                                                                                 ? (
-                                                                                  al_truthy(ccChainOk)
+                                                                                  al_truthy(cspOk)
                                                                                     ? (
-                                                                                      al_truthy(fastAeOk)
+                                                                                      al_truthy(ccChainOk)
                                                                                         ? (
-                                                                                          al_truthy(ceArOk)
+                                                                                          al_truthy(fastAeOk)
                                                                                             ? (
-                                                                                              al_truthy(xaAirRaSpillHomesTest())
+                                                                                              al_truthy(ceArOk)
                                                                                                 ? (
-                                                                                                  al_truthy(xaAirRaCompactCrossingTest(tx64))
+                                                                                                  al_truthy(xaAirRaSpillHomesTest())
                                                                                                     ? (
-                                                                                                      al_truthy(xaAirRaCompactCrossingTest(ta64))
+                                                                                                      al_truthy(xaAirRaCompactCrossingTest(tx64))
                                                                                                         ? (
-                                                                                                          (nth(0n, negChk) === null)
+                                                                                                          al_truthy(xaAirRaCompactCrossingTest(ta64))
                                                                                                             ? (
-                                                                                                              al_truthy(nth(0n, bStressX64))
+                                                                                                              (nth(0n, negChk) === null)
                                                                                                                 ? (
-                                                                                                                  al_truthy(nth(1n, bStressX64))
-                                                                                                                    ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null)
+                                                                                                                  al_truthy(nth(0n, bStressX64))
+                                                                                                                    ? (
+                                                                                                                      al_truthy(nth(1n, bStressX64))
+                                                                                                                        ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null)
+                                                                                                                        : null
+                                                                                                                    )
                                                                                                                     : null
                                                                                                                 )
                                                                                                                 : null
@@ -11843,6 +12110,7 @@ export function xaAirRaBenchSuite(): unknown {
     [sym("air-x64"), nth(0n, bAirX64), nth(1n, bAirX64), nth(4n, bAirX64)],
     [sym("air-a64"), nth(0n, bAirA64), nth(1n, bAirA64), nth(4n, bAirA64)],
     [sym("nested-arena"), arenaNestedOk],
+    [sym("arena-handler"), arenaHandlerOk],
     [sym("catch"), catchOk],
     [sym("raw-sp"), rawSpOk],
     [sym("rpo"), rpoOk],
