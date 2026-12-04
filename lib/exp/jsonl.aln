@@ -27,7 +27,7 @@
           nil))))
 
   ;; Parses and discards each raw line slice in turn, preserving original byte offsets without splitting the whole stream.
-  (def- parse-lines-loop ((s str) (pos i64) (n i64) (line-no i64) (recover bool) (acc ValueList))
+  (def- parse-lines-loop ((s str) (pos i64) (n i64) (line-no i64) (recover bool) (acc ValueList)) -> (values ParseResult (? str))
     (if (fx>= pos n)
       (values (cons t (reverse acc)) nil)
       (let* ((nl (bytes-find-byte s pos 10))
@@ -44,11 +44,11 @@
 
   ;; Parses JSONL, reporting errors by 1-based physical line and zero-based byte offset in that line when available.
   (def parse-lines ((text str)) -> ParseResult
-    (bind (result tail) (parse-lines-loop text 0 (len text) 1 nil nil)
+    (bind ((result ParseResult) (_tail (? str))) (parse-lines-loop text 0 (len text) 1 nil nil)
       result))
 
   ;; Recovers preceding records only if the malformed final line has no LF, returning that raw tail verbatim.
-  (def parse-lines-recover ((text str))
+  (def parse-lines-recover ((text str)) -> (values ParseResult (? str))
     (parse-lines-loop text 0 (len text) 1 t nil))
 
   ;; Serializes a single value to JSON string terminated by newline character.

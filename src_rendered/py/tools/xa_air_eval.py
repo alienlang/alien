@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 440 fns, 0 structs | 24 effectful]
+# [Alien pure view (python) | 440 fns, 0 structs | 27 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -109,6 +109,12 @@ type XaaeAnyList = list[Any]
 
 # Homogeneous flat vector of arbitrary runtime or AST values.
 type XaaeAnyVec = list[Any]
+
+# Self-test case outcome #(name passed-p got-str expected-str).
+type XaaeStResult = tuple[str, bool, str, str]
+
+# List of recorded self-test case outcomes.
+type XaaeStList = list[XaaeStResult]
 
 # Minimum signed 61-bit Alien fixnum (-2^60), lower bound for unboxed fixnum arithmetic.
 def xaire_fx_min():
@@ -416,8 +422,9 @@ def xaire_list_set_loop[A](xs: list[A], idx: int, v: A, i: int, acc: list[A]) ->
 def xaire_list_set[A](xs: list[A], idx: int, v: A) -> list[A]:
     return xaire_list_set_loop(xs, idx, v, 0, None)
 
-# Tail-recursively checks whether every element of a list satisfies a checked unary predicate.
-def xaire_list_every[A](pred: XaaePred[A], xs: list[A]) -> bool:
+# Tail-recursively checks whether every element of a list satisfies an effect-polymorphic unary predicate.
+# !caps: !e
+def xaire_list_every[A](pred: Callable[[A], bool], xs: list[A]) -> bool:
     if (xs is None):
         return True
     elif al_truthy(pred(head(xs))):
@@ -425,7 +432,8 @@ def xaire_list_every[A](pred: XaaePred[A], xs: list[A]) -> bool:
     else:
         return None
 
-# Tail-recursively maps a checked unary function over a list, preserving element order.
+# Tail-recursively maps an effect-polymorphic unary function over a list, preserving element order.
+# !caps: !e
 def xaire_list_map_loop[A, B](f: Callable[[A], B], xs: list[A], acc: list[B]) -> list[B]:
     if (xs is None):
         return reverse(acc)
@@ -525,7 +533,7 @@ def xaire_to_hex(u: Any) -> str:
     return xaire_to_hex_loop(xaire_uwrap(u, 64), None)
 
 # Normalizes an AIR symbol or string token to a non-empty identifier string (lowercasing strings).
-def xaire_ident_str(x):
+def xaire_ident_str(x: Any) -> str | None:
     if symbolp(x):
         s = symbol_to_string(x)
         if (al_len(s) > 0):
@@ -541,7 +549,7 @@ def xaire_ident_str(x):
         return None
 
 # Extracts a valid AIR SSA variable or parameter identifier, rejecting the reserved boolean symbol t.
-def xaire_val_ident_str(x):
+def xaire_val_ident_str(x: Any) -> str | None:
     s = xaire_ident_str(x)
     if ((s is None) or al_equal(s, "t")):
         return None
@@ -1155,7 +1163,7 @@ def xaire_b1_true_p(v: Any) -> bool:
         return al_bool((not (v is None)))
 
 # Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap).
-def xaire_deref(v: Any, dead_gens: XaaeGenSet):
+def xaire_deref(v: Any, dead_gens: XaaeGenSet) -> tuple[bool, Any]:
     if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))):
         gen = nth(1, v)
         payload = nth(2, v)
@@ -1190,7 +1198,7 @@ def xaire_push_map_wl[Kt, Vt](ks: list[Kt], m: dict[Kt, Vt], wl: XaaeAnyList) ->
         return xaire_push_map_wl(tail(ks), m, cons(k, cons(m.get(k), wl)))
 
 # Iteratively walks nested values and hrefs via an explicit worklist, trapping on any dead arena generation.
-def xaire_check_no_dead_wl(wl: XaaeAnyList, dead_gens: XaaeGenSet, agen: XaaeIntMap):
+def xaire_check_no_dead_wl(wl: XaaeAnyList, dead_gens: XaaeGenSet, agen: XaaeIntMap) -> tuple[bool, Any]:
     if (wl is None):
         return (True, None)
     else:
@@ -1230,7 +1238,7 @@ def xaire_push_zip_wl[A, B](xs: list[A], ys: list[B], wl: XaaePairList[A, B]) ->
         return xaire_push_zip_wl(tail(xs), tail(ys), cons(cons(head(xs), head(ys)), wl))
 
 # Verifies matching map keys and pushes corresponding value pairs onto the deep equality worklist.
-def xaire_push_map_cmp_wl[Kt, Vt](ks: list[Kt], m1: dict[Kt, Vt], m2: dict[Kt, Vt], wl: XaaePairList[Vt, Vt]):
+def xaire_push_map_cmp_wl[Kt, Vt](ks: list[Kt], m1: dict[Kt, Vt], m2: dict[Kt, Vt], wl: XaaePairList[Vt, Vt]) -> tuple[bool, XaaePairList[Vt, Vt]]:
     if (ks is None):
         return (True, wl)
     else:
@@ -1280,7 +1288,7 @@ def xaire_href_raw_struct_fields(mem: XaaeMemMap, addr: Any, off: int, totb: int
         return xaire_href_raw_struct_fields(mem, addr, (off + 8), totb, is_f64, cons(el, acc))
 
 # Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64, BigInt) from virtual memory.
-def xaire_deref_mem(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
+def xaire_deref_mem(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> tuple[bool, Any]:
     ok, dv = xaire_deref(v, dead_gens)
     if (ok is None):
         return (None, dv)
@@ -2646,7 +2654,8 @@ def xaire_err(msg: str) -> XaaeParseRes:
 def xaire_err_p(r: XaaeParseRes) -> bool:
     return al_bool((head(r) is None))
 
-# Tail-recursively maps a fallible parser function over a list, short-circuiting on the first error.
+# Tail-recursively maps an effect-polymorphic fallible parser function over a list, short-circuiting on the first error.
+# !caps: !e
 def xaire_parse_map_loop[A](parse_fn: Callable[[A], XaaeParseRes], xs: list[A], acc: XaaeAnyList) -> XaaeParseRes:
     if (xs is None):
         return xaire_ok(reverse(acc))
@@ -6450,7 +6459,7 @@ def xaire_all_strs_p(xs: XaaeAnyList) -> bool:
     return xaire_list_every((lambda x: stringp(x)), xs)
 
 # Dereferences every element of a list against `dead-gens`, trapping immediately on any dead arena object.
-def xaire_deref_list(xs: XaaeAnyList, dead_gens: XaaeGenSet, acc: XaaeAnyList):
+def xaire_deref_list(xs: XaaeAnyList, dead_gens: XaaeGenSet, acc: XaaeAnyList) -> tuple[bool, Any]:
     if (xs is None):
         return (True, reverse(acc))
     else:
@@ -10997,7 +11006,7 @@ def xaire_tc_captured_stdout(tc: XaaeMemMap) -> str:
 # Materializes raw data, selects the entry function, binds coerced CLI args, and runs the step loop
 # with optional stdout capture into TC slot -3 (returning `(values outcome captured-stdout)`).
 # !caps: (!io !try)
-def xaire_eval_module_opts(mod: XaaeAnyList, fn_name_opt: Any, cli_args: XaaeAnyList, fuel: Any, check_facts: bool, capture_io: bool):
+def xaire_eval_module_opts(mod: XaaeAnyList, fn_name_opt: str | None, cli_args: XaaeAnyList, fuel: Any, check_facts: bool, capture_io: bool) -> tuple[XaaeAnyList, str]:
     mdata0 = nth(2, mod)
     fmap = nth(3, mod)
     forder = nth(4, mod)
@@ -11061,13 +11070,13 @@ def xaire_eval_module_opts(mod: XaaeAnyList, fn_name_opt: Any, cli_args: XaaeAny
 # Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
 # binds coerced CLI args, and starts the trampoline step loop.
 # !caps: (!io !try)
-def xaire_eval_module(mod: XaaeAnyList, fn_name_opt: Any, cli_args: XaaeAnyList, fuel: Any, check_facts: bool) -> XaaeAnyList:
+def xaire_eval_module(mod: XaaeAnyList, fn_name_opt: str | None, cli_args: XaaeAnyList, fuel: Any, check_facts: bool) -> XaaeAnyList:
     res, _out = xaire_eval_module_opts(mod, fn_name_opt, cli_args, fuel, check_facts, None)
     return res
 
 # Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
 # !caps: (!io !try)
-def xaire_run_src(src: Any, fn_name: Any, args: XaaeAnyList, fuel: Any, check_facts: bool) -> XaaeAnyList:
+def xaire_run_src(src: Any, fn_name: str | None, args: XaaeAnyList, fuel: Any, check_facts: bool) -> XaaeAnyList:
     mr = xaire_parse_module(src)
     if al_truthy(xaire_err_p(mr)):
         return [sym("trap"), "parse", tail(mr)]
@@ -11076,7 +11085,7 @@ def xaire_run_src(src: Any, fn_name: Any, args: XaaeAnyList, fuel: Any, check_fa
 
 # Parses and runs an AIR module with stdout capture enabled, returning `(values outcome captured-stdout)`.
 # !caps: (!io !try)
-def xaire_run_src_io(src: Any, fn_name: Any, args: XaaeAnyList, fuel: Any, check_facts: bool):
+def xaire_run_src_io(src: Any, fn_name: str | None, args: XaaeAnyList, fuel: Any, check_facts: bool) -> tuple[XaaeAnyList, str]:
     mr = xaire_parse_module(src)
     if al_truthy(xaire_err_p(mr)):
         return ([sym("trap"), "parse", tail(mr)], "")
@@ -11100,7 +11109,7 @@ def xaire_res_ok_str(res: XaaeAnyList) -> str:
 
 # Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
 # !caps: (!io !try)
-def xaire_st_check(name: str, src: str, fn: Any, args: XaaeAnyList, fuel: Any, chk: bool, exp_tag: str, exp_val: str, acc: XaaeAnyList) -> XaaeAnyList:
+def xaire_st_check(name: str, src: str, fn: str | None, args: XaaeAnyList, fuel: Any, chk: bool, exp_tag: str, exp_val: str, acc: XaaeStList) -> XaaeStList:
     res, _out = xaire_run_src_io(src, fn, args, fuel, chk)
     tag = head(res)
     pass_ = (None if (not al_eq(tag, exp_tag)) else (al_equal(xaire_res_ok_str(res), exp_val) if al_eq(exp_tag, sym("done")) else (al_equal(nth(1, res), exp_val) if al_eq(exp_tag, sym("trap")) else (True if al_eq(exp_tag, sym("fact-fail")) else None))))
@@ -11108,7 +11117,7 @@ def xaire_st_check(name: str, src: str, fn: Any, args: XaaeAnyList, fuel: Any, c
 
 # Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
 # !caps: (!io !try)
-def xaire_st_check_io(name: str, src: str, fn: Any, args: XaaeAnyList, fuel: Any, chk: bool, exp_tag: str, exp_val: str, exp_out: str, acc: XaaeAnyList) -> XaaeAnyList:
+def xaire_st_check_io(name: str, src: str, fn: str | None, args: XaaeAnyList, fuel: Any, chk: bool, exp_tag: str, exp_val: str, exp_out: str, acc: XaaeStList) -> XaaeStList:
     res, out = xaire_run_src_io(src, fn, args, fuel, chk)
     tag = head(res)
     res_ok = (None if (not al_eq(tag, exp_tag)) else (al_equal(xaire_res_ok_str(res), exp_val) if al_eq(exp_tag, sym("done")) else (al_equal(nth(1, res), exp_val) if al_eq(exp_tag, sym("trap")) else (True if al_eq(exp_tag, sym("fact-fail")) else None))))
@@ -11126,7 +11135,7 @@ def xaire_st_check_io(name: str, src: str, fn: Any, args: XaaeAnyList, fuel: Any
 # Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 # fact-check, and privileged-op regression suite.
 # !caps: (!io !try)
-def xaire_run_all_self_tests() -> XaaeAnyList:
+def xaire_run_all_self_tests() -> XaaeStList:
     acc = None
     m1 = "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))"
     acc_2 = xaire_st_check("1.airh_sum_list", m1, "xa_main", None, 100000, True, sym("done"), "100", acc)
@@ -11348,7 +11357,7 @@ def xaire_str_word(s: str, idx: int, k: int, mul: Any, acc: Any):
 
 # Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1.
 # !caps: !io
-def xaire_report_self_tests(results: XaaeAnyList, pass_cnt: int, fail_cnt: int) -> int:
+def xaire_report_self_tests(results: XaaeStList, pass_cnt: int, fail_cnt: int) -> int:
     if (results is None):
         print(("AIR-EVAL SELF-TEST: " + (str(pass_cnt) + ("/" + (str((pass_cnt + fail_cnt)) + " passed")))))
         if al_num_eq(fail_cnt, 0):
@@ -11357,10 +11366,10 @@ def xaire_report_self_tests(results: XaaeAnyList, pass_cnt: int, fail_cnt: int) 
             return 1
     else:
         r = head(results)
-        nm = nth(0, r)
-        ok = nth(1, r)
-        got = nth(2, r)
-        exp = nth(3, r)
+        nm = al_at(r, 0)
+        ok = al_at(r, 1)
+        got = al_at(r, 2)
+        exp = al_at(r, 3)
         if al_truthy(ok):
             return xaire_report_self_tests(tail(results), al_wrap((pass_cnt + 1)), fail_cnt)
         else:
@@ -11448,7 +11457,7 @@ def xaire_parse_cli(args: XaaeStrList, cfg: XaaeStrMap) -> XaaeParseRes:
             return cons(None, ("unknown option: " + a))
 
 # Parses the `--args` S-expression string into a proper list of entry arguments, rejecting malformed or dotted lists.
-def xaire_parse_cli_args_str(s: Any) -> XaaeParseRes:
+def xaire_parse_cli_args_str(s: str | None) -> XaaeParseRes:
     if (s is None):
         return xaire_ok(None)
     else:

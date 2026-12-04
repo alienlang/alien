@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 637 fns, 0 structs | 169 effectful]
+# [Alien pure view (python) | 641 fns, 0 structs | 169 effectful]
 # effects: sys-exec=32, spawn=7, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2960,6 +2960,8 @@ def xal_scan_loop(s: str, i: int, n: int, depth: int, tq: bool, hst: int, hkind:
                 tr2 = xal_flush_mod_refs(mst)
                 nmst = map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(mst, 0, ""), 1, {}), 2, None), 7, 0), 8, 0), 9, u2), 10, 0), 11, c2), 12, tr2), 13, {})
                 return xal_scan_loop(s, al_wrap((i + 1)), n, 0, None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+            elif (al_num_eq(depth, al_wrap((bdepth + 2))) and al_num_eq(hst, 16)):
+                return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 3, hkind, hname, 0, defuns, ldefuns, top_ord, refs, map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0))
             elif (al_num_eq(depth, al_wrap((bdepth + 2))) and al_num_eq(hst, 4)):
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 9, hkind, hname, pc, defuns, ldefuns, top_ord, refs, map_put(mst, 10, 0))
             elif (al_num_eq(depth, al_wrap((bdepth + 1))) and
@@ -2970,8 +2972,6 @@ def xal_scan_loop(s: str, i: int, n: int, depth: int, tq: bool, hst: int, hkind:
                 cm = (al_at(mst, 10) if al_num_eq(hst, 14) else 0)
                 d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), cm, mst, defuns, ldefuns, top_ord)
                 return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
-            elif (al_num_eq(depth, al_wrap((bdepth + 2))) and al_num_eq(hst, 16)):
-                return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 3, hkind, hname, 0, defuns, ldefuns, top_ord, refs, map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0))
             else:
                 nd = al_wrap((depth - 1))
                 in_decl = (al_bool(al_num_eq(hst, 6)) or (al_bool(al_num_eq(hst, 7)) or al_bool(al_num_eq(hst, 8))))
@@ -3159,12 +3159,15 @@ def xal_scan_loop(s: str, i: int, n: int, depth: int, tq: bool, hst: int, hkind:
                 cm = ((al_at(mst_tr, 10) | xal_cap_tok_mask(tok)) if al_truthy(is_sym) else al_at(mst_tr, 10))
                 return xal_scan_loop(s, e, n, depth, None, 14, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, map_put(mst_tr, 10, cm))
             elif al_num_eq(hst, 15):
-                if al_truthy(is_int):
+                if (not al_truthy(is_sym)):
                     return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
                 else:
                     return xal_scan_loop(s, e, n, depth, None, 16, hkind, tok, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0))
             elif al_num_eq(hst, 16):
-                return xal_scan_loop(s, e, n, depth, None, 16, hkind, hname, 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                if al_truthy(is_sym):
+                    return xal_scan_loop(s, e, n, depth, None, 16, hkind, hname, 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                else:
+                    return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
             else:
                 return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
 
@@ -7059,7 +7062,25 @@ def xal_xif_valid_meta_p(m: str) -> bool:
             else None
         )
 
-# Validate that an unescaped XIF1 'S' stub parses as one plain or generic def/defun matching the declared signature name.
+# Check that xs is a proper list of non-nil symbols (generic/effect-polymorphic def header params).
+def xal_xif_sym_list_p(xs) -> bool:
+    if (xs is None):
+        return True
+    elif (pairp(xs) and symbolp(head(xs)) and (not (head(xs) is None))):
+        return xal_xif_sym_list_p(tail(xs))
+    else:
+        return None
+
+# Check that xs is a proper nil-terminated list (rejecting dotted tails on XIF1 stubs).
+def xal_xif_proper_list_p(xs) -> bool:
+    if (xs is None):
+        return True
+    elif pairp(xs):
+        return xal_xif_proper_list_p(tail(xs))
+    else:
+        return None
+
+# Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared signature name.
 def xal_xif_valid_stub_p(name: str, stub: str) -> bool:
     r = try_parse_lisp(stub)
     if (not al_eq(al_at(r, 0), sym("ok"))):
@@ -7076,19 +7097,31 @@ def xal_xif_valid_stub_p(name: str, stub: str) -> bool:
                                     (
                                         (
                                             (
-                                                lambda hdr:
-                                                    (al_equal(string_downcase(str(hdr)), string_downcase(name)) if symbolp(hdr) else (al_equal(string_downcase(str(head(hdr))), string_downcase(name)) if (pairp(hdr) and symbolp(head(hdr)) and pairp(tail(hdr))) else None))
-                                            )(nth(1, f))
-                                            if pairp(tail(tail(f)))
+                                                (
+                                                    (
+                                                        lambda hdr:
+                                                            (al_equal(string_downcase(str(hdr)), string_downcase(name)) if (symbolp(hdr) and (not (hdr is None))) else (al_equal(string_downcase(str(head(hdr))), string_downcase(name)) if (pairp(hdr) and
+                                                                symbolp(head(hdr)) and
+                                                                (not (head(hdr) is None)) and
+                                                                pairp(tail(hdr)) and
+                                                                al_truthy(xal_xif_sym_list_p(tail(hdr)))) else None))
+                                                    )(nth(1, f))
+                                                    if pairp(tail(tail(tail(f))))
+                                                    else None
+                                                )
+                                                if pairp(tail(tail(f)))
+                                                else None
+                                            )
+                                            if pairp(tail(f))
                                             else None
                                         )
-                                        if pairp(tail(f))
+                                        if al_truthy((lambda h: (al_equal(h, "def") or al_equal(h, "defun")))(string_downcase(str(head(f)))))
                                         else None
                                     )
-                                    if al_truthy((lambda h: (al_equal(h, "def") or al_equal(h, "defun")))(string_downcase(str(head(f)))))
+                                    if symbolp(head(f))
                                     else None
                                 )
-                                if symbolp(head(f))
+                                if al_truthy(xal_xif_proper_list_p(f))
                                 else None
                             )
                             if pairp(f)
@@ -7243,9 +7276,9 @@ def xal_unit_may_have_iface_loop(s: str, i: int, n: int, depth: int, hst: int) -
             if ((hst >= 1) and (hst <= 4)):
                 return True
             else:
-                return xal_unit_may_have_iface_loop(s, xal_mac_skip_str(s, al_wrap((i + 1)), n), n, depth, (0 if al_num_eq(hst, 5) else hst))
+                return xal_unit_may_have_iface_loop(s, xal_mac_skip_str(s, al_wrap((i + 1)), n), n, depth, (0 if (al_num_eq(hst, 5) or al_num_eq(hst, 6)) else hst))
         elif al_num_eq(c, 124):
-            if ((hst >= 1) and (hst <= 5)):
+            if ((hst >= 1) and (hst <= 6)):
                 return True
             else:
                 res = xal_mac_scan_bar(s, al_wrap((i + 1)), n, 0, True)
@@ -7254,7 +7287,7 @@ def xal_unit_may_have_iface_loop(s: str, i: int, n: int, depth: int, hst: int) -
                 else:
                     return xal_unit_may_have_iface_loop(s, tail(res), n, depth, 0)
         elif al_num_eq(c, 92):
-            if ((hst >= 1) and (hst <= 5)):
+            if ((hst >= 1) and (hst <= 6)):
                 return True
             else:
                 return xal_unit_may_have_iface_loop(s, bytes_scan_atom(s, al_wrap((i + 1))), n, depth, 0)
@@ -7279,6 +7312,8 @@ def xal_unit_may_have_iface_loop(s: str, i: int, n: int, depth: int, hst: int) -
                 return xal_unit_may_have_iface_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), 4)
             elif al_num_eq(hst, 4):
                 return True
+            elif al_num_eq(hst, 5):
+                return xal_unit_may_have_iface_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), 6)
             else:
                 return xal_unit_may_have_iface_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), 0)
         elif al_num_eq(c, 41):
@@ -7315,9 +7350,15 @@ def xal_unit_may_have_iface_loop(s: str, i: int, n: int, depth: int, hst: int) -
                 else:
                     return xal_unit_may_have_iface_loop(s, e, n, depth, 4)
             elif al_num_eq(hst, 5):
-                if (al_num_eq(al_wrap((e - i)), 2) and
-                    al_num_eq(c, 45) and
-                    al_num_eq(al_at(s, al_wrap((i + 1))), 62)):
+                if ((al_num_eq(al_wrap((e - i)), 2) and
+                        al_num_eq(c, 45) and
+                        al_num_eq(al_at(s, al_wrap((i + 1))), 62)) or
+                    (al_num_eq(c, 33) and (al_wrap((e - i)) >= 2))):
+                    return True
+                else:
+                    return xal_unit_may_have_iface_loop(s, e, n, depth, 0)
+            elif al_num_eq(hst, 6):
+                if (al_num_eq(c, 33) and (al_wrap((e - i)) >= 2)):
                     return True
                 else:
                     return xal_unit_may_have_iface_loop(s, e, n, depth, 0)
@@ -7336,10 +7377,11 @@ def xal_unit_may_have_iface_p(src) -> bool:
 def xal_xif_push_tok(acc, tok):
     return cons(tok, cons(bytes_u32(al_len(tok)), acc))
 
-# Single-pass conservative scanner hashing only XIF-relevant forms (struct/defstruct/data/module/export/import + def/defun headers),
+# Single-pass conservative scanner hashing only XIF-relevant forms (struct/defstruct/data/type/module/export/import + def/defun headers & caps),
 # skipping function bodies and comments while failing closed to full-h16 on defmacro, |...|, escapes, control bytes, or unusual syntax.
-# Modes: 0=skip body, 1=form head at bdepth+1, 2=record full decl form, 3=module name, 4=def name, 5=def params start,
-# 6=def params body, 7=after def params (expect -> or skip), 8=return-type start, 9=return-type list body.
+# Modes: 0=skip body, 1=form head at bdepth+1, 2=record full decl form, 3=module name, 4=def header start, 5=def params start,
+# 6=def params body, 7=after def params (expect -> or !cap or skip), 8=return-type start, 9=return-type list body,
+# 10=after return-type (expect !cap or skip), 11=tentative cap list start, 12=generic def header body, 13=cap list body.
 def xal_iface_hdr_loop(s, i, n, depth, bdepth, mode, may_if, acc):
     if (i >= n):
         if (al_num_eq(depth, 0) and al_num_eq(bdepth, 0)):
@@ -7361,14 +7403,17 @@ def xal_iface_hdr_loop(s, i, n, depth, bdepth, mode, may_if, acc):
             ni = xal_mac_skip_str(s, al_wrap((i + 1)), n)
             if al_num_eq(depth, bdepth):
                 return (None, True)
-            elif (al_num_eq(mode, 1) or al_num_eq(mode, 3) or al_num_eq(mode, 4) or al_num_eq(mode, 5)):
+            elif (al_num_eq(mode, 1) or
+                al_num_eq(mode, 3) or
+                al_num_eq(mode, 4) or
+                al_num_eq(mode, 5) or
+                al_num_eq(mode, 12) or
+                al_num_eq(mode, 13)):
                 return (None, True)
             elif (al_num_eq(mode, 2) or al_num_eq(mode, 6) or al_num_eq(mode, 9)):
                 return xal_iface_hdr_loop(s, ni, n, depth, bdepth, mode, may_if, xal_xif_push_tok(acc, al_sub(s, i, ni)))
-            elif al_num_eq(mode, 7):
-                return xal_iface_hdr_loop(s, ni, n, depth, bdepth, 0, may_if, acc)
             elif al_num_eq(mode, 8):
-                return xal_iface_hdr_loop(s, ni, n, depth, bdepth, 0, True, xal_xif_push_tok(acc, al_sub(s, i, ni)))
+                return xal_iface_hdr_loop(s, ni, n, depth, bdepth, 10, True, xal_xif_push_tok(acc, al_sub(s, i, ni)))
             else:
                 return xal_iface_hdr_loop(s, ni, n, depth, bdepth, 0, may_if, acc)
         elif (al_num_eq(c, 39) or al_num_eq(c, 96) or al_num_eq(c, 44)):
@@ -7378,7 +7423,9 @@ def xal_iface_hdr_loop(s, i, n, depth, bdepth, mode, may_if, acc):
                 al_num_eq(mode, 3) or
                 al_num_eq(mode, 4) or
                 al_num_eq(mode, 5) or
-                al_num_eq(mode, 8)):
+                al_num_eq(mode, 8) or
+                al_num_eq(mode, 12) or
+                al_num_eq(mode, 13)):
                 return (None, True)
             elif (al_num_eq(mode, 2) or al_num_eq(mode, 6) or al_num_eq(mode, 9)):
                 ni = (
@@ -7387,8 +7434,6 @@ def xal_iface_hdr_loop(s, i, n, depth, bdepth, mode, may_if, acc):
                     else al_wrap((i + 1))
                 )
                 return xal_iface_hdr_loop(s, ni, n, depth, bdepth, mode, may_if, xal_xif_push_tok(acc, al_sub(s, i, ni)))
-            elif al_num_eq(mode, 7):
-                return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, depth, bdepth, 0, may_if, acc)
             else:
                 return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, depth, bdepth, 0, may_if, acc)
         elif (al_num_eq(c, 35) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 40)):
@@ -7400,26 +7445,28 @@ def xal_iface_hdr_loop(s, i, n, depth, bdepth, mode, may_if, acc):
                 al_num_eq(mode, 5) or
                 al_num_eq(mode, 6) or
                 al_num_eq(mode, 8) or
-                al_num_eq(mode, 9)):
+                al_num_eq(mode, 9) or
+                al_num_eq(mode, 12) or
+                al_num_eq(mode, 13)):
                 return (None, True)
             else:
                 return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, depth, bdepth, 0, may_if, acc)
         elif al_num_eq(c, 40):
             if al_num_eq(depth, bdepth):
                 return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), bdepth, 1, may_if, acc)
-            elif (al_num_eq(mode, 1) or al_num_eq(mode, 3) or al_num_eq(mode, 4)):
+            elif (al_num_eq(mode, 1) or al_num_eq(mode, 3) or al_num_eq(mode, 12) or al_num_eq(mode, 13)):
                 return (None, True)
+            elif al_num_eq(mode, 4):
+                return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), bdepth, 12, True, xal_xif_push_tok(acc, "("))
             elif al_num_eq(mode, 2):
                 return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), bdepth, 2, may_if, xal_xif_push_tok(acc, "("))
             elif al_num_eq(mode, 5):
                 return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), bdepth, 6, may_if, xal_xif_push_tok(acc, "("))
             elif al_num_eq(mode, 6):
                 return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), bdepth, 6, True, xal_xif_push_tok(acc, "("))
-            elif al_num_eq(mode, 7):
-                return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), bdepth, 0, may_if, acc)
-            elif al_num_eq(mode, 8):
-                return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), bdepth, 9, True, xal_xif_push_tok(acc, "("))
-            elif al_num_eq(mode, 9):
+            elif (al_num_eq(mode, 7) or al_num_eq(mode, 10)):
+                return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), bdepth, 11, may_if, acc)
+            elif (al_num_eq(mode, 8) or al_num_eq(mode, 9)):
                 return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), bdepth, 9, True, xal_xif_push_tok(acc, "("))
             else:
                 return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), bdepth, 0, may_if, acc)
@@ -7434,6 +7481,18 @@ def xal_iface_hdr_loop(s, i, n, depth, bdepth, mode, may_if, acc):
                 al_num_eq(mode, 5) or
                 al_num_eq(mode, 8)):
                 return (None, True)
+            elif al_num_eq(mode, 12):
+                nd = al_wrap((depth - 1))
+                if al_num_eq(nd, al_wrap((bdepth + 1))):
+                    return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, nd, bdepth, 5, True, xal_xif_push_tok(acc, ")"))
+                else:
+                    return (None, True)
+            elif al_num_eq(mode, 13):
+                nd = al_wrap((depth - 1))
+                if al_num_eq(nd, al_wrap((bdepth + 1))):
+                    return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, nd, bdepth, 0, True, xal_xif_push_tok(acc, ")!cap"))
+                else:
+                    return (None, True)
             elif al_num_eq(mode, 2):
                 nd = al_wrap((depth - 1))
                 return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, nd, bdepth, (0 if al_num_eq(nd, bdepth) else 2), may_if, xal_xif_push_tok(acc, ")"))
@@ -7446,7 +7505,7 @@ def xal_iface_hdr_loop(s, i, n, depth, bdepth, mode, may_if, acc):
             elif al_num_eq(mode, 9):
                 nd = al_wrap((depth - 1))
                 if al_num_eq(nd, al_wrap((bdepth + 1))):
-                    return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, nd, bdepth, 0, may_if, xal_xif_push_tok(acc, ")"))
+                    return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, nd, bdepth, 10, may_if, xal_xif_push_tok(acc, ")"))
                 else:
                     return xal_iface_hdr_loop(s, al_wrap((i + 1)), n, nd, bdepth, 9, may_if, xal_xif_push_tok(acc, ")"))
             else:
@@ -7502,12 +7561,28 @@ def xal_iface_hdr_loop(s, i, n, depth, bdepth, mode, may_if, acc):
                     al_num_eq(c, 45) and
                     al_num_eq(al_at(s, al_wrap((i + 1))), 62)):
                     return xal_iface_hdr_loop(s, e, n, depth, bdepth, 8, True, xal_xif_push_tok(acc, "->"))
+                elif (al_num_eq(c, 33) and (al_wrap((e - i)) >= 2)):
+                    return xal_iface_hdr_loop(s, e, n, depth, bdepth, 0, True, xal_xif_push_tok(acc, ("!cap:" + string_downcase(al_sub(s, i, e)))))
                 else:
                     return xal_iface_hdr_loop(s, e, n, depth, bdepth, 0, may_if, acc)
             elif al_num_eq(mode, 8):
-                return xal_iface_hdr_loop(s, e, n, depth, bdepth, 0, True, xal_xif_push_tok(acc, string_downcase(al_sub(s, i, e))))
+                return xal_iface_hdr_loop(s, e, n, depth, bdepth, 10, True, xal_xif_push_tok(acc, string_downcase(al_sub(s, i, e))))
             elif al_num_eq(mode, 9):
                 return xal_iface_hdr_loop(s, e, n, depth, bdepth, 9, True, xal_xif_push_tok(acc, string_downcase(al_sub(s, i, e))))
+            elif al_num_eq(mode, 10):
+                if (al_num_eq(c, 33) and (al_wrap((e - i)) >= 2)):
+                    return xal_iface_hdr_loop(s, e, n, depth, bdepth, 0, True, xal_xif_push_tok(acc, ("!cap:" + string_downcase(al_sub(s, i, e)))))
+                else:
+                    return xal_iface_hdr_loop(s, e, n, depth, bdepth, 0, may_if, acc)
+            elif al_num_eq(mode, 11):
+                if (al_num_eq(c, 33) and (al_wrap((e - i)) >= 2)):
+                    return xal_iface_hdr_loop(s, e, n, depth, bdepth, 13, True, xal_xif_push_tok(xal_xif_push_tok(acc, "(!cap"), string_downcase(al_sub(s, i, e))))
+                else:
+                    return xal_iface_hdr_loop(s, e, n, depth, bdepth, 0, may_if, acc)
+            elif al_num_eq(mode, 12):
+                return xal_iface_hdr_loop(s, e, n, depth, bdepth, 12, True, xal_xif_push_tok(acc, string_downcase(al_sub(s, i, e))))
+            elif al_num_eq(mode, 13):
+                return xal_iface_hdr_loop(s, e, n, depth, bdepth, 13, True, xal_xif_push_tok(acc, string_downcase(al_sub(s, i, e))))
             else:
                 return xal_iface_hdr_loop(s, e, n, depth, bdepth, 0, may_if, acc)
 
@@ -10272,7 +10347,129 @@ def xal_run_self_test_xif():
                 elif (not (al_truthy(m6) and al_equal(k6, "fh6"))):
                     return "Self-test failed: xal-iface-header-key did not fail closed on |...|"
                 else:
-                    return None
+                    return xal_run_self_test_t7_types()
+
+# Verify XIF1 stub validation, header-key invalidation, and XSG8 sig scanning for T7 effect-poly defs and new types.
+def xal_run_self_test_t7_types():
+    stub_opt = "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e nil)"
+    stub_t7 = "(def (t7-fn !e) ((x (? i64)) (t (tuple i64 str)) (fut (future i64))) -> (? (tuple i64 str)) (!io !e) nil)"
+    stub_bad_hdr = "(def (bad-fn 123) ((x i64)) -> i64 nil)"
+    src_eff1 = "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e (match o ((Some x) (Some (f x))) (None None)))\n"
+    src_eff2 = "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e (match o ((Some x) (Some (f x))) (None (None))))\n"
+    src_eff3 = "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) (!io !e) (match o ((Some x) (Some (f x))) (None None)))\n"
+    src_eff4 = "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b (!io !e)))) -> (Option b) !e (match o ((Some x) (Some (f x))) (None None)))\n"
+    src_cap1 = "(def log-x ((x i64)) -> i64 !io x)\n"
+    src_cap2 = "(def log-x ((x i64)) -> i64 !net x)\n"
+    src_t7a = "(def f ((x (? i64)) (t (tuple i64 str)) (fut (future i64))) -> (? (tuple i64 str)) (if (null x) nil (vec (force fut) \"ok\")))\n"
+    src_t7b = "(def f ((x (? i64)) (t (tuple i64 str)) (fut (future i64))) -> (? (tuple i64 str)) nil)\n"
+    src_t7c = "(def f ((x (? str)) (t (tuple i64 str)) (fut (future i64))) -> (? (tuple i64 str)) nil)\n"
+    src_type1 = "(type OptInt (? i64))\n"
+    src_type2 = "(type OptInt (? str))\n"
+    sig_eff = xal_scan_sigs(src_eff1)
+    sig_ioe = xal_scan_sigs(src_eff3)
+    sig_rev = xal_scan_sigs("(def (rev-cap !e) ((f (fn () i64 (!e !net)))) -> i64 (!e !net) (f))\n")
+    sig_mod = xal_scan_sigs("(module em (export om) (def (om a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) (!io !e) o))\n")
+    dh_t1 = al_at(xal_scan_sigs(src_type1), 7)
+    dh_t2 = al_at(xal_scan_sigs(src_type2), 7)
+    if (not al_truthy(xal_xif_valid_stub_p("option-map", stub_opt))):
+        return "Self-test failed: xal-xif-valid-stub-p rejected effect-poly option-map stub"
+    elif (not al_truthy(xal_xif_valid_stub_p("t7-fn", stub_t7))):
+        return "Self-test failed: xal-xif-valid-stub-p rejected T7 (?/tuple/future/!e) stub"
+    elif al_truthy(xal_xif_valid_stub_p("bad-fn", stub_bad_hdr)):
+        return "Self-test failed: xal-xif-valid-stub-p accepted non-symbol generic header"
+    elif al_truthy(xal_xif_valid_stub_p("bad-dot", "(def (bad-dot a) (x) nil . tail)")):
+        return "Self-test failed: xal-xif-valid-stub-p accepted improper stub list"
+    elif (not (al_num_eq((al_at(sig_eff, 0)).get("option-map"), 2) and
+        (not ("option-map" in al_at(sig_eff, 9))) and
+        al_num_eq((al_at(sig_ioe, 0)).get("option-map"), 2) and
+        al_num_eq((al_at(sig_ioe, 9)).get("option-map"), 1) and
+        al_num_eq((al_at(sig_rev, 0)).get("rev-cap"), 1) and
+        al_num_eq((al_at(sig_rev, 9)).get("rev-cap"), 8) and
+        al_num_eq((al_at(sig_mod, 0)).get("em/om"), 2) and
+        al_num_eq((al_at(sig_mod, 9)).get("em/om"), 1) and
+        al_num_eq(al_len(al_at(xal_scan_sigs("(def (. a) (x) x)\n(def (g . b) (x) x)\n"), 0)), 0))):
+        return "Self-test failed: XSG8 scanner missed generic/effect-poly def arity, cap mask, or malformed header rejection"
+    elif al_equal(dh_t1, dh_t2):
+        return "Self-test failed: XSG8 decl hash missed (type ...) alias change"
+    elif (not (al_truthy(xal_unit_may_have_iface_p(src_eff1)) and
+        al_truthy(xal_unit_may_have_iface_p(src_t7a)) and
+        al_truthy(xal_unit_may_have_iface_p(src_type1)) and
+        al_truthy(xal_unit_may_have_iface_p("(def f (x) !io (print x))\n")) and
+        al_truthy(xal_unit_may_have_iface_p("(def f (x) (!io !net) (print x))\n")) and
+        al_truthy(xal_unit_may_have_iface_p("(def f (x) (|!io|) (print x))\n")) and
+        al_truthy(xal_unit_may_have_iface_p("(def f (x) (\\!io) (print x))\n")) and
+        al_truthy(xal_unit_may_have_iface_p("(def f (x) (|!io| !net) (print x))\n")) and
+        (not al_truthy(xal_unit_may_have_iface_p("(def plain (x) (+ x 1))\n"))))):
+        return "Self-test failed: xal-unit-may-have-iface-p regression on T7 forms"
+    else:
+        ke1, me1 = xal_iface_header_key(src_eff1, "e1")
+        ke2, me2 = xal_iface_header_key(src_eff2, "e2")
+        ke3, me3 = xal_iface_header_key(src_eff3, "e3")
+        ke4, me4 = xal_iface_header_key(src_eff4, "e4")
+        kc1, mc1 = xal_iface_header_key(src_cap1, "c1")
+        kc2, mc2 = xal_iface_header_key(src_cap2, "c2")
+        kt1, mt1 = xal_iface_header_key(src_t7a, "t1")
+        kt2, mt2 = xal_iface_header_key(src_t7b, "t2")
+        kt3, mt3 = xal_iface_header_key(src_t7c, "t3")
+        if (not (al_truthy(me1) and al_truthy(me2) and al_equal(ke1, ke2) and (not al_equal(ke1, "e1")))):
+            return "Self-test failed: xal-iface-header-key failed on effect-poly body-only edit"
+        elif ((not al_truthy(me3)) or al_equal(ke1, ke3)):
+            return "Self-test failed: xal-iface-header-key missed !e -> (!io !e) cap change"
+        elif ((not al_truthy(me4)) or al_equal(ke1, ke4)):
+            return "Self-test failed: xal-iface-header-key missed fn effect param change"
+        elif ((not al_truthy(mc1)) or (not al_truthy(mc2)) or al_equal(kc1, kc2)):
+            return "Self-test failed: xal-iface-header-key missed !io -> !net cap change"
+        elif (not (al_truthy(mt1) and al_truthy(mt2) and al_equal(kt1, kt2) and (not al_equal(kt1, "t1")))):
+            return "Self-test failed: xal-iface-header-key changed on (?/tuple/future) body-only edit"
+        elif ((not al_truthy(mt3)) or al_equal(kt1, kt3)):
+            return "Self-test failed: xal-iface-header-key missed (? i64) -> (? str) change"
+        else:
+            return xal_run_self_test_t7_multi_unit_eff()
+
+# Verify multi-unit XIF1/XSG8 propagation and !e -> (!io !e) header-key invalidation for effect-polymorphic apply-e.
+def xal_run_self_test_t7_multi_unit_eff():
+    stub_ae = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e nil)"
+    stub_ae_io = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 (!io !e) nil)"
+    src_u0_e = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f x))\n"
+    src_u0_e2 = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (+ (f x) 1))\n"
+    src_u0_ioe = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 (!io !e) (f x))\n"
+    src_u0_noret_e = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) !e (f x))\n"
+    src_u0_noret_ioe = "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) (!io !e) (f x))\n"
+    src_u1 = "(def main () -> i64 !io (apply-e (lambda ((n i64)) -> i64 (+ n 1)) 41))\n"
+    xif_u0_txt = ("XIF1\nT apply-e\nS apply-e 2 " + stub_ae + "\n")
+    sum_u0_e = xal_scan_summary(src_u0_e, al_len(src_u0_e), 1, "1111111111111111111111111111111111111111111111111111111111111111")
+    sum_u0_ioe = xal_scan_summary(src_u0_ioe, al_len(src_u0_ioe), 2, "2222222222222222222222222222222222222222222222222222222222222222")
+    sum_u1 = xal_scan_summary(src_u1, al_len(src_u1), 1, "3333333333333333333333333333333333333333333333333333333333333333")
+    cm_u0_e = xal_unpack_u64_map(al_at(sum_u0_e, 9))
+    cm_u0_ioe = xal_unpack_u64_map(al_at(sum_u0_ioe, 9))
+    rec_u0, perr = xal_xif_parse(xif_u0_txt)
+    if (al_truthy(perr) or
+        (not al_truthy(xal_xif_valid_stub_p("apply-e", stub_ae))) or
+        (not al_truthy(xal_xif_valid_stub_p("apply-e", stub_ae_io)))):
+        return "Self-test failed: XIF1 rejected apply-e effect-poly stub"
+    else:
+        imap = map_put(map_put({}, 0, rec_u0), 1, [None, None, None])
+        ictx = xal_xif_context(imap, 2, {})
+        xif_for_u1 = xal_xif_text_for(1, al_at(sum_u1, 5), al_at(sum_u1, 10), "", ictx)
+        ka1, ma1 = xal_iface_header_key(src_u0_e, "ae1")
+        ka2, ma2 = xal_iface_header_key(src_u0_e2, "ae2")
+        ka3, ma3 = xal_iface_header_key(src_u0_ioe, "ae3")
+        kn1, mn1 = xal_iface_header_key(src_u0_noret_e, "an1")
+        kn2, mn2 = xal_iface_header_key(src_u0_noret_ioe, "an2")
+        if (string_find(xif_for_u1, ("(xif-sig \"apply-e\" 2 " + stub_ae + ")"), 0) < 0):
+            return "Self-test failed: multi-unit XIF1 did not propagate apply-e effect-poly stub to caller unit"
+        elif (("apply-e" in cm_u0_e) or
+            (not al_num_eq(cm_u0_ioe.get("apply-e"), 1)) or
+            al_equal(al_at(sum_u0_e, 7), al_at(sum_u0_ioe, 7))):
+            return "Self-test failed: XSG8 cmask or decl-hash missed apply-e !e -> (!io !e) change"
+        elif (not (al_truthy(ma1) and al_truthy(ma2) and al_equal(ka1, ka2) and (not al_equal(ka1, "ae1")))):
+            return "Self-test failed: xal-iface-header-key changed on apply-e body-only edit"
+        elif ((not al_truthy(ma3)) or al_equal(ka1, ka3)):
+            return "Self-test failed: xal-iface-header-key missed apply-e !e -> (!io !e) invalidation"
+        elif ((not al_truthy(mn1)) or (not al_truthy(mn2)) or al_equal(kn1, kn2)):
+            return "Self-test failed: xal-iface-header-key missed no-ret apply-e !e -> (!io !e) invalidation"
+        else:
+            return None
 
 # Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7),
 # pruned local function tokens pull sibling type metas without pulling sibling sigs (B-R04), phase-2 gating skips

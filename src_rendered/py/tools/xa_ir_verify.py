@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 400 fns, 0 structs | 57 effectful]
+# [Alien pure view (python) | 400 fns, 0 structs | 60 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -171,11 +171,11 @@ def xav_neg_framed(name, noalloc, fn_name, nslots, *body):
     return [sym("xav-neg-case"), name, noalloc, [sym("list"), 0, fn_name], [sym("list"), 18, 5], [sym("list"), 1, 5, 4], [sym("list"), 20, nslots], [sym("list"), 18, 3], [sym("list"), 18, 14], [sym("list"), 18, 15], *body, [sym("list"), 2, 15, 5, -32], [sym("list"), 2, 14, 5, -24], [sym("list"), 2, 3, 5, -16], [sym("list"), 1, 4, 5], [sym("list"), 19, 5], [sym("list"), 21]]
 
 # Return a 2-value failure tuple for xav-bind-ok error-chaining.
-def xav_fail2(msg: str):
+def xav_fail2(msg: str) -> tuple[bool, str]:
     return (None, msg)
 
 # Return a 3-value failure tuple for xav-bind-ok error-chaining.
-def xav_fail3(msg: str):
+def xav_fail3(msg: str) -> tuple[bool, Any, str]:
     return (None, None, msg)
 
 # Write text to stdout without duplicating a trailing newline.
@@ -220,8 +220,9 @@ def xav_rev_append[A](rxs: list[A], tail_2: list[A]) -> list[A]:
 def xav_append_fast[A](xs: list[A], ys: list[A]) -> list[A]:
     return xav_rev_append(reverse(xs), ys)
 
-# Return true if every element of a list satisfies a checked predicate.
-def xav_list_all_p[A](pred: XaiPred[A], xs: list[A]) -> bool:
+# Return true if every element of a list satisfies an effect-polymorphic predicate.
+# !caps: !e
+def xav_list_all_p[A](pred: Callable[[A], bool], xs: list[A]) -> bool:
     if (xs is None):
         return True
     elif al_truthy(pred(head(xs))):
@@ -229,8 +230,9 @@ def xav_list_all_p[A](pred: XaiPred[A], xs: list[A]) -> bool:
     else:
         return None
 
-# Return true if any element of a list satisfies a checked predicate.
-def xav_list_any_p[A](pred: XaiPred[A], xs: list[A]) -> bool:
+# Return true if any element of a list satisfies an effect-polymorphic predicate.
+# !caps: !e
+def xav_list_any_p[A](pred: Callable[[A], bool], xs: list[A]) -> bool:
     if (xs is None):
         return None
     elif al_truthy(pred(head(xs))):
@@ -238,7 +240,8 @@ def xav_list_any_p[A](pred: XaiPred[A], xs: list[A]) -> bool:
     else:
         return xav_list_any_p(pred, tail(xs))
 
-# Left-fold a list using a checked accumulator step function.
+# Left-fold a list using an effect-polymorphic accumulator step function.
+# !caps: !e
 def xav_list_fold[A, B](f: Callable[[B, A], B], acc: B, xs: list[A]) -> B:
     if (xs is None):
         return acc
@@ -451,7 +454,7 @@ def xav_executable_p(path: str) -> bool:
 
 # Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
 # !caps: (!fs-ro !exec)
-def xav_resolve_tool(name: str):
+def xav_resolve_tool(name: str) -> str | None:
     if al_truthy(xav_executable_p(("/usr/bin/" + name))):
         return ("/usr/bin/" + name)
     elif al_truthy(xav_executable_p(("/bin/" + name))):
@@ -483,7 +486,7 @@ def xav_mktemp_dir() -> tuple[bool, str]:
 
 # Recursively delete an absolute scratch directory after verification completes.
 # !caps: !exec
-def xav_rm_rf(td):
+def xav_rm_rf(td: str | None):
     if ((not (td is None)) and (al_len(td) > 0) and al_num_eq(al_at(td, 0), 47)):
         return sys_exec(["/bin/rm", "-rf", "--", td], "")
     else:
@@ -491,7 +494,7 @@ def xav_rm_rf(td):
 
 # Run a subprocess via sys-exec and flag signal crashes or non-zero exits with truncated diagnostics.
 # !caps: !exec
-def xav_run_cmd(argv: XaiStrList, label: str):
+def xav_run_cmd(argv: XaiStrList, label: str) -> tuple[bool, str]:
     res = sys_exec(argv, "")
     rc = nth(0, res)
     out = nth(1, res)
@@ -712,7 +715,7 @@ def xav_scan_str_fast(s: str, start: int, n: int):
             return xav_scan_str_esc(s, bs, n, start, None)
 
 # Parse a short decimal integer slice directly into a fixnum without intermediate substrings.
-def xav_scan_fixnum(s: str, idx: int, end: int, acc: int):
+def xav_scan_fixnum(s: str, idx: int, end: int, acc: int) -> int | None:
     if (idx >= end):
         return acc
     else:
@@ -723,7 +726,7 @@ def xav_scan_fixnum(s: str, idx: int, end: int, acc: int):
             return None
 
 # Intern a symbol slice case-insensitively using a slice-keyed cache to avoid duplicate allocations.
-def xav_intern_sym(s: str, idx: int, end: int, symtab: XaiSymCache):
+def xav_intern_sym(s: str, idx: int, end: int, symtab: XaiSymCache) -> tuple[str, XaiSymCache]:
     sl = al_sub(s, idx, end)
     hit = symtab.get(sl)
     if al_truthy(hit):
@@ -734,7 +737,7 @@ def xav_intern_sym(s: str, idx: int, end: int, symtab: XaiSymCache):
         return (sy, map_put(symtab, sl, sy))
 
 # Decode an unquoted S-expression atom slice into a fixnum, bigint, nil, t, or interned symbol.
-def xav_parse_atom_slice(s: str, idx: int, end: int, symtab: XaiSymCache):
+def xav_parse_atom_slice(s: str, idx: int, end: int, symtab: XaiSymCache) -> tuple[Any, XaiSymCache]:
     nlen = al_wrap((end - idx))
     c0 = al_at(s, idx)
     if ((c0 >= 48) and (c0 <= 57)):
@@ -1434,7 +1437,7 @@ def xav_norm_callee_fn(lbl):
         return lbl
 
 # Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
-def xav_call_clobber_masks(lbl, rt_tbls: list[Any], fn_mv_min: XaiStrIntMap):
+def xav_call_clobber_masks(lbl, rt_tbls: list[Any], fn_mv_min: XaiStrIntMap) -> tuple[int, int, int, int]:
     rax_only = nth(1, rt_tbls)
     cca_set = nth(2, rt_tbls)
     xmm_pres = nth(3, rt_tbls)
@@ -1977,7 +1980,7 @@ def xav_min_tail_mv_loop(tcs: XaiStrList, cur: XaiStrIntMap, acc: int) -> int:
         return xav_min_tail_mv_loop(tail(tcs), cur, acc2)
 
 # Run one relaxation pass propagating minimum MV return counts across interprocedural tail calls.
-def xav_mv_fixpt_pass(names: XaiStrList, info: dict[str, tuple[int, XaiStrList]], cur: XaiStrIntMap, changed: bool):
+def xav_mv_fixpt_pass(names: XaiStrList, info: dict[str, tuple[int, XaiStrList]], cur: XaiStrIntMap, changed: bool) -> tuple[XaiStrIntMap, bool]:
     if (names is None):
         return (cur, changed)
     else:
@@ -6276,7 +6279,7 @@ def xav_air_init_fp_ty(ps: XaiStrPairList, m: XaiStrStrMap) -> XaiStrStrMap:
     return xav_list_fold((lambda acc, p: map_put(acc, head(p), tail(p))), m, ps)
 
 # Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms, rejecting dotted tails.
-def xav_air_scan_mod_items(items: Any, fns: list[Any], fn_eff_map: XaiStrSet):
+def xav_air_scan_mod_items(items: Any, fns: list[Any], fn_eff_map: XaiStrSet) -> tuple[bool, list[Any], XaiStrSet, str | None]:
     if (items is None):
         return (True, reverse(fns), fn_eff_map, None)
     elif (not pairp(items)):
@@ -6301,7 +6304,7 @@ def xav_air_scan_mod_items(items: Any, fns: list[Any], fn_eff_map: XaiStrSet):
             return xav_air_scan_mod_items(tail(items), fns, fn_eff_map)
 
 # Verify every AIR `(func ...)` form in a module against `fn-eff-map`, stopping on the first failure and counting verified functions.
-def xav_air_verify_fns_loop(fns: list[Any], fn_eff_map: XaiStrSet, cnt: int):
+def xav_air_verify_fns_loop(fns: list[Any], fn_eff_map: XaiStrSet, cnt: int) -> tuple[bool, str, int]:
     if (fns is None):
         return (True, "OK", cnt)
     else:
@@ -6855,7 +6858,7 @@ def xav_amir_st_eq_p(s1: list[Any], s2: list[Any]) -> bool:
     )
 
 # Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!
-def xav_amir_st_merge(old: list[Any], new: list[Any], fn_name: str, blk: int):
+def xav_amir_st_merge(old: list[Any], new: list[Any], fn_name: str, blk: int) -> tuple[bool, Any]:
     rsp1 = nth(0, old)
     rsp2 = nth(0, new)
     ns1 = nth(1, old)
@@ -8209,7 +8212,7 @@ def xav_verify_air_form(form):
 
 # Read, parse via try-parse-lisp, and verify an `.airdump` S-expression file using pre-built runtime tables.
 # !caps: (!fs-ro !try)
-def xav_verify_air_file_rt(air_path: str, rt_tbls: list[Any]):
+def xav_verify_air_file_rt(air_path: str, rt_tbls: list[Any]) -> tuple[bool, str, int, int, int]:
     if (not al_truthy(xav_file_exists_p(air_path))):
         return (None, ("AIR file not found: " + air_path), 0, 0, 0)
     else:
@@ -8229,7 +8232,7 @@ def xav_verify_air_file_rt(air_path: str, rt_tbls: list[Any]):
 
 # Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
 # !caps: (!fs-ro !try)
-def xav_verify_air_file(air_path: str):
+def xav_verify_air_file(air_path: str) -> tuple[bool, str, int, int, int]:
     return xav_verify_air_file_rt(air_path, xav_make_rt_tables())
 
 # Dump `-O2` AIR-H/AIR-L/MIR (running GC slot counts, xa-be-x64-gcd) for one source and verify it with pre-built
@@ -8794,7 +8797,7 @@ def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
 
 # Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.
 # !caps: (!fs !exec !try)
-def xav_st_run_one(job, comp: str, td: str, rt_tbls: list[Any], verbose):
+def xav_st_run_one(job, comp: str, td: str, rt_tbls: list[Any], verbose) -> list[Any]:
     kind = al_at(job, 0)
     tr = xa_try((lambda : xav_st_run_one_raw(job, comp, td, rt_tbls, verbose)))
     if (vecp(tr) and al_eq(al_at(tr, 0), sym("ok"))):
@@ -8833,7 +8836,7 @@ def xav_st_init_live(pids, m):
 
 # Deal the initial wave of self-test jobs to spawned worker actors, recording active job vectors and shutting down excess workers.
 # !caps: !actors
-def xav_st_dispatch_init(pids, jobs, pend: int, active):
+def xav_st_dispatch_init(pids: list[Pid], jobs: list[Any], pend: int, active: dict[Pid, list[Any]]) -> tuple[list[Any], int, dict[Pid, list[Any]]]:
     if (pids is None):
         return (jobs, pend, active)
     elif (jobs is None):

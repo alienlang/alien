@@ -11,11 +11,17 @@
   ;; Ordered list of strings for tool names, commands, and diagnostic messages.
   (type StrList (list str))
 
-  ;; Assertion or assembly-check result vector carrying pass status and details.
-  (type CheckRes (vec any))
+  ;; Subprocess compilation result tuple carrying exit code, stdout, and stderr.
+  (type CompileRes (tuple i64 str str))
+
+  ;; Assertion result tuple carrying pass status, label, and diagnostic message.
+  (type CheckRes (tuple bool str str))
 
   ;; Tagged file-read result pair: `(t . content)` on success, `(nil . err-msg)` on failure.
   (type ReadResult (pair bool str))
+
+  ;; Tagged assembly-check result pair: `(t . module-count)` on success, `(nil . err-msg)` on failure.
+  (type AsmCheckResult (pair bool any))
 
   ;; -------------------------------------------------------------------------
   ;; Internal string, sorting, and filesystem helpers (standalone, zero imports)
@@ -173,7 +179,7 @@
 
   ;; Read path under xa-try so permission or transient I/O errors return (nil . err-msg) instead of crashing.
   (def- try-read-file ((path str)) -> ReadResult (!fs-ro !try)
-    (let ((tr (xa-try (lambda () (read-file path)))))
+    (let ((tr (xa-try (lambda () -> str (read-file path)))))
       (if (eq (at tr 0) 'ok)
         (cons t (at tr 1))
         (cons nil (str (at tr 1))))))
@@ -217,7 +223,7 @@
       cur))
 
   ;; Locate the COMPILER_MODULES assignment line in Makefile lines and return its RHS value or nil.
-  (def- find-compiler-modules-rhs ((lines StrList))
+  (def- find-compiler-modules-rhs ((lines StrList)) -> (? str)
     (if (null lines)
       nil
       (let* ((ln (car lines))
@@ -267,7 +273,7 @@
                 (read-modules-loop repo-root (cdr mods) nil (cons (cdr rd) acc1)))))))))
 
   ;; Verify src/xa_compiler_all.aln equals the byte-exact concatenation of COMPILER_MODULES from Makefile (zero forks).
-  (def check-assembled (repo-root) -> (pair bool any) (!fs-ro !try)
+  (def check-assembled (repo-root) -> AsmCheckResult (!fs-ro !try)
     (if (not (valid-nonempty-str-p repo-root))
       (cons nil "check-assembled: invalid repo-root")
       (let ((mk-path (path-join repo-root "Makefile"))
@@ -311,7 +317,7 @@
   ;; -------------------------------------------------------------------------
 
   ;; Map a backend name ("elf", "air", "air-m4a", "air-m4b", "aarch64") and o2-p flag to its compiler entrypoint, or nil.
-  (def backend-entry (backend o2-p)
+  (def backend-entry (backend o2-p) -> (? str)
     (cond
       ((equal backend "elf")
        (if o2-p "xa-compile-to-elf-o2" "xa-compile-to-elf-packed"))
@@ -326,7 +332,7 @@
       (t nil)))
 
   ;; Compile src-path to out-elf with the given compiler binary, backend, and -O2 flag, returning #(rc stdout stderr).
-  (def compile-aln (compiler backend o2-p src-path out-elf) -> CheckRes !exec
+  (def compile-aln (compiler backend o2-p src-path out-elf) -> CompileRes !exec
     (let ((entry (backend-entry backend o2-p)))
       (cond
         ((null entry)
@@ -432,7 +438,7 @@
       idx))
 
   ;; Keep the rightmost missing-tool diagnostic, ignoring longer words such as "not foundry".
-  (def- extract-tool-from-line-loop ((s str) (pos i64) last-hit)
+  (def- extract-tool-from-line-loop ((s str) (pos i64) (last-hit (? str))) -> (? str)
     (let ((hit (string-find s " not found" pos)))
       (if (fx< hit 0)
         last-hit

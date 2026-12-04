@@ -206,12 +206,12 @@ export function xaStdIsQuoteForm(v: unknown): unknown {
   }
 }
 
-/** Splits a proper or improper list into (reversed-elements . final-tail) iteratively. */
-export function xaStdCollectList(cur: unknown, acc: unknown): unknown {
+/** Splits a proper or improper list into (values reversed-elements final-tail) iteratively. */
+export function xaStdCollectList(cur: unknown, acc: readonly unknown[]): [readonly unknown[], unknown] {
   if (pairp(cur)) {
     return xaStdCollectList(tail(cur), cons(head(cur), acc));
   } else {
-    return cons(acc, cur);
+    return [acc, cur];
   }
 }
 
@@ -235,9 +235,7 @@ export function xaStdFmtPair(item: unknown, stk: unknown, out: unknown, lp: unkn
   if (al_truthy(xaStdIsQuoteForm(item))) {
     return xaStdFmtLoop(cons(cons(1n, nth(1n, item)), stk), cons("'", out), lp, rp);
   } else {
-    const col = xaStdCollectList(item, null);
-    const relems = head(col);
-    const tail_2 = tail(col);
+    const [relems, tail_2]: [readonly unknown[], unknown] = xaStdCollectList(item, null);
     const s1 = cons(cons(0n, rp), stk);
     const s2 = xaStdFmtPairTail(tail_2, s1);
     const s3 = xaStdPushRevElems(relems, s2);
@@ -567,37 +565,37 @@ export function xaStdScanRun(s: unknown, idx: unknown, n: unknown, term: unknown
   }
 }
 
-/** Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated. */
-export function xaStdScanStr(s: unknown, idx: unknown, n: unknown, acc: unknown, term: unknown): unknown {
+/** Scans a delimited string (34) or |symbol| (124) into (values next-idx text), or (values nil msg) if unterminated. */
+export function xaStdScanStr(s: string, idx: bigint, n: bigint, acc: readonly unknown[], term: bigint): [bigint | null, string] {
   const e = xaStdScanRun(s, idx, n, term);
   const acc2 = ((e > idx) ? cons(al_sub(s, idx, e), acc) : acc);
   if (((e + 1n) >= n)) {
     if (((e < n) && al_equal(al_at(s, e), term))) {
-      return cons((e + 1n), xaStdJoinRev(acc2));
+      return [(e + 1n), xaStdJoinRev(acc2)];
     } else {
-      return cons(null, (al_equal(term, 34n) ? "Unterminated string literal" : "Unterminated |symbol|"));
+      return [null, (al_equal(term, 34n) ? "Unterminated string literal" : "Unterminated |symbol|")];
     }
   } else if (al_equal(al_at(s, e), term)) {
-    return cons((e + 1n), xaStdJoinRev(acc2));
+    return [(e + 1n), xaStdJoinRev(acc2)];
   } else {
     return xaStdScanStrEsc(s, e, n, acc2, term);
   }
 }
 
 /** Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning. */
-export function xaStdScanStrEsc(s: unknown, idx: unknown, n: unknown, acc: unknown, term: unknown): unknown {
+export function xaStdScanStrEsc(s: string, idx: bigint, n: bigint, acc: readonly unknown[], term: bigint): [bigint | null, string] {
   const nxtch = stringRef(s, (idx + 1n));
   const rep = xaStdUnesc(nxtch);
   return xaStdScanStr(s, (idx + 2n), n, cons(rep, acc), term);
 }
 
 /** Slices one delimited token with no temporary chunk list on the common unescaped path. */
-export function xaStdReadDelimited(s: unknown, idx: unknown, n: unknown, term: unknown): unknown {
+export function xaStdReadDelimited(s: string, idx: bigint, n: bigint, term: bigint): [bigint | null, string] {
   const end = xaStdScanRun(s, idx, n, term);
   if ((end >= n)) {
     return xaStdUnclosedToken(term);
   } else if ((al_at(s, end) === term)) {
-    return cons(al_wrap((end + 1n)), al_sub(s, idx, end));
+    return [al_wrap((end + 1n)), al_sub(s, idx, end)];
   } else if ((al_wrap((end + 1n)) >= n)) {
     return xaStdUnclosedToken(term);
   } else {
@@ -606,17 +604,17 @@ export function xaStdReadDelimited(s: unknown, idx: unknown, n: unknown, term: u
 }
 
 /** Reads one string token, preserving its case and bytes. */
-export function xaStdTokStr(s: unknown, idx: unknown, n: unknown): unknown {
+export function xaStdTokStr(s: string, idx: bigint, n: bigint): [bigint | null, string] {
   return xaStdReadDelimited(s, idx, n, 34n);
 }
 
 /** Reads one bar symbol token; the caller interns the text after a successful read. */
-export function xaStdTokBar(s: unknown, idx: unknown, n: unknown): unknown {
+export function xaStdTokBar(s: string, idx: bigint, n: bigint): [bigint | null, string] {
   return xaStdReadDelimited(s, idx, n, 124n);
 }
 
 /** Advances from the start of a comment's body to EOF or the next line. */
-export function xaStdTokComment(s: unknown, idx: unknown, n: unknown): unknown {
+export function xaStdTokComment(s: string, idx: bigint, n: bigint): bigint {
   const end = xaStdSkipComment(s, idx, n);
   if ((end < n)) {
     return al_wrap((end + 1n));
@@ -626,15 +624,15 @@ export function xaStdTokComment(s: unknown, idx: unknown, n: unknown): unknown {
 }
 
 /** Selects the same diagnostic at EOF whether or not the token contained escapes. */
-export function xaStdUnclosedToken(term: unknown): unknown {
-  return cons(null, ((term === 34n) ? "Unterminated string literal" : "Unterminated |symbol|"));
+export function xaStdUnclosedToken(term: bigint): [bigint | null, string] {
+  return [null, ((term === 34n) ? "Unterminated string literal" : "Unterminated |symbol|")];
 }
 
 /**
  * Checks the suffix for lexical errors, which take precedence over an earlier structural error.
  * Kept under the tokenizer's name so an older compiler can bootstrap this stdlib.
  */
-export function xaStdTokLoop(s: unknown, idx: unknown, n: unknown, msg: unknown): unknown {
+export function xaStdTokLoop(s: string, idx: bigint, n: bigint, msg: string): [string, unknown] {
   if ((idx >= n)) {
     return [sym("err"), msg];
   } else {
@@ -643,11 +641,11 @@ export function xaStdTokLoop(s: unknown, idx: unknown, n: unknown, msg: unknown)
     if ((cc === 59n)) {
       return xaStdTokLoop(s, xaStdSkipComment(s, next, n), n, msg);
     } else if (((cc === 34n) || (cc === 124n))) {
-      const tok = xaStdReadDelimited(s, next, n, cc);
-      if ((head(tok) === null)) {
-        return [sym("err"), tail(tok)];
+      const [nidx, sv]: [bigint | null, string] = xaStdReadDelimited(s, next, n, cc);
+      if ((nidx === null)) {
+        return [sym("err"), sv];
       } else {
-        return xaStdTokLoop(s, head(tok), n, msg);
+        return xaStdTokLoop(s, nidx, n, msg);
       }
     } else if (((cc === 44n) && (next < n) && (al_at(s, next) === 64n))) {
       return xaStdTokLoop(s, al_wrap((next + 1n)), n, msg);
@@ -834,12 +832,12 @@ export function xaStdCloseList(ritems: unknown): unknown {
 }
 
 /** Closes a vector after the caller has rejected dotted-pair syntax. */
-export function xaStdCloseVec(items: unknown): unknown {
+export function xaStdCloseVec(items: readonly unknown[]): unknown {
   return vec(...(xaStdFixDots(items, null)));
 }
 
 /** Constructs the active frame's value after its delimiter and prefixes have been checked. */
-export function xaStdCloseFrame(kind: unknown, items: unknown): unknown {
+export function xaStdCloseFrame(kind: bigint, items: readonly unknown[]): unknown {
   if ((kind === 2n)) {
     return xaStdCloseVec(items);
   } else {
@@ -848,7 +846,7 @@ export function xaStdCloseFrame(kind: unknown, items: unknown): unknown {
 }
 
 /** Finalizes the top-level frame or reports an unmatched opening delimiter or prefix. */
-export function xaStdParseEnd(items: unknown, pfx: unknown, parents: unknown): unknown {
+export function xaStdParseEnd(items: unknown, pfx: unknown, parents: unknown): [string, unknown] {
   if (((!(parents === null)) || (!(pfx === null)))) {
     return [sym("err"), "Unclosed '(' or '#(' or dangling quote"];
   } else {
@@ -857,13 +855,13 @@ export function xaStdParseEnd(items: unknown, pfx: unknown, parents: unknown): u
 }
 
 /** Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame. */
-export function xaStdAttach(val: unknown, s: unknown, idx: unknown, n: unknown, items: unknown, pfx: unknown, kind: unknown, parents: unknown): unknown {
+export function xaStdAttach(val: unknown, s: string, idx: bigint, n: bigint, items: unknown, pfx: unknown, kind: bigint, parents: unknown): [string, unknown] {
   const v = ((pfx === null) ? val : xaStdWrapQuotes(xaStdUndot(val), pfx));
   return xaStdParseLoop(s, idx, n, cons(v, items), null, kind, parents);
 }
 
 /** Closes the active frame, restoring the suspended list, prefixes, and delimiter kind. */
-export function xaStdParseRparen(s: unknown, idx: unknown, n: unknown, items: unknown, pfx: unknown, kind: unknown, parents: unknown): unknown {
+export function xaStdParseRparen(s: string, idx: bigint, n: bigint, items: unknown, pfx: unknown, kind: bigint, parents: unknown): [string, unknown] {
   if ((parents === null)) {
     return xaStdTokLoop(s, idx, n, "Unexpected ')'");
   } else if ((!(pfx === null))) {
@@ -879,17 +877,17 @@ export function xaStdParseRparen(s: unknown, idx: unknown, n: unknown, items: un
 }
 
 /** Reads an escaped string or symbol, interning only the latter, and resumes at the next byte. */
-export function xaStdParseDelimited(s: unknown, idx: unknown, n: unknown, items: unknown, pfx: unknown, kind: unknown, parents: unknown, cc: unknown): unknown {
-  const tok = ((cc === 124n) ? xaStdTokBar(s, idx, n) : xaStdTokStr(s, idx, n));
-  if ((head(tok) === null)) {
-    return [sym("err"), tail(tok)];
+export function xaStdParseDelimited(s: string, idx: bigint, n: bigint, items: unknown, pfx: unknown, kind: bigint, parents: unknown, cc: bigint): [string, unknown] {
+  const [nidx, sv]: [bigint | null, string] = xaStdReadDelimited(s, idx, n, cc);
+  if ((nidx === null)) {
+    return [sym("err"), sv];
   } else {
-    return xaStdAttach(((cc === 124n) ? stringToSymbol(tail(tok)) : tail(tok)), s, head(tok), n, items, pfx, kind, parents);
+    return xaStdAttach(((cc === 124n) ? stringToSymbol(sv) : sv), s, nidx, n, items, pfx, kind, parents);
   }
 }
 
 /** Reads directly into reversed frame elements instead of building and then walking a token list. */
-export function xaStdParseLoop(s: unknown, idx: unknown, n: unknown, items: unknown, pfx: unknown, kind: unknown, parents: unknown): unknown {
+export function xaStdParseLoop(s: string, idx: bigint, n: bigint, items: unknown, pfx: unknown, kind: bigint, parents: unknown): [string, unknown] {
   if ((idx >= n)) {
     return xaStdParseEnd(items, pfx, parents);
   } else {
@@ -927,14 +925,14 @@ export function xaStdParseLoop(s: unknown, idx: unknown, n: unknown, items: unkn
 }
 
 /** Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg). */
-export function xaStdParseLispTry(src: unknown): unknown {
+export function xaStdParseLispTry(src: unknown): [string, unknown] {
   const n = al_len(src);
   const start = (((n >= 2n) && al_truthy(stringEqAt(src, 0n, "#!"))) ? xaStdTokComment(src, 2n, n) : 0n);
   return xaStdParseLoop(src, start, n, null, null, 0n, null);
 }
 
 /** Tail-recursive Lisp reader that raises the shared reader's syntax diagnostic. */
-export function xaStdParseLisp(src: unknown): unknown {
+export function xaStdParseLisp(src: unknown): readonly unknown[] {
   const r = xaStdParseLispTry(src);
   if (al_eq(al_vec_ref(r, 0n), sym("ok"))) {
     return al_vec_ref(r, 1n);
@@ -1073,11 +1071,11 @@ export function xaStdBitlen(n: unknown, acc: unknown, p64: unknown): unknown {
 }
 
 /** Scales an exact ratio (num/den) by 2^k, shifting numerator for k >= 0 or denominator for k < 0. */
-export function xaStdNdScaled(num: unknown, den: unknown, k: unknown): unknown {
+export function xaStdNdScaled(num: unknown, den: unknown, k: bigint): [unknown, unknown] {
   if ((k >= 0n)) {
-    return cons((num * xaStdPow(2n, k, 1n)), den);
+    return [(num * xaStdPow(2n, k, 1n)), den];
   } else {
-    return cons(num, (den * xaStdPow(2n, (0n - k), 1n)));
+    return [num, (den * xaStdPow(2n, (0n - k), 1n))];
   }
 }
 
@@ -1107,10 +1105,8 @@ export function xaStdF64Build(q: unknown, k: unknown, neg: unknown): unknown {
 }
 
 /** Rounds exact scaled ratio (num/den)*2^k via IEEE-754 nearest-even before assembling the f64. */
-export function xaStdF64Round(num: unknown, den: unknown, k: unknown, neg: unknown): unknown {
-  const nd = xaStdNdScaled(num, den, k);
-  const nn = head(nd);
-  const dd = tail(nd);
+export function xaStdF64Round(num: unknown, den: unknown, k: bigint, neg: unknown): unknown {
+  const [nn, dd] = xaStdNdScaled(num, den, k);
   const q = al_div(nn, dd);
   const r2 = (al_mod(nn, dd) * 2n);
   return xaStdF64Build(((r2 > dd) ? (q + 1n) : ((r2 < dd) ? q : (al_equal(al_mod(q, 2n), 1n) ? (q + 1n) : q))), k, neg);
@@ -1120,8 +1116,8 @@ export function xaStdF64Round(num: unknown, den: unknown, k: unknown, neg: unkno
 export function xaStdF64FromRatio(num: unknown, den: unknown, neg: unknown): unknown {
   const p64 = xaStdPow(2n, 64n, 1n);
   const k0 = (52n - (xaStdBitlen(num, 0n, p64) - xaStdBitlen(den, 0n, p64)));
-  const nd = xaStdNdScaled(num, den, k0);
-  const k1 = ((al_div(head(nd), tail(nd)) < 4503599627370496n) ? (k0 + 1n) : k0);
+  const [nn, dd] = xaStdNdScaled(num, den, k0);
+  const k1 = ((al_div(nn, dd) < 4503599627370496n) ? (k0 + 1n) : k0);
   return xaStdF64Round(num, den, ((k1 > 1074n) ? 1074n : k1), neg);
 }
 

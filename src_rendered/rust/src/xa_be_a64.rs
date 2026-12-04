@@ -25281,9 +25281,10 @@ pub fn xa_be_a64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     let uforms = xa_expand_user_macros(forms);
     let mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p(vec![uforms]));
     let no_tc = xa_cli_no_typecheck_p();
+    let strict_tc = xa_cli_strict_types_p();
     let mod0a = xa_cmod_new();
-    let mod0 = if al_truthy(no_tc) {
-        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)])
+    let mod0 = if (al_truthy(no_tc) || al_truthy(strict_tc)) {
+        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
     } else {
         mod0a
     };
@@ -25314,7 +25315,11 @@ pub fn xa_be_a64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
     let _nstd = xa_sb_check_no_std_redef(expanded);
     let pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded);
     let cspec = xa_sandbox_caps_spec(caps);
-    let cf = xa_cflags_with_no_tc(vec![None, cspec, true], xa_cli_no_typecheck_direct_p());
+    let cf = xa_cflags_with_tc(
+        vec![None, cspec, true],
+        xa_cli_no_typecheck_direct_p(),
+        xa_cli_strict_types_direct_p()
+    );
     let mod0a = xa_cmod_new();
     let mod0 = xa_cmod_upd(mod0a, _pure, true, _o2, vec![None, None, None, cf]);
     let mod1 = xa_scan_top_loop(pforms, mod0);

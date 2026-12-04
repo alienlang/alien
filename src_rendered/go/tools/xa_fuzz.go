@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 121 fns, 0 structs | 30 effectful]
+// [Alien pure view (go) | 122 fns, 0 structs | 32 effectful]
 // effects: sys-exec=8, spawn=1
 package alien
 
@@ -220,19 +220,34 @@ type XafzOkStr = struct{ Head bool; Tail string }
 // Success/failure status paired with an optional payload or diagnostic value.
 type XafzOkAny = struct{ Head bool; Tail any }
 
-// List of actor pool job descriptors or curated regression case tuples.
+// List of actor pool job descriptors.
 type XafzJobList = [][]any
+
+// Curated self-test case descriptor #(mode name src).
+type XafzCuratedCase = []any
+
+// List of curated self-test case descriptors.
+type XafzCuratedList = []XafzCuratedCase
+
+// Active-worker job metadata #(idx case-id).
+type XafzJobMetaT = []any
+
+// Settled worker result #(idx case-id err-or-nil tier2-cnt jit-eval-cnt).
+type XafzWorkerRes = []any
+
+// Stored pool result #(case-id err-or-nil tier2-cnt jit-eval-cnt).
+type XafzPoolRes = []any
 
 // List of worker actor process IDs in the bounded parallel pool.
 type XafzPidList = []AlPid
 
 // Map from worker actor PID to active job metadata.
-type XafzActiveMap = map[AlPid][]any
+type XafzActiveMap = map[AlPid]XafzJobMetaT
 
 // Map from deterministic job index to settled worker result tuple.
-type XafzPoolResMap = map[int64][]any
+type XafzPoolResMap = map[int64]XafzPoolRes
 
-// Predicate over an ASCII byte code for string scanning helpers.
+// Pure predicate over an ASCII byte code for string scanning helpers.
 type XafzBytePred = func(int64) bool
 
 // Check whether a byte code is ASCII whitespace (space, tab, LF, CR).
@@ -245,8 +260,9 @@ func xafIsNl(cc int64) bool {
 	return ((cc == 10) || (cc == 13))
 }
 
-// Advance from idx up to n while ASCII bytes satisfy the given byte predicate.
-func xafScanLeftWhile(s string, idx int64, n int64, pred XafzBytePred) int64 {
+// Advance from idx up to n while ASCII bytes satisfy the given effect-polymorphic byte predicate.
+// !caps: !e
+func xafScanLeftWhile(s string, idx int64, n int64, pred func(int64) bool) int64 {
 	if (idx >= n) {
 		return n
 	} else if alTruthy(pred(alAt(s, idx))) {
@@ -256,8 +272,9 @@ func xafScanLeftWhile(s string, idx int64, n int64, pred XafzBytePred) int64 {
 	}
 }
 
-// Retreat from end down to lo while preceding ASCII bytes satisfy the given byte predicate.
-func xafScanRightWhile(s string, end int64, lo int64, pred XafzBytePred) int64 {
+// Retreat from end down to lo while preceding ASCII bytes satisfy the given effect-polymorphic byte predicate.
+// !caps: !e
+func xafScanRightWhile(s string, end int64, lo int64, pred func(int64) bool) int64 {
 	if (end <= lo) {
 		return lo
 	} else if alTruthy(pred(alAt(s, alWrap((end - 1))))) {
@@ -375,7 +392,7 @@ func xafNthListOr[A any](xs []A, idx int64, default_ A) A {
 }
 
 // Return the element at a zero-based index in a list, or nil if out of range.
-func xafNthList[A any](xs []A, idx int64) any {
+func xafNthList[A any](xs []A, idx int64) *A {
 	if (xs == nil) {
 		return nil
 	} else if (idx <= 0) {
@@ -419,7 +436,7 @@ func xafFilterFixVars(vars XafzVarList, seen XafzStrList, acc XafzVarList) XafzV
 }
 
 // Step the deterministic 32-bit Xorshift PRNG (seeding 0 to a nonzero default) and return state + 31-bit value.
-func xafRngNext(seed int64) (any, any) {
+func xafRngNext(seed int64) (int64, int64) {
 	s0 := (seed & 4294967295)
 	s1 := func() any { if (s0 == 0) { return 2463534242 }; return s0 }()
 	x1 := ((s1 ^ alWrap(alShl(s1, 13))) & 4294967295)
@@ -429,13 +446,20 @@ func xafRngNext(seed int64) (any, any) {
 }
 
 // Sample a uniform integer in [0, n) from the pure Xorshift32 PRNG stream.
-func xafRngRange(seed int64, n int64) (any, any) {
+func xafRngRange(seed int64, n int64) (int64, int64) {
 	s2, r := xafRngNext(seed)
 	return s2, func() any { if (n <= 0) { return 0 }; return alMod(r, n) }()
 }
 
+// Select a random element from a list using the pure PRNG stream, returning default if empty.
+func xafRngPickOr[A any](seed int64, xs []A, default_ A) (int64, A) {
+	n := xafListLen(xs)
+	s2, idx := xafRngRange(seed, n)
+	return s2, xafNthListOr(xs, idx, default_)
+}
+
 // Select a random element from a list using the pure PRNG stream.
-func xafRngPick[A any](seed int64, xs []A) (any, any) {
+func xafRngPick[A any](seed int64, xs []A) (int64, *A) {
 	n := xafListLen(xs)
 	s2, idx := xafRngRange(seed, n)
 	return s2, xafNthList(xs, idx)
@@ -493,21 +517,21 @@ func xafShiftAmtPool() XafzStrList {
 }
 
 // Generate an integer expression leaf, picking an in-scope variable 50% of the time or a boundary constant.
-func xafGenIntLeaf(seed int64, vars XafzVarList, fixOnly bool) (any, any) {
+func xafGenIntLeaf(seed int64, vars XafzVarList, fixOnly bool) (int64, string) {
 	pool := func() any { if alTruthy(fixOnly) { return xafFilterFixVars(vars, nil, nil) }; return vars }()
 	s2, k := xafRngRange(seed, 4)
 	if ((!(pool == nil)) && (k < 2)) {
 		s3, ent := xafRngPick(s2, pool)
-		return s3, alHead(ent)
+		return s3, func() any { if (!(ent == nil)) { return alHead(ent) }; return "0" }()
 	} else {
-		return xafRngPick(s2, xafIntBoundaryPool())
+		return xafRngPickOr(s2, xafIntBoundaryPool(), "0")
 	}
 }
 
 // Note: xa_lean.aln xal-fix61-expr-p accepts constants, fix-marked vars,
 // fx* binary/unary ops, and (if ...) of fix61 exprs (never let/let*/cond/case inside fx args).
 // Recursively synthesize a random integer/fixnum S-expression with arithmetic, div/mod, bitwise, shifts, unary -, cond, case, let, and shadowing let*.
-func xafGenIntExpr(seed int64, depth int64, vars XafzVarList, vid int64, fixOnly bool) (any, any, any) {
+func xafGenIntExpr(seed int64, depth int64, vars XafzVarList, vid int64, fixOnly bool) (int64, int64, string) {
 	if (depth <= 0) {
 		s2, leaf := xafGenIntLeaf(seed, vars, fixOnly)
 		return s2, vid, leaf
@@ -548,7 +572,7 @@ func xafGenIntExpr(seed int64, depth int64, vars XafzVarList, vid int64, fixOnly
 			op := func() any { if (shDir == 0) { return "fxshl" }; return "fxshr" }()
 			s5, v2, e1 := xafGenIntExpr(s4, alWrap((depth - 1)), vars, vid, true)
 			if (dynR == 0) {
-				s6, amt := xafRngPick(s5, xafShiftAmtPool())
+				s6, amt := xafRngPickOr(s5, xafShiftAmtPool(), "0")
 				return s6, v2, alCat("(", op, " ", e1, " ", amt, ")")
 			} else {
 				s6, leaf := xafGenIntLeaf(s5, vars, true)
@@ -630,9 +654,9 @@ func xafGenIntExpr(seed int64, depth int64, vars XafzVarList, vid int64, fixOnly
 }
 
 // Synthesize a full typed integer/fixnum fuzz program (f-rec + f-help + fuzz-main) compatible with Lean 4 and AIR-eval oracles.
-func xafGenIntProg(seed int64) (any, any) {
+func xafGenIntProg(seed int64) (int64, string) {
 	hvars := []any{alCons("a", true), alCons("b", true)}
-	s1, rk := xafRngPick(seed, []any{"1", "2", "3", "5", "7"})
+	s1, rk := xafRngPickOr(seed, []any{"1", "2", "3", "5", "7"}, "1")
 	s2, rnRaw := xafRngRange(s1, 8)
 	s3, rinitRaw := xafRngRange(s2, 11)
 	s4, v1, hbody := xafGenIntExpr(s3, 2, hvars, 0, nil)
@@ -653,13 +677,13 @@ func xafGenIntProg(seed int64) (any, any) {
 }
 
 // Recursively synthesize a random FTree ADT literal up to the requested nesting depth.
-func xafGenFtree(seed int64, depth int64) (any, any) {
+func xafGenFtree(seed int64, depth int64) (int64, string) {
 	if (depth <= 0) {
 		s2, kind := xafRngRange(seed, 3)
 		if (kind == 0) {
 			return s2, "(FZero)"
 		} else {
-			s3, c := xafRngPick(s2, xafSmallIntPool())
+			s3, c := xafRngPickOr(s2, xafSmallIntPool(), "0")
 			return s3, alCat("(FLeaf ", c, ")")
 		}
 	} else {
@@ -667,7 +691,7 @@ func xafGenFtree(seed int64, depth int64) (any, any) {
 		if (kind == 0) {
 			return s2, "(FZero)"
 		} else if (kind == 1) {
-			s3, c := xafRngPick(s2, xafSmallIntPool())
+			s3, c := xafRngPickOr(s2, xafSmallIntPool(), "0")
 			return s3, alCat("(FLeaf ", c, ")")
 		} else {
 			s3, l := xafGenFtree(s2, alWrap((depth - 1)))
@@ -678,11 +702,11 @@ func xafGenFtree(seed int64, depth int64) (any, any) {
 }
 
 // Synthesize an ADT/struct/nested-match fuzz program exercising FTree constructors, FPair updates, and wildcards.
-func xafGenAdtProg(seed int64) (any, any) {
-	s2, w1 := xafRngPick(seed, xafSmallIntPool())
-	s3, w2 := xafRngPick(s2, xafSmallIntPool())
-	s4, w3 := xafRngPick(s3, xafSmallIntPool())
-	s5, w4 := xafRngPick(s4, xafSmallIntPool())
+func xafGenAdtProg(seed int64) (int64, string) {
+	s2, w1 := xafRngPickOr(seed, xafSmallIntPool(), "0")
+	s3, w2 := xafRngPickOr(s2, xafSmallIntPool(), "0")
+	s4, w3 := xafRngPickOr(s3, xafSmallIntPool(), "0")
+	s5, w4 := xafRngPickOr(s4, xafSmallIntPool(), "0")
 	s6, t1 := xafGenFtree(s5, 3)
 	s7, t2 := xafGenFtree(s6, 2)
 	s8, wildKind := xafRngRange(s7, 2)
@@ -721,12 +745,12 @@ func xafGenAdtProg(seed int64) (any, any) {
 
 // Synthesize a -O2 stress program covering lexical shadowing, closure capture, FBIP vector loops, aliasing, real XMM/GPR LICM hoisting, and LICM hygiene bailout.
 // Avoids reserved __xa_licm_0 naming when generating programs destined for the JIT batch harness.
-func xafGenO2StressProgEx(seed int64, forJit bool) (any, any) {
+func xafGenO2StressProgEx(seed int64, forJit bool) (int64, string) {
 	s2, nRaw := xafRngRange(seed, 20)
 	s3, itRaw := xafRngRange(s2, 35)
-	s4, k1 := xafRngPick(s3, xafSmallIntPool())
-	s5, k2 := xafRngPick(s4, xafSmallIntPool())
-	s6, k3 := xafRngPick(s5, xafSmallIntPool())
+	s4, k1 := xafRngPickOr(s3, xafSmallIntPool(), "0")
+	s5, k2 := xafRngPickOr(s4, xafSmallIntPool(), "0")
+	s6, k3 := xafRngPickOr(s5, xafSmallIntPool(), "0")
 	s7, licmN := xafRngRange(s6, 15)
 	vlen := alWrap((8 + nRaw))
 	iters := alWrap((12 + itRaw))
@@ -788,7 +812,7 @@ func xafGenO2StressProgEx(seed int64, forJit bool) (any, any) {
 }
 
 // Synthesize the default AOT -O2 stress program (including __xa_licm_0 collision testing).
-func xafGenO2StressProg(seed int64) any {
+func xafGenO2StressProg(seed int64) (int64, string) {
 	return xafGenO2StressProgEx(seed, nil)
 }
 
@@ -803,9 +827,9 @@ func xafAdvBadPool() XafzStrList {
 }
 
 // Synthesize one adversarial xa-try check probing OOB indexing or wrong-type string/vector operations.
-func xafAdvPickOne(seed int64, idx int64) (any, any) {
-	s2, oob := xafRngPick(seed, xafAdvOobPool())
-	s3, bad := xafRngPick(s2, xafAdvBadPool())
+func xafAdvPickOne(seed int64, idx int64) (int64, string) {
+	s2, oob := xafRngPickOr(seed, xafAdvOobPool(), "1000")
+	s3, bad := xafRngPickOr(s2, xafAdvBadPool(), "0")
 	s4, kind := xafRngRange(s3, 14)
 	expr := func() any {
 		__xar_case_k := kind
@@ -844,7 +868,7 @@ func xafAdvPickOne(seed int64, idx int64) (any, any) {
 }
 
 // Generate a list of k adversarial safety check expressions for a single fuzz program.
-func xafAdvGenList(seed int64, k int64, acc XafzStrList) (any, any) {
+func xafAdvGenList(seed int64, k int64, acc XafzStrList) (int64, XafzStrList) {
 	if (k <= 0) {
 		return seed, reverse(acc)
 	} else {
@@ -854,7 +878,7 @@ func xafAdvGenList(seed int64, k int64, acc XafzStrList) (any, any) {
 }
 
 // Synthesize a !try adversarial safety program pairing mandatory core probes with randomized OOB/type checks.
-func xafGenAdvProg(seed int64) (any, any) {
+func xafGenAdvProg(seed int64) (int64, string) {
 	s2, checks := xafAdvGenList(seed, 7, nil)
 	allChks := alCons("(adv-err-p (xa-try (lambda () (string-length (adv-dyn 0)))))", alCons("(adv-err-p (xa-try (lambda () (char-code (adv-dyn 0)))))", alCons("(adv-err-p (xa-try (lambda () (symbol-to-string (adv-dyn 0)))))", alCons("(adv-err-p (xa-try (lambda () (string-to-number (adv-dyn 0)))))", checks))))
 	src := stringJoin(
@@ -913,19 +937,19 @@ func xafIntKeyPoolB() XafzStrList {
 }
 
 // Synthesize a comprehensive stress program targeting builtin shadowing, closures, multi-values, HAMT maps, f64->int BigInt, and GC64K TCO.
-func xafGenJitStressProg(seed int64) (any, any) {
-	s1, k1 := xafRngPick(seed, xafSmallIntPool())
-	s2, k2 := xafRngPick(s1, xafSmallIntPool())
-	s3, k3 := xafRngPick(s2, xafSmallIntPool())
-	s4, c1 := xafRngPick(s3, xafSmallCoefPool())
-	s5, c2 := xafRngPick(s4, xafSmallCoefPool())
-	s6, c3 := xafRngPick(s5, xafSmallCoefPool())
-	s7, sk1 := xafRngPick(s6, xafStrKeyPoolA())
-	s8, sk2 := xafRngPick(s7, xafStrKeyPoolB())
-	s9, sk3 := xafRngPick(s8, xafStrKeyPoolC())
-	s10, ik1 := xafRngPick(s9, xafIntKeyPoolA())
-	s11, ik2 := xafRngPick(s10, xafIntKeyPoolB())
-	s12, bigMul := xafRngPick(s11, xafBigF64MulPool())
+func xafGenJitStressProg(seed int64) (int64, string) {
+	s1, k1 := xafRngPickOr(seed, xafSmallIntPool(), "0")
+	s2, k2 := xafRngPickOr(s1, xafSmallIntPool(), "0")
+	s3, k3 := xafRngPickOr(s2, xafSmallIntPool(), "0")
+	s4, c1 := xafRngPickOr(s3, xafSmallCoefPool(), "2")
+	s5, c2 := xafRngPickOr(s4, xafSmallCoefPool(), "2")
+	s6, c3 := xafRngPickOr(s5, xafSmallCoefPool(), "2")
+	s7, sk1 := xafRngPickOr(s6, xafStrKeyPoolA(), "\"ka\"")
+	s8, sk2 := xafRngPickOr(s7, xafStrKeyPoolB(), "\"kb\"")
+	s9, sk3 := xafRngPickOr(s8, xafStrKeyPoolC(), "\"kc\"")
+	s10, ik1 := xafRngPickOr(s9, xafIntKeyPoolA(), "-7")
+	s11, ik2 := xafRngPickOr(s10, xafIntKeyPoolB(), "77")
+	s12, bigMul := xafRngPickOr(s11, xafBigF64MulPool(), "1500000000")
 	s13, mvRaw := xafRngRange(s12, 12)
 	s14, itRaw := xafRngRange(s13, 141)
 	s15, topShKind := xafRngRange(s14, 2)
@@ -995,7 +1019,7 @@ func xafGenJitStressProg(seed int64) (any, any) {
 }
 
 // Synthesize a randomized Wave-2 fuzz program covering module/import, generic data/struct, !unique, contracts, match :when/or, defmacro, packed vectors, f64 NaN/Inf, catch-return, and !actors.
-func xafGenWave2Prog(seed int64) (any, any) {
+func xafGenWave2Prog(seed int64) (int64, string) {
 	s1, k1Raw := xafRngRange(seed, 25)
 	s2, k2Raw := xafRngRange(s1, 20)
 	s3, bvRaw := xafRngRange(s2, 30)
@@ -1089,7 +1113,7 @@ func xafGenWave2Prog(seed int64) (any, any) {
 }
 
 // Return the 6 deterministic curated regression programs run under --self-test across all generator families.
-func xafCuratedCases() XafzJobList {
+func xafCuratedCases() XafzCuratedList {
 	return []any{
 		[]any{
 			0,
@@ -1310,12 +1334,12 @@ func xafCuratedCases() XafzJobList {
 
 // Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
 // !caps: (!fs-ro !exec)
-func xafResolveLean(explicit any) any {
+func xafResolveLean(explicit *string) *string {
 	if (!(explicit == nil)) {
 		if alTruthy(xafExecutableP(explicit)) {
 			return explicit
 		} else {
-			return nil
+			panic("non-exhaustive")
 		}
 	} else {
 		shCmd := "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\"; then printf '%s' \"$c\"; exit 0; fi; done ;; esac ;; esac; p=$(command -v lean 2>/dev/null || true); case \"$p\" in /*) if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; fi ;; esac"
@@ -1335,17 +1359,17 @@ func xafResolveLean(explicit any) any {
 
 // Execute a subprocess and classify exit codes into ok output, normal failure, or signal crash diagnostics.
 // !caps: !exec
-func xafRunCmd(argv XafzStrList, label string) any {
+func xafRunCmd(argv XafzStrList, label string) (bool, string) {
 	res := sysExec(argv, "")
 	rc := nth(0, res)
 	out := nth(1, res)
 	err := nth(2, res)
 	if ((rc < 0) || (rc >= 128)) {
-		return alValues(nil, alCat(label, " SIGNAL CRASH rc=", alStr(rc), " out=", xafTrunc(out, 160), " err=", xafTrunc(err, 160)))
+		return nil, alCat(label, " SIGNAL CRASH rc=", alStr(rc), " out=", xafTrunc(out, 160), " err=", xafTrunc(err, 160))
 	} else if (!(rc == 0)) {
-		return alValues(nil, alCat(label, " failed rc=", alStr(rc), " out=", xafTrunc(out, 160), " err=", xafTrunc(err, 160)))
+		return nil, alCat(label, " failed rc=", alStr(rc), " out=", xafTrunc(out, 160), " err=", xafTrunc(err, 160))
 	} else {
-		return alValues(true, out)
+		return true, out
 	}
 }
 
@@ -1364,7 +1388,7 @@ func xafFindNl(s string, i int64, n int64) int64 {
 		s,
 		i,
 		n,
-		func(c any) any {
+		func(c int64) bool {
 			return (!(c == 10))
 		},
 	)
@@ -1441,7 +1465,7 @@ func xafVerifyOracleAxiomsLoop(text string, i int64, n int64, foundOk bool) Xafz
 
 // Extract a fuzz case to Lean 4 via alien-lean, append an oracle_match proof, and kernel-check it with zero sorry/warnings.
 // !caps: (!fs !exec)
-func xafVerifyLeanOracle(cfg XafzCfg, td string, caseId string, lp string, nativeOut string) any {
+func xafVerifyLeanOracle(cfg XafzCfg, td string, caseId string, lp string, nativeOut string) *string {
 	leanTool := alGet(cfg, "lean")
 	leanBin := alGet(cfg, "lean-bin")
 	if ((leanBin == nil) || (!alTruthy(xafExecutableP(leanTool)))) {
@@ -1499,7 +1523,7 @@ func xafVerifyLeanOracle(cfg XafzCfg, td string, caseId string, lp string, nativ
 					if (alHead(axChk) == nil) {
 						return alCat(caseId, " lean oracle axiom/warning check failed: ", alTail(axChk))
 					} else {
-						return nil
+						panic("non-exhaustive")
 					}
 				}
 			}
@@ -1509,7 +1533,7 @@ func xafVerifyLeanOracle(cfg XafzCfg, td string, caseId string, lp string, nativ
 
 // Run the live alien-ir-verify CFG verifier on a fuzz program and require an explicit IR-VERIFY PASS marker.
 // !caps: !exec
-func xafVerifyIrCase(cfg XafzCfg, caseId string, lp string) any {
+func xafVerifyIrCase(cfg XafzCfg, caseId string, lp string) *string {
 	if (!(alTruthy(alGet(cfg, "ir-verify")))) {
 		return nil
 	} else {
@@ -1533,7 +1557,7 @@ func xafVerifyIrCase(cfg XafzCfg, caseId string, lp string) any {
 
 // Emit AIR-H via the compiler and cross-check fuzz-main execution under alien-air-eval --check-facts.
 // !caps: (!fs !exec)
-func xafVerifyAirEvalCase(cfg XafzCfg, td string, caseId string, lp string, expected string) any {
+func xafVerifyAirEvalCase(cfg XafzCfg, td string, caseId string, lp string, expected string) *string {
 	comp := alGet(cfg, "compiler")
 	airBin := alGet(cfg, "air-eval")
 	airLp := xafPathJoin(td, alCat(caseId, ".air"))
@@ -1632,7 +1656,7 @@ func xafAdvExpectedOutput(src string) XafzOkStr {
 
 // Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
 // !caps: (!fs !exec)
-func xafVerifyAdvCase(cfg XafzCfg, td string, caseId string, lp string, src string) any {
+func xafVerifyAdvCase(cfg XafzCfg, td string, caseId string, lp string, src string) *string {
 	expRes := xafAdvExpectedOutput(src)
 	if (alHead(expRes) == nil) {
 		return alCat(caseId, " ", alTail(expRes))
@@ -1745,7 +1769,7 @@ func xafVerifyAdvCase(cfg XafzCfg, td string, caseId string, lp string, src stri
 
 // Run the full differential pipeline on a pure case: -O1, -O2, GC64K, alien-opt + -O2, alien-eval, AIR-eval (modes 0/1), IR verify, and Lean 4 oracle.
 // !caps: (!fs !exec)
-func xafVerifyPureCase(cfg XafzCfg, td string, caseId string, mode int64, lp string) any {
+func xafVerifyPureCase(cfg XafzCfg, td string, caseId string, mode int64, lp string) *string {
 	comp := alGet(cfg, "compiler")
 	evalBin := alGet(cfg, "eval")
 	optBin := alGet(cfg, "opt")
@@ -1864,7 +1888,7 @@ func xafVerifyPureCase(cfg XafzCfg, td string, caseId string, mode int64, lp str
 
 // Materialize a fuzz case source file in the temp workspace and dispatch to either adversarial or pure verification.
 // !caps: (!fs !exec)
-func xafRunCase(cfg XafzCfg, td string, caseId string, mode int64, src string) any {
+func xafRunCase(cfg XafzCfg, td string, caseId string, mode int64, src string) *string {
 	lp := xafPathJoin(td, alCat(caseId, ".aln"))
 	writeFile(lp, src)
 	if (mode == 3) {
@@ -1876,14 +1900,14 @@ func xafRunCase(cfg XafzCfg, td string, caseId string, mode int64, src string) a
 
 // Sequentially execute curated --self-test cases, stopping on the first mismatch while tallying Lean, IR, and AIR-eval checks.
 // !caps: (!fs !exec)
-func xafRunCuratedLoop(cfg XafzCfg, td string, cases XafzJobList, leanCnt int64, irCnt int64, airCnt int64) (any, any, any, any) {
+func xafRunCuratedLoop(cfg XafzCfg, td string, cases XafzCuratedList, leanCnt int64, irCnt int64, airCnt int64) (*string, int64, int64, int64) {
 	if (cases == nil) {
 		return nil, leanCnt, irCnt, airCnt
 	} else {
 		c := alHead(cases)
-		mode := nth(0, c)
-		cname := nth(1, c)
-		src := nth(2, c)
+		mode := alAt(c, 0)
+		cname := alAt(c, 1)
+		src := alAt(c, 2)
 		err := xafRunCase(cfg, td, cname, mode, src)
 		if (!(err == nil)) {
 			return err, leanCnt, irCnt, airCnt
@@ -1897,7 +1921,7 @@ func xafRunCuratedLoop(cfg XafzCfg, td string, cases XafzJobList, leanCnt int64,
 }
 
 // Dispatch a PRNG seed and generator mode (0..5) to the corresponding fuzz program synthesizer.
-func xafGenByMode(seed int64, mode int64) any {
+func xafGenByMode(seed int64, mode int64) (int64, string) {
 	__xar_case_k := mode
 	switch __xar_case_k {
 	case 0:
@@ -1917,7 +1941,7 @@ func xafGenByMode(seed int64, mode int64) any {
 
 // Sequentially synthesize and differentially verify random fuzz cases cycling across all 6 generator modes.
 // !caps: (!fs !exec)
-func xafRunFuzzLoop(cfg XafzCfg, td string, i int64, total int64, seed int64, leanCnt int64, irCnt int64, airCnt int64) (any, any, any, any, any) {
+func xafRunFuzzLoop(cfg XafzCfg, td string, i int64, total int64, seed int64, leanCnt int64, irCnt int64, airCnt int64) (*string, int64, int64, int64, int64) {
 	if (i >= total) {
 		return nil, leanCnt, irCnt, airCnt, seed
 	} else {
@@ -1942,7 +1966,7 @@ func xafJitT2SampleP(idx int64) bool {
 }
 
 // Dispatch a JIT-batch generator mode (0,1,2,4) to a pure synthesizer safe for in-process JIT sandboxing.
-func xafGenJitBatchByMode(seed int64, mode int64) any {
+func xafGenJitBatchByMode(seed int64, mode int64) (int64, string) {
 	__xar_case_k := mode
 	switch __xar_case_k {
 	case 0:
@@ -1957,7 +1981,7 @@ func xafGenJitBatchByMode(seed int64, mode int64) any {
 }
 
 // Synthesize all JIT-batch cases into one S-expression table while retaining every case for batched alien-eval and sampled cases for GC64K Tier-2 seccomp-bpf.
-func xafGenJitBatchLoop(i int64, n int64, seed int64, accLines XafzStrList, evalCases XafzEvalCaseList, t2Cases XafzEvalCaseList) (any, any, any, any) {
+func xafGenJitBatchLoop(i int64, n int64, seed int64, accLines XafzStrList, evalCases XafzEvalCaseList, t2Cases XafzEvalCaseList) (int64, string, XafzEvalCaseList, XafzEvalCaseList) {
 	if (i >= n) {
 		return seed, stringJoin(reverse(accLines), "\n"), reverse(evalCases), reverse(t2Cases)
 	} else {
@@ -2020,7 +2044,7 @@ func xafJitBatchDriverSrc() string {
 }
 
 // Parse CASE, BATCH_OK, and BATCH_ERR lines from the JIT batch driver and verify exact case and Tier-2 counts.
-func xafParseBatchOutLoop(text string, i int64, n int64, expN int64, expT2 int64, resMap XafzStrMap, okP bool, t2Cnt int64) (any, any, any, any) {
+func xafParseBatchOutLoop(text string, i int64, n int64, expN int64, expT2 int64, resMap XafzStrMap, okP bool, t2Cnt int64) (bool, XafzStrMap, int64, *string) {
 	if (i >= n) {
 		if (alTruthy(okP) && (alLen(resMap) == expN)) {
 			return true, resMap, t2Cnt, nil
@@ -2063,7 +2087,7 @@ func xafParseBatchOutLoop(text string, i int64, n int64, expN int64, expT2 int64
 }
 
 // Compare two JIT result maps for every case index 0..n-1, returning nil on exact parity or the first mismatch diagnostic.
-func xafDiffResMaps(m1 XafzStrMap, m2 XafzStrMap, i int64, n int64, label string) any {
+func xafDiffResMaps(m1 XafzStrMap, m2 XafzStrMap, i int64, n int64, label string) *string {
 	if (i >= n) {
 		return nil
 	} else {
@@ -2182,7 +2206,7 @@ func xafWireDecSbwReply(raw string) XafzOkAny {
 
 // Run every sampled Tier-2 case directly under comp --sandbox-worker --gc-size 65536 and assert exact parity with Run 1.
 // !caps: !exec
-func xafVerifyJitT2Gc64kLoop(comp string, t2Cases XafzEvalCaseList, resMap XafzStrMap, checked int64) (any, any) {
+func xafVerifyJitT2Gc64kLoop(comp string, t2Cases XafzEvalCaseList, resMap XafzStrMap, checked int64) (*string, int64) {
 	if (t2Cases == nil) {
 		return nil, checked
 	} else {
@@ -2221,7 +2245,7 @@ func xafVerifyJitT2Gc64kLoop(comp string, t2Cases XafzEvalCaseList, resMap XafzS
 }
 
 // Split up to k elements off the front of a JIT-batch case list for chunked alien-eval verification.
-func xafTakeChunk(xs XafzEvalCaseList, k int64, acc XafzEvalCaseList) (any, any) {
+func xafTakeChunk(xs XafzEvalCaseList, k int64, acc XafzEvalCaseList) (XafzEvalCaseList, XafzEvalCaseList) {
 	if ((xs == nil) || (k <= 0)) {
 		return reverse(acc), xs
 	} else {
@@ -2260,7 +2284,7 @@ func xafBuildEvalChunkSrc(chunk XafzEvalCaseList, modLines XafzStrList, callLine
 }
 
 // Parse batched alien-eval CASE/EVAL_OK lines, asserting every case in the chunk is unique across chunks and matches JIT Tier-1 exactly.
-func xafParseEvalChunkOut(text string, i int64, n int64, expN int64, resMap XafzStrMap, seen XafzStrMap, gotN int64, okP bool) (any, any) {
+func xafParseEvalChunkOut(text string, i int64, n int64, expN int64, resMap XafzStrMap, seen XafzStrMap, gotN int64, okP bool) (*string, XafzStrMap) {
 	if (i >= n) {
 		if (alTruthy(okP) && (gotN == expN)) {
 			return nil, seen
@@ -2313,7 +2337,7 @@ func xafParseEvalChunkOut(text string, i int64, n int64, expN int64, resMap Xafz
 
 // Cross-check 100% of JIT-batch cases against standalone alien-eval in module-isolated chunks of 50, tracking seen IDs across all chunks.
 // !caps: (!fs !exec)
-func xafVerifyJitEvalBatched(evalBin string, td string, evalCases XafzEvalCaseList, resMap XafzStrMap, seen XafzStrMap, chunkIdx int64, checked int64) (any, any) {
+func xafVerifyJitEvalBatched(evalBin string, td string, evalCases XafzEvalCaseList, resMap XafzStrMap, seen XafzStrMap, chunkIdx int64, checked int64) (*string, int64) {
 	if (evalCases == nil) {
 		return nil, checked
 	} else {
@@ -2349,7 +2373,7 @@ func xafVerifyJitEvalBatched(evalBin string, td string, evalCases XafzEvalCaseLi
 
 // Execute the fast JIT batch harness across normal Tier-1/Tier-2, GC64K Tier-1, real GC64K Tier-2 seccomp-bpf, and 100% batched alien-eval oracle.
 // !caps: (!fs !exec)
-func xafRunJitBatch(cfg XafzCfg, td string, jitN int64, seed int64) (any, any, any) {
+func xafRunJitBatch(cfg XafzCfg, td string, jitN int64, seed int64) (*string, int64, int64) {
 	if (jitN <= 0) {
 		return nil, 0, 0
 	} else {
@@ -2370,7 +2394,7 @@ func xafRunJitBatch(cfg XafzCfg, td string, jitN int64, seed int64) (any, any, a
 		} else {
 			pok1, resMap, t2Cnt, perr1 := xafParseBatchOutLoop(out1, 0, alLen(out1), jitN, expT2, map[any]any{}, nil, 0)
 			if (pok1 == nil) {
-				return alCat("jit-batch Run 1 failed: ", perr1), 0, 0
+				return alCat("jit-batch Run 1 failed: ", alOr(perr1, func() any { return "unknown" })), 0, 0
 			} else {
 				ok2, out2 := xafRunCmd(
 	[]any{
@@ -2391,7 +2415,7 @@ func xafRunJitBatch(cfg XafzCfg, td string, jitN int64, seed int64) (any, any, a
 				} else {
 					pok2, resMap2, _t22, perr2 := xafParseBatchOutLoop(out2, 0, alLen(out2), jitN, 0, map[any]any{}, nil, 0)
 					if (pok2 == nil) {
-						return alCat("jit-batch Run 2 failed: ", perr2), 0, 0
+						return alCat("jit-batch Run 2 failed: ", alOr(perr2, func() any { return "unknown" })), 0, 0
 					} else {
 						derr := xafDiffResMaps(resMap, resMap2, 0, jitN, "GC64K_T1")
 						if (!(derr == nil)) {
@@ -2444,7 +2468,7 @@ func xafWorkerCfg(comp string, optBin string, evalBin string, airEvalBin string,
 
 // Execute one queued pool job (either a full differential case or the JIT batch) inside a worker actor.
 // !caps: (!fs !exec)
-func xafExecPoolJob(cfg XafzCfg, td string, job []any) []any {
+func xafExecPoolJob(cfg XafzCfg, td string, job []any) XafzWorkerRes {
 	kind := nth(0, job)
 	idx := nth(1, job)
 	if alEq(kind, alSym("case")) {
@@ -2462,7 +2486,7 @@ func xafExecPoolJob(cfg XafzCfg, td string, job []any) []any {
 }
 
 // Extract the job index and human-readable case id for active-worker tracking and crash attribution.
-func xafJobMeta(job []any) []any {
+func xafJobMeta(job []any) XafzJobMetaT {
 	idx := nth(1, job)
 	cid := func() any { if alEq(nth(0, job), alSym("case")) { return nth(2, job) }; return "jit-batch" }()
 	return []any{idx, cid}
@@ -2479,7 +2503,7 @@ func xafPoolWorkerLoop(parent AlPid, cfg XafzCfg, td string) any {
 		job := __xar_msg
 		_ = job
 		tr := xaTry(
-			func() any {
+			func() XafzWorkerRes {
 				return xafExecPoolJob(cfg, td, job)
 			},
 		)
@@ -2488,8 +2512,8 @@ func xafPoolWorkerLoop(parent AlPid, cfg XafzCfg, td string) any {
 				return alVecGetOr(tr, 1, nil)
 			} else {
 				meta := xafJobMeta(job)
-				idx := nth(0, meta)
-				cid := nth(1, meta)
+				idx := alAt(meta, 0)
+				cid := alAt(meta, 1)
 				return []any{idx, cid, alCat("fuzz worker exception: ", alStr(alVecGetOr(tr, 1, nil))), 0, 0}
 			}
 		}()
@@ -2539,9 +2563,9 @@ func xafSpawnPoolWorkers(parent AlPid, n int64, td string, cfg XafzCfg, acc Xafz
 
 // Prime each spawned worker actor with its first queued job (or nil if fewer jobs than workers).
 // !caps: !actors
-func xafDispatchInit(pids XafzPidList, jobs XafzJobList, pending int64, active XafzActiveMap) any {
+func xafDispatchInit(pids XafzPidList, jobs XafzJobList, pending int64, active XafzActiveMap) (XafzJobList, int64, XafzActiveMap) {
 	if (pids == nil) {
-		return alValues(jobs, pending, active)
+		return jobs, pending, active
 	} else if (jobs == nil) {
 		send(alHead(pids), nil)
 		return xafDispatchInit(alTail(pids), nil, pending, active)
@@ -2564,8 +2588,8 @@ func xafFailQueued(remJobs XafzJobList, reason any, resMap XafzPoolResMap) XafzP
 		return resMap
 	} else {
 		meta := xafJobMeta(alHead(remJobs))
-		idx := nth(0, meta)
-		cid := nth(1, meta)
+		idx := alAt(meta, 0)
+		cid := alAt(meta, 1)
 		msg := alCat("fuzz worker crashed on ", cid, ": ", alStr(reason))
 		return xafFailQueued(alTail(remJobs), reason, alPut(resMap, idx, []any{cid, msg, 0, 0}))
 	}
@@ -2581,14 +2605,14 @@ func xafPoolLoop(remJobs XafzJobList, pending int64, resMap XafzPoolResMap, acti
 		if (pairp(wrap) && alEq(alHead(wrap), alSym("down"))) {
 			wpid := nth(1, wrap)
 			reason := nth(2, wrap)
-			meta := alMapGetOr(active, wpid, nil)
-			if (meta == nil) {
+			if (!(alHas(active, wpid))) {
 				return xafPoolLoop(remJobs, pending, resMap, active)
 			} else {
-				idx := nth(0, meta)
-				cid := nth(1, meta)
+				meta := alGet(active, wpid)
+				idx := alAt(meta, 0)
+				cid := alAt(meta, 1)
 				msg := alCat("fuzz worker crashed on ", cid, ": ", alStr(reason))
-				nactive := func() any { if alHas(active, wpid) { return alDel(active, wpid) }; return active }()
+				nactive := alDel(active, wpid)
 				nrm := alPut(resMap, idx, []any{cid, msg, 0, 0})
 				npend := alWrap((pending - 1))
 				if ((npend <= 0) && pairp(remJobs)) {
@@ -2600,9 +2624,9 @@ func xafPoolLoop(remJobs XafzJobList, pending int64, resMap XafzPoolResMap, acti
 		} else {
 			wpid := alHead(wrap)
 			res := alTail(wrap)
-			idx := nth(0, res)
+			idx := alAt(res, 0)
 			nactive := func() any { if alHas(active, wpid) { return alDel(active, wpid) }; return active }()
-			nrm := alPut(resMap, idx, alTail(res))
+			nrm := alPut(resMap, idx, []any{alAt(res, 1), alAt(res, 2), alAt(res, 3), alAt(res, 4)})
 			if (remJobs == nil) {
 				send(wpid, nil)
 				return xafPoolLoop(nil, alWrap((pending - 1)), nrm, nactive)
@@ -2616,14 +2640,14 @@ func xafPoolLoop(remJobs XafzJobList, pending int64, resMap XafzPoolResMap, acti
 }
 
 // Wrap curated --self-test cases into indexed actor pool jobs and pre-count expected Lean, IR, and AIR-eval checks.
-func xafBuildCuratedJobs(cases XafzJobList, idx int64, wantLean bool, wantIr bool, leanCnt int64, irCnt int64, airCnt int64, acc XafzJobList) (any, any, any, any, any) {
+func xafBuildCuratedJobs(cases XafzCuratedList, idx int64, wantLean bool, wantIr bool, leanCnt int64, irCnt int64, airCnt int64, acc XafzJobList) (XafzJobList, int64, int64, int64, int64) {
 	if (cases == nil) {
 		return reverse(acc), idx, leanCnt, irCnt, airCnt
 	} else {
 		c := alHead(cases)
-		mode := nth(0, c)
-		cname := nth(1, c)
-		src := nth(2, c)
+		mode := alAt(c, 0)
+		cname := alAt(c, 1)
+		src := alAt(c, 2)
 		job := []any{alSym("case"), idx, cname, mode, src}
 		nlean := func() any { if (alTruthy(wantLean) && ((mode == 0) || (mode == 1))) { return alWrap((leanCnt + 1)) }; return leanCnt }()
 		nir := func() any { if alTruthy(wantIr) { return alWrap((irCnt + 1)) }; return irCnt }()
@@ -2642,7 +2666,7 @@ func xafBuildCuratedJobs(cases XafzJobList, idx int64, wantLean bool, wantIr boo
 }
 
 // Pre-generate deterministic random fuzz programs (6 modes) into indexed actor pool jobs so parallelism preserves seed order.
-func xafBuildFuzzJobs(i int64, total int64, idx int64, seed int64, wantLean bool, wantIr bool, leanCnt int64, irCnt int64, airCnt int64, acc XafzJobList) (any, any, any, any, any, any) {
+func xafBuildFuzzJobs(i int64, total int64, idx int64, seed int64, wantLean bool, wantIr bool, leanCnt int64, irCnt int64, airCnt int64, acc XafzJobList) (XafzJobList, int64, int64, int64, int64, int64) {
 	if (i >= total) {
 		return reverse(acc), idx, seed, leanCnt, irCnt, airCnt
 	} else {
@@ -2669,15 +2693,16 @@ func xafBuildFuzzJobs(i int64, total int64, idx int64, seed int64, wantLean bool
 }
 
 // Scan settled pool results in deterministic index order and return the first missing or failing case error.
-func xafCheckPoolCases(resMap XafzPoolResMap, i int64, total int64) any {
+func xafCheckPoolCases(resMap XafzPoolResMap, i int64, total int64) *string {
 	if (i >= total) {
 		return nil
+	} else if (!(alHas(resMap, i))) {
+		return alCat("missing pool result for case idx=", alStr(i))
 	} else {
-		ent := alMapGetOr(resMap, i, nil)
-		if (ent == nil) {
-			return alCat("missing pool result for case idx=", alStr(i))
-		} else if (!(nth(1, ent) == nil)) {
-			return nth(1, ent)
+		ent := alGet(resMap, i)
+		err := alAt(ent, 1)
+		if (!(err == nil)) {
+			return err
 		} else {
 			return xafCheckPoolCases(resMap, alWrap((i + 1)), total)
 		}
@@ -2686,7 +2711,7 @@ func xafCheckPoolCases(resMap XafzPoolResMap, i int64, total int64) any {
 
 // Run curated, random, and JIT-batch fuzz suites sequentially (--jobs 1).
 // !caps: (!fs !exec)
-func xafRunSerial(cfg XafzCfg, td string, selfTest bool, count int64, jitN int64) (any, any, any, any, any, any) {
+func xafRunSerial(cfg XafzCfg, td string, selfTest bool, count int64, jitN int64) (*string, int64, int64, int64, int64, int64) {
 	eCur, leanC0, irC0, airC0 := func() any { if alTruthy(selfTest) { return xafRunCuratedLoop(cfg, td, xafCuratedCases(), 0, 0, 0) }; return alValues(nil, 0, 0, 0) }()
 	if (!(eCur == nil)) {
 		return eCur, leanC0, irC0, airC0, 0, 0
@@ -2707,7 +2732,7 @@ func xafRunSerial(cfg XafzCfg, td string, selfTest bool, count int64, jitN int64
 
 // Run curated, random, and JIT-batch fuzz suites across a bounded !actors worker pool with deterministic failure reporting.
 // !caps: (!actors !fs !exec !try)
-func xafRunParallel(cfg XafzCfg, td string, selfTest bool, count int64, jitN int64, jobs int64) (any, any, any, any, any, any) {
+func xafRunParallel(cfg XafzCfg, td string, selfTest bool, count int64, jitN int64, jobs int64) (*string, int64, int64, int64, int64, int64) {
 	wantLean := alMapGetOr(cfg, "lean-oracle", nil)
 	wantIr := alMapGetOr(cfg, "ir-verify", nil)
 	seed0 := alMapGetOr(cfg, "seed", 1337)
@@ -2729,13 +2754,16 @@ func xafRunParallel(cfg XafzCfg, td string, selfTest bool, count int64, jitN int
 		} else if (jitN <= 0) {
 			return nil, leanC1, irC1, airC1, 0, 0
 		} else {
-			jres := alMapGetOr(resMap, idx2, nil)
-			if (jres == nil) {
+			if (!(alHas(resMap, idx2))) {
 				return "missing pool result for jit-batch", leanC1, irC1, airC1, 0, 0
-			} else if (!(nth(1, jres) == nil)) {
-				return nth(1, jres), leanC1, irC1, airC1, 0, 0
 			} else {
-				return nil, leanC1, irC1, airC1, nth(2, jres), nth(3, jres)
+				jres := alGet(resMap, idx2)
+				jerr := alAt(jres, 1)
+				if (!(jerr == nil)) {
+					return jerr, leanC1, irC1, airC1, 0, 0
+				} else {
+					return nil, leanC1, irC1, airC1, alAt(jres, 2), alAt(jres, 3)
+				}
 			}
 		}
 	}
@@ -2782,7 +2810,7 @@ func xafLastSlash(s string, i int64) int64 {
 
 // Resolve the directory containing the running alien-fuzz binary via /proc/$PPID/exe.
 // !caps: !exec
-func xafSelfDir() any {
+func xafSelfDir() *string {
 	ex := sysExec([]any{"/bin/sh", "-c", "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null"}, "")
 	raw := nth(1, ex)
 	n0 := alLen(raw)
@@ -2796,12 +2824,12 @@ func xafSelfDir() any {
 			return "/"
 		}
 	} else {
-		return nil
+		panic("non-exhaustive")
 	}
 }
 
 // Construct a sibling binary path under the resolved executable directory.
-func xafDefaultPath(dir any, name string) string {
+func xafDefaultPath(dir *string, name string) string {
 	if (dir == nil) {
 		return ""
 	} else if alEqual(dir, "/") {
@@ -2812,7 +2840,7 @@ func xafDefaultPath(dir any, name string) string {
 }
 
 // Populate an unset tool-path config key with its default sibling executable path.
-func xafFillDefault(cfg XafzCfg, key string, name string, dir any) XafzCfg {
+func xafFillDefault(cfg XafzCfg, key string, name string, dir *string) XafzCfg {
 	if (alMapGetOr(cfg, key, nil) == nil) {
 		return alPut(cfg, key, xafDefaultPath(dir, name))
 	} else {
@@ -3000,7 +3028,7 @@ func xafMktempDir() XafzOkStr {
 
 // Remove the temporary fuzz workspace, print the timed PASS/SKIP/FAIL summary, and return the exit status.
 // !caps: (!io !exec)
-func xafCleanupAndExit(td any, t0 any, okP any, msg string) int64 {
+func xafCleanupAndExit(td *string, t0 any, okP any, msg string) int64 {
 	_rm := func() any { if ((!(td == nil)) && (alLen(td) > 0) && (alAt(td, 0) == 47)) { return sysExec([]any{"/bin/rm", "-rf", "--", td}, "") }; return nil }()
 	ms := xafMsSince(t0)
 	if alTruthy(okP) {

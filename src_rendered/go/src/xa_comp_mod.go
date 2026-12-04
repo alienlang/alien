@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 937 fns, 0 structs | 140 effectful]
+// [Alien pure view (go) | 950 fns, 0 structs | 142 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 package alien
 
@@ -455,8 +455,40 @@ func xaEmitRawI64Guard(reg any, scr any, scr2 any, lok any, acc any) any {
 	)
 }
 
-// Core emitter for declared parameter/return runtime type guards across fixnums, raw i64s, primitives, vectors, structs, and ADTs.
-func xaEmitTypeGuardCore(pt any, reg any, scr any, scr2 any, lok any, allowbig any, mod any, acc any) any {
+// Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
+func xaTgParseUintLoop(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		c := alAt(s, i)
+		if ((c >= 48) && (c <= 57)) {
+			return xaTgParseUintLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + alWrap((c - 48)))))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
+func xaTgParseUint(s any) any {
+	if (stringp(s) && (alLen(s) > 0)) {
+		return xaTgParseUintLoop(s, 0, alLen(s), 0)
+	} else {
+		return nil
+	}
+}
+
+// Strip one or more leading `"opt:"` prefixes from a normalized optional runtime type string.
+func xaTgStripOptPfx(s any) any {
+	if (stringp(s) && (alLen(s) >= 5) && alEqual(alSub(s, 0, 4), "opt:")) {
+		return xaTgStripOptPfx(alSub(s, 4, alLen(s)))
+	} else {
+		return s
+	}
+}
+
+// Non-optional runtime type guard emitter for fixnums, raw i64s, primitives, futures, tuples, vectors, structs, and ADTs.
+func xaEmitTypeGuardNonopt(pt any, reg any, scr any, scr2 any, lok any, allowbig any, mod any, acc any) any {
 	if ((pt == nil) || alEqual(pt, 0) || alEqual(pt, "bool")) {
 		return acc
 	} else if alEqual(pt, 1) {
@@ -494,6 +526,8 @@ func xaEmitTypeGuardCore(pt any, reg any, scr any, scr2 any, lok any, allowbig a
 		return xaEmitTgBoxSub(reg, scr, 200, acc)
 	} else if alEqual(pt, "pid") {
 		return xaEmitTgBoxSub(reg, scr, 72, acc)
+	} else if alEqual(pt, "future") {
+		return xaEmitTgBoxSub(reg, scr, 176, acc)
 	} else if alEqual(pt, "vec") {
 		return xaAsm(
 			acc,
@@ -510,10 +544,41 @@ func xaEmitTypeGuardCore(pt any, reg any, scr any, scr2 any, lok any, allowbig a
 		)
 	} else if alEqual(pt, "pvec") {
 		return xaEmitTgPvec(reg, scr, scr2, lok, mod, acc)
+	} else if (stringp(pt) && (alLen(pt) >= 5) && alEqual(alSub(pt, 0, 4), "tup:")) {
+		n := xaTgParseUint(alSub(pt, 4, alLen(pt)))
+		if (n == nil) {
+			return acc
+		} else {
+			return xaAsm(
+				acc,
+				xaEmitTgBoxSub(reg, scr, 104),
+				movRm(scr, reg, 3),
+				cmpRi(scr, n),
+				jcc("ne", "rt_err_type"),
+			)
+		}
 	} else if stringp(pt) {
 		return xaEmitTgStruct(reg, scr, scr2, pt, mod, acc)
 	} else {
 		return acc
+	}
+}
+
+// Core emitter for declared parameter/return runtime type guards across fixnums, raw i64s, primitives, futures, tuples, optionals, vectors, structs, and ADTs.
+func xaEmitTypeGuardCore(pt any, reg any, scr any, scr2 any, lok any, allowbig any, mod any, acc any) any {
+	if (stringp(pt) && (alLen(pt) >= 5) && alEqual(alSub(pt, 0, 4), "opt:")) {
+		inner := xaTgStripOptPfx(pt)
+		if (alEqual(inner, "") || alEqual(inner, "any") || alEqual(inner, "bool")) {
+			return acc
+		} else {
+			innerPt := func() any { if alEqual(inner, "i64") { return 1 }; return inner }()
+			innerLok := func() any { if stringp(lok) { return alCat(lok, "o") }; return alWrap((lok + 536870912)) }()
+			b1 := xaAsm(acc, cmpRi(reg, 7), jcc("e", lok))
+			b2 := xaEmitTypeGuardNonopt(innerPt, reg, scr, scr2, innerLok, nil, mod, b1)
+			return xaAsm(b2, label(lok))
+		}
+	} else {
+		return xaEmitTypeGuardNonopt(pt, reg, scr, scr2, lok, allowbig, mod, acc)
 	}
 }
 
@@ -2532,6 +2597,7 @@ func xaCliValFlagP(a any) any {
 		"--out",
 		"--out-elf",
 		"--out-elf-hex",
+		"--out-elf-raw",
 		"--jit-aln",
 		"--gc-size",
 		"--gc-thresh",
@@ -2594,10 +2660,83 @@ func xaCliNoTypecheckP() any {
 	}
 }
 
-// Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5.
-func xaCflagsWithNoTc(cflags any, noTc any) any {
-	if (noTc == nil) {
+// Scan an argv tail (excluding `argv[0]`) before `--` for `--strict-types`, skipping values of value-taking flags.
+func xaCliStrictTypesLoop(argv any) any {
+	if (pairp(argv) == nil) {
+		return nil
+	} else {
+		a := alHead(argv)
+		if alEqual(a, "--") {
+			return nil
+		} else if alEqual(a, "--strict-types") {
+			return true
+		} else if alTruthy(xaCliValFlagP(a)) {
+			rest := alTail(argv)
+			if pairp(rest) {
+				return xaCliStrictTypesLoop(alTail(rest))
+			} else {
+				return nil
+			}
+		} else {
+			return xaCliStrictTypesLoop(alTail(argv))
+		}
+	}
+}
+
+// Check the live compiler process argv (skipping `argv[0]`) for `--strict-types` directly (safe inside sandbox compile mode 1).
+// !caps: !io
+func xaCliStrictTypesDirectP() any {
+	av := sysArgv()
+	if pairp(av) {
+		return xaCliStrictTypesLoop(alTail(av))
+	} else {
+		return nil
+	}
+}
+
+// Check the compiler process argv (skipping `argv[0]`) for `--strict-types`, falling back to `nil` under Stage-0 VM where `sys-argv` is absent.
+// !caps: (!io !try)
+func xaCliStrictTypesP() any {
+	r := xaTry(
+		func() any {
+			return sysArgv()
+		},
+	)
+	if (alEq(alVecRef(r, 0), alSym("ok")) && pairp(alVecRef(r, 1))) {
+		return xaCliStrictTypesLoop(alTail(alVecRef(r, 1)))
+	} else {
+		return nil
+	}
+}
+
+// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5 and slot 7 (`pend`).
+func xaCflagsWithTc(cflags any, noTc any, strictTc any) any {
+	pend := xaNthSafe(7, cflags)
+	if ((noTc == nil) && (strictTc == nil)) {
 		return cflags
+	} else if (strictTc == nil) {
+		if (pend == nil) {
+			return []any{
+				xaNthSafe(0, cflags),
+				xaNthSafe(1, cflags),
+				xaNthSafe(2, cflags),
+				xaNthSafe(3, cflags),
+				xaNthSafe(4, cflags),
+				xaNthSafe(5, cflags),
+				true,
+			}
+		} else {
+			return []any{
+				xaNthSafe(0, cflags),
+				xaNthSafe(1, cflags),
+				xaNthSafe(2, cflags),
+				xaNthSafe(3, cflags),
+				xaNthSafe(4, cflags),
+				xaNthSafe(5, cflags),
+				true,
+				pend,
+			}
+		}
 	} else {
 		return []any{
 			xaNthSafe(0, cflags),
@@ -2606,14 +2745,31 @@ func xaCflagsWithNoTc(cflags any, noTc any) any {
 			xaNthSafe(3, cflags),
 			xaNthSafe(4, cflags),
 			xaNthSafe(5, cflags),
+			(!(noTc == nil)),
+			pend,
 			true,
 		}
+	}
+}
+
+// Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5, slot 7 (`pend`), and slot 8 (`strict-tc`).
+func xaCflagsWithNoTc(cflags any, noTc any) any {
+	if (noTc == nil) {
+		return cflags
+	} else {
+		return xaCflagsWithTc(cflags, true, xaNthSafe(8, cflags))
 	}
 }
 
 // Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 func xaCmodNoTypecheckP(mod any) any {
 	return (!(xaNthSafe(6, xaCmodCflags(mod)) == nil))
+}
+
+// Report whether strict static type checking is enabled on `mod` (`cflags` slot 8 = `strict-tc`, unless `no-tc` is set).
+func xaCmodStrictTypesP(mod any) any {
+	cf := xaCmodCflags(mod)
+	return ((xaNthSafe(6, cf) == nil) && (!(xaNthSafe(8, cf) == nil)))
 }
 
 // Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
@@ -2624,9 +2780,19 @@ func xaTraceCacheRetcounts(mod any) any {
 		cf := xaCmodCflags(mod)
 		return xaCmodSetCflags(
 			mod,
-			xaCflagsWithNoTc(
-				[]any{nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xaTraceRetcounts(mod), xaNthSafe(5, cf)},
+			xaCflagsWithTc(
+				[]any{
+					nth(0, cf),
+					nth(1, cf),
+					nth(2, cf),
+					nth(3, cf),
+					xaTraceRetcounts(mod),
+					xaNthSafe(5, cf),
+					nil,
+					xaNthSafe(7, cf),
+				},
 				xaNthSafe(6, cf),
+				xaNthSafe(8, cf),
 			),
 		)
 	}
@@ -4019,8 +4185,9 @@ func xaBuildUserIrShk(forms any, shk any) any {
 	uforms := xaExpandUserMacros(forms)
 	pforms := xaPrepForms(uforms)
 	noTc := xaCliNoTypecheckP()
+	strictTc := xaCliStrictTypesP()
 	mod0a := xaCmodNew()
-	mod0 := func() any { if alTruthy(noTc) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithNoTc(nil, true)}) }; return mod0a }()
+	mod0 := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
 	mod1 := xaScanTopLoopPre(pforms, mod0)
 	mod1s := xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil)), shk)
 	mod1f := xaInferFixparams(mod1s)
@@ -4827,7 +4994,11 @@ func xaStreamCompileInitAs(initlbl any, mod any, vbase any, sst any) any {
 // Expand user macros and compile forms into a streaming ELF/JIT image with full option flags (`pfx`, `shk`, `prof`, `pure`, `o2`, `cflags`).
 // !caps: (!jit !io !try)
 func xaCompileStreamOpts3(forms any, pfx any, shk any, prof any, pure any, o2 any, cflags any) any {
-	cf := xaCflagsWithNoTc(cflags, alOr(xaNthSafe(6, cflags), func() any { return xaCliNoTypecheckP() }))
+	cf := xaCflagsWithTc(
+		cflags,
+		alOr(xaNthSafe(6, cflags), func() any { return xaCliNoTypecheckP() }),
+		alOr(xaNthSafe(8, cflags), func() any { return xaCliStrictTypesP() }),
+	)
 	return xaCompileStreamOpts3Core(xaExpandUserMacros(forms), pfx, shk, prof, pure, o2, cf)
 }
 
@@ -4953,7 +5124,7 @@ func xaCompileToElfPacked(forms any) any {
 // !caps: (!jit !io !try)
 func xaCompileToElfEval(forms any) any {
 	pfx := xaRtStreamPrefix()
-	cf := xaCflagsWithNoTc(nil, xaCliNoTypecheckP())
+	cf := xaCflagsWithTc(nil, xaCliNoTypecheckP(), xaCliStrictTypesP())
 	return xaCompileStreamOpts3CoreOpts(
 		xaExpandUserMacrosOpts(forms, true),
 		pfx,
@@ -5111,8 +5282,9 @@ func xaJitCompile(forms any, symalist any, jitvbase any) any {
 		uforms := xaExpandUserMacros(forms)
 		mforms := xaPrepFormsWith(uforms, xaFormsUseStdP([]any{uforms}))
 		noTc := xaCliNoTypecheckP()
+		strictTc := xaCliStrictTypesP()
 		mod0a := xaCmodNew()
-		mod0 := func() any { if alTruthy(noTc) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithNoTc(nil, true)}) }; return mod0a }()
+		mod0 := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
 		mod1 := xaScanTopLoopPre(mforms, mod0)
 		mod1s := xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), nil)), nil)
 		mod1f := xaInferFixparams(mod1s)
@@ -5279,7 +5451,7 @@ func xaJitCompileSandbox(forms0 any, symalist any, jitvbase any, caps any) any {
 		_nstd := xaSbCheckNoStdRedef(expanded)
 		pforms := xaAppendFast(xaPrepStdForms(expanded), expanded)
 		cspec := xaSandboxCapsSpec(caps)
-		cf := xaCflagsWithNoTc([]any{nil, cspec, true}, xaCliNoTypecheckDirectP())
+		cf := xaCflagsWithTc([]any{nil, cspec, true}, xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP())
 		mod0a := xaCmodNew()
 		mod0 := xaCmodUpd(mod0a, _pure, true, _o2, []any{nil, nil, nil, cf})
 		mod1 := xaScanTopLoop(pforms, mod0)
@@ -6702,8 +6874,9 @@ func xaCompileXaoCoreFmt(forms0 any, objid any, extalist any, forcehooks any, if
 	mforms := xaExpandProgramIf(forms0, ifm)
 	_pchk := xaCheckPureSyntax(mforms)
 	noTc := xaCliNoTypecheckP()
+	strictTc := xaCliStrictTypesP()
 	mod0a := xaCmodNew()
-	mod0b := func() any { if alTruthy(noTc) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithNoTc(nil, true)}) }; return mod0a }()
+	mod0b := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, mod0e)
@@ -7180,8 +7353,9 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	mforms := xaExpandProgramIf(forms0, ifm)
 	_pchk := xaCheckPureSyntax(mforms)
 	noTc := xaCliNoTypecheckP()
+	strictTc := xaCliStrictTypesP()
 	mod0a := xaCmodNew()
-	mod0b := func() any { if alTruthy(noTc) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithNoTc(nil, true)}) }; return mod0a }()
+	mod0b := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, mod0e)
@@ -7589,8 +7763,11 @@ func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks a
 	ifm := xaXifPickItemMetas(ifitems, nil)
 	mforms := xaExpandProgramIf(forms0, ifm)
 	_pchk := xaCheckPureSyntax(mforms)
+	noTc := xaCliNoTypecheckP()
+	strictTc := xaCliStrictTypesP()
 	mod0a := xaCmodNew()
-	mod0 := xaCmodUpd(mod0a, _objpfx, objid)
+	mod0b := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
+	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, mod0e)
 	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
@@ -7865,7 +8042,10 @@ func xaXifStripRetRef(rawret any, fntpset any) any {
 		if (symbolp(t0) &&
 			(alEqual(stringDowncase(alStr(t0)), "values") ||
 				alEqual(stringDowncase(alStr(t0)), "fn") ||
-				alEqual(stringDowncase(alStr(t0)), "struct"))) {
+				alEqual(stringDowncase(alStr(t0)), "struct") ||
+				alEqual(stringDowncase(alStr(t0)), "?") ||
+				alEqual(stringDowncase(alStr(t0)), "tuple") ||
+				alEqual(stringDowncase(alStr(t0)), "future"))) {
 			return rawret
 		} else if (alTruthy(mentRes) || alTruthy(xaRetPredHeadP(p0))) {
 			return t0
@@ -7874,6 +8054,62 @@ func xaXifStripRetRef(rawret any, fntpset any) any {
 		}
 	} else {
 		return rawret
+	}
+}
+
+// Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect vars.
+func xaXifHdrTpset(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return acc
+	} else {
+		p := alHead(ps)
+		if (symbolp(p) && (xaSymBangP(p) == nil)) {
+			return xaXifHdrTpset(alTail(ps), xaAvlPut(stringDowncase(alStr(p)), true, acc))
+		} else {
+			return xaXifHdrTpset(alTail(ps), acc)
+		}
+	}
+}
+
+// Test whether a generic function header tail declares any `!e` effect variable.
+func xaXifHdrHasEffvarP(ps any) any {
+	if (pairp(ps) == nil) {
+		return nil
+	} else if alTruthy(xaSymBangP(alHead(ps))) {
+		return true
+	} else {
+		return xaXifHdrHasEffvarP(alTail(ps))
+	}
+}
+
+// Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form.
+func xaXifRawHasFnEffP(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (pairp(x) &&
+			symbolp(alHead(x)) &&
+			alEqual(stringDowncase(alStr(alHead(x))), "fn") &&
+			pairp(alTail(x)) &&
+			pairp(alTail(alTail(x))) &&
+			pairp(alTail(alTail(alTail(x)))) &&
+			alTruthy(func() any {
+				ef := nth(3, x)
+				return alOr(
+					xaSymBangP(ef),
+					func() any {
+						return alAnd(pairp(ef), func() any { return xaSymBangP(alHead(ef)) })
+					},
+				)
+			}())) {
+			return true
+		} else if pairp(x) {
+			return xaXifRawHasFnEffP(alCons(alHead(x), alCons(alTail(x), rem)))
+		} else {
+			return xaXifRawHasFnEffP(rem)
+		}
 	}
 }
 
@@ -7909,24 +8145,49 @@ func xaXifEscLine(s any) any {
 	return xaXifEscLineLoop(s, 0, alLen(s), 0, nil)
 }
 
-// Format a typed, generic, unique-annotated, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+// Format a typed, generic, unique-annotated, effect-polymorphic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
 // without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
 func xaXifSigLine(f any, stypes any, isgen any) any {
 	hdr := nth(1, f)
 	isgenfn := pairp(hdr)
-	hinfo := func() any { if alTruthy(isgenfn) { return xaParseTypeHdr(hdr, "Function error") }; return nil }()
-	fname := func() any { if alTruthy(isgenfn) { return nth(0, hinfo) }; return stringDowncase(alStr(hdr)) }()
-	fntpset := func() any { if alTruthy(isgenfn) { return xaStrListToAvl(nth(2, hinfo), nil) }; return nil }()
+	hdn := xaDefHdrName(hdr)
+	fname := func() any { if symbolp(hdn) { return stringDowncase(alStr(hdn)) }; return stringDowncase(alStr(hdr)) }()
+	fntpset := func() any { if alTruthy(isgenfn) { return xaXifHdrTpset(alTail(hdr), nil) }; return nil }()
 	params := nth(2, f)
 	sig := xaSplitDefunSig(alTail(alTail(alTail(f))))
 	hasret := alHead(sig)
 	rawret := func() any { if alTruthy(hasret) { return xaXifStripRetRef(nth(1, sig), fntpset) }; return nil }()
+	hascap := nth(2, sig)
+	rawcap := nth(3, sig)
 	if (alTruthy(isgen) ||
 		alTruthy(isgenfn) ||
 		alTruthy(hasret) ||
 		alTruthy(xaXifParamsTypedP(params))) {
 		sp := xaXifStripParams(params, nil)
-		stub := func() any { if alTruthy(hasret) { return []any{alSym("def"), hdr, sp, alSym("->"), rawret, nil} }; return []any{alSym("def"), hdr, sp, nil} }()
+		pts := xaXifParamRawTypes(sp, nil)
+		rawtypes := func() any { if alTruthy(hasret) { return alCons(rawret, pts) }; return pts }()
+		keepCap := alAnd(
+			hascap,
+			func() any {
+				return alOr(
+					alAnd(isgenfn, func() any { return xaXifHdrHasEffvarP(alTail(hdr)) }),
+					func() any {
+						return xaXifRawHasFnEffP(rawtypes)
+					},
+				)
+			},
+		)
+		stub := func() any {
+			if (alTruthy(hasret) && alTruthy(keepCap)) {
+				return []any{alSym("def"), hdr, sp, alSym("->"), rawret, rawcap, nil}
+			} else if alTruthy(hasret) {
+				return []any{alSym("def"), hdr, sp, alSym("->"), rawret, nil}
+			} else if alTruthy(keepCap) {
+				return []any{alSym("def"), hdr, sp, rawcap, nil}
+			} else {
+				return []any{alSym("def"), hdr, sp, nil}
+			}
+		}()
 		return xaCat5(
 			"S ",
 			xaXaoEsc(fname),
@@ -8065,7 +8326,7 @@ func xaXifStripForms(forms any, acc any) any {
 	}
 }
 
-// Replace a `def`/`defun` body with `nil` while preserving its parameter list and return-type arrow for fast XIF extraction.
+// Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction.
 func xaXifStripDef(f any) any {
 	if (pairp(f) && symbolp(alHead(f))) {
 		hn := stringDowncase(alStr(alHead(f)))
@@ -8073,8 +8334,12 @@ func xaXifStripDef(f any) any {
 			if (pairp(alTail(f)) && pairp(alTail(alTail(f))) && pairp(alTail(alTail(alTail(f))))) {
 				tail := alTail(alTail(alTail(f)))
 				sig := xaSplitDefunSig(tail)
-				if alTruthy(alHead(sig)) {
+				if (alTruthy(alHead(sig)) && alTruthy(nth(2, sig))) {
+					return []any{alHead(f), nth(1, f), nth(2, f), alSym("->"), nth(1, sig), nth(3, sig), nil}
+				} else if alTruthy(alHead(sig)) {
 					return []any{alHead(f), nth(1, f), nth(2, f), alSym("->"), nth(1, sig), nil}
+				} else if alTruthy(nth(2, sig)) {
+					return []any{alHead(f), nth(1, f), nth(2, f), nth(3, sig), nil}
 				} else {
 					return []any{alHead(f), nth(1, f), nth(2, f), nil}
 				}
@@ -8197,10 +8462,12 @@ func xaXifRawHasParamP(stk any, stypes any) any {
 				alEqual(hs, "!map") ||
 				alEqual(hs, "pair") ||
 				alEqual(hs, "slice") ||
-				alEqual(hs, "fn")) {
+				alEqual(hs, "fn") ||
+				alEqual(hs, "?") ||
+				alEqual(hs, "tuple") ||
+				alEqual(hs, "future") ||
+				alEqual(hs, "values")) {
 				return true
-			} else if alEqual(hs, "values") {
-				return xaXifRawHasParamP(xaRevPrepend(alTail(x), rem), stypes)
 			} else if alEqual(hs, "struct") {
 				return xaXifRawHasParamP(rem, stypes)
 			} else {
@@ -8298,9 +8565,11 @@ func xaXifApplySigIf(name any, stub0 any, ifm any, mod any) any {
 	stypes := func() any { if (tt0 == nil) { return nil }; return alHead(alTail(tt0)) }()
 	hdr := func() any { if pairp(alTail(stub)) { return nth(1, stub) }; return nil }()
 	isgenfn := pairp(hdr)
-	hinfo := func() any { if alTruthy(isgenfn) { return xaParseTypeHdr(hdr, "Function error") }; return nil }()
+	hinfo := func() any { if alTruthy(isgenfn) { return xaParseFnHdr(hdr, "Function error") }; return nil }()
 	fntps := func() any { if alTruthy(isgenfn) { return nth(2, hinfo) }; return nil }()
-	fntpset := func() any { if alTruthy(isgenfn) { return xaStrListToAvl(fntps, nil) }; return nil }()
+	fneff := func() any { if alTruthy(isgenfn) { return nth(3, hinfo) }; return nil }()
+	fntpset := func() any { if (fntps == nil) { return nil }; return xaStrListToAvl(fntps, nil) }()
+	effset := func() any { if (fneff == nil) { return nil }; return xaStrListToAvl(fneff, nil) }()
 	rawparams := nth(2, stub)
 	pu := xaParseParamUniques(rawparams, nil, nil)
 	params := xaXifSanitizeParams(rawparams, stypes, fntpset, name, nil)
@@ -8331,12 +8600,28 @@ func xaXifApplySigIf(name any, stub0 any, ifm any, mod any) any {
 		}
 	}()
 	rawptypes := nth(4, pr)
+	_effok := xaValidateFnTypeEffs(
+		func() any { if alTruthy(retOk) { return alCons(rawret, rawptypes) }; return rawptypes }(),
+		effset,
+	)
+	cres := func() any { if alTruthy(nth(2, sig)) { return xaParseFnCapSpecIn(nth(3, sig), effset) }; return nil }()
+	fneffdecl := func() any { if (cres == nil) { return nil }; return nth(1, cres) }()
 	needGen := alOr(
 		isgenfn,
 		func() any {
-			return xaXifRawHasParamP(
-				func() any { if alTruthy(retOk) { return alCons(rawret, rawptypes) }; return rawptypes }(),
-				stypes,
+			return alOr(
+				(!(fneff == nil)),
+				func() any {
+					return alOr(
+						(!(fneffdecl == nil)),
+						func() any {
+							return xaXifRawHasParamP(
+								func() any { if alTruthy(retOk) { return alCons(rawret, rawptypes) }; return rawptypes }(),
+								stypes,
+							)
+						},
+					)
+				},
 			)
 		},
 	)
@@ -8348,10 +8633,12 @@ func xaXifApplySigIf(name any, stub0 any, ifm any, mod any) any {
 	mod2 := xaXifPutExtft(name, nth(1, pr), rtype, nth(2, pr), mod1)
 	mod3 := func() any { if alEqual(sname, name) { return mod2 }; return xaXifPutExtft(sname, nth(1, pr), rtype, nth(2, pr), mod2) }()
 	mod4 := xaXifRecordGfn(name, rawptypes, rawret, retOk, fntps, needGen, mod3)
+	mod5 := func() any { if alEqual(sname, name) { return mod4 }; return xaXifRecordGfn(sname, rawptypes, rawret, retOk, fntps, needGen, mod4) }()
+	mod6 := xaScanRecordFneff(name, fneff, fneffdecl, mod5)
 	if alEqual(sname, name) {
-		return mod4
+		return mod6
 	} else {
-		return xaXifRecordGfn(sname, rawptypes, rawret, retOk, fntps, needGen, mod4)
+		return xaScanRecordFneff(sname, fneff, fneffdecl, mod6)
 	}
 }
 
@@ -8692,23 +8979,35 @@ func xaUxdHandleCompilePre(forms any, req any, pfx any) any {
 	contracts := nth(7, req)
 	traceFn := nth(8, req)
 	prof := nth(10, req)
-	noTc := (!(xaNthSafe(13, req) == nil))
+	tcRaw := xaNthSafe(13, req)
+	strictTc := alEq(tcRaw, alSym("strict"))
+	noTc := ((!alTruthy(strictTc)) && (!(tcRaw == nil)))
 	cspec := func() any { if (caps == nil) { return nil }; return xaParseCapsSpec(caps) }()
 	tfn := func() any { if (stringp(traceFn) && (alLen(traceFn) > 0)) { return traceFn }; return nil }()
 	cflags0 := func() any { if (alTruthy(contracts) || (!(cspec == nil)) || (!(tfn == nil))) { return []any{contracts, cspec, nil, tfn} }; return nil }()
-	cflags := xaCflagsWithNoTc(cflags0, noTc)
+	cflags := xaCflagsWithTc(cflags0, noTc, strictTc)
 	packed := xaCompileStreamOpts3Pre(forms, pfx, shk, prof, pure, o2, cflags)
 	_ = xaWriteElfRaw(outPath, packed)
 	return alCat("OK ", alCat(alStr(alHead(packed)), "\n"))
 }
 
 // Compile pre-macro-expanded forms for an `air-m4b` daemon request through the portable M4b pipeline (request caps,
-// shake, -O2, contracts, trace and `--no-typecheck`, as the cold `alien --backend air-m4b` build) and write the ELF.
+// shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold `alien --backend air-m4b` build) and write the ELF.
 // !caps: (!jit !try !fs)
 func xaUxdHandleCompileAir(forms any, req any) any {
 	caps := nth(3, req)
 	traceFn := nth(8, req)
 	tfn := func() any { if (stringp(traceFn) && (alLen(traceFn) > 0)) { return traceFn }; return nil }()
+	tcRaw := xaNthSafe(13, req)
+	tcMode := func() any {
+		if alEq(tcRaw, alSym("strict")) {
+			return alSym("strict")
+		} else if (!(tcRaw == nil)) {
+			return true
+		} else {
+			return nil
+		}
+	}()
 	cmod := xaAirPrepCmodTc(
 		forms,
 		func() any { if (caps == nil) { return "all" }; return caps }(),
@@ -8719,7 +9018,7 @@ func xaUxdHandleCompileAir(forms any, req any) any {
 		nth(7, req),
 		tfn,
 		true,
-		(!(xaNthSafe(13, req) == nil)),
+		tcMode,
 		true,
 	)
 	packed := xaCompileAirM4bCmodElf(cmod, nth(10, req))
@@ -8789,7 +9088,7 @@ func xaUxdCompileElfReply(cfd any, req any, forms any, pfx any) any {
 	}
 }
 
-// Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional `no-tc`).
+// Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
 func xaUxdEvalParse(req any) any {
 	rlen := xaListLen(req)
 	if ((!(alEqual(rlen, 7))) && (!(alEqual(rlen, 8)))) {
@@ -8801,7 +9100,16 @@ func xaUxdEvalParse(req any) any {
 		caps := nth(4, req)
 		mbRaw := nth(5, req)
 		msRaw := nth(6, req)
-		noTc := (!(xaNthSafe(7, req) == nil))
+		tcRaw := xaNthSafe(7, req)
+		tcMode := func() any {
+			if alEq(tcRaw, alSym("strict")) {
+				return alSym("strict")
+			} else if (!(tcRaw == nil)) {
+				return true
+			} else {
+				return nil
+			}
+		}()
 		if (stringp(fnName) == nil) {
 			return alCons(nil, "bad eval fn name")
 		} else if (xaUxdEvalCapsOkP(caps) == nil) {
@@ -8833,7 +9141,7 @@ func xaUxdEvalParse(req any) any {
 				func() any { if (caps == nil) { return "none" }; return caps }(),
 				maxBytes,
 				maxSteps,
-				noTc,
+				tcMode,
 			})
 		}
 	}
@@ -8870,8 +9178,8 @@ func xaUxdEvalWorker() any {
 	return xaUxdRunEval(readLine())
 }
 
-// Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to check whether its optional 8th element requests `--no-typecheck`.
-func xaUxdEvalNoTcP(line string) bool {
+// Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`).
+func xaUxdEvalTcMode(line string) any {
 	pres := xaStdParseLispTry(line)
 	if (!(alEq(alAt(pres, 0), alSym("ok")))) {
 		return nil
@@ -8880,17 +9188,38 @@ func xaUxdEvalNoTcP(line string) bool {
 		if (pairp(alHead(parsed)) &&
 			(alTail(parsed) == nil) &&
 			alEq(alHead(alHead(parsed)), alSym("eval"))) {
-			return (!(xaNthSafe(7, alHead(parsed)) == nil))
+			v := xaNthSafe(7, alHead(parsed))
+			if alEq(v, alSym("strict")) {
+				return alSym("strict")
+			} else if (!(v == nil)) {
+				return true
+			} else {
+				return nil
+			}
 		} else {
-			panic("non-exhaustive")
+			return nil
 		}
 	}
+}
+
+// Inspect a raw daemon `(eval ...)` wire line to check whether its optional 8th element requests `--no-typecheck`.
+func xaUxdEvalNoTcP(line string) bool {
+	return alEq(xaUxdEvalTcMode(line), true)
 }
 
 // Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
 // !caps: (!exec !net)
 func xaUxdHandleEval(cfd any, line string) any {
-	cmd := func() any { if alTruthy(xaUxdEvalNoTcP(line)) { return "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker" }; return "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker" }()
+	tcm := xaUxdEvalTcMode(line)
+	cmd := func() any {
+		if alEq(tcm, alSym("strict")) {
+			return "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --strict-types --call xa-uxd-eval-worker"
+		} else if (!(tcm == nil)) {
+			return "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker"
+		} else {
+			return "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker"
+		}
+	}()
 	res := sysExec([]any{"/bin/sh", "-c", cmd}, alCat(line, "\n"))
 	out := alHead(alTail(res))
 	if (alEqual(alHead(res), 0) && (alLen(out) > 0) && (alLen(out) <= 262144)) {
@@ -9381,7 +9710,8 @@ func xaBuildUserIrForLean(forms any, o2 any) any {
 	uforms := xaExpandUserMacros(forms)
 	pforms := xaPrepForms(uforms)
 	noTc := xaCliNoTypecheckP()
-	cflags := xaCflagsWithNoTc(nil, noTc)
+	strictTc := xaCliStrictTypesP()
+	cflags := xaCflagsWithTc(nil, noTc, strictTc)
 	mod0a := xaCmodNew()
 	xcmo2 := func() any { if (alTruthy(o2) || (!(cflags == nil))) { return []any{o2, nil, nil, cflags} }; return nil }()
 	mod0 := xaCmodUpd(mod0a, _o2, xcmo2)
@@ -13888,15 +14218,21 @@ func xaAirDrvJoinErrs(errs any, acc any) any {
 	}
 }
 
-// Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool) for AIR def reconstruction.
+// Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool/pvec/future/tup/opt) for AIR def reconstruction.
 func xaAirTypeCodeToSym(tc any) any {
-	if ((tc == nil) || alEqual(tc, 0) || alEqual(tc, "bool") || alEqual(tc, "pvec")) {
+	if ((tc == nil) ||
+		alEqual(tc, 0) ||
+		alEqual(tc, "bool") ||
+		alEqual(tc, "pvec") ||
+		alEqual(tc, "future")) {
 		return nil
 	} else if alEqual(tc, 1) {
 		return alSym("i64")
 	} else if stringp(tc) {
 		if (((alLen(tc) >= 7) && alEqual(alSub(tc, 0, 7), "struct:")) ||
-			((alLen(tc) >= 4) && alEqual(alSub(tc, 0, 4), "adt:"))) {
+			((alLen(tc) >= 4) && alEqual(alSub(tc, 0, 4), "adt:")) ||
+			((alLen(tc) >= 5) && alEqual(alSub(tc, 0, 4), "tup:")) ||
+			((alLen(tc) >= 5) && alEqual(alSub(tc, 0, 4), "opt:"))) {
 			return nil
 		} else {
 			return alSym(tc)
@@ -14331,6 +14667,19 @@ func xaAirShakeMod(mod any, force any, stdRoots any, keepAllStdP any) any {
 // Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 // !caps: (!jit !io !try)
 func xaAirPrepCmodOpts(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, noStdHooksP any) any {
+	noTc := xaCliNoTypecheckP()
+	strictTc := xaCliStrictTypesP()
+	tcMode := func() any {
+		if (alTruthy(noTc) && alTruthy(strictTc)) {
+			panic("CLI error: --strict-types cannot be combined with --no-typecheck")
+		} else if alTruthy(noTc) {
+			return true
+		} else if alTruthy(strictTc) {
+			return alSym("strict")
+		} else {
+			return nil
+		}
+	}()
 	return xaAirPrepCmodTc(
 		forms,
 		capsStr,
@@ -14341,19 +14690,21 @@ func xaAirPrepCmodOpts(forms any, capsStr any, shk any, prof any, pure any, o2 a
 		contracts,
 		traceFn,
 		noStdHooksP,
-		xaCliNoTypecheckP(),
+		tcMode,
 		nil,
 	)
 }
 
-// `xa-air-prep-cmod-opts` with an explicit `no-tc` instead of the process argv `--no-typecheck` (so it needs no `!io`)
-// and `pre-p` for forms whose user macros are already expanded: the warm daemon passes both per request.
+// `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
+// instead of reading process argv (so it needs no `!io`), and `pre-p` for pre-macro-expanded forms.
 // !caps: (!jit !try)
-func xaAirPrepCmodTc(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, noStdHooksP any, noTc any, preP any) any {
+func xaAirPrepCmodTc(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, noStdHooksP any, tcMode any, preP any) any {
 	cspec := xaParseCapsSpec(capsStr)
 	tfn := func() any { if (stringp(traceFn) && (alLen(traceFn) > 0)) { return traceFn }; return nil }()
 	cflags0 := func() any { if (alTruthy(contracts) || (!(cspec == nil)) || (!(tfn == nil))) { return []any{contracts, cspec, nil, tfn} }; return nil }()
-	cflags := xaCflagsWithNoTc(cflags0, noTc)
+	strictTc := alEq(tcMode, alSym("strict"))
+	noTc := ((!alTruthy(strictTc)) && (!(tcMode == nil)))
+	cflags := xaCflagsWithTc(cflags0, noTc, strictTc)
 	uforms := func() any { if alTruthy(preP) { return forms }; return xaExpandUserMacros(forms) }()
 	hasUserStd := (!(xaPrepUserStdDefs(uforms, nil) == nil))
 	hmask := xaAirNeededHookMask(uforms, noStdHooksP, hasUserStd)

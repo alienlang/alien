@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 822 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 824 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1305,6 +1305,12 @@ pub fn xa_cg_expr(expr: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
                 xa_cg_raw_i64_struct(args, intail, ctx, mod_)
             } else if (hname == "__xa_raw_i64_ref") {
                 xa_cg_raw_i64_ref(args, intail, ctx, mod_)
+            } else if (hname == "__xa_plain_vec_p") {
+                xa_cg_plain_vec_p(args, intail, ctx, mod_)
+            } else if (hname == "__xa_raw_f64_struct_p") {
+                xa_cg_raw_struct_p(120, args, intail, ctx, mod_)
+            } else if (hname == "__xa_raw_i64_struct_p") {
+                xa_cg_raw_struct_p(152, args, intail, ctx, mod_)
             } else if (hname == "if") {
                 xa_cg_if(args, intail, ctx, mod_)
             } else if (hname == "let") {
@@ -3321,6 +3327,10 @@ pub fn xa_expr_type_call(hname: Val, args: Val, ctx: Val, mod_: Val) -> Val {
         "f64"
     } else if (hname == "__xa_raw_i64_ref") {
         0
+    } else if ((hname == "__xa_plain_vec_p") ||
+        (hname == "__xa_raw_f64_struct_p") ||
+        (hname == "__xa_raw_i64_struct_p")) {
+        "bool"
     } else if al_truthy(xa_sb_has_p(hname, xa_cmod_xcmfuns(mod_))) {
         let rt = xa_typ_fn_ret(hname, mod_);
         if rt.is_none() {
@@ -11991,6 +12001,80 @@ pub fn xa_cg_raw_i64_ref(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
             xa_cg_raw_checked_ref(152, ci, intail, ctx1, tail(r1))
         }
     }
+}
+
+/// Compile internal `__xa_plain_vec_p`, matching tag-5 boxed vector subtag 104 only (excluding raw structs 120/152).
+pub fn xa_cg_plain_vec_p(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    let saved = xa_fnctx_xfcslot(ctx);
+    let r1 = xa_cg_expr(head(args), None, ctx, mod_);
+    let ctx1 = xa_ctx_restore_car(saved, r1);
+    let lp = xa_cmod_label(".Lpv", tail(r1));
+    let ldone = head(lp);
+    cons(
+        ctx1,
+        xa_emit(
+            tail(lp),
+            mov_rr(2, 0),
+            mov_ri(0, 7),
+            lea_rm(1, 2, -5),
+            test_ri(1, 7),
+            jcc("ne", ldone),
+            mov_rm(1, 2, -5),
+            and_ri(1, 248),
+            cmp_ri(1, 104),
+            mov_rrip(1, "rt_val_t"),
+            cmovcc("e", 0, 1),
+            label(ldone),
+            xa_finish_tail(intail, ctx1)
+        )
+    )
+}
+
+/// Compile internal `__xa_raw_{f64,i64}_struct_p`, matching tag-5 subtag (`120`/`152`), byte size (`16 + nf*8`),
+/// and slot-0 interned struct tag symbol using only `rax`/`rcx`/`rdx`.
+pub fn xa_cg_raw_struct_p(sub: Val, args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    let nf = nth(1, args);
+    let totb = (16 + (nf * 8));
+    let tag_q = nth(2, args);
+    let qv = if (pairp(tag_q) && symbolp(head(tag_q)) && (head(tag_q).to_string() == "quote")) {
+        nth(1, tag_q)
+    } else {
+        tag_q
+    };
+    let saved = xa_fnctx_xfcslot(ctx);
+    let r1 = xa_cg_expr(head(args), None, ctx, mod_);
+    let ctx1 = xa_ctx_restore_car(saved, r1);
+    let lp = xa_cmod_label(".Lrp", tail(r1));
+    let ldone = head(lp);
+    let m1 = xa_emit(
+        tail(lp),
+        mov_rr(2, 0),
+        mov_ri(0, 7),
+        lea_rm(1, 2, -5),
+        test_ri(1, 7),
+        jcc("ne", ldone),
+        mov_rm(1, 2, -5),
+        and_ri(1, 248),
+        cmp_ri(1, sub),
+        jcc("ne", ldone),
+        mov_rm(1, 2, -5),
+        shr_ri(1, 8),
+        cmp_ri(1, totb),
+        jcc("ne", ldone),
+        mov_rm(1, 2, 3)
+    );
+    let m2 = xa_cg_sym_lit_into(qv.to_string(), 2, m1);
+    cons(
+        ctx1,
+        xa_emit(
+            m2,
+            cmp_rr(1, 2),
+            mov_rrip(1, "rt_val_t"),
+            cmovcc("e", 0, 1),
+            label(ldone),
+            xa_finish_tail(intail, ctx1)
+        )
+    )
 }
 
 /// Compile `(eq a b)` inline via immediate, register-direct, or single-load compare + `cmovcc` boolean materialization.

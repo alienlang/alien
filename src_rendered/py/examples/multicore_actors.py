@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 8 fns, 1 structs | 6 effectful]
+# [Alien pure view (python) | 10 fns, 1 structs | 8 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -9,6 +9,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -26,7 +27,16 @@ type WorkerId = int
 type WorkerPids = list[Pid]
 
 # Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
-type EchoTuple = list[Any]
+type EchoTuple = tuple[int, int, str, list[float], list[int]]
+
+# Summary tuple carrying worker count, worker total, and combined total with future result.
+type WorkerSummary = tuple[int, int, int]
+
+# Summary tuple carrying echoed byte count, pointer-identity flags, and SIMD vector sums.
+type ZeroCopySummary = tuple[int, bool, bool, int, int]
+
+# Top-level result tuple returned by demo combining worker and zero-copy summaries.
+type ActorDemoResult = tuple[str, WorkerSummary, ZeroCopySummary]
 
 # Message protocol ADT exchanged between the demo parent and worker/echo actors.
 @dataclass(frozen=True)
@@ -68,11 +78,27 @@ def dbl_str(s: str, k: int) -> str:
         return dbl_str((s + s), (k - 1))
 
 # Actor shell functions (!actors)
+# Launches a typed (future i64) computing fib(n) concurrently alongside actor workers.
+# local
+# !caps: !actors
+def spawn_fib_future(n: int) -> Future[int]:
+    return future(fib(n, 0, 1))
+
+# Forces a nullable future via flow-sensitive futurep narrowing, returning 0 when absent.
+# local
+# !caps: !actors
+def await_opt_future(f: Future[int] | None) -> int:
+    if al_truthy(futurep(f)):
+        return force(f)
+    else:
+        return 0
+
 # Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 # local
 # !caps: !actors
-def worker(parent: Pid, id: WorkerId, n: int):
-    return send(parent, WorkResult(id, fib(n, 0, 1)))
+def worker(parent: Pid, id: WorkerId, n: int) -> str:
+    send(parent, WorkResult(id, fib(n, 0, 1)))
+    return sym("sent")
 
 # Spawns one Fibonacci worker actor per worker id and returns their collected pids.
 # local
@@ -102,7 +128,7 @@ def collect_results(k: int, acc: int) -> int:
 # Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
 # local
 # !caps: !actors
-def echo_bin(parent: Pid):
+def echo_bin(parent: Pid) -> str:
     __xar_msg = recv_timeout(5000)  # recv-match
     if __xar_msg is None:
         raise RuntimeError("Timed out waiting for BinBatch")
@@ -110,9 +136,10 @@ def echo_bin(parent: Pid):
         __xar_m = __xar_msg[1]
         match __xar_m:
             case BinBatch(b, fv, uv):
-                return send(parent, EchoReply(al_len(b), al_at(b, 0), b, fv, uv))
+                send(parent, EchoReply(al_len(b), al_at(b, 0), b, fv, uv))
+                return sym("echoed")
 
-# Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks.
+# Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields into a typed EchoTuple.
 # local
 # !caps: !actors
 def recv_echo() -> EchoTuple:
@@ -125,14 +152,18 @@ def recv_echo() -> EchoTuple:
             case EchoReply(nb, b0, buf, fv, uv) if (nb > 0):
                 return [nb, b0, buf, fv, uv]
 
-# Runs 4 parallel Fibonacci workers and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD fan-out check.
+# Runs 4 parallel Fibonacci workers plus a typed (future i64) and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD check.
 # !caps: !actors
-def demo():
+def demo() -> ActorDemoResult:
     me = self()
+    fut_fib: Future[int] = spawn_fib_future(30)
     _workers = spawn_fib_workers(me, [1, 2, 3, 4], 30, None)
     total = collect_results(4, 0)
+    fut_val = await_opt_future(fut_fib)
+    combine = (lambda a, b: (a + b))
+    grand_total = combine(total, fut_val)
     big = dbl_str("ALIEN001", 17)
-    _p = send(me, big)
+    _p_2 = send(me, big)
     sb = recv()
     fv = list([f64(1), f64(2), f64(3), f64(4)])
     uv = list([65, 76, 73, 69, 78])
@@ -142,24 +173,13 @@ def demo():
     send(w2, BinBatch(sb, fv, uv))
     r1 = recv_echo()
     r2 = recv_echo()
-    b1 = nth(2, r1)
-    b2 = nth(2, r2)
-    fv1 = nth(3, r1)
-    uv1 = nth(4, r1)
+    b1 = al_at(r1, 2)
+    b2 = al_at(r2, 2)
+    fv1 = al_at(r1, 3)
+    uv1 = al_at(r1, 4)
     return [
         sym("actors-ok"),
-        [sym("workers"), 4, sym("fib30x4"), total],
-        [
-            sym("zerocopy-bytes"),
-            nth(0, r1),
-            sym("ptr-eq-1"),
-            al_eq(sb, b1),
-            sym("ptr-eq-2"),
-            al_eq(b1, b2),
-            sym("f32-sum"),
-            f64_to_int(sum(fv1)),
-            sym("u8-sum"),
-            sum(uv1)
-        ]
+        [4, total, grand_total],
+        [al_at(r1, 0), al_eq(sb, b1), al_eq(b1, b2), f64_to_int(sum(fv1)), sum(uv1)]
     ]
 

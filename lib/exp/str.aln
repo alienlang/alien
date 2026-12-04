@@ -790,7 +790,7 @@
       (t -1)))
 
   ;; Decodes consecutive hex character pairs in s[i..n) into raw bytes, returning nil on any invalid digit.
-  (def- hex-to-bytes-loop ((s str) (i i64) (n i64) (acc StrList))
+  (def- hex-to-bytes-loop ((s str) (i i64) (n i64) (acc StrList)) -> (? str)
     (if (fx>= i n)
       (bytes-concat (reverse acc))
       (let ((hi (hex-val (byte s i)))

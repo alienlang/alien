@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 772 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 782 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1203,6 +1203,8 @@ pub fn xa_air_l_guard_kind(typ: Val) -> Val {
             "vec"
         } else if ((hs == "map") || (hs == "!map")) {
             "map"
+        } else if (hs == "future") {
+            "future"
         } else {
             None
         }
@@ -1467,40 +1469,49 @@ pub fn xa_air_l_special_form_p(hn: Val) -> Val {
                                     (
                                         (hn == "__xa_raw_i64_ref") ||
                                         (
-                                            (hn == "lambda") ||
+                                            (hn == "__xa_plain_vec_p") ||
                                             (
-                                                (hn == "->>") ||
+                                                (hn == "__xa_raw_f64_struct_p") ||
                                                 (
-                                                    (hn == "progn") ||
+                                                    (hn == "__xa_raw_i64_struct_p") ||
                                                     (
-                                                        (hn == "let") ||
+                                                        (hn == "lambda") ||
                                                         (
-                                                            (hn == "let*") ||
+                                                            (hn == "->>") ||
                                                             (
-                                                                (hn == "if") ||
+                                                                (hn == "progn") ||
                                                                 (
-                                                                    (hn == "cond") ||
+                                                                    (hn == "let") ||
                                                                     (
-                                                                        (hn == "case") ||
+                                                                        (hn == "let*") ||
                                                                         (
-                                                                            (hn == "and") ||
+                                                                            (hn == "if") ||
                                                                             (
-                                                                                (hn == "or") ||
+                                                                                (hn == "cond") ||
                                                                                 (
-                                                                                    (hn == "values") ||
+                                                                                    (hn == "case") ||
                                                                                     (
-                                                                                        (hn == "mv-let") ||
+                                                                                        (hn == "and") ||
                                                                                         (
-                                                                                            (hn == "bind") ||
+                                                                                            (hn == "or") ||
                                                                                             (
-                                                                                                (hn == "with-arena") ||
+                                                                                                (hn == "values") ||
                                                                                                 (
-                                                                                                    (hn == "catch-return") ||
+                                                                                                    (hn == "mv-let") ||
                                                                                                     (
-                                                                                                        (hn == "return-val") ||
+                                                                                                        (hn == "bind") ||
                                                                                                         (
-                                                                                                            (hn == "def") ||
-                                                                                                            ((hn == "def-") || ((hn == "defun") || ((hn == "defun-local") || (hn == "export"))))
+                                                                                                            (hn == "with-arena") ||
+                                                                                                            (
+                                                                                                                (hn == "catch-return") ||
+                                                                                                                (
+                                                                                                                    (hn == "return-val") ||
+                                                                                                                    (
+                                                                                                                        (hn == "def") ||
+                                                                                                                        ((hn == "def-") || ((hn == "defun") || ((hn == "defun-local") || (hn == "export"))))
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
                                                                                                         )
                                                                                                     )
                                                                                                 )
@@ -1766,7 +1777,10 @@ pub fn xa_air_l_infer_retcnt_loop(stk: Val, fn_ret_map: Val, has_mv: Val, max_cn
                 (hn == "__xa_raw_f64_struct") ||
                 (hn == "__xa_raw_f64_ref") ||
                 (hn == "__xa_raw_i64_struct") ||
-                (hn == "__xa_raw_i64_ref")) {
+                (hn == "__xa_raw_i64_ref") ||
+                (hn == "__xa_plain_vec_p") ||
+                (hn == "__xa_raw_f64_struct_p") ||
+                (hn == "__xa_raw_i64_struct_p")) {
                 let s1 = if al_truthy(in_catch) {
                     xa_air_l_push_all_mode(args, sym("scan-ret"), env, true, rem)
                 } else {
@@ -2075,7 +2089,10 @@ pub fn xa_air_l_expr_can_mv_loop(stk: Val, mv_set: Val, fn_ret_map: Val) -> Val 
                 (hn == "__xa_raw_f64_struct") ||
                 (hn == "__xa_raw_f64_ref") ||
                 (hn == "__xa_raw_i64_struct") ||
-                (hn == "__xa_raw_i64_ref")) {
+                (hn == "__xa_raw_i64_ref") ||
+                (hn == "__xa_plain_vec_p") ||
+                (hn == "__xa_raw_f64_struct_p") ||
+                (hn == "__xa_raw_i64_struct_p")) {
                 xa_air_l_expr_can_mv_loop(if al_truthy(in_catch) {
                     xa_air_l_push_all_mode(args, sym("scan-ret"), env, true, rem)
                 } else {
@@ -2438,7 +2455,10 @@ pub fn xa_air_l_exact_mv_loop(stk: Val, n: Val, fn_ret_map: Val, sigs: Val, exac
                 (hn == "__xa_raw_f64_struct") ||
                 (hn == "__xa_raw_f64_ref") ||
                 (hn == "__xa_raw_i64_struct") ||
-                (hn == "__xa_raw_i64_ref")) {
+                (hn == "__xa_raw_i64_ref") ||
+                (hn == "__xa_plain_vec_p") ||
+                (hn == "__xa_raw_f64_struct_p") ||
+                (hn == "__xa_raw_i64_struct_p")) {
                 xa_air_l_exact_mv_loop(rem, n, fn_ret_map, sigs, exact_m)
             } else if (hn == "__xa_uniq") {
                 xa_air_l_exact_mv_loop((if pairp(tail(args)) { cons(vec![sym("tail"), nth(1, args), env, None], rem) } else { rem }), n, fn_ret_map, sigs, exact_m)
@@ -3251,21 +3271,51 @@ pub fn xa_air_l_emit_br_plain(cvar: Val, t_blk: Val, f_blk: Val) -> Val {
     )
 }
 
-/// Emit one return-type guard (scalar `h.check`, boxed/raw struct kind+len+tag check, or ADT tag-range check) on `v`.
-pub fn xa_air_l_emit_one_retguard(v: Val, gk: Val, st: Val) -> Val {
+/// Branch to `bok` iff `v` is a plain tag-5 boxed vector (subtag 104 only, rejecting raw structs 120/152), else `btr`.
+pub fn xa_air_l_emit_plain_vec_guard_br(v: Val, bok: Val, btr: Val, st: Val) -> Val {
+    let kr = xa_air_l_emit1("pvk", "b1", "h.is", vec![vec![sym("imm-kind"), "vec"], vec![sym("var"), v]], st);
+    let b1 = xa_air_l_fresh_blk("pvg1_", tail(kr));
+    let b2 = xa_air_l_fresh_blk("pvg2_", tail(b1));
+    let st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(b1), btr), tail(b2));
+    let st2 = xa_air_l_open_blk(head(b1), None, None, st1);
+    let r1 = xa_air_l_emit1("pvf64", "b1", "h.is", vec![vec![sym("imm-kind"), "raw-f64-struct"], vec![sym("var"), v]], st2);
+    let st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(r1), btr, head(b2)), tail(r1));
+    let st4 = xa_air_l_open_blk(head(b2), None, None, st3);
+    let r2 = xa_air_l_emit1("pvi64", "b1", "h.is", vec![vec![sym("imm-kind"), "raw-i64-struct"], vec![sym("var"), v]], st4);
+    xa_air_l_close_blk(xa_air_l_emit_br_plain(head(r2), btr, bok), tail(r2))
+}
+
+/// Emit a runtime return guard validating a `(tuple ...)` plain boxed vector (subtag 104) of exact length `n`.
+pub fn xa_air_l_emit_tup_retguard(v: Val, n: Val, st: Val) -> Val {
+    let bl = xa_air_l_fresh_blk("tgl_", st);
+    let bok = xa_air_l_fresh_blk("tgok_", tail(bl));
+    let btr = xa_air_l_fresh_blk("tgtr_", tail(bok));
+    let st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), head(btr), tail(btr));
+    let st2 = xa_air_l_open_blk(head(bl), None, None, st1);
+    let lnr = xa_air_l_emit1("tgln", "val", "h.vec.len", vec![vec![sym("var"), v]], st2);
+    let cnr = xa_air_l_emit_int(n, tail(lnr));
+    let lck = xa_air_l_emit1("tglk", "b1", "h.fx.eq", vec![vec![sym("var"), head(lnr)], vec![sym("var"), head(cnr)]], tail(cnr));
+    let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bok), head(btr)), tail(lck));
+    let __th_2 = xa_air_l_open_blk(head(btr), None, vec!["cold"], __th_1);
+    let __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "type"]], None, None), __th_2);
+    let __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3);
+    cons(v, __th_4)
+}
+
+/// Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, or `tup`) on `v`.
+pub fn xa_air_l_emit_one_retguard_nonopt(v: Val, gk: Val, st: Val) -> Val {
     if stringp(gk) {
         xa_air_l_emit1("rg", "val", "h.check", vec![vec![sym("imm-kind"), gk], vec![sym("var"), v]], st)
     } else if (pairp(gk) && al_eq(head(gk), sym("adt"))) {
         let base = nth(1, gk);
         let nvars = nth(2, gk);
-        let kr = xa_air_l_emit1("agk", "b1", "h.is", vec![vec![sym("imm-kind"), "vec"], vec![sym("var"), v]], st);
-        let bl = xa_air_l_fresh_blk("agl_", tail(kr));
+        let bl = xa_air_l_fresh_blk("agl_", st);
         let bt = xa_air_l_fresh_blk("agt_", tail(bl));
         let blo = xa_air_l_fresh_blk("aglo_", tail(bt));
         let bhi = xa_air_l_fresh_blk("aghi_", tail(blo));
         let bok = xa_air_l_fresh_blk("agok_", tail(bhi));
         let btr = xa_air_l_fresh_blk("agtr_", tail(bok));
-        let st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), head(btr)), tail(btr));
+        let st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), head(btr), tail(btr));
         let st2 = xa_air_l_open_blk(head(bl), None, None, st1);
         let vvr = xa_air_l_emit1("agv", "val", "h.refine", vec![vec![sym("var"), v], vec![sym("imm-fact"), vec!["kind", "vec"]]], st2);
         let lnr = xa_air_l_emit1("agln", "val", "h.vec.len", vec![vec![sym("var"), head(vvr)]], tail(vvr));
@@ -3294,15 +3344,22 @@ pub fn xa_air_l_emit_one_retguard(v: Val, gk: Val, st: Val) -> Val {
         (al_eq(head(gk), sym("struct")) ||
             al_eq(head(gk), sym("raw-f64-struct")) ||
             al_eq(head(gk), sym("raw-i64-struct")))) {
+        let is_boxed = al_eq(head(gk), sym("struct"));
         let kstr = (if al_eq(head(gk), sym("raw-f64-struct")) { "raw-f64-struct" } else { (if al_eq(head(gk), sym("raw-i64-struct")) { "raw-i64-struct" } else { "vec" }) });
         let nf = nth(1, gk);
         let tsym_str = nth(2, gk);
-        let kr = xa_air_l_emit1("sgk", "b1", "h.is", vec![vec![sym("imm-kind"), kstr], vec![sym("var"), v]], st);
-        let bl = xa_air_l_fresh_blk("sgl_", tail(kr));
+        let bl = xa_air_l_fresh_blk("sgl_", st);
         let bt = xa_air_l_fresh_blk("sgt_", tail(bl));
         let bok = xa_air_l_fresh_blk("sgok_", tail(bt));
         let btr = xa_air_l_fresh_blk("sgtr_", tail(bok));
-        let st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), head(btr)), tail(btr));
+        let st1 = if al_truthy(is_boxed) {
+            xa_air_l_emit_plain_vec_guard_br(v, head(bl), head(btr), tail(btr))
+        } else {
+            {
+                let kr = xa_air_l_emit1("sgk", "b1", "h.is", vec![vec![sym("imm-kind"), kstr], vec![sym("var"), v]], tail(btr));
+                xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), head(btr)), tail(kr))
+            }
+        };
         let st2 = xa_air_l_open_blk(head(bl), None, None, st1);
         let raw_p = (!(al_eq(head(gk), sym("struct"))));
         let lck = if al_truthy(raw_p) {
@@ -3337,8 +3394,27 @@ pub fn xa_air_l_emit_one_retguard(v: Val, gk: Val, st: Val) -> Val {
         cons(v, __th_4)
     } else if (pairp(gk) && al_eq(head(gk), sym("pvec"))) {
         xa_air_l_emit_pvec_retguard(v, st)
+    } else if (pairp(gk) && al_eq(head(gk), sym("tup"))) {
+        xa_air_l_emit_tup_retguard(v, nth(1, gk), st)
     } else {
         cons(v, st)
+    }
+}
+
+/// Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`.
+pub fn xa_air_l_emit_one_retguard(v: Val, gk: Val, st: Val) -> Val {
+    if (pairp(gk) && al_eq(head(gk), sym("opt"))) {
+        let knil = xa_air_l_emit1("ogn", "b1", "h.null?", vec![vec![sym("var"), v]], st);
+        let bchk = xa_air_l_fresh_blk("ogc_", tail(knil));
+        let bok = xa_air_l_fresh_blk("ogok_", tail(bchk));
+        let st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(knil), head(bok), head(bchk)), tail(bok));
+        let st2 = xa_air_l_open_blk(head(bchk), None, None, st1);
+        let ir = xa_air_l_emit_one_retguard_nonopt(v, nth(1, gk), st2);
+        let __th_1 = xa_air_l_close_blk(xa_air_mk_term("jump", vec![vec![sym("blk-ref"), head(bok), None]], None, None), tail(ir));
+        let __th_2 = xa_air_l_open_blk(head(bok), None, None, __th_1);
+        cons(v, __th_2)
+    } else {
+        xa_air_l_emit_one_retguard_nonopt(v, gk, st)
     }
 }
 
@@ -6537,6 +6613,12 @@ pub fn xa_air_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk:
                     let eval_list = (if ci.is_none() { args } else { vec![head(args)] });
                     xa_air_l_eval_args(eval_list, env, sym("raw-i64-ref"), vec![ci, in_tail, want_mv, (numberp(knf) && (ci <= knf))], kstk, st)
                 }
+            } else if (hn == "__xa_plain_vec_p") {
+                if (!(argc == 1)) {
+                    xa_air_l_cont(vec![sym("err"), "air-lower: __xa_plain_vec_p expects 1 arg"], kstk, st)
+                } else {
+                    xa_air_l_eval(nth(0, args), env, None, 1, cons(vec![sym("plain-vec-p"), in_tail, want_mv], kstk), st)
+                }
             } else if ((hn == "__xa_raw_f64_struct_p") || (hn == "__xa_raw_i64_struct_p")) {
                 let sub = (if (hn == "__xa_raw_f64_struct_p") { 120 } else { 152 });
                 if (!(argc == 3)) {
@@ -7403,7 +7485,10 @@ pub fn xa_air_l_cont_term_pass_p(tag: Val) -> Val {
                                                                                         al_eq(tag, sym("val-cmp")) ||
                                                                                         (
                                                                                             al_eq(tag, sym("bin-with-val")) ||
-                                                                                            (al_eq(tag, sym("pair2")) || al_eq(tag, sym("raw-struct-p")))
+                                                                                            (
+                                                                                                al_eq(tag, sym("pair2")) ||
+                                                                                                (al_eq(tag, sym("plain-vec-p")) || al_eq(tag, sym("raw-struct-p")))
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )
@@ -7426,6 +7511,34 @@ pub fn xa_air_l_cont_term_pass_p(tag: Val) -> Val {
             )
         )
     )
+}
+
+/// Lower `__xa_plain_vec_p`: return `t` iff `v` is a tag-5 boxed vector with subtag 104 (excluding raw structs 120/152).
+pub fn xa_air_l_emit_plain_vec_p(v: Val, in_tail: Val, want_mv: Val, rem: Val, st: Val) -> Val {
+    let kr = xa_air_l_emit1("pvk", "b1", "h.is", vec![vec![sym("imm-kind"), "vec"], vec![sym("var"), v]], st);
+    let b1 = xa_air_l_fresh_blk("pv1_", tail(kr));
+    let b2 = xa_air_l_fresh_blk("pv2_", tail(b1));
+    let bok = xa_air_l_fresh_blk("pvo_", tail(b2));
+    let bf = xa_air_l_fresh_blk("pvf_", tail(bok));
+    let bj = xa_air_l_fresh_blk("pvj_", tail(bf));
+    let st1 = xa_air_l_close_blk(xa_air_l_br_term(head(kr), head(b1), head(bf), tail(bj)), tail(bj));
+    let st2 = xa_air_l_open_blk_mut(head(b1), None, None, st1);
+    let r1 = xa_air_l_emit1("pvf64", "b1", "h.is", vec![vec![sym("imm-kind"), "raw-f64-struct"], vec![sym("var"), v]], st2);
+    let st3 = xa_air_l_close_blk(xa_air_l_br_term(head(r1), head(bf), head(b2), tail(r1)), tail(r1));
+    let st4 = xa_air_l_open_blk_mut(head(b2), None, None, st3);
+    let r2 = xa_air_l_emit1("pvi64", "b1", "h.is", vec![vec![sym("imm-kind"), "raw-i64-struct"], vec![sym("var"), v]], st4);
+    let st5 = xa_air_l_close_blk(xa_air_l_br_term(head(r2), head(bf), head(bok), tail(r2)), tail(r2));
+    let st6 = xa_air_l_open_blk_mut(head(bok), None, None, st5);
+    let tvr = xa_air_l_emit_t(st6);
+    let st7 = xa_air_l_close_blk(xa_air_l_jump_term(head(bj), vec![head(tvr)], tail(tvr)), tail(tvr));
+    let st8 = xa_air_l_open_blk_mut(head(bf), None, None, st7);
+    let nvr = xa_air_l_emit_nil(st8);
+    let st9 = xa_air_l_close_blk(xa_air_l_jump_term(head(bj), vec![head(nvr)], tail(nvr)), tail(nvr));
+    let vr = xa_air_l_fresh_vals_loop("mr_", 1, st9, None);
+    let pnames = head(vr);
+    let jparams = xa_air_l_params_add_nil_facts(xa_air_l_mk_dst_specs(pnames, None), None);
+    let st10 = xa_air_l_open_blk_mut(head(bj), jparams, None, tail(vr));
+    xa_air_l_return(vec![sym("ok"), head(pnames)], in_tail, want_mv, rem, st10)
 }
 
 /// Lower `__xa_raw_{f64,i64}_struct_p`: emit short-circuiting kind (`h.is`, foldable by facts), exact header size
@@ -8269,6 +8382,8 @@ pub fn xa_air_l_cont(vres: Val, kstk: Val, st: Val) -> Val {
                 let st2 = xa_air_l_close_blk(xa_air_mk_term("jump", vec![vec![sym("blk-ref"), jblk, jargs]], None, None), st1);
                 xa_air_l_cont(vec![sym("term")], rem, st2)
             }
+        } else if al_eq(tag, sym("plain-vec-p")) {
+            xa_air_l_emit_plain_vec_p(nth(1, vres), nth(1, fr), nth(2, fr), rem, st)
         } else if al_eq(tag, sym("raw-struct-p")) {
             xa_air_l_emit_raw_struct_p(nth(1, vres), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), rem, st)
         } else {
@@ -9110,15 +9225,109 @@ pub fn xa_air_l_cmod_body_expr(body: Vec<Val>) -> Val {
     }
 }
 
-/// Synthesize a source-level runtime guard expression validating a struct (boxed or raw-f64/raw-i64) or
-/// ADT value against its tag and arity.
-pub fn xa_air_l_cmod_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val {
+/// Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
+pub fn xa_air_l_parse_uint_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            xa_air_l_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+        } else {
+            None
+        }
+    }
+}
+
+/// Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
+pub fn xa_air_l_parse_uint(s: Val) -> Val {
+    if (stringp(s) && (s.len() > 0)) {
+        xa_air_l_parse_uint_loop(s, 0, s.len(), 0)
+    } else {
+        None
+    }
+}
+
+/// Strip one or more leading `"opt:"` prefixes from a normalized optional runtime type string.
+pub fn xa_air_l_strip_opt_pfx(s: Val) -> Val {
+    if (stringp(s) &&
+        (s.len() >= 5) &&
+        ((&s[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:")) {
+        xa_air_l_strip_opt_pfx((&s[4..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else {
+        s
+    }
+}
+
+/// Synthesize an inline primitive predicate expression for the inner type of an `"opt:<inner>"` guard.
+pub fn xa_air_l_cmod_prim_guard_expr(var_sym: Val, pt: Val) -> Val {
+    if (pt == "i64") {
+        vec![
+            sym("and"),
+            vec![sym("__xa_b_numberp"), var_sym],
+            vec![sym("__xa_b_>="), var_sym, -1152921504606846976],
+            vec![sym("__xa_b_<="), var_sym, 1152921504606846975]
+        ]
+    } else if (pt == "f64") {
+        vec![sym("__xa_b_f64p"), var_sym]
+    } else if (pt == "str") {
+        vec![sym("__xa_b_stringp"), var_sym]
+    } else if (pt == "sym") {
+        vec![sym("__xa_b_symbolp"), var_sym]
+    } else if (pt == "pair") {
+        vec![sym("__xa_b_pairp"), var_sym]
+    } else if (pt == "list") {
+        vec![sym("or"), vec![sym("__xa_b_null"), var_sym], vec![sym("__xa_b_pairp"), var_sym]]
+    } else if (pt == "fn") {
+        vec![sym("__xa_b_functionp"), var_sym]
+    } else if (pt == "vec") {
+        vec![sym("__xa_b_vecp"), var_sym]
+    } else if (pt == "map") {
+        vec![sym("__xa_b_mapp"), var_sym]
+    } else if (pt == "slice") {
+        vec![sym("__xa_b_slicep"), var_sym]
+    } else if (pt == "pid") {
+        vec![sym("__xa_b_pidp"), var_sym]
+    } else if (pt == "future") {
+        vec![sym("__xa_b_futurep"), var_sym]
+    } else if (pt == "i64-vec") {
+        vec![sym("__xa_b_i64-vecp"), var_sym]
+    } else if (pt == "f64-vec") {
+        vec![sym("__xa_b_f64-vecp"), var_sym]
+    } else if (pt == "f32-vec") {
+        vec![sym("__xa_b_f32-vecp"), var_sym]
+    } else if (pt == "i32-vec") {
+        vec![sym("__xa_b_i32-vecp"), var_sym]
+    } else if (pt == "u8-vec") {
+        vec![sym("__xa_b_u8-vecp"), var_sym]
+    } else {
+        None
+    }
+}
+
+/// Synthesize a source-level runtime guard expression for non-optional complex types (`pvec`, `future`,
+/// `tup:<N>`, boxed/raw structs, and ADTs).
+pub fn xa_air_l_cmod_struct_guard_nonopt(var_sym: Val, pt: Val, cmod: Val) -> Val {
     if (!stringp(pt)) {
         None
+    } else if (pt == "future") {
+        vec![sym("__xa_b_futurep"), var_sym]
+    } else if ((pt.len() >= 5) &&
+        ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "tup:")) {
+        let n = xa_air_l_parse_uint((&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        if n.is_none() {
+            None
+        } else {
+            vec![
+                sym("and"),
+                vec![sym("__xa_plain_vec_p"), var_sym],
+                vec![sym("__xa_b_fx="), vec![sym("__xa_b_vec-len"), var_sym], n]
+            ]
+        }
     } else if (pt == "pvec") {
         vec![
             sym("and"),
-            vec![sym("__xa_b_vecp"), var_sym],
+            vec![sym("__xa_plain_vec_p"), var_sym],
             vec![sym("__xa_b_fx="), vec![sym("__xa_b_vec-len"), var_sym], 5],
             vec![sym("__xa_b_eq"), vec![sym("__xa_b_vec-ref"), var_sym, 0], vec![sym("quote"), sym("__pvec")]],
             vec![
@@ -9172,7 +9381,7 @@ pub fn xa_air_l_cmod_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val 
             } else {
                 vec![
                     sym("and"),
-                    vec![sym("__xa_b_vecp"), var_sym],
+                    vec![sym("__xa_plain_vec_p"), var_sym],
                     vec![sym("__xa_b_fx="), vec![sym("__xa_b_vec-len"), var_sym], (nf + 1)],
                     vec![sym("__xa_b_eq"), vec![sym("__xa_b_vec-ref"), var_sym, 0], vec![sym("quote"), tsym]]
                 ]
@@ -9194,7 +9403,7 @@ pub fn xa_air_l_cmod_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val 
                 let nvars = xa_list_len(nth(1, drec));
                 vec![
                     sym("and"),
-                    vec![sym("__xa_b_vecp"), var_sym],
+                    vec![sym("__xa_plain_vec_p"), var_sym],
                     vec![sym("__xa_b_fx>="), vec![sym("__xa_b_vec-len"), var_sym], 1],
                     vec![
                         sym("let"),
@@ -9220,6 +9429,28 @@ pub fn xa_air_l_cmod_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val 
         } else {
             None
         }
+    }
+}
+
+/// Synthesize a source-level runtime guard expression validating a struct, ADT, `pvec`, `future`,
+/// `tup:<N>`, or `opt:<inner>` value.
+pub fn xa_air_l_cmod_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val {
+    if (!stringp(pt)) {
+        None
+    } else if ((pt.len() >= 5) &&
+        ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:")) {
+        let inner = xa_air_l_strip_opt_pfx(pt);
+        let ig = al_or(
+            xa_air_l_cmod_prim_guard_expr(var_sym, inner),
+            || xa_air_l_cmod_struct_guard_nonopt(var_sym, inner, cmod)
+        );
+        if ig.is_none() {
+            None
+        } else {
+            vec![sym("or"), vec![sym("__xa_b_null"), var_sym], ig]
+        }
+    } else {
+        xa_air_l_cmod_struct_guard_nonopt(var_sym, pt, cmod)
     }
 }
 
@@ -9293,6 +9524,8 @@ pub fn xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList {
         "__xa_b_eq",
         "__xa_b_fx=",
         "__xa_b_fx>=",
+        "__xa_b_fx<",
+        "__xa_fixp",
         "__xa_b_numberp",
         "__xa_b_>=",
         "__xa_b_<",
@@ -9300,9 +9533,21 @@ pub fn xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList {
         "__xa_b_fxand",
         "__xa_b_fxshr",
         "__xa_b_null",
+        "__xa_b_f64p",
+        "__xa_b_stringp",
+        "__xa_b_symbolp",
+        "__xa_b_pairp",
+        "__xa_b_functionp",
+        "__xa_b_mapp",
+        "__xa_b_slicep",
+        "__xa_b_pidp",
+        "__xa_b_futurep",
+        "__xa_b_i64-vecp",
+        "__xa_b_f64-vecp",
+        "__xa_b_f32-vecp",
+        "__xa_b_i32-vecp",
+        "__xa_b_u8-vecp",
         "__xa_b_error",
-        "__xa_b_fx<",
-        "__xa_fixp",
         "and",
         "or",
         "if",
@@ -9314,6 +9559,7 @@ pub fn xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList {
         "__air_pshf",
         "__air_proot",
         "__air_ptail",
+        "__xa_plain_vec_p",
         "__xa_raw_f64_struct_p",
         "__xa_raw_i64_struct_p"
     ]
@@ -9381,11 +9627,11 @@ pub fn xa_air_l_cmod_raw_i64_ctor_p(rtype: Val, body: Val, cmod: Val) -> Val {
 }
 
 /// Map a compiler-module type code (`1` -> `i64`, primitive type string) to a scalar AIR guard name,
-/// excluding `any`/`bool`/struct/ADT types.
+/// excluding `any`/`bool`/struct/ADT/`pvec`/`future`/`tup:`/`opt:` types.
 pub fn xa_air_l_cmod_type_sym_name(tc: Val, allowbig: Val) -> Val {
     if (al_truthy(allowbig) && (tc == 1)) {
         None
-    } else if (tc.is_none() || (tc == 0) || (tc == "bool") || (tc == "pvec")) {
+    } else if (tc.is_none() || (tc == 0) || (tc == "bool") || (tc == "pvec") || (tc == "future")) {
         None
     } else if (tc == 1) {
         "i64"
@@ -9393,7 +9639,11 @@ pub fn xa_air_l_cmod_type_sym_name(tc: Val, allowbig: Val) -> Val {
         if (((tc.len() >= 7) &&
                 ((&tc[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:")) ||
             ((tc.len() >= 4) &&
-                ((&tc[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:"))) {
+                ((&tc[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:")) ||
+            ((tc.len() >= 5) &&
+                ((&tc[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "tup:")) ||
+            ((tc.len() >= 5) &&
+                ((&tc[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:"))) {
             None
         } else {
             tc
@@ -9455,13 +9705,22 @@ pub fn xa_air_l_cmod_caps_mask(dcaps: Val, mask: Val) -> Val {
     }
 }
 
-/// Build a structured return-guard descriptor for a struct (`struct`/`raw-f64-struct`/`raw-i64-struct`),
-/// persistent vector (`pvec`), or ADT return type.
-pub fn xa_air_l_cmod_struct_ret_guard(pt: Val, cmod: Val) -> Val {
+/// Build a non-optional structured return-guard descriptor for structs, `pvec`, `future`, `tup:<N>`, or ADTs.
+pub fn xa_air_l_cmod_struct_ret_guard_nonopt(pt: Val, cmod: Val) -> Val {
     if (!stringp(pt)) {
         None
     } else if (pt == "pvec") {
         vec![sym("pvec")]
+    } else if (pt == "future") {
+        "future"
+    } else if ((pt.len() >= 5) &&
+        ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "tup:")) {
+        let n = xa_air_l_parse_uint((&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        if n.is_none() {
+            None
+        } else {
+            vec![sym("tup"), n]
+        }
     } else {
         let nf = xa_typ_struct_nf(pt, cmod);
         if numberp(nf) {
@@ -9491,6 +9750,24 @@ pub fn xa_air_l_cmod_struct_ret_guard(pt: Val, cmod: Val) -> Val {
         } else {
             None
         }
+    }
+}
+
+/// Build a structured return-guard descriptor for a struct, `pvec`, `future`, `tup:<N>`, `opt:<inner>`, or ADT return type.
+pub fn xa_air_l_cmod_struct_ret_guard(pt: Val, cmod: Val) -> Val {
+    if (!stringp(pt)) {
+        None
+    } else if ((pt.len() >= 5) &&
+        ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "opt:")) {
+        let inner = xa_air_l_strip_opt_pfx(pt);
+        let ig = al_or(xa_air_l_cmod_struct_ret_guard_nonopt(inner, cmod), || xa_air_l_guard_kind_sym(inner));
+        if ig.is_none() {
+            None
+        } else {
+            vec![sym("opt"), ig]
+        }
+    } else {
+        xa_air_l_cmod_struct_ret_guard_nonopt(pt, cmod)
     }
 }
 
@@ -10338,6 +10615,15 @@ pub fn xa_air_l_cw_refine_atom(tst: Val, env: Val, ctx: Val) -> Val {
             ], env),
             env
         )
+    } else if (pairp(tst) &&
+        symbolp(head(tst)) &&
+        al_truthy(xa_air_proper_list_p(tst)) &&
+        (xa_list_len(tst) == 2) &&
+        (head(tst).to_string() == "__xa_plain_vec_p") &&
+        symbolp(nth(1, tst)) &&
+        (!(nth(1, tst)).is_none()) &&
+        (!(al_eq(nth(1, tst), true)))) {
+        cons(xa_air_l_cw_narrow(nth(1, tst), "vec", env), env)
     } else if (symbolp(tst) &&
         (!tst.is_none()) &&
         (!(al_eq(tst, true))) &&
@@ -10654,6 +10940,7 @@ pub fn xa_air_l_cw_ev_list(e: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val 
                 xa_air_l_cw_run(ks, cons(sym("none"), vs), ctx)
             }
         } else if ((hn == "__xa_raw_i64_ref") ||
+            (hn == "__xa_plain_vec_p") ||
             (hn == "__xa_raw_f64_struct_p") ||
             (hn == "__xa_raw_i64_struct_p")) {
             xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("popn"), argc, sym("none")], ks)), vs, ctx)
