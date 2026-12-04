@@ -3562,7 +3562,71 @@ static uint32_t extract_param_sym(VM *vm, Val p, const char *form_name) {
     vm_errorf(vm, "%s parameter must be symbol or (name Type [pred])", form_name);
 }
 
-static void s0_validate_tparams(VM *vm, Val tp_start, const char *ctx) {
+static bool s0_type_is_unique(VM *vm, Val typ) {
+    if (is_sym(typ)) {
+        return vm->syms[sym_id(typ)].name[0] == '!';
+    }
+    if (is_obj_kind(typ, OBJ_STR)) {
+        ObjStr *s = (ObjStr *)as_obj(typ);
+        return s->len > 0 && s->data[0] == '!';
+    }
+    if (is_pair(typ)) {
+        Val hd = as_pair(typ)->car;
+        if (is_sym(hd)) return vm->syms[sym_id(hd)].name[0] == '!';
+        if (is_obj_kind(hd, OBJ_STR)) {
+            ObjStr *s = (ObjStr *)as_obj(hd);
+            return s->len > 0 && s->data[0] == '!';
+        }
+    }
+    return false;
+}
+
+static uint32_t s0_extract_lambda_or_bind_sym(VM *vm, Val spec, const char *err_msg) {
+    if (is_sym(spec)) return sym_id(spec);
+    if (is_pair(spec) && is_sym(as_pair(spec)->car) &&
+        is_pair(as_pair(spec)->cdr) && is_nil(as_pair(as_pair(spec)->cdr)->cdr)) {
+        Val typ = as_pair(as_pair(spec)->cdr)->car;
+        if (s0_type_is_unique(vm, typ)) {
+            vm_errorf(vm, "Type error: uniqueness annotation ! is not supported in lambda/bind");
+        }
+        return sym_id(as_pair(spec)->car);
+    }
+    vm_errorf(vm, "%s", err_msg);
+}
+
+static bool s0_is_valid_eff_param_name(const SymEntry *se) {
+    if (se->len < 2 || se->name[0] != '!') return false;
+    if (memchr(se->name, '/', se->len) != NULL) return false;
+    const char *suf = se->name + 1;
+    size_t suf_len = se->len - 1;
+    static const char *const reserved[] = {
+        "io", "fs", "fs-ro", "fs-rw", "net", "exec", "actors", "jit", "try", "dyn", "pure",
+        "vec", "map", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"
+    };
+    for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
+        if (suf_len == strlen(reserved[i]) && memcmp(suf, reserved[i], suf_len) == 0) return false;
+    }
+    return true;
+}
+
+static bool s0_is_eff_clause(VM *vm, Val c0) {
+    if (is_sym(c0)) {
+        const SymEntry *se = &vm->syms[sym_id(c0)];
+        return se->len > 0 && se->name[0] == '!';
+    }
+    if (!is_pair(c0)) return false;
+    Val cur = c0;
+    while (is_pair(cur)) {
+        Val el = as_pair(cur)->car;
+        if (!is_sym(el)) return false;
+        const SymEntry *se = &vm->syms[sym_id(el)];
+        if (se->len == 0 || se->name[0] != '!') return false;
+        cur = as_pair(cur)->cdr;
+    }
+    return is_nil(cur);
+}
+
+static void s0_validate_tparams(VM *vm, Val tp_start, const char *ctx, bool allow_eff) {
     SpecialSyms *ss = &vm->sp_syms;
     if (!is_pair(tp_start)) {
         vm_errorf(vm, "%s generic header requires at least one type parameter", ctx);
@@ -3574,10 +3638,22 @@ static void s0_validate_tparams(VM *vm, Val tp_start, const char *ctx) {
             vm_errorf(vm, "%s type parameter must be non-reserved symbol", ctx);
         }
         uint32_t tid = sym_id(elem);
+        const SymEntry *tse = &vm->syms[tid];
+        const char *tname = tse->name;
+        if (tse->len > 0 && tname[0] == '!') {
+            if (!allow_eff) {
+                vm_errorf(vm, "%s type parameter %s cannot start with !", ctx, tname);
+            }
+            if (!s0_is_valid_eff_param_name(tse)) {
+                vm_errorf(vm, "Invalid effect parameter %s in %s", tname, ctx);
+            }
+        } else if (tse->len == 0 || memchr(tname, '/', tse->len) != NULL) {
+            vm_errorf(vm, "Invalid type parameter %s in %s", tname, ctx);
+        }
         Val prev = tp_start;
         while (prev != tp) {
             if (sym_id(as_pair(prev)->car) == tid) {
-                vm_errorf(vm, "Duplicate type parameter %s in %s", vm->syms[tid].name, ctx);
+                vm_errorf(vm, "Duplicate type parameter %s in %s", tname, ctx);
             }
             prev = as_pair(prev)->cdr;
         }
@@ -3604,7 +3680,7 @@ static void s0_validate_type_decl(VM *vm, Val args) {
         sym_id(as_pair(thdr)->car) == vm->sp_syms.t) {
         vm_errorf(vm, "Malformed type declaration header");
     }
-    s0_validate_tparams(vm, as_pair(thdr)->cdr, "type");
+    s0_validate_tparams(vm, as_pair(thdr)->cdr, "type", false);
 }
 
 /* Special-form heads that cannot be ->> steps. Compared by length + bytes so a symbol with an embedded
@@ -4819,15 +4895,20 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             Val vc = vars;
             while (is_pair(vc)) {
                 Val vs = as_pair(vc)->car;
-                if (!is_sym(vs)) {
-                    vm_errorf(vm, "%s variable must be symbol", vm->syms[hid].name);
+                uint32_t vsid = s0_extract_lambda_or_bind_sym(
+                    vm, vs, "Malformed bind/mv-let variable spec");
+                for (uint32_t i = 0; i < nv; i++) {
+                    if (vbuf[i] == vsid) {
+                        vm_errorf(vm, "Duplicate variable %s in %s",
+                                  vm->syms[vsid].name, vm->syms[hid].name);
+                    }
                 }
                 if (nv == vcap) {
                     vcap = vcap ? vcap * 2u : 8u;
                     vbuf = xrealloc(vbuf, vcap * sizeof(uint32_t));
                     cc_v.ptr = vbuf;
                 }
-                vbuf[nv++] = sym_id(vs);
+                vbuf[nv++] = vsid;
                 vc = as_pair(vc)->cdr;
             }
             if (!is_nil(vc)) vm_errorf(vm, "Malformed %s vars", vm->syms[hid].name);
@@ -4890,7 +4971,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             return;
         }
 
-        /* (lambda (params...) body...) */
+        /* (lambda (params...) [-> RetType] body...) */
         if (hid == ss->sym_lambda) {
             if (!is_pair(args) || !is_pair(as_pair(args)->cdr)) {
                 vm_errorf(vm, "lambda requires params and body");
@@ -4905,13 +4986,14 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             Val pc = plist;
             while (is_pair(pc)) {
                 Val pe = as_pair(pc)->car;
-                if (!is_sym(pe)) {
-                    if (is_pair(pe)) {
-                        vm_errorf(vm, "Malformed lambda form: typed parameters are not supported in lambda/bind");
+                uint32_t psid = s0_extract_lambda_or_bind_sym(
+                    vm, pe, "Malformed lambda params");
+                for (uint32_t i = 0; i < np; i++) {
+                    if (params[i] == psid) {
+                        vm_errorf(vm, "Duplicate parameter %s in lambda",
+                                  vm->syms[psid].name);
                     }
-                    vm_errorf(vm, "Malformed lambda params");
                 }
-                uint32_t psid = sym_id(pe);
                 if (np == pcap) {
                     size_t nc = pcap * 2u;
                     uint32_t *np2 = xmalloc(nc * sizeof(uint32_t));
@@ -4927,9 +5009,18 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                 vm_errorf(vm, "Malformed lambda params");
             }
             if (is_pair(body) && is_sym(as_pair(body)->car) &&
-                sym_id(as_pair(body)->car) == ss->sym_arrow &&
-                is_pair(as_pair(body)->cdr) && is_pair(as_pair(as_pair(body)->cdr)->cdr)) {
-                vm_errorf(vm, "Malformed lambda form: typed parameters are not supported in lambda/bind");
+                sym_id(as_pair(body)->car) == ss->sym_arrow) {
+                if (!is_pair(as_pair(body)->cdr)) {
+                    vm_errorf(vm, "lambda requires body after -> return type");
+                }
+                Val ret_type = as_pair(as_pair(body)->cdr)->car;
+                if (s0_type_is_unique(vm, ret_type)) {
+                    vm_errorf(vm, "Type error: uniqueness annotation ! is not supported in lambda/bind");
+                }
+                if (!is_pair(as_pair(as_pair(body)->cdr)->cdr)) {
+                    vm_errorf(vm, "lambda requires body after -> return type");
+                }
+                body = as_pair(as_pair(body)->cdr)->cdr;
             }
             /* Proto.arity is 16-bit: 65536 parameters would silently wrap to 0 */
             if (np > 65535u) vm_errorf(vm, "Too many parameters in lambda (>65535)");
@@ -4955,7 +5046,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             if (is_sym(fn_hdr)) {
                 fn_sym = sym_id(fn_hdr);
             } else if (is_pair(fn_hdr) && is_sym(as_pair(fn_hdr)->car)) {
-                s0_validate_tparams(vm, as_pair(fn_hdr)->cdr, vm->syms[hid].name);
+                s0_validate_tparams(vm, as_pair(fn_hdr)->cdr, vm->syms[hid].name, true);
                 fn_sym = sym_id(as_pair(fn_hdr)->car);
             } else {
                 vm_errorf(vm, "%s requires name, params, and body", vm->syms[hid].name);
@@ -4993,12 +5084,9 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                 body = as_pair(as_pair(body)->cdr)->cdr;
             }
             if (is_pair(body) && is_pair(as_pair(body)->cdr)) {
-                Val b0 = as_pair(body)->car;
-                bool is_eff = false;
-                if (is_sym(b0) && vm->syms[sym_id(b0)].name[0] == '!') is_eff = true;
-                else if (is_pair(b0) && is_sym(as_pair(b0)->car) &&
-                         vm->syms[sym_id(as_pair(b0)->car)].name[0] == '!') is_eff = true;
-                if (is_eff) body = as_pair(body)->cdr;
+                if (s0_is_eff_clause(vm, as_pair(body)->car)) {
+                    body = as_pair(body)->cdr;
+                }
             }
             while (is_pair(body) && is_pair(as_pair(body)->cdr) && is_pair(as_pair(body)->car)) {
                 Val ch = as_pair(as_pair(body)->car)->car;
@@ -5457,12 +5545,9 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
                             rest = as_pair(as_pair(rest)->cdr)->cdr;
                         }
                         if (is_pair(rest) && is_pair(as_pair(rest)->cdr)) {
-                            Val c0 = as_pair(rest)->car;
-                            bool is_eff = false;
-                            if (is_sym(c0) && vm->syms[sym_id(c0)].name[0] == '!') is_eff = true;
-                            else if (is_pair(c0) && is_sym(as_pair(c0)->car) &&
-                                     vm->syms[sym_id(as_pair(c0)->car)].name[0] == '!') is_eff = true;
-                            if (is_eff) rest = as_pair(rest)->cdr;
+                            if (s0_is_eff_clause(vm, as_pair(rest)->car)) {
+                                rest = as_pair(rest)->cdr;
+                            }
                         }
                         DPUSH_ELEMS(rest, 0);
                     }
@@ -5470,7 +5555,13 @@ static bool s0_has_defmacro_p(VM *vm, Val forms) {
                 }
                 if (hid == ss->sym_lambda) {
                     if (is_pair(tl)) {
-                        DPUSH_ELEMS(as_pair(tl)->cdr, 0);
+                        Val rest = as_pair(tl)->cdr;
+                        if (is_pair(rest) && is_sym(as_pair(rest)->car) &&
+                            sym_id(as_pair(rest)->car) == ss->sym_arrow &&
+                            is_pair(as_pair(rest)->cdr) && is_pair(as_pair(as_pair(rest)->cdr)->cdr)) {
+                            rest = as_pair(as_pair(rest)->cdr)->cdr;
+                        }
+                        DPUSH_ELEMS(rest, 0);
                     }
                     continue;
                 }
@@ -9248,7 +9339,8 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                 size_t lex_save = vm->expand_lex_top;
                 Val vc = vars;
                 while (is_pair(vc)) {
-                    if (is_sym(as_pair(vc)->car)) s0_lex_push(vm, sym_id(as_pair(vc)->car));
+                    uint32_t vsid = 0;
+                    if (extract_bind_sym_opt(as_pair(vc)->car, &vsid)) s0_lex_push(vm, vsid);
                     vc = as_pair(vc)->cdr;
                 }
                 Val nbody = s0_expand_list_items(vm, as_pair(as_pair(args)->cdr)->cdr, false, 0);
@@ -9264,13 +9356,29 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                 size_t lex_save = vm->expand_lex_top;
                 Val pc = plist;
                 while (is_pair(pc)) {
-                    Val p = as_pair(pc)->car;
-                    if (is_sym(p)) s0_lex_push(vm, sym_id(p));
+                    uint32_t psid = 0;
+                    if (extract_bind_sym_opt(as_pair(pc)->car, &psid)) s0_lex_push(vm, psid);
                     pc = as_pair(pc)->cdr;
                 }
+                size_t hdr_start = vm->root_top;
+                root_push(vm, hd);
+                root_push(vm, plist);
+                if (is_pair(rest) && is_sym(as_pair(rest)->car) &&
+                    sym_id(as_pair(rest)->car) == ss->sym_arrow &&
+                    is_pair(as_pair(rest)->cdr)) {
+                    root_push(vm, as_pair(rest)->car);
+                    root_push(vm, as_pair(as_pair(rest)->cdr)->car);
+                    rest = as_pair(as_pair(rest)->cdr)->cdr;
+                }
+                size_t hdr_end = vm->root_top;
                 Val nbody = s0_expand_list_items(vm, rest, false, 0);
                 vm->expand_lex_top = lex_save;
-                Val res = alloc_pair(vm, hd, alloc_pair(vm, plist, nbody));
+                Val res = nbody;
+                root_push(vm, res);
+                for (size_t k = hdr_end; k > hdr_start; k--) {
+                    res = alloc_pair(vm, vm->roots[k - 1], res);
+                    vm->roots[hdr_end] = res;
+                }
                 vm->root_top = rsave;
                 return res;
             }
@@ -9394,11 +9502,7 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                     }
                     if (is_pair(rest) && is_pair(as_pair(rest)->cdr)) {
                         Val c0 = as_pair(rest)->car;
-                        bool is_eff = false;
-                        if (is_sym(c0) && vm->syms[sym_id(c0)].name[0] == '!') is_eff = true;
-                        else if (is_pair(c0) && is_sym(as_pair(c0)->car) &&
-                                 vm->syms[sym_id(as_pair(c0)->car)].name[0] == '!') is_eff = true;
-                        if (is_eff) {
+                        if (s0_is_eff_clause(vm, c0)) {
                             root_push(vm, c0);
                             rest = as_pair(rest)->cdr;
                         }
@@ -10426,6 +10530,28 @@ static int run_self_test(bool gc_stress) {
         "(assert-eq \"w2-sb-dm-tp\" (xa-jit-sandbox '((type (F defmacro) (fn (defmacro) defmacro)) (type (defmacro a) (vec a)) (def entry () 42)) \"entry\" '() \"none\" 67108864 100000) #(ok 42))\n"
         "(assert-eq \"w2-sb-dm-bypass\" (at (xa-jit-sandbox '((def type (x y) (+ x y)) (type (defmacro m () 1) 2) (def entry () 42)) \"entry\" '() \"none\" 67108864 100000) 0) 'err)\n"
         "(assert-eq \"w2-shadow-type\" (let ((type (lambda (x y) (+ x y)))) (type 10 20)) 30)\n"
+        ";; 13. Wave T7 typing & effect features (typed lambda/bind, effect-poly def, ?/tuple/future/values)\n"
+        "(type OptInt (? i64))\n"
+        "(type PairIS (tuple i64 str))\n"
+        "(type FutInt (future i64))\n"
+        "(type MvIS (values i64 str))\n"
+        "(def (poly-eff a !e) ((x a) (f (fn (a) a !e))) -> a !e (funcall f x))\n"
+        "(def (poly-eff2 a !e) ((x a) (f (fn (a) a !e))) -> a (!io !e) (funcall f x))\n"
+        "(def t7-types ((o (? i64)) (p (tuple i64 str)) (fut (future i64))) -> (values i64 str)\n"
+        "  (values (+ (if (null o) 0 o) (+ (at p 0) (force fut))) (at p 1)))\n"
+        "(assert-eq \"t7-lam1\" ((lambda ((x i64) y) -> i64 (+ x y)) 40 2) 42)\n"
+        "(assert-eq \"t7-lam2\" ((lambda ((x i64)) x) 1) 1)\n"
+        "(assert-eq \"t7-lam3\" ((lambda (x) -> i64 x) 1) 1)\n"
+        "(assert-eq \"t7-lam4\" ((lambda ((x i64)) -> i64 x) 1) 1)\n"
+        "(assert-eq \"t7-bind1\" (bind ((a i64) (b str)) (values 40 \"hi\") (+ a (len b))) 42)\n"
+        "(assert-eq \"t7-bind2\" (mv-let ((a i64) b) (values 40 2) (+ a b)) 42)\n"
+        "(assert-eq \"t7-poly-eff\" (poly-eff 41 (lambda ((n i64)) -> i64 (+ n 1))) 42)\n"
+        "(assert-eq \"t7-poly-eff2\" (poly-eff2 40 (lambda ((n i64)) -> i64 (+ n 2))) 42)\n"
+        "(assert-eq \"t7-types\" (bind ((n i64) (s str)) (t7-types 10 (vec 20 \"ok\") (future 12)) (list n s)) '(42 \"ok\"))\n"
+        "(assert-eq \"t7-mac-lam\" ((lambda ((my-when (fn (i64) i64))) -> i64 (my-when 9)) (lambda (x) (+ x 1))) 10)\n"
+        "(assert-eq \"t7-mac-bind\" (bind ((my-when (fn (i64) i64))) (values (lambda (x) (+ x 2))) (my-when 8)) 10)\n"
+        "(assert-eq \"t7-sb-lam-dm\" (xa-jit-sandbox '((def (g a !e) ((x a) (f (fn (a) a !e))) -> a !e (funcall f x)) (def entry () (g 41 (lambda ((x i64)) -> (fn (defmacro) i64) (+ x 1))))) \"entry\" '() \"none\" 67108864 100000) #(ok 42))\n"
+        "(assert-eq \"t7-sb-cap-dm\" (at (xa-jit-sandbox '((def (g a !e) ((x a)) -> a (!io (defmacro m () 1)) x) (def entry () (g 1))) \"entry\" '() \"none\" 67108864 100000) 0) 'err)\n"
         "'macro-self-test-ok\n";
 
     VM vm2;
@@ -10453,19 +10579,34 @@ static int run_self_test(bool gc_stress) {
         "(type (DupTp a a) (pair a a))",
         "(type (ResTp t) i64)",
         "(type t i64)",
+        "(type (Bad !e) i64)",
         "(def (empty-tp) (x) x)",
         "(def (bad-tp 42) (x) x)",
         "(def (dup-tp a a) ((x a)) x)",
         "(def (res-tp t) ((x i64)) x)",
+        "(def (bad !io) ((x i64)) x)",
+        "(def (bad !pure) ((x i64)) x)",
+        "(def (bad !vec) ((x i64)) x)",
+        "(def (bad !u8-vec) ((x i64)) x)",
+        "(def (bad !) ((x i64)) x)",
+        "(def (dup-eff a !e !e) ((x a)) x)",
         "(def bad-p1 ((x)) x)",
         "(def bad-p2 ((x . 123)) x)",
         "(def bad-p3 ((x i64 (> x 0) extra)) x)",
         "((lambda ((x)) x) 1)",
         "((lambda ((x . 123)) x) 1)",
+        "((lambda ((x i64 (> x 0))) x) 1)",
         "((lambda ((x i64 (> x 0) extra)) x) 1)",
-        "((lambda ((x i64)) x) 1)",
-        "((lambda (x) -> i64 x) 1)",
-        "((lambda ((x i64)) -> i64 x) 1)",
+        "(lambda ((v !vec)) v)",
+        "(lambda ((v (!vec i64))) v)",
+        "(lambda ((x i64)) -> !vec x)",
+        "(lambda ((x i64) x) x)",
+        "(lambda (x) -> i64)",
+        "(bind ((v !vec)) (vec 1) v)",
+        "(bind ((v (!vec i64))) (vec 1) v)",
+        "(bind ((a)) (values 1) a)",
+        "(bind ((a i64 extra)) (values 1) a)",
+        "(bind ((a i64) (a str)) (values 1 \"x\") a)",
         /* bc965f5 audit: improper and/or/if/case are clean compile errors (no as_pair type confusion) */
         "(and . 1)",
         "(or . 1)",
@@ -10500,6 +10641,69 @@ static int run_self_test(bool gc_stress) {
         }
         vm_trap_pop(&bvm, &btf);
         vm_destroy(&bvm);
+    }
+    /* Verify exact uniqueness error message for lambda/bind and bodyless lambda macro-ret safety */
+    {
+        static const char *const uniq_rej[] = {
+            "(lambda ((v !vec)) v)",
+            "(lambda ((v (!vec i64))) v)",
+            "(lambda ((v \"!vec\")) v)",
+            "(lambda ((x i64)) -> !vec x)",
+            "(lambda ((x i64)) -> \"!vec\" x)",
+            "(bind ((v !vec)) (vec 1) v)",
+            "(bind ((v (!vec i64))) (vec 1) v)",
+            "(bind ((v \"!vec\")) (vec 1) v)"
+        };
+        for (volatile size_t ui = 0; ui < sizeof(uniq_rej) / sizeof(uniq_rej[0]); ui++) {
+            VM uvm;
+            vm_init(&uvm, gc_stress);
+            TrapFrame utf;
+            vm_trap_push(&uvm, &utf);
+            int jumped = setjmp(utf.env);
+            if (jumped == 0) {
+                vm_run_source(&uvm, uniq_rej[ui], strlen(uniq_rej[ui]), NULL);
+                ok3 = false;
+            } else if (!strstr(uvm.err_msg, "Type error: uniqueness annotation ! is not supported in lambda/bind")) {
+                ok3 = false;
+            }
+            vm_trap_pop(&uvm, &utf);
+            vm_destroy(&uvm);
+        }
+        static const char *const no_body_macro_ret =
+            "(defmacro boom () (error \"MACRO-RAN-IN-RET-TYPE\")) (lambda (x) -> (boom))";
+        VM mvm;
+        vm_init(&mvm, gc_stress);
+        TrapFrame mtf;
+        vm_trap_push(&mvm, &mtf);
+        if (setjmp(mtf.env) == 0) {
+            vm_run_source(&mvm, no_body_macro_ret, strlen(no_body_macro_ret), NULL);
+            ok3 = false;
+        } else if (!strstr(mvm.err_msg, "lambda requires body after -> return type")) {
+            ok3 = false;
+        }
+        vm_trap_pop(&mvm, &mtf);
+        vm_destroy(&mvm);
+
+        static const struct { const char *src; const char *want; } l2_rej[] = {
+            { "(lambda (x) ->)", "lambda requires body after -> return type" },
+            { "(def (bad-tp a/b) (x) x)", "Invalid type parameter a/b in def" },
+            { "(def (bad-ep !a/b) (x) x)", "Invalid effect parameter !a/b in def" },
+            { "(type (BadT a/b) a/b)", "Invalid type parameter a/b in type" }
+        };
+        for (volatile size_t li = 0; li < sizeof(l2_rej) / sizeof(l2_rej[0]); li++) {
+            VM lvm2;
+            vm_init(&lvm2, gc_stress);
+            TrapFrame ltf2;
+            vm_trap_push(&lvm2, &ltf2);
+            if (setjmp(ltf2.env) == 0) {
+                vm_run_source(&lvm2, l2_rej[li].src, strlen(l2_rej[li].src), NULL);
+                ok3 = false;
+            } else if (!strstr(lvm2.err_msg, l2_rej[li].want)) {
+                ok3 = false;
+            }
+            vm_trap_pop(&lvm2, &ltf2);
+            vm_destroy(&lvm2);
+        }
     }
     {
         static const char *empty_progn_prog = "(defmacro m-ep () '(progn)) 99 (m-ep)";
