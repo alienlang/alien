@@ -46,6 +46,7 @@ httpssession_buf(#httpssession{buf = Val}) -> Val.
 httpssession_with_buf(Rec, Val) -> Rec#httpssession{buf = Val}.
 
 %% Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls.
+%% The pattern lists every TLSConnection field (fd first, then keys, sequences, traffic secrets, KeyUpdate flag).
 % local
 % -spec tls_conn_fd(acr_tls:tlsconnection()) -> integer().
 tls_conn_fd(Conn) ->

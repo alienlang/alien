@@ -661,12 +661,13 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         use_fma = __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
 #endif
-        static const char KEY_PREFIX[] = "c11-v12|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math|";
-        static const char KEY_FMA[] = "c11-v12|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math -mfma|";
+        static const char KEY_PREFIX[] = "c11-v13|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math|";
+        static const char KEY_FMA[] = "c11-v13|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math -mfma|";
         RtSha256 ctx;
         rt_sha256_init(&ctx);
         if (use_fma) rt_sha256_update(&ctx, KEY_FMA, sizeof(KEY_FMA) - 1);
         else rt_sha256_update(&ctx, KEY_PREFIX, sizeof(KEY_PREFIX) - 1);
+        rt_sha256_update(&ctx, ALIEN_KERNEL_PROLOGUE, sizeof(ALIEN_KERNEL_PROLOGUE) - 1);
         if (code_len > 0) rt_sha256_update(&ctx, code, code_len);
         char hex[65];
         rt_sha256_hex(&ctx, hex);

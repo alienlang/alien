@@ -6046,13 +6046,43 @@ def xa_air_rt_core_num_routines():
                 ],
                 [
                     sym("let"),
-                    [[sym("acc"), sym("val"), sym("first")], [sym("i"), sym("i64"), 1]],
+                    [
+                        [sym("acc"), sym("val"), sym("first")],
+                        [sym("f64_fold"), sym("i64"), 0],
+                        [sym("i"), sym("i64"), 1]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym(">="), sym("argc"), 3],
+                            [sym("!="), [sym("call"), "rt_variadic_f64p", sym("first")], 0]
+                        ],
+                        [
+                            sym("set!"),
+                            sym("f64_fold"),
+                            [sym("call"), "rt_variadic_f64p", [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], 1, 8, 0]]
+                        ]
+                    ],
                     [
                         sym("while"),
                         [sym("<"), sym("i"), sym("argc")],
                         [
                             sym("let"),
                             [[sym("elem"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], sym("i"), 8, 0]]],
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym("!="), sym("f64_fold"), 0],
+                                    [sym("=="), [sym("call"), "rt_variadic_f64p", sym("elem")], 0]
+                                ],
+                                [
+                                    sym("progn"),
+                                    [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("elem")]],
+                                    [sym("ret"), [None]]
+                                ]
+                            ],
                             [sym("set!"), sym("acc"), [sym("call"), "rt_sub2", sym("acc"), sym("elem")]],
                             [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
                         ]

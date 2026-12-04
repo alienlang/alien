@@ -3057,7 +3057,17 @@ def xa_air_rt_w1n_routines():
                                     [
                                         sym("if"),
                                         [sym("=="), [sym("val->i64"), sym("b")], 0],
-                                        [sym("progn"), [sym("call-void"), "rt_div_zero"], [sym("ret"), [None]]]
+                                        [
+                                            sym("let"),
+                                            [[sym("ta"), sym("i64"), [sym("and"), [sym("val->i64"), sym("a")], 7]]],
+                                            [
+                                                sym("if"),
+                                                [sym("and"), [sym("!="), sym("ta"), 0], [sym("!="), sym("ta"), 6]],
+                                                [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
+                                            ],
+                                            [sym("call-void"), "rt_div_zero"],
+                                            [sym("ret"), [None]]
+                                        ]
                                     ],
                                     [
                                         sym("let*"),

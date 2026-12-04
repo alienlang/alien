@@ -85,7 +85,8 @@
   (ensures (= result (+ x x)))
   (* x 2))
 
-;; Proves 2D transpose index mapping is an involution on linear row-major coordinates.
+;; Proves swapping row and column coordinates twice recovers the original row-major index.
+;; This integer model does not prove an implementation of tensor transpose.
 (def fuse-transpose-involution ((rows i64) (cols i64) (r i64) (c i64)) -> i64
   (requires (and (> rows 0) (<= rows 10000)
                  (> cols 0) (<= cols 10000)
