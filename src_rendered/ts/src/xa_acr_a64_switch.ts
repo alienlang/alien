@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 47 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 48 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -402,53 +402,36 @@ function xaAcrA64DescReleaseIr(): unknown {
   ];
 }
 
+/** Prepend the exact number of zero pairs for one region, with no clear-loop overhead. */
+// local
+function xaAcrA64ClearPairs(reg: unknown, n: unknown, tail_2: unknown): unknown {
+  if ((n === 0n)) {
+    return tail_2;
+  } else {
+    return xaAcrA64ClearPairs(reg, (n - 1n), cons([sym("stp-off"), 31n, 31n, reg, (2n * (n - 1n))], tail_2));
+  }
+}
+
 /** Clear a retired descriptor or only the live control/root regions of a TC before reuse. */
 // local
 function xaAcrA64ClearIr(): unknown {
-  return [
-    [sym("lbl"), "rt_acr_clear_desc"],
-    [sym("movz"), 1n, 14n, 0n],
-    [sym("lbl"), "rt_acr_clear_desc.loop"],
-    [sym("stp-off"), 31n, 31n, 0n, 0n],
-    [sym("add-i"), 0n, 0n, 16n],
-    [sym("subs-i"), 1n, 1n, 1n],
-    [sym("bcond"), "ne", "rt_acr_clear_desc.loop"],
-    [sym("ret")],
-    [sym("lbl"), "rt_acr_clear_tc"],
-    [sym("mov-rr"), 9n, 0n],
-    [sym("movz"), 1n, 32n, 0n],
-    [sym("lbl"), "rt_acr_clear_tc.fixed"],
-    [sym("stp-off"), 31n, 31n, 0n, 0n],
-    [sym("add-i"), 0n, 0n, 16n],
-    [sym("subs-i"), 1n, 1n, 1n],
-    [sym("bcond"), "ne", "rt_acr_clear_tc.fixed"],
-    [sym("add-i12"), 0n, 9n, 15n],
-    [sym("add-i"), 0n, 0n, 1952n],
-    [sym("stp-off"), 31n, 31n, 0n, 0n],
-    [sym("stp-off"), 31n, 31n, 0n, 2n],
-    [sym("add-i12"), 0n, 9n, 15n],
-    [sym("add-i"), 0n, 0n, 4032n],
-    [sym("stp-off"), 31n, 31n, 0n, 0n],
-    [sym("stp-off"), 31n, 31n, 0n, 2n],
-    [sym("stp-off"), 31n, 31n, 0n, 4n],
-    [sym("stp-off"), 31n, 31n, 0n, 6n],
-    [sym("add-i12"), 0n, 9n, 17n],
-    [sym("movz"), 1n, 10n, 0n],
-    [sym("lbl"), "rt_acr_clear_tc.cache"],
-    [sym("stp-off"), 31n, 31n, 0n, 0n],
-    [sym("add-i"), 0n, 0n, 16n],
-    [sym("subs-i"), 1n, 1n, 1n],
-    [sym("bcond"), "ne", "rt_acr_clear_tc.cache"],
-    [sym("str-x"), 31n, 0n, 0n],
-    [sym("add-i12"), 0n, 9n, 30n],
-    [sym("movz"), 1n, 7n, 0n],
-    [sym("lbl"), "rt_acr_clear_tc.acr"],
-    [sym("stp-off"), 31n, 31n, 0n, 0n],
-    [sym("add-i"), 0n, 0n, 16n],
-    [sym("subs-i"), 1n, 1n, 1n],
-    [sym("bcond"), "ne", "rt_acr_clear_tc.acr"],
-    [sym("ret")]
-  ];
+  const __th_1 = [[sym("ret")]];
+  const __th_2 = xaAcrA64ClearPairs(1n, 7n, __th_1);
+  const __th_3 = cons([sym("add-i12"), 1n, 0n, 30n], __th_2);
+  const __th_4 = cons([sym("str-x"), 31n, 1n, 160n], __th_3);
+  const __th_5 = xaAcrA64ClearPairs(1n, 10n, __th_4);
+  const __th_6 = cons([sym("add-i12"), 1n, 0n, 17n], __th_5);
+  const __th_7 = xaAcrA64ClearPairs(1n, 4n, __th_6);
+  const __th_8 = cons([sym("add-i"), 1n, 1n, 4032n], __th_7);
+  const __th_9 = cons([sym("add-i12"), 1n, 0n, 15n], __th_8);
+  const __th_10 = xaAcrA64ClearPairs(1n, 2n, __th_9);
+  const __th_11 = cons([sym("add-i"), 1n, 1n, 1952n], __th_10);
+  const __th_12 = cons([sym("add-i12"), 1n, 0n, 15n], __th_11);
+  const __th_13 = xaAcrA64ClearPairs(0n, 32n, __th_12);
+  const __th_14 = cons([sym("lbl"), "rt_acr_clear_tc"], __th_13);
+  const __th_15 = cons([sym("ret")], __th_14);
+  const __th_16 = xaAcrA64ClearPairs(0n, 14n, __th_15);
+  return cons([sym("lbl"), "rt_acr_clear_desc"], __th_16);
 }
 
 /** Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend. */

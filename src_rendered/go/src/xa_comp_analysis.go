@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2139 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2143 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -20595,9 +20595,11 @@ func xaScanExternC(f any, rem any, mod any) any {
 	mod2 := xaScanRecordFntype(anm, pnorms, rnorm, true, mod1)
 	tt := xaCmodTyptbl(mod2)
 	ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
-	st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
-	mod3 := xaCmodSetTyptbl(mod2, []any{ft, xaSbPut(alCat(" ?extern_c:", anm), true, st)})
-	return xaScanTopRaw(rem, mod3)
+	__th_1 := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	__th_2 := xaSbPut(alCat(" ?extern_c:", anm), true, __th_1)
+	__th_3 := []any{ft, __th_2}
+	__th_4 := xaCmodSetTyptbl(mod2, __th_3)
+	return xaScanTopRaw(rem, __th_4)
 }
 
 // Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and export roots.
@@ -20843,13 +20845,14 @@ func xaScanRecordFneff(fname any, fneffparams any, fneffdecl any, mod any) any {
 func xaScanRecordFfiRawFntype(fname any, rawptypes any, rawrtype any, hasret any, mod any) any {
 	tt := xaCmodTyptbl(mod)
 	ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
-	st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
-	nst := xaSbPut(
+	__th_1 := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	__th_2 := xaSbPut(
 		alCat(" ?ffi_raw:", fname),
 		alCons(rawptypes, func() any { if alTruthy(hasret) { return rawrtype }; return nil }()),
-		st,
+		__th_1,
 	)
-	return xaCmodSetTyptbl(mod, []any{ft, nst})
+	__th_3 := []any{ft, __th_2}
+	return xaCmodSetTyptbl(mod, __th_3)
 }
 
 // Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
@@ -36515,6 +36518,25 @@ func xaStrictCheckMod(mod any) any {
 // Core gradual/generic type inference and checking pass with optional type-check and `$f64` ABI gates,
 // enforcing `--strict-types`, syncing fixparams, stripping let/bind/lambda annotations, and honoring `--no-typecheck`.
 func xaInferTypesModOpts(mod any, doChk any, doF64abi any) any {
+	return alHead(xaInferTypesModCore(mod, doChk, doF64abi, nil))
+}
+
+// Runs the generic checker now, or with `defer` returns it as a deferred `(gtyp names funs tops ft2 st0 msets wlim)`
+// check: the checker only validates (it returns `t` or raises), so its verdict never changes the typed module. The
+// check keeps the pre-strip `funs`/`tops`, so `xa-strip-let-ann-mod` never changes what it sees. A sandbox work budget
+// (`wlim`) always checks inline.
+func xaTypGtypRunOrDefer(defer_ any, names any, funs any, tops any, ft2 any, st0 any, msets any, wlim any) any {
+	if (alTruthy(defer_) && (wlim == nil)) {
+		return alCons(true, []any{alSym("gtyp"), names, funs, tops, ft2, st0, msets, wlim})
+	} else {
+		return alCons(xaGtypCheckModLim(names, funs, tops, ft2, st0, msets, wlim), nil)
+	}
+}
+
+// `xa-infer-types-mod-opts` returning `(module . deferred-check)`: with `defer`, the generic checker is handed back as
+// a `(gtyp ...)` check (see `xa-typ-gtyp-run-or-defer`) for the caller to run, else the check slot is `nil`. A deferred
+// check has not run when the annotation strip raises, so a deferring caller must fall back to the canonical order.
+func xaInferTypesModCore(mod any, doChk any, doF64abi any, defer_ any) any {
 	_cf := xaCheckStrictNotcConflict(mod)
 	strictP := xaCmodStrictTypesP(mod)
 	tt0 := xaCmodTyptbl(mod)
@@ -36539,14 +36561,14 @@ func xaInferTypesModOpts(mod any, doChk any, doF64abi any) any {
 	fixp0 := xaCmodXcmfixparams(mod)
 	if ((hasexp == nil) && (untyped_ho == nil) && (xaCmodO2P(mod) == nil)) {
 		if (fixp0 == nil) {
-			return mod
+			return alCons(mod, nil)
 		} else {
 			names := xaCmodXcmfunord(mod)
 			funs := xaCmodXcmfuns(mod)
 			synced := xaTypSyncFixLoop(names, funs, nil, fixp0)
 			v := alTail(alTail(alTail(mod)))
 			mod1 := xaCmodWithV(mod, alPut(v, 17, alTail(synced)))
-			return xaCmodSetTyptbl(mod1, []any{alHead(synced), nil})
+			return alCons(xaCmodSetTyptbl(mod1, []any{alHead(synced), nil}), nil)
 		}
 	} else {
 		ft0 := func() any { if (tt0 == nil) { return nil }; return alHead(tt0) }()
@@ -36630,7 +36652,7 @@ func xaInferTypesModOpts(mod any, doChk any, doF64abi any) any {
 				return st0
 			}
 		}()
-		ok := func() any {
+		okc := func() any {
 			if (alTruthy(doChk) && alTruthy(hasexp) && (notc == nil)) {
 				if alTruthy(xaTypChkDefuns(names, funs, ftc, st0, msets)) {
 					tops := xaCmodXcmtops(mod)
@@ -36643,31 +36665,36 @@ func xaInferTypesModOpts(mod any, doChk any, doF64abi any) any {
 						}
 					}()
 					if (alTruthy(oktop) && alTruthy(runGtyp)) {
-						return xaGtypCheckModLim(names, funs, tops, ftc, stg0, msets, xaGtypWorkLim(mod))
+						return xaTypGtypRunOrDefer(defer_, names, funs, tops, ftc, stg0, msets, xaGtypWorkLim(mod))
 					} else {
-						return oktop
+						return alCons(oktop, nil)
 					}
 				} else {
-					return nil
+					return alCons(nil, nil)
 				}
 			} else if alTruthy(runGtyp) {
-				return xaGtypCheckModLim(names, funs, xaCmodXcmtops(mod), ftc, stg0, msets, xaGtypWorkLim(mod))
+				return xaTypGtypRunOrDefer(
+					defer_,
+					names,
+					funs,
+					xaCmodXcmtops(mod),
+					ftc,
+					stg0,
+					msets,
+					xaGtypWorkLim(mod),
+				)
 			} else {
-				return true
+				return alCons(true, nil)
 			}
 		}()
-		if alTruthy(ok) {
+		if alTruthy(alHead(okc)) {
 			v := alTail(alTail(alTail(mod)))
 			mod1 := xaCmodWithV(mod, alPut(v, 17, alTail(synced)))
 			mod2 := xaCmodSetTyptbl(mod1, []any{ft2, st0})
 			mod3 := xaStripLetAnnMod(mod2)
-			if (alTruthy(doF64abi) && (notc == nil)) {
-				return xaO2AttachF64abi(mod3)
-			} else {
-				return mod3
-			}
+			return alCons(func() any { if (alTruthy(doF64abi) && (notc == nil)) { return xaO2AttachF64abi(mod3) }; return mod3 }(), alTail(okc))
 		} else {
-			return mod
+			return alCons(mod, nil)
 		}
 	}
 }
@@ -49171,16 +49198,9 @@ func xaO2FbipFilterCallers(names any, funs any, unionTbl any, acc any) any {
 	}
 }
 
-// Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
-// using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
-// `noalloc`/`totaltbl` when AST rewriting made no changes.
-func xaO2ComputeLintblMres(mod any, reuse any, noalloc0 any, totaltbl0 any, fseed any, hasraw any, mresTbl any) any {
-	names := xaCmodXcmfunord(mod)
-	funs := xaCmodXcmfuns(mod)
-	tops := xaCmodXcmtops(mod)
-	exps := xaCmodXcmexports(mod)
-	hasexps := ((exps == nil) == nil)
-	expset := xaFpBuildExpSet(exps, nil)
+// FBIP linearity tables `(ctbl vtbl mtbl rtbl)` from unified single-pass seeding and caller pre-filtering, reusing the
+// precomputed `fseed`/`mres-tbl`.
+func xaO2LintblFbip(mod any, names any, funs any, tops any, hasexps any, expset any, fseed any, mresTbl any) any {
 	doC := (xaO2LinOpsShadowedP(funs) == nil)
 	doR := (xaO2RlinOpsShadowedP(funs) == nil)
 	seeds := xaO2FbipSeedAll(names, mod, funs, hasexps, expset, fseed, doC, doR, mresTbl, nil, nil, nil, nil)
@@ -49237,9 +49257,87 @@ func xaO2ComputeLintblMres(mod any, reuse any, noalloc0 any, totaltbl0 any, fsee
 			return xaO2VlinFinalize(names, funs, t2, nil)
 		}
 	}()
-	noalloc := func() any { if alTruthy(reuse) { return noalloc0 }; return xaO2ComputeNoallocWith(mod, hasraw, mresTbl) }()
-	totaltbl := func() any { if alTruthy(reuse) { return totaltbl0 }; return xaO2ComputeTotaltblWith(mod, mresTbl) }()
-	bcetbl := xaO2ComputeBcetblWith(mod, hasexps, expset, mresTbl)
+	return []any{ctbl, vtbl, mtbl, rtbl}
+}
+
+// `pmap-vec` worker running one independent `-O2` lintbl analysis: the FBIP tables, `noalloc`, `totaltbl`, the
+// bounds-check table, or a no-op filler (`nil`) that keeps the wave at the pool's 4-task minimum.
+func xaO2LintblTask(task any) any {
+	tag := alHead(task)
+	a := alTail(task)
+	if alEq(tag, alSym("fbip")) {
+		return xaO2LintblFbip(
+			nth(0, a),
+			nth(1, a),
+			nth(2, a),
+			nth(3, a),
+			nth(4, a),
+			nth(5, a),
+			nth(6, a),
+			nth(7, a),
+		)
+	} else if alEq(tag, alSym("na")) {
+		return xaO2ComputeNoallocWith(nth(0, a), nth(1, a), nth(2, a))
+	} else if alEq(tag, alSym("tt")) {
+		return xaO2ComputeTotaltblWith(nth(0, a), nth(1, a))
+	} else if alEq(tag, alSym("bce")) {
+		return xaO2ComputeBcetblWith(nth(0, a), nth(1, a), nth(2, a), nth(3, a))
+	} else {
+		return nil
+	}
+}
+
+// Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
+// using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
+// `noalloc`/`totaltbl` when AST rewriting made no changes. The analyses are mutually independent, so non-sandbox
+// modules with >=32 defs run them as one 4-task `pmap-vec` wave (in sequential order, so traps keep their precedence).
+func xaO2ComputeLintblMres(mod any, reuse any, noalloc0 any, totaltbl0 any, fseed any, hasraw any, mresTbl any) any {
+	names := xaCmodXcmfunord(mod)
+	funs := xaCmodXcmfuns(mod)
+	tops := xaCmodXcmtops(mod)
+	exps := xaCmodXcmexports(mod)
+	hasexps := ((exps == nil) == nil)
+	expset := xaFpBuildExpSet(exps, nil)
+	parP := ((xaCmodSandboxP(mod) == nil) && (xaListLen(names) >= 32))
+	rv := func() any {
+		if alTruthy(parP) {
+			return pmapVec(
+				xaO2LintblTask,
+				[]any{
+					[]any{alSym("fbip"), mod, names, funs, tops, hasexps, expset, fseed, mresTbl},
+					func() any { if alTruthy(reuse) { return []any{alSym("nop")} }; return []any{alSym("na"), mod, hasraw, mresTbl} }(),
+					func() any { if alTruthy(reuse) { return []any{alSym("nop")} }; return []any{alSym("tt"), mod, mresTbl} }(),
+					[]any{alSym("bce"), mod, hasexps, expset, mresTbl},
+				},
+			)
+		} else {
+			return nil
+		}
+	}()
+	fb := func() any { if alTruthy(parP) { return alAt(rv, 0) }; return xaO2LintblFbip(mod, names, funs, tops, hasexps, expset, fseed, mresTbl) }()
+	ctbl := nth(0, fb)
+	vtbl := nth(1, fb)
+	mtbl := nth(2, fb)
+	rtbl := nth(3, fb)
+	noalloc := func() any {
+		if alTruthy(reuse) {
+			return noalloc0
+		} else if alTruthy(parP) {
+			return alAt(rv, 1)
+		} else {
+			return xaO2ComputeNoallocWith(mod, hasraw, mresTbl)
+		}
+	}()
+	totaltbl := func() any {
+		if alTruthy(reuse) {
+			return totaltbl0
+		} else if alTruthy(parP) {
+			return alAt(rv, 2)
+		} else {
+			return xaO2ComputeTotaltblWith(mod, mresTbl)
+		}
+	}()
+	bcetbl := func() any { if alTruthy(parP) { return alAt(rv, 3) }; return xaO2ComputeBcetblWith(mod, hasexps, expset, mresTbl) }()
 	if ((ctbl == nil) &&
 		(vtbl == nil) &&
 		(mtbl == nil) &&
@@ -49679,6 +49777,8 @@ func xaO2MergeRwVecMres(resVec any, idx any, n any, funs any, mres any, chg any,
 
 // Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` with compact `stub-funs` and 4/8/16 workers
 // for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
+// The two paths are not interchangeable: the sequential loop lets later functions see earlier rewritten bodies (e.g.
+// generated constructors/accessors), while workers see the original stubs, so moving this threshold changes `-O2` code.
 func xaO2RwDefunsParMres(names any, funs any, globs any, fseed any, tfn any, typtbl any, totaltbl0 any, noalloc0 any, fncaps any, hasraw any, retcnts any, mresTbl any, sb any, utbl any) any {
 	n := xaListLen(names)
 	if ((sb == nil) && (n >= 160)) {

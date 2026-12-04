@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 867 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 871 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5066,7 +5066,7 @@ pub fn xa_air_l_scan_setq_loop(stk: Val, acc: Val) -> Val {
 /// is purely immutable.
 pub fn xa_air_l_scan_setq_names(body: Val) -> Val {
     let res = xa_air_l_scan_setq_loop(body, HashMap::new());
-    if map_keys(res).is_none() {
+    if (res.len() == 0) {
         None
     } else {
         res
@@ -9061,7 +9061,7 @@ pub fn xa_air_l_build_blks_loop(raw_blks: Val, blk_id: Val, loophdr: Val, self_t
         let bparams = nth(1, rb);
         let insts_vec = xa_air_list_to_vec(nth(2, rb));
         let term = nth(3, rb);
-        let battrs0 = nth(4, rb);
+        let battrs0 = head(tail(tail(tail(tail(rb)))));
         let battrs = if (al_truthy(loophdr) && (bname == self_tgt)) {
             cons("loop-header", battrs0)
         } else {
@@ -11340,7 +11340,7 @@ pub fn xa_air_l_cw_vec_lit_kind(args: Val, argc: Val) -> Val {
 /// Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 /// every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
 pub fn xa_air_l_cw_ret_kind(nm: Val, ctx: Val) -> Val {
-    let sig = xa_sb_get_val(nm, nth(1, ctx));
+    let sig = xa_sb_get_val(nm, ctx[1]);
     let rg = (if (pairp(sig) && (xa_list_len(sig) >= 4)) { nth(3, sig) } else { None });
     if pairp(rg) {
         if (!(tail(rg).is_none() && (nth(1, sig) == 1))) {
@@ -11350,30 +11350,48 @@ pub fn xa_air_l_cw_ret_kind(nm: Val, ctx: Val) -> Val {
         } else {
             xa_air_l_cw_desc_kind(head(rg))
         }
-    } else if al_truthy(xa_sb_has_p(nm, nth(4, ctx))) {
-        xa_sb_get_val(nm, nth(4, ctx))
+    } else if al_truthy(xa_sb_has_p(nm, ctx[4])) {
+        xa_sb_get_val(nm, ctx[4])
     } else {
         sym("none")
     }
 }
 
-/// Replace slot `i` of the closed-world context `(cands fn-sigs proofs escaped ret-kinds callers cur-fn)`.
+/// Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log)`, where
+/// `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`.
 pub fn xa_air_l_cw_ctx_set(ctx: Val, i: Val, v: Val) -> Val {
     vec![
-        (if (i == 0) { v } else { nth(0, ctx) }),
-        (if (i == 1) { v } else { nth(1, ctx) }),
-        (if (i == 2) { v } else { nth(2, ctx) }),
-        (if (i == 3) { v } else { nth(3, ctx) }),
-        (if (i == 4) { v } else { nth(4, ctx) }),
-        (if (i == 5) { v } else { nth(5, ctx) }),
-        (if (i == 6) { v } else { nth(6, ctx) })
+        (if (i == 0) { v } else { ctx[0] }),
+        (if (i == 1) { v } else { ctx[1] }),
+        (if (i == 2) { v } else { ctx[2] }),
+        (if (i == 3) { v } else { ctx[3] }),
+        (if (i == 4) { v } else { ctx[4] }),
+        (if (i == 5) { v } else { ctx[5] }),
+        (if (i == 6) { v } else { ctx[6] }),
+        (if (i == 7) { v } else { ctx[7] })
+    ]
+}
+
+/// Replace slot `i` (2 or 3) of the closed-world context with `v`, appending event `ev` to its event log when one is
+/// being recorded.
+pub fn xa_air_l_cw_ctx_set_logged(ctx: Val, i: Val, v: Val, ev: Val) -> Val {
+    let lg = ctx[7];
+    vec![
+        ctx[0],
+        ctx[1],
+        (if (i == 2) { v } else { ctx[2] }),
+        (if (i == 3) { v } else { ctx[3] }),
+        ctx[4],
+        ctx[5],
+        ctx[6],
+        (if lg.is_none() { None } else { cons(sym("log"), cons(ev, tail(lg))) })
     ]
 }
 
 /// Mark candidate `nm` as escaped (used as a value, shadowed, or called with a mismatched arity).
 pub fn xa_air_l_cw_escape(nm: Val, ctx: Val) -> Val {
-    if al_truthy(xa_sb_has_p(nm, nth(0, ctx))) {
-        xa_air_l_cw_ctx_set(ctx, 3, xa_sb_put(nm, true, nth(3, ctx)))
+    if al_truthy(xa_sb_has_p(nm, ctx[0])) {
+        xa_air_l_cw_ctx_set_logged(ctx, 3, xa_sb_put(nm, true, ctx[3]), cons(sym("esc"), nm))
     } else {
         ctx
     }
@@ -11382,15 +11400,15 @@ pub fn xa_air_l_cw_escape(nm: Val, ctx: Val) -> Val {
 /// While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
 /// inferred kind re-queues it.
 pub fn xa_air_l_cw_note_call(nm: Val, ctx: Val) -> Val {
-    let cur = nth(6, ctx);
-    if ((!stringp(cur)) || (!(al_truthy(xa_sb_has_p(nm, nth(4, ctx)))))) {
+    let cur = ctx[6];
+    if ((!stringp(cur)) || (!(al_truthy(xa_sb_has_p(nm, ctx[4]))))) {
         ctx
     } else {
-        let cs = xa_sb_get_val(nm, nth(5, ctx));
+        let cs = xa_sb_get_val(nm, ctx[5]);
         if ((!cs.is_none()) && al_truthy(xa_sb_has_p(cur, cs))) {
             ctx
         } else {
-            xa_air_l_cw_ctx_set(ctx, 5, xa_sb_put(nm, xa_sb_put(cur, true, (if cs.is_none() { HashMap::new() } else { cs })), nth(5, ctx)))
+            xa_air_l_cw_ctx_set(ctx, 5, xa_sb_put(nm, xa_sb_put(cur, true, (if cs.is_none() { HashMap::new() } else { cs })), ctx[5]))
         }
     }
 }
@@ -11479,9 +11497,9 @@ pub fn xa_air_l_cw_sym_kind(e: Val, env: Val, ctx: Val) -> Val {
         cons(xa_sb_get_val(nm, vm), ctx)
     } else if al_eq(e, true) {
         cons("symbol", ctx)
-    } else if al_truthy(xa_sb_has_p(nm, nth(0, ctx))) {
+    } else if al_truthy(xa_sb_has_p(nm, ctx[0])) {
         cons("closure", xa_air_l_cw_escape(nm, ctx))
-    } else if al_truthy(xa_sb_has_p(nm, nth(1, ctx))) {
+    } else if al_truthy(xa_sb_has_p(nm, ctx[1])) {
         cons("closure", ctx)
     } else if (nm == "nil") {
         cons("nil", ctx)
@@ -11564,7 +11582,7 @@ pub fn xa_air_l_cw_bi_head(hd: Val, env: Val, ctx: Val) -> Val {
         let hn = symbol_to_string(hd);
         if al_truthy(xa_bi_alias_p(hn)) {
             xa_bi_name(hn)
-        } else if (al_truthy(xa_sb_has_p(hn, head(env))) || al_truthy(xa_sb_has_p(hn, nth(1, ctx)))) {
+        } else if (al_truthy(xa_sb_has_p(hn, head(env))) || al_truthy(xa_sb_has_p(hn, ctx[1]))) {
             None
         } else {
             hn
@@ -11743,7 +11761,7 @@ pub fn xa_air_l_cw_push_cond_rev(rcls: Val, env: Val, ctx: Val, ks: Val) -> Val 
         ks
     } else {
         let cl = head(rcls);
-        let fn_sigs = nth(1, ctx);
+        let fn_sigs = ctx[1];
         xa_air_l_cw_push_cond_rev(tail(rcls), env, ctx, if (!(pairp(cl) && al_truthy(xa_air_proper_list_p(cl)))) {
             cons(vec![sym("push"), sym("none")], ks)
         } else {
@@ -11857,8 +11875,8 @@ pub fn xa_air_l_cw_thread(steps: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> V
                     xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons(vec![sym("bit"), xa_bi_name(hn), argc], k1)), vs, ctx)
                 } else if al_truthy(xa_sb_has_p(hn, head(env))) {
                     xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons(vec![sym("popn"), argc, sym("none")], k1)), vs, ctx)
-                } else if al_truthy(xa_sb_has_p(hn, nth(1, ctx))) {
-                    if (argc == nth(0, xa_sb_get_val(hn, nth(1, ctx)))) {
+                } else if al_truthy(xa_sb_has_p(hn, ctx[1])) {
+                    if (argc == nth(0, xa_sb_get_val(hn, ctx[1]))) {
                         xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons(vec![sym("callt"), hn, argc], k1)), vs, ctx)
                     } else {
                         xa_air_l_cw_run(xa_air_l_cw_push_args(eargs, env, cons(vec![sym("popn"), argc, sym("none")], k1)), vs, xa_air_l_cw_escape(hn, ctx))
@@ -11876,15 +11894,15 @@ pub fn xa_air_l_cw_thread(steps: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> V
 pub fn xa_air_l_cw_ev_call(hn: Val, args: Val, argc: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val {
     if (((hn == "vec") || (hn == "__xa_b_vec")) &&
         (!(al_truthy(xa_sb_has_p(hn, head(env))))) &&
-        (al_truthy(xa_bi_alias_p(hn)) || (!(al_truthy(xa_sb_has_p(hn, nth(1, ctx)))))) &&
+        (al_truthy(xa_bi_alias_p(hn)) || (!(al_truthy(xa_sb_has_p(hn, ctx[1]))))) &&
         (!(xa_air_l_cw_vec_lit_kind(args, argc)).is_none())) {
         xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("popn"), argc, xa_air_l_cw_vec_lit_kind(args, argc)], ks)), vs, ctx)
     } else if al_truthy(xa_bi_alias_p(hn)) {
         xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("bi"), xa_bi_name(hn), argc], ks)), vs, ctx)
     } else if al_truthy(xa_sb_has_p(hn, head(env))) {
         xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("popn"), argc, sym("none")], ks)), vs, ctx)
-    } else if al_truthy(xa_sb_has_p(hn, nth(1, ctx))) {
-        if (argc == nth(0, xa_sb_get_val(hn, nth(1, ctx)))) {
+    } else if al_truthy(xa_sb_has_p(hn, ctx[1])) {
+        if (argc == nth(0, xa_sb_get_val(hn, ctx[1]))) {
             xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("call"), hn, argc], ks)), vs, ctx)
         } else {
             xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("popn"), argc, sym("none")], ks)), vs, xa_air_l_cw_escape(hn, ctx))
@@ -12014,7 +12032,7 @@ pub fn xa_air_l_cw_ev_list(e: Val, env: Val, ks: Val, vs: Val, ctx: Val) -> Val 
                 ), vs, ctx)
             }
         } else if (hn == "cond") {
-            let hasdef = xa_air_l_cw_cond_has_def(args, env, nth(1, ctx));
+            let hasdef = xa_air_l_cw_cond_has_def(args, env, ctx[1]);
             let tail_2 = if al_truthy(hasdef) {
                 cons(vec![sym("join"), argc], ks)
             } else {
@@ -12108,11 +12126,17 @@ pub fn xa_air_l_cw_and_proofs(pg: Val, kinds: Val, old: Val, acc: Val) -> Val {
 
 /// Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs.
 pub fn xa_air_l_cw_record(nm: Val, kinds: Val, ctx: Val) -> Val {
-    let pg = xa_sb_get_val(nm, nth(0, ctx));
-    if (pg.is_none() || al_truthy(xa_sb_has_p(nm, nth(3, ctx)))) {
+    let pg = xa_sb_get_val(nm, ctx[0]);
+    if pg.is_none() {
         ctx
+    } else if al_truthy(xa_sb_has_p(nm, ctx[3])) {
+        if ctx[7].is_none() {
+            ctx
+        } else {
+            xa_air_l_cw_ctx_set_logged(ctx, 2, ctx[2], cons(sym("rec"), cons(nm, kinds)))
+        }
     } else {
-        xa_air_l_cw_ctx_set(ctx, 2, xa_sb_put(nm, xa_air_l_cw_and_proofs(pg, kinds, xa_sb_get_val(nm, nth(2, ctx)), None), nth(2, ctx)))
+        xa_air_l_cw_ctx_set_logged(ctx, 2, xa_sb_put(nm, xa_air_l_cw_and_proofs(pg, kinds, xa_sb_get_val(nm, ctx[2]), None), ctx[2]), cons(sym("rec"), cons(nm, kinds)))
     }
 }
 
@@ -12221,25 +12245,34 @@ pub fn xa_air_l_cw_mark_names(rnames: Val, ctx: Val) -> Val {
     }
 }
 
-/// Walk one definition body with its parameters' guard kinds in scope, returning `(body-kind . ctx)`.
-pub fn xa_air_l_cw_walk_def(d: Val, ctx: Val) -> Val {
+/// Walk one definition body with its parameters' guard kinds in scope, returning `(body-kind . ctx)`. `sq` is the
+/// body's `__xa_setq` name set (xa-air-l-scan-setq-names), computed once so repeated fixpoint walks reuse it.
+pub fn xa_air_l_cw_walk_def_sq(d: Val, sq: Val, ctx: Val) -> Val {
     let body = nth(4, d);
     let rnames = nth(9, d);
-    let sq = xa_air_l_scan_setq_names(body);
     let env = cons(xa_air_l_cw_param_env(rnames, xa_air_l_cw_guards(d), sq, HashMap::new()), sq);
     let r = xa_air_l_cw_run(xa_air_l_cw_push_seq(body, env, None), None, xa_air_l_cw_mark_names(rnames, ctx));
     cons((if pairp(head(r)) { head(head(r)) } else { sym("none") }), tail(r))
 }
 
 /// Record every definition's direct calls and escapes (the final pass, with converged return kinds); returns
-/// `(ctx . body-kinds)` (a name defined twice gets the unknown kind).
-pub fn xa_air_l_cw_scan_defs(defs: Val, ctx: Val, bks: Val) -> Val {
+/// `(ctx . body-kinds)` (a name defined twice gets the unknown kind). `sqs` lists each definition's setq name set.
+pub fn xa_air_l_cw_scan_defs(defs: Val, sqs: Val, ctx: Val, bks: Val) -> Val {
     if defs.is_none() {
         cons(ctx, bks)
     } else {
-        let r = xa_air_l_cw_walk_def(head(defs), ctx);
+        let r = xa_air_l_cw_walk_def_sq(head(defs), head(sqs), ctx);
         let nm = nth(0, head(defs));
-        xa_air_l_cw_scan_defs(tail(defs), tail(r), (if (!stringp(nm)) { bks } else { (if al_truthy(xa_sb_has_p(nm, bks)) { xa_sb_put(nm, sym("none"), bks) } else { xa_sb_put(nm, head(r), bks) }) }))
+        xa_air_l_cw_scan_defs(tail(defs), tail(sqs), tail(r), (if (!stringp(nm)) { bks } else { (if al_truthy(xa_sb_has_p(nm, bks)) { xa_sb_put(nm, sym("none"), bks) } else { xa_sb_put(nm, head(r), bks) }) }))
+    }
+}
+
+/// The setq name set (xa-air-l-scan-setq-names) of every definition body, in definition order.
+pub fn xa_air_l_cw_setq_sets(defs: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_l_cw_setq_sets(tail(defs), cons(xa_air_l_scan_setq_names(nth(4, head(defs))), acc))
     }
 }
 
@@ -12253,7 +12286,8 @@ pub fn xa_air_l_cw_strip_defs(defs: Val, acc: Val) -> Val {
 }
 
 /// Definitions whose call results are inferred from their bodies: neither the entry function nor return-guarded.
-pub fn xa_air_l_cw_infer_defs(defs: Val, dm: Val, acc: Val) -> Val {
+/// Maps each such name to `(def . setq-set)` (`sqs` lists the setq sets of `defs`).
+pub fn xa_air_l_cw_infer_defs(defs: Val, sqs: Val, dm: Val, acc: Val) -> Val {
     if defs.is_none() {
         cons(dm, reverse(acc))
     } else {
@@ -12262,9 +12296,9 @@ pub fn xa_air_l_cw_infer_defs(defs: Val, dm: Val, acc: Val) -> Val {
             pairp(nth(7, d)) ||
             (!(stringp(nth(0, d)))) ||
             al_truthy(xa_sb_has_p(nth(0, d), dm))) {
-            xa_air_l_cw_infer_defs(tail(defs), dm, acc)
+            xa_air_l_cw_infer_defs(tail(defs), tail(sqs), dm, acc)
         } else {
-            xa_air_l_cw_infer_defs(tail(defs), xa_sb_put(nth(0, d), d, dm), cons(nth(0, d), acc))
+            xa_air_l_cw_infer_defs(tail(defs), tail(sqs), xa_sb_put(nth(0, d), cons(d, head(sqs)), dm), cons(nth(0, d), acc))
         }
     }
 }
@@ -12291,27 +12325,62 @@ pub fn xa_air_l_cw_enqueue(names: Val, q: Val, qs: Val) -> Val {
 
 /// Worklist least fixpoint of the inferred return kinds: re-walk a queued definition, join its body kind into its
 /// return kind, and re-queue its callers when that grows. `fuel` bounds the walks; on exhaustion every inferred kind
-/// becomes unknown (sound).
-pub fn xa_air_l_cw_fix(q: Val, qs: Val, dm: Val, ctx: Val, fuel: Val) -> Val {
+/// becomes unknown (sound). Returns `(ctx . logs)`: `logs` maps each walked name to `(body-kind . events)` of its last
+/// walk (escape and call events in walk order), or is nil when the fuel ran out.
+pub fn xa_air_l_cw_fix(q: Val, qs: Val, dm: Val, ctx: Val, fuel: Val, logs: Val) -> Val {
     if q.is_none() {
-        ctx
+        cons(ctx, logs)
     } else if (fuel <= 0) {
-        xa_air_l_cw_ctx_set(ctx, 4, xa_air_l_cw_none_kinds(map_keys(nth(4, ctx)), nth(4, ctx)))
+        cons(xa_air_l_cw_ctx_set(ctx, 4, xa_air_l_cw_none_kinds(map_keys(ctx[4]), ctx[4])), None)
     } else {
         let nm = head(q);
         let qs1 = map_del(qs, nm);
-        let r = xa_air_l_cw_walk_def(xa_sb_get_val(nm, dm), xa_air_l_cw_ctx_set(ctx, 6, nm));
-        let ctx1 = tail(r);
-        let old = xa_sb_get_val(nm, nth(4, ctx1));
+        let de = xa_sb_get_val(nm, dm);
+        let r = xa_air_l_cw_walk_def_sq(head(de), tail(de), xa_air_l_cw_ctx_set(xa_air_l_cw_ctx_set(ctx, 6, nm), 7, vec![sym("log")]));
+        let ctx1 = xa_air_l_cw_ctx_set(tail(r), 7, None);
+        let nlogs = xa_sb_put(nm, cons(head(r), reverse(tail(tail(r)[7]))), logs);
+        let old = xa_sb_get_val(nm, ctx1[4]);
         let nk = xa_air_l_cw_join(old, head(r));
         if (nk == old) {
-            xa_air_l_cw_fix(tail(q), qs1, dm, ctx1, al_wrap((fuel - 1)))
+            xa_air_l_cw_fix(tail(q), qs1, dm, ctx1, al_wrap((fuel - 1)), nlogs)
         } else {
-            let ctx2 = xa_air_l_cw_ctx_set(ctx1, 4, xa_sb_put(nm, nk, nth(4, ctx1)));
-            let cs = xa_sb_get_val(nm, nth(5, ctx2));
+            let ctx2 = xa_air_l_cw_ctx_set(ctx1, 4, xa_sb_put(nm, nk, ctx1[4]));
+            let cs = xa_sb_get_val(nm, ctx2[5]);
             let eq1 = xa_air_l_cw_enqueue((if cs.is_none() { None } else { map_keys(cs) }), tail(q), qs1);
-            xa_air_l_cw_fix(head(eq1), tail(eq1), dm, ctx2, al_wrap((fuel - 1)))
+            xa_air_l_cw_fix(head(eq1), tail(eq1), dm, ctx2, al_wrap((fuel - 1)), nlogs)
         }
+    }
+}
+
+/// Replays one walk's escape and call events (xa-air-l-cw-escape / xa-air-l-cw-record, in walk order) into `ctx`.
+pub fn xa_air_l_cw_replay(evs: Val, ctx: Val) -> Val {
+    if evs.is_none() {
+        ctx
+    } else if al_eq(head(head(evs)), sym("esc")) {
+        xa_air_l_cw_replay(tail(evs), xa_air_l_cw_escape(tail(head(evs)), ctx))
+    } else {
+        xa_air_l_cw_replay(tail(evs), xa_air_l_cw_record(head(tail(head(evs))), tail(tail(head(evs))), ctx))
+    }
+}
+
+/// xa-air-l-cw-scan-defs reusing the fixpoint: when the worklist drains, the last walk of every inferred definition
+/// already saw the final return kinds (any later change would have re-queued it), so its body kind and its escape and
+/// call events equal those of a fresh walk, and replaying the events in definition order reproduces the scan. Other
+/// definitions (entry, return-guarded, a repeated name) are walked as before.
+pub fn xa_air_l_cw_scan_logged(defs: Val, sqs: Val, dm: Val, logs: Val, ctx: Val, bks: Val) -> Val {
+    if defs.is_none() {
+        cons(ctx, bks)
+    } else {
+        let d = head(defs);
+        let nm = nth(0, d);
+        let lg = (if stringp(nm) { xa_sb_get_val(nm, logs) } else { None });
+        let de = (if lg.is_none() { None } else { xa_sb_get_val(nm, dm) });
+        let r = if (pairp(de) && al_eq(head(de), d)) {
+            cons(head(lg), xa_air_l_cw_replay(tail(lg), ctx))
+        } else {
+            xa_air_l_cw_walk_def_sq(d, head(sqs), ctx)
+        };
+        xa_air_l_cw_scan_logged(tail(defs), tail(sqs), dm, logs, tail(r), (if (!stringp(nm)) { bks } else { (if al_truthy(xa_sb_has_p(nm, bks)) { xa_sb_put(nm, sym("none"), bks) } else { xa_sb_put(nm, head(r), bks) }) }))
     }
 }
 
@@ -12574,12 +12643,12 @@ pub fn xa_air_l_cw_rewrite_defs(defs: Val, ctx: Val, bks: Val, cmod: Val, tfn: V
     } else {
         let d = head(defs);
         let nm = nth(0, d);
-        let live = if al_truthy(xa_sb_has_p(nm, nth(0, ctx))) {
-            (!(al_truthy(xa_sb_has_p(nm, nth(3, ctx)))))
+        let live = if al_truthy(xa_sb_has_p(nm, ctx[0])) {
+            (!(al_truthy(xa_sb_has_p(nm, ctx[3]))))
         } else {
             None
         };
-        let pf = (if al_truthy(live) { xa_sb_get_val(nm, nth(2, ctx)) } else { None });
+        let pf = (if al_truthy(live) { xa_sb_get_val(nm, ctx[2]) } else { None });
         let d12 = xa_air_l_cw_first_n(d, 12, None);
         let rg_elide = if (nth(5, d)).is_none() {
             if (!(nm == tfn)) {
@@ -12870,8 +12939,8 @@ pub fn xa_air_l_rcc_seed(defs: Val, ctx: Val, pm: Val, rset: Val) -> Val {
         let d = head(defs);
         let nm = nth(0, d);
         let live = if stringp(nm) {
-            if al_truthy(xa_sb_has_p(nm, nth(0, ctx))) {
-                ((!(al_truthy(xa_sb_has_p(nm, nth(3, ctx))))) && (xa_list_len(nth(1, d)) <= 6))
+            if al_truthy(xa_sb_has_p(nm, ctx[0])) {
+                ((!(al_truthy(xa_sb_has_p(nm, ctx[3])))) && (xa_list_len(nth(1, d)) <= 6))
             } else {
                 None
             }
@@ -12879,7 +12948,7 @@ pub fn xa_air_l_rcc_seed(defs: Val, ctx: Val, pm: Val, rset: Val) -> Val {
             None
         };
         let ptys = if al_truthy(live) {
-            xa_air_l_rcc_ptys(xa_air_l_cw_guards(d), xa_sb_get_val(nm, nth(2, ctx)), nth(9, d), xa_air_l_scan_setq_names(nth(4, d)), None)
+            xa_air_l_rcc_ptys(xa_air_l_cw_guards(d), xa_sb_get_val(nm, ctx[2]), nth(9, d), xa_air_l_scan_setq_names(nth(4, d)), None)
         } else {
             None
         };
@@ -13294,7 +13363,8 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
         if ((cands.len() == 0) && (!(al_truthy(xa_air_l_cw_any_retguard_p(defs, tfn))))) {
             vec![fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
         } else {
-            let ir = xa_air_l_cw_infer_defs(defs, HashMap::new(), None);
+            let sqs = xa_air_l_cw_setq_sets(defs, None);
+            let ir = xa_air_l_cw_infer_defs(defs, sqs, HashMap::new(), None);
             let names = tail(ir);
             let ctx0 = vec![
                 cands,
@@ -13303,18 +13373,26 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
                 HashMap::new(),
                 xa_air_l_cw_bot_kinds(names, HashMap::new()),
                 HashMap::new(),
+                None,
                 None
             ];
-            let ctx1 = xa_air_l_cw_fix(names, xa_air_l_cw_bot_kinds(names, HashMap::new()), head(ir), ctx0, al_wrap((al_wrap((8 * xa_list_len(names))) + 64)));
-            let sr = xa_air_l_cw_scan_defs(defs, vec![
+            let fx = xa_air_l_cw_fix(names, xa_air_l_cw_bot_kinds(names, HashMap::new()), head(ir), ctx0, al_wrap((al_wrap((8 * xa_list_len(names))) + 64)), HashMap::new());
+            let ctx1 = head(fx);
+            let sctx = vec![
                 cands,
                 fn_sigs,
                 xa_air_l_cw_init_proofs(map_keys(cands), cands, HashMap::new()),
                 HashMap::new(),
-                nth(4, ctx1),
+                ctx1[4],
                 HashMap::new(),
+                None,
                 None
-            ], HashMap::new());
+            ];
+            let sr = if tail(fx).is_none() {
+                xa_air_l_cw_scan_defs(defs, sqs, sctx, HashMap::new())
+            } else {
+                xa_air_l_cw_scan_logged(defs, sqs, head(ir), tail(fx), sctx, HashMap::new())
+            };
             vec![
                 xa_air_l_rcc_apply(defs, head(sr), fn_sigs),
                 xa_air_l_cw_rewrite_defs(defs, head(sr), tail(sr), cmod, tfn, None)
@@ -14856,9 +14934,10 @@ pub fn xa_air_h2l_const_fixnum(opnd: Val, valtbl: Val, blocks: Val) -> Val {
         if ve.is_none() {
             None
         } else {
-            let def_op = (nth(5, ve)).to_string();
+            let ve4 = tail(tail(tail(tail(ve))));
+            let def_op = head(tail(ve4)).to_string();
             let def_blk = nth(3, ve);
-            let def_idx = nth(4, ve);
+            let def_idx = head(ve4);
             if ((def_op == "h.const") && (def_blk >= 0) && (def_idx >= 0)) {
                 let blk = xa_air_v_blk_at(blocks, def_blk);
                 let inst = xa_air_v_inst_at(xa_air_blk_insts(blk), def_idx);
@@ -18810,19 +18889,21 @@ pub fn xa_air_h2l_vs_key(tag: Val, root: Val, k: Val) -> Val {
 /// Defining AIR-H instruction of SSA value `vn` (via the value table), or nil for parameters and unknown values.
 pub fn xa_air_h2l_vs_def_inst(vn: Val, valtbl: Val, blocks: Val) -> Val {
     let ve = xa_air_v_val_entry(vn, valtbl);
+    let vb = (if pairp(ve) { nth(3, ve) } else { None });
+    let vi = (if pairp(ve) { head(tail(tail(tail(tail(ve))))) } else { None });
     if (ve.is_none() ||
-        (!(numberp(nth(3, ve)))) ||
-        (!(numberp(nth(4, ve)))) ||
-        (nth(3, ve) < 0) ||
-        (nth(4, ve) < 0) ||
-        (nth(3, ve) >= blocks.len())) {
+        (!numberp(vb)) ||
+        (!numberp(vi)) ||
+        (vb < 0) ||
+        (vi < 0) ||
+        (vb >= blocks.len())) {
         None
     } else {
-        let insts = xa_air_blk_insts(al_vec_ref(blocks, nth(3, ve)));
-        if (nth(4, ve) >= insts.len()) {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, vb));
+        if (vi >= insts.len()) {
             None
         } else {
-            al_vec_ref(insts, nth(4, ve))
+            al_vec_ref(insts, vi)
         }
     }
 }
@@ -19361,9 +19442,9 @@ pub fn xa_air_h2l_vs_analyze(fn_: Val, subst: Val, valtbl: Val, data_map: Val) -
     if al_eq(cls, sym("none")) {
         None
     } else {
-        let cr = xa_air_opt_blks_cfg_rpo(blocks, xa_air_fn_blkidx(fn_));
-        let preds_m = nth(2, nth(0, cr));
-        let idom = nth(3, cr);
+        let cr = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn_));
+        let preds_m = nth(0, cr);
+        let idom = nth(2, cr);
         let acc = xa_air_h2l_vs_walk(nth(1, cr), blocks, idom, preds_m, subst, valtbl, data_map, al_eq(cls, sym("ok")), HashMap::new(), vec![HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()]);
         let cse = acc[0];
         cons(

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 867 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 871 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6096,7 +6096,7 @@ func xaAirLScanSetqLoop(stk any, acc any) any {
 // is purely immutable.
 func xaAirLScanSetqNames(body any) any {
 	res := xaAirLScanSetqLoop(body, map[any]any{})
-	if (mapKeys(res) == nil) {
+	if (alLen(res) == 0) {
 		return nil
 	} else {
 		return res
@@ -11393,7 +11393,7 @@ func xaAirLBuildBlksLoop(rawBlks any, blkId any, loophdr any, selfTgt any, blkAc
 		bparams := nth(1, rb)
 		instsVec := xaAirListToVec(nth(2, rb))
 		term := nth(3, rb)
-		battrs0 := nth(4, rb)
+		battrs0 := alHead(alTail(alTail(alTail(alTail(rb)))))
 		battrs := func() any { if (alTruthy(loophdr) && alEqual(bname, selfTgt)) { return alCons("loop-header", battrs0) }; return battrs0 }()
 		blk := xaAirMkBlk(blkId, bname, bparams, instsVec, term, battrs)
 		nblkidx := alPut(blkidx, bname, blkId)
@@ -14035,7 +14035,7 @@ func xaAirLCwVecLitKind(args any, argc any) any {
 // Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 // every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
 func xaAirLCwRetKind(nm any, ctx any) any {
-	sig := xaSbGetVal(nm, nth(1, ctx))
+	sig := xaSbGetVal(nm, alVecRef(ctx, 1))
 	rg := func() any { if (pairp(sig) && (xaListLen(sig) >= 4)) { return nth(3, sig) }; return nil }()
 	if pairp(rg) {
 		if (!((alTail(rg) == nil) && alEqual(nth(1, sig), 1))) {
@@ -14045,30 +14045,48 @@ func xaAirLCwRetKind(nm any, ctx any) any {
 		} else {
 			return xaAirLCwDescKind(alHead(rg))
 		}
-	} else if alTruthy(xaSbHasP(nm, nth(4, ctx))) {
-		return xaSbGetVal(nm, nth(4, ctx))
+	} else if alTruthy(xaSbHasP(nm, alVecRef(ctx, 4))) {
+		return xaSbGetVal(nm, alVecRef(ctx, 4))
 	} else {
 		return alSym("none")
 	}
 }
 
-// Replace slot `i` of the closed-world context `(cands fn-sigs proofs escaped ret-kinds callers cur-fn)`.
+// Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log)`, where
+// `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`.
 func xaAirLCwCtxSet(ctx any, i any, v any) any {
 	return []any{
-		func() any { if (i == 0) { return v }; return nth(0, ctx) }(),
-		func() any { if (i == 1) { return v }; return nth(1, ctx) }(),
-		func() any { if (i == 2) { return v }; return nth(2, ctx) }(),
-		func() any { if (i == 3) { return v }; return nth(3, ctx) }(),
-		func() any { if (i == 4) { return v }; return nth(4, ctx) }(),
-		func() any { if (i == 5) { return v }; return nth(5, ctx) }(),
-		func() any { if (i == 6) { return v }; return nth(6, ctx) }(),
+		func() any { if (i == 0) { return v }; return alVecRef(ctx, 0) }(),
+		func() any { if (i == 1) { return v }; return alVecRef(ctx, 1) }(),
+		func() any { if (i == 2) { return v }; return alVecRef(ctx, 2) }(),
+		func() any { if (i == 3) { return v }; return alVecRef(ctx, 3) }(),
+		func() any { if (i == 4) { return v }; return alVecRef(ctx, 4) }(),
+		func() any { if (i == 5) { return v }; return alVecRef(ctx, 5) }(),
+		func() any { if (i == 6) { return v }; return alVecRef(ctx, 6) }(),
+		func() any { if (i == 7) { return v }; return alVecRef(ctx, 7) }(),
+	}
+}
+
+// Replace slot `i` (2 or 3) of the closed-world context with `v`, appending event `ev` to its event log when one is
+// being recorded.
+func xaAirLCwCtxSetLogged(ctx any, i any, v any, ev any) any {
+	lg := alVecRef(ctx, 7)
+	return []any{
+		alVecRef(ctx, 0),
+		alVecRef(ctx, 1),
+		func() any { if (i == 2) { return v }; return alVecRef(ctx, 2) }(),
+		func() any { if (i == 3) { return v }; return alVecRef(ctx, 3) }(),
+		alVecRef(ctx, 4),
+		alVecRef(ctx, 5),
+		alVecRef(ctx, 6),
+		func() any { if (lg == nil) { return nil }; return alCons(alSym("log"), alCons(ev, alTail(lg))) }(),
 	}
 }
 
 // Mark candidate `nm` as escaped (used as a value, shadowed, or called with a mismatched arity).
 func xaAirLCwEscape(nm any, ctx any) any {
-	if alTruthy(xaSbHasP(nm, nth(0, ctx))) {
-		return xaAirLCwCtxSet(ctx, 3, xaSbPut(nm, true, nth(3, ctx)))
+	if alTruthy(xaSbHasP(nm, alVecRef(ctx, 0))) {
+		return xaAirLCwCtxSetLogged(ctx, 3, xaSbPut(nm, true, alVecRef(ctx, 3)), alCons(alSym("esc"), nm))
 	} else {
 		return ctx
 	}
@@ -14077,11 +14095,11 @@ func xaAirLCwEscape(nm any, ctx any) any {
 // While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
 // inferred kind re-queues it.
 func xaAirLCwNoteCall(nm any, ctx any) any {
-	cur := nth(6, ctx)
-	if ((!stringp(cur)) || (!(alTruthy(xaSbHasP(nm, nth(4, ctx)))))) {
+	cur := alVecRef(ctx, 6)
+	if ((!stringp(cur)) || (!(alTruthy(xaSbHasP(nm, alVecRef(ctx, 4)))))) {
 		return ctx
 	} else {
-		cs := xaSbGetVal(nm, nth(5, ctx))
+		cs := xaSbGetVal(nm, alVecRef(ctx, 5))
 		if ((!(cs == nil)) && alTruthy(xaSbHasP(cur, cs))) {
 			return ctx
 		} else {
@@ -14091,7 +14109,7 @@ func xaAirLCwNoteCall(nm any, ctx any) any {
 				xaSbPut(
 					nm,
 					xaSbPut(cur, true, func() any { if (cs == nil) { return map[any]any{} }; return cs }()),
-					nth(5, ctx),
+					alVecRef(ctx, 5),
 				),
 			)
 		}
@@ -14214,9 +14232,9 @@ func xaAirLCwSymKind(e any, env any, ctx any) any {
 		return alCons(xaSbGetVal(nm, vm), ctx)
 	} else if alEq(e, true) {
 		return alCons("symbol", ctx)
-	} else if alTruthy(xaSbHasP(nm, nth(0, ctx))) {
+	} else if alTruthy(xaSbHasP(nm, alVecRef(ctx, 0))) {
 		return alCons("closure", xaAirLCwEscape(nm, ctx))
-	} else if alTruthy(xaSbHasP(nm, nth(1, ctx))) {
+	} else if alTruthy(xaSbHasP(nm, alVecRef(ctx, 1))) {
 		return alCons("closure", ctx)
 	} else if alEqual(nm, "nil") {
 		return alCons("nil", ctx)
@@ -14300,7 +14318,7 @@ func xaAirLCwBiHead(hd any, env any, ctx any) any {
 		hn := symbolToString(hd)
 		if alTruthy(xaBiAliasP(hn)) {
 			return xaBiName(hn)
-		} else if (alTruthy(xaSbHasP(hn, alHead(env))) || alTruthy(xaSbHasP(hn, nth(1, ctx)))) {
+		} else if (alTruthy(xaSbHasP(hn, alHead(env))) || alTruthy(xaSbHasP(hn, alVecRef(ctx, 1)))) {
 			return nil
 		} else {
 			return hn
@@ -14483,7 +14501,7 @@ func xaAirLCwPushCondRev(rcls any, env any, ctx any, ks any) any {
 		return ks
 	} else {
 		cl := alHead(rcls)
-		fnSigs := nth(1, ctx)
+		fnSigs := alVecRef(ctx, 1)
 		return xaAirLCwPushCondRev(
 			alTail(rcls),
 			env,
@@ -14623,8 +14641,8 @@ func xaAirLCwThread(steps any, env any, ks any, vs any, ctx any) any {
 						vs,
 						ctx,
 					)
-				} else if alTruthy(xaSbHasP(hn, nth(1, ctx))) {
-					if (argc == nth(0, xaSbGetVal(hn, nth(1, ctx)))) {
+				} else if alTruthy(xaSbHasP(hn, alVecRef(ctx, 1))) {
+					if (argc == nth(0, xaSbGetVal(hn, alVecRef(ctx, 1)))) {
 						return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, alCons([]any{alSym("callt"), hn, argc}, k1)), vs, ctx)
 					} else {
 						return xaAirLCwRun(
@@ -14646,7 +14664,7 @@ func xaAirLCwThread(steps any, env any, ks any, vs any, ctx any) any {
 func xaAirLCwEvCall(hn any, args any, argc any, env any, ks any, vs any, ctx any) any {
 	if ((alEqual(hn, "vec") || alEqual(hn, "__xa_b_vec")) &&
 		(!(alTruthy(xaSbHasP(hn, alHead(env))))) &&
-		(alTruthy(xaBiAliasP(hn)) || (!(alTruthy(xaSbHasP(hn, nth(1, ctx)))))) &&
+		(alTruthy(xaBiAliasP(hn)) || (!(alTruthy(xaSbHasP(hn, alVecRef(ctx, 1)))))) &&
 		(!(xaAirLCwVecLitKind(args, argc) == nil))) {
 		return xaAirLCwRun(
 			xaAirLCwPushArgs(
@@ -14669,8 +14687,8 @@ func xaAirLCwEvCall(hn any, args any, argc any, env any, ks any, vs any, ctx any
 			vs,
 			ctx,
 		)
-	} else if alTruthy(xaSbHasP(hn, nth(1, ctx))) {
-		if (argc == nth(0, xaSbGetVal(hn, nth(1, ctx)))) {
+	} else if alTruthy(xaSbHasP(hn, alVecRef(ctx, 1))) {
+		if (argc == nth(0, xaSbGetVal(hn, alVecRef(ctx, 1)))) {
 			return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons([]any{alSym("call"), hn, argc}, ks)), vs, ctx)
 		} else {
 			return xaAirLCwRun(
@@ -14831,7 +14849,7 @@ func xaAirLCwEvList(e any, env any, ks any, vs any, ctx any) any {
 				)
 			}
 		} else if alEqual(hn, "cond") {
-			hasdef := xaAirLCwCondHasDef(args, env, nth(1, ctx))
+			hasdef := xaAirLCwCondHasDef(args, env, alVecRef(ctx, 1))
 			tail := func() any { if alTruthy(hasdef) { return alCons([]any{alSym("join"), argc}, ks) }; return alCons([]any{alSym("push"), "nil"}, alCons([]any{alSym("join"), alWrap((argc + 1))}, ks)) }()
 			return xaAirLCwRun(xaAirLCwPushCondRev(reverse(args), env, ctx, tail), vs, ctx)
 		} else if alEqual(hn, "case") {
@@ -14960,14 +14978,25 @@ func xaAirLCwAndProofs(pg any, kinds any, old any, acc any) any {
 
 // Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs.
 func xaAirLCwRecord(nm any, kinds any, ctx any) any {
-	pg := xaSbGetVal(nm, nth(0, ctx))
-	if ((pg == nil) || alTruthy(xaSbHasP(nm, nth(3, ctx)))) {
+	pg := xaSbGetVal(nm, alVecRef(ctx, 0))
+	if (pg == nil) {
 		return ctx
+	} else if alTruthy(xaSbHasP(nm, alVecRef(ctx, 3))) {
+		if (alVecRef(ctx, 7) == nil) {
+			return ctx
+		} else {
+			return xaAirLCwCtxSetLogged(ctx, 2, alVecRef(ctx, 2), alCons(alSym("rec"), alCons(nm, kinds)))
+		}
 	} else {
-		return xaAirLCwCtxSet(
+		return xaAirLCwCtxSetLogged(
 			ctx,
 			2,
-			xaSbPut(nm, xaAirLCwAndProofs(pg, kinds, xaSbGetVal(nm, nth(2, ctx)), nil), nth(2, ctx)),
+			xaSbPut(
+				nm,
+				xaAirLCwAndProofs(pg, kinds, xaSbGetVal(nm, alVecRef(ctx, 2)), nil),
+				alVecRef(ctx, 2),
+			),
+			alCons(alSym("rec"), alCons(nm, kinds)),
 		)
 	}
 }
@@ -15112,26 +15141,27 @@ func xaAirLCwMarkNames(rnames any, ctx any) any {
 	}
 }
 
-// Walk one definition body with its parameters' guard kinds in scope, returning `(body-kind . ctx)`.
-func xaAirLCwWalkDef(d any, ctx any) any {
+// Walk one definition body with its parameters' guard kinds in scope, returning `(body-kind . ctx)`. `sq` is the
+// body's `__xa_setq` name set (xa-air-l-scan-setq-names), computed once so repeated fixpoint walks reuse it.
+func xaAirLCwWalkDefSq(d any, sq any, ctx any) any {
 	body := nth(4, d)
 	rnames := nth(9, d)
-	sq := xaAirLScanSetqNames(body)
 	env := alCons(xaAirLCwParamEnv(rnames, xaAirLCwGuards(d), sq, map[any]any{}), sq)
 	r := xaAirLCwRun(xaAirLCwPushSeq(body, env, nil), nil, xaAirLCwMarkNames(rnames, ctx))
 	return alCons(func() any { if pairp(alHead(r)) { return alHead(alHead(r)) }; return alSym("none") }(), alTail(r))
 }
 
 // Record every definition's direct calls and escapes (the final pass, with converged return kinds); returns
-// `(ctx . body-kinds)` (a name defined twice gets the unknown kind).
-func xaAirLCwScanDefs(defs any, ctx any, bks any) any {
+// `(ctx . body-kinds)` (a name defined twice gets the unknown kind). `sqs` lists each definition's setq name set.
+func xaAirLCwScanDefs(defs any, sqs any, ctx any, bks any) any {
 	if (defs == nil) {
 		return alCons(ctx, bks)
 	} else {
-		r := xaAirLCwWalkDef(alHead(defs), ctx)
+		r := xaAirLCwWalkDefSq(alHead(defs), alHead(sqs), ctx)
 		nm := nth(0, alHead(defs))
 		return xaAirLCwScanDefs(
 			alTail(defs),
+			alTail(sqs),
 			alTail(r),
 			func() any {
 				if (!stringp(nm)) {
@@ -15146,6 +15176,15 @@ func xaAirLCwScanDefs(defs any, ctx any, bks any) any {
 	}
 }
 
+// The setq name set (xa-air-l-scan-setq-names) of every definition body, in definition order.
+func xaAirLCwSetqSets(defs any, acc any) any {
+	if (defs == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirLCwSetqSets(alTail(defs), alCons(xaAirLScanSetqNames(nth(4, alHead(defs))), acc))
+	}
+}
+
 // Def records with optional field 12 (struct guard info, used only by this analysis) dropped.
 func xaAirLCwStripDefs(defs any, acc any) any {
 	if (defs == nil) {
@@ -15156,7 +15195,8 @@ func xaAirLCwStripDefs(defs any, acc any) any {
 }
 
 // Definitions whose call results are inferred from their bodies: neither the entry function nor return-guarded.
-func xaAirLCwInferDefs(defs any, dm any, acc any) any {
+// Maps each such name to `(def . setq-set)` (`sqs` lists the setq sets of `defs`).
+func xaAirLCwInferDefs(defs any, sqs any, dm any, acc any) any {
 	if (defs == nil) {
 		return alCons(dm, reverse(acc))
 	} else {
@@ -15165,9 +15205,14 @@ func xaAirLCwInferDefs(defs any, dm any, acc any) any {
 			pairp(nth(7, d)) ||
 			(!(stringp(nth(0, d)))) ||
 			alTruthy(xaSbHasP(nth(0, d), dm))) {
-			return xaAirLCwInferDefs(alTail(defs), dm, acc)
+			return xaAirLCwInferDefs(alTail(defs), alTail(sqs), dm, acc)
 		} else {
-			return xaAirLCwInferDefs(alTail(defs), xaSbPut(nth(0, d), d, dm), alCons(nth(0, d), acc))
+			return xaAirLCwInferDefs(
+				alTail(defs),
+				alTail(sqs),
+				xaSbPut(nth(0, d), alCons(d, alHead(sqs)), dm),
+				alCons(nth(0, d), acc),
+			)
 		}
 	}
 }
@@ -15194,31 +15239,84 @@ func xaAirLCwEnqueue(names any, q any, qs any) any {
 
 // Worklist least fixpoint of the inferred return kinds: re-walk a queued definition, join its body kind into its
 // return kind, and re-queue its callers when that grows. `fuel` bounds the walks; on exhaustion every inferred kind
-// becomes unknown (sound).
-func xaAirLCwFix(q any, qs any, dm any, ctx any, fuel any) any {
+// becomes unknown (sound). Returns `(ctx . logs)`: `logs` maps each walked name to `(body-kind . events)` of its last
+// walk (escape and call events in walk order), or is nil when the fuel ran out.
+func xaAirLCwFix(q any, qs any, dm any, ctx any, fuel any, logs any) any {
 	if (q == nil) {
-		return ctx
+		return alCons(ctx, logs)
 	} else if (fuel <= 0) {
-		return xaAirLCwCtxSet(ctx, 4, xaAirLCwNoneKinds(mapKeys(nth(4, ctx)), nth(4, ctx)))
+		return alCons(xaAirLCwCtxSet(ctx, 4, xaAirLCwNoneKinds(mapKeys(alVecRef(ctx, 4)), alVecRef(ctx, 4))), nil)
 	} else {
 		nm := alHead(q)
 		qs1 := alDel(qs, nm)
-		r := xaAirLCwWalkDef(xaSbGetVal(nm, dm), xaAirLCwCtxSet(ctx, 6, nm))
-		ctx1 := alTail(r)
-		old := xaSbGetVal(nm, nth(4, ctx1))
+		de := xaSbGetVal(nm, dm)
+		r := xaAirLCwWalkDefSq(
+			alHead(de),
+			alTail(de),
+			xaAirLCwCtxSet(xaAirLCwCtxSet(ctx, 6, nm), 7, []any{alSym("log")}),
+		)
+		ctx1 := xaAirLCwCtxSet(alTail(r), 7, nil)
+		nlogs := xaSbPut(nm, alCons(alHead(r), reverse(alTail(alVecRef(alTail(r), 7)))), logs)
+		old := xaSbGetVal(nm, alVecRef(ctx1, 4))
 		nk := xaAirLCwJoin(old, alHead(r))
 		if alEqual(nk, old) {
-			return xaAirLCwFix(alTail(q), qs1, dm, ctx1, alWrap((fuel - 1)))
+			return xaAirLCwFix(alTail(q), qs1, dm, ctx1, alWrap((fuel - 1)), nlogs)
 		} else {
-			ctx2 := xaAirLCwCtxSet(ctx1, 4, xaSbPut(nm, nk, nth(4, ctx1)))
-			cs := xaSbGetVal(nm, nth(5, ctx2))
+			ctx2 := xaAirLCwCtxSet(ctx1, 4, xaSbPut(nm, nk, alVecRef(ctx1, 4)))
+			cs := xaSbGetVal(nm, alVecRef(ctx2, 5))
 			eq1 := xaAirLCwEnqueue(
 				func() any { if (cs == nil) { return nil }; return mapKeys(cs) }(),
 				alTail(q),
 				qs1,
 			)
-			return xaAirLCwFix(alHead(eq1), alTail(eq1), dm, ctx2, alWrap((fuel - 1)))
+			return xaAirLCwFix(alHead(eq1), alTail(eq1), dm, ctx2, alWrap((fuel - 1)), nlogs)
 		}
+	}
+}
+
+// Replays one walk's escape and call events (xa-air-l-cw-escape / xa-air-l-cw-record, in walk order) into `ctx`.
+func xaAirLCwReplay(evs any, ctx any) any {
+	if (evs == nil) {
+		return ctx
+	} else if alEq(alHead(alHead(evs)), alSym("esc")) {
+		return xaAirLCwReplay(alTail(evs), xaAirLCwEscape(alTail(alHead(evs)), ctx))
+	} else {
+		return xaAirLCwReplay(
+			alTail(evs),
+			xaAirLCwRecord(alHead(alTail(alHead(evs))), alTail(alTail(alHead(evs))), ctx),
+		)
+	}
+}
+
+// xa-air-l-cw-scan-defs reusing the fixpoint: when the worklist drains, the last walk of every inferred definition
+// already saw the final return kinds (any later change would have re-queued it), so its body kind and its escape and
+// call events equal those of a fresh walk, and replaying the events in definition order reproduces the scan. Other
+// definitions (entry, return-guarded, a repeated name) are walked as before.
+func xaAirLCwScanLogged(defs any, sqs any, dm any, logs any, ctx any, bks any) any {
+	if (defs == nil) {
+		return alCons(ctx, bks)
+	} else {
+		d := alHead(defs)
+		nm := nth(0, d)
+		lg := func() any { if stringp(nm) { return xaSbGetVal(nm, logs) }; return nil }()
+		de := func() any { if (lg == nil) { return nil }; return xaSbGetVal(nm, dm) }()
+		r := func() any { if (pairp(de) && alEq(alHead(de), d)) { return alCons(alHead(lg), xaAirLCwReplay(alTail(lg), ctx)) }; return xaAirLCwWalkDefSq(d, alHead(sqs), ctx) }()
+		return xaAirLCwScanLogged(
+			alTail(defs),
+			alTail(sqs),
+			dm,
+			logs,
+			alTail(r),
+			func() any {
+				if (!stringp(nm)) {
+					return bks
+				} else if alTruthy(xaSbHasP(nm, bks)) {
+					return xaSbPut(nm, alSym("none"), bks)
+				} else {
+					return xaSbPut(nm, alHead(r), bks)
+				}
+			}(),
+		)
 	}
 }
 
@@ -15544,8 +15642,13 @@ func xaAirLCwRewriteDefs(defs any, ctx any, bks any, cmod any, tfn any, acc any)
 	} else {
 		d := alHead(defs)
 		nm := nth(0, d)
-		live := alAnd(xaSbHasP(nm, nth(0, ctx)), func() any { return (!(alTruthy(xaSbHasP(nm, nth(3, ctx))))) })
-		pf := func() any { if alTruthy(live) { return xaSbGetVal(nm, nth(2, ctx)) }; return nil }()
+		live := alAnd(
+			xaSbHasP(nm, alVecRef(ctx, 0)),
+			func() any {
+				return (!(alTruthy(xaSbHasP(nm, alVecRef(ctx, 3)))))
+			},
+		)
+		pf := func() any { if alTruthy(live) { return xaSbGetVal(nm, alVecRef(ctx, 2)) }; return nil }()
 		d12 := xaAirLCwFirstN(d, 12, nil)
 		rgElide := alAnd(
 			(nth(5, d) == nil),
@@ -15898,9 +16001,9 @@ func xaAirLRccSeed(defs any, ctx any, pm any, rset any) any {
 			stringp(nm),
 			func() any {
 				return alAnd(
-					xaSbHasP(nm, nth(0, ctx)),
+					xaSbHasP(nm, alVecRef(ctx, 0)),
 					func() any {
-						return ((!(alTruthy(xaSbHasP(nm, nth(3, ctx))))) && (xaListLen(nth(1, d)) <= 6))
+						return ((!(alTruthy(xaSbHasP(nm, alVecRef(ctx, 3))))) && (xaListLen(nth(1, d)) <= 6))
 					},
 				)
 			},
@@ -15909,7 +16012,7 @@ func xaAirLRccSeed(defs any, ctx any, pm any, rset any) any {
 			if alTruthy(live) {
 				return xaAirLRccPtys(
 					xaAirLCwGuards(d),
-					xaSbGetVal(nm, nth(2, ctx)),
+					xaSbGetVal(nm, alVecRef(ctx, 2)),
 					nth(9, d),
 					xaAirLScanSetqNames(nth(4, d)),
 					nil,
@@ -16428,7 +16531,8 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 		if ((alLen(cands) == 0) && (!(alTruthy(xaAirLCwAnyRetguardP(defs, tfn))))) {
 			return []any{fnSigs, xaAirLCwStripDefs(defs, nil)}
 		} else {
-			ir := xaAirLCwInferDefs(defs, map[any]any{}, nil)
+			sqs := xaAirLCwSetqSets(defs, nil)
+			ir := xaAirLCwInferDefs(defs, sqs, map[any]any{}, nil)
 			names := alTail(ir)
 			ctx0 := []any{
 				cands,
@@ -16438,27 +16542,28 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 				xaAirLCwBotKinds(names, map[any]any{}),
 				map[any]any{},
 				nil,
+				nil,
 			}
-			ctx1 := xaAirLCwFix(
+			fx_2 := xaAirLCwFix(
 				names,
 				xaAirLCwBotKinds(names, map[any]any{}),
 				alHead(ir),
 				ctx0,
 				alWrap((alWrap((8 * xaListLen(names))) + 64)),
-			)
-			sr := xaAirLCwScanDefs(
-				defs,
-				[]any{
-					cands,
-					fnSigs,
-					xaAirLCwInitProofs(mapKeys(cands), cands, map[any]any{}),
-					map[any]any{},
-					nth(4, ctx1),
-					map[any]any{},
-					nil,
-				},
 				map[any]any{},
 			)
+			ctx1 := alHead(fx_2)
+			sctx := []any{
+				cands,
+				fnSigs,
+				xaAirLCwInitProofs(mapKeys(cands), cands, map[any]any{}),
+				map[any]any{},
+				alVecRef(ctx1, 4),
+				map[any]any{},
+				nil,
+				nil,
+			}
+			sr := func() any { if (alTail(fx_2) == nil) { return xaAirLCwScanDefs(defs, sqs, sctx, map[any]any{}) }; return xaAirLCwScanLogged(defs, sqs, alHead(ir), alTail(fx_2), sctx, map[any]any{}) }()
 			return []any{
 				xaAirLRccApply(defs, alHead(sr), fnSigs),
 				xaAirLCwRewriteDefs(defs, alHead(sr), alTail(sr), cmod, tfn, nil),
@@ -18227,9 +18332,10 @@ func xaAirH2lConstFixnum(opnd any, valtbl any, blocks any) any {
 		if (ve == nil) {
 			return nil
 		} else {
-			defOp := alStr(nth(5, ve))
+			ve4 := alTail(alTail(alTail(alTail(ve))))
+			defOp := alStr(alHead(alTail(ve4)))
 			defBlk := nth(3, ve)
-			defIdx := nth(4, ve)
+			defIdx := alHead(ve4)
 			if (alEqual(defOp, "h.const") && (defBlk >= 0) && (defIdx >= 0)) {
 				blk := xaAirVBlkAt(blocks, defBlk)
 				inst := xaAirVInstAt(xaAirBlkInsts(blk), defIdx)
@@ -24087,19 +24193,21 @@ func xaAirH2lVsKey(tag any, root any, k any) any {
 // Defining AIR-H instruction of SSA value `vn` (via the value table), or nil for parameters and unknown values.
 func xaAirH2lVsDefInst(vn any, valtbl any, blocks any) any {
 	ve := xaAirVValEntry(vn, valtbl)
+	vb := func() any { if pairp(ve) { return nth(3, ve) }; return nil }()
+	vi := func() any { if pairp(ve) { return alHead(alTail(alTail(alTail(alTail(ve))))) }; return nil }()
 	if ((ve == nil) ||
-		(!(numberp(nth(3, ve)))) ||
-		(!(numberp(nth(4, ve)))) ||
-		(nth(3, ve) < 0) ||
-		(nth(4, ve) < 0) ||
-		(nth(3, ve) >= alLen(blocks))) {
+		(!numberp(vb)) ||
+		(!numberp(vi)) ||
+		(vb < 0) ||
+		(vi < 0) ||
+		(vb >= alLen(blocks))) {
 		return nil
 	} else {
-		insts := xaAirBlkInsts(alVecRef(blocks, nth(3, ve)))
-		if (nth(4, ve) >= alLen(insts)) {
+		insts := xaAirBlkInsts(alVecRef(blocks, vb))
+		if (vi >= alLen(insts)) {
 			return nil
 		} else {
-			return alVecRef(insts, nth(4, ve))
+			return alVecRef(insts, vi)
 		}
 	}
 }
@@ -24712,9 +24820,9 @@ func xaAirH2lVsAnalyze(fn any, subst any, valtbl any, dataMap any) any {
 	if alEq(cls, alSym("none")) {
 		return nil
 	} else {
-		cr := xaAirOptBlksCfgRpo(blocks, xaAirFnBlkidx(fn))
-		predsM := nth(2, nth(0, cr))
-		idom := nth(3, cr)
+		cr := xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
+		predsM := nth(0, cr)
+		idom := nth(2, cr)
 		acc := xaAirH2lVsWalk(
 			nth(1, cr),
 			blocks,

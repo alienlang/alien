@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 2139 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 2143 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -19372,9 +19372,11 @@ function xaScanExternC(f, rem, mod) {
   const mod2 = xaScanRecordFntype(anm, pnorms, rnorm, true, mod1);
   const tt = xaCmodTyptbl(mod2);
   const ft = ((tt === null) ? null : head(tt));
-  const st = ((tt === null) ? null : head(tail(tt)));
-  const mod3 = xaCmodSetTyptbl(mod2, [ft, xaSbPut((" ?extern_c:" + anm), true, st)]);
-  return xaScanTopRaw(rem, mod3);
+  const __th_1 = ((tt === null) ? null : head(tail(tt)));
+  const __th_2 = xaSbPut((" ?extern_c:" + anm), true, __th_1);
+  const __th_3 = [ft, __th_2];
+  const __th_4 = xaCmodSetTyptbl(mod2, __th_3);
+  return xaScanTopRaw(rem, __th_4);
 }
 
 /** Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and export roots. */
@@ -19605,9 +19607,10 @@ function xaScanRecordFneff(fname, fneffparams, fneffdecl, mod) {
 function xaScanRecordFfiRawFntype(fname, rawptypes, rawrtype, hasret, mod) {
   const tt = xaCmodTyptbl(mod);
   const ft = ((tt === null) ? null : head(tt));
-  const st = ((tt === null) ? null : head(tail(tt)));
-  const nst = xaSbPut((" ?ffi_raw:" + fname), cons(rawptypes, (al_truthy(hasret) ? rawrtype : null)), st);
-  return xaCmodSetTyptbl(mod, [ft, nst]);
+  const __th_1 = ((tt === null) ? null : head(tail(tt)));
+  const __th_2 = xaSbPut((" ?ffi_raw:" + fname), cons(rawptypes, (al_truthy(hasret) ? rawrtype : null)), __th_1);
+  const __th_3 = [ft, __th_2];
+  return xaCmodSetTyptbl(mod, __th_3);
 }
 
 /** Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`). */
@@ -34039,6 +34042,29 @@ function xaStrictCheckMod(mod) {
  * enforcing `--strict-types`, syncing fixparams, stripping let/bind/lambda annotations, and honoring `--no-typecheck`.
  */
 function xaInferTypesModOpts(mod, doChk, doF64abi) {
+  return head(xaInferTypesModCore(mod, doChk, doF64abi, null));
+}
+
+/**
+ * Runs the generic checker now, or with `defer` returns it as a deferred `(gtyp names funs tops ft2 st0 msets wlim)`
+ * check: the checker only validates (it returns `t` or raises), so its verdict never changes the typed module. The
+ * check keeps the pre-strip `funs`/`tops`, so `xa-strip-let-ann-mod` never changes what it sees. A sandbox work budget
+ * (`wlim`) always checks inline.
+ */
+function xaTypGtypRunOrDefer(defer, names, funs, tops, ft2, st0, msets, wlim) {
+  if ((al_truthy(defer) && (wlim === null))) {
+    return cons(true, [sym("gtyp"), names, funs, tops, ft2, st0, msets, wlim]);
+  } else {
+    return cons(xaGtypCheckModLim(names, funs, tops, ft2, st0, msets, wlim), null);
+  }
+}
+
+/**
+ * `xa-infer-types-mod-opts` returning `(module . deferred-check)`: with `defer`, the generic checker is handed back as
+ * a `(gtyp ...)` check (see `xa-typ-gtyp-run-or-defer`) for the caller to run, else the check slot is `nil`. A deferred
+ * check has not run when the annotation strip raises, so a deferring caller must fall back to the canonical order.
+ */
+function xaInferTypesModCore(mod, doChk, doF64abi, defer) {
   const _cf = xaCheckStrictNotcConflict(mod);
   const strictP = xaCmodStrictTypesP(mod);
   const tt0 = xaCmodTyptbl(mod);
@@ -34063,14 +34089,14 @@ function xaInferTypesModOpts(mod, doChk, doF64abi) {
   const fixp0 = xaCmodXcmfixparams(mod);
   if (((hasexp === null) && (untyped_ho === null) && (xaCmodO2P(mod) === null))) {
     if ((fixp0 === null)) {
-      return mod;
+      return cons(mod, null);
     } else {
       const names = xaCmodXcmfunord(mod);
       const funs = xaCmodXcmfuns(mod);
       const synced = xaTypSyncFixLoop(names, funs, null, fixp0);
       const v = tail(tail(tail(mod)));
       const mod1 = xaCmodWithV(mod, mapPut(v, 17n, tail(synced)));
-      return xaCmodSetTyptbl(mod1, [head(synced), null]);
+      return cons(xaCmodSetTyptbl(mod1, [head(synced), null]), null);
     }
   } else {
     const ft0 = ((tt0 === null) ? null : head(tt0));
@@ -34144,7 +34170,7 @@ function xaInferTypesModOpts(mod, doChk, doF64abi) {
         })()
         : st0
     );
-    const ok = ((al_truthy(doChk) && al_truthy(hasexp) && (notc === null)) ? (
+    const okc = ((al_truthy(doChk) && al_truthy(hasexp) && (notc === null)) ? (
       al_truthy(xaTypChkDefuns(names, funs, ftc, st0, msets))
         ? (() => {
           const tops = xaCmodXcmtops(mod);
@@ -34157,25 +34183,21 @@ function xaInferTypesModOpts(mod, doChk, doF64abi) {
               })()
           );
           if ((al_truthy(oktop) && al_truthy(runGtyp))) {
-            return xaGtypCheckModLim(names, funs, tops, ftc, stg0, msets, xaGtypWorkLim(mod));
+            return xaTypGtypRunOrDefer(defer, names, funs, tops, ftc, stg0, msets, xaGtypWorkLim(mod));
           } else {
-            return oktop;
+            return cons(oktop, null);
           }
         })()
-        : null
-    ) : (al_truthy(runGtyp) ? xaGtypCheckModLim(names, funs, xaCmodXcmtops(mod), ftc, stg0, msets, xaGtypWorkLim(mod)) : true));
-    if (al_truthy(ok)) {
+        : cons(null, null)
+    ) : (al_truthy(runGtyp) ? xaTypGtypRunOrDefer(defer, names, funs, xaCmodXcmtops(mod), ftc, stg0, msets, xaGtypWorkLim(mod)) : cons(true, null)));
+    if (al_truthy(head(okc))) {
       const v = tail(tail(tail(mod)));
       const mod1 = xaCmodWithV(mod, mapPut(v, 17n, tail(synced)));
       const mod2 = xaCmodSetTyptbl(mod1, [ft2, st0]);
       const mod3 = xaStripLetAnnMod(mod2);
-      if ((al_truthy(doF64abi) && (notc === null))) {
-        return xaO2AttachF64abi(mod3);
-      } else {
-        return mod3;
-      }
+      return cons(((al_truthy(doF64abi) && (notc === null)) ? xaO2AttachF64abi(mod3) : mod3), tail(okc));
     } else {
-      return mod;
+      return cons(mod, null);
     }
   }
 }
@@ -44228,17 +44250,10 @@ function xaO2FbipFilterCallers(names, funs, unionTbl, acc) {
 }
 
 /**
- * Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
- * using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
- * `noalloc`/`totaltbl` when AST rewriting made no changes.
+ * FBIP linearity tables `(ctbl vtbl mtbl rtbl)` from unified single-pass seeding and caller pre-filtering, reusing the
+ * precomputed `fseed`/`mres-tbl`.
  */
-function xaO2ComputeLintblMres(mod, reuse, noalloc0, totaltbl0, fseed, hasraw, mresTbl) {
-  const names = xaCmodXcmfunord(mod);
-  const funs = xaCmodXcmfuns(mod);
-  const tops = xaCmodXcmtops(mod);
-  const exps = xaCmodXcmexports(mod);
-  const hasexps = al_bool((al_bool((exps === null)) === null));
-  const expset = xaFpBuildExpSet(exps, null);
+function xaO2LintblFbip(mod, names, funs, tops, hasexps, expset, fseed, mresTbl) {
   const doC = al_bool((xaO2LinOpsShadowedP(funs) === null));
   const doR = al_bool((xaO2RlinOpsShadowedP(funs) === null));
   const seeds = xaO2FbipSeedAll(names, mod, funs, hasexps, expset, fseed, doC, doR, mresTbl, null, null, null, null);
@@ -44304,9 +44319,68 @@ function xaO2ComputeLintblMres(mod, reuse, noalloc0, totaltbl0, fseed, hasraw, m
         return xaO2VlinFinalize(names, funs, t2, null);
       })()
   );
-  const noalloc = (al_truthy(reuse) ? noalloc0 : xaO2ComputeNoallocWith(mod, hasraw, mresTbl));
-  const totaltbl = (al_truthy(reuse) ? totaltbl0 : xaO2ComputeTotaltblWith(mod, mresTbl));
-  const bcetbl = xaO2ComputeBcetblWith(mod, hasexps, expset, mresTbl);
+  return [ctbl, vtbl, mtbl, rtbl];
+}
+
+/**
+ * `pmap-vec` worker running one independent `-O2` lintbl analysis: the FBIP tables, `noalloc`, `totaltbl`, the
+ * bounds-check table, or a no-op filler (`nil`) that keeps the wave at the pool's 4-task minimum.
+ */
+function xaO2LintblTask(task) {
+  const tag = head(task);
+  const a = tail(task);
+  if (al_eq(tag, sym("fbip"))) {
+    return xaO2LintblFbip(nth(0n, a), nth(1n, a), nth(2n, a), nth(3n, a), nth(4n, a), nth(5n, a), nth(6n, a), nth(7n, a));
+  } else if (al_eq(tag, sym("na"))) {
+    return xaO2ComputeNoallocWith(nth(0n, a), nth(1n, a), nth(2n, a));
+  } else if (al_eq(tag, sym("tt"))) {
+    return xaO2ComputeTotaltblWith(nth(0n, a), nth(1n, a));
+  } else if (al_eq(tag, sym("bce"))) {
+    return xaO2ComputeBcetblWith(nth(0n, a), nth(1n, a), nth(2n, a), nth(3n, a));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
+ * using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
+ * `noalloc`/`totaltbl` when AST rewriting made no changes. The analyses are mutually independent, so non-sandbox
+ * modules with >=32 defs run them as one 4-task `pmap-vec` wave (in sequential order, so traps keep their precedence).
+ */
+function xaO2ComputeLintblMres(mod, reuse, noalloc0, totaltbl0, fseed, hasraw, mresTbl) {
+  const names = xaCmodXcmfunord(mod);
+  const funs = xaCmodXcmfuns(mod);
+  const tops = xaCmodXcmtops(mod);
+  const exps = xaCmodXcmexports(mod);
+  const hasexps = al_bool((al_bool((exps === null)) === null));
+  const expset = xaFpBuildExpSet(exps, null);
+  const parP = (al_bool((xaCmodSandboxP(mod) === null)) && al_bool((xaListLen(names) >= 32n)));
+  const rv = (
+    al_truthy(parP)
+      ? pmapVec(
+        xaO2LintblTask,
+        [
+          [sym("fbip"), mod, names, funs, tops, hasexps, expset, fseed, mresTbl],
+          (al_truthy(reuse) ? [sym("nop")] : [sym("na"), mod, hasraw, mresTbl]),
+          (al_truthy(reuse) ? [sym("nop")] : [sym("tt"), mod, mresTbl]),
+          [sym("bce"), mod, hasexps, expset, mresTbl]
+        ]
+      )
+      : null
+  );
+  const fb = (
+    al_truthy(parP)
+      ? al_at(rv, 0n)
+      : xaO2LintblFbip(mod, names, funs, tops, hasexps, expset, fseed, mresTbl)
+  );
+  const ctbl = nth(0n, fb);
+  const vtbl = nth(1n, fb);
+  const mtbl = nth(2n, fb);
+  const rtbl = nth(3n, fb);
+  const noalloc = (al_truthy(reuse) ? noalloc0 : (al_truthy(parP) ? al_at(rv, 1n) : xaO2ComputeNoallocWith(mod, hasraw, mresTbl)));
+  const totaltbl = (al_truthy(reuse) ? totaltbl0 : (al_truthy(parP) ? al_at(rv, 2n) : xaO2ComputeTotaltblWith(mod, mresTbl)));
+  const bcetbl = (al_truthy(parP) ? al_at(rv, 3n) : xaO2ComputeBcetblWith(mod, hasexps, expset, mresTbl));
   if (((ctbl === null) &&
     (vtbl === null) &&
     (mtbl === null) &&
@@ -44681,6 +44755,8 @@ function xaO2MergeRwVecMres(resVec, idx, n, funs, mres, chg, deep) {
 /**
  * Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` with compact `stub-funs` and 4/8/16 workers
  * for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
+ * The two paths are not interchangeable: the sequential loop lets later functions see earlier rewritten bodies (e.g.
+ * generated constructors/accessors), while workers see the original stubs, so moving this threshold changes `-O2` code.
  */
 function xaO2RwDefunsParMres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl, sb, utbl) {
   const n = xaListLen(names);

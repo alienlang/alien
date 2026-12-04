@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Opus beat-go r12 review fix: the generic checker deferred into the codegen wave runs after the let-annotation strip,
+;; which must never mask its error. `main` has a generic type error, and the lambda bound by `let` in `helper` carries
+;; a parameter annotation only the strip rejects (`Type vec expects 1 type argument, got 2`); the canonical pipeline
+;; checks first, so the type error wins at every level.
+(data (Option a) (None) (Some (val a)))
+(def (option-and-then a b) ((o (Option a)) (f (fn (a) (Option b)))) -> (Option b)
+  (match o ((None) (None)) ((Some x) (funcall f x))))
+(def helper ((n i64)) -> i64
+  (let ((g (lambda ((x (vec i64 i64))) x)))
+    n))
+(def main () (option-and-then (Some 1) (lambda (x) (+ x 1))))

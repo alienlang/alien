@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 47 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 48 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_a64_frame_bytes/0, xa_acr_a64_init_frame_bytes/0, xa_acr_a64_saved_x29_off/0, xa_acr_a64_saved_x30_off/0, xa_acr_a64_saved_x19_off/0, xa_acr_a64_saved_x20_off/0, xa_acr_a64_saved_x21_off/0, xa_acr_a64_saved_x22_off/0, xa_acr_a64_saved_x23_off/0, xa_acr_a64_saved_x24_off/0, xa_acr_a64_saved_x25_off/0, xa_acr_a64_saved_x26_off/0, xa_acr_a64_saved_x27_off/0, xa_acr_a64_saved_pad_off/0, xa_acr_a64_saved_d8_off/0, xa_acr_a64_saved_d9_off/0, xa_acr_a64_saved_d10_off/0, xa_acr_a64_saved_d11_off/0, xa_acr_a64_saved_d12_off/0, xa_acr_a64_saved_d13_off/0, xa_acr_a64_saved_d14_off/0, xa_acr_a64_saved_d15_off/0, xa_acr_a64_tc_reg/0, xa_acr_a64_hl_reg/0, xa_acr_a64_hp_reg/0, xa_acr_a64_tc_bytes/0, xa_acr_a64_tc_hp_off/0, xa_acr_a64_tc_hl_off/0, xa_acr_a64_tc_actor_off/0, xa_acr_a64_nil_val/0, xa_acr_a64_sys_write/0, xa_acr_a64_sys_exit_group/0, xa_acr_a64_sys_munmap/0, xa_acr_a64_sys_mmap/0, xa_acr_a64_sys_mprotect/0, xa_acr_a64_fail_exit_code/0, xa_acr_a64_tramp_exit_code/0, xa_acr_a64_switch_ir/0, xa_acr_a64_trampoline_ir/0, xa_acr_a64_init_frame_ir/0, xa_acr_a64_rt_init_frame_ir/0, xa_acr_a64_poll_ir/0, xa_acr_a64_madvise_ir/0, xa_acr_a64_dio_asm_ir/0, xa_acr_a64_switch_runtime_ir/0]).
 
@@ -341,53 +341,34 @@ xa_acr_a64_desc_release_ir() ->
         [ret]
     ].
 
+%% Prepend the exact number of zero pairs for one region, with no clear-loop overhead.
+% local
+xa_acr_a64_clear_pairs(Reg, N, Tail) ->
+    case (N == 0) of
+        true -> Tail;
+        false -> xa_acr_a64_clear_pairs(Reg, (N - 1), al_cons(['stp-off', 31, 31, Reg, (2 * (N - 1))], Tail))
+    end.
+
 %% Clear a retired descriptor or only the live control/root regions of a TC before reuse.
 % local
 xa_acr_a64_clear_ir() ->
-    [
-        [lbl, "rt_acr_clear_desc"],
-        [movz, 1, 14, 0],
-        [lbl, "rt_acr_clear_desc.loop"],
-        ['stp-off', 31, 31, 0, 0],
-        ['add-i', 0, 0, 16],
-        ['subs-i', 1, 1, 1],
-        [bcond, "ne", "rt_acr_clear_desc.loop"],
-        [ret],
-        [lbl, "rt_acr_clear_tc"],
-        ['mov-rr', 9, 0],
-        [movz, 1, 32, 0],
-        [lbl, "rt_acr_clear_tc.fixed"],
-        ['stp-off', 31, 31, 0, 0],
-        ['add-i', 0, 0, 16],
-        ['subs-i', 1, 1, 1],
-        [bcond, "ne", "rt_acr_clear_tc.fixed"],
-        ['add-i12', 0, 9, 15],
-        ['add-i', 0, 0, 1952],
-        ['stp-off', 31, 31, 0, 0],
-        ['stp-off', 31, 31, 0, 2],
-        ['add-i12', 0, 9, 15],
-        ['add-i', 0, 0, 4032],
-        ['stp-off', 31, 31, 0, 0],
-        ['stp-off', 31, 31, 0, 2],
-        ['stp-off', 31, 31, 0, 4],
-        ['stp-off', 31, 31, 0, 6],
-        ['add-i12', 0, 9, 17],
-        [movz, 1, 10, 0],
-        [lbl, "rt_acr_clear_tc.cache"],
-        ['stp-off', 31, 31, 0, 0],
-        ['add-i', 0, 0, 16],
-        ['subs-i', 1, 1, 1],
-        [bcond, "ne", "rt_acr_clear_tc.cache"],
-        ['str-x', 31, 0, 0],
-        ['add-i12', 0, 9, 30],
-        [movz, 1, 7, 0],
-        [lbl, "rt_acr_clear_tc.acr"],
-        ['stp-off', 31, 31, 0, 0],
-        ['add-i', 0, 0, 16],
-        ['subs-i', 1, 1, 1],
-        [bcond, "ne", "rt_acr_clear_tc.acr"],
-        [ret]
-    ].
+    _Th1 = [[ret]],
+    _Th2 = xa_acr_a64_clear_pairs(1, 7, _Th1),
+    _Th3 = al_cons(['add-i12', 1, 0, 30], _Th2),
+    _Th4 = al_cons(['str-x', 31, 1, 160], _Th3),
+    _Th5 = xa_acr_a64_clear_pairs(1, 10, _Th4),
+    _Th6 = al_cons(['add-i12', 1, 0, 17], _Th5),
+    _Th7 = xa_acr_a64_clear_pairs(1, 4, _Th6),
+    _Th8 = al_cons(['add-i', 1, 1, 4032], _Th7),
+    _Th9 = al_cons(['add-i12', 1, 0, 15], _Th8),
+    _Th10 = xa_acr_a64_clear_pairs(1, 2, _Th9),
+    _Th11 = al_cons(['add-i', 1, 1, 1952], _Th10),
+    _Th12 = al_cons(['add-i12', 1, 0, 15], _Th11),
+    _Th13 = xa_acr_a64_clear_pairs(0, 32, _Th12),
+    _Th14 = al_cons([lbl, "rt_acr_clear_tc"], _Th13),
+    _Th15 = al_cons([ret], _Th14),
+    _Th16 = xa_acr_a64_clear_pairs(0, 14, _Th15),
+    al_cons([lbl, "rt_acr_clear_desc"], _Th16).
 
 %% Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
 xa_acr_a64_switch_runtime_ir() ->
@@ -410,4 +391,9 @@ xa_acr_a64_switch_runtime_ir() ->
             )
         )
     ).
+
+%% Alien semantics helpers
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 

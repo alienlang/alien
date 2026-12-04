@@ -518,6 +518,29 @@
       (xa-air-fn-effects fn) (xa-air-fn-caps fn)
       (nth 0 bi) (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-air-fn-attrs fn))))
 
+;; The valtbl and valord walk of xa-air-opt-rebuild-blks-loop for blocks already numbered by position; returns
+;; `(valtbl valord)`, or nil as soon as a block's id differs from its index.
+(def xa-air-opt-rebuild-vt-loop (blocks (b i64) (nb i64) valtbl valord-rev (vid i64))
+  (if (fx>= b nb)
+    (list valtbl (reverse valord-rev))
+    (let ((blk (vec-ref blocks b)))
+      (if (not (equal (xa-air-blk-id blk) b))
+        nil
+        (let* ((insts (xa-air-blk-insts blk))
+               (stp (xa-air-opt-reg-params-vt (xa-air-blk-params blk) b valtbl valord-rev vid))
+               (sti (xa-air-opt-reg-insts-vt insts 0 (vec-len insts) b (nth 0 stp) (nth 1 stp) (nth 2 stp))))
+          (xa-air-opt-rebuild-vt-loop blocks (fx+ b 1) nb (nth 0 sti) (nth 1 sti) (nth 2 sti)))))))
+
+;; xa-air-opt-rebuild-fn for blocks whose `blkidx` (name -> index) is already known, as after pruning: rebuilds only
+;; valtbl and valord, falling back to the full rebuild when a block id does not match its position.
+(def xa-air-opt-rebuild-fn-bi (fn blocks blkidx)
+  (let ((vr (xa-air-opt-rebuild-vt-loop blocks 0 (vec-len blocks) (map) nil 0)))
+    (if (null vr)
+      (xa-air-opt-rebuild-fn fn blocks)
+      (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+        (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+        blocks (nth 0 vr) (nth 1 vr) blkidx (xa-air-fn-attrs fn)))))
+
 ;; Fast RPO-only CFG helper (skips preds, in-edges, htargets, and idom)
 ;; Fast fixnum membership check over a short list of block IDs.
 (def xa-air-opt-int-in-list-p (x xs)
@@ -579,8 +602,41 @@
     ((xa-air-opt-tags-has-p (xa-air-blk-attrs (vec-ref blocks b)) "handler") t)
     (t (xa-air-opt-has-handler-p blocks (fx+ b 1) nb))))
 
+;; Successor IDs of terminator operands with at most two distinct `blk-ref` targets (the `jump` / `br` shapes),
+;; exactly as xa-air-opt-blk-succs-args lists them, without its bookkeeping tuple; 'slow for a `sw-arm` or a third
+;; distinct target.
+(def xa-air-opt-blk-succs-2 (args blkidx s1 s2)
+  (if (null args)
+    (cond
+      ((null s1) nil)
+      ((null s2) (list s1))
+      (t (list s1 s2)))
+    (let* ((a (car args))
+           (tag (if (pairp a) (car a) nil)))
+      (cond
+        ((eq tag 'blk-ref)
+         (let ((bid (get blkidx (nth 1 a))))
+           (cond
+             ((null bid) (xa-air-opt-blk-succs-2 (cdr args) blkidx s1 s2))
+             ((null s1) (xa-air-opt-blk-succs-2 (cdr args) blkidx bid nil))
+             ((fx= bid s1) (xa-air-opt-blk-succs-2 (cdr args) blkidx s1 s2))
+             ((null s2) (xa-air-opt-blk-succs-2 (cdr args) blkidx s1 bid))
+             ((fx= bid s2) (xa-air-opt-blk-succs-2 (cdr args) blkidx s1 s2))
+             (t 'slow))))
+        ((eq tag 'sw-arm) 'slow)
+        (t (xa-air-opt-blk-succs-2 (cdr args) blkidx s1 s2))))))
+
 ;; Collects a block's deduplicated successor IDs from its terminator and (only when scan-insts-p) h.catch.enter ops.
 (def xa-air-opt-blk-succs-opt (blk blkidx scan-insts-p)
+  (let ((fast (if (or scan-insts-p (null blkidx) (null (xa-air-blk-term blk)))
+                'slow
+                (xa-air-opt-blk-succs-2 (xa-air-term-args (xa-air-blk-term blk)) blkidx nil nil))))
+    (if (not (eq fast 'slow))
+      fast
+      (xa-air-opt-blk-succs-gen blk blkidx scan-insts-p))))
+
+;; General case of xa-air-opt-blk-succs-opt.
+(def xa-air-opt-blk-succs-gen (blk blkidx scan-insts-p)
   (if (null blkidx)
     nil
     (let* ((term (xa-air-blk-term blk))
@@ -608,6 +664,53 @@
     m
     (xa-air-opt-build-rpo-num (cdr rpo) (fx+ idx 1) (put m (car rpo) idx))))
 
+;; Fills a dense RPO rank table in place: slot `b` holds block `b`'s rank (-1 when unreachable) and the last slot the
+;; number of reachable blocks.
+(def- xa-air-opt-rn-fill (rpo (idx i64) (v !i64-vec)) -> !i64-vec
+  (if (null rpo)
+    (i64-vec-set v (fx- (i64-vec-len v) 1) idx)
+    (xa-air-opt-rn-fill (cdr rpo) (fx+ idx 1) (i64-vec-set v (car rpo) idx))))
+
+;; RPO rank table of the reachable blocks `rpo` of an `nb`-block CFG: the dense table of xa-air-opt-rn-fill up to the
+;; dense cap, else the block -> rank map. Read it only through xa-air-opt-rn-get, -has and -count.
+(def xa-air-opt-rpo-rank (rpo (nb i64))
+  (if (fx<= nb (xa-air-opt-dense-cap))
+    (xa-air-opt-rn-fill rpo 0 (i64-vec-make (fx+ nb 1) -1))
+    (xa-air-opt-build-rpo-num rpo 0 (map))))
+
+;; RPO rank of block `b` in a rank table, or nil when `b` is unreachable or not a block of the table's CFG.
+(def xa-air-opt-rn-get (rn b)
+  (if (i64-vecp rn)
+    (if (and (numberp b) (fx>= b 0) (fx< b (fx- (i64-vec-len rn) 1)))
+      (let ((r (i64-vec-ref rn b)))
+        (if (fx< r 0) nil r))
+      nil)
+    (get rn b)))
+
+;; True when block `b` is reachable in a rank table.
+(def xa-air-opt-rn-has (rn b)
+  (if (i64-vecp rn)
+    (not (null (xa-air-opt-rn-get rn b)))
+    (has rn b)))
+
+;; Number of reachable blocks recorded in a rank table.
+(def xa-air-opt-rn-count (rn)
+  (if (i64-vecp rn)
+    (i64-vec-ref rn (fx- (i64-vec-len rn) 1))
+    (map-len rn)))
+
+;; The block -> rank map of a rank table, for consumers outside this module (dominator construction).
+(def xa-air-opt-rn-map (rpo rn)
+  (if (i64-vecp rn) (xa-air-opt-build-rpo-num rpo 0 (map)) rn))
+
+;; Successor list of block `s`: computed from the block when `succs` is nil, else read from the precomputed table (a
+;; vector of successor lists indexed by block id, or a block -> successors map).
+(def xa-air-opt-succs-at (succs s blocks blkidx scan-insts-p)
+  (cond
+    ((null succs) (xa-air-opt-blk-succs-opt (vec-ref blocks s) blkidx scan-insts-p))
+    ((vecp succs) (vec-ref succs s))
+    (t (get succs s))))
+
 ;; Iterative postorder DFS with dense visitation marks. The current cursor stays in arguments;
 ;; a saved frame whose last successor is being visited needs only its block ID.
 (def- xa-air-opt-rpo-dfs-dense (b edges parents (seen !i64-vec) post blocks blkidx scan-insts-p succs)
@@ -622,7 +725,7 @@
     (let ((s (car edges))
           (more (cdr edges)))
       (if (fx= (i64-vec-ref seen s) 0)
-        (let ((ss (if (null succs) (xa-air-opt-blk-succs-opt (vec-ref blocks s) blkidx scan-insts-p) (get succs s))))
+        (let ((ss (xa-air-opt-succs-at succs s blocks blkidx scan-insts-p)))
           (xa-air-opt-rpo-dfs-dense s ss (cons (if (null more) b (cons b more)) parents)
             (i64-vec-set seen s 1) post blocks blkidx scan-insts-p succs))
         (xa-air-opt-rpo-dfs-dense b more parents seen post blocks blkidx scan-insts-p succs)))))
@@ -634,13 +737,17 @@
     (let ((ss (xa-air-opt-blk-succs-opt (vec-ref blocks b) blkidx scan-insts-p)))
       (xa-air-opt-rpo-succs blocks (fx+ b 1) nb blkidx scan-insts-p (if (null ss) acc (put acc b ss))))))
 
-;; Start RPO at entry, with bounded dense scratch space and a sparse fallback for large CFGs.
+;; Largest block or value count given a dense in-place `!i64-vec` scratch table: 4000 slots (32000 bytes) stay below the
+;; 32 KiB young-generation object limit, and bound the whole-vector copy each `i64-vec-set` makes in the Stage-0 VM.
+(def xa-air-opt-dense-cap () -> i64 4000)
+
+;; Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
 (def- xa-air-opt-rpo-dense (blocks blkidx scan-insts-p succs)
-  (let ((s0 (if (null succs) (xa-air-opt-blk-succs-opt (vec-ref blocks 0) blkidx scan-insts-p) (get succs 0)))
+  (let ((s0 (xa-air-opt-succs-at succs 0 blocks blkidx scan-insts-p))
         (nb (vec-len blocks)))
     (cond
       ((null s0) (list 0))
-      ((fx<= nb 256)
+      ((fx<= nb (xa-air-opt-dense-cap))
        (xa-air-opt-rpo-dfs-dense 0 s0 nil (i64-vec-set (i64-vec-make nb 0) 0 1) nil blocks blkidx scan-insts-p succs))
       (t
        (let ((sm (if (null succs) (xa-air-opt-rpo-succs blocks 1 nb blkidx scan-insts-p (put (map) 0 s0)) succs)))
@@ -649,7 +756,7 @@
 ;; Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0, skipping instruction scans when no handler exists.
 (def xa-air-opt-blks-rpo-opt (blocks blkidx has-hnd)
   (let ((rpo (xa-air-opt-rpo-dense blocks blkidx has-hnd nil)))
-    (cons rpo (xa-air-opt-build-rpo-num rpo 0 (map)))))
+    (cons rpo (xa-air-opt-rpo-rank rpo (vec-len blocks)))))
 
 ;; Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0 without full CFG/idom.
 (def xa-air-opt-blks-rpo (blocks blkidx)
@@ -672,22 +779,75 @@
          (idom (xa-air-v-compute-idom-loop rpo preds-m (put (map) 0 0) rpo-num)))
     (list cfg rpo rpo-num idom)))
 
+;; Successor-list vector and predecessor map of blocks `b` down to 0, built like xa-air-v-build-cfg-desc (terminator then
+;; handler edges, unique successors in first-seen order, predecessors in ascending block order).
+(def xa-air-opt-pri-loop (blocks (b i64) blkidx succ-acc preds-m)
+  (if (fx< b 0)
+    (cons (xa-air-list-to-vec succ-acc) preds-m)
+    (let* ((blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
+           (insts (xa-air-blk-insts blk))
+           (cres (xa-air-v-catch-edges-insts insts 0 (xa-air-v-ninsts insts) blkidx nil nil))
+           (alledges (if (null cres) tedges (xa-append-fast tedges (car cres))))
+           (succs (xa-air-v-edges-to-succs alledges nil)))
+      (xa-air-opt-pri-loop blocks (fx- b 1) blkidx (cons succs succ-acc) (xa-air-v-add-preds b succs preds-m)))))
+
+;; `(preds-m rpo idom)` of xa-air-opt-blks-cfg-rpo (its `(nth 2 (nth 0 r))`, `(nth 1 r)` and `(nth 3 r)`), without the
+;; edge, incoming-edge and handler-target tables, and with a dense RPO walk up to the dense cap.
+(def xa-air-opt-blks-pri (blocks blkidx)
+  (let ((nb (vec-len blocks)))
+    (if (fx> nb (xa-air-opt-dense-cap))
+      (let ((cr (xa-air-opt-blks-cfg-rpo blocks blkidx)))
+        (list (nth 2 (nth 0 cr)) (nth 1 cr) (nth 3 cr)))
+      (let* ((sp (xa-air-opt-pri-loop blocks (fx- nb 1) blkidx nil (map)))
+             (preds-m (cdr sp))
+             (rpo (xa-air-opt-rpo-dense blocks blkidx t (car sp)))
+             (idom (xa-air-v-compute-idom-loop rpo preds-m (put (map) 0 0) (xa-air-opt-build-rpo-num rpo 0 (map)))))
+        (list preds-m rpo idom)))))
+
 ;; Returns full CFG, RPO, and immediate-dominator tables for an AIR function.
 (def xa-air-opt-fn-cfg-rpo (fn)
   (xa-air-opt-blks-cfg-rpo (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn)))
 
-;; Remaps an RPO list of old block IDs through an old-to-new ID map, dropping omitted blocks in O(B).
+;; Remaps an RPO list of old block IDs through an old-to-new ID table (a map, or the dense table of
+;; xa-air-opt-idm-fill), dropping omitted blocks in O(B).
 (def xa-air-opt-remap-rpo (rpo id-map acc)
-  (if (null rpo)
-    (reverse acc)
-    (let ((nid (get id-map (car rpo))))
-      (xa-air-opt-remap-rpo (cdr rpo) id-map (if (null nid) acc (cons nid acc))))))
+  (cond
+    ((null rpo) (reverse acc))
+    ((i64-vecp id-map)
+     (let ((nid (i64-vec-ref id-map (car rpo))))
+       (xa-air-opt-remap-rpo (cdr rpo) id-map (if (fx< nid 0) acc (cons nid acc)))))
+    (t
+     (let ((nid (get id-map (car rpo))))
+       (xa-air-opt-remap-rpo (cdr rpo) id-map (if (null nid) acc (cons nid acc)))))))
 
-;; Retains entry block 0 and reachable blocks while renumbering contiguously and recording old-to-new IDs in one pass.
+;; Fills the dense old -> new block ID table of a compaction that keeps block 0 and every reachable block not in
+;; `absorbed` (nil for none), numbering kept blocks contiguously in index order; -1 marks a dropped block.
+(def- xa-air-opt-idm-fill ((b i64) (nb i64) rpo-num absorbed (next i64) (v !i64-vec)) -> !i64-vec
+  (cond
+    ((fx>= b nb) v)
+    ((and (or (fx= b 0) (xa-air-opt-rn-has rpo-num b)) (or (null absorbed) (not (has absorbed b))))
+     (xa-air-opt-idm-fill (fx+ b 1) nb rpo-num absorbed (fx+ next 1) (i64-vec-set v b next)))
+    (t (xa-air-opt-idm-fill (fx+ b 1) nb rpo-num absorbed next v))))
+
+;; Old -> new block ID table for a compaction (see xa-air-opt-idm-fill): dense up to the dense cap, else the map the
+;; renumbering loop built.
+(def xa-air-opt-idm-table ((nb i64) rpo-num absorbed id-map)
+  (if (fx<= nb (xa-air-opt-dense-cap))
+    (xa-air-opt-idm-fill 0 nb rpo-num absorbed 0 (i64-vec-make nb -1))
+    id-map))
+
+;; Initial old -> new ID map of a renumbering loop: none when xa-air-opt-idm-table rebuilds a dense table afterwards.
+(def xa-air-opt-idm-init ((nb i64))
+  (if (fx<= nb (xa-air-opt-dense-cap)) nil (map)))
+
+;; Retains entry block 0 and reachable blocks while renumbering contiguously and recording old-to-new IDs in one pass
+;; (only into a non-nil `id-map`).
 (def xa-air-opt-prune-renum-loop (blocks b nb rpo-num next-id blk-acc blkidx id-map)
   (cond
     ((fx>= b nb) (list (xa-air-list-to-vec (reverse blk-acc)) blkidx id-map))
-    ((or (fx= b 0) (has rpo-num b))
+    ((or (fx= b 0) (xa-air-opt-rn-has rpo-num b))
      (let* ((blk0 (vec-ref blocks b))
             (bname (xa-air-blk-name blk0))
             (nblk (if (fx= b next-id)
@@ -695,7 +855,7 @@
                     (xa-air-mk-blk next-id bname (xa-air-blk-params blk0)
                       (xa-air-blk-insts blk0) (xa-air-blk-term blk0) (xa-air-blk-attrs blk0)))))
        (xa-air-opt-prune-renum-loop blocks (fx+ b 1) nb rpo-num (fx+ next-id 1)
-         (cons nblk blk-acc) (put blkidx bname next-id) (put id-map b next-id))))
+         (cons nblk blk-acc) (put blkidx bname next-id) (if (null id-map) nil (put id-map b next-id)))))
     (t
      (xa-air-opt-prune-renum-loop blocks (fx+ b 1) nb rpo-num next-id blk-acc blkidx id-map))))
 
@@ -707,10 +867,10 @@
       (let* ((rr (if (null rr-opt) (xa-air-opt-blks-rpo blocks blkidx) rr-opt))
              (rpo (car rr))
              (rpo-num (cdr rr)))
-        (if (fx= (map-len rpo-num) nb)
+        (if (fx= (xa-air-opt-rn-count rpo-num) nb)
           (list blocks blkidx nil rpo)
-          (let* ((pr (xa-air-opt-prune-renum-loop blocks 0 nb rpo-num 0 nil (map) (map)))
-                 (nrpo (xa-air-opt-remap-rpo rpo (nth 2 pr) nil)))
+          (let* ((pr (xa-air-opt-prune-renum-loop blocks 0 nb rpo-num 0 nil (map) (xa-air-opt-idm-init nb)))
+                 (nrpo (xa-air-opt-remap-rpo rpo (xa-air-opt-idm-table nb rpo-num nil (nth 2 pr)) nil)))
             (list (nth 0 pr) (nth 1 pr) t nrpo)))))))
 
 ;; Prunes unreachable blocks without a precomputed RPO, returning `(blocks blkidx changed-p)`.
@@ -1174,13 +1334,13 @@
   (if (null preds)
     (reverse acc)
     (let ((p (car preds)))
-      (xa-air-opt-h-filter-rpreds (cdr preds) rpo-num (if (has rpo-num p) (cons p acc) acc)))))
+      (xa-air-opt-h-filter-rpreds (cdr preds) rpo-num (if (xa-air-opt-rn-has rpo-num p) (cons p acc) acc)))))
 
 ;; The common fully reachable CFG can share its predecessor list directly.
 (def- xa-air-opt-h-rpreds (preds rpo-num)
   (cond
     ((or (null rpo-num) (null preds)) preds)
-    ((null (cdr preds)) (if (has rpo-num (car preds)) preds nil))
+    ((null (cdr preds)) (if (xa-air-opt-rn-has rpo-num (car preds)) preds nil))
     (t (xa-air-opt-h-filter-rpreds preds rpo-num nil))))
 
 ;; Checks whether every reachable predecessor has finished single-pass RPO fact propagation.
@@ -1837,7 +1997,7 @@
 (def xa-air-opt-h-has-backedge-p (preds brank rpo-num)
   (if (null preds)
     nil
-    (let ((pr (get rpo-num (car preds))))
+    (let ((pr (xa-air-opt-rn-get rpo-num (car preds))))
       (if (and (not (null pr)) (fx>= pr brank))
         t
         (xa-air-opt-h-has-backedge-p (cdr preds) brank rpo-num)))))
@@ -1852,7 +2012,7 @@
                (pairp (xa-air-blk-params blk))
                (not (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler"))
                (not (xa-air-opt-h-has-handler-in-edge-p (get in-edges-m b)))
-               (xa-air-opt-h-has-backedge-p (get preds-m b) (get rpo-num b) rpo-num))
+               (xa-air-opt-h-has-backedge-p (get preds-m b) (xa-air-opt-rn-get rpo-num b) rpo-num))
         (xa-air-opt-h-find-lh-bparams (cdr rpo) blocks preds-m in-edges-m rpo-num (cons b acc))
         (xa-air-opt-h-find-lh-bparams (cdr rpo) blocks preds-m in-edges-m rpo-num acc)))))
 
@@ -2155,16 +2315,27 @@
                   (cons (if (null bparams) fm0 (xa-air-opt-h-seed-params bparams fm0)) ck0)))))
            (ir (xa-air-opt-h-facts-insts insts 0 (vec-len insts) (car in-res) (cdr in-res) cond-m carcdr-m
                  (car in-meta) (cdr in-meta) subst nil nil nil nil nil))
-           (ninsts (nth 0 ir))
-           (efm (nth 1 ir))
-           (echk (nth 2 ir))
-           (ncond (nth 3 ir))
-           (ecint (nth 4 ir))
-           (eshr1 (nth 5 ir))
-           (nsubst (nth 6 ir))
-           (ichg (nth 7 ir))
-           (has-ce (nth 10 ir))
-           (ncarcdr (nth 11 ir))
+           ;; Walk the 12-slot result once (a constant `nth` above 3 is a runtime call).
+           (ninsts (car ir))
+           (ir1 (cdr ir))
+           (efm (car ir1))
+           (ir2 (cdr ir1))
+           (echk (car ir2))
+           (ir3 (cdr ir2))
+           (ncond (car ir3))
+           (ir4 (cdr ir3))
+           (ecint (car ir4))
+           (ir5 (cdr ir4))
+           (eshr1 (car ir5))
+           (ir6 (cdr ir5))
+           (nsubst (car ir6))
+           (ir7 (cdr ir6))
+           (ichg (car ir7))
+           (ir8 (cdr ir7))
+           (ir9 (cdr ir8))
+           (ir10 (cdr ir9))
+           (has-ce (car ir10))
+           (ncarcdr (car (cdr ir10)))
            (term0 (xa-air-blk-term blk))
            (nterm (xa-air-opt-subst-term term0 nsubst))
            (bchg (or pchg ichg (not (eq nterm term0))))
@@ -2177,7 +2348,7 @@
                     (let ((ls (xa-air-opt-h-decided-succ nterm ncond)))
                       (if (null ls) live-m (put live-m b ls))))))
       (xa-air-opt-h-facts-rpo-loop (cdr rpo) blocks preds-m in-edges-m rpo-num idom lh-pfacts
-        (put exit-m b (vec efm echk (cons ecint eshr1) (if has-ce (nth 8 ir) nil) (if has-ce (nth 9 ir) nil)))
+        (put exit-m b (vec efm echk (cons ecint eshr1) (if has-ce (car ir8) nil) (if has-ce (car ir9) nil)))
         ncond ncarcdr nsubst nblks-m nlive))))
 
 ;; Overlays a sparse map of modified blocks onto the original block vector to build the updated vector.
@@ -2211,7 +2382,7 @@
   (if (null rpo)
     nil
     (let ((b (car rpo)))
-      (if (xa-air-opt-h-has-backedge-p (get preds-m b) (get rpo-num b) rpo-num)
+      (if (xa-air-opt-h-has-backedge-p (get preds-m b) (xa-air-opt-rn-get rpo-num b) rpo-num)
         t
         (xa-air-opt-h-any-backedge-p (cdr rpo) preds-m rpo-num)))))
 
@@ -2226,7 +2397,7 @@
              (rpo (if (fx= nb 1)
                     (list 0)
                     (xa-air-opt-rpo-dense blocks blkidx has-hnd (nth 0 hcfg))))
-             (rpo-num (if (fx= nb 1) (put (map) 0 0) (xa-air-opt-build-rpo-num rpo 0 (map))))
+             (rpo-num (if (fx= nb 1) (put (map) 0 0) (xa-air-opt-rpo-rank rpo nb)))
              (rpo-pair (cons rpo rpo-num))
              (rr
                (if (fx= nb 1)
@@ -2236,7 +2407,7 @@
                         (in-edges-m (nth 2 hcfg))
                         (has-loop (xa-air-opt-h-any-backedge-p rpo preds-m rpo-num))
                         (idom (if has-loop
-                                (xa-air-v-compute-idom-loop rpo preds-m (put (map) 0 0) rpo-num)
+                                (xa-air-v-compute-idom-loop rpo preds-m (put (map) 0 0) (xa-air-opt-rn-map rpo rpo-num))
                                 (map)))
                         (lhs (if has-loop
                                (xa-air-opt-h-find-lh-bparams rpo blocks preds-m in-edges-m rpo-num nil)
@@ -2244,7 +2415,7 @@
                         (lh-pfacts (if (null lhs)
                                      nil
                                      (xa-air-opt-h-lh-fixpoint lhs rpo blocks preds-m in-edges-m rpo-num idom (map) 3))))
-                   (xa-air-opt-h-facts-rpo-loop rpo blocks preds-m in-edges-m (if (fx= (map-len rpo-num) nb) nil rpo-num)
+                   (xa-air-opt-h-facts-rpo-loop rpo blocks preds-m in-edges-m (if (fx= (xa-air-opt-rn-count rpo-num) nb) nil rpo-num)
                      idom lh-pfacts (map) (map) (map) (map) (map) (map)))))
              (subst (nth 0 rr))
              (blks-m (nth 1 rr)))
@@ -2255,7 +2426,7 @@
                           (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil)))
                  ;; In valid SSA every def dominates its uses (smaller RPO rank), so when all blocks
                  ;; were visited in RPO order, deferred substitutions are already applied everywhere.
-                 (all-vis (fx= (map-len rpo-num) nb))
+                 (all-vis (fx= (xa-air-opt-rn-count rpo-num) nb))
                  (blks1 (if (or (fx= (map-len subst) 0) all-vis)
                           blks0
                           (xa-air-opt-apply-subst-blks blks0 0 (vec-len blks0) subst nil))))
@@ -3510,12 +3681,12 @@
          (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx1 (if (or pre-chg (cdr cr)) nil gv-rr)))
          (dr (xa-air-opt-dce-after-prune pr has-hnd))
          (rf (if (or (cdr pt) (nth 2 gv) pre-chg (cdr cr) (nth 2 pr))
-               (xa-air-opt-h-refold (car dr) (nth 1 pr))
+               (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx+ (vec-len (car dr)) 2) nil)
                nil)))
     (cond
-      ((and (pairp rf) (cdr rf)) (xa-air-opt-rebuild-fn fn (car rf)))
+      ((and (pairp rf) (nth 1 rf)) (xa-air-opt-rebuild-fn-bi fn (nth 0 rf) (nth 2 rf)))
       ((or (cdr pt) (nth 1 fr) (nth 1 gv) pre-chg (cdr cr) (nth 2 pr) (cdr dr))
-       (xa-air-opt-rebuild-fn fn (car dr)))
+       (xa-air-opt-rebuild-fn-bi fn (car dr) (nth 1 pr)))
       (t fn))))
 
 ;; Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
@@ -3523,17 +3694,18 @@
 ;; and cfold, pruning and DCE drop their dead tag-dispatch blocks (whose header or field loads on a now statically known
 ;; kind the AIR verifier rejects). Returns (blocks . changed).
 (def xa-air-opt-h-refold (blocks blkidx)
-  (xa-air-opt-h-refold-loop blocks blkidx (fx+ (vec-len blocks) 2) nil))
+  (let ((r (xa-air-opt-h-refold-loop blocks blkidx (fx+ (vec-len blocks) 2) nil)))
+    (cons (nth 0 r) (nth 1 r))))
 
 ;; One refold round (facts, cfold, pruning, DCE), repeated while its cfold turns a `br` into a `jump` (pruning only
 ;; follows such a fold): a join that fold strips of a predecessor gets its new facts from the next round's fact pass.
 ;; Each repeat removes a `br`, so the rounds stay below the block count `fuel` starts from and reach the fixed point.
-;; Returns (blocks . changed), `chg` saying an earlier round changed them.
+;; Returns (blocks changed blkidx), `chg` saying an earlier round changed them and `blkidx` indexing the result.
 (def xa-air-opt-h-refold-loop (blocks blkidx (fuel i64) chg)
   (let* ((fr (xa-air-opt-h-facts-with-rpo blocks blkidx))
          (rr (nth 2 fr)))
     (if (null (nth 1 fr))
-      (cons blocks chg)
+      (list blocks chg blkidx)
       (let* ((fb (nth 0 fr))
              (cr (xa-air-opt-h-cfold-with-rpo fb blkidx (if (null rr) nil (car rr))))
              (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx (if (cdr cr) nil rr)))
@@ -3541,7 +3713,7 @@
         (if (and (fx> fuel 0)
                  (or (nth 2 pr) (and (cdr cr) (xa-air-opt-h-term-folded-p fb (car cr) 0 (vec-len fb)))))
           (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx- fuel 1) t)
-          (cons (car dr) t))))))
+          (list (car dr) t (nth 1 pr)))))))
 
 ;; Tests whether AIR-H constant folding turned a terminator of blocks `b`..`nb`-1 into a jump: cfold keeps every
 ;; terminator it does not fold `eq` to the one it read, so an identity change marks a removed CFG edge.
@@ -4815,16 +4987,26 @@
            (insts (xa-air-blk-insts blk))
            (ir (xa-air-opt-l-sr-insts insts 0 (vec-len insts) valtbl blocks
                  tag0-m ci64-m cb1-m not-b1-m def-m subst (list fit61-m nil nil) tmp-id nil nil))
-           (nt0 (nth 1 ir))
-           (nci (nth 2 ir))
-           (ncb1 (nth 3 ir))
-           (nnotb1 (nth 4 ir))
-           (ndef (nth 5 ir))
-           (nsubst (nth 6 ir))
-           (nfit (nth 7 ir))
-           (ntmp (nth 8 ir))
-           (ichg (nth 9 ir))
-           (nhcase (or has-hcase (nth 10 ir)))
+           ;; Walk the 11-slot result once (a constant `nth` above 3 is a runtime call).
+           (ir1 (cdr ir))
+           (nt0 (car ir1))
+           (ir2 (cdr ir1))
+           (nci (car ir2))
+           (ir3 (cdr ir2))
+           (ncb1 (car ir3))
+           (ir4 (cdr ir3))
+           (nnotb1 (car ir4))
+           (ir5 (cdr ir4))
+           (ndef (car ir5))
+           (ir6 (cdr ir5))
+           (nsubst (car ir6))
+           (ir7 (cdr ir6))
+           (nfit (car ir7))
+           (ir8 (cdr ir7))
+           (ntmp (car ir8))
+           (ir9 (cdr ir8))
+           (ichg (car ir9))
+           (nhcase (or has-hcase (car (cdr ir9))))
            (orig-term (xa-air-blk-term blk))
            (term0 (if (fx= (map-len nsubst) 0) orig-term (xa-air-opt-subst-term orig-term nsubst)))
            (nterm (xa-air-opt-l-sr-term term0 nnotb1 ncb1))
@@ -4857,7 +5039,7 @@
           (let* ((blks0 (if (fx= (map-len blks-m) 0)
                           blocks
                           (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil)))
-                 (all-vis (fx= (map-len (cdr rpo-pair)) nb))
+                 (all-vis (fx= (xa-air-opt-rn-count (cdr rpo-pair)) nb))
                  (blks1 (if (or (fx= (map-len subst) 0) all-vis)
                           blks0
                           (xa-air-opt-apply-subst-blks blks0 0 (vec-len blks0) subst nil))))
@@ -5115,6 +5297,102 @@
                    cbr-m)))
       (xa-air-opt-l-build-pt-cbr-maps blocks (fx+ b 1) nb nu npt ncbr))))
 
+;; First pass of xa-air-opt-l-pt-cbr-maps: the passthrough map plus the threading candidates in block order, each
+;; `(bname shape . names)`, with `want` giving every candidate name a distinct counter slot below `nw`.
+;; Returns `(pt-m cands-rev want nw)`.
+(def xa-air-opt-l-pt-cbr-scan (blocks b nb pt-m cands want (nw i64))
+  (if (fx>= b nb)
+    (list pt-m cands want nw)
+    (let* ((blk (vec-ref blocks b))
+           (bname (xa-air-blk-name blk))
+           (pt (xa-air-opt-l-passthru-target blk))
+           (cand (if (null pt) (xa-air-opt-l-cbr-candidate blk) nil)))
+      (cond
+        ((not (null pt)) (xa-air-opt-l-pt-cbr-scan blocks (fx+ b 1) nb (put pt-m bname pt) cands want nw))
+        ((null cand) (xa-air-opt-l-pt-cbr-scan blocks (fx+ b 1) nb pt-m cands want nw))
+        (t
+         (let ((wr (xa-air-opt-l-cbr-want-names (cdr cand) want nw)))
+           (xa-air-opt-l-pt-cbr-scan blocks (fx+ b 1) nb pt-m (cons (cons bname cand) cands) (car wr) (cdr wr))))))))
+
+;; Gives each not yet wanted name a fresh counter slot; returns `(want . nw)`.
+(def xa-air-opt-l-cbr-want-names (names want (nw i64))
+  (cond
+    ((null names) (cons want nw))
+    ((has want (car names)) (xa-air-opt-l-cbr-want-names (cdr names) want nw))
+    (t (xa-air-opt-l-cbr-want-names (cdr names) (put want (car names) nw) (fx+ nw 1)))))
+
+;; Counts the uses of wanted names into their slots of `cnt` in place, walking operands exactly like
+;; xa-air-opt-count-uses-ops (edge arguments of `blk-ref` and `sw-arm` operands included).
+(def- xa-air-opt-l-cbr-count-ops (wl want (cnt !i64-vec)) -> !i64-vec
+  (if (null wl)
+    cnt
+    (let* ((op (car wl))
+           (rem (cdr wl)))
+      (if (not (pairp op))
+        (xa-air-opt-l-cbr-count-ops rem want cnt)
+        (let ((tag (car op)))
+          (cond
+            ((eq tag 'var)
+             (let ((k (get want (cadr op))))
+               (if (null k)
+                 (xa-air-opt-l-cbr-count-ops rem want cnt)
+                 (xa-air-opt-l-cbr-count-ops rem want (i64-vec-set cnt k (fx+ (i64-vec-ref cnt k) 1))))))
+            ((eq tag 'blk-ref)
+             (let ((args (nth 2 op)))
+               (xa-air-opt-l-cbr-count-ops (if (null rem) args (xa-rev-prepend args rem)) want cnt)))
+            ((eq tag 'sw-arm)
+             (let ((bref (nth 2 op)))
+               (if (and (pairp bref) (eq (car bref) 'blk-ref))
+                 (let ((args (nth 2 bref)))
+                   (xa-air-opt-l-cbr-count-ops (if (null rem) args (xa-rev-prepend args rem)) want cnt))
+                 (xa-air-opt-l-cbr-count-ops rem want cnt))))
+            (t (xa-air-opt-l-cbr-count-ops rem want cnt))))))))
+
+;; Counts wanted-name uses over one block's instruction arguments.
+(def- xa-air-opt-l-cbr-count-insts (insts (i i64) (n i64) want (cnt !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    cnt
+    (xa-air-opt-l-cbr-count-insts insts (fx+ i 1) n want
+      (xa-air-opt-l-cbr-count-ops (xa-air-inst-args (vec-ref insts i)) want cnt))))
+
+;; Counts wanted-name uses over every block's instructions and terminator, like xa-air-opt-count-uses-blks.
+(def- xa-air-opt-l-cbr-count-blks (blocks (b i64) (nb i64) want (cnt !i64-vec)) -> !i64-vec
+  (if (fx>= b nb)
+    cnt
+    (let* ((blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (term (xa-air-blk-term blk)))
+      (xa-air-opt-l-cbr-count-blks blocks (fx+ b 1) nb want
+        (xa-air-opt-l-cbr-count-ops (if (null term) nil (xa-air-term-args term)) want
+          (xa-air-opt-l-cbr-count-insts insts 0 (vec-len insts) want cnt))))))
+
+;; True when every name of a candidate has exactly one use in the counter slots.
+(def xa-air-opt-l-cbr-single-slots-p (names want cnt)
+  (or (null names)
+      (and (fx= (i64-vec-ref cnt (get want (car names))) 1)
+           (xa-air-opt-l-cbr-single-slots-p (cdr names) want cnt))))
+
+;; Records each candidate whose names are all single-use (one candidate per block, so the visiting order is free).
+(def xa-air-opt-l-cbr-collect (cands-rev want cnt cbr-m)
+  (if (null cands-rev)
+    cbr-m
+    (let ((c (car cands-rev)))
+      (xa-air-opt-l-cbr-collect (cdr cands-rev) want cnt
+        (if (xa-air-opt-l-cbr-single-slots-p (cdr (cdr c)) want cnt) (put cbr-m (car c) (car (cdr c))) cbr-m)))))
+
+;; Passthrough and boolean-select threading maps `(pt-m . cbr-m)`, equal to xa-air-opt-l-build-pt-cbr-maps' but counting
+;; only the uses of the candidates' single-use names (in a dense counter vector) instead of every SSA name.
+(def xa-air-opt-l-pt-cbr-maps (blocks (nb i64))
+  (let* ((sc (xa-air-opt-l-pt-cbr-scan blocks 0 nb (map) nil (map) 0))
+         (cands (nth 1 sc))
+         (nw (nth 3 sc)))
+    (cond
+      ((null cands) (cons (nth 0 sc) (map)))
+      ((fx> nw (xa-air-opt-dense-cap)) (xa-air-opt-l-build-pt-cbr-maps blocks 0 nb nil (map) (map)))
+      (t
+       (let ((cnt (xa-air-opt-l-cbr-count-blks blocks 0 nb (nth 2 sc) (i64-vec-make (if (fx= nw 0) 1 nw) 0))))
+         (cons (nth 0 sc) (xa-air-opt-l-cbr-collect cands (nth 2 sc) cnt (map))))))))
+
 ;; Scans a predecessor for selected booleans and local constants; resolves the truth of the given edge argument.
 (def xa-air-opt-l-scan-pred-selects (insts i n def-m sel-m arg-op)
   (if (fx>= i n)
@@ -5328,7 +5606,7 @@
 ;; Orchestrates AIR-L passthrough and boolean-select conditional jump threading, optionally skipping h.case scans.
 (def xa-air-opt-l-jump-thread-core-opt (blocks scan-insts-p)
   (let* ((nb (vec-len blocks))
-         (maps (xa-air-opt-l-build-pt-cbr-maps blocks 0 nb nil (map) (map)))
+         (maps (xa-air-opt-l-pt-cbr-maps blocks nb))
          (pt-m (car maps))
          (cbr-m (cdr maps)))
     (if (and (fx= (map-len pt-m) 0) (fx= (map-len cbr-m) 0))
@@ -5808,24 +6086,39 @@
         (t term)))
     term))
 
-;; Visits reachable blocks in RPO, keeping separate availability, copy, and predicate tables.
+;; True when a terminator names no successor block (`ret`, `trap`, tail calls): its block's exit state is never read.
+(def xa-air-opt-gvn-no-succ-p (term)
+  (or (null term) (xa-air-opt-gvn-no-blkref-p (xa-air-term-args term))))
+
+;; True when no operand is a `blk-ref` or `sw-arm` CFG edge.
+(def xa-air-opt-gvn-no-blkref-p (args)
+  (cond
+    ((null args) t)
+    ((and (pairp (car args)) (or (eq (car (car args)) 'blk-ref) (eq (car (car args)) 'sw-arm))) nil)
+    (t (xa-air-opt-gvn-no-blkref-p (cdr args)))))
+
+;; Visits reachable blocks in RPO, keeping separate availability, copy, and predicate tables. An instruction-free
+;; block without successors (a shared trap or a bare `ret`) reads no availability and its exit state is never read, so it
+;; skips the join intersection, which is otherwise quadratic for a trap block shared by every type check.
 (def xa-air-opt-gvn-rpo-opt (rpo blocks pred-m exit-m subst tests edits cfg-chg hi valtbl has-hnd)
   (if (null rpo)
     (list subst edits cfg-chg exit-m tests)
     (let* ((b (car rpo))
            (blk (vec-ref blocks b))
            (bname (xa-air-blk-name blk))
-           (preds (if (or (fx= b 0) (and has-hnd (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler"))) nil (get pred-m b)))
-           (in (xa-air-opt-gvn-in preds exit-m bname))
            (insts (xa-air-blk-insts blk))
+           (term0 (xa-air-blk-term blk))
+           (preds (if (or (fx= b 0) (and has-hnd (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler"))) nil (get pred-m b)))
+           (in (if (and (pairp preds) (fx= (vec-len insts) 0) (xa-air-opt-gvn-no-succ-p term0))
+                 (xa-air-opt-pmap-empty)
+                 (xa-air-opt-gvn-in preds exit-m bname)))
            (ir (xa-air-opt-gvn-insts insts 0 (vec-len insts) in subst tests nil nil hi valtbl))
            (av (nth 1 ir))
            (nsubst (nth 2 ir))
            (ntests (nth 3 ir))
-           (term0 (xa-air-blk-term blk))
            (term (if (fx= (map-len nsubst) 0) term0 (xa-air-opt-subst-term term0 nsubst)))
            (nterm (xa-air-opt-gvn-term term av ntests))
-           (nedits (if (or (nth 4 ir) (not (eq nterm term0)))
+           (nedits (if (or (car (cdr (cdr (cdr (cdr ir))))) (not (eq nterm term0)))
                      (put edits b (xa-air-mk-blk b bname (xa-air-blk-params blk)
                        (nth 0 ir) nterm (xa-air-blk-attrs blk)))
                      edits))
@@ -5940,7 +6233,7 @@
                  (get pred-m b)
                  nil))
            (cand (if (and (pairp ps) (pairp (cdr ps))
-                          (not (xa-air-opt-h-has-backedge-p ps (get rpo-num b) rpo-num)))
+                          (not (xa-air-opt-h-has-backedge-p ps (xa-air-opt-rn-get rpo-num b) rpo-num)))
                   (xa-air-opt-jt-cand blk lim)
                   nil)))
       (xa-air-opt-jt-find-cands blocks (fx+ b 1) nb pred-m rpo-num hi
@@ -6406,7 +6699,7 @@
 (def xa-air-opt-jt-min-rpo (decs rpo-num (m i64))
   (if (null decs)
     m
-    (let ((r (get rpo-num (nth 1 (car decs)))))
+    (let ((r (xa-air-opt-rn-get rpo-num (nth 1 (car decs)))))
       (xa-air-opt-jt-min-rpo (cdr decs) rpo-num (if (and (not (null r)) (fx< r m)) r m)))))
 
 ;; Tests whether some decided edge bypasses a join whose names are used outside it (a dominance check is then needed).
@@ -6435,7 +6728,7 @@
   (cond
     ((or (fx< a 0) (fx< b 0) (fx<= fuel 0)) -1)
     ((fx= a b) a)
-    ((fx> (get rpo-num a) (get rpo-num b))
+    ((fx> (xa-air-opt-rn-get rpo-num a) (xa-air-opt-rn-get rpo-num b))
      (let ((pa (get idom a)))
        (if (or (null pa) (fx= pa a)) -1 (xa-air-opt-jt-isect pa b idom rpo-num (fx- fuel 1)))))
     (t
@@ -6466,7 +6759,7 @@
 
 ;; Computes immediate dominators over GVN's RPO and predecessor map, or nil if not stable within a few passes.
 (def xa-air-opt-jt-idom (rpo pred-m rpo-num idom (rem i64))
-  (let ((r (xa-air-opt-jt-idom-pass rpo pred-m idom rpo-num (fx+ (map-len rpo-num) 2) nil)))
+  (let ((r (xa-air-opt-jt-idom-pass rpo pred-m idom rpo-num (fx+ (xa-air-opt-rn-count rpo-num) 2) nil)))
     (cond
       ((null (cdr r)) (car r))
       ((fx<= rem 1) nil)
@@ -7013,7 +7306,7 @@
                       nil))
            (root-nm (if (and (pairp root-op) (eq (car root-op) 'var)) (cadr root-op) nil))
            (ve (if (and (not (null root-nm)) (not (has bp-set root-nm))) (get valtbl root-nm) nil))
-           (def-rpo (if (null ve) nil (get rpo-num (nth 3 ve))))
+           (def-rpo (if (null ve) nil (xa-air-opt-rn-get rpo-num (nth 3 ve))))
            (ok (and (not (null ve))
                     (not (null def-rpo))
                     (fx< def-rpo b-rpo)
@@ -7043,7 +7336,7 @@
           (if (null edges)
             (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl drop-m new-bp-m subst)
             (let* ((bp-set (xa-air-opt-l-sc-bparam-set bparams (map)))
-                   (pr (xa-air-opt-l-sc-params-loop bparams 0 edges bp-set (get rpo-num b) rpo-num valtbl orig-blocks nil nil subst nil)))
+                   (pr (xa-air-opt-l-sc-params-loop bparams 0 edges bp-set (xa-air-opt-rn-get rpo-num b) rpo-num valtbl orig-blocks nil nil subst nil)))
               (if (null (nth 3 pr))
                 (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl drop-m new-bp-m subst)
                 (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl
@@ -7193,7 +7486,7 @@
 (def xa-air-opt-l-sc-compact-loop (blocks b nb rpo-num blks-m merged-m absorbed next-id acc blkidx id-map)
   (cond
     ((fx>= b nb) (list (xa-air-list-to-vec (reverse acc)) blkidx id-map))
-    ((and (or (fx= b 0) (has rpo-num b)) (not (has absorbed b)))
+    ((and (or (fx= b 0) (xa-air-opt-rn-has rpo-num b)) (not (has absorbed b)))
      (let* ((mb (get merged-m b))
             (blk0 (if (not (null mb)) mb (xa-air-opt-l-sc-blk-at b blocks blks-m)))
             (bname (xa-air-blk-name blk0))
@@ -7202,7 +7495,7 @@
                     (xa-air-mk-blk next-id bname (xa-air-blk-params blk0)
                       (xa-air-blk-insts blk0) (xa-air-blk-term blk0) (xa-air-blk-attrs blk0)))))
        (xa-air-opt-l-sc-compact-loop blocks (fx+ b 1) nb rpo-num blks-m merged-m absorbed (fx+ next-id 1)
-         (cons nblk acc) (put blkidx bname next-id) (put id-map b next-id))))
+         (cons nblk acc) (put blkidx bname next-id) (if (null id-map) nil (put id-map b next-id)))))
     (t
      (xa-air-opt-l-sc-compact-loop blocks (fx+ b 1) nb rpo-num blks-m merged-m absorbed next-id
        acc blkidx id-map))))
@@ -7231,15 +7524,16 @@
              (mr (xa-air-opt-l-sc-merge-rpo rpo blocks blks-m blkidx in-cnt-m abnormal-m has-ce-m (map) (map)))
              (merged-m (car mr))
              (absorbed (cdr mr))
-             (has-unreach (fx< (map-len rpo-num) nb)))
+             (has-unreach (fx< (xa-air-opt-rn-count rpo-num) nb)))
         (if (and (fx= (map-len drop-m) 0) (fx= (map-len merged-m) 0) (not has-unreach))
           (list blocks blkidx nil rr)
-          (let* ((cp (xa-air-opt-l-sc-compact-loop blocks 0 nb rpo-num blks-m merged-m absorbed 0 nil (map) (map)))
+          (let* ((cp (xa-air-opt-l-sc-compact-loop blocks 0 nb rpo-num blks-m merged-m absorbed 0 nil (map)
+                       (xa-air-opt-idm-init nb)))
                  (nblks (nth 0 cp))
                  (nblkidx (nth 1 cp))
-                 (id-map (nth 2 cp))
+                 (id-map (xa-air-opt-idm-table nb rpo-num absorbed (nth 2 cp)))
                  (nrpo (xa-air-opt-remap-rpo rpo id-map nil))
-                 (nrpo-num (xa-air-opt-build-rpo-num nrpo 0 (map))))
+                 (nrpo-num (xa-air-opt-rpo-rank nrpo (vec-len nblks))))
             (list nblks nblkidx t (cons nrpo nrpo-num))))))))
 
 ;; Extracts `(cond-var h-id c-id)` from a 0-arg `br` terminator between two distinct non-self blocks, else nil.
@@ -7865,7 +8159,7 @@
          (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
     (cond
       ((or sr-chg (cdr tr) sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr))
-       (xa-air-opt-rebuild-fn fn (car cr)))
+       (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pr)))
       ((cdr cr)
        (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
          (xa-air-fn-effects fn) (xa-air-fn-caps fn)

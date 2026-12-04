@@ -1,0 +1,78 @@
+;;; ACR switch/parallel fixture: run at O1 and O2, W=1 and W=4, and with
+;;; ALIEN_ACR_BUDGET=1 plus --gc-size 65536. Mode `churn` isolates future spawning.
+
+;; Keep an allocation live across a switch and make its contents independently checkable.
+(def- make-range ((n i64) (xs (list i64))) -> (list i64)
+  (if (fx= n 0)
+    xs
+    (make-range (fx- n 1) (cons (fx- n 1) xs))))
+
+;; Abort on incorrect data rather than treating a completed run as a pass.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_r13_acr_switch_par: " label))))
+
+;; Force the same serialized future from several actors while another rooted heap object stays live.
+(def- waiter ((parent (pid i64)) (id i64) (shared (future (vec i64)))) -> i64 !actors
+  (let* ((roots (make-range (fx+ 4096 id) nil))
+         (first (force shared))
+         (local (future (length (make-range (fx+ 6144 id) nil))))
+         (count (force local)))
+    (check "shared result" (equal first (vec 8192 0)))
+    (check "second shared force" (equal first (force shared)))
+    (check "local result" (fx= count (fx+ 6144 id)))
+    (check "rooted list" (and (fx= (car roots) 0) (fx= (length roots) (fx+ 4096 id))))
+    (send parent id)))
+
+;; Fan out waiters with distinct roots and the same independently refcounted future handle.
+(def- start-waiters ((parent (pid i64)) (left i64) (shared (future (vec i64)))) -> bool !actors
+  (if (fx= left 0)
+    t
+    (progn
+      (spawn waiter (list parent (fx- left 1) shared))
+      (start-waiters parent (fx- left 1) shared))))
+
+;; Check every waiter completes once, without depending on scheduler order.
+(def- join-waiters ((left i64) (seen i64)) -> i64 !actors
+  (if (fx= left 0)
+    seen
+    (let ((id (recv-match (x x) ((:after 5000) -1))))
+      (check "missing waiter or bad ID" (and (numberp id) (fx>= id 0) (fx< id 8)))
+      (let ((bit (fxshl 1 id)))
+        (check "duplicate waiter" (fx= (fxand seen bit) 0))
+        (join-waiters (fx- left 1) (fxxor seen bit))))))
+
+;; Exercise both the direct fork/join path and parallel chunks with boxed values.
+(def- check-chunks () -> bool !actors
+  (let* ((xs (make-range 192 nil))
+         (mapped (pmap (lambda ((x i64)) (fx+ x 1)) xs))
+         (sum (pfold (lambda ((x i64)) x) (lambda ((a i64) (b i64)) (fx+ a b)) 0 mapped))
+         (pair (par-let ((a (length xs)) (b (length mapped))) (vec a b))))
+    (check "parallel order" (equal (cons 0 mapped) (make-range 193 nil)))
+    (check "parallel fold" (fx= sum 18528))
+    (check "nested result roots" (equal pair (vec 192 192)))))
+
+;; Repeated short-lived futures isolate cold allocation or pool recycling under an exact checksum.
+(def- churn ((left i64) (total i64)) -> i64 !actors
+  (if (fx= left 0)
+    total
+    (let* ((f (future (fx+ (fx* left 3) 7)))
+           (v (force f)))
+      (churn (fx- left 1) (fx+ total v)))))
+
+;; Check switch/future handoffs, or run a larger checksummed spawn microbenchmark.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let ((args (cli-args)))
+    (if (and (pairp args) (equal (car args) "churn"))
+      (let* ((start (sys-time-ns))
+             (sum (churn 12000 0))
+             (elapsed (fx- (sys-time-ns) start)))
+        (check "large churn checksum" (fx= sum 216102000))
+        (print (cat "RESULT workload=future_churn checksum=" (str sum) " elapsed_ns=" (str elapsed))))
+      (let ((shared (future (let ((xs (make-range 8192 nil))) (vec (length xs) (car xs))))))
+        (start-waiters (self) 8 shared)
+        (check "waiter mask" (fx= (join-waiters 8 0) 255))
+        (check "creator's future" (equal (force shared) (vec 8192 0)))
+        (check-chunks)
+        (check "churn checksum" (fx= (churn 256 0) 100480)))))
+  (print "PASS t_r13_acr_switch_par")
+  0)

@@ -8961,9 +8961,13 @@ export function xaStreamResolveRef(el: unknown, rem: unknown, tbl: unknown, out:
   return xaStreamResolveLoop(rem, tbl, cons(pk, out));
 }
 
-/** Worker resolving one `(el . tbl)` chunk-relocation task in parallel. */
+/**
+ * Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
+ * `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
+ */
 export function xaStreamResolveChunkTask(task: unknown): unknown {
-  return xaStreamResolveChunk(head(task), tail(task));
+  const el = head(task);
+  return xaStreamResolveRels(al_at(el, 2n), al_wrap((al_at(el, 1n) - 1n)), al_at(el, 3n), tail(task), null);
 }
 
 /** Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution. */
@@ -8989,7 +8993,10 @@ export function xaStreamTasksToVec(xs: unknown): unknown {
   }
 }
 
-/** Reverse the streaming chunk accumulator while substituting pre-resolved chunk vectors and patching scalar rel32 refs. */
+/**
+ * Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
+ * patching scalar rel32 refs.
+ */
 export function xaStreamResolveParLoop(revacc: unknown, tbl: unknown, resVec: unknown, vidx: unknown, out: unknown): unknown {
   if ((revacc === null)) {
     return out;
@@ -9003,7 +9010,7 @@ export function xaStreamResolveParLoop(revacc: unknown, tbl: unknown, resVec: un
       const pk = xaPkU32(rel);
       return xaStreamResolveParLoop(tail(revacc), tbl, resVec, vidx, cons(pk, out));
     } else if (vecp(el)) {
-      return xaStreamResolveParLoop(tail(revacc), tbl, resVec, al_wrap((vidx + 1n)), cons(al_at(resVec, vidx), out));
+      return xaStreamResolveParLoop(tail(revacc), tbl, resVec, al_wrap((vidx + 1n)), cons([al_at(el, 0n), al_at(resVec, vidx)], out));
     } else {
       return xaStreamResolveParLoop(tail(revacc), tbl, resVec, vidx, cons(el, out));
     }

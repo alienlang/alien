@@ -7049,9 +7049,11 @@ xa_stream_resolve_ref(El, Rem, Tbl, Out) ->
     Pk = xa_pk_u32(Rel),
     xa_stream_resolve_loop(Rem, Tbl, al_cons(Pk, Out)).
 
-%% Worker resolving one `(el . tbl)` chunk-relocation task in parallel.
+%% Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
+%% `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
 xa_stream_resolve_chunk_task(Task) ->
-    xa_stream_resolve_chunk(al_car(Task), al_cdr(Task)).
+    El = al_car(Task),
+    xa_stream_resolve_rels(al_at(El, 2), al_wrap((al_at(El, 1) - 1)), al_at(El, 3), al_cdr(Task), nil).
 
 %% Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
 xa_stream_collect_vec_tasks(Revacc, Tbl, Cnt, Acc) ->
@@ -7072,7 +7074,8 @@ xa_stream_tasks_to_vec(Xs) ->
         false -> al_apply(vec, Xs)
     end.
 
-%% Reverse the streaming chunk accumulator while substituting pre-resolved chunk vectors and patching scalar rel32 refs.
+%% Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
+%% patching scalar rel32 refs.
 xa_stream_resolve_par_loop(Revacc, Tbl, ResVec, Vidx, Out) ->
     case (Revacc =:= nil orelse Revacc =:= []) of
         true -> Out;
@@ -7091,7 +7094,7 @@ xa_stream_resolve_par_loop(Revacc, Tbl, ResVec, Vidx, Out) ->
                         Tbl,
                         ResVec,
                         al_wrap((Vidx + 1)),
-                        al_cons(al_at(ResVec, Vidx), Out)
+                        al_cons(al_vec([al_at(El, 0), al_at(ResVec, Vidx)]), Out)
                     );
                     false -> xa_stream_resolve_par_loop(al_cdr(Revacc), Tbl, ResVec, Vidx, al_cons(El, Out))
                 end
@@ -7386,47 +7389,44 @@ xa_obj_x64_pass2_code(Insts, Pos, TextM, DataM, BssM, ExtM, BytesAcc, RelsAcc) -
                 0 -> xa_obj_x64_pass2_code(al_cdr(Insts), Pos, TextM, DataM, BssM, ExtM, BytesAcc, RelsAcc);
                 AlCase_1 when AlCase_1 =:= 7; AlCase_1 =:= 9 -> Lbl = al_nth(1, Ins),
                 case maps:is_key(Lbl, TextM) of
-                    true ->
-                        xa_obj_x64_pass2_code(
+                    true -> xa_obj_x64_pass2_code(
+                        al_cdr(Insts),
+                        al_wrap((Pos + Sz)),
+                        TextM,
+                        DataM,
+                        BssM,
+                        ExtM,
+                        xa_enc_rel5_dst(
+                            case (Op =:= 9) of
+                                true -> 232;
+                                false -> 233
+                            end,
+                            Lbl,
+                            maps:get(Lbl, TextM, nil),
+                            Pos,
+                            BytesAcc
+                        ),
+                        RelsAcc
+                    );
+                    false -> case maps:is_key(Lbl, ExtM) of
+                        true -> xa_obj_x64_pass2_code(
                             al_cdr(Insts),
                             al_wrap((Pos + Sz)),
                             TextM,
                             DataM,
                             BssM,
                             ExtM,
-                            xa_enc_rel5_dst(
+                            al_cons(xa_pk1_u32(
                                 case (Op =:= 9) of
                                     true -> 232;
                                     false -> 233
                                 end,
-                                Lbl,
-                                maps:get(Lbl, TextM, nil),
-                                Pos,
-                                BytesAcc
-                            ),
-                            RelsAcc
+                                0
+                            ), BytesAcc),
+                            al_cons([al_wrap((Pos + 1)), 'x64-plt32', ext, Lbl, 0, al_wrap((Pos + 5))], RelsAcc)
                         );
-                    false ->
-                        case maps:is_key(Lbl, ExtM) of
-                            true ->
-                                xa_obj_x64_pass2_code(
-                                    al_cdr(Insts),
-                                    al_wrap((Pos + Sz)),
-                                    TextM,
-                                    DataM,
-                                    BssM,
-                                    ExtM,
-                                    al_cons(xa_pk1_u32(
-                                        case (Op =:= 9) of
-                                            true -> 232;
-                                            false -> 233
-                                        end,
-                                        0
-                                    ), BytesAcc),
-                                    al_cons([al_wrap((Pos + 1)), 'x64-plt32', ext, Lbl, 0, al_wrap((Pos + 5))], RelsAcc)
-                                );
-                            false -> error(("xa-emit-x64-obj-bundle: undefined call/jmp target: " ++ Lbl))
-                        end
+                        false -> error(("xa-emit-x64-obj-bundle: undefined call/jmp target: " ++ Lbl))
+                    end
                 end;
                 AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6; AlCase_2 =:= 8 -> Lbl_1 = case (Op =:= 8) of
                     true -> al_nth(1, Ins);

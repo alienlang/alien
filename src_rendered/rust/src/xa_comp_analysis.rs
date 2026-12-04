@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2139 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2143 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -18883,9 +18883,11 @@ pub fn xa_scan_extern_c(f: Val, rem: Val, mod_: Val) -> Val {
     let mod2 = xa_scan_record_fntype(anm, pnorms, rnorm, true, mod1);
     let tt = xa_cmod_typtbl(mod2);
     let ft = (if tt.is_none() { None } else { head(tt) });
-    let st = (if tt.is_none() { None } else { head(tail(tt)) });
-    let mod3 = xa_cmod_set_typtbl(mod2, vec![ft, xa_sb_put(concat(" ?extern_c:", anm), true, st)]);
-    xa_scan_top_raw(rem, mod3)
+    let __th_1 = (if tt.is_none() { None } else { head(tail(tt)) });
+    let __th_2 = xa_sb_put(concat(" ?extern_c:", anm), true, __th_1);
+    let __th_3 = vec![ft, __th_2];
+    let __th_4 = xa_cmod_set_typtbl(mod2, __th_3);
+    xa_scan_top_raw(rem, __th_4)
 }
 
 /// Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and export roots.
@@ -19120,13 +19122,14 @@ pub fn xa_scan_record_fneff(fname: Val, fneffparams: Val, fneffdecl: Val, mod_: 
 pub fn xa_scan_record_ffi_raw_fntype(fname: Val, rawptypes: Val, rawrtype: Val, hasret: Val, mod_: Val) -> Val {
     let tt = xa_cmod_typtbl(mod_);
     let ft = (if tt.is_none() { None } else { head(tt) });
-    let st = (if tt.is_none() { None } else { head(tail(tt)) });
-    let nst = xa_sb_put(
+    let __th_1 = (if tt.is_none() { None } else { head(tail(tt)) });
+    let __th_2 = xa_sb_put(
         concat(" ?ffi_raw:", fname),
         cons(rawptypes, (if al_truthy(hasret) { rawrtype } else { None })),
-        st
+        __th_1
     );
-    xa_cmod_set_typtbl(mod_, vec![ft, nst])
+    let __th_3 = vec![ft, __th_2];
+    xa_cmod_set_typtbl(mod_, __th_3)
 }
 
 /// Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
@@ -33104,6 +33107,25 @@ pub fn xa_strict_check_mod(mod_: Val) -> Val {
 /// Core gradual/generic type inference and checking pass with optional type-check and `$f64` ABI gates,
 /// enforcing `--strict-types`, syncing fixparams, stripping let/bind/lambda annotations, and honoring `--no-typecheck`.
 pub fn xa_infer_types_mod_opts(mod_: Val, do_chk: Val, do_f64abi: Val) -> Val {
+    head(xa_infer_types_mod_core(mod_, do_chk, do_f64abi, None))
+}
+
+/// Runs the generic checker now, or with `defer` returns it as a deferred `(gtyp names funs tops ft2 st0 msets wlim)`
+/// check: the checker only validates (it returns `t` or raises), so its verdict never changes the typed module. The
+/// check keeps the pre-strip `funs`/`tops`, so `xa-strip-let-ann-mod` never changes what it sees. A sandbox work budget
+/// (`wlim`) always checks inline.
+pub fn xa_typ_gtyp_run_or_defer(defer: Val, names: Val, funs: Val, tops: Val, ft2: Val, st0: Val, msets: Val, wlim: Val) -> Val {
+    if (al_truthy(defer) && wlim.is_none()) {
+        cons(true, vec![sym("gtyp"), names, funs, tops, ft2, st0, msets, wlim])
+    } else {
+        cons(xa_gtyp_check_mod_lim(names, funs, tops, ft2, st0, msets, wlim), None)
+    }
+}
+
+/// `xa-infer-types-mod-opts` returning `(module . deferred-check)`: with `defer`, the generic checker is handed back as
+/// a `(gtyp ...)` check (see `xa-typ-gtyp-run-or-defer`) for the caller to run, else the check slot is `nil`. A deferred
+/// check has not run when the annotation strip raises, so a deferring caller must fall back to the canonical order.
+pub fn xa_infer_types_mod_core(mod_: Val, do_chk: Val, do_f64abi: Val, defer: Val) -> Val {
     let _cf = xa_check_strict_notc_conflict(mod_);
     let strict_p = xa_cmod_strict_types_p(mod_);
     let tt0 = xa_cmod_typtbl(mod_);
@@ -33125,14 +33147,14 @@ pub fn xa_infer_types_mod_opts(mod_: Val, do_chk: Val, do_f64abi: Val) -> Val {
     let fixp0 = xa_cmod_xcmfixparams(mod_);
     if (hasexp.is_none() && untyped_ho.is_none() && xa_cmod_o2_p(mod_).is_none()) {
         if fixp0.is_none() {
-            mod_
+            cons(mod_, None)
         } else {
             let names = xa_cmod_xcmfunord(mod_);
             let funs = xa_cmod_xcmfuns(mod_);
             let synced = xa_typ_sync_fix_loop(names, funs, None, fixp0);
             let v = tail(tail(tail(mod_)));
             let mod1 = xa_cmod_with_v(mod_, map_put(v, 17, tail(synced)));
-            xa_cmod_set_typtbl(mod1, vec![head(synced), None])
+            cons(xa_cmod_set_typtbl(mod1, vec![head(synced), None]), None)
         }
     } else {
         let ft0 = (if tt0.is_none() { None } else { head(tt0) });
@@ -33210,7 +33232,7 @@ pub fn xa_infer_types_mod_opts(mod_: Val, do_chk: Val, do_f64abi: Val) -> Val {
         } else {
             st0
         };
-        let ok = (if (al_truthy(do_chk) && al_truthy(hasexp) && notc.is_none()) { if al_truthy(xa_typ_chk_defuns(names, funs, ftc, st0, msets)) {
+        let okc = (if (al_truthy(do_chk) && al_truthy(hasexp) && notc.is_none()) { if al_truthy(xa_typ_chk_defuns(names, funs, ftc, st0, msets)) {
             {
                 let tops = xa_cmod_xcmtops(mod_);
                 let oktop = if tops.is_none() {
@@ -33222,26 +33244,25 @@ pub fn xa_infer_types_mod_opts(mod_: Val, do_chk: Val, do_f64abi: Val) -> Val {
                     }
                 };
                 if (al_truthy(oktop) && al_truthy(run_gtyp)) {
-                    xa_gtyp_check_mod_lim(names, funs, tops, ftc, stg0, msets, xa_gtyp_work_lim(mod_))
+                    xa_typ_gtyp_run_or_defer(defer, names, funs, tops, ftc, stg0, msets, xa_gtyp_work_lim(mod_))
                 } else {
-                    oktop
+                    cons(oktop, None)
                 }
             }
         } else {
-            None
-        } } else { (if al_truthy(run_gtyp) { xa_gtyp_check_mod_lim(names, funs, xa_cmod_xcmtops(mod_), ftc, stg0, msets, xa_gtyp_work_lim(mod_)) } else { true }) });
-        if al_truthy(ok) {
+            cons(None, None)
+        } } else { (if al_truthy(run_gtyp) { xa_typ_gtyp_run_or_defer(defer, names, funs, xa_cmod_xcmtops(mod_), ftc, stg0, msets, xa_gtyp_work_lim(mod_)) } else { cons(true, None) }) });
+        if al_truthy(head(okc)) {
             let v = tail(tail(tail(mod_)));
             let mod1 = xa_cmod_with_v(mod_, map_put(v, 17, tail(synced)));
             let mod2 = xa_cmod_set_typtbl(mod1, vec![ft2, st0]);
             let mod3 = xa_strip_let_ann_mod(mod2);
-            if (al_truthy(do_f64abi) && notc.is_none()) {
-                xa_o2_attach_f64abi(mod3)
-            } else {
-                mod3
-            }
+            cons(
+                (if (al_truthy(do_f64abi) && notc.is_none()) { xa_o2_attach_f64abi(mod3) } else { mod3 }),
+                tail(okc)
+            )
         } else {
-            mod_
+            cons(mod_, None)
         }
     }
 }
@@ -43169,16 +43190,9 @@ pub fn xa_o2_fbip_filter_callers(names: Val, funs: Val, union_tbl: Val, acc: Val
     }
 }
 
-/// Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
-/// using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
-/// `noalloc`/`totaltbl` when AST rewriting made no changes.
-pub fn xa_o2_compute_lintbl_mres(mod_: Val, reuse: Val, noalloc0: Val, totaltbl0: Val, fseed: Val, hasraw: Val, mres_tbl: Val) -> Val {
-    let names = xa_cmod_xcmfunord(mod_);
-    let funs = xa_cmod_xcmfuns(mod_);
-    let tops = xa_cmod_xcmtops(mod_);
-    let exps = xa_cmod_xcmexports(mod_);
-    let hasexps = exps.is_none().is_none();
-    let expset = xa_fp_build_exp_set(exps, None);
+/// FBIP linearity tables `(ctbl vtbl mtbl rtbl)` from unified single-pass seeding and caller pre-filtering, reusing the
+/// precomputed `fseed`/`mres-tbl`.
+pub fn xa_o2_lintbl_fbip(mod_: Val, names: Val, funs: Val, tops: Val, hasexps: Val, expset: Val, fseed: Val, mres_tbl: Val) -> Val {
     let do_c = xa_o2_lin_ops_shadowed_p(funs).is_none();
     let do_r = xa_o2_rlin_ops_shadowed_p(funs).is_none();
     let seeds = xa_o2_fbip_seed_all(names, mod_, funs, hasexps, expset, fseed, do_c, do_r, mres_tbl, None, None, None, None);
@@ -43244,9 +43258,68 @@ pub fn xa_o2_compute_lintbl_mres(mod_: Val, reuse: Val, noalloc0: Val, totaltbl0
             xa_o2_vlin_finalize(names, funs, t2, None)
         }
     };
-    let noalloc = (if al_truthy(reuse) { noalloc0 } else { xa_o2_compute_noalloc_with(mod_, hasraw, mres_tbl) });
-    let totaltbl = (if al_truthy(reuse) { totaltbl0 } else { xa_o2_compute_totaltbl_with(mod_, mres_tbl) });
-    let bcetbl = xa_o2_compute_bcetbl_with(mod_, hasexps, expset, mres_tbl);
+    vec![ctbl, vtbl, mtbl, rtbl]
+}
+
+/// `pmap-vec` worker running one independent `-O2` lintbl analysis: the FBIP tables, `noalloc`, `totaltbl`, the
+/// bounds-check table, or a no-op filler (`nil`) that keeps the wave at the pool's 4-task minimum.
+pub fn xa_o2_lintbl_task(task: Val) -> Val {
+    let tag = head(task);
+    let a = tail(task);
+    if al_eq(tag, sym("fbip")) {
+        xa_o2_lintbl_fbip(nth(0, a), nth(1, a), nth(2, a), nth(3, a), nth(4, a), nth(5, a), nth(6, a), nth(7, a))
+    } else if al_eq(tag, sym("na")) {
+        xa_o2_compute_noalloc_with(nth(0, a), nth(1, a), nth(2, a))
+    } else if al_eq(tag, sym("tt")) {
+        xa_o2_compute_totaltbl_with(nth(0, a), nth(1, a))
+    } else if al_eq(tag, sym("bce")) {
+        xa_o2_compute_bcetbl_with(nth(0, a), nth(1, a), nth(2, a), nth(3, a))
+    } else {
+        None
+    }
+}
+
+/// Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
+/// using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
+/// `noalloc`/`totaltbl` when AST rewriting made no changes. The analyses are mutually independent, so non-sandbox
+/// modules with >=32 defs run them as one 4-task `pmap-vec` wave (in sequential order, so traps keep their precedence).
+pub fn xa_o2_compute_lintbl_mres(mod_: Val, reuse: Val, noalloc0: Val, totaltbl0: Val, fseed: Val, hasraw: Val, mres_tbl: Val) -> Val {
+    let names = xa_cmod_xcmfunord(mod_);
+    let funs = xa_cmod_xcmfuns(mod_);
+    let tops = xa_cmod_xcmtops(mod_);
+    let exps = xa_cmod_xcmexports(mod_);
+    let hasexps = exps.is_none().is_none();
+    let expset = xa_fp_build_exp_set(exps, None);
+    let par_p = (xa_cmod_sandbox_p(mod_).is_none() && (xa_list_len(names) >= 32));
+    let rv = if al_truthy(par_p) {
+        pmap_vec(
+            xa_o2_lintbl_task,
+            vec![
+                vec![sym("fbip"), mod_, names, funs, tops, hasexps, expset, fseed, mres_tbl],
+                (if al_truthy(reuse) { vec![sym("nop")] } else { vec![sym("na"), mod_, hasraw, mres_tbl] }),
+                (if al_truthy(reuse) { vec![sym("nop")] } else { vec![sym("tt"), mod_, mres_tbl] }),
+                vec![sym("bce"), mod_, hasexps, expset, mres_tbl]
+            ]
+        )
+    } else {
+        None
+    };
+    let fb = if al_truthy(par_p) {
+        al_at(rv, 0)
+    } else {
+        xa_o2_lintbl_fbip(mod_, names, funs, tops, hasexps, expset, fseed, mres_tbl)
+    };
+    let ctbl = nth(0, fb);
+    let vtbl = nth(1, fb);
+    let mtbl = nth(2, fb);
+    let rtbl = nth(3, fb);
+    let noalloc = (if al_truthy(reuse) { noalloc0 } else { (if al_truthy(par_p) { al_at(rv, 1) } else { xa_o2_compute_noalloc_with(mod_, hasraw, mres_tbl) }) });
+    let totaltbl = (if al_truthy(reuse) { totaltbl0 } else { (if al_truthy(par_p) { al_at(rv, 2) } else { xa_o2_compute_totaltbl_with(mod_, mres_tbl) }) });
+    let bcetbl = if al_truthy(par_p) {
+        al_at(rv, 3)
+    } else {
+        xa_o2_compute_bcetbl_with(mod_, hasexps, expset, mres_tbl)
+    };
     if (ctbl.is_none() &&
         vtbl.is_none() &&
         mtbl.is_none() &&
@@ -43625,6 +43698,8 @@ pub fn xa_o2_merge_rw_vec_mres(res_vec: Val, idx: Val, n: Val, funs: Val, mres: 
 
 /// Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` with compact `stub-funs` and 4/8/16 workers
 /// for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
+/// The two paths are not interchangeable: the sequential loop lets later functions see earlier rewritten bodies (e.g.
+/// generated constructors/accessors), while workers see the original stubs, so moving this threshold changes `-O2` code.
 pub fn xa_o2_rw_defuns_par_mres(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, mres_tbl: Val, sb: Val, utbl: Val) -> Val {
     let n = xa_list_len(names);
     if (sb.is_none() && (n >= 160)) {
