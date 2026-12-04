@@ -79,6 +79,15 @@ static void colmajor_sgemm_one(cublasOperation_t transa, cublasOperation_t trans
                                const float *B, int ldb,
                                float beta,
                                float *C, int ldc) {
+    if (alpha == 0.0f) {
+        for (int j = 0; j < n; ++j) {
+            for (int i = 0; i < m; ++i) {
+                ptrdiff_t cidx = (ptrdiff_t)i + (ptrdiff_t)j * (ptrdiff_t)ldc;
+                C[cidx] = (beta == 0.0f) ? 0.0f : (beta * C[cidx]);
+            }
+        }
+        return;
+    }
     int ta = (transa != CUBLAS_OP_N);
     int tb = (transb != CUBLAS_OP_N);
     for (int j = 0; j < n; ++j) {
@@ -108,6 +117,15 @@ static void colmajor_dgemm_one(cublasOperation_t transa, cublasOperation_t trans
                                const double *B, int ldb,
                                double beta,
                                double *C, int ldc) {
+    if (alpha == 0.0) {
+        for (int j = 0; j < n; ++j) {
+            for (int i = 0; i < m; ++i) {
+                ptrdiff_t cidx = (ptrdiff_t)i + (ptrdiff_t)j * (ptrdiff_t)ldc;
+                C[cidx] = (beta == 0.0) ? 0.0 : (beta * C[cidx]);
+            }
+        }
+        return;
+    }
     int ta = (transa != CUBLAS_OP_N);
     int tb = (transb != CUBLAS_OP_N);
     for (int j = 0; j < n; ++j) {
@@ -482,6 +500,16 @@ static void colmajor_gemm_ex_one(cublasOperation_t transa, cublasOperation_t tra
                                b, (double *)C, ldc);
             return;
         }
+        if (a == 0.0) {
+            for (int j = 0; j < n; ++j) {
+                for (int i = 0; i < m; ++i) {
+                    ptrdiff_t cidx = (ptrdiff_t)i + (ptrdiff_t)j * (ptrdiff_t)ldc;
+                    double out = (b == 0.0) ? 0.0 : (b * mock_load_elem_f64(C, Ctype, cidx));
+                    mock_store_elem_f64(C, Ctype, cidx, out);
+                }
+            }
+            return;
+        }
         int ta = (transa != CUBLAS_OP_N);
         int tb = (transb != CUBLAS_OP_N);
         for (int j = 0; j < n; ++j) {
@@ -509,6 +537,16 @@ static void colmajor_gemm_ex_one(cublasOperation_t transa, cublasOperation_t tra
                            (const float *)A, lda,
                            (const float *)B, ldb,
                            b, (float *)C, ldc);
+        return;
+    }
+    if (a == 0.0f) {
+        for (int j = 0; j < n; ++j) {
+            for (int i = 0; i < m; ++i) {
+                ptrdiff_t cidx = (ptrdiff_t)i + (ptrdiff_t)j * (ptrdiff_t)ldc;
+                float out = (b == 0.0f) ? 0.0f : (b * mock_load_elem_f32(C, Ctype, cidx));
+                mock_store_elem_f32(C, Ctype, cidx, out);
+            }
+        }
         return;
     }
     int ta = (transa != CUBLAS_OP_N);

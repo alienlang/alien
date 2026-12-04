@@ -14,7 +14,8 @@ static inline bool rt_op_err(char *errcode, char *errbuf, size_t errsz,
 
 static inline bool rt_is_std_dtype(RtDtype dt) {
     return dt == DT_F32 || dt == DT_F64 || dt == DT_F16 || dt == DT_BF16 ||
-           dt == DT_I32 || dt == DT_U32 || dt == DT_I64 || dt == DT_U64 || dt == DT_BOOL;
+           dt == DT_I32 || dt == DT_U32 || dt == DT_I64 || dt == DT_U64 ||
+           dt == DT_BOOL || dt == DT_U8;
 }
 
 static inline float rt_max_f32(float a, float b) {
@@ -48,8 +49,15 @@ static inline double rt_get_f64(const RtSlot *s, int64_t i) {
         case DT_I64:  return (double)((const int64_t *)s->host_ptr)[i];
         case DT_U64:  return (double)((const uint64_t *)s->host_ptr)[i];
         case DT_BOOL: return (double)((const uint8_t *)s->host_ptr)[i];
+        case DT_U8:   return (double)((const uint8_t *)s->host_ptr)[i];
         default:      return 0.0;
     }
+}
+
+static inline uint8_t rt_f64_to_u8(double v) {
+    if (isnan(v) || v <= 0.0) return 0;
+    if (v >= 255.0) return 255;
+    return (uint8_t)v;
 }
 
 static inline int32_t rt_f64_to_i32(double v) {
@@ -89,6 +97,7 @@ static inline int64_t rt_get_i64(const RtSlot *s, int64_t i) {
         case DT_I64:  return ((const int64_t *)s->host_ptr)[i];
         case DT_U64:  return (int64_t)((const uint64_t *)s->host_ptr)[i];
         case DT_BOOL: return (int64_t)((const uint8_t *)s->host_ptr)[i];
+        case DT_U8:   return (int64_t)((const uint8_t *)s->host_ptr)[i];
         default:      return 0;
     }
 }
@@ -104,6 +113,7 @@ static inline uint64_t rt_get_u64(const RtSlot *s, int64_t i) {
         case DT_I64:  return (uint64_t)((const int64_t *)s->host_ptr)[i];
         case DT_U64:  return ((const uint64_t *)s->host_ptr)[i];
         case DT_BOOL: return (uint64_t)((const uint8_t *)s->host_ptr)[i];
+        case DT_U8:   return (uint64_t)((const uint8_t *)s->host_ptr)[i];
         default:      return 0;
     }
 }
@@ -119,6 +129,7 @@ static inline void rt_set_f64(RtSlot *s, int64_t i, double v) {
         case DT_I64:  ((int64_t *)s->host_ptr)[i] = rt_f64_to_i64(v); break;
         case DT_U64:  ((uint64_t *)s->host_ptr)[i] = rt_f64_to_u64(v); break;
         case DT_BOOL: ((uint8_t *)s->host_ptr)[i] = (uint8_t)(v != 0.0 ? 1 : 0); break;
+        case DT_U8:   ((uint8_t *)s->host_ptr)[i] = rt_f64_to_u8(v); break;
         default:      break;
     }
 }
@@ -134,6 +145,7 @@ static inline void rt_set_i64(RtSlot *s, int64_t i, int64_t v) {
         case DT_I64:  ((int64_t *)s->host_ptr)[i] = v; break;
         case DT_U64:  ((uint64_t *)s->host_ptr)[i] = (uint64_t)v; break;
         case DT_BOOL: ((uint8_t *)s->host_ptr)[i] = (uint8_t)(v != 0 ? 1 : 0); break;
+        case DT_U8:   ((uint8_t *)s->host_ptr)[i] = (uint8_t)((uint64_t)v & 0xFFu); break;
         default:      break;
     }
 }
@@ -149,6 +161,7 @@ static inline void rt_set_u64(RtSlot *s, int64_t i, uint64_t v) {
         case DT_I64:  ((int64_t *)s->host_ptr)[i] = (int64_t)v; break;
         case DT_U64:  ((uint64_t *)s->host_ptr)[i] = v; break;
         case DT_BOOL: ((uint8_t *)s->host_ptr)[i] = (uint8_t)(v != 0 ? 1 : 0); break;
+        case DT_U8:   ((uint8_t *)s->host_ptr)[i] = (uint8_t)(v & 0xFFu); break;
         default:      break;
     }
 }
@@ -199,6 +212,7 @@ static bool rt_op_arange(RtState *st, RtDtype dt, int64_t n, uint64_t *out_h,
         case DT_I64:  { int64_t *p = (int64_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = i; break; }
         case DT_U64:  { uint64_t *p = (uint64_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (uint64_t)i; break; }
         case DT_BOOL: { uint8_t *p = (uint8_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (uint8_t)(i != 0 ? 1 : 0); break; }
+        case DT_U8:   { uint8_t *p = (uint8_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (uint8_t)((uint64_t)i & 0xFFu); break; }
         default: break;
     }
     return true;
@@ -460,7 +474,7 @@ static bool rt_op_ew_binary(RtState *st, const char *op, const RtSlot *a, const 
                 op_p[i] = is_f16 ? rt_f32_to_f16(r) : rt_f32_to_bf16(r);
             }
         }
-    } else if (a->dtype == DT_U32 || a->dtype == DT_U64 || a->dtype == DT_BOOL) {
+    } else if (a->dtype == DT_U32 || a->dtype == DT_U64 || a->dtype == DT_BOOL || a->dtype == DT_U8) {
         for (int64_t i = 0; i < n; ++i) {
             uint64_t x = rt_get_u64(a, i * sa), y = rt_get_u64(b, i * sb);
             if (is_cmp) {
