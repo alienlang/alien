@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 817 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 828 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4246,6 +4246,62 @@ pub fn xa_be_a64_peep_fpd_env(xs: Val, ssm: Val) -> Val {
     }
 }
 
+/// Replace a branch over one register-only assignment with the corresponding conditional select.
+/// The fallthrough assignment is not an independent entry point; the join label and NZCV stay intact.
+pub fn xa_be_a64_peep_branch_select(br: Val, rest: Val, tgt: Val) -> Val {
+    if (al_eq(head(br), sym("bcond")) &&
+        pairp(rest) &&
+        al_truthy(xa_be_a64_peep_leading_lbl_p(tail(rest), tgt)) &&
+        (xa_be_a64_cc_code(nth(1, br)) < 14)) {
+        let ins = head(rest);
+        let op = head(ins);
+        let d = nth(1, ins);
+        let s = nth(2, ins);
+        let cc = nth(1, br);
+        let __xar_case_k = op;
+        if __xar_case_k == sym("mov-rr") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("add-i") {
+            if ((d < 31) && (s < 31) && ((!(al_eq(op, sym("add-i")))) || (nth(3, ins) == 1))) {
+                vec![
+                    {
+                        let __xar_case_k_2 = op;
+                        if __xar_case_k_2 == sym("mov-rr") {
+                            sym("csel")
+                        } else if __xar_case_k_2 == sym("neg-r") {
+                            sym("csneg")
+                        } else if __xar_case_k_2 == sym("mvn-r") {
+                            sym("csinv")
+                        } else {
+                            sym("csinc")
+                        }
+                    },
+                    d,
+                    d,
+                    s,
+                    cc
+                ]
+            } else {
+                None
+            }
+        } else if __xar_case_k == sym("movn") || __xar_case_k == sym("movz") {
+            if ((d < 31) && (nth(3, ins) == 0) && ((s == 0) || (al_eq(op, sym("movz")) && (s == 1)))) {
+                vec![
+                    (if al_eq(op, sym("movn")) { sym("csinv") } else { (if (s == 1) { sym("csinc") } else { sym("csel") }) }),
+                    d,
+                    d,
+                    31,
+                    cc
+                ]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Single-pass O(n) local peephole optimizer core with unpacked label maps, `[x28+224]` clear tracking, and x29-derived
 /// register tracking (`fpd` under `fpd-env`, nil when slot forwarding is off) so aliasing stores drop the slot caches.
 pub fn xa_be_a64_peep_run_loop(xs: Val, ref_m: Val, flag_m: Val, ret1_m: Val, safe_slot_min: Val, has_jtbl_p: Val, fpd_env: Val, fpd: Val, copy_m: Val, and_m: Val, slot_m0: Val, qslot_m0: Val, ext_m: Val, cmp_sig: Val, mvclr_p: Val, acc: Val) -> Val {
@@ -4351,7 +4407,10 @@ pub fn xa_be_a64_peep_run_loop(xs: Val, ref_m: Val, flag_m: Val, ret1_m: Val, sa
         } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") {
             let tgt = xa_be_a64_peep_br_tgt(ins);
             let r1s = xa_be_a64_peep_skip_unref_lbls(r1, ref_m);
-            if al_truthy(xa_be_a64_peep_leading_lbl_p(r1, tgt)) {
+            let select = xa_be_a64_peep_branch_select(ins, r1, tgt);
+            if (!select.is_none()) {
+                xa_be_a64_peep_run_loop(cons(select, tail(r1)), ref_m, flag_m, ret1_m, safe_slot_min, has_jtbl_p, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, cmp_sig, mvclr_p, acc)
+            } else if al_truthy(xa_be_a64_peep_leading_lbl_p(r1, tgt)) {
                 xa_be_a64_peep_run_loop(r1, ref_m, flag_m, ret1_m, safe_slot_min, has_jtbl_p, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, cmp_sig, mvclr_p, acc)
             } else if (pairp(r1s) &&
                 al_eq(head(head(r1s)), sym("b")) &&
@@ -6308,10 +6367,39 @@ pub fn xa_be_a64_peep_zload_top(op: Val) -> Val {
     }
 }
 
-/// Fold 3-instruction backward patterns:
-/// 1) LHS shift + `cmp-r d b` + `bcond cc tgt` -> `cmp-r-<sh> b rn k; bcond (swap-cc cc) tgt` when `d` & flags are dead.
-/// 2) Zero-extending narrow load + `lsl #k` + `cmp-i d2 imm` -> load + `cmp-i d (imm >> k)` when `d2` is dead & `top+k <= 62`.
-/// Returns `(kind ins-a ins-b tail-out tail-lout laft)` or nil.
+/// Fold an address add across one independent ordinary load without changing memory order.
+/// The load must neither consume the address temporary nor overwrite either component of the address.
+pub fn xa_be_a64_peep_bwd_fold_addr_middle(ins: Val, mid: Val, mem: Val, laft: Val) -> Val {
+    let d = nth(1, ins);
+    let rn = nth(2, ins);
+    let rm = nth(3, ins);
+    let op = head(mid);
+    if ((d >= 0) &&
+        (d <= 25) &&
+        ((!xa_be_a64_peep_load_wk(op).is_none()) ||
+            al_truthy({
+                let __xar_case_k = op;
+                if __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") {
+                    true
+                } else {
+                    None
+                }
+            })) &&
+        (!(nth(1, mid) == rn)) &&
+        (!(nth(1, mid) == rm)) &&
+        (!(nth(1, mid) == d)) &&
+        (!(nth(2, mid) == d)) &&
+        ((!xa_be_a64_peep_load_wk(op).is_none()) || (!(nth(3, mid) == d))) &&
+        pairp(tail(tail(mem))) &&
+        (nth(2, mem) == d)) {
+        xa_be_a64_peep_bwd_fuse2(ins, mem, ((laft & xa_be_a64_peep_gbit(d)) == 0))
+    } else {
+        None
+    }
+}
+
+/// Fold 3-instruction backward patterns, returning `(kind ins-a ins-b tail-out tail-lout laft)` or nil.
+/// Keep independent loads in place when eliding an address calculation or a shifted comparison temporary.
 pub fn xa_be_a64_peep_bwd_fuse3(ins: Val, out: Val, lout: Val, flag_m: Val, ft_fdead: Val) -> Val {
     if (!(pairp(out) && pairp(tail(out)))) {
         None
@@ -6321,7 +6409,15 @@ pub fn xa_be_a64_peep_bwd_fuse3(ins: Val, out: Val, lout: Val, flag_m: Val, ft_f
         let o1 = head(tail(out));
         let tail_out = tail(tail(out));
         let tail_lout = tail(tail(lout));
-        if ((al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))) &&
+        if (al_eq(op, sym("add-r")) || al_eq(op, sym("add-r-lsl"))) {
+            let laft = head(tail(lout));
+            let fused = xa_be_a64_peep_bwd_fold_addr_middle(ins, o0, o1, laft);
+            if fused.is_none() {
+                None
+            } else {
+                vec![sym("addr"), o0, fused, tail_out, tail_lout, laft]
+            }
+        } else if ((al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))) &&
             al_eq(head(o0), sym("cmp-r")) &&
             al_eq(head(o1), sym("bcond"))) {
             let d = nth(1, ins);
@@ -6441,7 +6537,7 @@ pub fn xa_be_a64_peep_bwd_blk(rev_insns: Val, live: Val, out: Val, lout: Val, bl
             } else {
                 let f3 = if al_truthy({
                         let __xar_case_k = op;
-                        if __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldr-rw") {
+                        if __xar_case_k == sym("add-r") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldr-rw") {
                             true
                         } else {
                             None
@@ -6564,12 +6660,110 @@ pub fn xa_be_a64_peep_dce_retarget(ir: Val, flag_m: Val, call_use_m: Val) -> Val
     }
 }
 
-/// Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing).
+/// Recognize a short, side-effect-free loop test followed by the fallthrough body label.
+pub fn xa_be_a64_peep_loop_test(xs: Val, fuel: Val, rev_test: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let rest = tail(xs);
+        let exit_lbl = xa_be_a64_peep_br_tgt(ins);
+        if (al_truthy(xa_be_a64_peep_local_lbl_p(exit_lbl)) &&
+            pairp(rest) &&
+            al_eq(head(head(rest)), sym("lbl")) &&
+            al_truthy(xa_be_a64_peep_local_lbl_p(nth(1, head(rest)))) &&
+            (!(al_truthy(xa_be_a64_peep_leading_lbl_p(rest, exit_lbl))))) {
+            let back = xa_be_a64_peep_invert_br(ins, nth(1, head(rest)));
+            if back.is_none() {
+                None
+            } else {
+                vec![rev_test, back, exit_lbl, rest]
+            }
+        } else if ((fuel > 0) && al_truthy(xa_be_a64_peep_pure_cmp_p(head(ins)))) {
+            xa_be_a64_peep_loop_test(rest, al_wrap((fuel - 1)), cons(ins, rev_test))
+        } else {
+            None
+        }
+    }
+}
+
+/// Find a nearby backedge to the test whose new fallthrough is the original exit.
+pub fn xa_be_a64_peep_loop_latch(xs: Val, hdr: Val, exit_lbl: Val, fuel: Val, rev_body: Val) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let rest = tail(xs);
+        if (al_eq(op, sym("b")) &&
+            (nth(1, ins) == hdr) &&
+            al_truthy(xa_be_a64_peep_leading_lbl_p(rest, exit_lbl))) {
+            cons(rev_body, rest)
+        } else if (al_eq(op, sym("align8")) ||
+            al_eq(op, sym("align16")) ||
+            al_eq(op, sym("zeros")) ||
+            al_eq(op, sym("u64-lbl")) ||
+            al_eq(op, sym("addr")) ||
+            al_eq(op, sym("u32")) ||
+            al_eq(op, sym("u64")) ||
+            (al_eq(op, sym("lbl")) && (!(al_truthy(xa_be_a64_peep_local_lbl_p(nth(1, ins))))))) {
+            None
+        } else {
+            xa_be_a64_peep_loop_latch(rest, hdr, exit_lbl, al_wrap((fuel - 1)), cons(ins, rev_body))
+        }
+    }
+}
+
+/// Move the header to its latch: initial entry jumps to the same test, while a body iteration falls into it.
+/// The loop's taken edge still tests the same values; no instruction, frame transition or safepoint is duplicated.
+pub fn xa_be_a64_peep_rotate_loops(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let rest = tail(xs);
+        let hdr = (if al_eq(head(ins), sym("lbl")) { nth(1, ins) } else { None });
+        let test = if al_truthy(xa_be_a64_peep_local_lbl_p(hdr)) {
+            xa_be_a64_peep_loop_test(rest, 2, None)
+        } else {
+            None
+        };
+        let exit_lbl = (if test.is_none() { None } else { nth(2, test) });
+        let latch = if (test.is_none() || (hdr == exit_lbl)) {
+            None
+        } else {
+            xa_be_a64_peep_loop_latch(nth(3, test), hdr, exit_lbl, 96, None)
+        };
+        if latch.is_none() {
+            xa_be_a64_peep_rotate_loops(rest, cons(ins, acc))
+        } else {
+            let prev = (if acc.is_none() { None } else { head(head(acc)) });
+            let entry = if al_truthy({
+                    let __xar_case_k = prev;
+                    if __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("br") || __xar_case_k == sym("ret") || __xar_case_k == sym("brk") {
+                        true
+                    } else {
+                        None
+                    }
+                }) {
+                acc
+            } else {
+                cons(vec![sym("b"), hdr], acc)
+            };
+            let body = xa_append_fast(head(latch), entry);
+            let end = cons(nth(1, test), xa_append_fast(nth(0, test), cons(ins, body)));
+            xa_be_a64_peep_rotate_loops(tail(latch), end)
+        }
+    }
+}
+
+/// Run loop layout, jump-threading, label stripping, local peephole, and global liveness DCE/retarget/fusion.
 pub fn xa_be_a64_peephole_core(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val, call_use_m: Val) -> Val {
     if ir_list.is_none() {
         ir_list
     } else {
-        let ir1 = xa_be_a64_peep_thread_jmps(ir_list);
+        let ir0 = (if al_truthy(has_jtbl_p) { ir_list } else { xa_be_a64_peep_rotate_loops(ir_list, None) });
+        let ir1 = xa_be_a64_peep_thread_jmps(ir0);
         let info = xa_be_a64_peep_label_info(ir1, HashMap::new(), HashMap::new(), HashMap::new());
         let ir1s = xa_be_a64_peep_strip_unref_lbls(ir1, nth(0, info));
         let ir2 = xa_be_a64_peep_run(ir1s, info, safe_slot_min, has_jtbl_p, None, None, None, None, None, None, None);
@@ -10129,6 +10323,34 @@ pub fn xa_be_a64_init_nil_slots_loop(idx: Val, lim: Val, st: Val) -> Val {
     }
 }
 
+/// Fill aligned runs of four counted root slots with one pair of 128-bit nil vectors.
+pub fn xa_be_a64_init_nil_quads(idx: Val, end: Val, st: Val) -> Val {
+    if (idx >= end) {
+        st
+    } else {
+        let off = xa_be_a64_gc_slot_off(al_wrap((idx + 3)));
+        xa_be_a64_init_nil_quads(al_wrap((idx + 4)), end, xa_be_a64_emit(vec![sym("stp-q-off"), 31, 31, 29, al_div(off, 16)], st))
+    }
+}
+
+/// Use the reserved v31 scratch only in entry initialization, where no SIMD operands are live in it.
+/// Retain the scalar path unless at least two aligned quads fit the pair store's signed imm7.
+pub fn xa_be_a64_init_nil_slots(idx: Val, lim: Val, st: Val) -> Val {
+    let start = (if ((idx & 1) == 0) { al_wrap((idx + 1)) } else { idx });
+    let bound = (if (lim < 127) { lim } else { 127 });
+    let n = al_wrap((bound - start));
+    if (n < 8) {
+        xa_be_a64_init_nil_slots_loop(idx, lim, st)
+    } else {
+        let end = al_wrap((start + (n & -4)));
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_init_nil_slots_loop(idx, start, __th_1);
+        let __th_3 = xa_be_a64_emit(vec![sym("v-dup-gpr"), sym("d2"), 31, 16], __th_2);
+        let __th_4 = xa_be_a64_init_nil_quads(start, end, __th_3);
+        xa_be_a64_init_nil_slots_loop(end, lim, __th_4)
+    }
+}
+
 /// Pair each callee-saved root GPR with its counted GC slot offset (`-16, -24, ...`).
 pub fn xa_be_a64_root_reg_offs(regs: Val, idx: Val, acc: Val) -> Val {
     if regs.is_none() {
@@ -10377,7 +10599,7 @@ pub fn xa_be_a64_emit_prologue_opts(fn_lbl: Val, aliases: Val, noguard_p: Val, f
             let s3b = {
                 let __th_1 = s3a;
                 let __th_2 = xa_be_a64_emit(vec![sym("movz"), 16, 7, 0], __th_1);
-                xa_be_a64_init_nil_slots_loop(k_roots, n_tot, __th_2)
+                xa_be_a64_init_nil_slots(k_roots, n_tot, __th_2)
             };
             xa_be_a64_save_raw_pairs(sym("x"), xa_be_a64_fr_saved_rawsave(fr), s3b)
         } } else { xa_be_a64_save_raw_pairs(sym("x"), xa_append_fast(xa_be_a64_fr_saved_raw_offs(fr), xa_be_a64_fr_saved_rawsave(fr)), st2) }) });
@@ -20262,6 +20484,14 @@ pub fn xa_be_a64_remap_callee_saved(ir: Val, fr: Val, clo_self_vids: Val, has_fp
     }
 }
 
+/// Recognize a v31 pair store used only immediately after the canonical prologue's nil broadcast.
+pub fn xa_be_a64_sw_nil_quad_p(ins: Val) -> Val {
+    (
+        al_eq(head(ins), sym("stp-q-off")) &&
+        ((nth(1, ins) == 31) && ((nth(2, ins) == 31) && ((nth(3, ins) == 29) && (nth(4, ins) < 0))))
+    )
+}
+
 /// Verify a contiguous `(movk 16 ...)` tail terminates in a prologue `[x29, #-off]` store of `x16`.
 pub fn xa_be_a64_sw_x16_pro_store_p(xs: Val) -> Val {
     if xs.is_none() {
@@ -20278,9 +20508,22 @@ pub fn xa_be_a64_sw_x16_pro_store_p(xs: Val) -> Val {
             (nth(4, nx) < 0) &&
             ((nth(1, nx) == 16) || (nth(2, nx) == 16))) {
             true
+        } else if ((nx == vec![sym("v-dup-gpr"), sym("d2"), 31, 16]) &&
+            pairp(tail(xs)) &&
+            al_truthy(xa_be_a64_sw_nil_quad_p(nth(1, xs)))) {
+            true
         } else {
             None
         }
+    }
+}
+
+/// Absorb a contiguous run of vector nil stores into the same prologue as its broadcast.
+pub fn xa_be_a64_sw_take_nil_quads(xs: Val, acc: Val) -> Val {
+    if (pairp(xs) && al_truthy(xa_be_a64_sw_nil_quad_p(head(xs)))) {
+        xa_be_a64_sw_take_nil_quads(tail(xs), cons(head(xs), acc))
+    } else {
+        cons(acc, xs)
     }
 }
 
@@ -20382,6 +20625,13 @@ pub fn xa_be_a64_sw_split_pro(xs: Val, phase: Val, pre_acc: Val, pro_acc: Val, s
                     (nth(2, ins) >= 8) &&
                     (nth(2, ins) <= 15)) {
                     xa_be_a64_sw_split_pro(tail(xs), 3, pre_acc, cons(ins, pro_acc), seen_hdr, pro_has_16, nsp, spill_m)
+                } else if (al_truthy(seen_hdr) &&
+                    al_truthy(pro_has_16) &&
+                    (ins == vec![sym("v-dup-gpr"), sym("d2"), 31, 16]) &&
+                    pairp(tail(xs)) &&
+                    al_truthy(xa_be_a64_sw_nil_quad_p(nth(1, xs)))) {
+                    let run = xa_be_a64_sw_take_nil_quads(tail(xs), cons(ins, pro_acc));
+                    xa_be_a64_sw_split_pro(tail(run), 3, pre_acc, head(run), seen_hdr, pro_has_16, nsp, spill_m)
                 } else if ((nth(1, ins) == 16) &&
                     (al_eq(op, sym("movz")) ||
                         (al_eq(op, sym("movk")) &&
@@ -21199,6 +21449,48 @@ pub fn xa_be_a64_emit_fn_body(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap: Va
     xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, None, emit_ord, true, cmod1)
 }
 
+/// Drop an adjacent same-register, same-width reload of a private frame slot after late register rewrites.
+/// Keep the store (including GC roots), and never cross a label, call, or other instruction.
+pub fn xa_be_a64_peep_final_reloads(xs: Val, safe_slot_min: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let previous = (if acc.is_none() { None } else { head(acc) });
+        if (al_eq(head(ins), sym("ldur-x")) &&
+            (nth(2, ins) == 29) &&
+            (nth(1, ins) < 29) &&
+            (nth(3, ins) < -8) &&
+            (nth(3, ins) >= safe_slot_min) &&
+            (!previous.is_none()) &&
+            al_truthy({
+                let __xar_case_k = head(previous);
+                if __xar_case_k == sym("stur-x") {
+                    (tail(previous) == tail(ins))
+                } else if __xar_case_k == sym("stp-off") {
+                    if (nth(3, previous) == 29) {
+                        {
+                            let off = al_wrap((nth(4, previous) * 8));
+                            let rt = nth(1, ins);
+                            (
+                                ((nth(3, ins) == off) && (nth(1, previous) == rt)) ||
+                                ((nth(3, ins) == al_wrap((off + 8))) && (nth(2, previous) == rt))
+                            )
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })) {
+            xa_be_a64_peep_final_reloads(tail(xs), safe_slot_min, acc)
+        } else {
+            xa_be_a64_peep_final_reloads(tail(xs), safe_slot_min, cons(ins, acc))
+        }
+    }
+}
+
 /// Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target: MIR build,
 /// full or fast RA, optimistic frameless emission with automatic framed retry, and optional IR check.
 pub fn xa_be_a64_compile_fn_with_tgt(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val) -> Val {
@@ -21260,7 +21552,12 @@ pub fn xa_be_a64_compile_fn_with_tgt(air_l_fn: Val, fn_lbl_map: Val, data_map: V
         let ir_dss = xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp);
         let ir_trim = xa_be_a64_trim_frame(ir_dss, fr);
         let sw_res = xa_be_a64_shrink_wrap(ir_trim, fr, noguard_p, has_fp, tail(em));
-        let ir_list = xa_be_a64_peep_pair_ldst(head(sw_res), None);
+        let ir_pair = xa_be_a64_peep_pair_ldst(head(sw_res), None);
+        let ir_list = if (safe_slot_min < -8) {
+            xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None)
+        } else {
+            ir_pair
+        };
         let new_cmod = tail(sw_res);
         let n_vregs = xa_air_ra_mfn_vregs(mfn).len();
         let n_gc_slots = xa_be_a64_fr_n_tot(fr);
@@ -27771,10 +28068,124 @@ pub fn xa_be_a64_r3_codegen_selftest() -> Val {
     }
 }
 
+/// Exercise late branch, addressing, and frame peepholes and their rejection cases.
+pub fn xa_be_a64_r5_local_peep_selftest() -> Val {
+    let loop_ir = vec![
+        vec![sym("lbl"), "fn"],
+        vec![sym("movz"), 0, 0, 0],
+        vec![sym("lbl"), 10],
+        vec![sym("cmp-i"), 0, 3],
+        vec![sym("bcond"), "ge", 12],
+        vec![sym("lbl"), 11],
+        vec![sym("add-i"), 0, 0, 1],
+        vec![sym("b"), 10],
+        vec![sym("lbl"), 12],
+        vec![sym("ret")]
+    ];
+    let loop_out = vec![
+        vec![sym("lbl"), "fn"],
+        vec![sym("movz"), 0, 0, 0],
+        vec![sym("b"), 10],
+        vec![sym("lbl"), 11],
+        vec![sym("add-i"), 0, 0, 1],
+        vec![sym("lbl"), 10],
+        vec![sym("cmp-i"), 0, 3],
+        vec![sym("bcond"), "lt", 11],
+        vec![sym("lbl"), 12],
+        vec![sym("ret")]
+    ];
+    let no_rotate = vec![
+        vec![sym("lbl"), "fn"],
+        vec![sym("lbl"), 10],
+        vec![sym("cbz"), 3, 12],
+        vec![sym("lbl"), 11],
+        vec![sym("align8")],
+        vec![sym("b"), 10],
+        vec![sym("lbl"), 12],
+        vec![sym("ret")]
+    ];
+    let adr = vec![sym("add-r-lsl"), 13, 8, 12, 3];
+    let mid = vec![sym("ldr-rx"), 14, 9, 12, 0];
+    let mem = vec![sym("stur-x"), 14, 13, 0];
+    let store_ir = vec![
+        vec![sym("stur-x"), 0, 29, -16],
+        vec![sym("ldur-x"), 0, 29, -16],
+        vec![sym("stp-off"), 1, 2, 29, -4],
+        vec![sym("ldur-x"), 2, 29, -24],
+        vec![sym("lbl"), 1],
+        vec![sym("ldur-x"), 1, 29, -32],
+        vec![sym("ret")]
+    ];
+    let store_out = vec![
+        vec![sym("stur-x"), 0, 29, -16],
+        vec![sym("stp-off"), 1, 2, 29, -4],
+        vec![sym("lbl"), 1],
+        vec![sym("ldur-x"), 1, 29, -32],
+        vec![sym("ret")]
+    ];
+    let wide = reverse(nth(0, xa_be_a64_init_nil_slots(0, 10, vec![None, None, None])));
+    let wide_edge = reverse(nth(0, xa_be_a64_init_nil_slots(119, 127, vec![None, None, None])));
+    (
+        (xa_be_a64_peep_rotate_loops(loop_ir, None) == loop_out) &&
+        (
+            (xa_be_a64_peep_rotate_loops(no_rotate, None) == no_rotate) &&
+            (
+                (xa_be_a64_peep_branch_select(vec![sym("bcond"), "eq", 12], vec![vec![sym("add-i"), 0, 1, 1], vec![sym("lbl"), 12]], 12) == vec![sym("csinc"), 0, 0, 1, "eq"]) &&
+                (
+                    (xa_be_a64_peep_branch_select(vec![sym("bcond"), "ne", 12], vec![vec![sym("movn"), 2, 0, 0], vec![sym("lbl"), 12]], 12) == vec![sym("csinv"), 2, 2, 31, "ne"]) &&
+                    (
+                        (xa_be_a64_peep_branch_select(vec![sym("bcond"), "eq", 12], vec![vec![sym("mov-rr"), 0, 31], vec![sym("lbl"), 12]], 12)).is_none() &&
+                        (
+                            (xa_be_a64_peep_branch_select(vec![sym("bcond"), "eq", 12], vec![vec![sym("lbl"), 11], vec![sym("mov-rr"), 0, 1], vec![sym("lbl"), 12]], 12)).is_none() &&
+                            (
+                                (xa_be_a64_peep_bwd_fold_addr_middle(adr, mid, mem, 0) == vec![sym("str-rx"), 14, 8, 12, 1]) &&
+                                (
+                                    (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("ldr-rx"), 8, 9, 12, 0], mem, 0)).is_none() &&
+                                    (
+                                        (xa_be_a64_peep_bwd_fold_addr_middle(adr, vec![sym("ldr-rx"), 14, 9, 13, 0], mem, 0)).is_none() &&
+                                        (
+                                            (xa_be_a64_peep_bwd_fold_addr_middle(adr, mid, mem, xa_be_a64_peep_gbit(13))).is_none() &&
+                                            (
+                                                (xa_be_a64_peep_final_reloads(store_ir, -64, None) == store_out) &&
+                                                (
+                                                    (xa_be_a64_peep_final_reloads(store_ir, -8, None) == store_ir) &&
+                                                    (
+                                                        (wide == vec![
+                                                            vec![sym("stur-x"), 16, 29, -16],
+                                                            vec![sym("v-dup-gpr"), sym("d2"), 31, 16],
+                                                            vec![sym("stp-q-off"), 31, 31, 29, -3],
+                                                            vec![sym("stp-q-off"), 31, 31, 29, -5],
+                                                            vec![sym("stur-x"), 16, 29, -88]
+                                                        ]) &&
+                                                        (wide_edge == vec![
+                                                            vec![sym("v-dup-gpr"), sym("d2"), 31, 16],
+                                                            vec![sym("stp-q-off"), 31, 31, 29, -62],
+                                                            vec![sym("stp-q-off"), 31, 31, 29, -64]
+                                                        ])
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
 /// Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 /// full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 pub fn xa_be_a64_selftest() -> Val {
     let _tail_frame_check = xa_be_x64_tail_frame_selftest(true);
+    let _local_peep_check = if al_truthy(xa_be_a64_r5_local_peep_selftest()) {
+        true
+    } else {
+        panic!("{}", "a64 R5 local peephole selftest failed")
+    };
     let w_ret = xa_be_a64_inst_word(vec![sym("ret")], 4194480, None);
     let w_svc = xa_be_a64_inst_word(vec![sym("svc"), 0], 4194480, None);
     let w_cmp_asr63 = xa_be_a64_inst_word(vec![sym("cmp-r-asr63"), 16, 0], 4194480, None);

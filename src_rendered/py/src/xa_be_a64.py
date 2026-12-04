@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 817 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 828 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3715,6 +3715,48 @@ def xa_be_a64_peep_fpd_env(xs, ssm):
             None
         ], ssm, 64)
 
+# Replace a branch over one register-only assignment with the corresponding conditional select.
+# The fallthrough assignment is not an independent entry point; the join label and NZCV stay intact.
+def xa_be_a64_peep_branch_select(br, rest, tgt):
+    if (al_eq(head(br), sym("bcond")) and
+        pairp(rest) and
+        al_truthy(xa_be_a64_peep_leading_lbl_p(tail(rest), tgt)) and
+        (xa_be_a64_cc_code(nth(1, br)) < 14)):
+        ins = head(rest)
+        op = head(ins)
+        d = nth(1, ins)
+        s = nth(2, ins)
+        cc = nth(1, br)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, sym("mov-rr")) or al_equal(__xar_case_k, sym("neg-r")) or al_equal(__xar_case_k, sym("mvn-r")) or al_equal(__xar_case_k, sym("add-i")):
+            if ((d < 31) and (s < 31) and ((not al_eq(op, sym("add-i"))) or al_equal(nth(3, ins), 1))):
+                return [
+                    (lambda __xar_k: (sym("csel") if al_equal(__xar_k, sym("mov-rr")) else (sym("csneg") if al_equal(__xar_k, sym("neg-r")) else (sym("csinv") if al_equal(__xar_k, sym("mvn-r")) else sym("csinc")))))(op),
+                    d,
+                    d,
+                    s,
+                    cc
+                ]
+            else:
+                return None
+        elif al_equal(__xar_case_k, sym("movn")) or al_equal(__xar_case_k, sym("movz")):
+            if ((d < 31) and
+                al_num_eq(nth(3, ins), 0) and
+                (al_num_eq(s, 0) or (al_eq(op, sym("movz")) and al_num_eq(s, 1)))):
+                return [
+                    (sym("csinv") if al_eq(op, sym("movn")) else (sym("csinc") if al_num_eq(s, 1) else sym("csel"))),
+                    d,
+                    d,
+                    31,
+                    cc
+                ]
+            else:
+                return None
+        else:
+            return None
+    else:
+        return None
+
 # Single-pass O(n) local peephole optimizer core with unpacked label maps, `[x28+224]` clear tracking, and x29-derived
 # register tracking (`fpd` under `fpd-env`, nil when slot forwarding is off) so aliasing stores drop the slot caches.
 def xa_be_a64_peep_run_loop(xs, ref_m, flag_m, ret1_m, safe_slot_min, has_jtbl_p, fpd_env, fpd, copy_m, and_m, slot_m0, qslot_m0, ext_m, cmp_sig, mvclr_p, acc):
@@ -3814,7 +3856,10 @@ def xa_be_a64_peep_run_loop(xs, ref_m, flag_m, ret1_m, safe_slot_min, has_jtbl_p
         elif al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("cbz")) or al_equal(__xar_case_k, sym("cbnz")) or al_equal(__xar_case_k, sym("tbz")) or al_equal(__xar_case_k, sym("tbnz")):
             tgt = xa_be_a64_peep_br_tgt(ins)
             r1s = xa_be_a64_peep_skip_unref_lbls(r1, ref_m)
-            if al_truthy(xa_be_a64_peep_leading_lbl_p(r1, tgt)):
+            select = xa_be_a64_peep_branch_select(ins, r1, tgt)
+            if (not (select is None)):
+                return xa_be_a64_peep_run_loop(cons(select, tail(r1)), ref_m, flag_m, ret1_m, safe_slot_min, has_jtbl_p, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, cmp_sig, mvclr_p, acc)
+            elif al_truthy(xa_be_a64_peep_leading_lbl_p(r1, tgt)):
                 return xa_be_a64_peep_run_loop(r1, ref_m, flag_m, ret1_m, safe_slot_min, has_jtbl_p, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, cmp_sig, mvclr_p, acc)
             elif (pairp(r1s) and
                 al_eq(head(head(r1s)), sym("b")) and
@@ -5476,10 +5521,30 @@ def xa_be_a64_peep_zload_top(op):
     else:
         return -1
 
-# Fold 3-instruction backward patterns:
-# 1) LHS shift + `cmp-r d b` + `bcond cc tgt` -> `cmp-r-<sh> b rn k; bcond (swap-cc cc) tgt` when `d` & flags are dead.
-# 2) Zero-extending narrow load + `lsl #k` + `cmp-i d2 imm` -> load + `cmp-i d (imm >> k)` when `d2` is dead & `top+k <= 62`.
-# Returns `(kind ins-a ins-b tail-out tail-lout laft)` or nil.
+# Fold an address add across one independent ordinary load without changing memory order.
+# The load must neither consume the address temporary nor overwrite either component of the address.
+def xa_be_a64_peep_bwd_fold_addr_middle(ins, mid, mem, laft):
+    d = nth(1, ins)
+    rn = nth(2, ins)
+    rm = nth(3, ins)
+    op = head(mid)
+    if ((d >= 0) and
+        (d <= 25) and
+        ((not (xa_be_a64_peep_load_wk(op) is None)) or
+            al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("ldr-rx")) or al_equal(__xar_k, sym("ldr-rw")) or al_equal(__xar_k, sym("ldrsw-rx")) or al_equal(__xar_k, sym("ldr-rh")) or al_equal(__xar_k, sym("ldrsh-rx")) or al_equal(__xar_k, sym("ldr-rb")) or al_equal(__xar_k, sym("ldrsb-rx")) else None))(op))) and
+        (not al_equal(nth(1, mid), rn)) and
+        (not al_equal(nth(1, mid), rm)) and
+        (not al_equal(nth(1, mid), d)) and
+        (not al_equal(nth(2, mid), d)) and
+        ((not (xa_be_a64_peep_load_wk(op) is None)) or (not al_equal(nth(3, mid), d))) and
+        pairp(tail(tail(mem))) and
+        al_equal(nth(2, mem), d)):
+        return xa_be_a64_peep_bwd_fuse2(ins, mem, al_bool(al_num_eq((laft & xa_be_a64_peep_gbit(d)), 0)))
+    else:
+        return None
+
+# Fold 3-instruction backward patterns, returning `(kind ins-a ins-b tail-out tail-lout laft)` or nil.
+# Keep independent loads in place when eliding an address calculation or a shifted comparison temporary.
 def xa_be_a64_peep_bwd_fuse3(ins, out, lout, flag_m, ft_fdead):
     if (not (pairp(out) and pairp(tail(out)))):
         return None
@@ -5489,7 +5554,14 @@ def xa_be_a64_peep_bwd_fuse3(ins, out, lout, flag_m, ft_fdead):
         o1 = head(tail(out))
         tail_out = tail(tail(out))
         tail_lout = tail(tail(lout))
-        if ((al_eq(op, sym("ubfm")) or al_eq(op, sym("sbfm"))) and
+        if (al_eq(op, sym("add-r")) or al_eq(op, sym("add-r-lsl"))):
+            laft = head(tail(lout))
+            fused = xa_be_a64_peep_bwd_fold_addr_middle(ins, o0, o1, laft)
+            if (fused is None):
+                return None
+            else:
+                return [sym("addr"), o0, fused, tail_out, tail_lout, laft]
+        elif ((al_eq(op, sym("ubfm")) or al_eq(op, sym("sbfm"))) and
             al_eq(head(o0), sym("cmp-r")) and
             al_eq(head(o1), sym("bcond"))):
             d = nth(1, ins)
@@ -5592,7 +5664,7 @@ def xa_be_a64_peep_bwd_blk(rev_insns, live, out, lout, bl_use, trap_live, call_u
             else:
                 f3 = (
                     xa_be_a64_peep_bwd_fuse3(ins, out, lout, flag_m, ft_fdead)
-                    if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("ubfm")) or al_equal(__xar_k, sym("sbfm")) or al_equal(__xar_k, sym("ldr-b")) or al_equal(__xar_k, sym("ldur-b")) or al_equal(__xar_k, sym("ldr-rb")) or al_equal(__xar_k, sym("ldr-h")) or al_equal(__xar_k, sym("ldur-h")) or al_equal(__xar_k, sym("ldr-rh")) or al_equal(__xar_k, sym("ldr-w")) or al_equal(__xar_k, sym("ldur-w")) or al_equal(__xar_k, sym("ldr-rw")) else None))(op))
+                    if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("add-r")) or al_equal(__xar_k, sym("add-r-lsl")) or al_equal(__xar_k, sym("ubfm")) or al_equal(__xar_k, sym("sbfm")) or al_equal(__xar_k, sym("ldr-b")) or al_equal(__xar_k, sym("ldur-b")) or al_equal(__xar_k, sym("ldr-rb")) or al_equal(__xar_k, sym("ldr-h")) or al_equal(__xar_k, sym("ldur-h")) or al_equal(__xar_k, sym("ldr-rh")) or al_equal(__xar_k, sym("ldr-w")) or al_equal(__xar_k, sym("ldur-w")) or al_equal(__xar_k, sym("ldr-rw")) else None))(op))
                     else None
                 )
                 if (not (f3 is None)):
@@ -5688,12 +5760,93 @@ def xa_be_a64_peep_dce_retarget(ir, flag_m, call_use_m):
         lin_m = xa_be_a64_peep_live_solve(rev_blks, lbl_m, {}, trap_live, call_use_m, 8)
         return xa_be_a64_peep_bwd_all(rev_blks, lbl_m, lin_m, bl_use, trap_live, call_use_m, flag_m, None)
 
-# Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing).
+# Recognize a short, side-effect-free loop test followed by the fallthrough body label.
+def xa_be_a64_peep_loop_test(xs, fuel, rev_test):
+    if (xs is None):
+        return None
+    else:
+        ins = head(xs)
+        rest = tail(xs)
+        exit_lbl = xa_be_a64_peep_br_tgt(ins)
+        if (al_truthy(xa_be_a64_peep_local_lbl_p(exit_lbl)) and
+            pairp(rest) and
+            al_eq(head(head(rest)), sym("lbl")) and
+            al_truthy(xa_be_a64_peep_local_lbl_p(nth(1, head(rest)))) and
+            (not al_truthy(xa_be_a64_peep_leading_lbl_p(rest, exit_lbl)))):
+            back = xa_be_a64_peep_invert_br(ins, nth(1, head(rest)))
+            if (back is None):
+                return None
+            else:
+                return [rev_test, back, exit_lbl, rest]
+        elif ((fuel > 0) and al_truthy(xa_be_a64_peep_pure_cmp_p(head(ins)))):
+            return xa_be_a64_peep_loop_test(rest, al_wrap((fuel - 1)), cons(ins, rev_test))
+        else:
+            return None
+
+# Find a nearby backedge to the test whose new fallthrough is the original exit.
+def xa_be_a64_peep_loop_latch(xs, hdr, exit_lbl, fuel, rev_body):
+    if ((xs is None) or (fuel <= 0)):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        rest = tail(xs)
+        if (al_eq(op, sym("b")) and
+            al_equal(nth(1, ins), hdr) and
+            al_truthy(xa_be_a64_peep_leading_lbl_p(rest, exit_lbl))):
+            return cons(rev_body, rest)
+        elif (al_eq(op, sym("align8")) or
+            al_eq(op, sym("align16")) or
+            al_eq(op, sym("zeros")) or
+            al_eq(op, sym("u64-lbl")) or
+            al_eq(op, sym("addr")) or
+            al_eq(op, sym("u32")) or
+            al_eq(op, sym("u64")) or
+            (al_eq(op, sym("lbl")) and (not al_truthy(xa_be_a64_peep_local_lbl_p(nth(1, ins)))))):
+            return None
+        else:
+            return xa_be_a64_peep_loop_latch(rest, hdr, exit_lbl, al_wrap((fuel - 1)), cons(ins, rev_body))
+
+# Move the header to its latch: initial entry jumps to the same test, while a body iteration falls into it.
+# The loop's taken edge still tests the same values; no instruction, frame transition or safepoint is duplicated.
+def xa_be_a64_peep_rotate_loops(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        rest = tail(xs)
+        hdr = (nth(1, ins) if al_eq(head(ins), sym("lbl")) else None)
+        test = (
+            xa_be_a64_peep_loop_test(rest, 2, None)
+            if al_truthy(xa_be_a64_peep_local_lbl_p(hdr))
+            else None
+        )
+        exit_lbl = (None if (test is None) else nth(2, test))
+        latch = (
+            None
+            if ((test is None) or al_equal(hdr, exit_lbl))
+            else xa_be_a64_peep_loop_latch(nth(3, test), hdr, exit_lbl, 96, None)
+        )
+        if (latch is None):
+            return xa_be_a64_peep_rotate_loops(rest, cons(ins, acc))
+        else:
+            prev = (None if (acc is None) else head(head(acc)))
+            entry = (
+                acc
+                if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) or al_equal(__xar_k, sym("br")) or al_equal(__xar_k, sym("ret")) or al_equal(__xar_k, sym("brk")) else None))(prev))
+                else cons([sym("b"), hdr], acc)
+            )
+            body = xa_append_fast(head(latch), entry)
+            end = cons(nth(1, test), xa_append_fast(nth(0, test), cons(ins, body)))
+            return xa_be_a64_peep_rotate_loops(tail(latch), end)
+
+# Run loop layout, jump-threading, label stripping, local peephole, and global liveness DCE/retarget/fusion.
 def xa_be_a64_peephole_core(ir_list, safe_slot_min, has_jtbl_p, call_use_m):
     if (ir_list is None):
         return ir_list
     else:
-        ir1 = xa_be_a64_peep_thread_jmps(ir_list)
+        ir0 = (ir_list if al_truthy(has_jtbl_p) else xa_be_a64_peep_rotate_loops(ir_list, None))
+        ir1 = xa_be_a64_peep_thread_jmps(ir0)
         info = xa_be_a64_peep_label_info(ir1, {}, {}, {})
         ir1s = xa_be_a64_peep_strip_unref_lbls(ir1, nth(0, info))
         ir2 = xa_be_a64_peep_run(ir1s, info, safe_slot_min, has_jtbl_p, None, None, None, None, None, None, None)
@@ -8842,6 +8995,30 @@ def xa_be_a64_init_nil_slots_loop(idx, lim, st):
     else:
         return xa_be_a64_init_nil_slots_loop(al_wrap((idx + 1)), lim, xa_be_a64_emit_store_off(sym("x"), 16, 29, xa_be_a64_gc_slot_off(idx), 17, st))
 
+# Fill aligned runs of four counted root slots with one pair of 128-bit nil vectors.
+def xa_be_a64_init_nil_quads(idx, end, st):
+    if (idx >= end):
+        return st
+    else:
+        off = xa_be_a64_gc_slot_off(al_wrap((idx + 3)))
+        return xa_be_a64_init_nil_quads(al_wrap((idx + 4)), end, xa_be_a64_emit([sym("stp-q-off"), 31, 31, 29, al_div(off, 16)], st))
+
+# Use the reserved v31 scratch only in entry initialization, where no SIMD operands are live in it.
+# Retain the scalar path unless at least two aligned quads fit the pair store's signed imm7.
+def xa_be_a64_init_nil_slots(idx, lim, st):
+    start = (al_wrap((idx + 1)) if al_num_eq((idx & 1), 0) else idx)
+    bound = (lim if (lim < 127) else 127)
+    n = al_wrap((bound - start))
+    if (n < 8):
+        return xa_be_a64_init_nil_slots_loop(idx, lim, st)
+    else:
+        end = al_wrap((start + (n & -4)))
+        __th_1 = st
+        __th_2 = xa_be_a64_init_nil_slots_loop(idx, start, __th_1)
+        __th_3 = xa_be_a64_emit([sym("v-dup-gpr"), sym("d2"), 31, 16], __th_2)
+        __th_4 = xa_be_a64_init_nil_quads(start, end, __th_3)
+        return xa_be_a64_init_nil_slots_loop(end, lim, __th_4)
+
 # Pair each callee-saved root GPR with its counted GC slot offset (`-16, -24, ...`).
 def xa_be_a64_root_reg_offs(regs, idx, acc):
     if (regs is None):
@@ -9077,7 +9254,7 @@ def xa_be_a64_emit_prologue_opts(fn_lbl, aliases, noguard_p, fr, st):
                         lambda __th_1:
                             (
                                 lambda __th_2:
-                                    xa_be_a64_init_nil_slots_loop(k_roots, n_tot, __th_2)
+                                    xa_be_a64_init_nil_slots(k_roots, n_tot, __th_2)
                             )(xa_be_a64_emit([sym("movz"), 16, 7, 0], __th_1))
                     )(s3a))
         )(xa_be_a64_save_regs_onto_gc(saved_roots, 0, st2)) if al_truthy(counted_p) else xa_be_a64_save_raw_pairs(sym("x"), xa_append_fast(xa_be_a64_fr_saved_raw_offs(fr), xa_be_a64_fr_saved_rawsave(fr)), st2)))
@@ -18539,6 +18716,16 @@ def xa_be_a64_remap_callee_saved(ir, fr, clo_self_vids, has_fp_get_p, call_use_m
                                 else:
                                     return ir_rw
 
+# Recognize a v31 pair store used only immediately after the canonical prologue's nil broadcast.
+def xa_be_a64_sw_nil_quad_p(ins):
+    return (
+        al_eq(head(ins), sym("stp-q-off")) and
+        (
+            al_equal(nth(1, ins), 31) and
+            (al_equal(nth(2, ins), 31) and (al_equal(nth(3, ins), 29) and al_bool((nth(4, ins) < 0))))
+        )
+    )
+
 # Verify a contiguous `(movk 16 ...)` tail terminates in a prologue `[x29, #-off]` store of `x16`.
 def xa_be_a64_sw_x16_pro_store_p(xs):
     if (xs is None):
@@ -18558,8 +18745,19 @@ def xa_be_a64_sw_x16_pro_store_p(xs):
             (nth(4, nx) < 0) and
             (al_equal(nth(1, nx), 16) or al_equal(nth(2, nx), 16))):
             return True
+        elif (al_equal(nx, [sym("v-dup-gpr"), sym("d2"), 31, 16]) and
+            pairp(tail(xs)) and
+            al_truthy(xa_be_a64_sw_nil_quad_p(nth(1, xs)))):
+            return True
         else:
             return None
+
+# Absorb a contiguous run of vector nil stores into the same prologue as its broadcast.
+def xa_be_a64_sw_take_nil_quads(xs, acc):
+    if (pairp(xs) and al_truthy(xa_be_a64_sw_nil_quad_p(head(xs)))):
+        return xa_be_a64_sw_take_nil_quads(tail(xs), cons(head(xs), acc))
+    else:
+        return cons(acc, xs)
 
 # Split a framed AArch64 function into `(list pre-pro pro rest spill-m)` for early-exit prologue shrink-wrapping,
 # absorbing canonical `stp/mov x29, sp/sub sp/header/callee saves/nil inits` and up to 4 initial entry-param spills.
@@ -18660,6 +18858,13 @@ def xa_be_a64_sw_split_pro(xs, phase, pre_acc, pro_acc, seen_hdr, pro_has_16, ns
                 (nth(2, ins) >= 8) and
                 (nth(2, ins) <= 15)):
                 return xa_be_a64_sw_split_pro(tail(xs), 3, pre_acc, cons(ins, pro_acc), seen_hdr, pro_has_16, nsp, spill_m)
+            elif (al_truthy(seen_hdr) and
+                al_truthy(pro_has_16) and
+                al_equal(ins, [sym("v-dup-gpr"), sym("d2"), 31, 16]) and
+                pairp(tail(xs)) and
+                al_truthy(xa_be_a64_sw_nil_quad_p(nth(1, xs)))):
+                run = xa_be_a64_sw_take_nil_quads(tail(xs), cons(ins, pro_acc))
+                return xa_be_a64_sw_split_pro(tail(run), 3, pre_acc, head(run), seen_hdr, pro_has_16, nsp, spill_m)
             elif (al_equal(nth(1, ins), 16) and
                 (al_eq(op, sym("movz")) or
                     (al_eq(op, sym("movk")) and
@@ -19351,6 +19556,38 @@ def xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_s
 def xa_be_a64_emit_fn_body(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, emit_ord, cmod1):
     return xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, None, emit_ord, True, cmod1)
 
+# Drop an adjacent same-register, same-width reload of a private frame slot after late register rewrites.
+# Keep the store (including GC roots), and never cross a label, call, or other instruction.
+def xa_be_a64_peep_final_reloads(xs, safe_slot_min, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        previous = (None if (acc is None) else head(acc))
+        if (al_eq(head(ins), sym("ldur-x")) and
+            al_equal(nth(2, ins), 29) and
+            (nth(1, ins) < 29) and
+            (nth(3, ins) < -8) and
+            (nth(3, ins) >= safe_slot_min) and
+            (not (previous is None)) and
+            al_truthy((lambda __xar_k: (al_equal(tail(previous), tail(ins)) if al_equal(__xar_k, sym("stur-x")) else ((
+                (
+                    lambda off:
+                        (
+                            lambda rt:
+                                (
+                                    (al_equal(nth(3, ins), off) and al_equal(nth(1, previous), rt)) or
+                                    (al_equal(nth(3, ins), al_wrap((off + 8))) and al_equal(nth(2, previous), rt))
+                                )
+                        )(nth(1, ins))
+                )(al_wrap((nth(4, previous) * 8)))
+                if al_equal(nth(3, previous), 29)
+                else None
+            ) if al_equal(__xar_k, sym("stp-off")) else None)))(head(previous)))):
+            return xa_be_a64_peep_final_reloads(tail(xs), safe_slot_min, acc)
+        else:
+            return xa_be_a64_peep_final_reloads(tail(xs), safe_slot_min, cons(ins, acc))
+
 # Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target: MIR build,
 # full or fast RA, optimistic frameless emission with automatic framed retry, and optional IR check.
 def xa_be_a64_compile_fn_with_tgt(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target):
@@ -19404,7 +19641,12 @@ def xa_be_a64_compile_fn_with_tgt(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_
         ir_dss = xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp)
         ir_trim = xa_be_a64_trim_frame(ir_dss, fr)
         sw_res = xa_be_a64_shrink_wrap(ir_trim, fr, noguard_p, has_fp, tail(em))
-        ir_list = xa_be_a64_peep_pair_ldst(head(sw_res), None)
+        ir_pair = xa_be_a64_peep_pair_ldst(head(sw_res), None)
+        ir_list = (
+            xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None)
+            if (safe_slot_min < -8)
+            else ir_pair
+        )
         new_cmod = tail(sw_res)
         n_vregs = al_len(xa_air_ra_mfn_vregs(mfn))
         n_gc_slots = xa_be_a64_fr_n_tot(fr)
@@ -25655,10 +25897,123 @@ def xa_be_a64_r3_codegen_selftest():
     ]
 )))
 
+# Exercise late branch, addressing, and frame peepholes and their rejection cases.
+def xa_be_a64_r5_local_peep_selftest():
+    loop_ir = [
+        [sym("lbl"), "fn"],
+        [sym("movz"), 0, 0, 0],
+        [sym("lbl"), 10],
+        [sym("cmp-i"), 0, 3],
+        [sym("bcond"), "ge", 12],
+        [sym("lbl"), 11],
+        [sym("add-i"), 0, 0, 1],
+        [sym("b"), 10],
+        [sym("lbl"), 12],
+        [sym("ret")]
+    ]
+    loop_out = [
+        [sym("lbl"), "fn"],
+        [sym("movz"), 0, 0, 0],
+        [sym("b"), 10],
+        [sym("lbl"), 11],
+        [sym("add-i"), 0, 0, 1],
+        [sym("lbl"), 10],
+        [sym("cmp-i"), 0, 3],
+        [sym("bcond"), "lt", 11],
+        [sym("lbl"), 12],
+        [sym("ret")]
+    ]
+    no_rotate = [
+        [sym("lbl"), "fn"],
+        [sym("lbl"), 10],
+        [sym("cbz"), 3, 12],
+        [sym("lbl"), 11],
+        [sym("align8")],
+        [sym("b"), 10],
+        [sym("lbl"), 12],
+        [sym("ret")]
+    ]
+    adr = [sym("add-r-lsl"), 13, 8, 12, 3]
+    mid = [sym("ldr-rx"), 14, 9, 12, 0]
+    mem = [sym("stur-x"), 14, 13, 0]
+    store_ir = [
+        [sym("stur-x"), 0, 29, -16],
+        [sym("ldur-x"), 0, 29, -16],
+        [sym("stp-off"), 1, 2, 29, -4],
+        [sym("ldur-x"), 2, 29, -24],
+        [sym("lbl"), 1],
+        [sym("ldur-x"), 1, 29, -32],
+        [sym("ret")]
+    ]
+    store_out = [
+        [sym("stur-x"), 0, 29, -16],
+        [sym("stp-off"), 1, 2, 29, -4],
+        [sym("lbl"), 1],
+        [sym("ldur-x"), 1, 29, -32],
+        [sym("ret")]
+    ]
+    wide = reverse(nth(0, xa_be_a64_init_nil_slots(0, 10, [None, None, None])))
+    wide_edge = reverse(nth(0, xa_be_a64_init_nil_slots(119, 127, [None, None, None])))
+    return (
+        al_equal(xa_be_a64_peep_rotate_loops(loop_ir, None), loop_out) and
+        (
+            al_equal(xa_be_a64_peep_rotate_loops(no_rotate, None), no_rotate) and
+            (
+                al_equal(xa_be_a64_peep_branch_select([sym("bcond"), "eq", 12], [[sym("add-i"), 0, 1, 1], [sym("lbl"), 12]], 12), [sym("csinc"), 0, 0, 1, "eq"]) and
+                (
+                    al_equal(xa_be_a64_peep_branch_select([sym("bcond"), "ne", 12], [[sym("movn"), 2, 0, 0], [sym("lbl"), 12]], 12), [sym("csinv"), 2, 2, 31, "ne"]) and
+                    (
+                        al_bool((xa_be_a64_peep_branch_select([sym("bcond"), "eq", 12], [[sym("mov-rr"), 0, 31], [sym("lbl"), 12]], 12) is None)) and
+                        (
+                            al_bool((xa_be_a64_peep_branch_select([sym("bcond"), "eq", 12], [[sym("lbl"), 11], [sym("mov-rr"), 0, 1], [sym("lbl"), 12]], 12) is None)) and
+                            (
+                                al_equal(xa_be_a64_peep_bwd_fold_addr_middle(adr, mid, mem, 0), [sym("str-rx"), 14, 8, 12, 1]) and
+                                (
+                                    al_bool((xa_be_a64_peep_bwd_fold_addr_middle(adr, [sym("ldr-rx"), 8, 9, 12, 0], mem, 0) is None)) and
+                                    (
+                                        al_bool((xa_be_a64_peep_bwd_fold_addr_middle(adr, [sym("ldr-rx"), 14, 9, 13, 0], mem, 0) is None)) and
+                                        (
+                                            al_bool((xa_be_a64_peep_bwd_fold_addr_middle(adr, mid, mem, xa_be_a64_peep_gbit(13)) is None)) and
+                                            (
+                                                al_equal(xa_be_a64_peep_final_reloads(store_ir, -64, None), store_out) and
+                                                (
+                                                    al_equal(xa_be_a64_peep_final_reloads(store_ir, -8, None), store_ir) and
+                                                    (
+                                                        al_equal(wide, [
+                                                            [sym("stur-x"), 16, 29, -16],
+                                                            [sym("v-dup-gpr"), sym("d2"), 31, 16],
+                                                            [sym("stp-q-off"), 31, 31, 29, -3],
+                                                            [sym("stp-q-off"), 31, 31, 29, -5],
+                                                            [sym("stur-x"), 16, 29, -88]
+                                                        ]) and
+                                                        al_equal(wide_edge, [
+                                                            [sym("v-dup-gpr"), sym("d2"), 31, 16],
+                                                            [sym("stp-q-off"), 31, 31, 29, -62],
+                                                            [sym("stp-q-off"), 31, 31, 29, -64]
+                                                        ])
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
 # Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 # full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 def xa_be_a64_selftest():
     _tail_frame_check = xa_be_x64_tail_frame_selftest(True)
+    _local_peep_check = (
+        True
+        if al_truthy(xa_be_a64_r5_local_peep_selftest())
+        else raise_err("a64 R5 local peephole selftest failed")
+    )
     w_ret = xa_be_a64_inst_word([sym("ret")], 4194480, None)
     w_svc = xa_be_a64_inst_word([sym("svc"), 0], 4194480, None)
     w_cmp_asr63 = xa_be_a64_inst_word([sym("cmp-r-asr63"), 16, 0], 4194480, None)

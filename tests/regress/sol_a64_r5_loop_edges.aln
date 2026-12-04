@@ -1,0 +1,37 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Check initial and backedge tests with multiple ways to continue or leave a loop.
+
+;; Count a mixed chain with zero-trip, budget, sentinel and dotted-tail exits.
+(def- walk (xs (budget i64) (sum i64))
+  (cond
+    ((fx<= budget 0) (list 'budget sum))
+    ((null xs) (list 'end sum))
+    ((not (pairp xs)) (list 'tail sum xs))
+    (t
+     (let ((x (car xs)))
+       (cond
+         ((equal x 'stop) (list 'stop sum))
+         ((numberp x) (walk (cdr xs) (fx- budget 1) (fx+ sum x)))
+         (t (walk (cdr xs) (fx- budget 1) sum)))))))
+
+;; Keep the current pair live across an allocating exit while walking a longer chain.
+(def- grow ((n i64) xs)
+  (if (fx<= n 0)
+    xs
+    (grow (fx- n 1) (cons 1 xs))))
+
+;; Repeat the traversal with a bounded live set but enough total allocation to collect.
+(def- churn ((rounds i64) answer)
+  (if (fx<= rounds 0)
+    answer
+    (churn (fx- rounds 1) (walk (grow 900 nil) 901 0))))
+
+;; Exercise both loop branch outcomes and retained tagged values under a small heap.
+(def main ()
+  (list
+    (walk (list 99) 0 10)
+    (walk nil 3 10)
+    (walk (list 3 'skip -7 'stop 100) 5 1)
+    (walk (cons 4 (cons 'skip 'dot)) 5 0)
+    (walk (list -2 'skip 5 200) 3 0)
+    (churn 25 nil)))
