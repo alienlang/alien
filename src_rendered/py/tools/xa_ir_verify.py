@@ -5227,7 +5227,15 @@ def xav_amir_step_aux(ins: list[Any], prev_ins, prev_aux: int, aux: int, vk: int
     fx1 = ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 34) and al_num_eq(nth(2, ins), 3)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 4) and al_equal((nth(2, ins) % 8), 0)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 31) and al_num_eq((nth(2, ins) & 7), 0)) else ((fx0 | xav_bit(nth(1, ins))) if ((al_num_eq(op, 24) or al_num_eq(op, 27) or al_num_eq(op, 163)) and
         al_num_eq(nth(1, ins), nth(2, ins))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 77) and al_equal(nth(3, ins), 8)) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 1) and al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 37) and
         (al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) or
-            al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 12) and
+            al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 26) and
+        (al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) or
+            al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) else ((fx0 | xav_bit(nth(1, ins))) if ((al_num_eq(op, 23) or al_num_eq(op, 24) or al_num_eq(op, 25) or al_num_eq(op, 27)) and
+        al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) and
+        al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if ((al_num_eq(op, 11) or al_num_eq(op, 12)) and
+        al_num_eq((nth(2, ins) & 7), 0) and
+        al_truthy(xav_amir_fx_has_p(aux, nth(1, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 14) and
+        al_num_eq((nth(3, ins) & 7), 0) and
+        al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 12) and
         al_num_eq(nth(2, ins), 8) and
         (not (prev_ins is None)) and
         al_num_eq(head(prev_ins), 35) and
@@ -5239,7 +5247,7 @@ def xav_amir_step_aux(ins: list[Any], prev_ins, prev_aux: int, aux: int, vk: int
         al_num_eq(head(prev_ins), 35) and
         al_num_eq(nth(1, prev_ins), nth(2, ins)) and
         al_num_eq(nth(2, prev_ins), 8) and
-        al_truthy(xav_amir_hdr_has_p(prev_aux, nth(2, ins)))) else fx0)))))))))
+        al_truthy(xav_amir_hdr_has_p(prev_aux, nth(2, ins)))) else fx0)))))))))))))
     return xav_amir_pack_aux(h1, fx1, u1)
 
 # Map a callee-saved root register (`rbx`=3, `r14`=14, `r15`=15) to its saved-status bit in the MIR abstract state flags.
@@ -7465,6 +7473,8 @@ def xav_air_negative_tests():
         xav_amir_neg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40, True, [0, "xfn_aneg22"], [18, 5], [1, 5, 4], [20, 40], [18, 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2, True, [0, "xfn_aneg23"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 7, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2, True, [0, "xfn_aneg24"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-launder-or-fx-nil", "xfn_aneg24b", 2, True, [0, "xfn_aneg24b"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 8], [4, 1, 7], [25, 0, 1], [4, 11, 1], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-launder-lea-fx-disp", "xfn_aneg24c", 2, True, [0, "xfn_aneg24c"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 8], [14, 0, 0, 3], [4, 11, 1], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1, True, [0, "xfn_aneg25"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [15, 11, "xjtbl_0"], [44, 11, 11, 0], [4, 11, 12345], [60, 11], [0, "xjta_0"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2, True, [0, "xfn_aneg26"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [1, 11, 0], [31, 11, 7], [28, 11, 11], [5, "ne", 1], [0, 1], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2, True, [0, "xfn_aneg27"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 1], [72, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
@@ -7756,6 +7766,14 @@ def xav_air_neg_expected() -> XaiStrPairList:
         cons(
             "air-mir-neg-launder-nil-imul",
             "xfn_aneg24@11: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-launder-or-fx-nil",
+            "xfn_aneg24b@13: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-launder-lea-fx-disp",
+            "xfn_aneg24c@12: R1 violation: raw/uninit value live in GC-root slot"
         ),
         cons(
             "air-mir-neg-jtbl-clobber-spoof",

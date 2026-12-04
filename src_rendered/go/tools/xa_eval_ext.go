@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1035 fns, 0 structs | 142 effectful]
+// [Alien pure view (go) | 1037 fns, 0 structs | 142 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -15216,7 +15216,8 @@ func xaeMacDerivedP(s string, am XaeStrSet, i int64, n int64) bool {
 	}
 }
 
-// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
+// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, forged/colliding __mg_ gensyms and values with
+// no source syntax (maps, packed vectors, closures, futures; as the compiler's sandbox walker); returns the gensym map.
 func xaeMacChkOutLoop(stk []any, args any, mid any, am any, dids XaeStrList, gm map[string]any) map[string]any {
 	if (stk == nil) {
 		return gm
@@ -15261,10 +15262,51 @@ func xaeMacChkOutLoop(stk []any, args any, mid any, am any, dids XaeStrList, gm 
 			} else {
 				return xaeMacChkOutLoop(alCons(alHead(x), alCons(alTail(x), rem)), args, mid, am, dids, gm)
 			}
+		} else if alTruthy(xaeRawStructP(x)) {
+			return xaeMacChkOutLoop(alCons(xaeRawStructInner(x), rem), args, mid, am, dids, gm)
 		} else if vecp(x) {
 			return xaeMacChkOutLoop(xaePushVecWork(x, alWrap((alLen(x) - 1)), rem), args, mid, am, dids, gm)
-		} else {
+		} else if ((x == nil) || numberp(x) || f64p(x) || stringp(x)) {
 			return xaeMacChkOutLoop(rem, args, mid, am, dids, gm)
+		} else {
+			return xaeRaise(alCat("Macro output cannot contain a value with no source syntax: ", func() any { if alTruthy(xaeFuturep(x)) { return "#<future>" }; return formatSexp(x) }()))
+		}
+	}
+}
+
+// Push each form of a proper or dotted list onto `stk` as `(in-progn . form)` for `xae-mac-chk-progn-defmacro`.
+func xaeMacTagForms(xs any, inPg any, stk any) any {
+	if pairp(xs) {
+		return xaeMacTagForms(alTail(xs), inPg, alCons(alCons(inPg, alHead(xs)), stk))
+	} else if (xs == nil) {
+		return stk
+	} else {
+		return alCons(alCons(inPg, xs), stk)
+	}
+}
+
+// Rejects a user `defmacro` inside a top-level or module-level (progn ...), which macro collection never sees, with the
+// compiler's message (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
+func xaeMacChkPrognDefmacro(stk any) any {
+	if (!pairp(stk)) {
+		return true
+	} else {
+		it := alHead(stk)
+		f := alTail(it)
+		rem := alTail(stk)
+		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if (alTruthy(alHead(it)) && alEqual(hn, "defmacro")) {
+				return xaeRaise(alCat("defmacro must be a top-level form, not inside (progn ...): ", formatSexp(alHead(alTail(f)))))
+			} else if (alEqual(hn, "module") && pairp(alTail(alTail(f)))) {
+				return xaeMacChkPrognDefmacro(xaeMacTagForms(alTail(alTail(f)), alHead(it), rem))
+			} else if alEqual(hn, "progn") {
+				return xaeMacChkPrognDefmacro(xaeMacTagForms(alTail(f), true, rem))
+			} else {
+				return xaeMacChkPrognDefmacro(rem)
+			}
+		} else {
+			return xaeMacChkPrognDefmacro(rem)
 		}
 	}
 }
@@ -16260,7 +16302,7 @@ func xaeMacRetRefinementP(rawret any) bool {
 	}
 }
 
-// Expands top-level forms (splicing progn outputs, rejecting emitted modules, and expanding defs/laws).
+// Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (any, any, any) {
 	if (todo == nil) {
@@ -16272,6 +16314,8 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 			hn := stringDowncase(alStr(alHead(f)))
 			if alEqual(hn, "module") {
 				return xaeRaise("Macro expansion cannot emit (module ...) declarations")
+			} else if alEqual(hn, "import") {
+				return xaeRaise("Macro expansion cannot emit (import ...) declarations")
 			} else if alEqual(hn, "defmacro") {
 				if (pairp(alTail(f)) &&
 					symbolp(alHead(alTail(f))) &&
@@ -18837,6 +18881,7 @@ func xaeSmvProgram(forms any, smap any) any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalProgram(forms0 any, genv any) any {
 	forms := xaeNormF64Lits(forms0)
+	_pgdm := xaeMacChkPrognDefmacro(xaeMacTagForms(forms, nil, nil))
 	_nxam := func() any { if alTruthy(xaeHasDefmacroP(forms)) { return xaeMacChkNoXam(forms) }; return true }()
 	hasmac := xaeHasDefmacroP(forms)
 	_pv0 := func() any { if alTruthy(hasmac) { return xaePviForms(forms) }; return xaePrevalidate(forms) }()

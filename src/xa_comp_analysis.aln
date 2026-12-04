@@ -27211,6 +27211,26 @@
               nil
               (xa-o2-total-rounds viable2 nil 0 funs ftypes stypes globs))))))))
 
+;; True iff no declared parameter type in `ptypes` carries a runtime guard: absent or `0` is `any`, and `bool`
+;; accepts every value, so the compiled entry checks nothing.
+(def xa-o2-ptypes-guard-free-p (ptypes)
+  (cond
+    ((null ptypes) t)
+    ((or (null (car ptypes)) (equal (car ptypes) 0) (equal (car ptypes) "bool"))
+     (xa-o2-ptypes-guard-free-p (cdr ptypes)))
+    (t nil)))
+
+;; Restricts `totaltbl` to callees whose declared parameters carry no runtime guard. A `--no-typecheck` rewriter
+;; runs without a type table, so it cannot match call arguments against parameter guards that every compiled
+;; build still emits; a call to a guarded total function stays (its guard may trap) instead of being dropped.
+(def xa-o2-total-guard-free (names totaltbl ftypes acc)
+  (if (null names)
+    acc
+    (let* ((fn (car names))
+           (fhit (xa-sb-get-val fn ftypes))
+           (keep (and (xa-sb-has-p fn totaltbl) (xa-o2-ptypes-guard-free-p (if (null fhit) nil (car fhit))))))
+      (xa-o2-total-guard-free (cdr names) totaltbl ftypes (if keep (xa-sb-put fn t acc) acc)))))
+
 ;; --- -O2 Inter-Procedural def- Loop-Range & Refinement BCE Analysis (bcetbl) ---
 
 ;; Recognizes indexed container types (`str`, `vec`, typed numeric vecs, `slice`) tracked by `-O2`
@@ -28760,10 +28780,16 @@
          (mr0 (if (and (not (null mres0)) (eq mod mod0)) mres0 (xa-o2-mres-build names funs0 nil)))
          (fseed (xa-o2-bshad-fns names nil))
          (totaltbl0 (xa-o2-compute-totaltbl-with mod mr0))
+         ;; With no type table (`--no-typecheck`) the rewriter cannot match call arguments against parameter
+         ;; guards, so it only sees the total callees that have none.
+         (rw-total (if notc
+                     (let ((tt (xa-cmod-typtbl mod)))
+                       (xa-o2-total-guard-free names totaltbl0 (if (null tt) nil (car tt)) nil))
+                     totaltbl0))
          (hasraw (xa-o2-mod-has-raw-struct-p mod))
          (sr0 (xa-o2-noalloc-seed-with names funs0 hasraw mr0 nil nil))
          (noalloc0 (xa-o2-noalloc-fixpt (cdr sr0) funs0 (car sr0) hasraw))
-         (rwr (xa-o2-rw-defuns-par-mres names funs0 (xa-cmod-xcmglobs mod) fseed (xa-cmod-trace-fn mod) (if notc nil (xa-cmod-typtbl mod)) totaltbl0 noalloc0 (xa-cmod-fncaps mod) hasraw (xa-nth-safe 5 (xa-cmod-cflags mod)) mr0 sb (xa-cmod-utbl mod)))
+         (rwr (xa-o2-rw-defuns-par-mres names funs0 (xa-cmod-xcmglobs mod) fseed (xa-cmod-trace-fn mod) (if notc nil (xa-cmod-typtbl mod)) rw-total noalloc0 (xa-cmod-fncaps mod) hasraw (xa-nth-safe 5 (xa-cmod-cflags mod)) mr0 sb (xa-cmod-utbl mod)))
          (nfuns (nth 0 rwr))
          (rwchg (nth 1 rwr))
          (mres1 (nth 2 rwr))

@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 640 fns, 0 structs | 312 effectful]
-// effects: sys-exec=117, spawn=14, io=2
+// [Alien pure view (ts) | 646 fns, 0 structs | 317 effectful]
+// effects: sys-exec=118, spawn=14, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -19222,21 +19222,59 @@ export function xatRgTimeout(secs: unknown, argv: unknown): unknown {
   return cons("/usr/bin/timeout", cons("-k", cons("5", cons(secs, argv))));
 }
 
-/**
- * One a64 run: compile with the AArch64 entry the CLI uses for `--target aarch64-linux`, then run under qemu-aarch64.
- * Unlinks bp immediately after execution. Returns nil on success, else an error string.
- */
-/** @caps (!fs !exec) */
-export function xatRgRunA64(comp: unknown, qemu: unknown, name: unknown, lp: unknown, bp: unknown, exp: unknown, cerr: unknown, sub: unknown): unknown {
-  const label = ("regress " + name + " [a64]");
-  const r = sysExec(
-    xatRgTimeout("300", [comp, "--call", "xa-compile-air-a64-to-elf-packed", "--aln-file-arg", lp, "--out-elf", bp]),
-    ""
-  );
+/** Compile a case for AArch64 with `entry`; returns (values err runnable), checking a COMPILE-ERROR case's substring. */
+/** @caps !exec */
+export function xatRgA64Build(comp: unknown, entry: unknown, lp: unknown, bp: unknown, label: unknown, cerr: unknown, sub: unknown): unknown {
+  const r = sysExec(xatRgTimeout("300", [comp, "--call", entry, "--aln-file-arg", lp, "--out-elf", bp]), "");
   const comb = (head(tail(r)) + nth(2n, r));
-  const err = (al_truthy(cerr) ? ((head(r) === 0n) ? (label + " expected compile failure containing '" + sub + "' but compilation succeeded") : (al_truthy(xatContains(comb, sub)) ? null : (label + " compile failed without '" + sub + "': " + xatTrunc(comb, 200n)))) : ((!(head(r) === 0n)) ? (label + " compile failed rc=" + String(head(r)) + ": " + xatTrunc(comb, 200n)) : xatRgExpectLine(xatRgTimeout("120", [qemu, bp, "--call", "main"]), exp, label)));
+  if (al_truthy(cerr)) {
+    if ((head(r) === 0n)) {
+      return [(label + " expected compile failure containing '" + sub + "' but compilation succeeded"), null];
+    } else if (al_truthy(xatContains(comb, sub))) {
+      return [null, null];
+    } else {
+      return [(label + " compile failed without '" + sub + "': " + xatTrunc(comb, 200n)), null];
+    }
+  } else if ((!(head(r) === 0n))) {
+    return [(label + " compile failed rc=" + String(head(r)) + ": " + xatTrunc(comb, 200n)), null];
+  } else {
+    return [null, true];
+  }
+}
+
+/** Run a built AArch64 binary under qemu-aarch64 on the default heap and, when `gc` is set, again on a 64 KiB heap. */
+/** @caps !exec */
+export function xatRgA64Exec(qemu: unknown, bp: unknown, exp: unknown, label: unknown, gc: unknown): unknown {
+  const e1 = xatRgExpectLine(xatRgTimeout("120", [qemu, bp, "--call", "main"]), exp, label);
+  if (((!(e1 === null)) || (!al_truthy(gc)))) {
+    return e1;
+  } else {
+    return xatRgExpectLine(xatRgTimeout("120", [qemu, bp, "--gc-size", "65536", "--call", "main"]), exp, (label + " GC64K"));
+  }
+}
+
+/** Build and run one AArch64 optimization tier, unlinking bp afterwards. Returns nil on success, else an error string. */
+/** @caps (!fs !exec) */
+export function xatRgRunA64Tier(comp: unknown, qemu: unknown, entry: unknown, label: unknown, lp: unknown, bp: unknown, exp: unknown, cerr: unknown, sub: unknown, gc: unknown): unknown {
+  const [e, runnable] = xatRgA64Build(comp, entry, lp, bp, label, cerr, sub);
+  const err = (((e === null) && al_truthy(runnable)) ? xatRgA64Exec(qemu, bp, exp, label, gc) : e);
   xatSafeUnlink(bp);
   return err;
+}
+
+/**
+ * One a64 unit: compile with the AArch64 entry the CLI uses for `--target aarch64-linux` and run under qemu-aarch64,
+ * mirroring the header's x86-64 modes (`gc64k` adds a 64 KiB heap run, `o2` adds the -O2 entry). Returns nil or an error.
+ */
+/** @caps (!fs !exec) */
+export function xatRgRunA64(comp: unknown, qemu: unknown, name: unknown, lp: unknown, bp: unknown, exp: unknown, cerr: unknown, sub: unknown, modes: unknown): unknown {
+  const gc = xatRgHas(modes, "gc64k");
+  const e1 = xatRgRunA64Tier(comp, qemu, "xa-compile-air-a64-to-elf-packed", ("regress " + name + " [a64]"), lp, bp, exp, cerr, sub, gc);
+  if (((!(e1 === null)) || (!(al_truthy(xatRgHas(modes, "o2")))))) {
+    return e1;
+  } else {
+    return xatRgRunA64Tier(comp, qemu, "xa-compile-air-a64-to-elf-o2", ("regress " + name + " [a64 -O2]"), lp, bp, exp, cerr, sub, gc);
+  }
 }
 
 /** Print the per-mode log lines of one case. */
@@ -19296,13 +19334,16 @@ export function xatSortStrs(xs: unknown): unknown {
   }
 }
 
-/** Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `a64`, `noa64`). */
+/** Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `a64`, `noa64`, `notc`). */
 export function xatRgModeValid(m: unknown): unknown {
   return (
     al_equal(m, "o1") ||
     (
       al_equal(m, "o2") ||
-      (al_equal(m, "gc64k") || (al_equal(m, "eval") || (al_equal(m, "a64") || al_equal(m, "noa64"))))
+      (
+        al_equal(m, "gc64k") ||
+        (al_equal(m, "eval") || (al_equal(m, "a64") || (al_equal(m, "noa64") || al_equal(m, "notc"))))
+      )
     )
   );
 }
@@ -19313,7 +19354,7 @@ export function xatRgModesLoop(s: unknown, acc: unknown): unknown {
   const tok = xatTrim(((c < 0n) ? s : al_sub(s, 0n, c)));
   if ((!al_truthy(xatRgModeValid(tok)))) {
     return cons(
-      ("unknown or empty mode '" + xatTrunc(tok, 40n) + "' (valid: o1,o2,gc64k,eval,a64,noa64, lowercase)"),
+      ("unknown or empty mode '" + xatTrunc(tok, 40n) + "' (valid: o1,o2,gc64k,eval,a64,noa64,notc, lowercase)"),
       null
     );
   } else if ((c < 0n)) {
@@ -19425,7 +19466,12 @@ export function xatRgPrepareLoop(files: unknown, dir: unknown, qemu: unknown, sp
             ? xatRgPushBkt(b3, (al_truthy(heavy) ? 6n : 12n), [sym("rg"), (name + ":o1"), sym("o1"), name, lp, exp, cerr, sub, modes])
             : b3
         );
-        return xatRgPrepareLoop(tail(files), dir, qemu, cons(spec, specsRev), b4);
+        const b5 = (
+          al_truthy(xatRgHas(modes, "notc"))
+            ? xatRgPushBkt(b4, (al_truthy(heavy) ? 2n : 8n), [sym("rg"), (name + ":notc"), sym("notc"), name, lp, exp, cerr, sub, modes])
+            : b4
+        );
+        return xatRgPrepareLoop(tail(files), dir, qemu, cons(spec, specsRev), b5);
       }
     }
   }
@@ -19536,6 +19582,65 @@ export function xatRgExecO2(dm: unknown, comp: unknown, td: unknown, name: unkno
   return [[cons("o2", xatRgNoteLine(name, "O2", e2))], dmh];
 }
 
+/**
+ * Compile a value case with `--no-typecheck` through compiler `entry`, run it (under `runner`, e.g. qemu-aarch64,
+ * when non-empty) and, when `gc` is set, again on a 64 KiB heap; unlinks `bp`. Returns nil or an error string.
+ */
+/** @caps (!fs !exec) */
+export function xatRgNotcTier(comp: unknown, runner: unknown, entry: unknown, label: unknown, lp: unknown, bp: unknown, exp: unknown, gc: unknown): unknown {
+  const r = sysExec(
+    xatRgTimeout("300", [comp, "--call", entry, "--aln-file-arg", lp, "--out-elf", bp, "--no-typecheck"]),
+    ""
+  );
+  const pre = (al_equal(runner, "") ? [bp] : [runner, bp]);
+  const err = (
+    (!(head(r) === 0n))
+      ? (label + " compile failed rc=" + String(head(r)) + ": " + xatTrunc((head(tail(r)) + nth(2n, r)), 200n))
+      : (() => {
+        const e1 = xatRgExpectLine(xatRgTimeout("120", append(pre, ["--call", "main"])), exp, label);
+        if (((!(e1 === null)) || (!al_truthy(gc)))) {
+          return e1;
+        } else {
+          return xatRgExpectLine(xatRgTimeout("120", append(pre, ["--gc-size", "65536", "--call", "main"])), exp, (label + " GC64K"));
+        }
+      })()
+  );
+  xatSafeUnlink(bp);
+  return err;
+}
+
+/**
+ * The notc unit reruns a value case with `--no-typecheck`, which skips static checking but keeps every runtime
+ * guard: x86-64 -O1 and -O2, then AArch64 -O1 and -O2 under qemu-aarch64 when present (`gc64k` in the header also
+ * runs each -O1 binary on a 64 KiB heap). Returns nil or the first error string.
+ */
+/** @caps (!fs !exec) */
+export function xatRgExecNotc(comp: unknown, qemu: unknown, td: unknown, name: unknown, lp: unknown, exp: unknown, cerr: unknown, modes: unknown): unknown {
+  const gc = xatRgHas(modes, "gc64k");
+  const bp = xatPathJoin(td, ("rg_" + name + "_notc"));
+  const lbl = ("regress " + name + " [notc");
+  const e1 = (
+    al_truthy(cerr)
+      ? (lbl + "]: notc needs a value case (--no-typecheck turns static type errors into runtime traps)")
+      : xatRgNotcTier(comp, "", "xa-compile-air-m4b-elf-packed", (lbl + " -O1]"), lp, bp, exp, gc)
+  );
+  const e2 = (
+    (!(e1 === null))
+      ? e1
+      : xatRgNotcTier(comp, "", "xa-compile-air-m4b-elf-o2", (lbl + " -O2]"), lp, bp, exp, null)
+  );
+  const e3 = (
+    ((!(e2 === null)) || al_equal(qemu, ""))
+      ? e2
+      : xatRgNotcTier(comp, qemu, "xa-compile-air-a64-to-elf-packed", (lbl + " a64 -O1]"), lp, bp, exp, gc)
+  );
+  if (((!(e3 === null)) || al_equal(qemu, ""))) {
+    return e3;
+  } else {
+    return xatRgNotcTier(comp, qemu, "xa-compile-air-a64-to-elf-o2", (lbl + " a64 -O2]"), lp, bp, exp, null);
+  }
+}
+
 /** Return true when a regression work unit (`'o1` or `'o2`) benefits from a warm x86-64 compiler daemon. */
 export function xatRgUnitNeedsDmP(unit: unknown): unknown {
   const k = al_at(unit, 2n);
@@ -19560,8 +19665,13 @@ export function xatRgExecUnit(dm: unknown, comp: unknown, evalBin: unknown, qemu
   } else if (al_eq(kind, sym("o2"))) {
     const [ps, h] = xatRgExecO2(dm, comp, td, name, lp, exp, cerr, sub);
     return cons(ps, h);
+  } else if (al_eq(kind, sym("notc"))) {
+    return cons(
+      [cons("notc", xatRgNoteLine(name, "notc", xatRgExecNotc(comp, qemu, td, name, lp, exp, cerr, modes)))],
+      al_bool((!(dm === null)))
+    );
   } else {
-    const e = xatRgRunA64(comp, qemu, name, lp, xatPathJoin(td, ("rg_" + name + "_a64")), exp, cerr, sub);
+    const e = xatRgRunA64(comp, qemu, name, lp, xatPathJoin(td, ("rg_" + name + "_a64")), exp, cerr, sub, modes);
     return cons([cons("a64", xatRgNoteLine(name, "a64", e))], al_bool((!(dm === null))));
   }
 }
@@ -19591,6 +19701,8 @@ export function xatRgUnitFailPairs(unit: unknown, msg: unknown): unknown {
     }
   } else if (al_eq(kind, sym("o2"))) {
     return [cons("o2", cons(msg, null))];
+  } else if (al_eq(kind, sym("notc"))) {
+    return [cons("notc", cons(msg, null))];
   } else {
     return [cons("a64", cons(msg, null))];
   }
@@ -19737,12 +19849,13 @@ export function xatRgPoolLoop(remJobs: unknown, pending: unknown, alive: unknown
 }
 
 /**
- * Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, then `a64` when qemu-aarch64 is
- * present) for deterministic result reporting.
+ * Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, `notc`, then `a64` when
+ * qemu-aarch64 is present) for deterministic result reporting.
  */
 export function xatRgDisplayModes(modes: unknown, qemu: unknown): unknown {
   const tail_2 = ((al_truthy(xatRgHas(modes, "a64")) && (!(al_equal(qemu, "")))) ? ["a64"] : null);
-  const a = (al_truthy(xatRgHas(modes, "eval")) ? cons("eval", tail_2) : tail_2);
+  const n = (al_truthy(xatRgHas(modes, "notc")) ? cons("notc", tail_2) : tail_2);
+  const a = (al_truthy(xatRgHas(modes, "eval")) ? cons("eval", n) : n);
   const b = (al_truthy(xatRgHas(modes, "gc64k")) ? cons("gc64k", a) : a);
   const c = (al_truthy(xatRgHas(modes, "o2")) ? cons("o2", b) : b);
   if (al_truthy(xatRgHas(modes, "o1"))) {
@@ -19794,12 +19907,28 @@ export function xatRgFinishSpecs(specs: unknown, resMap: unknown, qemu: unknown,
   }
 }
 
+/** True iff any prepared regression case lists the `notc` mode (whose AArch64 builds need qemu-aarch64). */
+export function xatRgAnyNotcP(specs: unknown): unknown {
+  if ((specs === null)) {
+    return null;
+  } else if (al_truthy(xatRgHas(al_at(head(specs), 3n), "notc"))) {
+    return true;
+  } else {
+    return xatRgAnyNotcP(tail(specs));
+  }
+}
+
 /** Aggregate Phase 23 results in deterministic sorted order, printing [SKIP] / lines / [PASS]. */
 /** @caps (!io !fs) */
 export function xatRgAggregate(prep: unknown, resMap: unknown, td: unknown, t0: unknown): unknown {
   const specs = al_at(prep, 1n);
   const qemu = al_at(prep, 3n);
   const _qsk = (al_equal(qemu, "") ? xatSkip("qemu-aarch64", "regress a64", td) : null);
+  const _nsk = (
+    (al_equal(qemu, "") && al_truthy(xatRgAnyNotcP(specs)))
+      ? xatSkip("qemu-aarch64", "regress notc a64", td)
+      : null
+  );
   const res = xatRgFinishSpecs(specs, resMap, qemu, 0n, "");
   const n = head(res);
   const errs = nth(1n, res);
@@ -19808,7 +19937,7 @@ export function xatRgAggregate(prep: unknown, resMap: unknown, td: unknown, t0: 
   } else if ((n === 0n)) {
     return "Regress: 0 cases passed";
   } else {
-    print(("  [PASS] Regress (" + String(xatMsSince(t0)) + " ms): " + String(n) + " tests/regress cases (-O1/-O2/GC64K/eval + a64 per header) OK"));
+    print(("  [PASS] Regress (" + String(xatMsSince(t0)) + " ms): " + String(n) + " tests/regress cases (-O1/-O2/GC64K/eval + a64/notc per header) OK"));
     return null;
   }
 }

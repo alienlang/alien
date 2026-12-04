@@ -341,20 +341,51 @@ xa_acr_a64_desc_release_ir() ->
         [ret]
     ].
 
-%% Clear a retired descriptor or TC in 16-byte pairs before publishing it for reuse.
+%% Clear a retired descriptor or only the live control/root regions of a TC before reuse.
 % local
 xa_acr_a64_clear_ir() ->
     [
         [lbl, "rt_acr_clear_desc"],
         [movz, 1, 14, 0],
-        [b, "rt_acr_clear_zero"],
-        [lbl, "rt_acr_clear_tc"],
-        [movz, 1, 8192, 0],
-        [lbl, "rt_acr_clear_zero"],
+        [lbl, "rt_acr_clear_desc.loop"],
         ['stp-off', 31, 31, 0, 0],
         ['add-i', 0, 0, 16],
         ['subs-i', 1, 1, 1],
-        [bcond, "ne", "rt_acr_clear_zero"],
+        [bcond, "ne", "rt_acr_clear_desc.loop"],
+        [ret],
+        [lbl, "rt_acr_clear_tc"],
+        ['mov-rr', 9, 0],
+        [movz, 1, 32, 0],
+        [lbl, "rt_acr_clear_tc.fixed"],
+        ['stp-off', 31, 31, 0, 0],
+        ['add-i', 0, 0, 16],
+        ['subs-i', 1, 1, 1],
+        [bcond, "ne", "rt_acr_clear_tc.fixed"],
+        ['add-i12', 0, 9, 15],
+        ['add-i', 0, 0, 1952],
+        ['stp-off', 31, 31, 0, 0],
+        ['stp-off', 31, 31, 0, 2],
+        ['add-i12', 0, 9, 15],
+        ['add-i', 0, 0, 4032],
+        ['stp-off', 31, 31, 0, 0],
+        ['stp-off', 31, 31, 0, 2],
+        ['stp-off', 31, 31, 0, 4],
+        ['stp-off', 31, 31, 0, 6],
+        ['add-i12', 0, 9, 17],
+        [movz, 1, 10, 0],
+        [lbl, "rt_acr_clear_tc.cache"],
+        ['stp-off', 31, 31, 0, 0],
+        ['add-i', 0, 0, 16],
+        ['subs-i', 1, 1, 1],
+        [bcond, "ne", "rt_acr_clear_tc.cache"],
+        ['str-x', 31, 0, 0],
+        ['add-i12', 0, 9, 30],
+        [movz, 1, 7, 0],
+        [lbl, "rt_acr_clear_tc.acr"],
+        ['stp-off', 31, 31, 0, 0],
+        ['add-i', 0, 0, 16],
+        ['subs-i', 1, 1, 1],
+        [bcond, "ne", "rt_acr_clear_tc.acr"],
         [ret]
     ].
 

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 66 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 72 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xa_acr_audit_and_rewrite_mod/4, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/3, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
 
@@ -1491,17 +1491,94 @@ xa_acr_cfg_collect_indeg(RawVec, SuccsV, I, Nb, HasIn) ->
             xa_acr_cfg_collect_indeg(RawVec, SuccsV, al_wrap((I + 1)), Nb, Has2)
     end.
 
-%% Collect entry block 0 plus any labeled 0-indegree root blocks (such as runtime catch landing pads).
+%% True iff lbl is function-local: a number (the encoder resolves numeric labels only inside their own
+%% function) or a ".L" string. Any other string label is global and can be entered from outside.
 % local
-xa_acr_cfg_collect_roots(RawVec, I, Nb, HasIn, Acc) ->
+xa_acr_cfg_local_lbl_p(Lbl) ->
+    case is_number(Lbl) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_acr_p_starts_with_p(Lbl, ".L")
+    end.
+
+%% True iff a block's labels include a global entry label other than an xjta_/xjtd_ jump-table target, which
+%% is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
+% local
+xa_acr_cfg_lbls_global_p(Lbls) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> nil;
+        false -> case ((not al_truthy(xa_acr_cfg_local_lbl_p(al_car(Lbls)))) andalso
+            (not al_truthy(xa_acr_p_starts_with_p(al_car(Lbls), "xjta_"))) andalso
+            (not al_truthy(xa_acr_p_starts_with_p(al_car(Lbls), "xjtd_")))) of
+            true -> true;
+            false -> xa_acr_cfg_lbls_global_p(al_cdr(Lbls))
+        end
+    end.
+
+%% Add every string operand of one instruction to refs. A string always names a label; a number in a non-label
+%% op is a register or an immediate that the encoder never resolves as a label.
+% local
+xa_acr_cfg_add_str_operands(Ops, Refs) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Refs;
+        false -> case is_list(al_car(Ops)) of
+            true -> xa_acr_cfg_add_str_operands(al_cdr(Ops), xa_sb_put(al_car(Ops), true, Refs));
+            false -> xa_acr_cfg_add_str_operands(al_cdr(Ops), Refs)
+        end
+    end.
+
+%% Collect address-taken labels over every instruction, dead blocks included: the label operand of each non-branch
+%% label op (call 9, lea/load/store-rip 15-17, quad-label 47) plus any string operand of other non-label ops. A
+%% catch frame's handler lea makes its landing pad enterable by runtime unwind. Branch targets (ops 5-8) are CFG
+%% edges, not entries, and label definitions (op 0) are not references.
+% local
+xa_acr_cfg_addr_refs(Xs, Refs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Refs;
+        false ->
+            Ins = al_car(Xs),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> -1
+            end,
+            case ((Op =< 0) orelse (Op =:= 5) orelse (Op =:= 6) orelse (Op =:= 7) orelse (Op =:= 8)) of
+                true -> xa_acr_cfg_addr_refs(al_cdr(Xs), Refs);
+                false -> case ((Op =:= 15) orelse (Op =:= 16)) of
+                    true -> xa_acr_cfg_addr_refs(al_cdr(Xs), xa_sb_put(al_nth(2, Ins), true, Refs));
+                    false -> case ((Op =:= 9) orelse (Op =:= 17) orelse (Op =:= 47)) of
+                        true -> xa_acr_cfg_addr_refs(al_cdr(Xs), xa_sb_put(al_nth(1, Ins), true, Refs));
+                        false -> xa_acr_cfg_addr_refs(al_cdr(Xs), xa_acr_cfg_add_str_operands(al_cdr(Ins), Refs))
+                    end
+                end
+            end
+    end.
+
+%% True iff any label in lbls is in the address-taken label set refs.
+% local
+xa_acr_cfg_lbls_in_refs_p(Lbls, Refs) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_sb_has_p(al_car(Lbls), Refs)) of
+            true -> true;
+            false -> xa_acr_cfg_lbls_in_refs_p(al_cdr(Lbls), Refs)
+        end
+    end.
+
+%% Collect the poll-free entry roots: block 0, every block with a global entry label, and every block with an
+%% address-taken label, regardless of incoming edges. An edge from a dead block or a polled path never shields a
+%% landing pad that runtime unwind enters directly. An unreferenced local label (dead code left behind by -O2
+%% jump threading) never executes, so its block is not a root.
+% local
+xa_acr_cfg_collect_roots(RawVec, I, Nb, Refs, Acc) ->
     case (I >= Nb) of
         true -> lists:reverse(Acc);
         false ->
             Lbls = al_nth(6, al_at(RawVec, I)),
             case ((I =:= 0) orelse
-                ((not (Lbls =:= nil orelse Lbls =:= [])) andalso (not al_truthy(xa_sb_has_p(I, HasIn))))) of
-                true -> xa_acr_cfg_collect_roots(RawVec, al_wrap((I + 1)), Nb, HasIn, al_cons(I, Acc));
-                false -> xa_acr_cfg_collect_roots(RawVec, al_wrap((I + 1)), Nb, HasIn, Acc)
+                al_truthy(xa_acr_cfg_lbls_global_p(Lbls)) orelse
+                al_truthy(xa_acr_cfg_lbls_in_refs_p(Lbls, Refs))) of
+                true -> xa_acr_cfg_collect_roots(RawVec, al_wrap((I + 1)), Nb, Refs, al_cons(I, Acc));
+                false -> xa_acr_cfg_collect_roots(RawVec, al_wrap((I + 1)), Nb, Refs, Acc)
             end
     end.
 
@@ -1653,7 +1730,7 @@ xa_acr_verify_post_ra_cfg_norm(FnName, Insts, JtblMap) ->
                     ExtV = al_nth(2, Rr),
                     HasIn = xa_acr_cfg_collect_indeg(RawVec, SuccsV, 0, Nb, #{}),
                     _Jcov = xa_acr_cfg_check_jtbl_covered(RawVec, 0, Nb, HasIn, FnName),
-                    Roots = xa_acr_cfg_collect_roots(RawVec, 0, Nb, HasIn, nil),
+                    Roots = xa_acr_cfg_collect_roots(RawVec, 0, Nb, xa_acr_cfg_addr_refs(Insts_1, #{}), nil),
                     _E = xa_acr_cfg_check_entry_tail(Roots, #{}, SuccsV, ExtV, FnName),
                     Mx = xa_acr_cfg_all_paths(0, Nb, nil, 0, IcntV, SuccsV, FnName, "acr-cfg: poll-free cycle detected in "),
                     case (Mx > 100000) of
@@ -1706,7 +1783,13 @@ xa_acr_st_expect_audit_err(Label, Forms) ->
 % local
 % !caps: !try
 xa_acr_st_expect_cfg_err(Label, FnName, Ir) ->
-    R = al_try(fun() -> xa_acr_verify_post_ra_cfg(FnName, Ir) end),
+    xa_acr_st_expect_cfg_err_jt(Label, FnName, Ir, nil).
+
+%% Run xa-acr-verify-post-ra-cfg-opts with jump-table map jm on a mutant IR list and assert that acr-cfg fails closed.
+% local
+% !caps: !try
+xa_acr_st_expect_cfg_err_jt(Label, FnName, Ir, Jm) ->
+    R = al_try(fun() -> xa_acr_verify_post_ra_cfg_opts(FnName, Ir, Jm) end),
     case ((al_at(R, 0) =:= err) andalso al_truthy(xa_acr_p_starts_with_p(al_at(R, 1), "acr-cfg:"))) of
         true -> true;
         false -> error(("acr-pass-selftest FAILED (expected acr-cfg reject for " ++ (Label ++ ("): " ++ format_sexp(R)))))
@@ -1758,9 +1841,11 @@ xa_acr_st_scan_mod(Fns, RtM, CloM) ->
             xa_acr_st_scan_mod(al_cdr(Fns), al_car(R), al_cdr(R))
     end.
 
-%% Compile every AIR-L function via xa-be-x64-compile-fn and verify its post-RA machine CFG.
+%% Compile every AIR-L function via xa-be-x64-compile-fn, apply the production peephole (xa-peephole-o2 when o2-p,
+%% else the module's tier) and verify its post-RA machine CFG with its exact jump tables, as
+%% xa-acr-c-compile-user-fns does.
 % local
-xa_acr_st_compile_and_verify(Fns, FnLblMap, DataMap, Cmod, Cnt, MaxNp) ->
+xa_acr_st_compile_and_verify(Fns, FnLblMap, DataMap, Cmod, O2P, Cnt, MaxNp) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> al_cons(Cnt, MaxNp);
         false ->
@@ -1771,8 +1856,12 @@ xa_acr_st_compile_and_verify(Fns, FnLblMap, DataMap, Cmod, Cnt, MaxNp) ->
             case al_truthy(xa_air_err_p(Cr)) of
                 true -> error(xa_cat4("acr-pass-selftest: x64 compile failed for ", Fname, ": ", al_cdr(Cr)));
                 false ->
-                    Ir = al_nth(0, al_cdr(Cr)),
+                    Ir0 = al_nth(0, al_cdr(Cr)),
                     Ncmod = al_nth(1, al_cdr(Cr)),
+                    Ir = case al_truthy(O2P) of
+                        true -> xa_peephole_o2(Ir0);
+                        false -> xa_peephole_for_mod(Ir0, Ncmod)
+                    end,
                     JtblMap = xa_acr_extract_jtbls(xa_cmod_xcmdata(Ncmod), OldData, nil, #{}),
                     Vr = xa_acr_verify_post_ra_cfg_opts(Fname, Ir, JtblMap),
                     case (al_null(al_car(Vr)) orelse (al_cdr(Vr) =< 0)) of
@@ -1783,6 +1872,7 @@ xa_acr_st_compile_and_verify(Fns, FnLblMap, DataMap, Cmod, Cnt, MaxNp) ->
                                 FnLblMap,
                                 DataMap,
                                 Ncmod,
+                                O2P,
                                 al_wrap((Cnt + 1)),
                                 case (al_cdr(Vr) > MaxNp) of
                                     true -> al_cdr(Vr);
@@ -1888,6 +1978,31 @@ xa_acr_selftest_pass() ->
                 ['fx+', a, b]
             ]
         ],
+        [
+            def,
+            'mixed-switch',
+            [x, y],
+            [
+                'let',
+                [
+                    [
+                        r,
+                        [
+                            'case',
+                            x,
+                            [0, ['fx+', y, 1]],
+                            [1, y],
+                            [2, ['fx*', y, 2]],
+                            [3, 7],
+                            [4, y],
+                            [5, ['fx-', y, 3]],
+                            ['else', 0]
+                        ]
+                    ]
+                ],
+                ['fx+', r, 1]
+            ]
+        ],
         [def, 'make-adder', [k], [lambda, [x], ['fx+', x, k]]],
         [def, ping, [n], ['if', ['fx<=', n, 0], 0, [pong, ['fx-', n, 1]]]],
         [def, pong, [n], ['if', ['fx<=', n, 0], 1, [ping, ['fx-', n, 1]]]],
@@ -1988,7 +2103,7 @@ xa_acr_selftest_pass() ->
     xa_acr_st_assert(xa_sb_has_p("__acr_b_recv", CloSeen), "missing __acr_b_recv"),
     xa_acr_st_assert(xa_sb_has_p("__acr_b_recv_timeout", CloSeen), "missing __acr_b_recv_timeout"),
     xa_acr_st_assert(xa_sb_has_p("__acr_b_monitor", CloSeen), "missing __acr_b_monitor"),
-    Cv = xa_acr_st_compile_and_verify(xa_air_mod_funcs(LmodNew), FnLblMap, DataMap, Cmod0b, 0, 0),
+    Cv = xa_acr_st_compile_and_verify(xa_air_mod_funcs(LmodNew), FnLblMap, DataMap, Cmod0b, nil, 0, 0),
     S1O2 = xa_air_m4b_stage1_user(Forms, "all", true, nil, true),
     PreO2 = xa_acr_audit_and_rewrite_mod(al_nth(4, S1O2), al_nth(2, S1O2), al_nth(6, S1O2), true),
     CvO2 = xa_acr_st_compile_and_verify(
@@ -1996,10 +2111,33 @@ xa_acr_selftest_pass() ->
         xa_acr_st_add_acr_bclos(al_nth(1, S1O2)),
         al_nth(3, S1O2),
         al_nth(2, S1O2),
+        true,
+        0,
+        0
+    ),
+    DtS1 = xa_air_m4b_stage1_user(
+        [
+            [def, g, [b, x, n], [list, b, x, n]],
+            ['def-', f, [[b, str], [m, map]], [g, b, [get, m, 51], 3]],
+            [def, 'use-f', [b, m], [f, b, m]]
+        ],
+        "all",
+        true,
+        true,
+        true
+    ),
+    DtPre = xa_acr_audit_and_rewrite_mod(al_nth(4, DtS1), al_nth(2, DtS1), al_nth(6, DtS1), true),
+    DtCv = xa_acr_st_compile_and_verify(
+        xa_air_mod_funcs(al_nth(0, DtPre)),
+        xa_acr_st_add_acr_bclos(al_nth(1, DtS1)),
+        al_nth(3, DtS1),
+        al_nth(2, DtS1),
+        true,
         0,
         0
     ),
     xa_acr_st_assert((al_car(CvO2) > 0), "-O2 compile-and-verify returned 0 funcs"),
+    xa_acr_st_assert((al_car(DtCv) > 0), "-O2 dead-trampoline program returned 0 funcs"),
     begin
         PtrFn = xa_air_opt_rebuild_fn(
             xa_air_mk_fn("ptr_hdr_bad", [["p", "ptr", nil]], ["val"], 0, 0, nil, nil, nil, nil, nil),
@@ -2081,6 +2219,146 @@ xa_acr_selftest_pass() ->
         "mut_after_poll",
         [[0, "xfn_mut_ap"], [9, "rt_acr_poll"], [0, ".Lafter"], [11, 7, 8], [7, ".Lafter"]]
     ),
+    xa_acr_st_expect_cfg_err(
+        "address-taken-pad-ext-tail-jmp",
+        "mut_pad",
+        [[0, "xfn_mut_pad"], [15, 0, 90000002], [9, "rt_acr_poll"], [21], [0, 90000002], [7, "xfn_other"]]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "shield-bypass-dead-edge-into-pad",
+        "shield_bypass",
+        [
+            [0, "xfn_shield"],
+            [15, 0, 90000002],
+            [9, "rt_acr_poll"],
+            [21],
+            [0, 90000001],
+            [7, 90000002],
+            [0, 90000002],
+            [7, "xfn_other"]
+        ]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "polled-edge-into-pad",
+        "mut_polled_pad",
+        [
+            [0, "xfn_mut_pp"],
+            [15, 0, 90000002],
+            [9, "rt_acr_poll"],
+            [7, 90000002],
+            [0, 90000002],
+            [7, "xfn_other"]
+        ]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "rip-load-addr-taken-pad",
+        "mut_rip_pad",
+        [[0, "xfn_mut_rp"], [16, 1, 90000002], [9, "rt_acr_poll"], [0, 90000002], [7, "xfn_other"]]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "local-call-target-entry",
+        "mut_lcall",
+        [[0, "xfn_mut_lc"], [9, "rt_acr_poll"], [9, 90000002], [21], [0, 90000002], [7, "xfn_other"]]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "global-entry-after-poll",
+        "mut_global",
+        [[0, "xfn_mut_ge"], [9, "rt_acr_poll"], [0, "xfn_mut_ge_alt"], [7, "xfn_other"]]
+    ),
+    begin
+        DeadR = xa_acr_verify_post_ra_cfg(
+            "dead_tramp",
+            [
+                [0, "xfn_dead_tramp"],
+                [9, "rt_acr_poll"],
+                [10, 1, 7],
+                [5, "ne", 90000040],
+                [7, 90000042],
+                [0, 90000039],
+                [7, 90000040],
+                [0, 90000042],
+                [7, "xfn_other"],
+                [0, 90000040],
+                [9, "rt_b_map_get_raw"],
+                [7, 90000042]
+            ]
+        ),
+        ImmR = xa_acr_verify_post_ra_cfg(
+            "dead_tramp_imm",
+            [
+                [0, "xfn_dead_imm"],
+                [9, "rt_acr_poll"],
+                [4, 1, 90000042],
+                [10, 1, 90000039],
+                [5, "ne", 90000040],
+                [7, 90000042],
+                [0, 90000039],
+                [7, 90000040],
+                [0, 90000042],
+                [7, "xfn_other"],
+                [0, 90000040],
+                [9, "rt_b_map_get_raw"],
+                [7, 90000042]
+            ]
+        ),
+        xa_acr_st_assert(
+            (al_car(DeadR) =:= true),
+            "dead -O2 trampoline label wrongly treated as an entry root"
+        ),
+        xa_acr_st_assert((al_car(ImmR) =:= true), "numeric immediate wrongly treated as a label reference")
+    end,
+    begin
+        JtIr = [
+            [0, "xfn_jt"],
+            [9, "rt_acr_poll"],
+            [10, 0, 0],
+            [5, "e", "xjta_b_1"],
+            [0, ".Ldisp"],
+            [15, 11, "xjtbl_7"],
+            [44, 11, 11, 0],
+            [60, 11],
+            [0, "xjta_b_2"],
+            [21],
+            [4, 0, 1],
+            [21],
+            [0, "xjta_b_1"],
+            [7, ".Ldisp"]
+        ],
+        JtOkIr = [
+            [0, "xfn_jt_ok"],
+            [9, "rt_acr_poll"],
+            [15, 11, "xjtbl_8"],
+            [44, 11, 11, 0],
+            [60, 11],
+            [0, "xjta_b_3"],
+            [21],
+            [4, 0, 1],
+            [21],
+            [0, "xjta_b_4"],
+            [4, 0, 2],
+            [21]
+        ],
+        JtOk = xa_acr_verify_post_ra_cfg_opts("jt_ok", JtOkIr, xa_sb_put("xjtbl_8", ["xjta_b_3", "xjta_b_4"], #{})),
+        xa_acr_st_expect_cfg_err_jt(
+            "jtbl-exact-target-poll-free-cycle",
+            "jt_cycle",
+            JtIr,
+            xa_sb_put("xjtbl_7", ["xjta_b_2", "xjta_b_1"], #{})
+        ),
+        xa_acr_st_expect_cfg_err_jt(
+            "jtbl-nonlocal-target",
+            "jt_ext",
+            JtOkIr,
+            xa_sb_put("xjtbl_8", ["xjta_b_3", "xfn_other"], #{})
+        ),
+        xa_acr_st_expect_cfg_err_jt(
+            "jtbl-missing-table",
+            "jt_missing",
+            JtOkIr,
+            xa_sb_put("xjtbl_9", ["xjta_b_3"], #{})
+        ),
+        xa_acr_st_assert((al_car(JtOk) =:= true), "exact jump-table wiring rejected a valid dispatch")
+    end,
     ("acr-pass-selftest ok: funcs=" ++ al_str(al_car(Cv)) ++ " rewrites=" ++ al_str(al_nth(1, Stats)) ++ " polls=" ++ al_str(al_nth(2, Stats)) ++ " max_nonpoll=" ++ al_str(al_cdr(Cv))).
 
 %% Alien semantics helpers

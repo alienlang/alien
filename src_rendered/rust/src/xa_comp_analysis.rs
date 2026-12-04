@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1949 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1951 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -38327,6 +38327,36 @@ pub fn xa_o2_compute_totaltbl_with(mod_: Val, mres_tbl: Val) -> Val {
     }
 }
 
+/// True iff no declared parameter type in `ptypes` carries a runtime guard: absent or `0` is `any`, and `bool`
+/// accepts every value, so the compiled entry checks nothing.
+pub fn xa_o2_ptypes_guard_free_p(ptypes: Val) -> Val {
+    if ptypes.is_none() {
+        true
+    } else if (head(ptypes).is_none() || (head(ptypes) == 0) || (head(ptypes) == "bool")) {
+        xa_o2_ptypes_guard_free_p(tail(ptypes))
+    } else {
+        None
+    }
+}
+
+/// Restricts `totaltbl` to callees whose declared parameters carry no runtime guard. A `--no-typecheck` rewriter
+/// runs without a type table, so it cannot match call arguments against parameter guards that every compiled
+/// build still emits; a call to a guarded total function stays (its guard may trap) instead of being dropped.
+pub fn xa_o2_total_guard_free(names: Val, totaltbl: Val, ftypes: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let fn_ = head(names);
+        let fhit = xa_sb_get_val(fn_, ftypes);
+        let keep = if al_truthy(xa_sb_has_p(fn_, totaltbl)) {
+            xa_o2_ptypes_guard_free_p((if fhit.is_none() { None } else { head(fhit) }))
+        } else {
+            None
+        };
+        xa_o2_total_guard_free(tail(names), totaltbl, ftypes, (if al_truthy(keep) { xa_sb_put(fn_, true, acc) } else { acc }))
+    }
+}
+
 /// Recognizes indexed container types (`str`, `vec`, typed numeric vecs, `slice`) tracked by `-O2`
 /// bounds-check elimination.
 pub fn xa_o2_bce_ctr_typ_p(tp: Val) -> Val {
@@ -40540,10 +40570,18 @@ pub fn xa_o2_transform_mod_mres_opts(mod0: Val, mres0: Val, skip_gchk: Val) -> V
     };
     let fseed = xa_o2_bshad_fns(names, None);
     let totaltbl0 = xa_o2_compute_totaltbl_with(mod_, mr0);
+    let rw_total = if al_truthy(notc) {
+        {
+            let tt = xa_cmod_typtbl(mod_);
+            xa_o2_total_guard_free(names, totaltbl0, (if tt.is_none() { None } else { head(tt) }), None)
+        }
+    } else {
+        totaltbl0
+    };
     let hasraw = xa_o2_mod_has_raw_struct_p(mod_);
     let sr0 = xa_o2_noalloc_seed_with(names, funs0, hasraw, mr0, None, None);
     let noalloc0 = xa_o2_noalloc_fixpt(tail(sr0), funs0, head(sr0), hasraw);
-    let rwr = xa_o2_rw_defuns_par_mres(names, funs0, xa_cmod_xcmglobs(mod_), fseed, xa_cmod_trace_fn(mod_), (if al_truthy(notc) { None } else { xa_cmod_typtbl(mod_) }), totaltbl0, noalloc0, xa_cmod_fncaps(mod_), hasraw, xa_nth_safe(5, xa_cmod_cflags(mod_)), mr0, sb, xa_cmod_utbl(mod_));
+    let rwr = xa_o2_rw_defuns_par_mres(names, funs0, xa_cmod_xcmglobs(mod_), fseed, xa_cmod_trace_fn(mod_), (if al_truthy(notc) { None } else { xa_cmod_typtbl(mod_) }), rw_total, noalloc0, xa_cmod_fncaps(mod_), hasraw, xa_nth_safe(5, xa_cmod_cflags(mod_)), mr0, sb, xa_cmod_utbl(mod_));
     let nfuns = nth(0, rwr);
     let rwchg = nth(1, rwr);
     let mres1 = nth(2, rwr);

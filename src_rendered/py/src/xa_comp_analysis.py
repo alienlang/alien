@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1949 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1951 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -33301,6 +33301,32 @@ def xa_o2_compute_totaltbl_with(mod, mres_tbl):
             else:
                 return xa_o2_total_rounds(viable2, None, 0, funs, ftypes, stypes, globs)
 
+# True iff no declared parameter type in `ptypes` carries a runtime guard: absent or `0` is `any`, and `bool`
+# accepts every value, so the compiled entry checks nothing.
+def xa_o2_ptypes_guard_free_p(ptypes):
+    if (ptypes is None):
+        return True
+    elif ((head(ptypes) is None) or al_equal(head(ptypes), 0) or al_equal(head(ptypes), "bool")):
+        return xa_o2_ptypes_guard_free_p(tail(ptypes))
+    else:
+        return None
+
+# Restricts `totaltbl` to callees whose declared parameters carry no runtime guard. A `--no-typecheck` rewriter
+# runs without a type table, so it cannot match call arguments against parameter guards that every compiled
+# build still emits; a call to a guarded total function stays (its guard may trap) instead of being dropped.
+def xa_o2_total_guard_free(names, totaltbl, ftypes, acc):
+    if (names is None):
+        return acc
+    else:
+        fn = head(names)
+        fhit = xa_sb_get_val(fn, ftypes)
+        keep = (
+            xa_o2_ptypes_guard_free_p((None if (fhit is None) else head(fhit)))
+            if al_truthy(xa_sb_has_p(fn, totaltbl))
+            else None
+        )
+        return xa_o2_total_guard_free(tail(names), totaltbl, ftypes, (xa_sb_put(fn, True, acc) if al_truthy(keep) else acc))
+
 # Recognizes indexed container types (`str`, `vec`, typed numeric vecs, `slice`) tracked by `-O2`
 # bounds-check elimination.
 def xa_o2_bce_ctr_typ_p(tp):
@@ -35212,10 +35238,18 @@ def xa_o2_transform_mod_mres_opts(mod0, mres0, skip_gchk):
     )
     fseed = xa_o2_bshad_fns(names, None)
     totaltbl0 = xa_o2_compute_totaltbl_with(mod, mr0)
+    rw_total = (
+        (
+            lambda tt:
+                xa_o2_total_guard_free(names, totaltbl0, (None if (tt is None) else head(tt)), None)
+        )(xa_cmod_typtbl(mod))
+        if al_truthy(notc)
+        else totaltbl0
+    )
     hasraw = xa_o2_mod_has_raw_struct_p(mod)
     sr0 = xa_o2_noalloc_seed_with(names, funs0, hasraw, mr0, None, None)
     noalloc0 = xa_o2_noalloc_fixpt(tail(sr0), funs0, head(sr0), hasraw)
-    rwr = xa_o2_rw_defuns_par_mres(names, funs0, xa_cmod_xcmglobs(mod), fseed, xa_cmod_trace_fn(mod), (None if al_truthy(notc) else xa_cmod_typtbl(mod)), totaltbl0, noalloc0, xa_cmod_fncaps(mod), hasraw, xa_nth_safe(5, xa_cmod_cflags(mod)), mr0, sb, xa_cmod_utbl(mod))
+    rwr = xa_o2_rw_defuns_par_mres(names, funs0, xa_cmod_xcmglobs(mod), fseed, xa_cmod_trace_fn(mod), (None if al_truthy(notc) else xa_cmod_typtbl(mod)), rw_total, noalloc0, xa_cmod_fncaps(mod), hasraw, xa_nth_safe(5, xa_cmod_cflags(mod)), mr0, sb, xa_cmod_utbl(mod))
     nfuns = nth(0, rwr)
     rwchg = nth(1, rwr)
     mres1 = nth(2, rwr)

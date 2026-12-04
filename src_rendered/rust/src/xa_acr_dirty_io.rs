@@ -5534,7 +5534,14 @@ pub fn xa_acr_selftest_dirty_io() -> Val {
         let opt_rforms = nth(1, vv);
         let opt_sigs = nth(2, vv);
         let stock_raw = xa_air_rt_full_raw_and_lbl_map();
-        let merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw));
+        let merged_sigs = {
+            let __th_1 = xa_acr_merge_map(opt_sigs, nth(2, stock_raw));
+            let __th_2 = xa_sb_put("rt_acr_reactor_ensure", None, __th_1);
+            let __th_3 = xa_sb_put("rt_acr_node_send_remote", vec!["val"], __th_2);
+            let __th_4 = xa_sb_put("rt_acr_node_send_mon_req", vec!["i64"], __th_3);
+            let __th_5 = xa_sb_put("rt_acr_node_send_down_async", None, __th_4);
+            xa_sb_put("rt_acr_node_send_demon_async", None, __th_5)
+        };
         let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "x86-64", merged_sigs);
         let opt_fns = xa_air_l_fix_effects_opts(opt_fns0, true);
         let _asm_ok = xa_acr_check_asm_calls(opt_fns, xa_acr_man_asm_roots(man));

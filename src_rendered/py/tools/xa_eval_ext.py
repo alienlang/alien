@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1035 fns, 0 structs | 142 effectful]
+# [Alien pure view (python) | 1037 fns, 0 structs | 142 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -12582,7 +12582,8 @@ def xae_mac_derived_p(s: str, am: XaeStrSet, i: int, n: int) -> bool:
     else:
         return xae_mac_derived_p(s, am, al_wrap((i + 1)), n)
 
-# Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
+# Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, forged/colliding __mg_ gensyms and values with
+# no source syntax (maps, packed vectors, closures, futures; as the compiler's sandbox walker); returns the gensym map.
 def xae_mac_chk_out_loop(stk: list[Any], args, mid, am, dids: XaeStrList, gm: dict[str, Any]) -> dict[str, Any]:
     if (stk is None):
         return gm
@@ -12620,10 +12621,45 @@ def xae_mac_chk_out_loop(stk: list[Any], args, mid, am, dids: XaeStrList, gm: di
                 return xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids, gm)
             else:
                 return xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm)
+        elif al_truthy(xae_raw_struct_p(x)):
+            return xae_mac_chk_out_loop(cons(xae_raw_struct_inner(x), rem), args, mid, am, dids, gm)
         elif vecp(x):
             return xae_mac_chk_out_loop(xae_push_vec_work(x, al_wrap((al_len(x) - 1)), rem), args, mid, am, dids, gm)
-        else:
+        elif ((x is None) or numberp(x) or f64p(x) or stringp(x)):
             return xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
+        else:
+            return xae_raise(("Macro output cannot contain a value with no source syntax: " + ("#<future>" if al_truthy(xae_futurep(x)) else format_sexp(x))))
+
+# Push each form of a proper or dotted list onto `stk` as `(in-progn . form)` for `xae-mac-chk-progn-defmacro`.
+def xae_mac_tag_forms(xs, in_pg, stk):
+    if pairp(xs):
+        return xae_mac_tag_forms(tail(xs), in_pg, cons(cons(in_pg, head(xs)), stk))
+    elif (xs is None):
+        return stk
+    else:
+        return cons(cons(in_pg, xs), stk)
+
+# Rejects a user `defmacro` inside a top-level or module-level (progn ...), which macro collection never sees, with the
+# compiler's message (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
+def xae_mac_chk_progn_defmacro(stk):
+    if (not pairp(stk)):
+        return True
+    else:
+        it = head(stk)
+        f = tail(it)
+        rem = tail(stk)
+        if (pairp(f) and symbolp(head(f)) and pairp(tail(f))):
+            hn = string_downcase(str(head(f)))
+            if (al_truthy(head(it)) and al_equal(hn, "defmacro")):
+                return xae_raise(("defmacro must be a top-level form, not inside (progn ...): " + format_sexp(head(tail(f)))))
+            elif (al_equal(hn, "module") and pairp(tail(tail(f)))):
+                return xae_mac_chk_progn_defmacro(xae_mac_tag_forms(tail(tail(f)), head(it), rem))
+            elif al_equal(hn, "progn"):
+                return xae_mac_chk_progn_defmacro(xae_mac_tag_forms(tail(f), True, rem))
+            else:
+                return xae_mac_chk_progn_defmacro(rem)
+        else:
+            return xae_mac_chk_progn_defmacro(rem)
 
 # Verifies user source code contains no forbidden __xam_ internal macro symbols.
 def xae_mac_chk_no_xam(stk):
@@ -13372,7 +13408,7 @@ def xae_mac_ret_refinement_p(rawret) -> bool:
     else:
         return None
 
-# Expands top-level forms (splicing progn outputs, rejecting emitted modules, and expanding defs/laws).
+# Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
     if (todo is None):
@@ -13384,6 +13420,8 @@ def xae_mac_exp_top_loop(todo, mmap, mid, tot, menv, acc):
             hn = string_downcase(str(head(f)))
             if al_equal(hn, "module"):
                 return xae_raise("Macro expansion cannot emit (module ...) declarations")
+            elif al_equal(hn, "import"):
+                return xae_raise("Macro expansion cannot emit (import ...) declarations")
             elif al_equal(hn, "defmacro"):
                 if (pairp(tail(f)) and symbolp(head(tail(f))) and (string_downcase(str(head(tail(f)))) in mmap)):
                     return xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, acc)
@@ -15293,6 +15331,7 @@ def xae_smv_program(forms, smap):
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_program(forms0, genv):
     forms = xae_norm_f64_lits(forms0)
+    _pgdm = xae_mac_chk_progn_defmacro(xae_mac_tag_forms(forms, None, None))
     _nxam = (xae_mac_chk_no_xam(forms) if al_truthy(xae_has_defmacro_p(forms)) else True)
     hasmac = xae_has_defmacro_p(forms)
     _pv0 = (xae_pvi_forms(forms) if al_truthy(hasmac) else xae_prevalidate(forms))

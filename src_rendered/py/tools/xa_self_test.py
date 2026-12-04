@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 640 fns, 0 structs | 312 effectful]
-# effects: sys-exec=117, spawn=14, io=2
+# [Alien pure view (python) | 646 fns, 0 structs | 317 effectful]
+# effects: sys-exec=118, spawn=14, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -17842,19 +17842,50 @@ def xat_rg_effective_modes(modes):
 def xat_rg_timeout(secs, argv):
     return cons("/usr/bin/timeout", cons("-k", cons("5", cons(secs, argv))))
 
-# One a64 run: compile with the AArch64 entry the CLI uses for `--target aarch64-linux`, then run under qemu-aarch64.
-# Unlinks bp immediately after execution. Returns nil on success, else an error string.
-# !caps: (!fs !exec)
-def xat_rg_run_a64(comp, qemu, name, lp, bp, exp, cerr, sub):
-    label = ("regress " + name + " [a64]")
-    r = sys_exec(
-        xat_rg_timeout("300", [comp, "--call", "xa-compile-air-a64-to-elf-packed", "--aln-file-arg", lp, "--out-elf", bp]),
-        ""
-    )
+# Compile a case for AArch64 with `entry`; returns (values err runnable), checking a COMPILE-ERROR case's substring.
+# !caps: !exec
+def xat_rg_a64_build(comp, entry, lp, bp, label, cerr, sub):
+    r = sys_exec(xat_rg_timeout("300", [comp, "--call", entry, "--aln-file-arg", lp, "--out-elf", bp]), "")
     comb = (head(tail(r)) + nth(2, r))
-    err = (((label + " expected compile failure containing '" + sub + "' but compilation succeeded") if al_num_eq(head(r), 0) else (None if al_truthy(xat_contains(comb, sub)) else (label + " compile failed without '" + sub + "': " + xat_trunc(comb, 200)))) if al_truthy(cerr) else ((label + " compile failed rc=" + str(head(r)) + ": " + xat_trunc(comb, 200)) if (not al_num_eq(head(r), 0)) else xat_rg_expect_line(xat_rg_timeout("120", [qemu, bp, "--call", "main"]), exp, label)))
+    if al_truthy(cerr):
+        if al_num_eq(head(r), 0):
+            return ((label + " expected compile failure containing '" + sub + "' but compilation succeeded"), None)
+        elif al_truthy(xat_contains(comb, sub)):
+            return (None, None)
+        else:
+            return ((label + " compile failed without '" + sub + "': " + xat_trunc(comb, 200)), None)
+    elif (not al_num_eq(head(r), 0)):
+        return ((label + " compile failed rc=" + str(head(r)) + ": " + xat_trunc(comb, 200)), None)
+    else:
+        return (None, True)
+
+# Run a built AArch64 binary under qemu-aarch64 on the default heap and, when `gc` is set, again on a 64 KiB heap.
+# !caps: !exec
+def xat_rg_a64_exec(qemu, bp, exp, label, gc):
+    e1 = xat_rg_expect_line(xat_rg_timeout("120", [qemu, bp, "--call", "main"]), exp, label)
+    if ((not (e1 is None)) or (not al_truthy(gc))):
+        return e1
+    else:
+        return xat_rg_expect_line(xat_rg_timeout("120", [qemu, bp, "--gc-size", "65536", "--call", "main"]), exp, (label + " GC64K"))
+
+# Build and run one AArch64 optimization tier, unlinking bp afterwards. Returns nil on success, else an error string.
+# !caps: (!fs !exec)
+def xat_rg_run_a64_tier(comp, qemu, entry, label, lp, bp, exp, cerr, sub, gc):
+    e, runnable = xat_rg_a64_build(comp, entry, lp, bp, label, cerr, sub)
+    err = (xat_rg_a64_exec(qemu, bp, exp, label, gc) if ((e is None) and al_truthy(runnable)) else e)
     xat_safe_unlink(bp)
     return err
+
+# One a64 unit: compile with the AArch64 entry the CLI uses for `--target aarch64-linux` and run under qemu-aarch64,
+# mirroring the header's x86-64 modes (`gc64k` adds a 64 KiB heap run, `o2` adds the -O2 entry). Returns nil or an error.
+# !caps: (!fs !exec)
+def xat_rg_run_a64(comp, qemu, name, lp, bp, exp, cerr, sub, modes):
+    gc = xat_rg_has(modes, "gc64k")
+    e1 = xat_rg_run_a64_tier(comp, qemu, "xa-compile-air-a64-to-elf-packed", ("regress " + name + " [a64]"), lp, bp, exp, cerr, sub, gc)
+    if ((not (e1 is None)) or (not al_truthy(xat_rg_has(modes, "o2")))):
+        return e1
+    else:
+        return xat_rg_run_a64_tier(comp, qemu, "xa-compile-air-a64-to-elf-o2", ("regress " + name + " [a64 -O2]"), lp, bp, exp, cerr, sub, gc)
 
 # Print the per-mode log lines of one case.
 # !caps: !io
@@ -17903,13 +17934,16 @@ def xat_sort_strs(xs):
         left, right = xat_sort_strs_split(xs, al_wrap((xat_list_len(xs) // 2)), None)
         return xat_sort_strs_merge(xat_sort_strs(left), xat_sort_strs(right), None)
 
-# Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `a64`, `noa64`).
+# Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `a64`, `noa64`, `notc`).
 def xat_rg_mode_valid(m):
     return (
         al_equal(m, "o1") or
         (
             al_equal(m, "o2") or
-            (al_equal(m, "gc64k") or (al_equal(m, "eval") or (al_equal(m, "a64") or al_equal(m, "noa64"))))
+            (
+                al_equal(m, "gc64k") or
+                (al_equal(m, "eval") or (al_equal(m, "a64") or (al_equal(m, "noa64") or al_equal(m, "notc"))))
+            )
         )
     )
 
@@ -17919,7 +17953,7 @@ def xat_rg_modes_loop(s, acc):
     tok = xat_trim((s if (c < 0) else al_sub(s, 0, c)))
     if (not al_truthy(xat_rg_mode_valid(tok))):
         return cons(
-            ("unknown or empty mode '" + xat_trunc(tok, 40) + "' (valid: o1,o2,gc64k,eval,a64,noa64, lowercase)"),
+            ("unknown or empty mode '" + xat_trunc(tok, 40) + "' (valid: o1,o2,gc64k,eval,a64,noa64,notc, lowercase)"),
             None
         )
     elif (c < 0):
@@ -18018,7 +18052,12 @@ def xat_rg_prepare_loop(files, dir, qemu, specs_rev, bkts):
                     if al_truthy(has_o1)
                     else b3
                 )
-                return xat_rg_prepare_loop(tail(files), dir, qemu, cons(spec, specs_rev), b4)
+                b5 = (
+                    xat_rg_push_bkt(b4, (2 if al_truthy(heavy) else 8), [sym("rg"), (name + ":notc"), sym("notc"), name, lp, exp, cerr, sub, modes])
+                    if al_truthy(xat_rg_has(modes, "notc"))
+                    else b4
+                )
+                return xat_rg_prepare_loop(tail(files), dir, qemu, cons(spec, specs_rev), b5)
 
 # Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu).
 # !caps: (!fs !exec)
@@ -18114,6 +18153,58 @@ def xat_rg_exec_o2(dm, comp, td, name, lp, exp, cerr, sub):
     xat_safe_unlink(b2)
     return ([cons("o2", xat_rg_note_line(name, "O2", e2))], dmh)
 
+# Compile a value case with `--no-typecheck` through compiler `entry`, run it (under `runner`, e.g. qemu-aarch64,
+# when non-empty) and, when `gc` is set, again on a 64 KiB heap; unlinks `bp`. Returns nil or an error string.
+# !caps: (!fs !exec)
+def xat_rg_notc_tier(comp, runner, entry, label, lp, bp, exp, gc):
+    r = sys_exec(
+        xat_rg_timeout("300", [comp, "--call", entry, "--aln-file-arg", lp, "--out-elf", bp, "--no-typecheck"]),
+        ""
+    )
+    pre = ([bp] if al_equal(runner, "") else [runner, bp])
+    err = (
+        (label + " compile failed rc=" + str(head(r)) + ": " + xat_trunc((head(tail(r)) + nth(2, r)), 200))
+        if (not al_num_eq(head(r), 0))
+        else (
+            lambda e1:
+                (
+                    e1
+                    if ((not (e1 is None)) or (not al_truthy(gc)))
+                    else xat_rg_expect_line(xat_rg_timeout("120", append(pre, ["--gc-size", "65536", "--call", "main"])), exp, (label + " GC64K"))
+                )
+        )(xat_rg_expect_line(xat_rg_timeout("120", append(pre, ["--call", "main"])), exp, label))
+    )
+    xat_safe_unlink(bp)
+    return err
+
+# The notc unit reruns a value case with `--no-typecheck`, which skips static checking but keeps every runtime
+# guard: x86-64 -O1 and -O2, then AArch64 -O1 and -O2 under qemu-aarch64 when present (`gc64k` in the header also
+# runs each -O1 binary on a 64 KiB heap). Returns nil or the first error string.
+# !caps: (!fs !exec)
+def xat_rg_exec_notc(comp, qemu, td, name, lp, exp, cerr, modes):
+    gc = xat_rg_has(modes, "gc64k")
+    bp = xat_path_join(td, ("rg_" + name + "_notc"))
+    lbl = ("regress " + name + " [notc")
+    e1 = (
+        (lbl + "]: notc needs a value case (--no-typecheck turns static type errors into runtime traps)")
+        if al_truthy(cerr)
+        else xat_rg_notc_tier(comp, "", "xa-compile-air-m4b-elf-packed", (lbl + " -O1]"), lp, bp, exp, gc)
+    )
+    e2 = (
+        e1
+        if (not (e1 is None))
+        else xat_rg_notc_tier(comp, "", "xa-compile-air-m4b-elf-o2", (lbl + " -O2]"), lp, bp, exp, None)
+    )
+    e3 = (
+        e2
+        if ((not (e2 is None)) or al_equal(qemu, ""))
+        else xat_rg_notc_tier(comp, qemu, "xa-compile-air-a64-to-elf-packed", (lbl + " a64 -O1]"), lp, bp, exp, gc)
+    )
+    if ((not (e3 is None)) or al_equal(qemu, "")):
+        return e3
+    else:
+        return xat_rg_notc_tier(comp, qemu, "xa-compile-air-a64-to-elf-o2", (lbl + " a64 -O2]"), lp, bp, exp, None)
+
 # Return true when a regression work unit (`'o1` or `'o2`) benefits from a warm x86-64 compiler daemon.
 def xat_rg_unit_needs_dm_p(unit):
     k = al_at(unit, 2)
@@ -18137,8 +18228,18 @@ def xat_rg_exec_unit(dm, comp, eval_bin, qemu, td, unit):
     elif al_eq(kind, sym("o2")):
         ps, h = xat_rg_exec_o2(dm, comp, td, name, lp, exp, cerr, sub)
         return cons(ps, h)
+    elif al_eq(kind, sym("notc")):
+        return cons(
+            [
+                cons(
+                    "notc",
+                    xat_rg_note_line(name, "notc", xat_rg_exec_notc(comp, qemu, td, name, lp, exp, cerr, modes))
+                )
+            ],
+            al_bool((not (dm is None)))
+        )
     else:
-        e = xat_rg_run_a64(comp, qemu, name, lp, xat_path_join(td, ("rg_" + name + "_a64")), exp, cerr, sub)
+        e = xat_rg_run_a64(comp, qemu, name, lp, xat_path_join(td, ("rg_" + name + "_a64")), exp, cerr, sub, modes)
         return cons([cons("a64", xat_rg_note_line(name, "a64", e))], al_bool((not (dm is None))))
 
 # Record per-mode `(mode . result)` pairs from a completed regression unit into `res-map` keyed by `<name>:<mode>`.
@@ -18163,6 +18264,8 @@ def xat_rg_unit_fail_pairs(unit, msg):
             return b
     elif al_eq(kind, sym("o2")):
         return [cons("o2", cons(msg, None))]
+    elif al_eq(kind, sym("notc")):
+        return [cons("notc", cons(msg, None))]
     else:
         return [cons("a64", cons(msg, None))]
 
@@ -18277,11 +18380,12 @@ def xat_rg_pool_loop(rem_jobs, pending, alive, res_map, active):
         else:
             return xat_rg_pool_loop(rem_jobs, pending, alive, res_map, active)
 
-# Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, then `a64` when qemu-aarch64 is
-# present) for deterministic result reporting.
+# Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, `notc`, then `a64` when
+# qemu-aarch64 is present) for deterministic result reporting.
 def xat_rg_display_modes(modes, qemu):
     tail_2 = (["a64"] if (al_truthy(xat_rg_has(modes, "a64")) and (not al_equal(qemu, ""))) else None)
-    a = (cons("eval", tail_2) if al_truthy(xat_rg_has(modes, "eval")) else tail_2)
+    n = (cons("notc", tail_2) if al_truthy(xat_rg_has(modes, "notc")) else tail_2)
+    a = (cons("eval", n) if al_truthy(xat_rg_has(modes, "eval")) else n)
     b = (cons("gc64k", a) if al_truthy(xat_rg_has(modes, "gc64k")) else a)
     c = (cons("o2", b) if al_truthy(xat_rg_has(modes, "o2")) else b)
     if al_truthy(xat_rg_has(modes, "o1")):
@@ -18324,12 +18428,26 @@ def xat_rg_finish_specs(specs, res_map, qemu, npass, errs):
             else:
                 return xat_rg_finish_specs(tail(specs), res_map, qemu, npass, (errs + ("" if al_equal(errs, "") else "\n") + e))
 
+# True iff any prepared regression case lists the `notc` mode (whose AArch64 builds need qemu-aarch64).
+def xat_rg_any_notc_p(specs):
+    if (specs is None):
+        return None
+    elif al_truthy(xat_rg_has(al_at(head(specs), 3), "notc")):
+        return True
+    else:
+        return xat_rg_any_notc_p(tail(specs))
+
 # Aggregate Phase 23 results in deterministic sorted order, printing [SKIP] / lines / [PASS].
 # !caps: (!io !fs)
 def xat_rg_aggregate(prep, res_map, td, t0):
     specs = al_at(prep, 1)
     qemu = al_at(prep, 3)
     _qsk = (xat_skip("qemu-aarch64", "regress a64", td) if al_equal(qemu, "") else None)
+    _nsk = (
+        xat_skip("qemu-aarch64", "regress notc a64", td)
+        if (al_equal(qemu, "") and al_truthy(xat_rg_any_notc_p(specs)))
+        else None
+    )
     res = xat_rg_finish_specs(specs, res_map, qemu, 0, "")
     n = head(res)
     errs = nth(1, res)
@@ -18338,7 +18456,7 @@ def xat_rg_aggregate(prep, res_map, td, t0):
     elif al_num_eq(n, 0):
         return "Regress: 0 cases passed"
     else:
-        print(("  [PASS] Regress (" + str(xat_ms_since(t0)) + " ms): " + str(n) + " tests/regress cases (-O1/-O2/GC64K/eval + a64 per header) OK"))
+        print(("  [PASS] Regress (" + str(xat_ms_since(t0)) + " ms): " + str(n) + " tests/regress cases (-O1/-O2/GC64K/eval + a64/notc per header) OK"))
         return None
 
 # Phase 23: run the `tests/regress/` corpus (sequentially or in parallel) across -O1, -O2, GC64K, eval and a64 modes.

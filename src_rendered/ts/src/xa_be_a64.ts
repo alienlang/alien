@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 847 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 859 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -34113,6 +34113,386 @@ export function xaBeA64Cmp0TstSelftest(): unknown {
   }
 }
 
+/** Add one write to each of `k` consecutive 8-byte frame slots starting at offset `off` in the write-count map `m`. */
+export function xaBeA64R11NilBump(m: unknown, off: unknown, k: unknown): unknown {
+  if ((k <= 0n)) {
+    return m;
+  } else {
+    const c = m.get(off);
+    return xaBeA64R11NilBump(mapPut(m, off, ((c === null) ? 1n : al_wrap((c + 1n)))), al_wrap((off + 8n)), al_wrap((k - 1n)));
+  }
+}
+
+/**
+ * Record the slots one entry nil-init store writes, tracking the `x17 = x29 - k` base of large offsets; returns
+ * `(cons m x17)`, or nil for a form, register or out-of-range immediate the prologue must never emit.
+ */
+export function xaBeA64R11NilMark(ins: unknown, m: unknown, x17: unknown): unknown {
+  const op = head(ins);
+  if ((al_eq(op, sym("stur-x")) &&
+    al_equal(nth(1n, ins), 16n) &&
+    al_equal(nth(2n, ins), 29n) &&
+    (nth(3n, ins) >= -256n) &&
+    (nth(3n, ins) <= 255n))) {
+    return cons(xaBeA64R11NilBump(m, nth(3n, ins), 1n), x17);
+  } else if ((al_eq(op, sym("stp-off")) &&
+    al_equal(nth(1n, ins), 16n) &&
+    al_equal(nth(2n, ins), 16n) &&
+    al_equal(nth(3n, ins), 29n) &&
+    (nth(4n, ins) >= -64n) &&
+    (nth(4n, ins) <= 63n))) {
+    return cons(xaBeA64R11NilBump(m, al_wrap((nth(4n, ins) * 8n)), 2n), x17);
+  } else if ((al_eq(op, sym("stp-q-off")) &&
+    al_equal(nth(1n, ins), 31n) &&
+    al_equal(nth(2n, ins), 31n) &&
+    al_equal(nth(3n, ins), 29n) &&
+    (nth(4n, ins) >= -64n) &&
+    (nth(4n, ins) <= 63n))) {
+    return cons(xaBeA64R11NilBump(m, al_wrap((nth(4n, ins) * 16n)), 4n), x17);
+  } else if ((al_eq(op, sym("sub-i")) && al_equal(nth(1n, ins), 17n) && al_equal(nth(2n, ins), 29n))) {
+    return cons(m, al_wrap((0n - nth(3n, ins))));
+  } else if ((al_eq(op, sym("str-x")) &&
+    al_equal(nth(1n, ins), 16n) &&
+    al_equal(nth(2n, ins), 17n) &&
+    (!(x17 === null)))) {
+    return cons(xaBeA64R11NilBump(m, al_wrap((x17 + nth(3n, ins))), 1n), x17);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Walk emitted nil-init instructions in order, requiring the nil broadcast before any vector pair store.
+ * Returns the slot write-count map, or nil when any instruction is rejected.
+ */
+export function xaBeA64R11NilWalk(xs: unknown, m: unknown, x17: unknown, dup: unknown): unknown {
+  if ((xs === null)) {
+    return m;
+  } else if (al_equal(head(xs), [sym("v-dup-gpr"), sym("d2"), 31n, 16n])) {
+    return xaBeA64R11NilWalk(tail(xs), m, x17, true);
+  } else if ((al_eq(head(head(xs)), sym("stp-q-off")) && (!al_truthy(dup)))) {
+    return null;
+  } else {
+    const r = xaBeA64R11NilMark(head(xs), m, x17);
+    if ((r === null)) {
+      return null;
+    } else {
+      return xaBeA64R11NilWalk(tail(xs), head(r), tail(r), dup);
+    }
+  }
+}
+
+/** True when counted slots `idx..lim-1` each have exactly one write in `m`. */
+export function xaBeA64R11NilOnceP(m: unknown, idx: unknown, lim: unknown): unknown {
+  if ((idx >= lim)) {
+    return true;
+  } else if (al_equal(m.get(xaBeA64GcSlotOff(idx)), 1n)) {
+    return xaBeA64R11NilOnceP(m, al_wrap((idx + 1n)), lim);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when nil initialization of slots `idx..lim-1` writes each slot once and nothing else: no `N % 4` tail is
+ * missed and no store lands past the counted frame.
+ */
+export function xaBeA64R11NilExactP(idx: unknown, lim: unknown): unknown {
+  const m = xaBeA64R11NilWalk(reverse(nth(0n, xaBeA64InitNilSlots(idx, lim, [null, null, null]))), new Map(), null, null);
+  return (
+    (!(m === null))
+      ? ((al_len(m) === al_wrap((lim - idx))) ? xaBeA64R11NilOnceP(m, idx, lim) : null)
+      : null
+  );
+}
+
+/** Check every root-slot start `idx..9` against every frame size from `lim` through 140 (past the 127-slot imm7 edge). */
+export function xaBeA64R11NilSweep(idx: unknown, lim: unknown): unknown {
+  if ((idx > 9n)) {
+    return true;
+  } else if ((lim > 140n)) {
+    return xaBeA64R11NilSweep(al_wrap((idx + 1n)), al_wrap((idx + 1n)));
+  } else if (al_truthy(xaBeA64R11NilExactP(idx, lim))) {
+    return xaBeA64R11NilSweep(idx, al_wrap((lim + 1n)));
+  } else {
+    return null;
+  }
+}
+
+/** Build `n` placeholder instructions so latch-search bounds can be exercised. */
+export function xaBeA64R11Nops(n: unknown, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaBeA64R11Nops(al_wrap((n - 1n)), cons([sym("nop")], acc));
+  }
+}
+
+/**
+ * Exercise branch-to-select acceptance for every arm form and each rejection guard (al/nv, cbz, non-unit or SP
+ * adds, shifted or wide constants, SP destinations and arms longer than one instruction).
+ */
+export function xaBeA64R11SelectEdgeP(): unknown {
+  const j = [[sym("lbl"), 12n]];
+  return (
+    al_equal(xaBeA64PeepBranchSelect([sym("bcond"), "lt", 12n], cons([sym("mov-rr"), 3n, 4n], j), 12n), [sym("csel"), 3n, 3n, 4n, "lt"]) &&
+    (
+      al_equal(xaBeA64PeepBranchSelect([sym("bcond"), "hi", 12n], cons([sym("neg-r"), 3n, 4n], j), 12n), [sym("csneg"), 3n, 3n, 4n, "hi"]) &&
+      (
+        al_equal(xaBeA64PeepBranchSelect([sym("bcond"), "vs", 12n], cons([sym("mvn-r"), 3n, 3n], j), 12n), [sym("csinv"), 3n, 3n, 3n, "vs"]) &&
+        (
+          al_equal(xaBeA64PeepBranchSelect([sym("bcond"), "mi", 12n], cons([sym("movz"), 5n, 0n, 0n], j), 12n), [sym("csel"), 5n, 5n, 31n, "mi"]) &&
+          (
+            al_equal(xaBeA64PeepBranchSelect([sym("bcond"), "pl", 12n], cons([sym("movz"), 5n, 1n, 0n], j), 12n), [sym("csinc"), 5n, 5n, 31n, "pl"]) &&
+            (
+              al_equal(xaBeA64PeepBranchSelect([sym("bcond"), "ne", 12n], [[sym("mov-rr"), 3n, 4n], [sym("lbl"), 13n], [sym("lbl"), 12n]], 12n), [sym("csel"), 3n, 3n, 4n, "ne"]) &&
+              (
+                al_bool((xaBeA64PeepBranchSelect([sym("bcond"), "al", 12n], cons([sym("mov-rr"), 3n, 4n], j), 12n) === null)) &&
+                (
+                  al_bool((xaBeA64PeepBranchSelect([sym("bcond"), "nv", 12n], cons([sym("mov-rr"), 3n, 4n], j), 12n) === null)) &&
+                  (
+                    al_bool((xaBeA64PeepBranchSelect([sym("cbz"), 3n, 12n], cons([sym("mov-rr"), 3n, 4n], j), 12n) === null)) &&
+                    (
+                      al_bool((xaBeA64PeepBranchSelect([sym("bcond"), "eq", 12n], cons([sym("add-i"), 3n, 4n, 2n], j), 12n) === null)) &&
+                      (
+                        al_bool((xaBeA64PeepBranchSelect([sym("bcond"), "eq", 12n], cons([sym("add-i"), 3n, 31n, 1n], j), 12n) === null)) &&
+                        (
+                          al_bool((xaBeA64PeepBranchSelect([sym("bcond"), "eq", 12n], cons([sym("mov-rr"), 31n, 4n], j), 12n) === null)) &&
+                          (
+                            al_bool((xaBeA64PeepBranchSelect([sym("bcond"), "eq", 12n], cons([sym("movz"), 3n, 1n, 1n], j), 12n) === null)) &&
+                            (
+                              al_bool((xaBeA64PeepBranchSelect([sym("bcond"), "eq", 12n], cons([sym("movz"), 3n, 2n, 0n], j), 12n) === null)) &&
+                              (
+                                al_bool((xaBeA64PeepBranchSelect([sym("bcond"), "eq", 12n], cons([sym("movn"), 3n, 1n, 0n], j), 12n) === null)) &&
+                                (
+                                  al_bool((xaBeA64PeepBranchSelect([sym("bcond"), "eq", 12n], cons([sym("sub-i"), 3n, 4n, 1n], j), 12n) === null)) &&
+                                  al_bool((xaBeA64PeepBranchSelect([sym("bcond"), "eq", 12n], [[sym("mov-rr"), 3n, 4n], [sym("add-i"), 3n, 3n, 1n], [sym("lbl"), 12n]], 12n) === null))
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Exercise loop rotation for cbz tests and terminator predecessors, and its al, compare-fuel, foreign-label,
+ * latch-adjacency and latch-distance guards.
+ */
+export function xaBeA64R11RotateEdgeP(): unknown {
+  const cbzIr = [
+    [sym("lbl"), "f"],
+    [sym("movz"), 0n, 3n, 0n],
+    [sym("lbl"), 10n],
+    [sym("cbz"), 0n, 12n],
+    [sym("lbl"), 11n],
+    [sym("sub-i"), 0n, 0n, 1n],
+    [sym("b"), 10n],
+    [sym("lbl"), 12n],
+    [sym("ret")]
+  ];
+  const cbzOut = [
+    [sym("lbl"), "f"],
+    [sym("movz"), 0n, 3n, 0n],
+    [sym("b"), 10n],
+    [sym("lbl"), 11n],
+    [sym("sub-i"), 0n, 0n, 1n],
+    [sym("lbl"), 10n],
+    [sym("cbnz"), 0n, 11n],
+    [sym("lbl"), 12n],
+    [sym("ret")]
+  ];
+  const retIr = [
+    [sym("lbl"), "f"],
+    [sym("ret")],
+    [sym("lbl"), 10n],
+    [sym("cmp-i"), 0n, 3n],
+    [sym("bcond"), "ge", 12n],
+    [sym("lbl"), 11n],
+    [sym("add-i"), 0n, 0n, 1n],
+    [sym("b"), 10n],
+    [sym("lbl"), 12n],
+    [sym("ret")]
+  ];
+  const retOut = [
+    [sym("lbl"), "f"],
+    [sym("ret")],
+    [sym("lbl"), 11n],
+    [sym("add-i"), 0n, 0n, 1n],
+    [sym("lbl"), 10n],
+    [sym("cmp-i"), 0n, 3n],
+    [sym("bcond"), "lt", 11n],
+    [sym("lbl"), 12n],
+    [sym("ret")]
+  ];
+  const alIr = [
+    [sym("lbl"), "f"],
+    [sym("lbl"), 10n],
+    [sym("cmp-i"), 0n, 3n],
+    [sym("bcond"), "al", 12n],
+    [sym("lbl"), 11n],
+    [sym("add-i"), 0n, 0n, 1n],
+    [sym("b"), 10n],
+    [sym("lbl"), 12n],
+    [sym("ret")]
+  ];
+  const fuelIr = [
+    [sym("lbl"), "f"],
+    [sym("lbl"), 10n],
+    [sym("cmp-i"), 0n, 3n],
+    [sym("cmp-i"), 1n, 3n],
+    [sym("tst-r"), 0n, 1n],
+    [sym("bcond"), "ge", 12n],
+    [sym("lbl"), 11n],
+    [sym("b"), 10n],
+    [sym("lbl"), 12n],
+    [sym("ret")]
+  ];
+  const extIr = [
+    [sym("lbl"), "f"],
+    [sym("lbl"), 10n],
+    [sym("cmp-i"), 0n, 3n],
+    [sym("bcond"), "ge", 12n],
+    [sym("lbl"), 11n],
+    [sym("lbl"), "g"],
+    [sym("b"), 10n],
+    [sym("lbl"), 12n],
+    [sym("ret")]
+  ];
+  const gapIr = [
+    [sym("lbl"), "f"],
+    [sym("lbl"), 10n],
+    [sym("cmp-i"), 0n, 3n],
+    [sym("bcond"), "ge", 12n],
+    [sym("lbl"), 11n],
+    [sym("b"), 10n],
+    [sym("nop")],
+    [sym("lbl"), 12n],
+    [sym("ret")]
+  ];
+  const farIr = cons(
+    [sym("lbl"), "f"],
+    cons(
+      [sym("lbl"), 10n],
+      cons(
+        [sym("cbz"), 0n, 12n],
+        cons([sym("lbl"), 11n], xaBeA64R11Nops(96n, [[sym("b"), 10n], [sym("lbl"), 12n], [sym("ret")]]))
+      )
+    )
+  );
+  return (
+    al_equal(xaBeA64PeepRotateLoops(cbzIr, null), cbzOut) &&
+    (
+      al_equal(xaBeA64PeepRotateLoops(retIr, null), retOut) &&
+      (
+        al_equal(xaBeA64PeepRotateLoops(alIr, null), alIr) &&
+        (
+          al_equal(xaBeA64PeepRotateLoops(fuelIr, null), fuelIr) &&
+          (
+            al_equal(xaBeA64PeepRotateLoops(extIr, null), extIr) &&
+            (
+              al_equal(xaBeA64PeepRotateLoops(gapIr, null), gapIr) &&
+              al_equal(xaBeA64PeepRotateLoops(farIr, null), farIr)
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Exercise address folding across an independent load against aliasing middles (writes to an address component,
+ * index reads of the temporary, stores), a stored address, nonzero displacements and a shift/width mismatch.
+ */
+export function xaBeA64R11AddrEdgeP(): unknown {
+  const adr = [sym("add-r"), 13n, 8n, 12n];
+  const mem = [sym("ldur-x"), 15n, 13n, 0n];
+  return (
+    al_equal(xaBeA64PeepBwdFoldAddrMiddle(adr, [sym("ldur-x"), 14n, 9n, 8n], mem, 0n), [sym("ldr-rx"), 15n, 8n, 12n, 0n]) &&
+    (
+      al_bool((xaBeA64PeepBwdFoldAddrMiddle(adr, [sym("ldur-x"), 12n, 9n, 8n], mem, 0n) === null)) &&
+      (
+        al_bool((xaBeA64PeepBwdFoldAddrMiddle(adr, [sym("ldur-x"), 13n, 9n, 8n], mem, 0n) === null)) &&
+        (
+          al_bool((xaBeA64PeepBwdFoldAddrMiddle(adr, [sym("ldr-rx"), 14n, 9n, 13n, 1n], mem, 0n) === null)) &&
+          (
+            al_bool((xaBeA64PeepBwdFoldAddrMiddle(adr, [sym("str-x"), 14n, 9n, 8n], mem, 0n) === null)) &&
+            (
+              al_bool((xaBeA64PeepBwdFoldAddrMiddle(adr, [sym("ldur-x"), 14n, 9n, 8n], [sym("stur-x"), 13n, 13n, 0n], 0n) === null)) &&
+              (
+                al_bool((xaBeA64PeepBwdFoldAddrMiddle(adr, [sym("ldur-x"), 14n, 9n, 8n], [sym("ldur-x"), 15n, 13n, 8n], 0n) === null)) &&
+                al_bool((xaBeA64PeepBwdFoldAddrMiddle([sym("add-r-lsl"), 13n, 8n, 12n, 2n], [sym("ldur-x"), 14n, 9n, 8n], mem, 0n) === null))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Exercise adjacent frame reload removal against register, width, pair-slot, header-word and alloca-floor mismatches. */
+export function xaBeA64R11ReloadEdgeP(): unknown {
+  const keep = [
+    [sym("stur-x"), 0n, 29n, -24n],
+    [sym("ldur-x"), 1n, 29n, -24n],
+    [sym("stur-w"), 2n, 29n, -32n],
+    [sym("ldur-x"), 2n, 29n, -32n],
+    [sym("stp-off"), 3n, 4n, 29n, -6n],
+    [sym("ldur-x"), 3n, 29n, -40n],
+    [sym("stur-x"), 5n, 29n, -8n],
+    [sym("ldur-x"), 5n, 29n, -8n],
+    [sym("stur-x"), 6n, 29n, -72n],
+    [sym("ldur-x"), 6n, 29n, -72n],
+    [sym("ret")]
+  ];
+  const drop = [
+    [sym("stp-off"), 3n, 3n, 29n, -6n],
+    [sym("ldur-x"), 3n, 29n, -40n],
+    [sym("ldur-x"), 3n, 29n, -48n],
+    [sym("ret")]
+  ];
+  return (
+    al_equal(xaBeA64PeepFinalReloads(keep, -64n, null), keep) &&
+    al_equal(xaBeA64PeepFinalReloads(drop, -64n, null), [[sym("stp-off"), 3n, 3n, 29n, -6n], [sym("ret")]])
+  );
+}
+
+/** Exhaustive and edge-case checks for the R5 late peepholes; returns the name of the first failing family, or nil. */
+export function xaBeA64R11PeepEdgeSelftest(): unknown {
+  if ((!(al_truthy(xaBeA64R11NilSweep(0n, 0n))))) {
+    return "nil-init sweep";
+  } else if ((!(al_truthy(xaBeA64R11NilExactP(0n, 257n)) &&
+    al_truthy(xaBeA64R11NilExactP(3n, 300n)) &&
+    al_truthy(xaBeA64R11NilExactP(119n, 127n)) &&
+    al_truthy(xaBeA64R11NilExactP(122n, 140n)) &&
+    al_truthy(xaBeA64R11NilExactP(126n, 131n)) &&
+    al_truthy(xaBeA64R11NilExactP(127n, 135n))))) {
+    return "nil-init edges";
+  } else if ((!al_truthy(xaBeA64R11SelectEdgeP()))) {
+    return "branch-select";
+  } else if ((!al_truthy(xaBeA64R11RotateEdgeP()))) {
+    return "loop rotation";
+  } else if ((!al_truthy(xaBeA64R11AddrEdgeP()))) {
+    return "address folding";
+  } else if ((!al_truthy(xaBeA64R11ReloadEdgeP()))) {
+    return "frame reloads";
+  } else {
+    return null;
+  }
+}
+
 /**
  * Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
  * full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
@@ -34125,6 +34505,12 @@ export function xaBeA64Selftest(): unknown {
       : (() => { throw new Error("a64 R5 local peephole selftest failed"); })()
   );
   const _cmp0TstCheck = xaBeA64Cmp0TstSelftest();
+  const _r11PeepFail = xaBeA64R11PeepEdgeSelftest();
+  const _r11PeepCheck = (
+    (_r11PeepFail === null)
+      ? true
+      : (() => { throw new Error(("a64 R11 peephole edge selftest failed: " + _r11PeepFail)); })()
+  );
   const wRet = xaBeA64InstWord([sym("ret")], 4194480n, null);
   const wSvc = xaBeA64InstWord([sym("svc"), 0n], 4194480n, null);
   const wCmpAsr63 = xaBeA64InstWord([sym("cmp-r-asr63"), 16n, 0n], 4194480n, null);
