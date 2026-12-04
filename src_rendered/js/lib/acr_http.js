@@ -956,22 +956,25 @@ function acr_http__parseHeadersLoop(raw, pos, n, acc, dups, ndups, strict) {
 }
 
 /**
- * Recognizes the dominant two-header keep-alive request shape while validating its only dynamic
- * field. Returns canonical header keys/values without generic map growth or lowercase allocations.
+ * Recognizes the dominant two-header keep-alive request shape. Trim Host identically to the general
+ * parser; the exact Connection line proves there are no body-framing fields or close tokens.
  */
 // local
 /** @param {string} raw @param {bigint} pos @param {bigint} n @returns {(ReadonlyMap<string, string> | null)} */
 function acr_http__parseCommonRequestHeaders(raw, pos, n) {
-  const hostEol = stringFind(raw, "\r\n", pos);
-  if (((hostEol < al_wrap((pos + 6n))) || (!(al_truthy(stringEqAt(raw, pos, "Host: ")))))) {
+  if ((!(al_truthy(stringEqAt(raw, pos, "Host: "))))) {
     return null;
   } else {
+    const valueStart = al_wrap((pos + 6n));
+    const hostEol = stringFind(raw, "\r\n", valueStart);
     const connPos = al_wrap((hostEol + 2n));
-    const connLen = 22n;
-    if (((n === al_wrap((connPos + connLen))) &&
+    if (((hostEol >= valueStart) &&
+      (n === al_wrap((connPos + 22n))) &&
       al_truthy(stringEqAt(raw, connPos, "Connection: keep-alive")) &&
-      al_truthy(acr_http__noCtlLoop(raw, al_wrap((pos + 6n)), hostEol)))) {
-      return new Map([["host", al_sub(raw, al_wrap((pos + 6n)), hostEol)], ["connection", "keep-alive"]]);
+      al_truthy(acr_http__noCtlLoop(raw, valueStart, hostEol)))) {
+      const lo = acr_http__trimLeftIdx(raw, valueStart, hostEol);
+      const hi = acr_http__trimRightIdx(raw, lo, hostEol);
+      return new Map([["host", ((lo === hi) ? "" : al_sub(raw, lo, hi))], ["connection", "keep-alive"]]);
     } else {
       return null;
     }
@@ -1685,9 +1688,8 @@ function acr_http__formatCookiesLoop(ks, cookies0, acc) {
 }
 
 /**
- * Serializes a headers map into reversed "Name: Value\r\n" chunks, one line per cookie for a Set-Cookie list,
- * and returns #(chunks has-cl has-conn has-te has-host). drop-cl / drop-te omit Content-Length /
- * Transfer-Encoding fields (names compared OWS-trimmed) of a message whose framing the caller writes itself.
+ * Emit only valid field names, and use the same OWS-trimmed spelling for wire output and framing.
+ * Return #(chunks has-cl has-conn has-te has-host), with at most one caller-supplied Content-Length.
  */
 // local
 /** @template K, U @param {ReadonlyMap<K, U>} hdrs @param {readonly K[]} keys @param {readonly string[]} acc @param {boolean} hasCl @param {boolean} hasConn @param {boolean} hasTe @param {boolean} hasHost @param {boolean} dropCl @param {boolean} dropTe @returns {AcrHttp__HdrState} */
@@ -1696,42 +1698,31 @@ function acr_http__formatHeadersTracked(hdrs, keys, acc, hasCl, hasConn, hasTe, 
     return [acc, hasCl, hasConn, hasTe, hasHost];
   } else {
     const k0 = head(keys);
-    const ks = acr_http__sanitizeHdrStr(String(k0));
-    const v = ((0n === 1n) ? sym("v") : hdrs.get(k0));
-    const klen = al_len(ks);
-    const kt = acr_http__trimOws(ks);
-    const ktlen = al_len(kt);
-    if (((al_truthy(dropCl) &&
-        (ktlen === 14n) &&
-        al_truthy(acr_http__eqCiSliceP(kt, 0n, 14n, "content-length"))) ||
-      (al_truthy(dropTe) &&
-        (ktlen === 17n) &&
-        al_truthy(acr_http__eqCiSliceP(kt, 0n, 17n, "transfer-encoding"))))) {
+    const name = acr_http__trimOws(String(k0));
+    const n = al_len(name);
+    const cl = ((n === 14n) ? acr_http__eqCiSliceP(name, 0n, 14n, "content-length") : null);
+    const te = ((n === 17n) ? acr_http__eqCiSliceP(name, 0n, 17n, "transfer-encoding") : null);
+    if (((al_truthy(cl) && (al_truthy(dropCl) || al_truthy(hasCl))) ||
+      (al_truthy(te) && al_truthy(dropTe)) ||
+      (!(al_truthy(acr_http__tokenRangeP(name, 0n, n)))))) {
       return acr_http__formatHeadersTracked(hdrs, tail(keys), acc, hasCl, hasConn, hasTe, hasHost, dropCl, dropTe);
     } else {
+      const v = ((0n === 1n) ? sym("v") : hdrs.get(k0));
       const lines = (
-        ((klen === 10n) &&
-          al_truthy(acr_http__eqCiSliceP(ks, 0n, 10n, "set-cookie")) &&
+        ((n === 10n) &&
+          al_truthy(acr_http__eqCiSliceP(name, 0n, 10n, "set-cookie")) &&
           ((v === null) || pairp(v)))
-          ? acr_http__formatCookiesLoop(ks, v, acc)
-          : cons((ks + ": " + acr_http__sanitizeHdrStr(String(v)) + "\r\n"), acc)
+          ? acr_http__formatCookiesLoop(name, v, acc)
+          : cons((name + ": " + acr_http__sanitizeHdrStr(String(v)) + "\r\n"), acc)
       );
-      return acr_http__formatHeadersTracked(hdrs, tail(keys), lines, (
-        al_truthy(hasCl)
-          ? hasCl
-          : ((klen === 14n) ? acr_http__eqCiSliceP(ks, 0n, 14n, "content-length") : null)
-      ), (
+      return acr_http__formatHeadersTracked(hdrs, tail(keys), lines, (al_truthy(hasCl) ? hasCl : cl), (
         al_truthy(hasConn)
           ? hasConn
-          : ((klen === 10n) ? acr_http__eqCiSliceP(ks, 0n, 10n, "connection") : null)
-      ), (
-        al_truthy(hasTe)
-          ? hasTe
-          : ((klen === 17n) ? acr_http__eqCiSliceP(ks, 0n, 17n, "transfer-encoding") : null)
-      ), (
+          : ((n === 10n) ? acr_http__eqCiSliceP(name, 0n, 10n, "connection") : null)
+      ), (al_truthy(hasTe) ? hasTe : te), (
         al_truthy(hasHost)
           ? hasHost
-          : ((klen === 4n) ? acr_http__eqCiSliceP(ks, 0n, 4n, "host") : null)
+          : ((n === 4n) ? acr_http__eqCiSliceP(name, 0n, 4n, "host") : null)
       ), dropCl, dropTe);
     }
   }
@@ -1770,9 +1761,9 @@ function acr_http__headersCloseLoop(hdrs, keys) {
     return null;
   } else {
     const k0 = head(keys);
-    const ks = acr_http__sanitizeHdrStr(String(k0));
-    if (((al_len(ks) === 10n) &&
-      al_truthy(acr_http__eqCiSliceP(ks, 0n, 10n, "connection")) &&
+    const name = acr_http__trimOws(String(k0));
+    if (((al_len(name) === 10n) &&
+      al_truthy(acr_http__eqCiSliceP(name, 0n, 10n, "connection")) &&
       al_truthy(acr_http__headerHasTokenCiP(acr_http__sanitizeHdrStr(String(hdrs.get(k0))), "close")))) {
       return true;
     } else {
@@ -1838,10 +1829,9 @@ function acr_http__formatHttpResponseWire(resp0, keepAlive, headP) {
       return (statusLine + "content-type: " + acr_http__sanitizeHdrStr(ct) + "\r\n" + clLine + connHdr + body);
     }
   } else {
-    const keepCl = (
-      al_truthy(headP)
-        ? headP
-        : (numberp(status) && (al_bool((!f64p(status))) && al_bool((status === 304n))))
+    const keepCl = al_or(
+      (al_truthy(headP) ? al_bool((!al_truthy(noBody))) : null),
+      () => (numberp(status) && (al_bool((!f64p(status))) && al_bool((status === 304n))))
     );
     const ft = acr_http__formatHeadersTracked(hdrs, mapKeys(hdrs), [statusLine], null, null, null, null, al_bool((!al_truthy(keepCl))), true);
     const h1 = al_at(ft, 0n);
@@ -1927,52 +1917,49 @@ function acr_http__tlsStreamWriterLoop(conn, owner, reaperOwned) {
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrHttp__TlsStreamFinish")) {
     const replyTo = __xar_msg.replyTo;
     const wire = __xar_msg.wire;
-    if (((conn === null) || (al_len(wire) === 0n))) {
-      acr_http__tlsCloseRawFd(conn);
+    const c2 = ((conn === null) ? null : ((al_len(wire) === 0n) ? conn : tls.acrTlsWrite(conn, wire)));
+    if ((c2 === null)) {
       send(replyTo, AcrHttp__TlsStreamFinishRes(wself, null, null));
       return sym("done");
     } else {
-      const c2 = tls.acrTlsWrite(conn, wire);
-      if ((c2 === null)) {
-        send(replyTo, AcrHttp__TlsStreamFinishRes(wself, null, null));
+      send(replyTo, AcrHttp__TlsStreamFinishRes(wself, true, c2));
+      const __xar_msg_2 = recv(); // recv-match
+      if ((__xar_msg_2 !== null && typeof __xar_msg_2 === "object" && __xar_msg_2.tag === "AcrHttp__TlsStreamFinishAck")) {
         return sym("done");
-      } else {
-        send(replyTo, AcrHttp__TlsStreamFinishRes(wself, true, c2));
-        const __xar_msg_2 = recv(); // recv-match
-        if ((__xar_msg_2 !== null && typeof __xar_msg_2 === "object" && __xar_msg_2.tag === "AcrHttp__TlsStreamFinishAck")) {
-          return sym("done");
-        }
-        if ((__xar_msg_2 !== null && typeof __xar_msg_2 === "object" && __xar_msg_2.tag === "AcrHttp__TlsStreamCancel")) {
-          acr_http__tlsCloseRawFd(c2);
-          return sym("cancelled");
-        }
-        if ((isPair(__xar_msg_2) && (head(__xar_msg_2) === sym("down")) && (isPair(tail(__xar_msg_2)) && true && (isPair(tail(tail(__xar_msg_2))) && true && (tail(tail(tail(__xar_msg_2))) === null))))) {
-          const p = head(tail(__xar_msg_2));
-          const reason = head(tail(tail(__xar_msg_2)));
-          if (al_equal(p, owner)) {
-            if (((!al_truthy(reaperOwned)) || al_eq(reason, sym("normal")))) {
-              acr_http__tlsCloseRawFd(c2);
-            }
-            return sym("owner-down");
-          }
-        }
-        return null;
       }
+      if ((__xar_msg_2 !== null && typeof __xar_msg_2 === "object" && __xar_msg_2.tag === "AcrHttp__TlsStreamCancel")) {
+        acr_http__tlsCloseRawFd(c2);
+        return sym("cancelled");
+      }
+      if ((isPair(__xar_msg_2) && (head(__xar_msg_2) === sym("down")) && (isPair(tail(__xar_msg_2)) && true && (isPair(tail(tail(__xar_msg_2))) && true && (tail(tail(tail(__xar_msg_2))) === null))))) {
+        const p = head(tail(__xar_msg_2));
+        const reason = head(tail(tail(__xar_msg_2)));
+        if (al_equal(p, owner)) {
+          if (((!al_truthy(reaperOwned)) || al_eq(reason, sym("normal")))) {
+            acr_http__tlsCloseRawFd(c2);
+          }
+          return sym("owner-down");
+        }
+      }
+      return null;
     }
   }
   return acr_http__tlsStreamWriterLoop(conn, owner, reaperOwned);
 }
 
 /**
- * Starts a chunked HTTP/1.1 or SSE response stream on req (plain HTTP or HTTPS) or raw socket fd.
- * Handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps
- * the connection alive. Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+ * Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
+ * Handler framing fields are replaced; an informational status never keeps the connection alive.
  */
 /** @template A, K, U, V @param {A} reqOrFd @param {bigint} status @param {(ReadonlyMap<K, U> | null)} headers @caps (!io !actors) @returns {ReadonlyMap<string, V>} */
 function acr_http__acrHttpStreamStart(reqOrFd, status, headers) {
   const rq = ((0n === 1n) ? sym("req") : reqOrFd);
   const isReq = mapp(rq);
   const fd = (al_truthy(isReq) ? rq.get(sym(":fd")) : rq);
+  const noBody = al_or(
+    acr_http__statusNoBodyP(status),
+    () => (al_truthy(isReq) ? al_equal(rq.get(sym(":method")), "HEAD") : null)
+  );
   const ka = (
     (al_truthy(isReq) &&
       rq.has(sym(":keep-alive")) &&
@@ -1991,7 +1978,7 @@ function acr_http__acrHttpStreamStart(reqOrFd, status, headers) {
   const ft = acr_http__formatHeadersTracked(hdrs, mapKeys(hdrs), [statusLine], null, null, null, null, true, true);
   const h1 = al_at(ft, 0n);
   const hasConn = al_at(ft, 2n);
-  const h2 = cons("transfer-encoding: chunked\r\n", h1);
+  const h2 = (al_truthy(noBody) ? h1 : cons("transfer-encoding: chunked\r\n", h1));
   const h3 = (
     al_truthy(hasConn)
       ? h2
@@ -2051,6 +2038,7 @@ function acr_http__acrHttpStreamStart(reqOrFd, status, headers) {
       [sym(":keep-alive"), kaEff],
       [sym(":timeout-ms"), tmo],
       [sym(":ok"), ok],
+      [sym(":no-body"), noBody],
       [sym(":tls-writer"), wpid]
     ]));
   } else {
@@ -2060,7 +2048,8 @@ function acr_http__acrHttpStreamStart(reqOrFd, status, headers) {
       [sym(":fd"), fd],
       [sym(":keep-alive"), kaEff],
       [sym(":timeout-ms"), tmo],
-      [sym(":ok"), ok]
+      [sym(":ok"), ok],
+      [sym(":no-body"), noBody]
     ]));
   }
 }
@@ -2073,7 +2062,7 @@ function acr_http__acrHttpStreamChunk(st0, data) {
     return null;
   } else {
     const n = al_len(data);
-    if ((n === 0n)) {
+    if ((al_truthy(st.get(sym(":no-body"))) || (n === 0n))) {
       return true;
     } else {
       const tmo = st.get(sym(":timeout-ms"));
@@ -2120,7 +2109,7 @@ function acr_http__acrHttpStreamChunk(st0, data) {
 }
 
 /**
- * Finalizes a chunked HTTP/1.1 or HTTPS stream by writing the terminating "0\r\n\r\n" chunk.
+ * Finish a chunked stream (no terminator on header-only responses) and hand back any TLS state.
  * Returns a streamed completion marker map so handlers can return it directly.
  */
 /** @template U, V @param {ReadonlyMap<string, U>} st0 @caps (!io !actors) @returns {ReadonlyMap<string, V>} */
@@ -2141,7 +2130,7 @@ function acr_http__acrHttpStreamEnd(st0) {
     } else {
       const waitMs = ((tmo > 0n) ? tmo : 15000n);
       monitor(wpid);
-      send(wpid, AcrHttp__TlsStreamFinish(me, "0\r\n\r\n"));
+      send(wpid, AcrHttp__TlsStreamFinish(me, (al_truthy(st.get(sym(":no-body"))) ? "" : "0\r\n\r\n")));
       const __xar_msg = recvTimeout(waitMs); // recv-match
       if (__xar_msg === null) {
         send(wpid, AcrHttp__TlsStreamCancel());
@@ -2198,6 +2187,12 @@ function acr_http__acrHttpStreamEnd(st0) {
     }
   } else if ((!al_truthy(st.get(sym(":ok"))))) {
     return acr_http__hrec(new Map([[sym(":streamed"), true], [sym(":keep-alive"), null], [sym(":ok"), null]]));
+  } else if (al_truthy(st.get(sym(":no-body")))) {
+    return acr_http__hrec(new Map([
+      [sym(":streamed"), true],
+      [sym(":keep-alive"), st.get(sym(":keep-alive"))],
+      [sym(":ok"), true]
+    ]));
   } else {
     const fd = st.get(sym(":fd"));
     const tmo = st.get(sym(":timeout-ms"));
@@ -2310,10 +2305,10 @@ function acr_http__readHttpRequest(fd, buf, cfg) {
       const path = al_at(rl, 2n);
       const query = al_at(rl, 3n);
       const version = al_at(rl, 4n);
-      const ka = acr_http__shouldKeepAliveP(version, headers);
-      const hasTe = al_bool(headers.has("transfer-encoding"));
+      const ka = ((!(commonHeaders === null)) ? true : acr_http__shouldKeepAliveP(version, headers));
+      const hasTe = (al_bool((commonHeaders === null)) && al_bool(headers.has("transfer-encoding")));
       const te = (al_truthy(hasTe) ? headers.get("transfer-encoding") : "");
-      const hasCl = al_bool(headers.has("content-length"));
+      const hasCl = (al_bool((commonHeaders === null)) && al_bool(headers.has("content-length")));
       if ((al_truthy(hasTe) && al_truthy(hasCl))) {
         return [sym("bad-request"), "conflicting transfer-encoding and content-length", null, ""];
       } else if (al_truthy(hasTe)) {
@@ -2899,7 +2894,14 @@ function acr_http__httpsConnServeLoop(conn, buf, handler, cfg, remReqs, reaper) 
           return c2;
         }
       } else if (mapp(resp)) {
-        const ka2 = (al_truthy(ka) ? al_bool((!al_truthy(acr_http__respClosesConnP(resp)))) : null);
+        const ka2 = (
+          al_truthy(ka)
+            ? (
+              al_bool((!al_truthy(acr_http__statusInterimP(resp.get(sym(":status")))))) &&
+              al_bool((!al_truthy(acr_http__respClosesConnP(resp))))
+            )
+            : null
+        );
         const c2 = acr_http__tlsWriteHttpResponse(c1, resp, ka2, headP);
         if ((c2 === null)) {
           return null;

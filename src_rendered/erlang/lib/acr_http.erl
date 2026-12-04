@@ -696,21 +696,28 @@ parse_headers_loop(Raw, Pos, N, Acc, Dups, Ndups, Strict) ->
             end
     end.
 
-%% Recognizes the dominant two-header keep-alive request shape while validating its only dynamic
-%% field. Returns canonical header keys/values without generic map growth or lowercase allocations.
+%% Recognizes the dominant two-header keep-alive request shape. Trim Host identically to the general
+%% parser; the exact Connection line proves there are no body-framing fields or close tokens.
 % local
 % -spec parse_common_request_headers(string(), integer(), integer()) -> #{string() => string()} | nil.
 parse_common_request_headers(Raw, Pos, N) ->
-    HostEol = string_find(Raw, "\r\n", Pos),
-    case ((HostEol < al_wrap((Pos + 6))) orelse (not al_truthy(string_eq_at(Raw, Pos, "Host: ")))) of
+    case (not al_truthy(string_eq_at(Raw, Pos, "Host: "))) of
         true -> nil;
         false ->
+            ValueStart = al_wrap((Pos + 6)),
+            HostEol = string_find(Raw, "\r\n", ValueStart),
             ConnPos = al_wrap((HostEol + 2)),
-            ConnLen = 22,
-            case ((N =:= al_wrap((ConnPos + ConnLen))) andalso
+            case ((HostEol >= ValueStart) andalso
+                (N =:= al_wrap((ConnPos + 22))) andalso
                 al_truthy(string_eq_at(Raw, ConnPos, "Connection: keep-alive")) andalso
-                al_truthy(no_ctl_loop(Raw, al_wrap((Pos + 6)), HostEol))) of
-                true -> #{"host" => al_sub(Raw, al_wrap((Pos + 6)), HostEol), "connection" => "keep-alive"};
+                al_truthy(no_ctl_loop(Raw, ValueStart, HostEol))) of
+                true ->
+                    Lo = trim_left_idx(Raw, ValueStart, HostEol),
+                    Hi = trim_right_idx(Raw, Lo, HostEol),
+                    #{"host" => case (Lo =:= Hi) of
+    true -> "";
+    false -> al_sub(Raw, Lo, Hi)
+end, "connection" => "keep-alive"};
                 false -> nil
             end
     end.
@@ -1445,9 +1452,8 @@ format_cookies_loop(Ks, Cookies0, Acc) ->
         false -> Acc
     end.
 
-%% Serializes a headers map into reversed "Name: Value\r\n" chunks, one line per cookie for a Set-Cookie list,
-%% and returns #(chunks has-cl has-conn has-te has-host). drop-cl / drop-te omit Content-Length /
-%% Transfer-Encoding fields (names compared OWS-trimmed) of a message whose framing the caller writes itself.
+%% Emit only valid field names, and use the same OWS-trimmed spelling for wire output and framing.
+%% Return #(chunks has-cl has-conn has-te has-host), with at most one caller-supplied Content-Length.
 % local
 % -spec format_headers_tracked(#{K => U}, list(K), list(string()), boolean(), boolean(), boolean(), boolean(), boolean(), boolean()) -> hdrstate().
 format_headers_tracked(Hdrs, Keys, Acc, HasCl, HasConn, HasTe, HasHost, DropCl, DropTe) ->
@@ -1455,51 +1461,40 @@ format_headers_tracked(Hdrs, Keys, Acc, HasCl, HasConn, HasTe, HasHost, DropCl, 
         true -> al_vec([Acc, HasCl, HasConn, HasTe, HasHost]);
         false ->
             K0 = al_car(Keys),
-            Ks = sanitize_hdr_str(al_str(K0)),
-            V = case (0 =:= 1) of
-                true -> v;
-                false -> maps:get(K0, Hdrs, nil)
-            end,
-            Klen = al_len(Ks),
-            Kt = trim_ows(Ks),
-            Ktlen = al_len(Kt),
-            case ((al_truthy(DropCl) andalso
-                    (Ktlen =:= 14) andalso
-                    al_truthy(eq_ci_slice_p(Kt, 0, 14, "content-length"))) orelse
-                (al_truthy(DropTe) andalso
-                    (Ktlen =:= 17) andalso
-                    al_truthy(eq_ci_slice_p(Kt, 0, 17, "transfer-encoding")))) of
+            Name = trim_ows(al_str(K0)),
+            N = al_len(Name),
+            Cl = case (N =:= 14) of true -> eq_ci_slice_p(Name, 0, 14, "content-length"); false -> nil end,
+            Te = case (N =:= 17) of true -> eq_ci_slice_p(Name, 0, 17, "transfer-encoding"); false -> nil end,
+            case ((al_truthy(Cl) andalso (al_truthy(DropCl) orelse al_truthy(HasCl))) orelse
+                (al_truthy(Te) andalso al_truthy(DropTe)) orelse
+                (not al_truthy(token_range_p(Name, 0, N)))) of
                 true -> format_headers_tracked(Hdrs, al_cdr(Keys), Acc, HasCl, HasConn, HasTe, HasHost, DropCl, DropTe);
                 false ->
-                    Lines = case ((Klen =:= 10) andalso
-                        al_truthy(eq_ci_slice_p(Ks, 0, 10, "set-cookie")) andalso
+                    V = case (0 =:= 1) of
+                        true -> v;
+                        false -> maps:get(K0, Hdrs, nil)
+                    end,
+                    Lines = case ((N =:= 10) andalso
+                        al_truthy(eq_ci_slice_p(Name, 0, 10, "set-cookie")) andalso
                         ((V =:= nil orelse V =:= []) orelse (is_list(V) andalso V =/= []))) of
-                        true -> format_cookies_loop(Ks, V, Acc);
-                        false -> al_cons((Ks ++ ": " ++ sanitize_hdr_str(al_str(V)) ++ "\r\n"), Acc)
+                        true -> format_cookies_loop(Name, V, Acc);
+                        false -> al_cons((Name ++ ": " ++ sanitize_hdr_str(al_str(V)) ++ "\r\n"), Acc)
                     end,
                     format_headers_tracked(
                         Hdrs,
                         al_cdr(Keys),
                         Lines,
-                        case HasCl of
-                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                            _ ->
-                                case (Klen =:= 14) of true -> eq_ci_slice_p(Ks, 0, 14, "content-length"); false -> nil end
-                        end,
+                        case HasCl of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Cl end,
                         case HasConn of
                             AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                             _ ->
-                                case (Klen =:= 10) of true -> eq_ci_slice_p(Ks, 0, 10, "connection"); false -> nil end
+                                case (N =:= 10) of true -> eq_ci_slice_p(Name, 0, 10, "connection"); false -> nil end
                         end,
-                        case HasTe of
-                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                            _ ->
-                                case (Klen =:= 17) of true -> eq_ci_slice_p(Ks, 0, 17, "transfer-encoding"); false -> nil end
-                        end,
+                        case HasTe of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Te end,
                         case HasHost of
                             AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                             _ ->
-                                case (Klen =:= 4) of true -> eq_ci_slice_p(Ks, 0, 4, "host"); false -> nil end
+                                case (N =:= 4) of true -> eq_ci_slice_p(Name, 0, 4, "host"); false -> nil end
                         end,
                         DropCl,
                         DropTe
@@ -1537,9 +1532,9 @@ headers_close_loop(Hdrs, Keys) ->
         true -> nil;
         false ->
             K0 = al_car(Keys),
-            Ks = sanitize_hdr_str(al_str(K0)),
-            case ((al_len(Ks) =:= 10) andalso
-                al_truthy(eq_ci_slice_p(Ks, 0, 10, "connection")) andalso
+            Name = trim_ows(al_str(K0)),
+            case ((al_len(Name) =:= 10) andalso
+                al_truthy(eq_ci_slice_p(Name, 0, 10, "connection")) andalso
                 al_truthy(header_has_token_ci_p(sanitize_hdr_str(al_str(maps:get(K0, Hdrs, nil))), "close"))) of
                 true -> true;
                 false -> headers_close_loop(Hdrs, al_cdr(Keys))
@@ -1616,7 +1611,7 @@ format_http_response_wire(Resp0, KeepAlive, HeadP) ->
                 true -> (StatusLine ++ "content-type: application/json; charset=utf-8\r\n" ++ ClLine ++ ConnHdr ++ Body);
                 false -> (StatusLine ++ "content-type: " ++ sanitize_hdr_str(Ct) ++ "\r\n" ++ ClLine ++ ConnHdr ++ Body)
             end;
-            false -> KeepCl = case HeadP of
+            false -> KeepCl = case case al_truthy(HeadP) of true -> (not al_truthy(NoBody)); false -> nil end of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
                     (is_number(Status) andalso (not is_float(Status)) andalso (Status =:= 304))
@@ -1709,37 +1704,35 @@ tls_stream_writer_loop(Conn, Owner, ReaperOwned) ->
                 (ReplyTo ! {tlsstreamwriteres, Wself, (not (C2 =:= nil orelse C2 =:= []))}),
                 tls_stream_writer_loop(C2, Owner, ReaperOwned)
         end;
-        {tlsstreamfinish, ReplyTo_1, Wire_1} -> case ((Conn =:= nil orelse Conn =:= []) orelse (al_len(Wire_1) =:= 0)) of
+        {tlsstreamfinish, ReplyTo_1, Wire_1} -> C2_1 = case (Conn =:= nil orelse Conn =:= []) of
+            true -> nil;
+            false -> case (al_len(Wire_1) =:= 0) of
+                true -> Conn;
+                false -> acr_tls:acr_tls_write(Conn, Wire_1)
+            end
+        end,
+        case (C2_1 =:= nil orelse C2_1 =:= []) of
             true ->
-                tls_close_raw_fd(Conn),
                 (ReplyTo_1 ! {tlsstreamfinishres, Wself, nil, nil}),
                 done;
             false ->
-                C2_1 = acr_tls:acr_tls_write(Conn, Wire_1),
-                case (C2_1 =:= nil orelse C2_1 =:= []) of
-                    true ->
-                        (ReplyTo_1 ! {tlsstreamfinishres, Wself, nil, nil}),
-                        done;
-                    false ->
-                        (ReplyTo_1 ! {tlsstreamfinishres, Wself, true, C2_1}),
-                        receive
-                            {tlsstreamfinishack} -> done;
-                            {tlsstreamcancel} -> tls_close_raw_fd(C2_1),
-                            cancelled;
-                            [down, P_1, Reason_1] when (P_1 =:= Owner) -> case ((not al_truthy(ReaperOwned)) orelse (Reason_1 =:= normal)) of
-                                true -> tls_close_raw_fd(C2_1);
-                                false -> nil
-                            end,
-                            'owner-down'
-                        end
+                (ReplyTo_1 ! {tlsstreamfinishres, Wself, true, C2_1}),
+                receive
+                    {tlsstreamfinishack} -> done;
+                    {tlsstreamcancel} -> tls_close_raw_fd(C2_1),
+                    cancelled;
+                    [down, P_1, Reason_1] when (P_1 =:= Owner) -> case ((not al_truthy(ReaperOwned)) orelse (Reason_1 =:= normal)) of
+                        true -> tls_close_raw_fd(C2_1);
+                        false -> nil
+                    end,
+                    'owner-down'
                 end
         end;
         _ -> tls_stream_writer_loop(Conn, Owner, ReaperOwned)
     end.
 
-%% Starts a chunked HTTP/1.1 or SSE response stream on req (plain HTTP or HTTPS) or raw socket fd.
-%% Handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps
-%% the connection alive. Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+%% Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
+%% Handler framing fields are replaced; an informational status never keeps the connection alive.
 % !caps: (!io !actors)
 % -spec acr_http_stream_start(A, integer(), #{K => U} | nil) -> #{atom() => V}.
 acr_http_stream_start(ReqOrFd, Status, Headers) ->
@@ -1751,6 +1744,11 @@ acr_http_stream_start(ReqOrFd, Status, Headers) ->
     Fd = case al_truthy(IsReq) of
         true -> maps:get(':fd', Rq, nil);
         false -> Rq
+    end,
+    NoBody = case status_no_body_p(Status) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case al_truthy(IsReq) of true -> (maps:get(':method', Rq, nil) =:= "HEAD"); false -> nil end
     end,
     Ka = case (al_truthy(IsReq) andalso
         maps:is_key(':keep-alive', Rq) andalso
@@ -1771,7 +1769,10 @@ acr_http_stream_start(ReqOrFd, Status, Headers) ->
     Ft = format_headers_tracked(Hdrs, maps:keys(Hdrs), [StatusLine], nil, nil, nil, nil, true, true),
     H1 = al_at(Ft, 0),
     HasConn = al_at(Ft, 2),
-    H2 = al_cons("transfer-encoding: chunked\r\n", H1),
+    H2 = case al_truthy(NoBody) of
+        true -> H1;
+        false -> al_cons("transfer-encoding: chunked\r\n", H1)
+    end,
     H3 = case al_truthy(HasConn) of
         true -> H2;
         false ->
@@ -1814,11 +1815,11 @@ end, H2)
                 (Wpid ! {tlsstreamcancel}),
                 nil
             end,
-            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok, ':tls-writer' => Wpid});
+            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok, ':no-body' => NoBody, ':tls-writer' => Wpid});
         false ->
             Nw = acr_net:acr_tcp_write_opt(Fd, Wire, Tmo),
             Ok_1 = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))),
-            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok_1})
+            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok_1, ':no-body' => NoBody})
     end.
 
 %% Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success.
@@ -1833,7 +1834,7 @@ acr_http_stream_chunk(St0, Data) ->
         true -> nil;
         false ->
             N = al_len(Data),
-            case (N =:= 0) of
+            case (al_truthy(maps:get(':no-body', St, nil)) orelse (N =:= 0)) of
                 true -> true;
                 false ->
                     Tmo = maps:get(':timeout-ms', St, nil),
@@ -1868,7 +1869,7 @@ acr_http_stream_chunk(St0, Data) ->
             end
     end.
 
-%% Finalizes a chunked HTTP/1.1 or HTTPS stream by writing the terminating "0\r\n\r\n" chunk.
+%% Finish a chunked stream (no terminator on header-only responses) and hand back any TLS state.
 %% Returns a streamed completion marker map so handlers can return it directly.
 % !caps: (!io !actors)
 % -spec acr_http_stream_end(#{atom() => U}) -> #{atom() => V}.
@@ -1891,7 +1892,10 @@ acr_http_stream_end(St0) ->
                     false -> 15000
                 end,
                 erlang:monitor(process, Wpid),
-                (Wpid ! {tlsstreamfinish, Me, "0\r\n\r\n"}),
+                (Wpid ! {tlsstreamfinish, Me, case al_truthy(maps:get(':no-body', St, nil)) of
+    true -> "";
+    false -> "0\r\n\r\n"
+end}),
                 receive
                     {tlsstreamfinishres, From, Ok, FinalConn} when (From =:= Wpid) -> case (not (FinalConn =:= nil orelse FinalConn =:= [])) of
                         true -> (Wpid ! {tlsstreamfinishack});
@@ -1911,11 +1915,14 @@ acr_http_stream_end(St0) ->
         end;
         false -> case (not al_truthy(maps:get(':ok', St, nil))) of
             true -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil});
-            false -> Fd = maps:get(':fd', St, nil),
-            Tmo_1 = maps:get(':timeout-ms', St, nil),
-            Nw = acr_net:acr_tcp_write_opt(Fd, "0\r\n\r\n", Tmo_1),
-            Ok_1 = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= 5)),
-            hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok_1) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok_1})
+            false -> case al_truthy(maps:get(':no-body', St, nil)) of
+                true -> hrec(#{':streamed' => true, ':keep-alive' => maps:get(':keep-alive', St, nil), ':ok' => true});
+                false -> Fd = maps:get(':fd', St, nil),
+                Tmo_1 = maps:get(':timeout-ms', St, nil),
+                Nw = acr_net:acr_tcp_write_opt(Fd, "0\r\n\r\n", Tmo_1),
+                Ok_1 = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= 5)),
+                hrec(#{':streamed' => true, ':keep-alive' => case al_truthy(Ok_1) of true -> maps:get(':keep-alive', St, nil); false -> nil end, ':ok' => Ok_1})
+            end
         end
     end.
 
@@ -2026,13 +2033,19 @@ read_http_request(Fd, Buf, Cfg) ->
                     Path = al_at(Rl, 2),
                     Query = al_at(Rl, 3),
                     Version = al_at(Rl, 4),
-                    Ka = should_keep_alive_p(Version, Headers),
-                    HasTe = maps:is_key("transfer-encoding", Headers),
+                    Ka = case (not (CommonHeaders =:= nil orelse CommonHeaders =:= [])) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            should_keep_alive_p(Version, Headers)
+                    end,
+                    HasTe = ((CommonHeaders =:= nil orelse CommonHeaders =:= []) andalso
+                        maps:is_key("transfer-encoding", Headers)),
                     Te = case al_truthy(HasTe) of
                         true -> maps:get("transfer-encoding", Headers, nil);
                         false -> ""
                     end,
-                    HasCl = maps:is_key("content-length", Headers),
+                    HasCl = ((CommonHeaders =:= nil orelse CommonHeaders =:= []) andalso
+                        maps:is_key("content-length", Headers)),
                     case (al_truthy(HasTe) andalso al_truthy(HasCl)) of
                         true -> al_vec(['bad-request', "conflicting transfer-encoding and content-length", nil, ""]);
                         false -> case al_truthy(HasTe) of
@@ -2516,7 +2529,12 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Reaper) ->
                             false -> C2
                         end;
                         false -> case is_map(Resp) of
-                            true -> Ka2 = case al_truthy(Ka) of true -> (not al_truthy(resp_closes_conn_p(Resp))); false -> nil end,
+                            true -> Ka2 = case al_truthy(Ka) of
+                                true ->
+                                    ((not al_truthy(status_interim_p(maps:get(':status', Resp, nil)))) andalso
+                                        (not al_truthy(resp_closes_conn_p(Resp))));
+                                false -> nil
+                            end,
                             C2_1 = tls_write_http_response(C1, Resp, Ka2, HeadP),
                             case (C2_1 =:= nil orelse C2_1 =:= []) of
                                 true -> nil;
