@@ -403,7 +403,7 @@
          (t7 (if (or all-p (equal section "m3b")) (run-m3b repo-dir alien tmp-dir t6) t6))
          (t8 (if (or all-p (equal section "m4")) (run-m4 repo-dir alien tmp-dir t7) t7)))
     (if (or all-p (equal section "m5"))
-      (run-optional-suite repo-dir alien "m5" "tests/ml/m5_dist_test.aln" "M5_ALL_TESTS_PASSED" t8)
+      (run-modes repo-dir alien "m5_dist_test" "tests/ml/m5_dist_test.aln" nil "M5_ALL_TESTS_PASSED" (ml-modes) t8)
       t8)))
 
 ;; Entry point parsing CLI arguments, running selected ML suites, and returning exit status 0 iff zero failures.

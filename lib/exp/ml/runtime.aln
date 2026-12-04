@@ -15,7 +15,9 @@
   (import exp.ml.ptx_emit :as ptx)
   (export RtSession rtsession-p rtsession-backend rtsession-dir
           rt-build-daemon rt-start rt-stop rt-raw-rpc
-          rt-ping rt-info rt-sync rt-epoch-push rt-epoch-pop rt-free
+          rt-ping rt-info rt-reset-peak rt-sync rt-epoch-push rt-epoch-pop rt-free
+          rt-dist-init rt-dist-allreduce rt-dist-allgather rt-dist-reducescatter
+          rt-dist-broadcast rt-dist-barrier rt-dist-destroy
           with-ml-epoch
           rt-upload-f32 rt-download-f32
           rt-upload-f64 rt-download-f64
@@ -414,6 +416,11 @@
       (if (eq (car r) 'err)
         r
         (cons 'ok (parse-kv-loop (s/split-ws (cdr r)) (map))))))
+
+  ;; Resets peak_bytes to current active_bytes in the daemon.
+  (def rt-reset-peak ((sess RtSession)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess "RESET_PEAK")))
+      (if (eq (car r) 'err) r (cons 'ok t))))
 
   ;; Sends SYNC to synchronize the active backend stream/workers.
   (def rt-sync ((sess RtSession)) -> (pair sym any) (!io !net !try)
@@ -932,4 +939,77 @@
                        (src-h i64)) -> (pair sym any) (!io !net !try)
     (rt-rpc-i64 sess
                 (cat "SCATTER_ADD " (str rows) " " (str cols) " " (str idx-h) " " (str src-h))
-                "rt-scatter-add")))
+                "rt-scatter-add"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Distributed process group and collective RPC wrappers (7 verbs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes a distributed process group (pg_id 0..15) over TCP ring or NCCL.
+  (def rt-dist-init ((sess RtSession)
+                     (pg-id i64)
+                     (rank i64)
+                     (world-size i64)
+                     (backend str)
+                     (master-host str)
+                     (master-port i64)
+                     (auth-token str)
+                     (timeout-ms i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_INIT " (str pg-id) " " (str rank) " " (str world-size) " "
+                     backend " " master-host " " (str master-port) " "
+                     auth-token " " (str timeout-ms))
+                "rt-dist-init"))
+
+  ;; Runs an all-reduce collective (op: "sum", "mean", or "max") on handle in-h.
+  (def rt-dist-allreduce ((sess RtSession)
+                          (pg-id i64)
+                          (seq-num i64)
+                          (op str)
+                          (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_ALLREDUCE " (str pg-id) " " (str seq-num) " " op " " (str in-h))
+                "rt-dist-allreduce"))
+
+  ;; Runs an all-gather collective concatenating per-rank buffers in rank order 0..W-1.
+  (def rt-dist-allgather ((sess RtSession)
+                          (pg-id i64)
+                          (seq-num i64)
+                          (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_ALLGATHER " (str pg-id) " " (str seq-num) " " (str in-h))
+                "rt-dist-allgather"))
+
+  ;; Runs a reduce-scatter collective (op: "sum" or "mean") returning rank's chunk.
+  (def rt-dist-reducescatter ((sess RtSession)
+                              (pg-id i64)
+                              (seq-num i64)
+                              (op str)
+                              (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_REDUCESCATTER " (str pg-id) " " (str seq-num) " " op " " (str in-h))
+                "rt-dist-reducescatter"))
+
+  ;; Broadcasts src-rank's buffer to all ranks in the process group.
+  (def rt-dist-broadcast ((sess RtSession)
+                          (pg-id i64)
+                          (seq-num i64)
+                          (src-rank i64)
+                          (in-h i64)) -> (pair sym any) (!io !net !try)
+    (rt-rpc-i64 sess
+                (cat "DIST_BROADCAST " (str pg-id) " " (str seq-num) " "
+                     (str src-rank) " " (str in-h))
+                "rt-dist-broadcast"))
+
+  ;; Executes an explicit ring barrier across all ranks in the process group.
+  (def rt-dist-barrier ((sess RtSession)
+                        (pg-id i64)
+                        (seq-num i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess (cat "DIST_BARRIER " (str pg-id) " " (str seq-num)))))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Destroys a distributed process group and closes its sockets/communicator.
+  (def rt-dist-destroy ((sess RtSession)
+                        (pg-id i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt-rpc sess (cat "DIST_DESTROY " (str pg-id)))))
+      (if (eq (car r) 'err) r (cons 'ok t)))))

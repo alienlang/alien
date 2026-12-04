@@ -1,0 +1,1044 @@
+;;; lib/exp/ml/dist.aln -- Distributed collectives, DDP, ZeRO-1, FSDP, and 1D Tensor Parallel
+;;;
+;;; Provides process-group lifecycle and collective primitives over alien-ml-rt,
+;;; plus DDP, ZeRO-1 optimizer sharding, FSDP (ZeRO-3) layer-level gather/release,
+;;; and 1D Tensor Parallel MLP with sharded gradient-norm clipping.
+
+(module exp.ml.dist
+  (import exp.str :as s)
+  (import exp.ml.num :as num)
+  (import exp.ml.shape :as sh)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.ops :as ops)
+  (import exp.ml.autograd :as ag)
+  (import exp.ml.nn :as nn)
+  (import exp.ml.optim :as opt)
+  (import exp.ml.runtime :as rt)
+  (import exp.ml.exec_rt :as ex)
+  (export DistGroup make-distgroup distgroup-p
+          distgroup-sess distgroup-pg-id distgroup-rank
+          distgroup-world-size distgroup-backend
+          dist-init! dist-destroy! dist-barrier! dist-chunk-bounds
+          dist-all-reduce! dist-all-gather! dist-reduce-scatter! dist-broadcast!
+          ddp-sync-grads! ddp-minigpt-step!
+          zero1-init! zero1-step!
+          fsdp-shard-layer! fsdp-mlp-step!
+          tp-shard-col! tp-shard-row! tp-mlp-fwd-bwd! tp-clip-grad-norm!)
+
+  ;; Process group handle binding an alien-ml-rt session to a distributed rank and backend.
+  (struct DistGroup
+    (sess rt/RtSession)
+    (pg-id i64)
+    (rank i64)
+    (world-size i64)
+    (backend str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small pure helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Converts a symbol or string collective op name to its wire string.
+  (def- op-to-str ((op any)) -> str
+    (cond
+      ((stringp op) op)
+      ((symbolp op) (symbol-to-string op))
+      (t (str op))))
+
+  ;; Converts an integer or float scalar to f64.
+  (def- to-f64 ((v any)) -> f64
+    (cond
+      ((f64p v) v)
+      ((numberp v) (f64 v))
+      (t 0.0)))
+
+  ;; Computes exact non-divisible rank shard bounds [floor(r*N/W), floor((r+1)*N/W)).
+  (def dist-chunk-bounds ((numel i64) (rank i64) (world-size i64)) -> (pair i64 i64)
+    (let* ((start (fx/ (fx* rank numel) world-size))
+           (end (fx/ (fx* (fx+ rank 1) numel) world-size)))
+      (cons start end)))
+
+  ;; Returns the element at index idx in a list of i64.
+  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx= idx 0)
+      (car xs)
+      (nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Replaces the element at index idx in a list of i64 with val.
+  (def- set-nth-i64 ((xs (list i64)) (idx i64) (val i64)) -> (list i64)
+    (if (fx= idx 0)
+      (cons val (cdr xs))
+      (cons (car xs) (set-nth-i64 (cdr xs) (fx- idx 1) val))))
+
+  ;; Computes integer power b^n for non-negative n using f64 multiplication.
+  (def- f64-pow-int ((b f64) (n i64) (acc f64)) -> f64
+    (if (fx<= n 0)
+      acc
+      (f64-pow-int b (fx- n 1) (f64* acc b))))
+
+  ;; Counts elements in xs not equal to ignore-index.
+  (def- count-valid-loop ((xs (list any)) (ignore-index i64) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (let ((v (car xs)))
+        (count-valid-loop (cdr xs) ignore-index
+                          (if (and (numberp v) (fx= v ignore-index))
+                            acc
+                            (fx+ acc 1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Handle management helpers (zero handle leaks)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ensures tensor t has a contiguous runtime handle, returning (ok . (handle . owned-p)).
+  (def- ensure-rt-handle! ((sess rt/RtSession) (t ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (cond
+      ((and (ten/tensor-is-rt-p t) (ten/tensor-contiguous-p t))
+       (cons 'ok (cons (ten/tensor-rt-handle t) nil)))
+      ((ten/tensor-is-pure-p t)
+       (let* ((ct (if (ten/tensor-contiguous-p t) t (ten/t-contiguous t)))
+              (r (ex/ml-upload-tensor! sess ct)))
+         (if (eq (car r) 'err)
+           r
+           (cons 'ok (cons (ten/tensor-rt-handle (cdr r)) t)))))
+      (t
+       (let* ((r (ex/ml-run! sess (list (ten/t-contiguous t)) nil)))
+         (if (eq (car r) 'err)
+           r
+           (let ((rt-t (car (cdr r))))
+             (cons 'ok (cons (ten/tensor-rt-handle rt-t) t))))))))
+
+  ;; Frees runtime handle h iff owned-p is non-nil.
+  (def- free-if-owned! ((sess rt/RtSession) (h i64) (owned-p any)) -> any (!io !fs !net !try)
+    (if owned-p
+      (rt/rt-free sess h)
+      nil))
+
+  ;; Frees a Tensor's runtime handle if it is backed by alien-ml-rt.
+  (def- free-tensor! ((sess rt/RtSession) (t any)) -> any (!io !fs !net !try)
+    (if (and (ten/tensor-p t) (ten/tensor-is-rt-p t))
+      (rt/rt-free sess (ten/tensor-rt-handle t))
+      nil))
+
+  ;; Frees all runtime-backed Tensor leaves in a list of Tensors.
+  (def- free-tensor-list! ((sess rt/RtSession) (ts (list any))) -> any (!io !fs !net !try)
+    (if (null ts)
+      nil
+      (let ((_d1 (free-tensor! sess (car ts))))
+        (free-tensor-list! sess (cdr ts)))))
+
+  ;; Frees all runtime-backed Tensor values in a string-keyed map.
+  (def- free-tensor-map-loop! ((sess rt/RtSession) (m any) (ks (list str))) -> any (!io !fs !net !try)
+    (if (null ks)
+      nil
+      (let* ((v (map-get-or m (car ks) nil))
+             (_d2 (free-tensor! sess v)))
+        (free-tensor-map-loop! sess m (cdr ks)))))
+
+  ;; Frees all runtime-backed Tensor values in map m.
+  (def- free-tensor-map! ((sess rt/RtSession) (m any)) -> any (!io !fs !net !try)
+    (free-tensor-map-loop! sess m (map-keys m)))
+
+  ;; Reads a single scalar f64 from a 1-element Tensor on host or runtime.
+  (def- tensor-to-scalar-f64! ((sess rt/RtSession) (t ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (ex/ml-to-host-list! sess t)))
+      (if (eq (car r) 'err)
+        r
+        (let ((xs (cdr r)))
+          (if (null xs)
+            (cons 'ok 0.0)
+            (cons 'ok (to-f64 (car xs))))))))
+
+  ;; Materializes a single lazy or pure Tensor on sess via ml-run! or upload.
+  (def- eval-one-rt! ((sess rt/RtSession) (t ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (if (and (ten/tensor-is-rt-p t) (ten/tensor-contiguous-p t))
+      (cons 'ok t)
+      (let ((r (ex/ml-run! sess (list t) nil)))
+        (if (eq (car r) 'err)
+          r
+          (cons 'ok (car (cdr r)))))))
+
+  ;; Collects values from map m in order of ks.
+  (def- map-vals-by-keys ((m any) (ks (list str)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null ks)
+      (reverse acc)
+      (map-vals-by-keys m (cdr ks) (cons (map-get-or m (car ks) nil) acc))))
+
+  ;; Builds a map from parallel lists ks and vs.
+  (def- zip-to-map ((ks (list str)) (vs (list ten/Tensor)) (acc any)) -> any
+    (if (or (null ks) (null vs))
+      acc
+      (zip-to-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+  ;; Materializes all tensors in map m (for keys ks) in one ml-run! batch.
+  (def- eval-map-rt! ((sess rt/RtSession) (m any) (ks (list str))) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok (map))
+      (let* ((vals (map-vals-by-keys m ks '()))
+             (r (ex/ml-run! sess vals nil)))
+        (if (eq (car r) 'err)
+          r
+          (cons 'ok (zip-to-map ks (cdr r) (map)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Process group lifecycle and barrier
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes a distributed process group and returns (ok . DistGroup) or (err . msg).
+  (def dist-init! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
+                   (backend str) (master-host str) (master-port i64)
+                   (auth-token str) (timeout-ms i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (rt/rt-dist-init sess pg-id rank world-size backend
+                              master-host master-port auth-token timeout-ms)))
+      (if (eq (car r) 'err)
+        r
+        (cons 'ok (make-distgroup sess pg-id rank world-size backend)))))
+
+  ;; Destroys a distributed process group and releases its sockets or NCCL comm.
+  (def dist-destroy! ((pg DistGroup)) -> (pair sym any) (!io !fs !net !try)
+    (rt/rt-dist-destroy (distgroup-sess pg) (distgroup-pg-id pg)))
+
+  ;; Synchronizes all ranks in pg at sequence number seq, returning (ok . next-seq).
+  (def dist-barrier! ((pg DistGroup) (seq i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (rt/rt-dist-barrier (distgroup-sess pg) (distgroup-pg-id pg) seq)))
+      (if (eq (car r) 'err)
+        r
+        (cons 'ok (fx+ seq 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Collective communication primitives
+  ;; ---------------------------------------------------------------------------
+
+  ;; All-reduces tensor across pg with op ('sum, 'mean, or 'max), preserving shape and dtype.
+  (def dist-all-reduce! ((pg DistGroup) (seq i64) (t ten/Tensor) (op any)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (pg-id (distgroup-pg-id pg))
+           (dt (ten/tensor-dtype t))
+           (shape (ten/tensor-shape t))
+           (rh (ensure-rt-handle! sess t)))
+      (if (eq (car rh) 'err)
+        rh
+        (let* ((in-h (car (cdr rh)))
+               (owned (cdr (cdr rh)))
+               (r (rt/rt-dist-allreduce sess pg-id seq (op-to-str op) in-h))
+               (_d3 (free-if-owned! sess in-h owned)))
+          (if (eq (car r) 'err)
+            r
+            (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt shape) (fx+ seq 1))))))))
+
+  ;; All-gathers tensor across pg and wraps the output handle with target-shape.
+  (def- dist-all-gather-shaped! ((pg DistGroup) (seq i64) (t ten/Tensor)
+                                 (target-shape (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (pg-id (distgroup-pg-id pg))
+           (dt (ten/tensor-dtype t))
+           (rh (ensure-rt-handle! sess t)))
+      (if (eq (car rh) 'err)
+        rh
+        (let* ((in-h (car (cdr rh)))
+               (owned (cdr (cdr rh)))
+               (r (rt/rt-dist-allgather sess pg-id seq in-h))
+               (_d4 (free-if-owned! sess in-h owned)))
+          (if (eq (car r) 'err)
+            r
+            (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt target-shape) (fx+ seq 1))))))))
+
+  ;; All-gathers tensor across pg along axis 0, returning (ok . (out-tensor . next-seq)).
+  (def dist-all-gather! ((pg DistGroup) (seq i64) (t ten/Tensor) (axis i64)) -> (pair sym any) (!io !fs !net !try)
+    (if (not (fx= axis 0))
+      (cons 'err "dist-all-gather!: only axis 0 is supported in v1")
+      (let* ((sess (distgroup-sess pg))
+             (shape (ten/tensor-shape t))
+             (local-dim0 (if (null shape) 1 (nth-i64 shape 0)))
+             (ld-t (ten/tensor-from-f64-list '(1) (list (f64 local-dim0))))
+             (ar (dist-all-reduce! pg seq ld-t 'sum)))
+        (if (eq (car ar) 'err)
+          ar
+          (let* ((td-t (car (cdr ar)))
+                 (seq1 (cdr (cdr ar)))
+                 (td-r (tensor-to-scalar-f64! sess td-t))
+                 (_d-ag (free-tensor! sess td-t)))
+            (if (eq (car td-r) 'err)
+              td-r
+              (let* ((total-dim0 (f64->int (f64+ (cdr td-r) 0.5)))
+                     (out-shape (if (null shape)
+                                  (list total-dim0)
+                                  (set-nth-i64 shape 0 total-dim0))))
+                (dist-all-gather-shaped! pg seq1 t out-shape))))))))
+
+  ;; Reduce-scatters tensor across pg with op ('sum or 'mean), returning rank's 1D shard.
+  (def dist-reduce-scatter! ((pg DistGroup) (seq i64) (t ten/Tensor) (op any)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (pg-id (distgroup-pg-id pg))
+           (dt (ten/tensor-dtype t))
+           (bounds (dist-chunk-bounds (ten/tensor-numel t) (distgroup-rank pg) (distgroup-world-size pg)))
+           (shard-len (fx- (cdr bounds) (car bounds)))
+           (rh (ensure-rt-handle! sess t)))
+      (if (eq (car rh) 'err)
+        rh
+        (let* ((in-h (car (cdr rh)))
+               (owned (cdr (cdr rh)))
+               (r (rt/rt-dist-reducescatter sess pg-id seq (op-to-str op) in-h))
+               (_d5 (free-if-owned! sess in-h owned)))
+          (if (eq (car r) 'err)
+            r
+            (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt (list shard-len)) (fx+ seq 1))))))))
+
+  ;; Broadcasts tensor from src-rank to all ranks in pg, preserving shape and dtype.
+  (def dist-broadcast! ((pg DistGroup) (seq i64) (t ten/Tensor) (src-rank i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (pg-id (distgroup-pg-id pg))
+           (dt (ten/tensor-dtype t))
+           (shape (ten/tensor-shape t))
+           (rh (ensure-rt-handle! sess t)))
+      (if (eq (car rh) 'err)
+        rh
+        (let* ((in-h (car (cdr rh)))
+               (owned (cdr (cdr rh)))
+               (r (rt/rt-dist-broadcast sess pg-id seq src-rank in-h))
+               (_d6 (free-if-owned! sess in-h owned)))
+          (if (eq (car r) 'err)
+            r
+            (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt shape) (fx+ seq 1))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Distributed Data Parallel (DDP)
+  ;; ---------------------------------------------------------------------------
+
+  ;; All-reduces and scales each gradient in canonical sorted key order.
+  (def- ddp-sync-grads-loop! ((pg DistGroup) (seq i64) (ks (list str))
+                              (local-grads any) (scale f64) (acc any)) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok (cons acc seq))
+      (let* ((sess (distgroup-sess pg))
+             (k (car ks))
+             (raw-g (map-get-or local-grads k nil))
+             (g (if (null raw-g) (ten/tensor-zeros '(1) 'f32) raw-g))
+             (ar (dist-all-reduce! pg seq g 'sum)))
+        (if (eq (car ar) 'err)
+          (let ((_da (free-tensor-map! sess acc)))
+            ar)
+          (let* ((g-sum (car (cdr ar)))
+                 (seq1 (cdr (cdr ar)))
+                 (dt (ten/tensor-dtype g-sum))
+                 (scaled-r (eval-one-rt! sess (ops/t-mul g-sum (ten/tensor-full '() dt scale))))
+                 (_d7 (free-tensor! sess g-sum)))
+            (if (eq (car scaled-r) 'err)
+              (let ((_db (free-tensor-map! sess acc)))
+                scaled-r)
+              (ddp-sync-grads-loop! pg seq1 (cdr ks) local-grads scale
+                                    (put acc k (cdr scaled-r)))))))))
+
+  ;; Synchronizes gradients across pg in sorted key order, scaling by 1/global_valid (0 if 0).
+  (def ddp-sync-grads! ((pg DistGroup) (seq i64) (param-keys (list str))
+                        (local-grads any) (local-valid-tokens any)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (sorted-ks (s/sort-strings param-keys))
+           (lv-t (ten/tensor-from-f64-list '(1) (list (to-f64 local-valid-tokens))))
+           (vr (dist-all-reduce! pg seq lv-t 'sum)))
+      (if (eq (car vr) 'err)
+        vr
+        (let* ((gv-t (car (cdr vr)))
+               (seq1 (cdr (cdr vr)))
+               (gv-r (tensor-to-scalar-f64! sess gv-t))
+               (_d8 (free-tensor! sess gv-t)))
+          (if (eq (car gv-r) 'err)
+            gv-r
+            (let* ((global-valid (cdr gv-r))
+                   (scale (if (num/f64-le global-valid 0.0) 0.0 (f64/ 1.0 global-valid))))
+              (ddp-sync-grads-loop! pg seq1 sorted-ks local-grads scale (map))))))))
+
+  ;; Builds a map of zero tensors matching each parameter in params for keys ks.
+  (def- zeros-like-param-map ((params any) (ks (list str)) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (p (map-get-or params k nil)))
+        (zeros-like-param-map params (cdr ks)
+                              (put acc k (ten/tensor-zeros (ten/tensor-shape p) (ten/tensor-dtype p)))))))
+
+  ;; Materializes an AdamState's m and v maps on sess.
+  (def- eval-adam-state-rt! ((sess rt/RtSession) (st opt/AdamState)
+                             (ks (list str))) -> (pair sym any) (!io !fs !net !try)
+    (let ((mr (eval-map-rt! sess (opt/adamstate-m st) ks)))
+      (if (eq (car mr) 'err)
+        mr
+        (let ((vr (eval-map-rt! sess (opt/adamstate-v st) ks)))
+          (if (eq (car vr) 'err)
+            (let ((_dm (free-tensor-map! sess (cdr mr))))
+              vr)
+            (cons 'ok (opt/make-adamstate (opt/adamstate-step st) (cdr mr) (cdr vr))))))))
+
+  ;; Runs one DDP Mini-GPT step with exact global valid-token weighting and AdamW update.
+  (def ddp-minigpt-step! ((pg DistGroup) (seq i64) (cfg nn/MiniGptCfg)
+                          (params any) (opt-state opt/AdamState)
+                          (input-ids ten/Tensor) (target-ids ten/Tensor)
+                          (ignore-index i64) (lr f64) (beta1 f64) (beta2 f64)
+                          (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (ks (s/sort-strings (map-keys params)))
+           (tgt-r (ex/ml-to-host-list! sess target-ids)))
+      (if (eq (car tgt-r) 'err)
+        tgt-r
+        (let* ((local-valid (count-valid-loop (cdr tgt-r) ignore-index 0))
+               (fwd-bwd-r
+                 (if (fx= local-valid 0)
+                   (cons 'ok (cons 0.0 (zeros-like-param-map params ks (map))))
+                   (let* ((lv-f (f64 local-valid))
+                          (vg (ag/value-and-grad
+                                (lambda (p)
+                                  (ops/t-mul (nn/minigpt-loss cfg p input-ids target-ids ignore-index)
+                                             (ten/tensor-full '() 'f32 lv-f)))
+                                params))
+                          (loss-t (car vg))
+                          (raw-grads (cdr vg))
+                          (lr-rt (eval-one-rt! sess loss-t)))
+                     (if (eq (car lr-rt) 'err)
+                       lr-rt
+                       (let* ((loss-rt (cdr lr-rt))
+                              (lv-r (tensor-to-scalar-f64! sess loss-rt))
+                              (_d9 (free-tensor! sess loss-rt)))
+                         (if (eq (car lv-r) 'err)
+                           lv-r
+                           (let ((gr-rt (eval-map-rt! sess raw-grads ks)))
+                             (if (eq (car gr-rt) 'err)
+                               gr-rt
+                               (cons 'ok (cons (cdr lv-r) (cdr gr-rt))))))))))))
+          (if (eq (car fwd-bwd-r) 'err)
+            fwd-bwd-r
+            (let* ((local-loss-sum (car (cdr fwd-bwd-r)))
+                   (local-grads (cdr (cdr fwd-bwd-r)))
+                   (sync-r (ddp-sync-grads! pg seq ks local-grads local-valid))
+                   (_d10 (free-tensor-map! sess local-grads)))
+              (if (eq (car sync-r) 'err)
+                sync-r
+                (let* ((synced-grads (car (cdr sync-r)))
+                       (seq1 (cdr (cdr sync-r)))
+                       (pair-t (ten/tensor-from-f64-list '(2) (list local-loss-sum (f64 local-valid))))
+                       (gl-ar (dist-all-reduce! pg seq1 pair-t 'sum)))
+                  (if (eq (car gl-ar) 'err)
+                    (let ((_d11 (free-tensor-map! sess synced-grads)))
+                      gl-ar)
+                    (let* ((gl-t (car (cdr gl-ar)))
+                           (seq2 (cdr (cdr gl-ar)))
+                           (gl-list-r (ex/ml-to-host-list! sess gl-t))
+                           (_d12 (free-tensor! sess gl-t)))
+                      (if (eq (car gl-list-r) 'err)
+                        (let ((_d13 (free-tensor-map! sess synced-grads)))
+                          gl-list-r)
+                        (let* ((gl-xs (cdr gl-list-r))
+                               (g-loss-sum (to-f64 (car gl-xs)))
+                               (g-valid (to-f64 (car (cdr gl-xs)))))
+                          (if (num/f64-le g-valid 0.0)
+                            (let ((_d14z (free-tensor-map! sess synced-grads)))
+                              (cons 'ok (list 0.0 params opt-state seq2)))
+                            (let* ((global-loss (f64/ g-loss-sum g-valid))
+                                   (upd (opt/adamw-step params synced-grads opt-state lr beta1 beta2 eps wd))
+                                   (np-r (eval-map-rt! sess (car upd) ks)))
+                              (if (eq (car np-r) 'err)
+                                (let ((_d14a (free-tensor-map! sess synced-grads)))
+                                  np-r)
+                                (let* ((no-r (eval-adam-state-rt! sess (cdr upd) ks))
+                                       (_d14 (free-tensor-map! sess synced-grads)))
+                                  (if (eq (car no-r) 'err)
+                                    (let ((_d14b (free-tensor-map! sess (cdr np-r))))
+                                      no-r)
+                                    (cons 'ok (list global-loss (cdr np-r) (cdr no-r) seq2)))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; ZeRO-1 (sharded optimizer states)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes 1/W sharded AdamW moment maps for keys ks.
+  (def- zero1-init-loop! ((pg DistGroup) (params any) (ks (list str))
+                           (acc-m any) (acc-v any)) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok (list acc-m acc-v 0))
+      (let* ((sess (distgroup-sess pg))
+             (k (car ks))
+             (p (map-get-or params k nil))
+             (n (ten/tensor-numel p))
+             (dt (ten/tensor-dtype p))
+             (bounds (dist-chunk-bounds n (distgroup-rank pg) (distgroup-world-size pg)))
+             (slen (fx- (cdr bounds) (car bounds)))
+             (zm-r (ex/ml-upload-tensor! sess (ten/tensor-zeros (list slen) dt)))
+             (zv-r (ex/ml-upload-tensor! sess (ten/tensor-zeros (list slen) dt))))
+        (cond
+          ((eq (car zm-r) 'err)
+           (let ((_d15a (free-tensor-map! sess acc-m))
+                 (_d15b (free-tensor-map! sess acc-v)))
+             zm-r))
+          ((eq (car zv-r) 'err)
+           (let ((_d15 (free-tensor! sess (cdr zm-r)))
+                 (_d15c (free-tensor-map! sess acc-m))
+                 (_d15d (free-tensor-map! sess acc-v)))
+             zv-r))
+          (t (zero1-init-loop! pg params (cdr ks)
+                               (put acc-m k (cdr zm-r))
+                               (put acc-v k (cdr zv-r))))))))
+
+  ;; Initializes ZeRO-1 sharded optimizer state (shard-m shard-v step) for sorted ks.
+  (def zero1-init! ((pg DistGroup) (params any) (ks (list str))) -> (pair sym any) (!io !fs !net !try)
+    (zero1-init-loop! pg params (s/sort-strings ks) (map) (map)))
+
+  ;; Performs a single local AdamW update on 1D parameter/grad/moment shards.
+  (def- local-shard-adamw! ((sess rt/RtSession) (p-sh ten/Tensor) (g-sh ten/Tensor)
+                            (m-sh ten/Tensor) (v-sh ten/Tensor) (step1 i64)
+                            (lr f64) (beta1 f64) (beta2 f64)
+                            (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
+    (if (fx= (ten/tensor-numel p-sh) 0)
+      (let* ((dt (ten/tensor-dtype p-sh))
+             (hp (rt/rt-fill sess dt 0 0.0)))
+        (if (eq (car hp) 'err)
+          hp
+          (let ((hm (rt/rt-fill sess dt 0 0.0)))
+            (if (eq (car hm) 'err)
+              (let ((_f0 (rt/rt-free sess (cdr hp))))
+                hm)
+              (let ((hv (rt/rt-fill sess dt 0 0.0)))
+                (if (eq (car hv) 'err)
+                  (let ((_f1 (rt/rt-free sess (cdr hp)))
+                        (_f2 (rt/rt-free sess (cdr hm))))
+                    hv)
+                  (cons 'ok (list (ten/tensor-from-rt-handle (cdr hp) dt '(0))
+                                  (ten/tensor-from-rt-handle (cdr hm) dt '(0))
+                                  (ten/tensor-from-rt-handle (cdr hv) dt '(0))))))))))
+      (let* ((dt (ten/tensor-dtype p-sh))
+             (bc1 (f64- 1.0 (f64-pow-int beta1 step1 1.0)))
+             (bc2 (f64- 1.0 (f64-pow-int beta2 step1 1.0)))
+             (one-m-b1 (f64- 1.0 beta1))
+             (one-m-b2 (f64- 1.0 beta2))
+             (decay (f64- 1.0 (f64* lr wd)))
+             (new-m (ops/t-add (ops/t-mul (ten/tensor-full '() dt beta1) m-sh)
+                               (ops/t-mul (ten/tensor-full '() dt one-m-b1) g-sh)))
+             (new-v (ops/t-add (ops/t-mul (ten/tensor-full '() dt beta2) v-sh)
+                               (ops/t-mul (ten/tensor-full '() dt one-m-b2) (ops/t-mul g-sh g-sh))))
+             (m-hat (ops/t-div new-m (ten/tensor-full '() dt bc1)))
+             (v-hat (ops/t-div new-v (ten/tensor-full '() dt bc2)))
+             (denom (ops/t-add (ops/t-sqrt v-hat) (ten/tensor-full '() dt eps)))
+             (delta (ops/t-mul (ten/tensor-full '() dt lr) (ops/t-div m-hat denom)))
+             (new-p (ops/t-sub (ops/t-mul p-sh (ten/tensor-full '() dt decay)) delta))
+             (r (ex/ml-run! sess (list new-p new-m new-v) nil)))
+        (if (eq (car r) 'err)
+          r
+          (cons 'ok (cdr r))))))
+
+  ;; Steps each parameter in sorted ks via reduce-scatter -> local AdamW -> all-gather.
+  (def- zero1-step-loop! ((pg DistGroup) (seq i64) (params any) (grads any)
+                           (sm any) (sv any) (step1 i64) (ks (list str))
+                           (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
+                           (acc-p any) (acc-m any) (acc-v any)) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok (list acc-p (list acc-m acc-v step1) seq))
+      (let* ((sess (distgroup-sess pg))
+             (k (car ks))
+             (p (map-get-or params k nil))
+             (g (map-get-or grads k nil))
+             (p-shape (ten/tensor-shape p))
+             (n (ten/tensor-numel p))
+             (bounds (dist-chunk-bounds n (distgroup-rank pg) (distgroup-world-size pg)))
+             (start (car bounds))
+             (end (cdr bounds))
+             (g-flat (ten/t-reshape g (list n)))
+             (rs-r (dist-reduce-scatter! pg seq g-flat 'mean)))
+        (if (eq (car rs-r) 'err)
+          (let ((_dz1 (free-tensor-map! sess acc-p))
+                (_dz2 (free-tensor-map! sess acc-m))
+                (_dz3 (free-tensor-map! sess acc-v)))
+            rs-r)
+          (let* ((g-sh (car (cdr rs-r)))
+                 (seq1 (cdr (cdr rs-r)))
+                 (p-flat (ten/t-reshape p (list n)))
+                 (p-sh-lazy (ten/t-contiguous (ten/t-slice p-flat 0 start end)))
+                 (p-sh-r (eval-one-rt! sess p-sh-lazy)))
+            (if (eq (car p-sh-r) 'err)
+              (let ((_d16 (free-tensor! sess g-sh))
+                    (_dz4 (free-tensor-map! sess acc-p))
+                    (_dz5 (free-tensor-map! sess acc-m))
+                    (_dz6 (free-tensor-map! sess acc-v)))
+                p-sh-r)
+              (let* ((p-sh (cdr p-sh-r))
+                     (m-sh (map-get-or sm k nil))
+                     (v-sh (map-get-or sv k nil))
+                     (upd-r (local-shard-adamw! sess p-sh g-sh m-sh v-sh step1 lr beta1 beta2 eps wd))
+                     (_d17 (free-tensor! sess g-sh))
+                     (_d18 (if (and (ten/tensor-is-rt-p p) (ten/tensor-is-rt-p p-sh)
+                                    (fx= (ten/tensor-rt-handle p-sh) (ten/tensor-rt-handle p)))
+                             nil
+                             (free-tensor! sess p-sh))))
+                (if (eq (car upd-r) 'err)
+                  (let ((_dz7 (free-tensor-map! sess acc-p))
+                        (_dz8 (free-tensor-map! sess acc-m))
+                        (_dz9 (free-tensor-map! sess acc-v)))
+                    upd-r)
+                  (let* ((upd-xs (cdr upd-r))
+                         (np-sh (car upd-xs))
+                         (nm-sh (car (cdr upd-xs)))
+                         (nv-sh (car (cdr (cdr upd-xs))))
+                         (ag-r (dist-all-gather-shaped! pg seq1 np-sh p-shape))
+                         (_d19 (free-tensor! sess np-sh)))
+                    (if (eq (car ag-r) 'err)
+                      (let ((_dz10 (free-tensor! sess nm-sh))
+                            (_dz11 (free-tensor! sess nv-sh))
+                            (_dz12 (free-tensor-map! sess acc-p))
+                            (_dz13 (free-tensor-map! sess acc-m))
+                            (_dz14 (free-tensor-map! sess acc-v)))
+                        ag-r)
+                      (let* ((np-full (car (cdr ag-r)))
+                             (seq2 (cdr (cdr ag-r))))
+                        (zero1-step-loop! pg seq2 params grads sm sv step1 (cdr ks)
+                                          lr beta1 beta2 eps wd
+                                          (put acc-p k np-full)
+                                          (put acc-m k nm-sh)
+                                          (put acc-v k nv-sh)))))))))))))
+
+  ;; Performs one ZeRO-1 optimizer step: reduce-scatter grads, local AdamW, all-gather params.
+  (def zero1-step! ((pg DistGroup) (seq i64) (params any) (grads any)
+                    (zero1-state any) (ks (list str)) (lr f64) (beta1 f64)
+                    (beta2 f64) (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sm (car zero1-state))
+           (sv (car (cdr zero1-state)))
+           (step (car (cdr (cdr zero1-state))))
+           (step1 (fx+ step 1)))
+      (zero1-step-loop! pg seq params grads sm sv step1 (s/sort-strings ks)
+                        lr beta1 beta2 eps wd (map) (map) (map))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; FSDP (ZeRO-3) with layer-level gather/release
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shards each layer weight in ks to its 1/W flat shard on alien-ml-rt.
+  (def- fsdp-shard-loop! ((pg DistGroup) (layer-params any) (ks (list str))
+                           (acc-shards any) (acc-shapes any)) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok (put (put acc-shards "__shapes__" acc-shapes) "__keys__" nil))
+      (let* ((sess (distgroup-sess pg))
+             (k (car ks))
+             (w (map-get-or layer-params k nil))
+             (w-shape (ten/tensor-shape w))
+             (n (ten/tensor-numel w))
+             (bounds (dist-chunk-bounds n (distgroup-rank pg) (distgroup-world-size pg)))
+             (w-flat (ten/t-reshape w (list n)))
+             (w-sh-lazy (ten/t-contiguous (ten/t-slice w-flat 0 (car bounds) (cdr bounds))))
+             (w-sh-r (eval-one-rt! sess w-sh-lazy)))
+        (if (eq (car w-sh-r) 'err)
+          (let ((_df1 (free-tensor-map! sess acc-shards)))
+            w-sh-r)
+          (fsdp-shard-loop! pg layer-params (cdr ks)
+                            (put acc-shards k (cdr w-sh-r))
+                            (put acc-shapes k w-shape))))))
+
+  ;; Shards layer-params for keys ks so each rank retains only its 1/W flat parameter shard.
+  (def fsdp-shard-layer! ((pg DistGroup) (layer-params any) (ks (list str))) -> (pair sym any) (!io !fs !net !try)
+    (let ((r (fsdp-shard-loop! pg layer-params ks (map) (map))))
+      (if (eq (car r) 'err)
+        r
+        (cons 'ok (put (cdr r) "__keys__" ks)))))
+
+  ;; Initializes sharded FSDP AdamW moment maps matching shard-params.
+  (def- fsdp-init-opt-loop! ((sess rt/RtSession) (shard-params any) (ks (list str))
+                             (acc-m any) (acc-v any)) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok (list acc-m acc-v 0))
+      (let* ((k (car ks))
+             (sh-t (map-get-or shard-params k nil))
+             (dt (ten/tensor-dtype sh-t))
+             (sh-shape (ten/tensor-shape sh-t))
+             (zm-r (ex/ml-upload-tensor! sess (ten/tensor-zeros sh-shape dt)))
+             (zv-r (ex/ml-upload-tensor! sess (ten/tensor-zeros sh-shape dt))))
+        (cond
+          ((eq (car zm-r) 'err)
+           (let ((_d20a (free-tensor-map! sess acc-m))
+                 (_d20b (free-tensor-map! sess acc-v)))
+             zm-r))
+          ((eq (car zv-r) 'err)
+           (let ((_d20 (free-tensor! sess (cdr zm-r)))
+                 (_d20c (free-tensor-map! sess acc-m))
+                 (_d20d (free-tensor-map! sess acc-v)))
+             zv-r))
+          (t (fsdp-init-opt-loop! sess shard-params (cdr ks)
+                                  (put acc-m k (cdr zm-r))
+                                  (put acc-v k (cdr zv-r))))))))
+
+  ;; Runs FSDP MLP forward layer-by-layer, freeing each full weight immediately after use.
+  (def- fsdp-fwd-loop! ((pg DistGroup) (seq i64) (shard-params any) (shapes any)
+                        (ks (list str)) (x ten/Tensor)
+                        (acts (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok (list x acts seq))
+      (let* ((sess (distgroup-sess pg))
+             (k (car ks))
+             (is-last (null (cdr ks)))
+             (w-sh (map-get-or shard-params k nil))
+             (w-shape (map-get-or shapes k nil))
+             (ag-r (dist-all-gather-shaped! pg seq w-sh w-shape)))
+        (if (eq (car ag-r) 'err)
+          (let ((_df2 (if (not (null acts)) (free-tensor! sess x) nil))
+                (_df3 (free-intermediate-acts! sess acts)))
+            ag-r)
+          (let* ((w-full (car (cdr ag-r)))
+                 (seq1 (cdr (cdr ag-r)))
+                 (lin (ops/t-linear x w-full nil))
+                 (out-lazy (if is-last lin (ops/t-silu lin)))
+                 (out-r (eval-one-rt! sess out-lazy))
+                 (_d21 (free-tensor! sess w-full)))
+            (if (eq (car out-r) 'err)
+              (let ((_df4 (if (not (null acts)) (free-tensor! sess x) nil))
+                    (_df5 (free-intermediate-acts! sess acts)))
+                out-r)
+              (fsdp-fwd-loop! pg seq1 shard-params shapes (cdr ks)
+                              (cdr out-r) (cons x acts))))))))
+
+  ;; Runs FSDP MLP backward layer-by-layer, freeing full weights and grads immediately.
+  (def- fsdp-bwd-loop! ((pg DistGroup) (seq i64) (shard-params any) (shapes any)
+                        (sm any) (sv any) (step1 i64) (rev-ks (list str))
+                        (acts (list ten/Tensor)) (dy ten/Tensor) (is-last bool)
+                        (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
+                        (acc-p any) (acc-m any) (acc-v any)) -> (pair sym any) (!io !fs !net !try)
+    (if (null rev-ks)
+      (cons 'ok (list acc-p (list acc-m acc-v step1) dy seq))
+      (let* ((sess (distgroup-sess pg))
+             (k (car rev-ks))
+             (x-i (car acts))
+             (w-sh (map-get-or shard-params k nil))
+             (w-shape (map-get-or shapes k nil))
+             (ag-r (dist-all-gather-shaped! pg seq w-sh w-shape)))
+        (if (eq (car ag-r) 'err)
+          (let ((_db0 (free-tensor! sess dy))
+                (_db1 (free-tensor-map! sess acc-p))
+                (_db2 (free-tensor-map! sess acc-m))
+                (_db3 (free-tensor-map! sess acc-v)))
+            ag-r)
+          (let* ((w-full (car (cdr ag-r)))
+                 (seq1 (cdr (cdr ag-r)))
+                 (vg (ag/value-and-grad
+                       (lambda (pair)
+                         (let* ((lin (ops/t-linear (cdr pair) (car pair) nil))
+                                (y (if is-last lin (ops/t-silu lin))))
+                           (ops/t-sum (ops/t-mul y dy) nil nil)))
+                       (cons w-full x-i)))
+                 (dw-lazy (car (cdr vg)))
+                 (dx-lazy (cdr (cdr vg)))
+                 (g-r (ex/ml-run! sess (list dw-lazy dx-lazy) nil))
+                 (_d22 (free-tensor! sess w-full))
+                 (_d23 (free-tensor! sess dy)))
+            (if (eq (car g-r) 'err)
+              (let ((_db4 (free-tensor-map! sess acc-p))
+                    (_db5 (free-tensor-map! sess acc-m))
+                    (_db6 (free-tensor-map! sess acc-v)))
+                g-r)
+              (let* ((dw-full (car (cdr g-r)))
+                     (dx-i (car (cdr (cdr g-r))))
+                     (n (ten/tensor-numel dw-full))
+                     (rs-r (dist-reduce-scatter! pg seq1 (ten/t-reshape dw-full (list n)) 'mean))
+                     (_d24 (free-tensor! sess dw-full)))
+                (if (eq (car rs-r) 'err)
+                  (let ((_d25 (free-tensor! sess dx-i))
+                        (_db7 (free-tensor-map! sess acc-p))
+                        (_db8 (free-tensor-map! sess acc-m))
+                        (_db9 (free-tensor-map! sess acc-v)))
+                    rs-r)
+                  (let* ((dw-sh (car (cdr rs-r)))
+                         (seq2 (cdr (cdr rs-r)))
+                         (m-sh (map-get-or sm k nil))
+                         (v-sh (map-get-or sv k nil))
+                         (upd-r (local-shard-adamw! sess w-sh dw-sh m-sh v-sh step1
+                                                    lr beta1 beta2 eps wd))
+                         (_d26 (free-tensor! sess dw-sh)))
+                    (if (eq (car upd-r) 'err)
+                      (let ((_d27 (free-tensor! sess dx-i))
+                            (_db10 (free-tensor-map! sess acc-p))
+                            (_db11 (free-tensor-map! sess acc-m))
+                            (_db12 (free-tensor-map! sess acc-v)))
+                        upd-r)
+                      (let* ((upd-xs (cdr upd-r))
+                             (nw-sh (car upd-xs))
+                             (nm-sh (car (cdr upd-xs)))
+                             (nv-sh (car (cdr (cdr upd-xs)))))
+                        (fsdp-bwd-loop! pg seq2 shard-params shapes sm sv step1
+                                        (cdr rev-ks) (cdr acts) dx-i nil
+                                        lr beta1 beta2 eps wd
+                                        (put acc-p k nw-sh)
+                                        (put acc-m k nm-sh)
+                                        (put acc-v k nv-sh)))))))))))))
+
+  ;; Frees intermediate saved activations (all except the original caller input x0).
+  (def- free-intermediate-acts! ((sess rt/RtSession) (acts (list ten/Tensor))) -> any (!io !fs !net !try)
+    (if (or (null acts) (null (cdr acts)))
+      nil
+      (let ((_d28 (free-tensor! sess (car acts))))
+        (free-intermediate-acts! sess (cdr acts)))))
+
+  ;; Runs one FSDP (ZeRO-3) MLP training step with layer-by-layer gather/release.
+  (def fsdp-mlp-step! ((pg DistGroup) (seq i64) (shard-params any) (shard-opt any)
+                       (x ten/Tensor) (targets ten/Tensor)
+                       (lr f64) (beta1 f64) (beta2 f64)
+                       (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (ks (map-get-or shard-params "__keys__" nil))
+           (shapes (map-get-or shard-params "__shapes__" nil)))
+      (if (null ks)
+        (cons 'err "fsdp-mlp-step!: shard-params has no keys")
+        (let ((opt-r (if (null shard-opt)
+                       (fsdp-init-opt-loop! sess shard-params ks (map) (map))
+                       (cons 'ok shard-opt))))
+          (if (eq (car opt-r) 'err)
+            opt-r
+            (let* ((opt-st (cdr opt-r))
+                   (sm (car opt-st))
+                   (sv (car (cdr opt-st)))
+                   (step1 (fx+ (car (cdr (cdr opt-st))) 1))
+                   (fwd-r (fsdp-fwd-loop! pg seq shard-params shapes ks x '())))
+              (if (eq (car fwd-r) 'err)
+                fwd-r
+                (let* ((fwd-xs (cdr fwd-r))
+                       (y-out (car fwd-xs))
+                       (acts (car (cdr fwd-xs)))
+                       (seq1 (car (cdr (cdr fwd-xs))))
+                       (loss-vg (ag/value-and-grad
+                                  (lambda (y)
+                                    (let ((diff (ops/t-sub y targets)))
+                                      (ops/t-mean (ops/t-mul diff diff) nil nil)))
+                                  y-out))
+                       (lg-r (ex/ml-run! sess (list (car loss-vg) (cdr loss-vg)) nil))
+                       (_d29 (free-tensor! sess y-out)))
+                  (if (eq (car lg-r) 'err)
+                    (let ((_d30 (free-intermediate-acts! sess acts)))
+                      lg-r)
+                    (let* ((loss-rt (car (cdr lg-r)))
+                           (dy-out (car (cdr (cdr lg-r))))
+                           (lv-r (tensor-to-scalar-f64! sess loss-rt))
+                           (_d31 (free-tensor! sess loss-rt)))
+                      (if (eq (car lv-r) 'err)
+                        (let ((_d32 (free-tensor! sess dy-out))
+                              (_d33 (free-intermediate-acts! sess acts)))
+                          lv-r)
+                        (let* ((loss-val (cdr lv-r))
+                               (bwd-r (fsdp-bwd-loop! pg seq1 shard-params shapes sm sv step1
+                                                      (reverse ks) acts dy-out t
+                                                      lr beta1 beta2 eps wd
+                                                      (put (put (map) "__shapes__" shapes) "__keys__" ks)
+                                                      (map) (map)))
+                               (_d34 (free-intermediate-acts! sess acts)))
+                          (if (eq (car bwd-r) 'err)
+                            bwd-r
+                            (let* ((bwd-xs (cdr bwd-r))
+                                   (new-sp (car bwd-xs))
+                                   (new-opt (car (cdr bwd-xs)))
+                                   (dx0 (car (cdr (cdr bwd-xs))))
+                                   (seq2 (car (cdr (cdr (cdr bwd-xs)))))
+                                   (_d35 (free-tensor! sess dx0)))
+                              (cons 'ok (list loss-val new-sp new-opt seq2))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1D Tensor Parallel (ColParallelLinear -> SiLU -> RowParallelLinear)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shards a column-parallel linear weight (out, in) and optional bias (out,) across pg.
+  (def tp-shard-col! ((pg DistGroup) (w-full ten/Tensor) (b-full any)) -> (pair sym any)
+    (let* ((wsh (ten/tensor-shape w-full))
+           (out-dim (nth-i64 wsh 0))
+           (bounds (dist-chunk-bounds out-dim (distgroup-rank pg) (distgroup-world-size pg)))
+           (start (car bounds))
+           (end (cdr bounds))
+           (w-sh (ten/t-contiguous (ten/t-slice w-full 0 start end)))
+           (b-sh (if (null b-full)
+                   nil
+                   (ten/t-contiguous (ten/t-slice b-full 0 start end)))))
+      (cons 'ok (cons w-sh b-sh))))
+
+  ;; Shards a row-parallel linear weight (out, in) along in-dim across pg; bias stays replicated.
+  (def tp-shard-row! ((pg DistGroup) (w-full ten/Tensor)) -> (pair sym any)
+    (let* ((wsh (ten/tensor-shape w-full))
+           (in-dim (nth-i64 wsh 1))
+           (bounds (dist-chunk-bounds in-dim (distgroup-rank pg) (distgroup-world-size pg)))
+           (start (car bounds))
+           (end (cdr bounds))
+           (w-sh (ten/t-contiguous (ten/t-slice w-full 1 start end))))
+      (cons 'ok w-sh)))
+
+  ;; Runs 1D TP MLP forward and backward with post-allreduce bias and replicated cotangent dy.
+  (def tp-mlp-fwd-bwd! ((tp-pg DistGroup) (seq i64) (x ten/Tensor)
+                        (w1-col ten/Tensor) (b1-col any)
+                        (w2-row ten/Tensor) (b2-rep any)
+                        (dy ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess tp-pg))
+           (h-lazy (ops/t-silu (ops/t-linear x w1-col b1-col)))
+           (yp-lazy (ops/t-linear h-lazy w2-row nil))
+           (fwd-r (ex/ml-run! sess (list h-lazy yp-lazy) nil)))
+      (if (eq (car fwd-r) 'err)
+        fwd-r
+        (let* ((h-sh (car (cdr fwd-r)))
+               (y-partial (car (cdr (cdr fwd-r))))
+               (ar-y (dist-all-reduce! tp-pg seq y-partial 'sum))
+               (_d36 (free-tensor! sess y-partial)))
+          (if (eq (car ar-y) 'err)
+            (let ((_d37 (free-tensor! sess h-sh)))
+              ar-y)
+            (let* ((y-sum (car (cdr ar-y)))
+                   (seq1 (cdr (cdr ar-y)))
+                   (y-r (if (null b2-rep)
+                          (cons 'ok y-sum)
+                          (let* ((yr (eval-one-rt! sess (ops/t-add y-sum b2-rep)))
+                                 (_d38 (free-tensor! sess y-sum)))
+                            yr))))
+              (if (eq (car y-r) 'err)
+                (let ((_d39 (free-tensor! sess h-sh)))
+                  y-r)
+                (let* ((y-out (cdr y-r))
+                       (dy-shape (ten/tensor-shape dy))
+                       (d-out (nth-i64 dy-shape (fx- (length dy-shape) 1)))
+                       (n-rows (if (fx> d-out 0) (fx/ (ten/tensor-numel dy) d-out) 0))
+                       (dy-2d (ten/t-reshape dy (list n-rows d-out)))
+                       (vg2 (ag/value-and-grad
+                              (lambda (p)
+                                (ops/t-sum (ops/t-mul (ops/t-linear (car p) (cdr p) nil) dy) nil nil))
+                              (cons h-sh w2-row)))
+                       (bwd2-list (if (null b2-rep)
+                                    (list (car (cdr vg2)) (cdr (cdr vg2)))
+                                    (list (ops/t-sum dy-2d 0 nil) (car (cdr vg2)) (cdr (cdr vg2)))))
+                       (bwd2-r (ex/ml-run! sess bwd2-list nil))
+                       (_d40 (free-tensor! sess h-sh)))
+                  (if (eq (car bwd2-r) 'err)
+                    (let ((_d41 (free-tensor! sess y-out)))
+                      bwd2-r)
+                    (let* ((bwd2-xs (cdr bwd2-r))
+                           (db2-rep (if (null b2-rep) nil (car bwd2-xs)))
+                           (dh-sh (if (null b2-rep) (car bwd2-xs) (car (cdr bwd2-xs))))
+                           (dw2-row (if (null b2-rep) (car (cdr bwd2-xs)) (car (cdr (cdr bwd2-xs)))))
+                           (bwd1-r
+                             (if (null b1-col)
+                               (let* ((vg1 (ag/value-and-grad
+                                             (lambda (p)
+                                               (let ((h (ops/t-silu (ops/t-linear (car p) (cdr p) nil))))
+                                                 (ops/t-sum (ops/t-mul h dh-sh) nil nil)))
+                                             (cons x w1-col)))
+                                      (g1 (cdr vg1)))
+                                 (ex/ml-run! sess (list (car g1) (cdr g1)) nil))
+                               (let* ((vg1 (ag/value-and-grad
+                                             (lambda (p)
+                                               (let* ((x0 (car p))
+                                                      (w1 (car (cdr p)))
+                                                      (b1 (car (cdr (cdr p))))
+                                                      (h (ops/t-silu (ops/t-linear x0 w1 b1))))
+                                                 (ops/t-sum (ops/t-mul h dh-sh) nil nil)))
+                                             (list x w1-col b1-col)))
+                                      (g1 (cdr vg1)))
+                                 (ex/ml-run! sess (list (car g1) (car (cdr g1)) (car (cdr (cdr g1)))) nil))))
+                           (_d42 (free-tensor! sess dh-sh)))
+                      (if (eq (car bwd1-r) 'err)
+                        (let ((_d43 (free-tensor! sess y-out))
+                              (_d44 (free-tensor! sess db2-rep))
+                              (_d45 (free-tensor! sess dw2-row)))
+                          bwd1-r)
+                        (let* ((bwd1-xs (cdr bwd1-r))
+                               (dx-partial (car bwd1-xs))
+                               (dw1-col (car (cdr bwd1-xs)))
+                               (db1-col (if (null b1-col) nil (car (cdr (cdr bwd1-xs)))))
+                               (ar-dx (dist-all-reduce! tp-pg seq1 dx-partial 'sum))
+                               (_d46 (free-tensor! sess dx-partial)))
+                          (if (eq (car ar-dx) 'err)
+                            (let ((_d47 (free-tensor! sess y-out))
+                                  (_d48 (free-tensor! sess db2-rep))
+                                  (_d49 (free-tensor! sess dw2-row))
+                                  (_d50 (free-tensor! sess dw1-col))
+                                  (_d51 (free-tensor! sess db1-col)))
+                              ar-dx)
+                            (let* ((dx (car (cdr ar-dx)))
+                                   (seq2 (cdr (cdr ar-dx))))
+                              (cons 'ok (list y-out dx dw1-col db1-col dw2-row db2-rep seq2))))))))))))))))
+
+  ;; Accumulates the sum of squared elements across a list of gradient tensors on sess.
+  (def- sum-sq-leaves! ((sess rt/RtSession) (leaves (list ten/Tensor))
+                       (acc f64)) -> (pair sym any) (!io !fs !net !try)
+    (if (null leaves)
+      (cons 'ok acc)
+      (let* ((g (car leaves))
+             (sq-r (eval-one-rt! sess (ops/t-sum (ops/t-mul g g) nil nil))))
+        (if (eq (car sq-r) 'err)
+          sq-r
+          (let* ((sq-t (cdr sq-r))
+                 (v-r (tensor-to-scalar-f64! sess sq-t))
+                 (_d52 (free-tensor! sess sq-t)))
+            (if (eq (car v-r) 'err)
+              v-r
+              (sum-sq-leaves! sess (cdr leaves) (f64+ acc (cdr v-r)))))))))
+
+  ;; Scales every leaf tensor in a PyTree by scale and materializes on sess.
+  (def- scale-tree-rt! ((sess rt/RtSession) (tree any) (scale f64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((leaves (ag/tree-leaves tree)))
+      (if (null leaves)
+        (cons 'ok tree)
+        (let* ((scaled-tree (ag/tree-map
+                              (lambda (g)
+                                (ops/t-mul g (ten/tensor-full '() (ten/tensor-dtype g) scale)))
+                              tree))
+               (scaled-leaves (ag/tree-leaves scaled-tree))
+               (r (ex/ml-run! sess scaled-leaves nil)))
+          (if (eq (car r) 'err)
+            r
+            (let* ((rt-leaves (cdr r)))
+              (cons 'ok (rebuild-tree-from-leaves tree rt-leaves))))))))
+
+  ;; Rebuilds a PyTree structure replacing leaves in canonical order from rt-leaves.
+  (def- rebuild-tree-step ((tree any) (leaves (list ten/Tensor))) -> (pair any (list ten/Tensor))
+    (cond
+      ((ten/tensor-p tree)
+       (cons (car leaves) (cdr leaves)))
+      ((null tree)
+       (cons nil leaves))
+      ((pairp tree)
+       (let* ((ra (rebuild-tree-step (car tree) leaves))
+              (rb (rebuild-tree-step (cdr tree) (cdr ra))))
+         (cons (cons (car ra) (car rb)) (cdr rb))))
+      ((mapp tree)
+       (let ((ks (s/sort-strings (map-keys tree))))
+         (rebuild-map-step tree ks leaves (map))))
+      (t (cons tree leaves))))
+
+  ;; Rebuilds a map PyTree replacing leaf values in sorted key order.
+  (def- rebuild-map-step ((m any) (ks (list str)) (leaves (list ten/Tensor))
+                          (acc any)) -> (pair any (list ten/Tensor))
+    (if (null ks)
+      (cons acc leaves)
+      (let* ((k (car ks))
+             (r (rebuild-tree-step (map-get-or m k nil) leaves)))
+        (rebuild-map-step m (cdr ks) (cdr r) (put acc k (car r))))))
+
+  ;; Rebuilds a PyTree from a flat list of replacement leaves.
+  (def- rebuild-tree-from-leaves ((tree any) (leaves (list ten/Tensor))) -> any
+    (car (rebuild-tree-step tree leaves)))
+
+  ;; Clips replicated and TP-sharded gradients by global L2 norm without double-counting replicated norms.
+  (def tp-clip-grad-norm! ((tp-pg DistGroup) (seq i64) (rep-grads any)
+                           (sharded-grads any) (max-norm f64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess tp-pg))
+           (rep-r (sum-sq-leaves! sess (ag/tree-leaves rep-grads) 0.0)))
+      (if (eq (car rep-r) 'err)
+        rep-r
+        (let* ((rep-sq (cdr rep-r))
+               (sh-r (sum-sq-leaves! sess (ag/tree-leaves sharded-grads) 0.0)))
+          (if (eq (car sh-r) 'err)
+            sh-r
+            (let* ((sh-sq-local (cdr sh-r))
+                   (sh-t (ten/tensor-from-f64-list '(1) (list sh-sq-local)))
+                   (ar (dist-all-reduce! tp-pg seq sh-t 'sum)))
+              (if (eq (car ar) 'err)
+                ar
+                (let* ((sh-sum-t (car (cdr ar)))
+                       (seq1 (cdr (cdr ar)))
+                       (sh-sum-r (tensor-to-scalar-f64! sess sh-sum-t))
+                       (_d53 (free-tensor! sess sh-sum-t)))
+                  (if (eq (car sh-sum-r) 'err)
+                    sh-sum-r
+                    (let* ((total-norm (f64sqrt (f64+ rep-sq (cdr sh-sum-r))))
+                           (scale (if (f64> total-norm max-norm)
+                                    (f64/ max-norm (f64+ total-norm 1e-12))
+                                    1.0))
+                           (cr-r (scale-tree-rt! sess rep-grads scale)))
+                      (if (eq (car cr-r) 'err)
+                        cr-r
+                        (let ((cs-r (scale-tree-rt! sess sharded-grads scale)))
+                          (if (eq (car cs-r) 'err)
+                            (let ((_d54 (free-tensor-list! sess (ag/tree-leaves (cdr cr-r)))))
+                              cs-r)
+                            (cons 'ok (list (cdr cr-r) (cdr cs-r) total-norm seq1))))))))))))))))
