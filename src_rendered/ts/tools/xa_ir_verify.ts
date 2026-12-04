@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 391 fns, 0 structs | 49 effectful]
+// [Alien pure view (ts) | 394 fns, 0 structs | 49 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4759,28 +4759,48 @@ export function xavBuildEncAll114Ir(): readonly unknown[] {
   return xavAppendFast(xavBuildEncCodeIr(), tail_2);
 }
 
-/** Collapse runs of spaces and tabs into single spaces for deterministic objdump comparison. */
-export function xavCollapseWsLoop(s: string, i: bigint, n: bigint, prevSp: boolean, acc: XaiStrList): string {
-  if ((i >= n)) {
-    return bytesConcat(reverse(acc));
+/** Skip one horizontal whitespace run without constructing a list of individual bytes. */
+// local
+function xavSkipHws(s: string, i: bigint, n: bigint): bigint {
+  if (((i < n) &&
+    al_truthy((() => {
+      const b = al_at(s, i);
+      return (al_bool((b === 32n)) || al_bool((b === 9n)));
+    })()))) {
+    return xavSkipHws(s, al_wrap((i + 1n)), n);
   } else {
-    const cc = al_at(s, i);
-    if (((cc === 32n) || (cc === 9n))) {
-      if (al_truthy(prevSp)) {
-        return xavCollapseWsLoop(s, al_wrap((i + 1n)), n, true, acc);
+    return i;
+  }
+}
+
+/** Preserve existing single spaces and slice only at tabs or runs that actually need normalizing. */
+// local
+function xavCollapseWsLoop(s: string, i: bigint, n: bigint, start: bigint, acc: XaiStrList): string {
+  if ((i >= n)) {
+    if ((acc === null)) {
+      return s;
+    } else {
+      return bytesConcat(reverse(cons(al_sub(s, start, n), acc)));
+    }
+  } else {
+    const b = al_at(s, i);
+    if (((b === 32n) || (b === 9n))) {
+      const end = xavSkipHws(s, al_wrap((i + 1n)), n);
+      if (((b === 32n) && (end === al_wrap((i + 1n))))) {
+        return xavCollapseWsLoop(s, end, n, start, acc);
       } else {
-        return xavCollapseWsLoop(s, al_wrap((i + 1n)), n, true, cons(" ", acc));
+        return xavCollapseWsLoop(s, end, n, end, cons(" ", cons(al_sub(s, start, i), acc)));
       }
     } else {
-      return xavCollapseWsLoop(s, al_wrap((i + 1n)), n, null, cons(bytesByte(cc), acc));
+      return xavCollapseWsLoop(s, al_wrap((i + 1n)), n, start, acc);
     }
   }
 }
 
-/** Trim and normalize internal horizontal whitespace in a disassembled instruction line. */
+/** Trim and normalize horizontal whitespace without changing instruction boundaries or operands. */
 export function xavCollapseWs(s: string): string {
   const t1 = xavTrim(s);
-  return xavCollapseWsLoop(t1, 0n, al_len(t1), null, null);
+  return xavCollapseWsLoop(t1, 0n, al_len(t1), 0n, null);
 }
 
 /** Truncate a disassembly line at the first occurrence of a delimiter byte (e.g. '#' or '<'). */
@@ -6259,7 +6279,76 @@ export function xavAirCheckAllDom(blks: readonly unknown[], reach: XaiIntSet, do
   }
 }
 
-/** Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p) */
+/** These operations safepoint independently of their operands, attributes and callees. */
+// local
+function xavAirOpAlwaysSpP(op: string): boolean {
+  return (
+    al_equal(op, "call.clo") ||
+    (
+      al_equal(op, "h.mv.call") ||
+      (
+        al_equal(op, "tailcall.clo") ||
+        (
+          al_equal(op, "l.alloc") ||
+          (
+            al_equal(op, "l.alloc.fill") ||
+            (
+              al_equal(op, "h.cons") ||
+              (
+                al_equal(op, "h.clo.new") ||
+                (
+                  al_equal(op, "h.add") ||
+                  (
+                    al_equal(op, "h.sub") ||
+                    (
+                      al_equal(op, "h.mul") ||
+                      (
+                        al_equal(op, "h.div") ||
+                        (
+                          al_equal(op, "h.mod") ||
+                          (
+                            al_equal(op, "h.f64.box") ||
+                            (
+                              al_equal(op, "h.map.put") ||
+                              (
+                                al_equal(op, "h.map.put.reuse") ||
+                                (
+                                  al_equal(op, "h.rev.reuse") ||
+                                  (
+                                    al_equal(op, "h.str.cat") ||
+                                    (
+                                      al_equal(op, "h.struct.new") ||
+                                      (
+                                        al_equal(op, "h.vec.new") ||
+                                        (
+                                          al_equal(op, "h.vec.set") ||
+                                          (
+                                            al_equal(op, "h.vec.set.reuse") ||
+                                            (al_equal(op, "h.arena.exit") || al_equal(op, "h.catch.exit"))
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p). */
 export function xavAirInstIsSafepointP(ins: readonly unknown[], fnEffMap: XaiStrSet): boolean {
   const op = nth(1n, ins);
   const args = nth(2n, ins);
@@ -6283,29 +6372,8 @@ export function xavAirInstIsSafepointP(ins: readonly unknown[], fnEffMap: XaiStr
   } else if (al_equal(op, "call.rt")) {
     return al_bool((!(al_truthy(xavAirClausesHasAttrP(cls, "nogc")) &&
       (!(al_truthy(xavAirClausesHasAttrP(cls, "safepoint")))))));
-  } else if ((al_equal(op, "l.alloc") ||
-    al_equal(op, "l.alloc.fill") ||
-    al_equal(op, "h.cons") ||
-    al_equal(op, "h.clo.new") ||
-    al_equal(op, "h.add") ||
-    al_equal(op, "h.sub") ||
-    al_equal(op, "h.mul") ||
-    al_equal(op, "h.div") ||
-    al_equal(op, "h.mod") ||
-    al_equal(op, "h.f64.box") ||
-    al_equal(op, "h.map.put") ||
-    al_equal(op, "h.map.put.reuse") ||
-    al_equal(op, "h.rev.reuse") ||
-    al_equal(op, "h.str.cat") ||
-    al_equal(op, "h.struct.new") ||
-    al_equal(op, "h.vec.new") ||
-    al_equal(op, "h.vec.set") ||
-    al_equal(op, "h.vec.set.reuse") ||
-    al_equal(op, "h.arena.exit") ||
-    al_equal(op, "h.catch.exit"))) {
-    return true;
   } else {
-    return null;
+    return xavAirOpAlwaysSpP(op);
   }
 }
 
@@ -6374,17 +6442,18 @@ export function xavAirP1StepInsts(insts: readonly unknown[], defd: XaiStrSet, po
     const dsts = nth(0n, ins);
     const op = nth(1n, ins);
     const args = nth(2n, ins);
-    const uvs = xavAirOpndsVarsLoop(args, null);
+    const spP = (((al_len(defd) > 0n) || (al_len(untag) > 0n)) ? xavAirInstIsSafepointP(ins, fnEffMap) : null);
+    const checkCall = (
+      al_truthy(spP)
+        ? (al_truthy(xavAirIsAnyCallP(op)) ? al_bool((al_len(defd) > 0n)) : null)
+        : null
+    );
+    const uvs = ((al_truthy(checkCall) || (al_len(pois) > 0n)) ? xavAirOpndsVarsLoop(args, null) : null);
     const e1 = xavAirP1CheckPoisoned(uvs, pois, fnName, bname);
     if ((!(e1 === null))) {
       return [null, null, e1];
     } else {
-      const spP = xavAirInstIsSafepointP(ins, fnEffMap);
-      const e2 = (
-        (al_truthy(spP) && al_truthy(xavAirIsAnyCallP(op)))
-          ? xavAirP1CheckCallArgs(uvs, defd, op, fnName, bname)
-          : null
-      );
+      const e2 = (al_truthy(checkCall) ? xavAirP1CheckCallArgs(uvs, defd, op, fnName, bname) : null);
       if ((!(e2 === null))) {
         return [null, null, e2];
       } else if ((al_truthy(spP) && (al_len(untag) > 0n))) {
@@ -6672,12 +6741,16 @@ export function xavAirScanModItems(items: unknown, fns: readonly unknown[], fnEf
         const fnName = xavAirId(nth(1n, it));
         const body0 = tail(tail(tail(tail(tail(it)))));
         const hasAttrs = (pairp(body0) && (pairp(head(body0)) && al_equal(xavAirId(head(head(body0))), "attrs")));
-        if ((al_truthy(hasAttrs) &&
+        if ((fnName === null)) {
+          return [null, null, fnEffMap, "invalid AIR function name"];
+        } else if (fnEffMap.has(fnName)) {
+          return [null, null, fnEffMap, ("duplicate AIR function name: " + fnName)];
+        } else if ((al_truthy(hasAttrs) &&
           ((xavListLen(head(body0)) < 1n) || (!al_truthy(xavAirClausesProperP(tail(head(body0)))))))) {
           return [null, null, fnEffMap, "malformed function (attrs ...) form"];
         } else {
           const allocP = (al_truthy(hasAttrs) ? xavAirFnHasAllocEffP(tail(head(body0))) : null);
-          return xavAirScanModItems(tail(items), cons(it, fns), ((fnName === null) ? fnEffMap : mapPut(fnEffMap, fnName, allocP)));
+          return xavAirScanModItems(tail(items), cons(it, fns), mapPut(fnEffMap, fnName, allocP));
         }
       }
     } else {
@@ -6700,16 +6773,29 @@ export function xavAirVerifyFnsLoop(fns: readonly unknown[], fnEffMap: XaiStrSet
   }
 }
 
-/** Compute actual transitive safepointing effects from function bodies (never blindly trust attrs!) */
+/**
+ * The effect pass only needs to parse operands and clauses for calls that may or may not safepoint.
+ * The later structural pass still parses and validates every statement, including faulting shapes here.
+ */
 export function xavAirEffRawInstSpP(form: unknown, fnEffMap: XaiStrSet): boolean {
   if ((!pairp(form))) {
     return null;
   } else {
-    const [ok, ins, _e] = xavAirParseInst(form);
-    if ((ok === null)) {
+    const head_2 = xavAirId(head(form));
+    const rhs = (al_equal(head_2, "=") ? nth(2n, form) : null);
+    const op = (al_equal(head_2, "=") ? (pairp(rhs) ? xavAirId(head(rhs)) : null) : head_2);
+    if ((op === null)) {
       return null;
+    } else if (al_truthy(xavAirOpAlwaysSpP(op))) {
+      return true;
+    } else if ((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt"))) {
+      const [ok, ins, _e] = xavAirParseInst(form);
+      return (al_truthy(ok) ? xavAirInstIsSafepointP(ins, fnEffMap) : null);
+    } else if ((al_equal(op, "tailcall") || al_equal(op, "tailcall.u") || al_equal(op, "tailcall.rt"))) {
+      const [ok, ins, _e] = xavAirParseInst(form);
+      return (al_truthy(ok) ? xavAirTermIsSafepointP(ins, fnEffMap) : null);
     } else {
-      return al_or(xavAirInstIsSafepointP(ins, fnEffMap), () => xavAirTermIsSafepointP(ins, fnEffMap));
+      return null;
     }
   }
 }
@@ -9517,6 +9603,8 @@ export function xavAmirShapeErr(fents: unknown): unknown {
 export function xavAmirDumpShapeErr(form: unknown): unknown {
   if ((!(xavListLen(form) === 5n))) {
     return "malformed xa-air-mir-dump (expected 5 elements)";
+  } else if (((nth(2n, form) === null) && (nth(3n, form) === null) && (nth(4n, form) === null))) {
+    return "empty xa-air-mir-dump (no AIR or MIR input)";
   } else {
     const e = xavAmirShapeErr(nth(4n, form));
     if ((e === null)) {
@@ -10875,9 +10963,42 @@ export function xavStCrashRes(kind: unknown, msg: string): unknown {
   }
 }
 
+/** Check malformed module boundaries without changing the numbered negative corpus or its manifest. */
+// local
+function xavStShapeErrors(rtTbls: readonly unknown[]): string | null {
+  const [ok1, err1, _a1, _f1, _i1] = xavVerifyAirFormRt([
+  sym("air-module"),
+  sym("r12"),
+  [
+    sym("func"),
+    sym("same"),
+    null,
+    sym("->"),
+    [sym("val")],
+    [sym("block"), sym("entry"), null, [sym("ret"), null]]
+  ],
+  [
+    sym("func"),
+    sym("same"),
+    null,
+    sym("->"),
+    [sym("val")],
+    [sym("block"), sym("entry"), null, [sym("ret"), null]]
+  ]
+], rtTbls);
+  const [ok2, err2, _a2, _f2, _i2] = xavVerifyAirFormRt([sym("xa-air-mir-dump"), sym("air"), null, null, null], rtTbls);
+  if ((al_truthy(ok1) || (!(al_equal(err1, "duplicate AIR function name: same"))))) {
+    return "duplicate AIR function was not rejected";
+  } else if ((al_truthy(ok2) || (!(al_equal(err2, "empty xa-air-mir-dump (no AIR or MIR input)"))))) {
+    return "empty AIR/MIR dump was not rejected";
+  } else {
+    return null;
+  }
+}
+
 /**
  * Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
- * the positive MIR fixtures) using shared runtime tables.
+ * the positive MIR fixtures and module-shape checks) using shared runtime tables.
  */
 /** @caps (!fs !exec !try) */
 export function xavStRunOneRaw(job: unknown, comp: string, td: string, rtTbls: readonly unknown[], verbose: unknown): unknown {
@@ -10914,8 +11035,13 @@ export function xavStRunOneRaw(job: unknown, comp: string, td: string, rtTbls: r
     if ((ok === null)) {
       return [ok, ncnt, xavListLen(negs), logs, err];
     } else {
-      const [pok, plogs, perr] = xavRunAirPosRtLoop(xavAirMirPositiveTests(), rtTbls, verbose, null);
-      return [pok, ncnt, xavListLen(negs), xavAppendFast(logs, plogs), perr];
+      const shapeError = xavStShapeErrors(rtTbls);
+      if ((!(shapeError === null))) {
+        return [null, ncnt, xavListLen(negs), logs, shapeError];
+      } else {
+        const [pok, plogs, perr] = xavRunAirPosRtLoop(xavAirMirPositiveTests(), rtTbls, verbose, null);
+        return [pok, ncnt, xavListLen(negs), xavAppendFast(logs, plogs), perr];
+      }
     }
   } else {
     return [null, ("unknown self-test job kind: " + String(kind))];

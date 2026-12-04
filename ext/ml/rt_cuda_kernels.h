@@ -1,6 +1,13 @@
 #ifndef ALIEN_ML_RT_CUDA_KERNELS_H
 #define ALIEN_ML_RT_CUDA_KERNELS_H
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#endif
+#include "rt_ptx_entry.h"
+
+#define RT_CPU_ISA_TAG_SIZE 128
+
 static inline size_t rt_cuda_align_alloc(size_t nbytes) {
     if (nbytes < 256u) return 256u;
     if (nbytes <= (1u << 20)) {
@@ -466,82 +473,48 @@ static bool rt_verify_cached_so(const char *so_path, const char *sha_path) {
     return memcmp(expected, actual, 64) == 0;
 }
 
-/* Returns true when c may continue a PTX identifier. */
-static bool rt_ptx_ident_char(char c) {
-    return isalnum((unsigned char)c) || c == '_' || c == '$';
+/* Fingerprints the native compiler's host ISA inputs for the C11 kernel cache.
+ * Full feature words distinguish CPUs that share the same headline AVX level. */
+static void rt_cpu_isa_tag(char *out, size_t outsz) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    unsigned int cpu = 0, l1c = 0, l1d = 0, l7b = 0, l7c = 0, l7d = 0;
+    unsigned int l71a = 0, l71d = 0, extc = 0, max7, a, b, c, d;
+    unsigned int xcr0_lo = 0, xcr0_hi = 0;
+    if (__get_cpuid(1, &cpu, &b, &l1c, &l1d) && (l1c & bit_OSXSAVE)) {
+        /* CPUID can advertise AVX extensions that the OS has not enabled. */
+        __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    }
+    if (__get_cpuid_count(7, 0, &max7, &l7b, &l7c, &l7d) && max7 >= 1)
+        __cpuid_count(7, 1, l71a, b, c, l71d);
+    __get_cpuid(0x80000001u, &a, &b, &extc, &d);
+    snprintf(out, outsz, "isa=x86_64:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x:%08x%08x|",
+             cpu, l1c, l1d, l7b, l7c, l7d, l71a, l71d, extc, xcr0_hi, xcr0_lo);
+#elif defined(__aarch64__) && defined(__linux__)
+    snprintf(out, outsz, "isa=aarch64:%lx:%lx|",
+             (unsigned long)getauxval(AT_HWCAP), (unsigned long)getauxval(AT_HWCAP2));
+#else
+    snprintf(out, outsz, "isa=generic|");
+#endif
 }
 
-/* Returns the first byte after the PTX comment starting at p, p itself when no
- * comment starts there, or NULL for an unterminated block comment. */
-static const char *rt_ptx_skip_comment(const char *p) {
-    if (p[0] == '/' && p[1] == '/') {
-        while (*p && *p != '\n') p++;
-        return p;
-    }
-    if (p[0] == '/' && p[1] == '*') {
-        const char *end = strstr(p + 2, "*/");
-        return end ? end + 2 : NULL;
-    }
-    return p;
-}
-
-/* Skips whitespace and comments; NULL on an unterminated block comment. */
-static const char *rt_ptx_skip_ws(const char *p) {
-    for (;;) {
-        while (isspace((unsigned char)*p)) p++;
-        const char *q = rt_ptx_skip_comment(p);
-        if (!q || q == p) return q;
-        p = q;
-    }
-}
-
-/* Counts the .param declarations of `.entry <name>` in a PTX module so a launch
- * can be checked against the kernel's parameter list before cuLaunchKernel
- * reads it. Comments and quoted strings are skipped; returns -1 when the entry
- * cannot be found. */
+/* Counts .param declarations for the requested entry before launch. Returns -1
+ * for a missing entry or an unterminated parameter list. */
 static int rt_ptx_entry_param_count(const char *ptx, const char *name) {
-    size_t nlen = strlen(name);
-    const char *p = ptx;
-    while (*p) {
-        const char *q = rt_ptx_skip_comment(p);
-        if (!q) return -1;
-        if (q != p) {
-            p = q;
-            continue;
-        }
-        if (*p == '"') {
-            for (p++; *p && *p != '"' && *p != '\n'; p++) {}
-            if (*p == '"') p++;
-            continue;
-        }
-        if (strncmp(p, ".entry", 6) != 0 || (p > ptx && rt_ptx_ident_char(p[-1])) ||
-            !isspace((unsigned char)p[6])) {
-            p++;
-            continue;
-        }
-        const char *n = rt_ptx_skip_ws(p + 6);
-        if (!n) return -1;
-        if (strncmp(n, name, nlen) != 0 || rt_ptx_ident_char(n[nlen])) {
-            p += 6;
-            continue;
-        }
-        const char *s = rt_ptx_skip_ws(n + nlen);
-        if (!s) return -1;
-        if (*s != '(') return 0;
-        int count = 0;
-        for (s++;;) {
-            s = rt_ptx_skip_ws(s);
-            if (!s || !*s) return -1;
-            if (*s == ')') return count;
-            if (strncmp(s, ".param", 6) == 0 && !rt_ptx_ident_char(s[6])) {
-                count++;
-                s += 6;
-            } else {
-                s++;
-            }
+    const char *s = rt_ptx_find_entry(ptx, name);
+    if (!s) return -1;
+    if (*s != '(') return 0;
+    int count = 0;
+    for (s++;;) {
+        s = rt_ptx_skip_ws(s);
+        if (!s || !*s) return -1;
+        if (*s == ')') return count;
+        if (strncmp(s, ".param", 6) == 0 && !rt_ptx_ident_char(s[6])) {
+            count++;
+            s += 6;
+        } else {
+            s++;
         }
     }
-    return -1;
 }
 
 static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
@@ -622,6 +595,15 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         if (code_len > 0) memcpy(ptx_cstr, code, code_len);
         ptx_cstr[code_len] = '\0';
         int ptx_nparams = rt_ptx_entry_param_count(ptx_cstr, name);
+        if (ptx_nparams < 0) {
+            /* Fail closed: without a parameter count every launch would go unchecked
+             * and cuLaunchKernel could read past the supplied argument array. */
+            free(ptx_cstr);
+            if (errcode) strcpy(errcode, "ERR_COMPILE");
+            if (errbuf && errsz > 0)
+                snprintf(errbuf, errsz, "PTX has no parseable .entry %.128s parameter list", name);
+            return -1;
+        }
 
         CUmodule mod = NULL;
         CUresult r = st->cu.cuModuleLoadDataEx(&mod, ptx_cstr, 0, NULL, NULL);
@@ -663,10 +645,15 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
 #endif
         static const char KEY_PREFIX[] = "c11-v13|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math|";
         static const char KEY_FMA[] = "c11-v13|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math -mfma|";
+        char isa_tag[RT_CPU_ISA_TAG_SIZE];
+        rt_cpu_isa_tag(isa_tag, sizeof(isa_tag));
         RtSha256 ctx;
         rt_sha256_init(&ctx);
         if (use_fma) rt_sha256_update(&ctx, KEY_FMA, sizeof(KEY_FMA) - 1);
         else rt_sha256_update(&ctx, KEY_PREFIX, sizeof(KEY_PREFIX) - 1);
+        /* -march=native objects run only on hosts with the same ISA extensions, and
+         * the shared prologue is compiled into every kernel: key on both. */
+        rt_sha256_update(&ctx, isa_tag, strlen(isa_tag));
         rt_sha256_update(&ctx, ALIEN_KERNEL_PROLOGUE, sizeof(ALIEN_KERNEL_PROLOGUE) - 1);
         if (code_len > 0) rt_sha256_update(&ctx, code, code_len);
         char hex[65];

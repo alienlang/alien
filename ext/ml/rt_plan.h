@@ -169,16 +169,17 @@ static bool rt_plan_parse_opt_ref(const char *tok, int n_inputs, int cur_op,
     return rt_plan_parse_ref(tok, n_inputs, cur_op, last_use, out, errbuf, errsz);
 }
 
+/* Successful ops publish a fresh slot. A register only refers backwards and
+ * remains live through its last use; inputs are pinned by delaying donation
+ * until commit. Literal handles, unlike those two, need a generation check. */
 static inline RtSlot *rt_plan_resolve_slot(RtState *st, const RtPlanRef *ref,
-                                           const uint64_t *reg_h, const uint64_t *in_h,
-                                           uint64_t *out_h) {
-    uint64_t h = 0;
-    if (ref->kind == REF_REG) h = reg_h[ref->idx];
-    else if (ref->kind == REF_INPUT) h = in_h[ref->idx];
-    else if (ref->kind == REF_HANDLE) h = ref->handle;
-    else { if (out_h) *out_h = 0; return NULL; }
-    if (out_h) *out_h = h;
-    return rt_lookup_handle(st, h);
+                                           const uint64_t *reg_h, RtSlot *const *in_slots) {
+    switch (ref->kind) {
+        case REF_REG: return &st->slots[rt_handle_slot(reg_h[ref->idx])];
+        case REF_INPUT: return in_slots[ref->idx];
+        case REF_HANDLE: return rt_lookup_handle(st, ref->handle);
+        default: return NULL;
+    }
 }
 
 static bool rt_plan_parse_f64_tok(const char *tok, double *out) {
@@ -563,9 +564,9 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
 
 static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
                                int *out_plan_id, char *errcode, char *errbuf, size_t errsz) {
-    if (!raw || raw_len == 0) {
+    if (!raw || raw_len == 0 || raw_len > RT_MAX_BLOB_READ_BYTES) {
         strcpy(errcode, "ERR_PARSE");
-        snprintf(errbuf, errsz, "empty plan buffer");
+        snprintf(errbuf, errsz, "invalid plan buffer length");
         return false;
     }
     if (memchr(raw, '\0', raw_len) || memchr(raw, '\r', raw_len)) {
@@ -707,7 +708,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
 }
 
 static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
-                            const uint64_t *reg_h, const uint64_t *in_h,
+                            const uint64_t *reg_h, RtSlot *const *in_slots,
                             uint64_t *out_h, bool *mutated_ext,
                             char *errcode, char *errbuf, size_t errsz) {
     switch (op->kind) {
@@ -717,43 +718,43 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
         case POP_ARANGE:
             return rt_op_arange(st, op->dtype, op->dims[0], out_h, errcode, errbuf, errsz);
         case POP_EW_UNARY: {
-            RtSlot *s = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
+            RtSlot *s = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
             if (!s) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_ew_unary(st, op->sub_op, s, out_h, errcode, errbuf, errsz);
         }
         case POP_EW_BINARY: {
-            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
+            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
             if (!sa || !sb) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_ew_binary(st, op->sub_op, sa, sb, out_h, errcode, errbuf, errsz);
         }
         case POP_EW_TERNARY: {
-            RtSlot *sc = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
-            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_h, NULL);
+            RtSlot *sc = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
             if (!sc || !sa || !sb) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_ew_ternary_where(st, sc, sa, sb, out_h, errcode, errbuf, errsz);
         }
         case POP_CAST: {
-            RtSlot *s = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
+            RtSlot *s = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
             if (!s) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_cast(st, op->dtype, s, out_h, errcode, errbuf, errsz);
         }
         case POP_COPY_STRIDED: {
-            RtSlot *s = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
+            RtSlot *s = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
             if (!s) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_copy_strided(st, s, (int)op->dims[0], op->dims[1], op->shape, op->in_st,
                                       op->dims[2], op->dims[3], op->out_st, out_h, errcode, errbuf, errsz);
         }
         case POP_CONCAT2: {
-            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
+            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
             if (!sa || !sb) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_concat2(st, sa, sb, op->dims[0], op->dims[1], op->dims[2], out_h, errcode, errbuf, errsz);
         }
         case POP_GEMM: {
-            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
+            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
             if (!sa || !sb) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             if (st->is_cuda) {
                 int64_t M = op->dims[0], N = op->dims[1], K = op->dims[2], mn = 0;
@@ -771,8 +772,8 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                               op->dims[3] != 0, op->dims[4] != 0, out_h, errcode, errbuf, errsz);
         }
         case POP_BMM: {
-            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
+            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
             if (!sa || !sb) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             if (st->is_cuda) {
                 int64_t B = op->dims[0], M = op->dims[1], N = op->dims[2], K = op->dims[3], mn = 0, bmn = 0;
@@ -791,28 +792,28 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                              op->dims[4] != 0, op->dims[5] != 0, out_h, errcode, errbuf, errsz);
         }
         case POP_REDUCE_AXIS: {
-            RtSlot *s = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
+            RtSlot *s = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
             if (!s) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_reduce_axis(st, op->sub_op, s, op->dims[0], op->dims[1], op->dims[2],
                                      out_h, errcode, errbuf, errsz);
         }
         case POP_GATHER: {
-            RtSlot *stbl = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sidx = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
+            RtSlot *stbl = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sidx = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
             if (!stbl || !sidx) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_gather(st, stbl, sidx, op->dims[0], op->dims[1], out_h, errcode, errbuf, errsz);
         }
         case POP_SCATTER_ADD: {
-            RtSlot *sidx = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *ssrc = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
+            RtSlot *sidx = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *ssrc = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
             if (!sidx || !ssrc) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_scatter_add(st, op->dims[0], op->dims[1], sidx, ssrc, out_h, errcode, errbuf, errsz);
         }
         case POP_EMBEDDING_BAG: {
-            RtSlot *stbl = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sval = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
-            RtSlot *soff = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_h, NULL);
-            RtSlot *sw = (op->refs[3].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_h, NULL);
+            RtSlot *stbl = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sval = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *soff = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            RtSlot *sw = (op->refs[3].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_slots);
             if (!stbl || !sval || !soff || (op->refs[3].kind != REF_NONE && !sw)) {
                 strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
             }
@@ -821,10 +822,10 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                                        out_h, errcode, errbuf, errsz);
         }
         case POP_EMBEDDING_BAG_BWD: {
-            RtSlot *sgo = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sval = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
-            RtSlot *soff = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_h, NULL);
-            RtSlot *sw = (op->refs[3].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_h, NULL);
+            RtSlot *sgo = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sval = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *soff = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            RtSlot *sw = (op->refs[3].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_slots);
             if (!sgo || !sval || !soff || (op->refs[3].kind != REF_NONE && !sw)) {
                 strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
             }
@@ -833,59 +834,62 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                                            out_h, errcode, errbuf, errsz);
         }
         case POP_ROWWISE_ADAGRAD_STATE: {
-            RtSlot *sw = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sg = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
-            RtSlot *ss = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_h, NULL);
+            RtSlot *sw = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sg = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *ss = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
             if (!sw || !sg || !ss) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_rowwise_adagrad_state(st, sw, sg, ss, op->dims[0], op->dims[1], op->fparams[0],
                                                out_h, errcode, errbuf, errsz);
         }
         case POP_ROWWISE_ADAGRAD_PARAM: {
-            RtSlot *sw = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sg = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
-            RtSlot *ss = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_h, NULL);
+            RtSlot *sw = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sg = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *ss = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
             if (!sw || !sg || !ss) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_rowwise_adagrad_param(st, sw, sg, ss, op->dims[0], op->dims[1],
                                                op->fparams[0], op->fparams[1], op->fparams[2],
                                                out_h, errcode, errbuf, errsz);
         }
         case POP_JAGGED_TO_PADDED: {
-            RtSlot *sv = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *so = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
+            RtSlot *sv = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *so = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
             if (!sv || !so) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
+            if (sv->dtype != op->dtype) {
+                strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "jagged pad dtype mismatch"); return false;
+            }
             return rt_op_jagged_to_padded(st, sv, so, op->dims[0], op->dims[1], op->dims[2],
                                           &op->scalar, out_h, errcode, errbuf, errsz);
         }
         case POP_PADDED_TO_JAGGED: {
-            RtSlot *sd = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *so = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
+            RtSlot *sd = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *so = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
             if (!sd || !so) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_padded_to_jagged(st, sd, so, op->dims[0], op->dims[1], op->dims[2], op->dims[3],
                                           out_h, errcode, errbuf, errsz);
         }
         case POP_ARGSORT: {
-            RtSlot *si = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
+            RtSlot *si = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
             if (!si) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_argsort(st, si, op->dims[0], op->dims[1], op->dims[2], op->dims[3] != 0,
                                  out_h, errcode, errbuf, errsz);
         }
         case POP_BUCKETIZE: {
-            RtSlot *si = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
+            RtSlot *si = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
             if (!si || !sb) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_bucketize(st, si, sb, op->dims[0] != 0, out_h, errcode, errbuf, errsz);
         }
         case POP_UNIQUE_CONSECUTIVE: {
-            RtSlot *si = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
+            RtSlot *si = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
             if (!si) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false; }
             return rt_op_unique_consecutive(st, si, out_h, errcode, errbuf, errsz);
         }
         case POP_HSTU_ATTN_FWD: {
-            RtSlot *sq = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sk = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
-            RtSlot *sv = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_h, NULL);
-            RtSlot *so = rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_h, NULL);
-            RtSlot *sb = (op->refs[4].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[4], reg_h, in_h, NULL);
+            RtSlot *sq = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sk = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *sv = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            RtSlot *so = rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_slots);
+            RtSlot *sb = (op->refs[4].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[4], reg_h, in_slots);
             if (!sq || !sk || !sv || !so || (op->refs[4].kind != REF_NONE && !sb)) {
                 strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
             }
@@ -896,12 +900,12 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                                        out_h, errcode, errbuf, errsz);
         }
         case POP_HSTU_ATTN_BWD: {
-            RtSlot *sdo = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_h, NULL);
-            RtSlot *sq  = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_h, NULL);
-            RtSlot *sk  = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_h, NULL);
-            RtSlot *sv  = rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_h, NULL);
-            RtSlot *so  = rt_plan_resolve_slot(st, &op->refs[4], reg_h, in_h, NULL);
-            RtSlot *sb  = (op->refs[5].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[5], reg_h, in_h, NULL);
+            RtSlot *sdo = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sq  = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *sk  = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            RtSlot *sv  = rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_slots);
+            RtSlot *so  = rt_plan_resolve_slot(st, &op->refs[4], reg_h, in_slots);
+            RtSlot *sb  = (op->refs[5].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[5], reg_h, in_slots);
             if (!sdo || !sq || !sk || !sv || !so || (op->refs[5].kind != REF_NONE && !sb)) {
                 strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
             }
@@ -927,8 +931,7 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                     kargs[a] = pa->scalar;
                     kslots[a] = 0;
                 } else {
-                    uint64_t ah = 0;
-                    RtSlot *sl = rt_plan_resolve_slot(st, &pa->ref, reg_h, in_h, &ah);
+                    RtSlot *sl = rt_plan_resolve_slot(st, &pa->ref, reg_h, in_slots);
                     if (!sl) { strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale kernel arg handle"); return false; }
                     if (sl->dtype != pa->dtype) {
                         strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "kernel arg dtype mismatch"); return false;
@@ -937,7 +940,7 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                     kargs[a].dtype = (int32_t)pa->dtype;
                     kargs[a].ptr = sl->is_cuda ? (void *)(uintptr_t)sl->dev_ptr : sl->host_ptr;
                     kargs[a].len = sl->numel;
-                    kslots[a] = rt_handle_slot(ah);
+                    kslots[a] = (int)(sl - st->slots);
                     if (pa->writes_ext) writes_ext = true;
                 }
             }
@@ -983,9 +986,11 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         send_err(fd, req_id, 0, "ERR_INVALID_ARG", "PLAN_RUN input count mismatch");
         return;
     }
-    static uint64_t in_h[RT_PLAN_MAX_IO];
+    /* The daemon's dispatcher serializes invocations; no worker reads scratch outside this call. */
+    static RtSlot *in_slots[RT_PLAN_MAX_IO];
     for (uint64_t i = 0; i < ni; ++i) {
-        if (!rt_parse_u64(toks[5 + i], &in_h[i]) || !rt_lookup_handle(st, in_h[i])) {
+        uint64_t h;
+        if (!rt_parse_u64(toks[5 + i], &h) || !(in_slots[i] = rt_lookup_handle(st, h))) {
             send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid PLAN_RUN input handle");
             return;
         }
@@ -996,36 +1001,40 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         send_err(fd, req_id, 0, "ERR_PARSE", "malformed PLAN_RUN donate handles");
         return;
     }
-    static uint64_t don_h[RT_PLAN_MAX_IO];
+    uint64_t donate_bits[(RT_MAX_SLOTS + 63) / 64];
+    int donate_slots[RT_PLAN_MAX_IO];
+    if (nd) memset(donate_bits, 0, sizeof(donate_bits));
     for (uint64_t i = 0; i < nd; ++i) {
-        if (!rt_parse_u64(toks[don_pos + 1 + i], &don_h[i]) || !rt_lookup_handle(st, don_h[i])) {
+        uint64_t h;
+        if (!rt_parse_u64(toks[don_pos + 1 + i], &h) || !rt_lookup_handle(st, h)) {
             send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid PLAN_RUN donate handle");
             return;
         }
-        for (uint64_t j = 0; j < i; ++j) {
-            if (don_h[j] == don_h[i]) {
-                send_err(fd, req_id, 0, "ERR_INVALID_ARG", "duplicate donate handle");
-                return;
-            }
+        int slot = rt_handle_slot(h);
+        uint64_t bit = UINT64_C(1) << (slot % 64);
+        if (donate_bits[slot / 64] & bit) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "duplicate donate handle");
+            return;
         }
+        donate_bits[slot / 64] |= bit;
+        donate_slots[i] = slot;
     }
 
     static uint64_t reg_h[RT_PLAN_MAX_OPS];
-    memset(reg_h, 0, (size_t)pl->n_ops * sizeof(uint64_t));
     char errcode[64] = {0}, errbuf[256] = {0};
     bool mutated_ext = false;
-    int failed_at = 0;
+    int failed_at = 0, n_written = 0;
 
     for (int i = 0; i < pl->n_ops; ++i) {
         failed_at = i;
         uint64_t out_h = 0;
         errcode[0] = '\0';
         errbuf[0] = '\0';
-        if (!rt_plan_exec_op(st, &pl->ops[i], reg_h, in_h, &out_h, &mutated_ext, errcode, errbuf, sizeof(errbuf))) {
-            goto plan_failed;
-        }
-        reg_h[i] = out_h;
-        if (st->poisoned) goto plan_failed;
+        bool ok = rt_plan_exec_op(st, &pl->ops[i], reg_h, in_slots, &out_h, &mutated_ext, errcode, errbuf, sizeof(errbuf));
+        /* Error paths in delegated ops may already have released their result. */
+        reg_h[i] = (ok || rt_lookup_handle(st, out_h)) ? out_h : 0;
+        n_written = i + 1;
+        if (!ok || !out_h || st->poisoned) goto plan_failed;
         /* On synchronous CPU backend, expire dead intermediates immediately; on async CUDA,
          * defer freeing until after rt_cuda_sync so in-flight device ops never see recycled memory. */
         if (!st->is_cuda) {
@@ -1054,10 +1063,15 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         }
     }
 
-    /* Reject any donated handle aliasing a returned output handle before freeing. */
-    for (uint64_t d = 0; d < nd; ++d) {
+    if (st->poisoned) {
+        failed_at = pl->n_ops;
+        goto plan_failed;
+    }
+    /* Only live slots can alias: both sets were validated in this invocation. */
+    if (nd) {
         for (int i = 0; i < pl->n_outputs; ++i) {
-            if (don_h[d] == reg_h[pl->out_regs[i]]) {
+            int slot = rt_handle_slot(reg_h[pl->out_regs[i]]);
+            if (donate_bits[slot / 64] & (UINT64_C(1) << (slot % 64))) {
                 failed_at = pl->n_ops;
                 strcpy(errcode, "ERR_INVALID_ARG");
                 strcpy(errbuf, "donate handle aliases plan output");
@@ -1067,7 +1081,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     }
 
     for (uint64_t d = 0; d < nd; ++d) {
-        rt_free_slot_idx(st, rt_handle_slot(don_h[d]));
+        rt_free_slot_idx(st, donate_slots[d]);
     }
     if (st->poisoned) {
         failed_at = pl->n_ops;
@@ -1089,8 +1103,8 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     return;
 
 plan_failed:
-    if (st->is_cuda && !st->poisoned) (void)rt_cuda_sync(st);
-    for (int j = 0; j < pl->n_ops; ++j) {
+    if (st->is_cuda && st->cu.loaded && !st->poisoned) (void)rt_cuda_sync(st);
+    for (int j = 0; j < n_written; ++j) {
         if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
     }
     if (mutated_ext || st->poisoned) {

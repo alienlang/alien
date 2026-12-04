@@ -119,6 +119,7 @@ typedef struct {
     ncclComm_t nccl_comm;
 } RtDistGroup;
 
+/* Owned by the daemon's serial request loop. Worker threads never access group state. */
 static RtDistGroup g_dist_groups[RT_MAX_DIST_GROUPS];
 
 typedef struct {
@@ -1884,7 +1885,8 @@ static bool rt_dist_barrier(RtState *st, int pg_id, int64_t seq_num,
 /* Variable-split AllToAllv (matches torch.distributed.all_to_all_single).
  * send_splits[W] and recv_splits[W] are element counts for each peer rank [0..W-1]. */
 static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
-                                 uint64_t in_h, const int64_t *send_splits,
+                                 uint64_t in_h, int n_splits,
+                                 const int64_t *send_splits,
                                  const int64_t *recv_splits,
                                  uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
@@ -1897,7 +1899,8 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
     }
     int W = pg->world_size;
     int r = pg->rank;
-    if (W <= 0 || W > RT_DIST_MAX_WORLD || !send_splits || !recv_splits) {
+    if (W <= 0 || W > RT_DIST_MAX_WORLD || r < 0 || r >= W ||
+        n_splits != W || !send_splits || !recv_splits) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "invalid all_to_all_v world/splits");
         return false;
@@ -1945,7 +1948,8 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
             return false;
         }
     }
-    int out_slot = rt_alloc_slot(st, in->dtype, recv_tot, out_h, errbuf, errsz);
+    /* Each valid split is fully overwritten, including the local slice. */
+    int out_slot = rt_alloc_slot_ex(st, in->dtype, recv_tot, false, out_h, errbuf, errsz);
     if (out_slot < 0) {
         strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
         return false;
@@ -1993,20 +1997,24 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
         return false;
     }
 
-    size_t send_bytes = (size_t)send_tot * es;
-    size_t recv_bytes = (size_t)recv_tot * es;
-    uint8_t *sbuf = (uint8_t *)malloc(send_bytes > 0 ? send_bytes : 1);
-    uint8_t *rbuf = (uint8_t *)malloc(recv_bytes > 0 ? recv_bytes : 1);
+    /* Slot allocation already checked the element-to-byte conversion. TCP can
+     * use CPU slots directly; only device-backed slots require staging. */
+    size_t send_bytes = in->nbytes;
+    size_t recv_bytes = out->nbytes;
+    uint8_t *send_stage = in->is_cuda ? malloc(send_bytes ? send_bytes : 1) : NULL;
+    uint8_t *recv_stage = out->is_cuda ? malloc(recv_bytes ? recv_bytes : 1) : NULL;
+    const uint8_t *sbuf = in->is_cuda ? send_stage : in->host_ptr;
+    uint8_t *rbuf = out->is_cuda ? recv_stage : out->host_ptr;
     if (!sbuf || !rbuf) {
-        free(sbuf); free(rbuf);
+        free(send_stage); free(recv_stage);
         rt_dist_abort_group(pg);
         rt_free_slot_idx(st, out_slot); *out_h = 0;
         strcpy(errcode, "ERR_OOM");
         snprintf(errbuf, errsz, "all_to_all_v buffer alloc failed");
         return false;
     }
-    if (!dist_slot_to_host(st, in, sbuf, send_bytes, errcode, errbuf, errsz)) {
-        free(sbuf); free(rbuf);
+    if (in->is_cuda && !dist_slot_to_host(st, in, send_stage, send_bytes, errcode, errbuf, errsz)) {
+        free(send_stage); free(recv_stage);
         rt_dist_abort_group(pg);
         rt_free_slot_idx(st, out_slot); *out_h = 0;
         return false;
@@ -2024,7 +2032,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
         size_t cur_len = hdr_bytes + send_bytes;
         uint8_t *cur_pkt = (uint8_t *)malloc(cur_len > 0 ? cur_len : 1);
         if (!cur_pkt) {
-            free(sbuf); free(rbuf);
+            free(send_stage); free(recv_stage);
             rt_dist_abort_group(pg);
             rt_free_slot_idx(st, out_slot); *out_h = 0;
             strcpy(errcode, "ERR_OOM");
@@ -2041,7 +2049,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
             if (!dist_ring_sendrecv(pg->send_fd, &slen64, sizeof(slen64),
                                     pg->recv_fd, &rlen64, sizeof(rlen64),
                                     deadline, &timed_out)) {
-                free(cur_pkt); free(sbuf); free(rbuf);
+                free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
                 strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
@@ -2049,7 +2057,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
                 return false;
             }
             if (rlen64 < (uint64_t)hdr_bytes || rlen64 > (uint64_t)(RT_MAX_SLOT_BYTES + hdr_bytes)) {
-                free(cur_pkt); free(sbuf); free(rbuf);
+                free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
                 strcpy(errcode, "ERR_DIST_GROUP_ABORTED");
@@ -2058,7 +2066,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
             }
             uint8_t *next_pkt = (uint8_t *)malloc((size_t)(rlen64 > 0 ? rlen64 : 1));
             if (!next_pkt) {
-                free(cur_pkt); free(sbuf); free(rbuf);
+                free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
                 strcpy(errcode, "ERR_OOM");
@@ -2068,7 +2076,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
             if (!dist_ring_sendrecv(pg->send_fd, cur_pkt, cur_len,
                                     pg->recv_fd, next_pkt, (size_t)rlen64,
                                     deadline, &timed_out)) {
-                free(next_pkt); free(cur_pkt); free(sbuf); free(rbuf);
+                free(next_pkt); free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
                 strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
@@ -2095,7 +2103,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
             }
             if (!ok_splits || peer_splits[r] != recv_splits[src] ||
                 hdr_bytes > cur_len || peer_bytes != cur_len - hdr_bytes) {
-                free(cur_pkt); free(sbuf); free(rbuf);
+                free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
                 strcpy(errcode, "ERR_DIST_MISMATCH");
@@ -2111,13 +2119,13 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
         free(cur_pkt);
     }
 
-    if (!dist_host_to_slot(st, out, rbuf, recv_bytes, errcode, errbuf, errsz)) {
-        free(sbuf); free(rbuf);
+    if (out->is_cuda && !dist_host_to_slot(st, out, recv_stage, recv_bytes, errcode, errbuf, errsz)) {
+        free(send_stage); free(recv_stage);
         rt_dist_abort_group(pg);
         rt_free_slot_idx(st, out_slot); *out_h = 0;
         return false;
     }
-    free(sbuf); free(rbuf);
+    free(send_stage); free(recv_stage);
     return true;
 }
 
@@ -2141,7 +2149,7 @@ static bool rt_dist_all_to_all(RtState *st, int pg_id, int64_t seq_num, uint64_t
     int64_t chunk = in->numel / (int64_t)W;
     int64_t splits[RT_DIST_MAX_WORLD];
     for (int i = 0; i < W; ++i) splits[i] = chunk;
-    return rt_dist_all_to_all_v(st, pg_id, seq_num, in_h, splits, splits, out_h, errcode, errbuf, errsz);
+    return rt_dist_all_to_all_v(st, pg_id, seq_num, in_h, W, splits, splits, out_h, errcode, errbuf, errsz);
 }
 
 #endif /* ALIEN_ML_RT_DIST_H */

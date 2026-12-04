@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 942 fns, 0 structs | 69 effectful]
+// [Alien pure view (go) | 944 fns, 0 structs | 66 effectful]
 // effects: sys-exec=6, spawn=1
 package alien
 
@@ -6475,9 +6475,12 @@ func xalEmitPreludeBody() any {
 			"  match x with\n",
 			"  | AVal.nil => v\n",
 			"  | _ => aUnmodelled tag (AVal.pair x v)\n",
-			"opaque aIsPid (v : AVal) : Bool\n",
+			"-- Keep unknown runtime predicates kernel-stuck through the same unmodelled primitive as unknown values.\n",
+			"-- Distinct fixed tags keep predicate results independent of other unmodelled operations.\n",
+			"def aIsPid (v : AVal) : Bool := aTruth (aUnmodelled \"__xal_pid_test\" v)\n",
 			"@[simp] theorem aTruth_if_true_nil (b : Bool) : (match (if b = true then aTrue else AVal.nil) with | AVal.nil => false | _ => true) = b := by cases b <;> rfl\n",
-			"opaque aIsUnmodelledTag (tag : String) (v : AVal) : Bool\n",
+			"def aIsUnmodelledTag (tag : String) (v : AVal) : Bool :=\n",
+			"  aTruth (aUnmodelled \"__xal_tag_test\" (AVal.pair (AVal.str tag) v))\n",
 			"@[simp] def aIsBoolMember : AVal -> Bool\n",
 			"  | AVal.nil => true\n",
 			"  | AVal.sym \"t\" => true\n",
@@ -21258,6 +21261,22 @@ func xalCheckUntypedReqCalls(defuns any, tsigs any, reqs any) any {
 	}
 }
 
+// Reject precondition-bearing references in laws: their AVal backend has no call-site proof arguments.
+// local
+func xalCheckLawReqCalls(laws []any, reqs map[AlSym]bool) struct{ Head bool; Tail any } {
+	if (laws == nil) {
+		return alCons(true, nil)
+	} else {
+		law := alHead(laws)
+		hit := xalFindReqMention([]any{nth(3, law), nth(4, law)}, reqs)
+		if (hit == nil) {
+			return xalCheckLawReqCalls(alTail(laws), reqs)
+		} else {
+			return alCons(nil, alCat("Lean verify error: law '", alStr(nth(1, law)), "' calls or references '", alStr(hit), "' which has requires; use a typed ensures instead"))
+		}
+	}
+}
+
 // Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
 func xalTranslateEmitOpts(modName any, defuns any, tdeclsOrd any, laws any, defMap any, tenv any, usePre any) any {
 	cg := xalBuildCallgraphLoop(defuns, defMap, map[any]any{})
@@ -21295,7 +21314,16 @@ func xalTranslateEmitOpts(modName any, defuns any, tdeclsOrd any, laws any, defM
 				return []any{nil, alAt(wrapTRes, 1), 0, 0}
 			} else {
 				reqs := xalCollectReqNames(defuns, map[any]any{})
-				rq := func() any { if (alLen(reqs) == 0) { return alCons(true, nil) }; return xalCheckUntypedReqCalls(defuns, alAt(wrapTRes, 2), reqs) }()
+				rq := func() any {
+					if (alLen(reqs) == 0) {
+						return alCons(true, nil)
+					} else {
+						return xalLetOk(
+							(_r(xalCheckLawReqCalls(laws, reqs)))(),
+							xalCheckUntypedReqCalls(defuns, alAt(wrapTRes, 2), reqs),
+						)
+					}
+				}()
 				if (alHead(rq) == nil) {
 					return []any{nil, alTail(rq), 0, 0}
 				} else {
@@ -21502,6 +21530,7 @@ func xalStAllParseFailP(srcs XalStrList) bool {
 // !caps: !io
 func xalStPurityReject() any {
 	badSrcs := []any{
+		"(def r12-bound ((x i64)) -> i64 (requires (> x 0)) 7) (verify-theorem out-of-domain () (r12-bound 0) 7)",
 		"(def bad-map (make-map) (map))",
 		"(def map-put (m k v) !io (print k)) (def bad-map () (map 'a 1))",
 		"(def bad-key (m k) (get m k))",
@@ -22935,10 +22964,11 @@ func xalStDigitsBack(s any, j any) any {
 
 // Parses every `<file>:<line>:<col>: error` diagnostic in Lean output into a list of 1-based error line numbers.
 func xalStErrLinesLoop(out any, i any, n any, acc any) any {
-	if (alWrap((i + 7)) > n) {
+	j := stringFind(out, ": error", i)
+	if (j < 0) {
 		return reverse(acc)
-	} else if alEqual(alSub(out, i, alWrap((i + 7))), ": error") {
-		cend := alWrap((i - 1))
+	} else {
+		cend := alWrap((j - 1))
 		cstart := xalStDigitsBack(out, cend)
 		lend := alWrap((cstart - 1))
 		lstart := xalStDigitsBack(out, lend)
@@ -22950,12 +22980,10 @@ func xalStErrLinesLoop(out any, i any, n any, acc any) any {
 			(alAt(out, lstart) == 58))
 		return xalStErrLinesLoop(
 			out,
-			alWrap((i + 7)),
+			alWrap((j + 7)),
 			n,
 			alCons(func() any { if alTruthy(ok) { return alInt(alSub(out, alWrap((lstart + 1)), alWrap((lend + 1)))) }; return -1 }(), acc),
 		)
-	} else {
-		return xalStErrLinesLoop(out, alWrap((i + 1)), n, acc)
 	}
 }
 
@@ -22989,12 +23017,11 @@ func xalStSeqLines(start any, n any, acc any) any {
 // constructor, parse error, failed instance, ill-typed statement) -- those would "refute" the old value vacuously.
 // Finds the byte offset of the next `: error` marker in Lean output to slice per-diagnostic chunks.
 func xalStNextErr(out any, i any, n any) any {
-	if (alWrap((i + 7)) > n) {
+	j := stringFind(out, ": error", i)
+	if (j < 0) {
 		return n
-	} else if alEqual(alSub(out, i, alWrap((i + 7))), ": error") {
-		return i
 	} else {
-		return xalStNextErr(out, alWrap((i + 1)), n)
+		return j
 	}
 }
 
@@ -24054,38 +24081,112 @@ func xalStTaKernelNegs() any {
 	}
 }
 
-// Writes one Lean file per kernel negative -> (cons jobs keys); a key is nil when the source failed to extract
-// (the finish step requires every kernel negative to reach, and be refuted by, the kernel).
-// !caps: !fs
-func xalStTaPrepNegs(srcs any, tmpDir any, idx any, usePre any, jobs any, keys any) any {
-	if (srcs == nil) {
-		return alCons(reverse(jobs), reverse(keys))
+// Emit a few independently extracted negatives under distinct namespaces with a single prelude import.
+// Record half-open source line spans; a missing extraction invalidates the batch, not a kernel result.
+// local
+func xalStNegChunk(srcs []string, prefix string, idx int64, remaining int64, line int64, texts []string, spans []struct{ Head int64; Tail int64 }) *[]any {
+	if ((srcs == nil) || (remaining == 0)) {
+		return []any{srcs, idx, bytesConcat(reverse(texts)), reverse(spans)}
 	} else {
 		pr := xalParseLisp(alHead(srcs))
 		if (alHead(pr) == nil) {
-			return xalStTaPrepNegs(alTail(srcs), tmpDir, alWrap((idx + 1)), usePre, jobs, alCons(nil, keys))
+			return nil
 		} else {
-			ok, code, _dc, _lc := xalTranslateProgramOpts(alTail(pr), alCat("TaNeg", alStr(idx)), usePre)
-			if (ok == nil) {
-				return xalStTaPrepNegs(alTail(srcs), tmpDir, alWrap((idx + 1)), usePre, jobs, alCons(nil, keys))
+			ok, code, _dc, _lc := xalTranslateProgramOpts(alTail(pr), alCat(prefix, alStr(idx)), true)
+			start := func() any { if alTruthy(ok) { return stringFind(code, "namespace ", 0) }; return -1 }()
+			if (start < 0) {
+				return nil
 			} else {
-				key := alCat("types_audit_neg", alStr(idx))
-				path := alCat(tmpDir, "/", key, ".lean")
-				writeFile(path, code)
-				return xalStTaPrepNegs(
+				text := alCat(alSub(code, start, alLen(code)), "\n")
+				next := xalStCountNl(text, 0, alLen(text), line)
+				return xalStNegChunk(
 					alTail(srcs),
-					tmpDir,
+					prefix,
 					alWrap((idx + 1)),
-					usePre,
-					alCons([]any{key, path}, jobs),
-					alCons(alCons(key, path), keys),
+					alWrap((remaining - 1)),
+					next,
+					alCons(text, texts),
+					alCons(alCons(line, next), spans),
 				)
 			}
 		}
 	}
 }
 
-// Did the kernel refute every kernel negative with a genuine proof failure (not a parse or elaboration error)?
+// Write bounded batches so Lean starts and imports fewer times without serializing all kernel negatives.
+// local
+// !caps: !fs
+func xalStPrepNegBatches(srcs []string, tmpDir string, prefix string, idx int64, jobs [][]string, keys []any) struct{ Head []any; Tail []any } {
+	if (srcs == nil) {
+		return alCons(reverse(jobs), reverse(keys))
+	} else {
+		chunk := xalStNegChunk(srcs, prefix, idx, 6, 3, nil, nil)
+		if (chunk == nil) {
+			return alCons(nil, []any{nil})
+		} else {
+			key := alCat(prefix, alStr(idx))
+			path := alCat(tmpDir, "/", key, ".lean")
+			writeFile(path, alCat("import AlienPrelude\n\n", alAt(chunk, 2)))
+			return xalStPrepNegBatches(
+				alAt(chunk, 0),
+				tmpDir,
+				prefix,
+				alAt(chunk, 1),
+				alCons([]any{key, path}, jobs),
+				alCons([]any{key, path, alAt(chunk, 3)}, keys),
+			)
+		}
+	}
+}
+
+// Find the negative to which a diagnostic belongs; return nil for spurious or unlocated errors.
+// local
+func xalStErrorSpan(line int64, spans []struct{ Head int64; Tail int64 }) *int64 {
+	if (spans == nil) {
+		return nil
+	} else if (line < caar(spans)) {
+		return nil
+	} else if (line < cdar(spans)) {
+		return caar(spans)
+	} else {
+		return xalStErrorSpan(line, alTail(spans))
+	}
+}
+
+// Require at least one error in every snippet and reject errors outside the generated negative programs.
+// local
+func xalStErrorSpansExactP(lines []int64, spans []struct{ Head int64; Tail int64 }, seen map[int64]bool) bool {
+	if (lines == nil) {
+		return (alLen(seen) == xalProperListLen(spans))
+	} else {
+		span := xalStErrorSpan(alHead(lines), spans)
+		return alAnd(
+			(!(span == nil)),
+			func() any {
+				return xalStErrorSpansExactP(alTail(lines), spans, alPut(seen, span, true))
+			},
+		)
+	}
+}
+
+// A batch passes only when Lean actually refutes each program with proof errors, not parse or type errors.
+// local
+func xalStNegBatchOkP(rx any, spans []struct{ Head int64; Tail int64 }) bool {
+	out := alCat(nth(1, rx), "\n", nth(2, rx))
+	return alAnd(
+		(alHead(rx) == 1),
+		func() any {
+			return alAnd(
+				xalStErrorSpansExactP(xalStErrLines(out), spans, map[any]any{}),
+				func() any {
+					return xalStErrKindsOk(out)
+				},
+			)
+		},
+	)
+}
+
+// Use the same refutation gate for parallel worker results and direct serial execution.
 // !caps: !exec
 func xalStTaNegsRefutedP(leanBin any, tmpDir any, resMap any, keys any, usePre any) any {
 	if (keys == nil) {
@@ -24094,29 +24195,18 @@ func xalStTaNegsRefutedP(leanBin any, tmpDir any, resMap any, keys any, usePre a
 		return nil
 	} else {
 		kp := alHead(keys)
-		rx := xalStGetLeanRes(leanBin, tmpDir, resMap, alHead(kp), alTail(kp), usePre)
-		all := alCat(nth(1, rx), "\n", nth(2, rx))
+		rx := xalStGetLeanRes(leanBin, tmpDir, resMap, alAt(kp, 0), alAt(kp, 1), usePre)
 		return alAnd(
-			(!(nth(0, rx) == 0)),
+			xalStNegBatchOkP(rx, alAt(kp, 2)),
 			func() any {
-				return alAnd(
-					xalStrContainsP(all, "error"),
-					func() any {
-						return alAnd(
-							xalStErrKindsOk(all),
-							func() any {
-								return xalStTaNegsRefutedP(leanBin, tmpDir, resMap, alTail(keys), usePre)
-							},
-						)
-					},
-				)
+				return xalStTaNegsRefutedP(leanBin, tmpDir, resMap, alTail(keys), usePre)
 			},
 		)
 	}
 }
 
-// Prepares the types-audit soundness suite: the positive Lean file, one file per kernel negative, and the
-// extraction-time rejection check.
+// Prepares the types-audit soundness suite: the positive Lean file, span-checked kernel-negative batches,
+// and the extraction-time rejection check.
 // !caps: !fs
 func xalStPrepTypesAudit(leanBin any, tmpDir any, usePre any) any {
 	if (leanBin == nil) {
@@ -24276,7 +24366,7 @@ func xalStPrepTypesAudit(leanBin any, tmpDir any, usePre any) any {
 				noSorrySrc := (!(alTruthy(xalStrContainsP(leanCode, "sorry"))))
 				nr := func() any {
 					writeFile(ppath, leanCode)
-					return xalStTaPrepNegs(xalStTaKernelNegs(), tmpDir, 0, usePre, nil, nil)
+					return xalStPrepNegBatches(xalStTaKernelNegs(), tmpDir, "TaNeg", 0, nil, nil)
 				}()
 				return []any{
 					alSym("run"),
@@ -24330,7 +24420,7 @@ func xalStFinishTypesAudit(leanBin any, tmpDir any, prep any, resMap any, usePre
 		return xalStReport(
 			"types-audit-v01-v10-lean4",
 			pass,
-			func() any { if alTruthy(pass) { return alCat("exit=0 sorry=0 defuns=", alStr(dcnt), " extract_rejected=", alStr(xalProperListLen(xalStTaExtractNegs())), " kernel_refuted=", alStr(xalProperListLen(nkeys))) }; return alCat("rc=", alStr(rc), " has_specs=", func() any { if alTruthy(hasSpecs) { return "t" }; return "nil" }(), " extract_rejected=", func() any { if alTruthy(exRej) { return "t" }; return "nil" }(), " kernel_refuted=", func() any { if alTruthy(kernOk) { return "t" }; return "nil" }(), " err=", err, " out=", out) }(),
+			func() any { if alTruthy(pass) { return alCat("exit=0 sorry=0 defuns=", alStr(dcnt), " extract_rejected=", alStr(xalProperListLen(xalStTaExtractNegs())), " kernel_refuted=", alStr(xalProperListLen(xalStTaKernelNegs()))) }; return alCat("rc=", alStr(rc), " has_specs=", func() any { if alTruthy(hasSpecs) { return "t" }; return "nil" }(), " extract_rejected=", func() any { if alTruthy(exRej) { return "t" }; return "nil" }(), " kernel_refuted=", func() any { if alTruthy(kernOk) { return "t" }; return "nil" }(), " err=", err, " out=", out) }(),
 		)
 	}
 }
@@ -24479,36 +24569,6 @@ func xalStT7KernelNegs() any {
 	}
 }
 
-// Writes one Lean file per T7 kernel-refutation negative -> `(cons jobs keys)` for parallel kernel checking.
-// !caps: !fs
-func xalStT7PrepNegs(srcs any, tmpDir any, idx any, usePre any, jobs any, keys any) any {
-	if (srcs == nil) {
-		return alCons(reverse(jobs), reverse(keys))
-	} else {
-		pr := xalParseLisp(alHead(srcs))
-		if (alHead(pr) == nil) {
-			return xalStT7PrepNegs(alTail(srcs), tmpDir, alWrap((idx + 1)), usePre, jobs, alCons(nil, keys))
-		} else {
-			ok, code, _dc, _lc := xalTranslateProgramOpts(alTail(pr), alCat("T7Neg", alStr(idx)), usePre)
-			if (ok == nil) {
-				return xalStT7PrepNegs(alTail(srcs), tmpDir, alWrap((idx + 1)), usePre, jobs, alCons(nil, keys))
-			} else {
-				key := alCat("t7_neg_", alStr(idx))
-				path := alCat(tmpDir, "/", key, ".lean")
-				writeFile(path, code)
-				return xalStT7PrepNegs(
-					alTail(srcs),
-					tmpDir,
-					alWrap((idx + 1)),
-					usePre,
-					alCons([]any{key, path}, jobs),
-					alCons(alCons(key, path), keys),
-				)
-			}
-		}
-	}
-}
-
 // Prepares the T7 typing & effect parity self-test: checks extraction rejections, positive Lean file, and kernel negatives.
 // !caps: !fs
 func xalStPrepT7Types(leanBin any, tmpDir any, usePre any) any {
@@ -24534,7 +24594,7 @@ func xalStPrepT7Types(leanBin any, tmpDir any, usePre any) any {
 			noSpawn := (!(alTruthy(xalStrContainsP(leanCode, "def spawn_job"))))
 			nr := func() any {
 				writeFile(p, full)
-				return xalStT7PrepNegs(xalStT7KernelNegs(), tmpDir, 0, usePre, nil, nil)
+				return xalStPrepNegBatches(xalStT7KernelNegs(), tmpDir, "T7Neg", 0, nil, nil)
 			}()
 			return []any{
 				alSym("run"),
@@ -24594,7 +24654,7 @@ func xalStFinishT7Types(leanBin any, tmpDir any, prep any, resMap any, usePre an
 		return xalStReport(
 			"t7-types-parity-lean4",
 			pass,
-			func() any { if alTruthy(pass) { return alCat("exit=0 sorry=0 warnings=0 defuns=", alStr(dcnt), " rejected=", alStr(rejCnt), " kernel_refuted=", alStr(xalProperListLen(nkeys))) }; return alCat("rc=", alStr(rc), " warn_ok=", func() any { if alTruthy(noWarn) { return "t" }; return "nil" }(), " no_eff_io=", func() any { if alTruthy(noEffIo) { return "t" }; return "nil" }(), " no_spawn=", func() any { if alTruthy(noSpawn) { return "t" }; return "nil" }(), " kernel_refuted=", func() any { if alTruthy(kernOk) { return "t" }; return "nil" }(), " err=", err, " out=", out) }(),
+			func() any { if alTruthy(pass) { return alCat("exit=0 sorry=0 warnings=0 defuns=", alStr(dcnt), " rejected=", alStr(rejCnt), " kernel_refuted=", alStr(xalProperListLen(xalStT7KernelNegs()))) }; return alCat("rc=", alStr(rc), " warn_ok=", func() any { if alTruthy(noWarn) { return "t" }; return "nil" }(), " no_eff_io=", func() any { if alTruthy(noEffIo) { return "t" }; return "nil" }(), " no_spawn=", func() any { if alTruthy(noSpawn) { return "t" }; return "nil" }(), " kernel_refuted=", func() any { if alTruthy(kernOk) { return "t" }; return "nil" }(), " err=", err, " out=", out) }(),
 		)
 	}
 }
@@ -24768,36 +24828,6 @@ func xalStW8KernelNegs() any {
 	}
 }
 
-// Writes one Lean file per Wave-8 kernel-refutation negative into `tmp-dir` for parallel verification.
-// !caps: !fs
-func xalStW8PrepNegs(srcs any, tmpDir any, idx any, usePre any, jobs any, keys any) any {
-	if (srcs == nil) {
-		return alCons(reverse(jobs), reverse(keys))
-	} else {
-		pr := xalParseLisp(alHead(srcs))
-		if (alHead(pr) == nil) {
-			return xalStW8PrepNegs(alTail(srcs), tmpDir, alWrap((idx + 1)), usePre, jobs, alCons(nil, keys))
-		} else {
-			ok, code, _dc, _lc := xalTranslateProgramOpts(alTail(pr), alCat("W8Neg", alStr(idx)), usePre)
-			if (ok == nil) {
-				return xalStW8PrepNegs(alTail(srcs), tmpDir, alWrap((idx + 1)), usePre, jobs, alCons(nil, keys))
-			} else {
-				key := alCat("w8_neg_", alStr(idx))
-				path := alCat(tmpDir, "/", key, ".lean")
-				writeFile(path, code)
-				return xalStW8PrepNegs(
-					alTail(srcs),
-					tmpDir,
-					alWrap((idx + 1)),
-					usePre,
-					alCons([]any{key, path}, jobs),
-					alCons(alCons(key, path), keys),
-				)
-			}
-		}
-	}
-}
-
 // Prepares the Wave-8 Lean 4 soundness and codegen suite (positive file, extraction rejections, and kernel negatives).
 // !caps: !fs
 func xalStPrepW8(leanBin any, tmpDir any, usePre any) any {
@@ -24858,7 +24888,7 @@ func xalStPrepW8(leanBin any, tmpDir any, usePre any) any {
 				noSorrySrc := (!(alTruthy(xalStrContainsP(leanCode, "sorry"))))
 				nr := func() any {
 					writeFile(ppath, leanCode)
-					return xalStW8PrepNegs(xalStW8KernelNegs(), tmpDir, 0, usePre, nil, nil)
+					return xalStPrepNegBatches(xalStW8KernelNegs(), tmpDir, "W8Neg", 0, nil, nil)
 				}()
 				return []any{
 					alSym("run"),
@@ -24917,7 +24947,7 @@ func xalStFinishW8(leanBin any, tmpDir any, prep any, resMap any, usePre any) an
 		return xalStReport(
 			"w8-soundness-and-codegen-lean4",
 			pass,
-			func() any { if alTruthy(pass) { return alCat("exit=0 sorry=0 warnings=0 defuns=", alStr(dcnt), " extract_rejected=", alStr(xalProperListLen(xalStW8ExtractNegs())), " kernel_refuted=", alStr(xalProperListLen(nkeys))) }; return alCat("rc=", alStr(rc), " warn_ok=", func() any { if alTruthy(noWarn) { return "t" }; return "nil" }(), " has_specs=", func() any { if alTruthy(hasSpecs) { return "t" }; return "nil" }(), " extract_rejected=", func() any { if alTruthy(exRej) { return "t" }; return "nil" }(), " kernel_refuted=", func() any { if alTruthy(kernOk) { return "t" }; return "nil" }(), " err=", err, " out=", out) }(),
+			func() any { if alTruthy(pass) { return alCat("exit=0 sorry=0 warnings=0 defuns=", alStr(dcnt), " extract_rejected=", alStr(xalProperListLen(xalStW8ExtractNegs())), " kernel_refuted=", alStr(xalProperListLen(xalStW8KernelNegs()))) }; return alCat("rc=", alStr(rc), " warn_ok=", func() any { if alTruthy(noWarn) { return "t" }; return "nil" }(), " has_specs=", func() any { if alTruthy(hasSpecs) { return "t" }; return "nil" }(), " extract_rejected=", func() any { if alTruthy(exRej) { return "t" }; return "nil" }(), " kernel_refuted=", func() any { if alTruthy(kernOk) { return "t" }; return "nil" }(), " err=", err, " out=", out) }(),
 		)
 	}
 }
@@ -25072,36 +25102,6 @@ func xalStT9aKernelNegs() any {
 	}
 }
 
-// Writes one Lean file per Wave-T9A kernel-refutation negative into `tmp-dir` for parallel verification.
-// !caps: !fs
-func xalStT9aPrepNegs(srcs any, tmpDir any, idx any, usePre any, jobs any, keys any) any {
-	if (srcs == nil) {
-		return alCons(reverse(jobs), reverse(keys))
-	} else {
-		pr := xalParseLisp(alHead(srcs))
-		if (alHead(pr) == nil) {
-			return xalStT9aPrepNegs(alTail(srcs), tmpDir, alWrap((idx + 1)), usePre, jobs, alCons(nil, keys))
-		} else {
-			ok, code, _dc, _lc := xalTranslateProgramOpts(alTail(pr), alCat("T9ANeg", alStr(idx)), usePre)
-			if (ok == nil) {
-				return xalStT9aPrepNegs(alTail(srcs), tmpDir, alWrap((idx + 1)), usePre, jobs, alCons(nil, keys))
-			} else {
-				key := alCat("t9a_neg_", alStr(idx))
-				path := alCat(tmpDir, "/", key, ".lean")
-				writeFile(path, code)
-				return xalStT9aPrepNegs(
-					alTail(srcs),
-					tmpDir,
-					alWrap((idx + 1)),
-					usePre,
-					alCons([]any{key, path}, jobs),
-					alCons(alCons(key, path), keys),
-				)
-			}
-		}
-	}
-}
-
 // Prepares the Wave-T9A `(pid M)`, `(or ...)`, and `&rest` parity self-test (positive file, rejections, and kernel negatives).
 // !caps: !fs
 func xalStPrepT9aTypes(leanBin any, tmpDir any, usePre any) any {
@@ -25171,7 +25171,7 @@ func xalStPrepT9aTypes(leanBin any, tmpDir any, usePre any) any {
 			noSorrySrc := (!(alTruthy(xalStrContainsP(leanCode, "sorry"))))
 			nr := func() any {
 				writeFile(p, leanCode)
-				return xalStT9aPrepNegs(xalStT9aKernelNegs(), tmpDir, 0, usePre, nil, nil)
+				return xalStPrepNegBatches(xalStT9aKernelNegs(), tmpDir, "T9ANeg", 0, nil, nil)
 			}()
 			return []any{
 				alSym("run"),
@@ -25230,7 +25230,7 @@ func xalStFinishT9aTypes(leanBin any, tmpDir any, prep any, resMap any, usePre a
 		return xalStReport(
 			"t9a-types-parity-lean4",
 			pass,
-			func() any { if alTruthy(pass) { return alCat("exit=0 sorry=0 warnings=0 defuns=", alStr(dcnt), " rejected=", alStr(rejCnt), " kernel_refuted=", alStr(xalProperListLen(nkeys))) }; return alCat("rc=", alStr(rc), " warn_ok=", func() any { if alTruthy(noWarn) { return "t" }; return "nil" }(), " has_model=", func() any { if alTruthy(hasModel) { return "t" }; return "nil" }(), " no_eff_rest=", func() any { if alTruthy(noEffRest) { return "t" }; return "nil" }(), " kernel_refuted=", func() any { if alTruthy(kernOk) { return "t" }; return "nil" }(), " err=", err, " out=", out) }(),
+			func() any { if alTruthy(pass) { return alCat("exit=0 sorry=0 warnings=0 defuns=", alStr(dcnt), " rejected=", alStr(rejCnt), " kernel_refuted=", alStr(xalProperListLen(xalStT9aKernelNegs()))) }; return alCat("rc=", alStr(rc), " warn_ok=", func() any { if alTruthy(noWarn) { return "t" }; return "nil" }(), " has_model=", func() any { if alTruthy(hasModel) { return "t" }; return "nil" }(), " no_eff_rest=", func() any { if alTruthy(noEffRest) { return "t" }; return "nil" }(), " kernel_refuted=", func() any { if alTruthy(kernOk) { return "t" }; return "nil" }(), " err=", err, " out=", out) }(),
 		)
 	}
 }

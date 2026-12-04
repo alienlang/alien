@@ -50,7 +50,8 @@
     (cp-async-ok bool)
     (accesses (list SmemAccessReport))
     (oob-count i64)
-    (max-conflict i64))
+    (max-conflict i64)
+    (div-returned bool))
 
   ;; ---------------------------------------------------------------------------
   ;; Arithmetic and interval helpers
@@ -171,7 +172,7 @@
              ((eq w 'bdim-x) (cons bx bx))
              ((eq w 'bdim-y) (cons by by))
              ((eq w 'bdim-z) (cons bz bz))
-             ((eq w 'lane-id) (cons 0 (- al 1)))
+             ((eq w 'lane-id) (cons 0 (- (min2 32 al) 1)))
              ((eq w 'warp-id)
               (let ((nw (/ (+ (* (* bx by) bz) 31) 32)))
                 (cons 0 (max2 0 (- nw 1)))))
@@ -235,14 +236,17 @@
   ;; 32-lane concrete warp expression evaluator
   ;; ---------------------------------------------------------------------------
 
-  ;; Keep a lane value only if it is an exact integer inside ty's range and the fixnum range, else nil (unknown).
+  ;; Keep a lane value only if it is an exact integer inside ty's range (or 0/1 for bool) and the fixnum range, else nil.
   (def- lane-fit ((ty any) (v any)) -> any
-    (let ((r (int-ty-range ty)))
-      (if (and (not (null r)) (numberp v)
-               (>= v (car r)) (<= v (cdr r))
-               (>= v -1152921504606846976) (<= v 1152921504606846975))
-        v
-        nil)))
+    (cond
+      ((and (eq ty 'bool) (numberp v) (or (= v 0) (= v 1))) v)
+      (t
+       (let ((r (int-ty-range ty)))
+         (if (and (not (null r)) (numberp v)
+                  (>= v (car r)) (<= v (cdr r))
+                  (>= v -1152921504606846976) (<= v 1152921504606846975))
+           v
+           nil)))))
 
   ;; Evaluate an integer expression concretely for one warp lane l, or nil when unknown or the value could wrap.
   (def- eval-lane ((st BankState) (e any) (l i64)) -> any
@@ -268,8 +272,8 @@
              ((eq w 'bdim-x) bx)
              ((eq w 'bdim-y) by)
              ((eq w 'bdim-z) bz)
-             ((eq w 'lane-id) l)
-             ((eq w 'warp-id) 0)
+             ((eq w 'lane-id) (fxand l 31))
+             ((eq w 'warp-id) (fx/ l 32))
              ((or (eq w 'bid-x) (eq w 'bid-y) (eq w 'bid-z)) 0)
              ((or (eq w 'gdim-x) (eq w 'gdim-y) (eq w 'gdim-z)) 1)
              (t nil))))
@@ -286,6 +290,7 @@
              ((null a) nil)
              ((eq op 'neg) (- 0 a))
              ((eq op 'abs) (if (< a 0) (- 0 a) a))
+             ((eq op 'not) (if (= a 0) 1 0))
              (t nil))))
         ((eq tag 'e-binop)
          (let ((op (nth 2 e))
@@ -293,6 +298,12 @@
                (b (eval-lane st (nth 4 e) l)))
            (cond
              ((or (null a) (null b)) nil)
+             ((eq op 'lt) (if (< a b) 1 0))
+             ((eq op 'le) (if (<= a b) 1 0))
+             ((eq op 'gt) (if (> a b) 1 0))
+             ((eq op 'ge) (if (>= a b) 1 0))
+             ((eq op 'eq) (if (= a b) 1 0))
+             ((eq op 'ne) (if (= a b) 0 1))
              ((eq op 'add) (+ a b))
              ((eq op 'sub) (- a b))
              ((eq op 'mul) (* a b))
@@ -311,6 +322,12 @@
              ((eq op 'min) (min2 a b))
              ((eq op 'max) (max2 a b))
              (t nil))))
+        ((eq tag 'e-select)
+         (let ((c (eval-lane st (nth 2 e) l)))
+           (cond
+             ((null c) nil)
+             ((= c 0) (eval-lane st (nth 4 e) l))
+             (t (eval-lane st (nth 3 e) l)))))
         (t nil))))
 
   ;; Fill an affine i64-vec of length active-lanes with concrete lane values, returning (ok . vec) or nil.
@@ -367,9 +384,25 @@
              (seen1 (if is-new (put seen-words wkey t) seen-words))
              (dist-next (if is-new (fx+ (i64-vec-ref distinct-hist bank) 1) (i64-vec-ref distinct-hist bank)))
              ((dist1 !i64-vec) (put distinct-hist bank dist-next))
-             (fw (if (fx= l 0) word-addr first-word))
-             (same1 (and all-same (fx= word-addr fw))))
-        (fill-bank-hists lane-idxs (fx+ l 1) n elem-bytes seen1 dist1 raw1 fw same1))))
+             (same1 (and all-same (fx= word-addr first-word))))
+        (fill-bank-hists lane-idxs (fx+ l 1) n elem-bytes seen1 dist1 raw1 first-word same1))))
+
+  ;; Folds the 32-bank analysis over every warp in the block: returns (max-degree all-broadcast max-raw-hits).
+  (def- warp-bank-loop ((lane-idxs i64-vec) (w i64) (n i64) (elem-bytes i64)
+                        (deg i64) (bcast bool) (rmax i64)) -> (list any)
+    (let ((l0 (fx* w 32)))
+      (if (fx>= l0 n)
+        (list deg bcast rmax)
+        (let* ((l1 (min2 n (fx+ l0 32)))
+               ((dh0 !i64-vec) (i64-vec-make 32 0))
+               ((rh0 !i64-vec) (i64-vec-make 32 0))
+               (w0 (signed-word-addr (fx* (i64-vec-ref lane-idxs l0) elem-bytes)))
+               (hr (fill-bank-hists lane-idxs l0 l1 elem-bytes (map) dh0 rh0 w0 t))
+               (wdeg (vgpu/bank-hist-degree (nth 0 hr)))
+               (wraw (vgpu/bank-hist-degree (nth 1 hr)))
+               (wsame (and (nth 2 hr) (fx> (fx- l1 l0) 1))))
+          (warp-bank-loop lane-idxs (fx+ w 1) n elem-bytes
+                          (max2 deg wdeg) (and bcast wsame) (max2 rmax wraw))))))
 
   ;; Clamp an exact integer into the signed 61-bit fixnum range so i64 report fields never receive a BigInt.
   (def- fixnum-clamp ((v any)) -> any
@@ -409,17 +442,9 @@
                            lanes-ok
                            (fx= (vgpu/smem-addr-in-bounds-p min-i cnt) 1)
                            (fx= (vgpu/smem-addr-in-bounds-p max-i cnt) 1)))
-           (bank-res (if (null lvec)
+           (bank-res (if (or (null lvec) (fx<= n 0))
                        (list 1 nil 1)
-                       (let* (((dh0 !i64-vec) (i64-vec-make 32 0))
-                              ((rh0 !i64-vec) (i64-vec-make 32 0))
-                              (hr (fill-bank-hists lvec 0 n eb (map) dh0 rh0 0 t))
-                              (dh (nth 0 hr))
-                              (rh (nth 1 hr))
-                              (all-same (nth 2 hr))
-                              (deg (vgpu/bank-hist-degree dh))
-                              (rmax (vgpu/bank-hist-degree rh)))
-                         (list deg (and all-same (fx> n 1)) rmax))))
+                       (warp-bank-loop lvec 0 n eb 1 t 1)))
            (deg (nth 0 bank-res))
            (bcast (nth 1 bank-res))
            (rmax (nth 2 bank-res))
@@ -584,20 +609,28 @@
   (def- cp-sat ((n i64)) -> i64
     (if (fx> n 0) 1 0))
 
-  ;; Re-run a loop body from the saturated join of its head and end-of-body cp.async counts until the head is stable
-  ;; (at most two joins); the returned pass carries the head counts and cp-async-ok for zero, one, or more trips.
+  ;; Re-run a loop body from the saturated join of its head and end-of-body cp.async counts and div-returned flag
+  ;; until stable (at most two joins); preserves the first pass's access list so static access counts are not duplicated.
   (def- loop-cp-fixpoint ((head BankState) (body (list any)) (pass BankState) (fuel i64)) -> BankState
     (let* ((u0 (cp-sat (bankstate-cp-uncommitted head)))
            (c0 (cp-sat (bankstate-cp-committed head)))
+           (d0 (bankstate-div-returned head))
            (u1 (max2 u0 (cp-sat (bankstate-cp-uncommitted pass))))
-           (c1 (max2 c0 (cp-sat (bankstate-cp-committed pass)))))
+           (c1 (max2 c0 (cp-sat (bankstate-cp-committed pass))))
+           (d1 (or d0 (bankstate-div-returned pass))))
       (cond
-        ((and (fx= u1 u0) (fx= c1 c0))
-         (bankstate-with-cp-committed (bankstate-with-cp-uncommitted pass u1) c1))
+        ((and (fx= u1 u0) (fx= c1 c0) (eq d1 d0))
+         (bankstate-with-div-returned
+           (bankstate-with-cp-committed (bankstate-with-cp-uncommitted pass u1) c1)
+           d1))
         ((fx<= fuel 0)
-         (bankstate-with-cp-async-ok (bankstate-with-cp-committed (bankstate-with-cp-uncommitted pass u1) c1) nil))
+         (bankstate-with-div-returned
+           (bankstate-with-cp-async-ok (bankstate-with-cp-committed (bankstate-with-cp-uncommitted pass u1) c1) nil)
+           d1))
         (t
-         (let ((head1 (bankstate-with-cp-committed (bankstate-with-cp-uncommitted head u1) c1)))
+         (let ((head1 (bankstate-with-div-returned
+                        (bankstate-with-cp-committed (bankstate-with-cp-uncommitted head u1) c1)
+                        d1)))
            (loop-cp-fixpoint head1 body (analyze-stmts head1 body) (fx- fuel 1)))))))
 
   ;; Analyze a single GirKernel statement, returning updated BankState.
@@ -638,6 +671,7 @@
              (forget-locals (bankstate-lanes st1) (nth 4 s)))))
         ((eq tag 's-sync)
          (let* ((bar-ok (and (bankstate-bar-uniform-ok st)
+                             (not (bankstate-div-returned st))
                              (fx= (vgpu/bar-uniform-depth-safe (bankstate-div-depth st)) 1)))
                 (cp-ok (and (bankstate-cp-async-ok st)
                             (fx= (vgpu/cp-async-outstanding-safe
@@ -646,12 +680,13 @@
                                  1))))
            (bankstate-with-cp-async-ok (bankstate-with-bar-uniform-ok st bar-ok) cp-ok)))
         ((eq tag 's-return)
-         (let ((cp-ok (and (bankstate-cp-async-ok st)
-                           (fx= (vgpu/cp-async-outstanding-safe
-                                  (bankstate-cp-uncommitted st)
-                                  (bankstate-cp-committed st))
-                                1))))
-           (bankstate-with-cp-async-ok st cp-ok)))
+         (let* ((cp-ok (and (bankstate-cp-async-ok st)
+                            (fx= (vgpu/cp-async-outstanding-safe
+                                   (bankstate-cp-uncommitted st)
+                                   (bankstate-cp-committed st))
+                                 1)))
+                (dret (or (bankstate-div-returned st) (fx> (bankstate-div-depth st) 0))))
+           (bankstate-with-div-returned (bankstate-with-cp-async-ok st cp-ok) dret)))
         ((eq tag 's-if)
          (let* ((cond-e (nth 1 s))
                 (t-ss (nth 2 s))
@@ -662,37 +697,44 @@
                 (saved-lns (bankstate-lanes st0))
                 (saved-cp-u (bankstate-cp-uncommitted st0))
                 (saved-cp-c (bankstate-cp-committed st0))
+                (saved-dret (bankstate-div-returned st0))
                 (div0 (bankstate-div-depth st0))
                 (div-in (if unif-p div0 (vgpu/bar-enter-div div0)))
                 (st-t0 (refine-lt-guard (bankstate-with-div-depth st0 div-in) cond-e))
                 (st-t1 (analyze-stmts st-t0 t-ss))
                 (t-cp-u (bankstate-cp-uncommitted st-t1))
                 (t-cp-c (bankstate-cp-committed st-t1))
-                (st-e0 (bankstate-with-cp-committed
-                         (bankstate-with-cp-uncommitted
-                           (bankstate-with-lanes
-                             (bankstate-with-intervals
-                               (bankstate-with-div-depth st-t1 div-in)
-                               saved-ivs)
-                             saved-lns)
-                           saved-cp-u)
-                         saved-cp-c))
+                (t-dret (bankstate-div-returned st-t1))
+                (st-e0 (bankstate-with-div-returned
+                         (bankstate-with-cp-committed
+                           (bankstate-with-cp-uncommitted
+                             (bankstate-with-lanes
+                               (bankstate-with-intervals
+                                 (bankstate-with-div-depth st-t1 div-in)
+                                 saved-ivs)
+                               saved-lns)
+                             saved-cp-u)
+                           saved-cp-c)
+                         saved-dret))
                 (st-e1 (analyze-stmts st-e0 e-ss))
                 (muts (map-keys (collect-mutated e-ss (collect-mutated t-ss (map)))))
                 (decl (collect-declared e-ss (collect-declared t-ss (map))))
                 (out-ivs (join-branch-ivs saved-ivs (bankstate-intervals st-t1) (bankstate-intervals st-e1) muts decl))
                 (out-cp-u (max2 t-cp-u (bankstate-cp-uncommitted st-e1)))
                 (out-cp-c (max2 t-cp-c (bankstate-cp-committed st-e1)))
+                (out-dret (or t-dret (bankstate-div-returned st-e1)))
                 (div-out (if unif-p div0 (vgpu/bar-exit-div div-in))))
-           (bankstate-with-cp-committed
-             (bankstate-with-cp-uncommitted
-               (bankstate-with-lanes
-                 (bankstate-with-intervals
-                   (bankstate-with-div-depth st-e1 div-out)
-                   out-ivs)
-                 (forget-locals saved-lns muts))
-               out-cp-u)
-             out-cp-c)))
+           (bankstate-with-div-returned
+             (bankstate-with-cp-committed
+               (bankstate-with-cp-uncommitted
+                 (bankstate-with-lanes
+                   (bankstate-with-intervals
+                     (bankstate-with-div-depth st-e1 div-out)
+                     out-ivs)
+                   (forget-locals saved-lns muts))
+                 out-cp-u)
+               out-cp-c)
+             out-dret)))
         ((eq tag 's-while)
          (let* ((cond-e (nth 1 s))
                 (b-ss (nth 2 s))
@@ -709,17 +751,21 @@
                 (st-b1 (analyze-stmts st-b0 b-ss))
                 (cp-fix (loop-cp-fixpoint st-b0 b-ss st-b1 2))
                 (div-out (if unif-p div0 (vgpu/bar-exit-div div-in))))
-           (bankstate-with-cp-async-ok
-             (bankstate-with-cp-committed
-               (bankstate-with-cp-uncommitted
-                 (bankstate-with-lanes
-                   (bankstate-with-intervals
-                     (bankstate-with-div-depth st-b1 div-out)
-                     widened-ivs)
-                   widened-lns)
-                 (bankstate-cp-uncommitted cp-fix))
-               (bankstate-cp-committed cp-fix))
-             (bankstate-cp-async-ok cp-fix))))
+           (bankstate-with-div-returned
+             (bankstate-with-bar-uniform-ok
+               (bankstate-with-cp-async-ok
+                 (bankstate-with-cp-committed
+                   (bankstate-with-cp-uncommitted
+                     (bankstate-with-lanes
+                       (bankstate-with-intervals
+                         (bankstate-with-div-depth st-b1 div-out)
+                         widened-ivs)
+                       widened-lns)
+                     (bankstate-cp-uncommitted cp-fix))
+                   (bankstate-cp-committed cp-fix))
+                 (bankstate-cp-async-ok cp-fix))
+               (and (bankstate-bar-uniform-ok st-b1) (bankstate-bar-uniform-ok cp-fix)))
+             (bankstate-div-returned cp-fix))))
         (t st))))
 
   ;; Analyze a list of statements sequentially.
@@ -738,9 +784,9 @@
            (by (ir/girkernel-by k))
            (bz (ir/girkernel-bz k))
            (bsize (ir/gir-block-size k))
-           (al (min2 32 (max2 1 bsize)))
+           (al (max2 1 bsize))
            (smap (build-smem-map (ir/girkernel-smem k) (map)))
-           (st0 (make-bankstate bx by bz al smap (map) (map) 0 0 0 t t nil 0 1))
+           (st0 (make-bankstate bx by bz al smap (map) (map) 0 0 0 t t nil 0 1 nil))
            (st1 (analyze-stmts st0 (ir/girkernel-body k)))
            (exit-cp-ok (and (bankstate-cp-async-ok st1)
                             (fx= (vgpu/cp-async-outstanding-safe

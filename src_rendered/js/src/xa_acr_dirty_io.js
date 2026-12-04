@@ -2427,7 +2427,12 @@ function xaAcrDioPoolRoutines() {
             [
               sym("if"),
               [sym("!="), [sym("call"), "rt_acr_dio_cancelled", sym("job")], 0n],
-              [sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("handle_i")]
+              [
+                sym("progn"),
+                [sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("handle_i")],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n, 0n],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 6n]
+              ]
             ]
           ]
         ]
@@ -2557,7 +2562,12 @@ function xaAcrDioPoolRoutines() {
               [
                 sym("if"),
                 [sym("!="), [sym("call"), "rt_acr_dio_cancelled", sym("job")], 0n],
-                [sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("hi")]
+                [
+                  sym("progn"),
+                  [sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("hi")],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n, 0n],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 6n]
+                ]
               ]
             ]
           ]
@@ -2655,7 +2665,31 @@ function xaAcrDioPoolRoutines() {
             [
               sym("if"),
               [sym("!="), [sym("call"), "rt_acr_dio_cancelled", sym("job")], 0n],
-              [sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("hi")]
+              [
+                sym("progn"),
+                [
+                  sym("if"),
+                  [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n], 0n],
+                  [
+                    sym("let"),
+                    [
+                      [sym("rbuf"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n]],
+                      [sym("rcap"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 72n]]
+                    ],
+                    [
+                      sym("if"),
+                      [sym("and"), [sym("!="), sym("rbuf"), 0n], [sym(">"), sym("rcap"), 0n]],
+                      [sym("sys-void"), sym("munmap"), sym("rbuf"), sym("rcap")]
+                    ]
+                  ]
+                ],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n, 0n],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 64n, 0n],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 72n, 0n],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 80n, 0n],
+                [sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("hi")],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 6n]
+              ]
             ]
           ]
         ]

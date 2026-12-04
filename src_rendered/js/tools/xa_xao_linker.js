@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 692 fns, 0 structs | 193 effectful]
+// [Alien pure view (js) | 693 fns, 0 structs | 193 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -322,12 +322,23 @@ function xalReadSliceAt(buf, pos, rlen, what) {
   return xalSliceOpt(buf, pos, al_wrap((pos + rlen)));
 }
 
-/** Read a u32-length-prefixed string at pos and return the string plus the next byte offset. */
+/** Decode a length-prefixed string and its next offset, checking both fields against one buffer length. */
+// local
 /** @param {string} buf @param {bigint} pos */
 function xalReadStrAt(buf, pos) {
-  const slen = xalReadU32At(buf, pos);
-  const s0 = al_wrap((pos + 4n));
-  return [xalReadSliceAt(buf, s0, slen, "string"), al_wrap((s0 + slen))];
+  const n = al_len(buf);
+  if (((pos < 0n) || (pos > al_wrap((n - 4n))))) {
+    throw new Error("Truncated or malformed binary u32");
+  } else {
+    const slen = bytesU32At(buf, pos);
+    const s0 = al_wrap((pos + 4n));
+    if (((slen > 268435456n) || (slen > al_wrap((n - s0))))) {
+      throw new Error("Truncated or malformed binary string");
+    } else {
+      const s1 = al_wrap((s0 + slen));
+      return [((slen === 0n) ? "" : al_sub(buf, s0, s1)), s1];
+    }
+  }
 }
 
 /**
@@ -1323,27 +1334,40 @@ function xalU32Hex8(u) {
   );
 }
 
-/** Tail-recursively hex-encode a raw byte string into lowercase ASCII hex. */
+/** Pack one byte's two lowercase hex digits into a little-endian 16-bit word. */
+// local
+/** @param {bigint} b @returns {bigint} */
+function xalHexPairWord(b) {
+  const digits = "0123456789abcdef";
+  const hi = al_at(digits, (b >> 4n));
+  const lo = al_at(digits, (b & 15n));
+  return (hi | al_wrap((lo << 8n)));
+}
+
+/** Encode pairs of digest bytes with a single string allocation per four hex digits. */
+// local
 /** @param {string} d @param {bigint} i @param {bigint} n @param {XalStrList} acc @returns {string} */
-function xalHexBytesLoop(d, i, n, acc) {
+function xalDigestHexLoop(d, i, n, acc) {
   if ((i >= n)) {
     return bytesConcat(reverse(acc));
   } else {
-    const b = al_at(d, i);
-    return xalHexBytesLoop(d, al_wrap((i + 1n)), n, cons(xalHexCh((b & 15n)), cons(xalHexCh(((b >> 4n) & 15n)), acc)));
+    const a = xalHexPairWord(al_at(d, i));
+    const b = xalHexPairWord(al_at(d, al_wrap((i + 1n))));
+    const four = bytesU32((a | al_wrap((b << 16n))));
+    return xalDigestHexLoop(d, al_wrap((i + 2n)), n, cons(four, acc));
   }
 }
 
 /** Compute the full 64-character lowercase SHA-256 hex digest of a byte string. */
 /** @param {string} s @returns {string} */
 function xalHash16(s) {
-  return xalHexBytesLoop(sha256(s), 0n, 32n, null);
+  return xalDigestHexLoop(sha256(s), 0n, 32n, null);
 }
 
 /** Return the 8-hex-char prefix of a string's SHA-256 digest for compact artifact naming. */
 /** @param {string} s @returns {string} */
 function xalHash8(s) {
-  return al_sub(xalHash16(s), 0n, 8n);
+  return xalDigestHexLoop(sha256(s), 0n, 4n, null);
 }
 
 /** SHA-256 over an unambiguous (u64 length-prefixed) encoding of the parts. */
@@ -1362,22 +1386,10 @@ function xalHash16Multi(xs) {
   return xalHash16MultiLoop(xs, null);
 }
 
-/** Tail-recursively encode arbitrary raw digest bytes into lowercase hex characters. */
-/** @param {string} b @param {bigint} i @param {bigint} n @param {XalStrList} acc @returns {string} */
-function xalBytesHexLoop(b, i, n, acc) {
-  if ((i >= n)) {
-    return bytesConcat(reverse(acc));
-  } else {
-    const v = al_at(b, i);
-    return xalBytesHexLoop(b, al_wrap((i + 1n)), n, cons(xalHexCh((v & 15n)), cons(xalHexCh(((v >> 4n) & 15n)), acc)));
-  }
-}
-
 /** Hash a string with SHA-256 and return its lowercase hex digest. */
 /** @param {string} s @returns {string} */
 function xalSha256Hex(s) {
-  const d = sha256(s);
-  return xalBytesHexLoop(d, 0n, al_len(d), null);
+  return xalHash16(s);
 }
 
 /** Encode a list of strings with '<len>:<bytes>\n' framing for unambiguous multi-part hashing. */
@@ -8300,53 +8312,62 @@ function xalHasNulP(s, i, n) {
   }
 }
 
-/** Reject empty, '.', or '..' path segments when validating paths stored in the plan cache. */
-/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} segStart @returns {boolean} */
-function xalBadRelSegsP(s, i, n, segStart) {
-  if ((i >= n)) {
-    const seg = al_sub(s, segStart, n);
-    return (al_bool((al_len(seg) === 0n)) || (al_equal(seg, ".") || al_equal(seg, "..")));
-  } else if ((al_at(s, i) === 47n)) {
-    const seg = al_sub(s, segStart, i);
-    if (((al_len(seg) === 0n) || al_equal(seg, ".") || al_equal(seg, ".."))) {
-      return true;
-    } else {
-      return xalBadRelSegsP(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)));
-    }
+/** Compare a segment by length and bytes so validation never copies the path. */
+// local
+/** @param {string} s @param {bigint} start @param {bigint} end @returns {boolean} */
+function xalBadPlanSegmentP(s, start, end) {
+  const width = al_wrap((end - start));
+  return (
+    al_bool((width === 0n)) ||
+    (
+      al_bool((width <= 2n)) &&
+      (
+        al_bool((al_at(s, start) === 46n)) &&
+        (al_bool((width === 1n)) || al_bool((al_at(s, al_wrap((start + 1n))) === 46n)))
+      )
+    )
+  );
+}
+
+/** Reject empty, '.', or '..' path segments by jumping from separator to separator. */
+// local
+/** @param {string} s @param {bigint} n @param {bigint} start @returns {boolean} */
+function xalBadRelSegsP(s, n, start) {
+  const slash = bytesFindByte(s, start, 47n);
+  if ((slash < 0n)) {
+    return xalBadPlanSegmentP(s, start, n);
   } else {
-    return xalBadRelSegsP(s, al_wrap((i + 1n)), n, segStart);
+    return al_or(xalBadPlanSegmentP(s, start, slash), () => xalBadRelSegsP(s, n, al_wrap((slash + 1n))));
   }
 }
 
-/** Verify every path decoded from _plan_v2.bin stays directly inside cache-dir with no traversal or NUL bytes. */
+/** Validate plan paths without building a prefix or copying the basename out of the packed path. */
+// local
 /** @param {string} p @param {string} cacheDir @returns {boolean} */
 function xalValidPlanPathP(p, cacheDir) {
   const pn = al_len(p);
-  if (((pn === 0n) || al_truthy(xalHasNulP(p, 0n, pn)))) {
+  const cn = al_len(cacheDir);
+  if (((pn === 0n) || (bytesFindByte(p, 0n, 0n) >= 0n))) {
     return null;
+  } else if (((cn === 0n) || al_equal(cacheDir, "."))) {
+    return al_bool((!(al_truthy(xalBadRelSegsP(p, pn, 0n)))));
   } else {
-    const isDot = (al_bool((al_len(cacheDir) === 0n)) || al_equal(cacheDir, "."));
-    const pfx = (al_truthy(isDot) ? "" : ((al_at(cacheDir, al_wrap((al_len(cacheDir) - 1n))) === 47n) ? cacheDir : (cacheDir + "/")));
-    const plen = al_len(pfx);
-    if (al_truthy(isDot)) {
-      return (al_bool((!(al_at(p, 0n) === 47n))) && al_bool((!(al_truthy(xalBadRelSegsP(p, 0n, pn, 0n))))));
-    } else {
-      return (
-        (pn > plen)
-          ? (
-            al_truthy(stringEqAt(p, 0n, pfx))
-              ? (() => {
-                const rel = al_sub(p, plen, pn);
-                return (
-                  al_bool((stringFind(rel, "/", 0n) < 0n)) &&
-                  al_bool((!(al_truthy(xalBadRelSegsP(rel, 0n, al_len(rel), 0n)))))
-                );
-              })()
-              : null
-          )
-          : null
-      );
-    }
+    const start = ((al_at(cacheDir, al_wrap((cn - 1n))) === 47n) ? cn : al_wrap((cn + 1n)));
+    return (
+      (start < pn)
+        ? (
+          al_truthy(stringEqAt(p, 0n, cacheDir))
+            ? (
+              al_bool((al_at(p, al_wrap((start - 1n))) === 47n)) &&
+              (
+                al_bool((bytesFindByte(p, start, 47n) < 0n)) &&
+                al_bool((!(al_truthy(xalBadPlanSegmentP(p, start, pn)))))
+              )
+            )
+            : null
+        )
+        : null
+    );
   }
 }
 
@@ -14628,8 +14649,22 @@ function xalStCacheChecks1() {
   const mCur = xalDecSigEntries(bCur, 8n, al_len(bCur), 1n, new Map());
   const pStale = xalPrepSources(["m/a.aln"], fa, mStale, null, null, new Map(), null);
   const pCur = xalPrepSources(["m/a.aln"], fa, mCur, null, null, new Map(), null);
-  if ((!(al_equal(xalHash16("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")))) {
-    return "cache self-test: xal-hash16 is not SHA-256";
+  if ((!(al_equal(xalHash16("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") &&
+    al_equal(xalSha256Hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") &&
+    al_equal(xalHash8("abc"), "ba7816bf")))) {
+    return "cache self-test: unexpected SHA-256 hex encoding";
+  } else if ((!(al_truthy(xalValidPlanPathP("/cache/object.xao2", "/cache")) &&
+    al_truthy(xalValidPlanPathP("/cache/.object", "/cache/")) &&
+    al_truthy(xalValidPlanPathP("nested/object.xao2", ".")) &&
+    (!(al_truthy(xalValidPlanPathP("/cache2/object.xao2", "/cache")))) &&
+    (!(al_truthy(xalValidPlanPathP("/cache/nested/object.xao2", "/cache")))) &&
+    (!(al_truthy(xalValidPlanPathP("/cache/..", "/cache/")))) &&
+    (!(al_truthy(xalValidPlanPathP("/cache/", "/cache")))) &&
+    (!(al_truthy(xalValidPlanPathP("/object.xao2", ".")))) &&
+    (!(al_truthy(xalValidPlanPathP("nested//object.xao2", ".")))) &&
+    (!(al_truthy(xalValidPlanPathP("nested/", ".")))) &&
+    (!(al_truthy(xalValidPlanPathP(("object" + bytesByte(0n)), "."))))))) {
+    return "cache self-test: plan path validation mismatch";
   } else if ((!al_truthy(xalStHexOkP(k1)))) {
     return "cache self-test: manifest key is not a 256-bit hex digest";
   } else if (al_equal(k1, k2)) {
