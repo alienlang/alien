@@ -3956,6 +3956,7 @@ function xaAirRtCoreData() {
     [sym("data"), "rt_d_msg_not_vec", "string", "Expected vector\n"],
     [sym("data"), "rt_d_msg_div_zero", "string", "Division by zero\n"],
     [sym("data"), "rt_d_msg_oob", "string", "Index out of bounds\n"],
+    [sym("data"), "rt_d_msg_str_big", "string", "String length limit exceeded (limit 67108864 bytes)\n"],
     [sym("data"), "rt_d_msg_arity", "string", "Arity mismatch\n"],
     [sym("data"), "rt_d_msg_notfn", "string", "Not callable\n"],
     [
@@ -4537,6 +4538,25 @@ function xaAirRtCoreIoErrRoutines() {
       [sym("val")],
       [sym("attrs"), sym("noguard"), sym("noreturn")],
       [sym("call-void"), "rt_prim_oob"],
+      [sym("ret"), [null]]
+    ],
+    [
+      sym("routine"),
+      "rt_err_str_big",
+      null,
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_str_big"]]
+    ],
+    [
+      sym("routine"),
+      "rt_err_str_big_val",
+      null,
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("call-void"), "rt_err_str_big"],
       [sym("ret"), [null]]
     ],
     [
@@ -6915,7 +6935,12 @@ function xaAirRtCoreListRoutines() {
       [sym("val")],
       [
         sym("let"),
-        [[sym("cur"), sym("val"), sym("lst")], [sym("out"), sym("val"), sym("acc")]],
+        [
+          [sym("cur"), sym("val"), sym("lst")],
+          [sym("out"), sym("val"), sym("acc")],
+          [sym("sb"), sym("i64"), [sym("if"), [sym("=="), [sym("tc-load"), sym("sandbox")], 2n], 1n, 0n]]
+        ],
+        [sym("if"), [sym("!="), sym("sb"), 0n], [sym("call-void"), "rt_sb_charge", 1n]],
         [
           sym("while"),
           [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7n], 1n],
@@ -6935,7 +6960,8 @@ function xaAirRtCoreListRoutines() {
             ],
             [sym("set!"), sym("out"), [sym("call"), "rt_b_cons", sym("hd"), sym("out")]],
             [sym("set!"), sym("cur"), sym("tl")]
-          ]
+          ],
+          [sym("if"), [sym("!="), sym("sb"), 0n], [sym("call-void"), "rt_sb_charge", 1n]]
         ],
         [sym("ret"), sym("out")]
       ]
@@ -8503,7 +8529,12 @@ function xaAirRtCoreStrRoutines() {
           sym("if"),
           [sym("=="), sym("nbytes"), 0n],
           [sym("ret"), [sym("data"), "rt_d_empty"]],
-          [sym("tailcall"), "rt_prim_oob_val"]
+          [
+            sym("if"),
+            [sym("<"), sym("nbytes"), 0n],
+            [sym("tailcall"), "rt_prim_oob_val"],
+            [sym("tailcall"), "rt_err_str_big_val"]
+          ]
         ]
       ],
       [
@@ -8527,6 +8558,26 @@ function xaAirRtCoreStrRoutines() {
           [sym("store"), sym("i64"), [sym("i64->ptr"), sym("nxt")], -8n, 0n],
           [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 2n]]]
         ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_str_alloc_any",
+      [[sym("nbytes"), sym("i64")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("u<="), sym("nbytes"), 67108864n],
+        [sym("tailcall"), "rt_str_alloc", sym("nbytes")]
+      ],
+      [sym("if"), [sym("u>"), sym("nbytes"), 536870888n], [sym("tailcall"), "rt_prim_oob_val"]],
+      [
+        sym("tailcall"),
+        "rt_str_alloc_slow",
+        sym("nbytes"),
+        [sym("and"), [sym("+"), sym("nbytes"), 24n], -8n]
       ]
     ],
     [
@@ -10521,7 +10572,7 @@ function xaAirRtCoreStrRoutines() {
             [
               sym("let*"),
               [
-                [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("sub_len")]],
+                [sym("out"), sym("val"), [sym("call"), "rt_str_alloc_any", sym("sub_len")]],
                 [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]],
                 [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]]
               ],
@@ -10651,7 +10702,7 @@ function xaAirRtCoreStrRoutines() {
           [
             sym("let*"),
             [
-              [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("slen")]],
+              [sym("out"), sym("val"), [sym("call"), "rt_str_alloc_any", sym("slen")]],
               [sym("oo"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2n], 16n]],
               [sym("os"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("s")], 2n], 16n]],
               [sym("m80"), sym("i64"), -9187201950435737472n],

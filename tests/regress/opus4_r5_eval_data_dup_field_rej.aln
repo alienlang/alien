@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; The evaluator rejects duplicate ADT variant field names with the compiler's exact message (it used to accept).
+(data Foo (A (a i64) (a i64)) B)
+
+;; Never reached: the declaration must be rejected.
+(def main () (A 1 2))

@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 809 fns, 0 structs | 140 effectful]
+% [Alien pure view (erlang) | 813 fns, 0 structs | 140 effectful]
 % effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 -module(alien_mod).
--export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_future_sentinel/0, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/5, xae_make_clo_t/10, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_bindings/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_pure_p/1, xae_genv_depth/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_hot_redef/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_unbound_sentinel/0, xae_env_lookup/3, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_is_ws/1, xae_is_delim/1, xae_skip_comment/3, xae_scan_atom/3, xae_unesc_char/2, xae_scan_str/6, xae_tok_loop/4, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_parse_atom/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_parse_attach/5, xae_parse_loop/4, xae_intern_toks/3, xae_skip_shebang/2, xae_parse_lisp/1, xae_push_vec_work/3, xae_push_map_work/3, xae_pure_loop/1, xae_is_pure_p/1, xae_check_pure/2, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2, xae_depth_limit_p/2, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt_d/4, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_seq/3, xae_eval_args_loop_d/5, xae_eval_args_d/4, xae_eval_args/3, xae_extract_bind_lhs/1, xae_eval_let_bnds_d/7, xae_eval_letstar_bnds_d/4, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_par_let_bnds_d/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_eval_with_arena/3, xae_bind_params_loop/5, xae_bind_params/4, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_dispatch_builtin_d/4, xae_apply_tail_d/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_pat_or_vars/3, xae_pat_or_vars_list/3, xae_var_keys_in_p/2, xae_pat_check_or_alts/3, xae_pat_check_ors/2, xae_pat_check_ors_list/2, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses_d/6, xae_eval_match_clauses/5, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/2, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_parse_tparams_loop/4, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1, xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_validate_type_list/4, xae_validate_type_expr/4, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type/3, xae_validate_qq_vec_types/6, xae_validate_qq_types/4, xae_validate_cond_types/3, xae_validate_let_bnds_types/3, xae_validate_case_types/3, xae_validate_match_types/4, xae_validate_exprs_types/3, xae_validate_expr_types/3, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_split_ret_refinement/3, xae_cap_name_valid_p/1, xae_check_one_cap/1, xae_check_cap_list_loop/1, xae_check_cap_spec/1, xae_split_defun_cap/1, xae_rev_append/2, xae_split_contracts_loop/4, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/6, xae_reject_typed_binders/1, xae_parse_params_with_reqs/4, xae_struct_pt/1, xae_norm_sym_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_fix64p/1, xae_type_ok_p/3, xae_check_ptypes/4, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_remove/3, xae_eval_seq_rt_d/6, xae_eval_seq_rt/5, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_smap_add_all_tparams/2, xae_tparam_set/2, xae_chk_reserved_name/1, xae_defstruct_fields_loop/7, xae_eval_defstruct/2, xae_data_hash_loop/4, xae_data_base_tag/1, xae_data_fields_loop/8, xae_data_validate_loop/7, xae_data_commit_loop/6, xae_eval_data/2, xae_eval_type/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_prefix/4, xae_recv_reconcile/5, xae_recv_match_first_arm_d/10, xae_recv_match_loop_d/11, xae_eval_recv_match_d/4, xae_eval_recv_match/3, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_eval_call_slow/5, xae_hot_unshadowed_p/3, xae_eval_special_d/5, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_eval_case_clauses_d/5, xae_eval_special/4, xae_eval_qq_vec_loop/7, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_thread_steps/4, xae_eval_raw_d/4, xae_eval_raw/3, xae_eval_top_progn/3, xae_eval/2, xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_functionp/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_lt/2, xae_b_gt/2, xae_b_num_eq/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_b_xa_std_parse_lisp_try/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_b_fx_div/2, xae_b_fx_mod/2, xae_check_spawn_args/1, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_sym_list_len/2, xae_mod_try_type_hdr/1, xae_mod_prescan_types_safe/2, xae_mod_prescan_exp_syms/2, xae_mod_prescan_mod_exports/2, xae_mod_filter_exp_types/4, xae_mod_prescan_mod_exptyps/2, xae_mod_scan_imp_opts/4, xae_mod_put_imp_types/5, xae_mod_scan_imp_types/3, xae_mod_prescan_types/2, xae_mod_scan_body/8, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/7, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_subpat_eval/4, xae_mod_pat_list/4, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_rw_params_loop/4, xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_top_list/5, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_priv_of_fn/1, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/3, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs/1, xae_expand_modules/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2, xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_def_form/1, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_top/1, xae_pvi_top_list/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_chk_out_loop/6, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_clause_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/4, xae_mac_chk_fn_clash/2, xae_mac_run_waves/3, xae_mod_chk_all_privs_pre/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_byte_scan/3, xae_b_bytes_skip_ws/2, xae_b_bytes_scan_atom/2, xae_b_bytes_find_byte/2, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/2, xae_b_map_from_pairs/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_b_xa_pvec_ok_p/2, xae_b_xa_pvec_len/2, xae_b_xa_pvec_ref/2, xae_map_kv_loop/2, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1, xae_assert_ok/3, xae_assert_run_ex/4, xae_assert_run/4, xae_assert_err/3, xae_test_vec/0, xae_test_mv/0, xae_test_fx/0, xae_test_case/0, xae_test_pmap/0, xae_test_bytes/0, xae_test_str/0, xae_test_vis/0, xae_assert_err_msg/4, xae_test_jit/0, xae_test_actor/0, xae_run_dist_node2/3, xae_dist_child_runner/5, xae_test_dist/0, xae_test_dist_try/1, xae_test_dist_at/1, xae_test_sys/0, xae_test_v2/0, xae_test_sprint234/0, xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_reserved_twins/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_run_all_suites/3, xae_run_self_test/0, xae_cli_parse/9, xae_print_result/2, xae_cli_eval_file/5, xae_cli_eval_expr/3, xae_usage_line/0, xa_cli_main/0, al_toplevel/0]).
+-export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_future_sentinel/0, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/5, xae_make_clo_t/10, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_bindings/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_pure_p/1, xae_genv_depth/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_hot_redef/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_unbound_sentinel/0, xae_env_lookup/3, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_is_ws/1, xae_is_delim/1, xae_skip_comment/3, xae_scan_atom/3, xae_unesc_char/2, xae_scan_str/6, xae_tok_loop/4, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_parse_atom/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_parse_attach/5, xae_parse_loop/4, xae_intern_toks/3, xae_skip_shebang/2, xae_parse_lisp/1, xae_push_vec_work/3, xae_push_map_work/3, xae_pure_loop/1, xae_is_pure_p/1, xae_check_pure/2, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2, xae_depth_limit_p/2, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt_d/4, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_seq/3, xae_eval_args_loop_d/5, xae_eval_args_d/4, xae_eval_args/3, xae_extract_bind_lhs/1, xae_eval_let_bnds_d/7, xae_eval_letstar_bnds_d/4, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_par_let_bnds_d/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_eval_with_arena/3, xae_bind_params_loop/5, xae_bind_params/4, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_dispatch_builtin_d/4, xae_apply_tail_d/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_pat_or_vars/3, xae_pat_or_vars_list/3, xae_var_keys_in_p/2, xae_pat_check_or_alts/3, xae_pat_check_ors/2, xae_pat_check_ors_list/2, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses_d/6, xae_eval_match_clauses/5, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/2, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_parse_tparams_loop/4, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1, xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_validate_type_list/4, xae_validate_type_expr/4, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type/3, xae_validate_qq_vec_types/6, xae_validate_qq_types/4, xae_validate_cond_types/3, xae_validate_let_bnds_types/3, xae_validate_case_types/3, xae_validate_match_types/4, xae_validate_exprs_types/3, xae_validate_expr_types/3, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_split_ret_refinement/3, xae_cap_name_valid_p/1, xae_check_one_cap/1, xae_check_cap_list_loop/1, xae_check_cap_spec/1, xae_split_defun_cap/1, xae_rev_append/2, xae_split_contracts_loop/4, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/6, xae_reject_typed_binders/1, xae_parse_params_with_reqs/4, xae_struct_pt/1, xae_norm_sym_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_fix64p/1, xae_type_ok_p/3, xae_check_ptypes/4, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_remove/3, xae_eval_seq_rt_d/6, xae_eval_seq_rt/5, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_smap_add_all_tparams/2, xae_tparam_set/2, xae_chk_reserved_name/1, xae_defstruct_fields_loop/7, xae_validate_fields/4, xae_chk_struct_redecl/2, xae_eval_defstruct/2, xae_data_hash_loop/4, xae_data_base_tag/1, xae_data_fields_loop/8, xae_data_precheck_loop/3, xae_data_validate_loop/7, xae_data_commit_loop/6, xae_eval_data/2, xae_eval_type/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_prefix/4, xae_recv_reconcile/5, xae_recv_match_first_arm_d/10, xae_recv_match_loop_d/11, xae_eval_recv_match_d/4, xae_eval_recv_match/3, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_eval_call_slow/5, xae_hot_unshadowed_p/3, xae_eval_special_d/5, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_eval_case_clauses_d/5, xae_eval_special/4, xae_eval_qq_vec_loop/7, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_thread_steps/4, xae_eval_raw_d/4, xae_eval_raw/3, xae_eval_top_progn/3, xae_eval/2, xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_functionp/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_lt/2, xae_b_gt/2, xae_b_num_eq/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_b_xa_std_parse_lisp_try/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_b_fx_div/2, xae_b_fx_mod/2, xae_check_spawn_args/1, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_sym_list_len/2, xae_mod_try_type_hdr/1, xae_mod_prescan_types_safe/2, xae_mod_prescan_exp_syms/2, xae_mod_prescan_mod_exports/2, xae_mod_filter_exp_types/4, xae_mod_prescan_mod_exptyps/2, xae_mod_scan_imp_opts/4, xae_mod_put_imp_types/5, xae_mod_scan_imp_types/3, xae_mod_prescan_types/2, xae_mod_scan_body/8, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/7, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_subpat_eval/4, xae_mod_pat_list/4, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_rw_params_loop/4, xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_rev_onto/2, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_top_list/5, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_priv_of_fn/1, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/3, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs/1, xae_expand_modules/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2, xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_def_form/1, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_top/1, xae_pvi_top_list/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_chk_out_loop/6, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_clause_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/4, xae_mac_chk_fn_clash/2, xae_mac_run_waves/3, xae_mod_chk_all_privs_pre/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_byte_scan/3, xae_b_bytes_skip_ws/2, xae_b_bytes_scan_atom/2, xae_b_bytes_find_byte/2, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/2, xae_b_map_from_pairs/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_b_xa_pvec_ok_p/2, xae_b_xa_pvec_len/2, xae_b_xa_pvec_ref/2, xae_map_kv_loop/2, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1, xae_assert_ok/3, xae_assert_run_ex/4, xae_assert_run/4, xae_assert_err/3, xae_test_vec/0, xae_test_mv/0, xae_test_fx/0, xae_test_case/0, xae_test_pmap/0, xae_test_bytes/0, xae_test_str/0, xae_test_vis/0, xae_assert_err_msg/4, xae_test_jit/0, xae_test_actor/0, xae_run_dist_node2/3, xae_dist_child_runner/5, xae_test_dist/0, xae_test_dist_try/1, xae_test_dist_at/1, xae_test_sys/0, xae_test_v2/0, xae_test_sprint234/0, xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_reserved_twins/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_run_all_suites/3, xae_run_self_test/0, xae_cli_parse/9, xae_print_result/2, xae_cli_eval_file/5, xae_cli_eval_expr/3, xae_usage_line/0, xa_cli_main/0, al_toplevel/0]).
 -export_type([xae_str_list/0, xae_sym_list/0, xae_str_set/0, xae_str_map/0, xae_str_int_map/0, xae_sym_map/0, xae_str_pair/0, xae_lenv/0, xae_tagged_list/0, xae_callable/0, xae_try_res/0, xae_pred/1]).
 
 %% List of strings (escaped chunks, formatted lines, exports, CLI argv, suite names).
@@ -4894,6 +4894,46 @@ xae_defstruct_fields_loop(Nstr, Fields, Idx, Genv, Pts, Cpts, Rawi64) ->
             )
     end.
 
+%% Mirrors the compiler's xa-mac-validate-fields with identical messages: every struct/variant field spec is a bare
+%% symbol or a 2-element proper (field type) list with a symbol name, and field names are unique case-insensitively.
+% -spec xae_validate_fields(any(), string(), string(), xae_str_set()) -> boolean().
+xae_validate_fields(Fields, Pfx, Ctx, Seen) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> true;
+        false -> case (not (is_list(Fields) andalso Fields =/= [])) of
+            true -> xae_raise((Pfx ++ ": malformed field list in " ++ Ctx));
+            false -> Sp = al_car(Fields),
+            case (not (is_atom(Sp) orelse
+                ((is_list(Sp) andalso Sp =/= []) andalso
+                    is_atom(al_car(Sp)) andalso
+                    al_pairp(al_cdr(Sp)) andalso
+                    al_null(al_cdr(al_cdr(Sp)))))) of
+                true -> xae_raise((Pfx ++ ": invalid field specification in " ++ Ctx));
+                false ->
+                    Fnm = string:lowercase(al_str(case (is_list(Sp) andalso Sp =/= []) of
+    true -> al_car(Sp);
+    false -> Sp
+end)),
+                    case maps:is_key(Fnm, Seen) of
+                        true -> xae_raise((Pfx ++ ": duplicate field name " ++ Fnm ++ " in " ++ Ctx));
+                        false -> xae_validate_fields(al_cdr(Fields), Pfx, Ctx, al_put(Seen, Fnm, true))
+                    end
+            end
+        end
+    end.
+
+%% Mirrors the compiler's struct header checks: a struct may reuse neither an evaluated data type's name nor an earlier
+%% struct's (the `__typ_decl:` prescan entries exist for every declaration, so evaluation-only markers are used).
+% -spec xae_chk_struct_redecl(string(), any()) -> boolean().
+xae_chk_struct_redecl(Nstr, Smap) ->
+    case (not al_null(maps:get(al_sym(("__dtype:" ++ Nstr)), Smap, nil))) of
+        true -> xae_raise(("Struct error: type " ++ Nstr ++ " conflicts with existing data type"));
+        false -> case (not al_null(maps:get(al_sym(("__stype:" ++ Nstr)), Smap, nil))) of
+            true -> xae_raise(("Struct error: duplicate struct type " ++ Nstr));
+            false -> true
+        end
+    end.
+
 %% Evaluates (struct/defstruct ...), registering metadata and binding constructor, predicate, accessors, and updaters.
 xae_eval_defstruct(Args, Genv) ->
     case (not (is_list(Args) andalso Args =/= [])) of
@@ -4901,6 +4941,11 @@ xae_eval_defstruct(Args, Genv) ->
         false ->
             Hinfo = xae_parse_type_hdr(al_car(Args), "Struct error"),
             Nstr = al_at(Hinfo, 0),
+            _Dchk = xae_chk_struct_redecl(Nstr, xae_genv_structs(Genv)),
+            _Pchk = case al_truthy(xae_proper_list_p(Args)) of
+                true -> true;
+                false -> xae_raise("Struct error: malformed struct form")
+            end,
             Ntparams = al_at(Hinfo, 1),
             Tparams = al_at(Hinfo, 2),
             Tpset = xae_tparam_set(Tparams, #{}),
@@ -4909,6 +4954,7 @@ xae_eval_defstruct(Args, Genv) ->
             Smap0 = xae_smap_add_all_tparams(al_put(Smap, al_sym(("__typ_decl:" ++ Nstr)), Ntparams), Tparams),
             R2 = al_cdr(Args),
             RawFields = xae_defstruct_raw_fields(R2, Tpset, Smap0),
+            _Fchk = xae_validate_fields(RawFields, "Struct error", Nstr, #{}),
             Fields = xae_strip_param_types(RawFields, "defstruct", Smap0, Tpset),
             Nf = xae_proper_list_len_loop(Fields, 0),
             Pts = xae_field_pts(RawFields, Tpset, Smap0),
@@ -4931,7 +4977,7 @@ xae_eval_defstruct(Args, Genv) ->
             Predsym = al_sym((Nstr ++ "-p")),
             _Rm = xae_chk_reserved_name(Mksym),
             _Rp = xae_chk_reserved_name(Predsym),
-            Smap1 = al_put(Smap0, Sname, al_cons(Tag, Nf)),
+            Smap1 = al_put(al_put(Smap0, Sname, al_cons(Tag, Nf)), al_sym(("__stype:" ++ Nstr)), true),
             G1 = xae_genv_with_structs(Genv, Smap1),
             G2 = xae_env_define_global(
                 Mksym,
@@ -5019,6 +5065,46 @@ xae_data_fields_loop(Vlow, Fields, Idx, Nf, Vtag, Genv, Pts, Tpt) ->
                 Genv
             ),
             xae_data_fields_loop(Vlow, al_cdr(Fields), al_wrap((Idx + 1)), Nf, Vtag, G1, al_cdr(Pts), Tpt)
+    end.
+
+%% Mirrors the compiler's per-variant `data` checks in declaration order (malformed variant list, 64-variant cap, variant
+%% spec shape, reserved nil/t/_ names, field specs) with identical messages, before duplicate-variant checks.
+% -spec xae_data_precheck_loop(string(), any(), integer()) -> boolean().
+xae_data_precheck_loop(Tstr, Variants, K) ->
+    case (Variants =:= nil orelse Variants =:= []) of
+        true -> true;
+        false -> case (not (is_list(Variants) andalso Variants =/= [])) of
+            true -> xae_raise(("Data error: malformed data declaration in " ++ Tstr));
+            false -> case (K >= 64) of
+                true -> xae_raise(("Data error: too many variants (max 64) in " ++ Tstr));
+                false -> V = al_car(Variants),
+                case (not (is_atom(V) orelse
+                    ((is_list(V) andalso V =/= []) andalso
+                        al_truthy(xae_proper_list_p(V)) andalso
+                        is_atom(al_car(V))))) of
+                    true -> xae_raise(("Data error: invalid variant spec in " ++ Tstr));
+                    false ->
+                        Vlow = string:lowercase(al_str(case is_atom(V) of
+    true -> V;
+    false -> al_car(V)
+end)),
+                        case ((Vlow =:= "nil") orelse (Vlow =:= "t") orelse (Vlow =:= "_")) of
+                            true -> xae_raise(("Data error: reserved variant name " ++ Vlow));
+                            false ->
+                                xae_validate_fields(
+                                    case (is_list(V) andalso V =/= []) of
+                                        true -> al_cdr(V);
+                                        false -> nil
+                                    end,
+                                    "Data error",
+                                    (Tstr ++ "/" ++ Vlow),
+                                    #{}
+                                ),
+                                xae_data_precheck_loop(Tstr, al_cdr(Variants), al_wrap((K + 1)))
+                        end
+                end
+            end
+        end
     end.
 
 %% Validates ADT variant declarations up front (max 64 variants, unique names, valid field types) before mutating genv.
@@ -5144,9 +5230,14 @@ xae_eval_data(Args, Genv) ->
                         false -> xae_raise(("Data error: tag hash collision for " ++ Tlow))
                     end;
                 false ->
+                    _Sclash = case al_null(maps:get(al_sym(("__stype:" ++ Tlow)), Smap, nil)) of
+                        true -> true;
+                        false -> xae_raise(("Data error: type " ++ Tlow ++ " conflicts with existing struct type"))
+                    end,
                     Tpredsym = al_sym((Tlow ++ "-p")),
                     _Rtp = xae_chk_reserved_name(Tpredsym),
                     Smap0 = xae_smap_add_all_tparams(al_put(Smap, al_sym(("__typ_decl:" ++ Tlow)), Ntparams), al_at(Hinfo, 2)),
+                    _Vchk = xae_data_precheck_loop(Tlow, al_cdr(Args), 0),
                     Vspecs = xae_data_validate_loop(Tlow, al_cdr(Args), 0, Smap0, #{}, nil, xae_tparam_set(al_at(Hinfo, 2), #{})),
                     G1 = xae_genv_with_structs(
                         Genv,
@@ -7295,74 +7386,64 @@ xae_mod_check_no_slash_sym(Sym, What) ->
             end
     end.
 
-%% Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table.
+%% Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table, stopping at
+%% an improper tail so the expanded struct's field validator reports it (as the compiler does).
 % -spec xae_mod_add_struct_defs(string(), any(), xae_str_set()) -> xae_str_set().
 xae_mod_add_struct_defs(Nstr, Fields, Defmap) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> Defmap;
-        false -> case (not (is_list(Fields) andalso Fields =/= [])) of
-            true -> xae_raise(("Module error: invalid field list in struct " ++ Nstr));
-            false -> F0 = al_car(Fields),
-            Fsym = case (is_list(F0) andalso F0 =/= []) of
-                true -> al_car(F0);
-                false -> F0
-            end,
-            Fnm = string:lowercase(al_str(Fsym)),
-            D1 = al_put(Defmap, (Nstr ++ "-" ++ Fnm), true),
-            D2 = al_put(D1, (Nstr ++ "-with-" ++ Fnm), true),
-            xae_mod_add_struct_defs(Nstr, al_cdr(Fields), D2)
-        end
+        false -> F0 = al_car(Fields),
+        Fsym = case (is_list(F0) andalso F0 =/= []) of
+            true -> al_car(F0);
+            false -> F0
+        end,
+        Fnm = string:lowercase(al_str(Fsym)),
+        D1 = al_put(Defmap, (Nstr ++ "-" ++ Fnm), true),
+        D2 = al_put(D1, (Nstr ++ "-with-" ++ Fnm), true),
+        xae_mod_add_struct_defs(Nstr, al_cdr(Fields), D2)
     end.
 
-%% Registers generated ADT variant field accessors (V-f) in a module's local def table.
+%% Registers generated ADT variant field accessors (V-f) in a module's local def table, stopping at an improper tail
+%% so the expanded `data` validator reports it (as the compiler does).
 % -spec xae_mod_add_data_var_defs(string(), any(), xae_str_set()) -> xae_str_set().
 xae_mod_add_data_var_defs(Vname, Fspecs, Defmap) ->
-    case (Fspecs =:= nil orelse Fspecs =:= []) of
+    case (not (is_list(Fspecs) andalso Fspecs =/= [])) of
         true -> Defmap;
-        false -> case (not (is_list(Fspecs) andalso Fspecs =/= [])) of
-            true -> xae_raise(("Module error: invalid field list in variant " ++ Vname));
-            false -> F0 = al_car(Fspecs),
-            Fsym = case (is_list(F0) andalso F0 =/= []) of
-                true -> al_car(F0);
-                false -> F0
-            end,
-            Fnm = string:lowercase(al_str(Fsym)),
-            xae_mod_add_data_var_defs(Vname, al_cdr(Fspecs), al_put(Defmap, (Vname ++ "-" ++ Fnm), true))
-        end
+        false -> F0 = al_car(Fspecs),
+        Fsym = case (is_list(F0) andalso F0 =/= []) of
+            true -> al_car(F0);
+            false -> F0
+        end,
+        Fnm = string:lowercase(al_str(Fsym)),
+        xae_mod_add_data_var_defs(Vname, al_cdr(Fspecs), al_put(Defmap, (Vname ++ "-" ++ Fnm), true))
     end.
 
-%% Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl.
+%% Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl (an
+%% improper variant list or field list is left to the expanded `data` validator, matching the compiler).
 % -spec xae_mod_add_data_vars(string(), any(), xae_str_set(), #{string() => atom()}) -> {xae_str_set(), #{string() => atom()}}.
 xae_mod_add_data_vars(Tname, Vars, Defmap, Adtset) ->
-    case (Vars =:= nil orelse Vars =:= []) of
+    case (not (is_list(Vars) andalso Vars =/= [])) of
         true -> al_cons(Defmap, Adtset);
-        false -> case (not (is_list(Vars) andalso Vars =/= [])) of
-            true -> xae_raise(("Module error: invalid variant list in data type " ++ Tname));
-            false -> V = al_car(Vars),
-            Vsym = case is_atom(V) of
-                true -> V;
-                false -> case (is_list(V) andalso V =/= []) of
-                    true -> al_car(V);
-                    false -> nil
-                end
-            end,
-            Vn = xae_mod_check_no_slash_sym(Vsym, ("variant of " ++ Tname)),
-            Fspecs = case is_atom(V) of
-                true -> nil;
-                false -> al_cdr(V)
-            end,
-            _Chk = case al_truthy(xae_proper_list_p(Fspecs)) of
-                true -> true;
-                false -> xae_raise(("Module error: invalid field list in variant " ++ Vn ++ " of " ++ Tname))
-            end,
-            D1 = al_put(al_put(Defmap, Vn, true), (Vn ++ "-p"), true),
-            D2 = xae_mod_add_data_var_defs(Vn, Fspecs, D1),
-            A1 = al_put(Adtset, Vn, case (Fspecs =:= nil orelse Fspecs =:= []) of
+        false -> V = al_car(Vars),
+        Vsym = case is_atom(V) of
+            true -> V;
+            false -> case (is_list(V) andalso V =/= []) of
+                true -> al_car(V);
+                false -> nil
+            end
+        end,
+        Vn = xae_mod_check_no_slash_sym(Vsym, ("variant of " ++ Tname)),
+        Fspecs = case is_atom(V) of
+            true -> nil;
+            false -> al_cdr(V)
+        end,
+        D1 = al_put(al_put(Defmap, Vn, true), (Vn ++ "-p"), true),
+        D2 = xae_mod_add_data_var_defs(Vn, Fspecs, D1),
+        A1 = al_put(Adtset, Vn, case (Fspecs =:= nil orelse Fspecs =:= []) of
     true -> nullary;
     false -> ctor
 end),
-            xae_mod_add_data_vars(Tname, al_cdr(Vars), D2, A1)
-        end
+        xae_mod_add_data_vars(Tname, al_cdr(Vars), D2, A1)
     end.
 
 %% Collects validated lowercase symbol names from an (export ...) form inside a module body.
@@ -7725,7 +7806,7 @@ xae_mod_scan_body(FieldTypes, ModExptyps, Body, Mname, Exps, Defmap, Typmap, Adt
                                             false -> case (Hn =:= "defvar") of
                                                 true -> xae_raise("Pure error: Alien is strictly pure; defvar is not supported");
                                                 false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
-                                                    true -> case ((not al_pairp(al_cdr(F))) orelse (not al_truthy(xae_proper_list_p(F)))) of
+                                                    true -> case (not al_pairp(al_cdr(F))) of
                                                         true -> xae_raise(("Module error: invalid struct in module " ++ Mname));
                                                         false ->
                                                             Hinfo_2 = xae_parse_type_hdr(al_car(al_cdr(F)), "Struct error"),
@@ -7735,12 +7816,12 @@ xae_mod_scan_body(FieldTypes, ModExptyps, Body, Mname, Exps, Defmap, Typmap, Adt
                                                                 true -> xae_raise(("Module error: struct name cannot contain '/': " ++ Sname));
                                                                 false -> true
                                                             end,
+                                                            _Pchk = case al_truthy(xae_proper_list_p(F)) of
+                                                                true -> true;
+                                                                false -> xae_raise("Struct error: malformed struct form")
+                                                            end,
                                                             Tpset = xae_tparam_set(al_at(Hinfo_2, 2), #{}),
                                                             Fields = xae_mod_raw_struct_fields(al_cdr(al_cdr(F)), Tpset, map_merge(FieldTypes, Typmap)),
-                                                            _Fchk = case al_truthy(xae_proper_list_p(Fields)) of
-                                                                true -> true;
-                                                                false -> xae_raise(("Module error: invalid struct fields in module " ++ Mname))
-                                                            end,
                                                             D0 = al_put(al_put(al_put(Defmap, Sname, true), ("make-" ++ Sname), true), (Sname ++ "-p"), true),
                                                             D1 = xae_mod_add_struct_defs(Sname, Fields, D0),
                                                             xae_mod_scan_body(
@@ -7755,7 +7836,7 @@ xae_mod_scan_body(FieldTypes, ModExptyps, Body, Mname, Exps, Defmap, Typmap, Adt
                                                             )
                                                     end;
                                                     false -> case (Hn =:= "data") of
-                                                        true -> case ((not al_pairp(al_cdr(F))) orelse (not al_truthy(xae_proper_list_p(F)))) of
+                                                        true -> case (not al_pairp(al_cdr(F))) of
                                                             true -> xae_raise(("Module error: invalid data type in module " ++ Mname));
                                                             false ->
                                                                 Hinfo_3 = xae_parse_type_hdr(al_car(al_cdr(F)), "Data error"),
@@ -7919,7 +8000,7 @@ xae_mod_collect_loop(OuterTypes, ModExptyps, Forms, Modmap, Topdefs, Toptypes, T
                                     false -> case (Hn =:= "defvar") of
                                         true -> xae_raise("Pure error: Alien is strictly pure; defvar is not supported");
                                         false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
-                                            true -> case ((not al_pairp(al_cdr(F))) orelse (not al_truthy(xae_proper_list_p(F)))) of
+                                            true -> case (not al_pairp(al_cdr(F))) of
                                                 true -> xae_raise("Struct error: invalid struct form");
                                                 false ->
                                                     Hinfo_2 = xae_parse_type_hdr(al_car(al_cdr(F)), "Struct error"),
@@ -7928,6 +8009,10 @@ xae_mod_collect_loop(OuterTypes, ModExptyps, Forms, Modmap, Topdefs, Toptypes, T
                                                     _Chk_1 = case (string_find(Sname, "/", 0) >= 0) of
                                                         true -> xae_raise(("Module error: identifier cannot contain '/': " ++ Sname));
                                                         false -> true
+                                                    end,
+                                                    _Pchk = case al_truthy(xae_proper_list_p(F)) of
+                                                        true -> true;
+                                                        false -> xae_raise("Struct error: malformed struct form")
                                                     end,
                                                     xae_mod_collect_loop(
                                                         OuterTypes,
@@ -7940,7 +8025,7 @@ xae_mod_collect_loop(OuterTypes, ModExptyps, Forms, Modmap, Topdefs, Toptypes, T
                                                     )
                                             end;
                                             false -> case (Hn =:= "data") of
-                                                true -> case ((not al_pairp(al_cdr(F))) orelse (not al_truthy(xae_proper_list_p(F)))) of
+                                                true -> case (not al_pairp(al_cdr(F))) of
                                                     true -> xae_raise("Data error: invalid data form");
                                                     false ->
                                                         Hinfo_3 = xae_parse_type_hdr(al_car(al_cdr(F)), "Data error"),
@@ -10430,47 +10515,61 @@ xae_mod_rw_def_form(F, Env) ->
     end,
     [al_car(F) | [Nhdr | al_cons(Nparams, Nrest)]].
 
-%% Rewrites field type annotations inside a module struct or ADT variant declaration.
+%% Rewrites field type annotations inside a module struct or ADT variant declaration, keeping extra spec elements and an
+%% improper tail verbatim so the expanded declaration is still rejected exactly as it would be at top level.
 xae_mod_rw_struct_fields(Fields, Tpset, Env, Acc) ->
     case (Fields =:= nil orelse Fields =:= []) of
         true -> lists:reverse(Acc);
-        false ->
-            Sp = al_car(Fields),
+        false -> case (not (is_list(Fields) andalso Fields =/= [])) of
+            true -> xae_rev_onto(Acc, Fields);
+            false -> Sp = al_car(Fields),
             case ((is_list(Sp) andalso Sp =/= []) andalso al_pairp(al_cdr(Sp))) of
                 true ->
                     xae_mod_rw_struct_fields(
                         al_cdr(Fields),
                         Tpset,
                         Env,
-                        al_cons([al_car(Sp), xae_mod_rw_type(al_car(al_cdr(Sp)), Tpset, Env)], Acc)
+                        al_cons([al_car(Sp) | al_cons(xae_mod_rw_type(al_car(al_cdr(Sp)), Tpset, Env), al_cdr(al_cdr(Sp)))], Acc)
                     );
                 false -> xae_mod_rw_struct_fields(al_cdr(Fields), Tpset, Env, al_cons(Sp, Acc))
             end
+        end
     end.
 
-%% Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module.
+%% Prepends the reversed accumulator onto tail (restoring source order before an improper tail).
+xae_rev_onto(Acc, Tail) ->
+    case (is_list(Acc) andalso Acc =/= []) of
+        true -> xae_rev_onto(al_cdr(Acc), al_cons(al_car(Acc), Tail));
+        false -> Tail
+    end.
+
+%% Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module and keeping
+%% malformed variants and an improper variant tail verbatim for the expanded `data` validator.
 xae_mod_rw_data_vars(Vars, Curmod, Tpset, Env, Acc) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> lists:reverse(Acc);
-        false ->
-            V = al_car(Vars),
+        false -> case (not (is_list(Vars) andalso Vars =/= [])) of
+            true -> xae_rev_onto(Acc, Vars);
+            false -> V = al_car(Vars),
             case is_atom(V) of
-                true ->
-                    Vn = string:lowercase(al_str(V)),
-                    Nv = case (Curmod =:= nil orelse Curmod =:= []) of
-                        true -> V;
-                        false -> al_sym((Curmod ++ "/" ++ Vn))
-                    end,
-                    xae_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(Nv, Acc));
-                false ->
-                    Vn_1 = string:lowercase(al_str(al_car(V))),
+                true -> Vn = string:lowercase(al_str(V)),
+                Nv = case (Curmod =:= nil orelse Curmod =:= []) of
+                    true -> V;
+                    false -> al_sym((Curmod ++ "/" ++ Vn))
+                end,
+                xae_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(Nv, Acc));
+                false -> case (is_list(V) andalso V =/= []) of
+                    true -> Vn_1 = string:lowercase(al_str(al_car(V))),
                     Nv_1 = case (Curmod =:= nil orelse Curmod =:= []) of
                         true -> al_car(V);
                         false -> al_sym((Curmod ++ "/" ++ Vn_1))
                     end,
                     Rfs = xae_mod_rw_struct_fields(al_cdr(V), Tpset, Env, nil),
-                    xae_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(al_cons(Nv_1, Rfs), Acc))
+                    xae_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(al_cons(Nv_1, Rfs), Acc));
+                    false -> xae_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(V, Acc))
+                end
             end
+        end
     end.
 
 %% Qualifies a bare or generic struct/data header type name with the enclosing module prefix.
@@ -10613,9 +10712,18 @@ xae_mod_rw_top_list(OuterTypes, Forms, Env, Stk, Acc) ->
                                         end;
                                         false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
                                             true -> Hinfo = xae_parse_type_hdr(al_car(al_cdr(F)), "Struct error"),
+                                            _Pchk = case al_truthy(xae_proper_list_p(F)) of
+                                                true -> true;
+                                                false -> xae_raise("Struct error: malformed struct form")
+                                            end,
                                             Tpset = xae_tparam_set(al_at(Hinfo, 2), #{}),
                                             Typs = map_merge(OuterTypes, xae_mod_all_types_map(Env)),
                                             Fields = xae_mod_raw_struct_fields(al_cdr(al_cdr(F)), Tpset, Typs),
+                                            Qname = case (Curmod =:= nil orelse Curmod =:= []) of
+                                                true -> al_at(Hinfo, 0);
+                                                false -> (Curmod ++ "/" ++ al_at(Hinfo, 0))
+                                            end,
+                                            _Fchk = xae_validate_fields(Fields, "Struct error", Qname, #{}),
                                             Nhdr = xae_mod_rw_top_hdr(al_car(al_cdr(F)), Curmod),
                                             Nfs = xae_mod_rw_struct_fields(Fields, Tpset, Env, nil),
                                             xae_mod_rw_top_list(

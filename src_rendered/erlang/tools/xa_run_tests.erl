@@ -1159,7 +1159,7 @@ xrt_stage0_vm_selftest(RepoRoot, CcCmd, AugPath) ->
             end
     end.
 
-%% Canonical ordered list of the 33 compiler modules matching Makefile COMPILER_MODULES.
+%% Canonical ordered list of the 34 compiler modules matching Makefile COMPILER_MODULES.
 xrt_compiler_modules() ->
     [
         "src/xa_ir_asm.aln",
@@ -1192,6 +1192,7 @@ xrt_compiler_modules() ->
         "src/xa_acr_runtime.aln",
         "src/xa_acr_dirty_io.aln",
         "src/xa_acr_reactor.aln",
+        "src/xa_acr_par.aln",
         "src/xa_acr_pass.aln",
         "src/xa_acr_compile.aln",
         "src/xa_acr_compile_a64.aln"
@@ -2115,6 +2116,7 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_sse_jsonrpc_test.aln",
         "tests/exp_sse_regress_test.aln",
         "tests/exp_jsonrpc_regress_test.aln",
+        "tests/exp_lib_fastpaths_test.aln",
         "tests/legacy_callgraph_check.aln"
     ],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
@@ -2368,6 +2370,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-script-os-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["os"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-lib-fastpaths-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fastpaths"]),
             EnvS,
             Wd,
             nil

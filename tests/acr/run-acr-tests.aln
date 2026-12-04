@@ -318,6 +318,49 @@
                           " " (short-diag (at res 1) (at res 2)))))))
       (run-stage-negatives tly2 acr-comp work-dir (cdr names)))))
 
+;; Return (flags . expected-error) cases that alien --acr must reject instead of silently dropping, because the ACR
+;; compile entries take only the source (no capability set, contract checks, trace target or profiler).
+(def- acr-fail-closed-cases () -> (list any)
+  (list (cons (list "--caps" "none") "--acr does not support --caps none")
+        (cons (list "--caps" "io,actors") "--acr does not support --caps io,actors")
+        (cons (list "--check-contracts") "--acr does not support --check-contracts")
+        (cons (list "--trace" "main") "--acr does not support --trace")
+        (cons (list "--profile") "--acr does not support --profile")
+        (cons (list "--profile-json") "--acr does not support --profile-json")))
+
+;; Run each fail-closed case on src, returning "" when every one exits non-zero with its error and no ELF, else the
+;; first failure's detail.
+(def- run-fail-closed-loop ((acr-comp str) (alien-cli str) (work-dir str) (src str) cases (i i64)) -> str (!io !fs-ro !exec)
+  (if (null cases)
+    ""
+    (let* ((c (car cases))
+           (bin (sh/path-join work-dir (cat "fail_closed_" (str i))))
+           (res (sh/exec-timeout 60 nil
+                  (append (list alien-cli "--acr" "--compiler" acr-comp)
+                          (append (car c) (list "--file" src "--bin" bin)))
+                  ""))
+           (diag (cat (at res 1) (at res 2)))
+           (elf-exists (sh/exists-p bin)))
+      (if (and (not (fx= (at res 0) 0)) (s/contains diag (cdr c)) (not elf-exists))
+        (run-fail-closed-loop acr-comp alien-cli work-dir src (cdr cases) (fx+ i 1))
+        (cat (cdr c) ": rc=" (str (at res 0)) " elf_exists=" (if elf-exists "true" "false") " "
+             (short-diag (at res 1) (at res 2)))))))
+
+;; Stage 6b: Verify alien --acr fails closed on compile flags it cannot honor, for both an actor program and an
+;; actor-free one (which would otherwise be delegated to stock air-m4b).
+(def- run-stage-cli-fail-closed ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str)) -> Tally (!io !fs-ro !exec)
+  (if (or (null alien-cli) (not (sh/exec-p alien-cli)))
+    (record-skip tly "alien --acr fail-closed flags: build/alien not found")
+    (let* ((e1 (run-fail-closed-loop acr-comp alien-cli work-dir "tests/acr/t01_basic_ping_pong.aln"
+                 (acr-fail-closed-cases) 0))
+           (e2 (if (equal e1 "")
+                 (run-fail-closed-loop acr-comp alien-cli work-dir "tests/acr/testdata/actorless_loop_dyncall.aln"
+                   (acr-fail-closed-cases) 100)
+                 e1)))
+      (if (equal e2 "")
+        (record-pass tly "alien --acr fails closed on --caps/--check-contracts/--trace/--profile(-json) (rc!=0, no ELF)")
+        (record-fail tly "alien --acr fail-closed flags" e2)))))
+
 ;; Extract an integer value from a "KEY=<int>" line inside text, or return -1 if absent.
 (def- parse-kv-line ((lines StrList) (prefix str)) -> i64
   (cond
@@ -423,7 +466,8 @@
                    ((null stock-comp)
                     (record-skip t4 "stock air-m4b parity: build/alien-compiler not found"))
                    (t (run-stage-parity-loop t4 stock-comp work-dir parity-fixtures outputs))))
-             (t6 (run-stage-negatives t5 acr-comp work-dir neg-fixtures))
+             (t6a (run-stage-negatives t5 acr-comp work-dir neg-fixtures))
+             (t6 (run-stage-cli-fail-closed t6a acr-comp stock-cli work-dir))
              (t7 (run-stage-scale t6 work-dir scale-n (get opts "skip-scale"))))
         (print (cat "=== ACR Test Suite Summary: PASS=" (str (at t7 0))
                     " FAIL=" (str (at t7 1))

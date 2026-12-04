@@ -1321,7 +1321,7 @@ func xrtStage0VmSelftest(repoRoot any, ccCmd any, augPath any) any {
 	}
 }
 
-// Canonical ordered list of the 33 compiler modules matching Makefile COMPILER_MODULES.
+// Canonical ordered list of the 34 compiler modules matching Makefile COMPILER_MODULES.
 func xrtCompilerModules() any {
 	return []any{
 		"src/xa_ir_asm.aln",
@@ -1354,6 +1354,7 @@ func xrtCompilerModules() any {
 		"src/xa_acr_runtime.aln",
 		"src/xa_acr_dirty_io.aln",
 		"src/xa_acr_reactor.aln",
+		"src/xa_acr_par.aln",
 		"src/xa_acr_pass.aln",
 		"src/xa_acr_compile.aln",
 		"src/xa_acr_compile_a64.aln",
@@ -2296,6 +2297,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_sse_jsonrpc_test.aln",
 		"tests/exp_sse_regress_test.aln",
 		"tests/exp_jsonrpc_regress_test.aln",
+		"tests/exp_lib_fastpaths_test.aln",
 		"tests/legacy_callgraph_check.aln",
 	}
 	return append(
@@ -2553,6 +2555,14 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			"exp-script-os-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"os"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-lib-fastpaths-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"fastpaths"}),
 			envS,
 			wd,
 			nil,

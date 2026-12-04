@@ -1369,7 +1369,7 @@ xac_print_help() ->
     print("Usage: alien [options]"),
     print(""),
     print("Modes:"),
-    print("  --assemble [dir]          Assemble 33 compiler .aln modules -> <dir>/xa_compiler_all.aln"),
+    print(("  --assemble [dir]          Assemble " ++ al_str(al_len(xac_compiler_modules())) ++ " compiler .aln modules -> <dir>/xa_compiler_all.aln")),
     print("  --file <path>             Input .aln source file to compile or extract"),
     print("  --aln-manifest <path>     Manifest file listing .aln sources to compile"),
     print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler"),
@@ -2071,7 +2071,7 @@ xac_append_run_flags(BaseCmd, Opts) ->
     end,
     lists:reverse(R9).
 
-%% Return the ordered list of modular compiler .aln source files concatenated by --assemble.
+%% Return the compiler module names in Makefile COMPILER_MODULES order for --assemble.
 % -spec xac_compiler_modules() -> xac_strlist().
 xac_compiler_modules() ->
     [
@@ -2105,6 +2105,7 @@ xac_compiler_modules() ->
         "xa_acr_runtime.aln",
         "xa_acr_dirty_io.aln",
         "xa_acr_reactor.aln",
+        "xa_acr_par.aln",
         "xa_acr_pass.aln",
         "xa_acr_compile.aln",
         "xa_acr_compile_a64.aln"
@@ -11121,7 +11122,23 @@ xac_acr_conflict_err(Opts) ->
                                             (not al_null(maps:get("setup-git-diff", Opts, nil))) orelse
                                             al_truthy(maps:get("reader-self-test", Opts, nil))) of
                                             true -> al_cons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)");
-                                            false -> nil
+                                            false -> case ((not al_null(maps:get("caps", Opts, nil))) andalso
+                                                (not (maps:get("caps", Opts, nil) =:= "all"))) of
+                                                true -> al_cons("compile", ("--acr does not support --caps " ++ maps:get("caps", Opts, nil) ++ " (ACR builds are not capability-restricted; omit --caps or use --caps all)"));
+                                                false -> case al_truthy(maps:get("check-contracts", Opts, nil)) of
+                                                    true -> al_cons("compile", "--acr does not support --check-contracts");
+                                                    false -> case (not al_null(maps:get("trace", Opts, nil))) of
+                                                        true -> al_cons("compile", "--acr does not support --trace");
+                                                        false -> case al_truthy(maps:get("profile", Opts, nil)) of
+                                                            true -> al_cons("compile", case al_truthy(maps:get("profile-json", Opts, nil)) of
+    true -> "--acr does not support --profile-json";
+    false -> "--acr does not support --profile"
+end);
+                                                            false -> nil
+                                                        end
+                                                    end
+                                                end
+                                            end
                                         end
                                     end
                                 end

@@ -46,12 +46,12 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make compiler` | Builds `build/alien-compiler` from [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), verifying exact byte-for-byte **Stage-2 == Stage-3**. Uses a SHA-256-checked `.build_cache` entry when present; pass `NO_CACHE=1` to bypass the cache and re-verify the fixed point. |
 | `make compiler-fast` | Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch. |
 | `make tools` | Builds all 14 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-fmt`, `alien-run`, `alien-runner`. |
-| `make assemble` | Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the modular `src/xa_*.aln` compiler files (`~14 ms`). Run after editing any compiler module. |
+| `make assemble` | Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 34 modules in `COMPILER_MODULES` (`~14 ms`). Run after editing any compiler module. |
 | `make test` | Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-exp` ([`lib/exp/`](../lib/exp/)), `alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`, Alien-S, AIR, and legacy call-graph self-tests via `build/alien-runner`. Auto-generates a random `ALIEN_NODE_COOKIE` for TCP actor phases. |
 | `make test-exp` | Runs the [`lib/exp/`](../lib/exp/) package and scripting test suites ([`./tests/run_exp_pkg_test.aln`](../tests/run_exp_pkg_test.aln) `all`) across `-O1`, `-O2`, GC64K, and `air-m4b`, plus Lean 4 extraction of [`exp.path`](api-reference.md#exppath-libexppathaln). |
-| `make test-acr` | Runs the strict x86-64 ACR M:N green-actor test suite ([`tests/acr/run-acr-tests.aln`](../tests/acr/run-acr-tests.aln) `--strict`, 65/65 checks covering preemption, work-stealing, pooling, dirty I/O, links/supervisors, `epoll` TCP/Unix reactor, stock parity, negatives, and scale). |
-| `make test-acr-a64` | Runs the AArch64 ACR E2E test suite ([`tests/acr/run-acr-a64-tests.aln`](../tests/acr/run-acr-a64-tests.aln) plus `t12` supervisors and `t13` `epoll` TCP/Unix reactor under `qemu-aarch64`). |
-| `make bench-acr` | Runs the head-to-head ACR vs. stock OS-thread actor benchmark suite ([`bench/acr/run_acr_bench.aln`](../bench/acr/run_acr_bench.aln)). |
+| `make test-acr` | Runs the [92-check strict x86-64 ACR suite](../tests/acr/run-acr-tests.aln), including green-actor scheduling, supervision, structured parallelism, HTTP/SSE, UDP/IPv6/DNS, non-blocking I/O, stock parity, fail-closed CLI rejections, and scale. |
+| `make test-acr-a64` | Runs the [22-check AArch64 ACR suite](../tests/acr/run-acr-a64-tests.aln). The Make target expects `/usr/local/bin/qemu-aarch64`; pass `--qemu <path>` to the runner when installed elsewhere. |
+| `make bench-acr` | Runs the head-to-head [ACR vs. stock OS-thread benchmarks](../bench/acr/run_acr_bench.aln). Requires GNU `/usr/bin/time` and a host that can create at least 1,001 OS threads for the stock fan-out arm. |
 | `make check` | Runs the consolidated full verification gate (`test` + `examples` + `verify` in one run with zero duplicate work). |
 | `make fuzz` | Runs the pure-Alien differential fuzzer (`alien-fuzz`) with the live Lean 4 oracle. |
 | `make examples` | Compiles and runs the pure-Lisp showcase examples in [`examples/`](../examples/) (auto-generates `ALIEN_NODE_COOKIE` for TCP examples). |
@@ -202,7 +202,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 |---|---|
 | `--file <path>` | Input `.aln` source file to compile, execute, verify, render, format, or extract. |
 | `--aln-manifest <path>` | Manifest file listing `.aln` sources to compile, instead of `--file`. |
-| `--assemble [dir]` | Assemble all 23 compiler `.aln` modules into `<dir>/xa_compiler_all.aln`. |
+| `--assemble [dir]` | Writes all 34 compiler modules to `<dir>/xa_compiler_all.aln` (`dir` defaults to `.`), in the same order and byte format as `make assemble`. Run `build/alien --assemble src` from the repository root. |
 | `--jit-aln <path>` | Run in-process W^X JIT directly via the native compiler (no temp ELF). Cannot be combined with `--file` or `--aln-manifest`. Supports default `--backend elf`, `--backend air-m4b` (requires an x86-64 `air-m4b` compiler binary with `M4B_X64_JIT_V01` ELF `PT_NOTE`, refusing legacy JIT fallback), and `--target aarch64-linux` (requires an AArch64 AIR compiler with `A64_AIR_JIT_V01` `PT_NOTE`, natively or via `qemu-aarch64`; `--safe-jit` on AArch64 requires a native AArch64 host). |
 | `--sandbox` | Run `--jit-aln` in the Tier 1 hardened in-process sandbox. |
 | `--safe-jit` | Run `--jit-aln` in the Tier 2 OS-isolated `seccomp-bpf` sandbox (`--caps none`). |
@@ -233,11 +233,11 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 |---|---|
 | `--backend <elf\|gas\|air\|air-m4a\|air-m4b>` | Codegen backend: `elf` (default direct ELF64), `gas`, `air` (AIR codegen + legacy runtime), `air-m4a` (AIR + core portable runtime), or `air-m4b` (AIR + full portable runtime). |
 | `--target <x86-64-linux\|aarch64-linux>` | Target OS/arch (default `x86-64-linux`; `aarch64-linux` routes via AIR AArch64, also supported under `--acr`). |
-| `--acr` | Opt into the first-party **ACR** M:N preemptive green-actor runtime (shorthand for `--runtime=acr`; default builds never invoke ACR and pay zero runtime overhead). See [Concurrency Guide](concurrency-guide.md) and [ACR Reference](ACR.md). |
+| `--acr` | Opt into the first-party **ACR** M:N preemptive green-actor runtime (shorthand for `--runtime=acr`; default builds never invoke ACR and pay zero runtime overhead). Fails closed on a restrictive `--caps` (anything but `all`), `--check-contracts`, `--trace` and `--profile`/`--profile-json`, which ACR builds cannot honor. See [Concurrency Guide](concurrency-guide.md) and [ACR Reference](ACR.md). |
 | `--runtime <stock\|acr>` | Explicitly select the default OS-thread runtime (`stock`) or the opt-in M:N green-actor runtime (`acr`). |
-| `--acr-workers <N>` | Override the ACR scheduler OS worker count when executing with `--run` (runtime binaries also honor `ALIEN_ACR_WORKERS`, default `min(nproc, 8)`). |
-| `--acr-coop` | Compile ACR in cooperative mode (omit preemption reduction polls; for preemption vs. starvation ablations). |
-| `--no-actor-fastpath` | Disable automatic delegation of single-file actor-free programs to stock `air-m4b` under `--acr`. |
+| `--acr-workers <N>` | Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..64`). For a standalone binary, set that environment variable at launch; the flag is not embedded in the binary. |
+| `--acr-coop` | Omit preemption polls for ACR fairness ablations. Requires `--acr` and cannot be combined with `-O2`. |
+| `--no-actor-fastpath` | Disable [stock `air-m4b` delegation](ACR.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files under `--acr`. |
 | `--bin`, `--out-elf <path>` | Output ELF64 path (default: temp file cleaned up after run). |
 | `--out-s <path>` | Keep generated GAS `.s` assembly at `<path>`. Requires `--backend gas` on x86-64 without XAO caching. |
 | `-O1`, `--O1` | Default fast optimization tier (`~45 ms` cold small-file compile). |
@@ -332,9 +332,10 @@ build/alien --verify-native --file app.aln --opt --json
 # Trace and profile a run
 build/alien --file app.aln --trace my-fn --profile-json --run main
 
-# Compile & run with the opt-in ACR M:N green-actor runtime (x86-64 or AArch64)
-build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file server.aln --run main
-build/alien --acr --target aarch64-linux -O2 --lib-dir lib --file server.aln --out-elf build/server_arm64
+# Run the Concurrency Guide's loopback TCP echo example (save as tcp_echo.aln)
+build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run main
+# Cross-compile the same example for Linux AArch64
+build/alien --acr --target aarch64-linux -O2 --lib-dir lib --file tcp_echo.aln --out-elf build/tcp_echo_arm64
 ```
 
 ### `--json` Diagnostic Schema
@@ -634,5 +635,5 @@ build/alien-run --self-test
 ```
 
 - **Caching & environment**: Hashes the script, all transitively imported modules (auto-detecting `<repo>/lib`), compile flags (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`, `--no-typecheck`), and compiler/CLI fingerprints into a mode-`0700` user-owned `--cache-dir` (default `$ALIEN_SCRIPT_CACHE`, else `<repo>/.build_cache/scripts`, else `${TMPDIR:-/tmp}/alien-script-cache-<uid>`). Setting `ALIEN_SCRIPT_NO_CACHE=1` bypasses the binary cache like `--no-cache` (unless `--build-only` is passed). Warm hits execute with zero extra forks (`~11 ms`) and inject the canonical `ALIEN_SCRIPT_PATH` environment variable into the running script.
-- **Capabilities & flags**: `--caps <list>` accepts `none`, `all`, `*`, or a comma-separated list of `io,fs-ro,fs-rw,fs,net,exec,actors,jit,try`; `--gc-size <N>` / `--gc-thresh <N>` before `<script.aln>` tune `alien-run`'s own runtime heap (and `--self-test` children), whereas passing them after `<script.aln>` tunes the script's own heap; all arguments after `<script.aln>` (or `--`) are forwarded verbatim to [`(def xa-cli-main () ...)`](../tools/xa_run.aln#L2731).
+- **Capabilities & flags**: `--caps <list>` accepts `none`, `all`, `*`, or a comma-separated list of `io,fs-ro,fs-rw,fs,net,exec,actors,jit,try`; `--gc-size <N>` / `--gc-thresh <N>` before `<script.aln>` tune `alien-run`'s own runtime heap (and `--self-test` children), whereas passing them after `<script.aln>` tunes the script's own heap; all arguments after `<script.aln>` (or `--`) are forwarded verbatim to [`(def xa-cli-main () ...)`](../tools/xa_run.aln#L2794).
 - See [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md) for the complete `alien-run` guide and opt-in [`lib/exp/`](../lib/exp/) scripting modules ([`exp.{str,sjson,cli,sh,bench,testkit}`](api-reference.md#scripting-extensions-expstr-expsjson-expcli-expsh-expbench-exptestkit)).

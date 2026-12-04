@@ -3409,6 +3409,7 @@ def xa_air_rt_core_data():
         [sym("data"), "rt_d_msg_not_vec", "string", "Expected vector\n"],
         [sym("data"), "rt_d_msg_div_zero", "string", "Division by zero\n"],
         [sym("data"), "rt_d_msg_oob", "string", "Index out of bounds\n"],
+        [sym("data"), "rt_d_msg_str_big", "string", "String length limit exceeded (limit 67108864 bytes)\n"],
         [sym("data"), "rt_d_msg_arity", "string", "Arity mismatch\n"],
         [sym("data"), "rt_d_msg_notfn", "string", "Not callable\n"],
         [
@@ -3989,6 +3990,25 @@ def xa_air_rt_core_io_err_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard"), sym("noreturn")],
             [sym("call-void"), "rt_prim_oob"],
+            [sym("ret"), [None]]
+        ],
+        [
+            sym("routine"),
+            "rt_err_str_big",
+            None,
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_msg_str_big"]]
+        ],
+        [
+            sym("routine"),
+            "rt_err_str_big_val",
+            None,
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_err_str_big"],
             [sym("ret"), [None]]
         ],
         [
@@ -6354,7 +6374,12 @@ def xa_air_rt_core_list_routines():
             [sym("val")],
             [
                 sym("let"),
-                [[sym("cur"), sym("val"), sym("lst")], [sym("out"), sym("val"), sym("acc")]],
+                [
+                    [sym("cur"), sym("val"), sym("lst")],
+                    [sym("out"), sym("val"), sym("acc")],
+                    [sym("sb"), sym("i64"), [sym("if"), [sym("=="), [sym("tc-load"), sym("sandbox")], 2], 1, 0]]
+                ],
+                [sym("if"), [sym("!="), sym("sb"), 0], [sym("call-void"), "rt_sb_charge", 1]],
                 [
                     sym("while"),
                     [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7], 1],
@@ -6374,7 +6399,8 @@ def xa_air_rt_core_list_routines():
                         ],
                         [sym("set!"), sym("out"), [sym("call"), "rt_b_cons", sym("hd"), sym("out")]],
                         [sym("set!"), sym("cur"), sym("tl")]
-                    ]
+                    ],
+                    [sym("if"), [sym("!="), sym("sb"), 0], [sym("call-void"), "rt_sb_charge", 1]]
                 ],
                 [sym("ret"), sym("out")]
             ]
@@ -7918,7 +7944,12 @@ def xa_air_rt_core_str_routines():
                     sym("if"),
                     [sym("=="), sym("nbytes"), 0],
                     [sym("ret"), [sym("data"), "rt_d_empty"]],
-                    [sym("tailcall"), "rt_prim_oob_val"]
+                    [
+                        sym("if"),
+                        [sym("<"), sym("nbytes"), 0],
+                        [sym("tailcall"), "rt_prim_oob_val"],
+                        [sym("tailcall"), "rt_err_str_big_val"]
+                    ]
                 ]
             ],
             [
@@ -7942,6 +7973,22 @@ def xa_air_rt_core_str_routines():
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("nxt")], -8, 0],
                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 2]]]
                 ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_str_alloc_any",
+            [[sym("nbytes"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("if"), [sym("u<="), sym("nbytes"), 67108864], [sym("tailcall"), "rt_str_alloc", sym("nbytes")]],
+            [sym("if"), [sym("u>"), sym("nbytes"), 536870888], [sym("tailcall"), "rt_prim_oob_val"]],
+            [
+                sym("tailcall"),
+                "rt_str_alloc_slow",
+                sym("nbytes"),
+                [sym("and"), [sym("+"), sym("nbytes"), 24], -8]
             ]
         ],
         [
@@ -9864,7 +9911,7 @@ def xa_air_rt_core_str_routines():
                         [
                             sym("let*"),
                             [
-                                [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("sub_len")]],
+                                [sym("out"), sym("val"), [sym("call"), "rt_str_alloc_any", sym("sub_len")]],
                                 [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2]],
                                 [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2]]
                             ],
@@ -9988,7 +10035,7 @@ def xa_air_rt_core_str_routines():
                     [
                         sym("let*"),
                         [
-                            [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("slen")]],
+                            [sym("out"), sym("val"), [sym("call"), "rt_str_alloc_any", sym("slen")]],
                             [sym("oo"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2], 16]],
                             [sym("os"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("s")], 2], 16]],
                             [sym("m80"), sym("i64"), -9187201950435737472],

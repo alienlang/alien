@@ -14384,7 +14384,7 @@ function xaAirRtW1dSliceRoutines() {
           [
             sym("let*"),
             [
-              [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("slen")]],
+              [sym("out"), sym("val"), [sym("call"), "rt_str_alloc_any", sym("slen")]],
               [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]],
               [sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("sl")], 5n]]],
               [sym("bstr"), sym("val"), [sym("load"), sym("val"), sym("sp"), 8n]],
@@ -14716,7 +14716,7 @@ function xaAirRtW1dSliceRoutines() {
             [
               sym("let*"),
               [
-                [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("rlen")]],
+                [sym("out"), sym("val"), [sym("call"), "rt_str_alloc_any", sym("rlen")]],
                 [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]],
                 [sym("src"), sym("i64"), 0n]
               ],
@@ -23632,7 +23632,7 @@ function xaAirRtW1dBytesRoutines() {
                 [sym("call"), "rt_w1d_val_to_low_u64", sym("val_v")]
               ]
             ],
-            [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("slen")]],
+            [sym("out"), sym("val"), [sym("call"), "rt_str_alloc_any", sym("slen")]],
             [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]],
             [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]]
           ],
@@ -29548,7 +29548,7 @@ function xaAirRtW1dPolyRoutines() {
       [
         sym("let*"),
         [
-          [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("sub_len")]],
+          [sym("out"), sym("val"), [sym("call"), "rt_str_alloc_any", sym("sub_len")]],
           [sym("oo"), sym("i64"), [sym("-"), [sym("val->i64"), sym("out")], 2n]],
           [sym("os"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]]
         ],
@@ -30262,12 +30262,12 @@ function xaAirRtW1dPolyRoutines() {
           [
             sym("if"),
             [sym("or"), [sym("u>"), sym("la"), 67108864n], [sym("u>"), sym("lb"), 67108864n]],
-            [sym("tailcall"), "rt_prim_oob_val"]
+            [sym("tailcall"), "rt_err_str_big_val"]
           ],
           [
             sym("let"),
             [[sym("tot"), sym("i64"), [sym("+"), sym("la"), sym("lb")]]],
-            [sym("if"), [sym("u>"), sym("tot"), 67108864n], [sym("tailcall"), "rt_prim_oob_val"]],
+            [sym("if"), [sym("u>"), sym("tot"), 67108864n], [sym("tailcall"), "rt_err_str_big_val"]],
             [
               sym("let*"),
               [
@@ -30515,10 +30515,10 @@ function xaAirRtW1dPolyRoutines() {
             [
               sym("let"),
               [[sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ws")], 6n]]],
-              [sym("if"), [sym("u>"), sym("slen"), 67108864n], [sym("tailcall"), "rt_prim_oob_val"]],
+              [sym("if"), [sym("u>"), sym("slen"), 67108864n], [sym("tailcall"), "rt_err_str_big_val"]],
               [sym("if"), [sym("u>"), sym("slen"), 32n], [sym("set!"), sym("big"), 1n]],
               [sym("set!"), sym("tot"), [sym("+"), sym("tot"), sym("slen")]],
-              [sym("if"), [sym("u>"), sym("tot"), 67108864n], [sym("tailcall"), "rt_prim_oob_val"]]
+              [sym("if"), [sym("u>"), sym("tot"), 67108864n], [sym("tailcall"), "rt_err_str_big_val"]]
             ]
           ],
           [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
@@ -30916,10 +30916,10 @@ function xaAirRtW1dPolyRoutines() {
               [
                 sym("let"),
                 [[sym("elen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("we")], 6n]]],
-                [sym("if"), [sym("u>"), sym("elen"), 67108864n], [sym("tailcall"), "rt_prim_oob_val"]],
+                [sym("if"), [sym("u>"), sym("elen"), 67108864n], [sym("tailcall"), "rt_err_str_big_val"]],
                 [sym("if"), [sym("u>"), sym("elen"), 32n], [sym("set!"), sym("big"), 1n]],
                 [sym("set!"), sym("tot"), [sym("+"), sym("tot"), sym("elen")]],
-                [sym("if"), [sym("u>"), sym("tot"), 67108864n], [sym("tailcall"), "rt_prim_oob_val"]]
+                [sym("if"), [sym("u>"), sym("tot"), 67108864n], [sym("tailcall"), "rt_err_str_big_val"]]
               ]
             ],
             [
@@ -31196,10 +31196,10 @@ function xaAirRtW1dPolyRoutines() {
               [
                 sym("let"),
                 [[sym("elen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("we")], 6n]]],
-                [sym("if"), [sym("u>"), sym("elen"), 67108864n], [sym("tailcall"), "rt_prim_oob_val"]],
+                [sym("if"), [sym("u>"), sym("elen"), 67108864n], [sym("tailcall"), "rt_err_str_big_val"]],
                 [sym("if"), [sym("u>"), sym("elen"), 32n], [sym("set!"), sym("big"), 1n]],
                 [sym("set!"), sym("tot"), [sym("+"), [sym("+"), sym("tot"), sym("elen")], 1n]],
-                [sym("if"), [sym("u>"), sym("tot"), 67108864n], [sym("tailcall"), "rt_prim_oob_val"]]
+                [sym("if"), [sym("u>"), sym("tot"), 67108864n], [sym("tailcall"), "rt_err_str_big_val"]]
               ]
             ],
             [
@@ -31533,7 +31533,7 @@ function xaAirRtW1dPolyRoutines() {
             ]
           ]
         ],
-        [sym("if"), [sym("u>"), sym("seplen"), 67108864n], [sym("tailcall"), "rt_prim_oob_val"]],
+        [sym("if"), [sym("u>"), sym("seplen"), 67108864n], [sym("tailcall"), "rt_err_str_big_val"]],
         [
           sym("let"),
           [
@@ -31561,10 +31561,10 @@ function xaAirRtW1dPolyRoutines() {
               [
                 sym("let"),
                 [[sym("elen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("we")], 6n]]],
-                [sym("if"), [sym("u>"), sym("elen"), 67108864n], [sym("tailcall"), "rt_prim_oob_val"]],
+                [sym("if"), [sym("u>"), sym("elen"), 67108864n], [sym("tailcall"), "rt_err_str_big_val"]],
                 [sym("if"), [sym("u>"), sym("elen"), 32n], [sym("set!"), sym("big"), 1n]],
                 [sym("set!"), sym("tot"), [sym("+"), [sym("+"), sym("tot"), sym("elen")], sym("seplen")]],
-                [sym("if"), [sym(">"), sym("tot"), 67108864n], [sym("tailcall"), "rt_prim_oob_val"]]
+                [sym("if"), [sym(">"), sym("tot"), 67108864n], [sym("tailcall"), "rt_err_str_big_val"]]
               ]
             ],
             [

@@ -1501,7 +1501,7 @@ func xacPrintHelp() int64 {
 	print("Usage: alien [options]")
 	print("")
 	print("Modes:")
-	print("  --assemble [dir]          Assemble 33 compiler .aln modules -> <dir>/xa_compiler_all.aln")
+	print(alCat("  --assemble [dir]          Assemble ", alStr(alLen(xacCompilerModules())), " compiler .aln modules -> <dir>/xa_compiler_all.aln"))
 	print("  --file <path>             Input .aln source file to compile or extract")
 	print("  --aln-manifest <path>     Manifest file listing .aln sources to compile")
 	print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
@@ -2117,7 +2117,7 @@ func xacAppendRunFlags(baseCmd XacStrList, opts XacOpts) XacStrList {
 	return reverse(r9)
 }
 
-// Return the ordered list of modular compiler .aln source files concatenated by --assemble.
+// Return the compiler module names in Makefile COMPILER_MODULES order for --assemble.
 func xacCompilerModules() XacStrList {
 	return []any{
 		"xa_ir_asm.aln",
@@ -2150,6 +2150,7 @@ func xacCompilerModules() XacStrList {
 		"xa_acr_runtime.aln",
 		"xa_acr_dirty_io.aln",
 		"xa_acr_reactor.aln",
+		"xa_acr_par.aln",
 		"xa_acr_pass.aln",
 		"xa_acr_compile.aln",
 		"xa_acr_compile_a64.aln",
@@ -10478,6 +10479,14 @@ func xacAcrConflictErr(opts XacOpts) any {
 		(!(alGet(opts, "setup-git-diff") == nil)) ||
 		alTruthy(alGet(opts, "reader-self-test"))) {
 		return alCons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
+	} else if ((!(alGet(opts, "caps") == nil)) && (!(alEqual(alGet(opts, "caps"), "all")))) {
+		return alCons("compile", alCat("--acr does not support --caps ", alGet(opts, "caps"), " (ACR builds are not capability-restricted; omit --caps or use --caps all)"))
+	} else if alTruthy(alGet(opts, "check-contracts")) {
+		return alCons("compile", "--acr does not support --check-contracts")
+	} else if (!(alGet(opts, "trace") == nil)) {
+		return alCons("compile", "--acr does not support --trace")
+	} else if alTruthy(alGet(opts, "profile")) {
+		return alCons("compile", func() any { if alTruthy(alGet(opts, "profile-json")) { return "--acr does not support --profile-json" }; return "--acr does not support --profile" }())
 	} else {
 		return nil
 	}
