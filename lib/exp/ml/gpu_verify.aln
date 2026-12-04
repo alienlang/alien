@@ -325,7 +325,12 @@
                       (vver1 (if (eq pkind 'scalar) (put vver pname 0) vver)))
                   (check-params-loop (cdr ps) pmap1 vtypes1 vver1)))))))))
 
-  ;; Rule 2: validates shared memory declarations and enforces <= 49152 total bytes.
+  ;; Rounds byte size n up to an 8-byte alignment boundary matching ptx_emit's .shared .align 8 layout.
+  (def- align-up-8 ((n i64)) -> i64
+    (let ((rem (fxand n 7)))
+      (if (fx= rem 0) n (fx+ n (fx- 8 rem)))))
+
+  ;; Rule 2: validates shared memory declarations and enforces <= 49152 aligned bytes (.align 8).
   (def- check-smem-loop ((ss (list ir/GirSmem)) (pmap any) (smap any) (total i64)) -> (pair sym any)
     (if (null ss)
       (ok smap)
@@ -349,7 +354,8 @@
               ((fx> scnt 49152)
                (err (cat "shared memory size exceeds 49152 bytes for " sname)))
               (t
-                (let ((next-total (fx+ total (fx* scnt (ir/ty-bytes sty)))))
+                (let* ((bytes (fx* scnt (ir/ty-bytes sty)))
+                       (next-total (fx+ total (align-up-8 bytes))))
                   (if (fx> next-total 49152)
                     (err (cat "total shared memory exceeds 49152 bytes: " (str next-total)))
                     (check-smem-loop (cdr ss) pmap (put smap sname s) next-total))))))))))
@@ -1068,6 +1074,9 @@
                                                          (verifystate-ver-cnt st-body)))
                                (merged-ver (car exit-bump))
                                (exit-vc (cdr exit-bump))
+                               (exit-lmut (if outer-in-loop
+                                            (set-restrict (verifystate-loop-mut-vars st-body) outer-vtypes)
+                                            (verifystate-loop-mut-vars st0)))
                                (st-out (make-verifystate outer-vtypes
                                                          outer-locals
                                                          next-div
@@ -1077,7 +1086,7 @@
                                                          merged-ver
                                                          (verifystate-alias-idxs st-body)
                                                          exit-vc
-                                                         (verifystate-loop-mut-vars st0)
+                                                         exit-lmut
                                                          next-cp-pending
                                                          next-cp-uncommitted
                                                          next-cp-smem
