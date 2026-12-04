@@ -1117,8 +1117,8 @@ exists on x86-64:
 | f64 unboxing, `$f64` ABI | H: rep selection |
 | FBIP [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L3314) | H: reuse ops (§4.2) |
 | exact MV, MV leaf finish | H: static arity |
-| dense case jump tables | H→L: `switch` / balanced BST ([`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L4428)) |
-| symbol PHF / by-length | H→L: portable PHF `switch` + `h.eq` slot check ([`xa-air-l-symcase-emit`](../src/xa_air_lower.aln#L4200)) |
+| dense case jump tables | H→L: `switch` / balanced BST ([`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L4429)) |
+| symbol PHF / by-length | H→L: portable PHF `switch` + `h.eq` slot check ([`xa-air-l-symcase-emit`](../src/xa_air_lower.aln#L4201)) |
 | inline HAMT root probe | H→L: `h.map.get` |
 | magic div/mod + floor fixup | L: strength red. |
 | self-TCO, param peel | H: loop + par-copy |
@@ -1137,7 +1137,7 @@ exists on x86-64:
 | `--trace` / `--profile` | H: instrumentation |
 
 - **Portable O(1) `case` dispatch** ([`src/xa_air_lower.aln`](../src/xa_air_lower.aln),
-  [`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L4428)): lowers `case` portably for
+  [`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L4429)): lowers `case` portably for
   both x86-64 and AArch64 by tag-partitioning the
   scrutinee into (1) O(1) multiplicative perfect-hash
   symbol dispatch (name length + 0–3 sampled ASCII bytes,
@@ -1146,7 +1146,7 @@ exists on x86-64:
   slot verification, with non-PHF symbols falling through
   to a short chain), (2) unboxed fixnum dispatch via
   dense `switch` jump tables or O(log n) balanced binary
-  search trees ([`xa-air-l-case-fx-emit-bst`](../src/xa_air_lower.aln#L4307)), and (3) a
+  search trees ([`xa-air-l-case-fx-emit-bst`](../src/xa_air_lower.aln#L4308)), and (3) a
   linear fallback chain for remaining keys. On x86-64,
   `switch` indices proven masked into `[0, span)` by a
   preceding `l.and` that clears the result type's sign

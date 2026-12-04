@@ -416,7 +416,7 @@ build/alien --acr --lib-dir lib -O2 --file tcp_echo.aln --run main
 | [`acr-udp-recv-from`](../lib/acr_net.aln#L166) | `fd max-bytes timeout-ms` | `(list payload peer-ip peer-port)` or `nil`. |
 | [`acr-udp-close`](../lib/acr_net.aln#L170) | `fd` | `t` if closed, otherwise `nil`. |
 
-[`acr-dns-resolve`](../lib/acr_net.aln#L660) checks address literals and `/etc/hosts` before querying the nameservers in `/etc/resolv.conf` for A and AAAA records. It returns a list of address strings or `nil`; it needs `!io !fs-ro !try`. [`acr-dns-query-server`](../lib/acr_net.aln#L609) takes `host server-ip server-port qtype timeout-ms`, where `qtype` is `1` (A) or `28` (AAAA). Use it for an explicit UDP nameserver. TCP connect takes an address literal (or `"localhost"`), not an arbitrary DNS hostname. The [IPv6, UDP, and DNS fixture](../tests/acr/t17_acr_net_udp_dns_v6.aln) exercises both address families and resolves A and AAAA records against a local mock nameserver.
+[`acr-dns-resolve`](../lib/acr_net.aln#L727) checks address literals and `/etc/hosts` before querying the nameservers in `/etc/resolv.conf` for A and AAAA records. It returns a list of address strings or `nil`; it needs `!io !fs-ro !try`. [`acr-dns-query-server`](../lib/acr_net.aln#L675) takes `host server-ip server-port qtype timeout-ms`, where `qtype` is `1` (A) or `28` (AAAA). Use it for an explicit UDP nameserver. TCP connect takes an address literal (or `"localhost"`), not an arbitrary DNS hostname. The [IPv6, UDP, and DNS fixture](../tests/acr/t17_acr_net_udp_dns_v6.aln) exercises both address families and resolves A and AAAA records against a local mock nameserver.
 
 ### HTTP/1.1 and Server-Sent Events (`lib/acr_http.aln`)
 

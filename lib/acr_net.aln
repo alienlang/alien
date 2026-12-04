@@ -583,8 +583,74 @@
   ;; 6. Public Non-Blocking DNS Query & Resolver Functions
   ;; ============================================================================
 
+  ;; Parse one hexadecimal value in s[pos..end) into an i64.
+  (def- dns-parse-hex-val ((s str) (pos i64) (end i64) (acc i64)) -> i64
+    (if (fx>= pos end)
+      acc
+      (let* ((c (char-code-at s pos))
+             (d (cond
+                  ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                  ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                  (t (fx- c 55)))))
+        (dns-parse-hex-val s (fx+ pos 1) end (fxor (fxshl acc 4) d)))))
+
+  ;; Prepend n zero 16-bit words onto acc.
+  (def- dns-prepend-zeros ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0)
+      acc
+      (dns-prepend-zeros (fx- n 1) (cons 0 acc))))
+
+  ;; Parse a dotted-decimal IPv4 tail starting at pos into two 16-bit big-endian words.
+  (def- dns-parse-ipv4-words ((s str) (pos i64) (n i64)) -> (list i64)
+    (let* ((r0 (ipv4-parse-oct s pos n 0 0))
+           (r1 (ipv4-parse-oct s (fx+ (car r0) 1) n 0 0))
+           (r2 (ipv4-parse-oct s (fx+ (car r1) 1) n 0 0))
+           (r3 (ipv4-parse-oct s (fx+ (car r2) 1) n 0 0)))
+      (list (fxor (fxshl (cdr r0) 8) (cdr r1))
+            (fxor (fxshl (cdr r2) 8) (cdr r3)))))
+
+  ;; Parse colon-separated IPv6 groups in s[pos..n) into (cons head-words-rev tail-words-rev).
+  (def- dns-parse-ipv6-groups ((s str) (pos i64) (n i64) (in-tail bool) (head (list i64)) (tail (list i64)))
+    (if (fx>= pos n)
+      (cons head tail)
+      (let* ((r (ipv6-scan-hex s pos n 0))
+             (npos (car r)))
+        (cond
+          ((and (fx< npos n) (fx= (char-code-at s npos) 46))
+           (let* ((ws (dns-parse-ipv4-words s pos n))
+                  (w0 (nth 0 ws))
+                  (w1 (nth 1 ws)))
+             (if in-tail
+               (cons head (cons w1 (cons w0 tail)))
+               (cons (cons w1 (cons w0 head)) tail))))
+          (t
+           (let* ((w (dns-parse-hex-val s pos npos 0))
+                  (head1 (if in-tail head (cons w head)))
+                  (tail1 (if in-tail (cons w tail) tail)))
+             (cond
+               ((fx>= npos n) (cons head1 tail1))
+               ((and (fx< (fx+ npos 1) n) (fx= (char-code-at s (fx+ npos 1)) 58))
+                (dns-parse-ipv6-groups s (fx+ npos 2) n t head1 tail1))
+               (t
+                (dns-parse-ipv6-groups s (fx+ npos 1) n in-tail head1 tail1)))))))))
+
+  ;; Canonicalize a valid IPv6 literal into RFC-5952 lowercase form matching rt_acr_fmt_ipv6.
+  (def- dns-canonical-ip ((ip str)) -> str
+    (if (not (ipv6-literal-p ip))
+      ip
+      (let* ((n (len ip))
+             (starts-dc (and (fx>= n 2) (fx= (char-code-at ip 0) 58) (fx= (char-code-at ip 1) 58)))
+             (parsed (if starts-dc
+                       (dns-parse-ipv6-groups ip 2 n t nil nil)
+                       (dns-parse-ipv6-groups ip 0 n nil nil nil)))
+             (head (reverse (car parsed)))
+             (tail (reverse (cdr parsed)))
+             (zcnt (fx- 8 (fx+ (len head) (len tail))))
+             (ws (append head (dns-prepend-zeros zcnt tail)))
+             (br (dns-ipv6-best-run ws 0 -1 0 -1 0)))
+        (dns-fmt-ipv6-loop ws 0 (car br) (cdr br) nil))))
+
   ;; Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
-  ;; Wait for a matching DNS response from server-ip:server-port until deadline-ns.
   (def- dns-recv-loop ((fd i64) (txid i64) (qtype i64) (server-ip str) (server-port i64) (deadline-ns i64)) -> (list str) !io
     (let* ((now (sys-time-ns))
            (rem-ns (fx- deadline-ns now)))
@@ -614,7 +680,8 @@
            (pkt (dns-build-query txid host qtype)))
       (if (null pkt)
         nil
-        (let* ((bind-host (if (ipv6-literal-p server-ip) "::" "0.0.0.0"))
+        (let* ((canon-srv (dns-canonical-ip server-ip))
+               (bind-host (if (ipv6-literal-p server-ip) "::" "0.0.0.0"))
                (bp (acr-udp-bind bind-host 0)))
           (if (null bp)
             nil
@@ -622,7 +689,7 @@
                    (sent (acr-udp-send-to fd server-ip server-port pkt tmo)))
               (if (null sent)
                 (progn (acr-udp-close fd) nil)
-                (let ((res (dns-recv-loop fd txid qtype server-ip server-port (fx+ (sys-time-ns) (fx* tmo 1000000)))))
+                (let ((res (dns-recv-loop fd txid qtype canon-srv server-port (fx+ (sys-time-ns) (fx* tmo 1000000)))))
                   (acr-udp-close fd)
                   res))))))))
 
