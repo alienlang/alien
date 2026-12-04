@@ -121,6 +121,37 @@ def xa_acr_links_routines():
                             [
                                 sym("progn"),
                                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("target")], 192, 2],
+                                [
+                                    sym("let"),
+                                    [[sym("tc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("target")], 32]]],
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("tc"), 0],
+                                        [
+                                            sym("let"),
+                                            [
+                                                [
+                                                    sym("job"),
+                                                    sym("i64"),
+                                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122984]], 0]
+                                                ]
+                                            ],
+                                            [
+                                                sym("if"),
+                                                [sym("!="), sym("job"), 0],
+                                                [
+                                                    sym("let"),
+                                                    [[sym("child_pid"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("job")], 120]]],
+                                                    [
+                                                        sym("if"),
+                                                        [sym(">"), sym("child_pid"), 1],
+                                                        [sym("sys-void"), sym("kill"), [sym("-"), 0, sym("child_pid")], 9]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ],
                                 [sym("set!"), sym("marked"), 1],
                                 [sym("set!"), sym("widx"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 8]],
                                 [

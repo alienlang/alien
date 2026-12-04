@@ -694,10 +694,13 @@
   (def- ws-valid-opcode-p ((op i64)) -> bool
     (or (fx= op 0) (fx= op 1) (fx= op 2) (fx= op 8) (fx= op 9) (fx= op 10)))
 
-  ;; Return t iff code is a legal RFC 6455 Section 7.4.1 on-the-wire close status code.
+  ;; Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code.
+  ;; Accepts 1000-1003, 1007-1011, 1012-2999 (IANA-assigned/reserved), and 3000-4999 (private use).
+  ;; Rejects 0-999, 1004-1006 (reserved, MUST NOT appear on wire), 1015, and 5000+.
   (def- ws-valid-close-code-p ((code i64)) -> bool
     (or (and (fx>= code 1000) (fx<= code 1003))
         (and (fx>= code 1007) (fx<= code 1011))
+        (and (fx>= code 1012) (fx<= code 2999) (not (fx= code 1015)))
         (and (fx>= code 3000) (fx<= code 4999))))
 
   ;; Read the payload (and optional 4-byte mask) of a validated frame header, returning WsFrameRes.

@@ -3141,7 +3141,7 @@ function xaAcrReactorTcpRoutines() {
                   sym("or"),
                   [sym("=="), [sym("and"), sym("st"), 131071n], 0n],
                   [sym("!="), [sym("and"), sym("st"), 131072n], 0n],
-                  [sym("=="), [sym("and"), [sym("shr"), sym("st"), 20n], 4294967295n], 4294967295n]
+                  [sym(">="), [sym("and"), [sym("shr"), sym("st"), 20n], 4294967295n], 4294967294n]
                 ],
                 [sym("ret"), -1n]
               ],

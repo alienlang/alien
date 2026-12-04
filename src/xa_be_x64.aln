@@ -7232,6 +7232,8 @@
     ((equal sname "getgid") 104)
     ((equal sname "geteuid") 107)
     ((equal sname "getegid") 108)
+    ((equal sname "setpgid") 109)
+    ((equal sname "waitid") 247)
     ((equal sname "getppid") 110)
     ((equal sname "prctl") 157)
     ((equal sname "arch_prctl") 158)

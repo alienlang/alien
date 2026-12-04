@@ -10352,6 +10352,10 @@ pub fn xa_be_x64_sys_num(sname: Val) -> Val {
         107
     } else if (sname == "getegid") {
         108
+    } else if (sname == "setpgid") {
+        109
+    } else if (sname == "waitid") {
+        247
     } else if (sname == "getppid") {
         110
     } else if (sname == "prctl") {

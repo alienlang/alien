@@ -10547,6 +10547,10 @@ function xaBeX64SysNum(sname) {
     return 107n;
   } else if (al_equal(sname, "getegid")) {
     return 108n;
+  } else if (al_equal(sname, "setpgid")) {
+    return 109n;
+  } else if (al_equal(sname, "waitid")) {
+    return 247n;
   } else if (al_equal(sname, "getppid")) {
     return 110n;
   } else if (al_equal(sname, "prctl")) {
