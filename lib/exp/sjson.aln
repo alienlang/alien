@@ -20,17 +20,27 @@
   ;; List of string chunks accumulated during JSON encoding.
   (type StrChunks (list str))
 
-  ;; Persistent map representing a strict JSON object with string keys.
+  ;; Persistent map representing a strict JSON object with string keys. Values stay gradual because a JSON
+  ;; value is recursive and Alien rejects the cyclic alias `(map str JsonValue)` would need.
   (type JsonObj (map str any))
 
-  ;; Flat vector representing a strict JSON array.
+  ;; Flat vector representing a strict JSON array (elements gradual for the same reason as JsonObj).
   (type JsonArr (vec any))
 
-  ;; Tagged JSON decode result pair: `(ok . value)` on success, `(err . msg)` on failure.
+  ;; Tagged JSON decode result pair: `(ok . value)` on success, `(err . msg)` on failure. The payload is
+  ;; gradual: it carries a whole JSON value, including exact integers wider than a 61-bit fixnum.
   (type DecodeResult (pair sym any))
 
   ;; Reserved symbol sentinel type for JSON null, true, and false atoms.
   (type SJsonAtom sym)
+
+  ;; One decoded JSON value: a sentinel symbol, str, exact integer, finite f64, JsonArr, or JsonObj. It stays
+  ;; gradual rather than a closed union because a union naming its own containers is a cyclic alias, and
+  ;; because exact integers wider than a 61-bit fixnum have no `(or ...)` member to match.
+  (type JsonValue any)
+
+  ;; Exact JSON integer, up to the 4300-digit encode limit. Gradual for the fixnum-width reason above.
+  (type JsonInt any)
 
   ;; ---- Sentinels (reserved symbols: never constructible from JSON input) ----
 
@@ -46,20 +56,21 @@
   (def SJFalse () -> SJsonAtom
     '__sjson_false)
 
-  ;; Returns t iff x is the JSON null sentinel symbol.
-  (def sjnull-p (x) -> bool
+  ;; Returns t iff x is the JSON null sentinel symbol. Accepts any value, so callers can test raw decoded
+  ;; JSON (or arbitrary Alien data) without a prior type check; every sjson predicate below shares this.
+  (def sjnull-p ((x any)) -> bool
     (eq x '__sjson_null))
 
   ;; Returns t iff x is the JSON true sentinel symbol.
-  (def sjtrue-p (x) -> bool
+  (def sjtrue-p ((x any)) -> bool
     (eq x '__sjson_true))
 
   ;; Returns t iff x is the JSON false sentinel symbol.
-  (def sjfalse-p (x) -> bool
+  (def sjfalse-p ((x any)) -> bool
     (eq x '__sjson_false))
 
   ;; Returns t iff x is any of the three JSON sentinels (null, true, false).
-  (def sjsonatom-p (x) -> bool
+  (def sjsonatom-p ((x any)) -> bool
     (or (sjnull-p x) (sjtrue-p x) (sjfalse-p x)))
 
   ;; ---- Value constructors & predicates ----
@@ -77,24 +88,24 @@
     (SJFalse))
 
   ;; Returns t iff x is the JSON null sentinel.
-  (def json-null-p (x) -> bool
+  (def json-null-p ((x any)) -> bool
     (sjnull-p x))
 
   ;; Returns t iff x is the JSON true sentinel.
-  (def json-true-p (x) -> bool
+  (def json-true-p ((x any)) -> bool
     (sjtrue-p x))
 
   ;; Returns t iff x is the JSON false sentinel.
-  (def json-false-p (x) -> bool
+  (def json-false-p ((x any)) -> bool
     (sjfalse-p x))
 
   ;; Returns t iff x is either JSON true or JSON false.
-  (def json-bool-p (x) -> bool
+  (def json-bool-p ((x any)) -> bool
     (or (sjtrue-p x) (sjfalse-p x)))
 
   ;; Converts an Alien truthiness to JSON true/false: nil and the JSON false/null sentinels map to false (so it is
   ;; idempotent on JSON booleans), every other value to true.
-  (def json-bool (x) -> SJsonAtom
+  (def json-bool ((x any)) -> SJsonAtom
     (if (or (null x) (sjfalse-p x) (sjnull-p x))
       (SJFalse)
       (SJTrue)))
@@ -199,7 +210,7 @@
               (encode-map-items m (cdr ks) nil pretty indent depth)))))))
 
   ;; Builds the exact decimal limit by squaring, without converting a wide integer to decimal text.
-  (def- pow-int-loop (base (e i64) acc)
+  (def- pow-int-loop ((base JsonInt) (e i64) (acc JsonInt)) -> JsonInt
     (cond
       ((fx<= e 0) acc)
       ((fx= e 1) (* acc base))
@@ -208,7 +219,7 @@
          (pow-int-loop (* base base) (fxshr e 1) next-acc)))))
 
   ;; Keeps common integers on the cheap path; reject wider values before formatting so our decoder can read the result.
-  (def- encode-int (v) -> str
+  (def- encode-int ((v JsonInt)) -> str
     (let ((negative (< v 0)))
       (if (if negative
             (> v -340282366920938463463374607431768211456)
@@ -220,8 +231,9 @@
             (error "exp.sjson/encode: integer exceeds 4300 digits"))))))
 
   ;; Appends RFC 8259 JSON text fragments for value v onto the reversed chunk accumulator (depth <= 128, integers <= 4300 digits).
-  ;; nil is JSON null; non-empty lists, other symbols, pairs and invalid UTF-8 strings raise errors.
-  (def- encode-chunks (v (pretty bool) (indent i64) (depth i64) (chunks StrChunks)) -> StrChunks
+  ;; v is any Alien value, not only decoded JSON: nil is JSON null; non-empty lists, other symbols, pairs and
+  ;; invalid UTF-8 strings raise errors.
+  (def- encode-chunks ((v any) (pretty bool) (indent i64) (depth i64) (chunks StrChunks)) -> StrChunks
     (cond
       ((or (sjnull-p v) (null v)) (cons "null" chunks))
       ((or (sjtrue-p v) (eq v t)) (cons "true" chunks))
@@ -260,11 +272,11 @@
       (t (error "exp.sjson/encode: unsupported value type for JSON encoding"))))
 
   ;; Encodes an Alien value into compact RFC 8259 JSON with sorted object keys.
-  (def encode (v) -> str
+  (def encode ((v any)) -> str
     (bytes-concat (reverse (encode-chunks v nil 0 0 nil))))
 
   ;; Encodes an Alien value into 2-space indented RFC 8259 JSON with sorted object keys.
-  (def encode-pretty (v) -> str
+  (def encode-pretty ((v any)) -> str
     (bytes-concat (reverse (encode-chunks v t 0 0 nil))))
 
   ;; ---- Strict RFC 8259 JSON decoding ----
@@ -537,8 +549,9 @@
           ((or (fx= b 45) (digit-p b)) (parse-number s i n))
           (t (cons 'err (cat "sjson: unexpected token at offset " (str i))))))))
 
-  ;; Decodes a strict RFC 8259 JSON string, returning (ok . value) or (err . message).
-  (def decode (src) -> DecodeResult
+  ;; Decodes a strict RFC 8259 JSON string, returning (ok . value) or (err . message). src is validated rather
+  ;; than guarded, so a non-string input returns (err . "sjson: expected string input") instead of raising.
+  (def decode ((src any)) -> DecodeResult
     (if (not (stringp src))
       (cons 'err "sjson: expected string input")
       (let* ((n (len src))
@@ -555,23 +568,29 @@
                   (cons 'ok val)))))))))
 
   ;; ---- Safe typed object accessors ----
+  ;; Each accessor takes any decoded JSON value (not only an object) and returns its default unchanged when m
+  ;; is not a map, the key is absent, or the value has the wrong type, so untrusted input can never raise.
+  ;; Defaults and results stay gradual (jget-bool excepted): callers choose the default (nil, "", 0, 0.0 and
+  ;; (map) are all in use) and feed the result straight into `cat`, `map-len` or an f64 helper, so a precise
+  ;; nullable type here would only force every call site to narrow a value it is about to use directly.
 
   ;; Returns string value at key in JSON object map m, or default if m is not a map or value is not a string.
-  (def jget-str (m key default)
+  (def jget-str ((m JsonValue) (key str) (default any)) -> any
     (if (mapp m)
       (let ((v (get m key)))
         (if (stringp v) v default))
       default))
 
   ;; Returns exact integer value at key in JSON object map m, or default if absent or not an exact integer.
-  (def jget-int (m key default)
+  ;; A decoded integer may also be wider than a 61-bit fixnum, which no i64 annotation would accept.
+  (def jget-int ((m JsonValue) (key str) (default any)) -> any
     (if (mapp m)
       (let ((v (get m key)))
         (if (numberp v) v default))
       default))
 
   ;; Returns finite f64 value at key in JSON object map m (widening exact ints if finite), or default otherwise.
-  (def jget-f64 (m key default)
+  (def jget-f64 ((m JsonValue) (key str) (default any)) -> any
     (if (mapp m)
       (let ((v (get m key)))
         (cond
@@ -583,7 +602,7 @@
       default))
 
   ;; Returns Alien boolean (t or nil) for JSON boolean at key in map m, or default if absent or not a JSON bool.
-  (def jget-bool (m key default)
+  (def jget-bool ((m JsonValue) (key str) (default bool)) -> bool
     (if (mapp m)
       (let ((v (get m key)))
         (cond
@@ -593,14 +612,14 @@
       default))
 
   ;; Returns nested map value at key in JSON object map m, or default if absent or not a map.
-  (def jget-map (m key default)
+  (def jget-map ((m JsonValue) (key str) (default any)) -> any
     (if (mapp m)
       (let ((v (get m key)))
         (if (mapp v) v default))
       default))
 
   ;; Returns flat vector value at key in JSON object map m, or default if absent or not a flat vector.
-  (def jget-vec (m key default)
+  (def jget-vec ((m JsonValue) (key str) (default any)) -> any
     (if (mapp m)
       (let ((v (get m key)))
         (if (vecp v) v default))
