@@ -2,11 +2,11 @@
 
 Modern ML engineering splits one problem across four incompatible worlds: Python for model authoring, C++ for tensor runtimes and allocators, CUDA C++ or Triton for GPU kernels, and C++/NCCL for distributed training. That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, multi-minute kernel rebuilds, and silent collective deadlocks.
 
-**Alien-ML (`exp.ml`)** is an opt-in experimental ML stack written in Alien that spans every tier in one pure, immutable S-expression language, with live Python rendering (`alien-render --lang py`) for familiar code review:
+**Alien-ML (`exp.ml`)** is an opt-in experimental ML stack written in Alien that spans every tier in one pure, immutable S-expression language, with live Python rendering (`alien-render --lang py`) for high-level models, autograd, and distributed code, and live C++20 rendering (`alien-render --lang cpp`) for low-level GPU kernels, PTX/FlashAttention-2, the certifying Triton-like `deftile` DSL, and static GPU verifiers:
 
-- **Zero core compiler bloat**: All ML code lives under `lib/exp/ml/` and `ext/ml/`. Core Alien (`src/xa_*.aln`), static ELF64 defaults, Stage-2 == Stage-3 fixed point, and Lean 4 proofs stay untouched.
-- **Zero LLVM, zero compile-time CUDA/NCCL SDK**: Alien-S-GPU compiles kernels directly to NVIDIA PTX 7.x (`sm_80` / `sm_90`) or headerless C11, and the local runtime daemon loads `libcuda.so.1`, `libcublas.so.*`, and `libnccl.so.2` via `dlopen` at runtime.
-- **One AST from Transformer blocks down to PTX**: Pure graph construction (`--caps none`), higher-order reverse-mode autodiff, automatic kernel fusion, static SIMT barrier verification, and deadlock-safe distributed collectives share one representation.
+- **Zero core compiler bloat**: All ML code lives under `lib/exp/ml/` and `ext/ml/`. Core Alien (`src/xa_*.aln`), static ELF64 defaults, Stage-2 == Stage-3 fixed point, and core Lean 4 proofs stay untouched.
+- **Zero LLVM, zero compile-time CUDA/NCCL SDK**: Alien-S-GPU and `exp.ml.triton` (`deftile`) compile kernels directly to NVIDIA PTX 7.x (`sm_80` / `sm_90`, including `cp.async` and `mma.sync.aligned.m16n8k16`) or headerless C11, and the local runtime daemon loads `libcuda.so.1`, `libcublas.so.*`, and `libnccl.so.2` via `dlopen` at runtime.
+- **One AST from Transformer blocks down to PTX**: Pure graph construction (`--caps none`), higher-order reverse-mode autodiff, mixed precision (`bf16`/`f16`), automatic kernel fusion, static SIMT barrier and 32-bank SMEM verification, 123 Lean 4 `0 sorry` theorems, and deadlock-safe distributed collectives share one representation.
 
 ---
 
@@ -14,16 +14,17 @@ Modern ML engineering splits one problem across four incompatible worlds: Python
 
 | Audience | What You Care About | Jump To |
 | :--- | :--- | :--- |
-| **PyTorch Developers** | `nn` / `ops` (`F`) / `AdamW`, pure functional `value-and-grad` & `grad(grad(f))` on arbitrary PyTrees, strict `.safetensors` interchange, PyTorch-like Python views via `alien-render --lang py` | [Track 1: PyTorch Developers](#track-1-for-pytorch-developers) |
-| **GPU Kernel Hackers** | Custom SIMT kernels (`Alien-S-GPU`) with shared memory, `warp-shfl-down`, `bar.sync`, static uniformity verification, deterministic `RAW`/`WAR`/`WAW` race sim, direct PTX 7.x (`sm_80`/`sm_90`, 0 spills), auto-fusion (**13x fewer launches, up to 4.73x speedup**), `cuBLAS` & async streams | [Track 2: GPU Kernel Hackers](#track-2-for-gpu-kernel-hackers) |
-| **Distributed Systems Engineers** | Effect-typed collectives (`!ml-dist`), preflight schedule agreement (`ERR_DIST_SCHEDULE_MISMATCH`), bounded fail-closed timeouts, authenticated TCP ring & `libnccl.so.2`, transactional `BATCH_RUN` + generation-checked `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP & `2x2` DPxTP | [Track 3: Distributed Systems Engineers](#track-3-for-distributed-systems-engineers) |
+| **PyTorch Developers** | `nn` / `ops` (`F`) / `AdamW`, pure functional `value-and-grad` & `grad(grad(f))` on arbitrary PyTrees, HuggingFace GPT-2 & Llama-3/Qwen + BPE + KV-cache + LoRA, strict `.safetensors` interchange, Python views via `alien-render --lang py` | [Track 1: PyTorch Developers](#track-1-for-pytorch-developers) & [GPT-2, Llama-3 & LoRA](#huggingface-gpt-2-llama-3qwen-bpe-kv-cache-and-lora-m7c--m8-llama) |
+| **GPU Kernel Hackers** | Custom SIMT kernels (`Alien-S-GPU` / `defkernel`), FlashAttention-2 & `mma.sync`/`cp.async`, certifying Triton-like `deftile` DSL + `ptxas`/`nvdisasm` auto-tuner, 32-bank SMEM analysis, C++20 views via `alien-render --lang cpp` | [Track 2: GPU Kernel Hackers](#track-2-for-gpu-kernel-hackers), [Mixed Precision & FlashAttention-2](#mixed-precision-bf16f16-cublasgemmex-and-flashattention-2-m7a--m7b) & [Certifying Tile GPU DSL](#certifying-triton-like-tile-gpu-dsl-expmltriton--deftile) |
+| **Distributed Systems Engineers** | Effect-typed collectives (`!ml-dist`), preflight schedule agreement (`ERR_DIST_SCHEDULE_MISMATCH`), bounded fail-closed timeouts, authenticated TCP ring & `libnccl.so.2`, transactional `BATCH_RUN` + `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP & `2x2` DPxTP | [Track 3: Distributed Systems Engineers](#track-3-for-distributed-systems-engineers) |
+| **Verification & Performance Engineers** | 123 Lean 4 `0 sorry` theorems (1,066 VCs, 811 kernel certs), 4-way GPU/PTX/C11 fuzzer, 20-DAG fusion TV, 33-op gradcheck, TSan/ASan/UBSan/DST hardening, AVX-512F 233 GF/s benchmarks, and M9 inference/RLVR preview | [M8 Full-Stack Verifiability](#m8-full-stack-verifiability-and-turnkey-proof-certificates), [Performance & Benchmarks](#performance-engineering-and-measured-benchmarks-perf-swarm-r1--recsysm7r2) & [M9 Preview](#preview-m9-full-stack-inference-and-closed-loop-rlvr) |
 | **GPU Infrastructure / Ops** | Turnkey `sm_80+` silicon runbook, NCCL multi-GPU launch commands, runtime `INFO` telemetry, honest certification boundary | [Turnkey NVIDIA GPU Runbook](#turnkey-nvidia-gpu-runbook-sm_80) |
 
 ---
 
 ## 60-Second Quickstart
 
-The examples in this guide come from six runnable scripts in [`examples/ml/guide/`](../examples/ml/guide/). Run them from the repository root with the Alien toolchain already built. The daemon-backed examples also need a C11 compiler (`cc`, `gcc`, or `clang`); the CPU path needs no CUDA SDK or GPU. The Python renderings are review views, not standalone Python programs. The Alien excerpts below omit their surrounding imports and helpers; use the linked scripts to run them. The separate [DDP training showcase](../examples/ml/train_ddp_minigpt.aln) always parses its generated PTX with Alien and runs NVIDIA `ptxas` only when it finds the assembler.
+The examples in this guide come from six runnable scripts in [`examples/ml/guide/`](../examples/ml/guide/) plus end-to-end showcases in [`examples/ml/`](../examples/ml/). Run them from the repository root with the Alien toolchain already built. The daemon-backed examples also need a C11 compiler (`cc`, `gcc`, or `clang`); the CPU path needs no CUDA SDK or GPU. The Python and C++20 renderings are pure code-review views, not standalone programs. The Alien excerpts below omit their surrounding imports and helpers; use the linked scripts to run them. The separate [DDP training showcase](../examples/ml/train_ddp_minigpt.aln) always parses its generated PTX with Alien and runs NVIDIA `ptxas` only when it finds the assembler.
 
 ```bash
 # Run any guide example directly (compiles to native ELF64 and runs)
@@ -34,8 +35,12 @@ The examples in this guide come from six runnable scripts in [`examples/ml/guide
 ./build/alien -O1 --lib-dir lib --file examples/ml/guide/guide_05_distributed.aln --run main
 ./build/alien -O1 --lib-dir lib --file examples/ml/guide/guide_06_cuda_gpu.aln --run main
 
-# Render any Alien-ML file as clean, reviewable Python
-./build/alien-render --lang py examples/ml/guide/guide_01_minigpt.aln
+# Render high-level ML files as idiomatic Python
+./build/alien-render --lang py --file examples/ml/guide/guide_01_minigpt.aln
+
+# Render low-level GPU kernels & verifiers as idiomatic C++20
+./build/alien-render --lang cpp --file examples/ml/guide/guide_03_custom_kernel.aln
+./build/alien-render --lang cpp --file lib/exp/ml/flash_attn.aln
 ```
 
 `auto` keeps this quickstart usable on a CPU-only host. In the example outputs below, the compiler's build line and the native runner's printed return value (`0` for the daemon-backed scripts) are omitted.
@@ -74,14 +79,14 @@ Pure modules (autograd, layers, optimizer math, kernel parser/verifier, SIMT sim
 
 | Dimension | PyTorch + Triton + NCCL | Alien-ML (`exp.ml`) |
 | :--- | :--- | :--- |
-| **Language Surface** | Python + C++/ATen + Triton/CUDA C++ + NCCL | One language (Alien S-expr), with live `alien-render --lang py` view for code review |
+| **Language Surface** | Python + C++/ATen + Triton/CUDA C++ + NCCL | One language (Alien S-expr), with live `alien-render --lang py` (high-level ML) and `alien-render --lang cpp` (low-level GPU) views for code review |
 | **Graph Capture & Autodiff** | Eager mutation (`.grad`, `zero_grad()`); `torch.compile` traces Python bytecode and can hit graph breaks | Pure immutable DAGs (`--caps none`); single explicit `ml-run!` boundary; invocation-scoped `TagLeaf` AD handles higher-order `grad(grad(f))` and nested closures without perturbation confusion |
-| **Custom GPU Kernels** | Triton (Python DSL -> MLIR -> LLVM -> PTX) or CUDA C++ (`nvcc`) | `Alien-S-GPU` S-expr kernels -> structured GPU-IR -> direct PTX 7.0/7.8 (zero LLVM, zero `nvcc`), plus deterministic CPU SIMT race simulator and C11 CPU backend |
-| **Static Kernel Safety** | Runtime illegal-memory-access / silent warp deadlock on divergent `bar.sync` | Compile-time control-dependence uniformity verifier rejects divergent barriers/shuffles; launch-time slice non-overlap + `:alias` RMW checks; non-trapping `_err_flag` fault model |
+| **Custom GPU Kernels** | Triton (Python DSL -> MLIR -> LLVM -> PTX) or CUDA C++ (`nvcc`) | `Alien-S-GPU` (`defkernel`), `air_ptx`, and certifying Triton-like `deftile` DSL -> structured GPU-IR -> direct PTX 7.0/7.8 (`cp.async` + `mma.sync.aligned.m16n8k16`, zero LLVM, zero `nvcc`), plus deterministic SIMT race sim and C11 CPU backend |
+| **Static Kernel Safety** | Runtime illegal-memory-access / silent warp deadlock on divergent `bar.sync` | Compile-time control-dependence uniformity verifier, 32-bank static SMEM analyzer (`gpu_bank_check.aln`), `cp.async` drain checks, `:alias` RMW checks, non-trapping `_err_flag` fault model, and 123 Lean 4 `0 sorry` theorems |
 | **Distributed Safety** | Collective mismatch or rank drop commonly hangs until NCCL watchdog timeout | Preflight schedule digest rejects mismatches immediately (`ERR_DIST_SCHEDULE_MISMATCH`); bounded `poll()` deadlines; auth-token TCP ring; fail-closed `ERR_DIST_GROUP_ABORTED` |
-| **Buffer Reuse & Memory Safety** | Caching allocator + manual `del`/in-place ops (aliasing hazards) | Whole-graph `:donate` liveness analysis + generation-tagged handles (`ERR_STALE_HANDLE` on escaped refs) + `with-ml-epoch` deterministic cleanup + transactional rollback |
-| **Weight Interchange** | Native `.safetensors`, HuggingFace Hub, massive pretrained ecosystem | Strict `.safetensors` read/write (duplicate-key & overlap rejecting, `"__metadata__"` compatible with PyTorch/HF) |
-| **Ecosystem & Maturity (Honest Trade-off)** | Production-hardened across thousands of models, FlashAttention-3, FP8/FP4 Tensor Cores, multi-node RDMA/InfiniBand | Experimental research/systems stack: `f32`/`f64` compute (`f16`/`bf16` storage-only in v1), no Tensor Core `wgmma`/`tcgen05` yet, no InfiniBand RDMA yet, CPU-devserver verified (`ptxas` + `ptx_interp` + mocks) with turnkey `sm_80+` GPU runbook ready for live silicon |
+| **Buffer Reuse & Memory Safety** | Caching allocator + manual `del`/in-place ops (aliasing hazards) | Whole-graph `:donate` liveness analysis + `pytree_uniq` static/dynamic linear ownership (`ERR_DOUBLE_DONATE`, `ERR_ALIAS_LIVE_INPUT`, `ERR_USE_AFTER_DONATE`) + generation-tagged handles (`ERR_STALE_HANDLE`) + `with-ml-epoch` deterministic cleanup + transactional rollback |
+| **Weight Interchange** | Native `.safetensors`, HuggingFace Hub, massive pretrained ecosystem | Strict `.safetensors` read/write (duplicate-key & overlap rejecting, `"__metadata__"` compatible with PyTorch/HF), HuggingFace GPT-2 & Llama-3/Qwen loaders, byte-level BPE, KV-cache, and LoRA |
+| **Ecosystem & Maturity (Honest Trade-off)** | Production-hardened across thousands of models, FlashAttention-3, FP8/FP4 Tensor Cores, multi-node RDMA/InfiniBand | Experimental research/systems stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx` + `mma.sync.aligned.m16n8k16`), FlashAttention-2, AVX-512F microkernels (up to 233 GF/s), no Hopper `wgmma`/`tcgen05` or InfiniBand RDMA yet, CPU-devserver verified (`ptxas`/`nvdisasm` + `ptx_interp` + mocks) with turnkey `sm_80+` GPU runbook ready for live silicon |
 
 ---
 
@@ -377,59 +382,63 @@ Here is a fused row `RMSNorm + Swish gate` kernel from [`examples/ml/guide/guide
                  (set! j (+ j stride))))))))))
 ```
 
-And here is the driver pipeline in `guide_03_custom_kernel.aln` rendered verbatim as Python: it parses the kernel, runs static uniformity verification, executes the deterministic race-checking SIMT simulator, emits PTX 7.0 (`sm_80`), parses & executes the exact emitted PTX text in `ptx_interp`, and asserts **bit-for-bit IEEE-754 `f32` equality** between `ptx_interp` and `simt_sim`:
+And here is the driver pipeline in `guide_03_custom_kernel.aln` rendered verbatim as C++20 via `./build/alien-render --lang cpp --file examples/ml/guide/guide_03_custom_kernel.aln`: it parses the kernel, runs static uniformity verification, executes the deterministic race-checking SIMT simulator, emits PTX 7.0 (`sm_80`), parses & executes the exact emitted PTX text in `ptx_interp`, and asserts **bit-for-bit IEEE-754 `f32` equality** between `ptx_interp` and `simt_sim`:
 
-```python
-# Rendered directly via: ./build/alien-render --lang py examples/ml/guide/guide_03_custom_kernel.aln
-# [Alien pure view (python) | 4 fns, 0 structs | 0 effectful]
-# (top boilerplate & swish_gate_row_kernel AST omitted; functions below are verbatim)
+```cpp
+// Rendered directly via: ./build/alien-render --lang cpp --file examples/ml/guide/guide_03_custom_kernel.aln
+// [Alien pure view (cpp) | 4 fns, 0 structs | 0 effectful]
+// (C++20 runtime header preamble & swish_gate_row_kernel AST omitted; functions below are verbatim)
 
-import exp.ml.bin_codec as bc
-import exp.ml.gpu_fe as gpu
-import exp.ml.gpu_verify as gv
-import exp.ml.simt_sim as sim
-import exp.ml.ptx_emit as ptx
-import exp.ml.ptx_interp as pi
+// namespace bc = exp::ml::bin_codec  (import exp.ml.bin_codec)
+// namespace gpu = exp::ml::gpu_fe  (import exp.ml.gpu_fe)
+// namespace gv = exp::ml::gpu_verify  (import exp.ml.gpu_verify)
+// namespace sim = exp::ml::simt_sim  (import exp.ml.simt_sim)
+// namespace ptx = exp::ml::ptx_emit  (import exp.ml.ptx_emit)
+// namespace pi = exp::ml::ptx_interp  (import exp.ml.ptx_interp)
 
-# Checks bit-for-bit IEEE-754 f32 equality between two output lists.
-def f32_bits_equal(xs, ys):
-    if ((xs is None) and (ys is None)):
-        return True
-    elif ((xs is None) or (ys is None)):
-        return None
-    elif al_num_eq(bc.f32_to_bits(head(xs)), bc.f32_to_bits(head(ys))):
-        return f32_bits_equal(tail(xs), tail(ys))
-    else:
-        return None
+/// Checks bit-for-bit IEEE-754 f32 equality between two output lists.
+[[nodiscard]] AlVal f32_bits_equal(auto xs, auto ys) {
+  if ((al_is_null(xs) && al_is_null(ys))) {
+    return true;
+  } else if ((al_is_null(xs) || al_is_null(ys))) {
+    return nullptr;
+  } else if ((bc::f32_to_bits(al_head(xs)) == bc::f32_to_bits(al_head(ys)))) {
+    return f32_bits_equal(al_tail(xs), al_tail(ys));
+  } else {
+    return nullptr;
+  }
+}
 
-# Parses, verifies, SIMT-simulates, emits PTX 7.0 (sm_80), and checks bit-exact PTX == SIMT parity.
-def main() -> str:
-    k = unwrap("parse-kernel", gpu.parse_kernel(swish_gate_row_kernel()))
-    _verified = unwrap("verify-kernel", gv.verify_kernel(k))
-    x_buf = sim.buf_f32_from_list([1.0, -2.0, 3.0, 0.5, 0.25, 0.5, -1.0, 2.0])
-    g_buf = sim.buf_f32_from_list([0.5, 1.0, -0.5, 2.0, 1.5, -1.0, 0.0, 0.8])
-    out_buf = sim.buf_f32_make(8, 0.0)
-    grid = [2, 1, 1]
-    args = [
-        sim.sim_arg_slice(sym("f32"), x_buf),
-        sim.sim_arg_slice(sym("f32"), g_buf),
-        sim.sim_arg_slice(sym("f32"), out_buf),
-        sim.sim_arg_scalar(sym("i32"), 2),
-        sim.sim_arg_scalar(sym("i32"), 4),
-        sim.sim_arg_scalar(sym("f32"), 1.0e-5)
-    ]
-    sim_res = unwrap("sim-launch", sim.sim_launch(k, grid, args, 200000))
-    ptx_src = unwrap("emit-ptx", ptx.emit_ptx(k, sym("sm_80")))
-    _parsed = unwrap("ptx-parse", pi.ptx_parse(ptx_src))
-    ptx_res = unwrap("ptx-launch", pi.ptx_launch_for_kernel(ptx_src, k, grid, args, 200000))
-    sim_out = sim.buf_f32_to_list(head(tail(sim_res)).get("out"))
-    ptx_out = sim.buf_f32_to_list(head(tail(ptx_res)).get("out"))
-    if (al_num_eq(head(sim_res), 0) and
-        al_num_eq(head(ptx_res), 0) and
-        al_truthy(f32_bits_equal(sim_out, ptx_out))):
-        return ("ptx_bytes=" + str(al_len(ptx_src)) + " out0=" + str(head(sim_out)) + " GUIDE_03_OK")
-    else:
-        raise RuntimeError("GUIDE_03_FAILED")
+/// Parses, verifies, SIMT-simulates, emits PTX 7.0 (sm_80), and checks bit-exact PTX == SIMT parity.
+[[nodiscard]] std::string main_() {
+  const auto k = unwrap("parse-kernel", gpu::parse_kernel(swish_gate_row_kernel()));
+  const auto _verified = unwrap("verify-kernel", gv::verify_kernel(k));
+  const auto x_buf = sim::buf_f32_from_list(sexp(1.0, -2.0, 3.0, 0.5, 0.25, 0.5, -1.0, 2.0));
+  const auto g_buf = sim::buf_f32_from_list(sexp(0.5, 1.0, -0.5, 2.0, 1.5, -1.0, 0.0, 0.8));
+  const auto out_buf = sim::buf_f32_make(8, 0.0);
+  const auto grid = sexp(2, 1, 1);
+  const auto args = al_list(
+    sim::sim_arg_slice(al_sym("f32"), x_buf),
+    sim::sim_arg_slice(al_sym("f32"), g_buf),
+    sim::sim_arg_slice(al_sym("f32"), out_buf),
+    sim::sim_arg_scalar(al_sym("i32"), 2),
+    sim::sim_arg_scalar(al_sym("i32"), 4),
+    sim::sim_arg_scalar(al_sym("f32"), 1.0e-5)
+  );
+  const auto sim_res = unwrap("sim-launch", sim::sim_launch(k, grid, args, 200000));
+  const auto ptx_src = unwrap("emit-ptx", ptx::emit_ptx(k, al_sym("sm_80")));
+  const auto _parsed = unwrap("ptx-parse", pi::ptx_parse(ptx_src));
+  const auto ptx_res = unwrap("ptx-launch", pi::ptx_launch_for_kernel(ptx_src, k, grid, args, 200000));
+  const auto sim_out = sim::buf_f32_to_list(al_get(al_head(al_tail(sim_res)), "out"));
+  const auto ptx_out = sim::buf_f32_to_list(al_get(al_head(al_tail(ptx_res)), "out"));
+  if (((al_head(sim_res) == 0) &&
+    (al_head(ptx_res) == 0) &&
+    al_truthy(f32_bits_equal(sim_out, ptx_out)))) {
+    return al_cat("ptx_bytes=", al_str(al_len(ptx_src)), " out0=", al_str(al_head(sim_out)), " GUIDE_03_OK");
+  } else {
+    throw std::runtime_error(al_str("GUIDE_03_FAILED"));
+  }
+}
 ```
 
 #### Real Observed Output & Genuine Generated PTX 7.0 (`swish_gate_row`)
@@ -524,7 +533,7 @@ Every kernel passes a 4-stage verification pipeline before it ever touches a GPU
 
 | Stage | Module / Tool | What It Guarantees |
 | :--- | :--- | :--- |
-| **1. Static Verifier** | `lib/exp/ml/gpu_verify.aln` | Control-dependence uniformity analysis rejects `sync-threads` or `warp-shfl-*` inside any divergent `if`/`while` or after a divergent exit (including uniform constants merged on divergent edges); rejects `block_size % 32 != 0` with warp shuffles, `.shared > 49152 B`, `i32` global indices, RO slice writes, and cross-lane indexing on `:alias`-declared in-place slices. |
+| **1. Static Verifier & Bank Check** | `lib/exp/ml/gpu_verify.aln`, `lib/exp/ml/gpu_bank_check.aln` | Control-dependence uniformity analysis rejects `sync-threads` or `warp-shfl-*` inside any divergent `if`/`while` or after a divergent exit; checks `cp.async` drain invariants, `block_size % 32 != 0` with warp shuffles, `.shared > 49152 B`, `i32` global indices, RO slice writes, cross-lane indexing on `:alias`-declared in-place slices, and 32-bank shared-memory bounds + conflict degree. |
 | **2. SIMT Race Simulator** | `lib/exp/ml/simt_sim.aln` | Tracks per-element `(write_epoch, writer, read_epoch, readers, atomic_used)` across barrier epochs on both `.shared` and global backing buffers to catch intra-block and cross-block **`RAW`**, **`WAR`**, **`WAW`**, and **mixed atomic/non-atomic races** (e.g. dropping either `sync-threads` in `tiled_matmul_f32` fails immediately), plus OOB faults and step-budget limits. |
 | **3. PTX Semantic Parity** | `lib/exp/ml/ptx_interp.aln` | Parses and executes the exact emitted PTX text and checks **`ptx_interp(ptx_emit(ir)) == simt_sim(ir)` bit-for-bit**, certifying emitter faithfulness on NaNs, signed zeros, `.rn` rounding, and `0x1f` shuffle clamping. |
 | **4. Real NVIDIA `ptxas` / `nvdisasm`** | `ptxas --gpu-name=sm_80` / `sm_90` | Compiles emitted `.version 7.0` (`sm_80`) and `.version 7.8` (`sm_90`) PTX to real SASS with **0 errors and 0 bytes stack/register spills** (`FFMA`/`LDG`/`LDS`/`BAR`/`SHFL` verified via `nvdisasm`). |
@@ -541,70 +550,95 @@ Because Alien-ML models are pure computation DAGs and Alien-S-GPU kernels are pl
 2. **1-pass and 2-pass innermost-row reductions + prologue/epilogue**: synthesizes shared-memory + warp-shuffle kernels for `RMSNorm`, `LayerNorm`, `Softmax`, and `CrossEntropy` across arbitrary row widths (`D < 32` and `D > block_size`).
 3. **GEMM boundaries & collective barriers**: routes `matmul`/`bmm` to `cuBLAS` (on CUDA) or blocked C11 (on CPU), and **never** fuses or reorders across distributed collective token edges.
 
-Look at [`examples/ml/guide/guide_04_fusion.aln`](../examples/ml/guide/guide_04_fusion.aln) rendered verbatim as Python:
+Look at [`examples/ml/guide/guide_04_fusion.aln`](../examples/ml/guide/guide_04_fusion.aln) rendered verbatim as C++20 via `./build/alien-render --lang cpp --file examples/ml/guide/guide_04_fusion.aln`:
 
-```python
-# Rendered directly via: ./build/alien-render --lang py examples/ml/guide/guide_04_fusion.aln
-# (top boilerplate & sequence helpers omitted; functions below are verbatim)
+```cpp
+// Rendered directly via: ./build/alien-render --lang cpp --file examples/ml/guide/guide_04_fusion.aln
+// (C++20 runtime header preamble & sequence helpers omitted; functions below are verbatim)
 
-import exp.str as strx
-import exp.ml.tensor as ten
-import exp.ml.ops as f
-import exp.ml.fuse as fuse
-import exp.ml.fuse_rt as fuse_rt
-import exp.ml.ptx_emit as ptx
-import exp.ml.runtime as rt
-import exp.ml.exec_rt as xrt
+// namespace strx = exp::str  (import exp.str)
+// namespace ten = exp::ml::tensor  (import exp.ml.tensor)
+// namespace f = exp::ml::ops  (import exp.ml.ops)
+// namespace fuse = exp::ml::fuse  (import exp.ml.fuse)
+// namespace fuse_rt = exp::ml::fuse_rt  (import exp.ml.fuse_rt)
+// namespace ptx = exp::ml::ptx_emit  (import exp.ml.ptx_emit)
+// namespace rt = exp::ml::runtime  (import exp.ml.runtime)
+// namespace xrt = exp::ml::exec_rt  (import exp.ml.exec_rt)
 
-# Transformer residual block: RMSNorm(x, w) + bias -> GELU -> + residual.
-def residual_block(ins):
-    x = nth(0, ins)
-    w = nth(1, ins)
-    bias = nth(2, ins)
-    h = f.t_rmsnorm(x, w, 1.0e-5)
-    act = f.t_gelu(f.t_add(h, bias))
-    return f.t_add(act, x)
+/// Transformer residual block: RMSNorm(x, w) + bias -> GELU -> + residual.
+[[nodiscard]] AlVal residual_block(auto ins) {
+  const auto x = al_nth(0, ins);
+  const auto w = al_nth(1, ins);
+  const auto bias = al_nth(2, ins);
+  const auto h = f::t_rmsnorm(x, w, 1.0e-5);
+  const auto act = f::t_gelu(f::t_add(h, bias));
+  return f::t_add(act, x);
+}
 
-# Compiles the residual block, compares fused vs eager outputs, and prints generated PTX.
-# !caps: (!io !fs !fs-ro !net !exec !try !dyn)
-def main() -> int:
-    rt_bin = unwrap("build-rt", rt.rt_build_daemon(".", None))
-    sess = unwrap("rt-start", rt.rt_start(rt_bin, "auto"))
-    specs = [["x", sym("f32"), [4, 16]], ["w", sym("f32"), [16]], ["bias", sym("f32"), [16]]]
-    cg = unwrap("ml-compile-plan", fuse_rt.ml_compile_plan(sess, "transformer_block", 1, residual_block, specs, None))
-    plan = fuse_rt.compiled_graph_plan(cg)
-    unfused = fuse.fusedplan_unfused_ops(plan)
-    launches = fuse.fusedplan_fused_launches(plan)
-    kernels = fuse.fusedplan_fused_kernels(plan)
-    _log1 = print(("unfused_ops=" + str(unfused) + " fused_launches=" + str(launches) + " fused_kernels=" + str(al_len(kernels))))
-    x = unwrap("up-x", xrt.ml_upload_tensor_bang(
-        sess,
-        ten.tensor_from_f32_list([4, 16], make_seq(0, 64, -0.5, 0.02, None))
-    ))
-    w = unwrap("up-w", xrt.ml_upload_tensor_bang(sess, ten.tensor_from_f32_list([16], make_seq(0, 16, 0.8, 0.03, None))))
-    b = unwrap("up-b", xrt.ml_upload_tensor_bang(sess, ten.tensor_from_f32_list([16], make_seq(0, 16, -0.1, 0.01, None))))
-    inputs = [x, w, b]
-    fused_out = head(unwrap("ml-exec-compiled!", fuse_rt.ml_exec_compiled_bang(sess, cg, inputs, None)))
-    eager_out = head(unwrap("ml-run!", xrt.ml_run_bang(sess, [residual_block(inputs)], None)))
-    fused_vals = unwrap("dl-fused", xrt.ml_to_host_list_bang(sess, fused_out))
-    eager_vals = unwrap("dl-eager", xrt.ml_to_host_list_bang(sess, eager_out))
-    first_gir = head(tail(head(kernels)))
-    ptx_src = unwrap("emit-ptx", ptx.emit_ptx(first_gir, sym("sm_80")))
-    _log2 = print(("--- PTX snippet (sm_80) ---\n" + head_lines(ptx_src, 12)))
-    _fc = fuse_rt.ml_free_compiled_bang(sess, cg)
-    _f1 = rt.rt_free(sess, ten.tensor_rt_handle(fused_out))
-    _f2 = rt.rt_free(sess, ten.tensor_rt_handle(eager_out))
-    _f3 = rt.rt_free(sess, ten.tensor_rt_handle(x))
-    _f4 = rt.rt_free(sess, ten.tensor_rt_handle(w))
-    _f5 = rt.rt_free(sess, ten.tensor_rt_handle(b))
-    _stop = rt.rt_stop(sess)
-    if ((launches < unfused) and
-        (al_len(kernels) >= 1) and
-        al_truthy(allclose(fused_vals, eager_vals, 0.0001))):
-        print("GUIDE_04_OK")
-        return 0
-    else:
-        raise RuntimeError("GUIDE_04_FAILED")
+/// Compiles the residual block, compares fused vs eager outputs, and prints generated PTX.
+/* effects: (!io !fs !fs-ro !net !exec !try !dyn) */
+[[nodiscard]] int64_t main_() {
+  const auto rt_bin = unwrap("build-rt", rt::rt_build_daemon(".", nullptr));
+  const auto sess = unwrap("rt-start", rt::rt_start(rt_bin, "auto"));
+  const auto specs = al_list(
+    al_list("x", al_sym("f32"), sexp(4, 16)),
+    al_list("w", al_sym("f32"), sexp(16)),
+    al_list("bias", al_sym("f32"), sexp(16))
+  );
+  const auto cg = unwrap(
+    "ml-compile-plan",
+    fuse_rt::ml_compile_plan(sess, "transformer_block", 1, residual_block, specs, nullptr)
+  );
+  const auto plan = fuse_rt::compiled_graph_plan(cg);
+  const auto unfused = fuse::fusedplan_unfused_ops(plan);
+  const auto launches = fuse::fusedplan_fused_launches(plan);
+  const auto kernels = fuse::fusedplan_fused_kernels(plan);
+  const auto _log1 = al_print(al_cat("unfused_ops=", al_str(unfused), " fused_launches=", al_str(launches), " fused_kernels=", al_str(al_len(kernels))));
+  const auto x = unwrap(
+    "up-x",
+    xrt::ml_upload_tensor_bang(
+      sess,
+      ten::tensor_from_f32_list(sexp(4, 16), make_seq(0, 64, -0.5, 0.02, nullptr))
+    )
+  );
+  const auto w = unwrap(
+    "up-w",
+    xrt::ml_upload_tensor_bang(
+      sess,
+      ten::tensor_from_f32_list(sexp(16), make_seq(0, 16, 0.8, 0.03, nullptr))
+    )
+  );
+  const auto b = unwrap(
+    "up-b",
+    xrt::ml_upload_tensor_bang(
+      sess,
+      ten::tensor_from_f32_list(sexp(16), make_seq(0, 16, -0.1, 0.01, nullptr))
+    )
+  );
+  const auto inputs = al_list(x, w, b);
+  const auto fused_out = al_head(unwrap("ml-exec-compiled!", fuse_rt::ml_exec_compiled_bang(sess, cg, inputs, nullptr)));
+  const auto eager_out = al_head(unwrap("ml-run!", xrt::ml_run_bang(sess, al_list(residual_block(inputs)), nullptr)));
+  const auto fused_vals = unwrap("dl-fused", xrt::ml_to_host_list_bang(sess, fused_out));
+  const auto eager_vals = unwrap("dl-eager", xrt::ml_to_host_list_bang(sess, eager_out));
+  const auto first_gir = al_head(al_tail(al_head(kernels)));
+  const auto ptx_src = unwrap("emit-ptx", ptx::emit_ptx(first_gir, al_sym("sm_80")));
+  const auto _log2 = al_print(al_cat("--- PTX snippet (sm_80) ---\n", head_lines(ptx_src, 12)));
+  const auto _fc = fuse_rt::ml_free_compiled_bang(sess, cg);
+  const auto _f1 = rt::rt_free(sess, ten::tensor_rt_handle(fused_out));
+  const auto _f2 = rt::rt_free(sess, ten::tensor_rt_handle(eager_out));
+  const auto _f3 = rt::rt_free(sess, ten::tensor_rt_handle(x));
+  const auto _f4 = rt::rt_free(sess, ten::tensor_rt_handle(w));
+  const auto _f5 = rt::rt_free(sess, ten::tensor_rt_handle(b));
+  const auto _stop = rt::rt_stop(sess);
+  if (((launches < unfused) &&
+    (al_len(kernels) >= 1) &&
+    al_truthy(allclose(fused_vals, eager_vals, 0.0001)))) {
+    (void)(al_print("GUIDE_04_OK"));
+    return 0;
+  } else {
+    throw std::runtime_error(al_str("GUIDE_04_FAILED"));
+  }
+}
 ```
 
 #### Real Observed Output (`guide_04_fusion.aln`) & Fusion Benchmark (`m3b_fuse_test.aln`)
@@ -640,7 +674,7 @@ The exact same Alien-S-GPU kernel compiles seamlessly to either:
 - **CUDA (`sm_80` / `sm_90`)**: `rt/rt-kernel-load` selects the PTX target for the session and loads the module via `cuModuleLoadDataEx`. Kernel launches and available `cuBLAS` GEMM/BMM routines execute on the session's CUDA stream. The daemon enables cuBLAS only if `cublasSetMathMode` is present and successfully sets `CUBLAS_PEDANTIC_MATH`. If the setter is missing or fails, the daemon destroys the cuBLAS handle, unloads `libcublas`, and uses generated PTX for supported GEMM/BMM instead.
 - **Compiled C11 CPU**: `cpu_emit.aln` lowers uniform regions outside work-item loops, splits at every `sync-threads` and `warp-shfl-*`, compiles with `-std=c11 -O3 -ffp-contract=off -fno-fast-math`, caches `.so` artifacts under a SHA-256-verified `0700` directory, and parallelizes blocks across a fixed pthread pool.
 
-Look at [`examples/ml/guide/guide_06_cuda_gpu.aln`](../examples/ml/guide/guide_06_cuda_gpu.aln) (`scaled-residual` in compact Alien S-expr, followed by the verbatim Python rendering of its portable launch & `with-ml-epoch` leak-free scope):
+Look at [`examples/ml/guide/guide_06_cuda_gpu.aln`](../examples/ml/guide/guide_06_cuda_gpu.aln) (`scaled-residual` in compact Alien S-expr, followed by the verbatim C++20 rendering via `./build/alien-render --lang cpp --file examples/ml/guide/guide_06_cuda_gpu.aln` of its portable launch & `with-ml-epoch` leak-free scope):
 
 ```lisp
 ;; Compact Alien-S-GPU kernel (from examples/ml/guide/guide_06_cuda_gpu.aln)
@@ -658,75 +692,95 @@ Look at [`examples/ml/guide/guide_06_cuda_gpu.aln`](../examples/ml/guide/guide_0
          (put! out idx (fma alpha (at x idx) (at y idx)))))))
 ```
 
-```python
-# Rendered directly via: ./build/alien-render --lang py examples/ml/guide/guide_06_cuda_gpu.aln
-# (top boilerplate & axpy_kernel AST omitted; functions below are verbatim)
+```cpp
+// Rendered directly via: ./build/alien-render --lang cpp --file examples/ml/guide/guide_06_cuda_gpu.aln
+// (C++20 runtime header preamble & axpy_kernel AST omitted; functions below are verbatim)
 
-import exp.str as strx
-import exp.ml.tensor as ten
-import exp.ml.gpu_fe as gpu
-import exp.ml.gpu_verify as gv
-import exp.ml.simt_sim as sim
-import exp.ml.runtime as rt
-import exp.ml.exec_rt as xrt
+// namespace strx = exp::str  (import exp.str)
+// namespace ten = exp::ml::tensor  (import exp.ml.tensor)
+// namespace gpu = exp::ml::gpu_fe  (import exp.ml.gpu_fe)
+// namespace gv = exp::ml::gpu_verify  (import exp.ml.gpu_verify)
+// namespace sim = exp::ml::simt_sim  (import exp.ml.simt_sim)
+// namespace rt = exp::ml::runtime  (import exp.ml.runtime)
+// namespace xrt = exp::ml::exec_rt  (import exp.ml.exec_rt)
 
-# Uploads inputs, launches the compiled kernel on sess, and downloads outputs.
-# !caps: (!io !fs !fs-ro !net !try)
-def run_axpy_step_bang(sess, kid, alpha, x_vals, y_vals, n):
-    tx = unwrap("up-x", xrt.ml_upload_tensor_bang(sess, ten.tensor_from_f32_list([8], x_vals)))
-    ty = unwrap("up-y", xrt.ml_upload_tensor_bang(sess, ten.tensor_from_f32_list([8], y_vals)))
-    ho = unwrap("fill-o", rt.rt_fill(sess, "f32", n, 0.0))
-    args = [
-        [sym("s"), sym("f32"), alpha],
-        [sym("r"), sym("f32"), ten.tensor_rt_handle(tx)],
-        [sym("r"), sym("f32"), ten.tensor_rt_handle(ty)],
-        [sym("w"), sym("f32"), ho],
-        [sym("s"), sym("i32"), n]
-    ]
-    ef = unwrap("launch", rt.rt_kernel_launch(sess, kid, [1, 1, 1], [32, 1, 1], True, args))
-    to = ten.tensor_from_rt_handle(ho, sym("f32"), [8])
-    vals = unwrap("dl-o", xrt.ml_to_host_list_bang(sess, to))
-    if al_num_eq(ef, 0):
-        return vals
-    else:
-        raise RuntimeError("kernel fault")
+/// Uploads inputs, launches the compiled kernel on sess, and downloads outputs.
+/* effects: (!io !fs !fs-ro !net !try) */
+[[nodiscard]] AlVal run_axpy_step_bang(auto sess, auto kid, auto alpha, auto x_vals, auto y_vals, auto n) {
+  const auto tx = unwrap(
+    "up-x",
+    xrt::ml_upload_tensor_bang(sess, ten::tensor_from_f32_list(sexp(8), x_vals))
+  );
+  const auto ty = unwrap(
+    "up-y",
+    xrt::ml_upload_tensor_bang(sess, ten::tensor_from_f32_list(sexp(8), y_vals))
+  );
+  const auto ho = unwrap("fill-o", rt::rt_fill(sess, "f32", n, 0.0));
+  const auto args = al_list(
+    al_list(al_sym("s"), al_sym("f32"), alpha),
+    al_list(al_sym("r"), al_sym("f32"), ten::tensor_rt_handle(tx)),
+    al_list(al_sym("r"), al_sym("f32"), ten::tensor_rt_handle(ty)),
+    al_list(al_sym("w"), al_sym("f32"), ho),
+    al_list(al_sym("s"), al_sym("i32"), n)
+  );
+  const auto ef = unwrap(
+    "launch",
+    rt::rt_kernel_launch(sess, kid, sexp(1, 1, 1), sexp(32, 1, 1), true, args)
+  );
+  const auto to = ten::tensor_from_rt_handle(ho, al_sym("f32"), sexp(8));
+  const auto vals = unwrap("dl-o", xrt::ml_to_host_list_bang(sess, to));
+  if ((ef == 0)) {
+    return vals;
+  } else {
+    throw std::runtime_error(al_str("kernel fault"));
+  }
+}
 
-# Launches a verified custom kernel on CPU or CUDA inside with-ml-epoch and verifies parity.
-# !caps: (!io !fs !fs-ro !net !exec !try !dyn)
-def main() -> int:
-    backend_req = pick_backend(tail(sys_argv()))
-    rt_bin = unwrap("build-rt", rt.rt_build_daemon(".", None))
-    sess = unwrap("rt-start", rt.rt_start(rt_bin, backend_req))
-    k = unwrap("parse-kernel", gpu.parse_kernel(axpy_kernel()))
-    _verified = unwrap("verify-kernel", gv.verify_kernel(k))
-    kid = unwrap("rt-kernel-load", rt.rt_kernel_load(sess, k))
-    x_vals = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
-    y_vals = [0.5, -1.0, 1.5, -2.0, 2.5, -3.0, 3.5, -4.0]
-    n = 8
-    alpha = 2.5
-    rt_out = unwrap("with-ml-epoch", rt.with_ml_epoch(
-        sess,
-        (lambda : run_axpy_step_bang(sess, kid, alpha, x_vals, y_vals, n)),
-        (lambda _res: None)
-    ))
-    info = unwrap("rt-info", rt.rt_info(sess))
-    active = strx.parse_int_strict(info.get("active_handles"))
-    _log = print(("backend=" + info.get("backend") + " active_handles=" + info.get("active_handles") + " cuda_reuses=" + info.get("cuda_reuses")))
-    sim_args = [
-        sim.sim_arg_scalar(sym("f32"), alpha),
-        sim.sim_arg_slice(sym("f32"), sim.buf_f32_from_list(x_vals)),
-        sim.sim_arg_slice(sym("f32"), sim.buf_f32_from_list(y_vals)),
-        sim.sim_arg_slice(sym("f32"), sim.buf_f32_make(n, 0.0)),
-        sim.sim_arg_scalar(sym("i32"), n)
-    ]
-    sim_res = unwrap("sim-launch", sim.sim_launch(k, [1, 1, 1], sim_args, 100000))
-    sim_out = sim.buf_f32_to_list(head(tail(sim_res)).get("out"))
-    _stop = rt.rt_stop(sess)
-    if (al_num_eq(active, 0) and al_truthy(allclose(rt_out, sim_out, 1.0e-6))):
-        print("GUIDE_06_OK")
-        return 0
-    else:
-        raise RuntimeError("GUIDE_06_FAILED")
+/// Launches a verified custom kernel on CPU or CUDA inside with-ml-epoch and verifies parity.
+/* effects: (!io !fs !fs-ro !net !exec !try !dyn) */
+[[nodiscard]] int64_t main_() {
+  const auto backend_req = pick_backend(al_tail(sys_argv()));
+  const auto rt_bin = unwrap("build-rt", rt::rt_build_daemon(".", nullptr));
+  const auto sess = unwrap("rt-start", rt::rt_start(rt_bin, backend_req));
+  const auto k = unwrap("parse-kernel", gpu::parse_kernel(axpy_kernel()));
+  const auto _verified = unwrap("verify-kernel", gv::verify_kernel(k));
+  const auto kid = unwrap("rt-kernel-load", rt::rt_kernel_load(sess, k));
+  const auto x_vals = sexp(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0);
+  const auto y_vals = sexp(0.5, -1.0, 1.5, -2.0, 2.5, -3.0, 3.5, -4.0);
+  const auto n = 8;
+  const auto alpha = 2.5;
+  const auto rt_out = unwrap(
+    "with-ml-epoch",
+    rt::with_ml_epoch(
+      sess,
+      [&]() -> AlVal {
+        return run_axpy_step_bang(sess, kid, alpha, x_vals, y_vals, n);
+      },
+      [&](auto _res) -> AlVal {
+        return nullptr;
+      }
+    )
+  );
+  const auto info = unwrap("rt-info", rt::rt_info(sess));
+  const auto active = strx::parse_int_strict(al_get(info, "active_handles"));
+  const auto _log = al_print(al_cat("backend=", al_get(info, "backend"), " active_handles=", al_get(info, "active_handles"), " cuda_reuses=", al_get(info, "cuda_reuses")));
+  const auto sim_args = al_list(
+    sim::sim_arg_scalar(al_sym("f32"), alpha),
+    sim::sim_arg_slice(al_sym("f32"), sim::buf_f32_from_list(x_vals)),
+    sim::sim_arg_slice(al_sym("f32"), sim::buf_f32_from_list(y_vals)),
+    sim::sim_arg_slice(al_sym("f32"), sim::buf_f32_make(n, 0.0)),
+    sim::sim_arg_scalar(al_sym("i32"), n)
+  );
+  const auto sim_res = unwrap("sim-launch", sim::sim_launch(k, sexp(1, 1, 1), sim_args, 100000));
+  const auto sim_out = sim::buf_f32_to_list(al_get(al_head(al_tail(sim_res)), "out"));
+  const auto _stop = rt::rt_stop(sess);
+  if (((active == 0) && al_truthy(allclose(rt_out, sim_out, 1.0e-6)))) {
+    (void)(al_print("GUIDE_06_OK"));
+    return 0;
+  } else {
+    throw std::runtime_error(al_str("GUIDE_06_FAILED"));
+  }
+}
 ```
 
 #### Real Observed Output (`guide_06_cuda_gpu.aln`)
@@ -861,6 +915,404 @@ Beyond DDP, ZeRO-1, and 1D TP, `lib/exp/ml/dist.aln` provides two higher-scale s
 
 ---
 
+## Mixed Precision (`bf16`/`f16`), `cublasGemmEx` and FlashAttention-2 (M7a + M7b)
+
+Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end mixed-precision training, Tensor Core GEMM, FlashAttention-2, staged kernel macros, and static PyTree linear donation verification:
+
+- **Pure Mixed Precision (`lib/exp/ml/mixed_precision.aln`)**: `make-bf16-policy` and `make-f16-policy` wrap linear and attention projections (`autocast-linear`, `autocast-causal-sdpa`, `autocast-causal-mha`, `autocast-swiglu`, `autocast-transformer-block`, `autocast-minigpt-forward`, `autocast-minigpt-loss`) in `bf16` or `f16` while keeping `RMSNorm`, `Softmax`, residual accumulations, `CrossEntropy`, and optimizer master weights in `f32`. Dynamic loss scaling (`grad-scaler-init`, `grad-scaler-scale-loss`, `grad-scaler-unscale-grads`, `grad-scaler-has-nonfinite-p`, `grad-scaler-update`) and `mp-adamw-step` handle underflow/overflow purely without mutating global state. On CUDA, mixed-precision GEMMs dispatch through `cublasGemmEx` (`CUDA_R_16BF` / `CUDA_R_16F` inputs with `CUBLAS_COMPUTE_32F` accumulation).
+- **FlashAttention-2 and Tensor Core `mma.sync` / `cp.async` (`lib/exp/ml/flash_attn.aln`)**:
+  - `flash-attn-fwd-kernel` emits a tiled online-softmax FlashAttention-2 forward kernel (`O` and log-sum-exp `L` in `O(N)` memory, supporting causal and non-causal masks).
+  - `flash-attn-bwd-kernel` emits the matching tiled recomputation backward kernel (`dQ`, `dK`, `dV` in `O(N)` memory).
+  - `mma-bf16-gemm-kernel` emits a `16x8x16` BF16 Tensor Core GEMM (`D = A * B + C`) using `cp.async` global-to-shared staging and `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`.
+- **Staged Kernel Macros & AIR-to-PTX Bridge (`lib/exp/ml/defkernel.aln`, `lib/exp/ml/air_ptx.aln`)**:
+  - `defkernel`, `defkernel-checked`, and `defkernel-ptx` eliminate quoted AST boilerplate by validating kernel headers at macro-expansion time and compiling directly through `gpu_fe`, `gpu_verify`, and `ptx_emit`.
+  - `air-routine->gir` and `air-routine->ptx` lower Typed Alien-S / AIR-L `(routine ...)` forms with `(par-for (i start end) ...)` grid-stride loops directly into verified `GirKernel` IR and PTX 7.0/7.8 (`sm_80`/`sm_90`).
+- **Static Nested-PyTree Donation Verification (`lib/exp/ml/pytree_uniq.aln`)**:
+  - Deterministic `pytree-flatten` / `pytree-unflatten` plus `plan-pytree-donation` and the staged `(with-donated-pytree ...)` macro statically and dynamically reject `ERR_DOUBLE_DONATE`, `ERR_ALIAS_LIVE_INPUT`, and `ERR_USE_AFTER_DONATE` before any buffer is overwritten.
+
+Here are verbatim C++20 functions from [`lib/exp/ml/flash_attn.aln`](../lib/exp/ml/flash_attn.aln) rendered via `./build/alien-render --lang cpp --file lib/exp/ml/flash_attn.aln` (the entire 1,335-line rendered file passes `g++ -std=c++20 -fsyntax-only` cleanly):
+
+```cpp
+// Rendered directly via: ./build/alien-render --lang cpp --file lib/exp/ml/flash_attn.aln
+// (C++20 runtime header preamble & full kernel bodies omitted; functions below are verbatim)
+
+/// Computes ceiling division ceil(a / b) for positive integers a, b.
+// local
+[[nodiscard]] int64_t ceil_div(int64_t a, int64_t b) {
+  if ((a <= 0)) {
+    return 1;
+  } else {
+    return ((a + (b - 1)) / b);
+  }
+}
+
+/// Computes the 3D launch grid (grid-x grid-y grid-z) for flash-attn-fwd-kernel.
+[[nodiscard]] std::vector<int64_t> flash_attn_fwd_grid(int64_t bh, int64_t seq_len, int64_t br) {
+  return std::vector<int64_t>{ceil_div(seq_len, br), ((bh <= 0) ? 1 : bh), 1};
+}
+
+/// Computes the 3D launch grid (grid-x grid-y grid-z) for flash-attn-bwd-kernel.
+[[nodiscard]] std::vector<int64_t> flash_attn_bwd_grid(int64_t bh, int64_t seq_len, int64_t bc) {
+  return std::vector<int64_t>{ceil_div(seq_len, bc), ((bh <= 0) ? 1 : bh), 1};
+}
+```
+
+---
+
+## HuggingFace GPT-2, Llama-3/Qwen, BPE, KV-Cache and LoRA (M7c + M8-Llama)
+
+Alien-ML provides zero-Python HuggingFace model loading, tokenization, incremental KV-cached decoding, and LoRA fine-tuning, all using strict `.safetensors` serialization:
+
+- **Byte-Level BPE (`lib/exp/ml/bpe.aln`)**: 100% pure (`--caps none`) GPT-2-style byte-level BPE with 256 raw byte tokens, special-token handling, corpus training (`bpe-train`), priority-ordered encoding with a merge-rank edge cache (`bpe-encode`), and lossless UTF-8 decoding (`bpe-decode`).
+- **HuggingFace GPT-2 (`lib/exp/ml/hf_gpt2.aln`, `examples/ml/gpt2_lora_demo.aln`)**: Canonical HF `.safetensors` load/save with automatic `Conv1D [in, out]` vs `Linear [out, in]` weight handling, full-sequence causal forward/loss (`gpt2-forward`, `gpt2-loss`), and incremental KV-cached generation (`gpt2-prefill`, `gpt2-decode-step`, `gpt2-generate`).
+- **HuggingFace Llama-3 / Qwen (`lib/exp/ml/hf_llama.aln`, `tests/ml/m8_llama_test.aln`)**: Pre-norm `RMSNorm`, Rotary Position Embeddings (RoPE) with `pos_offset`, Grouped-Query Attention (`llama-repeat-kv` + causal mask), SwiGLU MLP (`llama-swiglu`), pre-allocated incremental KV-cache (`llama-kvcache-init`, `llama-prefill`, `llama-decode-step`, `llama-generate`) verified to **`0.0` parity** against full-sequence recompute, and `llama-default-lora-config`.
+- **Pure LoRA Adapters (`lib/exp/ml/lora.aln`)**: Zero-perturbation initialization (scaled Gaussian `A`, exact zero `B`), lazy effective-parameter construction (`lora-apply-params`) so `autograd` differentiates only with respect to adapters while base weights stay frozen, and zero-overhead merging (`lora-merge-into-base`) verified to **`0.0` merge diff** against unmerged adapter forward passes.
+- **Pure Alien Benchmark Runner (`bench/ml/run_bench.aln`)**: Executable Alien (`#!/usr/bin/env alien-run`) orchestrator for the ML benchmark suite (`gemm_f32_256`, `minigpt_step_small`, `fused_rmsnorm_gelu_block`, `gpt2_kv_decode`, `cold_compile_plan`), replacing legacy shell orchestration.
+
+Here is the LoRA training step from [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln) rendered verbatim as Python via `./build/alien-render --lang py --file examples/ml/gpt2_lora_demo.aln`:
+
+```python
+# Rendered directly via: ./build/alien-render --lang py --file examples/ml/gpt2_lora_demo.aln
+# (top boilerplate & helper defs omitted; lora_train_step_bang below is verbatim)
+
+def lora_train_step_bang(sess, cfg, lora_cfg, rt_base, ad_ks, adapters, opt_state, x_ids, y_ids):
+    vg = ag.value_and_grad(
+        (lambda ad: (
+            lambda eff:
+                gpt2.gpt2_loss(cfg, eff, x_ids, y_ids, -100)
+        )(lora.lora_apply_params(rt_base, ad, lora_cfg))),
+        adapters
+    )
+    loss_expr = head(vg)
+    grads = tail(vg)
+    upd = opt.adamw_step(adapters, grads, opt_state, 0.05, 0.9, 0.999, 1.0e-8, 0.0)
+    new_ad = head(upd)
+    new_opt = tail(upd)
+    n = al_len(ad_ks)
+    out_exprs = cons(
+        loss_expr,
+        append(
+            map_vals_by_keys(new_ad, ad_ks),
+            append(
+                map_vals_by_keys(opt.adamstate_m(new_opt), ad_ks),
+                map_vals_by_keys(opt.adamstate_v(new_opt), ad_ks)
+            )
+        )
+    )
+    donate_ts = append(
+        map_vals_by_keys(adapters, ad_ks),
+        append(
+            map_vals_by_keys(opt.adamstate_m(opt_state), ad_ks),
+            map_vals_by_keys(opt.adamstate_v(opt_state), ad_ks)
+        )
+    )
+    realized = assert_ok("ml-run! lora step", xrt.ml_run_bang(sess, out_exprs, donate_ts))
+    loss_t = head(realized)
+    rest1 = tail(realized)
+    ad_ts = list_take(n, rest1)
+    rest2 = list_drop(n, rest1)
+    m_ts = list_take(n, rest2)
+    v_ts = list_drop(n, rest2)
+    loss_val = head(assert_ok("dl loss", xrt.ml_to_host_list_bang(sess, loss_t)))
+    _fl = assert_ok("free loss", rt.rt_free(sess, ten.tensor_rt_handle(loss_t)))
+    ad1 = map_from_keys_vals(ad_ks, ad_ts)
+    opt1 = opt.make_adamstate(
+        opt.adamstate_step(new_opt),
+        map_from_keys_vals(ad_ks, m_ts),
+        map_from_keys_vals(ad_ks, v_ts)
+    )
+    return [loss_val, ad1, opt1]
+```
+
+---
+
+## Certifying Triton-Like Tile GPU DSL (`exp.ml.triton` / `deftile`)
+
+For developers who want Triton's tile-level productivity without LLVM, Python tracing, or silent miscompilations, [`lib/exp/ml/triton.aln`](../lib/exp/ml/triton.aln) provides a pure (`--caps none`) certifying tile-level GPU DSL (`deftile` / `TileSpec`) paired with [`lib/exp/ml/triton_autotune.aln`](../lib/exp/ml/triton_autotune.aln):
+
+### Five Pure Automatic GPU Optimization Passes
+
+`compile-tile-kernel` lowers high-level tile programs (`tl-program-id`, `tl-arange`, masked `tl-load`/`tl-store`, `tl-dot`, `tl-sum`, `tl-max`) into verified `GirKernel` IR and PTX 7.0/7.8 through five pure passes and emits a structured `TileOptReport`:
+
+| Pass | Transformation | Concrete Effect |
+| :--- | :--- | :--- |
+| **Pass 1** | Coalesced lane mapping & masked load/store lowering | Eliminates uncoalesced global accesses and enforces `:mask` / `:other` bounds semantics |
+| **Pass 2** | Shared-memory bank-conflict elimination (`smem-optimal-pad`) | Automatically pads/swizzles `.shared` row strides, collapsing **`16x` / `32x` bank conflicts down to `1x`** |
+| **Pass 3** | 2-stage `cp.async` double-buffered software pipelining | Overlaps next-tile global-to-shared `LDGSTS` loads with current-tile compute |
+| **Pass 4** | Tensor Core `mma.sync.aligned.m16n8k16` & warp `shfl.sync` lowering | Emits real `HMMA` Tensor Core instructions and warp-shuffle reductions |
+| **Pass 5** | Register epilogue fusion | Fuses bias, GELU, SiLU, ReLU, and residual adds directly in registers (zero extra HBM round-trips) |
+
+Here are the bank-conflict padding logic and the built-in `tile_fused_rmsnorm_silu` kernel from [`lib/exp/ml/triton.aln`](../lib/exp/ml/triton.aln), rendered verbatim as C++20 via `./build/alien-render --lang cpp --file lib/exp/ml/triton.aln`:
+
+```cpp
+// Rendered directly via: ./build/alien-render --lang cpp --file lib/exp/ml/triton.aln
+// (C++20 runtime header preamble & helper defs omitted; functions below are verbatim)
+
+/// Returns the static 32-bank conflict degree gcd(stride * words_per_elem, 32).
+[[nodiscard]] int64_t smem_bank_conflict_degree(int64_t stride, AlSym elem_ty) {
+  const auto bytes = max_i64(4, ir::ty_bytes(elem_ty));
+  const auto words = max_i64(1, (bytes / 4));
+  const auto word_stride = (max_i64(1, stride) * words);
+  return gcd_i64(word_stride, 32);
+}
+
+/// Computes the swizzle/+1 padding applied to a shared-memory row stride.
+[[nodiscard]] int64_t smem_optimal_pad(int64_t stride, AlSym elem_ty, int64_t requested_pad) {
+  const auto min_gcd = smem_min_bank_degree(elem_ty);
+  if ((requested_pad <= 0)) {
+    return 0;
+  } else if ((smem_bank_conflict_degree(stride, elem_ty) <= min_gcd)) {
+    return 0;
+  } else {
+    return find_conflict_free_pad(stride, elem_ty, requested_pad, 32, min_gcd);
+  }
+}
+
+/// Built-in TileSpec for fused row-wise RMSNorm + SwiGLU/SiLU gate using tl-sum warp reduction.
+[[nodiscard]] TileSpec tile_fused_rmsnorm_silu() {
+  return make_tile_spec_from_ast(
+    al_sym("tile-fused-rmsnorm-silu"),
+    sexp(
+      sexp(al_sym("x"), sexp(al_sym("slice"), al_sym("f32"), al_sym("global"))),
+      sexp(al_sym("w"), sexp(al_sym("slice"), al_sym("f32"), al_sym("global"))),
+      sexp(al_sym("gate"), sexp(al_sym("slice"), al_sym("f32"), al_sym("global"))),
+      sexp(
+        al_sym("out"),
+        sexp(al_sym("slice"), al_sym("f32"), al_sym("global"), al_sym("mut"))
+      ),
+      sexp(al_sym("rows"), al_sym("i32")),
+      sexp(al_sym("cols"), al_sym("i32")),
+      sexp(al_sym("eps"), al_sym("f32"))
+    ),
+    sexp(al_sym("block_n")),
+    sexp(
+      sexp(
+        al_sym("tl-let"),
+        sexp(
+          sexp(al_sym("row"), sexp(al_sym("tl-program-id"), 0)),
+          sexp(al_sym("offs"), sexp(al_sym("tl-arange"), 0, al_sym("block_n"))),
+          sexp(
+            al_sym("x-tile"),
+            sexp(
+              al_sym("tl-load"),
+              al_sym("x"),
+              sexp(al_sym("row"), al_sym("offs")),
+              al_sym(":mask"),
+              sexp(al_sym("<"), al_sym("offs"), al_sym("cols")),
+              al_sym(":other"),
+              0.0
+            )
+          ),
+          sexp(
+            al_sym("w-tile"),
+            sexp(
+              al_sym("tl-load"),
+              al_sym("w"),
+              sexp(al_sym("offs")),
+              al_sym(":mask"),
+              sexp(al_sym("<"), al_sym("offs"), al_sym("cols")),
+              al_sym(":other"),
+              0.0
+            )
+          ),
+          sexp(
+            al_sym("g-tile"),
+            sexp(
+              al_sym("tl-load"),
+              al_sym("gate"),
+              sexp(al_sym("row"), al_sym("offs")),
+              al_sym(":mask"),
+              sexp(al_sym("<"), al_sym("offs"), al_sym("cols")),
+              al_sym(":other"),
+              0.0
+            )
+          ),
+          sexp(al_sym("sq"), sexp(al_sym("tl-mul"), al_sym("x-tile"), al_sym("x-tile"))),
+          sexp(al_sym("sum-sq"), sexp(al_sym("tl-sum"), al_sym("sq"), al_sym(":axis"), 0)),
+          sexp(al_sym("mean-sq"), sexp(al_sym("tl-div"), al_sym("sum-sq"), al_sym("cols"))),
+          sexp(
+            al_sym("inv-rms"),
+            sexp(al_sym("tl-rsqrt"), sexp(al_sym("tl-add"), al_sym("mean-sq"), al_sym("eps")))
+          ),
+          sexp(
+            al_sym("normed"),
+            sexp(
+              al_sym("tl-mul"),
+              sexp(al_sym("tl-mul"), al_sym("x-tile"), al_sym("inv-rms")),
+              al_sym("w-tile")
+            )
+          ),
+          sexp(
+            al_sym("gated"),
+            sexp(al_sym("tl-mul"), sexp(al_sym("tl-silu"), al_sym("normed")), al_sym("g-tile"))
+          )
+        ),
+        sexp(
+          al_sym("tl-store"),
+          al_sym("out"),
+          sexp(al_sym("row"), al_sym("offs")),
+          al_sym("gated"),
+          al_sym(":mask"),
+          sexp(al_sym("<"), al_sym("offs"), al_sym("cols"))
+        )
+      )
+    )
+  );
+}
+```
+
+### Built-In 3-Way Translation Validation & Real `ptxas`/`nvdisasm` Auto-Tuning
+
+- **3-Way Translation Validation (`verify-tile-opt-equiv`)**: Every optimized `TileSpec` is checked against its unoptimized baseline across **`simt_sim == ptx_interp == cpu_emit`** (verified in [`tests/ml/m8_triton_dsl_test.aln`](../tests/ml/m8_triton_dsl_test.aln) on `tile-fused-matmul-epilogue` with aligned, non-aligned `13x11x20`, and BF16 Tensor Core MMA configs, `tile-fused-rmsnorm-silu`, `tile-softmax-online`, and causal/non-causal `tile-flash-attn-fwd`).
+- **Real CUDA 13.3 `ptxas -v` / `nvdisasm` Occupancy Auto-Tuner (`lib/exp/ml/triton_autotune.aln`)**: Compiles candidate `TileOptConfig` grids to real `sm_80` (A100) and `sm_90` (H100) cubins, parses `ptxas --verbose` register/smem/spill counts and `nvdisasm` SASS instruction histograms, filters out register spills and bank conflicts, and ranks candidates by analytical SM occupancy and arithmetic intensity. On `sm_80` and `sm_90`, the winning Tensor Core matmul candidate achieves **100% occupancy, 0 register spills, `HMMA=1`, and `LDGSTS=4`**.
+
+---
+
+## M8 Full-Stack Verifiability and Turnkey Proof Certificates
+
+Milestone M8 elevates Alien-ML from unit-tested to **machine-checked end-to-end**, combining Lean 4 kernel proofs, static 32-bank SMEM analysis, 4-way differential fuzzing, fusion translation validation, exhaustive finite-difference gradchecks, and sanitizer/DST runtime hardening.
+
+### 123 Lean 4 `0 sorry` Theorems Across 5 Pure `--caps none` Modules
+
+| Formal Module (`--caps none`) | Lean 4 Theorems (`0 sorry`) | Invariants Proven |
+| :--- | :---: | :--- |
+| [`lib/exp/ml/shape.aln`](../lib/exp/ml/shape.aln) | `21` | Broadcast compatibility, checked element counts, strided offset bounds, FlashAttention tile counts, KV-cache position bounds |
+| [`lib/exp/ml/verify_num.aln`](../lib/exp/ml/verify_num.aln) | `40` | IEEE-754 `f32`/`f16`/`bf16` pack/unpack round-trips, Philox counter advance, dynamic `GradScaler` clamp/grow/backoff bounds |
+| [`lib/exp/ml/verify_pytree.aln`](../lib/exp/ml/verify_pytree.aln) | `20` | Linear donation ownership, duplicate-donate rejection, live-input aliasing rejection, post-consume use rejection |
+| [`lib/exp/ml/verify_gpu.aln`](../lib/exp/ml/verify_gpu.aln) | `17` | Uniform barrier depth (`div-depth == 0`), `cp.async` commit/wait-group accounting, shared-memory bounds, exact 32-bank conflict degree |
+| [`lib/exp/ml/verify_fusion_laws.aln`](../lib/exp/ml/verify_fusion_laws.aln) | `25` | Algebraic fusion rewrite soundness laws certified both in Lean 4 and by `./build/alien-verify --equiv-orig` |
+| **Total** | **`123` (`0 sorry`)** | **`1,066` native VCs, `811` kernel certificates** |
+
+### 32-Bank Static Shared-Memory Analyzer (`gpu_bank_check.aln` & `verify_gpu.aln`)
+
+[`lib/exp/ml/gpu_bank_check.aln`](../lib/exp/ml/gpu_bank_check.aln) evaluates `GirKernel` shared-memory index expressions over both sound integer intervals (for static OOB detection) and 32-lane warp traces (for exact 32-bank conflict degree), while verifying `cp.async` drain and uniform barrier invariants backed by the Lean 4 theorems in [`lib/exp/ml/verify_gpu.aln`](../lib/exp/ml/verify_gpu.aln).
+
+Here are the core barrier, `cp.async`, and 32-bank conflict contracts from [`lib/exp/ml/verify_gpu.aln`](../lib/exp/ml/verify_gpu.aln) rendered verbatim as C++20 via `./build/alien-render --lang cpp --file lib/exp/ml/verify_gpu.aln`:
+
+```cpp
+// Rendered directly via: ./build/alien-render --lang cpp --file lib/exp/ml/verify_gpu.aln
+// (C++20 runtime header preamble omitted; functions below are verbatim)
+
+/// Verify that sync-threads occurs at uniform control-flow depth (div-depth == 0).
+[[nodiscard]] int64_t bar_uniform_depth_safe(int64_t div_depth) {
+  al_assert((div_depth >= 0), "requires");
+  const auto result = [&]() -> int64_t {
+    if ((div_depth == 0)) {
+      return 1;
+    } else {
+      return 0;
+    }
+  }();
+  al_assert(((result >= 0) &&
+  (result <= 1) &&
+  ((result == 0) || (div_depth == 0)) &&
+  ((result == 1) || (div_depth > 0))), "ensures");
+  return result;
+}
+
+/// Model cp.async.wait_group wait-n, bounding remaining committed groups to min(committed, wait-n).
+[[nodiscard]] int64_t cp_async_wait(int64_t committed, int64_t wait_n) {
+  al_assert(((committed >= 0) && (wait_n >= 0)), "requires");
+  const auto result = [&]() -> int64_t {
+    if ((committed < wait_n)) {
+      return committed;
+    } else {
+      return wait_n;
+    }
+  }();
+  al_assert(((result >= 0) &&
+  (result <= committed) &&
+  (result <= wait_n)), "ensures");
+  return result;
+}
+
+/// Map any non-negative shared-memory byte address to its 32-bank index ((byte-addr / 4) mod 32) in [0, 31].
+[[nodiscard]] int64_t warp_bank_index(int64_t byte_addr) {
+  al_assert((byte_addr >= 0), "requires");
+  const auto result = ((byte_addr / 4) % 32);
+  al_assert(((result >= 0) && (result <= 31)), "ensures");
+  return result;
+}
+
+/// Compute exact 32-bank conflict degree in [1, 32] for a constant 32-bit word stride across a 32-lane warp.
+[[nodiscard]] int64_t bank_stride_degree(int64_t stride) {
+  al_assert((stride >= 0), "requires");
+  const auto result = [&]() -> int64_t {
+    if (((stride % 32) == 0)) {
+      return 32;
+    } else if (((stride % 16) == 0)) {
+      return 16;
+    } else if (((stride % 8) == 0)) {
+      return 8;
+    } else if (((stride % 4) == 0)) {
+      return 4;
+    } else if (((stride % 2) == 0)) {
+      return 2;
+    } else {
+      return 1;
+    }
+  }();
+  al_assert(((result >= 1) && (result <= 32)), "ensures");
+  return result;
+}
+```
+
+### Differential Fuzzing, Fusion TV, Autograd Gradcheck & Runtime Hardening
+
+| Verification Suite | Test File | Coverage |
+| :--- | :--- | :--- |
+| **Formal Proofs & Exhaustive Bit-Exact Formats** | [`tests/ml/m8_formal_proofs_test.aln`](../tests/ml/m8_formal_proofs_test.aln) | All 5 Lean 4 modules (`123` theorems, `0 sorry`), `gpu_bank_check` on real kernels, plus **exhaustive `65,536` `f16` + `65,536` `bf16`** bit-for-bit parity against C11 `ext/ml/rt_common.h` |
+| **4-Way GPU-IR Differential Fuzzer** | [`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln) | **26 diverse `GirKernel`s** verified 4 ways: `simt_sim == ptx_interp == cpu_emit == ptxas` |
+| **Certified Fusion Translation Validation** | [`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln) | **20 fusion DAGs** checked fused vs eager + `./build/alien-verify --equiv-orig` kernel-certified rewrite pairs |
+| **Exhaustive Autograd Gradcheck** | [`tests/ml/m8_diff_verify_test.aln`](../tests/ml/m8_diff_verify_test.aln) | **33-op** central finite-difference gradcheck spanning `ops`, `nn`, `flash_attn` backward, `lora`, and `mixed_precision` |
+| **Runtime & Distributed Hardening** | [`tests/ml/m8_rt_hardening_test.aln`](../tests/ml/m8_rt_hardening_test.aln) | **TSan** + **ASan/UBSan**, **65 hostile wire-protocol** rejection tests, **36 malformed `.safetensors`** rejection tests, and distributed deterministic simulation testing (**DST**) |
+
+Generate a signed, machine-readable JSON verification certificate in one command:
+
+```bash
+./tests/ml/run_ml_tests.aln verify --cert /tmp/ml_verify_cert.json
+```
+
+---
+
+## Performance Engineering and Measured Benchmarks (Perf Swarm R1 + RecSys/M7R2)
+
+Across Perf Swarm Round 1 (`9e480be`), M7R2 (`aaebe95`), and the M9 RecSys stack (`568e3b3`), Alien-ML's C11 CPU runtime (`ext/ml/rt_ops.h`, `ext/ml/alien_ml_rt.c`) and compiler passes (`lib/exp/ml/{cpu_emit,bpe,flash_attn,fuse,runtime}.aln`) received AVX-512F and AVX2/F16C microkernels, inline batched RPC, fast strided copies, vectorized fusion codegen, and byte-preserving `CONCAT2` KV-cache updates.
+
+### Measured CPU Benchmarks (`devvm49050`, AMD EPYC Genoa AVX-512F)
+
+| Workload | Metric | Measured Alien-ML Result | Notes |
+| :--- | :--- | :---: | :--- |
+| `gemm_f32_256` (single `256x256`) | Median latency (Throughput) | **`0.337 ms`** (`99.52 GF/s`) | AVX-512F blocked microkernel |
+| `gemm_f32_256` (batch `8x256x256`) | Median latency (Throughput) | **`1.328 ms`** (`202.14-233.0 GF/s`) | Beats 8-thread PyTorch MKL |
+| `minigpt_step_small` (fwd+bwd+AdamW) | Latency (Tokens/s) | **`10.3-15.9 ms/step`** (`~4,011 tok/s`) | Matches 8-thread PyTorch MKL at **~73x less RSS** |
+| `gpt2_kv_decode` (16-tok KV-cache) | Latency (Tokens/s) | **`1.64 ms/tok`** (`609.7 tok/s`) | Incremental KV-cache with `CONCAT2` |
+| `fused_rmsnorm_gelu_blk` | Median latency | **`0.268 ms`** | Vectorized C11 fused kernel |
+
+Additional verified speedups and workloads landed in M7R2 and M9 RecSys:
+- **AVX2/F16C Mixed-Precision & Decode Kernels (`ext/ml/rt_ops.h`)**: `-88.3%` FP16 GEMM, `-74.3%` BF16 GEMM, `-76.6%` FP32 decode projection, and `-93.9%` scalar broadcast latency, while preserving exhaustive bit-exact `f16`/`bf16` parity.
+- **Compiler & Tokenizer Optimizations**: `-57.4%` BPE encoding latency via merge-rank edge caching (`lib/exp/ml/bpe.aln`) and `-21.5%` FlashAttention-2 forward time via clipped tile bounds (`lib/exp/ml/flash_attn.aln`).
+- **RecSys & DLRM Stack (`lib/exp/ml/recsys.aln`, `examples/ml/train_dlrm.aln`, `tests/ml/m9_recsys_dlrm_test.aln`)**: Variable-length jagged `EmbeddingBag` / `EmbeddingBagCollection` with reverse-mode AD, numerically stable `BCEWithLogitsLoss`, Normalized Entropy (NE), Low-Rank DCN, `RowWiseAdagrad`, `Adagrad`, coupled-L2 `Adam`, DLRM, Two-Tower ESR, and a verified Alien-S-GPU `EmbeddingBag` PTX kernel.
+
+Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runner:
+
+```bash
+./bench/ml/run_bench.aln --backend auto --iters 20 --warmup 5
+```
+
+---
+
+## Preview: M9 Full-Stack Inference and Closed-Loop RLVR
+
+The approved **M9 (`exp.ml.infer`)** architecture extends Alien-ML into a unified, formally verified LLM serving and post-training binary with zero Python and zero serialization between training and serving. Full specification and design details live in [`docs/EXP-ML-INFER.md`](EXP-ML-INFER.md):
+
+- **Zero-Serialization Shared-Slot Live Train <-> Serve**: Trainer (`autograd`/`optim`/`lora`) and inference engine (`infer_engine`) share root-epoch-pinned (`EPOCH_KEEP`) tensor handles via generation-stamped `WeightSnapshot` and `AdapterSnapshot` descriptors, eliminating `.safetensors` disk round-trips and mid-stream weight tearing.
+- **Formally Verified PagedAttention & Quantized Decode**: Pure `--caps none` 2-phase block table + leaf-only LRU radix prefix cache (`kv_pager.aln`), `q8_0` / `q8_vnni` (`vpdpbusd`) / `q4_g32/64/128` quantized GEMM, ragged `PAGED_ATTN`, and certified `deftile` PTX kernels (`tile-q4-gemv`, `tile-q8-gemv`, `tile-paged-attn-decode`).
+- **Multi-Tenant Zero-Copy LoRA Hot-Swapping & Closed-Loop Online RLVR/GRPO**: Single-binary prefill-once + `pager-fork-seq` copy-on-write rollouts, bounded `--caps none` deterministic grading, GRPO with Schulman `k3` KL against the frozen base policy, and live adapter publishing over `lib/acr_http.aln` OpenAI-compatible SSE endpoints.
+- **34 Planned Lean 4 `0 sorry` Serving Theorems**: `verify_paged_kv.aln` (18 theorems covering block/slot bounds, GQA mapping, CoW exclusivity, conservation, and fork/truncation deltas) and `verify_infer.aln` (16 theorems covering Q8/Q4 packing bounds, VNNI chunk overflow safety, speculative cursor conservation, and grammar/sampling invariants).
+
+---
+
 ## Turnkey NVIDIA GPU Runbook (`sm_80+`)
 
 ### Hardware-Certification Boundary (Read First)
@@ -888,9 +1340,10 @@ command -v ptxas && ptxas --version
 # 2. Build Alien toolchain (if not already built)
 make all
 
-# 3. Run the CUDA/GPU ML test suite (and optionally the full ML test suite)
+# 3. Run the CUDA/GPU ML test suite, full ML suite, or turnkey M8 proof certificate
 ./tests/ml/run_ml_tests.aln cuda
 ./tests/ml/run_ml_tests.aln all
+./tests/ml/run_ml_tests.aln verify --cert /tmp/ml_verify_cert.json
 
 # 4. Run a custom Alien-S-GPU kernel on physical CUDA silicon
 ./build/alien -O1 --lib-dir lib --file examples/ml/guide/guide_06_cuda_gpu.aln \
@@ -937,12 +1390,13 @@ Useful runtime environment knobs:
 ## Module Map & Further Reading
 
 - **Full Architecture & Design Spec**: [`docs/EXP-ML.md`](EXP-ML.md)
+- **M9 Inference & Closed-Loop RLVR Design Spec**: [`docs/EXP-ML-INFER.md`](EXP-ML-INFER.md)
 - **Guide Examples**: [`examples/ml/guide/`](../examples/ml/guide/) (`guide_01_minigpt.aln` .. `guide_06_cuda_gpu.aln`)
-- **End-to-End Showcases**: [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln)
-- **Standalone Test Runner**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln)
+- **End-to-End Showcases**: [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln)
+- **Standalone Test & Benchmark Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln)
 - **Library Modules (`lib/exp/ml/`)**:
-  - Numeric substrate: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`
-  - Alien-S-GPU & backends: `gpu_ir.aln`, `gpu_fe.aln`, `gpu_verify.aln`, `simt_sim.aln`, `ptx_emit.aln`, `ptx_parse.aln`, `ptx_interp.aln`, `cpu_emit.aln`, `cuda_ops.aln`, `kernels.aln`
+  - Numeric substrate & formal proofs: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`, `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`
+  - Alien-S-GPU, Triton-like DSL & backends: `gpu_ir.aln`, `gpu_fe.aln`, `gpu_verify.aln`, `gpu_bank_check.aln`, `defkernel.aln`, `air_ptx.aln`, `flash_attn.aln`, `triton.aln`, `triton_autotune.aln`, `simt_sim.aln`, `ptx_emit.aln`, `ptx_parse.aln`, `ptx_interp.aln`, `cpu_emit.aln`, `cuda_ops.aln`, `kernels.aln`
   - Runtime bridge: `runtime.aln`, `exec_rt.aln` + C11 daemon [`ext/ml/alien_ml_rt.c`](../ext/ml/alien_ml_rt.c)
-  - Tensors, AD & fusion: `shape.aln`, `tensor.aln`, `ops.aln`, `autograd.aln`, `graph.aln`, `fuse.aln`, `fuse_rt.aln`
-  - Models, optimizers, checkpoints & distributed: `nn.aln`, `optim.aln`, `ckpt.aln`, `dist.aln`
+  - Tensors, AD, donation & fusion: `tensor.aln`, `ops.aln`, `autograd.aln`, `pytree_uniq.aln`, `graph.aln`, `fuse.aln`, `fuse_rt.aln`
+  - Models, mixed precision, RecSys, checkpoints & distributed: `nn.aln`, `optim.aln`, `mixed_precision.aln`, `bpe.aln`, `hf_gpt2.aln`, `hf_llama.aln`, `lora.aln`, `recsys.aln`, `ckpt.aln`, `dist.aln`
