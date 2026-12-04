@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 506 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 509 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7972,10 +7972,12 @@ pub fn xa_air_opt_gvn_in_edge(state: Val, bname: Val) -> Val {
             if nkey.is_none() {
                 av1
             } else {
+                let ndef = av[0].get(nkey);
+                let origin = (if ndef.is_none() { def } else { ndef });
                 xa_air_opt_pmap_put(av1, concat("?", nkey), vec![
-                    head(def),
-                    nth(1, def),
-                    nth(2, def),
+                    head(origin),
+                    nth(1, origin),
+                    nth(2, origin),
                     (if al_eq(truth, sym("true")) { sym("false") } else { sym("true") })
                 ])
             }
@@ -10491,24 +10493,15 @@ pub fn xa_air_opt_l_fd_count_want(blocks: Val, b: Val, nb: Val, want: Val, um: V
     }
 }
 
-/// Counts SSA var uses inside a single block (instructions and terminator).
-pub fn xa_air_opt_l_fd_blk_uses(blk: Val) -> Val {
+/// Counts only candidate join definitions used by an arm; unrelated SSA values need no counts.
+pub fn xa_air_opt_l_fd_blk_uses(blk: Val, want: Val) -> Val {
     let insts = xa_air_blk_insts(blk);
-    let u1 = xa_air_opt_l_fd_blk_inst_uses(insts, 0, insts.len(), HashMap::new());
+    let u1 = xa_air_opt_l_fd_count_want_insts(insts, 0, insts.len(), want, HashMap::new());
     let term = xa_air_blk_term(blk);
     if term.is_none() {
         u1
     } else {
-        xa_air_opt_l_fd_use_ops(xa_air_term_args(term), None, u1)
-    }
-}
-
-/// Helper accumulating SSA var uses across a block's instructions.
-pub fn xa_air_opt_l_fd_blk_inst_uses(insts: Val, i: Val, n: Val, um: Val) -> Val {
-    if (i >= n) {
-        um
-    } else {
-        xa_air_opt_l_fd_blk_inst_uses(insts, al_wrap((i + 1)), n, xa_air_opt_l_fd_use_ops(xa_air_inst_args(al_vec_ref(insts, i)), None, um))
+        xa_air_opt_l_fd_use_ops(xa_air_term_args(term), want, u1)
     }
 }
 
@@ -10765,7 +10758,12 @@ pub fn xa_air_opt_l_fd_fuse_from(p: Val, c1: Val, h1: Val, c1b: Val, blocks: Val
                                 al_truthy(xa_air_opt_l_fd_all_vars_p(tail(j1b)))))))) {
                     vec![blks_m, dead_m, fused]
                 } else {
-                    let sp = xa_air_opt_l_fd_split_j1(j1i, 0, j1i.len(), c2, um, xa_air_opt_l_fd_blk_uses(bh2), xa_air_opt_l_fd_blk_uses(bc2), None, None);
+                    let ni = j1i.len();
+                    let sp = if (ni == 0) {
+                        cons(None, None)
+                    } else {
+                        xa_air_opt_l_fd_split_j1(j1i, 0, ni, c2, um, xa_air_opt_l_fd_blk_uses(bh2, um), xa_air_opt_l_fd_blk_uses(bc2, um), None, None)
+                    };
                     if sp.is_none() {
                         vec![blks_m, dead_m, fused]
                     } else {
@@ -10885,7 +10883,11 @@ pub fn xa_air_opt_l_fuse_diamonds_core(blocks: Val, blkidx: Val, has_hnd: Val, h
         if tail(wr).is_none() {
             cons(blocks, None)
         } else {
-            let um = xa_air_opt_l_fd_count_want(blocks, 0, nb, want, HashMap::new());
+            let um = if (want.len() == 0) {
+                HashMap::new()
+            } else {
+                xa_air_opt_l_fd_count_want(blocks, 0, nb, want, HashMap::new())
+            };
             let lr = xa_air_opt_l_fd_loop(blocks, 0, nb, blkidx, ic, um, eq_m, HashMap::new(), HashMap::new(), None);
             if tail(lr).is_none() {
                 cons(blocks, None)
@@ -11364,6 +11366,182 @@ pub fn xa_air_opt_st_dce_vector_p() -> Val {
     )
 }
 
+/// Check every current shortcut member against the authoritative effects/flags, not the optimized path itself.
+pub fn xa_air_opt_st_shortcuts_p(ops: Val) -> Val {
+    if ops.is_none() {
+        true
+    } else {
+        let op = head(ops);
+        let info = xa_air_op_info(op);
+        let pure = xa_air_opt_dce_pure_fast_p(op);
+        if (!info.is_none()) {
+            if al_truthy(xa_air_opt_gvn_nonbarrier_fast_p(op)) {
+                if (!(al_truthy(xa_air_opt_gvn_barrier_p(op, vec![sym("test-metadata")])))) {
+                    if ((!al_truthy(pure)) ||
+                            ((nth(4, info) == 0) && (nth(5, info) == 0) && (!al_truthy(xa_air_opt_protected_op_p(op))))) {
+                        xa_air_opt_st_shortcuts_p(tail(ops))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Ensure shortcut opcodes keep their metadata contracts, including purity for the DCE subset.
+pub fn xa_air_opt_st_op_shortcuts_p() -> Val {
+    xa_air_opt_st_shortcuts_p(vec![
+        "h.const",
+        "h.car",
+        "h.cdr",
+        "h.eq",
+        "h.fx.add",
+        "h.fx.sub",
+        "h.fx.mul",
+        "h.fx.and",
+        "h.fx.or",
+        "h.fx.xor",
+        "h.fx.shl",
+        "h.fx.shr",
+        "h.fx.eq",
+        "h.fx.lt",
+        "h.fx.gt",
+        "h.fx.le",
+        "h.fx.ge",
+        "h.is",
+        "h.null?",
+        "h.refine",
+        "h.str.len",
+        "h.str.byte",
+        "h.vec.len",
+        "h.vec.ref",
+        "l.add",
+        "l.and",
+        "l.add.ovf",
+        "l.eq",
+        "l.fix.word",
+        "l.fadd",
+        "l.fsub",
+        "l.fmul",
+        "l.fdiv",
+        "l.fsqrt",
+        "l.fma",
+        "l.fcmp",
+        "l.gt",
+        "l.ge",
+        "l.load",
+        "l.loadx",
+        "l.load.imm",
+        "l.lt",
+        "l.le",
+        "l.mul",
+        "l.mul.ovf",
+        "l.ne",
+        "l.neg",
+        "l.not",
+        "l.or",
+        "l.sub",
+        "l.sub.ovf",
+        "l.shl",
+        "l.shr",
+        "l.sar",
+        "l.select",
+        "l.sext",
+        "l.tag",
+        "l.tc.load",
+        "l.ult",
+        "l.ule",
+        "l.ugt",
+        "l.uge",
+        "l.val.bits",
+        "l.xor",
+        "l.zext"
+    ])
+}
+
+/// Exercise GVN's own branch fold, not the later jump threader, on both edges and at their merge.
+pub fn xa_air_opt_st_gvn_precomputed_complement_p() -> Val {
+    let lt = "h.fxcmp.lt:vi:x:0";
+    let ge = "h.fxcmp.ge:vi:x:0";
+    let av = xa_air_opt_pmap_add(xa_air_opt_pmap_add(xa_air_opt_pmap_empty(), lt, vec!["lt", "b1", None]), ge, vec!["ge", "b1", None]);
+    let state = cons(av, vec![lt, "taken", "untaken"]);
+    let tests = HashMap::from([("lt", lt), ("ge", ge)]);
+    let term = xa_air_mk_term(
+        "br",
+        vec![
+            vec![sym("var"), "ge"],
+            vec![sym("blk-ref"), "yes", vec![vec![sym("var"), "x"]]],
+            vec![sym("blk-ref"), "no", vec![vec![sym("var"), "y"]]]
+        ],
+        None,
+        None
+    );
+    let yes = xa_air_opt_gvn_in_edge(state, "untaken");
+    let no = xa_air_opt_gvn_in_edge(state, "taken");
+    let jyes = xa_air_opt_gvn_term(term, yes, tests);
+    let jno = xa_air_opt_gvn_term(term, no, tests);
+    (
+        (xa_air_term_op(jyes) == "jump") &&
+        (
+            (xa_air_term_args(jyes) == vec![vec![sym("blk-ref"), "yes", vec![vec![sym("var"), "x"]]]]) &&
+            (
+                (xa_air_term_op(jno) == "jump") &&
+                (
+                    (xa_air_term_args(jno) == vec![vec![sym("blk-ref"), "no", vec![vec![sym("var"), "y"]]]]) &&
+                    al_eq(term, xa_air_opt_gvn_term(term, xa_air_opt_pmap_inter(yes, no), tests))
+                )
+            )
+        )
+    )
+}
+
+/// Verify that two successive fusions keep all three joins' edge values in SSA order.
+pub fn xa_air_opt_st_fd_chain_p() -> Val {
+    let src = concat("(air-module fd_chain\n", "  (func f ((test b1) (x i64) (y i64)) -> (i64)\n", "    (block entry ((test b1) (x i64) (y i64)) (br test h1 c1))\n", "    (block h1 () (jump j1 x))\n", "    (block c1 () (jump j1 y))\n", "    (block j1 ((a i64)) (br test h2 c2))\n", "    (block h2 () (= (xh i64) (l.add a x)) (jump j2 xh))\n", "    (block c2 () (= (yc i64) (l.sub a x)) (jump j2 yc))\n", "    (block j2 ((b i64)) (br test h3 c3))\n", "    (block h3 () (= (rh i64) (l.add a b)) (jump j3 rh))\n", "    (block c3 () (= (rc i64) (l.sub a b)) (jump j3 rc))\n", "    (block j3 ((r i64)) (= (s i64) (l.add a b)) (= (v i64) (l.add s r)) (ret v))))");
+    let pr = xa_air_parse_str(src);
+    let m = (if al_truthy(xa_air_err_p(pr)) { None } else { tail(pr) });
+    let fn_ = (if m.is_none() { None } else { xa_air_opt_st_find_fn(m, "f") });
+    if al_truthy(fn_) {
+        if al_truthy(head(xa_air_verify_mod(m))) {
+            {
+                let idx = xa_air_fn_blkidx(fn_);
+                let fd = xa_air_opt_l_fuse_diamonds_core(xa_air_fn_blocks(fn_), idx, None, None);
+                let p = xa_air_opt_prune_unreachable_core(head(fd), idx);
+                let f = xa_air_opt_rebuild_fn(fn_, nth(0, p));
+                let j = xa_air_fn_blkidx(f).get("j3");
+                if al_truthy(tail(fd)) {
+                    if (xa_air_fn_blocks(f).len() == 4) {
+                        if (!j.is_none()) {
+                            if (xa_air_blk_params(al_vec_ref(xa_air_fn_blocks(f), j)) == vec![vec!["a", "i64", None], vec!["b", "i64", None], vec!["r", "i64", None]]) {
+                                head(xa_air_verify_mod(xa_air_mk_mod("fd_chain", None, vec![f], None)))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// End-to-end optimizer self-test suite verifying AIR-H (facts, check elision, catch isolation, subkinds, cfold,
 /// inlining/caps), AIR-L (strength reduction, div/rem, tag0, f64 box forwarding, jump threading, coalescing), and H->L.
 pub fn xa_air_opt_selftest() -> Val {
@@ -11478,6 +11656,9 @@ pub fn xa_air_opt_selftest() -> Val {
     let fn_eff_unpriv = (if al_truthy(xa_air_err_p(eff_o)) { None } else { xa_air_opt_st_find_fn(tail(eff_o), "f") });
     let checks = vec![
         xa_air_opt_st_check(xa_air_opt_st_dce_vector_p(), "dce-vector-reuse"),
+        xa_air_opt_st_check(xa_air_opt_st_op_shortcuts_p(), "op-shortcuts-match-metadata"),
+        xa_air_opt_st_check(xa_air_opt_st_gvn_precomputed_complement_p(), "h-gvn-precomputed-complement"),
+        xa_air_opt_st_check(xa_air_opt_st_fd_chain_p(), "l-fuse-diamond-chain"),
         xa_air_opt_st_check((!head(hver).is_none()), "h-verify"),
         xa_air_opt_st_check(((!fn_hf.is_none()) && (xa_air_opt_st_count_op(fn_hf, "h.check") == 0)), "h-check-elided"),
         xa_air_opt_st_check(((!fn_hf.is_none()) && (xa_air_fn_blocks(fn_hf).len() == 3)), "h-dead-blk-pruned"),
