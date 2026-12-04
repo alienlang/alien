@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -555,7 +555,7 @@ def xa_std_tok_loop(s: str, idx: int, n: int, msg: str) -> tuple[str, Any]:
             return xa_std_tok_loop(s, xa_std_scan_atom(s, next, n), n, msg)
 
 # Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
-def xa_std_all_digits(s, idx, n):
+def xa_std_all_digits(s: str, idx: int, n: int) -> bool:
     if (idx >= n):
         return True
     else:
@@ -566,16 +566,13 @@ def xa_std_all_digits(s, idx, n):
             return xa_std_all_digits(s, al_wrap((idx + 1)), n)
 
 # Recognizes base-10 integer literals (optional leading '-' followed by one or more digits).
-def xa_std_is_int_str(s):
+def xa_std_is_int_str(s: str) -> bool:
     n = al_len(s)
-    if al_equal(n, 0):
-        return None
-    else:
-        c0 = char_code(string_ref(s, 0))
-        if (al_equal(c0, 45) and (n > 1)):
-            return xa_std_all_digits(s, 1, n)
-        else:
-            return xa_std_all_digits(s, 0, n)
+    return (
+        xa_std_all_digits(s, (1 if ((n > 1) and al_num_eq(al_at(s, 0), 45)) else 0), n)
+        if (n > 0)
+        else None
+    )
 
 # ---- f64 literal syntax ----
 # An atom token is an f64 literal iff it is  [+-]? DIGITS ( "." DIGITS )? ( [eE] [+-]? DIGITS )?  with at least one of
@@ -1140,13 +1137,27 @@ def xa_std_jx_ascii(s, i, c):
     else:
         return al_sub(s, i, al_wrap((i + 1)))
 
-# Walks string bytes, preserving valid multi-byte UTF-8 verbatim and escaping control or invalid bytes as \u00xx.
+# Scans a run of ordinary ASCII for the compiler's JSON writer, outside the embedded stdlib interface.
+def xa_json_ascii_end(s: str, i: int, n: int) -> int:
+    if (i >= n):
+        return i
+    else:
+        c = al_at(s, i)
+        if ((c < 32) or (c >= 128) or al_num_eq(c, 34) or al_num_eq(c, 92)):
+            return i
+        else:
+            return xa_json_ascii_end(s, al_wrap((i + 1)), n)
+
+# Walks string bytes, preserving valid multi-byte UTF-8 and escaping control or invalid bytes as \u00xx.
 def xa_std_jx_loop(s, i, n, acc):
     if (i >= n):
         return xa_std_join_rev(acc)
     else:
         c = al_at(s, i)
-        if (c < 128):
+        if ((c >= 32) and (c < 128) and (not al_num_eq(c, 34)) and (not al_num_eq(c, 92))):
+            end = xa_json_ascii_end(s, al_wrap((i + 1)), n)
+            return xa_std_jx_loop(s, end, n, cons(al_sub(s, i, end), acc))
+        elif (c < 128):
             return xa_std_jx_loop(s, al_wrap((i + 1)), n, cons(xa_std_jx_ascii(s, i, c), acc))
         else:
             k = xa_std_jx_seq(s, i, n, c)
@@ -1459,26 +1470,20 @@ def xa_std_deco(k):
         )
     )
 
-# Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
-def xa_std_dcmp_aux(r, x, y):
+# Dispatches using the ranks already computed when decorating the keys.
+def xa_std_dcmp_aux(r: int, x, y) -> int:
     a = head(tail(x))
     b = head(tail(y))
-    if al_num_eq(r, 2):
+    if (al_num_eq(r, 2) or al_num_eq(r, 3) or al_num_eq(r, 8) or al_num_eq(r, 10)):
         return xa_std_cmp_str(a, b)
     elif al_num_eq(r, 0):
         return xa_std_cmp_num(a, b)
-    elif al_num_eq(r, 3):
-        return xa_std_cmp_str(a, b)
     elif al_num_eq(r, 1):
         return xa_std_cmp_f64(a, b)
     elif al_num_eq(r, 4):
         return 0
-    elif al_num_eq(r, 8):
-        return xa_std_cmp_str(a, b)
-    elif al_num_eq(r, 10):
-        return xa_std_cmp_str(a, b)
     else:
-        return xa_std_kcmp_loop([cons(tail(tail(x)), tail(tail(y)))])
+        return xa_std_kcmp_step(r, a, b, None)
 
 # Three-way comparator on (rank aux . key) tuples comparing rank before delegating to xa-std-dcmp-aux.
 def xa_std_dcmp(x, y):

@@ -205,7 +205,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 | [`map-has`](../src/xa_air_rt_w1_data.aln#L2388) | `(map-has m key)` | `pure` | HAMT membership test returning `t` or `nil`, even when the stored value is `nil` (explicit equivalent of `has`). |
 | [`map-del`](../src/xa_air_rt_w1_data.aln#L3649) | `(map-del m key)` | `pure` | Functional HAMT key removal (in-place FBIP on `(!map K V)`; explicit equivalent of `del`). |
 | [`map-len`](../src/xa_air_rt_w1_data.aln#L2218) | `(map-len m)` | `pure` | Number of entries in HAMT map `m` (explicit equivalent of `len`). |
-| [`map-keys`](../src/xa_air_rt_w1_data.aln#L4320) | `(map-keys m)` | `pure` | Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1327); 4 fuel/key in sandbox). See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order). |
+| [`map-keys`](../src/xa_air_rt_w1_data.aln#L4320) | `(map-keys m)` | `pure` | Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1334); 4 fuel/key in sandbox). See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order). |
 | [`map-from-pairs`](../src/xa_air_rt_w1_data.aln#L4329) | `(map-from-pairs ps)` | `pure` | Build a map from a list of `(k . v)` pairs (last duplicate key wins). |
 | [`map-merge`](../src/xa_air_rt_w1_data.aln#L4359) | `(map-merge m1 m2)` | `pure` | Merge two maps (right operand `m2` wins on key collisions). |
 | [`mapp`](../src/xa_air_rt_w1_data.aln#L2211) | `(mapp x)` | `pure` | `t` iff `x` is a HAMT map. |

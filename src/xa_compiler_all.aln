@@ -4801,21 +4801,17 @@
         (t (xa-std-tok-loop s (xa-std-scan-atom s next n) n msg))))))
 
 ;; Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
-(def xa-std-all-digits (s idx n)
+(def xa-std-all-digits ((s str) (idx i64) (n i64)) -> bool
   (if (fx>= idx n)
     t
     (let ((cc (char-code-at s idx)))
       (if (or (fx< cc 48) (fx> cc 57)) nil (xa-std-all-digits s (fx+ idx 1) n)))))
 
 ;; Recognizes base-10 integer literals (optional leading '-' followed by one or more digits).
-(def xa-std-is-int-str (s)
+(def xa-std-is-int-str ((s str)) -> bool
   (let ((n (len s)))
-    (if (equal n 0)
-      nil
-      (let ((c0 (char-code (string-ref s 0))))
-        (if (and (equal c0 45) (> n 1))
-          (xa-std-all-digits s 1 n)
-          (xa-std-all-digits s 0 n))))))
+    (and (fx> n 0)
+         (xa-std-all-digits s (if (and (fx> n 1) (fx= (char-code-at s 0) 45)) 1 0) n))))
 
 ;; ---- f64 literal syntax ----
 ;; An atom token is an f64 literal iff it is  [+-]? DIGITS ( "." DIGITS )? ( [eE] [+-]? DIGITS )?  with at least one of
@@ -5220,17 +5216,31 @@
     ((fx< c 32) (xa-std-jx-u00 c))
     (t (substring s i (fx+ i 1)))))
 
-;; Walks string bytes, preserving valid multi-byte UTF-8 verbatim and escaping control or invalid bytes as \u00xx.
+;; Scans a run of ordinary ASCII for the compiler's JSON writer, outside the embedded stdlib interface.
+(def xa-json-ascii-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (char-code-at s i)))
+      (if (or (fx< c 32) (fx>= c 128) (fx= c 34) (fx= c 92))
+        i
+        (xa-json-ascii-end s (fx+ i 1) n)))))
+
+;; Walks string bytes, preserving valid multi-byte UTF-8 and escaping control or invalid bytes as \u00xx.
 (def xa-std-jx-loop (s i n acc)
   (if (fx>= i n)
     (xa-std-join-rev acc)
     (let ((c (char-code-at s i)))
-      (if (fx< c 128)
-        (xa-std-jx-loop s (fx+ i 1) n (cons (xa-std-jx-ascii s i c) acc))
-        (let ((k (xa-std-jx-seq s i n c)))
-          (if (fx> k 0)
-            (xa-std-jx-loop s (fx+ i k) n (cons (substring s i (fx+ i k)) acc))
-            (xa-std-jx-loop s (fx+ i 1) n (cons (xa-std-jx-u00 c) acc))))))))
+      (cond
+        ((and (fx>= c 32) (fx< c 128) (not (fx= c 34)) (not (fx= c 92)))
+         (let ((end (xa-json-ascii-end s (fx+ i 1) n)))
+           (xa-std-jx-loop s end n (cons (substring s i end) acc))))
+        ((fx< c 128)
+         (xa-std-jx-loop s (fx+ i 1) n (cons (xa-std-jx-ascii s i c) acc)))
+        (t
+         (let ((k (xa-std-jx-seq s i n c)))
+           (if (fx> k 0)
+             (xa-std-jx-loop s (fx+ i k) n (cons (substring s i (fx+ i k)) acc))
+             (xa-std-jx-loop s (fx+ i 1) n (cons (xa-std-jx-u00 c) acc)))))))))
 
 ;; Serializes an Alien string as a double-quoted, UTF-8-safe JSON string literal.
 (def xa-std-json-str (s)
@@ -5472,19 +5482,16 @@
           (t k))
         k))))
 
-;; Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
-(def xa-std-dcmp-aux (r x y)
-  (let* ((a (car (cdr x)))
-         (b (car (cdr y))))
+;; Dispatches using the ranks already computed when decorating the keys.
+(def xa-std-dcmp-aux ((r i64) x y) -> i64
+  (let ((a (car (cdr x)))
+        (b (car (cdr y))))
     (cond
-      ((fx= r 2) (xa-std-cmp-str a b))
+      ((or (fx= r 2) (fx= r 3) (fx= r 8) (fx= r 10)) (xa-std-cmp-str a b))
       ((fx= r 0) (xa-std-cmp-num a b))
-      ((fx= r 3) (xa-std-cmp-str a b))
       ((fx= r 1) (xa-std-cmp-f64 a b))
       ((fx= r 4) 0)
-      ((fx= r 8) (xa-std-cmp-str a b))
-      ((fx= r 10) (xa-std-cmp-str a b))
-      (t (xa-std-kcmp-loop (list (cons (cdr (cdr x)) (cdr (cdr y)))))))))
+      (t (xa-std-kcmp-step r a b nil)))))
 
 ;; Three-way comparator on (rank aux . key) tuples comparing rank before delegating to xa-std-dcmp-aux.
 (def xa-std-dcmp (x y)
@@ -176421,7 +176428,7 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 ;; Conservative upper bound on the stack bytes one compiled AArch64 function claims below its entry sp:
 ;; stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
 ;; or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
-(def- xa-acr-a64-frame-bytes (ir-list acc)
+(def- xa-acr-a64-c-frame-bytes (ir-list acc)
   (if (null ir-list)
     acc
     (let* ((ins (car ir-list))
@@ -176455,11 +176462,11 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (next (+ acc add)))
       (if (> next 1073741824)
         (error "acr-compile-a64: frame stack claim exceeds 1 GiB limit")
-        (xa-acr-a64-frame-bytes (cdr ir-list) next)))))
+        (xa-acr-a64-c-frame-bytes (cdr ir-list) next)))))
 
 ;; Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
 (def- xa-acr-a64-max-frame (mf ir-list)
-  (let ((fb (xa-acr-a64-frame-bytes ir-list 16)))
+  (let ((fb (xa-acr-a64-c-frame-bytes ir-list 16)))
     (if (> fb mf) fb mf)))
 
 ;; Rewrite normalized ACR .data so the quad after (label "acr_max_frame") holds mf; fails closed
@@ -176728,7 +176735,7 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                                   (list 'stp-pre 29 30 31 -2) (list 'mov-rr 29 31)
                                   (list 'sub-i 31 31 4095) (list 'sub-i12 31 31 2)
                                   (list 'bl "rt_acr_poll") (list 'ret)))
-                     (fb (xa-acr-a64-frame-bytes fg-ir 16))
+                     (fb (xa-acr-a64-c-frame-bytes fg-ir 16))
                      (expected-fb (+ 16 (+ 16 (+ 4095 8192))))
                      (mf (xa-acr-a64-max-frame (xa-acr-a64-max-frame 0 fg-ir) (list (list 'ret))))
                      (dn (xa-norm-insts (xa-acr-rt-data-ir)))
@@ -176739,21 +176746,21 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                      (bad-q (xa-try (lambda ()
                               (xa-acr-a64-patch-max-frame (list (list 0 "acr_max_frame") (list 0 "other")) 1 nil))))
                      (bad-ext (xa-try (lambda ()
-                                (xa-acr-a64-frame-bytes (list (list 'sub-ext 31 31 16)) 16))))
+                                (xa-acr-a64-c-frame-bytes (list (list 'sub-ext 31 31 16)) 16))))
                      (bad-aext (xa-try (lambda ()
-                                 (xa-acr-a64-frame-bytes (list (list 'add-ext 31 31 16)) 16))))
+                                 (xa-acr-a64-c-frame-bytes (list (list 'add-ext 31 31 16)) 16))))
                      (bad-subr (xa-try (lambda ()
-                                 (xa-acr-a64-frame-bytes (list (list 'sub-r 31 31 16)) 16))))
+                                 (xa-acr-a64-c-frame-bytes (list (list 'sub-r 31 31 16)) 16))))
                      (bad-subsi (xa-try (lambda ()
-                                  (xa-acr-a64-frame-bytes (list (list 'subs-i 31 31 16)) 16))))
+                                  (xa-acr-a64-c-frame-bytes (list (list 'subs-i 31 31 16)) 16))))
                      (bad-subsi12 (xa-try (lambda ()
-                                    (xa-acr-a64-frame-bytes (list (list 'subs-i12 31 31 1)) 16))))
+                                    (xa-acr-a64-c-frame-bytes (list (list 'subs-i12 31 31 1)) 16))))
                      (bad-flt (xa-try (lambda ()
-                                (xa-acr-a64-frame-bytes (list (list 'sub-i 31 31 0.5)) 16))))
+                                (xa-acr-a64-c-frame-bytes (list (list 'sub-i 31 31 0.5)) 16))))
                      (bad-neg (xa-try (lambda ()
-                                (xa-acr-a64-frame-bytes (list (list 'sub-i 31 31 -16)) 16))))
+                                (xa-acr-a64-c-frame-bytes (list (list 'sub-i 31 31 -16)) 16))))
                      (bad-ovf (xa-try (lambda ()
-                                (xa-acr-a64-frame-bytes (list (list 'sub-i12 31 31 1)) 1073741824)))))
+                                (xa-acr-a64-c-frame-bytes (list (list 'sub-i12 31 31 1)) 1073741824)))))
                 (cond
                   ((not (equal fb expected-fb))
                    (error (cat "acr-a64-selftest: frame bytes " (cat (str fb) (cat " != " (str expected-fb))))))

@@ -706,7 +706,7 @@ xa_acr_a64_int_p(V) ->
 %% stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
 %% or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
 % local
-xa_acr_a64_frame_bytes(IrList, Acc) ->
+xa_acr_a64_c_frame_bytes(IrList, Acc) ->
     case (IrList =:= nil orelse IrList =:= []) of
         true -> Acc;
         false ->
@@ -757,14 +757,14 @@ xa_acr_a64_frame_bytes(IrList, Acc) ->
             Next = (Acc + Add),
             case (Next > 1073741824) of
                 true -> error("acr-compile-a64: frame stack claim exceeds 1 GiB limit");
-                false -> xa_acr_a64_frame_bytes(al_cdr(IrList), Next)
+                false -> xa_acr_a64_c_frame_bytes(al_cdr(IrList), Next)
             end
     end.
 
 %% Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
 % local
 xa_acr_a64_max_frame(Mf, IrList) ->
-    Fb = xa_acr_a64_frame_bytes(IrList, 16),
+    Fb = xa_acr_a64_c_frame_bytes(IrList, 16),
     case (Fb > Mf) of
         true -> Fb;
         false -> Mf
@@ -1087,7 +1087,7 @@ xa_acr_selftest_a64() ->
                                 [bl, "rt_acr_poll"],
                                 [ret]
                             ],
-                            Fb = xa_acr_a64_frame_bytes(FgIr, 16),
+                            Fb = xa_acr_a64_c_frame_bytes(FgIr, 16),
                             ExpectedFb = (16 + (16 + (4095 + 8192))),
                             Mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, FgIr), [[ret]]),
                             Dn = xa_norm_insts(xa_acr_rt_data_ir()),
@@ -1095,14 +1095,14 @@ xa_acr_selftest_a64() ->
                             Miss = al_try(fun() -> xa_acr_a64_patch_max_frame([[0, "acr_other"], [46, 0]], 1, nil) end),
                             MissNil = al_try(fun() -> xa_acr_a64_patch_max_frame(nil, 1, nil) end),
                             BadQ = al_try(fun() -> xa_acr_a64_patch_max_frame([[0, "acr_max_frame"], [0, "other"]], 1, nil) end),
-                            BadExt = al_try(fun() -> xa_acr_a64_frame_bytes([['sub-ext', 31, 31, 16]], 16) end),
-                            BadAext = al_try(fun() -> xa_acr_a64_frame_bytes([['add-ext', 31, 31, 16]], 16) end),
-                            BadSubr = al_try(fun() -> xa_acr_a64_frame_bytes([['sub-r', 31, 31, 16]], 16) end),
-                            BadSubsi = al_try(fun() -> xa_acr_a64_frame_bytes([['subs-i', 31, 31, 16]], 16) end),
-                            BadSubsi12 = al_try(fun() -> xa_acr_a64_frame_bytes([['subs-i12', 31, 31, 1]], 16) end),
-                            BadFlt = al_try(fun() -> xa_acr_a64_frame_bytes([['sub-i', 31, 31, 0.5]], 16) end),
-                            BadNeg = al_try(fun() -> xa_acr_a64_frame_bytes([['sub-i', 31, 31, -16]], 16) end),
-                            BadOvf = al_try(fun() -> xa_acr_a64_frame_bytes([['sub-i12', 31, 31, 1]], 1073741824) end),
+                            BadExt = al_try(fun() -> xa_acr_a64_c_frame_bytes([['sub-ext', 31, 31, 16]], 16) end),
+                            BadAext = al_try(fun() -> xa_acr_a64_c_frame_bytes([['add-ext', 31, 31, 16]], 16) end),
+                            BadSubr = al_try(fun() -> xa_acr_a64_c_frame_bytes([['sub-r', 31, 31, 16]], 16) end),
+                            BadSubsi = al_try(fun() -> xa_acr_a64_c_frame_bytes([['subs-i', 31, 31, 16]], 16) end),
+                            BadSubsi12 = al_try(fun() -> xa_acr_a64_c_frame_bytes([['subs-i12', 31, 31, 1]], 16) end),
+                            BadFlt = al_try(fun() -> xa_acr_a64_c_frame_bytes([['sub-i', 31, 31, 0.5]], 16) end),
+                            BadNeg = al_try(fun() -> xa_acr_a64_c_frame_bytes([['sub-i', 31, 31, -16]], 16) end),
+                            BadOvf = al_try(fun() -> xa_acr_a64_c_frame_bytes([['sub-i12', 31, 31, 1]], 1073741824) end),
                             case (not (Fb =:= ExpectedFb)) of
                                 true -> error(("acr-a64-selftest: frame bytes " ++ (al_str(Fb) ++ (" != " ++ al_str(ExpectedFb)))));
                                 false -> case (not (Mf =:= ExpectedFb)) of

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 469 fns, 0 structs | 28 effectful]
+% [Alien pure view (erlang) | 470 fns, 0 structs | 28 effectful]
 -module(alien_mod).
 -export([xaire_fx_min/0, xaire_fx_max/0, xaire_fx_half/0, xaire_fx_mod/0, xaire_i64_min/0, xaire_i64_max/0, xaire_i64_half/0, xaire_u64_mod/0, xaire_u32_mod/0, xaire_fixnum_p/1, xaire_fx_wrap/1, xaire_i64_wrap/1, xaire_pow2_loop/2, xaire_pow2/1, xaire_type_bits/1, xaire_type_bytes/1, xaire_int_wrap/2, xaire_uwrap/2, xaire_u64_binop/3, xaire_u64_and/2, xaire_u64_or/2, xaire_u64_xor/2, xaire_u64_not/2, xaire_popcnt_loop/2, xaire_popcnt/2, xaire_bitlen_loop/2, xaire_clz64/1, xaire_ctz_loop/2, xaire_ctz64/1, xaire_bswap_loop/3, xaire_bswap/2, xaire_rotr32/3, xaire_trunc_div/2, xaire_trunc_rem/2, xaire_list_len_loop/2, xaire_list_len/1, xaire_proper_list_p/1, xaire_rev_append/2, xaire_append/2, xaire_list_set_loop/5, xaire_list_set/3, xaire_list_every/2, xaire_list_map_loop/3, xaire_join_sp_loop/2, xaire_join_sp/1, xaire_hex_val/1, xaire_parse_hex_loop/4, xaire_parse_hex/1, xaire_all_digits_p/3, xaire_parse_int_str/1, xaire_hex_digit_ch/1, xaire_to_hex_loop/2, xaire_to_hex/1, xaire_ident_str/1, xaire_val_ident_str/1, xaire_list_to_vec/1, xaire_vec_to_list_loop/3, xaire_vec_to_list/1, xaire_f64_two64/0, xaire_f64_neg_zero/0, xaire_f64_nan/0, xaire_f64_inf/0, xaire_f64_ninf/0, xaire_f64_nan_p/1, xaire_f64_neg_zero_p/1, xaire_f64_ldexp/2, xaire_bits_to_f64/1, xaire_f64_scale_step/4, xaire_f64_to_bits/1, xaire_bits32_to_f64/1, xaire_f64_to_bits32/1, xaire_round_f32/1, xaire_cvt_f64_to_i64/1, xaire_round_dyadic_f64/3, xaire_round_dyadic_f32/3, xaire_f64_unpack_fin/1, xaire_fma_core/4, xaire_f64_fma/3, xaire_f32_fma/3, xaire_fcmp/3, xaire_mk_i64/1, xaire_mk_int_typed/2, xaire_mk_f64/1, xaire_mk_ptr/1, xaire_mk_b1/1, xaire_mk_vec/2, xaire_mk_href/2, xaire_mk_clo/2, xaire_mk_struct/2, xaire_mk_aobj/2, xaire_tag_head_p/2, xaire_raw_p/1, xaire_mk_fut/1, xaire_special_val_p/1, xaire_unwrap_int/1, xaire_unwrap_strict_int/1, xaire_unwrap_f64/1, xaire_b1_true_p/1, xaire_deref/2, xaire_wrap_arena/2, xaire_push_all_wl/2, xaire_push_map_wl/3, xaire_check_no_dead_wl/3, xaire_push_zip_wl/3, xaire_push_map_cmp_wl/4, xaire_href_bigint_mag/4, xaire_href_bigint_val/2, xaire_href_raw_struct_fields/6, xaire_deref_mem/3, xaire_reify_mem_collect_spine/3, xaire_reify_mem_loop/4, xaire_map_from_reified/2, xaire_reify_mem_val/2, xaire_key_canon_loop/2, xaire_map_key/2, xaire_mkv_tag/1, xaire_mkv_p/1, xaire_mkv_val/1, xaire_mkv_key/2, xaire_nanreg_key/0, xaire_nanreg_key_p/1, xaire_map_nanreg/1, xaire_map_put_key/4, xaire_map_get_key/3, xaire_map_count/1, xaire_map_merge/2, xaire_fvec_nan_eq_p/5, xaire_nan_equal_wl/1, xaire_nanreg_take/3, xaire_map_entries_loop/4, xaire_map_entries/1, xaire_map_orig_keys/1, xaire_entries_orig_keys/2, xaire_map_has_mkv_p/2, xaire_map_plain/1, xaire_plain_from_entries/2, xaire_map_plain_pairs/1, xaire_entries_plain_pairs/2, xaire_reify_mem_list/4, xaire_href_raw_payload_eq/6, xaire_href_vec_push_wl/6, xaire_href_raw_vs_vec_eq/7, xaire_deep_equal_wl/3, xaire_list_len_deref/3, xaire_rt_list_length/4, xaire_rev_append_deref/3, xaire_record_alloc_gen/5, xaire_evac_href_step/9, xaire_evac_finish/5, xaire_evac_map_pairs/3, xaire_evac_push/5, xaire_evacuate_list/5, xaire_fmt_f64/1, xaire_fmt_list_join/3, xaire_push_map_fmt_rev/2, xaire_fmt_vec_elems/3, xaire_fmt_loop/2, xaire_quote_form_rev_p/1, xaire_collect_pair/2, xaire_push_sep_items_rev/2, xaire_push_sep_items/2, xaire_format_val/1, xaire_kind_info/1, xaire_tc_slot_info/1, xaire_tc_slot_qwords/1, xaire_val_tag/3, xaire_href_hdr_kind/2, xaire_guard_kind_p/1, xaire_val_is_kind_p/4, xaire_val_len/2, xaire_check_fact/6, xaire_check_facts_list/6, xaire_hp_init/0, xaire_tc_init/0, xaire_val_to_word64/1, xaire_word64_to_val/1, xaire_fix_word_to_val/1, xaire_word_as_u64/1, xaire_word_as_val/1, xaire_read_byte/2, xaire_write_byte/3, xaire_read_bytes_le_loop/5, xaire_write_bytes_le_loop/5, xaire_mem_load/3, xaire_mem_store/4, xaire_mem_store_safe/5, xaire_check_addr_live/3, xaire_base_addr/3, xaire_memcpy_words_loop/5, xaire_zero_mem_loop/4, xaire_memcpy_words_rev_loop/4, xaire_memcpy_loop/5, xaire_memcpy_rev_loop/4, xaire_memcpy/4, xaire_memset_loop/5, xaire_ok/1, xaire_err/1, xaire_err_p/1, xaire_parse_map_loop/3, xaire_safe_parse_lisp/1, xaire_scalar_type_p/1, xaire_vec_elem_p/1, xaire_parse_type/1, xaire_fact_valid_str_p/1, xaire_parse_fact/1, xaire_parse_facts_loop/2, xaire_parse_param/1, xaire_parse_params_loop/2, xaire_parse_rets_loop/2, xaire_hex_imm_p/1, xaire_scan_digits/3, xaire_fl_lit_valid_p/1, xaire_parse_f64_str/1, xaire_parse_f_operand/1, xaire_parse_simple_op/1, xaire_parse_blk_ref_args/2, xaire_parse_blk_ref/1, xaire_parse_operand/1, xaire_parse_op_list/2, xaire_op_takes_type0_p/1, xaire_op_takes_sym0_p/1, xaire_type_form_p/1, xaire_parse_type_arg0/1, xaire_parse_sym_arg0/1, xaire_parse_kind_arg0/1, xaire_parse_fact_arg/1, xaire_parse_sw_key/1, xaire_sw_key_tag_list_p/1, xaire_parse_sw_key_group/3, xaire_parse_sw_arm/1, xaire_parse_sw_arms/2, xaire_all_sw_arms_p/1, xaire_grouped_sw_arms_p/1, xaire_default_clause_p/1, xaire_op_tag_hd_p/1, xaire_parse_hcase_flat/2, xaire_parse_hcase_tail/1, xaire_parse_typed0_rest/2, xaire_parse_sym0_rest/2, xaire_parse_op_args/2, xaire_clause_head_p/1, xaire_split_tail_clauses/2, xaire_parse_clauses/4, xaire_parse_dst_spec/1, xaire_parse_dsts_loop/2, xaire_single_typed_dst_p/1, xaire_parse_dsts/1, xaire_parse_inst/1, xaire_split_switch_flat/2, xaire_parse_term/1, xaire_parse_blk_body/2, xaire_parse_block/1, xaire_reg_params_types/2, xaire_reg_dsts_types/4, xaire_reg_insts_types/4, xaire_parse_blocks_loop/4, xaire_parse_func/1, xaire_byte_int_p/1, xaire_byte_list_ok_p/1, xaire_byte_vec_to_list/4, xaire_extract_byte_list/1, xaire_byte_list_to_str_loop/2, xaire_str_to_cbytes_loop/4, xaire_resolve_data_val/2, xaire_parse_mod_items/4, xaire_parse_module/1, xaire_st_fn/1, xaire_st_blk/1, xaire_st_pc/1, xaire_st_env/1, xaire_st_cstk/1, xaire_st_kstk/1, xaire_st_astk/1, xaire_st_ngen/1, xaire_st_dgen/1, xaire_st_agen/1, xaire_st_mem/1, xaire_st_hp/1, xaire_st_tc/1, xaire_st_fuel/1, xaire_st_cyc/1, xaire_st_data/1, xaire_st_fmap/1, xaire_st_chkf/1, xaire_st_nfid/1, xaire_st_cfid/1, xaire_st_asize/1, xaire_st_cur_clo/1, xaire_st_with_pc/5, xaire_st_with_mem/9, xaire_req_int/2, xaire_req_f64/2, xaire_eval_op/4, xaire_eval_ops_loop/5, xaire_eval_ops/4, xaire_op_val_type/2, xaire_bind_params_env/4, xaire_check_params_facts/5, xaire_bind_params_loop/7, xaire_bind_dsts_loop/8, xaire_jump_to_blk/4, xaire_drop_catches_for_frame/2, xaire_unwind_arenas_to/3, xaire_str_hash56_loop/4, xaire_str_hash56/1, xaire_boxed_f64_binop/4, xaire_boxed_f64_cmp/3, xaire_rt_num_binop/5, xaire_rt_num_cmp/4, xaire_check_str_range/5, xaire_href_totb/2, xaire_href_vec_to_list/5, xaire_rt_unbox_f64/3, xaire_req_fixnum/3, xaire_rt_string_find/2, xaire_clamp_str_idx/2, xaire_rt_nth_loop/4, xaire_rt_reverse_loop/4, xaire_rt_f64_to_int/2, xaire_packed_rt_spec/1, xaire_packed_deref/4, xaire_packed_list/5, xaire_packed_args/5, xaire_packed_apply/3, xaire_call_packed_rt/4, xaire_byte_op/1, xaire_byte_concat/4, xaire_byte_indexed/7, xaire_call_byte_op/3, xaire_deref_live_href/3, xaire_rt_pair_p/1, xaire_rt_string_eq_at/3, xaire_rt_join_loop/7, xaire_rt_string_join/4, xaire_rt_sequence/5, xaire_rt_type_name/2, xaire_rt_pair_field/4, xaire_rt_accessor/4, xaire_rt_list_search/5, xaire_rt_append_prefix/2, xaire_rt_append_loop/6, xaire_rt_map_op/6, xaire_rt_map_pairs/6, xaire_fmt_fn_sentinel/1, xaire_fmt_raw_tag/1, xaire_href_opaque_sexp/3, xaire_reify_collect_spine/5, xaire_reify_sexp_loop/7, xaire_reify_sexp_val/4, xaire_collect_reified_pair/2, xaire_reify_proper_list_p/1, xaire_format_sexp_loop/2, xaire_format_sexp_reified/1, xaire_fresh_raw_prefix/2, xaire_str_replace_loop/5, xaire_apply_raw_subs/2, xaire_subst_raw_loop/6, xaire_format_program_reified/2, xaire_rt_text_op/6, xaire_rt_fx/3, xaire_rt_fx_name/1, xaire_call_rt/3, xaire_all_nums_p/1, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_map2/5, xaire_simd_or_loop/4, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2, xaire_match_sw_key_p/2, xaire_match_case_arms/3, xaire_var_results_p/1, xaire_call_fills_results_p/2, xaire_rg_remove/3, xaire_rg_add/2, xaire_term_retguard/1, xaire_push_tail_rg/2, xaire_check_rgs_loop/4, xaire_apply_frame_rgs/4, xaire_exec_call_clo/6, xaire_exec_call/5, xaire_fold_rt_binop/4, xaire_packed_builtin_label/3, xaire_call_builtin_vals/3, xaire_save_result_count/4, xaire_read_result_count/3, xaire_save_call_result_count/3, xaire_st_with_tc/2, xaire_insts_has_clo_self_p/3, xaire_fn_uses_clo_self_p/1, xaire_trap_err_msg/1, xaire_find_try_frame/1, xaire_restore_try_st/5, xaire_unwind_trap_frame/4, xaire_unwind_trap/2, xaire_return_rvals/4, xaire_exec_write_stdout/4, xaire_exec_xa_try/4, xaire_exec_force/4, xaire_exec_clo_call/5, xaire_flatten_apply_tail/4, xaire_flatten_apply_args/4, xaire_exec_inst/2, xaire_fit_mv_vals/3, xaire_drop_arenas_for_frame/3, xaire_result_count_attr/3, xaire_take_result_count/2, xaire_ret_result_count/2, xaire_exec_term/2, xaire_unwind_cstk_to/2, xaire_fmt_vals_list/2, xaire_fmt_trap_vals/4, xaire_step_loop/1, xaire_coerce_cli_arg/2, xaire_coerce_cli_args/3, xaire_write_raw_bytes_loop/4, xaire_materialize_raw_data_loop/4, xaire_tc_captured_stdout/1, xaire_eval_module_opts/6, xaire_eval_module/5, xaire_run_src/5, xaire_run_src_io/5, xaire_res_ok_str/1, xaire_st_check/9, xaire_st_check_io/10, xaire_run_all_self_tests/0, xaire_repeat_wrap/2, xaire_repeat_wrap_loop/3, xaire_str_word/5, xaire_report_self_tests/3, xaire_print_help/0, xaire_default_cfg/0, xaire_parse_cli/2, xaire_parse_cli_args_str/1, xaire_usage_err/1, xaire_read_cli_file/1, xa_cli_main/0]).
 -export_type([xaae_str_list/0, xaae_int_list/0, xaae_gen_set/0, xaae_int_map/0, xaae_mem_map/0, xaae_str_map/0, xaae_env_map/0, xaae_arena_stack/0, xaae_fmt_stk/0, xaae_parse_res/0, xaae_pair_list/2, xaae_pred/1, xaae_any_list/0, xaae_any_vec/0, xaae_st_result/0, xaae_st_list/0, xaae_state/0]).
@@ -4964,6 +4964,22 @@ xaire_parse_dsts(DstForm) ->
         end
     end.
 
+%% Cache the opcode for case dispatch while retaining the spelling for traps and sub-operations.
+% local
+% -spec xaire_inst_tag(any(), string() | nil) -> any().
+xaire_inst_tag(Head, Op) ->
+    case is_atom(Head) of
+        true -> Head;
+        false -> case (Op =:= nil orelse Op =:= []) of
+            true -> nil;
+            false -> Tag = al_sym(Op),
+            case (al_str(Tag) =:= Op) of
+                true -> Tag;
+                false -> nil
+            end
+        end
+    end.
+
 %% Parses a non-terminator AIR instruction (`(= dsts (op ...))` or void `(op ...)`) with trailing clauses.
 % -spec xaire_parse_inst(any()) -> xaae_parse_res().
 xaire_parse_inst(Form) ->
@@ -4994,7 +5010,17 @@ xaire_parse_inst(Form) ->
                                         false -> case al_truthy(xaire_err_p(Cr)) of
                                             true -> Cr;
                                             false -> Ci = al_cdr(Cr),
-                                            xaire_ok([inst, al_cdr(Dr), Op, al_cdr(Ar), al_nth(0, Ci), al_nth(1, Ci), al_nth(2, Ci)])
+                                            xaire_ok(
+                                                [
+                                                    xaire_inst_tag(al_car(Opform), Op),
+                                                    al_cdr(Dr),
+                                                    Op,
+                                                    al_cdr(Ar),
+                                                    al_nth(0, Ci),
+                                                    al_nth(1, Ci),
+                                                    al_nth(2, Ci)
+                                                ]
+                                            )
                                         end
                                     end
                                 end
@@ -5014,7 +5040,17 @@ xaire_parse_inst(Form) ->
                         false -> case al_truthy(xaire_err_p(Cr_1)) of
                             true -> Cr_1;
                             false -> Ci_1 = al_cdr(Cr_1),
-                            xaire_ok([inst, nil, Hd, al_cdr(Ar_1), al_nth(0, Ci_1), al_nth(1, Ci_1), al_nth(2, Ci_1)])
+                            xaire_ok(
+                                [
+                                    xaire_inst_tag(al_car(Form), Hd),
+                                    nil,
+                                    Hd,
+                                    al_cdr(Ar_1),
+                                    al_nth(0, Ci_1),
+                                    al_nth(1, Ci_1),
+                                    al_nth(2, Ci_1)
+                                ]
+                            )
                         end
                     end
             end
@@ -12427,8 +12463,8 @@ xaire_exec_inst(Inst, St) ->
     Chkf = xaire_st_chkf(St),
     Mdata = xaire_st_data(St),
     Fmap = xaire_st_fmap(St),
-    case (Op =:= "h.const") of
-        true -> case (Args =:= nil orelse Args =:= []) of
+    case al_car(Inst) of
+        'h.const' -> case (Args =:= nil orelse Args =:= []) of
             true -> {values, nil, [trap, "arity", "h.const expects 1 arg"]};
             false ->
                 Op0 = al_nth(0, Args),
@@ -12458,21 +12494,306 @@ xaire_exec_inst(Inst, St) ->
                     end
                 end
         end;
-        false -> case (Op =:= "h.null?") of
-            true -> case (xaire_list_len(Args) < 1) of
-                true -> {values, nil, [trap, "arity", "h.null? expects 1 arg"]};
-                false ->
-                    {values, Ok_1, Vals_1} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                    case (Ok_1 =:= nil orelse Ok_1 =:= []) of
-                        true -> {values, nil, Vals_1};
-                        false ->
-                            {values, Okd, Dv} = xaire_deref_mem(al_nth(0, Vals_1), Dgen, Mem),
-                            case (Okd =:= nil orelse Okd =:= []) of
-                                true -> {values, nil, Dv};
-                                false ->
-                                    {values, Ok2_3, Nenv_3} = xaire_bind_dsts_loop(
+        'h.null?' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "h.null? expects 1 arg"]};
+            false ->
+                {values, Ok_1, Vals_1} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_1 =:= nil orelse Ok_1 =:= []) of
+                    true -> {values, nil, Vals_1};
+                    false ->
+                        {values, Okd, Dv} = xaire_deref_mem(al_nth(0, Vals_1), Dgen, Mem),
+                        case (Okd =:= nil orelse Okd =:= []) of
+                            true -> {values, nil, Dv};
+                            false ->
+                                {values, Ok2_3, Nenv_3} = xaire_bind_dsts_loop(
+                                    Dsts,
+                                    [xaire_mk_b1((Dv =:= nil orelse Dv =:= []))],
+                                    Env,
+                                    Facts,
+                                    Chkf,
+                                    Dgen,
+                                    Mem,
+                                    al_nth(1, Fn)
+                                ),
+                                case (Ok2_3 =:= nil orelse Ok2_3 =:= []) of
+                                    true -> {values, nil, Nenv_3};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_3)}
+                                end
+                        end
+                end
+        end;
+        'h.is' -> case ((xaire_list_len(Args) < 2) orelse (not (al_car(al_nth(0, Args)) =:= 'imm-kind'))) of
+            true -> {values, nil, [trap, "arity", "h.is expects kind and val"]};
+            false ->
+                Kname = al_nth(1, al_nth(0, Args)),
+                {values, Ok_2, Vals_2} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
+                case (Ok_2 =:= nil orelse Ok_2 =:= []) of
+                    true -> {values, nil, Vals_2};
+                    false ->
+                        {values, Okk, Res} = xaire_val_is_kind_p(al_nth(0, Vals_2), Kname, Dgen, Mem),
+                        case (Okk =:= nil orelse Okk =:= []) of
+                            true -> {values, nil, Res};
+                            false ->
+                                {values, Ok2_4, Nenv_4} = xaire_bind_dsts_loop(Dsts, [xaire_mk_b1(Res)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_4 =:= nil orelse Ok2_4 =:= []) of
+                                    true -> {values, nil, Nenv_4};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_4)}
+                                end
+                        end
+                end
+        end;
+        'h.check' -> case ((xaire_list_len(Args) < 2) orelse (not (al_car(al_nth(0, Args)) =:= 'imm-kind'))) of
+            true -> {values, nil, [trap, "arity", "h.check expects kind and val"]};
+            false ->
+                Kname_1 = al_nth(1, al_nth(0, Args)),
+                {values, Ok_3, Vals_3} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
+                case (Ok_3 =:= nil orelse Ok_3 =:= []) of
+                    true -> {values, nil, Vals_3};
+                    false ->
+                        {values, Okk_1, Res_1} = xaire_val_is_kind_p(al_nth(0, Vals_3), Kname_1, Dgen, Mem),
+                        case (Okk_1 =:= nil orelse Okk_1 =:= []) of
+                            true -> {values, nil, Res_1};
+                            false -> case (Res_1 =:= nil orelse Res_1 =:= []) of
+                                true -> {values, nil, [trap, "type", ("h.check failed: expected " ++ Kname_1)]};
+                                false -> {values, Ok2_5, Nenv_5} = xaire_bind_dsts_loop(Dsts, Vals_3, Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_5 =:= nil orelse Ok2_5 =:= []) of
+                                    true -> {values, nil, Nenv_5};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_5)}
+                                end
+                            end
+                        end
+                end
+        end;
+        'h.refine' -> case ((xaire_list_len(Args) < 2) orelse (not (al_car(al_nth(1, Args)) =:= 'imm-fact'))) of
+            true -> {values, nil, [trap, "arity", "h.refine expects val and fact"]};
+            false ->
+                Rfact = al_nth(1, al_nth(1, Args)),
+                {values, Ok_4, Val0} = xaire_eval_op(al_nth(0, Args), Env, Mdata, Vt),
+                case (Ok_4 =:= nil orelse Ok_4 =:= []) of
+                    true -> {values, nil, Val0};
+                    false ->
+                        {values, Okc, Err} = case al_truthy(Chkf) of
+                            true -> xaire_check_fact(Val0, Rfact, Env, Dgen, Mem, (al_nth(1, Fn) ++ " h.refine"));
+                            false -> {values, true, nil}
+                        end,
+                        case (Okc =:= nil orelse Okc =:= []) of
+                            true -> {values, nil, Err};
+                            false ->
+                                {values, Ok2_6, Nenv_6} = xaire_bind_dsts_loop(Dsts, [Val0], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_6 =:= nil orelse Ok2_6 =:= []) of
+                                    true -> {values, nil, Nenv_6};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_6)}
+                                end
+                        end
+                end
+        end;
+        AlCase_1 when AlCase_1 =:= 'h.add'; AlCase_1 =:= 'h.sub'; AlCase_1 =:= 'h.mul'; AlCase_1 =:= 'h.div'; AlCase_1 =:= 'h.mod' -> case (xaire_list_len(Args) < 2) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
+            false ->
+                {values, Ok_5, Vals_4} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_5 =:= nil orelse Ok_5 =:= []) of
+                    true -> {values, nil, Vals_4};
+                    false ->
+                        {values, Ok1, Dv0} = xaire_deref_mem(al_nth(0, Vals_4), Dgen, Mem),
+                        case (Ok1 =:= nil orelse Ok1 =:= []) of
+                            true -> {values, nil, Dv0};
+                            false ->
+                                {values, Ok2_7, Dv1} = xaire_deref_mem(al_nth(1, Vals_4), Dgen, Mem),
+                                case (Ok2_7 =:= nil orelse Ok2_7 =:= []) of
+                                    true -> {values, nil, Dv1};
+                                    false ->
+                                        {values, Ok3, Res_2} = xaire_eval_h_num_op(Op, Dv0, Dv1, Astk),
+                                        case (Ok3 =:= nil orelse Ok3 =:= []) of
+                                            true -> {values, nil, Res_2};
+                                            false ->
+                                                {values, Ok4, Nenv_7} = xaire_bind_dsts_loop(Dsts, [Res_2], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                                case (Ok4 =:= nil orelse Ok4 =:= []) of
+                                                    true -> {values, nil, Nenv_7};
+                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_7)}
+                                                end
+                                        end
+                                end
+                        end
+                end
+        end;
+        AlCase_2 when AlCase_2 =:= 'h.fx.add'; AlCase_2 =:= 'h.fx.sub'; AlCase_2 =:= 'h.fx.mul'; AlCase_2 =:= 'h.fx.div'; AlCase_2 =:= 'h.fx.mod'; AlCase_2 =:= 'h.fx.and'; AlCase_2 =:= 'h.fx.or'; AlCase_2 =:= 'h.fx.xor'; AlCase_2 =:= 'h.fx.shl'; AlCase_2 =:= 'h.fx.shr' -> case (xaire_list_len(Args) < 2) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
+            false ->
+                {values, Ok_6, Vals_5} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_6 =:= nil orelse Ok_6 =:= []) of
+                    true -> {values, nil, Vals_5};
+                    false ->
+                        {values, Okd_1, Dvals} = xaire_deref_list(Vals_5, Dgen, nil),
+                        case (Okd_1 =:= nil orelse Okd_1 =:= []) of
+                            true -> {values, nil, Dvals};
+                            false ->
+                                {values, Ok3_1, Res_3} = xaire_eval_h_fx_op(Op, al_nth(0, Dvals), al_nth(1, Dvals)),
+                                case (Ok3_1 =:= nil orelse Ok3_1 =:= []) of
+                                    true -> {values, nil, Res_3};
+                                    false ->
+                                        {values, Ok4_1, Nenv_8} = xaire_bind_dsts_loop(Dsts, [Res_3], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                        case (Ok4_1 =:= nil orelse Ok4_1 =:= []) of
+                                            true -> {values, nil, Nenv_8};
+                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_8)}
+                                        end
+                                end
+                        end
+                end
+        end;
+        AlCase_3 when AlCase_3 =:= 'h.lt'; AlCase_3 =:= 'h.le'; AlCase_3 =:= 'h.gt'; AlCase_3 =:= 'h.ge'; AlCase_3 =:= 'h.num.eq'; AlCase_3 =:= 'h.fx.eq'; AlCase_3 =:= 'h.fx.lt'; AlCase_3 =:= 'h.fx.le'; AlCase_3 =:= 'h.fx.gt'; AlCase_3 =:= 'h.fx.ge'; AlCase_3 =:= 'h.eq'; AlCase_3 =:= 'h.ne'; AlCase_3 =:= 'h.equal' -> case (xaire_list_len(Args) < 2) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
+            false ->
+                {values, Ok_7, Vals_6} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_7 =:= nil orelse Ok_7 =:= []) of
+                    true -> {values, nil, Vals_6};
+                    false ->
+                        {values, Okd_2, Dvals_1} = xaire_deref_list(Vals_6, Dgen, nil),
+                        case (Okd_2 =:= nil orelse Okd_2 =:= []) of
+                            true -> {values, nil, Dvals_1};
+                            false ->
+                                {values, Ok3_2, Res_4} = xaire_eval_h_cmp(Op, al_nth(0, Dvals_1), al_nth(1, Dvals_1), Dgen, Mem),
+                                case (Ok3_2 =:= nil orelse Ok3_2 =:= []) of
+                                    true -> {values, nil, Res_4};
+                                    false ->
+                                        {values, Ok4_2, Nenv_9} = xaire_bind_dsts_loop(Dsts, [Res_4], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                        case (Ok4_2 =:= nil orelse Ok4_2 =:= []) of
+                                            true -> {values, nil, Nenv_9};
+                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_9)}
+                                        end
+                                end
+                        end
+                end
+        end;
+        'h.f64.box' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "h.f64.box expects 1 arg"]};
+            false ->
+                {values, Ok_8, Vals_7} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_8 =:= nil orelse Ok_8 =:= []) of
+                    true -> {values, nil, Vals_7};
+                    false ->
+                        Fv = xaire_unwrap_f64(al_nth(0, Vals_7)),
+                        case (not is_float(Fv)) of
+                            true -> {values, nil, [trap, "type", "h.f64.box expects f64"]};
+                            false ->
+                                Res_5 = xaire_wrap_arena(Fv, Astk),
+                                {values, Ok2_8, Nenv_10} = xaire_bind_dsts_loop(Dsts, [Res_5], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_8 =:= nil orelse Ok2_8 =:= []) of
+                                    true -> {values, nil, Nenv_10};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_10)}
+                                end
+                        end
+                end
+        end;
+        'h.f64.unbox' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "h.f64.unbox expects 1 arg"]};
+            false ->
+                {values, Ok_9, Vals_8} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_9 =:= nil orelse Ok_9 =:= []) of
+                    true -> {values, nil, Vals_8};
+                    false ->
+                        {values, Okd_3, Dv_1} = xaire_deref_mem(al_nth(0, Vals_8), Dgen, Mem),
+                        case (Okd_3 =:= nil orelse Okd_3 =:= []) of
+                            true -> {values, nil, Dv_1};
+                            false ->
+                                Fv_1 = case is_float(Dv_1) of
+                                    true -> Dv_1;
+                                    false -> case is_number(Dv_1) of
+                                        true -> al_f64(Dv_1);
+                                        false -> nil
+                                    end
+                                end,
+                                case (not is_float(Fv_1)) of
+                                    true -> {values, nil, [trap, "type", "h.f64.unbox expects boxed f64 or int"]};
+                                    false ->
+                                        {values, Ok2_9, Nenv_11} = xaire_bind_dsts_loop(Dsts, [xaire_mk_f64(Fv_1)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                        case (Ok2_9 =:= nil orelse Ok2_9 =:= []) of
+                                            true -> {values, nil, Nenv_11};
+                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_11)}
+                                        end
+                                end
+                        end
+                end
+        end;
+        'h.cons' -> case (xaire_list_len(Args) < 2) of
+            true -> {values, nil, [trap, "arity", "h.cons expects 2 args"]};
+            false ->
+                {values, Ok_10, Vals_9} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_10 =:= nil orelse Ok_10 =:= []) of
+                    true -> {values, nil, Vals_9};
+                    false ->
+                        Res_6 = xaire_wrap_arena(al_cons(al_nth(0, Vals_9), al_nth(1, Vals_9)), Astk),
+                        {values, Ok2_10, Nenv_12} = xaire_bind_dsts_loop(Dsts, [Res_6], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                        case (Ok2_10 =:= nil orelse Ok2_10 =:= []) of
+                            true -> {values, nil, Nenv_12};
+                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_12)}
+                        end
+                end
+        end;
+        AlCase_4 when AlCase_4 =:= 'h.car'; AlCase_4 =:= 'h.cdr' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects 1 arg")]};
+            false ->
+                {values, Ok_11, Vals_10} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_11 =:= nil orelse Ok_11 =:= []) of
+                    true -> {values, nil, Vals_10};
+                    false ->
+                        {values, Okd_4, Dv_2} = xaire_deref_mem(al_nth(0, Vals_10), Dgen, Mem),
+                        case (Okd_4 =:= nil orelse Okd_4 =:= []) of
+                            true -> {values, nil, Dv_2};
+                            false -> case (Dv_2 =:= nil orelse Dv_2 =:= []) of
+                                true -> {values, Ok2_11, Nenv_13} = xaire_bind_dsts_loop(Dsts, [nil], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_11 =:= nil orelse Ok2_11 =:= []) of
+                                    true -> {values, nil, Nenv_13};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_13)}
+                                end;
+                                false -> case ((not (is_list(Dv_2) andalso Dv_2 =/= [])) orelse
+                                    al_truthy(xaire_raw_p(Dv_2)) orelse
+                                    al_truthy(xaire_special_val_p(Dv_2))) of
+                                    true -> {values, nil, [trap, "type", (Op ++ ": expected pair")]};
+                                    false -> Res_7 = case (Op =:= "h.car") of
+                                        true -> al_car(Dv_2);
+                                        false -> al_cdr(Dv_2)
+                                    end,
+                                    {values, Ok2_12, Nenv_14} = xaire_bind_dsts_loop(Dsts, [Res_7], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                    case (Ok2_12 =:= nil orelse Ok2_12 =:= []) of
+                                        true -> {values, nil, Nenv_14};
+                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_14)}
+                                    end
+                                end
+                            end
+                        end
+                end
+        end;
+        'h.vec.new' -> {values, Ok_12, Vals_11} = xaire_eval_ops(Args, Env, Mdata, Vt),
+        case (Ok_12 =:= nil orelse Ok_12 =:= []) of
+            true -> {values, nil, Vals_11};
+            false ->
+                Res_8 = xaire_wrap_arena(xaire_list_to_vec(Vals_11), Astk),
+                {values, Ok2_13, Nenv_15} = xaire_bind_dsts_loop(Dsts, [Res_8], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                case (Ok2_13 =:= nil orelse Ok2_13 =:= []) of
+                    true -> {values, nil, Nenv_15};
+                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_15)}
+                end
+        end;
+        'h.vec.len' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "h.vec.len expects 1 arg"]};
+            false ->
+                {values, Ok_13, Vals_12} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_13 =:= nil orelse Ok_13 =:= []) of
+                    true -> {values, nil, Vals_12};
+                    false ->
+                        {values, Okd_5, Dv_3} = xaire_deref(al_nth(0, Vals_12), Dgen),
+                        case (Okd_5 =:= nil orelse Okd_5 =:= []) of
+                            true -> {values, nil, Dv_3};
+                            false -> case (is_tuple(Dv_3) andalso element(1, Dv_3) =:= al_vec) of
+                                true -> {values, Ok2_14, Nenv_16} = xaire_bind_dsts_loop(Dsts, [al_len(Dv_3)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_14 =:= nil orelse Ok2_14 =:= []) of
+                                    true -> {values, nil, Nenv_16};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_16)}
+                                end;
+                                false -> case al_truthy(xaire_tag_head_p(Dv_3, 'xaire-struct')) of
+                                    true -> {values, Ok2_15, Nenv_17} = xaire_bind_dsts_loop(
                                         Dsts,
-                                        [xaire_mk_b1((Dv =:= nil orelse Dv =:= []))],
+                                        [xaire_list_len(al_nth(2, Dv_3))],
                                         Env,
                                         Facts,
                                         Chkf,
@@ -12480,778 +12801,443 @@ xaire_exec_inst(Inst, St) ->
                                         Mem,
                                         al_nth(1, Fn)
                                     ),
-                                    case (Ok2_3 =:= nil orelse Ok2_3 =:= []) of
-                                        true -> {values, nil, Nenv_3};
-                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_3)}
+                                    case (Ok2_15 =:= nil orelse Ok2_15 =:= []) of
+                                        true -> {values, nil, Nenv_17};
+                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_17)}
+                                    end;
+                                    false -> case (al_truthy(xaire_tag_head_p(Dv_3, 'xaire-href')) andalso (al_nth(2, Dv_3) == 5)) of
+                                        true -> Addr = al_nth(1, Dv_3),
+                                        Hk = xaire_href_hdr_kind(Addr, Mem),
+                                        Vlen = case (is_number(Hk) andalso (Hk == 104)) of
+                                            true -> xaire_unwrap_int(xaire_mem_load(Mem, (Addr + 8), "i64"));
+                                            false -> case (is_number(Hk) andalso ((Hk == 120) orelse (Hk == 152))) of
+                                                true -> al_div((xaire_href_totb(Addr, Mem) - 8), 8);
+                                                false -> nil
+                                            end
+                                        end,
+                                        case (Vlen =:= nil orelse Vlen =:= []) of
+                                            true -> {values, nil, [trap, "type", "h.vec.len expects vec or struct"]};
+                                            false ->
+                                                {values, Ok2_16, Nenv_18} = xaire_bind_dsts_loop(Dsts, [Vlen], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                                case (Ok2_16 =:= nil orelse Ok2_16 =:= []) of
+                                                    true -> {values, nil, Nenv_18};
+                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_18)}
+                                                end
+                                        end;
+                                        false -> {values, nil, [trap, "type", "h.vec.len expects vec or struct"]}
                                     end
+                                end
                             end
-                    end
-            end;
-            false -> case (Op =:= "h.is") of
-                true -> case ((xaire_list_len(Args) < 2) orelse (not (al_car(al_nth(0, Args)) =:= 'imm-kind'))) of
-                    true -> {values, nil, [trap, "arity", "h.is expects kind and val"]};
+                        end
+                end
+        end;
+        'h.vec.ref' -> case (xaire_list_len(Args) < 2) of
+            true -> {values, nil, [trap, "arity", "h.vec.ref expects 2 args"]};
+            false ->
+                {values, Ok_14, Vals_13} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_14 =:= nil orelse Ok_14 =:= []) of
+                    true -> {values, nil, Vals_13};
                     false ->
-                        Kname = al_nth(1, al_nth(0, Args)),
-                        {values, Ok_2, Vals_2} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
-                        case (Ok_2 =:= nil orelse Ok_2 =:= []) of
-                            true -> {values, nil, Vals_2};
-                            false ->
-                                {values, Okk, Res} = xaire_val_is_kind_p(al_nth(0, Vals_2), Kname, Dgen, Mem),
-                                case (Okk =:= nil orelse Okk =:= []) of
-                                    true -> {values, nil, Res};
+                        {values, Okd_6, Dv_4} = xaire_deref(al_nth(0, Vals_13), Dgen),
+                        case (Okd_6 =:= nil orelse Okd_6 =:= []) of
+                            true -> {values, nil, Dv_4};
+                            false -> case (is_tuple(Dv_4) andalso element(1, Dv_4) =:= al_vec) of
+                                true -> {values, Oki, Idx} = xaire_resolve_idx(al_nth(1, Vals_13), al_len(Dv_4), "h.vec.ref"),
+                                case (Oki =:= nil orelse Oki =:= []) of
+                                    true -> {values, nil, Idx};
                                     false ->
-                                        {values, Ok2_4, Nenv_4} = xaire_bind_dsts_loop(Dsts, [xaire_mk_b1(Res)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                        case (Ok2_4 =:= nil orelse Ok2_4 =:= []) of
-                                            true -> {values, nil, Nenv_4};
-                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_4)}
+                                        {values, Ok2_17, Nenv_19} = xaire_bind_dsts_loop(Dsts, [al_at(Dv_4, Idx)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                        case (Ok2_17 =:= nil orelse Ok2_17 =:= []) of
+                                            true -> {values, nil, Nenv_19};
+                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_19)}
+                                        end
+                                end;
+                                false -> case al_truthy(xaire_tag_head_p(Dv_4, 'xaire-struct')) of
+                                    true -> Fs = al_nth(2, Dv_4),
+                                    {values, Oki_1, Idx_1} = xaire_resolve_idx(al_nth(1, Vals_13), xaire_list_len(Fs), "h.vec.ref"),
+                                    case (Oki_1 =:= nil orelse Oki_1 =:= []) of
+                                        true -> {values, nil, Idx_1};
+                                        false ->
+                                            {values, Ok2_18, Nenv_20} = xaire_bind_dsts_loop(Dsts, [al_nth(Idx_1, Fs)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                            case (Ok2_18 =:= nil orelse Ok2_18 =:= []) of
+                                                true -> {values, nil, Nenv_20};
+                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_20)}
+                                            end
+                                    end;
+                                    false -> case (al_truthy(xaire_tag_head_p(Dv_4, 'xaire-href')) andalso (al_nth(2, Dv_4) == 5)) of
+                                        true -> Addr_1 = al_nth(1, Dv_4),
+                                        Hk_1 = xaire_href_hdr_kind(Addr_1, Mem),
+                                        case (is_number(Hk_1) andalso (Hk_1 == 104)) of
+                                            true -> Vlen_1 = xaire_unwrap_int(xaire_mem_load(Mem, (Addr_1 + 8), "i64")),
+                                            {values, Oki_2, Idx_2} = xaire_resolve_idx(al_nth(1, Vals_13), Vlen_1, "h.vec.ref"),
+                                            case (Oki_2 =:= nil orelse Oki_2 =:= []) of
+                                                true -> {values, nil, Idx_2};
+                                                false ->
+                                                    {values, Ok2_19, Nenv_21} = xaire_bind_dsts_loop(
+                                                        Dsts,
+                                                        [xaire_mem_load(Mem, ((Addr_1 + 16) + (Idx_2 * 8)), "val")],
+                                                        Env,
+                                                        Facts,
+                                                        Chkf,
+                                                        Dgen,
+                                                        Mem,
+                                                        al_nth(1, Fn)
+                                                    ),
+                                                    case (Ok2_19 =:= nil orelse Ok2_19 =:= []) of
+                                                        true -> {values, nil, Nenv_21};
+                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_21)}
+                                                    end
+                                            end;
+                                            false -> case (is_number(Hk_1) andalso ((Hk_1 == 120) orelse (Hk_1 == 152))) of
+                                                true -> Nfields = al_div((xaire_href_totb(Addr_1, Mem) - 8), 8),
+                                                {values, Oki_3, Idx_3} = xaire_resolve_idx(al_nth(1, Vals_13), Nfields, "h.vec.ref"),
+                                                case (Oki_3 =:= nil orelse Oki_3 =:= []) of
+                                                    true -> {values, nil, Idx_3};
+                                                    false ->
+                                                        Rv = case (Idx_3 == 0) of
+                                                            true -> xaire_mem_load(Mem, (Addr_1 + 8), "val");
+                                                            false -> case (Hk_1 == 120) of
+                                                                true -> xaire_wrap_arena(
+                                                                    xaire_unwrap_f64(xaire_mem_load(Mem, ((Addr_1 + 16) + ((Idx_3 - 1) * 8)), "f64")),
+                                                                    Astk
+                                                                );
+                                                                false -> Iv = xaire_unwrap_int(xaire_mem_load(Mem, ((Addr_1 + 16) + ((Idx_3 - 1) * 8)), "i64")),
+                                                                case al_truthy(xaire_fixnum_p(Iv)) of
+                                                                    true -> Iv;
+                                                                    false -> xaire_wrap_arena(Iv, Astk)
+                                                                end
+                                                            end
+                                                        end,
+                                                        {values, Ok2_20, Nenv_22} = xaire_bind_dsts_loop(Dsts, [Rv], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                                        case (Ok2_20 =:= nil orelse Ok2_20 =:= []) of
+                                                            true -> {values, nil, Nenv_22};
+                                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_22)}
+                                                        end
+                                                end;
+                                                false -> {values, nil, [trap, "type", "h.vec.ref expects vec or struct"]}
+                                            end
+                                        end;
+                                        false -> {values, nil, [trap, "type", "h.vec.ref expects vec or struct"]}
+                                    end
+                                end
+                            end
+                        end
+                end
+        end;
+        AlCase_5 when AlCase_5 =:= 'h.vec.set'; AlCase_5 =:= 'h.vec.set.reuse' -> case (xaire_list_len(Args) < 3) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects 3 args")]};
+            false ->
+                {values, Ok_15, Vals_14} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_15 =:= nil orelse Ok_15 =:= []) of
+                    true -> {values, nil, Vals_14};
+                    false ->
+                        {values, Okd_7, Dv_5} = xaire_deref(al_nth(0, Vals_14), Dgen),
+                        case (Okd_7 =:= nil orelse Okd_7 =:= []) of
+                            true -> {values, nil, Dv_5};
+                            false -> case (is_tuple(Dv_5) andalso element(1, Dv_5) =:= al_vec) of
+                                true -> {values, Oki_4, Idx_4} = xaire_resolve_idx(al_nth(1, Vals_14), al_len(Dv_5), Op),
+                                case (Oki_4 =:= nil orelse Oki_4 =:= []) of
+                                    true -> {values, nil, Idx_4};
+                                    false ->
+                                        Res_9 = xaire_wrap_arena(vec_set(Dv_5, Idx_4, al_nth(2, Vals_14)), Astk),
+                                        {values, Ok2_21, Nenv_23} = xaire_bind_dsts_loop(Dsts, [Res_9], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                        case (Ok2_21 =:= nil orelse Ok2_21 =:= []) of
+                                            true -> {values, nil, Nenv_23};
+                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_23)}
+                                        end
+                                end;
+                                false -> case al_truthy(xaire_tag_head_p(Dv_5, 'xaire-struct')) of
+                                    true -> Fs_1 = al_nth(2, Dv_5),
+                                    {values, Oki_5, Idx_5} = xaire_resolve_idx(al_nth(1, Vals_14), xaire_list_len(Fs_1), Op),
+                                    case (Oki_5 =:= nil orelse Oki_5 =:= []) of
+                                        true -> {values, nil, Idx_5};
+                                        false ->
+                                            Res_10 = xaire_wrap_arena(
+                                                xaire_mk_struct(al_nth(1, Dv_5), xaire_list_set(Fs_1, Idx_5, al_nth(2, Vals_14))),
+                                                Astk
+                                            ),
+                                            {values, Ok2_22, Nenv_24} = xaire_bind_dsts_loop(Dsts, [Res_10], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                            case (Ok2_22 =:= nil orelse Ok2_22 =:= []) of
+                                                true -> {values, nil, Nenv_24};
+                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_24)}
+                                            end
+                                    end;
+                                    false -> {values, nil, [trap, "type", (Op ++ " expects vec or struct")]}
+                                end
+                            end
+                        end
+                end
+        end;
+        'h.str.len' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "h.str.len expects 1 arg"]};
+            false ->
+                {values, Ok_16, Vals_15} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_16 =:= nil orelse Ok_16 =:= []) of
+                    true -> {values, nil, Vals_15};
+                    false ->
+                        {values, Okd_8, Dv_6} = xaire_deref(al_nth(0, Vals_15), Dgen),
+                        case (Okd_8 =:= nil orelse Okd_8 =:= []) of
+                            true -> {values, nil, Dv_6};
+                            false -> case (not is_list(Dv_6)) of
+                                true -> {values, nil, [trap, "type", "h.str.len expects string"]};
+                                false -> {values, Ok2_23, Nenv_25} = xaire_bind_dsts_loop(Dsts, [al_len(Dv_6)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_23 =:= nil orelse Ok2_23 =:= []) of
+                                    true -> {values, nil, Nenv_25};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_25)}
+                                end
+                            end
+                        end
+                end
+        end;
+        'h.str.byte' -> case (xaire_list_len(Args) < 2) of
+            true -> {values, nil, [trap, "arity", "h.str.byte expects 2 args"]};
+            false ->
+                {values, Ok_17, Vals_16} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_17 =:= nil orelse Ok_17 =:= []) of
+                    true -> {values, nil, Vals_16};
+                    false ->
+                        {values, Okd_9, Dv_7} = xaire_deref(al_nth(0, Vals_16), Dgen),
+                        case (Okd_9 =:= nil orelse Okd_9 =:= []) of
+                            true -> {values, nil, Dv_7};
+                            false -> case (not is_list(Dv_7)) of
+                                true -> {values, nil, [trap, "type", "h.str.byte expects string"]};
+                                false -> {values, Oki_6, Idx_6} = xaire_resolve_idx(al_nth(1, Vals_16), al_len(Dv_7), "h.str.byte"),
+                                case (Oki_6 =:= nil orelse Oki_6 =:= []) of
+                                    true -> {values, nil, Idx_6};
+                                    false ->
+                                        {values, Ok2_24, Nenv_26} = xaire_bind_dsts_loop(Dsts, [al_at(Dv_7, Idx_6)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                        case (Ok2_24 =:= nil orelse Ok2_24 =:= []) of
+                                            true -> {values, nil, Nenv_26};
+                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_26)}
+                                        end
+                                end
+                            end
+                        end
+                end
+        end;
+        'h.str.cat' -> {values, Ok_18, Vals_17} = xaire_eval_ops(Args, Env, Mdata, Vt),
+        case (Ok_18 =:= nil orelse Ok_18 =:= []) of
+            true -> {values, nil, Vals_17};
+            false ->
+                {values, Okd_10, Dvals_2} = xaire_deref_list(Vals_17, Dgen, nil),
+                case (Okd_10 =:= nil orelse Okd_10 =:= []) of
+                    true -> {values, nil, Dvals_2};
+                    false -> case (not al_truthy(xaire_all_strs_p(Dvals_2))) of
+                        true -> {values, nil, [trap, "type", "h.str.cat expects strings"]};
+                        false -> Res_11 = xaire_wrap_arena(bytes_concat(Dvals_2), Astk),
+                        {values, Ok2_25, Nenv_27} = xaire_bind_dsts_loop(Dsts, [Res_11], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                        case (Ok2_25 =:= nil orelse Ok2_25 =:= []) of
+                            true -> {values, nil, Nenv_27};
+                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_27)}
+                        end
+                    end
+                end
+        end;
+        'h.map.get' -> case (xaire_list_len(Args) < 2) of
+            true -> {values, nil, [trap, "arity", "h.map.get expects 2 args"]};
+            false ->
+                {values, Ok_19, Vals_18} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_19 =:= nil orelse Ok_19 =:= []) of
+                    true -> {values, nil, Vals_18};
+                    false ->
+                        {values, Okd_11, Dm} = xaire_deref(al_nth(0, Vals_18), Dgen),
+                        case (Okd_11 =:= nil orelse Okd_11 =:= []) of
+                            true -> {values, nil, Dm};
+                            false ->
+                                {values, Okc_1, Err_1} = xaire_check_no_dead_wl([al_nth(1, Vals_18)], Dgen, xaire_st_agen(St)),
+                                case (Okc_1 =:= nil orelse Okc_1 =:= []) of
+                                    true -> {values, nil, Err_1};
+                                    false ->
+                                        {values, Okd2, Dk} = xaire_deref(al_nth(1, Vals_18), Dgen),
+                                        case (Okd2 =:= nil orelse Okd2 =:= []) of
+                                            true -> {values, nil, Dk};
+                                            false -> case (not is_map(Dm)) of
+                                                true -> {values, nil, [trap, "type", "h.map.get expects map"]};
+                                                false -> {values, Ok2_26, Nenv_28} = xaire_bind_dsts_loop(
+                                                    Dsts,
+                                                    [xaire_map_get_key(Dm, Dk, Mem)],
+                                                    Env,
+                                                    Facts,
+                                                    Chkf,
+                                                    Dgen,
+                                                    Mem,
+                                                    al_nth(1, Fn)
+                                                ),
+                                                case (Ok2_26 =:= nil orelse Ok2_26 =:= []) of
+                                                    true -> {values, nil, Nenv_28};
+                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_28)}
+                                                end
+                                            end
                                         end
                                 end
                         end
-                end;
-                false -> case (Op =:= "h.check") of
-                    true -> case ((xaire_list_len(Args) < 2) orelse (not (al_car(al_nth(0, Args)) =:= 'imm-kind'))) of
-                        true -> {values, nil, [trap, "arity", "h.check expects kind and val"]};
-                        false ->
-                            Kname_1 = al_nth(1, al_nth(0, Args)),
-                            {values, Ok_3, Vals_3} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
-                            case (Ok_3 =:= nil orelse Ok_3 =:= []) of
-                                true -> {values, nil, Vals_3};
-                                false ->
-                                    {values, Okk_1, Res_1} = xaire_val_is_kind_p(al_nth(0, Vals_3), Kname_1, Dgen, Mem),
-                                    case (Okk_1 =:= nil orelse Okk_1 =:= []) of
-                                        true -> {values, nil, Res_1};
-                                        false -> case (Res_1 =:= nil orelse Res_1 =:= []) of
-                                            true -> {values, nil, [trap, "type", ("h.check failed: expected " ++ Kname_1)]};
-                                            false -> {values, Ok2_5, Nenv_5} = xaire_bind_dsts_loop(Dsts, Vals_3, Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                            case (Ok2_5 =:= nil orelse Ok2_5 =:= []) of
-                                                true -> {values, nil, Nenv_5};
-                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_5)}
-                                            end
-                                        end
-                                    end
-                            end
-                    end;
-                    false -> case (Op =:= "h.refine") of
-                        true -> case ((xaire_list_len(Args) < 2) orelse (not (al_car(al_nth(1, Args)) =:= 'imm-fact'))) of
-                            true -> {values, nil, [trap, "arity", "h.refine expects val and fact"]};
+                end
+        end;
+        AlCase_6 when AlCase_6 =:= 'h.map.put'; AlCase_6 =:= 'h.map.put.reuse' -> case (xaire_list_len(Args) < 3) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects 3 args")]};
+            false ->
+                {values, Ok_20, Vals_19} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_20 =:= nil orelse Ok_20 =:= []) of
+                    true -> {values, nil, Vals_19};
+                    false ->
+                        {values, Okd_12, Dm_1} = xaire_deref(al_nth(0, Vals_19), Dgen),
+                        case (Okd_12 =:= nil orelse Okd_12 =:= []) of
+                            true -> {values, nil, Dm_1};
                             false ->
-                                Rfact = al_nth(1, al_nth(1, Args)),
-                                {values, Ok_4, Val0} = xaire_eval_op(al_nth(0, Args), Env, Mdata, Vt),
-                                case (Ok_4 =:= nil orelse Ok_4 =:= []) of
-                                    true -> {values, nil, Val0};
+                                {values, Okc_2, Err_2} = xaire_check_no_dead_wl([al_nth(1, Vals_19)], Dgen, xaire_st_agen(St)),
+                                case (Okc_2 =:= nil orelse Okc_2 =:= []) of
+                                    true -> {values, nil, Err_2};
                                     false ->
-                                        {values, Okc, Err} = case al_truthy(Chkf) of
-                                            true -> xaire_check_fact(Val0, Rfact, Env, Dgen, Mem, (al_nth(1, Fn) ++ " h.refine"));
-                                            false -> {values, true, nil}
-                                        end,
-                                        case (Okc =:= nil orelse Okc =:= []) of
-                                            true -> {values, nil, Err};
-                                            false ->
-                                                {values, Ok2_6, Nenv_6} = xaire_bind_dsts_loop(Dsts, [Val0], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                case (Ok2_6 =:= nil orelse Ok2_6 =:= []) of
-                                                    true -> {values, nil, Nenv_6};
-                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_6)}
+                                        {values, Okd2_1, Dk_1} = xaire_deref(al_nth(1, Vals_19), Dgen),
+                                        case (Okd2_1 =:= nil orelse Okd2_1 =:= []) of
+                                            true -> {values, nil, Dk_1};
+                                            false -> case (not is_map(Dm_1)) of
+                                                true -> {values, nil, [trap, "type", (Op ++ " expects map")]};
+                                                false -> Res_12 = xaire_wrap_arena(xaire_map_put_key(Dm_1, Dk_1, al_nth(2, Vals_19), Mem), Astk),
+                                                {values, Ok2_27, Nenv_29} = xaire_bind_dsts_loop(Dsts, [Res_12], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                                case (Ok2_27 =:= nil orelse Ok2_27 =:= []) of
+                                                    true -> {values, nil, Nenv_29};
+                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_29)}
                                                 end
+                                            end
                                         end
                                 end
-                        end;
-                        false -> case ((Op =:= "h.add") orelse
-                            (Op =:= "h.sub") orelse
-                            (Op =:= "h.mul") orelse
-                            (Op =:= "h.div") orelse
-                            (Op =:= "h.mod")) of
-                            true -> case (xaire_list_len(Args) < 2) of
-                                true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
-                                false ->
-                                    {values, Ok_5, Vals_4} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                    case (Ok_5 =:= nil orelse Ok_5 =:= []) of
-                                        true -> {values, nil, Vals_4};
-                                        false ->
-                                            {values, Ok1, Dv0} = xaire_deref_mem(al_nth(0, Vals_4), Dgen, Mem),
-                                            case (Ok1 =:= nil orelse Ok1 =:= []) of
-                                                true -> {values, nil, Dv0};
-                                                false ->
-                                                    {values, Ok2_7, Dv1} = xaire_deref_mem(al_nth(1, Vals_4), Dgen, Mem),
-                                                    case (Ok2_7 =:= nil orelse Ok2_7 =:= []) of
-                                                        true -> {values, nil, Dv1};
-                                                        false ->
-                                                            {values, Ok3, Res_2} = xaire_eval_h_num_op(Op, Dv0, Dv1, Astk),
-                                                            case (Ok3 =:= nil orelse Ok3 =:= []) of
-                                                                true -> {values, nil, Res_2};
-                                                                false ->
-                                                                    {values, Ok4, Nenv_7} = xaire_bind_dsts_loop(Dsts, [Res_2], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                    case (Ok4 =:= nil orelse Ok4 =:= []) of
-                                                                        true -> {values, nil, Nenv_7};
-                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_7)}
-                                                                    end
-                                                            end
-                                                    end
-                                            end
-                                    end
-                            end;
-                            false -> case ((Op =:= "h.fx.add") orelse
-                                (Op =:= "h.fx.sub") orelse
-                                (Op =:= "h.fx.mul") orelse
-                                (Op =:= "h.fx.div") orelse
-                                (Op =:= "h.fx.mod") orelse
-                                (Op =:= "h.fx.and") orelse
-                                (Op =:= "h.fx.or") orelse
-                                (Op =:= "h.fx.xor") orelse
-                                (Op =:= "h.fx.shl") orelse
-                                (Op =:= "h.fx.shr")) of
-                                true -> case (xaire_list_len(Args) < 2) of
-                                    true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
-                                    false ->
-                                        {values, Ok_6, Vals_5} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                        case (Ok_6 =:= nil orelse Ok_6 =:= []) of
-                                            true -> {values, nil, Vals_5};
+                        end
+                end
+        end;
+        'h.rev.reuse' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "h.rev.reuse expects 1 or 2 args"]};
+            false ->
+                {values, Ok_21, Vals_20} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_21 =:= nil orelse Ok_21 =:= []) of
+                    true -> {values, nil, Vals_20};
+                    false ->
+                        Tail = case (xaire_list_len(Vals_20) >= 2) of
+                            true -> al_nth(1, Vals_20);
+                            false -> nil
+                        end,
+                        {values, Okr, Revl} = xaire_rev_append_deref(al_nth(0, Vals_20), Tail, Dgen),
+                        case (Okr =:= nil orelse Okr =:= []) of
+                            true -> {values, nil, Revl};
+                            false ->
+                                Res_13 = xaire_wrap_arena(Revl, Astk),
+                                {values, Ok2_28, Nenv_30} = xaire_bind_dsts_loop(Dsts, [Res_13], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_28 =:= nil orelse Ok2_28 =:= []) of
+                                    true -> {values, nil, Nenv_30};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_30)}
+                                end
+                        end
+                end
+        end;
+        'h.struct.new' -> HasK = ((is_list(Args) andalso Args =/= []) andalso (al_car(al_nth(0, Args)) =:= 'imm-kind')),
+        Kname_2 = case al_truthy(HasK) of
+            true -> al_nth(1, al_nth(0, Args));
+            false -> "vec"
+        end,
+        Fargs = case al_truthy(HasK) of
+            true -> al_cdr(Args);
+            false -> Args
+        end,
+        {values, Ok_22, Vals_21} = xaire_eval_ops(Fargs, Env, Mdata, Vt),
+        case (Ok_22 =:= nil orelse Ok_22 =:= []) of
+            true -> {values, nil, Vals_21};
+            false ->
+                Res_14 = xaire_wrap_arena(xaire_mk_struct(Kname_2, Vals_21), Astk),
+                {values, Ok2_29, Nenv_31} = xaire_bind_dsts_loop(Dsts, [Res_14], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                case (Ok2_29 =:= nil orelse Ok2_29 =:= []) of
+                    true -> {values, nil, Nenv_31};
+                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_31)}
+                end
+        end;
+        'h.struct.get' -> HasK_1 = ((is_list(Args) andalso Args =/= []) andalso (al_car(al_nth(0, Args)) =:= 'imm-kind')),
+        Kname_3 = case al_truthy(HasK_1) of
+            true -> al_nth(1, al_nth(0, Args));
+            false -> nil
+        end,
+        Rem = case al_truthy(HasK_1) of
+            true -> al_cdr(Args);
+            false -> Args
+        end,
+        case (xaire_list_len(Rem) < 2) of
+            true -> {values, nil, [trap, "arity", "h.struct.get expects struct and index"]};
+            false ->
+                {values, Ok_23, Vals_22} = xaire_eval_ops(Rem, Env, Mdata, Vt),
+                case (Ok_23 =:= nil orelse Ok_23 =:= []) of
+                    true -> {values, nil, Vals_22};
+                    false ->
+                        {values, Okd_13, Ds} = xaire_deref(al_nth(0, Vals_22), Dgen),
+                        case (Okd_13 =:= nil orelse Okd_13 =:= []) of
+                            true -> {values, nil, Ds};
+                            false ->
+                                Idx_7 = xaire_unwrap_strict_int(al_nth(1, Vals_22)),
+                                case (Idx_7 =:= nil orelse Idx_7 =:= []) of
+                                    true -> {values, nil, [trap, "type", "h.struct.get expects int index"]};
+                                    false -> case al_truthy(xaire_tag_head_p(Ds, 'xaire-struct')) of
+                                        true -> case ((not (Kname_3 =:= nil orelse Kname_3 =:= [])) andalso (not (Kname_3 =:= al_nth(1, Ds)))) of
+                                            true -> {values, nil, [trap, "type", ("h.struct.get kind mismatch: expected " ++ Kname_3)]};
                                             false ->
-                                                {values, Okd_1, Dvals} = xaire_deref_list(Vals_5, Dgen, nil),
-                                                case (Okd_1 =:= nil orelse Okd_1 =:= []) of
-                                                    true -> {values, nil, Dvals};
+                                                Fs_2 = al_nth(2, Ds),
+                                                case ((Idx_7 < 0) orelse (Idx_7 >= xaire_list_len(Fs_2))) of
+                                                    true -> {values, nil, [trap, "bounds", "h.struct.get index out of bounds"]};
                                                     false ->
-                                                        {values, Ok3_1, Res_3} = xaire_eval_h_fx_op(Op, al_nth(0, Dvals), al_nth(1, Dvals)),
-                                                        case (Ok3_1 =:= nil orelse Ok3_1 =:= []) of
-                                                            true -> {values, nil, Res_3};
-                                                            false ->
-                                                                {values, Ok4_1, Nenv_8} = xaire_bind_dsts_loop(Dsts, [Res_3], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                case (Ok4_1 =:= nil orelse Ok4_1 =:= []) of
-                                                                    true -> {values, nil, Nenv_8};
-                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_8)}
-                                                                end
-                                                        end
-                                                end
-                                        end
-                                end;
-                                false -> case ((Op =:= "h.lt") orelse
-                                    (Op =:= "h.le") orelse
-                                    (Op =:= "h.gt") orelse
-                                    (Op =:= "h.ge") orelse
-                                    (Op =:= "h.num.eq") orelse
-                                    (Op =:= "h.fx.eq") orelse
-                                    (Op =:= "h.fx.lt") orelse
-                                    (Op =:= "h.fx.le") orelse
-                                    (Op =:= "h.fx.gt") orelse
-                                    (Op =:= "h.fx.ge") orelse
-                                    (Op =:= "h.eq") orelse
-                                    (Op =:= "h.ne") orelse
-                                    (Op =:= "h.equal")) of
-                                    true -> case (xaire_list_len(Args) < 2) of
-                                        true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
-                                        false ->
-                                            {values, Ok_7, Vals_6} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                            case (Ok_7 =:= nil orelse Ok_7 =:= []) of
-                                                true -> {values, nil, Vals_6};
-                                                false ->
-                                                    {values, Okd_2, Dvals_1} = xaire_deref_list(Vals_6, Dgen, nil),
-                                                    case (Okd_2 =:= nil orelse Okd_2 =:= []) of
-                                                        true -> {values, nil, Dvals_1};
-                                                        false ->
-                                                            {values, Ok3_2, Res_4} = xaire_eval_h_cmp(Op, al_nth(0, Dvals_1), al_nth(1, Dvals_1), Dgen, Mem),
-                                                            case (Ok3_2 =:= nil orelse Ok3_2 =:= []) of
-                                                                true -> {values, nil, Res_4};
-                                                                false ->
-                                                                    {values, Ok4_2, Nenv_9} = xaire_bind_dsts_loop(Dsts, [Res_4], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                    case (Ok4_2 =:= nil orelse Ok4_2 =:= []) of
-                                                                        true -> {values, nil, Nenv_9};
-                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_9)}
-                                                                    end
-                                                            end
-                                                    end
-                                            end
-                                    end;
-                                    false -> case (Op =:= "h.f64.box") of
-                                        true -> case (xaire_list_len(Args) < 1) of
-                                            true -> {values, nil, [trap, "arity", "h.f64.box expects 1 arg"]};
-                                            false ->
-                                                {values, Ok_8, Vals_7} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                case (Ok_8 =:= nil orelse Ok_8 =:= []) of
-                                                    true -> {values, nil, Vals_7};
-                                                    false ->
-                                                        Fv = xaire_unwrap_f64(al_nth(0, Vals_7)),
-                                                        case (not is_float(Fv)) of
-                                                            true -> {values, nil, [trap, "type", "h.f64.box expects f64"]};
-                                                            false ->
-                                                                Res_5 = xaire_wrap_arena(Fv, Astk),
-                                                                {values, Ok2_8, Nenv_10} = xaire_bind_dsts_loop(Dsts, [Res_5], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                case (Ok2_8 =:= nil orelse Ok2_8 =:= []) of
-                                                                    true -> {values, nil, Nenv_10};
-                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_10)}
-                                                                end
+                                                        {values, Ok2_30, Nenv_32} = xaire_bind_dsts_loop(Dsts, [al_nth(Idx_7, Fs_2)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                                        case (Ok2_30 =:= nil orelse Ok2_30 =:= []) of
+                                                            true -> {values, nil, Nenv_32};
+                                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_32)}
                                                         end
                                                 end
                                         end;
-                                        false -> case (Op =:= "h.f64.unbox") of
-                                            true -> case (xaire_list_len(Args) < 1) of
-                                                true -> {values, nil, [trap, "arity", "h.f64.unbox expects 1 arg"]};
+                                        false -> case (is_tuple(Ds) andalso element(1, Ds) =:= al_vec) of
+                                            true -> case ((Idx_7 < 0) orelse (Idx_7 >= al_len(Ds))) of
+                                                true -> {values, nil, [trap, "bounds", "h.struct.get index out of bounds"]};
                                                 false ->
-                                                    {values, Ok_9, Vals_8} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                    case (Ok_9 =:= nil orelse Ok_9 =:= []) of
-                                                        true -> {values, nil, Vals_8};
-                                                        false ->
-                                                            {values, Okd_3, Dv_1} = xaire_deref_mem(al_nth(0, Vals_8), Dgen, Mem),
-                                                            case (Okd_3 =:= nil orelse Okd_3 =:= []) of
-                                                                true -> {values, nil, Dv_1};
-                                                                false ->
-                                                                    Fv_1 = case is_float(Dv_1) of
-                                                                        true -> Dv_1;
-                                                                        false -> case is_number(Dv_1) of
-                                                                            true -> al_f64(Dv_1);
-                                                                            false -> nil
-                                                                        end
-                                                                    end,
-                                                                    case (not is_float(Fv_1)) of
-                                                                        true -> {values, nil, [trap, "type", "h.f64.unbox expects boxed f64 or int"]};
-                                                                        false ->
-                                                                            {values, Ok2_9, Nenv_11} = xaire_bind_dsts_loop(Dsts, [xaire_mk_f64(Fv_1)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                            case (Ok2_9 =:= nil orelse Ok2_9 =:= []) of
-                                                                                true -> {values, nil, Nenv_11};
-                                                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_11)}
-                                                                            end
-                                                                    end
-                                                            end
+                                                    {values, Ok2_31, Nenv_33} = xaire_bind_dsts_loop(Dsts, [al_at(Ds, Idx_7)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                                    case (Ok2_31 =:= nil orelse Ok2_31 =:= []) of
+                                                        true -> {values, nil, Nenv_33};
+                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_33)}
                                                     end
                                             end;
-                                            false -> case (Op =:= "h.cons") of
-                                                true -> case (xaire_list_len(Args) < 2) of
-                                                    true -> {values, nil, [trap, "arity", "h.cons expects 2 args"]};
-                                                    false ->
-                                                        {values, Ok_10, Vals_9} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                        case (Ok_10 =:= nil orelse Ok_10 =:= []) of
-                                                            true -> {values, nil, Vals_9};
-                                                            false ->
-                                                                Res_6 = xaire_wrap_arena(al_cons(al_nth(0, Vals_9), al_nth(1, Vals_9)), Astk),
-                                                                {values, Ok2_10, Nenv_12} = xaire_bind_dsts_loop(Dsts, [Res_6], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                case (Ok2_10 =:= nil orelse Ok2_10 =:= []) of
-                                                                    true -> {values, nil, Nenv_12};
-                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_12)}
-                                                                end
-                                                        end
-                                                end;
-                                                false -> case ((Op =:= "h.car") orelse (Op =:= "h.cdr")) of
-                                                    true -> case (xaire_list_len(Args) < 1) of
-                                                        true -> {values, nil, [trap, "arity", (Op ++ " expects 1 arg")]};
-                                                        false ->
-                                                            {values, Ok_11, Vals_10} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                            case (Ok_11 =:= nil orelse Ok_11 =:= []) of
-                                                                true -> {values, nil, Vals_10};
-                                                                false ->
-                                                                    {values, Okd_4, Dv_2} = xaire_deref_mem(al_nth(0, Vals_10), Dgen, Mem),
-                                                                    case (Okd_4 =:= nil orelse Okd_4 =:= []) of
-                                                                        true -> {values, nil, Dv_2};
-                                                                        false -> case (Dv_2 =:= nil orelse Dv_2 =:= []) of
-                                                                            true -> {values, Ok2_11, Nenv_13} = xaire_bind_dsts_loop(Dsts, [nil], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                            case (Ok2_11 =:= nil orelse Ok2_11 =:= []) of
-                                                                                true -> {values, nil, Nenv_13};
-                                                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_13)}
-                                                                            end;
-                                                                            false -> case ((not (is_list(Dv_2) andalso Dv_2 =/= [])) orelse
-                                                                                al_truthy(xaire_raw_p(Dv_2)) orelse
-                                                                                al_truthy(xaire_special_val_p(Dv_2))) of
-                                                                                true -> {values, nil, [trap, "type", (Op ++ ": expected pair")]};
-                                                                                false -> Res_7 = case (Op =:= "h.car") of
-                                                                                    true -> al_car(Dv_2);
-                                                                                    false -> al_cdr(Dv_2)
-                                                                                end,
-                                                                                {values, Ok2_12, Nenv_14} = xaire_bind_dsts_loop(Dsts, [Res_7], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                case (Ok2_12 =:= nil orelse Ok2_12 =:= []) of
-                                                                                    true -> {values, nil, Nenv_14};
-                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_14)}
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                            end
-                                                    end;
-                                                    false -> case (Op =:= "h.vec.new") of
-                                                        true -> {values, Ok_12, Vals_11} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                        case (Ok_12 =:= nil orelse Ok_12 =:= []) of
-                                                            true -> {values, nil, Vals_11};
-                                                            false ->
-                                                                Res_8 = xaire_wrap_arena(xaire_list_to_vec(Vals_11), Astk),
-                                                                {values, Ok2_13, Nenv_15} = xaire_bind_dsts_loop(Dsts, [Res_8], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                case (Ok2_13 =:= nil orelse Ok2_13 =:= []) of
-                                                                    true -> {values, nil, Nenv_15};
-                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_15)}
-                                                                end
-                                                        end;
-                                                        false -> case (Op =:= "h.vec.len") of
-                                                            true -> case (xaire_list_len(Args) < 1) of
-                                                                true -> {values, nil, [trap, "arity", "h.vec.len expects 1 arg"]};
-                                                                false ->
-                                                                    {values, Ok_13, Vals_12} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                    case (Ok_13 =:= nil orelse Ok_13 =:= []) of
-                                                                        true -> {values, nil, Vals_12};
-                                                                        false ->
-                                                                            {values, Okd_5, Dv_3} = xaire_deref(al_nth(0, Vals_12), Dgen),
-                                                                            case (Okd_5 =:= nil orelse Okd_5 =:= []) of
-                                                                                true -> {values, nil, Dv_3};
-                                                                                false -> case (is_tuple(Dv_3) andalso element(1, Dv_3) =:= al_vec) of
-                                                                                    true -> {values, Ok2_14, Nenv_16} = xaire_bind_dsts_loop(Dsts, [al_len(Dv_3)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                    case (Ok2_14 =:= nil orelse Ok2_14 =:= []) of
-                                                                                        true -> {values, nil, Nenv_16};
-                                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_16)}
-                                                                                    end;
-                                                                                    false -> case al_truthy(xaire_tag_head_p(Dv_3, 'xaire-struct')) of
-                                                                                        true -> {values, Ok2_15, Nenv_17} = xaire_bind_dsts_loop(
-                                                                                            Dsts,
-                                                                                            [xaire_list_len(al_nth(2, Dv_3))],
-                                                                                            Env,
-                                                                                            Facts,
-                                                                                            Chkf,
-                                                                                            Dgen,
-                                                                                            Mem,
-                                                                                            al_nth(1, Fn)
-                                                                                        ),
-                                                                                        case (Ok2_15 =:= nil orelse Ok2_15 =:= []) of
-                                                                                            true -> {values, nil, Nenv_17};
-                                                                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_17)}
-                                                                                        end;
-                                                                                        false -> case (al_truthy(xaire_tag_head_p(Dv_3, 'xaire-href')) andalso (al_nth(2, Dv_3) == 5)) of
-                                                                                            true -> Addr = al_nth(1, Dv_3),
-                                                                                            Hk = xaire_href_hdr_kind(Addr, Mem),
-                                                                                            Vlen = case (is_number(Hk) andalso (Hk == 104)) of
-                                                                                                true -> xaire_unwrap_int(xaire_mem_load(Mem, (Addr + 8), "i64"));
-                                                                                                false -> case (is_number(Hk) andalso ((Hk == 120) orelse (Hk == 152))) of
-                                                                                                    true -> al_div((xaire_href_totb(Addr, Mem) - 8), 8);
-                                                                                                    false -> nil
-                                                                                                end
-                                                                                            end,
-                                                                                            case (Vlen =:= nil orelse Vlen =:= []) of
-                                                                                                true -> {values, nil, [trap, "type", "h.vec.len expects vec or struct"]};
-                                                                                                false ->
-                                                                                                    {values, Ok2_16, Nenv_18} = xaire_bind_dsts_loop(Dsts, [Vlen], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                    case (Ok2_16 =:= nil orelse Ok2_16 =:= []) of
-                                                                                                        true -> {values, nil, Nenv_18};
-                                                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_18)}
-                                                                                                    end
-                                                                                            end;
-                                                                                            false -> {values, nil, [trap, "type", "h.vec.len expects vec or struct"]}
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                    end
-                                                            end;
-                                                            false -> case (Op =:= "h.vec.ref") of
-                                                                true -> case (xaire_list_len(Args) < 2) of
-                                                                    true -> {values, nil, [trap, "arity", "h.vec.ref expects 2 args"]};
-                                                                    false ->
-                                                                        {values, Ok_14, Vals_13} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                        case (Ok_14 =:= nil orelse Ok_14 =:= []) of
-                                                                            true -> {values, nil, Vals_13};
-                                                                            false ->
-                                                                                {values, Okd_6, Dv_4} = xaire_deref(al_nth(0, Vals_13), Dgen),
-                                                                                case (Okd_6 =:= nil orelse Okd_6 =:= []) of
-                                                                                    true -> {values, nil, Dv_4};
-                                                                                    false -> case (is_tuple(Dv_4) andalso element(1, Dv_4) =:= al_vec) of
-                                                                                        true -> {values, Oki, Idx} = xaire_resolve_idx(al_nth(1, Vals_13), al_len(Dv_4), "h.vec.ref"),
-                                                                                        case (Oki =:= nil orelse Oki =:= []) of
-                                                                                            true -> {values, nil, Idx};
-                                                                                            false ->
-                                                                                                {values, Ok2_17, Nenv_19} = xaire_bind_dsts_loop(Dsts, [al_at(Dv_4, Idx)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                case (Ok2_17 =:= nil orelse Ok2_17 =:= []) of
-                                                                                                    true -> {values, nil, Nenv_19};
-                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_19)}
-                                                                                                end
-                                                                                        end;
-                                                                                        false -> case al_truthy(xaire_tag_head_p(Dv_4, 'xaire-struct')) of
-                                                                                            true -> Fs = al_nth(2, Dv_4),
-                                                                                            {values, Oki_1, Idx_1} = xaire_resolve_idx(al_nth(1, Vals_13), xaire_list_len(Fs), "h.vec.ref"),
-                                                                                            case (Oki_1 =:= nil orelse Oki_1 =:= []) of
-                                                                                                true -> {values, nil, Idx_1};
-                                                                                                false ->
-                                                                                                    {values, Ok2_18, Nenv_20} = xaire_bind_dsts_loop(Dsts, [al_nth(Idx_1, Fs)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                    case (Ok2_18 =:= nil orelse Ok2_18 =:= []) of
-                                                                                                        true -> {values, nil, Nenv_20};
-                                                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_20)}
-                                                                                                    end
-                                                                                            end;
-                                                                                            false -> case (al_truthy(xaire_tag_head_p(Dv_4, 'xaire-href')) andalso (al_nth(2, Dv_4) == 5)) of
-                                                                                                true -> Addr_1 = al_nth(1, Dv_4),
-                                                                                                Hk_1 = xaire_href_hdr_kind(Addr_1, Mem),
-                                                                                                case (is_number(Hk_1) andalso (Hk_1 == 104)) of
-                                                                                                    true -> Vlen_1 = xaire_unwrap_int(xaire_mem_load(Mem, (Addr_1 + 8), "i64")),
-                                                                                                    {values, Oki_2, Idx_2} = xaire_resolve_idx(al_nth(1, Vals_13), Vlen_1, "h.vec.ref"),
-                                                                                                    case (Oki_2 =:= nil orelse Oki_2 =:= []) of
-                                                                                                        true -> {values, nil, Idx_2};
-                                                                                                        false ->
-                                                                                                            {values, Ok2_19, Nenv_21} = xaire_bind_dsts_loop(
-                                                                                                                Dsts,
-                                                                                                                [xaire_mem_load(Mem, ((Addr_1 + 16) + (Idx_2 * 8)), "val")],
-                                                                                                                Env,
-                                                                                                                Facts,
-                                                                                                                Chkf,
-                                                                                                                Dgen,
-                                                                                                                Mem,
-                                                                                                                al_nth(1, Fn)
-                                                                                                            ),
-                                                                                                            case (Ok2_19 =:= nil orelse Ok2_19 =:= []) of
-                                                                                                                true -> {values, nil, Nenv_21};
-                                                                                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_21)}
-                                                                                                            end
-                                                                                                    end;
-                                                                                                    false -> case (is_number(Hk_1) andalso ((Hk_1 == 120) orelse (Hk_1 == 152))) of
-                                                                                                        true -> Nfields = al_div((xaire_href_totb(Addr_1, Mem) - 8), 8),
-                                                                                                        {values, Oki_3, Idx_3} = xaire_resolve_idx(al_nth(1, Vals_13), Nfields, "h.vec.ref"),
-                                                                                                        case (Oki_3 =:= nil orelse Oki_3 =:= []) of
-                                                                                                            true -> {values, nil, Idx_3};
-                                                                                                            false ->
-                                                                                                                Rv = case (Idx_3 == 0) of
-                                                                                                                    true -> xaire_mem_load(Mem, (Addr_1 + 8), "val");
-                                                                                                                    false -> case (Hk_1 == 120) of
-                                                                                                                        true -> xaire_wrap_arena(
-                                                                                                                            xaire_unwrap_f64(xaire_mem_load(Mem, ((Addr_1 + 16) + ((Idx_3 - 1) * 8)), "f64")),
-                                                                                                                            Astk
-                                                                                                                        );
-                                                                                                                        false -> Iv = xaire_unwrap_int(xaire_mem_load(Mem, ((Addr_1 + 16) + ((Idx_3 - 1) * 8)), "i64")),
-                                                                                                                        case al_truthy(xaire_fixnum_p(Iv)) of
-                                                                                                                            true -> Iv;
-                                                                                                                            false -> xaire_wrap_arena(Iv, Astk)
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end,
-                                                                                                                {values, Ok2_20, Nenv_22} = xaire_bind_dsts_loop(Dsts, [Rv], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                case (Ok2_20 =:= nil orelse Ok2_20 =:= []) of
-                                                                                                                    true -> {values, nil, Nenv_22};
-                                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_22)}
-                                                                                                                end
-                                                                                                        end;
-                                                                                                        false -> {values, nil, [trap, "type", "h.vec.ref expects vec or struct"]}
-                                                                                                    end
-                                                                                                end;
-                                                                                                false -> {values, nil, [trap, "type", "h.vec.ref expects vec or struct"]}
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                        end
-                                                                end;
-                                                                false -> case ((Op =:= "h.vec.set") orelse (Op =:= "h.vec.set.reuse")) of
-                                                                    true -> case (xaire_list_len(Args) < 3) of
-                                                                        true -> {values, nil, [trap, "arity", (Op ++ " expects 3 args")]};
-                                                                        false ->
-                                                                            {values, Ok_15, Vals_14} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                            case (Ok_15 =:= nil orelse Ok_15 =:= []) of
-                                                                                true -> {values, nil, Vals_14};
-                                                                                false ->
-                                                                                    {values, Okd_7, Dv_5} = xaire_deref(al_nth(0, Vals_14), Dgen),
-                                                                                    case (Okd_7 =:= nil orelse Okd_7 =:= []) of
-                                                                                        true -> {values, nil, Dv_5};
-                                                                                        false -> case (is_tuple(Dv_5) andalso element(1, Dv_5) =:= al_vec) of
-                                                                                            true -> {values, Oki_4, Idx_4} = xaire_resolve_idx(al_nth(1, Vals_14), al_len(Dv_5), Op),
-                                                                                            case (Oki_4 =:= nil orelse Oki_4 =:= []) of
-                                                                                                true -> {values, nil, Idx_4};
-                                                                                                false ->
-                                                                                                    Res_9 = xaire_wrap_arena(vec_set(Dv_5, Idx_4, al_nth(2, Vals_14)), Astk),
-                                                                                                    {values, Ok2_21, Nenv_23} = xaire_bind_dsts_loop(Dsts, [Res_9], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                    case (Ok2_21 =:= nil orelse Ok2_21 =:= []) of
-                                                                                                        true -> {values, nil, Nenv_23};
-                                                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_23)}
-                                                                                                    end
-                                                                                            end;
-                                                                                            false -> case al_truthy(xaire_tag_head_p(Dv_5, 'xaire-struct')) of
-                                                                                                true -> Fs_1 = al_nth(2, Dv_5),
-                                                                                                {values, Oki_5, Idx_5} = xaire_resolve_idx(al_nth(1, Vals_14), xaire_list_len(Fs_1), Op),
-                                                                                                case (Oki_5 =:= nil orelse Oki_5 =:= []) of
-                                                                                                    true -> {values, nil, Idx_5};
-                                                                                                    false ->
-                                                                                                        Res_10 = xaire_wrap_arena(
-                                                                                                            xaire_mk_struct(al_nth(1, Dv_5), xaire_list_set(Fs_1, Idx_5, al_nth(2, Vals_14))),
-                                                                                                            Astk
-                                                                                                        ),
-                                                                                                        {values, Ok2_22, Nenv_24} = xaire_bind_dsts_loop(Dsts, [Res_10], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                        case (Ok2_22 =:= nil orelse Ok2_22 =:= []) of
-                                                                                                            true -> {values, nil, Nenv_24};
-                                                                                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_24)}
-                                                                                                        end
-                                                                                                end;
-                                                                                                false -> {values, nil, [trap, "type", (Op ++ " expects vec or struct")]}
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                            end
-                                                                    end;
-                                                                    false -> case (Op =:= "h.str.len") of
-                                                                        true -> case (xaire_list_len(Args) < 1) of
-                                                                            true -> {values, nil, [trap, "arity", "h.str.len expects 1 arg"]};
-                                                                            false ->
-                                                                                {values, Ok_16, Vals_15} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                case (Ok_16 =:= nil orelse Ok_16 =:= []) of
-                                                                                    true -> {values, nil, Vals_15};
-                                                                                    false ->
-                                                                                        {values, Okd_8, Dv_6} = xaire_deref(al_nth(0, Vals_15), Dgen),
-                                                                                        case (Okd_8 =:= nil orelse Okd_8 =:= []) of
-                                                                                            true -> {values, nil, Dv_6};
-                                                                                            false -> case (not is_list(Dv_6)) of
-                                                                                                true -> {values, nil, [trap, "type", "h.str.len expects string"]};
-                                                                                                false -> {values, Ok2_23, Nenv_25} = xaire_bind_dsts_loop(Dsts, [al_len(Dv_6)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                case (Ok2_23 =:= nil orelse Ok2_23 =:= []) of
-                                                                                                    true -> {values, nil, Nenv_25};
-                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_25)}
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                end
-                                                                        end;
-                                                                        false -> case (Op =:= "h.str.byte") of
-                                                                            true -> case (xaire_list_len(Args) < 2) of
-                                                                                true -> {values, nil, [trap, "arity", "h.str.byte expects 2 args"]};
-                                                                                false ->
-                                                                                    {values, Ok_17, Vals_16} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                    case (Ok_17 =:= nil orelse Ok_17 =:= []) of
-                                                                                        true -> {values, nil, Vals_16};
-                                                                                        false ->
-                                                                                            {values, Okd_9, Dv_7} = xaire_deref(al_nth(0, Vals_16), Dgen),
-                                                                                            case (Okd_9 =:= nil orelse Okd_9 =:= []) of
-                                                                                                true -> {values, nil, Dv_7};
-                                                                                                false -> case (not is_list(Dv_7)) of
-                                                                                                    true -> {values, nil, [trap, "type", "h.str.byte expects string"]};
-                                                                                                    false -> {values, Oki_6, Idx_6} = xaire_resolve_idx(al_nth(1, Vals_16), al_len(Dv_7), "h.str.byte"),
-                                                                                                    case (Oki_6 =:= nil orelse Oki_6 =:= []) of
-                                                                                                        true -> {values, nil, Idx_6};
-                                                                                                        false ->
-                                                                                                            {values, Ok2_24, Nenv_26} = xaire_bind_dsts_loop(Dsts, [al_at(Dv_7, Idx_6)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                            case (Ok2_24 =:= nil orelse Ok2_24 =:= []) of
-                                                                                                                true -> {values, nil, Nenv_26};
-                                                                                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_26)}
-                                                                                                            end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                    end
-                                                                            end;
-                                                                            false -> case (Op =:= "h.str.cat") of
-                                                                                true -> {values, Ok_18, Vals_17} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                case (Ok_18 =:= nil orelse Ok_18 =:= []) of
-                                                                                    true -> {values, nil, Vals_17};
-                                                                                    false ->
-                                                                                        {values, Okd_10, Dvals_2} = xaire_deref_list(Vals_17, Dgen, nil),
-                                                                                        case (Okd_10 =:= nil orelse Okd_10 =:= []) of
-                                                                                            true -> {values, nil, Dvals_2};
-                                                                                            false -> case (not al_truthy(xaire_all_strs_p(Dvals_2))) of
-                                                                                                true -> {values, nil, [trap, "type", "h.str.cat expects strings"]};
-                                                                                                false -> Res_11 = xaire_wrap_arena(bytes_concat(Dvals_2), Astk),
-                                                                                                {values, Ok2_25, Nenv_27} = xaire_bind_dsts_loop(Dsts, [Res_11], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                case (Ok2_25 =:= nil orelse Ok2_25 =:= []) of
-                                                                                                    true -> {values, nil, Nenv_27};
-                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_27)}
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                end;
-                                                                                false -> case (Op =:= "h.map.get") of
-                                                                                    true -> case (xaire_list_len(Args) < 2) of
-                                                                                        true -> {values, nil, [trap, "arity", "h.map.get expects 2 args"]};
-                                                                                        false ->
-                                                                                            {values, Ok_19, Vals_18} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                            case (Ok_19 =:= nil orelse Ok_19 =:= []) of
-                                                                                                true -> {values, nil, Vals_18};
-                                                                                                false ->
-                                                                                                    {values, Okd_11, Dm} = xaire_deref(al_nth(0, Vals_18), Dgen),
-                                                                                                    case (Okd_11 =:= nil orelse Okd_11 =:= []) of
-                                                                                                        true -> {values, nil, Dm};
-                                                                                                        false ->
-                                                                                                            {values, Okc_1, Err_1} = xaire_check_no_dead_wl([al_nth(1, Vals_18)], Dgen, xaire_st_agen(St)),
-                                                                                                            case (Okc_1 =:= nil orelse Okc_1 =:= []) of
-                                                                                                                true -> {values, nil, Err_1};
-                                                                                                                false ->
-                                                                                                                    {values, Okd2, Dk} = xaire_deref(al_nth(1, Vals_18), Dgen),
-                                                                                                                    case (Okd2 =:= nil orelse Okd2 =:= []) of
-                                                                                                                        true -> {values, nil, Dk};
-                                                                                                                        false -> case (not is_map(Dm)) of
-                                                                                                                            true -> {values, nil, [trap, "type", "h.map.get expects map"]};
-                                                                                                                            false -> {values, Ok2_26, Nenv_28} = xaire_bind_dsts_loop(
-                                                                                                                                Dsts,
-                                                                                                                                [xaire_map_get_key(Dm, Dk, Mem)],
-                                                                                                                                Env,
-                                                                                                                                Facts,
-                                                                                                                                Chkf,
-                                                                                                                                Dgen,
-                                                                                                                                Mem,
-                                                                                                                                al_nth(1, Fn)
-                                                                                                                            ),
-                                                                                                                            case (Ok2_26 =:= nil orelse Ok2_26 =:= []) of
-                                                                                                                                true -> {values, nil, Nenv_28};
-                                                                                                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_28)}
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                            end
-                                                                                                    end
-                                                                                            end
-                                                                                    end;
-                                                                                    false -> case ((Op =:= "h.map.put") orelse (Op =:= "h.map.put.reuse")) of
-                                                                                        true -> case (xaire_list_len(Args) < 3) of
-                                                                                            true -> {values, nil, [trap, "arity", (Op ++ " expects 3 args")]};
-                                                                                            false ->
-                                                                                                {values, Ok_20, Vals_19} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                case (Ok_20 =:= nil orelse Ok_20 =:= []) of
-                                                                                                    true -> {values, nil, Vals_19};
-                                                                                                    false ->
-                                                                                                        {values, Okd_12, Dm_1} = xaire_deref(al_nth(0, Vals_19), Dgen),
-                                                                                                        case (Okd_12 =:= nil orelse Okd_12 =:= []) of
-                                                                                                            true -> {values, nil, Dm_1};
-                                                                                                            false ->
-                                                                                                                {values, Okc_2, Err_2} = xaire_check_no_dead_wl([al_nth(1, Vals_19)], Dgen, xaire_st_agen(St)),
-                                                                                                                case (Okc_2 =:= nil orelse Okc_2 =:= []) of
-                                                                                                                    true -> {values, nil, Err_2};
-                                                                                                                    false ->
-                                                                                                                        {values, Okd2_1, Dk_1} = xaire_deref(al_nth(1, Vals_19), Dgen),
-                                                                                                                        case (Okd2_1 =:= nil orelse Okd2_1 =:= []) of
-                                                                                                                            true -> {values, nil, Dk_1};
-                                                                                                                            false -> case (not is_map(Dm_1)) of
-                                                                                                                                true -> {values, nil, [trap, "type", (Op ++ " expects map")]};
-                                                                                                                                false -> Res_12 = xaire_wrap_arena(xaire_map_put_key(Dm_1, Dk_1, al_nth(2, Vals_19), Mem), Astk),
-                                                                                                                                {values, Ok2_27, Nenv_29} = xaire_bind_dsts_loop(Dsts, [Res_12], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                case (Ok2_27 =:= nil orelse Ok2_27 =:= []) of
-                                                                                                                                    true -> {values, nil, Nenv_29};
-                                                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_29)}
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                end
-                                                                                                        end
-                                                                                                end
-                                                                                        end;
-                                                                                        false -> case (Op =:= "h.rev.reuse") of
-                                                                                            true -> case (xaire_list_len(Args) < 1) of
-                                                                                                true -> {values, nil, [trap, "arity", "h.rev.reuse expects 1 or 2 args"]};
-                                                                                                false ->
-                                                                                                    {values, Ok_21, Vals_20} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                    case (Ok_21 =:= nil orelse Ok_21 =:= []) of
-                                                                                                        true -> {values, nil, Vals_20};
-                                                                                                        false ->
-                                                                                                            Tail = case (xaire_list_len(Vals_20) >= 2) of
-                                                                                                                true -> al_nth(1, Vals_20);
-                                                                                                                false -> nil
-                                                                                                            end,
-                                                                                                            {values, Okr, Revl} = xaire_rev_append_deref(al_nth(0, Vals_20), Tail, Dgen),
-                                                                                                            case (Okr =:= nil orelse Okr =:= []) of
-                                                                                                                true -> {values, nil, Revl};
-                                                                                                                false ->
-                                                                                                                    Res_13 = xaire_wrap_arena(Revl, Astk),
-                                                                                                                    {values, Ok2_28, Nenv_30} = xaire_bind_dsts_loop(Dsts, [Res_13], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                    case (Ok2_28 =:= nil orelse Ok2_28 =:= []) of
-                                                                                                                        true -> {values, nil, Nenv_30};
-                                                                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_30)}
-                                                                                                                    end
-                                                                                                            end
-                                                                                                    end
-                                                                                            end;
-                                                                                            false -> case (Op =:= "h.struct.new") of
-                                                                                                true -> HasK = ((is_list(Args) andalso Args =/= []) andalso (al_car(al_nth(0, Args)) =:= 'imm-kind')),
-                                                                                                Kname_2 = case al_truthy(HasK) of
-                                                                                                    true -> al_nth(1, al_nth(0, Args));
-                                                                                                    false -> "vec"
-                                                                                                end,
-                                                                                                Fargs = case al_truthy(HasK) of
-                                                                                                    true -> al_cdr(Args);
-                                                                                                    false -> Args
-                                                                                                end,
-                                                                                                {values, Ok_22, Vals_21} = xaire_eval_ops(Fargs, Env, Mdata, Vt),
-                                                                                                case (Ok_22 =:= nil orelse Ok_22 =:= []) of
-                                                                                                    true -> {values, nil, Vals_21};
-                                                                                                    false ->
-                                                                                                        Res_14 = xaire_wrap_arena(xaire_mk_struct(Kname_2, Vals_21), Astk),
-                                                                                                        {values, Ok2_29, Nenv_31} = xaire_bind_dsts_loop(Dsts, [Res_14], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                        case (Ok2_29 =:= nil orelse Ok2_29 =:= []) of
-                                                                                                            true -> {values, nil, Nenv_31};
-                                                                                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_31)}
-                                                                                                        end
-                                                                                                end;
-                                                                                                false -> case (Op =:= "h.struct.get") of
-                                                                                                    true -> HasK_1 = ((is_list(Args) andalso Args =/= []) andalso (al_car(al_nth(0, Args)) =:= 'imm-kind')),
-                                                                                                    Kname_3 = case al_truthy(HasK_1) of
-                                                                                                        true -> al_nth(1, al_nth(0, Args));
-                                                                                                        false -> nil
-                                                                                                    end,
-                                                                                                    Rem = case al_truthy(HasK_1) of
-                                                                                                        true -> al_cdr(Args);
-                                                                                                        false -> Args
-                                                                                                    end,
-                                                                                                    case (xaire_list_len(Rem) < 2) of
-                                                                                                        true -> {values, nil, [trap, "arity", "h.struct.get expects struct and index"]};
-                                                                                                        false ->
-                                                                                                            {values, Ok_23, Vals_22} = xaire_eval_ops(Rem, Env, Mdata, Vt),
-                                                                                                            case (Ok_23 =:= nil orelse Ok_23 =:= []) of
-                                                                                                                true -> {values, nil, Vals_22};
-                                                                                                                false ->
-                                                                                                                    {values, Okd_13, Ds} = xaire_deref(al_nth(0, Vals_22), Dgen),
-                                                                                                                    case (Okd_13 =:= nil orelse Okd_13 =:= []) of
-                                                                                                                        true -> {values, nil, Ds};
-                                                                                                                        false ->
-                                                                                                                            Idx_7 = xaire_unwrap_strict_int(al_nth(1, Vals_22)),
-                                                                                                                            case (Idx_7 =:= nil orelse Idx_7 =:= []) of
-                                                                                                                                true -> {values, nil, [trap, "type", "h.struct.get expects int index"]};
-                                                                                                                                false -> case al_truthy(xaire_tag_head_p(Ds, 'xaire-struct')) of
-                                                                                                                                    true -> case ((not (Kname_3 =:= nil orelse Kname_3 =:= [])) andalso (not (Kname_3 =:= al_nth(1, Ds)))) of
-                                                                                                                                        true -> {values, nil, [trap, "type", ("h.struct.get kind mismatch: expected " ++ Kname_3)]};
-                                                                                                                                        false ->
-                                                                                                                                            Fs_2 = al_nth(2, Ds),
-                                                                                                                                            case ((Idx_7 < 0) orelse (Idx_7 >= xaire_list_len(Fs_2))) of
-                                                                                                                                                true -> {values, nil, [trap, "bounds", "h.struct.get index out of bounds"]};
-                                                                                                                                                false ->
-                                                                                                                                                    {values, Ok2_30, Nenv_32} = xaire_bind_dsts_loop(Dsts, [al_nth(Idx_7, Fs_2)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                    case (Ok2_30 =:= nil orelse Ok2_30 =:= []) of
-                                                                                                                                                        true -> {values, nil, Nenv_32};
-                                                                                                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_32)}
-                                                                                                                                                    end
-                                                                                                                                            end
-                                                                                                                                    end;
-                                                                                                                                    false -> case (is_tuple(Ds) andalso element(1, Ds) =:= al_vec) of
-                                                                                                                                        true -> case ((Idx_7 < 0) orelse (Idx_7 >= al_len(Ds))) of
-                                                                                                                                            true -> {values, nil, [trap, "bounds", "h.struct.get index out of bounds"]};
-                                                                                                                                            false ->
-                                                                                                                                                {values, Ok2_31, Nenv_33} = xaire_bind_dsts_loop(Dsts, [al_at(Ds, Idx_7)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                case (Ok2_31 =:= nil orelse Ok2_31 =:= []) of
-                                                                                                                                                    true -> {values, nil, Nenv_33};
-                                                                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_33)}
-                                                                                                                                                end
-                                                                                                                                        end;
-                                                                                                                                        false -> {values, nil, [trap, "type", "h.struct.get expects struct or vec"]}
-                                                                                                                                    end
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                    end
-                                                                                                            end
-                                                                                                    end;
-                                                                                                    false -> case (Op =:= "h.clo.new") of
-                                                                                                        true -> case ((xaire_list_len(Args) < 1) orelse al_null(al_nth(1, al_nth(0, Args)))) of
-                                                                                                            true -> {values, nil, [trap, "arity", "h.clo.new expects closure fn name"]};
-                                                                                                            false ->
-                                                                                                                Cname = al_nth(1, al_nth(0, Args)),
-                                                                                                                {values, Ok_24, Caps} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
-                                                                                                                case (Ok_24 =:= nil orelse Ok_24 =:= []) of
-                                                                                                                    true -> {values, nil, Caps};
-                                                                                                                    false ->
-                                                                                                                        Clo = case (is_list(Cname) andalso (al_len(Cname) > 7) andalso (al_sub(Cname, 0, 7) =:= "__xa_b_")) of
-                                                                                                                            true -> ['xaire-clo', al_sub(Cname, 7, al_len(Cname)), Caps, builtin];
-                                                                                                                            false -> xaire_mk_clo(Cname, Caps)
-                                                                                                                        end,
-                                                                                                                        Res_15 = xaire_wrap_arena(Clo, Astk),
-                                                                                                                        {values, Ok2_32, Nenv_34} = xaire_bind_dsts_loop(Dsts, [Res_15], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                        case (Ok2_32 =:= nil orelse Ok2_32 =:= []) of
-                                                                                                                            true -> {values, nil, Nenv_34};
-                                                                                                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_34)}
-                                                                                                                        end
-                                                                                                                end
-                                                                                                        end;
-                                                                                                        false -> case (Op =:= "h.catch.enter") of
-                                                                                                            true -> case ((xaire_list_len(Args) < 1) orelse (not (al_car(al_nth(0, Args)) =:= 'blk-ref'))) of
-                                                                                                                true -> {values, nil, [trap, "arity", "h.catch.enter expects handler block"]};
-                                                                                                                false ->
-                                                                                                                    Bref = al_nth(0, Args),
-                                                                                                                    Hname = al_nth(1, Bref),
-                                                                                                                    HargOps = al_nth(2, Bref),
-                                                                                                                    {values, Ok_25, Hargs} = xaire_eval_ops(HargOps, Env, Mdata, Vt),
-                                                                                                                    case (Ok_25 =:= nil orelse Ok_25 =:= []) of
-                                                                                                                        true -> {values, nil, Hargs};
-                                                                                                                        false ->
-                                                                                                                            Nenv_35 = xaire_save_result_count(Env, 'xaire-catch-results', Hname, nil),
-                                                                                                                            Cf = [xaire_st_cfid(St), Fn, Hname, Nenv_35, xaire_list_len(Astk), Hargs, xaire_st_cur_clo(St)],
-                                                                                                                            Nkstk = al_cons(Cf, xaire_st_kstk(St)),
-                                                                                                                            {values, true, al_vec([
+                                            false -> {values, nil, [trap, "type", "h.struct.get expects struct or vec"]}
+                                        end
+                                    end
+                                end
+                        end
+                end
+        end;
+        'h.clo.new' -> case ((xaire_list_len(Args) < 1) orelse al_null(al_nth(1, al_nth(0, Args)))) of
+            true -> {values, nil, [trap, "arity", "h.clo.new expects closure fn name"]};
+            false ->
+                Cname = al_nth(1, al_nth(0, Args)),
+                {values, Ok_24, Caps} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
+                case (Ok_24 =:= nil orelse Ok_24 =:= []) of
+                    true -> {values, nil, Caps};
+                    false ->
+                        Clo = case (is_list(Cname) andalso (al_len(Cname) > 7) andalso (al_sub(Cname, 0, 7) =:= "__xa_b_")) of
+                            true -> ['xaire-clo', al_sub(Cname, 7, al_len(Cname)), Caps, builtin];
+                            false -> xaire_mk_clo(Cname, Caps)
+                        end,
+                        Res_15 = xaire_wrap_arena(Clo, Astk),
+                        {values, Ok2_32, Nenv_34} = xaire_bind_dsts_loop(Dsts, [Res_15], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                        case (Ok2_32 =:= nil orelse Ok2_32 =:= []) of
+                            true -> {values, nil, Nenv_34};
+                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_34)}
+                        end
+                end
+        end;
+        'h.catch.enter' -> case ((xaire_list_len(Args) < 1) orelse (not (al_car(al_nth(0, Args)) =:= 'blk-ref'))) of
+            true -> {values, nil, [trap, "arity", "h.catch.enter expects handler block"]};
+            false ->
+                Bref = al_nth(0, Args),
+                Hname = al_nth(1, Bref),
+                HargOps = al_nth(2, Bref),
+                {values, Ok_25, Hargs} = xaire_eval_ops(HargOps, Env, Mdata, Vt),
+                case (Ok_25 =:= nil orelse Ok_25 =:= []) of
+                    true -> {values, nil, Hargs};
+                    false ->
+                        Nenv_35 = xaire_save_result_count(Env, 'xaire-catch-results', Hname, nil),
+                        Cf = [xaire_st_cfid(St), Fn, Hname, Nenv_35, xaire_list_len(Astk), Hargs, xaire_st_cur_clo(St)],
+                        Nkstk = al_cons(Cf, xaire_st_kstk(St)),
+                        {values, true, al_vec([
     Fn,
     Blk,
     al_wrap((Pc + 1)),
@@ -13275,25 +13261,24 @@ xaire_exec_inst(Inst, St) ->
     al_at(St, 20),
     al_at(St, 21)
 ])}
-                                                                                                                    end
-                                                                                                            end;
-                                                                                                            false -> case (Op =:= "h.catch.exit") of
-                                                                                                                true -> Kstk = xaire_st_kstk(St),
-                                                                                                                case ((Kstk =:= nil orelse Kstk =:= []) orelse (not (al_nth(0, al_car(Kstk)) == xaire_st_cfid(St)))) of
-                                                                                                                    true -> {values, nil, [trap, "user", "h.catch.exit without active catch frame in current call"]};
-                                                                                                                    false ->
-                                                                                                                        {values, Ok_26, Vals_23} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                        case (Ok_26 =:= nil orelse Ok_26 =:= []) of
-                                                                                                                            true -> {values, nil, Vals_23};
-                                                                                                                            false ->
-                                                                                                                                {values, Ok2_33, Nenv_36} = case (Dsts =:= nil orelse Dsts =:= []) of
-                                                                                                                                    true -> {values, true, Env};
-                                                                                                                                    false -> xaire_bind_dsts_loop(Dsts, Vals_23, Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn))
-                                                                                                                                end,
-                                                                                                                                case (Ok2_33 =:= nil orelse Ok2_33 =:= []) of
-                                                                                                                                    true -> {values, nil, Nenv_36};
-                                                                                                                                    false ->
-                                                                                                                                        {values, true, al_vec([
+                end
+        end;
+        'h.catch.exit' -> Kstk = xaire_st_kstk(St),
+        case ((Kstk =:= nil orelse Kstk =:= []) orelse (not (al_nth(0, al_car(Kstk)) == xaire_st_cfid(St)))) of
+            true -> {values, nil, [trap, "user", "h.catch.exit without active catch frame in current call"]};
+            false ->
+                {values, Ok_26, Vals_23} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_26 =:= nil orelse Ok_26 =:= []) of
+                    true -> {values, nil, Vals_23};
+                    false ->
+                        {values, Ok2_33, Nenv_36} = case (Dsts =:= nil orelse Dsts =:= []) of
+                            true -> {values, true, Env};
+                            false -> xaire_bind_dsts_loop(Dsts, Vals_23, Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn))
+                        end,
+                        case (Ok2_33 =:= nil orelse Ok2_33 =:= []) of
+                            true -> {values, nil, Nenv_36};
+                            false ->
+                                {values, true, al_vec([
     Fn,
     Blk,
     al_wrap((Pc + 1)),
@@ -13322,12 +13307,11 @@ xaire_exec_inst(Inst, St) ->
     al_at(St, 20),
     al_at(St, 21)
 ])}
-                                                                                                                                end
-                                                                                                                        end
-                                                                                                                end;
-                                                                                                                false -> case (Op =:= "h.arena.enter") of
-                                                                                                                    true -> Nastk = al_cons(al_cons(Ngen, xaire_st_cfid(St)), Astk),
-                                                                                                                    {values, true, al_vec([
+                        end
+                end
+        end;
+        'h.arena.enter' -> Nastk = al_cons(al_cons(Ngen, xaire_st_cfid(St)), Astk),
+        {values, true, al_vec([
     Fn,
     Blk,
     al_wrap((Pc + 1)),
@@ -13351,42 +13335,41 @@ xaire_exec_inst(Inst, St) ->
     al_at(St, 20),
     al_at(St, 21)
 ])};
-                                                                                                                    false -> case (Op =:= "h.arena.exit") of
-                                                                                                                        true -> case ((Astk =:= nil orelse Astk =:= []) orelse (not (al_cdr(al_car(Astk)) == xaire_st_cfid(St)))) of
-                                                                                                                            true -> {values, nil, [trap, "user", "h.arena.exit without active arena in current frame"]};
-                                                                                                                            false ->
-                                                                                                                                {values, Ok_27, Vals_24} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                case (Ok_27 =:= nil orelse Ok_27 =:= []) of
-                                                                                                                                    true -> {values, nil, Vals_24};
-                                                                                                                                    false ->
-                                                                                                                                        CurGen = al_car(al_car(Astk)),
-                                                                                                                                        RestAstk = al_cdr(Astk),
-                                                                                                                                        OuterGen = case (RestAstk =:= nil orelse RestAstk =:= []) of
-                                                                                                                                            true -> 0;
-                                                                                                                                            false -> al_car(al_car(RestAstk))
-                                                                                                                                        end,
-                                                                                                                                        Evst = [Mem, xaire_st_hp(St), xaire_st_agen(St), xaire_st_asize(St)],
-                                                                                                                                        {values, Oke, Eres} = xaire_evacuate_list(Vals_24, Dgen, OuterGen, Evst, nil),
-                                                                                                                                        case (Oke =:= nil orelse Oke =:= []) of
-                                                                                                                                            true -> {values, nil, Eres};
-                                                                                                                                            false ->
-                                                                                                                                                EvacVals = al_car(Eres),
-                                                                                                                                                Nev = al_cdr(Eres),
-                                                                                                                                                Nmem = al_nth(0, Nev),
-                                                                                                                                                Nhp = al_nth(1, Nev),
-                                                                                                                                                Nagen = al_nth(2, Nev),
-                                                                                                                                                Nasize = al_nth(3, Nev),
-                                                                                                                                                Ndgen = al_put(Dgen, CurGen, true),
-                                                                                                                                                Count = xaire_result_count_attr(al_nth(6, Inst), Args, Env),
-                                                                                                                                                Renv = case ((is_list(Dsts) andalso Dsts =/= []) andalso al_pairp(al_cdr(Dsts))) of
-                                                                                                                                                    true -> xaire_save_result_count(Env, 'xaire-call-results', al_nth(0, al_car(Dsts)), Count);
-                                                                                                                                                    false -> Env
-                                                                                                                                                end,
-                                                                                                                                                {values, Ok2_34, Nenv_37} = xaire_bind_dsts_loop(Dsts, EvacVals, Renv, Facts, Chkf, Ndgen, Nmem, al_nth(1, Fn)),
-                                                                                                                                                case (Ok2_34 =:= nil orelse Ok2_34 =:= []) of
-                                                                                                                                                    true -> {values, nil, Nenv_37};
-                                                                                                                                                    false ->
-                                                                                                                                                        {values, true, al_vec([
+        'h.arena.exit' -> case ((Astk =:= nil orelse Astk =:= []) orelse (not (al_cdr(al_car(Astk)) == xaire_st_cfid(St)))) of
+            true -> {values, nil, [trap, "user", "h.arena.exit without active arena in current frame"]};
+            false ->
+                {values, Ok_27, Vals_24} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_27 =:= nil orelse Ok_27 =:= []) of
+                    true -> {values, nil, Vals_24};
+                    false ->
+                        CurGen = al_car(al_car(Astk)),
+                        RestAstk = al_cdr(Astk),
+                        OuterGen = case (RestAstk =:= nil orelse RestAstk =:= []) of
+                            true -> 0;
+                            false -> al_car(al_car(RestAstk))
+                        end,
+                        Evst = [Mem, xaire_st_hp(St), xaire_st_agen(St), xaire_st_asize(St)],
+                        {values, Oke, Eres} = xaire_evacuate_list(Vals_24, Dgen, OuterGen, Evst, nil),
+                        case (Oke =:= nil orelse Oke =:= []) of
+                            true -> {values, nil, Eres};
+                            false ->
+                                EvacVals = al_car(Eres),
+                                Nev = al_cdr(Eres),
+                                Nmem = al_nth(0, Nev),
+                                Nhp = al_nth(1, Nev),
+                                Nagen = al_nth(2, Nev),
+                                Nasize = al_nth(3, Nev),
+                                Ndgen = al_put(Dgen, CurGen, true),
+                                Count = xaire_result_count_attr(al_nth(6, Inst), Args, Env),
+                                Renv = case ((is_list(Dsts) andalso Dsts =/= []) andalso al_pairp(al_cdr(Dsts))) of
+                                    true -> xaire_save_result_count(Env, 'xaire-call-results', al_nth(0, al_car(Dsts)), Count);
+                                    false -> Env
+                                end,
+                                {values, Ok2_34, Nenv_37} = xaire_bind_dsts_loop(Dsts, EvacVals, Renv, Facts, Chkf, Ndgen, Nmem, al_nth(1, Fn)),
+                                case (Ok2_34 =:= nil orelse Ok2_34 =:= []) of
+                                    true -> {values, nil, Nenv_37};
+                                    false ->
+                                        {values, true, al_vec([
     Fn,
     Blk,
     al_wrap((Pc + 1)),
@@ -13410,38 +13393,37 @@ xaire_exec_inst(Inst, St) ->
     Nasize,
     al_at(St, 21)
 ])}
-                                                                                                                                                end
-                                                                                                                                        end
-                                                                                                                                end
-                                                                                                                        end;
-                                                                                                                        false -> case (Op =:= "h.fuel") of
-                                                                                                                            true -> {values, Ok1_1, Amt} = case (Args =:= nil orelse Args =:= []) of
-                                                                                                                                true -> {values, true, 1};
-                                                                                                                                false ->
-                                                                                                                                    {values, Okv, Fv_2} = xaire_eval_op(al_nth(0, Args), Env, Mdata, Vt),
-                                                                                                                                    case (Okv =:= nil orelse Okv =:= []) of
-                                                                                                                                        true -> {values, nil, Fv_2};
-                                                                                                                                        false ->
-                                                                                                                                            Iv_1 = xaire_unwrap_strict_int(Fv_2),
-                                                                                                                                            case is_number(Iv_1) of
-                                                                                                                                                true -> {values, true, Iv_1};
-                                                                                                                                                false -> {values, nil, [trap, "type", "h.fuel expects integer amount"]}
-                                                                                                                                            end
-                                                                                                                                    end
-                                                                                                                            end,
-                                                                                                                            case (Ok1_1 =:= nil orelse Ok1_1 =:= []) of
-                                                                                                                                true -> {values, nil, Amt};
-                                                                                                                                false -> case (Amt < 0) of
-                                                                                                                                    true -> {values, nil, [trap, "bounds", "h.fuel negative amount"]};
-                                                                                                                                    false -> Cost = case (Amt > 0) of
-                                                                                                                                        true -> Amt;
-                                                                                                                                        false -> 1
-                                                                                                                                    end,
-                                                                                                                                    Nf = (xaire_st_fuel(St) - Cost),
-                                                                                                                                    case (Nf < 0) of
-                                                                                                                                        true -> {values, nil, [trap, "fuel", "h.fuel exhausted"]};
-                                                                                                                                        false ->
-                                                                                                                                            {values, true, al_vec([
+                                end
+                        end
+                end
+        end;
+        'h.fuel' -> {values, Ok1_1, Amt} = case (Args =:= nil orelse Args =:= []) of
+            true -> {values, true, 1};
+            false ->
+                {values, Okv, Fv_2} = xaire_eval_op(al_nth(0, Args), Env, Mdata, Vt),
+                case (Okv =:= nil orelse Okv =:= []) of
+                    true -> {values, nil, Fv_2};
+                    false ->
+                        Iv_1 = xaire_unwrap_strict_int(Fv_2),
+                        case is_number(Iv_1) of
+                            true -> {values, true, Iv_1};
+                            false -> {values, nil, [trap, "type", "h.fuel expects integer amount"]}
+                        end
+                end
+        end,
+        case (Ok1_1 =:= nil orelse Ok1_1 =:= []) of
+            true -> {values, nil, Amt};
+            false -> case (Amt < 0) of
+                true -> {values, nil, [trap, "bounds", "h.fuel negative amount"]};
+                false -> Cost = case (Amt > 0) of
+                    true -> Amt;
+                    false -> 1
+                end,
+                Nf = (xaire_st_fuel(St) - Cost),
+                case (Nf < 0) of
+                    true -> {values, nil, [trap, "fuel", "h.fuel exhausted"]};
+                    false ->
+                        {values, true, al_vec([
     Fn,
     Blk,
     al_wrap((Pc + 1)),
@@ -13465,762 +13447,695 @@ xaire_exec_inst(Inst, St) ->
     al_at(St, 20),
     al_at(St, 21)
 ])}
-                                                                                                                                    end
-                                                                                                                                end
-                                                                                                                            end;
-                                                                                                                            false -> case (Op =:= "h.case") of
-                                                                                                                                true -> case (xaire_list_len(Args) < 1) of
-                                                                                                                                    true -> {values, nil, [trap, "arity", "h.case expects scrutinee"]};
-                                                                                                                                    false ->
-                                                                                                                                        {values, Ok_28, V0} = xaire_eval_op(al_nth(0, Args), Env, Mdata, Vt),
-                                                                                                                                        case (Ok_28 =:= nil orelse Ok_28 =:= []) of
-                                                                                                                                            true -> {values, nil, V0};
-                                                                                                                                            false ->
-                                                                                                                                                {values, Okd_14, Dv_8} = xaire_deref(V0, Dgen),
-                                                                                                                                                case (Okd_14 =:= nil orelse Okd_14 =:= []) of
-                                                                                                                                                    true -> {values, nil, Dv_8};
-                                                                                                                                                    false ->
-                                                                                                                                                        Bref_1 = xaire_match_case_arms(Dv_8, al_cdr(Args), Dgen),
-                                                                                                                                                        case (Bref_1 =:= nil orelse Bref_1 =:= []) of
-                                                                                                                                                            true -> {values, nil, [trap, "bounds", "h.case: no matching arm and no default"]};
-                                                                                                                                                            false -> xaire_jump_to_blk(St, Fn, al_nth(1, Bref_1), al_nth(2, Bref_1))
-                                                                                                                                                        end
-                                                                                                                                                end
-                                                                                                                                        end
-                                                                                                                                end;
-                                                                                                                                false -> case ((Op =:= "call") orelse (Op =:= "call.u")) of
-                                                                                                                                    true -> case ((xaire_list_len(Args) < 1) orelse al_null(al_nth(1, al_nth(0, Args)))) of
-                                                                                                                                        true -> {values, nil, [trap, "arity", (Op ++ " expects callee")]};
-                                                                                                                                        false ->
-                                                                                                                                            Cname_1 = al_nth(1, al_nth(0, Args)),
-                                                                                                                                            Callee = maps:get(Cname_1, Fmap, nil),
-                                                                                                                                            case (Callee =:= nil orelse Callee =:= []) of
-                                                                                                                                                true -> {values, nil, [trap, "user", ("unknown function: " ++ Cname_1)]};
-                                                                                                                                                false ->
-                                                                                                                                                    {values, Ok_29, Vals_25} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
-                                                                                                                                                    case (Ok_29 =:= nil orelse Ok_29 =:= []) of
-                                                                                                                                                        true -> {values, nil, Vals_25};
-                                                                                                                                                        false -> xaire_exec_call(Callee, Vals_25, Dsts, nil, St)
-                                                                                                                                                    end
-                                                                                                                                            end
-                                                                                                                                    end;
-                                                                                                                                    false -> case (Op =:= "call.clo") of
-                                                                                                                                        true -> case (xaire_list_len(Args) < 1) of
-                                                                                                                                            true -> {values, nil, [trap, "arity", "call.clo expects closure"]};
-                                                                                                                                            false ->
-                                                                                                                                                {values, Ok_30, Vals_26} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                case (Ok_30 =:= nil orelse Ok_30 =:= []) of
-                                                                                                                                                    true -> {values, nil, Vals_26};
-                                                                                                                                                    false -> xaire_exec_clo_call(al_car(Vals_26), al_cdr(Vals_26), Dsts, nil, St)
-                                                                                                                                                end
-                                                                                                                                        end;
-                                                                                                                                        false -> case (Op =:= "call.rt") of
-                                                                                                                                            true -> case ((xaire_list_len(Args) < 1) orelse al_null(al_nth(1, al_nth(0, Args)))) of
-                                                                                                                                                true -> {values, nil, [trap, "arity", "call.rt expects runtime fn"]};
-                                                                                                                                                false ->
-                                                                                                                                                    Rname = al_nth(1, al_nth(0, Args)),
-                                                                                                                                                    Cfn = maps:get(al_nth(1, al_nth(0, Args)), Fmap, nil),
-                                                                                                                                                    {values, Ok_31, Vals_27} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
-                                                                                                                                                    case (Ok_31 =:= nil orelse Ok_31 =:= []) of
-                                                                                                                                                        true -> {values, nil, Vals_27};
-                                                                                                                                                        false -> case (not (Cfn =:= nil orelse Cfn =:= [])) of
-                                                                                                                                                            true -> xaire_exec_call(Cfn, Vals_27, Dsts, nil, St);
-                                                                                                                                                            false -> case (Rname =:= "rt_b_funcall") of
-                                                                                                                                                                true -> case (xaire_list_len(Vals_27) < 1) of
-                                                                                                                                                                    true -> {values, nil, [trap, "arity", "rt_b_funcall expects closure"]};
-                                                                                                                                                                    false -> xaire_exec_clo_call(al_car(Vals_27), al_cdr(Vals_27), Dsts, nil, St)
-                                                                                                                                                                end;
-                                                                                                                                                                false -> case (Rname =:= "rt_b_apply") of
-                                                                                                                                                                    true -> case (xaire_list_len(Vals_27) < 2) of
-                                                                                                                                                                        true -> {values, nil, [trap, "arity", "rt_b_apply expects closure and args"]};
-                                                                                                                                                                        false ->
-                                                                                                                                                                            {values, Oka, Fargs_1} = xaire_flatten_apply_args(al_cdr(Vals_27), Dgen, Mem, nil),
-                                                                                                                                                                            case (Oka =:= nil orelse Oka =:= []) of
-                                                                                                                                                                                true -> {values, nil, Fargs_1};
-                                                                                                                                                                                false -> xaire_exec_clo_call(al_car(Vals_27), Fargs_1, Dsts, nil, St)
-                                                                                                                                                                            end
-                                                                                                                                                                    end;
-                                                                                                                                                                    false -> case (Rname =:= "rt_b_write_stdout") of
-                                                                                                                                                                        true -> xaire_exec_write_stdout(Vals_27, Dsts, nil, St);
-                                                                                                                                                                        false -> case (Rname =:= "rt_b_xa_try") of
-                                                                                                                                                                            true -> xaire_exec_xa_try(Vals_27, Dsts, nil, St);
-                                                                                                                                                                            false -> case (Rname =:= "rt_b_force") of
-                                                                                                                                                                                true -> xaire_exec_force(Vals_27, Dsts, nil, St);
-                                                                                                                                                                                false -> {values, Okr_1, Rvals} = xaire_call_rt(Rname, Vals_27, St),
-                                                                                                                                                                                case (Okr_1 =:= nil orelse Okr_1 =:= []) of
-                                                                                                                                                                                    true -> {values, nil, Rvals};
-                                                                                                                                                                                    false ->
-                                                                                                                                                                                        {values, Ok2_35, Nenv_38} = xaire_bind_dsts_loop(Dsts, Rvals, Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                        case (Ok2_35 =:= nil orelse Ok2_35 =:= []) of
-                                                                                                                                                                                            true -> {values, nil, Nenv_38};
-                                                                                                                                                                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_38)}
-                                                                                                                                                                                        end
-                                                                                                                                                                                end
-                                                                                                                                                                            end
-                                                                                                                                                                        end
-                                                                                                                                                                    end
-                                                                                                                                                                end
-                                                                                                                                                            end
-                                                                                                                                                        end
-                                                                                                                                                    end
-                                                                                                                                            end;
-                                                                                                                                            false -> case (Op =:= "h.mv.call") of
-                                                                                                                                                true -> case (xaire_list_len(Args) < 1) of
-                                                                                                                                                    true -> {values, nil, [trap, "arity", "h.mv.call expects target"]};
-                                                                                                                                                    false ->
-                                                                                                                                                        A0 = al_nth(0, Args),
-                                                                                                                                                        case ((al_car(A0) =:= 'imm-sym') orelse (al_car(A0) =:= 'imm-str')) of
-                                                                                                                                                            true ->
-                                                                                                                                                                Cname_2 = al_nth(1, A0),
-                                                                                                                                                                Callee_1 = maps:get(Cname_2, Fmap, nil),
-                                                                                                                                                                case (Callee_1 =:= nil orelse Callee_1 =:= []) of
-                                                                                                                                                                    true -> {values, nil, [trap, "user", ("h.mv.call unknown fn: " ++ Cname_2)]};
-                                                                                                                                                                    false ->
-                                                                                                                                                                        {values, Ok_32, Vals_28} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
-                                                                                                                                                                        case (Ok_32 =:= nil orelse Ok_32 =:= []) of
-                                                                                                                                                                            true -> {values, nil, Vals_28};
-                                                                                                                                                                            false -> xaire_exec_call(Callee_1, Vals_28, Dsts, nil, St)
-                                                                                                                                                                        end
-                                                                                                                                                                end;
-                                                                                                                                                            false ->
-                                                                                                                                                                {values, Ok_33, Vals_29} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                case (Ok_33 =:= nil orelse Ok_33 =:= []) of
-                                                                                                                                                                    true -> {values, nil, Vals_29};
-                                                                                                                                                                    false -> xaire_exec_clo_call(al_car(Vals_29), al_cdr(Vals_29), Dsts, nil, St)
-                                                                                                                                                                end
-                                                                                                                                                        end
-                                                                                                                                                end;
-                                                                                                                                                false -> case ((Op =:= "l.add") orelse
-                                                                                                                                                    (Op =:= "l.sub") orelse
-                                                                                                                                                    (Op =:= "l.mul") orelse
-                                                                                                                                                    (Op =:= "l.and") orelse
-                                                                                                                                                    (Op =:= "l.or") orelse
-                                                                                                                                                    (Op =:= "l.xor") orelse
-                                                                                                                                                    (Op =:= "l.shl") orelse
-                                                                                                                                                    (Op =:= "l.shr") orelse
-                                                                                                                                                    (Op =:= "l.sar") orelse
-                                                                                                                                                    (Op =:= "l.sdiv") orelse
-                                                                                                                                                    (Op =:= "l.udiv") orelse
-                                                                                                                                                    (Op =:= "l.srem") orelse
-                                                                                                                                                    (Op =:= "l.urem") orelse
-                                                                                                                                                    (Op =:= "l.mulh") orelse
-                                                                                                                                                    (Op =:= "l.umulh") orelse
-                                                                                                                                                    (Op =:= "l.rotr32")) of
-                                                                                                                                                    true -> case (xaire_list_len(Args) < 2) of
-                                                                                                                                                        true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
-                                                                                                                                                        false ->
-                                                                                                                                                            W = case (is_list(Dsts) andalso Dsts =/= []) of
-                                                                                                                                                                true -> xaire_type_bits(al_nth(1, al_car(Dsts)));
-                                                                                                                                                                false -> 64
-                                                                                                                                                            end,
-                                                                                                                                                            {values, Ok_34, Vals_30} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                            case (Ok_34 =:= nil orelse Ok_34 =:= []) of
-                                                                                                                                                                true -> {values, nil, Vals_30};
-                                                                                                                                                                false ->
-                                                                                                                                                                    {values, Ok1_2, Ia} = xaire_req_int(al_nth(0, Vals_30), Op),
-                                                                                                                                                                    case (Ok1_2 =:= nil orelse Ok1_2 =:= []) of
-                                                                                                                                                                        true -> {values, nil, Ia};
-                                                                                                                                                                        false ->
-                                                                                                                                                                            {values, Ok2_36, Ib} = xaire_req_int(al_nth(1, Vals_30), Op),
-                                                                                                                                                                            case (Ok2_36 =:= nil orelse Ok2_36 =:= []) of
-                                                                                                                                                                                true -> {values, nil, Ib};
-                                                                                                                                                                                false ->
-                                                                                                                                                                                    {values, Ok3_3, Res_16} = xaire_eval_l_int2(Op, Ia, Ib, W),
-                                                                                                                                                                                    case (Ok3_3 =:= nil orelse Ok3_3 =:= []) of
-                                                                                                                                                                                        true -> {values, nil, Res_16};
-                                                                                                                                                                                        false ->
-                                                                                                                                                                                            {values, Ok4_3, Nenv_39} = xaire_bind_dsts_loop(Dsts, [Res_16], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                            case (Ok4_3 =:= nil orelse Ok4_3 =:= []) of
-                                                                                                                                                                                                true -> {values, nil, Nenv_39};
-                                                                                                                                                                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_39)}
-                                                                                                                                                                                            end
-                                                                                                                                                                                    end
-                                                                                                                                                                            end
-                                                                                                                                                                    end
-                                                                                                                                                            end
-                                                                                                                                                    end;
-                                                                                                                                                    false -> case ((Op =:= "l.add.ovf") orelse
-                                                                                                                                                        (Op =:= "l.sub.ovf") orelse
-                                                                                                                                                        (Op =:= "l.mul.ovf") orelse
-                                                                                                                                                        (Op =:= "l.add.c") orelse
-                                                                                                                                                        (Op =:= "l.sub.c")) of
-                                                                                                                                                        true -> case (xaire_list_len(Args) < 2) of
-                                                                                                                                                            true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
-                                                                                                                                                            false ->
-                                                                                                                                                                {values, Ok_35, Vals_31} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                case (Ok_35 =:= nil orelse Ok_35 =:= []) of
-                                                                                                                                                                    true -> {values, nil, Vals_31};
-                                                                                                                                                                    false ->
-                                                                                                                                                                        {values, Ok1_3, Ia_1} = xaire_req_int(al_nth(0, Vals_31), Op),
-                                                                                                                                                                        case (Ok1_3 =:= nil orelse Ok1_3 =:= []) of
-                                                                                                                                                                            true -> {values, nil, Ia_1};
-                                                                                                                                                                            false ->
-                                                                                                                                                                                {values, Ok2_37, Ib_1} = xaire_req_int(al_nth(1, Vals_31), Op),
-                                                                                                                                                                                case (Ok2_37 =:= nil orelse Ok2_37 =:= []) of
-                                                                                                                                                                                    true -> {values, nil, Ib_1};
-                                                                                                                                                                                    false ->
-                                                                                                                                                                                        {values, Ok3_4, Res_17} = xaire_eval_l_ovf(Op, Ia_1, Ib_1),
-                                                                                                                                                                                        case (Ok3_4 =:= nil orelse Ok3_4 =:= []) of
-                                                                                                                                                                                            true -> {values, nil, Res_17};
-                                                                                                                                                                                            false ->
-                                                                                                                                                                                                {values, Ok4_4, Nenv_40} = xaire_bind_dsts_loop(Dsts, Res_17, Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                case (Ok4_4 =:= nil orelse Ok4_4 =:= []) of
-                                                                                                                                                                                                    true -> {values, nil, Nenv_40};
-                                                                                                                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_40)}
-                                                                                                                                                                                                end
-                                                                                                                                                                                        end
-                                                                                                                                                                                end
-                                                                                                                                                                        end
-                                                                                                                                                                end
-                                                                                                                                                        end;
-                                                                                                                                                        false -> case ((Op =:= "l.not") orelse
-                                                                                                                                                            (Op =:= "l.neg") orelse
-                                                                                                                                                            (Op =:= "l.popcnt") orelse
-                                                                                                                                                            (Op =:= "l.clz") orelse
-                                                                                                                                                            (Op =:= "l.ctz") orelse
-                                                                                                                                                            (Op =:= "l.bswap")) of
-                                                                                                                                                            true -> case (xaire_list_len(Args) < 1) of
-                                                                                                                                                                true -> {values, nil, [trap, "arity", (Op ++ " expects 1 arg")]};
-                                                                                                                                                                false ->
-                                                                                                                                                                    W_1 = case (is_list(Dsts) andalso Dsts =/= []) of
-                                                                                                                                                                        true -> xaire_type_bits(al_nth(1, al_car(Dsts)));
-                                                                                                                                                                        false -> 64
-                                                                                                                                                                    end,
-                                                                                                                                                                    {values, Ok_36, Vals_32} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                    case (Ok_36 =:= nil orelse Ok_36 =:= []) of
-                                                                                                                                                                        true -> {values, nil, Vals_32};
-                                                                                                                                                                        false ->
-                                                                                                                                                                            {values, Ok1_4, A} = xaire_req_int(al_nth(0, Vals_32), Op),
-                                                                                                                                                                            case (Ok1_4 =:= nil orelse Ok1_4 =:= []) of
-                                                                                                                                                                                true -> {values, nil, A};
-                                                                                                                                                                                false ->
-                                                                                                                                                                                    Rv_1 = case (Op =:= "l.not") of
-                                                                                                                                                                                        true -> xaire_int_wrap(xaire_u64_not(A, W_1), W_1);
-                                                                                                                                                                                        false -> case (Op =:= "l.neg") of
-                                                                                                                                                                                            true -> xaire_int_wrap((0 - A), W_1);
-                                                                                                                                                                                            false -> case (Op =:= "l.popcnt") of
-                                                                                                                                                                                                true -> xaire_popcnt(A, W_1);
-                                                                                                                                                                                                false -> case (Op =:= "l.clz") of
-                                                                                                                                                                                                    true -> xaire_clz64(A);
-                                                                                                                                                                                                    false -> case (Op =:= "l.ctz") of
-                                                                                                                                                                                                        true -> xaire_ctz64(A);
-                                                                                                                                                                                                        false -> xaire_bswap(A, W_1)
-                                                                                                                                                                                                    end
-                                                                                                                                                                                                end
-                                                                                                                                                                                            end
-                                                                                                                                                                                        end
-                                                                                                                                                                                    end,
-                                                                                                                                                                                    Res_18 = xaire_mk_int_typed(
-                                                                                                                                                                                        Rv_1,
-                                                                                                                                                                                        case (is_list(Dsts) andalso Dsts =/= []) of
-                                                                                                                                                                                            true -> al_nth(1, al_car(Dsts));
-                                                                                                                                                                                            false -> "i64"
-                                                                                                                                                                                        end
-                                                                                                                                                                                    ),
-                                                                                                                                                                                    {values, Ok2_38, Nenv_41} = xaire_bind_dsts_loop(Dsts, [Res_18], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                    case (Ok2_38 =:= nil orelse Ok2_38 =:= []) of
-                                                                                                                                                                                        true -> {values, nil, Nenv_41};
-                                                                                                                                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_41)}
-                                                                                                                                                                                    end
-                                                                                                                                                                            end
-                                                                                                                                                                    end
-                                                                                                                                                            end;
-                                                                                                                                                            false -> case ((Op =:= "l.eq") orelse
-                                                                                                                                                                (Op =:= "l.ne") orelse
-                                                                                                                                                                (Op =:= "l.lt") orelse
-                                                                                                                                                                (Op =:= "l.le") orelse
-                                                                                                                                                                (Op =:= "l.gt") orelse
-                                                                                                                                                                (Op =:= "l.ge") orelse
-                                                                                                                                                                (Op =:= "l.ult") orelse
-                                                                                                                                                                (Op =:= "l.ule") orelse
-                                                                                                                                                                (Op =:= "l.ugt") orelse
-                                                                                                                                                                (Op =:= "l.uge")) of
-                                                                                                                                                                true -> case (xaire_list_len(Args) < 2) of
-                                                                                                                                                                    true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
-                                                                                                                                                                    false ->
-                                                                                                                                                                        {values, Ok_37, Vals_33} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                        case (Ok_37 =:= nil orelse Ok_37 =:= []) of
-                                                                                                                                                                            true -> {values, nil, Vals_33};
-                                                                                                                                                                            false ->
-                                                                                                                                                                                {values, Ok1_5, Ia_2} = xaire_req_int(al_nth(0, Vals_33), Op),
-                                                                                                                                                                                case (Ok1_5 =:= nil orelse Ok1_5 =:= []) of
-                                                                                                                                                                                    true -> {values, nil, Ia_2};
-                                                                                                                                                                                    false ->
-                                                                                                                                                                                        {values, Ok2_39, Ib_2} = xaire_req_int(al_nth(1, Vals_33), Op),
-                                                                                                                                                                                        case (Ok2_39 =:= nil orelse Ok2_39 =:= []) of
-                                                                                                                                                                                            true -> {values, nil, Ib_2};
-                                                                                                                                                                                            false ->
-                                                                                                                                                                                                Res_19 = xaire_eval_l_cmp(Op, Ia_2, Ib_2),
-                                                                                                                                                                                                {values, Ok3_5, Nenv_42} = xaire_bind_dsts_loop(Dsts, [Res_19], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                case (Ok3_5 =:= nil orelse Ok3_5 =:= []) of
-                                                                                                                                                                                                    true -> {values, nil, Nenv_42};
-                                                                                                                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_42)}
-                                                                                                                                                                                                end
-                                                                                                                                                                                        end
-                                                                                                                                                                                end
-                                                                                                                                                                        end
-                                                                                                                                                                end;
-                                                                                                                                                                false -> case (Op =:= "l.select") of
-                                                                                                                                                                    true -> case (xaire_list_len(Args) < 3) of
-                                                                                                                                                                        true -> {values, nil, [trap, "arity", "l.select expects 3 args"]};
-                                                                                                                                                                        false ->
-                                                                                                                                                                            {values, Ok_38, Vals_34} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                            case (Ok_38 =:= nil orelse Ok_38 =:= []) of
-                                                                                                                                                                                true -> {values, nil, Vals_34};
-                                                                                                                                                                                false ->
-                                                                                                                                                                                    Res_20 = case al_truthy(xaire_b1_true_p(al_nth(0, Vals_34))) of
-                                                                                                                                                                                        true -> al_nth(1, Vals_34);
-                                                                                                                                                                                        false -> al_nth(2, Vals_34)
-                                                                                                                                                                                    end,
-                                                                                                                                                                                    {values, Ok2_40, Nenv_43} = xaire_bind_dsts_loop(Dsts, [Res_20], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                    case (Ok2_40 =:= nil orelse Ok2_40 =:= []) of
-                                                                                                                                                                                        true -> {values, nil, Nenv_43};
-                                                                                                                                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_43)}
-                                                                                                                                                                                    end
-                                                                                                                                                                            end
-                                                                                                                                                                    end;
-                                                                                                                                                                    false -> case ((Op =:= "l.zext") orelse (Op =:= "l.sext") orelse (Op =:= "l.trunc")) of
-                                                                                                                                                                        true -> Dty = case (is_list(Dsts) andalso Dsts =/= []) of
-                                                                                                                                                                            true -> al_nth(1, al_car(Dsts));
-                                                                                                                                                                            false -> "i64"
-                                                                                                                                                                        end,
-                                                                                                                                                                        Mr = xaire_extract_mty_and_rest(Args, Dty),
-                                                                                                                                                                        Mty = al_car(Mr),
-                                                                                                                                                                        Rem_1 = al_cdr(Mr),
-                                                                                                                                                                        case (xaire_list_len(Rem_1) < 1) of
-                                                                                                                                                                            true -> {values, nil, [trap, "arity", (Op ++ " expects 1 operand")]};
-                                                                                                                                                                            false ->
-                                                                                                                                                                                Sty = xaire_op_val_type(al_car(Rem_1), Vt),
-                                                                                                                                                                                {values, Ok_39, Vals_35} = xaire_eval_ops(Rem_1, Env, Mdata, Vt),
-                                                                                                                                                                                case (Ok_39 =:= nil orelse Ok_39 =:= []) of
-                                                                                                                                                                                    true -> {values, nil, Vals_35};
-                                                                                                                                                                                    false ->
-                                                                                                                                                                                        {values, Ok1_6, Raw} = xaire_req_int(al_nth(0, Vals_35), Op),
-                                                                                                                                                                                        case (Ok1_6 =:= nil orelse Ok1_6 =:= []) of
-                                                                                                                                                                                            true -> {values, nil, Raw};
-                                                                                                                                                                                            false ->
-                                                                                                                                                                                                Sw = xaire_type_bits(Sty),
-                                                                                                                                                                                                Dw = xaire_type_bits(Mty),
-                                                                                                                                                                                                Rv_2 = case (Op =:= "l.zext") of
-                                                                                                                                                                                                    true -> xaire_int_wrap(xaire_uwrap(Raw, Sw), Dw);
-                                                                                                                                                                                                    false -> case (Op =:= "l.sext") of
-                                                                                                                                                                                                        true -> xaire_int_wrap(xaire_int_wrap(Raw, Sw), Dw);
-                                                                                                                                                                                                        false -> xaire_int_wrap(xaire_uwrap(Raw, Dw), Dw)
-                                                                                                                                                                                                    end
-                                                                                                                                                                                                end,
-                                                                                                                                                                                                Res_21 = xaire_mk_int_typed(Rv_2, Mty),
-                                                                                                                                                                                                {values, Ok2_41, Nenv_44} = xaire_bind_dsts_loop(Dsts, [Res_21], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                case (Ok2_41 =:= nil orelse Ok2_41 =:= []) of
-                                                                                                                                                                                                    true -> {values, nil, Nenv_44};
-                                                                                                                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_44)}
-                                                                                                                                                                                                end
-                                                                                                                                                                                        end
-                                                                                                                                                                                end
-                                                                                                                                                                        end;
-                                                                                                                                                                        false -> case (Op =:= "l.bitcast") of
-                                                                                                                                                                            true -> Dty_1 = case (is_list(Dsts) andalso Dsts =/= []) of
-                                                                                                                                                                                true -> al_nth(1, al_car(Dsts));
-                                                                                                                                                                                false -> "i64"
-                                                                                                                                                                            end,
-                                                                                                                                                                            Mr_1 = xaire_extract_mty_and_rest(Args, Dty_1),
-                                                                                                                                                                            Mty_1 = al_car(Mr_1),
-                                                                                                                                                                            Rem_2 = al_cdr(Mr_1),
-                                                                                                                                                                            case (xaire_list_len(Rem_2) < 1) of
-                                                                                                                                                                                true -> {values, nil, [trap, "arity", "l.bitcast expects 1 operand"]};
-                                                                                                                                                                                false ->
-                                                                                                                                                                                    Sty_1 = xaire_op_val_type(al_car(Rem_2), Vt),
-                                                                                                                                                                                    {values, Ok_40, Vals_36} = xaire_eval_ops(Rem_2, Env, Mdata, Vt),
-                                                                                                                                                                                    case (Ok_40 =:= nil orelse Ok_40 =:= []) of
-                                                                                                                                                                                        true -> {values, nil, Vals_36};
-                                                                                                                                                                                        false ->
-                                                                                                                                                                                            V0_1 = al_nth(0, Vals_36),
-                                                                                                                                                                                            {values, Okr_2, Res_22} = case ((Mty_1 =:= "f64") andalso
-                                                                                                                                                                                                ((Sty_1 =:= "i64") orelse al_truthy(xaire_tag_head_p(V0_1, 'xaire-i64')))) of
-                                                                                                                                                                                                true -> {values, Oki_7, Iv_2} = xaire_req_int(V0_1, Op),
-                                                                                                                                                                                                case (Oki_7 =:= nil orelse Oki_7 =:= []) of
-                                                                                                                                                                                                    true -> {values, nil, Iv_2};
-                                                                                                                                                                                                    false -> {values, true, xaire_mk_f64(xaire_bits_to_f64(Iv_2))}
-                                                                                                                                                                                                end;
-                                                                                                                                                                                                false -> case ((Mty_1 =:= "i64") andalso
-                                                                                                                                                                                                    ((Sty_1 =:= "f64") orelse al_truthy(xaire_tag_head_p(V0_1, 'xaire-f64')))) of
-                                                                                                                                                                                                    true -> {values, Okf, Fv_3} = xaire_req_f64(V0_1, Op),
-                                                                                                                                                                                                    case (Okf =:= nil orelse Okf =:= []) of
-                                                                                                                                                                                                        true -> {values, nil, Fv_3};
-                                                                                                                                                                                                        false -> {values, true, xaire_mk_i64(xaire_f64_to_bits(Fv_3))}
-                                                                                                                                                                                                    end;
-                                                                                                                                                                                                    false -> case ((Mty_1 =:= "f32") andalso
-                                                                                                                                                                                                        ((Sty_1 =:= "i32") orelse al_truthy(xaire_tag_head_p(V0_1, 'xaire-i64')))) of
-                                                                                                                                                                                                        true -> {values, Oki_8, Iv_3} = xaire_req_int(V0_1, Op),
-                                                                                                                                                                                                        case (Oki_8 =:= nil orelse Oki_8 =:= []) of
-                                                                                                                                                                                                            true -> {values, nil, Iv_3};
-                                                                                                                                                                                                            false -> {values, true, xaire_mk_f64(xaire_bits32_to_f64(Iv_3))}
-                                                                                                                                                                                                        end;
-                                                                                                                                                                                                        false -> case ((Mty_1 =:= "i32") andalso
-                                                                                                                                                                                                            ((Sty_1 =:= "f32") orelse al_truthy(xaire_tag_head_p(V0_1, 'xaire-f64')))) of
-                                                                                                                                                                                                            true -> {values, Okf_1, Fv_4} = xaire_req_f64(V0_1, Op),
-                                                                                                                                                                                                            case (Okf_1 =:= nil orelse Okf_1 =:= []) of
-                                                                                                                                                                                                                true -> {values, nil, Fv_4};
-                                                                                                                                                                                                                false -> {values, true, xaire_mk_int_typed(xaire_f64_to_bits32(Fv_4), "i32")}
-                                                                                                                                                                                                            end;
-                                                                                                                                                                                                            false -> case ((Mty_1 =:= "ptr") andalso
-                                                                                                                                                                                                                ((Sty_1 =:= "i64") orelse al_truthy(xaire_tag_head_p(V0_1, 'xaire-i64')))) of
-                                                                                                                                                                                                                true -> {values, Oki_9, Iv_4} = xaire_req_int(V0_1, Op),
-                                                                                                                                                                                                                case (Oki_9 =:= nil orelse Oki_9 =:= []) of
-                                                                                                                                                                                                                    true -> {values, nil, Iv_4};
-                                                                                                                                                                                                                    false -> {values, true, xaire_mk_ptr(Iv_4)}
-                                                                                                                                                                                                                end;
-                                                                                                                                                                                                                false -> case ((Mty_1 =:= "i64") andalso
-                                                                                                                                                                                                                    ((Sty_1 =:= "ptr") orelse al_truthy(xaire_tag_head_p(V0_1, 'xaire-ptr')))) of
-                                                                                                                                                                                                                    true -> {values, Oki_10, Iv_5} = xaire_req_int(V0_1, Op),
-                                                                                                                                                                                                                    case (Oki_10 =:= nil orelse Oki_10 =:= []) of
-                                                                                                                                                                                                                        true -> {values, nil, Iv_5};
-                                                                                                                                                                                                                        false -> {values, true, xaire_mk_i64(Iv_5)}
-                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                    false -> case ((Mty_1 =:= "i64") andalso ((Sty_1 =:= "val") orelse (not al_truthy(xaire_raw_p(V0_1))))) of
-                                                                                                                                                                                                                        true -> {values, Okd_15, Dv_9} = xaire_deref(V0_1, Dgen),
-                                                                                                                                                                                                                        case (Okd_15 =:= nil orelse Okd_15 =:= []) of
-                                                                                                                                                                                                                            true -> {values, nil, Dv_9};
-                                                                                                                                                                                                                            false -> {values, true, xaire_mk_i64(xaire_val_to_word64(Dv_9))}
-                                                                                                                                                                                                                        end;
-                                                                                                                                                                                                                        false -> case ((Mty_1 =:= "val") andalso
-                                                                                                                                                                                                                            ((Sty_1 =:= "i64") orelse
-                                                                                                                                                                                                                                al_truthy(xaire_tag_head_p(V0_1, 'xaire-i64')) orelse
-                                                                                                                                                                                                                                al_truthy(xaire_tag_head_p(V0_1, 'xaire-ptr')))) of
-                                                                                                                                                                                                                            true -> {values, Oki_11, Iv_6} = xaire_req_int(V0_1, Op),
-                                                                                                                                                                                                                            case (Oki_11 =:= nil orelse Oki_11 =:= []) of
-                                                                                                                                                                                                                                true -> {values, nil, Iv_6};
-                                                                                                                                                                                                                                false -> {values, true, xaire_word64_to_val(xaire_uwrap(Iv_6, 64))}
-                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                            false -> {values, true, V0_1}
-                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                end
-                                                                                                                                                                                                            end
-                                                                                                                                                                                                        end
-                                                                                                                                                                                                    end
-                                                                                                                                                                                                end
-                                                                                                                                                                                            end,
-                                                                                                                                                                                            case (Okr_2 =:= nil orelse Okr_2 =:= []) of
-                                                                                                                                                                                                true -> {values, nil, Res_22};
-                                                                                                                                                                                                false ->
-                                                                                                                                                                                                    {values, Ok2_42, Nenv_45} = xaire_bind_dsts_loop(Dsts, [Res_22], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                    case (Ok2_42 =:= nil orelse Ok2_42 =:= []) of
-                                                                                                                                                                                                        true -> {values, nil, Nenv_45};
-                                                                                                                                                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_45)}
-                                                                                                                                                                                                    end
-                                                                                                                                                                                            end
-                                                                                                                                                                                    end
-                                                                                                                                                                            end;
-                                                                                                                                                                            false -> case (Op =:= "l.val.bits") of
-                                                                                                                                                                                true -> case (xaire_list_len(Args) < 1) of
-                                                                                                                                                                                    true -> {values, nil, [trap, "arity", "l.val.bits expects 1 operand"]};
-                                                                                                                                                                                    false ->
-                                                                                                                                                                                        {values, Ok_41, Vals_37} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                                        case (Ok_41 =:= nil orelse Ok_41 =:= []) of
-                                                                                                                                                                                            true -> {values, nil, Vals_37};
-                                                                                                                                                                                            false ->
-                                                                                                                                                                                                {values, Okd_16, Dv_10} = xaire_deref(al_nth(0, Vals_37), Dgen),
-                                                                                                                                                                                                case (Okd_16 =:= nil orelse Okd_16 =:= []) of
-                                                                                                                                                                                                    true -> {values, nil, Dv_10};
-                                                                                                                                                                                                    false ->
-                                                                                                                                                                                                        W64 = case (al_truthy(xaire_tag_head_p(Dv_10, 'xaire-href')) orelse
-                                                                                                                                                                                                            al_truthy(xaire_tag_head_p(Dv_10, 'xaire-ptr')) orelse
-                                                                                                                                                                                                            al_truthy(xaire_tag_head_p(Dv_10, 'xaire-i64')) orelse
-                                                                                                                                                                                                            al_truthy(xaire_tag_head_p(Dv_10, 'xaire-f64')) orelse
-                                                                                                                                                                                                            al_truthy(xaire_tag_head_p(Dv_10, 'xaire-b1')) orelse
-                                                                                                                                                                                                            (Dv_10 =:= nil orelse Dv_10 =:= []) orelse
-                                                                                                                                                                                                            (Dv_10 =:= true) orelse
-                                                                                                                                                                                                            al_truthy(xaire_fixnum_p(Dv_10))) of
-                                                                                                                                                                                                            true -> xaire_val_to_word64(Dv_10);
-                                                                                                                                                                                                            false -> case is_number(Dv_10) of
-                                                                                                                                                                                                                true -> ((xaire_str_hash56(("B:" ++ al_str(Dv_10))) * 8) + 6);
-                                                                                                                                                                                                                false -> case is_atom(Dv_10) of
-                                                                                                                                                                                                                    true -> ((xaire_str_hash56(("S:" ++ symbol_to_string(Dv_10))) * 8) + 3);
-                                                                                                                                                                                                                    false -> case is_list(Dv_10) of
-                                                                                                                                                                                                                        true -> ((xaire_str_hash56(("T:" ++ Dv_10)) * 8) + 2);
-                                                                                                                                                                                                                        false -> case al_truthy(xaire_tag_head_p(Dv_10, 'xaire-clo')) of
-                                                                                                                                                                                                                            true -> ((xaire_str_hash56(("C:" ++ format_sexp(Dv_10))) * 8) + 4);
-                                                                                                                                                                                                                            false -> case al_truthy(xaire_tag_head_p(Dv_10, 'xaire-hamt-fallback')) of
-                                                                                                                                                                                                                                true -> 341;
-                                                                                                                                                                                                                                false -> case is_float(Dv_10) of
-                                                                                                                                                                                                                                    true -> ((xaire_str_hash56(("F:" ++ al_str(xaire_f64_to_bits(Dv_10)))) * 8) + 5);
-                                                                                                                                                                                                                                    false -> case ((is_list(Dv_10) andalso Dv_10 =/= []) andalso
-                                                                                                                                                                                                                                        (not al_truthy(xaire_raw_p(Dv_10))) andalso
-                                                                                                                                                                                                                                        (not al_truthy(xaire_special_val_p(Dv_10)))) of
-                                                                                                                                                                                                                                        true -> ((xaire_str_hash56(("P:" ++ xaire_format_val(Dv_10))) * 8) + 1);
-                                                                                                                                                                                                                                        false -> {values, Okt, Tg} = xaire_val_tag(Dv_10, Dgen, Mem),
-                                                                                                                                                                                                                                        case (al_truthy(Okt) andalso is_number(Tg) andalso (Tg >= 1) andalso (Tg =< 6)) of
-                                                                                                                                                                                                                                            true -> ((xaire_str_hash56(("V:" ++ xaire_format_val(Dv_10))) * 8) + Tg);
-                                                                                                                                                                                                                                            false -> 0
-                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                end
-                                                                                                                                                                                                            end
-                                                                                                                                                                                                        end,
-                                                                                                                                                                                                        {values, Ok2_43, Nenv_46} = xaire_bind_dsts_loop(Dsts, [xaire_mk_i64(W64)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                        case (Ok2_43 =:= nil orelse Ok2_43 =:= []) of
-                                                                                                                                                                                                            true -> {values, nil, Nenv_46};
-                                                                                                                                                                                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_46)}
-                                                                                                                                                                                                        end
-                                                                                                                                                                                                end
-                                                                                                                                                                                        end
-                                                                                                                                                                                end;
-                                                                                                                                                                                false -> case (Op =:= "l.fix.word") of
-                                                                                                                                                                                    true -> case (xaire_list_len(Args) < 1) of
-                                                                                                                                                                                        true -> {values, nil, [trap, "arity", "l.fix.word expects 1 operand"]};
-                                                                                                                                                                                        false ->
-                                                                                                                                                                                            {values, Ok_42, Vals_38} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                                            case (Ok_42 =:= nil orelse Ok_42 =:= []) of
-                                                                                                                                                                                                true -> {values, nil, Vals_38};
-                                                                                                                                                                                                false ->
-                                                                                                                                                                                                    {values, Oki_12, W_2} = xaire_req_int(al_nth(0, Vals_38), Op),
-                                                                                                                                                                                                    case (Oki_12 =:= nil orelse Oki_12 =:= []) of
-                                                                                                                                                                                                        true -> {values, nil, W_2};
-                                                                                                                                                                                                        false ->
-                                                                                                                                                                                                            {values, Ok2_44, Nenv_47} = xaire_bind_dsts_loop(Dsts, [xaire_fix_word_to_val(W_2)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                            case (Ok2_44 =:= nil orelse Ok2_44 =:= []) of
-                                                                                                                                                                                                                true -> {values, nil, Nenv_47};
-                                                                                                                                                                                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_47)}
-                                                                                                                                                                                                            end
-                                                                                                                                                                                                    end
-                                                                                                                                                                                            end
-                                                                                                                                                                                    end;
-                                                                                                                                                                                    false -> case ((Op =:= "l.fadd") orelse
-                                                                                                                                                                                        (Op =:= "l.fsub") orelse
-                                                                                                                                                                                        (Op =:= "l.fmul") orelse
-                                                                                                                                                                                        (Op =:= "l.fdiv") orelse
-                                                                                                                                                                                        (Op =:= "l.fsqrt") orelse
-                                                                                                                                                                                        (Op =:= "l.fma") orelse
-                                                                                                                                                                                        (Op =:= "l.cvt.i64.f64") orelse
-                                                                                                                                                                                        (Op =:= "l.cvt.f64.i64") orelse
-                                                                                                                                                                                        (Op =:= "l.cvt.f32.f64") orelse
-                                                                                                                                                                                        (Op =:= "l.cvt.f64.f32")) of
-                                                                                                                                                                                        true -> D0ty = case (is_list(Dsts) andalso Dsts =/= []) of
-                                                                                                                                                                                            true -> al_nth(1, al_car(Dsts));
-                                                                                                                                                                                            false -> "f64"
-                                                                                                                                                                                        end,
-                                                                                                                                                                                        {values, Ok_43, Vals_39} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                                        case (Ok_43 =:= nil orelse Ok_43 =:= []) of
-                                                                                                                                                                                            true -> {values, nil, Vals_39};
-                                                                                                                                                                                            false ->
-                                                                                                                                                                                                {values, Ok3_6, Res_23} = xaire_eval_l_float(Op, Vals_39, D0ty),
-                                                                                                                                                                                                case (Ok3_6 =:= nil orelse Ok3_6 =:= []) of
-                                                                                                                                                                                                    true -> {values, nil, Res_23};
-                                                                                                                                                                                                    false ->
-                                                                                                                                                                                                        {values, Ok4_5, Nenv_48} = xaire_bind_dsts_loop(Dsts, [Res_23], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                        case (Ok4_5 =:= nil orelse Ok4_5 =:= []) of
-                                                                                                                                                                                                            true -> {values, nil, Nenv_48};
-                                                                                                                                                                                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_48)}
-                                                                                                                                                                                                        end
-                                                                                                                                                                                                end
-                                                                                                                                                                                        end;
-                                                                                                                                                                                        false -> case (Op =:= "l.fcmp") of
-                                                                                                                                                                                            true -> HasP = ((is_list(Args) andalso Args =/= []) andalso (al_car(al_car(Args)) =:= 'imm-sym')),
-                                                                                                                                                                                            Pred = case al_truthy(HasP) of
-                                                                                                                                                                                                true -> al_nth(1, al_car(Args));
-                                                                                                                                                                                                false -> "eq"
-                                                                                                                                                                                            end,
-                                                                                                                                                                                            Rem_3 = case al_truthy(HasP) of
-                                                                                                                                                                                                true -> al_cdr(Args);
-                                                                                                                                                                                                false -> Args
-                                                                                                                                                                                            end,
-                                                                                                                                                                                            case (xaire_list_len(Rem_3) < 2) of
-                                                                                                                                                                                                true -> {values, nil, [trap, "arity", "l.fcmp expects 2 float args"]};
-                                                                                                                                                                                                false ->
-                                                                                                                                                                                                    {values, Ok_44, Vals_40} = xaire_eval_ops(Rem_3, Env, Mdata, Vt),
-                                                                                                                                                                                                    case (Ok_44 =:= nil orelse Ok_44 =:= []) of
-                                                                                                                                                                                                        true -> {values, nil, Vals_40};
-                                                                                                                                                                                                        false ->
-                                                                                                                                                                                                            {values, Ok1_7, Fa} = xaire_req_f64(al_nth(0, Vals_40), Op),
-                                                                                                                                                                                                            case (Ok1_7 =:= nil orelse Ok1_7 =:= []) of
-                                                                                                                                                                                                                true -> {values, nil, Fa};
-                                                                                                                                                                                                                false ->
-                                                                                                                                                                                                                    {values, Ok2_45, Fb} = xaire_req_f64(al_nth(1, Vals_40), Op),
-                                                                                                                                                                                                                    case (Ok2_45 =:= nil orelse Ok2_45 =:= []) of
-                                                                                                                                                                                                                        true -> {values, nil, Fb};
-                                                                                                                                                                                                                        false ->
-                                                                                                                                                                                                                            Res_24 = xaire_mk_b1(xaire_fcmp(Pred, Fa, Fb)),
-                                                                                                                                                                                                                            {values, Ok3_7, Nenv_49} = xaire_bind_dsts_loop(Dsts, [Res_24], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                                            case (Ok3_7 =:= nil orelse Ok3_7 =:= []) of
-                                                                                                                                                                                                                                true -> {values, nil, Nenv_49};
-                                                                                                                                                                                                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_49)}
-                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                    end
-                                                                                                                                                                                                            end
-                                                                                                                                                                                                    end
-                                                                                                                                                                                            end;
-                                                                                                                                                                                            false -> case (Op =:= "l.cycles") of
-                                                                                                                                                                                                true -> {values, Ok2_46, Nenv_50} = xaire_bind_dsts_loop(
-                                                                                                                                                                                                    Dsts,
-                                                                                                                                                                                                    [xaire_mk_i64(xaire_st_cyc(St))],
-                                                                                                                                                                                                    Env,
-                                                                                                                                                                                                    Facts,
-                                                                                                                                                                                                    Chkf,
-                                                                                                                                                                                                    Dgen,
-                                                                                                                                                                                                    Mem,
-                                                                                                                                                                                                    al_nth(1, Fn)
-                                                                                                                                                                                                ),
-                                                                                                                                                                                                case (Ok2_46 =:= nil orelse Ok2_46 =:= []) of
-                                                                                                                                                                                                    true -> {values, nil, Nenv_50};
-                                                                                                                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_50)}
-                                                                                                                                                                                                end;
-                                                                                                                                                                                                false -> case (Op =:= "l.clo.self") of
-                                                                                                                                                                                                    true -> Cclo = xaire_st_cur_clo(St),
-                                                                                                                                                                                                    case (Cclo =:= nil orelse Cclo =:= []) of
-                                                                                                                                                                                                        true -> {values, nil, [trap, "type", "l.clo.self called outside closure invocation"]};
-                                                                                                                                                                                                        false ->
-                                                                                                                                                                                                            {values, Ok2_47, Nenv_51} = xaire_bind_dsts_loop(Dsts, [Cclo], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                            case (Ok2_47 =:= nil orelse Ok2_47 =:= []) of
-                                                                                                                                                                                                                true -> {values, nil, Nenv_51};
-                                                                                                                                                                                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_51)}
-                                                                                                                                                                                                            end
-                                                                                                                                                                                                    end;
-                                                                                                                                                                                                    false -> case (Op =:= "l.cpu.has") of
-                                                                                                                                                                                                        true -> case ((xaire_list_len(Args) < 1) orelse al_null(al_nth(1, al_nth(0, Args)))) of
-                                                                                                                                                                                                            true -> {values, nil, [trap, "arity", "l.cpu.has expects feature name"]};
-                                                                                                                                                                                                            false ->
-                                                                                                                                                                                                                Feat = al_nth(1, al_nth(0, Args)),
-                                                                                                                                                                                                                {values, Ok2_48, Nenv_52} = xaire_bind_dsts_loop(
-                                                                                                                                                                                                                    Dsts,
-                                                                                                                                                                                                                    [xaire_mk_b1(xaire_cpu_has_p(Feat))],
-                                                                                                                                                                                                                    Env,
-                                                                                                                                                                                                                    Facts,
-                                                                                                                                                                                                                    Chkf,
-                                                                                                                                                                                                                    Dgen,
-                                                                                                                                                                                                                    Mem,
-                                                                                                                                                                                                                    al_nth(1, Fn)
-                                                                                                                                                                                                                ),
-                                                                                                                                                                                                                case (Ok2_48 =:= nil orelse Ok2_48 =:= []) of
-                                                                                                                                                                                                                    true -> {values, nil, Nenv_52};
-                                                                                                                                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_52)}
-                                                                                                                                                                                                                end
-                                                                                                                                                                                                        end;
-                                                                                                                                                                                                        false -> case (Op =:= "l.ptr.to.i64") of
-                                                                                                                                                                                                            true -> case (xaire_list_len(Args) < 1) of
-                                                                                                                                                                                                                true -> {values, nil, [trap, "arity", "l.ptr.to.i64 expects 1 operand"]};
-                                                                                                                                                                                                                false ->
-                                                                                                                                                                                                                    {values, Ok_45, Vals_41} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                                                                    case (Ok_45 =:= nil orelse Ok_45 =:= []) of
-                                                                                                                                                                                                                        true -> {values, nil, Vals_41};
-                                                                                                                                                                                                                        false ->
-                                                                                                                                                                                                                            {values, Oki_13, Iv_7} = xaire_req_int(al_nth(0, Vals_41), Op),
-                                                                                                                                                                                                                            case (Oki_13 =:= nil orelse Oki_13 =:= []) of
-                                                                                                                                                                                                                                true -> {values, nil, Iv_7};
-                                                                                                                                                                                                                                false ->
-                                                                                                                                                                                                                                    {values, Ok2_49, Nenv_53} = xaire_bind_dsts_loop(Dsts, [xaire_mk_i64(Iv_7)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                                                    case (Ok2_49 =:= nil orelse Ok2_49 =:= []) of
-                                                                                                                                                                                                                                        true -> {values, nil, Nenv_53};
-                                                                                                                                                                                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_53)}
-                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                    end
-                                                                                                                                                                                                            end;
-                                                                                                                                                                                                            false -> case (Op =:= "l.i64.to.ptr") of
-                                                                                                                                                                                                                true -> case (xaire_list_len(Args) < 1) of
-                                                                                                                                                                                                                    true -> {values, nil, [trap, "arity", "l.i64.to.ptr expects 1 operand"]};
-                                                                                                                                                                                                                    false ->
-                                                                                                                                                                                                                        {values, Ok_46, Vals_42} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                                                                        case (Ok_46 =:= nil orelse Ok_46 =:= []) of
-                                                                                                                                                                                                                            true -> {values, nil, Vals_42};
-                                                                                                                                                                                                                            false ->
-                                                                                                                                                                                                                                {values, Oki_14, Iv_8} = xaire_req_int(al_nth(0, Vals_42), Op),
-                                                                                                                                                                                                                                case (Oki_14 =:= nil orelse Oki_14 =:= []) of
-                                                                                                                                                                                                                                    true -> {values, nil, Iv_8};
-                                                                                                                                                                                                                                    false ->
-                                                                                                                                                                                                                                        {values, Ok2_50, Nenv_54} = xaire_bind_dsts_loop(Dsts, [xaire_mk_ptr(Iv_8)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                                                        case (Ok2_50 =:= nil orelse Ok2_50 =:= []) of
-                                                                                                                                                                                                                                            true -> {values, nil, Nenv_54};
-                                                                                                                                                                                                                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_54)}
-                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                end;
-                                                                                                                                                                                                                false -> case (Op =:= "l.ptr.add") of
-                                                                                                                                                                                                                    true -> case (xaire_list_len(Args) < 2) of
-                                                                                                                                                                                                                        true -> {values, nil, [trap, "arity", "l.ptr.add expects 2 operands"]};
-                                                                                                                                                                                                                        false ->
-                                                                                                                                                                                                                            {values, Ok_47, Vals_43} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                                                                            case (Ok_47 =:= nil orelse Ok_47 =:= []) of
-                                                                                                                                                                                                                                true -> {values, nil, Vals_43};
-                                                                                                                                                                                                                                false ->
-                                                                                                                                                                                                                                    {values, Okb, B} = xaire_req_int(al_nth(0, Vals_43), Op),
-                                                                                                                                                                                                                                    case (Okb =:= nil orelse Okb =:= []) of
-                                                                                                                                                                                                                                        true -> {values, nil, B};
-                                                                                                                                                                                                                                        false ->
-                                                                                                                                                                                                                                            {values, Oko, Off} = xaire_req_int(al_nth(1, Vals_43), Op),
-                                                                                                                                                                                                                                            case (Oko =:= nil orelse Oko =:= []) of
-                                                                                                                                                                                                                                                true -> {values, nil, Off};
-                                                                                                                                                                                                                                                false ->
-                                                                                                                                                                                                                                                    {values, Ok2_51, Nenv_55} = xaire_bind_dsts_loop(Dsts, [xaire_mk_ptr((B + Off))], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                                                                    case (Ok2_51 =:= nil orelse Ok2_51 =:= []) of
-                                                                                                                                                                                                                                                        true -> {values, nil, Nenv_55};
-                                                                                                                                                                                                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_55)}
-                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                    false -> case (Op =:= "l.val.from.i64") of
-                                                                                                                                                                                                                        true -> case (xaire_list_len(Args) < 1) of
-                                                                                                                                                                                                                            true -> {values, nil, [trap, "arity", "l.val.from.i64 expects 1 operand"]};
-                                                                                                                                                                                                                            false ->
-                                                                                                                                                                                                                                {values, Ok_48, Vals_44} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                                                                                case (Ok_48 =:= nil orelse Ok_48 =:= []) of
-                                                                                                                                                                                                                                    true -> {values, nil, Vals_44};
-                                                                                                                                                                                                                                    false ->
-                                                                                                                                                                                                                                        {values, Oki_15, W_3} = xaire_req_int(al_nth(0, Vals_44), Op),
-                                                                                                                                                                                                                                        case (Oki_15 =:= nil orelse Oki_15 =:= []) of
-                                                                                                                                                                                                                                            true -> {values, nil, W_3};
-                                                                                                                                                                                                                                            false ->
-                                                                                                                                                                                                                                                {values, Ok2_52, Nenv_56} = xaire_bind_dsts_loop(
-                                                                                                                                                                                                                                                    Dsts,
-                                                                                                                                                                                                                                                    [xaire_word64_to_val(xaire_uwrap(W_3, 64))],
-                                                                                                                                                                                                                                                    Env,
-                                                                                                                                                                                                                                                    Facts,
-                                                                                                                                                                                                                                                    Chkf,
-                                                                                                                                                                                                                                                    Dgen,
-                                                                                                                                                                                                                                                    Mem,
-                                                                                                                                                                                                                                                    al_nth(1, Fn)
-                                                                                                                                                                                                                                                ),
-                                                                                                                                                                                                                                                case (Ok2_52 =:= nil orelse Ok2_52 =:= []) of
-                                                                                                                                                                                                                                                    true -> {values, nil, Nenv_56};
-                                                                                                                                                                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_56)}
-                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                        end;
-                                                                                                                                                                                                                        false -> case (Op =:= "l.hp.get") of
-                                                                                                                                                                                                                            true -> {values, Ok2_53, Nenv_57} = xaire_bind_dsts_loop(
-                                                                                                                                                                                                                                Dsts,
-                                                                                                                                                                                                                                [xaire_mk_i64(xaire_st_hp(St))],
-                                                                                                                                                                                                                                Env,
-                                                                                                                                                                                                                                Facts,
-                                                                                                                                                                                                                                Chkf,
-                                                                                                                                                                                                                                Dgen,
-                                                                                                                                                                                                                                Mem,
-                                                                                                                                                                                                                                al_nth(1, Fn)
-                                                                                                                                                                                                                            ),
-                                                                                                                                                                                                                            case (Ok2_53 =:= nil orelse Ok2_53 =:= []) of
-                                                                                                                                                                                                                                true -> {values, nil, Nenv_57};
-                                                                                                                                                                                                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_57)}
-                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                            false -> case (Op =:= "l.hp.set") of
-                                                                                                                                                                                                                                true -> case (xaire_list_len(Args) < 1) of
-                                                                                                                                                                                                                                    true -> {values, nil, [trap, "arity", "l.hp.set expects 1 operand"]};
-                                                                                                                                                                                                                                    false ->
-                                                                                                                                                                                                                                        {values, Ok_49, Vals_45} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                                                                                        case (Ok_49 =:= nil orelse Ok_49 =:= []) of
-                                                                                                                                                                                                                                            true -> {values, nil, Vals_45};
-                                                                                                                                                                                                                                            false ->
-                                                                                                                                                                                                                                                {values, Oki_16, Nhp_1} = xaire_req_int(al_nth(0, Vals_45), Op),
-                                                                                                                                                                                                                                                case (Oki_16 =:= nil orelse Oki_16 =:= []) of
-                                                                                                                                                                                                                                                    true -> {values, nil, Nhp_1};
-                                                                                                                                                                                                                                                    false ->
-                                                                                                                                                                                                                                                        {values, true, xaire_st_with_mem(
+                end
+            end
+        end;
+        'h.case' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "h.case expects scrutinee"]};
+            false ->
+                {values, Ok_28, V0} = xaire_eval_op(al_nth(0, Args), Env, Mdata, Vt),
+                case (Ok_28 =:= nil orelse Ok_28 =:= []) of
+                    true -> {values, nil, V0};
+                    false ->
+                        {values, Okd_14, Dv_8} = xaire_deref(V0, Dgen),
+                        case (Okd_14 =:= nil orelse Okd_14 =:= []) of
+                            true -> {values, nil, Dv_8};
+                            false ->
+                                Bref_1 = xaire_match_case_arms(Dv_8, al_cdr(Args), Dgen),
+                                case (Bref_1 =:= nil orelse Bref_1 =:= []) of
+                                    true -> {values, nil, [trap, "bounds", "h.case: no matching arm and no default"]};
+                                    false -> xaire_jump_to_blk(St, Fn, al_nth(1, Bref_1), al_nth(2, Bref_1))
+                                end
+                        end
+                end
+        end;
+        AlCase_7 when AlCase_7 =:= call; AlCase_7 =:= 'call.u' -> case ((xaire_list_len(Args) < 1) orelse al_null(al_nth(1, al_nth(0, Args)))) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects callee")]};
+            false ->
+                Cname_1 = al_nth(1, al_nth(0, Args)),
+                Callee = maps:get(Cname_1, Fmap, nil),
+                case (Callee =:= nil orelse Callee =:= []) of
+                    true -> {values, nil, [trap, "user", ("unknown function: " ++ Cname_1)]};
+                    false ->
+                        {values, Ok_29, Vals_25} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
+                        case (Ok_29 =:= nil orelse Ok_29 =:= []) of
+                            true -> {values, nil, Vals_25};
+                            false -> xaire_exec_call(Callee, Vals_25, Dsts, nil, St)
+                        end
+                end
+        end;
+        'call.clo' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "call.clo expects closure"]};
+            false ->
+                {values, Ok_30, Vals_26} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_30 =:= nil orelse Ok_30 =:= []) of
+                    true -> {values, nil, Vals_26};
+                    false -> xaire_exec_clo_call(al_car(Vals_26), al_cdr(Vals_26), Dsts, nil, St)
+                end
+        end;
+        'call.rt' -> case ((xaire_list_len(Args) < 1) orelse al_null(al_nth(1, al_nth(0, Args)))) of
+            true -> {values, nil, [trap, "arity", "call.rt expects runtime fn"]};
+            false ->
+                Rname = al_nth(1, al_nth(0, Args)),
+                Cfn = maps:get(al_nth(1, al_nth(0, Args)), Fmap, nil),
+                {values, Ok_31, Vals_27} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
+                case (Ok_31 =:= nil orelse Ok_31 =:= []) of
+                    true -> {values, nil, Vals_27};
+                    false -> case (not (Cfn =:= nil orelse Cfn =:= [])) of
+                        true -> xaire_exec_call(Cfn, Vals_27, Dsts, nil, St);
+                        false -> case (Rname =:= "rt_b_funcall") of
+                            true -> case (xaire_list_len(Vals_27) < 1) of
+                                true -> {values, nil, [trap, "arity", "rt_b_funcall expects closure"]};
+                                false -> xaire_exec_clo_call(al_car(Vals_27), al_cdr(Vals_27), Dsts, nil, St)
+                            end;
+                            false -> case (Rname =:= "rt_b_apply") of
+                                true -> case (xaire_list_len(Vals_27) < 2) of
+                                    true -> {values, nil, [trap, "arity", "rt_b_apply expects closure and args"]};
+                                    false ->
+                                        {values, Oka, Fargs_1} = xaire_flatten_apply_args(al_cdr(Vals_27), Dgen, Mem, nil),
+                                        case (Oka =:= nil orelse Oka =:= []) of
+                                            true -> {values, nil, Fargs_1};
+                                            false -> xaire_exec_clo_call(al_car(Vals_27), Fargs_1, Dsts, nil, St)
+                                        end
+                                end;
+                                false -> case (Rname =:= "rt_b_write_stdout") of
+                                    true -> xaire_exec_write_stdout(Vals_27, Dsts, nil, St);
+                                    false -> case (Rname =:= "rt_b_xa_try") of
+                                        true -> xaire_exec_xa_try(Vals_27, Dsts, nil, St);
+                                        false -> case (Rname =:= "rt_b_force") of
+                                            true -> xaire_exec_force(Vals_27, Dsts, nil, St);
+                                            false -> {values, Okr_1, Rvals} = xaire_call_rt(Rname, Vals_27, St),
+                                            case (Okr_1 =:= nil orelse Okr_1 =:= []) of
+                                                true -> {values, nil, Rvals};
+                                                false ->
+                                                    {values, Ok2_35, Nenv_38} = xaire_bind_dsts_loop(Dsts, Rvals, Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                                    case (Ok2_35 =:= nil orelse Ok2_35 =:= []) of
+                                                        true -> {values, nil, Nenv_38};
+                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_38)}
+                                                    end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+        end;
+        'h.mv.call' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "h.mv.call expects target"]};
+            false ->
+                A0 = al_nth(0, Args),
+                case ((al_car(A0) =:= 'imm-sym') orelse (al_car(A0) =:= 'imm-str')) of
+                    true ->
+                        Cname_2 = al_nth(1, A0),
+                        Callee_1 = maps:get(Cname_2, Fmap, nil),
+                        case (Callee_1 =:= nil orelse Callee_1 =:= []) of
+                            true -> {values, nil, [trap, "user", ("h.mv.call unknown fn: " ++ Cname_2)]};
+                            false ->
+                                {values, Ok_32, Vals_28} = xaire_eval_ops(al_cdr(Args), Env, Mdata, Vt),
+                                case (Ok_32 =:= nil orelse Ok_32 =:= []) of
+                                    true -> {values, nil, Vals_28};
+                                    false -> xaire_exec_call(Callee_1, Vals_28, Dsts, nil, St)
+                                end
+                        end;
+                    false ->
+                        {values, Ok_33, Vals_29} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                        case (Ok_33 =:= nil orelse Ok_33 =:= []) of
+                            true -> {values, nil, Vals_29};
+                            false -> xaire_exec_clo_call(al_car(Vals_29), al_cdr(Vals_29), Dsts, nil, St)
+                        end
+                end
+        end;
+        AlCase_8 when AlCase_8 =:= 'l.add'; AlCase_8 =:= 'l.sub'; AlCase_8 =:= 'l.mul'; AlCase_8 =:= 'l.and'; AlCase_8 =:= 'l.or'; AlCase_8 =:= 'l.xor'; AlCase_8 =:= 'l.shl'; AlCase_8 =:= 'l.shr'; AlCase_8 =:= 'l.sar'; AlCase_8 =:= 'l.sdiv'; AlCase_8 =:= 'l.udiv'; AlCase_8 =:= 'l.srem'; AlCase_8 =:= 'l.urem'; AlCase_8 =:= 'l.mulh'; AlCase_8 =:= 'l.umulh'; AlCase_8 =:= 'l.rotr32' -> case (xaire_list_len(Args) < 2) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
+            false ->
+                W = case (is_list(Dsts) andalso Dsts =/= []) of
+                    true -> xaire_type_bits(al_nth(1, al_car(Dsts)));
+                    false -> 64
+                end,
+                {values, Ok_34, Vals_30} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_34 =:= nil orelse Ok_34 =:= []) of
+                    true -> {values, nil, Vals_30};
+                    false ->
+                        {values, Ok1_2, Ia} = xaire_req_int(al_nth(0, Vals_30), Op),
+                        case (Ok1_2 =:= nil orelse Ok1_2 =:= []) of
+                            true -> {values, nil, Ia};
+                            false ->
+                                {values, Ok2_36, Ib} = xaire_req_int(al_nth(1, Vals_30), Op),
+                                case (Ok2_36 =:= nil orelse Ok2_36 =:= []) of
+                                    true -> {values, nil, Ib};
+                                    false ->
+                                        {values, Ok3_3, Res_16} = xaire_eval_l_int2(Op, Ia, Ib, W),
+                                        case (Ok3_3 =:= nil orelse Ok3_3 =:= []) of
+                                            true -> {values, nil, Res_16};
+                                            false ->
+                                                {values, Ok4_3, Nenv_39} = xaire_bind_dsts_loop(Dsts, [Res_16], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                                case (Ok4_3 =:= nil orelse Ok4_3 =:= []) of
+                                                    true -> {values, nil, Nenv_39};
+                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_39)}
+                                                end
+                                        end
+                                end
+                        end
+                end
+        end;
+        AlCase_9 when AlCase_9 =:= 'l.add.ovf'; AlCase_9 =:= 'l.sub.ovf'; AlCase_9 =:= 'l.mul.ovf'; AlCase_9 =:= 'l.add.c'; AlCase_9 =:= 'l.sub.c' -> case (xaire_list_len(Args) < 2) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
+            false ->
+                {values, Ok_35, Vals_31} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_35 =:= nil orelse Ok_35 =:= []) of
+                    true -> {values, nil, Vals_31};
+                    false ->
+                        {values, Ok1_3, Ia_1} = xaire_req_int(al_nth(0, Vals_31), Op),
+                        case (Ok1_3 =:= nil orelse Ok1_3 =:= []) of
+                            true -> {values, nil, Ia_1};
+                            false ->
+                                {values, Ok2_37, Ib_1} = xaire_req_int(al_nth(1, Vals_31), Op),
+                                case (Ok2_37 =:= nil orelse Ok2_37 =:= []) of
+                                    true -> {values, nil, Ib_1};
+                                    false ->
+                                        {values, Ok3_4, Res_17} = xaire_eval_l_ovf(Op, Ia_1, Ib_1),
+                                        case (Ok3_4 =:= nil orelse Ok3_4 =:= []) of
+                                            true -> {values, nil, Res_17};
+                                            false ->
+                                                {values, Ok4_4, Nenv_40} = xaire_bind_dsts_loop(Dsts, Res_17, Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                                case (Ok4_4 =:= nil orelse Ok4_4 =:= []) of
+                                                    true -> {values, nil, Nenv_40};
+                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_40)}
+                                                end
+                                        end
+                                end
+                        end
+                end
+        end;
+        AlCase_10 when AlCase_10 =:= 'l.not'; AlCase_10 =:= 'l.neg'; AlCase_10 =:= 'l.popcnt'; AlCase_10 =:= 'l.clz'; AlCase_10 =:= 'l.ctz'; AlCase_10 =:= 'l.bswap' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects 1 arg")]};
+            false ->
+                W_1 = case (is_list(Dsts) andalso Dsts =/= []) of
+                    true -> xaire_type_bits(al_nth(1, al_car(Dsts)));
+                    false -> 64
+                end,
+                {values, Ok_36, Vals_32} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_36 =:= nil orelse Ok_36 =:= []) of
+                    true -> {values, nil, Vals_32};
+                    false ->
+                        {values, Ok1_4, A} = xaire_req_int(al_nth(0, Vals_32), Op),
+                        case (Ok1_4 =:= nil orelse Ok1_4 =:= []) of
+                            true -> {values, nil, A};
+                            false ->
+                                Rv_1 = case (Op =:= "l.not") of
+                                    true -> xaire_int_wrap(xaire_u64_not(A, W_1), W_1);
+                                    false -> case (Op =:= "l.neg") of
+                                        true -> xaire_int_wrap((0 - A), W_1);
+                                        false -> case (Op =:= "l.popcnt") of
+                                            true -> xaire_popcnt(A, W_1);
+                                            false -> case (Op =:= "l.clz") of
+                                                true -> xaire_clz64(A);
+                                                false -> case (Op =:= "l.ctz") of
+                                                    true -> xaire_ctz64(A);
+                                                    false -> xaire_bswap(A, W_1)
+                                                end
+                                            end
+                                        end
+                                    end
+                                end,
+                                Res_18 = xaire_mk_int_typed(
+                                    Rv_1,
+                                    case (is_list(Dsts) andalso Dsts =/= []) of
+                                        true -> al_nth(1, al_car(Dsts));
+                                        false -> "i64"
+                                    end
+                                ),
+                                {values, Ok2_38, Nenv_41} = xaire_bind_dsts_loop(Dsts, [Res_18], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_38 =:= nil orelse Ok2_38 =:= []) of
+                                    true -> {values, nil, Nenv_41};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_41)}
+                                end
+                        end
+                end
+        end;
+        AlCase_11 when AlCase_11 =:= 'l.eq'; AlCase_11 =:= 'l.ne'; AlCase_11 =:= 'l.lt'; AlCase_11 =:= 'l.le'; AlCase_11 =:= 'l.gt'; AlCase_11 =:= 'l.ge'; AlCase_11 =:= 'l.ult'; AlCase_11 =:= 'l.ule'; AlCase_11 =:= 'l.ugt'; AlCase_11 =:= 'l.uge' -> case (xaire_list_len(Args) < 2) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects 2 args")]};
+            false ->
+                {values, Ok_37, Vals_33} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_37 =:= nil orelse Ok_37 =:= []) of
+                    true -> {values, nil, Vals_33};
+                    false ->
+                        {values, Ok1_5, Ia_2} = xaire_req_int(al_nth(0, Vals_33), Op),
+                        case (Ok1_5 =:= nil orelse Ok1_5 =:= []) of
+                            true -> {values, nil, Ia_2};
+                            false ->
+                                {values, Ok2_39, Ib_2} = xaire_req_int(al_nth(1, Vals_33), Op),
+                                case (Ok2_39 =:= nil orelse Ok2_39 =:= []) of
+                                    true -> {values, nil, Ib_2};
+                                    false ->
+                                        Res_19 = xaire_eval_l_cmp(Op, Ia_2, Ib_2),
+                                        {values, Ok3_5, Nenv_42} = xaire_bind_dsts_loop(Dsts, [Res_19], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                        case (Ok3_5 =:= nil orelse Ok3_5 =:= []) of
+                                            true -> {values, nil, Nenv_42};
+                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_42)}
+                                        end
+                                end
+                        end
+                end
+        end;
+        'l.select' -> case (xaire_list_len(Args) < 3) of
+            true -> {values, nil, [trap, "arity", "l.select expects 3 args"]};
+            false ->
+                {values, Ok_38, Vals_34} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_38 =:= nil orelse Ok_38 =:= []) of
+                    true -> {values, nil, Vals_34};
+                    false ->
+                        Res_20 = case al_truthy(xaire_b1_true_p(al_nth(0, Vals_34))) of
+                            true -> al_nth(1, Vals_34);
+                            false -> al_nth(2, Vals_34)
+                        end,
+                        {values, Ok2_40, Nenv_43} = xaire_bind_dsts_loop(Dsts, [Res_20], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                        case (Ok2_40 =:= nil orelse Ok2_40 =:= []) of
+                            true -> {values, nil, Nenv_43};
+                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_43)}
+                        end
+                end
+        end;
+        AlCase_12 when AlCase_12 =:= 'l.zext'; AlCase_12 =:= 'l.sext'; AlCase_12 =:= 'l.trunc' -> Dty = case (is_list(Dsts) andalso Dsts =/= []) of
+            true -> al_nth(1, al_car(Dsts));
+            false -> "i64"
+        end,
+        Mr = xaire_extract_mty_and_rest(Args, Dty),
+        Mty = al_car(Mr),
+        Rem_1 = al_cdr(Mr),
+        case (xaire_list_len(Rem_1) < 1) of
+            true -> {values, nil, [trap, "arity", (Op ++ " expects 1 operand")]};
+            false ->
+                Sty = xaire_op_val_type(al_car(Rem_1), Vt),
+                {values, Ok_39, Vals_35} = xaire_eval_ops(Rem_1, Env, Mdata, Vt),
+                case (Ok_39 =:= nil orelse Ok_39 =:= []) of
+                    true -> {values, nil, Vals_35};
+                    false ->
+                        {values, Ok1_6, Raw} = xaire_req_int(al_nth(0, Vals_35), Op),
+                        case (Ok1_6 =:= nil orelse Ok1_6 =:= []) of
+                            true -> {values, nil, Raw};
+                            false ->
+                                Sw = xaire_type_bits(Sty),
+                                Dw = xaire_type_bits(Mty),
+                                Rv_2 = case (Op =:= "l.zext") of
+                                    true -> xaire_int_wrap(xaire_uwrap(Raw, Sw), Dw);
+                                    false -> case (Op =:= "l.sext") of
+                                        true -> xaire_int_wrap(xaire_int_wrap(Raw, Sw), Dw);
+                                        false -> xaire_int_wrap(xaire_uwrap(Raw, Dw), Dw)
+                                    end
+                                end,
+                                Res_21 = xaire_mk_int_typed(Rv_2, Mty),
+                                {values, Ok2_41, Nenv_44} = xaire_bind_dsts_loop(Dsts, [Res_21], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_41 =:= nil orelse Ok2_41 =:= []) of
+                                    true -> {values, nil, Nenv_44};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_44)}
+                                end
+                        end
+                end
+        end;
+        'l.bitcast' -> Dty_1 = case (is_list(Dsts) andalso Dsts =/= []) of
+            true -> al_nth(1, al_car(Dsts));
+            false -> "i64"
+        end,
+        Mr_1 = xaire_extract_mty_and_rest(Args, Dty_1),
+        Mty_1 = al_car(Mr_1),
+        Rem_2 = al_cdr(Mr_1),
+        case (xaire_list_len(Rem_2) < 1) of
+            true -> {values, nil, [trap, "arity", "l.bitcast expects 1 operand"]};
+            false ->
+                Sty_1 = xaire_op_val_type(al_car(Rem_2), Vt),
+                {values, Ok_40, Vals_36} = xaire_eval_ops(Rem_2, Env, Mdata, Vt),
+                case (Ok_40 =:= nil orelse Ok_40 =:= []) of
+                    true -> {values, nil, Vals_36};
+                    false ->
+                        V0_1 = al_nth(0, Vals_36),
+                        {values, Okr_2, Res_22} = case ((Mty_1 =:= "f64") andalso
+                            ((Sty_1 =:= "i64") orelse al_truthy(xaire_tag_head_p(V0_1, 'xaire-i64')))) of
+                            true -> {values, Oki_7, Iv_2} = xaire_req_int(V0_1, Op),
+                            case (Oki_7 =:= nil orelse Oki_7 =:= []) of
+                                true -> {values, nil, Iv_2};
+                                false -> {values, true, xaire_mk_f64(xaire_bits_to_f64(Iv_2))}
+                            end;
+                            false -> case ((Mty_1 =:= "i64") andalso
+                                ((Sty_1 =:= "f64") orelse al_truthy(xaire_tag_head_p(V0_1, 'xaire-f64')))) of
+                                true -> {values, Okf, Fv_3} = xaire_req_f64(V0_1, Op),
+                                case (Okf =:= nil orelse Okf =:= []) of
+                                    true -> {values, nil, Fv_3};
+                                    false -> {values, true, xaire_mk_i64(xaire_f64_to_bits(Fv_3))}
+                                end;
+                                false -> case ((Mty_1 =:= "f32") andalso
+                                    ((Sty_1 =:= "i32") orelse al_truthy(xaire_tag_head_p(V0_1, 'xaire-i64')))) of
+                                    true -> {values, Oki_8, Iv_3} = xaire_req_int(V0_1, Op),
+                                    case (Oki_8 =:= nil orelse Oki_8 =:= []) of
+                                        true -> {values, nil, Iv_3};
+                                        false -> {values, true, xaire_mk_f64(xaire_bits32_to_f64(Iv_3))}
+                                    end;
+                                    false -> case ((Mty_1 =:= "i32") andalso
+                                        ((Sty_1 =:= "f32") orelse al_truthy(xaire_tag_head_p(V0_1, 'xaire-f64')))) of
+                                        true -> {values, Okf_1, Fv_4} = xaire_req_f64(V0_1, Op),
+                                        case (Okf_1 =:= nil orelse Okf_1 =:= []) of
+                                            true -> {values, nil, Fv_4};
+                                            false -> {values, true, xaire_mk_int_typed(xaire_f64_to_bits32(Fv_4), "i32")}
+                                        end;
+                                        false -> case ((Mty_1 =:= "ptr") andalso
+                                            ((Sty_1 =:= "i64") orelse al_truthy(xaire_tag_head_p(V0_1, 'xaire-i64')))) of
+                                            true -> {values, Oki_9, Iv_4} = xaire_req_int(V0_1, Op),
+                                            case (Oki_9 =:= nil orelse Oki_9 =:= []) of
+                                                true -> {values, nil, Iv_4};
+                                                false -> {values, true, xaire_mk_ptr(Iv_4)}
+                                            end;
+                                            false -> case ((Mty_1 =:= "i64") andalso
+                                                ((Sty_1 =:= "ptr") orelse al_truthy(xaire_tag_head_p(V0_1, 'xaire-ptr')))) of
+                                                true -> {values, Oki_10, Iv_5} = xaire_req_int(V0_1, Op),
+                                                case (Oki_10 =:= nil orelse Oki_10 =:= []) of
+                                                    true -> {values, nil, Iv_5};
+                                                    false -> {values, true, xaire_mk_i64(Iv_5)}
+                                                end;
+                                                false -> case ((Mty_1 =:= "i64") andalso ((Sty_1 =:= "val") orelse (not al_truthy(xaire_raw_p(V0_1))))) of
+                                                    true -> {values, Okd_15, Dv_9} = xaire_deref(V0_1, Dgen),
+                                                    case (Okd_15 =:= nil orelse Okd_15 =:= []) of
+                                                        true -> {values, nil, Dv_9};
+                                                        false -> {values, true, xaire_mk_i64(xaire_val_to_word64(Dv_9))}
+                                                    end;
+                                                    false -> case ((Mty_1 =:= "val") andalso
+                                                        ((Sty_1 =:= "i64") orelse
+                                                            al_truthy(xaire_tag_head_p(V0_1, 'xaire-i64')) orelse
+                                                            al_truthy(xaire_tag_head_p(V0_1, 'xaire-ptr')))) of
+                                                        true -> {values, Oki_11, Iv_6} = xaire_req_int(V0_1, Op),
+                                                        case (Oki_11 =:= nil orelse Oki_11 =:= []) of
+                                                            true -> {values, nil, Iv_6};
+                                                            false -> {values, true, xaire_word64_to_val(xaire_uwrap(Iv_6, 64))}
+                                                        end;
+                                                        false -> {values, true, V0_1}
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end,
+                        case (Okr_2 =:= nil orelse Okr_2 =:= []) of
+                            true -> {values, nil, Res_22};
+                            false ->
+                                {values, Ok2_42, Nenv_45} = xaire_bind_dsts_loop(Dsts, [Res_22], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_42 =:= nil orelse Ok2_42 =:= []) of
+                                    true -> {values, nil, Nenv_45};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_45)}
+                                end
+                        end
+                end
+        end;
+        'l.val.bits' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "l.val.bits expects 1 operand"]};
+            false ->
+                {values, Ok_41, Vals_37} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_41 =:= nil orelse Ok_41 =:= []) of
+                    true -> {values, nil, Vals_37};
+                    false ->
+                        {values, Okd_16, Dv_10} = xaire_deref(al_nth(0, Vals_37), Dgen),
+                        case (Okd_16 =:= nil orelse Okd_16 =:= []) of
+                            true -> {values, nil, Dv_10};
+                            false ->
+                                W64 = case (al_truthy(xaire_tag_head_p(Dv_10, 'xaire-href')) orelse
+                                    al_truthy(xaire_tag_head_p(Dv_10, 'xaire-ptr')) orelse
+                                    al_truthy(xaire_tag_head_p(Dv_10, 'xaire-i64')) orelse
+                                    al_truthy(xaire_tag_head_p(Dv_10, 'xaire-f64')) orelse
+                                    al_truthy(xaire_tag_head_p(Dv_10, 'xaire-b1')) orelse
+                                    (Dv_10 =:= nil orelse Dv_10 =:= []) orelse
+                                    (Dv_10 =:= true) orelse
+                                    al_truthy(xaire_fixnum_p(Dv_10))) of
+                                    true -> xaire_val_to_word64(Dv_10);
+                                    false -> case is_number(Dv_10) of
+                                        true -> ((xaire_str_hash56(("B:" ++ al_str(Dv_10))) * 8) + 6);
+                                        false -> case is_atom(Dv_10) of
+                                            true -> ((xaire_str_hash56(("S:" ++ symbol_to_string(Dv_10))) * 8) + 3);
+                                            false -> case is_list(Dv_10) of
+                                                true -> ((xaire_str_hash56(("T:" ++ Dv_10)) * 8) + 2);
+                                                false -> case al_truthy(xaire_tag_head_p(Dv_10, 'xaire-clo')) of
+                                                    true -> ((xaire_str_hash56(("C:" ++ format_sexp(Dv_10))) * 8) + 4);
+                                                    false -> case al_truthy(xaire_tag_head_p(Dv_10, 'xaire-hamt-fallback')) of
+                                                        true -> 341;
+                                                        false -> case is_float(Dv_10) of
+                                                            true -> ((xaire_str_hash56(("F:" ++ al_str(xaire_f64_to_bits(Dv_10)))) * 8) + 5);
+                                                            false -> case ((is_list(Dv_10) andalso Dv_10 =/= []) andalso
+                                                                (not al_truthy(xaire_raw_p(Dv_10))) andalso
+                                                                (not al_truthy(xaire_special_val_p(Dv_10)))) of
+                                                                true -> ((xaire_str_hash56(("P:" ++ xaire_format_val(Dv_10))) * 8) + 1);
+                                                                false -> {values, Okt, Tg} = xaire_val_tag(Dv_10, Dgen, Mem),
+                                                                case (al_truthy(Okt) andalso is_number(Tg) andalso (Tg >= 1) andalso (Tg =< 6)) of
+                                                                    true -> ((xaire_str_hash56(("V:" ++ xaire_format_val(Dv_10))) * 8) + Tg);
+                                                                    false -> 0
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end,
+                                {values, Ok2_43, Nenv_46} = xaire_bind_dsts_loop(Dsts, [xaire_mk_i64(W64)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_43 =:= nil orelse Ok2_43 =:= []) of
+                                    true -> {values, nil, Nenv_46};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_46)}
+                                end
+                        end
+                end
+        end;
+        'l.fix.word' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "l.fix.word expects 1 operand"]};
+            false ->
+                {values, Ok_42, Vals_38} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_42 =:= nil orelse Ok_42 =:= []) of
+                    true -> {values, nil, Vals_38};
+                    false ->
+                        {values, Oki_12, W_2} = xaire_req_int(al_nth(0, Vals_38), Op),
+                        case (Oki_12 =:= nil orelse Oki_12 =:= []) of
+                            true -> {values, nil, W_2};
+                            false ->
+                                {values, Ok2_44, Nenv_47} = xaire_bind_dsts_loop(Dsts, [xaire_fix_word_to_val(W_2)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_44 =:= nil orelse Ok2_44 =:= []) of
+                                    true -> {values, nil, Nenv_47};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_47)}
+                                end
+                        end
+                end
+        end;
+        AlCase_13 when AlCase_13 =:= 'l.fadd'; AlCase_13 =:= 'l.fsub'; AlCase_13 =:= 'l.fmul'; AlCase_13 =:= 'l.fdiv'; AlCase_13 =:= 'l.fsqrt'; AlCase_13 =:= 'l.fma'; AlCase_13 =:= 'l.cvt.i64.f64'; AlCase_13 =:= 'l.cvt.f64.i64'; AlCase_13 =:= 'l.cvt.f32.f64'; AlCase_13 =:= 'l.cvt.f64.f32' -> D0ty = case (is_list(Dsts) andalso Dsts =/= []) of
+            true -> al_nth(1, al_car(Dsts));
+            false -> "f64"
+        end,
+        {values, Ok_43, Vals_39} = xaire_eval_ops(Args, Env, Mdata, Vt),
+        case (Ok_43 =:= nil orelse Ok_43 =:= []) of
+            true -> {values, nil, Vals_39};
+            false ->
+                {values, Ok3_6, Res_23} = xaire_eval_l_float(Op, Vals_39, D0ty),
+                case (Ok3_6 =:= nil orelse Ok3_6 =:= []) of
+                    true -> {values, nil, Res_23};
+                    false ->
+                        {values, Ok4_5, Nenv_48} = xaire_bind_dsts_loop(Dsts, [Res_23], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                        case (Ok4_5 =:= nil orelse Ok4_5 =:= []) of
+                            true -> {values, nil, Nenv_48};
+                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_48)}
+                        end
+                end
+        end;
+        'l.fcmp' -> HasP = ((is_list(Args) andalso Args =/= []) andalso (al_car(al_car(Args)) =:= 'imm-sym')),
+        Pred = case al_truthy(HasP) of
+            true -> al_nth(1, al_car(Args));
+            false -> "eq"
+        end,
+        Rem_3 = case al_truthy(HasP) of
+            true -> al_cdr(Args);
+            false -> Args
+        end,
+        case (xaire_list_len(Rem_3) < 2) of
+            true -> {values, nil, [trap, "arity", "l.fcmp expects 2 float args"]};
+            false ->
+                {values, Ok_44, Vals_40} = xaire_eval_ops(Rem_3, Env, Mdata, Vt),
+                case (Ok_44 =:= nil orelse Ok_44 =:= []) of
+                    true -> {values, nil, Vals_40};
+                    false ->
+                        {values, Ok1_7, Fa} = xaire_req_f64(al_nth(0, Vals_40), Op),
+                        case (Ok1_7 =:= nil orelse Ok1_7 =:= []) of
+                            true -> {values, nil, Fa};
+                            false ->
+                                {values, Ok2_45, Fb} = xaire_req_f64(al_nth(1, Vals_40), Op),
+                                case (Ok2_45 =:= nil orelse Ok2_45 =:= []) of
+                                    true -> {values, nil, Fb};
+                                    false ->
+                                        Res_24 = xaire_mk_b1(xaire_fcmp(Pred, Fa, Fb)),
+                                        {values, Ok3_7, Nenv_49} = xaire_bind_dsts_loop(Dsts, [Res_24], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                        case (Ok3_7 =:= nil orelse Ok3_7 =:= []) of
+                                            true -> {values, nil, Nenv_49};
+                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_49)}
+                                        end
+                                end
+                        end
+                end
+        end;
+        'l.cycles' -> {values, Ok2_46, Nenv_50} = xaire_bind_dsts_loop(
+            Dsts,
+            [xaire_mk_i64(xaire_st_cyc(St))],
+            Env,
+            Facts,
+            Chkf,
+            Dgen,
+            Mem,
+            al_nth(1, Fn)
+        ),
+        case (Ok2_46 =:= nil orelse Ok2_46 =:= []) of
+            true -> {values, nil, Nenv_50};
+            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_50)}
+        end;
+        'l.clo.self' -> Cclo = xaire_st_cur_clo(St),
+        case (Cclo =:= nil orelse Cclo =:= []) of
+            true -> {values, nil, [trap, "type", "l.clo.self called outside closure invocation"]};
+            false ->
+                {values, Ok2_47, Nenv_51} = xaire_bind_dsts_loop(Dsts, [Cclo], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                case (Ok2_47 =:= nil orelse Ok2_47 =:= []) of
+                    true -> {values, nil, Nenv_51};
+                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_51)}
+                end
+        end;
+        'l.cpu.has' -> case ((xaire_list_len(Args) < 1) orelse al_null(al_nth(1, al_nth(0, Args)))) of
+            true -> {values, nil, [trap, "arity", "l.cpu.has expects feature name"]};
+            false ->
+                Feat = al_nth(1, al_nth(0, Args)),
+                {values, Ok2_48, Nenv_52} = xaire_bind_dsts_loop(
+                    Dsts,
+                    [xaire_mk_b1(xaire_cpu_has_p(Feat))],
+                    Env,
+                    Facts,
+                    Chkf,
+                    Dgen,
+                    Mem,
+                    al_nth(1, Fn)
+                ),
+                case (Ok2_48 =:= nil orelse Ok2_48 =:= []) of
+                    true -> {values, nil, Nenv_52};
+                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_52)}
+                end
+        end;
+        'l.ptr.to.i64' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "l.ptr.to.i64 expects 1 operand"]};
+            false ->
+                {values, Ok_45, Vals_41} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_45 =:= nil orelse Ok_45 =:= []) of
+                    true -> {values, nil, Vals_41};
+                    false ->
+                        {values, Oki_13, Iv_7} = xaire_req_int(al_nth(0, Vals_41), Op),
+                        case (Oki_13 =:= nil orelse Oki_13 =:= []) of
+                            true -> {values, nil, Iv_7};
+                            false ->
+                                {values, Ok2_49, Nenv_53} = xaire_bind_dsts_loop(Dsts, [xaire_mk_i64(Iv_7)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_49 =:= nil orelse Ok2_49 =:= []) of
+                                    true -> {values, nil, Nenv_53};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_53)}
+                                end
+                        end
+                end
+        end;
+        'l.i64.to.ptr' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "l.i64.to.ptr expects 1 operand"]};
+            false ->
+                {values, Ok_46, Vals_42} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_46 =:= nil orelse Ok_46 =:= []) of
+                    true -> {values, nil, Vals_42};
+                    false ->
+                        {values, Oki_14, Iv_8} = xaire_req_int(al_nth(0, Vals_42), Op),
+                        case (Oki_14 =:= nil orelse Oki_14 =:= []) of
+                            true -> {values, nil, Iv_8};
+                            false ->
+                                {values, Ok2_50, Nenv_54} = xaire_bind_dsts_loop(Dsts, [xaire_mk_ptr(Iv_8)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                case (Ok2_50 =:= nil orelse Ok2_50 =:= []) of
+                                    true -> {values, nil, Nenv_54};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_54)}
+                                end
+                        end
+                end
+        end;
+        'l.ptr.add' -> case (xaire_list_len(Args) < 2) of
+            true -> {values, nil, [trap, "arity", "l.ptr.add expects 2 operands"]};
+            false ->
+                {values, Ok_47, Vals_43} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_47 =:= nil orelse Ok_47 =:= []) of
+                    true -> {values, nil, Vals_43};
+                    false ->
+                        {values, Okb, B} = xaire_req_int(al_nth(0, Vals_43), Op),
+                        case (Okb =:= nil orelse Okb =:= []) of
+                            true -> {values, nil, B};
+                            false ->
+                                {values, Oko, Off} = xaire_req_int(al_nth(1, Vals_43), Op),
+                                case (Oko =:= nil orelse Oko =:= []) of
+                                    true -> {values, nil, Off};
+                                    false ->
+                                        {values, Ok2_51, Nenv_55} = xaire_bind_dsts_loop(Dsts, [xaire_mk_ptr((B + Off))], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                                        case (Ok2_51 =:= nil orelse Ok2_51 =:= []) of
+                                            true -> {values, nil, Nenv_55};
+                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_55)}
+                                        end
+                                end
+                        end
+                end
+        end;
+        'l.val.from.i64' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "l.val.from.i64 expects 1 operand"]};
+            false ->
+                {values, Ok_48, Vals_44} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_48 =:= nil orelse Ok_48 =:= []) of
+                    true -> {values, nil, Vals_44};
+                    false ->
+                        {values, Oki_15, W_3} = xaire_req_int(al_nth(0, Vals_44), Op),
+                        case (Oki_15 =:= nil orelse Oki_15 =:= []) of
+                            true -> {values, nil, W_3};
+                            false ->
+                                {values, Ok2_52, Nenv_56} = xaire_bind_dsts_loop(
+                                    Dsts,
+                                    [xaire_word64_to_val(xaire_uwrap(W_3, 64))],
+                                    Env,
+                                    Facts,
+                                    Chkf,
+                                    Dgen,
+                                    Mem,
+                                    al_nth(1, Fn)
+                                ),
+                                case (Ok2_52 =:= nil orelse Ok2_52 =:= []) of
+                                    true -> {values, nil, Nenv_56};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_56)}
+                                end
+                        end
+                end
+        end;
+        'l.hp.get' -> {values, Ok2_53, Nenv_57} = xaire_bind_dsts_loop(
+            Dsts,
+            [xaire_mk_i64(xaire_st_hp(St))],
+            Env,
+            Facts,
+            Chkf,
+            Dgen,
+            Mem,
+            al_nth(1, Fn)
+        ),
+        case (Ok2_53 =:= nil orelse Ok2_53 =:= []) of
+            true -> {values, nil, Nenv_57};
+            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_57)}
+        end;
+        'l.hp.set' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "l.hp.set expects 1 operand"]};
+            false ->
+                {values, Ok_49, Vals_45} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_49 =:= nil orelse Ok_49 =:= []) of
+                    true -> {values, nil, Vals_45};
+                    false ->
+                        {values, Oki_16, Nhp_1} = xaire_req_int(al_nth(0, Vals_45), Op),
+                        case (Oki_16 =:= nil orelse Oki_16 =:= []) of
+                            true -> {values, nil, Nhp_1};
+                            false ->
+                                {values, true, xaire_st_with_mem(
     St,
     al_wrap((Pc + 1)),
     Env,
@@ -14231,40 +14146,38 @@ xaire_exec_inst(Inst, St) ->
     1,
     xaire_st_asize(St)
 )}
-                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                end;
-                                                                                                                                                                                                                                false -> case (Op =:= "l.hl.get") of
-                                                                                                                                                                                                                                    true -> Tc = xaire_st_tc(St),
-                                                                                                                                                                                                                                    Hl0 = maps:get(-1, Tc, nil),
-                                                                                                                                                                                                                                    Hl = case is_number(Hl0) of
-                                                                                                                                                                                                                                        true -> Hl0;
-                                                                                                                                                                                                                                        false ->
-                                                                                                                                                                                                                                            Ne = maps:get(24, Tc, nil),
-                                                                                                                                                                                                                                            case is_number(Ne) of
-                                                                                                                                                                                                                                                true -> Ne;
-                                                                                                                                                                                                                                                false -> 268500992
-                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                    end,
-                                                                                                                                                                                                                                    {values, Ok2_54, Nenv_58} = xaire_bind_dsts_loop(Dsts, [xaire_mk_i64(Hl)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                                                    case (Ok2_54 =:= nil orelse Ok2_54 =:= []) of
-                                                                                                                                                                                                                                        true -> {values, nil, Nenv_58};
-                                                                                                                                                                                                                                        false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_58)}
-                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                    false -> case (Op =:= "l.hl.set") of
-                                                                                                                                                                                                                                        true -> case (xaire_list_len(Args) < 1) of
-                                                                                                                                                                                                                                            true -> {values, nil, [trap, "arity", "l.hl.set expects 1 operand"]};
-                                                                                                                                                                                                                                            false ->
-                                                                                                                                                                                                                                                {values, Ok_50, Vals_46} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                                                                                                case (Ok_50 =:= nil orelse Ok_50 =:= []) of
-                                                                                                                                                                                                                                                    true -> {values, nil, Vals_46};
-                                                                                                                                                                                                                                                    false ->
-                                                                                                                                                                                                                                                        {values, Oki_17, Nhl} = xaire_req_int(al_nth(0, Vals_46), Op),
-                                                                                                                                                                                                                                                        case (Oki_17 =:= nil orelse Oki_17 =:= []) of
-                                                                                                                                                                                                                                                            true -> {values, nil, Nhl};
-                                                                                                                                                                                                                                                            false ->
-                                                                                                                                                                                                                                                                Ntc = al_put(xaire_st_tc(St), -1, xaire_uwrap(Nhl, 64)),
-                                                                                                                                                                                                                                                                {values, true, xaire_st_with_mem(
+                        end
+                end
+        end;
+        'l.hl.get' -> Tc = xaire_st_tc(St),
+        Hl0 = maps:get(-1, Tc, nil),
+        Hl = case is_number(Hl0) of
+            true -> Hl0;
+            false ->
+                Ne = maps:get(24, Tc, nil),
+                case is_number(Ne) of
+                    true -> Ne;
+                    false -> 268500992
+                end
+        end,
+        {values, Ok2_54, Nenv_58} = xaire_bind_dsts_loop(Dsts, [xaire_mk_i64(Hl)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+        case (Ok2_54 =:= nil orelse Ok2_54 =:= []) of
+            true -> {values, nil, Nenv_58};
+            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_58)}
+        end;
+        'l.hl.set' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "l.hl.set expects 1 operand"]};
+            false ->
+                {values, Ok_50, Vals_46} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_50 =:= nil orelse Ok_50 =:= []) of
+                    true -> {values, nil, Vals_46};
+                    false ->
+                        {values, Oki_17, Nhl} = xaire_req_int(al_nth(0, Vals_46), Op),
+                        case (Oki_17 =:= nil orelse Oki_17 =:= []) of
+                            true -> {values, nil, Nhl};
+                            false ->
+                                Ntc = al_put(xaire_st_tc(St), -1, xaire_uwrap(Nhl, 64)),
+                                {values, true, xaire_st_with_mem(
     St,
     al_wrap((Pc + 1)),
     Env,
@@ -14275,55 +14188,52 @@ xaire_exec_inst(Inst, St) ->
     1,
     xaire_st_asize(St)
 )}
-                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                        end;
-                                                                                                                                                                                                                                        false -> case (Op =:= "l.fp.get") of
-                                                                                                                                                                                                                                            true -> Fp = (140737488355328 - ((1 + xaire_st_cfid(St)) * 64)),
-                                                                                                                                                                                                                                            {values, Ok2_55, Nenv_59} = xaire_bind_dsts_loop(Dsts, [xaire_mk_i64(Fp)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                                                            case (Ok2_55 =:= nil orelse Ok2_55 =:= []) of
-                                                                                                                                                                                                                                                true -> {values, nil, Nenv_59};
-                                                                                                                                                                                                                                                false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_59)}
-                                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                                            false -> case (Op =:= "l.sym.addr") of
-                                                                                                                                                                                                                                                true -> case ((xaire_list_len(Args) < 1) orelse
-                                                                                                                                                                                                                                                    (not (al_car(al_nth(0, Args)) =:= 'imm-sym')) orelse
-                                                                                                                                                                                                                                                    (not is_list(al_nth(1, al_nth(0, Args))))) of
-                                                                                                                                                                                                                                                    true -> {values, nil, [trap, "arity", "l.sym.addr expects (sym LABEL)"]};
-                                                                                                                                                                                                                                                    false ->
-                                                                                                                                                                                                                                                        Sname = al_nth(1, al_nth(0, Args)),
-                                                                                                                                                                                                                                                        Addr_2 = (4194304 + (xaire_str_hash56(("SYM:" ++ Sname)) * 8)),
-                                                                                                                                                                                                                                                        {values, Ok2_56, Nenv_60} = xaire_bind_dsts_loop(Dsts, [xaire_mk_i64(Addr_2)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
-                                                                                                                                                                                                                                                        case (Ok2_56 =:= nil orelse Ok2_56 =:= []) of
-                                                                                                                                                                                                                                                            true -> {values, nil, Nenv_60};
-                                                                                                                                                                                                                                                            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_60)}
-                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                end;
-                                                                                                                                                                                                                                                false -> case (Op =:= "l.alloca") of
-                                                                                                                                                                                                                                                    true -> case (xaire_list_len(Args) < 1) of
-                                                                                                                                                                                                                                                        true -> {values, nil, [trap, "arity", "l.alloca expects 1 operand"]};
-                                                                                                                                                                                                                                                        false ->
-                                                                                                                                                                                                                                                            A0_1 = al_nth(0, Args),
-                                                                                                                                                                                                                                                            case (not (al_car(A0_1) =:= 'imm-i')) of
-                                                                                                                                                                                                                                                                true -> {values, nil, [trap, "type", "l.alloca expects immediate integer size"]};
-                                                                                                                                                                                                                                                                false ->
-                                                                                                                                                                                                                                                                    Sz = al_nth(1, A0_1),
-                                                                                                                                                                                                                                                                    case ((not is_number(Sz)) orelse is_float(Sz) orelse (Sz < 1) orelse (Sz > 65536)) of
-                                                                                                                                                                                                                                                                        true -> {values, nil, [trap, "bounds", "l.alloca size must be in 1..65536"]};
-                                                                                                                                                                                                                                                                        false -> case ((xaire_st_fuel(St) - 1) < 0) of
-                                                                                                                                                                                                                                                                            true -> {values, nil, [trap, "fuel", "l.alloca fuel limit exhausted"]};
-                                                                                                                                                                                                                                                                            false -> Asz = (al_div((Sz + 15), 16) * 16),
-                                                                                                                                                                                                                                                                            Tc_1 = xaire_st_tc(St),
-                                                                                                                                                                                                                                                                            Base = al_map_get_or(Tc_1, -2, 536870912),
-                                                                                                                                                                                                                                                                            Nsp = (Base + Asz),
-                                                                                                                                                                                                                                                                            M1 = xaire_zero_mem_loop(Mem, Base, 0, Asz),
-                                                                                                                                                                                                                                                                            Ntc_1 = al_put(Tc_1, -2, Nsp),
-                                                                                                                                                                                                                                                                            Res_25 = xaire_mk_ptr(Base),
-                                                                                                                                                                                                                                                                            {values, Ok2_57, Nenv_61} = xaire_bind_dsts_loop(Dsts, [Res_25], Env, Facts, Chkf, Dgen, M1, al_nth(1, Fn)),
-                                                                                                                                                                                                                                                                            case (Ok2_57 =:= nil orelse Ok2_57 =:= []) of
-                                                                                                                                                                                                                                                                                true -> {values, nil, Nenv_61};
-                                                                                                                                                                                                                                                                                false ->
-                                                                                                                                                                                                                                                                                    {values, true, xaire_st_with_mem(
+                        end
+                end
+        end;
+        'l.fp.get' -> Fp = (140737488355328 - ((1 + xaire_st_cfid(St)) * 64)),
+        {values, Ok2_55, Nenv_59} = xaire_bind_dsts_loop(Dsts, [xaire_mk_i64(Fp)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+        case (Ok2_55 =:= nil orelse Ok2_55 =:= []) of
+            true -> {values, nil, Nenv_59};
+            false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_59)}
+        end;
+        'l.sym.addr' -> case ((xaire_list_len(Args) < 1) orelse
+            (not (al_car(al_nth(0, Args)) =:= 'imm-sym')) orelse
+            (not is_list(al_nth(1, al_nth(0, Args))))) of
+            true -> {values, nil, [trap, "arity", "l.sym.addr expects (sym LABEL)"]};
+            false ->
+                Sname = al_nth(1, al_nth(0, Args)),
+                Addr_2 = (4194304 + (xaire_str_hash56(("SYM:" ++ Sname)) * 8)),
+                {values, Ok2_56, Nenv_60} = xaire_bind_dsts_loop(Dsts, [xaire_mk_i64(Addr_2)], Env, Facts, Chkf, Dgen, Mem, al_nth(1, Fn)),
+                case (Ok2_56 =:= nil orelse Ok2_56 =:= []) of
+                    true -> {values, nil, Nenv_60};
+                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Nenv_60)}
+                end
+        end;
+        'l.alloca' -> case (xaire_list_len(Args) < 1) of
+            true -> {values, nil, [trap, "arity", "l.alloca expects 1 operand"]};
+            false ->
+                A0_1 = al_nth(0, Args),
+                case (not (al_car(A0_1) =:= 'imm-i')) of
+                    true -> {values, nil, [trap, "type", "l.alloca expects immediate integer size"]};
+                    false ->
+                        Sz = al_nth(1, A0_1),
+                        case ((not is_number(Sz)) orelse is_float(Sz) orelse (Sz < 1) orelse (Sz > 65536)) of
+                            true -> {values, nil, [trap, "bounds", "l.alloca size must be in 1..65536"]};
+                            false -> case ((xaire_st_fuel(St) - 1) < 0) of
+                                true -> {values, nil, [trap, "fuel", "l.alloca fuel limit exhausted"]};
+                                false -> Asz = (al_div((Sz + 15), 16) * 16),
+                                Tc_1 = xaire_st_tc(St),
+                                Base = al_map_get_or(Tc_1, -2, 536870912),
+                                Nsp = (Base + Asz),
+                                M1 = xaire_zero_mem_loop(Mem, Base, 0, Asz),
+                                Ntc_1 = al_put(Tc_1, -2, Nsp),
+                                Res_25 = xaire_mk_ptr(Base),
+                                {values, Ok2_57, Nenv_61} = xaire_bind_dsts_loop(Dsts, [Res_25], Env, Facts, Chkf, Dgen, M1, al_nth(1, Fn)),
+                                case (Ok2_57 =:= nil orelse Ok2_57 =:= []) of
+                                    true -> {values, nil, Nenv_61};
+                                    false ->
+                                        {values, true, xaire_st_with_mem(
     St,
     al_wrap((Pc + 1)),
     Nenv_61,
@@ -14334,141 +14244,39 @@ xaire_exec_inst(Inst, St) ->
     1,
     xaire_st_asize(St)
 )}
-                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                                    false -> case (Op =:= "l.icache.flush") of
-                                                                                                                                                                                                                                                        true -> case (xaire_list_len(Args) < 2) of
-                                                                                                                                                                                                                                                            true -> {values, nil, [trap, "arity", "l.icache.flush expects 2 operands"]};
-                                                                                                                                                                                                                                                            false ->
-                                                                                                                                                                                                                                                                {values, Ok_51, Vals_47} = xaire_eval_ops(Args, Env, Mdata, Vt),
-                                                                                                                                                                                                                                                                case (Ok_51 =:= nil orelse Ok_51 =:= []) of
-                                                                                                                                                                                                                                                                    true -> {values, nil, Vals_47};
-                                                                                                                                                                                                                                                                    false ->
-                                                                                                                                                                                                                                                                        {values, Ok0, _B} = xaire_req_int(al_nth(0, Vals_47), Op),
-                                                                                                                                                                                                                                                                        case (Ok0 =:= nil orelse Ok0 =:= []) of
-                                                                                                                                                                                                                                                                            true -> {values, nil, _B};
-                                                                                                                                                                                                                                                                            false ->
-                                                                                                                                                                                                                                                                                {values, Ok1_8, _L} = xaire_req_int(al_nth(1, Vals_47), Op),
-                                                                                                                                                                                                                                                                                case (Ok1_8 =:= nil orelse Ok1_8 =:= []) of
-                                                                                                                                                                                                                                                                                    true -> {values, nil, _L};
-                                                                                                                                                                                                                                                                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Env)}
-                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                        end;
-                                                                                                                                                                                                                                                        false -> case ((Op =:= "l.fence") orelse (Op =:= "l.spin-hint")) of
-                                                                                                                                                                                                                                                            true -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Env)};
-                                                                                                                                                                                                                                                            false -> case (Op =:= "l.sys") of
-                                                                                                                                                                                                                                                                true -> Sname_1 = case ((is_list(Args) andalso Args =/= []) andalso is_list(al_nth(1, al_nth(0, Args)))) of
-                                                                                                                                                                                                                                                                    true -> al_nth(1, al_nth(0, Args));
-                                                                                                                                                                                                                                                                    false -> ""
-                                                                                                                                                                                                                                                                end,
-                                                                                                                                                                                                                                                                {values, nil, [trap, "cap", ("l.sys syscall not permitted in interpreter: " ++ Sname_1)]};
-                                                                                                                                                                                                                                                                false -> case ((Op =:= "l.alloc") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.alloc.fill") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.tag") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.addr") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.load") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.load.imm") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.load.vol") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.store") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.loadx") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.storex") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.store.wb") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.memcpy") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.memset") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.tc.load") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.tc.store") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.load.acq") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.load.sc") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.store.rel") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.store.sc") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.cas") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.xchg") orelse
-                                                                                                                                                                                                                                                                    (Op =:= "l.xadd")) of
-                                                                                                                                                                                                                                                                    true -> xaire_eval_l_mem(Inst, St);
-                                                                                                                                                                                                                                                                    false -> case ((Op =:= "v.load") orelse
-                                                                                                                                                                                                                                                                        (Op =:= "v.store") orelse
-                                                                                                                                                                                                                                                                        (Op =:= "v.add") orelse
-                                                                                                                                                                                                                                                                        (Op =:= "v.mul") orelse
-                                                                                                                                                                                                                                                                        (Op =:= "v.fma") orelse
-                                                                                                                                                                                                                                                                        (Op =:= "v.broadcast") orelse
-                                                                                                                                                                                                                                                                        (Op =:= "v.cmpeq") orelse
-                                                                                                                                                                                                                                                                        (Op =:= "v.movemask") orelse
-                                                                                                                                                                                                                                                                        (Op =:= "v.reduce") orelse
-                                                                                                                                                                                                                                                                        (Op =:= "v.or") orelse
-                                                                                                                                                                                                                                                                        (Op =:= "v.widen") orelse
-                                                                                                                                                                                                                                                                        (Op =:= "v.extract") orelse
-                                                                                                                                                                                                                                                                        (Op =:= "v.zeroupper")) of
-                                                                                                                                                                                                                                                                        true -> xaire_eval_simd(Inst, St);
-                                                                                                                                                                                                                                                                        false -> {values, nil, [trap, "user", ("unsupported instruction: " ++ Op)]}
-                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                end
-                                                                                                                                                                                                            end
-                                                                                                                                                                                                        end
-                                                                                                                                                                                                    end
-                                                                                                                                                                                                end
-                                                                                                                                                                                            end
-                                                                                                                                                                                        end
-                                                                                                                                                                                    end
-                                                                                                                                                                                end
-                                                                                                                                                                            end
-                                                                                                                                                                        end
-                                                                                                                                                                    end
-                                                                                                                                                                end
-                                                                                                                                                            end
-                                                                                                                                                        end
-                                                                                                                                                    end
-                                                                                                                                                end
-                                                                                                                                            end
-                                                                                                                                        end
-                                                                                                                                    end
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
                                 end
                             end
                         end
-                    end
                 end
-            end
-        end
+        end;
+        'l.icache.flush' -> case (xaire_list_len(Args) < 2) of
+            true -> {values, nil, [trap, "arity", "l.icache.flush expects 2 operands"]};
+            false ->
+                {values, Ok_51, Vals_47} = xaire_eval_ops(Args, Env, Mdata, Vt),
+                case (Ok_51 =:= nil orelse Ok_51 =:= []) of
+                    true -> {values, nil, Vals_47};
+                    false ->
+                        {values, Ok0, _B} = xaire_req_int(al_nth(0, Vals_47), Op),
+                        case (Ok0 =:= nil orelse Ok0 =:= []) of
+                            true -> {values, nil, _B};
+                            false ->
+                                {values, Ok1_8, _L} = xaire_req_int(al_nth(1, Vals_47), Op),
+                                case (Ok1_8 =:= nil orelse Ok1_8 =:= []) of
+                                    true -> {values, nil, _L};
+                                    false -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Env)}
+                                end
+                        end
+                end
+        end;
+        AlCase_14 when AlCase_14 =:= 'l.fence'; AlCase_14 =:= 'l.spin-hint' -> {values, true, xaire_st_with_pc(St, Fn, Blk, al_wrap((Pc + 1)), Env)};
+        'l.sys' -> Sname_1 = case ((is_list(Args) andalso Args =/= []) andalso is_list(al_nth(1, al_nth(0, Args)))) of
+            true -> al_nth(1, al_nth(0, Args));
+            false -> ""
+        end,
+        {values, nil, [trap, "cap", ("l.sys syscall not permitted in interpreter: " ++ Sname_1)]};
+        AlCase_15 when AlCase_15 =:= 'l.alloc'; AlCase_15 =:= 'l.alloc.fill'; AlCase_15 =:= 'l.tag'; AlCase_15 =:= 'l.addr'; AlCase_15 =:= 'l.load'; AlCase_15 =:= 'l.load.imm'; AlCase_15 =:= 'l.load.vol'; AlCase_15 =:= 'l.store'; AlCase_15 =:= 'l.loadx'; AlCase_15 =:= 'l.storex'; AlCase_15 =:= 'l.store.wb'; AlCase_15 =:= 'l.memcpy'; AlCase_15 =:= 'l.memset'; AlCase_15 =:= 'l.tc.load'; AlCase_15 =:= 'l.tc.store'; AlCase_15 =:= 'l.load.acq'; AlCase_15 =:= 'l.load.sc'; AlCase_15 =:= 'l.store.rel'; AlCase_15 =:= 'l.store.sc'; AlCase_15 =:= 'l.cas'; AlCase_15 =:= 'l.xchg'; AlCase_15 =:= 'l.xadd' -> xaire_eval_l_mem(Inst, St);
+        AlCase_16 when AlCase_16 =:= 'v.load'; AlCase_16 =:= 'v.store'; AlCase_16 =:= 'v.add'; AlCase_16 =:= 'v.mul'; AlCase_16 =:= 'v.fma'; AlCase_16 =:= 'v.broadcast'; AlCase_16 =:= 'v.cmpeq'; AlCase_16 =:= 'v.movemask'; AlCase_16 =:= 'v.reduce'; AlCase_16 =:= 'v.or'; AlCase_16 =:= 'v.widen'; AlCase_16 =:= 'v.extract'; AlCase_16 =:= 'v.zeroupper' -> xaire_eval_simd(Inst, St);
+        _ -> {values, nil, [trap, "user", ("unsupported instruction: " ++ Op)]}
     end.
 
 %% Truncates excess multi-value results or pads missing slots with `nil` to match an exact target arity.

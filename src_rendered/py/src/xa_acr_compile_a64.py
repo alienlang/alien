@@ -591,7 +591,7 @@ def xa_acr_a64_int_p(v):
 # stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
 # or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
 # local
-def xa_acr_a64_frame_bytes(ir_list, acc):
+def xa_acr_a64_c_frame_bytes(ir_list, acc):
     if (ir_list is None):
         return acc
     else:
@@ -630,12 +630,12 @@ def xa_acr_a64_frame_bytes(ir_list, acc):
         if (next > 1073741824):
             raise RuntimeError("acr-compile-a64: frame stack claim exceeds 1 GiB limit")
         else:
-            return xa_acr_a64_frame_bytes(tail(ir_list), next)
+            return xa_acr_a64_c_frame_bytes(tail(ir_list), next)
 
 # Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
 # local
 def xa_acr_a64_max_frame(mf, ir_list):
-    fb = xa_acr_a64_frame_bytes(ir_list, 16)
+    fb = xa_acr_a64_c_frame_bytes(ir_list, 16)
     if (fb > mf):
         return fb
     else:
@@ -911,7 +911,7 @@ def xa_acr_selftest_a64():
                     [sym("bl"), "rt_acr_poll"],
                     [sym("ret")]
                 ]
-                fb = xa_acr_a64_frame_bytes(fg_ir, 16)
+                fb = xa_acr_a64_c_frame_bytes(fg_ir, 16)
                 expected_fb = (16 + (16 + (4095 + 8192)))
                 mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, fg_ir), [[sym("ret")]])
                 dn = xa_norm_insts(xa_acr_rt_data_ir())
@@ -919,14 +919,14 @@ def xa_acr_selftest_a64():
                 miss = xa_try((lambda : xa_acr_a64_patch_max_frame([[0, "acr_other"], [46, 0]], 1, None)))
                 miss_nil = xa_try((lambda : xa_acr_a64_patch_max_frame(None, 1, None)))
                 bad_q = xa_try((lambda : xa_acr_a64_patch_max_frame([[0, "acr_max_frame"], [0, "other"]], 1, None)))
-                bad_ext = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("sub-ext"), 31, 31, 16]], 16)))
-                bad_aext = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("add-ext"), 31, 31, 16]], 16)))
-                bad_subr = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("sub-r"), 31, 31, 16]], 16)))
-                bad_subsi = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("subs-i"), 31, 31, 16]], 16)))
-                bad_subsi12 = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("subs-i12"), 31, 31, 1]], 16)))
-                bad_flt = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("sub-i"), 31, 31, 0.5]], 16)))
-                bad_neg = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("sub-i"), 31, 31, -16]], 16)))
-                bad_ovf = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("sub-i12"), 31, 31, 1]], 1073741824)))
+                bad_ext = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("sub-ext"), 31, 31, 16]], 16)))
+                bad_aext = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("add-ext"), 31, 31, 16]], 16)))
+                bad_subr = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("sub-r"), 31, 31, 16]], 16)))
+                bad_subsi = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("subs-i"), 31, 31, 16]], 16)))
+                bad_subsi12 = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("subs-i12"), 31, 31, 1]], 16)))
+                bad_flt = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("sub-i"), 31, 31, 0.5]], 16)))
+                bad_neg = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("sub-i"), 31, 31, -16]], 16)))
+                bad_ovf = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("sub-i12"), 31, 31, 1]], 1073741824)))
                 if (not al_equal(fb, expected_fb)):
                     raise RuntimeError(("acr-a64-selftest: frame bytes " + (str(fb) + (" != " + str(expected_fb)))))
                 elif (not al_equal(mf, expected_fb)):

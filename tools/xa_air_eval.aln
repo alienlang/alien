@@ -2984,6 +2984,15 @@
      (xaire-parse-dsts-loop dst-form nil))
     (t (xaire-err "malformed dst list"))))
 
+;; Cache the opcode for case dispatch while retaining the spelling for traps and sub-operations.
+(def- xaire-inst-tag (head (op (? str)))
+  (cond
+    ((symbolp head) head)
+    ((null op) nil)
+    (t
+     (let ((tag (sym op)))
+       (if (equal (str tag) op) tag nil)))))
+
 ;; Parses a non-terminator AIR instruction (`(= dsts (op ...))` or void `(op ...)`) with trailing clauses.
 (def xaire-parse-inst ((form any)) -> xaae-parse-res
   (if (not (and (pairp form) (xaire-proper-list-p form)))
@@ -3007,7 +3016,7 @@
                    ((xaire-err-p cr) cr)
                    (t
                     (let ((ci (cdr cr)))
-                      (xaire-ok (list 'inst (cdr dr) op (cdr ar) (nth 0 ci) (nth 1 ci) (nth 2 ci)))))))))))
+                      (xaire-ok (list (xaire-inst-tag (car opform) op) (cdr dr) op (cdr ar) (nth 0 ci) (nth 1 ci) (nth 2 ci)))))))))))
         (let* ((split (xaire-split-tail-clauses (reverse (cdr form)) nil))
                (raw-args (car split))
                (clauses (cdr split))
@@ -3018,7 +3027,7 @@
             ((xaire-err-p cr) cr)
             (t
              (let ((ci (cdr cr)))
-               (xaire-ok (list 'inst nil hd (cdr ar) (nth 0 ci) (nth 1 ci) (nth 2 ci)))))))))))
+               (xaire-ok (list (xaire-inst-tag (car form) hd) nil hd (cdr ar) (nth 0 ci) (nth 1 ci) (nth 2 ci)))))))))))
 
 ;; Splits flat ungrouped `switch` arms from the mandatory `(default target)` clause.
 (def xaire-split-switch-flat ((xs xaae-any-list) (acc xaae-any-list)) -> xaae-parse-res
@@ -7173,8 +7182,8 @@
          (chkf (xaire-st-chkf st))
          (mdata (xaire-st-data st))
          (fmap (xaire-st-fmap st)))
-    (cond
-      ((equal op "h.const")
+    (case (car inst)
+      (h.const
        (if (null args)
          (values nil (list 'trap "arity" "h.const expects 1 arg"))
          (let* ((op0 (nth 0 args))
@@ -7193,7 +7202,7 @@
                   (bind (ok2 nenv) (xaire-bind-dsts-loop dsts vals env facts chkf dgen mem (nth 1 fn))
                     (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))
 
-      ((equal op "h.null?")
+      (h.null?
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "h.null? expects 1 arg"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7206,7 +7215,7 @@
                    (xaire-bind-dsts-loop dsts (list (xaire-mk-b1 (null dv))) env facts chkf dgen mem (nth 1 fn))
                    (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))
 
-      ((equal op "h.is")
+      (h.is
        (if (or (< (xaire-list-len args) 2) (not (eq (car (nth 0 args)) 'imm-kind)))
          (values nil (list 'trap "arity" "h.is expects kind and val"))
          (let ((kname (nth 1 (nth 0 args))))
@@ -7220,7 +7229,7 @@
                      (xaire-bind-dsts-loop dsts (list (xaire-mk-b1 res)) env facts chkf dgen mem (nth 1 fn))
                      (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))
 
-      ((equal op "h.check")
+      (h.check
        (if (or (< (xaire-list-len args) 2) (not (eq (car (nth 0 args)) 'imm-kind)))
          (values nil (list 'trap "arity" "h.check expects kind and val"))
          (let ((kname (nth 1 (nth 0 args))))
@@ -7237,7 +7246,7 @@
                       (xaire-bind-dsts-loop dsts vals env facts chkf dgen mem (nth 1 fn))
                       (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))
 
-      ((equal op "h.refine")
+      (h.refine
        (if (or (< (xaire-list-len args) 2) (not (eq (car (nth 1 args)) 'imm-fact)))
          (values nil (list 'trap "arity" "h.refine expects val and fact"))
          (let ((rfact (nth 1 (nth 1 args))))
@@ -7254,7 +7263,7 @@
                      (xaire-bind-dsts-loop dsts (list val0) env facts chkf dgen mem (nth 1 fn))
                      (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))
 
-      ((or (equal op "h.add") (equal op "h.sub") (equal op "h.mul") (equal op "h.div") (equal op "h.mod"))
+      ((h.add h.sub h.mul h.div h.mod)
        (if (< (xaire-list-len args) 2)
          (values nil (list 'trap "arity" (cat op " expects 2 args")))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7273,9 +7282,7 @@
                            (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                            (if (null ok4) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))))
 
-      ((or (equal op "h.fx.add") (equal op "h.fx.sub") (equal op "h.fx.mul")
-           (equal op "h.fx.div") (equal op "h.fx.mod") (equal op "h.fx.and")
-           (equal op "h.fx.or") (equal op "h.fx.xor") (equal op "h.fx.shl") (equal op "h.fx.shr"))
+      ((h.fx.add h.fx.sub h.fx.mul h.fx.div h.fx.mod h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr)
        (if (< (xaire-list-len args) 2)
          (values nil (list 'trap "arity" (cat op " expects 2 args")))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7291,11 +7298,7 @@
                        (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                        (if (null ok4) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))
 
-      ((or (equal op "h.lt") (equal op "h.le") (equal op "h.gt") (equal op "h.ge")
-           (equal op "h.num.eq")
-           (equal op "h.fx.eq") (equal op "h.fx.lt") (equal op "h.fx.le")
-           (equal op "h.fx.gt") (equal op "h.fx.ge")
-           (equal op "h.eq") (equal op "h.ne") (equal op "h.equal"))
+      ((h.lt h.le h.gt h.ge h.num.eq h.fx.eq h.fx.lt h.fx.le h.fx.gt h.fx.ge h.eq h.ne h.equal)
        (if (< (xaire-list-len args) 2)
          (values nil (list 'trap "arity" (cat op " expects 2 args")))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7311,7 +7314,7 @@
                        (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                        (if (null ok4) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))
 
-      ((equal op "h.f64.box")
+      (h.f64.box
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "h.f64.box expects 1 arg"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7324,7 +7327,7 @@
                    (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                      (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))
 
-      ((equal op "h.f64.unbox")
+      (h.f64.unbox
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "h.f64.unbox expects 1 arg"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7340,7 +7343,7 @@
                        (xaire-bind-dsts-loop dsts (list (xaire-mk-f64 fv)) env facts chkf dgen mem (nth 1 fn))
                        (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))
 
-      ((equal op "h.cons")
+      (h.cons
        (if (< (xaire-list-len args) 2)
          (values nil (list 'trap "arity" "h.cons expects 2 args"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7350,7 +7353,7 @@
                (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                  (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))
 
-      ((or (equal op "h.car") (equal op "h.cdr"))
+      ((h.car h.cdr)
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" (cat op " expects 1 arg")))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7369,7 +7372,7 @@
                     (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                       (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))
 
-      ((equal op "h.vec.new")
+      (h.vec.new
        (bind (ok vals) (xaire-eval-ops args env mdata vt)
          (if (null ok)
            (values nil vals)
@@ -7377,7 +7380,7 @@
              (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))
 
-      ((equal op "h.vec.len")
+      (h.vec.len
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "h.vec.len expects 1 arg"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7408,7 +7411,7 @@
                         (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))
                  (t (values nil (list 'trap "type" "h.vec.len expects vec or struct")))))))))
 
-      ((equal op "h.vec.ref")
+      (h.vec.ref
        (if (< (xaire-list-len args) 2)
          (values nil (list 'trap "arity" "h.vec.ref expects 2 args"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7462,7 +7465,7 @@
                       (t (values nil (list 'trap "type" "h.vec.ref expects vec or struct"))))))
                  (t (values nil (list 'trap "type" "h.vec.ref expects vec or struct")))))))))
 
-      ((or (equal op "h.vec.set") (equal op "h.vec.set.reuse"))
+      ((h.vec.set h.vec.set.reuse)
        (if (< (xaire-list-len args) 3)
          (values nil (list 'trap "arity" (cat op " expects 3 args")))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7488,7 +7491,7 @@
                             (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))
                  (t (values nil (list 'trap "type" (cat op " expects vec or struct"))))))))))
 
-      ((equal op "h.str.len")
+      (h.str.len
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "h.str.len expects 1 arg"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7503,7 +7506,7 @@
                   (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list (len dv)) env facts chkf dgen mem (nth 1 fn))
                     (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))
 
-      ((equal op "h.str.byte")
+      (h.str.byte
        (if (< (xaire-list-len args) 2)
          (values nil (list 'trap "arity" "h.str.byte expects 2 args"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7522,7 +7525,7 @@
                         (xaire-bind-dsts-loop dsts (list (char-code-at dv idx)) env facts chkf dgen mem (nth 1 fn))
                         (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))))
 
-      ((equal op "h.str.cat")
+      (h.str.cat
        (bind (ok vals) (xaire-eval-ops args env mdata vt)
          (if (null ok)
            (values nil vals)
@@ -7536,7 +7539,7 @@
                   (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                     (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))
 
-      ((equal op "h.map.get")
+      (h.map.get
        (if (< (xaire-list-len args) 2)
          (values nil (list 'trap "arity" "h.map.get expects 2 args"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7558,7 +7561,7 @@
                             (xaire-bind-dsts-loop dsts (list (xaire-map-get-key dm dk mem)) env facts chkf dgen mem (nth 1 fn))
                             (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))))))
 
-      ((or (equal op "h.map.put") (equal op "h.map.put.reuse"))
+      ((h.map.put h.map.put.reuse)
        (if (< (xaire-list-len args) 3)
          (values nil (list 'trap "arity" (cat op " expects 3 args")))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7580,7 +7583,7 @@
                             (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                               (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))))))
 
-      ((equal op "h.rev.reuse")
+      (h.rev.reuse
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "h.rev.reuse expects 1 or 2 args"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7594,7 +7597,7 @@
                      (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                        (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))
 
-      ((equal op "h.struct.new")
+      (h.struct.new
        (let* ((has-k (and (pairp args) (eq (car (nth 0 args)) 'imm-kind)))
               (kname (if has-k (nth 1 (nth 0 args)) "vec"))
               (fargs (if has-k (cdr args) args)))
@@ -7605,7 +7608,7 @@
                (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                  (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))
 
-      ((equal op "h.struct.get")
+      (h.struct.get
        (let* ((has-k (and (pairp args) (eq (car (nth 0 args)) 'imm-kind)))
               (kname (if has-k (nth 1 (nth 0 args)) nil))
               (rem (if has-k (cdr args) args)))
@@ -7637,7 +7640,7 @@
                             (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))
                        (t (values nil (list 'trap "type" "h.struct.get expects struct or vec"))))))))))))
 
-      ((equal op "h.clo.new")
+      (h.clo.new
        (if (or (< (xaire-list-len args) 1) (null (nth 1 (nth 0 args))))
          (values nil (list 'trap "arity" "h.clo.new expects closure fn name"))
          (let ((cname (nth 1 (nth 0 args))))
@@ -7651,7 +7654,7 @@
                  (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                    (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))
 
-      ((equal op "h.catch.enter")
+      (h.catch.enter
        (if (or (< (xaire-list-len args) 1) (not (eq (car (nth 0 args)) 'blk-ref)))
          (values nil (list 'trap "arity" "h.catch.enter expects handler block"))
          (let* ((bref (nth 0 args))
@@ -7668,7 +7671,7 @@
                          (vec-ref st 9) mem (vec-ref st 11) (vec-ref st 12) (- (vec-ref st 13) 1)
                          (+ (vec-ref st 14) 1) mdata fmap chkf (vec-ref st 18) (vec-ref st 19) (vec-ref st 20) (vec-ref st 21)))))))))
 
-      ((equal op "h.catch.exit")
+      (h.catch.exit
        (let ((kstk (xaire-st-kstk st)))
          (if (or (null kstk) (not (= (nth 0 (car kstk)) (xaire-st-cfid st))))
            (values nil (list 'trap "user" "h.catch.exit without active catch frame in current call"))
@@ -7689,14 +7692,14 @@
                            (vec-ref st 9) mem (vec-ref st 11) (vec-ref st 12) (- (vec-ref st 13) 1)
                            (+ (vec-ref st 14) 1) mdata fmap chkf (vec-ref st 18) (vec-ref st 19) (vec-ref st 20) (vec-ref st 21))))))))))
 
-      ((equal op "h.arena.enter")
+      (h.arena.enter
        (let ((nastk (cons (cons ngen (xaire-st-cfid st)) astk)))
          (values t
            (vec fn blk (fx+ pc 1) env (vec-ref st 4) (vec-ref st 5) nastk (+ ngen 1) dgen
                  (vec-ref st 9) mem (vec-ref st 11) (vec-ref st 12) (- (vec-ref st 13) 1)
                  (+ (vec-ref st 14) 1) mdata fmap chkf (vec-ref st 18) (vec-ref st 19) (vec-ref st 20) (vec-ref st 21)))))
 
-      ((equal op "h.arena.exit")
+      (h.arena.exit
        (if (or (null astk) (not (= (cdr (car astk)) (xaire-st-cfid st))))
          (values nil (list 'trap "user" "h.arena.exit without active arena in current frame"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7728,7 +7731,7 @@
                                  nagen nmem nhp (vec-ref st 12) (- (vec-ref st 13) 1)
                                  (+ (vec-ref st 14) 1) mdata fmap chkf (vec-ref st 18) (vec-ref st 19) nasize (vec-ref st 21)))))))))))))
 
-      ((equal op "h.fuel")
+      (h.fuel
        (bind (ok1 amt)
          (if (null args)
            (values t 1)
@@ -7752,7 +7755,7 @@
                         (vec-ref st 9) mem (vec-ref st 11) (vec-ref st 12) nf (+ (vec-ref st 14) cost)
                         mdata fmap chkf (vec-ref st 18) (vec-ref st 19) (vec-ref st 20) (vec-ref st 21)))))))))
 
-      ((equal op "h.case")
+      (h.case
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "h.case expects scrutinee"))
          (bind (ok v0) (xaire-eval-op (nth 0 args) env mdata vt)
@@ -7766,7 +7769,7 @@
                      (values nil (list 'trap "bounds" "h.case: no matching arm and no default"))
                      (xaire-jump-to-blk st fn (nth 1 bref) (nth 2 bref))))))))))
 
-      ((or (equal op "call") (equal op "call.u"))
+      ((call call.u)
        (if (or (< (xaire-list-len args) 1) (null (nth 1 (nth 0 args))))
          (values nil (list 'trap "arity" (cat op " expects callee")))
          (let* ((cname (nth 1 (nth 0 args)))
@@ -7776,7 +7779,7 @@
              (bind (ok vals) (xaire-eval-ops (cdr args) env mdata vt)
                (if (null ok) (values nil vals) (xaire-exec-call callee vals dsts nil st)))))))
 
-      ((equal op "call.clo")
+      (call.clo
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "call.clo expects closure"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7784,7 +7787,7 @@
              (values nil vals)
              (xaire-exec-clo-call (car vals) (cdr vals) dsts nil st)))))
 
-      ((equal op "call.rt")
+      (call.rt
        (if (or (< (xaire-list-len args) 1) (null (nth 1 (nth 0 args))))
          (values nil (list 'trap "arity" "call.rt expects runtime fn"))
          (let ((rname (nth 1 (nth 0 args)))
@@ -7815,7 +7818,7 @@
                     (bind (ok2 nenv) (xaire-bind-dsts-loop dsts rvals env facts chkf dgen mem (nth 1 fn))
                       (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))
 
-      ((equal op "h.mv.call")
+      (h.mv.call
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "h.mv.call expects target"))
          (let ((a0 (nth 0 args)))
@@ -7832,11 +7835,8 @@
                  (xaire-exec-clo-call (car vals) (cdr vals) dsts nil st)))))))
 
       ;; AIR-L integer ops
-      ((or (equal op "l.add") (equal op "l.sub") (equal op "l.mul")
-           (equal op "l.and") (equal op "l.or") (equal op "l.xor")
-           (equal op "l.shl") (equal op "l.shr") (equal op "l.sar")
-           (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem")
-           (equal op "l.mulh") (equal op "l.umulh") (equal op "l.rotr32"))
+      ((l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sdiv l.udiv l.srem l.urem l.mulh
+        l.umulh l.rotr32)
        (if (< (xaire-list-len args) 2)
          (values nil (list 'trap "arity" (cat op " expects 2 args")))
          (let ((w (if (pairp dsts) (xaire-type-bits (nth 1 (car dsts))) 64)))
@@ -7856,8 +7856,7 @@
                              (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                              (if (null ok4) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))))))
 
-      ((or (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf")
-           (equal op "l.add.c") (equal op "l.sub.c"))
+      ((l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c)
        (if (< (xaire-list-len args) 2)
          (values nil (list 'trap "arity" (cat op " expects 2 args")))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7876,8 +7875,7 @@
                            (xaire-bind-dsts-loop dsts res env facts chkf dgen mem (nth 1 fn))
                            (if (null ok4) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))))
 
-      ((or (equal op "l.not") (equal op "l.neg") (equal op "l.popcnt")
-           (equal op "l.clz") (equal op "l.ctz") (equal op "l.bswap"))
+      ((l.not l.neg l.popcnt l.clz l.ctz l.bswap)
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" (cat op " expects 1 arg")))
          (let ((w (if (pairp dsts) (xaire-type-bits (nth 1 (car dsts))) 64)))
@@ -7899,9 +7897,7 @@
                      (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                        (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))
 
-      ((or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
-           (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule")
-           (equal op "l.ugt") (equal op "l.uge"))
+      ((l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge)
        (if (< (xaire-list-len args) 2)
          (values nil (list 'trap "arity" (cat op " expects 2 args")))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7917,7 +7913,7 @@
                        (bind (ok3 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                          (if (null ok3) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))))
 
-      ((equal op "l.select")
+      (l.select
        (if (< (xaire-list-len args) 3)
          (values nil (list 'trap "arity" "l.select expects 3 args"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -7927,7 +7923,7 @@
                (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                  (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))
 
-      ((or (equal op "l.zext") (equal op "l.sext") (equal op "l.trunc"))
+      ((l.zext l.sext l.trunc)
        (let* ((dty (if (pairp dsts) (nth 1 (car dsts)) "i64"))
               (mr (xaire-extract-mty-and-rest args dty))
               (mty (car mr))
@@ -7952,7 +7948,7 @@
                        (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                          (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))))
 
-      ((equal op "l.bitcast")
+      (l.bitcast
        (let* ((dty (if (pairp dsts) (nth 1 (car dsts)) "i64"))
               (mr (xaire-extract-mty-and-rest args dty))
               (mty (car mr))
@@ -7996,7 +7992,7 @@
                        (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                          (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))))
 
-      ((equal op "l.val.bits")
+      (l.val.bits
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "l.val.bits expects 1 operand"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -8037,7 +8033,7 @@
                      (xaire-bind-dsts-loop dsts (list (xaire-mk-i64 w64)) env facts chkf dgen mem (nth 1 fn))
                      (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))
 
-      ((equal op "l.fix.word")
+      (l.fix.word
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "l.fix.word expects 1 operand"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -8050,9 +8046,8 @@
                    (xaire-bind-dsts-loop dsts (list (xaire-fix-word-to-val w)) env facts chkf dgen mem (nth 1 fn))
                    (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))
 
-      ((or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")
-           (equal op "l.fsqrt") (equal op "l.fma") (equal op "l.cvt.i64.f64")
-           (equal op "l.cvt.f64.i64") (equal op "l.cvt.f32.f64") (equal op "l.cvt.f64.f32"))
+      ((l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fma l.cvt.i64.f64 l.cvt.f64.i64 l.cvt.f32.f64
+        l.cvt.f64.f32)
        (let ((d0ty (if (pairp dsts) (nth 1 (car dsts)) "f64")))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
            (if (null ok)
@@ -8064,7 +8059,7 @@
                    (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                    (if (null ok4) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))
 
-      ((equal op "l.fcmp")
+      (l.fcmp
        (let* ((has-p (and (pairp args) (eq (car (car args)) 'imm-sym)))
               (pred (if has-p (nth 1 (car args)) "eq"))
               (rem (if has-p (cdr args) args)))
@@ -8083,12 +8078,12 @@
                          (bind (ok3 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                            (if (null ok3) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))))
 
-      ((equal op "l.cycles")
+      (l.cycles
        (bind (ok2 nenv)
          (xaire-bind-dsts-loop dsts (list (xaire-mk-i64 (xaire-st-cyc st))) env facts chkf dgen mem (nth 1 fn))
          (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))
 
-      ((equal op "l.clo.self")
+      (l.clo.self
        (let ((cclo (xaire-st-cur-clo st)))
          (if (null cclo)
            (values nil (list 'trap "type" "l.clo.self called outside closure invocation"))
@@ -8096,7 +8091,7 @@
              (xaire-bind-dsts-loop dsts (list cclo) env facts chkf dgen mem (nth 1 fn))
              (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))
 
-      ((equal op "l.cpu.has")
+      (l.cpu.has
        (if (or (< (xaire-list-len args) 1) (null (nth 1 (nth 0 args))))
          (values nil (list 'trap "arity" "l.cpu.has expects feature name"))
          (let ((feat (nth 1 (nth 0 args))))
@@ -8104,7 +8099,7 @@
              (xaire-bind-dsts-loop dsts (list (xaire-mk-b1 (xaire-cpu-has-p feat))) env facts chkf dgen mem (nth 1 fn))
              (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))
 
-      ((equal op "l.ptr.to.i64")
+      (l.ptr.to.i64
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "l.ptr.to.i64 expects 1 operand"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -8117,7 +8112,7 @@
                    (xaire-bind-dsts-loop dsts (list (xaire-mk-i64 iv)) env facts chkf dgen mem (nth 1 fn))
                    (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))
 
-      ((equal op "l.i64.to.ptr")
+      (l.i64.to.ptr
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "l.i64.to.ptr expects 1 operand"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -8130,7 +8125,7 @@
                    (xaire-bind-dsts-loop dsts (list (xaire-mk-ptr iv)) env facts chkf dgen mem (nth 1 fn))
                    (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))
 
-      ((equal op "l.ptr.add")
+      (l.ptr.add
        (if (< (xaire-list-len args) 2)
          (values nil (list 'trap "arity" "l.ptr.add expects 2 operands"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -8146,7 +8141,7 @@
                        (xaire-bind-dsts-loop dsts (list (xaire-mk-ptr (+ b off))) env facts chkf dgen mem (nth 1 fn))
                        (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))
 
-      ((equal op "l.val.from.i64")
+      (l.val.from.i64
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "l.val.from.i64 expects 1 operand"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -8159,12 +8154,12 @@
                    (xaire-bind-dsts-loop dsts (list (xaire-word64-to-val (xaire-uwrap w 64))) env facts chkf dgen mem (nth 1 fn))
                    (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))
 
-      ((equal op "l.hp.get")
+      (l.hp.get
        (bind (ok2 nenv)
          (xaire-bind-dsts-loop dsts (list (xaire-mk-i64 (xaire-st-hp st))) env facts chkf dgen mem (nth 1 fn))
          (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))
 
-      ((equal op "l.hp.set")
+      (l.hp.set
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "l.hp.set expects 1 operand"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -8176,7 +8171,7 @@
                  (values t (xaire-st-with-mem st (fx+ pc 1) env (xaire-st-agen st) mem
                              (xaire-uwrap nhp 64) (xaire-st-tc st) 1 (xaire-st-asize st)))))))))
 
-      ((equal op "l.hl.get")
+      (l.hl.get
        (let* ((tc (xaire-st-tc st))
               (hl0 (get tc -1))
               (hl (if (numberp hl0) hl0 (let ((ne (get tc 24))) (if (numberp ne) ne 268500992)))))
@@ -8184,7 +8179,7 @@
            (xaire-bind-dsts-loop dsts (list (xaire-mk-i64 hl)) env facts chkf dgen mem (nth 1 fn))
            (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))
 
-      ((equal op "l.hl.set")
+      (l.hl.set
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "l.hl.set expects 1 operand"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -8197,13 +8192,13 @@
                    (values t (xaire-st-with-mem st (fx+ pc 1) env (xaire-st-agen st) mem
                                (xaire-st-hp st) ntc 1 (xaire-st-asize st))))))))))
 
-      ((equal op "l.fp.get")
+      (l.fp.get
        (let ((fp (- 140737488355328 (* (+ 1 (xaire-st-cfid st)) 64))))
          (bind (ok2 nenv)
            (xaire-bind-dsts-loop dsts (list (xaire-mk-i64 fp)) env facts chkf dgen mem (nth 1 fn))
            (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))
 
-      ((equal op "l.sym.addr")
+      (l.sym.addr
        (if (or (< (xaire-list-len args) 1) (not (eq (car (nth 0 args)) 'imm-sym)) (not (stringp (nth 1 (nth 0 args)))))
          (values nil (list 'trap "arity" "l.sym.addr expects (sym LABEL)"))
          (let* ((sname (nth 1 (nth 0 args)))
@@ -8212,7 +8207,7 @@
              (xaire-bind-dsts-loop dsts (list (xaire-mk-i64 addr)) env facts chkf dgen mem (nth 1 fn))
              (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))
 
-      ((equal op "l.alloca")
+      (l.alloca
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "l.alloca expects 1 operand"))
          (let ((a0 (nth 0 args)))
@@ -8238,7 +8233,7 @@
                         (values nil nenv)
                         (values t (xaire-st-with-mem st (fx+ pc 1) nenv (xaire-st-agen st) m1 (xaire-st-hp st) ntc 1 (xaire-st-asize st)))))))))))))
 
-      ((equal op "l.icache.flush")
+      (l.icache.flush
        (if (< (xaire-list-len args) 2)
          (values nil (list 'trap "arity" "l.icache.flush expects 2 operands"))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
@@ -8252,28 +8247,23 @@
                      (values nil _l)
                      (values t (xaire-st-with-pc st fn blk (fx+ pc 1) env))))))))))
 
-      ((or (equal op "l.fence") (equal op "l.spin-hint"))
+      ((l.fence l.spin-hint)
        (values t (xaire-st-with-pc st fn blk (fx+ pc 1) env)))
 
-      ((equal op "l.sys")
+      (l.sys
        (let ((sname (if (and (pairp args) (stringp (nth 1 (nth 0 args)))) (nth 1 (nth 0 args)) "")))
          (values nil (list 'trap "cap" (cat "l.sys syscall not permitted in interpreter: " sname)))))
 
-      ((or (equal op "l.alloc") (equal op "l.alloc.fill") (equal op "l.tag") (equal op "l.addr")
-           (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.vol")
-           (equal op "l.store") (equal op "l.loadx") (equal op "l.storex") (equal op "l.store.wb")
-           (equal op "l.memcpy") (equal op "l.memset") (equal op "l.tc.load") (equal op "l.tc.store")
-           (equal op "l.load.acq") (equal op "l.load.sc") (equal op "l.store.rel") (equal op "l.store.sc")
-           (equal op "l.cas") (equal op "l.xchg") (equal op "l.xadd"))
+      ((l.alloc l.alloc.fill l.tag l.addr l.load l.load.imm l.load.vol l.store l.loadx l.storex
+        l.store.wb l.memcpy l.memset l.tc.load l.tc.store l.load.acq l.load.sc l.store.rel
+        l.store.sc l.cas l.xchg l.xadd)
        (xaire-eval-l-mem inst st))
 
-      ((or (equal op "v.load") (equal op "v.store") (equal op "v.add") (equal op "v.mul")
-           (equal op "v.fma") (equal op "v.broadcast") (equal op "v.cmpeq")
-           (equal op "v.movemask") (equal op "v.reduce") (equal op "v.or") (equal op "v.widen")
-           (equal op "v.extract") (equal op "v.zeroupper"))
+      ((v.load v.store v.add v.mul v.fma v.broadcast v.cmpeq v.movemask v.reduce v.or v.widen
+        v.extract v.zeroupper)
        (xaire-eval-simd inst st))
 
-      (t (values nil (list 'trap "user" (cat "unsupported instruction: " op)))))))
+      (else (values nil (list 'trap "user" (cat "unsupported instruction: " op)))))))
 
 ;; Truncates excess multi-value results or pads missing slots with `nil` to match an exact target arity.
 (def xaire-fit-mv-vals ((xs xaae-any-list) (n i64) (acc xaae-any-list)) -> xaae-any-list
