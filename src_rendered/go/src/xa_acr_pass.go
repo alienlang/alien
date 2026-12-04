@@ -149,7 +149,10 @@ func xaAcrPEndsWithP(s any, sfx any) any {
 	)
 }
 
-// Map a direct call/tailcall to a __acr_rt_* supervision/epoll/tcp hook stub to rt_acr_*, or nil.
+// Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
+// Every target takes and returns tagged values; no raw-i64 routine (such as rt_acr_epoll_wait_fd) may
+// be reachable here, or a user function with that name would pass fixnums as raw fds and leak raw
+// results into the value world.
 // local
 func xaAcrPRewriteLinkHook(nm any) any {
 	if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_link")) {
@@ -160,8 +163,6 @@ func xaAcrPRewriteLinkHook(nm any) any {
 		return "rt_acr_trap_exit"
 	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_exit_signal")) {
 		return "rt_acr_exit_signal"
-	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_epoll_wait_fd")) {
-		return "rt_acr_epoll_wait_fd"
 	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_listen")) {
 		return "rt_acr_tcp_listen"
 	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_accept")) {

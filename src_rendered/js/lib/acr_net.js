@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 70 fns, 0 structs | 31 effectful]
+// [Alien pure view (js) | 71 fns, 0 structs | 31 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -515,6 +515,24 @@ function acr_net__ipv6LiteralP(s) {
     }
   } else {
     return acr_net__ipv6LitLoop(s, 0n, n, 0n, null);
+  }
+}
+
+/** Collect the decimal octet values of a validated dotted-decimal IPv4 literal s[pos..n). */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} n @param {readonly bigint[]} acc @returns {readonly bigint[]} */
+function acr_net__ipv4Octets(s, pos, n, acc) {
+  const r = acr_net__ipv4ParseOct(s, pos, n, 0n, 0n);
+  if ((r === null)) {
+    return reverse(acc);
+  } else {
+    const npos = head(r);
+    const acc1 = cons(tail(r), acc);
+    if ((npos < n)) {
+      return acr_net__ipv4Octets(s, al_wrap((npos + 1n)), n, acc1);
+    } else {
+      return reverse(acc1);
+    }
   }
 }
 
@@ -1072,11 +1090,20 @@ function acr_net__dnsParseIpv6Groups(s, pos, n, inTail, head_2, tail_2) {
   }
 }
 
-/** Canonicalize a valid IPv6 literal into RFC-5952 lowercase form matching rt_acr_fmt_ipv6. */
+/**
+ * Canonicalize a nameserver literal into the text rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 report for its
+ * replies: dotted decimal without leading zeros for IPv4 ("localhost" as 127.0.0.1) and RFC-5952
+ * lowercase form for IPv6. Non-literals are returned unchanged.
+ */
 // local
 /** @param {string} ip @returns {string} */
 function acr_net__dnsCanonicalIp(ip) {
-  if ((!al_truthy(acr_net__ipv6LiteralP(ip)))) {
+  if (al_equal(ip, "localhost")) {
+    return "127.0.0.1";
+  } else if (al_truthy(acr_net__ipv4LiteralP(ip))) {
+    const os = acr_net__ipv4Octets(ip, 0n, al_len(ip), null);
+    return (String(nth(0n, os)) + "." + String(nth(1n, os)) + "." + String(nth(2n, os)) + "." + String(nth(3n, os)));
+  } else if ((!al_truthy(acr_net__ipv6LiteralP(ip)))) {
     return ip;
   } else {
     const n = al_len(ip);
@@ -1095,7 +1122,10 @@ function acr_net__dnsCanonicalIp(ip) {
   }
 }
 
-/** Receive loop on UDP fd waiting for a matching DNS response before deadline-ns. */
+/**
+ * Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
+ * Accepts only datagrams whose peer equals server-ip (already canonicalized) and server-port.
+ */
 // local
 /** @param {bigint} fd @param {bigint} txid @param {bigint} qtype @param {string} serverIp @param {bigint} serverPort @param {bigint} deadlineNs @caps !io @returns {readonly string[]} */
 function acr_net__dnsRecvLoop(fd, txid, qtype, serverIp, serverPort, deadlineNs) {
