@@ -1145,7 +1145,7 @@
            (let ((r3 (xrt-ex-remote-jit-cleanup repo-root need-cd script-path bin)))
              (vec (at r3 0) (xrt-combine-output base-out (at r3 1)) (xrt-combine-output base-err (at r3 2))))))))))
 
-;; Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
+;; Compile and run the loopback exchange in both a native binary and two evaluator processes.
 (def xrt-ex-tcp-actors ((repo-root str) (need-cd bool) (script-path str) (work str)) -> xrt-cmd-res (!fs-ro !exec)
   (let* ((bin (sh/path-join work "ex_tcp_actors"))
          (env0 (list (cons "PATH" script-path)))
@@ -1153,10 +1153,23 @@
                (list "build/alien" "--file" "examples/tcp_actors.aln" "--out-elf" bin))))
     (if (not (fx= (at r1 0) 0))
       r1
-      (let ((r2 (xrt-exec-in-repo repo-root need-cd
-                  (list (cons "PATH" script-path) (cons "ALIEN_NODE_COOKIE" (sh/rand-hex 24)))
-                  (list bin "--call" "demo"))))
-        (vec (at r2 0) (xrt-combine-output (at r1 1) (at r2 1)) (xrt-combine-output (at r1 2) (at r2 2)))))))
+      (let* ((env (cons (cons "ALIEN_NODE_BIND" "127.0.0.1")
+                        (cons (cons "ALIEN_NODE_COOKIE" (sh/rand-hex 24)) env0)))
+             (r2 (xrt-exec-in-repo repo-root need-cd env (list bin "--call" "demo"))))
+        (if (not (fx= (at r2 0) 0))
+          r2
+          (let* ((r3 (xrt-exec-in-repo repo-root need-cd env
+                       (list "build/alien-eval" "--eval-file" "examples/tcp_actors.aln"
+                             "--call" "demo-with-server"
+                             "--args" "((\"build/alien-eval\" \"--eval-file\" \"examples/tcp_actors.aln\"))")))
+                 (want "(tcp-actors-ok 2000000000000000000000000000000 4)"))
+            (cond
+              ((not (fx= (at r3 0) 0)) r3)
+              ((not (and (equal (s/rstrip-nl (at r2 1)) want)
+                         (equal (s/rstrip-nl (at r3 1)) want)))
+               (vec 1 (xrt-combine-output (at r2 1) (at r3 1)) "TCP actor exchange returned an unexpected result"))
+              (t (vec 0 (xrt-combine-output (at r1 1) (at r2 1))
+                      (xrt-combine-output (at r1 2) (at r2 2)))))))))))
 
 ;;; ============================================================================
 ;;; Section 7: Unified Job Dispatch & Native OS-Thread Parallel Wave Runner

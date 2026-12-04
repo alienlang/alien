@@ -11780,7 +11780,6 @@ xa_air_rt_w1s_proc_routines() ->
                                             [dbuf, i64, ['ptr->i64', [alloca, 2048]]],
                                             [pfd, ptr, [alloca, 8]],
                                             [ts, ptr, [alloca, 16]],
-                                            [drained, i64, 0],
                                             [poll_ms, i64, 5]
                                         ],
                                         [
@@ -11825,9 +11824,7 @@ xa_air_rt_w1s_proc_routines() ->
                                                         'let',
                                                         [[rc, i64, [sys, read, out_r, dbuf, 2048]]],
                                                         ['if', ['==', rc, -4], [continue]],
-                                                        ['if', ['<=', rc, 0], [break]],
-                                                        ['set!', drained, ['+', drained, rc]],
-                                                        ['if', ['>=', drained, 2097152], [break]]
+                                                        ['if', ['<=', rc, 0], [break]]
                                                     ]
                                                 ]
                                             ]

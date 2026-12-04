@@ -50,7 +50,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 - **M:N scheduler & work-stealing**: `AcrWorker` OS threads (`ALIEN_ACR_WORKERS`, default `max(1, min(online CPUs, 4))`, range `1..64`) use power-of-two-choices spawn placement, acyclic locking (`actor.mbox_lock -> worker.lock`), intrusive active-timer compaction on every loop iteration, and non-blocking `cmpxchg` trylock work-stealing with Dekker idle-worker wakeups (`ALIEN_ACR_WORK_STEAL=1`) so idle workers wake immediately and rebalance CPU-bound actors without deadlock risk.
 - **Zero-syscall actor resource pooling**: A bounded per-worker freelist (`ALIEN_ACR_POOL_CAP`, default 16) recycles the stack, TC, 64 KiB nursery, and 4 KiB remembered set. The worker clears the entire TC off-stack before reusing it.
 - **Actor descriptors & bounds**: ACR reuses 224-byte descriptors only after their last scheduler, lookup, or link reference drops. Local PIDs are never reused. `ALIEN_ACR_MAX_LIVE` and `ALIEN_ACR_MAX_MBOX` bound live actors and mailbox depth.
-- **Distinct `ST_WAITING_IO` (state 5)**: Separates in-flight I/O parks from mailbox/exit wakes so incoming messages or exit signals cannot prematurely wake an actor while the dirty I/O pool or `epoll` reactor owns its request.
+- **Distinct `ST_WAITING_IO` (state 5)**: Separates in-flight I/O parks from mailbox/exit wakes so incoming messages or exit signals cannot prematurely wake an actor while the dirty I/O pool or `epoll` reactor owns its request. Every I/O wait (reactor waiter `+56`, dirty job `+120`, future waiter node `+16`) loops on its own completion word, which the completer publishes with release only after it has stopped touching the waiter's stack memory (pinning the actor descriptor across the wake), and `rt_acr_park_wait_io` consumes `act.io_done` (`+216`) as a one-shot wake token, so a late wake from an earlier wait costs the next wait one spurious iteration instead of completing it.
 - **Crash isolation, links, and supervisors**: Uncaught errors, division by zero, OOM, and stack overflow unwind through `rt_acr_actor_catch`, reclaim heap memory, switch off-stack to the scheduler worker, unlink the actor, propagate links (`src/xa_acr_links.aln`), and deliver zero-GC `(down pid normal|error)` monitor notices. `lib/acr_supervisor.aln` exposes `link`, `unlink`, `trap-exit`, `exit-actor`, `start-supervisor`, and `start-supervisor-opts` supporting `one-for-one`, `one-for-all`, and `rest-for-one` restart strategies with monotonic sliding restart-intensity windows (`max-restarts` within `max-seconds`).
 
 ### Bounded dirty I/O pool & dedicated `epoll` reactor
@@ -95,7 +95,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L1007). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L1013). The dirty pool reads its own setting when the pool starts.
 
 | Environment variable | Range | Default | Purpose |
 |---|---|---|---|
@@ -113,8 +113,8 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 
 ### Test gates (`make test-acr`, `make test-acr-a64`)
 
-- **x86-64 ([strict runner](../tests/acr/run-acr-tests.aln))**: **111/111 passed, 0 failures, 0 skips**. The fixture matrix covers `-O1`/`-O2` and `W=1`/`W=4`; the suite also covers fairness, work stealing, pooling, 10,000 live actors (`--scale-100k` selects 100,000), stock parity, fail-closed rejections (including CLI flags ACR cannot honor), distributed multi-process `node-listen`/`node-connect` (`t20_acr_dist_nodes`), pure-Alien TLS 1.3 & OpenSSL 3.x interop (`t21_acr_tls_https`), Wave-T7 `--strict-types` interop (`t22_acr_wave_t7_types`), and actor lifecycle, hardening, and I/O regressions.
-- **AArch64 ([QEMU runner](../tests/acr/run-acr-a64-tests.aln))**: **27/27 passed, 0 failures**. Includes supervision, TCP/UDP/IPv6/DNS and Unix socket I/O, killing actors during I/O, structured parallelism, HTTP/SSE, pure-Alien TLS 1.3 + OpenSSL interop, distributed multi-process nodes, Wave-T7 `--strict-types`, subprocess and stdin offload, and reactor-close, hardening, and self-kill regressions.
+- **x86-64 ([strict runner](../tests/acr/run-acr-tests.aln))**: **119/119 passed, 0 failures, 0 skips**. The fixture matrix covers `-O1`/`-O2` and `W=1`/`W=4`; the suite also covers fairness, work stealing, pooling, 10,000 live actors (`--scale-100k` selects 100,000), stock parity, fail-closed rejections (including CLI flags ACR cannot honor), distributed multi-process `node-listen`/`node-connect` (`t20_acr_dist_nodes`), pure-Alien TLS 1.3 & OpenSSL 3.x interop (`t21_acr_tls_https`), Wave-T7 `--strict-types` interop (`t22_acr_wave_t7_types`), actor lifecycle, hardening, and I/O regressions, the wake-token / TC lifetime stress (`t21_tc_lifetime_stress`), and reactor/dirty-IO handoff (`t25_reactor_dio_handoff`).
+- **AArch64 ([QEMU runner](../tests/acr/run-acr-a64-tests.aln))**: **29/29 passed, 0 failures**. Includes supervision, TCP/UDP/IPv6/DNS and Unix socket I/O, killing actors during I/O, structured parallelism, HTTP/SSE, pure-Alien TLS 1.3 + OpenSSL interop, distributed multi-process nodes, Wave-T7 `--strict-types`, subprocess and stdin offload, reactor-close, hardening, and self-kill regressions, the wake-token / TC lifetime stress (`t21_tc_lifetime_stress`), and reactor/dirty-IO handoff (`t25_reactor_dio_handoff`).
 
 ### Head-to-head benchmark (`make bench-acr`, Linux x86-64, `-O2`)
 

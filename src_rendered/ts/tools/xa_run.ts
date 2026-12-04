@@ -3134,7 +3134,7 @@ export function xarPrintHelp(): bigint {
   print("  --strict-types        Require explicit type annotations on all top-level defs and reject implicit any");
   print("  -O2, --O2, --o2       Compile script with -O2 optimization");
   print("  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap");
-  print("  --self-test           Run built-in 21-check self-test suite");
+  print("  --self-test           Run built-in 23-check self-test suite");
   print("  -h, --help            Print usage and exit 0");
   return 0n;
 }

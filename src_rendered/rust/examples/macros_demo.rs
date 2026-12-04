@@ -14,8 +14,10 @@ use result as result;
 /// Map associating string keys with 64-bit integer scores for lookup demos.
 pub type ScoreMap = HashMap<String, i64>;
 
+/// Nullable score used by the nil-short-circuiting macro examples.
 pub type OptScore = Option<i64>;
 
+/// Fixed-shape card pairing an entry label with its normalized score.
 pub type ScoreCard = (String, i64);
 
 /// Increments a number by 1; used as a bare-symbol step in some-> demos.

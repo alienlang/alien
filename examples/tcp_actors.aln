@@ -3,12 +3,19 @@
 ;;; typed lambda, and effect-annotated (fn ... (!actors !net)) callbacks.
 ;;; Run: build/alien --file examples/tcp_actors.aln --out-elf build/ex_tcp_actors
 ;;;      ALIEN_NODE_COOKIE="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" build/ex_tcp_actors --call demo
+;;; Both evaluator endpoints inherit the same fresh cookie when launched this way:
+;;;      ALIEN_NODE_COOKIE="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
+;;;        build/alien-eval --eval-file examples/tcp_actors.aln --call demo-with-server \
+;;;        --args '(("build/alien-eval" "--eval-file" "examples/tcp_actors.aln"))'
+;;; The wire payload uses arbitrary-precision integers beyond i64; use gradual type checking.
 
 ;; TCP port number used for local loopback actor node communication.
 (type Port i64)
 
 ;; Integer vector payload transmitted inside TCP actor request messages.
 (type PayloadVec (vec i64))
+
+;; Reply fields keep the doubled arbitrary-precision integer unconstrained by an i64 guard.
 (type TcpReplyTuple (tuple sym any i64))
 
 ;; Message protocol ADT exchanged between the TCP server and client actor nodes.
@@ -62,21 +69,20 @@
 (def- call-client ((f (fn (Port) TcpReplyTuple (!actors !net))) (server-port Port)) -> TcpReplyTuple (!actors !net)
   (f server-port))
 
-;; Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
-(def spawn-server ((parent pid) (program str) (server-port Port) (client-port Port)) (!actors !exec)
+;; Background actor that launches a server command and forwards its exit tuple.
+(def spawn-server ((parent pid) (argv (list str)) (server-port Port) (client-port Port)) (!actors !exec)
   (send parent
     (sys-exec
-      (list program "--call" "run-server" "--args"
-        (cat "(" (str server-port) " " (str client-port) ")"))
+      (append argv (list "--call" "run-server" "--args"
+                     (cat "(" (str server-port) " " (str client-port) ")")))
       "")))
 
-;; Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
-(def demo () -> (list any) (!io !net !exec !actors)
+;; Runs the loopback exchange with either a compiled server or an evaluator command prefix.
+(def demo-with-server ((argv (list str))) -> (list any) (!io !net !exec !actors)
   (bind ((server-port Port) (client-port Port)) (choose-ports (sys-time-ns))
     (let* ((_ (node-listen 2 client-port))
            (parent (self))
-           (program (list-head-or (sys-argv) ""))
-           (_worker (spawn spawn-server (list parent program server-port client-port)))
+           (_worker (spawn spawn-server (list parent argv server-port client-port)))
            (early-rc (await-server-exit 200)))
       (if (not (null early-rc))
         (error (cat "Actor server exited early with code " (str early-rc)))
@@ -85,3 +91,7 @@
           (if (and (eq (at reply 0) 'tcp-actors-ok) (not (null server-rc)) (= server-rc 0))
             (list (at reply 0) (at reply 1) (at reply 2))
             (error "Actor exchange did not complete")))))))
+
+;; Re-executes the current native program as the server, preserving the default demo entry point.
+(def demo () -> (list any) (!io !net !exec !actors)
+  (demo-with-server (list (list-head-or (sys-argv) ""))))

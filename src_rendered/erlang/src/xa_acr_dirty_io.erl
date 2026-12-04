@@ -2159,7 +2159,10 @@ xa_acr_dio_pool_routines() ->
                             'let',
                             [[act, i64, [load, i64, ['i64->ptr', job], 8]]],
                             ['call-void', "rt_acr_dio_exec_job", job],
-                            ['call-void', "rt_acr_wake_from_io", act]
+                            [xadd, i64, ['i64->ptr', act], 208, 1],
+                            ['store-rel', i64, ['i64->ptr', job], 120, 1],
+                            ['call-void', "rt_acr_wake_from_io", act],
+                            ['call-void', "rt_acr_desc_release", act]
                         ]
                     ]
                 ]
@@ -2276,6 +2279,7 @@ xa_acr_dio_pool_routines() ->
             ['call-void', "rt_acr_dio_ensure"],
             [store, i64, ['i64->ptr', job], 0, 0],
             [store, i64, ['i64->ptr', job], 8, act],
+            [store, i64, ['i64->ptr', job], 120, 0],
             ['store-rel', i64, ['i64->ptr', act], 216, 0],
             [
                 'let',
@@ -2300,7 +2304,11 @@ xa_acr_dio_pool_routines() ->
                 ['call-void', "rt_spin_unlock", qlk],
                 ['sys-void', futex, qft, 129, 1, 0, 0, 0]
             ],
-            ['call-void', "rt_acr_park_wait_io", act]
+            [
+                while,
+                ['==', ['load-acq', i64, ['i64->ptr', job], 120], 0],
+                ['call-void', "rt_acr_park_wait_io", act]
+            ]
         ]
     ].
 

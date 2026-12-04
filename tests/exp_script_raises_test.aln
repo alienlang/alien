@@ -59,7 +59,15 @@
     (assert-equal "JSON negative 4300-digit integer roundtrips" (cons t min-width-neg) (json/parse (json/stringify min-width-neg)))
     (assert-true "JSON rejects a 4301-digit integer" (raises-with-p (lambda () (json/stringify too-wide)) "4300 digits"))
     (assert-true "JSON rejects a negative 4301-digit integer in a vector" (raises-with-p (lambda () (json/stringify (vec too-wide-neg))) "4300 digits"))
-    (assert-true "JSONL refuses to emit an unreadable record" (raises-with-p (lambda () (jsonl/encode-lines (list 1 too-wide))) "4300 digits"))))
+    (assert-true "JSONL refuses to emit an unreadable record" (raises-with-p (lambda () (jsonl/encode-lines (list 1 too-wide))) "4300 digits"))
+    (assert-equal "sjson 4300-digit integer round-trips"
+                   (cons 'ok max-width) (j/decode (j/encode max-width)))
+    (assert-equal "sjson negative 4300-digit integer round-trips in pretty mode"
+                   (cons 'ok (map "n" min-width-neg)) (j/decode (j/encode-pretty (map "n" min-width-neg))))
+    (assert-true "sjson rejects a 4301-digit integer"
+                 (raises-with-p (lambda () (j/encode too-wide)) "4300 digits"))
+    (assert-true "sjson pretty rejects a negative 4301-digit integer in a map"
+                 (raises-with-p (lambda () (j/encode-pretty (map "n" too-wide-neg))) "4300 digits"))))
 
 ;; Runs every raising-path regression check, failing fast with the first mismatch.
 (def run-all () (!try !dyn)

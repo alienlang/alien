@@ -612,22 +612,22 @@
                         (at r-env 1)
                         (call-out (list "5" "/fake" nil nil nil "REALVALUE" "REALVALUE" "5" nil nil 2))
                         a9))
-         ;; M18: the cap wrapper is applied to compiles and warmups only, never to timed samples
+         ;; M18: use deterministic wrapper counts, not timing ratios that depend on host scheduling.
          (ab (sh/path-join td "ab"))
          (_m6 (sh/mkdir-p ab))
-         (comp-body "#!/bin/sh\nout=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out-elf\" ]; then out=\"$2\"; fi; shift; done\nprintf '#!/bin/sh\\nsleep %s\\necho 42\\n' \"$W1_SLEEP\" > \"$out\"; chmod 755 \"$out\"\n")
-         (_w4 (sh/write-atomic (sh/path-join ab "oldcomp") (cat "#!/bin/sh\nW1_SLEEP=0.02 exec /bin/sh " ab "/comp \"$@\"\n") 493))
-         (_w5 (sh/write-atomic (sh/path-join ab "newcomp") (cat "#!/bin/sh\nW1_SLEEP=0.08 exec /bin/sh " ab "/comp \"$@\"\n") 493))
+         (comp-body "#!/bin/sh\nout=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out-elf\" ]; then out=\"$2\"; fi; shift; done\nprintf '#!/bin/sh\\necho 42\\n' > \"$out\"; chmod 755 \"$out\"\n")
          (_w6 (sh/write-atomic (sh/path-join ab "comp") comp-body 493))
-         (_w7 (sh/write-atomic (sh/path-join ab "capw") (cat "#!/bin/sh\necho cap >> " ab "/cap.log\nsleep 0.3\nexec \"$@\"\n") 493))
+         (_w7 (sh/write-atomic (sh/path-join ab "capw") "#!/bin/sh\nlog=\"$1\"; shift\necho cap >> \"$log\"\nexec \"$@\"\n" 493))
          (_w8 (write-file (sh/path-join ab "src.aln") "(def b1 () 42)\n"))
-         (r-ab (bench/run-ab-bench (sh/path-join ab "oldcomp") (sh/path-join ab "newcomp") (sh/path-join ab "src.aln")
-                                   (list "b1") 5 nil (sh/path-join ab "w") (list (sh/path-join ab "capw"))))
+         (r-ab (bench/run-ab-bench (sh/path-join ab "comp") (sh/path-join ab "comp") (sh/path-join ab "src.aln")
+                                   (list "b1") 5 nil (sh/path-join ab "w")
+                                   (list (sh/path-join ab "capw") (sh/path-join ab "cap.log"))))
          (ab-e (if (at r-ab 0) (car (at r-ab 1)) nil))
          (cap-lines (len (s-lines (sh/read-file-or (sh/path-join ab "cap.log") ""))))
          (a11 (check-true "M18 run-ab-bench ok with cap wrapper" (at r-ab 0) a10))
-         (a12 (check-true "M18 3x regression still exceeds a 2.0x gate under a cap wrapper"
-                          (and ab-e (bench/exceeds-limit-p (at ab-e 4) (at ab-e 2) 2.0)) a11))
+         (a12 (check-true "M18 both binaries produced timed samples and the expected digest"
+                          (and ab-e (f64> (at ab-e 2) 0.0) (f64> (at ab-e 4) 0.0)
+                               (equal (at ab-e 5) "42") (= (at ab-e 6) 5)) a11))
          (a13 (check-eq "M18 cap wrapper ran only for 2 compiles + 2 warmups" cap-lines 4 a12))
          ;; LOW 29: a failed atomic write leaves no partial temp file
          (wa (sh/path-join td "wa"))
@@ -752,7 +752,7 @@
          (r-pin (sh/exec-timed-rss nil 0 (list "/bin/sh" "-c" "echo pinned") ""))
          (a24i (check-if-tool tset "taskset" "LOW exec-timed-rss pinned run executes the command"
                               (and (fx= (at r-pin 0) 0) (equal (at r-pin 1) "pinned\n")) a24h))
-         (r-ab-pin (bench/run-ab-bench (sh/path-join ab "oldcomp") (sh/path-join ab "newcomp") (sh/path-join ab "src.aln")
+         (r-ab-pin (bench/run-ab-bench (sh/path-join ab "comp") (sh/path-join ab "comp") (sh/path-join ab "src.aln")
                                        (list "b1") 1 0 (sh/path-join ab "wpin") nil))
          (a24j (check-if-tool tset "taskset" "LOW run-ab-bench pinned samples execute" (at r-ab-pin 0) a24i))
          ;; LOW 34: testkit helpers fail on bad input

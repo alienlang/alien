@@ -2866,7 +2866,7 @@ func xaAcrRtSchedRoutines() any {
 				alSym("while"),
 				[]any{
 					alSym("=="),
-					[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 216},
+					[]any{alSym("xchg"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 216, 0},
 					0,
 				},
 				[]any{
@@ -6128,9 +6128,11 @@ func xaAcrRtAbiRoutines() any {
 							alSym("if"),
 							[]any{alSym("!="), alSym("dst_node"), alSym("my_node")},
 							[]any{
-								alSym("progn"),
-								[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_msg_net_err"}},
-								[]any{alSym("ret"), []any{nil}},
+								alSym("tailcall"),
+								"rt_acr_node_send_remote",
+								alSym("raw_pid"),
+								alSym("dst_node"),
+								alSym("msg"),
 							},
 						},
 						[]any{

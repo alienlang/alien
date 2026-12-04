@@ -1583,7 +1583,7 @@ pub fn xrt_ex_remote_jit(repo_root: String, need_cd: bool, script_path: String, 
     }
 }
 
-/// Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
+/// Compile and run the loopback exchange in both a native binary and two evaluator processes.
 // !caps: (!fs-ro !exec)
 pub fn xrt_ex_tcp_actors(repo_root: String, need_cd: bool, script_path: String, work: String) -> XrtCmdRes {
     let bin = sh::path_join(work, "ex_tcp_actors");
@@ -1592,12 +1592,37 @@ pub fn xrt_ex_tcp_actors(repo_root: String, need_cd: bool, script_path: String, 
     if (!(al_at(r1, 0) == 0)) {
         r1
     } else {
-        let r2 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh::rand_hex(24))], vec![bin, "--call", "demo"]);
-        vec![
-            al_at(r2, 0),
-            xrt_combine_output(al_at(r1, 1), al_at(r2, 1)),
-            xrt_combine_output(al_at(r1, 2), al_at(r2, 2))
-        ]
+        let env = cons(cons("ALIEN_NODE_BIND", "127.0.0.1"), cons(cons("ALIEN_NODE_COOKIE", sh::rand_hex(24)), env0));
+        let r2 = xrt_exec_in_repo(repo_root, need_cd, env, vec![bin, "--call", "demo"]);
+        if (!(al_at(r2, 0) == 0)) {
+            r2
+        } else {
+            let r3 = xrt_exec_in_repo(repo_root, need_cd, env, vec![
+                "build/alien-eval",
+                "--eval-file",
+                "examples/tcp_actors.aln",
+                "--call",
+                "demo-with-server",
+                "--args",
+                "((\"build/alien-eval\" \"--eval-file\" \"examples/tcp_actors.aln\"))"
+            ]);
+            let want = "(tcp-actors-ok 2000000000000000000000000000000 4)";
+            if (!(al_at(r3, 0) == 0)) {
+                r3
+            } else if (!((s::rstrip_nl(al_at(r2, 1)) == want) && (s::rstrip_nl(al_at(r3, 1)) == want))) {
+                vec![
+                    1,
+                    xrt_combine_output(al_at(r2, 1), al_at(r3, 1)),
+                    "TCP actor exchange returned an unexpected result"
+                ]
+            } else {
+                vec![
+                    0,
+                    xrt_combine_output(al_at(r1, 1), al_at(r2, 1)),
+                    xrt_combine_output(al_at(r1, 2), al_at(r2, 2))
+                ]
+            }
+        }
     }
 }
 

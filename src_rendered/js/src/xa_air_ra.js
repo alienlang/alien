@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 613 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 628 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4190,7 +4190,7 @@ function xaAirRaRnglTransfer(vid, h, rng) {
   if ((ent === null)) {
     return mapPut(rng, vid, [true, h, null, h]);
   } else {
-    return mapPut(rng, vid, [true, h, al_vec_ref(ent, 2n), al_vec_ref(ent, 3n)]);
+    return mapPut(rng, vid, [true, h, al_vec_ref(ent, 2n), xaAirRaMax2(h, al_vec_ref(ent, 3n))]);
   }
 }
 
@@ -6745,6 +6745,234 @@ function xaAirRaBuildScrubPlan(aeList, ivs, locMap, target, acc) {
 }
 
 /**
+ * Returns the suffix of `ord` whose first block's linear span `[lo, hi)` contains `pos` (nil when none does).
+ * Arena exits are visited in ascending position order, so each lookup resumes from the previous suffix (O(B + E)).
+ */
+function xaAirRaFindPosBlkRest(ord, blkSpans, pos) {
+  if ((ord === null)) {
+    return null;
+  } else {
+    const sp = blkSpans.get(head(ord));
+    if (((!(sp === null)) && (pos >= head(sp)) && (pos < tail(sp)))) {
+      return ord;
+    } else {
+      return xaAirRaFindPosBlkRest(tail(ord), blkSpans, pos);
+    }
+  }
+}
+
+/** Moves the pending arena-exit candidates read by `opnds` from `pend` into `live`; returns `(vec pend live)`. */
+function xaAirRaAeMarkUses(opnds, pend, live) {
+  if ((opnds === null)) {
+    return [pend, live];
+  } else {
+    const v = xaAirRaOpndVid(head(opnds));
+    if (pend.has(v)) {
+      return xaAirRaAeMarkUses(tail(opnds), mapDel(pend, v), mapPut(live, v, true));
+    } else {
+      return xaAirRaAeMarkUses(tail(opnds), pend, live);
+    }
+  }
+}
+
+/** Drops the pending candidates redefined by `opnds` (block params or defs): they are dead on this path. */
+function xaAirRaAeKillVids(vids, pend) {
+  if ((vids === null)) {
+    return pend;
+  } else if (pend.has(head(vids))) {
+    return xaAirRaAeKillVids(tail(vids), mapDel(pend, head(vids)));
+  } else {
+    return xaAirRaAeKillVids(tail(vids), pend);
+  }
+}
+
+/**
+ * Scans `minsts[i..n-1]` once for every pending candidate (uses before defs, like the exact checker), stopping early
+ * when nothing is pending; returns `(vec pend live steps)`.
+ */
+function xaAirRaAeMscan(minsts, i, n, pend, live, steps) {
+  if (((i >= n) || (al_len(pend) === 0n))) {
+    return [pend, live, steps];
+  } else {
+    const mi = al_vec_ref(minsts, i);
+    const ul = xaAirRaAeMarkUses(xaAirRaMinstUses(mi), pend, live);
+    const p1 = xaAirRaAeKillVids(xaAirRaLivOpndsVids(xaAirRaMinstDefs(mi), null), al_vec_ref(ul, 0n));
+    return xaAirRaAeMscan(minsts, al_wrap((i + 1n)), n, p1, al_vec_ref(ul, 1n), al_wrap((steps + 1n)));
+  }
+}
+
+/** Moves pending candidates read as sources by the outgoing edge-copy pairs `pairs` into `live`; returns `(vec pend live)`. */
+function xaAirRaAeMarkEcPairs(pairs, pend, live) {
+  if ((pairs === null)) {
+    return [pend, live];
+  } else {
+    const v = tail(head(pairs));
+    if (pend.has(v)) {
+      return xaAirRaAeMarkEcPairs(tail(pairs), mapDel(pend, v), mapPut(live, v, true));
+    } else {
+      return xaAirRaAeMarkEcPairs(tail(pairs), pend, live);
+    }
+  }
+}
+
+/** Applies every outgoing edge-copy list of a block (they read at block end) to the pending set; returns `(vec pend live)`. */
+function xaAirRaAeMarkEcs(ecs, pend, live) {
+  if ((ecs === null)) {
+    return [pend, live];
+  } else {
+    const r = xaAirRaAeMarkEcPairs(nth(1n, head(ecs)), pend, live);
+    return xaAirRaAeMarkEcs(tail(ecs), al_vec_ref(r, 0n), al_vec_ref(r, 1n));
+  }
+}
+
+/** Pushes `(succ . pend)` worklist entries for every successor of a block that still has pending candidates. */
+function xaAirRaAePushSuccs(succs, pend, wl) {
+  if ((succs === null)) {
+    return wl;
+  } else {
+    return xaAirRaAePushSuccs(tail(succs), pend, cons(cons(head(succs), pend), wl));
+  }
+}
+
+/** Returns the keys `ks` of a pending set that were not yet propagated through a block entry (`seen-b` may be nil). */
+function xaAirRaAeUnseen(ks, seenB, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else if (((!(seenB === null)) && seenB.has(head(ks)))) {
+    return xaAirRaAeUnseen(tail(ks), seenB, acc);
+  } else {
+    return xaAirRaAeUnseen(tail(ks), seenB, mapPut(acc, head(ks), true));
+  }
+}
+
+/** Adds the keys `ks` to the per-block seen set `seen-b` (nil when empty). */
+function xaAirRaAeSeenAdd(ks, seenB) {
+  if ((ks === null)) {
+    return seenB;
+  } else {
+    return xaAirRaAeSeenAdd(tail(ks), mapPut(((seenB === null) ? new Map() : seenB), head(ks), true));
+  }
+}
+
+/**
+ * Forward worklist of one arena exit's liveness pass: each `(bid . pend)` entry only propagates candidates not yet seen
+ * at that block entry, so every (block, candidate) pair is scanned at most once. Returns `(vec live steps)`, or nil once
+ * `steps` exceeds `budget` (the caller then falls back to the linear-span check).
+ */
+function xaAirRaAePassLoop(blks, wl, seen, live, ncand, steps, budget) {
+  if (((wl === null) || (al_len(live) >= ncand))) {
+    return [live, steps];
+  } else if ((steps > budget)) {
+    return null;
+  } else {
+    const ent = head(wl);
+    const b = head(ent);
+    const seenB = seen.get(b);
+    const new_ = xaAirRaAeUnseen(mapKeys(tail(ent)), seenB, new Map());
+    if ((al_len(new_) === 0n)) {
+      return xaAirRaAePassLoop(blks, tail(wl), seen, live, ncand, al_wrap((steps + 1n)), budget);
+    } else {
+      const blk = al_vec_ref(blks, b);
+      const seen1 = mapPut(seen, b, xaAirRaAeSeenAdd(mapKeys(new_), seenB));
+      const p0 = xaAirRaAeKillVids(xaAirRaMblkParams(blk), new_);
+      const minsts = xaAirRaMblkMinsts(blk);
+      const sc = xaAirRaAeMscan(minsts, 0n, al_len(minsts), p0, live, al_wrap((steps + 1n)));
+      const ec = xaAirRaAeMarkEcs(xaAirRaMblkEdgeCopies(blk), al_vec_ref(sc, 0n), al_vec_ref(sc, 1n));
+      const pend = al_vec_ref(ec, 0n);
+      return xaAirRaAePassLoop(blks, ((al_len(pend) === 0n) ? tail(wl) : xaAirRaAePushSuccs(xaAirRaMblkSuccs(blk), pend, tail(wl))), seen1, al_vec_ref(ec, 1n), ncand, al_vec_ref(sc, 2n), budget);
+    }
+  }
+}
+
+/**
+ * One exact forward liveness pass for ALL candidates `cands` (vid -> t) of the arena exit at `ae-pos` in block `ae-bid`:
+ * scans the rest of the exit block from the instruction after the exit, then the reachable CFG. Returns `(vec live steps)`
+ * with `live` the candidates used before redefinition on some path, or nil when the step budget runs out.
+ */
+function xaAirRaAeLivePass(blks, aeBid, aeBs, aePos, cands, steps, budget) {
+  const blk = al_vec_ref(blks, aeBid);
+  const minsts = xaAirRaMblkMinsts(blk);
+  const n = al_len(minsts);
+  const i0 = al_wrap(al_div(al_wrap((aePos - aeBs)), 2n));
+  const sc = xaAirRaAeMscan(minsts, ((i0 < 0n) ? 0n : i0), n, cands, new Map(), al_wrap((steps + 1n)));
+  const ec = xaAirRaAeMarkEcs(xaAirRaMblkEdgeCopies(blk), al_vec_ref(sc, 0n), al_vec_ref(sc, 1n));
+  const pend = al_vec_ref(ec, 0n);
+  if ((al_len(pend) === 0n)) {
+    return [al_vec_ref(ec, 1n), al_vec_ref(sc, 2n)];
+  } else {
+    return xaAirRaAePassLoop(blks, xaAirRaAePushSuccs(xaAirRaMblkSuccs(blk), pend, null), new Map(), al_vec_ref(ec, 1n), al_len(cands), al_vec_ref(sc, 2n), budget);
+  }
+}
+
+/** Collects the `val` vregs whose linear span crosses `ae-pos` as `(vec cands vid->loc)` liveness candidates. */
+function xaAirRaAeSpanCands(ivs, aePos, locMap, cands, locs) {
+  if ((ivs === null)) {
+    return [cands, locs];
+  } else {
+    const iv = head(ivs);
+    const vid = xaAirRaIvVid(iv);
+    const s = xaAirRaIvStart(iv);
+    const loc = locMap.get(vid);
+    if (((s >= 0n) &&
+      (s < aePos) &&
+      al_eq(xaAirRaRepKind(xaAirRaIvRep(iv)), sym("val")) &&
+      (!(loc === null)) &&
+      al_truthy(xaAirRaRangesAcrossP(xaAirRaIvRanges(iv), aePos)))) {
+      return xaAirRaAeSpanCands(tail(ivs), aePos, locMap, mapPut(cands, vid, true), mapPut(locs, vid, loc));
+    } else {
+      return xaAirRaAeSpanCands(tail(ivs), aePos, locMap, cands, locs);
+    }
+  }
+}
+
+/** Maps the live candidate vids `ks` to the set of their locations. */
+function xaAirRaAeLiveLocs(ks, locs, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaAirRaAeLiveLocs(tail(ks), locs, mapPut(acc, locs.get(head(ks)), true));
+  }
+}
+
+/** Total MIR instruction count of `blks[i..n-1]`, sizing the fast scrub-plan step budget. */
+function xaAirRaAeCountInsts(blks, i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAirRaAeCountInsts(blks, al_wrap((i + 1n)), n, al_wrap((acc + al_wrap((1n + al_len(xaAirRaMblkMinsts(al_vec_ref(blks, i))))))));
+  }
+}
+
+/**
+ * Builds the `(ae-pos scrub-locs)` scrub plan for the fast allocator with one exact forward liveness pass per arena exit,
+ * so cold/catch siblings laid out after an exit never suppress its scrubs. All passes share one step budget linear in the
+ * function size (keeping the fallback allocator strictly O(N)); exits left once it runs out use the linear-span check.
+ */
+function xaAirRaBuildScrubPlanFast(aeList, blks, ordRem, blkSpans, ivs, locMap, target, steps, budget, acc) {
+  if ((aeList === null)) {
+    return reverse(acc);
+  } else {
+    const ae = head(aeList);
+    const aePos = nth(0n, ae);
+    const resVids = nth(1n, ae);
+    const closingRid = nth(2n, ae);
+    const ord1 = xaAirRaFindPosBlkRest(ordRem, blkSpans, aePos);
+    const aeBid = ((ord1 === null) ? null : head(ord1));
+    const cl = xaAirRaAeSpanCands(ivs, aePos, locMap, new Map(), new Map());
+    const cands = al_vec_ref(cl, 0n);
+    const pass = (
+      ((aeBid === null) || (steps > budget) || (al_len(cands) === 0n))
+        ? null
+        : xaAirRaAeLivePass(blks, aeBid, head(blkSpans.get(aeBid)), aePos, cands, steps, budget)
+    );
+    const liveLocs = ((!(pass === null)) ? xaAirRaAeLiveLocs(mapKeys(al_vec_ref(pass, 0n)), al_vec_ref(cl, 1n), new Map()) : ((al_len(cands) === 0n) ? new Map() : xaAirRaLiveAcrossAeLocs(ivs, aePos, locMap, new Map())));
+    const steps1 = ((!(pass === null)) ? al_vec_ref(pass, 1n) : (((aeBid === null) || (al_len(cands) === 0n)) ? steps : al_wrap((budget + 1n))));
+    const scrubLocs = xaAirRaScrubLocsForAe(ivs, closingRid, resVids, liveLocs, locMap, target, new Map(), null);
+    return xaAirRaBuildScrubPlanFast(tail(aeList), blks, ((ord1 === null) ? ordRem : ord1), blkSpans, ivs, locMap, target, steps1, budget, cons([aePos, scrubLocs], acc));
+  }
+}
+
+/**
  * Resolve edge-copies on all blocks using loc-map, tagging SIMD slots for class-safe cycle breaking
  * Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
  */
@@ -7077,7 +7305,7 @@ function xaAirRaFinalizeFrameAndResUsed(mode, mfn, target, order, ivinfo, ivs, l
       : null
   );
   const aeList = xaAirRaIvinfoArenaExits(ivinfo);
-  const scrubPlan = ((aeList === null) ? null : xaAirRaBuildScrubPlan(aeList, ivs, finalLocMap, target, null));
+  const scrubPlan = ((aeList === null) ? null : (al_eq(mode, sym("fast")) ? xaAirRaBuildScrubPlanFast(aeList, blks, order, blkSpans, ivs, finalLocMap, target, 0n, al_wrap((4096n + al_wrap((64n * xaAirRaAeCountInsts(blks, 0n, al_len(blks), 0n))))), null) : xaAirRaBuildScrubPlan(aeList, ivs, finalLocMap, target, null)));
   const parcopies = (
     (al_truthy(skipParcopyP) || (!(al_truthy(xaAirRaHasAnyEcsP(order, blks)))))
       ? null
@@ -9911,6 +10139,53 @@ function xaAirRaBenchSuite() {
       )
       : null
   );
+  const fastAeMfn = xaAirRaMkMfn("fast_ae_cold", xaAirListToVec([xaAirRaMkVreg(0n, "a", "val"), xaAirRaMkVreg(1n, "b", "val"), xaAirRaMkVreg(2n, "r", "val")]), xaAirListToVec(
+    [
+      xaAirRaMkMblk(0n, "entry", null, null, xaAirListToVec(
+        [
+          xaAirRaMkMinst("h.arena.enter", null, null, null, 16n),
+          xaAirRaMkMinst("l.alloc", null, [xaAirRaMkDef(0n, sym("any"))], null, 257n),
+          xaAirRaMkMinst("l.alloc", null, [xaAirRaMkDef(1n, sym("any"))], null, 257n),
+          xaAirRaMkMinst("br", [xaAirRaMkUse(0n, sym("any"))], null, null, 0n)
+        ]
+      ), [1n, 2n], null),
+      xaAirRaMkMblk(1n, "mid", null, null, xaAirListToVec(
+        [
+          xaAirRaMkMinst("h.arena.exit", [xaAirRaMkUse(0n, sym("any"))], [xaAirRaMkDef(2n, sym("any"))], null, 33n),
+          xaAirRaMkMinst("jmp", null, null, null, 0n)
+        ]
+      ), [3n], null),
+      xaAirRaMkMblk(2n, "cold", true, null, xaAirListToVec([xaAirRaMkMinst("ret", [xaAirRaMkUse(1n, sym("any"))], null, null, 0n)]), null, null),
+      xaAirRaMkMblk(3n, "exit", null, null, xaAirListToVec([xaAirRaMkMinst("ret", [xaAirRaMkUse(2n, sym("any"))], null, null, 0n)]), null, null)
+    ]
+  ), true, null, null);
+  const fastAeX64 = xaAirRaAllocateFast(fastAeMfn, tx64);
+  const fastAeA64 = xaAirRaAllocateFast(fastAeMfn, ta64);
+  const fastAeChkX64 = xaAirRaCheckResult(fastAeMfn, tx64, fastAeX64);
+  const fastAeChkA64 = xaAirRaCheckResult(fastAeMfn, ta64, fastAeA64);
+  const fastAeIv = xaAirRaResIvinfo(fastAeX64);
+  const fastAeLinPlan = xaAirRaBuildScrubPlan(xaAirRaIvinfoArenaExits(fastAeIv), xaAirRaIvinfoIvs(fastAeIv), xaAirRaResLocMap(fastAeX64), tx64, null);
+  const fastAeB0Plan = xaAirRaBuildScrubPlanFast(xaAirRaIvinfoArenaExits(fastAeIv), xaAirRaMfnBlks(fastAeMfn), xaAirRaResOrder(fastAeX64), xaAirRaIvinfoBlkSpans(fastAeIv), xaAirRaIvinfoIvs(fastAeIv), xaAirRaResLocMap(fastAeX64), tx64, 0n, 0n, null);
+  const fastAeOk = (
+    al_equal(xaAirRaResOrder(fastAeX64), [0n, 1n, 3n, 2n])
+      ? (
+        al_equal(xaAirRaResOrder(fastAeA64), [0n, 1n, 3n, 2n])
+          ? (
+            al_truthy(nth(0n, fastAeChkX64))
+              ? (
+                al_truthy(nth(0n, fastAeChkA64))
+                  ? (
+                    al_equal(fastAeB0Plan, fastAeLinPlan) &&
+                    al_bool((!(al_equal(xaAirRaResScrubPlan(fastAeX64), fastAeLinPlan))))
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
   return [
     (
       al_truthy(pc1)
@@ -9953,18 +10228,22 @@ function xaAirRaBenchSuite() {
                                                                                 ? (
                                                                                   al_truthy(ccChainOk)
                                                                                     ? (
-                                                                                      al_truthy(xaAirRaSpillHomesTest())
+                                                                                      al_truthy(fastAeOk)
                                                                                         ? (
-                                                                                          al_truthy(xaAirRaCompactCrossingTest(tx64))
+                                                                                          al_truthy(xaAirRaSpillHomesTest())
                                                                                             ? (
-                                                                                              al_truthy(xaAirRaCompactCrossingTest(ta64))
+                                                                                              al_truthy(xaAirRaCompactCrossingTest(tx64))
                                                                                                 ? (
-                                                                                                  (nth(0n, negChk) === null)
+                                                                                                  al_truthy(xaAirRaCompactCrossingTest(ta64))
                                                                                                     ? (
-                                                                                                      al_truthy(nth(0n, bStressX64))
+                                                                                                      (nth(0n, negChk) === null)
                                                                                                         ? (
-                                                                                                          al_truthy(nth(1n, bStressX64))
-                                                                                                            ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null)
+                                                                                                          al_truthy(nth(0n, bStressX64))
+                                                                                                            ? (
+                                                                                                              al_truthy(nth(1n, bStressX64))
+                                                                                                                ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null)
+                                                                                                                : null
+                                                                                                            )
                                                                                                             : null
                                                                                                         )
                                                                                                         : null
@@ -10029,6 +10308,7 @@ function xaAirRaBenchSuite() {
     [sym("raw-root"), rawRootOk],
     [sym("liv-bm-eq"), livEqOk],
     [sym("cc-chain"), ccChainOk],
+    [sym("fast-ae"), fastAeOk, fastAeChkX64, fastAeChkA64],
     [sym("neg-caught"), al_bool((nth(0n, negChk) === null))],
     [sym("stress-x64"), bStressX64],
     [sym("stress-a64"), bStressA64]

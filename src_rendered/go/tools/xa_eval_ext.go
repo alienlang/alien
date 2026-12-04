@@ -3098,11 +3098,7 @@ func xaeMatchPat(pat any, val any, lenv any, genv any) any {
 				nf := alTail(st)
 				if (!(nf == 0)) {
 					return xaeRaise(alCat("match: wrong arity for variant ", alStr(pat)))
-				} else if (vecp(val) &&
-					(!alTruthy(xaeRawStructP(val))) &&
-					(alLen(val) == 1) &&
-					numberp(alAt(val, 0)) &&
-					(alAt(val, 0) == vtag)) {
+				} else if (vecp(val) && (!alTruthy(xaeRawStructP(val))) && (alLen(val) == 1) && alEq(alAt(val, 0), vtag)) {
 					return alCons(true, lenv)
 				} else {
 					return nil
@@ -6037,11 +6033,7 @@ func xaeDataFieldsLoop(vlow any, fields any, idx any, nf any, vtag any, genv any
 			[]any{
 				alSym("and"),
 				[]any{alSym("__xae_b_fx="), []any{alSym("__xae_b_vec-len"), alSym("v")}, alWrap((nf + 1))},
-				[]any{
-					alSym("and"),
-					[]any{alSym("__xae_b_numberp"), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}},
-					[]any{alSym("__xae_b_fx="), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}, vtag},
-				},
+				[]any{alSym("__xae_b_eq"), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}, vtag},
 			},
 		}
 		body := []any{
@@ -6179,11 +6171,7 @@ func xaeDataCommitLoop(vspecs any, baseTag any, k any, genv any, aritiesRev any,
 						[]any{
 							alSym("and"),
 							[]any{alSym("__xae_b_fx="), []any{alSym("__xae_b_vec-len"), alSym("v")}, alWrap((nf + 1))},
-							[]any{
-								alSym("and"),
-								[]any{alSym("__xae_b_numberp"), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}},
-								[]any{alSym("__xae_b_fx="), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}, vtag},
-							},
+							[]any{alSym("__xae_b_eq"), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}, vtag},
 						},
 					},
 				},
@@ -6259,28 +6247,27 @@ func xaeEvalData(args any, genv any) (any, any) {
 										alSym("and"),
 										[]any{alSym("__xae_b_fx>="), []any{alSym("__xae_b_vec-len"), alSym("v")}, 1},
 										[]any{
-											alSym("and"),
-											[]any{alSym("__xae_b_numberp"), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}},
+											alSym("let"),
+											[]any{[]any{alSym("tg"), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}}},
 											[]any{
-												alSym("let"),
-												[]any{
-													[]any{
-														alSym("idx"),
-														[]any{alSym("__xae_b_fx-"), []any{alSym("__xae_b_vec-ref"), alSym("v"), 0}, baseTag},
-													},
-												},
+												alSym("and"),
+												[]any{alSym("__xae_b_numberp"), alSym("tg")},
 												[]any{
 													alSym("and"),
-													[]any{alSym("__xae_b_fx>="), alSym("idx"), 0},
+													[]any{alSym("__xae_b_>="), alSym("tg"), baseTag},
 													[]any{
 														alSym("and"),
-														[]any{alSym("__xae_b_fx<"), alSym("idx"), nv},
+														[]any{alSym("__xae_b_<"), alSym("tg"), alWrap((baseTag + nv))},
 														[]any{
 															alSym("__xae_b_fx="),
 															[]any{alSym("__xae_b_vec-len"), alSym("v")},
 															[]any{
 																alSym("__xae_b_fx+"),
-																[]any{alSym("__xae_b_vec-ref"), []any{alSym("quote"), avec}, alSym("idx")},
+																[]any{
+																	alSym("__xae_b_vec-ref"),
+																	[]any{alSym("quote"), avec},
+																	[]any{alSym("__xae_b_fx-"), alSym("tg"), baseTag},
+																},
 																1,
 															},
 														},
@@ -7197,7 +7184,7 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeRaise("Module error: import must be at top level")
 	case alSym("__xa_vec_lit"):
 		return alValues(alApply(vec, args), genv)
-	case alSym("__xae_b_vec"), alSym("__xae_b_vecp"), alSym("__xae_b_vec-len"), alSym("__xae_b_vec-ref"), alSym("__xae_b_vec-set"), alSym("__xae_b_eq"), alSym("__xae_b_fx="), alSym("__xae_b_fx>="), alSym("__xae_b_fx<"), alSym("__xae_b_fx-"), alSym("__xae_b_fx+"), alSym("__xae_b_numberp"):
+	case alSym("__xae_b_vec"), alSym("__xae_b_vecp"), alSym("__xae_b_vec-len"), alSym("__xae_b_vec-ref"), alSym("__xae_b_vec-set"), alSym("__xae_b_eq"), alSym("__xae_b_fx="), alSym("__xae_b_fx>="), alSym("__xae_b_fx<"), alSym("__xae_b_fx-"), alSym("__xae_b_fx+"), alSym("__xae_b_>="), alSym("__xae_b_<"), alSym("__xae_b_numberp"):
 		argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
 		s := alStr(hd)
 		return xaeDispatchBuiltinD(alSym(alSub(s, 8, alLen(s))), argVals, ng1, d)

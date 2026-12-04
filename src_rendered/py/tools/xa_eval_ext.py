@@ -2521,8 +2521,7 @@ def xae_match_pat(pat, val, lenv, genv):
                 elif (vecp(val) and
                     (not al_truthy(xae_raw_struct_p(val))) and
                     al_num_eq(al_len(val), 1) and
-                    numberp(al_at(val, 0)) and
-                    al_num_eq(al_at(val, 0), vtag)):
+                    al_eq(al_at(val, 0), vtag)):
                     return cons(True, lenv)
                 else:
                     return None
@@ -5097,11 +5096,7 @@ def xae_data_fields_loop(vlow, fields, idx, nf, vtag, genv, pts, tpt):
             [
                 sym("and"),
                 [sym("__xae_b_fx="), [sym("__xae_b_vec-len"), sym("v")], al_wrap((nf + 1))],
-                [
-                    sym("and"),
-                    [sym("__xae_b_numberp"), [sym("__xae_b_vec-ref"), sym("v"), 0]],
-                    [sym("__xae_b_fx="), [sym("__xae_b_vec-ref"), sym("v"), 0], vtag]
-                ]
+                [sym("__xae_b_eq"), [sym("__xae_b_vec-ref"), sym("v"), 0], vtag]
             ]
         ]
         body = [
@@ -5182,11 +5177,7 @@ def xae_data_commit_loop(vspecs, base_tag, k, genv, arities_rev, tpt):
                 [
                     sym("and"),
                     [sym("__xae_b_fx="), [sym("__xae_b_vec-len"), sym("v")], al_wrap((nf + 1))],
-                    [
-                        sym("and"),
-                        [sym("__xae_b_numberp"), [sym("__xae_b_vec-ref"), sym("v"), 0]],
-                        [sym("__xae_b_fx="), [sym("__xae_b_vec-ref"), sym("v"), 0], vtag]
-                    ]
+                    [sym("__xae_b_eq"), [sym("__xae_b_vec-ref"), sym("v"), 0], vtag]
                 ]
             ]
         ], None, g2, str(vpredsym)), g2)
@@ -5238,21 +5229,25 @@ def xae_eval_data(args, genv):
                                     sym("and"),
                                     [sym("__xae_b_fx>="), [sym("__xae_b_vec-len"), sym("v")], 1],
                                     [
-                                        sym("and"),
-                                        [sym("__xae_b_numberp"), [sym("__xae_b_vec-ref"), sym("v"), 0]],
+                                        sym("let"),
+                                        [[sym("tg"), [sym("__xae_b_vec-ref"), sym("v"), 0]]],
                                         [
-                                            sym("let"),
-                                            [[sym("idx"), [sym("__xae_b_fx-"), [sym("__xae_b_vec-ref"), sym("v"), 0], base_tag]]],
+                                            sym("and"),
+                                            [sym("__xae_b_numberp"), sym("tg")],
                                             [
                                                 sym("and"),
-                                                [sym("__xae_b_fx>="), sym("idx"), 0],
+                                                [sym("__xae_b_>="), sym("tg"), base_tag],
                                                 [
                                                     sym("and"),
-                                                    [sym("__xae_b_fx<"), sym("idx"), nv],
+                                                    [sym("__xae_b_<"), sym("tg"), al_wrap((base_tag + nv))],
                                                     [
                                                         sym("__xae_b_fx="),
                                                         [sym("__xae_b_vec-len"), sym("v")],
-                                                        [sym("__xae_b_fx+"), [sym("__xae_b_vec-ref"), [sym("quote"), avec], sym("idx")], 1]
+                                                        [
+                                                            sym("__xae_b_fx+"),
+                                                            [sym("__xae_b_vec-ref"), [sym("quote"), avec], [sym("__xae_b_fx-"), sym("tg"), base_tag]],
+                                                            1
+                                                        ]
                                                     ]
                                                 ]
                                             ]
@@ -6026,7 +6021,7 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
         return xae_raise("Module error: import must be at top level")
     elif al_equal(__xar_case_k, sym("__xa_vec_lit")):
         return (vec(*args), genv)
-    elif al_equal(__xar_case_k, sym("__xae_b_vec")) or al_equal(__xar_case_k, sym("__xae_b_vecp")) or al_equal(__xar_case_k, sym("__xae_b_vec-len")) or al_equal(__xar_case_k, sym("__xae_b_vec-ref")) or al_equal(__xar_case_k, sym("__xae_b_vec-set")) or al_equal(__xar_case_k, sym("__xae_b_eq")) or al_equal(__xar_case_k, sym("__xae_b_fx=")) or al_equal(__xar_case_k, sym("__xae_b_fx>=")) or al_equal(__xar_case_k, sym("__xae_b_fx<")) or al_equal(__xar_case_k, sym("__xae_b_fx-")) or al_equal(__xar_case_k, sym("__xae_b_fx+")) or al_equal(__xar_case_k, sym("__xae_b_numberp")):
+    elif al_equal(__xar_case_k, sym("__xae_b_vec")) or al_equal(__xar_case_k, sym("__xae_b_vecp")) or al_equal(__xar_case_k, sym("__xae_b_vec-len")) or al_equal(__xar_case_k, sym("__xae_b_vec-ref")) or al_equal(__xar_case_k, sym("__xae_b_vec-set")) or al_equal(__xar_case_k, sym("__xae_b_eq")) or al_equal(__xar_case_k, sym("__xae_b_fx=")) or al_equal(__xar_case_k, sym("__xae_b_fx>=")) or al_equal(__xar_case_k, sym("__xae_b_fx<")) or al_equal(__xar_case_k, sym("__xae_b_fx-")) or al_equal(__xar_case_k, sym("__xae_b_fx+")) or al_equal(__xar_case_k, sym("__xae_b_>=")) or al_equal(__xar_case_k, sym("__xae_b_<")) or al_equal(__xar_case_k, sym("__xae_b_numberp")):
         arg_vals, ng1 = xae_eval_args_d(args, lenv, genv, d)
         s = str(hd)
         return xae_dispatch_builtin_d(string_to_symbol(al_sub(s, 8, al_len(s))), arg_vals, ng1, d)

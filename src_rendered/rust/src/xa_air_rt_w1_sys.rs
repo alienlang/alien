@@ -20866,7 +20866,6 @@ pub fn xa_air_rt_w1s_proc_routines() -> Val {
                                             vec![sym("dbuf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2048]]],
                                             vec![sym("pfd"), sym("ptr"), vec![sym("alloca"), 8]],
                                             vec![sym("ts"), sym("ptr"), vec![sym("alloca"), 16]],
-                                            vec![sym("drained"), sym("i64"), 0],
                                             vec![sym("poll_ms"), sym("i64"), 5]
                                         ],
                                         vec![
@@ -20935,9 +20934,7 @@ pub fn xa_air_rt_w1s_proc_routines() -> Val {
                                                         sym("let"),
                                                         vec![vec![sym("rc"), sym("i64"), vec![sym("sys"), sym("read"), sym("out_r"), sym("dbuf"), 2048]]],
                                                         vec![sym("if"), vec![sym("=="), sym("rc"), -4], vec![sym("continue")]],
-                                                        vec![sym("if"), vec![sym("<="), sym("rc"), 0], vec![sym("break")]],
-                                                        vec![sym("set!"), sym("drained"), vec![sym("+"), sym("drained"), sym("rc")]],
-                                                        vec![sym("if"), vec![sym(">="), sym("drained"), 2097152], vec![sym("break")]]
+                                                        vec![sym("if"), vec![sym("<="), sym("rc"), 0], vec![sym("break")]]
                                                     ]
                                                 ]
                                             ]

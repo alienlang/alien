@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 9 fns, 1 structs | 6 effectful]
+% [Alien pure view (erlang) | 10 fns, 1 structs | 7 effectful]
 % effects: sys-exec=1, spawn=1
 -module(alien_mod).
--export([run_server/2, run_client/1, spawn_server/4, demo/0]).
+-export([run_server/2, run_client/1, spawn_server/4, demo_with_server/1, demo/0]).
 -export_type([payloadvec/0, tcpreplytuple/0]).
 
 %% TCP port number used for local loopback actor node communication.
@@ -10,6 +10,7 @@
 %% Integer vector payload transmitted inside TCP actor request messages.
 -type payloadvec() :: list(integer()).
 
+%% Reply fields keep the doubled arbitrary-precision integer unconstrained by an i64 guard.
 -type tcpreplytuple() :: {atom(), any(), integer()}.
 
 %% Message protocol ADT exchanged between the TCP server and client actor nodes.
@@ -85,30 +86,23 @@ await_server_exit(TimeoutMs) ->
 call_client(F, ServerPort) ->
     F(ServerPort).
 
-%% Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
+%% Background actor that launches a server command and forwards its exit tuple.
 % !caps: (!actors !exec)
-% -spec spawn_server(pid(), string(), port(), port()) -> any().
-spawn_server(Parent, Program, ServerPort, ClientPort) ->
+% -spec spawn_server(pid(), list(string()), port(), port()) -> any().
+spawn_server(Parent, Argv, ServerPort, ClientPort) ->
     (Parent ! sys_exec(
-    [
-        Program,
-        "--call",
-        "run-server",
-        "--args",
-        ("(" ++ al_str(ServerPort) ++ " " ++ al_str(ClientPort) ++ ")")
-    ],
+    (Argv ++ ["--call", "run-server", "--args", ("(" ++ al_str(ServerPort) ++ " " ++ al_str(ClientPort) ++ ")")]),
     ""
 )).
 
-%% Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
+%% Runs the loopback exchange with either a compiled server or an evaluator command prefix.
 % !caps: (!io !net !exec !actors)
-% -spec demo() -> list(any()).
-demo() ->
+% -spec demo_with_server(list(string())) -> list(any()).
+demo_with_server(Argv) ->
     {values, ServerPort, ClientPort} = choose_ports(sys_time_ns()),
     _ = node_listen(2, ClientPort),
     Parent = self(),
-    Program = al_list_head_or(sys_argv(), ""),
-    _Worker = spawn(fun() -> spawn_server(Parent, Program, ServerPort, ClientPort) end),
+    _Worker = spawn(fun() -> spawn_server(Parent, Argv, ServerPort, ClientPort) end),
     EarlyRc = await_server_exit(200),
     case (not (EarlyRc =:= nil orelse EarlyRc =:= [])) of
         true -> error(("Actor server exited early with code " ++ al_str(EarlyRc)));
@@ -122,6 +116,12 @@ demo() ->
                 false -> error("Actor exchange did not complete")
             end
     end.
+
+%% Re-executes the current native program as the server, preserving the default demo entry point.
+% !caps: (!io !net !exec !actors)
+% -spec demo() -> list(any()).
+demo() ->
+    demo_with_server([al_list_head_or(sys_argv(), "")]).
 
 %% Alien semantics helpers
 

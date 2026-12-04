@@ -5796,9 +5796,10 @@
                     (sys-void close dupfd)
                     (ret line)))))))))
 
-    ;; Reserve the slot (handle -1), close the child's stdin, interleave WNOHANG wait4 checks with bounded ppoll+read
-    ;; stdout draining (up to 2 MiB so normal unread output never hits SIGPIPE, while exited children with open
-    ;; grandchild pipes reap immediately and endless producers get SIGPIPE on close), close stdout, reap, and free.
+    ;; Reserve the slot (handle -1), close the child's stdin, then interleave WNOHANG wait4 checks with ppoll+read
+    ;; stdout draining until EOF or the child's exit (an exited child whose background grandchild keeps the pipe open
+    ;; reaps at once), close stdout, reap, and free the slot. The drain has no byte cap: a child still writing never
+    ;; sees SIGPIPE, so its real status comes back exactly as on the legacy runtime.
     (routine "rt_b_proc_wait" ((h val)) -> (val)
       (call-void "rt_w1s_chk_cap" 16)
       (let ((hw i64 (val->i64 h)))
@@ -5832,7 +5833,6 @@
                   (let ((dbuf i64 (ptr->i64 (alloca 2048)))
                         (pfd ptr (alloca 8))
                         (ts ptr (alloca 16))
-                        (drained i64 0)
                         (poll_ms i64 5))
                     (while (== 1 1)
                       (set! wrc (sys wait4 pid wst 1 0))
@@ -5858,10 +5858,10 @@
                           (if (== (and rev 1) 0) (break))
                           (set! poll_ms 5)
                           (let ((rc i64 (sys read out_r dbuf 2048)))
+                            ;; Never stop early on volume: closing the pipe under a live writer kills it (fb17f74's
+                            ;; 2 MiB cap made m4b/a64 return 141 for larger outputs where legacy returns the status).
                             (if (== rc -4) (continue))
-                            (if (<= rc 0) (break))
-                            (set! drained (+ drained rc))
-                            (if (>= drained 2097152) (break))))))
+                            (if (<= rc 0) (break))))))
                     (sys-void close out_r)))
                 (if (== reaped 0)
                   (while (== 1 1)

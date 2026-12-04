@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 9 fns, 1 structs | 6 effectful]
+# [Alien pure view (python) | 10 fns, 1 structs | 7 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -40,6 +40,7 @@ type Port = int
 # Integer vector payload transmitted inside TCP actor request messages.
 type PayloadVec = list[int]
 
+# Reply fields keep the doubled arbitrary-precision integer unconstrained by an i64 guard.
 type TcpReplyTuple = tuple[str, Any, int]
 
 # Message protocol ADT exchanged between the TCP server and client actor nodes.
@@ -123,25 +124,27 @@ def await_server_exit(timeout_ms: int) -> int | None:
 def call_client(f: Callable[[Port], TcpReplyTuple], server_port: Port) -> TcpReplyTuple:
     return f(server_port)
 
-# Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
+# Background actor that launches a server command and forwards its exit tuple.
 # !caps: (!actors !exec)
-def spawn_server(parent: Pid, program: str, server_port: Port, client_port: Port):
+def spawn_server(parent: Pid, argv: list[str], server_port: Port, client_port: Port):
     return send(
         parent,
         sys_exec(
-            [program, "--call", "run-server", "--args", ("(" + str(server_port) + " " + str(client_port) + ")")],
+            append(
+                argv,
+                ["--call", "run-server", "--args", ("(" + str(server_port) + " " + str(client_port) + ")")]
+            ),
             ""
         )
     )
 
-# Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
+# Runs the loopback exchange with either a compiled server or an evaluator command prefix.
 # !caps: (!io !net !exec !actors)
-def demo() -> list[Any]:
+def demo_with_server(argv: list[str]) -> list[Any]:
     server_port, client_port = choose_ports(sys_time_ns())
     _ = node_listen(2, client_port)
     parent = self()
-    program = al_list_head_or(sys_argv(), "")
-    _worker = spawn(spawn_server, [parent, program, server_port, client_port])
+    _worker = spawn(spawn_server, [parent, argv, server_port, client_port])
     early_rc = await_server_exit(200)
     if (not (early_rc is None)):
         raise RuntimeError(("Actor server exited early with code " + str(early_rc)))
@@ -154,4 +157,9 @@ def demo() -> list[Any]:
             return [al_at(reply, 0), al_at(reply, 1), al_at(reply, 2)]
         else:
             raise RuntimeError("Actor exchange did not complete")
+
+# Re-executes the current native program as the server, preserving the default demo entry point.
+# !caps: (!io !net !exec !actors)
+def demo() -> list[Any]:
+    return demo_with_server([al_list_head_or(sys_argv(), "")])
 

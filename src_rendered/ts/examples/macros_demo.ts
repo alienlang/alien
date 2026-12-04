@@ -50,8 +50,10 @@ import * as result from "./result";
 /** Map associating string keys with 64-bit integer scores for lookup demos. */
 export type ScoreMap = ReadonlyMap<string, bigint>;
 
+/** Nullable score used by the nil-short-circuiting macro examples. */
 export type OptScore = bigint | null;
 
+/** Fixed-shape card pairing an entry label with its normalized score. */
 export type ScoreCard = [string, bigint];
 
 newtype(score, i64);

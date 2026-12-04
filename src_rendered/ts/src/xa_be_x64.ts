@@ -17860,6 +17860,13 @@ export function xaBeX64LvRewriteBlk(revInsts: unknown, live: unknown, out: unkno
                       }
                     }
                     case 17n:
+                    {
+                      if (((nth(2n, o0) === r) && (!(s === 11n)))) {
+                        return [17n, nth(1n, o0), s];
+                      } else {
+                        return null;
+                      }
+                    }
                     case 71n:
                     case 79n:
                     case 92n:
@@ -24072,6 +24079,35 @@ export function xaBeX64Selftest(): unknown {
     [21n]
   ], sxSpFr, null, null);
   const p2RiprR11 = xaBeX64LivenessOpt([[0n, "xfn_ripr_r11"], [4n, 11n, 99n], [15n, 8n, "ext_g"], [3n, 8n, 0n, 7n], [1n, 0n, 11n], [21n]]);
+  const p2RiprMv11 = xaBeX64LivenessOpt([[0n, "xfn_ripr_mv11"], [4n, 11n, 42n], [1n, 8n, 11n], [17n, "ext_g", 8n], [21n]]);
+  const p2RiprChain11 = xaBeX64LivenessOpt([
+    [0n, "xfn_ripr_chain11"],
+    [4n, 11n, 42n],
+    [1n, 9n, 11n],
+    [15n, 10n, "ext_g"],
+    [3n, 10n, 0n, 9n],
+    [21n]
+  ]);
+  const p2RiprJc = [
+    mapPut(mapPut(new Map(), "xfn_ripr_mv11", true), "xfn_ripr_chain11", true),
+    mapPut(new Map(), "ext_g", 140737488355328n),
+    4194304n
+  ];
+  const p2RiprJitMv = xaBeX64JitRwLoop(p2RiprMv11, p2RiprJc, 0n, new Map(), null, null);
+  const p2RiprJitCh = xaBeX64JitRwLoop(p2RiprChain11, p2RiprJc, 0n, new Map(), null, null);
+  const p2SetccLive = xaBeX64LivenessOpt([
+    [0n, "xfn_setcc_live"],
+    [22n, 7n, 6n],
+    [140n, "l", 8n],
+    [141n, 8n],
+    [10n, 8n, 0n],
+    [6n, "e", 10n],
+    [1n, 0n, 8n],
+    [21n],
+    [0n, 10n],
+    [14n, 0n, 8n, 5n],
+    [21n]
+  ]);
   const p2SibSt = xaBeX64Peephole([[0n, "xfn_sib_st"], [3n, 5n, -16n, 7n], [45n, 5n, 8n, 6n, -16n], [2n, 0n, 5n, -16n], [21n]], sxSpFr, null, null);
   const p2OvlSt = xaBeX64Peephole([[0n, "xfn_ovl_st"], [3n, 5n, -16n, 7n], [3n, 5n, -20n, 6n], [2n, 0n, 5n, -16n], [21n]], sxSpFr, null, null);
   const p2SibEsc = xaBeX64Peephole([
@@ -24133,14 +24169,46 @@ export function xaBeX64Selftest(): unknown {
                                                                                                   ? (
                                                                                                     (!(al_truthy(xaBeX64IrHasOpP(p2RiprR11, 17n))))
                                                                                                       ? (
-                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2SibSt, [2n, 0n, 5n, -16n]))
+                                                                                                        (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprMv11, [17n, "ext_g", 11n]))))
                                                                                                           ? (
-                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2OvlSt, [2n, 0n, 5n, -16n]))
+                                                                                                            (!(al_truthy(xaBeX64IrHasExactOpP(p2RiprChain11, [17n, "ext_g", 11n]))))
                                                                                                               ? (
-                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2SibEsc, [2n, 0n, 5n, -16n]))
+                                                                                                                pairp(nth(0n, p2RiprJitMv))
                                                                                                                   ? (
-                                                                                                                    (xaBeX64PeepFoldLeaLoad([14n, 8n, 5n, -16n], [148n, 8n, 7n, 8n, 0n, 0n]) === null)
-                                                                                                                      ? xaBeX64InsRbpBelowP([148n, 8n, 7n, 5n, 0n, -16n], -8n)
+                                                                                                                    pairp(nth(0n, p2RiprJitCh))
+                                                                                                                      ? (
+                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [140n, "l", 8n]))
+                                                                                                                          ? (
+                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [141n, 8n]))
+                                                                                                                              ? (
+                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2SetccLive, [6n, "ge", 10n]))
+                                                                                                                                  ? (
+                                                                                                                                    (!(al_truthy(xaBeX64IrHasOpP(p2SetccLive, 10n))))
+                                                                                                                                      ? (
+                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2SibSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                          ? (
+                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2OvlSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                              ? (
+                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2SibEsc, [2n, 0n, 5n, -16n]))
+                                                                                                                                                  ? (
+                                                                                                                                                    (xaBeX64PeepFoldLeaLoad([14n, 8n, 5n, -16n], [148n, 8n, 7n, 8n, 0n, 0n]) === null)
+                                                                                                                                                      ? xaBeX64InsRbpBelowP([148n, 8n, 7n, 5n, 0n, -16n], -8n)
+                                                                                                                                                      : null
+                                                                                                                                                  )
+                                                                                                                                                  : null
+                                                                                                                                              )
+                                                                                                                                              : null
+                                                                                                                                          )
+                                                                                                                                          : null
+                                                                                                                                      )
+                                                                                                                                      : null
+                                                                                                                                  )
+                                                                                                                                  : null
+                                                                                                                              )
+                                                                                                                              : null
+                                                                                                                          )
+                                                                                                                          : null
+                                                                                                                      )
                                                                                                                       : null
                                                                                                                   )
                                                                                                                   : null

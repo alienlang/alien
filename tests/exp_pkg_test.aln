@@ -1,4 +1,4 @@
-;;; tests/exp_pkg_test.aln — Comprehensive test suite for lib/exp/*
+;;; tests/exp_pkg_test.aln -- Comprehensive test suite for lib/exp/*
 ;;;
 ;;; Covers: exp.json, exp.path, exp.jsonl (including the wave-1 regressions M8, M10, M13, M14, M16, LOW 10-13)
 ;;; Tests all adversarial cases: bignums, 1.2e+999, unpaired surrogates,

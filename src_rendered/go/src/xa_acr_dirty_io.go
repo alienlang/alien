@@ -4367,7 +4367,10 @@ func xaAcrDioPoolRoutines() any {
 								},
 							},
 							[]any{alSym("call-void"), "rt_acr_dio_exec_job", alSym("job")},
+							[]any{alSym("xadd"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 208, 1},
+							[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 120, 1},
 							[]any{alSym("call-void"), "rt_acr_wake_from_io", alSym("act")},
+							[]any{alSym("call-void"), "rt_acr_desc_release", alSym("act")},
 						},
 					},
 				},
@@ -4553,6 +4556,7 @@ func xaAcrDioPoolRoutines() any {
 			[]any{alSym("call-void"), "rt_acr_dio_ensure"},
 			[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 0, 0},
 			[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 8, alSym("act")},
+			[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 120, 0},
 			[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 216, 0},
 			[]any{
 				alSym("let"),
@@ -4591,7 +4595,15 @@ func xaAcrDioPoolRoutines() any {
 				[]any{alSym("call-void"), "rt_spin_unlock", alSym("qlk")},
 				[]any{alSym("sys-void"), alSym("futex"), alSym("qft"), 129, 1, 0, 0, 0},
 			},
-			[]any{alSym("call-void"), "rt_acr_park_wait_io", alSym("act")},
+			[]any{
+				alSym("while"),
+				[]any{
+					alSym("=="),
+					[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 120},
+					0,
+				},
+				[]any{alSym("call-void"), "rt_acr_park_wait_io", alSym("act")},
+			},
 		},
 	}
 }

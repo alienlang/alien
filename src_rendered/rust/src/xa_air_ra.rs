@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 613 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 628 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3965,7 +3965,7 @@ pub fn xa_air_ra_rngl_transfer(vid: Val, h: Val, rng: Val) -> Val {
     if ent.is_none() {
         map_put(rng, vid, vec![true, h, None, h])
     } else {
-        map_put(rng, vid, vec![true, h, ent[2], ent[3]])
+        map_put(rng, vid, vec![true, h, ent[2], xa_air_ra_max2(h, ent[3])])
     }
 }
 
@@ -6444,6 +6444,228 @@ pub fn xa_air_ra_build_scrub_plan(ae_list: Val, ivs: Val, loc_map: Val, target: 
     }
 }
 
+/// Returns the suffix of `ord` whose first block's linear span `[lo, hi)` contains `pos` (nil when none does).
+/// Arena exits are visited in ascending position order, so each lookup resumes from the previous suffix (O(B + E)).
+pub fn xa_air_ra_find_pos_blk_rest(ord: Val, blk_spans: Val, pos: Val) -> Val {
+    if ord.is_none() {
+        None
+    } else {
+        let sp = blk_spans.get(head(ord));
+        if ((!sp.is_none()) && (pos >= head(sp)) && (pos < tail(sp))) {
+            ord
+        } else {
+            xa_air_ra_find_pos_blk_rest(tail(ord), blk_spans, pos)
+        }
+    }
+}
+
+/// Moves the pending arena-exit candidates read by `opnds` from `pend` into `live`; returns `(vec pend live)`.
+pub fn xa_air_ra_ae_mark_uses(opnds: Val, pend: Val, live: Val) -> Val {
+    if opnds.is_none() {
+        vec![pend, live]
+    } else {
+        let v = xa_air_ra_opnd_vid(head(opnds));
+        if pend.contains_key(v) {
+            xa_air_ra_ae_mark_uses(tail(opnds), map_del(pend, v), map_put(live, v, true))
+        } else {
+            xa_air_ra_ae_mark_uses(tail(opnds), pend, live)
+        }
+    }
+}
+
+/// Drops the pending candidates redefined by `opnds` (block params or defs): they are dead on this path.
+pub fn xa_air_ra_ae_kill_vids(vids: Val, pend: Val) -> Val {
+    if vids.is_none() {
+        pend
+    } else if pend.contains_key(head(vids)) {
+        xa_air_ra_ae_kill_vids(tail(vids), map_del(pend, head(vids)))
+    } else {
+        xa_air_ra_ae_kill_vids(tail(vids), pend)
+    }
+}
+
+/// Scans `minsts[i..n-1]` once for every pending candidate (uses before defs, like the exact checker), stopping early
+/// when nothing is pending; returns `(vec pend live steps)`.
+pub fn xa_air_ra_ae_mscan(minsts: Val, i: Val, n: Val, pend: Val, live: Val, steps: Val) -> Val {
+    if ((i >= n) || (pend.len() == 0)) {
+        vec![pend, live, steps]
+    } else {
+        let mi = al_vec_ref(minsts, i);
+        let ul = xa_air_ra_ae_mark_uses(xa_air_ra_minst_uses(mi), pend, live);
+        let p1 = xa_air_ra_ae_kill_vids(xa_air_ra_liv_opnds_vids(xa_air_ra_minst_defs(mi), None), ul[0]);
+        xa_air_ra_ae_mscan(minsts, al_wrap((i + 1)), n, p1, ul[1], al_wrap((steps + 1)))
+    }
+}
+
+/// Moves pending candidates read as sources by the outgoing edge-copy pairs `pairs` into `live`; returns `(vec pend live)`.
+pub fn xa_air_ra_ae_mark_ec_pairs(pairs: Val, pend: Val, live: Val) -> Val {
+    if pairs.is_none() {
+        vec![pend, live]
+    } else {
+        let v = tail(head(pairs));
+        if pend.contains_key(v) {
+            xa_air_ra_ae_mark_ec_pairs(tail(pairs), map_del(pend, v), map_put(live, v, true))
+        } else {
+            xa_air_ra_ae_mark_ec_pairs(tail(pairs), pend, live)
+        }
+    }
+}
+
+/// Applies every outgoing edge-copy list of a block (they read at block end) to the pending set; returns `(vec pend live)`.
+pub fn xa_air_ra_ae_mark_ecs(ecs: Val, pend: Val, live: Val) -> Val {
+    if ecs.is_none() {
+        vec![pend, live]
+    } else {
+        let r = xa_air_ra_ae_mark_ec_pairs(nth(1, head(ecs)), pend, live);
+        xa_air_ra_ae_mark_ecs(tail(ecs), r[0], r[1])
+    }
+}
+
+/// Pushes `(succ . pend)` worklist entries for every successor of a block that still has pending candidates.
+pub fn xa_air_ra_ae_push_succs(succs: Val, pend: Val, wl: Val) -> Val {
+    if succs.is_none() {
+        wl
+    } else {
+        xa_air_ra_ae_push_succs(tail(succs), pend, cons(cons(head(succs), pend), wl))
+    }
+}
+
+/// Returns the keys `ks` of a pending set that were not yet propagated through a block entry (`seen-b` may be nil).
+pub fn xa_air_ra_ae_unseen(ks: Val, seen_b: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else if ((!seen_b.is_none()) && seen_b.contains_key(head(ks))) {
+        xa_air_ra_ae_unseen(tail(ks), seen_b, acc)
+    } else {
+        xa_air_ra_ae_unseen(tail(ks), seen_b, map_put(acc, head(ks), true))
+    }
+}
+
+/// Adds the keys `ks` to the per-block seen set `seen-b` (nil when empty).
+pub fn xa_air_ra_ae_seen_add(ks: Val, seen_b: Val) -> Val {
+    if ks.is_none() {
+        seen_b
+    } else {
+        xa_air_ra_ae_seen_add(tail(ks), map_put((if seen_b.is_none() { HashMap::new() } else { seen_b }), head(ks), true))
+    }
+}
+
+/// Forward worklist of one arena exit's liveness pass: each `(bid . pend)` entry only propagates candidates not yet seen
+/// at that block entry, so every (block, candidate) pair is scanned at most once. Returns `(vec live steps)`, or nil once
+/// `steps` exceeds `budget` (the caller then falls back to the linear-span check).
+pub fn xa_air_ra_ae_pass_loop(blks: Val, wl: Val, seen: Val, live: Val, ncand: Val, steps: Val, budget: Val) -> Val {
+    if (wl.is_none() || (live.len() >= ncand)) {
+        vec![live, steps]
+    } else if (steps > budget) {
+        None
+    } else {
+        let ent = head(wl);
+        let b = head(ent);
+        let seen_b = seen.get(b);
+        let new = xa_air_ra_ae_unseen(map_keys(tail(ent)), seen_b, HashMap::new());
+        if (new.len() == 0) {
+            xa_air_ra_ae_pass_loop(blks, tail(wl), seen, live, ncand, al_wrap((steps + 1)), budget)
+        } else {
+            let blk = al_vec_ref(blks, b);
+            let seen1 = map_put(seen, b, xa_air_ra_ae_seen_add(map_keys(new), seen_b));
+            let p0 = xa_air_ra_ae_kill_vids(xa_air_ra_mblk_params(blk), new);
+            let minsts = xa_air_ra_mblk_minsts(blk);
+            let sc = xa_air_ra_ae_mscan(minsts, 0, minsts.len(), p0, live, al_wrap((steps + 1)));
+            let ec = xa_air_ra_ae_mark_ecs(xa_air_ra_mblk_edge_copies(blk), sc[0], sc[1]);
+            let pend = ec[0];
+            xa_air_ra_ae_pass_loop(blks, if (pend.len() == 0) {
+                tail(wl)
+            } else {
+                xa_air_ra_ae_push_succs(xa_air_ra_mblk_succs(blk), pend, tail(wl))
+            }, seen1, ec[1], ncand, sc[2], budget)
+        }
+    }
+}
+
+/// One exact forward liveness pass for ALL candidates `cands` (vid -> t) of the arena exit at `ae-pos` in block `ae-bid`:
+/// scans the rest of the exit block from the instruction after the exit, then the reachable CFG. Returns `(vec live steps)`
+/// with `live` the candidates used before redefinition on some path, or nil when the step budget runs out.
+pub fn xa_air_ra_ae_live_pass(blks: Val, ae_bid: Val, ae_bs: Val, ae_pos: Val, cands: Val, steps: Val, budget: Val) -> Val {
+    let blk = al_vec_ref(blks, ae_bid);
+    let minsts = xa_air_ra_mblk_minsts(blk);
+    let n = minsts.len();
+    let i0 = al_wrap(al_div(al_wrap((ae_pos - ae_bs)), 2));
+    let sc = xa_air_ra_ae_mscan(minsts, (if (i0 < 0) { 0 } else { i0 }), n, cands, HashMap::new(), al_wrap((steps + 1)));
+    let ec = xa_air_ra_ae_mark_ecs(xa_air_ra_mblk_edge_copies(blk), sc[0], sc[1]);
+    let pend = ec[0];
+    if (pend.len() == 0) {
+        vec![ec[1], sc[2]]
+    } else {
+        xa_air_ra_ae_pass_loop(blks, xa_air_ra_ae_push_succs(xa_air_ra_mblk_succs(blk), pend, None), HashMap::new(), ec[1], cands.len(), sc[2], budget)
+    }
+}
+
+/// Collects the `val` vregs whose linear span crosses `ae-pos` as `(vec cands vid->loc)` liveness candidates.
+pub fn xa_air_ra_ae_span_cands(ivs: Val, ae_pos: Val, loc_map: Val, cands: Val, locs: Val) -> Val {
+    if ivs.is_none() {
+        vec![cands, locs]
+    } else {
+        let iv = head(ivs);
+        let vid = xa_air_ra_iv_vid(iv);
+        let s = xa_air_ra_iv_start(iv);
+        let loc = loc_map.get(vid);
+        if ((s >= 0) &&
+            (s < ae_pos) &&
+            al_eq(xa_air_ra_rep_kind(xa_air_ra_iv_rep(iv)), sym("val")) &&
+            (!loc.is_none()) &&
+            al_truthy(xa_air_ra_ranges_across_p(xa_air_ra_iv_ranges(iv), ae_pos))) {
+            xa_air_ra_ae_span_cands(tail(ivs), ae_pos, loc_map, map_put(cands, vid, true), map_put(locs, vid, loc))
+        } else {
+            xa_air_ra_ae_span_cands(tail(ivs), ae_pos, loc_map, cands, locs)
+        }
+    }
+}
+
+/// Maps the live candidate vids `ks` to the set of their locations.
+pub fn xa_air_ra_ae_live_locs(ks: Val, locs: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        xa_air_ra_ae_live_locs(tail(ks), locs, map_put(acc, locs.get(head(ks)), true))
+    }
+}
+
+/// Total MIR instruction count of `blks[i..n-1]`, sizing the fast scrub-plan step budget.
+pub fn xa_air_ra_ae_count_insts(blks: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_air_ra_ae_count_insts(blks, al_wrap((i + 1)), n, al_wrap((acc + al_wrap((1 + (xa_air_ra_mblk_minsts(al_vec_ref(blks, i))).len())))))
+    }
+}
+
+/// Builds the `(ae-pos scrub-locs)` scrub plan for the fast allocator with one exact forward liveness pass per arena exit,
+/// so cold/catch siblings laid out after an exit never suppress its scrubs. All passes share one step budget linear in the
+/// function size (keeping the fallback allocator strictly O(N)); exits left once it runs out use the linear-span check.
+pub fn xa_air_ra_build_scrub_plan_fast(ae_list: Val, blks: Val, ord_rem: Val, blk_spans: Val, ivs: Val, loc_map: Val, target: Val, steps: Val, budget: Val, acc: Val) -> Val {
+    if ae_list.is_none() {
+        reverse(acc)
+    } else {
+        let ae = head(ae_list);
+        let ae_pos = nth(0, ae);
+        let res_vids = nth(1, ae);
+        let closing_rid = nth(2, ae);
+        let ord1 = xa_air_ra_find_pos_blk_rest(ord_rem, blk_spans, ae_pos);
+        let ae_bid = (if ord1.is_none() { None } else { head(ord1) });
+        let cl = xa_air_ra_ae_span_cands(ivs, ae_pos, loc_map, HashMap::new(), HashMap::new());
+        let cands = cl[0];
+        let pass = if (ae_bid.is_none() || (steps > budget) || (cands.len() == 0)) {
+            None
+        } else {
+            xa_air_ra_ae_live_pass(blks, ae_bid, head(blk_spans.get(ae_bid)), ae_pos, cands, steps, budget)
+        };
+        let live_locs = (if (!pass.is_none()) { xa_air_ra_ae_live_locs(map_keys(pass[0]), cl[1], HashMap::new()) } else { (if (cands.len() == 0) { HashMap::new() } else { xa_air_ra_live_across_ae_locs(ivs, ae_pos, loc_map, HashMap::new()) }) });
+        let steps1 = (if (!pass.is_none()) { pass[1] } else { (if (ae_bid.is_none() || (cands.len() == 0)) { steps } else { al_wrap((budget + 1)) }) });
+        let scrub_locs = xa_air_ra_scrub_locs_for_ae(ivs, closing_rid, res_vids, live_locs, loc_map, target, HashMap::new(), None);
+        xa_air_ra_build_scrub_plan_fast(tail(ae_list), blks, (if ord1.is_none() { ord_rem } else { ord1 }), blk_spans, ivs, loc_map, target, steps1, budget, cons(vec![ae_pos, scrub_locs], acc))
+    }
+}
+
 /// Resolve edge-copies on all blocks using loc-map, tagging SIMD slots for class-safe cycle breaking
 /// Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
 pub fn xa_air_ra_parcopy_tag_loc(vid: Val, loc: Val, vrep_m: Val) -> Val {
@@ -6773,11 +6995,7 @@ pub fn xa_air_ra_finalize_frame_and_res_used(mode: Val, mfn: Val, target: Val, o
         None
     };
     let ae_list = xa_air_ra_ivinfo_arena_exits(ivinfo);
-    let scrub_plan = if ae_list.is_none() {
-        None
-    } else {
-        xa_air_ra_build_scrub_plan(ae_list, ivs, final_loc_map, target, None)
-    };
+    let scrub_plan = (if ae_list.is_none() { None } else { (if al_eq(mode, sym("fast")) { xa_air_ra_build_scrub_plan_fast(ae_list, blks, order, blk_spans, ivs, final_loc_map, target, 0, al_wrap((4096 + al_wrap((64 * xa_air_ra_ae_count_insts(blks, 0, blks.len(), 0))))), None) } else { xa_air_ra_build_scrub_plan(ae_list, ivs, final_loc_map, target, None) }) });
     let parcopies = if (al_truthy(skip_parcopy_p) || (!(al_truthy(xa_air_ra_has_any_ecs_p(order, blks))))) {
         None
     } else {
@@ -9644,6 +9862,59 @@ pub fn xa_air_ra_bench_suite() -> Val {
     } else {
         None
     };
+    let fast_ae_mfn = xa_air_ra_mk_mfn("fast_ae_cold", xa_air_list_to_vec(
+        vec![
+            xa_air_ra_mk_vreg(0, "a", "val"),
+            xa_air_ra_mk_vreg(1, "b", "val"),
+            xa_air_ra_mk_vreg(2, "r", "val")
+        ]
+    ), xa_air_list_to_vec(
+        vec![
+            xa_air_ra_mk_mblk(0, "entry", None, None, xa_air_list_to_vec(
+                vec![
+                    xa_air_ra_mk_minst("h.arena.enter", None, None, None, 16),
+                    xa_air_ra_mk_minst("l.alloc", None, vec![xa_air_ra_mk_def(0, sym("any"))], None, 257),
+                    xa_air_ra_mk_minst("l.alloc", None, vec![xa_air_ra_mk_def(1, sym("any"))], None, 257),
+                    xa_air_ra_mk_minst("br", vec![xa_air_ra_mk_use(0, sym("any"))], None, None, 0)
+                ]
+            ), vec![1, 2], None),
+            xa_air_ra_mk_mblk(1, "mid", None, None, xa_air_list_to_vec(
+                vec![
+                    xa_air_ra_mk_minst("h.arena.exit", vec![xa_air_ra_mk_use(0, sym("any"))], vec![xa_air_ra_mk_def(2, sym("any"))], None, 33),
+                    xa_air_ra_mk_minst("jmp", None, None, None, 0)
+                ]
+            ), vec![3], None),
+            xa_air_ra_mk_mblk(2, "cold", true, None, xa_air_list_to_vec(vec![xa_air_ra_mk_minst("ret", vec![xa_air_ra_mk_use(1, sym("any"))], None, None, 0)]), None, None),
+            xa_air_ra_mk_mblk(3, "exit", None, None, xa_air_list_to_vec(vec![xa_air_ra_mk_minst("ret", vec![xa_air_ra_mk_use(2, sym("any"))], None, None, 0)]), None, None)
+        ]
+    ), true, None, None);
+    let fast_ae_x64 = xa_air_ra_allocate_fast(fast_ae_mfn, tx64);
+    let fast_ae_a64 = xa_air_ra_allocate_fast(fast_ae_mfn, ta64);
+    let fast_ae_chk_x64 = xa_air_ra_check_result(fast_ae_mfn, tx64, fast_ae_x64);
+    let fast_ae_chk_a64 = xa_air_ra_check_result(fast_ae_mfn, ta64, fast_ae_a64);
+    let fast_ae_iv = xa_air_ra_res_ivinfo(fast_ae_x64);
+    let fast_ae_lin_plan = xa_air_ra_build_scrub_plan(xa_air_ra_ivinfo_arena_exits(fast_ae_iv), xa_air_ra_ivinfo_ivs(fast_ae_iv), xa_air_ra_res_loc_map(fast_ae_x64), tx64, None);
+    let fast_ae_b0_plan = xa_air_ra_build_scrub_plan_fast(xa_air_ra_ivinfo_arena_exits(fast_ae_iv), xa_air_ra_mfn_blks(fast_ae_mfn), xa_air_ra_res_order(fast_ae_x64), xa_air_ra_ivinfo_blk_spans(fast_ae_iv), xa_air_ra_ivinfo_ivs(fast_ae_iv), xa_air_ra_res_loc_map(fast_ae_x64), tx64, 0, 0, None);
+    let fast_ae_ok = if (xa_air_ra_res_order(fast_ae_x64) == vec![0, 1, 3, 2]) {
+        if (xa_air_ra_res_order(fast_ae_a64) == vec![0, 1, 3, 2]) {
+            if al_truthy(nth(0, fast_ae_chk_x64)) {
+                if al_truthy(nth(0, fast_ae_chk_a64)) {
+                    (
+                        (fast_ae_b0_plan == fast_ae_lin_plan) &&
+                        (!(xa_air_ra_res_scrub_plan(fast_ae_x64) == fast_ae_lin_plan))
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     vec![
         if al_truthy(pc1) {
             if al_truthy(pc2) {
@@ -9665,13 +9936,17 @@ pub fn xa_air_ra_bench_suite() -> Val {
                                                                             if al_truthy(liv_eq_ok) {
                                                                                 if al_truthy(csp_ok) {
                                                                                     if al_truthy(cc_chain_ok) {
-                                                                                        if al_truthy(xa_air_ra_spill_homes_test()) {
-                                                                                            if al_truthy(xa_air_ra_compact_crossing_test(tx64)) {
-                                                                                                if al_truthy(xa_air_ra_compact_crossing_test(ta64)) {
-                                                                                                    if (nth(0, neg_chk)).is_none() {
-                                                                                                        if al_truthy(nth(0, b_stress_x64)) {
-                                                                                                            if al_truthy(nth(1, b_stress_x64)) {
-                                                                                                                (if al_truthy(nth(0, b_stress_a64)) { nth(1, b_stress_a64) } else { None })
+                                                                                        if al_truthy(fast_ae_ok) {
+                                                                                            if al_truthy(xa_air_ra_spill_homes_test()) {
+                                                                                                if al_truthy(xa_air_ra_compact_crossing_test(tx64)) {
+                                                                                                    if al_truthy(xa_air_ra_compact_crossing_test(ta64)) {
+                                                                                                        if (nth(0, neg_chk)).is_none() {
+                                                                                                            if al_truthy(nth(0, b_stress_x64)) {
+                                                                                                                if al_truthy(nth(1, b_stress_x64)) {
+                                                                                                                    (if al_truthy(nth(0, b_stress_a64)) { nth(1, b_stress_a64) } else { None })
+                                                                                                                } else {
+                                                                                                                    None
+                                                                                                                }
                                                                                                             } else {
                                                                                                                 None
                                                                                                             }
@@ -9762,6 +10037,7 @@ pub fn xa_air_ra_bench_suite() -> Val {
         vec![sym("raw-root"), raw_root_ok],
         vec![sym("liv-bm-eq"), liv_eq_ok],
         vec![sym("cc-chain"), cc_chain_ok],
+        vec![sym("fast-ae"), fast_ae_ok, fast_ae_chk_x64, fast_ae_chk_a64],
         vec![sym("neg-caught"), (nth(0, neg_chk)).is_none()],
         vec![sym("stress-x64"), b_stress_x64],
         vec![sym("stress-a64"), b_stress_a64]

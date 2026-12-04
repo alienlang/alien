@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 9 fns, 1 structs | 6 effectful]
+// [Alien pure view (go) | 10 fns, 1 structs | 7 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -107,6 +107,7 @@ type Port = int64
 // Integer vector payload transmitted inside TCP actor request messages.
 type PayloadVec = []int64
 
+// Reply fields keep the doubled arbitrary-precision integer unconstrained by an i64 guard.
 type TcpReplyTuple = []any
 
 // Message protocol ADT exchanged between the TCP server and client actor nodes.
@@ -232,32 +233,33 @@ func callClient(f func(Port) TcpReplyTuple, serverPort Port) TcpReplyTuple {
 	return f(serverPort)
 }
 
-// Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
+// Background actor that launches a server command and forwards its exit tuple.
 // !caps: (!actors !exec)
-func spawnServer(parent AlPid, program string, serverPort Port, clientPort Port) any {
+func spawnServer(parent AlPid, argv []string, serverPort Port, clientPort Port) any {
 	return send(
 		parent,
 		sysExec(
-			[]any{
-				program,
-				"--call",
-				"run-server",
-				"--args",
-				alCat("(", alStr(serverPort), " ", alStr(clientPort), ")"),
-			},
+			append(
+				argv,
+				[]any{
+					"--call",
+					"run-server",
+					"--args",
+					alCat("(", alStr(serverPort), " ", alStr(clientPort), ")"),
+				},
+			),
 			"",
 		),
 	)
 }
 
-// Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
+// Runs the loopback exchange with either a compiled server or an evaluator command prefix.
 // !caps: (!io !net !exec !actors)
-func demo() []any {
+func demoWithServer(argv []string) []any {
 	serverPort, clientPort := choosePorts(sysTimeNs())
 	_ = nodeListen(2, clientPort)
 	parent := self()
-	program := alListHeadOr(sysArgv(), "")
-	_worker := spawn(spawnServer, []any{parent, program, serverPort, clientPort})
+	_worker := spawn(spawnServer, []any{parent, argv, serverPort, clientPort})
 	earlyRc := awaitServerExit(200)
 	if (!(earlyRc == nil)) {
 		panic(alCat("Actor server exited early with code ", alStr(earlyRc)))
@@ -275,5 +277,11 @@ func demo() []any {
 			panic("Actor exchange did not complete")
 		}
 	}
+}
+
+// Re-executes the current native program as the server, preserving the default demo entry point.
+// !caps: (!io !net !exec !actors)
+func demo() []any {
+	return demoWithServer([]any{alListHeadOr(sysArgv(), "")})
 }
 

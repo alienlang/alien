@@ -1648,7 +1648,7 @@ function xrtExRemoteJit(repoRoot, needCd, scriptPath, work) {
   }
 }
 
-/** Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie. */
+/** Compile and run the loopback exchange in both a native binary and two evaluator processes. */
 /** @param {string} repoRoot @param {boolean} needCd @param {string} scriptPath @param {string} work @caps (!fs-ro !exec) @returns {XrtCmdRes} */
 function xrtExTcpActors(repoRoot, needCd, scriptPath, work) {
   const bin = sh.pathJoin(work, "ex_tcp_actors");
@@ -1657,12 +1657,33 @@ function xrtExTcpActors(repoRoot, needCd, scriptPath, work) {
   if ((!(al_at(r1, 0n) === 0n))) {
     return r1;
   } else {
-    const r2 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", sh.randHex(24n))], [bin, "--call", "demo"]);
-    return [
-      al_at(r2, 0n),
-      xrtCombineOutput(al_at(r1, 1n), al_at(r2, 1n)),
-      xrtCombineOutput(al_at(r1, 2n), al_at(r2, 2n))
-    ];
+    const env = cons(cons("ALIEN_NODE_BIND", "127.0.0.1"), cons(cons("ALIEN_NODE_COOKIE", sh.randHex(24n)), env0));
+    const r2 = xrtExecInRepo(repoRoot, needCd, env, [bin, "--call", "demo"]);
+    if ((!(al_at(r2, 0n) === 0n))) {
+      return r2;
+    } else {
+      const r3 = xrtExecInRepo(repoRoot, needCd, env, [
+        "build/alien-eval",
+        "--eval-file",
+        "examples/tcp_actors.aln",
+        "--call",
+        "demo-with-server",
+        "--args",
+        "((\"build/alien-eval\" \"--eval-file\" \"examples/tcp_actors.aln\"))"
+      ]);
+      const want = "(tcp-actors-ok 2000000000000000000000000000000 4)";
+      if ((!(al_at(r3, 0n) === 0n))) {
+        return r3;
+      } else if ((!(al_equal(s.rstripNl(al_at(r2, 1n)), want) && al_equal(s.rstripNl(al_at(r3, 1n)), want)))) {
+        return [
+          1n,
+          xrtCombineOutput(al_at(r2, 1n), al_at(r3, 1n)),
+          "TCP actor exchange returned an unexpected result"
+        ];
+      } else {
+        return [0n, xrtCombineOutput(al_at(r1, 1n), al_at(r2, 1n)), xrtCombineOutput(al_at(r1, 2n), al_at(r2, 2n))];
+      }
+    }
   }
 }
 

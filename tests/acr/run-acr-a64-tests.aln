@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/acr/run-acr-a64-tests.aln -- End-to-end AArch64 ACR compilation & QEMU verification suite
-;;; Compiles t01..t07, t09..t13 (plus t02 O2 and --coop starvation ablation) to Linux AArch64 ELF64
+;;; Compiles t01..t07, t09..t22 and t25 (plus t02 O2 and --coop starvation ablation) to Linux AArch64 ELF64
 ;;; binaries using build/alien-compiler and build/alien, and executes every binary under qemu-aarch64.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln [options]
@@ -232,10 +232,16 @@
                      t25))
               (t27 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t26 acr-comp alien-cli "t22_acr_wave_t7_types" "4" 90 verbose)
-                     t26)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t27 0))
-                     " FAIL=" (str (at t27 1)) " ==="))
-         (if (fx= (at t27 1) 0) 0 1))))))
+                     t26))
+              (t28 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t27 acr-comp alien-cli "t21_tc_lifetime_stress" "4" 90 verbose)
+                     t27))
+              (t29 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t28 acr-comp alien-cli "t25_reactor_dio_handoff" "2" 120 verbose)
+                     t28)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t29 0))
+                     " FAIL=" (str (at t29 1)) " ==="))
+         (if (fx= (at t29 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
@@ -258,7 +264,7 @@
        2)
       ((get (cdr parsed) "help")
        (print (cli/format-usage "tests/acr/run-acr-a64-tests.aln"
-                "End-to-end AArch64 ACR compilation & QEMU verification suite (t01..t07, t09..t11)." specs))
+                "End-to-end AArch64 ACR compilation & QEMU verification suite (t01..t07, t09..t22, t25)." specs))
        0)
       (t
        (let* ((opts (cdr parsed))

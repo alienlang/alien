@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-3 R7: proc-wait drains an unread child stdout for as long as the child runs. fb17f74 capped the portable
+;; runtime's drain at 2 MiB, so m4b/a64 closed the pipe under a child that was still writing: it died of SIGPIPE
+;; (141) or its writer failed, where the legacy runtime and alien-eval return the real exit status. The drain still
+;; stops as soon as the child itself exits, so a background grandchild holding the pipe does not delay the result.
+
+;; Spawns argv and returns its normalized proc-wait status without reading the child's output.
+(def- run (argv) !exec (proc-wait (proc-spawn argv)))
+
+;; Large unread outputs, a cut-off writer probe, a grandchild holding stdout, a plain exit code and a signal.
+(def main () !exec
+  (list
+    (run (list "/bin/sh" "-c" "exec head -c 3145728 /dev/zero"))
+    (run (list "/bin/sh" "-c" "exec head -c 9000000 /dev/zero"))
+    (run (list "/bin/sh" "-c" "head -c 3145728 /dev/zero && exit 6 || exit 9"))
+    (run (list "/bin/sh" "-c" "sleep 1 & echo bg; exit 2"))
+    (run (list "/bin/sh" "-c" "echo hi; exit 7"))
+    (run (list "/bin/sh" "-c" "kill -TERM $$"))))
