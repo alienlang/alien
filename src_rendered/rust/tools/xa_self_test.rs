@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 639 fns, 0 structs | 311 effectful]
-// effects: sys-exec=113, spawn=14, io=2
+// [Alien pure view (rust) | 640 fns, 0 structs | 312 effectful]
+// effects: sys-exec=117, spawn=14, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14380,6 +14380,107 @@ pub fn xat_check_p16c_xao(linker_bin: Val, comp: Val, td: Val) -> Val {
     }
 }
 
+/// Phase 17C XAO typed-effect check (Wave-T7 L-1): a top-level effectful function passed to another unit's typed-effect
+/// `(fn ... !e)` parameter, or used as a cross-unit `spawn` target, is charged to its caller and links without !dyn like a
+/// whole-program build; a pure caller still fails to compile, and an unsearchable --cache-dir is a clean diagnostic.
+// !caps: (!fs !exec)
+pub fn xat_check_p16c_xao_targ(linker_bin: Val, comp: Val, td: Val) -> Val {
+    if (linker_bin.is_none() || (linker_bin == "") || xat_stat_exists(linker_bin).is_none()) {
+        None
+    } else {
+        let xd = xat_path_join(td, "p16c_xao_targ");
+        let ua = xat_path_join(xd, "ua.aln");
+        let ub = xat_path_join(xd, "ub.aln");
+        let uc = xat_path_join(xd, "uc.aln");
+        let up = xat_path_join(xd, "up.aln");
+        let us = xat_path_join(xd, "us.aln");
+        let ok_man = xat_path_join(xd, "ok.manifest");
+        let pure_man = xat_path_join(xd, "pure.manifest");
+        let sp_man = xat_path_join(xd, "spawn.manifest");
+        let np = xat_path_join(xd, "noperm");
+        sys_mkdir(xd);
+        write_file(ua, "(def (apply-it !e) ((f (fn () i64 !e))) -> i64 !e (f))\n");
+        write_file(
+            ub,
+            concat("(def io-th () -> i64 !io (progn (print \"IO-TH-RAN\") 7))\n", "(def wk (parent) (!io !actors) (progn (print \"WK-RAN\") (send parent 5)))\n")
+        );
+        write_file(
+            uc,
+            concat("(def io-th2 () -> i64 !io (progn (print \"IO-TH2-RAN\") 8))\n", "(def main-t () -> i64 !io (+ (apply-it io-th) (apply-it io-th2)))\n")
+        );
+        write_file(up, "(def main-p () -> i64 (apply-it io-th))\n");
+        write_file(
+            us,
+            concat("(def wk2 (parent) (!io !actors) (progn (print \"WK2-RAN\") (send parent 6)))\n", "(def main-s () (!io !actors) (let ((a (spawn wk (list (self)))) (va (recv-match (x x))) (b (spawn wk2 (list (self)))) (vb (recv-match (y y)))) (+ va vb)))\n")
+        );
+        write_file(ok_man, concat(ua, "\n", ub, "\n", uc, "\n"));
+        write_file(pure_man, concat(ua, "\n", ub, "\n", up, "\n"));
+        write_file(sp_man, concat(ub, "\n", us, "\n"));
+        let link = (|man, elf, cdir| {
+            vec![
+                linker_bin,
+                "--manifest",
+                man,
+                "--out-elf",
+                elf,
+                "--compiler",
+                comp,
+                "--cache-dir",
+                cdir,
+                "--workers",
+                "1"
+            ]
+        });
+        let ok_elf = xat_path_join(xd, "ok_elf");
+        let sp_elf = xat_path_join(xd, "sp_elf");
+        let e1 = xat_expect_ok_tokens(link(ok_man, ok_elf, xat_path_join(xd, "c1")), vec!["Built"], "Phase16C-xao-targ-link");
+        let e2 = if al_truthy(e1) {
+            e1
+        } else {
+            xat_expect_ok_tokens(vec![ok_elf, "--call", "main-t"], vec!["IO-TH-RAN", "IO-TH2-RAN", "15"], "Phase16C-xao-targ-run")
+        };
+        let e3 = if al_truthy(e2) {
+            e2
+        } else {
+            xat_expect_fail_tokens(link(pure_man, xat_path_join(xd, "pure_elf"), xat_path_join(xd, "c2")), vec!["Capability error", "requires !io"], "Phase16C-xao-targ-pure-rej")
+        };
+        let e4 = if al_truthy(e3) {
+            e3
+        } else {
+            xat_expect_ok_tokens(link(sp_man, sp_elf, xat_path_join(xd, "c3")), vec!["Built"], "Phase16C-xao-spawn-link")
+        };
+        let e5 = if al_truthy(e4) {
+            e4
+        } else {
+            xat_expect_ok_tokens(vec![sp_elf, "--call", "main-s"], vec!["WK-RAN", "WK2-RAN", "11"], "Phase16C-xao-spawn-run")
+        };
+        if al_truthy(e5) {
+            e5
+        } else {
+            sys_mkdir(np);
+            sys_exec(vec!["/bin/chmod", "000", np], "");
+            let probe = sys_exec(vec!["/bin/sh", "-c", "ls -- \"$1\" >/dev/null 2>&1", "_", np], "");
+            let res = if (head(probe) == 0) {
+                None
+            } else {
+                sys_exec(link(ok_man, xat_path_join(xd, "np_elf"), np), "")
+            };
+            let comb = (if res.is_none() { "" } else { concat(head(tail(res)), nth(2, res)) });
+            sys_exec(vec!["/bin/chmod", "700", np], "");
+            if res.is_none() {
+                None
+            } else if (head(res) == 0) {
+                "Phase16C-xao-noperm-cache: link into an unsearchable --cache-dir succeeded"
+            } else if ((string_find(comb, "Cannot access XAO cache directory", 0) < 0) ||
+                (string_find(comb, "Backtrace", 0) >= 0)) {
+                concat("Phase16C-xao-noperm-cache: expected a clean cache-access diagnostic, got: ", xat_trunc(comb, 200))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Phase 17C: verify pure-by-default `!caps`/`!dyn` builds, 23 static capability/purity/escape rejects, and cross-module XAO capability checks.
 // !caps: (!fs !exec)
 pub fn xat_check_p16c(cli_bin: Val, comp: Val, linker_bin: Val, td: Val) -> Val {
@@ -14601,7 +14702,12 @@ pub fn xat_check_p16c(cli_bin: Val, comp: Val, linker_bin: Val, td: Val) -> Val 
                     if (!erej.is_none()) {
                         erej
                     } else {
-                        xat_check_p16c_xao(linker_bin, comp, td)
+                        let ex = xat_check_p16c_xao(linker_bin, comp, td);
+                        if (!ex.is_none()) {
+                            ex
+                        } else {
+                            xat_check_p16c_xao_targ(linker_bin, comp, td)
+                        }
                     }
                 }
             }

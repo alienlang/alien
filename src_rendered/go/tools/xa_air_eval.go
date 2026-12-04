@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 441 fns, 0 structs | 27 effectful]
+// [Alien pure view (go) | 467 fns, 0 structs | 27 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1793,14 +1793,14 @@ func xaireReifyMemLoop(mode AlSym, v any, stk XaaeAnyList, mem XaaeMemMap) any {
 				)
 			}
 		} else if mapp(v) {
-			ks := mapKeys(v)
-			if (ks == nil) {
+			kvs := xaireMapPlainPairs(v)
+			if (kvs == nil) {
 				return xaireReifyMemLoop(alSym("ret"), map[any]any{}, stk, mem)
 			} else {
 				return xaireReifyMemLoop(
 					alSym("enter"),
-					alHead(ks),
-					alCons([]any{alSym("map-kvs"), alTail(ks), v, alSym("key"), alHead(ks), nil}, stk),
+					alHead(alHead(kvs)),
+					alCons([]any{alSym("map-kvs"), alTail(kvs), nil, alSym("key"), alTail(alHead(kvs)), nil}, stk),
 					mem,
 				)
 			}
@@ -1848,27 +1848,26 @@ func xaireReifyMemLoop(mode AlSym, v any, stk XaaeAnyList, mem XaaeMemMap) any {
 		} else if alEq(ftag, alSym("list-tail")) {
 			return xaireReifyMemLoop(alSym("ret"), xaireRtAppendPrefix(nth(1, fr), v), rest, mem)
 		} else {
-			remKs := nth(1, fr)
-			origM := nth(2, fr)
+			remKvs := nth(1, fr)
 			phase := nth(3, fr)
 			slot := nth(4, fr)
 			rpairs := nth(5, fr)
 			if alEq(phase, alSym("key")) {
 				return xaireReifyMemLoop(
 					alSym("enter"),
-					alGet(origM, slot),
-					alCons([]any{alSym("map-kvs"), remKs, origM, alSym("val"), v, rpairs}, rest),
+					slot,
+					alCons([]any{alSym("map-kvs"), remKvs, nil, alSym("val"), v, rpairs}, rest),
 					mem,
 				)
 			} else {
 				np := alCons(alCons(slot, v), rpairs)
-				if (remKs == nil) {
-					return xaireReifyMemLoop(alSym("ret"), mapFromPairs(reverse(np)), rest, mem)
+				if (remKvs == nil) {
+					return xaireReifyMemLoop(alSym("ret"), xaireMapFromReified(np, map[any]any{}), rest, mem)
 				} else {
 					return xaireReifyMemLoop(
 						alSym("enter"),
-						alHead(remKs),
-						alCons([]any{alSym("map-kvs"), alTail(remKs), origM, alSym("key"), alHead(remKs), np}, rest),
+						alHead(alHead(remKvs)),
+						alCons([]any{alSym("map-kvs"), alTail(remKvs), nil, alSym("key"), alTail(alHead(remKvs)), np}, rest),
 						mem,
 					)
 				}
@@ -1877,9 +1876,309 @@ func xaireReifyMemLoop(mode AlSym, v any, stk XaaeAnyList, mem XaaeMemMap) any {
 	}
 }
 
+// Host map of reified (key . value) entries; a key containing NaN gets its own entry with its value kept in the map's
+// registry (as xaire-map-put-key does), so displaying the reified map still shows it.
+func xaireMapFromReified(ps XaaePairList[any, any], m XaaeEnvMap) XaaeEnvMap {
+	if (ps == nil) {
+		return m
+	} else {
+		k := alHead(alHead(ps))
+		v := alTail(alHead(ps))
+		return xaireMapFromReified(
+			alTail(ps),
+			func() any { if alEqual(k, k) { return alPut(m, k, v) }; return alPut(alPut(m, k, xaireMkvTag), xaireNanregKey(), alCons([]any{xaireMkvTag, k, v, k}, xaireMapNanreg(m))) }(),
+		)
+	}
+}
+
 // Converts AIR-L heap hrefs (pairs, vecs, raw structs, boxed f64, BigInt) and arena wrappers into host values iteratively.
 func xaireReifyMemVal(v any, mem XaaeMemMap) any {
 	return xaireReifyMemLoop(alSym("enter"), v, nil, mem)
+}
+
+// Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href or an arena wrapper through
+// pairs, vectors or maps; such keys need a canonical form because host `equal` would compare their addresses/generations.
+func xaireKeyCanonLoop(wl XaaeAnyList, top bool) bool {
+	if (wl == nil) {
+		return nil
+	} else {
+		v := alHead(wl)
+		rem := alTail(wl)
+		if alTruthy(xaireTagHeadP(v, alSym("xaire-href"))) {
+			return true
+		} else if alTruthy(xaireTagHeadP(v, alSym("xaire-aobj"))) {
+			if alTruthy(top) {
+				return xaireKeyCanonLoop(alCons(nth(2, v), rem), nil)
+			} else {
+				return true
+			}
+		} else if (pairp(v) && (!alTruthy(xaireRawP(v))) && (!alTruthy(xaireSpecialValP(v)))) {
+			return xaireKeyCanonLoop(alCons(alHead(v), alCons(alTail(v), rem)), nil)
+		} else if vecp(v) {
+			return xaireKeyCanonLoop(append(xaireVecToList(v), rem), nil)
+		} else if mapp(v) {
+			return xaireKeyCanonLoop(xairePushMapWl(mapKeys(v), v, rem), nil)
+		} else {
+			return xaireKeyCanonLoop(rem, nil)
+		}
+	}
+}
+
+// Canonical host map key: a key reaching AIR-L heap hrefs (raw structs, pairs, vecs, boxed f64, BigInt) is reified to a
+// host value, so lookups use the same structural `equal` (and map-keys the same order) as native code and alien-eval
+// instead of the virtual address of one particular copy; other keys are used as-is.
+func xaireMapKey(dk any, mem XaaeMemMap) any {
+	if ((!(mem == nil)) && alTruthy(xaireKeyCanonLoop([]any{dk}, true))) {
+		return xaireReifyMemVal(dk, mem)
+	} else {
+		return dk
+	}
+}
+
+// Unforgeable private tag of a map entry stored under a canonical key: #(tag original-key value), or
+// #(tag original-key value canonical-key) for an entry whose key contains NaN (see xaire-map-put-key).
+func xaireMkvTag(x any) any {
+	return x
+}
+
+// True when a stored map value is a canonical-key entry box.
+func xaireMkvP(v any) bool {
+	return (vecp(v) && (alLen(v) >= 3) && (alLen(v) <= 4) && alEq(alAt(v, 0), xaireMkvTag))
+}
+
+// Stored map value -> program value (unboxing a canonical-key entry).
+func xaireMkvVal(v any) any {
+	if alTruthy(xaireMkvP(v)) {
+		return alAt(v, 2)
+	} else {
+		return v
+	}
+}
+
+// Stored map key/value -> the key object the program inserted (raw-struct hrefs stay usable by accessors).
+func xaireMkvKey(k any, v any) any {
+	if alTruthy(xaireMkvP(v)) {
+		return alAt(v, 1)
+	} else {
+		return k
+	}
+}
+
+// Host key of a map's NaN-key registry: it holds a private host closure, so no program key is ever equal to it.
+func xaireNanregKey() any {
+	return []any{xaireMkvTag, alSym("nanreg")}
+}
+
+// True for the registry key in a host key list.
+func xaireNanregKeyP(k any) bool {
+	return (vecp(k) && (alLen(k) == 2) && alEq(alAt(k, 0), xaireMkvTag))
+}
+
+// The NaN-key entry boxes #(tag original-key value canonical-key) of a host map (nil when it has none).
+func xaireMapNanreg(m XaaeEnvMap) XaaeAnyList {
+	return alMapGetOr(m, xaireNanregKey(), nil)
+}
+
+// Insert KEY -> VAL with structural key semantics. A key needing canonicalization is stored under its reified form with
+// the value boxed together with the original key object, so map-keys returns what the program put. A key containing
+// NaN never equals itself, so (exactly as natively) each such put adds an entry that no get/has/del can find; its host
+// entry only orders it among the keys, and its data lives in the map's registry, matched back by xaire-map-entries.
+func xaireMapPutKey(m XaaeEnvMap, k any, v any, mem XaaeMemMap) XaaeEnvMap {
+	ck := xaireMapKey(k, mem)
+	if (!(alEqual(ck, ck))) {
+		return alPut(alPut(m, ck, xaireMkvTag), xaireNanregKey(), alCons([]any{xaireMkvTag, k, v, ck}, xaireMapNanreg(m)))
+	} else if alEq(ck, k) {
+		return alPut(m, k, v)
+	} else {
+		return alPut(m, ck, []any{xaireMkvTag, k, v})
+	}
+}
+
+// Look up KEY with structural key semantics, unboxing canonical-key entries (nil when absent).
+func xaireMapGetKey(m XaaeEnvMap, k any, mem XaaeMemMap) any {
+	return xaireMkvVal(alGet(m, xaireMapKey(k, mem)))
+}
+
+// Number of program entries of a host map (the NaN-key registry is not one).
+func xaireMapCount(m XaaeEnvMap) int64 {
+	if alHas(m, xaireNanregKey()) {
+		return (alLen(m) - 1)
+	} else {
+		return alLen(m)
+	}
+}
+
+// Merge two host maps like map-merge: NaN-key entries never collide, so both registries survive.
+func xaireMapMerge(a XaaeEnvMap, b XaaeEnvMap) XaaeEnvMap {
+	ra := xaireMapNanreg(a)
+	rb := xaireMapNanreg(b)
+	m := mapMerge(a, b)
+	if ((ra == nil) || (rb == nil)) {
+		return m
+	} else {
+		return alPut(m, xaireNanregKey(), append(rb, ra))
+	}
+}
+
+// Element-wise equality of two f64-vec or f32-vec values treating two NaNs as equal.
+func xaireFvecNanEqP(a any, b any, i int64, n int64, isF32 bool) bool {
+	if (i >= n) {
+		return true
+	} else {
+		x := func() any { if alTruthy(isF32) { return alVecRef(a, i) }; return alVecRef(a, i) }()
+		y := func() any { if alTruthy(isF32) { return alVecRef(b, i) }; return alVecRef(b, i) }()
+		if ((alTruthy(xaireF64NanP(x)) && alTruthy(xaireF64NanP(y))) || alEqual(x, y)) {
+			return xaireFvecNanEqP(a, b, (i + 1), n, isF32)
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Structural equality treating two NaNs as equal (worklist of pairs), used to match a NaN host key to its registry box.
+func xaireNanEqualWl(wl XaaePairList[any, any]) bool {
+	if (wl == nil) {
+		return true
+	} else {
+		a := alHead(alHead(wl))
+		b := alTail(alHead(wl))
+		rem := alTail(wl)
+		if (f64p(a) && f64p(b)) {
+			if ((alTruthy(xaireF64NanP(a)) && alTruthy(xaireF64NanP(b))) || alEqual(a, b)) {
+				return xaireNanEqualWl(rem)
+			} else {
+				panic("non-exhaustive")
+			}
+		} else if (pairp(a) && pairp(b)) {
+			return xaireNanEqualWl(alCons(alCons(alHead(a), alHead(b)), alCons(alCons(alTail(a), alTail(b)), rem)))
+		} else if (vecp(a) && vecp(b)) {
+			if (alLen(a) == alLen(b)) {
+				return xaireNanEqualWl(xairePushZipWl(xaireVecToList(a), xaireVecToList(b), rem))
+			} else {
+				panic("non-exhaustive")
+			}
+		} else if (mapp(a) && mapp(b)) {
+			if (xaireMapCount(a) == xaireMapCount(b)) {
+				return xaireNanEqualWl(xairePushZipWl(xaireMapPlainPairs(a), xaireMapPlainPairs(b), rem))
+			} else {
+				panic("non-exhaustive")
+			}
+		} else if (f64Vecp(a) && f64Vecp(b)) {
+			if ((alLen(a) == alLen(b)) && alTruthy(xaireFvecNanEqP(a, b, 0, alLen(a), nil))) {
+				return xaireNanEqualWl(rem)
+			} else {
+				panic("non-exhaustive")
+			}
+		} else if (f32Vecp(a) && f32Vecp(b)) {
+			if ((alLen(a) == alLen(b)) && alTruthy(xaireFvecNanEqP(a, b, 0, alLen(a), true))) {
+				return xaireNanEqualWl(rem)
+			} else {
+				panic("non-exhaustive")
+			}
+		} else if alEqual(a, b) {
+			return xaireNanEqualWl(rem)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Remove and return the first registry box whose canonical key matches CK up to NaN: (values box rest-of-registry).
+func xaireNanregTake(reg XaaeAnyList, ck any, acc XaaeAnyList) any {
+	if (reg == nil) {
+		return alValues(nil, reverse(acc))
+	} else if alTruthy(xaireNanEqualWl([]any{alCons(alAt(alHead(reg), 3), ck)})) {
+		return alValues(alHead(reg), append(reverse(acc), alTail(reg)))
+	} else {
+		return xaireNanregTake(alTail(reg), ck, alCons(alHead(reg), acc))
+	}
+}
+
+// (host-key . stored-value) entries of a host map in its (canonical, native-matching) key order, without the registry;
+// each NaN key takes one matching registry box (entries with equal-up-to-NaN keys are indistinguishable natively).
+func xaireMapEntriesLoop(ks XaaeAnyList, m XaaeEnvMap, reg XaaeAnyList, acc XaaePairList[any, any]) XaaePairList[any, any] {
+	if (ks == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaireNanregKeyP(alHead(ks))) {
+		return xaireMapEntriesLoop(alTail(ks), m, reg, acc)
+	} else if alEqual(alHead(ks), alHead(ks)) {
+		return xaireMapEntriesLoop(alTail(ks), m, reg, alCons(alCons(alHead(ks), alGet(m, alHead(ks))), acc))
+	} else {
+		box, reg1 := xaireNanregTake(reg, alHead(ks), nil)
+		return xaireMapEntriesLoop(alTail(ks), m, reg1, alCons(alCons(alHead(ks), box), acc))
+	}
+}
+
+// All program entries of a host map as (host-key . stored-value), in key order.
+func xaireMapEntries(m XaaeEnvMap) XaaePairList[any, any] {
+	return xaireMapEntriesLoop(mapKeys(m), m, xaireMapNanreg(m), nil)
+}
+
+// Original key objects of a host map in its (canonical, native-matching) key order.
+func xaireMapOrigKeys(m XaaeEnvMap) XaaeAnyList {
+	return xaireEntriesOrigKeys(xaireMapEntries(m), nil)
+}
+
+// Original key objects of host-map entries.
+func xaireEntriesOrigKeys(es XaaePairList[any, any], acc XaaeAnyList) XaaeAnyList {
+	if (es == nil) {
+		return reverse(acc)
+	} else {
+		return xaireEntriesOrigKeys(
+			alTail(es),
+			alCons(xaireMkvKey(alHead(alHead(es)), alTail(alHead(es))), acc),
+		)
+	}
+}
+
+// True when any stored value of the map is a canonical-key entry box.
+func xaireMapHasMkvP(ks XaaeAnyList, m XaaeEnvMap) bool {
+	if (ks == nil) {
+		return nil
+	} else if alTruthy(xaireMkvP(alGet(m, alHead(ks)))) {
+		return true
+	} else {
+		return xaireMapHasMkvP(alTail(ks), m)
+	}
+}
+
+// Rebuild a host map with canonical-key entry boxes replaced by their values and no registry (for printing, equality
+// and reification, where the canonical key prints and compares exactly like the original object).
+func xaireMapPlain(m XaaeEnvMap) XaaeEnvMap {
+	if ((!(alHas(m, xaireNanregKey()))) && (!(alTruthy(xaireMapHasMkvP(mapKeys(m), m))))) {
+		return m
+	} else {
+		return xairePlainFromEntries(xaireMapEntries(m), map[any]any{})
+	}
+}
+
+// Host map of (host-key -> program-value) from entries (a NaN key is re-added as its own entry, as natively).
+func xairePlainFromEntries(es XaaePairList[any, any], acc XaaeEnvMap) XaaeEnvMap {
+	if (es == nil) {
+		return acc
+	} else {
+		return xairePlainFromEntries(
+			alTail(es),
+			alPut(acc, alHead(alHead(es)), xaireMkvVal(alTail(alHead(es)))),
+		)
+	}
+}
+
+// (canonical-key . program-value) pairs of a host map in key order, unboxing canonical-key entries.
+func xaireMapPlainPairs(m XaaeEnvMap) XaaePairList[any, any] {
+	return xaireEntriesPlainPairs(xaireMapEntries(m), nil)
+}
+
+// (host-key . program-value) pairs of host-map entries.
+func xaireEntriesPlainPairs(es XaaePairList[any, any], acc XaaePairList[any, any]) XaaePairList[any, any] {
+	if (es == nil) {
+		return reverse(acc)
+	} else {
+		return xaireEntriesPlainPairs(
+			alTail(es),
+			alCons(alCons(alHead(alHead(es)), xaireMkvVal(alTail(alHead(es)))), acc),
+		)
+	}
 }
 
 // Reifies a list of return values from virtual memory before finalizing interpreter output.
@@ -2064,10 +2363,10 @@ func xaireDeepEqualWl(wl XaaePairList[any, any], deadGens XaaeGenSet, mem XaaeMe
 					return true, nil
 				}
 			} else if (mapp(dx) && mapp(dy)) {
-				if (!(alLen(dx) == alLen(dy))) {
+				if (!(xaireMapCount(dx) == xaireMapCount(dy))) {
 					return true, nil
 				} else {
-					okm, nwl := xairePushMapCmpWl(mapKeys(dx), dx, dy, rem)
+					okm, nwl := xairePushMapCmpWl(mapKeys(xaireMapPlain(dx)), xaireMapPlain(dx), xaireMapPlain(dy), rem)
 					if (okm == nil) {
 						return true, nil
 					} else {
@@ -2538,7 +2837,7 @@ func xaireFmtLoop(stk XaaeFmtStk, out XaaeStrList) string {
 			if (ks == nil) {
 				return xaireFmtLoop(rem, alCons("#{}", out))
 			} else {
-				kvs := xaireEvacMapPairs(ks, item, nil)
+				kvs := xaireMapPlainPairs(item)
 				return xaireFmtLoop(xairePushMapFmtRev(reverse(kvs), alCons(alCons(0, "}"), rem)), alCons("#{", out))
 			}
 		} else if f64p(item) {
@@ -2957,7 +3256,7 @@ func xaireValLen(v any, deadGens XaaeGenSet) any {
 	} else if stringp(dv) {
 		return alValues(true, alLen(dv))
 	} else if mapp(dv) {
-		return alValues(true, alLen(dv))
+		return alValues(true, xaireMapCount(dv))
 	} else if f64Vecp(dv) {
 		return alValues(true, alLen(dv))
 	} else if f32Vecp(dv) {
@@ -6397,7 +6696,7 @@ func xaireRtSequence(rname string, vals XaaeAnyList, dgen XaaeGenSet, mem XaaeMe
 				} else if alTruthy(slicep(v)) {
 					return true, []any{alLen(v)}
 				} else if mapp(v) {
-					return true, []any{alLen(v)}
+					return true, []any{xaireMapCount(v)}
 				} else if (hkm == 168) {
 					return xaireCallRt("rt_b_map_len", vals, st)
 				} else if ((hkm == 56) || (hkm == 88) || (hkm == 136) || (hkm == 184) || (hkm == 248)) {
@@ -6605,7 +6904,7 @@ func xaireRtMapOp(rname string, vals XaaeAnyList, dgen XaaeGenSet, agen XaaeIntM
 		} else if (!mapp(m)) {
 			return alValues(nil, []any{alSym("trap"), "type", "Expected map\n"})
 		} else if alTruthy(keysP) {
-			return alValues(true, []any{xaireWrapArena(mapKeys(m), astk)})
+			return alValues(true, []any{xaireWrapArena(xaireMapOrigKeys(m), astk)})
 		} else {
 			ok2, k := xaireDerefMem(nth(1, vals), dgen, mem)
 			if (ok2 == nil) {
@@ -6614,12 +6913,12 @@ func xaireRtMapOp(rname string, vals XaaeAnyList, dgen XaaeGenSet, agen XaaeIntM
 				if (!mapp(k)) {
 					return alValues(nil, []any{alSym("trap"), "type", "Expected map\n"})
 				} else {
-					return alValues(true, []any{xaireWrapArena(mapMerge(m, k), astk)})
+					return alValues(true, []any{xaireWrapArena(xaireMapMerge(m, k), astk)})
 				}
 			} else {
 				ok3, err := xaireCheckNoDeadWl([]any{nth(1, vals)}, dgen, agen)
 				if alTruthy(ok3) {
-					return alValues(true, []any{xaireWrapArena(alDel(m, k), astk)})
+					return alValues(true, []any{xaireWrapArena(alDel(m, xaireMapKey(k, mem)), astk)})
 				} else {
 					return alValues(nil, err)
 				}
@@ -6648,7 +6947,7 @@ func xaireRtMapPairs(xs any, m XaaeEnvMap, dgen XaaeGenSet, agen XaaeIntMap, mem
 			} else {
 				okk, key := xaireDerefMem(alHead(entry), dgen, mem)
 				if alTruthy(okk) {
-					return xaireRtMapPairs(alTail(v), alPut(m, key, alTail(entry)), dgen, agen, mem, astk)
+					return xaireRtMapPairs(alTail(v), xaireMapPutKey(m, key, alTail(entry), mem), dgen, agen, mem, astk)
 				} else {
 					return alValues(nil, key)
 				}
@@ -6897,7 +7196,7 @@ func xaireReifySexpLoop(mode AlSym, v any, stk XaaeAnyList, hasRaw bool, mem Xaa
 			if (okm == nil) {
 				return alValues(nil, err, nil)
 			} else {
-				return xaireReifySexpLoop(alSym("ret"), dv, stk, hasRaw, mem, dgen, agen)
+				return xaireReifySexpLoop(alSym("ret"), xaireMapPlain(dv), stk, hasRaw, mem, dgen, agen)
 			}
 		} else {
 			return xaireReifySexpLoop(alSym("ret"), dv, stk, hasRaw, mem, dgen, agen)
@@ -7972,7 +8271,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 			if (okm == nil) {
 				return alValues(nil, dm)
 			} else if mapp(dm) {
-				return alValues(true, []any{alLen(dm)})
+				return alValues(true, []any{xaireMapCount(dm)})
 			} else if (alTruthy(xaireTagHeadP(dm, alSym("xaire-href"))) && (nth(2, dm) == 5)) {
 				addr := nth(1, dm)
 				kind := xaireHrefHdrKind(addr, mem)
@@ -8005,7 +8304,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 					} else if (!mapp(dm)) {
 						return alValues(nil, []any{alSym("trap"), "type", alCat(rname, " expects map")})
 					} else {
-						return alValues(true, []any{alGet(dm, dk)})
+						return alValues(true, []any{xaireMapGetKey(dm, dk, mem)})
 					}
 				}
 			}
@@ -8030,7 +8329,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 					if (okd2 == nil) {
 						return alValues(nil, dk)
 					} else {
-						return alValues(true, []any{func() any { if alHas(dm, dk) { return true }; return nil }()})
+						return alValues(true, []any{func() any { if alHas(dm, xaireMapKey(dk, mem)) { return true }; return nil }()})
 					}
 				}
 			}
@@ -8053,7 +8352,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 					} else if (!mapp(dm)) {
 						return alValues(nil, []any{alSym("trap"), "type", alCat(rname, " expects map")})
 					} else {
-						return alValues(true, []any{xaireWrapArena(alPut(dm, dk, nth(2, vals)), astk)})
+						return alValues(true, []any{xaireWrapArena(xaireMapPutKey(dm, dk, nth(2, vals), mem), astk)})
 					}
 				}
 			}
@@ -8117,7 +8416,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 				if (oks == nil) {
 					return alValues(nil, rinfo)
 				} else {
-					return alValues(true, []any{alGet(dm, alSub(nth(0, rinfo), nth(1, rinfo), nth(2, rinfo)))})
+					return alValues(true, []any{xaireMkvVal(alGet(dm, alSub(nth(0, rinfo), nth(1, rinfo), nth(2, rinfo))))})
 				}
 			}
 		} else {
@@ -8156,7 +8455,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 					if (ok2 == nil) {
 						return alValues(nil, dk)
 					} else {
-						return alValues(true, []any{xaireWrapArena(alPut(coll, dk, nth(2, vals)), astk)})
+						return alValues(true, []any{xaireWrapArena(xaireMapPutKey(coll, dk, nth(2, vals), mem), astk)})
 					}
 				}
 			} else if vecp(coll) {
@@ -8610,9 +8909,9 @@ func xaireHostLoadShortcut(op string, mty any, base any, off any, dgen XaaeGenSe
 		} else if (stringp(dv) && alEqual(mty, "i64") && (off >= 14) && ((off - 14) < alLen(dv))) {
 			return true, xaireMkI64(xaireStrWord(dv, (off - 14), 0, 1, 0))
 		} else if (mapp(dv) && (off == 3)) {
-			return true, xaireMkI64(alLen(dv))
+			return true, xaireMkI64(xaireMapCount(dv))
 		} else if (mapp(dv) && (off == 11)) {
-			if (alLen(dv) == 0) {
+			if (xaireMapCount(dv) == 0) {
 				return true, nil
 			} else {
 				return true, []any{alSym("xaire-hamt-fallback")}
@@ -12029,7 +12328,16 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 						} else if (!mapp(dm)) {
 							return alValues(nil, []any{alSym("trap"), "type", "h.map.get expects map"})
 						} else {
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{alGet(dm, dk)}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(
+	dsts,
+	[]any{xaireMapGetKey(dm, dk, mem)},
+	env,
+	facts,
+	chkf,
+	dgen,
+	mem,
+	nth(1, fn),
+)
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -12062,7 +12370,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 						} else if (!mapp(dm)) {
 							return alValues(nil, []any{alSym("trap"), "type", alCat(op, " expects map")})
 						} else {
-							res := xaireWrapArena(alPut(dm, dk, nth(2, vals)), astk)
+							res := xaireWrapArena(xaireMapPutKey(dm, dk, nth(2, vals), mem), astk)
 							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
