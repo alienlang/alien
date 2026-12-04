@@ -363,7 +363,7 @@
                (if (not (eq (car tr) 'ok))
                  tr
                  (list 'ok (bytes-concat (reverse parts)) (nth 1 tr)))))
-            ((fx> (fx+ total sz) max-body)
+            ((fx> sz (fx- max-body total))
              (cons 'err "chunked body too large"))
             (t
              (let ((br (read-exact-body fd buf1 sz timeout-ms)))
@@ -434,7 +434,7 @@
 
   ;; Sanitize a header token or value string by removing any CR or LF bytes.
   (def- sanitize-hdr-str ((s str)) -> str
-    (if (and (fx< (bytes-find-byte s 13 0) 0) (fx< (bytes-find-byte s 10 0) 0))
+    (if (and (fx< (bytes-find-byte s 0 13) 0) (fx< (bytes-find-byte s 0 10) 0))
       s
       (strip-crlf-loop s 0 (len s) nil)))
 
