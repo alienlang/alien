@@ -630,10 +630,15 @@
                 (rr (sh/shape-reduce first-sh ax nil)))
            (if (not (eq (car rr) 'ok))
              (cons 'err (cons (cat "ml-run!: concat shape error: " (cdr rr)) st))
-             (let* ((inner (car (cdr (cdr (cdr (cdr (cdr rr)))))))
-                    (out-n (ten/tensor-numel tn))
-                    (out-st (sh/shape-contiguous-strides (ten/tensor-shape tn))))
-               (cons 'ok (lower-concat-loop ins in-refs ax 0 inner out-n out-st nil st))))))
+             (let ((inner (at rr 5)))
+               (if (and (pairp (cdr ins)) (null (cddr ins)))
+                 ;; One CPU copy, with no padded outputs or mask. In particular this is the KV append path.
+                 (cons 'ok (emit-op st (cat "CONCAT2 " (car in-refs) " " (cadr in-refs) " " (str (at rr 3)) " "
+                                           (str (* (at rr 4) inner)) " "
+                                           (str (* (list-nth-i64 (ten/tensor-shape (cadr ins)) ax) inner)))))
+                 (let* ((out-n (ten/tensor-numel tn))
+                        (out-st (sh/shape-contiguous-strides (ten/tensor-shape tn))))
+                   (cons 'ok (lower-concat-loop ins in-refs ax 0 inner out-n out-st nil st))))))))
         ((eq op 'tril-mask)
          (let* ((rf-ninf (format-fill-scalar dt (num/f64-ninf)))
                 (rf-zero (format-fill-scalar dt 0.0)))

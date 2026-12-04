@@ -363,37 +363,24 @@
                   (num/hash120-eq taga tagb))))
           (t (attrs-eq-p na nb))))))
 
-  ;; Registers (tid -> x) in id->node, raising an error on any 120-bit hash collision.
-  (def- register-node ((id->node any) (tid Id120) (x ten/Tensor)) -> any
-    (if (has id->node tid)
-      (if (shallow-node-eq-p (get id->node tid) x)
-        id->node
-        (error "autograd: 120-bit tensor ID hash collision detected"))
-      (put id->node tid x)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Phase 1: Deterministic DFS post-order topological sort (O(V+E))
-  ;; ---------------------------------------------------------------------------
-
-  ;; Traverses a list of input Tensors during Phase 1 DFS.
+  ;; Visits every input in DFS order. The map is both the visited set and the collision witness.
   (def- topo-visit-list ((ts (list ten/Tensor)) (trace-tag Id120) (leaf-id-set any)
-                         (visited any) (id->node any) (topo-rev (list ten/Tensor))) -> any
+                         (id->node any) (topo-rev (list ten/Tensor))) -> (pair any (list ten/Tensor))
     (if (null ts)
-      (list visited id->node topo-rev)
-      (let* ((res (topo-visit (car ts) trace-tag leaf-id-set visited id->node topo-rev))
-             (v1 (car res))
-             (m1 (car (cdr res)))
-             (tr1 (car (cdr (cdr res)))))
-        (topo-visit-list (cdr ts) trace-tag leaf-id-set v1 m1 tr1))))
+      (cons id->node topo-rev)
+      (let ((res (topo-visit (car ts) trace-tag leaf-id-set id->node topo-rev)))
+        (topo-visit-list (cdr ts) trace-tag leaf-id-set (car res) (cdr res)))))
 
-  ;; Visits a single Tensor node in DFS post-order, enforcing foreign TagLeaf and collision checks.
+  ;; Visits a node once and checks its shallow structure on every repeated ID.
   (def- topo-visit ((x ten/Tensor) (trace-tag Id120) (leaf-id-set any)
-                    (visited any) (id->node any) (topo-rev (list ten/Tensor))) -> any
+                    (id->node any) (topo-rev (list ten/Tensor))) -> (pair any (list ten/Tensor))
     (let* ((tid (ten/tensor-id x))
-           (id->node1 (register-node id->node tid x)))
-      (if (has visited tid)
-        (list visited id->node1 topo-rev)
-        (let* ((visited1 (put visited tid t))
+           (seen (get-or id->node tid nil)))
+      (if (not (null seen))
+        (if (shallow-node-eq-p seen x)
+          (cons id->node topo-rev)
+          (error "autograd: 120-bit tensor ID hash collision detected"))
+        (let* ((id->node1 (put id->node tid x))
                (node (ten/tensor-node x)))
           (cond
             ((and (pairp node) (eq (car node) 'tag-leaf))
@@ -401,22 +388,15 @@
                     (tag (car (cdr (cdr (cdr node))))))
                (if (num/hash120-eq tag trace-tag)
                  (if (has leaf-id-set tid)
-                   (list visited1 id->node1 (cons x topo-rev))
+                   (cons id->node1 (cons x topo-rev))
                    (error "autograd: foreign TagLeaf sharing trace-tag encountered (use distinct :tag for nested AD)"))
-                 (let* ((res (topo-visit primal trace-tag leaf-id-set visited1 id->node1 topo-rev))
-                        (v2 (car res))
-                        (m2 (car (cdr res)))
-                        (tr2 (car (cdr (cdr res)))))
-                   (list v2 m2 (cons x tr2))))))
+                 (let ((res (topo-visit primal trace-tag leaf-id-set id->node1 topo-rev)))
+                   (cons (car res) (cons x (cdr res)))))))
             ((and (pairp node) (eq (car node) 'op))
-             (let* ((inputs (car (cdr (cdr node))))
-                    (res (topo-visit-list inputs trace-tag leaf-id-set visited1 id->node1 topo-rev))
-                    (v2 (car res))
-                    (m2 (car (cdr res)))
-                    (tr2 (car (cdr (cdr res)))))
-               (list v2 m2 (cons x tr2))))
+             (let ((res (topo-visit-list (car (cdr (cdr node))) trace-tag leaf-id-set id->node1 topo-rev)))
+               (cons (car res) (cons x (cdr res)))))
             (t
-             (list visited1 id->node1 (cons x topo-rev))))))))
+             (cons id->node1 (cons x topo-rev))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Phase 2: Forward active propagation
@@ -817,8 +797,8 @@
 
   ;; Runs O(V+E) two-phase active-marked reverse-mode AD from scalar loss.
   (def- backward ((loss ten/Tensor) (trace-tag Id120) (leaf-id-set any)) -> any
-    (let* ((topo-res (topo-visit loss trace-tag leaf-id-set (map) (map) '()))
-           (topo-rev (car (cdr (cdr topo-res))))
+    (let* ((topo-res (topo-visit loss trace-tag leaf-id-set (map) '()))
+           (topo-rev (cdr topo-res))
            (topo-fwd (reverse topo-rev))
            (active (mark-active-loop topo-fwd trace-tag leaf-id-set (map)))
            (seed (ten/tensor-ones (ten/tensor-shape loss) (ten/tensor-dtype loss)))
