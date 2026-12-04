@@ -875,6 +875,12 @@
       ((eq family 'bmm)          (cat "cuda_op_bmm_" (str arg1) "_nn"))
       (t "")))
 
+  ;; Returns the reserved "xrtk_" kernel name for ml-run!'s unchecked op kernels, so KERNEL_LIST reuse
+  ;; never picks up a user-loaded (e.g. checked, extra-param) catalog kernel with the same entry name.
+  (def- cuda-op-cache-name ((family sym) (arg1 any) (arg2 any)) -> str
+    (let ((base (cuda-op-entry-name family arg1 arg2)))
+      (if (fx> (len base) 0) (cat "xrtk_" base) "")))
+
   ;; Looks up a CUDA op kernel in LowerState kcache (syncing loaded daemon kernels once per batch).
   (def- cuda-ensure-kernel! ((sess rt/RtSession)
                              (st LowerState)
@@ -882,7 +888,7 @@
                              (family sym)
                              (arg1 any)
                              (arg2 any)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((ename (cuda-op-entry-name family arg1 arg2))
+    (let* ((ename (cuda-op-cache-name family arg1 arg2))
            (st0 (if (lowerstate-kcache-synced st)
                   st
                   (let ((rl (rt/rt-kernel-list sess)))
@@ -895,7 +901,8 @@
         (let ((rk (build-cuda-op-kernel family arg1 arg2)))
           (if (eq (car rk) 'err)
             (cons 'err (cons (cdr rk) st0))
-            (let* ((gir (ir/gir-with-checked (cdr rk) nil))
+            (let* ((gir0 (ir/gir-with-checked (cdr rk) nil))
+                   (gir (if (fx> (len ename) 0) (ir/girkernel-with-name gir0 ename) gir0))
                    (rl (rt/rt-kernel-load-arch sess gir (lowerstate-cuda-arch st0))))
               (if (eq (car rl) 'err)
                 (cons 'err (cons (cdr rl) st0))
@@ -1401,7 +1408,13 @@
                     (use-blk (and fl-red-p (fx>= alen 128) (fx< out-n 256)))
                     (use-warp (and (not use-blk) fl-red-p (fx>= alen 32) (fx< out-n 64)))
                     (rfam (cond (use-blk 'reduce-block) (use-warp 'reduce-warp) (t 'reduce-axis)))
-                    (rk (cuda-ensure-kernel! sess st-w (cat "reduce:" (str rfam) ":" (str rop-sym) ":" work-dt-s) rfam rop-sym work-dt)))
+                    ;; The max kernel writes nothing for an empty axis, which would return the
+                    ;; uninitialized ALLOC buffer; fail like the CPU and pure paths instead, even
+                    ;; when the output is empty too (e.g. shape (0, 0) reduced along axis 1).
+                    (empty-max-p (and (eq rop-sym 'max) (fx<= alen 0)))
+                    (rk (if empty-max-p
+                          (cons 'err (cons "ml-run!: reduce-max on empty axis" st-w))
+                          (cuda-ensure-kernel! sess st-w (cat "reduce:" (str rfam) ":" (str rop-sym) ":" work-dt-s) rfam rop-sym work-dt))))
                (if (eq (car rk) 'err)
                  rk
                  (let* ((kid (car (cdr rk)))

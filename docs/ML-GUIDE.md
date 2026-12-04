@@ -792,6 +792,17 @@ GUIDE_06_OK
 
 Notice `active_handles=0`: no handles existed before the example entered the epoch, and it exports none. `rt/with-ml-epoch` retires non-exported handles created by its body; it does not retire handles from outer epochs. On CUDA, reusable buffers go back to the session's stream-ordered pool.
 
+### 2.5 CUDA Graph Capture and Replay (`exp.ml.cuda_graph`)
+
+`cg-begin!` / `cg-end!` / `cg-run!` / `cg-free!` wrap the daemon's `CGRAPH_*` verbs: work issued between `cg-begin!` and `cg-end!` is recorded (not executed) and replayed by each `cg-run!`. The capture contract:
+
+- Capture runs in CUDA's relaxed mode, so an allocation that misses the session pool may `cuMemAlloc` mid-capture. `cg-end!` returns an opaque graph ID (never reused) and hands the session's scratch pool, plus every buffer freed mid-capture after that pool filled up, to the graph until `cg-free!`.
+- Keep every tensor that is live at `cg-end!` alive until the last replay. Once one of them is freed, `cg-run!` refuses with `ERR_STALE_HANDLE`, so a replay can never write into memory a later tensor reuses.
+- Verbs that would synchronize, read back or free mid-capture are refused with `ERR_INVALID_ARG` and leave the session and the capture healthy: `SYNC`, `DOWNLOAD` / `DOWNLOAD_INLINE`, `CGRAPH_FREE`, `DIST_*`, checked kernel launches, uploads too large to record as memset nodes (over 1 KiB, or over 256 bytes when the size is not a multiple of 4), and `FILL` patterns that would need a host copy. Upload such data before `cg-begin!`.
+- `BATCH_RUN` and `PLAN_RUN` are recorded without their commit synchronization. When a batch, a plan or a fused verb (`TBE_*`, `COPY_INTO`, `GEMM_INTO`, ...) fails mid-capture, the capture may hold part of it, so `cg-end!` discards the graph (`discarded incomplete CUDA Graph capture`) and the session stays usable.
+
+The mock driver in `ext/ml/mock_libcuda.c` models these rules (recorded nodes, replay, and capture invalidation on forbidden calls), and `tests/ml/m9_cgraph_ptx_audit_test.aln` exercises them.
+
 ---
 
 ## Track 3: For Distributed Systems Engineers

@@ -439,6 +439,8 @@ static void rt_plans_free_all(RtState *st);
 static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     if (cli_fd >= 0) close(cli_fd);
     if (srv_fd >= 0) close(srv_fd);
+    /* Slot, NCCL and pool teardown may sync or cuMemFree, which an open capture forbids. */
+    rt_cuda_abandon_capture(st);
     rt_plans_free_all(st);
     for (int i = 1; i < RT_MAX_SLOTS; ++i) {
         if (st->slots[i].in_use) rt_free_slot_idx(st, i);
@@ -821,8 +823,17 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
         return true;
     }
 
-    /* Nonzero 64-bit patterns: fast stream-ordered PTX fill on real CUDA (100% CUDA-Graph-capturable!). */
+    /* Nonzero 64-bit patterns: fast stream-ordered PTX fill on real CUDA (100% CUDA-Graph-capturable!).
+     * The built-in module targets sm_80; when it cannot load, fall back to the paths below. */
+    bool fill_kernel = false;
     if (es == 8 && !st->cu.is_mock) {
+        fill_kernel = rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz);
+        if (!fill_kernel) {
+            errcode[0] = '\0';
+            if (errsz > 0) errbuf[0] = '\0';
+        }
+    }
+    if (fill_kernel) {
         uint64_t u64 = 0;
         memcpy(&u64, elem, 8);
         if (!rt_cuda_fill_u64_async(st, out->dev_ptr, u64, (uint64_t)numel, errcode, errbuf, errsz)) {
@@ -851,6 +862,14 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
             }
         }
         return true;
+    }
+    if (st->cu.is_capturing) {
+        /* The legacy-stream HtoD fallback below would invalidate the capture. */
+        rt_free_slot_idx(st, slot);
+        *out_h = 0;
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "this FILL pattern cannot be captured in a CUDA Graph");
+        return false;
     }
     uint8_t chunk[8192];
     size_t chunk_elems = sizeof(chunk) / es;
@@ -1754,6 +1773,8 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
 
 batch_failed:
     if (st->is_cuda && !did_commit_sync && !st->poisoned && !st->cu.is_capturing) (void)rt_cuda_sync(st);
+    /* The capture may already hold a prefix of the failed batch: never publish it. */
+    rt_cgraph_mark_failed(st);
     for (uint64_t j = 0; j < k; ++j) {
         if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
     }
@@ -1838,6 +1859,11 @@ static bool handle_line(RtState *st, int fd, char *line) {
 
     if (st->poisoned && strcmp(verb, "SHUTDOWN") != 0) {
         send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "session is poisoned");
+        return true;
+    }
+    if (st->cu.is_capturing && rt_cgraph_verb_forbidden(verb)) {
+        send_err(fd, req_id, 0, "ERR_INVALID_ARG",
+                 "verb not allowed during CUDA Graph capture (it would sync, read back, or free)");
         return true;
     }
 
@@ -2139,6 +2165,11 @@ static bool handle_line(RtState *st, int fd, char *line) {
             }
             tmp[i] = (uint8_t)((hi << 4) | lo);
         }
+        if (st->is_cuda && st->cu.is_capturing && !rt_cuda_upload_capturable(expected)) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG",
+                     "upload too large to capture in a CUDA Graph (upload before CGRAPH_BEGIN)");
+            return true;
+        }
         uint64_t h = 0;
         char errbuf[256];
         int slot = rt_alloc_slot_ex(st, dt, numel, false, &h, errbuf, sizeof(errbuf));
@@ -2271,6 +2302,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
         if (__builtin_mul_overflow((size_t)numel, rt_dtype_size(dt), &expected) || len != expected) {
             free(data);
             send_err(fd, req_id, 0, "ERR_INVALID_ARG", "upload byte size mismatch");
+            return true;
+        }
+        if (st->is_cuda && st->cu.is_capturing && !rt_cuda_upload_capturable(len)) {
+            free(data);
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG",
+                     "upload too large to capture in a CUDA Graph (upload before CGRAPH_BEGIN)");
             return true;
         }
         uint64_t h = 0;

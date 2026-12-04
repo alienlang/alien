@@ -388,6 +388,11 @@ typedef struct {
     CudaPoolEntry cu_pool[RT_MAX_POOL];
     int cu_pool_len;
     size_t cu_pool_bytes;
+    /* Buffers freed mid-capture once cu_pool is full: the capture may reference them, so they
+     * join the graph's pinned storage at CGRAPH_END and are released when the capture fails. */
+    CudaPoolEntry *cap_pinned;
+    int n_cap_pinned;
+    int cap_pinned_cap;
     HostPoolEntry host_pool[RT_HOST_POOL_MAX];
     int host_pool_len;
     size_t host_pool_bytes;

@@ -968,7 +968,10 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     }
 
     if (st->is_cuda && st->cu.loaded) {
-        if (rt_cuda_sync(st) != CUDA_SUCCESS) {
+        /* Mid-capture nothing executes and a sync would invalidate the capture, so (like
+         * handle_batch_run_buf) skip it: expired intermediates go to cu_pool, which
+         * CGRAPH_END pins to the graph, so no later allocation can alias them. */
+        if (!st->cu.is_capturing && rt_cuda_sync(st) != CUDA_SUCCESS) {
             failed_at = pl->n_ops;
             strcpy(errcode, "ERR_CUDA");
             strcpy(errbuf, "CUDA plan commit sync failed");
@@ -1019,7 +1022,9 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     return;
 
 plan_failed:
-    if (st->is_cuda && !st->poisoned) (void)rt_cuda_sync(st);
+    if (st->is_cuda && !st->poisoned && !st->cu.is_capturing) (void)rt_cuda_sync(st);
+    /* The capture may already hold a prefix of the failed plan: never publish it. */
+    rt_cgraph_mark_failed(st);
     for (int j = 0; j < pl->n_ops; ++j) {
         if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
     }

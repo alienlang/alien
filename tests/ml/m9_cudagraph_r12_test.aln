@@ -30,7 +30,7 @@
        "static bool capture_invalid, fail_instantiate, fail_sync;\n"
        "static CUresult sync_mock(CUstream s) { assert(s == &stream); return fail_sync ? 1 : 0; }\n"
        "static CUresult begin_mock(CUstream s, CUstreamCaptureMode m) {\n"
-       "  assert(s == &stream && m == CU_STREAM_CAPTURE_MODE_THREAD_LOCAL); return 0;\n"
+       "  assert(s == &stream && m == CU_STREAM_CAPTURE_MODE_RELAXED); return 0;\n"
        "}\n"
        "static CUresult end_mock(CUstream s, CUgraph *g) {\n"
        "  assert(s == &stream); *g = capture_invalid ? NULL : &graph;\n"

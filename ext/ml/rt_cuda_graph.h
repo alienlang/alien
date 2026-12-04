@@ -33,6 +33,21 @@ static void rt_cgraph_mark_failed(RtState *st) {
     if (st->cu.is_capturing) st->cgraphs[st->cu.capturing_gid % RT_MAX_CGRAPHS].n_pinned_pool = -1;
 }
 
+/* True iff an nbytes upload into a fresh (256-byte aligned) slot can be captured as the
+ * stream-ordered memset nodes of rt_cuda_upload_bytes_cap_safe. Larger uploads would need
+ * the legacy-stream cuMemcpyHtoD, which invalidates the capture, so they are refused. */
+static bool rt_cuda_upload_capturable(size_t nbytes) {
+    return nbytes == 0 || ((nbytes % 4) == 0 && nbytes <= 1024) || nbytes <= 256;
+}
+
+/* True iff verb synchronizes or reads back the stream, or frees a graph, which CUDA
+ * forbids mid-capture; such verbs are refused instead of poisoning the session. */
+static bool rt_cgraph_verb_forbidden(const char *verb) {
+    return strcmp(verb, "SYNC") == 0 || strcmp(verb, "DOWNLOAD") == 0 ||
+           strcmp(verb, "DOWNLOAD_INLINE") == 0 || strcmp(verb, "CGRAPH_FREE") == 0 ||
+           strncmp(verb, "DIST_", 5) == 0;
+}
+
 /* Capture constants by value. A synchronous host copy during capture can
  * invalidate the stream; an async copy would retain the caller's temporary. */
 static CUresult rt_cuda_upload_bytes_cap_safe(RtState *st, CUdeviceptr dst,
@@ -72,6 +87,19 @@ static bool rt_cgraph_fail(char *code, char *message, size_t size,
     return false;
 }
 
+/* Hands the buffers freed mid-capture (after cu_pool filled up) back to the allocator once
+ * no graph can replay them. A poisoned session keeps them quarantined until shutdown. */
+static void rt_cgraph_release_cap_pinned(RtState *st) {
+    if (st->poisoned) return;
+    int n = st->n_cap_pinned;
+    CudaPoolEntry *list = st->cap_pinned;
+    st->cap_pinned = NULL;
+    st->n_cap_pinned = 0;
+    st->cap_pinned_cap = 0;
+    for (int i = 0; i < n; ++i) rt_cuda_free_dev(st, list[i].dev_ptr, list[i].alloc_bytes);
+    free(list);
+}
+
 static bool rt_cgraph_begin(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cgraph_supported(st)) {
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "CUDA Graphs require CUDA Driver API support");
@@ -89,7 +117,9 @@ static bool rt_cgraph_begin(RtState *st, char *errcode, char *errbuf, size_t err
     if (rt_cuda_sync(st) != CUDA_SUCCESS) {
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "CUDA sync before graph capture failed");
     }
-    CUresult r = st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    /* RELAXED: a capture-time pool miss must be able to cuMemAlloc (and a built-in module
+     * may load lazily), which the THREAD_LOCAL and GLOBAL modes prohibit as unsafe calls. */
+    CUresult r = st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_RELAXED);
     if (r != CUDA_SUCCESS) {
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamBeginCapture_v2 failed: %d", r);
@@ -117,6 +147,8 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
         /* The driver documents that an invalidated capture has ended. For other
          * errors we cannot assume the stream is safe for subsequent RPCs. */
         if (r != RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED) st->poisoned = true;
+        /* No graph will replay: buffers pinned mid-capture go back to the allocator. */
+        rt_cgraph_release_cap_pinned(st);
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamEndCapture failed: %d", r);
         return -1;
@@ -124,18 +156,22 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
 
     if (cg->n_pinned_pool < 0) {
         (void)st->cu.cuGraphDestroy(graph);
+        rt_cgraph_release_cap_pinned(st);
         rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CUDA", "discarded incomplete CUDA Graph capture");
         return -1;
     }
 
     /* Capture can use arbitrary daemon verbs. With no per-node slot list,
-     * conservatively snapshot all live handles and quarantine the scratch pool.
+     * conservatively snapshot all live handles and quarantine the scratch pool,
+     * together with every buffer freed mid-capture after the pool filled up.
      * Slot and pool capacities are bounded by the daemon's fixed tables. */
-    size_t pool_bytes = (size_t)st->cu_pool_len * sizeof(CudaPoolEntry);
+    int n_pool = st->cu_pool_len + st->n_cap_pinned;
+    size_t pool_bytes = (size_t)n_pool * sizeof(CudaPoolEntry);
     size_t refs_bytes = (size_t)st->active_handles * sizeof(uint64_t);
     CudaPoolEntry *pool = malloc(pool_bytes + sizeof(RtCGraphMeta) + refs_bytes);
     if (!pool) {
         (void)st->cu.cuGraphDestroy(graph);
+        rt_cgraph_release_cap_pinned(st);
         rt_cgraph_fail(errcode, errbuf, errsz, "ERR_OOM", "cannot retain CUDA Graph storage");
         return -1;
     }
@@ -145,13 +181,21 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
     if (r != CUDA_SUCCESS || !exec) {
         if (exec) (void)st->cu.cuGraphExecDestroy(exec);
         free(pool);
+        rt_cgraph_release_cap_pinned(st);
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuGraphInstantiateWithFlags failed: %d", r);
         return -1;
     }
-    memcpy(pool, st->cu_pool, pool_bytes);
+    memcpy(pool, st->cu_pool, (size_t)st->cu_pool_len * sizeof(CudaPoolEntry));
+    if (st->n_cap_pinned > 0) {
+        memcpy(pool + st->cu_pool_len, st->cap_pinned, (size_t)st->n_cap_pinned * sizeof(CudaPoolEntry));
+    }
+    free(st->cap_pinned);
+    st->cap_pinned = NULL;
+    st->n_cap_pinned = 0;
+    st->cap_pinned_cap = 0;
     *cg = (RtCudaGraph){ .in_use = true, .exec = exec, .pinned_pool = pool,
-                         .n_pinned_pool = st->cu_pool_len };
+                         .n_pinned_pool = n_pool };
     st->cu_pool_len = 0;
     st->cu_pool_bytes = 0;
     RtCGraphMeta *meta = rt_cgraph_meta(cg);

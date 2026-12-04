@@ -1,0 +1,593 @@
+;;; tests/ml/m9_cgraph_ptx_audit_test.aln -- Regressions for the c9220e0 and 2a055c7 CUDA Graph, built-in PTX, recsys RPC and exec_rt audits
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_cgraph_ptx_audit_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m9_cgraph_ptx_audit_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/m9_cgraph_ptx_audit_test.aln --run main
+
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.ml.tensor :as ten)
+(import exp.ml.ops :as ops)
+(import exp.ml.autograd :as ag)
+(import exp.ml.cuda_ops :as cops)
+(import exp.ml.gpu_ir :as ir)
+(import exp.ml.runtime :as rt)
+(import exp.ml.exec_rt :as xrt)
+(import exp.ml.cuda_graph :as cg)
+
+;; ---------------------------------------------------------------------------
+;; Assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises a descriptive error unless cond-val is truthy.
+(def- assert-true ((name str) (cond-val any)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Raises unless expected and actual are structurally equal.
+(def- assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
+                " got " (format-sexp actual)))))
+
+;; Unwraps an (ok . val) result or raises.
+(def- assert-ok ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Requires an (err . msg) result whose message contains substr, returning the message.
+(def- assert-err-substr ((name str) (res any) (substr str)) -> any
+  (if (and (pairp res) (eq (car res) 'err) (stringp (cdr res)) (strx/contains (cdr res) substr))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected err containing \"" substr "\", got "
+                (format-sexp res)))))
+
+;; Requires a raw RPC response line "ERR <id> ..." whose text contains substr.
+(def- assert-raw-err ((name str) (res any) (substr str)) -> any
+  (if (and (pairp res) (eq (car res) 'ok) (stringp (cdr res)) (strx/starts-with (cdr res) "ERR ")
+           (strx/contains (cdr res) substr))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected raw ERR containing \"" substr "\", got "
+                (format-sexp res)))))
+
+;; Requires every element of xs to be within tol of the matching element of ys.
+(def- assert-close-list ((name str) (xs (list any)) (ys (list any)) (tol f64)) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) (error (cat "ASSERTION FAILED in " name ": length mismatch")))
+    (t
+     (let* ((a (f64 (car xs)))
+            (b (f64 (car ys)))
+            (d (if (f64< a b) (f64- b a) (f64- a b))))
+       (if (f64> d tol)
+         (error (cat "ASSERTION FAILED in " name ": " (str a) " vs " (str b)))
+         (assert-close-list name (cdr xs) (cdr ys) tol))))))
+
+;; Returns the i64 value of INFO key (or -1 when absent or malformed).
+(def- info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let* ((info (assert-ok (cat "INFO for " key) (rt/rt-info sess)))
+         (v (strx/parse-int-strict (map-get-or info key ""))))
+    (if (null v) -1 v)))
+
+;; ---------------------------------------------------------------------------
+;; Mock CUDA environment: mock driver (with stream capture), mock cuBLAS, launchers
+;; ---------------------------------------------------------------------------
+
+;; Compiles one ext/ml C source into a shared object at out-path, raising on failure.
+(def- build-mock-so! ((src str) (out-path str)) -> str (!exec)
+  (let ((r (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                              "-fPIC" "-shared" "-o" out-path src) "")))
+    (assert-true (cat "build " src ": " (at r 2)) (fx= (at r 0) 0))
+    out-path))
+
+;; Compiles a zero-shell execv wrapper that points rt-bin at the mock CUDA and cuBLAS libraries.
+(def- build-launcher! ((tmpdir str) (name str) (rt-bin str) (cuda-so str) (cublas-so str)) -> str
+  (!fs !fs-ro !exec !try)
+  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
+         (bin-path (sh/path-join tmpdir name))
+         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
+                   "#include <stdlib.h>\n"
+                   "#include <unistd.h>\n"
+                   "int main(int argc, char **argv) {\n"
+                   "    (void)argc;\n"
+                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
+                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
+                   "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" cublas-so "\", 1);\n"
+                   "    unsetenv(\"ALIEN_ML_NO_CUBLAS\");\n"
+                   "    argv[0] = \"" rt-bin "\";\n"
+                   "    execv(\"" rt-bin "\", argv);\n"
+                   "    return 127;\n"
+                   "}\n"))
+         (_wr (sh/write-atomic c-path src 384))
+         (r (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
+    (assert-true (cat "build launcher " name ": " (at r 2)) (fx= (at r 0) 0))
+    bin-path))
+
+;; Builds the daemon (ASan+UBSan when a sanitizer toolchain works) and returns (launcher . sanitized-p).
+(def- build-env! ((tmpdir str)) -> (pair str bool) (!io !fs !fs-ro !exec !try)
+  (let* ((cuda-so (build-mock-so! "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda.so")))
+         (cublas-so (build-mock-so! "ext/ml/mock_libcublas.c" (sh/path-join tmpdir "mock_libcublas.so")))
+         (asan-bin (sh/path-join tmpdir "alien-ml-rt-asan"))
+         (ra (rt/rt-build-daemon asan-bin t)))
+    (if (eq (car ra) 'ok)
+      (cons (build-launcher! tmpdir "mock_launcher_asan" asan-bin cuda-so cublas-so) t)
+      (let* ((plain-bin (sh/path-join tmpdir "alien-ml-rt"))
+             (_p (print "[SKIP] ASan/UBSan daemon: no working sanitizer toolchain; using plain build"))
+             (_b (assert-ok "build plain alien-ml-rt" (rt/rt-build-daemon plain-bin nil))))
+        (cons (build-launcher! tmpdir "mock_launcher" plain-bin cuda-so cublas-so) nil)))))
+
+;; Stops sess and, for sanitized daemons, requires a clean exit (no ASan/UBSan/LSan report).
+(def- stop-clean! ((name str) (sess rt/RtSession) (sanitized-p bool)) -> bool (!io !net !exec !try)
+  (let ((rc (assert-ok (cat name " rt-stop") (rt/rt-stop sess))))
+    (if sanitized-p (assert-eq (cat name " sanitizer-clean exit") 0 rc) t)))
+
+;; Uploads a list of floats as an f32 device buffer and returns its handle.
+(def- up-f32! ((sess rt/RtSession) (xs (list f64))) -> i64 (!io !fs !net !try)
+  (assert-ok "upload f32" (rt/rt-upload-f32 sess (f32-vec-from-list xs))))
+
+;; Converts an f32-vec into a list of its values from index i onward.
+(def- f32v->list ((v f32-vec) (i i64) (acc (list any))) -> (list any)
+  (if (fx< i 0) acc (f32v->list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+
+;; Downloads an f32 handle as a list of values.
+(def- dl-f32! ((sess rt/RtSession) (h i64)) -> (list any) (!io !fs-ro !net !try)
+  (let ((v (assert-ok "download f32" (rt/rt-download-f32 sess h))))
+    (f32v->list v (fx- (f32-vec-len v) 1) nil)))
+
+;; Builds a list of n f64 values start, start+step, ...
+(def- seq-f64 ((n i64) (start f64) (step f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) (reverse acc) (seq-f64 (fx- n 1) (f64+ start step) step (cons start acc))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: CUDA Graph capture lifecycle on the capture-modelling mock driver
+;; ---------------------------------------------------------------------------
+
+;; Capture of a pool-missing FILL must work (RELAXED capture mode allows cuMemAlloc) and replay it.
+(def- test-cgraph-basic! ((launcher str) (san bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "start cgraph basic" (rt/rt-start launcher "cuda")))
+         (_b (assert-ok "begin without warm pool" (cg/cg-begin! sess)))
+         (h (assert-ok "capture FILL (pool miss)" (rt/rt-fill sess "f32" 4 3.0)))
+         (gid (assert-ok "end capture" (cg/cg-end! sess))))
+    (assert-true "first graph id is positive" (fx> gid 0))
+    (assert-ok "replay x3 with sync" (cg/cg-run! sess gid t 3))
+    (assert-close-list "replay wrote the captured fill" (list 3.0 3.0 3.0 3.0) (dl-f32! sess h) 0.0)
+    (assert-err-substr "nested begin rejected" (progn (cg/cg-begin! sess) (cg/cg-begin! sess))
+                       "capture unavailable in this state")
+    (let ((g2 (assert-ok "end empty capture" (cg/cg-end! sess))))
+      (assert-true "graph ids are never reused" (not (fx= g2 gid)))
+      (assert-err-substr "end without capture" (cg/cg-end! sess) "no active CUDA Graph capture")
+      (assert-err-substr "run id 0" (cg/cg-run! sess 0 t 1) "positive graph id")
+      (assert-err-substr "run id -1" (cg/cg-run! sess -1 t 1) "positive graph id")
+      (assert-raw-err "raw run id 0" (rt/rt-raw-rpc sess "V1 901 CGRAPH_RUN 0 1 1") "invalid CUDA Graph id")
+      (assert-err-substr "free id 64" (cg/cg-free! sess 64) "invalid CUDA Graph id")
+      (assert-ok "free graph 2" (cg/cg-free! sess g2))
+      (assert-err-substr "double free" (cg/cg-free! sess g2) "invalid CUDA Graph id"))
+    (assert-ok "free graph 1" (cg/cg-free! sess gid))
+    (assert-ok "free fill" (rt/rt-free sess h))
+    (stop-clean! "cgraph basic" sess san)))
+
+;; CGRAPH_FREE, SYNC, DOWNLOAD and checked launches mid-capture are refused without poisoning.
+(def- test-cgraph-forbidden! ((launcher str) (san bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "start cgraph forbidden" (rt/rt-start launcher "cuda")))
+         (hx (up-f32! sess (list 1.0 2.0 3.0 4.0)))
+         (k (cops/cuda-op-unary-kernel 'relu 'f32))
+         (kid (assert-ok "load checked relu" (rt/rt-kernel-load sess k)))
+         (hy (assert-ok "alloc relu out" (cg/cg-alloc! sess "f32" 4)))
+         (_b (assert-ok "begin" (cg/cg-begin! sess))))
+    (assert-err-substr "CGRAPH_FREE of the capturing graph" (cg/cg-free! sess 1) "not allowed during CUDA Graph capture")
+    (assert-err-substr "SYNC during capture" (rt/rt-sync sess) "not allowed during CUDA Graph capture")
+    (assert-err-substr "DOWNLOAD_INLINE during capture" (rt/rt-download-f32 sess hx) "not allowed during CUDA Graph capture")
+    (assert-err-substr "checked launch during capture"
+                       (rt/rt-kernel-launch sess kid (list 1) (list (ir/girkernel-bx k)) t
+                                            (list (list "r" "f32" hx) (list "w" "f32" hy) (list "s" "i64" 4)))
+                       "cannot be CUDA-Graph captured")
+    (assert-err-substr "2 KiB upload during capture" (rt/rt-upload-f32 sess (f32-vec-from-list (seq-f64 512 0.0 1.0 nil)))
+                       "too large to capture")
+    ;; Without the PTX fill kernel (mock driver) a large 64-bit FILL needs the legacy HtoD path.
+    (assert-err-substr "uncapturable FILL refused" (rt/rt-fill sess "f64" 100 1.0) "cannot be captured")
+    (let* ((hs (up-f32! sess (list 5.0 6.0)))
+           (gid (assert-ok "capture still valid: end succeeds" (cg/cg-end! sess))))
+      (assert-ok "session healthy after refused verbs" (rt/rt-ping sess))
+      (assert-ok "run captured graph" (cg/cg-run! sess gid t 1))
+      (assert-close-list "small captured upload replays" (list 5.0 6.0) (dl-f32! sess hs) 0.0)
+      (assert-ok "free graph" (cg/cg-free! sess gid))
+      (assert-ok "free hs" (rt/rt-free sess hs)))
+    (assert-ok "free hx" (rt/rt-free sess hx))
+    (assert-ok "free hy" (rt/rt-free sess hy))
+    (stop-clean! "cgraph forbidden" sess san)))
+
+;; Frees every handle in hs, raising on the first failure.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (progn
+      (assert-ok "free handle" (rt/rt-free sess (car hs)))
+      (free-all! sess (cdr hs)))))
+
+;; Allocates n f32[1] device buffers and returns their handles.
+(def- alloc-n! ((sess rt/RtSession) (n i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx<= n 0)
+    acc
+    (alloc-n! sess (fx- n 1) (cons (assert-ok "alloc f32[1]" (cg/cg-alloc! sess "f32" 1)) acc))))
+
+;; A graph whose capture-time handles were freed is refused (no replay can clobber a tensor
+;; allocated later), and shutdown with a live graph and an open capture is leak-free.
+(def- test-cgraph-ownership! ((launcher str) (san bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "start cgraph ownership" (rt/rt-start launcher "cuda")))
+         (_b (assert-ok "begin" (cg/cg-begin! sess)))
+         (h (assert-ok "capture FILL 3.0" (rt/rt-fill sess "f32" 4 3.0)))
+         (gid (assert-ok "end" (cg/cg-end! sess)))
+         (_r1 (assert-ok "first replay" (cg/cg-run! sess gid t 1)))
+         (_f (assert-ok "drop the graph output" (rt/rt-free sess h)))
+         (z (up-f32! sess (list 7.0 7.0 7.0 7.0))))
+    (assert-err-substr "replay after freeing a captured handle" (cg/cg-run! sess gid t 2) "ERR_STALE_HANDLE")
+    (assert-close-list "later tensor untouched by replay" (list 7.0 7.0 7.0 7.0) (dl-f32! sess z) 0.0)
+    (assert-ok "free z" (rt/rt-free sess z))
+    (assert-ok "open a capture before shutdown" (cg/cg-begin! sess))
+    (assert-ok "capture a FILL" (rt/rt-fill sess "f32" 8 1.0))
+    (stop-clean! "cgraph ownership" sess san)))
+
+;; Allocates RT_MAX_POOL (2048) + n-extra buffers, frees the first 2048 so cu_pool is full, and
+;; returns the n-extra live handles: freeing them now takes the daemon's pool-overflow path.
+(def- fill-pool! ((sess rt/RtSession) (n-extra i64)) -> (list i64) (!io !net !try)
+  (let* ((fillers (alloc-n! sess 2048 nil))
+         (extra (alloc-n! sess n-extra nil)))
+    (free-all! sess fillers)
+    extra))
+
+;; Frees past RT_MAX_POOL mid-capture must neither sync nor cuMemFree (both invalidate the capture
+;; and the sync poisons the session): the buffers are pinned to the graph and released by
+;; CGRAPH_FREE, by a failed END, or at shutdown, all leak-free under LSan.
+(def- test-cgraph-pool-overflow! ((launcher str) (san bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "start pool overflow" (rt/rt-start launcher "cuda")))
+         (late (fill-pool! sess 8))
+         (_b (assert-ok "begin with a full pool" (cg/cg-begin! sess)))
+         (h (assert-ok "capture FILL" (rt/rt-fill sess "f32" 4 2.0)))
+         (_fl (free-all! sess late))
+         (gid (assert-ok "end keeps the capture valid" (cg/cg-end! sess))))
+    (assert-ok "session healthy" (rt/rt-ping sess))
+    (assert-ok "replay" (cg/cg-run! sess gid t 2))
+    (assert-close-list "replayed fill" (list 2.0 2.0 2.0 2.0) (dl-f32! sess h) 0.0)
+    (assert-ok "free graph returns its pinned buffers" (cg/cg-free! sess gid))
+    ;; A failed END (a refused ext verb marks the capture incomplete) releases pinned buffers.
+    (let* ((more (fill-pool! sess 8))
+           (_b2 (assert-ok "begin 2" (cg/cg-begin! sess)))
+           (_fm (free-all! sess more))
+           (bad (cg/cg-copy-into! sess h (assert-ok "alloc f64" (cg/cg-alloc! sess "f64" 4)))))
+      (assert-err-substr "mismatched COPY_INTO" bad "COPY_INTO requires matching CUDA slots")
+      (assert-err-substr "incomplete capture discarded" (cg/cg-end! sess) "discarded incomplete CUDA Graph capture")
+      (assert-ok "session healthy after discarded capture" (rt/rt-ping sess)))
+    ;; Shutdown with an open capture still holding pinned buffers.
+    (let ((extra (fill-pool! sess 8)))
+      (assert-ok "begin 3" (cg/cg-begin! sess))
+      (free-all! sess extra))
+    (stop-clean! "pool overflow" sess san)))
+
+;; PLAN_RUN mid-capture is recorded like BATCH_RUN (no commit sync, which would invalidate the
+;; capture and poison the session); a failing plan discards the capture but keeps the session.
+(def- test-cgraph-plan-run! ((launcher str) (san bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "start plan capture" (rt/rt-start launcher "cuda")))
+         (pid (assert-ok "plan create" (rt/rt-plan-create sess 0 (list 1) (list "FILL f32 4 0x3f800000" "FILL f32 4 0x40400000"))))
+         (_b (assert-ok "begin" (cg/cg-begin! sess)))
+         (outs (assert-ok "PLAN_RUN during capture" (rt/rt-plan-run sess pid nil nil)))
+         (gid (assert-ok "end after PLAN_RUN" (cg/cg-end! sess))))
+    (assert-ok "session healthy after captured PLAN_RUN" (rt/rt-ping sess))
+    (assert-ok "replay the captured plan" (cg/cg-run! sess gid t 1))
+    (assert-close-list "replayed plan output" (list 3.0 3.0 3.0 3.0) (dl-f32! sess (car outs)) 0.0)
+    (assert-ok "free graph" (cg/cg-free! sess gid))
+    (assert-ok "free plan output" (rt/rt-free sess (car outs)))
+    (let ((bad (assert-ok "failing plan create" (rt/rt-plan-create sess 1 (list 0) (list "EW_UNARY relu p:0"))))
+          (x (up-f32! sess (list 1.0 -1.0))))
+      (assert-ok "begin 2" (cg/cg-begin! sess))
+      (assert-true "failing PLAN_RUN mid-capture errs" (eq 'err (car (rt/rt-plan-run sess bad (list x) nil))))
+      (assert-ok "session not poisoned by the failed plan" (rt/rt-ping sess))
+      (assert-err-substr "capture holding a failed plan is discarded" (cg/cg-end! sess)
+                         "discarded incomplete CUDA Graph capture")
+      (assert-ok "session healthy" (rt/rt-ping sess))
+      (assert-ok "free x" (rt/rt-free sess x)))
+    (stop-clean! "plan capture" sess san)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: fused recsys / copy RPC host validation (signed-overflow UB and OOB launches)
+;; ---------------------------------------------------------------------------
+
+;; Every fused RecSys verb rejects overflowing dims and mis-sized buffers, and still accepts valid ones.
+(def- test-recsys-validation! ((launcher str) (san bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "start recsys" (rt/rt-start launcher "cuda")))
+         (f4 (up-f32! sess (list 1.0 2.0 3.0 4.0)))
+         (f8 (up-f32! sess (seq-f64 8 0.5 0.5 nil)))
+         (f1 (up-f32! sess (list 9.0)))
+         (bad "ERR_INVALID_ARG"))
+    (assert-err-substr "COPY_2D_SLICE B*w overflow" (cg/cg-copy-2d-slice! sess f4 f4 65536 65536 0 65536 0 65536) bad)
+    (assert-err-substr "COPY_2D_SLICE column past row" (cg/cg-copy-2d-slice! sess f4 f4 2 2 1 2 0 2) bad)
+    (assert-ok "COPY_2D_SLICE valid" (cg/cg-copy-2d-slice! sess f8 f4 2 4 1 2 0 2))
+    (assert-err-substr "BIAS_RELU_FWD B*C overflow" (cg/cg-bias-relu-fwd! sess f4 f4 f4 65536 65536 t) bad)
+    (assert-err-substr "BIAS_RELU_FWD short out" (cg/cg-bias-relu-fwd! sess f8 f4 f4 2 4 t) bad)
+    (assert-ok "BIAS_RELU_FWD valid" (cg/cg-bias-relu-fwd! sess f8 f4 f8 2 4 t))
+    (assert-err-substr "RELU_BIAS_BWD short dbias" (cg/cg-relu-bias-bwd! sess f8 f8 f8 f1 2 4 t) bad)
+    (assert-err-substr "COPY_2D_TO_3D B*D overflow" (cg/cg-copy-2d-to-3d! sess f4 f4 65536 2 65536 0) bad)
+    (assert-err-substr "COPY_3D_TO_2D short src" (cg/cg-copy-3d-to-2d! sess f4 f4 2 2 2 0) bad)
+    (assert-ok "COPY_2D_TO_3D valid" (cg/cg-copy-2d-to-3d! sess f4 f8 2 2 2 1))
+    (assert-err-substr "BCE B+255 overflow" (cg/cg-bce-fwd-bwd! sess f4 f4 f4 f1 2147483647 1.0) bad)
+    (assert-ok "BCE valid" (cg/cg-bce-fwd-bwd! sess f4 f4 f4 f1 4 1.0))
+    (assert-close-list "BCE zeroes its loss accumulator" (list 0.0) (dl-f32! sess f1) 0.0)
+    (assert-err-substr "HINGE B+255 overflow" (cg/cg-hinge-fwd-bwd! sess f4 f4 f4 f4 f1 2147483647 1.0) bad)
+    (assert-err-substr "HINGE wrong session-id dtype" (cg/cg-hinge-fwd-bwd! sess f4 f4 f4 f4 f1 4 1.0) bad)
+    (assert-err-substr "ADAM_ADVANCE short step buffer" (cg/cg-adam-advance! sess f1 0.9 0.999) bad)
+    (assert-ok "ADAM_ADVANCE valid" (cg/cg-adam-advance! sess f4 0.9 0.999))
+    (assert-err-substr "ADAM_STEP size mismatch" (cg/cg-adam-step! sess f4 f8 f4 f4 f4 0.1 0.9 0.999 1.0e-8 0.0 nil) bad)
+    (assert-err-substr "DLRM_INTERACT_BWD non-canonical P" (cg/cg-dlrm-interact-bwd! sess f8 f8 f8 1 2 2 3) bad)
+    (assert-err-substr "DLRM_INTERACT_FWD f32 pair ids and short out" (cg/cg-dlrm-interact-fwd! sess f8 f4 f4 f1 1 2 2 1) bad)
+    (let* ((i64-off (assert-ok "row offs" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0)))))
+           (i32-idx (assert-ok "indices" (rt/rt-upload-i32 sess (i32-vec-from-list (list 0 1 1)))))
+           (i32-ofs (assert-ok "offsets" (rt/rt-upload-i32 sess (i32-vec-from-list (list 0 1 3)))))
+           (i32-ht (assert-ok "hash keys" (rt/rt-upload-i32 sess (i32-vec-from-list (list 0 0 0 0)))))
+           (i32-hs (assert-ok "hash slots" (rt/rt-upload-i32 sess (i32-vec-from-list (list 0 0 0 0)))))
+           (i32-ar (assert-ok "active rows" (rt/rt-upload-i32 sess (i32-vec-from-list (list 0 0 0)))))
+           (i32-ac (assert-ok "active cnt" (rt/rt-upload-i32 sess (i32-vec-from-list (list 0)))))
+           (i32-ns (assert-ok "nnz slot" (rt/rt-upload-i32 sess (i32-vec-from-list (list 0 0 0)))))
+           (tab (up-f32! sess (seq-f64 8 0.0 1.0 nil)))
+           (acc (up-f32! sess (list 0.0 0.0 0.0 0.0)))
+           (grads (up-f32! sess (seq-f64 6 0.0 0.0 nil))))
+      (assert-err-substr "TBE_FWD T > 65535 grid" (cg/cg-tbe-fwd! sess tab i64-off i32-idx i32-ofs f8 2 65536 2 65536 0 nil) bad)
+      (assert-err-substr "TBE_FWD short out" (cg/cg-tbe-fwd! sess tab i64-off i32-idx i32-ofs f1 2 1 2 1 0 nil) bad)
+      (assert-ok "TBE_FWD valid" (cg/cg-tbe-fwd! sess tab i64-off i32-idx i32-ofs f4 2 1 2 1 0 nil))
+      (assert-err-substr "TBE_BWD B*T overflow"
+                         (cg/cg-tbe-bwd-adagrad! sess tab acc i64-off i32-idx i32-ofs f4 i32-ht i32-hs i32-ar i32-ac
+                                                  i32-ns grads 1048576 4096 2 4096 0 nil 4 3 0.1 1.0e-8)
+                         bad)
+      (assert-err-substr "TBE_BWD hash table not larger than nnz"
+                         (cg/cg-tbe-bwd-adagrad! sess tab acc i64-off i32-idx i32-ofs f4 i32-ht i32-hs i32-ar i32-ac
+                                                  i32-ns grads 2 1 2 1 0 nil 2 3 0.1 1.0e-8)
+                         bad)
+      (assert-ok "TBE_BWD valid"
+                 (cg/cg-tbe-bwd-adagrad! sess tab acc i64-off i32-idx i32-ofs f4 i32-ht i32-hs i32-ar i32-ac
+                                         i32-ns grads 2 1 2 1 0 nil 4 3 0.1 1.0e-8)))
+    (assert-ok "session healthy after rejected RPCs" (rt/rt-ping sess))
+    (stop-clean! "recsys validation" sess san)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: CUDA bf16/f16 COPY_STRIDED bounds proof and zero-filled gaps
+;; ---------------------------------------------------------------------------
+
+;; Overflowing strides are rejected (was signed-overflow UB that bypassed the bounds check) and
+;; output elements outside the strided copy read as zero, like the CPU path, not stale VRAM.
+(def- test-half-copy-strided! ((launcher str) (san bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "start half copy" (rt/rt-start launcher "cuda")))
+         (big 4611686018427387904)
+         (hb (assert-ok "upload bf16" (rt/rt-upload-bf16 sess (f32-vec-from-list (list 1.0 2.0 3.0 4.0))))))
+    (assert-err-substr "stride overflow rejected" (rt/rt-copy-strided sess hb 0 (list 2 2) (list big big) 4 0 (list 2 1))
+                       "overflow")
+    (assert-err-substr "shape larger than out_numel" (rt/rt-copy-strided sess hb 0 (list 4) (list 1) 2 0 (list 0))
+                       "exceeds out_numel")
+    ;; Recycle a buffer full of nonzero bf16 bits so a stale pool block would be visible.
+    (let ((junk (assert-ok "junk bf16" (rt/rt-upload-bf16 sess (f32-vec-from-list (list 9.0 9.0 9.0 9.0))))))
+      (assert-ok "free junk" (rt/rt-free sess junk)))
+    (let* ((ho (assert-ok "partial copy" (rt/rt-copy-strided sess hb 0 (list 1) (list 1) 4 0 (list 1))))
+           (v (assert-ok "download partial" (rt/rt-download-bf16 sess ho)))
+           (vals (f32v->list v (fx- (f32-vec-len v) 1) nil)))
+      (assert-close-list "uncovered elements are zero" (list 0.0 0.0 0.0) (cdr vals) 0.0)
+      (assert-ok "free partial" (rt/rt-free sess ho)))
+    ;; An empty copy may carry huge dims next to a 0 (signed-overflow UB in the zero-fill check).
+    (let* ((he (assert-ok "empty copy with huge dims"
+                          (rt/rt-copy-strided sess hb 0 (list 0 big big) (list 1 1 1) 4 0 (list 1 1 1))))
+           (v (assert-ok "download empty copy" (rt/rt-download-bf16 sess he)))
+           (vals (f32v->list v (fx- (f32-vec-len v) 1) nil)))
+      (assert-close-list "empty copy output is zero-filled" (list 0.0 0.0 0.0 0.0) vals 0.0)
+      (assert-ok "free empty copy" (rt/rt-free sess he)))
+    (assert-ok "free hb" (rt/rt-free sess hb))
+    (stop-clean! "half copy" sess san)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: exec_rt lowering (kernel cache names, empty reduce-max, GEMM folding parity)
+;; ---------------------------------------------------------------------------
+
+;; Lowers expr on sess and compares it to the pure evaluator within tol.
+(def- check-vs-pure! ((sess rt/RtSession) (name str) (expr ten/Tensor) (tol f64)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((ref (ten/tensor-to-list (ten/ml-eval-pure expr)))
+         (outs (assert-ok (cat "ml-run! " name) (xrt/ml-run! sess (list expr) nil)))
+         (got (assert-ok (cat "download " name) (xrt/ml-to-host-list! sess (car outs)))))
+    (assert-close-list name ref got tol)))
+
+;; A user-loaded checked catalog kernel must not hijack ml-run!'s unchecked op kernel of the same
+;; entry name; cross-run kernel reuse must still avoid a second load.
+(def- test-kernel-cache-names! ((launcher str) (san bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "start kcache" (rt/rt-start launcher "cuda")))
+         (_k (assert-ok "user loads checked relu" (rt/rt-kernel-load sess (cops/cuda-op-unary-kernel 'relu 'f32))))
+         (x (ten/tensor-from-f32-list '(2 2) '(1.0 -2.0 3.0 -4.0)))
+         (_r1 (assert-ok "ml-run! relu after user load" (xrt/ml-run! sess (list (ops/t-relu x)) nil)))
+         (n1 (len (assert-ok "kernel list 1" (rt/rt-kernel-list sess))))
+         (_r2 (assert-ok "second ml-run! relu" (xrt/ml-run! sess (list (ops/t-relu x)) nil)))
+         (n2 (len (assert-ok "kernel list 2" (rt/rt-kernel-list sess)))))
+    (assert-eq "user kernel plus one reserved xrtk_ kernel" 2 n1)
+    (assert-eq "second run reuses the cached kernel" n1 n2)
+    (assert-true "reserved name listed"
+                 (has (assert-ok "kernel list 3" (rt/rt-kernel-list sess)) "xrtk_cuda_op_unary_relu_f32"))
+    (stop-clean! "kcache" sess san)))
+
+;; reduce-max over an empty axis fails on CUDA like the CPU backend and the pure evaluator,
+;; instead of returning the uninitialized ALLOC output buffer.
+(def- test-empty-reduce-max! ((launcher str) (san bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "start reduce" (rt/rt-start launcher "cuda")))
+         (x (ten/tensor-from-f32-list '(4 0) nil)))
+    (assert-err-substr "CUDA reduce-max on empty axis" (xrt/ml-run! sess (list (ops/t-reduce-max x 1 nil)) nil)
+                       "reduce-max on empty axis")
+    ;; Empty output too: shape (0, 0) along axis 1 still errs, like ml-eval-pure and the CPU daemon.
+    (assert-err-substr "CUDA reduce-max on (0, 0) axis 1"
+                       (xrt/ml-run! sess (list (ops/t-reduce-max (ten/tensor-from-f32-list '(0 0) nil) 1 nil)) nil)
+                       "reduce-max on empty axis")
+    (assert-true "pure reduce-max on (0, 0) axis 1 errs too"
+                 (eq 'err (at (xa-try (lambda () (ten/ml-eval-pure (ops/t-reduce-max (ten/tensor-from-f32-list '(0 0) nil) 1 nil)))) 0)))
+    (stop-clean! "reduce" sess san)))
+
+;; Transpose-folded cuBLAS GEMM/BMM, flattened 3D x 2D GEMM and dW batch-sum folding match
+;; the pure evaluator (mock cuBLAS computes on host memory), including value-and-grad.
+(def- test-gemm-folding! ((launcher str) (san bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "start folding" (rt/rt-start launcher "cuda")))
+         (a2 (ten/tensor-from-f32-list '(2 3) (seq-f64 6 1.0 1.0 nil)))
+         (bt (ten/tensor-from-f32-list '(4 3) (seq-f64 12 0.5 0.25 nil)))
+         (at2 (ten/tensor-from-f32-list '(3 2) (seq-f64 6 -1.0 0.5 nil)))
+         (b2 (ten/tensor-from-f32-list '(3 4) (seq-f64 12 2.0 -0.5 nil)))
+         (a3 (ten/tensor-from-f32-list '(2 2 3) (seq-f64 12 1.0 0.5 nil)))
+         (a3t (ten/tensor-from-f32-list '(2 3 2) (seq-f64 12 0.3 0.7 nil)))
+         (b3 (ten/tensor-from-f32-list '(2 3 4) (seq-f64 24 -2.0 0.25 nil)))
+         (x3 (ten/tensor-from-f32-list '(2 5 3) (seq-f64 30 0.1 0.2 nil)))
+         (g3 (ten/tensor-from-f32-list '(2 5 4) (seq-f64 40 -1.0 0.1 nil)))
+         (w (ten/tensor-from-f32-list '(3 4) (seq-f64 12 -0.5 0.125 nil))))
+    (check-vs-pure! sess "2D A @ B^T" (ops/t-matmul a2 (ten/t-transpose bt 0 1)) 1.0e-4)
+    (check-vs-pure! sess "2D A^T @ B^T" (ops/t-matmul (ten/t-transpose at2 0 1) (ten/t-transpose bt 0 1)) 1.0e-4)
+    (check-vs-pure! sess "3D x 2D flattened GEMM" (ops/t-matmul a3 b2) 1.0e-4)
+    (check-vs-pure! sess "3D x 2D flattened GEMM with B^T" (ops/t-matmul a3 (ten/t-transpose bt -1 -2)) 1.0e-4)
+    (check-vs-pure! sess "BMM A^T x B" (ops/t-matmul (ten/t-transpose a3t 1 2) b3) 1.0e-4)
+    (check-vs-pure! sess "dW batch-sum fold" (ops/t-sum (ops/t-matmul (ten/t-transpose x3 1 2) g3) 0 nil) 1.0e-4)
+    (check-vs-pure! sess "dW fold zero K" (ops/t-sum (ops/t-matmul (ten/t-transpose (ten/tensor-from-f32-list '(2 0 3) nil) 1 2)
+                                                                   (ten/tensor-from-f32-list '(2 0 4) nil)) 0 nil) 0.0)
+    (check-vs-pure! sess "value-and-grad dW of a 3D x 2D linear layer"
+                    (cdr (ag/value-and-grad (lambda (p) (ops/t-sum (ops/t-matmul x3 p) nil nil)) w)) 1.0e-3)
+    (stop-clean! "folding" sess san)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 5: built-in PTX modules (64-bit indexing, single rounding, adagrad barrier, ptxas)
+;; ---------------------------------------------------------------------------
+
+;; Dumps RT_CUDA_HALF_PTX and RT_CUDA_RECSYS_PTX through a C harness built against alien_ml_rt.c.
+(def- dump-builtin-ptx! ((tmpdir str)) -> (pair str str) (!fs !fs-ro !exec !try)
+  (let* ((c-path (sh/path-join tmpdir "dump_ptx.c"))
+         (bin (sh/path-join tmpdir "dump_ptx"))
+         (half-path (sh/path-join tmpdir "half.ptx"))
+         (recsys-path (sh/path-join tmpdir "recsys.ptx"))
+         (src (cat "#define main alien_ml_rt_main\n"
+                   "#include \"alien_ml_rt.c\"\n"
+                   "#undef main\n"
+                   "int main(int argc, char **argv) {\n"
+                   "    if (argc != 3) return 2;\n"
+                   "    FILE *f = fopen(argv[1], \"w\");\n"
+                   "    if (!f) return 3;\n"
+                   "    fputs(RT_CUDA_HALF_PTX, f);\n"
+                   "    fclose(f);\n"
+                   "    f = fopen(argv[2], \"w\");\n"
+                   "    if (!f) return 3;\n"
+                   "    fputs(RT_CUDA_RECSYS_PTX, f);\n"
+                   "    fclose(f);\n"
+                   "    return 0;\n"
+                   "}\n"))
+         (_w (sh/write-atomic c-path src 384))
+         (rc (sh/exec-cmd (list "cc" "-std=c11" "-O0" "-w" "-Iext/ml" "-o" bin c-path "-pthread" "-ldl" "-lm") ""))
+         (_c (assert-true (cat "build PTX dump harness: " (at rc 2)) (fx= (at rc 0) 0)))
+         (rr (sh/exec-cmd (list bin half-path recsys-path) "")))
+    (assert-true "run PTX dump harness" (fx= (at rr 0) 0))
+    (cons (read-file half-path) (read-file recsys-path))))
+
+;; Returns an executable ptxas path from ALIEN_ML_PTXAS, PATH, or well-known CUDA installs, or nil.
+(def- find-ptxas () -> (? str) (!fs-ro !exec)
+  (let* ((env (sh/getenv-or "ALIEN_ML_PTXAS" ""))
+         (w (sh/which "ptxas"))
+         (cands (list env
+                      (if (stringp w) w "")
+                      "/usr/local/cuda/bin/ptxas"
+                      "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")))
+    (find-exec-loop cands)))
+
+;; Returns the first non-empty executable path in cands, or nil.
+(def- find-exec-loop ((cands (list str))) -> (? str) !fs-ro
+  (cond
+    ((null cands) nil)
+    ((and (fx> (len (car cands)) 0) (sh/file-p (car cands)) (sh/exec-p (car cands))) (car cands))
+    (t (find-exec-loop (cdr cands)))))
+
+;; Assembles ptx-path with ptxas for arch and requires no error, warning, or spill.
+(def- ptxas-clean! ((ptxas str) (ptx-path str) (arch str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list ptxas (cat "-arch=" arch) "-v" "-o" "/dev/null" ptx-path) ""))
+         (out (cat (at r 1) (at r 2))))
+    (assert-eq (cat "ptxas " arch " " ptx-path " exit") 0 (at r 0))
+    (assert-true (cat "ptxas " arch " no errors") (not (strx/contains out "error")))
+    (assert-true (cat "ptxas " arch " no warnings") (not (strx/contains out "warning")))
+    (assert-true (cat "ptxas " arch " no spills") (all-spills-zero-p (strx/split-lines out)))
+    t))
+
+;; True iff every ptxas "spill" line in lines reports zero spill stores and loads.
+(def- all-spills-zero-p ((lines (list str))) -> bool
+  (cond
+    ((null lines) t)
+    ((and (strx/contains (car lines) "spill")
+          (not (strx/contains (car lines) " 0 bytes spill stores, 0 bytes spill loads")))
+     nil)
+    (t (all-spills-zero-p (cdr lines)))))
+
+;; Checks the built-in PTX for the audited invariants and assembles it when ptxas is available.
+(def- test-builtin-ptx! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((mods (dump-builtin-ptx! tmpdir))
+         (half (car mods))
+         (recsys (cdr mods)))
+    ;; 2-byte tensors may hold 2^33 elements under RT_MAX_SLOT_BYTES: a 32-bit global id wraps.
+    (assert-true "half kernels never form a 32-bit global thread index"
+                 (not (strx/contains half "mad.lo.u32 %r3, %r0, %r1, %r2")))
+    (assert-eq "all 12 half kernels form a 64-bit global thread index" 12 (count-occ half "mul.wide.u32 %rd3, %r0, %r1" 0 0))
+    (assert-true "fill_u64 and adam_step use 64-bit indices" (not (strx/contains recsys "mad.lo.u32")))
+    ;; f64 narrowing must round once, matching rt_f64_to_f16/rt_f64_to_bf16 bit-for-bit.
+    (assert-true "f64->f16 converts directly" (strx/contains half "cvt.rn.f16.f64 %h0, %fd0;"))
+    (assert-true "f64->bf16 rounds to f32 by round-to-odd"
+                 (and (strx/contains half "cvt.rz.f32.f64 %f0, %fd0;") (strx/contains half "@%p1 or.b32 %r3, %r3, 1;")))
+    (assert-true "no f64->f32->half double rounding" (not (strx/contains half "cvt.rn.f32.f64")))
+    ;; RowWiseAdagrad: thread 0 alone updates row_acc and broadcasts it through shared memory;
+    ;; the other threads read it only after the barrier (no read of the global accumulator races
+    ;; with the write-back).
+    (assert-true "adagrad row_acc write-back is thread 0 only and broadcast after a barrier"
+                 (and (strx/contains recsys "setp.ne.s32 %p2, %r3, 0; @%p2 bra L_BROADCAST;")
+                      (strx/contains recsys "st.global.f32 [%rd7], %f6; st.shared.f32 [s_g2], %f6;\nL_BROADCAST: bar.sync 0; ld.shared.f32 %f6, [s_g2];")))
+    (let ((ptxas (find-ptxas)))
+      (if (null ptxas)
+        (print "[SKIP] built-in PTX assembly: ptxas not found")
+        (let ((hp (sh/path-join tmpdir "half.ptx"))
+              (rp (sh/path-join tmpdir "recsys.ptx")))
+          (ptxas-clean! ptxas hp "sm_80")
+          (ptxas-clean! ptxas hp "sm_90")
+          (ptxas-clean! ptxas rp "sm_80")
+          (ptxas-clean! ptxas rp "sm_90")
+          (print "  [OK] built-in half + recsys PTX assemble for sm_80/sm_90 with 0 errors and 0 spills"))))
+    t))
+
+;; Counts non-overlapping occurrences of needle in hay starting at pos.
+(def- count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-occ hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs every gate in a fresh temp dir and prints the suite marker on success.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m9-cgraph-ptx-audit"))
+         (_chk (assert-true "mktemp-dir" (and (stringp tmpdir) (fx> (len tmpdir) 0))))
+         (res (xa-try
+                (lambda ()
+                  (let* ((env (build-env! tmpdir))
+                         (launcher (car env))
+                         (san (cdr env)))
+                    (test-cgraph-basic! launcher san)
+                    (test-cgraph-forbidden! launcher san)
+                    (test-cgraph-ownership! launcher san)
+                    (test-cgraph-pool-overflow! launcher san)
+                    (test-cgraph-plan-run! launcher san)
+                    (print "  [OK] CUDA Graph lifecycle, mid-capture refusals, pinned capture buffers and PLAN_RUN")
+                    (test-recsys-validation! launcher san)
+                    (print "  [OK] fused RecSys/copy RPCs validate dims, dtypes and sizes")
+                    (test-half-copy-strided! launcher san)
+                    (print "  [OK] CUDA half COPY_STRIDED bounds proof and zero-filled gaps")
+                    (test-kernel-cache-names! launcher san)
+                    (test-empty-reduce-max! launcher san)
+                    (test-gemm-folding! launcher san)
+                    (print "  [OK] exec_rt kernel cache names, empty reduce-max and GEMM folding parity")
+                    (test-builtin-ptx! tmpdir)
+                    0)))))
+    (sh/rm-rf tmpdir)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (progn
+        (print "M9_CGRAPH_PTX_AUDIT_OK")
+        0)
+      (error (cat "M9 CGRAPH/PTX AUDIT FAILED: " (format-sexp res))))))
