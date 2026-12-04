@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 70 fns, 0 structs | 31 effectful]
+// [Alien pure view (go) | 71 fns, 0 structs | 31 effectful]
 package acr_net
 
 // Alien semantics helpers used below
@@ -533,6 +533,23 @@ func ipv6LiteralP(s string) bool {
 		}
 	} else {
 		return ipv6LitLoop(s, 0, n, 0, nil)
+	}
+}
+
+// Collect the decimal octet values of a validated dotted-decimal IPv4 literal s[pos..n).
+// local
+func ipv4Octets(s string, pos int64, n int64, acc []int64) []int64 {
+	r := ipv4ParseOct(s, pos, n, 0, 0)
+	if (r == nil) {
+		return reverse(acc)
+	} else {
+		npos := alHead(r)
+		acc1 := alCons(alTail(r), acc)
+		if (npos < n) {
+			return ipv4Octets(s, alWrap((npos + 1)), n, acc1)
+		} else {
+			return reverse(acc1)
+		}
 	}
 }
 
@@ -1077,10 +1094,17 @@ func dnsParseIpv6Groups(s string, pos int64, n int64, inTail bool, head []int64,
 	}
 }
 
-// Canonicalize a valid IPv6 literal into RFC-5952 lowercase form matching rt_acr_fmt_ipv6.
+// Canonicalize a nameserver literal into the text rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 report for its
+// replies: dotted decimal without leading zeros for IPv4 ("localhost" as 127.0.0.1) and RFC-5952
+// lowercase form for IPv6. Non-literals are returned unchanged.
 // local
 func dnsCanonicalIp(ip string) string {
-	if (!alTruthy(ipv6LiteralP(ip))) {
+	if alEqual(ip, "localhost") {
+		return "127.0.0.1"
+	} else if alTruthy(ipv4LiteralP(ip)) {
+		os := ipv4Octets(ip, 0, alLen(ip), nil)
+		return alCat(alStr(nth(0, os)), ".", alStr(nth(1, os)), ".", alStr(nth(2, os)), ".", alStr(nth(3, os)))
+	} else if (!alTruthy(ipv6LiteralP(ip))) {
 		return ip
 	} else {
 		n := alLen(ip)
@@ -1096,6 +1120,7 @@ func dnsCanonicalIp(ip string) string {
 }
 
 // Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
+// Accepts only datagrams whose peer equals server-ip (already canonicalized) and server-port.
 // local
 // !caps: !io
 func dnsRecvLoop(fd int64, txid int64, qtype int64, serverIp string, serverPort int64, deadlineNs int64) []string {

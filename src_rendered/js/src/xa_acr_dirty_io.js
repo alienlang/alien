@@ -4220,7 +4220,6 @@ function xaAcrDioAbiRoutines() {
           [sym("=="), sym("err"), 5n],
           [
             sym("progn"),
-            [sym("call-void"), "rt_acr_dio_free_buf", sym("buf"), sym("cap")],
             [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_dio_proc_handle"]],
             [sym("ret"), [null]]
           ]
@@ -4230,7 +4229,6 @@ function xaAcrDioAbiRoutines() {
           [sym("=="), sym("err"), 3n],
           [
             sym("progn"),
-            [sym("call-void"), "rt_acr_dio_free_buf", sym("buf"), sym("cap")],
             [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_dio_rl_toolarge"]],
             [sym("ret"), [null]]
           ]
@@ -4238,22 +4236,12 @@ function xaAcrDioAbiRoutines() {
         [
           sym("if"),
           [sym("=="), sym("err"), 2n],
-          [
-            sym("progn"),
-            [sym("call-void"), "rt_acr_dio_free_buf", sym("buf"), sym("cap")],
-            [sym("call-void"), "rt_sandbox_mem_err"],
-            [sym("ret"), [null]]
-          ]
+          [sym("progn"), [sym("call-void"), "rt_sandbox_mem_err"], [sym("ret"), [null]]]
         ],
         [
           sym("if"),
           [sym("!="), sym("err"), 0n],
-          [
-            sym("progn"),
-            [sym("call-void"), "rt_acr_dio_free_buf", sym("buf"), sym("cap")],
-            [sym("call-void"), "rt_w1s_io_err"],
-            [sym("ret"), [null]]
-          ]
+          [sym("progn"), [sym("call-void"), "rt_w1s_io_err"], [sym("ret"), [null]]]
         ],
         [
           sym("if"),
@@ -4357,6 +4345,10 @@ function xaAcrDioAbiRoutines() {
         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 32n, 0n],
         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 40n, 0n],
         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 48n, 0n],
+        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n, 0n],
+        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 64n, 0n],
+        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 72n, 0n],
+        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 80n, 0n],
         [sym("call-void"), "rt_acr_dio_submit_and_wait", sym("act"), sym("job")],
         [sym("ret"), [sym("call"), "rt_acr_dio_finish_read_line", sym("job")]]
       ]
@@ -4759,6 +4751,10 @@ function xaAcrDioAbiRoutines() {
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 32n, sym("sb_rem")],
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 40n, 0n],
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 48n, 0n],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n, 0n],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 64n, 0n],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 72n, 0n],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 80n, 0n],
             [sym("call-void"), "rt_acr_dio_submit_and_wait", sym("act"), sym("job")],
             [sym("ret"), [sym("call"), "rt_acr_dio_finish_read_line", sym("job")]]
           ]

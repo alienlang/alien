@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 70 fns, 0 structs | 31 effectful]
+// [Alien pure view (rust) | 71 fns, 0 structs | 31 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -413,6 +413,23 @@ pub mod acr_net {
             }
         } else {
             ipv6_lit_loop(s, 0, n, 0, None)
+        }
+    }
+
+    /// Collect the decimal octet values of a validated dotted-decimal IPv4 literal s[pos..n).
+    // local
+    fn ipv4_octets(s: String, pos: i64, n: i64, acc: Vec<i64>) -> Vec<i64> {
+        let r = ipv4_parse_oct(s, pos, n, 0, 0);
+        if r.is_none() {
+            reverse(acc)
+        } else {
+            let npos = head(r);
+            let acc1 = cons(tail(r), acc);
+            if (npos < n) {
+                ipv4_octets(s, al_wrap((npos + 1)), n, acc1)
+            } else {
+                reverse(acc1)
+            }
         }
     }
 
@@ -936,10 +953,17 @@ pub mod acr_net {
         }
     }
 
-    /// Canonicalize a valid IPv6 literal into RFC-5952 lowercase form matching rt_acr_fmt_ipv6.
+    /// Canonicalize a nameserver literal into the text rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 report for its
+    /// replies: dotted decimal without leading zeros for IPv4 ("localhost" as 127.0.0.1) and RFC-5952
+    /// lowercase form for IPv6. Non-literals are returned unchanged.
     // local
     fn dns_canonical_ip(ip: String) -> String {
-        if (!al_truthy(ipv6_literal_p(ip))) {
+        if (ip == "localhost") {
+            "127.0.0.1"
+        } else if al_truthy(ipv4_literal_p(ip)) {
+            let os = ipv4_octets(ip, 0, ip.len(), None);
+            concat((nth(0, os)).to_string(), ".", (nth(1, os)).to_string(), ".", (nth(2, os)).to_string(), ".", (nth(3, os)).to_string())
+        } else if (!al_truthy(ipv6_literal_p(ip))) {
             ip
         } else {
             let n = ip.len();
@@ -959,6 +983,7 @@ pub mod acr_net {
     }
 
     /// Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
+    /// Accepts only datagrams whose peer equals server-ip (already canonicalized) and server-port.
     // local
     // !caps: !io
     fn dns_recv_loop(fd: i64, txid: i64, qtype: i64, server_ip: String, server_port: i64, deadline_ns: i64) -> Vec<String> {
