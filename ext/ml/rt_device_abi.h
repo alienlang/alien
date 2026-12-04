@@ -1,13 +1,27 @@
 #ifndef ALIEN_ML_RT_DEVICE_ABI_H
 #define ALIEN_ML_RT_DEVICE_ABI_H
 
+#include <float.h>
+#include <limits.h>
 #include <stdint.h>
+
+/* PTX scalar storage and the loaded driver interfaces use these exact widths. */
+_Static_assert(CHAR_BIT == 8 && sizeof(int) == 4 && sizeof(long long) == 8 &&
+               sizeof(uintptr_t) == 8, "CUDA device ABI requires a 64-bit host with 8-bit bytes");
+_Static_assert(sizeof(float) == 4 && sizeof(double) == 8 && FLT_RADIX == 2 &&
+               FLT_MANT_DIG == 24 && DBL_MANT_DIG == 53, "CUDA device ABI requires binary32 and binary64");
+
+/* Decode a raw wire word without requiring host-native byte order or alignment. */
+static inline uint32_t rt_device_le32(const uint8_t bytes[4]) {
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+           ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+}
 
 /* Shared, SDK-header-free ABI types for dlopen callers and test DSOs. Keep
  * opaque handle types identical across translation units, not just the same size. */
 typedef int CUresult;
 typedef int CUdevice;
-typedef uint64_t CUdeviceptr;
+typedef unsigned long long CUdeviceptr;
 typedef struct CUctx_st *CUcontext;
 typedef struct CUmod_st *CUmodule;
 typedef struct CUfunc_st *CUfunction;
@@ -19,6 +33,8 @@ typedef int CUjit_option;
 typedef int CUstreamCaptureMode;
 
 #define CUDA_SUCCESS 0
+#define RT_CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED 900
+#define RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED 901
 #define CU_STREAM_CAPTURE_MODE_GLOBAL 0
 #define CU_STREAM_CAPTURE_MODE_THREAD_LOCAL 1
 #define CU_STREAM_CAPTURE_MODE_RELAXED 2
@@ -82,6 +98,12 @@ typedef enum {
     ncclMin = 3,
     ncclAvg = 4
 } ncclRedOp_t;
+
+_Static_assert(sizeof(cublasOperation_t) == 4 && sizeof(cublasMath_t) == 4 &&
+               sizeof(cudaDataType_t) == 4 && sizeof(cublasComputeType_t) == 4 &&
+               sizeof(cublasGemmAlgo_t) == 4, "cuBLAS ABI requires 32-bit enums");
+_Static_assert(sizeof(ncclDataType_t) == 4 && sizeof(ncclRedOp_t) == 4 &&
+               sizeof(ncclUniqueId) == 128 && _Alignof(ncclUniqueId) == 1, "NCCL ABI mismatch");
 
 #define ncclSuccess 0
 
