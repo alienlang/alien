@@ -52,7 +52,8 @@
          (if (< idx n64)
            (put! out idx (max (at x idx) zero))))))
 
-  ;; Returns the quoted Alien-S-GPU AST for overflow-safe f32 SiLU (x * sigmoid(x)) via exp2-approx.
+  ;; Returns the quoted Alien-S-GPU AST for overflow-safe f32 SiLU (x * sigmoid(x)) via exp2-approx;
+  ;; -Inf maps to 0.0 and a finite x whose exp underflows keeps the sign of x * 0.
   (def kernel-silu-f32 () -> any
     '(def-kernel silu-f32
        ((x (slice f32 global))
@@ -63,15 +64,18 @@
               (n64 i64 (cast i64 n))
               (zero f32 0.0)
               (one f32 1.0)
+              (neg-flt-max f32 -3.4028234663852886e38)
               (log2e f32 1.4426950408889634))
          (if (< idx n64)
            (let ((v f32 (at x idx))
-                 (sig f32 zero))
+                 (res f32 zero))
              (if (>= v zero)
-               (set! sig (/ one (+ one (exp2-approx (* (neg v) log2e)))))
+               (set! res (/ v (+ one (exp2-approx (* (neg v) log2e)))))
                (let ((ex f32 (exp2-approx (* v log2e))))
-                 (set! sig (/ ex (+ one ex)))))
-             (put! out idx (* v sig)))))))
+                 (if (< v neg-flt-max)
+                   (set! res zero)
+                   (set! res (* v (/ ex (+ one ex)))))))
+             (put! out idx res))))))
 
   ;; Returns the quoted Alien-S-GPU AST for single-block strided f32 sum reduction using warp shuffles and SMEM.
   (def kernel-reduce-sum-f32 () -> any

@@ -22,6 +22,9 @@
 (import exp.ml.gpu_fe :as fe)
 (import exp.ml.gpu_verify :as gv)
 (import exp.ml.gpu_bank_check :as gbc)
+(import exp.ml.simt_sim :as sim)
+(import exp.ml.cuda_ops :as cops)
+(import exp.ml.kernels :as kerns)
 (import exp.ml.cpu_emit :as ce)
 (import exp.ml.flash_attn :as fa)
 (import exp.ml.fuse :as fu)
@@ -72,6 +75,14 @@
            (num/f64-le (num/f64-abs (f64- actual expected)) tol))
     t
     (error (cat "FAIL: " msg " expected " (str expected) " +/- " (str tol) ", got " (str actual)))))
+
+;; Asserts actual is +0.0, the value math_pure gives silu and gelu at -Inf.
+(def- assert-pos-zero ((msg str) (actual f64)) -> bool
+  (assert-true msg (and (f64= actual 0.0) (not (num/f64-neg-zero-p actual)))))
+
+;; Asserts actual is -0.0: a finite negative x whose exp underflows keeps the sign of x * 0.
+(def- assert-neg-zero ((msg str) (actual f64)) -> bool
+  (assert-true msg (num/f64-neg-zero-p actual)))
 
 ;; Returns max absolute difference between two f64 lists.
 (def- max-abs-diff ((a (list f64)) (b (list f64)) (acc f64)) -> f64
@@ -247,7 +258,7 @@
     (let* ((pinf (num/f64-inf))
            (ninf (num/f64-ninf))
            (nanv (f64/ 0.0 0.0))
-           (xs-vals (list ninf -100.0 -1.5 0.0 1.5 100.0 pinf nanv))
+           (xs-vals (list ninf -200.0 -1.5 0.0 1.5 100.0 pinf nanv))
            (x-in (ten/tensor-from-f32-list '(8) xs-vals))
            ;; Fuse 2 ops (mul by 1.0 + activation) so fuse-graph creates a fused pointwise kernel.
            (cg (assert-ok "compile fused activations"
@@ -268,6 +279,8 @@
            (tanh-v (assert-ok "dl tanh" (xrt/ml-to-host-list! sess (nth 3 outs)))))
       ;; Verify silu(-Inf) == 0.0 (not NaN), silu(+Inf) == +Inf, silu(NaN) == NaN
       (assert-close "fused silu(-Inf) == 0.0" 0.0 (nth 0 silu-v) 0.0)
+      (assert-pos-zero "fused silu(-Inf) is +0.0" (nth 0 silu-v))
+      (assert-neg-zero "fused silu(-200) keeps -0.0" (nth 1 silu-v))
       (assert-close "fused silu(-1.5)" (mp/silu -1.5) (nth 2 silu-v) 1.0e-5)
       (assert-close "fused silu(0.0)" 0.0 (nth 3 silu-v) 1.0e-6)
       (assert-close "fused silu(1.5)" (mp/silu 1.5) (nth 4 silu-v) 1.0e-5)
@@ -275,6 +288,8 @@
       (assert-true "fused silu(NaN) is NaN" (num/f64-nan-p (nth 7 silu-v)))
       ;; Verify gelu(-Inf) == 0.0 (not NaN), gelu(+Inf) == +Inf, gelu(NaN) == NaN
       (assert-close "fused gelu(-Inf) == 0.0" 0.0 (nth 0 gelu-v) 0.0)
+      (assert-pos-zero "fused gelu(-Inf) is +0.0" (nth 0 gelu-v))
+      (assert-neg-zero "fused gelu(-200) keeps -0.0" (nth 1 gelu-v))
       (assert-close "fused gelu(-1.5)" (mp/gelu-exact -1.5) (nth 2 gelu-v) 1.0e-4)
       (assert-close "fused gelu(0.0)" 0.0 (nth 3 gelu-v) 1.0e-6)
       (assert-close "fused gelu(1.5)" (mp/gelu-exact 1.5) (nth 4 gelu-v) 1.0e-4)
@@ -292,6 +307,121 @@
       (rt/rt-free sess (ten/tensor-rt-handle (nth 1 outs)))
       (rt/rt-free sess (ten/tensor-rt-handle (nth 2 outs)))
       (rt/rt-free sess (ten/tensor-rt-handle (nth 3 outs))))
+
+    ;; 2f. Eager CPU runtime (rt_ops.h) silu/gelu on -Inf/+Inf/NaN across f32 (scalar + AVX-512), f64, f16, bf16
+    ;;     and SIMT parity on cuda_ops and kernels.aln: -Inf gives +0.0 and a finite x whose exp underflows
+    ;;     keeps -0.0, as in math_pure (triton.aln is covered by m8_triton_dsl_test).
+    (let* ((pinf (num/f64-inf))
+           (ninf (num/f64-ninf))
+           (nanv (f64/ 0.0 0.0))
+           (x32 (ten/tensor-from-f32-list '(5) (list ninf 1.5 pinf nanv -200.0)))
+           (x64 (ten/tensor-from-f64-list '(5) (list ninf 1.5 pinf nanv -800.0)))
+           (x16 (ten/ml-eval-pure (ops/t-cast x32 'f16)))
+           (xbf (ten/ml-eval-pure (ops/t-cast x32 'bf16)))
+           (x32-16 (ten/tensor-from-f32-list '(16)
+                     (list ninf 1.5 pinf nanv -1.0 0.0 2.0 -2.0 3.0 -3.0 4.0 -4.0 5.0 -5.0 6.0 -200.0)))
+           (eo (assert-ok "eager silu/gelu edges"
+                 (xrt/ml-run! sess
+                   (list (ops/t-silu x32) (ops/t-gelu x32)
+                         (ops/t-silu x64) (ops/t-gelu x64)
+                         (ops/t-silu x16) (ops/t-gelu x16)
+                         (ops/t-silu xbf) (ops/t-gelu xbf)
+                         (ops/t-silu x32-16) (ops/t-gelu x32-16))
+                   nil)))
+           (es32 (assert-ok "dl es32" (xrt/ml-to-host-list! sess (nth 0 eo))))
+           (eg32 (assert-ok "dl eg32" (xrt/ml-to-host-list! sess (nth 1 eo))))
+           (es64 (assert-ok "dl es64" (xrt/ml-to-host-list! sess (nth 2 eo))))
+           (eg64 (assert-ok "dl eg64" (xrt/ml-to-host-list! sess (nth 3 eo))))
+           (es16 (assert-ok "dl es16" (xrt/ml-to-host-list! sess (nth 4 eo))))
+           (eg16 (assert-ok "dl eg16" (xrt/ml-to-host-list! sess (nth 5 eo))))
+           (esbf (assert-ok "dl esbf" (xrt/ml-to-host-list! sess (nth 6 eo))))
+           (egbf (assert-ok "dl egbf" (xrt/ml-to-host-list! sess (nth 7 eo))))
+           (es16v (assert-ok "dl es16v" (xrt/ml-to-host-list! sess (nth 8 eo))))
+           (eg16v (assert-ok "dl eg16v" (xrt/ml-to-host-list! sess (nth 9 eo)))))
+      (assert-close "eager f32 silu(-Inf) == 0.0" 0.0 (nth 0 es32) 0.0)
+      (assert-true "eager f32 silu(+Inf) == +Inf" (and (num/f64-inf-p (nth 2 es32)) (f64> (nth 2 es32) 0.0)))
+      (assert-true "eager f32 silu(NaN) is NaN" (num/f64-nan-p (nth 3 es32)))
+      (assert-close "eager f32 gelu(-Inf) == 0.0" 0.0 (nth 0 eg32) 0.0)
+      (assert-true "eager f32 gelu(+Inf) == +Inf" (and (num/f64-inf-p (nth 2 eg32)) (f64> (nth 2 eg32) 0.0)))
+      (assert-true "eager f32 gelu(NaN) is NaN" (num/f64-nan-p (nth 3 eg32)))
+      (assert-close "eager f64 silu(-Inf) == 0.0" 0.0 (nth 0 es64) 0.0)
+      (assert-close "eager f64 gelu(-Inf) == 0.0" 0.0 (nth 0 eg64) 0.0)
+      (assert-close "eager f16 silu(-Inf) == 0.0" 0.0 (nth 0 es16) 0.0)
+      (assert-close "eager f16 gelu(-Inf) == 0.0" 0.0 (nth 0 eg16) 0.0)
+      (assert-close "eager bf16 silu(-Inf) == 0.0" 0.0 (nth 0 esbf) 0.0)
+      (assert-close "eager bf16 gelu(-Inf) == 0.0" 0.0 (nth 0 egbf) 0.0)
+      (assert-close "eager avx512 f32 silu(-Inf) == 0.0" 0.0 (nth 0 es16v) 0.0)
+      (assert-close "eager avx512 f32 gelu(-Inf) == 0.0" 0.0 (nth 0 eg16v) 0.0)
+      (assert-pos-zero "eager f32 silu(-Inf) is +0.0" (nth 0 es32))
+      (assert-pos-zero "eager f32 gelu(-Inf) is +0.0" (nth 0 eg32))
+      (assert-pos-zero "eager f64 silu(-Inf) is +0.0" (nth 0 es64))
+      (assert-pos-zero "eager f64 gelu(-Inf) is +0.0" (nth 0 eg64))
+      (assert-pos-zero "eager f16 silu(-Inf) is +0.0" (nth 0 es16))
+      (assert-pos-zero "eager bf16 gelu(-Inf) is +0.0" (nth 0 egbf))
+      (assert-pos-zero "eager avx512 f32 silu(-Inf) is +0.0" (nth 0 es16v))
+      (assert-pos-zero "eager avx512 f32 gelu(-Inf) is +0.0" (nth 0 eg16v))
+      (assert-neg-zero "eager f32 silu(-200) keeps -0.0" (nth 4 es32))
+      (assert-neg-zero "eager f32 gelu(-200) keeps -0.0" (nth 4 eg32))
+      (assert-neg-zero "eager f64 silu(-800) keeps -0.0" (nth 4 es64))
+      (assert-neg-zero "eager f64 gelu(-800) keeps -0.0" (nth 4 eg64))
+      (assert-neg-zero "eager f16 silu(-200) keeps -0.0" (nth 4 es16))
+      (assert-neg-zero "eager f16 gelu(-200) keeps -0.0" (nth 4 eg16))
+      (assert-neg-zero "eager bf16 silu(-200) keeps -0.0" (nth 4 esbf))
+      (assert-neg-zero "eager bf16 gelu(-200) keeps -0.0" (nth 4 egbf))
+      (assert-neg-zero "eager avx512 f32 silu(-200) keeps -0.0" (nth 15 es16v))
+      (assert-neg-zero "eager avx512 f32 gelu(-200) keeps -0.0" (nth 15 eg16v))
+      (rt/rt-free sess (ten/tensor-rt-handle (nth 0 eo)))
+      (rt/rt-free sess (ten/tensor-rt-handle (nth 1 eo)))
+      (rt/rt-free sess (ten/tensor-rt-handle (nth 2 eo)))
+      (rt/rt-free sess (ten/tensor-rt-handle (nth 3 eo)))
+      (rt/rt-free sess (ten/tensor-rt-handle (nth 4 eo)))
+      (rt/rt-free sess (ten/tensor-rt-handle (nth 5 eo)))
+      (rt/rt-free sess (ten/tensor-rt-handle (nth 6 eo)))
+      (rt/rt-free sess (ten/tensor-rt-handle (nth 7 eo)))
+      (rt/rt-free sess (ten/tensor-rt-handle (nth 8 eo)))
+      (rt/rt-free sess (ten/tensor-rt-handle (nth 9 eo)))
+      ;; Also verify cuda_ops silu/gelu and kernels.aln kernel-silu-f32 on -Inf/+Inf/NaN via simt_sim.
+      (let* ((ks (cops/cuda-op-unary-kernel 'silu 'f32))
+             (kg (cops/cuda-op-unary-kernel 'gelu 'f32))
+             (kk (assert-ok "verify kernel-silu-f32"
+                   (gv/verify-kernel (assert-ok "parse kernel-silu-f32" (fe/parse-kernel (kerns/kernel-silu-f32))))))
+             (inb (sim/buf-f32-from-list (list ninf 1.5 pinf nanv -200.0)))
+             (rs (assert-ok "sim cuda silu"
+                   (sim/sim-launch ks '(1 1 1)
+                     (list (sim/sim-arg-slice 'f32 inb)
+                           (sim/sim-arg-slice 'f32 (sim/buf-f32-make 5 0.0))
+                           (sim/sim-arg-scalar 'i64 5))
+                     100000)))
+             (rg (assert-ok "sim cuda gelu"
+                   (sim/sim-launch kg '(1 1 1)
+                     (list (sim/sim-arg-slice 'f32 inb)
+                           (sim/sim-arg-slice 'f32 (sim/buf-f32-make 5 0.0))
+                           (sim/sim-arg-scalar 'i64 5))
+                     100000)))
+             (rk (assert-ok "sim kernel-silu-f32"
+                   (sim/sim-launch kk '(1 1 1)
+                     (list (sim/sim-arg-slice 'f32 inb)
+                           (sim/sim-arg-slice 'f32 (sim/buf-f32-make 5 0.0))
+                           (sim/sim-arg-scalar 'i32 5))
+                     100000)))
+             (cs (sim/buf-f32-to-list (get (cadr rs) "out")))
+             (cgv (sim/buf-f32-to-list (get (cadr rg) "out")))
+             (ck (sim/buf-f32-to-list (get (cadr rk) "out"))))
+        (assert-close "cuda_ops silu(-Inf) == 0.0" 0.0 (nth 0 cs) 0.0)
+        (assert-true "cuda_ops silu(+Inf) == +Inf" (and (num/f64-inf-p (nth 2 cs)) (f64> (nth 2 cs) 0.0)))
+        (assert-true "cuda_ops silu(NaN) is NaN" (num/f64-nan-p (nth 3 cs)))
+        (assert-close "cuda_ops gelu(-Inf) == 0.0" 0.0 (nth 0 cgv) 0.0)
+        (assert-true "cuda_ops gelu(+Inf) == +Inf" (and (num/f64-inf-p (nth 2 cgv)) (f64> (nth 2 cgv) 0.0)))
+        (assert-true "cuda_ops gelu(NaN) is NaN" (num/f64-nan-p (nth 3 cgv)))
+        (assert-close "kernel-silu-f32(-Inf) == 0.0" 0.0 (nth 0 ck) 0.0)
+        (assert-true "kernel-silu-f32(+Inf) == +Inf" (and (num/f64-inf-p (nth 2 ck)) (f64> (nth 2 ck) 0.0)))
+        (assert-true "kernel-silu-f32(NaN) is NaN" (num/f64-nan-p (nth 3 ck)))
+        (assert-pos-zero "cuda_ops silu(-Inf) is +0.0" (nth 0 cs))
+        (assert-pos-zero "cuda_ops gelu(-Inf) is +0.0" (nth 0 cgv))
+        (assert-pos-zero "kernel-silu-f32(-Inf) is +0.0" (nth 0 ck))
+        (assert-neg-zero "cuda_ops silu(-200) keeps -0.0" (nth 4 cs))
+        (assert-neg-zero "cuda_ops gelu(-200) keeps -0.0" (nth 4 cgv))
+        (assert-neg-zero "kernel-silu-f32(-200) keeps -0.0" (nth 4 ck))))
 
     ;; 2d. cpu_emit alien_safe_exp2f: 2^127.6 finite (~2.578e38, not +Inf), 2^-130 subnormal (> 0), NaN -> NaN.
     (let* ((exp2-ast

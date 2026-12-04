@@ -1641,6 +1641,47 @@
       t
       (error (cat "quant edges failed: " (format-sexp r))))))
 
+;; Returns the first of cpu-flags missing from /proc/cpuinfo, or nil when the host has them all.
+(def- missing-cpu-flag ((cpu-flags (list str))) -> any !exec
+  (cond
+    ((null cpu-flags) nil)
+    ((fx= (at (sh/exec-cmd (list "grep" "-qw" (car cpu-flags) "/proc/cpuinfo") "") 0) 0)
+     (missing-cpu-flag (cdr cpu-flags)))
+    (t (car cpu-flags))))
+
+;; Compiles rt_perf_r2_test.c for one ISA (default -ffp-contract) and runs it, or prints [SKIP]
+;; when the host CPU lacks one of cpu-flags; a failed assertion aborts the binary and the suite.
+(def- run-perf-r2-variant! ((cc str) (label str) (isa (list str)) (cpu-flags (list str)) (bin str)) -> bool (!io !exec)
+  (if (not (null (missing-cpu-flag cpu-flags)))
+    (progn
+      (print (cat "  [SKIP] " label ": host CPU lacks " (missing-cpu-flag cpu-flags)))
+      t)
+    (let* ((_b (build-rt-variant! label
+                 (append (cons cc (cons "-std=c11" (cons "-O1" isa)))
+                         (list "-Wall" "-Wextra" "-Werror" "tests/ml/rt_perf_r2_test.c" "-o" bin
+                               "-pthread" "-ldl" "-lm"))
+                 bin))
+           (res (sh/exec-cmd (list bin) "")))
+      (if (fx= (at res 0) 0)
+        t
+        (error (cat label " failed: " (at res 2)))))))
+
+;; Builds a Foundation-only runtime and runs the inner-kernel regressions on the native,
+;; AVX-512F-only, and AVX2+FMA paths (thread-count and column-split invariance included).
+(def- test-perf-r2! ((tmpdir str)) -> bool (!io !exec)
+  (let* ((cc "/usr/local/fbcode/platform010/bin/clang.par")
+         (b-foundation (sh/path-join tmpdir "rt_avx512f.o"))
+         (_f (build-rt-variant! "AVX-512F-only runtime"
+                (list cc "-std=c11" "-O1" "-mavx512f" "-mno-avx512dq" "-Wall" "-Wextra" "-Werror"
+                      "-c" "ext/ml/alien_ml_rt.c" "-o" b-foundation)
+                b-foundation)))
+    (run-perf-r2-variant! cc "PERF-R2 native regressions" (list "-march=native") nil
+                          (sh/path-join tmpdir "rt_perf_r2_native"))
+    (run-perf-r2-variant! cc "PERF-R2 AVX-512F-only regressions" (list "-mavx512f" "-mno-avx512dq")
+                          (list "avx512f") (sh/path-join tmpdir "rt_perf_r2_avx512f"))
+    (run-perf-r2-variant! cc "PERF-R2 AVX2+FMA regressions" (list "-mavx2" "-mfma")
+                          (list "avx2" "fma") (sh/path-join tmpdir "rt_perf_r2_avx2"))))
+
 ;; ---------------------------------------------------------------------------
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
@@ -1754,6 +1795,8 @@
                 (print "M9-6: Certifying Triton PTX (tile-q8-gemv, tile-q4-gemv, tile-paged-attn-decode)...")
                 (test-certifying-triton-ptx! tmpdir b-native)
                 (test-tile-geometry-and-score-edges)
+                (test-perf-r2! tmpdir)
+                (print "  [OK] PERF-R2: AVX-512F build, SIMD edge, and thread/split invariance regressions passed")
                 0)))))
     (sh/rm-rf tmpdir)
     (if (and (vecp run-res) (eq (at run-res 0) 'ok))

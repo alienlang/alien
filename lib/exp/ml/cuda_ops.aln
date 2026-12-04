@@ -222,6 +222,10 @@
   (def- ksym ((parts (list str))) -> sym
     (sym (string-join parts "")))
 
+  ;; Builds a test that holds only for -Inf of float type dt, since every finite value is >= -max-finite.
+  (def- neg-inf-p-expr ((dt sym) (x any)) -> any
+    (list '< x (if (eq dt 'f32) -3.4028234663852886e38 -1.7976931348623157e308)))
+
   ;; Returns a typed zero literal DSL expression for scalar type dt.
   (def- zero-expr ((dt sym)) -> any
     (cond
@@ -511,11 +515,10 @@
              (list 'let (list (list 'sg_e dt (exp-expr dt x)))
                    '(/ sg_e (+ 1.0 sg_e)))))
       ((eq op 'silu)
-       (list '* x
-             (list 'if (list '>= x 0.0)
-                   (list '/ 1.0 (list '+ 1.0 (exp-expr dt (list 'neg x))))
-                   (list 'let (list (list 'sl_e dt (exp-expr dt x)))
-                         '(/ sl_e (+ 1.0 sl_e))))))
+       (list 'if (list '>= x 0.0)
+             (list '/ x (list '+ 1.0 (exp-expr dt (list 'neg x))))
+             (list 'let (list (list 'sl_e dt (exp-expr dt x)))
+                   (list 'if (neg-inf-p-expr dt x) 0.0 (list '* x '(/ sl_e (+ 1.0 sl_e)))))))
       ((eq op 'tanh)
        (list 'if (list '>= x 0.0)
              (list 'let (list (list 'th_e dt (exp-expr dt (list '* -2.0 x))))
@@ -537,7 +540,7 @@
                    (list 'gl_erfc dt (list '* 'gl_p (exp-expr dt '(neg (* gl_az gl_az))))))
              (list 'if (list '>= x 0.0)
                    (list '* (list '* 0.5 x) '(- 2.0 gl_erfc))
-                   (list '* (list '* 0.5 x) 'gl_erfc))))
+                   (list 'if (neg-inf-p-expr dt x) 0.0 (list '* (list '* 0.5 x) 'gl_erfc)))))
       (t (error (cat "cuda_ops: unsupported unary op: " (str op))))))
 
   ;; Builds an Alien-S-GPU expression computing pow(a, b) for f32 or f64 with the IEEE-754 / C99

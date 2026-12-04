@@ -39,6 +39,30 @@
            (y (tl-mul (tl-silu (tl-bias-add xv bv)) gv)))
     (tl-store out (offs) y :mask (< offs n))))
 
+;; 1D tl-silu tile used to pin SiLU's -Inf, finite-underflow, +Inf, and NaN results.
+(tr/deftile edge-silu-1d
+  (((x (slice f32 global))
+    (out (slice f32 global mut))
+    (n i32))
+   :meta (BLOCK_N))
+  (tl-let ((pid (tl-program-id 0))
+           (offs (tl-add (tl-mul pid BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (xv (tl-load x (offs) :mask (< offs n) :other 0.0))
+           (y (tl-silu xv)))
+    (tl-store out (offs) y :mask (< offs n))))
+
+;; 1D tl-gelu tile used to pin GELU's -Inf, finite-underflow, +Inf, and NaN results.
+(tr/deftile edge-gelu-1d
+  (((x (slice f32 global))
+    (out (slice f32 global mut))
+    (n i32))
+   :meta (BLOCK_N))
+  (tl-let ((pid (tl-program-id 0))
+           (offs (tl-add (tl-mul pid BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (xv (tl-load x (offs) :mask (< offs n) :other 0.0))
+           (y (tl-gelu xv)))
+    (tl-store out (offs) y :mask (< offs n))))
+
 ;; Custom 2D matmul + bias + ReLU kernel written directly via (deftile ...).
 (tr/deftile custom-matmul-relu
   (((a (slice f32 global))
@@ -454,6 +478,38 @@
     (assert-f32-close "deftile 2D vs f64 ref" ref sim-out 1.0e-4))
   (print "  [OK] M8-1: staged (deftile ...) macro (custom 1D SwiGLU + 2D matmul-ReLU, bit-exact TV)")
   t)
+
+;; Runs one 1D activation tile on (-Inf, -200, 1.5, +Inf, NaN) in simt_sim and ptx_interp (bit-exact).
+(def- run-edge-act-tile ((label str) (cr any)) -> (list any) !io
+  (let* ((cfg (tr/make-tileoptconfig 1 32 1 1 1 0 nil t 1))
+         (k (nth 0 cr))
+         (ptx (assert-ok (cat label " ptx") (pe/emit-ptx k 'sm_80)))
+         (xs (list (num/f64-ninf) -200.0 1.5 (num/f64-inf) (f64/ 0.0 0.0)))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list xs))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 5 0.0))
+                     (sim/sim-arg-scalar 'i32 5)))
+         (grid (tr/tile-1d-grid 5 cfg))
+         (r-sim (assert-ok (cat label " sim") (sim/sim-launch k grid args 200000)))
+         (r-ptx (assert-ok (cat label " ptx_interp") (pi/ptx-launch-for-kernel ptx k grid args 200000)))
+         (out (sim/buf-f32-to-list (get-out-buf label (cadr r-sim) "out"))))
+    (assert-f32-bits-eq (cat label " ptx_interp == sim") out
+                        (sim/buf-f32-to-list (get-out-buf label (cadr r-ptx) "out")))
+    (assert-true (cat label "(-Inf) is +0.0")
+                 (and (f64= (nth 0 out) 0.0) (not (num/f64-neg-zero-p (nth 0 out)))))
+    (assert-true (cat label "(-200) keeps -0.0") (num/f64-neg-zero-p (nth 1 out)))
+    (assert-true (cat label "(+Inf) is +Inf") (and (num/f64-inf-p (nth 3 out)) (f64> (nth 3 out) 0.0)))
+    (assert-true (cat label "(NaN) is NaN") (num/f64-nan-p (nth 4 out)))
+    out))
+
+;; tl-silu and tl-gelu map -Inf to +0.0 (not Inf * 0 = NaN) and keep -0.0 when a finite exp underflows.
+(def test-activation-edges () -> bool !io
+  (let* ((cfg (tr/make-tileoptconfig 1 32 1 1 1 0 nil t 1))
+         (s-out (run-edge-act-tile "tl-silu" (assert-ok "edge silu compile" (edge-silu-1d cfg))))
+         (g-out (run-edge-act-tile "tl-gelu" (assert-ok "edge gelu compile" (edge-gelu-1d cfg)))))
+    (assert-true "tl-silu(1.5) close to f64 ref" (f64< (abs-diff (nth 2 s-out) (ref-silu 1.5)) 1.0e-5))
+    (assert-true "tl-gelu(1.5) close to f64 ref" (f64< (abs-diff (nth 2 g-out) (ref-gelu 1.5)) 1.0e-4))
+    (print "  [OK] M8-1b: tl-silu/tl-gelu -Inf, finite-underflow, +Inf, and NaN edges (sim == ptx_interp)")
+    t))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 2: Pass 2 Bank-Conflict Elimination & Pass 3/4 Codegen Proof
@@ -1254,6 +1310,7 @@
             (lambda ()
               (print "M8-1: Staged (deftile ...) macro (custom 1D SwiGLU + 2D matmul-ReLU)...")
               (test-deftile-macro)
+              (test-activation-edges)
               (print "M8-2: 5 Pure GPU Optimization Passes (bank-conflict elim, cp.async, mma.sync, fusion)...")
               (test-passes-bank-cpasync-mma)
               (print "M8-3: Built-in Translation Validation on all 4 built-in tile kernels...")

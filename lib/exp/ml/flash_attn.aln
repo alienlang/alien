@@ -19,19 +19,22 @@
       ((fx<= a 0) 1)
       (t (fx/ (fx+ a (fx- b 1)) b))))
 
-  ;; Validates positive FlashAttention-2 tile and head dimensions before constructing kernel ASTs.
+  ;; Bounds dimensions before computing shared-memory products with wrapping fixnum arithmetic.
   (def- validate-flash-dims ((br i64) (bc i64) (head-dim i64)) -> bool
     (cond
       ((or (fx<= br 0) (fx<= bc 0))
        (error "flash_attn: br and bc tile sizes must be positive"))
       ((fx<= head-dim 0)
        (error "flash_attn: head-dim must be positive"))
+      ((or (fx> br 12288) (fx> bc 12288) (fx> head-dim 12288))
+       (error "flash_attn: dimensions exceed the 49152-byte shared memory limit"))
       (t t)))
 
-  ;; Computes an odd shared-memory row stride (head-dim + 1 when even) so gcd(stride, 32) == 1
-  ;; and per-lane row accesses (tid * stride + d) incur zero 32-bank conflicts.
-  (def- smem-row-stride ((head-dim i64)) -> i64
-    (if (fx= (fxand head-dim 1) 0) (fx+ head-dim 1) head-dim))
+  ;; Pads rows to an odd stride to avoid bank conflicts, unless padding would exceed 48 KiB.
+  (def- smem-row-stride ((head-dim i64) (used-words i64) (pad-words i64)) -> i64
+    (if (and (fx= (fxand head-dim 1) 0) (fx<= (fx+ used-words pad-words) 12288))
+      (fx+ head-dim 1)
+      head-dim))
 
   ;; Computes the 3D launch grid (grid-x grid-y grid-z) for flash-attn-fwd-kernel.
   (def flash-attn-fwd-grid ((bh i64) (seq-len i64) (br i64)) -> (list i64)
@@ -44,7 +47,8 @@
   ;; Builds the Alien-S-GPU AST for tiled online-softmax FlashAttention-2 forward (O, L in O(N) memory).
   (def flash-attn-fwd-kernel ((br i64) (bc i64) (head-dim i64) (causal-p bool)) -> any
     (let* ((_ (validate-flash-dims br bc head-dim))
-           (d-stride (smem-row-stride head-dim))
+           (used-words (fx* 2 (fx* (fx+ br bc) head-dim)))
+           (d-stride (smem-row-stride head-dim used-words (fx* 2 br)))
            (q-smem (fx* br d-stride))
            (kv-smem (fx* bc head-dim))
            (kname (if causal-p 'flash-attn-fwd-causal 'flash-attn-fwd))
@@ -163,9 +167,12 @@
   ;; Builds the Alien-S-GPU AST for tiled recomputation FlashAttention-2 backward (dQ, dK, dV in O(N) memory).
   (def flash-attn-bwd-kernel ((br i64) (bc i64) (head-dim i64) (causal-p bool)) -> any
     (let* ((_ (validate-flash-dims br bc head-dim))
-           (d-stride (smem-row-stride head-dim))
-           (q-stride (if causal-p d-stride head-dim))
            (q-logical (fx* br head-dim))
+           (kv-rows (fx* 4 bc))
+           (used-words (fx+ (fx* kv-rows head-dim) (fx* 2 (fx+ q-logical br))))
+           (d-stride (smem-row-stride head-dim used-words kv-rows))
+           (kv-pad (fx* kv-rows (fx- d-stride head-dim)))
+           (q-stride (if causal-p (smem-row-stride head-dim (fx+ used-words kv-pad) (fx* 2 br)) head-dim))
            (q-smem (fx* br q-stride))
            (kv-smem (fx* bc d-stride))
            (kname (if causal-p 'flash-attn-bwd-causal 'flash-attn-bwd))
