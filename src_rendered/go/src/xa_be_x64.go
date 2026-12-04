@@ -17893,7 +17893,9 @@ func xaBeX64LvCallUseMask(tgt any, callArityM any) any {
 }
 
 // Compute the 17-bit liveness mask (bits 0..15 = GPRs, bit 16 = RFLAGS) immediately BEFORE `ins` given `live` after.
-// Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176.
+// Conservatively over-approximates reads and under-approximates defs for every x86-64 IR opcode 0..176. A call also
+// reads the GC root registers rbx/r14/r15 (49160): a callee saves them into GC-scanned slots, so the nil scrub of a
+// dead arena pointer before `rt_arena_exit` (xa-be-x64-emit-arena-exit) must never be deleted as a dead def.
 func xaBeX64LvStep(ins any, live any, lblToBid any, liveInM any, callArityM any, retMask any) any {
 	op := alHead(ins)
 	__xar_case_k := op
@@ -17940,10 +17942,10 @@ func xaBeX64LvStep(ins any, live any, lblToBid any, liveInM any, callArityM any,
 		if alEqual(tgt, "rt_tail_guard_chk") {
 			return 65535
 		} else {
-			return ((live & 61496) | xaBeX64LvCallUseMask(tgt, callArityM))
+			return ((live & 61496) | (49160 | xaBeX64LvCallUseMask(tgt, callArityM)))
 		}
 	case 59:
-		return ((live & 61496) | (14326 | alWrap(alShl(1, nth(1, ins)))))
+		return ((live & 61496) | (63486 | alWrap(alShl(1, nth(1, ins)))))
 	case 1:
 		return ((live & (131071 ^ alWrap(alShl(1, nth(1, ins))))) | alWrap(alShl(1, nth(2, ins))))
 	case 2, 14, 38, 135, 143:
@@ -18035,7 +18037,8 @@ func xaBeX64LvStep(ins any, live any, lblToBid any, liveInM any, callArityM any,
 }
 
 // Summarize a straight-line basic-block body (reversed, excluding trailing terminator) in one O(|blk|) pass,
-// returning a packed fixnum `(fxor blk-use (fxshl blk-kill 17))` for O(1)-per-block fixpoint iteration.
+// returning a packed fixnum `(fxor blk-use (fxshl blk-kill 17))` for O(1)-per-block fixpoint iteration (calls read
+// the GC root registers exactly as in xa-be-x64-lv-step).
 func xaBeX64LvBodyUd(revBody any, u any, k any, callArityM any) any {
 	if (revBody == nil) {
 		return (u | alWrap(alShl(k, 17)))
@@ -18054,7 +18057,7 @@ func xaBeX64LvBodyUd(revBody any, u any, k any, callArityM any) any {
 			} else {
 				return xaBeX64LvBodyUd(
 					rem,
-					((u & 61496) | xaBeX64LvCallUseMask(tgt, callArityM)),
+					((u & 61496) | (49160 | xaBeX64LvCallUseMask(tgt, callArityM))),
 					(k | 69575),
 					callArityM,
 				)
@@ -18062,7 +18065,7 @@ func xaBeX64LvBodyUd(revBody any, u any, k any, callArityM any) any {
 		case 59:
 			return xaBeX64LvBodyUd(
 				rem,
-				((u & 61496) | (14326 | alWrap(alShl(1, nth(1, ins))))),
+				((u & 61496) | (63486 | alWrap(alShl(1, nth(1, ins))))),
 				(k | 69575),
 				callArityM,
 			)

@@ -1183,7 +1183,7 @@ func xaAcrCfgStepJtbl(op any, ins any, jst any) any {
 	if (op == 15) {
 		r := nth(1, ins)
 		lbl := nth(2, ins)
-		if alTruthy(xaAcrPStartsWithP(lbl, "xjtbl_")) {
+		if (stringp(lbl) && alTruthy(xaAcrPStartsWithP(lbl, "xjtbl_"))) {
 			return []any{alSym("lea"), r, lbl}
 		} else {
 			return nil

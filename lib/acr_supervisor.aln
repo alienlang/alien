@@ -205,6 +205,11 @@
                 (reason (nth 2 msg))
                 (entry (if (pidp dead-pid) (sup-find-child children dead-pid) nil)))
            (cond
+             ((and (pidp dead-pid) (equal dead-pid parent))
+              (sup-kill-all (reverse children))
+              (if (eq reason 'normal)
+                'parent-exit
+                (error (cat "supervisor: parent exited: " (str reason)))))
              ((or (null entry) (not (pidp dead-pid)))
               (sup-loop parent strategy children restart-ts max-restarts max-seconds))
              ((eq reason 'normal)

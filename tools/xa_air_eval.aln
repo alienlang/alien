@@ -1487,14 +1487,14 @@
        (xaire-rt-list-length (cdr dv) dead-gens mem (fx+ n 1)))
       (t (values t (list n))))))
 
-;; Reverses a list onto a tail while checking arena liveness at each cons cell; traps on improper lists.
-(def xaire-rev-append-deref ((xs any) (tail xaae-any-list) (dead-gens xaae-gen-set))
-  (bind (ok dv) (xaire-deref xs dead-gens)
+;; Reverses a list (host pairs or tag-1 hrefs) onto a tail while checking arena liveness; traps on improper lists.
+(def xaire-rev-append-deref ((xs any) (tail xaae-any-list) (dead-gens xaae-gen-set) (mem xaae-mem-map))
+  (bind (ok dv) (xaire-deref-mem xs dead-gens mem)
     (cond
       ((null ok) (values nil dv))
       ((null dv) (values t tail))
       ((and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv)))
-       (xaire-rev-append-deref (cdr dv) (cons (car dv) tail) dead-gens))
+       (xaire-rev-append-deref (cdr dv) (cons (car dv) tail) dead-gens mem))
       (t (values nil (list 'trap "type" "h.rev.reuse expects proper list"))))))
 
 ;; Marks every 8-byte aligned word of a heap allocation with its owning arena generation for UAF checks.
@@ -5126,7 +5126,7 @@
        (if (or (< (xaire-list-len vals) 1) (> (xaire-list-len vals) 2))
          (values nil (list 'trap "arity" "rt_fbip_reverse expects 1 or 2 args"))
          (let ((tail (if (>= (xaire-list-len vals) 2) (nth 1 vals) nil)))
-           (bind (okr revl) (xaire-rev-append-deref (nth 0 vals) tail dgen)
+           (bind (okr revl) (xaire-rev-append-deref (nth 0 vals) tail dgen mem)
              (if (null okr) (values nil revl) (values t (list (xaire-wrap-arena revl astk))))))))
       ((equal rname "rt_slice_chk")
        (if (= (xaire-list-len vals) 3)
@@ -5462,9 +5462,12 @@
          (values t (xaire-mk-i64 (len dv))))
         ((and (stringp dv) (equal mty "i8") (>= off 14))
          (let ((idx (- off 14)))
-           (if (and (>= idx 0) (< idx (len dv)))
-             (values t (xaire-mk-int-typed (char-code-at dv idx) "i8"))
-             (values nil nil))))
+           (cond
+             ((and (>= idx 0) (< idx (len dv)))
+              (values t (xaire-mk-int-typed (char-code-at dv idx) "i8")))
+             ((= idx (len dv))
+              (values t (xaire-mk-int-typed 0 "i8")))
+             (t (values nil nil)))))
         ((and (stringp dv) (equal mty "i64") (>= off 14) (< (- off 14) (len dv)))
          (values t (xaire-mk-i64 (xaire-str-word dv (- off 14) 0 1 0))))
         ((and (mapp dv) (= off 3))
@@ -5504,8 +5507,8 @@
        (values t (xaire-mk-i64 (i64-vec-ref dv idx))))
       ((and (f64-vecp dv) (equal mty "f64") (= scale 8) (= disp 11) (>= idx 0) (< idx (f64-vec-len dv)))
        (values t (xaire-mk-f64 (f64-vec-ref dv idx))))
-      ((and (stringp dv) (equal mty "i8") (= scale 1) (= disp 14) (>= idx 0) (< idx (len dv)))
-       (values t (xaire-mk-int-typed (char-code-at dv idx) "i8")))
+      ((and (stringp dv) (equal mty "i8") (= scale 1) (= disp 14) (>= idx 0) (<= idx (len dv)))
+       (values t (xaire-mk-int-typed (if (< idx (len dv)) (char-code-at dv idx) 0) "i8")))
       (t (values nil nil)))))
 
 ;; Evaluates 64-bit overflow- and carry/borrow-flagging ops (`l.add.ovf`, `l.sub.ovf`, `l.mul.ovf`, `l.add.c`, `l.sub.c`).
@@ -7590,7 +7593,7 @@
            (if (null ok)
              (values nil vals)
              (let ((tail (if (>= (xaire-list-len vals) 2) (nth 1 vals) nil)))
-               (bind (okr revl) (xaire-rev-append-deref (nth 0 vals) tail dgen)
+               (bind (okr revl) (xaire-rev-append-deref (nth 0 vals) tail dgen mem)
                  (if (null okr)
                    (values nil revl)
                    (let ((res (xaire-wrap-arena revl astk)))
@@ -9931,6 +9934,53 @@
                      (ret ln b0z blz tln tbz))))")
          (acc (xaire-st-check "52.sym_name_load" m52 "xa_main" nil 1000 nil 'done
                 "(values 6 102 114 1 116)" acc))
+         ;; 52b. empty symbol name `||` and trailing NUL byte at offset 14 + len (used by prefix-bucket symcase)
+         (m52b "(air-module m52b
+                  (func xa_main () -> (i64 i64 i64 i64)
+                    (block entry ()
+                      (= e (h.const (sym ||)))
+                      (= enm (l.load val e (i 5)))
+                      (= (eln i64) (l.load i64 enm (i 6)))
+                      (= (eb0 i8) (l.load i8 enm (i 14)))
+                      (= (eb0z i64) (l.zext i64 eb0))
+                      (= s (h.const (sym ab)))
+                      (= snm (l.load val s (i 5)))
+                      (= (snul i8) (l.load i8 snm (i 16)))
+                      (= (snulz i64) (l.zext i64 snul))
+                      (= (i2 i64) (l.add eln (i 2)))
+                      (= (sxnul i8) (l.loadx i8 snm i2 (i 1) (i 14)))
+                      (= (sxnulz i64) (l.zext i64 sxnul))
+                      (ret eln eb0z snulz sxnulz))))")
+         (acc (xaire-st-check "52b.empty_sym_name_nul" m52b "xa_main" nil 1000 nil 'done
+                "(values 0 0 0 0)" acc))
+         ;; 52c. i8 load past the trailing NUL byte (14 + len + 1) must still trap
+         (m52c "(air-module m52c
+                  (func xa_main () -> (i64)
+                    (block entry ()
+                      (= e (h.const (sym ||)))
+                      (= enm (l.load val e (i 5)))
+                      (= (oob i8) (l.load i8 enm (i 15)))
+                      (= (oobz i64) (l.zext i64 oob))
+                      (ret oobz))))")
+         (acc (xaire-st-check "52c.str_load_past_nul_traps" m52c "xa_main" nil 1000 nil 'trap "type" acc))
+         ;; 52d. rt_fbip_reverse over AIR-L tag-1 heap pairs (hrefs)
+         (m52d "(air-module m52d
+                  (func xa_main () -> (val)
+                    (block entry ()
+                      (= (v1 val) (h.const (i 1)))
+                      (= (v2 val) (h.const (i 2)))
+                      (= (vn val) (h.const nil))
+                      (= (p1 ptr) (l.alloc (i 24) (i 6152)))
+                      (l.store val p1 (i 8) v2)
+                      (l.store val p1 (i 16) vn)
+                      (= (c1 val) (l.tag p1 (i 1)))
+                      (= (p2 ptr) (l.alloc (i 24) (i 6152)))
+                      (l.store val p2 (i 8) v1)
+                      (l.store val p2 (i 16) c1)
+                      (= (c2 val) (l.tag p2 (i 1)))
+                      (= (rev val) (call.rt (sym rt_fbip_reverse) c2))
+                      (ret rev))))")
+         (acc (xaire-st-check "52d.fbip_reverse_href_pair" m52d "xa_main" nil 1000 nil 'done "(2 1)" acc))
          ;; 53. rt_b_map_len on a virtual heap kind-168 map (including low header flag bits) and dead arena UAF
          (m53 "(air-module m53
                   (func heap_count () -> (val)

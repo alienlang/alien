@@ -9715,7 +9715,7 @@ def xa_dump_air_mir_jtbls_sexp(jtbls):
     else:
         return xa_dump_air_mir_jtbls_sexp_loop(jtbls, ["("])
 
-# Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify).
+# Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --file).
 # Format:
 #   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
 def xa_dump_air_mir_fns_loop(funcs, fn_lbl_map, data_map, cmod, acc):
@@ -10536,50 +10536,55 @@ def xa_air_m4b_rt_data_cstrs(acc):
     __th_3 = xa_rt_data_cstr("m4b_str_ok_raw", "ok", __th_2)
     __th_4 = xa_rt_data_cstr("m4b_str_err_raw", "err", __th_3)
     __th_5 = xa_rt_data_cstr("m4b_cstr_xa_cli_main", "xa-cli-main", __th_4)
-    __th_6 = xa_rt_data_cstr("m4b_fl_dashdash", "--", __th_5)
-    __th_7 = xa_rt_data_cstr("m4b_fl_gcsize", "--gc-size", __th_6)
-    __th_8 = xa_rt_data_cstr("m4b_fl_gcthresh", "--gc-thresh", __th_7)
-    __th_9 = xa_rt_data_cstr("m4b_fl_gcs", "-s", __th_8)
-    __th_10 = xa_rt_data_cstr("m4b_fl_sbworker", "--sandbox-worker", __th_9)
-    __th_11 = xa_rt_data_cstr("m4b_fl_call", "--call", __th_10)
-    __th_12 = xa_rt_data_cstr("m4b_fl_arg", "--arg", __th_11)
-    __th_13 = xa_rt_data_cstr("m4b_fl_intarg", "--int-arg", __th_12)
-    __th_14 = xa_rt_data_cstr("m4b_fl_args", "--args", __th_13)
-    __th_15 = xa_rt_data_cstr("m4b_fl_filearg", "--file-arg", __th_14)
-    __th_16 = xa_rt_data_cstr("m4b_fl_filearg2", "--file-arg2", __th_15)
-    __th_17 = xa_rt_data_cstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_16)
-    __th_18 = xa_rt_data_cstr("m4b_fl_alnmanifest", "--aln-manifest", __th_17)
-    __th_19 = xa_rt_data_cstr("m4b_fl_out", "--out", __th_18)
-    __th_20 = xa_rt_data_cstr("m4b_fl_outelf", "--out-elf", __th_19)
-    __th_21 = xa_rt_data_cstr("m4b_fl_outelfhex", "--out-elf-hex", __th_20)
-    __th_22 = xa_rt_data_cstr("m4b_fl_jitaln", "--jit-aln", __th_21)
-    __th_23 = xa_rt_data_cstr("m4b_fl_bench", "--bench", __th_22)
-    __th_24 = xa_rt_data_cstr("m4b_fl_gcstats", "--gc-stats", __th_23)
-    __th_25 = xa_rt_data_cstr("m4b_fl_raw", "--raw", __th_24)
-    __th_26 = xa_rt_data_cstr("m4b_fl_fmtprog", "--format-program", __th_25)
-    __th_27 = xa_rt_data_cstr("m4b_fl_profile", "--profile", __th_26)
-    __th_28 = xa_rt_data_cstr("m4b_fl_profjson", "--profile-json", __th_27)
-    __th_29 = xa_rt_data_cstr("m4b_fl_compd", "--compile-daemon", __th_28)
-    __th_30 = xa_rt_data_cstr("m4b_fl_rinit", "--repl-init", __th_29)
-    __th_31 = xa_rt_data_cstr("m4b_fl_rstep", "--repl-step", __th_30)
-    __th_32 = xa_rt_data_cstr("m4b_fl_rreply", "--repl-reply", __th_31)
-    __th_33 = xa_rt_data_cstr("m4b_fl_tsep", "--turn-sep", __th_32)
-    __th_34 = xa_rt_data_cstr("m4b_fl_sfile", "--script-file", __th_33)
-    __th_35 = xa_rt_data_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_34)
-    __th_36 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_35)
-    __th_37 = xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_36)
-    __th_38 = xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_37)
-    __th_39 = xa_air_m4b_data_tstr("m4b_msg_bad_call", "Unknown exported function\n", __th_38)
-    __th_40 = xa_air_m4b_data_tstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_39)
-    __th_41 = xa_air_m4b_data_tstr("m4b_msg_nl", "\n", __th_40)
-    __th_42 = xa_air_m4b_data_tstr("m4b_msg_dot", ".", __th_41)
-    __th_43 = xa_air_m4b_data_tstr("m4b_msg_bench_pfx", "BENCH_MS=", __th_42)
-    __th_44 = xa_air_m4b_data_tstr("m4b_msg_gc_pfx", "GC_COLLECTIONS=", __th_43)
-    __th_45 = xa_air_m4b_data_tstr("m4b_msg_gc_peak", " PEAK_LIVE=", __th_44)
-    __th_46 = xa_air_m4b_data_tstr("m4b_msg_gc_alloc", " ALLOC_BYTES=", __th_45)
-    __th_47 = xa_air_m4b_data_tstr("m4b_msg_gc_minor", " MINOR=", __th_46)
-    __th_48 = xa_air_m4b_data_tstr("m4b_msg_gc_major", " MAJOR=", __th_47)
-    return xa_air_m4b_data_tstr("m4b_msg_gc_wswept", " WEAK_SWEPT=", __th_48)
+    __th_6 = xa_rt_data_cstr(
+        "m4b_msg_init_oom",
+        "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
+        __th_5
+    )
+    __th_7 = xa_rt_data_cstr("m4b_fl_dashdash", "--", __th_6)
+    __th_8 = xa_rt_data_cstr("m4b_fl_gcsize", "--gc-size", __th_7)
+    __th_9 = xa_rt_data_cstr("m4b_fl_gcthresh", "--gc-thresh", __th_8)
+    __th_10 = xa_rt_data_cstr("m4b_fl_gcs", "-s", __th_9)
+    __th_11 = xa_rt_data_cstr("m4b_fl_sbworker", "--sandbox-worker", __th_10)
+    __th_12 = xa_rt_data_cstr("m4b_fl_call", "--call", __th_11)
+    __th_13 = xa_rt_data_cstr("m4b_fl_arg", "--arg", __th_12)
+    __th_14 = xa_rt_data_cstr("m4b_fl_intarg", "--int-arg", __th_13)
+    __th_15 = xa_rt_data_cstr("m4b_fl_args", "--args", __th_14)
+    __th_16 = xa_rt_data_cstr("m4b_fl_filearg", "--file-arg", __th_15)
+    __th_17 = xa_rt_data_cstr("m4b_fl_filearg2", "--file-arg2", __th_16)
+    __th_18 = xa_rt_data_cstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_17)
+    __th_19 = xa_rt_data_cstr("m4b_fl_alnmanifest", "--aln-manifest", __th_18)
+    __th_20 = xa_rt_data_cstr("m4b_fl_out", "--out", __th_19)
+    __th_21 = xa_rt_data_cstr("m4b_fl_outelf", "--out-elf", __th_20)
+    __th_22 = xa_rt_data_cstr("m4b_fl_outelfhex", "--out-elf-hex", __th_21)
+    __th_23 = xa_rt_data_cstr("m4b_fl_jitaln", "--jit-aln", __th_22)
+    __th_24 = xa_rt_data_cstr("m4b_fl_bench", "--bench", __th_23)
+    __th_25 = xa_rt_data_cstr("m4b_fl_gcstats", "--gc-stats", __th_24)
+    __th_26 = xa_rt_data_cstr("m4b_fl_raw", "--raw", __th_25)
+    __th_27 = xa_rt_data_cstr("m4b_fl_fmtprog", "--format-program", __th_26)
+    __th_28 = xa_rt_data_cstr("m4b_fl_profile", "--profile", __th_27)
+    __th_29 = xa_rt_data_cstr("m4b_fl_profjson", "--profile-json", __th_28)
+    __th_30 = xa_rt_data_cstr("m4b_fl_compd", "--compile-daemon", __th_29)
+    __th_31 = xa_rt_data_cstr("m4b_fl_rinit", "--repl-init", __th_30)
+    __th_32 = xa_rt_data_cstr("m4b_fl_rstep", "--repl-step", __th_31)
+    __th_33 = xa_rt_data_cstr("m4b_fl_rreply", "--repl-reply", __th_32)
+    __th_34 = xa_rt_data_cstr("m4b_fl_tsep", "--turn-sep", __th_33)
+    __th_35 = xa_rt_data_cstr("m4b_fl_sfile", "--script-file", __th_34)
+    __th_36 = xa_rt_data_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_35)
+    __th_37 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_36)
+    __th_38 = xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_37)
+    __th_39 = xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_38)
+    __th_40 = xa_air_m4b_data_tstr("m4b_msg_bad_call", "Unknown exported function\n", __th_39)
+    __th_41 = xa_air_m4b_data_tstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_40)
+    __th_42 = xa_air_m4b_data_tstr("m4b_msg_nl", "\n", __th_41)
+    __th_43 = xa_air_m4b_data_tstr("m4b_msg_dot", ".", __th_42)
+    __th_44 = xa_air_m4b_data_tstr("m4b_msg_bench_pfx", "BENCH_MS=", __th_43)
+    __th_45 = xa_air_m4b_data_tstr("m4b_msg_gc_pfx", "GC_COLLECTIONS=", __th_44)
+    __th_46 = xa_air_m4b_data_tstr("m4b_msg_gc_peak", " PEAK_LIVE=", __th_45)
+    __th_47 = xa_air_m4b_data_tstr("m4b_msg_gc_alloc", " ALLOC_BYTES=", __th_46)
+    __th_48 = xa_air_m4b_data_tstr("m4b_msg_gc_minor", " MINOR=", __th_47)
+    __th_49 = xa_air_m4b_data_tstr("m4b_msg_gc_major", " MAJOR=", __th_48)
+    return xa_air_m4b_data_tstr("m4b_msg_gc_wswept", " WEAK_SWEPT=", __th_49)
 
 # Emit NUL-terminated symbol-name C-strings (`rt_js_<idx>`) for the M4b W^X JIT symbol table.
 def xa_air_m4b_rt_jsym_strs(syms, idx, acc):
@@ -10896,6 +10901,11 @@ def xa_air_m4b_tramp_start_ir(acc):
         mov_ri(0, 231),
         syscall(),
         label(".Lm4b_oom"),
+        mov_ri(7, 2),
+        lea_rip(6, "m4b_msg_init_oom"),
+        mov_ri(2, 64),
+        mov_ri(0, 1),
+        syscall(),
         mov_ri(7, 1),
         mov_ri(0, 231),
         syscall()

@@ -1095,7 +1095,7 @@ fn xa_acr_cfg_step_jtbl(op: Val, ins: Val, jst: Val) -> Val {
     if (op == 15) {
         let r = nth(1, ins);
         let lbl = nth(2, ins);
-        if al_truthy(xa_acr_p_starts_with_p(lbl, "xjtbl_")) {
+        if (stringp(lbl) && al_truthy(xa_acr_p_starts_with_p(lbl, "xjtbl_"))) {
             vec![sym("lea"), r, lbl]
         } else {
             None

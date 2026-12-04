@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 88 fns, 0 structs | 30 effectful]
+// [Alien pure view (rust) | 90 fns, 0 structs | 30 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -495,6 +495,8 @@ pub mod acr_http {
                 "connection"
             } else if al_truthy(eq_ci_slice_p(raw, lo, hi, "user-agent")) {
                 "user-agent"
+            } else if al_truthy(eq_ci_slice_p(raw, lo, hi, "set-cookie")) {
+                "set-cookie"
             } else {
                 ascii_lower((&raw[lo..hi] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
             }
@@ -655,19 +657,26 @@ pub mod acr_http {
         }
     }
 
-    /// Rewrites each duplicated field in acc to its first value joined with later values by ", ".
+    /// Rewrites each duplicated field in acc to its values joined by ", " in arrival order; Set-Cookie becomes
+    /// a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
     // local
-    fn merge_dups_loop(acc: HashMap<String, String>, dups: HashMap<String, Vec<String>>, keys: Vec<String>) -> HashMap<String, String> {
+    fn merge_dups_loop<V>(acc0: HashMap<String, V>, dups: HashMap<String, Vec<String>>, keys: Vec<String>) -> HashMap<String, V> {
+        let acc = (if (0 == 1) { sym("acc") } else { acc0 });
         if keys.is_none() {
             acc
         } else {
             let k = head(keys);
-            merge_dups_loop(map_put(acc, k, bytes_concat(cons(acc.get(k), dup_chunks_loop(dups.get(k), None)))), dups, tail(keys))
+            let nv = if (k == "set-cookie") {
+                cons(acc.get(k), reverse(dups.get(k)))
+            } else {
+                bytes_concat(cons(acc.get(k), dup_chunks_loop(dups.get(k), None)))
+            };
+            merge_dups_loop(map_put(acc, k, nv), dups, tail(keys))
         }
     }
 
     /// Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
-    /// fields with ", " in arrival order (repeats are buffered newest-first in dups so joining stays linear).
+    /// fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
     /// Strict mode (requests) returns nil on obs-fold, a missing colon, a non-token name (including
     /// whitespace before the colon), or a control byte in a value; lenient mode (client responses)
     /// skips lines without a colon and trims whitespace around names.
@@ -1147,38 +1156,61 @@ pub mod acr_http {
         }
     }
 
-    /// Serializes a headers map into reversed "Name: Value\r\n" chunks while tracking standard header presence.
-    /// Returns #(chunks has-cl has-conn has-te has-host).
+    /// Serializes one reversed "Name: cookie" line per element of cookies (none for an empty list), because a
+    /// cookie's Expires attribute holds a comma and repeated Set-Cookie fields cannot be joined.
     // local
-    fn format_headers_tracked<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>, acc: Vec<String>, has_cl: bool, has_conn: bool, has_te: bool, has_host: bool) -> HdrState {
+    fn format_cookies_loop<C>(ks: String, cookies0: C, acc: Vec<String>) -> Vec<String> {
+        let cookies = (if (0 == 1) { sym("cs") } else { cookies0 });
+        if pairp(cookies) {
+            format_cookies_loop(ks, tail(cookies), cons(concat(ks, ": ", sanitize_hdr_str(head(cookies).to_string()), "\r\n"), acc))
+        } else {
+            acc
+        }
+    }
+
+    /// Serializes a headers map into reversed "Name: Value\r\n" chunks, one line per cookie for a Set-Cookie list,
+    /// and returns #(chunks has-cl has-conn has-te has-host). drop-cl / drop-te omit Content-Length /
+    /// Transfer-Encoding fields (names compared OWS-trimmed) of a message whose framing the caller writes itself.
+    // local
+    fn format_headers_tracked<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>, acc: Vec<String>, has_cl: bool, has_conn: bool, has_te: bool, has_host: bool, drop_cl: bool, drop_te: bool) -> HdrState {
         if keys.is_none() {
             vec![acc, has_cl, has_conn, has_te, has_host]
         } else {
             let k0 = head(keys);
             let ks = sanitize_hdr_str(k0.to_string());
-            let vs = sanitize_hdr_str(hdrs.get(k0).to_string());
+            let v = (if (0 == 1) { sym("v") } else { hdrs.get(k0) });
             let klen = ks.len();
-            let cl1 = if al_truthy(has_cl) {
-                has_cl
+            let kt = trim_ows(ks);
+            let ktlen = kt.len();
+            if ((al_truthy(drop_cl) && (ktlen == 14) && al_truthy(eq_ci_slice_p(kt, 0, 14, "content-length"))) ||
+                (al_truthy(drop_te) &&
+                    (ktlen == 17) &&
+                    al_truthy(eq_ci_slice_p(kt, 0, 17, "transfer-encoding")))) {
+                format_headers_tracked(hdrs, tail(keys), acc, has_cl, has_conn, has_te, has_host, drop_cl, drop_te)
             } else {
-                (if (klen == 14) { eq_ci_slice_p(ks, 0, 14, "content-length") } else { None })
-            };
-            let cn1 = if al_truthy(has_conn) {
-                has_conn
-            } else {
-                (if (klen == 10) { eq_ci_slice_p(ks, 0, 10, "connection") } else { None })
-            };
-            let te1 = if al_truthy(has_te) {
-                has_te
-            } else {
-                (if (klen == 17) { eq_ci_slice_p(ks, 0, 17, "transfer-encoding") } else { None })
-            };
-            let hs1 = if al_truthy(has_host) {
-                has_host
-            } else {
-                (if (klen == 4) { eq_ci_slice_p(ks, 0, 4, "host") } else { None })
-            };
-            format_headers_tracked(hdrs, tail(keys), cons(concat(ks, ": ", vs, "\r\n"), acc), cl1, cn1, te1, hs1)
+                let lines = if ((klen == 10) && al_truthy(eq_ci_slice_p(ks, 0, 10, "set-cookie")) && (v.is_none() || pairp(v))) {
+                    format_cookies_loop(ks, v, acc)
+                } else {
+                    cons(concat(ks, ": ", sanitize_hdr_str(v.to_string()), "\r\n"), acc)
+                };
+                format_headers_tracked(hdrs, tail(keys), lines, if al_truthy(has_cl) {
+                    has_cl
+                } else {
+                    (if (klen == 14) { eq_ci_slice_p(ks, 0, 14, "content-length") } else { None })
+                }, if al_truthy(has_conn) {
+                    has_conn
+                } else {
+                    (if (klen == 10) { eq_ci_slice_p(ks, 0, 10, "connection") } else { None })
+                }, if al_truthy(has_te) {
+                    has_te
+                } else {
+                    (if (klen == 17) { eq_ci_slice_p(ks, 0, 17, "transfer-encoding") } else { None })
+                }, if al_truthy(has_host) {
+                    has_host
+                } else {
+                    (if (klen == 4) { eq_ci_slice_p(ks, 0, 4, "host") } else { None })
+                }, drop_cl, drop_te)
+            }
         }
     }
 
@@ -1187,6 +1219,13 @@ pub mod acr_http {
     fn status_no_body_p<A>(status: A) -> bool {
         let s = (if (0 == 1) { sym("status") } else { status });
         (numberp(s) && ((!f64p(s)) && (((s >= 100) && (s < 200)) || ((s == 204) || (s == 304)))))
+    }
+
+    /// Returns t if status is informational (1xx), which a client never takes as the final response to a request.
+    // local
+    fn status_interim_p<A>(status: A) -> bool {
+        let s = (if (0 == 1) { sym("status") } else { status });
+        (numberp(s) && ((!f64p(s)) && ((s >= 100) && (s < 200))))
     }
 
     /// Returns t if any header entry in hdrs specifies Connection containing exact token "close".
@@ -1227,7 +1266,7 @@ pub mod acr_http {
     /// Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. For HEAD
     /// requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
     /// carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
-    /// response.
+    /// response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
     // local
     // !caps: !io
     fn write_http_response<V>(fd: i64, resp0: HashMap<Symbol, V>, keep_alive: bool, timeout_ms: i64, head_p: bool) -> bool {
@@ -1258,7 +1297,12 @@ pub mod acr_http {
             "connection: close\r\n\r\n"
         };
         let wire = (if (hlen == 0) { concat(status_line, cl_line, conn_hdr, body) } else { (if ((hlen == 1) && hdrs.contains_key("content-type")) { concat(status_line, "content-type: ", sanitize_hdr_str(hdrs.get("content-type").to_string()), "\r\n", cl_line, conn_hdr, body) } else { {
-            let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![status_line], None, None, None, None);
+            let keep_cl = if al_truthy(head_p) {
+                head_p
+            } else {
+                (numberp(status) && ((!f64p(status)) && (status == 304)))
+            };
+            let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![status_line], None, None, None, None, (!al_truthy(keep_cl)), true);
             let h1 = al_at(ft, 0);
             let has_cl = al_at(ft, 1);
             let has_conn = al_at(ft, 2);
@@ -1283,14 +1327,17 @@ pub mod acr_http {
         ((!nw.is_none()) && (nw == wire.len()))
     }
 
-    /// Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately.
-    /// Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+    /// Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately
+    /// (handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps the
+    /// connection alive). Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
     // !caps: !io
     pub fn acr_http_stream_start<A, K, U, V>(req_or_fd: A, status: i64, headers: Option<HashMap<K, U>>) -> HashMap<Symbol, V> {
         let rq = (if (0 == 1) { sym("req") } else { req_or_fd });
         let is_req = mapp(rq);
         let fd = (if al_truthy(is_req) { rq.get(sym(":fd")) } else { rq });
-        let ka = if (al_truthy(is_req) && rq.contains_key(sym(":keep-alive"))) {
+        let ka = if (al_truthy(is_req) &&
+                rq.contains_key(sym(":keep-alive")) &&
+                (!al_truthy(status_interim_p(status)))) {
             rq.get(sym(":keep-alive"))
         } else {
             None
@@ -1303,11 +1350,10 @@ pub mod acr_http {
         let hdrs = (if mapp(headers) { headers } else { HashMap::new() });
         let ka_eff = (if al_truthy(ka) { (!al_truthy(headers_closes_conn_p(hdrs))) } else { None });
         let status_line = format_status_line(status);
-        let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![status_line], None, None, None, None);
+        let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![status_line], None, None, None, None, true, true);
         let h1 = al_at(ft, 0);
         let has_conn = al_at(ft, 2);
-        let has_te = al_at(ft, 3);
-        let h2 = (if al_truthy(has_te) { h1 } else { cons("transfer-encoding: chunked\r\n", h1) });
+        let h2 = cons("transfer-encoding: chunked\r\n", h1);
         let h3 = if al_truthy(has_conn) {
             h2
         } else {
@@ -1538,7 +1584,8 @@ pub mod acr_http {
         }
     }
 
-    /// Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection.
+    /// Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection. A 1xx handler response
+    /// ends it, or the peer would take the answer to its next pipelined request as this one's final response.
     // local
     // !caps: (!io !actors !dyn)
     fn conn_serve_loop<V, W>(fd: i64, buf: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, rem_reqs: i64) -> Symbol {
@@ -1579,7 +1626,14 @@ pub mod acr_http {
                         sym("stream-done")
                     }
                 } else if mapp(resp) {
-                    let ka2 = (if al_truthy(ka) { (!al_truthy(resp_closes_conn_p(resp))) } else { None });
+                    let ka2 = if al_truthy(ka) {
+                        (
+                            (!al_truthy(status_interim_p(resp.get(sym(":status"))))) &&
+                            (!al_truthy(resp_closes_conn_p(resp)))
+                        )
+                    } else {
+                        None
+                    };
                     let wok = write_http_response(fd, resp, ka2, wr_tmo, head_p);
                     if (al_truthy(wok) && al_truthy(ka2)) {
                         conn_serve_loop(fd, next_buf, handler, cfg, al_wrap((rem_reqs - 1)))
@@ -1786,11 +1840,35 @@ pub mod acr_http {
         true
     }
 
-    /// Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
-    /// responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
+    /// Reads a final response body from buf then fd: none for HEAD/101/204/304, else chunked, Content-Length,
+    /// or until EOF. Returns #(ok body rest) or #(err msg "").
     // local
     // !caps: !io
-    fn read_http_response_loop<V>(fd: i64, buf: String, method: String, timeout_ms: i64, rem_1xx: i64) -> Option<HashMap<Symbol, V>> {
+    fn read_response_body(fd: i64, method: String, status: i64, headers: HashMap<String, String>, buf: String, timeout_ms: i64) -> (Symbol, String, String) {
+        let te = (if headers.contains_key("transfer-encoding") { headers.get("transfer-encoding") } else { "" });
+        if ((method == "HEAD") || (status == 101) || (status == 204) || (status == 304)) {
+            vec![sym("ok"), "", buf]
+        } else if ((te.len() > 0) && al_truthy(str_contains_ci(te, "chunked"))) {
+            read_chunked_loop(fd, buf, 16777216, timeout_ms, 0, None)
+        } else if headers.contains_key("content-length") {
+            let cl = parse_nonneg_int(headers.get("content-length"));
+            if ((cl < 0) || (cl > 16777216)) {
+                vec![sym("err"), "invalid content-length", ""]
+            } else {
+                read_exact_body(fd, buf, cl, timeout_ms)
+            }
+        } else if (buf.len() > 0) {
+            read_until_eof_loop(fd, 16777216, timeout_ms, buf.len(), vec![buf])
+        } else {
+            read_until_eof_loop(fd, 16777216, timeout_ms, 0, None)
+        }
+    }
+
+    /// Reads the final HTTP/1.1 response from buf then fd, skipping up to remaining 1xx interim responses (100,
+    /// 103, ...) and keeping the bytes after each; 101 is final with no body. Returns the response map or nil.
+    // local
+    // !caps: !io
+    fn read_http_response<V>(fd: i64, method: String, timeout_ms: i64, buf: String, remaining: i64) -> Option<HashMap<Symbol, V>> {
         let hr = read_header_block(fd, buf, 65536, timeout_ms, 0);
         if (!(al_eq(al_at(hr, 0), sym("ok")))) {
             None
@@ -1808,88 +1886,30 @@ pub mod acr_http {
             let sl = parse_status_line(sline);
             if (!(al_eq(al_at(sl, 0), sym("ok")))) {
                 None
+            } else if ((al_at(sl, 2) < 200) && (!(al_at(sl, 2) == 101))) {
+                if (remaining > 0) {
+                    read_http_response(fd, method, timeout_ms, rest0, al_wrap((remaining - 1)))
+                } else {
+                    None
+                }
             } else {
-                let version = al_at(sl, 1);
                 let status = al_at(sl, 2);
-                let reason = al_at(sl, 3);
                 let headers0 = parse_headers_loop(hdr_block, hdr_start, hblen, HashMap::new(), HashMap::new(), 0, None);
                 let headers = (if headers0.is_none() { HashMap::new() } else { headers0 });
-                let te = (if headers.contains_key("transfer-encoding") { headers.get("transfer-encoding") } else { "" });
-                let has_cl = headers.contains_key("content-length");
-                let is_interim = ((status >= 100) && ((status < 200) && (!(status == 101))));
-                let no_body = ((method == "HEAD") || ((status == 101) || ((status == 204) || (status == 304))));
-                if al_truthy(is_interim) {
-                    if (rem_1xx <= 0) {
-                        None
-                    } else {
-                        read_http_response_loop(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)))
-                    }
-                } else if al_truthy(no_body) {
+                let br = read_response_body(fd, method, status, headers, rest0, timeout_ms);
+                if al_eq(al_at(br, 0), sym("ok")) {
                     hrec(HashMap::from([
                         (sym(":status"), status),
-                        (sym(":reason"), reason),
-                        (sym(":version"), version),
+                        (sym(":reason"), al_at(sl, 3)),
+                        (sym(":version"), al_at(sl, 1)),
                         (sym(":headers"), headers),
-                        (sym(":body"), "")
+                        (sym(":body"), al_at(br, 1))
                     ]))
-                } else if ((te.len() > 0) && al_truthy(str_contains_ci(te, "chunked"))) {
-                    let br = read_chunked_loop(fd, rest0, 16777216, timeout_ms, 0, None);
-                    if (!(al_eq(al_at(br, 0), sym("ok")))) {
-                        None
-                    } else {
-                        hrec(HashMap::from([
-                            (sym(":status"), status),
-                            (sym(":reason"), reason),
-                            (sym(":version"), version),
-                            (sym(":headers"), headers),
-                            (sym(":body"), al_at(br, 1))
-                        ]))
-                    }
-                } else if al_truthy(has_cl) {
-                    let cl = parse_nonneg_int(headers.get("content-length"));
-                    if ((cl < 0) || (cl > 16777216)) {
-                        None
-                    } else {
-                        let br = read_exact_body(fd, rest0, cl, timeout_ms);
-                        if (!(al_eq(al_at(br, 0), sym("ok")))) {
-                            None
-                        } else {
-                            hrec(HashMap::from([
-                                (sym(":status"), status),
-                                (sym(":reason"), reason),
-                                (sym(":version"), version),
-                                (sym(":headers"), headers),
-                                (sym(":body"), al_at(br, 1))
-                            ]))
-                        }
-                    }
                 } else {
-                    let br = if (rest0.len() > 0) {
-                        read_until_eof_loop(fd, 16777216, timeout_ms, rest0.len(), vec![rest0])
-                    } else {
-                        read_until_eof_loop(fd, 16777216, timeout_ms, 0, None)
-                    };
-                    if (!(al_eq(al_at(br, 0), sym("ok")))) {
-                        None
-                    } else {
-                        hrec(HashMap::from([
-                            (sym(":status"), status),
-                            (sym(":reason"), reason),
-                            (sym(":version"), version),
-                            (sym(":headers"), headers),
-                            (sym(":body"), al_at(br, 1))
-                        ]))
-                    }
+                    None
                 }
             }
         }
-    }
-
-    /// Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
-    // local
-    // !caps: !io
-    fn read_http_response<V>(fd: i64, method: String, timeout_ms: i64) -> Option<HashMap<Symbol, V>> {
-        read_http_response_loop(fd, "", method, timeout_ms, 16)
     }
 
     /// Validates the request target and performs the request for acr-http-request, returning the response or nil.
@@ -1933,7 +1953,7 @@ pub mod acr_http {
             let hdrs = (if mapp(headers) { headers } else { HashMap::new() });
             let req_body = (if stringp(body) { body } else { "" });
             let req_line = concat(method, " ", req_path, " HTTP/1.1\r\n");
-            let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![req_line], None, None, None, None);
+            let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![req_line], None, None, None, None, true, None);
             let h1 = al_at(ft, 0);
             let has_cl = al_at(ft, 1);
             let has_conn = al_at(ft, 2);
@@ -1959,7 +1979,7 @@ pub mod acr_http {
                 net::acr_tcp_close(fd);
                 None
             } else {
-                let resp = read_http_response(fd, method, timeout_ms);
+                let resp = read_http_response(fd, method, timeout_ms, "", 16);
                 net::acr_tcp_close(fd);
                 resp
             }

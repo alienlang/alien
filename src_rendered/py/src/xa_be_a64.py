@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 843 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 847 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5084,8 +5084,75 @@ def xa_be_a64_peep_bwd_fold_add_mem(ins, ins1, d_dead1):
             else:
                 return None
 
-# Attempt 2-instruction backward dead-temp fusion between `ins` and `ins1` (`(car out)`), given `d-dead1`.
-def xa_be_a64_peep_bwd_fuse2(ins, ins1, d_dead1):
+# True when condition `cc` ignores the carry flag (every code except cs/cc/hi/ls), so its outcome is the same after
+# `cmp x, #0` (C=1, V=0) and after `tst`/`ands` (C=0, V=0) of operands with equal N and Z.
+def xa_be_a64_peep_c_free_cc_p(cc):
+    code = xa_be_a64_cc_code(cc)
+    return al_bool((not (al_num_eq(code, 2) or al_num_eq(code, 3) or al_num_eq(code, 8) or al_num_eq(code, 9))))
+
+# Scan up to `fuel` instructions after a `cmp x, #0` that would become `tst`, proving every NZCV reader before the
+# next flag sink uses a carry-free condition and no control transfer carries the flags to an unknown reader
+# (local targets must be in `flag-m`; falling off the block end needs `ft-fdead`). nil when unsure.
+def xa_be_a64_peep_c_free_readers_p(rest, flag_m, ft_fdead, fuel):
+    if (rest is None):
+        return ft_fdead
+    elif (fuel <= 0):
+        return None
+    else:
+        ins = head(rest)
+        op = head(ins)
+        if al_truthy(xa_be_a64_peep_flag_sink_p(op)):
+            return True
+        elif (al_eq(op, sym("bcond")) or al_eq(op, sym("bcond-far"))):
+            if (al_truthy(xa_be_a64_peep_c_free_cc_p(nth(1, ins))) and
+                ((not al_truthy(xa_be_a64_peep_local_lbl_p(nth(2, ins)))) or
+                    ((not (flag_m is None)) and (nth(2, ins) in flag_m)))):
+                return xa_be_a64_peep_c_free_readers_p(tail(rest), flag_m, ft_fdead, al_wrap((fuel - 1)))
+            else:
+                return None
+        elif al_eq(op, sym("cset")):
+            if al_truthy(xa_be_a64_peep_c_free_cc_p(nth(2, ins))):
+                return xa_be_a64_peep_c_free_readers_p(tail(rest), flag_m, ft_fdead, al_wrap((fuel - 1)))
+            else:
+                return None
+        elif (al_eq(op, sym("csel")) or
+            al_eq(op, sym("csinc")) or
+            al_eq(op, sym("csinv")) or
+            al_eq(op, sym("csneg"))):
+            if al_truthy(xa_be_a64_peep_c_free_cc_p(nth(4, ins))):
+                return xa_be_a64_peep_c_free_readers_p(tail(rest), flag_m, ft_fdead, al_wrap((fuel - 1)))
+            else:
+                return None
+        elif al_truthy(xa_be_a64_peep_flag_reader_p(op)):
+            return None
+        elif al_eq(op, sym("b")):
+            return (al_bool((not (flag_m is None))) and al_bool((nth(1, ins) in flag_m)))
+        elif (al_eq(op, sym("cbz")) or
+            al_eq(op, sym("cbnz")) or
+            al_eq(op, sym("cbz-far")) or
+            al_eq(op, sym("cbnz-far"))):
+            if ((not (flag_m is None)) and
+                ((not al_truthy(xa_be_a64_peep_local_lbl_p(nth(2, ins)))) or (nth(2, ins) in flag_m))):
+                return xa_be_a64_peep_c_free_readers_p(tail(rest), flag_m, ft_fdead, al_wrap((fuel - 1)))
+            else:
+                return None
+        elif (al_eq(op, sym("tbz")) or
+            al_eq(op, sym("tbnz")) or
+            al_eq(op, sym("tbz-far")) or
+            al_eq(op, sym("tbnz-far"))):
+            if ((not (flag_m is None)) and
+                ((not al_truthy(xa_be_a64_peep_local_lbl_p(nth(3, ins)))) or (nth(3, ins) in flag_m))):
+                return xa_be_a64_peep_c_free_readers_p(tail(rest), flag_m, ft_fdead, al_wrap((fuel - 1)))
+            else:
+                return None
+        elif (al_eq(op, sym("b-far")) or al_eq(op, sym("br")) or al_eq(op, sym("lbl"))):
+            return None
+        else:
+            return xa_be_a64_peep_c_free_readers_p(tail(rest), flag_m, ft_fdead, al_wrap((fuel - 1)))
+
+# Attempt 2-instruction backward dead-temp fusion between `ins` and `ins1` (`(car out)`), given `d-dead1`; `rest`
+# (the instructions after `ins1`), `flag-m` and `ft-fdead` let flag-changing folds prove the readers unaffected.
+def xa_be_a64_peep_bwd_fuse2(ins, ins1, d_dead1, rest, flag_m, ft_fdead):
     op = head(ins)
     op1 = head(ins1)
     d = nth(1, ins)
@@ -5436,7 +5503,10 @@ def xa_be_a64_peep_bwd_fuse2(ins, ins1, d_dead1):
                 else:
                     return None
             elif al_equal(__xar_case_k_2, sym("cmp-i")):
-                if (al_truthy(d_dead1) and al_equal(nth(1, ins1), d) and al_equal(nth(2, ins1), 0)):
+                if (al_truthy(d_dead1) and
+                    al_equal(nth(1, ins1), d) and
+                    al_equal(nth(2, ins1), 0) and
+                    al_truthy(xa_be_a64_peep_c_free_readers_p(rest, flag_m, ft_fdead, 16))):
                     return [(sym("tst-bm") if al_eq(op, sym("and-bm")) else sym("tst-bm0")), rn, immr, imms]
                 else:
                     return None
@@ -5694,7 +5764,7 @@ def xa_be_a64_peep_bwd_fold_addr_middle(ins, mid, mem, laft):
         ((not (xa_be_a64_peep_load_wk(op) is None)) or (not al_equal(nth(3, mid), d))) and
         pairp(tail(tail(mem))) and
         al_equal(nth(2, mem), d)):
-        return xa_be_a64_peep_bwd_fuse2(ins, mem, al_bool(al_num_eq((laft & xa_be_a64_peep_gbit(d)), 0)))
+        return xa_be_a64_peep_bwd_fuse2(ins, mem, al_bool(al_num_eq((laft & xa_be_a64_peep_gbit(d)), 0)), None, None, None)
     else:
         return None
 
@@ -5835,7 +5905,7 @@ def xa_be_a64_peep_bwd_blk(rev_insns, live, out, lout, bl_use, trap_live, call_u
                     return xa_be_a64_peep_bwd_blk(rem, nlive, cons(ia, cons(ib, tout)), cons(lmid, cons(laft, tlout)), bl_use, trap_live, call_use_m, flag_m, ft_fdead)
                 else:
                     f2 = (
-                        xa_be_a64_peep_bwd_fuse2(ins, head(out), al_bool(al_num_eq((head(lout) & xa_be_a64_peep_gbit(nth(1, ins))), 0)))
+                        xa_be_a64_peep_bwd_fuse2(ins, head(out), al_bool(al_num_eq((head(lout) & xa_be_a64_peep_gbit(nth(1, ins))), 0)), tail(out), flag_m, ft_fdead)
                         if (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("movz")) or al_equal(__xar_k, sym("movn")) or al_equal(__xar_k, sym("cset")) or al_equal(__xar_k, sym("neg-r")) or al_equal(__xar_k, sym("mvn-r")) or al_equal(__xar_k, sym("add-i")) or al_equal(__xar_k, sym("sub-i")) or al_equal(__xar_k, sym("add-r")) or al_equal(__xar_k, sym("add-r-lsl")) or al_equal(__xar_k, sym("and-bm")) or al_equal(__xar_k, sym("and-bm0")) or al_equal(__xar_k, sym("ubfm")) or al_equal(__xar_k, sym("sbfm")) or al_equal(__xar_k, sym("mul")) or al_equal(__xar_k, sym("adr-lbl")) else None))(op)) and
                             (nth(1, ins) >= 0) and
                             (nth(1, ins) <= 25))
@@ -20572,6 +20642,7 @@ def xa_be_a64_rt_data_strs():
             xa_be_a64_rt_cstr_data("a64_msg_dot", "."),
             xa_be_a64_rt_cstr_data("a64_msg_nl", "\n"),
             xa_be_a64_rt_cstr_data("a64_msg_bad_call", "Unknown --call function\n"),
+            xa_be_a64_rt_cstr_data("a64_msg_init_oom", "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n"),
             xa_be_a64_rt_cstr_data("a64_msg_bad_cli", "Invalid CLI option\n")
         ], None)
     )
@@ -21820,6 +21891,9 @@ def xa_be_a64_tramp_start_ir():
         [sym("movz"), 8, 94, 0],
         [sym("svc"), 0],
         [sym("lbl"), ".La_m4a_oom"],
+        [sym("movz"), 0, 2, 0],
+        [sym("adr-lbl"), 1, "a64_msg_init_oom"],
+        [sym("bl"), "a64_write_cstr_raw"],
         [sym("movz"), 0, 1, 0],
         [sym("movz"), 8, 94, 0],
         [sym("svc"), 0]
@@ -26401,6 +26475,36 @@ def xa_be_a64_r5_local_peep_selftest():
         )
     )
 
+# Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit).
+def xa_be_a64_cmp0_tst_case(tail_2):
+    return xa_be_a64_peephole(append([[sym("lbl"), "cmp0_fn"], [sym("and-bm"), 9, 10, 0, 0], [sym("cmp-i"), 9, 0]], tail_2))
+
+# Regression: `and-bm d; cmp-i d 0` -> `tst-bm` clears C (cmp #0 leaves C=1), so it must not fire before a
+# carry-dependent reader (b.hi/b.ls/b.hs/b.lo, cset/csel) or a branch whose local target reads the flags.
+def xa_be_a64_cmp0_tst_selftest():
+    exit_tail = [[sym("movz"), 0, 1, 0], [sym("ret")], [sym("lbl"), ".Lc0"], [sym("movz"), 0, 2, 0], [sym("ret")]]
+    r_hi = xa_be_a64_cmp0_tst_case(cons([sym("bcond"), "hi", ".Lc0"], exit_tail))
+    r_ls = xa_be_a64_cmp0_tst_case(cons([sym("bcond"), "ls", ".Lc0"], exit_tail))
+    r_hs = xa_be_a64_cmp0_tst_case(cons([sym("bcond"), "hs", ".Lc0"], exit_tail))
+    r_lo = xa_be_a64_cmp0_tst_case(cons([sym("bcond"), "lo", ".Lc0"], exit_tail))
+    r_cset = xa_be_a64_cmp0_tst_case([[sym("cset"), 0, "hs"], [sym("ret")]])
+    r_csel = xa_be_a64_cmp0_tst_case([[sym("csel"), 0, 1, 2, "hi"], [sym("ret")]])
+    r_tgt = xa_be_a64_cmp0_tst_case([
+        [sym("bcond"), "gt", ".Lc1"],
+        [sym("movz"), 0, 1, 0],
+        [sym("ret")],
+        [sym("lbl"), ".Lc1"],
+        [sym("cset"), 0, "hi"],
+        [sym("ret")]
+    ])
+    r_gt = xa_be_a64_cmp0_tst_case(cons([sym("bcond"), "gt", ".Lc0"], exit_tail))
+    r_cs_ne = xa_be_a64_cmp0_tst_case([[sym("cset"), 0, "ne"], [sym("ret")]])
+    bad = (sym("hi") if al_truthy(xa_be_a64_ir_has_op_p(r_hi, sym("tst-bm"))) else (sym("ls") if al_truthy(xa_be_a64_ir_has_op_p(r_ls, sym("tst-bm"))) else (sym("hs") if al_truthy(xa_be_a64_ir_has_op_p(r_hs, sym("tst-bm"))) else (sym("lo") if al_truthy(xa_be_a64_ir_has_op_p(r_lo, sym("tst-bm"))) else (sym("cset-hs") if al_truthy(xa_be_a64_ir_has_op_p(r_cset, sym("tst-bm"))) else (sym("csel-hi") if al_truthy(xa_be_a64_ir_has_op_p(r_csel, sym("tst-bm"))) else (sym("target-hi") if al_truthy(xa_be_a64_ir_has_op_p(r_tgt, sym("tst-bm"))) else (sym("gt-fold") if (not al_truthy(xa_be_a64_ir_has_exact_op_p(r_gt, [sym("tst-bm"), 10, 0, 0]))) else (sym("cset-ne-fold") if (not al_truthy(xa_be_a64_ir_has_exact_op_p(r_cs_ne, [sym("tst-bm"), 10, 0, 0]))) else None)))))))))
+    if (bad is None):
+        return True
+    else:
+        raise RuntimeError(("a64 cmp0->tst carry selftest failed: " + format_sexp([bad, r_hi, r_ls, r_hs, r_lo, r_cset, r_csel, r_tgt, r_gt, r_cs_ne])))
+
 # Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 # full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 def xa_be_a64_selftest():
@@ -26410,6 +26514,7 @@ def xa_be_a64_selftest():
         if al_truthy(xa_be_a64_r5_local_peep_selftest())
         else raise_err("a64 R5 local peephole selftest failed")
     )
+    _cmp0_tst_check = xa_be_a64_cmp0_tst_selftest()
     w_ret = xa_be_a64_inst_word([sym("ret")], 4194480, None)
     w_svc = xa_be_a64_inst_word([sym("svc"), 0], 4194480, None)
     w_cmp_asr63 = xa_be_a64_inst_word([sym("cmp-r-asr63"), 16, 0], 4194480, None)
@@ -27935,6 +28040,7 @@ def xa_be_a64_selftest():
         al_truthy(xa_be_a64_p4_codegen_selftest()) and
         al_truthy(xa_be_a64_r2_codegen_selftest()) and
         al_truthy(xa_be_a64_r3_codegen_selftest()) and
+        al_truthy(xa_be_a64_cmp0_tst_selftest()) and
         (head(bad_chk) is None) and
         (head(bad_big) is None) and
         (head(bad_stl) is None) and
