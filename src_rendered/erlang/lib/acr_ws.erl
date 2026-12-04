@@ -1,8 +1,7 @@
-% [Alien pure view (erlang) | 97 fns, 17 structs | 37 effectful]
+% [Alien pure view (erlang) | 97 fns, 16 structs | 37 effectful]
 % effects: spawn=4
 -module(acr_ws).
 -export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1]).
--export_type([wssupcmd/0, wssupnotice/0]).
 
 %% Configuration options for WebSocket servers, upgrades, and clients.
 %% max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
@@ -29,16 +28,11 @@
 %% Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, and terminal flag.
 -record(wsreadstep, {msg, next_buf, terminal}).
 
-%% Control messages accepted by a lib/acr_supervisor.aln supervisor handle: list-shaped commands such as
-%% (list 'stop reply-to) pairing a command symbol with the handle that receives the matching notice.
--type wssupcmd() :: list(atom() | pid()).
+%% Control messages accepted by a lib/acr_supervisor.aln supervisor handle.
+%% -type wssupcmd() :: acr_supervisor:supctl().
 
 %% Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor).
--type wssupnotice() :: list(atom() | pid()).
-
-%% Opaque leaf closing the otherwise cyclic supervisor alias chain: no value of it is ever built or sent
-%% here, it only names the supervisor handle carried inside a notice, which acr-ws-stop matches by shape.
-%% -type wssupopaque() :: {wssupunmodelled}.
+%% -type wssupnotice() :: acr_supervisor:supnotice().
 
 %% Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors.
 %% -type wsconnreply() :: wswriterreply() | wsreaderreply().

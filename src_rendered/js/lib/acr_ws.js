@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 97 fns, 17 structs | 37 effectful]
+// [Alien pure view (js) | 97 fns, 16 structs | 37 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -141,22 +141,11 @@ class AcrWs__WsServer {
   }
 }
 
-/**
- * Control messages accepted by a lib/acr_supervisor.aln supervisor handle: list-shaped commands such as
- * (list 'stop reply-to) pairing a command symbol with the handle that receives the matching notice.
- */
-/** @typedef {readonly (string | Pid<AcrWs__WsSupNotice>)[]} AcrWs__WsSupCmd */
+/** Control messages accepted by a lib/acr_supervisor.aln supervisor handle. */
+/** @typedef {sup.Supctl} AcrWs__WsSupCmd */
 
 /** Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor). */
-/** @typedef {readonly (string | Pid<AcrWs__WsSupOpaque>)[]} AcrWs__WsSupNotice */
-
-/**
- * Opaque leaf closing the otherwise cyclic supervisor alias chain: no value of it is ever built or sent
- * here, it only names the supervisor handle carried inside a notice, which acr-ws-stop matches by shape.
- */
-/** @typedef {{ tag: "AcrWs__WsSupUnmodelled" }} AcrWs__WsSupOpaque */
-/** @returns {AcrWs__WsSupOpaque} */
-function AcrWs__WsSupUnmodelled() { return { tag: "AcrWs__WsSupUnmodelled" }; }
+/** @typedef {sup.Supnotice} AcrWs__WsSupNotice */
 
 /** Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors. */
 /** @typedef {(AcrWs__WsWriterReply | AcrWs__WsReaderReply)} AcrWs__WsConnReply */

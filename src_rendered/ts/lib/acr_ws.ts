@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 97 fns, 17 structs | 37 effectful]
+// [Alien pure view (ts) | 97 fns, 16 structs | 37 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -128,21 +128,11 @@ export namespace acr_ws {
     readonly reaper: Pid<WsReaperMsg>;
   }
 
-  /**
-   * Control messages accepted by a lib/acr_supervisor.aln supervisor handle: list-shaped commands such as
-   * (list 'stop reply-to) pairing a command symbol with the handle that receives the matching notice.
-   */
-  export type WsSupCmd = readonly (string | Pid<WsSupNotice>)[];
+  /** Control messages accepted by a lib/acr_supervisor.aln supervisor handle. */
+  export type WsSupCmd = sup.Supctl;
 
   /** Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor). */
-  export type WsSupNotice = readonly (string | Pid<WsSupOpaque>)[];
-
-  /**
-   * Opaque leaf closing the otherwise cyclic supervisor alias chain: no value of it is ever built or sent
-   * here, it only names the supervisor handle carried inside a notice, which acr-ws-stop matches by shape.
-   */
-  export type WsSupOpaque = { tag: "WsSupUnmodelled" };
-  export function WsSupUnmodelled(): WsSupOpaque { return { tag: "WsSupUnmodelled" }; }
+  export type WsSupNotice = sup.Supnotice;
 
   /** Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors. */
   export type WsConnReply = WsWriterReply | WsReaderReply;
@@ -2099,7 +2089,7 @@ export namespace acr_ws {
         null
       );
       const specs = [[sym("ws-listener"), wsAcceptLoop, [lfd, reaper, pollMs]]];
-      const supPid = sup.startSupervisorOpts(sym("one-for-one"), specs, 100n, 60n);
+      const supPid: Pid<WsSupCmd> = sup.startSupervisorOpts(sym("one-for-one"), specs, 100n, 60n);
       const _ready = (() => {
         const __xar_msg = recvTimeout(5000n); // recv-match
         if (__xar_msg === null) {
