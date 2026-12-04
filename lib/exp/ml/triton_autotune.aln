@@ -233,7 +233,8 @@
   ;; using exact 4-subpartition register file granularity (16384 regs per subpartition).
   (def compute-sm-occupancy ((arch sym) (threads-per-block i64) (regs-per-thread i64) (smem-bytes i64)) -> OccupancyInfo
     (let ((max-warps-sm 64))
-      (if (or (fx> threads-per-block 1024) (fx<= threads-per-block 0))
+      (if (or (fx> threads-per-block 1024) (fx<= threads-per-block 0)
+              (fx< regs-per-thread 0) (fx< smem-bytes 0))
         (make-occupancyinfo 0 0 max-warps-sm 0.0)
         (let* ((regs-per-subp 16384)
                (num-subp 4)
@@ -311,7 +312,7 @@
       (if (not (fx= rc 0))
         (err (cat "ptxas failed for " base " (rc=" (str rc) "): " combined))
         (let ((pstats (parse-ptxas-verbose combined)))
-          (if (or (null nvdisasm-bin) (not (stringp nvdisasm-bin)))
+          (if (or (null nvdisasm-bin) (not (stringp nvdisasm-bin)) (equal nvdisasm-bin ""))
             (ok (list pstats (make-sassstats 0 0 0 0 0 0 0 0) cubin-path))
             (let* ((dres (sh/exec-cmd (list nvdisasm-bin cubin-path) ""))
                    (drc (at dres 0)))

@@ -132,9 +132,9 @@
 
   ;; Computes ceiling division ceil(a / b) for positive b.
   (def- ceil-div ((a i64) (b i64)) -> i64
-    (if (fx<= a 0)
-      1
-      (fx/ (fx+ a (fx- b 1)) b)))
+    (cond
+      ((or (fx<= a 0) (fx<= b 0)) 1)
+      (t (fx/ (fx+ a (fx- b 1)) b))))
 
   ;; Returns the maximum of two integers.
   (def- max-i64 ((a i64) (b i64)) -> i64
@@ -392,20 +392,21 @@
           nm
           (find-slice-param-by-mut (cdr params) want-mut)))))
 
-  ;; Filters a list of tile op symbols keeping only matmul epilogue transforms.
-  (def- filter-matmul-epilogue-ops ((xs (list sym)) (acc (list sym))) -> (list sym)
-    (if (null xs)
-      (reverse acc)
-      (let ((op (car xs)))
-        (if (or (eq op 'tl-bias-add) (eq op 'tl-gelu)
-                (eq op 'tl-silu) (eq op 'tl-relu)
-                (eq op 'tl-residual-add))
-          (filter-matmul-epilogue-ops (cdr xs) (cons op acc))
-          (filter-matmul-epilogue-ops (cdr xs) acc)))))
+  ;; Collects ordered matmul epilogue ops preserving duplicates (e.g. relu(bias(relu(x)))).
+  (def- collect-matmul-epilogue-ops ((x any) (acc (list sym))) -> (list sym)
+    (cond
+      ((not (pairp x)) acc)
+      ((and (symbolp (car x))
+            (or (eq (car x) 'tl-bias-add) (eq (car x) 'tl-gelu)
+                (eq (car x) 'tl-silu) (eq (car x) 'tl-relu)
+                (eq (car x) 'tl-residual-add)))
+       (let ((a1 (collect-matmul-epilogue-ops (cdr x) acc)))
+         (append a1 (list (car x)))))
+      (t (collect-matmul-epilogue-ops (cdr x) (collect-matmul-epilogue-ops (car x) acc)))))
 
   ;; Extracts the ordered list of epilogue transform tags applied after tl-dot in a matmul body.
   (def- extract-matmul-epilogue-chain ((body (list any))) -> (list sym)
-    (filter-matmul-epilogue-ops (collect-epilogue-ops body nil) nil))
+    (collect-matmul-epilogue-ops body nil))
 
   ;; Applies a single matmul epilogue op to register expression cur-e at (g-row, g-col).
   (def- apply-matmul-epilogue-op ((op sym) (cur-e any) (g-row-e any) (g-col-e any)
@@ -679,9 +680,11 @@
     (let* ((bm (tileoptconfig-block-m cfg))
            (bn (tileoptconfig-block-n cfg))
            (bk (tileoptconfig-block-k cfg))
-           (num-warps (max-i64 1 (tileoptconfig-num-warps cfg)))
+           (raw-warps (tileoptconfig-num-warps cfg))
+           (raw-stages (tileoptconfig-num-stages cfg))
+           (num-warps (max-i64 1 raw-warps))
            (block-threads (fx* num-warps 32))
-           (stages (if (fx>= (tileoptconfig-num-stages cfg) 2) 2 1))
+           (stages (if (fx>= raw-stages 2) 2 1))
            (use-cp-async (fx>= stages 2))
            (use-mma (tileoptconfig-use-mma cfg))
            (req-pad (tileoptconfig-swizzle-pad cfg))
@@ -689,6 +692,12 @@
       (cond
         ((or (fx<= bm 0) (fx<= bn 0) (fx<= bk 0))
          (err "tile-matmul requires positive block-m, block-n, block-k"))
+        ((or (fx<= raw-warps 0) (fx> raw-warps 32))
+         (err "tile-matmul requires num-warps in [1, 32]"))
+        ((fx<= raw-stages 0)
+         (err "tile-matmul requires positive num-stages"))
+        ((fx< req-pad 0)
+         (err "tile-matmul requires non-negative swizzle-pad"))
         ((and use-mma (or (not (fx= (fxmod bm 16) 0))
                           (not (fx= (fxmod bn 8) 0))
                           (not (fx= (fxmod bk 16) 0))))
@@ -882,7 +891,10 @@
 
   ;; Lowers a fused RMSNorm + SiLU-gate TileSpec using Pass 1, Pass 4 (shfl.sync), and Pass 5 (fusion).
   (def- lower-rmsnorm-silu ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
-    (let* ((num-warps (max-i64 1 (tileoptconfig-num-warps cfg)))
+    (let ((raw-warps (tileoptconfig-num-warps cfg)))
+      (if (or (fx<= raw-warps 0) (fx> raw-warps 32))
+        (err "tile-rmsnorm-silu requires num-warps in [1, 32]")
+        (let* ((num-warps raw-warps)
            (block-threads (fx* num-warps 32))
            (has-gate (has-param-p (tilespec-params spec) 'gate))
            (smem-decl (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
@@ -952,7 +964,7 @@
               (list "pass1:coalesced-lane-mapping"
                     "pass4:warp-shfl-tree-reduction"
                     "pass5:register-epilogue-fusion"))))
-      (ok (list ast report))))
+          (ok (list ast report))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Lowering 3: Online Softmax Row Kernel (tl-max + tl-sum warp shfl.sync)
@@ -960,7 +972,10 @@
 
   ;; Lowers an online softmax TileSpec using warp shfl.sync reductions for both max and sum.
   (def- lower-softmax-online ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
-    (let* ((num-warps (max-i64 1 (tileoptconfig-num-warps cfg)))
+    (let ((raw-warps (tileoptconfig-num-warps cfg)))
+      (if (or (fx<= raw-warps 0) (fx> raw-warps 32))
+        (err "tile-softmax-online requires num-warps in [1, 32]")
+        (let* ((num-warps raw-warps)
            (block-threads (fx* num-warps 32))
            (smem-decl (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
            (max-stmts (build-block-reduce 'p-max 'row-max 'max num-warps 'sred))
@@ -1035,7 +1050,7 @@
               (list "pass1:coalesced-lane-mapping"
                     "pass4:warp-shfl-tree-reduction"
                     "pass5:register-epilogue-fusion"))))
-      (ok (list ast report))))
+          (ok (list ast report))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Lowering 4: Block-Tiled FlashAttention-2 Forward (swizzle-pad + cp.async!)
@@ -1095,13 +1110,22 @@
     (let* ((br (tileoptconfig-block-m cfg))
            (bc (tileoptconfig-block-n cfg))
            (head-dim (tileoptconfig-block-k cfg))
-           (stages (if (fx>= (tileoptconfig-num-stages cfg) 2) 2 1))
+           (raw-stages (tileoptconfig-num-stages cfg))
+           (stages (if (fx>= raw-stages 2) 2 1))
            (use-cp-async (fx>= stages 2))
            (req-pad (tileoptconfig-swizzle-pad cfg))
            (causal-p (ast-contains-sym-p (tilespec-body spec) 'tl-causal-mask)))
-      (if (or (fx<= br 0) (fx<= bc 0) (fx<= head-dim 0))
-        (err "tile-flash-attn-fwd requires positive block-m (Br), block-n (Bc), and block-k (head-dim)")
-        (let* ((bc-before (smem-bank-conflict-degree head-dim 'f32))
+      (cond
+        ((or (fx<= br 0) (fx<= bc 0) (fx<= head-dim 0))
+         (err "tile-flash-attn-fwd requires positive block-m (Br), block-n (Bc), and block-k (head-dim)"))
+        ((fx> br 1024)
+         (err "tile-flash-attn-fwd requires block-m (Br) <= 1024"))
+        ((fx<= raw-stages 0)
+         (err "tile-flash-attn-fwd requires positive num-stages"))
+        ((fx< req-pad 0)
+         (err "tile-flash-attn-fwd requires non-negative swizzle-pad"))
+        (t
+         (let* ((bc-before (smem-bank-conflict-degree head-dim 'f32))
                (pad-d (smem-optimal-pad head-dim 'f32 req-pad))
                (ld-d (fx+ head-dim pad-d))
                (bc-after (smem-bank-conflict-degree ld-d 'f32))
@@ -1224,12 +1248,13 @@
                               kv-loop-stmts
                               (list
                                 '(if (< q-row seq-len)
-                                   (let* ((inv-l f32 (/ one l-i))
-                                          (lse-val f32 (+ m-i (* (log2-approx l-i) ln2)))
+                                   (let* ((has-l bool (> l-i zero))
+                                          (inv-l f32 (if has-l (/ one l-i) zero))
+                                          (lse-val f32 (if has-l (+ m-i (* (log2-approx l-i) ln2)) neg-flt-max))
                                           (d-out i32 0))
                                      (while (< d-out d-i32)
                                        (put! out (+ q-gmem-base (cast i64 d-out))
-                                             (* (shared-at so (+ q-smem-base d-out)) inv-l))
+                                             (if has-l (* (shared-at so (+ q-smem-base d-out)) inv-l) zero))
                                        (set! d-out (+ d-out 1)))
                                      (put! lse (+ bh-seq-off (cast i64 q-row)) lse-val))))))))))
                (epi-ops (collect-epilogue-ops (tilespec-body spec) nil))
@@ -1259,7 +1284,7 @@
                   epi-ops
                   (length epi-ops)
                   passes)))
-            (ok (list ast report))))))))
+            (ok (list ast report)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Lowering 5: Generic 1D Fused Tile Kernel Lowerer (arbitrary user deftile!)
@@ -1370,8 +1395,16 @@
 
   ;; Lowers an arbitrary generic 1D fused tile kernel written with deftile.
   (def- lower-generic-tile ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
-    (let* ((bn (max-i64 1 (tileoptconfig-block-n cfg)))
-           (num-warps (max-i64 1 (tileoptconfig-num-warps cfg)))
+    (let ((raw-bn (tileoptconfig-block-n cfg))
+          (raw-warps (tileoptconfig-num-warps cfg)))
+      (cond
+        ((fx<= raw-bn 0)
+         (err "tile-generic requires positive block-n"))
+        ((or (fx<= raw-warps 0) (fx> raw-warps 32))
+         (err "tile-generic requires num-warps in [1, 32]"))
+        (t
+         (let* ((bn raw-bn)
+                (num-warps raw-warps)
            (block-threads (fx* num-warps 32))
            (n-sym (find-i32-param (tilespec-params spec)))
            (inner-stmts (lower-generic-stmts (tilespec-body spec) (map) '_gid n-sym nil))
@@ -1409,7 +1442,7 @@
               (if (null epi-ops)
                 (list "pass1:coalesced-lane-mapping")
                 (list "pass1:coalesced-lane-mapping" "pass5:register-epilogue-fusion")))))
-      (ok (list ast report))))
+           (ok (list ast report)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Top-level Pure Auto-Optimizing Tile Compiler Entrypoint
