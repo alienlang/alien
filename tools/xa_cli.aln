@@ -978,6 +978,7 @@
     (print "  --check-contracts         Enable runtime requires/ensures contract checks")
     (print "  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
     (print "                            (preserves runtime type/memory safety guards and capability checks)")
+    (print "  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any")
     (print "  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try")
     (print "                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)")
     (print "  --                        End of options; arguments after -- are rejected (use --args for function arguments)")
@@ -1277,6 +1278,8 @@
          (xac-parse-args-loop rest (put opts "check-contracts" t)))
         ((equal a "--no-typecheck")
          (xac-parse-args-loop rest (put opts "no-typecheck" t)))
+        ((equal a "--strict-types")
+         (xac-parse-args-loop rest (put opts "strict-types" t)))
         ((equal a "--caps")
          (xac-take-caps rest opts))
         ((equal a "--backend")
@@ -1614,7 +1617,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                (gcsz-s (get opts "gc-size"))
                (r2 (if (xac-pos-uint-str gcsz-s) (xac-push-opt-kv r1 "--gc-size" gcsz-s) r1))
                (r3 (xac-push-opt-flag r2 "--no-typecheck" (get opts "no-typecheck")))
-               (cmd (reverse r3))
+               (r4 (xac-push-opt-flag r3 "--strict-types" (get opts "strict-types")))
+               (cmd (reverse r4))
                (ex (sys-exec cmd in-str))
                (rc (nth 0 ex))
                (out (nth 1 ex))
@@ -2058,6 +2062,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (cond
       ((not (null sec-err)) sec-err)
       ((get opts "no-typecheck") (cat mode " does not support --no-typecheck"))
+      ((get opts "strict-types") (cat mode " does not support --strict-types"))
       ((equal b "air")
        (cat mode " does not support --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)"))
       ((equal b "air-m4a") (cat mode " does not support --backend " b))
@@ -2071,7 +2076,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 
 ;; Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values.
 (def xac-sjit-args-expr ((farg-snap any) (has-lfarg bool)) -> str
-  (let* ((e0 "(if (and (pairp raw-args) (null (cdr raw-args)) (xac-proper-list-p (car raw-args))) (car raw-args) (error \"invalid --args: expected single proper list\"))")
+  (let* ((e0 "(if (and (pairp raw-args) (null (cdr raw-args)) (let ((a0 (car raw-args))) (or (null a0) (and (pairp a0) (xac-proper-list-p a0))))) (car raw-args) (error \"invalid --args: expected single proper list\"))")
          (e1 (if (null farg-snap)
                e0
                (cat "(append " e0 " (list (read-file " (xac-lisp-str farg-snap) ")))")))
@@ -2083,10 +2088,15 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 ;; Generate the temporary Alien driver module invoking xa-jit-sandbox or xa-jit-sandbox-isolated (Tier-2 seccomp).
 (def xac-sjit-driver-src ((farg-snap any) (has-lfarg bool) (fn-name str) (caps-str str) (max-bytes str) (max-steps str) (timeout-ms str) (safe-jit bool)) -> str
   (let* ((args-expr (xac-sjit-args-expr farg-snap has-lfarg))
-         (prog-var (if safe-jit "src-str" "forms"))
+         (hdr (cond
+                ((and safe-jit has-lfarg) "(xac-safe-jit-run b c r)")
+                (safe-jit "(xac-safe-jit-run b r)")
+                (has-lfarg "(xac-safe-jit-run a b c r)")
+                (t "(xac-safe-jit-run a b r)")))
+         (prog-param (if safe-jit "(src-str str)" "(forms (list a))"))
          (params (if has-lfarg
-                   (cat "(" prog-var " raw-args lfval)")
-                   (cat "(" prog-var " raw-args)")))
+                   (cat "(" prog-param " (raw-args (list (list b))) (lfval (list c)))")
+                   (cat "(" prog-param " (raw-args (list (list b))))")))
          (caps-ann (if (null farg-snap) "!jit" "(!jit !fs-ro)"))
          (sb-call (if safe-jit
                     (cat "(xa-jit-sandbox-isolated src-str " (xac-lisp-str fn-name)
@@ -2095,9 +2105,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                          " args " (xac-lisp-str caps-str) " " max-bytes " " max-steps ")"))))
     (bytes-concat
       (list
-        "(def xac-proper-list-p (xs)\n"
-        "  (if (null xs) t (if (pairp xs) (xac-proper-list-p (cdr xs)) nil)))\n"
-        "(def xac-safe-jit-run " params " " caps-ann "\n"
+        "(def (xac-proper-list-p a) ((xs (list a))) -> bool\n"
+        "  (if (null xs) t (let ((tl (cdr xs))) (if (null tl) t (if (pairp tl) (xac-proper-list-p tl) nil)))))\n"
+        "(def " hdr " " params " -> r " caps-ann "\n"
         "  (let* ((args " args-expr ")\n"
         "         (res " sb-call "))\n"
         "    (if (and (vecp res) (fx>= (len res) 2) (eq (at res 0) 'ok))\n"
@@ -2350,7 +2360,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            (gcsz-s (get opts "gc-size"))
            (r4 (if (xac-pos-uint-str gcsz-s) (xac-push-opt-kv r3 "--gc-size" gcsz-s) r3))
            (r5 (xac-push-opt-flag r4 "--no-typecheck" (get opts "no-typecheck")))
-           (cmd (reverse r5))
+           (r6 (xac-push-opt-flag r5 "--strict-types" (get opts "strict-types")))
+           (cmd (reverse r6))
            (ex (sys-exec cmd ""))
            (_rm (xac-rm-temp-dir tmp-dir))
            (rc (nth 0 ex))
@@ -2478,9 +2489,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                   (let* ((compiler (cdr runner))
                          (run-fn (get opts "run"))
                          (base0 (append (car runner)
-                                        (if (get opts "no-typecheck")
-                                          (list compiler "--no-typecheck" "--jit-aln" work-path)
-                                          (list compiler "--jit-aln" work-path))))
+                                        (cond
+                                          ((get opts "no-typecheck")
+                                           (list compiler "--no-typecheck" "--jit-aln" work-path))
+                                          ((get opts "strict-types")
+                                           (list compiler "--strict-types" "--jit-aln" work-path))
+                                          (t (list compiler "--jit-aln" work-path)))))
                          (base1 (if (null run-fn) base0 (append base0 (list "--call" run-fn))))
                          (cmd (xac-append-run-flags base1 opts))
                          (ex (sys-exec cmd ""))
@@ -2729,9 +2743,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            (tail0 (if (xac-pos-uint-str gcsz-s)
                     (list "--out-elf" bin-path "--gc-size" gcsz-s)
                     (list "--out-elf" bin-path)))
-           (tail (if (get opts "no-typecheck")
-                   (append tail0 (list "--no-typecheck"))
-                   tail0))
+           (tail (cond
+                   ((get opts "no-typecheck")
+                    (append tail0 (list "--no-typecheck")))
+                   ((get opts "strict-types")
+                    (append tail0 (list "--strict-types")))
+                   (t tail0)))
            (cmd (cond
                   ((and (get opts "acr") (null (get opts "acr-fastpath")))
                    (let* ((coop (get opts "acr-coop"))
@@ -2879,6 +2896,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
               (let* ((m4b (equal (get opts "backend") "air-m4b"))
                      (no-tc-part (cond
                                    ((get opts "no-typecheck") " t")
+                                   ((get opts "strict-types") " strict")
                                    (m4b " nil")
                                    (t "")))
                      (shk (if m4b (null (get opts "no-shake")) (get opts "shake")))
@@ -2956,9 +2974,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
          (tail0 (if (xac-pos-uint-str gcsz-s)
                   (list "--raw" "--out" s-path "--gc-size" gcsz-s)
                   (list "--raw" "--out" s-path)))
-         (tail (if (get opts "no-typecheck")
-                 (append tail0 (list "--no-typecheck"))
-                 tail0))
+         (tail (cond
+                 ((get opts "no-typecheck")
+                  (append tail0 (list "--no-typecheck")))
+                 ((get opts "strict-types")
+                  (append tail0 (list "--strict-types")))
+                 (t tail0)))
          (cmd (append (list compiler "--call" "xa-compile-to-gas") in-flags tail))
          (ex (sys-exec cmd ""))
          (rc (car ex))
@@ -3676,7 +3697,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                    ((equal sock-st "missing")
                     (xac-err-opts opts "eval-fast" "eval-fast requires a running daemon (run --daemon-start first)" 1 t0))
                    (t
-                    (let* ((no-tc-part (if (get opts "no-typecheck") " t" ""))
+                    (let* ((no-tc-part (cond
+                                         ((get opts "no-typecheck") " t")
+                                         ((get opts "strict-types") " strict")
+                                         (t "")))
                            (req (bytes-concat
                                   (list "(eval "
                                         (xac-lisp-str code-str) " "
@@ -4180,7 +4204,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       (equal k "file") (equal k "orig-file")
       (equal k "compiler") (equal k "lib-dir")
       (equal k "caps") (equal k "shake") (equal k "no-shake")
-      (equal k "o2") (equal k "o1-set")
+      (equal k "o2") (equal k "o1-set") (equal k "strict-types")
       (equal k "json") (equal k "backend") (equal k "assemble")))
 
 ;; Find the first active CLI option key incompatible with --emit-air / --emit-air-l.
@@ -4238,10 +4262,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
              (if (not (null oerr))
                (progn (xac-cleanup-bundle bpair) (xac-err-opts opts stage oerr 1 t0))
                (let* ((entry (if is-l "xa-emit-air-l-text" "xa-emit-air-text"))
-                      (ex (sys-exec (list compiler "--call" entry
-                                          "--aln-file-arg" work-path
-                                          "--args" (xac-emit-air-args-str opts)
-                                          "--raw") ""))
+                      (cmd0 (list compiler "--call" entry
+                                  "--aln-file-arg" work-path
+                                  "--args" (xac-emit-air-args-str opts)
+                                  "--raw"))
+                      (cmd (if (get opts "strict-types") (append cmd0 (list "--strict-types")) cmd0))
+                      (ex (sys-exec cmd ""))
                       (rc (nth 0 ex))
                       (out (nth 1 ex))
                       (err (nth 2 ex))
@@ -6199,7 +6225,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       (equal k "backend") (equal k "backend-set") (equal k "caps")
       (equal k "opt") (equal k "opt-bin") (equal k "opt-stats")
       (equal k "verify-bin") (equal k "compiler") (equal k "lib-dir")
-      (equal k "json") (equal k "o2") (equal k "o1-set")))
+      (equal k "json") (equal k "o2") (equal k "o1-set") (equal k "strict-types")))
 
 ;; Find the first active CLI option key incompatible with --verify-native.
 (def xac-verify-native-bad-key ((ks xac-StrList) (opts xac-Opts)) -> any
@@ -6721,6 +6747,30 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       (print (cat (if dup-ok "[PASS] " "[FAIL] ") "dup-scan detects cross-file generic (def (f a) ...) duplicates"))
       (if (and (null e1) (null e2) (null e3) imp-ok b-ok args-ok dup-ok) 0 1))))
 
+;; Reject --strict-types when combined with --no-typecheck or with non-compiling modes.
+(def xac-strict-types-conflict-err ((opts xac-Opts)) -> any
+  (cond
+    ((null (get opts "strict-types")) nil)
+    ((get opts "no-typecheck")
+     (cons "cli" "--strict-types cannot be combined with --no-typecheck"))
+    ((get opts "lean")
+     (cons "lean" "--lean cannot be combined with --strict-types"))
+    ((not (null (get opts "render")))
+     (cons "render" "--render cannot be combined with --strict-types"))
+    ((get opts "daemon-start")
+     (cons "daemon-start" "--daemon-start cannot be combined with --strict-types (pass --strict-types per request on --fast or --eval-fast)"))
+    ((get opts "daemon-stop")
+     (cons "daemon-stop" "--daemon-stop cannot be combined with --strict-types"))
+    ((get opts "daemon-status")
+     (cons "daemon-status" "--daemon-status cannot be combined with --strict-types"))
+    ((not (null (get opts "setup-git-diff")))
+     (cons "setup-git-diff" "--setup-git-diff cannot be combined with --strict-types"))
+    ((get opts "reader-self-test")
+     (cons "cli" "--reader-self-test cannot be combined with --strict-types"))
+    ((and (not (null (get opts "assemble"))) (not (xac-has-action-after-assemble opts)))
+     (cons "assemble" "--assemble cannot be combined with --strict-types"))
+    (t nil)))
+
 ;; Reject invalid --acr option combinations and ACR-only flags used without --acr.
 (def xac-acr-conflict-err ((opts xac-Opts)) -> any
   (cond
@@ -6818,12 +6868,16 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                 (pre-err
                  (cond
                    ((get opts0 "help") nil)
+                   ((and (get opts0 "strict-types") (get opts0 "no-typecheck"))
+                    (cons "cli" "--strict-types cannot be combined with --no-typecheck"))
                    (source-output-err (cons "cli" source-output-err))
                    ((and (get opts0 "native") (null (get opts0 "verify")) (null (get opts0 "verify-native")))
                     (cons "cli" "--native is only valid with --verify (use --verify --native or --verify-native)"))
                    ((or (get opts0 "verify-native") (and (get opts0 "verify") (get opts0 "native")))
                     (let ((ce (xac-verify-native-conflict-err opts0)))
                       (if (null ce) nil (cons "verify-native" ce))))
+                   ((not (null (xac-strict-types-conflict-err opts0)))
+                    (xac-strict-types-conflict-err opts0))
                    ((not (null (xac-acr-conflict-err opts0)))
                     (xac-acr-conflict-err opts0))
                    ((not (null (xac-no-typecheck-conflict-err opts0)))
