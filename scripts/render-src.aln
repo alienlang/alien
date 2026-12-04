@@ -25,7 +25,7 @@
           "Options:"
           "  -j, --jobs <N>         Parallel render workers (default: 4, or $RENDER_JOBS)"
           "  --langs \"<list>\"       Space/comma-separated target list from:"
-          "                         py js ts rust go erlang (default: all 6)"
+          "                         py js ts rust go erlang cpp (default: py js ts rust go erlang)"
           "  --out-dir <dir>        Output root directory (default: src_rendered, or $OUT_DIR)"
           "  --stamp-dir <dir>      Incremental stamp cache directory"
           "                         (default: .build_cache/render-stamps, or $STAMP_DIR)"
@@ -54,6 +54,7 @@
     ((or (equal tok "rust") (equal tok "rs")) "rust")
     ((or (equal tok "go") (equal tok "golang")) "go")
     ((or (equal tok "erlang") (equal tok "erl")) "erlang")
+    ((or (equal tok "cpp") (equal tok "c++") (equal tok "cxx")) "cpp")
     (t nil)))
 
 ;; Maps a canonical language name to the --lang flag accepted by alien-render.
@@ -65,6 +66,7 @@
     ((equal lang "rust") "rust")
     ((equal lang "go") "go")
     ((equal lang "erlang") "erl")
+    ((equal lang "cpp") "cpp")
     (t nil)))
 
 ;; Maps a canonical language name to its rendered output file extension without leading dot.
@@ -76,6 +78,7 @@
     ((equal lang "rust") "rs")
     ((equal lang "go") "go")
     ((equal lang "erlang") "erl")
+    ((equal lang "cpp") "cpp")
     (t nil)))
 
 ;; Tests whether an ASCII byte code is a valid --langs delimiter (space, comma, or tab).
@@ -114,7 +117,7 @@
            (canon (rs-lang-canon tok)))
       (cond
         ((null canon)
-         (cli/err (cat "unsupported language in --langs: '" tok "' (expected py, js, ts, rust, go, erlang)")))
+         (cli/err (cat "unsupported language in --langs: '" tok "' (expected py, js, ts, rust, go, erlang, cpp)")))
         ((has seen canon)
          (rs-parse-langs-loop (cdr toks) seen acc))
         (t
