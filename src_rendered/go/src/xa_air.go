@@ -122,6 +122,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
 func alDel(m map[any]any, k any) map[any]any {
 	out := make(map[any]any, len(m))
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
@@ -171,12 +172,59 @@ func xaAirErrP(res XaAirRes) bool {
 	return (alHead(res) == nil)
 }
 
-// Converts a Lisp list into a fixed-length vector, handling the empty-list case.
+// Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 8 elements build the
+// vector with one direct `vec` call: `apply` on the variadic `vec` walks the list twice and allocates twice.
 func xaAirListToVec(xs []any) []any {
 	if (xs == nil) {
 		return []any{}
 	} else {
-		return alApply(vec, xs)
+		t1 := alTail(xs)
+		if (t1 == nil) {
+			return []any{alHead(xs)}
+		} else {
+			t2 := alTail(t1)
+			if (t2 == nil) {
+				return []any{alHead(xs), alHead(t1)}
+			} else {
+				t3 := alTail(t2)
+				if (t3 == nil) {
+					return []any{alHead(xs), alHead(t1), alHead(t2)}
+				} else {
+					t4 := alTail(t3)
+					if (t4 == nil) {
+						return []any{alHead(xs), alHead(t1), alHead(t2), alHead(t3)}
+					} else {
+						t5 := alTail(t4)
+						if (t5 == nil) {
+							return []any{alHead(xs), alHead(t1), alHead(t2), alHead(t3), alHead(t4)}
+						} else {
+							t6 := alTail(t5)
+							if (t6 == nil) {
+								return []any{alHead(xs), alHead(t1), alHead(t2), alHead(t3), alHead(t4), alHead(t5)}
+							} else {
+								t7 := alTail(t6)
+								if (t7 == nil) {
+									return []any{alHead(xs), alHead(t1), alHead(t2), alHead(t3), alHead(t4), alHead(t5), alHead(t6)}
+								} else if (alTail(t7) == nil) {
+									return []any{
+										alHead(xs),
+										alHead(t1),
+										alHead(t2),
+										alHead(t3),
+										alHead(t4),
+										alHead(t5),
+										alHead(t6),
+										alHead(t7),
+									}
+								} else {
+									return alApply(vec, xs)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -321,7 +369,7 @@ func xaAirModFuncs(m any) any {
 
 // Extracts the module-level attribute list from an air-mod record.
 func xaAirModAttrs(m any) any {
-	return nth(4, m)
+	return nth(3, func() any { if pairp(m) { return alTail(m) }; return nil }())
 }
 
 // Function: (list 'air-fn name params rets effects caps blocks valtbl valord blkidx attrs)
@@ -346,37 +394,64 @@ func xaAirFnRets(f any) any {
 
 // Extracts the declared effect bitmask from an air-fn record.
 func xaAirFnEffects(f any) any {
-	return nth(4, f)
+	return nth(3, func() any { if pairp(f) { return alTail(f) }; return nil }())
 }
 
 // Extracts the declared capability bitmask from an air-fn record.
 func xaAirFnCaps(f any) any {
-	return nth(5, f)
+	t1 := func() any { if pairp(f) { return alTail(f) }; return nil }()
+	t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
+	return nth(3, t2)
 }
 
 // Extracts the ordered list of air-blk basic blocks from an air-fn record.
 func xaAirFnBlocks(f any) any {
-	return nth(6, f)
+	t1 := func() any { if pairp(f) { return alTail(f) }; return nil }()
+	t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
+	t3 := func() any { if pairp(t2) { return alTail(t2) }; return nil }()
+	return nth(3, t3)
 }
 
 // Extracts the SSA value table mapping names to type and definition metadata.
 func xaAirFnValtbl(f any) any {
-	return nth(7, f)
+	t1 := func() any { if pairp(f) { return alTail(f) }; return nil }()
+	t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
+	t3 := func() any { if pairp(t2) { return alTail(t2) }; return nil }()
+	t4 := func() any { if pairp(t3) { return alTail(t3) }; return nil }()
+	return nth(3, t4)
 }
 
 // Extracts the canonical definition-order list of SSA value names in a function.
 func xaAirFnValord(f any) any {
-	return nth(8, f)
+	t1 := func() any { if pairp(f) { return alTail(f) }; return nil }()
+	t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
+	t3 := func() any { if pairp(t2) { return alTail(t2) }; return nil }()
+	t4 := func() any { if pairp(t3) { return alTail(t3) }; return nil }()
+	t5 := func() any { if pairp(t4) { return alTail(t4) }; return nil }()
+	return nth(3, t5)
 }
 
 // Extracts the block-name-to-index map used for fast CFG target lookups.
 func xaAirFnBlkidx(f any) any {
-	return nth(9, f)
+	t1 := func() any { if pairp(f) { return alTail(f) }; return nil }()
+	t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
+	t3 := func() any { if pairp(t2) { return alTail(t2) }; return nil }()
+	t4 := func() any { if pairp(t3) { return alTail(t3) }; return nil }()
+	t5 := func() any { if pairp(t4) { return alTail(t4) }; return nil }()
+	t6 := func() any { if pairp(t5) { return alTail(t5) }; return nil }()
+	return nth(3, t6)
 }
 
 // Extracts the function-level attribute list from an air-fn record.
 func xaAirFnAttrs(f any) any {
-	return nth(10, f)
+	t1 := func() any { if pairp(f) { return alTail(f) }; return nil }()
+	t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
+	t3 := func() any { if pairp(t2) { return alTail(t2) }; return nil }()
+	t4 := func() any { if pairp(t3) { return alTail(t3) }; return nil }()
+	t5 := func() any { if pairp(t4) { return alTail(t4) }; return nil }()
+	t6 := func() any { if pairp(t5) { return alTail(t5) }; return nil }()
+	t7 := func() any { if pairp(t6) { return alTail(t6) }; return nil }()
+	return nth(3, t7)
 }
 
 // Block: (list 'air-blk id name params insts term attrs). Share the immutable empty attribute tail.
@@ -401,17 +476,22 @@ func xaAirBlkParams(b any) any {
 
 // Extracts the sequential air-inst instruction list from an air-blk record.
 func xaAirBlkInsts(b any) any {
-	return nth(4, b)
+	return nth(3, func() any { if pairp(b) { return alTail(b) }; return nil }())
 }
 
 // Extracts the terminating air-term record that ends a basic block.
 func xaAirBlkTerm(b any) any {
-	return nth(5, b)
+	t1 := func() any { if pairp(b) { return alTail(b) }; return nil }()
+	t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
+	return nth(3, t2)
 }
 
 // Extracts the block-level attribute list from an air-blk record.
 func xaAirBlkAttrs(b any) any {
-	return nth(6, b)
+	t1 := func() any { if pairp(b) { return alTail(b) }; return nil }()
+	t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
+	t3 := func() any { if pairp(t2) { return alTail(t2) }; return nil }()
+	return nth(3, t3)
 }
 
 // Inst: (list 'air-inst dsts op args facts src attrs). Reuse absent metadata tails.
@@ -447,17 +527,22 @@ func xaAirInstArgs(ins any) any {
 
 // Extracts the refinement facts attached to an instruction's result.
 func xaAirInstFacts(ins any) any {
-	return nth(4, ins)
+	return nth(3, func() any { if pairp(ins) { return alTail(ins) }; return nil }())
 }
 
 // Extracts the optional source-location span tag from an air-inst record.
 func xaAirInstSrc(ins any) any {
-	return nth(5, ins)
+	t1 := func() any { if pairp(ins) { return alTail(ins) }; return nil }()
+	t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
+	return nth(3, t2)
 }
 
 // Extracts the trailing (key value) attribute alist from an air-inst record.
 func xaAirInstAttrs(ins any) any {
-	return nth(6, ins)
+	t1 := func() any { if pairp(ins) { return alTail(ins) }; return nil }()
+	t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
+	t3 := func() any { if pairp(t2) { return alTail(t2) }; return nil }()
+	return nth(3, t3)
 }
 
 // Term: (list 'air-term op args src attrs). Reuse absent metadata tails.
@@ -491,7 +576,7 @@ func xaAirTermSrc(tm any) any {
 
 // Extracts the trailing (key value) attribute alist from an air-term record.
 func xaAirTermAttrs(tm any) any {
-	return nth(4, tm)
+	return nth(3, func() any { if pairp(tm) { return alTail(tm) }; return nil }())
 }
 
 // Maximum object byte size (32 KiB) eligible for young-generation nursery allocation.
@@ -4438,19 +4523,23 @@ func xaAirVOrderedVars(fn any) any {
 	}
 }
 
-// Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl.
+// Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl (nil when absent or without a table).
 func xaAirVValEntry(vname any, valtbl any) any {
-	return xaSbGetVal(vname, valtbl)
+	if (valtbl == nil) {
+		return nil
+	} else {
+		return alGet(valtbl, vname)
+	}
 }
 
 // Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry.
 func xaAirVValType(vname any, valtbl any) any {
-	return nth(1, xaAirVValEntry(vname, valtbl))
+	return nth(1, func() any { if (valtbl == nil) { return nil }; return alGet(valtbl, vname) }())
 }
 
 // Looks up an SSA variable's declared refinement facts from valtbl.
 func xaAirVValFacts(vname any, valtbl any) any {
-	return nth(2, xaAirVValEntry(vname, valtbl))
+	return nth(2, func() any { if (valtbl == nil) { return nil }; return alGet(valtbl, vname) }())
 }
 
 // Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags.
@@ -4736,8 +4825,13 @@ func xaAirVTermVars(term any) any {
 
 // Extracts the flags bitmask (field 5) from an xa-air-op-info descriptor.
 func xaAirVOpFlags(info any) any {
-	if (pairp(info) && pairp(alTail(alTail(alTail(alTail(alTail(info))))))) {
-		return nth(5, info)
+	if pairp(info) {
+		t5 := alTail(alTail(alTail(alTail(alTail(info)))))
+		if pairp(t5) {
+			return alHead(t5)
+		} else {
+			return 0
+		}
 	} else {
 		return 0
 	}
@@ -4745,8 +4839,13 @@ func xaAirVOpFlags(info any) any {
 
 // Extracts the default effect bitmask (field 4) from an xa-air-op-info descriptor.
 func xaAirVOpEff(info any) any {
-	if (pairp(info) && pairp(alTail(alTail(alTail(alTail(info)))))) {
-		return nth(4, info)
+	if pairp(info) {
+		t4 := alTail(alTail(alTail(alTail(info))))
+		if pairp(t4) {
+			return alHead(t4)
+		} else {
+			return 0
+		}
 	} else {
 		return 0
 	}
@@ -4754,10 +4853,13 @@ func xaAirVOpEff(info any) any {
 
 // Extracts an optional extra capability tag (field 6) from an op descriptor if present.
 func xaAirVOpExtraCap(info any) any {
-	if (pairp(info) &&
-		pairp(alTail(alTail(alTail(alTail(alTail(info)))))) &&
-		pairp(alTail(alTail(alTail(alTail(alTail(alTail(info)))))))) {
-		return nth(6, info)
+	if pairp(info) {
+		t5 := alTail(alTail(alTail(alTail(alTail(info)))))
+		if (pairp(t5) && pairp(alTail(t5))) {
+			return alHead(alTail(t5))
+		} else {
+			return nil
+		}
 	} else {
 		return nil
 	}

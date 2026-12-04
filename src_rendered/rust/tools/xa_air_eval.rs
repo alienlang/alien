@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 470 fns, 0 structs | 28 effectful]
+// [Alien pure view (rust) | 458 fns, 0 structs | 28 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4540,7 +4540,7 @@ pub fn xaire_parse_term(form: Val) -> XaaeParseRes {
                 } else if al_truthy(xaire_err_p(cr)) {
                     cr
                 } else {
-                    xaire_ok(vec![sym("term"), op, vec![tail(cnd), tail(b1), tail(b2)]])
+                    xaire_ok(vec![xaire_inst_tag(head(form), op), op, vec![tail(cnd), tail(b1), tail(b2)]])
                 }
             }
         } else if (op == "jump") {
@@ -4571,7 +4571,7 @@ pub fn xaire_parse_term(form: Val) -> XaaeParseRes {
                 } else if al_truthy(xaire_err_p(cr)) {
                     cr
                 } else {
-                    xaire_ok(vec![sym("term"), op, vec![tail(br1)], nth(2, tail(cr))])
+                    xaire_ok(vec![xaire_inst_tag(head(form), op), op, vec![tail(br1)], nth(2, tail(cr))])
                 }
             }
         } else if (op == "switch") {
@@ -4595,7 +4595,7 @@ pub fn xaire_parse_term(form: Val) -> XaaeParseRes {
                         } else if al_truthy(xaire_err_p(dr)) {
                             dr
                         } else {
-                            xaire_ok(vec![sym("term"), op, cons(tail(vr), xaire_append(tail(ar), vec![tail(dr)]))])
+                            xaire_ok(vec![xaire_inst_tag(head(form), op), op, cons(tail(vr), xaire_append(tail(ar), vec![tail(dr)]))])
                         }
                     } else {
                         let sr = xaire_split_switch_flat(rest, None);
@@ -4610,7 +4610,7 @@ pub fn xaire_parse_term(form: Val) -> XaaeParseRes {
                             } else if al_truthy(xaire_err_p(dr)) {
                                 dr
                             } else {
-                                xaire_ok(vec![sym("term"), op, cons(tail(vr), xaire_append(tail(ar), vec![tail(dr)]))])
+                                xaire_ok(vec![xaire_inst_tag(head(form), op), op, cons(tail(vr), xaire_append(tail(ar), vec![tail(dr)]))])
                             }
                         }
                     }
@@ -4625,7 +4625,7 @@ pub fn xaire_parse_term(form: Val) -> XaaeParseRes {
             } else if al_truthy(xaire_err_p(cr)) {
                 cr
             } else {
-                xaire_ok(vec![sym("term"), op, tail(ar), nth(2, tail(cr))])
+                xaire_ok(vec![xaire_inst_tag(head(form), op), op, tail(ar), nth(2, tail(cr))])
             }
         }
     }
@@ -5022,117 +5022,140 @@ pub fn xaire_parse_module(src: Val) -> XaaeParseRes {
 pub type XaaeState = Vec<Val>;
 
 /// Reads slot 0 of engine state: the currently executing function record.
-pub fn xaire_st_fn(st: XaaeState) -> XaaeAnyList {
-    st[0]
+// macro
+pub fn xaire_st_fn(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 0]
 }
 
 /// Reads slot 1 of engine state: the currently executing basic block record.
-pub fn xaire_st_blk(st: XaaeState) -> XaaeAnyList {
-    st[1]
+// macro
+pub fn xaire_st_blk(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 1]
 }
 
 /// Reads slot 2 of engine state: the instruction index within the current block.
-pub fn xaire_st_pc(st: XaaeState) -> i64 {
-    st[2]
+// macro
+pub fn xaire_st_pc(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 2]
 }
 
 /// Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables).
-pub fn xaire_st_env(st: XaaeState) -> XaaeEnvMap {
-    st[3]
+// macro
+pub fn xaire_st_env(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 3]
 }
 
 /// Reads slot 4 of engine state: the explicit call-return frame stack.
-pub fn xaire_st_cstk(st: XaaeState) -> XaaeAnyList {
+// local
+fn xaire_st_cstk(st: XaaeState) -> XaaeAnyList {
     st[4]
 }
 
 /// Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack.
-pub fn xaire_st_kstk(st: XaaeState) -> XaaeAnyList {
+// local
+fn xaire_st_kstk(st: XaaeState) -> XaaeAnyList {
     st[5]
 }
 
 /// Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs.
-pub fn xaire_st_astk(st: XaaeState) -> XaaeArenaStack {
-    st[6]
+// macro
+pub fn xaire_st_astk(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 6]
 }
 
 /// Reads slot 7 of engine state: the next monotonic arena generation counter.
-pub fn xaire_st_ngen(st: XaaeState) -> i64 {
-    st[7]
+// macro
+pub fn xaire_st_ngen(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 7]
 }
 
 /// Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection.
-pub fn xaire_st_dgen(st: XaaeState) -> XaaeGenSet {
-    st[8]
+// macro
+pub fn xaire_st_dgen(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 8]
 }
 
 /// Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations.
-pub fn xaire_st_agen(st: XaaeState) -> XaaeIntMap {
+// local
+fn xaire_st_agen(st: XaaeState) -> XaaeIntMap {
     st[9]
 }
 
 /// Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words.
-pub fn xaire_st_mem(st: XaaeState) -> XaaeMemMap {
-    st[10]
+// macro
+pub fn xaire_st_mem(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 10]
 }
 
 /// Reads slot 11 of engine state: the virtual heap bump pointer.
-pub fn xaire_st_hp(st: XaaeState) -> Val {
+// local
+fn xaire_st_hp(st: XaaeState) -> Val {
     st[11]
 }
 
 /// Reads slot 12 of engine state: the simulated Thread Context slot map.
-pub fn xaire_st_tc(st: XaaeState) -> XaaeMemMap {
-    st[12]
+// macro
+pub fn xaire_st_tc(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 12]
 }
 
 /// Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`.
-pub fn xaire_st_fuel(st: XaaeState) -> Val {
-    st[13]
+// macro
+pub fn xaire_st_fuel(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 13]
 }
 
 /// Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`.
-pub fn xaire_st_cyc(st: XaaeState) -> Val {
+// local
+fn xaire_st_cyc(st: XaaeState) -> Val {
     st[14]
 }
 
 /// Reads slot 15 of engine state: the module `(data ...)` label-to-value map.
-pub fn xaire_st_data(st: XaaeState) -> XaaeStrMap {
-    st[15]
+// macro
+pub fn xaire_st_data(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 15]
 }
 
 /// Reads slot 16 of engine state: the module function-name-to-record map.
-pub fn xaire_st_fmap(st: XaaeState) -> XaaeStrMap {
-    st[16]
+// macro
+pub fn xaire_st_fmap(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 16]
 }
 
 /// Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle.
-pub fn xaire_st_chkf(st: XaaeState) -> bool {
-    st[17]
+// macro
+pub fn xaire_st_chkf(st: Val) -> Val {
+    vec![sym("vec-ref"), st, 17]
 }
 
 /// Reads slot 18 of engine state: the next monotonic call frame id counter.
-pub fn xaire_st_nfid(st: XaaeState) -> i64 {
+// local
+fn xaire_st_nfid(st: XaaeState) -> i64 {
     st[18]
 }
 
 /// Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO.
-pub fn xaire_st_cfid(st: XaaeState) -> i64 {
+// local
+fn xaire_st_cfid(st: XaaeState) -> i64 {
     st[19]
 }
 
 /// Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation.
-pub fn xaire_st_asize(st: XaaeState) -> XaaeIntMap {
+// local
+fn xaire_st_asize(st: XaaeState) -> XaaeIntMap {
     st[20]
 }
 
 /// Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`.
-pub fn xaire_st_cur_clo(st: XaaeState) -> Val {
+// local
+fn xaire_st_cur_clo(st: XaaeState) -> Val {
     st[21]
 }
 
 /// Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
-pub fn xaire_st_with_pc(st: XaaeState, fn_: XaaeAnyList, blk: XaaeAnyList, pc: i64, env: XaaeEnvMap) -> XaaeState {
+// local
+fn xaire_st_with_pc(st: XaaeState, fn_: XaaeAnyList, blk: XaaeAnyList, pc: i64, env: XaaeEnvMap) -> XaaeState {
     vec![
         fn_,
         blk,
@@ -5160,7 +5183,8 @@ pub fn xaire_st_with_pc(st: XaaeState, fn_: XaaeAnyList, blk: XaaeAnyList, pc: i
 }
 
 /// Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost.
-pub fn xaire_st_with_mem(st: XaaeState, pc: i64, env: XaaeEnvMap, agen: XaaeIntMap, mem: XaaeMemMap, hp: Val, tc: XaaeMemMap, fuel_cost: Val, asize: XaaeIntMap) -> XaaeState {
+// local
+fn xaire_st_with_mem(st: XaaeState, pc: i64, env: XaaeEnvMap, agen: XaaeIntMap, mem: XaaeMemMap, hp: Val, tc: XaaeMemMap, fuel_cost: Val, asize: XaaeIntMap) -> XaaeState {
     vec![
         st[0],
         st[1],
@@ -5207,37 +5231,43 @@ pub fn xaire_req_f64(v: Val, op: String) -> Val {
     }
 }
 
-/// Evaluates a single parsed AIR operand (SSA var, immediate, or data label) in the current environment.
-pub fn xaire_eval_op(op: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap) -> Val {
-    let tag = head(op);
-    if al_eq(tag, sym("var")) {
-        let nm = nth(1, op);
-        let v = env.get(nm);
-        if (al_truthy(v) || env.contains_key(nm)) {
-            (true, v)
-        } else {
+/// Marks a failed environment lookup without confusing it with a bound AIR nil value.
+// local
+fn xaire_missing_operand() -> Val {
+    None
+}
+
+/// Evaluates a parsed AIR operand using one environment lookup, preserving bound nil and operand traps.
+// local
+fn xaire_eval_op(op: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap) -> Val {
+    let __xar_case_k = head(op);
+    if __xar_case_k == sym("var") {
+        let nm = head(tail(op));
+        let v = al_map_get_or(env, nm, xaire_missing_operand);
+        if al_eq(v, xaire_missing_operand) {
             (None, vec![sym("trap"), "user", concat("undefined SSA variable: ", nm)])
-        }
-    } else if al_eq(tag, sym("imm-i")) {
-        (true, xaire_mk_i64(nth(1, op)))
-    } else if al_eq(tag, sym("imm-f")) {
-        (true, xaire_mk_f64(nth(1, op)))
-    } else if al_eq(tag, sym("imm-nil")) {
-        (true, None)
-    } else if al_eq(tag, sym("imm-t")) {
-        (true, true)
-    } else if al_eq(tag, sym("imm-sym")) {
-        (true, string_to_symbol(nth(1, op)))
-    } else if al_eq(tag, sym("imm-str")) {
-        (true, nth(1, op))
-    } else if al_eq(tag, sym("imm-quote")) {
-        (true, nth(1, op))
-    } else if al_eq(tag, sym("imm-data")) {
-        let lbl = nth(1, op);
-        if mod_data.contains_key(lbl) {
-            (true, mod_data.get(lbl))
         } else {
+            (true, v)
+        }
+    } else if __xar_case_k == sym("imm-i") {
+        (true, xaire_mk_i64(head(tail(op))))
+    } else if __xar_case_k == sym("imm-f") {
+        (true, xaire_mk_f64(head(tail(op))))
+    } else if __xar_case_k == sym("imm-nil") {
+        (true, None)
+    } else if __xar_case_k == sym("imm-t") {
+        (true, true)
+    } else if __xar_case_k == sym("imm-sym") {
+        (true, string_to_symbol(head(tail(op))))
+    } else if __xar_case_k == sym("imm-str") || __xar_case_k == sym("imm-quote") {
+        (true, head(tail(op)))
+    } else if __xar_case_k == sym("imm-data") {
+        let lbl = head(tail(op));
+        let v = al_map_get_or(mod_data, lbl, xaire_missing_operand);
+        if al_eq(v, xaire_missing_operand) {
             (None, vec![sym("trap"), "user", concat("unknown data label: ", lbl)])
+        } else {
+            (true, v)
         }
     } else {
         (None, vec![sym("trap"), "user", concat("cannot evaluate operand ", format_sexp(op))])
@@ -5245,7 +5275,8 @@ pub fn xaire_eval_op(op: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, val
 }
 
 /// Collects long operand lists without growing the host stack, trapping at the first undefined operand.
-pub fn xaire_eval_ops_loop(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap, acc: XaaeAnyList) -> Val {
+// local
+fn xaire_eval_ops_loop(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap, acc: XaaeAnyList) -> Val {
     if ops.is_none() {
         (true, reverse(acc))
     } else {
@@ -5259,7 +5290,8 @@ pub fn xaire_eval_ops_loop(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrM
 }
 
 /// Build the common zero-, one- and two-operand lists directly, preserving left-to-right traps.
-pub fn xaire_eval_ops(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap) -> Val {
+// local
+fn xaire_eval_ops(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap) -> Val {
     if ops.is_none() {
         (true, None)
     } else {
@@ -5302,7 +5334,8 @@ pub fn xaire_op_val_type(op: XaaeAnyList, valtypes: XaaeStrMap) -> Val {
 }
 
 /// Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
-pub fn xaire_bind_params_env(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, ctx: String) -> Val {
+// local
+fn xaire_bind_params_env(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, ctx: String) -> Val {
     if (params.is_none() && vals.is_none()) {
         (true, env)
     } else if (params.is_none() || vals.is_none()) {
@@ -5351,25 +5384,31 @@ pub fn xaire_bind_params_loop(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeE
 }
 
 /// Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
-pub fn xaire_bind_dsts_loop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, facts: XaaeAnyList, chk_facts: bool, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: String) -> Val {
+// local
+fn xaire_bind_dsts_loop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, facts: XaaeAnyList, chk_facts: bool, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: String) -> Val {
     if dsts.is_none() {
         (true, env)
     } else if vals.is_none() {
         (None, vec![sym("trap"), "arity", concat(ctx, ": missing return value")])
     } else {
         let d = head(dsts);
-        let nm = nth(0, d);
+        let nm = head(d);
         let v = head(vals);
         let env1 = map_put(env, nm, v);
+        let rest = tail(dsts);
         if (al_truthy(chk_facts) && (!facts.is_none())) {
             let (ok, err) = xaire_check_facts_list(v, facts, env1, dead_gens, mem, concat(ctx, " dst ", nm));
             if ok.is_none() {
                 (None, err)
+            } else if rest.is_none() {
+                (true, env1)
             } else {
-                xaire_bind_dsts_loop(tail(dsts), tail(vals), env1, None, chk_facts, dead_gens, mem, ctx)
+                xaire_bind_dsts_loop(rest, tail(vals), env1, None, chk_facts, dead_gens, mem, ctx)
             }
+        } else if rest.is_none() {
+            (true, env1)
         } else {
-            xaire_bind_dsts_loop(tail(dsts), tail(vals), env1, None, chk_facts, dead_gens, mem, ctx)
+            xaire_bind_dsts_loop(rest, tail(vals), env1, None, chk_facts, dead_gens, mem, ctx)
         }
     }
 }
@@ -10319,7 +10358,8 @@ pub fn xaire_save_call_result_count(dsts: XaaeAnyList, rvals: XaaeAnyList, env: 
 }
 
 /// Returns engine state with its Thread Context slot map replaced, preserving all other fields.
-pub fn xaire_st_with_tc(st: XaaeState, ntc: XaaeMemMap) -> XaaeState {
+// local
+fn xaire_st_with_tc(st: XaaeState, ntc: XaaeMemMap) -> XaaeState {
     vec![
         st[0],
         st[1],
@@ -10751,8 +10791,9 @@ pub fn xaire_flatten_apply_args(args: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMe
 }
 
 /// Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
+// local
 // !caps: (!io !try)
-pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
+fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
     let dsts = nth(1, inst);
     let op = nth(2, inst);
     let args = nth(3, inst);
@@ -12565,8 +12606,9 @@ pub fn xaire_ret_result_count(attrs: XaaeAnyList, env: XaaeEnvMap) -> Val {
 
 /// Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 /// `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
+// local
 // !caps: (!io !try)
-pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
+fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
     let op = nth(1, term);
     let args = nth(2, term);
     let fn_ = xaire_st_fn(st);
@@ -12577,7 +12619,8 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
     let chkf = xaire_st_chkf(st);
     let mdata = xaire_st_data(st);
     let fmap = xaire_st_fmap(st);
-    if (op == "jump") {
+    let __xar_case_k = head(term);
+    if __xar_case_k == sym("jump") {
         if ((xaire_list_len(args) < 1) || (!(al_eq(head(nth(0, args)), sym("blk-ref"))))) {
             (None, vec![sym("trap"), "arity", "jump expects block ref"])
         } else {
@@ -12593,7 +12636,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
             };
             xaire_jump_to_blk(nst, fn_, bname, bargs)
         }
-    } else if (op == "br") {
+    } else if __xar_case_k == sym("br") {
         if (xaire_list_len(args) < 3) {
             (None, vec![sym("trap"), "arity", "br expects cond and 2 targets"])
         } else {
@@ -12605,7 +12648,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
                 xaire_jump_to_blk(st, fn_, nth(1, bref), nth(2, bref))
             }
         }
-    } else if (op == "switch") {
+    } else if __xar_case_k == sym("switch") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "switch expects scrutinee"])
         } else {
@@ -12626,7 +12669,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "ret") {
+    } else if __xar_case_k == sym("ret") {
         let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
         if ok.is_none() {
             (None, vals)
@@ -12703,7 +12746,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if ((op == "tailcall") || (op == "tailcall.u")) {
+    } else if __xar_case_k == sym("tailcall") || __xar_case_k == sym("tailcall.u") {
         if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {
             (None, vec![sym("trap"), "arity", concat(op, " expects callee")])
         } else {
@@ -12721,7 +12764,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "tailcall.clo") {
+    } else if __xar_case_k == sym("tailcall.clo") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "tailcall.clo expects closure"])
         } else {
@@ -12733,7 +12776,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
                 xaire_exec_clo_call(head(vals), tail(vals), None, true, xaire_push_tail_rg(rg, st))
             }
         }
-    } else if (op == "tailcall.rt") {
+    } else if __xar_case_k == sym("tailcall.rt") {
         if ((xaire_list_len(args) < 1) || (nth(1, nth(0, args))).is_none()) {
             (None, vec![sym("trap"), "arity", "tailcall.rt expects runtime fn"])
         } else {
@@ -12785,7 +12828,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "h.catch-ret") {
+    } else if __xar_case_k == sym("h.catch-ret") {
         if xaire_st_kstk(st).is_none() {
             (None, vec![sym("trap"), "user", "h.catch-ret with no active catch frame"])
         } else {
@@ -12863,7 +12906,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "trap") {
+    } else if __xar_case_k == sym("trap") {
         let kind = (if (pairp(args) && stringp(nth(1, nth(0, args)))) { nth(1, nth(0, args)) } else { "user" });
         let (ok, rvals) = (if pairp(args) { xaire_eval_ops(tail(args), env, mdata, vt) } else { (true, None) });
         if ok.is_none() {
@@ -12878,7 +12921,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
                 (None, vec![sym("trap"), kind, xaire_join_sp(parts)])
             }
         }
-    } else if (op == "h.case") {
+    } else if __xar_case_k == sym("h.case") {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.case expects scrutinee"])
         } else {
@@ -12899,7 +12942,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
                 }
             }
         }
-    } else if (op == "unreachable") {
+    } else if __xar_case_k == sym("unreachable") {
         (None, vec![sym("trap"), "user", "reached unreachable"])
     } else {
         (None, vec![sym("trap"), "user", concat("unsupported terminator: ", op)])
@@ -12943,8 +12986,9 @@ pub fn xaire_fmt_trap_vals(vals: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap,
 }
 
 /// Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
+// local
 // !caps: (!io !try)
-pub fn xaire_step_loop(st: XaaeState) -> Val {
+fn xaire_step_loop(st: XaaeState) -> Val {
     if (xaire_st_fuel(st) <= 0) {
         (vec![sym("trap"), "fuel", "fuel limit exhausted"], xaire_st_tc(st))
     } else {
@@ -13173,8 +13217,9 @@ pub fn xaire_res_ok_str(res: XaaeAnyList) -> String {
 }
 
 /// Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
+// local
 // !caps: (!io !try)
-pub fn xaire_st_check(name: String, src: String, fn_: Option<String>, args: XaaeAnyList, fuel: Val, chk: bool, exp_tag: Symbol, exp_val: String, acc: XaaeStList) -> XaaeStList {
+fn xaire_st_check(name: String, src: String, fn_: Option<String>, args: XaaeAnyList, fuel: Val, chk: bool, exp_tag: Symbol, exp_val: String, acc: XaaeStList) -> XaaeStList {
     let (res, _out): (XaaeAnyList, String) = xaire_run_src_io(src, fn_, args, fuel, chk);
     let tag = head(res);
     let pass = (if (!(al_eq(tag, exp_tag))) { None } else { (if al_eq(exp_tag, sym("done")) { (xaire_res_ok_str(res) == exp_val) } else { (if al_eq(exp_tag, sym("trap")) { (nth(1, res) == exp_val) } else { (if al_eq(exp_tag, sym("fact-fail")) { true } else { None }) }) }) });
@@ -13182,8 +13227,9 @@ pub fn xaire_st_check(name: String, src: String, fn_: Option<String>, args: Xaae
 }
 
 /// Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
+// local
 // !caps: (!io !try)
-pub fn xaire_st_check_io(name: String, src: String, fn_: Option<String>, args: XaaeAnyList, fuel: Val, chk: bool, exp_tag: Symbol, exp_val: String, exp_out: String, acc: XaaeStList) -> XaaeStList {
+fn xaire_st_check_io(name: String, src: String, fn_: Option<String>, args: XaaeAnyList, fuel: Val, chk: bool, exp_tag: Symbol, exp_val: String, exp_out: String, acc: XaaeStList) -> XaaeStList {
     let (res, out): (XaaeAnyList, String) = xaire_run_src_io(src, fn_, args, fuel, chk);
     let tag = head(res);
     let res_ok = (if (!(al_eq(tag, exp_tag))) { None } else { (if al_eq(exp_tag, sym("done")) { (xaire_res_ok_str(res) == exp_val) } else { (if al_eq(exp_tag, sym("trap")) { (nth(1, res) == exp_val) } else { (if al_eq(exp_tag, sym("fact-fail")) { true } else { None }) }) }) });
