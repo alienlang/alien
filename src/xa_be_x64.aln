@@ -7393,6 +7393,7 @@
     ((equal sname "shutdown") 48)
     ((equal sname "bind") 49)
     ((equal sname "listen") 50)
+    ((equal sname "getsockname") 51)
     ((equal sname "setsockopt") 54)
     ((equal sname "getsockopt") 55)
     ((equal sname "clone") 56)

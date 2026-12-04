@@ -807,26 +807,31 @@
         (portable
           (ret (sys connect fd addr addrlen)))))
 
-    ;; Send bytes on socket fd; masks off Linux MSG_NOSIGNAL (0x4000) on Apple (SO_NOSIGPIPE is set on socket).
+    ;; Send bytes on socket fd; on Apple translates Linux MSG_DONTWAIT (0x40 -> 0x80) and strips MSG_NOSIGNAL (0x4000).
     (routine "rt_pal_sendto" ((fd i64) (buf i64) (n i64) (flags i64) (addr i64) (addrlen i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple
           (let* ((sa_i i64 (ptr->i64 (alloca 128)))
                  (p i64 (if (!= addr 0) (call "rt_pal_sockaddr_to_darwin" addr addrlen sa_i) 0))
-                 (dfl i64 (and flags -16385)) ;; strip Linux MSG_NOSIGNAL=0x4000
+                 ;; Strip Linux MSG_NOSIGNAL (0x4000) and MSG_DONTWAIT (0x40), then apply Darwin MSG_DONTWAIT (0x80).
+                 (dfl0 i64 (and flags -16449))
+                 (dfl i64 (if (!= (and flags 64) 0) (or dfl0 128) dfl0))
                  (rc i64 (call-ext-raw "sendto" 0 fd buf n dfl p addrlen)))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
             (ret rc)))
         (portable
           (ret (sys sendto fd buf n flags addr addrlen)))))
 
-    ;; Receive bytes from socket fd; returns byte count >= 0 or -PAL_E*.
+    ;; Receive bytes from socket fd; on Apple translates Linux MSG_DONTWAIT (0x40 -> 0x80) and MSG_WAITALL (0x100 -> 0x40).
     (routine "rt_pal_recvfrom" ((fd i64) (buf i64) (n i64) (flags i64) (addr i64) (addrlen_ptr i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple
-          (let ((rc i64 (call-ext-raw "recvfrom" 0 fd buf n flags addr addrlen_ptr)))
+          (let* ((dfl0 i64 (and flags -321))
+                 (dfl1 i64 (if (!= (and flags 64) 0) (or dfl0 128) dfl0))
+                 (dfl i64 (if (!= (and flags 256) 0) (or dfl1 64) dfl1))
+                 (rc i64 (call-ext-raw "recvfrom" 0 fd buf n dfl addr addrlen_ptr)))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
             (ret rc)))
         (portable
@@ -874,16 +879,12 @@
     (routine "rt_pal_getsockname" ((fd i64) (addr i64) (addrlen_ptr i64)) -> (i64)
       (attrs noguard)
       (impl
-        (static
-          (ret -38))
         (apple
           (let ((rc i64 (call-ext-raw "getsockname" 0 fd addr addrlen_ptr)))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
             (ret 0)))
         (portable
-          (let ((rc i64 (call-ext-raw "getsockname" 0 fd addr addrlen_ptr)))
-            (if (< rc 0) (ret -22))
-            (ret 0)))))
+          (ret (sys getsockname fd addr addrlen_ptr)))))
 
     ;; Shut down part or all of a full-duplex socket connection; returns 0 or -PAL_E*.
     (routine "rt_pal_shutdown" ((fd i64) (how i64)) -> (i64)

@@ -4100,7 +4100,7 @@
       (equal sname "dup") (equal sname "dup2") (equal sname "nanosleep") (equal sname "getpid")
       (equal sname "socket") (equal sname "connect") (equal sname "accept") (equal sname "sendto")
       (equal sname "recvfrom") (equal sname "shutdown") (equal sname "bind") (equal sname "listen")
-      (equal sname "setsockopt") (equal sname "getsockopt") (equal sname "clone") (equal sname "fork")
+      (equal sname "getsockname") (equal sname "setsockopt") (equal sname "getsockopt") (equal sname "clone") (equal sname "fork")
       (equal sname "execve") (equal sname "exit") (equal sname "wait4") (equal sname "waitid") (equal sname "kill")
       (equal sname "setpgid")
       (equal sname "fcntl") (equal sname "flock") (equal sname "fsync") (equal sname "fdatasync")

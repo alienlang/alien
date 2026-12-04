@@ -1,0 +1,108 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-1 R23 / Rev-2 R43 MED-1: the 4 fast-path symbol decodes inside rt_w2p_dec_val (Op 5 list elem, Op 6 vector
+;; elem, Op 7 map key, Op 7 map value) must abort container decoding immediately when rt_w2p_dec_sym hits the 8 MiB
+;; remote-symbol quota (cst[16] == 0). Filling rt_remote_sym_bytes to 8,387,808 B (2068 x 4000 B symbols, 800 B
+;; remaining) and sending 4 poison containers (list, vector, map-key, map-value) whose first over-quota symbol exceeds
+;; the 800 B remaining quota alongside 20 small symbols (56 B each) must abort immediately (spending at most 56 B for
+;; map-value's entry-0 key, vs 784 B without the fix), so a trailing message with one new 8-byte symbol (64 B) still
+;; decodes and arrives on both stock and --acr.
+
+;; Bind a candidate port as node nid, trying the next candidate on failure.
+(def listen-port ((nid i64) (start i64) (attempt i64)) (!net !actors !try)
+  (let* ((port (+ 31640 (mod (+ start attempt) 400)))
+         (res (xa-try (lambda () (node-listen nid port)))))
+    (cond
+      ((eq (at res 0) 'ok) port)
+      ((< attempt 31) (listen-port nid start (+ attempt 1)))
+      (t (error (at res 1))))))
+
+;; A string of n x's.
+(def pad-x ((n i64) (acc str)) -> str
+  (if (= n 0) acc (pad-x (- n 1) (cat acc "x"))))
+
+;; A unique 4000-byte symbol (6 digits + 3994 x's): charges align8(4000 + 24) + 32 = 4056 quota bytes.
+(def big-sym ((id i64) (pad str)) -> sym
+  (sym (cat (str (+ 200000 id)) pad)))
+
+;; Build a list of cnt unique 4000-byte symbols starting at base-id.
+(def big-list ((base-id i64) (j i64) (cnt i64) (pad str) (acc list)) -> list
+  (if (= j cnt) acc (big-list base-id (+ j 1) cnt pad (cons (big-sym (+ base-id j) pad) acc))))
+
+;; Build a list of cnt small unique symbols (3..4 bytes, 56 quota bytes each) in ascending order.
+(def small-syms ((pfx str) (i i64) (cnt i64) (acc list)) -> list
+  (if (= i cnt) (reverse acc) (small-syms pfx (+ i 1) cnt (cons (sym (cat pfx (str i))) acc))))
+
+;; Send n fill batches of 200 unique 4000-byte symbols (811,200 quota bytes per batch).
+(def send-fill-batches ((dst pid) (i i64) (n i64) (pad str)) !actors
+  (if (< i n)
+    (progn
+      (send dst (big-list (* i 1000) 0 200 pad nil))
+      (send-fill-batches dst (+ i 1) n pad))
+    'filled))
+
+;; Build a 20-entry map where every key is a unique 4000-byte symbol and every value is a small symbol.
+(def poison-map-keys ((i i64) (pad str) (m map)) -> map
+  (if (= i 20)
+    m
+    (poison-map-keys (+ i 1) pad (put m (big-sym (+ 50000 i) pad) (sym (cat "pmk" (str i)))))))
+
+;; Build a 20-entry map where every key is a small symbol (56 B) and every value is a unique 4000-byte symbol:
+;; entry 0's key spends 56 B and its value immediately hits the 8 MiB quota in the Op 7 value fast path; without
+;; aborting, entries 1..13 intern 13 more small keys (784 B total), exhausting the remaining 800 B quota.
+(def poison-map-vals ((i i64) (pad str) (m map)) -> map
+  (if (= i 20)
+    m
+    (poison-map-vals (+ i 1) pad (put m (sym (cat "pmv" (str i))) (big-sym (+ 60000 i) pad)))))
+
+;; Peer entry: fill quota to 8,387,808 B (800 B left), send 4 poison containers, then a valid 64 B symbol message.
+(def sol1-r23-poison-peer ((port i64)) (!net !actors)
+  (let* ((dst (make-pid 3 1))
+         (pad (pad-x 3994 ""))
+         (p-list (cons (big-sym 40001 pad) (small-syms "pl" 0 20 nil)))
+         (p-vec (apply vec (cons (big-sym 40002 pad) (small-syms "pv" 0 20 nil))))
+         (p-mkey (poison-map-keys 0 pad (map)))
+         (p-mval (poison-map-vals 0 pad (map))))
+    (node-connect 3 "127.0.0.1" port)
+    (send-fill-batches dst 0 10 pad)
+    (send dst (big-list 10000 0 68 pad nil))
+    (send dst p-list)
+    (send dst p-vec)
+    (send dst p-mkey)
+    (send dst p-mval)
+    (send dst (list 'ok-after (sym (cat "legit" "123"))))
+    (send dst (list 'fin))
+    'done))
+
+;; Count delivered fill messages until (ok-after sym) or (fin) arrives (or a 60 s gap).
+(def collect-result ((got i64)) (!actors)
+  (recv-match
+    ((list 'ok-after s) (list got (if (symbolp s) (str s) 'not-sym)))
+    ((list 'fin) (list got 'dropped))
+    (m (collect-result (+ got 1)))
+    ((:after 60000) (list got 'timeout))))
+
+;; First existing qemu-aarch64 among the system dirs alien-test probes, else nil (left to PATH via /usr/bin/env).
+(def qemu-path (dirs) !fs-ro
+  (cond
+    ((null dirs) nil)
+    ((not (null (sys-stat (cat (car dirs) "/qemu-aarch64")))) (cat (car dirs) "/qemu-aarch64"))
+    (t (qemu-path (cdr dirs)))))
+
+;; argv prefix re-running this binary: under qemu-aarch64 when it is an AArch64 ELF (e_machine 183), else directly.
+(def self-exec-prefix ((exe str)) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (a64 (and (eq (at r 0) 'ok) (stringp (at r 1)) (>= (len (at r 1)) 20) (= (byte (at r 1) 18) 183)))
+         (q (if a64 (qemu-path (list "/usr/bin" "/bin" "/usr/local/bin")) nil)))
+    (cond
+      ((not a64) (list exe))
+      ((null q) (list "/usr/bin/env" "qemu-aarch64" exe))
+      (t (list q exe)))))
+
+;; Listen as node 3, run the poison-container peer, and confirm all 11 fill batches plus the trailing canary arrive.
+(def main () (!io !fs-ro !net !exec !actors !try)
+  (let* ((port (listen-port 3 (mod (sys-time-ns) 400) 0))
+         (h (proc-spawn (append (self-exec-prefix (car (sys-argv)))
+                          (list "--call" "sol1-r23-poison-peer" "--args" (cat "(" (str port) ")")))))
+         (r (collect-result 0)))
+    (proc-write h nil)
+    (list r (proc-wait h))))

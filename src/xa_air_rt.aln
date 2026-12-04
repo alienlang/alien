@@ -1357,6 +1357,8 @@
     ((equal sname "sendto") "rt_pal_sendto")
     ((equal sname "recvfrom") "rt_pal_recvfrom")
     ((equal sname "setsockopt") "rt_pal_setsockopt")
+    ((equal sname "getsockopt") "rt_pal_getsockopt")
+    ((equal sname "getsockname") "rt_pal_getsockname")
     ((equal sname "shutdown") "rt_pal_shutdown")
     ((equal sname "ppoll") "rt_pal_sys_ppoll")
     ((equal sname "pipe2") "rt_pal_sys_pipe2")
@@ -7214,7 +7216,7 @@
                         "rt_pool_l1_inline_job" "rt_pool_fut_lock" "rt_pool_fut_ring"
                         "rt_pool_fut_head" "rt_pool_fut_tail" "rt_peer_lock"
                         "rt_peer_buckets" "rt_listen_fd" "rt_listen_port"
-                        "rt_tcp_conn_cnt" "rt_remote_pend" "rt_cpend_next"
+                        "rt_tcp_conn_cnt" "rt_remote_pend" "rt_remote_sym_bytes" "rt_cpend_next"
                         "rt_conn_pend" "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock"
                         "rt_ux_fd_generation" "rt_unix_fd_tab"
                         "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_proc_tab"
@@ -7358,16 +7360,8 @@
          (e1 (if (car va64) e0 (cons (cat "a64 full verify failed: " (str (nth 1 va64))) e0)))
          (lmap (xa-air-rt-full-fn-lbl-map))
          (lowered-lmap
-           (->> (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs m-x64) (map))
-             (xa-sb-put "rt_gc_entry" (list "rt_gc_entry" nil 0))
-             (xa-sb-put "rt_call_clo" (list "rt_call_clo" nil 3))
-             (xa-sb-put "rt_call_clo_vec" (list "rt_call_clo_vec" nil 2))
-             (xa-sb-put "rt_b_xa_try" (list "rt_b_xa_try" nil 1))
-             (xa-sb-put "rt_unwind_return" (list "rt_unwind_return" nil 1))
-             (xa-sb-put "rt_clone_thread" (list "rt_clone_thread" nil 4))
-             (xa-sb-put "rt_jit_invoke_tramp" (list "rt_jit_invoke_tramp" nil 7))
-             (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))
-             (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))))
+           (xa-air-rt-add-tramp-lbls
+             (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs m-x64) (map))))
          (e2 (if (and (equal lmap lowered-lmap)
                       (equal (cdr (xa-sb-get "rt_b_sha256" lmap)) (list "rt_b_sha256" nil 1))
                       (equal (cdr (xa-sb-get "rt_b_hmac_sha256" lmap)) (list "rt_b_hmac_sha256" nil 2))

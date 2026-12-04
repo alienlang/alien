@@ -1,0 +1,124 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-1 R23 / Rev-2 R43 LOW-1: stock (node-listen nid 0) must resolve the kernel-assigned ephemeral port via
+;; getsockname and store it in rt_listen_port (matching --acr and docs/api-reference.md), so repeat calls with the
+;; bound port or port 0 return t while a different port or node id raises "already listening".
+
+;; Classify an xa-try result as ok, relisten (the already-listening error), or err (any other error).
+(def classify (r)
+  (cond
+    ((eq (at r 0) 'ok) 'ok)
+    ((and (stringp (at r 1)) (>= (string-find (at r 1) "already listening" 0) 0)) 'relisten)
+    (t 'err)))
+
+;; Collect open socket inode strings from /proc/self/fd into a map.
+(def fd-socket-inodes-loop (names m) (!fs-ro !try)
+  (if (null names)
+    m
+    (let* ((r (xa-try (lambda () (sys-readlink (cat "/proc/self/fd/" (car names))))))
+           (tgt (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) ""))
+           (n (len tgt)))
+      (if (and (>= n 10) (string-eq-at tgt 0 "socket:[") (= (byte tgt (- n 1)) 93))
+        (fd-socket-inodes-loop (cdr names) (put m (sub tgt 8 (- n 1)) t))
+        (fd-socket-inodes-loop (cdr names) m)))))
+
+;; Snapshot all socket inodes currently held by this process.
+(def fd-socket-inodes () (!fs-ro !try)
+  (fd-socket-inodes-loop (sys-readdir "/proc/self/fd") (map)))
+
+;; Parse an ASCII hex string into an integer.
+(def parse-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (let* ((c (byte s i))
+           (d (cond
+                ((and (>= c 48) (<= c 57)) (- c 48))
+                ((and (>= c 65) (<= c 70)) (+ (- c 65) 10))
+                ((and (>= c 97) (<= c 102)) (+ (- c 97) 10))
+                (t 0))))
+      (parse-hex-loop s (+ i 1) n (+ (* acc 16) d)))))
+
+;; Split a line on ASCII spaces/tabs into non-empty tokens.
+(def split-ws-loop ((s str) (i i64) (n i64) (tok-start i64) (acc list)) -> list
+  (cond
+    ((>= i n)
+     (reverse (if (>= tok-start 0) (cons (sub s tok-start n) acc) acc)))
+    ((or (= (byte s i) 32) (= (byte s i) 9))
+     (split-ws-loop s (+ i 1) n -1 (if (>= tok-start 0) (cons (sub s tok-start i) acc) acc)))
+    (t
+     (split-ws-loop s (+ i 1) n (if (< tok-start 0) i tok-start) acc))))
+
+;; Split text on newline characters into lines.
+(def split-lines-loop ((s str) (i i64) (n i64) (start i64) (acc list)) -> list
+  (cond
+    ((>= i n) (reverse (if (< start n) (cons (sub s start n) acc) acc)))
+    ((= (byte s i) 10) (split-lines-loop s (+ i 1) n (+ i 1) (cons (sub s start i) acc)))
+    (t (split-lines-loop s (+ i 1) n start acc))))
+
+;; Scan /proc/self/net/tcp lines for a TCP_LISTEN (0A) socket whose inode is in after-m and not in before-m.
+(def find-new-listen-port-loop (lines before-m after-m) -> i64
+  (if (null lines)
+    0
+    (let* ((toks (split-ws-loop (car lines) 0 (len (car lines)) -1 nil))
+           (nt (len toks)))
+      (if (>= nt 10)
+        (let* ((laddr (nth 1 toks))
+               (st (nth 3 toks))
+               (ino (nth 9 toks))
+               (colon (string-find laddr ":" 0)))
+          (if (and (equal st "0A")
+                   (>= colon 0)
+                   (has after-m ino)
+                   (not (has before-m ino)))
+            (let ((phex (sub laddr (+ colon 1) (len laddr))))
+              (parse-hex-loop phex 0 (len phex) 0))
+            (find-new-listen-port-loop (cdr lines) before-m after-m)))
+        (find-new-listen-port-loop (cdr lines) before-m after-m)))))
+
+;; Locate the ephemeral port newly bound by this process by diffing /proc/self/fd against /proc/self/net/tcp.
+(def find-new-listen-port (before-m after-m) !fs-ro
+  (let* ((txt (read-file "/proc/self/net/tcp"))
+         (lines (split-lines-loop txt 0 (len txt) 0 nil)))
+    (if (pairp lines)
+      (find-new-listen-port-loop (cdr lines) before-m after-m)
+      0)))
+
+;; First existing qemu-aarch64 among the system dirs alien-test probes, else nil (left to PATH via /usr/bin/env).
+(def qemu-path (dirs) !fs-ro
+  (cond
+    ((null dirs) nil)
+    ((not (null (sys-stat (cat (car dirs) "/qemu-aarch64")))) (cat (car dirs) "/qemu-aarch64"))
+    (t (qemu-path (cdr dirs)))))
+
+;; argv prefix re-running this binary: under qemu-aarch64 when it is an AArch64 ELF (e_machine 183), else directly.
+(def self-exec-prefix ((exe str)) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (a64 (and (eq (at r 0) 'ok) (stringp (at r 1)) (>= (len (at r 1)) 20) (= (byte (at r 1) 18) 183)))
+         (q (if a64 (qemu-path (list "/usr/bin" "/bin" "/usr/local/bin")) nil)))
+    (cond
+      ((not a64) (list exe))
+      ((null q) (list "/usr/bin/env" "qemu-aarch64" exe))
+      (t (list q exe)))))
+
+;; Peer entry: connect to node 3 on the resolved ephemeral port and send 'ephemeral-ok.
+(def sol1-r23-ephemeral-ping ((port i64)) (!net !actors)
+  (node-connect 3 "127.0.0.1" port)
+  (send (make-pid 3 1) 'ephemeral-ok)
+  'sent)
+
+;; Listen on ephemeral port 0, resolve it via /proc, verify repeat node-listen rules, and receive a live peer message.
+(def main () (!io !fs-ro !net !exec !actors !try)
+  (let* ((before (fd-socket-inodes))
+         (_l (node-listen 3 0))
+         (after (fd-socket-inodes))
+         (ep (find-new-listen-port before after))
+         (other-port (if (= ep 65535) 65534 (+ ep 1)))
+         (r-zero (classify (xa-try (lambda () (node-listen 3 0)))))
+         (r-bound (classify (xa-try (lambda () (node-listen 3 ep)))))
+         (r-other-port (classify (xa-try (lambda () (node-listen 3 other-port)))))
+         (r-other-id (classify (xa-try (lambda () (node-listen 4 ep)))))
+         (r-other-id0 (classify (xa-try (lambda () (node-listen 4 0)))))
+         (h (proc-spawn (append (self-exec-prefix (car (sys-argv)))
+                          (list "--call" "sol1-r23-ephemeral-ping" "--args" (cat "(" (str ep) ")")))))
+         (got (recv-match ('ephemeral-ok 'ephemeral-ok) ((:after 10000) 'timeout))))
+    (proc-write h nil)
+    (list (> ep 0) r-zero r-bound r-other-port r-other-id r-other-id0 got (proc-wait h))))
