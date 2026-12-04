@@ -5827,10 +5827,8 @@ static Val builtin_xa_jit_sandbox(VM *vm, const Val *a, uint32_t argc) {
     if (argc != 6) vm_errorf(vm, "xa-jit-sandbox expects 6 args");
     if (vm->in_xa_try) vm_errorf(vm, "Nested sandbox calls are not allowed");
     if (!is_obj_kind(a[1], OBJ_STR)) vm_errorf(vm, "xa-jit-sandbox expects string function name");
-    /* Caps are a string spec or a vector. The compiler's defmacro expander passes `(xa-macro-scratch-caps)`, the
-       1-slot vector #(xa-macro-scratch) (src/xa_comp_analysis.aln), and the native runtime (rt_sb_parse_caps) and
-       xa-parse-caps-spec read any vector as "none". Stage-0 maps a vector to the pure "none" sandbox the same way:
-       it only ever drops capabilities, never grants them. */
+    /* The compiler's defmacro expander passes "none" on Stage-0 (xa-umac-scratch-caps in src/xa_comp_mod.aln).
+       Other callers may supply a capability string or a vector; a vector is always interpreted as "none". */
     const char *caps_data = "none";
     size_t caps_len = 4;
     if (is_obj_kind(a[3], OBJ_STR)) {
@@ -10220,9 +10218,8 @@ static bool s0_selftest_wide_params_rejected(bool as_def) {
 
 /* Self-test helper (cold-bootstrap smoke): load the live compiler aggregate (src/xa_compiler_all.aln, relative to the
    repo root `make test` runs from) and compile a tiny defmacro program through the default Stage-1 entry. This walks the
-   macro-expander sandbox path every cold Stage-1 build takes (xa-jit-sandbox-stats with #(xa-macro-scratch) caps) in
-   about a second. Returns "ok" or "FAIL", or "SKIP" (printed on its own line) without the aggregate or under
-   --gc-stress. */
+   macro-expander sandbox path every cold Stage-1 build takes (xa-jit-sandbox-stats with "none" caps) in about a
+   second. Returns "ok" or "FAIL", or "SKIP" (printed on its own line) without the aggregate or under --gc-stress. */
 static const char *s0_selftest_cold_compile_smoke(bool gc_stress) {
     static const char src_path[] = "src/xa_compiler_all.aln";
     static const char prog[] =
@@ -10766,8 +10763,8 @@ static int run_self_test(bool gc_stress) {
             vm_trap_pop(&lvm2, &ltf2);
             vm_destroy(&lvm2);
         }
-        /* Sandbox caps are a string spec or a vector (the compiler's #(xa-macro-scratch), read as "none"); any other
-           caps value is still a hard error, checked before the sandbox VM is built. */
+        /* Sandbox caps are a string spec or a vector (interpreted as "none"). Any other caps value is a hard error,
+           checked before the sandbox VM is built. */
         static const struct { const char *src; const char *want; } caps_rej[] = {
             { "(xa-jit-sandbox '((def f () 1)) \"f\" '() 42 67108864 100000)",
               "xa-jit-sandbox expects string or vector capabilities" },
