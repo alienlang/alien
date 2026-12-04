@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 270 fns, 6 structs | 46 effectful]
+// [Alien pure view (ts) | 272 fns, 6 structs | 46 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -82,11 +82,13 @@ import * as acr_net from "./acr_net";
 export namespace acr_tls {
   // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-accept, acr-tls-read, acr-tls-write, acr-tls-close, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
-  /** Tail-recursive constant-time byte-string comparison helper. */
+  /** Accumulate differences in four lanes where possible; the trip count depends only on length. */
   // local
   function bytesCtEqLoop(a: string, b: string, i: bigint, n: bigint, diff: bigint): boolean {
     if ((i >= n)) {
       return al_bool((diff === 0n));
+    } else if ((al_wrap((i + 4n)) <= n)) {
+      return bytesCtEqLoop(a, b, al_wrap((i + 4n)), n, (diff | (bytesU32At(a, i) ^ bytesU32At(b, i))));
     } else {
       return bytesCtEqLoop(a, b, al_wrap((i + 1n)), n, (diff | (al_at(a, i) ^ al_at(b, i))));
     }
@@ -655,24 +657,65 @@ export namespace acr_tls {
     return fpSelectLoop(a, b, al_wrap((-bit)), new Array(al_idx(15n)).fill(0n), 0n);
   }
 
+  /**
+   * Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
+   * The access pattern is fixed and the coefficient bound matches fp-mul.
+   */
+  // local
+  function fpSquare(a: Field): Field {
+    const a0 = al_vec_ref(a, 0n);
+    const a1 = al_vec_ref(a, 1n);
+    const a2 = al_vec_ref(a, 2n);
+    const a3 = al_vec_ref(a, 3n);
+    const a4 = al_vec_ref(a, 4n);
+    const a5 = al_vec_ref(a, 5n);
+    const a6 = al_vec_ref(a, 6n);
+    const a7 = al_vec_ref(a, 7n);
+    const a8 = al_vec_ref(a, 8n);
+    const a9 = al_vec_ref(a, 9n);
+    const a10 = al_vec_ref(a, 10n);
+    const a11 = al_vec_ref(a, 11n);
+    const a12 = al_vec_ref(a, 12n);
+    const a13 = al_vec_ref(a, 13n);
+    const a14 = al_vec_ref(a, 14n);
+    const v: bigint[] = [...[
+      al_wrap((al_wrap((a0 * a0)) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a1 * a14)) + al_wrap((al_wrap((a2 * a13)) + al_wrap((a3 * a12)))))) + al_wrap((al_wrap((al_wrap((a4 * a11)) + al_wrap((a5 * a10)))) + al_wrap((al_wrap((a6 * a9)) + al_wrap((a7 * a8)))))))))))),
+      al_wrap((al_wrap((2n * al_wrap((a0 * a1)))) + al_wrap((al_wrap((19n * al_wrap((a8 * a8)))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a2 * a14)) + al_wrap((al_wrap((a3 * a13)) + al_wrap((a4 * a12)))))) + al_wrap((al_wrap((a5 * a11)) + al_wrap((al_wrap((a6 * a10)) + al_wrap((a7 * a9)))))))))))))),
+      al_wrap((al_wrap((a1 * a1)) + al_wrap((al_wrap((2n * al_wrap((a0 * a2)))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a3 * a14)) + al_wrap((al_wrap((a4 * a13)) + al_wrap((a5 * a12)))))) + al_wrap((al_wrap((a6 * a11)) + al_wrap((al_wrap((a7 * a10)) + al_wrap((a8 * a9)))))))))))))),
+      al_wrap((al_wrap((2n * al_wrap((al_wrap((a0 * a3)) + al_wrap((a1 * a2)))))) + al_wrap((al_wrap((19n * al_wrap((a9 * a9)))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a4 * a14)) + al_wrap((a5 * a13)))) + al_wrap((al_wrap((a6 * a12)) + al_wrap((al_wrap((a7 * a11)) + al_wrap((a8 * a10)))))))))))))),
+      al_wrap((al_wrap((a2 * a2)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((a0 * a4)) + al_wrap((a1 * a3)))))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a5 * a14)) + al_wrap((a6 * a13)))) + al_wrap((al_wrap((a7 * a12)) + al_wrap((al_wrap((a8 * a11)) + al_wrap((a9 * a10)))))))))))))),
+      al_wrap((al_wrap((2n * al_wrap((al_wrap((a0 * a5)) + al_wrap((al_wrap((a1 * a4)) + al_wrap((a2 * a3)))))))) + al_wrap((al_wrap((19n * al_wrap((a10 * a10)))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a6 * a14)) + al_wrap((a7 * a13)))) + al_wrap((al_wrap((a8 * a12)) + al_wrap((a9 * a11)))))))))))),
+      al_wrap((al_wrap((a3 * a3)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((a0 * a6)) + al_wrap((al_wrap((a1 * a5)) + al_wrap((a2 * a4)))))))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a7 * a14)) + al_wrap((a8 * a13)))) + al_wrap((al_wrap((a9 * a12)) + al_wrap((a10 * a11)))))))))))),
+      al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a7)) + al_wrap((a1 * a6)))) + al_wrap((al_wrap((a2 * a5)) + al_wrap((a3 * a4)))))))) + al_wrap((al_wrap((19n * al_wrap((a11 * a11)))) + al_wrap((38n * al_wrap((al_wrap((a8 * a14)) + al_wrap((al_wrap((a9 * a13)) + al_wrap((a10 * a12)))))))))))),
+      al_wrap((al_wrap((a4 * a4)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a8)) + al_wrap((a1 * a7)))) + al_wrap((al_wrap((a2 * a6)) + al_wrap((a3 * a5)))))))) + al_wrap((38n * al_wrap((al_wrap((a9 * a14)) + al_wrap((al_wrap((a10 * a13)) + al_wrap((a11 * a12)))))))))))),
+      al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a9)) + al_wrap((a1 * a8)))) + al_wrap((al_wrap((a2 * a7)) + al_wrap((al_wrap((a3 * a6)) + al_wrap((a4 * a5)))))))))) + al_wrap((al_wrap((19n * al_wrap((a12 * a12)))) + al_wrap((38n * al_wrap((al_wrap((a10 * a14)) + al_wrap((a11 * a13)))))))))),
+      al_wrap((al_wrap((a5 * a5)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a10)) + al_wrap((a1 * a9)))) + al_wrap((al_wrap((a2 * a8)) + al_wrap((al_wrap((a3 * a7)) + al_wrap((a4 * a6)))))))))) + al_wrap((38n * al_wrap((al_wrap((a11 * a14)) + al_wrap((a12 * a13)))))))))),
+      al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a11)) + al_wrap((al_wrap((a1 * a10)) + al_wrap((a2 * a9)))))) + al_wrap((al_wrap((a3 * a8)) + al_wrap((al_wrap((a4 * a7)) + al_wrap((a5 * a6)))))))))) + al_wrap((al_wrap((19n * al_wrap((a13 * a13)))) + al_wrap((38n * al_wrap((a12 * a14)))))))),
+      al_wrap((al_wrap((a6 * a6)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a12)) + al_wrap((al_wrap((a1 * a11)) + al_wrap((a2 * a10)))))) + al_wrap((al_wrap((a3 * a9)) + al_wrap((al_wrap((a4 * a8)) + al_wrap((a5 * a7)))))))))) + al_wrap((38n * al_wrap((a13 * a14)))))))),
+      al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a13)) + al_wrap((al_wrap((a1 * a12)) + al_wrap((a2 * a11)))))) + al_wrap((al_wrap((al_wrap((a3 * a10)) + al_wrap((a4 * a9)))) + al_wrap((al_wrap((a5 * a8)) + al_wrap((a6 * a7)))))))))) + al_wrap((19n * al_wrap((a14 * a14)))))),
+      al_wrap((al_wrap((a7 * a7)) + al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a14)) + al_wrap((al_wrap((a1 * a13)) + al_wrap((a2 * a12)))))) + al_wrap((al_wrap((al_wrap((a3 * a11)) + al_wrap((a4 * a10)))) + al_wrap((al_wrap((a5 * a9)) + al_wrap((a6 * a8))))))))))))
+    ]]; // !unique
+    return fpNormalize(v);
+  }
+
   /** Repeated squares over a fixed field exponent or addition-chain segment. */
   // local
   function fpSquares(a: Field, count: bigint): Field {
     if ((count === 0n)) {
       return a;
     } else {
-      return fpSquares(fpMul(a, a), al_wrap((count - 1n)));
+      return fpSquares(fpSquare(a), al_wrap((count - 1n)));
     }
   }
 
   /** Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root. */
   // local
   function fpChain250(z: Field): [Field, Field] {
-    const z2 = fpMul(z, z);
+    const z2 = fpSquare(z);
     const z8 = fpSquares(z2, 2n);
     const z9 = fpMul(z, z8);
     const z11 = fpMul(z2, z9);
-    const p5 = fpMul(fpMul(z11, z11), z9);
+    const p5 = fpMul(fpSquare(z11), z9);
     const p10 = fpMul(fpSquares(p5, 5n), p5);
     const p20 = fpMul(fpSquares(p10, 10n), p10);
     const p40 = fpMul(fpSquares(p20, 20n), p20);
@@ -720,9 +763,9 @@ export namespace acr_tls {
       const nx3 = fpSelect(x3, x2, s);
       const nz3 = fpSelect(z3, z2, s);
       const a = fpAdd(nx2, nz2);
-      const aa = fpMul(a, a);
+      const aa = fpSquare(a);
       const b = fpSub(nx2, nz2);
-      const bb = fpMul(b, b);
+      const bb = fpSquare(b);
       const e = fpSub(aa, bb);
       const c = fpAdd(nx3, nz3);
       const d = fpSub(nx3, nz3);
@@ -730,7 +773,7 @@ export namespace acr_tls {
       const cb = fpMul(c, b);
       const sum_2 = fpAdd(da, cb);
       const diff = fpSub(da, cb);
-      return x25519Ladder(scalar, u, al_wrap((i - 1n)), fpMul(aa, bb), fpMul(e, fpAdd(aa, fpScaleLoop(e, 121665n, new Array(al_idx(15n)).fill(0n), 0n))), fpMul(sum_2, sum_2), fpMul(u, fpMul(diff, diff)), bit);
+      return x25519Ladder(scalar, u, al_wrap((i - 1n)), fpMul(aa, bb), fpMul(e, fpAdd(aa, fpScaleLoop(e, 121665n, new Array(al_idx(15n)).fill(0n), 0n))), fpSquare(sum_2), fpMul(u, fpSquare(diff)), bit);
     }
   }
 
@@ -1622,13 +1665,31 @@ export namespace acr_tls {
     return [x3, y3, z3, t3];
   }
 
+  /** Double an extended Edwards point (a = -1) using four squares and four products. */
+  // local
+  function edPointDouble(p: readonly Field[]): readonly Field[] {
+    const x = nth(0n, p);
+    const y = nth(1n, p);
+    const z = nth(2n, p);
+    const a = fpSquare(x);
+    const b = fpSquare(y);
+    const z2 = fpSquare(z);
+    const c = fpAdd(z2, z2);
+    const d = fpSub(fpSmall(0n), a);
+    const e = fpSub(fpSub(fpSquare(fpAdd(x, y)), a), b);
+    const g = fpAdd(d, b);
+    const f = fpSub(g, c);
+    const h = fpSub(d, b);
+    return [fpMul(e, f), fpMul(g, h), fpMul(f, g), fpMul(e, h)];
+  }
+
   /** Double and add using direct byte indexing; secret scalars are still variable-time. */
   // local
   function edScalarmultLoop(scalar: string, point: readonly Field[], i: bigint, acc: readonly Field[]): readonly Field[] {
     if ((i < 0n)) {
       return acc;
     } else {
-      const acc2 = edPointAdd(acc, acc);
+      const acc2 = edPointDouble(acc);
       const next = ((scalarBit(scalar, i) === 1n) ? edPointAdd(acc2, point) : acc2);
       return edScalarmultLoop(scalar, point, al_wrap((i - 1n)), next);
     }

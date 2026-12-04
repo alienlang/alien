@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 270 fns, 6 structs | 46 effectful]
+% [Alien pure view (erlang) | 272 fns, 6 structs | 46 effectful]
 % effects: spawn=2
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_write/2, acr_tls_read/2, acr_tls_close/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
@@ -33,13 +33,16 @@
 
 % module acr_tls
 
-%% Tail-recursive constant-time byte-string comparison helper.
+%% Accumulate differences in four lanes where possible; the trip count depends only on length.
 % local
 % -spec bytes_ct_eq_loop(string(), string(), integer(), integer(), integer()) -> boolean().
 bytes_ct_eq_loop(A, B, I, N, Diff) ->
     case (I >= N) of
         true -> (Diff =:= 0);
-        false -> bytes_ct_eq_loop(A, B, al_wrap((I + 1)), N, (Diff bor (al_at(A, I) bxor al_at(B, I))))
+        false -> case (al_wrap((I + 4)) =< N) of
+            true -> bytes_ct_eq_loop(A, B, al_wrap((I + 4)), N, (Diff bor (bytes_u32_at(A, I) bxor bytes_u32_at(B, I))));
+            false -> bytes_ct_eq_loop(A, B, al_wrap((I + 1)), N, (Diff bor (al_at(A, I) bxor al_at(B, I))))
+        end
     end.
 
 %% Constant-time byte-string equality comparison for MAC/Finished verification.
@@ -609,24 +612,63 @@ fp_select_loop(A, B, Mask, V, I) ->
 fp_select(A, B, Bit) ->
     fp_select_loop(A, B, al_wrap((-Bit)), al_vec(lists:duplicate(15, 0)), 0).
 
+%% Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
+%% The access pattern is fixed and the coefficient bound matches fp-mul.
+% local
+% -spec fp_square(field()) -> field().
+fp_square(A) ->
+    A0 = al_at(A, 0),
+    A1 = al_at(A, 1),
+    A2 = al_at(A, 2),
+    A3 = al_at(A, 3),
+    A4 = al_at(A, 4),
+    A5 = al_at(A, 5),
+    A6 = al_at(A, 6),
+    A7 = al_at(A, 7),
+    A8 = al_at(A, 8),
+    A9 = al_at(A, 9),
+    A10 = al_at(A, 10),
+    A11 = al_at(A, 11),
+    A12 = al_at(A, 12),
+    A13 = al_at(A, 13),
+    A14 = al_at(A, 14),
+    V = al_vec([
+    al_wrap((al_wrap((A0 * A0)) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A1 * A14)) + al_wrap((al_wrap((A2 * A13)) + al_wrap((A3 * A12)))))) + al_wrap((al_wrap((al_wrap((A4 * A11)) + al_wrap((A5 * A10)))) + al_wrap((al_wrap((A6 * A9)) + al_wrap((A7 * A8)))))))))))),
+    al_wrap((al_wrap((2 * al_wrap((A0 * A1)))) + al_wrap((al_wrap((19 * al_wrap((A8 * A8)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A2 * A14)) + al_wrap((al_wrap((A3 * A13)) + al_wrap((A4 * A12)))))) + al_wrap((al_wrap((A5 * A11)) + al_wrap((al_wrap((A6 * A10)) + al_wrap((A7 * A9)))))))))))))),
+    al_wrap((al_wrap((A1 * A1)) + al_wrap((al_wrap((2 * al_wrap((A0 * A2)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A3 * A14)) + al_wrap((al_wrap((A4 * A13)) + al_wrap((A5 * A12)))))) + al_wrap((al_wrap((A6 * A11)) + al_wrap((al_wrap((A7 * A10)) + al_wrap((A8 * A9)))))))))))))),
+    al_wrap((al_wrap((2 * al_wrap((al_wrap((A0 * A3)) + al_wrap((A1 * A2)))))) + al_wrap((al_wrap((19 * al_wrap((A9 * A9)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A4 * A14)) + al_wrap((A5 * A13)))) + al_wrap((al_wrap((A6 * A12)) + al_wrap((al_wrap((A7 * A11)) + al_wrap((A8 * A10)))))))))))))),
+    al_wrap((al_wrap((A2 * A2)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((A0 * A4)) + al_wrap((A1 * A3)))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A5 * A14)) + al_wrap((A6 * A13)))) + al_wrap((al_wrap((A7 * A12)) + al_wrap((al_wrap((A8 * A11)) + al_wrap((A9 * A10)))))))))))))),
+    al_wrap((al_wrap((2 * al_wrap((al_wrap((A0 * A5)) + al_wrap((al_wrap((A1 * A4)) + al_wrap((A2 * A3)))))))) + al_wrap((al_wrap((19 * al_wrap((A10 * A10)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A6 * A14)) + al_wrap((A7 * A13)))) + al_wrap((al_wrap((A8 * A12)) + al_wrap((A9 * A11)))))))))))),
+    al_wrap((al_wrap((A3 * A3)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((A0 * A6)) + al_wrap((al_wrap((A1 * A5)) + al_wrap((A2 * A4)))))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((A7 * A14)) + al_wrap((A8 * A13)))) + al_wrap((al_wrap((A9 * A12)) + al_wrap((A10 * A11)))))))))))),
+    al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A7)) + al_wrap((A1 * A6)))) + al_wrap((al_wrap((A2 * A5)) + al_wrap((A3 * A4)))))))) + al_wrap((al_wrap((19 * al_wrap((A11 * A11)))) + al_wrap((38 * al_wrap((al_wrap((A8 * A14)) + al_wrap((al_wrap((A9 * A13)) + al_wrap((A10 * A12)))))))))))),
+    al_wrap((al_wrap((A4 * A4)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A8)) + al_wrap((A1 * A7)))) + al_wrap((al_wrap((A2 * A6)) + al_wrap((A3 * A5)))))))) + al_wrap((38 * al_wrap((al_wrap((A9 * A14)) + al_wrap((al_wrap((A10 * A13)) + al_wrap((A11 * A12)))))))))))),
+    al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A9)) + al_wrap((A1 * A8)))) + al_wrap((al_wrap((A2 * A7)) + al_wrap((al_wrap((A3 * A6)) + al_wrap((A4 * A5)))))))))) + al_wrap((al_wrap((19 * al_wrap((A12 * A12)))) + al_wrap((38 * al_wrap((al_wrap((A10 * A14)) + al_wrap((A11 * A13)))))))))),
+    al_wrap((al_wrap((A5 * A5)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A10)) + al_wrap((A1 * A9)))) + al_wrap((al_wrap((A2 * A8)) + al_wrap((al_wrap((A3 * A7)) + al_wrap((A4 * A6)))))))))) + al_wrap((38 * al_wrap((al_wrap((A11 * A14)) + al_wrap((A12 * A13)))))))))),
+    al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A11)) + al_wrap((al_wrap((A1 * A10)) + al_wrap((A2 * A9)))))) + al_wrap((al_wrap((A3 * A8)) + al_wrap((al_wrap((A4 * A7)) + al_wrap((A5 * A6)))))))))) + al_wrap((al_wrap((19 * al_wrap((A13 * A13)))) + al_wrap((38 * al_wrap((A12 * A14)))))))),
+    al_wrap((al_wrap((A6 * A6)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A12)) + al_wrap((al_wrap((A1 * A11)) + al_wrap((A2 * A10)))))) + al_wrap((al_wrap((A3 * A9)) + al_wrap((al_wrap((A4 * A8)) + al_wrap((A5 * A7)))))))))) + al_wrap((38 * al_wrap((A13 * A14)))))))),
+    al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A13)) + al_wrap((al_wrap((A1 * A12)) + al_wrap((A2 * A11)))))) + al_wrap((al_wrap((al_wrap((A3 * A10)) + al_wrap((A4 * A9)))) + al_wrap((al_wrap((A5 * A8)) + al_wrap((A6 * A7)))))))))) + al_wrap((19 * al_wrap((A14 * A14)))))),
+    al_wrap((al_wrap((A7 * A7)) + al_wrap((2 * al_wrap((al_wrap((al_wrap((A0 * A14)) + al_wrap((al_wrap((A1 * A13)) + al_wrap((A2 * A12)))))) + al_wrap((al_wrap((al_wrap((A3 * A11)) + al_wrap((A4 * A10)))) + al_wrap((al_wrap((A5 * A9)) + al_wrap((A6 * A8))))))))))))
+]),
+    fp_normalize(V).
+
 %% Repeated squares over a fixed field exponent or addition-chain segment.
 % local
 % -spec fp_squares(field(), integer()) -> field().
 fp_squares(A, Count) ->
     case (Count =:= 0) of
         true -> A;
-        false -> fp_squares(fp_mul(A, A), al_wrap((Count - 1)))
+        false -> fp_squares(fp_square(A), al_wrap((Count - 1)))
     end.
 
 %% Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root.
 % local
 % -spec fp_chain250(field()) -> {field(), field()}.
 fp_chain250(Z) ->
-    Z2 = fp_mul(Z, Z),
+    Z2 = fp_square(Z),
     Z8 = fp_squares(Z2, 2),
     Z9 = fp_mul(Z, Z8),
     Z11 = fp_mul(Z2, Z9),
-    P5 = fp_mul(fp_mul(Z11, Z11), Z9),
+    P5 = fp_mul(fp_square(Z11), Z9),
     P10 = fp_mul(fp_squares(P5, 5), P5),
     P20 = fp_mul(fp_squares(P10, 10), P10),
     P40 = fp_mul(fp_squares(P20, 20), P20),
@@ -673,9 +715,9 @@ x25519_ladder(Scalar, U, I, X2, Z2, X3, Z3, Swap) ->
             Nx3 = fp_select(X3, X2, S),
             Nz3 = fp_select(Z3, Z2, S),
             A = fp_add(Nx2, Nz2),
-            Aa = fp_mul(A, A),
+            Aa = fp_square(A),
             B = fp_sub(Nx2, Nz2),
-            Bb = fp_mul(B, B),
+            Bb = fp_square(B),
             E = fp_sub(Aa, Bb),
             C = fp_add(Nx3, Nz3),
             D = fp_sub(Nx3, Nz3),
@@ -689,8 +731,8 @@ x25519_ladder(Scalar, U, I, X2, Z2, X3, Z3, Swap) ->
                 al_wrap((I - 1)),
                 fp_mul(Aa, Bb),
                 fp_mul(E, fp_add(Aa, fp_scale_loop(E, 121665, al_vec(lists:duplicate(15, 0)), 0))),
-                fp_mul(Sum, Sum),
-                fp_mul(U, fp_mul(Diff, Diff)),
+                fp_square(Sum),
+                fp_mul(U, fp_square(Diff)),
                 Bit
             )
     end.
@@ -1681,6 +1723,24 @@ ed_point_add(P1, P2) ->
     Z3 = fp_mul(F, G),
     [X3, Y3, Z3, T3].
 
+%% Double an extended Edwards point (a = -1) using four squares and four products.
+% local
+% -spec ed_point_double(list(field())) -> list(field()).
+ed_point_double(P) ->
+    X = al_nth(0, P),
+    Y = al_nth(1, P),
+    Z = al_nth(2, P),
+    A = fp_square(X),
+    B = fp_square(Y),
+    Z2 = fp_square(Z),
+    C = fp_add(Z2, Z2),
+    D = fp_sub(fp_small(0), A),
+    E = fp_sub(fp_sub(fp_square(fp_add(X, Y)), A), B),
+    G = fp_add(D, B),
+    F = fp_sub(G, C),
+    H = fp_sub(D, B),
+    [fp_mul(E, F), fp_mul(G, H), fp_mul(F, G), fp_mul(E, H)].
+
 %% Double and add using direct byte indexing; secret scalars are still variable-time.
 % local
 % -spec ed_scalarmult_loop(string(), list(field()), integer(), list(field())) -> list(field()).
@@ -1688,7 +1748,7 @@ ed_scalarmult_loop(Scalar, Point, I, Acc) ->
     case (I < 0) of
         true -> Acc;
         false ->
-            Acc2 = ed_point_add(Acc, Acc),
+            Acc2 = ed_point_double(Acc),
             Next = case (scalar_bit(Scalar, I) =:= 1) of
                 true -> ed_point_add(Acc2, Point);
                 false -> Acc2

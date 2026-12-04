@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 270 fns, 6 structs | 46 effectful]
+# [Alien pure view (python) | 272 fns, 6 structs | 46 effectful]
 # effects: spawn=2
 from __future__ import annotations
 from dataclasses import dataclass
@@ -72,11 +72,13 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 import acr_net
 
-# Tail-recursive constant-time byte-string comparison helper.
+# Accumulate differences in four lanes where possible; the trip count depends only on length.
 # local
 def acr_tls__bytes_ct_eq_loop(a: str, b: str, i: int, n: int, diff: int) -> bool:
     if (i >= n):
         return al_bool(al_num_eq(diff, 0))
+    elif (al_wrap((i + 4)) <= n):
+        return acr_tls__bytes_ct_eq_loop(a, b, al_wrap((i + 4)), n, (diff | (bytes_u32_at(a, i) ^ bytes_u32_at(b, i))))
     else:
         return acr_tls__bytes_ct_eq_loop(a, b, al_wrap((i + 1)), n, (diff | (al_at(a, i) ^ al_at(b, i))))
 
@@ -563,22 +565,60 @@ def acr_tls__fp_select_loop(a: AcrTls__Field, b: AcrTls__Field, mask: int, v: li
 def acr_tls__fp_select(a: AcrTls__Field, b: AcrTls__Field, bit: int) -> AcrTls__Field:
     return acr_tls__fp_select_loop(a, b, al_wrap((-bit)), ([0] * 15), 0)
 
+# Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
+# The access pattern is fixed and the coefficient bound matches fp-mul.
+# local
+def acr_tls__fp_square(a: AcrTls__Field) -> AcrTls__Field:
+    a0 = a[0]
+    a1 = a[1]
+    a2 = a[2]
+    a3 = a[3]
+    a4 = a[4]
+    a5 = a[5]
+    a6 = a[6]
+    a7 = a[7]
+    a8 = a[8]
+    a9 = a[9]
+    a10 = a[10]
+    a11 = a[11]
+    a12 = a[12]
+    a13 = a[13]
+    a14 = a[14]
+    v: list[int] = list([
+        al_wrap((al_wrap((a0 * a0)) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a1 * a14)) + al_wrap((al_wrap((a2 * a13)) + al_wrap((a3 * a12)))))) + al_wrap((al_wrap((al_wrap((a4 * a11)) + al_wrap((a5 * a10)))) + al_wrap((al_wrap((a6 * a9)) + al_wrap((a7 * a8)))))))))))),
+        al_wrap((al_wrap((2 * al_wrap((a0 * a1)))) + al_wrap((al_wrap((19 * al_wrap((a8 * a8)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a2 * a14)) + al_wrap((al_wrap((a3 * a13)) + al_wrap((a4 * a12)))))) + al_wrap((al_wrap((a5 * a11)) + al_wrap((al_wrap((a6 * a10)) + al_wrap((a7 * a9)))))))))))))),
+        al_wrap((al_wrap((a1 * a1)) + al_wrap((al_wrap((2 * al_wrap((a0 * a2)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a3 * a14)) + al_wrap((al_wrap((a4 * a13)) + al_wrap((a5 * a12)))))) + al_wrap((al_wrap((a6 * a11)) + al_wrap((al_wrap((a7 * a10)) + al_wrap((a8 * a9)))))))))))))),
+        al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a3)) + al_wrap((a1 * a2)))))) + al_wrap((al_wrap((19 * al_wrap((a9 * a9)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a4 * a14)) + al_wrap((a5 * a13)))) + al_wrap((al_wrap((a6 * a12)) + al_wrap((al_wrap((a7 * a11)) + al_wrap((a8 * a10)))))))))))))),
+        al_wrap((al_wrap((a2 * a2)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a4)) + al_wrap((a1 * a3)))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a5 * a14)) + al_wrap((a6 * a13)))) + al_wrap((al_wrap((a7 * a12)) + al_wrap((al_wrap((a8 * a11)) + al_wrap((a9 * a10)))))))))))))),
+        al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a5)) + al_wrap((al_wrap((a1 * a4)) + al_wrap((a2 * a3)))))))) + al_wrap((al_wrap((19 * al_wrap((a10 * a10)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a6 * a14)) + al_wrap((a7 * a13)))) + al_wrap((al_wrap((a8 * a12)) + al_wrap((a9 * a11)))))))))))),
+        al_wrap((al_wrap((a3 * a3)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a6)) + al_wrap((al_wrap((a1 * a5)) + al_wrap((a2 * a4)))))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a7 * a14)) + al_wrap((a8 * a13)))) + al_wrap((al_wrap((a9 * a12)) + al_wrap((a10 * a11)))))))))))),
+        al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a7)) + al_wrap((a1 * a6)))) + al_wrap((al_wrap((a2 * a5)) + al_wrap((a3 * a4)))))))) + al_wrap((al_wrap((19 * al_wrap((a11 * a11)))) + al_wrap((38 * al_wrap((al_wrap((a8 * a14)) + al_wrap((al_wrap((a9 * a13)) + al_wrap((a10 * a12)))))))))))),
+        al_wrap((al_wrap((a4 * a4)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a8)) + al_wrap((a1 * a7)))) + al_wrap((al_wrap((a2 * a6)) + al_wrap((a3 * a5)))))))) + al_wrap((38 * al_wrap((al_wrap((a9 * a14)) + al_wrap((al_wrap((a10 * a13)) + al_wrap((a11 * a12)))))))))))),
+        al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a9)) + al_wrap((a1 * a8)))) + al_wrap((al_wrap((a2 * a7)) + al_wrap((al_wrap((a3 * a6)) + al_wrap((a4 * a5)))))))))) + al_wrap((al_wrap((19 * al_wrap((a12 * a12)))) + al_wrap((38 * al_wrap((al_wrap((a10 * a14)) + al_wrap((a11 * a13)))))))))),
+        al_wrap((al_wrap((a5 * a5)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a10)) + al_wrap((a1 * a9)))) + al_wrap((al_wrap((a2 * a8)) + al_wrap((al_wrap((a3 * a7)) + al_wrap((a4 * a6)))))))))) + al_wrap((38 * al_wrap((al_wrap((a11 * a14)) + al_wrap((a12 * a13)))))))))),
+        al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a11)) + al_wrap((al_wrap((a1 * a10)) + al_wrap((a2 * a9)))))) + al_wrap((al_wrap((a3 * a8)) + al_wrap((al_wrap((a4 * a7)) + al_wrap((a5 * a6)))))))))) + al_wrap((al_wrap((19 * al_wrap((a13 * a13)))) + al_wrap((38 * al_wrap((a12 * a14)))))))),
+        al_wrap((al_wrap((a6 * a6)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a12)) + al_wrap((al_wrap((a1 * a11)) + al_wrap((a2 * a10)))))) + al_wrap((al_wrap((a3 * a9)) + al_wrap((al_wrap((a4 * a8)) + al_wrap((a5 * a7)))))))))) + al_wrap((38 * al_wrap((a13 * a14)))))))),
+        al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a13)) + al_wrap((al_wrap((a1 * a12)) + al_wrap((a2 * a11)))))) + al_wrap((al_wrap((al_wrap((a3 * a10)) + al_wrap((a4 * a9)))) + al_wrap((al_wrap((a5 * a8)) + al_wrap((a6 * a7)))))))))) + al_wrap((19 * al_wrap((a14 * a14)))))),
+        al_wrap((al_wrap((a7 * a7)) + al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a14)) + al_wrap((al_wrap((a1 * a13)) + al_wrap((a2 * a12)))))) + al_wrap((al_wrap((al_wrap((a3 * a11)) + al_wrap((a4 * a10)))) + al_wrap((al_wrap((a5 * a9)) + al_wrap((a6 * a8))))))))))))
+    ])  # !unique
+    return acr_tls__fp_normalize(v)
+
 # Repeated squares over a fixed field exponent or addition-chain segment.
 # local
 def acr_tls__fp_squares(a: AcrTls__Field, count: int) -> AcrTls__Field:
     if al_num_eq(count, 0):
         return a
     else:
-        return acr_tls__fp_squares(acr_tls__fp_mul(a, a), al_wrap((count - 1)))
+        return acr_tls__fp_squares(acr_tls__fp_square(a), al_wrap((count - 1)))
 
 # Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root.
 # local
 def acr_tls__fp_chain250(z: AcrTls__Field) -> tuple[AcrTls__Field, AcrTls__Field]:
-    z2 = acr_tls__fp_mul(z, z)
+    z2 = acr_tls__fp_square(z)
     z8 = acr_tls__fp_squares(z2, 2)
     z9 = acr_tls__fp_mul(z, z8)
     z11 = acr_tls__fp_mul(z2, z9)
-    p5 = acr_tls__fp_mul(acr_tls__fp_mul(z11, z11), z9)
+    p5 = acr_tls__fp_mul(acr_tls__fp_square(z11), z9)
     p10 = acr_tls__fp_mul(acr_tls__fp_squares(p5, 5), p5)
     p20 = acr_tls__fp_mul(acr_tls__fp_squares(p10, 10), p10)
     p40 = acr_tls__fp_mul(acr_tls__fp_squares(p20, 20), p20)
@@ -620,9 +660,9 @@ def acr_tls__x25519_ladder(scalar: str, u: AcrTls__Field, i: int, x2: AcrTls__Fi
         nx3 = acr_tls__fp_select(x3, x2, s)
         nz3 = acr_tls__fp_select(z3, z2, s)
         a = acr_tls__fp_add(nx2, nz2)
-        aa = acr_tls__fp_mul(a, a)
+        aa = acr_tls__fp_square(a)
         b = acr_tls__fp_sub(nx2, nz2)
-        bb = acr_tls__fp_mul(b, b)
+        bb = acr_tls__fp_square(b)
         e = acr_tls__fp_sub(aa, bb)
         c = acr_tls__fp_add(nx3, nz3)
         d = acr_tls__fp_sub(nx3, nz3)
@@ -630,7 +670,7 @@ def acr_tls__x25519_ladder(scalar: str, u: AcrTls__Field, i: int, x2: AcrTls__Fi
         cb = acr_tls__fp_mul(c, b)
         sum_2 = acr_tls__fp_add(da, cb)
         diff = acr_tls__fp_sub(da, cb)
-        return acr_tls__x25519_ladder(scalar, u, al_wrap((i - 1)), acr_tls__fp_mul(aa, bb), acr_tls__fp_mul(e, acr_tls__fp_add(aa, acr_tls__fp_scale_loop(e, 121665, ([0] * 15), 0))), acr_tls__fp_mul(sum_2, sum_2), acr_tls__fp_mul(u, acr_tls__fp_mul(diff, diff)), bit)
+        return acr_tls__x25519_ladder(scalar, u, al_wrap((i - 1)), acr_tls__fp_mul(aa, bb), acr_tls__fp_mul(e, acr_tls__fp_add(aa, acr_tls__fp_scale_loop(e, 121665, ([0] * 15), 0))), acr_tls__fp_square(sum_2), acr_tls__fp_mul(u, acr_tls__fp_square(diff)), bit)
 
 # Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
 def acr_tls__x25519_scalarmult(k: str, u: str) -> str:
@@ -1455,13 +1495,30 @@ def acr_tls__ed_point_add(p1: list[AcrTls__Field], p2: list[AcrTls__Field]) -> l
     z3 = acr_tls__fp_mul(f, g)
     return [x3, y3, z3, t3]
 
+# Double an extended Edwards point (a = -1) using four squares and four products.
+# local
+def acr_tls__ed_point_double(p: list[AcrTls__Field]) -> list[AcrTls__Field]:
+    x = nth(0, p)
+    y = nth(1, p)
+    z = nth(2, p)
+    a = acr_tls__fp_square(x)
+    b = acr_tls__fp_square(y)
+    z2 = acr_tls__fp_square(z)
+    c = acr_tls__fp_add(z2, z2)
+    d = acr_tls__fp_sub(acr_tls__fp_small(0), a)
+    e = acr_tls__fp_sub(acr_tls__fp_sub(acr_tls__fp_square(acr_tls__fp_add(x, y)), a), b)
+    g = acr_tls__fp_add(d, b)
+    f = acr_tls__fp_sub(g, c)
+    h = acr_tls__fp_sub(d, b)
+    return [acr_tls__fp_mul(e, f), acr_tls__fp_mul(g, h), acr_tls__fp_mul(f, g), acr_tls__fp_mul(e, h)]
+
 # Double and add using direct byte indexing; secret scalars are still variable-time.
 # local
 def acr_tls__ed_scalarmult_loop(scalar: str, point: list[AcrTls__Field], i: int, acc: list[AcrTls__Field]) -> list[AcrTls__Field]:
     if (i < 0):
         return acc
     else:
-        acc2 = acr_tls__ed_point_add(acc, acc)
+        acc2 = acr_tls__ed_point_double(acc)
         next = (acr_tls__ed_point_add(acc2, point) if al_num_eq(acr_tls__scalar_bit(scalar, i), 1) else acc2)
         return acr_tls__ed_scalarmult_loop(scalar, point, al_wrap((i - 1)), next)
 

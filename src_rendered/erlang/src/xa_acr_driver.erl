@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 56 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_acr_mk_manifest/9, xa_acr_man_name/1, xa_acr_man_rt_forms/1, xa_acr_man_expected_sigs/1, xa_acr_man_bridge_map/1, xa_acr_man_extra_asm_ir/1, xa_acr_man_asm_roots/1, xa_acr_man_extra_data_ir/1, xa_acr_man_data_labels/1, xa_acr_man_reloc_targets/1, xa_acr_ok/1, xa_acr_err/1, xa_acr_ok_p/1, xa_acr_param_types/2, xa_acr_all_val_types_p/1, xa_acr_collect_entry_aliases/2, xa_acr_merge_map_keys/3, xa_acr_merge_map/2, xa_acr_collect_air_data_names/2, xa_acr_stock_rt_names/0, xa_acr_stock_data_names/0, xa_acr_index_expected_sigs/2, xa_acr_scan_asm_ir/3, xa_acr_val_aliases/6, xa_acr_val_rt_forms/11, xa_acr_check_all_sigs_matched/2, xa_acr_check_asm_no_stock_coll/3, xa_acr_join_asm_names/2, xa_acr_val_asm_roots/7, xa_acr_val_data_labels/6, xa_acr_check_no_undeclared_data_lbls/2, xa_acr_val_reloc_targets/3, xa_acr_check_ir_relocs/3, xa_acr_val_bridge_map/3, xa_acr_validate_manifest/1, xa_acr_lfunc_name_set/2, xa_acr_build_bridge_ir/4, xa_acr_filter_bridged_lfuncs/3, xa_acr_check_asm_calls/2, xa_acr_p0_stub_ir/0, xa_acr_p0_data_ir/0, xa_acr_p0_rt_forms/0, xa_acr_p0_expected_sigs/0, xa_acr_p0_manifest/0, xa_acr_p0_user_forms/0, xa_acr_build_probe/0, xa_acr_expect_reject/2, xa_acr_selftest_manifest/0, xa_acr_selftest_asm_signature/0]).
+-export([xa_acr_mk_manifest/9, xa_acr_man_name/1, xa_acr_man_rt_forms/1, xa_acr_man_expected_sigs/1, xa_acr_man_bridge_map/1, xa_acr_man_extra_asm_ir/1, xa_acr_man_asm_roots/1, xa_acr_man_extra_data_ir/1, xa_acr_man_data_labels/1, xa_acr_man_reloc_targets/1, xa_acr_ok/1, xa_acr_err/1, xa_acr_ok_p/1, xa_acr_param_types/2, xa_acr_all_val_types_p/1, xa_acr_collect_entry_aliases/2, xa_acr_merge_map_keys/3, xa_acr_merge_map/2, xa_acr_collect_air_data_names/2, xa_acr_prepare_manifest/1, xa_acr_validate_manifest/1, xa_acr_index_expected_sigs/2, xa_acr_scan_asm_ir/3, xa_acr_val_aliases/6, xa_acr_val_rt_forms/11, xa_acr_check_all_sigs_matched/2, xa_acr_check_asm_no_stock_coll/3, xa_acr_join_asm_names/2, xa_acr_val_asm_roots/7, xa_acr_val_data_labels/6, xa_acr_check_no_undeclared_data_lbls/2, xa_acr_val_reloc_targets/3, xa_acr_check_ir_relocs/3, xa_acr_val_bridge_map/3, xa_acr_lfunc_name_set/2, xa_acr_build_bridge_ir/4, xa_acr_filter_bridged_lfuncs/3, xa_acr_check_asm_calls/2, xa_acr_p0_stub_ir/0, xa_acr_p0_data_ir/0, xa_acr_p0_rt_forms/0, xa_acr_p0_expected_sigs/0, xa_acr_p0_manifest/0, xa_acr_p0_user_forms/0, xa_acr_build_probe/0, xa_acr_expect_reject/2, xa_acr_selftest_manifest/0, xa_acr_selftest_asm_signature/0]).
 
 %% Construct a checked P0 optional runtime manifest record bundling trusted forms, signatures,
 %% bridges, handwritten assembly stubs, static data IR, declared data labels, and relocations.
@@ -122,15 +122,23 @@ xa_acr_collect_air_data_names(Items, Acc) ->
         false -> xa_acr_collect_air_data_names(al_cdr(Items), xa_sb_put(al_nth(0, al_car(Items)), true, Acc))
     end.
 
-%% Build the complete set of stock runtime routine, alias, and trampoline symbol names.
-xa_acr_stock_rt_names() ->
-    xa_sb_put("_start", true, xa_sb_put("xa_bss_base", true, xa_air_rt_full_fn_lbl_map())).
-
 %% Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
-xa_acr_stock_data_names() ->
-    RtD0 = xa_air_m4b_collect_data_lbls(xa_air_m4b_rt_data_opts(nil, nil), #{}),
-    Raw = xa_air_rt_full_raw_and_lbl_map(),
-    xa_acr_collect_air_data_names(al_nth(0, Raw), RtD0).
+% local
+xa_acr_stock_data_names_from(Items) ->
+    xa_acr_collect_air_data_names(
+        Items,
+        xa_air_m4b_collect_data_lbls(xa_air_m4b_rt_data_opts(nil, nil), #{})
+    ).
+
+%% Index trusted stock symbols once and pass the same snapshot to validation and runtime lowering.
+%% Returns (validation-result . stock-raw), so no caller can supply a competing stock symbol set.
+xa_acr_prepare_manifest(Man) ->
+    StockRaw = xa_air_rt_full_raw_and_lbl_map(),
+    al_cons(xa_acr_validate_manifest_with_stock(Man, StockRaw), StockRaw).
+
+%% Validate a standalone optional runtime manifest using the compiler's bundled stock runtime.
+xa_acr_validate_manifest(Man) ->
+    al_car(xa_acr_prepare_manifest(Man)).
 
 %% Index expected signature allowlist ((name ptypes rtypes) ...) into a map; fail closed on duplicates.
 xa_acr_index_expected_sigs(Xs, Seen) ->
@@ -501,8 +509,9 @@ xa_acr_val_bridge_map(Bmap, RtPtypes, SeenUsers) ->
             end
     end.
 
-%% Validate an entire P0 optional runtime manifest; fail closed on any collision, mismatch, or unresolved reference.
-xa_acr_validate_manifest(Man) ->
+%% Validate against stock labels and data indexed from the compiler's own bundled runtime.
+% local
+xa_acr_validate_manifest_with_stock(Man, StockRaw) ->
     case (not ((is_list(Man) andalso Man =/= []) andalso
         al_truthy(xa_air_proper_list_p(Man)) andalso
         (xa_list_len(Man) == 9) andalso
@@ -514,8 +523,8 @@ xa_acr_validate_manifest(Man) ->
                 true -> Esr;
                 false ->
                     ExpSigs = al_cdr(Esr),
-                    StockRt = xa_acr_stock_rt_names(),
-                    StockData = xa_acr_stock_data_names(),
+                    StockRt = xa_sb_put("_start", true, xa_sb_put("xa_bss_base", true, al_nth(3, StockRaw))),
+                    StockData = xa_acr_stock_data_names_from(al_nth(0, StockRaw)),
                     Rtr = xa_acr_val_rt_forms(
                         xa_acr_man_rt_forms(Man),
                         ExpSigs,

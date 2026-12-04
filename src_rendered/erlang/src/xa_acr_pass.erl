@@ -1,38 +1,36 @@
 % [Alien pure view (erlang) | 66 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_acr_audit_and_rewrite_mod/4, xa_acr_extract_jtbls/4, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
+-export([xa_acr_audit_and_rewrite_mod/4, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/3, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
 
-%% Return t iff string s begins with prefix pfx.
+%% Compare internal label prefixes without allocating slices for every audit or branch.
 % local
 xa_acr_p_starts_with_p(S, Pfx) ->
-    case is_list(S) of
-        true ->
-            begin
-                Np = al_len(Pfx),
-                ((al_len(S) >= Np) andalso (al_sub(S, 0, Np) =:= Pfx))
-            end;
-        false -> nil
-    end.
+    case is_list(S) of true -> string_eq_at(S, 0, Pfx); false -> nil end.
 
-%% Return t iff string s ends with suffix sfx.
+%% Compare a hook suffix at its exact byte offset without copying part of the name.
 % local
 xa_acr_p_ends_with_p(S, Sfx) ->
     case is_list(S) of
         true ->
             begin
-                Ns = al_len(S),
-                Nx = al_len(Sfx),
-                ((Ns >= Nx) andalso (al_sub(S, al_wrap((Ns - Nx)), Ns) =:= Sfx))
+                Off = al_wrap((al_len(S) - al_len(Sfx))),
+                case (Off >= 0) of true -> string_eq_at(S, Off, Sfx); false -> nil end
             end;
         false -> nil
     end.
 
-%% Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
-%% Every target takes and returns tagged values; no raw-i64 routine (such as rt_acr_epoll_wait_fd) may
-%% be reachable here, or a user function with that name would pass fixnums as raw fds and leak raw
-%% results into the value world.
+%% Look for the reserved hook marker before consulting the exact tagged-entry allowlist.
 % local
 xa_acr_p_rewrite_link_hook(Nm) ->
+    case (is_list(Nm) andalso (string_find(Nm, "__acr_rt_", 0) >= 0)) of
+        true -> xa_acr_p_rewrite_link_hook_allowlist(Nm);
+        false -> nil
+    end.
+
+%% Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
+%% Only targets with the tagged ABI are allowed; raw-i64 routines are never reachable here.
+% local
+xa_acr_p_rewrite_link_hook_allowlist(Nm) ->
     case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_link")) of
         true -> "rt_acr_link";
         false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_unlink")) of
@@ -121,7 +119,7 @@ xa_acr_p_forbidden_bare_p(Nm) ->
 %% Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label.
 % local
 xa_acr_p_forbidden_sym_p(Nm) ->
-    case is_list(Nm) of
+    case al_truthy(xa_acr_p_starts_with_p(Nm, "rt_")) of
         true ->
             case xa_acr_p_forbidden_rt_p(Nm) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1366,23 +1364,26 @@ xa_acr_extract_jtbls(Cur, StopTail, Tgts, Acc) ->
             end
     end.
 
-%% Resolve one jump table's target label list against lbl-map into deduplicated block IDs, failing closed on missing targets.
+%% Resolve a table's target labels to unique blocks, including repeated default slots and aliases.
 % local
-xa_acr_cfg_resolve_jtbl_tgts(Tgts, LblMap, FnName, Tlbl, Acc) ->
+xa_acr_cfg_resolve_jtbl_tgts(Tgts, LblMap, FnName, Tlbl, Seen, Acc) ->
     case (Tgts =:= nil orelse Tgts =:= []) of
         true -> lists:reverse(Acc);
         false ->
-            Hit = xa_sb_get(al_car(Tgts), LblMap),
-            case (Hit =:= nil orelse Hit =:= []) of
+            Bid = xa_sb_get_val(al_car(Tgts), LblMap),
+            case (Bid =:= nil orelse Bid =:= []) of
                 true -> error(xa_cat4("acr-cfg: jump table ", Tlbl, " references unknown label in ", FnName));
-                false ->
-                    xa_acr_cfg_resolve_jtbl_tgts(
+                false -> case al_truthy(xa_sb_has_p(Bid, Seen)) of
+                    true -> xa_acr_cfg_resolve_jtbl_tgts(al_cdr(Tgts), LblMap, FnName, Tlbl, Seen, Acc);
+                    false -> xa_acr_cfg_resolve_jtbl_tgts(
                         al_cdr(Tgts),
                         LblMap,
                         FnName,
                         Tlbl,
-                        xa_acr_cfg_add_succ(al_cdr(Hit), Acc)
+                        xa_sb_put(Bid, true, Seen),
+                        al_cons(Bid, Acc)
                     )
+                end
             end
     end.
 
@@ -1425,7 +1426,7 @@ xa_acr_cfg_resolve(RawVec, I, Nb, LblMap, JtblMap, FnName, IcAcc, ScAcc, ExAcc) 
                             false -> xa_sb_get(Targ, JtblMap)
                         end,
                         case (not (Jhit =:= nil orelse Jhit =:= [])) of
-                            true -> Tgts = xa_acr_cfg_resolve_jtbl_tgts(al_cdr(Jhit), LblMap, FnName, al_str(Targ), nil),
+                            true -> Tgts = xa_acr_cfg_resolve_jtbl_tgts(al_cdr(Jhit), LblMap, FnName, al_str(Targ), nil, nil),
                             case (Tgts =:= nil orelse Tgts =:= []) of
                                 true -> error(("acr-cfg: empty jump table " ++ (al_str(Targ) ++ (" in " ++ FnName))));
                                 false -> [Tgts]
@@ -1542,94 +1543,100 @@ xa_acr_cfg_check_entry_tail(Stk, Seen, SuccsV, ExtV, FnName) ->
             end
     end.
 
-%% Explicit-stack 3-color DFS over the poll-free CFG: reject any cycle and collect postorder nodes.
+%% Reject a poll-free cycle and compute longest paths in one DFS. A node absent from state is
+%% unvisited, -1 is on the current DFS stack, and a nonnegative entry is its finished path length.
 % local
-xa_acr_cfg_dfs_cycles(Stk, State, Post, SuccsV, FnName) ->
+xa_acr_cfg_dfs_paths(Stk, State, Mx, IcntV, SuccsV, FnName, Prefix) ->
     case (Stk =:= nil orelse Stk =:= []) of
-        true -> al_cons(State, Post);
+        true -> al_cons(State, Mx);
         false ->
             Top = al_car(Stk),
             U = al_car(Top),
-            Rem = al_cdr(Top),
+            Best = al_nth(1, Top),
+            Rem = al_cdr(al_cdr(Top)),
+            Rest = al_cdr(Stk),
             case (Rem =:= nil orelse Rem =:= []) of
-                true -> xa_acr_cfg_dfs_cycles(al_cdr(Stk), xa_sb_put(U, 2, State), al_cons(U, Post), SuccsV, FnName);
+                true ->
+                    Du = al_wrap((al_at(IcntV, U) + Best)),
+                    Parent = case (Rest =:= nil orelse Rest =:= []) of
+                        true -> nil;
+                        false -> al_car(Rest)
+                    end,
+                    Next = case ((not (Parent =:= nil orelse Parent =:= [])) andalso (Du > al_nth(1, Parent))) of
+                        true -> al_cons([al_car(Parent) | al_cons(Du, al_cdr(al_cdr(Parent)))], al_cdr(Rest));
+                        false -> Rest
+                    end,
+                    xa_acr_cfg_dfs_paths(
+                        Next,
+                        xa_sb_put(U, Du, State),
+                        case (Du > Mx) of
+                            true -> Du;
+                            false -> Mx
+                        end,
+                        IcntV,
+                        SuccsV,
+                        FnName,
+                        Prefix
+                    );
                 false ->
                     V = al_car(Rem),
-                    Stk1 = al_cons(al_cons(U, al_cdr(Rem)), al_cdr(Stk)),
-                    Vhit = xa_sb_get(V, State),
-                    case (Vhit =:= nil orelse Vhit =:= []) of
-                        true -> xa_acr_cfg_dfs_cycles(
-                            al_cons(al_cons(V, al_at(SuccsV, V)), Stk1),
-                            xa_sb_put(V, 1, State),
-                            Post,
+                    Dv = xa_sb_get_val(V, State),
+                    case (Dv =:= nil orelse Dv =:= []) of
+                        true -> xa_acr_cfg_dfs_paths(
+                            [[V | al_cons(0, al_at(SuccsV, V))] | al_cons([U | al_cons(Best, al_cdr(Rem))], Rest)],
+                            xa_sb_put(V, -1, State),
+                            Mx,
+                            IcntV,
                             SuccsV,
-                            FnName
+                            FnName,
+                            Prefix
                         );
-                        false -> case (al_cdr(Vhit) =:= 1) of
-                            true -> error(xa_cat4("acr-cfg: poll-free cycle detected in ", FnName, " at block ", al_str(V)));
-                            false -> xa_acr_cfg_dfs_cycles(Stk1, State, Post, SuccsV, FnName)
+                        false -> case (Dv =:= -1) of
+                            true -> error(xa_cat4(Prefix, FnName, " at block ", al_str(V)));
+                            false -> xa_acr_cfg_dfs_paths(
+                                al_cons([U | al_cons(case (Dv > Best) of
+                                    true -> Dv;
+                                    false -> Best
+                                end, al_cdr(Rem))], Rest),
+                                State,
+                                Mx,
+                                IcntV,
+                                SuccsV,
+                                FnName,
+                                Prefix
+                            )
                         end
                     end
             end
     end.
 
-%% Run cycle detection across every machine block 0..nb-1, returning reverse-postorder list.
-% local
-xa_acr_cfg_all_cycles(B, Nb, State, Post, SuccsV, FnName) ->
+%% Verify every block, not just entry-reachable blocks, and return the longest poll-free path.
+xa_acr_cfg_all_paths(B, Nb, State, Mx, IcntV, SuccsV, FnName, Prefix) ->
     case (B >= Nb) of
-        true -> lists:reverse(Post);
+        true -> Mx;
         false -> case al_truthy(xa_sb_has_p(B, State)) of
-            true -> xa_acr_cfg_all_cycles(al_wrap((B + 1)), Nb, State, Post, SuccsV, FnName);
-            false -> R = xa_acr_cfg_dfs_cycles([al_cons(B, al_at(SuccsV, B))], xa_sb_put(B, 1, State), Post, SuccsV, FnName),
-            xa_acr_cfg_all_cycles(al_wrap((B + 1)), Nb, al_car(R), al_cdr(R), SuccsV, FnName)
+            true -> xa_acr_cfg_all_paths(al_wrap((B + 1)), Nb, State, Mx, IcntV, SuccsV, FnName, Prefix);
+            false -> R = xa_acr_cfg_dfs_paths(
+                [[B | al_cons(0, al_at(SuccsV, B))]],
+                xa_sb_put(B, -1, State),
+                Mx,
+                IcntV,
+                SuccsV,
+                FnName,
+                Prefix
+            ),
+            xa_acr_cfg_all_paths(al_wrap((B + 1)), Nb, al_car(R), al_cdr(R), IcntV, SuccsV, FnName, Prefix)
         end
     end.
 
-%% Compute max dp[v] across successor block IDs succs (0 when succs is empty).
-% local
-xa_acr_cfg_max_succ_dp(Succs, Dp, Best) ->
-    case (Succs =:= nil orelse Succs =:= []) of
-        true -> Best;
-        false ->
-            V = al_car(Succs),
-            Dv = xa_sb_get_val(V, Dp),
-            D = case (Dv =:= nil orelse Dv =:= []) of
-                true -> 0;
-                false -> Dv
-            end,
-            xa_acr_cfg_max_succ_dp(
-                al_cdr(Succs),
-                Dp,
-                case (D > Best) of
-                    true -> D;
-                    false -> Best
-                end
-            )
-    end.
-
-%% Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
-% local
-xa_acr_cfg_longest_path(Rtopo, IcntV, SuccsV, Dp, Best) ->
-    case (Rtopo =:= nil orelse Rtopo =:= []) of
-        true -> Best;
-        false ->
-            U = al_car(Rtopo),
-            Du = al_wrap((al_at(IcntV, U) + xa_acr_cfg_max_succ_dp(al_at(SuccsV, U), Dp, 0))),
-            Nbest = case (Du > Best) of
-                true -> Du;
-                false -> Best
-            end,
-            xa_acr_cfg_longest_path(al_cdr(Rtopo), IcntV, SuccsV, xa_sb_put(U, Du, Dp), Nbest)
-    end.
-
-%% Verify post-RA x86-64 machine CFG of one user function with optional exact .data jump-table map: reject any
-%% poll-free cycle or unpolled external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
-xa_acr_verify_post_ra_cfg_opts(FnName, IrList, JtblMap) ->
-    Insts = xa_norm_insts(IrList),
-    case (Insts =:= nil orelse Insts =:= []) of
+%% Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+%% An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
+xa_acr_verify_post_ra_cfg_norm(FnName, Insts, JtblMap) ->
+    Insts_1 = Insts,
+    case (Insts_1 =:= nil orelse Insts_1 =:= []) of
         true -> error(("acr-cfg: empty IR for " ++ FnName));
         false ->
-            Sr = xa_acr_cfg_split(Insts, 0, 0, nil, nil, #{}, nil),
+            Sr = xa_acr_cfg_split(Insts_1, 0, 0, nil, nil, #{}, nil),
             RawBlks = al_car(Sr),
             LblMap = al_cdr(Sr),
             RawVec = xa_air_list_to_vec(RawBlks),
@@ -1645,14 +1652,17 @@ xa_acr_verify_post_ra_cfg_opts(FnName, IrList, JtblMap) ->
                     _Jcov = xa_acr_cfg_check_jtbl_covered(RawVec, 0, Nb, HasIn, FnName),
                     Roots = xa_acr_cfg_collect_roots(RawVec, 0, Nb, HasIn, nil),
                     _E = xa_acr_cfg_check_entry_tail(Roots, #{}, SuccsV, ExtV, FnName),
-                    Rtopo = xa_acr_cfg_all_cycles(0, Nb, #{}, nil, SuccsV, FnName),
-                    Mx = xa_acr_cfg_longest_path(Rtopo, IcntV, SuccsV, #{}, 0),
+                    Mx = xa_acr_cfg_all_paths(0, Nb, nil, 0, IcntV, SuccsV, FnName, "acr-cfg: poll-free cycle detected in "),
                     case (Mx > 100000) of
                         true -> error(xa_cat4("acr-cfg: straight-line non-poll bound exceeded in ", FnName, " max=", al_str(Mx)));
                         false -> al_cons(true, Mx)
                     end
             end
     end.
+
+%% Normalize symbolic and mixed-opcode fixtures before using the numeric verifier.
+xa_acr_verify_post_ra_cfg_opts(FnName, IrList, JtblMap) ->
+    xa_acr_verify_post_ra_cfg_norm(FnName, xa_norm_insts(IrList), JtblMap).
 
 %% Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
 xa_acr_verify_post_ra_cfg(FnName, IrList) ->
@@ -2015,6 +2025,19 @@ xa_acr_selftest_pass() ->
         PtrR = al_try(fun() -> xa_acr_audit_and_rewrite_mod(PtrMod, nil, nil, true) end),
         xa_acr_st_assert((al_at(PtrR, 0) =:= err), "cycle header with raw ptr param was not rejected")
     end,
+    xa_acr_st_assert(
+        (xa_acr_cfg_all_paths(
+            0,
+            5,
+            nil,
+            0,
+            al_vec([1, 2, 4, 3, 7]),
+            al_vec([[1, 2], [3], [3], nil, nil]),
+            "decimal_diamond",
+            "acr-cfg: poll-free cycle detected in "
+        ) =:= 8),
+        "longest post-RA path did not include the longer arm and shared join"
+    ),
     xa_acr_st_expect_cfg_err(
         "poll-free-loop-after-entry",
         "mut_loop",

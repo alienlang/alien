@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 25 fns, 0 structs | 7 effectful]
+% [Alien pure view (erlang) | 26 fns, 0 structs | 7 effectful]
 -module(alien_mod).
 -export([xa_acr_c_drop_dio_epoll_forms/2, xa_acr_c_drop_dio_epoll_sigs/2, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_selftest_frame_guard/0, xa_acr_selftest_all/0]).
 
@@ -99,13 +99,13 @@ xa_acr_c_peephole(IrList, Cmod, O2P) ->
         false -> xa_peephole_for_mod(IrList, Cmod)
     end.
 
-%% Run post-RA preemption CFG verification on one user function IR list when preempt-p is truthy.
+%% Verify post-RA CFG directly on the numeric peephole output; the public entry still normalizes symbolic fixtures.
 % local
 xa_acr_c_verify_user_ir(Fname, IrList, JtblMap, PreemptP) ->
     case (PreemptP =:= nil orelse PreemptP =:= []) of
         true -> true;
         false ->
-            Vr = xa_acr_verify_post_ra_cfg_opts(Fname, IrList, JtblMap),
+            Vr = xa_acr_verify_post_ra_cfg_norm(Fname, IrList, JtblMap),
             case ((is_list(Vr) andalso Vr =/= []) andalso al_truthy(al_car(Vr))) of
                 true -> true;
                 false -> error(("acr-compile: post-RA CFG verification failed in " ++ Fname))
@@ -125,31 +125,28 @@ xa_acr_c_frame_bytes(IrList, Acc) ->
                 true -> al_car(Ins);
                 false -> -1
             end,
-            Add = case ((Op =:= 18) orelse (Op =:= 20)) of
-                true -> 8;
-                false -> case ((Op =:= 12) andalso
-                    (al_nth(1, Ins) =:= 4) andalso
-                    is_number(al_nth(2, Ins)) andalso
-                    (al_nth(2, Ins) > 0)) of
-                    true -> al_nth(2, Ins);
-                    false -> case ((Op =:= 11) andalso
-                        (al_nth(1, Ins) =:= 4) andalso
-                        is_number(al_nth(2, Ins)) andalso
-                        (al_nth(2, Ins) < 0)) of
-                        true -> (0 - al_nth(2, Ins));
-                        false -> case ((Op =:= 14) andalso
-                            (al_nth(1, Ins) =:= 4) andalso
-                            (al_nth(2, Ins) =:= 4) andalso
-                            is_number(al_nth(3, Ins)) andalso
-                            (al_nth(3, Ins) < 0)) of
-                            true -> (0 - al_nth(3, Ins));
-                            false -> case ((Op =:= 31) andalso (al_nth(1, Ins) =:= 4)) of
-                                true -> 16;
-                                false -> 0
-                            end
-                        end
-                    end
-                end
+            Add = case Op of
+                AlCase_1 when AlCase_1 =:= 18; AlCase_1 =:= 20 -> 8;
+                12 -> K = al_nth(2, Ins),
+                case ((al_nth(1, Ins) =:= 4) andalso is_number(K) andalso (K > 0)) of
+                    true -> K;
+                    false -> 0
+                end;
+                11 -> K_1 = al_nth(2, Ins),
+                case ((al_nth(1, Ins) =:= 4) andalso is_number(K_1) andalso (K_1 < 0)) of
+                    true -> (0 - K_1);
+                    false -> 0
+                end;
+                14 -> K_2 = al_nth(3, Ins),
+                case ((al_nth(1, Ins) =:= 4) andalso (al_nth(2, Ins) =:= 4) andalso is_number(K_2) andalso (K_2 < 0)) of
+                    true -> (0 - K_2);
+                    false -> 0
+                end;
+                31 -> case (al_nth(1, Ins) =:= 4) of
+                    true -> 16;
+                    false -> 0
+                end;
+                _ -> 0
             end,
             xa_acr_c_frame_bytes(al_cdr(IrList), (Acc + Add))
     end.
@@ -163,76 +160,63 @@ xa_acr_c_max_frame(Mf, IrList) ->
         false -> Mf
     end.
 
-%% Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-%% peephole-optimize, and stream into sst; returns (cmod sst max-frame-bytes).
+%% Compile and check one function before handing IR to either assembler path.
+% local
+xa_acr_c_compile_one(Afn, FnLblMap, DataMap, Cmod, O2P, PreemptP) ->
+    OldData = xa_cmod_xcmdata(Cmod),
+    Res = xa_be_x64_compile_fn(Afn, FnLblMap, DataMap, Cmod, nil),
+    case al_truthy(xa_air_err_p(Res)) of
+        true -> error(al_cdr(Res));
+        false ->
+            Payload = al_cdr(Res),
+            NewCmod = al_nth(1, Payload),
+            Opt = xa_acr_c_peephole(al_car(Payload), NewCmod, O2P),
+            JtblMap = case al_truthy(PreemptP) of
+                true -> xa_acr_extract_jtbls(xa_cmod_xcmdata(NewCmod), OldData, nil, #{});
+                false -> nil
+            end,
+            xa_acr_c_verify_user_ir(xa_air_fn_name(Afn), Opt, JtblMap, PreemptP),
+            al_cons(Opt, xa_par_reset_code(NewCmod))
+    end.
+
+%% Stream checked non-top user definitions, retaining their maximum frame claim.
 % local
 xa_acr_c_compile_user_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Sst, Mf) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> [Cmod, Sst, Mf];
         false ->
-            Afn = al_car(Funcs),
-            Fname = xa_air_fn_name(Afn),
-            OldData = xa_cmod_xcmdata(Cmod),
-            Res = xa_be_x64_compile_fn(Afn, FnLblMap, DataMap, Cmod, nil),
-            case al_truthy(xa_air_err_p(Res)) of
-                true -> error(al_cdr(Res));
-                false ->
-                    Payload = al_cdr(Res),
-                    IrList = al_nth(0, Payload),
-                    NewCmod = al_nth(1, Payload),
-                    Opt = xa_acr_c_peephole(IrList, NewCmod, O2P),
-                    JtblMap = case al_truthy(PreemptP) of
-                        true -> xa_acr_extract_jtbls(xa_cmod_xcmdata(NewCmod), OldData, nil, #{});
-                        false -> nil
-                    end,
-                    xa_acr_c_verify_user_ir(Fname, Opt, JtblMap, PreemptP),
-                    xa_acr_c_compile_user_fns(
-                        al_cdr(Funcs),
-                        FnLblMap,
-                        DataMap,
-                        xa_cmod_upd(NewCmod, ':code', nil),
-                        O2P,
-                        PreemptP,
-                        xa_stream_add_fn_ir(Opt, 4194304, Sst),
-                        xa_acr_c_max_frame(Mf, Opt)
-                    )
-            end
+            R = xa_acr_c_compile_one(al_car(Funcs), FnLblMap, DataMap, Cmod, O2P, PreemptP),
+            Ir = al_car(R),
+            xa_acr_c_compile_user_fns(
+                al_cdr(Funcs),
+                FnLblMap,
+                DataMap,
+                al_cdr(R),
+                O2P,
+                PreemptP,
+                xa_stream_add_fn_ir(Ir, 4194304, Sst),
+                xa_acr_c_max_frame(Mf, Ir)
+            )
     end.
 
-%% Compile separated top-init user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-%% and collect peepholed IR lists while accumulating interned literals in cmod; returns (cmod irs max-frame-bytes).
+%% Collect sequential top-init IR while retaining its contribution to the frame guard.
 % local
 xa_acr_c_compile_top_fns(Funcs, FnLblMap, DataMap, Cmod, O2P, PreemptP, Acc, Mf) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> [Cmod, lists:reverse(Acc), Mf];
         false ->
-            Afn = al_car(Funcs),
-            Fname = xa_air_fn_name(Afn),
-            OldData = xa_cmod_xcmdata(Cmod),
-            Res = xa_be_x64_compile_fn(Afn, FnLblMap, DataMap, Cmod, nil),
-            case al_truthy(xa_air_err_p(Res)) of
-                true -> error(al_cdr(Res));
-                false ->
-                    Payload = al_cdr(Res),
-                    IrList = al_nth(0, Payload),
-                    NewCmod = al_nth(1, Payload),
-                    Opt = xa_acr_c_peephole(IrList, NewCmod, O2P),
-                    JtblMap = case al_truthy(PreemptP) of
-                        true -> xa_acr_extract_jtbls(xa_cmod_xcmdata(NewCmod), OldData, nil, #{});
-                        false -> nil
-                    end,
-                    xa_acr_c_verify_user_ir(Fname, Opt, JtblMap, PreemptP),
-                    xa_acr_c_compile_top_fns(
-                        al_cdr(Funcs),
-                        FnLblMap,
-                        DataMap,
-                        xa_cmod_upd(NewCmod, ':code', nil),
-                        O2P,
-                        PreemptP,
-                        al_cons(Opt, Acc),
-                        xa_acr_c_max_frame(Mf, Opt)
-                    )
-            end
+            R = xa_acr_c_compile_one(al_car(Funcs), FnLblMap, DataMap, Cmod, O2P, PreemptP),
+            Ir = al_car(R),
+            xa_acr_c_compile_top_fns(
+                al_cdr(Funcs),
+                FnLblMap,
+                DataMap,
+                al_cdr(R),
+                O2P,
+                PreemptP,
+                al_cons(Ir, Acc),
+                xa_acr_c_max_frame(Mf, Ir)
+            )
     end.
 
 %% Rewrite the normalized ACR .data so the quad after (label "acr_max_frame") holds `mf`; fails closed when the
@@ -370,7 +354,9 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP) ->
             BcloRefs1 = al_nth(1, PassRes),
             FnLblMap = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(FnLblMap0)))),
             Man = xa_acr_c_full_manifest(),
-            Vr = xa_acr_validate_manifest(Man),
+            Manifest = xa_acr_prepare_manifest(Man),
+            StockRaw = al_cdr(Manifest),
+            Vr = al_car(Manifest),
             case (not al_truthy(xa_acr_ok_p(Vr))) of
                 true -> error(al_cdr(Vr));
                 false -> case (not al_null(xa_acr_man_bridge_map(Man))) of
@@ -382,7 +368,6 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP) ->
                     OptLbls = al_nth(3, Vv),
                     AsmNorm = al_nth(4, Vv),
                     DataNorm = al_nth(5, Vv),
-                    StockRaw = xa_air_rt_full_raw_and_lbl_map(),
                     MergedSigs = xa_acr_merge_map(OptSigs, al_nth(2, StockRaw)),
                     MergedLbls = xa_acr_merge_map(OptLbls, al_nth(3, StockRaw)),
                     OptFns0 = xa_air_rt_lower_routines(OptRforms, "x86-64", MergedSigs),

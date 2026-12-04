@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 90 fns, 0 structs | 30 effectful]
+// [Alien pure view (js) | 91 fns, 0 structs | 30 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -6,6 +6,7 @@
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -248,12 +249,32 @@ function acr_http__ctlByteP(b) {
   return ((al_bool((b < 32n)) && al_bool((!(b === 9n)))) || al_bool((b === 127n)));
 }
 
-/** Returns t if s[i..n) holds no control bytes other than HTAB. */
+/**
+ * Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
+ * With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
+ * adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+ */
+// local
+/** @param {bigint} w @returns {boolean} */
+function acr_http__visibleAsciiWordP(w) {
+  const high = 2155905152n;
+  return (
+    al_bool(((w & high) === 0n)) &&
+    (
+      al_bool(((al_wrap(((w | high) - 538976288n)) & high) === high)) &&
+      al_bool(((al_wrap((w + 16843009n)) & high) === 0n))
+    )
+  );
+}
+
+/** Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid). */
 // local
 /** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
 function acr_http__noCtlLoop(s, i, n) {
   if ((i >= n)) {
     return true;
+  } else if (((al_wrap((i + 4n)) <= n) && al_truthy(acr_http__visibleAsciiWordP(bytesU32At(s, i))))) {
+    return acr_http__noCtlLoop(s, al_wrap((i + 4n)), n);
   } else if (al_truthy(acr_http__ctlByteP(al_at(s, i)))) {
     return null;
   } else {
@@ -594,7 +615,11 @@ function acr_http__eqCiSliceLoop(raw, lo, target, i, n) {
 /** @param {string} raw @param {bigint} lo @param {bigint} hi @param {string} target @returns {boolean} */
 function acr_http__eqCiSliceP(raw, lo, hi, target) {
   const n = al_len(target);
-  return ((al_wrap((hi - lo)) === n) ? acr_http__eqCiSliceLoop(raw, lo, target, 0n, n) : null);
+  return (
+    (al_wrap((hi - lo)) === n)
+      ? al_or(stringEqAt(raw, lo, target), () => acr_http__eqCiSliceLoop(raw, lo, target, 0n, n))
+      : null
+  );
 }
 
 /** Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies. */
@@ -850,11 +875,8 @@ function acr_http__parseHeadersLoop(raw, pos, n, acc, dups, ndups, strict) {
       return acr_http__parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict);
     } else {
       const colon = bytesFindByte(raw, pos, 58n);
-      const b0 = al_at(raw, pos);
       if ((al_truthy(strict) &&
-        ((b0 === 32n) ||
-          (b0 === 9n) ||
-          (colon < 0n) ||
+        ((colon < 0n) ||
           (colon >= eol) ||
           (!(al_truthy(acr_http__tokenRangeP(raw, pos, colon)))) ||
           (!(al_truthy(acr_http__noCtlLoop(raw, al_wrap((colon + 1n)), eol))))))) {
@@ -862,8 +884,8 @@ function acr_http__parseHeadersLoop(raw, pos, n, acc, dups, ndups, strict) {
       } else if (((colon < 0n) || (colon >= eol))) {
         return acr_http__parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict);
       } else {
-        const klo = acr_http__trimLeftIdx(raw, pos, colon);
-        const khi = acr_http__trimRightIdx(raw, klo, colon);
+        const klo = (al_truthy(strict) ? pos : acr_http__trimLeftIdx(raw, pos, colon));
+        const khi = (al_truthy(strict) ? colon : acr_http__trimRightIdx(raw, klo, colon));
         if ((khi <= klo)) {
           return acr_http__parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict);
         } else {

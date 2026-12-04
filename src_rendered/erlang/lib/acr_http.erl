@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 90 fns, 0 structs | 30 effectful]
+% [Alien pure view (erlang) | 91 fns, 0 structs | 30 effectful]
 % effects: spawn=3
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_http_request/7, acr_http_get/3, acr_http_post/5]).
@@ -171,15 +171,29 @@ hex_digit_val(B) ->
 ctl_byte_p(B) ->
     (((B < 32) andalso (not (B =:= 9))) orelse (B =:= 127)).
 
-%% Returns t if s[i..n) holds no control bytes other than HTAB.
+%% Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
+%% With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
+%% adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+% local
+% -spec visible_ascii_word_p(integer()) -> boolean().
+visible_ascii_word_p(W) ->
+    High = 2155905152,
+    (((W band High) =:= 0) andalso
+        ((al_wrap(((W bor High) - 538976288)) band High) =:= High) andalso
+        ((al_wrap((W + 16843009)) band High) =:= 0)).
+
+%% Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid).
 % local
 % -spec no_ctl_loop(string(), integer(), integer()) -> boolean().
 no_ctl_loop(S, I, N) ->
     case (I >= N) of
         true -> true;
-        false -> case al_truthy(ctl_byte_p(al_at(S, I))) of
-            true -> nil;
-            false -> no_ctl_loop(S, al_wrap((I + 1)), N)
+        false -> case ((al_wrap((I + 4)) =< N) andalso al_truthy(visible_ascii_word_p(bytes_u32_at(S, I)))) of
+            true -> no_ctl_loop(S, al_wrap((I + 4)), N);
+            false -> case al_truthy(ctl_byte_p(al_at(S, I))) of
+                true -> nil;
+                false -> no_ctl_loop(S, al_wrap((I + 1)), N)
+            end
         end
     end.
 
@@ -378,7 +392,11 @@ eq_ci_slice_p(Raw, Lo, Hi, Target) ->
     N = al_len(Target),
     case (al_wrap((Hi - Lo)) =:= N) of
         true ->
-            eq_ci_slice_loop(Raw, Lo, Target, 0, N);
+            case string_eq_at(Raw, Lo, Target) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    eq_ci_slice_loop(Raw, Lo, Target, 0, N)
+            end;
         false -> nil
     end.
 
@@ -601,19 +619,22 @@ parse_headers_loop(Raw, Pos, N, Acc, Dups, Ndups, Strict) ->
                 true -> parse_headers_loop(Raw, NextPos, N, Acc, Dups, Ndups, Strict);
                 false ->
                     Colon = bytes_find_byte(Raw, Pos, 58),
-                    B0 = al_at(Raw, Pos),
                     case (al_truthy(Strict) andalso
-                        ((B0 =:= 32) orelse
-                            (B0 =:= 9) orelse
-                            (Colon < 0) orelse
+                        ((Colon < 0) orelse
                             (Colon >= Eol) orelse
                             (not al_truthy(token_range_p(Raw, Pos, Colon))) orelse
                             (not al_truthy(no_ctl_loop(Raw, al_wrap((Colon + 1)), Eol))))) of
                         true -> nil;
                         false -> case ((Colon < 0) orelse (Colon >= Eol)) of
                             true -> parse_headers_loop(Raw, NextPos, N, Acc, Dups, Ndups, Strict);
-                            false -> Klo = trim_left_idx(Raw, Pos, Colon),
-                            Khi = trim_right_idx(Raw, Klo, Colon),
+                            false -> Klo = case al_truthy(Strict) of
+                                true -> Pos;
+                                false -> trim_left_idx(Raw, Pos, Colon)
+                            end,
+                            Khi = case al_truthy(Strict) of
+                                true -> Colon;
+                                false -> trim_right_idx(Raw, Klo, Colon)
+                            end,
                             case (Khi =< Klo) of
                                 true -> parse_headers_loop(Raw, NextPos, N, Acc, Dups, Ndups, Strict);
                                 false ->
