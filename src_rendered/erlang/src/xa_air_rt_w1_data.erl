@@ -8043,16 +8043,20 @@ xa_air_rt_w1d_map_routines() ->
                 [i64],
                 [attrs, noguard],
                 [
-                    'let',
-                    [[oa, i64, ['-', ['val->i64', a], 2]], [ob, i64, ['-', ['val->i64', b], 2]]],
+                    'let*',
                     [
-                        tailcall,
-                        "rt_w1d_cmp_bytes",
-                        ['+', oa, 16],
-                        [load, i64, ['i64->ptr', oa], 8],
-                        ['+', ob, 16],
-                        [load, i64, ['i64->ptr', ob], 8]
-                    ]
+                        [oa, i64, ['-', ['val->i64', a], 2]],
+                        [ob, i64, ['-', ['val->i64', b], 2]],
+                        [la, i64, [load, i64, ['i64->ptr', oa], 8]],
+                        [lb, i64, [load, i64, ['i64->ptr', ob], 8]],
+                        [m, i64, ['if', ['<', la, lb], la, lb]]
+                    ],
+                    [
+                        'if',
+                        ['and', ['==', ['tc-load', sandbox], 2], ['>=', m, 64]],
+                        ['call-void', "rt_w1d_sb_charge", [shr, m, 6]]
+                    ],
+                    [tailcall, "rt_w1d_cmp_bytes", ['+', oa, 16], la, ['+', ob, 16], lb]
                 ]
             ],
             [
@@ -8806,10 +8810,62 @@ xa_air_rt_w1d_map_routines() ->
             ],
             [
                 routine,
+                "rt_w1d_key_cmp_charge",
+                [[a, val], [b, val], [ra, i64]],
+                '->',
+                nil,
+                [attrs, noguard],
+                [
+                    'let',
+                    [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]], [sh, i64, -1], [m, i64, 0]],
+                    [
+                        'if',
+                        ['and', ['==', ra, 0], ['==', ['and', wa, 7], 6], ['==', ['and', wb, 7], 6]],
+                        [
+                            'let',
+                            [[na, i64, [load, i64, ['i64->ptr', ['-', wa, 6]], 16]]],
+                            ['if', ['==', na, [load, i64, ['i64->ptr', ['-', wb, 6]], 16]], ['set!', m, [shl, na, 2]]]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['==', ra, 8],
+                        [
+                            'let',
+                            [
+                                [la, i64, [load, i64, ['i64->ptr', ['-', wa, 5]], 24]],
+                                [lb, i64, [load, i64, ['i64->ptr', ['-', wb, 5]], 24]]
+                            ],
+                            ['set!', m, ['if', ['<', la, lb], la, lb]]
+                        ]
+                    ],
+                    ['if', ['or', ['==', ra, 9], ['==', ra, 11]], ['set!', sh, 3]],
+                    ['if', ['or', ['==', ra, 12], ['==', ra, 13]], ['set!', sh, 2]],
+                    ['if', ['==', ra, 14], ['set!', sh, 0]],
+                    [
+                        'if',
+                        ['>=', sh, 0],
+                        [
+                            'let',
+                            [[na, i64, [load, i64, ['i64->ptr', ['-', wa, 5]], 8]]],
+                            ['if', ['==', na, [load, i64, ['i64->ptr', ['-', wb, 5]], 8]], ['set!', m, [shl, na, sh]]]
+                        ]
+                    ],
+                    ['if', ['>=', m, 64], ['call-void', "rt_w1d_sb_charge", [shr, m, 6]]],
+                    [ret]
+                ]
+            ],
+            [
+                routine,
                 "rt_w1d_key_cmp_atom",
                 [[a, val], [b, val], [ra, i64]],
                 '->',
                 [i64],
+                [
+                    'if',
+                    ['and', ['==', ['tc-load', sandbox], 2], ['or', ['==', ra, 0], ['>=', ra, 8]]],
+                    ['call-void', "rt_w1d_key_cmp_charge", a, b, ra]
+                ],
                 ['if', ['==', ra, 0], [tailcall, "rt_w1d_cmp_num", a, b]],
                 [
                     'if',

@@ -28,7 +28,8 @@
         (ret 0)))
 
     ;; Remove first link node pointing to peer from act.link_head (caller MUST hold act.mbox_lock).
-    (routine "rt_acr_otp_link_remove_locked" ((act i64) (peer i64)) -> ()
+    ;; Returns 1 if a link node was removed, or 0 if peer was already unlinked.
+    (routine "rt_acr_otp_link_remove_locked" ((act i64) (peer i64)) -> (i64)
       (attrs noguard)
       (let ((cur i64 (load i64 (i64->ptr act) 176))
             (prev i64 0))
@@ -41,12 +42,14 @@
                   (store i64 (i64->ptr prev) 8 nxt))
                 (call-void "rt_w2p_mon_free" cur)
                 (call-void "rt_acr_desc_release" peer)
-                (ret)))
+                (ret 1)))
             (set! prev cur)
-            (set! cur nxt)))))
+            (set! cur nxt)))
+        (ret 0)))
 
     ;; Mark a live non-main green actor with pending forced exit (act+192 = 2) and wake it if parked in recv (4).
-    ;; Never wakes ST_WAITING_IO (5), so dirty I/O workers safely complete before forced exit triggers on resume.
+    ;; A dirty-I/O park (ST_WAITING_IO, 5) still finishes its job first, but an epoll reactor wait is cancelled
+    ;; (-EINTR, once mlk is dropped since that wake takes it) so the actor reaches its exit poll promptly.
     (routine "rt_acr_otp_force_exit" ((target i64)) -> ()
       (attrs noguard)
       (let ((widx i64 (load-acq i64 (i64->ptr target) 8)))
@@ -55,11 +58,13 @@
           (if (== warr 0) (ret))
           (let ((mlk i64 (+ target 64))
                 (w i64 0)
-                (need_wake i64 0))
+                (need_wake i64 0)
+                (marked i64 0))
             (call-void "rt_spin_lock" mlk)
             (if (!= (load-acq i64 (i64->ptr target) 88) 0)
               (progn
                 (store-rel i64 (i64->ptr target) 192 2)
+                (set! marked 1)
                 (set! widx (load-acq i64 (i64->ptr target) 8))
                 (if (>= widx 0)
                   (while (== 1 1)
@@ -82,7 +87,9 @@
                           (if (< widx 0) (break)))))))))
             (call-void "rt_spin_unlock" mlk)
             (if (!= need_wake 0)
-              (sys-void futex (+ w 32) 129 1 0 0 0))))))
+              (sys-void futex (+ w 32) 129 1 0 0 0))
+            (if (!= marked 0)
+              (call-void "rt_acr_reactor_cancel_actor" target))))))
 
     ;; Zero-GC wire-encode and deliver (exit raw_pid normal|error|noproc) to dst_act.
     ;; kind: 0 = normal, 3 = noproc, otherwise error. Safe on scheduler OS stack.
@@ -224,10 +231,10 @@
                        (hi_lk i64 (+ hi 64)))
                   (call-void "rt_spin_lock" lo_lk)
                   (call-void "rt_spin_lock" hi_lk)
-                  (call-void "rt_acr_otp_link_remove_locked" self_act target)
-                  (call-void "rt_acr_otp_link_remove_locked" target self_act)
-                  (call-void "rt_spin_unlock" hi_lk)
-                  (call-void "rt_spin_unlock" lo_lk)))
+                  (let ((_r1 i64 (call "rt_acr_otp_link_remove_locked" self_act target))
+                        (_r2 i64 (call "rt_acr_otp_link_remove_locked" target self_act)))
+                    (call-void "rt_spin_unlock" hi_lk)
+                    (call-void "rt_spin_unlock" lo_lk))))
               (if (!= target 0) (call-void "rt_acr_desc_release" target))))
           (ret (true)))))
 
@@ -247,7 +254,7 @@
     ;; Forces exit on non-main targets for kill or non-trapping abnormal signals; delivers detached
     ;; (exit sender_pid reason) to trapping targets for non-kill reasons.
     (routine "rt_acr_exit_signal" ((target_pid_val val) (reason_val val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 64)
+      (call-void "rt_w1s_chk_cap" 32)
       (let ((wp i64 (val->i64 target_pid_val)))
         (if (or (!= (and wp 7) 5) (!= (and (load i64 (i64->ptr (- wp 5)) 0) 248) 72))
           (progn (call-void "rt_fatal_str" (data "acr_d_msg_not_pid")) (ret (nil))))
@@ -302,14 +309,25 @@
                       (delivered i64 0))
                   (if (!= dst 0)
                     (progn
-                      (set! delivered (call "rt_acr_deliver_msg" dst enc 0))
+                      (if (!= (load-acq i64 (i64->ptr dst) 184) 0)
+                        (set! delivered (call "rt_acr_deliver_msg" dst enc 0))
+                        (if (== is_norm 0)
+                          (if (and (== dst self_act) (>= (load-acq i64 (i64->ptr dst) 8) 0))
+                            (progn
+                              (call-void "rt_w2p_msg_free" enc)
+                              (set! enc 0)
+                              (call-void "rt_acr_desc_release" dst)
+                              (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+                              (ret (true)))
+                            (call-void "rt_acr_otp_force_exit" dst))))
                       (call-void "rt_acr_desc_release" dst)))
-                  (if (<= delivered 0) (call-void "rt_w2p_msg_free" enc))))
+                  (if (and (!= enc 0) (<= delivered 0))
+                    (call-void "rt_w2p_msg_free" enc))))
               (ret (true))))))))
 
     ;; Propagate exit signals to all actors linked to dying_act during off-stack reaping.
     ;; Unlinks peers, delivers (exit dying_pid normal|error) to trapping peers, and forces
-    ;; abnormal exit on non-trapping peers when is_err != 0.
+    ;; abnormal exit on non-trapping peers when is_err != 0 (skipping peers that already unlinked).
     (routine "rt_acr_propagate_links" ((dying_act i64) (is_err i64)) -> ()
       (attrs noguard)
       (let ((mlk i64 (+ dying_act 64))
@@ -329,14 +347,15 @@
               (call-void "rt_w2p_mon_free" cur)
               (if (and (!= peer 0) (!= peer dying_act))
                 (let ((plk i64 (+ peer 64))
+                      (removed i64 0)
                       (palive i64 0)
                       (ptrap i64 0))
                   (call-void "rt_spin_lock" plk)
-                  (call-void "rt_acr_otp_link_remove_locked" peer dying_act)
+                  (set! removed (call "rt_acr_otp_link_remove_locked" peer dying_act))
                   (set! palive (load-acq i64 (i64->ptr peer) 88))
                   (set! ptrap (load-acq i64 (i64->ptr peer) 184))
                   (call-void "rt_spin_unlock" plk)
-                  (if (!= palive 0)
+                  (if (and (!= removed 0) (!= palive 0))
                     (if (!= ptrap 0)
                       (call-void "rt_acr_otp_deliver_exit_sym" peer raw_pid (if (== is_err 0) 0 1))
                       (if (!= is_err 0)
@@ -349,7 +368,7 @@
 (def xa-acr-links-expected-sigs ()
   (list
     (list "rt_acr_otp_link_has_locked" (list "i64" "i64") (list "i64"))
-    (list "rt_acr_otp_link_remove_locked" (list "i64" "i64") nil)
+    (list "rt_acr_otp_link_remove_locked" (list "i64" "i64") (list "i64"))
     (list "rt_acr_otp_force_exit" (list "i64") nil)
     (list "rt_acr_otp_deliver_exit_sym" (list "i64" "i64" "i64") nil)
     (list "rt_acr_link" (list "val") (list "val"))

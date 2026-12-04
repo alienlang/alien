@@ -364,18 +364,20 @@
   (def- compute-rt-src-hash ((src-dir str) (asan-p bool)) -> str !fs-ro
     (let* ((entries (sys-readdir src-dir))
            (c-h-files (s/sort-strings (filter-c-h-files entries nil)))
-           (mode-tag (if asan-p "rt-v2:asan=1:-ffp-contract=off" "rt-v2:asan=0:-O3-march=native-ffp-contract=off"))
+           (mode-tag (if asan-p "rt-v2:asan=1:no-recover:-ffp-contract=off" "rt-v2:asan=0:-O3-march=native-ffp-contract=off"))
            (parts (cons mode-tag (hash-rt-sources-loop src-dir c-h-files nil))))
       (s/bytes-to-hex (sha256 (string-join parts "\n")))))
 
   ;; Tries compiling src-path into out-path with the first working compiler in ccs.
-  ;; Non-ASan builds prefer -O3 -march=native -ffp-contract=off -fno-fast-math and fall back to -O2.
+  ;; Non-ASan builds prefer -O3 -march=native -ffp-contract=off -fno-fast-math and fall back to -O2;
+  ;; ASan builds make UBSan reports fatal so a sanitizer gate cannot pass with a printed report.
   (def- try-compile-daemon ((ccs (list str)) (src-path str) (out-path str) (asan-p bool) (last-err str)) -> (pair sym any) (!exec)
     (if (null ccs)
       (cons 'err (cat "rt-build-daemon failed: " last-err))
       (let ((cc (car ccs)))
         (if asan-p
           (let* ((argv (list cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
+                             "-fno-sanitize-recover=undefined"
                              "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
                              src-path "-o" out-path "-pthread" "-ldl" "-lm"))
                  (res (sh/exec-cmd argv "")))

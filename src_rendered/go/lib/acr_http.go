@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 88 fns, 0 structs | 30 effectful]
+// [Alien pure view (go) | 90 fns, 0 structs | 30 effectful]
 // effects: spawn=3
 package acr_http
 
@@ -577,6 +577,8 @@ func internHeaderName(raw string, lo int64, hi int64) string {
 			return "connection"
 		} else if alTruthy(eqCiSliceP(raw, lo, hi, "user-agent")) {
 			return "user-agent"
+		} else if alTruthy(eqCiSliceP(raw, lo, hi, "set-cookie")) {
+			return "set-cookie"
 		} else {
 			return asciiLower(alSub(raw, lo, hi))
 		}
@@ -724,23 +726,22 @@ func dupChunksLoop(revExtras []string, acc []string) []string {
 	}
 }
 
-// Rewrites each duplicated field in acc to its first value joined with later values by ", ".
+// Rewrites each duplicated field in acc to its values joined by ", " in arrival order; Set-Cookie becomes
+// a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
 // local
-func mergeDupsLoop(acc map[string]string, dups map[string][]string, keys []string) map[string]string {
+func mergeDupsLoop[V any](acc0 map[string]V, dups map[string][]string, keys []string) map[string]V {
+	acc := func() any { if (0 == 1) { return alSym("acc") }; return acc0 }()
 	if (keys == nil) {
 		return acc
 	} else {
 		k := alHead(keys)
-		return mergeDupsLoop(
-			alPut(acc, k, bytesConcat(alCons(alGet(acc, k), dupChunksLoop(alGet(dups, k), nil)))),
-			dups,
-			alTail(keys),
-		)
+		nv := func() any { if alEqual(k, "set-cookie") { return alCons(alGet(acc, k), reverse(alGet(dups, k))) }; return bytesConcat(alCons(alGet(acc, k), dupChunksLoop(alGet(dups, k), nil))) }()
+		return mergeDupsLoop(alPut(acc, k, nv), dups, alTail(keys))
 	}
 }
 
 // Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
-// fields with ", " in arrival order (repeats are buffered newest-first in dups so joining stays linear).
+// fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
 // Strict mode (requests) returns nil on obs-fold, a missing colon, a non-token name (including
 // whitespace before the colon), or a control byte in a value; lenient mode (client responses)
 // skips lines without a colon and trims whitespace around names.
@@ -1205,50 +1206,73 @@ func sanitizeHdrStr(s string) string {
 	}
 }
 
-// Serializes a headers map into reversed "Name: Value\r\n" chunks while tracking standard header presence.
-// Returns #(chunks has-cl has-conn has-te has-host).
+// Serializes one reversed "Name: cookie" line per element of cookies (none for an empty list), because a
+// cookie's Expires attribute holds a comma and repeated Set-Cookie fields cannot be joined.
 // local
-func formatHeadersTracked[K any, U any](hdrs map[K]U, keys []K, acc []string, hasCl bool, hasConn bool, hasTe bool, hasHost bool) HdrState {
+func formatCookiesLoop[C any](ks string, cookies0 C, acc []string) []string {
+	cookies := func() any { if (0 == 1) { return alSym("cs") }; return cookies0 }()
+	if pairp(cookies) {
+		return formatCookiesLoop(
+			ks,
+			alTail(cookies),
+			alCons(alCat(ks, ": ", sanitizeHdrStr(alStr(alHead(cookies))), "\r\n"), acc),
+		)
+	} else {
+		return acc
+	}
+}
+
+// Serializes a headers map into reversed "Name: Value\r\n" chunks, one line per cookie for a Set-Cookie list,
+// and returns #(chunks has-cl has-conn has-te has-host). drop-cl / drop-te omit Content-Length /
+// Transfer-Encoding fields (names compared OWS-trimmed) of a message whose framing the caller writes itself.
+// local
+func formatHeadersTracked[K any, U any](hdrs map[K]U, keys []K, acc []string, hasCl bool, hasConn bool, hasTe bool, hasHost bool, dropCl bool, dropTe bool) HdrState {
 	if (keys == nil) {
 		return []any{acc, hasCl, hasConn, hasTe, hasHost}
 	} else {
 		k0 := alHead(keys)
 		ks := sanitizeHdrStr(alStr(k0))
-		vs := sanitizeHdrStr(alStr(alGet(hdrs, k0)))
+		v := func() any { if (0 == 1) { return alSym("v") }; return alGet(hdrs, k0) }()
 		klen := alLen(ks)
-		cl1 := alOr(
-			hasCl,
-			func() any {
-				return alAnd((klen == 14), func() any { return eqCiSliceP(ks, 0, 14, "content-length") })
-			},
-		)
-		cn1 := alOr(
-			hasConn,
-			func() any {
-				return alAnd((klen == 10), func() any { return eqCiSliceP(ks, 0, 10, "connection") })
-			},
-		)
-		te1 := alOr(
-			hasTe,
-			func() any {
-				return alAnd((klen == 17), func() any { return eqCiSliceP(ks, 0, 17, "transfer-encoding") })
-			},
-		)
-		hs1 := alOr(
-			hasHost,
-			func() any {
-				return alAnd((klen == 4), func() any { return eqCiSliceP(ks, 0, 4, "host") })
-			},
-		)
-		return formatHeadersTracked(
-			hdrs,
-			alTail(keys),
-			alCons(alCat(ks, ": ", vs, "\r\n"), acc),
-			cl1,
-			cn1,
-			te1,
-			hs1,
-		)
+		kt := trimOws(ks)
+		ktlen := alLen(kt)
+		if ((alTruthy(dropCl) && (ktlen == 14) && alTruthy(eqCiSliceP(kt, 0, 14, "content-length"))) ||
+			(alTruthy(dropTe) && (ktlen == 17) && alTruthy(eqCiSliceP(kt, 0, 17, "transfer-encoding")))) {
+			return formatHeadersTracked(hdrs, alTail(keys), acc, hasCl, hasConn, hasTe, hasHost, dropCl, dropTe)
+		} else {
+			lines := func() any { if ((klen == 10) && alTruthy(eqCiSliceP(ks, 0, 10, "set-cookie")) && ((v == nil) || pairp(v))) { return formatCookiesLoop(ks, v, acc) }; return alCons(alCat(ks, ": ", sanitizeHdrStr(alStr(v)), "\r\n"), acc) }()
+			return formatHeadersTracked(
+				hdrs,
+				alTail(keys),
+				lines,
+				alOr(
+					hasCl,
+					func() any {
+						return alAnd((klen == 14), func() any { return eqCiSliceP(ks, 0, 14, "content-length") })
+					},
+				),
+				alOr(
+					hasConn,
+					func() any {
+						return alAnd((klen == 10), func() any { return eqCiSliceP(ks, 0, 10, "connection") })
+					},
+				),
+				alOr(
+					hasTe,
+					func() any {
+						return alAnd((klen == 17), func() any { return eqCiSliceP(ks, 0, 17, "transfer-encoding") })
+					},
+				),
+				alOr(
+					hasHost,
+					func() any {
+						return alAnd((klen == 4), func() any { return eqCiSliceP(ks, 0, 4, "host") })
+					},
+				),
+				dropCl,
+				dropTe,
+			)
+		}
 	}
 }
 
@@ -1257,6 +1281,13 @@ func formatHeadersTracked[K any, U any](hdrs map[K]U, keys []K, acc []string, ha
 func statusNoBodyP[A any](status A) bool {
 	s := func() any { if (0 == 1) { return alSym("status") }; return status }()
 	return (numberp(s) && (!f64p(s)) && (((s >= 100) && (s < 200)) || (s == 204) || (s == 304)))
+}
+
+// Returns t if status is informational (1xx), which a client never takes as the final response to a request.
+// local
+func statusInterimP[A any](status A) bool {
+	s := func() any { if (0 == 1) { return alSym("status") }; return status }()
+	return (numberp(s) && (!f64p(s)) && (s >= 100) && (s < 200))
 }
 
 // Returns t if any header entry in hdrs specifies Connection containing exact token "close".
@@ -1297,7 +1328,7 @@ func respClosesConnP[V any](resp0 map[AlSym]V) bool {
 // Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. For HEAD
 // requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
 // carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
-// response.
+// response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
 // local
 // !caps: !io
 func writeHttpResponse[V any](fd int64, resp0 map[AlSym]V, keepAlive bool, timeoutMs int64, headP bool) bool {
@@ -1317,7 +1348,18 @@ func writeHttpResponse[V any](fd int64, resp0 map[AlSym]V, keepAlive bool, timeo
 		} else if ((hlen == 1) && alHas(hdrs, "content-type")) {
 			return alCat(statusLine, "content-type: ", sanitizeHdrStr(alStr(alGet(hdrs, "content-type"))), "\r\n", clLine, connHdr, body)
 		} else {
-			ft := formatHeadersTracked(hdrs, mapKeys(hdrs), []any{statusLine}, nil, nil, nil, nil)
+			keepCl := alOr(headP, func() any { return (numberp(status) && (!f64p(status)) && (status == 304)) })
+			ft := formatHeadersTracked(
+				hdrs,
+				mapKeys(hdrs),
+				[]any{statusLine},
+				nil,
+				nil,
+				nil,
+				nil,
+				(!alTruthy(keepCl)),
+				true,
+			)
 			h1 := alAt(ft, 0)
 			hasCl := alAt(ft, 1)
 			hasConn := alAt(ft, 2)
@@ -1332,23 +1374,23 @@ func writeHttpResponse[V any](fd int64, resp0 map[AlSym]V, keepAlive bool, timeo
 	return ((!(nw == nil)) && (nw == alLen(wire)))
 }
 
-// Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately.
-// Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+// Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately
+// (handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps the
+// connection alive). Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
 // !caps: !io
 func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, headers *map[K]U) map[AlSym]V {
 	rq := func() any { if (0 == 1) { return alSym("req") }; return reqOrFd }()
 	isReq := mapp(rq)
 	fd := func() any { if alTruthy(isReq) { return alGet(rq, alSym(":fd")) }; return rq }()
-	ka := func() any { if (alTruthy(isReq) && alHas(rq, alSym(":keep-alive"))) { return alGet(rq, alSym(":keep-alive")) }; return nil }()
+	ka := func() any { if (alTruthy(isReq) && alHas(rq, alSym(":keep-alive")) && (!alTruthy(statusInterimP(status)))) { return alGet(rq, alSym(":keep-alive")) }; return nil }()
 	tmo := func() any { if (alTruthy(isReq) && alHas(rq, alSym(":write-timeout-ms"))) { return alGet(rq, alSym(":write-timeout-ms")) }; return 15000 }()
 	hdrs := func() any { if mapp(headers) { return headers }; return map[any]any{} }()
 	kaEff := alAnd(ka, func() any { return (!alTruthy(headersClosesConnP(hdrs))) })
 	statusLine := formatStatusLine(status)
-	ft := formatHeadersTracked(hdrs, mapKeys(hdrs), []any{statusLine}, nil, nil, nil, nil)
+	ft := formatHeadersTracked(hdrs, mapKeys(hdrs), []any{statusLine}, nil, nil, nil, nil, true, true)
 	h1 := alAt(ft, 0)
 	hasConn := alAt(ft, 2)
-	hasTe := alAt(ft, 3)
-	h2 := func() any { if alTruthy(hasTe) { return h1 }; return alCons("transfer-encoding: chunked\r\n", h1) }()
+	h2 := alCons("transfer-encoding: chunked\r\n", h1)
 	h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(kaEff) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
 	wire := bytesConcat(reverse(alCons("\r\n", h3)))
 	nw := net.acrTcpWriteOpt(fd, wire, tmo)
@@ -1585,7 +1627,8 @@ func readHttpRequest[V any](fd int64, buf string, cfg map[AlSym]int64) []any {
 	}
 }
 
-// Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection.
+// Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection. A 1xx handler response
+// ends it, or the peer would take the answer to its next pipelined request as this one's final response.
 // local
 // !caps: (!io !actors !dyn)
 func connServeLoop[V any, W any](fd int64, buf string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64) AlSym {
@@ -1622,7 +1665,13 @@ func connServeLoop[V any, W any](fd int64, buf string, handler func(map[AlSym]V)
 					return alSym("stream-done")
 				}
 			} else if mapp(resp) {
-				ka2 := alAnd(ka, func() any { return (!alTruthy(respClosesConnP(resp))) })
+				ka2 := alAnd(
+					ka,
+					func() any {
+						return ((!(alTruthy(statusInterimP(alGet(resp, alSym(":status")))))) &&
+							(!alTruthy(respClosesConnP(resp))))
+					},
+				)
 				wok := writeHttpResponse(fd, resp, ka2, wrTmo, headP)
 				if (alTruthy(wok) && alTruthy(ka2)) {
 					return connServeLoop(fd, nextBuf, handler, cfg, alWrap((remReqs - 1)))
@@ -1835,11 +1884,35 @@ func acrHttpStop[V any](handle0 map[AlSym]V) bool {
 	return true
 }
 
-// Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
-// responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
+// Reads a final response body from buf then fd: none for HEAD/101/204/304, else chunked, Content-Length,
+// or until EOF. Returns #(ok body rest) or #(err msg "").
 // local
 // !caps: !io
-func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs int64, rem1xx int64) *map[AlSym]V {
+func readResponseBody(fd int64, method string, status int64, headers map[string]string, buf string, timeoutMs int64) []any {
+	te := func() any { if alHas(headers, "transfer-encoding") { return alGet(headers, "transfer-encoding") }; return "" }()
+	if (alEqual(method, "HEAD") || (status == 101) || (status == 204) || (status == 304)) {
+		return []any{alSym("ok"), "", buf}
+	} else if ((alLen(te) > 0) && alTruthy(strContainsCi(te, "chunked"))) {
+		return readChunkedLoop(fd, buf, 16777216, timeoutMs, 0, nil)
+	} else if alHas(headers, "content-length") {
+		cl := parseNonnegInt(alGet(headers, "content-length"))
+		if ((cl < 0) || (cl > 16777216)) {
+			return []any{alSym("err"), "invalid content-length", ""}
+		} else {
+			return readExactBody(fd, buf, cl, timeoutMs)
+		}
+	} else if (alLen(buf) > 0) {
+		return readUntilEofLoop(fd, 16777216, timeoutMs, alLen(buf), []any{buf})
+	} else {
+		return readUntilEofLoop(fd, 16777216, timeoutMs, 0, nil)
+	}
+}
+
+// Reads the final HTTP/1.1 response from buf then fd, skipping up to remaining 1xx interim responses (100,
+// 103, ...) and keeping the bytes after each; 101 is final with no body. Returns the response map or nil.
+// local
+// !caps: !io
+func readHttpResponse[V any](fd int64, method string, timeoutMs int64, buf string, remaining int64) *map[AlSym]V {
 	hr := readHeaderBlock(fd, buf, 65536, timeoutMs, 0)
 	if (!(alEq(alAt(hr, 0), alSym("ok")))) {
 		return nil
@@ -1853,92 +1926,32 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 		sl := parseStatusLine(sline)
 		if (!(alEq(alAt(sl, 0), alSym("ok")))) {
 			return nil
+		} else if ((alAt(sl, 2) < 200) && (!(alAt(sl, 2) == 101))) {
+			if (remaining > 0) {
+				return readHttpResponse(fd, method, timeoutMs, rest0, alWrap((remaining - 1)))
+			} else {
+				panic("non-exhaustive")
+			}
 		} else {
-			version := alAt(sl, 1)
 			status := alAt(sl, 2)
-			reason := alAt(sl, 3)
 			headers0 := parseHeadersLoop(hdrBlock, hdrStart, hblen, map[any]any{}, map[any]any{}, 0, nil)
 			headers := func() any { if (headers0 == nil) { return map[any]any{} }; return headers0 }()
-			te := func() any { if alHas(headers, "transfer-encoding") { return alGet(headers, "transfer-encoding") }; return "" }()
-			hasCl := alHas(headers, "content-length")
-			isInterim := ((status >= 100) && (status < 200) && (!(status == 101)))
-			noBody := (alEqual(method, "HEAD") || (status == 101) || (status == 204) || (status == 304))
-			if alTruthy(isInterim) {
-				if (rem1xx <= 0) {
-					return nil
-				} else {
-					return readHttpResponseLoop(fd, rest0, method, timeoutMs, alWrap((rem1xx - 1)))
-				}
-			} else if alTruthy(noBody) {
+			br := readResponseBody(fd, method, status, headers, rest0, timeoutMs)
+			if alEq(alAt(br, 0), alSym("ok")) {
 				return hrec(
 					map[any]any{
 						alSym(":status"): status,
-						alSym(":reason"): reason,
-						alSym(":version"): version,
+						alSym(":reason"): alAt(sl, 3),
+						alSym(":version"): alAt(sl, 1),
 						alSym(":headers"): headers,
-						alSym(":body"): "",
+						alSym(":body"): alAt(br, 1),
 					},
 				)
-			} else if ((alLen(te) > 0) && alTruthy(strContainsCi(te, "chunked"))) {
-				br := readChunkedLoop(fd, rest0, 16777216, timeoutMs, 0, nil)
-				if (!(alEq(alAt(br, 0), alSym("ok")))) {
-					return nil
-				} else {
-					return hrec(
-						map[any]any{
-							alSym(":status"): status,
-							alSym(":reason"): reason,
-							alSym(":version"): version,
-							alSym(":headers"): headers,
-							alSym(":body"): alAt(br, 1),
-						},
-					)
-				}
-			} else if alTruthy(hasCl) {
-				cl := parseNonnegInt(alGet(headers, "content-length"))
-				if ((cl < 0) || (cl > 16777216)) {
-					return nil
-				} else {
-					br := readExactBody(fd, rest0, cl, timeoutMs)
-					if (!(alEq(alAt(br, 0), alSym("ok")))) {
-						return nil
-					} else {
-						return hrec(
-							map[any]any{
-								alSym(":status"): status,
-								alSym(":reason"): reason,
-								alSym(":version"): version,
-								alSym(":headers"): headers,
-								alSym(":body"): alAt(br, 1),
-							},
-						)
-					}
-				}
 			} else {
-				br := func() any { if (alLen(rest0) > 0) { return readUntilEofLoop(fd, 16777216, timeoutMs, alLen(rest0), []any{rest0}) }; return readUntilEofLoop(fd, 16777216, timeoutMs, 0, nil) }()
-				if (!(alEq(alAt(br, 0), alSym("ok")))) {
-					return nil
-				} else {
-					return hrec(
-						map[any]any{
-							alSym(":status"): status,
-							alSym(":reason"): reason,
-							alSym(":version"): version,
-							alSym(":headers"): headers,
-							alSym(":body"): alAt(br, 1),
-						},
-					)
-				}
+				panic("non-exhaustive")
 			}
 		}
 	}
-}
-
-// Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
-// local
-// !caps: !io
-func readHttpResponse[V any](fd int64, method string, timeoutMs int64) *map[AlSym]V {
-	return readHttpResponseLoop(fd, "", method, timeoutMs, 16)
 }
 
 // Validates the request target and performs the request for acr-http-request, returning the response or nil.
@@ -1978,7 +1991,7 @@ func acrHttpSendRequest[K any, U any, V any](host string, port int64, method str
 		hdrs := func() any { if mapp(headers) { return headers }; return map[any]any{} }()
 		reqBody := func() any { if stringp(body) { return body }; return "" }()
 		reqLine := alCat(method, " ", reqPath, " HTTP/1.1\r\n")
-		ft := formatHeadersTracked(hdrs, mapKeys(hdrs), []any{reqLine}, nil, nil, nil, nil)
+		ft := formatHeadersTracked(hdrs, mapKeys(hdrs), []any{reqLine}, nil, nil, nil, nil, true, nil)
 		h1 := alAt(ft, 0)
 		hasCl := alAt(ft, 1)
 		hasConn := alAt(ft, 2)
@@ -2002,7 +2015,7 @@ func acrHttpSendRequest[K any, U any, V any](host string, port int64, method str
 			net.acrTcpClose(fd)
 			return nil
 		} else {
-			resp := readHttpResponse(fd, method, timeoutMs)
+			resp := readHttpResponse(fd, method, timeoutMs, "", 16)
 			net.acrTcpClose(fd)
 			return resp
 		}

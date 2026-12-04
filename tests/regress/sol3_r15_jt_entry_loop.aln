@@ -1,0 +1,32 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Self-tail-recursive loops whose null-test join loops back to the function entry (sol-3 R15, rev-2 R21 CRIT-1).
+;; Jump threading must not bypass such a join while its value is used past the taken successor: the call enters the
+;; entry block with no CFG edge, so the entry dominates every use however few loop edges reach it. The exact AIR-level
+;; reproducer (a `br` straight back to the entry) is xa-air-opt-selftest's jt-entry-other-not-threaded; these keep
+;; the source-level loops correct in every mode.
+(def r15-walk (x y)
+  (let ((v (if (pairp x) (car x) nil)))
+    (if (null v)
+      (if (pairp y) (list v y) (list y v))
+      (r15-walk v y))))
+
+;; Counts a list's tail length through a cdr join; the result branch uses the joined value after a second test.
+(def r15-count (x n)
+  (let ((v (if (pairp x) (cdr x) nil)))
+    (cond
+      ((null v) (if (fx> n 2) (list 'long n v) (list 'short n v)))
+      (t (r15-count v (fx+ n 1))))))
+
+;; Searches a key; the not-found branch reports the joined value only after testing the key.
+(def r15-find (x k)
+  (let ((v (if (pairp x) x nil)))
+    (cond
+      ((null v) (if (null k) 'nok (list 'missing k v)))
+      ((eq (car v) k) (list 'found k (cdr v)))
+      (t (r15-find (cdr v) k)))))
+
+;; Runs each loop on inputs that end it on both arms of its null test.
+(def main ()
+  (list (r15-walk '((((nil)))) 1) (r15-walk 5 '(2)) (r15-walk '(7) 3)
+    (r15-count '(1 2 3 4) 0) (r15-count '(1) 0) (r15-count 9 0)
+    (r15-find '(a b c) 'b) (r15-find '(a b) 'z) (r15-find nil nil)))

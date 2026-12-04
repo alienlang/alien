@@ -1,0 +1,65 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Cascades of joins left with one live predecessor (sol-3 R15, rev-2 R21 HIGH-1). Each stage's join keeps a single
+;; live edge only once the previous stage's type test folds, so a single AIR-H refold round left the later tests
+;; unfolded and AIR-L rejected their header loads on a statically known pair (--acr on x86-64 and AArch64,
+;; --emit-air-l). Fact propagation now drops edges whose branch it folded, and refold repeats while a round folds a
+;; branch, so every stage folds; r15-worker is the exact two-stage reproducer.
+(def r15-worker (x y z)
+  (let ((v1 (if x nil (cons x x))))
+    (if (null v1)
+      0
+      (let ((v2 (if (i64-vecp v1) y (cons v1 z))))
+        (cond
+          ((i64-vecp v2) 1)
+          ((pairp v2) (car v2))
+          (t 3))))))
+
+;; Six stages, each joining y with a fresh pair on the previous stage's i64-vecp test.
+(def r15-casc6 (x y z)
+  (let ((v0 (if x nil (cons x x))))
+    (if (null v0)
+      0
+      (let* ((v1 (if (i64-vecp v0) y (cons v0 z)))
+             (v2 (if (i64-vecp v1) y (cons v1 z)))
+             (v3 (if (f64-vecp v2) y (cons v2 z)))
+             (v4 (if (mapp v3) y (cons v3 z)))
+             (v5 (if (vecp v4) y (cons v4 z)))
+             (v6 (if (stringp v5) y (cons v5 z))))
+        (list (i64-vecp v6) (mapp v6) (vecp v6) (cdr v6) (cdr (car (car (car (car (car v6)))))))))))
+
+;; Stages decided by null tests on joins that already hold only pairs.
+(def r15-null-stages (x y)
+  (let ((a (if x nil (cons x y))))
+    (if (null a)
+      'none
+      (let* ((b (if (null a) y (cons a a)))
+             (c (if (null b) y (cons b x))))
+        (list (pairp c) (i64-vecp c) (mapp c) (cdr (car (car c))))))))
+
+;; A join of a vector and a pair narrowed to the pair by a decided vecp test, then dispatched on its kind.
+(def r15-mixed-kinds (x)
+  (let ((v (if (pairp x) (cons x 1) nil)))
+    (if (null v) 'none
+      (let ((w (if (vecp v) (vec 1) (cons v v))))
+        (cond
+          ((vecp w) 'vec)
+          ((mapp w) 'map)
+          ((pairp w) (cdr (car w)))
+          (t 'other))))))
+
+;; The cascade inside a self-tail-recursive loop: every iteration rebuilds the same two-stage chain.
+(def r15-loop-casc (n acc)
+  (if (fx<= n 0)
+    acc
+    (let ((v1 (if (fx> n 100) nil (cons n acc))))
+      (if (null v1) acc
+        (let ((v2 (if (i64-vecp v1) acc (cons v1 n))))
+          (r15-loop-casc (fx- n 1) (if (pairp v2) (fx+ (cdr (car v2)) (cdr v2)) -1)))))))
+
+;; Runs every cascade on a nil and a non-nil input.
+(def main ()
+  (list (r15-worker nil 1 2) (r15-worker 5 6 7)
+    (r15-casc6 nil 1 2) (r15-casc6 'a 1 2)
+    (r15-null-stages nil 3) (r15-null-stages 'k 3)
+    (r15-mixed-kinds '(9)) (r15-mixed-kinds 4)
+    (r15-loop-casc 5 0)))

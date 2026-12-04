@@ -538,40 +538,82 @@
                    (list '* (list '* 0.5 x) 'gl_erfc))))
       (t (error (cat "cuda_ops: unsupported unary op: " (str op))))))
 
-  ;; Builds an Alien-S-GPU expression computing pow(a, b) for f32 or f64 with zero and negative-base handling.
+  ;; Builds an Alien-S-GPU expression computing pow(a, b) for f32 or f64 with the IEEE-754 / C99
+  ;; Annex F special cases of math_pure pow: NaN operands, signed zeros, infinities, and negative bases.
   (def- pow-expr ((dt sym) (a sym) (b sym)) -> any
-    (let ((pos-pow
-            (if (eq dt 'f32)
-              (list 'exp2-approx (list '* b (list 'log2-approx a)))
-              (exp-expr 'f64 (list '* b (log-expr 'f64 a)))))
-          (abs-pow
-            (if (eq dt 'f32)
-              (list 'exp2-approx (list '* b (list 'log2-approx (list 'abs a))))
-              (exp-expr 'f64 (list '* b (log-expr 'f64 (list 'abs a)))))))
-      (list 'let (list (list 'pw_out dt 0.0))
+    (let* ((pos-pow
+             (if (eq dt 'f32)
+               (list 'exp2-approx (list '* b (list 'log2-approx a)))
+               (exp-expr 'f64 (list '* b (log-expr 'f64 a)))))
+           (abs-pow
+             (if (eq dt 'f32)
+               (list 'exp2-approx (list '* b (list 'log2-approx (list 'abs a))))
+               (exp-expr 'f64 (list '* b (log-expr 'f64 (list 'abs a))))))
+           ;; Every finite |b| at or above 2^24 (f32) / 2^53 (f64) is an even integer.
+           (int-lim (if (eq dt 'f32) 16777216.0 9007199254740992.0))
+           ;; Classifies b without casting NaN or out-of-range values (which would raise a cast fault).
+           (classify-b
+             (list 'if (list '< 'pw_ab int-lim)
+                   (list 'let (list (list 'pw_bi 'i64 (list 'cast 'i64 b)))
+                         (list 'if (list '= (list 'cast dt 'pw_bi) b)
+                               '(progn
+                                  (set! pw_isint 1)
+                                  (if (!= (bit-and pw_bi (cast i64 1)) (cast i64 0))
+                                    (set! pw_odd 1)))))
+                   (list 'if (list '>= 'pw_ab int-lim) '(set! pw_isint 1))))
+           ;; pow(+-0, b): +-inf for b < 0, +-0 for b > 0, negative only for -0 with odd integer b.
+           (zero-base
+             (list 'let (list (list 'pw_negodd 'i32 (list 'if (list '< (list '/ 1.0 a) 0.0) 'pw_odd 0)))
+                   (list 'if (list '< b 0.0)
+                         '(if (= pw_negodd 1) (set! pw_out (neg pw_inf)) (set! pw_out pw_inf))
+                         '(if (= pw_negodd 1) (set! pw_out (neg 0.0)) (set! pw_out 0.0)))))
+           ;; pow(-1, b): 1 for b = +-inf, +-1 for integer b, NaN otherwise.
+           (neg-one-base
+             '(if (= pw_ab pw_inf)
+                (set! pw_out 1.0)
+                (if (= pw_isint 1)
+                  (if (= pw_odd 1) (set! pw_out -1.0) (set! pw_out 1.0))
+                  (set! pw_out (/ 0.0 0.0)))))
+           ;; pow(a < 0, +-inf) depends only on whether |a| exceeds 1.
+           (inf-exp
+             (list 'if (list '> (list 'abs a) 1.0)
+                   (list 'if (list '> b 0.0) '(set! pw_out pw_inf) '(set! pw_out 0.0))
+                   (list 'if (list '> b 0.0) '(set! pw_out 0.0) '(set! pw_out pw_inf))))
+           ;; pow(-inf, b) for finite b, then negative finite bases (integer b only).
+           (neg-base
+             (list 'if (list '= a '(neg pw_inf))
+                   (list 'if (list '> b 0.0)
+                         '(if (= pw_odd 1) (set! pw_out (neg pw_inf)) (set! pw_out pw_inf))
+                         '(if (= pw_odd 1) (set! pw_out (neg 0.0)) (set! pw_out 0.0)))
+                   (list 'if '(= pw_isint 1)
+                         (list 'let (list (list 'pw_mag dt abs-pow))
+                               '(if (= pw_odd 1)
+                                  (set! pw_out (neg pw_mag))
+                                  (set! pw_out pw_mag)))
+                         '(set! pw_out (/ 0.0 0.0))))))
+      (list 'let (list (list 'pw_out dt 0.0)
+                       (list 'pw_ab dt (list 'abs b))
+                       (list 'pw_inf dt '(/ 1.0 0.0))
+                       '(pw_isint i32 0)
+                       '(pw_odd i32 0))
+            classify-b
             (list 'if (list '= b 0.0)
                   '(set! pw_out 1.0)
                   (list 'if (list '= a 1.0)
                         '(set! pw_out 1.0)
-                        (list 'if (list '> a 0.0)
-                              (list 'set! 'pw_out pos-pow)
-                              (list 'if (list '= a 0.0)
-                                    (list 'if (list '> b 0.0)
-                                          '(set! pw_out 0.0)
-                                          (list 'if (list '< b 0.0)
-                                                '(set! pw_out (/ 1.0 0.0))
-                                                '(set! pw_out (/ 0.0 0.0))))
-                                    (list 'if (list '< a 0.0)
-                                          (list 'if (list 'and (list '>= b -1073741824.0) (list '<= b 1073741824.0))
-                                                (list 'let (list (list 'pw_bi 'i32 (list 'cast 'i32 b)))
-                                                      (list 'if (list '= (list 'cast dt 'pw_bi) b)
-                                                            (list 'let (list (list 'pw_mag dt abs-pow))
-                                                                  '(if (!= (bit-and pw_bi 1) 0)
-                                                                     (set! pw_out (neg pw_mag))
-                                                                     (set! pw_out pw_mag)))
-                                                            '(set! pw_out (/ 0.0 0.0))))
-                                                '(set! pw_out (/ 0.0 0.0)))
-                                          '(set! pw_out (/ 0.0 0.0)))))))
+                        (list 'if (list 'not (list '= a a))
+                              (list 'set! 'pw_out a)
+                              (list 'if (list 'not (list '= b b))
+                                    (list 'set! 'pw_out b)
+                                    (list 'if (list '> a 0.0)
+                                          (list 'set! 'pw_out pos-pow)
+                                          (list 'if (list '= a 0.0)
+                                                zero-base
+                                                (list 'if (list '= a -1.0)
+                                                      neg-one-base
+                                                      (list 'if '(= pw_ab pw_inf)
+                                                            inf-exp
+                                                            neg-base))))))))
             'pw_out)))
 
   ;; ---------------------------------------------------------------------------

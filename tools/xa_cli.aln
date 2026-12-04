@@ -3145,7 +3145,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                           "mode=$(/usr/bin/stat -c %a -- \"$parent\"); "
                           "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; "
                           "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; "
-                          "mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; [ \"$(stat -c %u:%a -- \"$directory\")\" = \"$me:700\" ]; "
+                          "mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; _ua=$(stat -c %u:%a -- \"$directory\"); { [ \"$_ua\" = \"$me:700\" ] || [ \"$_ua\" = \"$me:2700\" ]; }; "
                           "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; "
                           "digest=$(sha256sum < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; "
                           "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(stat -c %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; "
