@@ -36,10 +36,10 @@
     (error (cat "t29 FAIL (nil): " label))
     val))
 
-;; Extract raw TCP fd from an opaque TLSConnection using struct pattern match.
+;; Extract raw TCP fd from an opaque TLSConnection using struct pattern match (all 11 fields, fd first).
 (def- tls-raw-fd ((conn tls/TLSConnection)) -> i64
   (match conn
-    ((tls/TLSConnection fd _ _ _ _ _ _ _) fd)))
+    ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd)))
 
 ;; Convert nibble 0..15 to lowercase ASCII hex character.
 (def- hex-nibble ((d i64)) -> str

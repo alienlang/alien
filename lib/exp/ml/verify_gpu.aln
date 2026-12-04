@@ -81,7 +81,8 @@
   (def smem-addr-in-bounds-p ((idx i64) (count i64)) -> i64
     (requires (>= count 0))
     (ensures (and (>= result 0) (<= result 1)
-                  (or (= result 0) (and (>= idx 0) (< idx count)))))
+                  (or (= result 0) (and (>= idx 0) (< idx count)))
+                  (or (= result 1) (or (< idx 0) (>= idx count)))))
     (if (and (>= idx 0) (< idx count)) 1 0))
 
   ;; Compute a provably in-bounds shared-memory byte offset for 1-, 2-, 4-, or 8-byte elements.
@@ -113,7 +114,8 @@
     (ensures (and (>= result 0) (<= result 31)))
     (mod (/ byte-addr 4) 32))
 
-  ;; Map an element index and element width (1, 2, 4, or 8 bytes) to its 32-bank index in [0, 31].
+  ;; Compute the first bank touched by an element of width 1, 2, 4, or 8 bytes.
+  ;; An 8-byte element also touches the next bank; this is not a full access-footprint model.
   (def warp-bank-elem ((elem-idx i64) (elem-bytes i64)) -> i64
     (requires (and (>= elem-idx 0) (<= elem-idx 1048576)
                    (or (= elem-bytes 1) (= elem-bytes 2)

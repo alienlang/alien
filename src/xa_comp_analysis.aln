@@ -1482,6 +1482,8 @@
                  (error "Type error: Type ? expects 1 type argument, got 0"))
                 ((equal s "tuple")
                  (error "Type error: tuple expects at least 1 type argument"))
+                ((and (null intarg) (equal s "values"))
+                 (error "Type error: invalid type expression values"))
                 ((or (equal s "values")
                    (equal s "struct")
                    (equal s "data")
@@ -5365,44 +5367,72 @@
 (def xa-qq-one-arg-p (tl)
   (and (pairp tl) (null (cdr tl))))
 
+;; Converts a raw vector into a list of its elements for quasiquote lowering.
+(def xa-qq-vec-to-list (v i acc)
+  (if (< i 0)
+    acc
+    (xa-qq-vec-to-list v (- i 1) (cons (vec-ref v i) acc))))
+
+;; Explicit-stack quasiquote element walker for `__xa_vec_lit` templates; handles depth-0 `,@` splicing
+;; element-by-element without misinterpreting tail sublists as dotted unquote/quasiquote forms.
+(def xa-qq-vec-eval (elems depth kstk)
+  (if (null elems)
+    (xa-qq-cont nil kstk)
+    (let ((el (car elems))
+          (rest (cdr elems)))
+      (if (and (equal depth 0)
+               (pairp el)
+               (symbolp (car el))
+               (equal (string-downcase (str (car el))) "unquote-splicing"))
+        (if (null (xa-qq-one-arg-p (cdr el)))
+          (error "Malformed unquote-splicing: expects 1 argument")
+          (xa-qq-vec-eval rest 0 (cons (list 2 (nth 1 el)) kstk)))
+        (xa-qq-eval el depth (cons (list 5 rest depth) kstk))))))
+
 ;; Explicit-stack quasiquote compiler tracking nesting depth and lowering `,`, `,@`, and `__xa_vec_lit` templates.
 (def xa-qq-eval (form depth kstk)
-  (if (null (pairp form))
-    (let ((lit (if (or (null form) (eq form t) (numberp form) (stringp form))
-                 form
-                 (list 'quote form))))
-      (xa-qq-cont lit kstk))
-    (let* ((hd (car form))
-           (tl (cdr form)))
-      (cond
-        ((and (equal depth 0) (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
-         (xa-qq-eval tl depth (cons (list 4 nil) kstk)))
-        ((and (symbolp hd) (equal (string-downcase (str hd)) "unquote"))
-         (cond
-           ((null (xa-qq-one-arg-p tl))
-            (error "Malformed unquote: expects 1 argument"))
-           ((equal depth 0) (xa-qq-cont (car tl) kstk))
-           (t (xa-qq-eval (car tl) (- depth 1) (cons (list 3 'unquote) kstk)))))
-        ((and (symbolp hd) (equal (string-downcase (str hd)) "unquote-splicing"))
-         (cond
-           ((null (xa-qq-one-arg-p tl))
-            (error "Malformed unquote-splicing: expects 1 argument"))
-           ((equal depth 0)
-            (error "unquote-splicing (,@) only valid inside list quasiquote"))
-           (t
-            (xa-qq-eval (car tl) (- depth 1) (cons (list 3 'unquote-splicing) kstk)))))
-        ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote"))
-         (if (null (xa-qq-one-arg-p tl))
-           (error "Malformed quasiquote: expects 1 argument")
-           (xa-qq-eval (car tl) (+ depth 1) (cons (list 3 'quasiquote) kstk))))
-        ((and (equal depth 0)
-              (pairp hd)
-              (symbolp (car hd))
-              (equal (string-downcase (str (car hd))) "unquote-splicing"))
-         (if (null (xa-qq-one-arg-p (cdr hd)))
-           (error "Malformed unquote-splicing: expects 1 argument")
-           (xa-qq-eval tl 0 (cons (list 2 (nth 1 hd)) kstk))))
-        (t (xa-qq-eval hd depth (cons (list 0 tl depth) kstk)))))))
+  (cond
+    ((vecp form)
+     (xa-qq-vec-eval (xa-qq-vec-to-list form (- (vec-len form) 1) nil) depth (cons (list 4 nil) kstk)))
+    ((null (pairp form))
+     (let ((lit (if (or (null form) (eq form t) (numberp form) (stringp form))
+                  form
+                  (list 'quote form))))
+       (xa-qq-cont lit kstk)))
+    (t
+     (let* ((hd (car form))
+            (tl (cdr form)))
+       (cond
+         ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
+          (if (null (xa-proper-list-p tl))
+            (error "Malformed vector literal")
+            (xa-qq-vec-eval tl depth (cons (list 4 nil) kstk))))
+         ((and (symbolp hd) (equal (string-downcase (str hd)) "unquote"))
+          (cond
+            ((null (xa-qq-one-arg-p tl))
+             (error "Malformed unquote: expects 1 argument"))
+            ((equal depth 0) (xa-qq-cont (car tl) kstk))
+            (t (xa-qq-eval (car tl) (- depth 1) (cons (list 3 'unquote) kstk)))))
+         ((and (symbolp hd) (equal (string-downcase (str hd)) "unquote-splicing"))
+          (cond
+            ((null (xa-qq-one-arg-p tl))
+             (error "Malformed unquote-splicing: expects 1 argument"))
+            ((equal depth 0)
+             (error "unquote-splicing (,@) only valid inside list quasiquote"))
+            (t
+             (xa-qq-eval (car tl) (- depth 1) (cons (list 3 'unquote-splicing) kstk)))))
+         ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote"))
+          (if (null (xa-qq-one-arg-p tl))
+            (error "Malformed quasiquote: expects 1 argument")
+            (xa-qq-eval (car tl) (+ depth 1) (cons (list 3 'quasiquote) kstk))))
+         ((and (equal depth 0)
+               (pairp hd)
+               (symbolp (car hd))
+               (equal (string-downcase (str (car hd))) "unquote-splicing"))
+          (if (null (xa-qq-one-arg-p (cdr hd)))
+            (error "Malformed unquote-splicing: expects 1 argument")
+            (xa-qq-eval tl 0 (cons (list 2 (nth 1 hd)) kstk))))
+         (t (xa-qq-eval hd depth (cons (list 0 tl depth) kstk))))))))
 
 ;; Continuation handler for `xa-qq-eval` assembling folded cons/list/append trees, splice checks, and vector builds.
 (def xa-qq-cont (val kstk)
@@ -5424,6 +5454,8 @@
                        (cons '__xa_vec_lit (xa-qq-const-val val))
                        (list 'apply 'vec val))))
            (xa-qq-cont vres rem)))
+        ((equal kind 5)
+         (xa-qq-vec-eval (nth 1 fr) (nth 2 fr) (cons (list 1 val) rem)))
         (t
          (xa-qq-cont (xa-qq-mk-cons (list 'quote (nth 1 fr)) (xa-qq-mk-cons val nil)) rem))))))
 
@@ -6345,6 +6377,13 @@
        (let ((_dup (xa-chk-dup-form hn args)))
          (xa-chk-internal-form-b hd hn args istop rem allow-stash))))))
 
+;; Pushes each element of a quasiquoted vector's element list onto a `(expr . depth)` worklist.
+(def xa-chk-push-qq-list (xs d stk)
+  (cond
+    ((null xs) stk)
+    ((pairp xs) (xa-chk-push-qq-list (cdr xs) d (cons (cons (car xs) d) stk)))
+    (t (cons (cons xs d) stk))))
+
 ;; Extracts depth-0 `,` and `,@` unquoted expressions from a `quasiquote` template onto the top-level-tagged
 ;; check stack.
 (def xa-chk-push-qq-unq (stk out)
@@ -6359,6 +6398,8 @@
         (let ((hd (car e))
               (tl (cdr e)))
           (cond
+            ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
+             (xa-chk-push-qq-unq (xa-chk-push-qq-list tl d rem) out))
             ((and (symbolp hd)
                   (or (equal (string-downcase (str hd)) "unquote")
                       (equal (string-downcase (str hd)) "unquote-splicing"))
@@ -6385,6 +6426,8 @@
         (let ((hd (car e))
               (tl (cdr e)))
           (cond
+            ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
+             (xa-chk-push-qq-unq-raw (xa-chk-push-qq-list tl d rem) out))
             ((and (symbolp hd)
                   (or (equal (string-downcase (str hd)) "unquote")
                       (equal (string-downcase (str hd)) "unquote-splicing"))
@@ -6634,6 +6677,26 @@
       (error "Sandbox AST node limit exceeded")
       nn)))
 
+;; Walks a quasiquoted `__xa_vec_lit` element list under sandbox quotas, queueing depth-0 `,@` splices as code
+;; and other elements individually without treating tail sublists as dotted unquote/quasiquote forms.
+(def xa-sb-check-qq-vec (xs d qqd qstk astk nodes qcnt)
+  (cond
+    ((> qcnt 4096) (error "Sandbox quoted literal too large"))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
+    ((null xs) (xa-sb-check-qq-loop qstk astk nodes qcnt))
+    ((null (pairp xs)) (error "Malformed vector literal"))
+    (t
+     (let ((el (car xs))
+           (rest (cdr xs)))
+       (if (and (equal qqd 0)
+                (pairp el)
+                (symbolp (car el))
+                (equal (string-downcase (str (car el))) "unquote-splicing"))
+         (if (null (xa-qq-one-arg-p (cdr el)))
+           (error "Sandbox improper list in code position")
+           (xa-sb-check-qq-vec rest d qqd qstk (cons (cons (nth 1 el) (+ d 1)) astk) (+ nodes 2) (+ qcnt 1)))
+         (xa-sb-check-qq-vec rest d qqd (cons (list el (+ d 1) qqd) qstk) astk (+ nodes 1) (+ qcnt 1)))))))
+
 ;; Sandbox AST quota validator for `quasiquote` templates that bounds literal nodes while queueing depth-0 unquotes.
 (def xa-sb-check-qq-loop (qstk astk nodes qcnt)
   (cond
@@ -6655,7 +6718,7 @@
                 (tl (cdr val)))
             (cond
               ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
-               (xa-sb-check-qq-loop (cons (list tl d qqd) rem) astk (+ nodes 1) (+ qcnt 1)))
+               (xa-sb-check-qq-vec tl d qqd rem astk (+ nodes 1) (+ qcnt 1)))
               ((and (symbolp hd) (equal (string-downcase (str hd)) "unquote"))
                (cond
                  ((null (xa-qq-one-arg-p tl))
@@ -7283,14 +7346,34 @@
   (let ((_ok (xa-pure-id-chk-loop ps)))
     ps))
 
-;; Post-alias-expansion twin of the `!` check in `xa-pure-id-chk-loop` for `bind`/`mv-let` binders, so a binder typed
-;; through `(type UV (!vec i64))` is rejected at every optimization level (and on every target) with the same message.
+;; Post-alias-expansion twin of the `!` check in `xa-pure-id-chk-loop` for `lambda`/`bind`/`mv-let` binders, so a binder
+;; typed through `(type UV (!vec i64))` is rejected at every optimization level (and on every target) with the same message.
 (def xa-chk-binder-uniq-loop (ps)
   (cond
     ((null (pairp ps)) t)
     ((and (pairp (car ps)) (pairp (cdr (car ps))) (xa-type-is-unique-p (nth 1 (car ps))))
      (error "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)"))
     (t (xa-chk-binder-uniq-loop (cdr ps)))))
+
+;; Post-alias-expansion check rejecting `(values ...)` annotations on `lambda`/`bind`/`mv-let` binders even under
+;; `--no-typecheck`.
+(def xa-chk-binder-not-values-loop (ps)
+  (cond
+    ((null (pairp ps)) t)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))))
+     (let ((_ok (xa-chk-not-values-type (nth 1 (car ps)))))
+       (xa-chk-binder-not-values-loop (cdr ps))))
+    (t (xa-chk-binder-not-values-loop (cdr ps)))))
+
+;; Post-alias-expansion validation for `lambda` headers: rejects `!` unique parameter or return annotations and
+;; `(values ...)` parameter annotations uniformly across optimization levels and `--no-typecheck`.
+(def xa-chk-lam-hdr-types (lh)
+  (let* ((ps (nth 0 lh))
+         (_uq (xa-chk-binder-uniq-loop ps))
+         (_nv (xa-chk-binder-not-values-loop ps)))
+    (if (and (nth 2 lh) (xa-lam-ret-has-uniq-p (nth 3 lh)))
+      (error "Type error: uniqueness annotation ! is not supported in lambda/bind")
+      t)))
 
 ;; Entry point verifying that all user forms obey Alien's pure-functional syntax subset (`--pure`).
 (def xa-check-pure-syntax (forms)
@@ -8219,6 +8302,8 @@
         (let ((hd (car q))
               (tl (cdr q)))
           (cond
+            ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
+             (xa-mfl-qq-loop (xa-chk-push-qq-list tl depth rem) fl fv acc))
             ((and (symbolp hd)
                   (or (equal (string-downcase (str hd)) "unquote")
                       (equal (string-downcase (str hd)) "unquote-splicing"))
@@ -8916,6 +9001,13 @@
 (def xa-mod-tpl-root (form mlex env)
   (xa-mtp-expr form (xa-mtp-def-names (list form) nil) mlex env))
 
+;; Element-by-element quasiquote rewriter for `__xa_vec_lit` bodies so literal `unquote`/`quasiquote` symbols
+;; inside vectors never hijack the tail spine.
+(def xa-mod-rw-qq-vec (xs depth lex env kstk)
+  (if (null (pairp xs))
+    (xa-mod-rw-qq-cont xs lex env kstk)
+    (xa-mod-rw-qq-eval (car xs) depth lex env (cons (list 3 (cdr xs) depth) kstk))))
+
 ;; Explicit-stack quasiquote rewriter for non-template data: leaves template structure untouched and
 ;; qualifies depth-0 unquotes.
 (def xa-mod-rw-qq-eval (form depth lex env kstk)
@@ -8924,6 +9016,8 @@
     (let* ((hd (car form))
            (tl (cdr form)))
       (cond
+        ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
+         (xa-mod-rw-qq-vec tl depth lex env (cons (list 1 hd) kstk)))
         ((and (symbolp hd)
               (or (equal (string-downcase (str hd)) "unquote")
                   (equal (string-downcase (str hd)) "unquote-splicing"))
@@ -8947,6 +9041,7 @@
       (cond
         ((equal kind 0) (xa-mod-rw-qq-eval (nth 1 fr) (nth 2 fr) lex env (cons (list 1 val) rem)))
         ((equal kind 1) (xa-mod-rw-qq-cont (cons (nth 1 fr) val) lex env rem))
+        ((equal kind 3) (xa-mod-rw-qq-vec (nth 1 fr) (nth 2 fr) lex env (cons (list 1 val) rem)))
         (t (xa-mod-rw-qq-cont (list (nth 1 fr) val) lex env rem))))))
 
 ;; macro-time code (a defmacro body, a macro-time helper copy) calls a flowing module helper through its
@@ -11593,17 +11688,21 @@
     (cons acc vals)
     (xa-nvl-pop-n (- n 1) (cdr vals) (cons (car vals) acc))))
 
-;; Normalizes an f64 atom: stays bare inside quotes, errors as a `case` key, and wraps in `(quote <f64>)` in code.
+;; Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
+;; and wraps in `(quote <f64>)` in code.
 (def xa-nvl-f64-atom (kind x)
   (cond
-    ((equal kind 4) x)
+    ((or (equal kind 4) (>= kind 10)) x)
     ((equal kind 6)
      (error "Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)"))
     (t (list 'quote x))))
 
-;; Chooses element visit mode for a raw vector literal (`6` inside `case` keys so floats error, `4` otherwise).
+;; Chooses element visit mode for a raw vector literal (`6` inside `case` keys, same depth inside quasiquote, `4` otherwise).
 (def xa-nvl-vec-mode (kind)
-  (if (equal kind 6) kind 4))
+  (cond
+    ((equal kind 6) kind)
+    ((>= kind 10) kind)
+    (t 4)))
 
 ;; visit modes of (kid0 kid1 kid2+) for a list visited with `kind` whose head symbol is hn
 (def xa-nvl-modes (kind hn)
@@ -11612,24 +11711,59 @@
     ((equal kind 6) (list 6 6 6))
     ((equal kind 5) (list 6 1 1))
     ((equal hn "quote") (list 1 4 4))
+    ((equal hn "quasiquote") (list 1 10 10))
     ((equal hn "case") (list 1 1 5))
     ((equal hn "__xa_vec_lit") (list 4 4 4))
     (t (list 1 1 1))))
 
+;; Schedules child normalization for a cons pair inside a quasiquote template (kind >= 10), keeping
+;; `__xa_vec_lit` elements at `kind`, stepping depth on 1-arg `unquote`/`unquote-splicing`/`quasiquote`,
+;; and walking ordinary pairs cons-by-cons so dotted tails and tail unquotes normalize accurately.
+(def xa-nvl-visit-qq-pair (kind x stk vals)
+  (let* ((hd (car x))
+         (tl (cdr x))
+         (hn (if (symbolp hd) (string-downcase (str hd)) "")))
+    (cond
+      ((equal hn "__xa_vec_lit")
+       (let* ((n (xa-nvl-list-len x 0))
+              (dtl (xa-nvl-list-tail x))
+              (stk1 (if (not (null dtl))
+                      (cons (cons kind dtl) (cons (cons 7 n) stk))
+                      (cons (cons 2 (cons n nil)) stk))))
+         (xa-nvl-loop
+           (xa-nvl-pk3 (xa-nvl-rev-kids x nil) (- n 1) kind kind kind stk1)
+           vals)))
+      ((and (or (equal hn "unquote") (equal hn "unquote-splicing"))
+            (pairp tl) (null (cdr tl)))
+       (let ((nk (if (equal kind 10) 1 (- kind 1))))
+         (xa-nvl-loop
+           (cons (cons 1 hd) (cons (cons nk (car tl)) (cons (cons 2 (cons 2 nil)) stk)))
+           vals)))
+      ((and (equal hn "quasiquote") (pairp tl) (null (cdr tl)))
+       (xa-nvl-loop
+         (cons (cons 1 hd) (cons (cons (+ kind 1) (car tl)) (cons (cons 2 (cons 2 nil)) stk)))
+         vals))
+      (t
+       (xa-nvl-loop
+         (cons (cons kind hd) (cons (cons kind tl) (cons (cons 8 nil) stk)))
+         vals)))))
+
 ;; Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails.
 (def xa-nvl-visit-pair (kind x stk vals)
-  (let* ((n (xa-nvl-list-len x 0))
-         (tl (xa-nvl-list-tail x))
-         (hn (if (symbolp (car x)) (string-downcase (str (car x))) ""))
-         (md (xa-nvl-modes kind hn))
-         (stk1 (if (and (not (null tl))
-                        (or (equal kind 4)
-                            (and (equal kind 6) (f64p tl))))
-                 (cons (cons (nth 2 md) tl) (cons (cons 7 n) stk))
-                 (cons (cons 2 (cons n tl)) stk))))
-    (xa-nvl-loop
-      (xa-nvl-pk3 (xa-nvl-rev-kids x nil) (- n 1) (car md) (nth 1 md) (nth 2 md) stk1)
-      vals)))
+  (if (>= kind 10)
+    (xa-nvl-visit-qq-pair kind x stk vals)
+    (let* ((n (xa-nvl-list-len x 0))
+           (tl (xa-nvl-list-tail x))
+           (hn (if (symbolp (car x)) (string-downcase (str (car x))) ""))
+           (md (xa-nvl-modes kind hn))
+           (stk1 (if (and (not (null tl))
+                          (or (equal kind 4)
+                              (and (equal kind 6) (f64p tl))))
+                   (cons (cons (nth 2 md) tl) (cons (cons 7 n) stk))
+                   (cons (cons 2 (cons n tl)) stk))))
+      (xa-nvl-loop
+        (xa-nvl-pk3 (xa-nvl-rev-kids x nil) (- n 1) (car md) (nth 1 md) (nth 2 md) stk1)
+        vals))))
 
 ;; Dispatches literal normalization on pairs, raw vectors (to `__xa_vec_lit`), f64 atoms, and pass-through atoms.
 (def xa-nvl-visit (kind x stk vals)
@@ -11659,6 +11793,8 @@
         ((equal kind 7)
          (let ((pr (xa-nvl-pop-n x (cdr vals) (car vals))))
            (xa-nvl-loop (cdr stk) (cons (car pr) (cdr pr)))))
+        ((equal kind 8)
+         (xa-nvl-loop (cdr stk) (cons (cons (car (cdr vals)) (car vals)) (cdr (cdr vals)))))
         (t (xa-nvl-visit kind x (cdr stk) vals))))))
 
 ;; Entry point normalizing raw vector and f64 literals per top-level form only when `xa-nvl-has-vec` detects them.
@@ -13427,14 +13563,17 @@
         (cons t (list "io" "fs-ro" "fs" "net" "exec" "actors" "try"))
         (cons t (xa-caps-drop-jit (cdr cspec) nil))))))
 
-;; Caps value of the defmacro expander's scratch sandbox compile: the runtime and `xa-parse-caps-spec` read a vector as
-;; "none", and no user-facing sandbox entry passes one (CLI drivers and the eval daemon only pass caps strings).
-(def xa-macro-scratch-caps ()
-  (vec 'xa-macro-scratch))
+;; Private zero-arg sentinel function whose closure identity authenticates internal macro-scratch sandbox compiles.
+(def xa-macro-scratch-token () nil)
 
-;; Recognizes `xa-macro-scratch-caps` (a 1-slot vector holding the `'xa-macro-scratch` marker symbol).
+;; Caps value of the defmacro expander's scratch sandbox compile: the runtime and `xa-parse-caps-spec` read a vector as
+;; "none", and slot 0 holds the compiler-private `xa-macro-scratch-token` closure, which user code cannot forge.
+(def xa-macro-scratch-caps ()
+  (vec xa-macro-scratch-token))
+
+;; Recognizes `xa-macro-scratch-caps` by compiler-private closure identity (`eq` to `xa-macro-scratch-token`).
 (def xa-macro-scratch-caps-p (caps)
-  (and (vecp caps) (fx= (len caps) 1) (eq (vec-ref caps 0) 'xa-macro-scratch)))
+  (and (vecp caps) (fx= (len caps) 1) (eq (vec-ref caps 0) xa-macro-scratch-token)))
 
 ;; Extracts bound variable symbols from `let` bindings for lexical shadowing during static capability checking.
 (def xa-cap-let-names (bnds acc)
@@ -17482,13 +17621,84 @@
             (cons (xa-gtyp-resolve-eval tp (car dyn2) nil) dyn2))))
       (cons wide dyn1))))
 
-;; Non-constant-index `vec-set`/`put` on a tuple: `(t . dyn')` when the value fits every slot type (so no slot is
-;; retyped), else `(nil . dyn)`; an unknown (`any`) value never fits a typed slot (as in `xa-gtyp-eval-vecset-struct`),
-;; and the caller then widens the result to `(vec any)`, which never re-enters a tuple.
+;; Explicit-stack strict-fit check for variable-index tuple updates: ensures `tval` does not rely on gradual `any` or
+;; unparameterized container wildcards (`vec`, `list`, `fn`, `(vec any)`, etc.) to satisfy a more specific slot type.
+(def xa-gtyp-slot-strict-fit-p (stk subst)
+  (if (null stk)
+    t
+    (let* ((pr (car stk))
+           (rem (cdr stk))
+           (a (xa-gtyp-deref (car pr) subst))
+           (b (xa-gtyp-deref (cdr pr) subst)))
+      (cond
+        ((or (null b) (equal b "__err__") (equal a "__err__"))
+         (xa-gtyp-slot-strict-fit-p rem subst))
+        ((null a) nil)
+        ((and (pairp a) (equal (car a) "uv"))
+         (xa-gtyp-slot-strict-fit-p rem subst))
+        ((and (pairp b) (equal (car b) "uv"))
+         (xa-gtyp-slot-strict-fit-p rem subst))
+        ((and (pairp a) (equal (car a) "u"))
+         (xa-gtyp-slot-strict-fit-p (cons (cons (nth 1 a) b) (cons (cons (nth 2 a) b) rem)) subst))
+        ((and (pairp b) (equal (car b) "u"))
+         (xa-gtyp-slot-strict-fit-p (cons (cons a (nth 1 b)) (cons (cons a (nth 2 b)) rem)) subst))
+        ((and (pairp b) (equal (car b) "?"))
+         (cond
+           ((equal a "nil") (xa-gtyp-slot-strict-fit-p rem subst))
+           ((and (pairp a) (equal (car a) "?"))
+            (xa-gtyp-slot-strict-fit-p (cons (cons (nth 1 a) (nth 1 b)) rem) subst))
+           (t (xa-gtyp-slot-strict-fit-p (cons (cons a (nth 1 b)) rem) subst))))
+        ((and (pairp a) (equal (car a) "?")) nil)
+        ((and (stringp a) (pairp b) (or (equal (car b) "g") (equal (car b) "m") (equal (car b) "fn")))
+         (cond
+           ((and (equal a "nil") (equal (car b) "g") (equal (nth 1 b) "list"))
+            (xa-gtyp-slot-strict-fit-p rem subst))
+           ((and (xa-typ-is-struct-p a) (equal (car b) "g") (equal (nth 1 b) "vec")
+                 (equal (xa-list-len (nth 2 b)) 1) (null (xa-gtyp-deref (car (nth 2 b)) subst)))
+            (xa-gtyp-slot-strict-fit-p rem subst))
+           (t nil)))
+        ((and (pairp a) (equal (car a) "h") (pairp b) (equal (car b) "g"))
+         (cond
+           ((and (equal (nth 1 a) "vec") (equal (nth 1 b) "tuple"))
+            (let ((lits (xa-nth-safe 2 a))
+                  (es (nth 2 b)))
+              (if (and (pairp lits) (equal (xa-list-len lits) (xa-list-len es)))
+                (xa-gtyp-slot-strict-fit-p (xa-gtyp-push-pairs lits es rem) subst)
+                nil)))
+           ((and (equal (nth 1 a) (nth 1 b)) (equal (xa-list-len (nth 2 b)) 1)
+                 (null (xa-gtyp-deref (car (nth 2 b)) subst)))
+            (xa-gtyp-slot-strict-fit-p rem subst))
+           (t nil)))
+        ((and (pairp a) (equal (car a) "fn") (pairp b) (equal (car b) "fn"))
+         (if (equal (xa-list-len (nth 1 a)) (xa-list-len (nth 1 b)))
+           (xa-gtyp-slot-strict-fit-p (cons (cons (nth 2 a) (nth 2 b)) (xa-gtyp-push-pairs (nth 1 b) (nth 1 a) rem)) subst)
+           nil))
+        ((and (pairp a) (pairp b) (or (equal (car a) "g") (equal (car a) "m")) (or (equal (car b) "g") (equal (car b) "m")))
+         (cond
+           ((and (equal (nth 1 a) (nth 1 b)) (equal (xa-list-len (nth 2 a)) (xa-list-len (nth 2 b))))
+            (xa-gtyp-slot-strict-fit-p (xa-gtyp-push-pairs (nth 2 a) (nth 2 b) rem) subst))
+           ((and (equal (nth 1 a) "vec") (equal (nth 1 b) "tuple"))
+            (let ((lits (xa-nth-safe 3 a))
+                  (es (nth 2 b)))
+              (if (and (pairp lits) (equal (xa-list-len lits) (xa-list-len es)))
+                (xa-gtyp-slot-strict-fit-p (xa-gtyp-push-pairs lits es rem) subst)
+                nil)))
+           ((and (equal (nth 1 a) "tuple") (equal (nth 1 b) "vec") (equal (xa-list-len (nth 2 b)) 1))
+            (xa-gtyp-slot-strict-fit-p (xa-gtyp-push-all-to-one (nth 2 a) (car (nth 2 b)) rem) subst))
+           ((and (equal (nth 1 a) "pair") (equal (xa-list-len (nth 2 a)) 2)
+                 (equal (nth 1 b) "list") (equal (xa-list-len (nth 2 b)) 1))
+            (xa-gtyp-slot-strict-fit-p
+              (cons (cons (nth 0 (nth 2 a)) (nth 0 (nth 2 b))) (cons (cons (nth 1 (nth 2 a)) b) rem))
+              subst))
+           (t nil)))
+        (t (xa-gtyp-slot-strict-fit-p rem subst))))))
+
+;; Non-constant-index `vec-set`/`put` on a tuple: `(t . dyn')` when the value strictly fits every slot type without
+;; gradual wildcard downcasting (so no slot can be silently retyped), else `(nil . dyn)` to widen to `(vec any)`.
 (def xa-gtyp-fits-all-slots (ts tval dyn)
   (cond
     ((null ts) (cons t dyn))
-    ((and (null (xa-gtyp-deref tval (car dyn))) (not (null (xa-gtyp-deref (car ts) (car dyn)))))
+    ((null (xa-gtyp-slot-strict-fit-p (list (cons tval (car ts))) (car dyn)))
      (cons nil dyn))
     (t
      (let ((ur (xa-gtyp-compat-one tval (car ts) dyn)))
@@ -18834,22 +19044,10 @@
 (def xa-gtyp-unwrap-poly (vt)
   (if (and (pairp vt) (equal (car vt) "p")) (nth 2 vt) vt))
 
-;; Scans arguments to an effect-polymorphic callee inside a lambda body, propagating effects from args matching `cdecl`.
-(def xa-gtyp-lam-eff-poly-args (args idx eps cdecl shad env state rem mask evs)
-  (if (null args)
-    (list rem mask evs)
-    (let ((a (car args))
-          (pe (xa-fncap-eff-param-at idx eps)))
-      (if (and (not (null pe)) (xa-fncap-any-in-list-p (nth 2 pe) cdecl))
-        (let ((r (xa-gtyp-lam-eff-ho-arg a shad env state rem mask evs)))
-          (if (null r)
-            nil
-            (xa-gtyp-lam-eff-poly-args (cdr args) (+ idx 1) eps cdecl shad env state (nth 0 r) (nth 1 r) (nth 2 r))))
-        (xa-gtyp-lam-eff-poly-args (cdr args) (+ idx 1) eps cdecl shad env state (cons (cons a shad) rem) mask evs)))))
-
 ;; Analyzes a callable argument executed by a higher-order form (`xa-try`, `spawn`, `pmap*`, `pfold`, `__xa_future`,
-;; `__xa_par_run`, `funcall`/`apply`, or an effect-poly call) inside a lambda body, returning `(list nstk nmask nevs)` or `nil` if dynamic.
-(def xa-gtyp-lam-eff-ho-arg (targ shad env state rem mask evs)
+;; `__xa_par_run`, `funcall`/`apply`, or an effect-polymorphic callee) inside a lambda body, returning
+;; `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown.
+(def xa-gtyp-lam-eff-ho-arg (targ shad env state subst rem mask evs)
   (cond
     ((xa-fncap-is-inline-lam-p targ)
      (let* ((lh (xa-parse-lambda-hdr (cdr targ)))
@@ -18860,13 +19058,16 @@
        (cond
          ((xa-sb-has-p tn shad) nil)
          ((not (null (xa-avl-get tn (car env))))
-          (let ((vt (xa-gtyp-unwrap-poly (cdr (xa-avl-get tn (car env))))))
+          (let ((vt (xa-gtyp-deref (xa-gtyp-unwrap-poly (cdr (xa-avl-get tn (car env)))) subst)))
             (if (and (pairp vt) (equal (car vt) "fn") (not (null (xa-gtyp-fn-eff vt))))
               (let ((ve (xa-gtyp-fn-eff vt)))
-                (list rem (fxor mask (nth 1 ve)) (xa-fncap-union-caps (nth 2 ve) evs)))
+                (if (xa-gtyp-evars-has-euv-p (nth 2 ve))
+                  nil
+                  (list rem (fxor mask (nth 1 ve)) (xa-fncap-union-caps (nth 2 ve) evs))))
               nil)))
          ((xa-sb-has-p tn (vec-ref state 1))
-          (if (not (null (xa-sb-get-val (cat " ?fneffdecl:" tn) (vec-ref state 3))))
+          (if (or (not (null (xa-sb-get-val (cat " ?fneffdecl:" tn) (vec-ref state 3))))
+                  (not (null (xa-fncap-callee-eff-params tn (vec-ref state 3)))))
             nil
             (let ((fe (xa-gtyp-fn-cap-eff tn (vec-ref state 3))))
               (if (null fe) nil (list rem (fxor mask (nth 1 fe)) evs)))))
@@ -18880,17 +19081,251 @@
          (t nil))))
     (t nil)))
 
+;; Explicit-stack predicate testing whether any nested `(fn ... eff)` inside a raw type mentions an effect var in `efdecl`.
+(def xa-gtyp-rawt-has-evar-p (stk efdecl)
+  (if (null stk)
+    nil
+    (let ((t0 (car stk))
+          (rem (cdr stk)))
+      (if (and (pairp t0) (xa-proper-list-p t0) (symbolp (car t0)))
+        (let ((hs (string-downcase (str (car t0))))
+              (as (cdr t0)))
+          (cond
+            ((and (equal hs "fn") (equal (xa-list-len as) 3) (xa-proper-list-p (nth 0 as)))
+             (let ((pe (xa-parse-fn-type-eff (nth 2 as) nil nil)))
+               (if (and (not (null pe)) (xa-fncap-any-in-list-p (nth 2 pe) efdecl))
+                 t
+                 (xa-gtyp-rawt-has-evar-p (cons (nth 1 as) (xa-rev-prepend (nth 0 as) rem)) efdecl))))
+            ((and (equal hs "fn") (equal (xa-list-len as) 2) (xa-proper-list-p (nth 0 as)))
+             (xa-gtyp-rawt-has-evar-p (cons (nth 1 as) (xa-rev-prepend (nth 0 as) rem)) efdecl))
+            (t (xa-gtyp-rawt-has-evar-p (xa-rev-prepend as rem) efdecl))))
+        (xa-gtyp-rawt-has-evar-p rem efdecl)))))
+
+;; Verifies that every declared effect variable in `efdecl` occurs somewhere inside callee raw parameter types `rawps`.
+(def xa-gtyp-rawps-cover-efdecl-p (efdecl rawps)
+  (cond
+    ((null efdecl) t)
+    ((xa-gtyp-rawt-has-evar-p rawps (list (car efdecl)))
+     (xa-gtyp-rawps-cover-efdecl-p (cdr efdecl) rawps))
+    (t nil)))
+
+;; Pushes `(rawp . elem)` pairs for every element of `xs` onto a poly-arg matching worklist `stk`.
+(def xa-gtyp-lam-eff-push-one-to-all (rawp xs stk)
+  (if (null xs)
+    stk
+    (xa-gtyp-lam-eff-push-one-to-all rawp (cdr xs) (cons (cons rawp (car xs)) stk))))
+
+;; Pushes all non-tail expressions of a non-empty `progn` onto `rem`, returning `(last-expr . new-rem)`.
+(def xa-gtyp-lam-eff-push-progn (xs shad rem)
+  (if (null (cdr xs))
+    (cons (car xs) rem)
+    (xa-gtyp-lam-eff-push-progn (cdr xs) shad (cons (cons (car xs) shad) rem))))
+
+;; Explicit-stack folder extracting `(mask . evs)` contributed to `efdecl` from `(raw-param-type . var-type)` pairs for
+;; local variables passed to top-level or nested (`?`, `list`, `vec`, `pair`, `tuple`, etc.) effect-polymorphic params.
+(def xa-gtyp-lam-eff-ty-fold (stk efdecl subst mask evs)
+  (if (null stk)
+    (cons mask evs)
+    (let* ((pr (car stk))
+           (rem (cdr stk))
+           (rawp (car pr))
+           (vt (xa-gtyp-deref (xa-gtyp-unwrap-poly (cdr pr)) subst)))
+      (cond
+        ((not (xa-gtyp-rawt-has-evar-p (list rawp) efdecl))
+         (xa-gtyp-lam-eff-ty-fold rem efdecl subst mask evs))
+        ((and (pairp vt) (equal (car vt) "u"))
+         (xa-gtyp-lam-eff-ty-fold (cons (cons rawp (nth 1 vt)) (cons (cons rawp (nth 2 vt)) rem)) efdecl subst mask evs))
+        ((not (and (pairp rawp) (xa-proper-list-p rawp) (symbolp (car rawp)))) nil)
+        (t
+         (let* ((hs0 (string-downcase (str (car rawp))))
+                (hs (if (and (> (len hs0) 1) (equal (at hs0 0) 33)) (sub hs0 1 (len hs0)) hs0))
+                (as (cdr rawp)))
+           (cond
+             ((and (equal hs "fn") (equal (xa-list-len as) 3) (xa-proper-list-p (nth 0 as)))
+              (if (not (and (pairp vt) (equal (car vt) "fn")))
+                nil
+                (let* ((pe (xa-parse-fn-type-eff (nth 2 as) nil nil))
+                       (has-out (and (not (null pe)) (xa-fncap-any-in-list-p (nth 2 pe) efdecl)))
+                       (has-in (xa-gtyp-rawt-has-evar-p (cons (nth 1 as) (nth 0 as)) efdecl))
+                       (ve (xa-gtyp-fn-eff vt)))
+                  (if (and has-out (or (null ve) (xa-gtyp-evars-has-euv-p (nth 2 ve))))
+                    nil
+                    (let ((m1 (if has-out (fxor mask (nth 1 ve)) mask))
+                          (e1 (if has-out (xa-fncap-union-caps (nth 2 ve) evs) evs)))
+                      (if has-in
+                        (if (not (equal (xa-list-len (nth 0 as)) (xa-list-len (nth 1 vt))))
+                          nil
+                          (xa-gtyp-lam-eff-ty-fold
+                            (cons (cons (nth 1 as) (nth 2 vt)) (xa-gtyp-push-type-pairs (nth 0 as) (nth 1 vt) rem))
+                            efdecl subst m1 e1))
+                        (xa-gtyp-lam-eff-ty-fold rem efdecl subst m1 e1)))))))
+             ((and (equal hs "fn") (equal (xa-list-len as) 2) (xa-proper-list-p (nth 0 as)))
+              (if (and (pairp vt) (equal (car vt) "fn") (equal (xa-list-len (nth 0 as)) (xa-list-len (nth 1 vt))))
+                (xa-gtyp-lam-eff-ty-fold
+                  (cons (cons (nth 1 as) (nth 2 vt)) (xa-gtyp-push-type-pairs (nth 0 as) (nth 1 vt) rem))
+                  efdecl subst mask evs)
+                nil))
+             ((and (equal hs "?") (equal (xa-list-len as) 1))
+              (cond
+                ((equal vt "nil") (xa-gtyp-lam-eff-ty-fold rem efdecl subst mask evs))
+                ((and (pairp vt) (equal (car vt) "?"))
+                 (xa-gtyp-lam-eff-ty-fold (cons (cons (car as) (nth 1 vt)) rem) efdecl subst mask evs))
+                (t (xa-gtyp-lam-eff-ty-fold (cons (cons (car as) vt) rem) efdecl subst mask evs))))
+             ((and (equal hs "list") (equal (xa-list-len as) 1) (equal vt "nil"))
+              (xa-gtyp-lam-eff-ty-fold rem efdecl subst mask evs))
+             ((and (equal hs "list") (equal (xa-list-len as) 1)
+                   (pairp vt) (equal (car vt) "g") (equal (nth 1 vt) "pair") (equal (xa-list-len (nth 2 vt)) 2))
+              (xa-gtyp-lam-eff-ty-fold
+                (cons (cons (car as) (nth 0 (nth 2 vt))) (cons (cons rawp (nth 1 (nth 2 vt))) rem))
+                efdecl subst mask evs))
+             ((and (equal hs "vec") (equal (xa-list-len as) 1)
+                   (pairp vt) (equal (car vt) "g") (equal (nth 1 vt) "tuple"))
+              (xa-gtyp-lam-eff-ty-fold (xa-gtyp-lam-eff-push-one-to-all (car as) (nth 2 vt) rem) efdecl subst mask evs))
+             ((and (equal hs "tuple")
+                   (pairp vt) (equal (car vt) "g") (equal (nth 1 vt) "vec")
+                   (pairp (xa-nth-safe 3 vt)) (equal (xa-list-len (nth 3 vt)) (xa-list-len as)))
+              (xa-gtyp-lam-eff-ty-fold (xa-gtyp-push-type-pairs as (nth 3 vt) rem) efdecl subst mask evs))
+             ((and (pairp vt) (equal (car vt) "h") (pairp (xa-nth-safe 2 vt)))
+              (cond
+                ((and (equal hs (nth 1 vt)) (equal (xa-list-len as) 1))
+                 (xa-gtyp-lam-eff-ty-fold (xa-gtyp-lam-eff-push-one-to-all (car as) (nth 2 vt) rem) efdecl subst mask evs))
+                ((and (equal hs "tuple") (equal (nth 1 vt) "vec") (equal (xa-list-len as) (xa-list-len (nth 2 vt))))
+                 (xa-gtyp-lam-eff-ty-fold (xa-gtyp-push-type-pairs as (nth 2 vt) rem) efdecl subst mask evs))
+                (t nil)))
+             ((and (pairp vt) (or (equal (car vt) "g") (equal (car vt) "m"))
+                   (equal (nth 1 vt) hs) (equal (xa-list-len (nth 2 vt)) (xa-list-len as)))
+              (xa-gtyp-lam-eff-ty-fold (xa-gtyp-push-type-pairs as (nth 2 vt) rem) efdecl subst mask evs))
+             (t nil))))))))
+
+;; Explicit-stack worker matching call arguments against effect-polymorphic raw parameter types (including nested
+;; `(? (fn ... !e))`, `(list (fn ... !e))`, `(vec ...)`, `(pair ...)`, `(tuple ...)`, and typed local vars).
+(def xa-gtyp-lam-eff-poly-work (stk efdecl shad env state subst rem mask evs)
+  (if (null stk)
+    (list rem mask evs)
+    (let* ((pr (car stk))
+           (srem (cdr stk))
+           (rawp (car pr))
+           (arg (cdr pr)))
+      (cond
+        ((not (xa-gtyp-rawt-has-evar-p (list rawp) efdecl))
+         (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst (cons (cons arg shad) rem) mask evs))
+        ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg))
+              (equal (str (car arg)) "if") (equal (xa-list-len (cdr arg)) 3))
+         (xa-gtyp-lam-eff-poly-work
+           (cons (cons rawp (nth 2 arg)) (cons (cons rawp (nth 3 arg)) srem))
+           efdecl shad env state subst (cons (cons (nth 1 arg) shad) rem) mask evs))
+        ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg))
+              (equal (str (car arg)) "progn") (pairp (cdr arg)))
+         (let ((pgr (xa-gtyp-lam-eff-push-progn (cdr arg) shad rem)))
+           (xa-gtyp-lam-eff-poly-work (cons (cons rawp (car pgr)) srem) efdecl shad env state subst (cdr pgr) mask evs)))
+        ((not (and (pairp rawp) (xa-proper-list-p rawp) (symbolp (car rawp)))) nil)
+        (t
+         (let* ((hs0 (string-downcase (str (car rawp))))
+                (hs (if (and (> (len hs0) 1) (equal (at hs0 0) 33)) (sub hs0 1 (len hs0)) hs0))
+                (as (cdr rawp))
+                (lhit (if (and (symbolp arg) (not (null arg)) (null (xa-sb-has-p (str arg) shad)))
+                        (xa-avl-get (str arg) (car env))
+                        nil)))
+           (cond
+             ((and (equal hs "fn") (equal (xa-list-len as) 3) (xa-proper-list-p (nth 0 as)))
+              (if (xa-gtyp-rawt-has-evar-p (cons (nth 1 as) (nth 0 as)) efdecl)
+                (if (null lhit)
+                  nil
+                  (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                    (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))
+                (let ((r (xa-gtyp-lam-eff-ho-arg arg shad env state subst rem mask evs)))
+                  (if (null r) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst (nth 0 r) (nth 1 r) (nth 2 r))))))
+             ((and (equal hs "?") (equal (xa-list-len as) 1))
+              (cond
+                ((or (null arg) (equal arg '(quote nil)))
+                 (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem mask evs))
+                ((not (null lhit))
+                 (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                   (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))
+                (t (xa-gtyp-lam-eff-poly-work (cons (cons (car as) arg) srem) efdecl shad env state subst rem mask evs))))
+             ((and (equal hs "list") (equal (xa-list-len as) 1))
+              (cond
+                ((or (null arg) (equal arg '(quote nil)))
+                 (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem mask evs))
+                ((not (null lhit))
+                 (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                   (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))
+                ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg)))
+                 (let* ((ahn (str (car arg)))
+                        (abn (xa-bi-name ahn)))
+                   (cond
+                     ((or (xa-sb-has-p ahn shad) (xa-sb-has-p ahn (vec-ref state 1))) nil)
+                     ((equal abn "list")
+                      (xa-gtyp-lam-eff-poly-work (xa-gtyp-lam-eff-push-one-to-all (car as) (cdr arg) srem)
+                        efdecl shad env state subst rem mask evs))
+                     ((and (equal abn "cons") (equal (xa-list-len (cdr arg)) 2))
+                      (xa-gtyp-lam-eff-poly-work
+                        (cons (cons (car as) (nth 1 arg)) (cons (cons rawp (nth 2 arg)) srem))
+                        efdecl shad env state subst rem mask evs))
+                     (t nil))))
+                (t nil)))
+             ((and (equal hs "vec") (equal (xa-list-len as) 1))
+              (cond
+                ((not (null lhit))
+                 (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                   (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))
+                ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg)))
+                 (let* ((ahn (str (car arg)))
+                        (abn (xa-bi-name ahn)))
+                   (if (and (null (xa-sb-has-p ahn shad)) (null (xa-sb-has-p ahn (vec-ref state 1))) (equal abn "vec"))
+                     (xa-gtyp-lam-eff-poly-work (xa-gtyp-lam-eff-push-one-to-all (car as) (cdr arg) srem)
+                       efdecl shad env state subst rem mask evs)
+                     nil)))
+                (t nil)))
+             ((and (equal hs "pair") (equal (xa-list-len as) 2))
+              (cond
+                ((not (null lhit))
+                 (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                   (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))
+                ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg)) (equal (xa-list-len (cdr arg)) 2))
+                 (let* ((ahn (str (car arg)))
+                        (abn (xa-bi-name ahn)))
+                   (if (and (null (xa-sb-has-p ahn shad)) (null (xa-sb-has-p ahn (vec-ref state 1))) (equal abn "cons"))
+                     (xa-gtyp-lam-eff-poly-work
+                       (cons (cons (nth 0 as) (nth 1 arg)) (cons (cons (nth 1 as) (nth 2 arg)) srem))
+                       efdecl shad env state subst rem mask evs)
+                     nil)))
+                (t nil)))
+             ((equal hs "tuple")
+              (cond
+                ((not (null lhit))
+                 (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                   (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))
+                ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg)) (equal (xa-list-len (cdr arg)) (xa-list-len as)))
+                 (let* ((ahn (str (car arg)))
+                        (abn (xa-bi-name ahn)))
+                   (if (and (null (xa-sb-has-p ahn shad)) (null (xa-sb-has-p ahn (vec-ref state 1))) (equal abn "vec"))
+                     (xa-gtyp-lam-eff-poly-work (xa-gtyp-push-type-pairs as (cdr arg) srem)
+                       efdecl shad env state subst rem mask evs)
+                     nil)))
+                (t nil)))
+             (t
+              (if (null lhit)
+                nil
+                (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                  (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))))))))))
+
+;; Analyzes positional call arguments to an effect-polymorphic callee inside `xa-gtyp-lam-eff-loop`, folding top-level
+;; and nested (`?`, `list`, `vec`, `pair`, `tuple`, etc.) effect-variable args into `(mask, evs)` or returning `nil`.
+(def xa-gtyp-lam-eff-poly-args (args rawps efdecl shad env state subst rem mask evs)
+  (xa-gtyp-lam-eff-poly-work (xa-gtyp-push-type-pairs rawps args nil) efdecl shad env state subst rem mask evs))
+
 ;; Scans every thunk inside `(__xa_par_vec ...)` for `xa-gtyp-lam-eff-loop`, returning `nil` if any thunk is dynamic.
-(def xa-gtyp-lam-eff-par-vec (elems shad env state rem mask evs)
+(def xa-gtyp-lam-eff-par-vec (elems shad env state subst rem mask evs)
   (if (null elems)
     (list rem mask evs)
-    (let ((r (xa-gtyp-lam-eff-ho-arg (car elems) shad env state rem mask evs)))
+    (let ((r (xa-gtyp-lam-eff-ho-arg (car elems) shad env state subst rem mask evs)))
       (if (null r)
         nil
-        (xa-gtyp-lam-eff-par-vec (cdr elems) shad env state (nth 0 r) (nth 1 r) (nth 2 r))))))
+        (xa-gtyp-lam-eff-par-vec (cdr elems) shad env state subst (nth 0 r) (nth 1 r) (nth 2 r))))))
 
 ;; Explicit-stack fast scanner computing `("eff" mask evars)` of a lambda body under `env` and `state` (`nil` if dynamic/unknown).
-(def xa-gtyp-lam-eff-loop (stk env state mask evs)
+(def xa-gtyp-lam-eff-loop (stk env state subst mask evs)
   (if (null stk)
     (list "eff" mask evs)
     (let* ((it (car stk))
@@ -18898,7 +19333,7 @@
            (expr (car it))
            (shad (cdr it)))
       (if (null (pairp expr))
-        (xa-gtyp-lam-eff-loop rem env state mask evs)
+        (xa-gtyp-lam-eff-loop rem env state subst mask evs)
         (let ((hd (car expr))
               (args (cdr expr)))
           (if (null (symbolp hd))
@@ -18906,59 +19341,64 @@
             (let ((hn (str hd)))
               (cond
                 ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-                 (xa-gtyp-lam-eff-loop rem env state mask evs))
+                 (xa-gtyp-lam-eff-loop rem env state subst mask evs))
                 ((equal hn "let")
                  (if (or (null (pairp args)) (null (pairp (cdr args))))
-                   (xa-gtyp-lam-eff-loop rem env state mask evs)
+                   (xa-gtyp-lam-eff-loop rem env state subst mask evs)
                    (let* ((bnds (car args))
                           (s1 (xa-fncap-push-let-rhss bnds shad rem))
                           (nshad (xa-sym-set-add-list (xa-o2-let-bnd-names bnds nil) shad)))
-                     (xa-gtyp-lam-eff-loop (xa-push-exprs-with nshad s1 (cdr args)) env state mask evs))))
+                     (xa-gtyp-lam-eff-loop (xa-push-exprs-with nshad s1 (cdr args)) env state subst mask evs))))
                 ((equal hn "let*")
                  (if (or (null (pairp args)) (null (pairp (cdr args))))
-                   (xa-gtyp-lam-eff-loop rem env state mask evs)
+                   (xa-gtyp-lam-eff-loop rem env state subst mask evs)
                    (let ((lr (xa-fncap-push-letstar (car args) shad rem)))
-                     (xa-gtyp-lam-eff-loop (xa-push-exprs-with (car lr) (cdr lr) (cdr args)) env state mask evs))))
+                     (xa-gtyp-lam-eff-loop (xa-push-exprs-with (car lr) (cdr lr) (cdr args)) env state subst mask evs))))
                 ((or (equal hn "mv-let") (equal hn "bind"))
                  (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cdr (cdr args)))))
-                   (xa-gtyp-lam-eff-loop rem env state mask evs)
+                   (xa-gtyp-lam-eff-loop rem env state subst mask evs)
                    (let* ((nshad (xa-sym-set-add-list (xa-pure-param-names (car args) nil) shad))
                           (s1 (cons (cons (nth 1 args) shad) (xa-push-exprs-with nshad rem (cdr (cdr args))))))
-                     (xa-gtyp-lam-eff-loop s1 env state mask evs))))
+                     (xa-gtyp-lam-eff-loop s1 env state subst mask evs))))
                 ((equal hn "lambda")
-                 (xa-gtyp-lam-eff-loop rem env state mask evs))
+                 (xa-gtyp-lam-eff-loop rem env state subst mask evs))
                 ((equal hn "cond")
-                 (xa-gtyp-lam-eff-loop (xa-fncap-push-cond args shad rem) env state mask evs))
+                 (xa-gtyp-lam-eff-loop (xa-fncap-push-cond args shad rem) env state subst mask evs))
                 ((equal hn "case")
                  (if (null (pairp args))
-                   (xa-gtyp-lam-eff-loop rem env state mask evs)
-                   (xa-gtyp-lam-eff-loop (cons (cons (car args) shad) (xa-fncap-push-case (cdr args) shad rem)) env state mask evs)))
+                   (xa-gtyp-lam-eff-loop rem env state subst mask evs)
+                   (xa-gtyp-lam-eff-loop (cons (cons (car args) shad) (xa-fncap-push-case (cdr args) shad rem)) env state subst mask evs)))
                 ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn") (equal hn "values")
                      (equal hn "with-arena") (equal hn "catch-return") (equal hn "return-val") (equal hn "__xa_while"))
-                 (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state mask evs))
+                 (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst mask evs))
                 ((or (equal hn "__xa_uniq") (equal hn "__xa_setq"))
-                 (xa-gtyp-lam-eff-loop (if (pairp (cdr args)) (cons (cons (nth 1 args) shad) rem) rem) env state mask evs))
+                 (xa-gtyp-lam-eff-loop (if (pairp (cdr args)) (cons (cons (nth 1 args) shad) rem) rem) env state subst mask evs))
                 ((xa-sb-has-p hn shad) nil)
                 ((not (null (xa-avl-get hn (car env))))
-                 (let ((vt (xa-gtyp-unwrap-poly (cdr (xa-avl-get hn (car env))))))
+                 (let ((vt (xa-gtyp-deref (xa-gtyp-unwrap-poly (cdr (xa-avl-get hn (car env)))) subst)))
                    (if (and (pairp vt) (equal (car vt) "fn") (not (null (xa-gtyp-fn-eff vt))))
                      (let ((ve (xa-gtyp-fn-eff vt)))
-                       (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state (fxor mask (nth 1 ve)) (xa-fncap-union-caps (nth 2 ve) evs)))
+                       (if (xa-gtyp-evars-has-euv-p (nth 2 ve))
+                         nil
+                         (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst (fxor mask (nth 1 ve)) (xa-fncap-union-caps (nth 2 ve) evs))))
                      nil)))
                 ((xa-sb-has-p hn (vec-ref state 1))
                  (let* ((st0 (vec-ref state 3))
-                        (cdecl (xa-sb-get-val (cat " ?fneffdecl:" hn) st0))
-                        (fe (xa-gtyp-fn-cap-eff hn st0)))
+                        (fe (xa-gtyp-fn-cap-eff hn st0))
+                        (efdecl (xa-sb-get-val (cat " ?fneffdecl:" hn) st0)))
                    (cond
                      ((null fe) nil)
-                     ((null cdecl)
-                      (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state (fxor mask (nth 1 fe)) evs))
+                     ((null efdecl)
+                      (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst (fxor mask (nth 1 fe)) evs))
                      (t
-                      (let ((eps (xa-fncap-callee-eff-params hn st0)))
-                        (if (null eps)
+                      (let* ((ghit (xa-gtyp-raw-signature hn state))
+                             (rawps (if (null ghit) nil (car ghit))))
+                        (if (or (null ghit)
+                                (not (fx= (xa-list-len args) (xa-list-len rawps)))
+                                (not (xa-gtyp-rawps-cover-efdecl-p efdecl rawps)))
                           nil
-                          (let ((pr (xa-gtyp-lam-eff-poly-args args 0 eps cdecl shad env state rem (fxor mask (nth 1 fe)) evs)))
-                            (if (null pr) nil (xa-gtyp-lam-eff-loop (nth 0 pr) env state (nth 1 pr) (nth 2 pr))))))))))
+                          (let ((pr (xa-gtyp-lam-eff-poly-args args rawps efdecl shad env state subst rem (fxor mask (nth 1 fe)) evs)))
+                            (if (null pr) nil (xa-gtyp-lam-eff-loop (nth 0 pr) env state subst (nth 1 pr) (nth 2 pr))))))))))
                 (t
                  (let* ((bn (xa-bi-name hn))
                         (rc (xa-op-required-cap bn))
@@ -18968,8 +19408,8 @@
                       (if (null (pairp args))
                         nil
                         (let* ((sr0 (xa-push-exprs-with shad rem (cdr args)))
-                               (r0 (xa-gtyp-lam-eff-ho-arg (car args) shad env state sr0 mask evs)))
-                          (if (null r0) nil (xa-gtyp-lam-eff-loop (nth 0 r0) env state (nth 1 r0) (nth 2 r0))))))
+                               (r0 (xa-gtyp-lam-eff-ho-arg (car args) shad env state subst sr0 mask evs)))
+                          (if (null r0) nil (xa-gtyp-lam-eff-loop (nth 0 r0) env state subst (nth 1 r0) (nth 2 r0))))))
                      ((not (null hk))
                       (let* ((hrc (xa-fncap-ho-req hk))
                              (m0 (if (null hrc) mask (fxor mask (xa-cap-one-mask hrc)))))
@@ -18978,31 +19418,31 @@
                            (if (and (pairp args) (null (cdr args))
                                     (pairp (car args)) (symbolp (car (car args)))
                                     (equal (str (car (car args))) "__xa_par_vec"))
-                             (let ((pr (xa-gtyp-lam-eff-par-vec (cdr (car args)) shad env state rem m0 evs)))
-                               (if (null pr) nil (xa-gtyp-lam-eff-loop (nth 0 pr) env state (nth 1 pr) (nth 2 pr))))
+                             (let ((pr (xa-gtyp-lam-eff-par-vec (cdr (car args)) shad env state subst rem m0 evs)))
+                               (if (null pr) nil (xa-gtyp-lam-eff-loop (nth 0 pr) env state subst (nth 1 pr) (nth 2 pr))))
                              nil))
                           ((equal hk 5)
                            (if (and (pairp args) (pairp (cdr args)))
                              (let* ((sr0 (xa-push-exprs-with shad rem (cdr (cdr args))))
-                                    (r0 (xa-gtyp-lam-eff-ho-arg (car args) shad env state sr0 m0 evs)))
+                                    (r0 (xa-gtyp-lam-eff-ho-arg (car args) shad env state subst sr0 m0 evs)))
                                (if (null r0)
                                  nil
-                                 (let ((r1 (xa-gtyp-lam-eff-ho-arg (nth 1 args) shad env state (nth 0 r0) (nth 1 r0) (nth 2 r0))))
-                                   (if (null r1) nil (xa-gtyp-lam-eff-loop (nth 0 r1) env state (nth 1 r1) (nth 2 r1))))))
+                                 (let ((r1 (xa-gtyp-lam-eff-ho-arg (nth 1 args) shad env state subst (nth 0 r0) (nth 1 r0) (nth 2 r0))))
+                                   (if (null r1) nil (xa-gtyp-lam-eff-loop (nth 0 r1) env state subst (nth 1 r1) (nth 2 r1))))))
                              nil))
                           (t
                            (if (null (pairp args))
                              nil
                              (let* ((sr0 (xa-push-exprs-with shad rem (cdr args)))
-                                    (r0 (xa-gtyp-lam-eff-ho-arg (car args) shad env state sr0 m0 evs)))
-                               (if (null r0) nil (xa-gtyp-lam-eff-loop (nth 0 r0) env state (nth 1 r0) (nth 2 r0)))))))))
+                                    (r0 (xa-gtyp-lam-eff-ho-arg (car args) shad env state subst sr0 m0 evs)))
+                               (if (null r0) nil (xa-gtyp-lam-eff-loop (nth 0 r0) env state subst (nth 1 r0) (nth 2 r0)))))))))
                      ((not (null rc))
-                      (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state (fxor mask (xa-cap-one-mask rc)) evs))
-                     (t (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state mask evs)))))))))))))
+                      (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst (fxor mask (xa-cap-one-mask rc)) evs))
+                     (t (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst mask evs)))))))))))))
 
 ;; Computes the static capability effect `("eff" mask evars)` of a lambda body (or `nil` if it performs dynamic calls).
-(def xa-gtyp-lam-eff-body (body env state)
-  (xa-gtyp-lam-eff-loop (xa-push-exprs-with nil nil body) env state 0 nil))
+(def xa-gtyp-lam-eff-body (body env state subst)
+  (xa-gtyp-lam-eff-loop (xa-push-exprs-with nil nil body) env state subst 0 nil))
 
 ;; Validates an inline surface type annotation inside a `lambda`/`bind`/`mv-let` against `st0`, function type params, and effect vars.
 (def xa-gtyp-validate-body-type (rawt state)
@@ -19227,7 +19667,7 @@
                    (ps (xa-gtyp-bi-arg-types bi ar 0 nil))
                    (rt (xa-gtyp-norm-base (xa-typ-builtin-ret bi ar)))
                    (rc (xa-op-required-cap bi))
-                   (beff (if (xa-str-in bi "funcall" "apply")
+                   (beff (if (not (null (xa-fncap-ho-kind bi)))
                            nil
                            (list "eff" (if (null rc) 0 (xa-cap-one-mask rc)) nil))))
               (cons (xa-gtyp-mk-fn ps rt beff) dyn)))))))))
@@ -20178,7 +20618,7 @@
               (let* ((br (xa-gtyp-bind-lam-expected rawps fps env state dyn))
                      (nenv (car br))
                      (dyn0 (cdr br))
-                     (leff (xa-gtyp-lam-eff-body lbody nenv state))
+                     (leff (xa-gtyp-lam-eff-body lbody nenv state (car dyn0)))
                      (_efchk (if (and (not (null deff)) (not (xa-gtyp-eff-sub-p leff deff)))
                                (error (cat "Capability error in " (cat (vec-ref state 0) (cat ": function effect " (cat (xa-gtyp-fmt-eff leff) (cat " exceeds expected " (xa-gtyp-fmt-eff deff)))))))
                                t))
@@ -20288,7 +20728,7 @@
                        (nenv (nth 0 al))
                        (puvs (nth 1 al))
                        (dyn1 (cons (car dyn) (nth 2 al)))
-                       (leff (xa-gtyp-lam-eff-body lbody nenv state)))
+                       (leff (xa-gtyp-lam-eff-body lbody nenv state (car dyn1))))
                   (if hasret
                     (let* ((_rv (xa-gtyp-validate-body-type rawret state))
                            (declret (xa-gtyp-raw-eval rawret (vec-ref state 7) (vec-ref state 3) nil))
@@ -20780,7 +21220,7 @@
                          (let* ((br (xa-gtyp-bind-lam-expected rawps fps env state dyn))
                                 (nenv (car br))
                                 (dyn0 (cdr br))
-                                (leff (xa-gtyp-lam-eff-body lbody nenv state))
+                                (leff (xa-gtyp-lam-eff-body lbody nenv state (car dyn0)))
                                 (_efchk (if (and (not (null deff)) (not (xa-gtyp-eff-sub-p leff deff)))
                                           (error (cat "Capability error in " (cat (vec-ref state 0) (cat ": function effect " (cat (xa-gtyp-fmt-eff leff) (cat " exceeds expected " (xa-gtyp-fmt-eff deff)))))))
                                           t)))
@@ -30792,8 +31232,16 @@
              ((or (not (null thk)) (null (xa-builtin-info tn)))
               (cons (xa-fncap-st-pmaplam st bnd (list (list 'funcall nil))) sr))
              (t (cons st sr)))))))
+    ((and (symbolp targ) (not (null (xa-fncap-bnd-peff (str targ) bnd))))
+     (let ((pe (xa-fncap-bnd-peff (str targ) bnd)))
+       (if (and (equal (nth 1 pe) 0) (null (nth 2 pe)))
+         (cons st sr)
+         (error (if (equal kind 2)
+                  "Capability error: pmap worker function must be pure"
+                  "Capability error: worker function must be pure")))))
     ((xa-fncap-is-inline-lam-p targ)
      (let* ((lh (xa-parse-lambda-hdr (cdr targ)))
+            (_lhok (xa-chk-lam-hdr-types lh))
             (nbnd (xa-sym-set-add-list (nth 1 lh) bnd))
             (lbody (nth 4 lh))
             (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
@@ -30844,7 +31292,7 @@
        (let* ((targ (car args))
               (sr (xa-push-exprs-with bnd rem (cdr args))))
          (cond
-           ((and (equal kind 3) (symbolp targ) (not (null (xa-fncap-bnd-peff (str targ) bnd))))
+           ((and (symbolp targ) (not (null (xa-fncap-bnd-peff (str targ) bnd))))
             (let* ((pe (xa-fncap-bnd-peff (str targ) bnd))
                    (_evok (xa-fncap-chk-evars-decl (nth 2 pe) (nth 2 effctx) (nth 1 effctx) (cat "calling " (str targ)))))
               (xa-fncap-scan-loop sr funs (xa-fncap-st-evars (xa-fncap-st-mask st0 (nth 1 pe)) (nth 2 pe)) effctx)))
@@ -30871,6 +31319,7 @@
                     (t (xa-fncap-scan-loop sr funs st0 effctx)))))))
            ((xa-fncap-is-inline-lam-p targ)
             (let* ((lh (xa-parse-lambda-hdr (cdr targ)))
+                   (_lhok (xa-chk-lam-hdr-types lh))
                    (nbnd (xa-sym-set-add-list (nth 1 lh) bnd))
                    (lbody (nth 4 lh))
                    (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st0) st0))
@@ -30895,6 +31344,7 @@
              (xa-fncap-scan-eff-args callee (cdr args) (+ idx 1) eps bnd funs stypes st sr))
             ((xa-fncap-is-inline-lam-p a)
              (let* ((lh (xa-parse-lambda-hdr (cdr a)))
+                    (_lhok (xa-chk-lam-hdr-types lh))
                     (nbnd (xa-sym-set-add-list (nth 1 lh) bnd))
                     (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
                     (st2 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) (xa-fncap-st-uniq-bit st1 2) st1))
@@ -31295,6 +31745,7 @@
                       (null (pairp (cdr (cdr args)))))
                   (xa-fncap-scan-loop rem funs st effctx)
                   (let* ((_uqok (xa-chk-binder-uniq-loop (car args)))
+                         (_nvok (xa-chk-binder-not-values-loop (car args)))
                          (nbnd (xa-sym-set-add-list (xa-pure-param-names (car args) nil) bnd))
                          (st1 (if (xa-pure-typed-binder-p (car args)) (xa-fncap-st-uniq-bit st 2) st))
                          (s1 (cons (cons (nth 1 args) bnd) (xa-push-exprs-with nbnd rem (cdr (cdr args))))))
@@ -31306,6 +31757,7 @@
                          (_rtok (if (and (nth 2 lh) (xa-lam-ret-has-uniq-p (nth 3 lh)))
                                   (error "Type error: uniqueness annotation ! is not supported in lambda return type")
                                   t))
+                         (_lhok (xa-chk-lam-hdr-types lh))
                          (nbnd (xa-sym-set-add-list (nth 1 lh) bnd))
                          (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
                          (st2 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) (xa-fncap-st-uniq-bit st1 2) st1)))

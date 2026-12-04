@@ -1,7 +1,8 @@
 ;;; lib/acr_tls.aln -- Pure-Alien TLS 1.3 library (TLS_CHACHA20_POLY1305_SHA256)
 ;;; Zero external dependencies: X25519, ChaCha20-Poly1305, HKDF-SHA256, Ed25519,
 ;;; ECDSA-P256, RSA-PSS/PKCS1-SHA256, X.509/PEM validation, TLS 1.3 records and HTTPS.
-;;; Private-key operations are variable-time; public signature verification uses exact arithmetic.
+;;; Secret X25519 and Ed25519 scalar multiplications use masked selection; Ed25519 scalar reduction
+;;; and public signature verification use exact (variable-time) BigInt arithmetic.
 ;;; Built on lib/acr_net.aln (epoll reactor) and lib/acr_supervisor.aln.
 
 (module acr_tls
@@ -15,6 +16,7 @@
     acr-tls-hostname-match acr-tls-parse-pem acr-tls-load-system-ca
     acr-tls-self-signed-cert acr-tls-cert-pubkey
     acr-tls-connect acr-tls-connect-pinned acr-tls-connect-ca acr-tls-accept acr-tls-read acr-tls-write acr-tls-close
+    acr-tls-key-update
     acr-https-start acr-https-port acr-https-stop
     acr-https-get acr-https-get-pinned acr-https-get-ca
     acr-https-request acr-https-request-pinned acr-https-request-ca)
@@ -1015,16 +1017,68 @@
            (g (fp-add d b)) (f (fp-sub g c)) (h (fp-sub d b)))
       (list (fp-mul e f) (fp-mul g h) (fp-mul f g) (fp-mul e h))))
 
-  ;; Double and add using direct byte indexing; secret scalars are still variable-time.
-  (def- ed-scalarmult-loop ((scalar str) (point (list Field)) (i i64) (acc (list Field))) -> (list Field)
-    (if (fx< i 0) acc
-      (let* ((acc2 (ed-point-double acc))
-             (next (if (fx= (scalar-bit scalar i) 1) (ed-point-add acc2 point) acc2)))
-        (ed-scalarmult-loop scalar point (fx- i 1) next))))
+  ;; Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table.
+  (def- ed-table-store ((tbl !i64-vec) (pt (list Field)) (base i64) (i i64)) -> !i64-vec
+    (if (fx= i 60) tbl
+      (let (((tbl !i64-vec) (put tbl (fx+ base i) (i64-vec-ref (nth (fx/ i 15) pt) (fxmod i 15)))))
+        (ed-table-store tbl pt base (fx+ i 1)))))
 
-  ;; Multiply an extended point by an exact scalar without per-bit BigInt division.
-  (def- ed-scalarmult ((scalar str) (point (list Field))) -> (list Field)
-    (ed-scalarmult-loop scalar point 255 (ed-identity)))
+  ;; Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
+  (def- ed-table-fill ((tbl !i64-vec) (p (list Field)) (prev (list Field)) (j i64)) -> i64-vec
+    (if (fx= j 16) tbl
+      (let* ((cur (if (fx= j 2) (ed-point-double p) (ed-point-add prev p)))
+             ((tbl !i64-vec) (ed-table-store tbl cur (fx* j 60) 0)))
+        (ed-table-fill tbl p cur (fx+ j 1)))))
+
+  ;; Precompute [0]P..[15]P as one 960-limb table for the radix-16 fixed-window multiplication.
+  (def- ed-table ((p (list Field))) -> i64-vec
+    (let* (((tbl !i64-vec) (ed-table-store (i64-vec-make 960 0) (ed-identity) 0 0))
+           ((tbl !i64-vec) (ed-table-store tbl p 60 0)))
+      (ed-table-fill tbl p p 2)))
+
+  ;; Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches.
+  (def- ed-digit-masks ((digit i64) (m !i64-vec) (j i64)) -> i64-vec
+    (if (fx= j 16) m
+      (let (((m !i64-vec) (put m j (fx- 0 (fxand (fxshr (fx- (fxxor j digit) 1) 8) 1)))))
+        (ed-digit-masks digit m (fx+ j 1)))))
+
+  ;; OR one limb of every table entry under its mask; all sixteen entries are read for every digit.
+  (def- ed-table-limb ((tbl i64-vec) (masks i64-vec) (off i64) (j i64) (acc i64)) -> i64
+    (if (fx= j 16) acc
+      (ed-table-limb tbl masks (fx+ off 60) (fx+ j 1)
+        (fxor acc (fxand (i64-vec-ref masks j) (i64-vec-ref tbl off))))))
+
+  ;; Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index.
+  (def- ed-table-coord ((tbl i64-vec) (masks (? i64-vec)) (digit i64) (c i64) (v !i64-vec) (i i64)) -> Field
+    (if (fx= i 15) v
+      (let* ((off (fx+ (fx* c 15) i))
+             (x (if (null masks) (i64-vec-ref tbl (fx+ (fx* digit 60) off)) (ed-table-limb tbl masks off 0 0)))
+             ((v !i64-vec) (put v i x)))
+        (ed-table-coord tbl masks digit c v (fx+ i 1)))))
+
+  ;; Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index.
+  (def- ed-table-entry ((tbl i64-vec) (digit i64) (secret bool)) -> (list Field)
+    (let ((masks (if secret (ed-digit-masks digit (i64-vec-make 16 0) 0) nil)))
+      (list (ed-table-coord tbl masks digit 0 (i64-vec-make 15 0) 0) (ed-table-coord tbl masks digit 1 (i64-vec-make 15 0) 0)
+            (ed-table-coord tbl masks digit 2 (i64-vec-make 15 0) 0) (ed-table-coord tbl masks digit 3 (i64-vec-make 15 0) 0))))
+
+  ;; Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
+  (def- ed-window-loop ((scalar str) (tbl i64-vec) (secret bool) (w i64) (acc (list Field))) -> (list Field)
+    (if (fx< w 0) acc
+      (let* ((d (fxand (fxshr (byte scalar (fxshr w 1)) (fxshl (fxand w 1) 2)) 15))
+             (acc (ed-point-double (ed-point-double (ed-point-double (ed-point-double acc))))))
+        (ed-window-loop scalar tbl secret (fx- w 1) (ed-point-add acc (ed-table-entry tbl d secret))))))
+
+  ;; Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
+  (def- ed-scalarmult ((scalar str) (tbl i64-vec) (secret bool)) -> (list Field)
+    (ed-window-loop scalar tbl secret 63 (ed-identity)))
+
+  ;; The masked and direct table walks must agree, including the all-ones digit and [L]B = identity.
+  (def- ed-window-self-check () -> bool
+    (let* ((tbl (ed-table (ed-B))) (k (cat (bytes-u64 -1) (bytes-u64 81985529216486895) (zero-bytes 15) (bytes-byte 15)))
+           (lb (exact-to-bytes32 (ed-L))))
+      (and (equal (ed-encode-point (ed-scalarmult k tbl t)) (ed-encode-point (ed-scalarmult k tbl nil)))
+           (equal (ed-encode-point (ed-scalarmult lb tbl t)) (ed-encode-point (ed-identity))))))
 
   ;; Encode Ed25519 point to 32 bytes.
   (def- ed-encode-point ((pt (list Field))) -> str
@@ -1071,11 +1125,11 @@
            (a (cat (bytes-byte b0) (sub a-bytes 1 31) (bytes-byte b31))))
       (cons a (sub h 32 64))))
 
-  ;; Compute Ed25519 public key from seed.
+  ;; Compute Ed25519 public key from seed with the constant-time base-point multiplication.
   (def- ed25519-pubkey ((seed str)) -> str
     (let* ((expanded (ed-expand-secret seed))
            (a (car expanded)))
-      (ed-encode-point (ed-scalarmult a (ed-B)))))
+      (ed-encode-point (ed-scalarmult a (ed-table (ed-B)) t))))
 
   ;; Reduce the 64-byte little-endian hash modulo the group order.
   (def- ed-hash-to-scalar ((h str)) -> str
@@ -1083,25 +1137,27 @@
             (* 115792089237316195423570985008687907853269984665640564039457584007913129639936
                (bytes32-to-exact (sub h 32 64)))) (ed-L))))
 
-  ;; Sign a message with Ed25519 (returns 64-byte signature).
+  ;; Sign a message with Ed25519 (returns 64-byte signature). Both secret scalar multiplications
+  ;; share one base-point table and use the masked fixed-window lookup, so no table read depends on a key bit.
   (def ed25519-sign ((seed str) (msg str)) -> str
     (if (not (fx= (len seed) 32)) (error "Ed25519 requires a 32-byte seed")
     (let* ((expanded (ed-expand-secret seed))
            (a (car expanded))
            (prefix (cdr expanded))
-           (pub (ed-encode-point (ed-scalarmult a (ed-B))))
+           (btbl (ed-table (ed-B)))
+           (pub (ed-encode-point (ed-scalarmult a btbl t)))
            (r-hash (sha512 (cat prefix msg)))
            (r-sc (ed-hash-to-scalar r-hash))
-           (r-enc (ed-encode-point (ed-scalarmult r-sc (ed-B))))
+           (r-enc (ed-encode-point (ed-scalarmult r-sc btbl t)))
            (k-hash (sha512 (cat r-enc pub msg)))
            (k (ed-hash-to-scalar k-hash))
            (sv (exact-to-bytes32 (mod (+ (bytes32-to-exact r-sc)
                          (* (bytes32-to-exact k) (bytes32-to-exact a))) (ed-L)))))
       (cat r-enc sv))))
 
-  ;; Three doublings detect pure torsion without a 256-step multiplication or affine encoding.
+  ;; Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding.
   (def- ed-small-order ((p (list Field))) -> bool
-    (let* ((q (ed-point-add p p)) (q (ed-point-add q q)) (q (ed-point-add q q)))
+    (let* ((q (ed-point-double p)) (q (ed-point-double q)) (q (ed-point-double q)))
       (and (fp-eq (nth 0 q) (fp-small 0)) (fp-eq (nth 1 q) (nth 2 q)))))
 
   ;; Compare two extended points projectively without computing two field inverses.
@@ -1118,7 +1174,7 @@
           (let* ((r-bytes (sub sig 0 32)) (r (ed-decode-point r-bytes)) (a (ed-decode-point pub)))
             (if (or (null r) (null a) (ed-small-order r) (ed-small-order a)) nil
               (let* ((k (ed-hash-to-scalar (sha512 (cat r-bytes pub msg))))
-                     (sb (ed-scalarmult sv (ed-B))) (ka (ed-scalarmult k a)))
+                     (sb (ed-scalarmult sv (ed-table (ed-B)) nil)) (ka (ed-scalarmult k (ed-table a) nil)))
                 (ed-point-eq sb (ed-point-add r ka)))))))))
 
   ;; ============================================================
@@ -1394,12 +1450,17 @@
   ;; Record tuple preserves the exact transmitted header for AEAD additional data.
   (type TLSRecord (tuple i64 str str))
 
-  ;; Opaque application traffic state; use only the latest returned state for each socket.
+  ;; Opaque application traffic state; use only the latest returned state for each socket. It keeps
+  ;; both traffic secrets for KeyUpdate and whether this side still owes the peer its own KeyUpdate.
   (struct TLSConnection
-    (fd i64) (client bool) (c-key str) (c-iv str) (s-key str) (s-iv str) (c-seq Word64) (s-seq Word64))
+    (fd i64) (client bool) (c-key str) (c-iv str) (s-key str) (s-iv str) (c-seq Word64) (s-seq Word64)
+    (c-secret str) (s-secret str) (update-owed bool))
 
   ;; One reassembled handshake message, unconsumed data, and the next record sequence number.
   (type TLSHandshake (tuple str str Word64))
+
+  ;; Post-handshake reassembly result: complete messages, held fragments, bytes held, full length or -1.
+  (type TLSPostHs (tuple (list str) (list str) i64 i64))
 
   ;; Build one record header, shared by framing and AEAD.
   (def- tls-header ((ct i64) (n i64)) -> str
@@ -1410,7 +1471,7 @@
     (if (or (fx= (len body) 0) (fx> (len body) 16384)) nil
       (acr-tcp-write fd (cat (tls-header ct (len body)) body) 10000)))
 
-  ;; Leave the final sequence number unused; this implementation does not negotiate a key update.
+  ;; Leave the final sequence number unused, so a direction that reaches it fails closed instead of wrapping.
   (def- tls-seq-ok ((seq Word64)) -> bool
     (not (and (fx= (word64-hi seq) 4294967295) (fx= (word64-lo seq) 4294967295))))
 
@@ -1433,12 +1494,25 @@
              (encrypted (aead-encrypt key (tls-nonce iv seq) aad inner)))
         (acr-tcp-write fd (cat aad encrypted) 10000))))
 
-  ;; Collect exact bytes without repeatedly copying partial reads.
-  (def- tcp-read-exact-loop ((fd i64) (remaining i64) (timeout-ms i64) (acc (list str))) -> (? str) !io
+  ;; Convert a caller timeout into an absolute sys-time-ns deadline (-1 waits forever, capped at one day).
+  (def- tls-deadline ((timeout-ms i64)) -> i64 !io
+    (if (fx< timeout-ms 0) -1
+      (fx+ (sys-time-ns) (fx* (if (fx> timeout-ms 86400000) 86400000 timeout-ms) 1000000))))
+
+  ;; Milliseconds left before deadline for one socket wait: -1 forever, 0 once expired (a non-blocking
+  ;; attempt that only consumes bytes already received), otherwise at least 1.
+  (def- tls-ms-left ((deadline i64)) -> i64 !io
+    (if (fx< deadline 0) -1
+      (let ((left (fx- deadline (sys-time-ns))))
+        (if (fx<= left 0) 0 (fx+ (fx/ left 1000000) 1)))))
+
+  ;; Collect exact bytes without repeatedly copying partial reads. Every wait shares one deadline, so a
+  ;; peer that trickles bytes cannot keep the read alive past it.
+  (def- tcp-read-exact-loop ((fd i64) (remaining i64) (deadline i64) (acc (list str))) -> (? str) !io
     (if (fx<= remaining 0) (bytes-concat (reverse acc))
-      (let ((chunk (acr-tcp-read fd remaining timeout-ms)))
+      (let ((chunk (acr-tcp-read fd remaining (tls-ms-left deadline))))
         (if (or (null chunk) (equal chunk "")) nil
-          (tcp-read-exact-loop fd (fx- remaining (len chunk)) timeout-ms (cons chunk acc))))))
+          (tcp-read-exact-loop fd (fx- remaining (len chunk)) deadline (cons chunk acc))))))
 
   ;; Check the framing bounds before allocating or reading an untrusted record body.
   (def- tls-record-header-ok ((hdr str)) -> bool
@@ -1451,11 +1525,11 @@
           ((fx= ct 23) (and (fx= (u16-be-at hdr 1) 771) (fx>= n 17) (fx<= n 16640)))
           (t nil)))))
 
-  ;; Read exactly one bounded record, retaining the original five header bytes.
-  (def- tls-read-record ((fd i64) (timeout-ms i64)) -> (? TLSRecord) !io
-    (let ((hdr (tcp-read-exact-loop fd 5 timeout-ms nil)))
+  ;; Read exactly one bounded record before deadline, retaining the original five header bytes.
+  (def- tls-read-record ((fd i64) (deadline i64)) -> (? TLSRecord) !io
+    (let ((hdr (tcp-read-exact-loop fd 5 deadline nil)))
       (if (or (null hdr) (not (tls-record-header-ok hdr))) nil
-        (let ((body (tcp-read-exact-loop fd (u16-be-at hdr 3) timeout-ms nil)))
+        (let ((body (tcp-read-exact-loop fd (u16-be-at hdr 3) deadline nil)))
           (if (null body) nil (vec (byte hdr 0) hdr body))))))
 
   ;; Search only the padding suffix for the nonzero inner type; all-zero inner records are invalid.
@@ -1483,12 +1557,12 @@
 
   ;; Read one handshake fragment under the current traffic keys (empty key means plaintext).
   ;; When allow-ccs is true, consumes at most one RFC 8446 middlebox compatibility CCS record.
-  (def- tls-read-hs-fragment ((fd i64) (timeout-ms i64) (key str) (iv str)
+  (def- tls-read-hs-fragment ((fd i64) (deadline i64) (key str) (iv str)
                               (seq Word64) (allow-ccs bool)) -> (? (pair Word64 str)) !io
-    (let ((rec (tls-read-record fd timeout-ms)))
+    (let ((rec (tls-read-record fd deadline)))
       (cond
         ((null rec) nil)
-        ((and allow-ccs (tls-dummy-ccs rec)) (tls-read-hs-fragment fd timeout-ms key iv seq nil))
+        ((and allow-ccs (tls-dummy-ccs rec)) (tls-read-hs-fragment fd deadline key iv seq nil))
         ((equal key "") (if (fx= (at rec 0) 22) (cons seq (at rec 2)) nil))
         (t
          (let ((dec (tls-decrypt-record rec key iv seq)))
@@ -1496,32 +1570,32 @@
 
   ;; Gather a known-length handshake body, copying all fragments only once at completion.
   ;; Disallows interleaved CCS records mid-message.
-  (def- tls-gather-hs ((fd i64) (timeout-ms i64) (key str) (iv str) (seq Word64)
+  (def- tls-gather-hs ((fd i64) (deadline i64) (key str) (iv str) (seq Word64)
                        (want i64) (acc (list str))) -> (? TLSHandshake) !io
-    (let ((part (tls-read-hs-fragment fd timeout-ms key iv seq nil)))
+    (let ((part (tls-read-hs-fragment fd deadline key iv seq nil)))
       (if (null part) nil
         (let* ((seq (car part)) (body (cdr part)) (n (len body)))
           (if (fx< n want)
-            (tls-gather-hs fd timeout-ms key iv seq (fx- want n) (cons body acc))
+            (tls-gather-hs fd deadline key iv seq (fx- want n) (cons body acc))
             (vec (bytes-concat (reverse (cons (sub body 0 want) acc))) (sub body want n) seq))))))
 
-  ;; Reassemble one expected message across record boundaries, with a 256 KiB message cap.
+  ;; Reassemble one expected message across record boundaries before deadline, with a 256 KiB message cap.
   ;; Only allows a single dummy CCS before the first byte of the expected message.
-  (def- tls-read-hs ((fd i64) (timeout-ms i64) (key str) (iv str) (seq Word64) (buf str)
+  (def- tls-read-hs ((fd i64) (deadline i64) (key str) (iv str) (seq Word64) (buf str)
                      (expected-type i64) (allow-ccs bool)) -> (? TLSHandshake) !io
     (let ((n (len buf)))
       (cond
         ((and (fx> n 0) (not (fx= (byte buf 0) expected-type))) nil)
         ((fx< n 4)
-         (let ((part (tls-read-hs-fragment fd timeout-ms key iv seq (and allow-ccs (fx= n 0)))))
+         (let ((part (tls-read-hs-fragment fd deadline key iv seq (and allow-ccs (fx= n 0)))))
            (if (null part) nil
-             (tls-read-hs fd timeout-ms key iv (car part) (cat buf (cdr part)) expected-type nil))))
+             (tls-read-hs fd deadline key iv (car part) (cat buf (cdr part)) expected-type nil))))
         (t
          (let ((end (fx+ 4 (u24-be-at buf 1))))
            (cond
              ((fx> end 262144) nil)
              ((fx>= n end) (vec (sub buf 0 end) (sub buf end n) seq))
-             (t (tls-gather-hs fd timeout-ms key iv seq (fx- end n) (list buf)))))))))
+             (t (tls-gather-hs fd deadline key iv seq (fx- end n) (list buf)))))))))
 
   ;; Bound an outgoing record to at most 16 KiB of source bytes.
   (def- tls-chunk-end ((data str) (off i64)) -> i64
@@ -1600,10 +1674,11 @@
            (tls-u16-member wire prefix n id))))
 
   ;; Select a correctly sized X25519 share only after validating the entire key_share vector.
+  ;; A well-formed vector without an X25519 entry yields "", which the server answers with HelloRetryRequest.
   (def- tls-ch-share ((s str) (off i64) (pub str) (seen (map i64 bool))) -> (? str)
     (let ((end (len s)) (start (fx+ off 4)))
       (cond
-        ((fx= off end) (if (equal pub "") nil pub))
+        ((fx= off end) pub)
         ((fx> start end) nil)
         (t
          (let* ((group (u16-be-at s off)) (n (u16-be-at s (fx+ off 2))) (next (fx+ start n)))
@@ -1611,6 +1686,7 @@
              (tls-ch-share s next (if (fx= group 29) (sub s start next) pub) (put seen group t))))))))
 
   ;; Parse the TLS 1.3 ClientHello profile and retain its compatibility-mode session ID.
+  ;; The share is "" when X25519 is offered in supported_groups without a key share (retry needed).
   (def- tls-parse-client-hello ((ch str)) -> (? (pair str str))
     (if (or (fx< (len ch) 45) (not (fx= (u16-be-at ch 4) 771))) nil
       (let* ((sid-len (byte ch 38)) (off (fx+ 39 sid-len)) (cs-start (fx+ off 2)))
@@ -1639,6 +1715,15 @@
             (bytes-byte 7) (bytes-byte 158) (bytes-byte 9) (bytes-byte 226)
             (bytes-byte 200) (bytes-byte 168) (bytes-byte 51) (bytes-byte 156))))
 
+  ;; Build a HelloRetryRequest (RFC 8446 4.1.4) that selects X25519 and echoes the legacy session ID.
+  ;; Its random is the fixed SHA-256("HelloRetryRequest") value that marks a retry.
+  (def- tls-build-hrr ((session-id str)) -> str
+    (let* ((exts (cat (bytes-u16-be 43) (bytes-u16-be 2) (bytes-u16-be 772)
+                      (bytes-u16-be 51) (bytes-u16-be 2) (bytes-u16-be 29)))
+           (body (cat (bytes-u16-be 771) (tls-hrr-random) (bytes-byte (len session-id)) session-id
+                      (bytes-u16-be 4867) (bytes-byte 0) (bytes-u16-be (len exts)) exts)))
+      (cat (bytes-byte 2) (bytes-u24-be (len body)) body)))
+
   ;; Reject ServerHello randoms carrying the HelloRetryRequest magic or TLS 1.2/1.1 downgrade sentinels.
   (def- tls-sh-random-ok ((sh str)) -> bool
     (let ((rand (sub sh 6 38))
@@ -1664,12 +1749,15 @@
       (if (bytes-ct-eq shared (zero-key)) nil shared)))
 
   ;; Check profile invariants without sockets, random inputs, or unreproducible sequence counts.
+  ;; Also covers the HelloRetryRequest random, maximal padded records, the masked Ed25519 window,
+  ;; post-handshake reassembly, the HTTP reader and validators, and CertificateEntry extensions.
   (def acr-tls-self-check () -> bool
     (let* ((last (make-word64 4294967295 4294967294))
            (spent (tls-seq-next last))
            (carry (tls-seq-next (make-word64 0 4294967295)))
            (pad (cat (bytes-byte 0) "abc" (bytes-byte 23) (zero-bytes 5)))
            (inner (tls-strip-inner pad (fx- (len pad) 1)))
+           (full (tls-strip-inner (cat (zero-bytes 16384) (bytes-byte 23) (zero-bytes 239)) 16623))
            (priv (cat "abcd" (zero-bytes 28))))
       (and (tls-record-header-ok (tls-header 22 16384)) (not (tls-record-header-ok (tls-header 22 16385)))
            (tls-record-header-ok (tls-header 23 16640)) (not (tls-record-header-ok (tls-header 23 16641)))
@@ -1678,7 +1766,24 @@
            (equal (word64-be carry) (cat (bytes-u32-be 1) (bytes-u32-be 0)))
            (not (null inner)) (fx= (car inner) 23) (equal (cdr inner) (cat (bytes-byte 0) "abc"))
            (null (tls-strip-inner (zero-bytes 16) 15)) (null (tls-strip-inner (bytes-byte 20) 0))
-           (null (tls-shared-secret priv (zero-key))) (null (tls-shared-secret priv (cat (bytes-byte 1) (zero-bytes 31)))))))
+           (not (null full)) (fx= (car full) 23) (fx= (len (cdr full)) 16384)
+           (null (tls-strip-inner (cat (zero-bytes 16385) (bytes-byte 23)) 16385))
+           (null (tls-shared-secret priv (zero-key))) (null (tls-shared-secret priv (cat (bytes-byte 1) (zero-bytes 31))))
+           (equal (tls-hrr-random) (sha256 "HelloRetryRequest"))
+           (ed-window-self-check) (tls-post-hs-self-check) (https-self-check) (tls-cert-msg-self-check))))
+
+  ;; Frame one Certificate message around a fixed leaf DER and the given CertificateEntry extension vector.
+  (def- tls-cert-msg-fixture ((der str) (ext str)) -> str
+    (let* ((entry (cat (bytes-u24-be (len der)) der (bytes-u16-be (len ext)) ext))
+           (body (cat (bytes-byte 0) (bytes-u24-be (len entry)) entry)))
+      (cat (bytes-byte 11) (bytes-u24-be (len body)) body)))
+
+  ;; A Certificate entry may not carry extensions this client never requested; an empty vector is accepted.
+  (def- tls-cert-msg-self-check () -> bool
+    (let ((der (cat (bytes-byte 48) (bytes-byte 1) (bytes-byte 0))))
+      (and (equal (tls-extract-leaf-cert (tls-cert-msg-fixture der "")) der)
+           (null (tls-extract-leaf-cert (tls-cert-msg-fixture der (cat (bytes-u16-be 18) (bytes-u16-be 0)))))
+           (null (tls-extract-cert-chain (tls-cert-msg-fixture der (cat (bytes-u16-be 5) (bytes-u16-be 0))))))))
 
   ;; Build EncryptedExtensions (empty).
   (def- tls-build-ee () -> str
@@ -1707,6 +1812,7 @@
 
   ;; Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys.
   ;; Fails closed before connecting when require-ca is true and sni or the CA trust store is invalid/empty.
+  ;; timeout-ms bounds the TCP connect and the whole handshake together, not each record read.
   (def- tls-connect-impl ((host str) (port i64) (sni str) (pin-pub str) (ca-pem str) (require-ca bool)
                           (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
     (if (and require-ca
@@ -1714,18 +1820,19 @@
                  (equal ca-pem "")
                  (null (x509-parse-roots (acr-tls-parse-pem ca-pem) nil))))
       nil
-      (let ((fd (acr-tcp-connect host port timeout-ms)))
+      (let* ((deadline (tls-deadline timeout-ms))
+             (fd (acr-tcp-connect host port timeout-ms)))
         (if (null fd) nil
           (let* ((priv (random32)) (pub (x25519-base priv))
                  (ch (tls-build-client-hello (random32) pub sni))
                  (wr (tls-write-record fd 22 ch))
-                 (rec (if (null wr) nil (tls-read-hs fd timeout-ms "" "" (tls-seq-zero) "" 2 nil))))
+                 (rec (if (null wr) nil (tls-read-hs fd deadline "" "" (tls-seq-zero) "" 2 nil))))
             (if (or (null rec) (not (equal (at rec 1) ""))) (tls-abort fd)
               (let* ((sh (at rec 0)) (spub (tls-parse-server-hello sh))
                      (shared (if (null spub) nil (tls-shared-secret priv spub))))
                 (if (null shared) (tls-abort fd)
                   (let* ((tr (cat ch sh)) (hk (tls13-derive-hs-secrets shared (sha256 tr))))
-                    (tls-client-process-hs fd hk tr pin-pub ca-pem require-ca sni timeout-ms))))))))))
+                    (tls-client-process-hs fd hk tr pin-pub ca-pem require-ca sni deadline))))))))))
 
   ;; Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
   ;; Verifies X.509 SPKI key equality against expected-pub AND RFC 8446 CertificateVerify + Finished.
@@ -2325,17 +2432,16 @@
       ((fx>= (string-find pem-or-path "-----BEGIN CERTIFICATE-----" 0) 0) pem-or-path)
       (t (read-file pem-or-path))))
 
-  ;; Check each CertificateEntry length and extension vector without treating the chain as PKI trust.
+  ;; Check each CertificateEntry length without treating the chain as PKI trust. This client requests
+  ;; no status_request or SCT, so any CertificateEntry extension is unsolicited and rejected (RFC 8446 4.4.2).
   (def- tls-cert-entries-ok ((msg str) (i i64) (end i64)) -> bool
     (cond
       ((fx= i end) t)
       ((fx> (fx+ i 5) end) nil)
       (t
        (let* ((n (u24-be-at msg i)) (ext (fx+ (fx+ i 3) n)) (off (fx+ ext 2)))
-         (and (fx> n 0) (fx<= off end)
-              (let ((next (fx+ off (u16-be-at msg ext))))
-                (and (fx<= next end) (not (null (tls-extensions msg off next (map))))
-                     (tls-cert-entries-ok msg next end))))))))
+         (and (fx> n 0) (fx<= off end) (fx= (u16-be-at msg ext) 0)
+              (tls-cert-entries-ok msg off end))))))
 
   ;; Extract leaf DER only from a well-framed server Certificate with an empty request context.
   (def- tls-extract-leaf-cert ((msg str)) -> (? str)
@@ -2386,16 +2492,16 @@
   ;; Each complete message is hashed once, regardless of where records split or coalesce it.
   ;; Allows at most one RFC 8446 middlebox compatibility CCS strictly before EncryptedExtensions.
   (def- tls-client-flight ((fd i64) (hk (map sym str)) (tr str) (pin str) (ca-pem str) (require-ca bool) (sni str)
-                          (timeout-ms i64) (expected i64) (seq Word64) (buf str) (pub X509PublicKey)) -> (? TLSConnection) (!io !fs-ro)
+                          (deadline i64) (expected i64) (seq Word64) (buf str) (pub X509PublicKey)) -> (? TLSConnection) (!io !fs-ro)
     (let* ((allow-ccs (and (fx= expected 8) (fx= (word64-hi seq) 0) (fx= (word64-lo seq) 0) (equal buf "")))
-           (part (tls-read-hs fd timeout-ms (get hk 's-key) (get hk 's-iv) seq buf expected allow-ccs)))
+           (part (tls-read-hs fd deadline (get hk 's-key) (get hk 's-iv) seq buf expected allow-ccs)))
       (if (null part) (tls-abort fd)
         (let ((msg (at part 0)) (rest (at part 1)) (next (at part 2)))
           (cond
             ((fx= expected 8)
              (let ((ext (tls-ext-at msg 4)))
                (if (or (null ext) (not (tls-ee-valid ext))) (tls-abort fd)
-                 (tls-client-flight fd hk (cat tr msg) pin ca-pem require-ca sni timeout-ms 11 next rest pub))))
+                 (tls-client-flight fd hk (cat tr msg) pin ca-pem require-ca sni deadline 11 next rest pub))))
             ((fx= expected 11)
              (let* ((ders (tls-extract-cert-chain msg))
                     (ed-key (if (null ders) nil (tls-extract-cert-ed25519-pub (car ders))))
@@ -2412,9 +2518,9 @@
                                 (and (not (null key)) (eq (x509publickey-kind key) 'ed25519)
                                      (bytes-ct-eq (x509publickey-key key) pin)))))
                (if (or (null key) (not trusted) (not pinned)) (tls-abort fd)
-                 (tls-client-flight fd hk (cat tr msg) pin ca-pem require-ca sni timeout-ms 15 next rest key))))
+                 (tls-client-flight fd hk (cat tr msg) pin ca-pem require-ca sni deadline 15 next rest key))))
             ((fx= expected 15) (if (tls-verify-cv msg pub tr)
-                                 (tls-client-flight fd hk (cat tr msg) pin ca-pem require-ca sni timeout-ms 20 next rest pub)
+                                 (tls-client-flight fd hk (cat tr msg) pin ca-pem require-ca sni deadline 20 next rest pub)
                                  (tls-abort fd)))
             ((fx= expected 20) (if (and (equal rest "") (tls-finished-ok msg (get hk 's-hs) (sha256 tr)))
                                  (tls-client-send-finished fd hk (sha256 (cat tr msg))) (tls-abort fd)))
@@ -2435,13 +2541,14 @@
 
   ;; Start the authenticated server flight with EncryptedExtensions, before accepting any certificate.
   (def- tls-client-process-hs ((fd i64) (hk (map sym str)) (tr str) (pin str) (ca-pem str) (require-ca bool)
-                               (sni str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
-    (tls-client-flight fd hk tr pin ca-pem require-ca sni timeout-ms 8 (tls-seq-zero) ""
+                               (sni str) (deadline i64)) -> (? TLSConnection) (!io !fs-ro)
+    (tls-client-flight fd hk tr pin ca-pem require-ca sni deadline 8 (tls-seq-zero) ""
       (make-x509publickey 'none "" 0)))
 
-  ;; Install application traffic keys only after the expected Finished is verified.
+  ;; Install application traffic keys and secrets only after the expected Finished is verified.
   (def- tls-app-connection ((fd i64) (ak (map sym str)) (client bool)) -> TLSConnection
-    (make-tlsconnection fd client (get ak 'c-key) (get ak 'c-iv) (get ak 's-key) (get ak 's-iv) (tls-seq-zero) (tls-seq-zero)))
+    (make-tlsconnection fd client (get ak 'c-key) (get ak 'c-iv) (get ak 's-key) (get ak 's-iv) (tls-seq-zero) (tls-seq-zero)
+      (get ak 'c-ap) (get ak 's-ap) nil))
 
   ;; Send the client Finished before installing application keys.
   (def- tls-client-send-finished ((fd i64) (hk (map sym str)) (fh str)) -> (? TLSConnection) !io
@@ -2451,29 +2558,52 @@
         (tls-app-connection fd (tls13-derive-app-secrets (get hk 'hs-secret) fh) t))))
 
   ;; Accept one TLS 1.3 connection as server; handshake failure closes the accepted socket.
+  ;; timeout-ms bounds the wait for a client and, separately, the whole handshake (not each record).
   (def acr-tls-accept ((lfd i64) (cert-der str) (priv-seed str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
     (let ((fd (acr-tcp-accept lfd timeout-ms)))
-      (if (null fd) nil (tls-server-hs fd cert-der priv-seed timeout-ms))))
+      (if (null fd) nil (tls-server-hs fd cert-der priv-seed (tls-deadline timeout-ms)))))
 
-  ;; Reassemble and validate ClientHello before deriving keys or writing the server flight.
-  (def- tls-server-hs ((fd i64) (cert-der str) (seed str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
-    (let ((rec (tls-read-hs fd timeout-ms "" "" (tls-seq-zero) "" 1 nil)))
+  ;; Reassemble and validate ClientHello before deriving keys or writing the server flight. A hello that
+  ;; supports X25519 without sending its share gets exactly one HelloRetryRequest (RFC 8446 4.1.1).
+  (def- tls-server-hs ((fd i64) (cert-der str) (seed str) (deadline i64)) -> (? TLSConnection) (!io !fs-ro)
+    (let ((rec (tls-read-hs fd deadline "" "" (tls-seq-zero) "" 1 nil)))
       (if (or (null rec) (not (equal (at rec 1) "")) (fx> (len cert-der) 262131)
               (not (fx= (len seed) 32))) (tls-abort fd)
         (let* ((ch (at rec 0)) (hello (tls-parse-client-hello ch)))
-          (if (null hello) (tls-abort fd)
-            (let* ((priv (random32)) (shared (tls-shared-secret priv (car hello))))
-              (if (null shared) (tls-abort fd)
-                (let* ((sh (tls-build-server-hello (random32) (x25519-base priv) (cdr hello)))
-                       (tr (cat ch sh)) (hk (tls13-derive-hs-secrets shared (sha256 tr))))
-                  (if (or (null (tls-write-record fd 22 sh))
-                          (and (not (equal (cdr hello) "")) (null (tls-write-record fd 20 (bytes-byte 1)))))
-                    (tls-abort fd)
-                    (tls-server-send-flight fd hk tr cert-der seed timeout-ms))))))))))
+          (cond
+            ((null hello) (tls-abort fd))
+            ((equal (car hello) "") (tls-server-retry fd cert-der seed deadline ch (cdr hello)))
+            (t (tls-server-hello fd cert-der seed deadline ch hello nil)))))))
+
+  ;; Send HelloRetryRequest (plus the compatibility CCS), then require the second ClientHello to carry an
+  ;; X25519 share and the same session ID. The transcript restarts with message_hash(ClientHello1).
+  (def- tls-server-retry ((fd i64) (cert-der str) (seed str) (deadline i64) (ch1 str) (sid str)) -> (? TLSConnection) (!io !fs-ro)
+    (let* ((hrr (tls-build-hrr sid))
+           (sent (and (not (null (tls-write-record fd 22 hrr)))
+                      (or (equal sid "") (not (null (tls-write-record fd 20 (bytes-byte 1)))))))
+           (rec (if sent (tls-read-hs fd deadline "" "" (tls-seq-zero) "" 1 t) nil)))
+      (if (or (null rec) (not (equal (at rec 1) ""))) (tls-abort fd)
+        (let* ((ch2 (at rec 0)) (hello (tls-parse-client-hello ch2)))
+          (if (or (null hello) (equal (car hello) "") (not (equal (cdr hello) sid))) (tls-abort fd)
+            (tls-server-hello fd cert-der seed deadline
+              (cat (bytes-byte 254) (bytes-u24-be 32) (sha256 ch1) hrr ch2) hello t))))))
+
+  ;; Answer with ServerHello after the transcript prefix, sending the compatibility CCS once (unless a
+  ;; retry already did) for a nonempty legacy session ID, then write the encrypted server flight.
+  (def- tls-server-hello ((fd i64) (cert-der str) (seed str) (deadline i64) (prefix str) (hello (pair str str))
+                          (ccs-sent bool)) -> (? TLSConnection) (!io !fs-ro)
+    (let* ((priv (random32)) (shared (tls-shared-secret priv (car hello))))
+      (if (null shared) (tls-abort fd)
+        (let* ((sh (tls-build-server-hello (random32) (x25519-base priv) (cdr hello)))
+               (tr (cat prefix sh)) (hk (tls13-derive-hs-secrets shared (sha256 tr))))
+          (if (or (null (tls-write-record fd 22 sh))
+                  (and (not ccs-sent) (not (equal (cdr hello) "")) (null (tls-write-record fd 20 (bytes-byte 1)))))
+            (tls-abort fd)
+            (tls-server-send-flight fd hk tr cert-der seed deadline))))))
 
   ;; Write server flight messages, splitting large messages without resetting their sequence number.
   (def- tls-server-send-flight ((fd i64) (hk (map sym str)) (tr str) (der str) (seed str)
-                                     (timeout-ms i64)) -> (? TLSConnection) !io
+                                     (deadline i64)) -> (? TLSConnection) !io
     (let* ((sk (get hk 's-key)) (iv (get hk 's-iv))
            (ee (tls-build-ee)) (cert (tls-build-cert der))
            (tr (cat tr ee cert)) (cv (tls-build-cv seed (sha256 tr)))
@@ -2483,22 +2613,52 @@
            (seq (if (null seq) nil (tls-write-hs fd sk iv seq cv 0)))
            (seq (if (null seq) nil (tls-write-hs fd sk iv seq fin 0))))
       (if (null seq) (tls-abort fd)
-        (tls-server-read-fin fd hk (sha256 (cat tr fin)) timeout-ms))))
+        (tls-server-read-fin fd hk (sha256 (cat tr fin)) deadline))))
 
   ;; Verify the reassembled client Finished, then derive application keys up to server Finished.
-  (def- tls-server-read-fin ((fd i64) (hk (map sym str)) (fh str) (timeout-ms i64)) -> (? TLSConnection) !io
-    (let ((fin (tls-read-hs fd timeout-ms (get hk 'c-key) (get hk 'c-iv) (tls-seq-zero) "" 20 t)))
+  (def- tls-server-read-fin ((fd i64) (hk (map sym str)) (fh str) (deadline i64)) -> (? TLSConnection) !io
+    (let ((fin (tls-read-hs fd deadline (get hk 'c-key) (get hk 'c-iv) (tls-seq-zero) "" 20 t)))
       (if (and (not (null fin)) (equal (at fin 1) "") (tls-finished-ok (at fin 0) (get hk 'c-hs) fh))
         (tls-app-connection fd (tls13-derive-app-secrets (get hk 'hs-secret) fh) nil)
         (tls-abort fd))))
 
   ;; ---- Application Data API ----
 
+  ;; Copy the state with one direction's traffic secret, key, IV and sequence replaced.
+  (def- tls-set-dir ((c TLSConnection) (client-dir bool) (secret str) (key str) (iv str) (seq Word64)
+                     (owed bool)) -> TLSConnection
+    (make-tlsconnection (tlsconnection-fd c) (tlsconnection-client c)
+      (if client-dir key (tlsconnection-c-key c)) (if client-dir iv (tlsconnection-c-iv c))
+      (if client-dir (tlsconnection-s-key c) key) (if client-dir (tlsconnection-s-iv c) iv)
+      (if client-dir seq (tlsconnection-c-seq c)) (if client-dir (tlsconnection-s-seq c) seq)
+      (if client-dir secret (tlsconnection-c-secret c)) (if client-dir (tlsconnection-s-secret c) secret) owed))
+
   ;; Copy the state with one current direction's record sequence advanced.
-  (def- tls-update-seq ((conn TLSConnection) (client-direction bool) (seq Word64)) -> TLSConnection
-    (make-tlsconnection (tlsconnection-fd conn) (tlsconnection-client conn)
-      (tlsconnection-c-key conn) (tlsconnection-c-iv conn) (tlsconnection-s-key conn) (tlsconnection-s-iv conn)
-      (if client-direction seq (tlsconnection-c-seq conn)) (if client-direction (tlsconnection-s-seq conn) seq)))
+  (def- tls-update-seq ((c TLSConnection) (client-dir bool) (seq Word64)) -> TLSConnection
+    (tls-set-dir c client-dir (if client-dir (tlsconnection-c-secret c) (tlsconnection-s-secret c))
+      (if client-dir (tlsconnection-c-key c) (tlsconnection-s-key c))
+      (if client-dir (tlsconnection-c-iv c) (tlsconnection-s-iv c)) seq (tlsconnection-update-owed c)))
+
+  ;; RFC 8446 7.2: replace one direction's traffic secret with its "traffic upd" successor, restart its
+  ;; sequence at zero, and record whether this side now owes the peer a KeyUpdate.
+  (def- tls-rotate ((c TLSConnection) (client-dir bool) (owed bool)) -> TLSConnection
+    (let ((next (hkdf-expand-label (if client-dir (tlsconnection-c-secret c) (tlsconnection-s-secret c)) "traffic upd" "" 32)))
+      (tls-set-dir c client-dir next (hkdf-expand-label next "key" "" 32) (hkdf-expand-label next "iv" "" 12)
+        (tls-seq-zero) owed)))
+
+  ;; This endpoint's write sequence (the client direction for a client).
+  (def- tls-write-seq ((c TLSConnection)) -> Word64
+    (if (tlsconnection-client c) (tlsconnection-c-seq c) (tlsconnection-s-seq c)))
+
+  ;; Send KeyUpdate under the current write key, then switch this side's sending keys (RFC 8446 4.6.3).
+  (def- tls-send-key-update ((c TLSConnection) (request bool)) -> (? TLSConnection) !io
+    (let ((client (tlsconnection-client c)) (seq (tls-write-seq c)))
+      (if (or (not (tls-seq-ok seq))
+              (null (tls-write-enc (tlsconnection-fd c) (if client (tlsconnection-c-key c) (tlsconnection-s-key c))
+                      (if client (tlsconnection-c-iv c) (tlsconnection-s-iv c)) seq 22
+                      (cat (bytes-byte 24) (bytes-u24-be 1) (bytes-byte (if request 1 0))))))
+        nil
+        (tls-rotate c client nil))))
 
   ;; Write application records without wrapping or resetting the current key's sequence.
   (def- tls-write-loop ((conn TLSConnection) (key str) (iv str) (data str) (off i64) (seq Word64)) -> (? TLSConnection) !io
@@ -2508,13 +2668,20 @@
         (if (null wr) (tls-abort fd)
           (tls-write-loop conn key iv data end (tls-seq-next seq))))))
 
-  ;; Write application data. Use only the returned state; nil is terminal and already closes the socket.
+  ;; Write application data, first sending any KeyUpdate the peer requested.
+  ;; Use only the returned state; nil is terminal and already closes the socket.
   (def acr-tls-write ((conn TLSConnection) (data str)) -> (? TLSConnection) !io
-    (let* ((client (tlsconnection-client conn))
-           (seq (if client (tlsconnection-c-seq conn) (tlsconnection-s-seq conn))))
-      (if (not (tls-seq-ok seq)) (tls-abort (tlsconnection-fd conn))
-        (tls-write-loop conn (if client (tlsconnection-c-key conn) (tlsconnection-s-key conn))
-          (if client (tlsconnection-c-iv conn) (tlsconnection-s-iv conn)) data 0 seq))))
+    (let ((c (if (tlsconnection-update-owed conn) (tls-send-key-update conn nil) conn)))
+      (if (or (null c) (not (tls-seq-ok (tls-write-seq c)))) (tls-abort (tlsconnection-fd conn))
+        (let ((client (tlsconnection-client c)))
+          (tls-write-loop c (if client (tlsconnection-c-key c) (tlsconnection-s-key c))
+            (if client (tlsconnection-c-iv c) (tlsconnection-s-iv c)) data 0 (tls-write-seq c))))))
+
+  ;; Send a TLS 1.3 KeyUpdate and move to the next sending keys; request-peer asks the peer to update too.
+  ;; Use only the returned state; nil is terminal and already closes the socket.
+  (def acr-tls-key-update ((conn TLSConnection) (request-peer bool)) -> (? TLSConnection) !io
+    (let ((c (tls-send-key-update conn request-peer)))
+      (if (null c) (tls-abort (tlsconnection-fd conn)) c)))
 
   ;; Validate one NewSessionTicket's vectors. This profile intentionally discards tickets.
   (def- tls-ticket-ok ((msg str)) -> bool
@@ -2525,131 +2692,243 @@
                   (let ((size (u16-be-at msg ticket)))
                     (and (fx> size 0) (not (null (tls-ext-at msg (fx+ (fx+ ticket 2) size)))))))))))
 
-  ;; Consume complete tickets and retain at most one partial ticket for the next record.
-  (def- tls-consume-tickets ((buf str) (off i64)) -> (? str)
-    (let ((n (len buf)))
+  ;; Split one post-handshake record into complete messages, holding at most one partial message as
+  ;; fragments joined once, so reassembly stays linear. Only NewSessionTicket (clients) and 5-byte
+  ;; KeyUpdate types are accepted, checked as soon as the 4-byte header is known.
+  (def- tls-ph-split ((body str) (off i64) (pend (list str)) (have i64) (want i64) (msgs (list str))
+                      (client bool)) -> (? TLSPostHs)
+    (let ((n (len body)))
       (cond
-        ((fx= off n) "")
-        ((not (fx= (byte buf off) 4)) nil)
-        ((fx> (fx+ off 4) n) (sub buf off n))
+        ((fx= off n) (vec (reverse msgs) pend have want))
+        ((fx< want 0)
+         (let* ((take (if (fx< (fx- n off) (fx- 4 have)) (fx- n off) (fx- 4 have)))
+                (hdr (cat (bytes-concat (reverse pend)) (sub body off (fx+ off take)))))
+           (if (fx< (len hdr) 4) (vec (reverse msgs) (list hdr) (len hdr) -1)
+             (let ((typ (byte hdr 0)) (total (fx+ 4 (u24-be-at hdr 1))))
+               (if (or (and (fx= typ 4) client (fx<= total 131850)) (and (fx= typ 24) (fx= total 5)))
+                 (tls-ph-split body (fx+ off take) (list hdr) 4 total msgs client)
+                 nil)))))
         (t
-         (let ((end (fx+ (fx+ off 4) (u24-be-at buf (fx+ off 1)))))
-           (cond
-             ((fx> (fx- end off) 131850) nil)
-             ((fx> end n) (sub buf off n))
-             ((not (tls-ticket-ok (sub buf off end))) nil)
-             (t (tls-consume-tickets buf end))))))))
+         (let* ((take (if (fx< (fx- n off) (fx- want have)) (fx- n off) (fx- want have)))
+                (pend (cons (sub body off (fx+ off take)) pend)) (have (fx+ have take)))
+           (if (fx< have want) (vec (reverse msgs) pend have want)
+             (tls-ph-split body (fx+ off take) nil 0 -1 (cons (bytes-concat (reverse pend)) msgs) client)))))))
 
-  ;; Consume application records or authenticated warning close_notify; reject invalid alert levels,
-  ;; other alerts, key transitions, and unbounded post-handshake ticket floods.
-  (def- (tls-read-loop r) ((conn TLSConnection) (key str) (iv str) (timeout-ms i64) (seq Word64) (pending str) (rem-tickets i64))
-                          -> (? (pair TLSConnection r)) !io
-    (if (not (tls-seq-ok seq)) nil
-      (let* ((rec (tls-read-record (tlsconnection-fd conn) timeout-ms))
-             (dec (if (null rec) nil (tls-decrypt-record rec key iv seq))))
-        (if (null dec) nil
-          (let ((ct (car dec)) (body (cdr dec)) (next (tls-seq-next seq)) (client (tlsconnection-client conn)))
-            (cond
-              ((and (fx= ct 22) client)
-               (if (fx<= rem-tickets 0)
-                 nil
-                 (let ((rest (tls-consume-tickets (cat pending body) 0)))
-                   (if (null rest) nil (tls-read-loop conn key iv timeout-ms next rest (fx- rem-tickets 1))))))
-              ((not (equal pending "")) nil)
-              ((or (fx= ct 23) (and (fx= ct 21) (fx= (len body) 2) (fx= (byte body 0) 1) (fx= (byte body 1) 0)))
-               (cons (tls-update-seq conn (not client) next) (if (fx= ct 23) body 'eof)))
-              (t nil)))))))
+  ;; Apply complete post-handshake messages in order. A KeyUpdate must be the last message of its record
+  ;; with nothing held (it changes keys); it installs the peer's next secret, and update_requested makes
+  ;; this side owe its own KeyUpdate before its next application data.
+  (def- tls-ph-apply ((c TLSConnection) (msgs (list str)) (aligned bool)) -> (? TLSConnection)
+    (if (null msgs) c
+      (let ((m (car msgs)))
+        (cond
+          ((fx= (byte m 0) 4) (if (tls-ticket-ok m) (tls-ph-apply c (cdr msgs) aligned) nil))
+          ((and (fx= (byte m 0) 24) aligned (null (cdr msgs)) (fx<= (byte m 4) 1))
+           (tls-rotate c (not (tlsconnection-client c)) (or (tlsconnection-update-owed c) (fx= (byte m 4) 1))))
+          (t nil)))))
 
-  ;; Read application data or authenticated close_notify ('eof).
-  ;; nil is terminal, including timeout. The caller still owns and must close the socket.
+  ;; Consume application records, authenticated warning close_notify, NewSessionTicket and KeyUpdate;
+  ;; reject invalid alert levels and other alerts. One call shares a single deadline and accepts at most
+  ;; budget post-handshake records, so ticket or KeyUpdate floods cannot pin it.
+  (def- (tls-read-loop r) ((conn TLSConnection) (deadline i64) (pend (list str)) (have i64) (want i64)
+                           (budget i64)) -> (? (pair TLSConnection r)) !io
+    (let* ((client (tlsconnection-client conn))
+           (seq (if client (tlsconnection-s-seq conn) (tlsconnection-c-seq conn))))
+      (if (or (fx<= budget 0) (not (tls-seq-ok seq))) nil
+        (let* ((rec (tls-read-record (tlsconnection-fd conn) deadline))
+               (dec (if (null rec) nil
+                      (tls-decrypt-record rec (if client (tlsconnection-s-key conn) (tlsconnection-c-key conn))
+                        (if client (tlsconnection-s-iv conn) (tlsconnection-c-iv conn)) seq))))
+          (if (null dec) nil
+            (let ((ct (car dec)) (body (cdr dec)) (next (tls-update-seq conn (not client) (tls-seq-next seq))))
+              (cond
+                ((fx= ct 22)
+                 (let ((sp (tls-ph-split body 0 pend have want nil client)))
+                   (if (null sp) nil
+                     (let ((c2 (tls-ph-apply next (at sp 0) (fx= (at sp 2) 0))))
+                       (if (null c2) nil (tls-read-loop c2 deadline (at sp 1) (at sp 2) (at sp 3) (fx- budget 1)))))))
+                ((not (fx= have 0)) nil)
+                ((or (fx= ct 23) (and (fx= ct 21) (fx= (len body) 2) (fx= (byte body 0) 1) (fx= (byte body 1) 0)))
+                 (cons next (if (fx= ct 23) body 'eof)))
+                (t nil))))))))
+
+  ;; Coalesced and fragmented NewSessionTicket/KeyUpdate records reassemble; a KeyUpdate that is not last in
+  ;; its record, an unknown request value, a server-bound ticket or an unexpected type are all rejected.
+  (def- tls-post-hs-self-check () -> bool
+    (let* ((sec (zero-bytes 32)) (iv (zero-bytes 12))
+           (conn (make-tlsconnection -1 t sec iv sec iv (tls-seq-zero) (make-word64 0 7) sec sec nil))
+           (ku (cat (bytes-byte 24) (bytes-u24-be 1) (bytes-byte 1)))
+           (nst (cat (bytes-byte 4) (bytes-u24-be 15) (bytes-u32-be 3600) (bytes-u32-be 0) (bytes-byte 1) "a"
+                     (bytes-u16-be 1) "b" (bytes-u16-be 0)))
+           (both (tls-ph-split (cat nst ku) 0 nil 0 -1 nil t))
+           (rot (if (null both) nil (tls-ph-apply conn (at both 0) (fx= (at both 2) 0))))
+           (half (tls-ph-split (sub ku 0 2) 0 nil 0 -1 nil t))
+           (rest (if (null half) nil (tls-ph-split (sub ku 2 5) 0 (at half 1) (at half 2) (at half 3) nil t)))
+           (late (tls-ph-split (cat ku nst) 0 nil 0 -1 nil t)))
+      (and (not (null rot)) (tlsconnection-update-owed rot)
+           (equal (tlsconnection-s-secret rot) (hkdf-expand-label sec "traffic upd" "" 32))
+           (equal (word64-be (tlsconnection-s-seq rot)) (word64-be (tls-seq-zero)))
+           (equal (tlsconnection-c-secret rot) sec)
+           (not (null half)) (null (at half 0)) (fx= (at half 2) 2)
+           (not (null rest)) (fx= (len (at rest 0)) 1) (fx= (at rest 2) 0)
+           (not (null late)) (null (tls-ph-apply conn (at late 0) t))
+           (null (tls-ph-apply conn (list (cat (bytes-byte 24) (bytes-u24-be 1) (bytes-byte 2))) t))
+           (null (tls-ph-split nst 0 nil 0 -1 nil nil))
+           (null (tls-ph-split (cat (bytes-byte 13) (bytes-u24-be 1) (bytes-byte 0)) 0 nil 0 -1 nil t))
+           (null (tls-ph-split (cat (bytes-byte 24) (bytes-u24-be 2) (bytes-u16-be 0)) 0 nil 0 -1 nil t)))))
+
+  ;; Read application data or authenticated close_notify ('eof), handling KeyUpdate and tickets.
+  ;; timeout-ms bounds the whole call. nil is terminal, including timeout; the caller must close the socket.
   (def (acr-tls-read r) ((conn TLSConnection) (timeout-ms i64)) -> (? (pair TLSConnection r)) !io
-    (let ((client (tlsconnection-client conn)))
-      (tls-read-loop conn (if client (tlsconnection-s-key conn) (tlsconnection-c-key conn))
-        (if client (tlsconnection-s-iv conn) (tlsconnection-c-iv conn)) timeout-ms
-        (if client (tlsconnection-s-seq conn) (tlsconnection-c-seq conn)) "" 16)))
+    (tls-read-loop conn (tls-deadline timeout-ms) nil 0 -1 32))
 
   ;; Send close_notify when the write sequence is still usable, then release the socket once.
   (def acr-tls-close ((conn TLSConnection)) -> bool !io
     (let ((fd (tlsconnection-fd conn)) (client (tlsconnection-client conn)))
       (tls-write-enc fd (if client (tlsconnection-c-key conn) (tlsconnection-s-key conn))
-        (if client (tlsconnection-c-iv conn) (tlsconnection-s-iv conn))
-        (if client (tlsconnection-c-seq conn) (tlsconnection-s-seq conn)) 21 (bytes-u16-be 256))
+        (if client (tlsconnection-c-iv conn) (tlsconnection-s-iv conn)) (tls-write-seq conn) 21 (bytes-u16-be 256))
       (acr-tcp-close fd)))
 
   ;; ============================================================
   ;; 7. HTTPS Convenience API
   ;; ============================================================
 
-  ;; Tail-recursive HTTPS accept loop; waits indefinitely until acr-https-stop closes lfd.
-  (def- (acr-https-accept-loop r) ((lfd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r)))) -> bool (!io !fs-ro !actors !dyn)
+  ;; Bytes allowed before the blank line ending an HTTP header block (the lib/acr_http.aln default).
+  (def- https-max-header () -> i64 65536)
+
+  ;; Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
+  (def- (https-conn-actor r) ((fd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r)))
+                              (reaper pid)) -> bool (!io !fs-ro !actors !dyn)
+    (acr-https-handle-conn fd cert-der priv-seed handler)
+    (send reaper (list 'closed (self)))
+    t)
+
+  ;; Spawn and monitor one worker per accepted socket, closing the socket of any worker that crashes or is
+  ;; killed (a stale handle close is a no-op), so handler failures never leak descriptors or hang clients.
+  ;; After 'stop it exits once every worker has finished.
+  (def- (https-reaper r) ((cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r)))
+                          (active (map pid i64)) (stopping bool)) -> bool (!io !fs-ro !actors !dyn)
+    (if (and stopping (fx= (len active) 0)) t
+      (let ((msg (recv)))
+        (cond
+          ((and (pairp msg) (eq (car msg) 'accept))
+           (let* ((fd (nth 1 msg)) (me (self))
+                  (w (spawn (lambda () (https-conn-actor fd cert-der priv-seed handler me)) nil)))
+             (monitor w)
+             (https-reaper cert-der priv-seed handler (put active w fd) stopping)))
+          ((and (pairp msg) (or (eq (car msg) 'closed) (eq (car msg) 'down)) (has active (nth 1 msg)))
+           (progn
+             (if (eq (car msg) 'down) (acr-tcp-close (get active (nth 1 msg))) nil)
+             (https-reaper cert-der priv-seed handler (del active (nth 1 msg)) stopping)))
+          ((eq msg 'stop) (https-reaper cert-der priv-seed handler active t))
+          (t (https-reaper cert-der priv-seed handler active stopping))))))
+
+  ;; Accept until acr-https-stop closes the listener. A zero-byte read reports whether the listener handle is
+  ;; still open, so transient accept failures (EMFILE, a full handle table) back off and retry instead of
+  ;; silently ending the server; accept itself waits indefinitely, so idle periods are harmless.
+  (def- acr-https-accept-loop ((lfd i64) (reaper pid)) -> bool (!io !actors)
     (let ((fd (acr-tcp-accept lfd -1)))
-      (if (not (null fd))
-        (progn
-          (spawn (lambda ()
-            (acr-https-handle-conn fd cert-der priv-seed handler))
-            nil)
-          (acr-https-accept-loop lfd cert-der priv-seed handler))
-        nil)))
+      (cond
+        ((not (null fd)) (progn (send reaper (list 'accept fd)) (acr-https-accept-loop lfd reaper)))
+        ((null (acr-tcp-read lfd 0 0)) (progn (send reaper 'stop) t))
+        (t (progn (recv-match ((:after 20) nil)) (acr-https-accept-loop lfd reaper))))))
 
   ;; Start HTTPS with a handler receiving :method, :path, :query and :body strings.
   ;; The returned listener handle supplies the bound port and supports stop.
   (def (acr-https-start r) ((port i64) (handler (fn ((map sym str)) (map sym r))) (cert-der str) (priv-seed str)) -> (map sym i64) (!io !fs-ro !actors !dyn)
-    (let* ((lr (acr-tcp-listen port))
-           (lfd (car lr))
-           (actual-port (cdr lr))
-           (parent (self))
-           (srv-pid (spawn (lambda ()
-                     (send parent (list 'ready actual-port))
-                     (acr-https-accept-loop lfd cert-der priv-seed handler))
-                   nil)))
-      (recv-match ((list 'ready p) (map 'lfd lfd 'port p))
-                  ((:after 5000) (error "acr-https-start timeout")))))
+    (let ((lr (acr-tcp-listen port)))
+      (if (null lr) (error "acr-https-start: cannot listen")
+        (let* ((lfd (car lr))
+               (actual-port (cdr lr))
+               (parent (self))
+               (reaper (spawn (lambda () (https-reaper cert-der priv-seed handler (map) nil)) nil))
+               (srv-pid (spawn (lambda ()
+                         (send parent (list 'ready actual-port))
+                         (acr-https-accept-loop lfd reaper))
+                       nil)))
+          (recv-match ((list 'ready p) (map 'lfd lfd 'port p))
+                      ((:after 5000) (error "acr-https-start timeout")))))))
 
   ;; Get HTTPS server port.
   (def acr-https-port ((handle (map sym i64))) -> i64
     (get handle 'port))
 
-  ;; Stop HTTPS server.
+  ;; Stop HTTPS server: closing the listener wakes the accept loop, which then retires the reaper.
   (def acr-https-stop ((handle (map sym i64))) -> bool (!io !actors)
     (acr-tcp-close (get handle 'lfd))
     t)
 
-  ;; Read complete HTTP request (headers + declared Content-Length body) over TLS before dispatch.
-  ;; Bounds consecutive zero-length Application Data records so an idle/empty-record peer cannot stall forever.
-  (def- acr-https-read-req-loop ((conn TLSConnection) (timeout-ms i64) (acc str) (max-len i64) (rem-empty i64)) -> (? (pair TLSConnection str)) !io
-    (if (fx>= (len acc) max-len)
-      nil
-      (let ((bs (find-http-body-start acc 0)))
-        (if (fx>= bs 0)
-          (let ((cl (parse-http-content-length acc 0 bs -2)))
-            (cond
-              ((fx= cl -1) nil)
-              ((fx= cl -2) (cons conn acc))
-              ((fx>= (fx- (len acc) bs) cl) (cons conn (sub acc 0 (fx+ bs cl))))
-              (t
-               (let ((rd (acr-tls-read conn timeout-ms)))
-                 (if (or (null rd) (eq (cdr rd) 'eof))
-                   nil
-                   (let* ((chunk (cdr rd))
-                          (ne (if (fx= (len chunk) 0) (fx- rem-empty 1) 16)))
-                     (if (fx< ne 0)
-                       nil
-                       (acr-https-read-req-loop (car rd) timeout-ms (cat acc chunk) max-len ne))))))))
-          (let ((rd (acr-tls-read conn timeout-ms)))
-            (if (or (null rd) (eq (cdr rd) 'eof))
-              nil
-              (let* ((chunk (cdr rd))
-                     (ne (if (fx= (len chunk) 0) (fx- rem-empty 1) 16)))
-                (if (fx< ne 0)
-                  nil
-                  (acr-https-read-req-loop (car rd) timeout-ms (cat acc chunk) max-len ne)))))))))
+  ;; Incremental HTTP message reader: reversed chunks, byte count, last three bytes, header end (-1 until
+  ;; seen) and message length (-1 unknown, -2 without Content-Length, else header end plus Content-Length).
+  (struct HttpAcc (chunks (list str)) (total i64) (tail str) (body-start i64) (want i64))
 
-  ;; Handle one HTTPS connection (reads complete HTTP request before dispatch; never reuses AEAD nonces).
+  ;; An empty reader.
+  (def- http-acc-new () -> HttpAcc (make-httpacc nil 0 "" -1 -1))
+
+  ;; Offset just past the first CRLFCRLF that ends in data appended at stream offset base, or -1.
+  ;; Only the three bytes before data need rescanning, so every byte is searched a bounded number of times.
+  (def- http-acc-find-end ((tail str) (data str) (base i64)) -> i64
+    (let ((j (string-find (cat tail (sub data 0 (if (fx< (len data) 3) (len data) 3))) "\r\n\r\n" 0)))
+      (if (fx>= j 0) (fx+ (fx- base (len tail)) (fx+ j 4))
+        (let ((k (string-find data "\r\n\r\n" 0)))
+          (if (fx< k 0) -1 (fx+ base (fx+ k 4)))))))
+
+  ;; The last three stream bytes after appending data.
+  (def- http-acc-tail ((tail str) (data str)) -> str
+    (if (fx>= (len data) 3) (sub data (fx- (len data) 3) (len data))
+      (let ((j (cat tail data))) (sub j (if (fx> (len j) 3) (fx- (len j) 3) 0) (len j)))))
+
+  ;; Join the received chunks once.
+  (def- http-acc-bytes ((a HttpAcc)) -> str (bytes-concat (reverse (httpacc-chunks a))))
+
+  ;; Append one decrypted chunk in linear time, parsing Content-Length once when the header block ends.
+  ;; An empty chunk (a zero-length RFC 8446 Application Data record) leaves the reader unchanged. nil
+  ;; rejects an oversized header block or message, or a malformed/duplicate Content-Length or any
+  ;; Transfer-Encoding.
+  (def- http-acc-push ((a HttpAcc) (data str) (max-len i64)) -> (? HttpAcc)
+    (if (fx= (len data) 0) a
+      (let* ((base (httpacc-total a)) (total (fx+ base (len data))) (chunks (cons data (httpacc-chunks a))))
+        (cond
+          ((fx> total max-len) nil)
+          ((fx>= (httpacc-body-start a) 0) (make-httpacc chunks total "" (httpacc-body-start a) (httpacc-want a)))
+          (t
+           (let ((bs (http-acc-find-end (httpacc-tail a) data base)))
+             (cond
+               ((fx< bs 0)
+                (if (fx> total (https-max-header)) nil (make-httpacc chunks total (http-acc-tail (httpacc-tail a) data) -1 -1)))
+               ((fx> bs (https-max-header)) nil)
+               (t
+                (let* ((buf (bytes-concat (reverse chunks))) (cl (parse-http-content-length buf 0 bs -2)))
+                  (cond
+                    ((fx= cl -1) nil)
+                    ((fx= cl -2) (make-httpacc (list buf) total "" bs -2))
+                    ((fx> (fx+ bs cl) max-len) nil)
+                    (t (make-httpacc (list buf) total "" bs (fx+ bs cl)))))))))))))
+
+  ;; Read one complete HTTP request over TLS before dispatch, under one deadline for the whole request.
+  ;; Without Content-Length the request ends at its header block. At most rem-empty consecutive zero-length
+  ;; Application Data records are tolerated, so an empty-record peer fails fast.
+  (def- acr-https-read-req-loop ((conn TLSConnection) (deadline i64) (acc HttpAcc) (max-len i64) (rem-empty i64))
+                                -> (? (pair TLSConnection str)) !io
+    (cond
+      ((fx= (httpacc-want acc) -2) (cons conn (http-acc-bytes acc)))
+      ((and (fx>= (httpacc-want acc) 0) (fx>= (httpacc-total acc) (httpacc-want acc)))
+       (cons conn (sub (http-acc-bytes acc) 0 (httpacc-want acc))))
+      (t
+       (let ((rd (acr-tls-read conn (tls-ms-left deadline))))
+         (cond
+           ((or (null rd) (eq (cdr rd) 'eof)) nil)
+           ((fx= (len (cdr rd)) 0)
+            (if (fx<= rem-empty 0) nil (acr-https-read-req-loop (car rd) deadline acc max-len (fx- rem-empty 1))))
+           (t
+            (let ((next (http-acc-push acc (cdr rd) max-len)))
+              (if (null next) nil (acr-https-read-req-loop (car rd) deadline next max-len 16)))))))))
+
+  ;; Handle one HTTPS connection: a 10 s handshake and 30 s request budget, then one response.
   (def- (acr-https-handle-conn r) ((fd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r)))) -> bool (!io !fs-ro !actors !dyn)
-    (let ((conn (tls-server-hs fd cert-der priv-seed 10000)))
+    (let ((conn (tls-server-hs fd cert-der priv-seed (tls-deadline 10000))))
       (if (null conn)
         nil
-        (let ((rd (acr-https-read-req-loop conn 10000 "" 4194304 16)))
+        (let ((rd (acr-https-read-req-loop conn (tls-deadline 30000) (http-acc-new) 4194304 16)))
           (if (null rd)
             (acr-tcp-close (tlsconnection-fd conn))
             (let* ((conn2 (car rd))
@@ -2674,15 +2953,45 @@
            (body (if (fx< start 0) "" (sub data start (len data)))))
       (funcall handler (map ':method method ':path path ':query query ':body body))))
 
-  ;; Build simple HTTP response.
+  ;; Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF.
+  (def- http-value-ok ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((c (byte s i)))
+          (and (or (fx= c 9) (and (fx>= c 32) (not (fx= c 127)))) (http-value-ok s (fx+ i 1))))))
+
+  ;; True when s[i..) is all ASCII digits.
+  (def- http-digits-ok ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (http-digits-ok s (fx+ i 1)))))
+
+  ;; Standard reason phrases for common codes; other valid codes get a neutral phrase.
+  (def- http-reason ((code i64)) -> str
+    (cond ((fx= code 200) "OK") ((fx= code 201) "Created") ((fx= code 204) "No Content")
+          ((fx= code 301) "Moved Permanently") ((fx= code 302) "Found") ((fx= code 304) "Not Modified")
+          ((fx= code 400) "Bad Request") ((fx= code 401) "Unauthorized") ((fx= code 403) "Forbidden")
+          ((fx= code 404) "Not Found") ((fx= code 405) "Method Not Allowed") ((fx= code 413) "Content Too Large")
+          ((fx= code 500) "Internal Server Error") ((fx= code 503) "Service Unavailable") (t "Status")))
+
+  ;; Serialize a validated status line, Content-Type, exact Content-Length and body.
+  (def- http-resp-wire ((code i64) (ct str) (body str)) -> str
+    (cat "HTTP/1.1 " (number-to-string code) " " (http-reason code) "\r\n"
+         "Content-Type: " ct "\r\n"
+         "Content-Length: " (number-to-string (len body)) "\r\n"
+         "Connection: close\r\n\r\n" body))
+
+  ;; Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string), a Content-Type
+  ;; that is not one header field value, or a non-string body becomes a 500, so handler output that echoes
+  ;; request data can never split the response or inject headers.
   (def- (build-http-resp v) ((resp (map sym v))) -> str
     (let* ((status (if (has resp ':status) (get resp ':status) 200))
            (body (if (has resp ':body) (get resp ':body) ""))
-           (ct (if (has resp ':content-type) (get resp ':content-type) "text/plain")))
-      (cat "HTTP/1.1 " (str status) " OK\r\n"
-           "Content-Type: " ct "\r\n"
-           "Content-Length: " (number-to-string (len body)) "\r\n"
-           "Connection: close\r\n\r\n" body)))
+           (ct (if (has resp ':content-type) (get resp ':content-type) "text/plain"))
+           (code (cond ((and (numberp status) (>= status 100) (<= status 999)) (int status))
+                       ((and (stringp status) (fx= (len status) 3) (http-digits-ok status 0)
+                             (not (fx= (byte status 0) 48))) (int status))
+                       (t -1))))
+      (if (and (fx> code 0) (stringp body) (stringp ct) (fx> (len ct) 0) (http-value-ok ct 0))
+        (http-resp-wire code ct body)
+        (http-resp-wire 500 "text/plain" "Internal Server Error"))))
 
   ;; Make HTTPS GET request (unpinned).
   (def acr-https-get ((host str) (port i64) (path str)) -> (? str) (!io !fs-ro)
@@ -2764,45 +3073,59 @@
   (def- https-wire-atom-p ((s str)) -> bool
     (and (fx> (len s) 0) (https-wire-atom-loop s 0 (len s))))
 
-  ;; Read HTTPS response records until authenticated close_notify ('eof), rejecting truncated/error reads
-  ;; and bounding consecutive zero-length Application Data records.
-  (def- acr-https-read-loop ((conn TLSConnection) (timeout-ms i64) (acc str) (max-len i64) (rem-empty i64)) -> (? (pair TLSConnection str)) !io
-    (if (fx>= (len acc) max-len)
-      nil
-      (let ((rd (acr-tls-read conn timeout-ms)))
+  ;; Read the HTTPS response until its Content-Length is satisfied or close_notify arrives, with the same
+  ;; linear-time reader, one deadline and the same consecutive zero-length record bound as the server.
+  (def- acr-https-read-loop ((conn TLSConnection) (deadline i64) (acc HttpAcc) (max-len i64) (rem-empty i64))
+                            -> (? (pair TLSConnection str)) !io
+    (if (and (fx>= (httpacc-want acc) 0) (fx>= (httpacc-total acc) (httpacc-want acc)))
+      (cons conn (http-acc-bytes acc))
+      (let ((rd (acr-tls-read conn (tls-ms-left deadline))))
         (cond
           ((null rd) nil)
-          ((eq (cdr rd) 'eof) (cons (car rd) acc))
+          ((eq (cdr rd) 'eof) (cons (car rd) (http-acc-bytes acc)))
+          ((fx= (len (cdr rd)) 0)
+           (if (fx<= rem-empty 0) nil (acr-https-read-loop (car rd) deadline acc max-len (fx- rem-empty 1))))
           (t
-           (let* ((conn2 (car rd))
-                  (data (cdr rd))
-                  (ne (if (fx= (len data) 0) (fx- rem-empty 1) 16)))
-             (if (fx< ne 0)
-               nil
-               (let* ((acc2 (cat acc data))
-                      (bs (find-http-body-start acc2 0)))
-                 ;; Only complete early when the full header block has unambiguous Content-Length (no TE/dups).
-                 (if (fx>= bs 0)
-                   (let ((cl (parse-http-content-length acc2 0 bs -2)))
-                     (cond
-                       ((fx= cl -1) nil)
-                       ((and (fx>= cl 0) (fx>= (fx- (len acc2) bs) cl)) (cons conn2 acc2))
-                       (t (acr-https-read-loop conn2 timeout-ms acc2 max-len ne))))
-                   (acr-https-read-loop conn2 timeout-ms acc2 max-len ne))))))))))
+           (let ((next (http-acc-push acc (cdr rd) max-len)))
+             (if (null next) nil (acr-https-read-loop (car rd) deadline next max-len 16))))))))
 
-  ;; Internal HTTPS request implementation with optional Ed25519 pubkey pinning.
-  ;; Rejects CR/LF/whitespace/control bytes in method, path, or host before connecting.
+  ;; A header terminator split across byte-sized chunks is found once, Content-Length completes the request,
+  ;; empty chunks change nothing, oversized or smuggling-shaped headers fail, and CR/LF never reaches a
+  ;; request or response line.
+  (def- https-self-check () -> bool
+    (let* ((a1 (http-acc-push (http-acc-new) "GET / HTTP/1.1\r\nContent-Length: 3\r" 4194304))
+           (a2 (if (null a1) nil (http-acc-push a1 "\n\r" 4194304)))
+           (a3 (if (null a2) nil (http-acc-push a2 "\nab" 4194304)))
+           (a4 (if (null a3) nil (http-acc-push a3 "c" 4194304)))
+           (a5 (if (null a4) nil (http-acc-push a4 "" 4194304)))
+           (bad-ct (build-http-resp (map ':status "200" ':content-type "text/html\r\nSet-Cookie: a=b" ':body "x")))
+           (ok (build-http-resp (map ':status "404" ':body "none"))))
+      (and (not (null a2)) (fx< (httpacc-body-start a2) 0)
+           (not (null a3)) (fx= (httpacc-body-start a3) 37) (fx= (httpacc-want a3) 40) (fx= (httpacc-total a3) 39)
+           (not (null a4)) (equal (sub (http-acc-bytes a4) 0 40) "GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc")
+           (not (null a5)) (fx= (httpacc-total a5) 40) (fx= (len (httpacc-chunks a5)) (len (httpacc-chunks a4)))
+           (null (http-acc-push (http-acc-new) (zero-bytes 65537) 4194304))
+           (null (http-acc-push (http-acc-new) "POST / HTTP/1.1\r\nContent-Length: 2305843009213693957\r\n\r\n" 4194304))
+           (null (http-acc-push (http-acc-new) "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" 4194304))
+           (fx= (string-find bad-ct "HTTP/1.1 500 " 0) 0) (fx< (string-find bad-ct "Set-Cookie" 0) 0)
+           (fx= (string-find ok "HTTP/1.1 404 Not Found\r\n" 0) 0)
+           (fx= (string-find (build-http-resp (map ':status "2x0" ':body "")) "HTTP/1.1 500 " 0) 0)
+           (https-wire-atom-p "/ok?x=1") (not (https-wire-atom-p "/a\r\nX: y")) (not (https-wire-atom-p "GE T")))))
+
+  ;; Internal HTTPS request implementation with optional Ed25519 pubkey pinning. timeout-ms bounds the
+  ;; whole exchange. Rejects CR/LF/whitespace/control bytes in method, path, or host before connecting.
   (def- acr-https-request-impl ((host str) (port i64) (method str) (path str) (body str) (pin-pub str) (timeout-ms i64)) -> (? str) (!io !fs-ro)
     (let ((req-path (if (fx> (len path) 0) path "/")))
       (if (not (and (https-wire-atom-p host) (https-wire-atom-p method) (https-wire-atom-p req-path)))
         nil
-        (let ((conn (if (fx> (len pin-pub) 0)
-                      (acr-tls-connect-pinned host port pin-pub timeout-ms)
-                      (acr-tls-connect host port timeout-ms))))
-          (acr-https-request-connection conn host method req-path body timeout-ms)))))
+        (let* ((deadline (tls-deadline timeout-ms))
+               (conn (if (fx> (len pin-pub) 0)
+                       (acr-tls-connect-pinned host port pin-pub timeout-ms)
+                       (acr-tls-connect host port timeout-ms))))
+          (acr-https-request-connection conn host method req-path body deadline)))))
 
-  ;; Send one HTTP/1.1 request over an already authenticated TLS connection.
-  (def- acr-https-request-connection ((conn (? TLSConnection)) (host str) (method str) (path str) (body str) (timeout-ms i64)) -> (? str) !io
+  ;; Send one HTTP/1.1 request over an already authenticated TLS connection, reading the response before deadline.
+  (def- acr-https-request-connection ((conn (? TLSConnection)) (host str) (method str) (path str) (body str) (deadline i64)) -> (? str) !io
     (let ((req-path (if (fx> (len path) 0) path "/")))
       (if (or (null conn) (not (and (https-wire-atom-p host) (https-wire-atom-p method) (https-wire-atom-p req-path))))
         (if (null conn) nil (let ((_ (acr-tcp-close (tlsconnection-fd conn)))) nil))
@@ -2813,7 +3136,7 @@
                (conn2 (acr-tls-write conn req)))
           (if (null conn2)
             nil
-            (let ((rd-result (acr-https-read-loop conn2 timeout-ms "" 4194304 16)))
+            (let ((rd-result (acr-https-read-loop conn2 deadline (http-acc-new) 4194304 16)))
               (if (null rd-result)
                 (let ((_ (acr-tcp-close (tlsconnection-fd conn2)))) nil)
                 (let* ((conn3 (car rd-result))
@@ -2846,7 +3169,7 @@
       (cat "[" sni "]")
       sni))
 
-  ;; Make a CA-verified HTTPS request with an explicit SNI/hostname identity.
+  ;; Make a CA-verified HTTPS request with an explicit SNI/hostname identity; timeout-ms bounds the whole exchange.
   ;; Rejects control/whitespace/empty sni, host, method, or path and empty CA bundles before connecting.
   (def acr-https-request-ca ((host str) (port i64) (sni str) (method str) (path str) (body str)
                               (ca-pem-or-path str) (timeout-ms i64)) -> (? str) (!io !fs-ro)
@@ -2854,7 +3177,8 @@
       (if (not (and (https-wire-atom-p host) (https-wire-atom-p sni)
                     (https-wire-atom-p method) (https-wire-atom-p req-path)))
         nil
-        (let ((pem (x509-load-ca-argument ca-pem-or-path)))
+        (let* ((deadline (tls-deadline timeout-ms))
+               (pem (x509-load-ca-argument ca-pem-or-path)))
           (acr-https-request-connection
             (tls-connect-impl host port sni "" pem t timeout-ms)
-            (https-host-header sni) method req-path body timeout-ms)))))) ;; end module
+            (https-host-header sni) method req-path body deadline)))))) ;; end module

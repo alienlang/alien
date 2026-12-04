@@ -3149,7 +3149,17 @@ function xaAirRtW1nRoutines() {
                   [
                     sym("if"),
                     [sym("=="), [sym("val->i64"), sym("b")], 0n],
-                    [sym("progn"), [sym("call-void"), "rt_div_zero"], [sym("ret"), [null]]]
+                    [
+                      sym("let"),
+                      [[sym("ta"), sym("i64"), [sym("and"), [sym("val->i64"), sym("a")], 7n]]],
+                      [
+                        sym("if"),
+                        [sym("and"), [sym("!="), sym("ta"), 0n], [sym("!="), sym("ta"), 6n]],
+                        [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
+                      ],
+                      [sym("call-void"), "rt_div_zero"],
+                      [sym("ret"), [null]]
+                    ]
                   ],
                   [
                     sym("let*"),

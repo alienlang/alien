@@ -1,0 +1,96 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Neon-1 R20 bugs #3 and #4: quasiquoted vectors treat literal unquote/quasiquote/unquote-splicing
+;; symbols as ordinary elements and materialize nested vector quasiquotes without leaking __xa_vec_lit.
+
+;; Expands to a list of bare f64 literals produced from a quasiquote template.
+(defmacro m-floats () `(list 1.5 -0.0))
+
+;; Expands to a quasiquoted vector containing a literal unquote symbol.
+(defmacro m-vec-unq () `#(a unquote 1))
+
+;; Expands to a quasiquoted vector containing a literal quasiquote symbol before an unquote.
+(defmacro m-vec-qq (x) `#(a quasiquote ,x))
+
+;; Expands to a nested quasiquoted vector with a depth-0 dynamic unquote.
+(defmacro m-nested-vec () `#(1 `#(2 ,,(+ 1 2))))
+
+;; Constant macro verifying macro expansion inside vector quasiquotes.
+(defmacro m-const () 42)
+
+;; Macro using an auto-gensym after a literal unquote symbol inside a vector template.
+(defmacro m-gs () `(let ((x# 10)) (list #(a unquote x#) x#)))
+
+(module qqmod
+  (export f)
+  ;; Private helper called inside an unquote hole after a literal quasiquote symbol in a vector.
+  (def- h () 42)
+  ;; Returns a vector whose depth-0 unquote invokes the private module helper.
+  (def f () `#(a quasiquote ,(h))))
+
+(import qqmod)
+
+;; Verifies vector quasiquotes, nested vector quasiquotes, splices, macros, and module hygiene.
+(def main ()
+  (let* ((v-unq `#(a unquote 1))
+         (v-unq0 `#(unquote 1))
+         (v-spl `#(a unquote-splicing 1))
+         (v-spl0 `#(unquote-splicing 1))
+         (v-qq `#(a quasiquote ,(+ 1 2)))
+         (v-qq0 `#(quasiquote ,(+ 1 2)))
+         (v-unq2 `#(a unquote x y))
+         (v-empty `#())
+         (v-nempty ``#())
+         (v-splempty `#(,@'()))
+         (v-nest1 `#(1 `#(2 ,,(+ 1 2))))
+         (v-nest2 `(1 `#(2 ,,(+ 1 2))))
+         (v-nest3 ``#(1 ,,(+ 1 2)))
+         (v-nest4 ``#(,@,(list 1 2)))
+         (v-nest5 `#(1 `#(2 `#(3 ,,,(+ 1 2)))))
+         (v-dotn `(a . `#(1.5 ,,(+ 1.5 2.5))))
+         (v-deep3 ```#(1.5 ,2.5 ,,3.5 ,,,4.5 ,,,(+ 1.5 2.5)))
+         (mf (m-floats))
+         (mgs (m-gs))
+         (gvec (car mgs)))
+    (list
+      v-unq
+      v-unq0
+      v-spl
+      v-spl0
+      v-qq
+      v-qq0
+      v-unq2
+      (vecp v-empty)
+      (len v-empty)
+      (vecp (cadr v-nempty))
+      (len (cadr v-nempty))
+      (vecp v-splempty)
+      (len v-splempty)
+      v-nest1
+      (vecp (cadr (vec-ref v-nest1 1)))
+      v-nest2
+      (vecp (cadr (cadr v-nest2)))
+      v-nest3
+      (vecp (cadr v-nest3))
+      v-nest4
+      (vecp (cadr v-nest4))
+      v-nest5
+      (vecp (cadr (vec-ref (cadr (vec-ref v-nest5 1)) 1)))
+      v-dotn
+      (vecp (cadr (cdr v-dotn)))
+      (f64p (vec-ref (cadr (cdr v-dotn)) 0))
+      (vecp (cadr (cadr v-deep3)))
+      (f64->str (cadr (cadr (vec-ref (cadr (cadr v-deep3)) 4))))
+      (f64p (car mf))
+      (f64->str (cadr mf))
+      (m-vec-unq)
+      (m-vec-qq 77)
+      (m-nested-vec)
+      `#(a quasiquote ,(m-const))
+      `#(a unquote (m-const))
+      (qqmod/f)
+      (vecp gvec)
+      (eq (vec-ref gvec 0) 'a)
+      (eq (vec-ref gvec 1) 'unquote)
+      (symbolp (vec-ref gvec 2))
+      (not (eq (vec-ref gvec 2) 'x#))
+      (cadr mgs))))

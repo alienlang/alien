@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1987 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2003 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1962,6 +1962,8 @@ def xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, partial,
                     raise RuntimeError("Type error: Type ? expects 1 type argument, got 0")
                 elif al_equal(s, "tuple"):
                     raise RuntimeError("Type error: tuple expects at least 1 type argument")
+                elif ((intarg is None) and al_equal(s, "values")):
+                    raise RuntimeError("Type error: invalid type expression values")
                 elif (al_equal(s, "values") or
                     al_equal(s, "struct") or
                     al_equal(s, "data") or
@@ -6788,9 +6790,37 @@ def xa_qq_mk_cons(a, b):
 def xa_qq_one_arg_p(tl):
     return (pairp(tl) and al_bool((tail(tl) is None)))
 
+# Converts a raw vector into a list of its elements for quasiquote lowering.
+def xa_qq_vec_to_list(v, i, acc):
+    if (i < 0):
+        return acc
+    else:
+        return xa_qq_vec_to_list(v, (i - 1), cons(al_vec_ref(v, i), acc))
+
+# Explicit-stack quasiquote element walker for `__xa_vec_lit` templates; handles depth-0 `,@` splicing
+# element-by-element without misinterpreting tail sublists as dotted unquote/quasiquote forms.
+def xa_qq_vec_eval(elems, depth, kstk):
+    if (elems is None):
+        return xa_qq_cont(None, kstk)
+    else:
+        el = head(elems)
+        rest = tail(elems)
+        if (al_equal(depth, 0) and
+            pairp(el) and
+            symbolp(head(el)) and
+            al_equal(string_downcase(str(head(el))), "unquote-splicing")):
+            if (xa_qq_one_arg_p(tail(el)) is None):
+                raise RuntimeError("Malformed unquote-splicing: expects 1 argument")
+            else:
+                return xa_qq_vec_eval(rest, 0, cons([2, nth(1, el)], kstk))
+        else:
+            return xa_qq_eval(el, depth, cons([5, rest, depth], kstk))
+
 # Explicit-stack quasiquote compiler tracking nesting depth and lowering `,`, `,@`, and `__xa_vec_lit` templates.
 def xa_qq_eval(form, depth, kstk):
-    if (pairp(form) is None):
+    if vecp(form):
+        return xa_qq_vec_eval(xa_qq_vec_to_list(form, (al_len(form) - 1), None), depth, cons([4, None], kstk))
+    elif (pairp(form) is None):
         lit = (
             form
             if ((form is None) or al_eq(form, True) or numberp(form) or stringp(form))
@@ -6800,8 +6830,11 @@ def xa_qq_eval(form, depth, kstk):
     else:
         hd = head(form)
         tl = tail(form)
-        if (al_equal(depth, 0) and symbolp(hd) and al_equal(string_downcase(str(hd)), "__xa_vec_lit")):
-            return xa_qq_eval(tl, depth, cons([4, None], kstk))
+        if (symbolp(hd) and al_equal(string_downcase(str(hd)), "__xa_vec_lit")):
+            if (xa_proper_list_p(tl) is None):
+                raise RuntimeError("Malformed vector literal")
+            else:
+                return xa_qq_vec_eval(tl, depth, cons([4, None], kstk))
         elif (symbolp(hd) and al_equal(string_downcase(str(hd)), "unquote")):
             if (xa_qq_one_arg_p(tl) is None):
                 raise RuntimeError("Malformed unquote: expects 1 argument")
@@ -6854,6 +6887,8 @@ def xa_qq_cont(val, kstk):
                 else [sym("apply"), sym("vec"), val]
             )
             return xa_qq_cont(vres, rem)
+        elif al_equal(kind, 5):
+            return xa_qq_vec_eval(nth(1, fr), nth(2, fr), cons([1, val], rem))
         else:
             return xa_qq_cont(xa_qq_mk_cons([sym("quote"), nth(1, fr)], xa_qq_mk_cons(val, None)), rem)
 
@@ -7977,6 +8012,15 @@ def xa_chk_internal_form(hd, hn, args, istop, rem, allow_stash):
         _dup = xa_chk_dup_form(hn, args)
         return xa_chk_internal_form_b(hd, hn, args, istop, rem, allow_stash)
 
+# Pushes each element of a quasiquoted vector's element list onto a `(expr . depth)` worklist.
+def xa_chk_push_qq_list(xs, d, stk):
+    if (xs is None):
+        return stk
+    elif pairp(xs):
+        return xa_chk_push_qq_list(tail(xs), d, cons(cons(head(xs), d), stk))
+    else:
+        return cons(cons(xs, d), stk)
+
 # Extracts depth-0 `,` and `,@` unquoted expressions from a `quasiquote` template onto the top-level-tagged
 # check stack.
 def xa_chk_push_qq_unq(stk, out):
@@ -7992,7 +8036,9 @@ def xa_chk_push_qq_unq(stk, out):
         else:
             hd = head(e)
             tl = tail(e)
-            if (symbolp(hd) and
+            if (symbolp(hd) and al_equal(string_downcase(str(hd)), "__xa_vec_lit")):
+                return xa_chk_push_qq_unq(xa_chk_push_qq_list(tl, d, rem), out)
+            elif (symbolp(hd) and
                 (al_equal(string_downcase(str(hd)), "unquote") or
                     al_equal(string_downcase(str(hd)), "unquote-splicing")) and
                 pairp(tl) and
@@ -8023,7 +8069,9 @@ def xa_chk_push_qq_unq_raw(stk, out):
         else:
             hd = head(e)
             tl = tail(e)
-            if (symbolp(hd) and
+            if (symbolp(hd) and al_equal(string_downcase(str(hd)), "__xa_vec_lit")):
+                return xa_chk_push_qq_unq_raw(xa_chk_push_qq_list(tl, d, rem), out)
+            elif (symbolp(hd) and
                 (al_equal(string_downcase(str(hd)), "unquote") or
                     al_equal(string_downcase(str(hd)), "unquote-splicing")) and
                 pairp(tl) and
@@ -8324,6 +8372,31 @@ def xa_sb_check_quoted(datum, depth, nodes):
     else:
         return nn
 
+# Walks a quasiquoted `__xa_vec_lit` element list under sandbox quotas, queueing depth-0 `,@` splices as code
+# and other elements individually without treating tail sublists as dotted unquote/quasiquote forms.
+def xa_sb_check_qq_vec(xs, d, qqd, qstk, astk, nodes, qcnt):
+    if (qcnt > 4096):
+        raise RuntimeError("Sandbox quoted literal too large")
+    elif (nodes > 32768):
+        raise RuntimeError("Sandbox AST node limit exceeded")
+    elif (xs is None):
+        return xa_sb_check_qq_loop(qstk, astk, nodes, qcnt)
+    elif (pairp(xs) is None):
+        raise RuntimeError("Malformed vector literal")
+    else:
+        el = head(xs)
+        rest = tail(xs)
+        if (al_equal(qqd, 0) and
+            pairp(el) and
+            symbolp(head(el)) and
+            al_equal(string_downcase(str(head(el))), "unquote-splicing")):
+            if (xa_qq_one_arg_p(tail(el)) is None):
+                raise RuntimeError("Sandbox improper list in code position")
+            else:
+                return xa_sb_check_qq_vec(rest, d, qqd, qstk, cons(cons(nth(1, el), (d + 1)), astk), (nodes + 2), (qcnt + 1))
+        else:
+            return xa_sb_check_qq_vec(rest, d, qqd, cons([el, (d + 1), qqd], qstk), astk, (nodes + 1), (qcnt + 1))
+
 # Sandbox AST quota validator for `quasiquote` templates that bounds literal nodes while queueing depth-0 unquotes.
 def xa_sb_check_qq_loop(qstk, astk, nodes, qcnt):
     if (qcnt > 4096):
@@ -8346,7 +8419,7 @@ def xa_sb_check_qq_loop(qstk, astk, nodes, qcnt):
             hd = head(val)
             tl = tail(val)
             if (symbolp(hd) and al_equal(string_downcase(str(hd)), "__xa_vec_lit")):
-                return xa_sb_check_qq_loop(cons([tl, d, qqd], rem), astk, (nodes + 1), (qcnt + 1))
+                return xa_sb_check_qq_vec(tl, d, qqd, rem, astk, (nodes + 1), (qcnt + 1))
             elif (symbolp(hd) and al_equal(string_downcase(str(hd)), "unquote")):
                 if (xa_qq_one_arg_p(tl) is None):
                     raise RuntimeError("Sandbox improper list in code position")
@@ -9066,8 +9139,8 @@ def xa_pure_id_chk(ps):
     _ok = xa_pure_id_chk_loop(ps)
     return ps
 
-# Post-alias-expansion twin of the `!` check in `xa-pure-id-chk-loop` for `bind`/`mv-let` binders, so a binder typed
-# through `(type UV (!vec i64))` is rejected at every optimization level (and on every target) with the same message.
+# Post-alias-expansion twin of the `!` check in `xa-pure-id-chk-loop` for `lambda`/`bind`/`mv-let` binders, so a binder
+# typed through `(type UV (!vec i64))` is rejected at every optimization level (and on every target) with the same message.
 def xa_chk_binder_uniq_loop(ps):
     if (pairp(ps) is None):
         return True
@@ -9075,6 +9148,28 @@ def xa_chk_binder_uniq_loop(ps):
         raise RuntimeError("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
     else:
         return xa_chk_binder_uniq_loop(tail(ps))
+
+# Post-alias-expansion check rejecting `(values ...)` annotations on `lambda`/`bind`/`mv-let` binders even under
+# `--no-typecheck`.
+def xa_chk_binder_not_values_loop(ps):
+    if (pairp(ps) is None):
+        return True
+    elif (pairp(head(ps)) and pairp(tail(head(ps)))):
+        _ok = xa_chk_not_values_type(nth(1, head(ps)))
+        return xa_chk_binder_not_values_loop(tail(ps))
+    else:
+        return xa_chk_binder_not_values_loop(tail(ps))
+
+# Post-alias-expansion validation for `lambda` headers: rejects `!` unique parameter or return annotations and
+# `(values ...)` parameter annotations uniformly across optimization levels and `--no-typecheck`.
+def xa_chk_lam_hdr_types(lh):
+    ps = nth(0, lh)
+    _uq = xa_chk_binder_uniq_loop(ps)
+    _nv = xa_chk_binder_not_values_loop(ps)
+    if (al_truthy(nth(2, lh)) and al_truthy(xa_lam_ret_has_uniq_p(nth(3, lh)))):
+        raise RuntimeError("Type error: uniqueness annotation ! is not supported in lambda/bind")
+    else:
+        return True
 
 # Entry point verifying that all user forms obey Alien's pure-functional syntax subset (`--pure`).
 def xa_check_pure_syntax(forms):
@@ -10314,7 +10409,9 @@ def xa_mfl_qq_loop(stk, fl, fv, acc):
         else:
             hd = head(q)
             tl = tail(q)
-            if (symbolp(hd) and
+            if (symbolp(hd) and al_equal(string_downcase(str(hd)), "__xa_vec_lit")):
+                return xa_mfl_qq_loop(xa_chk_push_qq_list(tl, depth, rem), fl, fv, acc)
+            elif (symbolp(hd) and
                 (al_equal(string_downcase(str(hd)), "unquote") or
                     al_equal(string_downcase(str(hd)), "unquote-splicing")) and
                 pairp(tl) and
@@ -11245,6 +11342,14 @@ def xa_mtp_def_names(stk, sc):
 def xa_mod_tpl_root(form, mlex, env):
     return xa_mtp_expr(form, xa_mtp_def_names([form], None), mlex, env)
 
+# Element-by-element quasiquote rewriter for `__xa_vec_lit` bodies so literal `unquote`/`quasiquote` symbols
+# inside vectors never hijack the tail spine.
+def xa_mod_rw_qq_vec(xs, depth, lex, env, kstk):
+    if (pairp(xs) is None):
+        return xa_mod_rw_qq_cont(xs, lex, env, kstk)
+    else:
+        return xa_mod_rw_qq_eval(head(xs), depth, lex, env, cons([3, tail(xs), depth], kstk))
+
 # Explicit-stack quasiquote rewriter for non-template data: leaves template structure untouched and
 # qualifies depth-0 unquotes.
 def xa_mod_rw_qq_eval(form, depth, lex, env, kstk):
@@ -11253,7 +11358,9 @@ def xa_mod_rw_qq_eval(form, depth, lex, env, kstk):
     else:
         hd = head(form)
         tl = tail(form)
-        if (symbolp(hd) and
+        if (symbolp(hd) and al_equal(string_downcase(str(hd)), "__xa_vec_lit")):
+            return xa_mod_rw_qq_vec(tl, depth, lex, env, cons([1, hd], kstk))
+        elif (symbolp(hd) and
             (al_equal(string_downcase(str(hd)), "unquote") or
                 al_equal(string_downcase(str(hd)), "unquote-splicing")) and
             pairp(tl) and
@@ -11282,6 +11389,8 @@ def xa_mod_rw_qq_cont(val, lex, env, kstk):
             return xa_mod_rw_qq_eval(nth(1, fr), nth(2, fr), lex, env, cons([1, val], rem))
         elif al_equal(kind, 1):
             return xa_mod_rw_qq_cont(cons(nth(1, fr), val), lex, env, rem)
+        elif al_equal(kind, 3):
+            return xa_mod_rw_qq_vec(nth(1, fr), nth(2, fr), lex, env, cons([1, val], rem))
         else:
             return xa_mod_rw_qq_cont([nth(1, fr), val], lex, env, rem)
 
@@ -14549,18 +14658,21 @@ def xa_nvl_pop_n(n, vals, acc):
     else:
         return xa_nvl_pop_n((n - 1), tail(vals), cons(head(vals), acc))
 
-# Normalizes an f64 atom: stays bare inside quotes, errors as a `case` key, and wraps in `(quote <f64>)` in code.
+# Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
+# and wraps in `(quote <f64>)` in code.
 def xa_nvl_f64_atom(kind, x):
-    if al_equal(kind, 4):
+    if (al_equal(kind, 4) or (kind >= 10)):
         return x
     elif al_equal(kind, 6):
         raise RuntimeError("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)")
     else:
         return [sym("quote"), x]
 
-# Chooses element visit mode for a raw vector literal (`6` inside `case` keys so floats error, `4` otherwise).
+# Chooses element visit mode for a raw vector literal (`6` inside `case` keys, same depth inside quasiquote, `4` otherwise).
 def xa_nvl_vec_mode(kind):
     if al_equal(kind, 6):
+        return kind
+    elif (kind >= 10):
         return kind
     else:
         return 4
@@ -14575,6 +14687,8 @@ def xa_nvl_modes(kind, hn):
         return [6, 1, 1]
     elif al_equal(hn, "quote"):
         return [1, 4, 4]
+    elif al_equal(hn, "quasiquote"):
+        return [1, 10, 10]
     elif al_equal(hn, "case"):
         return [1, 1, 5]
     elif al_equal(hn, "__xa_vec_lit"):
@@ -14582,18 +14696,47 @@ def xa_nvl_modes(kind, hn):
     else:
         return [1, 1, 1]
 
+# Schedules child normalization for a cons pair inside a quasiquote template (kind >= 10), keeping
+# `__xa_vec_lit` elements at `kind`, stepping depth on 1-arg `unquote`/`unquote-splicing`/`quasiquote`,
+# and walking ordinary pairs cons-by-cons so dotted tails and tail unquotes normalize accurately.
+def xa_nvl_visit_qq_pair(kind, x, stk, vals):
+    hd = head(x)
+    tl = tail(x)
+    hn = (string_downcase(str(hd)) if symbolp(hd) else "")
+    if al_equal(hn, "__xa_vec_lit"):
+        n = xa_nvl_list_len(x, 0)
+        dtl = xa_nvl_list_tail(x)
+        stk1 = (
+            cons(cons(kind, dtl), cons(cons(7, n), stk))
+            if (not (dtl is None))
+            else cons(cons(2, cons(n, None)), stk)
+        )
+        return xa_nvl_loop(xa_nvl_pk3(xa_nvl_rev_kids(x, None), (n - 1), kind, kind, kind, stk1), vals)
+    elif ((al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")) and
+        pairp(tl) and
+        (tail(tl) is None)):
+        nk = (1 if al_equal(kind, 10) else (kind - 1))
+        return xa_nvl_loop(cons(cons(1, hd), cons(cons(nk, head(tl)), cons(cons(2, cons(2, None)), stk))), vals)
+    elif (al_equal(hn, "quasiquote") and pairp(tl) and (tail(tl) is None)):
+        return xa_nvl_loop(cons(cons(1, hd), cons(cons((kind + 1), head(tl)), cons(cons(2, cons(2, None)), stk))), vals)
+    else:
+        return xa_nvl_loop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8, None), stk))), vals)
+
 # Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails.
 def xa_nvl_visit_pair(kind, x, stk, vals):
-    n = xa_nvl_list_len(x, 0)
-    tl = xa_nvl_list_tail(x)
-    hn = (string_downcase(str(head(x))) if symbolp(head(x)) else "")
-    md = xa_nvl_modes(kind, hn)
-    stk1 = (
-        cons(cons(nth(2, md), tl), cons(cons(7, n), stk))
-        if ((not (tl is None)) and (al_equal(kind, 4) or (al_equal(kind, 6) and f64p(tl))))
-        else cons(cons(2, cons(n, tl)), stk)
-    )
-    return xa_nvl_loop(xa_nvl_pk3(xa_nvl_rev_kids(x, None), (n - 1), head(md), nth(1, md), nth(2, md), stk1), vals)
+    if (kind >= 10):
+        return xa_nvl_visit_qq_pair(kind, x, stk, vals)
+    else:
+        n = xa_nvl_list_len(x, 0)
+        tl = xa_nvl_list_tail(x)
+        hn = (string_downcase(str(head(x))) if symbolp(head(x)) else "")
+        md = xa_nvl_modes(kind, hn)
+        stk1 = (
+            cons(cons(nth(2, md), tl), cons(cons(7, n), stk))
+            if ((not (tl is None)) and (al_equal(kind, 4) or (al_equal(kind, 6) and f64p(tl))))
+            else cons(cons(2, cons(n, tl)), stk)
+        )
+        return xa_nvl_loop(xa_nvl_pk3(xa_nvl_rev_kids(x, None), (n - 1), head(md), nth(1, md), nth(2, md), stk1), vals)
 
 # Dispatches literal normalization on pairs, raw vectors (to `__xa_vec_lit`), f64 atoms, and pass-through atoms.
 def xa_nvl_visit(kind, x, stk, vals):
@@ -14625,6 +14768,8 @@ def xa_nvl_loop(stk, vals):
         elif al_equal(kind, 7):
             pr = xa_nvl_pop_n(x, tail(vals), head(vals))
             return xa_nvl_loop(tail(stk), cons(head(pr), tail(pr)))
+        elif al_equal(kind, 8):
+            return xa_nvl_loop(tail(stk), cons(cons(head(tail(vals)), head(vals)), tail(tail(vals))))
         else:
             return xa_nvl_visit(kind, x, tail(stk), vals)
 
@@ -16793,16 +16938,20 @@ def xa_sandbox_caps_spec(caps):
         else:
             return cons(True, xa_caps_drop_jit(tail(cspec), None))
 
-# Caps value of the defmacro expander's scratch sandbox compile: the runtime and `xa-parse-caps-spec` read a vector as
-# "none", and no user-facing sandbox entry passes one (CLI drivers and the eval daemon only pass caps strings).
-def xa_macro_scratch_caps():
-    return [sym("xa-macro-scratch")]
+# Private zero-arg sentinel function whose closure identity authenticates internal macro-scratch sandbox compiles.
+def xa_macro_scratch_token():
+    return None
 
-# Recognizes `xa-macro-scratch-caps` (a 1-slot vector holding the `'xa-macro-scratch` marker symbol).
+# Caps value of the defmacro expander's scratch sandbox compile: the runtime and `xa-parse-caps-spec` read a vector as
+# "none", and slot 0 holds the compiler-private `xa-macro-scratch-token` closure, which user code cannot forge.
+def xa_macro_scratch_caps():
+    return [xa_macro_scratch_token]
+
+# Recognizes `xa-macro-scratch-caps` by compiler-private closure identity (`eq` to `xa-macro-scratch-token`).
 def xa_macro_scratch_caps_p(caps):
     return (
         vecp(caps) and
-        (al_bool(al_num_eq(al_len(caps), 1)) and al_eq(caps[0], sym("xa-macro-scratch")))
+        (al_bool(al_num_eq(al_len(caps), 1)) and al_eq(caps[0], xa_macro_scratch_token))
     )
 
 # Extracts bound variable symbols from `let` bindings for lexical shadowing during static capability checking.
@@ -21769,14 +21918,102 @@ def xa_gtyp_eval_vecset_struct(hn, tp, name, targs, idx, tidx, tval, state, dyn)
     else:
         return cons(wide, dyn1)
 
-# Non-constant-index `vec-set`/`put` on a tuple: `(t . dyn')` when the value fits every slot type (so no slot is
-# retyped), else `(nil . dyn)`; an unknown (`any`) value never fits a typed slot (as in `xa-gtyp-eval-vecset-struct`),
-# and the caller then widens the result to `(vec any)`, which never re-enters a tuple.
+# Explicit-stack strict-fit check for variable-index tuple updates: ensures `tval` does not rely on gradual `any` or
+# unparameterized container wildcards (`vec`, `list`, `fn`, `(vec any)`, etc.) to satisfy a more specific slot type.
+def xa_gtyp_slot_strict_fit_p(stk, subst):
+    if (stk is None):
+        return True
+    else:
+        pr = head(stk)
+        rem = tail(stk)
+        a = xa_gtyp_deref(head(pr), subst)
+        b = xa_gtyp_deref(tail(pr), subst)
+        if ((b is None) or al_equal(b, "__err__") or al_equal(a, "__err__")):
+            return xa_gtyp_slot_strict_fit_p(rem, subst)
+        elif (a is None):
+            return None
+        elif (pairp(a) and al_equal(head(a), "uv")):
+            return xa_gtyp_slot_strict_fit_p(rem, subst)
+        elif (pairp(b) and al_equal(head(b), "uv")):
+            return xa_gtyp_slot_strict_fit_p(rem, subst)
+        elif (pairp(a) and al_equal(head(a), "u")):
+            return xa_gtyp_slot_strict_fit_p(cons(cons(nth(1, a), b), cons(cons(nth(2, a), b), rem)), subst)
+        elif (pairp(b) and al_equal(head(b), "u")):
+            return xa_gtyp_slot_strict_fit_p(cons(cons(a, nth(1, b)), cons(cons(a, nth(2, b)), rem)), subst)
+        elif (pairp(b) and al_equal(head(b), "?")):
+            if al_equal(a, "nil"):
+                return xa_gtyp_slot_strict_fit_p(rem, subst)
+            elif (pairp(a) and al_equal(head(a), "?")):
+                return xa_gtyp_slot_strict_fit_p(cons(cons(nth(1, a), nth(1, b)), rem), subst)
+            else:
+                return xa_gtyp_slot_strict_fit_p(cons(cons(a, nth(1, b)), rem), subst)
+        elif (pairp(a) and al_equal(head(a), "?")):
+            return None
+        elif (stringp(a) and
+            pairp(b) and
+            (al_equal(head(b), "g") or al_equal(head(b), "m") or al_equal(head(b), "fn"))):
+            if (al_equal(a, "nil") and al_equal(head(b), "g") and al_equal(nth(1, b), "list")):
+                return xa_gtyp_slot_strict_fit_p(rem, subst)
+            elif (al_truthy(xa_typ_is_struct_p(a)) and
+                al_equal(head(b), "g") and
+                al_equal(nth(1, b), "vec") and
+                al_equal(xa_list_len(nth(2, b)), 1) and
+                (xa_gtyp_deref(head(nth(2, b)), subst) is None)):
+                return xa_gtyp_slot_strict_fit_p(rem, subst)
+            else:
+                return None
+        elif (pairp(a) and al_equal(head(a), "h") and pairp(b) and al_equal(head(b), "g")):
+            if (al_equal(nth(1, a), "vec") and al_equal(nth(1, b), "tuple")):
+                lits = xa_nth_safe(2, a)
+                es = nth(2, b)
+                if (pairp(lits) and al_equal(xa_list_len(lits), xa_list_len(es))):
+                    return xa_gtyp_slot_strict_fit_p(xa_gtyp_push_pairs(lits, es, rem), subst)
+                else:
+                    return None
+            elif (al_equal(nth(1, a), nth(1, b)) and
+                al_equal(xa_list_len(nth(2, b)), 1) and
+                (xa_gtyp_deref(head(nth(2, b)), subst) is None)):
+                return xa_gtyp_slot_strict_fit_p(rem, subst)
+            else:
+                return None
+        elif (pairp(a) and al_equal(head(a), "fn") and pairp(b) and al_equal(head(b), "fn")):
+            if al_equal(xa_list_len(nth(1, a)), xa_list_len(nth(1, b))):
+                return xa_gtyp_slot_strict_fit_p(cons(cons(nth(2, a), nth(2, b)), xa_gtyp_push_pairs(nth(1, b), nth(1, a), rem)), subst)
+            else:
+                return None
+        elif (pairp(a) and
+            pairp(b) and
+            (al_equal(head(a), "g") or al_equal(head(a), "m")) and
+            (al_equal(head(b), "g") or al_equal(head(b), "m"))):
+            if (al_equal(nth(1, a), nth(1, b)) and al_equal(xa_list_len(nth(2, a)), xa_list_len(nth(2, b)))):
+                return xa_gtyp_slot_strict_fit_p(xa_gtyp_push_pairs(nth(2, a), nth(2, b), rem), subst)
+            elif (al_equal(nth(1, a), "vec") and al_equal(nth(1, b), "tuple")):
+                lits = xa_nth_safe(3, a)
+                es = nth(2, b)
+                if (pairp(lits) and al_equal(xa_list_len(lits), xa_list_len(es))):
+                    return xa_gtyp_slot_strict_fit_p(xa_gtyp_push_pairs(lits, es, rem), subst)
+                else:
+                    return None
+            elif (al_equal(nth(1, a), "tuple") and
+                al_equal(nth(1, b), "vec") and
+                al_equal(xa_list_len(nth(2, b)), 1)):
+                return xa_gtyp_slot_strict_fit_p(xa_gtyp_push_all_to_one(nth(2, a), head(nth(2, b)), rem), subst)
+            elif (al_equal(nth(1, a), "pair") and
+                al_equal(xa_list_len(nth(2, a)), 2) and
+                al_equal(nth(1, b), "list") and
+                al_equal(xa_list_len(nth(2, b)), 1)):
+                return xa_gtyp_slot_strict_fit_p(cons(cons(nth(0, nth(2, a)), nth(0, nth(2, b))), cons(cons(nth(1, nth(2, a)), b), rem)), subst)
+            else:
+                return None
+        else:
+            return xa_gtyp_slot_strict_fit_p(rem, subst)
+
+# Non-constant-index `vec-set`/`put` on a tuple: `(t . dyn')` when the value strictly fits every slot type without
+# gradual wildcard downcasting (so no slot can be silently retyped), else `(nil . dyn)` to widen to `(vec any)`.
 def xa_gtyp_fits_all_slots(ts, tval, dyn):
     if (ts is None):
         return cons(True, dyn)
-    elif ((xa_gtyp_deref(tval, head(dyn)) is None) and
-        (not (xa_gtyp_deref(head(ts), head(dyn)) is None))):
+    elif (xa_gtyp_slot_strict_fit_p([cons(tval, head(ts))], head(dyn)) is None):
         return cons(None, dyn)
     else:
         ur = xa_gtyp_compat_one(tval, head(ts), dyn)
@@ -23299,25 +23536,10 @@ def xa_gtyp_unwrap_poly(vt):
     else:
         return vt
 
-# Scans arguments to an effect-polymorphic callee inside a lambda body, propagating effects from args matching `cdecl`.
-def xa_gtyp_lam_eff_poly_args(args, idx, eps, cdecl, shad, env, state, rem, mask, evs):
-    if (args is None):
-        return [rem, mask, evs]
-    else:
-        a = head(args)
-        pe = xa_fncap_eff_param_at(idx, eps)
-        if ((not (pe is None)) and al_truthy(xa_fncap_any_in_list_p(nth(2, pe), cdecl))):
-            r = xa_gtyp_lam_eff_ho_arg(a, shad, env, state, rem, mask, evs)
-            if (r is None):
-                return None
-            else:
-                return xa_gtyp_lam_eff_poly_args(tail(args), (idx + 1), eps, cdecl, shad, env, state, nth(0, r), nth(1, r), nth(2, r))
-        else:
-            return xa_gtyp_lam_eff_poly_args(tail(args), (idx + 1), eps, cdecl, shad, env, state, cons(cons(a, shad), rem), mask, evs)
-
 # Analyzes a callable argument executed by a higher-order form (`xa-try`, `spawn`, `pmap*`, `pfold`, `__xa_future`,
-# `__xa_par_run`, `funcall`/`apply`, or an effect-poly call) inside a lambda body, returning `(list nstk nmask nevs)` or `nil` if dynamic.
-def xa_gtyp_lam_eff_ho_arg(targ, shad, env, state, rem, mask, evs):
+# `__xa_par_run`, `funcall`/`apply`, or an effect-polymorphic callee) inside a lambda body, returning
+# `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown.
+def xa_gtyp_lam_eff_ho_arg(targ, shad, env, state, subst, rem, mask, evs):
     if al_truthy(xa_fncap_is_inline_lam_p(targ)):
         lh = xa_parse_lambda_hdr(tail(targ))
         nshad = xa_sym_set_add_list(nth(1, lh), shad)
@@ -23327,14 +23549,18 @@ def xa_gtyp_lam_eff_ho_arg(targ, shad, env, state, rem, mask, evs):
         if al_truthy(xa_sb_has_p(tn, shad)):
             return None
         elif (not (xa_avl_get(tn, head(env)) is None)):
-            vt = xa_gtyp_unwrap_poly(tail(xa_avl_get(tn, head(env))))
+            vt = xa_gtyp_deref(xa_gtyp_unwrap_poly(tail(xa_avl_get(tn, head(env)))), subst)
             if (pairp(vt) and al_equal(head(vt), "fn") and (not (xa_gtyp_fn_eff(vt) is None))):
                 ve = xa_gtyp_fn_eff(vt)
-                return [rem, (mask | nth(1, ve)), xa_fncap_union_caps(nth(2, ve), evs)]
+                if al_truthy(xa_gtyp_evars_has_euv_p(nth(2, ve))):
+                    return None
+                else:
+                    return [rem, (mask | nth(1, ve)), xa_fncap_union_caps(nth(2, ve), evs)]
             else:
                 return None
         elif al_truthy(xa_sb_has_p(tn, state[1])):
-            if (not (xa_sb_get_val((" ?fneffdecl:" + tn), state[3]) is None)):
+            if ((not (xa_sb_get_val((" ?fneffdecl:" + tn), state[3]) is None)) or
+                (not (xa_fncap_callee_eff_params(tn, state[3]) is None))):
                 return None
             else:
                 fe = xa_gtyp_fn_cap_eff(tn, state[3])
@@ -23355,19 +23581,328 @@ def xa_gtyp_lam_eff_ho_arg(targ, shad, env, state, rem, mask, evs):
     else:
         return None
 
+# Explicit-stack predicate testing whether any nested `(fn ... eff)` inside a raw type mentions an effect var in `efdecl`.
+def xa_gtyp_rawt_has_evar_p(stk, efdecl):
+    if (stk is None):
+        return None
+    else:
+        t0 = head(stk)
+        rem = tail(stk)
+        if (pairp(t0) and al_truthy(xa_proper_list_p(t0)) and symbolp(head(t0))):
+            hs = string_downcase(str(head(t0)))
+            as_ = tail(t0)
+            if (al_equal(hs, "fn") and
+                al_equal(xa_list_len(as_), 3) and
+                al_truthy(xa_proper_list_p(nth(0, as_)))):
+                pe = xa_parse_fn_type_eff(nth(2, as_), None, None)
+                if ((not (pe is None)) and al_truthy(xa_fncap_any_in_list_p(nth(2, pe), efdecl))):
+                    return True
+                else:
+                    return xa_gtyp_rawt_has_evar_p(cons(nth(1, as_), xa_rev_prepend(nth(0, as_), rem)), efdecl)
+            elif (al_equal(hs, "fn") and
+                al_equal(xa_list_len(as_), 2) and
+                al_truthy(xa_proper_list_p(nth(0, as_)))):
+                return xa_gtyp_rawt_has_evar_p(cons(nth(1, as_), xa_rev_prepend(nth(0, as_), rem)), efdecl)
+            else:
+                return xa_gtyp_rawt_has_evar_p(xa_rev_prepend(as_, rem), efdecl)
+        else:
+            return xa_gtyp_rawt_has_evar_p(rem, efdecl)
+
+# Verifies that every declared effect variable in `efdecl` occurs somewhere inside callee raw parameter types `rawps`.
+def xa_gtyp_rawps_cover_efdecl_p(efdecl, rawps):
+    if (efdecl is None):
+        return True
+    elif al_truthy(xa_gtyp_rawt_has_evar_p(rawps, [head(efdecl)])):
+        return xa_gtyp_rawps_cover_efdecl_p(tail(efdecl), rawps)
+    else:
+        return None
+
+# Pushes `(rawp . elem)` pairs for every element of `xs` onto a poly-arg matching worklist `stk`.
+def xa_gtyp_lam_eff_push_one_to_all(rawp, xs, stk):
+    if (xs is None):
+        return stk
+    else:
+        return xa_gtyp_lam_eff_push_one_to_all(rawp, tail(xs), cons(cons(rawp, head(xs)), stk))
+
+# Pushes all non-tail expressions of a non-empty `progn` onto `rem`, returning `(last-expr . new-rem)`.
+def xa_gtyp_lam_eff_push_progn(xs, shad, rem):
+    if (tail(xs) is None):
+        return cons(head(xs), rem)
+    else:
+        return xa_gtyp_lam_eff_push_progn(tail(xs), shad, cons(cons(head(xs), shad), rem))
+
+# Explicit-stack folder extracting `(mask . evs)` contributed to `efdecl` from `(raw-param-type . var-type)` pairs for
+# local variables passed to top-level or nested (`?`, `list`, `vec`, `pair`, `tuple`, etc.) effect-polymorphic params.
+def xa_gtyp_lam_eff_ty_fold(stk, efdecl, subst, mask, evs):
+    if (stk is None):
+        return cons(mask, evs)
+    else:
+        pr = head(stk)
+        rem = tail(stk)
+        rawp = head(pr)
+        vt = xa_gtyp_deref(xa_gtyp_unwrap_poly(tail(pr)), subst)
+        if (not al_truthy(xa_gtyp_rawt_has_evar_p([rawp], efdecl))):
+            return xa_gtyp_lam_eff_ty_fold(rem, efdecl, subst, mask, evs)
+        elif (pairp(vt) and al_equal(head(vt), "u")):
+            return xa_gtyp_lam_eff_ty_fold(cons(cons(rawp, nth(1, vt)), cons(cons(rawp, nth(2, vt)), rem)), efdecl, subst, mask, evs)
+        elif (not (pairp(rawp) and al_truthy(xa_proper_list_p(rawp)) and symbolp(head(rawp)))):
+            return None
+        else:
+            hs0 = string_downcase(str(head(rawp)))
+            hs = (al_sub(hs0, 1, al_len(hs0)) if ((al_len(hs0) > 1) and al_equal(al_at(hs0, 0), 33)) else hs0)
+            as_ = tail(rawp)
+            if (al_equal(hs, "fn") and
+                al_equal(xa_list_len(as_), 3) and
+                al_truthy(xa_proper_list_p(nth(0, as_)))):
+                if (not (pairp(vt) and al_equal(head(vt), "fn"))):
+                    return None
+                else:
+                    pe = xa_parse_fn_type_eff(nth(2, as_), None, None)
+                    has_out = (xa_fncap_any_in_list_p(nth(2, pe), efdecl) if (not (pe is None)) else None)
+                    has_in = xa_gtyp_rawt_has_evar_p(cons(nth(1, as_), nth(0, as_)), efdecl)
+                    ve = xa_gtyp_fn_eff(vt)
+                    if (al_truthy(has_out) and ((ve is None) or al_truthy(xa_gtyp_evars_has_euv_p(nth(2, ve))))):
+                        return None
+                    else:
+                        m1 = ((mask | nth(1, ve)) if al_truthy(has_out) else mask)
+                        e1 = (xa_fncap_union_caps(nth(2, ve), evs) if al_truthy(has_out) else evs)
+                        if al_truthy(has_in):
+                            if (not al_equal(xa_list_len(nth(0, as_)), xa_list_len(nth(1, vt)))):
+                                return None
+                            else:
+                                return xa_gtyp_lam_eff_ty_fold(cons(cons(nth(1, as_), nth(2, vt)), xa_gtyp_push_type_pairs(nth(0, as_), nth(1, vt), rem)), efdecl, subst, m1, e1)
+                        else:
+                            return xa_gtyp_lam_eff_ty_fold(rem, efdecl, subst, m1, e1)
+            elif (al_equal(hs, "fn") and
+                al_equal(xa_list_len(as_), 2) and
+                al_truthy(xa_proper_list_p(nth(0, as_)))):
+                if (pairp(vt) and
+                    al_equal(head(vt), "fn") and
+                    al_equal(xa_list_len(nth(0, as_)), xa_list_len(nth(1, vt)))):
+                    return xa_gtyp_lam_eff_ty_fold(cons(cons(nth(1, as_), nth(2, vt)), xa_gtyp_push_type_pairs(nth(0, as_), nth(1, vt), rem)), efdecl, subst, mask, evs)
+                else:
+                    return None
+            elif (al_equal(hs, "?") and al_equal(xa_list_len(as_), 1)):
+                if al_equal(vt, "nil"):
+                    return xa_gtyp_lam_eff_ty_fold(rem, efdecl, subst, mask, evs)
+                elif (pairp(vt) and al_equal(head(vt), "?")):
+                    return xa_gtyp_lam_eff_ty_fold(cons(cons(head(as_), nth(1, vt)), rem), efdecl, subst, mask, evs)
+                else:
+                    return xa_gtyp_lam_eff_ty_fold(cons(cons(head(as_), vt), rem), efdecl, subst, mask, evs)
+            elif (al_equal(hs, "list") and al_equal(xa_list_len(as_), 1) and al_equal(vt, "nil")):
+                return xa_gtyp_lam_eff_ty_fold(rem, efdecl, subst, mask, evs)
+            elif (al_equal(hs, "list") and
+                al_equal(xa_list_len(as_), 1) and
+                pairp(vt) and
+                al_equal(head(vt), "g") and
+                al_equal(nth(1, vt), "pair") and
+                al_equal(xa_list_len(nth(2, vt)), 2)):
+                return xa_gtyp_lam_eff_ty_fold(cons(cons(head(as_), nth(0, nth(2, vt))), cons(cons(rawp, nth(1, nth(2, vt))), rem)), efdecl, subst, mask, evs)
+            elif (al_equal(hs, "vec") and
+                al_equal(xa_list_len(as_), 1) and
+                pairp(vt) and
+                al_equal(head(vt), "g") and
+                al_equal(nth(1, vt), "tuple")):
+                return xa_gtyp_lam_eff_ty_fold(xa_gtyp_lam_eff_push_one_to_all(head(as_), nth(2, vt), rem), efdecl, subst, mask, evs)
+            elif (al_equal(hs, "tuple") and
+                pairp(vt) and
+                al_equal(head(vt), "g") and
+                al_equal(nth(1, vt), "vec") and
+                pairp(xa_nth_safe(3, vt)) and
+                al_equal(xa_list_len(nth(3, vt)), xa_list_len(as_))):
+                return xa_gtyp_lam_eff_ty_fold(xa_gtyp_push_type_pairs(as_, nth(3, vt), rem), efdecl, subst, mask, evs)
+            elif (pairp(vt) and al_equal(head(vt), "h") and pairp(xa_nth_safe(2, vt))):
+                if (al_equal(hs, nth(1, vt)) and al_equal(xa_list_len(as_), 1)):
+                    return xa_gtyp_lam_eff_ty_fold(xa_gtyp_lam_eff_push_one_to_all(head(as_), nth(2, vt), rem), efdecl, subst, mask, evs)
+                elif (al_equal(hs, "tuple") and
+                    al_equal(nth(1, vt), "vec") and
+                    al_equal(xa_list_len(as_), xa_list_len(nth(2, vt)))):
+                    return xa_gtyp_lam_eff_ty_fold(xa_gtyp_push_type_pairs(as_, nth(2, vt), rem), efdecl, subst, mask, evs)
+                else:
+                    return None
+            elif (pairp(vt) and
+                (al_equal(head(vt), "g") or al_equal(head(vt), "m")) and
+                al_equal(nth(1, vt), hs) and
+                al_equal(xa_list_len(nth(2, vt)), xa_list_len(as_))):
+                return xa_gtyp_lam_eff_ty_fold(xa_gtyp_push_type_pairs(as_, nth(2, vt), rem), efdecl, subst, mask, evs)
+            else:
+                return None
+
+# Explicit-stack worker matching call arguments against effect-polymorphic raw parameter types (including nested
+# `(? (fn ... !e))`, `(list (fn ... !e))`, `(vec ...)`, `(pair ...)`, `(tuple ...)`, and typed local vars).
+def xa_gtyp_lam_eff_poly_work(stk, efdecl, shad, env, state, subst, rem, mask, evs):
+    if (stk is None):
+        return [rem, mask, evs]
+    else:
+        pr = head(stk)
+        srem = tail(stk)
+        rawp = head(pr)
+        arg = tail(pr)
+        if (not al_truthy(xa_gtyp_rawt_has_evar_p([rawp], efdecl))):
+            return xa_gtyp_lam_eff_poly_work(srem, efdecl, shad, env, state, subst, cons(cons(arg, shad), rem), mask, evs)
+        elif (pairp(arg) and
+            al_truthy(xa_proper_list_p(arg)) and
+            symbolp(head(arg)) and
+            al_equal(str(head(arg)), "if") and
+            al_equal(xa_list_len(tail(arg)), 3)):
+            return xa_gtyp_lam_eff_poly_work(cons(cons(rawp, nth(2, arg)), cons(cons(rawp, nth(3, arg)), srem)), efdecl, shad, env, state, subst, cons(cons(nth(1, arg), shad), rem), mask, evs)
+        elif (pairp(arg) and
+            al_truthy(xa_proper_list_p(arg)) and
+            symbolp(head(arg)) and
+            al_equal(str(head(arg)), "progn") and
+            pairp(tail(arg))):
+            pgr = xa_gtyp_lam_eff_push_progn(tail(arg), shad, rem)
+            return xa_gtyp_lam_eff_poly_work(cons(cons(rawp, head(pgr)), srem), efdecl, shad, env, state, subst, tail(pgr), mask, evs)
+        elif (not (pairp(rawp) and al_truthy(xa_proper_list_p(rawp)) and symbolp(head(rawp)))):
+            return None
+        else:
+            hs0 = string_downcase(str(head(rawp)))
+            hs = (al_sub(hs0, 1, al_len(hs0)) if ((al_len(hs0) > 1) and al_equal(al_at(hs0, 0), 33)) else hs0)
+            as_ = tail(rawp)
+            lhit = (
+                xa_avl_get(str(arg), head(env))
+                if (symbolp(arg) and (not (arg is None)) and (xa_sb_has_p(str(arg), shad) is None))
+                else None
+            )
+            if (al_equal(hs, "fn") and
+                al_equal(xa_list_len(as_), 3) and
+                al_truthy(xa_proper_list_p(nth(0, as_)))):
+                if al_truthy(xa_gtyp_rawt_has_evar_p(cons(nth(1, as_), nth(0, as_)), efdecl)):
+                    if (lhit is None):
+                        return None
+                    else:
+                        tr = xa_gtyp_lam_eff_ty_fold([cons(rawp, tail(lhit))], efdecl, subst, mask, evs)
+                        if (tr is None):
+                            return None
+                        else:
+                            return xa_gtyp_lam_eff_poly_work(srem, efdecl, shad, env, state, subst, rem, head(tr), tail(tr))
+                else:
+                    r = xa_gtyp_lam_eff_ho_arg(arg, shad, env, state, subst, rem, mask, evs)
+                    if (r is None):
+                        return None
+                    else:
+                        return xa_gtyp_lam_eff_poly_work(srem, efdecl, shad, env, state, subst, nth(0, r), nth(1, r), nth(2, r))
+            elif (al_equal(hs, "?") and al_equal(xa_list_len(as_), 1)):
+                if ((arg is None) or al_equal(arg, [sym("quote"), None])):
+                    return xa_gtyp_lam_eff_poly_work(srem, efdecl, shad, env, state, subst, rem, mask, evs)
+                elif (not (lhit is None)):
+                    tr = xa_gtyp_lam_eff_ty_fold([cons(rawp, tail(lhit))], efdecl, subst, mask, evs)
+                    if (tr is None):
+                        return None
+                    else:
+                        return xa_gtyp_lam_eff_poly_work(srem, efdecl, shad, env, state, subst, rem, head(tr), tail(tr))
+                else:
+                    return xa_gtyp_lam_eff_poly_work(cons(cons(head(as_), arg), srem), efdecl, shad, env, state, subst, rem, mask, evs)
+            elif (al_equal(hs, "list") and al_equal(xa_list_len(as_), 1)):
+                if ((arg is None) or al_equal(arg, [sym("quote"), None])):
+                    return xa_gtyp_lam_eff_poly_work(srem, efdecl, shad, env, state, subst, rem, mask, evs)
+                elif (not (lhit is None)):
+                    tr = xa_gtyp_lam_eff_ty_fold([cons(rawp, tail(lhit))], efdecl, subst, mask, evs)
+                    if (tr is None):
+                        return None
+                    else:
+                        return xa_gtyp_lam_eff_poly_work(srem, efdecl, shad, env, state, subst, rem, head(tr), tail(tr))
+                elif (pairp(arg) and al_truthy(xa_proper_list_p(arg)) and symbolp(head(arg))):
+                    ahn = str(head(arg))
+                    abn = xa_bi_name(ahn)
+                    if (al_truthy(xa_sb_has_p(ahn, shad)) or al_truthy(xa_sb_has_p(ahn, state[1]))):
+                        return None
+                    elif al_equal(abn, "list"):
+                        return xa_gtyp_lam_eff_poly_work(xa_gtyp_lam_eff_push_one_to_all(head(as_), tail(arg), srem), efdecl, shad, env, state, subst, rem, mask, evs)
+                    elif (al_equal(abn, "cons") and al_equal(xa_list_len(tail(arg)), 2)):
+                        return xa_gtyp_lam_eff_poly_work(cons(cons(head(as_), nth(1, arg)), cons(cons(rawp, nth(2, arg)), srem)), efdecl, shad, env, state, subst, rem, mask, evs)
+                    else:
+                        return None
+                else:
+                    return None
+            elif (al_equal(hs, "vec") and al_equal(xa_list_len(as_), 1)):
+                if (not (lhit is None)):
+                    tr = xa_gtyp_lam_eff_ty_fold([cons(rawp, tail(lhit))], efdecl, subst, mask, evs)
+                    if (tr is None):
+                        return None
+                    else:
+                        return xa_gtyp_lam_eff_poly_work(srem, efdecl, shad, env, state, subst, rem, head(tr), tail(tr))
+                elif (pairp(arg) and al_truthy(xa_proper_list_p(arg)) and symbolp(head(arg))):
+                    ahn = str(head(arg))
+                    abn = xa_bi_name(ahn)
+                    if ((xa_sb_has_p(ahn, shad) is None) and
+                        (xa_sb_has_p(ahn, state[1]) is None) and
+                        al_equal(abn, "vec")):
+                        return xa_gtyp_lam_eff_poly_work(xa_gtyp_lam_eff_push_one_to_all(head(as_), tail(arg), srem), efdecl, shad, env, state, subst, rem, mask, evs)
+                    else:
+                        return None
+                else:
+                    return None
+            elif (al_equal(hs, "pair") and al_equal(xa_list_len(as_), 2)):
+                if (not (lhit is None)):
+                    tr = xa_gtyp_lam_eff_ty_fold([cons(rawp, tail(lhit))], efdecl, subst, mask, evs)
+                    if (tr is None):
+                        return None
+                    else:
+                        return xa_gtyp_lam_eff_poly_work(srem, efdecl, shad, env, state, subst, rem, head(tr), tail(tr))
+                elif (pairp(arg) and
+                    al_truthy(xa_proper_list_p(arg)) and
+                    symbolp(head(arg)) and
+                    al_equal(xa_list_len(tail(arg)), 2)):
+                    ahn = str(head(arg))
+                    abn = xa_bi_name(ahn)
+                    if ((xa_sb_has_p(ahn, shad) is None) and
+                        (xa_sb_has_p(ahn, state[1]) is None) and
+                        al_equal(abn, "cons")):
+                        return xa_gtyp_lam_eff_poly_work(cons(cons(nth(0, as_), nth(1, arg)), cons(cons(nth(1, as_), nth(2, arg)), srem)), efdecl, shad, env, state, subst, rem, mask, evs)
+                    else:
+                        return None
+                else:
+                    return None
+            elif al_equal(hs, "tuple"):
+                if (not (lhit is None)):
+                    tr = xa_gtyp_lam_eff_ty_fold([cons(rawp, tail(lhit))], efdecl, subst, mask, evs)
+                    if (tr is None):
+                        return None
+                    else:
+                        return xa_gtyp_lam_eff_poly_work(srem, efdecl, shad, env, state, subst, rem, head(tr), tail(tr))
+                elif (pairp(arg) and
+                    al_truthy(xa_proper_list_p(arg)) and
+                    symbolp(head(arg)) and
+                    al_equal(xa_list_len(tail(arg)), xa_list_len(as_))):
+                    ahn = str(head(arg))
+                    abn = xa_bi_name(ahn)
+                    if ((xa_sb_has_p(ahn, shad) is None) and
+                        (xa_sb_has_p(ahn, state[1]) is None) and
+                        al_equal(abn, "vec")):
+                        return xa_gtyp_lam_eff_poly_work(xa_gtyp_push_type_pairs(as_, tail(arg), srem), efdecl, shad, env, state, subst, rem, mask, evs)
+                    else:
+                        return None
+                else:
+                    return None
+            else:
+                if (lhit is None):
+                    return None
+                else:
+                    tr = xa_gtyp_lam_eff_ty_fold([cons(rawp, tail(lhit))], efdecl, subst, mask, evs)
+                    if (tr is None):
+                        return None
+                    else:
+                        return xa_gtyp_lam_eff_poly_work(srem, efdecl, shad, env, state, subst, rem, head(tr), tail(tr))
+
+# Analyzes positional call arguments to an effect-polymorphic callee inside `xa-gtyp-lam-eff-loop`, folding top-level
+# and nested (`?`, `list`, `vec`, `pair`, `tuple`, etc.) effect-variable args into `(mask, evs)` or returning `nil`.
+def xa_gtyp_lam_eff_poly_args(args, rawps, efdecl, shad, env, state, subst, rem, mask, evs):
+    return xa_gtyp_lam_eff_poly_work(xa_gtyp_push_type_pairs(rawps, args, None), efdecl, shad, env, state, subst, rem, mask, evs)
+
 # Scans every thunk inside `(__xa_par_vec ...)` for `xa-gtyp-lam-eff-loop`, returning `nil` if any thunk is dynamic.
-def xa_gtyp_lam_eff_par_vec(elems, shad, env, state, rem, mask, evs):
+def xa_gtyp_lam_eff_par_vec(elems, shad, env, state, subst, rem, mask, evs):
     if (elems is None):
         return [rem, mask, evs]
     else:
-        r = xa_gtyp_lam_eff_ho_arg(head(elems), shad, env, state, rem, mask, evs)
+        r = xa_gtyp_lam_eff_ho_arg(head(elems), shad, env, state, subst, rem, mask, evs)
         if (r is None):
             return None
         else:
-            return xa_gtyp_lam_eff_par_vec(tail(elems), shad, env, state, nth(0, r), nth(1, r), nth(2, r))
+            return xa_gtyp_lam_eff_par_vec(tail(elems), shad, env, state, subst, nth(0, r), nth(1, r), nth(2, r))
 
 # Explicit-stack fast scanner computing `("eff" mask evars)` of a lambda body under `env` and `state` (`nil` if dynamic/unknown).
-def xa_gtyp_lam_eff_loop(stk, env, state, mask, evs):
+def xa_gtyp_lam_eff_loop(stk, env, state, subst, mask, evs):
     if (stk is None):
         return ["eff", mask, evs]
     else:
@@ -23376,7 +23911,7 @@ def xa_gtyp_lam_eff_loop(stk, env, state, mask, evs):
         expr = head(it)
         shad = tail(it)
         if (pairp(expr) is None):
-            return xa_gtyp_lam_eff_loop(rem, env, state, mask, evs)
+            return xa_gtyp_lam_eff_loop(rem, env, state, subst, mask, evs)
         else:
             hd = head(expr)
             args = tail(expr)
@@ -23385,37 +23920,37 @@ def xa_gtyp_lam_eff_loop(stk, env, state, mask, evs):
             else:
                 hn = str(hd)
                 if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
-                    return xa_gtyp_lam_eff_loop(rem, env, state, mask, evs)
+                    return xa_gtyp_lam_eff_loop(rem, env, state, subst, mask, evs)
                 elif al_equal(hn, "let"):
                     if ((pairp(args) is None) or (pairp(tail(args)) is None)):
-                        return xa_gtyp_lam_eff_loop(rem, env, state, mask, evs)
+                        return xa_gtyp_lam_eff_loop(rem, env, state, subst, mask, evs)
                     else:
                         bnds = head(args)
                         s1 = xa_fncap_push_let_rhss(bnds, shad, rem)
                         nshad = xa_sym_set_add_list(xa_o2_let_bnd_names(bnds, None), shad)
-                        return xa_gtyp_lam_eff_loop(xa_push_exprs_with(nshad, s1, tail(args)), env, state, mask, evs)
+                        return xa_gtyp_lam_eff_loop(xa_push_exprs_with(nshad, s1, tail(args)), env, state, subst, mask, evs)
                 elif al_equal(hn, "let*"):
                     if ((pairp(args) is None) or (pairp(tail(args)) is None)):
-                        return xa_gtyp_lam_eff_loop(rem, env, state, mask, evs)
+                        return xa_gtyp_lam_eff_loop(rem, env, state, subst, mask, evs)
                     else:
                         lr = xa_fncap_push_letstar(head(args), shad, rem)
-                        return xa_gtyp_lam_eff_loop(xa_push_exprs_with(head(lr), tail(lr), tail(args)), env, state, mask, evs)
+                        return xa_gtyp_lam_eff_loop(xa_push_exprs_with(head(lr), tail(lr), tail(args)), env, state, subst, mask, evs)
                 elif (al_equal(hn, "mv-let") or al_equal(hn, "bind")):
                     if ((pairp(args) is None) or (pairp(tail(args)) is None) or (pairp(tail(tail(args))) is None)):
-                        return xa_gtyp_lam_eff_loop(rem, env, state, mask, evs)
+                        return xa_gtyp_lam_eff_loop(rem, env, state, subst, mask, evs)
                     else:
                         nshad = xa_sym_set_add_list(xa_pure_param_names(head(args), None), shad)
                         s1 = cons(cons(nth(1, args), shad), xa_push_exprs_with(nshad, rem, tail(tail(args))))
-                        return xa_gtyp_lam_eff_loop(s1, env, state, mask, evs)
+                        return xa_gtyp_lam_eff_loop(s1, env, state, subst, mask, evs)
                 elif al_equal(hn, "lambda"):
-                    return xa_gtyp_lam_eff_loop(rem, env, state, mask, evs)
+                    return xa_gtyp_lam_eff_loop(rem, env, state, subst, mask, evs)
                 elif al_equal(hn, "cond"):
-                    return xa_gtyp_lam_eff_loop(xa_fncap_push_cond(args, shad, rem), env, state, mask, evs)
+                    return xa_gtyp_lam_eff_loop(xa_fncap_push_cond(args, shad, rem), env, state, subst, mask, evs)
                 elif al_equal(hn, "case"):
                     if (pairp(args) is None):
-                        return xa_gtyp_lam_eff_loop(rem, env, state, mask, evs)
+                        return xa_gtyp_lam_eff_loop(rem, env, state, subst, mask, evs)
                     else:
-                        return xa_gtyp_lam_eff_loop(cons(cons(head(args), shad), xa_fncap_push_case(tail(args), shad, rem)), env, state, mask, evs)
+                        return xa_gtyp_lam_eff_loop(cons(cons(head(args), shad), xa_fncap_push_case(tail(args), shad, rem)), env, state, subst, mask, evs)
                 elif (al_equal(hn, "if") or
                     al_equal(hn, "and") or
                     al_equal(hn, "or") or
@@ -23425,36 +23960,42 @@ def xa_gtyp_lam_eff_loop(stk, env, state, mask, evs):
                     al_equal(hn, "catch-return") or
                     al_equal(hn, "return-val") or
                     al_equal(hn, "__xa_while")):
-                    return xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, mask, evs)
+                    return xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, subst, mask, evs)
                 elif (al_equal(hn, "__xa_uniq") or al_equal(hn, "__xa_setq")):
-                    return xa_gtyp_lam_eff_loop((cons(cons(nth(1, args), shad), rem) if pairp(tail(args)) else rem), env, state, mask, evs)
+                    return xa_gtyp_lam_eff_loop((cons(cons(nth(1, args), shad), rem) if pairp(tail(args)) else rem), env, state, subst, mask, evs)
                 elif al_truthy(xa_sb_has_p(hn, shad)):
                     return None
                 elif (not (xa_avl_get(hn, head(env)) is None)):
-                    vt = xa_gtyp_unwrap_poly(tail(xa_avl_get(hn, head(env))))
+                    vt = xa_gtyp_deref(xa_gtyp_unwrap_poly(tail(xa_avl_get(hn, head(env)))), subst)
                     if (pairp(vt) and al_equal(head(vt), "fn") and (not (xa_gtyp_fn_eff(vt) is None))):
                         ve = xa_gtyp_fn_eff(vt)
-                        return xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, (mask | nth(1, ve)), xa_fncap_union_caps(nth(2, ve), evs))
+                        if al_truthy(xa_gtyp_evars_has_euv_p(nth(2, ve))):
+                            return None
+                        else:
+                            return xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, subst, (mask | nth(1, ve)), xa_fncap_union_caps(nth(2, ve), evs))
                     else:
                         return None
                 elif al_truthy(xa_sb_has_p(hn, state[1])):
                     st0 = state[3]
-                    cdecl = xa_sb_get_val((" ?fneffdecl:" + hn), st0)
                     fe = xa_gtyp_fn_cap_eff(hn, st0)
+                    efdecl = xa_sb_get_val((" ?fneffdecl:" + hn), st0)
                     if (fe is None):
                         return None
-                    elif (cdecl is None):
-                        return xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, (mask | nth(1, fe)), evs)
+                    elif (efdecl is None):
+                        return xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, subst, (mask | nth(1, fe)), evs)
                     else:
-                        eps = xa_fncap_callee_eff_params(hn, st0)
-                        if (eps is None):
+                        ghit = xa_gtyp_raw_signature(hn, state)
+                        rawps = (None if (ghit is None) else head(ghit))
+                        if ((ghit is None) or
+                            (not al_num_eq(xa_list_len(args), xa_list_len(rawps))) or
+                            (not al_truthy(xa_gtyp_rawps_cover_efdecl_p(efdecl, rawps)))):
                             return None
                         else:
-                            pr = xa_gtyp_lam_eff_poly_args(args, 0, eps, cdecl, shad, env, state, rem, (mask | nth(1, fe)), evs)
+                            pr = xa_gtyp_lam_eff_poly_args(args, rawps, efdecl, shad, env, state, subst, rem, (mask | nth(1, fe)), evs)
                             if (pr is None):
                                 return None
                             else:
-                                return xa_gtyp_lam_eff_loop(nth(0, pr), env, state, nth(1, pr), nth(2, pr))
+                                return xa_gtyp_lam_eff_loop(nth(0, pr), env, state, subst, nth(1, pr), nth(2, pr))
                 else:
                     bn = xa_bi_name(hn)
                     rc = xa_op_required_cap(bn)
@@ -23464,11 +24005,11 @@ def xa_gtyp_lam_eff_loop(stk, env, state, mask, evs):
                             return None
                         else:
                             sr0 = xa_push_exprs_with(shad, rem, tail(args))
-                            r0 = xa_gtyp_lam_eff_ho_arg(head(args), shad, env, state, sr0, mask, evs)
+                            r0 = xa_gtyp_lam_eff_ho_arg(head(args), shad, env, state, subst, sr0, mask, evs)
                             if (r0 is None):
                                 return None
                             else:
-                                return xa_gtyp_lam_eff_loop(nth(0, r0), env, state, nth(1, r0), nth(2, r0))
+                                return xa_gtyp_lam_eff_loop(nth(0, r0), env, state, subst, nth(1, r0), nth(2, r0))
                     elif (not (hk is None)):
                         hrc = xa_fncap_ho_req(hk)
                         m0 = (mask if (hrc is None) else (mask | xa_cap_one_mask(hrc)))
@@ -23478,25 +24019,25 @@ def xa_gtyp_lam_eff_loop(stk, env, state, mask, evs):
                                 pairp(head(args)) and
                                 symbolp(head(head(args))) and
                                 al_equal(str(head(head(args))), "__xa_par_vec")):
-                                pr = xa_gtyp_lam_eff_par_vec(tail(head(args)), shad, env, state, rem, m0, evs)
+                                pr = xa_gtyp_lam_eff_par_vec(tail(head(args)), shad, env, state, subst, rem, m0, evs)
                                 if (pr is None):
                                     return None
                                 else:
-                                    return xa_gtyp_lam_eff_loop(nth(0, pr), env, state, nth(1, pr), nth(2, pr))
+                                    return xa_gtyp_lam_eff_loop(nth(0, pr), env, state, subst, nth(1, pr), nth(2, pr))
                             else:
                                 return None
                         elif al_equal(hk, 5):
                             if (pairp(args) and pairp(tail(args))):
                                 sr0 = xa_push_exprs_with(shad, rem, tail(tail(args)))
-                                r0 = xa_gtyp_lam_eff_ho_arg(head(args), shad, env, state, sr0, m0, evs)
+                                r0 = xa_gtyp_lam_eff_ho_arg(head(args), shad, env, state, subst, sr0, m0, evs)
                                 if (r0 is None):
                                     return None
                                 else:
-                                    r1 = xa_gtyp_lam_eff_ho_arg(nth(1, args), shad, env, state, nth(0, r0), nth(1, r0), nth(2, r0))
+                                    r1 = xa_gtyp_lam_eff_ho_arg(nth(1, args), shad, env, state, subst, nth(0, r0), nth(1, r0), nth(2, r0))
                                     if (r1 is None):
                                         return None
                                     else:
-                                        return xa_gtyp_lam_eff_loop(nth(0, r1), env, state, nth(1, r1), nth(2, r1))
+                                        return xa_gtyp_lam_eff_loop(nth(0, r1), env, state, subst, nth(1, r1), nth(2, r1))
                             else:
                                 return None
                         else:
@@ -23504,19 +24045,19 @@ def xa_gtyp_lam_eff_loop(stk, env, state, mask, evs):
                                 return None
                             else:
                                 sr0 = xa_push_exprs_with(shad, rem, tail(args))
-                                r0 = xa_gtyp_lam_eff_ho_arg(head(args), shad, env, state, sr0, m0, evs)
+                                r0 = xa_gtyp_lam_eff_ho_arg(head(args), shad, env, state, subst, sr0, m0, evs)
                                 if (r0 is None):
                                     return None
                                 else:
-                                    return xa_gtyp_lam_eff_loop(nth(0, r0), env, state, nth(1, r0), nth(2, r0))
+                                    return xa_gtyp_lam_eff_loop(nth(0, r0), env, state, subst, nth(1, r0), nth(2, r0))
                     elif (not (rc is None)):
-                        return xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, (mask | xa_cap_one_mask(rc)), evs)
+                        return xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, subst, (mask | xa_cap_one_mask(rc)), evs)
                     else:
-                        return xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, mask, evs)
+                        return xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, subst, mask, evs)
 
 # Computes the static capability effect `("eff" mask evars)` of a lambda body (or `nil` if it performs dynamic calls).
-def xa_gtyp_lam_eff_body(body, env, state):
-    return xa_gtyp_lam_eff_loop(xa_push_exprs_with(None, None, body), env, state, 0, None)
+def xa_gtyp_lam_eff_body(body, env, state, subst):
+    return xa_gtyp_lam_eff_loop(xa_push_exprs_with(None, None, body), env, state, subst, 0, None)
 
 # Validates an inline surface type annotation inside a `lambda`/`bind`/`mv-let` against `st0`, function type params, and effect vars.
 def xa_gtyp_validate_body_type(rawt, state):
@@ -23741,7 +24282,7 @@ def xa_gtyp_fn_ref_type(nm, state, dyn):
             rc = xa_op_required_cap(bi)
             beff = (
                 None
-                if al_truthy(xa_str_in(bi, "funcall", "apply"))
+                if (not (xa_fncap_ho_kind(bi) is None))
                 else ["eff", (0 if (rc is None) else xa_cap_one_mask(rc)), None]
             )
             return cons(xa_gtyp_mk_fn(ps, rt, beff), dyn)
@@ -24827,7 +25368,7 @@ def xa_gtyp_eval_uniq(args, env, kstk, state, dyn):
                 br = xa_gtyp_bind_lam_expected(rawps, fps, env, state, dyn)
                 nenv = head(br)
                 dyn0 = tail(br)
-                leff = xa_gtyp_lam_eff_body(lbody, nenv, state)
+                leff = xa_gtyp_lam_eff_body(lbody, nenv, state, head(dyn0))
                 _efchk = (
                     raise_err(("Capability error in " + (state[0] + (": function effect " + (xa_gtyp_fmt_eff(leff) + (" exceeds expected " + xa_gtyp_fmt_eff(deff)))))))
                     if ((not (deff is None)) and (not al_truthy(xa_gtyp_eff_sub_p(leff, deff))))
@@ -24968,7 +25509,7 @@ def xa_gtyp_eval(expr, env, kstk, state, dyn):
                     nenv = nth(0, al)
                     puvs = nth(1, al)
                     dyn1 = cons(head(dyn), nth(2, al))
-                    leff = xa_gtyp_lam_eff_body(lbody, nenv, state)
+                    leff = xa_gtyp_lam_eff_body(lbody, nenv, state, head(dyn1))
                     if al_truthy(hasret):
                         _rv = xa_gtyp_validate_body_type(rawret, state)
                         declret = xa_gtyp_raw_eval(rawret, state[7], state[3], None)
@@ -25486,7 +26027,7 @@ def xa_gtyp_chk_loop(stk, state, dyn):
                             br = xa_gtyp_bind_lam_expected(rawps, fps, env, state, dyn)
                             nenv = head(br)
                             dyn0 = tail(br)
-                            leff = xa_gtyp_lam_eff_body(lbody, nenv, state)
+                            leff = xa_gtyp_lam_eff_body(lbody, nenv, state, head(dyn0))
                             _efchk = (
                                 raise_err(("Capability error in " + (state[0] + (": function effect " + (xa_gtyp_fmt_eff(leff) + (" exceeds expected " + xa_gtyp_fmt_eff(deff)))))))
                                 if ((not (deff is None)) and (not al_truthy(xa_gtyp_eff_sub_p(leff, deff))))
@@ -37870,8 +38411,19 @@ def xa_fncap_scan_pure_arg(targ, kind, bnd, funs, st, sr):
                 return cons(xa_fncap_st_pmaplam(st, bnd, [[sym("funcall"), None]]), sr)
             else:
                 return cons(st, sr)
+    elif (symbolp(targ) and (not (xa_fncap_bnd_peff(str(targ), bnd) is None))):
+        pe = xa_fncap_bnd_peff(str(targ), bnd)
+        if (al_equal(nth(1, pe), 0) and (nth(2, pe) is None)):
+            return cons(st, sr)
+        else:
+            raise RuntimeError((
+    "Capability error: pmap worker function must be pure"
+    if al_equal(kind, 2)
+    else "Capability error: worker function must be pure"
+))
     elif al_truthy(xa_fncap_is_inline_lam_p(targ)):
         lh = xa_parse_lambda_hdr(tail(targ))
+        _lhok = xa_chk_lam_hdr_types(lh)
         nbnd = xa_sym_set_add_list(nth(1, lh), bnd)
         lbody = nth(4, lh)
         st1 = (xa_fncap_st_uniq(st) if al_truthy(xa_uq_ps_has_uniq_p(nth(0, lh))) else st)
@@ -37928,7 +38480,7 @@ def xa_fncap_scan_ho(kind, args, bnd, rem, funs, st, effctx):
     else:
         targ = head(args)
         sr = xa_push_exprs_with(bnd, rem, tail(args))
-        if (al_equal(kind, 3) and symbolp(targ) and (not (xa_fncap_bnd_peff(str(targ), bnd) is None))):
+        if (symbolp(targ) and (not (xa_fncap_bnd_peff(str(targ), bnd) is None))):
             pe = xa_fncap_bnd_peff(str(targ), bnd)
             _evok = xa_fncap_chk_evars_decl(nth(2, pe), nth(2, effctx), nth(1, effctx), ("calling " + str(targ)))
             return xa_fncap_scan_loop(sr, funs, xa_fncap_st_evars(xa_fncap_st_mask(st0, nth(1, pe)), nth(2, pe)), effctx)
@@ -37954,6 +38506,7 @@ def xa_fncap_scan_ho(kind, args, bnd, rem, funs, st, effctx):
                     return xa_fncap_scan_loop(sr, funs, st0, effctx)
         elif al_truthy(xa_fncap_is_inline_lam_p(targ)):
             lh = xa_parse_lambda_hdr(tail(targ))
+            _lhok = xa_chk_lam_hdr_types(lh)
             nbnd = xa_sym_set_add_list(nth(1, lh), bnd)
             lbody = nth(4, lh)
             st1 = (xa_fncap_st_uniq(st0) if al_truthy(xa_uq_ps_has_uniq_p(nth(0, lh))) else st0)
@@ -37983,6 +38536,7 @@ def xa_fncap_scan_eff_args(callee, args, idx, eps, bnd, funs, stypes, st, sr):
                 return xa_fncap_scan_eff_args(callee, tail(args), (idx + 1), eps, bnd, funs, stypes, st, sr)
             elif al_truthy(xa_fncap_is_inline_lam_p(a)):
                 lh = xa_parse_lambda_hdr(tail(a))
+                _lhok = xa_chk_lam_hdr_types(lh)
                 nbnd = xa_sym_set_add_list(nth(1, lh), bnd)
                 st1 = (xa_fncap_st_uniq(st) if al_truthy(xa_uq_ps_has_uniq_p(nth(0, lh))) else st)
                 st2 = (
@@ -38479,6 +39033,7 @@ def xa_fncap_scan_loop(stk, funs, st, effctx):
                         return xa_fncap_scan_loop(rem, funs, st, effctx)
                     else:
                         _uqok = xa_chk_binder_uniq_loop(head(args))
+                        _nvok = xa_chk_binder_not_values_loop(head(args))
                         nbnd = xa_sym_set_add_list(xa_pure_param_names(head(args), None), bnd)
                         st1 = (xa_fncap_st_uniq_bit(st, 2) if al_truthy(xa_pure_typed_binder_p(head(args))) else st)
                         s1 = cons(cons(nth(1, args), bnd), xa_push_exprs_with(nbnd, rem, tail(tail(args))))
@@ -38493,6 +39048,7 @@ def xa_fncap_scan_loop(stk, funs, st, effctx):
                             if (al_truthy(nth(2, lh)) and al_truthy(xa_lam_ret_has_uniq_p(nth(3, lh))))
                             else True
                         )
+                        _lhok = xa_chk_lam_hdr_types(lh)
                         nbnd = xa_sym_set_add_list(nth(1, lh), bnd)
                         st1 = (xa_fncap_st_uniq(st) if al_truthy(xa_uq_ps_has_uniq_p(nth(0, lh))) else st)
                         st2 = (

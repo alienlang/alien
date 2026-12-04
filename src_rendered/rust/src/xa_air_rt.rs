@@ -6952,7 +6952,28 @@ pub fn xa_air_rt_core_num_routines() -> Val {
                 ],
                 vec![
                     sym("let"),
-                    vec![vec![sym("acc"), sym("val"), sym("first")], vec![sym("i"), sym("i64"), 1]],
+                    vec![
+                        vec![sym("acc"), sym("val"), sym("first")],
+                        vec![sym("f64_fold"), sym("i64"), 0],
+                        vec![sym("i"), sym("i64"), 1]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym(">="), sym("argc"), 3],
+                            vec![sym("!="), vec![sym("call"), "rt_variadic_f64p", sym("first")], 0]
+                        ],
+                        vec![
+                            sym("set!"),
+                            sym("f64_fold"),
+                            vec![
+                                sym("call"),
+                                "rt_variadic_f64p",
+                                vec![sym("loadx"), sym("val"), vec![sym("i64->ptr"), sym("av")], 1, 8, 0]
+                            ]
+                        ]
+                    ],
                     vec![
                         sym("while"),
                         vec![sym("<"), sym("i"), sym("argc")],
@@ -6963,6 +6984,24 @@ pub fn xa_air_rt_core_num_routines() -> Val {
                                     sym("elem"),
                                     sym("val"),
                                     vec![sym("loadx"), sym("val"), vec![sym("i64->ptr"), sym("av")], sym("i"), 8, 0]
+                                ]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("and"),
+                                    vec![sym("!="), sym("f64_fold"), 0],
+                                    vec![sym("=="), vec![sym("call"), "rt_variadic_f64p", sym("elem")], 0]
+                                ],
+                                vec![
+                                    sym("progn"),
+                                    vec![
+                                        sym("call-void"),
+                                        "rt_err_expects",
+                                        vec![sym("data"), "rt_d_ef_f64"],
+                                        vec![sym("val->i64"), sym("elem")]
+                                    ],
+                                    vec![sym("ret"), vec![None]]
                                 ]
                             ],
                             vec![sym("set!"), sym("acc"), vec![sym("call"), "rt_sub2", sym("acc"), sym("elem")]],

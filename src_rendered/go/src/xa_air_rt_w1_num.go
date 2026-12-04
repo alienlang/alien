@@ -4332,7 +4332,21 @@ func xaAirRtW1nRoutines() any {
 				[]any{
 					alSym("if"),
 					[]any{alSym("=="), []any{alSym("val->i64"), alSym("b")}, 0},
-					[]any{alSym("progn"), []any{alSym("call-void"), "rt_div_zero"}, []any{alSym("ret"), []any{nil}}},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("ta"), alSym("i64"), []any{alSym("and"), []any{alSym("val->i64"), alSym("a")}, 7}}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("and"), []any{alSym("!="), alSym("ta"), 0}, []any{alSym("!="), alSym("ta"), 6}},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("call-void"), "rt_err_not_num"},
+								[]any{alSym("ret"), []any{nil}},
+							},
+						},
+						[]any{alSym("call-void"), "rt_div_zero"},
+						[]any{alSym("ret"), []any{nil}},
+					},
 				},
 				[]any{
 					alSym("let*"),

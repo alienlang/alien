@@ -923,9 +923,11 @@ pub fn xa_air_l_vec_lit_head_p(x: Val) -> bool {
     }
 }
 
-/// Push every car of list spine x, then a non-nil improper tail, onto the element worklist.
+/// Push every car of list spine x, then a non-nil improper tail (or embedded `__xa_vec_lit` tail), onto the element worklist.
 pub fn xa_air_l_ml_spine_push(x: Val, work: Val) -> Val {
-    if pairp(x) {
+    if al_truthy(xa_air_l_vec_lit_head_p(x)) {
+        cons(x, work)
+    } else if pairp(x) {
         xa_air_l_ml_spine_push(tail(x), cons(head(x), work))
     } else if x.is_none() {
         work
@@ -979,9 +981,10 @@ pub fn xa_air_l_ml_pop(n: i64, vals: Val, acc: Val) -> Val {
     }
 }
 
-/// Walk list spine x collecting its cars reversed and their count; returns (rev-cars n tail).
+/// Walk list spine x collecting its cars reversed and their count (stopping before embedded proper `__xa_vec_lit` tails); returns (rev-cars n tail).
 pub fn xa_air_l_ml_spine(x: Val, rev: Val, n: i64) -> Val {
-    if pairp(x) {
+    if (pairp(x) &&
+        (!((n > 0) && al_truthy(xa_air_l_vec_lit_head_p(x)) && al_truthy(xa_air_proper_list_p(x))))) {
         xa_air_l_ml_spine(tail(x), cons(head(x), rev), al_wrap((n + 1)))
     } else {
         vec![rev, n, x]

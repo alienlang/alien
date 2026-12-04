@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; R17 L-2: writing bare gradual vec at a variable index into (tuple (vec i64) (vec str)) widens to (vec any).
+
+;; Attempts variable-index tuple update with a bare gradual vec value.
+(def mutate ((t0 (tuple (vec i64) (vec str))) (i i64) (v vec)) -> (tuple (vec i64) (vec str)) (put t0 i v))
+
+;; Entry point exercising mutate.
+(def main () (mutate (vec (vec 1) (vec "a")) 0 (vec "oops")))

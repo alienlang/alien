@@ -497,9 +497,10 @@
 (def xa-air-l-vec-lit-head-p (x) -> bool
   (and (pairp x) (symbolp (car x)) (xa-air-l-sym-eq (car x) "__xa_vec_lit")))
 
-;; Push every car of list spine x, then a non-nil improper tail, onto the element worklist.
+;; Push every car of list spine x, then a non-nil improper tail (or embedded `__xa_vec_lit` tail), onto the element worklist.
 (def xa-air-l-ml-spine-push (x work)
   (cond
+    ((xa-air-l-vec-lit-head-p x) (cons x work))
     ((pairp x) (xa-air-l-ml-spine-push (cdr x) (cons (car x) work)))
     ((null x) work)
     (t (cons x work))))
@@ -527,9 +528,11 @@
 (def xa-air-l-ml-pop ((n i64) vals acc)
   (if (fx<= n 0) (cons acc vals) (xa-air-l-ml-pop (fx- n 1) (cdr vals) (cons (car vals) acc))))
 
-;; Walk list spine x collecting its cars reversed and their count; returns (rev-cars n tail).
+;; Walk list spine x collecting its cars reversed and their count (stopping before embedded proper `__xa_vec_lit` tails); returns (rev-cars n tail).
 (def xa-air-l-ml-spine (x rev (n i64))
-  (if (pairp x) (xa-air-l-ml-spine (cdr x) (cons (car x) rev) (fx+ n 1)) (list rev n x)))
+  (if (and (pairp x) (not (and (fx> n 0) (xa-air-l-vec-lit-head-p x) (xa-air-proper-list-p x))))
+    (xa-air-l-ml-spine (cdr x) (cons (car x) rev) (fx+ n 1))
+    (list rev n x)))
 
 ;; Iterative post-order rebuild: `(v x)` converts an element, `(w n)` pops n values into a vector and
 ;; `(l n tail?)` pops n cars (after the converted improper tail when tail? is set) into a list.

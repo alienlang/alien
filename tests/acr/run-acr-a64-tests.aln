@@ -271,7 +271,8 @@
                      (run-a64-lib-case t24 acr-comp alien-cli "t20_acr_dist_nodes" "4" 90 verbose)
                      t24))
               (t26 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case t25 acr-comp alien-cli "t21_acr_tls_https" "4" 120 verbose)
+                     (run-a64-lib-case-flags t25 acr-comp alien-cli "t21_acr_tls_https" "4" 120 verbose
+                       (list "--strict-types"))
                      t25))
               (t27 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case-flags t26 acr-comp alien-cli "t22_acr_wave_t7_types" "4" 90 verbose

@@ -1,0 +1,45 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R19 LOW-1 positive (pure): xa-gtyp-lam-eff-poly-args picks up pure callbacks nested inside (? (fn ...)),
+;; (list (fn ...)), (vec (fn ...)), (pair ...), and (tuple ...), inferring exact () instead of dynamic.
+
+;; Invokes an optional effect-polymorphic callback.
+(def (run-opt !e) ((mf (? (fn (i64) i64 !e))) (x i64)) -> i64 !e (if (null mf) x (mf x)))
+
+;; Invokes the head of a list of effect-polymorphic callbacks.
+(def (run-list !e) ((fs (list (fn (i64) i64 !e))) (x i64)) -> i64 !e (if (null fs) x ((car fs) x)))
+
+;; Invokes element 0 of a vector of effect-polymorphic callbacks.
+(def (run-vec !e) ((fs (vec (fn (i64) i64 !e))) (x i64)) -> i64 !e (if (fx= (len fs) 0) x ((at fs 0) x)))
+
+;; Invokes an effect-polymorphic callback stored in the car of a pair.
+(def (run-pair !e) ((pr (pair (fn (i64) i64 !e) i64))) -> i64 !e ((car pr) (cdr pr)))
+
+;; Invokes an effect-polymorphic callback stored in slot 0 of a 2-tuple.
+(def (run-tup !e) ((tp (tuple (fn (i64) i64 !e) i64))) -> i64 !e ((at tp 0) (at tp 1)))
+
+;; Pure increment helper.
+(def pinc ((x i64)) -> i64 (+ x 1))
+
+;; Builds a pure lambda passing a conditional optional pure callback.
+(def mk-opt ((b bool)) -> (fn (i64) i64 ()) (lambda ((x i64)) -> i64 (run-opt (if b pinc nil) x)))
+
+;; Builds a pure lambda passing a cons/list of pure callbacks.
+(def mk-list () -> (fn (i64) i64 ()) (lambda ((x i64)) -> i64 (run-list (cons pinc (list pinc)) x)))
+
+;; Builds a pure lambda passing a vector of pure callbacks.
+(def mk-vec () -> (fn (i64) i64 ()) (lambda ((x i64)) -> i64 (run-vec (vec pinc) x)))
+
+;; Builds a pure lambda passing a pair holding a pure callback.
+(def mk-pair () -> (fn (i64) i64 ()) (lambda ((x i64)) -> i64 (run-pair (cons pinc x))))
+
+;; Builds a pure lambda passing a tuple holding a pure callback.
+(def mk-tup () -> (fn (i64) i64 ()) (lambda ((x i64)) -> i64 (run-tup (vec pinc x))))
+
+;; Entry point verifying exact pure () inference across all five container shapes.
+(def main ()
+  (list ((mk-opt t) 41)
+        ((mk-opt nil) 42)
+        ((mk-list) 41)
+        ((mk-vec) 41)
+        ((mk-pair) 41)
+        ((mk-tup) 41)))

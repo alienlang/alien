@@ -13,11 +13,16 @@
 ;;;      past_len>=max_seq, logits-argmax T=0/V=0, tied vs untied embeddings, 7-proj LoRA
 ;;;   8. bench/ml/run_bench.aln: --threads 0/-1, --iters 0, invalid --backend, --skip-build missing bin
 ;;;   9. tools/xa_render.aln: C++20 renderer #include <cstddef>, std::size_t, struct forward decls
+;;;  10. perf(ml) 9e480be audit: copy_strided overlapping transpose + size-1 max-stride overflow,
+;;;      AVX-512F tanh(-0.0f) sign bit, alien_exp2f [127.5,128.0) & NaN/Inf, inline RPC boundaries
 
 (import exp.str :as s)
 (import exp.sh :as sh)
 (import exp.ml.num :as num)
 (import exp.ml.tensor :as ten)
+(import exp.ml.ops :as ops)
+(import exp.ml.exec_rt :as xrt)
+(import exp.ml.fuse_rt :as frt)
 (import exp.ml.ckpt :as ckpt)
 (import exp.ml.lora :as lora)
 (import exp.ml.hf_llama :as llama)
@@ -477,6 +482,113 @@
     t))
 
 ;; ---------------------------------------------------------------------------
+;; Test 10: perf(ml) 9e480be regressions (copy_strided, AVX-512 tanh, exp2f, inline RPC)
+;; ---------------------------------------------------------------------------
+
+;; Builds a list of n ascending f64 values starting at start (1.0, 2.0, ...).
+(def- iota-f64-list ((n i64) (cur f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (iota-f64-list (fx- n 1) (f64+ cur 1.0) (cons cur acc))))
+
+;; Repeats xs k times into a flat f64 list.
+(def- repeat-f64-list ((xs (list f64)) (k i64) (acc (list f64))) -> (list f64)
+  (if (fx<= k 0)
+    acc
+    (repeat-f64-list xs (fx- k 1) (append xs acc))))
+
+;; Builds a string of n ASCII 'A' bytes for inline/blob boundary tests.
+(def- repeat-byte-str ((n i64) (acc str)) -> str
+  (if (fx<= n 0)
+    acc
+    (repeat-byte-str (fx- n 1) (cat acc "A"))))
+
+;; Verifies perf(ml) 9e480be bug fixes across copy_strided, AVX-512F unary, fused exp2f, and inline RPC.
+(def- test-rt-perf-r1-regressions () -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((bin (assert-ok "build alien-ml-rt for r2-10" (rt/rt-build-daemon "." nil)))
+         (sess (assert-ok "start alien-ml-rt for r2-10" (rt/rt-start bin "cpu")))
+         ;; 10a. copy_strided Fast Path 4 overlapping output rows (out_row_s=1 < cols=16) must match row-major
+         (vals64 (iota-f64-list 64 1.0 nil))
+         (t64 (assert-ok "upload 64 f32" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(64) vals64))))
+         (h64 (ten/tensor-rt-handle t64))
+         (h-ov (assert-ok "copy_strided overlapping transpose rows"
+                 (rt/rt-copy-strided sess h64 0 '(4 16) '(1 4) 64 0 '(1 1))))
+         (ov-list (assert-ok "download overlapping transpose"
+                    (xrt/ml-to-host-list! sess (ten/tensor-from-rt-handle h-ov 'f32 '(64)))))
+         ;; In row-major order, idx 8 is written last by (r=3, c=5) -> input[3 + 5*4] = input[23] = 24.0
+         (_ov8 (assert-eq "overlapping transpose out[8]==24.0 (not 33.0)" 24.0 (nth 8 ov-list)))
+         (_ov0 (assert-eq "overlapping transpose out[0]==1.0" 1.0 (nth 0 ov-list)))
+         (_ov18 (assert-eq "overlapping transpose out[18]==64.0" 64.0 (nth 18 ov-list)))
+         (_fov (assert-ok "free h-ov" (rt/rt-free sess h-ov)))
+         ;; 10b. copy_strided size-1 dim with INT64_MAX stride must not trigger signed overflow UB
+         (h-s1 (assert-ok "copy_strided size-1 huge stride"
+                 (rt/rt-copy-strided sess h64 1 '(1 5) '(1000000000000000000 2) 5 0 '(1000000000000000000 1))))
+         (s1-list (assert-ok "download size-1 stride"
+                    (xrt/ml-to-host-list! sess (ten/tensor-from-rt-handle h-s1 'f32 '(5)))))
+         (_s10 (assert-eq "size-1 stride out[0]==2.0" 2.0 (nth 0 s1-list)))
+         (_s14 (assert-eq "size-1 stride out[4]==10.0" 10.0 (nth 4 s1-list)))
+         (_fs1 (assert-ok "free h-s1" (rt/rt-free sess h-s1)))
+         (r-maxs (assert-ok "raw COPY_STRIDED size-1 INT64_MAX stride"
+                   (rt/rt-raw-rpc sess
+                     (cat "V1 999901 COPY_STRIDED " (str h64)
+                          " 2 1 1,5 9223372036854775807,2 5 0 9223372036854775807,1"))))
+         (_rm-ok (assert-true (cat "INT64_MAX stride succeeds: " r-maxs) (s/starts-with r-maxs "OK 999901 ")))
+         (h-maxs (s/parse-int-strict (nth 2 (s/split-ws r-maxs))))
+         (_fm1 (assert-true "INT64_MAX stride returned valid handle" (not (null h-maxs))))
+         (_fm2 (assert-ok "free h-maxs" (rt/rt-free sess h-maxs)))
+         (_f64 (assert-ok "free h64" (rt/rt-free sess h64)))
+         ;; 10c. AVX-512F tanh(-0.0f) must preserve -0.0f sign bit (0x80000000) when all 16 lanes in [-10,10]
+         (t16-vals (list -0.0 0.0 0.1 -0.1 0.2 -0.2 0.3 -0.3 0.4 -0.4 0.5 -0.5 1.0 -1.0 2.0 -2.0))
+         (tt16 (assert-ok "upload tanh 16" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(16) t16-vals))))
+         (h-t16 (ten/tensor-rt-handle tt16))
+         (h-to (assert-ok "ew_unary tanh 16" (rt/rt-ew-unary sess "tanh" h-t16)))
+         (to-bytes (assert-ok "download tanh 16 raw bytes" (rt/rt-download-bytes sess h-to)))
+         (_t0b0 (assert-eq "tanh(-0.0f) byte 0 == 0x00" 0 (byte to-bytes 0)))
+         (_t0b1 (assert-eq "tanh(-0.0f) byte 1 == 0x00" 0 (byte to-bytes 1)))
+         (_t0b2 (assert-eq "tanh(-0.0f) byte 2 == 0x00" 0 (byte to-bytes 2)))
+         (_t0b3 (assert-eq "tanh(-0.0f) byte 3 == 0x80" 128 (byte to-bytes 3)))
+         (_ft1 (assert-ok "free h-t16" (rt/rt-free sess h-t16)))
+         (_ft2 (assert-ok "free h-to" (rt/rt-free sess h-to)))
+         ;; 10d. Fused alien_exp2f finite in [127.5, 128.0) (exp(88.5) ~ 2.723e38) + NaN/Inf safety
+         (exp-fn (lambda ((ins (list ten/Tensor))) -> ten/Tensor
+                   (ops/t-mul (ops/t-exp (car ins)) (ten/tensor-full '() 'f32 1.0))))
+         (cg-exp (assert-ok "compile fused exp" (frt/ml-compile-plan sess "r2_10_exp" 1 exp-fn (list (list "x" 'f32 '(64))) nil)))
+         (exp-in (repeat-f64-list (list 0.0 88.5 (num/f64-nan) (num/f64-inf) (num/f64-ninf) -88.5 1.0 -1.0) 8 nil))
+         (exp-out-ts (assert-ok "exec fused exp" (frt/ml-exec-compiled! sess cg-exp (list (ten/tensor-from-f32-list '(64) exp-in)) nil)))
+         (exp-out-t (car exp-out-ts))
+         (exp-got (assert-ok "download fused exp" (xrt/ml-to-host-list! sess exp-out-t)))
+         (_fexp (assert-ok "free fused exp out" (rt/rt-free sess (ten/tensor-rt-handle exp-out-t))))
+         (e88 (nth 1 exp-got))
+         (_e88-fin (assert-true (cat "fused exp(88.5) is finite, got " (str e88))
+                     (and (not (num/f64-nan-p e88)) (not (num/f64-inf-p e88)) (f64> e88 2.5e38) (f64< e88 3.0e38))))
+         (_enan (assert-true "fused exp(NaN) is NaN" (num/f64-nan-p (nth 2 exp-got))))
+         (_einf (assert-true "fused exp(+Inf) is +Inf" (and (num/f64-inf-p (nth 3 exp-got)) (f64> (nth 3 exp-got) 0.0))))
+         (_eninf (assert-eq "fused exp(-Inf) == 0.0" 0.0 (nth 4 exp-got)))
+         ;; 10e. Inline RPC boundaries (0, 256, 512, 513 bytes) + control char rejection + 0 leaks
+         (b0 "")
+         (b256 (repeat-byte-str 256 ""))
+         (b512 (cat b256 b256))
+         (b513 (cat b512 "Z"))
+         (hu0 (assert-ok "upload 0B" (rt/rt-upload-bytes sess 'u8 0 b0)))
+         (du0 (assert-ok "download 0B" (rt/rt-download-bytes sess hu0)))
+         (_c0 (assert-eq "0B roundtrip" b0 du0))
+         (_fu0 (assert-ok "free 0B" (rt/rt-free sess hu0)))
+         (hu512 (assert-ok "upload 512B" (rt/rt-upload-bytes sess 'u8 512 b512)))
+         (du512 (assert-ok "download 512B inline" (rt/rt-download-bytes sess hu512)))
+         (_c512 (assert-eq "512B inline roundtrip" b512 du512))
+         (_fu512 (assert-ok "free 512B" (rt/rt-free sess hu512)))
+         (hu513 (assert-ok "upload 513B" (rt/rt-upload-bytes sess 'u8 513 b513)))
+         (du513 (assert-ok "download 513B blob" (rt/rt-download-bytes sess hu513)))
+         (_c513 (assert-eq "513B blob roundtrip" b513 du513))
+         (_fu513 (assert-ok "free 513B" (rt/rt-free sess hu513)))
+         (_bctl (assert-err "batch rejects NUL" (rt/rt-batch-run sess nil nil (list (cat "FILL f32 1 " (bytes-byte 0) "0x3f800000")))))
+         (info (assert-ok "rt-info final" (rt/rt-info sess)))
+         (_zh (assert-eq "0 leaked handles in R2-10" "0" (map-get info "active_handles")))
+         (_zb (assert-eq "0 leaked blobs in R2-10" "0" (map-get info "active_blobs")))
+         (_stop (rt/rt-stop sess)))
+    t))
+
+;; ---------------------------------------------------------------------------
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
@@ -508,5 +620,8 @@
   (print "R2-9: tools/xa_render.aln C++20 renderer fixes...")
   (test-cpp-renderer-fixes)
   (print "  [OK] R2-9")
+  (print "R2-10: perf(ml) 9e480be regressions (copy_strided, AVX-512 tanh, exp2f, inline RPC)...")
+  (test-rt-perf-r1-regressions)
+  (print "  [OK] R2-10")
   (print "M8_BUG_SWARM_R2_ALL_PASSED")
   0)

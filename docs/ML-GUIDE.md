@@ -1387,6 +1387,21 @@ Useful runtime environment knobs:
 
 ---
 
+## M8 Full-Stack Verification
+
+M8 combines formal proofs of pure integer and ownership models with tests of the actual ML stack. The proved modules cover shape/index rules, numeric encodings and counter arithmetic, PyTree donation, GPU control flow and shared memory, and exact-integer fusion laws. They do not prove arbitrary tensor programs or floating-point rewrites correct.
+
+From the repository root, with `build/alien-run`, `build/alien`, `build/alien-verify`, Lean 4, a C11 compiler, and a Clang build with sanitizer runtimes available:
+
+```bash
+export PATH="$PWD/build:$PATH"
+./tests/ml/run_ml_tests.aln verify --cert "$PWD/build/ml_verify_cert.json"
+```
+
+The [runner](../tests/ml/run_ml_tests.aln) runs native and Lean verification over five sources, then the formal/runtime parity, differential, and runtime hardening fixtures at `-O1`. The JSON records each module and suite, including failures and skipped subchecks. An optional skip makes the certificate `PARTIAL`, not `PASS`; a required failure makes it `FAIL`. `./tests/ml/run_ml_tests.aln m8` instead runs M8 milestone tests under `-O1`, `-O2`, and `-O1` with a 64 KiB heap. To select a specific Clang build for TSan and ASan/UBSan, set `ALIEN_ML_SANITIZER_CC` to its executable path. The runtime hardening fixture checks malformed runtime and checkpoint inputs and local distributed recovery.
+
+Set `ALIEN_ML_PTXAS` to an executable `ptxas` path or put it on `PATH` to check assembly and register spills for `sm_80` and `sm_90`. Without it, the assembly check is skipped; the SIMT, PTX interpreter, and native C11 comparisons still run. Assembly is not a GPU execution check. Use the [live GPU runbook](#turnkey-nvidia-gpu-runbook-sm_80) for silicon testing.
+
 ## Module Map & Further Reading
 
 - **Full Architecture & Design Spec**: [`docs/EXP-ML.md`](EXP-ML.md)

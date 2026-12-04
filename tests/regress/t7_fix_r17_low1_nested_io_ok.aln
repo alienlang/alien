@@ -1,0 +1,33 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R19 LOW-1 positive (impure): lambdas calling (? (fn ... !e)) and (list (fn ... !e)) helpers with !io callbacks
+;; (directly or via typed local variables) infer exact (!io !dyn) instead of dynamic.
+
+;; Invokes an optional effect-polymorphic callback when non-nil.
+(def (run-opt !e) ((mf (? (fn (i64) i64 !e))) (x i64)) -> i64 (!e !dyn) (if (null mf) x (mf x)))
+
+;; Invokes the first callback from an effect-polymorphic callback list.
+(def (run-list !e) ((fs (list (fn (i64) i64 !e))) (x i64)) -> i64 (!e !dyn) (if (null fs) x ((car fs) x)))
+
+;; Impure !io increment helper.
+(def io-inc ((x i64)) -> i64 !io (progn (if nil (print x) nil) (+ x 1)))
+
+;; Returns a lambda passing io-inc directly to an optional effect-poly parameter.
+(def mk-opt-io () -> (fn (i64) i64 (!io !dyn)) (!io !dyn) (lambda ((x i64)) -> i64 (run-opt io-inc x)))
+
+;; Returns a lambda passing (list io-inc) to a list effect-poly parameter.
+(def mk-list-io () -> (fn (i64) i64 (!io !dyn)) (!io !dyn) (lambda ((x i64)) -> i64 (run-list (list io-inc) x)))
+
+;; Returns a lambda forwarding a typed local optional !io callback.
+(def mk-local-opt-io ((mf (? (fn (i64) i64 !io)))) -> (fn (i64) i64 (!io !dyn)) (!io !dyn)
+  (lambda ((x i64)) -> i64 (run-opt mf x)))
+
+;; Returns a lambda forwarding a typed local list of !io callbacks.
+(def mk-local-list-io ((fs (list (fn (i64) i64 !io)))) -> (fn (i64) i64 (!io !dyn)) (!io !dyn)
+  (lambda ((x i64)) -> i64 (run-list fs x)))
+
+;; Entry point verifying exact (!io !dyn) inference for all four nested cases.
+(def main () (!io !dyn)
+  (list ((mk-opt-io) 41)
+        ((mk-list-io) 41)
+        ((mk-local-opt-io io-inc) 41)
+        ((mk-local-list-io (list io-inc)) 41)))

@@ -2104,7 +2104,21 @@ xa_air_rt_w1n_routines() ->
             ['and', ['==', is_mod, 0], ['==', [call, "rt_f64_both", a, b], 1]],
             [tailcall, "rt_b_f64_div", a, b]
         ],
-        ['if', ['==', ['val->i64', b], 0], [progn, ['call-void', "rt_div_zero"], [ret, [nil]]]],
+        [
+            'if',
+            ['==', ['val->i64', b], 0],
+            [
+                'let',
+                [[ta, i64, ['and', ['val->i64', a], 7]]],
+                [
+                    'if',
+                    ['and', ['!=', ta, 0], ['!=', ta, 6]],
+                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                ],
+                ['call-void', "rt_div_zero"],
+                [ret, [nil]]
+            ]
+        ],
         [
             'let*',
             [

@@ -4,6 +4,7 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m8_diff_verify_test.aln --run main
 
 (import exp.str :as strx)
+(import exp.sjson :as sjson)
 (import exp.sh :as sh)
 (import exp.ml.num :as num)
 (import exp.ml.bin_codec :as bc)
@@ -204,30 +205,26 @@
 (def exe-path-p (bin) !fs-ro
   (and (stringp bin) (sh/file-p bin) (sh/exec-p bin)))
 
-;; Returns the explicit CUDA 13.3 ptxas fallback path.
-(def cuda13-ptxas-path ()
-  "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
-
-;; Resolves ptxas from PATH first, falling back explicitly to CUDA 13.3 ptxas, or nil if missing.
+;; Use an explicit assembler when configured; an invalid override is an error, not a skip.
 (def resolve-ptxas-path () (!fs-ro !exec)
-  (let ((from-path (sh/which "ptxas")))
+  (let ((override (sh/getenv-or "ALIEN_ML_PTXAS" ""))
+        (from-path (sh/which "ptxas")))
     (cond
+      ((fx> (len override) 0)
+       (if (exe-path-p override) override (error "ALIEN_ML_PTXAS must name an executable ptxas")))
       ((exe-path-p from-path) from-path)
-      ((exe-path-p (cuda13-ptxas-path)) (cuda13-ptxas-path))
       (t nil))))
 
-;; Resolves existing ext/ml/build/alien-ml-rt or compiles a scratch binary in tmpdir.
-(def ensure-rt-bin (tmpdir) (!fs !fs-ro !exec)
-  (let ((prebuilt "ext/ml/build/alien-ml-rt"))
-    (if (exe-path-p prebuilt)
-      prebuilt
-      (let* ((out-bin (sh/path-join tmpdir "alien-ml-rt"))
-             (cc (let ((c1 (sh/which "cc"))) (if (exe-path-p c1) c1 "gcc")))
-             (res (sh/exec-cmd (list cc "-O2" "-std=c11" "-pthread" "-Iext/ml"
-                                     "ext/ml/alien_ml_rt.c" "-o" out-bin "-lm" "-ldl") "")))
-        (if (not (fx= (at res 0) 0))
-          (error (cat "Failed to build alien-ml-rt: " (at res 1) "\n" (at res 2)))
-          out-bin)))))
+;; Compile the daemon from this checkout so stale ext/ml/build binaries cannot affect parity.
+(def build-fresh-rt-bin (tmpdir) (!fs !fs-ro !exec)
+  (let* ((out-bin (sh/path-join tmpdir "alien-ml-rt"))
+         (cc (sh/which "cc"))
+         (_cc (assert-true "cc is required to build the C11 runtime" (exe-path-p cc)))
+         (res (sh/exec-cmd (list cc "-O2" "-std=c11" "-pthread" "-Iext/ml"
+                                 "ext/ml/alien_ml_rt.c" "-o" out-bin "-lm" "-ldl") "")))
+    (if (not (fx= (at res 0) 0))
+      (error (cat "Failed to build alien-ml-rt: " (at res 1) "\n" (at res 2)))
+      out-bin)))
 
 ;; Returns the active_handles count from daemon INFO on sess.
 (def get-active-handles! (sess) (!io !net !try)
@@ -1143,11 +1140,14 @@
          (_w2 (bytes-write-file fused-src fused-path 420))
          (vbin "./build/alien-verify")
          (_chk (assert-true "alien-verify binary exists" (exe-path-p vbin)))
-         (res (sh/exec-cmd (list vbin "--file" fused-path "--equiv-orig" orig-path) ""))
-         (rc (at res 0))
-         (out-s (cat (at res 1) "\n" (at res 2))))
+         (res (sh/exec-cmd (list vbin "--file" fused-path "--equiv-orig" orig-path "--json") ""))
+         (rc (at res 0)))
     (assert-eq "alien-verify --equiv-orig exit code" 0 rc)
-    (assert-contains "alien-verify --equiv-orig certified" out-s "VERIFY-NATIVE-EQUIV OK")
+    (let ((report (assert-ok "alien-verify --equiv-orig JSON" (sjson/decode (strx/trim (at res 1))))))
+      (assert-true "alien-verify --equiv-orig certified" (sjson/json-true-p (get report "ok")))
+      (assert-eq "alien-verify --equiv-orig function count" 6 (get report "defuns"))
+      (assert-eq "alien-verify --equiv-orig proved each rewrite" 6 (get report "rewritten"))
+      (assert-true "alien-verify --equiv-orig nonzero kernel certs" (fx> (get report "kernel_certs") 0)))
     (print "  [OK] ./build/alien-verify --equiv-orig kernel-certified 6 algebraic fusion rewrite pairs")
     t))
 
@@ -1312,6 +1312,7 @@
                        (sim/sim-arg-scalar 'i32 seq-len)
                        (sim/sim-arg-scalar 'f32 scale))
                  500000)))
+         (_ef-fwd (assert-eq (cat lbl " fwd SIMT error flag") 0 (car rf)))
          (o-list (buf-f32-to-list (get-out-buf lbl (cadr rf) "out")))
          (lse-list (buf-f32-to-list (get-out-buf lbl (cadr rf) "lse")))
          (rb (assert-ok (cat lbl " bwd sim")
@@ -1328,6 +1329,7 @@
                        (sim/sim-arg-scalar 'i32 seq-len)
                        (sim/sim-arg-scalar 'f32 scale))
                  1000000)))
+         (_ef-bwd (assert-eq (cat lbl " bwd SIMT error flag") 0 (car rb)))
          (dq-ana (buf-f32-to-list (get-out-buf lbl (cadr rb) "dq")))
          (dk-ana (buf-f32-to-list (get-out-buf lbl (cadr rb) "dk")))
          (dv-ana (buf-f32-to-list (get-out-buf lbl (cadr rb) "dv")))
@@ -1524,18 +1526,22 @@
   (print "=== M8 Differential Verification Suite ===")
   (let* ((tmpdir (sh/mktemp-dir "m8-diff-verify"))
          (_tchk (assert-true "mktemp-dir succeeded" (and (stringp tmpdir) (fx> (len tmpdir) 0))))
-         (ptxas-bin (resolve-ptxas-path))
-         (rt-bin (ensure-rt-bin tmpdir))
-         (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu")))
          (tr (xa-try
                (lambda ()
-                 (run-suite1-gpu-diff-fuzzer! sess ptxas-bin tmpdir)
-                 (run-suite2-fusion-validation! sess tmpdir)
-                 (run-suite3-autograd-gradcheck!)
-                 t)))
-         (stop-res (rt/rt-stop sess))
+                 (let* ((ptxas-bin (resolve-ptxas-path))
+                        (rt-bin (build-fresh-rt-bin tmpdir))
+                        (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu")))
+                        (checks (xa-try
+                                  (lambda ()
+                                    (run-suite1-gpu-diff-fuzzer! sess ptxas-bin tmpdir)
+                                    (run-suite2-fusion-validation! sess tmpdir)
+                                    (run-suite3-autograd-gradcheck!)
+                                    t)))
+                        (stop-res (rt/rt-stop sess)))
+                   (if (eq (at checks 0) 'ok)
+                     (assert-eq "rt-stop cpu exit code" 0 (assert-ok "rt-stop cpu" stop-res))
+                     (error (str (at checks 1))))))))
          (_rm (sh/rm-rf tmpdir)))
-    (assert-ok "rt-stop cpu" stop-res)
     (if (and (vecp tr) (eq (at tr 0) 'ok))
       (progn
         (print "=== ALL M8 DIFFERENTIAL VERIFICATION SUITES PASSED ===")

@@ -23,7 +23,7 @@ Hardened, pure RFC 8259 JSON parser and serializer:
   - Rejects invalid UTF-8 in string literals (overlong forms, CESU-8-encoded surrogates, code points above U+10FFFF).
   - Accepts at most 128 nested arrays/objects (empty or not); 129 levels are rejected.
   - Rejects integer literals longer than 4300 digits (BigInt conversion is quadratic; the cap keeps parsing linear).
-- **Key policy**: For repeated decoded object keys, the last value wins. Use `exp.sjson/decode` if duplicate keys must be rejected.
+- **Key policy**: For repeated decoded object keys, `parse` keeps the last value. Use `parse-unique` (or `exp.sjson/decode`) if duplicate keys must be rejected; names are compared after escape decoding, so `"\u0061"` and `"a"` collide. `parse-array-item`/`parse-unique-array-item` reserve one nesting level for an enclosing array.
 - **Safe Field Accessors** (accept any parsed value: a document that is not an object returns `fallback` instead of raising; `json-*` aliases are also exported for every parser/serializer/accessor):
   - `parse` / `json-parse`: `(parse s) -> (cons t value) | (cons nil err-msg)`
   - `quote-str` / `json-quote-str`: `(quote-str s) -> str`

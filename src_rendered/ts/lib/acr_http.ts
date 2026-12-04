@@ -117,7 +117,10 @@ export namespace acr_http {
     readonly buf: string;
   }
 
-  /** Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls. */
+  /**
+   * Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls.
+   * The pattern lists every TLSConnection field (fd first, then keys, sequences, traffic secrets, KeyUpdate flag).
+   */
   // local
   function tlsConnFd(conn: tls.Tlsconnection): bigint {
     const __xar_m = conn;
