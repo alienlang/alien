@@ -2550,7 +2550,7 @@
 (def xa-air-ra-iv-fixed (iv) (vec-ref iv 6))
 ;; Accessor for the source vreg ID that this interval prefers to coalesce with for two-address ops.
 (def xa-air-ra-iv-tied (iv) (vec-ref iv 7))
-;; Accessor for the positive arena region ID where this vreg was defined, used for arena-exit scrubbing.
+;; Accessor for the positive arena region ID where this vreg was defined (nil when not arena-born), used for arena-exit scrubbing.
 (def xa-air-ra-iv-arena-born (iv) (vec-ref iv 8))
 ;; Accessor for whether this vreg must reside in a stack slot (e.g. catch-handler live-in).
 (def xa-air-ra-iv-must-spill (iv) (vec-ref iv 9))
@@ -2661,14 +2661,14 @@
           (put vis s t))
         (xa-air-ra-arena-prop-handlers (cdr h-edges) nblks arena-in q vis)))))
 
-;; Propagates a block's exit arena stack to unvisited normal (non-handler) CFG successors on the BFS queue.
-;; Catch handlers receive their entry stack strictly from `h.catch.enter` snapshots, never from abnormal block exits.
+;; Propagates a block's exit arena stack to unvisited CFG successors on the BFS queue. Handler propagation runs
+;; first and its catch frame dominates every block that can unwind, so a snapshotted handler is already seeded and
+;; keeps its snapshot; one no `h.catch.enter` names takes this edge rather than going unvisited and untagged.
 (def xa-air-ra-arena-prop-succs (succs out-stk blks nblks arena-in q vis)
   (if (null succs)
     (list arena-in q vis)
     (let ((s (car succs)))
       (if (and (fx>= s 0) (fx< s nblks)
-               (not (xa-air-ra-mblk-handler-p (vec-ref blks s)))
                (not (has vis s)))
         (xa-air-ra-arena-prop-succs
           (cdr succs) out-stk blks nblks
@@ -2696,18 +2696,101 @@
                   (nth 0 r1) (nth 1 r1) (nth 2 r1))))
       (xa-air-ra-arena-wl-loop (nth 1 res) (nth 2 res) blks nblks id-map (nth 0 res)))))
 
-;; Builds the `(id-map . arena-in)` arena region context needed to tag arena-born vregs and exit sites.
-(def xa-air-ra-compute-arena-cfg (blks order)
+;; True when two arena region stacks are the same list of region ids.
+(def xa-air-ra-arena-stk-eq-p (a b)
+  (cond
+    ((null a) (null b))
+    ((null b) nil)
+    ((not (fx= (car a) (car b))) nil)
+    (t (xa-air-ra-arena-stk-eq-p (cdr a) (cdr b)))))
+
+;; Collects the handler block ids every `h.catch.enter` in the function names, so the region pass can tell a
+;; handler that owns a `h.catch.enter` snapshot from one that is only ever entered by an ordinary edge.
+(def xa-air-ra-arena-snapped-loop (ces acc)
+  (if (null ces)
+    acc
+    (xa-air-ra-arena-snapped-loop (cdr ces) (put acc (cdr (car ces)) t))))
+
+;; Walks every block's `h.catch.enter` list into one set of snapshot-seeded handler block ids.
+(def xa-air-ra-arena-snapped-handlers (blks i nblks acc)
+  (if (fx>= i nblks)
+    acc
+    (xa-air-ra-arena-snapped-handlers blks (fx+ i 1) nblks
+      (xa-air-ra-arena-snapped-loop (xa-air-ra-mblk-catch-enters (vec-ref blks i)) acc))))
+
+;; True when the handler block of an `h.catch.enter` snapshot is in range but was either never reached by the
+;; forward pass or reached with a different region stack, so its entry region is not determined.
+(def xa-air-ra-arena-snap-conflict-p (s stk nblks arena-in)
+  (and (fx>= s 0) (fx< s nblks)
+       (or (not (has arena-in s))
+           (not (xa-air-ra-arena-stk-eq-p (get arena-in s) stk)))))
+
+;; True when any `h.catch.enter` snapshot of a block disagrees with the stack its handler block was given.
+(def xa-air-ra-arena-hsnap-conflict-p (hsnaps nblks arena-in)
+  (cond
+    ((null hsnaps) nil)
+    ((xa-air-ra-arena-snap-conflict-p (car (car hsnaps)) (cdr (car hsnaps)) nblks arena-in) t)
+    (t (xa-air-ra-arena-hsnap-conflict-p (cdr hsnaps) nblks arena-in))))
+
+;; True when a successor edge invalidates the stack its target was given, by never reaching it or disagreeing with
+;; it. Snapshot-seeded handlers are exempt because `xa-air-ra-mblk-succs` merges normal and abnormal edges and an
+;; unwind leaves from a call inside the region, not from the block end; `-hsnap-conflict-p` settles those instead.
+(def xa-air-ra-arena-succ-conflict-p (succs stk nblks blks snapped arena-in)
+  (cond
+    ((null succs) nil)
+    ((or (fx< (car succs) 0) (fx>= (car succs) nblks))
+     (xa-air-ra-arena-succ-conflict-p (cdr succs) stk nblks blks snapped arena-in))
+    ((has snapped (car succs))
+     (xa-air-ra-arena-succ-conflict-p (cdr succs) stk nblks blks snapped arena-in))
+    ((not (has arena-in (car succs))) t)
+    ((not (xa-air-ra-arena-stk-eq-p (get arena-in (car succs)) stk)) t)
+    (t (xa-air-ra-arena-succ-conflict-p (cdr succs) stk nblks blks snapped arena-in))))
+
+;; Returns the id of the first reached block whose edges would have given a target a region stack the forward pass
+;; did not record, else nil. The pass keeps the first stack seen, exact for the nested regions `with-arena` and
+;; `catch-return` lower to but not for hand-written AIR that merges two region stacks into one block.
+(def xa-air-ra-arena-conflict-blk (blks i nblks id-map snapped arena-in)
+  (cond
+    ((fx>= i nblks) nil)
+    ((not (has arena-in i)) (xa-air-ra-arena-conflict-blk blks (fx+ i 1) nblks id-map snapped arena-in))
+    (t
+     (let* ((blk (vec-ref blks i))
+            (minsts (xa-air-ra-mblk-minsts blk))
+            (step (xa-air-ra-arena-blk-step minsts 0 (vec-len minsts) i id-map (get arena-in i)
+                    (xa-air-ra-mblk-catch-enters blk) nil)))
+       (if (or (xa-air-ra-arena-hsnap-conflict-p (cdr step) nblks arena-in)
+               (xa-air-ra-arena-succ-conflict-p (xa-air-ra-mblk-succs blk) (car step) nblks blks snapped arena-in))
+         i
+         (xa-air-ra-arena-conflict-blk blks (fx+ i 1) nblks id-map snapped arena-in))))))
+
+;; Runs the forward region pass over a MIR block vector and returns `(id-map arena-in conflict-bid)` without
+;; refusing anything, so the allocator can raise the refusal while self-tests assert the detection itself.
+(def xa-air-ra-arena-cfg-probe (blks)
   (let ((nblks (vec-len blks)))
     (if (fx= nblks 0)
-      (cons (map) (map))
+      (list (map) (map) nil)
       (let ((id-map (xa-air-ra-assign-arena-ids-blks blks 0 nblks 1 (map))))
         (if (fx= (map-len id-map) 0)
-          (cons id-map (map))
+          (list id-map (map) nil)
           (let* ((init-q (xa-air-ra-q-push 0 (cons nil nil)))
                  (init-vis (put (map) 0 t))
                  (arena-in (xa-air-ra-arena-wl-loop init-q init-vis blks nblks id-map (put (map) 0 nil))))
-            (cons id-map arena-in)))))))
+            (list id-map arena-in
+              (xa-air-ra-arena-conflict-blk blks 0 nblks id-map
+                (xa-air-ra-arena-snapped-handlers blks 0 nblks (map)) arena-in))))))))
+
+;; Builds the `(id-map . arena-in)` arena region context needed to tag arena-born vregs and exit sites, raising
+;; when an edge disagrees about its target's stack. Guessing the first stack seen leaves dead roots of the other
+;; region rooted into rewound memory, and widening every region into one lets the fast allocator zero live values.
+(def xa-air-ra-compute-arena-cfg (blks order)
+  (let* ((pr (xa-air-ra-arena-cfg-probe blks))
+         (bid (nth 2 pr)))
+    (if (null bid)
+      (cons (nth 0 pr) (nth 1 pr))
+      (error (cat "air-ra: ambiguous arena region stack at block "
+               (cat (str bid)
+                 (cat " (" (cat (str (xa-air-ra-mblk-name (vec-ref blks bid)))
+                             "): it is reached with two different enclosing with-arena regions"))))))))
 
 ;; Marks non-parameter vregs live-in to any catch handler block as must-spill so unwinding restores them safely.
 (def xa-air-ra-compute-must-spill-loop (blks ord live-in m)
@@ -6758,26 +6841,28 @@
           (cons (cat "arena-cfg handler stack mismatch from block " (cat (str bid) (cat " to " (str hid)))) errs))
         (xa-air-ra-chk-arena-h-edges (cdr h-edges) bid arena-in errs)))))
 
-;; Verifies every normal (non-handler) successor edge from `bid` agrees with `out-stk` on its entry arena stack.
-(def xa-air-ra-chk-arena-succ-edges (succs bid out-stk blks nblks arena-in errs)
+;; Verifies every successor edge from `bid` agrees with `out-stk` on its target's entry arena stack, exempting the
+;; snapshot-seeded handlers `xa-air-ra-arena-succ-conflict-p` exempts for the same reason: their entry stack comes
+;; from their own `h.catch.enter`, and an unwind leaves from a call inside the region rather than from `out-stk`.
+(def xa-air-ra-chk-arena-succ-edges (succs bid out-stk blks nblks snapped arena-in errs)
   (if (null succs)
     errs
     (let ((s (car succs)))
       (if (and (fx>= s 0) (fx< s nblks)
-               (not (xa-air-ra-mblk-handler-p (vec-ref blks s)))
+               (not (has snapped s))
                (has arena-in s)
                (not (equal (get arena-in s) out-stk)))
-        (xa-air-ra-chk-arena-succ-edges (cdr succs) bid out-stk blks nblks arena-in
+        (xa-air-ra-chk-arena-succ-edges (cdr succs) bid out-stk blks nblks snapped arena-in
           (cons (cat "arena-cfg edge stack mismatch from block " (cat (str bid) (cat " to " (str s)))) errs))
-        (xa-air-ra-chk-arena-succ-edges (cdr succs) bid out-stk blks nblks arena-in errs)))))
+        (xa-air-ra-chk-arena-succ-edges (cdr succs) bid out-stk blks nblks snapped arena-in errs)))))
 
 ;; Walks reachable blocks in `ord` to confirm every normal and `h.catch.enter` edge agrees on arena-region stacks.
-(def xa-air-ra-chk-arena-cfg-blks (ord blks nblks id-map arena-in errs)
+(def xa-air-ra-chk-arena-cfg-blks (ord blks nblks id-map snapped arena-in errs)
   (if (null ord)
     errs
     (let ((bid (car ord)))
       (if (not (has arena-in bid))
-        (xa-air-ra-chk-arena-cfg-blks (cdr ord) blks nblks id-map arena-in errs)
+        (xa-air-ra-chk-arena-cfg-blks (cdr ord) blks nblks id-map snapped arena-in errs)
         (let* ((blk (vec-ref blks bid))
                (minsts (xa-air-ra-mblk-minsts blk))
                (step (xa-air-ra-arena-blk-step minsts 0 (vec-len minsts) bid id-map (get arena-in bid)
@@ -6789,8 +6874,9 @@
               (car step)
               blks
               nblks
+              snapped
               arena-in)
-            (xa-air-ra-chk-arena-cfg-blks (cdr ord) blks nblks id-map arena-in)))))))
+            (xa-air-ra-chk-arena-cfg-blks (cdr ord) blks nblks id-map snapped arena-in)))))))
 
 ;; Independent region-based scrub verification
 ;; Recomputes expected arena-exit scrub sets from the checker's precise live locations (`ae-m`: ae-pos -> locations of
@@ -7280,7 +7366,16 @@
   (if (null plan) m (xa-air-ra-chk-plan-map (cdr plan) (put m (car (car plan)) (cdr (car plan))))))
 
 ;; Independent post-allocation soundness verifier checking liveness, R1/R2/R4 invariants, overlaps, alignment, constraints, flags, parcopies, and scrubs.
+;; Post-RA soundness checker entry point. The arena region pass refuses an ambiguous function by raising, which
+;; must not escape a verifier whose contract is `(ok-p errs)`, so that case is reported here as an ordinary error.
 (def xa-air-ra-check-result (mfn target res)
+  (let ((bid (nth 2 (xa-air-ra-arena-cfg-probe (xa-air-ra-mfn-blks mfn)))))
+    (if (null bid)
+      (xa-air-ra-check-result-core mfn target res)
+      (list nil (list (cat "arena-cfg ambiguous region stack at block " (str bid)))))))
+
+;; Full post-RA soundness check of one allocation, reached once the arena region CFG is known unambiguous.
+(def xa-air-ra-check-result-core (mfn target res)
   (let* ((order (xa-air-ra-lin-order mfn))
          (liv (xa-air-ra-liveness mfn order 0))
          (errs0 (if (not (null (nth 3 liv))) (list "liveness worklist truncated before fixpoint") nil))
@@ -7393,7 +7488,10 @@
          (errs16 (if (fx= (map-len (car acfg-chk)) 0)
                    errs16a
                    (xa-air-ra-chk-arena-cfg-blks order (xa-air-ra-mfn-blks mfn) (vec-len (xa-air-ra-mfn-blks mfn))
-                     (car acfg-chk) (cdr acfg-chk) errs16a)))
+                     (car acfg-chk)
+                     (xa-air-ra-arena-snapped-handlers (xa-air-ra-mfn-blks mfn) 0
+                       (vec-len (xa-air-ra-mfn-blks mfn)) (map))
+                     (cdr acfg-chk) errs16a)))
          (errs18 (xa-air-ra-chk-save-plan plan -1
                    (xa-air-ra-wl-set-loop (xa-air-ra-csp-positions order (vec-ref mfn 3)
                                             (xa-air-ra-ivinfo-blk-spans ivinfo) nil)
@@ -7826,6 +7924,29 @@
     (and (equal (xa-air-ra-xq-ranges (list (cons 0 4)) next kinds masks 0 0) (cons 8 0))
          (null (xa-air-ra-xq-ranges (list (cons 2 4)) next kinds masks 0 0)))))
 
+;; The `(ae-pos res-vids closing-rid)` descriptor of the arena exit that closes region `rid`, for self-tests.
+(def xa-air-ra-ae-with-rid (aes rid)
+  (cond
+    ((null aes) nil)
+    ((equal (nth 2 (car aes)) rid) (car aes))
+    (t (xa-air-ra-ae-with-rid (cdr aes) rid))))
+
+;; True when the scrub plan of arena exit `ae` covers the allocated location of every vreg id in `vids`, which is
+;; how a self-test asserts that a dead arena-born root is actually zeroed before the region is rewound.
+(def xa-air-ra-ae-scrubs-p (res ae vids)
+  (let ((entry (xa-air-ra-chk-ae-find (nth 0 ae) (xa-air-ra-res-scrub-plan res))))
+    (if (null entry)
+      nil
+      (xa-air-ra-ae-scrubs-locs-p (xa-air-ra-res-loc-map res) (nth 1 entry) vids))))
+
+;; Tail-recursive membership half of the arena-exit scrub assertion over a vreg id list.
+(def xa-air-ra-ae-scrubs-locs-p (loc-map locs vids)
+  (cond
+    ((null vids) t)
+    ((null (get loc-map (car vids))) nil)
+    ((not (xa-air-ra-in-list-p (get loc-map (car vids)) locs)) nil)
+    (t (xa-air-ra-ae-scrubs-locs-p loc-map locs (cdr vids)))))
+
 ;; Self-test and benchmark suite covering parallel copies, AIR bridging, nested arenas, catch handlers, raw safepoints, RPO, allocas, tailcalls, copy chains, and 100-block stress.
 (def xa-air-ra-bench-suite ()
   (let* ((tx64 (xa-air-ra-target-x64))
@@ -7930,6 +8051,83 @@
                                (xa-air-ra-in-list-p v2-loc ae0-scrubs)
                                (not (xa-air-ra-in-list-p v0-loc ae0-scrubs))
                                (not (xa-air-ra-in-list-p v1-loc ae0-scrubs))))
+         ;; 3b. Catch handler block that defines its own arena-born value. The handler is entered with the region
+         ;;     stack snapshotted at its `h.catch.enter`, so hv0 (born in the entry block) and hvd (born inside the
+         ;;     handler) both belong to region 1 and both are dead at the outer exit, which must scrub them. Built a
+         ;;     second time with no catch-enter list, the hand-written-AIR shape no snapshot can seed: normal
+         ;;     successor propagation has to reach the handler there and tag hvd region 1 all the same, because a
+         ;;     handler left out of the region CFG gets no region at all and is never scrubbed.
+         (hvregs (xa-air-list-to-vec
+                   (list (xa-air-ra-mk-vreg 0 "hv0" "val")
+                         (xa-air-ra-mk-vreg 1 "hv_in" "val")
+                         (xa-air-ra-mk-vreg 2 "hvd" "val")
+                         (xa-air-ra-mk-vreg 3 "hv_t" "val")
+                         (xa-air-ra-mk-vreg 4 "hv_h" "val")
+                         (xa-air-ra-mk-vreg 5 "hv_c" "val")
+                         (xa-air-ra-mk-vreg 6 "hv_e" "val"))))
+         (hb0-insts
+           (list (xa-air-ra-mk-minst "h.arena.enter" nil nil nil 16)
+                 (xa-air-ra-mk-minst "call" nil (list (xa-air-ra-mk-def 0 'any)) nil 3)
+                 (xa-air-ra-mk-minst "h.catch.enter" nil nil nil 64)
+                 (xa-air-ra-mk-minst "call" nil (list (xa-air-ra-mk-def 5 'any)) nil 3)
+                 (xa-air-ra-mk-minst "call" (list (xa-air-ra-mk-use 0 'any) (xa-air-ra-mk-use 5 'any))
+                   (list (xa-air-ra-mk-def 1 'any)) nil 3)
+                 (xa-air-ra-mk-minst "br" (list (xa-air-ra-mk-use 1 'any)) nil nil 0)))
+         (hb1 (xa-air-ra-mk-mblk-h 1 "hblk" nil t (list 4)
+                (list (xa-air-ra-mk-minst "call" nil (list (xa-air-ra-mk-def 2 'any)) nil 3)
+                      (xa-air-ra-mk-minst "call" (list (xa-air-ra-mk-use 4 'any)) (list (xa-air-ra-mk-def 3 'any)) nil 3)
+                      (xa-air-ra-mk-minst "call" (list (xa-air-ra-mk-use 2 'any) (xa-air-ra-mk-use 3 'any))
+                        (list (xa-air-ra-mk-def 1 'any)) nil 3)
+                      (xa-air-ra-mk-minst "jump" (list (xa-air-ra-mk-use 1 'any)) nil nil 0))
+                (list 2) nil))
+         (hb2 (xa-air-ra-mk-mblk 2 "join" nil (list 1)
+                (list (xa-air-ra-mk-minst "h.arena.exit" (list (xa-air-ra-mk-use 1 'any)) (list (xa-air-ra-mk-def 6 'any)) nil 33)
+                      (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use 6 'any)) nil nil 0))
+                nil nil))
+         (hmfn-ce (xa-air-ra-mk-mfn "arena_handler_def_ce" hvregs
+                    (xa-air-list-to-vec
+                      (list (xa-air-ra-mk-mblk-hc 0 "entry" nil nil nil hb0-insts (list 1 2) nil (list (cons 2 1)))
+                            hb1 hb2))
+                    t t nil))
+         (hmfn-no (xa-air-ra-mk-mfn "arena_handler_def_no_ce" hvregs
+                    (xa-air-list-to-vec
+                      (list (xa-air-ra-mk-mblk-h 0 "entry" nil nil nil hb0-insts (list 1 2) nil)
+                            hb1 hb2))
+                    t t nil))
+         (hr-ce (xa-air-ra-allocate hmfn-ce tx64))
+         (hr-no (xa-air-ra-allocate hmfn-no tx64))
+         (hae-ce (xa-air-ra-ae-with-rid (xa-air-ra-ivinfo-arena-exits (xa-air-ra-res-ivinfo hr-ce)) 1))
+         (hae-no (xa-air-ra-ae-with-rid (xa-air-ra-ivinfo-arena-exits (xa-air-ra-res-ivinfo hr-no)) 1))
+         (arena-handler-ok
+           (and (nth 0 (xa-air-ra-check-result hmfn-ce tx64 hr-ce))
+                (nth 0 (xa-air-ra-check-result hmfn-no tx64 hr-no))
+                (not (null hae-ce))
+                (not (null hae-no))
+                (xa-air-ra-ae-scrubs-p hr-ce hae-ce (list 0 2))
+                (xa-air-ra-ae-scrubs-p hr-no hae-no (list 0 2))
+                (null (nth 2 (xa-air-ra-arena-cfg-probe (xa-air-ra-mfn-blks hmfn-ce))))
+                (null (nth 2 (xa-air-ra-arena-cfg-probe (xa-air-ra-mfn-blks hmfn-no))))
+                ;; A diamond opening a different region on each arm and joining: the join is reached with two
+                ;; different region stacks, so no exit there has a determined closing region and the allocator
+                ;; must refuse the function instead of guessing one or widening every region into one.
+                (not (null (nth 2 (xa-air-ra-arena-cfg-probe
+                                    (xa-air-list-to-vec
+                                      (list (xa-air-ra-mk-mblk 0 "entry" nil nil
+                                              (list (xa-air-ra-mk-minst "br" nil nil nil 0))
+                                              (list 1 2) nil)
+                                            (xa-air-ra-mk-mblk 1 "left" nil nil
+                                              (list (xa-air-ra-mk-minst "h.arena.enter" nil nil nil 16)
+                                                    (xa-air-ra-mk-minst "jump" nil nil nil 0))
+                                              (list 3) nil)
+                                            (xa-air-ra-mk-mblk 2 "right" nil nil
+                                              (list (xa-air-ra-mk-minst "h.arena.enter" nil nil nil 16)
+                                                    (xa-air-ra-mk-minst "jump" nil nil nil 0))
+                                              (list 3) nil)
+                                            (xa-air-ra-mk-mblk 3 "join" nil (list 1)
+                                              (list (xa-air-ra-mk-minst "h.arena.exit" (list (xa-air-ra-mk-use 1 'any))
+                                                      (list (xa-air-ra-mk-def 6 'any)) nil 33)
+                                                    (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use 6 'any)) nil nil 0))
+                                              nil nil)))))))))
          ;; 4. Catch handler + unreachable block RPO + fixed/tied constraint lowering test (Fix 2 + Fix 3)
          (air-catch "(func catch_test ((x val) (n i64)) -> (val)
                        (attrs (effects alloc trap) (caps))
@@ -8223,7 +8421,7 @@
       (and pc1 pc2 pc3 pc-a64-simd-fp-ok pc-err-tmp pc-err-dup
            (nth 0 b-air-x64) (nth 1 b-air-x64)
            (nth 0 b-air-a64) (nth 1 b-air-a64)
-           arena-nested-ok catch-ok raw-sp-ok rpo-ok
+           arena-nested-ok arena-handler-ok catch-ok raw-sp-ok rpo-ok
            alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok cc-chain-ok fast-ae-ok ce-ar-ok
            (xa-air-ra-spill-homes-test)
            (xa-air-ra-compact-crossing-test tx64) (xa-air-ra-compact-crossing-test ta64)
@@ -8234,6 +8432,7 @@
       (list 'air-x64 (nth 0 b-air-x64) (nth 1 b-air-x64) (nth 4 b-air-x64))
       (list 'air-a64 (nth 0 b-air-a64) (nth 1 b-air-a64) (nth 4 b-air-a64))
       (list 'nested-arena arena-nested-ok)
+      (list 'arena-handler arena-handler-ok)
       (list 'catch catch-ok)
       (list 'raw-sp raw-sp-ok)
       (list 'rpo rpo-ok)
