@@ -415,17 +415,37 @@
         (fxor (fxshl (byte s 2) 8)
           (byte s 3)))))
 
-  ;; Read decrypted TLS 1.3 records until at least want bytes are buffered in acc.
+  ;; Gather decrypted records in reverse order, then join once. Keep only the final record's suffix
+  ;; as the next frame's buffer. Bound consecutive empty records, which do not advance the frame.
+  (def- tls-read-chunks ((conn tls/TLSConnection) (want i64) (timeout-ms i64) (parts (list str)) (empty-left i64)) -> (? TlsReadChunk) !io
+    (let ((rd (tls/acr-tls-read conn timeout-ms)))
+      (cond
+        ((null rd) nil)
+        ((eq (cdr rd) 'eof) nil)
+        (t
+         (let* (((chunk str) (cdr rd))
+                (n (len chunk))
+                (next (car rd)))
+           (cond
+             ((fx= n 0)
+              (if (fx= empty-left 0) nil
+                (tls-read-chunks next want timeout-ms parts (fx- empty-left 1))))
+             ((fx< n want)
+              (tls-read-chunks next (fx- want n) timeout-ms (cons chunk parts) 16))
+             (t
+              (let* ((piece (if (fx= want n) chunk (sub chunk 0 want)))
+                     (rest (if (fx= want n) "" (sub chunk want n)))
+                     (payload (if (null parts) piece (bytes-concat (reverse (cons piece parts))))))
+                (cons next (cons payload rest))))))))))
+
+  ;; Consume an already-buffered frame without joining or copying bytes beyond its end.
   (def- tls-read-exact ((conn tls/TLSConnection) (want i64) (timeout-ms i64) (acc str)) -> (? TlsReadChunk) !io
-    (if (fx>= (len acc) want)
-      (cons conn (cons (sub acc 0 want) (sub acc want (len acc))))
-      (let ((rd (tls/acr-tls-read conn timeout-ms)))
-        (cond
-          ((null rd) nil)
-          ((eq (cdr rd) 'eof) nil)
-          (t
-           (let (((chunk str) (cdr rd)))
-             (tls-read-exact (car rd) want timeout-ms (cat acc chunk))))))))
+    (let ((n (len acc)))
+      (cond
+        ((fx= want n) (cons conn (cons acc "")))
+        ((fx= want 0) (cons conn (cons "" acc)))
+        ((fx< want n) (cons conn (cons (sub acc 0 want) (sub acc want n))))
+        (t (tls-read-chunks conn (fx- want n) timeout-ms (if (fx= n 0) nil (list acc)) 16)))))
 
   ;; Read one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
   ;; Caller retains ownership of conn on nil and must close it.

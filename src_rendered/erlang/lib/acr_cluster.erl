@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 35 fns, 2 structs | 28 effectful]
+% [Alien pure view (erlang) | 36 fns, 2 structs | 29 effectful]
 % effects: spawn=3
 -module(acr_cluster).
 -export([demonitor_2/1, cluster_start/2, cluster_reg_pid/1, cluster_connect/5, cluster_register/3, cluster_whereis/2, cluster_unregister/2, cluster_nodes/1, cluster_stop/1, cluster_tls_listen/4, cluster_tls_port/1, cluster_tls_stop/1, cluster_tls_connect_pinned/4, cluster_tls_send/3, cluster_tls_close/1]).
@@ -580,23 +580,69 @@ tls_encode_u32_be(N) ->
 tls_decode_u32_be(S) ->
     (al_wrap((al_at(S, 0) bsl 24)) bor (al_wrap((al_at(S, 1) bsl 16)) bor (al_wrap((al_at(S, 2) bsl 8)) bor al_at(S, 3)))).
 
-%% Read decrypted TLS 1.3 records until at least want bytes are buffered in acc.
+%% Gather decrypted records in reverse order, then join once. Keep only the final record's suffix
+%% as the next frame's buffer. Bound consecutive empty records, which do not advance the frame.
+% local
+% !caps: !io
+% -spec tls_read_chunks(acr_tls:tlsconnection(), integer(), integer(), list(string()), integer()) -> tlsreadchunk() | nil.
+tls_read_chunks(Conn, Want, TimeoutMs, Parts, EmptyLeft) ->
+    Rd = acr_tls:acr_tls_read(Conn, TimeoutMs),
+    case (Rd =:= nil orelse Rd =:= []) of
+        true -> nil;
+        false -> case (al_cdr(Rd) =:= eof) of
+            true -> nil;
+            false -> Chunk = al_cdr(Rd),
+            N = al_len(Chunk),
+            Next = al_car(Rd),
+            case (N =:= 0) of
+                true -> case (EmptyLeft =:= 0) of
+                    true -> nil;
+                    false -> tls_read_chunks(Next, Want, TimeoutMs, Parts, al_wrap((EmptyLeft - 1)))
+                end;
+                false -> case (N < Want) of
+                    true -> tls_read_chunks(Next, al_wrap((Want - N)), TimeoutMs, al_cons(Chunk, Parts), 16);
+                    false -> Piece = case (Want =:= N) of
+                        true -> Chunk;
+                        false -> al_sub(Chunk, 0, Want)
+                    end,
+                    Rest = case (Want =:= N) of
+                        true -> "";
+                        false -> al_sub(Chunk, Want, N)
+                    end,
+                    Payload = case (Parts =:= nil orelse Parts =:= []) of
+                        true -> Piece;
+                        false -> bytes_concat(lists:reverse(al_cons(Piece, Parts)))
+                    end,
+                    [Next | al_cons(Payload, Rest)]
+                end
+            end
+        end
+    end.
+
+%% Consume an already-buffered frame without joining or copying bytes beyond its end.
 % local
 % !caps: !io
 % -spec tls_read_exact(acr_tls:tlsconnection(), integer(), integer(), string()) -> tlsreadchunk() | nil.
 tls_read_exact(Conn, Want, TimeoutMs, Acc) ->
-    case (al_len(Acc) >= Want) of
-        true -> [Conn | al_cons(al_sub(Acc, 0, Want), al_sub(Acc, Want, al_len(Acc)))];
-        false ->
-            Rd = acr_tls:acr_tls_read(Conn, TimeoutMs),
-            case (Rd =:= nil orelse Rd =:= []) of
-                true -> nil;
-                false -> case (al_cdr(Rd) =:= eof) of
-                    true -> nil;
-                    false -> Chunk = al_cdr(Rd),
-                    tls_read_exact(al_car(Rd), Want, TimeoutMs, (Acc ++ Chunk))
-                end
+    N = al_len(Acc),
+    case (Want =:= N) of
+        true -> [Conn | al_cons(Acc, "")];
+        false -> case (Want =:= 0) of
+            true -> [Conn | al_cons("", Acc)];
+            false -> case (Want < N) of
+                true -> [Conn | al_cons(al_sub(Acc, 0, Want), al_sub(Acc, Want, N))];
+                false -> tls_read_chunks(
+                    Conn,
+                    al_wrap((Want - N)),
+                    TimeoutMs,
+                    case (N =:= 0) of
+                        true -> nil;
+                        false -> [Acc]
+                    end,
+                    16
+                )
             end
+        end
     end.
 
 %% Read one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.

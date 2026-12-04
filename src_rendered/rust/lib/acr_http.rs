@@ -800,21 +800,28 @@ pub mod acr_http {
         }
     }
 
-    /// Recognizes the dominant two-header keep-alive request shape while validating its only dynamic
-    /// field. Returns canonical header keys/values without generic map growth or lowercase allocations.
+    /// Recognizes the dominant two-header keep-alive request shape. Trim Host identically to the general
+    /// parser; the exact Connection line proves there are no body-framing fields or close tokens.
     // local
     fn parse_common_request_headers(raw: String, pos: i64, n: i64) -> Option<HashMap<String, String>> {
-        let host_eol = string_find(raw, "\r\n", pos);
-        if ((host_eol < al_wrap((pos + 6))) || (!(al_truthy(string_eq_at(raw, pos, "Host: "))))) {
+        if (!(al_truthy(string_eq_at(raw, pos, "Host: ")))) {
             None
         } else {
+            let value_start = al_wrap((pos + 6));
+            let host_eol = string_find(raw, "\r\n", value_start);
             let conn_pos = al_wrap((host_eol + 2));
-            let conn_len = 22;
-            if ((n == al_wrap((conn_pos + conn_len))) &&
+            if ((host_eol >= value_start) &&
+                (n == al_wrap((conn_pos + 22))) &&
                 al_truthy(string_eq_at(raw, conn_pos, "Connection: keep-alive")) &&
-                al_truthy(no_ctl_loop(raw, al_wrap((pos + 6)), host_eol))) {
+                al_truthy(no_ctl_loop(raw, value_start, host_eol))) {
+                let lo = trim_left_idx(raw, value_start, host_eol);
+                let hi = trim_right_idx(raw, lo, host_eol);
                 HashMap::from([
-                    ("host", (&raw[al_wrap((pos + 6))..host_eol] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                    ("host", if (lo == hi) {
+                        ""
+                    } else {
+                        (&raw[lo..hi] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                    }),
                     ("connection", "keep-alive")
                 ])
             } else {
@@ -1523,47 +1530,37 @@ pub mod acr_http {
         }
     }
 
-    /// Serializes a headers map into reversed "Name: Value\r\n" chunks, one line per cookie for a Set-Cookie list,
-    /// and returns #(chunks has-cl has-conn has-te has-host). drop-cl / drop-te omit Content-Length /
-    /// Transfer-Encoding fields (names compared OWS-trimmed) of a message whose framing the caller writes itself.
+    /// Emit only valid field names, and use the same OWS-trimmed spelling for wire output and framing.
+    /// Return #(chunks has-cl has-conn has-te has-host), with at most one caller-supplied Content-Length.
     // local
     fn format_headers_tracked<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>, acc: Vec<String>, has_cl: bool, has_conn: bool, has_te: bool, has_host: bool, drop_cl: bool, drop_te: bool) -> HdrState {
         if keys.is_none() {
             vec![acc, has_cl, has_conn, has_te, has_host]
         } else {
             let k0 = head(keys);
-            let ks = sanitize_hdr_str(k0.to_string());
-            let v = (if (0 == 1) { sym("v") } else { hdrs.get(k0) });
-            let klen = ks.len();
-            let kt = trim_ows(ks);
-            let ktlen = kt.len();
-            if ((al_truthy(drop_cl) && (ktlen == 14) && al_truthy(eq_ci_slice_p(kt, 0, 14, "content-length"))) ||
-                (al_truthy(drop_te) &&
-                    (ktlen == 17) &&
-                    al_truthy(eq_ci_slice_p(kt, 0, 17, "transfer-encoding")))) {
+            let name = trim_ows(k0.to_string());
+            let n = name.len();
+            let cl = (if (n == 14) { eq_ci_slice_p(name, 0, 14, "content-length") } else { None });
+            let te = (if (n == 17) { eq_ci_slice_p(name, 0, 17, "transfer-encoding") } else { None });
+            if ((al_truthy(cl) && (al_truthy(drop_cl) || al_truthy(has_cl))) ||
+                (al_truthy(te) && al_truthy(drop_te)) ||
+                (!(al_truthy(token_range_p(name, 0, n))))) {
                 format_headers_tracked(hdrs, tail(keys), acc, has_cl, has_conn, has_te, has_host, drop_cl, drop_te)
             } else {
-                let lines = if ((klen == 10) && al_truthy(eq_ci_slice_p(ks, 0, 10, "set-cookie")) && (v.is_none() || pairp(v))) {
-                    format_cookies_loop(ks, v, acc)
+                let v = (if (0 == 1) { sym("v") } else { hdrs.get(k0) });
+                let lines = if ((n == 10) && al_truthy(eq_ci_slice_p(name, 0, 10, "set-cookie")) && (v.is_none() || pairp(v))) {
+                    format_cookies_loop(name, v, acc)
                 } else {
-                    cons(concat(ks, ": ", sanitize_hdr_str(v.to_string()), "\r\n"), acc)
+                    cons(concat(name, ": ", sanitize_hdr_str(v.to_string()), "\r\n"), acc)
                 };
-                format_headers_tracked(hdrs, tail(keys), lines, if al_truthy(has_cl) {
-                    has_cl
-                } else {
-                    (if (klen == 14) { eq_ci_slice_p(ks, 0, 14, "content-length") } else { None })
-                }, if al_truthy(has_conn) {
+                format_headers_tracked(hdrs, tail(keys), lines, (if al_truthy(has_cl) { has_cl } else { cl }), if al_truthy(has_conn) {
                     has_conn
                 } else {
-                    (if (klen == 10) { eq_ci_slice_p(ks, 0, 10, "connection") } else { None })
-                }, if al_truthy(has_te) {
-                    has_te
-                } else {
-                    (if (klen == 17) { eq_ci_slice_p(ks, 0, 17, "transfer-encoding") } else { None })
-                }, if al_truthy(has_host) {
+                    (if (n == 10) { eq_ci_slice_p(name, 0, 10, "connection") } else { None })
+                }, (if al_truthy(has_te) { has_te } else { te }), if al_truthy(has_host) {
                     has_host
                 } else {
-                    (if (klen == 4) { eq_ci_slice_p(ks, 0, 4, "host") } else { None })
+                    (if (n == 4) { eq_ci_slice_p(name, 0, 4, "host") } else { None })
                 }, drop_cl, drop_te)
             }
         }
@@ -1590,9 +1587,9 @@ pub mod acr_http {
             None
         } else {
             let k0 = head(keys);
-            let ks = sanitize_hdr_str(k0.to_string());
-            if ((ks.len() == 10) &&
-                al_truthy(eq_ci_slice_p(ks, 0, 10, "connection")) &&
+            let name = trim_ows(k0.to_string());
+            if ((name.len() == 10) &&
+                al_truthy(eq_ci_slice_p(name, 0, 10, "connection")) &&
                 al_truthy(header_has_token_ci_p(sanitize_hdr_str(hdrs.get(k0).to_string()), "close"))) {
                 true
             } else {
@@ -1665,11 +1662,10 @@ pub mod acr_http {
                 concat(status_line, "content-type: ", sanitize_hdr_str(ct), "\r\n", cl_line, conn_hdr, body)
             }
         } else {
-            let keep_cl = if al_truthy(head_p) {
-                head_p
-            } else {
-                (numberp(status) && ((!f64p(status)) && (status == 304)))
-            };
+            let keep_cl = al_or(
+                (if al_truthy(head_p) { (!al_truthy(no_body)) } else { None }),
+                || (numberp(status) && ((!f64p(status)) && (status == 304)))
+            );
             let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![status_line], None, None, None, None, (!al_truthy(keep_cl)), true);
             let h1 = al_at(ft, 0);
             let has_cl = al_at(ft, 1);
@@ -1755,34 +1751,28 @@ pub mod acr_http {
         } else if matches!(__xar_msg, acr_http::TlsStreamCmd::TlsStreamFinish(..)) {
             let reply_to = __xar_msg.reply_to;
             let wire = __xar_msg.wire;
-            if (conn.is_none() || (wire.len() == 0)) {
-                tls_close_raw_fd(conn);
+            let c2 = (if conn.is_none() { None } else { (if (wire.len() == 0) { conn } else { tls::acr_tls_write(conn, wire) }) });
+            if c2.is_none() {
                 send(reply_to, acr_http::TlsStreamAns::TlsStreamFinishRes(wself, None, None));
                 sym("done")
             } else {
-                let c2 = tls::acr_tls_write(conn, wire);
-                if c2.is_none() {
-                    send(reply_to, acr_http::TlsStreamAns::TlsStreamFinishRes(wself, None, None));
+                send(reply_to, acr_http::TlsStreamAns::TlsStreamFinishRes(wself, true, c2));
+                let __xar_msg_2 = recv(); // recv-match
+                if matches!(__xar_msg_2, acr_http::TlsStreamCmd::TlsStreamFinishAck) {
                     sym("done")
-                } else {
-                    send(reply_to, acr_http::TlsStreamAns::TlsStreamFinishRes(wself, true, c2));
-                    let __xar_msg_2 = recv(); // recv-match
-                    if matches!(__xar_msg_2, acr_http::TlsStreamCmd::TlsStreamFinishAck) {
-                        sym("done")
-                    } else if matches!(__xar_msg_2, acr_http::TlsStreamCmd::TlsStreamCancel) {
+                } else if matches!(__xar_msg_2, acr_http::TlsStreamCmd::TlsStreamCancel) {
+                    tls_close_raw_fd(c2);
+                    sym("cancelled")
+                } else if ((is_pair(__xar_msg_2) && (head(__xar_msg_2) == sym("down")) && (is_pair(tail(__xar_msg_2)) && (is_pair(tail(tail(__xar_msg_2))) && tail(tail(tail(__xar_msg_2))).is_none()))) &&
+                    (|p, reason| (p == owner))(head(tail(__xar_msg_2)), head(tail(tail(__xar_msg_2))))) {
+                    let p = head(tail(__xar_msg_2));
+                    let reason = head(tail(tail(__xar_msg_2)));
+                    if ((!al_truthy(reaper_owned)) || al_eq(reason, sym("normal"))) {
                         tls_close_raw_fd(c2);
-                        sym("cancelled")
-                    } else if ((is_pair(__xar_msg_2) && (head(__xar_msg_2) == sym("down")) && (is_pair(tail(__xar_msg_2)) && (is_pair(tail(tail(__xar_msg_2))) && tail(tail(tail(__xar_msg_2))).is_none()))) &&
-                        (|p, reason| (p == owner))(head(tail(__xar_msg_2)), head(tail(tail(__xar_msg_2))))) {
-                        let p = head(tail(__xar_msg_2));
-                        let reason = head(tail(tail(__xar_msg_2)));
-                        if ((!al_truthy(reaper_owned)) || al_eq(reason, sym("normal"))) {
-                            tls_close_raw_fd(c2);
-                        }
-                        sym("owner-down")
-                    } else {
-                        None
                     }
+                    sym("owner-down")
+                } else {
+                    None
                 }
             }
         } else {
@@ -1790,14 +1780,17 @@ pub mod acr_http {
         }
     }
 
-    /// Starts a chunked HTTP/1.1 or SSE response stream on req (plain HTTP or HTTPS) or raw socket fd.
-    /// Handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps
-    /// the connection alive. Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+    /// Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
+    /// Handler framing fields are replaced; an informational status never keeps the connection alive.
     // !caps: (!io !actors)
     pub fn acr_http_stream_start<A, K, U, V>(req_or_fd: A, status: i64, headers: Option<HashMap<K, U>>) -> HashMap<Symbol, V> {
         let rq = (if (0 == 1) { sym("req") } else { req_or_fd });
         let is_req = mapp(rq);
         let fd = (if al_truthy(is_req) { rq.get(sym(":fd")) } else { rq });
+        let no_body = al_or(
+            status_no_body_p(status),
+            || (if al_truthy(is_req) { (rq.get(sym(":method")) == "HEAD") } else { None })
+        );
         let ka = if (al_truthy(is_req) &&
                 rq.contains_key(sym(":keep-alive")) &&
                 (!al_truthy(status_interim_p(status)))) {
@@ -1816,7 +1809,7 @@ pub mod acr_http {
         let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![status_line], None, None, None, None, true, true);
         let h1 = al_at(ft, 0);
         let has_conn = al_at(ft, 2);
-        let h2 = cons("transfer-encoding: chunked\r\n", h1);
+        let h2 = (if al_truthy(no_body) { h1 } else { cons("transfer-encoding: chunked\r\n", h1) });
         let h3 = if al_truthy(has_conn) {
             h2
         } else {
@@ -1876,6 +1869,7 @@ pub mod acr_http {
                 (sym(":keep-alive"), ka_eff),
                 (sym(":timeout-ms"), tmo),
                 (sym(":ok"), ok),
+                (sym(":no-body"), no_body),
                 (sym(":tls-writer"), wpid)
             ]))
         } else {
@@ -1885,7 +1879,8 @@ pub mod acr_http {
                 (sym(":fd"), fd),
                 (sym(":keep-alive"), ka_eff),
                 (sym(":timeout-ms"), tmo),
-                (sym(":ok"), ok)
+                (sym(":ok"), ok),
+                (sym(":no-body"), no_body)
             ]))
         }
     }
@@ -1898,7 +1893,7 @@ pub mod acr_http {
             None
         } else {
             let n = data.len();
-            if (n == 0) {
+            if (al_truthy(st.get(sym(":no-body"))) || (n == 0)) {
                 true
             } else {
                 let tmo = st.get(sym(":timeout-ms"));
@@ -1944,7 +1939,7 @@ pub mod acr_http {
         }
     }
 
-    /// Finalizes a chunked HTTP/1.1 or HTTPS stream by writing the terminating "0\r\n\r\n" chunk.
+    /// Finish a chunked stream (no terminator on header-only responses) and hand back any TLS state.
     /// Returns a streamed completion marker map so handlers can return it directly.
     // !caps: (!io !actors)
     pub fn acr_http_stream_end<U, V>(st0: HashMap<Symbol, U>) -> HashMap<Symbol, V> {
@@ -1964,7 +1959,13 @@ pub mod acr_http {
             } else {
                 let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
                 monitor(wpid);
-                send(wpid, acr_http::TlsStreamCmd::TlsStreamFinish(me, "0\r\n\r\n"));
+                send(
+                    wpid,
+                    acr_http::TlsStreamCmd::TlsStreamFinish(
+                        me,
+                        (if al_truthy(st.get(sym(":no-body"))) { "" } else { "0\r\n\r\n" })
+                    )
+                );
                 let __xar_msg = recv_timeout(wait_ms); // recv-match
                 match __xar_msg {
                     None => {
@@ -2023,6 +2024,12 @@ pub mod acr_http {
             }
         } else if (!al_truthy(st.get(sym(":ok")))) {
             hrec(HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), None), (sym(":ok"), None)]))
+        } else if al_truthy(st.get(sym(":no-body"))) {
+            hrec(HashMap::from([
+                (sym(":streamed"), true),
+                (sym(":keep-alive"), st.get(sym(":keep-alive"))),
+                (sym(":ok"), true)
+            ]))
         } else {
             let fd = st.get(sym(":fd"));
             let tmo = st.get(sym(":timeout-ms"));
@@ -2130,10 +2137,10 @@ pub mod acr_http {
                 let path = al_at(rl, 2);
                 let query = al_at(rl, 3);
                 let version = al_at(rl, 4);
-                let ka = should_keep_alive_p(version, headers);
-                let has_te = headers.contains_key("transfer-encoding");
+                let ka = (if (!common_headers.is_none()) { true } else { should_keep_alive_p(version, headers) });
+                let has_te = (common_headers.is_none() && headers.contains_key("transfer-encoding"));
                 let te = (if al_truthy(has_te) { headers.get("transfer-encoding") } else { "" });
-                let has_cl = headers.contains_key("content-length");
+                let has_cl = (common_headers.is_none() && headers.contains_key("content-length"));
                 if (al_truthy(has_te) && al_truthy(has_cl)) {
                     vec![sym("bad-request"), "conflicting transfer-encoding and content-length", None, ""]
                 } else if al_truthy(has_te) {
@@ -2706,7 +2713,14 @@ pub mod acr_http {
                         c2
                     }
                 } else if mapp(resp) {
-                    let ka2 = (if al_truthy(ka) { (!al_truthy(resp_closes_conn_p(resp))) } else { None });
+                    let ka2 = if al_truthy(ka) {
+                        (
+                            (!al_truthy(status_interim_p(resp.get(sym(":status"))))) &&
+                            (!al_truthy(resp_closes_conn_p(resp)))
+                        )
+                    } else {
+                        None
+                    };
                     let c2 = tls_write_http_response(c1, resp, ka2, head_p);
                     if c2.is_none() {
                         None
