@@ -64,10 +64,14 @@
 (def xae-err-sentinel () nil)
 ;; Unforgeable cons-head marker distinguishing packed multi-values from ordinary lists.
 (def xae-mv-sentinel () nil)
+;; Unforgeable cons-head marker tagging a lambda's single `-> T` return guard, distinct from (mv ...) slot guards.
+(def xae-lam-ret-tag () nil)
 ;; Unforgeable vector-slot-0 marker identifying interpreted future thunks.
 (def xae-future-sentinel () nil)
 ;; Unforgeable vector-slot-0 marker distinguishing genuine unboxed raw-struct instances from plain boxed vectors.
 (def xae-raw-struct-tag () nil)
+;; Unforgeable vector-slot-0 marker distinguishing maps carrying NaN-containing keys from plain boxed vectors.
+(def xae-nan-map-tag () nil)
 
 ;; Wraps an inner struct vector (#(__struct_name f1 ... fn)) as a genuine unboxed raw-i64 or raw-f64 struct instance.
 (def xae-make-raw-struct ((rkind sym) (inner vec)) -> vec
@@ -84,6 +88,40 @@
 ;; Returns the inner #(__struct_name f1 ... fn) payload vector of a genuine raw-struct wrapper.
 (def xae-raw-struct-inner ((v vec)) -> vec
   (at v 2))
+
+;; Wraps a base host map and a non-empty list of (key . val) entries whose keys contain IEEE NaN.
+(def xae-make-nan-map ((base map) (nans (list any))) -> vec
+  (vec xae-nan-map-tag base nans))
+
+;; Recognizes wrapped maps carrying NaN-containing keys without matching user-forged boxed vectors.
+(def xae-nan-map-p (v) -> bool
+  (and (vecp v) (fx= (len v) 3) (eq (at v 0) xae-nan-map-tag)))
+
+;; Returns the non-NaN host map inside a wrapped nan-map.
+(def xae-nan-map-base ((v vec)) -> map
+  (at v 1))
+
+;; Returns the (key . val) list of NaN-key entries inside a wrapped nan-map.
+(def xae-nan-map-entries ((v vec)) -> (list any)
+  (at v 2))
+
+;; Recognizes any user map value (native host map or wrapped nan-map).
+(def xae-mapp (v) -> bool
+  (or (mapp v) (xae-nan-map-p v)))
+
+;; Recognizes any user vector value (boxed vec or raw-struct wrapper, excluding wrapped nan-maps).
+(def xae-vecp (v) -> bool
+  (and (vecp v) (not (xae-nan-map-p v))))
+
+;; Recognizes a plain boxed vector (excluding raw-struct wrappers and wrapped nan-maps).
+(def xae-plain-vec-p (v) -> bool
+  (and (vecp v) (not (xae-raw-struct-p v)) (not (xae-nan-map-p v))))
+
+;; Returns the total entry count of a native host map or wrapped nan-map.
+(def xae-map-len-val (m) -> i64
+  (if (xae-nan-map-p m)
+    (fx+ (len (xae-nan-map-base m)) (length (xae-nan-map-entries m)))
+    (len m)))
 
 ;; Returns the underlying payload vector for either a genuine raw-struct wrapper or a plain boxed vec.
 (def xae-vec-unwrap ((v vec)) -> vec
@@ -355,6 +393,7 @@
     ((xae-futurep v) "object")
     ((functionp v) "function")
     ((f64p v) "f64")
+    ((xae-nan-map-p v) "map")
     ((xae-raw-struct-p v) "struct")
     ((vecp v) "vec")
     ((mapp v) "map")
@@ -460,7 +499,7 @@
 ;; Validates that an argument is a vector, matching compiled runtime error messages per caller builtin.
 (def xae-expect-vec (v name)
   (cond
-    ((vecp v) v)
+    ((xae-vecp v) v)
     ((or (equal name "vec-ref") (equal name "vec-set"))
      (xae-raise (cat name " expects vec, got " (xae-type-name v))))
     ((equal name "vec-len")
@@ -471,7 +510,7 @@
 
 ;; Validates that a builtin argument is a map.
 (def xae-expect-map (v name)
-  (if (mapp v)
+  (if (xae-mapp v)
     v
     (xae-raise "Expected map")))
 
@@ -599,6 +638,8 @@
         ((symbolp item) (xae-fmt-loop rem (cons (xa-std-sym-repr (str item)) out)))
         ((numberp item) (xae-fmt-loop rem (cons (str item) out)))
         ((stringp item) (xae-fmt-loop rem (cons (xae-escape-str item) out)))
+        ((xae-nan-map-p item)
+         (xae-fmt-loop rem (cons (cat "#<map:" (str (xae-map-len-val item)) ">") out)))
         ((xae-raw-struct-p item)
          (let* ((iv (xae-raw-struct-inner item))
                 (n (len iv))
@@ -1013,6 +1054,82 @@
 ;;; 6. Pure Immutability Enforcement, Pid Helpers & Multicore Actor Bridge
 ;;; ============================================================================
 
+;; Looks up key k by pointer identity (eq) in an association list, returning the matching pair or nil.
+(def xae-assq (k (xs (list any)))
+  (cond
+    ((null xs) nil)
+    ((eq k (car (car xs))) (car xs))
+    (t (xae-assq k (cdr xs)))))
+
+;; Mixes one word into a running FNV-style hash, masked back into non-negative fixnum range.
+(def- xae-hmix ((h i64) (x i64)) -> i64
+  (fxand (fx* (fxor h x) 1099511628211) 1152921504606846975))
+
+;; Cheap O(1) shape code (type tag plus length or low payload bits) feeding the eq-identity table hash.
+;; Alien exposes no pointer-address builtin, so bucketing uses this allocation-free shallow fingerprint.
+(def- xae-shape-code (x) -> i64
+  (cond
+    ((null x) 1)
+    ((f64p x) 2)
+    ((numberp x) (if (xae-fix61p x) (fxor 3 (fxshl (fxand x 1048575) 4)) 3))
+    ((stringp x) (fxor 4 (fxshl (fxand (len x) 1048575) 4)))
+    ((symbolp x) 5)
+    ((pairp x) 6)
+    ((vecp x) (fxor 7 (fxshl (fxand (len x) 1048575) 4)))
+    ((mapp x) (fxor 8 (fxshl (fxand (len x) 1048575) 4)))
+    (t 9)))
+
+;; Hashes a node from its own shape plus one nested level of child shapes, in constant time, so that
+;; structurally distinct DAG nodes land in distinct buckets however many nodes were visited before them.
+(def- xae-node-hash (x) -> i64
+  (cond
+    ((pairp x)
+     (let ((a (car x))
+           (d (cdr x)))
+       (xae-hmix (xae-hmix (xae-hmix 6 (xae-shape-code a)) (xae-shape-code d))
+                 (xae-hmix (if (pairp a) (xae-shape-code (car a)) 0)
+                           (if (pairp d) (xae-shape-code (car d)) 0)))))
+    ((vecp x)
+     (let ((n (len x)))
+       (xae-hmix (xae-hmix 7 n)
+                 (xae-hmix (if (fx> n 0) (xae-shape-code (at x 0)) 0)
+                           (if (fx> n 1) (xae-shape-code (at x 1)) 0)))))
+    ((mapp x) (xae-hmix 8 (len x)))
+    (t (xae-hmix 9 (xae-shape-code x)))))
+
+;; Fresh eq-identity table: a host map from O(1) node hashes to (count . entries) buckets. Replaces the old
+;; flat 1024-entry seen/memo lists whose hard cap made DAGs behind >1024 earlier nodes blow up exponentially.
+(def xae-eqt-new () -> map (map))
+
+;; Tests pointer-identity membership of node x in an eq-identity set table in O(1) bucket probes.
+(def xae-eqt-has ((tab map) x) -> bool
+  (let ((b (get-or tab (xae-node-hash x) nil)))
+    (and (not (null b)) (xae-memq x (cdr b)))))
+
+;; Adds node x to an eq-identity set table, never dropping an existing entry and capping one bucket at 64
+;; so a long run of shape-identical (and therefore unshared) list cells cannot make probes quadratic.
+(def xae-eqt-add ((tab map) x) -> map
+  (let* ((h (xae-node-hash x))
+         (b (get-or tab h nil)))
+    (cond
+      ((null b) (put tab h (cons 1 (list x))))
+      ((fx>= (car b) 64) tab)
+      (t (put tab h (cons (fx+ (car b) 1) (cons x (cdr b))))))))
+
+;; Looks up the memoized (node . value) entry for x by pointer identity in an eq-identity memo table, or nil.
+(def xae-eqt-get ((tab map) x)
+  (let ((b (get-or tab (xae-node-hash x) nil)))
+    (if (null b) nil (xae-assq x (cdr b)))))
+
+;; Records a (node . value) memo entry, never dropping an existing entry and capping one bucket at 64.
+(def xae-eqt-put ((tab map) x v) -> map
+  (let* ((h (xae-node-hash x))
+         (b (get-or tab h nil)))
+    (cond
+      ((null b) (put tab h (cons 1 (list (cons x v)))))
+      ((fx>= (car b) 64) tab)
+      (t (put tab h (cons (fx+ (car b) 1) (cons (cons x v) (cdr b))))))))
+
 ;; Pushes vector elements onto an iterative work stack.
 (def (xae-push-vec-work a) ((v (vec a)) (idx i64) (stk (list a))) -> (list a)
   (if (fx< idx 0)
@@ -1026,8 +1143,15 @@
     (let ((k0 (car ks)))
       (xae-push-map-work m (cdr ks) (cons k0 (cons (get m k0) stk))))))
 
-;; Iteratively verifies that a value graph contains only pure immutable data (no closures or futures).
-(def xae-pure-loop ((stk (list any))) -> bool
+;; Pushes keys and values from a (key . val) entry list onto an iterative work stack.
+(def xae-push-entries-work ((entries (list any)) (stk (list any))) -> (list any)
+  (if (null entries)
+    stk
+    (let ((e (car entries)))
+      (xae-push-entries-work (cdr entries) (cons (car e) (cons (cdr e) stk))))))
+
+;; Iteratively verifies that a value graph contains only pure immutable data (DAG-safe via an eq-identity table).
+(def xae-pure-loop ((stk (list any)) (seen map)) -> bool
   (if (null stk)
     t
     (let ((item (car stk))
@@ -1036,22 +1160,32 @@
         ((or (null item) (numberp item) (stringp item) (symbolp item) (pidp item)
              (f64p item) (slicep item) (i64-vecp item) (f64-vecp item) (f32-vecp item)
              (i32-vecp item) (u8-vecp item))
-         (xae-pure-loop rem))
-        ((pairp item)
-         (xae-pure-loop (cons (car item) (cons (cdr item) rem))))
-        ((xae-raw-struct-p item)
-         (xae-pure-loop (cons (xae-raw-struct-inner item) rem)))
-        ((vecp item)
-         (xae-pure-loop (xae-push-vec-work item (fx- (len item) 1) rem)))
-        ((mapp item)
-         (xae-pure-loop (xae-push-map-work item (map-keys item) rem)))
+         (xae-pure-loop rem seen))
         ((xae-futurep item)
          nil)
+        ((or (pairp item) (vecp item) (mapp item))
+         (if (xae-eqt-has seen item)
+           (xae-pure-loop rem seen)
+           (let ((ns (xae-eqt-add seen item)))
+             (cond
+               ((pairp item)
+                (xae-pure-loop (cons (car item) (cons (cdr item) rem)) ns))
+               ((xae-raw-struct-p item)
+                (xae-pure-loop (cons (xae-raw-struct-inner item) rem) ns))
+               ((xae-nan-map-p item)
+                (let* ((base (xae-nan-map-base item))
+                       (s1 (xae-push-entries-work (xae-nan-map-entries item) rem))
+                       (s2 (xae-push-map-work base (map-keys base) s1)))
+                  (xae-pure-loop s2 ns)))
+               ((vecp item)
+                (xae-pure-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns))
+               (t
+                (xae-pure-loop (xae-push-map-work item (map-keys item) rem) ns))))))
         (t nil)))))
 
 ;; Returns true iff a value and all nested containers are pure immutable values safe to send across actors.
 (def xae-is-pure-p (val) -> bool
-  (xae-pure-loop (list val)))
+  (xae-pure-loop (list val) (xae-eqt-new)))
 
 ;; Enforces pure immutability for actor message sends and spawn args, raising a descriptive error on failure.
 (def xae-check-pure (val (who str))
@@ -1059,113 +1193,192 @@
     val
     (xae-raise (cat who ": value is not pure immutable: " (xae-format-sexp val)))))
 
-;; Iteratively tests whether a value tree contains any raw-struct wrapper or reserved wire-marker vector.
-(def xae-wire-needs-pack-loop ((stk (list any))) -> bool
+;; Iteratively tests whether a value graph contains any raw-struct or nan-map wrapper (DAG-safe via an eq-identity table).
+(def xae-wire-needs-pack-loop ((stk (list any)) (seen map)) -> bool
   (if (null stk)
     nil
     (let ((item (car stk))
           (rem (cdr stk)))
       (cond
-        ((xae-raw-struct-p item) t)
-        ((vecp item)
-         (if (and (fx>= (len item) 1)
-                  (or (eq (at item 0) '__xae_wire_raw) (eq (at item 0) '__xae_wire_esc)))
-           t
-           (xae-wire-needs-pack-loop (xae-push-vec-work item (fx- (len item) 1) rem))))
-        ((pairp item)
-         (xae-wire-needs-pack-loop (cons (car item) (cons (cdr item) rem))))
-        ((mapp item)
-         (xae-wire-needs-pack-loop (xae-push-map-work item (map-keys item) rem)))
-        (t (xae-wire-needs-pack-loop rem))))))
+        ((or (xae-raw-struct-p item) (xae-nan-map-p item)) t)
+        ((or (pairp item) (vecp item) (mapp item))
+         (if (xae-eqt-has seen item)
+           (xae-wire-needs-pack-loop rem seen)
+           (let ((ns (xae-eqt-add seen item)))
+             (cond
+               ((vecp item)
+                (xae-wire-needs-pack-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns))
+               ((pairp item)
+                (xae-wire-needs-pack-loop (cons (car item) (cons (cdr item) rem)) ns))
+               (t
+                (xae-wire-needs-pack-loop (xae-push-map-work item (map-keys item) rem) ns))))))
+        (t (xae-wire-needs-pack-loop rem seen))))))
 
-;; Packs each element of a boxed vector for pure actor wire transport.
-(def xae-wire-pack-vec ((v vec) (i i64) (n i64) (acc (list any))) -> vec
-  (if (fx>= i n)
-    (apply vec (reverse acc))
-    (xae-wire-pack-vec v (fx+ i 1) n (cons (xae-wire-pack-go (at v i)) acc))))
+;; Checks whether an actor payload needs DAG wire packing (raw-structs, nan-maps, or top-level wire marker collision).
+(def xae-wire-needs-pack-p (val) -> bool
+  (or (and (vecp val) (fx= (len val) 3) (eq (at val 0) '__xae_wire_dag))
+      (xae-wire-needs-pack-loop (list val) (xae-eqt-new))))
 
-;; Packs all keys and values of a map for pure actor wire transport.
-(def xae-wire-pack-map ((m map) (ks (list any)) (acc map)) -> map
-  (if (null ks)
-    acc
-    (let ((k (car ks)))
-      (xae-wire-pack-map m (cdr ks) (put acc (xae-wire-pack-go k) (xae-wire-pack-go (get m k)))))))
+;; Pops n slots off the post-order output stack, returning them in original child order plus the rest of the stack.
+(def xae-wp-take ((n i64) (out (list any)) (acc (list any)))
+  (if (fx<= n 0)
+    (values acc out)
+    (xae-wp-take (fx- n 1) (cdr out) (cons (car out) acc))))
 
-;; Recursively encodes raw-struct wrappers and escapes colliding user wire markers into native-pure values.
-(def xae-wire-pack-go (val)
-  (cond
-    ((xae-raw-struct-p val)
-     (vec '__xae_wire_raw (xae-raw-struct-rkind val) (xae-raw-struct-inner val)))
-    ((vecp val)
-     (let ((pv (xae-wire-pack-vec val 0 (len val) nil)))
-       (if (and (fx>= (len pv) 1)
-                (or (eq (at pv 0) '__xae_wire_raw) (eq (at pv 0) '__xae_wire_esc)))
-         (vec '__xae_wire_esc pv)
-         pv)))
-    ((pairp val)
-     (cons (xae-wire-pack-go (car val)) (xae-wire-pack-go (cdr val))))
-    ((mapp val)
-     (xae-wire-pack-map val (map-keys val) (map)))
-    (t val)))
+;; Splits the first n slots off a child-order slot list, returning both halves in order.
+(def xae-wp-split ((n i64) (xs (list any)) (acc (list any)))
+  (if (or (fx<= n 0) (null xs))
+    (values (reverse acc) xs)
+    (xae-wp-split (fx- n 1) (cdr xs) (cons (car xs) acc))))
 
-;; Encodes raw-struct wrappers for OS-thread actor spawn/send with a zero-allocation fast path when absent.
+;; Re-pairs a flat (k0 v0 k1 v1 ...) slot list into (k-slot . v-slot) wire entry pairs.
+(def xae-wp-pair-slots ((sls (list any)) (acc (list any))) -> (list any)
+  (if (or (null sls) (null (cdr sls)))
+    (reverse acc)
+    (xae-wp-pair-slots (cddr sls) (cons (cons (car sls) (cadr sls)) acc))))
+
+;; Pushes visit frames for vector elements so element 0 is processed first.
+(def xae-wp-push-vec ((v vec) (i i64) (stk (list any))) -> (list any)
+  (if (fx< i 0)
+    stk
+    (xae-wp-push-vec v (fx- i 1) (cons (cons 'v (at v i)) stk))))
+
+;; Pushes key-then-value visit frames for a host map, taking keys reversed so they are processed in key order.
+(def xae-wp-push-map ((m map) (rks (list any)) (stk (list any))) -> (list any)
+  (if (null rks)
+    stk
+    (let ((k (car rks)))
+      (xae-wp-push-map m (cdr rks) (cons (cons 'v k) (cons (cons 'v (get m k)) stk))))))
+
+;; Pushes key-then-value visit frames for reversed nan-map (key . val) entries, preserving entry order.
+(def xae-wp-push-entries ((rents (list any)) (stk (list any))) -> (list any)
+  (if (null rents)
+    stk
+    (let ((e (car rents)))
+      (xae-wp-push-entries (cdr rents) (cons (cons 'v (car e)) (cons (cons 'v (cdr e)) stk))))))
+
+;; Assembles one completed post-order pack frame's wire node from its children's slots on the output stack.
+(def xae-wp-build ((f vec) (out (list any)))
+  (let ((k (at f 0)))
+    (cond
+      ((eq k 'ep)
+       (bind (sls rest) (xae-wp-take 2 out nil)
+         (values (vec 1 (car sls) (cadr sls)) rest)))
+      ((eq k 'ev)
+       (bind (sls rest) (xae-wp-take (at f 2) out nil)
+         (values (vec 2 sls) rest)))
+      ((eq k 'em)
+       (bind (sls rest) (xae-wp-take (fx* (at f 2) 2) out nil)
+         (values (vec 3 (xae-wp-pair-slots sls nil)) rest)))
+      (t
+       (bind (sls rest) (xae-wp-take (fx* (fx+ (at f 2) (at f 3)) 2) out nil)
+         (bind (bsl nsl) (xae-wp-split (fx* (at f 2) 2) sls nil)
+           (values (vec 4 (xae-wp-pair-slots bsl nil) (xae-wp-pair-slots nsl nil)) rest)))))))
+
+;; Drives DAG wire packing from an explicit heap work stack of (v . value) visit frames and #(tag value ...)
+;; post-order emit frames, so 50k-element lists pack with O(1) host call stack instead of recursing on cdr.
+(def xae-wire-pack-loop ((stk (list any)) (out (list any)) (memo map) (nodes (list any)) (nid i64))
+  (if (null stk)
+    (values (car out) memo nodes nid)
+    (let ((f (car stk))
+          (rem (cdr stk)))
+      (if (pairp f)
+        (let* ((val (cdr f))
+               (contp (or (pairp val) (vecp val) (mapp val)))
+               (hit (if contp (xae-eqt-get memo val) nil)))
+          (cond
+            ((not contp)
+             (xae-wire-pack-loop rem (cons (cons 0 val) out) memo nodes nid))
+            ((not (null hit))
+             (xae-wire-pack-loop rem (cons (cons 1 (cdr hit)) out) memo nodes nid))
+            ((xae-raw-struct-p val)
+             (xae-wire-pack-loop rem (cons (cons 1 nid) out) (xae-eqt-put memo val nid)
+                                 (cons (vec 0 (xae-raw-struct-rkind val) (xae-raw-struct-inner val)) nodes)
+                                 (fx+ nid 1)))
+            ((xae-nan-map-p val)
+             (let* ((base (xae-nan-map-base val))
+                    (bks (map-keys base))
+                    (ents (xae-nan-map-entries val))
+                    (s1 (xae-wp-push-entries (reverse ents)
+                          (cons (vec 'en val (len bks) (len ents)) rem)))
+                    (s2 (xae-wp-push-map base (reverse bks) s1)))
+               (xae-wire-pack-loop s2 out memo nodes nid)))
+            ((vecp val)
+             (xae-wire-pack-loop
+               (xae-wp-push-vec val (fx- (len val) 1) (cons (vec 'ev val (len val)) rem))
+               out memo nodes nid))
+            ((pairp val)
+             (xae-wire-pack-loop
+               (cons (cons 'v (car val)) (cons (cons 'v (cdr val)) (cons (vec 'ep val) rem)))
+               out memo nodes nid))
+            (t
+             (let ((ks (map-keys val)))
+               (xae-wire-pack-loop (xae-wp-push-map val (reverse ks) (cons (vec 'em val (len ks)) rem))
+                                   out memo nodes nid)))))
+        (bind (nd rest) (xae-wp-build f out)
+          (xae-wire-pack-loop rem (cons (cons 1 nid) rest) (xae-eqt-put memo (at f 1) nid)
+                              (cons nd nodes) (fx+ nid 1)))))))
+
+;; Encodes a value into a post-order DAG node table, sharing eq-identical containers so deep DAGs stay O(N) on the wire.
+(def xae-wire-pack-go (val (memo map) (nodes (list any)) (nid i64))
+  (xae-wire-pack-loop (list (cons 'v val)) nil memo nodes nid))
+
+;; Encodes raw-struct and nan-map payloads as a shared DAG table for actor transport with a zero-alloc fast path when absent.
 (def xae-wire-pack (val)
-  (if (xae-wire-needs-pack-loop (list val))
-    (xae-wire-pack-go val)
+  (if (xae-wire-needs-pack-p val)
+    (bind (root-sl _m nodes _nid) (xae-wire-pack-go val (xae-eqt-new) nil 0)
+      (vec '__xae_wire_dag root-sl (apply vec (reverse nodes))))
     val))
 
-;; Iteratively tests whether a received actor payload contains any wire-encoded raw-struct or escape markers.
-(def xae-wire-needs-unpack-loop ((stk (list any))) -> bool
-  (if (null stk)
-    nil
-    (let ((item (car stk))
-          (rem (cdr stk)))
-      (cond
-        ((vecp item)
-         (if (and (fx>= (len item) 1)
-                  (or (eq (at item 0) '__xae_wire_raw) (eq (at item 0) '__xae_wire_esc)))
-           t
-           (xae-wire-needs-unpack-loop (xae-push-vec-work item (fx- (len item) 1) rem))))
-        ((pairp item)
-         (xae-wire-needs-unpack-loop (cons (car item) (cons (cdr item) rem))))
-        ((mapp item)
-         (xae-wire-needs-unpack-loop (xae-push-map-work item (map-keys item) rem)))
-        (t (xae-wire-needs-unpack-loop rem))))))
+;; Resolves a DAG wire slot (0 . literal) or (1 . node-id) against the unpacked node table.
+(def xae-dag-resolve (sl (tbl map))
+  (if (fx= (car sl) 0)
+    (cdr sl)
+    (get tbl (cdr sl))))
 
-;; Unpacks each element of a boxed vector received across an actor boundary.
-(def xae-wire-unpack-vec ((v vec) (i i64) (n i64) (acc (list any))) -> vec
-  (if (fx>= i n)
-    (apply vec (reverse acc))
-    (xae-wire-unpack-vec v (fx+ i 1) n (cons (xae-wire-unpack-go (at v i)) acc))))
+;; Resolves a list of DAG wire slots into a proper list of unpacked element values.
+(def xae-dag-resolve-list ((sls (list any)) (tbl map) (acc (list any))) -> (list any)
+  (if (null sls)
+    (reverse acc)
+    (xae-dag-resolve-list (cdr sls) tbl (cons (xae-dag-resolve (car sls) tbl) acc))))
 
-;; Unpacks all keys and values of a map received across an actor boundary.
-(def xae-wire-unpack-map ((m map) (ks (list any)) (acc map)) -> map
-  (if (null ks)
+;; Resolves a list of (k-slot . v-slot) pairs into a native host map.
+(def xae-dag-resolve-map ((kvs (list any)) (tbl map) (acc map)) -> map
+  (if (null kvs)
     acc
-    (let ((k (car ks)))
-      (xae-wire-unpack-map m (cdr ks) (put acc (xae-wire-unpack-go k) (xae-wire-unpack-go (get m k)))))))
+    (let ((kv (car kvs)))
+      (xae-dag-resolve-map (cdr kvs) tbl
+        (put acc (xae-dag-resolve (car kv) tbl) (xae-dag-resolve (cdr kv) tbl))))))
 
-;; Recursively decodes wire-packed raw-struct wrappers and unescapes user vectors after actor receipt.
-(def xae-wire-unpack-go (val)
-  (cond
-    ((vecp val)
-     (cond
-       ((and (fx= (len val) 3) (eq (at val 0) '__xae_wire_raw) (symbolp (at val 1)) (vecp (at val 2)))
-        (xae-make-raw-struct (at val 1) (at val 2)))
-       ((and (fx= (len val) 2) (eq (at val 0) '__xae_wire_esc) (vecp (at val 1)))
-        (let ((inner (at val 1)))
-          (xae-wire-unpack-vec inner 0 (len inner) nil)))
-       (t (xae-wire-unpack-vec val 0 (len val) nil))))
-    ((pairp val)
-     (cons (xae-wire-unpack-go (car val)) (xae-wire-unpack-go (cdr val))))
-    ((mapp val)
-     (xae-wire-unpack-map val (map-keys val) (map)))
-    (t val)))
+;; Resolves a list of (k-slot . v-slot) pairs into a (key . val) entry list for a nan-map.
+(def xae-dag-resolve-entries ((kvs (list any)) (tbl map) (acc (list any))) -> (list any)
+  (if (null kvs)
+    (reverse acc)
+    (let ((kv (car kvs)))
+      (xae-dag-resolve-entries (cdr kvs) tbl
+        (cons (cons (xae-dag-resolve (car kv) tbl) (xae-dag-resolve (cdr kv) tbl)) acc)))))
 
-;; Decodes wire-packed raw-struct wrappers after actor receipt with a zero-allocation fast path when absent.
+;; Iteratively reconstructs a shared DAG from its bottom-up wire node table in O(N) steps without recursion.
+(def xae-wire-unpack-dag-loop ((nodes vec) (i i64) (n i64) (tbl map)) -> map
+  (if (fx>= i n)
+    tbl
+    (let* ((nd (at nodes i))
+           (tag (at nd 0))
+           (v (cond
+                ((fx= tag 0) (xae-make-raw-struct (at nd 1) (at nd 2)))
+                ((fx= tag 1) (cons (xae-dag-resolve (at nd 1) tbl) (xae-dag-resolve (at nd 2) tbl)))
+                ((fx= tag 2) (apply vec (xae-dag-resolve-list (at nd 1) tbl nil)))
+                ((fx= tag 3) (xae-dag-resolve-map (at nd 1) tbl (map)))
+                (t (xae-make-nan-map (xae-dag-resolve-map (at nd 1) tbl (map))
+                                     (xae-dag-resolve-entries (at nd 2) tbl nil))))))
+      (xae-wire-unpack-dag-loop nodes (fx+ i 1) n (put tbl i v)))))
+
+;; Decodes a wire-packed DAG payload back into live evaluator values with an O(1) root check when unpacked.
 (def xae-wire-unpack (val)
-  (if (xae-wire-needs-unpack-loop (list val))
-    (xae-wire-unpack-go val)
+  (if (and (vecp val) (fx= (len val) 3) (eq (at val 0) '__xae_wire_dag) (vecp (at val 2)))
+    (let* ((nodes (at val 2))
+           (tbl (xae-wire-unpack-dag-loop nodes 0 (len nodes) (map))))
+      (xae-dag-resolve (at val 1) tbl))
     val))
 
 ;; Extracts the numeric node id from a formatted #<pid node.local> value.
@@ -1183,9 +1396,13 @@
 
 ;; Serializes an interpreted closure descriptor and its captured lexical snapshot into a pure vector for spawn.
 (def xae-snap-clo ((desc vec) (sub xae-lenv)) -> vec
-  (vec 'sc (at desc 1) (at desc 2) sub (at desc 5) (at desc 6) (at desc 7)
-       (vec-get-or desc 9 nil)
-       (vec-get-or desc 10 nil)))
+  (let* ((rt0 (vec-get-or desc 10 nil))
+         (rt-wire (if (xae-lam-pt-p rt0) (cons '__xae_wire_lamrt (cdr rt0)) rt0))
+         (is-lam (not (fx= (fxand (vec-get-or desc 11 0) 8) 0))))
+    (vec 'sc (at desc 1) (at desc 2) sub (at desc 5) (at desc 6) (at desc 7)
+         (vec-get-or desc 9 nil)
+         rt-wire
+         is-lam)))
 
 ;; Snapshots pure values, builtins, futures, and closures (up to bounded depth) from a lexical env for child actors.
 (def xae-snap-lenv ((lenv xae-lenv) (depth i64) (acc xae-lenv)) -> xae-lenv
@@ -1285,12 +1502,18 @@
       ((eq tag 'sraw)
        (xae-make-raw-ctor (at sval 1) (at sval 2) (at sval 3) (at sval 4) genv (at sval 5)))
       (t
-       (let ((rlenv (xae-restore-lenv (at sval 3) genv nil))
-             (reqs (vec-get-or sval 5 nil))
-             (ens (vec-get-or sval 6 nil)))
-         (xae-make-clo-t (at sval 1) (at sval 2) rlenv genv (at sval 4) reqs ens nil
-           (vec-get-or sval 7 nil)
-           (vec-get-or sval 8 nil)))))))
+       (let* ((rlenv (xae-restore-lenv (at sval 3) genv nil))
+              (reqs (vec-get-or sval 5 nil))
+              (ens (vec-get-or sval 6 nil))
+              (ptypes (vec-get-or sval 7 nil))
+              (rt-wire (vec-get-or sval 8 nil))
+              (rt (if (and (pairp rt-wire) (eq (car rt-wire) '__xae_wire_lamrt))
+                    (cons xae-lam-ret-tag (cdr rt-wire))
+                    rt-wire))
+              (is-lam (vec-get-or sval 9 nil)))
+         (if is-lam
+           (xae-make-lam-clo (at sval 1) (at sval 2) rlenv genv ptypes rt)
+           (xae-make-clo-t (at sval 1) (at sval 2) rlenv genv (at sval 4) reqs ens nil ptypes rt)))))))
 
 ;; Populates a newly spawned child actor's global environment from the parent's binding snapshot.
 (def xae-restore-genv-loop ((snap-map xae-sym-map) (ks xae-sym-list) (genv vec)) -> vec
@@ -1966,8 +2189,7 @@
               (cond
                 ((not (fx= nf 0))
                  (xae-raise (cat "match: wrong arity for variant " (str pat))))
-                ((and (vecp val)
-                      (not (xae-raw-struct-p val))
+                ((and (xae-plain-vec-p val)
                       (fx= (len val) 1)
                       (eq (at val 0) vtag))
                  (cons t lenv))
@@ -1998,7 +2220,7 @@
                  (xae-match-pat (cadr pargs) (cdr val) (cdr r1) genv))))))
          ((eq hd 'vec)
           (let ((k (xae-proper-list-len-loop pargs 0)))
-            (if (vecp val)
+            (if (xae-vecp val)
               (let ((iv (xae-vec-unwrap val)))
                 (if (fx= (len iv) k)
                   (xae-match-vec-elems pargs iv 0 k lenv genv)
@@ -2016,7 +2238,7 @@
                 (cond
                   ((not (fx= np nf))
                    (xae-raise (cat "match: wrong arity for struct " (str hd))))
-                  ((vecp val)
+                  ((xae-vecp val)
                    (cond
                      ((symbolp tag)
                       (let ((rk (get-or (xae-genv-structs genv) (sym (cat "__raw_tag:" (str tag))) nil)))
@@ -3368,11 +3590,14 @@
 (def xae-values-type-p (typ)
   (and (pairp typ) (symbolp (car typ)) (equal (string-downcase (str (car typ))) "values")))
 
-;; Produces the return-type check marker for a -> annotation, expanding aliases and preserving multi-values for 2+-slot -> (values ...).
+;; Produces the return-type check marker for a def -> annotation, truncating 1-slot (values T) and preserving multi-slot values.
 (def xae-ret-marker (typ0 tpset smap)
   (let ((typ (xae-expand-type typ0 smap tpset (map) (map))))
     (if (xae-values-type-p typ)
-      (if (and (pairp (cdr typ)) (null (cddr typ))) "any" nil)
+      (let ((slots (cdr typ)))
+        (if (and (pairp slots) (null (cdr slots)))
+          "any"
+          nil))
       (let ((nt (xae-norm-type typ tpset smap)))
         (if (equal nt 0) "any" nt)))))
 
@@ -3382,15 +3607,8 @@
     (reverse acc)
     (xae-norm-types-list (cdr ts) tpset smap (cons (xae-norm-type (car ts) tpset smap) acc))))
 
-;; Checks whether every normalized multi-value lambda return slot imposes no runtime type guard.
-(def xae-mv-all-trivial-p (pts) -> bool
-  (cond
-    ((null pts) t)
-    ((or (null (car pts)) (equal (car pts) 0) (equal (car pts) "any") (equal (car pts) "bool"))
-     (xae-mv-all-trivial-p (cdr pts)))
-    (t nil)))
-
-;; Produces the return-type check marker for a lambda -> annotation, encoding guarded 2+-slot (values T1 ... TN) for per-slot runtime checks and arity normalization while keeping unguarded 2+-slot (values ...) unwrapped for O(1) tail calls.
+;; Produces the return-type check marker for a lambda -> annotation, matching 74277df AOT: plain normalized type
+;; (or "any" for truncation) on single -> T and 1-slot (values T), and (mv pt0 ...) on guarded 2+-slot (values ...).
 (def xae-lam-ret-marker (typ0 tpset smap)
   (let ((typ (xae-expand-type typ0 smap tpset (map) (map))))
     (if (xae-values-type-p typ)
@@ -3401,8 +3619,10 @@
            (let ((nt (xae-norm-type (car slots) tpset smap)))
              (if (equal nt 0) "any" nt)))
           (t
-           (let ((nts (xae-norm-types-list slots tpset smap nil)))
-             (if (xae-mv-all-trivial-p nts) nil (cons 'mv nts))))))
+           (let ((pts (xae-norm-types-list slots tpset smap nil)))
+             (if (xae-list-all-p xae-pt-trivial-p pts)
+               nil
+               (cons 'mv pts))))))
       (let ((nt (xae-norm-type typ tpset smap)))
         (if (equal nt 0) "any" nt)))))
 
@@ -3451,7 +3671,7 @@
        (if (and (not (null st)) (symbolp (car st)))
          (let ((rk (xae-raw-struct-kind (car st) smap)))
            (if (null rk)
-             (and (vecp v) (not (xae-raw-struct-p v))
+             (and (xae-plain-vec-p v)
                   (fx= (len v) (fx+ (cdr st) 1)) (eq (at v 0) (car st)))
              (and (xae-raw-struct-p v) (eq (xae-raw-struct-rkind v) rk)
                   (let ((iv (xae-raw-struct-inner v)))
@@ -3460,7 +3680,7 @@
          (let ((dt (get smap (cdr pt))))
            (if (null dt)
              t
-             (and (vecp v) (not (xae-raw-struct-p v)) (fx>= (len v) 1)
+             (and (xae-plain-vec-p v) (fx>= (len v) 1)
                   (let ((tg (at v 0)))
                     (and (numberp tg) (xae-fix61p tg)
                          (fx>= tg (car dt)) (fx< tg (fx+ (car dt) (cdr dt)))))))))))
@@ -3472,9 +3692,9 @@
     ((equal pt "pair") (pairp v))
     ((equal pt "fn") (and (functionp v) (not (xae-futurep v))))
     ((equal pt "future") (xae-futurep v))
-    ((equal pt "vec") (vecp v))
-    ((equal pt "pvec") (pvecp v))
-    ((equal pt "map") (mapp v))
+    ((equal pt "vec") (xae-vecp v))
+    ((equal pt "pvec") (and (xae-plain-vec-p v) (pvecp v)))
+    ((equal pt "map") (xae-mapp v))
     ((equal pt "slice") (slicep v))
     ((equal pt "pid") (pidp v))
     ((equal pt "i64-vec") (i64-vecp v))
@@ -3485,7 +3705,7 @@
     ((equal pt "i64raw") (xae-fix64p v))
     ((and (stringp pt) (fx> (len pt) 4) (equal (sub pt 0 4) "tup:"))
      (let ((tn (xae-parse-uint-loop pt 4 (len pt) 0)))
-       (and (fx>= tn 1) (vecp v) (not (xae-raw-struct-p v)) (fx= (vec-len v) tn))))
+       (and (fx>= tn 1) (xae-plain-vec-p v) (fx= (vec-len v) tn))))
     ((and (stringp pt) (fx> (len pt) 4) (equal (sub pt 0 4) "opt:"))
      (if (null v)
        t
@@ -3531,16 +3751,15 @@
       (xae-raise "values: more than 8 return values not supported")
       t)))
 
-;; Recognizes a typed lambda's return marker (lamrt . pt), or (lamrt1 . pt) for a one-slot -> (values T): compiled lambdas
-;; report their own return-guard failures ("lambda return failed", resp. "lambda return slot 0 failed").
-(def xae-lamrt-p (pt) -> bool
-  (and (pairp pt) (or (eq (car pt) 'lamrt) (eq (car pt) 'lamrt1))))
-
 ;; Recognizes a multi-value lambda return descriptor (mv pt0 pt1 ...), distinct from (struct-name . __dtype:name) pairs.
 (def xae-mv-pt-p (pt) -> bool
   (and (pairp pt) (eq (car pt) 'mv) (pairp (cdr pt))))
 
-;; Validates and normalizes a multi-value lambda return against its declared per-slot type descriptors, truncating extras and padding missing slots with nil.
+;; Recognizes a lambda single `-> T` return descriptor, whose AOT failure wording omits the expected/got detail.
+(def xae-lam-pt-p (pt) -> bool
+  (and (pairp pt) (eq (car pt) xae-lam-ret-tag)))
+
+;; Validates each slot of a multi-value lambda return, padding missing slots with nil and truncating extras to declared arity.
 (def xae-check-mv-slots (pts mvals (idx i64) smap acc)
   (if (null pts)
     (reverse acc)
@@ -3550,35 +3769,22 @@
         (xae-check-mv-slots (cdr pts) rest (fx+ idx 1) smap (cons v acc))
         (xae-raise-nonl (cat "Type error: lambda return slot " (str idx) " failed runtime type check"))))))
 
-;; Checks a function's return value against all accumulated tail-chain return-type descriptors, normalizing multi-value lambda arity and truncating single-value markers.
+;; Checks a function's return value against all accumulated tail-chain return-type descriptors, preserving multi-values unless truncated by a return marker.
 (def xae-check-rets (pend v smap cname)
   (if (null pend)
     v
     (let ((pt (car pend)))
       (cond
-        ((xae-lamrt-p pt)
-         (let ((ipt (cdr pt)))
-           (if (xae-mv-pt-p ipt)
-             (let* ((mvals (if (xae-mvp v) (cdr v) (list v)))
-                    (norm (xae-check-mv-slots (cdr ipt) mvals 0 smap nil))
-                    (nv (cond
-                          ((null norm) nil)
-                          ((null (cdr norm)) (car norm))
-                          (t (cons xae-mv-sentinel norm)))))
-               (xae-check-rets (cdr pend) nv smap cname))
-             (let ((sv (xae-single v)))
-               (cond
-                 ((xae-type-ok-p ipt sv smap) (xae-check-rets (cdr pend) sv smap cname))
-                 ((eq (car pt) 'lamrt1) (xae-raise-nonl "Type error: lambda return slot 0 failed runtime type check"))
-                 (t (xae-raise-nonl "Type error: lambda return failed runtime type check")))))))
         ((xae-mv-pt-p pt)
          (let* ((mvals (if (xae-mvp v) (cdr v) (list v)))
-                (norm (xae-check-mv-slots (cdr pt) mvals 0 smap nil))
-                (nv (cond
-                      ((null norm) nil)
-                      ((null (cdr norm)) (car norm))
-                      (t (cons xae-mv-sentinel norm)))))
+                (trunc (xae-check-mv-slots (cdr pt) mvals 0 smap nil))
+                (nv (if (null (cdr trunc)) (car trunc) (cons xae-mv-sentinel trunc))))
            (xae-check-rets (cdr pend) nv smap cname)))
+        ((xae-lam-pt-p pt)
+         (let ((sv (xae-single v)))
+           (if (xae-type-ok-p (cdr pt) sv smap)
+             (xae-check-rets (cdr pend) sv smap cname)
+             (xae-raise-nonl "Type error: lambda return failed runtime type check"))))
         (t
          (let ((sv (xae-single v)))
            (cond
@@ -3976,22 +4182,16 @@
                          (xae-env-define-global tpredsym
                            (xae-make-clo '(v) (list nil) nil g2 (str tpredsym))
                            g2)
-                         (let ((avec (apply vec arities)))
-                           (xae-env-define-global tpredsym
-                             (xae-make-clo '(v)
-                               (list (list 'and (list '__xae_b_vecp 'v)
-                                           (list 'and (list '__xae_b_fx>= (list '__xae_b_vec-len 'v) 1)
-                                                 (list 'let (list (list 'tg (list '__xae_b_vec-ref 'v 0)))
-                                                       (list 'and (list '__xae_b_numberp 'tg)
-                                                             (list 'and (list '__xae_b_>= 'tg base-tag)
-                                                                   (list 'and (list '__xae_b_< 'tg (fx+ base-tag nv))
-                                                                         (list '__xae_b_fx= (list '__xae_b_vec-len 'v)
-                                                                               (list '__xae_b_fx+
-                                                                                     (list '__xae_b_vec-ref (list 'quote avec)
-                                                                                           (list '__xae_b_fx- 'tg base-tag))
-                                                                                     1)))))))))
-                               nil g2 (str tpredsym))
-                             g2)))))
+                        (xae-env-define-global tpredsym
+                          (xae-make-clo '(v)
+                            (list (list 'and (list '__xae_b_vecp 'v)
+                                        (list 'and (list '__xae_b_fx>= (list '__xae_b_vec-len 'v) 1)
+                                              (list 'let (list (list 'tg (list '__xae_b_vec-ref 'v 0)))
+                                                    (list 'and (list '__xae_b_numberp 'tg)
+                                                          (list 'and (list '__xae_b_>= 'tg base-tag)
+                                                                (list '__xae_b_< 'tg (fx+ base-tag nv))))))))
+                            nil g2 (str tpredsym))
+                          g2))))
               (values tname g3))))))))
 
 ;; Evaluates a (type Alias Target) or (type (Alias T ...) Target) declaration as a no-op returning nil after validation.
@@ -4646,6 +4846,12 @@
                  (xae-eval-cond-clauses-d (cdr cls) lenv ng d))))))))
     (t (xae-raise "Malformed cond clauses"))))
 
+;; Converts a parsed vector literal #(e0 ...) into a proper list of elements for AOT-parity case datum lists.
+(def xae-vec-to-list ((v vec) (i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (xae-vec-to-list v (fx+ i 1) n (cons (at v i) acc))))
+
 ;; Dispatches case clauses in order with explicit unboxed depth `d` and tail-position body evaluation.
 (def xae-eval-case-clauses-d (key cls lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -4654,7 +4860,10 @@
      (let ((cl (car cls)))
        (if (not (pairp cl))
          (xae-raise "Empty or malformed case clause")
-         (let* ((chd (car cl))
+         (let* ((chd0 (car cl))
+                (chd (if (xae-vecp chd0)
+                       (cons '__xa_vec_lit (xae-vec-to-list chd0 0 (len chd0) nil))
+                       chd0))
                 (cbody (cdr cl))
                 (hit (cond
                        ((or (eq chd 'else) (eq chd 't)) t)
@@ -5023,7 +5232,7 @@
 (def xae-map-find-eq-key-loop ((m map) k (k-has-raw bool) (ks (list any)))
   (cond
     ((null ks) nil)
-    ((and (or k-has-raw (xae-val-has-raw-loop (list (car ks)) nil 0))
+    ((and (or k-has-raw (xae-val-has-raw-loop (list (car ks)) (xae-eqt-new)))
           (xae-equal (car ks) k))
      (cons t (car ks)))
     (t (xae-map-find-eq-key-loop m k k-has-raw (cdr ks)))))
@@ -5032,13 +5241,75 @@
 (def xae-map-find-eq-key ((m map) k (ks (list any)))
   (if (null ks)
     nil
-    (let ((k-raw (xae-val-has-raw-loop (list k) nil 0)))
-      (if (or k-raw (xae-val-has-raw-loop ks nil 0))
+    (let ((k-raw (xae-val-has-raw-loop (list k) (xae-eqt-new))))
+      (if (or k-raw (xae-val-has-raw-loop ks (xae-eqt-new)))
         (xae-map-find-eq-key-loop m k k-raw ks)
         nil))))
 
-;; Looks up key k in map m with raw-struct-vs-vec structural key parity, returning default on miss.
-(def xae-map-get-eq ((m map) k default)
+;; Tests whether any element of an f64-vec is IEEE NaN.
+(def xae-f64-vec-has-nan-p ((v f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((x (f64-vec-ref v i))) (not (f64= x x))) t)
+    (t (xae-f64-vec-has-nan-p v (fx+ i 1) n))))
+
+;; Tests whether any element of an f32-vec is IEEE NaN.
+(def xae-f32-vec-has-nan-p ((v f32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((x (f32-vec-ref v i))) (not (f64= x x))) t)
+    (t (xae-f32-vec-has-nan-p v (fx+ i 1) n))))
+
+;; Iteratively tests whether a value graph contains any IEEE NaN (DAG-safe via an eq-identity table).
+(def xae-has-nan-loop ((stk (list any)) (seen map)) -> bool
+  (if (null stk)
+    nil
+    (let ((item (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((f64p item)
+         (if (not (f64= item item)) t (xae-has-nan-loop rem seen)))
+        ((xae-nan-map-p item) t)
+        ((f64-vecp item)
+         (if (xae-f64-vec-has-nan-p item 0 (f64-vec-len item))
+           t
+           (xae-has-nan-loop rem seen)))
+        ((f32-vecp item)
+         (if (xae-f32-vec-has-nan-p item 0 (f32-vec-len item))
+           t
+           (xae-has-nan-loop rem seen)))
+        ((xae-raw-struct-p item)
+         (if (xae-eqt-has seen item)
+           (xae-has-nan-loop rem seen)
+           (xae-has-nan-loop (cons (xae-raw-struct-inner item) rem) (xae-eqt-add seen item))))
+        ((or (pairp item) (vecp item))
+         (if (xae-eqt-has seen item)
+           (xae-has-nan-loop rem seen)
+           (let ((ns (xae-eqt-add seen item)))
+             (if (pairp item)
+               (xae-has-nan-loop (cons (car item) (cons (cdr item) rem)) ns)
+               (xae-has-nan-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns)))))
+        (t (xae-has-nan-loop rem seen))))))
+
+;; Fast-path check for whether a value contains any IEEE NaN (O(1) for non-float scalars, plain host maps, and nan-maps).
+(def xae-has-nan-p (v) -> bool
+  (cond
+    ((or (null v) (numberp v) (symbolp v) (stringp v) (pidp v) (slicep v) (mapp v)
+         (i64-vecp v) (i32-vecp v) (u8-vecp v) (functionp v))
+     nil)
+    ((f64p v) (not (f64= v v)))
+    ((xae-nan-map-p v) t)
+    (t (xae-has-nan-loop (list v) (xae-eqt-new)))))
+
+;; Checks whether any value in host map m contains an IEEE NaN (base keys are guaranteed NaN-free).
+(def xae-host-map-vals-have-nan-p ((m map) (ks (list any))) -> bool
+  (cond
+    ((null ks) nil)
+    ((xae-has-nan-p (get m (car ks))) t)
+    (t (xae-host-map-vals-have-nan-p m (cdr ks)))))
+
+;; Looks up non-NaN key k in a host map m with raw-struct-vs-vec structural key parity, returning default on miss.
+(def xae-host-map-get-eq ((m map) k default)
   (let ((hit (get-or m k xae-unbound-sentinel)))
     (cond
       ((not (eq hit xae-unbound-sentinel)) hit)
@@ -5052,12 +5323,18 @@
          (if found (get m (cdr found)) default)))
       (t default))))
 
+;; Looks up key k in map m (host map or nan-map) with raw-struct-vs-vec and IEEE NaN key parity.
+(def xae-map-get-eq (m k default)
+  (if (xae-has-nan-p k)
+    default
+    (xae-host-map-get-eq (if (xae-nan-map-p m) (xae-nan-map-base m) m) k default)))
+
 ;; Tests whether map m contains any key structurally equal to k (including raw-struct/vec pairs).
-(def xae-map-has-eq ((m map) k) -> bool
+(def xae-map-has-eq (m k) -> bool
   (not (eq (xae-map-get-eq m k xae-unbound-sentinel) xae-unbound-sentinel)))
 
-;; Inserts k -> v into map m while replacing any existing key structurally equal to k.
-(def xae-map-put-eq ((m map) k v) -> map
+;; Inserts non-NaN key k -> v into host map m while replacing any existing key structurally equal to k.
+(def xae-host-map-put-eq ((m map) k v) -> map
   (cond
     ((has m k) (put m k v))
     ((xae-raw-struct-p k)
@@ -5068,8 +5345,25 @@
        (if found (put (del m (cdr found)) k v) (put m k v))))
     (t (put m k v))))
 
-;; Removes any key structurally equal to k from map m, matching AOT raw-struct/vec map key hashing.
-(def xae-map-del-eq ((m map) k) -> map
+;; Inserts k -> v into map m, maintaining the invariant that a map is a nan-map iff it contains any NaN key or value.
+(def xae-map-put-eq (m k v)
+  (cond
+    ((xae-has-nan-p k)
+     (if (xae-nan-map-p m)
+       (xae-make-nan-map (xae-nan-map-base m) (cons (cons k v) (xae-nan-map-entries m)))
+       (xae-make-nan-map m (list (cons k v)))))
+    ((xae-nan-map-p m)
+     (let* ((nbase (xae-host-map-put-eq (xae-nan-map-base m) k v))
+            (entries (xae-nan-map-entries m)))
+       (if (or (not (null entries)) (xae-has-nan-p v) (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
+         (xae-make-nan-map nbase entries)
+         nbase)))
+    ((xae-has-nan-p v)
+     (xae-make-nan-map (xae-host-map-put-eq m k v) nil))
+    (t (xae-host-map-put-eq m k v))))
+
+;; Removes any key structurally equal to non-NaN key k from host map m.
+(def xae-host-map-del-eq ((m map) k) -> map
   (cond
     ((has m k) (del m k))
     ((xae-raw-struct-p k)
@@ -5079,6 +5373,21 @@
      (let ((found (xae-map-find-eq-key m k (map-keys m))))
        (if found (del m (cdr found)) m)))
     (t m)))
+
+;; Removes any key structurally equal to k from map m, unwrapping a value-only nan-map if no NaN values remain.
+(def xae-map-del-eq (m k)
+  (cond
+    ((xae-has-nan-p k) m)
+    ((xae-nan-map-p m)
+     (let* ((base (xae-nan-map-base m))
+            (entries (xae-nan-map-entries m))
+            (nbase (xae-host-map-del-eq base k)))
+       (cond
+         ((eq nbase base) m)
+         ((or (not (null entries)) (xae-host-map-vals-have-nan-p nbase (map-keys nbase)))
+          (xae-make-nan-map nbase entries))
+         (t nbase))))
+    (t (xae-host-map-del-eq m k))))
 
 ;; Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key.
 (def xae-push-eq-map ((ma map) (mb map) (ks (list any)) (nd i64) (stk (list any)))
@@ -5126,11 +5435,13 @@
                     (bb (if (xae-raw-struct-p b) (xae-raw-struct-inner b) b))
                     (rem2 (if (eq a b) (cons (cons -1 a) rem) rem)))
                 (cond
+                  ((or (xae-nan-map-p a) (xae-nan-map-p b))
+                   nil)
                   ((and (pairp aa) (pairp bb))
                    (let ((nd (fx+ d 1)))
                      (xae-equal-loop
                        (cons (cons nd (cons (car aa) (car bb)))
-                             (cons (cons nd (cons (cdr aa) (cdr bb))) rem2))
+                             (cons (cons d (cons (cdr aa) (cdr bb))) rem2))
                        ok-self ok-cnt)))
                   ((and (vecp aa) (vecp bb))
                    (if (fx= (len aa) (len bb))
@@ -5145,15 +5456,14 @@
                   (t nil)))))))))))
 
 ;; Structural equality matching AOT semantics (512 recursion depth limit, DAG-safe NaN, raw-struct vs boxed-vec parity).
+;; The root pair is depth 0 so a 512-link nested car/vec chain still compares and 513 raises, exactly as AOT does.
 (def xae-equal (a b) -> bool
-  (xae-equal-loop (list (cons 1 (cons a b))) nil 0))
+  (xae-equal-loop (list (cons 0 (cons a b))) nil 0))
 
-;; Builtin handler for equal delegating directly to native equal when no raw structs exist, or xae-equal otherwise.
+;; Builtin handler for equal supporting raw structs, NaN maps, and DAG-safe 512-depth structural equality.
 (def xae-b-equal (args genv)
   (xae-arity2 args "equal")
-  (if (xae-genv-has-raw-p genv)
-    (xae-equal (car args) (cadr args))
-    (equal (car args) (cadr args))))
+  (xae-equal (car args) (cadr args)))
 
 ;; Validates that all non-final arguments to append are proper lists.
 (def xae-append-check-prefix (xs)
@@ -5183,13 +5493,15 @@
 
 (xae-def-b xae-b-reverse "reverse" reverse any)
 
-;; Builtin handler for length unwrapping raw-struct wrappers so raw structs report `nf + 1` matching AOT.
-(def xae-b-length (args genv)
-  (xae-arity1 args "length")
-  (let ((v (car args)))
-    (if (xae-raw-struct-p v)
-      (len (xae-raw-struct-inner v))
-      (length v))))
+;; Computes sequence length with raw-struct unwrapping (raw structs report `nf + 1`, matching AOT) and
+;; nan-map isolation for AOT length parity.
+(def xae-length-val (v) -> i64
+  (cond
+    ((xae-nan-map-p v) 0)
+    ((xae-raw-struct-p v) (len (xae-raw-struct-inner v)))
+    (t (length v))))
+
+(xae-def-b xae-b-length "length" xae-length-val any)
 
 ;; Walks a list up to index idx, tolerating non-list tails by returning nil for out-of-range positions.
 (def xae-nth-walk (idx cur)
@@ -5204,15 +5516,14 @@
         (lst (cadr args)))
     (if (< idx 0) nil (xae-nth-walk idx lst))))
 
-;; Builtin handler for polymorphic sequence indexing across vectors, strings (with negative index), and lists.
-;; Raw structs (AOT subtags 120/152) return nil to match compiled `rt_elt`.
+;; Builtin handler for polymorphic sequence indexing across plain vectors, strings (with negative index), and lists.
+;; Raw structs (AOT subtags 120/152) and nan-maps fall through to nil, matching compiled `rt_elt`.
 (def xae-b-elt (args genv)
   (xae-arity2 args "elt")
   (let ((seq (car args))
         (idx (xae-expect-idx (cadr args) "elt")))
     (cond
-      ((xae-raw-struct-p seq) nil)
-      ((vecp seq) (xae-b-vec-ref args genv))
+      ((xae-plain-vec-p seq) (xae-b-vec-ref args genv))
       ((stringp seq)
        (let* ((n (len seq))
               (ridx (if (< idx 0) (+ idx n) idx)))
@@ -5537,7 +5848,7 @@
           nv)))))
 
 (xae-def-b xae-b-vec-len "vec-len" xae-vec-len-val vec)
-(xae-def-b xae-b-vecp "vecp" vecp any)
+(xae-def-b xae-b-vecp "vecp" xae-vecp any)
 
 ;; --- 8f. Persistent HAMT Maps ---
 
@@ -5548,40 +5859,16 @@
   (xae-arity2 args "map-get")
   (let ((m (xae-expect-map (car args) "map-get"))
         (k (cadr args)))
-    (if (xae-genv-has-raw-p genv)
+    (if (or (xae-genv-has-raw-p genv) (xae-nan-map-p m))
       (xae-map-get-eq m k nil)
       (get-or m k nil))))
 
-;; Builtin handler for map-put delegating to native put when no raw structs exist, or xae-map-put-eq otherwise.
-(def xae-b-map-put (args genv)
-  (xae-arity3 args "map-put")
-  (let ((m (xae-expect-map (car args) "map-put"))
-        (k (cadr args))
-        (v (nth 2 args)))
-    (if (xae-genv-has-raw-p genv)
-      (xae-map-put-eq m k v)
-      (put m k v))))
-
-;; Builtin handler for map-del delegating to native del when no raw structs exist, or xae-map-del-eq otherwise.
-(def xae-b-map-del (args genv)
-  (xae-arity2 args "map-del")
-  (let ((m (xae-expect-map (car args) "map-del"))
-        (k (cadr args)))
-    (if (xae-genv-has-raw-p genv)
-      (xae-map-del-eq m k)
-      (del m k))))
-
-;; Builtin handler for map-has delegating to native has when no raw structs exist, or xae-map-has-eq otherwise.
-(def xae-b-map-has (args genv)
-  (xae-arity2 args "map-has")
-  (let ((m (xae-expect-map (car args) "map-has"))
-        (k (cadr args)))
-    (if (xae-genv-has-raw-p genv)
-      (xae-map-has-eq m k)
-      (has m k))))
-(xae-def-b xae-b-map-len "map-len" len map)
-;; Tests whether a key value contains any nested raw-struct wrapper (DAG-safe via eq-list seen set).
-(def xae-val-has-raw-loop ((stk (list any)) (seen (list any)) (scnt i64)) -> bool
+(xae-def-b xae-b-map-put "map-put" xae-map-put-eq map any any)
+(xae-def-b xae-b-map-del "map-del" xae-map-del-eq map any)
+(xae-def-b xae-b-map-has "map-has" xae-map-has-eq map any)
+(xae-def-b xae-b-map-len "map-len" xae-map-len-val map)
+;; Tests whether a key value contains any nested raw-struct wrapper (DAG-safe via an eq-identity table).
+(def xae-val-has-raw-loop ((stk (list any)) (seen map)) -> bool
   (if (null stk)
     nil
     (let ((item (car stk))
@@ -5589,37 +5876,72 @@
       (cond
         ((xae-raw-struct-p item) t)
         ((or (pairp item) (vecp item) (mapp item))
-         (if (xae-memq item seen)
-           (xae-val-has-raw-loop rem seen scnt)
-           (let ((ns (if (fx< scnt 1024) (cons item seen) seen))
-                 (nc (if (fx< scnt 1024) (fx+ scnt 1) scnt)))
+         (if (xae-eqt-has seen item)
+           (xae-val-has-raw-loop rem seen)
+           (let ((ns (xae-eqt-add seen item)))
              (cond
-               ((pairp item) (xae-val-has-raw-loop (cons (car item) (cons (cdr item) rem)) ns nc))
-               ((vecp item) (xae-val-has-raw-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns nc))
-               (t (xae-val-has-raw-loop (xae-push-map-work item (map-keys item) rem) ns nc))))))
-        (t (xae-val-has-raw-loop rem seen scnt))))))
+               ((xae-nan-map-p item)
+                (let* ((base (xae-nan-map-base item))
+                       (s1 (xae-push-entries-work (xae-nan-map-entries item) rem))
+                       (s2 (xae-push-map-work base (map-keys base) s1)))
+                  (xae-val-has-raw-loop s2 ns)))
+               ((pairp item) (xae-val-has-raw-loop (cons (car item) (cons (cdr item) rem)) ns))
+               ((vecp item) (xae-val-has-raw-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns))
+               (t (xae-val-has-raw-loop (xae-push-map-work item (map-keys item) rem) ns))))))
+        (t (xae-val-has-raw-loop rem seen))))))
 
-;; Recursively unwraps raw-struct wrappers inside a vector for canonical map-keys sorting.
-(def xae-unwrap-raw-vec ((v vec) (i i64) (n i64) (acc (list any))) -> vec
+;; Recursively unwraps raw-struct wrappers inside a vector for canonical map-keys sorting (DAG-safe).
+(def xae-unwrap-raw-vec ((v vec) (i i64) (n i64) (acc (list any)) (memo map))
   (if (fx>= i n)
-    (apply vec (reverse acc))
-    (xae-unwrap-raw-vec v (fx+ i 1) n (cons (xae-unwrap-raw-deep (at v i)) acc))))
+    (values (apply vec (reverse acc)) memo)
+    (bind (ue m1) (xae-unwrap-raw-go (at v i) memo)
+      (xae-unwrap-raw-vec v (fx+ i 1) n (cons ue acc) m1))))
 
-;; Recursively unwraps raw-struct wrappers inside a map for canonical map-keys sorting.
-(def xae-unwrap-raw-map ((m map) (ks (list any)) (acc map)) -> map
+;; Recursively unwraps raw-struct wrappers inside a host map for canonical map-keys sorting (DAG-safe).
+(def xae-unwrap-raw-map ((m map) (ks (list any)) (acc map) (memo map))
   (if (null ks)
-    acc
+    (values acc memo)
     (let ((k (car ks)))
-      (xae-unwrap-raw-map m (cdr ks) (put acc (xae-unwrap-raw-deep k) (xae-unwrap-raw-deep (get m k)))))))
+      (bind (uk m1) (xae-unwrap-raw-go k memo)
+        (bind (uv m2) (xae-unwrap-raw-go (get m k) m1)
+          (xae-unwrap-raw-map m (cdr ks) (put acc uk uv) m2))))))
+
+;; Inserts unwrapped (key . val) entries from a nan-map into a host map for canonical map-keys sorting.
+(def xae-unwrap-raw-entries ((entries (list any)) (acc map) (memo map))
+  (if (null entries)
+    (values acc memo)
+    (let ((e (car entries)))
+      (bind (uk m1) (xae-unwrap-raw-go (car e) memo)
+        (bind (uv m2) (xae-unwrap-raw-go (cdr e) m1)
+          (xae-unwrap-raw-entries (cdr entries) (put acc uk uv) m2))))))
+
+;; Recursively unwraps raw-struct and nan-map wrappers into plain host containers for sort comparison,
+;; memoizing by pointer identity in an eq-identity table so shared DAG nodes are rebuilt exactly once.
+(def xae-unwrap-raw-go (v (memo map))
+  (if (not (or (pairp v) (vecp v) (mapp v)))
+    (values v memo)
+    (let ((hit (xae-eqt-get memo v)))
+      (if (not (null hit))
+        (values (cdr hit) memo)
+        (bind (res m1)
+          (cond
+            ((xae-raw-struct-p v) (xae-unwrap-raw-go (xae-raw-struct-inner v) memo))
+            ((xae-nan-map-p v)
+             (let ((base (xae-nan-map-base v)))
+               (bind (ub m0) (xae-unwrap-raw-map base (map-keys base) (map) memo)
+                 (xae-unwrap-raw-entries (xae-nan-map-entries v) ub m0))))
+            ((pairp v)
+             (bind (ua m0) (xae-unwrap-raw-go (car v) memo)
+               (bind (ud ma) (xae-unwrap-raw-go (cdr v) m0)
+                 (values (if (and (eq ua (car v)) (eq ud (cdr v))) v (cons ua ud)) ma))))
+            ((vecp v) (xae-unwrap-raw-vec v 0 (len v) nil memo))
+            (t (xae-unwrap-raw-map v (map-keys v) (map) memo)))
+          (values res (xae-eqt-put m1 v res)))))))
 
 ;; Recursively unwraps raw-struct wrappers to their inner boxed vectors for canonical sort comparison only.
 (def xae-unwrap-raw-deep (v)
-  (cond
-    ((xae-raw-struct-p v) (xae-unwrap-raw-deep (xae-raw-struct-inner v)))
-    ((pairp v) (cons (xae-unwrap-raw-deep (car v)) (xae-unwrap-raw-deep (cdr v))))
-    ((vecp v) (xae-unwrap-raw-vec v 0 (len v) nil))
-    ((mapp v) (xae-unwrap-raw-map v (map-keys v) (map)))
-    (t v)))
+  (bind (res _m) (xae-unwrap-raw-go v (xae-eqt-new))
+    res))
 
 ;; Decorates each key with (xa-std-deco (xae-unwrap-raw-deep k)) while retaining original key identity.
 (def xae-deco-keys-loop ((ks (list any)) (acc (list any))) -> (list any)
@@ -5662,20 +5984,26 @@
     (reverse acc)
     (xae-raw-singles (cdr xs) (cons (list (car xs)) acc))))
 
-;; Returns map keys in canonical AOT order, sorting raw-struct keys by their unwrapped vector representation while preserving key identity.
-(def xae-map-keys ((m map)) -> (list any)
-  (let ((ks (map-keys m)))
-    (if (or (null ks) (null (cdr ks)) (not (xae-val-has-raw-loop ks nil 0)))
-      ks
-      (xae-raw-ms-loop (xae-raw-singles (xae-deco-keys-loop ks nil) nil)))))
+;; Prepends entry keys from a nan-map entry list onto an existing key list.
+(def xae-prepend-entry-keys ((entries (list any)) (acc (list any))) -> (list any)
+  (if (null entries)
+    acc
+    (xae-prepend-entry-keys (cdr entries) (cons (car (car entries)) acc))))
 
-;; Builtin handler for map-keys delegating directly to native map-keys when no raw structs exist.
-(def xae-b-map-keys (args genv)
-  (let ((m (xae-expect-map (xae-arity1 args "map-keys") "map-keys")))
-    (if (xae-genv-has-raw-p genv)
-      (xae-map-keys m)
-      (map-keys m))))
-(xae-def-b xae-b-mapp "mapp" mapp any)
+;; Returns map keys in canonical AOT order, handling nan-maps and sorting raw-struct keys by unwrapped vector form.
+(def xae-map-keys (m) -> (list any)
+  (if (xae-nan-map-p m)
+    (let ((ks (xae-prepend-entry-keys (xae-nan-map-entries m) (map-keys (xae-nan-map-base m)))))
+      (if (or (null ks) (null (cdr ks)))
+        ks
+        (xae-raw-ms-loop (xae-raw-singles (xae-deco-keys-loop ks nil) nil))))
+    (let ((ks (map-keys m)))
+      (if (or (null ks) (null (cdr ks)) (not (xae-val-has-raw-loop ks (xae-eqt-new))))
+        ks
+        (xae-raw-ms-loop (xae-raw-singles (xae-deco-keys-loop ks nil) nil))))))
+
+(xae-def-b xae-b-map-keys "map-keys" xae-map-keys map)
+(xae-def-b xae-b-mapp "mapp" xae-mapp any)
 
 ;; --- 8g. Immutable Bytes ---
 
@@ -11380,7 +11708,7 @@
     (cond
       ((or (not (functionp fn)) (xae-futurep fn))
        (xae-raise "Not callable"))
-      ((or (not (vecp v)) (xae-raw-struct-p v))
+      ((not (xae-plain-vec-p v))
        (xae-raise "Runtime type error"))
       (t (xae-pmap-vec-loop fn v 0 (len v) genv nil)))))
 
@@ -11453,7 +11781,7 @@
        (xae-raise "Not callable"))
       ((xae-raw-struct-p coll)
        (xae-raise "Runtime type error"))
-      ((vecp coll) (xae-pfold-run fn combine init coll 'vec (len coll) genv))
+      ((xae-vecp coll) (xae-pfold-run fn combine init coll 'vec (len coll) genv))
       ((i64-vecp coll) (xae-pfold-run fn combine init coll 'i64 (i64-vec-len coll) genv))
       ((f32-vecp coll) (xae-pfold-run fn combine init coll 'f32 (f32-vec-len coll) genv))
       ((i32-vecp coll) (xae-pfold-run fn combine init coll 'i32 (i32-vec-len coll) genv))
@@ -11531,8 +11859,8 @@
     ((pairp (car xs)) (xae-check-alist (cdr xs)))
     (t (xae-raise "Expected pair"))))
 
-;; Inserts key-value pairs from a validated alist into acc with raw-struct key equivalence (stopping on any non-pair tail).
-(def xae-map-from-pairs-loop (ps (acc map)) -> map
+;; Inserts key-value pairs from a validated alist into acc with raw-struct and NaN key equivalence (stopping on any non-pair tail).
+(def xae-map-from-pairs-loop (ps acc)
   (if (not (pairp ps))
     acc
     (let ((p (car ps)))
@@ -11544,26 +11872,33 @@
     (if (or (null ps) (pairp ps))
       (progn
         (xae-check-alist ps)
-        (if (xae-genv-has-raw-p genv)
-          (xae-map-from-pairs-loop ps (map))
-          (map-from-pairs ps)))
+        (xae-map-from-pairs-loop ps (map)))
       (map))))
 
-;; Merges entries of map b over map a with raw-struct key equivalence.
-(def xae-map-merge-loop ((b map) (ks (list any)) (acc map)) -> map
+;; Merges entries of host map b over acc with raw-struct and NaN key equivalence.
+(def xae-map-merge-loop ((b map) (ks (list any)) acc)
   (if (null ks)
     acc
     (let ((k (car ks)))
       (xae-map-merge-loop b (cdr ks) (xae-map-put-eq acc k (get b k))))))
 
-;; Builtin handler for map-merge overlaying b's keys onto a with raw-struct key equivalence.
+;; Merges a list of (key . val) NaN-key entries into acc without host map get lookups.
+(def xae-map-merge-entries ((entries (list any)) acc)
+  (if (null entries)
+    acc
+    (let ((e (car entries)))
+      (xae-map-merge-entries (cdr entries) (xae-map-put-eq acc (car e) (cdr e))))))
+
+;; Builtin handler for map-merge overlaying b's entries (including NaN-key entries) onto a.
 (def xae-b-map-merge (args genv)
   (xae-arity2 args "map-merge")
-  (let ((a (xae-expect-map (car args) "map-merge"))
-        (b (xae-expect-map (cadr args) "map-merge")))
-    (if (xae-genv-has-raw-p genv)
-      (xae-map-merge-loop b (map-keys b) a)
-      (map-merge a b))))
+  (let* ((a (xae-expect-map (car args) "map-merge"))
+         (b (xae-expect-map (cadr args) "map-merge"))
+         (bbase (if (xae-nan-map-p b) (xae-nan-map-base b) b))
+         (acc1 (xae-map-merge-loop bbase (map-keys bbase) a)))
+    (if (xae-nan-map-p b)
+      (xae-map-merge-entries (xae-nan-map-entries b) acc1)
+      acc1)))
 
 ;; Validates a proper list of f64 or integer values for f64-vec-from-list.
 (def xae-check-f64num-list (xs who)
@@ -11877,18 +12212,16 @@
 ;; --- 8h. 1-Token Default Builtins & Polymorphic Ops ---
 
 ;; Builds a persistent map from flat alternating key/value arguments, raising on odd argument counts.
-(def xae-map-kv-loop (xs acc (has-raw bool))
+(def xae-map-kv-loop (xs acc)
   (cond
     ((null xs) acc)
     ((null (cdr xs))
      (xae-raise "map expects even number of key/value arguments"))
-    (t (xae-map-kv-loop (cddr xs)
-         (if has-raw (xae-map-put-eq acc (car xs) (cadr xs)) (put acc (car xs) (cadr xs)))
-         has-raw))))
+    (t (xae-map-kv-loop (cddr xs) (xae-map-put-eq acc (car xs) (cadr xs))))))
 
 ;; Builtin handler for variadic (map k1 v1 ...) map construction.
 (def xae-b-map (args genv)
-  (xae-map-kv-loop args (map) (xae-genv-has-raw-p genv)))
+  (xae-map-kv-loop args (map)))
 
 ;; Builtin handler for polymorphic len across nil, strings, vecs, packed vecs, maps, slices, pvecs, and lists.
 (def xae-b-len (args genv)
@@ -11896,13 +12229,13 @@
     (cond
       ((null x) 0)
       ((stringp x) (len x))
+      ((xae-mapp x) (xae-map-len-val x))
       ((vecp x) (len (xae-vec-unwrap x)))
       ((i64-vecp x) (i64-vec-len x))
       ((f64-vecp x) (f64-vec-len x))
       ((f32-vecp x) (f32-vec-len x))
       ((i32-vecp x) (i32-vec-len x))
       ((u8-vecp x) (u8-vec-len x))
-      ((mapp x) (len x))
       ((slicep x) (len x))
       ((pvecp x) (pvec-len x))
       ((pairp x) (len x))
@@ -11913,7 +12246,7 @@
   (xae-arity2 args "at")
   (let ((seq (car args)))
     (cond
-      ((vecp seq) (xae-b-vec-ref args genv))
+      ((xae-vecp seq) (xae-b-vec-ref args genv))
       ((i64-vecp seq) (xae-b-i64-vec-ref args genv))
       ((f64-vecp seq) (xae-b-f64-vec-ref args genv))
       ((f32-vecp seq) (xae-b-f32-vec-ref args genv))
@@ -11934,10 +12267,7 @@
   (xae-arity3 args "put")
   (let ((col (car args)))
     (cond
-      ((mapp col)
-       (if (xae-genv-has-raw-p genv)
-         (xae-map-put-eq col (cadr args) (nth 2 args))
-         (put col (cadr args) (nth 2 args))))
+      ((xae-mapp col) (xae-map-put-eq col (cadr args) (nth 2 args)))
       ((vecp col) (xae-b-vec-set args genv))
       ((i64-vecp col) (xae-b-i64-vec-set args genv))
       ((f32-vecp col) (xae-b-f32-vec-set args genv))
@@ -11990,10 +12320,9 @@
   (let ((m (car args))
         (k (cadr args))
         (default (nth 2 args)))
-    (cond
-      ((not (mapp m)) (xae-raise-nonl "map-get-or: expected map"))
-      ((xae-genv-has-raw-p genv) (xae-map-get-eq m k default))
-      (t (get-or m k default)))))
+    (if (not (xae-mapp m))
+      (xae-raise-nonl "map-get-or: expected map")
+      (xae-map-get-eq m k default))))
 
 ;; Builtin handler for 3-arg vec-get-or supporting negative indices and returning default when out of bounds.
 (def xae-b-vec-get-or (args genv)
@@ -12002,7 +12331,7 @@
         (i (cadr args))
         (default (nth 2 args)))
     (cond
-      ((not (vecp v)) (xae-raise-nonl "vec-get-or: expected vec"))
+      ((not (xae-vecp v)) (xae-raise-nonl "vec-get-or: expected vec"))
       ((not (numberp i)) (xae-raise-nonl "vec-get-or: expected integer index"))
       (t (vec-get-or (xae-vec-unwrap v) i default)))))
 
@@ -12267,8 +12596,7 @@
     (vec-len (xae-b-vec-len arg-vals genv))
     (vecp (xae-b-vecp arg-vals genv))
     (plain-vec-p
-     (let ((v (car arg-vals)))
-       (and (vecp v) (not (xae-raw-struct-p v)))))
+     (xae-plain-vec-p (car arg-vals)))
     (raw-f64-struct-p
      (let ((v (car arg-vals))
            (nf (cadr arg-vals))
@@ -12305,23 +12633,26 @@
     (pidp (xae-b-pidp arg-vals genv))
     (else (xae-dispatch-pure-2 bname arg-vals genv))))
 
-;; Top-level builtin dispatcher handling effectful, state-threading, and higher-order builtins before pure fallback.
-(def xae-dispatch-builtin (bname arg-vals genv) (!io !fs !net !exec !actors !jit !try)
+;; Unwraps a host-guarded leaf builtin result #(ok #(xae-ok-sentinel v ng)) or unwinds evaluator/host errors cleanly.
+(def xae-unwrap-guard-mv (tr)
+  (if (and (vecp tr) (eq (at tr 0) 'ok))
+    (let ((res (at tr 1)))
+      (if (and (vecp res) (fx= (len res) 3) (eq (at res 0) xae-ok-sentinel))
+        (values (at res 1) (at res 2))
+        (return-val res)))
+    (xae-raise-nonl (at tr 1))))
+
+;; Dispatches leaf effectful and host-throwing builtins returning (values result new-genv) for guarded execution.
+(def xae-dispatch-leaf (bname arg-vals genv) (!io !fs !net !exec !actors !jit !try)
   (case bname
-    (funcall (xae-b-funcall arg-vals genv))
-    (apply (xae-b-apply arg-vals genv))
     (read-file (values (xae-b-read-file arg-vals genv) genv))
     (mmap-file (values (xae-b-read-file arg-vals genv) genv))
     (write-file (values (xae-b-write-file arg-vals genv) genv))
     (write-stdout (values (xae-b-write-stdout arg-vals genv) genv))
     (append-file (values (xae-b-append-file arg-vals genv) genv))
     (read-line (values (xae-b-read-line arg-vals genv) genv))
-    (cli-args (values (xae-b-cli-args arg-vals genv) genv))
-    (print (values (xae-b-print arg-vals genv) genv))
-    (print-err (values (xae-b-print-err arg-vals genv) genv))
     (bytes-write-file (values (xae-b-bytes-write-file arg-vals genv) genv))
     (spawn (values (xae-b-spawn arg-vals genv) genv))
-    (self (values (xae-b-self arg-vals genv) genv))
     (make-pid (values (xae-b-make-pid arg-vals genv) genv))
     (send (values (xae-b-send arg-vals genv) genv))
     (recv (xae-b-recv arg-vals genv))
@@ -12329,8 +12660,6 @@
     (monitor (values (xae-b-monitor arg-vals genv) genv))
     (node-listen (xae-b-node-listen arg-vals genv))
     (node-connect (xae-b-node-connect arg-vals genv))
-    (xa-jit-call (values (xae-b-xa-jit-call arg-vals genv) genv))
-    (sys-argv (values (xae-b-sys-argv arg-vals genv) genv))
     (sys-stat (values (xae-b-sys-stat arg-vals genv) genv))
     (sys-lstat (values (xae-b-sys-lstat arg-vals genv) genv))
     (sys-readlink (values (xae-b-sys-readlink arg-vals genv) genv))
@@ -12338,18 +12667,50 @@
     (sys-mkdir (values (xae-b-sys-mkdir arg-vals genv) genv))
     (sys-rename (values (xae-b-sys-rename arg-vals genv) genv))
     (sys-unlink (values (xae-b-sys-unlink arg-vals genv) genv))
-    (sys-time-ns (values (xae-b-sys-time-ns arg-vals genv) genv))
     (sys-readdir (values (xae-b-sys-readdir arg-vals genv) genv))
     (sys-exec (values (xae-b-sys-exec arg-vals genv) genv))
     (proc-spawn (values (xae-b-proc-spawn arg-vals genv) genv))
     (proc-write (values (xae-b-proc-write arg-vals genv) genv))
     (proc-read-line (values (xae-b-proc-read-line arg-vals genv) genv))
     (proc-wait (values (xae-b-proc-wait arg-vals genv) genv))
+    (else (values (xae-dispatch-pure-1 bname arg-vals genv) genv))))
+
+;; Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
+(def xae-dispatch-builtin (bname arg-vals genv) (!io !fs !net !exec !actors !jit !try)
+  (case bname
+    (funcall (xae-b-funcall arg-vals genv))
+    (apply (xae-b-apply arg-vals genv))
+    (cli-args (values (xae-b-cli-args arg-vals genv) genv))
+    (print (values (xae-b-print arg-vals genv) genv))
+    (print-err (values (xae-b-print-err arg-vals genv) genv))
+    (self (values (xae-b-self arg-vals genv) genv))
+    (sys-argv (values (xae-b-sys-argv arg-vals genv) genv))
+    (sys-time-ns (values (xae-b-sys-time-ns arg-vals genv) genv))
+    (xa-jit-call (values (xae-b-xa-jit-call arg-vals genv) genv))
     (pmap (xae-b-pmap arg-vals genv))
     (xa-try (xae-b-xa-try arg-vals genv))
     (pmap-vec (xae-b-pmap-vec arg-vals genv))
     (pfold (xae-b-pfold arg-vals genv))
     (force (xae-b-force arg-vals genv))
+    ((read-file mmap-file write-file write-stdout append-file read-line bytes-write-file
+      spawn make-pid send recv recv-timeout monitor node-listen node-connect
+      sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink sys-readdir sys-exec
+      proc-spawn proc-write proc-read-line proc-wait
+      f64 f64->int int string-to-number f64->str f64sqrt
+      f64-vec-from-list f64-vec-dot f64-vec-add f64-vec-mul f64-vec-scale f64-vec-axpy
+      i64-vec-make i64-vec-from-list i64-vec-sum
+      f32-vec-make f32-vec-from-list f32-vec-dot f32-vec-add f32-vec-scale
+      i32-vec-make i32-vec-from-list i32-vec-sum
+      u8-vec-make u8-vec-from-list u8-vec-sum
+      bytes-byte bytes-u32 bytes-u64 bytes-concat bytes-patch-u32 bytes-u32-at bytes-u64-at bytes-i64-at
+      sha256 hmac-sha256)
+     (if (fx> (xae-genv-try-depth genv) 0)
+       (xae-dispatch-leaf bname arg-vals genv)
+       (xae-unwrap-guard-mv
+         (xa-try (lambda ()
+                   (catch-return
+                     (bind (v ng) (xae-dispatch-leaf bname arg-vals genv)
+                       (vec xae-ok-sentinel v ng))))))))
     (else (values (xae-dispatch-pure-1 bname arg-vals genv) genv))))
 
 ;; Registers a list of builtin symbol names as descriptor closures in the global binding map.
@@ -12436,17 +12797,30 @@
 ;;; 10. High-Level Run / Call / Try API
 ;;; ============================================================================
 
-;; Returns (values ok-p val-or-err new-genv).
+;; Strips a single trailing newline from a caught host runtime error string for clean CLI reporting.
+(def xae-strip-trailing-nl ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (fx= (at s (fx- n 1)) 10))
+      (sub s 0 (fx- n 1))
+      s)))
+
+;; Evaluates Alien source inside catch-return with host-guarded parsing and builtins, returning (values ok-p val-or-err new-genv).
 (def xae-try-run-ex ((src str) (genv vec)) (!io !fs !net !exec !actors !jit !try)
   (let ((res (catch-return
-               (let ((forms (xae-parse-lisp src)))
+               (let* ((ptr (xa-try (lambda () (catch-return (vec xae-ok-sentinel (xae-parse-lisp src))))))
+                      (forms (if (and (vecp ptr) (eq (at ptr 0) 'ok))
+                               (let ((pr (at ptr 1)))
+                                 (if (and (vecp pr) (fx= (len pr) 2) (eq (at pr 0) xae-ok-sentinel))
+                                   (at pr 1)
+                                   (return-val pr)))
+                               (xae-raise-nonl (at ptr 1)))))
                  (bind (v ng) (xae-eval-program forms genv)
                    (vec xae-ok-sentinel v ng))))))
     (cond
       ((and (vecp res) (fx= (len res) 3) (eq (at res 0) xae-ok-sentinel))
        (values t (at res 1) (at res 2)))
       ((and (pairp res) (eq (car res) xae-err-sentinel))
-       (values nil (xae-err-text (cdr res)) genv))
+       (values nil (xae-strip-trailing-nl (xae-err-text (cdr res))) genv))
       (t (values nil "Uncaught return-val outside catch-return" genv)))))
 
 ;; Returns (cons t value) on success, or (cons nil err-msg) on interpreter error.
@@ -12463,7 +12837,7 @@
     (cond
       ((and (pairp res) (eq (car res) xae-ok-sentinel)) (cons t (cdr res)))
       ((and (pairp res) (eq (car res) xae-err-sentinel))
-       (cons nil (xae-err-text (cdr res))))
+       (cons nil (xae-strip-trailing-nl (xae-err-text (cdr res)))))
       (t (cons nil "Uncaught return-val outside catch-return")))))
 
 ;; Parses the CLI --args string and validates it is a single proper list S-expression.
@@ -15198,6 +15572,173 @@
               (r-tup (xa-try (lambda () (take-tup3 got)))))
          (list (take-pt got) (at r-tup 0)))"
       (list 41 'err)
+      (xae-make-env))
+    ;; 10. Wave-8 evaluator bug-hunt regressions (EVAL-1..EVAL-6, EVAL-8..EVAL-10)
+    (xae-assert-run "w8-eval1-deep-list-equal"
+      "(def mk (n acc) (if (= n 0) acc (mk (- n 1) (cons 1 acc))))
+       (equal (mk 600 nil) (mk 600 nil))"
+      t
+      (xae-make-env))
+    (xae-assert-run "w8-eval2-nan-map-raw-send"
+      "(struct Pt (x i64) (y i64))
+       (let ((m (put (map) (f64/ 0.0 0.0) (make-Pt 1 2))))
+         (send (self) m)
+         (let ((got (recv)))
+           (list (len got) (mapp got) (vecp got) (equal got got))))"
+      (list 1 t nil nil)
+      (xae-make-env))
+    (xae-assert-err "w8-eval2-nan-map-fpt-closure-send"
+      "(struct FPt (x f64) (y f64))
+       (let ((m (put (map) (make-FPt (f64/ 0.0 0.0) 1.0) (lambda (x) x))))
+         (send (self) m))"
+      (xae-make-env))
+    (xae-assert-err "w8-eval2-nan-map-merge-closure-send"
+      "(let* ((m0 (put (map) (f64/ 0.0 0.0) (lambda (x) x)))
+              (m1 (map-merge (map) m0)))
+         (send (self) m1))"
+      (xae-make-env))
+    (xae-assert-run "w8-eval3-raw-length"
+      "(struct P1 (a i64))
+       (struct P4 (a i64) (b i64) (c i64) (d i64))
+       (struct F4 (a f64) (b f64) (c f64) (d f64))
+       (list (length (make-P1 1))
+             (length (make-P4 1 2 3 4))
+             (length (make-F4 1.0 2.0 3.0 4.0)))"
+      (list 2 5 5)
+      (xae-make-env))
+    (xae-assert-run "w8-eval4-lam-def-mv-trunc"
+      "(def (wrap a) ((x a))
+         (let ((f (lambda () -> a (values x 99))))
+           (bind (u v) (f) (list u v))))
+       (def d1 () -> (values i64) (values 10 20))
+       (def d2 () -> (values any) (values 10 20))
+       (let ((l-any (lambda () -> any (values 10 20)))
+             (l-bool (lambda () -> bool (values 10 20)))
+             (l-opt (lambda () -> (? any) (values 10 20)))
+             (l-mv1 (lambda () -> (values i64 str) (values 10 \"hi\" 30)))
+             (l-mv2 (lambda () -> (values i64 any) (values 10 20 30)))
+             (l-mv-triv (lambda () -> (values any any) (values 10 20 30))))
+         (list
+           (bind (a b) (l-any) (list a b))
+           (bind (a b) (l-bool) (list a b))
+           (bind (a b) (l-opt) (list a b))
+           (wrap 42)
+           (bind (a b c) (l-mv1) (list a b c))
+           (bind (a b c) (l-mv2) (list a b c))
+           (bind (a b c) (l-mv-triv) (list a b c))
+           (bind (a b) (d1) (list a b))
+           (bind (a b) (d2) (list a b))))"
+      (list (list 10 nil) (list 10 nil) (list 10 nil) (list 42 nil)
+            (list 10 "hi" nil) (list 10 20 nil) (list 10 20 30)
+            (list 10 nil) (list 10 nil))
+      (xae-make-env))
+    (xae-assert-run "w8-eval4-lam-mv-nonl-err"
+      "(let ((f (lambda () -> (values i64 str) (values 10 20))))
+         (xa-try (lambda () (f))))"
+      (vec 'err "Type error: lambda return slot 1 failed runtime type check")
+      (xae-make-env))
+    (xae-assert-err-msg "w8-eval5-host-err-caught"
+      "(f64->int (f64/ 0.0 0.0))"
+      "f64->int:"
+      (xae-make-env))
+    (xae-assert-run "w8-eval6-elt-raw-struct"
+      "(struct Pt (x i64) (y i64))
+       (let ((p (make-Pt 10 20)))
+         (list (elt p 0) (elt p 1) (elt p 2)))"
+      (list nil nil nil)
+      (xae-make-env))
+    (xae-assert-run "w8-eval8-case-vec-datum"
+      "(list
+         (case #(1 2) (#(1 2) 'hit-vec) (else 'miss-vec))
+         (case '__xa_vec_lit (#(1 2) 'hit-sym) (else 'miss-sym))
+         (case 1 (#(1 2) 'hit-1) (else 'miss-1))
+         (case #(1 2) ((#(1 2)) 'hit-nested) (else 'miss-nested)))"
+      (list 'miss-vec 'hit-sym 'hit-1 'hit-nested)
+      (xae-make-env))
+    (xae-assert-run "w8-eval9-dag-send-raw"
+      "(struct Pt (x i64) (y i64))
+       (def mk-dag (n leaf)
+         (if (= n 0) leaf
+           (let ((s (mk-dag (- n 1) leaf))) (cons s s))))
+       (def walk (n x)
+         (if (= n 0) x (walk (- n 1) (car x))))
+       (let ((d (mk-dag 20 (make-Pt 7 8))))
+         (send (self) d)
+         (Pt-x (walk 20 (recv))))"
+      7
+      (xae-make-env))
+    (xae-assert-run "w8-eval10-adt-pred-forged-len"
+      "(data MyT (MkA (x i64)) (MkB (x i64) (y i64)))
+       (let* ((a (MkA 1))
+              (bad (vec (vec-ref a 0) 1 2 3)))
+         (list (MyT-p a) (MyT-p bad)))"
+      (list t t)
+      (xae-make-env))
+    (xae-assert-run "w8-rev1-wire-pack-50k-iterative"
+      "(struct Pt (x i64) (y i64))
+       (def mk-list (n acc) (if (= n 0) acc (mk-list (- n 1) (cons 1 acc))))
+       (let ((d (cons (make-Pt 9 10) (mk-list 50000 nil))))
+         (send (self) d)
+         (let ((r (recv))) (list (Pt-x (car r)) (len (cdr r)))))"
+      (list 9 50000)
+      (xae-make-env))
+    (xae-assert-run "w8-spot-h1-spawn-typed-lambda"
+      "(let ((me (self)))
+         (spawn (lambda ((x i64)) -> i64 (send me (+ x 1)) (+ x 1)) (list 41))
+         (recv))"
+      42
+      (xae-make-env))
+    (xae-assert-run "w8-spot-h2-nan-map-struct-pred"
+      "(struct Box (x any) (y any))
+       (def id (x) x)
+       (list (Box-p (id (put (map) (f64/ 0.0 0.0) 1)))
+             (Box-p (id (put (map) 1 (f64/ 0.0 0.0)))))"
+      (list nil nil)
+      (xae-make-env))
+    (xae-assert-run "w8-rev2-dag-behind-1024-nodes"
+      "(struct Pt (x i64) (y i64))
+       (def mk-list (n acc) (if (= n 0) acc (mk-list (- n 1) (cons 1 acc))))
+       (def mk-dag (n leaf) (if (= n 0) leaf (let ((s (mk-dag (- n 1) leaf))) (cons s s))))
+       (def walk (n x) (if (= n 0) x (walk (- n 1) (car x))))
+       (let ((d (cons (mk-list 1100 nil) (mk-dag 20 (make-Pt 7 8))))
+             (nan-key (cons (mk-list 1100 nil) (mk-dag 22 1)))
+             (raw-key (cons (mk-list 1100 nil) (mk-dag 22 (make-Pt 1 2)))))
+         (send (self) d)
+         (list (Pt-x (walk 20 (cdr (recv))))
+               (get (put (map) nan-key 99) nan-key)
+               (len (map-keys (put (put (map) raw-key 10) (list 1) 20)))))"
+      (list 7 99 2)
+      (xae-make-env))
+    (xae-assert-run "w8-rev3-lam-vs-def-ret-wording"
+      "(def id (x) x)
+       (def d-v1 () -> (values i64) (id \"bad\"))
+       (def d-1 () -> i64 (id \"bad\"))
+       (let ((l-1 (id (lambda () -> i64 (id \"bad\"))))
+             (l-v1 (id (lambda () -> (values i64) (id \"bad\"))))
+             (l-v2 (id (lambda () -> (values i64 str) (values (id \"bad\") (id 99)))))
+             (l-mv (id (lambda () -> (values i64) (funcall (id (lambda () (values \"bad\" 20))))))))
+         (list
+           (xa-try (lambda () (funcall (id d-v1))))
+           (xa-try (lambda () (funcall (id d-1))))
+           (xa-try (lambda () (funcall l-1)))
+           (xa-try (lambda () (funcall l-v1)))
+           (xa-try (lambda () (funcall l-v2)))
+           (xa-try (lambda () (funcall l-mv)))))"
+      (list (vec 'ok "bad")
+            (vec 'err "Type error: expected i64, got string\n")
+            (vec 'err "Type error: expected i64, got string\n")
+            (vec 'err "Type error: expected i64, got string\n")
+            (vec 'err "Type error: lambda return slot 0 failed runtime type check")
+            (vec 'err "Type error: expected i64, got string\n"))
+      (xae-make-env))
+    (xae-assert-run "w8-rev4-equal-depth-512-boundary"
+      "(def mk-car (n acc) (if (= n 0) acc (mk-car (- n 1) (cons acc nil))))
+       (def mk-vec (n acc) (if (= n 0) acc (mk-vec (- n 1) (vec acc))))
+       (def eq-car (n) (at (xa-try (lambda () (equal (mk-car n 1) (mk-car n 1)))) 0))
+       (def eq-vec (n) (at (xa-try (lambda () (equal (mk-vec n 1) (mk-vec n 1)))) 0))
+       (list (eq-car 511) (eq-car 512) (eq-car 513)
+             (eq-vec 511) (eq-vec 512) (eq-vec 513))"
+      (list 'ok 'ok 'err 'ok 'ok 'err)
       (xae-make-env))))
 
 ;; Runs the list of self-test suite names, tallying passes and failures and printing the aggregate summary.

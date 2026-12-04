@@ -3718,18 +3718,24 @@
             (cons nil (cat "Unique '!' type is forbidden in " role " '" (str (at sp 0)) "' in " ctx ": " (str exp)))
             (xan-audit-typed-specs (cdr pspecs) tctx role ctx)))))))
 
-;; Validate embedded typed bind/mv-let and lambda annotations inside let/let*/par-let bindings of effectful bodies.
+;; Validate embedded typed bind/mv-let, let annotations, and lambda annotations inside let/let*/par-let bindings of effectful bodies.
 (def xan-audit-eff-let-binds (binds bnd seq-p tctx ctx)
   (if (not (pairp binds))
     (cons t bnd)
-    (let ((b (car binds)))
-      (if (and (pairp b) (fx= (xan-proper-list-len b) 2) (symbolp (car b)))
-        (xan-let-ok ((_r (xan-audit-eff-expr (cadr b) bnd tctx ctx)))
-          (let ((nbnd (put bnd (car b) t)))
-            (if seq-p
-              (xan-audit-eff-let-binds (cdr binds) nbnd t tctx ctx)
-              (xan-let-ok ((rr (xan-audit-eff-let-binds (cdr binds) bnd nil tctx ctx)))
-                (cons t (put rr (car b) t))))))
+    (let* ((b (car binds))
+           (lp (if (and (pairp b) (fx= (xan-proper-list-len b) 2)) (xan-let-lhs-parts (car b)) nil)))
+      (if (not (null lp))
+        (let ((nm (car lp)))
+          (xan-let-ok ((_t (if (null (cdr lp))
+                             (cons t nil)
+                             (xan-resolve-type-expr (cdr lp) (at tctx 0) (at tctx 1) (at tctx 2) (at tctx 3)
+                               (cat "let binder '" (str nm) "' in " ctx))))
+                       (_r (xan-audit-eff-expr (cadr b) bnd tctx ctx)))
+            (let ((nbnd (put bnd nm t)))
+              (if seq-p
+                (xan-audit-eff-let-binds (cdr binds) nbnd t tctx ctx)
+                (xan-let-ok ((rr (xan-audit-eff-let-binds (cdr binds) bnd nil tctx ctx)))
+                  (cons t (put rr nm t)))))))
         (xan-audit-eff-let-binds (cdr binds) bnd seq-p tctx ctx)))))
 
 ;; Validate embedded typed bind/mv-let and lambda annotations across match clauses of effectful bodies.
@@ -7116,6 +7122,13 @@
      nil)
     ((and (pairp k) (eq (car k) 'list))
      (xan-kind-decidable-eq-p (cdr k) smap dmap seen))
+    ((and (pairp k) (eq (car k) 'opt))
+     (xan-kind-decidable-eq-p (cdr k) smap dmap seen))
+    ((and (pairp k) (eq (car k) 'pair))
+     (and (xan-kind-decidable-eq-p (cadr k) smap dmap seen)
+          (xan-kind-decidable-eq-p (cddr k) smap dmap seen)))
+    ((and (pairp k) (or (eq (car k) 'tuple) (eq (car k) 'values)))
+     (xan-kind-list-decidable-eq-p (cdr k) smap dmap seen))
     ((and (pairp k) (eq (car k) 'struct))
      (let ((key (str k)))
        (cond
@@ -8530,7 +8543,7 @@
   (xan-type-has-tparam-p (at sig 10) (at sig 8)))
 
 ;; Apply an inlined callee's runtime return guard to its result branches: an unvalidated result of a guarded concrete
-;; non-bool/non-opt/non-tuple kind is validated by the return guard; unguarded, bool, (? T), and tuple results stay utd.
+;; non-values/non-bool/non-opt/non-tuple kind is validated by the return guard; unguarded, values, bool, (? T), and tuple results stay utd.
 (def xan-vc-guard-ret-brs (brs ret-k guarded acc)
   (if (null brs)
     (reverse acc)
@@ -8795,6 +8808,12 @@
     ests
     (xan-vc-narrow-nonnull-and (cdr cs) (xan-vc-narrow-nonnull-ests (car cs) t ests))))
 
+;; Fold non-null narrowing over falsy disjuncts of (or c1 c2 ...).
+(def xan-vc-narrow-nonnull-or-false (cs ests)
+  (if (null cs)
+    ests
+    (xan-vc-narrow-nonnull-or-false (cdr cs) (xan-vc-narrow-nonnull-ests (car cs) nil ests))))
+
 ;; Narrow nullable (? T) variables in (env . state) pairs when a condition proves (not (null sym)).
 (def xan-vc-narrow-nonnull-ests (cond-e polarity ests)
   (cond
@@ -8810,6 +8829,8 @@
           (xan-vc-narrow-nonnull-ests (car args) (not polarity) ests))
          ((and (eq hd 'and) polarity (not (has env0 'and)))
           (xan-vc-narrow-nonnull-and args ests))
+         ((and (eq hd 'or) (not polarity) (not (has env0 'or)))
+          (xan-vc-narrow-nonnull-or-false args ests))
          ((and (eq hd 'null) (fx= n 1) (not polarity) (symbolp (car args)) (not (has env0 'null)))
           (xan-vc-narrow-var-in-ests (car args) ests nil))
          (t ests))))))
@@ -8979,12 +9000,23 @@
               (ek (if (null epk) 'any (xan-utd-kind epk))))
           (xan-vc-resolve-lambda-params (cdr pspecs) next-epks genv (cons fk fn-acc) (cons ek env-acc)))))))
 
+;; Return per-parameter runtime-guard booleans for lambda specs (t only for explicitly annotated ((x T)) params).
+(def xan-vc-lambda-param-guards (pspecs acc)
+  (if (null pspecs)
+    (reverse acc)
+    (xan-vc-lambda-param-guards (cdr pspecs) (cons (not (null (at (car pspecs) 1))) acc))))
+
 ;; Validate one exit branch against an expected return kind (handling 1-arg/multi-arg values, (? i64), utd, and fix61).
-;; `guarded-ret-p` is true only when AOT emits a runtime return guard (`def` non-`values` return or `lambda` with explicit `-> RetType`).
+;; `guarded-ret-p` is true only when AOT emits a runtime return guard (`def` non-`values` return or `lambda` with explicit
+;; `-> RetType`); without it an unvalidated (utd) result is rejected instead of being promoted.
 (def xan-vc-check-ret-value (rid rk ret-k guarded-ret-p st nm)
   (let ((eff-ret (xan-unwrap-single-val ret-k))
         (eff-rk (xan-unwrap-single-val rk)))
     (cond
+      ((and (null guarded-ret-p)
+            (or (xan-utd-p eff-rk)
+                (and (xan-values-kind-p eff-rk) (xan-any-utd-p (cdr eff-rk)))))
+       (cons nil (cat "Unvalidated value cannot be returned across unguarded return in " nm ": " (str rk))))
       ((not (xan-kind-guard-compat-p eff-rk eff-ret nil))
        (cons nil (cat "Return type mismatch in " nm ": expected " (str ret-k) ", got " (str rk))))
       ((and (xan-values-kind-p eff-ret) (xan-values-kind-p eff-rk))
@@ -9005,7 +9037,10 @@
       ((and (null guarded-ret-p) (xan-utd-p eff-rk) (not (xan-bool-or-opt-bool-p eff-ret)))
        (cons nil (cat "Unvalidated value cannot be returned without runtime return guard in " nm)))
       ((not (eq eff-ret 'int)) (cons t st))
-      ((xan-utd-p eff-rk) (cons t (xan-st-assume-range st rid (xan-fx-min) (xan-fx-max))))
+      ((xan-utd-p eff-rk)
+       (if guarded-ret-p
+         (cons t (xan-st-assume-range st rid (xan-fx-min) (xan-fx-max)))
+         (cons nil (cat "Unvalidated value cannot be returned across unguarded i64 return in " nm))))
       (t (xan-vc-prove-range st rid (xan-fx-min) (xan-fx-max) (cat "return i64 fix61 in " nm))))))
 
 ;; Verify all exit branches of a lambda body against an explicit or inferred return kind, utd soundness, and fix61 bounds.
@@ -9047,6 +9082,7 @@
            (raw-ret (at lv 4))
            (body (at lv 5))
            (np (xan-proper-list-len pnames))
+           (pguards (xan-vc-lambda-param-guards pspecs nil))
            (inner-ek (if (xan-opt-kind-p exp-k) (cdr exp-k) exp-k))
            (ek-body (cond
                       ((and (pairp inner-ek) (eq (car inner-ek) 'fn)) (cdr inner-ek))
@@ -9068,7 +9104,7 @@
                (base-vc (at st 6))
                (base-cert (at st 7))
                (st-in (xan-st-with-counts st 0 0))
-               (pv (xan-vc-alloc-params pnames env-pkinds 0 st-in env nil nil t))
+               (pv (xan-vc-alloc-params-g pnames env-pkinds pguards 0 st-in env nil nil t))
                (st1 (at pv 0))
                (lam-env (at pv 1))
                (g-lam (xan-ge-for-lambda genv)))
@@ -9077,7 +9113,8 @@
             (let* ((final-rk (at chk 0))
                    (fn-k (cons 'fn (cons pkinds final-rk)))
                    (st-cnt (xan-st-with-counts st (fx+ base-vc (at chk 1)) (fx+ base-cert (at chk 2))))
-                   (ar (xan-st-alloc-fresh st-cnt (vec 'var "__lambda" fn-k))))
+                   (lam-desc (vec pnames pkinds pguards has-ret final-rk body env))
+                   (ar (xan-st-alloc-fresh st-cnt (vec 'var "__lambda" fn-k lam-desc))))
               (cons t (list (vec (car ar) fn-k (cdr ar)))))))))))
 
 ;; Partition symbolic `or` operand branches into truthy short-circuit results and falsy continuation states.
@@ -9097,12 +9134,13 @@
               (xan-rev-append tbrs tbr-acc)
               (xan-rev-append f-pr fst-acc))))))))
 
-;; Evaluate remaining value-position `or` operands across every falsy path state.
-(def xan-vc-eval-or-on-sts (args env sts genv exp-k acc)
-  (if (null sts)
+;; Evaluate remaining value-position `or` operands across every narrowed falsy (env . state) pair.
+(def xan-vc-eval-or-on-ests (args ests genv exp-k acc)
+  (if (null ests)
     (cons t (reverse acc))
-    (xan-let-ok ((r (xan-vc-eval-or args env (car sts) genv exp-k)))
-      (xan-vc-eval-or-on-sts args env (cdr sts) genv exp-k (xan-rev-append r acc)))))
+    (let ((es (car ests)))
+      (xan-let-ok ((r (xan-vc-eval-or args (car es) (cdr es) genv exp-k)))
+        (xan-vc-eval-or-on-ests args (cdr ests) genv exp-k (xan-rev-append r acc))))))
 
 ;; Symbolically evaluate short-circuiting value-position `(or ...)` without duplicating operand effects or capturing temps.
 (def xan-vc-eval-or (args env st genv exp-k)
@@ -9112,15 +9150,18 @@
     (t
      (xan-let-ok ((er (xan-vc-eval (car args) env st genv nil))
                   (sp (xan-vc-eval-or-split-brs er nil nil))
-                  (fbrs (xan-vc-eval-or-on-sts (cdr args) env (cdr sp) genv exp-k nil)))
+                  (fbrs (xan-vc-eval-or-on-ests (cdr args)
+                          (xan-vc-narrow-nonnull-ests (car args) nil (xan-vc-tag-env env (cdr sp) nil))
+                          genv exp-k nil)))
        (cons t (xan-append-fast (car sp) fbrs))))))
 
-;; Evaluate remaining value-position `and` operands across every truthy path state.
-(def xan-vc-eval-and-on-sts (args env sts genv exp-k acc)
-  (if (null sts)
+;; Evaluate remaining value-position `and` operands across every narrowed truthy (env . state) pair.
+(def xan-vc-eval-and-on-ests (args ests genv exp-k acc)
+  (if (null ests)
     (cons t (reverse acc))
-    (xan-let-ok ((r (xan-vc-eval-and args env (car sts) genv exp-k)))
-      (xan-vc-eval-and-on-sts args env (cdr sts) genv exp-k (xan-rev-append r acc)))))
+    (let ((es (car ests)))
+      (xan-let-ok ((r (xan-vc-eval-and args (car es) (cdr es) genv exp-k)))
+        (xan-vc-eval-and-on-ests args (cdr ests) genv exp-k (xan-rev-append r acc))))))
 
 ;; Symbolically evaluate short-circuiting value-position `(and ...)` returning the final operand or false on short-circuit.
 (def xan-vc-eval-and (args env st genv exp-k)
@@ -9129,7 +9170,9 @@
     ((null (cdr args)) (xan-vc-eval (car args) env st genv exp-k))
     (t
      (xan-let-ok ((cr (xan-vc-eval-cond (car args) env st genv))
-                  (tbrs (xan-vc-eval-and-on-sts (cdr args) env (car cr) genv exp-k nil))
+                  (tbrs (xan-vc-eval-and-on-ests (cdr args)
+                          (xan-vc-narrow-nonnull-ests (car args) t (xan-vc-tag-env env (car cr) nil))
+                          genv exp-k nil))
                   (fbrs (xan-vc-eval-on-sts nil env (cdr cr) genv exp-k nil)))
        (cons t (xan-append-fast tbrs fbrs))))))
 
@@ -9840,7 +9883,8 @@
                            (xan-ge-with-inline genv (xan-ge-idepth genv) ntctx))
                          (xan-ge-with-scope genv (xan-ge-idepth genv) inst-tp-bind)))
                (gs (xan-sig-param-guards sig))
-               (ret-guarded (not (xan-sig-ret-bare-tparam-p sig)))
+               (ret-guarded (and (not (xan-sig-ret-bare-tparam-p sig))
+                                 (not (xan-values-kind-p formal-ret-k))))
                ;; Any return type (or (values ...) slot) mentioning a type parameter has no concrete runtime guard (C6).
                (res-k (xan-unwrap-single-val (xan-mark-poly-ret-kind (at sig 10) raw-ret-k (at sig 8)))))
           (xan-let-ok ((tchk (xan-vc-check-arg-kinds aks pkinds fname))
@@ -9896,24 +9940,35 @@
                        (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
                          (xan-rev-append (xan-vc-sts-to-brs er rid res-k nil) acc))))))))))))))
 
-;; Allocate fresh symbolic variables for a function's parameters, assuming fix61 bounds on i64 and exact vlen on tuples;
-;; `bool` and `(? bool)` parameters are never canonicalized at entry, so they are bound as unvalidated (V-04/H2).
-(def xan-vc-alloc-params (pnames pkinds idx st env pids adt-ps bound-i64-p)
+;; Allocate fresh symbolic variables for a function's or lambda's parameters with per-param runtime-guard flags;
+;; unguarded (bare lambda) and bool/(? bool) parameters are bound as unvalidated (utd) without fix61/tuple assumptions.
+(def xan-vc-alloc-params-g (pnames pkinds pguards idx st env pids adt-ps bound-i64-p)
   (if (null pnames)
     (vec st env (reverse pids) (reverse adt-ps))
     (let* ((pn (car pnames))
            (pk (car pkinds))
+           (pg (if (pairp pguards) (car pguards) t))
+           (next-pgs (if (pairp pguards) (cdr pguards) nil))
            (ar (xan-st-alloc-fresh st (vec 'var (str pn) (xan-strip-utd pk))))
            (vid (car ar))
            (s1 (cond
-                 ((and bound-i64-p (eq pk 'int))
+                 ((and pg bound-i64-p (eq pk 'int))
                   (xan-st-assume-range (cdr ar) vid (xan-fx-min) (xan-fx-max)))
-                 ((xan-tuple-kind-p pk)
+                 ((and pg (xan-tuple-kind-p pk))
                   (xan-st-assume-tuple-len (cdr ar) vid pk))
                  (t (cdr ar))))
-           (nadt (if (and (pairp pk) (eq (car pk) 'data)) (cons (cons idx vid) adt-ps) adt-ps)))
-      (xan-vc-alloc-params (cdr pnames) (cdr pkinds) (fx+ idx 1) s1
-        (put env pn (cons vid (if (xan-bool-or-opt-bool-p pk) (xan-utd-kind pk) pk))) (cons vid pids) nadt bound-i64-p))))
+           (bk (cond
+                 ((not pg) (xan-utd-kind pk))
+                 ((xan-bool-or-opt-bool-p pk) (xan-utd-kind pk))
+                 (t pk)))
+           (nadt (if (and pg (pairp pk) (eq (car pk) 'data)) (cons (cons idx vid) adt-ps) adt-ps)))
+      (xan-vc-alloc-params-g (cdr pnames) (cdr pkinds) next-pgs (fx+ idx 1) s1
+        (put env pn (cons vid bk)) (cons vid pids) nadt bound-i64-p))))
+
+;; Allocate fresh symbolic variables for a function's parameters, assuming fix61 bounds on i64 and exact vlen on tuples;
+;; `bool` and `(? bool)` parameters are never canonicalized at entry, so they are bound as unvalidated (V-04/H2).
+(def xan-vc-alloc-params (pnames pkinds idx st env pids adt-ps bound-i64-p)
+  (xan-vc-alloc-params-g pnames pkinds nil idx st env pids adt-ps bound-i64-p))
 
 ;; Discharge return compatibility and fix61 bounds across all slots of a multi-value (values T1 ... TN) return.
 ;; Only guarded lambda `-> (values ...)` may promote `(utd . int)` via its runtime slot guard; unguarded `def -> (values ...)` rejects unvalidated slots.
@@ -9931,7 +9986,7 @@
           (cons nil (cat "Return values slot type mismatch in " nm ": expected " (str rk) ", got " (str ak))))
          ((and (xan-opt-kind-p rk) (eq (cdr rk) 'int) (xan-utd-p ak))
           (cons nil (cat "Unvalidated value cannot be returned as (? i64) in " nm)))
-         ((and (null guarded-ret-p) (xan-utd-p ak) (not (xan-bool-or-opt-bool-p rk)))
+         ((and (null guarded-ret-p) (xan-utd-p ak))
           (cons nil (cat "Unvalidated value cannot be returned in unguarded (values ...) slot in " nm)))
          (t
           (xan-let-ok ((s1 (cond
@@ -10500,7 +10555,8 @@
       (if (null k) (cons nil nil) (xan-typed-param-kinds-in (cdr ptypes) smap dmap tp-bind (cons k acc))))))
 
 ;; Build typed signatures table for all fully-typed pure defuns (reject partially-typed signatures and pure future types!)
-(def xan-try-build-tsig (d smap dmap recursion)
+;; Build a typed signature vector for a defun; when allow-eff-p is true, also builds signatures for typed !e functions.
+(def xan-try-build-tsig-core (d smap dmap recursion allow-eff-p)
   (let* ((nm (at d 0))
          (pnames (at d 1))
          (ptypes (at d 2))
@@ -10514,7 +10570,7 @@
          (has-c (or (not (null reqs)) (not (null ens)) (not (null decs))))
          (has-t (or (not (null ret-ty)) (xan-has-any-nonnull-p ptypes) (not (null fn-tps)) (not (null fn-eps)))))
     (cond
-      ((or (eq cap-mode 'effect) (not (or has-c has-t))) (cons t nil))
+      ((or (and (not allow-eff-p) (eq cap-mode 'effect)) (not (or has-c has-t))) (cons t nil))
       ((or (and (not (null ret-ty)) (xan-type-mentions-future-p ret-ty smap dmap (map)))
            (xan-type-list-mentions-future-p ptypes smap dmap (map)))
        (cons nil (cat "Verification error in " (str nm) ": future / (future T) is impure concurrency and fails closed in pure verification")))
@@ -10528,6 +10584,10 @@
              (cons t (vec pnames (cdr pkr) ret-k reqs ens decs
                        (or (eq kind 'self) (eq kind 'mutual)) (eq kind 'mutual)
                        fn-tps ptypes ret-ty)))))))))
+
+;; Build a typed signature vector for a pure defun, skipping effectful and untyped functions.
+(def xan-try-build-tsig (d smap dmap recursion)
+  (xan-try-build-tsig-core d smap dmap recursion nil))
 
 ;; Build the verified typed-signature table for all fully-typed pure defuns, rejecting partially-typed signatures.
 (def xan-build-tsigs (defuns smap dmap recursion tsigs)
@@ -10695,7 +10755,7 @@
          (xan-mnorm-cont (cons t (reverse done)) (cdr kstk))
          (xan-mnorm-eval (car todo) (cons (vec done (cdr todo)) (cdr kstk))))))))
 
-;; Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap)) | (cons nil err)
+;; Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 (def xan-prepare-forms (raw-forms)
   (xan-let-ok ((nforms (xan-mnorm-eval (xan-norm-struct-forms raw-forms nil) nil))
                (flat (xan-flatten-modules nforms))
@@ -10713,7 +10773,7 @@
                (recursion (xan-cg-scan-typed defuns cg (map))))
           (xan-let-ok ((tsigs (xan-build-tsigs defuns smap dmap recursion (map))))
             (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg
-                      (xan-build-sopmap snames smap (map)) recursion tmap norm-amap))))))))
+                      (xan-build-sopmap snames smap (map)) recursion tmap norm-amap allowed effects))))))))
 
 ;; Master Verification Entrypoint for parsed AST forms
 ;; Returns (cons t (vec defun-cnt spec-cnt law-cnt vc-cnt cert-cnt)) | (cons nil err-msg)
@@ -10758,9 +10818,91 @@
          (t expr))))
     (t expr)))
 
-;; Verify each optimized exit branch matches an original exit branch's type (an unvalidated result is re-checked by
-;; the return guard), fix61 range, and certified value equality.
-(def xan-vc-check-equiv-brs2 (id1 k1 brs2 ret-k smap dmap nm poly-ok vc-acc cert-acc)
+;; Bind pnames2 into env2 using the exact symbolic (vid . kind) entries allocated for pnames1 in env1.
+(def xan-vc-bind-alpha-params (pnames1 pnames2 env1 env2)
+  (if (or (null pnames1) (null pnames2))
+    env2
+    (xan-vc-bind-alpha-params (cdr pnames1) (cdr pnames2) env1
+      (put env2 (car pnames2) (get env1 (car pnames1))))))
+
+;; Prove pointwise value equality across matching element/slot lists of (values ...) or (tuple ...) terms.
+(def xan-vc-prove-val-eq-list (st ids1 ks1 ids2 ks2 g-eq smap dmap nm lam-depth)
+  (cond
+    ((and (null ids1) (null ids2)) (cons t st))
+    ((or (null ids1) (null ids2) (null ks1) (null ks2))
+     (cons nil (cat "Equivalence failed in " (str nm) ": compound value arity mismatch")))
+    (t
+     (xan-let-ok ((s1 (xan-vc-prove-val-eq st (car ids1) (car ks1) (car ids2) (car ks2) g-eq smap dmap nm nil lam-depth)))
+       (xan-vc-prove-val-eq-list s1 (cdr ids1) (cdr ks1) (cdr ids2) (cdr ks2) g-eq smap dmap nm lam-depth)))))
+
+;; Prove certified semantic equality between two symbolic values (ints via LIA/poly, values/tuples componentwise, pure lambdas extensionally, decidable kinds via CC).
+(def xan-vc-prove-val-eq (st id1 k1 id2 k2 g-eq smap dmap nm poly-ok lam-depth)
+  (let ((sk1 (xan-unwrap-single-val (xan-strip-utd k1)))
+        (sk2 (xan-unwrap-single-val (xan-strip-utd k2))))
+    (cond
+      ((and (eq sk1 'int) (eq sk2 'int))
+       (let ((eqr (xan-vc-prove-int-eq st id1 id2 (cat "opt equivalence in " (str nm)))))
+         (cond
+           ((car eqr) eqr)
+           (poly-ok (cons t (xan-st-bump-vc st 1 1)))
+           (t eqr))))
+      ((fx= id1 id2)
+       (cons t (xan-st-bump-vc st 1 1)))
+      ((or (and (xan-values-kind-p sk1) (xan-values-kind-p sk2))
+           (and (xan-tuple-kind-p sk1) (xan-tuple-kind-p sk2)))
+       (let ((tag (if (xan-values-kind-p sk1) 'values 'tuple))
+             (d1 (get (at st 1) id1))
+             (d2 (get (at st 1) id2)))
+         (cond
+           ((and (eq (at d1 0) 'app) (eq (at d1 1) tag)
+                 (eq (at d2 0) 'app) (eq (at d2 1) tag)
+                 (fx= (xan-proper-list-len (at d1 2)) (xan-proper-list-len (at d2 2))))
+            (xan-vc-prove-val-eq-list st (at d1 2) (cdr sk1) (at d2 2) (cdr sk2) g-eq smap dmap nm lam-depth))
+           ((xan-kind-decidable-eq-p sk1 smap dmap (map))
+            (let ((dr (xan-st-check-dead (xan-st-add-tne st id1 id2))))
+              (cond
+                ((eq (car dr) 'dead) (cons t (xan-st-bump-vc st 1 1)))
+                ((eq (car dr) 'kernel-err) (cons nil (cdr dr)))
+                (t (cons nil (cat "Equivalence failed in " (str nm) ": could not prove optimized value equals original"))))))
+           (t (cons nil (cat "Equivalence failed in " (str nm) ": unmodeled float/opaque equivalence"))))))
+      ((and (pairp sk1) (eq (car sk1) 'fn) (pairp sk2) (eq (car sk2) 'fn) (fx< lam-depth 4))
+       (let ((d1 (get (at st 1) id1))
+             (d2 (get (at st 1) id2)))
+         (if (not (and (eq (at d1 0) 'var) (fx>= (len d1) 4)
+                       (eq (at d2 0) 'var) (fx>= (len d2) 4)))
+           (cons nil (cat "Equivalence failed in " (str nm) ": unmodeled opaque function equivalence"))
+           (let* ((l1 (at d1 3)) (l2 (at d2 3))
+                  (pnames1 (at l1 0)) (pkinds1 (at l1 1)) (pguards1 (at l1 2))
+                  (has-ret1 (at l1 3)) (final-rk1 (at l1 4)) (body1 (at l1 5)) (env1 (at l1 6))
+                  (pnames2 (at l2 0)) (pkinds2 (at l2 1)) (pguards2 (at l2 2))
+                  (has-ret2 (at l2 3)) (final-rk2 (at l2 4)) (body2 (at l2 5)) (env2 (at l2 6)))
+             (if (not (and (fx= (xan-proper-list-len pnames1) (xan-proper-list-len pnames2))
+                           (equal pkinds1 pkinds2)
+                           (equal pguards1 pguards2)
+                           (eq has-ret1 has-ret2)
+                           (equal final-rk1 final-rk2)))
+               (cons nil (cat "Equivalence failed in " (str nm) ": lambda signature or guard mismatch"))
+               (let* ((st-in (xan-st-with-counts st 0 0))
+                      (pv (xan-vc-alloc-params-g pnames1 pkinds1 pguards1 0 st-in env1 nil nil t))
+                      (st-l (at pv 0))
+                      (lam-env1 (at pv 1))
+                      (lam-env2 (xan-vc-bind-alpha-params pnames1 pnames2 lam-env1 env2))
+                      (g-lam (xan-ge-for-lambda g-eq)))
+                 (xan-let-ok ((brs1 (xan-vc-eval-progn body1 lam-env1 st-l g-lam final-rk1))
+                              (er (xan-vc-check-equiv-brs1 brs1 body2 lam-env2 g-lam final-rk1 has-ret1 smap dmap
+                                    (cat "lambda in " (str nm)) nil (fx+ lam-depth 1) 0 0)))
+                   (cons t (xan-st-bump-vc st (fx+ (car er) 1) (fx+ (cdr er) 1))))))))))
+      ((xan-kind-decidable-eq-p sk1 smap dmap (map))
+       (let ((dr (xan-st-check-dead (xan-st-add-tne st id1 id2))))
+         (cond
+           ((eq (car dr) 'dead) (cons t (xan-st-bump-vc st 1 1)))
+           ((eq (car dr) 'kernel-err) (cons nil (cdr dr)))
+           (t (cons nil (cat "Equivalence failed in " (str nm) ": could not prove optimized value equals original"))))))
+      (t
+       (cons nil (cat "Equivalence failed in " (str nm) ": unmodeled float/opaque equivalence"))))))
+
+;; Verify each optimized exit branch matches an original exit branch's type, fix61 range, and certified value equality.
+(def xan-vc-check-equiv-brs2 (id1 k1 brs2 g-eq ret-k ret-guarded-p smap dmap nm poly-ok lam-depth vc-acc cert-acc)
   (if (null brs2)
     (cons t (cons vc-acc cert-acc))
     (let* ((b2 (car brs2))
@@ -10773,55 +10915,33 @@
                        (xan-kind-compat-p (xan-strip-utd k2) (xan-strip-utd k1)))))
          (cons nil (cat "Equivalence failed in " (str nm) ": optimized branch type mismatch")))
         (t
-         (xan-let-ok ((st2b (xan-vc-check-ret-value id2 k2 ret-k (not (xan-values-kind-p ret-k)) st2 (cat "opt " (str nm)))))
-           (cond
-             ((eq (xan-strip-utd k1) 'int)
-              (let ((eqr (xan-vc-prove-int-eq st2b id1 id2 (cat "opt equivalence in " (str nm)))))
-                (cond
-                  ((car eqr)
-                   (let ((sf (cdr eqr)))
-                     (xan-vc-check-equiv-brs2 id1 k1 (cdr brs2) ret-k smap dmap nm poly-ok
-                       (fx+ vc-acc (at sf 6)) (fx+ cert-acc (at sf 7)))))
-                  (poly-ok
-                   (xan-vc-check-equiv-brs2 id1 k1 (cdr brs2) ret-k smap dmap nm poly-ok
-                     (fx+ vc-acc (fx+ (at st2b 6) 1)) (fx+ cert-acc (fx+ (at st2b 7) 1))))
-                  (t eqr))))
-             ((fx= id1 id2)
-              (xan-vc-check-equiv-brs2 id1 k1 (cdr brs2) ret-k smap dmap nm poly-ok
-                (fx+ vc-acc (fx+ (at st2b 6) 1)) (fx+ cert-acc (fx+ (at st2b 7) 1))))
-             ((xan-kind-decidable-eq-p (xan-strip-utd k1) smap dmap (map))
-              (let ((dr (xan-st-check-dead (xan-st-add-tne st2b id1 id2))))
-                (cond
-                  ((eq (car dr) 'dead)
-                   (xan-vc-check-equiv-brs2 id1 k1 (cdr brs2) ret-k smap dmap nm poly-ok
-                     (fx+ vc-acc (fx+ (at st2b 6) 1)) (fx+ cert-acc (fx+ (at st2b 7) 1))))
-                  ((eq (car dr) 'kernel-err) (cons nil (cdr dr)))
-                  (t (cons nil (cat "Equivalence failed in " (str nm) ": could not prove optimized value equals original"))))))
-             (t
-              (cons nil (cat "Equivalence failed in " (str nm) ": unmodeled float/opaque equivalence"))))))))))
+         (xan-let-ok ((st2b (xan-vc-check-ret-value id2 k2 ret-k ret-guarded-p st2 (cat "opt " (str nm))))
+                      (sf (xan-vc-prove-val-eq st2b id1 k1 id2 k2 g-eq smap dmap nm poly-ok lam-depth)))
+           (xan-vc-check-equiv-brs2 id1 k1 (cdr brs2) g-eq ret-k ret-guarded-p smap dmap nm poly-ok lam-depth
+             (fx+ vc-acc (at sf 6)) (fx+ cert-acc (at sf 7)))))))))
 
 ;; For each original exit branch, symbolically run the optimized body in the same path state and prove value equality.
-(def xan-vc-check-equiv-brs1 (brs1 body2 env0 g-eq ret-k smap dmap nm poly-ok vc-acc cert-acc)
+(def xan-vc-check-equiv-brs1 (brs1 body2 env0 g-eq ret-k ret-guarded-p smap dmap nm poly-ok lam-depth vc-acc cert-acc)
   (if (null brs1)
     (cons t (cons vc-acc cert-acc))
     (let* ((b1 (car brs1))
            (id1 (at b1 0)) (k1 (at b1 1)) (st1 (at b1 2)))
-      (xan-let-ok ((rrng (xan-vc-check-ret-value id1 k1 ret-k (not (xan-values-kind-p ret-k)) st1 (cat "orig " (str nm))))
+      (xan-let-ok ((rrng (xan-vc-check-ret-value id1 k1 ret-k ret-guarded-p st1 (cat "orig " (str nm))))
                    (br2 (xan-vc-eval-progn body2 env0 rrng g-eq ret-k))
-                   (er (xan-vc-check-equiv-brs2 id1 k1 br2 ret-k smap dmap nm poly-ok 0 0)))
-        (xan-vc-check-equiv-brs1 (cdr brs1) body2 env0 g-eq ret-k smap dmap nm poly-ok
+                   (er (xan-vc-check-equiv-brs2 id1 k1 br2 g-eq ret-k ret-guarded-p smap dmap nm poly-ok lam-depth 0 0)))
+        (xan-vc-check-equiv-brs1 (cdr brs1) body2 env0 g-eq ret-k ret-guarded-p smap dmap nm poly-ok lam-depth
           (fx+ vc-acc (car er)) (fx+ cert-acc (cdr er)))))))
 
 ;; Prove behavioral equivalence between original and optimized function bodies across every narrowed requires entry pair.
-(def xan-vc-prove-equiv-on-sts (body1 body2 req-ests g-eq ret-k smap dmap nm poly-ok vc-acc cert-acc)
+(def xan-vc-prove-equiv-on-sts (body1 body2 req-ests g-eq ret-k ret-guarded-p smap dmap nm poly-ok vc-acc cert-acc)
   (if (null req-ests)
     (cons t (cons vc-acc cert-acc))
     (let* ((es (car req-ests))
            (env1 (car es))
            (st1 (cdr es)))
       (xan-let-ok ((br1 (xan-vc-eval-progn body1 env1 st1 g-eq ret-k))
-                   (er (xan-vc-check-equiv-brs1 br1 body2 env1 g-eq ret-k smap dmap nm poly-ok 0 0)))
-        (xan-vc-prove-equiv-on-sts body1 body2 (cdr req-ests) g-eq ret-k smap dmap nm poly-ok
+                   (er (xan-vc-check-equiv-brs1 br1 body2 env1 g-eq ret-k ret-guarded-p smap dmap nm poly-ok 0 0 0)))
+        (xan-vc-prove-equiv-on-sts body1 body2 (cdr req-ests) g-eq ret-k ret-guarded-p smap dmap nm poly-ok
           (fx+ vc-acc (car er)) (fx+ cert-acc (cdr er)))))))
 
 ;; Set up shared symbolic parameters and deterministic uninterpreted callees to prove one rewritten defun equivalent.
@@ -10830,6 +10950,7 @@
          (pnames (at sig 0))
          (pkinds (at sig 1))
          (ret-k (at sig 2))
+         (ret-guarded-p (not (xan-values-kind-p ret-k)))
          (reqs (at sig 3))
          (body1 (at d1 9))
          (body2 (at d2 9))
@@ -10853,7 +10974,37 @@
     (xan-let-ok ((req-ests (xan-vc-assume-preds-ests reqs (list (cons env0 st1)) g-ct)))
       (if (null req-ests)
         (cons nil (cat "Equivalence error in " (str nm) ": requires precondition is unsatisfiable"))
-        (xan-vc-prove-equiv-on-sts body1 body2 req-ests g-eq ret-k smap dmap nm poly-ok 0 0)))))
+        (xan-vc-prove-equiv-on-sts body1 body2 req-ests g-eq ret-k ret-guarded-p smap dmap nm poly-ok 0 0)))))
+
+;; Verify and prove equivalence for a modified effect-polymorphic (!e) function whose original and optimized bodies are both pure.
+(def xan-vc-prove-pure-eff-poly-equiv (d1 d2 p1 p2)
+  (let* ((nm (at d1 0))
+         (smap (at p1 0)) (dmap (at p1 1)) (vmap (at p1 2))
+         (fnmap1 (at p1 4)) (tsigs1 (at p1 6)) (cg1 (at p1 7))
+         (sopmap (at p1 8)) (rec1 (at p1 9)) (tmap (at p1 10))
+         (norm-amap (at p1 11)) (allowed1 (at p1 12)) (effects1 (at p1 13))
+         (fnmap2 (at p2 4)) (tsigs2 (at p2 6)) (cg2 (at p2 7))
+         (tmap2 (at p2 10)) (norm-amap2 (at p2 11))
+         (allowed2 (at p2 12)) (effects2 (at p2 13))
+         (bnd (xan-mod-bind-syms (at d1 1) (map)))
+         (tp-set (xan-mod-bind-syms (at d1 10) (map)))
+         (ep-set (xan-mod-bind-syms (at d1 11) (map)))
+         (tctx (vec tmap norm-amap tp-set ep-set))
+         (tctx2 (vec tmap2 norm-amap2 tp-set ep-set))
+         (name (str nm)))
+    (if (null (at d1 11))
+      (cons nil (cat "Equivalence failed in " name ": cannot prove equivalence of modified effectful function"))
+      (xan-let-ok ((sig (xan-try-build-tsig-core d1 smap dmap rec1 t)))
+        (if (null sig)
+          (cons nil (cat "Equivalence failed in " name ": cannot prove equivalence of modified untyped effectful function"))
+          (xan-let-ok ((_a1r (if (null (at d1 6)) (cons t nil) (xan-audit-expr-list (at d1 6) bnd (cat "requires of " name) allowed1 effects1 dmap smap vmap tctx)))
+                       (_a1e (if (null (at d1 7)) (cons t nil) (xan-audit-expr-list (at d1 7) (put bnd 'result t) (cat "ensures of " name) allowed1 effects1 dmap smap vmap tctx)))
+                       (_a1d (if (null (at d1 8)) (cons t nil) (xan-audit-expr-list (at d1 8) bnd (cat "decreases of " name) allowed1 effects1 dmap smap vmap tctx)))
+                       (_a1b (xan-audit-expr-list (at d1 9) bnd name allowed1 effects1 dmap smap vmap tctx))
+                       (_a2b (xan-audit-expr-list (at d2 9) bnd (cat "opt " name) allowed2 effects2 dmap smap vmap tctx2))
+                       (_v1 (xan-vc-verify-typed-defun d1 sig smap dmap vmap fnmap1 tsigs1 cg1 sopmap tmap norm-amap))
+                       (_v2 (xan-vc-verify-typed-defun d2 sig smap dmap vmap fnmap2 tsigs2 cg2 sopmap tmap2 norm-amap2)))
+            (xan-vc-prove-defun-equiv d1 d2 sig smap dmap vmap fnmap1 tsigs1 cg1 sopmap tmap norm-amap)))))))
 
 ;; Verify that a function's name, parameters, types, capabilities, and contracts are unchanged by optimization.
 (def xan-defun-sig-equal-p (d1 d2)
@@ -10886,7 +11037,11 @@
                (tsigs2 (at p2 6)))
            (cond
              ((eq (at d1 4) 'effect)
-              (cons nil (cat "Equivalence failed in " (str nm) ": cannot prove equivalence of modified effectful function")))
+              (xan-let-ok ((eqr (xan-vc-prove-pure-eff-poly-equiv d1 d2 p1 p2)))
+                (xan-verify-opt-equiv-defuns (cdr ds1) (cdr ds2) p1 p2
+                  (fx+ rw-cnt 1)
+                  (fx+ vc-acc (car eqr))
+                  (fx+ cert-acc (cdr eqr)))))
              ((not (and (has tsigs1 nm) (has tsigs2 nm)))
               (cons nil (cat "Equivalence failed in " (str nm) ": cannot prove equivalence of modified untyped function")))
              (t
@@ -10924,6 +11079,8 @@
          (cons nil "Equivalence failed: data definitions differ between original and optimized"))
         ((not (equal (at p1 5) (at p2 5)))
          (cons nil "Equivalence failed: law definitions differ between original and optimized"))
+        ((not (and (equal (at p1 10) (at p2 10)) (equal (at p1 11) (at p2 11))))
+         (cons nil "Equivalence failed: type alias definitions differ between original and optimized"))
         ((not (fx= (xan-proper-list-len ds1) (xan-proper-list-len ds2)))
          (cons nil "Equivalence failed: defun count differs between original and optimized"))
         (t
@@ -12554,8 +12711,94 @@
         ((null (car ok-r)) (cat "valid typed-let suite failed: " (str (cdr ok-r))))
         (t (cdr bad-r))))))
 
-;; Execute all 16 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
-;; CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6 soundness, typed let bindings).
+;; Verify Wave-8 verifier bug fixes: unguarded def (values ...), bare lambda params, unannotated lambda returns,
+;; effectful typed-let auditing, T7 --equiv-orig (values/tuple/fn/!e), and (? T) cond/and/or narrowing.
+(def xan-st-w8-bug-fixes () (!io !try)
+  (let* ((ok-src
+           (cat
+             ;; BUG-VER-1: valid def -> (values ...) with validated/fix61 slots and guarded lambda -> (values ...)
+             "(def good-1v ((x i64)) -> (values i64) (requires (< x 100)) (values (+ x 1)))\n"
+             "(def good-mv ((x i64)) -> (values i64 str) (values x \"ok\"))\n"
+             "(def good-lam-mv ((v (vec i64))) -> (fn () (values i64 i64)) (lambda () -> (values i64 i64) (values (vec-get-or v 0 0) 0)))\n"
+             ;; BUG-VER-2: explicitly typed lambda param still verifies
+             "(def mk-typed () -> (fn (i64) i64) (lambda ((x i64)) -> i64 (if (> x 1152921504606846975) (/ 1 0) (fx+ x 0))))\n"
+             ;; BUG-VER-3: unannotated lambda returning validated value still verifies
+             "(def mk-valid-unann () -> (fn (i64) i64) (lambda ((x i64)) (fx+ x 0)))\n"
+             ;; BUG-VER-4: effectful typed let shadowing lambda still audits cleanly
+             "(def eff-shadow () -> i64 !io (let (((lambda (fn (i64) i64)) (lambda ((z i64)) -> i64 z))) (lambda 2)))\n"
+             ;; BUG-VER-6: (? T) cond fallthrough, value-position and/or narrowing, cond-position or narrowing
+             "(def f-cond-opt ((x i64)) -> (? i64) (cond ((> x 0) x)))\n"
+             "(def f-and-val ((x (? i64))) -> bool (and (not (null x)) (> x 0)))\n"
+             "(def f-or-val ((x (? i64))) -> bool (or (null x) (> x 0)))\n"
+             "(def f-or-cond ((x (? i64))) -> i64 (if (or (null x) (> x 0)) 1 0))\n"
+             "(def f-or-else ((x (? i64)) (y (? i64))) -> i64 (if (or (null x) (null y)) 0 (if (and (< x 100) (< y 100) (> x -100) (> y -100)) (+ x y) 0)))\n"))
+         (ok-r (xan-verify-source ok-src))
+         (bad-srcs
+           (list
+             ;; BUG-VER-1: unguarded def -> (values ...) must reject unvalidated (utd) slots and never fabricate fix61
+             "(def prove-false-1v ((v (vec i64))) -> (values i64) (ensures (<= result 1152921504606846975)) (values (vec-get-or v 0 0)))"
+             "(def rec-mv ((n i64) (v (vec i64))) -> (values i64 i64) (requires (>= n 0)) (decreases n) (if (= n 0) (values (vec-get-or v 0 0) 0) (rec-mv (- n 1) v)))"
+             "(def bad-def-mv ((v (vec i64))) -> (values i64 str) (values (vec-get-or v 0 0) \"ok\"))"
+             ;; BUG-VER-2: bare lambda params have no runtime entry guard
+             "(def mk-bad () -> (fn (i64) i64) (lambda (x) -> i64 (if (> x 1152921504606846975) (/ 1 0) (fx+ x 0))))"
+             "(def mk-bad-fx () -> (fn (i64) i64) (lambda (x) -> i64 (fx+ x 0)))"
+             "(def mk-bad-tup () -> (fn ((tuple i64 str)) i64) (lambda (tp) -> i64 (if (= (vec-len tp) 2) 0 (/ 1 0))))"
+             ;; BUG-VER-3: unannotated lambda return has no runtime return guard
+             "(def mk-bad-ret ((v (vec i64))) -> (fn () i64) (lambda () (vec-get-or v 0 0)))"
+             "(def mk-bad-ret-mv ((v (vec i64))) -> (fn () (values i64 i64)) (lambda () (values (vec-get-or v 0 0) 0)))"
+             ;; BUG-VER-4: effectful typed let RHS must be audited
+             "(def eff-bad () -> i64 !io (let (((x i64) (lambda ((v !vec)) -> !vec v))) 0))"
+             "(def eff-bad-star () -> i64 !io (let* (((x i64) 1) ((y i64) (lambda ((v !vec)) -> i64 0))) 0))"
+             ;; BUG-VER-6: unsound narrowing on (? bool) or shadowed null must still be rejected
+             "(def bad-opt-bool ((b (? bool))) -> bool (and (not (null b)) (equal b t)))"
+             "(def bad-shadow-null ((x (? i64))) -> bool (let ((null (lambda ((z (? i64))) -> bool nil))) (and (not (null x)) (> x 0))))"
+             "(def bad-or-bool ((b (? bool))) -> bool (or (null b) (equal b t)))"))
+         (bad-r (xan-st-all-rejected bad-srcs 0))
+         ;; BUG-VER-5: --equiv-orig for (values ...), (tuple ...), (fn ...), and pure !e functions (valid + invalid)
+         (eq1 (xan-verify-opt-equiv
+                "(def f-val ((n i64)) -> (values i64 str) (values (fx+ n 0) \"ok\"))\n(def f-tup ((n i64)) -> (tuple i64 str) (vec (fx+ n 0) \"ok\"))"
+                "(def f-val ((n i64)) -> (values i64 str) (values n \"ok\"))\n(def f-tup ((n i64)) -> (tuple i64 str) (vec n \"ok\"))"))
+         (eq2 (xan-verify-opt-equiv
+                "(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ n 0)))"
+                "(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 n))"))
+         (eq3 (xan-verify-opt-equiv
+                "(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 0))"
+                "(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e n)"))
+         (eq-bad1 (xan-verify-opt-equiv
+                    "(def f-val ((n i64)) -> (values i64 str) (values (fx+ n 0) \"ok\"))"
+                    "(def f-val ((n i64)) -> (values i64 str) (values (fx+ n 1) \"ok\"))"))
+         (eq-bad2 (xan-verify-opt-equiv
+                    "(def f-tup ((n i64)) -> (tuple i64 str) (vec (fx+ n 0) \"ok\"))"
+                    "(def f-tup ((n i64)) -> (tuple i64 str) (vec n \"bad\"))"))
+         (eq-bad3 (xan-verify-opt-equiv
+                    "(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ n 0)))"
+                    "(def lam-f ((n i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ n 1)))"))
+         (eq-bad4 (xan-verify-opt-equiv
+                    "(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 0))"
+                    "(def (eff-f !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (fx+ n 1))"))
+         (eq-bad5 (xan-verify-opt-equiv
+                    "(def (eff-imp !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (funcall g (fx+ n 0)))"
+                    "(def (eff-imp !e) ((g (fn (i64) i64 !e)) (n i64)) -> i64 !e (funcall g n))"))
+         (eq-bad6 (xan-verify-opt-equiv
+                    "(type Foo i64)\n(def (f !e) ((n i64)) -> (fn (i64) i64) !e (lambda ((x Foo)) -> i64 0))"
+                    "(type Foo any)\n(def (f !e) ((n i64)) -> (fn (i64) i64) !e (lambda ((x Foo)) -> i64 (if (> x 1152921504606846975) (/ 1 0) 0)))"))
+         (eq-ok (and (car eq1) (car eq2) (car eq3)
+                     (null (car eq-bad1)) (null (car eq-bad2)) (null (car eq-bad3))
+                     (null (car eq-bad4)) (null (car eq-bad5)) (null (car eq-bad6))))
+         (ok (and (car ok-r) (car bad-r) eq-ok)))
+    (xan-st-report "w8-bug-fixes" ok
+      (cond
+        (ok (cat "positive=ok rejected=" (str (cdr bad-r)) "/" (str (xan-proper-list-len bad-srcs))
+                 " equiv_valid=3/3 equiv_bad_rejected=6/6"))
+        ((null (car ok-r)) (cat "positive suite failed: " (str (cdr ok-r))))
+        ((null (car bad-r)) (cdr bad-r))
+        ((null (car eq1)) (cat "eq1 failed: " (str (cdr eq1))))
+        ((null (car eq2)) (cat "eq2 failed: " (str (cdr eq2))))
+        ((null (car eq3)) (cat "eq3 failed: " (str (cdr eq3))))
+        (t "an invalid T7 equivalence was unexpectedly accepted")))))
+
+;; Execute all 17 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
+;; CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6 soundness, typed let bindings, W8 fixes).
 (def xan-run-self-test () (!io !try)
   (let* ((t0 (sys-time-ns))
          (p1 (xan-st-kernel-forgeries))
@@ -12574,7 +12817,8 @@
          (p14 (xan-st-t7-types))
          (p15 (xan-st-r6-soundness-and-regressions))
          (p16 (xan-st-typed-lets))
-         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16))
+         (p17 (xan-st-w8-bug-fixes))
+         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17))
          (ms (xan-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat (if ok "SELF-TEST ALL PASSED in " "SELF-TEST FAILED in ") ms " ms"))

@@ -1485,7 +1485,7 @@ func xafVerifyLeanOracle(cfg XafzCfg, td string, caseId string, lp string, nativ
 			hasFuel := xafContains(lsrc, "def fuzz_main (fuel : Nat)")
 			hasCase := xafContains(lsrc, "aCaseHit")
 			hasFhelp := xafContains(lsrc, "def f_help")
-			caseLem := func() any { if alTruthy(hasCase) { return alCat("\nprivate theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n", "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n", "      match sc with\n", "      | .int k => FuzzCheck.aBool (decide (k = y))\n", "      | _ => FuzzCheck.AVal.nil := by\n", "  cases sc <;> simp [FuzzCheck.aCaseHit, FuzzCheck.aValEq, FuzzCheck.aBool]\n") }; return "" }()
+			caseLem := func() any { if alTruthy(hasCase) { return alCat("\n-- Mirrors the hardened `aCaseHit` fold: a NaN or data-tag/int comparison against the key is\n", "-- kernel-opaque, and only a decided comparison collapses to a boolean hit.\n", "private theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n", "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n", "      (if FuzzCheck.aHasNaN sc || FuzzCheck.aHasDataTagIntCmp sc (FuzzCheck.AVal.int y) then\n", "         FuzzCheck.aUnmodelled \"case-opaque\" (FuzzCheck.AVal.pair sc (FuzzCheck.AVal.int y))\n", "       else FuzzCheck.aBool (FuzzCheck.aValEq sc (FuzzCheck.AVal.int y))) := by\n", "  simp [FuzzCheck.aCaseHit, FuzzCheck.aBool]\n") }; return "" }()
 			simpArgs := func() any { if alTruthy(hasFhelp) { return "FuzzCheck.fuzz_main, FuzzCheck.f_help, aCaseHit_int" }; return "FuzzCheck.fuzz_main, aCaseHit_int" }()
 			tactic := func() any { if alTruthy(hasCase) { return alCat("by\n  first\n  | decide\n  | (simp only [", simpArgs, "]; decide)") }; return "by decide" }()
 			lhs := func() any {
@@ -1498,7 +1498,7 @@ func xafVerifyLeanOracle(cfg XafzCfg, td string, caseId string, lp string, nativ
 				}
 			}()
 			rhs := func() any { if alTruthy(hasTyped) { return lint }; return alCat(".int ", lint) }()
-			thm := alCat(caseLem, "\n-- Differential fuzz oracle\n", "theorem oracle_match : ", lhs, " = ", rhs, " := ", tactic, "\n", "#print axioms oracle_match\n")
+			thm := alCat(caseLem, "\n-- Differential fuzz oracle\n", "set_option linter.unusedSimpArgs false in\n", "theorem oracle_match : ", lhs, " = ", rhs, " := ", tactic, "\n", "#print axioms oracle_match\n")
 			fullLean := alCat(lsrc, thm)
 			if alTruthy(xafContains(fullLean, "sorry")) {
 				return alCat(caseId, " generated Lean file contains sorry")
