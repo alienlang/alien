@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 669 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 670 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -732,6 +732,27 @@ func xaAirRaSortBy[A any](xs []A, lt XaAirRaCmp[A]) []A {
 	}
 }
 
+// Merge intervals by (start, vreg ID), keeping the left run first on exact ties. This is the hot merge
+// path; avoid dispatching a comparator closure for each pair of interval heads.
+// local
+func xaAirRaIvsortMerge(a []any, b []any, acc []any) []any {
+	if (a == nil) {
+		return xaRevPrepend(acc, b)
+	} else if (b == nil) {
+		return xaRevPrepend(acc, a)
+	} else {
+		av := alHead(a)
+		bv := alHead(b)
+		ap := alVecRef(av, 2)
+		bp := alVecRef(bv, 2)
+		if ((bp < ap) || ((bp == ap) && (alVecRef(bv, 0) < alVecRef(av, 0)))) {
+			return xaAirRaIvsortMerge(a, alTail(b), alCons(bv, acc))
+		} else {
+			return xaAirRaIvsortMerge(alTail(a), b, alCons(av, acc))
+		}
+	}
+}
+
 // Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
 func xaAirRaMsortPass(runs []any, cmpKind any, acc []any) []any {
 	if (runs == nil) {
@@ -739,11 +760,11 @@ func xaAirRaMsortPass(runs []any, cmpKind any, acc []any) []any {
 	} else if (alTail(runs) == nil) {
 		return reverse(alCons(alHead(runs), acc))
 	} else {
-		return xaAirRaMsortPass(
-			alTail(alTail(runs)),
-			cmpKind,
-			alCons(xaAirRaMsortMerge(alHead(runs), alHead(alTail(runs)), cmpKind, nil), acc),
-		)
+		a := alHead(runs)
+		tail := alTail(runs)
+		b := alHead(tail)
+		ab := func() any { if alEq(cmpKind, alSym("iv-start")) { return xaAirRaIvsortMerge(a, b, nil) }; return xaAirRaMsortMerge(a, b, cmpKind, nil) }()
+		return xaAirRaMsortPass(alTail(tail), cmpKind, alCons(ab, acc))
 	}
 }
 
@@ -765,7 +786,7 @@ func xaAirRaSort(xs []any, cmpKind any) []any {
 	} else if alEq(cmpKind, alSym("int")) {
 		return xaAirRaSortBy(xs, xaAirRaCmpIntLt)
 	} else if alEq(cmpKind, alSym("iv-start")) {
-		return xaAirRaSortBy(xs, xaAirRaCmpIvStartLt)
+		return xaAirRaMsortOuter(xaAirRaNatRuns(xs, xaAirRaCmpIvStartLt, nil), cmpKind)
 	} else if alEq(cmpKind, alSym("pair-car-int")) {
 		return xaAirRaSortBy(xs, xaAirRaCmpPairCarLt)
 	} else if alEq(cmpKind, alSym("str")) {
@@ -5619,90 +5640,72 @@ func xaAirRaLmKeys(lm any) any {
 	}
 }
 
-// Backward walk over one block's instructions from minsts[i] (`phase` 0: the def operands `ops` of minsts[i] at `ipos`,
-// 1: its use operands) with hybrid block-local runs `lm` (count `nlm`) and segments `lout`. Returns `(vec rng lm nlm lout)`.
-func xaAirRaRnglInsts(minsts any, i any, bs any, phase any, ops any, ipos any, rng any, lm any, nlm any, lout any) any {
-	if pairp(ops) {
-		if (phase == 0) {
-			d := alHead(ops)
-			vid := xaAirRaOpndVid(d)
-			p := func() any { if alEq(xaAirRaOpndCon(d), alSym("early")) { return ipos }; return alWrap((ipos + 1)) }()
-			h := func() any { if (nlm == 0) { return nil }; return xaAirRaLmGet(lm, vid) }()
-			if (h == nil) {
-				return xaAirRaRnglInsts(
-					minsts,
-					i,
-					bs,
-					0,
-					alTail(ops),
-					ipos,
-					xaAirRaRngClose(vid, p, p, rng),
-					lm,
-					nlm,
-					lout,
-				)
+// Backward walk over one block, closing defs before opening uses at each instruction. Keep both
+// operand cursors to load each MIR instruction once. `i` counts instructions not yet loaded.
+func xaAirRaRnglInsts(minsts any, i any, defs any, uses any, ipos any, rng any, lm any, nlm any, lout any) any {
+	if pairp(defs) {
+		d := alHead(defs)
+		vid := xaAirRaOpndVid(d)
+		p := func() any { if alEq(xaAirRaOpndCon(d), alSym("early")) { return ipos }; return alWrap((ipos + 1)) }()
+		h := func() any { if (nlm == 0) { return nil }; return xaAirRaLmGet(lm, vid) }()
+		if (h == nil) {
+			return xaAirRaRnglInsts(
+				minsts,
+				i,
+				alTail(defs),
+				uses,
+				ipos,
+				xaAirRaRngClose(vid, p, p, rng),
+				lm,
+				nlm,
+				lout,
+			)
+		} else {
+			return xaAirRaRnglInsts(
+				minsts,
+				i,
+				alTail(defs),
+				uses,
+				ipos,
+				rng,
+				xaAirRaLmDel(lm, vid),
+				alWrap((nlm - 1)),
+				alCons(alCons(vid, alCons(p, h)), lout),
+			)
+		}
+	} else if pairp(uses) {
+		vid := xaAirRaOpndVid(alHead(uses))
+		if ((nlm > 0) && (!(xaAirRaLmGet(lm, vid) == nil))) {
+			return xaAirRaRnglInsts(minsts, i, nil, alTail(uses), ipos, rng, lm, nlm, lout)
+		} else {
+			ent := alGet(rng, vid)
+			if ((!(ent == nil)) && alTruthy(alVecRef(ent, 0))) {
+				return xaAirRaRnglInsts(minsts, i, nil, alTail(uses), ipos, rng, lm, nlm, lout)
 			} else {
 				return xaAirRaRnglInsts(
 					minsts,
 					i,
-					bs,
-					0,
-					alTail(ops),
+					nil,
+					alTail(uses),
 					ipos,
 					rng,
-					xaAirRaLmDel(lm, vid),
-					alWrap((nlm - 1)),
-					alCons(alCons(vid, alCons(p, h)), lout),
+					xaAirRaLmPut(lm, nlm, vid, ipos),
+					alWrap((nlm + 1)),
+					lout,
 				)
 			}
-		} else {
-			vid := xaAirRaOpndVid(alHead(ops))
-			if ((nlm > 0) && (!(xaAirRaLmGet(lm, vid) == nil))) {
-				return xaAirRaRnglInsts(minsts, i, bs, 1, alTail(ops), ipos, rng, lm, nlm, lout)
-			} else {
-				ent := alGet(rng, vid)
-				if ((!(ent == nil)) && alTruthy(alVecRef(ent, 0))) {
-					return xaAirRaRnglInsts(minsts, i, bs, 1, alTail(ops), ipos, rng, lm, nlm, lout)
-				} else {
-					return xaAirRaRnglInsts(
-						minsts,
-						i,
-						bs,
-						1,
-						alTail(ops),
-						ipos,
-						rng,
-						xaAirRaLmPut(lm, nlm, vid, ipos),
-						alWrap((nlm + 1)),
-						lout,
-					)
-				}
-			}
 		}
-	} else if (phase == 0) {
-		return xaAirRaRnglInsts(
-			minsts,
-			i,
-			bs,
-			1,
-			xaAirRaMinstUses(alVecRef(minsts, i)),
-			ipos,
-			rng,
-			lm,
-			nlm,
-			lout,
-		)
 	} else if (i <= 0) {
 		return []any{rng, lm, nlm, lout}
 	} else {
 		j := alWrap((i - 1))
+		mi := alVecRef(minsts, j)
 		return xaAirRaRnglInsts(
 			minsts,
 			j,
-			bs,
-			0,
-			xaAirRaMinstDefs(alVecRef(minsts, j)),
-			alWrap((bs + alWrap((2 * alWrap((j + 1)))))),
+			xaAirRaMinstDefs(mi),
+			xaAirRaMinstUses(mi),
+			alWrap((ipos - 2)),
 			rng,
 			lm,
 			nlm,
@@ -5932,11 +5935,10 @@ func xaAirRaRngBlks(rord any, blks any, liveIn any, liveOut any, blkSpans any, r
 			} else {
 				return xaAirRaRnglInsts(
 					minsts,
-					alWrap((n - 1)),
-					bs,
-					0,
-					xaAirRaMinstDefs(alVecRef(minsts, alWrap((n - 1)))),
-					alWrap((bs + alWrap((2 * n)))),
+					n,
+					nil,
+					nil,
+					alWrap((bs + alWrap((2 * alWrap((n + 1)))))),
 					rng,
 					nil,
 					0,

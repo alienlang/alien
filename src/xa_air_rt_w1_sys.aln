@@ -1831,7 +1831,10 @@
     (routine "rt_w1s_gc_scan_minor_loop" ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64)) -> (i64)
       (attrs noguard)
       (let ((scan i64 scan_s)
-            (to_p ptr (i64->ptr to_p_in)))
+            (to_p ptr (i64->ptr to_p_in))
+            ;; Nursery base is 8-byte aligned. Round the span up so a tagged word is in range iff
+            ;; its untagged address is in the original span, even with a non-aligned soft limit.
+            (tagged_span i64 (and (+ nsz 7) -8)))
         (while (u< scan (ptr->i64 to_p))
           (let* ((hdr i64 (load i64 (i64->ptr scan) 0))
                  (sub i64 (and hdr 248))
@@ -1858,10 +1861,12 @@
             (set! scan (+ scan totb))
             (while (u< sb se)
               (let ((ov i64 (load i64 (i64->ptr sb) 0)))
-                (if (u< (- ov ns) nsz)
+                ;; Most slots are not nursery pointers. Reject by range before decoding the tag.
+                (if (u< (- ov ns) tagged_span)
                   (let ((tg i64 (and ov 7)))
+                    ;; A fixnum whose bits look like a nursery address must never be dereferenced.
                     (if (u< (- tg 1) 6)
-                      (let* ((op ptr (i64->ptr (- ov tg)))
+                      (let* ((op ptr (i64->ptr (and ov -8)))
                              (chdr i64 (load i64 op 0)))
                         (if (!= (and chdr 1) 0)
                           (store i64 (i64->ptr sb) 0 (or (- chdr 1) tg))
@@ -4613,13 +4618,9 @@
               (let ((c i64 (zext i64 (load i8 (i64->ptr base_p) idx))))
                 ;; Line comment
                 (if (== c 59)
-                  (progn
-                    (set! idx (+ idx 1))
-                    (while (< idx slen)
-                      (if (== (zext i64 (load i8 (i64->ptr base_p) idx)) 10)
-                        (break))
-                      (set! idx (+ idx 1)))
-                    (if (< idx slen) (set! idx (+ idx 1)))
+                  (let ((nl i64 (sar (val->i64 (call "rt_w1d_find_byte_short"
+                                                 (i64->ptr base_p) (+ idx 1) slen 10)) 3)))
+                    (set! idx (if (< nl 0) slen (+ nl 1)))
                     (continue)))
                 ;; Prefix quotes: '  `  ,@  ,
                 (if (or (== c 39) (== c 96) (== c 44))
@@ -4736,10 +4737,11 @@
                             (set! item sv)
                             (set! item (call "rt_b_string_to_symbol" sv)))))
                       (set! have_item 1)))
-                  ;; Atom token (t, nil, dot, int/bigint, f64, symbol)
+                  ;; Atom token (t, nil, dot, int/bigint, f64, symbol). Dispatch above already
+                  ;; ruled out every delimiter at idx, so start scanning at the next byte.
                   (if (== have_item 0)
                     (let ((beg i64 idx)
-                          (j i64 idx))
+                          (j i64 (+ idx 1)))
                       (while (< j slen)
                         (let ((ch i64 (zext i64 (load i8 (i64->ptr base_p) j))))
                           (if (!= (zext i64 (load i8 (i64->ptr delim_p) ch)) 0)
@@ -4748,7 +4750,7 @@
                       (set! idx j)
                       (let* ((alen i64 (- j beg))
                              (ap i64 (+ base_p beg))
-                             (c0 i64 (zext i64 (load i8 (i64->ptr ap) 0))))
+                             (c0 i64 c))
                         (if (and (== alen 1) (== (or c0 32) 116))
                           (progn (set! item (true)) (set! have_item 1)))
                         (if (and (== have_item 0) (== alen 3)

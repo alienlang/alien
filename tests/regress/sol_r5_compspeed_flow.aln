@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Stress two handler edges in one function and the ranges of values used across them.
+
+;; Build short-lived pairs to trigger nursery collections while the caller's values stay live.
+(def- compspeed-grow ((n i64) xs)
+  (if (fx<= n 0)
+    xs
+    (compspeed-grow (fx- n 1) (cons n xs))))
+
+;; Keep only the length across rounds, not the allocated list.
+(def- compspeed-churn ((n i64) (total i64)) -> i64
+  (if (fx<= n 0)
+    total
+    (compspeed-churn (fx- n 1) (fx+ total (len (compspeed-grow 900 nil))))))
+
+;; Exercise taken and untaken handler edges, including a tagged value promoted out of an arena.
+(def compspeed-flow ((n i64))
+  (let* ((a (list (fx+ n 1) (fx+ n 2)))
+         (b (vec n (fx* n 3)))
+         (promoted (with-arena (cons (car a) (fx+ (at b 1) (len (compspeed-grow 230 nil))))))
+         (x (catch-return
+              (if (fx= (fxand n 1) 0) (return-val (car a)) (at b 1))))
+         (y (catch-return
+              (let ((sum (compspeed-churn 28 0)))
+                (if (fx= (fxand n 1) 1) (return-val (fx+ sum (cdr promoted))) sum)))))
+    (list a b promoted x y (fxxor (fx+ n x) (fx- y n)))))
+
+;; Take each handler once while preserving an ordinary return from the other catch.
+(def main ()
+  (list (compspeed-flow 12) (compspeed-flow 13)))

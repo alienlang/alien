@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 353 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 354 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6202,11 +6202,9 @@ export function xaPushAsciiRaw(s: unknown, acc: unknown): unknown {
   }
 }
 
-/** Pack a REX.W register-register encoding directly; its prefix and ModR/M fields already fit in one byte. */
+/** Pack a REX.W register-register encoding directly, without dispatching each REX and ModR/M field separately. */
 export function xaEncRrWord(opc: bigint, dst: bigint, src: bigint): bigint {
-  const rex = xaRexW1(xaRegHi(src), xaRegHi(dst));
-  const mrm = xaModrm(3n, xaRegLo(src), xaRegLo(dst));
-  return (216172782113783808n | (rex | (al_wrap((opc << 8n)) | al_wrap((mrm << 16n)))));
+  return (216172782126366792n | (((src >= 8n) ? 4n : 0n) | (((dst >= 8n) ? 1n : 0n) | (al_wrap((opc << 8n)) | (al_wrap(((src & 7n) << 19n)) | al_wrap(((dst & 7n) << 16n)))))));
 }
 
 /** Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk. */
@@ -8101,13 +8099,21 @@ export function xaCanShortBrPosP(lbl: unknown, pos: unknown, acnt: unknown, tbl:
 }
 
 /**
- * Fused pass-1 scan over one function's numeric IR that sizes instructions and records compact label,
- * relaxable-branch, and align events in 5 registers (`meta` packs hasbr|acnt<<1|nlbls<<21); returns `nil`
- * if symbolic opcodes require normalization.
+ * Fused pass-1 scan over one function's numeric IR. The public cursor is a byte run since the last event;
+ * the inner loop keeps the run's origin fixed and only computes its length when it records an event.
  */
 export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, run: unknown, evts: unknown, meta: unknown): unknown {
+  return xaStreamPass1AlignCursor(insts, pos, al_wrap((pos - run)), evts, meta);
+}
+
+/**
+ * Sizes instructions and records compact label, branch and alignment events. `meta` packs
+ * hasbr|acnt<<1|nlbls<<21. Returns nil if symbolic opcodes require normalization.
+ */
+// local
+function xaStreamPass1AlignCursor(insts: unknown, pos: unknown, origin: unknown, evts: unknown, meta: unknown): unknown {
   if ((insts === null)) {
-    return [pos, run, evts, (meta >> 21n), al_bool((!((meta & 1n) === 0n)))];
+    return [pos, al_wrap((pos - origin)), evts, (meta >> 21n), al_bool((!((meta & 1n) === 0n)))];
   } else {
     const ins = head(insts);
     const rest = tail(insts);
@@ -8117,103 +8123,9 @@ export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, run: unknown,
       {
         const lbl = head(tail(ins));
         const pa = xaPackPosAcnt(pos, ((meta >> 1n) & 1048575n));
-        return xaStreamPass1AlignFn(rest, pos, 0n, cons(cons(al_wrap((run << 6n)), cons(pa, lbl)), evts), al_wrap((meta + 2097152n)));
+        return xaStreamPass1AlignCursor(rest, pos, pos, cons(cons(al_wrap((al_wrap((pos - origin)) << 6n)), cons(pa, lbl)), evts), al_wrap((meta + 2097152n)));
       }
       case 1n:
-      {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 3n)), al_wrap((run + 3n)), evts, meta);
-      }
-      case 2n:
-      case 14n:
-      {
-        const t1 = tail(ins);
-        const t2 = tail(t1);
-        const bl = (head(t2) & 7n);
-        const disp = head(tail(t2));
-        const sib = ((bl === 4n) ? 1n : 0n);
-        const sz = (((disp === 0n) && (!(bl === 5n))) ? al_wrap((3n + sib)) : (((disp >= -128n) && (disp <= 127n)) ? al_wrap((4n + sib)) : al_wrap((7n + sib))));
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
-      }
-      case 3n:
-      case 39n:
-      {
-        const t1 = tail(ins);
-        const bl = (head(t1) & 7n);
-        const disp = head(tail(t1));
-        const sib = ((bl === 4n) ? 1n : 0n);
-        const sz = (((disp === 0n) && (!(bl === 5n))) ? al_wrap((3n + sib)) : (((disp >= -128n) && (disp <= 127n)) ? al_wrap((4n + sib)) : al_wrap((7n + sib))));
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
-      }
-      case 4n:
-      {
-        const t1 = tail(ins);
-        const sz = xaMovriSize(head(t1), head(tail(t1)));
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
-      }
-      case 5n:
-      {
-        const lbl = head(tail(tail(ins)));
-        const pa = xaPackPosAcnt(pos, ((meta >> 1n) & 1048575n));
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 6n)), 0n, cons(cons((al_wrap((run << 6n)) | 5n), cons(pa, lbl)), evts), (meta | 1n));
-      }
-      case 6n:
-      case 8n:
-      case 52n:
-      case 53n:
-      case 54n:
-      case 68n:
-      case 75n:
-      {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 2n)), al_wrap((run + 2n)), evts, meta);
-      }
-      case 7n:
-      {
-        const lbl = head(tail(ins));
-        const pa = xaPackPosAcnt(pos, ((meta >> 1n) & 1048575n));
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 5n)), 0n, cons(cons((al_wrap((run << 6n)) | 7n), cons(pa, lbl)), evts), (meta | 1n));
-      }
-      case 9n:
-      case 69n:
-      case 79n:
-      case 80n:
-      case 92n:
-      case 93n:
-      {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 5n)), al_wrap((run + 5n)), evts, meta);
-      }
-      case 10n:
-      case 11n:
-      case 12n:
-      case 31n:
-      case 32n:
-      case 33n:
-      {
-        const imm = head(tail(tail(ins)));
-        const sz = (((imm >= -128n) && (imm <= 127n)) ? 4n : 7n);
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
-      }
-      case 13n:
-      {
-        const t1 = tail(ins);
-        const sz = xaTestriSize(head(t1), head(tail(t1)));
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
-      }
-      case 15n:
-      case 16n:
-      case 17n:
-      {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 7n)), al_wrap((run + 7n)), evts, meta);
-      }
-      case 18n:
-      case 19n:
-      {
-        const sz = ((head(tail(ins)) >= 8n) ? 2n : 1n);
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
-      }
-      case 21n:
-      {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 1n)), al_wrap((run + 1n)), evts, meta);
-      }
       case 22n:
       case 23n:
       case 24n:
@@ -8224,7 +8136,100 @@ export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, run: unknown,
       case 29n:
       case 30n:
       {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 3n)), al_wrap((run + 3n)), evts, meta);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 3n)), origin, evts, meta);
+      }
+      case 2n:
+      case 14n:
+      {
+        const t1 = tail(ins);
+        const t2 = tail(t1);
+        const bl = (head(t2) & 7n);
+        const disp = head(tail(t2));
+        const sib = ((bl === 4n) ? 1n : 0n);
+        const sz = (((disp === 0n) && (!(bl === 5n))) ? al_wrap((3n + sib)) : (((disp >= -128n) && (disp <= 127n)) ? al_wrap((4n + sib)) : al_wrap((7n + sib))));
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
+      }
+      case 3n:
+      case 39n:
+      {
+        const t1 = tail(ins);
+        const bl = (head(t1) & 7n);
+        const disp = head(tail(t1));
+        const sib = ((bl === 4n) ? 1n : 0n);
+        const sz = (((disp === 0n) && (!(bl === 5n))) ? al_wrap((3n + sib)) : (((disp >= -128n) && (disp <= 127n)) ? al_wrap((4n + sib)) : al_wrap((7n + sib))));
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
+      }
+      case 4n:
+      {
+        const t1 = tail(ins);
+        const sz = xaMovriSize(head(t1), head(tail(t1)));
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
+      }
+      case 5n:
+      {
+        const lbl = head(tail(tail(ins)));
+        const pa = xaPackPosAcnt(pos, ((meta >> 1n) & 1048575n));
+        const next = al_wrap((pos + 6n));
+        return xaStreamPass1AlignCursor(rest, next, next, cons(cons((al_wrap((al_wrap((pos - origin)) << 6n)) | 5n), cons(pa, lbl)), evts), (meta | 1n));
+      }
+      case 6n:
+      case 8n:
+      case 52n:
+      case 53n:
+      case 54n:
+      case 68n:
+      case 75n:
+      {
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 2n)), origin, evts, meta);
+      }
+      case 7n:
+      {
+        const lbl = head(tail(ins));
+        const pa = xaPackPosAcnt(pos, ((meta >> 1n) & 1048575n));
+        const next = al_wrap((pos + 5n));
+        return xaStreamPass1AlignCursor(rest, next, next, cons(cons((al_wrap((al_wrap((pos - origin)) << 6n)) | 7n), cons(pa, lbl)), evts), (meta | 1n));
+      }
+      case 9n:
+      case 69n:
+      case 79n:
+      case 80n:
+      case 92n:
+      case 93n:
+      {
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 5n)), origin, evts, meta);
+      }
+      case 10n:
+      case 11n:
+      case 12n:
+      case 31n:
+      case 32n:
+      case 33n:
+      {
+        const imm = head(tail(tail(ins)));
+        const sz = (((imm >= -128n) && (imm <= 127n)) ? 4n : 7n);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
+      }
+      case 13n:
+      {
+        const t1 = tail(ins);
+        const sz = xaTestriSize(head(t1), head(tail(t1)));
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
+      }
+      case 15n:
+      case 16n:
+      case 17n:
+      {
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 7n)), origin, evts, meta);
+      }
+      case 18n:
+      case 19n:
+      {
+        const sz = ((head(tail(ins)) >= 8n) ? 2n : 1n);
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + sz)), origin, evts, meta);
+      }
+      case 21n:
+      {
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 1n)), origin, evts, meta);
       }
       case 34n:
       case 35n:
@@ -8234,21 +8239,18 @@ export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, run: unknown,
       case 78n:
       case 139n:
       {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 4n)), al_wrap((run + 4n)), evts, meta);
-      }
-      case 51n:
-      {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + xaAlign16Pad(pos))), 0n, cons((al_wrap((run << 6n)) | 51n), evts), al_wrap((meta + 2n)));
+        return xaStreamPass1AlignCursor(rest, al_wrap((pos + 4n)), origin, evts, meta);
       }
       case 50n:
+      case 51n:
       {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + xaAlign8Pad(pos))), 0n, cons((al_wrap((run << 6n)) | 50n), evts), al_wrap((meta + 2n)));
+        const next = al_wrap((pos + ((op === 51n) ? xaAlign16Pad(pos) : xaAlign8Pad(pos))));
+        return xaStreamPass1AlignCursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6n)) | op), evts), al_wrap((meta + 2n)));
       }
       default:
       {
         if (numberp(op)) {
-          const sz = xaInstSize(ins, pos);
-          return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
+          return xaStreamPass1AlignCursor(rest, al_wrap((pos + xaInstSize(ins, pos))), origin, evts, meta);
         } else {
           return null;
         }
@@ -8449,12 +8451,8 @@ export function xaStreamFnPass2Loop(insts: unknown, va: unknown, gtbl: unknown, 
       }
       case 1n:
       {
-        const t1 = tail(ins);
-        const dst = head(t1);
-        const src = head(tail(t1));
-        const rex = xaRexW1(xaRegHi(src), xaRegHi(dst));
-        const mrm = xaModrm(3n, xaRegLo(src), xaRegLo(dst));
-        return xaStreamFnPass2Loop(rest, al_wrap((va + 3n)), gtbl, ltbl, brflags, cons((216172782113818880n | (rex | al_wrap((mrm << 16n)))), acc));
+        const fields = tail(ins);
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 3n)), gtbl, ltbl, brflags, cons(xaEncRrWord(137n, head(fields), head(tail(fields))), acc));
       }
       case 2n:
       case 14n:
@@ -8703,13 +8701,8 @@ export function xaStreamFnPass2Loop(insts: unknown, va: unknown, gtbl: unknown, 
       case 29n:
       case 30n:
       {
-        const t1 = tail(ins);
-        const dst = head(t1);
-        const src = head(tail(t1));
-        const opc = xaAluRrOpcode(op);
-        const rex = xaRexW1(xaRegHi(src), xaRegHi(dst));
-        const mrm = xaModrm(3n, xaRegLo(src), xaRegLo(dst));
-        return xaStreamFnPass2Loop(rest, al_wrap((va + 3n)), gtbl, ltbl, brflags, cons((216172782113783808n | (rex | (al_wrap((opc << 8n)) | al_wrap((mrm << 16n))))), acc));
+        const fields = tail(ins);
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 3n)), gtbl, ltbl, brflags, cons(xaEncRrWord(xaAluRrOpcode(op), head(fields), head(tail(fields))), acc));
       }
       case 34n:
       case 35n:
