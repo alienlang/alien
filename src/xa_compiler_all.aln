@@ -64047,8 +64047,9 @@
       ((fx< n want-n) (xa-air-l-pad-vals-loop vs want-n st nil))
       (t (cons (xa-air-l-take-n vs want-n nil) st)))))
 
-;; Check whether indirect closure calls may be marked `pure` (verified pure closures and caller lacks the
-;; `dyn` cap bit 256).
+;; Check whether indirect closure calls may be marked `pure`: the per-function declared caps lack `!dyn`
+;; (bit 256) AND either the module-wide pure-clo flag is set or the capability checker already verified
+;; this module (pureclop = `'caps-verified`), so per-function declared caps are authoritative.
 (def xa-air-l-pure-clo-ok-p (st)
   (and (not (null (xa-air-l-st-pureclop st)))
        (fx= (fxand (xa-air-l-st-fncaps st) 256) 0)))
@@ -70399,14 +70400,12 @@
           sr
           (xa-air-ok (xa-air-l-cw-apply (cdr sr) cmod tfn)))))))
 
-;; Determine module-wide `pureclop` for `cmod` lowering: true only when requested and `xa-check-fn-caps-mod`
-;; recorded `" ?xe " = 0` (no escaping effectful closures) in `xcmglobs`.
+;; Determine module-wide `pureclop` for `cmod` lowering: true when requested because the capability
+;; checker (`xa-check-fn-caps-mod`) already validated per-function `!dyn` requirements, so the
+;; per-function declared-caps test in `xa-air-l-pure-clo-ok-p` is authoritative even when the
+;; module has escaping effectful closures (`" ?xe " = 1`).
 (def xa-air-l-cmod-pure-clo-p (cmod pure-clo-verified)
-  (if (null pure-clo-verified)
-    nil
-    (let* ((globs (xa-cmod-xcmglobs cmod))
-           (hit (if (null globs) nil (xa-sb-get " ?xe " globs))))
-      (and (not (null hit)) (equal (cdr hit) 0)))))
+  (not (null pure-clo-verified)))
 
 ;; Lower an entire compiler module (`cmod`) into a target-independent AIR-H module with converged
 ;; interprocedural effects.
@@ -118907,9 +118906,10 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
           nil))
       nil)))
 
-;; Lists (b cond-name t-ref f-ref) for every non-entry candidate join with at least two normal predecessors: up to 8
-;; instructions at AIR-H, and at AIR-L only parameter-less joins with no instructions, so they define no names.
-(def xa-air-opt-jt-find-cands (blocks b nb pred-m hi acc)
+;; Lists non-entry candidate joins: up to eight instructions at AIR-H, or no params or instructions at AIR-L.
+;; Reject CFG backedges even without a loop-header attr: incoming args and GVN facts can refer to a prior
+;; execution of the join, but the edge evaluator keys both executions by the same SSA names.
+(def xa-air-opt-jt-find-cands (blocks b nb pred-m rpo-num hi acc)
   (if (fx>= b nb)
     acc
     (let* ((blk (vec-ref blocks b))
@@ -118917,8 +118917,11 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
            (ps (if (and (fx> b 0) (fx<= (vec-len (xa-air-blk-insts blk)) lim) (or hi (null (xa-air-blk-params blk))))
                  (get pred-m b)
                  nil))
-           (cand (if (and (pairp ps) (pairp (cdr ps))) (xa-air-opt-jt-cand blk lim) nil)))
-      (xa-air-opt-jt-find-cands blocks (fx+ b 1) nb pred-m hi
+           (cand (if (and (pairp ps) (pairp (cdr ps))
+                          (not (xa-air-opt-h-has-backedge-p ps (get rpo-num b) rpo-num)))
+                  (xa-air-opt-jt-cand blk lim)
+                  nil)))
+      (xa-air-opt-jt-find-cands blocks (fx+ b 1) nb pred-m rpo-num hi
         (if (null cand) acc (cons (cons b cand) acc))))))
 
 ;; Low three bits (the tag) of an integer word, BigInt-safe so an out-of-range constant can never reach `fxand`.
@@ -119539,8 +119542,9 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
   (let* ((exit-m (nth 0 aux))
          (tests (nth 1 aux))
          (pred-m (nth 2 aux))
+         (rr (nth 3 aux))
          (nb (vec-len blocks))
-         (cands (xa-air-opt-jt-find-cands blocks 0 nb pred-m hi nil)))
+         (cands (xa-air-opt-jt-find-cands blocks 0 nb pred-m (cdr rr) hi nil)))
     (if (null cands)
       nil
       (let* ((cst (cons (if hi (xa-air-opt-jt-const-scan cands blocks pred-m (map)) (map)) valtbl))
@@ -119548,7 +119552,6 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
         (if (null decs)
           nil
           (let* ((defs-m (xa-air-opt-jt-defs-map decs blocks (map)))
-                 (rr (nth 3 aux))
                  (rpo-ok (and (not (nth 4 aux)) (pairp rr)))
                  (uses-m (cond
                            ((fx= (map-len defs-m) 0) defs-m)
@@ -120287,6 +120290,24 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
              "      (= (e val) (h.const (i 0)))\n"
              "      (ret e))\n"
              "    (block full () (ret v)))\n"
+             ;; The branch uses the previous iteration's `next`, not the `next` just computed in `head`.
+             "  (func h_jt_loop ((x val)) -> (val)\n"
+             "    (attrs (effects alloc move hp trap div))\n"
+             "    (block entry ((x val))\n"
+             "      (= (z val) (h.const (i 0)))\n"
+             "      (= (one val) (h.const (i 1)))\n"
+             "      (= (empty val) (h.const nil))\n"
+             "      (= (start b1) (h.eq z z))\n"
+             "      (= (gate b1) (h.null? x))\n"
+             "      (br gate skip (head start empty z)))\n"
+             "    (block skip () (ret z))\n"
+             "    (block head ((prev b1) (v val) (n val))\n"
+             "      (= (next b1) (h.null? v))\n"
+             "      (br prev body (done n)))\n"
+             "    (block body ()\n"
+             "      (= (m val) (h.add n one))\n"
+             "      (jump (head next z m)))\n"
+             "    (block done ((total val)) (ret total)))\n"
              "  (func h_cc_chain ((x val)) -> (val)\n"
              "    (attrs (effects trap))\n"
              "    (block entry ((x val))\n"
@@ -120873,6 +120894,7 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
          (fn-gva (if (null lmod) nil (xa-air-opt-st-find-fn lmod "l_gvn_safepoint")))
          (fn-gvi (if (null lmod) nil (xa-air-opt-st-find-fn lmod "l_gvn_immutable")))
          (fn-jtj (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_jt_join")))
+         (fn-jtloop (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_jt_loop")))
          (fn-crt (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_caret_names")))
          (fn-ccc (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_cc_chain")))
          (fn-eqf (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_eq_facts")))
@@ -121027,6 +121049,8 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
              (xa-air-opt-st-check (and fn-gvi (fx= (xa-air-opt-st-count-op fn-gvi "l.load.imm") 1)) "l-gvn-immutable-load")
              (xa-air-opt-st-check (and fn-jtj (equal (xa-air-opt-st-jump-target fn-jtj "notp") "empty")
                                        (fx= (xa-air-opt-st-count-op fn-jtj "h.null?") 1)) "h-jt-decided-nil-edge")
+             (xa-air-opt-st-check (and fn-jtloop (equal (xa-air-opt-st-jump-target fn-jtloop "body") "head"))
+               "h-jt-unannotated-loop")
              (xa-air-opt-st-check (and fn-ccc (fx= (xa-air-opt-st-count-attr fn-ccc "h.car" "k0" "pair") 1)) "h-cdr-non-nil-pair-src")
              (xa-air-opt-st-check (and fn-eqf (fx= (xa-air-opt-st-count-attr fn-eqf "h.car" "k0" "pair") 1)) "h-eq-edge-shares-facts")
              (xa-air-opt-st-check (and fn-gvv (fx= (xa-air-opt-st-count-op fn-gvv "l.load") 1)) "l-gvn-val-base-load")
@@ -232086,6 +232110,30 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
           (store-rel i64 (i64->ptr act) 216 0)
           (let ((need_evfd i64 0))
             (call-void "rt_spin_lock" rlk)
+            ;; Verify close_key's handle is still live under acr_reactor_lock so concurrent
+            ;; close/cancel_key cannot race before waiter registration and cause permanent park.
+            (if (!= close_key 0)
+              (let ((ux_bit i64 (shl 1 62)))
+                (if (== (and close_key ux_bit) 0)
+                  (let ((h i64 (- close_key 1))
+                        (tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
+                    (if (or (< h 4096) (== tbl 0))
+                      (progn
+                        (call-void "rt_spin_unlock" rlk)
+                        (ret -9)))
+                    (let* ((ep i64 (+ tbl (shl (and h 4095) 4)))
+                           (fd1 i64 (load-acq i64 (i64->ptr ep) 0))
+                           (cur_h i64 (load-acq i64 (i64->ptr ep) 8)))
+                      (if (or (<= fd1 0) (!= cur_h h))
+                        (progn
+                          (call-void "rt_spin_unlock" rlk)
+                          (ret -9)))))
+                  (let ((uh i64 (- (and close_key (- ux_bit 1)) 1)))
+                    (if (or (< uh 4096)
+                            (!= (load-acq i64 (i64->ptr (+ (sym-addr "rt_unix_fd_tab") (shl (and uh 4095) 3))) 0) uh))
+                      (progn
+                        (call-void "rt_spin_unlock" rlk)
+                        (ret -9)))))))
             (let ((comb i64 events_mask)
                   (scan i64 (load i64 (i64->ptr whd) 0)))
               (while (!= scan 0)
@@ -232286,7 +232334,7 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
               (set! cfd (sys accept4 lfd 0 0 526336))
               (if (== cfd -4) (continue))
               (if (== cfd -11)
-                (let ((ev i64 (call "rt_acr_reactor_wait_fd_key" lfd 1 -1 (or (shl 1 32) (+ (sar hw 3) 1)))))
+                (let ((ev i64 (call "rt_acr_reactor_wait_fd_key" lfd 1 -1 (or (shl 1 62) (+ (sar hw 3) 1)))))
                   (if (> ev 0) (continue))
                   (set! cfd -1)
                   (break)))
@@ -232354,7 +232402,7 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
                               (progn (set! failed 1) (break)))
                             (set! wms (sdiv (+ left 999999) 1000000))
                             (if (< wms 1) (set! wms 1))))
-                        (let ((ev i64 (call "rt_acr_reactor_wait_fd_key" fd 1 wms (or (shl 1 32) (+ (sar hw 3) 1)))))
+                        (let ((ev i64 (call "rt_acr_reactor_wait_fd_key" fd 1 wms (or (shl 1 62) (+ (sar hw 3) 1)))))
                           (if (> ev 0) (continue))
                           (set! failed 1)
                           (break))))
@@ -232390,7 +232438,7 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
                                       (progn (set! c_err 1) (break)))
                                     (set! wms (sdiv (+ left 999999) 1000000))
                                     (if (< wms 1) (set! wms 1))))
-                                (let ((ev i64 (call "rt_acr_reactor_wait_fd_key" fd 1 wms (or (shl 1 32) (+ (sar hw 3) 1)))))
+                                (let ((ev i64 (call "rt_acr_reactor_wait_fd_key" fd 1 wms (or (shl 1 62) (+ (sar hw 3) 1)))))
                                   (if (> ev 0) (continue))
                                   (set! c_err 1)
                                   (break))))
@@ -232477,7 +232525,7 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
                             (progn (set! ok 0) (break)))
                           (set! wms (sdiv (+ left 999999) 1000000))
                           (if (< wms 1) (set! wms 1))))
-                      (let ((ev i64 (call "rt_acr_reactor_wait_fd_key" fd 4 wms (or (shl 1 32) (+ (sar hw 3) 1)))))
+                      (let ((ev i64 (call "rt_acr_reactor_wait_fd_key" fd 4 wms (or (shl 1 62) (+ (sar hw 3) 1)))))
                         (if (> ev 0) (continue))
                         (set! ok 0)
                         (break))))
@@ -232511,16 +232559,13 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
         (if (!= (and hw 7) 0)
           (progn (call-void "rt_err_not_num") (ret (nil))))
         (let* ((uh i64 (sar hw 3))
-               (dfd i64 (call "rt_w1s_ux_fd_get" uh 0)))
-          (if (< dfd 0) (ret (nil)))
-          (sys-void shutdown dfd 2)
-          (sys-void close dfd)
-          (call-void "rt_acr_reactor_cancel_key" (or (shl 1 32) (+ uh 1)))
-          (let ((fd i64 (call "rt_w1s_ux_fd_get" uh 1)))
-            (if (< fd 0) (ret (nil)))
-            (call-void "rt_acr_reactor_del_fd" fd)
-            (sys-void close fd)
-            (ret (true))))))
+               (fd i64 (call "rt_w1s_ux_fd_get" uh 1)))
+          (if (< fd 0) (ret (nil)))
+          (sys-void shutdown fd 2)
+          (call-void "rt_acr_reactor_cancel_key" (or (shl 1 62) (+ uh 1)))
+          (call-void "rt_acr_reactor_del_fd" fd)
+          (sys-void close fd)
+          (ret (true)))))
    ))
 
 ;;; ============================================================================
@@ -232530,8 +232575,8 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
 ;; Return Alien-S v2 routines for the owned TCP handle table and all 6 non-blocking IPv4 TCP primitives.
 (def- xa-acr-reactor-tcp-routines ()
   '(
-    ;; Register an owned TCP OS fd in the 4096-slot handle table (preventing raw fd capability bypass).
-    ;; Returns fixnum handle or nil (closing fd) if the table is full or allocation fails.
+    ;; Register an owned TCP/UDP OS fd in the 4096-slot generational handle table (16B/slot: +0=fd+1, +8=handle).
+    ;; Returns fixnum handle ((gen << 12) | slot) or nil (closing fd) if full or allocation fails.
     (routine "rt_acr_tcp_fd_publish" ((fd i64)) -> (val)
       (attrs noguard)
       (if (or (< fd 0) (u>= fd 65536))
@@ -232542,7 +232587,7 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
         (let ((tbl i64 (load i64 (i64->ptr tp) 0)))
           (if (== tbl 0)
             (progn
-              (set! tbl (sys mmap 0 32768 3 34 -1 0))
+              (set! tbl (sys mmap 0 65536 3 34 -1 0))
               (if (or (<= tbl 0) (u> tbl -4096))
                 (progn
                   (call-void "rt_spin_unlock" lk)
@@ -232550,65 +232595,79 @@ hR U145 !hR0 VhUilrGAINI7ogUi1BPSJWF6IlYTgjUg6DQAAAwDN63BAAAS5c/DDW3BAAASJiMSLmE
                   (ret (nil))))
               (store-rel i64 (i64->ptr tp) 0 tbl)))
           (let ((i i64 0)
-                (slot i64 -1))
+                (h i64 -1))
             (while (< i 4096)
-              (if (== (load i64 (i64->ptr tbl) (* i 8)) 0)
-                (progn
-                  (store i64 (i64->ptr tbl) (* i 8) (+ fd 1))
-                  (set! slot i)
-                  (break)))
+              (let ((ep i64 (+ tbl (shl i 4))))
+                (if (== (load i64 (i64->ptr ep) 0) 0)
+                  (let* ((prev_h i64 (load i64 (i64->ptr ep) 8))
+                         (gen0 i64 (+ (shr prev_h 12) 1))
+                         (gen i64 (if (u>= gen0 281474976710655) 1 gen0))
+                         (nh i64 (or (shl gen 12) i)))
+                    (store-rel i64 (i64->ptr ep) 8 nh)
+                    (store-rel i64 (i64->ptr ep) 0 (+ fd 1))
+                    (set! h nh)
+                    (break))))
               (set! i (+ i 1)))
             (call-void "rt_spin_unlock" lk)
-            (if (< slot 0)
+            (if (< h 0)
               (progn (sys-void close fd) (ret (nil))))
-            (ret (fix-word (shl slot 3)))))))
+            (ret (fix-word (shl h 3)))))))
 
-    ;; Resolve an owned TCP handle h to a dup'd CLOEXEC fd (F_DUPFD_CLOEXEC=1030) so concurrent
-    ;; tcp-close cannot alias or close the fd mid-operation. Caller must close the returned fd.
+    ;; Resolve an owned TCP/UDP handle h to a dup'd CLOEXEC fd (F_DUPFD_CLOEXEC=1030) verifying its generation tag.
+    ;; Caller must close the returned fd.
     (routine "rt_acr_tcp_fd_get" ((h i64)) -> (i64)
       (attrs noguard)
-      (if (or (< h 0) (>= h 4096)) (ret -1))
+      (if (< h 4096) (ret -1))
       (let ((lk i64 (sym-addr "acr_tcp_fd_lock"))
-            (tp i64 (sym-addr "acr_tcp_fd_tbl")))
+            (tp i64 (sym-addr "acr_tcp_fd_tbl"))
+            (slot i64 (and h 4095)))
         (call-void "rt_spin_lock" lk)
         (let ((tbl i64 (load i64 (i64->ptr tp) 0)))
           (if (== tbl 0)
             (progn (call-void "rt_spin_unlock" lk) (ret -1)))
-          (let ((ent i64 (load i64 (i64->ptr tbl) (* h 8))))
-            (if (<= ent 0)
+          (let* ((ep i64 (+ tbl (shl slot 4)))
+                 (ent i64 (load i64 (i64->ptr ep) 0))
+                 (cur_h i64 (load i64 (i64->ptr ep) 8)))
+            (if (or (<= ent 0) (!= cur_h h))
               (progn (call-void "rt_spin_unlock" lk) (ret -1)))
             (let ((dfd i64 (sys fcntl (- ent 1) 1030 0)))
               (call-void "rt_spin_unlock" lk)
               (ret (if (< dfd 0) -1 dfd)))))))
 
-    ;; Atomically transition owned TCP handle h from live (>0) to CLOSING (-1) and return its OS fd.
-    ;; Keeping the slot at -1 prevents publish ABA reuse until rt_acr_tcp_fd_release runs after cancel_key/close.
+    ;; Atomically transition owned TCP/UDP handle h from live (>0) to CLOSING (-1) and return its OS fd.
+    ;; Keeping the slot at -1 prevents publish reuse until rt_acr_tcp_fd_release runs after cancel_key/close.
     (routine "rt_acr_tcp_fd_take" ((h i64)) -> (i64)
       (attrs noguard)
-      (if (or (< h 0) (>= h 4096)) (ret -1))
+      (if (< h 4096) (ret -1))
       (let ((lk i64 (sym-addr "acr_tcp_fd_lock"))
-            (tp i64 (sym-addr "acr_tcp_fd_tbl")))
+            (tp i64 (sym-addr "acr_tcp_fd_tbl"))
+            (slot i64 (and h 4095)))
         (call-void "rt_spin_lock" lk)
         (let ((tbl i64 (load i64 (i64->ptr tp) 0)))
           (if (== tbl 0)
             (progn (call-void "rt_spin_unlock" lk) (ret -1)))
-          (let ((ent i64 (load i64 (i64->ptr tbl) (* h 8))))
-            (if (<= ent 0)
+          (let* ((ep i64 (+ tbl (shl slot 4)))
+                 (ent i64 (load i64 (i64->ptr ep) 0))
+                 (cur_h i64 (load i64 (i64->ptr ep) 8)))
+            (if (or (<= ent 0) (!= cur_h h))
               (progn (call-void "rt_spin_unlock" lk) (ret -1)))
-            (store i64 (i64->ptr tbl) (* h 8) -1)
+            (store-rel i64 (i64->ptr ep) 0 -1)
             (call-void "rt_spin_unlock" lk)
             (ret (- ent 1))))))
 
-    ;; Release a CLOSING (-1) TCP handle slot h back to free (0) after cancel_key/del_fd/close completes.
+    ;; Release a CLOSING (-1) TCP/UDP handle slot h back to free (0) preserving its generation tag.
     (routine "rt_acr_tcp_fd_release" ((h i64)) -> ()
       (attrs noguard)
-      (if (or (< h 0) (>= h 4096)) (ret))
+      (if (< h 4096) (ret))
       (let ((lk i64 (sym-addr "acr_tcp_fd_lock"))
-            (tp i64 (sym-addr "acr_tcp_fd_tbl")))
+            (tp i64 (sym-addr "acr_tcp_fd_tbl"))
+            (slot i64 (and h 4095)))
         (call-void "rt_spin_lock" lk)
         (let ((tbl i64 (load i64 (i64->ptr tp) 0)))
           (if (!= tbl 0)
-            (store i64 (i64->ptr tbl) (* h 8) 0)))
+            (let ((ep i64 (+ tbl (shl slot 4))))
+              (if (== (load i64 (i64->ptr ep) 8) h)
+                (store-rel i64 (i64->ptr ep) 0 0)))))
         (call-void "rt_spin_unlock" lk)))
 
     ;; Listen on IPv4 TCP: binds 127.0.0.1:port (or 0.0.0.0:abs(port) if port < 0) with

@@ -5492,9 +5492,10 @@
           nil))
       nil)))
 
-;; Lists (b cond-name t-ref f-ref) for every non-entry candidate join with at least two normal predecessors: up to 8
-;; instructions at AIR-H, and at AIR-L only parameter-less joins with no instructions, so they define no names.
-(def xa-air-opt-jt-find-cands (blocks b nb pred-m hi acc)
+;; Lists non-entry candidate joins: up to eight instructions at AIR-H, or no params or instructions at AIR-L.
+;; Reject CFG backedges even without a loop-header attr: incoming args and GVN facts can refer to a prior
+;; execution of the join, but the edge evaluator keys both executions by the same SSA names.
+(def xa-air-opt-jt-find-cands (blocks b nb pred-m rpo-num hi acc)
   (if (fx>= b nb)
     acc
     (let* ((blk (vec-ref blocks b))
@@ -5502,8 +5503,11 @@
            (ps (if (and (fx> b 0) (fx<= (vec-len (xa-air-blk-insts blk)) lim) (or hi (null (xa-air-blk-params blk))))
                  (get pred-m b)
                  nil))
-           (cand (if (and (pairp ps) (pairp (cdr ps))) (xa-air-opt-jt-cand blk lim) nil)))
-      (xa-air-opt-jt-find-cands blocks (fx+ b 1) nb pred-m hi
+           (cand (if (and (pairp ps) (pairp (cdr ps))
+                          (not (xa-air-opt-h-has-backedge-p ps (get rpo-num b) rpo-num)))
+                  (xa-air-opt-jt-cand blk lim)
+                  nil)))
+      (xa-air-opt-jt-find-cands blocks (fx+ b 1) nb pred-m rpo-num hi
         (if (null cand) acc (cons (cons b cand) acc))))))
 
 ;; Low three bits (the tag) of an integer word, BigInt-safe so an out-of-range constant can never reach `fxand`.
@@ -6124,8 +6128,9 @@
   (let* ((exit-m (nth 0 aux))
          (tests (nth 1 aux))
          (pred-m (nth 2 aux))
+         (rr (nth 3 aux))
          (nb (vec-len blocks))
-         (cands (xa-air-opt-jt-find-cands blocks 0 nb pred-m hi nil)))
+         (cands (xa-air-opt-jt-find-cands blocks 0 nb pred-m (cdr rr) hi nil)))
     (if (null cands)
       nil
       (let* ((cst (cons (if hi (xa-air-opt-jt-const-scan cands blocks pred-m (map)) (map)) valtbl))
@@ -6133,7 +6138,6 @@
         (if (null decs)
           nil
           (let* ((defs-m (xa-air-opt-jt-defs-map decs blocks (map)))
-                 (rr (nth 3 aux))
                  (rpo-ok (and (not (nth 4 aux)) (pairp rr)))
                  (uses-m (cond
                            ((fx= (map-len defs-m) 0) defs-m)
@@ -6872,6 +6876,24 @@
              "      (= (e val) (h.const (i 0)))\n"
              "      (ret e))\n"
              "    (block full () (ret v)))\n"
+             ;; The branch uses the previous iteration's `next`, not the `next` just computed in `head`.
+             "  (func h_jt_loop ((x val)) -> (val)\n"
+             "    (attrs (effects alloc move hp trap div))\n"
+             "    (block entry ((x val))\n"
+             "      (= (z val) (h.const (i 0)))\n"
+             "      (= (one val) (h.const (i 1)))\n"
+             "      (= (empty val) (h.const nil))\n"
+             "      (= (start b1) (h.eq z z))\n"
+             "      (= (gate b1) (h.null? x))\n"
+             "      (br gate skip (head start empty z)))\n"
+             "    (block skip () (ret z))\n"
+             "    (block head ((prev b1) (v val) (n val))\n"
+             "      (= (next b1) (h.null? v))\n"
+             "      (br prev body (done n)))\n"
+             "    (block body ()\n"
+             "      (= (m val) (h.add n one))\n"
+             "      (jump (head next z m)))\n"
+             "    (block done ((total val)) (ret total)))\n"
              "  (func h_cc_chain ((x val)) -> (val)\n"
              "    (attrs (effects trap))\n"
              "    (block entry ((x val))\n"
@@ -7458,6 +7480,7 @@
          (fn-gva (if (null lmod) nil (xa-air-opt-st-find-fn lmod "l_gvn_safepoint")))
          (fn-gvi (if (null lmod) nil (xa-air-opt-st-find-fn lmod "l_gvn_immutable")))
          (fn-jtj (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_jt_join")))
+         (fn-jtloop (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_jt_loop")))
          (fn-crt (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_caret_names")))
          (fn-ccc (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_cc_chain")))
          (fn-eqf (if (null hmod) nil (xa-air-opt-st-find-fn hmod "h_eq_facts")))
@@ -7612,6 +7635,8 @@
              (xa-air-opt-st-check (and fn-gvi (fx= (xa-air-opt-st-count-op fn-gvi "l.load.imm") 1)) "l-gvn-immutable-load")
              (xa-air-opt-st-check (and fn-jtj (equal (xa-air-opt-st-jump-target fn-jtj "notp") "empty")
                                        (fx= (xa-air-opt-st-count-op fn-jtj "h.null?") 1)) "h-jt-decided-nil-edge")
+             (xa-air-opt-st-check (and fn-jtloop (equal (xa-air-opt-st-jump-target fn-jtloop "body") "head"))
+               "h-jt-unannotated-loop")
              (xa-air-opt-st-check (and fn-ccc (fx= (xa-air-opt-st-count-attr fn-ccc "h.car" "k0" "pair") 1)) "h-cdr-non-nil-pair-src")
              (xa-air-opt-st-check (and fn-eqf (fx= (xa-air-opt-st-count-attr fn-eqf "h.car" "k0" "pair") 1)) "h-eq-edge-shares-facts")
              (xa-air-opt-st-check (and fn-gvv (fx= (xa-air-opt-st-count-op fn-gvv "l.load") 1)) "l-gvn-val-base-load")
