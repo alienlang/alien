@@ -22,7 +22,7 @@ Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**
 - **Explicit, Contained Error Handling**: Replaces unchecked exceptions with three clear layers (safe default lookups, pure [`Option`](lib/result.aln#L19)/[`Result`](lib/result.aln#L22) values, and isolated [`!try`](docs/language-guide.md#layer-3-nestable-try-fault-boundaries-xa-try--actor-supervision) / Erlang-style actor supervision) so expected errors stay explicit and unexpected faults stay contained ([Error Handling Model](docs/language-guide.md#error-handling-model-rusterlang-3-layer-split)).
 - **Built-In Formal Verification (Beyond Rust-Style Safety)**: Write a function with an inline contract and get free mathematical guarantees against regressions across **every possible input**, not just tested cases or memory safety alone (`0` static hazards vs `145` in Rust; **13/13** auto-proved freebie theorems in [`contracts_demo.lean`](bench/verify/contracts_demo.lean) plus **512** kernel-checked Lean 4 theorems with `0 sorry`).
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
-- **Fast Compilation & Native Speed**: Compiles **2.0x–15.5x faster** than C `-O2` / Rust `-O` (~288 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **3.26x**, Go by up to **1.65x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
+- **Fast Compilation & Native Speed**: Compiles **1.7x–9.6x faster** than C `-O2` / Rust `-O` (~475 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **3.63x**, Go by up to **2.40x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
 - **Unified Concurrency & Opt-In Green Actors (`--acr`)**: Strict immutability unifies [zero-copy multicore parallelism](docs/language-guide.md#zero-capability-pure-fork-join-par-let-pmap-vec-pfold-par-run-future) (`par-let`/`pmap`/`pfold`), [Erlang-style local/distributed OS-thread actors](docs/language-guide.md#actor-message-passing-primitives-actors), and the first-party opt-in **ACR** (`--acr`) M:N preemptive green-actor runtime (supervision trees, non-blocking TCP/UDP/Unix sockets, HTTP/1.1 and SSE, 100k+ live actors on x86-64 & AArch64 with zero stock overhead; [Concurrency Guide](docs/concurrency-guide.md)).
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
@@ -506,17 +506,17 @@ Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2
 <!-- BENCH:HEADLINE_TABLE:START -->
 | Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
 |---|---:|---:|---:|---:|---:|---:|
-| **Cold Compile** | **288.0 / 729.4 ms** | 419.9 / 1,430.7 ms | 1,303.1 / 4,453.4 ms | 335.9 ms | 2,402.4 ms | n/a |
-| **Runtime:** `parse-audit` (`1.25M` nodes) | **272.5 / 164.0 ms** | 439.0 / 238.4 ms | 1,308.4 / 534.1 ms | 238.2 ms | 972.4 ms | 2,611.7 ms |
-| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **34.6 / 55.6 ms** | 71.6 / 84.0 ms | 122.3 / 34.9 ms | 64.2 ms | 392.9 ms | 761.8 ms |
-| **Runtime:** `parallel-batch` (`56` files, `4.58M` nodes) | **179.7 / 129.2 ms** | 269.4 / 125.5 ms | 806.9 / 352.5 ms | 212.8 ms | 1,168.1 ms | 2,931.1 ms |
-| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **176.2 ms** *(1-shot 463.2)* | 4,590.1 / 4,782.3 ms | 14,798.9 / 14,876.2 ms | 20,807.4 ms | 693.2 ms | 487.6 ms |
+| **Cold Compile** | **475.4 / 1,361.6 ms** | 458.4 / 2,373.7 ms | 1,821.4 / 4,544.8 ms | 318.6 ms | 2,370.2 ms | n/a |
+| **Runtime:** `parse-audit` (`1.25M` nodes) | **221.7 / 119.6 ms** | 303.7 / 134.1 ms | 1,204.0 / 433.8 ms | 187.5 ms | 1,010.1 ms | 2,412.5 ms |
+| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **28.5 / 24.9 ms** | 38.3 / 26.4 ms | 107.1 / 30.2 ms | 59.9 ms | 362.9 ms | 853.9 ms |
+| **Runtime:** `parallel-batch` (`56` files, `4.58M` nodes) | **298.9 / 172.9 ms** | 307.8 / 256.3 ms | 778.0 / 271.0 ms | 196.6 ms | 1,634.3 ms | 3,240.2 ms |
+| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **272.1 ms** *(1-shot 517.0)* | 7,307.7 / 5,495.8 ms | 21,178.5 / 22,205.2 ms | 68,523.3 ms | 1,072.9 ms | 860.0 ms |
 | **Lean 4 Verify** (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 968 | manual / 146 | no verifier / 342 | no verifier / 2 | no verifier / 106 |
-| **Code Tokens / LOC / Binary** | **12.0k tok / 1,173 LOC / 700–704 KB** | 22.5k tok / 2,554 LOC / 66 KB | 22.0k tok / 2,323 LOC / 10.78 MB | 18.2k tok / 2,965 LOC / 5.65 MB | 15.3k tok / 1,484 LOC / 38 KB | 12.3k tok / 1,352 LOC |
+| **Code Tokens / LOC / Binary** | **12.0k tok / 1,173 LOC / 708–712 KB** | 22.5k tok / 2,554 LOC / 66 KB | 22.0k tok / 2,323 LOC / 10.78 MB | 18.2k tok / 2,965 LOC / 5.65 MB | 15.3k tok / 1,484 LOC / 38 KB | 12.3k tok / 1,352 LOC |
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In runtime comparison on the `1.25M`-node corpus, Alien `-O2` beats `rustc -O` by **3.26x** on `parse-audit` (`164.0` vs `534.1 ms`) and **2.73x** on `parallel-batch` (`129.2` vs `352.5 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.15x** on `eval-symbolic` (`55.6` vs `64.2 ms`), beats Erlang/BEAM by **5.9x–9.0x** and Python by **13.7x–22.7x**, and runs alongside `gcc -O2` (`238.4` / `125.5 ms`), while compiling **2.0x–15.5x faster** than C `-O2` / Rust `-O`, **1.2x** faster than Go (`-O1`), and **3.3x–8.3x** faster than Erlang `erlc`.
+In runtime comparison on the `1.25M`-node corpus, Alien `-O2` beats `rustc -O` by **3.63x** on `parse-audit` (`119.6` vs `433.8 ms`) and **1.57x** on `parallel-batch` (`172.9` vs `271.0 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.40x** on `eval-symbolic` (`24.9` vs `59.9 ms`), beats Erlang/BEAM by **8.4x–14.5x** and Python by **18.7x–34.2x**, and beats `gcc -O2` (`134.1` / `256.3 ms`), while compiling **1.7x–9.6x faster** than C `-O2` / Rust `-O`, and **1.7x–5.0x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <sup>1</sup> *`live-codegen` is not a like-for-like compiler comparison: Alien uses its in-process W^X JIT (compile time of the host binary excluded from steady-state), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Python uses `exec`, and C/Rust/Go fork `cc`/`rustc`/`go build -buildmode=plugin`; it measures dynamic-codegen latency rather than general compiler throughput.*
