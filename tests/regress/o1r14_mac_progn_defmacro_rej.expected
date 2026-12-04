@@ -1,0 +1,1 @@
+COMPILE-ERROR: defmacro must be a top-level form, not inside (progn ...): m

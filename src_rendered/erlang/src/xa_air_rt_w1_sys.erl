@@ -2195,6 +2195,10 @@ xa_air_rt_w1s_gc_arena_routines() ->
                         'let',
                         [[saved_hp, i64, [load, i64, ['i64->ptr', ent], 0]], [cur_hp, i64, ['hp-get']]],
                         ['if', ['u<=', cur_hp, saved_hp], [tailcall, "rt_w1s_arena_exit_dirty", v]],
+                        ['tc-store', 'mv-roots', 0, [nil]],
+                        ['tc-store', 'mv-roots', 1, [nil]],
+                        ['tc-store', 'mv-roots', 2, [nil]],
+                        ['tc-store', 'mv-roots', 3, [nil]],
                         ['if', ['!=', ['and', flags, 2], 0], [tailcall, "rt_w1s_arena_exit_remchk", v]],
                         ['tc-store', 'arena-depth', new_depth],
                         [
@@ -9154,6 +9158,116 @@ xa_air_rt_w1s_lisp_io_routines() ->
         ],
         [
             routine,
+            "rt_w1s_pl_err_suffix",
+            [[src, val], [idx_in, i64], [slen, i64], [msg, val]],
+            '->',
+            nil,
+            [attrs, noguard, noreturn],
+            [
+                'let',
+                [
+                    [idx, i64, idx_in],
+                    [delim_p, i64, ['val->i64', [data, "rt_d_w1s_pl_delim"]]],
+                    [is_sb, b1, ['==', ['tc-load', sandbox], 2]]
+                ],
+                [
+                    while,
+                    ['<', idx, slen],
+                    ['if', is_sb, ['call-void', "rt_w1s_sb_tick"]],
+                    [
+                        'let*',
+                        [
+                            [base_p, i64, ['+', ['-', ['val->i64', src], 2], 16]],
+                            [c, i64, [zext, i64, [load, i8, ['i64->ptr', base_p], idx]]]
+                        ],
+                        [
+                            'if',
+                            ['==', c, 59],
+                            [
+                                'let',
+                                [
+                                    [
+                                        nl,
+                                        i64,
+                                        [
+                                            sar,
+                                            ['val->i64', [call, "rt_w1d_find_byte_short", ['i64->ptr', base_p], ['+', idx, 1], slen, 10]],
+                                            3
+                                        ]
+                                    ]
+                                ],
+                                ['set!', idx, ['if', ['<', nl, 0], slen, ['+', nl, 1]]],
+                                [continue]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['or', ['==', c, 34], ['==', c, 124]],
+                            [
+                                'let',
+                                [[term, i64, c], [j, i64, ['+', idx, 1]]],
+                                [
+                                    while,
+                                    ['<', j, slen],
+                                    [
+                                        'let',
+                                        [[ch, i64, [zext, i64, [load, i8, ['i64->ptr', base_p], j]]]],
+                                        ['if', ['==', ch, term], [break]],
+                                        ['if', ['==', ch, 92], ['set!', j, ['+', j, 2]], ['set!', j, ['+', j, 1]]]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['>=', j, slen],
+                                    [
+                                        progn,
+                                        [
+                                            'if',
+                                            ['==', term, 34],
+                                            ['call-void', "rt_w1s_pl_err", [data, "rt_d_w1s_pl_ustr"]],
+                                            ['call-void', "rt_w1s_pl_err", [data, "rt_d_w1s_pl_ubar"]]
+                                        ],
+                                        [ret]
+                                    ]
+                                ],
+                                ['set!', idx, ['+', j, 1]],
+                                [continue]
+                            ]
+                        ],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['==', c, 44],
+                                ['<', ['+', idx, 1], slen],
+                                ['==', [zext, i64, [load, i8, ['i64->ptr', base_p], ['+', idx, 1]]], 64]
+                            ],
+                            [progn, ['set!', idx, ['+', idx, 2]], [continue]]
+                        ],
+                        [
+                            'if',
+                            ['!=', [zext, i64, [load, i8, ['i64->ptr', delim_p], c]], 0],
+                            [progn, ['set!', idx, ['+', idx, 1]], [continue]]
+                        ],
+                        ['set!', idx, ['+', idx, 1]],
+                        [
+                            while,
+                            ['<', idx, slen],
+                            [
+                                'let',
+                                [[ch, i64, [zext, i64, [load, i8, ['i64->ptr', base_p], idx]]]],
+                                ['if', ['!=', [zext, i64, [load, i8, ['i64->ptr', delim_p], ch]], 0], [break]],
+                                ['set!', idx, ['+', idx, 1]]
+                            ]
+                        ]
+                    ]
+                ],
+                ['call-void', "rt_w1s_pl_err", msg],
+                [ret]
+            ]
+        ],
+        [
+            routine,
             "rt_w1s_parse_lisp_core",
             [[src, val], [as_val, i64]],
             '->',
@@ -9413,12 +9527,20 @@ xa_air_rt_w1s_lisp_io_routines() ->
                                             [
                                                 'if',
                                                 ['==', depth, 0],
-                                                [progn, ['call-void', "rt_w1s_pl_err", [data, "rt_d_w1s_pl_unexp"]], [ret, [nil]]]
+                                                [
+                                                    progn,
+                                                    ['call-void', "rt_w1s_pl_err_suffix", src, idx, slen, [data, "rt_d_w1s_pl_unexp"]],
+                                                    [ret, [nil]]
+                                                ]
                                             ],
                                             [
                                                 'if',
                                                 ['!=', ['val->i64', cur_q], 7],
-                                                [progn, ['call-void', "rt_w1s_pl_err", [data, "rt_d_w1s_pl_dang"]], [ret, [nil]]]
+                                                [
+                                                    progn,
+                                                    ['call-void', "rt_w1s_pl_err_suffix", src, idx, slen, [data, "rt_d_w1s_pl_dang"]],
+                                                    [ret, [nil]]
+                                                ]
                                             ],
                                             [
                                                 'let*',
@@ -9451,7 +9573,11 @@ xa_air_rt_w1s_lisp_io_routines() ->
                                                         [
                                                             'if',
                                                             dot_penult,
-                                                            [progn, ['call-void', "rt_w1s_pl_err", [data, "rt_d_w1s_pl_vdot"]], [ret, [nil]]]
+                                                            [
+                                                                progn,
+                                                                ['call-void', "rt_w1s_pl_err_suffix", src, idx, slen, [data, "rt_d_w1s_pl_vdot"]],
+                                                                [ret, [nil]]
+                                                            ]
                                                         ],
                                                         [
                                                             'if',

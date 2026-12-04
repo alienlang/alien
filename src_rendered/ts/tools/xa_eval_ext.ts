@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1035 fns, 0 structs | 142 effectful]
+// [Alien pure view (ts) | 1037 fns, 0 structs | 142 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -15000,7 +15000,10 @@ export function xaeMacDerivedP(s: string, am: XaeStrSet, i: bigint, n: bigint): 
   }
 }
 
-/** Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map. */
+/**
+ * Audits macro expansion output, rejecting emitted __xa_/__xam_ internals, forged/colliding __mg_ gensyms and values with
+ * no source syntax (maps, packed vectors, closures, futures; as the compiler's sandbox walker); returns the gensym map.
+ */
 export function xaeMacChkOutLoop(stk: readonly unknown[], args: unknown, mid: unknown, am: unknown, dids: XaeStrList, gm: ReadonlyMap<string, unknown>): ReadonlyMap<string, unknown> {
   if ((stk === null)) {
     return gm;
@@ -15045,10 +15048,53 @@ export function xaeMacChkOutLoop(stk: readonly unknown[], args: unknown, mid: un
       } else {
         return xaeMacChkOutLoop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm);
       }
+    } else if (al_truthy(xaeRawStructP(x))) {
+      return xaeMacChkOutLoop(cons(xaeRawStructInner(x), rem), args, mid, am, dids, gm);
     } else if (vecp(x)) {
       return xaeMacChkOutLoop(xaePushVecWork(x, al_wrap((al_len(x) - 1n)), rem), args, mid, am, dids, gm);
-    } else {
+    } else if (((x === null) || numberp(x) || f64p(x) || stringp(x))) {
       return xaeMacChkOutLoop(rem, args, mid, am, dids, gm);
+    } else {
+      return xaeRaise(("Macro output cannot contain a value with no source syntax: " + (al_truthy(xaeFuturep(x)) ? "#<future>" : formatSexp(x))));
+    }
+  }
+}
+
+/** Push each form of a proper or dotted list onto `stk` as `(in-progn . form)` for `xae-mac-chk-progn-defmacro`. */
+export function xaeMacTagForms(xs: unknown, inPg: unknown, stk: unknown): unknown {
+  if (pairp(xs)) {
+    return xaeMacTagForms(tail(xs), inPg, cons(cons(inPg, head(xs)), stk));
+  } else if ((xs === null)) {
+    return stk;
+  } else {
+    return cons(cons(inPg, xs), stk);
+  }
+}
+
+/**
+ * Rejects a user `defmacro` inside a top-level or module-level (progn ...), which macro collection never sees, with the
+ * compiler's message (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
+ */
+export function xaeMacChkPrognDefmacro(stk: unknown): unknown {
+  if ((!pairp(stk))) {
+    return true;
+  } else {
+    const it = head(stk);
+    const f = tail(it);
+    const rem = tail(stk);
+    if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
+      const hn = stringDowncase(String(head(f)));
+      if ((al_truthy(head(it)) && al_equal(hn, "defmacro"))) {
+        return xaeRaise(("defmacro must be a top-level form, not inside (progn ...): " + formatSexp(head(tail(f)))));
+      } else if ((al_equal(hn, "module") && pairp(tail(tail(f))))) {
+        return xaeMacChkPrognDefmacro(xaeMacTagForms(tail(tail(f)), head(it), rem));
+      } else if (al_equal(hn, "progn")) {
+        return xaeMacChkPrognDefmacro(xaeMacTagForms(tail(f), true, rem));
+      } else {
+        return xaeMacChkPrognDefmacro(rem);
+      }
+    } else {
+      return xaeMacChkPrognDefmacro(rem);
     }
   }
 }
@@ -15920,7 +15966,7 @@ export function xaeMacRetRefinementP(rawret: unknown): boolean {
   }
 }
 
-/** Expands top-level forms (splicing progn outputs, rejecting emitted modules, and expanding defs/laws). */
+/** Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws). */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeMacExpTopLoop(todo: unknown, mmap: unknown, mid: unknown, tot: unknown, menv: unknown, acc: unknown): unknown {
   if ((todo === null)) {
@@ -15932,6 +15978,8 @@ export function xaeMacExpTopLoop(todo: unknown, mmap: unknown, mid: unknown, tot
       const hn = stringDowncase(String(head(f)));
       if (al_equal(hn, "module")) {
         return xaeRaise("Macro expansion cannot emit (module ...) declarations");
+      } else if (al_equal(hn, "import")) {
+        return xaeRaise("Macro expansion cannot emit (import ...) declarations");
       } else if (al_equal(hn, "defmacro")) {
         if ((pairp(tail(f)) && symbolp(head(tail(f))) && mmap.has(stringDowncase(String(head(tail(f))))))) {
           return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, acc);
@@ -18229,6 +18277,7 @@ export function xaeSmvProgram(forms: unknown, smap: unknown): unknown {
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeEvalProgram(forms0: unknown, genv: unknown): unknown {
   const forms = xaeNormF64Lits(forms0);
+  const _pgdm = xaeMacChkPrognDefmacro(xaeMacTagForms(forms, null, null));
   const _nxam = (al_truthy(xaeHasDefmacroP(forms)) ? xaeMacChkNoXam(forms) : true);
   const hasmac = xaeHasDefmacroP(forms);
   const _pv0 = (al_truthy(hasmac) ? xaePviForms(forms) : xaePrevalidate(forms));

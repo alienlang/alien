@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 40 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 42 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -416,7 +416,7 @@ func xaAcrA64CfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap an
 			alEq(op, alSym("tbnz-far"))) {
 			blk := xaAcrA64MkRaw(bid, alWrap((icnt + 1)), nil, alSym("jcc"), nth(3, ins), true, lblsRev)
 			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
-		} else if alEq(op, alSym("b")) {
+		} else if (alEq(op, alSym("b")) || alEq(op, alSym("b-far"))) {
 			blk := xaAcrA64MkRaw(bid, alWrap((icnt + 1)), nil, alSym("jmp"), nth(1, ins), nil, lblsRev)
 			return xaAcrA64CfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
 		} else if alEq(op, alSym("ret")) {
@@ -610,49 +610,76 @@ func xaAcrA64CfgResolve(rawVec any, i any, nb any, lblMap any, jtblMap any, fnNa
 	}
 }
 
-// Mark all successor block IDs in has-in as having an incoming edge in the poll-free CFG.
+// True iff an AArch64 label is function-local: a number or a ".L" string (as xa-be-a64-peep-local-lbl-p);
+// any other string label is global and can be entered from outside the function.
 // local
-func xaAcrA64MarkSuccs(succs any, hasIn any) any {
-	if (succs == nil) {
-		return hasIn
+func xaAcrA64LocalLblP(lbl any) any {
+	return alOr(numberp(lbl), func() any { return xaAcrA64StartsWithP(lbl, ".L") })
+}
+
+// True iff a block's labels include a global entry label other than a jump-table target (xjta_/xjtd_ trampolines and
+// xjtb_ direct targets), which is entered only through a jtbl edge.
+// local
+func xaAcrA64LblsGlobalP(lbls any) any {
+	if (lbls == nil) {
+		return nil
+	} else if ((!alTruthy(xaAcrA64LocalLblP(alHead(lbls)))) &&
+		(!(alTruthy(xaAcrA64StartsWithP(alHead(lbls), "xjta_")))) &&
+		(!(alTruthy(xaAcrA64StartsWithP(alHead(lbls), "xjtd_")))) &&
+		(!(alTruthy(xaAcrA64StartsWithP(alHead(lbls), "xjtb_"))))) {
+		return true
 	} else {
-		return xaAcrA64MarkSuccs(alTail(succs), xaSbPut(alHead(succs), true, hasIn))
+		return xaAcrA64LblsGlobalP(alTail(lbls))
 	}
 }
 
-// Collect in-degree presence map across all blocks in the poll-free CFG.
+// Collect AArch64 address-taken labels over every instruction, dead blocks included: the label operand of
+// adr-lbl/adr-lbl-add/adr-ldr-x (2), adr-str-x (3), and u64-lbl/addr/bl (1). A catch frame's handler adr makes
+// its landing pad enterable by runtime unwind; branch targets are CFG edges, not entries.
 // local
-func xaAcrA64CollectIndeg(rawVec any, succsV any, i any, nb any, hasIn any) any {
-	if (i >= nb) {
-		return hasIn
+func xaAcrA64AddrRefs(xs any, refs any) any {
+	if (xs == nil) {
+		return refs
 	} else {
-		rb := alAt(rawVec, i)
-		has1 := func() any { if (alTruthy(nth(2, rb)) && (alWrap((i + 1)) < nb)) { return xaSbPut(alWrap((i + 1)), true, hasIn) }; return hasIn }()
-		return xaAcrA64CollectIndeg(
-			rawVec,
-			succsV,
-			alWrap((i + 1)),
-			nb,
-			xaAcrA64MarkSuccs(alAt(succsV, i), has1),
-		)
+		ins := alHead(xs)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
+		if (alEq(op, alSym("adr-lbl")) || alEq(op, alSym("adr-lbl-add")) || alEq(op, alSym("adr-ldr-x"))) {
+			return xaAcrA64AddrRefs(alTail(xs), xaSbPut(nth(2, ins), true, refs))
+		} else if alEq(op, alSym("adr-str-x")) {
+			return xaAcrA64AddrRefs(alTail(xs), xaSbPut(nth(3, ins), true, refs))
+		} else if (alEq(op, alSym("u64-lbl")) || alEq(op, alSym("addr")) || alEq(op, alSym("bl"))) {
+			return xaAcrA64AddrRefs(alTail(xs), xaSbPut(nth(1, ins), true, refs))
+		} else {
+			return xaAcrA64AddrRefs(alTail(xs), refs)
+		}
 	}
 }
 
-// Collect entry roots (block 0 plus any other non-jtbl block with in-degree 0).
+// True iff any label in lbls is in the address-taken label set refs.
 // local
-func xaAcrA64CollectRoots(rawVec any, i any, nb any, hasIn any, acc any) any {
+func xaAcrA64LblsInRefsP(lbls any, refs any) any {
+	if (lbls == nil) {
+		return nil
+	} else if alTruthy(xaSbHasP(alHead(lbls), refs)) {
+		return true
+	} else {
+		return xaAcrA64LblsInRefsP(alTail(lbls), refs)
+	}
+}
+
+// Collect the poll-free entry roots: block 0, every block with a global entry label, and every block with an
+// address-taken label, regardless of incoming edges (an edge from a dead block or a polled path never shields a
+// landing pad that runtime unwind enters directly). An unreferenced local label never executes: not a root.
+// local
+func xaAcrA64CollectRoots(rawVec any, i any, nb any, refs any, acc any) any {
 	if (i >= nb) {
 		return reverse(acc)
 	} else {
 		lbls := nth(6, alAt(rawVec, i))
-		if ((i == 0) ||
-			((!(alTruthy(xaSbHasP(i, hasIn)))) &&
-				(!(lbls == nil)) &&
-				(!(alTruthy(xaAcrA64LblsHasPfxP(lbls, "xjta_")))) &&
-				(!(alTruthy(xaAcrA64LblsHasPfxP(lbls, "xjtd_")))))) {
-			return xaAcrA64CollectRoots(rawVec, alWrap((i + 1)), nb, hasIn, alCons(i, acc))
+		if ((i == 0) || alTruthy(xaAcrA64LblsGlobalP(lbls)) || alTruthy(xaAcrA64LblsInRefsP(lbls, refs))) {
+			return xaAcrA64CollectRoots(rawVec, alWrap((i + 1)), nb, refs, alCons(i, acc))
 		} else {
-			return xaAcrA64CollectRoots(rawVec, alWrap((i + 1)), nb, hasIn, acc)
+			return xaAcrA64CollectRoots(rawVec, alWrap((i + 1)), nb, refs, acc)
 		}
 	}
 }
@@ -702,8 +729,7 @@ func xaAcrVerifyPostRaCfgA64Opts(fnName any, irList any, jtblMap any) any {
 			icntV := nth(0, rr)
 			succsV := nth(1, rr)
 			extV := nth(2, rr)
-			hasIn := xaAcrA64CollectIndeg(rawVec, succsV, 0, nb, map[any]any{})
-			roots := xaAcrA64CollectRoots(rawVec, 0, nb, hasIn, nil)
+			roots := xaAcrA64CollectRoots(rawVec, 0, nb, xaAcrA64AddrRefs(irList, map[any]any{}), nil)
 			_e := xaAcrA64CheckEntryTail(roots, map[any]any{}, succsV, extV, fnName)
 			mx := xaAcrCfgAllPaths(
 				0,
@@ -1097,7 +1123,70 @@ func xaAcrSelftestA64() any {
 				"f_bad_tail",
 				[]any{[]any{alSym("lbl"), "f_bad_tail"}, []any{alSym("b"), "other_fn"}},
 			)
-			if (!(pairp(pOk) && alTruthy(alHead(pOk)))) {
+			_m3 := xaAcrA64StExpectCfgErr(
+				"shield-bypass-dead-edge-into-pad",
+				"f_shield",
+				[]any{
+					[]any{alSym("lbl"), "f_shield"},
+					[]any{alSym("adr-lbl"), 0, 90000002},
+					[]any{alSym("bl"), "rt_acr_poll"},
+					[]any{alSym("ret")},
+					[]any{alSym("lbl"), 90000001},
+					[]any{alSym("b"), 90000002},
+					[]any{alSym("lbl"), 90000002},
+					[]any{alSym("b"), "other_fn"},
+				},
+			)
+			_m4 := xaAcrA64StExpectCfgErr(
+				"polled-edge-into-pad",
+				"f_polled_pad",
+				[]any{
+					[]any{alSym("lbl"), "f_polled_pad"},
+					[]any{alSym("adr-lbl"), 0, 90000002},
+					[]any{alSym("bl"), "rt_acr_poll"},
+					[]any{alSym("b"), 90000002},
+					[]any{alSym("lbl"), 90000002},
+					[]any{alSym("b"), "other_fn"},
+				},
+			)
+			dtOk := xaAcrVerifyPostRaCfgA64(
+				"f_dead_tramp",
+				[]any{
+					[]any{alSym("lbl"), "f_dead_tramp"},
+					[]any{alSym("bl"), "rt_acr_poll"},
+					[]any{alSym("subs-i"), 0, 0, 7},
+					[]any{alSym("bcond"), "ne", 90000040},
+					[]any{alSym("b"), 90000042},
+					[]any{alSym("lbl"), 90000039},
+					[]any{alSym("b"), 90000040},
+					[]any{alSym("lbl"), 90000042},
+					[]any{alSym("b"), "other_fn"},
+					[]any{alSym("lbl"), 90000040},
+					[]any{alSym("bl"), "rt_b_map_get_raw"},
+					[]any{alSym("b"), 90000042},
+				},
+			)
+			jtOk := xaAcrVerifyPostRaCfgA64Opts(
+				"f_jt",
+				[]any{
+					[]any{alSym("lbl"), "f_jt"},
+					[]any{alSym("bl"), "rt_acr_poll"},
+					[]any{alSym("adr-lbl"), 16, "xjtbl_1"},
+					[]any{alSym("ldr-rx"), 16, 16, 0, 1},
+					[]any{alSym("br"), 16},
+					[]any{alSym("lbl"), "xjtb_2"},
+					[]any{alSym("b"), "other_fn"},
+					[]any{alSym("lbl"), "xjtb_3"},
+					[]any{alSym("ret")},
+				},
+				xaSbPut("xjtbl_1", []any{"xjtb_2", "xjtb_3"}, map[any]any{}),
+			)
+			if (!(pairp(pOk) &&
+				alTruthy(alHead(pOk)) &&
+				pairp(dtOk) &&
+				alTruthy(alHead(dtOk)) &&
+				pairp(jtOk) &&
+				alTruthy(alHead(jtOk)))) {
 				panic("acr-a64-selftest: positive CFG check failed")
 			} else {
 				fgIr := []any{

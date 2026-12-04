@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Macro output must be source syntax: a quoted map value used to compile to nil (a silent wrong value) and alien-eval
+;; returned the map; both now reject it.
+(defmacro m () (list 'quote (map "a" 1)))
+(def main () (m))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 444 fns, 0 structs | 168 effectful]
+// [Alien pure view (ts) | 451 fns, 0 structs | 169 effectful]
 // effects: sys-exec=58, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3346,6 +3346,8 @@ export function xacDoJit(opts: XacOpts, selfDir: string, t0: bigint): bigint {
     return xacErrOpts(opts, "jit", "--jit-aln does not support --bench", 1n, t0);
   } else if (al_truthy(opts.get("profile"))) {
     return xacErrOpts(opts, "jit", "--jit-aln does not support --profile / --profile-json", 1n, t0);
+  } else if ((!(opts.get("trace") === null))) {
+    return xacErrOpts(opts, "jit", "--jit-aln does not support --trace", 1n, t0);
   } else if (al_truthy(opts.get("format-program"))) {
     return xacErrOpts(opts, "jit", "--jit-aln does not support --format-program", 1n, t0);
   } else if ((al_truthy(a64) && al_truthy(safeJit) && (!al_truthy(xacJitHostA64P())))) {
@@ -4271,7 +4273,11 @@ export function xacAcrNoNeedlesP(src: string, needles: XacStrList): boolean {
   }
 }
 
-/** Conservatively check whether single-file source path is strictly actor-free for stock delegation under --acr. */
+/**
+ * Conservatively check whether single-file source path is strictly actor-free for stock delegation under --acr.
+ * The reader folds ASCII case in every symbol (`SPAWN`, `|Import|` and `DefMacro` name the lowercase forms), so the
+ * lowercase needles are matched against an ASCII-lowercased copy of the source.
+ */
 /** @caps (!fs-ro !try) */
 export function xacAcrSourceActorFreeP(path: string): boolean {
   const r = xaTry(
@@ -4282,7 +4288,7 @@ export function xacAcrSourceActorFreeP(path: string): boolean {
   if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
     return null;
   } else {
-    return xacAcrNoNeedlesP(al_at(r, 1n), [
+    return xacAcrNoNeedlesP(stringDowncase(al_at(r, 1n)), [
       "import",
       "load",
       "include",
@@ -4578,7 +4584,98 @@ export function xacManifestDupErr(manifest: string, strict: boolean): unknown {
   return xacDupScanFiles(xacManifestDupPaths(readFile(manifest), 0n, xacDirname(manifest), null), new Map(), strict);
 }
 
-/** Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, and output aliasing before building. */
+/** Name defined by a top-level `def`/`defun`/`def-`/`defun-local` form (plain or generic `(name tp ...)` header), or nil. */
+export function xacTopDefName(f: unknown): unknown {
+  if ((pairp(f) &&
+    symbolp(head(f)) &&
+    pairp(tail(f)) &&
+    al_truthy(xacStrListContainsP(["def", "defun", "def-", "defun-local"], String(head(f)))))) {
+    const nm = nth(1n, f);
+    if (symbolp(nm)) {
+      return String(nm);
+    } else if ((pairp(nm) && symbolp(head(nm)) && pairp(tail(nm)))) {
+      return String(head(nm));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** True when a top-level `(export ...)` form's symbol list names `nm`. */
+export function xacExportNamesP(syms: unknown, nm: string): boolean {
+  if ((!pairp(syms))) {
+    return null;
+  } else if ((symbolp(head(syms)) && al_equal(String(head(syms)), nm))) {
+    return true;
+  } else {
+    return xacExportNamesP(tail(syms), nm);
+  }
+}
+
+/** Scan top-level forms into `#(cli-main-public fn-defined exports-seen cli-main-listed)` for `xac-run-shadowed-p`. */
+export function xacRunShadowScan(forms: unknown, fn: string, acc: readonly unknown[]): readonly unknown[] {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const hd = ((pairp(f) && symbolp(head(f))) ? String(head(f)) : "");
+    const nm = xacTopDefName(f);
+    return xacRunShadowScan(tail(forms), fn, (al_equal(hd, "export") ? [
+      al_at(acc, 0n),
+      al_at(acc, 1n),
+      true,
+      al_or(al_at(acc, 3n), () => xacExportNamesP(tail(f), "xa-cli-main"))
+    ] : ((nm === null) ? acc : [
+      al_or(
+        al_at(acc, 0n),
+        () => (al_equal(nm, "xa-cli-main") && (al_equal(hd, "def") || al_equal(hd, "defun")))
+      ),
+      al_or(al_at(acc, 1n), () => al_equal(nm, fn)),
+      al_at(acc, 2n),
+      al_at(acc, 3n)
+    ])));
+  }
+}
+
+/**
+ * A compiled program whose exported `xa-cli-main` owns argv ignores `--call`, so `--run <fn>` naming another
+ * top-level function of the entry file would silently run `xa-cli-main` instead (`--jit-aln` calls `fn`).
+ */
+/** @caps (!fs-ro !try) */
+export function xacRunShadowedP(path: string, fn: unknown): boolean {
+  if (((!stringp(fn)) || al_equal(stringDowncase(fn), "xa-cli-main"))) {
+    return null;
+  } else {
+    const r = xaTry(
+      (() => {
+        return readFile(path);
+      })
+    );
+    const txt = (al_eq(al_at(r, 0n), sym("ok")) ? al_at(r, 1n) : "");
+    if ((stringFind(stringDowncase(txt), "xa-cli-main", 0n) < 0n)) {
+      return null;
+    } else {
+      const pr = tryParseLisp(txt);
+      if ((!(al_eq(al_at(pr, 0n), sym("ok"))))) {
+        return null;
+      } else {
+        const acc = xacRunShadowScan(al_at(pr, 1n), stringDowncase(fn), [null, null, null, null]);
+        return (
+          al_truthy(al_at(acc, 0n))
+            ? (al_truthy(al_at(acc, 1n)) ? ((!(al_truthy(al_at(acc, 2n)))) ? true : al_at(acc, 3n)) : null)
+            : null
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, --run shadowing and output
+ * aliasing before building.
+ */
 /** @caps (!io !fs !net !exec !try) */
 export function xacDoCompile(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   const fileP = opts.get("file");
@@ -4591,6 +4688,8 @@ export function xacDoCompile(opts: XacOpts, selfDir: string, t0: bigint): bigint
     return xacErrOpts(opts, "cli", ("input file not found: " + fileP), 1n, t0);
   } else if (((!(manP === null)) && (!al_truthy(xacRegularFileP(manP))))) {
     return xacErrOpts(opts, "cli", ("manifest file not found: " + manP), 1n, t0);
+  } else if (((!(fileP === null)) && al_truthy(xacRunShadowedP(fileP, opts.get("run"))))) {
+    return xacErrOpts(opts, "run", ("--run " + opts.get("run") + " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv" + " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call " + opts.get("run") + ")"), 1n, t0);
   } else {
     const dupErr = ((manP === null) ? null : xacManifestDupErr(manP, al_bool((opts.get("xao-cache") === null))));
     if (stringp(dupErr)) {
@@ -9474,6 +9573,77 @@ export function xacAcrConflictErr(opts: XacOpts): unknown {
   }
 }
 
+/** Name the batch-compile, daemon-control or warm-eval mode selected in opts (the CLI stage label), or nil. */
+export function xacDaemonLikeMode(opts: XacOpts): unknown {
+  if (al_truthy(opts.get("compile-daemon"))) {
+    return "compile-daemon";
+  } else if (al_truthy(opts.get("daemon-start"))) {
+    return "daemon-start";
+  } else if (al_truthy(opts.get("daemon-stop"))) {
+    return "daemon-stop";
+  } else if (al_truthy(opts.get("daemon-status"))) {
+    return "daemon-status";
+  } else if ((!(opts.get("eval-fast") === null))) {
+    return "eval-fast";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * First per-build flag in opts that mode cannot honor, as it would be spelled on the command line, or nil:
+ * `--compile-daemon` serves every batch request with the default packed x86-64 `-O1` shaken build and all capabilities,
+ * the daemon controls build nothing, and `--eval-fast` runs in the daemon's sandboxed eval worker (which validates
+ * `--caps` itself).
+ */
+export function xacDaemonDroppedFlag(opts: XacOpts, mode: string): unknown {
+  const caps = opts.get("caps");
+  if (((!(caps === null)) && (!(al_equal(mode, "eval-fast"))) && (!(al_equal(caps, "all"))))) {
+    return ("--caps " + caps);
+  } else if (al_truthy(opts.get("check-contracts"))) {
+    return "--check-contracts";
+  } else if ((!(opts.get("trace") === null))) {
+    return "--trace";
+  } else if (al_truthy(opts.get("profile"))) {
+    if (al_truthy(opts.get("profile-json"))) {
+      return "--profile-json";
+    } else {
+      return "--profile";
+    }
+  } else if (al_truthy(opts.get("o2"))) {
+    return "-O2";
+  } else if (al_truthy(xacA64TargetP(opts))) {
+    return "--target aarch64-linux";
+  } else if (al_truthy(opts.get("no-shake"))) {
+    return "--no-shake";
+  } else if ((al_truthy(opts.get("shake")) && (!(al_equal(mode, "compile-daemon"))))) {
+    return "--shake";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Fail closed instead of silently dropping a capability restriction, contract checks, tracing, profiling, -O2, an
+ * AArch64 target or a shake setting that the batch compile daemon, the daemon controls or `--eval-fast` cannot apply.
+ */
+export function xacDaemonFlagsConflictErr(opts: XacOpts): unknown {
+  const mode = xacDaemonLikeMode(opts);
+  const bad = ((mode === null) ? null : xacDaemonDroppedFlag(opts, mode));
+  if ((bad === null)) {
+    return null;
+  } else if (al_equal(mode, "compile-daemon")) {
+    return cons(
+      mode,
+      ("--compile-daemon does not support " + bad + " (batch requests always build the default x86-64 -O1 binary with all capabilities)")
+    );
+  } else if (al_equal(mode, "eval-fast")) {
+    return cons(mode, ("--eval-fast does not support " + bad));
+  } else {
+    return cons(mode, ("--" + mode + " does not support " + bad + " (pass build flags per request on --fast)"));
+  }
+}
+
 /** Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes. */
 export function xacNoTypecheckConflictErr(opts: XacOpts): unknown {
   if ((opts.get("no-typecheck") === null)) {
@@ -9540,7 +9710,7 @@ export function xaCliMain(): bigint {
         } else {
           return cons("verify-native", ce);
         }
-      })() : ((!(xacStrictTypesConflictErr(opts0) === null)) ? xacStrictTypesConflictErr(opts0) : ((!(xacAcrConflictErr(opts0) === null)) ? xacAcrConflictErr(opts0) : ((!(xacNoTypecheckConflictErr(opts0) === null)) ? xacNoTypecheckConflictErr(opts0) : ((!(xacFmtOnlyOptErr(opts0) === null)) ? cons("cli", xacFmtOnlyOptErr(opts0)) : (al_truthy(opts0.get("fmt")) ? (() => {
+      })() : ((!(xacStrictTypesConflictErr(opts0) === null)) ? xacStrictTypesConflictErr(opts0) : ((!(xacAcrConflictErr(opts0) === null)) ? xacAcrConflictErr(opts0) : ((!(xacDaemonFlagsConflictErr(opts0) === null)) ? xacDaemonFlagsConflictErr(opts0) : ((!(xacNoTypecheckConflictErr(opts0) === null)) ? xacNoTypecheckConflictErr(opts0) : ((!(xacFmtOnlyOptErr(opts0) === null)) ? cons("cli", xacFmtOnlyOptErr(opts0)) : (al_truthy(opts0.get("fmt")) ? (() => {
         const ce = xacFmtConflictErr(opts0);
         if ((ce === null)) {
           return null;
@@ -9561,7 +9731,7 @@ export function xaCliMain(): bigint {
         } else {
           return cons((al_truthy(opts0.get("emit-air-l")) ? "emit-air-l" : "emit-air"), ce);
         }
-      })() : null))))))))))));
+      })() : null)))))))))))));
       if ((!(preErr === null))) {
         return xacErrOpts(opts0, head(preErr), tail(preErr), 1n, t0);
       } else {

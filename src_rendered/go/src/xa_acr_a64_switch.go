@@ -395,20 +395,51 @@ func xaAcrA64DescReleaseIr() any {
 	}
 }
 
-// Clear a retired descriptor or TC in 16-byte pairs before publishing it for reuse.
+// Clear a retired descriptor or only the live control/root regions of a TC before reuse.
 // local
 func xaAcrA64ClearIr() any {
 	return []any{
 		[]any{alSym("lbl"), "rt_acr_clear_desc"},
 		[]any{alSym("movz"), 1, 14, 0},
-		[]any{alSym("b"), "rt_acr_clear_zero"},
-		[]any{alSym("lbl"), "rt_acr_clear_tc"},
-		[]any{alSym("movz"), 1, 8192, 0},
-		[]any{alSym("lbl"), "rt_acr_clear_zero"},
+		[]any{alSym("lbl"), "rt_acr_clear_desc.loop"},
 		[]any{alSym("stp-off"), 31, 31, 0, 0},
 		[]any{alSym("add-i"), 0, 0, 16},
 		[]any{alSym("subs-i"), 1, 1, 1},
-		[]any{alSym("bcond"), "ne", "rt_acr_clear_zero"},
+		[]any{alSym("bcond"), "ne", "rt_acr_clear_desc.loop"},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), "rt_acr_clear_tc"},
+		[]any{alSym("mov-rr"), 9, 0},
+		[]any{alSym("movz"), 1, 32, 0},
+		[]any{alSym("lbl"), "rt_acr_clear_tc.fixed"},
+		[]any{alSym("stp-off"), 31, 31, 0, 0},
+		[]any{alSym("add-i"), 0, 0, 16},
+		[]any{alSym("subs-i"), 1, 1, 1},
+		[]any{alSym("bcond"), "ne", "rt_acr_clear_tc.fixed"},
+		[]any{alSym("add-i12"), 0, 9, 15},
+		[]any{alSym("add-i"), 0, 0, 1952},
+		[]any{alSym("stp-off"), 31, 31, 0, 0},
+		[]any{alSym("stp-off"), 31, 31, 0, 2},
+		[]any{alSym("add-i12"), 0, 9, 15},
+		[]any{alSym("add-i"), 0, 0, 4032},
+		[]any{alSym("stp-off"), 31, 31, 0, 0},
+		[]any{alSym("stp-off"), 31, 31, 0, 2},
+		[]any{alSym("stp-off"), 31, 31, 0, 4},
+		[]any{alSym("stp-off"), 31, 31, 0, 6},
+		[]any{alSym("add-i12"), 0, 9, 17},
+		[]any{alSym("movz"), 1, 10, 0},
+		[]any{alSym("lbl"), "rt_acr_clear_tc.cache"},
+		[]any{alSym("stp-off"), 31, 31, 0, 0},
+		[]any{alSym("add-i"), 0, 0, 16},
+		[]any{alSym("subs-i"), 1, 1, 1},
+		[]any{alSym("bcond"), "ne", "rt_acr_clear_tc.cache"},
+		[]any{alSym("str-x"), 31, 0, 0},
+		[]any{alSym("add-i12"), 0, 9, 30},
+		[]any{alSym("movz"), 1, 7, 0},
+		[]any{alSym("lbl"), "rt_acr_clear_tc.acr"},
+		[]any{alSym("stp-off"), 31, 31, 0, 0},
+		[]any{alSym("add-i"), 0, 0, 16},
+		[]any{alSym("subs-i"), 1, 1, 1},
+		[]any{alSym("bcond"), "ne", "rt_acr_clear_tc.acr"},
 		[]any{alSym("ret")},
 	}
 }
