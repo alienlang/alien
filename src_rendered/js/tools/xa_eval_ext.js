@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1037 fns, 0 structs | 142 effectful]
+// [Alien pure view (js) | 1043 fns, 0 structs | 142 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -442,9 +442,11 @@ function xaeFuturep(v) {
 }
 
 /**
- * genv = (vec bindings node peers crashed is-child structs stash env-id depth ctr chk fcache barrier try-depth nest-try)
+ * genv slots: bindings, node, peers, crashed, child, structs, stash, env-id, depth, contracts,
+ * pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode.
  * Reads the global symbol-to-value binding map from evaluator state.
  */
+// local
 /** @param {readonly unknown[]} genv @returns {XaeSymMap} */
 function xaeGenvBindings(genv) {
   return al_at(genv, 0n);
@@ -480,12 +482,6 @@ function xaeGenvStructs(genv) {
   return al_at(genv, 5n);
 }
 
-/** Tests whether the current evaluator environment has registered any unboxed raw-i64 or raw-f64 struct type. */
-/** @param {readonly unknown[]} genv @returns {boolean} */
-function xaeGenvHasRawP(genv) {
-  return al_bool(xaeGenvStructs(genv).has(sym("__xae_has_raw_struct__")));
-}
-
 /** Reads the selective-receive mailbox stash of unmatched actor messages. */
 /** @param {readonly unknown[]} genv @returns {readonly unknown[]} */
 function xaeGenvStash(genv) {
@@ -506,6 +502,7 @@ function xaeGenvPureP(genv) {
 }
 
 /** Reads the current non-tail evaluation nesting depth for recursion-limit enforcement. */
+// local
 /** @param {readonly unknown[]} genv @returns {bigint} */
 function xaeGenvDepth(genv) {
   return al_at(genv, 8n);
@@ -554,9 +551,17 @@ function xaeGenvArenaDepth(genv) {
 }
 
 /** Returns non-zero once any hot pure builtin has been globally redefined, disabling direct fast paths. */
+// local
 /** @param {readonly unknown[]} genv @returns {bigint} */
 function xaeGenvHotRedef(genv) {
   return al_at(genv, 16n);
+}
+
+/** Only certified closed CLI programs may omit raw-wrapper reconciliation in native HAMT operations. */
+// local
+/** @param {readonly unknown[]} genv @returns {boolean} */
+function xaeGenvPlainMapsP(genv) {
+  return al_eq(al_at(genv, 17n), sym("plain-maps"));
 }
 
 /** Returns updated evaluator state with a replaced global binding map. */
@@ -672,6 +677,7 @@ function xaeUnboundSentinel() {
 }
 
 /** Resolves lexical and global bindings before falling back to the unbound t/nil constants. */
+// local
 /** @param {string} sym_2 @param {XaeLenv} lenv @param {readonly unknown[]} genv */
 function xaeEnvLookup(sym_2, lenv, genv) {
   const ent = xaeLenvFind(sym_2, lenv);
@@ -721,6 +727,7 @@ function xaeHotBiP(sym_2) {
     case sym("fx>="):
     case sym("f64+"):
     case sym("f64-"):
+    case sym("byte"):
     {
       return true;
     }
@@ -1464,14 +1471,14 @@ function xaeScanStr(s, idx, n, segStart, acc, term) {
 
 /**
  * Token kinds: 1=LPAREN, 2=RPAREN, 3=QUOTE, 4=STR, 5=ATOM, 6=HASH_LPAREN, 7=QUASIQUOTE, 8=UNQUOTE, 9=UNQUOTE_SPLICING, 10=|SYMBOL|
- * Lexes complete input before parsing so a later lexical error still takes precedence over a structural error.
+ * Lexes complete input in reverse order so lexical errors still take precedence over structural errors.
  */
 // local
 /** @param {string} s @param {bigint} start @param {bigint} n @param {XaeTaggedList} acc @returns {XaeTaggedList} */
 function xaeTokLoop(s, start, n, acc) {
   const idx = bytesSkipWs(s, start);
   if ((idx >= n)) {
-    return reverse(acc);
+    return acc;
   } else {
     const cc = al_at(s, idx);
     const next = al_wrap((idx + 1n));
@@ -1744,19 +1751,23 @@ function xaeCloseFrame(fkind, ritems) {
 }
 
 /** Wraps a completed datum in any pending prefix quotes and appends it to the active parser frame. */
+// local
 /** @param {readonly (readonly unknown[])[]} stk @param {readonly bigint[]} kstk @param {readonly (readonly bigint[])[]} qstk @param {XaeTaggedList} toks @returns {readonly unknown[]} */
 function xaeParseAttach(val, stk, kstk, qstk, toks) {
   const qs = head(qstk);
-  const w = xaeWrapQuotes(((!(qs === null)) ? xaeUndot(val) : val), qs);
-  const nstk = cons(cons(w, head(stk)), tail(stk));
-  const nqstk = cons(null, tail(qstk));
-  return xaeParseLoop(toks, nstk, kstk, nqstk);
+  if ((qs === null)) {
+    return xaeParseLoop(toks, cons(cons(val, head(stk)), tail(stk)), kstk, qstk);
+  } else {
+    const w = xaeWrapQuotes(xaeUndot(val), qs);
+    return xaeParseLoop(toks, cons(cons(w, head(stk)), tail(stk)), kstk, cons(null, tail(qstk)));
+  }
 }
 
 /**
  * kstk kinds: 0=TOP, 1=LIST, 2=VEC
  * Iterative shift-reduce S-expression parser enforcing balanced frames, quotes, and dotted-pair rules.
  */
+// local
 /** @param {XaeTaggedList} toks @param {readonly (readonly unknown[])[]} stk @param {readonly bigint[]} kstk @param {readonly (readonly bigint[])[]} qstk @returns {readonly unknown[]} */
 function xaeParseLoop(toks, stk, kstk, qstk) {
   if ((toks === null)) {
@@ -1822,14 +1833,12 @@ function xaeParseLoop(toks, stk, kstk, qstk) {
   }
 }
 
-/**
- * The compiler merges identical string / BigInt literals into one constant, so
- * (eq "ab" "ab") is t in compiled code: intern literals per source text.
- */
+/** Interns string and BigInt literals for eq parity while restoring the reversed tokens to source order. */
+// local
 /** @param {XaeTaggedList} toks @param {ReadonlyMap<unknown, unknown>} m @param {XaeTaggedList} acc @returns {XaeTaggedList} */
 function xaeInternToks(toks, m, acc) {
   if ((toks === null)) {
-    return reverse(acc);
+    return acc;
   } else {
     const tok = head(toks);
     const kind = head(tok);
@@ -2681,6 +2690,7 @@ function xaeEvalNtRaw(expr, lenv, genv) {
 }
 
 /** Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes). */
+// local
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalNtD(expr, lenv, genv, d) {
   if (symbolp(expr)) {
@@ -2773,6 +2783,7 @@ function xaeEvalArgsLoopD(exprs, lenv, genv, d, acc) {
 }
 
 /** Builds short (0..3) call argument lists directly with unboxed depth `d`, preserving left-to-right effects and errors. */
+// local
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalArgsD(exprs, lenv, genv, d) {
   if ((exprs === null)) {
@@ -3198,6 +3209,7 @@ function xaeBindParamsFast(params, args, lenv, fnName) {
 }
 
 /** Dispatches the hottest pure builtins directly without syncing depth into genv, falling back to xae-dispatch-builtin. */
+// local
 /** @param {string} bname @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeDispatchBuiltinD(bname, argVals, genv, d) {
   switch (bname) {
@@ -3344,6 +3356,7 @@ function xaeDispatchBuiltinD(bname, argVals, genv, d) {
 }
 
 /** Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup. */
+// local
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeApplyTailD(fn, argVals, genv, d) {
   if ((!al_truthy(functionp(fn)))) {
@@ -6648,14 +6661,7 @@ function xaeEvalDefstruct(args, genv) {
     const predsym = stringToSymbol((nstr + "-p"));
     const _rm = xaeChkReservedName(mksym);
     const _rp = xaeChkReservedName(predsym);
-    const smap1 = (() => {
-      const s0 = mapPut(mapPut(mapPut(smap0, sname, cons(tag, nf)), stringToSymbol(("__raw_tag:" + String(tag))), rawKind), stringToSymbol(("__stype:" + nstr)), true);
-      if ((rawKind === null)) {
-        return s0;
-      } else {
-        return mapPut(s0, sym("__xae_has_raw_struct__"), true);
-      }
-    })();
+    const smap1 = mapPut(mapPut(mapPut(smap0, sname, cons(tag, nf)), stringToSymbol(("__raw_tag:" + String(tag))), rawKind), stringToSymbol(("__stype:" + nstr)), true);
     const g1 = xaeGenvWithStructs(genv, smap1);
     const g2 = xaeEnvDefineGlobal(mksym, (
       (rawKind === null)
@@ -7172,6 +7178,7 @@ function xaeShieldedBiAliasName(s) {
 }
 
 /** Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity). */
+// local
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalCallSlow(hd, args, lenv, genv, d) {
   const bn = xaeShieldedBiAliasName(String(hd));
@@ -7190,15 +7197,34 @@ function xaeEvalCallSlow(hd, args, lenv, genv, d) {
 }
 
 /** Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv. */
+// local
 /** @param {string} hd @param {XaeLenv} lenv @param {readonly unknown[]} genv @returns {boolean} */
 function xaeHotUnshadowedP(hd, lenv, genv) {
   return (al_bool((xaeGenvHotRedef(genv) === 0n)) && al_bool((xaeLenvFind(hd, lenv) === null)));
 }
 
 /** Dispatches Alien special forms via O(1) `case` with explicit unboxed depth `d`, preserving Wave 1+2 typing and direct unshadowed hot-builtin fast paths. */
+// local
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalSpecialD(hd, args, lenv, genv, d) {
   switch (hd) {
+    case sym("byte"):
+    {
+      if ((pairp(args) &&
+        pairp(tail(args)) &&
+        (tail(tail(args)) === null) &&
+        al_truthy(xaeHotUnshadowedP(sym("byte"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((stringp(a) && numberp(b) && (b >= 0n) && (b < al_len(a)))) {
+          return [al_at(a, b), ng2];
+        } else {
+          return [xaeBByte([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
     case sym("if"):
     {
       if (((!pairp(args)) ||
@@ -8315,6 +8341,7 @@ function xaeEvalThreadSteps(steps, val, lenv, genv) {
 }
 
 /** Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies. */
+// local
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalRawD(expr, lenv, genv, d) {
   if (symbolp(expr)) {
@@ -8701,6 +8728,7 @@ function xaeF32VecHasNanP(v, i, n) {
 }
 
 /** Iteratively tests whether a value graph contains any IEEE NaN (DAG-safe via an eq-identity table). */
+// local
 /** @param {readonly unknown[]} stk @param {ReadonlyMap<unknown, unknown>} seen @returns {boolean} */
 function xaeHasNanLoop(stk, seen) {
   if ((stk === null)) {
@@ -8751,7 +8779,11 @@ function xaeHasNanLoop(stk, seen) {
   }
 }
 
-/** Fast-path check for whether a value contains any IEEE NaN (O(1) for non-float scalars, plain host maps, and nan-maps). */
+/**
+ * The root of the walk has no pending siblings. Peel unary spines without building an identity table;
+ * a real fork still uses the DAG-aware worklist so repeated branches are not expanded exponentially.
+ */
+// local
 /** @returns {boolean} */
 function xaeHasNanP(v) {
   if (((v === null) ||
@@ -8768,6 +8800,12 @@ function xaeHasNanP(v) {
     return null;
   } else if (f64p(v)) {
     return al_bool((!(v === v)));
+  } else if ((pairp(v) && (tail(v) === null))) {
+    return xaeHasNanP(head(v));
+  } else if ((vecp(v) && (al_len(v) === 1n))) {
+    return xaeHasNanP(al_at(v, 0n));
+  } else if ((vecp(v) && (al_len(v) === 2n) && numberp(al_at(v, 1n)))) {
+    return xaeHasNanP(al_at(v, 0n));
   } else if (al_truthy(xaeNanMapP(v))) {
     return true;
   } else {
@@ -8788,11 +8826,13 @@ function xaeHostMapValsHaveNanP(m, ks) {
 }
 
 /** Looks up non-NaN key k in a host map m with raw-struct-vs-vec structural key parity, returning default on miss. */
-/** @param {ReadonlyMap<unknown, unknown>} m */
-function xaeHostMapGetEq(m, k, default_) {
+/** @param {ReadonlyMap<unknown, unknown>} m @param {boolean} plain */
+function xaeHostMapGetEq(m, k, default_, plain) {
   const hit = al_map_get_or(m, k, xaeUnboundSentinel);
   if ((!(al_eq(hit, xaeUnboundSentinel)))) {
     return hit;
+  } else if (al_truthy(plain)) {
+    return default_;
   } else if (al_truthy(xaeRawStructP(k))) {
     const h2 = al_map_get_or(m, xaeRawStructInner(k), xaeUnboundSentinel);
     if ((!(al_eq(h2, xaeUnboundSentinel)))) {
@@ -8813,24 +8853,27 @@ function xaeHostMapGetEq(m, k, default_) {
 }
 
 /** Looks up key k in map m (host map or nan-map) with raw-struct-vs-vec and IEEE NaN key parity. */
-function xaeMapGetEq(m, k, default_) {
+/** @param {boolean} plain */
+function xaeMapGetEq(m, k, default_, plain) {
   if (al_truthy(xaeHasNanP(k))) {
     return default_;
   } else {
-    return xaeHostMapGetEq((al_truthy(xaeNanMapP(m)) ? xaeNanMapBase(m) : m), k, default_);
+    return xaeHostMapGetEq((al_truthy(xaeNanMapP(m)) ? xaeNanMapBase(m) : m), k, default_, plain);
   }
 }
 
 /** Tests whether map m contains any key structurally equal to k (including raw-struct/vec pairs). */
-/** @returns {boolean} */
-function xaeMapHasEq(m, k) {
-  return al_bool((!(al_eq(xaeMapGetEq(m, k, xaeUnboundSentinel), xaeUnboundSentinel))));
+/** @param {boolean} plain @returns {boolean} */
+function xaeMapHasEq(m, k, plain) {
+  return al_bool((!(al_eq(xaeMapGetEq(m, k, xaeUnboundSentinel, plain), xaeUnboundSentinel))));
 }
 
 /** Inserts non-NaN key k -> v into host map m while replacing any existing key structurally equal to k. */
-/** @param {ReadonlyMap<unknown, unknown>} m @returns {ReadonlyMap<unknown, unknown>} */
-function xaeHostMapPutEq(m, k, v) {
-  if (m.has(k)) {
+/** @param {ReadonlyMap<unknown, unknown>} m @param {boolean} plain @returns {ReadonlyMap<unknown, unknown>} */
+function xaeHostMapPutEq(m, k, v, plain) {
+  if ((al_truthy(plain) || (!(pairp(k) || vecp(k) || mapp(k))))) {
+    return mapPut(m, k, v);
+  } else if (m.has(k)) {
     return mapPut(m, k, v);
   } else if (al_truthy(xaeRawStructP(k))) {
     const iv = xaeRawStructInner(k);
@@ -8852,7 +8895,8 @@ function xaeHostMapPutEq(m, k, v) {
 }
 
 /** Inserts k -> v into map m, maintaining the invariant that a map is a nan-map iff it contains any NaN key or value. */
-function xaeMapPutEq(m, k, v) {
+/** @param {boolean} plain */
+function xaeMapPutEq(m, k, v, plain) {
   if (al_truthy(xaeHasNanP(k))) {
     if (al_truthy(xaeNanMapP(m))) {
       return xaeMakeNanMap(xaeNanMapBase(m), cons(cons(k, v), xaeNanMapEntries(m)));
@@ -8860,7 +8904,7 @@ function xaeMapPutEq(m, k, v) {
       return xaeMakeNanMap(m, [cons(k, v)]);
     }
   } else if (al_truthy(xaeNanMapP(m))) {
-    const nbase = xaeHostMapPutEq(xaeNanMapBase(m), k, v);
+    const nbase = xaeHostMapPutEq(xaeNanMapBase(m), k, v, plain);
     const entries = xaeNanMapEntries(m);
     if (((!(entries === null)) ||
       al_truthy(xaeHasNanP(v)) ||
@@ -8870,16 +8914,18 @@ function xaeMapPutEq(m, k, v) {
       return nbase;
     }
   } else if (al_truthy(xaeHasNanP(v))) {
-    return xaeMakeNanMap(xaeHostMapPutEq(m, k, v), null);
+    return xaeMakeNanMap(xaeHostMapPutEq(m, k, v, plain), null);
   } else {
-    return xaeHostMapPutEq(m, k, v);
+    return xaeHostMapPutEq(m, k, v, plain);
   }
 }
 
 /** Removes any key structurally equal to non-NaN key k from host map m. */
-/** @param {ReadonlyMap<unknown, unknown>} m @returns {ReadonlyMap<unknown, unknown>} */
-function xaeHostMapDelEq(m, k) {
-  if (m.has(k)) {
+/** @param {ReadonlyMap<unknown, unknown>} m @param {boolean} plain @returns {ReadonlyMap<unknown, unknown>} */
+function xaeHostMapDelEq(m, k, plain) {
+  if ((al_truthy(plain) || (!(pairp(k) || vecp(k) || mapp(k))))) {
+    return mapDel(m, k);
+  } else if (m.has(k)) {
     return mapDel(m, k);
   } else if (al_truthy(xaeRawStructP(k))) {
     const iv = xaeRawStructInner(k);
@@ -8901,13 +8947,14 @@ function xaeHostMapDelEq(m, k) {
 }
 
 /** Removes any key structurally equal to k from map m, unwrapping a value-only nan-map if no NaN values remain. */
-function xaeMapDelEq(m, k) {
+/** @param {boolean} plain */
+function xaeMapDelEq(m, k, plain) {
   if (al_truthy(xaeHasNanP(k))) {
     return m;
   } else if (al_truthy(xaeNanMapP(m))) {
     const base = xaeNanMapBase(m);
     const entries = xaeNanMapEntries(m);
-    const nbase = xaeHostMapDelEq(base, k);
+    const nbase = xaeHostMapDelEq(base, k, plain);
     if (al_eq(nbase, base)) {
       return m;
     } else if (((!(entries === null)) || al_truthy(xaeHostMapValsHaveNanP(nbase, mapKeys(nbase))))) {
@@ -8916,22 +8963,26 @@ function xaeMapDelEq(m, k) {
       return nbase;
     }
   } else {
-    return xaeHostMapDelEq(m, k);
+    return xaeHostMapDelEq(m, k, plain);
   }
 }
 
 /** Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key. */
-/** @param {ReadonlyMap<unknown, unknown>} ma @param {ReadonlyMap<unknown, unknown>} mb @param {readonly unknown[]} ks @param {bigint} nd @param {readonly unknown[]} stk */
-function xaePushEqMap(ma, mb, ks, nd, stk) {
+/** @param {ReadonlyMap<unknown, unknown>} ma @param {ReadonlyMap<unknown, unknown>} mb @param {readonly unknown[]} ks @param {bigint} nd @param {readonly unknown[]} stk @param {boolean} plain */
+function xaePushEqMap(ma, mb, ks, nd, stk, plain) {
   if ((ks === null)) {
     return cons(true, stk);
   } else {
     const k = head(ks);
-    const vb = xaeMapGetEq(mb, k, xaeUnboundSentinel);
+    const vb = (
+      al_truthy(plain)
+        ? al_map_get_or(mb, k, xaeUnboundSentinel)
+        : xaeMapGetEq(mb, k, xaeUnboundSentinel, null)
+    );
     if (al_eq(vb, xaeUnboundSentinel)) {
       return null;
     } else {
-      return xaePushEqMap(ma, mb, tail(ks), nd, cons(cons(nd, cons(ma.get(k), vb)), stk));
+      return xaePushEqMap(ma, mb, tail(ks), nd, cons(cons(nd, cons(ma.get(k), vb)), stk), plain);
     }
   }
 }
@@ -8952,8 +9003,8 @@ function xaeMemq(x, xs) {
  * Iteratively compares depth-tagged pairs on stk matching AOT rt_equal_bool (512 depth limit, DAG-safe eq self-memo,
  * IEEE NaN != NaN, and raw-struct vs boxed-vec structural equality).
  */
-/** @param {readonly unknown[]} stk @param {readonly unknown[]} okSelf @param {bigint} okCnt @returns {boolean} */
-function xaeEqualLoop(stk, okSelf, okCnt) {
+/** @param {readonly unknown[]} stk @param {readonly unknown[]} okSelf @param {bigint} okCnt @param {boolean} plain @returns {boolean} */
+function xaeEqualLoop(stk, okSelf, okCnt, plain) {
   if ((stk === null)) {
     return true;
   } else {
@@ -8963,9 +9014,9 @@ function xaeEqualLoop(stk, okSelf, okCnt) {
     const p = tail(ent);
     if ((d < 0n)) {
       if ((okCnt < 1024n)) {
-        return xaeEqualLoop(rem, cons(p, okSelf), al_wrap((okCnt + 1n)));
+        return xaeEqualLoop(rem, cons(p, okSelf), al_wrap((okCnt + 1n)), plain);
       } else {
-        return xaeEqualLoop(rem, okSelf, okCnt);
+        return xaeEqualLoop(rem, okSelf, okCnt, plain);
       }
     } else if ((d > 512n)) {
       return xaeRaise("Maximum recursion depth exceeded");
@@ -8973,9 +9024,9 @@ function xaeEqualLoop(stk, okSelf, okCnt) {
       const a = head(p);
       const b = tail(p);
       if ((al_eq(a, b) && ((a === null) || symbolp(a) || stringp(a) || (numberp(a) && (!f64p(a)))))) {
-        return xaeEqualLoop(rem, okSelf, okCnt);
+        return xaeEqualLoop(rem, okSelf, okCnt, plain);
       } else if ((al_eq(a, b) && al_truthy(xaeMemq(a, okSelf)))) {
-        return xaeEqualLoop(rem, okSelf, okCnt);
+        return xaeEqualLoop(rem, okSelf, okCnt, plain);
       } else {
         const aa = (al_truthy(xaeRawStructP(a)) ? xaeRawStructInner(a) : a);
         const bb = (al_truthy(xaeRawStructP(b)) ? xaeRawStructInner(b) : b);
@@ -8984,18 +9035,18 @@ function xaeEqualLoop(stk, okSelf, okCnt) {
           return null;
         } else if ((pairp(aa) && pairp(bb))) {
           const nd = al_wrap((d + 1n));
-          return xaeEqualLoop(cons(cons(nd, cons(head(aa), head(bb))), cons(cons(d, cons(tail(aa), tail(bb))), rem2)), okSelf, okCnt);
+          return xaeEqualLoop(cons(cons(nd, cons(head(aa), head(bb))), cons(cons(d, cons(tail(aa), tail(bb))), rem2)), okSelf, okCnt, plain);
         } else if ((vecp(aa) && vecp(bb))) {
           if ((al_len(aa) === al_len(bb))) {
-            return xaeEqualLoop(xaePushEqVec(aa, bb, al_wrap((al_len(aa) - 1n)), al_wrap((d + 1n)), rem2), okSelf, okCnt);
+            return xaeEqualLoop(xaePushEqVec(aa, bb, al_wrap((al_len(aa) - 1n)), al_wrap((d + 1n)), rem2), okSelf, okCnt, plain);
           } else {
             return null;
           }
         } else if ((mapp(aa) && mapp(bb))) {
           if ((al_len(aa) === al_len(bb))) {
-            const pushed = xaePushEqMap(aa, bb, mapKeys(aa), al_wrap((d + 1n)), rem2);
+            const pushed = xaePushEqMap(aa, bb, mapKeys(aa), al_wrap((d + 1n)), rem2, plain);
             if (al_truthy(pushed)) {
-              return xaeEqualLoop(tail(pushed), okSelf, okCnt);
+              return xaeEqualLoop(tail(pushed), okSelf, okCnt, plain);
             } else {
               return null;
             }
@@ -9003,7 +9054,7 @@ function xaeEqualLoop(stk, okSelf, okCnt) {
             return null;
           }
         } else if (al_equal(aa, bb)) {
-          return xaeEqualLoop(rem, okSelf, okCnt);
+          return xaeEqualLoop(rem, okSelf, okCnt, plain);
         } else {
           return null;
         }
@@ -9012,19 +9063,27 @@ function xaeEqualLoop(stk, okSelf, okCnt) {
   }
 }
 
-/**
- * Structural equality matching AOT semantics (512 recursion depth limit, DAG-safe NaN, raw-struct vs boxed-vec parity).
- * The root pair is depth 0 so a 512-link nested car/vec chain still compares and 513 raises, exactly as AOT does.
- */
+/** Avoids setting up an equality worklist for atoms, keeping the depth and NaN rules for compound values. */
+// local
+/** @param {boolean} plain @returns {boolean} */
+function xaeEqualMode(a, b, plain) {
+  if ((pairp(a) || vecp(a) || mapp(a) || pairp(b) || vecp(b) || mapp(b))) {
+    return xaeEqualLoop([cons(0n, cons(a, b))], null, 0n, plain);
+  } else {
+    return al_equal(a, b);
+  }
+}
+
+/** Structural equality uses the conservative raw-struct path when no program provenance is available. */
 /** @returns {boolean} */
 function xaeEqual(a, b) {
-  return xaeEqualLoop([cons(0n, cons(a, b))], null, 0n);
+  return xaeEqualMode(a, b, null);
 }
 
 /** Builtin handler for equal supporting raw structs, NaN maps, and DAG-safe 512-depth structural equality. */
 function xaeBEqual(args, genv) {
   xaeArity2(args, "equal");
-  return xaeEqual(head(args), head(tail(args)));
+  return xaeEqualMode(head(args), head(tail(args)), xaeGenvPlainMapsP(genv));
 }
 
 /** Validates that all non-final arguments to append are proper lists. */
@@ -9593,23 +9652,46 @@ xaeDefB(xaeBVecp, "vecp", xaeVecp, any);
 
 xaeDefB(xaeBMakeMap, "make-map", map);
 
-/** Builtin handler for map-get / get supporting raw-struct and boxed-vec key equivalence. */
+/**
+ * Builtin handler for map-get / get supporting raw-struct and boxed-vec key equivalence.
+ * Raw values can cross an environment boundary even when the current program declares no raw type.
+ */
 function xaeBMapGet(args, genv) {
   xaeArity2(args, "map-get");
   const m = xaeExpectMap(head(args), "map-get");
   const k = head(tail(args));
-  if ((al_truthy(xaeGenvHasRawP(genv)) || al_truthy(xaeNanMapP(m)))) {
-    return xaeMapGetEq(m, k, null);
+  if (al_truthy(xaeNanMapP(m))) {
+    return xaeMapGetEq(m, k, null, xaeGenvPlainMapsP(genv));
+  } else if ((!al_truthy(xaeGenvPlainMapsP(genv)))) {
+    return xaeMapGetEq(m, k, null, null);
   } else {
     return al_map_get_or(m, k, null);
   }
 }
 
-xaeDefB(xaeBMapPut, "map-put", xaeMapPutEq, map, any, any);
+/** Preserves special key representation while allowing certified plain maps to use native HAMT updates. */
+// local
+/** @param {readonly unknown[]} genv */
+function xaeBMapPut(args, genv) {
+  xaeArity3(args, "map-put");
+  return xaeMapPutEq(xaeExpectMap(head(args), "map-put"), head(tail(args)), nth(2n, args), xaeGenvPlainMapsP(genv));
+}
 
-xaeDefB(xaeBMapDel, "map-del", xaeMapDelEq, map, any);
+/** Deletes a key, retaining NaN-key behavior and raw-key equivalence when applicable. */
+// local
+/** @param {readonly unknown[]} genv */
+function xaeBMapDel(args, genv) {
+  xaeArity2(args, "map-del");
+  return xaeMapDelEq(xaeExpectMap(head(args), "map-del"), head(tail(args)), xaeGenvPlainMapsP(genv));
+}
 
-xaeDefB(xaeBMapHas, "map-has", xaeMapHasEq, map, any);
+/** Distinguishes a stored nil from a missing key in either map representation. */
+// local
+/** @param {readonly unknown[]} genv @returns {boolean} */
+function xaeBMapHas(args, genv) {
+  xaeArity2(args, "map-has");
+  return xaeMapHasEq(xaeExpectMap(head(args), "map-has"), head(tail(args)), xaeGenvPlainMapsP(genv));
+}
 
 xaeDefB(xaeBMapLen, "map-len", xaeMapLenVal, map);
 
@@ -9795,8 +9877,8 @@ function xaePrependEntryKeys(entries, acc) {
 }
 
 /** Returns map keys in canonical AOT order, handling nan-maps and sorting raw-struct keys by unwrapped vector form. */
-/** @returns {readonly unknown[]} */
-function xaeMapKeys(m) {
+/** @param {boolean} plain @returns {readonly unknown[]} */
+function xaeMapKeys(m, plain) {
   if (al_truthy(xaeNanMapP(m))) {
     const ks = xaePrependEntryKeys(xaeNanMapEntries(m), mapKeys(xaeNanMapBase(m)));
     if (((ks === null) || (tail(ks) === null))) {
@@ -9806,7 +9888,10 @@ function xaeMapKeys(m) {
     }
   } else {
     const ks = mapKeys(m);
-    if (((ks === null) || (tail(ks) === null) || (!(al_truthy(xaeValHasRawLoop(ks, xaeEqtNew())))))) {
+    if ((al_truthy(plain) ||
+      (ks === null) ||
+      (tail(ks) === null) ||
+      (!(al_truthy(xaeValHasRawLoop(ks, xaeEqtNew())))))) {
       return ks;
     } else {
       return xaeRawMsLoop(xaeRawSingles(xaeDecoKeysLoop(ks, null), null));
@@ -9814,7 +9899,12 @@ function xaeMapKeys(m) {
   }
 }
 
-xaeDefB(xaeBMapKeys, "map-keys", xaeMapKeys, map);
+/** Returns native canonical keys directly if no raw wrapper can change their order. */
+// local
+/** @param {readonly unknown[]} genv @returns {readonly unknown[]} */
+function xaeBMapKeys(args, genv) {
+  return xaeMapKeys(xaeExpectMap(xaeArity1(args, "map-keys"), "map-keys"), xaeGenvPlainMapsP(genv));
+}
 
 xaeDefB(xaeBMapp, "mapp", xaeMapp, any);
 
@@ -18571,6 +18661,50 @@ function xaeSmvProgram(forms, smap) {
 }
 
 /**
+ * A closed CLI program can only obtain a raw wrapper by constructing one, by receiving a wire value,
+ * or by evaluating dynamically supplied code. Scan expanded code and its first-class builtin references;
+ * any internal builtin alias is conservatively treated as a possible ingress.
+ */
+// local
+/** @param {readonly unknown[]} stk @returns {boolean} */
+function xaePlainMapProgramP(stk) {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const x = head(stk);
+    const rest = tail(stk);
+    if (pairp(x)) {
+      return xaePlainMapProgramP(cons(head(x), cons(tail(x), rest)));
+    } else if (vecp(x)) {
+      return xaePlainMapProgramP(xaePushVecWork(x, al_wrap((al_len(x) - 1n)), rest));
+    } else if (symbolp(x)) {
+      switch (x) {
+        case sym("struct"):
+        case sym("defstruct"):
+        case sym("recv"):
+        case sym("recv-timeout"):
+        case sym("recv-match"):
+        case sym("xa-jit-call"):
+        {
+          return null;
+        }
+        default:
+        {
+          const name = String(x);
+          return (
+            (!((al_len(name) >= 2n) && (al_at(name, 0n) === 95n) && (al_at(name, 1n) === 95n)))
+              ? xaePlainMapProgramP(rest)
+              : null
+          );
+        }
+      }
+    } else {
+      return xaePlainMapProgramP(rest);
+    }
+  }
+}
+
+/**
  * Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
  * compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
  */
@@ -18601,7 +18735,16 @@ function xaeEvalProgram(forms0, genv) {
   const _smv = xaeSmvProgram(expanded, smap1);
   const _tchk = xaeValidateTopTypes(expanded, smap1);
   const g1 = xaeGenvWithStructs(genv, smap1);
-  return xaeEvalFormsLoop(expanded, g1, null);
+  const g2 = (
+    al_eq(al_at(genv, 17n), sym("check-maps"))
+      ? mapPut(g1, 17n, (
+        ((!al_truthy(hasmac)) && (!al_truthy(hasm)) && al_truthy(xaePlainMapProgramP(expanded)))
+          ? sym("plain-maps")
+          : null
+      ))
+      : g1
+  );
+  return xaeEvalFormsLoop(expanded, g2, null);
 }
 
 /** Builtin handler for xa-jit-call evaluating forms in a fresh isolated env and invoking only a newly defined user closure. */
@@ -19013,12 +19156,13 @@ function xaeCheckAlist(xs) {
 }
 
 /** Inserts key-value pairs from a validated alist into acc with raw-struct and NaN key equivalence (stopping on any non-pair tail). */
-function xaeMapFromPairsLoop(ps, acc) {
+/** @param {boolean} plain */
+function xaeMapFromPairsLoop(ps, acc, plain) {
   if ((!pairp(ps))) {
     return acc;
   } else {
     const p = head(ps);
-    return xaeMapFromPairsLoop(tail(ps), xaeMapPutEq(acc, head(p), tail(p)));
+    return xaeMapFromPairsLoop(tail(ps), xaeMapPutEq(acc, head(p), tail(p), plain), plain);
   }
 }
 
@@ -19027,31 +19171,31 @@ function xaeBMapFromPairs(args, genv) {
   const ps = xaeArity1(args, "map-from-pairs");
   if (((ps === null) || pairp(ps))) {
     xaeCheckAlist(ps);
-    return xaeMapFromPairsLoop(ps, new Map());
+    return xaeMapFromPairsLoop(ps, new Map(), xaeGenvPlainMapsP(genv));
   } else {
     return new Map();
   }
 }
 
 /** Merges entries of host map b over acc with raw-struct and NaN key equivalence. */
-/** @param {ReadonlyMap<unknown, unknown>} b @param {readonly unknown[]} ks */
-function xaeMapMergeLoop(b, ks, acc) {
+/** @param {ReadonlyMap<unknown, unknown>} b @param {readonly unknown[]} ks @param {boolean} plain */
+function xaeMapMergeLoop(b, ks, acc, plain) {
   if ((ks === null)) {
     return acc;
   } else {
     const k = head(ks);
-    return xaeMapMergeLoop(b, tail(ks), xaeMapPutEq(acc, k, b.get(k)));
+    return xaeMapMergeLoop(b, tail(ks), xaeMapPutEq(acc, k, b.get(k), plain), plain);
   }
 }
 
 /** Merges a list of (key . val) NaN-key entries into acc without host map get lookups. */
-/** @param {readonly unknown[]} entries */
-function xaeMapMergeEntries(entries, acc) {
+/** @param {readonly unknown[]} entries @param {boolean} plain */
+function xaeMapMergeEntries(entries, acc, plain) {
   if ((entries === null)) {
     return acc;
   } else {
     const e = head(entries);
-    return xaeMapMergeEntries(tail(entries), xaeMapPutEq(acc, head(e), tail(e)));
+    return xaeMapMergeEntries(tail(entries), xaeMapPutEq(acc, head(e), tail(e), plain), plain);
   }
 }
 
@@ -19061,9 +19205,10 @@ function xaeBMapMerge(args, genv) {
   const a = xaeExpectMap(head(args), "map-merge");
   const b = xaeExpectMap(head(tail(args)), "map-merge");
   const bbase = (al_truthy(xaeNanMapP(b)) ? xaeNanMapBase(b) : b);
-  const acc1 = xaeMapMergeLoop(bbase, mapKeys(bbase), a);
+  const plain = xaeGenvPlainMapsP(genv);
+  const acc1 = xaeMapMergeLoop(bbase, mapKeys(bbase), a, plain);
   if (al_truthy(xaeNanMapP(b))) {
-    return xaeMapMergeEntries(xaeNanMapEntries(b), acc1);
+    return xaeMapMergeEntries(xaeNanMapEntries(b), acc1, plain);
   } else {
     return acc1;
   }
@@ -19494,19 +19639,20 @@ function xaeBXaPvecRef(args, genv) {
 }
 
 /** Builds a persistent map from flat alternating key/value arguments, raising on odd argument counts. */
-function xaeMapKvLoop(xs, acc) {
+/** @param {boolean} plain */
+function xaeMapKvLoop(xs, acc, plain) {
   if ((xs === null)) {
     return acc;
   } else if ((tail(xs) === null)) {
     return xaeRaise("map expects even number of key/value arguments");
   } else {
-    return xaeMapKvLoop(tail(tail(xs)), xaeMapPutEq(acc, head(xs), head(tail(xs))));
+    return xaeMapKvLoop(tail(tail(xs)), xaeMapPutEq(acc, head(xs), head(tail(xs)), plain), plain);
   }
 }
 
 /** Builtin handler for variadic (map k1 v1 ...) map construction. */
 function xaeBMap(args, genv) {
-  return xaeMapKvLoop(args, new Map());
+  return xaeMapKvLoop(args, new Map(), xaeGenvPlainMapsP(genv));
 }
 
 /** Builtin handler for polymorphic len across nil, strings, vecs, packed vecs, maps, slices, pvecs, and lists. */
@@ -19580,7 +19726,7 @@ function xaeBPut(args, genv) {
   xaeArity3(args, "put");
   const col = head(args);
   if (al_truthy(xaeMapp(col))) {
-    return xaeMapPutEq(col, head(tail(args)), nth(2n, args));
+    return xaeMapPutEq(col, head(tail(args)), nth(2n, args), xaeGenvPlainMapsP(genv));
   } else if (vecp(col)) {
     return xaeBVecSet(args, genv);
   } else if (Array.isArray(col)) {
@@ -19665,7 +19811,7 @@ function xaeBMapGetOr(args, genv) {
   if ((!al_truthy(xaeMapp(m)))) {
     return xaeRaiseNonl("map-get-or: expected map");
   } else {
-    return xaeMapGetEq(m, k, default_);
+    return xaeMapGetEq(m, k, default_, xaeGenvPlainMapsP(genv));
   }
 }
 
@@ -21173,7 +21319,8 @@ function xaeMakeEnvEx(isChild) {
     0n,
     0n,
     0n,
-    0n
+    0n,
+    null
   ];
 }
 
@@ -23889,7 +24036,7 @@ function xaeCliEvalFile(path, callFn, argsStr, rawFlag, contracts) {
     return 1n;
   } else {
     const src = readFile(path);
-    const env = (al_truthy(contracts) ? xaeMakeEnvCt() : xaeMakeEnv());
+    const env = mapPut((al_truthy(contracts) ? xaeMakeEnvCt() : xaeMakeEnv()), 17n, sym("check-maps"));
     const [loadOk, loadVal, env1] = xaeTryRunEx(src, env);
     if ((!al_truthy(loadOk))) {
       print("LispError:", loadVal);
@@ -23932,7 +24079,7 @@ function xaeCliEvalFile(path, callFn, argsStr, rawFlag, contracts) {
 /** Evaluates an inline --eval expression string (honoring --check-contracts and --raw) and returns a process exit code. */
 /** @param {boolean} contracts @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeCliEvalExpr(src, rawFlag, contracts) {
-  const env = (al_truthy(contracts) ? xaeMakeEnvCt() : xaeMakeEnv());
+  const env = mapPut((al_truthy(contracts) ? xaeMakeEnvCt() : xaeMakeEnv()), 17n, sym("check-maps"));
   const r = xaeTryRun(src, env);
   if (al_truthy(head(r))) {
     xaePrintResult(tail(r), rawFlag);

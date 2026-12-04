@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Frontend-speed worklist guard: `fwd` precedes `back` in call-graph postorder, so its round-1 inference sees no
+;; entry for `back`; only the fixpoint round that re-infers stale `fwd` learns `(list str)`, and the bad `+` in
+;; `main` must still be rejected.
+(def (ident a) ((x a)) -> a x)
+(def back (n) (let ((z (fwd n))) (list "x")))
+(def fwd (n) (if (fx= n 0) nil (back (fx- n 1))))
+(def main () (+ 1 (car (fwd 3))))

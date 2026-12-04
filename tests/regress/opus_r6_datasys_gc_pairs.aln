@@ -1,0 +1,68 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-R6 DataSys: the pair fast path of the minor and major Cheney scans copies a young object named by both the car
+;; and the cdr of one pair exactly once (the cdr is forwarded, so the two halves stay eq), follows long cdr chains, and
+;; keeps vector, HAMT and string neighbours intact across many collections and old-gen compactions.
+
+;; Each cell's car and cdr name the same fresh pair, so a scan of the cell must copy it once and forward the cdr.
+(def- r6-twins ((n i64) acc)
+  (if (= n 0) acc
+    (let ((p (cons n (str n))))
+      (r6-twins (- n 1) (cons (cons p p) acc)))))
+
+;; Check that both halves of every cell still alias one object and carry the right payload.
+(def- r6-twins-ok (xs (i i64)) -> bool
+  (if (null xs)
+    t
+    (let ((c (car xs)))
+      (if (and (eq (car c) (cdr c))
+               (= (car (car c)) i)
+               (equal (cdr (car c)) (str i)))
+        (r6-twins-ok (cdr xs) (+ i 1))
+        nil))))
+
+;; Pairs whose car is a vector and whose cdr is a one-entry map, so both pair slots point at non-pair young objects.
+(def- r6-mixed ((n i64) acc)
+  (if (= n 0) acc
+    (r6-mixed (- n 1) (cons (cons (vec n (cat "m" (str n))) (put (map) n (list n n))) acc))))
+
+;; Sum every number reachable through the mixed cells (vector slot 0 plus both list elements of the map entry).
+(def- r6-mixed-sum (xs (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (let* ((c (car xs))
+           (v (car c))
+           (n (at v 0))
+           (e (get (cdr c) n)))
+      (if (and (equal (at v 1) (cat "m" (str n))) (= (car e) n) (= (cadr e) n))
+        (r6-mixed-sum (cdr xs) (+ acc (+ n (+ (car e) (cadr e)))))
+        -1))))
+
+;; Short-lived garbage between checks so the live structures are promoted and the old generation is compacted.
+(def- r6-churn ((n i64) (acc i64)) -> i64
+  (if (= n 0) acc
+    (let ((tmp (list n (cons n n) (vec n (cons n nil)))))
+      (r6-churn (- n 1) (+ acc (len tmp))))))
+
+;; A long proper list built back to front: a pure cdr chain the pair path walks cell by cell.
+(def- r6-chain ((n i64) acc)
+  (if (= n 0) acc (r6-chain (- n 1) (cons n acc))))
+
+;; Sum a list of fixnums.
+(def- r6-sum (xs (acc i64)) -> i64
+  (if (null xs) acc (r6-sum (cdr xs) (+ acc (car xs)))))
+
+;; Interleave allocation-heavy phases with checks of earlier structures, which must survive every collection.
+(def main ()
+  (let* ((tw (r6-twins 6000 nil))
+         (c1 (r6-churn 40000 0))
+         (mx (r6-mixed 3000 nil))
+         (ch (r6-chain 30000 nil))
+         (c2 (r6-churn 60000 0))
+         (tw2 (r6-twins 2000 nil)))
+    (list (r6-twins-ok tw 1)
+          (r6-twins-ok tw2 1)
+          (r6-mixed-sum mx 0)
+          (r6-sum ch 0)
+          (= c1 120000)
+          (= c2 180000)
+          (len tw))))

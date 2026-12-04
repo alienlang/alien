@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus R8 RA: tail calls that permute their parameters (a swap, a 3-cycle, a 7-cycle whose last move also reads a
+;; rotated value, and f64 values in the FP partition) lower to short cycle-breaking parallel copies.
+
+;; Swaps two values every iteration.
+(def opr8c-swap (n a b) (if (<= n 0) (- (* a 10) b) (opr8c-swap (- n 1) b a)))
+
+;; Rotates three values every iteration.
+(def opr8c-rot3 (n a b c) (if (<= n 0) (+ (* a 100) (* b 10) c) (opr8c-rot3 (- n 1) c a b)))
+
+;; Rotates seven values; the sixth new value also reads the first old one.
+(def opr8c-rot7 (n a b c d e f g)
+  (if (<= n 0)
+    (list a b c d e f g)
+    (opr8c-rot7 (- n 1) g a b c d e (+ f a))))
+
+;; Rotates three f64 values, updating one.
+(def opr8c-fp (n x y z) (if (<= n 0) (list x y z) (opr8c-fp (- n 1) z x (+ y 0.5))))
+
+;; Swaps integer and f64 pairs together.
+(def opr8c-mixed (n i x j y) (if (<= n 0) (list i x j y) (opr8c-mixed (- n 1) j y i x)))
+
+;; Entry point: every permutation's final state.
+(def main ()
+  (list (opr8c-swap 5 1 2) (opr8c-rot3 7 1 2 3) (opr8c-rot7 9 1 2 3 4 5 6 7) (opr8c-fp 4 1.0 2.0 3.0)
+        (opr8c-mixed 3 1 1.5 2 2.5)))

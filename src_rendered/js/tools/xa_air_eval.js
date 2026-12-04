@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 470 fns, 0 structs | 28 effectful]
+// [Alien pure view (js) | 458 fns, 0 structs | 28 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4863,7 +4863,7 @@ function xaireParseTerm(form) {
         } else if (al_truthy(xaireErrP(cr))) {
           return cr;
         } else {
-          return xaireOk([sym("term"), op, [tail(cnd), tail(b1), tail(b2)]]);
+          return xaireOk([xaireInstTag(head(form), op), op, [tail(cnd), tail(b1), tail(b2)]]);
         }
       }
     } else if (al_equal(op, "jump")) {
@@ -4894,7 +4894,7 @@ function xaireParseTerm(form) {
         } else if (al_truthy(xaireErrP(cr))) {
           return cr;
         } else {
-          return xaireOk([sym("term"), op, [tail(br1)], nth(2n, tail(cr))]);
+          return xaireOk([xaireInstTag(head(form), op), op, [tail(br1)], nth(2n, tail(cr))]);
         }
       }
     } else if (al_equal(op, "switch")) {
@@ -4918,7 +4918,7 @@ function xaireParseTerm(form) {
             } else if (al_truthy(xaireErrP(dr))) {
               return dr;
             } else {
-              return xaireOk([sym("term"), op, cons(tail(vr), xaireAppend(tail(ar), [tail(dr)]))]);
+              return xaireOk([xaireInstTag(head(form), op), op, cons(tail(vr), xaireAppend(tail(ar), [tail(dr)]))]);
             }
           } else {
             const sr = xaireSplitSwitchFlat(rest, null);
@@ -4933,7 +4933,7 @@ function xaireParseTerm(form) {
               } else if (al_truthy(xaireErrP(dr))) {
                 return dr;
               } else {
-                return xaireOk([sym("term"), op, cons(tail(vr), xaireAppend(tail(ar), [tail(dr)]))]);
+                return xaireOk([xaireInstTag(head(form), op), op, cons(tail(vr), xaireAppend(tail(ar), [tail(dr)]))]);
               }
             }
           }
@@ -4948,7 +4948,7 @@ function xaireParseTerm(form) {
       } else if (al_truthy(xaireErrP(cr))) {
         return cr;
       } else {
-        return xaireOk([sym("term"), op, tail(ar), nth(2n, tail(cr))]);
+        return xaireOk([xaireInstTag(head(form), op), op, tail(ar), nth(2n, tail(cr))]);
       }
     }
   }
@@ -5361,138 +5361,148 @@ function xaireParseModule(src) {
 /** @typedef {readonly unknown[]} XaaeState */
 
 /** Reads slot 0 of engine state: the currently executing function record. */
-/** @param {XaaeState} st @returns {XaaeAnyList} */
+// macro
 function xaireStFn(st) {
-  return al_vec_ref(st, 0n);
+  return [sym("vec-ref"), st, 0n];
 }
 
 /** Reads slot 1 of engine state: the currently executing basic block record. */
-/** @param {XaaeState} st @returns {XaaeAnyList} */
+// macro
 function xaireStBlk(st) {
-  return al_vec_ref(st, 1n);
+  return [sym("vec-ref"), st, 1n];
 }
 
 /** Reads slot 2 of engine state: the instruction index within the current block. */
-/** @param {XaaeState} st @returns {bigint} */
+// macro
 function xaireStPc(st) {
-  return al_vec_ref(st, 2n);
+  return [sym("vec-ref"), st, 2n];
 }
 
 /** Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables). */
-/** @param {XaaeState} st @returns {XaaeEnvMap} */
+// macro
 function xaireStEnv(st) {
-  return al_vec_ref(st, 3n);
+  return [sym("vec-ref"), st, 3n];
 }
 
 /** Reads slot 4 of engine state: the explicit call-return frame stack. */
+// local
 /** @param {XaaeState} st @returns {XaaeAnyList} */
 function xaireStCstk(st) {
   return al_vec_ref(st, 4n);
 }
 
 /** Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack. */
+// local
 /** @param {XaaeState} st @returns {XaaeAnyList} */
 function xaireStKstk(st) {
   return al_vec_ref(st, 5n);
 }
 
 /** Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs. */
-/** @param {XaaeState} st @returns {XaaeArenaStack} */
+// macro
 function xaireStAstk(st) {
-  return al_vec_ref(st, 6n);
+  return [sym("vec-ref"), st, 6n];
 }
 
 /** Reads slot 7 of engine state: the next monotonic arena generation counter. */
-/** @param {XaaeState} st @returns {bigint} */
+// macro
 function xaireStNgen(st) {
-  return al_vec_ref(st, 7n);
+  return [sym("vec-ref"), st, 7n];
 }
 
 /** Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection. */
-/** @param {XaaeState} st @returns {XaaeGenSet} */
+// macro
 function xaireStDgen(st) {
-  return al_vec_ref(st, 8n);
+  return [sym("vec-ref"), st, 8n];
 }
 
 /** Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations. */
+// local
 /** @param {XaaeState} st @returns {XaaeIntMap} */
 function xaireStAgen(st) {
   return al_vec_ref(st, 9n);
 }
 
 /** Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words. */
-/** @param {XaaeState} st @returns {XaaeMemMap} */
+// macro
 function xaireStMem(st) {
-  return al_vec_ref(st, 10n);
+  return [sym("vec-ref"), st, 10n];
 }
 
 /** Reads slot 11 of engine state: the virtual heap bump pointer. */
+// local
 /** @param {XaaeState} st */
 function xaireStHp(st) {
   return al_vec_ref(st, 11n);
 }
 
 /** Reads slot 12 of engine state: the simulated Thread Context slot map. */
-/** @param {XaaeState} st @returns {XaaeMemMap} */
+// macro
 function xaireStTc(st) {
-  return al_vec_ref(st, 12n);
+  return [sym("vec-ref"), st, 12n];
 }
 
 /** Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`. */
-/** @param {XaaeState} st */
+// macro
 function xaireStFuel(st) {
-  return al_vec_ref(st, 13n);
+  return [sym("vec-ref"), st, 13n];
 }
 
 /** Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`. */
+// local
 /** @param {XaaeState} st */
 function xaireStCyc(st) {
   return al_vec_ref(st, 14n);
 }
 
 /** Reads slot 15 of engine state: the module `(data ...)` label-to-value map. */
-/** @param {XaaeState} st @returns {XaaeStrMap} */
+// macro
 function xaireStData(st) {
-  return al_vec_ref(st, 15n);
+  return [sym("vec-ref"), st, 15n];
 }
 
 /** Reads slot 16 of engine state: the module function-name-to-record map. */
-/** @param {XaaeState} st @returns {XaaeStrMap} */
+// macro
 function xaireStFmap(st) {
-  return al_vec_ref(st, 16n);
+  return [sym("vec-ref"), st, 16n];
 }
 
 /** Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle. */
-/** @param {XaaeState} st @returns {boolean} */
+// macro
 function xaireStChkf(st) {
-  return al_vec_ref(st, 17n);
+  return [sym("vec-ref"), st, 17n];
 }
 
 /** Reads slot 18 of engine state: the next monotonic call frame id counter. */
+// local
 /** @param {XaaeState} st @returns {bigint} */
 function xaireStNfid(st) {
   return al_vec_ref(st, 18n);
 }
 
 /** Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO. */
+// local
 /** @param {XaaeState} st @returns {bigint} */
 function xaireStCfid(st) {
   return al_vec_ref(st, 19n);
 }
 
 /** Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation. */
+// local
 /** @param {XaaeState} st @returns {XaaeIntMap} */
 function xaireStAsize(st) {
   return al_vec_ref(st, 20n);
 }
 
 /** Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`. */
+// local
 /** @param {XaaeState} st */
 function xaireStCurClo(st) {
   return al_vec_ref(st, 21n);
 }
 
 /** Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1. */
+// local
 /** @param {XaaeState} st @param {XaaeAnyList} fn @param {XaaeAnyList} blk @param {bigint} pc @param {XaaeEnvMap} env @returns {XaaeState} */
 function xaireStWithPc(st, fn, blk, pc, env) {
   return [
@@ -5522,6 +5532,7 @@ function xaireStWithPc(st, fn, blk, pc, env) {
 }
 
 /** Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost. */
+// local
 /** @param {XaaeState} st @param {bigint} pc @param {XaaeEnvMap} env @param {XaaeIntMap} agen @param {XaaeMemMap} mem @param {unknown} hp @param {XaaeMemMap} tc @param {unknown} fuelCost @param {XaaeIntMap} asize @returns {XaaeState} */
 function xaireStWithMem(st, pc, env, agen, mem, hp, tc, fuelCost, asize) {
   return [
@@ -5572,45 +5583,71 @@ function xaireReqF64(v, op) {
   }
 }
 
-/** Evaluates a single parsed AIR operand (SSA var, immediate, or data label) in the current environment. */
+/** Marks a failed environment lookup without confusing it with a bound AIR nil value. */
+// local
+function xaireMissingOperand() {
+  return null;
+}
+
+/** Evaluates a parsed AIR operand using one environment lookup, preserving bound nil and operand traps. */
+// local
 /** @param {XaaeAnyList} op @param {XaaeEnvMap} env @param {XaaeStrMap} modData @param {XaaeStrMap} valtypes */
 function xaireEvalOp(op, env, modData, valtypes) {
-  const tag = head(op);
-  if (al_eq(tag, sym("var"))) {
-    const nm = nth(1n, op);
-    const v = env.get(nm);
-    if ((al_truthy(v) || env.has(nm))) {
-      return [true, v];
-    } else {
-      return [null, [sym("trap"), "user", ("undefined SSA variable: " + nm)]];
+  switch (head(op)) {
+    case sym("var"):
+    {
+      const nm = head(tail(op));
+      const v = al_map_get_or(env, nm, xaireMissingOperand);
+      if (al_eq(v, xaireMissingOperand)) {
+        return [null, [sym("trap"), "user", ("undefined SSA variable: " + nm)]];
+      } else {
+        return [true, v];
+      }
     }
-  } else if (al_eq(tag, sym("imm-i"))) {
-    return [true, xaireMkI64(nth(1n, op))];
-  } else if (al_eq(tag, sym("imm-f"))) {
-    return [true, xaireMkF64(nth(1n, op))];
-  } else if (al_eq(tag, sym("imm-nil"))) {
-    return [true, null];
-  } else if (al_eq(tag, sym("imm-t"))) {
-    return [true, true];
-  } else if (al_eq(tag, sym("imm-sym"))) {
-    return [true, stringToSymbol(nth(1n, op))];
-  } else if (al_eq(tag, sym("imm-str"))) {
-    return [true, nth(1n, op)];
-  } else if (al_eq(tag, sym("imm-quote"))) {
-    return [true, nth(1n, op)];
-  } else if (al_eq(tag, sym("imm-data"))) {
-    const lbl = nth(1n, op);
-    if (modData.has(lbl)) {
-      return [true, modData.get(lbl)];
-    } else {
-      return [null, [sym("trap"), "user", ("unknown data label: " + lbl)]];
+    case sym("imm-i"):
+    {
+      return [true, xaireMkI64(head(tail(op)))];
     }
-  } else {
-    return [null, [sym("trap"), "user", ("cannot evaluate operand " + formatSexp(op))]];
+    case sym("imm-f"):
+    {
+      return [true, xaireMkF64(head(tail(op)))];
+    }
+    case sym("imm-nil"):
+    {
+      return [true, null];
+    }
+    case sym("imm-t"):
+    {
+      return [true, true];
+    }
+    case sym("imm-sym"):
+    {
+      return [true, stringToSymbol(head(tail(op)))];
+    }
+    case sym("imm-str"):
+    case sym("imm-quote"):
+    {
+      return [true, head(tail(op))];
+    }
+    case sym("imm-data"):
+    {
+      const lbl = head(tail(op));
+      const v = al_map_get_or(modData, lbl, xaireMissingOperand);
+      if (al_eq(v, xaireMissingOperand)) {
+        return [null, [sym("trap"), "user", ("unknown data label: " + lbl)]];
+      } else {
+        return [true, v];
+      }
+    }
+    default:
+    {
+      return [null, [sym("trap"), "user", ("cannot evaluate operand " + formatSexp(op))]];
+    }
   }
 }
 
 /** Collects long operand lists without growing the host stack, trapping at the first undefined operand. */
+// local
 /** @param {XaaeAnyList} ops @param {XaaeEnvMap} env @param {XaaeStrMap} modData @param {XaaeStrMap} valtypes @param {XaaeAnyList} acc */
 function xaireEvalOpsLoop(ops, env, modData, valtypes, acc) {
   if ((ops === null)) {
@@ -5626,6 +5663,7 @@ function xaireEvalOpsLoop(ops, env, modData, valtypes, acc) {
 }
 
 /** Build the common zero-, one- and two-operand lists directly, preserving left-to-right traps. */
+// local
 /** @param {XaaeAnyList} ops @param {XaaeEnvMap} env @param {XaaeStrMap} modData @param {XaaeStrMap} valtypes */
 function xaireEvalOps(ops, env, modData, valtypes) {
   if ((ops === null)) {
@@ -5671,6 +5709,7 @@ function xaireOpValType(op, valtypes) {
 }
 
 /** Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings. */
+// local
 /** @param {XaaeAnyList} params @param {XaaeAnyList} vals @param {XaaeEnvMap} env @param {string} ctx */
 function xaireBindParamsEnv(params, vals, env, ctx) {
   if (((params === null) && (vals === null))) {
@@ -5723,6 +5762,7 @@ function xaireBindParamsLoop(params, vals, env, chkFacts, deadGens, mem, ctx) {
 }
 
 /** Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only. */
+// local
 /** @param {XaaeAnyList} dsts @param {XaaeAnyList} vals @param {XaaeEnvMap} env @param {XaaeAnyList} facts @param {boolean} chkFacts @param {XaaeGenSet} deadGens @param {XaaeMemMap} mem @param {string} ctx */
 function xaireBindDstsLoop(dsts, vals, env, facts, chkFacts, deadGens, mem, ctx) {
   if ((dsts === null)) {
@@ -5731,18 +5771,23 @@ function xaireBindDstsLoop(dsts, vals, env, facts, chkFacts, deadGens, mem, ctx)
     return [null, [sym("trap"), "arity", (ctx + ": missing return value")]];
   } else {
     const d = head(dsts);
-    const nm = nth(0n, d);
+    const nm = head(d);
     const v = head(vals);
     const env1 = mapPut(env, nm, v);
+    const rest = tail(dsts);
     if ((al_truthy(chkFacts) && (!(facts === null)))) {
       const [ok, err] = xaireCheckFactsList(v, facts, env1, deadGens, mem, (ctx + " dst " + nm));
       if ((ok === null)) {
         return [null, err];
+      } else if ((rest === null)) {
+        return [true, env1];
       } else {
-        return xaireBindDstsLoop(tail(dsts), tail(vals), env1, null, chkFacts, deadGens, mem, ctx);
+        return xaireBindDstsLoop(rest, tail(vals), env1, null, chkFacts, deadGens, mem, ctx);
       }
+    } else if ((rest === null)) {
+      return [true, env1];
     } else {
-      return xaireBindDstsLoop(tail(dsts), tail(vals), env1, null, chkFacts, deadGens, mem, ctx);
+      return xaireBindDstsLoop(rest, tail(vals), env1, null, chkFacts, deadGens, mem, ctx);
     }
   }
 }
@@ -10904,6 +10949,7 @@ function xaireSaveCallResultCount(dsts, rvals, env) {
 }
 
 /** Returns engine state with its Thread Context slot map replaced, preserving all other fields. */
+// local
 /** @param {XaaeState} st @param {XaaeMemMap} ntc @returns {XaaeState} */
 function xaireStWithTc(st, ntc) {
   return [
@@ -11343,6 +11389,7 @@ function xaireFlattenApplyArgs(args, dgen, mem, acc) {
 }
 
 /** Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap. */
+// local
 /** @param {XaaeAnyList} inst @param {XaaeState} st @caps (!io !try) */
 function xaireExecInst(inst, st) {
   const dsts = nth(1n, inst);
@@ -13402,6 +13449,7 @@ function xaireRetResultCount(attrs, env) {
  * Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
  * `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
  */
+// local
 /** @param {XaaeAnyList} term @param {XaaeState} st @caps (!io !try) */
 function xaireExecTerm(term, st) {
   const op = nth(1n, term);
@@ -13414,329 +13462,355 @@ function xaireExecTerm(term, st) {
   const chkf = xaireStChkf(st);
   const mdata = xaireStData(st);
   const fmap = xaireStFmap(st);
-  if (al_equal(op, "jump")) {
-    if (((xaireListLen(args) < 1n) || (!(al_eq(head(nth(0n, args)), sym("blk-ref")))))) {
-      return [null, [sym("trap"), "arity", "jump expects block ref"]];
-    } else {
-      const bref = nth(0n, args);
-      const bname = nth(1n, bref);
-      const bargs = nth(2n, bref);
-      const attrs = nth(3n, term);
-      const count = ((attrs === null) ? null : xaireResultCountAttr(attrs, bargs, env));
-      const nst = (
-        ((count === null) && (xaireReadResultCount(env, sym("xaire-join-results"), bname) === null))
-          ? st
-          : xaireStWithPc(st, fn, xaireStBlk(st), xaireStPc(st), xaireSaveResultCount(env, sym("xaire-join-results"), bname, count))
-      );
-      return xaireJumpToBlk(nst, fn, bname, bargs);
-    }
-  } else if (al_equal(op, "br")) {
-    if ((xaireListLen(args) < 3n)) {
-      return [null, [sym("trap"), "arity", "br expects cond and 2 targets"]];
-    } else {
-      const [ok, cnd] = xaireEvalOp(nth(0n, args), env, mdata, vt);
-      if ((ok === null)) {
-        return [null, cnd];
+  switch (head(term)) {
+    case sym("jump"):
+    {
+      if (((xaireListLen(args) < 1n) || (!(al_eq(head(nth(0n, args)), sym("blk-ref")))))) {
+        return [null, [sym("trap"), "arity", "jump expects block ref"]];
       } else {
-        const bref = (al_truthy(xaireB1TrueP(cnd)) ? nth(1n, args) : nth(2n, args));
-        return xaireJumpToBlk(st, fn, nth(1n, bref), nth(2n, bref));
+        const bref = nth(0n, args);
+        const bname = nth(1n, bref);
+        const bargs = nth(2n, bref);
+        const attrs = nth(3n, term);
+        const count = ((attrs === null) ? null : xaireResultCountAttr(attrs, bargs, env));
+        const nst = (
+          ((count === null) && (xaireReadResultCount(env, sym("xaire-join-results"), bname) === null))
+            ? st
+            : xaireStWithPc(st, fn, xaireStBlk(st), xaireStPc(st), xaireSaveResultCount(env, sym("xaire-join-results"), bname, count))
+        );
+        return xaireJumpToBlk(nst, fn, bname, bargs);
       }
     }
-  } else if (al_equal(op, "switch")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "switch expects scrutinee"]];
-    } else {
-      const [ok, v0] = xaireEvalOp(nth(0n, args), env, mdata, vt);
-      if ((ok === null)) {
-        return [null, v0];
+    case sym("br"):
+    {
+      if ((xaireListLen(args) < 3n)) {
+        return [null, [sym("trap"), "arity", "br expects cond and 2 targets"]];
       } else {
-        const [okd, dv] = xaireDeref(v0, dgen);
-        if ((okd === null)) {
-          return [null, dv];
+        const [ok, cnd] = xaireEvalOp(nth(0n, args), env, mdata, vt);
+        if ((ok === null)) {
+          return [null, cnd];
         } else {
-          const bref = xaireMatchCaseArms(dv, tail(args), dgen);
-          if ((bref === null)) {
-            return [null, [sym("trap"), "bounds", "switch: no default block"]];
+          const bref = (al_truthy(xaireB1TrueP(cnd)) ? nth(1n, args) : nth(2n, args));
+          return xaireJumpToBlk(st, fn, nth(1n, bref), nth(2n, bref));
+        }
+      }
+    }
+    case sym("switch"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "switch expects scrutinee"]];
+      } else {
+        const [ok, v0] = xaireEvalOp(nth(0n, args), env, mdata, vt);
+        if ((ok === null)) {
+          return [null, v0];
+        } else {
+          const [okd, dv] = xaireDeref(v0, dgen);
+          if ((okd === null)) {
+            return [null, dv];
           } else {
-            return xaireJumpToBlk(st, fn, nth(1n, bref), nth(2n, bref));
+            const bref = xaireMatchCaseArms(dv, tail(args), dgen);
+            if ((bref === null)) {
+              return [null, [sym("trap"), "bounds", "switch: no default block"]];
+            } else {
+              return xaireJumpToBlk(st, fn, nth(1n, bref), nth(2n, bref));
+            }
           }
         }
       }
     }
-  } else if (al_equal(op, "ret")) {
-    const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-    if ((ok === null)) {
-      return [null, vals];
-    } else {
-      const attrs = nth(3n, term);
-      const count = al_or(xaireResultCountAttr(attrs, args, env), () => xaireRetResultCount(attrs, env));
-      const rvals = xaireTakeResultCount(vals, count);
-      const cstk = xaireStCstk(st);
-      if ((cstk === null)) {
-        return [null, cons(sym("done"), xaireReifyMemList(rvals, mem, dgen, null))];
+    case sym("ret"):
+    {
+      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+      if ((ok === null)) {
+        return [null, vals];
       } else {
-        const fr = head(cstk);
-        const rgs = nth(8n, fr);
-        if (al_eq(head(fr), sym("try-frame"))) {
-          return xaireReturnRvals(rvals, null, true, st);
+        const attrs = nth(3n, term);
+        const count = al_or(xaireResultCountAttr(attrs, args, env), () => xaireRetResultCount(attrs, env));
+        const rvals = xaireTakeResultCount(vals, count);
+        const cstk = xaireStCstk(st);
+        if ((cstk === null)) {
+          return [null, cons(sym("done"), xaireReifyMemList(rvals, mem, dgen, null))];
         } else {
-          const [okrg, rvals1] = xaireApplyFrameRgs(rgs, rvals, dgen, mem);
-          if ((okrg === null)) {
-            return [null, rvals1];
-          } else if (al_eq(head(fr), sym("root-rg"))) {
-            return [null, cons(sym("done"), xaireReifyMemList(rvals1, mem, dgen, null))];
+          const fr = head(cstk);
+          const rgs = nth(8n, fr);
+          if (al_eq(head(fr), sym("try-frame"))) {
+            return xaireReturnRvals(rvals, null, true, st);
           } else {
-            const rfn = nth(0n, fr);
-            const rblk = nth(1n, fr);
-            const rpc = nth(2n, fr);
-            const renv = nth(3n, fr);
-            const rdsts = nth(4n, fr);
-            const rfid = nth(5n, fr);
-            const rclo = nth(6n, fr);
-            const nkstk = xaireDropCatchesForFrame(xaireStKstk(st), rfid);
-            const ad = xaireDropArenasForFrame(xaireStAstk(st), dgen, xaireStCfid(st));
-            const nastk = head(ad);
-            const ndgen = tail(ad);
-            const rins = al_vec_ref(nth(3n, rblk), al_wrap((rpc - 1n)));
-            const rfacts = nth(4n, rins);
-            const [ok2, nenv] = (
+            const [okrg, rvals1] = xaireApplyFrameRgs(rgs, rvals, dgen, mem);
+            if ((okrg === null)) {
+              return [null, rvals1];
+            } else if (al_eq(head(fr), sym("root-rg"))) {
+              return [null, cons(sym("done"), xaireReifyMemList(rvals1, mem, dgen, null))];
+            } else {
+              const rfn = nth(0n, fr);
+              const rblk = nth(1n, fr);
+              const rpc = nth(2n, fr);
+              const renv = nth(3n, fr);
+              const rdsts = nth(4n, fr);
+              const rfid = nth(5n, fr);
+              const rclo = nth(6n, fr);
+              const nkstk = xaireDropCatchesForFrame(xaireStKstk(st), rfid);
+              const ad = xaireDropArenasForFrame(xaireStAstk(st), dgen, xaireStCfid(st));
+              const nastk = head(ad);
+              const ndgen = tail(ad);
+              const rins = al_vec_ref(nth(3n, rblk), al_wrap((rpc - 1n)));
+              const rfacts = nth(4n, rins);
+              const [ok2, nenv] = (
   (rdsts === null)
     ? [true, renv]
     : xaireBindDstsLoop(rdsts, (al_truthy(nth(7n, fr)) ? xaireFitMvVals(rvals1, xaireListLen(rdsts), null) : rvals1), xaireSaveCallResultCount(rdsts, rvals1, renv), rfacts, chkf, ndgen, mem, nth(1n, rfn))
 );
-            if ((ok2 === null)) {
-              return [null, nenv];
-            } else {
-              return [true, [
-                rfn,
-                rblk,
-                rpc,
-                nenv,
-                tail(cstk),
-                nkstk,
-                nastk,
-                al_vec_ref(st, 7n),
-                ndgen,
-                al_vec_ref(st, 9n),
-                mem,
-                al_vec_ref(st, 11n),
-                al_vec_ref(st, 12n),
-                (al_vec_ref(st, 13n) - 1n),
-                (al_vec_ref(st, 14n) + 1n),
-                mdata,
-                fmap,
-                chkf,
-                al_vec_ref(st, 18n),
-                rfid,
-                al_vec_ref(st, 20n),
-                rclo
-              ]];
+              if ((ok2 === null)) {
+                return [null, nenv];
+              } else {
+                return [true, [
+                  rfn,
+                  rblk,
+                  rpc,
+                  nenv,
+                  tail(cstk),
+                  nkstk,
+                  nastk,
+                  al_vec_ref(st, 7n),
+                  ndgen,
+                  al_vec_ref(st, 9n),
+                  mem,
+                  al_vec_ref(st, 11n),
+                  al_vec_ref(st, 12n),
+                  (al_vec_ref(st, 13n) - 1n),
+                  (al_vec_ref(st, 14n) + 1n),
+                  mdata,
+                  fmap,
+                  chkf,
+                  al_vec_ref(st, 18n),
+                  rfid,
+                  al_vec_ref(st, 20n),
+                  rclo
+                ]];
+              }
             }
           }
         }
       }
     }
-  } else if ((al_equal(op, "tailcall") || al_equal(op, "tailcall.u"))) {
-    if (((xaireListLen(args) < 1n) || (nth(1n, nth(0n, args)) === null))) {
-      return [null, [sym("trap"), "arity", (op + " expects callee")]];
-    } else {
-      const cname = nth(1n, nth(0n, args));
-      const callee = fmap.get(cname);
-      const rg = xaireTermRetguard(nth(3n, term));
-      if ((callee === null)) {
-        return [null, [sym("trap"), "user", ("tailcall unknown fn: " + cname)]];
+    case sym("tailcall"):
+    case sym("tailcall.u"):
+    {
+      if (((xaireListLen(args) < 1n) || (nth(1n, nth(0n, args)) === null))) {
+        return [null, [sym("trap"), "arity", (op + " expects callee")]];
       } else {
-        const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
+        const cname = nth(1n, nth(0n, args));
+        const callee = fmap.get(cname);
+        const rg = xaireTermRetguard(nth(3n, term));
+        if ((callee === null)) {
+          return [null, [sym("trap"), "user", ("tailcall unknown fn: " + cname)]];
+        } else {
+          const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
+          if ((ok === null)) {
+            return [null, vals];
+          } else {
+            return xaireExecCall(callee, vals, null, true, xairePushTailRg(rg, st));
+          }
+        }
+      }
+    }
+    case sym("tailcall.clo"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "tailcall.clo expects closure"]];
+      } else {
+        const rg = xaireTermRetguard(nth(3n, term));
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
         if ((ok === null)) {
           return [null, vals];
         } else {
-          return xaireExecCall(callee, vals, null, true, xairePushTailRg(rg, st));
+          return xaireExecCloCall(head(vals), tail(vals), null, true, xairePushTailRg(rg, st));
         }
       }
     }
-  } else if (al_equal(op, "tailcall.clo")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "tailcall.clo expects closure"]];
-    } else {
-      const rg = xaireTermRetguard(nth(3n, term));
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("tailcall.rt"):
+    {
+      if (((xaireListLen(args) < 1n) || (nth(1n, nth(0n, args)) === null))) {
+        return [null, [sym("trap"), "arity", "tailcall.rt expects runtime fn"]];
       } else {
-        return xaireExecCloCall(head(vals), tail(vals), null, true, xairePushTailRg(rg, st));
+        const cfid = xaireStCfid(st);
+        const kstk = xaireStKstk(st);
+        const astk = xaireStAstk(st);
+        const rg = xaireTermRetguard(nth(3n, term));
+        if (((pairp(kstk) && (nth(0n, head(kstk)) === cfid)) ||
+          (pairp(astk) && (tail(head(astk)) === cfid)))) {
+          return [null, [sym("trap"), "user", "tailcall.rt illegal inside active catch or arena region"]];
+        } else {
+          const rname = nth(1n, nth(0n, args));
+          const cfn = fmap.get(nth(1n, nth(0n, args)));
+          const st1 = xairePushTailRg(rg, st);
+          const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
+          if ((ok === null)) {
+            return [null, vals];
+          } else if ((!(cfn === null))) {
+            return xaireExecCall(cfn, vals, null, true, st1);
+          } else if (al_equal(rname, "rt_b_funcall")) {
+            if ((xaireListLen(vals) < 1n)) {
+              return [null, [sym("trap"), "arity", "rt_b_funcall expects closure"]];
+            } else {
+              return xaireExecCloCall(head(vals), tail(vals), null, true, st1);
+            }
+          } else if (al_equal(rname, "rt_b_apply")) {
+            if ((xaireListLen(vals) < 2n)) {
+              return [null, [sym("trap"), "arity", "rt_b_apply expects closure and args"]];
+            } else {
+              const [oka, fargs] = xaireFlattenApplyArgs(tail(vals), dgen, mem, null);
+              if ((oka === null)) {
+                return [null, fargs];
+              } else {
+                return xaireExecCloCall(head(vals), fargs, null, true, st1);
+              }
+            }
+          } else if (al_equal(rname, "rt_b_write_stdout")) {
+            return xaireExecWriteStdout(vals, null, true, st1);
+          } else if (al_equal(rname, "rt_b_xa_try")) {
+            return xaireExecXaTry(vals, null, true, st1);
+          } else if (al_equal(rname, "rt_b_force")) {
+            return xaireExecForce(vals, null, true, st1);
+          } else {
+            const [okr, rvals] = xaireCallRt(rname, vals, st1);
+            if ((okr === null)) {
+              return [null, rvals];
+            } else {
+              return xaireReturnRvals(rvals, null, true, st1);
+            }
+          }
+        }
       }
     }
-  } else if (al_equal(op, "tailcall.rt")) {
-    if (((xaireListLen(args) < 1n) || (nth(1n, nth(0n, args)) === null))) {
-      return [null, [sym("trap"), "arity", "tailcall.rt expects runtime fn"]];
-    } else {
-      const cfid = xaireStCfid(st);
-      const kstk = xaireStKstk(st);
-      const astk = xaireStAstk(st);
-      const rg = xaireTermRetguard(nth(3n, term));
-      if (((pairp(kstk) && (nth(0n, head(kstk)) === cfid)) ||
-        (pairp(astk) && (tail(head(astk)) === cfid)))) {
-        return [null, [sym("trap"), "user", "tailcall.rt illegal inside active catch or arena region"]];
+    case sym("h.catch-ret"):
+    {
+      if ((xaireStKstk(st) === null)) {
+        return [null, [sym("trap"), "user", "h.catch-ret with no active catch frame"]];
       } else {
-        const rname = nth(1n, nth(0n, args));
-        const cfn = fmap.get(nth(1n, nth(0n, args)));
-        const st1 = xairePushTailRg(rg, st);
-        const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
         if ((ok === null)) {
           return [null, vals];
-        } else if ((!(cfn === null))) {
-          return xaireExecCall(cfn, vals, null, true, st1);
-        } else if (al_equal(rname, "rt_b_funcall")) {
-          if ((xaireListLen(vals) < 1n)) {
-            return [null, [sym("trap"), "arity", "rt_b_funcall expects closure"]];
-          } else {
-            return xaireExecCloCall(head(vals), tail(vals), null, true, st1);
-          }
-        } else if (al_equal(rname, "rt_b_apply")) {
-          if ((xaireListLen(vals) < 2n)) {
-            return [null, [sym("trap"), "arity", "rt_b_apply expects closure and args"]];
-          } else {
-            const [oka, fargs] = xaireFlattenApplyArgs(tail(vals), dgen, mem, null);
-            if ((oka === null)) {
-              return [null, fargs];
-            } else {
-              return xaireExecCloCall(head(vals), fargs, null, true, st1);
-            }
-          }
-        } else if (al_equal(rname, "rt_b_write_stdout")) {
-          return xaireExecWriteStdout(vals, null, true, st1);
-        } else if (al_equal(rname, "rt_b_xa_try")) {
-          return xaireExecXaTry(vals, null, true, st1);
-        } else if (al_equal(rname, "rt_b_force")) {
-          return xaireExecForce(vals, null, true, st1);
         } else {
-          const [okr, rvals] = xaireCallRt(rname, vals, st1);
-          if ((okr === null)) {
-            return [null, rvals];
+          const rvals = xaireTakeResultCount(vals, xaireResultCountAttr(nth(3n, term), args, env));
+          const cf = head(xaireStKstk(st));
+          const nkstk = tail(xaireStKstk(st));
+          const targetFid = nth(0n, cf);
+          const targetFn = nth(1n, cf);
+          const hname = nth(2n, cf);
+          const senv = nth(3n, cf);
+          const sadepth = nth(4n, cf);
+          const extra = nth(5n, cf);
+          const sclo = nth(6n, cf);
+          const ncstk = xaireUnwindCstkTo(xaireStCstk(st), targetFid);
+          const outerAstk = xaireUnwindArenasTo(xaireStAstk(st), sadepth, dgen);
+          const nastk = head(outerAstk);
+          const ndgen = tail(outerAstk);
+          const outerGen = ((nastk === null) ? 0n : head(head(nastk)));
+          const evst = [mem, xaireStHp(st), xaireStAgen(st), xaireStAsize(st)];
+          const [oke, eres] = xaireEvacuateList(rvals, dgen, outerGen, evst, null);
+          if ((oke === null)) {
+            return [null, eres];
           } else {
-            return xaireReturnRvals(rvals, null, true, st1);
-          }
-        }
-      }
-    }
-  } else if (al_equal(op, "h.catch-ret")) {
-    if ((xaireStKstk(st) === null)) {
-      return [null, [sym("trap"), "user", "h.catch-ret with no active catch frame"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const rvals = xaireTakeResultCount(vals, xaireResultCountAttr(nth(3n, term), args, env));
-        const cf = head(xaireStKstk(st));
-        const nkstk = tail(xaireStKstk(st));
-        const targetFid = nth(0n, cf);
-        const targetFn = nth(1n, cf);
-        const hname = nth(2n, cf);
-        const senv = nth(3n, cf);
-        const sadepth = nth(4n, cf);
-        const extra = nth(5n, cf);
-        const sclo = nth(6n, cf);
-        const ncstk = xaireUnwindCstkTo(xaireStCstk(st), targetFid);
-        const outerAstk = xaireUnwindArenasTo(xaireStAstk(st), sadepth, dgen);
-        const nastk = head(outerAstk);
-        const ndgen = tail(outerAstk);
-        const outerGen = ((nastk === null) ? 0n : head(head(nastk)));
-        const evst = [mem, xaireStHp(st), xaireStAgen(st), xaireStAsize(st)];
-        const [oke, eres] = xaireEvacuateList(rvals, dgen, outerGen, evst, null);
-        if ((oke === null)) {
-          return [null, eres];
-        } else {
-          const evacVals = head(eres);
-          const nev = tail(eres);
-          const nmem = nth(0n, nev);
-          const nhp = nth(1n, nev);
-          const nagen = nth(2n, nev);
-          const nasize = nth(3n, nev);
-          const hblk = (nth(4n, targetFn)).get(hname);
-          if ((hblk === null)) {
-            return [null, [sym("trap"), "user", ("catch handler block not found: " + hname)]];
-          } else {
-            const hparams = nth(2n, hblk);
-            const np = xaireListLen(hparams);
-            const nv = xaireListLen(evacVals);
-            const ne = xaireListLen(extra);
-            const cand = ((np === 0n) ? null : (((ne > 0n) && (np === nv)) ? evacVals : ((ne > 0n) ? xaireAppend(extra, evacVals) : evacVals)));
-            const bindVals = ((np === 0n) ? null : xaireFitMvVals(cand, np, null));
-            const henv = xaireSaveResultCount(senv, sym("xaire-catch-results"), hname, nv);
-            const [ok2, nenv] = xaireBindParamsLoop(hparams, bindVals, henv, chkf, ndgen, nmem, (nth(1n, targetFn) + ":" + hname));
-            if ((ok2 === null)) {
-              return [null, nenv];
+            const evacVals = head(eres);
+            const nev = tail(eres);
+            const nmem = nth(0n, nev);
+            const nhp = nth(1n, nev);
+            const nagen = nth(2n, nev);
+            const nasize = nth(3n, nev);
+            const hblk = (nth(4n, targetFn)).get(hname);
+            if ((hblk === null)) {
+              return [null, [sym("trap"), "user", ("catch handler block not found: " + hname)]];
             } else {
-              return [true, [
-                targetFn,
-                hblk,
-                0n,
-                nenv,
-                ncstk,
-                nkstk,
-                nastk,
-                al_vec_ref(st, 7n),
-                ndgen,
-                nagen,
-                nmem,
-                nhp,
-                al_vec_ref(st, 12n),
-                (al_vec_ref(st, 13n) - 1n),
-                (al_vec_ref(st, 14n) + 1n),
-                mdata,
-                fmap,
-                chkf,
-                al_vec_ref(st, 18n),
-                targetFid,
-                nasize,
-                sclo
-              ]];
+              const hparams = nth(2n, hblk);
+              const np = xaireListLen(hparams);
+              const nv = xaireListLen(evacVals);
+              const ne = xaireListLen(extra);
+              const cand = ((np === 0n) ? null : (((ne > 0n) && (np === nv)) ? evacVals : ((ne > 0n) ? xaireAppend(extra, evacVals) : evacVals)));
+              const bindVals = ((np === 0n) ? null : xaireFitMvVals(cand, np, null));
+              const henv = xaireSaveResultCount(senv, sym("xaire-catch-results"), hname, nv);
+              const [ok2, nenv] = xaireBindParamsLoop(hparams, bindVals, henv, chkf, ndgen, nmem, (nth(1n, targetFn) + ":" + hname));
+              if ((ok2 === null)) {
+                return [null, nenv];
+              } else {
+                return [true, [
+                  targetFn,
+                  hblk,
+                  0n,
+                  nenv,
+                  ncstk,
+                  nkstk,
+                  nastk,
+                  al_vec_ref(st, 7n),
+                  ndgen,
+                  nagen,
+                  nmem,
+                  nhp,
+                  al_vec_ref(st, 12n),
+                  (al_vec_ref(st, 13n) - 1n),
+                  (al_vec_ref(st, 14n) + 1n),
+                  mdata,
+                  fmap,
+                  chkf,
+                  al_vec_ref(st, 18n),
+                  targetFid,
+                  nasize,
+                  sclo
+                ]];
+              }
             }
           }
         }
       }
     }
-  } else if (al_equal(op, "trap")) {
-    const kind = ((pairp(args) && stringp(nth(1n, nth(0n, args)))) ? nth(1n, nth(0n, args)) : "user");
-    const [ok, rvals] = (pairp(args) ? xaireEvalOps(tail(args), env, mdata, vt) : [true, null]);
-    if ((ok === null)) {
-      return [null, rvals];
-    } else if ((rvals === null)) {
-      return [null, [sym("trap"), kind, kind]];
-    } else {
-      const [okf, parts] = xaireFmtTrapVals(rvals, dgen, mem, null);
-      if ((okf === null)) {
-        return [null, parts];
+    case sym("trap"):
+    {
+      const kind = ((pairp(args) && stringp(nth(1n, nth(0n, args)))) ? nth(1n, nth(0n, args)) : "user");
+      const [ok, rvals] = (pairp(args) ? xaireEvalOps(tail(args), env, mdata, vt) : [true, null]);
+      if ((ok === null)) {
+        return [null, rvals];
+      } else if ((rvals === null)) {
+        return [null, [sym("trap"), kind, kind]];
       } else {
-        return [null, [sym("trap"), kind, xaireJoinSp(parts)]];
+        const [okf, parts] = xaireFmtTrapVals(rvals, dgen, mem, null);
+        if ((okf === null)) {
+          return [null, parts];
+        } else {
+          return [null, [sym("trap"), kind, xaireJoinSp(parts)]];
+        }
       }
     }
-  } else if (al_equal(op, "h.case")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "h.case expects scrutinee"]];
-    } else {
-      const [ok, v0] = xaireEvalOp(nth(0n, args), env, mdata, vt);
-      if ((ok === null)) {
-        return [null, v0];
+    case sym("h.case"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "h.case expects scrutinee"]];
       } else {
-        const [okd, dv] = xaireDeref(v0, dgen);
-        if ((okd === null)) {
-          return [null, dv];
+        const [ok, v0] = xaireEvalOp(nth(0n, args), env, mdata, vt);
+        if ((ok === null)) {
+          return [null, v0];
         } else {
-          const bref = xaireMatchCaseArms(dv, tail(args), dgen);
-          if ((bref === null)) {
-            return [null, [sym("trap"), "bounds", "h.case: no matching arm and no default"]];
+          const [okd, dv] = xaireDeref(v0, dgen);
+          if ((okd === null)) {
+            return [null, dv];
           } else {
-            return xaireJumpToBlk(st, fn, nth(1n, bref), nth(2n, bref));
+            const bref = xaireMatchCaseArms(dv, tail(args), dgen);
+            if ((bref === null)) {
+              return [null, [sym("trap"), "bounds", "h.case: no matching arm and no default"]];
+            } else {
+              return xaireJumpToBlk(st, fn, nth(1n, bref), nth(2n, bref));
+            }
           }
         }
       }
     }
-  } else if (al_equal(op, "unreachable")) {
-    return [null, [sym("trap"), "user", "reached unreachable"]];
-  } else {
-    return [null, [sym("trap"), "user", ("unsupported terminator: " + op)]];
+    case sym("unreachable"):
+    {
+      return [null, [sym("trap"), "user", "reached unreachable"]];
+    }
+    default:
+    {
+      return [null, [sym("trap"), "user", ("unsupported terminator: " + op)]];
+    }
   }
 }
 
@@ -13780,6 +13854,7 @@ function xaireFmtTrapVals(vals, dgen, mem, acc) {
 }
 
 /** Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding. */
+// local
 /** @param {XaaeState} st @caps (!io !try) */
 function xaireStepLoop(st) {
   if ((xaireStFuel(st) <= 0n)) {
@@ -14022,6 +14097,7 @@ function xaireResOkStr(res) {
 }
 
 /** Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry. */
+// local
 /** @param {string} name @param {string} src @param {(string | null)} fn @param {XaaeAnyList} args @param {unknown} fuel @param {boolean} chk @param {string} expTag @param {string} expVal @param {XaaeStList} acc @caps (!io !try) @returns {XaaeStList} */
 function xaireStCheck(name, src, fn, args, fuel, chk, expTag, expVal, acc) {
   const [res, _out] = xaireRunSrcIo(src, fn, args, fuel, chk);
@@ -14031,6 +14107,7 @@ function xaireStCheck(name, src, fn, args, fuel, chk, expTag, expVal, acc) {
 }
 
 /** Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes. */
+// local
 /** @param {string} name @param {string} src @param {(string | null)} fn @param {XaaeAnyList} args @param {unknown} fuel @param {boolean} chk @param {string} expTag @param {string} expVal @param {string} expOut @param {XaaeStList} acc @caps (!io !try) @returns {XaaeStList} */
 function xaireStCheckIo(name, src, fn, args, fuel, chk, expTag, expVal, expOut, acc) {
   const [res, out] = xaireRunSrcIo(src, fn, args, fuel, chk);

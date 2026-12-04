@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 451 fns, 0 structs | 169 effectful]
+# [Alien pure view (python) | 455 fns, 0 structs | 170 effectful]
 # effects: sys-exec=58, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -799,14 +799,29 @@ def xac_abs_path_p(p: Any) -> bool:
         (al_bool((al_len(p) > 0)) and al_bool(al_num_eq(al_at(p, 0), 47)))
     )
 
+# Check via a single sys-stat that a path exists, is a regular file (S_IFREG), and has an execute bit.
+# !caps: (!fs-ro !try)
+def xac_regular_exec_p(path: str) -> bool:
+    st = xac_try_stat(path)
+    return (
+        (
+            (
+                lambda mode:
+                    (al_bool(al_num_eq((mode & 61440), 32768)) and al_bool((not al_num_eq((mode & 73), 0))))
+            )(nth(2, st))
+            if (not al_truthy(nth(3, st)))
+            else None
+        )
+        if (not (st is None))
+        else None
+    )
+
 # Return the first absolute, regular, executable path from a candidate list.
 # !caps: (!fs-ro !try)
 def xac_probe_exec(paths: XacStrList) -> Any:
     if (paths is None):
         return None
-    elif (al_truthy(xac_abs_path_p(head(paths))) and
-        al_truthy(xac_regular_file_p(head(paths))) and
-        al_truthy(xac_executable_p(head(paths)))):
+    elif (al_truthy(xac_abs_path_p(head(paths))) and al_truthy(xac_regular_exec_p(head(paths)))):
         return head(paths)
     else:
         return xac_probe_exec(tail(paths))
@@ -3291,11 +3306,7 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
                 else (
                     True
                     if (not (opts.get("check-contracts") is None))
-                    else (
-                        True
-                        if (not (opts.get("trace") is None))
-                        else al_or(opts.get("shake"), lambda: al_or(opts.get("no-shake"), lambda: opts.get("o2")))
-                    )
+                    else (True if (not (opts.get("trace") is None)) else opts.get("no-shake"))
                 )
             )
         )
@@ -3329,7 +3340,15 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
             in_flags,
             ["--args", xac_air_full_prof_args(opts)],
             tail_2
-        ) if al_truthy(use_full) else append(
+        ) if al_truthy(use_full) else (append(
+            [
+                compiler,
+                "--call",
+                ("xa-compile-air-a64-to-elf-o2" if al_truthy(is_a64) else "xa-compile-air-m4b-elf-o2")
+            ],
+            in_flags,
+            tail_2
+        ) if al_truthy(opts.get("o2")) else append(
             [
                 compiler,
                 "--call",
@@ -3337,7 +3356,7 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
             ],
             in_flags,
             tail_2
-        )))
+        ))))
         return sys_exec(cmd, "")
 
 # Invoke ELF compilation, verify the staged output file exists, and publish it under the reported backend label.
@@ -5236,6 +5255,56 @@ def xac_find_import_case(s: str, i: int, last: int, lead: int) -> bool:
         else None
     )
 
+# Advance past a double-quoted string literal body starting at i, returning the index after the closing quote or -1 on EOF.
+def xac_skip_str_body(s: str, i: int, n: int) -> int:
+    if (i >= n):
+        return -1
+    else:
+        c = al_at(s, i)
+        if al_num_eq(c, 34):
+            return al_wrap((i + 1))
+        elif al_num_eq(c, 92):
+            if (al_wrap((i + 1)) >= n):
+                return -1
+            else:
+                return xac_skip_str_body(s, al_wrap((i + 2)), n)
+        else:
+            return xac_skip_str_body(s, al_wrap((i + 1)), n)
+
+# Zero-allocation scan outside strings and ';' comments for '|', '\', or case-insensitive "import".
+def xac_scan_code_import_loop(s: str, i: int, n: int, last: int) -> bool:
+    if (i >= n):
+        return None
+    else:
+        c = al_at(s, i)
+        if al_num_eq(c, 34):
+            nxt = xac_skip_str_body(s, al_wrap((i + 1)), n)
+            if (nxt < 0):
+                return True
+            else:
+                return xac_scan_code_import_loop(s, nxt, n, last)
+        elif al_num_eq(c, 59):
+            nl = bytes_find_byte(s, al_wrap((i + 1)), 10)
+            if (nl < 0):
+                return None
+            else:
+                return xac_scan_code_import_loop(s, al_wrap((nl + 1)), n, last)
+        elif (al_num_eq(c, 124) or al_num_eq(c, 92)):
+            return True
+        elif ((al_num_eq(c, 105) or al_num_eq(c, 73)) and
+            (i <= last) and
+            al_num_eq((bytes_u32_at(s, i) & 3755991007), 1330662729) and
+            al_num_eq((bytes_u32_at(s, al_wrap((i + 2))) & 3755991007), 1414680400)):
+            return True
+        else:
+            return xac_scan_code_import_loop(s, al_wrap((i + 1)), n, last)
+
+# Return nil when no '|', '\', or case-insensitive "import" occurs outside strings and comments, skipping full AST parse.
+def xac_src_may_have_import_code_p(s: str) -> bool:
+    n = al_len(s)
+    st = xac_skip_shebang(s, n)
+    return xac_scan_code_import_loop(s, st, n, al_wrap((n - 6)))
+
 # Preserve the conservative reader gate: import text anywhere, bars, or backslashes trigger the full parse.
 def xac_may_have_import_p(s: Any) -> bool:
     return (
@@ -5746,7 +5815,8 @@ def xac_resolve_entry_deps(opts: XacOpts, entry_path: str) -> XacTagged[Any]:
         return cons(sym("err"), lib_err)
     else:
         src = read_file(entry_path)
-        if (not al_truthy(xac_may_have_import_p(src))):
+        if ((not al_truthy(xac_may_have_import_p(src))) or
+            (not al_truthy(xac_src_may_have_import_code_p(src)))):
             return cons(sym("direct"), cons(entry_path, src))
         else:
             return xac_let_ok_with(e(cons(sym("err"), e)), (info(xac_scan_file_imports(entry_path, src)))(), (

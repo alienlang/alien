@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1037 fns, 0 structs | 142 effectful]
+// [Alien pure view (rust) | 1043 fns, 0 structs | 142 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -326,9 +326,11 @@ pub fn xae_futurep(v: Val) -> bool {
     }
 }
 
-/// genv = (vec bindings node peers crashed is-child structs stash env-id depth ctr chk fcache barrier try-depth nest-try)
+/// genv slots: bindings, node, peers, crashed, child, structs, stash, env-id, depth, contracts,
+/// pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode.
 /// Reads the global symbol-to-value binding map from evaluator state.
-pub fn xae_genv_bindings(genv: Vec<Val>) -> XaeSymMap {
+// local
+fn xae_genv_bindings(genv: Vec<Val>) -> XaeSymMap {
     al_at(genv, 0)
 }
 
@@ -357,11 +359,6 @@ pub fn xae_genv_structs(genv: Vec<Val>) -> XaeSymMap {
     al_at(genv, 5)
 }
 
-/// Tests whether the current evaluator environment has registered any unboxed raw-i64 or raw-f64 struct type.
-pub fn xae_genv_has_raw_p(genv: Vec<Val>) -> bool {
-    xae_genv_structs(genv).contains_key(sym("__xae_has_raw_struct__"))
-}
-
 /// Reads the selective-receive mailbox stash of unmatched actor messages.
 pub fn xae_genv_stash(genv: Vec<Val>) -> Vec<Val> {
     al_at(genv, 6)
@@ -379,7 +376,8 @@ pub fn xae_genv_pure_p(genv: Vec<Val>) -> bool {
 }
 
 /// Reads the current non-tail evaluation nesting depth for recursion-limit enforcement.
-pub fn xae_genv_depth(genv: Vec<Val>) -> i64 {
+// local
+fn xae_genv_depth(genv: Vec<Val>) -> i64 {
     al_at(genv, 8)
 }
 
@@ -419,8 +417,15 @@ pub fn xae_genv_arena_depth(genv: Vec<Val>) -> i64 {
 }
 
 /// Returns non-zero once any hot pure builtin has been globally redefined, disabling direct fast paths.
-pub fn xae_genv_hot_redef(genv: Vec<Val>) -> i64 {
+// local
+fn xae_genv_hot_redef(genv: Vec<Val>) -> i64 {
     al_at(genv, 16)
+}
+
+/// Only certified closed CLI programs may omit raw-wrapper reconciliation in native HAMT operations.
+// local
+fn xae_genv_plain_maps_p(genv: Vec<Val>) -> bool {
+    al_eq(al_at(genv, 17), sym("plain-maps"))
 }
 
 /// Returns updated evaluator state with a replaced global binding map.
@@ -521,7 +526,8 @@ pub fn xae_unbound_sentinel() -> Val {
 }
 
 /// Resolves lexical and global bindings before falling back to the unbound t/nil constants.
-pub fn xae_env_lookup(sym_2: Symbol, lenv: XaeLenv, genv: Vec<Val>) -> Val {
+// local
+fn xae_env_lookup(sym_2: Symbol, lenv: XaeLenv, genv: Vec<Val>) -> Val {
     let ent = xae_lenv_find(sym_2, lenv);
     if al_truthy(ent) {
         tail(ent)
@@ -542,7 +548,7 @@ pub fn xae_env_lookup(sym_2: Symbol, lenv: XaeLenv, genv: Vec<Val>) -> Val {
 /// Returns t iff sym is one of the hot pure builtins eligible for unshadowed direct dispatch in xae-eval-special-d.
 pub fn xae_hot_bi_p(sym_2: Symbol) -> bool {
     let __xar_case_k = sym_2;
-    if __xar_case_k == sym("=") || __xar_case_k == sym("-") || __xar_case_k == sym("+") || __xar_case_k == sym("*") || __xar_case_k == sym("<") || __xar_case_k == sym(">") || __xar_case_k == sym("<=") || __xar_case_k == sym(">=") || __xar_case_k == sym("cons") || __xar_case_k == sym("car") || __xar_case_k == sym("cdr") || __xar_case_k == sym("list") || __xar_case_k == sym("apply") || __xar_case_k == sym("funcall") || __xar_case_k == sym("null") || __xar_case_k == sym("not") || __xar_case_k == sym("eq") || __xar_case_k == sym("fx+") || __xar_case_k == sym("fx-") || __xar_case_k == sym("fx=") || __xar_case_k == sym("fx<") || __xar_case_k == sym("fx>") || __xar_case_k == sym("fx<=") || __xar_case_k == sym("fx>=") || __xar_case_k == sym("f64+") || __xar_case_k == sym("f64-") {
+    if __xar_case_k == sym("=") || __xar_case_k == sym("-") || __xar_case_k == sym("+") || __xar_case_k == sym("*") || __xar_case_k == sym("<") || __xar_case_k == sym(">") || __xar_case_k == sym("<=") || __xar_case_k == sym(">=") || __xar_case_k == sym("cons") || __xar_case_k == sym("car") || __xar_case_k == sym("cdr") || __xar_case_k == sym("list") || __xar_case_k == sym("apply") || __xar_case_k == sym("funcall") || __xar_case_k == sym("null") || __xar_case_k == sym("not") || __xar_case_k == sym("eq") || __xar_case_k == sym("fx+") || __xar_case_k == sym("fx-") || __xar_case_k == sym("fx=") || __xar_case_k == sym("fx<") || __xar_case_k == sym("fx>") || __xar_case_k == sym("fx<=") || __xar_case_k == sym("fx>=") || __xar_case_k == sym("f64+") || __xar_case_k == sym("f64-") || __xar_case_k == sym("byte") {
         true
     } else {
         None
@@ -1235,12 +1241,12 @@ pub fn xae_scan_str(s: String, idx: i64, n: i64, seg_start: i64, acc: XaeStrList
 }
 
 /// Token kinds: 1=LPAREN, 2=RPAREN, 3=QUOTE, 4=STR, 5=ATOM, 6=HASH_LPAREN, 7=QUASIQUOTE, 8=UNQUOTE, 9=UNQUOTE_SPLICING, 10=|SYMBOL|
-/// Lexes complete input before parsing so a later lexical error still takes precedence over a structural error.
+/// Lexes complete input in reverse order so lexical errors still take precedence over structural errors.
 // local
 fn xae_tok_loop(s: String, start: i64, n: i64, acc: XaeTaggedList) -> XaeTaggedList {
     let idx = bytes_skip_ws(s, start);
     if (idx >= n) {
-        reverse(acc)
+        acc
     } else {
         let cc = al_at(s, idx);
         let next = al_wrap((idx + 1));
@@ -1489,17 +1495,21 @@ pub fn xae_close_frame(fkind: i64, ritems: Vec<Val>) -> Val {
 }
 
 /// Wraps a completed datum in any pending prefix quotes and appends it to the active parser frame.
-pub fn xae_parse_attach(val: Val, stk: Vec<Vec<Val>>, kstk: Vec<i64>, qstk: Vec<Vec<i64>>, toks: XaeTaggedList) -> Vec<Val> {
+// local
+fn xae_parse_attach(val: Val, stk: Vec<Vec<Val>>, kstk: Vec<i64>, qstk: Vec<Vec<i64>>, toks: XaeTaggedList) -> Vec<Val> {
     let qs = head(qstk);
-    let w = xae_wrap_quotes((if (!qs.is_none()) { xae_undot(val) } else { val }), qs);
-    let nstk = cons(cons(w, head(stk)), tail(stk));
-    let nqstk = cons(None, tail(qstk));
-    xae_parse_loop(toks, nstk, kstk, nqstk)
+    if qs.is_none() {
+        xae_parse_loop(toks, cons(cons(val, head(stk)), tail(stk)), kstk, qstk)
+    } else {
+        let w = xae_wrap_quotes(xae_undot(val), qs);
+        xae_parse_loop(toks, cons(cons(w, head(stk)), tail(stk)), kstk, cons(None, tail(qstk)))
+    }
 }
 
 /// kstk kinds: 0=TOP, 1=LIST, 2=VEC
 /// Iterative shift-reduce S-expression parser enforcing balanced frames, quotes, and dotted-pair rules.
-pub fn xae_parse_loop(toks: XaeTaggedList, stk: Vec<Vec<Val>>, kstk: Vec<i64>, qstk: Vec<Vec<i64>>) -> Vec<Val> {
+// local
+fn xae_parse_loop(toks: XaeTaggedList, stk: Vec<Vec<Val>>, kstk: Vec<i64>, qstk: Vec<Vec<i64>>) -> Vec<Val> {
     if toks.is_none() {
         if (pairp(tail(stk)) || (!head(qstk).is_none())) {
             xae_raise("Unclosed '(' or '#(' or dangling quote")
@@ -1553,11 +1563,11 @@ pub fn xae_parse_loop(toks: XaeTaggedList, stk: Vec<Vec<Val>>, kstk: Vec<i64>, q
     }
 }
 
-/// The compiler merges identical string / BigInt literals into one constant, so
-/// (eq "ab" "ab") is t in compiled code: intern literals per source text.
-pub fn xae_intern_toks(toks: XaeTaggedList, m: HashMap<Val, Val>, acc: XaeTaggedList) -> XaeTaggedList {
+/// Interns string and BigInt literals for eq parity while restoring the reversed tokens to source order.
+// local
+fn xae_intern_toks(toks: XaeTaggedList, m: HashMap<Val, Val>, acc: XaeTaggedList) -> XaeTaggedList {
     if toks.is_none() {
-        reverse(acc)
+        acc
     } else {
         let tok = head(toks);
         let kind = head(tok);
@@ -2347,8 +2357,9 @@ pub fn xae_eval_nt_raw(expr: Val, lenv: Val, genv: Val) -> Val {
 }
 
 /// Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes).
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_eval_nt_d(expr: Val, lenv: Val, genv: Val, d: i64) -> Val {
+fn xae_eval_nt_d(expr: Val, lenv: Val, genv: Val, d: i64) -> Val {
     if symbolp(expr) {
         (xae_env_lookup(expr, lenv, genv), genv)
     } else if pairp(expr) {
@@ -2437,8 +2448,9 @@ pub fn xae_eval_args_loop_d(exprs: Val, lenv: Val, genv: Val, d: i64, acc: Val) 
 }
 
 /// Builds short (0..3) call argument lists directly with unboxed depth `d`, preserving left-to-right effects and errors.
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_eval_args_d(exprs: Val, lenv: Val, genv: Val, d: i64) -> Val {
+fn xae_eval_args_d(exprs: Val, lenv: Val, genv: Val, d: i64) -> Val {
     if exprs.is_none() {
         (None, genv)
     } else if pairp(exprs) {
@@ -2863,8 +2875,9 @@ pub fn xae_bind_params_fast(params: XaeSymList, args: Vec<Val>, lenv: XaeLenv, f
 }
 
 /// Dispatches the hottest pure builtins directly without syncing depth into genv, falling back to xae-dispatch-builtin.
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_dispatch_builtin_d(bname: Symbol, arg_vals: Val, genv: Val, d: i64) -> Val {
+fn xae_dispatch_builtin_d(bname: Symbol, arg_vals: Val, genv: Val, d: i64) -> Val {
     let __xar_case_k = bname;
     if __xar_case_k == sym("=") {
         (xae_b_num_eq(arg_vals, genv), genv)
@@ -2940,8 +2953,9 @@ pub fn xae_dispatch_builtin_d(bname: Symbol, arg_vals: Val, genv: Val, d: i64) -
 }
 
 /// Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_apply_tail_d(fn_: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
+fn xae_apply_tail_d(fn_: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
     if (!al_truthy(functionp(fn_))) {
         xae_raise("Not callable")
     } else {
@@ -6174,14 +6188,7 @@ pub fn xae_eval_defstruct(args: Val, genv: Val) -> Val {
         let predsym = string_to_symbol(concat(nstr, "-p"));
         let _rm = xae_chk_reserved_name(mksym);
         let _rp = xae_chk_reserved_name(predsym);
-        let smap1 = {
-            let s0 = map_put(map_put(map_put(smap0, sname, cons(tag, nf)), string_to_symbol(concat("__raw_tag:", tag.to_string())), raw_kind), string_to_symbol(concat("__stype:", nstr)), true);
-            if raw_kind.is_none() {
-                s0
-            } else {
-                map_put(s0, sym("__xae_has_raw_struct__"), true)
-            }
-        };
+        let smap1 = map_put(map_put(map_put(smap0, sname, cons(tag, nf)), string_to_symbol(concat("__raw_tag:", tag.to_string())), raw_kind), string_to_symbol(concat("__stype:", nstr)), true);
         let g1 = xae_genv_with_structs(genv, smap1);
         let g2 = xae_env_define_global(mksym, if raw_kind.is_none() {
             xae_make_clo_t(fields, vec![cons(sym("__xae_b_vec"), cons(vec![sym("quote"), tag], fields))], None, g1, mksym.to_string(), None, None, None, xae_opt_pts(cpts), None)
@@ -6677,8 +6684,9 @@ pub fn xae_shielded_bi_alias_name(s: String) -> Val {
 }
 
 /// Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity).
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_eval_call_slow(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
+fn xae_eval_call_slow(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
     let bn = xae_shielded_bi_alias_name(hd.to_string());
     if al_truthy(bn) {
         if ((!(bn == "error")) && al_truthy(xae_genv_pure_p(genv))) {
@@ -6695,15 +6703,32 @@ pub fn xae_eval_call_slow(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> V
 }
 
 /// Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv.
-pub fn xae_hot_unshadowed_p(hd: Symbol, lenv: XaeLenv, genv: Vec<Val>) -> bool {
+// local
+fn xae_hot_unshadowed_p(hd: Symbol, lenv: XaeLenv, genv: Vec<Val>) -> bool {
     ((xae_genv_hot_redef(genv) == 0) && (xae_lenv_find(hd, lenv)).is_none())
 }
 
 /// Dispatches Alien special forms via O(1) `case` with explicit unboxed depth `d`, preserving Wave 1+2 typing and direct unshadowed hot-builtin fast paths.
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
+fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
     let __xar_case_k = hd;
-    if __xar_case_k == sym("if") {
+    if __xar_case_k == sym("byte") {
+        if (pairp(args) &&
+            pairp(tail(args)) &&
+            tail(tail(args)).is_none() &&
+            al_truthy(xae_hot_unshadowed_p(sym("byte"), lenv, genv))) {
+            let (a, ng1) = xae_eval_nt_d(head(args), lenv, genv, d);
+            let (b, ng2) = xae_eval_nt_d(head(tail(args)), lenv, ng1, d);
+            if (stringp(a) && numberp(b) && (b >= 0) && (b < a.len())) {
+                (al_at(a, b), ng2)
+            } else {
+                (xae_b_byte(vec![a, b], ng2), ng2)
+            }
+        } else {
+            xae_eval_call_slow(hd, args, lenv, genv, d)
+        }
+    } else if __xar_case_k == sym("if") {
         if ((!pairp(args)) ||
             (!pairp(tail(args))) ||
             (pairp(tail(tail(args))) && (!tail(tail(tail(args))).is_none()))) {
@@ -7685,8 +7710,9 @@ pub fn xae_eval_thread_steps(steps: Val, val: Val, lenv: Val, genv: Val) -> Val 
 }
 
 /// Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies.
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_eval_raw_d(expr: Val, lenv: Val, genv: Val, d: i64) -> Val {
+fn xae_eval_raw_d(expr: Val, lenv: Val, genv: Val, d: i64) -> Val {
     if symbolp(expr) {
         (xae_env_lookup(expr, lenv, genv), genv)
     } else if (!pairp(expr)) {
@@ -8004,7 +8030,8 @@ pub fn xae_f32_vec_has_nan_p(v: Vec<f32>, i: i64, n: i64) -> bool {
 }
 
 /// Iteratively tests whether a value graph contains any IEEE NaN (DAG-safe via an eq-identity table).
-pub fn xae_has_nan_loop(stk: Vec<Val>, seen: HashMap<Val, Val>) -> bool {
+// local
+fn xae_has_nan_loop(stk: Vec<Val>, seen: HashMap<Val, Val>) -> bool {
     if stk.is_none() {
         None
     } else {
@@ -8053,8 +8080,10 @@ pub fn xae_has_nan_loop(stk: Vec<Val>, seen: HashMap<Val, Val>) -> bool {
     }
 }
 
-/// Fast-path check for whether a value contains any IEEE NaN (O(1) for non-float scalars, plain host maps, and nan-maps).
-pub fn xae_has_nan_p(v: Val) -> bool {
+/// The root of the walk has no pending siblings. Peel unary spines without building an identity table;
+/// a real fork still uses the DAG-aware worklist so repeated branches are not expanded exponentially.
+// local
+fn xae_has_nan_p(v: Val) -> bool {
     if (v.is_none() ||
         numberp(v) ||
         symbolp(v) ||
@@ -8069,6 +8098,12 @@ pub fn xae_has_nan_p(v: Val) -> bool {
         None
     } else if f64p(v) {
         (!(v == v))
+    } else if (pairp(v) && tail(v).is_none()) {
+        xae_has_nan_p(head(v))
+    } else if (vecp(v) && (v.len() == 1)) {
+        xae_has_nan_p(al_at(v, 0))
+    } else if (vecp(v) && (v.len() == 2) && numberp(al_at(v, 1))) {
+        xae_has_nan_p(al_at(v, 0))
     } else if al_truthy(xae_nan_map_p(v)) {
         true
     } else {
@@ -8088,10 +8123,12 @@ pub fn xae_host_map_vals_have_nan_p(m: HashMap<Val, Val>, ks: Vec<Val>) -> bool 
 }
 
 /// Looks up non-NaN key k in a host map m with raw-struct-vs-vec structural key parity, returning default on miss.
-pub fn xae_host_map_get_eq(m: HashMap<Val, Val>, k: Val, default: Val) -> Val {
+pub fn xae_host_map_get_eq(m: HashMap<Val, Val>, k: Val, default: Val, plain: bool) -> Val {
     let hit = al_map_get_or(m, k, xae_unbound_sentinel);
     if (!(al_eq(hit, xae_unbound_sentinel))) {
         hit
+    } else if al_truthy(plain) {
+        default
     } else if al_truthy(xae_raw_struct_p(k)) {
         let h2 = al_map_get_or(m, xae_raw_struct_inner(k), xae_unbound_sentinel);
         if (!(al_eq(h2, xae_unbound_sentinel))) {
@@ -8112,22 +8149,24 @@ pub fn xae_host_map_get_eq(m: HashMap<Val, Val>, k: Val, default: Val) -> Val {
 }
 
 /// Looks up key k in map m (host map or nan-map) with raw-struct-vs-vec and IEEE NaN key parity.
-pub fn xae_map_get_eq(m: Val, k: Val, default: Val) -> Val {
+pub fn xae_map_get_eq(m: Val, k: Val, default: Val, plain: bool) -> Val {
     if al_truthy(xae_has_nan_p(k)) {
         default
     } else {
-        xae_host_map_get_eq((if al_truthy(xae_nan_map_p(m)) { xae_nan_map_base(m) } else { m }), k, default)
+        xae_host_map_get_eq((if al_truthy(xae_nan_map_p(m)) { xae_nan_map_base(m) } else { m }), k, default, plain)
     }
 }
 
 /// Tests whether map m contains any key structurally equal to k (including raw-struct/vec pairs).
-pub fn xae_map_has_eq(m: Val, k: Val) -> bool {
-    (!(al_eq(xae_map_get_eq(m, k, xae_unbound_sentinel), xae_unbound_sentinel)))
+pub fn xae_map_has_eq(m: Val, k: Val, plain: bool) -> bool {
+    (!(al_eq(xae_map_get_eq(m, k, xae_unbound_sentinel, plain), xae_unbound_sentinel)))
 }
 
 /// Inserts non-NaN key k -> v into host map m while replacing any existing key structurally equal to k.
-pub fn xae_host_map_put_eq(m: HashMap<Val, Val>, k: Val, v: Val) -> HashMap<Val, Val> {
-    if m.contains_key(k) {
+pub fn xae_host_map_put_eq(m: HashMap<Val, Val>, k: Val, v: Val, plain: bool) -> HashMap<Val, Val> {
+    if (al_truthy(plain) || (!(pairp(k) || vecp(k) || mapp(k)))) {
+        map_put(m, k, v)
+    } else if m.contains_key(k) {
         map_put(m, k, v)
     } else if al_truthy(xae_raw_struct_p(k)) {
         let iv = xae_raw_struct_inner(k);
@@ -8149,7 +8188,7 @@ pub fn xae_host_map_put_eq(m: HashMap<Val, Val>, k: Val, v: Val) -> HashMap<Val,
 }
 
 /// Inserts k -> v into map m, maintaining the invariant that a map is a nan-map iff it contains any NaN key or value.
-pub fn xae_map_put_eq(m: Val, k: Val, v: Val) -> Val {
+pub fn xae_map_put_eq(m: Val, k: Val, v: Val, plain: bool) -> Val {
     if al_truthy(xae_has_nan_p(k)) {
         if al_truthy(xae_nan_map_p(m)) {
             xae_make_nan_map(xae_nan_map_base(m), cons(cons(k, v), xae_nan_map_entries(m)))
@@ -8157,7 +8196,7 @@ pub fn xae_map_put_eq(m: Val, k: Val, v: Val) -> Val {
             xae_make_nan_map(m, vec![cons(k, v)])
         }
     } else if al_truthy(xae_nan_map_p(m)) {
-        let nbase = xae_host_map_put_eq(xae_nan_map_base(m), k, v);
+        let nbase = xae_host_map_put_eq(xae_nan_map_base(m), k, v, plain);
         let entries = xae_nan_map_entries(m);
         if ((!entries.is_none()) ||
             al_truthy(xae_has_nan_p(v)) ||
@@ -8167,15 +8206,17 @@ pub fn xae_map_put_eq(m: Val, k: Val, v: Val) -> Val {
             nbase
         }
     } else if al_truthy(xae_has_nan_p(v)) {
-        xae_make_nan_map(xae_host_map_put_eq(m, k, v), None)
+        xae_make_nan_map(xae_host_map_put_eq(m, k, v, plain), None)
     } else {
-        xae_host_map_put_eq(m, k, v)
+        xae_host_map_put_eq(m, k, v, plain)
     }
 }
 
 /// Removes any key structurally equal to non-NaN key k from host map m.
-pub fn xae_host_map_del_eq(m: HashMap<Val, Val>, k: Val) -> HashMap<Val, Val> {
-    if m.contains_key(k) {
+pub fn xae_host_map_del_eq(m: HashMap<Val, Val>, k: Val, plain: bool) -> HashMap<Val, Val> {
+    if (al_truthy(plain) || (!(pairp(k) || vecp(k) || mapp(k)))) {
+        map_del(m, k)
+    } else if m.contains_key(k) {
         map_del(m, k)
     } else if al_truthy(xae_raw_struct_p(k)) {
         let iv = xae_raw_struct_inner(k);
@@ -8197,13 +8238,13 @@ pub fn xae_host_map_del_eq(m: HashMap<Val, Val>, k: Val) -> HashMap<Val, Val> {
 }
 
 /// Removes any key structurally equal to k from map m, unwrapping a value-only nan-map if no NaN values remain.
-pub fn xae_map_del_eq(m: Val, k: Val) -> Val {
+pub fn xae_map_del_eq(m: Val, k: Val, plain: bool) -> Val {
     if al_truthy(xae_has_nan_p(k)) {
         m
     } else if al_truthy(xae_nan_map_p(m)) {
         let base = xae_nan_map_base(m);
         let entries = xae_nan_map_entries(m);
-        let nbase = xae_host_map_del_eq(base, k);
+        let nbase = xae_host_map_del_eq(base, k, plain);
         if al_eq(nbase, base) {
             m
         } else if ((!entries.is_none()) || al_truthy(xae_host_map_vals_have_nan_p(nbase, map_keys(nbase)))) {
@@ -8212,21 +8253,25 @@ pub fn xae_map_del_eq(m: Val, k: Val) -> Val {
             nbase
         }
     } else {
-        xae_host_map_del_eq(m, k)
+        xae_host_map_del_eq(m, k, plain)
     }
 }
 
 /// Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key.
-pub fn xae_push_eq_map(ma: HashMap<Val, Val>, mb: HashMap<Val, Val>, ks: Vec<Val>, nd: i64, stk: Vec<Val>) -> Val {
+pub fn xae_push_eq_map(ma: HashMap<Val, Val>, mb: HashMap<Val, Val>, ks: Vec<Val>, nd: i64, stk: Vec<Val>, plain: bool) -> Val {
     if ks.is_none() {
         cons(true, stk)
     } else {
         let k = head(ks);
-        let vb = xae_map_get_eq(mb, k, xae_unbound_sentinel);
+        let vb = if al_truthy(plain) {
+            al_map_get_or(mb, k, xae_unbound_sentinel)
+        } else {
+            xae_map_get_eq(mb, k, xae_unbound_sentinel, None)
+        };
         if al_eq(vb, xae_unbound_sentinel) {
             None
         } else {
-            xae_push_eq_map(ma, mb, tail(ks), nd, cons(cons(nd, cons(ma.get(k), vb)), stk))
+            xae_push_eq_map(ma, mb, tail(ks), nd, cons(cons(nd, cons(ma.get(k), vb)), stk), plain)
         }
     }
 }
@@ -8244,7 +8289,7 @@ pub fn xae_memq(x: Val, xs: Vec<Val>) -> bool {
 
 /// Iteratively compares depth-tagged pairs on stk matching AOT rt_equal_bool (512 depth limit, DAG-safe eq self-memo,
 /// IEEE NaN != NaN, and raw-struct vs boxed-vec structural equality).
-pub fn xae_equal_loop(stk: Vec<Val>, ok_self: Vec<Val>, ok_cnt: i64) -> bool {
+pub fn xae_equal_loop(stk: Vec<Val>, ok_self: Vec<Val>, ok_cnt: i64, plain: bool) -> bool {
     if stk.is_none() {
         true
     } else {
@@ -8254,9 +8299,9 @@ pub fn xae_equal_loop(stk: Vec<Val>, ok_self: Vec<Val>, ok_cnt: i64) -> bool {
         let p = tail(ent);
         if (d < 0) {
             if (ok_cnt < 1024) {
-                xae_equal_loop(rem, cons(p, ok_self), al_wrap((ok_cnt + 1)))
+                xae_equal_loop(rem, cons(p, ok_self), al_wrap((ok_cnt + 1)), plain)
             } else {
-                xae_equal_loop(rem, ok_self, ok_cnt)
+                xae_equal_loop(rem, ok_self, ok_cnt, plain)
             }
         } else if (d > 512) {
             xae_raise("Maximum recursion depth exceeded")
@@ -8264,9 +8309,9 @@ pub fn xae_equal_loop(stk: Vec<Val>, ok_self: Vec<Val>, ok_cnt: i64) -> bool {
             let a = head(p);
             let b = tail(p);
             if (al_eq(a, b) && (a.is_none() || symbolp(a) || stringp(a) || (numberp(a) && (!f64p(a))))) {
-                xae_equal_loop(rem, ok_self, ok_cnt)
+                xae_equal_loop(rem, ok_self, ok_cnt, plain)
             } else if (al_eq(a, b) && al_truthy(xae_memq(a, ok_self))) {
-                xae_equal_loop(rem, ok_self, ok_cnt)
+                xae_equal_loop(rem, ok_self, ok_cnt, plain)
             } else {
                 let aa = (if al_truthy(xae_raw_struct_p(a)) { xae_raw_struct_inner(a) } else { a });
                 let bb = (if al_truthy(xae_raw_struct_p(b)) { xae_raw_struct_inner(b) } else { b });
@@ -8275,18 +8320,18 @@ pub fn xae_equal_loop(stk: Vec<Val>, ok_self: Vec<Val>, ok_cnt: i64) -> bool {
                     None
                 } else if (pairp(aa) && pairp(bb)) {
                     let nd = al_wrap((d + 1));
-                    xae_equal_loop(cons(cons(nd, cons(head(aa), head(bb))), cons(cons(d, cons(tail(aa), tail(bb))), rem2)), ok_self, ok_cnt)
+                    xae_equal_loop(cons(cons(nd, cons(head(aa), head(bb))), cons(cons(d, cons(tail(aa), tail(bb))), rem2)), ok_self, ok_cnt, plain)
                 } else if (vecp(aa) && vecp(bb)) {
                     if (aa.len() == bb.len()) {
-                        xae_equal_loop(xae_push_eq_vec(aa, bb, al_wrap((aa.len() - 1)), al_wrap((d + 1)), rem2), ok_self, ok_cnt)
+                        xae_equal_loop(xae_push_eq_vec(aa, bb, al_wrap((aa.len() - 1)), al_wrap((d + 1)), rem2), ok_self, ok_cnt, plain)
                     } else {
                         None
                     }
                 } else if (mapp(aa) && mapp(bb)) {
                     if (aa.len() == bb.len()) {
-                        let pushed = xae_push_eq_map(aa, bb, map_keys(aa), al_wrap((d + 1)), rem2);
+                        let pushed = xae_push_eq_map(aa, bb, map_keys(aa), al_wrap((d + 1)), rem2, plain);
                         if al_truthy(pushed) {
-                            xae_equal_loop(tail(pushed), ok_self, ok_cnt)
+                            xae_equal_loop(tail(pushed), ok_self, ok_cnt, plain)
                         } else {
                             None
                         }
@@ -8294,7 +8339,7 @@ pub fn xae_equal_loop(stk: Vec<Val>, ok_self: Vec<Val>, ok_cnt: i64) -> bool {
                         None
                     }
                 } else if (aa == bb) {
-                    xae_equal_loop(rem, ok_self, ok_cnt)
+                    xae_equal_loop(rem, ok_self, ok_cnt, plain)
                 } else {
                     None
                 }
@@ -8303,16 +8348,25 @@ pub fn xae_equal_loop(stk: Vec<Val>, ok_self: Vec<Val>, ok_cnt: i64) -> bool {
     }
 }
 
-/// Structural equality matching AOT semantics (512 recursion depth limit, DAG-safe NaN, raw-struct vs boxed-vec parity).
-/// The root pair is depth 0 so a 512-link nested car/vec chain still compares and 513 raises, exactly as AOT does.
+/// Avoids setting up an equality worklist for atoms, keeping the depth and NaN rules for compound values.
+// local
+fn xae_equal_mode(a: Val, b: Val, plain: bool) -> bool {
+    if (pairp(a) || vecp(a) || mapp(a) || pairp(b) || vecp(b) || mapp(b)) {
+        xae_equal_loop(vec![cons(0, cons(a, b))], None, 0, plain)
+    } else {
+        (a == b)
+    }
+}
+
+/// Structural equality uses the conservative raw-struct path when no program provenance is available.
 pub fn xae_equal(a: Val, b: Val) -> bool {
-    xae_equal_loop(vec![cons(0, cons(a, b))], None, 0)
+    xae_equal_mode(a, b, None)
 }
 
 /// Builtin handler for equal supporting raw structs, NaN maps, and DAG-safe 512-depth structural equality.
 pub fn xae_b_equal(args: Val, genv: Val) -> Val {
     xae_arity2(args, "equal");
-    xae_equal(head(args), head(tail(args)))
+    xae_equal_mode(head(args), head(tail(args)), xae_genv_plain_maps_p(genv))
 }
 
 /// Validates that all non-final arguments to append are proper lists.
@@ -8807,15 +8861,39 @@ pub fn xae_b_vec_set(args: Val, genv: Val) -> Val {
 }
 
 /// Builtin handler for map-get / get supporting raw-struct and boxed-vec key equivalence.
+/// Raw values can cross an environment boundary even when the current program declares no raw type.
 pub fn xae_b_map_get(args: Val, genv: Val) -> Val {
     xae_arity2(args, "map-get");
     let m = xae_expect_map(head(args), "map-get");
     let k = head(tail(args));
-    if (al_truthy(xae_genv_has_raw_p(genv)) || al_truthy(xae_nan_map_p(m))) {
-        xae_map_get_eq(m, k, None)
+    if al_truthy(xae_nan_map_p(m)) {
+        xae_map_get_eq(m, k, None, xae_genv_plain_maps_p(genv))
+    } else if (!al_truthy(xae_genv_plain_maps_p(genv))) {
+        xae_map_get_eq(m, k, None, None)
     } else {
         al_map_get_or(m, k, None)
     }
+}
+
+/// Preserves special key representation while allowing certified plain maps to use native HAMT updates.
+// local
+fn xae_b_map_put(args: Val, genv: Vec<Val>) -> Val {
+    xae_arity3(args, "map-put");
+    xae_map_put_eq(xae_expect_map(head(args), "map-put"), head(tail(args)), nth(2, args), xae_genv_plain_maps_p(genv))
+}
+
+/// Deletes a key, retaining NaN-key behavior and raw-key equivalence when applicable.
+// local
+fn xae_b_map_del(args: Val, genv: Vec<Val>) -> Val {
+    xae_arity2(args, "map-del");
+    xae_map_del_eq(xae_expect_map(head(args), "map-del"), head(tail(args)), xae_genv_plain_maps_p(genv))
+}
+
+/// Distinguishes a stored nil from a missing key in either map representation.
+// local
+fn xae_b_map_has(args: Val, genv: Vec<Val>) -> bool {
+    xae_arity2(args, "map-has");
+    xae_map_has_eq(xae_expect_map(head(args), "map-has"), head(tail(args)), xae_genv_plain_maps_p(genv))
 }
 
 /// Tests whether a key value contains any nested raw-struct wrapper (DAG-safe via an eq-identity table).
@@ -8986,7 +9064,7 @@ pub fn xae_prepend_entry_keys(entries: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
 }
 
 /// Returns map keys in canonical AOT order, handling nan-maps and sorting raw-struct keys by unwrapped vector form.
-pub fn xae_map_keys(m: Val) -> Vec<Val> {
+pub fn xae_map_keys(m: Val, plain: bool) -> Vec<Val> {
     if al_truthy(xae_nan_map_p(m)) {
         let ks = xae_prepend_entry_keys(xae_nan_map_entries(m), map_keys(xae_nan_map_base(m)));
         if (ks.is_none() || tail(ks).is_none()) {
@@ -8996,12 +9074,21 @@ pub fn xae_map_keys(m: Val) -> Vec<Val> {
         }
     } else {
         let ks = map_keys(m);
-        if (ks.is_none() || tail(ks).is_none() || (!(al_truthy(xae_val_has_raw_loop(ks, xae_eqt_new()))))) {
+        if (al_truthy(plain) ||
+            ks.is_none() ||
+            tail(ks).is_none() ||
+            (!(al_truthy(xae_val_has_raw_loop(ks, xae_eqt_new()))))) {
             ks
         } else {
             xae_raw_ms_loop(xae_raw_singles(xae_deco_keys_loop(ks, None), None))
         }
     }
+}
+
+/// Returns native canonical keys directly if no raw wrapper can change their order.
+// local
+fn xae_b_map_keys(args: Val, genv: Vec<Val>) -> Vec<Val> {
+    xae_map_keys(xae_expect_map(xae_arity1(args, "map-keys"), "map-keys"), xae_genv_plain_maps_p(genv))
 }
 
 /// Builtin handler for bytes-concat validating a proper list of byte strings before concatenating.
@@ -17627,6 +17714,38 @@ pub fn xae_smv_program(forms: Val, smap: Val) -> Val {
     xae_smv_top(forms, xae_smv_table(forms, smap))
 }
 
+/// A closed CLI program can only obtain a raw wrapper by constructing one, by receiving a wire value,
+/// or by evaluating dynamically supplied code. Scan expanded code and its first-class builtin references;
+/// any internal builtin alias is conservatively treated as a possible ingress.
+// local
+fn xae_plain_map_program_p(stk: Vec<Val>) -> bool {
+    if stk.is_none() {
+        true
+    } else {
+        let x = head(stk);
+        let rest = tail(stk);
+        if pairp(x) {
+            xae_plain_map_program_p(cons(head(x), cons(tail(x), rest)))
+        } else if vecp(x) {
+            xae_plain_map_program_p(xae_push_vec_work(x, al_wrap((x.len() - 1)), rest))
+        } else if symbolp(x) {
+            let __xar_case_k = x;
+            if __xar_case_k == sym("struct") || __xar_case_k == sym("defstruct") || __xar_case_k == sym("recv") || __xar_case_k == sym("recv-timeout") || __xar_case_k == sym("recv-match") || __xar_case_k == sym("xa-jit-call") {
+                None
+            } else {
+                let name = x.to_string();
+                if (!((name.len() >= 2) && (al_at(name, 0) == 95) && (al_at(name, 1) == 95))) {
+                    xae_plain_map_program_p(rest)
+                } else {
+                    None
+                }
+            }
+        } else {
+            xae_plain_map_program_p(rest)
+        }
+    }
+}
+
 /// Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 /// compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
@@ -17660,7 +17779,16 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     let _smv = xae_smv_program(expanded, smap1);
     let _tchk = xae_validate_top_types(expanded, smap1);
     let g1 = xae_genv_with_structs(genv, smap1);
-    xae_eval_forms_loop(expanded, g1, None)
+    let g2 = if al_eq(al_at(genv, 17), sym("check-maps")) {
+        map_put(g1, 17, if ((!al_truthy(hasmac)) && (!al_truthy(hasm)) && al_truthy(xae_plain_map_program_p(expanded))) {
+            sym("plain-maps")
+        } else {
+            None
+        })
+    } else {
+        g1
+    };
+    xae_eval_forms_loop(expanded, g2, None)
 }
 
 /// Builtin handler for xa-jit-call evaluating forms in a fresh isolated env and invoking only a newly defined user closure.
@@ -18020,12 +18148,12 @@ pub fn xae_check_alist(xs: Val) -> Val {
 }
 
 /// Inserts key-value pairs from a validated alist into acc with raw-struct and NaN key equivalence (stopping on any non-pair tail).
-pub fn xae_map_from_pairs_loop(ps: Val, acc: Val) -> Val {
+pub fn xae_map_from_pairs_loop(ps: Val, acc: Val, plain: bool) -> Val {
     if (!pairp(ps)) {
         acc
     } else {
         let p = head(ps);
-        xae_map_from_pairs_loop(tail(ps), xae_map_put_eq(acc, head(p), tail(p)))
+        xae_map_from_pairs_loop(tail(ps), xae_map_put_eq(acc, head(p), tail(p), plain), plain)
     }
 }
 
@@ -18034,29 +18162,29 @@ pub fn xae_b_map_from_pairs(args: Val, genv: Val) -> Val {
     let ps = xae_arity1(args, "map-from-pairs");
     if (ps.is_none() || pairp(ps)) {
         xae_check_alist(ps);
-        xae_map_from_pairs_loop(ps, HashMap::new())
+        xae_map_from_pairs_loop(ps, HashMap::new(), xae_genv_plain_maps_p(genv))
     } else {
         HashMap::new()
     }
 }
 
 /// Merges entries of host map b over acc with raw-struct and NaN key equivalence.
-pub fn xae_map_merge_loop(b: HashMap<Val, Val>, ks: Vec<Val>, acc: Val) -> Val {
+pub fn xae_map_merge_loop(b: HashMap<Val, Val>, ks: Vec<Val>, acc: Val, plain: bool) -> Val {
     if ks.is_none() {
         acc
     } else {
         let k = head(ks);
-        xae_map_merge_loop(b, tail(ks), xae_map_put_eq(acc, k, b.get(k)))
+        xae_map_merge_loop(b, tail(ks), xae_map_put_eq(acc, k, b.get(k), plain), plain)
     }
 }
 
 /// Merges a list of (key . val) NaN-key entries into acc without host map get lookups.
-pub fn xae_map_merge_entries(entries: Vec<Val>, acc: Val) -> Val {
+pub fn xae_map_merge_entries(entries: Vec<Val>, acc: Val, plain: bool) -> Val {
     if entries.is_none() {
         acc
     } else {
         let e = head(entries);
-        xae_map_merge_entries(tail(entries), xae_map_put_eq(acc, head(e), tail(e)))
+        xae_map_merge_entries(tail(entries), xae_map_put_eq(acc, head(e), tail(e), plain), plain)
     }
 }
 
@@ -18066,9 +18194,10 @@ pub fn xae_b_map_merge(args: Val, genv: Val) -> Val {
     let a = xae_expect_map(head(args), "map-merge");
     let b = xae_expect_map(head(tail(args)), "map-merge");
     let bbase = (if al_truthy(xae_nan_map_p(b)) { xae_nan_map_base(b) } else { b });
-    let acc1 = xae_map_merge_loop(bbase, map_keys(bbase), a);
+    let plain = xae_genv_plain_maps_p(genv);
+    let acc1 = xae_map_merge_loop(bbase, map_keys(bbase), a, plain);
     if al_truthy(xae_nan_map_p(b)) {
-        xae_map_merge_entries(xae_nan_map_entries(b), acc1)
+        xae_map_merge_entries(xae_nan_map_entries(b), acc1, plain)
     } else {
         acc1
     }
@@ -18401,19 +18530,19 @@ pub fn xae_b_xa_pvec_ref(args: Val, genv: Val) -> Val {
 }
 
 /// Builds a persistent map from flat alternating key/value arguments, raising on odd argument counts.
-pub fn xae_map_kv_loop(xs: Val, acc: Val) -> Val {
+pub fn xae_map_kv_loop(xs: Val, acc: Val, plain: bool) -> Val {
     if xs.is_none() {
         acc
     } else if tail(xs).is_none() {
         xae_raise("map expects even number of key/value arguments")
     } else {
-        xae_map_kv_loop(tail(tail(xs)), xae_map_put_eq(acc, head(xs), head(tail(xs))))
+        xae_map_kv_loop(tail(tail(xs)), xae_map_put_eq(acc, head(xs), head(tail(xs)), plain), plain)
     }
 }
 
 /// Builtin handler for variadic (map k1 v1 ...) map construction.
 pub fn xae_b_map(args: Val, genv: Val) -> Val {
-    xae_map_kv_loop(args, HashMap::new())
+    xae_map_kv_loop(args, HashMap::new(), xae_genv_plain_maps_p(genv))
 }
 
 /// Builtin handler for polymorphic len across nil, strings, vecs, packed vecs, maps, slices, pvecs, and lists.
@@ -18487,7 +18616,7 @@ pub fn xae_b_put(args: Val, genv: Val) -> Val {
     xae_arity3(args, "put");
     let col = head(args);
     if al_truthy(xae_mapp(col)) {
-        xae_map_put_eq(col, head(tail(args)), nth(2, args))
+        xae_map_put_eq(col, head(tail(args)), nth(2, args), xae_genv_plain_maps_p(genv))
     } else if vecp(col) {
         xae_b_vec_set(args, genv)
     } else if i64_vecp(col) {
@@ -18572,7 +18701,7 @@ pub fn xae_b_map_get_or(args: Val, genv: Val) -> Val {
     if (!al_truthy(xae_mapp(m))) {
         xae_raise_nonl("map-get-or: expected map")
     } else {
-        xae_map_get_eq(m, k, default)
+        xae_map_get_eq(m, k, default, xae_genv_plain_maps_p(genv))
     }
 }
 
@@ -19525,7 +19654,8 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         0,
         0,
         0,
-        0
+        0,
+        None
     ]
 }
 
@@ -22199,7 +22329,7 @@ pub fn xae_cli_eval_file(path: Val, call_fn: Val, args_str: Val, raw_flag: Val, 
         1
     } else {
         let src = read_file(path);
-        let env = (if al_truthy(contracts) { xae_make_env_ct() } else { xae_make_env() });
+        let env = map_put((if al_truthy(contracts) { xae_make_env_ct() } else { xae_make_env() }), 17, sym("check-maps"));
         let (load_ok, load_val, env1) = xae_try_run_ex(src, env);
         if (!al_truthy(load_ok)) {
             print("LispError:", load_val);
@@ -22242,7 +22372,7 @@ pub fn xae_cli_eval_file(path: Val, call_fn: Val, args_str: Val, raw_flag: Val, 
 /// Evaluates an inline --eval expression string (honoring --check-contracts and --raw) and returns a process exit code.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_cli_eval_expr(src: Val, raw_flag: Val, contracts: bool) -> Val {
-    let env = (if al_truthy(contracts) { xae_make_env_ct() } else { xae_make_env() });
+    let env = map_put((if al_truthy(contracts) { xae_make_env_ct() } else { xae_make_env() }), 17, sym("check-maps"));
     let r = xae_try_run(src, env);
     if al_truthy(head(r)) {
         xae_print_result(tail(r), raw_flag);
@@ -22321,11 +22451,7 @@ pub fn al_toplevel() {
     xae_def_b(xae_b_vec_len, "vec-len", xae_vec_len_val, vec);
     xae_def_b(xae_b_vecp, "vecp", xae_vecp, any);
     xae_def_b(xae_b_make_map, "make-map", map);
-    xae_def_b(xae_b_map_put, "map-put", xae_map_put_eq, map, any, any);
-    xae_def_b(xae_b_map_del, "map-del", xae_map_del_eq, map, any);
-    xae_def_b(xae_b_map_has, "map-has", xae_map_has_eq, map, any);
     xae_def_b(xae_b_map_len, "map-len", xae_map_len_val, map);
-    xae_def_b(xae_b_map_keys, "map-keys", xae_map_keys, map);
     xae_def_b(xae_b_mapp, "mapp", xae_mapp, any);
     xae_def_b(xae_b_bytes_byte, "bytes-byte", bytes_byte, int);
     xae_def_b(xae_b_bytes_u32, "bytes-u32", bytes_u32, int);

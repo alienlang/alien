@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 529 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 533 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -705,33 +705,25 @@ func xaAirOptSubstInst(ins any, subst any) any {
 	if (alLen(subst) == 0) {
 		return ins
 	} else {
-		op := xaAirInstOp(ins)
-		opstr := func() any { if stringp(op) { return op }; return alStr(op) }()
 		args := xaAirInstArgs(ins)
-		nargs := func() any {
-			if alEqual(opstr, "h.refine") {
-				if pairp(args) {
-					a0 := alHead(args)
-					r0 := xaAirOptSubstOp(a0, subst)
-					na0 := func() any { if alEq(xaAirVOpTag(r0), alSym("var")) { return r0 }; return a0 }()
-					if alEq(r0, a0) {
-						return xaAirOptSubstOpsIfChanged(args, args, subst)
-					} else {
-						return alCons(na0, xaAirOptSubstOpsIfChanged(alTail(args), alTail(args), subst))
-					}
-				} else {
-					return args
-				}
-			} else {
-				return xaAirOptSubstOpsIfChanged(args, args, subst)
-			}
-		}()
+		nargs := xaAirOptSubstOpsIfChanged(args, args, subst)
 		facts := xaAirInstFacts(ins)
 		nfacts := func() any { if (pairp(facts) && alTruthy(xaAirOptSubstFactsNeedP(facts, subst))) { return xaAirOptSubstFacts(facts, subst, nil) }; return facts }()
 		if (alEq(nargs, args) && alEq(nfacts, facts)) {
 			return ins
 		} else {
-			return xaAirMkInst(xaAirInstDsts(ins), op, nargs, nfacts, xaAirInstSrc(ins), xaAirInstAttrs(ins))
+			op := xaAirInstOp(ins)
+			keptArgs := func() any {
+				if ((!(alEq(args, nargs))) &&
+					pairp(nargs) &&
+					(alEqual(op, "h.refine") || alEq(op, alSym("h.refine"))) &&
+					(!(alEq(xaAirVOpTag(alHead(nargs)), alSym("var"))))) {
+					return alCons(alHead(args), alTail(nargs))
+				} else {
+					return nargs
+				}
+			}()
+			return xaAirMkInst(xaAirInstDsts(ins), op, keptArgs, nfacts, xaAirInstSrc(ins), xaAirInstAttrs(ins))
 		}
 	}
 }
@@ -4134,6 +4126,134 @@ func xaAirOptDceWithRpo(blocks any, blkidx any, rpoOpt any) any {
 	}
 }
 
+// Mark operands of a retained instruction or terminator in the reverse-SSA sweep.
+// local
+func xaAirOptDceLiveOps(wl any, live any) any {
+	if (wl == nil) {
+		return live
+	} else {
+		op := alHead(wl)
+		rem := alTail(wl)
+		if (!pairp(op)) {
+			return xaAirOptDceLiveOps(rem, live)
+		} else {
+			tag := alHead(op)
+			if alEq(tag, alSym("var")) {
+				return xaAirOptDceLiveOps(rem, alPut(live, alHead(alTail(op)), 1))
+			} else if alEq(tag, alSym("blk-ref")) {
+				args := nth(2, op)
+				return xaAirOptDceLiveOps(
+					func() any { if (rem == nil) { return args }; return xaRevPrepend(args, rem) }(),
+					live,
+				)
+			} else if alEq(tag, alSym("sw-arm")) {
+				bref := nth(2, op)
+				if (pairp(bref) && alEq(alHead(bref), alSym("blk-ref"))) {
+					args := nth(2, bref)
+					return xaAirOptDceLiveOps(
+						func() any { if (rem == nil) { return args }; return xaRevPrepend(args, rem) }(),
+						live,
+					)
+				} else {
+					return xaAirOptDceLiveOps(rem, live)
+				}
+			} else {
+				return xaAirOptDceLiveOps(rem, live)
+			}
+		}
+	}
+}
+
+// Sweep one block backwards, marking operands only for instructions that survive.
+// local
+func xaAirOptDceLiveInsts(insts any, i any, live any, acc any, changed any) any {
+	if (i < 0) {
+		return []any{
+			func() any { if alTruthy(changed) { return xaAirListToVec(acc) }; return insts }(),
+			live,
+			changed,
+		}
+	} else {
+		ins := alVecRef(insts, i)
+		if alTruthy(xaAirOptDceDroppableP(ins, live)) {
+			return xaAirOptDceLiveInsts(
+				insts,
+				alWrap((i - 1)),
+				live,
+				func() any { if alTruthy(changed) { return acc }; return xaAirOptDceCopySuffix(insts, alWrap((i + 1)), alWrap((alLen(insts) - 1)), nil) }(),
+				true,
+			)
+		} else {
+			return xaAirOptDceLiveInsts(
+				insts,
+				alWrap((i - 1)),
+				xaAirOptDceLiveOps(xaAirInstArgs(ins), live),
+				func() any { if alTruthy(changed) { return alCons(ins, acc) }; return nil }(),
+				changed,
+			)
+		}
+	}
+}
+
+// In reverse RPO of reachable SSA, all uses of an instruction result have already been visited at its def.
+// Block parameters are retained; all edge operands remain uses, including loop backedge arguments.
+// local
+func xaAirOptDceLiveBlks(revRpo any, blocks any, live any, edits any) any {
+	if (revRpo == nil) {
+		if (alLen(edits) == 0) {
+			return alCons(blocks, nil)
+		} else {
+			return alCons(xaAirOptHMergeBlks(blocks, 0, alLen(blocks), edits, nil), true)
+		}
+	} else {
+		b := alHead(revRpo)
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		l1 := func() any { if (term == nil) { return live }; return xaAirOptDceLiveOps(xaAirTermArgs(term), live) }()
+		insts := xaAirBlkInsts(blk)
+		n := alLen(insts)
+		if (n == 0) {
+			return xaAirOptDceLiveBlks(alTail(revRpo), blocks, l1, edits)
+		} else {
+			r := xaAirOptDceLiveInsts(insts, alWrap((n - 1)), l1, nil, nil)
+			return xaAirOptDceLiveBlks(
+				alTail(revRpo),
+				blocks,
+				nth(1, r),
+				func() any {
+					if alTruthy(nth(2, r)) {
+						return alPut(edits, b, xaAirMkBlk(
+							xaAirBlkId(blk),
+							xaAirBlkName(blk),
+							xaAirBlkParams(blk),
+							alHead(r),
+							term,
+							xaAirBlkAttrs(blk),
+						))
+					} else {
+						return edits
+					}
+				}(),
+			)
+		}
+	}
+}
+
+// DCE after unreachable pruning. Keep use-count semantics on exceptional CFGs, or if no full RPO is available.
+// local
+func xaAirOptDceAfterPrune(pr any, exceptional any) any {
+	blocks := nth(0, pr)
+	nb := alLen(blocks)
+	rpo := nth(3, pr)
+	if ((!alTruthy(exceptional)) && (nb == 1)) {
+		return xaAirOptDceLiveBlks([]any{0}, blocks, map[any]any{}, map[any]any{})
+	} else if ((!alTruthy(exceptional)) && pairp(rpo) && (xaListLen(rpo) == nb)) {
+		return xaAirOptDceLiveBlks(reverse(rpo), blocks, map[any]any{}, map[any]any{})
+	} else {
+		return xaAirOptDceWithRpo(blocks, nth(1, pr), rpo)
+	}
+}
+
 // Runs reverse-RPO effect-safe DCE without a cached RPO, returning `(blocks . changed-p)`.
 func xaAirOptDceCore(blocks any, blkidx any) any {
 	return xaAirOptDceWithRpo(blocks, blkidx, nil)
@@ -5784,7 +5904,7 @@ func xaAirOptHFn(fn any) any {
 		blkidx1,
 		func() any { if (alTruthy(preChg) || alTruthy(alTail(cr))) { return nil }; return gvRr }(),
 	)
-	dr := xaAirOptDceWithRpo(nth(0, pr), nth(1, pr), nth(3, pr))
+	dr := xaAirOptDceAfterPrune(pr, hasHnd)
 	rf := func() any {
 		if (alTruthy(alTail(pt)) ||
 			alTruthy(nth(2, gv)) ||
@@ -13843,7 +13963,7 @@ func xaAirOptLFn(fn any) any {
 		scBlkidx,
 		func() any { if (alTruthy(alTail(tr1)) || alTruthy(alTail(fd))) { return nil }; return nth(3, gv) }(),
 	)
-	dr := xaAirOptDceWithRpo(nth(0, pr), nth(1, pr), nth(3, pr))
+	dr := xaAirOptDceAfterPrune(pr, alOr(hasHnd, func() any { return hasHcase }))
 	cr := xaAirOptLCoalesceBlks(alHead(dr), 0, alLen(alHead(dr)), nil, nil)
 	if (alTruthy(srChg) ||
 		alTruthy(alTail(tr)) ||

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 529 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 533 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -489,31 +489,8 @@ def xa_air_opt_subst_inst(ins, subst):
     if al_num_eq(al_len(subst), 0):
         return ins
     else:
-        op = xa_air_inst_op(ins)
-        opstr = (op if stringp(op) else str(op))
         args = xa_air_inst_args(ins)
-        nargs = (
-            (
-                (
-                    lambda a0:
-                        (
-                            lambda r0:
-                                (
-                                    lambda na0:
-                                        (
-                                            xa_air_opt_subst_ops_if_changed(args, args, subst)
-                                            if al_eq(r0, a0)
-                                            else cons(na0, xa_air_opt_subst_ops_if_changed(tail(args), tail(args), subst))
-                                        )
-                                )((r0 if al_eq(xa_air_v_op_tag(r0), sym("var")) else a0))
-                        )(xa_air_opt_subst_op(a0, subst))
-                )(head(args))
-                if pairp(args)
-                else args
-            )
-            if al_equal(opstr, "h.refine")
-            else xa_air_opt_subst_ops_if_changed(args, args, subst)
-        )
+        nargs = xa_air_opt_subst_ops_if_changed(args, args, subst)
         facts = xa_air_inst_facts(ins)
         nfacts = (
             xa_air_opt_subst_facts(facts, subst, None)
@@ -523,10 +500,19 @@ def xa_air_opt_subst_inst(ins, subst):
         if (al_eq(nargs, args) and al_eq(nfacts, facts)):
             return ins
         else:
+            op = xa_air_inst_op(ins)
+            kept_args = (
+                cons(head(args), tail(nargs))
+                if ((not al_eq(args, nargs)) and
+                    pairp(nargs) and
+                    (al_equal(op, "h.refine") or al_eq(op, sym("h.refine"))) and
+                    (not al_eq(xa_air_v_op_tag(head(nargs)), sym("var"))))
+                else nargs
+            )
             return xa_air_mk_inst(
                 xa_air_inst_dsts(ins),
                 op,
-                nargs,
+                kept_args,
                 nfacts,
                 xa_air_inst_src(ins),
                 xa_air_inst_attrs(ins)
@@ -3216,6 +3202,95 @@ def xa_air_opt_dce_with_rpo(blocks, blkidx, rpo_opt):
         else:
             return cons(head(dr), True)
 
+# Mark operands of a retained instruction or terminator in the reverse-SSA sweep.
+# local
+def xa_air_opt_dce_live_ops(wl, live):
+    if (wl is None):
+        return live
+    else:
+        op = head(wl)
+        rem = tail(wl)
+        if (not pairp(op)):
+            return xa_air_opt_dce_live_ops(rem, live)
+        else:
+            tag = head(op)
+            if al_eq(tag, sym("var")):
+                return xa_air_opt_dce_live_ops(rem, map_put(live, head(tail(op)), 1))
+            elif al_eq(tag, sym("blk-ref")):
+                args = nth(2, op)
+                return xa_air_opt_dce_live_ops((args if (rem is None) else xa_rev_prepend(args, rem)), live)
+            elif al_eq(tag, sym("sw-arm")):
+                bref = nth(2, op)
+                if (pairp(bref) and al_eq(head(bref), sym("blk-ref"))):
+                    args = nth(2, bref)
+                    return xa_air_opt_dce_live_ops((args if (rem is None) else xa_rev_prepend(args, rem)), live)
+                else:
+                    return xa_air_opt_dce_live_ops(rem, live)
+            else:
+                return xa_air_opt_dce_live_ops(rem, live)
+
+# Sweep one block backwards, marking operands only for instructions that survive.
+# local
+def xa_air_opt_dce_live_insts(insts, i, live, acc, changed):
+    if (i < 0):
+        return [(xa_air_list_to_vec(acc) if al_truthy(changed) else insts), live, changed]
+    else:
+        ins = al_vec_ref(insts, i)
+        if al_truthy(xa_air_opt_dce_droppable_p(ins, live)):
+            return xa_air_opt_dce_live_insts(insts, al_wrap((i - 1)), live, (
+                acc
+                if al_truthy(changed)
+                else xa_air_opt_dce_copy_suffix(insts, al_wrap((i + 1)), al_wrap((al_len(insts) - 1)), None)
+            ), True)
+        else:
+            return xa_air_opt_dce_live_insts(insts, al_wrap((i - 1)), xa_air_opt_dce_live_ops(xa_air_inst_args(ins), live), (cons(ins, acc) if al_truthy(changed) else None), changed)
+
+# In reverse RPO of reachable SSA, all uses of an instruction result have already been visited at its def.
+# Block parameters are retained; all edge operands remain uses, including loop backedge arguments.
+# local
+def xa_air_opt_dce_live_blks(rev_rpo, blocks, live, edits):
+    if (rev_rpo is None):
+        if al_num_eq(al_len(edits), 0):
+            return cons(blocks, None)
+        else:
+            return cons(xa_air_opt_h_merge_blks(blocks, 0, al_len(blocks), edits, None), True)
+    else:
+        b = head(rev_rpo)
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
+        l1 = (live if (term is None) else xa_air_opt_dce_live_ops(xa_air_term_args(term), live))
+        insts = xa_air_blk_insts(blk)
+        n = al_len(insts)
+        if al_num_eq(n, 0):
+            return xa_air_opt_dce_live_blks(tail(rev_rpo), blocks, l1, edits)
+        else:
+            r = xa_air_opt_dce_live_insts(insts, al_wrap((n - 1)), l1, None, None)
+            return xa_air_opt_dce_live_blks(tail(rev_rpo), blocks, nth(1, r), (
+                map_put(edits, b, xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    head(r),
+                    term,
+                    xa_air_blk_attrs(blk)
+                ))
+                if al_truthy(nth(2, r))
+                else edits
+            ))
+
+# DCE after unreachable pruning. Keep use-count semantics on exceptional CFGs, or if no full RPO is available.
+# local
+def xa_air_opt_dce_after_prune(pr, exceptional):
+    blocks = nth(0, pr)
+    nb = al_len(blocks)
+    rpo = nth(3, pr)
+    if ((not al_truthy(exceptional)) and al_num_eq(nb, 1)):
+        return xa_air_opt_dce_live_blks([0], blocks, {}, {})
+    elif ((not al_truthy(exceptional)) and pairp(rpo) and al_num_eq(xa_list_len(rpo), nb)):
+        return xa_air_opt_dce_live_blks(reverse(rpo), blocks, {}, {})
+    else:
+        return xa_air_opt_dce_with_rpo(blocks, nth(1, pr), rpo)
+
 # Runs reverse-RPO effect-safe DCE without a cached RPO, returning `(blocks . changed-p)`.
 def xa_air_opt_dce_core(blocks, blkidx):
     return xa_air_opt_dce_with_rpo(blocks, blkidx, None)
@@ -4331,7 +4406,7 @@ def xa_air_opt_h_fn(fn):
     gv_rr = (None if al_truthy(pre_chg) else nth(3, gv))
     cr = xa_air_opt_h_cfold_with_rpo(pre_blks, blkidx1, (None if (gv_rr is None) else head(gv_rr)))
     pr = xa_air_opt_prune_unreachable_with_rpo(head(cr), blkidx1, (None if (al_truthy(pre_chg) or al_truthy(tail(cr))) else gv_rr))
-    dr = xa_air_opt_dce_with_rpo(nth(0, pr), nth(1, pr), nth(3, pr))
+    dr = xa_air_opt_dce_after_prune(pr, has_hnd)
     rf = (
         xa_air_opt_h_refold(head(dr), nth(1, pr))
         if (al_truthy(tail(pt)) or
@@ -9794,7 +9869,7 @@ def xa_air_opt_l_fn(fn):
     )
     fd = xa_air_opt_l_fuse_diamonds_core(head(tr1), sc_blkidx, has_hnd, has_hcase)
     pr = xa_air_opt_prune_unreachable_with_rpo(head(fd), sc_blkidx, (None if (al_truthy(tail(tr1)) or al_truthy(tail(fd))) else nth(3, gv)))
-    dr = xa_air_opt_dce_with_rpo(nth(0, pr), nth(1, pr), nth(3, pr))
+    dr = xa_air_opt_dce_after_prune(pr, (has_hnd if al_truthy(has_hnd) else has_hcase))
     cr = xa_air_opt_l_coalesce_blks(head(dr), 0, al_len(head(dr)), None, None)
     if (al_truthy(sr_chg) or
         al_truthy(tail(tr)) or

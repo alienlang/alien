@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 828 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 825 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -11907,21 +11907,18 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
         return "f64"
     elif (al_equal(op, "h.map.put") or al_equal(op, "h.map.put.reuse")):
         return "map"
-    elif ((not (xa_air_h2l_fx_bin_l_op(op) is None)) or
-        (not (xa_air_h2l_fx_cmp_l_op(op) is None)) or
-        al_equal(op, "h.fx.mul") or
-        al_equal(op, "h.fx.shl") or
-        al_equal(op, "h.fx.shr") or
-        al_equal(op, "h.fx.div") or
-        al_equal(op, "h.fx.mod") or
+    elif ((al_truthy(string_eq_at(op, 0, "h.fx.")) and
+            ((not (xa_air_h2l_fx_bin_l_op(op) is None)) or
+                al_equal(op, "h.fx.mul") or
+                al_equal(op, "h.fx.shl") or
+                al_equal(op, "h.fx.shr") or
+                al_equal(op, "h.fx.div") or
+                al_equal(op, "h.fx.mod"))) or
         al_equal(op, "l.fix.word") or
         al_equal(op, "h.vec.len") or
         al_equal(op, "h.str.len") or
         al_equal(op, "h.str.byte")):
-        if (not (xa_air_h2l_fx_cmp_l_op(op) is None)):
-            return None
-        else:
-            return "fix"
+        return "fix"
     elif al_equal(op, "call.rt"):
         rtn = (
             str(xa_air_v_op_arg1(nth(0, args)))
@@ -11981,101 +11978,85 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
     else:
         return None
 
-# Seed used-vals, used-blks, h.refine/h.check subst map, and kind-map.
-# Record block/function parameter names in `used-vals` and seed `kind-map` from any parameter type facts.
-def xa_air_h2l_seed_params(ps, uvals, kind_map):
+# Seed the kind map from function and block parameter facts, in lowering order.
+# local
+def xa_air_h2l_seed_params(ps, kind_map):
     if (ps is None):
-        return cons(uvals, kind_map)
+        return kind_map
     else:
         p = head(ps)
-        pnm = nth(0, p)
         pk = xa_air_h2l_extract_fact_kind(nth(2, p))
-        nkm = (kind_map if (pk is None) else map_put(kind_map, pnm, pk))
-        return xa_air_h2l_seed_params(tail(ps), map_put(uvals, pnm, True), nkm)
+        return xa_air_h2l_seed_params(tail(ps), (kind_map if (pk is None) else map_put(kind_map, head(p), pk)))
 
-# Mark all destination SSA names of an instruction as occupied in `used-vals`.
-def xa_air_h2l_seed_dsts(dsts, uvals):
-    if (dsts is None):
-        return uvals
+# Keep function-signature names reserved even in parsed AIR where only block parameters are indexed.
+# local
+def xa_air_h2l_reserve_params(ps, used):
+    if (ps is None):
+        return used
     else:
-        return xa_air_h2l_seed_dsts(tail(dsts), map_put(uvals, nth(0, head(dsts)), True))
+        name = head(head(ps))
+        return xa_air_h2l_reserve_params(tail(ps), (used if (name in used) else xa_sb_put(name, True, used)))
 
-# Pre-scan a block's instructions to populate `used-vals`, `h.refine`/`h.check` substitution aliases,
-# and inferred value kinds.
-def xa_air_h2l_seed_insts(insts, i, n, uvals, subst, kind_map, data_map):
+# Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
+# local
+def xa_air_h2l_f64_site_p(op, args):
+    return (
+        True
+        if al_equal(op, "h.f64.box")
+        else (
+            (
+                (
+                    (
+                        lambda callee:
+                            (True if al_equal(callee, "rt_b_at") else string_eq_at(callee, 0, "rt_b_f64"))
+                    )(str(xa_air_v_op_arg1(head(args))))
+                    if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+                    else None
+                )
+                if pairp(args)
+                else None
+            )
+            if al_equal(op, "call.rt")
+            else None
+        )
+    )
+
+# Seed a block's aliases and kinds, and collect only potential box producers and raw unbox definitions.
+# Candidate classification waits until edge kinds and vector-read substitutions are complete.
+# local
+def xa_air_h2l_seed_insts(insts, i, n, b, subst, kind_map, sites, localf, data_map):
     if (i >= n):
-        return [uvals, subst, kind_map]
+        return [subst, kind_map, sites, localf]
     else:
         ins = al_vec_ref(insts, i)
         dsts = xa_air_inst_dsts(ins)
-        if (dsts is None):
-            return xa_air_h2l_seed_insts(insts, al_wrap((i + 1)), n, uvals, subst, kind_map, data_map)
-        elif (tail(dsts) is None):
+        if ((dsts is None) or (not (tail(dsts) is None))):
+            return xa_air_h2l_seed_insts(insts, al_wrap((i + 1)), n, b, subst, kind_map, sites, localf, data_map)
+        else:
             dnm = head(head(dsts))
             op0 = xa_air_inst_op(ins)
             op = (op0 if stringp(op0) else str(op0))
             args = xa_air_inst_args(ins)
-            facts = xa_air_inst_facts(ins)
-            nu = map_put(uvals, dnm, True)
             ns = (map_put(subst, dnm, xa_air_v_op_arg1(head(args))) if (al_equal(op, "h.refine") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))) else (map_put(subst, dnm, xa_air_v_op_arg1(nth(1, args))) if (al_equal(op, "h.check") and
                 pairp(tail(args)) and
                 al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))) else subst))
-            ik = xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map)
+            ik = xa_air_h2l_inst_kind(op, args, xa_air_inst_facts(ins), kind_map, data_map)
             nkm = (kind_map if (ik is None) else map_put(kind_map, dnm, ik))
-            return xa_air_h2l_seed_insts(insts, al_wrap((i + 1)), n, nu, ns, nkm, data_map)
-        else:
-            return xa_air_h2l_seed_insts(insts, al_wrap((i + 1)), n, xa_air_h2l_seed_dsts(dsts, uvals), subst, kind_map, data_map)
+            nl = (map_put(localf, dnm, b) if al_equal(op, "h.f64.unbox") else localf)
+            nsites = (cons(cons(b, ins), sites) if al_truthy(xa_air_h2l_f64_site_p(op, args)) else sites)
+            return xa_air_h2l_seed_insts(insts, al_wrap((i + 1)), n, b, ns, nkm, nsites, nl, data_map)
 
-# Pre-scan all blocks of a function to build `used-vals`, `used-blks`, `subst`, and initial `kind-map`
-# before H->L lowering.
-def xa_air_h2l_seed_blks(blocks, b, nb, uvals, ublks, subst, kind_map, data_map):
+# Seed H-to-L metadata in block order, reusing the AIR function's existing name indices for fresh-name checks.
+# local
+def xa_air_h2l_seed_blks(blocks, b, nb, subst, kind_map, sites, localf, data_map):
     if (b >= nb):
-        return [uvals, ublks, subst, kind_map]
+        return [subst, kind_map, sites, localf]
     else:
         blk = al_vec_ref(blocks, b)
-        bname = xa_air_blk_name(blk)
-        bps = xa_air_blk_params(blk)
-        pr = (cons(uvals, kind_map) if (bps is None) else xa_air_h2l_seed_params(bps, uvals, kind_map))
-        u1 = head(pr)
-        km1 = tail(pr)
-        ub1 = map_put(ublks, bname, True)
+        km = xa_air_h2l_seed_params(xa_air_blk_params(blk), kind_map)
         insts = xa_air_blk_insts(blk)
-        ir = xa_air_h2l_seed_insts(insts, 0, al_len(insts), u1, subst, km1, data_map)
-        return xa_air_h2l_seed_blks(blocks, al_wrap((b + 1)), nb, nth(0, ir), ub1, nth(1, ir), nth(2, ir), data_map)
-
-# Count incoming CFG predecessors per block from terminator `blk-ref`/`sw-arm` operands and record the
-# first predecessor's edge arguments.
-def xa_air_h2l_rec_term_preds(ops, pred_b, pcnts, pinfo):
-    if (ops is None):
-        return cons(pcnts, pinfo)
-    else:
-        opnd = head(ops)
-        if al_eq(xa_air_v_op_tag(opnd), sym("blk-ref")):
-            tname = nth(1, opnd)
-            targs = nth(2, opnd)
-            ch = pcnts.get(tname)
-            nc = (1 if (ch is None) else al_wrap((ch + 1)))
-            return xa_air_h2l_rec_term_preds(tail(ops), pred_b, map_put(pcnts, tname, nc), (map_put(pinfo, tname, cons(pred_b, targs)) if al_num_eq(nc, 1) else pinfo))
-        elif (pairp(opnd) and al_eq(head(opnd), sym("sw-arm"))):
-            bref = nth(2, opnd)
-            return xa_air_h2l_rec_term_preds(cons(bref, tail(ops)), pred_b, pcnts, pinfo)
-        else:
-            return xa_air_h2l_rec_term_preds(tail(ops), pred_b, pcnts, pinfo)
-
-# Scan all block terminators in a function to collect per-block predecessor counts and
-# single-predecessor edge arguments.
-def xa_air_h2l_scan_preds(blocks, b, nb, pcnts, pinfo):
-    if (b >= nb):
-        return cons(pcnts, pinfo)
-    else:
-        blk = al_vec_ref(blocks, b)
-        term = xa_air_blk_term(blk)
-        pr = (
-            cons(pcnts, pinfo)
-            if (term is None)
-            else xa_air_h2l_rec_term_preds(xa_air_term_args(term), b, pcnts, pinfo)
-        )
-        return xa_air_h2l_scan_preds(blocks, al_wrap((b + 1)), nb, head(pr), tail(pr))
+        r = xa_air_h2l_seed_insts(insts, 0, al_len(insts), b, subst, km, sites, localf, data_map)
+        return xa_air_h2l_seed_blks(blocks, al_wrap((b + 1)), nb, head(r), nth(1, r), nth(2, r), nth(3, r), data_map)
 
 # Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
 # arguments to target block parameters.
@@ -12093,55 +12074,42 @@ def xa_air_h2l_prop_param_kinds(params, args, kind_map):
         )
         return xa_air_h2l_prop_param_kinds(tail(params), tail(args), nkm)
 
-# Propagate value kinds across non-handler single-predecessor forward edges (such as `entry -> body_0`
-# after parameter guards); blocks also named by an instruction operand (`irefs`: h.case arms, catch handlers)
-# have predecessors the terminator count misses and are skipped.
-def xa_air_h2l_prop_single_pred(blocks, b, nb, pcnts, pinfo, irefs, kind_map):
+# Propagate kinds along a non-handler block's only forward edge. Instruction-level targets may have extra edges.
+# local
+def xa_air_h2l_prop_single_pred(blocks, b, nb, emap, irefs, kind_map):
     if (b >= nb):
         return kind_map
     else:
         blk = al_vec_ref(blocks, b)
-        bname = xa_air_blk_name(blk)
         ps = xa_air_blk_params(blk)
-        ch = xa_sb_get_val(bname, pcnts)
-        is_hnd = xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")
+        bname = xa_air_blk_name(blk)
+        edges = (emap.get(bname) if pairp(ps) else None)
+        edge = (head(edges) if (pairp(edges) and (tail(edges) is None)) else None)
         nkm = (
-            (
-                lambda ih:
-                    (
-                        lambda pred_b:
-                            (
-                                lambda eargs:
-                                    (
-                                        xa_air_h2l_prop_param_kinds(ps, eargs, kind_map)
-                                        if ((pred_b < b) and al_num_eq(xa_list_len(ps), xa_list_len(eargs)))
-                                        else kind_map
-                                    )
-                            )(tail(ih))
-                    )(head(ih))
-            )(xa_sb_get_val(bname, pinfo))
-            if ((not al_truthy(is_hnd)) and
-                pairp(ps) and
-                (not (ch is None)) and
-                al_num_eq(ch, 1) and
-                (xa_sb_get_val(bname, irefs) is None))
+            xa_air_h2l_prop_param_kinds(ps, tail(edge), kind_map)
+            if (pairp(edge) and
+                (head(edge) < b) and
+                (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) and
+                (not (bname in irefs)) and
+                al_num_eq(xa_list_len(ps), xa_list_len(tail(edge))))
             else kind_map
         )
-        return xa_air_h2l_prop_single_pred(blocks, al_wrap((b + 1)), nb, pcnts, pinfo, irefs, nkm)
+        return xa_air_h2l_prop_single_pred(blocks, al_wrap((b + 1)), nb, emap, irefs, nkm)
 
-# Record every terminator edge into each block: target name -> list of edge argument lists (jump/br/switch arms).
-def xa_air_h2l_rec_edge_args(ops, emap):
+# Record terminator edges as target -> list of (source index . arguments), including repeated switch targets.
+# local
+def xa_air_h2l_rec_edge_args(ops, b, emap):
     if (ops is None):
         return emap
     else:
         opnd = head(ops)
         if al_eq(xa_air_v_op_tag(opnd), sym("blk-ref")):
             tname = nth(1, opnd)
-            return xa_air_h2l_rec_edge_args(tail(ops), xa_sb_put(tname, cons(nth(2, opnd), xa_sb_get_val(tname, emap)), emap))
+            return xa_air_h2l_rec_edge_args(tail(ops), b, map_put(emap, tname, cons(cons(b, nth(2, opnd)), emap.get(tname))))
         elif (pairp(opnd) and al_eq(head(opnd), sym("sw-arm"))):
-            return xa_air_h2l_rec_edge_args(cons(nth(2, opnd), tail(ops)), emap)
+            return xa_air_h2l_rec_edge_args(cons(nth(2, opnd), tail(ops)), b, emap)
         else:
-            return xa_air_h2l_rec_edge_args(tail(ops), emap)
+            return xa_air_h2l_rec_edge_args(tail(ops), b, emap)
 
 # Add the blocks named by blk-ref operands (bare or inside sw-arm groups) of one non-terminator instruction (catch
 # handlers, h.case arms) to `acc`.
@@ -12172,7 +12140,7 @@ def xa_air_h2l_scan_edges(blocks, b, nb, emap, irefs):
         blk = al_vec_ref(blocks, b)
         term = xa_air_blk_term(blk)
         insts = xa_air_blk_insts(blk)
-        nemap = (emap if (term is None) else xa_air_h2l_rec_edge_args(xa_air_term_args(term), emap))
+        nemap = (emap if (term is None) else xa_air_h2l_rec_edge_args(xa_air_term_args(term), b, emap))
         nirefs = xa_air_h2l_scan_inst_blkrefs(insts, 0, al_len(insts), irefs)
         return xa_air_h2l_scan_edges(blocks, al_wrap((b + 1)), nb, nemap, nirefs)
 
@@ -12180,7 +12148,7 @@ def xa_air_h2l_scan_edges(blocks, b, nb, emap, irefs):
 def xa_air_h2l_mp_edges_arity_p(edges, np):
     if (edges is None):
         return True
-    elif al_num_eq(xa_list_len(head(edges)), np):
+    elif al_num_eq(xa_list_len(tail(head(edges))), np):
         return xa_air_h2l_mp_edges_arity_p(tail(edges), np)
     else:
         return None
@@ -12325,7 +12293,7 @@ def xa_air_h2l_mp_edges_meet(edges, j, kind_map, cset, pk, acc):
     if ((edges is None) or al_eq(acc, sym("none"))):
         return acc
     else:
-        return xa_air_h2l_mp_edges_meet(tail(edges), j, kind_map, cset, pk, xa_air_h2l_mp_meet(acc, xa_air_h2l_mp_arg_kind(nth(j, head(edges)), kind_map, cset, pk)))
+        return xa_air_h2l_mp_edges_meet(tail(edges), j, kind_map, cset, pk, xa_air_h2l_mp_meet(acc, xa_air_h2l_mp_arg_kind(nth(j, tail(head(edges))), kind_map, cset, pk)))
 
 # Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
 # kind -> none).
@@ -12398,31 +12366,74 @@ def xa_air_h2l_resolve_var(vn, subst, steps):
 # Rewrite SSA variable arguments inside a `blk-ref` operand through the substitution map.
 def xa_air_h2l_subst_blkref(opnd, subst):
     if (pairp(opnd) and al_eq(head(opnd), sym("blk-ref"))):
-        return [sym("blk-ref"), nth(1, opnd), xa_air_h2l_subst_ops(nth(2, opnd), subst, None)]
+        args = nth(2, opnd)
+        next = xa_air_h2l_subst_ops(args, subst)
+        if al_eq(args, next):
+            return opnd
+        else:
+            return [sym("blk-ref"), nth(1, opnd), next]
     else:
         return opnd
 
-# Rewrite a single AIR operand (`var`, `blk-ref`, or `sw-arm`) through the `h.refine`/`h.check` substitution map.
+# Rewrite a single AIR operand, keeping the original record when an alias does not change it.
 def xa_air_h2l_subst_op(opnd, subst):
     if (not pairp(opnd)):
         return opnd
     else:
         tag = head(opnd)
         if al_eq(tag, sym("var")):
-            return [sym("var"), xa_air_h2l_resolve_var(nth(1, opnd), subst, 0)]
+            v = head(tail(opnd))
+            root = xa_air_h2l_resolve_var(v, subst, 0)
+            if al_eq(v, root):
+                return opnd
+            else:
+                return [sym("var"), root]
         elif al_eq(tag, sym("blk-ref")):
             return xa_air_h2l_subst_blkref(opnd, subst)
         elif al_eq(tag, sym("sw-arm")):
-            return [sym("sw-arm"), nth(1, opnd), xa_air_h2l_subst_blkref(nth(2, opnd), subst)]
+            ref = nth(2, opnd)
+            next = xa_air_h2l_subst_blkref(ref, subst)
+            if al_eq(ref, next):
+                return opnd
+            else:
+                return [sym("sw-arm"), nth(1, opnd), next]
         else:
             return opnd
 
-# Apply `xa-air-h2l-subst-op` across a list of instruction or terminator operands.
-def xa_air_h2l_subst_ops(ops, subst, acc):
+# Copy the checked prefix only after finding a changed operand.
+# local
+def xa_air_h2l_subst_prefix(ops, stop, acc):
+    if al_eq(ops, stop):
+        return acc
+    else:
+        return xa_air_h2l_subst_prefix(tail(ops), stop, cons(head(ops), acc))
+
+# Rewrite the suffix once the first alias is found.
+# local
+def xa_air_h2l_subst_tail(ops, subst, acc):
     if (ops is None):
         return reverse(acc)
     else:
-        return xa_air_h2l_subst_ops(tail(ops), subst, cons(xa_air_h2l_subst_op(head(ops), subst), acc))
+        return xa_air_h2l_subst_tail(tail(ops), subst, cons(xa_air_h2l_subst_op(head(ops), subst), acc))
+
+# Find the first changed operand, returning the input list without allocation if nothing changes.
+# local
+def xa_air_h2l_subst_scan(ops, orig, subst):
+    if (ops is None):
+        return orig
+    else:
+        next = xa_air_h2l_subst_op(head(ops), subst)
+        if al_eq(next, head(ops)):
+            return xa_air_h2l_subst_scan(tail(ops), orig, subst)
+        else:
+            return xa_air_h2l_subst_tail(tail(ops), subst, cons(next, xa_air_h2l_subst_prefix(orig, ops, None)))
+
+# Reuse the original operand list unless the refine/check map actually rewrites it.
+def xa_air_h2l_subst_ops(ops, subst):
+    if ((ops is None) or al_num_eq(al_len(subst), 0)):
+        return ops
+    else:
+        return xa_air_h2l_subst_scan(ops, ops, subst)
 
 # Kind classification for h.is / h.check
 # Classify an AIR kind name into its low-level representation test: exact word (`nil`), 3-bit low tag,
@@ -13613,7 +13624,10 @@ def xa_air_h2l_arg_kind_p(j, ak, orig_args, args, kmap, kind):
 # or an `at` on a vector known to be an `f64-vec`/`i64-vec`, else nil. The f64 box-elision scan uses it too, so the
 # reads it lets join unboxed are exactly the ones lowered that way.
 def xa_air_h2l_tvec_ref_kind(cname, args, orig_args, dsts, attrs, kmap, valtbl):
-    if (not (al_num_eq(xa_list_len(args), 3) and
+    if (not ((al_equal(cname, "rt_b_at") or
+            al_equal(cname, "rt_b_f64_vec_ref") or
+            al_equal(cname, "rt_b_i64_vec_ref")) and
+        al_num_eq(xa_list_len(args), 3) and
         pairp(dsts) and
         (tail(dsts) is None) and
         (not (nth(0, head(dsts)) is None)) and
@@ -13621,16 +13635,14 @@ def xa_air_h2l_tvec_ref_kind(cname, args, orig_args, dsts, attrs, kmap, valtbl):
         al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
         al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val"))):
         return None
+    elif al_equal(cname, "rt_b_f64_vec_ref"):
+        return sym("f64")
+    elif al_equal(cname, "rt_b_i64_vec_ref"):
+        return sym("i64")
     else:
         ak1h = xa_air_v_get_attr(attrs, "k1")
         ak1 = (None if (ak1h is None) else tail(ak1h))
-        if al_equal(cname, "rt_b_f64_vec_ref"):
-            return sym("f64")
-        elif al_equal(cname, "rt_b_i64_vec_ref"):
-            return sym("i64")
-        elif (not al_equal(cname, "rt_b_at")):
-            return None
-        elif al_truthy(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64-vec")):
+        if al_truthy(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64-vec")):
             return sym("f64")
         elif al_truthy(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "i64-vec")):
             return sym("i64")
@@ -14935,7 +14947,7 @@ def xa_air_h2l_inst(ins, valtbl, blocks, st):
     dsts = xa_air_inst_dsts(ins)
     subst = xa_air_h2l_st_subst(st)
     orig_args = xa_air_inst_args(ins)
-    args = (orig_args if al_num_eq(al_len(subst), 0) else xa_air_h2l_subst_ops(orig_args, subst, None))
+    args = (orig_args if al_num_eq(al_len(subst), 0) else xa_air_h2l_subst_ops(orig_args, subst))
     facts = xa_air_inst_facts(ins)
     src = xa_air_inst_src(ins)
     attrs = xa_air_inst_attrs(ins)
@@ -15231,8 +15243,9 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
         pairp(args) and
         al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym"))):
         cname = str(xa_air_v_op_arg1(nth(0, args)))
-        blop = xa_air_h2l_f64_bin_lop(cname)
-        cpred = xa_air_h2l_f64_cmp_pred(cname)
+        f64_name = string_eq_at(cname, 0, "rt_b_f64_")
+        blop = (xa_air_h2l_f64_bin_lop(cname) if al_truthy(f64_name) else None)
+        cpred = (xa_air_h2l_f64_cmp_pred(cname) if al_truthy(f64_name) else None)
         tvk0 = xa_air_h2l_tvec_ref_kind(cname, args, orig_args, dsts, attrs, kmap, valtbl)
         tvk = (
             sym("f64")
@@ -15624,36 +15637,37 @@ def xa_air_h2l_is_f64_box_cand_p(op, args, orig_args, dsts, attrs, valtbl, block
         else:
             return None
 
-# Record each single-dest instruction's defining block index and collect candidate f64-boxing SSA names.
-def xa_air_h2l_scan_f64_defs_insts(insts, i, n, b, valtbl, blocks, subst, kmap, def_blk, cands):
-    if (i >= n):
-        return cons(def_blk, cands)
-    else:
-        ins = al_vec_ref(insts, i)
-        dsts = xa_air_inst_dsts(ins)
-        if (pairp(dsts) and (tail(dsts) is None)):
-            dst = nth(0, head(dsts))
-            op = str(xa_air_inst_op(ins))
-            orig_args = xa_air_inst_args(ins)
-            args = xa_air_h2l_subst_ops(orig_args, subst, None)
-            ndb = xa_sb_put(dst, b, def_blk)
-            ncands = (
-                cons(dst, cands)
-                if al_truthy(xa_air_h2l_is_f64_box_cand_p(op, args, orig_args, dsts, xa_air_inst_attrs(ins), valtbl, blocks, kmap))
-                else cands
-            )
-            return xa_air_h2l_scan_f64_defs_insts(insts, al_wrap((i + 1)), n, b, valtbl, blocks, subst, kmap, ndb, ncands)
+# Boxes of raw f64 parameters may unbox from their dominating parameter in every block.
+# local
+def xa_air_h2l_pbox_add(op, dst, args, valtbl, pbox):
+    if (al_equal(op, "h.f64.box") and
+        pairp(args) and
+        (tail(args) is None) and
+        al_eq(xa_air_v_op_tag(head(args)), sym("var"))):
+        name = xa_air_v_op_arg1(head(args))
+        ve = xa_air_v_val_entry(name, valtbl)
+        if ((not (ve is None)) and al_equal(str(nth(1, ve)), "f64") and al_equal(str(nth(5, ve)), "param")):
+            return map_put(pbox, dst, name)
         else:
-            return xa_air_h2l_scan_f64_defs_insts(insts, al_wrap((i + 1)), n, b, valtbl, blocks, subst, kmap, def_blk, cands)
-
-# Scan all blocks of a function to map SSA definitions to block indices and gather f64 box-elision candidates.
-def xa_air_h2l_scan_f64_defs_blks(blocks, b, nb, valtbl, subst, kmap, def_blk, cands):
-    if (b >= nb):
-        return cons(def_blk, cands)
+            return pbox
     else:
-        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
-        r = xa_air_h2l_scan_f64_defs_insts(insts, 0, al_len(insts), b, valtbl, blocks, subst, kmap, def_blk, cands)
-        return xa_air_h2l_scan_f64_defs_blks(blocks, al_wrap((b + 1)), nb, valtbl, subst, kmap, head(r), tail(r))
+        return pbox
+
+# Confirm post-propagation box-elision candidates and collect raw parameter boxes from the same shortlist.
+# local
+def xa_air_h2l_f64_sites(sites, valtbl, blocks, subst, kmap, def_blk, cands, pbox):
+    if (sites is None):
+        return [def_blk, cands, pbox]
+    else:
+        site = head(sites)
+        ins = tail(site)
+        dsts = xa_air_inst_dsts(ins)
+        dst = head(head(dsts))
+        op = str(xa_air_inst_op(ins))
+        orig_args = xa_air_inst_args(ins)
+        args = xa_air_h2l_subst_ops(orig_args, subst)
+        cand = xa_air_h2l_is_f64_box_cand_p(op, args, orig_args, dsts, xa_air_inst_attrs(ins), valtbl, blocks, kmap)
+        return xa_air_h2l_f64_sites(tail(sites), valtbl, blocks, subst, kmap, (map_put(def_blk, dst, head(site)) if al_truthy(cand) else def_blk), (cons(dst, cands) if al_truthy(cand) else cands), xa_air_h2l_pbox_add(op, dst, orig_args, valtbl, pbox))
 
 # Mark every SSA variable (and its substitution root) referenced in arbitrary operands or terminators as
 # requiring a boxed representation.
@@ -15713,7 +15727,7 @@ def xa_air_h2l_scan_f64_uses_insts(insts, i, n, b, valtbl, subst, def_blk, kmap,
         op = str(xa_air_inst_op(ins))
         dsts = xa_air_inst_dsts(ins)
         orig_args = xa_air_inst_args(ins)
-        args = xa_air_h2l_subst_ops(orig_args, subst, None)
+        args = xa_air_h2l_subst_ops(orig_args, subst)
         ckind = xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, xa_air_inst_attrs(ins), valtbl)
         nmb = (xa_air_h2l_mark_f64_arg(nth(0, args), nth(0, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("unbox")) else (xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("sqrt")) else (xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("f64-to-str")) else ((
             lambda mb1:
@@ -15779,80 +15793,32 @@ def xa_air_h2l_build_elide_set(cands: XaAirLStrList, must_box: XaAirLStrSet, acc
         v = head(cands)
         return xa_air_h2l_build_elide_set(tail(cands), must_box, (acc if (v in must_box) else map_put(acc, v, True)))
 
-# Compute the set of f64-producing SSA destinations used exclusively by same-block inline f64 consumers (and by
-# same-block edges into unboxed f64 parameters `conv`) so their heap boxing can be skipped.
-def xa_air_h2l_f64_elide_set(blocks: list[Any], nb: int, valtbl, subst, kmap, conv, bpm, pbox) -> XaAirLStrSet:
-    dr = xa_air_h2l_scan_f64_defs_blks(blocks, 0, nb, valtbl, subst, kmap, {}, None)
-    cands = tail(dr)
+# For converted loop edges, preserve the same-block test even when substitution roots are not box candidates.
+# local
+def xa_air_h2l_single_def_blocks(blocks, b, nb, insts, i, n, acc):
+    if (i < n):
+        ds = xa_air_inst_dsts(al_vec_ref(insts, i))
+        return xa_air_h2l_single_def_blocks(blocks, b, nb, insts, al_wrap((i + 1)), n, (map_put(acc, head(head(ds)), al_wrap((b - 1))) if (pairp(ds) and (tail(ds) is None)) else acc))
+    elif (b >= nb):
+        return acc
+    else:
+        v = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return xa_air_h2l_single_def_blocks(blocks, al_wrap((b + 1)), nb, v, 0, al_len(v), acc)
+
+# Compute the subset of box candidates whose uses can consume their unboxed representations.
+# local
+def xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst, kmap, conv, bpm, info):
+    cands = nth(1, info)
     if (cands is None):
         return {}
     else:
-        mb = xa_air_h2l_scan_f64_uses_blks(blocks, 0, nb, valtbl, subst, head(dr), kmap, conv, bpm, pbox, {})
+        defs = (
+            head(info)
+            if al_num_eq(al_len(conv), 0)
+            else xa_air_h2l_single_def_blocks(blocks, 0, nb, None, 0, 0, {})
+        )
+        mb = xa_air_h2l_scan_f64_uses_blks(blocks, 0, nb, valtbl, subst, defs, kmap, conv, bpm, nth(2, info), {})
         return xa_air_h2l_build_elide_set(cands, mb, {})
-
-# Boxes of raw `f64` block parameters: `box -> param` for each single-destination `h.f64.box` of an `f64`-typed block
-# parameter (the unboxed-f64 calling convention's `body_0` boxes). The parameter dominates every use of the box, so
-# each block may unbox the box from it.
-def xa_air_h2l_pbox_map(blocks, b, nb, valtbl, acc):
-    if (b >= nb):
-        return acc
-    else:
-        return xa_air_h2l_pbox_map(blocks, al_wrap((b + 1)), nb, valtbl, xa_air_h2l_pbox_insts(xa_air_blk_insts(al_vec_ref(blocks, b)), 0, valtbl, acc))
-
-# Collect the parameter boxes of one block's instructions.
-def xa_air_h2l_pbox_insts(insts, i, valtbl, acc):
-    if (i >= al_len(insts)):
-        return acc
-    else:
-        ins = al_vec_ref(insts, i)
-        dsts = xa_air_inst_dsts(ins)
-        args = xa_air_inst_args(ins)
-        return xa_air_h2l_pbox_insts(insts, al_wrap((i + 1)), valtbl, (
-            xa_sb_put(head(head(dsts)), xa_air_v_op_arg1(head(args)), acc)
-            if (al_equal(str(xa_air_inst_op(ins)), "h.f64.box") and
-                pairp(dsts) and
-                (tail(dsts) is None) and
-                pairp(args) and
-                (tail(args) is None) and
-                al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
-                al_truthy((
-                    lambda ve:
-                        (
-                            al_bool((not (ve is None))) and
-                            (al_equal(str(nth(1, ve)), "f64") and al_equal(str(nth(5, ve)), "param"))
-                        )
-                )(xa_air_v_val_entry(xa_air_v_op_arg1(head(args)), valtbl))))
-            else acc
-        ))
-
-# `h.f64.unbox` results used only in their defining block (`name -> block`), which lowering may rename to a live
-# raw register instead of copying.
-def xa_air_h2l_localf_set(blocks, nb):
-    cands = xa_air_h2l_localf_cands(blocks, 0, nb, {})
-    if al_num_eq(al_len(cands), 0):
-        return cands
-    else:
-        return xa_air_h2l_localf_prune(blocks, 0, nb, cands)
-
-# Collect `h.f64.unbox` results with their block index.
-def xa_air_h2l_localf_cands(blocks, b, nb, acc):
-    if (b >= nb):
-        return acc
-    else:
-        return xa_air_h2l_localf_cands(blocks, al_wrap((b + 1)), nb, xa_air_h2l_localf_cands_insts(xa_air_blk_insts(al_vec_ref(blocks, b)), 0, b, acc))
-
-# Collect one block's `h.f64.unbox` results.
-def xa_air_h2l_localf_cands_insts(insts, i, b, acc):
-    if (i >= al_len(insts)):
-        return acc
-    else:
-        ins = al_vec_ref(insts, i)
-        dsts = xa_air_inst_dsts(ins)
-        return xa_air_h2l_localf_cands_insts(insts, al_wrap((i + 1)), b, (
-            xa_sb_put(head(head(dsts)), b, acc)
-            if (al_equal(str(xa_air_inst_op(ins)), "h.f64.unbox") and pairp(dsts) and (tail(dsts) is None))
-            else acc
-        ))
 
 # Drop candidates used by an instruction or terminator of another block.
 def xa_air_h2l_localf_prune(blocks, b, nb, cands):
@@ -15913,14 +15879,28 @@ def xa_air_h2l_fp_all_vars_p(ops):
     else:
         return None
 
-# True when every recorded edge into a block passes exactly `nps` variable arguments.
-def xa_air_h2l_fp_edges_ok_p(edges, nps):
+# Unbox only arguments of unconditional jumps; a load on a conditional edge could execute on its untaken path.
+# local
+def xa_air_h2l_fp_edges_ok_p(edges, nps, blocks):
     if (edges is None):
         return True
-    elif (al_num_eq(xa_list_len(head(edges)), nps) and al_truthy(xa_air_h2l_fp_all_vars_p(head(edges)))):
-        return xa_air_h2l_fp_edges_ok_p(tail(edges), nps)
     else:
-        return None
+        edge = head(edges)
+        args = tail(edge)
+        term = xa_air_blk_term(al_vec_ref(blocks, head(edge)))
+        return (
+            (
+                (
+                    xa_air_h2l_fp_edges_ok_p(tail(edges), nps, blocks)
+                    if al_truthy(xa_air_h2l_fp_all_vars_p(args))
+                    else None
+                )
+                if al_num_eq(xa_list_len(args), nps)
+                else None
+            )
+            if al_equal(str(xa_air_term_op(term)), "jump")
+            else None
+        )
 
 # Add a block's `val` parameters whose kind is `f64` to the candidate set.
 def xa_air_h2l_fp_cand_params(ps, kmap, acc):
@@ -15934,22 +15914,10 @@ def xa_air_h2l_fp_cand_params(ps, kmap, acc):
             else acc
         ))
 
-# Set of blocks some conditional terminator (`br`, `switch`) targets: an edge argument unboxed for such a target would
-# be loaded before the branch, on the paths that do not take the edge too.
-def xa_air_h2l_fp_cond_tgts(blocks, b, nb, acc):
-    if (b >= nb):
-        return acc
-    else:
-        term = xa_air_blk_term(al_vec_ref(blocks, b))
-        return xa_air_h2l_fp_cond_tgts(blocks, al_wrap((b + 1)), nb, (
-            acc
-            if ((term is None) or al_equal(str(xa_air_term_op(term)), "jump"))
-            else xa_air_h2l_mark_inst_blkrefs(xa_air_term_args(term), acc)
-        ))
-
 # Candidate parameters of non-entry, non-handler `loop-header` blocks that no instruction operand names, that only
 # unconditional `jump`s enter, and whose incoming edges all pass one variable per parameter.
-def xa_air_h2l_fp_cands(blocks, b, nb, emap, irefs, ctgts, kmap, acc):
+# local
+def xa_air_h2l_fp_cands(blocks, b, nb, emap, irefs, kmap, acc):
     if (b >= nb):
         return acc
     else:
@@ -15963,11 +15931,7 @@ def xa_air_h2l_fp_cands(blocks, b, nb, emap, irefs, ctgts, kmap, acc):
                 (
                     (
                         (
-                            (
-                                xa_air_h2l_fp_edges_ok_p(edges, xa_list_len(ps))
-                                if (xa_sb_get_val(bname, ctgts) is None)
-                                else None
-                            )
+                            xa_air_h2l_fp_edges_ok_p(edges, xa_list_len(ps), blocks)
                             if (xa_sb_get_val(bname, irefs) is None)
                             else None
                         )
@@ -15983,7 +15947,7 @@ def xa_air_h2l_fp_cands(blocks, b, nb, emap, irefs, ctgts, kmap, acc):
             if pairp(ps)
             else None
         )
-        return xa_air_h2l_fp_cands(blocks, al_wrap((b + 1)), nb, emap, irefs, ctgts, kmap, (xa_air_h2l_fp_cand_params(ps, kmap, acc) if al_truthy(ok) else acc))
+        return xa_air_h2l_fp_cands(blocks, al_wrap((b + 1)), nb, emap, irefs, kmap, (xa_air_h2l_fp_cand_params(ps, kmap, acc) if al_truthy(ok) else acc))
 
 # Mark every candidate variable occurring anywhere in an operand stack (nested `blk-ref`/`sw-arm` included) as bad.
 def xa_air_h2l_fp_bad_ops(stk, cands, bad):
@@ -16022,7 +15986,7 @@ def xa_air_h2l_fp_scan_insts(insts, i, n, subst, valtbl, cands, kmap, bad):
         ins = al_vec_ref(insts, i)
         op = str(xa_air_inst_op(ins))
         orig_args = xa_air_inst_args(ins)
-        args = xa_air_h2l_subst_ops(orig_args, subst, None)
+        args = xa_air_h2l_subst_ops(orig_args, subst)
         ck = (
             sym("skip")
             if al_equal(op, "h.refine")
@@ -16075,7 +16039,7 @@ def xa_air_h2l_fp_scan_blks(blocks, b, nb, subst, valtbl, cands, kmap, bpm, bad,
         insts = xa_air_blk_insts(blk)
         bad1 = xa_air_h2l_fp_scan_insts(insts, 0, al_len(insts), subst, valtbl, cands, kmap, bad)
         term = xa_air_blk_term(blk)
-        targs = (None if (term is None) else xa_air_h2l_subst_ops(xa_air_term_args(term), subst, None))
+        targs = (None if (term is None) else xa_air_h2l_subst_ops(xa_air_term_args(term), subst))
         top = ("" if (term is None) else str(xa_air_term_op(term)))
         ret1 = (
             al_equal(top, "ret") and
@@ -16161,21 +16125,24 @@ def xa_air_h2l_fp_only_kept(names, keep, acc):
     else:
         return xa_air_h2l_fp_only_kept(tail(names), keep, (xa_sb_put(head(names), True, acc) if al_truthy(xa_sb_has_p(head(names), keep)) else acc))
 
-# The loop-carried f64 parameters to unbox in a function and the subset needing a memo, as `(conv . memo)` (empty
-# with regions or handlers, whose arena and unwind edges are not modeled here).
-def xa_air_h2l_fp_select(blocks, nb, escan, kmap, subst, valtbl, bpm):
-    cands = xa_air_h2l_fp_cands(blocks, 1, nb, head(escan), tail(escan), xa_air_h2l_fp_cond_tgts(blocks, 0, nb, None), kmap, {})
+# The loop-carried f64 parameters to unbox and the subset needing a memo. Build the block-parameter index only
+# when at least one candidate needs edge-use analysis.
+# local
+def xa_air_h2l_fp_select(blocks, nb, escan, kmap, subst, valtbl):
+    cands = xa_air_h2l_fp_cands(blocks, 1, nb, head(escan), tail(escan), kmap, {})
     if al_num_eq(al_len(cands), 0):
-        return cons(cands, {})
+        return [cands, {}, None]
     else:
+        bpm = xa_air_h2l_fp_bparams(blocks, 0, nb, {})
         r = xa_air_h2l_fp_scan_blks(blocks, 0, nb, subst, valtbl, cands, kmap, bpm, {}, {}, {})
         deps = tail(head(r))
         keep = xa_air_h2l_fp_prune_fix(deps, xa_air_h2l_fp_keep(map_keys(cands), head(head(r)), deps, {}))
         names = map_keys(keep)
-        return cons(
+        return [
             keep,
-            xa_air_h2l_fp_memo_fix(names, deps, keep, xa_air_h2l_fp_only_kept(map_keys(tail(r)), keep, {}))
-        )
+            xa_air_h2l_fp_memo_fix(names, deps, keep, xa_air_h2l_fp_only_kept(map_keys(tail(r)), keep, {})),
+            bpm
+        ]
 
 # Assign fresh raw `f64` names (and memo `val` names where `memo` asks) to each selected parameter: returns
 # `((conv . seed) . st)` with `conv`: name -> (raw . memo-or-nil) and `seed`: name -> raw (the `f64-unbox-map` every
@@ -16326,7 +16293,7 @@ def xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, fp, seed, insts, term, st1,
         if (term is None)
         else xa_air_mk_term(
             xa_air_term_op(term),
-            xa_air_h2l_subst_ops(xa_air_term_args(term), xa_air_h2l_st_subst(st2), None),
+            xa_air_h2l_subst_ops(xa_air_term_args(term), xa_air_h2l_st_subst(st2)),
             xa_air_term_src(term),
             xa_air_term_attrs(term)
         )
@@ -17049,8 +17016,8 @@ def xa_air_h2l_vs_enter(b, st):
 # `(cvar x-op subtags t-name f-name t-idx src)`. The test result has no other use, neither target takes arguments, and the
 # true target has no other predecessor (nor an instruction operand naming it), so the subtag the fused test loads
 # dominates that target (`xa-air-h2l-emit-is-br`).
-def xa_air_h2l_fuse_blocks(blocks, nb, blkidx, pcnts, irefs):
-    cands = xa_air_h2l_fuse_cands(blocks, 0, nb, blkidx, pcnts, irefs, {})
+def xa_air_h2l_fuse_blocks(blocks, nb, blkidx, emap, irefs):
+    cands = xa_air_h2l_fuse_cands(blocks, 0, nb, blkidx, emap, irefs, {})
     if al_num_eq(al_len(cands), 0):
         return cands
     else:
@@ -17059,15 +17026,15 @@ def xa_air_h2l_fuse_blocks(blocks, nb, blkidx, pcnts, irefs):
         return xa_air_h2l_fuse_keep(ks, cands, uses, {})
 
 # Collect `xa-air-h2l-fuse-cand` entries of blocks `b..nb-1` into `acc`.
-def xa_air_h2l_fuse_cands(blocks, b, nb, blkidx, pcnts, irefs, acc):
+def xa_air_h2l_fuse_cands(blocks, b, nb, blkidx, emap, irefs, acc):
     if (b >= nb):
         return acc
     else:
-        c = xa_air_h2l_fuse_cand(al_vec_ref(blocks, b), blkidx, pcnts, irefs)
-        return xa_air_h2l_fuse_cands(blocks, al_wrap((b + 1)), nb, blkidx, pcnts, irefs, (acc if (c is None) else xa_sb_put(b, c, acc)))
+        c = xa_air_h2l_fuse_cand(al_vec_ref(blocks, b), blkidx, emap, irefs)
+        return xa_air_h2l_fuse_cands(blocks, al_wrap((b + 1)), nb, blkidx, emap, irefs, (acc if (c is None) else xa_sb_put(b, c, acc)))
 
 # Fusion entry of one block (see `xa-air-h2l-fuse-blocks`; the single-use check comes later), else nil.
-def xa_air_h2l_fuse_cand(blk, blkidx, pcnts, irefs):
+def xa_air_h2l_fuse_cand(blk, blkidx, emap, irefs):
     term = xa_air_blk_term(blk)
     insts = xa_air_blk_insts(blk)
     n = al_len(insts)
@@ -17102,7 +17069,7 @@ def xa_air_h2l_fuse_cand(blk, blkidx, pcnts, irefs):
             (not (kd is None)) and
             al_truthy(xa_air_h2l_mp_vec_fam_p(kd)) and
             al_eq(xa_air_v_op_tag(nth(1, iargs)), sym("var")) and
-            al_equal(xa_sb_get_val(nth(1, tref), pcnts), 1) and
+            al_truthy((lambda edges: (pairp(edges) and al_bool((tail(edges) is None))))(emap.get(nth(1, tref)))) and
             (xa_sb_get_val(nth(1, tref), irefs) is None) and
             al_truthy(xa_sb_has_p(nth(1, tref), blkidx))):
             return [
@@ -17180,7 +17147,7 @@ def xa_air_h2l_fuse_keep(ks, cands, uses, acc):
 # branches straight to the targets, publishing the loaded subtag for the true target, whose only predecessor this
 # test is: its first vector read reuses the subtag instead of reloading the header.
 def xa_air_h2l_emit_is_br(fz, st):
-    x_op = head(xa_air_h2l_subst_ops([nth(1, fz)], xa_air_h2l_st_subst(st), None))
+    x_op = xa_air_h2l_subst_op(nth(1, fz), xa_air_h2l_st_subst(st))
     subtags = nth(2, fz)
     tblk = nth(3, fz)
     fblk = nth(4, fz)
@@ -17254,44 +17221,45 @@ def xa_air_h2l_fn_with_data(fn, data_map):
     fparams = xa_air_fn_params(fn)
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
-    u0r = xa_air_h2l_seed_params(fparams, {}, {})
-    sr = xa_air_h2l_seed_blks(blocks, 0, nb, head(u0r), {}, {}, tail(u0r), data_map)
-    preds = xa_air_h2l_scan_preds(blocks, 0, nb, {}, {})
-    escan = xa_air_h2l_scan_edges(blocks, 0, nb, {}, {})
-    kmap1 = xa_air_h2l_prop_multi_pred(blocks, nb, escan, xa_air_h2l_prop_single_pred(blocks, 1, nb, head(preds), tail(preds), tail(escan), nth(3, sr)))
     valtbl = xa_air_fn_valtbl(fn)
+    blkidx = xa_air_fn_blkidx(fn)
+    sr = xa_air_h2l_seed_blks(blocks, 0, nb, {}, xa_air_h2l_seed_params(fparams, {}), None, {}, data_map)
+    escan = xa_air_h2l_scan_edges(blocks, 0, nb, {}, {})
+    kmap1 = xa_air_h2l_prop_multi_pred(blocks, nb, escan, xa_air_h2l_prop_single_pred(blocks, 1, nb, head(escan), tail(escan), nth(1, sr)))
     has_reg = xa_air_h2l_fn_has_region_p(blocks, 0, nb)
     vsr = (
         None
         if (al_truthy(has_reg) or (al_len(tail(escan)) > 0))
-        else xa_air_h2l_vs_analyze(fn, nth(2, sr), valtbl, data_map)
+        else xa_air_h2l_vs_analyze(fn, head(sr), valtbl, data_map)
     )
     subst0 = (
-        nth(2, sr)
+        head(sr)
         if (vsr is None)
-        else xa_air_h2l_vs_merge_subst(map_keys(head(vsr)), head(vsr), nth(2, sr))
+        else xa_air_h2l_vs_merge_subst(map_keys(head(vsr)), head(vsr), head(sr))
     )
-    bpm = xa_air_h2l_fp_bparams(blocks, 0, nb, {})
     fsel = (
-        cons({}, {})
+        [{}, {}, None]
         if al_truthy(has_reg)
-        else xa_air_h2l_fp_select(blocks, nb, escan, kmap1, subst0, valtbl, bpm)
+        else xa_air_h2l_fp_select(blocks, nb, escan, kmap1, subst0, valtbl)
     )
     conv0 = head(fsel)
-    pbox = xa_air_h2l_pbox_map(blocks, 0, nb, valtbl, {})
-    elide_m = xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, pbox)
-    st0a = xa_air_h2l_st_set_elidebox(xa_air_h2l_st_set_kinds(xa_air_h2l_mk_st(nth(0, sr), nth(1, sr), subst0), kmap1, data_map), elide_m)
-    st0l = xa_air_h2l_st_set_localf(st0a, xa_air_h2l_localf_set(blocks, nb))
+    bpm = nth(2, fsel)
+    finfo = xa_air_h2l_f64_sites(reverse(nth(2, sr)), valtbl, blocks, subst0, kmap1, {}, None, {})
+    pbox = nth(2, finfo)
+    elide_m = xa_air_h2l_f64_elide_set(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo)
+    st0a = xa_air_h2l_st_set_elidebox(xa_air_h2l_st_set_kinds(xa_air_h2l_mk_st(xa_air_h2l_reserve_params(fparams, valtbl), blkidx, subst0), kmap1, data_map), elide_m)
+    lc = nth(3, sr)
+    st0l = xa_air_h2l_st_set_localf(st0a, (lc if al_num_eq(al_len(lc), 0) else xa_air_h2l_localf_prune(blocks, 0, nb, lc)))
     st0v = (
         st0l
         if (vsr is None)
-        else xa_air_h2l_st_set_vs(st0l, xa_air_h2l_vs_with(tail(vsr), 7, xa_air_h2l_fuse_blocks(blocks, nb, xa_air_fn_blkidx(fn), head(preds), tail(escan))))
+        else xa_air_h2l_st_set_vs(st0l, xa_air_h2l_vs_with(tail(vsr), 7, xa_air_h2l_fuse_blocks(blocks, nb, blkidx, head(escan), tail(escan))))
     )
     st0b = (xa_air_h2l_st_set_traptype(st0v, sym("no-share")) if al_truthy(has_reg) else st0v)
     fpn = (
         None
         if al_num_eq(al_len(conv0), 0)
-        else xa_air_h2l_fp_names(map_keys(conv0), tail(fsel), {}, {}, st0b)
+        else xa_air_h2l_fp_names(map_keys(conv0), nth(1, fsel), {}, {}, st0b)
     )
     fp = (None if (fpn is None) else [head(head(fpn)), tail(head(fpn)), bpm])
     st0 = (st0b if (fpn is None) else tail(fpn))
