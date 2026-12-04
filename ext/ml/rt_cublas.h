@@ -62,7 +62,7 @@ static bool rt_cublas_init(RtState *st) {
     ok = ok && rt_cublas_load_sym(h, "cublasDgemm_v2", &cb.cublasDgemm_v2);
     ok = ok && rt_cublas_load_sym(h, "cublasSgemmStridedBatched", &cb.cublasSgemmStridedBatched);
     ok = ok && rt_cublas_load_sym(h, "cublasDgemmStridedBatched", &cb.cublasDgemmStridedBatched);
-    /* Optional: request pedantic IEEE FP32 math (prevents silent TF32 contraction on Ampere/Hopper) */
+    /* Only enable the fast path when we can request pedantic IEEE FP32 math. */
     (void)rt_cublas_load_sym(h, "cublasSetMathMode", &cb.cublasSetMathMode);
 
     if (!ok) {
@@ -81,8 +81,11 @@ static bool rt_cublas_init(RtState *st) {
         return false;
     }
 
-    if (cb.cublasSetMathMode) {
-        (void)cb.cublasSetMathMode(cb.handle, CUBLAS_PEDANTIC_MATH);
+    if (!cb.cublasSetMathMode ||
+        cb.cublasSetMathMode(cb.handle, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS) {
+        (void)cb.cublasDestroy_v2(cb.handle);
+        dlclose(h);
+        return false;
     }
 
     cb.loaded = true;
@@ -104,26 +107,10 @@ static void rt_cublas_shutdown(RtState *st) {
 
 static bool rt_cublas_zero_slot(RtState *st, RtSlot *C, char *errbuf, size_t errsz) {
     if (C->nbytes == 0) return true;
-    if (st->cu.cuMemsetD8_v2) {
-        CUresult r = st->cu.cuMemsetD8_v2(C->dev_ptr, 0, C->nbytes);
-        if (r != CUDA_SUCCESS) {
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuMemsetD8_v2 zeroing C failed: %d", r);
-            return false;
-        }
-        return true;
-    }
-    uint8_t zeros[8192];
-    memset(zeros, 0, sizeof(zeros));
-    size_t off = 0;
-    while (off < C->nbytes) {
-        size_t chunk = C->nbytes - off;
-        if (chunk > sizeof(zeros)) chunk = sizeof(zeros);
-        CUresult r = st->cu.cuMemcpyHtoD_v2(C->dev_ptr + (CUdeviceptr)off, zeros, chunk);
-        if (r != CUDA_SUCCESS) {
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuMemcpyHtoD_v2 zeroing C failed: %d", r);
-            return false;
-        }
-        off += chunk;
+    CUresult r = st->cu.cuMemsetD8Async(C->dev_ptr, 0, C->nbytes, st->cu.stream);
+    if (r != CUDA_SUCCESS) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuMemsetD8Async zeroing C failed: %d", r);
+        return false;
     }
     return true;
 }

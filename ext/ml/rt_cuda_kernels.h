@@ -17,8 +17,8 @@ static bool rt_cuda_load_sym(void *h, const char *name, void *dst,
     void *sym = dlsym(h, name);
     if (!sym) {
         if (errbuf && errsz > 0) {
-            snprintf(errbuf, errsz, "dlsym(%s) failed: %s",
-                     name, dlerror() ? dlerror() : "unknown");
+            const char *detail = dlerror();
+            snprintf(errbuf, errsz, "dlsym(%s) failed: %s", name, detail ? detail : "unknown");
         }
         return false;
     }
@@ -78,8 +78,8 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
         st->is_cuda = false;
         if (!require_cuda) return true;
         if (errbuf && errsz > 0) {
-            snprintf(errbuf, errsz, "dlopen(%s) failed: %s",
-                     lib_path, dlerror() ? dlerror() : "unknown");
+            const char *detail = dlerror();
+            snprintf(errbuf, errsz, "dlopen(%s) failed: %s", lib_path, detail ? detail : "unknown");
         }
         return false;
     }
@@ -93,11 +93,16 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     ok = ok && rt_cuda_load_sym(h, "cuDeviceGet", &cu.cuDeviceGet, errbuf, errsz);
     ok = ok && rt_cuda_load_sym(h, "cuDevicePrimaryCtxRetain", &cu.cuDevicePrimaryCtxRetain, errbuf, errsz);
     ok = ok && rt_cuda_load_sym(h, "cuCtxSetCurrent", &cu.cuCtxSetCurrent, errbuf, errsz);
-    ok = ok && rt_cuda_load_sym(h, "cuDevicePrimaryCtxRelease", &cu.cuDevicePrimaryCtxRelease, errbuf, errsz);
+    rt_cuda_load_opt_sym(h, "cuDevicePrimaryCtxRelease_v2", &cu.cuDevicePrimaryCtxRelease);
+    if (!cu.cuDevicePrimaryCtxRelease) {
+        ok = ok && rt_cuda_load_sym(h, "cuDevicePrimaryCtxRelease", &cu.cuDevicePrimaryCtxRelease, errbuf, errsz);
+    }
     ok = ok && rt_cuda_load_sym(h, "cuMemAlloc_v2", &cu.cuMemAlloc_v2, errbuf, errsz);
     ok = ok && rt_cuda_load_sym(h, "cuMemFree_v2", &cu.cuMemFree_v2, errbuf, errsz);
     ok = ok && rt_cuda_load_sym(h, "cuMemcpyHtoD_v2", &cu.cuMemcpyHtoD_v2, errbuf, errsz);
     ok = ok && rt_cuda_load_sym(h, "cuMemcpyDtoH_v2", &cu.cuMemcpyDtoH_v2, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuMemsetD8Async", &cu.cuMemsetD8Async, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuMemsetD32Async", &cu.cuMemsetD32Async, errbuf, errsz);
     ok = ok && rt_cuda_load_sym(h, "cuModuleLoadDataEx", &cu.cuModuleLoadDataEx, errbuf, errsz);
     ok = ok && rt_cuda_load_sym(h, "cuModuleGetFunction", &cu.cuModuleGetFunction, errbuf, errsz);
     ok = ok && rt_cuda_load_sym(h, "cuModuleUnload", &cu.cuModuleUnload, errbuf, errsz);
@@ -115,8 +120,6 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     rt_cuda_load_opt_sym(h, "cuDeviceGetName", &cu.cuDeviceGetName);
     rt_cuda_load_opt_sym(h, "cuDeviceGetAttribute", &cu.cuDeviceGetAttribute);
     rt_cuda_load_opt_sym(h, "cuEventElapsedTime", &cu.cuEventElapsedTime);
-    rt_cuda_load_opt_sym(h, "cuMemsetD8_v2", &cu.cuMemsetD8_v2);
-    rt_cuda_load_opt_sym(h, "cuMemsetD32_v2", &cu.cuMemsetD32_v2);
     rt_cuda_load_opt_sym(h, "cuMemcpyDtoD_v2", &cu.cuMemcpyDtoD_v2);
     rt_cuda_load_opt_sym(h, "cuMemcpyHtoDAsync_v2", &cu.cuMemcpyHtoDAsync_v2);
     rt_cuda_load_opt_sym(h, "cuMemcpyDtoHAsync_v2", &cu.cuMemcpyDtoHAsync_v2);
@@ -202,8 +205,11 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
         return !require_cuda;
     }
 
+    /* Keep this a blocking stream: pageable HtoD uploads/fallback fills use
+     * the legacy default stream, which orders with this stream in both directions. */
     r = cu.cuStreamCreate(&cu.stream, 0);
     if (r != CUDA_SUCCESS) {
+        (void)cu.cuCtxSetCurrent(NULL);
         cu.cuDevicePrimaryCtxRelease(cu.dev);
         dlclose(h);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamCreate failed: %d", r);
@@ -228,11 +234,7 @@ static void rt_cuda_shutdown(RtState *st) {
     if (!st->cu.loaded && !st->cu.dl_handle) return;
 
     if (st->cu.loaded) {
-        if (st->cu.stream && st->cu.cuStreamSynchronize) {
-            if (st->cu.cuStreamSynchronize(st->cu.stream) == CUDA_SUCCESS) {
-                st->cuda_syncs++;
-            }
-        }
+        if (st->cu.stream) (void)rt_cuda_sync(st);
         rt_cublas_shutdown(st);
 
         for (int i = 1; i < RT_MAX_KERNELS; ++i) {
@@ -256,6 +258,7 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.stream = NULL;
         }
         if (st->cu.ctx) {
+            (void)st->cu.cuCtxSetCurrent(NULL);
             st->cu.cuDevicePrimaryCtxRelease(st->cu.dev);
             st->cu.ctx = NULL;
         }
@@ -288,11 +291,7 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
     CUdeviceptr p = 0;
     if (st->cu.cuMemAlloc_v2(&p, alloc) != CUDA_SUCCESS) {
         if (st->cu_pool_len > 0) {
-            if (st->cu.stream && st->cu.cuStreamSynchronize) {
-                if (st->cu.cuStreamSynchronize(st->cu.stream) == CUDA_SUCCESS) {
-                    st->cuda_syncs++;
-                }
-            }
+            if (rt_cuda_sync(st) != CUDA_SUCCESS) return false;
             for (int i = 0; i < st->cu_pool_len; ++i) {
                 if (st->cu_pool[i].dev_ptr) {
                     st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
@@ -319,11 +318,7 @@ static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
         st->cu_pool_len++;
         st->cu_pool_bytes += alloc_bytes;
     } else {
-        if (st->cu.stream && st->cu.cuStreamSynchronize) {
-            if (st->cu.cuStreamSynchronize(st->cu.stream) == CUDA_SUCCESS) {
-                st->cuda_syncs++;
-            }
-        }
+        if (st->cu.stream) (void)rt_cuda_sync(st);
         st->cu.cuMemFree_v2(ptr);
     }
 }
@@ -417,7 +412,8 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
                           int naliases, const RtAlias *aliases,
                           const uint8_t *code, size_t code_len,
                           char *errcode, char *errbuf, size_t errsz) {
-    if (!name || !name[0] || bx == 0 || by == 0 || bz == 0 ||
+    if (!name || !name[0] || strlen(name) >= sizeof(st->kernels[0].name) ||
+        bx == 0 || by == 0 || bz == 0 ||
         naliases < 0 || naliases > RT_MAX_ALIASES) {
         if (errcode) strcpy(errcode, "ERR_INVALID");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid kernel_load args");
@@ -710,9 +706,10 @@ static bool rt_kernel_launch(RtState *st, int kid,
                              uint32_t bx, uint32_t by, uint32_t bz,
                              bool checked, bool sync_after, int nargs,
                              const AlienArg *args, const int *arg_slots,
-                             uint32_t *out_err_flag,
+                             uint32_t *out_err_flag, bool *submitted,
                              char *errcode, char *errbuf, size_t errsz) {
     if (out_err_flag) *out_err_flag = 0;
+    if (submitted) *submitted = false;
 
     if (kid <= 0 || kid >= RT_MAX_KERNELS || !st->kernels[kid].in_use) {
         if (errcode) strcpy(errcode, "ERR_INVALID");
@@ -727,7 +724,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
         return false;
     }
 
-    if (nargs < 0 || (nargs > 0 && !args)) {
+    if (nargs < 0 || nargs > RT_MAX_KERNEL_ARGS || (nargs > 0 && !args)) {
         if (errcode) strcpy(errcode, "ERR_INVALID");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid nargs");
         return false;
@@ -787,16 +784,11 @@ static bool rt_kernel_launch(RtState *st, int kid,
             return false;
         }
 
-        size_t max_params = (size_t)nargs * 2u + 2u;
-        void **params = (void **)calloc(max_params, sizeof(void *));
-        CUdeviceptr *dev_ptrs = (CUdeviceptr *)calloc((size_t)nargs + 1u, sizeof(CUdeviceptr));
-        int64_t *lens = (int64_t *)calloc((size_t)nargs + 1u, sizeof(int64_t));
-        if (!params || !dev_ptrs || !lens) {
-            free(params); free(dev_ptrs); free(lens);
-            if (errcode) strcpy(errcode, "ERR_OOM");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "OOM packing kernel params");
-            return false;
-        }
+        /* The driver copies argument values during cuLaunchKernel, even though
+         * execution is deferred. The protocol already bounds nargs. */
+        void *params[RT_MAX_KERNEL_ARGS * 2 + 1] = {0};
+        CUdeviceptr dev_ptrs[RT_MAX_KERNEL_ARGS];
+        int64_t lens[RT_MAX_KERNEL_ARGS];
 
         size_t p_idx = 0;
         for (int i = 0; i < nargs; ++i) {
@@ -815,11 +807,9 @@ static bool rt_kernel_launch(RtState *st, int kid,
         CUdeviceptr err_dev = 0;
         size_t err_alloc = 0;
         if (checked) {
-            uint32_t zero = 0;
             if (!rt_cuda_alloc_dev(st, sizeof(uint32_t), &err_dev, &err_alloc) ||
-                st->cu.cuMemcpyHtoD_v2(err_dev, &zero, sizeof(uint32_t)) != CUDA_SUCCESS) {
+                st->cu.cuMemsetD32Async(err_dev, 0, 1, st->cu.stream) != CUDA_SUCCESS) {
                 if (err_dev) rt_cuda_free_dev(st, err_dev, err_alloc);
-                free(params); free(dev_ptrs); free(lens);
                 if (errcode) strcpy(errcode, "ERR_CUDA");
                 if (errbuf && errsz > 0) snprintf(errbuf, errsz, "failed to alloc/zero CUDA err_flag");
                 return false;
@@ -832,13 +822,9 @@ static bool rt_kernel_launch(RtState *st, int kid,
         CUresult r = st->cu.cuLaunchKernel(k->cu_fn, gx, gy, gz, bx, by, bz,
                                            0, st->cu.stream, params, NULL);
         if (r == CUDA_SUCCESS) {
+            if (submitted) *submitted = true;
             st->cuda_launches++;
-        }
-        if (r == CUDA_SUCCESS && (checked || sync_after)) {
-            r = st->cu.cuStreamSynchronize(st->cu.stream);
-            if (r == CUDA_SUCCESS) {
-                st->cuda_syncs++;
-            }
+            if (checked || sync_after) r = rt_cuda_sync(st);
         }
 
         uint32_t err_val = 0;
@@ -848,10 +834,6 @@ static bool rt_kernel_launch(RtState *st, int kid,
             }
             rt_cuda_free_dev(st, err_dev, err_alloc);
         }
-
-        free(params);
-        free(dev_ptrs);
-        free(lens);
 
         if (r != CUDA_SUCCESS) {
             if (errcode) strcpy(errcode, "ERR_CUDA");
@@ -912,6 +894,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
         }
     }
 
+    if (submitted) *submitted = true;
     if (out_err_flag) *out_err_flag = atomic_load(&err_flag);
     return true;
 }
