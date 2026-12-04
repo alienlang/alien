@@ -7985,7 +7985,7 @@ func xatSecSinkDefs() any {
 	return alCat("(def sk1 (s i j) (let ((v (slice s i j))) (slice-to-string v)))\n", "(def sk2 (s i j) (let ((v (slice s i j))) (str v)))\n", "(def sk3 (s i j) (let ((v (slice s i j))) (slice-to-symbol v)))\n", "(def sk4 (s i j) (let* ((v (slice s i j)) (w (car i))) (slice-to-string v)))\n", "(def sk5 (s i j) (let ((v (slice s i j)) (w (car i))) (slice-to-string v)))\n", "(def sk6 (s i j) !io (let ((v (slice s i j))) (progn (print \"SIDE-EFFECT\") (slice-to-string v))))\n", "(def sk7 (s i j) (let ((v (slice s i j))) 7))\n", "(def sk8 (s i j) (let ((v (slice s i j))) (if (< i 0) 0 (slice-to-string v))))\n", "(def sk9 (s i j) (let ((v (slice s i j))) (let ((i 5)) (slice-to-string v))))\n", "(def ska (s i j) (let ((v (slice s i j))) (let* ((i 5) (j 6)) (slice-to-string v))))\n", "(def skb (s i j) (let ((v (slice s i j))) (let ((str (lambda (y) 77))) (str v))))\n", "(def skc (s i j) (let ((v (slice s i j))) (list (slice-to-string v) (slice-eq v \"bcd\"))))\n", "(def skd (s i j) (let ((slice-to-string (lambda (y) 78))) (slice-to-string (slice s i j))))\n", "(def ske (s i j) (let ((v (slice s i j))) (let ((v \"other\")) (slice-to-string v))))\n")
 }
 
-// Return 20 parity cases for let-sunk slices ensuring -O2 preserves bounds errors, evaluation order, and shadowing.
+// Return 21 parity cases for let-sunk slices ensuring -O2 preserves bounds errors, evaluation order, and shadowing.
 func xatSecSinkCases() any {
 	return []any{
 		[]any{"sk1-ok", "(sk1 \"abcdef\" 1 4)", "bcd"},
@@ -8007,7 +8007,8 @@ func xatSecSinkCases() any {
 		[]any{"skb-shadow-str", "(skb \"abcdef\" 1 4)", "77"},
 		[]any{"skc-two-uses", "(skc \"abcdef\" 1 4)", "bcd"},
 		[]any{"skd-shadow-consumer", "(skd \"abcdef\" 1 4)", "78"},
-		[]any{"ske-inner-v", "(ske \"abcdef\" 1 4)", "Index out of bounds"},
+		[]any{"ske-inner-v", "(ske \"abcdef\" 1 4)", "Expected slice"},
+		[]any{"ske-outer-oob", "(ske \"abcdef\" 3 1)", "Index out of bounds"},
 	}
 }
 
@@ -11669,7 +11670,7 @@ func xatRunPhase12(cfg any, td any) any {
 	writeFile(lpVbad2, "(def vbad2 ((x i64)) -> i64 (ensures (= result 0)) (/ x 0))\n")
 	writeFile(
 		lpVopt,
-		"(def p12-vopt-fn ((x i64) (y i64)) -> i64 (requires (>= x 0)) (ensures (>= result 0)) (- (+ (+ x 0) y) y))\n",
+		"(def p12-vopt-fn ((x i64) (y i64)) -> i64 (requires (and (>= x 0) (>= y 0))) (ensures (>= result 0)) (+ (if t x 0) (if nil 0 y)))\n",
 	)
 	writeFile(lpEvillaw, "(law add-zero-r (x) (+ x 0) 999)\n")
 	writeFile(lpCap1, "(def f () !fs (xa-write-elf-raw \"/tmp/no\" nil))\n")
