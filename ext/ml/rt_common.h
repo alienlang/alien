@@ -38,11 +38,22 @@
 #define RT_MAX_BLOBS 2048
 #define RT_MAX_KERNELS 512
 #define RT_MAX_POOL 2048
+#define RT_HOST_POOL_MAX 256
+#define RT_HOST_POOL_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
 #define RT_MAX_ALIASES 32
-#define RT_POOL_MAX_THREADS 8
+#define RT_POOL_DEFAULT_THREADS 8
+#define RT_POOL_MAX_THREADS 16
 #define RT_MAX_LINE_BYTES (4 * 1024 * 1024)
 #define RT_MAX_BLOB_READ_BYTES (256ULL * 1024ULL * 1024ULL)
 #define RT_MAX_SLOT_BYTES (16ULL * 1024ULL * 1024ULL * 1024ULL)
+
+static inline void rt_cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
 
 typedef void (*RtPoolTaskFn)(void *ctx, int tid, int nthreads);
 
@@ -51,21 +62,24 @@ typedef struct RtPool RtPool;
 typedef struct {
     RtPool *pool;
     int tid;
+    _Atomic uint64_t target_gen;
+    _Atomic bool sleeping;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
 } RtPoolWorkerArg;
 
 struct RtPool {
     bool initialized;
-    bool shutdown;
-    bool main_waiting;
+    _Atomic bool shutdown;
+    _Atomic bool main_waiting;
     int nthreads;
     int nworkers;
     int job_nthreads;
-    uint64_t job_gen;
+    int expected_done;
     _Atomic int workers_done;
     RtPoolTaskFn fn;
     void *ctx;
     pthread_mutex_t mu;
-    pthread_cond_t cv_work;
     pthread_cond_t cv_done;
     pthread_t threads[RT_POOL_MAX_THREADS];
     RtPoolWorkerArg wargs[RT_POOL_MAX_THREADS];
@@ -106,6 +120,11 @@ typedef void (*AlienKernelFn)(uint32_t bid_x, uint32_t bid_y, uint32_t bid_z,
                               uint32_t gdim_x, uint32_t gdim_y, uint32_t gdim_z,
                               const AlienArg *args, int32_t nargs,
                               _Atomic uint32_t *err_flag);
+
+typedef void (*AlienKernelGridFn)(uint32_t bx_start, uint32_t bx_end,
+                                  uint32_t gdim_x, uint32_t gdim_y, uint32_t gdim_z,
+                                  const AlienArg *args, int32_t nargs,
+                                  _Atomic uint32_t *err_flag);
 
 #include "rt_device_abi.h"
 
@@ -247,6 +266,7 @@ typedef struct {
     RtAlias aliases[RT_MAX_ALIASES];
     void *dl_handle;
     AlienKernelFn cpu_fn;
+    AlienKernelGridFn cpu_grid_fn;
     CUmodule cu_mod;
     CUfunction cu_fn;
     /* Launch ABI arity, or -1 when unknown: the C11 kernel's exported
@@ -263,6 +283,11 @@ typedef struct {
     size_t alloc_bytes;
     CUdeviceptr dev_ptr;
 } CudaPoolEntry;
+
+typedef struct {
+    size_t alloc_bytes;
+    void *ptr;
+} HostPoolEntry;
 
 typedef struct {
     bool is_cuda;
@@ -291,6 +316,9 @@ typedef struct {
     CudaPoolEntry cu_pool[RT_MAX_POOL];
     int cu_pool_len;
     size_t cu_pool_bytes;
+    HostPoolEntry host_pool[RT_HOST_POOL_MAX];
+    int host_pool_len;
+    size_t host_pool_bytes;
     uint64_t cuda_allocs;
     uint64_t cuda_reuses;
     uint64_t cuda_launches;
@@ -770,6 +798,8 @@ static inline void rt_sha256_hex(RtSha256 *c, char out[65]) {
 }
 
 /* Forward declarations shared between modules */
+static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_init,
+                            uint64_t *out_h, char *errbuf, size_t errsz);
 static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h, char *errbuf, size_t errsz);
 static void rt_free_slot_idx(RtState *st, int slot);
 static bool rt_read_file_all(int dirfd, const char *name, uint8_t **out_buf, size_t *out_len);
@@ -780,6 +810,7 @@ static void rt_pool_destroy(RtPool *p);
 static int rt_pool_default_threads(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     int nt = (n > 0) ? (int)n : 1;
+    if (nt > RT_POOL_DEFAULT_THREADS) nt = RT_POOL_DEFAULT_THREADS;
     const char *env = getenv("ALIEN_ML_THREADS");
     if (env && env[0] != '\0') {
         long v = strtol(env, NULL, 10);
@@ -790,6 +821,14 @@ static int rt_pool_default_threads(void) {
     return nt;
 }
 
+#if defined(__SANITIZE_THREAD__)
+#define RT_POOL_WORKER_SPIN_ITERS 0
+#define RT_POOL_MAIN_SPIN_ITERS 0
+#else
+#define RT_POOL_WORKER_SPIN_ITERS 3000
+#define RT_POOL_MAIN_SPIN_ITERS 1500
+#endif
+
 static void *rt_pool_worker_main(void *arg) {
     RtPoolWorkerArg *wa = (RtPoolWorkerArg *)arg;
     RtPool *p = wa->pool;
@@ -797,30 +836,48 @@ static void *rt_pool_worker_main(void *arg) {
     uint64_t my_gen = 0;
 
     for (;;) {
-        pthread_mutex_lock(&p->mu);
-        while (!p->shutdown && p->job_gen == my_gen) {
-            pthread_cond_wait(&p->cv_work, &p->mu);
+        uint64_t gen = atomic_load_explicit(&wa->target_gen, memory_order_acquire);
+        bool stop = atomic_load_explicit(&p->shutdown, memory_order_acquire);
+        if (!stop && gen == my_gen) {
+            for (int spin = 0; spin < RT_POOL_WORKER_SPIN_ITERS; ++spin) {
+                rt_cpu_relax();
+                gen = atomic_load_explicit(&wa->target_gen, memory_order_acquire);
+                stop = atomic_load_explicit(&p->shutdown, memory_order_acquire);
+                if (stop || gen != my_gen) break;
+            }
         }
-        if (p->shutdown) {
-            pthread_mutex_unlock(&p->mu);
-            break;
+        if (!stop && gen == my_gen) {
+            pthread_mutex_lock(&wa->mu);
+            atomic_store_explicit(&wa->sleeping, true, memory_order_seq_cst);
+            while (!atomic_load_explicit(&p->shutdown, memory_order_seq_cst) &&
+                   atomic_load_explicit(&wa->target_gen, memory_order_seq_cst) == my_gen) {
+                pthread_cond_wait(&wa->cv, &wa->mu);
+            }
+            atomic_store_explicit(&wa->sleeping, false, memory_order_seq_cst);
+            gen = atomic_load_explicit(&wa->target_gen, memory_order_acquire);
+            stop = atomic_load_explicit(&p->shutdown, memory_order_acquire);
+            pthread_mutex_unlock(&wa->mu);
         }
-        my_gen = p->job_gen;
+        if (stop) break;
+
+        my_gen = gen;
         RtPoolTaskFn fn = p->fn;
         void *ctx = p->ctx;
         int job_nt = p->job_nthreads;
-        pthread_mutex_unlock(&p->mu);
+        int expect = p->expected_done;
 
         if (tid < job_nt && fn) {
             fn(ctx, tid, job_nt);
         }
 
-        if (atomic_fetch_add_explicit(&p->workers_done, 1, memory_order_acq_rel) + 1 == p->nworkers) {
-            pthread_mutex_lock(&p->mu);
-            if (p->main_waiting) {
-                pthread_cond_signal(&p->cv_done);
+        if (atomic_fetch_add_explicit(&p->workers_done, 1, memory_order_seq_cst) + 1 == expect) {
+            if (atomic_load_explicit(&p->main_waiting, memory_order_seq_cst)) {
+                pthread_mutex_lock(&p->mu);
+                if (atomic_load_explicit(&p->main_waiting, memory_order_relaxed)) {
+                    pthread_cond_signal(&p->cv_done);
+                }
+                pthread_mutex_unlock(&p->mu);
             }
-            pthread_mutex_unlock(&p->mu);
         }
     }
     return NULL;
@@ -829,13 +886,13 @@ static void *rt_pool_worker_main(void *arg) {
 static void rt_pool_init(RtPool *p) {
     if (p->initialized) return;
     p->initialized = true;
-    p->shutdown = false;
-    p->main_waiting = false;
-    p->job_gen = 0;
+    atomic_store_explicit(&p->shutdown, false, memory_order_relaxed);
+    atomic_store_explicit(&p->main_waiting, false, memory_order_relaxed);
+    atomic_store_explicit(&p->workers_done, 0, memory_order_relaxed);
     p->job_nthreads = 1;
+    p->expected_done = 0;
     p->fn = NULL;
     p->ctx = NULL;
-    atomic_store_explicit(&p->workers_done, 0, memory_order_relaxed);
 
     int nt = rt_pool_default_threads();
     if (nt <= 1) {
@@ -849,14 +906,7 @@ static void rt_pool_init(RtPool *p) {
         p->nworkers = 0;
         return;
     }
-    if (pthread_cond_init(&p->cv_work, NULL) != 0) {
-        pthread_mutex_destroy(&p->mu);
-        p->nthreads = 1;
-        p->nworkers = 0;
-        return;
-    }
     if (pthread_cond_init(&p->cv_done, NULL) != 0) {
-        pthread_cond_destroy(&p->cv_work);
         pthread_mutex_destroy(&p->mu);
         p->nthreads = 1;
         p->nworkers = 0;
@@ -865,9 +915,19 @@ static void rt_pool_init(RtPool *p) {
 
     int created = 0;
     for (int t = 1; t < nt; ++t) {
-        p->wargs[t].pool = p;
-        p->wargs[t].tid = t;
-        if (pthread_create(&p->threads[t], NULL, rt_pool_worker_main, &p->wargs[t]) != 0) {
+        RtPoolWorkerArg *wa = &p->wargs[t];
+        wa->pool = p;
+        wa->tid = t;
+        atomic_store_explicit(&wa->target_gen, 0, memory_order_relaxed);
+        atomic_store_explicit(&wa->sleeping, false, memory_order_relaxed);
+        if (pthread_mutex_init(&wa->mu, NULL) != 0) break;
+        if (pthread_cond_init(&wa->cv, NULL) != 0) {
+            pthread_mutex_destroy(&wa->mu);
+            break;
+        }
+        if (pthread_create(&p->threads[t], NULL, rt_pool_worker_main, wa) != 0) {
+            pthread_cond_destroy(&wa->cv);
+            pthread_mutex_destroy(&wa->mu);
             break;
         }
         created++;
@@ -876,7 +936,6 @@ static void rt_pool_init(RtPool *p) {
     p->nthreads = created + 1;
     if (created == 0) {
         pthread_cond_destroy(&p->cv_done);
-        pthread_cond_destroy(&p->cv_work);
         pthread_mutex_destroy(&p->mu);
     }
 }
@@ -900,25 +959,41 @@ static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx) 
         return;
     }
 
-    pthread_mutex_lock(&p->mu);
+    int expect = nt - 1;
     p->fn = fn;
     p->ctx = ctx;
     p->job_nthreads = nt;
-    p->main_waiting = false;
-    atomic_store_explicit(&p->workers_done, 0, memory_order_release);
-    p->job_gen++;
-    pthread_cond_broadcast(&p->cv_work);
-    pthread_mutex_unlock(&p->mu);
+    p->expected_done = expect;
+    atomic_store_explicit(&p->main_waiting, false, memory_order_relaxed);
+    atomic_store_explicit(&p->workers_done, 0, memory_order_relaxed);
+
+    for (int t = 1; t < nt; ++t) {
+        RtPoolWorkerArg *wa = &p->wargs[t];
+        atomic_fetch_add_explicit(&wa->target_gen, 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&wa->sleeping, memory_order_seq_cst)) {
+            pthread_mutex_lock(&wa->mu);
+            pthread_cond_signal(&wa->cv);
+            pthread_mutex_unlock(&wa->mu);
+        }
+    }
 
     fn(ctx, 0, nt);
 
-    if (atomic_load_explicit(&p->workers_done, memory_order_acquire) < p->nworkers) {
+    int done = atomic_load_explicit(&p->workers_done, memory_order_acquire);
+    if (done < expect) {
+        for (int spin = 0; spin < RT_POOL_MAIN_SPIN_ITERS; ++spin) {
+            rt_cpu_relax();
+            done = atomic_load_explicit(&p->workers_done, memory_order_acquire);
+            if (done >= expect) break;
+        }
+    }
+    if (done < expect) {
         pthread_mutex_lock(&p->mu);
-        p->main_waiting = true;
-        while (atomic_load_explicit(&p->workers_done, memory_order_acquire) < p->nworkers) {
+        atomic_store_explicit(&p->main_waiting, true, memory_order_seq_cst);
+        while (atomic_load_explicit(&p->workers_done, memory_order_seq_cst) < expect) {
             pthread_cond_wait(&p->cv_done, &p->mu);
         }
-        p->main_waiting = false;
+        atomic_store_explicit(&p->main_waiting, false, memory_order_relaxed);
         pthread_mutex_unlock(&p->mu);
     }
 }
@@ -926,19 +1001,23 @@ static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx) 
 static void rt_pool_destroy(RtPool *p) {
     if (!p || !p->initialized) return;
     if (p->nworkers > 0) {
-        pthread_mutex_lock(&p->mu);
-        p->shutdown = true;
-        pthread_cond_broadcast(&p->cv_work);
-        pthread_mutex_unlock(&p->mu);
+        atomic_store_explicit(&p->shutdown, true, memory_order_seq_cst);
+        for (int t = 1; t <= p->nworkers; ++t) {
+            RtPoolWorkerArg *wa = &p->wargs[t];
+            pthread_mutex_lock(&wa->mu);
+            pthread_cond_signal(&wa->cv);
+            pthread_mutex_unlock(&wa->mu);
+        }
         for (int t = 1; t <= p->nworkers; ++t) {
             pthread_join(p->threads[t], NULL);
+            pthread_cond_destroy(&p->wargs[t].cv);
+            pthread_mutex_destroy(&p->wargs[t].mu);
         }
         pthread_cond_destroy(&p->cv_done);
-        pthread_cond_destroy(&p->cv_work);
         pthread_mutex_destroy(&p->mu);
     }
     p->initialized = false;
-    p->shutdown = false;
+    atomic_store_explicit(&p->shutdown, false, memory_order_relaxed);
     p->nworkers = 0;
     p->nthreads = 0;
 }
@@ -970,12 +1049,21 @@ static const char ALIEN_KERNEL_PROLOGUE[] =
 "} AlienArg;\n"
 "static inline uint32_t alien_f32_to_u32(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }\n"
 "static inline float alien_u32_to_f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }\n"
+"static inline float alien_exp2f(float x) {\n"
+"    float xc = (x < -127.0f) ? -127.0f : ((x > 128.0f) ? 128.0f : x);\n"
+"    int32_t ki = (int32_t)(xc + 127.5f) - 127;\n"
+"    float f = xc - (float)ki;\n"
+"    float f2 = f * f;\n"
+"    float p = (1.0f + 0.69314718f * f) + f2 * (0.24022651f + 0.05550411f * f) + (f2 * f2) * (0.00961813f + 0.00133336f * f);\n"
+"    uint32_t pow2u = (uint32_t)(ki + 127) << 23;\n"
+"    return p * alien_u32_to_f32(pow2u);\n"
+"}\n"
 "static inline uint64_t alien_f64_to_u64(double x) { uint64_t u; memcpy(&u, &x, 8); return u; }\n"
 "static inline double alien_u64_to_f64(uint64_t u) { double x; memcpy(&x, &u, 8); return x; }\n"
-"static inline float alien_max_nan_f32(float a, float b) { return (isnan(a) || isnan(b)) ? (float)NAN : (a > b ? a : (b > a ? b : ((signbit(a) && !signbit(b)) ? b : a))); }\n"
-"static inline float alien_min_nan_f32(float a, float b) { return (isnan(a) || isnan(b)) ? (float)NAN : (a < b ? a : (b < a ? b : ((signbit(a) && !signbit(b)) ? a : b))); }\n"
-"static inline double alien_max_nan_f64(double a, double b) { return (isnan(a) || isnan(b)) ? (double)NAN : (a > b ? a : (b > a ? b : ((signbit(a) && !signbit(b)) ? b : a))); }\n"
-"static inline double alien_min_nan_f64(double a, double b) { return (isnan(a) || isnan(b)) ? (double)NAN : (a < b ? a : (b < a ? b : ((signbit(a) && !signbit(b)) ? a : b))); }\n"
+"static inline float alien_max_nan_f32(float a, float b) { uint32_t ua = alien_f32_to_u32(a), ub = alien_f32_to_u32(b); float r = (a > b) ? a : ((b > a) ? b : alien_u32_to_f32(ua & ub)); return (a != a || b != b) ? (float)NAN : r; }\n"
+"static inline float alien_min_nan_f32(float a, float b) { uint32_t ua = alien_f32_to_u32(a), ub = alien_f32_to_u32(b); float r = (a < b) ? a : ((b < a) ? b : alien_u32_to_f32(ua | ub)); return (a != a || b != b) ? (float)NAN : r; }\n"
+"static inline double alien_max_nan_f64(double a, double b) { uint64_t ua = alien_f64_to_u64(a), ub = alien_f64_to_u64(b); double r = (a > b) ? a : ((b > a) ? b : alien_u64_to_f64(ua & ub)); return (a != a || b != b) ? (double)NAN : r; }\n"
+"static inline double alien_min_nan_f64(double a, double b) { uint64_t ua = alien_f64_to_u64(a), ub = alien_f64_to_u64(b); double r = (a < b) ? a : ((b < a) ? b : alien_u64_to_f64(ua | ub)); return (a != a || b != b) ? (double)NAN : r; }\n"
 "static inline float alien_atomic_add_f32(float *addr, float val) {\n"
 "    _Atomic uint32_t *ap = (_Atomic uint32_t *)(void *)addr;\n"
 "    uint32_t old_u = atomic_load_explicit(ap, memory_order_relaxed);\n"
