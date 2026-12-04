@@ -1,0 +1,1295 @@
+;;; lib/exp/ml/infer_model.aln -- Unified HuggingFace weight normalization, quantized binding,
+;;; ragged Transformer forward pass, and LoRA overlay for the M9 inference engine.
+;;;
+;;; Provides architecture-agnostic model weight management (Llama/Qwen and GPT-2),
+;;; HuggingFace config.json parsing, quantized weight binding with epoch pinning,
+;;; LoRA adapter binding, deduplicated handle freeing, and a single unified ragged
+;;; forward pass dispatching RMSNorm/LayerNorm and SwiGLU/GELU per architecture.
+
+(module exp.ml.infer_model
+  (import exp.str :as s)
+  (import exp.sjson :as sjson)
+  (import exp.ml.num :as num)
+  (import exp.ml.math_pure :as mp)
+  (import exp.ml.runtime :as rt)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.quant :as quant)
+  (import exp.ml.lora :as lora)
+  (import exp.ml.ckpt :as ckpt)
+  (import exp.ml.hf_llama :as llama)
+  (import exp.ml.hf_gpt2 :as gpt2)
+  (export InferModelConfig make-infermodelconfig infermodelconfig-p
+          infermodelconfig-arch infermodelconfig-n-layers infermodelconfig-n-heads
+          infermodelconfig-n-kv-heads infermodelconfig-d-model infermodelconfig-head-dim
+          infermodelconfig-d-ff infermodelconfig-vocab-size infermodelconfig-max-seq-len
+          infermodelconfig-norm-eps infermodelconfig-rope-theta infermodelconfig-bos-id
+          infermodelconfig-eos-ids infermodelconfig-tie-embeddings
+          ModelWeights make-modelweights modelweights-p
+          modelweights-arch modelweights-cfg modelweights-quant-mode
+          modelweights-fp-handles modelweights-q-weights modelweights-owns-handles
+          LoraAdapterWeights make-loraadapterweights loraadapterweights-p
+          loraadapterweights-lora-cfg loraadapterweights-handles loraadapterweights-owns-handles
+          infer-config-from-llama infer-config-from-gpt2
+          infer-parse-hf-config
+          infer-bind-weights! infer-load-hf-weights!
+          infer-bind-lora! infer-free-weights! infer-free-lora!
+          infer-ragged-forward!)
+
+  ;; Architecture-agnostic model configuration unifying Llama/Qwen and GPT-2 hyperparameters.
+  (struct InferModelConfig
+    (arch sym) (n-layers i64) (n-heads i64) (n-kv-heads i64)
+    (d-model i64) (head-dim i64) (d-ff i64) (vocab-size i64)
+    (max-seq-len i64) (norm-eps f64) (rope-theta f64)
+    (bos-id i64) (eos-ids (list i64)) (tie-embeddings bool))
+
+  ;; Bound model weights with optional quantized projections and runtime handle ownership.
+  (struct ModelWeights
+    (arch sym) (cfg InferModelConfig) (quant-mode sym)
+    (fp-handles (map str i64)) (q-weights (map str quant/QuantWeight))
+    (owns-handles bool))
+
+  ;; Bound LoRA adapter A/B handles with ownership tracking.
+  (struct LoraAdapterWeights
+    (lora-cfg lora/LoraConfig) (handles (map str i64)) (owns-handles bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the element at index idx in a list of i64.
+  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx= idx 0) (car xs) (nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Wraps val in an ok result pair.
+  (def- ok ((val any)) -> (pair sym any)
+    (cons 'ok val))
+
+  ;; Wraps msg in an err result pair.
+  (def- err ((msg str)) -> (pair sym any)
+    (cons 'err msg))
+
+  ;; Returns t iff r is an ok result pair.
+  (def- ok-p ((r (pair sym any))) -> bool
+    (eq (car r) 'ok))
+
+  ;; Safely extracts an integer from a decoded JSON value, returning nil on non-number.
+  (def- json-int ((v any)) -> (? i64)
+    (cond
+      ((null v) nil)
+      ((f64p v) (if (f64= v (f64 (f64->int v))) (f64->int v) nil))
+      ((numberp v) v)
+      (t nil)))
+
+  ;; Safely extracts a float from a decoded JSON value.
+  (def- json-f64 ((v any)) -> (? f64)
+    (cond ((null v) nil) ((f64p v) v) ((numberp v) (f64 v)) (t nil)))
+
+  ;; Safely extracts a boolean from a decoded JSON value.
+  (def- json-bool ((v any)) -> bool
+    (cond ((eq v t) t) ((null v) nil) ((and (numberp v) (not (fx= v 0))) t) (t nil)))
+
+  ;; Safely extracts a string from a decoded JSON value.
+  (def- json-str-val ((v any)) -> (? str)
+    (if (stringp v) v nil))
+
+  ;; Gets a value from a decoded JSON map by key, returning default if absent.
+  (def- jget ((m (map str any)) (k str) (default any)) -> any
+    (map-get-or m k default))
+
+  ;; Collects integer elements from a JSON array into a reversed accumulator.
+  (def- normalize-eos-ids-list ((xs (list any)) (acc (list i64))) -> (? (list i64))
+    (if (null xs)
+      (reverse acc)
+      (let ((i (json-int (car xs))))
+        (if (null i) nil (normalize-eos-ids-list (cdr xs) (cons i acc))))))
+
+  ;; Normalizes scalar-or-array eos_token_id into a list of i64.
+  (def- normalize-eos-ids ((v any)) -> (? (list i64))
+    (cond
+      ((null v) nil)
+      ((f64p v) (let ((i (json-int v))) (if (null i) nil (list i))))
+      ((numberp v) (list v))
+      ((pairp v) (normalize-eos-ids-list v nil))
+      ((vecp v) (normalize-eos-ids-vec v 0 (len v) nil))
+      (t nil)))
+
+  ;; Collects integer elements from a JSON vector into a reversed accumulator.
+  (def- normalize-eos-ids-vec ((v any) (idx i64) (n i64) (acc (list i64))) -> (? (list i64))
+    (if (fx>= idx n) (reverse acc)
+      (let ((i (json-int (at v idx))))
+        (if (null i) nil (normalize-eos-ids-vec v (fx+ idx 1) n (cons i acc))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Config conversion from arch-specific configs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Converts a LlamaConfig into the unified InferModelConfig.
+  (def infer-config-from-llama ((cfg llama/LlamaConfig)) -> InferModelConfig
+    (let* ((nh (llama/llamaconfig-n-heads cfg))
+           (d (llama/llamaconfig-hidden-size cfg))
+           (hd (fx/ d nh)))
+      (make-infermodelconfig
+        'llama (llama/llamaconfig-n-layers cfg) nh
+        (llama/llamaconfig-n-kv-heads cfg) d hd
+        (llama/llamaconfig-intermediate-size cfg) (llama/llamaconfig-vocab-size cfg)
+        (llama/llamaconfig-max-seq-len cfg)
+        (llama/llamaconfig-rms-norm-eps cfg) (llama/llamaconfig-rope-theta cfg)
+        1 (list 2) (llama/llamaconfig-tie-word-embeddings cfg))))
+
+  ;; Converts a Gpt2Config into the unified InferModelConfig.
+  (def infer-config-from-gpt2 ((cfg gpt2/Gpt2Config)) -> InferModelConfig
+    (let* ((nh (gpt2/gpt2config-n-head cfg))
+           (d (gpt2/gpt2config-n-embd cfg))
+           (hd (fx/ d nh)))
+      (make-infermodelconfig
+        'gpt2 (gpt2/gpt2config-n-layer cfg) nh nh d hd
+        (fx* 4 d) (gpt2/gpt2config-vocab-size cfg)
+        (gpt2/gpt2config-n-positions cfg) (gpt2/gpt2config-eps cfg) 0.0
+        50256 (list 50256) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; HuggingFace config.json parsing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses a HuggingFace config.json string into (ok . (arch-sym . InferModelConfig)).
+  (def infer-parse-hf-config ((json-str str)) -> (pair sym any)
+    (let ((jr (sjson/decode json-str)))
+      (if (not (ok-p jr))
+        (err (cat "infer-parse-hf-config: JSON parse error: " (cdr jr)))
+        (let* ((m (cdr jr))
+               (mt (json-str-val (jget m "model_type" nil))))
+          (cond
+            ((null mt) (err "infer-parse-hf-config: missing model_type"))
+            ((or (equal mt "llama") (equal mt "qwen2") (equal mt "qwen3"))
+             (parse-llama-config m mt))
+            ((equal mt "gpt2") (parse-gpt2-config m))
+            (t (err (cat "infer-parse-hf-config: unsupported model_type: " mt))))))))
+
+  ;; Parses Llama/Qwen fields from a decoded JSON config map.
+  (def- parse-llama-config ((m (map str any)) (mt str)) -> (pair sym any)
+    (let* ((nh-raw (json-int (jget m "num_attention_heads" nil)))
+           (nkv-raw (json-int (jget m "num_key_value_heads" nil)))
+           (d-raw (json-int (jget m "hidden_size" nil)))
+           (nl-raw (json-int (jget m "num_hidden_layers" nil)))
+           (inter-raw (json-int (jget m "intermediate_size" nil)))
+           (vocab-raw (json-int (jget m "vocab_size" nil)))
+           (max-pos-raw (json-int (jget m "max_position_embeddings" nil)))
+           (hd-explicit (json-int (jget m "head_dim" nil)))
+           (eps-raw (json-f64 (jget m "rms_norm_eps" 1e-5)))
+           (theta-raw (json-f64 (jget m "rope_theta" 10000.0)))
+           (bos-raw (json-int (jget m "bos_token_id" 1)))
+           (eos-raw (jget m "eos_token_id" nil))
+           (tie-raw (json-bool (jget m "tie_word_embeddings" nil))))
+      (cond
+        ((null nh-raw) (err "infer-parse-hf-config: missing num_attention_heads"))
+        ((null d-raw) (err "infer-parse-hf-config: missing hidden_size"))
+        ((null nl-raw) (err "infer-parse-hf-config: missing num_hidden_layers"))
+        ((null inter-raw) (err "infer-parse-hf-config: missing intermediate_size"))
+        ((null vocab-raw) (err "infer-parse-hf-config: missing vocab_size"))
+        ((fx<= nh-raw 0) (err "infer-parse-hf-config: num_attention_heads must be positive"))
+        ((fx<= d-raw 0) (err "infer-parse-hf-config: hidden_size must be positive"))
+        ((not (fx= (fxmod d-raw nh-raw) 0))
+         (err "infer-parse-hf-config: hidden_size not divisible by num_attention_heads"))
+        (t
+         (let* ((nkv (if (null nkv-raw) nh-raw nkv-raw))
+                (hd (if (null hd-explicit) (fx/ d-raw nh-raw) hd-explicit))
+                (max-pos (if (null max-pos-raw) 2048 max-pos-raw))
+                (eps (if (null eps-raw) 1e-5 eps-raw))
+                (theta (if (null theta-raw) 10000.0 theta-raw))
+                (bos (if (null bos-raw) 1 bos-raw))
+                (eos-ids (let ((eids (normalize-eos-ids eos-raw)))
+                           (if (null eids) (list 2) eids))))
+           (cond
+             ((fx<= nkv 0) (err "infer-parse-hf-config: num_key_value_heads must be positive"))
+             ((not (fx= (fxmod nh-raw nkv) 0))
+              (err "infer-parse-hf-config: n_heads not divisible by n_kv_heads"))
+             ((not (fx= (fxmod hd 2) 0))
+              (err "infer-parse-hf-config: head_dim must be even for RoPE"))
+             (t
+              (ok (cons 'llama
+                        (make-infermodelconfig
+                          'llama nl-raw nh-raw nkv d-raw hd inter-raw vocab-raw
+                          max-pos eps theta bos eos-ids tie-raw))))))))))
+
+  ;; Parses GPT-2 fields from a decoded JSON config map.
+  (def- parse-gpt2-config ((m (map str any))) -> (pair sym any)
+    (let* ((nh-raw (json-int (jget m "n_head" nil)))
+           (d-raw (json-int (jget m "n_embd" nil)))
+           (nl-raw (json-int (jget m "n_layer" nil)))
+           (vocab-raw (json-int (jget m "vocab_size" nil)))
+           (np-raw (json-int (jget m "n_positions" nil)))
+           (nctx-raw (json-int (jget m "n_ctx" nil)))
+           (n-inner-raw (json-int (jget m "n_inner" nil)))
+           (eps-raw (json-f64 (jget m "layer_norm_epsilon" 1e-5)))
+           (bos-raw (json-int (jget m "bos_token_id" 50256)))
+           (eos-raw (jget m "eos_token_id" nil)))
+      (cond
+        ((null nh-raw) (err "infer-parse-hf-config: missing n_head"))
+        ((null d-raw) (err "infer-parse-hf-config: missing n_embd"))
+        ((null nl-raw) (err "infer-parse-hf-config: missing n_layer"))
+        ((null vocab-raw) (err "infer-parse-hf-config: missing vocab_size"))
+        ((fx<= nh-raw 0) (err "infer-parse-hf-config: n_head must be positive"))
+        ((fx<= d-raw 0) (err "infer-parse-hf-config: n_embd must be positive"))
+        ((not (fx= (fxmod d-raw nh-raw) 0))
+         (err "infer-parse-hf-config: n_embd not divisible by n_head"))
+        (t
+         (let* ((np (cond ((not (null np-raw)) np-raw)
+                          ((not (null nctx-raw)) nctx-raw)
+                          (t 1024)))
+                (d-ff (if (null n-inner-raw) (fx* 4 d-raw) n-inner-raw))
+                (hd (fx/ d-raw nh-raw))
+                (eps (if (null eps-raw) 1e-5 eps-raw))
+                (bos (if (null bos-raw) 50256 bos-raw))
+                (eos-ids (let ((eids (normalize-eos-ids eos-raw)))
+                           (if (null eids) (list 50256) eids))))
+           (ok (cons 'gpt2
+                     (make-infermodelconfig
+                       'gpt2 nl-raw nh-raw nh-raw d-raw hd d-ff vocab-raw
+                       np eps 0.0 bos eos-ids nil))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Weight key helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff key is an embedding, lm_head, or norm parameter (never quantized).
+  (def- keep-fp32-key-p ((k str)) -> bool
+    (or (s/ends-with k "embed_tokens.weight")
+        (s/ends-with k "wte.weight")
+        (s/ends-with k "wpe.weight")
+        (equal k "lm_head.weight")
+        (s/ends-with k "norm.weight")
+        (s/ends-with k "ln_1.weight") (s/ends-with k "ln_1.bias")
+        (s/ends-with k "ln_2.weight") (s/ends-with k "ln_2.bias")
+        (s/ends-with k "ln_f.weight") (s/ends-with k "ln_f.bias")
+        (s/ends-with k "layernorm.weight")
+        (s/ends-with k "input_layernorm.weight")
+        (s/ends-with k "post_attention_layernorm.weight")))
+
+  ;; Returns t iff key is a linear projection weight eligible for quantization.
+  (def- linear-weight-key-p ((k str)) -> bool
+    (and (s/ends-with k ".weight") (not (keep-fp32-key-p k))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tensor upload helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the rt handle of an already-resident tensor, or uploads it as f32.
+  (def- ensure-f32-handle! ((sess rt/RtSession) (t ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (if (ten/tensor-is-rt-p t)
+      (ok (ten/tensor-rt-handle t))
+      (let* ((realized (if (ten/tensor-is-pure-p t) t (ten/ml-eval-pure t)))
+             (vals (ten/tensor-to-list realized))
+             (fv (f32-vec-from-list vals)))
+        (rt/rt-upload-f32 sess fv))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; GPT-2 Conv1D normalization
+  ;; ---------------------------------------------------------------------------
+
+  ;; Transposes a 2D tensor [in, out] to [out, in] returning the pure Tensor.
+  (def- transpose-2d ((t ten/Tensor)) -> ten/Tensor
+    (ten/ml-eval-pure (ten/t-contiguous (ten/t-transpose t 0 1))))
+
+  ;; Splits a fused [3*d, in] weight into q/k/v projection weights of [d, in].
+  (def- split-qkv-weight ((w ten/Tensor) (d i64)) -> (list ten/Tensor)
+    (list (ten/ml-eval-pure (ten/t-contiguous (ten/t-slice w 0 0 d)))
+          (ten/ml-eval-pure (ten/t-contiguous (ten/t-slice w 0 d (fx* 2 d))))
+          (ten/ml-eval-pure (ten/t-contiguous (ten/t-slice w 0 (fx* 2 d) (fx* 3 d))))))
+
+  ;; Splits a fused [3*d] bias into q/k/v projection biases of [d].
+  (def- split-qkv-bias ((b ten/Tensor) (d i64)) -> (list ten/Tensor)
+    (list (ten/ml-eval-pure (ten/t-contiguous (ten/t-slice b 0 0 d)))
+          (ten/ml-eval-pure (ten/t-contiguous (ten/t-slice b 0 d (fx* 2 d))))
+          (ten/ml-eval-pure (ten/t-contiguous (ten/t-slice b 0 (fx* 2 d) (fx* 3 d))))))
+
+  ;; Normalizes GPT-2 params: transposes Conv1D weights and splits fused c_attn.
+  (def- normalize-gpt2-params ((params (map str ten/Tensor)) (cfg InferModelConfig)) -> (map str ten/Tensor)
+    (normalize-gpt2-params-loop (map-keys params) params cfg (map)))
+
+  ;; Iterates keys to normalize GPT-2 parameters into canonical key names.
+  (def- normalize-gpt2-params-loop ((ks (list str)) (src (map str ten/Tensor))
+                                    (cfg InferModelConfig) (dst (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks) dst
+      (let* ((k (car ks))
+             (tv (get src k))
+             (d (infermodelconfig-d-model cfg))
+             (d-ff (infermodelconfig-d-ff cfg)))
+        (cond
+          ;; Fused c_attn weight: transpose if Conv1D [in, 3*d], split into q/k/v
+          ((s/ends-with k ".attn.c_attn.weight")
+           (let* ((w (if (fx= (nth-i64 (ten/tensor-shape tv) 0) d) (transpose-2d tv) tv))
+                  (parts (split-qkv-weight w d))
+                  (pfx (sub k 0 (fx- (len k) (len ".attn.c_attn.weight"))))
+                  (d1 (put dst (cat pfx ".self_attn.q_proj.weight") (nth 0 parts)))
+                  (d2 (put d1 (cat pfx ".self_attn.k_proj.weight") (nth 1 parts)))
+                  (d3 (put d2 (cat pfx ".self_attn.v_proj.weight") (nth 2 parts))))
+             (normalize-gpt2-params-loop (cdr ks) src cfg d3)))
+          ;; Fused c_attn bias: split into q/k/v
+          ((s/ends-with k ".attn.c_attn.bias")
+           (let* ((parts (split-qkv-bias tv d))
+                  (pfx (sub k 0 (fx- (len k) (len ".attn.c_attn.bias"))))
+                  (d1 (put dst (cat pfx ".self_attn.q_proj.bias") (nth 0 parts)))
+                  (d2 (put d1 (cat pfx ".self_attn.k_proj.bias") (nth 1 parts)))
+                  (d3 (put d2 (cat pfx ".self_attn.v_proj.bias") (nth 2 parts))))
+             (normalize-gpt2-params-loop (cdr ks) src cfg d3)))
+          ;; c_proj weight -> o_proj
+          ((s/ends-with k ".attn.c_proj.weight")
+           (let* ((w (if (and (fx= (ten/tensor-rank tv) 2)
+                              (fx= (nth-i64 (ten/tensor-shape tv) 0) d)
+                              (fx= (nth-i64 (ten/tensor-shape tv) 1) d))
+                       (transpose-2d tv) tv))
+                  (pfx (sub k 0 (fx- (len k) (len ".attn.c_proj.weight")))))
+             (normalize-gpt2-params-loop (cdr ks) src cfg
+                                         (put dst (cat pfx ".self_attn.o_proj.weight") w))))
+          ((s/ends-with k ".attn.c_proj.bias")
+           (let ((pfx (sub k 0 (fx- (len k) (len ".attn.c_proj.bias")))))
+             (normalize-gpt2-params-loop (cdr ks) src cfg
+                                         (put dst (cat pfx ".self_attn.o_proj.bias") tv))))
+          ;; MLP c_fc -> gate_proj
+          ((s/ends-with k ".mlp.c_fc.weight")
+           (let* ((w (if (and (fx= (ten/tensor-rank tv) 2)
+                              (fx= (nth-i64 (ten/tensor-shape tv) 0) d))
+                      (transpose-2d tv) tv))
+                  (pfx (sub k 0 (fx- (len k) (len ".mlp.c_fc.weight")))))
+             (normalize-gpt2-params-loop (cdr ks) src cfg
+                                         (put dst (cat pfx ".mlp.gate_proj.weight") w))))
+          ((s/ends-with k ".mlp.c_fc.bias")
+           (let ((pfx (sub k 0 (fx- (len k) (len ".mlp.c_fc.bias")))))
+             (normalize-gpt2-params-loop (cdr ks) src cfg
+                                         (put dst (cat pfx ".mlp.gate_proj.bias") tv))))
+          ;; MLP c_proj -> down_proj
+          ((s/ends-with k ".mlp.c_proj.weight")
+           (let* ((w (if (and (fx= (ten/tensor-rank tv) 2)
+                              (fx= (nth-i64 (ten/tensor-shape tv) 0) d-ff))
+                      (transpose-2d tv) tv))
+                  (pfx (sub k 0 (fx- (len k) (len ".mlp.c_proj.weight")))))
+             (normalize-gpt2-params-loop (cdr ks) src cfg
+                                         (put dst (cat pfx ".mlp.down_proj.weight") w))))
+          ((s/ends-with k ".mlp.c_proj.bias")
+           (let ((pfx (sub k 0 (fx- (len k) (len ".mlp.c_proj.bias")))))
+             (normalize-gpt2-params-loop (cdr ks) src cfg
+                                         (put dst (cat pfx ".mlp.down_proj.bias") tv))))
+          ;; Pass through unchanged
+          (t (normalize-gpt2-params-loop (cdr ks) src cfg (put dst k tv)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Weight binding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resolves effective quantization scheme, falling back when K is not group-aligned.
+  (def- resolve-quant-scheme ((quant-mode sym) (k str) (kk i64)) -> sym
+    (cond
+      ((eq quant-mode 'none) 'none)
+      ((keep-fp32-key-p k) 'none)
+      ((not (linear-weight-key-p k)) 'none)
+      ((or (eq quant-mode 'q8_0) (eq quant-mode 'q8_vnni)) quant-mode)
+      ((eq quant-mode 'q4_g32) (if (fx= (fxmod kk 32) 0) 'q4_g32 'q8_0))
+      ((eq quant-mode 'q4_g64) (if (fx= (fxmod kk 64) 0) 'q4_g64 'q8_0))
+      ((eq quant-mode 'q4_g128) (if (fx= (fxmod kk 128) 0) 'q4_g128 'q8_0))
+      (t 'none)))
+
+  ;; Uploads and binds all parameter tensors, optionally quantizing linear projections.
+  (def infer-bind-weights! ((sess rt/RtSession) (cfg InferModelConfig)
+                            (params (map str ten/Tensor)) (quant-mode sym)
+                            (owns-handles bool)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((arch (infermodelconfig-arch cfg))
+           (norm-params (if (eq arch 'gpt2)
+                          (normalize-gpt2-params params cfg)
+                          params)))
+      (bind-weights-loop sess cfg (map-keys norm-params) norm-params quant-mode owns-handles (map) (map))))
+
+  ;; Iterates parameter keys to upload/quantize and collect fp-handles and q-weights.
+  (def- bind-weights-loop ((sess rt/RtSession) (cfg InferModelConfig)
+                           (ks (list str)) (params (map str ten/Tensor))
+                           (quant-mode sym) (owns-handles bool)
+                           (fp-acc (map str i64))
+                           (q-acc (map str quant/QuantWeight))) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (ok (make-modelweights (infermodelconfig-arch cfg) cfg quant-mode fp-acc q-acc owns-handles))
+      (let* ((k (car ks))
+             (t (get params k))
+             (rh (ensure-f32-handle! sess t)))
+        (if (not (ok-p rh)) rh
+          (let* ((h (cdr rh))
+                 (sh (ten/tensor-shape t))
+                 (rank (ten/tensor-rank t)))
+            (if (and (fx= rank 2) (not (eq quant-mode 'none)))
+              (let* ((n (nth-i64 sh 0))
+                     (kk (nth-i64 sh 1))
+                     (qs (resolve-quant-scheme quant-mode k kk)))
+                (if (eq qs 'none)
+                  (bind-weights-keep-fp! sess cfg ks params quant-mode owns-handles fp-acc q-acc k h)
+                  (bind-weights-quant! sess cfg ks params quant-mode owns-handles fp-acc q-acc k h n kk qs)))
+              (bind-weights-keep-fp! sess cfg ks params quant-mode owns-handles fp-acc q-acc k h)))))))
+
+  ;; Keeps handle as fp32, epoch-pins it, and continues the loop.
+  (def- bind-weights-keep-fp! ((sess rt/RtSession) (cfg InferModelConfig)
+                               (ks (list str)) (params (map str ten/Tensor))
+                               (quant-mode sym) (owns-handles bool)
+                               (fp-acc (map str i64)) (q-acc (map str quant/QuantWeight))
+                               (k str) (h i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rk (rt/rt-epoch-keep! sess h)))
+      (if (not (ok-p rk)) rk
+        (bind-weights-loop sess cfg (cdr ks) params quant-mode owns-handles
+                           (put fp-acc k h) q-acc))))
+
+  ;; Quantizes a weight, epoch-pins both handles, and continues the loop.
+  (def- bind-weights-quant! ((sess rt/RtSession) (cfg InferModelConfig)
+                             (ks (list str)) (params (map str ten/Tensor))
+                             (quant-mode sym) (owns-handles bool)
+                             (fp-acc (map str i64)) (q-acc (map str quant/QuantWeight))
+                             (k str) (h i64) (n i64) (kk i64) (qs sym)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rq (quant/quantize-weight! sess qs h n kk)))
+      (if (not (ok-p rq)) rq
+        (let* ((qw (cdr rq))
+               (rkw (rt/rt-epoch-keep! sess (quant/quantweight-w-handle qw)))
+               (rks (rt/rt-epoch-keep! sess (quant/quantweight-s-handle qw)))
+               (rkh (rt/rt-epoch-keep! sess h)))
+          (if (or (not (ok-p rkw)) (not (ok-p rks)) (not (ok-p rkh)))
+            (cond ((not (ok-p rkw)) rkw) ((not (ok-p rks)) rks) (t rkh))
+            (bind-weights-loop sess cfg (cdr ks) params quant-mode owns-handles
+                               (put fp-acc k h) (put q-acc k qw)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; HF weight loading convenience
+  ;; ---------------------------------------------------------------------------
+
+  ;; Loads weights from config.json and safetensors files, returning (ok . ModelWeights).
+  (def infer-load-hf-weights! ((sess rt/RtSession) (config-json-path str)
+                               (safetensors-path str) (quant-mode sym)) -> (pair sym any) (!io !fs !net !try)
+    (let ((cj-raw (xa-try (lambda () (read-file config-json-path)))))
+      (if (not (eq (at cj-raw 0) 'ok))
+        (err (cat "infer-load-hf-weights!: failed to read config.json: " (str (at cj-raw 1))))
+        (let ((cr (infer-parse-hf-config (at cj-raw 1))))
+          (if (not (ok-p cr)) cr
+            (let* ((arch-cfg (cdr cr))
+                   (cfg (cdr arch-cfg))
+                   (lr (ckpt/safetensors-load safetensors-path)))
+              (if (not (ok-p lr)) lr
+                (infer-bind-weights! sess cfg (car (cdr lr)) quant-mode t))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; LoRA adapter binding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Binds LoRA adapter A/B tensors to runtime handles with epoch pinning.
+  (def infer-bind-lora! ((sess rt/RtSession) (lora-cfg lora/LoraConfig)
+                         (adapter-params (map str ten/Tensor))
+                         (owns-handles bool)) -> (pair sym any) (!io !fs !net !try)
+    (bind-lora-loop sess (map-keys adapter-params) adapter-params (map) owns-handles lora-cfg))
+
+  ;; Iterates LoRA adapter keys to upload/keep handles.
+  (def- bind-lora-loop ((sess rt/RtSession) (ks (list str))
+                        (params (map str ten/Tensor)) (acc (map str i64))
+                        (owns-handles bool) (lora-cfg lora/LoraConfig)) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (ok (make-loraadapterweights lora-cfg acc owns-handles))
+      (let* ((k (car ks))
+             (t (get params k))
+             (rh (ensure-f32-handle! sess t)))
+        (if (not (ok-p rh)) rh
+          (let ((rk (rt/rt-epoch-keep! sess (cdr rh))))
+            (if (not (ok-p rk)) rk
+              (bind-lora-loop sess (cdr ks) params (put acc k (cdr rh)) owns-handles lora-cfg)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Deduplicated handle freeing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Collects all unique handle IDs from an fp-handles map into a set.
+  (def- collect-fp-handles ((ks (list str)) (m (map str i64)) (seen (map i64 bool))) -> (map i64 bool)
+    (if (null ks) seen
+      (collect-fp-handles (cdr ks) m (put seen (get m (car ks)) t))))
+
+  ;; Collects all unique quant weight/scale handles into a set.
+  (def- collect-q-handles ((ks (list str)) (m (map str quant/QuantWeight)) (seen (map i64 bool))) -> (map i64 bool)
+    (if (null ks) seen
+      (let* ((qw (get m (car ks)))
+             (s1 (put seen (quant/quantweight-w-handle qw) t))
+             (s2 (put s1 (quant/quantweight-s-handle qw) t)))
+        (collect-q-handles (cdr ks) m s2))))
+
+  ;; Frees each unique handle ID in the list, returning on first error.
+  (def- free-handle-set! ((sess rt/RtSession) (hs (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null hs) (ok t)
+      (let ((r (rt/rt-free sess (car hs))))
+        (if (not (ok-p r)) r (free-handle-set! sess (cdr hs))))))
+
+  ;; Frees all handles owned by ModelWeights, deduplicating tied embed/lm_head aliases.
+  (def infer-free-weights! ((sess rt/RtSession) (mw ModelWeights)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((fp-set (collect-fp-handles (map-keys (modelweights-fp-handles mw))
+                                       (modelweights-fp-handles mw) (map)))
+           (q-set (collect-q-handles (map-keys (modelweights-q-weights mw))
+                                     (modelweights-q-weights mw) (map)))
+           (rq (free-handle-set! sess (map-keys q-set))))
+      (cond
+        ((not (ok-p rq)) rq)
+        ((modelweights-owns-handles mw)
+         (free-handle-set! sess (map-keys fp-set)))
+        (t (ok t)))))
+
+  ;; Frees all handles owned by LoraAdapterWeights, deduplicating.
+  (def infer-free-lora! ((sess rt/RtSession) (lw LoraAdapterWeights)) -> (pair sym any) (!io !fs !net !try)
+    (if (not (loraadapterweights-owns-handles lw)) (ok t)
+      (let ((seen (collect-fp-handles (map-keys (loraadapterweights-handles lw))
+                                      (loraadapterweights-handles lw) (map))))
+        (free-handle-set! sess (map-keys seen)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Weight/config lookup helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Looks up an fp32 handle by key from ModelWeights, returning 0 if absent.
+  (def- mw-h ((mw ModelWeights) (k str)) -> i64
+    (map-get-or (modelweights-fp-handles mw) k 0))
+
+  ;; Looks up a QuantWeight by key from ModelWeights, returning nil if absent.
+  (def- mw-qw ((mw ModelWeights) (k str)) -> (? quant/QuantWeight)
+    (map-get-or (modelweights-q-weights mw) k nil))
+
+  ;; Infers (n . k) dimensions for a known weight key from the model config.
+  (def- infer-weight-dims ((cfg InferModelConfig) (k str)) -> (pair i64 i64)
+    (let* ((d (infermodelconfig-d-model cfg))
+           (hd (infermodelconfig-head-dim cfg))
+           (nkv (infermodelconfig-n-kv-heads cfg))
+           (d-ff (infermodelconfig-d-ff cfg))
+           (v (infermodelconfig-vocab-size cfg))
+           (kv-dim (fx* nkv hd)))
+      (cond
+        ((s/ends-with k "q_proj.weight") (cons d d))
+        ((s/ends-with k "k_proj.weight") (cons kv-dim d))
+        ((s/ends-with k "v_proj.weight") (cons kv-dim d))
+        ((s/ends-with k "o_proj.weight") (cons d d))
+        ((s/ends-with k "gate_proj.weight") (cons d-ff d))
+        ((s/ends-with k "up_proj.weight") (cons d-ff d))
+        ((s/ends-with k "down_proj.weight") (cons d d-ff))
+        ((equal k "lm_head.weight") (cons v d))
+        (t (cons d d)))))
+
+  ;; Performs linear projection y = x @ W^T (+ bias), quantized or fp32.
+  (def- proj! ((sess rt/RtSession) (mw ModelWeights) (x-h i64) (m i64)
+               (w-key str) (bias-key str)) -> (pair sym any) (!io !fs !net !try)
+    (let ((qw (mw-qw mw w-key)))
+      (if (not (null qw))
+        (quant/quant-linear! sess (modelweights-quant-mode mw) x-h m qw (mw-h mw bias-key))
+        (let* ((wh (mw-h mw w-key))
+               (n-k (infer-weight-dims (modelweights-cfg mw) w-key))
+               (n (car n-k))
+               (k (cdr n-k))
+               (ry (rt/rt-gemm sess x-h wh m n k nil t)))
+          (if (not (ok-p ry)) ry
+            (let ((bh (mw-h mw bias-key)))
+              (if (fx= bh 0) ry
+                (let* ((yh (cdr ry))
+                       (ra (rt/rt-ew-binary sess 'add yh bh))
+                       (_fy (rt/rt-free sess yh)))
+                  ra))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RMSNorm and LayerNorm on runtime handles (flattened error handling)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Broadcasts a [m]-element handle to [m*d] by repeating each element d times.
+  (def- broadcast-row! ((sess rt/RtSession) (h i64) (m i64) (d i64)) -> (pair sym any) (!io !fs !net !try)
+    (rt/rt-copy-strided sess h 0 (list m d) (list 1 0) (fx* m d) 0 (list d 1)))
+
+  ;; Applies RMSNorm: y = (x / sqrt(mean(x^2) + eps)) * weight, on [m, d].
+  (def- rmsnorm! ((sess rt/RtSession) (x-h i64) (w-h i64) (m i64) (d i64) (eps f64))
+    -> (pair sym any) (!io !fs !net !try)
+    ;; x^2 -> sum per row -> /d -> +eps -> rsqrt -> broadcast -> *x -> *weight
+    (let ((rx2 (rt/rt-ew-binary sess 'mul x-h x-h)))
+      (if (not (ok-p rx2)) rx2
+        (rmsnorm-step2! sess x-h w-h m d eps (cdr rx2)))))
+
+  ;; Continuation: sum of x^2 per row.
+  (def- rmsnorm-step2! ((sess rt/RtSession) (x-h i64) (w-h i64) (m i64) (d i64) (eps f64) (x2h i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((rsum (rt/rt-reduce-axis sess 'sum x2h m d 1))
+           (_f (rt/rt-free sess x2h)))
+      (if (not (ok-p rsum)) rsum
+        (rmsnorm-step3! sess x-h w-h m d eps (cdr rsum)))))
+
+  ;; Continuation: mean = sum/d, then +eps, rsqrt, broadcast, multiply.
+  (def- rmsnorm-step3! ((sess rt/RtSession) (x-h i64) (w-h i64) (m i64) (d i64) (eps f64) (sumh i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((inv-d-fv (f32-vec-from-list (list (f64/ 1.0 (f64 d)))))
+           (rinvd (rt/rt-upload-f32 sess inv-d-fv)))
+      (if (not (ok-p rinvd))
+        (let ((_f (rt/rt-free sess sumh))) rinvd)
+        (let* ((invdh (cdr rinvd))
+               (rmean (rt/rt-ew-binary sess 'mul sumh invdh))
+               (_fs (rt/rt-free sess sumh))
+               (_fi (rt/rt-free sess invdh)))
+          (if (not (ok-p rmean)) rmean
+            (let* ((meanh (cdr rmean))
+                   (eps-fv (f32-vec-from-list (list eps)))
+                   (reps (rt/rt-upload-f32 sess eps-fv)))
+              (if (not (ok-p reps))
+                (let ((_fm (rt/rt-free sess meanh))) reps)
+                (let* ((epsh (cdr reps))
+                       (radd (rt/rt-ew-binary sess 'add meanh epsh))
+                       (_fm (rt/rt-free sess meanh))
+                       (_fe (rt/rt-free sess epsh)))
+                  (if (not (ok-p radd)) radd
+                    (let* ((addh (cdr radd))
+                           (rrsqrt (rt/rt-ew-unary sess 'rsqrt addh))
+                           (_fa (rt/rt-free sess addh)))
+                      (if (not (ok-p rrsqrt)) rrsqrt
+                        (let* ((rsqrth (cdr rrsqrt))
+                               (rbcast (broadcast-row! sess rsqrth m d))
+                               (_fr (rt/rt-free sess rsqrth)))
+                          (if (not (ok-p rbcast)) rbcast
+                            (let* ((bcasth (cdr rbcast))
+                                   (rnorm (rt/rt-ew-binary sess 'mul x-h bcasth))
+                                   (_fb (rt/rt-free sess bcasth)))
+                              (if (not (ok-p rnorm)) rnorm
+                                (let* ((normh (cdr rnorm))
+                                       (rbw (broadcast-row! sess w-h m d)))
+                                  (if (not (ok-p rbw))
+                                    (let ((_fn (rt/rt-free sess normh))) rbw)
+                                    (let* ((bwh (cdr rbw))
+                                           (rnw (rt/rt-ew-binary sess 'mul normh bwh))
+                                           (_fn (rt/rt-free sess normh))
+                                           (_fbw (rt/rt-free sess bwh)))
+                                      rnw))))))))))))))))))
+
+  ;; Applies LayerNorm: y = ((x - mean) / sqrt(var + eps)) * w + b, on [m, d].
+  (def- layernorm! ((sess rt/RtSession) (x-h i64) (w-h i64) (b-h i64)
+                    (m i64) (d i64) (eps f64)) -> (pair sym any) (!io !fs !net !try)
+    ;; mean per row
+    (let ((rsum (rt/rt-reduce-axis sess 'sum x-h m d 1)))
+      (if (not (ok-p rsum)) rsum
+        (layernorm-step2! sess x-h w-h b-h m d eps (cdr rsum)))))
+
+  ;; Continuation: compute mean, subtract from x.
+  (def- layernorm-step2! ((sess rt/RtSession) (x-h i64) (w-h i64) (b-h i64)
+                          (m i64) (d i64) (eps f64) (sumh i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((inv-d-fv (f32-vec-from-list (list (f64/ 1.0 (f64 d)))))
+           (rinvd (rt/rt-upload-f32 sess inv-d-fv)))
+      (if (not (ok-p rinvd))
+        (let ((_fs (rt/rt-free sess sumh))) rinvd)
+        (let* ((invdh (cdr rinvd))
+               (rmean (rt/rt-ew-binary sess 'mul sumh invdh))
+               (_fs (rt/rt-free sess sumh)))
+          (if (not (ok-p rmean))
+            (let ((_fi (rt/rt-free sess invdh))) rmean)
+            (let* ((meanh (cdr rmean))
+                   (rbm (broadcast-row! sess meanh m d))
+                   (_fm (rt/rt-free sess meanh)))
+              (if (not (ok-p rbm))
+                (let ((_fi (rt/rt-free sess invdh))) rbm)
+                (let* ((bmh (cdr rbm))
+                       (rsub (rt/rt-ew-binary sess 'sub x-h bmh))
+                       (_fbm (rt/rt-free sess bmh)))
+                  (if (not (ok-p rsub))
+                    (let ((_fi (rt/rt-free sess invdh))) rsub)
+                    (layernorm-step3! sess w-h b-h m d eps (cdr rsub) invdh))))))))))
+
+  ;; Continuation: compute variance, normalize, scale+shift.
+  (def- layernorm-step3! ((sess rt/RtSession) (w-h i64) (b-h i64)
+                          (m i64) (d i64) (eps f64) (subh i64) (invdh i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((rsq (rt/rt-ew-binary sess 'mul subh subh)))
+      (if (not (ok-p rsq))
+        (let ((_fi (rt/rt-free sess invdh)) (_fsb (rt/rt-free sess subh))) rsq)
+        (let* ((sqh (cdr rsq))
+               (rvsum (rt/rt-reduce-axis sess 'sum sqh m d 1))
+               (_fsq (rt/rt-free sess sqh)))
+          (if (not (ok-p rvsum))
+            (let ((_fi (rt/rt-free sess invdh)) (_fsb (rt/rt-free sess subh))) rvsum)
+            (let* ((vsumh (cdr rvsum))
+                   (rvar (rt/rt-ew-binary sess 'mul vsumh invdh))
+                   (_fvs (rt/rt-free sess vsumh))
+                   (_fi (rt/rt-free sess invdh)))
+              (if (not (ok-p rvar))
+                (let ((_fsb (rt/rt-free sess subh))) rvar)
+                (let* ((varh (cdr rvar))
+                       (eps-fv (f32-vec-from-list (list eps)))
+                       (reps (rt/rt-upload-f32 sess eps-fv)))
+                  (if (not (ok-p reps))
+                    (let ((_fv (rt/rt-free sess varh)) (_fsb (rt/rt-free sess subh))) reps)
+                    (let* ((epsh (cdr reps))
+                           (rae (rt/rt-ew-binary sess 'add varh epsh))
+                           (_fv (rt/rt-free sess varh))
+                           (_fep (rt/rt-free sess epsh)))
+                      (if (not (ok-p rae))
+                        (let ((_fsb (rt/rt-free sess subh))) rae)
+                        (let* ((aeh (cdr rae))
+                               (rrsq (rt/rt-ew-unary sess 'rsqrt aeh))
+                               (_fae (rt/rt-free sess aeh)))
+                          (if (not (ok-p rrsq))
+                            (let ((_fsb (rt/rt-free sess subh))) rrsq)
+                            (let* ((rsqh (cdr rrsq))
+                                   (rbr (broadcast-row! sess rsqh m d))
+                                   (_frsq (rt/rt-free sess rsqh)))
+                              (if (not (ok-p rbr))
+                                (let ((_fsb (rt/rt-free sess subh))) rbr)
+                                (let* ((brh (cdr rbr))
+                                       (rnorm (rt/rt-ew-binary sess 'mul subh brh))
+                                       (_fsb (rt/rt-free sess subh))
+                                       (_fbr (rt/rt-free sess brh)))
+                                  (if (not (ok-p rnorm)) rnorm
+                                    (let* ((normh (cdr rnorm))
+                                           (rbw2 (broadcast-row! sess w-h m d)))
+                                      (if (not (ok-p rbw2))
+                                        (let ((_fn2 (rt/rt-free sess normh))) rbw2)
+                                        (let* ((bwh2 (cdr rbw2))
+                                               (rnw (rt/rt-ew-binary sess 'mul normh bwh2))
+                                               (_fn2 (rt/rt-free sess normh))
+                                               (_fbw2 (rt/rt-free sess bwh2)))
+                                          (if (not (ok-p rnw)) rnw
+                                            (let* ((nwh (cdr rnw))
+                                                   (rbb (broadcast-row! sess b-h m d)))
+                                              (if (not (ok-p rbb))
+                                                (let ((_fnw (rt/rt-free sess nwh))) rbb)
+                                                (let* ((bbh (cdr rbb))
+                                                       (rab (rt/rt-ew-binary sess 'add nwh bbh))
+                                                       (_fnw (rt/rt-free sess nwh))
+                                                       (_fbb (rt/rt-free sess bbh)))
+                                                  rab))))))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RoPE on runtime handles
+  ;; ---------------------------------------------------------------------------
+
+  ;; Applies RoPE to Q or K tensor handle of shape [total_tokens * n_heads * head_dim].
+  (def- apply-rope! ((sess rt/RtSession) (x-h i64) (pos-ids-h i64)
+                     (total-tokens i64) (n-heads i64) (head-dim i64)
+                     (theta f64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rpi (rt/rt-download-i32 sess pos-ids-h)))
+      (if (not (ok-p rpi)) rpi
+        (let* ((pos-iv (cdr rpi))
+               (half-dim (fx/ head-dim 2))
+               (cs-pair (build-rope-cos-sin pos-iv total-tokens half-dim head-dim theta))
+               (rcos (rt/rt-upload-f32 sess (car cs-pair))))
+          (if (not (ok-p rcos)) rcos
+            (let ((rsin (rt/rt-upload-f32 sess (cdr cs-pair))))
+              (if (not (ok-p rsin))
+                (let ((_fc (rt/rt-free sess (cdr rcos)))) rsin)
+                (let ((rout (apply-rope-rotate! sess x-h (cdr rcos) (cdr rsin)
+                                                total-tokens n-heads head-dim half-dim)))
+                  (let ((_fc (rt/rt-free sess (cdr rcos)))
+                        (_fs (rt/rt-free sess (cdr rsin))))
+                    rout)))))))))
+
+  ;; Builds f32-vecs for cos and sin RoPE tables: [total_tokens * half_dim].
+  (def- build-rope-cos-sin ((pos-iv i32-vec) (total-tokens i64) (half-dim i64)
+                            (head-dim i64) (theta f64)) -> (pair f32-vec f32-vec)
+    (let* ((n (fx* total-tokens half-dim))
+           (cos-fv (build-rope-trig pos-iv total-tokens half-dim head-dim theta t))
+           (sin-fv (build-rope-trig pos-iv total-tokens half-dim head-dim theta nil)))
+      (cons cos-fv sin-fv)))
+
+  ;; Builds either cos (is-cos = t) or sin (is-cos = nil) RoPE table.
+  (def- build-rope-trig ((pos-iv i32-vec) (total-tokens i64) (half-dim i64)
+                         (head-dim i64) (theta f64) (is-cos bool)) -> f32-vec
+    (let* ((n (fx* total-tokens half-dim))
+           ((out !f32-vec) (f32-vec-make n 0.0)))
+      (build-rope-trig-loop pos-iv out 0 total-tokens half-dim head-dim theta is-cos)))
+
+  ;; Fills trig values for each token and dimension pair.
+  (def- build-rope-trig-loop ((pos-iv i32-vec) (out !f32-vec)
+                              (ti i64) (total-tokens i64) (half-dim i64)
+                              (head-dim i64) (theta f64) (is-cos bool)) -> !f32-vec
+    (if (fx>= ti total-tokens) out
+      (let* ((pos (f64 (i32-vec-ref pos-iv ti)))
+             (base-idx (fx* ti half-dim))
+             ((out2 !f32-vec) (build-rope-trig-dim pos out base-idx 0 half-dim head-dim theta is-cos)))
+        (build-rope-trig-loop pos-iv out2 (fx+ ti 1) total-tokens half-dim head-dim theta is-cos))))
+
+  ;; Fills trig values for one token across dimension pairs.
+  (def- build-rope-trig-dim ((pos f64) (out !f32-vec)
+                             (base-idx i64) (di i64) (half-dim i64)
+                             (head-dim i64) (theta f64) (is-cos bool)) -> !f32-vec
+    (if (fx>= di half-dim) out
+      (let* ((freq-exp (f64/ (f64* 2.0 (f64 di)) (f64 head-dim)))
+             (inv-freq (f64/ 1.0 (mp/pow theta freq-exp)))
+             (angle (f64* pos inv-freq))
+             (idx (fx+ base-idx di))
+             (val (if is-cos (mp/cos angle) (mp/sin angle)))
+             ((out2 !f32-vec) (put out idx val)))
+        (build-rope-trig-dim pos out2 base-idx (fx+ di 1) half-dim head-dim theta is-cos))))
+
+  ;; Applies RoPE rotation: downloads, rotates on host, re-uploads.
+  (def- apply-rope-rotate! ((sess rt/RtSession) (x-h i64) (cos-h i64) (sin-h i64)
+                            (total-tokens i64) (n-heads i64) (head-dim i64)
+                            (half-dim i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rx (rt/rt-download-f32 sess x-h)))
+      (if (not (ok-p rx)) rx
+        (let ((rc (rt/rt-download-f32 sess cos-h)))
+          (if (not (ok-p rc)) rc
+            (let ((rs (rt/rt-download-f32 sess sin-h)))
+              (if (not (ok-p rs)) rs
+                (let* ((n (fx* total-tokens (fx* n-heads head-dim)))
+                       ((out !f32-vec) (f32-vec-make n 0.0))
+                       (result (rope-rotate-tokens (cdr rx) (cdr rc) (cdr rs) out
+                                                   0 total-tokens n-heads head-dim half-dim)))
+                  (rt/rt-upload-f32 sess result)))))))))
+
+  ;; Iterates tokens for RoPE rotation.
+  (def- rope-rotate-tokens ((xv f32-vec) (cv f32-vec) (sv f32-vec) (out !f32-vec)
+                            (ti i64) (total-tokens i64) (n-heads i64)
+                            (head-dim i64) (half-dim i64)) -> !f32-vec
+    (if (fx>= ti total-tokens) out
+      (let (((out2 !f32-vec) (rope-rotate-heads xv cv sv out ti 0 n-heads head-dim half-dim)))
+        (rope-rotate-tokens xv cv sv out2 (fx+ ti 1) total-tokens n-heads head-dim half-dim))))
+
+  ;; Iterates heads for one token for RoPE rotation.
+  (def- rope-rotate-heads ((xv f32-vec) (cv f32-vec) (sv f32-vec) (out !f32-vec)
+                           (ti i64) (hi i64) (n-heads i64)
+                           (head-dim i64) (half-dim i64)) -> !f32-vec
+    (if (fx>= hi n-heads) out
+      (let* ((x-base (fx+ (fx* ti (fx* n-heads head-dim)) (fx* hi head-dim)))
+             (cs-base (fx* ti half-dim))
+             ((out2 !f32-vec) (rope-rotate-dims xv cv sv out x-base cs-base 0 half-dim)))
+        (rope-rotate-heads xv cv sv out2 ti (fx+ hi 1) n-heads head-dim half-dim))))
+
+  ;; Applies rotation to one head's dimension pairs.
+  (def- rope-rotate-dims ((xv f32-vec) (cv f32-vec) (sv f32-vec) (out !f32-vec)
+                          (x-base i64) (cs-base i64) (di i64) (half-dim i64)) -> !f32-vec
+    (if (fx>= di half-dim) out
+      (let* ((ei (fx+ x-base (fx* 2 di)))
+             (oi (fx+ ei 1))
+             (ci (fx+ cs-base di))
+             (xe (f32-vec-ref xv ei))
+             (xo (f32-vec-ref xv oi))
+             (c (f32-vec-ref cv ci))
+             (sn (f32-vec-ref sv ci))
+             ((out2 !f32-vec) (put out ei (f64- (f64* xe c) (f64* xo sn))))
+             ((out3 !f32-vec) (put out2 oi (f64+ (f64* xe sn) (f64* xo c)))))
+        (rope-rotate-dims xv cv sv out3 x-base cs-base (fx+ di 1) half-dim))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; SwiGLU and GELU MLP
+  ;; ---------------------------------------------------------------------------
+
+  ;; Applies SwiGLU MLP: down_proj(silu(gate_proj(x)) * up_proj(x)).
+  (def- swiglu-mlp! ((sess rt/RtSession) (mw ModelWeights) (x-h i64) (m i64) (lp str))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((rg (proj! sess mw x-h m (cat lp ".mlp.gate_proj.weight") (cat lp ".mlp.gate_proj.bias"))))
+      (if (not (ok-p rg)) rg
+        (let* ((gh (cdr rg))
+               (rsilu (rt/rt-ew-unary sess 'silu gh))
+               (_fg (rt/rt-free sess gh)))
+          (if (not (ok-p rsilu)) rsilu
+            (let ((ru (proj! sess mw x-h m (cat lp ".mlp.up_proj.weight") (cat lp ".mlp.up_proj.bias"))))
+              (if (not (ok-p ru))
+                (let ((_fs (rt/rt-free sess (cdr rsilu)))) ru)
+                (let* ((uh (cdr ru))
+                       (rmul (rt/rt-ew-binary sess 'mul (cdr rsilu) uh))
+                       (_fsi (rt/rt-free sess (cdr rsilu)))
+                       (_fu (rt/rt-free sess uh)))
+                  (if (not (ok-p rmul)) rmul
+                    (let* ((mulh (cdr rmul))
+                           (rd (proj! sess mw mulh m (cat lp ".mlp.down_proj.weight") (cat lp ".mlp.down_proj.bias")))
+                           (_fmul (rt/rt-free sess mulh)))
+                      rd))))))))))
+
+  ;; Applies tanh-based gelu_new on a runtime handle.
+  (def- gelu-new! ((sess rt/RtSession) (x-h i64)) -> (pair sym any) (!io !fs !net !try)
+    ;; gelu_new(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+    ;; We download, compute on host, re-upload for simplicity and correctness
+    (let ((rx (rt/rt-download-f32 sess x-h)))
+      (if (not (ok-p rx)) rx
+        (let* ((xv (cdr rx))
+               (n (f32-vec-len xv))
+               ((out !f32-vec) (f32-vec-make n 0.0))
+               (result (gelu-new-loop xv out 0 n)))
+          (rt/rt-upload-f32 sess result)))))
+
+  ;; Element-wise gelu_new on host f32-vecs.
+  (def- gelu-new-loop ((xv f32-vec) (out !f32-vec) (i i64) (n i64)) -> !f32-vec
+    (if (fx>= i n) out
+      (let* ((x (f32-vec-ref xv i))
+             (x3 (f64* x (f64* x x)))
+             (inner (f64* 0.7978845608028654 (f64+ x (f64* 0.044715 x3))))
+             (th (let ((e2x (mp/exp (f64* 2.0 inner))))
+                   (f64/ (f64- e2x 1.0) (f64+ e2x 1.0))))
+             (v (f64* 0.5 (f64* x (f64+ 1.0 th))))
+             ((out2 !f32-vec) (put out i v)))
+        (gelu-new-loop xv out2 (fx+ i 1) n))))
+
+  ;; Applies GELU MLP: down_proj(gelu_new(gate_proj(x))).
+  (def- gelu-mlp! ((sess rt/RtSession) (mw ModelWeights) (x-h i64) (m i64) (lp str))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((rfc (proj! sess mw x-h m (cat lp ".mlp.gate_proj.weight") (cat lp ".mlp.gate_proj.bias"))))
+      (if (not (ok-p rfc)) rfc
+        (let* ((fch (cdr rfc))
+               (rgelu (gelu-new! sess fch))
+               (_ffc (rt/rt-free sess fch)))
+          (if (not (ok-p rgelu)) rgelu
+            (let* ((geluh (cdr rgelu))
+                   (rproj (proj! sess mw geluh m (cat lp ".mlp.down_proj.weight") (cat lp ".mlp.down_proj.bias")))
+                   (_fge (rt/rt-free sess geluh)))
+              rproj))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; LoRA delta application
+  ;; ---------------------------------------------------------------------------
+
+  ;; Applies LoRA delta: scale * ((x @ A^T) @ B^T).
+  (def- apply-lora-delta! ((sess rt/RtSession) (x-h i64) (m i64) (k i64)
+                           (a-h i64) (b-h i64)
+                           (rank i64) (out-dim i64) (scale f64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rxa (rt/rt-gemm sess x-h a-h m rank k nil t)))
+      (if (not (ok-p rxa)) rxa
+        (let* ((xah (cdr rxa))
+               (rxab (rt/rt-gemm sess xah b-h m out-dim rank nil t))
+               (_fxa (rt/rt-free sess xah)))
+          (if (not (ok-p rxab)) rxab
+            (let* ((xabh (cdr rxab))
+                   (scale-fv (f32-vec-from-list (list scale)))
+                   (rsc (rt/rt-upload-f32 sess scale-fv)))
+              (if (not (ok-p rsc))
+                (let ((_fx (rt/rt-free sess xabh))) rsc)
+                (let* ((sch (cdr rsc))
+                       (rsmul (rt/rt-ew-binary sess 'mul sch xabh))
+                       (_fx (rt/rt-free sess xabh))
+                       (_fsc (rt/rt-free sess sch)))
+                  rsmul))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Ragged forward pass
+  ;; ---------------------------------------------------------------------------
+
+  ;; Runs one unified ragged Transformer pass returning (ok . logits-per-sequence).
+  (def infer-ragged-forward! ((sess rt/RtSession) (mw ModelWeights)
+                              (k-pools (list i64)) (v-pools (list i64))
+                              (copy-ops-i32 (list i64)) (num-copies i64)
+                              (slot-map-i32 (list i64)) (token-ids (list i64))
+                              (pos-ids (list i64)) (q-lens (list i64))
+                              (seq-lens (list i64)) (block-table-i32 (list i64))
+                              (max-blocks i64)
+                              (adapter-slices (list any))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((cfg (modelweights-cfg mw))
+           (arch (infermodelconfig-arch cfg))
+           (total-tokens (length token-ids))
+           (batch (length q-lens)))
+      (ragged-upload-and-run! sess mw cfg arch total-tokens batch
+                              k-pools v-pools copy-ops-i32 num-copies
+                              slot-map-i32 token-ids pos-ids q-lens seq-lens
+                              block-table-i32 max-blocks adapter-slices)))
+
+  ;; Uploads all inputs and runs the forward pass.
+  (def- ragged-upload-and-run! ((sess rt/RtSession) (mw ModelWeights) (cfg InferModelConfig)
+                                (arch sym) (total-tokens i64) (batch i64)
+                                (k-pools (list i64)) (v-pools (list i64))
+                                (copy-ops-i32 (list i64)) (num-copies i64)
+                                (slot-map-i32 (list i64)) (token-ids (list i64))
+                                (pos-ids (list i64)) (q-lens (list i64)) (seq-lens (list i64))
+                                (block-table-i32 (list i64)) (max-blocks i64)
+                                (adapter-slices (list any))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((d-model (infermodelconfig-d-model cfg))
+           (vocab-size (infermodelconfig-vocab-size cfg))
+           ;; Upload token IDs for embedding gather
+           (rtok (rt/rt-upload-i32 sess (i32-vec-from-list token-ids))))
+      (if (not (ok-p rtok)) rtok
+        (let* ((tok-h (cdr rtok))
+               (embed-key (if (eq arch 'gpt2) "transformer.wte.weight" "model.embed_tokens.weight"))
+               (remb (rt/rt-gather sess (mw-h mw embed-key) tok-h vocab-size d-model))
+               (_ftok (rt/rt-free sess tok-h)))
+          (if (not (ok-p remb)) remb
+            (ragged-after-embed! sess mw cfg arch total-tokens batch
+                                 k-pools v-pools copy-ops-i32 num-copies
+                                 slot-map-i32 pos-ids q-lens seq-lens
+                                 block-table-i32 max-blocks adapter-slices (cdr remb)))))))
+
+  ;; Adds position embeddings (GPT-2) and runs layers.
+  (def- ragged-after-embed! ((sess rt/RtSession) (mw ModelWeights) (cfg InferModelConfig)
+                             (arch sym) (total-tokens i64) (batch i64)
+                             (k-pools (list i64)) (v-pools (list i64))
+                             (copy-ops-i32 (list i64)) (num-copies i64)
+                             (slot-map-i32 (list i64)) (pos-ids (list i64))
+                             (q-lens (list i64)) (seq-lens (list i64))
+                             (block-table-i32 (list i64)) (max-blocks i64)
+                             (adapter-slices (list any)) (x-h i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((d-model (infermodelconfig-d-model cfg))
+           ;; Add position embeddings for GPT-2
+           (rpe (if (eq arch 'gpt2)
+                  (let* ((pos-iv (i32-vec-from-list pos-ids))
+                         (rpt (rt/rt-upload-i32 sess pos-iv)))
+                    (if (not (ok-p rpt)) rpt
+                      (let* ((pt-h (cdr rpt))
+                             (rpe2 (rt/rt-gather sess (mw-h mw "transformer.wpe.weight") pt-h
+                                                 (infermodelconfig-max-seq-len cfg) d-model))
+                             (_fpt (rt/rt-free sess pt-h)))
+                        (if (not (ok-p rpe2)) rpe2
+                          (let* ((pe-h (cdr rpe2))
+                                 (radd (rt/rt-ew-binary sess 'add x-h pe-h))
+                                 (_fpe (rt/rt-free sess pe-h))
+                                 (_fx0 (rt/rt-free sess x-h)))
+                            radd)))))
+                  (ok x-h))))
+      (if (not (ok-p rpe))
+        (let ((_fx (rt/rt-free sess x-h))) rpe)
+        (ragged-run-layers! sess mw cfg arch total-tokens batch
+                            k-pools v-pools copy-ops-i32 num-copies
+                            slot-map-i32 pos-ids q-lens seq-lens
+                            block-table-i32 max-blocks adapter-slices (cdr rpe)))))
+
+  ;; Uploads attention tensors and runs all layers.
+  (def- ragged-run-layers! ((sess rt/RtSession) (mw ModelWeights) (cfg InferModelConfig)
+                            (arch sym) (total-tokens i64) (batch i64)
+                            (k-pools (list i64)) (v-pools (list i64))
+                            (copy-ops-i32 (list i64)) (num-copies i64)
+                            (slot-map-i32 (list i64)) (pos-ids (list i64))
+                            (q-lens (list i64)) (seq-lens (list i64))
+                            (block-table-i32 (list i64)) (max-blocks i64)
+                            (adapter-slices (list any)) (x-h i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((n-layers (infermodelconfig-n-layers cfg))
+           (n-heads (infermodelconfig-n-heads cfg))
+           (n-kv-heads (infermodelconfig-n-kv-heads cfg))
+           (d-model (infermodelconfig-d-model cfg))
+           (head-dim (infermodelconfig-head-dim cfg))
+           (eps (infermodelconfig-norm-eps cfg))
+           (theta (infermodelconfig-rope-theta cfg))
+           (vocab-size (infermodelconfig-vocab-size cfg))
+           (scale (f64/ 1.0 (f64sqrt (f64 head-dim))))
+           ;; Upload persistent attention handles
+           (rpos (rt/rt-upload-i32 sess (i32-vec-from-list pos-ids)))
+           (rql (rt/rt-upload-i32 sess (i32-vec-from-list q-lens)))
+           (rsl (rt/rt-upload-i32 sess (i32-vec-from-list seq-lens)))
+           (rbt (rt/rt-upload-i32 sess (i32-vec-from-list block-table-i32)))
+           (rco (if (fx> (length copy-ops-i32) 0)
+                  (rt/rt-upload-i32 sess (i32-vec-from-list copy-ops-i32))
+                  (ok 0)))
+           (rsm (if (fx> (length slot-map-i32) 0)
+                  (rt/rt-upload-i32 sess (i32-vec-from-list slot-map-i32))
+                  (ok 0))))
+      (if (or (not (ok-p rpos)) (not (ok-p rql)) (not (ok-p rsl))
+              (not (ok-p rbt)) (not (ok-p rco)) (not (ok-p rsm)))
+        (let ((_fx (rt/rt-free sess x-h)))
+          (cond ((not (ok-p rpos)) rpos) ((not (ok-p rql)) rql)
+                ((not (ok-p rsl)) rsl) ((not (ok-p rbt)) rbt)
+                ((not (ok-p rco)) rco) (t rsm)))
+        (let* ((pos-h (cdr rpos)) (ql-h (cdr rql)) (sl-h (cdr rsl))
+               (bt-h (cdr rbt)) (co-h (cdr rco)) (sm-h (cdr rsm))
+               ;; Run all layers
+               (rlay (layer-loop! sess mw x-h pos-h k-pools v-pools
+                                  co-h num-copies sm-h total-tokens batch
+                                  n-heads n-kv-heads d-model head-dim eps theta scale
+                                  arch ql-h sl-h bt-h max-blocks adapter-slices 0 n-layers))
+               ;; Free input handles
+               (_fp (rt/rt-free sess pos-h)) (_fql (rt/rt-free sess ql-h))
+               (_fsl (rt/rt-free sess sl-h)) (_fbt (rt/rt-free sess bt-h))
+               (_fco (if (fx> co-h 0) (rt/rt-free sess co-h) (ok t)))
+               (_fsm (if (fx> sm-h 0) (rt/rt-free sess sm-h) (ok t))))
+          (if (not (ok-p rlay)) rlay
+            (final-logits! sess mw (cdr rlay) total-tokens batch q-lens
+                           d-model vocab-size eps arch))))))
+
+  ;; Runs all transformer layers, threading x-h through each.
+  (def- layer-loop! ((sess rt/RtSession) (mw ModelWeights) (x-h i64) (pos-h i64)
+                     (k-pools (list i64)) (v-pools (list i64))
+                     (co-h i64) (num-copies i64) (sm-h i64)
+                     (total-tokens i64) (batch i64)
+                     (n-heads i64) (n-kv-heads i64) (d-model i64) (head-dim i64)
+                     (eps f64) (theta f64) (scale f64)
+                     (arch sym) (ql-h i64) (sl-h i64) (bt-h i64) (max-blocks i64)
+                     (adapter-slices (list any))
+                     (li i64) (n-layers i64)) -> (pair sym any) (!io !fs !net !try)
+    (if (fx>= li n-layers) (ok x-h)
+      (let ((rl (one-layer! sess mw x-h pos-h (car k-pools) (car v-pools)
+                            co-h num-copies sm-h total-tokens batch
+                            n-heads n-kv-heads d-model head-dim eps theta scale
+                            arch ql-h sl-h bt-h max-blocks adapter-slices li)))
+        (if (not (ok-p rl)) rl
+          (layer-loop! sess mw (cdr rl) pos-h (cdr k-pools) (cdr v-pools)
+                       co-h num-copies sm-h total-tokens batch
+                       n-heads n-kv-heads d-model head-dim eps theta scale
+                       arch ql-h sl-h bt-h max-blocks adapter-slices (fx+ li 1) n-layers)))))
+
+  ;; Runs one transformer layer: norm -> QKV -> RoPE -> KV apply -> paged attn -> o_proj -> res -> norm -> MLP -> res.
+  (def- one-layer! ((sess rt/RtSession) (mw ModelWeights) (x-h i64) (pos-h i64)
+                    (kp-h i64) (vp-h i64) (co-h i64) (num-copies i64) (sm-h i64)
+                    (total-tokens i64) (batch i64)
+                    (n-heads i64) (n-kv-heads i64) (d-model i64) (head-dim i64)
+                    (eps f64) (theta f64) (scale f64)
+                    (arch sym) (ql-h i64) (sl-h i64) (bt-h i64) (max-blocks i64)
+                    (adapter-slices (list any))
+                    (li i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((lp (if (eq arch 'gpt2) (cat "transformer.h." (str li)) (cat "model.layers." (str li))))
+           ;; Pre-attention norm
+           (rnorm1 (if (eq arch 'gpt2)
+                     (layernorm! sess x-h (mw-h mw (cat lp ".ln_1.weight"))
+                                (mw-h mw (cat lp ".ln_1.bias")) total-tokens d-model eps)
+                     (rmsnorm! sess x-h (mw-h mw (cat lp ".input_layernorm.weight"))
+                              total-tokens d-model eps))))
+      (if (not (ok-p rnorm1)) rnorm1
+        (layer-after-norm1! sess mw x-h pos-h kp-h vp-h co-h num-copies sm-h
+                            total-tokens batch n-heads n-kv-heads d-model head-dim
+                            eps theta scale arch ql-h sl-h bt-h max-blocks
+                            adapter-slices lp (cdr rnorm1)))))
+
+  ;; Layer after first norm: Q/K/V projections and attention.
+  (def- layer-after-norm1! ((sess rt/RtSession) (mw ModelWeights) (x-h i64) (pos-h i64)
+                            (kp-h i64) (vp-h i64) (co-h i64) (num-copies i64) (sm-h i64)
+                            (total-tokens i64) (batch i64)
+                            (n-heads i64) (n-kv-heads i64) (d-model i64) (head-dim i64)
+                            (eps f64) (theta f64) (scale f64)
+                            (arch sym) (ql-h i64) (sl-h i64) (bt-h i64) (max-blocks i64)
+                            (adapter-slices (list any)) (lp str) (h1-h i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((rq (proj! sess mw h1-h total-tokens (cat lp ".self_attn.q_proj.weight") (cat lp ".self_attn.q_proj.bias")))
+           (rk (proj! sess mw h1-h total-tokens (cat lp ".self_attn.k_proj.weight") (cat lp ".self_attn.k_proj.bias")))
+           (rv (proj! sess mw h1-h total-tokens (cat lp ".self_attn.v_proj.weight") (cat lp ".self_attn.v_proj.bias")))
+           (_fh1 (rt/rt-free sess h1-h)))
+      (if (or (not (ok-p rq)) (not (ok-p rk)) (not (ok-p rv)))
+        (cond ((not (ok-p rq)) rq) ((not (ok-p rk)) rk) (t rv))
+        (layer-after-qkv! sess mw x-h pos-h kp-h vp-h co-h num-copies sm-h
+                           total-tokens batch n-heads n-kv-heads d-model head-dim
+                           eps theta scale arch ql-h sl-h bt-h max-blocks
+                           adapter-slices lp (cdr rq) (cdr rk) (cdr rv)))))
+
+  ;; Layer after Q/K/V: RoPE, KV apply, paged attention, output projection, MLP.
+  (def- layer-after-qkv! ((sess rt/RtSession) (mw ModelWeights) (x-h i64) (pos-h i64)
+                           (kp-h i64) (vp-h i64) (co-h i64) (num-copies i64) (sm-h i64)
+                           (total-tokens i64) (batch i64)
+                           (n-heads i64) (n-kv-heads i64) (d-model i64) (head-dim i64)
+                           (eps f64) (theta f64) (scale f64)
+                           (arch sym) (ql-h i64) (sl-h i64) (bt-h i64) (max-blocks i64)
+                           (adapter-slices (list any)) (lp str)
+                           (q-h i64) (k-h i64) (v-h i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* (
+           ;; RoPE for Llama
+           (rqr (if (eq arch 'llama)
+                  (apply-rope! sess q-h pos-h total-tokens n-heads head-dim theta)
+                  (ok q-h)))
+           (rkr (if (eq arch 'llama)
+                  (apply-rope! sess k-h pos-h total-tokens n-kv-heads head-dim theta)
+                  (ok k-h))))
+      (if (or (not (ok-p rqr)) (not (ok-p rkr)))
+        (let ((_fq (rt/rt-free sess q-h)) (_fk (rt/rt-free sess k-h)) (_fv (rt/rt-free sess v-h)))
+          (if (not (ok-p rqr)) rqr rkr))
+        (let* ((qr-h (cdr rqr))
+               (kr-h (cdr rkr))
+               (_fq0 (if (and (eq arch 'llama) (not (fx= qr-h q-h))) (rt/rt-free sess q-h) (ok t)))
+               (_fk0 (if (and (eq arch 'llama) (not (fx= kr-h k-h))) (rt/rt-free sess k-h) (ok t)))
+               ;; KV pool apply
+               (rkva (rt/rt-kv-pool-apply! sess kp-h vp-h co-h num-copies kr-h v-h sm-h total-tokens))
+               (_fkr (rt/rt-free sess kr-h))
+               (_fvr (rt/rt-free sess v-h)))
+          (if (not (ok-p rkva))
+            (let ((_fqr (rt/rt-free sess qr-h))) rkva)
+            ;; Paged attention
+            (let* ((rpa (rt/rt-paged-attn! sess qr-h kp-h vp-h bt-h ql-h sl-h
+                                           batch n-heads n-kv-heads max-blocks t scale))
+                   (_fqr (rt/rt-free sess qr-h)))
+              (if (not (ok-p rpa)) rpa
+                (layer-after-attn! sess mw x-h total-tokens d-model eps arch lp
+                                   adapter-slices (cdr rpa)))))))))
+
+  ;; Layer after attention: output projection, residual, norm, MLP, residual.
+  (def- layer-after-attn! ((sess rt/RtSession) (mw ModelWeights) (x-h i64)
+                           (total-tokens i64) (d-model i64) (eps f64)
+                           (arch sym) (lp str) (adapter-slices (list any)) (attn-h i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((ro (proj! sess mw attn-h total-tokens (cat lp ".self_attn.o_proj.weight") (cat lp ".self_attn.o_proj.bias")))
+           (_fa (rt/rt-free sess attn-h)))
+      (if (not (ok-p ro)) ro
+        (let* ((oh (cdr ro))
+               (rx1 (rt/rt-ew-binary sess 'add x-h oh))
+               (_fo (rt/rt-free sess oh)))
+          (if (not (ok-p rx1)) rx1
+            (let* ((x1-h (cdr rx1))
+                   ;; Post-attention norm
+                   (rnorm2 (if (eq arch 'gpt2)
+                             (layernorm! sess x1-h (mw-h mw (cat lp ".ln_2.weight"))
+                                        (mw-h mw (cat lp ".ln_2.bias")) total-tokens d-model eps)
+                             (rmsnorm! sess x1-h (mw-h mw (cat lp ".post_attention_layernorm.weight"))
+                                      total-tokens d-model eps))))
+              (if (not (ok-p rnorm2))
+                (let ((_fx1 (rt/rt-free sess x1-h))) rnorm2)
+                (let* ((h2-h (cdr rnorm2))
+                       ;; MLP
+                       (rmlp (if (eq arch 'gpt2)
+                               (gelu-mlp! sess mw h2-h total-tokens lp)
+                               (swiglu-mlp! sess mw h2-h total-tokens lp)))
+                       (_fh2 (rt/rt-free sess h2-h)))
+                  (if (not (ok-p rmlp))
+                    (let ((_fx1 (rt/rt-free sess x1-h))) rmlp)
+                    (let* ((mlp-h (cdr rmlp))
+                           (rx2 (rt/rt-ew-binary sess 'add x1-h mlp-h))
+                           (_fx1 (rt/rt-free sess x1-h))
+                           (_fmlp (rt/rt-free sess mlp-h)))
+                      rx2))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Final logits extraction (last token per sequence only)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes q_offsets[b] = sum of q_lens[0..b-1] for each sequence in the batch.
+  (def- compute-q-offsets ((q-lens (list i64)) (acc i64) (out (list i64))) -> (list i64)
+    (if (null q-lens) (reverse out)
+      (compute-q-offsets (cdr q-lens) (fx+ acc (car q-lens)) (cons acc out))))
+
+  ;; Computes last token position indices: q_offsets[b] + q_lens[b] - 1.
+  (def- compute-last-positions ((offsets (list i64)) (q-lens (list i64)) (acc (list i64))) -> (list i64)
+    (if (null offsets) (reverse acc)
+      (compute-last-positions (cdr offsets) (cdr q-lens)
+                              (cons (fx+ (car offsets) (fx- (car q-lens) 1)) acc))))
+
+  ;; Extracts last token positions and gathers their hidden states for lm_head projection.
+  (def- final-logits! ((sess rt/RtSession) (mw ModelWeights) (h-h i64)
+                       (total-tokens i64) (batch i64) (q-lens (list i64))
+                       (d-model i64) (vocab-size i64) (eps f64) (arch sym))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((rnorm (if (eq arch 'gpt2)
+                    (layernorm! sess h-h (mw-h mw "transformer.ln_f.weight")
+                               (mw-h mw "transformer.ln_f.bias") total-tokens d-model eps)
+                    (rmsnorm! sess h-h (mw-h mw "model.norm.weight") total-tokens d-model eps)))
+           (_fh (rt/rt-free sess h-h)))
+      (if (not (ok-p rnorm)) rnorm
+        (let* ((norm-h (cdr rnorm))
+               (q-offsets (compute-q-offsets q-lens 0 nil))
+               (last-positions (compute-last-positions q-offsets q-lens nil))
+               (rlast (gather-rows! sess norm-h last-positions d-model))
+               (_fn (rt/rt-free sess norm-h)))
+          (if (not (ok-p rlast)) rlast
+            (let* ((last-h (cdr rlast))
+                   (lm-key (if (eq arch 'gpt2) "transformer.wte.weight" "lm_head.weight"))
+                   (lm-h (mw-h mw lm-key))
+                   (lm-h2 (if (fx= lm-h 0) (mw-h mw "model.embed_tokens.weight") lm-h))
+                   (rlogits (rt/rt-gemm sess last-h lm-h2 batch vocab-size d-model nil t))
+                   (_fl (rt/rt-free sess last-h)))
+              (if (not (ok-p rlogits)) rlogits
+                (let* ((rdl (rt/rt-download-f32 sess (cdr rlogits)))
+                       (_flog (rt/rt-free sess (cdr rlogits))))
+                  (if (not (ok-p rdl)) rdl
+                    (ok (partition-logits (cdr rdl) batch vocab-size 0 nil)))))))))))
+
+  ;; Gathers specific rows from a [total_tokens, d_model] hidden state handle.
+  (def- gather-rows! ((sess rt/RtSession) (h-h i64) (positions (list i64)) (d-model i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((rdh (rt/rt-download-f32 sess h-h)))
+      (if (not (ok-p rdh)) rdh
+        (let* ((all-fv (cdr rdh))
+               (n-pos (length positions))
+               ((out-fv !f32-vec) (f32-vec-make (fx* n-pos d-model) 0.0))
+               (filled (gather-rows-loop all-fv out-fv positions d-model 0)))
+          (rt/rt-upload-f32 sess filled)))))
+
+  ;; Copies selected rows from src f32-vec into dst f32-vec.
+  (def- gather-rows-loop ((src f32-vec) (dst !f32-vec) (positions (list i64))
+                          (d-model i64) (out-row i64)) -> !f32-vec
+    (if (null positions) dst
+      (let (((dst2 !f32-vec) (copy-row-elems src dst (fx* (car positions) d-model) (fx* out-row d-model) 0 d-model)))
+        (gather-rows-loop src dst2 (cdr positions) d-model (fx+ out-row 1)))))
+
+  ;; Copies d-model elements from src to dst at given offsets.
+  (def- copy-row-elems ((src f32-vec) (dst !f32-vec) (so i64) (do2 i64) (i i64) (d i64)) -> !f32-vec
+    (if (fx>= i d) dst
+      (let (((dst2 !f32-vec) (put dst (fx+ do2 i) (f32-vec-ref src (fx+ so i)))))
+        (copy-row-elems src dst2 so do2 (fx+ i 1) d))))
+
+  ;; Partitions a flat f32-vec of [batch * vocab_size] into a list of lists of f64.
+  (def- partition-logits ((fv f32-vec) (batch i64) (vocab-size i64)
+                         (bi i64) (acc (list (list f64)))) -> (list (list f64))
+    (if (fx>= bi batch) (reverse acc)
+      (partition-logits fv batch vocab-size (fx+ bi 1)
+                        (cons (extract-row-f64 fv (fx* bi vocab-size) 0 vocab-size nil) acc))))
+
+  ;; Extracts one row of f64 values from an f32-vec.
+  (def- extract-row-f64 ((fv f32-vec) (off i64) (i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc)
+      (extract-row-f64 fv off (fx+ i 1) n (cons (f32-vec-ref fv (fx+ off i)) acc)))))
