@@ -560,31 +560,17 @@ pub fn xaf_scan_trivia_loop(src: String, i: i64, n: i64, nls: i64, ls: i64, acc:
     }
 }
 
-/// Attach a complete node, carrying leaf trivia directly instead of copying the parent frame.
-pub fn xaf_attach_node(src: String, node: Val, end_pos: i64, fstk: Val, qstk: Val, pending_triv: Val) -> Val {
-    if (pairp(qstk) && pairp(head(qstk))) {
-        let qf = head(head(qstk));
-        let qrem = tail(head(qstk));
-        let qtriv = al_at(qf, 0);
-        let qstr = al_at(qf, 1);
-        let qstart = al_at(qf, 2);
-        let qcol = al_at(qf, 3);
-        let it_triv = al_at(qf, 4);
-        let inner_it = xaf_mk_item(it_triv, node, "");
-        let qnode = vec![sym("quote"), qstr, inner_it, qstart, end_pos, qcol];
-        xaf_attach_node(src, qnode, end_pos, fstk, cons(qrem, tail(qstk)), pending_triv)
-    } else {
+/// Wrap pending quote prefixes inside-out, scanning for trailing comments only on the complete item.
+// local
+fn xaf_attach_node(src: String, node: Vec<Val>, end_pos: i64, quotes: Vec<Vec<Val>>, triv: Vec<(Val, Val)>) -> Val {
+    if quotes.is_none() {
         let (eol, nxt) = xaf_scan_eol_cmt(src, end_pos, src.len());
-        let fr = head(fstk);
-        let ds = al_at(fr, 5);
-        if (ds == 2) {
-            (None, "Expected ')' after dotted pair tail", fstk, qstk)
-        } else {
-            let item = xaf_mk_item(pending_triv, node, eol);
-            let nds = (if (ds == 1) { 2 } else { ds });
-            let nfr = vec![al_at(fr, 0), cons(item, al_at(fr, 1)), al_at(fr, 2), al_at(fr, 3), None, nds];
-            (true, nxt, cons(nfr, tail(fstk)), qstk)
-        }
+        (nxt, xaf_mk_item(triv, node, eol))
+    } else {
+        let q = head(quotes);
+        let inner = xaf_mk_item(triv, node, "");
+        let wrapped = vec![sym("quote"), al_at(q, 0), inner, al_at(q, 1), end_pos, al_at(q, 2)];
+        xaf_attach_node(src, wrapped, end_pos, tail(quotes), al_at(q, 3))
     }
 }
 
@@ -618,189 +604,100 @@ pub fn xaf_merge_dot_tail(dot_it: Val, tail_it: Val) -> Val {
     xaf_mk_item(xaf_append(xaf_item_triv(dot_it), xaf_append(extra, xaf_item_triv(tail_it))), xaf_item_node(tail_it), xaf_item_eol(tail_it))
 }
 
-/// Finalize a closed list's reversed items into either a proper list or a dotted pair.
-pub fn xaf_close_list_items(ritems: Val) -> Val {
-    if al_truthy(xaf_dot_penult_p(ritems)) {
-        (true, reverse(tail(tail(ritems))), xaf_merge_dot_tail(head(tail(ritems)), head(ritems)))
-    } else {
-        (true, reverse(ritems), None)
-    }
+/// Attach a completed item to the current list, then advance without rebuilding a frame.
+// local
+fn xaf_parse_add_node(src: String, end_pos: i64, n: i64, ls: i64, frames: Vec<Vec<Val>>, quotes: Vec<Vec<Val>>, triv: Vec<(Val, Val)>, ritems: Vec<Vec<Val>>, node: Vec<Val>) -> Val {
+    let (next, item) = xaf_attach_node(src, node, end_pos, quotes, triv);
+    xaf_parse_loop(src, next, n, ls, frames, None, cons(item, ritems))
 }
 
-/// Explicit-stack CST parser mirroring parse-lisp while preserving spans, comments, and blanks.
-pub fn xaf_parse_loop(src: String, i: i64, n: i64, ls: i64, fstk: Val, qstk: Val) -> Val {
+/// Save only suspended parents on the stack. The current items and quotes stay in the loop arguments.
+// local
+fn xaf_parse_loop(src: String, i: i64, n: i64, ls: i64, frames: Vec<Vec<Val>>, quotes: Vec<Vec<Val>>, ritems: Vec<Vec<Val>>) -> Val {
     let (triv, p, ls1) = xaf_scan_trivia_loop(src, i, n, 0, ls, None);
     if (p >= n) {
-        if ((!tail(fstk).is_none()) || (pairp(qstk) && pairp(head(qstk)))) {
+        if (pairp(frames) || pairp(quotes)) {
             (None, "Unclosed '(' or '#(' or dangling quote", None)
         } else {
-            let top = head(fstk);
-            (true, reverse(al_at(top, 1)), triv)
+            (true, reverse(ritems), triv)
         }
     } else {
         let c = al_at(src, p);
         if ((c == 39) || (c == 96) || (c == 44)) {
-            let is_spl = ((c == 44) && ((al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 64)));
-            let qstr = (if (c == 39) { "'" } else { (if (c == 96) { "`" } else { (if al_truthy(is_spl) { ",@" } else { "," }) }) });
-            let nxt_p = (if al_truthy(is_spl) { al_wrap((p + 2)) } else { al_wrap((p + 1)) });
-            let col = al_wrap((p - ls1));
-            let fr = head(fstk);
-            let has_q = (pairp(qstk) && pairp(head(qstk)));
-            let nq_top = if al_truthy(has_q) {
-                {
-                    let qf = head(head(qstk));
-                    let qf2 = vec![al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv];
-                    let qframe = vec![None, qstr, p, col, None];
-                    cons(qframe, cons(qf2, tail(head(qstk))))
-                }
-            } else {
-                cons(vec![triv, qstr, p, col, None], head(qstk))
-            };
-            let nfr = if al_truthy(has_q) {
-                fr
-            } else {
-                vec![al_at(fr, 0), al_at(fr, 1), al_at(fr, 2), al_at(fr, 3), triv, al_at(fr, 5)]
-            };
-            xaf_parse_loop(src, nxt_p, n, ls1, (if al_truthy(has_q) { fstk } else { cons(nfr, tail(fstk)) }), cons(nq_top, tail(qstk)))
-        } else if ((c == 35) && (al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 40)) {
-            let col = al_wrap((p - ls1));
-            let fr = head(fstk);
-            let has_q = (pairp(qstk) && pairp(head(qstk)));
-            let nqstk = if al_truthy(has_q) {
-                {
-                    let qf = head(head(qstk));
-                    let qf2 = vec![al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv];
-                    cons(None, cons(cons(qf2, tail(head(qstk))), tail(qstk)))
-                }
-            } else {
-                cons(None, qstk)
-            };
-            let nfr = if al_truthy(has_q) {
-                fr
-            } else {
-                vec![al_at(fr, 0), al_at(fr, 1), al_at(fr, 2), al_at(fr, 3), triv, al_at(fr, 5)]
-            };
-            let child = vec![sym("vec"), None, p, col, None, 0];
-            xaf_parse_loop(src, al_wrap((p + 2)), n, ls1, cons(child, cons(nfr, tail(fstk))), nqstk)
-        } else if (c == 40) {
-            let col = al_wrap((p - ls1));
-            let fr = head(fstk);
-            let has_q = (pairp(qstk) && pairp(head(qstk)));
-            let nqstk = if al_truthy(has_q) {
-                {
-                    let qf = head(head(qstk));
-                    let qf2 = vec![al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv];
-                    cons(None, cons(cons(qf2, tail(head(qstk))), tail(qstk)))
-                }
-            } else {
-                cons(None, qstk)
-            };
-            let nfr = if al_truthy(has_q) {
-                fr
-            } else {
-                vec![al_at(fr, 0), al_at(fr, 1), al_at(fr, 2), al_at(fr, 3), triv, al_at(fr, 5)]
-            };
-            let child = vec![sym("list"), None, p, col, None, 0];
-            xaf_parse_loop(src, al_wrap((p + 1)), n, ls1, cons(child, cons(nfr, tail(fstk))), nqstk)
+            let splice = ((c == 44) && ((al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 64)));
+            let qstr = (if (c == 39) { "'" } else { (if (c == 96) { "`" } else { (if al_truthy(splice) { ",@" } else { "," }) }) });
+            let next = al_wrap((p + (if al_truthy(splice) { 2 } else { 1 })));
+            xaf_parse_loop(src, next, n, ls1, frames, cons(vec![qstr, p, al_wrap((p - ls1)), triv], quotes), ritems)
+        } else if ((c == 40) || ((c == 35) && (al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 40))) {
+            let fr = vec![
+                (if (c == 40) { sym("list") } else { sym("vec") }),
+                p,
+                al_wrap((p - ls1)),
+                ritems,
+                quotes,
+                triv
+            ];
+            xaf_parse_loop(src, al_wrap((p + (if (c == 40) { 1 } else { 2 }))), n, ls1, cons(fr, frames), None, None)
         } else if (c == 41) {
-            if (tail(fstk).is_none() || (pairp(qstk) && pairp(head(qstk)))) {
+            if (frames.is_none() || pairp(quotes)) {
                 (None, "Unexpected ')'", None)
             } else {
-                let fr = head(fstk);
-                let fk = al_at(fr, 0);
-                let ritems = al_at(fr, 1);
-                let st = al_at(fr, 2);
-                let col = al_at(fr, 3);
-                let end_p = al_wrap((p + 1));
-                if al_eq(fk, sym("vec")) {
-                    if al_truthy(xaf_dot_penult_p(ritems)) {
-                        (None, "Dotted pair syntax not allowed inside vector literal", None)
-                    } else {
-                        let nd = vec![sym("vec"), reverse(ritems), triv, st, end_p, col];
-                        let (ok, nxt, nf, nq) = xaf_attach_node(src, nd, end_p, tail(fstk), tail(qstk), al_at(head(tail(fstk)), 4));
-                        if ok.is_none() {
-                            (None, nxt, None)
-                        } else {
-                            xaf_parse_loop(src, nxt, n, ls1, nf, nq)
-                        }
-                    }
+                let fr = head(frames);
+                let kind = al_at(fr, 0);
+                let start = al_at(fr, 1);
+                let col = al_at(fr, 2);
+                let end_pos = al_wrap((p + 1));
+                let dotted = xaf_dot_penult_p(ritems);
+                if (al_truthy(dotted) && al_eq(kind, sym("vec"))) {
+                    (None, "Dotted pair syntax not allowed inside vector literal", None)
                 } else {
-                    let (ok, items, tail_it) = xaf_close_list_items(ritems);
-                    if ok.is_none() {
-                        (None, items, None)
+                    let node = if al_truthy(dotted) {
+                        vec![
+                            sym("dot"),
+                            reverse(tail(tail(ritems))),
+                            xaf_merge_dot_tail(head(tail(ritems)), head(ritems)),
+                            triv,
+                            start,
+                            end_pos,
+                            col
+                        ]
                     } else {
-                        let nd = if al_truthy(tail_it) {
-                            vec![sym("dot"), items, tail_it, triv, st, end_p, col]
-                        } else {
-                            vec![sym("list"), items, triv, st, end_p, col]
-                        };
-                        let (ok2, nxt, nf, nq) = xaf_attach_node(src, nd, end_p, tail(fstk), tail(qstk), al_at(head(tail(fstk)), 4));
-                        if ok2.is_none() {
-                            (None, nxt, None)
-                        } else {
-                            xaf_parse_loop(src, nxt, n, ls1, nf, nq)
-                        }
-                    }
+                        vec![kind, reverse(ritems), triv, start, end_pos, col]
+                    };
+                    xaf_parse_add_node(src, end_pos, n, ls1, tail(frames), al_at(fr, 4), al_at(fr, 5), al_at(fr, 3), node)
                 }
             }
         } else if ((c == 34) || (c == 124)) {
-            let (ok, end_p, ls2) = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, ls1);
+            let (ok, end_pos, ls2) = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, ls1);
             if ok.is_none() {
-                (None, end_p, None)
+                (None, end_pos, None)
             } else {
-                let col = al_wrap((p - ls1));
-                let raw = (&src[p..end_p] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let nd = vec![
+                let raw = (&src[p..end_pos] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let node = vec![
                     sym("atom"),
                     raw,
                     (if (c == 34) { raw } else { xaf_bar_low(raw) }),
                     p,
-                    end_p,
-                    col,
+                    end_pos,
+                    al_wrap((p - ls1)),
                     (!(c == 34))
                 ];
-                let fr = head(fstk);
-                let has_q = (pairp(qstk) && pairp(head(qstk)));
-                let nqstk = if al_truthy(has_q) {
-                    {
-                        let qf = head(head(qstk));
-                        let qf2 = vec![al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv];
-                        cons(cons(qf2, tail(head(qstk))), tail(qstk))
-                    }
-                } else {
-                    qstk
-                };
-                let pending_triv = (if al_truthy(has_q) { al_at(fr, 4) } else { triv });
-                let (ok2, nxt, nf, nq) = xaf_attach_node(src, nd, end_p, fstk, nqstk, pending_triv);
-                if ok2.is_none() {
-                    (None, nxt, None)
-                } else {
-                    xaf_parse_loop(src, nxt, n, ls2, nf, nq)
-                }
+                xaf_parse_add_node(src, end_pos, n, ls2, frames, quotes, triv, ritems, node)
             }
         } else {
-            let end_p = bytes_scan_atom(src, p);
-            let raw = (&src[p..end_p] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let col = al_wrap((p - ls1));
-            let low = string_downcase(raw);
-            let nd = vec![sym("atom"), raw, low, p, end_p, col, (!al_truthy(xaf_atom_is_num_p(raw)))];
-            let fr = head(fstk);
-            let has_q = (pairp(qstk) && pairp(head(qstk)));
-            let nqstk = if al_truthy(has_q) {
-                {
-                    let qf = head(head(qstk));
-                    let qf2 = vec![al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv];
-                    cons(cons(qf2, tail(head(qstk))), tail(qstk))
-                }
+            let end_pos = bytes_scan_atom(src, p);
+            let raw = (&src[p..end_pos] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let numeric = if ((c == 45) || (c == 43) || ((c >= 48) && (c <= 57))) {
+                xaf_atom_is_num_p(raw)
             } else {
-                qstk
+                None
             };
-            let pending_triv = (if al_truthy(has_q) { al_at(fr, 4) } else { triv });
-            let (ok2, nxt, nf, nq) = xaf_attach_node(src, nd, end_p, fstk, nqstk, pending_triv);
-            if ok2.is_none() {
-                (None, nxt, None)
+            let node = vec![sym("atom"), raw, string_downcase(raw), p, end_pos, al_wrap((p - ls1)), (!al_truthy(numeric))];
+            if quotes.is_none() {
+                let (eol, next) = xaf_scan_eol_cmt(src, end_pos, n);
+                xaf_parse_loop(src, next, n, ls1, frames, None, cons(xaf_mk_item(triv, node, eol), ritems))
             } else {
-                xaf_parse_loop(src, nxt, n, ls1, nf, nq)
+                xaf_parse_add_node(src, end_pos, n, ls1, frames, quotes, triv, ritems, node)
             }
         }
     }
@@ -830,7 +727,7 @@ pub fn xaf_parse_cst(src: Val) -> Val {
     } else {
         sb_end
     };
-    xaf_parse_loop(src, start, n, sb_end, vec![vec![sym("top"), None, 0, 0, None, 0]], vec![None])
+    xaf_parse_loop(src, start, n, sb_end, None, None, None)
 }
 
 /// Reject special forms and control constructs that cannot be safely rewritten into `->>` steps.
@@ -2113,30 +2010,33 @@ pub fn xaf_node_has_bang_type_loop(stk: Val, all_tmaps: Val, has_ext_imp: Val, s
     }
 }
 
-/// Detect `!Type` annotations or `import` forms in a file to conservatively disable unsafe unwrapping.
-pub fn xaf_items_have_uq_or_imp_loop(stk: Val) -> Val {
-    if stk.is_none() {
-        None
+/// Walk the CST list spines to find uniqueness annotations or imports without a work cell per token.
+// local
+fn xaf_items_have_uq_or_imp_loop(items: Vec<Vec<Val>>, stack: Vec<Vec<Vec<Val>>>) -> bool {
+    if items.is_none() {
+        (if pairp(stack) { xaf_items_have_uq_or_imp_loop(head(stack), tail(stack)) } else { None })
     } else {
-        let nd = head(stk);
-        let rem = tail(stk);
-        let k = al_at(nd, 0);
-        if al_truthy(xaf_is_sym_node(nd)) {
-            let s = al_at(nd, 2);
-            if ((s.len() > 1) && (al_at(s, 0) == 33) && (!al_truthy(xaf_cap_sym_p(s)))) {
+        let nd = xaf_item_node(head(items));
+        let rest = tail(items);
+        let kind = al_at(nd, 0);
+        if al_eq(kind, sym("list")) {
+            let children = al_at(nd, 1);
+            if children.is_none() {
+                xaf_items_have_uq_or_imp_loop(rest, stack)
+            } else if (xaf_sym_low(xaf_item_node(head(children))) == "import") {
                 true
             } else {
-                xaf_items_have_uq_or_imp_loop(rem)
+                xaf_items_have_uq_or_imp_loop(children, (if rest.is_none() { stack } else { cons(rest, stack) }))
             }
-        } else if al_eq(k, sym("list")) {
-            let items = al_at(nd, 1);
-            if (pairp(items) && (xaf_sym_low(xaf_item_node(head(items))) == "import")) {
-                true
-            } else {
-                xaf_items_have_uq_or_imp_loop(xaf_push_item_nodes(items, rem))
-            }
+        } else if (al_eq(kind, sym("atom")) &&
+            al_truthy(al_at(nd, 6)) &&
+            al_truthy({
+                let name = al_at(nd, 2);
+                ((name.len() > 1) && ((al_at(name, 0) == 33) && (!al_truthy(xaf_cap_sym_p(name)))))
+            })) {
+            true
         } else {
-            xaf_items_have_uq_or_imp_loop(rem)
+            xaf_items_have_uq_or_imp_loop(rest, stack)
         }
     }
 }
@@ -6802,7 +6702,7 @@ pub fn xaf_format_checked(src: String, flags: Vec<Val>) -> Val {
         (None, concat("internal reader disagreement (parse-lisp accepts this source): ", items), None)
     } else {
         let sb_pfx = (&src[0..xaf_shebang_end(src)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let has_uq = xaf_items_have_uq_or_imp_loop(xaf_push_item_nodes(items, None));
+        let has_uq = xaf_items_have_uq_or_imp_loop(items, None);
         let init_b = if al_truthy(has_uq) {
             map_put(HashMap::new(), "__xaf_uq_file__", true)
         } else {
@@ -7686,7 +7586,7 @@ pub fn xaf_disc_parse_all_files(src_pairs: Val, file_idx: Val, acc_sites: Val, u
         if ok.is_none() {
             (None, concat("alien-fmt parse error in ", path, ": ", items), used)
         } else {
-            let has_uq = xaf_items_have_uq_or_imp_loop(xaf_push_item_nodes(items, None));
+            let has_uq = xaf_items_have_uq_or_imp_loop(items, None);
             let init_b = if al_truthy(has_uq) {
                 map_put(HashMap::new(), "__xaf_uq_file__", true)
             } else {

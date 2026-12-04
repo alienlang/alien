@@ -537,30 +537,17 @@ def xaf_scan_trivia_loop(src: str, i: int, n: int, nls: int, ls: int, acc):
         else:
             return (reverse(acc), i, ls)
 
-# Attach a complete node, carrying leaf trivia directly instead of copying the parent frame.
-def xaf_attach_node(src: str, node, end_pos: int, fstk, qstk, pending_triv):
-    if (pairp(qstk) and pairp(head(qstk))):
-        qf = head(head(qstk))
-        qrem = tail(head(qstk))
-        qtriv = al_at(qf, 0)
-        qstr = al_at(qf, 1)
-        qstart = al_at(qf, 2)
-        qcol = al_at(qf, 3)
-        it_triv = al_at(qf, 4)
-        inner_it = xaf_mk_item(it_triv, node, "")
-        qnode = [sym("quote"), qstr, inner_it, qstart, end_pos, qcol]
-        return xaf_attach_node(src, qnode, end_pos, fstk, cons(qrem, tail(qstk)), pending_triv)
-    else:
+# Wrap pending quote prefixes inside-out, scanning for trailing comments only on the complete item.
+# local
+def xaf_attach_node(src: str, node: list[Any], end_pos: int, quotes: list[list[Any]], triv: list[tuple[Any, Any]]):
+    if (quotes is None):
         eol, nxt = xaf_scan_eol_cmt(src, end_pos, al_len(src))
-        fr = head(fstk)
-        ds = al_at(fr, 5)
-        if al_num_eq(ds, 2):
-            return (None, "Expected ')' after dotted pair tail", fstk, qstk)
-        else:
-            item = xaf_mk_item(pending_triv, node, eol)
-            nds = (2 if al_num_eq(ds, 1) else ds)
-            nfr = [al_at(fr, 0), cons(item, al_at(fr, 1)), al_at(fr, 2), al_at(fr, 3), None, nds]
-            return (True, nxt, cons(nfr, tail(fstk)), qstk)
+        return (nxt, xaf_mk_item(triv, node, eol))
+    else:
+        q = head(quotes)
+        inner = xaf_mk_item(triv, node, "")
+        wrapped = [sym("quote"), al_at(q, 0), inner, al_at(q, 1), end_pos, al_at(q, 2)]
+        return xaf_attach_node(src, wrapped, end_pos, tail(quotes), al_at(q, 3))
 
 # Dotted pairs follow parse-lisp exactly: a bare unquoted `.` token is a normal item until its list closes; it is the
 # dotted-pair marker only when it is the PENULTIMATE item and at least one item precedes it (so `(. a)`, `(a . b c)` and
@@ -589,190 +576,100 @@ def xaf_merge_dot_tail(dot_it, tail_it):
     extra = ([cons(sym("cmt"), eol)] if (al_len(eol) > 0) else None)
     return xaf_mk_item(xaf_append(xaf_item_triv(dot_it), xaf_append(extra, xaf_item_triv(tail_it))), xaf_item_node(tail_it), xaf_item_eol(tail_it))
 
-# Finalize a closed list's reversed items into either a proper list or a dotted pair.
-def xaf_close_list_items(ritems):
-    if al_truthy(xaf_dot_penult_p(ritems)):
-        return (True, reverse(tail(tail(ritems))), xaf_merge_dot_tail(head(tail(ritems)), head(ritems)))
-    else:
-        return (True, reverse(ritems), None)
+# Attach a completed item to the current list, then advance without rebuilding a frame.
+# local
+def xaf_parse_add_node(src: str, end_pos: int, n: int, ls: int, frames: list[list[Any]], quotes: list[list[Any]], triv: list[tuple[Any, Any]], ritems: list[list[Any]], node: list[Any]):
+    next, item = xaf_attach_node(src, node, end_pos, quotes, triv)
+    return xaf_parse_loop(src, next, n, ls, frames, None, cons(item, ritems))
 
-# Explicit-stack CST parser mirroring parse-lisp while preserving spans, comments, and blanks.
-def xaf_parse_loop(src: str, i: int, n: int, ls: int, fstk, qstk):
+# Save only suspended parents on the stack. The current items and quotes stay in the loop arguments.
+# local
+def xaf_parse_loop(src: str, i: int, n: int, ls: int, frames: list[list[Any]], quotes: list[list[Any]], ritems: list[list[Any]]):
     triv, p, ls1 = xaf_scan_trivia_loop(src, i, n, 0, ls, None)
     if (p >= n):
-        if ((not (tail(fstk) is None)) or (pairp(qstk) and pairp(head(qstk)))):
+        if (pairp(frames) or pairp(quotes)):
             return (None, "Unclosed '(' or '#(' or dangling quote", None)
         else:
-            top = head(fstk)
-            return (True, reverse(al_at(top, 1)), triv)
+            return (True, reverse(ritems), triv)
     else:
         c = al_at(src, p)
         if (al_num_eq(c, 39) or al_num_eq(c, 96) or al_num_eq(c, 44)):
-            is_spl = (
+            splice = (
                 al_bool(al_num_eq(c, 44)) and
                 (al_bool((al_wrap((p + 1)) < n)) and al_bool(al_num_eq(al_at(src, al_wrap((p + 1))), 64)))
             )
-            qstr = ("'" if al_num_eq(c, 39) else ("`" if al_num_eq(c, 96) else (",@" if al_truthy(is_spl) else ",")))
-            nxt_p = (al_wrap((p + 2)) if al_truthy(is_spl) else al_wrap((p + 1)))
-            col = al_wrap((p - ls1))
-            fr = head(fstk)
-            has_q = (pairp(qstk) and pairp(head(qstk)))
-            nq_top = (
-                (
-                    lambda qf:
-                        (
-                            lambda qf2:
-                                (lambda qframe: cons(qframe, cons(qf2, tail(head(qstk)))))([None, qstr, p, col, None])
-                        )([al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv])
-                )(head(head(qstk)))
-                if al_truthy(has_q)
-                else cons([triv, qstr, p, col, None], head(qstk))
-            )
-            nfr = (
-                fr
-                if al_truthy(has_q)
-                else [al_at(fr, 0), al_at(fr, 1), al_at(fr, 2), al_at(fr, 3), triv, al_at(fr, 5)]
-            )
-            return xaf_parse_loop(src, nxt_p, n, ls1, (fstk if al_truthy(has_q) else cons(nfr, tail(fstk))), cons(nq_top, tail(qstk)))
-        elif (al_num_eq(c, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
-            col = al_wrap((p - ls1))
-            fr = head(fstk)
-            has_q = (pairp(qstk) and pairp(head(qstk)))
-            nqstk = (
-                (
-                    lambda qf:
-                        (
-                            lambda qf2:
-                                cons(None, cons(cons(qf2, tail(head(qstk))), tail(qstk)))
-                        )([al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv])
-                )(head(head(qstk)))
-                if al_truthy(has_q)
-                else cons(None, qstk)
-            )
-            nfr = (
-                fr
-                if al_truthy(has_q)
-                else [al_at(fr, 0), al_at(fr, 1), al_at(fr, 2), al_at(fr, 3), triv, al_at(fr, 5)]
-            )
-            child = [sym("vec"), None, p, col, None, 0]
-            return xaf_parse_loop(src, al_wrap((p + 2)), n, ls1, cons(child, cons(nfr, tail(fstk))), nqstk)
-        elif al_num_eq(c, 40):
-            col = al_wrap((p - ls1))
-            fr = head(fstk)
-            has_q = (pairp(qstk) and pairp(head(qstk)))
-            nqstk = (
-                (
-                    lambda qf:
-                        (
-                            lambda qf2:
-                                cons(None, cons(cons(qf2, tail(head(qstk))), tail(qstk)))
-                        )([al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv])
-                )(head(head(qstk)))
-                if al_truthy(has_q)
-                else cons(None, qstk)
-            )
-            nfr = (
-                fr
-                if al_truthy(has_q)
-                else [al_at(fr, 0), al_at(fr, 1), al_at(fr, 2), al_at(fr, 3), triv, al_at(fr, 5)]
-            )
-            child = [sym("list"), None, p, col, None, 0]
-            return xaf_parse_loop(src, al_wrap((p + 1)), n, ls1, cons(child, cons(nfr, tail(fstk))), nqstk)
+            qstr = ("'" if al_num_eq(c, 39) else ("`" if al_num_eq(c, 96) else (",@" if al_truthy(splice) else ",")))
+            next = al_wrap((p + (2 if al_truthy(splice) else 1)))
+            return xaf_parse_loop(src, next, n, ls1, frames, cons([qstr, p, al_wrap((p - ls1)), triv], quotes), ritems)
+        elif (al_num_eq(c, 40) or
+            (al_num_eq(c, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40))):
+            fr = [(sym("list") if al_num_eq(c, 40) else sym("vec")), p, al_wrap((p - ls1)), ritems, quotes, triv]
+            return xaf_parse_loop(src, al_wrap((p + (1 if al_num_eq(c, 40) else 2))), n, ls1, cons(fr, frames), None, None)
         elif al_num_eq(c, 41):
-            if ((tail(fstk) is None) or (pairp(qstk) and pairp(head(qstk)))):
+            if ((frames is None) or pairp(quotes)):
                 return (None, "Unexpected ')'", None)
             else:
-                fr = head(fstk)
-                fk = al_at(fr, 0)
-                ritems = al_at(fr, 1)
-                st = al_at(fr, 2)
-                col = al_at(fr, 3)
-                end_p = al_wrap((p + 1))
-                if al_eq(fk, sym("vec")):
-                    if al_truthy(xaf_dot_penult_p(ritems)):
-                        return (None, "Dotted pair syntax not allowed inside vector literal", None)
-                    else:
-                        nd = [sym("vec"), reverse(ritems), triv, st, end_p, col]
-                        ok, nxt, nf, nq = xaf_attach_node(src, nd, end_p, tail(fstk), tail(qstk), al_at(head(tail(fstk)), 4))
-                        if (ok is None):
-                            return (None, nxt, None)
-                        else:
-                            return xaf_parse_loop(src, nxt, n, ls1, nf, nq)
+                fr = head(frames)
+                kind = al_at(fr, 0)
+                start = al_at(fr, 1)
+                col = al_at(fr, 2)
+                end_pos = al_wrap((p + 1))
+                dotted = xaf_dot_penult_p(ritems)
+                if (al_truthy(dotted) and al_eq(kind, sym("vec"))):
+                    return (None, "Dotted pair syntax not allowed inside vector literal", None)
                 else:
-                    ok, items, tail_it = xaf_close_list_items(ritems)
-                    if (ok is None):
-                        return (None, items, None)
-                    else:
-                        nd = (
-                            [sym("dot"), items, tail_it, triv, st, end_p, col]
-                            if al_truthy(tail_it)
-                            else [sym("list"), items, triv, st, end_p, col]
-                        )
-                        ok2, nxt, nf, nq = xaf_attach_node(src, nd, end_p, tail(fstk), tail(qstk), al_at(head(tail(fstk)), 4))
-                        if (ok2 is None):
-                            return (None, nxt, None)
-                        else:
-                            return xaf_parse_loop(src, nxt, n, ls1, nf, nq)
+                    node = (
+                        [
+                            sym("dot"),
+                            reverse(tail(tail(ritems))),
+                            xaf_merge_dot_tail(head(tail(ritems)), head(ritems)),
+                            triv,
+                            start,
+                            end_pos,
+                            col
+                        ]
+                        if al_truthy(dotted)
+                        else [kind, reverse(ritems), triv, start, end_pos, col]
+                    )
+                    return xaf_parse_add_node(src, end_pos, n, ls1, tail(frames), al_at(fr, 4), al_at(fr, 5), al_at(fr, 3), node)
         elif (al_num_eq(c, 34) or al_num_eq(c, 124)):
-            ok, end_p, ls2 = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, ls1)
+            ok, end_pos, ls2 = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, ls1)
             if (ok is None):
-                return (None, end_p, None)
+                return (None, end_pos, None)
             else:
-                col = al_wrap((p - ls1))
-                raw = al_sub(src, p, end_p)
-                nd = [
+                raw = al_sub(src, p, end_pos)
+                node = [
                     sym("atom"),
                     raw,
                     (raw if al_num_eq(c, 34) else xaf_bar_low(raw)),
                     p,
-                    end_p,
-                    col,
+                    end_pos,
+                    al_wrap((p - ls1)),
                     al_bool((not al_num_eq(c, 34)))
                 ]
-                fr = head(fstk)
-                has_q = (pairp(qstk) and pairp(head(qstk)))
-                nqstk = (
-                    (
-                        lambda qf:
-                            (
-                                lambda qf2:
-                                    cons(cons(qf2, tail(head(qstk))), tail(qstk))
-                            )([al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv])
-                    )(head(head(qstk)))
-                    if al_truthy(has_q)
-                    else qstk
-                )
-                pending_triv = (al_at(fr, 4) if al_truthy(has_q) else triv)
-                ok2, nxt, nf, nq = xaf_attach_node(src, nd, end_p, fstk, nqstk, pending_triv)
-                if (ok2 is None):
-                    return (None, nxt, None)
-                else:
-                    return xaf_parse_loop(src, nxt, n, ls2, nf, nq)
+                return xaf_parse_add_node(src, end_pos, n, ls2, frames, quotes, triv, ritems, node)
         else:
-            end_p = bytes_scan_atom(src, p)
-            raw = al_sub(src, p, end_p)
-            col = al_wrap((p - ls1))
-            low = string_downcase(raw)
-            nd = [sym("atom"), raw, low, p, end_p, col, al_bool((not al_truthy(xaf_atom_is_num_p(raw))))]
-            fr = head(fstk)
-            has_q = (pairp(qstk) and pairp(head(qstk)))
-            nqstk = (
-                (
-                    lambda qf:
-                        (
-                            lambda qf2:
-                                cons(cons(qf2, tail(head(qstk))), tail(qstk))
-                        )([al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv])
-                )(head(head(qstk)))
-                if al_truthy(has_q)
-                else qstk
+            end_pos = bytes_scan_atom(src, p)
+            raw = al_sub(src, p, end_pos)
+            numeric = (
+                xaf_atom_is_num_p(raw)
+                if (al_num_eq(c, 45) or al_num_eq(c, 43) or ((c >= 48) and (c <= 57)))
+                else None
             )
-            pending_triv = (al_at(fr, 4) if al_truthy(has_q) else triv)
-            ok2, nxt, nf, nq = xaf_attach_node(src, nd, end_p, fstk, nqstk, pending_triv)
-            if (ok2 is None):
-                return (None, nxt, None)
+            node = [
+                sym("atom"),
+                raw,
+                string_downcase(raw),
+                p,
+                end_pos,
+                al_wrap((p - ls1)),
+                al_bool((not al_truthy(numeric)))
+            ]
+            if (quotes is None):
+                eol, next = xaf_scan_eol_cmt(src, end_pos, n)
+                return xaf_parse_loop(src, next, n, ls1, frames, None, cons(xaf_mk_item(triv, node, eol), ritems))
             else:
-                return xaf_parse_loop(src, nxt, n, ls1, nf, nq)
+                return xaf_parse_add_node(src, end_pos, n, ls1, frames, quotes, triv, ritems, node)
 
 # Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
 def xaf_shebang_end(src: str) -> int:
@@ -795,7 +692,7 @@ def xaf_parse_cst(src):
         if ((sb_end > 0) and al_num_eq(al_at(src, al_wrap((sb_end - 1))), 10))
         else sb_end
     )
-    return xaf_parse_loop(src, start, n, sb_end, [[sym("top"), None, 0, 0, None, 0]], [None])
+    return xaf_parse_loop(src, start, n, sb_end, None, None, None)
 
 # Reject special forms and control constructs that cannot be safely rewritten into `->>` steps.
 def xaf_thread_bad_head_p(hn):
@@ -1948,28 +1845,35 @@ def xaf_node_has_bang_type_loop(stk, all_tmaps, has_ext_imp, seen):
         else:
             return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
 
-# Detect `!Type` annotations or `import` forms in a file to conservatively disable unsafe unwrapping.
-def xaf_items_have_uq_or_imp_loop(stk):
-    if (stk is None):
-        return None
+# Walk the CST list spines to find uniqueness annotations or imports without a work cell per token.
+# local
+def xaf_items_have_uq_or_imp_loop(items: list[list[Any]], stack: list[list[list[Any]]]) -> bool:
+    if (items is None):
+        return (xaf_items_have_uq_or_imp_loop(head(stack), tail(stack)) if pairp(stack) else None)
     else:
-        nd = head(stk)
-        rem = tail(stk)
-        k = al_at(nd, 0)
-        if al_truthy(xaf_is_sym_node(nd)):
-            s = al_at(nd, 2)
-            if ((al_len(s) > 1) and al_num_eq(al_at(s, 0), 33) and (not al_truthy(xaf_cap_sym_p(s)))):
+        nd = xaf_item_node(head(items))
+        rest = tail(items)
+        kind = al_at(nd, 0)
+        if al_eq(kind, sym("list")):
+            children = al_at(nd, 1)
+            if (children is None):
+                return xaf_items_have_uq_or_imp_loop(rest, stack)
+            elif al_equal(xaf_sym_low(xaf_item_node(head(children))), "import"):
                 return True
             else:
-                return xaf_items_have_uq_or_imp_loop(rem)
-        elif al_eq(k, sym("list")):
-            items = al_at(nd, 1)
-            if (pairp(items) and al_equal(xaf_sym_low(xaf_item_node(head(items))), "import")):
-                return True
-            else:
-                return xaf_items_have_uq_or_imp_loop(xaf_push_item_nodes(items, rem))
+                return xaf_items_have_uq_or_imp_loop(children, (stack if (rest is None) else cons(rest, stack)))
+        elif (al_eq(kind, sym("atom")) and
+            al_truthy(al_at(nd, 6)) and
+            al_truthy((
+                lambda name:
+                    (
+                        al_bool((al_len(name) > 1)) and
+                        (al_bool(al_num_eq(al_at(name, 0), 33)) and al_bool((not al_truthy(xaf_cap_sym_p(name)))))
+                    )
+            )(al_at(nd, 2)))):
+            return True
         else:
-            return xaf_items_have_uq_or_imp_loop(rem)
+            return xaf_items_have_uq_or_imp_loop(rest, stack)
 
 # Check whether a typed binding or parameter carries (directly or via `(type ...)` aliases) a unique `!Type` annotation.
 def xaf_lhs_is_uniq_p(lhs_nd, bmap):
@@ -6078,7 +5982,7 @@ def xaf_format_checked(src: str, flags: list[Any]):
         return (None, ("internal reader disagreement (parse-lisp accepts this source): " + items), None)
     else:
         sb_pfx = al_sub(src, 0, xaf_shebang_end(src))
-        has_uq = xaf_items_have_uq_or_imp_loop(xaf_push_item_nodes(items, None))
+        has_uq = xaf_items_have_uq_or_imp_loop(items, None)
         init_b = (map_put({}, "__xaf_uq_file__", True) if al_truthy(has_uq) else {})
         b0, mmods, mexports = xaf_collect_macros_with_mods(items, init_b)
         if al_truthy(al_vec_get_or(flags, 4, None)):
@@ -6856,7 +6760,7 @@ def xaf_disc_parse_all_files(src_pairs, file_idx, acc_sites, used):
         if (ok is None):
             return (None, ("alien-fmt parse error in " + path + ": " + items), used)
         else:
-            has_uq = xaf_items_have_uq_or_imp_loop(xaf_push_item_nodes(items, None))
+            has_uq = xaf_items_have_uq_or_imp_loop(items, None)
             init_b = (map_put({}, "__xaf_uq_file__", True) if al_truthy(has_uq) else {})
             b0, mmods, mexports = xaf_collect_macros_with_mods(items, init_b)
             fctx0 = xaf_build_fold_ctx_init(items, None, None)

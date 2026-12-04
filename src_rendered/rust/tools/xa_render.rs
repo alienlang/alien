@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1288 fns, 0 structs | 101 effectful]
+// [Alien pure view (rust) | 1290 fns, 0 structs | 101 effectful]
 // effects: sys-exec=49, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -650,9 +650,20 @@ pub fn xar_find_non_ascii_tail(s: Val, i: Val, n: Val) -> Val {
     }
 }
 
-/// Tail-recursively pass valid UTF-8 spans through verbatim while escaping every ill-formed byte and
-/// stripping raw NUL bytes that break host parsers such as Python.
-pub fn xar_fix_bytes_loop(s: Val, i: Val, n: Val, seg: Val, lang: Val, acc: Val) -> Val {
+/// Find the next NUL once per span; n is the sentinel when no more remain.
+// local
+fn xar_find_nul(s: String, i: i64, n: i64) -> i64 {
+    let p = bytes_find_byte(s, i, 0);
+    if (p < 0) {
+        n
+    } else {
+        p
+    }
+}
+
+/// Preserve valid UTF-8, escaping malformed bytes and replacing raw NULs without rescanning the suffix.
+// local
+fn xar_fix_bytes_loop(s: String, i: i64, n: i64, seg: i64, nul: i64, lang: String, acc: XarStrList) -> String {
     if (i >= n) {
         if (acc.is_none() && (seg == 0)) {
             s
@@ -670,7 +681,8 @@ pub fn xar_fix_bytes_loop(s: Val, i: Val, n: Val, seg: Val, lang: Val, acc: Val)
     } else {
         let c = al_at(s, i);
         if (c == 0) {
-            xar_fix_bytes_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), lang, cons(
+            let next = al_wrap((i + 1));
+            xar_fix_bytes_loop(s, next, n, next, xar_find_nul(s, next, n), lang, cons(
                 "?",
                 if (i > seg) {
                     cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
@@ -679,16 +691,13 @@ pub fn xar_fix_bytes_loop(s: Val, i: Val, n: Val, seg: Val, lang: Val, acc: Val)
                 }
             ))
         } else if (c < 128) {
-            let p_hi = xar_find_non_ascii(s, al_wrap((i + 1)), n);
-            let p_nul = bytes_find_byte(s, al_wrap((i + 1)), 0);
-            let nxt = (if ((p_nul >= 0) && (p_nul < p_hi)) { p_nul } else { p_hi });
-            xar_fix_bytes_loop(s, nxt, n, seg, lang, acc)
+            xar_fix_bytes_loop(s, xar_find_non_ascii(s, al_wrap((i + 1)), nul), n, seg, nul, lang, acc)
         } else {
             let k = xar_utf8_seq_len(s, i, n);
             if (k > 0) {
-                xar_fix_bytes_loop(s, al_wrap((i + k)), n, seg, lang, acc)
+                xar_fix_bytes_loop(s, al_wrap((i + k)), n, seg, nul, lang, acc)
             } else {
-                xar_fix_bytes_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), lang, cons(
+                xar_fix_bytes_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), nul, lang, cons(
                     xar_bad_byte_esc(c, lang),
                     if (i > seg) {
                         cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
@@ -703,15 +712,14 @@ pub fn xar_fix_bytes_loop(s: Val, i: Val, n: Val, seg: Val, lang: Val, acc: Val)
 
 /// Sanitize rendered target source so every non-UTF-8 byte becomes a valid host escape sequence and
 /// zero raw NUL bytes remain.
-pub fn xar_fix_bytes(s: Val, lang: Val) -> Val {
+pub fn xar_fix_bytes(s: String, lang: String) -> String {
     let n = s.len();
-    let p_hi = xar_find_non_ascii(s, 0, n);
-    let p_nul = bytes_find_byte(s, 0, 0);
-    let p = (if ((p_nul >= 0) && (p_nul < p_hi)) { p_nul } else { p_hi });
+    let nul = xar_find_nul(s, 0, n);
+    let p = xar_find_non_ascii(s, 0, nul);
     if (p >= n) {
         s
     } else {
-        xar_fix_bytes_loop(s, p, n, 0, lang, None)
+        xar_fix_bytes_loop(s, p, n, 0, nul, lang, None)
     }
 }
 
@@ -927,59 +935,6 @@ pub fn xar_skip_ws(s: Val, idx: Val, n: Val) -> Val {
     }
 }
 
-/// Decode a single backslash-escaped character inside an Alien string literal.
-pub fn xar_unesc_char(ncc: Val, s: Val, idx1: Val) -> Val {
-    match ncc {
-        110 => {
-            "\n"
-        }
-        116 => {
-            "\t"
-        }
-        114 => {
-            "\r"
-        }
-        34 => {
-            "\""
-        }
-        92 => {
-            "\\"
-        }
-        _ => {
-            string_ref(s, idx1)
-        }
-    }
-}
-
-/// Slow-path string literal scanner handling backslash escapes after a `\` is encountered.
-pub fn xar_scan_str_esc(s: Val, idx: Val, n: Val, seg_start: Val, acc: Val) -> Val {
-    if (idx >= n) {
-        cons(None, "unterminated string literal")
-    } else {
-        let cc = al_at(s, idx);
-        if (cc == 34) {
-            let acc2 = if (idx > seg_start) {
-                cons((&s[seg_start..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
-            cons(true, cons(al_wrap((idx + 1)), bytes_concat(reverse(acc2))))
-        } else if ((cc == 92) && (al_wrap((idx + 1)) < n)) {
-            let acc2 = if (idx > seg_start) {
-                cons((&s[seg_start..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
-            let idx1 = al_wrap((idx + 1));
-            let rep = xar_unesc_char(al_at(s, idx1), s, idx1);
-            let nxt = al_wrap((idx + 2));
-            xar_scan_str_esc(s, nxt, n, nxt, cons(rep, acc2))
-        } else {
-            xar_scan_str_esc(s, al_wrap((idx + 1)), n, seg_start, acc)
-        }
-    }
-}
-
 /// Locate the first backslash before a closing quote, or return -1 when the string needs no
 /// unescaping.
 pub fn xar_find_bs_before(s: Val, idx: Val, end: Val) -> Val {
@@ -989,27 +944,6 @@ pub fn xar_find_bs_before(s: Val, idx: Val, end: Val) -> Val {
         idx
     } else {
         xar_find_bs_before(s, al_wrap((idx + 1)), end)
-    }
-}
-
-/// Fast-path string literal scanner that slices directly when no backslash precedes the closing quote.
-pub fn xar_scan_str_fast(s: Val, start: Val, n: Val) -> Val {
-    let q = bytes_find_byte(s, start, 34);
-    if (q < 0) {
-        cons(None, "unterminated string literal")
-    } else {
-        let bs = xar_find_bs_before(s, start, q);
-        if (bs < 0) {
-            cons(
-                true,
-                cons(
-                    al_wrap((q + 1)),
-                    (&s[start..q] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                )
-            )
-        } else {
-            xar_scan_str_esc(s, bs, n, start, None)
-        }
     }
 }
 
@@ -2022,31 +1956,36 @@ pub fn xar_env_lookup_str(raw: Val, env: Val, lang: Val) -> Val {
     xar_env_lookup_in(raw, env, None, lang)
 }
 
-/// Depth-first worklist walk collecting every unique symbol in first-occurrence order for
-/// deterministic injective mangling.
-pub fn xar_collect_syms_loop(stk: Val, seen: Val, acc: Val) -> Val {
-    if stk.is_none() {
-        reverse(acc)
-    } else {
-        let x = head(stk);
-        let rest = tail(stk);
-        if x.is_none() {
-            xar_collect_syms_loop(rest, seen, acc)
-        } else if al_eq(x, true) {
-            xar_collect_syms_loop(rest, seen, acc)
-        } else if symbolp(x) {
-            let nm = x.to_string();
-            if seen.contains_key(nm) {
-                xar_collect_syms_loop(rest, seen, acc)
-            } else {
-                xar_collect_syms_loop(rest, map_put(seen, nm, true), cons(nm, acc))
-            }
-        } else if pairp(x) {
-            xar_collect_syms_loop(cons(head(x), cons(tail(x), rest)), seen, acc)
-        } else if vecp(x) {
-            xar_collect_syms_loop(xar_append_fast(xar_vec_to_list(x), rest), seen, acc)
+/// Exclude the reader's two distinguished constants from identifier mangling.
+// local
+fn xar_mangle_symbol_p(x: Val) -> bool {
+    (symbolp(x) && ((!x.is_none()) && (!(al_eq(x, true)))))
+}
+
+/// Walk list spines directly, saving a continuation only for a compound child with remaining siblings.
+// local
+// !unique: seen: (!map any bool)
+fn xar_collect_syms(x: Val, stk: Vec<Val>, seen: HashMap<Val, bool>, acc: XarStrList) -> XarStrList {
+    if pairp(x) {
+        let head_2 = head(x);
+        let tail_2 = tail(x);
+        if (pairp(head_2) || vecp(head_2)) {
+            xar_collect_syms(head_2, (if tail_2.is_none() { stk } else { cons(tail_2, stk) }), seen, acc)
+        } else if (al_truthy(xar_mangle_symbol_p(head_2)) && (!seen.contains_key(head_2))) {
+            xar_collect_syms(tail_2, stk, map_put(seen, head_2, true), cons(head_2.to_string(), acc))
         } else {
-            xar_collect_syms_loop(rest, seen, acc)
+            xar_collect_syms(tail_2, stk, seen, acc)
+        }
+    } else if vecp(x) {
+        xar_collect_syms(xar_vec_to_list(x), stk, seen, acc)
+    } else {
+        let found = (if al_truthy(xar_mangle_symbol_p(x)) { (!seen.contains_key(x)) } else { None });
+        if stk.is_none() {
+            reverse((if al_truthy(found) { cons(x.to_string(), acc) } else { acc }))
+        } else if al_truthy(found) {
+            xar_collect_syms(head(stk), tail(stk), map_put(seen, x, true), cons(x.to_string(), acc))
+        } else {
+            xar_collect_syms(head(stk), tail(stk), seen, acc)
         }
     }
 }
@@ -2375,7 +2314,7 @@ pub fn xar_name_set(names: XarStrList, acc: XarStrSet) -> XarStrSet {
 pub fn xar_build_mangle(forms: Val, lang: String, stbl: Val) -> HashMap<Val, Val> {
     let kw00 = map_put(xar_kw_map(lang), "qm-on", true);
     let kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, HashMap::new())));
-    let names0 = xar_collect_syms_loop(vec![forms], HashMap::new(), None);
+    let names0 = xar_collect_syms(forms, None, HashMap::new(), None);
     let names = if (lang == "rust") {
         xar_append_fast(names0, xar_synth_ctor_names(forms, xar_name_set(names0, HashMap::new()), None))
     } else {
@@ -3714,9 +3653,17 @@ pub fn xar_data_self_flags(fields: Val, tlow: Val, acc: Val) -> Val {
     }
 }
 
+/// Record the original spelling only for tokens that contribute to the casing map.
+// local
+fn xar_decl_case_put(src: String, start: i64, end: i64, cases: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    let tok = (&src[start..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+    map_put(cases, string_downcase(tok), tok)
+}
+
 /// Single-pass raw-source scanner capturing original declaration casing of `data`, `struct`, and
 /// variant names before reader case-folding.
-pub fn xar_scan_decl_cases_loop(src: Val, idx: Val, n: Val, depth: Val, kind: Val, inmod: Val, quoted: Val, cases: Val) -> Val {
+// local
+fn xar_scan_decl_cases_loop(src: String, idx: i64, n: i64, depth: i64, kind: i64, inmod: bool, quoted: bool, cases: HashMap<Val, Val>) -> HashMap<Val, Val> {
     let p = xar_skip_ws(src, idx, n);
     if (p >= n) {
         cases
@@ -3727,13 +3674,9 @@ pub fn xar_scan_decl_cases_loop(src: Val, idx: Val, n: Val, depth: Val, kind: Va
         if (cc == 39) {
             xar_scan_decl_cases_loop(src, al_wrap((p + 1)), n, depth, kind, inmod, (if (depth == 0) { true } else { quoted }), cases)
         } else if (cc == 34) {
-            let sr = xar_scan_str_fast(src, al_wrap((p + 1)), n);
-            if head(sr).is_none() {
-                cases
-            } else {
-                let nkind = (if ((depth == d_top) && ((kind == 1) || (kind == 2) || (kind == 3))) { 0 } else { kind });
-                xar_scan_decl_cases_loop(src, head(tail(sr)), n, depth, nkind, inmod, None, cases)
-            }
+            let end = xar_cs_skip_str(src, al_wrap((p + 1)), n);
+            let nkind = (if ((depth == d_top) && ((kind == 1) || (kind == 2) || (kind == 3))) { 0 } else { kind });
+            xar_scan_decl_cases_loop(src, end, n, depth, nkind, inmod, None, cases)
         } else if ((cc == 35) && (al_wrap((p + 1)) < n) && (al_at(src, al_wrap((p + 1))) == 40)) {
             let nkind = (if (depth == 0) { 0 } else { (if ((depth == d_top) && (kind == 4)) { 6 } else { (if ((depth == d_top) && ((kind == 1) || (kind == 2) || (kind == 3))) { 0 } else { kind }) }) });
             xar_scan_decl_cases_loop(src, al_wrap((p + 2)), n, al_wrap((depth + 1)), nkind, inmod, None, cases)
@@ -3753,25 +3696,24 @@ pub fn xar_scan_decl_cases_loop(src: Val, idx: Val, n: Val, depth: Val, kind: Va
         } else {
             let end0 = xar_atom_end(src, p, n, p);
             let end = (if (end0 <= p) { al_wrap((p + 1)) } else { end0 });
-            let tok = (&src[p..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let low = string_downcase(tok);
             if ((depth == d_top) && (kind == 1)) {
+                let low = string_downcase((&src[p..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
                 let nk = (if (low == "data") { 2 } else { (if ((low == "struct") || (low == "defstruct") || (low == "type")) { 3 } else { (if ((depth == 1) && (low == "module")) { 10 } else { 0 }) }) });
                 xar_scan_decl_cases_loop(src, end, n, depth, nk, inmod, None, cases)
             } else if ((depth == 1) && (kind == 10)) {
                 xar_scan_decl_cases_loop(src, end, n, depth, 11, true, None, cases)
             } else if ((depth == d_top) && (kind == 2)) {
-                xar_scan_decl_cases_loop(src, end, n, depth, 4, inmod, None, map_put(cases, low, tok))
+                xar_scan_decl_cases_loop(src, end, n, depth, 4, inmod, None, xar_decl_case_put(src, p, end, cases))
             } else if ((depth == d_top) && (kind == 3)) {
-                xar_scan_decl_cases_loop(src, end, n, depth, 0, inmod, None, map_put(cases, low, tok))
+                xar_scan_decl_cases_loop(src, end, n, depth, 0, inmod, None, xar_decl_case_put(src, p, end, cases))
             } else if ((depth == d_hdr) && (kind == 7)) {
-                xar_scan_decl_cases_loop(src, end, n, depth, 9, inmod, None, map_put(cases, low, tok))
+                xar_scan_decl_cases_loop(src, end, n, depth, 9, inmod, None, xar_decl_case_put(src, p, end, cases))
             } else if ((depth == d_hdr) && (kind == 8)) {
-                xar_scan_decl_cases_loop(src, end, n, depth, 0, inmod, None, map_put(cases, low, tok))
+                xar_scan_decl_cases_loop(src, end, n, depth, 0, inmod, None, xar_decl_case_put(src, p, end, cases))
             } else if ((depth == d_top) && (kind == 4)) {
-                xar_scan_decl_cases_loop(src, end, n, depth, 4, inmod, None, map_put(cases, low, tok))
+                xar_scan_decl_cases_loop(src, end, n, depth, 4, inmod, None, xar_decl_case_put(src, p, end, cases))
             } else if ((depth == d_hdr) && (kind == 5)) {
-                xar_scan_decl_cases_loop(src, end, n, depth, 6, inmod, None, map_put(cases, low, tok))
+                xar_scan_decl_cases_loop(src, end, n, depth, 6, inmod, None, xar_decl_case_put(src, p, end, cases))
             } else {
                 xar_scan_decl_cases_loop(src, end, n, depth, kind, inmod, None, cases)
             }
@@ -13389,8 +13331,9 @@ pub fn xar_mnorm_match_form(e: Val, vars: Val, lang: Val) -> Val {
     }
 }
 
-/// Explicit-stack rewriter applying `xar-mnorm-match-form` to every `match`/`recv-match`; quoted data untouched.
-pub fn xar_mnorm_eval(e: Val, vars: Val, lang: Val, kstk: Val) -> Val {
+/// Walk proper lists in depth-first order, retaining the original spine unless a descendant changed.
+// local
+fn xar_mnorm_eval(e: Val, vars: HashMap<Val, Val>, lang: String, kstk: Vec<Vec<Val>>) -> Val {
     if ((!pairp(e)) ||
         (!al_truthy(xar_proper_list_p(e))) ||
         al_eq(head(e), sym("quote")) ||
@@ -13398,28 +13341,50 @@ pub fn xar_mnorm_eval(e: Val, vars: Val, lang: Val, kstk: Val) -> Val {
         al_eq(head(e), sym("quasiquote"))) {
         xar_mnorm_cont(e, vars, lang, kstk)
     } else {
-        let e2 = if (al_eq(head(e), sym("match")) || al_eq(head(e), sym("recv-match"))) {
+        let forms = if (al_eq(head(e), sym("match")) || al_eq(head(e), sym("recv-match"))) {
             xar_mnorm_match_form(e, vars, lang)
         } else {
             e
         };
-        xar_mnorm_eval(head(e2), vars, lang, cons(vec![None, tail(e2)], kstk))
+        xar_mnorm_items(forms, forms, None, vars, lang, kstk)
     }
 }
 
-/// Continuation step of `xar-mnorm-eval` rebuilding normalized lists bottom-up.
-pub fn xar_mnorm_cont(val: Val, vars: Val, lang: Val, kstk: Val) -> Val {
+/// Visit only compound children; atoms never need match normalization or a continuation frame.
+// local
+fn xar_mnorm_items(forms: Val, rest: Val, edits: Vec<(Val, Val)>, vars: HashMap<Val, Val>, lang: String, kstk: Vec<Vec<Val>>) -> Val {
+    if rest.is_none() {
+        xar_mnorm_cont((if edits.is_none() { forms } else { xar_mnorm_patch(forms, reverse(edits), None) }), vars, lang, kstk)
+    } else if pairp(head(rest)) {
+        xar_mnorm_eval(head(rest), vars, lang, cons(vec![forms, rest, edits], kstk))
+    } else {
+        xar_mnorm_items(forms, tail(rest), edits, vars, lang, kstk)
+    }
+}
+
+/// Record just the changed child and the identity of its original list cell.
+// local
+fn xar_mnorm_cont(val: Val, vars: HashMap<Val, Val>, lang: String, kstk: Vec<Vec<Val>>) -> Val {
     if kstk.is_none() {
         val
     } else {
         let fr = head(kstk);
-        let done = cons(val, al_at(fr, 0));
-        let todo = al_at(fr, 1);
-        if todo.is_none() {
-            xar_mnorm_cont(reverse(done), vars, lang, tail(kstk))
-        } else {
-            xar_mnorm_eval(head(todo), vars, lang, cons(vec![done, tail(todo)], tail(kstk)))
-        }
+        let cell = al_at(fr, 1);
+        let edits = al_at(fr, 2);
+        let next = (if al_eq(val, head(cell)) { edits } else { cons(cons(cell, val), edits) });
+        xar_mnorm_items(al_at(fr, 0), tail(cell), next, vars, lang, tail(kstk))
+    }
+}
+
+/// Rebuild through the last edited cell, sharing the untouched suffix with the input.
+// local
+fn xar_mnorm_patch(forms: Val, edits: Vec<(Val, Val)>, acc: Vec<Val>) -> Val {
+    if edits.is_none() {
+        xar_rev_append(acc, forms)
+    } else if al_eq(forms, caar(edits)) {
+        xar_mnorm_patch(tail(forms), tail(edits), cons(cdar(edits), acc))
+    } else {
+        xar_mnorm_patch(tail(forms), edits, cons(head(forms), acc))
     }
 }
 
@@ -14108,7 +14073,7 @@ pub fn xar_go_mangle_assign(names: Val, kw: Val, bases: Val, taken: Val, ov: Val
 pub fn xar_go_build_mangle(forms: Val, stbl: Val) -> Val {
     let kw00 = map_put(xar_go_kw_map(), "qm-on", true);
     let kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, HashMap::new())));
-    let names = xar_collect_syms_loop(vec![forms], HashMap::new(), None);
+    let names = xar_collect_syms(forms, None, HashMap::new(), None);
     let bases = xar_go_mangle_bases(names, kw0, HashMap::new());
     let udefs = xar_go_user_defs_loop(forms, HashMap::new());
     let inames = xar_go_internal_names();
@@ -18038,7 +18003,7 @@ pub fn xar_erl_collect_all_udefs(stk: Val, acc: Val) -> Val {
 pub fn xar_erl_build_mangle(forms: Val, stbl: Val) -> Val {
     let kw00 = map_put(xar_erl_kw(), "qm-on", true);
     let kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, HashMap::new())));
-    let names = xar_collect_syms_loop(vec![forms], HashMap::new(), None);
+    let names = xar_collect_syms(forms, None, HashMap::new(), None);
     let bases = xar_erl_mangle_bases(names, kw0, HashMap::new());
     let udefs = xar_erl_collect_all_udefs(forms, HashMap::new());
     let bifs = xar_erl_bifs();
@@ -21960,7 +21925,7 @@ pub fn xar_cpp_mangle_assign(names: Val, kw: Val, bases: Val, taken: Val, ov: Va
 pub fn xar_cpp_build_mangle(forms: Val) -> Val {
     let kw00 = map_put(xar_cpp_kw_map(), "qm-on", true);
     let kw0 = xar_merge_map(kw00, xar_qual_mods_loop(forms, HashMap::new()));
-    let names = xar_collect_syms_loop(vec![forms], HashMap::new(), None);
+    let names = xar_collect_syms(forms, None, HashMap::new(), None);
     let bases = xar_cpp_mangle_bases(names, kw0, HashMap::new());
     let udefs = xar_cpp_user_defs_loop(forms, HashMap::new());
     let inames = xar_cpp_internal_names();
