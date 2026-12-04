@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 26 fns, 0 structs | 19 effectful]
-// effects: spawn=3
+// [Alien pure view (ts) | 30 fns, 0 structs | 20 effectful]
+// effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -116,7 +116,7 @@ export namespace acr_supervisor {
     return __acr_rt_trap_exit(flag);
   }
 
-  /** Send an supervision exit signal with reason to target pid p. */
+  /** Send a supervision exit signal with reason to target pid p. */
   /** @caps !actors */
   export function exitActor<A>(p: Pid, reason: A): boolean {
     return __acr_rt_exit_signal(p, reason);
@@ -138,7 +138,45 @@ export namespace acr_supervisor {
     return p;
   }
 
-  /** Spawn and link every child spec (list id fn args), returning list of ChildEntry tuples. */
+  /** Check that apply can consume the argument list before starting any actors. */
+  // local
+  function supProperListP<A>(xs0: A): boolean {
+    const xs = ((0n === 1n) ? sym("xs") : xs0);
+    if ((xs === null)) {
+      return true;
+    } else if (pairp(xs)) {
+      return supProperListP(tail(xs));
+    } else {
+      return null;
+    }
+  }
+
+  /** A child spec is exactly three fields, with a callable and proper argument list. */
+  // local
+  function supChildSpecP<A>(spec0: A): boolean {
+    const spec = ((0n === 1n) ? sym("spec") : spec0);
+    const __xar_m = spec;
+    if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+      const fn = head(tail(__xar_m));
+      const args = head(tail(tail(__xar_m)));
+      return (al_truthy(functionp(fn)) ? supProperListP(args) : null);
+    }
+    return null;
+  }
+
+  /** Reject a malformed child spec before starting the supervisor or any of its children. */
+  // local
+  function supCheckChildSpecs<E>(specs: readonly E[]): boolean {
+    if ((specs === null)) {
+      return true;
+    } else if (al_truthy(supChildSpecP(head(specs)))) {
+      return supCheckChildSpecs(tail(specs));
+    } else {
+      throw new Error("supervisor: child spec must be (list id fn args)");
+    }
+  }
+
+  /** Spawn and link every validated child spec (list id fn args), preserving order. */
   // local
   /** @caps (!actors !dyn) */
   function supSpawnAll<E>(specs: readonly E[], acc: readonly ChildEntry<E>[]): readonly ChildEntry<E>[] {
@@ -452,20 +490,26 @@ export namespace acr_supervisor {
     return supLoop(parent, strategy, children, null, maxRestarts, maxSeconds);
   }
 
+  /** Validate the complete child list in the caller, then spawn with the requested notification parent. */
+  // local
+  /** @caps (!io !actors !dyn) */
+  function supStart<E>(parent: Pid, strategy: string, childSpecs: readonly E[], maxRestarts: bigint, maxSeconds: bigint): Pid {
+    supCheckChildSpecs(childSpecs);
+    return spawn(
+      (() => {
+        return supEntry(parent, strategy, childSpecs, maxRestarts, maxSeconds);
+      }),
+      null
+    );
+  }
+
   /**
    * Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
    * child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
    */
   /** @caps (!io !actors !dyn) */
   export function startSupervisorOpts<E>(strategy: string, childSpecs: readonly E[], maxRestarts: bigint, maxSeconds: bigint): Pid {
-    const strat = supCheckStrategy(strategy);
-    const parent = self();
-    return spawn(
-      (() => {
-        return supEntry(parent, strat, childSpecs, maxRestarts, maxSeconds);
-      }),
-      null
-    );
+    return supStart(self(), supCheckStrategy(strategy), childSpecs, maxRestarts, maxSeconds);
   }
 
   /**
@@ -476,12 +520,7 @@ export namespace acr_supervisor {
   export function startSupervisor<S, E>(strategyOrParent: S, childSpecs: readonly E[], maxRestarts: bigint): Pid {
     if (al_truthy(pidp(strategyOrParent))) {
       const parent: Pid = nth(0n, [strategyOrParent, sym("pid")]);
-      return spawn(
-        (() => {
-          return supEntry(parent, sym("one-for-one"), childSpecs, maxRestarts, 60n);
-        }),
-        null
-      );
+      return supStart(parent, sym("one-for-one"), childSpecs, maxRestarts, 60n);
     } else if (symbolp(strategyOrParent)) {
       return startSupervisorOpts(stringToSymbol(String(strategyOrParent)), childSpecs, maxRestarts, 60n);
     } else {

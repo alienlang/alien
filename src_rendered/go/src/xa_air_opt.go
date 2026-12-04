@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 536 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 547 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2851,8 +2851,13 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					return fm1p
 				}
 			}()
+			isAexit := alEqual(opstr, "h.arena.exit")
+			nchk := func() any { if alTruthy(isAexit) { return xaAirOptFmapEmpty() }; return chkM }()
+			npreChk2 := func() any { if (alTruthy(isAexit) && alTruthy(nhasCe)) { return xaAirOptFmapEmpty() }; return npreChk }()
 			ncarcdr := func() any {
-				if (alTruthy(singleDst) &&
+				if alTruthy(isAexit) {
+					return map[any]any{}
+				} else if (alTruthy(singleDst) &&
 					stringp(d0) &&
 					(alEqual(opstr, "h.car") || alEqual(opstr, "h.cdr")) &&
 					pairp(args) &&
@@ -2907,14 +2912,14 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 				alWrap((i + 1)),
 				n,
 				nfm,
-				chkM,
+				nchk,
 				xaAirOptHNoteCondSrc(condM, opstr, d0, args),
 				ncarcdr,
 				ncint,
 				nshr1,
 				subst,
 				npreFm,
-				npreChk,
+				npreChk2,
 				nhasCe,
 				alCons(nins, acc),
 				alOr(chg, func() any { return alOr(subChg, func() any { return fchg }) }),
@@ -13996,10 +14001,247 @@ func xaAirOptLFuseDiamondsCore(blocks any, blkidx any, hasHnd any, hasHcase any)
 	}
 }
 
+// Kind-Contradicted Guard Folding
+// Defining instruction of SSA value `vname` from its valtbl block/index, or nil for params and unknown names.
+func xaAirOptLKgfDef(vname any, valtbl any, blocks any) any {
+	ve := xaAirVValEntry(vname, valtbl)
+	if (ve == nil) {
+		return nil
+	} else {
+		db := nth(3, ve)
+		di := nth(4, ve)
+		if (numberp(db) && numberp(di) && (db >= 0) && (di >= 0) && (db < alLen(blocks))) {
+			insts := xaAirBlkInsts(alVecRef(blocks, db))
+			if (di < xaAirVNinsts(insts)) {
+				return xaAirVInstAt(insts, di)
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Mnemonic string of an instruction whose op may be a string or a symbol ("" for nil).
+func xaAirOptLKgfOp(ins any) any {
+	if (ins == nil) {
+		return ""
+	} else {
+		op := xaAirInstOp(ins)
+		if stringp(op) {
+			return op
+		} else {
+			return alStr(op)
+		}
+	}
+}
+
+// `(var-name . imm)` for a two-operand list holding one SSA var and one `imm-i` in either order, else nil.
+func xaAirOptLKgfVarImm(args any) any {
+	if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
+		a := alHead(args)
+		b := nth(1, args)
+		if (alEq(xaAirVOpTag(a), alSym("var")) && alEq(xaAirVOpTag(b), alSym("imm-i"))) {
+			return alCons(xaAirVOpArg1(a), xaAirVOpArg1(b))
+		} else if (alEq(xaAirVOpTag(b), alSym("var")) && alEq(xaAirVOpTag(a), alSym("imm-i"))) {
+			return alCons(xaAirVOpArg1(b), xaAirVOpArg1(a))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Base SSA name of a raw tag-5 header read `(l.load (type i64) x (i -5))`, or nil for any other load.
+func xaAirOptLKgfHdrBase(args any) any {
+	if (pairp(args) &&
+		pairp(alTail(args)) &&
+		pairp(alTail(alTail(args))) &&
+		(alTail(alTail(alTail(args))) == nil) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")) &&
+		alEqual(alStr(xaAirVOpArg1(alHead(args))), "i64") &&
+		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+		alEq(xaAirVOpTag(nth(2, args)), alSym("imm-i")) &&
+		alEqual(xaAirVOpArg1(nth(2, args)), -5)) {
+		return xaAirVOpArg1(nth(1, args))
+	} else {
+		return nil
+	}
+}
+
+// True when integer `x` is one of the subtag codes in `xs`.
+func xaAirOptLKgfMemq(x any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(x, alHead(xs)) {
+		return true
+	} else {
+		return xaAirOptLKgfMemq(x, alTail(xs))
+	}
+}
+
+// True when every value admitted by kind spec `spec` (xa-air-h2l-kind-spec, the representation test `h.is`/`h.check`
+// lower to) fails a guard comparing the masked low tag (`mask` 7) or header subtag (`mask` 248) with `want`. A family
+// kind admits each of its members: "vec" and "struct" cover subtags 104, 120 and 152 (raw structs pass `vec` checks
+// and keep their raw subtag through `vec-set`), so a raw-struct predicate on a `vec` value never folds.
+func xaAirOptLKgfContraP(spec any, mask any, want any) any {
+	if (!pairp(spec)) {
+		return nil
+	} else if alEqual(mask, 7) {
+		if alEq(alHead(spec), alSym("tag")) {
+			return (!(alEqual(alTail(spec), want)))
+		} else if alEq(alHead(spec), alSym("subtags")) {
+			return (!(alEqual(want, 5)))
+		} else if alEq(alHead(spec), alSym("word")) {
+			return (!(alEqual((alTail(spec) & 7), want)))
+		} else {
+			return nil
+		}
+	} else {
+		return (alEq(alHead(spec), alSym("subtags")) && (!(alTruthy(xaAirOptLKgfMemq(want, alTail(spec))))))
+	}
+}
+
+// Static value of branch condition `cname` when it is an H-to-L fast-path guard that the tested value's `kind`
+// fact (the verifier's h.refine chain lookup) contradicts: `(l.eq (l.and (l.val.bits x) 7) tag)` or
+// `(l.eq (l.and (l.load i64 x -5) 248) subtag)` gives 'false (`l.ne` gives 'true); nil otherwise.
+func xaAirOptLKgfCond(cname any, valtbl any, blocks any) any {
+	ci := xaAirOptLKgfDef(cname, valtbl, blocks)
+	cop := xaAirOptLKgfOp(ci)
+	isEq := alEqual(cop, "l.eq")
+	if (!(alTruthy(isEq) || alEqual(cop, "l.ne"))) {
+		return nil
+	} else {
+		vk := xaAirOptLKgfVarImm(xaAirInstArgs(ci))
+		if (vk == nil) {
+			return nil
+		} else {
+			mi := xaAirOptLKgfDef(alHead(vk), valtbl, blocks)
+			mk := func() any { if alEqual(xaAirOptLKgfOp(mi), "l.and") { return xaAirOptLKgfVarImm(xaAirInstArgs(mi)) }; return nil }()
+			mask := func() any { if (mk == nil) { return nil }; return alTail(mk) }()
+			si := func() any { if (alEqual(mask, 7) || alEqual(mask, 248)) { return xaAirOptLKgfDef(alHead(mk), valtbl, blocks) }; return nil }()
+			sop := xaAirOptLKgfOp(si)
+			sargs := func() any { if (si == nil) { return nil }; return xaAirInstArgs(si) }()
+			x := func() any {
+				if (alEqual(mask, 7) &&
+					alEqual(sop, "l.val.bits") &&
+					pairp(sargs) &&
+					(alTail(sargs) == nil) &&
+					alEq(xaAirVOpTag(alHead(sargs)), alSym("var"))) {
+					return xaAirVOpArg1(alHead(sargs))
+				} else if (alEqual(mask, 248) && alEqual(sop, "l.load")) {
+					return xaAirOptLKgfHdrBase(sargs)
+				} else {
+					return nil
+				}
+			}()
+			kf := func() any { if (x == nil) { return nil }; return xaAirVChainGetFactLoop(x, "kind", valtbl, blocks, map[any]any{}, 0) }()
+			spec := func() any { if ((kf == nil) || (!stringp(alTail(kf)))) { return nil }; return xaAirH2lKindSpec(alTail(kf)) }()
+			contra := xaAirOptLKgfContraP(spec, mask, alTail(vk))
+			if (!alTruthy(contra)) {
+				return nil
+			} else if alTruthy(isEq) {
+				return alSym("false")
+			} else {
+				return alSym("true")
+			}
+		}
+	}
+}
+
+// Collects `(block-index . folded-term)` for every `br` on a kind-contradicted guard (nil when none folds).
+func xaAirOptLKgfScan(blocks any, b any, nb any, valtbl any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		term := xaAirBlkTerm(alVecRef(blocks, b))
+		args := func() any { if ((!(term == nil)) && alEqual(alStr(xaAirTermOp(term)), "br")) { return xaAirTermArgs(term) }; return nil }()
+		cOp := func() any { if pairp(args) { return alHead(args) }; return nil }()
+		cv := func() any { if alEq(xaAirVOpTag(cOp), alSym("var")) { return xaAirOptLKgfCond(xaAirVOpArg1(cOp), valtbl, blocks) }; return nil }()
+		return xaAirOptLKgfScan(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			valtbl,
+			func() any { if (cv == nil) { return acc }; return alCons(alCons(b, xaAirOptCfoldTerm(term, alPut(map[any]any{}, xaAirVOpArg1(cOp), cv))), acc) }(),
+		)
+	}
+}
+
+// Copies the block vector, replacing the terminator of each block listed in `fm` (a block-index -> term map).
+func xaAirOptLKgfRebuild(blocks any, b any, nb any, fm any, acc any) any {
+	if (b >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		blk := alVecRef(blocks, b)
+		nt := alGet(fm, b)
+		return xaAirOptLKgfRebuild(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			fm,
+			alCons(func() any {
+				if (nt == nil) {
+					return blk
+				} else {
+					return xaAirMkBlk(
+						xaAirBlkId(blk),
+						xaAirBlkName(blk),
+						xaAirBlkParams(blk),
+						xaAirBlkInsts(blk),
+						nt,
+						xaAirBlkAttrs(blk),
+					)
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Converts a `(block-index . term)` list into a block-index -> term map.
+func xaAirOptLKgfPairsMap(fl any, m any) any {
+	if (fl == nil) {
+		return m
+	} else {
+		return xaAirOptLKgfPairsMap(alTail(fl), alPut(m, alHead(alHead(fl)), alTail(alHead(fl))))
+	}
+}
+
+// Folds fast-path guards whose tested tag or header subtag contradicts the operand's kind fact into jumps to the
+// generic path, so statically dead inline fast paths (fixed-offset loads past the known kind's bounds, e.g. `at`
+// on a map or a symbol-key `get` with an f64 key) are pruned before the AIR verifier sees them. Only contradicted
+// guards fold, never a passing one, so every surviving path keeps its dynamic checks. A folding function is cleaned
+// (xa-air-opt-l-cfg-dce) at once, so a guard block left with only its dead test empties into a pass-through the main
+// pipeline threads away; a surviving empty block would reach the backend as an orphan label after its branch
+// threading, which the ACR post-RA CFG check must treat as a possible landing-pad root.
+func xaAirOptLKindGuardFold(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	if (nb <= 1) {
+		return fn
+	} else {
+		fl := xaAirOptLKgfScan(blocks, 0, nb, xaAirFnValtbl(fn), nil)
+		if (fl == nil) {
+			return fn
+		} else {
+			return xaAirOptLCfgDce(
+				xaAirOptRebuildFn(
+					fn,
+					xaAirOptLKgfRebuild(blocks, 0, nb, xaAirOptLKgfPairsMap(fl, map[any]any{}), nil),
+				),
+			)
+		}
+	}
+}
+
 // Public AIR-L Entry Points
-// Main AIR-L pipeline: strength reduction, jump threading, CFG/param simplification, availability GVN,
-// consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE, and alloc coalescing.
-func xaAirOptLFn(fn any) any {
+// Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
+// availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
+// and alloc coalescing.
+func xaAirOptLFn(fn0 any) any {
+	fn := xaAirOptLKindGuardFold(fn0)
 	blocks0 := xaAirFnBlocks(fn)
 	valtbl0 := xaAirFnValtbl(fn)
 	blkidx0 := xaAirFnBlkidx(fn)

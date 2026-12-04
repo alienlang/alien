@@ -47,8 +47,8 @@ func tryWriteFile(path any, data any) any {
 	return alQuasiquote(alList(alSym("let"), alList(alList(alList(alSym("rio-path#"), alSym("str")), alUnquote(path)), alList(alList(alSym("rio-data#"), alSym("str")), alUnquote(data))), alList(alSym("let"), alList(alList(alList(alSym("rio-res#"), alList(alSym("result"), alSym("bool"), alSym("str"))), alList(alSym("from-try"), alList(alSym("xa-try"), alList(alSym("lambda"), nil, alSym("->"), alSym("bool"), alList(alSym("write-file"), alSym("rio-path#"), alSym("rio-data#"))))))), alSym("rio-res#"))))
 }
 
-// Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure
-// (caller needs !exec !try).
+// Executes an external command and wraps its (exit-code stdout stderr) in Ok, even for a nonzero
+// exit status (including 127 on failed execve). Returns Err only when sys-exec raises (!exec !try).
 // macro
 func trySysExec(argv any, stdinStr any) any {
 	return alQuasiquote(alList(alSym("let"), alList(alList(alList(alSym("rio-argv#"), alList(alSym("list"), alSym("str"))), alUnquote(argv)), alList(alList(alSym("rio-stdin#"), alSym("str")), alUnquote(stdinStr))), alList(alSym("let"), alList(alList(alList(alSym("rio-res#"), alList(alSym("result"), alSym("list"), alSym("str"))), alList(alSym("from-try"), alList(alSym("xa-try"), alList(alSym("lambda"), nil, alSym("->"), alSym("list"), alList(alSym("sys-exec"), alSym("rio-argv#"), alSym("rio-stdin#"))))))), alSym("rio-res#"))))

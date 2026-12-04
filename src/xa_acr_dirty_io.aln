@@ -400,15 +400,38 @@
           (sys-void munmap old_p cap)
           (ret nbuf))))
 
+    ;; Wait (20 ms ppoll slices) until nonblocking pipe fd reports events (POLLIN 1 / POLLOUT 4).
+    ;; Returns 1 once ready or on a poll error the caller's retried I/O reports, 0 once the job's actor has a
+    ;; pending forced exit: a grandchild still holding the pipe can then never pin a killed actor's job.
+    (routine "rt_acr_dio_wait_fd" ((fd i64) (events i64) (job i64)) -> (i64)
+      (attrs noguard)
+      (let ((pfd i64 (ptr->i64 (alloca 8)))
+            (ts i64 (ptr->i64 (alloca 16))))
+        (while (== 1 1)
+          (if (!= (call "rt_acr_dio_cancelled" job) 0) (ret 0))
+          (store i32 (i64->ptr pfd) 0 (trunc i32 fd))
+          (store i16 (i64->ptr pfd) 4 (trunc i16 events))
+          (store i16 (i64->ptr pfd) 6 (trunc i16 0))
+          (store i64 (i64->ptr ts) 0 0)
+          (store i64 (i64->ptr ts) 8 20000000)
+          (let ((prc i64 (sys ppoll pfd 1 ts 0 8)))
+            (if (> prc 0) (ret 1))
+            (if (and (< prc 0) (!= prc -4)) (ret 1))))
+        (ret 1)))
+
     ;; One lookahead byte at a full 16 MiB line buffer on a dirty worker:
-    ;; 1 = EOF or \n, 2 = \r then EOF or \n, 3 = overflow (> 16 MiB), 4 = read error.
-    (routine "rt_acr_dio_rl_lookahead" ((fd i64)) -> (i64)
+    ;; 1 = EOF or \n, 2 = \r then EOF or \n, 3 = overflow (> 16 MiB), 4 = read error or forced exit.
+    (routine "rt_acr_dio_rl_lookahead" ((fd i64) (job i64)) -> (i64)
       (attrs noguard)
       (let ((bp i64 (ptr->i64 (alloca 8)))
             (seen_cr i64 0))
         (while (== 1 1)
           (let ((rc i64 (sys read fd bp 1)))
             (if (== rc -4) (continue))
+            (if (== rc -11)
+              (progn
+                (if (== (call "rt_acr_dio_wait_fd" fd 1 job) 0) (ret 4))
+                (continue)))
             (if (== rc 0)
               (ret (if (!= seen_cr 0) 2 1)))
             (if (< rc 0)
@@ -452,7 +475,7 @@
               (progn
                 (if (u>= cap 16777216)
                   (progn
-                    (set! lim (call "rt_acr_dio_rl_lookahead" fd))
+                    (set! lim (call "rt_acr_dio_rl_lookahead" fd job))
                     (break)))
                 (let ((ncap i64 (shl cap 1)))
                   (if (and (>= sb_rem 0) (u> (+ cap ncap) sb_rem))
@@ -470,8 +493,16 @@
                     (sys-void munmap buf cap)
                     (set! buf nbuf)
                     (set! cap ncap)))))
+            ;; A forced exit abandons the line (EOF result) even while a surviving grandchild keeps writing.
+            (if (and (== (and n 4095) 0) (!= (call "rt_acr_dio_cancelled" job) 0))
+              (progn (set! got 0) (break)))
             (let ((rc i64 (sys read fd (+ buf n) 1)))
               (if (== rc -4) (continue))
+              (if (== rc -11)
+                (progn
+                  (if (== (call "rt_acr_dio_wait_fd" fd 1 job) 0)
+                    (progn (set! got 0) (break)))
+                  (continue)))
               (if (== rc 0) (break))
               (if (< rc 0)
                 (progn (set! got 0) (break)))
@@ -638,7 +669,6 @@
                   (envp i64 (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))
                   (pbuf i64 (ptr->i64 (alloca 512))))
               (call-void "rt_w1s_sig_dfl_child")
-              (sys-void setpgid 0 0)
               (if (!= in_rd 0) (sys-void dup3 in_rd 0 0) (sys-void fcntl 0 2 0))
               (if (!= out_wr 1) (sys-void dup3 out_wr 1 0) (sys-void fcntl 1 2 0))
               (if (!= err_wr 2) (sys-void dup3 err_wr 2 0) (sys-void fcntl 2 2 0))
@@ -668,9 +698,8 @@
                   (call-void "rt_write_cstr" 2 (data "acr_d_dio_sexec_post")))
                 (call-void "rt_write_cstr" 2 (data "acr_d_dio_nl"))
                 (sys-void exit_group 127))))
-          ;; Both sides attempt setpgid so cancellation can safely signal the whole subprocess tree
-          ;; regardless of whether the parent or child runs first after clone.
-          (sys-void setpgid pid pid)
+          ;; The child stays in the caller's process group, so terminal job control and group signals
+          ;; (Ctrl-C, timeout(1)) still reach it. A forced exit kills only this direct child.
           (call "rt_acr_dio_publish_child" job pid)
           (sys-void close in_rd)
           (sys-void close out_wr)
@@ -687,6 +716,7 @@
                 (err_cap i64 65536)
                 (grow_rc i64 0)
                 (pfd i64 (ptr->i64 (alloca 24)))
+                (ts i64 (ptr->i64 (alloca 16)))
                 (wst i64 (ptr->i64 (alloca 8))))
             (if (> sin_len 0)
               (progn
@@ -696,6 +726,8 @@
             (if (or (<= out_buf 0) (<= err_buf 0))
               (set! grow_rc -1)
               (while (!= (or (or out_open err_open) in_open) 0)
+                ;; A forced exit already killed the child; stop collecting output a grandchild may keep open.
+                (if (!= (call "rt_acr_dio_cancelled" job) 0) (break))
                 (store i32 (i64->ptr pfd) 0 (trunc i32 (if (!= out_open 0) out_rd -1)))
                 (store i16 (i64->ptr pfd) 4 (trunc i16 (if (!= out_open 0) 1 0)))
                 (store i16 (i64->ptr pfd) 6 (trunc i16 0))
@@ -705,7 +737,9 @@
                 (store i32 (i64->ptr pfd) 16 (trunc i32 (if (!= in_open 0) in_wr -1)))
                 (store i16 (i64->ptr pfd) 20 (trunc i16 (if (!= in_open 0) 4 0)))
                 (store i16 (i64->ptr pfd) 22 (trunc i16 0))
-                (let ((prc i64 (sys ppoll pfd 3 0 0 8)))
+                (store i64 (i64->ptr ts) 0 0)
+                (store i64 (i64->ptr ts) 8 20000000)
+                (let ((prc i64 (sys ppoll pfd 3 ts 0 8)))
                   (if (== prc -4) (continue))
                   (if (< prc 0) (break))
                   (if (and (!= in_open 0) (!= (and (zext i64 (load i16 (i64->ptr pfd) 22)) 65535) 0))
@@ -751,7 +785,7 @@
             (if (!= err_open 0) (sys-void close err_rd))
             (if (< grow_rc 0)
               (progn
-                (sys-void kill (- 0 pid) 9)
+                (sys-void kill pid 9)
                 (call "rt_acr_dio_reap_child" job pid wst -1)
                 (if (> out_buf 0) (sys-void munmap out_buf out_cap))
                 (if (> err_buf 0) (sys-void munmap err_buf err_cap))
@@ -773,15 +807,19 @@
 
     ;; Publish a dirty subprocess PID for forced-exit cancellation, killing it if the actor was already marked.
     ;; The job completion word temporarily carries the PID (> 1); only the final value 1 releases the caller frame.
+    ;; Store and check run under act.mbox_lock, the lock force_exit holds while it marks 192 and reads job+120,
+    ;; so the two sides can never both miss (a plain store/load pair allows that store-buffer reordering).
     (routine "rt_acr_dio_publish_child" ((job i64) (pid i64)) -> (i64)
       (attrs noguard)
-      (store-rel i64 (i64->ptr job) 120 pid)
-      (let ((act i64 (load i64 (i64->ptr job) 8)))
-        (if (== (load-acq i64 (i64->ptr act) 192) 2)
-          (progn
-            (sys-void kill (- 0 pid) 9)
-            (ret 1))))
-      (ret 0))
+      (let* ((act i64 (load i64 (i64->ptr job) 8))
+             (mlk i64 (+ act 64))
+             (marked i64 0))
+        (call-void "rt_spin_lock" mlk)
+        (store-rel i64 (i64->ptr job) 120 pid)
+        (if (== (load-acq i64 (i64->ptr act) 192) 2) (set! marked 1))
+        (call-void "rt_spin_unlock" mlk)
+        (if (!= marked 0) (sys-void kill pid 9))
+        (ret marked)))
 
     ;; Return 1 iff the dirty job's actor has a pending forced exit.
     (routine "rt_acr_dio_cancelled" ((job i64)) -> (i64)
@@ -893,7 +931,6 @@
                     (envp i64 (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))
                     (pbuf i64 (ptr->i64 (alloca 512))))
                 (call-void "rt_w1s_sig_dfl_child")
-                (sys-void setpgid 0 0)
                 (if (== in_rd 0)
                   (sys-void fcntl 0 2 0)
                   (sys-void dup3 in_rd 0 0))
@@ -924,11 +961,13 @@
                     (call-void "rt_write_cstr" 2 (data "acr_d_dio_sexec_post")))
                   (call-void "rt_write_cstr" 2 (data "acr_d_dio_nl"))
                   (sys-void exit_group 127))))
-            ;; Both sides attempt setpgid so cancellation can safely signal the whole subprocess tree
-            ;; regardless of whether the parent or child runs first after clone.
-            (sys-void setpgid pid pid)
+            ;; The child keeps the caller's process group (terminal job control and group signals reach it).
+            ;; Only dirty workers touch these pipe ends: nonblocking lets a forced exit abandon a wait on a pipe
+            ;; that a surviving grandchild still holds once the direct child is killed.
             (sys-void close in_rd)
             (sys-void close out_wr)
+            (sys-void fcntl in_wr 4 2048)
+            (sys-void fcntl out_rd 4 2048)
             (call-void "rt_w1s_proc_lock")
             (let ((sp ptr (i64->ptr (+ tab (shl slot_idx 5)))))
               (store i64 sp 8 pid)
@@ -940,13 +979,11 @@
             (call "rt_acr_dio_publish_child" job pid)
             (call-void "rt_acr_dio_unpublish_child" job)
             (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot_idx 3))) 0 -1)
-            (if (!= (call "rt_acr_dio_cancelled" job) 0)
-              (progn
-                (store i64 (i64->ptr job) 24 handle_i)
-                (call-void "rt_acr_dio_exec_proc_wait" job)
-                (ret)))
             (store i64 (i64->ptr job) 56 handle_i)
-            (store i64 (i64->ptr job) 88 0)))))
+            (store i64 (i64->ptr job) 88 0)
+            ;; A force-exited spawner gets the already retired handle, never the reaped child's exit code.
+            (if (!= (call "rt_acr_dio_cancelled" job) 0)
+              (call-void "rt_acr_dio_cancel_proc" job handle_i))))))
 
     ;; Execute OP 17 (proc-write) on a dirty worker: close stdin when arg2 < 0, else write detached bytes.
     (routine "rt_acr_dio_exec_proc_write" ((job i64)) -> ()
@@ -992,15 +1029,13 @@
             (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 1)
             (call-void "rt_w1s_proc_unlock")
             (call "rt_acr_dio_publish_child" job pid)
-            (let ((rc i64 (call "rt_w1s_write_all_chk" dupfd dbuf dlen)))
+            (let ((rc i64 (call "rt_acr_dio_write_all" dupfd dbuf dlen job)))
               (sys-void close dupfd)
               (call-void "rt_acr_dio_unpublish_child" job)
               (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 -1)
+              (store i64 (i64->ptr job) 88 (if (< rc 0) 1 0))
               (if (!= (call "rt_acr_dio_cancelled" job) 0)
-                (progn
-                  (call-void "rt_acr_dio_exec_proc_wait" job)
-                  (ret)))
-              (store i64 (i64->ptr job) 88 (if (< rc 0) 1 0)))))))
+                (call-void "rt_acr_dio_cancel_proc" job hi)))))))
 
     ;; Execute OP 18 (proc-read-line) on a dirty worker: dup child stdout and read one line.
     (routine "rt_acr_dio_exec_proc_read_line" ((job i64)) -> ()
@@ -1041,9 +1076,37 @@
             (call-void "rt_acr_dio_unpublish_child" job)
             (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 -1)
             (if (!= (call "rt_acr_dio_cancelled" job) 0)
+              (call-void "rt_acr_dio_cancel_proc" job hi))))))
+
+    ;; Write all n bytes to a nonblocking subprocess pipe, waiting while it is full.
+    ;; Returns 0 on success, -1 on a write error (EPIPE included) or once the job's actor is force-exited.
+    (routine "rt_acr_dio_write_all" ((fd i64) (buf i64) (n i64) (job i64)) -> (i64)
+      (attrs noguard)
+      (let ((off i64 0))
+        (while (< off n)
+          (let ((rc i64 (sys write fd (+ buf off) (- n off))))
+            (if (== rc -4) (continue))
+            (if (== rc -11)
               (progn
-                (call-void "rt_acr_dio_exec_proc_wait" job)
-                (ret)))))))
+                (if (== (call "rt_acr_dio_wait_fd" fd 4 job) 0) (ret -1))
+                (continue)))
+            (if (<= rc 0) (ret -1))
+            (set! off (+ off rc))))
+        (ret 0)))
+
+    ;; Kill and reap a force-exited actor's subprocess slot hi (proc-wait semantics) after an interrupted
+    ;; spawn, write or read-line, preserving that job's own result words (+24 arg, +56 result, +88 error):
+    ;; proc-wait stores the child's exit code in +56, which read-line would otherwise free as its line buffer.
+    (routine "rt_acr_dio_cancel_proc" ((job i64) (hi i64)) -> ()
+      (attrs noguard)
+      (let ((a0 i64 (load i64 (i64->ptr job) 24))
+            (r0 i64 (load i64 (i64->ptr job) 56))
+            (e0 i64 (load i64 (i64->ptr job) 88)))
+        (store i64 (i64->ptr job) 24 hi)
+        (call-void "rt_acr_dio_exec_proc_wait" job)
+        (store i64 (i64->ptr job) 24 a0)
+        (store i64 (i64->ptr job) 56 r0)
+        (store i64 (i64->ptr job) 88 e0)))
 
     ;; Execute OP 19 (proc-wait) on a dirty worker: close stdin, drain stdout, wait4, free slot.
     (routine "rt_acr_dio_exec_proc_wait" ((job i64)) -> ()
@@ -1071,8 +1134,13 @@
           (if (>= out_r 0)
             (let ((dbuf i64 (ptr->i64 (alloca 2048))))
               (while (== 1 1)
+                (if (!= (call "rt_acr_dio_cancelled" job) 0) (break))
                 (let ((rc i64 (sys read out_r dbuf 2048)))
                   (if (== rc -4) (continue))
+                  (if (== rc -11)
+                    (progn
+                      (if (== (call "rt_acr_dio_wait_fd" out_r 1 job) 0) (break))
+                      (continue)))
                   (if (<= rc 0) (break))))))
           (let ((wst i64 (ptr->i64 (alloca 8)))
                 (wrc i64 0))
@@ -2164,7 +2232,8 @@
     (list "rt_acr_dio_sb_rem" nil (list "i64"))
     (list "rt_acr_dio_detach_argv" (list "val" "i64") (list "i64" "i64"))
     (list "rt_acr_dio_grow_buf" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_dio_rl_lookahead" (list "i64") (list "i64"))
+    (list "rt_acr_dio_wait_fd" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dio_rl_lookahead" (list "i64" "i64") (list "i64"))
     (list "rt_acr_dio_rl_poison" (list "i64") nil)
     (list "rt_acr_dio_fd_read_line" (list "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_dio_exec_readdir" (list "i64" "i64") nil)
@@ -2173,6 +2242,8 @@
     (list "rt_acr_dio_cancelled" (list "i64") (list "i64"))
     (list "rt_acr_dio_unpublish_child" (list "i64") nil)
     (list "rt_acr_dio_reap_child" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dio_write_all" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dio_cancel_proc" (list "i64" "i64") nil)
     (list "rt_acr_dio_exec_proc_spawn" (list "i64") nil)
     (list "rt_acr_dio_exec_proc_write" (list "i64") nil)
     (list "rt_acr_dio_exec_proc_read_line" (list "i64") nil)

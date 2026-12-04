@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 16 fns, 2 structs | 5 effectful]
+# [Alien pure view (python) | 17 fns, 2 structs | 6 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -36,7 +36,7 @@ def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of rang
 
 # module result
 
-# export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
+# export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-or-else, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
 
 # Optional value ADT representing either absence (`None`) or a present payload (`Some`).
 @dataclass(frozen=True)
@@ -128,6 +128,15 @@ def result__result_and_then[Ok, Ok2, Err](r: Result__Result[Ok, Err], f: Callabl
             return f(v)
         case Result__Err(e):
             return Result__Err(e)
+
+# Recovers from Err with an effect-polymorphic callback, preserving a successful payload unchanged.
+# !caps: !e
+def result__result_or_else[Ok, Err, Err2](r: Result__Result[Ok, Err], f: Callable[[Err], Result__Result[Ok, Err2]]) -> Result__Result[Ok, Err2]:
+    match r:
+        case Result__Ok(v):
+            return Result__Ok(v)
+        case Result__Err(e):
+            return f(e)
 
 # Converts Ok to Some and discards any Err payload as None.
 def result__result_to_option[Ok, Err](r: Result__Result[Ok, Err]) -> Result__Option[Ok]:

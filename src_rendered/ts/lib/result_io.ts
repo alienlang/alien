@@ -44,8 +44,8 @@ export namespace result_io {
   }
 
   /**
-   * Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure
-   * (caller needs !exec !try).
+   * Executes an external command and wraps its (exit-code stdout stderr) in Ok, even for a nonzero
+   * exit status (including 127 on failed execve). Returns Err only when sys-exec raises (!exec !try).
    */
   // macro
   export function trySysExec(argv: unknown, stdinStr: unknown): unknown {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 458 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 460 fns, 0 structs | 29 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2304,7 +2304,9 @@ func xaireDeepEqualWl(wl XaaePairList[any, any], deadGens XaaeGenSet, mem XaaeMe
 				return true, nil
 			} else if (alTruthy(xaireTagHeadP(dx, alSym("xaire-href"))) &&
 				alTruthy(xaireTagHeadP(dy, alSym("xaire-href")))) {
-				if ((nth(1, dx) == nth(1, dy)) && (nth(2, dx) == nth(2, dy))) {
+				if ((nth(1, dx) == nth(1, dy)) &&
+					(nth(2, dx) == nth(2, dy)) &&
+					(!((nth(2, dx) == 5) && (!(mem == nil)) && alEqual(xaireHrefHdrKind(nth(1, dx), mem), 120)))) {
 					return xaireDeepEqualWl(rem, deadGens, mem)
 				} else if ((nth(2, dx) == 5) && (nth(2, dy) == 5) && (!(mem == nil))) {
 					a1 := nth(1, dx)
@@ -3280,8 +3282,8 @@ func xaireValIsKindP(v any, kname string, deadGens XaaeGenSet, mem XaaeMemMap) a
 	}
 }
 
-// Computes logical length of a collection, string, struct, or list for dynamic (len-of ...) fact verification.
-func xaireValLen(v any, deadGens XaaeGenSet) any {
+// Computes logical length of a collection, string, struct, href, or list for dynamic (len-of ...) fact verification.
+func xaireValLen(v any, deadGens XaaeGenSet, mem XaaeMemMap) any {
 	ok, dv := xaireDeref(v, deadGens)
 	if (ok == nil) {
 		return alValues(nil, dv)
@@ -3305,6 +3307,36 @@ func xaireValLen(v any, deadGens XaaeGenSet) any {
 		return alValues(true, alLen(dv))
 	} else if alTruthy(xaireTagHeadP(dv, alSym("xaire-struct"))) {
 		return alValues(true, xaireListLen(nth(2, dv)))
+	} else if (alTruthy(xaireTagHeadP(dv, alSym("xaire-href"))) && (!(mem == nil))) {
+		addr := nth(1, dv)
+		htag := nth(2, dv)
+		if (htag == 1) {
+			okl, rlen := xaireRtListLength(dv, deadGens, mem, 0)
+			if (okl == nil) {
+				return alValues(nil, rlen)
+			} else {
+				return alValues(true, alHead(rlen))
+			}
+		} else if (htag == 5) {
+			hk := xaireHrefHdrKind(addr, mem)
+			if (alEqual(hk, 104) ||
+				alEqual(hk, 168) ||
+				alEqual(hk, 56) ||
+				alEqual(hk, 88) ||
+				alEqual(hk, 136) ||
+				alEqual(hk, 184) ||
+				alEqual(hk, 248)) {
+				return alValues(true, xaireUnwrapInt(xaireMemLoad(mem, (addr + 8), "i64")))
+			} else if (alEqual(hk, 120) || alEqual(hk, 152)) {
+				return alValues(true, alDiv((xaireHrefTotb(addr, mem) - 8), 8))
+			} else if alEqual(hk, 200) {
+				return alValues(true, xaireUnwrapInt(xaireMemLoad(mem, (addr + 24), "i64")))
+			} else {
+				return alValues(true, nil)
+			}
+		} else {
+			return alValues(true, nil)
+		}
 	} else if (pairp(dv) && (!alTruthy(xaireRawP(dv))) && (!alTruthy(xaireSpecialValP(dv)))) {
 		return xaireListLenDeref(dv, deadGens, 0)
 	} else if (dv == nil) {
@@ -3394,7 +3426,7 @@ func xaireCheckFact(v any, fact any, env XaaeEnvMap, deadGens XaaeGenSet, mem Xa
 			if (!alTruthy(th)) {
 				return alValues(nil, []any{alSym("fact-fail"), alCat(ctx, ": len-of target not in scope: ", tname)})
 			} else {
-				ok, tlen := xaireValLen(alGet(env, tname), deadGens)
+				ok, tlen := xaireValLen(alGet(env, tname), deadGens, mem)
 				if (ok == nil) {
 					return alValues(nil, tlen)
 				} else if (numberp(nv) && numberp(tlen) && (nv == tlen)) {
@@ -11633,6 +11665,104 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeS
 	}
 }
 
+// Updates a raw-f64-struct (hk=120) or raw-i64-struct (hk=152) heap href per rt_vec_set_raw: preserves raw storage
+// in a fresh virtual-heap copy for representable field writes (idx > 0), or materializes a boxed vector otherwise.
+func xaireRawStructSet(addr any, hk int64, idxV any, repV any, opname string, st XaaeState) (any, any, any) {
+	mem := xaireStMem(st)
+	dgen := xaireStDgen(st)
+	astk := xaireStAstk(st)
+	totb := xaireHrefTotb(addr, mem)
+	nfields := alDiv((totb - 8), 8)
+	if (totb < 16) {
+		return nil, []any{alSym("trap"), "type", alCat(opname, " expects vec or struct")}, st
+	} else {
+		oki, idx := xaireResolveIdx(idxV, nfields, opname)
+		if (oki == nil) {
+			return nil, idx, st
+		} else {
+			okv, drep := xaireDerefMem(repV, dgen, mem)
+			if (okv == nil) {
+				return nil, drep, st
+			} else {
+				isF64 := (hk == 120)
+				rawOk := alAnd(
+					(idx > 0),
+					func() any {
+						return func() any { if alTruthy(isF64) { return f64p(drep) }; return (numberp(drep) && (!f64p(drep)) && (drep >= xaireI64Min()) && (drep <= xaireI64Max())) }()
+					},
+				)
+				if alTruthy(rawOk) {
+					base := xaireStHp(st)
+					nhp := (base + totb)
+					m1 := xaireMemcpyWordsLoop(mem, base, addr, 0, totb)
+					m2 := xaireMemStore(
+						m1,
+						(base + 8 + (idx * 8)),
+						func() any { if alTruthy(isF64) { return "f64" }; return "i64" }(),
+						func() any { if alTruthy(isF64) { return xaireMkF64(drep) }; return xaireMkI64(drep) }(),
+					)
+					agen0 := xaireStAgen(st)
+					agen1 := func() any { if (astk == nil) { return agen0 }; return xaireRecordAllocGen(agen0, base, 0, totb, alHead(alHead(astk))) }()
+					asize1 := alPut(xaireStAsize(st), base, totb)
+					st1 := xaireStWithMem(st, xaireStPc(st), xaireStEnv(st), agen1, m2, nhp, xaireStTc(st), 0, asize1)
+					return true, xaireMkHref(base, 5), st1
+				} else {
+					tagV := xaireMemLoad(mem, (addr + 8), "val")
+					fs := alCons(tagV, xaireHrefRawStructFields(mem, addr, 16, totb, isF64, nil))
+					nv := xaireListToVec(xaireListSet(fs, idx, repV))
+					return true, xaireWrapArena(nv, astk), st
+				}
+			}
+		}
+	}
+}
+
+// Executes rt_b_vec_set / rt_fbip_vec_set / rt_b_put with virtual-heap state updates for raw-struct hrefs,
+// delegating all other receivers to xaire-call-rt.
+// !caps: !try
+func xaireExecVecSetOrPut(rname string, vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) (any, any) {
+	if (xaireListLen(vals) == 3) {
+		okd, dv := xaireDerefLiveHref(nth(0, vals), xaireStDgen(st), xaireStAgen(st))
+		if (okd == nil) {
+			return nil, dv
+		} else if (alTruthy(xaireTagHeadP(dv, alSym("xaire-href"))) &&
+			(nth(2, dv) == 5) &&
+			(!(xaireStMem(st) == nil))) {
+			addr := nth(1, dv)
+			hk := xaireHrefHdrKind(addr, xaireStMem(st))
+			if (alEqual(hk, 120) || alEqual(hk, 152)) {
+				oks, res, st1 := xaireRawStructSet(addr, hk, nth(1, vals), nth(2, vals), rname, st)
+				if (oks == nil) {
+					return nil, res
+				} else {
+					return xaireReturnRvals([]any{res}, dsts, isTail, st1)
+				}
+			} else {
+				okr, rvals := xaireCallRt(rname, vals, st)
+				if (okr == nil) {
+					return nil, rvals
+				} else {
+					return xaireReturnRvals(rvals, dsts, isTail, st)
+				}
+			}
+		} else {
+			okr, rvals := xaireCallRt(rname, vals, st)
+			if (okr == nil) {
+				return nil, rvals
+			} else {
+				return xaireReturnRvals(rvals, dsts, isTail, st)
+			}
+		}
+	} else {
+		okr, rvals := xaireCallRt(rname, vals, st)
+		if (okr == nil) {
+			return nil, rvals
+		} else {
+			return xaireReturnRvals(rvals, dsts, isTail, st)
+		}
+	}
+}
+
 // Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`.
 // !caps: !io
 func xaireExecWriteStdout(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) (any, any) {
@@ -11785,6 +11915,10 @@ func xaireExecCloCall(cloV any, callArgs XaaeAnyList, dsts XaaeAnyList, isTail b
 				return xaireExecXaTry(bargs, dsts, isTail, st)
 			} else if alEqual(cname, "force") {
 				return xaireExecForce(bargs, dsts, isTail, st)
+			} else if alEqual(cname, "vec-set") {
+				return xaireExecVecSetOrPut("rt_b_vec_set", bargs, dsts, isTail, st)
+			} else if alEqual(cname, "put") {
+				return xaireExecVecSetOrPut("rt_b_put", bargs, dsts, isTail, st)
 			} else if alEqual(cname, "funcall") {
 				if (bargs == nil) {
 					return alValues(nil, []any{alSym("trap"), "arity", "rt_b_funcall expects closure"})
@@ -12356,7 +12490,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 			if (ok == nil) {
 				return alValues(nil, vals)
 			} else {
-				okd, dv := xaireDeref(nth(0, vals), dgen)
+				okd, dv := xaireDerefLiveHref(nth(0, vals), dgen, xaireStAgen(st))
 				if (okd == nil) {
 					return alValues(nil, dv)
 				} else if vecp(dv) {
@@ -12374,17 +12508,73 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 					}
 				} else if alTruthy(xaireTagHeadP(dv, alSym("xaire-struct"))) {
 					fs := nth(2, dv)
+					sk := nth(1, dv)
 					oki, idx := xaireResolveIdx(nth(1, vals), xaireListLen(fs), op)
 					if (oki == nil) {
 						return alValues(nil, idx)
 					} else {
-						res := xaireWrapArena(xaireMkStruct(nth(1, dv), xaireListSet(fs, idx, nth(2, vals))), astk)
-						ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
-						if (ok2 == nil) {
-							return alValues(nil, nenv)
+						okv, drep := xaireDerefMem(nth(2, vals), dgen, mem)
+						if (okv == nil) {
+							return alValues(nil, drep)
 						} else {
-							return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
+							keepRaw := func() any {
+								if alEqual(sk, "raw-f64-struct") {
+									return ((idx > 0) && f64p(drep))
+								} else if alEqual(sk, "raw-i64-struct") {
+									return ((idx > 0) &&
+										numberp(drep) &&
+										(!f64p(drep)) &&
+										(drep >= xaireI64Min()) &&
+										(drep <= xaireI64Max()))
+								} else {
+									return true
+								}
+							}()
+							nfs := xaireListSet(fs, idx, nth(2, vals))
+							res := xaireWrapArena(
+								func() any { if alTruthy(keepRaw) { return xaireMkStruct(sk, nfs) }; return xaireListToVec(nfs) }(),
+								astk,
+							)
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+							if (ok2 == nil) {
+								return alValues(nil, nenv)
+							} else {
+								return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
+							}
 						}
+					}
+				} else if (alTruthy(xaireTagHeadP(dv, alSym("xaire-href"))) && (nth(2, dv) == 5) && (!(mem == nil))) {
+					addr := nth(1, dv)
+					hk := xaireHrefHdrKind(addr, mem)
+					if (numberp(hk) && (hk == 104)) {
+						vlen := xaireUnwrapInt(xaireMemLoad(mem, (addr + 8), "i64"))
+						oki, idx := xaireResolveIdx(nth(1, vals), vlen, op)
+						if (oki == nil) {
+							return alValues(nil, idx)
+						} else {
+							nv := xaireListToVec(xaireHrefVecToList(mem, addr, 0, vlen, nil))
+							res := xaireWrapArena(vecSet(nv, idx, nth(2, vals)), astk)
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+							if (ok2 == nil) {
+								return alValues(nil, nenv)
+							} else {
+								return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
+							}
+						}
+					} else if (numberp(hk) && ((hk == 120) || (hk == 152))) {
+						oks, res, st1 := xaireRawStructSet(addr, hk, nth(1, vals), nth(2, vals), op, st)
+						if (oks == nil) {
+							return alValues(nil, res)
+						} else {
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, xaireStMem(st1), nth(1, fn))
+							if (ok2 == nil) {
+								return alValues(nil, nenv)
+							} else {
+								return alValues(true, xaireStWithPc(st1, fn, blk, alWrap((pc + 1)), nenv))
+							}
+						}
+					} else {
+						return alValues(nil, []any{alSym("trap"), "type", alCat(op, " expects vec or struct")})
 					}
 				} else {
 					return alValues(nil, []any{alSym("trap"), "type", alCat(op, " expects vec or struct")})
@@ -12952,6 +13142,10 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 				return xaireExecXaTry(vals, dsts, nil, st)
 			} else if alEqual(rname, "rt_b_force") {
 				return xaireExecForce(vals, dsts, nil, st)
+			} else if (alEqual(rname, "rt_b_vec_set") ||
+				alEqual(rname, "rt_fbip_vec_set") ||
+				alEqual(rname, "rt_b_put")) {
+				return xaireExecVecSetOrPut(rname, vals, dsts, nil, st)
 			} else {
 				okr, rvals := xaireCallRt(rname, vals, st)
 				if (okr == nil) {
@@ -14047,6 +14241,10 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 					return xaireExecXaTry(vals, nil, true, st1)
 				} else if alEqual(rname, "rt_b_force") {
 					return xaireExecForce(vals, nil, true, st1)
+				} else if (alEqual(rname, "rt_b_vec_set") ||
+					alEqual(rname, "rt_fbip_vec_set") ||
+					alEqual(rname, "rt_b_put")) {
+					return xaireExecVecSetOrPut(rname, vals, nil, true, st1)
 				} else {
 					okr, rvals := xaireCallRt(rname, vals, st1)
 					if (okr == nil) {
@@ -15550,6 +15748,7 @@ func xaireRunAllSelfTests() XaaeStList {
 	m58 := "(air-module m58\n                  (func big_maps () -> (val val val val)\n                    (block entry ()\n                      (= (p1 ptr) (l.alloc (i 24) (i 6313)))\n                      (l.store i64 p1 (i 8) (i 2000))\n                      (= (m1 val) (l.tag p1 (i 5)))\n                      (= (p2 ptr) (l.alloc (i 24) (i 6312)))\n                      (l.store i64 p2 (i 8) (i 1000000))\n                      (= (m2 val) (l.tag p2 (i 5)))\n                      (= n1 (call.rt (sym rt_b_map_len) m1))\n                      (= n2 (call.rt (sym rt_b_len) m1))\n                      (= s1 (call.rt (sym rt_b_str) m1))\n                      (= s2 (call.rt (sym rt_b_format_sexp) m2))\n                      (ret n1 n2 s1 s2)))\n                  (func big_map_nested () -> (val val val val)\n                    (block entry ()\n                      (= (p1 ptr) (l.alloc (i 24) (i 6313)))\n                      (l.store i64 p1 (i 8) (i 2000))\n                      (= (m1 val) (l.tag p1 (i 5)))\n                      (= vnil (h.const nil))\n                      (= c1 (h.const 1))\n                      (= lst (h.cons m1 vnil))\n                      (= dot (h.cons c1 m1))\n                      (= v (h.vec.new m1))\n                      (= s_lst (call.rt (sym rt_b_str) lst))\n                      (= s_dot (call.rt (sym rt_b_format_sexp) dot))\n                      (= s_vec (call.rt (sym rt_b_str) v))\n                      (= s_prg (call.rt (sym rt_b_format_program) lst))\n                      (ret s_lst s_dot s_vec s_prg)))\n                  (func big_map_dead () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= (p1 ptr) (l.alloc (i 24) (i 6312)))\n                      (l.store i64 p1 (i 8) (i 2000))\n                      (= (m1 val) (l.tag p1 (i 5)))\n                      (= (out val) (h.arena.exit nil))\n                      (= s (call.rt (sym rt_b_str) m1))\n                      (ret s))))"
 	m59 := "(air-module m59\n                  (func xa_main () -> (val val val val val val val val)\n                    (block entry ()\n                      (= vnil (h.const nil))\n                      (= c10 (h.const 10))\n                      (= c20 (h.const 20))\n                      (= cm1 (h.const -1))\n                      (= c0 (h.const 0))\n                      (= c1 (h.const 1))\n                      (= c4 (h.const 4))\n                      (= c305 (h.const 305419896))\n                      (= t1 (h.cons c20 vnil))\n                      (= xs (h.cons c10 t1))\n                      (= iv (call.rt (sym rt_b_i64_vec_from_list) xs))\n                      (= iv_len (call.rt (sym rt_b_len) iv))\n                      (= iv_last (call.rt (sym rt_b_at) iv cm1))\n                      (= s0 (h.const (str \"xabc\")))\n                      (= sl (call.rt (sym rt_b_slice) s0 c1 c4))\n                      (= sl_len (call.rt (sym rt_b_len) sl))\n                      (= sl_last (call.rt (sym rt_b_at) sl cm1))\n                      (= el_last (call.rt (sym rt_b_elt) s0 cm1))\n                      (= b4 (call.rt (sym rt_b_bytes_u32) c305))\n                      (= u32v (call.rt (sym rt_b_bytes_u32_at) b4 c0))\n                      (= w1 (h.const (str \"ab\")))\n                      (= w2 (h.const (str \"cd\")))\n                      (= sep (h.const (str \"-\")))\n                      (= wt (h.cons w2 vnil))\n                      (= ws (h.cons w1 wt))\n                      (= bc (call.rt (sym rt_b_bytes_concat) ws))\n                      (= sj (call.rt (sym rt_b_string_join) ws sep))\n                      (ret iv_len iv_last sl_len sl_last el_last u32v bc sj))))"
 	m60 := "(air-module m60\n                  (func thunk_add () -> (val)\n                    (block entry ()\n                      (= sclo (l.clo.self))\n                      (= c0 (l.load val sclo (i 36)))\n                      (= c1 (h.const 10))\n                      (= r (h.fx.add c0 c1))\n                      (ret r)))\n                  (func xa_main () -> (val val val val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= x (h.const 32))\n                      (= clo (h.clo.new thunk_add x))\n                      (= f0 (call.rt (sym rt_b_future) clo))\n                      (= f (h.arena.exit f0))\n                      (= fc (h.check (kind future) f))\n                      (= p1 (call.rt (sym rt_b_futurep) fc))\n                      (= p2 (call.rt (sym rt_b_futurep) x))\n                      (= v (call.rt (sym rt_b_force) fc))\n                      (= fs (call.rt (sym rt_b_str) fc))\n                      (ret p1 p2 v fs)))\n                  (func bad_force () -> (val)\n                    (block entry ()\n                      (= x (h.const 7))\n                      (= v (call.rt (sym rt_b_force) x))\n                      (ret v))))"
+	m61 := "(air-module m61\n                  (func raw_nan_eq () -> (val val val)\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 6264)))\n                      (= tg (h.const (sym __struct_fp)))\n                      (l.store val p (i 8) tg)\n                      (= (nan f64) (l.fdiv (f 0.0) (f 0.0)))\n                      (l.store f64 p (i 16) nan)\n                      (= (fp val) (l.tag p (i 5)))\n                      (= (eq1 b1) (h.equal fp fp))\n                      (= eq2 (call.rt (sym rt_b_equal) fp fp))\n                      (= (p2 ptr) (l.alloc (i 24) (i 6264)))\n                      (l.store val p2 (i 8) tg)\n                      (l.store f64 p2 (i 16) (f 1.0))\n                      (= (fp2 val) (l.tag p2 (i 5)))\n                      (= eq3 (call.rt (sym rt_b_equal) fp2 fp2))\n                      (= vt (h.const t))\n                      (= vf (h.const nil))\n                      (= b1v (l.select eq1 vt vf))\n                      (ret b1v eq2 eq3)))\n                  (func raw_vec_set () -> (val val val val val val)\n                    (block entry ()\n                      (= (pi ptr) (l.alloc (i 32) (i 8344)))\n                      (= tgi (h.const (sym __struct_pt)))\n                      (l.store val pi (i 8) tgi)\n                      (l.store i64 pi (i 16) (i 10))\n                      (l.store i64 pi (i 24) (i 20))\n                      (= (pt val) (l.tag pi (i 5)))\n                      (= c0 (h.const 0))\n                      (= c1 (h.const 1))\n                      (= c2 (h.const 2))\n                      (= c99 (h.const 99))\n                      (= c88 (h.const 88))\n                      (= sbad (h.const (str \"hi\")))\n                      (= oth (h.const (sym other)))\n                      (= pt1 (h.vec.set pt c1 c99))\n                      (= pt2 (call.rt (sym rt_b_put) pt c2 c88))\n                      (= pt3 (call.rt (sym rt_b_vec_set) pt c1 sbad))\n                      (= pt4 (call.rt (sym rt_b_vec_set) pt c0 oth))\n                      (= (pf ptr) (l.alloc (i 32) (i 8312)))\n                      (= tgf (h.const (sym __struct_fp)))\n                      (l.store val pf (i 8) tgf)\n                      (l.store f64 pf (i 16) (f 1.5))\n                      (l.store f64 pf (i 24) (f 2.5))\n                      (= (fp val) (l.tag pf (i 5)))\n                      (= f9 (h.f64.box (f 9.5)))\n                      (= fp1 (call.rt (sym rt_b_vec_set) fp c1 f9))\n                      (= fp2 (call.rt (sym rt_b_put) fp c2 c99))\n                      (ret pt1 pt2 pt3 pt4 fp1 fp2)))\n                  (func href_len_fact () -> (val val)\n                    (block entry ()\n                      (= (pi ptr) (l.alloc (i 32) (i 8344)))\n                      (= tgi (h.const (sym __struct_pt)))\n                      (l.store val pi (i 8) tgi)\n                      (l.store i64 pi (i 16) (i 1))\n                      (l.store i64 pi (i 24) (i 2))\n                      (= (pt val) (l.tag pi (i 5)))\n                      (= n (h.const 3) (facts (len-of pt)))\n                      (= (pv ptr) (l.alloc (i 32) (i 8296)))\n                      (l.store i64 pv (i 8) (i 2))\n                      (l.store val pv (i 16) tgi)\n                      (l.store val pv (i 24) n)\n                      (= (v val) (l.tag pv (i 5)))\n                      (= nv (h.const 2) (facts (len-of v)))\n                      (ret n nv))))"
 	exp200 := xaireRepeatWrap(200, "7")
 	__th_1 := acc_91
 	__th_2 := xaireStCheck(
@@ -15750,7 +15949,40 @@ func xaireRunAllSelfTests() XaaeStList {
 		"type",
 		__th_18,
 	)
-	return reverse(__th_19)
+	__th_20 := xaireStCheck(
+		"61a.raw_f64_struct_same_addr_nan_eq",
+		m61,
+		"raw_nan_eq",
+		nil,
+		1000,
+		nil,
+		alSym("done"),
+		"(values nil nil t)",
+		__th_19,
+	)
+	__th_21 := xaireStCheck(
+		"61b.raw_struct_vec_set_and_put",
+		m61,
+		"raw_vec_set",
+		nil,
+		1000,
+		nil,
+		alSym("done"),
+		"(values #(__struct_pt 99 20) #(__struct_pt 10 88) #(__struct_pt \"hi\" 20) #(other 10 20) #(__struct_fp 9.5 2.5) #(__struct_fp 1.5 99))",
+		__th_20,
+	)
+	__th_22 := xaireStCheck(
+		"61c.href_len_of_fact_check",
+		m61,
+		"href_len_fact",
+		nil,
+		1000,
+		true,
+		alSym("done"),
+		"(values 3 2)",
+		__th_21,
+	)
+	return reverse(__th_22)
 }
 
 // Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.

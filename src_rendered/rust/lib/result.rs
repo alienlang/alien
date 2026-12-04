@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 16 fns, 2 structs | 5 effectful]
+// [Alien pure view (rust) | 17 fns, 2 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -6,7 +6,7 @@
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 
 pub mod result {
-    // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
+    // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-or-else, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
 
     /// Optional value ADT representing either absence (`None`) or a present payload (`Some`).
     #[derive(Debug, Clone, PartialEq)]
@@ -119,6 +119,19 @@ pub mod result {
             }
             result::Result::Err(e) => {
                 result::Result::Err(e)
+            }
+        }
+    }
+
+    /// Recovers from Err with an effect-polymorphic callback, preserving a successful payload unchanged.
+    // !caps: !e
+    pub fn result_or_else<Ok, Err, Err2>(r: Result<Ok, Err>, f: impl Fn(Err) -> Result<Ok, Err2>) -> Result<Ok, Err2> {
+        match r {
+            result::Result::Ok(v) => {
+                result::Result::Ok(v)
+            }
+            result::Result::Err(e) => {
+                f(e)
             }
         }
     }

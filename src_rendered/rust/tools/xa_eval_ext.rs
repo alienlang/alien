@@ -3589,7 +3589,7 @@ pub fn xae_validate_match_clauses(cls: Val, genv: Val, is_adt: Val) -> Val {
 pub fn xae_eval_match_clauses_d(scrut: Val, cls: Val, lenv: Val, genv: Val, is_adt: Val, d: i64) -> Val {
     if cls.is_none() {
         if al_truthy(is_adt) {
-            xae_raise("Match failure")
+            xae_raise_nonl("Match failure")
         } else {
             (None, genv)
         }
@@ -6729,7 +6729,7 @@ pub fn xae_data_fields_loop(vlow: Val, fields: Val, idx: Val, nf: Val, vtag: Val
             sym("if"),
             chk,
             vec![sym("__xae_b_vec-ref"), sym("v"), idx],
-            vec![sym("__xa_b_error"), concat(vlow, "-", fstr, ": wrong variant")]
+            vec![sym("__xa_b_error"), concat("ADT accessor tag mismatch: ", vlow, "-", fstr)]
         ];
         let g1 = xae_env_define_global(accsym, xae_make_clo_t(vec![sym("v")], vec![body], None, genv, accsym.to_string(), None, None, None, vec![tpt], head(pts)), genv);
         xae_data_fields_loop(vlow, tail(fields), al_wrap((idx + 1)), nf, vtag, g1, tail(pts), tpt)
@@ -9175,8 +9175,8 @@ pub fn xae_b_symbol_to_string(args: Val, genv: Val) -> Val {
 pub fn xae_b_string_eq_at(args: Val, genv: Val) -> Val {
     xae_arity3(args, "string-eq-at");
     let s = xae_expect_str(head(args), "string-eq-at");
-    let off = xae_expect_int(head(tail(args)), "string-eq-at");
     let pat = xae_expect_str(nth(2, args), "string-eq-at");
+    let off = xae_expect_int(head(tail(args)), "string-eq-at");
     if ((off < 0) || (!al_truthy(xae_fix61p(off)))) {
         None
     } else {

@@ -142,11 +142,7 @@ def xa_acr_links_routines():
                                                 [
                                                     sym("let"),
                                                     [[sym("child_pid"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("job")], 120]]],
-                                                    [
-                                                        sym("if"),
-                                                        [sym(">"), sym("child_pid"), 1],
-                                                        [sym("sys-void"), sym("kill"), [sym("-"), 0, sym("child_pid")], 9]
-                                                    ]
+                                                    [sym("if"), [sym(">"), sym("child_pid"), 1], [sym("sys-void"), sym("kill"), sym("child_pid"), 9]]
                                                 ]
                                             ]
                                         ]

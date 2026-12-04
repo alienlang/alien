@@ -205,7 +205,7 @@ func xaAcrLinksRoutines() any {
 													[]any{
 														alSym("if"),
 														[]any{alSym(">"), alSym("child_pid"), 1},
-														[]any{alSym("sys-void"), alSym("kill"), []any{alSym("-"), 0, alSym("child_pid")}, 9},
+														[]any{alSym("sys-void"), alSym("kill"), alSym("child_pid"), 9},
 													},
 												},
 											},

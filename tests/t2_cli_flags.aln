@@ -1250,6 +1250,36 @@
     (chk (and (fx= (at rc6 0) 0) (fx= (at r6 0) 0) (s/contains (combined-out r6) "(err-at "))
          ">4 KiB frame stack guard catches overflow cleanly under ulimit -s 64 (no SIGSEGV)" f5)))
 
+;; Verify `--emit-air-l` passes AIR verification on statically disjoint-kind lowering and post-arena h.check lifetimes,
+;; and evaluates cleanly under `alien-air-eval --check-facts`.
+(def- run-emit-air-l-regress-group ((alien str) (comp str) (air-eval str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join tdir "r23_emit_air_l.aln"))
+         (airl (sh/path-join tdir "r23_emit_air_l.l.air"))
+         (_w (write-file src (cat "(struct Fp (x f64) (y f64))\n"
+                                  "(def id (x) x)\n"
+                                  "(def eq-pair-str ((p (pair i64 i64))) (equal p \"0123456789ab\"))\n"
+                                  "(def at-pair-0 ((x any)) (at (if nil x (cons 1 2)) 0))\n"
+                                  "(def nth-f64-0 ((x any)) (nth 0 (if nil x (f64 \"inf\"))))\n"
+                                  "(def arena-chk-after ((x any))\n"
+                                  "  (let* ((a (with-arena (make-fp x 3.0)))\n"
+                                  "         (b (make-fp x 1.0)))\n"
+                                  "    (list (fp-y a) (fp-y b))))\n"
+                                  "(def main ()\n"
+                                  "  (list (get (map) (f64 \"inf\"))\n"
+                                  "        (equal (f64 \"inf\") \"abc\")\n"
+                                  "        (eq-pair-str (cons 1 2))\n"
+                                  "        (at-pair-0 nil)\n"
+                                  "        (nth-f64-0 nil)\n"
+                                  "        (arena-chk-after (id 2.0))))\n")))
+         (em (sh/exec-env env-base (list alien "--compiler" comp "--emit-air-l" "--file" src "--out" airl) ""))
+         (f1 (chk (fx= (at em 0) 0)
+                  "--emit-air-l verifies disjoint-kind lowering and post-arena h.check lifetimes" fail))
+         (ev (if (fx= (at em 0) 0)
+               (sh/exec-env env-base (list air-eval "--check-facts" "--file" airl "--call" "main") "")
+               (vec 1 "" ""))))
+    (chk (and (fx= (at ev 0) 0) (equal (s/rstrip-nl (at ev 1)) "(nil nil nil 1 nil (3.0 1.0))"))
+         "alien-air-eval --check-facts evaluates emitted AIR-L for disjoint-kind and arena-check regress" f1)))
+
 ;; Entry point creating an isolated scratch directory and executing the CLI/tool regression groups.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((b-env (env-nonempty "BUILD" "build"))
@@ -1307,6 +1337,7 @@
              (f29 (run-cli-main-shadow-group alien tdir env-base f28))
              (f30 (run-strict-dead-group alien tdir env-base f29))
              (f31 (run-air-refine-and-guard-group alien comp tdir env-base f30))
+             (f32 (run-emit-air-l-regress-group alien comp air-eval tdir env-base f31))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
-        (if (fx= f31 0) 0 1)))))
+        (if (fx= f32 0) 0 1)))))

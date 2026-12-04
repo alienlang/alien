@@ -25018,10 +25018,11 @@ function xaBeX64CompileJit(forms, symalist, jitvbase) {
 /** @caps !io */
 function xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
   const forms = xaNormVecLits(forms0);
-  const _dchk = xaSbxCheckDepth(forms);
+  const mscratch = xaMacroScratchCapsP(caps);
+  const _dchk = (al_truthy(mscratch) ? true : xaSbxCheckDepth(forms));
   const _chk = xaCheckNoInternalOps(forms);
   const _pchk = xaCheckPureSyntax(forms);
-  const _sbok = xaSbValidateAst(forms);
+  const _sbok = (al_truthy(mscratch) ? true : xaSbValidateAst(forms));
   const _nchk = xaModChkNestedModimp(forms);
   const mforms = (al_truthy(xaModHasFormsP(forms)) ? xaExpandModules(forms) : forms);
   const _nomac = (
@@ -25029,8 +25030,8 @@ function xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
       ? (() => { throw new Error("defmacro is not supported inside xa-jit-sandbox; pre-expand macros first"); })()
       : true
   );
-  const expanded = xaExpandMacrosLim(mforms, 20000n);
-  const _dchk2 = xaSbxCheckDepth(expanded);
+  const expanded = xaExpandMacrosLim(mforms, (al_truthy(mscratch) ? 0n : 20000n));
+  const _dchk2 = (al_truthy(mscratch) ? true : xaSbxCheckDepth(expanded));
   const _nstd = xaSbCheckNoStdRedef(expanded);
   const pforms = xaAppendFast(xaPrepStdForms(expanded), expanded);
   const cspec = xaSandboxCapsSpec(caps);

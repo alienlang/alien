@@ -1618,7 +1618,9 @@ def xa_acr_rt_sched_routines():
                     [sym("pooled"), sym("i64"), 0]
                 ],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 24, 0],
+                [sym("call-void"), "rt_spin_lock", [sym("+"), sym("act"), 64]],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 32, 0],
+                [sym("call-void"), "rt_spin_unlock", [sym("+"), sym("act"), 64]],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 40, 0],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 48, 0],
                 [

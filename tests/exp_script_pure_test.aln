@@ -624,7 +624,17 @@
          (default "quote\"slash\\\nnext\tfield")
          (escaped-usage (cli/format-usage "app" "" (list (list "out" 'str "o" default))))
          (_32 (assert-true "usage renders a quoted string default on one line"
-                           (s/contains escaped-usage "(default: \"quote\\\"slash\\\\\\nnext\\tfield\")"))))
+                           (s/contains escaped-usage "(default: \"quote\\\"slash\\\\\\nnext\\tfield\")")))
+         ;; R17: short flags reject '=', whitespace, NUL, and control chars; long names reject NUL and control chars
+         (_33 (assert-err "R17 short '=' rejected" (cli/parse-args nil (list (list "eq" 'flag "=" nil "Eq")))))
+         (_34 (assert-err "R17 short '-=' rejected" (cli/parse-args nil (list (list "eq" 'flag "-=" nil "Eq")))))
+         (_35 (assert-err "R17 short space rejected" (cli/parse-args nil (list (list "sp" 'flag " " nil "Sp")))))
+         (_36 (assert-err "R17 short '- ' rejected" (cli/parse-args nil (list (list "sp" 'flag "- " nil "Sp")))))
+         (_37 (assert-err "R17 short NUL rejected" (cli/parse-args nil (list (list "nl" 'flag (bytes-byte 0) nil "Nl")))))
+         (_38 (assert-err "R17 short DEL rejected" (cli/parse-args nil (list (list "dl" 'flag (bytes-byte 127) nil "Dl")))))
+         (_39 (assert-err "R17 long NUL rejected" (cli/parse-args nil (list (list (cat "a" (bytes-byte 0) "b") 'flag nil nil "Nl")))))
+         (_40 (assert-err "R17 long ctrl 0x01 rejected" (cli/parse-args nil (list (list (cat "a" (bytes-byte 1) "b") 'flag nil nil "Ct")))))
+         (_41 (assert-err "R17 long DEL rejected" (cli/parse-args nil (list (list (cat "a" (bytes-byte 127) "b") 'flag nil nil "Dl"))))))
     'wave1-cli-ok))
 
 ;; Entry point running all pure module tests under --caps none and returning a summary list.

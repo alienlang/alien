@@ -27,8 +27,8 @@ try_mmap_file(Path) ->
 try_write_file(Path, Data) ->
     ['let', [[['rio-path#', str], Path], [['rio-data#', str], Data]], ['let', [[['rio-res#', [result, bool, str]], ['from-try', ['xa-try', [lambda, nil, '->', bool, ['write-file', 'rio-path#', 'rio-data#']]]]]], 'rio-res#']].
 
-%% Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure
-%% (caller needs !exec !try).
+%% Executes an external command and wraps its (exit-code stdout stderr) in Ok, even for a nonzero
+%% exit status (including 127 on failed execve). Returns Err only when sys-exec raises (!exec !try).
 % @macro
 try_sys_exec(Argv, StdinStr) ->
     ['let', [[['rio-argv#', [list, str]], Argv], [['rio-stdin#', str], StdinStr]], ['let', [[['rio-res#', [result, list, str]], ['from-try', ['xa-try', [lambda, nil, '->', list, ['sys-exec', 'rio-argv#', 'rio-stdin#']]]]]], 'rio-res#']].

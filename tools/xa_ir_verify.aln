@@ -371,24 +371,26 @@
     ((or (eq va 'alloc) (eq vb 'alloc)) t)
     ((or (eq va 'uninit) (eq vb 'uninit)) 'uninit)
     ((or (eq va 'nfx) (eq vb 'nfx)) 'nfx)
+    ((and (eq va 'fx) (eq vb 'fx)) 'fx)
     (t nil)))
 
-;; Update only left-hand slots whose taint changes in the join.
+;; Update only left-hand slots whose taint changes in the join; a slot that becomes clean (nil) is removed, since every
+;; reader treats a present key with an unknown tag as raw.
 (def xav-rslots-merge-left ((ks xai-int-list) (a xai-rslots-map) (b xai-rslots-map)) -> xai-rslots-map
   (if (null ks)
     a
     (let* ((k (car ks))
            (old (get a k))
            (v (xav-rslots-merge-val old (get b k))))
-      (xav-rslots-merge-left (cdr ks) (if (eq v old) a (put a k v)) b))))
+      (xav-rslots-merge-left (cdr ks) (cond ((eq v old) a) ((null v) (del a k)) (t (put a k v))) b))))
 
-;; Add right-only slots, demoting allocation pointers that lack left-hand proof.
+;; Add right-only slots, demoting allocation pointers that lack left-hand proof (a right-only 'fx slot joins clean).
 (def xav-rslots-merge-right ((ks xai-int-list) (acc xai-rslots-map) (b xai-rslots-map)) -> xai-rslots-map
   (if (null ks)
     acc
-    (let ((k (car ks)))
-      (xav-rslots-merge-right (cdr ks)
-        (if (has acc k) acc (put acc k (xav-rslots-merge-val nil (get b k)))) b))))
+    (let* ((k (car ks))
+           (v (if (has acc k) nil (xav-rslots-merge-val nil (get b k)))))
+      (xav-rslots-merge-right (cdr ks) (if (null v) acc (put acc k v)) b))))
 
 ;; Reuse an equal slot map, or update a persistent input only at changed slots.
 (def xav-rslots-merge ((a xai-rslots-map) (b xai-rslots-map)) -> xai-rslots-map
@@ -1468,7 +1470,7 @@
     (t
      (let ((rtag (get rslots roff)))
        (cond
-         ((eq rtag 'nfx) 1)
+         ((or (eq rtag 'nfx) (eq rtag 'fx)) 1)
          ((eq rtag 'uninit) (if gc-p 2 3))
          ((not (null rtag)) 2)
          (gc-p 1)
@@ -1969,10 +1971,239 @@
       (xav-vid-match-mask-loop vids v1 v2 (fx+ r 1)
         (if (or (fx= vr v1) (fx= vr v2)) (fxor acc (xav-bit r)) acc)))))
 
+;; Copy-equivalence partitions: a list of 16 class representatives (the lowest-numbered GPR holding the same 64-bit
+;; value), so `(0 1 ... 15)` means no two registers are known equal.
+(def xav-eq-identity () -> list
+  (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))
+
+;; Seed vid map for a partition (each register mapped to its representative, singletons left implicit); nil is identity.
+(def xav-eq-to-vids (eq0 (r i64) (m xai-int-int-map)) -> xai-int-int-map
+  (cond
+    ((not (pairp eq0)) m)
+    ((fx= (car eq0) r) (xav-eq-to-vids (cdr eq0) (fx+ r 1) m))
+    (t (xav-eq-to-vids (cdr eq0) (fx+ r 1) (put m r (car eq0))))))
+
+;; Canonical partition of a simulated vid map: each register maps to the lowest register sharing its vid (`first`
+;; remembers the first register seen per vid), in one pass.
+(def xav-eq-canon ((vids xai-int-int-map) (r i64) (first xai-int-int-map) (acc list)) -> list
+  (if (fx>= r 16)
+    (reverse acc)
+    (let* ((id (get-or vids r r))
+           (f (get first id)))
+      (if (null f)
+        (xav-eq-canon vids (fx+ r 1) (put first id r) (cons r acc))
+        (xav-eq-canon vids (fx+ r 1) first (cons f acc))))))
+
+;; One-pass meet of two partitions keyed by the representative pair `16 * a + b`: registers stay equal only when equal
+;; in both.
+(def xav-eq-meet-loop ((a list) (b list) (r i64) (first xai-int-int-map) (acc list)) -> list
+  (if (or (null a) (null b))
+    (reverse acc)
+    (let* ((k (fx+ (fx* (car a) 16) (car b)))
+           (f (get first k)))
+      (if (null f)
+        (xav-eq-meet-loop (cdr a) (cdr b) (fx+ r 1) (put first k r) (cons r acc))
+        (xav-eq-meet-loop (cdr a) (cdr b) (fx+ r 1) first (cons f acc))))))
+
+;; Meet (intersection) of two copy partitions at a CFG join.
+(def xav-eq-meet ((a list) (b list)) -> list
+  (if (equal a b) a (xav-eq-meet-loop a b 0 (map) nil)))
+
+;; Fixnum-test implications: an alist of `(f . w)` sorted by `f`, each meaning register `f` nonzero proves register `w`
+;; a fixnum (the flag a `(1 t w) (31 t 7) (140 "e" f) (141 f)` test leaves for a later `test f, f` branch).
+(def xav-impl-kill ((impl list) (wm i64) (acc list)) -> list
+  (cond
+    ((null impl) (reverse acc))
+    ((or (not (fx= (fxand wm (xav-bit (car (car impl)))) 0)) (not (fx= (fxand wm (xav-bit (cdr (car impl)))) 0)))
+     (xav-impl-kill (cdr impl) wm acc))
+    (t (xav-impl-kill (cdr impl) wm (cons (car impl) acc)))))
+
+;; Insert implication `(f . w)` into a sorted alist that holds no entry for `f`.
+(def xav-impl-add ((impl list) (f i64) (w i64) (acc list)) -> list
+  (if (or (null impl) (fx> (car (car impl)) f))
+    (xav-append-fast (reverse acc) (cons (cons f w) impl))
+    (xav-impl-add (cdr impl) f w (cons (car impl) acc))))
+
+;; Witness register an implication alist records for flag `f`, or -1.
+(def xav-impl-get ((impl list) (f i64)) -> i64
+  (cond
+    ((null impl) -1)
+    ((fx= (car (car impl)) f) (cdr (car impl)))
+    (t (xav-impl-get (cdr impl) f))))
+
+;; Meet of sorted implication alists at a CFG join: keep the entries both paths carry.
+(def xav-impl-meet ((a list) (b list) (acc list)) -> list
+  (cond
+    ((or (null a) (null b)) (reverse acc))
+    ((fx< (car (car a)) (car (car b))) (xav-impl-meet (cdr a) b acc))
+    ((fx> (car (car a)) (car (car b))) (xav-impl-meet a (cdr b) acc))
+    ((fx= (cdr (car a)) (cdr (car b))) (xav-impl-meet (cdr a) (cdr b) (cons (car a) acc)))
+    (t (xav-impl-meet (cdr a) (cdr b) acc))))
+
+;; Witness `w` when the `(141 f)` at `idx` completes `(1 t w) (31 t 7) (140 "e" f) (141 f)` inside the block range that
+;; starts at `lo` (so f = 1 exactly when `w & 7 == 0`), else -1. `w` must survive the test (w != t, w != f).
+(def xav-impl-idiom-w ((imap xai-inst-vec) (lo i64) (idx i64) (f i64)) -> i64
+  (if (fx< (fx- idx 3) lo)
+    -1
+    (let ((i1 (at imap (fx- idx 1)))
+          (i2 (at imap (fx- idx 2)))
+          (i3 (at imap (fx- idx 3))))
+      (if (and (fx= (car i1) 140) (equal (nth 1 i1) "e") (equal (nth 2 i1) f)
+               (fx= (car i2) 31) (equal (nth 2 i2) 7)
+               (fx= (car i3) 1) (equal (nth 1 i3) (nth 1 i2)) (numberp (nth 2 i3))
+               (not (equal (nth 2 i3) (nth 1 i2))) (not (equal (nth 2 i3) f)))
+        (nth 2 i3)
+        -1))))
+
+;; Forward-simulate copy vids and implications together over `[idx, limit)` of the block range starting at `lo`
+;; (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the implications it
+;; touches before a completed fixnum test adds one), returning `(values vids impl)`.
+(def xav-eqi-sim-loop ((imap xai-inst-vec) (lo i64) (idx i64) (limit i64) (vids xai-int-int-map) (nid i64) (impl list))
+  (if (fx>= idx limit)
+    (values vids impl)
+    (let* ((ins (at imap idx))
+           (op (car ins)))
+      (if (fx= op 1)
+        (let ((d (nth 1 ins))
+              (s (nth 2 ins)))
+          (xav-eqi-sim-loop imap lo (fx+ idx 1) limit (put vids d (get-or vids s s)) nid
+            (if (null impl) impl (xav-impl-kill impl (xav-bit d) nil))))
+        (let ((wm (xav-gpr-write-superset ins)))
+          (cond
+            ((fx= wm 0) (xav-eqi-sim-loop imap lo (fx+ idx 1) limit vids nid impl))
+            ((fx= wm 65535) (xav-eqi-sim-loop imap lo (fx+ idx 1) limit (map) 16 nil))
+            (t
+             (bind (v2 nid2) (xav-vid-kill-mask vids wm 0 nid)
+               (let* ((k (if (null impl) impl (xav-impl-kill impl wm nil)))
+                      (w (if (and (fx= op 141) (numberp (nth 1 ins))) (xav-impl-idiom-w imap lo idx (nth 1 ins)) -1)))
+                 (xav-eqi-sim-loop imap lo (fx+ idx 1) limit v2 nid2 (if (fx< w 0) k (xav-impl-add k (nth 1 ins) w nil))))))))))))
+
+;; Entry facts of the must pre-pass: the identity copy partition paired with no implications.
+(def xav-eqi-identity () -> list
+  (cons (xav-eq-identity) nil))
+
+;; Meet of pre-pass facts `(partition . implications)` at a CFG join.
+(def xav-eqi-meet ((a list) (b list)) -> list
+  (if (equal a b) a (cons (xav-eq-meet (car a) (car b)) (xav-impl-meet (cdr a) (cdr b) nil))))
+
+;; Exit facts of block `[s, e)` entered with pre-pass facts `st`.
+(def xav-eqi-transfer ((imap xai-inst-vec) (s i64) (e i64) (st list)) -> list
+  (bind (vids impl) (xav-eqi-sim-loop imap s s e (xav-eq-to-vids (car st) 0 (map)) 16 (cdr st))
+    (cons (if (fx= (map-len vids) 0) (xav-eq-identity) (xav-eq-canon vids 0 (map) nil)) impl)))
+
+;; Edge on which the flag tested by a block-ending `(28 f f) (5|6 cc tgt)` is nonzero ("e": the fall-through, "ne": a
+;; local target), as `(values blk mask)` with the bit of the witness that the implications reaching the test prove a
+;; fixnum there; `(values -1 0)` when the block has no such test or no implication covers `f`.
+(def xav-impl-guard-edge ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) impl0)
+  (let ((i0 (fx- e 1)))
+    (if (or (not (pairp impl0)) (fx< (fx- i0 1) s))
+      (values -1 0)
+      (let ((ins0 (at imap i0))
+            (ins1 (at imap (fx- i0 1))))
+        (if (not (and (or (fx= (car ins0) 5) (fx= (car ins0) 6))
+                      (fx= (car ins1) 28) (numberp (nth 1 ins1)) (equal (nth 1 ins1) (nth 2 ins1))))
+          (values -1 0)
+          (let* ((f (nth 1 ins1))
+                 (cc (nth 1 ins0))
+                 (tgt (nth 2 ins0))
+                 (tk (xav-lbl-key tgt))
+                 (blk (cond
+                        ((equal cc "e")
+                         (if (or (xav-trap-label-p tgt) (and (has l2b tk) (not (fx= (get l2b tk) fall-blk)))) fall-blk -1))
+                        ((equal cc "ne")
+                         (if (and (has l2b tk) (not (fx= (get l2b tk) fall-blk))) (get l2b tk) -1))
+                        (t -1))))
+            (if (fx< blk 0)
+              (values -1 0)
+              (bind (_vids impl) (xav-eqi-sim-loop imap s s (fx- i0 1) (map) 16 impl0)
+                (let ((w (xav-impl-get impl f)))
+                  (if (fx< w 0) (values -1 0) (values blk (xav-bit w))))))))))))
+
+;; Blocks entered through lea-rip-taken local labels (catch handlers and any other address-taken target): their
+;; entry facts stay identity because such edges carry no register copies or tests the pre-pass can see.
+(def xav-eq-addr-blks ((imap xai-inst-vec) (i i64) (n i64) (l2b xai-str-int-map) (acc xai-int-set)) -> xai-int-set
+  (if (fx>= i n)
+    acc
+    (let ((ins (at imap i)))
+      (xav-eq-addr-blks imap (fx+ i 1) n l2b
+        (if (and (fx= (car ins) 15) (has l2b (xav-lbl-key (nth 2 ins))))
+          (put acc (get l2b (xav-lbl-key (nth 2 ins))) t)
+          acc)))))
+
+;; True when the function holds a fixnum tag test (`(13 r 7)` or `(31 r 7)`), the only shapes whose guard edges read
+;; the pre-pass facts; other functions skip the pre-pass.
+(def xav-eq-has-fx-test-p ((imap xai-inst-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((ins (at imap i)))
+      (if (and (or (fx= (car ins) 13) (fx= (car ins) 31)) (equal (nth 2 ins) 7))
+        t
+        (xav-eq-has-fx-test-p imap (fx+ i 1) n)))))
+
+;; Propagate block exit facts `out` to successors, meeting at joins and pinning address-taken blocks to identity.
+(def xav-eq-prop ((succs xai-int-list) (out list) (addr xai-int-set) (in-m map) (wl xai-int-list))
+  (if (null succs)
+    (values in-m wl)
+    (let* ((sb (car succs))
+           (old (get in-m sb))
+           (new (cond ((has addr sb) (xav-eqi-identity)) ((null old) out) (t (xav-eqi-meet old out)))))
+      (if (equal new old)
+        (xav-eq-prop (cdr succs) out addr in-m wl)
+        (xav-eq-prop (cdr succs) out addr (put in-m sb new) (cons sb wl))))))
+
+;; Worklist for the must pre-pass; on a step-budget overrun it returns an empty map (every block identity).
+(def xav-eq-wl ((wl xai-int-list) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map)
+                (fn-name str) (has-jtbl-meta bool) (jtbl-map xai-jtbl-map) (addr xai-int-set) (in-m map) (steps i64))
+  (cond
+    ((null wl) in-m)
+    ((fx<= steps 0) (map))
+    (t
+     (let* ((b (car wl))
+            (br (get bmap b))
+            (out (xav-eqi-transfer imap (nth 0 br) (nth 1 br) (get in-m b))))
+       (bind (succs _is-jtbl err _disp) (xav-amir-block-succs b nb bmap imap llist l2b fn-name has-jtbl-meta jtbl-map)
+         (if (not (null err))
+           (xav-eq-wl (cdr wl) nb bmap imap llist l2b fn-name has-jtbl-meta jtbl-map addr in-m (fx- steps 1))
+           (bind (in2 wl2) (xav-eq-prop succs out addr in-m (cdr wl))
+             (xav-eq-wl wl2 nb bmap imap llist l2b fn-name has-jtbl-meta jtbl-map addr in2 (fx- steps 1)))))))))
+
+;; Seed the pre-pass with identity facts at every block in `bs` (the address-taken roots).
+(def xav-eq-seed-roots ((bs xai-int-list) (in-m map)) -> map
+  (if (null bs) in-m (xav-eq-seed-roots (cdr bs) (put in-m (car bs) (xav-eqi-identity)))))
+
+;; Must pre-pass for one MIR function: block -> `(partition . implications)`, the GPRs proven bit-identical and the
+;; fixnum-test flags valid on every path into the block (meet = intersection). The entry and every address-taken block
+;; (catch handlers, entered by unwinding rather than by a CFG edge) are roots with identity facts, so a handler's
+;; successors meet the handler path too. Only fixnum-guard edges consume the result.
+(def xav-amir-copy-eq ((n i64) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map)
+                       (fn-name str) (has-jtbl-meta bool) (jtbl-map xai-jtbl-map)) -> map
+  (if (not (xav-eq-has-fx-test-p imap 0 n))
+    (map)
+    (let* ((addr (xav-eq-addr-blks imap 0 n l2b (map)))
+           (roots (map-keys addr)))
+      (xav-eq-wl (cons 0 roots) nb bmap imap llist l2b fn-name has-jtbl-meta jtbl-map addr
+        (xav-eq-seed-roots roots (put (map) 0 (xav-eqi-identity))) (fx+ 1000 (fx* 64 nb))))))
+
+;; rbp offset of the frame slot that a fixnum guard re-tests right after reloading it, `(2 tr 5 off) (13 tr 7) (5|6 ..)`
+;; ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a
+;; slot holding a tagged value, so raw or uninitialized words stay raw). Nil otherwise.
+(def xav-fx-guard-slot ((imap xai-inst-vec) (s i64) (e i64))
+  (let ((i0 (fx- e 1)))
+    (if (fx< (fx- i0 2) s)
+      nil
+      (let ((ins1 (at imap (fx- i0 1)))
+            (ins2 (at imap (fx- i0 2))))
+        (if (and (fx= (car ins1) 13) (fx= (nth 2 ins1) 7)
+                 (fx= (car ins2) 2) (fx= (nth 1 ins2) (nth 1 ins1)) (not (fx= (nth 1 ins2) 5)) (fx= (nth 2 ins2) 5)
+                 (numberp (nth 3 ins2)) (fx= (fxand (nth 3 ins2) 7) 0) (fx<= (nth 3 ins2) -16))
+          (nth 3 ins2)
+          nil)))))
+
 ;; Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
 ;; Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
-;; Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none).
-(def xav-fx-guard-edge ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64))
+;; Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none); `eq0` seeds the copy
+;; simulation with the registers proven equal at block entry (xav-amir-copy-eq), so copies made in predecessors count.
+(def xav-fx-guard-edge ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) eq0)
   (let ((i0 (fx- e 1)))
     (if (fx< i0 (fx+ s 1))
       (values -1 0)
@@ -2008,11 +2239,11 @@
                             (and (fx= (car ins2) 25) (fx= (nth 1 ins2) tr))))
                    (let* ((ins2 (at imap (fx- i0 2)))
                           (r2 (nth 2 ins2))
-                          (vids (xav-vid-sim-loop imap s (fx- i0 2) (map) 16))
+                          (vids (xav-vid-sim-loop imap s (fx- i0 2) (xav-eq-to-vids eq0 0 (map)) 16))
                           (v1 (get-or vids tr tr))
                           (v2 (get-or vids r2 r2)))
                      (values fx-blk (xav-vid-match-mask-loop vids v1 v2 0 0)))
-                   (let* ((vids (xav-vid-sim-loop imap s (fx- i0 1) (map) 16))
+                   (let* ((vids (xav-vid-sim-loop imap s (fx- i0 1) (xav-eq-to-vids eq0 0 (map)) 16))
                           (v1 (get-or vids tr tr)))
                      (values fx-blk (xav-vid-match-mask-loop vids v1 v1 0 0))))))
               ;; Pattern B: [(25 tmp r2)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5|6 "ne"|"e" tgt)
@@ -2027,14 +2258,46 @@
                             (and (fx= (car ins3) 25) (fx= (nth 1 ins3) tmp))))
                    (let* ((ins3 (at imap (fx- i0 3)))
                           (r2 (nth 2 ins3))
-                          (vids (xav-vid-sim-loop imap s (fx- i0 3) (map) 16))
+                          (vids (xav-vid-sim-loop imap s (fx- i0 3) (xav-eq-to-vids eq0 0 (map)) 16))
                           (v1 (get-or vids tmp tmp))
                           (v2 (get-or vids r2 r2)))
                      (values fx-blk (xav-vid-match-mask-loop vids v1 v2 0 0)))
-                   (let* ((vids (xav-vid-sim-loop imap s (fx- i0 2) (map) 16))
+                   (let* ((vids (xav-vid-sim-loop imap s (fx- i0 2) (xav-eq-to-vids eq0 0 (map)) 16))
                           (v1 (get-or vids tmp tmp)))
                      (values fx-blk (xav-vid-match-mask-loop vids v1 v1 0 0))))))
               (t (values -1 0)))))))))
+
+;; Identify a 64-bit zero-equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`) or `(10 r 0)` (`cmpq r, 0`)
+;; followed by `(5|6 "e"|"ne" tgt)`. On the ZF=1 successor edge (`z-blk`), `r` is provably 64-bit 0 (Alien tagged
+;; fixnum 0), returning `(values z-blk (xav-bit r))` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+(def xav-zero-guard-edge ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64))
+  (let ((i0 (fx- e 1)))
+    (if (fx< i0 (fx+ s 1))
+      (values -1 0)
+      (let* ((ins0 (at imap i0))
+             (op0 (car ins0))
+             (ins1 (at imap (fx- i0 1)))
+             (op1 (car ins1))
+             (r (cond
+                  ((and (fx= op1 28) (numberp (nth 1 ins1)) (equal (nth 1 ins1) (nth 2 ins1))) (nth 1 ins1))
+                  ((and (fx= op1 10) (numberp (nth 1 ins1)) (equal (nth 2 ins1) 0)) (nth 1 ins1))
+                  (t -1))))
+        (if (or (fx< r 0) (fx>= r 16) (not (or (fx= op0 5) (fx= op0 6))))
+          (values -1 0)
+          (let* ((cc (nth 1 ins0))
+                 (tgt (nth 2 ins0))
+                 (tk (xav-lbl-key tgt))
+                 (z-blk (cond
+                          ((equal cc "ne")
+                           (if (or (xav-trap-label-p tgt) (and (has l2b tk) (not (fx= (get l2b tk) fall-blk))))
+                             fall-blk
+                             -1))
+                          ((equal cc "e")
+                           (if (and (has l2b tk) (not (fx= (get l2b tk) fall-blk)))
+                             (get l2b tk)
+                             -1))
+                          (t -1))))
+            (if (fx< z-blk 0) (values -1 0) (values z-blk (xav-bit r)))))))))
 
 ;;; ============================================================================
 ;;; Section 6: Part B -- Exhaustive 0..176 (174-Opcode) x86-64 Encoder Cross-Checker
@@ -3613,6 +3876,12 @@
                  (not (xav-air-clauses-has-attr-p cls "safepoint")))))
       (t nil))))
 
+;; Worklist step budget for the Rule P1 dataflow of an `nblks`-block function. The union lattice is monotone, so the
+;; budget only guards against runaway input; it grows with the function (a 1047-block recv-match-heavy `xa-cli-main`
+;; converges in about 25k block visits) instead of a flat 20000 that falsely rejected valid large functions.
+(def xav-air-p1-step-bound ((nblks i64)) -> i64
+  (fx+ 20000 (fx* 64 nblks)))
+
 ;; Worklist dataflow driver verifying Rule P1 and Alloc-Init-Tag across all reachable blocks, terminators, and handler edges of an AIR function.
 (def xav-air-p1-wl-loop ((wl xai-int-list) (blk-m xai-inst-map) (b2i xai-str-int-map) (fn-eff-map xai-str-set) (in-m xai-p1-state-map) (fn-name str) (steps i64))
   (cond
@@ -3711,7 +3980,8 @@
                                          (let* ((blk-m (xav-air-index-blks-m blks (map)))
                                                 (e-defd (xav-air-p1-add-param-ptrs fparams (map)))
                                                 (in0 (put (map) 0 (list e-defd (map) (map))))
-                                                (p1-err (xav-air-p1-wl-loop (list 0) blk-m b2i fn-eff-map in0 fn-name 20000)))
+                                                (p1-err (xav-air-p1-wl-loop (list 0) blk-m b2i fn-eff-map in0 fn-name
+                                                          (xav-air-p1-step-bound (xav-list-len blks)))))
                                            (if (not (null p1-err))
                                              (values nil p1-err)
                                              (values t "OK"))))))))))))))))))))))))
@@ -3820,6 +4090,11 @@
 
 ;; Verify a parsed (air-module ...) S-expression
 (def xav-air-verify-mod (mod-form)
+  (xav-air-verify-mod-opts mod-form nil))
+
+;; Verify a parsed (air-module ...) S-expression; `allow-empty` accepts a well-formed module with zero functions (a
+;; macro-only source whose dump has no MIR either, so nothing is left unverified) instead of rejecting it.
+(def xav-air-verify-mod-opts (mod-form (allow-empty bool))
   (if (or (not (pairp mod-form))
           (not (equal (xav-air-id (car mod-form)) "air-module"))
           (fx< (xav-list-len mod-form) 2))
@@ -3828,6 +4103,8 @@
       (cond
         ((null ok-s)
          (values nil err-s 0))
+        ((and (null fns) allow-empty)
+         (values t "OK" 0))
         ((null fns)
          (values nil "air-module contains zero functions" 0))
         (t
@@ -4098,6 +4375,19 @@
                 (t fx0))))
     (xav-amir-pack-aux h1 fx1 u1)))
 
+;; Proven-fixnum provenance through the frame: an 8-byte `mov-rm` reload of an aligned slot tagged 'fx (last written
+;; with a proven fixnum, see the AIR mov-mr rule) sets the destination's `fx` bit in packed provenance mask `aux`.
+(def xav-amir-fx-slot-load ((aux i64) (ins list) (rsp i64) (framed bool) (rslots xai-rslots-map) (fpm xai-fp-map)) -> i64
+  (if (or (not framed) (not (fx= (car ins) 2)) (fx= (map-len rslots) 0))
+    aux
+    (let ((be (xav-fp-base-ea (nth 2 ins) rsp framed fpm)))
+      (if (not (numberp be))
+        aux
+        (let ((roff (fx+ (fx+ be (nth 3 ins)) 8)))
+          (if (and (fx= (fxand roff 7) 0) (eq (get rslots roff) 'fx))
+            (fxor aux (fxshl (xav-bit (nth 1 ins)) 16))
+            aux))))))
+
 ;; Map a callee-saved root register (`rbx`=3, `r14`=14, `r15`=15) to its saved-status bit in the MIR abstract state flags.
 (def xav-amir-cs-saved-bit ((r i64)) -> i64
   (case r (3 8) (14 16) (15 32) (else 0)))
@@ -4132,6 +4422,7 @@
   (cond
     ((null ks) nil)
     ((and (not (eq (get rslots (car ks)) 'nfx))
+          (not (eq (get rslots (car ks)) 'fx))
           (xav-amir-is-gc-slot-p framed has-pushi nslots (car ks)))
      t)
     (t (xav-amir-rslots-has-gc-loop (cdr ks) rslots framed has-pushi nslots))))
@@ -4235,7 +4526,7 @@
     ((null ks) nil)
     ((let ((v (get rslots (car ks))))
        (cond
-         ((eq v 'nfx) nil)
+         ((or (eq v 'nfx) (eq v 'fx)) nil)
          ((eq v 'uninit) (xav-amir-is-gc-slot-p framed has-pushi lo (car ks)))
          (t (xav-amir-is-gc-slot-p framed has-pushi hi (car ks)))))
      t)
@@ -4368,8 +4659,7 @@
                ((and (fx= (fxand roff 7) 0) (fx<= roff -16))
                 (cond
                   ((equal imm 7) (values vk (put rslots roff 'nfx) nfx))
-                  ((equal (mod imm 8) 0)
-                   (values vk (if (has rslots roff) (del rslots roff) rslots) nfx))
+                  ((equal (mod imm 8) 0) (values vk (put rslots roff 'fx) nfx))
                   (t (values vk (put rslots roff t) nfx))))
                (t
                 (values vk (xav-amir-taint-store-range roff (fx+ roff 8) rslots) nfx))))
@@ -4447,7 +4737,8 @@
             (values (xav-vk-set vk dst 2) rslots (xav-nfx-clr nfx dst)))
            (t
             (values (xav-vk-set vk dst 3) rslots (xav-nfx-clr nfx dst))))))
-      ;; mov-mr (3 base off src): track AIR GC-slot range [-8*(nslots+1)..-16] + nfx
+      ;; mov-mr (3 base off src): track AIR GC-slot range [-8*(nslots+1)..-16] + nfx; a tagged proven-fixnum source makes
+      ;; an 'fx slot, whose reload keeps that proof (xav-amir-fx-slot-load)
       ((3)
        (let* ((base (nth 1 ins)) (off (nth 2 ins)) (src (nth 3 ins))
               (be (xav-fp-base-ea base rsp framed fpm)))
@@ -4457,6 +4748,8 @@
                ((and (fx= (fxand roff 7) 0) (fx<= roff -16))
                 (let ((sk (xav-vk-get vk src)))
                   (cond
+                    ((and (fx= sk 1) (xav-amir-fx-has-p aux src))
+                     (values vk (put rslots roff 'fx) nfx))
                     ((or (fx= sk 2) (fx= sk 0))
                      (values vk (put rslots roff t) nfx))
                     ((xav-nfx-p nfx src)
@@ -4672,7 +4965,8 @@
                                             (not (fx= (fxand r12b (xav-bit (nth 1 ins))) 0))))
                                    (fxor b0 (xav-bit (nth 1 ins))))
                                   (t b0)))))
-                        (aux1 (xav-amir-step-aux ins prev-ins prev-aux aux vk amask wmask))
+                        (aux1 (xav-amir-fx-slot-load (xav-amir-step-aux ins prev-ins prev-aux aux vk amask wmask)
+                                ins rsp framed rslots fpm))
                         (fpm1 (xav-step-fpm ins rsp framed fpm wmask)))
                    ;; 3. Opcode-specific transfers
                    (cond
@@ -4769,7 +5063,7 @@
                                   (pop-vk (cond
                                             ((or (fx= r 5) (not framed)) 2)
                                             ((fx> poff -16) 2)
-                                            ((eq rtag 'nfx) 1)
+                                            ((or (eq rtag 'nfx) (eq rtag 'fx)) 1)
                                             ((eq rtag 'uninit)
                                              (if (or (not (xav-flag-p f4 1024))
                                                      (xav-amir-is-gc-slot-p framed has-pushi nhi poff))
@@ -4942,6 +5236,26 @@
                                   (nnfx (if raw-ld (xav-nfx-clr nnfx0 (xav-amir-load-dst ins)) nnfx0)))
                              (values t (xav-amir-mk-st rsp nslots (xav-flag-clr f4 512) am1 b1 nvk nrslots soffs1 aux1 nnfx fpm1) nil)))))))))))))))))
 
+;; Mark every GPR whose bit is set in `mask` tagged (`1`): on a fixnum-guard edge those registers are proven to hold a
+;; value with its low 3 bits clear, i.e. a valid fixnum, whatever raw producer (imul by an odd constant, add of a raw
+;; operand) last wrote them, so R1 may root them and arithmetic on two of them stays tagged.
+(def xav-vk-fx-mask-loop ((vk i64) (mask i64) (r i64)) -> i64
+  (if (fx>= r 16)
+    vk
+    (xav-vk-fx-mask-loop (if (fx= (fxand mask (xav-bit r)) 0) vk (xav-vk-set vk r 1)) mask (fx+ r 1))))
+
+;; Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, r12, r13,
+;; frame-derived copies (`fpm`, field 10) and allocation-pointer copies (`amask`, field 3) of state `st`.
+(def xav-fx-vk-mask ((mask i64) (st list)) -> i64
+  (xav-fx-vk-mask-loop (fxand mask (fxand (fxxor 12336 65535) (fxxor (fxand (nth 3 st) 65535) 65535))) (nth 10 st) 0))
+
+;; Clear the bits of `mask` whose register has a frame-pointer provenance entry in `fpm`.
+(def xav-fx-vk-mask-loop ((mask i64) (fpm xai-fp-map) (r i64)) -> i64
+  (cond
+    ((or (fx>= r 16) (fx= (map-len fpm) 0)) mask)
+    ((and (not (fx= (fxand mask (xav-bit r)) 0)) (has fpm r)) (xav-fx-vk-mask-loop (fxxor mask (xav-bit r)) fpm (fx+ r 1)))
+    (t (xav-fx-vk-mask-loop mask fpm (fx+ r 1)))))
+
 ;; Set the value-kind of every GPR whose bit is set in `mask` to raw (`2`) after a call or exception clobber.
 (def xav-vk-clobber-mask-loop ((vk i64) (mask i64) (r i64)) -> i64
   (if (fx>= r 16)
@@ -5033,8 +5347,55 @@
        (equal (at imap (fx+ idx 9)) (list 1 0 7))
        (equal (at imap (fx+ idx 10)) (list 60 11))))
 
+;; Raw-slot map without its 'fx proofs (they become clean, i.e. tagged): a catch handler sees the frame as it is at the
+;; throw, not at the lea that registered it, so it gets no fixnum proof a later store in the region could have voided.
+(def xav-rslots-drop-fx ((rslots xai-rslots-map)) -> xai-rslots-map
+  (if (fx= (map-len rslots) 0) rslots (xav-rslots-drop-fx-loop (map-keys rslots) rslots)))
+
+;; Delete the 'fx entries among keys `ks` of `rslots`.
+(def xav-rslots-drop-fx-loop ((ks xai-int-list) (rslots xai-rslots-map)) -> xai-rslots-map
+  (cond
+    ((null ks) rslots)
+    ((eq (get rslots (car ks)) 'fx) (xav-rslots-drop-fx-loop (cdr ks) (del rslots (car ks))))
+    (t (xav-rslots-drop-fx-loop (cdr ks) rslots))))
+
+;; Static data label whose raw address register `r` still holds from an earlier same-block `lea-rip`, or nil.
+(def xav-amir-lrip-get ((lrip list) (r i64))
+  (cond
+    ((null lrip) nil)
+    ((fx= (car (car lrip)) r) (cdr (car lrip)))
+    (t (xav-amir-lrip-get (cdr lrip) r))))
+
+;; Keep the lea-rip provenance entries whose register is outside the write mask `wm`.
+(def xav-amir-lrip-kill ((lrip list) (wm i64) (acc list)) -> list
+  (cond
+    ((null lrip) (reverse acc))
+    ((fx= (fxand wm (xav-bit (car (car lrip)))) 0) (xav-amir-lrip-kill (cdr lrip) wm (cons (car lrip) acc)))
+    (t (xav-amir-lrip-kill (cdr lrip) wm acc))))
+
+;; Advance same-block lea-rip provenance across `ins`: drop every register `ins` may write (fail-closed superset, all
+;; registers on calls and unknown ops), then record `(15 r L)` as `r` holding label L's raw address.
+(def xav-amir-lrip-step ((ins list) (lrip list)) -> list
+  (let* ((wm (xav-gpr-write-superset ins))
+         (kept (if (or (null lrip) (fx= wm 0)) lrip (xav-amir-lrip-kill lrip wm nil))))
+    (if (and (fx= (car ins) 15) (numberp (nth 1 ins)) (stringp (nth 2 ins)))
+      (cons (cons (nth 1 ins) (nth 2 ins)) kept)
+      kept)))
+
+;; Previous instruction handed to the static-object tagging rules: when `ins` tags (lea-rm 14 / add-ri 11) a register
+;; that still holds a lea-rip raw address from earlier in the block (a scheduler or the Rule-5d move commute may slot
+;; independent instructions in between), the synthetic adjacent `(15 r L)`; otherwise the real previous instruction.
+(def xav-amir-lrip-prev ((ins list) prev-ins (lrip list))
+  (if (null lrip)
+    prev-ins
+    (let* ((op (car ins))
+           (r (cond ((fx= op 14) (nth 2 ins)) ((fx= op 11) (nth 1 ins)) (t -1)))
+           (lbl (if (fx< r 0) nil (xav-amir-lrip-get lrip r))))
+      (if (null lbl) prev-ins (list 15 r lbl)))))
+
 ;; Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
-(def xav-amir-exec-blk ((idx i64) (end i64) (imap xai-inst-vec) (st list) (fn-name str) meta-ngc (is-jtbl bool) (l2b xai-str-int-map) (rt-tbls list) (code-lbls xai-str-set) (catch-edges xai-edge-list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64))
+;; `lrip` tracks registers still holding a same-block lea-rip address (see xav-amir-lrip-step); it starts empty per block.
+(def xav-amir-exec-blk ((idx i64) (end i64) (imap xai-inst-vec) (st list) (fn-name str) meta-ngc (is-jtbl bool) (l2b xai-str-int-map) (rt-tbls list) (code-lbls xai-str-set) (catch-edges xai-edge-list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64) (lrip list))
   (cond
     ((fx>= idx end)
      (values t st catch-edges nil))
@@ -5078,20 +5439,22 @@
             (cur-aux (nth 8 st))
             (cur-nfx (nth 9 st)))
        (bind (ok nst err)
-         (xav-amir-step-inst ins prev-ins prev-vk prev-aux prev-nfx st fn-name idx meta-ngc (and is-last is-jtbl) l2b rt-tbls code-lbls)
+         (xav-amir-step-inst ins (xav-amir-lrip-prev ins prev-ins lrip) prev-vk prev-aux prev-nfx st fn-name idx meta-ngc
+           (and is-last is-jtbl) l2b rt-tbls code-lbls)
          (if (null ok)
            (values nil st catch-edges err)
            (let ((ce2 (if (and (fx= (car ins) 15) (has l2b (xav-lbl-key (nth 2 ins))))
                         (let* ((hblk (get l2b (xav-lbl-key (nth 2 ins))))
                                (hvk (xav-vk-set (xav-vk-clobber-mask-loop (nth 5 nst) 4038 0) 0 1))
                                (hst (xav-amir-mk-st (nth 0 nst) (nth 1 nst) (xav-flag-set (xav-flag-clr (nth 2 nst) 14848) 16384)
-                                      4096 0 hvk (nth 6 nst) (nth 7 nst)
+                                      4096 0 hvk (xav-rslots-drop-fx (nth 6 nst)) (nth 7 nst)
                                       (xav-amir-pack-aux 0 (fxand (fxshr (nth 8 nst) 16) 49160) 0)
                                       (fxand (nth 9 nst) 53256)
                                       (xav-fpm-del-mask (nth 10 nst) 4039))))
                           (cons (cons hblk hst) catch-edges))
                         catch-edges)))
-             (xav-amir-exec-blk (fx+ idx 1) end imap nst fn-name meta-ngc is-jtbl l2b rt-tbls code-lbls ce2 ins cur-vk cur-aux cur-nfx))))))))
+             (xav-amir-exec-blk (fx+ idx 1) end imap nst fn-name meta-ngc is-jtbl l2b rt-tbls code-lbls ce2 ins cur-vk cur-aux cur-nfx
+               (xav-amir-lrip-step ins lrip)))))))))
 
 ;; Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
 (def xav-amir-prop-edges ((edges xai-edge-list) (in-states xai-state-map) (wl xai-int-list) (fn-name str))
@@ -5221,13 +5584,21 @@
       (bind (succs is-jtbl fall-err) (xav-block-succs b nb bmap imap llist l2b fn-name)
         (values succs is-jtbl fall-err nil)))))
 
-;; Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the ZF=1 edge (`fx-blk`)
-;; and setting `r9-catch-ptr` (2048) / `mv-marker-ok` (4096) along `fall-blk` when proven on the block exit.
-(def xav-amir-make-edges-fx ((succs xai-int-list) (st list) (fall-blk i64) (fx-blk i64) (fx-mask i64) (catch-fall-p bool) (mv-fall-p bool) (acc xai-edge-list)) -> xai-edge-list
+;; Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance, `nfx`, value kinds and the re-tested frame
+;; slot `fx-slot` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
+;; / `mv-marker-ok` (4096) along `fall-blk`.
+(def xav-amir-make-edges-fx ((succs xai-int-list) (st list) (fall-blk i64) (fx-blk i64) (fx-mask i64) fx-slot (z-blk i64) (z-mask i64) (catch-fall-p bool) (mv-fall-p bool) (acc xai-edge-list)) -> xai-edge-list
   (if (null succs)
     acc
     (let* ((sb (car succs))
-           (do-fx (and (not (fx= fx-mask 0)) (fx= sb fx-blk)))
+           (do-fx1 (and (not (fx= fx-mask 0)) (fx= sb fx-blk)))
+           (do-z (and (not do-fx1) (not (fx= z-mask 0)) (fx= sb z-blk)))
+           (do-fx (or do-fx1 do-z))
+           (em
+             (cond
+               (do-fx1 fx-mask)
+               (do-z z-mask)
+               (t 0)))
            (do-cp (and catch-fall-p (fx= sb fall-blk)))
            (do-mv (and mv-fall-p (fx= sb fall-blk)))
            (est (if (or do-fx do-cp do-mv)
@@ -5235,20 +5606,27 @@
                          (fl1 (if do-cp (xav-flag-set fl0 2048) fl0))
                          (nfl (if do-mv (xav-flag-set fl1 4096) fl1))
                          (aux (nth 8 st))
-                         (nfxm (fxand (fxxor fx-mask 65535) 65535))
+                         (fvm (if do-fx (xav-fx-vk-mask em st) 0))
+                         (nfxm (fxand (fxxor fvm 65535) 65535))
                          (naux (if do-fx
                                  (xav-amir-pack-aux (fxand aux 65535)
-                                   (fxor (fxand (fxshr aux 16) 65535) fx-mask)
+                                   (fxor (fxand (fxshr aux 16) 65535) fvm)
                                    (fxand (fxand (fxshr aux 32) 65535) nfxm))
                                  aux))
-                         (nnfx (if do-fx (fxand (nth 9 st) nfxm) (nth 9 st))))
+                         (nnfx (if do-fx (fxand (nth 9 st) nfxm) (nth 9 st)))
+                         (nvk (if do-fx (xav-vk-fx-mask-loop (nth 5 st) fvm 0) (nth 5 st)))
+                         (rtag (if (and do-fx1 (not (fx= fvm 0)) (not (null fx-slot))) (get (nth 6 st) fx-slot) t))
+                         (nrs (if (and do-fx1 (not (fx= fvm 0)) (not (null fx-slot)) (xav-flag-p fl0 1)
+                                       (or (null rtag) (eq rtag 'nfx) (eq rtag 'fx)))
+                                (put (nth 6 st) fx-slot 'fx)
+                                (nth 6 st))))
                     (xav-amir-mk-st (nth 0 st) (nth 1 st) nfl (nth 3 st)
-                      (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) naux nnfx (nth 10 st)))
+                      (nth 4 st) nvk nrs (nth 7 st) naux nnfx (nth 10 st)))
                   st)))
-      (xav-amir-make-edges-fx (cdr succs) st fall-blk fx-blk fx-mask catch-fall-p mv-fall-p (cons (cons sb est) acc)))))
+      (xav-amir-make-edges-fx (cdr succs) st fall-blk fx-blk fx-mask fx-slot z-blk z-mask catch-fall-p mv-fall-p (cons (cons sb est) acc)))))
 
 ;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges.
-(def xav-amir-wl-loop ((wl xai-int-list) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (in-states xai-state-map) (fn-name str) meta-ngc (rt-tbls list) (code-lbls xai-str-set) (has-jtbl-meta bool) (jtbl-map xai-jtbl-map) (seen-jtbls xai-str-set) (steps i64))
+(def xav-amir-wl-loop ((wl xai-int-list) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (in-states xai-state-map) (fn-name str) meta-ngc (rt-tbls list) (code-lbls xai-str-set) (has-jtbl-meta bool) (jtbl-map xai-jtbl-map) (seen-jtbls xai-str-set) (steps i64) (eq-m map))
   (cond
     ((null wl)
      (if has-jtbl-meta
@@ -5267,19 +5645,29 @@
            (values nil fall-err)
            (let ((seen2 (if (null disp-tlbl) seen-jtbls (put seen-jtbls disp-tlbl t))))
              (bind (ok-b out-st cedges err-b)
-               (xav-amir-exec-blk s e imap (get in-states b) fn-name meta-ngc is-jtbl l2b rt-tbls code-lbls nil nil 0 0 0)
+               (xav-amir-exec-blk s e imap (get in-states b) fn-name meta-ngc is-jtbl l2b rt-tbls code-lbls nil nil 0 0 0 nil)
                (if (null ok-b)
                  (values nil err-b)
-                 (bind (fx-blk fx-mask) (xav-fx-guard-edge imap s e l2b (fx+ b 1))
+                 (bind (fx-blk fx-mask z-blk z-mask)
+                   (let ((pre (get eq-m b)))
+                     (bind (gb gm) (xav-fx-guard-edge imap s e l2b (fx+ b 1) (if (pairp pre) (car pre) nil))
+                       (if (fx>= gb 0)
+                         (values gb gm -1 0)
+                         (bind (ib im) (xav-impl-guard-edge imap s e l2b (fx+ b 1) (if (pairp pre) (cdr pre) nil))
+                           (bind (zb zm) (xav-zero-guard-edge imap s e l2b (fx+ b 1))
+                             (if (fx>= ib 0)
+                               (values ib im zb zm)
+                               (values zb zm -1 0)))))))
                    (let* ((catch-fall-p (xav-amir-fallthrough-catch-ptr-p imap s e))
                           (mv-fall-p (xav-amir-fallthrough-mv-marker-p imap s e l2b (fx+ b 1)))
+                          (fx-slot (if (fx< fx-blk 0) nil (xav-fx-guard-slot imap s e)))
                           (all-edges (xav-append-fast
-                                       (xav-amir-make-edges-fx succs out-st (fx+ b 1) fx-blk fx-mask catch-fall-p mv-fall-p nil)
+                                       (xav-amir-make-edges-fx succs out-st (fx+ b 1) fx-blk fx-mask fx-slot z-blk z-mask catch-fall-p mv-fall-p nil)
                                        cedges)))
                      (bind (ok-p is2 wl2 err-p) (xav-amir-prop-edges all-edges in-states rem fn-name)
                        (if (null ok-p)
                          (values nil err-p)
-                         (xav-amir-wl-loop wl2 nb bmap imap llist l2b is2 fn-name meta-ngc rt-tbls code-lbls has-jtbl-meta jtbl-map seen2 (fx- steps 1)))))))))))))))
+                         (xav-amir-wl-loop wl2 nb bmap imap llist l2b is2 fn-name meta-ngc rt-tbls code-lbls has-jtbl-meta jtbl-map seen2 (fx- steps 1) eq-m))))))))))))))
 
 ;; Check entry stack guard covering `min-frame` bytes: fast 3-instruction `gs:[504]` guard for frames <= 4096 B,
 ;; or the 7-instruction frame-sized guard (or 4-instruction huge-frame trap) with verified size and skip target.
@@ -5355,10 +5743,12 @@
                          (if (not (null cerr))
                            (values nil cerr n)
                            (bind (ok msg)
-                             (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls t jtbl-map (map) 40000)
+                             (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls t jtbl-map (map) 40000
+                               (xav-amir-copy-eq n nb bmap imap llist l2b fn-name t jtbl-map))
                              (if ok (values t "OK" n) (values nil msg n)))))))
                    (bind (ok msg)
-                     (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls nil (map) (map) 40000)
+                     (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls nil (map) (map) 40000
+                       (xav-amir-copy-eq n nb bmap imap llist l2b fn-name nil (map)))
                      (if ok (values t "OK" n) (values nil msg n)))))))))))))
 
 ;; Build the set of all defined function entry labels in a MIR dump so direct call/tailcall targets can be validated.
@@ -5462,11 +5852,11 @@
                (lmod (nth 3 form))
                (mir-fns (nth 4 form)))
            (bind (ok-h msg-h nf-h)
-             (if (null hmod) (values t "OK" 0) (xav-air-verify-mod hmod))
+             (if (null hmod) (values t "OK" 0) (xav-air-verify-mod-opts hmod (null mir-fns)))
              (if (null ok-h)
                (values nil (cat "[" (str mode) " AIR-H] " msg-h) 0 0 0)
                (bind (ok-l msg-l nf-l)
-                 (if (null lmod) (values t "OK" 0) (xav-air-verify-mod lmod))
+                 (if (null lmod) (values t "OK" 0) (xav-air-verify-mod-opts lmod (null mir-fns)))
                  (cond
                    ((null ok-l)
                     (values nil (cat "[" (str mode) " AIR-L] " msg-l) nf-h 0 0))
@@ -6539,7 +6929,211 @@
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 3 5 -24 10)
       (list 9 "rt_b_cons")
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 123. A fixnum guard upgrades only the registers it tests: rax (rdi * 3, raw) stays raw when the guard tests rcx
+    (xav-amir-neg "air-mir-neg-fx-guard-vk-other-reg" "xfn_aneg123" 2 t
+      (list 0 "xfn_aneg123")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 7) (list 4 11 3) (list 37 0 11) (list 13 1 7) (list 5 "ne" 9) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 124. Same-block lea-rip provenance dies with its register: `lea rsi, [rcx+2]` after rcx is overwritten is raw
+    (xav-amir-neg "air-mir-neg-lea-rip-base-overwritten" "xfn_aneg124" 2 t
+      (list 0 "xfn_aneg124")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 15 1 "xstr_pos2") (list 4 1 328) (list 14 6 1 2) (list 3 5 -24 6) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 125. A cross-block copy counts only when every predecessor made it: one path copies rcx, not rdx, into rax
+    (xav-amir-neg "air-mir-neg-copy-eq-one-pred" "xfn_aneg125" 2 t
+      (list 0 "xfn_aneg125")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 2 7) (list 4 11 3) (list 37 2 11) (list 10 6 0) (list 5 "e" 1) (list 1 0 2) (list 7 2) (list 0 1) (list 1 0 1) (list 0 2) (list 13 2 7) (list 5 "ne" 9) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 136. An 'fx frame slot loses its proof when a raw word overwrites it before the reload
+    (xav-amir-neg "air-mir-neg-fx-slot-overwritten-raw" "xfn_aneg126" 2 t
+      (list 0 "xfn_aneg126")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 2 7) (list 4 11 3) (list 37 2 11) (list 13 2 7) (list 5 "ne" 9) (list 3 5 -56 2) (list 1 1 7) (list 4 11 3) (list 37 1 11) (list 3 5 -56 1) (list 9 "rt_b_cons") (list 2 0 5 -56) (list 4 11 4) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 137. ... and at a join with a path that stored a tagged non-fixnum (nil) there
+    (xav-amir-neg "air-mir-neg-fx-slot-merge-tagged" "xfn_aneg127" 2 t
+      (list 0 "xfn_aneg127")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 2 7) (list 4 11 3) (list 37 2 11) (list 13 2 7) (list 5 "ne" 9) (list 10 6 0) (list 5 "e" 1) (list 3 5 -56 2) (list 7 2) (list 0 1) (list 3 5 -56 7) (list 0 2) (list 2 0 5 -56) (list 4 11 4) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 138. A guard re-testing a reload proves only the slot it reloaded, not a different slot
+    (xav-amir-neg "air-mir-neg-fx-guard-slot-other-slot" "xfn_aneg128" 2 t
+      (list 0 "xfn_aneg128")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 3 5 -56 7) (list 2 1 5 -64) (list 13 1 7) (list 5 "ne" 9) (list 2 0 5 -56) (list 4 11 4) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 139. A fixnum-test flag proves its witness only where the flag is nonzero, never on the `test f, f` zero edge
+    (xav-amir-neg "air-mir-neg-fx-flag-polarity" "xfn_aneg129" 2 t
+      (list 0 "xfn_aneg129")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 7) (list 1 1 0) (list 31 1 7) (list 140 "e" 2) (list 141 2) (list 10 6 0) (list 5 "e" 1) (list 4 1 5) (list 7 2) (list 0 1) (list 4 8 9) (list 0 2) (list 28 2 2) (list 5 "ne" 9) (list 4 11 3) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 140. ... nor after one path overwrites the witness register between the test and the branch
+    (xav-amir-neg "air-mir-neg-fx-flag-witness-killed" "xfn_aneg130" 2 t
+      (list 0 "xfn_aneg130")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 7) (list 1 1 0) (list 31 1 7) (list 140 "e" 2) (list 141 2) (list 10 6 0) (list 5 "e" 1) (list 4 1 5) (list 7 2) (list 0 1) (list 1 0 6) (list 0 2) (list 28 2 2) (list 5 "e" 9) (list 4 11 3) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 141. ... and `setne` makes the flag nonzero for non-fixnums, so it proves nothing
+    (xav-amir-neg "air-mir-neg-fx-flag-sete-ne" "xfn_aneg131" 2 t
+      (list 0 "xfn_aneg131")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 7) (list 1 1 0) (list 31 1 7) (list 140 "ne" 2) (list 141 2) (list 10 6 0) (list 5 "e" 1) (list 4 1 5) (list 7 2) (list 0 1) (list 4 8 9) (list 0 2) (list 28 2 2) (list 5 "e" 9) (list 4 11 3) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 142. ... nor once one path redefines the flag register itself
+    (xav-amir-neg "air-mir-neg-fx-flag-redefined" "xfn_aneg132" 2 t
+      (list 0 "xfn_aneg132")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 7) (list 1 1 0) (list 31 1 7) (list 140 "e" 2) (list 141 2) (list 10 6 0) (list 5 "e" 1) (list 4 1 5) (list 7 2) (list 0 1) (list 4 2 1) (list 0 2) (list 28 2 2) (list 5 "e" 9) (list 4 11 3) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 143. A zero-function AIR-H module is accepted only when the dump carries no MIR either
+    (cons "air-mir-neg-empty-air-with-mir"
+      (list 'xa-air-mir-dump "neg" '(air-module m) nil
+        (list (list "xfn_aneg133" 2 80 t
+                (list (list 0 "xfn_aneg133") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64) (list 9 "rt_b_cons")
+                      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+    ;; 144. R2-03 keeps a frame-pointer copy raw even when a fixnum guard sees its low bits clear
+    (xav-amir-neg "air-mir-neg-fx-guard-rbp-copy" "xfn_aneg134" 2 t
+      (list 0 "xfn_aneg134")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 5) (list 13 0 7) (list 5 "ne" 9) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 145. ... and an allocation-pointer (r12) copy
+    (xav-amir-neg "air-mir-neg-fx-guard-alloc-copy" "xfn_aneg135" 2 t
+      (list 0 "xfn_aneg135")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 12) (list 13 0 7) (list 5 "ne" 9) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 146. ... which therefore cannot become an 'fx frame slot and reload as a tagged value either
+    (xav-amir-neg "air-mir-neg-fx-slot-rbp-copy" "xfn_aneg136" 2 t
+      (list 0 "xfn_aneg136")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 5) (list 13 0 7) (list 5 "ne" 9) (list 3 5 -56 0) (list 2 1 5 -56) (list 3 5 -24 1) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 147. A guard on a reload of a raw slot proves the register, but leaves the raw slot itself raw
+    (xav-amir-neg "air-mir-neg-fx-guard-slot-raw-slot" "xfn_aneg137" 2 t
+      (list 0 "xfn_aneg137")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 1 7) (list 4 11 3) (list 37 1 11) (list 3 5 -56 1) (list 2 1 5 -56) (list 13 1 7) (list 5 "ne" 9) (list 2 0 5 -56) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 148. A catch handler (entered by unwinding, through its lea-rip label) is a pre-pass root: the copy the normal
+    ;; path makes into rax does not survive the handler's path to the join
+    (xav-amir-neg "air-mir-neg-copy-eq-handler-path" "xfn_aneg138" 2 t
+      (list 0 "xfn_aneg138")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 2 7) (list 4 11 3) (list 37 2 11) (list 15 1 77) (list 1 0 2) (list 7 2) (list 0 77) (list 4 11 3) (list 37 0 11) (list 7 2) (list 0 2) (list 13 2 7) (list 5 "ne" 9) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 149. ... nor does a fixnum-test flag whose witness the handler path overwrites
+    (xav-amir-neg "air-mir-neg-fx-flag-handler-path" "xfn_aneg139" 2 t
+      (list 0 "xfn_aneg139")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 7) (list 1 1 0) (list 31 1 7) (list 140 "e" 2) (list 141 2) (list 15 1 77) (list 7 2) (list 0 77) (list 4 11 3) (list 37 0 11) (list 7 2) (list 0 2) (list 28 2 2) (list 5 "e" 9) (list 4 11 3) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 150. A catch handler gets no 'fx slot proof from its registration point: the protected region may store a
+    ;; non-fixnum there before the throw
+    (xav-amir-neg "air-mir-neg-fx-slot-stale-at-handler" "xfn_aneg140" 2 t
+      (list 0 "xfn_aneg140")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 2 7) (list 4 11 3) (list 37 2 11) (list 13 2 7) (list 5 "ne" 9) (list 3 5 -56 2) (list 15 1 77) (list 3 5 -56 7) (list 9 "rt_b_cons") (list 7 9) (list 0 77) (list 2 0 5 -56) (list 4 11 4) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 151. R2-03 keeps aux.fx masked too: a fixnum guard on an rbp copy cannot launder it through imul into a tagged root
+    (xav-amir-neg "air-mir-neg-fx-guard-rbp-imul-launder" "xfn_aneg141" 2 t
+      (list 0 "xfn_aneg141")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 5) (list 13 0 7) (list 5 "ne" 9) (list 4 11 1) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 152. ... nor an allocation-pointer (r12) copy laundered through imul
+    (xav-amir-neg "air-mir-neg-fx-guard-alloc-imul-launder" "xfn_aneg142" 2 t
+      (list 0 "xfn_aneg142")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 12) (list 13 0 7) (list 5 "ne" 9) (list 4 11 1) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 153. ... nor laundered through imul into an 'fx frame slot and reloaded as a tagged root
+    (xav-amir-neg "air-mir-neg-fx-slot-rbp-imul-launder" "xfn_aneg143" 2 t
+      (list 0 "xfn_aneg143")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 5) (list 13 0 7) (list 5 "ne" 9) (list 4 11 1) (list 37 0 11) (list 3 5 -56 0) (list 2 1 5 -56) (list 3 5 -24 1) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 154. Zero-equality refinement applies only on the ZF=1 edge: a raw sete/movzx flag stays raw on the nonzero edge
+    (xav-amir-neg "air-mir-neg-zero-guard-polarity" "xfn_aneg144" 2 t
+      (list 0 "xfn_aneg144")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 10 7 7) (list 140 "e" 0) (list 141 0) (list 28 0 0) (list 5 "e" 9) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 155. Zero-equality refinement still respects R2-03: an rbp copy stays raw in vk and aux.fx even on ZF=1
+    (xav-amir-neg "air-mir-neg-zero-guard-rbp-copy" "xfn_aneg145" 2 t
+      (list 0 "xfn_aneg145")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 5) (list 28 0 0) (list 5 "ne" 9) (list 4 11 1) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+
+;; Helper for AIR positive MIR cases: a one-function (xa-air-mir-dump "pos" ...) like xav-amir-neg that must verify.
+(defmacro xav-amir-pos (name fn-lbl meta-ngc noguard &rest insts)
+  `(cons ,name (list 'xa-air-mir-dump "pos" nil nil (list (list ,fn-lbl ,meta-ngc 80 ,noguard (list ,@insts))))))
+
+;; Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
+;; --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
+(def xav-air-mir-positive-tests ()
+  (list
+    ;; t10 `rt_mul2` shape: a fixnum guard proves an imul-by-odd (raw) result a fixnum GC root (negative 123)
+    (xav-amir-pos "air-mir-pos-fx-guard-raw-producer" "xfn_apos1" 2 t
+      (list 0 "xfn_apos1")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 7) (list 4 11 3) (list 37 0 11) (list 13 0 7) (list 5 "ne" 9) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; o2audit shape: the Rule-5d commute slots `mov rdx, 328` between lea-rip and the static-string tag (negative 124)
+    (xav-amir-pos "air-mir-pos-lea-rip-commuted" "xfn_apos2" 2 t
+      (list 0 "xfn_apos2")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 15 1 "xstr_pos2") (list 4 2 328) (list 14 6 1 2) (list 3 5 -24 6) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; alien-ir-verify shape: both predecessors copy rdx into rax, so the guard on rdx also proves rax (negative 125)
+    (xav-amir-pos "air-mir-pos-copy-eq-join" "xfn_apos3" 2 t
+      (list 0 "xfn_apos3")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 2 7) (list 4 11 3) (list 37 2 11) (list 10 6 0) (list 5 "e" 1) (list 1 0 2) (list 7 2) (list 0 1) (list 1 0 2) (list 0 2) (list 13 2 7) (list 5 "ne" 9) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; xa_air_eval -O2 shape: a proven fixnum keeps its proof through a spill slot and a GC call (negatives 126, 127)
+    (xav-amir-pos "air-mir-pos-fx-slot-roundtrip" "xfn_apos4" 2 t
+      (list 0 "xfn_apos4")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 2 7) (list 4 11 3) (list 37 2 11) (list 13 2 7) (list 5 "ne" 9) (list 3 5 -56 2) (list 9 "rt_b_cons") (list 2 0 5 -56) (list 4 11 4) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; ... and a guard on a fresh reload proves the reloaded slot itself when it held a tagged value (negatives 128, 137)
+    (xav-amir-pos "air-mir-pos-fx-guard-slot-retest" "xfn_apos5" 2 t
+      (list 0 "xfn_apos5")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 3 5 -56 7) (list 2 1 5 -56) (list 13 1 7) (list 5 "ne" 9) (list 2 0 5 -56) (list 4 11 4) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; alien-verify shape: a `sete` fixnum flag tested after a join proves its witness on the nonzero edge (129-132)
+    (xav-amir-pos "air-mir-pos-fx-flag-join" "xfn_apos6" 2 t
+      (list 0 "xfn_apos6")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 1 0 7) (list 1 1 0) (list 31 1 7) (list 140 "e" 2) (list 141 2) (list 10 6 0) (list 5 "e" 1) (list 4 1 5) (list 7 2) (list 0 1) (list 4 8 9) (list 0 2) (list 28 2 2) (list 5 "e" 9) (list 4 11 3) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; lib/macros.aln shape: a macro-only source dumps empty AIR-H/AIR-L modules and no MIR (negative 133)
+    (cons "air-mir-pos-empty-dump" '(xa-air-mir-dump "m4b" (air-module m) (air-module m) ()))
+    ;; 1402b12 zero-reuse peephole shape: test r, r; je refines r to fixnum 0 on the ZF=1 edge (negatives 144, 145)
+    (xav-amir-pos "air-mir-pos-zero-guard-reuse" "xfn_apos8" 2 t
+      (list 0 "xfn_apos8")
+      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 10 7 7) (list 140 "e" 0) (list 141 0) (list 28 0 0) (list 5 "e" 1) (list 7 9) (list 0 1) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+
+;; Verify every positive MIR fixture, failing on the first false rejection.
+(def xav-run-air-pos-rt-loop ((tests xai-neg-case-list) (rt-tbls list) verbose (logs-rev xai-str-list))
+  (if (null tests)
+    (values t (reverse logs-rev) nil)
+    (let ((name (car (car tests))))
+      (bind (ok msg _af _mf _mi) (xav-verify-air-form-rt (cdr (car tests)) rt-tbls)
+        (if (null ok)
+          (values nil (reverse logs-rev) (cat "AIR positive MIR test falsely rejected: " name " (" msg ")"))
+          (xav-run-air-pos-rt-loop (cdr tests) rt-tbls verbose
+            (if verbose (cons (cat "  [ACCEPT OK] " name) logs-rev) logs-rev)))))))
 
 ;; Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 ;; case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
@@ -6681,7 +7275,30 @@
     (cons "air-mir-neg-cpuid-launder" "xfn_aneg132@10: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-rdtsc-launder" "xfn_aneg133@9: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-pop-rbp-launder" "xfn_aneg134@13: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-unframed-caller-arg-launder" "xfn_aneg135@9: R1 violation: raw/uninit value live in GC-root slot")))
+    (cons "air-mir-neg-unframed-caller-arg-launder" "xfn_aneg135@9: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-guard-vk-other-reg" "xfn_aneg123@13: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-lea-rip-base-overwritten" "xfn_aneg124@11: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-copy-eq-one-pred" "xfn_aneg125@20: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-slot-overwritten-raw" "xfn_aneg126@22: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-slot-merge-tagged" "xfn_aneg127@23: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-guard-slot-other-slot" "xfn_aneg128@15: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-flag-polarity" "xfn_aneg129@24: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-flag-witness-killed" "xfn_aneg130@24: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-flag-sete-ne" "xfn_aneg131@24: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-flag-redefined" "xfn_aneg132@24: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-empty-air-with-mir" "[neg AIR-H] air-module contains zero functions")
+    (cons "air-mir-neg-fx-guard-rbp-copy" "xfn_aneg134@11: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-guard-alloc-copy" "xfn_aneg135@11: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-slot-rbp-copy" "xfn_aneg136@13: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-guard-slot-raw-slot" "xfn_aneg137@16: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-copy-eq-handler-path" "xfn_aneg138@21: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-flag-handler-path" "xfn_aneg139@24: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-slot-stale-at-handler" "xfn_aneg140@22: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-guard-rbp-imul-launder" "xfn_aneg141@13: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-guard-alloc-imul-launder" "xfn_aneg142@13: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-fx-slot-rbp-imul-launder" "xfn_aneg143@15: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-zero-guard-polarity" "xfn_aneg144@13: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-zero-guard-rbp-copy" "xfn_aneg145@13: R1 violation: raw/uninit value live in GC-root slot")))
 
 ;; Look up the value paired with string key K in a (str . str) alist, or nil.
 (def xav-alist-str-get ((xs xai-str-pair-list) (k str))
@@ -6740,8 +7357,8 @@
      (vec nil msg nil))
     (t (vec nil msg 0 0 0))))
 
-;; Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`) using shared runtime
-;; tables.
+;; Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
+;; the positive MIR fixtures) using shared runtime tables.
 (def xav-st-run-one-raw (job (comp str) (td str) (rt-tbls list) verbose) (!fs !exec !try)
   (let ((kind (at job 0)))
     (cond
@@ -6770,7 +7387,10 @@
       ((eq kind 'neg-air)
        (let ((negs (xav-air-negative-tests)))
          (bind (ok ncnt logs err) (xav-run-air-neg-rt-loop negs rt-tbls 0 verbose nil)
-           (vec ok ncnt (xav-list-len negs) logs err))))
+           (if (null ok)
+             (vec ok ncnt (xav-list-len negs) logs err)
+             (bind (pok plogs perr) (xav-run-air-pos-rt-loop (xav-air-mir-positive-tests) rt-tbls verbose nil)
+               (vec pok ncnt (xav-list-len negs) (xav-append-fast logs plogs) perr))))))
       (t (vec nil (cat "unknown self-test job kind: " (str kind)))))))
 
 ;; Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.

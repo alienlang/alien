@@ -49,7 +49,7 @@
   (def trap-exit ((flag bool)) -> bool !actors
     (__acr_rt_trap_exit flag))
 
-  ;; Send an supervision exit signal with reason to target pid p.
+  ;; Send a supervision exit signal with reason to target pid p.
   (def (exit-actor a) ((p pid) (reason a)) -> bool !actors
     (__acr_rt_exit_signal p reason))
 
@@ -60,7 +60,30 @@
       (send p 'start)
       p))
 
-  ;; Spawn and link every child spec (list id fn args), returning list of ChildEntry tuples.
+  ;; Check that apply can consume the argument list before starting any actors.
+  (def- (sup-proper-list-p a) ((xs0 a)) -> bool
+    ;; Widen the local view for shape checks without weakening callers' types.
+    (let ((xs (if (fx= 0 1) 'xs xs0)))
+      (cond
+        ((null xs) t)
+        ((pairp xs) (sup-proper-list-p (cdr xs)))
+        (t nil))))
+
+  ;; A child spec is exactly three fields, with a callable and proper argument list.
+  (def- (sup-child-spec-p a) ((spec0 a)) -> bool
+    (let ((spec (if (fx= 0 1) 'spec spec0)))
+      (match spec
+        ((list _ fn args) (and (functionp fn) (sup-proper-list-p args)))
+        (_ nil))))
+
+  ;; Reject a malformed child spec before starting the supervisor or any of its children.
+  (def- (sup-check-child-specs e) ((specs (list e))) -> bool
+    (cond
+      ((null specs) t)
+      ((sup-child-spec-p (car specs)) (sup-check-child-specs (cdr specs)))
+      (t (error "supervisor: child spec must be (list id fn args)"))))
+
+  ;; Spawn and link every validated child spec (list id fn args), preserving order.
   (def- (sup-spawn-all e) ((specs (list e)) (acc (list (ChildEntry e)))) -> (list (ChildEntry e)) (!actors !dyn)
     (if (null specs)
       (reverse acc)
@@ -272,12 +295,15 @@
       (send parent (list 'sup-ready (self) (sup-child-summary children nil)))
       (sup-loop parent strategy children nil max-restarts max-seconds)))
 
+  ;; Validate the complete child list in the caller, then spawn with the requested notification parent.
+  (def- (sup-start e) ((parent pid) (strategy sym) (child-specs (list e)) (max-restarts i64) (max-seconds i64)) -> pid (!io !actors !dyn)
+    (sup-check-child-specs child-specs)
+    (spawn (lambda () (sup-entry parent strategy child-specs max-restarts max-seconds)) nil))
+
   ;; Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
   ;; child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
   (def (start-supervisor-opts e) ((strategy sym) (child-specs (list e)) (max-restarts i64) (max-seconds i64)) -> pid (!io !actors !dyn)
-    (let ((strat (sup-check-strategy strategy))
-          (parent (self)))
-      (spawn (lambda () (sup-entry parent strat child-specs max-restarts max-seconds)) nil)))
+    (sup-start (self) (sup-check-strategy strategy) child-specs max-restarts max-seconds))
 
   ;; Start a supervisor actor with a default 60-second sliding restart-intensity window.
   ;; Accepts (strategy specs max-restarts) or legacy (parent-pid specs max-restarts) as one-for-one.
@@ -285,7 +311,7 @@
     (cond
       ((pidp strategy-or-parent)
        (let (((parent pid) (nth 0 (list strategy-or-parent 'pid))))
-         (spawn (lambda () (sup-entry parent 'one-for-one child-specs max-restarts 60)) nil)))
+         (sup-start parent 'one-for-one child-specs max-restarts 60)))
       ((symbolp strategy-or-parent)
        (start-supervisor-opts (sym (str strategy-or-parent)) child-specs max-restarts 60))
       (t

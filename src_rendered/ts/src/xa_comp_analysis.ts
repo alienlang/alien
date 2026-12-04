@@ -20528,25 +20528,23 @@ export function xaSandboxCapsSpec(caps: unknown): unknown {
   }
 }
 
-/** Private zero-arg sentinel function whose closure identity authenticates internal macro-scratch sandbox compiles. */
-export function xaMacroScratchToken(): unknown {
+/** Unforgeable compiler-private sentinel closure for defmacro scratch sandbox compiles (never exported). */
+// local
+function xaMacroScratchSentinel(): unknown {
   return null;
 }
 
 /**
- * Caps value of the defmacro expander's scratch sandbox compile: the runtime and `xa-parse-caps-spec` read a vector as
- * "none", and slot 0 holds the compiler-private `xa-macro-scratch-token` closure, which user code cannot forge.
+ * Returns the unforgeable compiler-private sentinel closure for defmacro scratch sandboxes: the runtime treats
+ * non-string/non-list caps as "none" (zero capabilities), and untrusted callers cannot forge `eq` identity with it.
  */
 export function xaMacroScratchCaps(): unknown {
-  return [xaMacroScratchToken];
+  return xaMacroScratchSentinel;
 }
 
-/** Recognizes `xa-macro-scratch-caps` by compiler-private closure identity (`eq` to `xa-macro-scratch-token`). */
+/** Recognizes `xa-macro-scratch-caps` by exact static closure pointer identity (`eq`). */
 export function xaMacroScratchCapsP(caps: unknown): unknown {
-  return (
-    vecp(caps) &&
-    (al_bool((al_len(caps) === 1n)) && al_eq(al_vec_ref(caps, 0n), xaMacroScratchToken))
-  );
+  return al_eq(caps, xaMacroScratchSentinel);
 }
 
 /** Extracts bound variable symbols from `let` bindings for lexical shadowing during static capability checking. */

@@ -650,7 +650,7 @@
         (let* ((tlen (nth-i64 sh 1))
                (vlen (nth-i64 sh 2)))
           (if (or (fx<= tlen 0) (fx<= vlen 0))
-            (error "gpt2-logits-argmax: logits must have positive T and V dimensions")
+            (error "gpt2-logits-argmax: sequence length and vocabulary size must be positive")
             (let* ((last-slice (ten/t-slice logits 1 (fx- tlen 1) tlen))
                    (vals (ten/tensor-to-list last-slice)))
               (argmax-f64-loop (cdr vals) 1 0 (car vals))))))))
