@@ -328,9 +328,34 @@ function xaAirRtW2pLockCodecRoutines() {
                         [sym("ret"), 0n]
                       ]
                     ],
-                    [sym("set!"), sym("p"), sym("m")],
-                    [sym("set!"), sym("pend"), [sym("+"), sym("m"), 8388608n]],
-                    [sym("store"), sym("i64"), sym("pe_addr"), 0n, sym("pend")]
+                    [
+                      sym("impl"),
+                      [
+                        sym("static"),
+                        [sym("set!"), sym("p"), sym("m")],
+                        [sym("set!"), sym("pend"), [sym("+"), sym("m"), 8388608n]],
+                        [sym("store"), sym("i64"), sym("pe_addr"), 0n, sym("pend")]
+                      ],
+                      [
+                        sym("portable"),
+                        [
+                          sym("let"),
+                          [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                          [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("m")],
+                            0n,
+                            [sym("load"), sym("i64"), sym("hp_addr"), 0n]
+                          ],
+                          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("m")], 8n, 8388608n],
+                          [sym("store"), sym("i64"), sym("hp_addr"), 0n, sym("m")]
+                        ],
+                        [sym("set!"), sym("p"), [sym("+"), sym("m"), 16n]],
+                        [sym("set!"), sym("pend"), [sym("+"), sym("m"), 8388608n]],
+                        [sym("store"), sym("i64"), sym("pe_addr"), 0n, sym("pend")]
+                      ]
+                    ]
                   ]
                 ],
                 [sym("store"), sym("i64"), sym("pp_addr"), 0n, [sym("+"), sym("p"), 32768n]],
@@ -461,14 +486,15 @@ function xaAirRtW2pLockCodecRoutines() {
               [
                 sym("let*"),
                 [
+                  [sym("need"), sym("i64"), [sym("+"), sym("sz"), 16n]],
                   [
                     sym("chunk"),
                     sym("i64"),
                     [
                       sym("if"),
-                      [sym("u<"), sym("sz"), 8388608n],
+                      [sym("u<"), sym("need"), 8388608n],
                       8388608n,
-                      [sym("and"), [sym("+"), sym("sz"), 4095n], -4096n]
+                      [sym("and"), [sym("+"), sym("need"), 4095n], -4096n]
                     ]
                   ],
                   [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("chunk"), 3n, 34n, -1n, 0n]]
@@ -489,9 +515,34 @@ function xaAirRtW2pLockCodecRoutines() {
                     [sym("ret"), 0n]
                   ]
                 ],
-                [sym("set!"), sym("p"), sym("m")],
-                [sym("set!"), sym("pend"), [sym("+"), sym("m"), sym("chunk")]],
-                [sym("store"), sym("i64"), sym("pe_addr"), 0n, sym("pend")]
+                [
+                  sym("impl"),
+                  [
+                    sym("static"),
+                    [sym("set!"), sym("p"), sym("m")],
+                    [sym("set!"), sym("pend"), [sym("+"), sym("m"), sym("chunk")]],
+                    [sym("store"), sym("i64"), sym("pe_addr"), 0n, sym("pend")]
+                  ],
+                  [
+                    sym("portable"),
+                    [
+                      sym("let"),
+                      [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                      [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("m")],
+                        0n,
+                        [sym("load"), sym("i64"), sym("hp_addr"), 0n]
+                      ],
+                      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("m")], 8n, sym("chunk")],
+                      [sym("store"), sym("i64"), sym("hp_addr"), 0n, sym("m")]
+                    ],
+                    [sym("set!"), sym("p"), [sym("+"), sym("m"), 16n]],
+                    [sym("set!"), sym("pend"), [sym("+"), sym("m"), sym("chunk")]],
+                    [sym("store"), sym("i64"), sym("pe_addr"), 0n, sym("pend")]
+                  ]
+                ]
               ]
             ],
             [sym("store"), sym("i64"), sym("pp_addr"), 0n, [sym("+"), sym("p"), sym("sz")]],
@@ -2568,7 +2619,7 @@ function xaAirRtW2pLockCodecRoutines() {
       [[sym("tc"), sym("i64")], [sym("unmap_tab"), sym("i64")]],
       sym("->"),
       null,
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704n]], 0n, 0n],
       [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712n]], 0n, 0n],
       [
@@ -2605,10 +2656,25 @@ function xaAirRtW2pLockCodecRoutines() {
                 sym("if"),
                 [sym("=="), [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("m")], 8n, -1n], 1n],
                 [
-                  sym("sys-void"),
-                  sym("munmap"),
-                  sym("m"),
-                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("m")], 0n]
+                  sym("impl"),
+                  [
+                    sym("apple"),
+                    [
+                      sym("call-void"),
+                      "rt_pal_munmap_raw",
+                      sym("m"),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("m")], 0n]
+                    ]
+                  ],
+                  [
+                    sym("portable"),
+                    [
+                      sym("sys-void"),
+                      sym("munmap"),
+                      sym("m"),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("m")], 0n]
+                    ]
+                  ]
                 ]
               ]
             ],
@@ -2628,7 +2694,11 @@ function xaAirRtW2pLockCodecRoutines() {
                 ]
               ],
               [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69648n]], 0n, 0n],
-              [sym("sys-void"), sym("munmap"), sym("tab"), sym("bytes")]
+              [
+                sym("impl"),
+                [sym("apple"), [sym("call-void"), "rt_pal_munmap_raw", sym("tab"), sym("bytes")]],
+                [sym("portable"), [sym("sys-void"), sym("munmap"), sym("tab"), sym("bytes")]]
+              ]
             ]
           ]
         ]

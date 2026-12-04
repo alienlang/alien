@@ -5653,7 +5653,10 @@ export function xaeCapNameValidP(low: unknown): unknown {
               al_equal(low, "exec") ||
               (
                 al_equal(low, "actors") ||
-                (al_equal(low, "jit") || (al_equal(low, "try") || al_equal(low, "dyn")))
+                (
+                  al_equal(low, "jit") ||
+                  (al_equal(low, "try") || (al_equal(low, "dyn") || al_equal(low, "ffi")))
+                )
               )
             )
           )
@@ -8138,6 +8141,27 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
     {
       xaeCheckSymList(args, "export");
       return [null, genv];
+    }
+    case sym("extern-c"):
+    {
+      if ((!(pairp(args) && symbolp(head(args)) && pairp(tail(args)) && stringp(head(tail(args)))))) {
+        return xaeRaise("FFI error: malformed extern-c form; expected (extern-c alien-name \"c_sym\" ((p ty) ...) -> ret)");
+      } else {
+        const aname = head(args);
+        const csym = head(tail(args));
+        const msg = ("FFI error: cannot execute extern-c function '" + String(aname) + "' (\"" + csym + "\") in alien-eval interpreter (compile with --out-obj)");
+        const clo = xaeMakeCloTr([sym("_ffi_args")], [[sym("error"), msg]], null, genv, String(aname), null, null, null, null, null, 0n);
+        const ng = xaeEnvDefineGlobal(aname, clo, genv);
+        return [aname, ng];
+      }
+    }
+    case sym("export-c"):
+    {
+      if ((!(pairp(args) && stringp(head(args)) && pairp(tail(args)) && symbolp(head(tail(args)))))) {
+        return xaeRaise("FFI error: malformed export-c form; expected (export-c \"c_sym\" alien-fn ((p ty) ...) -> ret)");
+      } else {
+        return [null, genv];
+      }
     }
     case sym("defstruct"):
     case sym("struct"):
@@ -16605,7 +16629,9 @@ export function xaeMacExpTopLoop(todo: unknown, mmap: unknown, mid: unknown, tot
         al_equal(hn, "defstruct") ||
         al_equal(hn, "data") ||
         al_equal(hn, "type") ||
-        al_equal(hn, "export"))) {
+        al_equal(hn, "export") ||
+        al_equal(hn, "extern-c") ||
+        al_equal(hn, "export-c"))) {
         return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, cons(f, acc));
       } else if ((!(al_truthy(xaeMacUsesAny([f], mmap))))) {
         return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, cons(f, acc));
@@ -18921,6 +18947,8 @@ export function xaeSmvTopForm(f: unknown, tbl: unknown): unknown {
     al_equal(hn, "data") ||
     al_equal(hn, "export") ||
     al_equal(hn, "type") ||
+    al_equal(hn, "extern-c") ||
+    al_equal(hn, "export-c") ||
     al_equal(hn, "defmacro") ||
     al_equal(hn, "__xa_mod_priv_meta") ||
     al_equal(hn, "__xa_type_meta"))) {
@@ -20704,6 +20732,28 @@ export function xaeDispatchPure2(bname: unknown, argVals: unknown, genv: unknown
     {
       return xaeBFuturep(argVals, genv);
     }
+    case sym("ffi-null-ptr"):
+    {
+      xaeArity0(argVals, "ffi-null-ptr");
+      return 0n;
+    }
+    case sym("ffi-ptr-null?"):
+    {
+      const p = xaeExpectInt(xaeArity1(argVals, "ffi-ptr-null?"), "ffi-ptr-null?");
+      return al_bool((p === 0n));
+    }
+    case sym("ffi-ptr-add"):
+    case sym("ffi-read-bytes"):
+    case sym("ffi-write-bytes"):
+    case sym("ffi-read-str"):
+    case sym("ffi-read-cstr"):
+    case sym("ffi-read-i64"):
+    case sym("ffi-write-i64"):
+    case sym("ffi-read-f64"):
+    case sym("ffi-write-f64"):
+    {
+      return xaeRaise(("FFI error: cannot execute foreign memory builtin '" + String(bname) + "' in alien-eval interpreter (compile with --out-obj)"));
+    }
     default:
     {
       return xaeRaise(("Unknown builtin: " + String(bname)));
@@ -21592,7 +21642,18 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("vec-get-or"),
     sym("pvec-get-or"),
     sym("list-head-or"),
-    sym("try-parse-lisp")
+    sym("try-parse-lisp"),
+    sym("ffi-null-ptr"),
+    sym("ffi-ptr-null?"),
+    sym("ffi-ptr-add"),
+    sym("ffi-read-bytes"),
+    sym("ffi-write-bytes"),
+    sym("ffi-read-str"),
+    sym("ffi-read-cstr"),
+    sym("ffi-read-i64"),
+    sym("ffi-write-i64"),
+    sym("ffi-read-f64"),
+    sym("ffi-write-f64")
   ]);
   return [
     m2,
@@ -21664,7 +21725,16 @@ export function xaeMakePureEnv(): readonly unknown[] {
     sym("proc-write"),
     sym("proc-read-line"),
     sym("proc-wait"),
-    sym("xa-try")
+    sym("xa-try"),
+    sym("ffi-ptr-add"),
+    sym("ffi-read-bytes"),
+    sym("ffi-write-bytes"),
+    sym("ffi-read-str"),
+    sym("ffi-read-cstr"),
+    sym("ffi-read-i64"),
+    sym("ffi-write-i64"),
+    sym("ffi-read-f64"),
+    sym("ffi-write-f64")
   ]);
   return mapPut(xaeGenvWithBindings(env, bm), 7n, cons(sym("pure-env"), null));
 }

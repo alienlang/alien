@@ -878,20 +878,26 @@ export function xafThreadBadHeadP(hn: unknown): unknown {
                                                             (
                                                               al_equal(hn, "export") ||
                                                               (
-                                                                al_equal(hn, "setq") ||
+                                                                al_equal(hn, "extern-c") ||
                                                                 (
-                                                                  al_equal(hn, "defvar") ||
+                                                                  al_equal(hn, "export-c") ||
                                                                   (
-                                                                    al_equal(hn, "while") ||
+                                                                    al_equal(hn, "setq") ||
                                                                     (
-                                                                      al_equal(hn, "with-arena") ||
+                                                                      al_equal(hn, "defvar") ||
                                                                       (
-                                                                        al_equal(hn, "catch-return") ||
+                                                                        al_equal(hn, "while") ||
                                                                         (
-                                                                          al_equal(hn, "return-val") ||
+                                                                          al_equal(hn, "with-arena") ||
                                                                           (
-                                                                            al_equal(hn, "values") ||
-                                                                            (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                            al_equal(hn, "catch-return") ||
+                                                                            (
+                                                                              al_equal(hn, "return-val") ||
+                                                                              (
+                                                                                al_equal(hn, "values") ||
+                                                                                (al_equal(hn, "future") || (al_equal(hn, "map") || al_equal(hn, "->>")))
+                                                                              )
+                                                                            )
                                                                           )
                                                                         )
                                                                       )
@@ -1839,7 +1845,7 @@ export function xafParLetSeqSafeP(bitems: unknown, bound: unknown): unknown {
   }
 }
 
-/** Distinguish effect capability markers (`!io`, `!fs`, etc.) from linear/unique `!Type` annotations. */
+/** Distinguish effect capability markers (`!io`, `!fs`, `!ffi`, etc.) from linear/unique `!Type` annotations. */
 export function xafCapSymP(s: unknown): unknown {
   return (
     al_equal(s, "!io") ||
@@ -1855,7 +1861,10 @@ export function xafCapSymP(s: unknown): unknown {
               al_equal(s, "!exec") ||
               (
                 al_equal(s, "!actors") ||
-                (al_equal(s, "!jit") || (al_equal(s, "!try") || (al_equal(s, "!dyn") || al_equal(s, "!pure"))))
+                (
+                  al_equal(s, "!jit") ||
+                  (al_equal(s, "!try") || (al_equal(s, "!dyn") || (al_equal(s, "!ffi") || al_equal(s, "!pure"))))
+                )
               )
             )
           )
@@ -4635,8 +4644,14 @@ export function xafT2BadTmplHeadP(hd: unknown): unknown {
                                     (
                                       al_equal(hn, "export") ||
                                       (
-                                        al_equal(hn, "quote") ||
-                                        (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing")))
+                                        al_equal(hn, "extern-c") ||
+                                        (
+                                          al_equal(hn, "export-c") ||
+                                          (
+                                            al_equal(hn, "quote") ||
+                                            (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing")))
+                                          )
+                                        )
                                       )
                                     )
                                   )
@@ -6102,6 +6117,8 @@ export function xafXformNodeInner(nd: unknown, bound: unknown, flags: unknown): 
         al_equal(hn, "data") ||
         al_equal(hn, "export") ||
         al_equal(hn, "import") ||
+        al_equal(hn, "extern-c") ||
+        al_equal(hn, "export-c") ||
         al_equal(hn, "law") ||
         al_equal(hn, "bidi-law") ||
         al_equal(hn, "verify-theorem") ||
@@ -7476,39 +7493,47 @@ export function xafDiscSkipFormP(hn: unknown, bound: unknown): unknown {
                                             al_equal(hn, "import")
                                               ? true
                                               : (
-                                                al_equal(hn, "law")
+                                                al_equal(hn, "extern-c")
                                                   ? true
                                                   : (
-                                                    al_equal(hn, "bidi-law")
+                                                    al_equal(hn, "export-c")
                                                       ? true
                                                       : (
-                                                        al_equal(hn, "verify-theorem")
+                                                        al_equal(hn, "law")
                                                           ? true
                                                           : (
-                                                            al_equal(hn, "requires")
+                                                            al_equal(hn, "bidi-law")
                                                               ? true
                                                               : (
-                                                                al_equal(hn, "ensures")
+                                                                al_equal(hn, "verify-theorem")
                                                                   ? true
                                                                   : (
-                                                                    al_equal(hn, "decreases")
+                                                                    al_equal(hn, "requires")
                                                                       ? true
                                                                       : (
-                                                                        al_equal(hn, "invariant")
+                                                                        al_equal(hn, "ensures")
                                                                           ? true
                                                                           : (
-                                                                            al_equal(hn, "def")
+                                                                            al_equal(hn, "decreases")
                                                                               ? true
                                                                               : (
-                                                                                al_equal(hn, "defun")
+                                                                                al_equal(hn, "invariant")
                                                                                   ? true
                                                                                   : (
-                                                                                    al_equal(hn, "def-")
+                                                                                    al_equal(hn, "def")
                                                                                       ? true
                                                                                       : (
-                                                                                        al_equal(hn, "defun-local")
+                                                                                        al_equal(hn, "defun")
                                                                                           ? true
-                                                                                          : al_or(xafIsUserMacP(hn, bound), () => xafIsT1ActiveHeadP(hn, bound))
+                                                                                          : (
+                                                                                            al_equal(hn, "def-")
+                                                                                              ? true
+                                                                                              : (
+                                                                                                al_equal(hn, "defun-local")
+                                                                                                  ? true
+                                                                                                  : al_or(xafIsUserMacP(hn, bound), () => xafIsT1ActiveHeadP(hn, bound))
+                                                                                              )
+                                                                                          )
                                                                                       )
                                                                                   )
                                                                               )
@@ -10082,7 +10107,7 @@ export function xafRunWaveT7SelfTests(): unknown {
       print(("[FAIL] t7-typed-lambda-skip-discover:\n" + out));
       return null;
     }
-  })(), xafStCase("t7-ext-import-new-types-thread", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (let* ((a (step1 x))\n         (b (step2 a)))\n    (step3 b)))\n", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (->> x\n    step1\n    step2\n    step3))\n", all), xafStCase("t7-typed-lambda-and-bind-thread", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (let* ((p (g1 x))\n               (q (g2 p)))\n          (g3 q)))\n      a\n      b)))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (->> x\n          g1\n          g2\n          g3))\n      a\n      b)))\n", all), xafStUnchanged("t7-t2-reject-unquote-in-lambda-ret-type", "(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n", allFold), xafStUnchanged("w8-fmt1-lambda-ret-mod-local-struct-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> Box (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p Box) (q Box)) -> Box\n    (funcall (lambda (x) -> Box (if (> x 0) p q)) 1)))\n", allFold), xafStUnchanged("w8-fmt1-lambda-ret-compound-mod-local-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> (? (list Box)) (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p (? (list Box))) (q (? (list Box)))) -> (? (list Box))\n    (funcall (lambda (x) -> (? (list Box)) (if (> x 0) p q)) 1)))\n", allFold), xafStUnchanged("w8-fmt2-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type MyTy str)\n  (defmacro mk (b)\n    `(lambda ((x MyTy)) (if (null x) ,b x)))\n  (def (run MyTy) ((p MyTy) (q MyTy)) -> MyTy\n    (funcall (lambda ((x MyTy)) (if (null x) q x)) p)))\n", allFold), xafStUnchanged("w8-fmt2-generic-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n", allFold));
+  })(), xafStCase("t7-ext-import-new-types-thread", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (let* ((a (step1 x))\n         (b (step2 a)))\n    (step3 b)))\n", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (->> x\n    step1\n    step2\n    step3))\n", all), xafStCase("t7-typed-lambda-and-bind-thread", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (let* ((p (g1 x))\n               (q (g2 p)))\n          (g3 q)))\n      a\n      b)))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (->> x\n          g1\n          g2\n          g3))\n      a\n      b)))\n", all), xafStUnchanged("t7-t2-reject-unquote-in-lambda-ret-type", "(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n", allFold), xafStUnchanged("w8-fmt1-lambda-ret-mod-local-struct-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> Box (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p Box) (q Box)) -> Box\n    (funcall (lambda (x) -> Box (if (> x 0) p q)) 1)))\n", allFold), xafStUnchanged("w8-fmt1-lambda-ret-compound-mod-local-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> (? (list Box)) (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p (? (list Box))) (q (? (list Box)))) -> (? (list Box))\n    (funcall (lambda (x) -> (? (list Box)) (if (> x 0) p q)) 1)))\n", allFold), xafStUnchanged("w8-fmt2-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type MyTy str)\n  (defmacro mk (b)\n    `(lambda ((x MyTy)) (if (null x) ,b x)))\n  (def (run MyTy) ((p MyTy) (q MyTy)) -> MyTy\n    (funcall (lambda ((x MyTy)) (if (null x) q x)) p)))\n", allFold), xafStUnchanged("w8-fmt2-generic-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n", allFold), xafStUnchanged("ffi-extern-c-export-c-cap-preserve", "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n(def my-norm ((x f64) (y f64)) -> f64 !ffi\n  (c-hypot x y))\n(def pure-add ((a i64) (b i64)) -> i64\n  (+ a b))\n(export-c \"exact_add\" pure-add ((a i64) (b i64)) -> i64)\n", allFold));
 }
 
 /**

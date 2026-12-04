@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 512 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 530 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -585,7 +585,7 @@ pub fn xa_air_eff_names(mask: Val) -> XaAirStrList {
     }
 }
 
-/// Maps a capability name (io, fs-ro, fs-rw, fs, net, etc.) to its bitmask value.
+/// Maps a capability name (io, fs-ro, fs-rw, fs, net, ..., ffi) to its bitmask value.
 pub fn xa_air_cap_bit(name: String) -> i64 {
     if (name == "io") {
         1
@@ -607,17 +607,20 @@ pub fn xa_air_cap_bit(name: String) -> i64 {
         128
     } else if (name == "dyn") {
         256
+    } else if (name == "ffi") {
+        512
     } else {
         0
     }
 }
 
-/// Decodes a 9-bit capability bitmask into its canonical ordered list of capability names.
+/// Decodes a 10-bit capability bitmask (0..1023) into its canonical ordered list of capability names.
 pub fn xa_air_cap_names(mask: Val) -> XaAirStrList {
-    if ((!numberp(mask)) || (mask < 0) || (mask > 511)) {
+    if ((!numberp(mask)) || (mask < 0) || (mask > 1023)) {
         None
     } else {
-        let c8 = (if (!((mask & 256) == 0)) { vec!["dyn"] } else { None });
+        let c9 = (if (!((mask & 512) == 0)) { vec!["ffi"] } else { None });
+        let c8 = (if (!((mask & 256) == 0)) { cons("dyn", c9) } else { c9 });
         let c7 = (if (!((mask & 128) == 0)) { cons("try", c8) } else { c8 });
         let c6 = (if (!((mask & 64) == 0)) { cons("jit", c7) } else { c7 });
         let c5 = (if (!((mask & 32) == 0)) { cons("actors", c6) } else { c6 });
@@ -638,14 +641,151 @@ pub fn xa_air_cap_allowed_p(req: Val, allowed: Val) -> bool {
     if ((!numberp(req)) ||
         (!numberp(allowed)) ||
         (req < 0) ||
-        (req > 511) ||
+        (req > 1023) ||
         (allowed < 0) ||
-        (allowed > 511)) {
+        (allowed > 1023)) {
         None
     } else {
         let eff = (if (!((allowed & 4) == 0)) { (allowed | 2) } else { allowed });
         ((req & eff) == req)
     }
+}
+
+/// Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
+pub fn xa_tgt_lookup(raw_name: Val) -> Val {
+    if (!stringp(raw_name)) {
+        None
+    } else {
+        let s = string_downcase(raw_name);
+        if ((s == "x86-64-linux") || (s == "x86_64-linux") || (s == "x86-64")) {
+            vec![
+                "x86-64-linux",
+                "x86-64",
+                "linux",
+                "elf64",
+                "",
+                0,
+                0,
+                vec!["x86-64-linux", "linux", "x86-64", "portable"]
+            ]
+        } else if ((s == "aarch64-linux") || (s == "arm64-linux") || (s == "aarch64")) {
+            vec![
+                "aarch64-linux",
+                "aarch64",
+                "linux",
+                "elf64",
+                "",
+                0,
+                0,
+                vec!["aarch64-linux", "linux", "aarch64", "portable"]
+            ]
+        } else if ((s == "aarch64-apple-darwin") || (s == "arm64-apple-darwin") || (s == "arm64-macos")) {
+            vec![
+                "aarch64-apple-darwin",
+                "aarch64",
+                "darwin",
+                "macho64",
+                "_",
+                1,
+                0,
+                vec!["aarch64-apple-darwin", "darwin", "apple", "aarch64", "portable"]
+            ]
+        } else if ((s == "aarch64-apple-ios") || (s == "arm64-ios")) {
+            vec![
+                "aarch64-apple-ios",
+                "aarch64",
+                "ios",
+                "macho64",
+                "_",
+                2,
+                80,
+                vec!["aarch64-apple-ios", "ios", "apple", "aarch64", "portable"]
+            ]
+        } else if ((s == "aarch64-apple-ios-sim") || (s == "arm64-ios-sim")) {
+            vec![
+                "aarch64-apple-ios-sim",
+                "aarch64",
+                "ios-sim",
+                "macho64",
+                "_",
+                7,
+                80,
+                vec!["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
+            ]
+        } else {
+            None
+        }
+    }
+}
+
+/// Return the canonical triple name string of a target descriptor.
+pub fn xa_tgt_name(td: Val) -> Val {
+    nth(0, td)
+}
+
+/// Return the ISA string ("x86-64" or "aarch64") of a target descriptor.
+pub fn xa_tgt_isa(td: Val) -> Val {
+    nth(1, td)
+}
+
+/// Return the OS string ("linux", "darwin", "ios", or "ios-sim") of a target descriptor.
+pub fn xa_tgt_os(td: Val) -> Val {
+    nth(2, td)
+}
+
+/// Return the object format string ("elf64" or "macho64") of a target descriptor.
+pub fn xa_tgt_obj_fmt(td: Val) -> Val {
+    nth(3, td)
+}
+
+/// Return the C symbol prefix string ("" on Linux, "_" on Apple) of a target descriptor.
+pub fn xa_tgt_sym_pfx(td: Val) -> Val {
+    nth(4, td)
+}
+
+/// Return the Mach-O LC_BUILD_VERSION platform ID (0 Linux, 1 macOS, 2 iOS, 7 iOS-sim).
+pub fn xa_tgt_macho_plat(td: Val) -> Val {
+    nth(5, td)
+}
+
+/// Return the bitmask of capabilities denied at compile time on this target (e.g. !jit|!exec on iOS).
+pub fn xa_tgt_caps_deny(td: Val) -> Val {
+    nth(6, td)
+}
+
+/// Return the ordered (impl ...) fallback key chain for this target descriptor.
+pub fn xa_tgt_impl_chain(td: Val) -> Val {
+    nth(7, td)
+}
+
+/// Return true when target descriptor represents any Apple OS (macOS, iOS, or iOS Simulator).
+pub fn xa_tgt_apple_p(td: Val) -> Val {
+    (nth(3, td) == "macho64")
+}
+
+/// Return true when target descriptor represents macOS (aarch64-apple-darwin).
+pub fn xa_tgt_darwin_p(td: Val) -> Val {
+    (nth(2, td) == "darwin")
+}
+
+/// Return true when target descriptor represents iOS device or iOS Simulator.
+pub fn xa_tgt_ios_p(td: Val) -> Val {
+    ((nth(2, td) == "ios") || (nth(2, td) == "ios-sim"))
+}
+
+/// Return true when target descriptor represents Linux (x86-64 or AArch64).
+pub fn xa_tgt_linux_p(td: Val) -> Val {
+    (nth(2, td) == "linux")
+}
+
+/// Return true when target descriptor uses the x86-64 ISA.
+pub fn xa_tgt_x64_p(td: Val) -> Val {
+    (nth(1, td) == "x86-64")
+}
+
+/// Return true when target descriptor uses the AArch64 ISA.
+pub fn xa_tgt_a64_p(td: Val) -> Val {
+    (nth(1, td) == "aarch64")
 }
 
 /// Validates that a trap reason name belongs to the fixed set of AIR runtime traps.
@@ -779,6 +919,22 @@ pub fn xa_air_tc_slot_info_lo(name: Val) -> Val {
         vec![200, None]
     } else if (name == "extra-args") {
         vec![512, true]
+    } else if (name == "ffi-cleanup-top") {
+        vec![70064, None]
+    } else if (name == "ffi-depth") {
+        vec![70040, None]
+    } else if (name == "ffi-host-gs") {
+        vec![70032, None]
+    } else if (name == "ffi-last-err") {
+        vec![70048, None]
+    } else if (name == "ffi-saved-fp") {
+        vec![70056, None]
+    } else if (name == "ffi-saved-hl") {
+        vec![70024, None]
+    } else if (name == "ffi-saved-hp") {
+        vec![70016, None]
+    } else if (name == "ffi-tramp-prev") {
+        vec![70072, None]
     } else if (name == "fmt-depth") {
         vec![448, None]
     } else if (name == "gc-bytes-alloc") {
@@ -1407,7 +1563,7 @@ pub fn xa_air_op_info_v(op: Val) -> Val {
     }
 }
 
-/// Operation metadata table for direct, unboxed, closure, and runtime call instructions.
+/// Operation metadata table for direct, unboxed, closure, runtime, and external C call instructions.
 pub fn xa_air_op_info_call(op: Val) -> Val {
     if (op == "call") {
         vec!["both", "op", 1, -1, 127, 17]
@@ -1417,6 +1573,10 @@ pub fn xa_air_op_info_call(op: Val) -> Val {
         vec!["both", "op", 1, -1, 127, 17]
     } else if (op == "call.rt") {
         vec!["both", "op", 1, -1, 127, 17]
+    } else if (op == "call.ext") {
+        vec!["l", "op", 2, -1, 127, 1041]
+    } else if (op == "call.ext.raw") {
+        vec!["l", "op", 2, -1, 35, 1040]
     } else {
         None
     }
@@ -1699,17 +1859,17 @@ pub fn xa_air_parse_effs_loop(xs: Val, mask: Val) -> Val {
     }
 }
 
-/// Folds a list of capability names or integer masks into a validated 9-bit capability bitmask.
+/// Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023).
 pub fn xa_air_parse_caps_loop(xs: Val, mask: Val) -> Val {
     if xs.is_none() {
         xa_air_ok(mask)
     } else {
         let x = head(xs);
         if numberp(x) {
-            if ((x >= 0) && (x <= 511)) {
+            if ((x >= 0) && (x <= 1023)) {
                 xa_air_parse_caps_loop(tail(xs), (mask | x))
             } else {
-                xa_air_err("air-parse: cap mask out of range 0..511")
+                xa_air_err("air-parse: cap mask out of range 0..1023")
             }
         } else {
             let s = xa_air_ident_str(x);
@@ -2095,14 +2255,20 @@ pub fn xa_air_op_takes_sym0_p(op: Val) -> Val {
             (
                 (op == "call.rt") ||
                 (
-                    (op == "tailcall") ||
+                    (op == "call.ext") ||
                     (
-                        (op == "tailcall.u") ||
+                        (op == "call.ext.raw") ||
                         (
-                            (op == "tailcall.rt") ||
+                            (op == "tailcall") ||
                             (
-                                (op == "h.clo.new") ||
-                                ((op == "l.cpu.has") || ((op == "l.sys") || ((op == "l.sym.addr") || (op == "trap"))))
+                                (op == "tailcall.u") ||
+                                (
+                                    (op == "tailcall.rt") ||
+                                    (
+                                        (op == "h.clo.new") ||
+                                        ((op == "l.cpu.has") || ((op == "l.sys") || ((op == "l.sym.addr") || (op == "trap"))))
+                                    )
+                                )
                             )
                         )
                     )
@@ -4735,13 +4901,19 @@ pub fn xa_air_v_call_op_p(opstr: Val) -> Val {
     )
 }
 
-/// Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, h.mv.call).
+/// Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
 pub fn xa_air_v_any_call_op_p(opstr: Val) -> Val {
     (
         (opstr == "call") ||
         (
             (opstr == "call.u") ||
-            ((opstr == "call.clo") || ((opstr == "call.rt") || (opstr == "h.mv.call")))
+            (
+                (opstr == "call.clo") ||
+                (
+                    (opstr == "call.rt") ||
+                    ((opstr == "call.ext") || ((opstr == "call.ext.raw") || (opstr == "h.mv.call")))
+                )
+            )
         )
     )
 }
@@ -4796,6 +4968,10 @@ pub fn xa_air_v_safepoint_op_p(inst: Val, opstr: Val, flags: Val, fn_map: Val, p
         }
     } else if ((opstr == "call.clo") || (opstr == "h.mv.call")) {
         true
+    } else if (opstr == "call.ext") {
+        true
+    } else if (opstr == "call.ext.raw") {
+        None
     } else if (opstr == "call.rt") {
         if priv_p.is_none() {
             true
@@ -7560,27 +7736,120 @@ pub fn xa_air_v_check_inst_typing(inst: Val, valtbl: Val, blocks: Val, data_map:
             xa_air_v_push_err(e3, fn_name, blk_name, src, "l.memset size must be i64")
         }
     } else if al_truthy(xa_air_v_any_call_op_p(opstr)) {
-        let mvc = xa_air_v_count_mv_dsts(dsts, 0, 0);
-        let e0 = xa_air_v_check_mv_counts(head(mvc), tail(mvc), concat(opstr, " result"), fn_name, blk_name, src, errs);
-        let xargs = (if (opstr == "call.rt") { if ((xa_air_v_callee_name(args) == "rt_b_funcall") && pairp(args) && pairp(tail(args))) {
-            tail(tail(args))
+        if ((opstr == "call.ext") || (opstr == "call.ext.raw")) {
+            xa_air_v_check_inst_types_call_ext_hook(opstr, args, dsts, valtbl, fn_name, blk_name, src, errs)
+        } else {
+            let mvc = xa_air_v_count_mv_dsts(dsts, 0, 0);
+            let e0 = xa_air_v_check_mv_counts(head(mvc), tail(mvc), concat(opstr, " result"), fn_name, blk_name, src, errs);
+            let xargs = (if (opstr == "call.rt") { if ((xa_air_v_callee_name(args) == "rt_b_funcall") && pairp(args) && pairp(tail(args))) {
+                tail(tail(args))
+            } else {
+                None
+            } } else { (if pairp(args) { tail(args) } else { None }) });
+            let exqw = (if xargs.is_none() { 0 } else { xa_air_v_extra_qwords_ops(xargs, valtbl, 0, 0, 0) });
+            let e1 = xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, e0);
+            if ((opstr == "call") || (opstr == "call.u")) {
+                let cname = xa_air_v_callee_name(args);
+                let callee = (if cname.is_none() { None } else { xa_sb_get_val(cname, fn_map) });
+                if callee.is_none() {
+                    e1
+                } else {
+                    let e2 = xa_air_v_check_call_sig_args(tail(args), xa_air_fn_params(callee), 0, cname, valtbl, fn_name, blk_name, src, opstr, e1);
+                    xa_air_v_check_call_sig_rets(dsts, xa_air_fn_rets(callee), 0, cname, fn_name, blk_name, src, opstr, e2)
+                }
+            } else {
+                e1
+            }
+        }
+    } else {
+        errs
+    }
+}
+
+/// Validate that every argument of call.ext/call.ext.raw is a raw machine scalar (never val), and variadic tail args are promoted (i64/ptr/f64).
+pub fn xa_air_v_check_ext_args(cargs: Val, idx: Val, nfixed: Val, valtbl: Val, fn_name: Val, blk_name: Val, src: Val, opstr: Val, errs: Val) -> Val {
+    if cargs.is_none() {
+        errs
+    } else {
+        let a = head(cargs);
+        let aty = xa_air_v_op_type(a, valtbl);
+        let raw_ok = if (!aty.is_none()) {
+            al_or(
+                xa_air_v_type_is_p(aty, "i64"),
+                || al_or(
+                    xa_air_v_type_is_p(aty, "ptr"),
+                    || al_or(xa_air_v_type_is_p(aty, "f64"), || xa_air_v_type_is_p(aty, "f32"))
+                )
+            )
         } else {
             None
-        } } else { (if pairp(args) { tail(args) } else { None }) });
-        let exqw = (if xargs.is_none() { 0 } else { xa_air_v_extra_qwords_ops(xargs, valtbl, 0, 0, 0) });
-        let e1 = xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, e0);
-        if ((opstr == "call") || (opstr == "call.u")) {
-            let cname = xa_air_v_callee_name(args);
-            let callee = (if cname.is_none() { None } else { xa_sb_get_val(cname, fn_map) });
-            if callee.is_none() {
-                e1
-            } else {
-                let e2 = xa_air_v_check_call_sig_args(tail(args), xa_air_fn_params(callee), 0, cname, valtbl, fn_name, blk_name, src, opstr, e1);
-                xa_air_v_check_call_sig_rets(dsts, xa_air_fn_rets(callee), 0, cname, fn_name, blk_name, src, opstr, e2)
+        };
+        let e1 = if al_truthy(raw_ok) {
+            errs
+        } else {
+            xa_air_v_push_err(errs, fn_name, blk_name, src, concat(opstr, " arg must be raw i64/ptr/f64/f32 (never val)"))
+        };
+        let e2 = if ((nfixed > 0) &&
+                (idx >= nfixed) &&
+                (!aty.is_none()) &&
+                al_truthy(xa_air_v_type_is_p(aty, "f32"))) {
+            xa_air_v_push_err(e1, fn_name, blk_name, src, concat(opstr, " variadic arg must be promoted (i64/ptr/f64, not f32)"))
+        } else {
+            e1
+        };
+        xa_air_v_check_ext_args(tail(cargs), al_wrap((idx + 1)), nfixed, valtbl, fn_name, blk_name, src, opstr, e2)
+    }
+}
+
+/// Validate call.ext / call.ext.raw metadata (sym name, non-negative i nfixed), raw args, and optional single raw return.
+pub fn xa_air_v_check_ext_call(args: Val, dsts: Val, valtbl: Val, fn_name: Val, blk_name: Val, src: Val, opstr: Val, errs: Val) -> Val {
+    let a0 = (if pairp(args) { head(args) } else { None });
+    let a1 = (if (pairp(args) && pairp(tail(args))) { nth(1, args) } else { None });
+    let e0 = if ((!a0.is_none()) && al_eq(xa_air_v_op_tag(a0), sym("imm-sym"))) {
+        errs
+    } else {
+        xa_air_v_push_err(errs, fn_name, blk_name, src, concat(opstr, " arg0 must be (sym C_NAME)"))
+    };
+    let nf_ok = (
+        (!a1.is_none()) &&
+        (
+            al_eq(xa_air_v_op_tag(a1), sym("imm-i")) &&
+            (numberp(xa_air_v_op_arg1(a1)) && (xa_air_v_op_arg1(a1) >= 0))
+        )
+    );
+    let nfixed = (if al_truthy(nf_ok) { xa_air_v_op_arg1(a1) } else { 0 });
+    let e1 = if al_truthy(nf_ok) {
+        e0
+    } else {
+        xa_air_v_push_err(e0, fn_name, blk_name, src, concat(opstr, " arg1 must be non-negative (i nfixed)"))
+    };
+    let e2 = if (pairp(dsts) && pairp(tail(dsts))) {
+        xa_air_v_push_err(e1, fn_name, blk_name, src, concat(opstr, " supports at most 1 return value"))
+    } else {
+        if pairp(dsts) {
+            {
+                let rty = xa_air_v_dst_type(head(dsts));
+                if (al_truthy(xa_air_v_type_is_p(rty, "i64")) ||
+                    al_truthy(xa_air_v_type_is_p(rty, "ptr")) ||
+                    al_truthy(xa_air_v_type_is_p(rty, "f64")) ||
+                    al_truthy(xa_air_v_type_is_p(rty, "f32"))) {
+                    e1
+                } else {
+                    xa_air_v_push_err(e1, fn_name, blk_name, src, concat(opstr, " return must be raw i64/ptr/f64/f32 (never val)"))
+                }
             }
         } else {
             e1
         }
+    };
+    let cargs = (if (pairp(args) && pairp(tail(args))) { tail(tail(args)) } else { None });
+    xa_air_v_check_ext_args(cargs, 0, nfixed, valtbl, fn_name, blk_name, src, opstr, e2)
+}
+
+/// Verifies instruction operand/result types across arithmetic, memory, control, and call operations.
+pub fn xa_air_v_check_inst_types_call_ext_hook(opstr: Val, args: Val, dsts: Val, valtbl: Val, fn_name: Val, blk_name: Val, src: Val, errs: Val) -> Val {
+    if ((opstr == "call.ext") || (opstr == "call.ext.raw")) {
+        xa_air_v_check_ext_call(args, dsts, valtbl, fn_name, blk_name, src, opstr, errs)
     } else {
         errs
     }

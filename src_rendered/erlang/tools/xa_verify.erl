@@ -519,7 +519,8 @@ xan_cap_name_valid_p(Low) ->
         (Low =:= "actors") orelse
         (Low =:= "jit") orelse
         (Low =:= "try") orelse
-        (Low =:= "dyn")).
+        (Low =:= "dyn") orelse
+        (Low =:= "ffi")).
 
 %% Recognize an effect variable (!e): '!' followed by a non-builtin-cap, non-pure, non-unique-base name.
 xan_eff_var_p(X) ->
@@ -803,6 +804,8 @@ xan_special_head_p(Op) ->
         module -> true;
         import -> true;
         export -> true;
+        'extern-c' -> true;
+        'export-c' -> true;
         requires -> true;
         ensures -> true;
         decreases -> true;
@@ -934,7 +937,16 @@ xan_impure_op_p(Sym) ->
                 (S =:= "f64-vec-dot") orelse
                 (S =:= "f64-vec-sum") orelse
                 (S =:= "f32-vec-dot") orelse
-                (S =:= "f32-vec-sum"))
+                (S =:= "f32-vec-sum") orelse
+                (S =:= "ffi-ptr-add") orelse
+                (S =:= "ffi-read-bytes") orelse
+                (S =:= "ffi-write-bytes") orelse
+                (S =:= "ffi-read-str") orelse
+                (S =:= "ffi-read-cstr") orelse
+                (S =:= "ffi-read-i64") orelse
+                (S =:= "ffi-write-i64") orelse
+                (S =:= "ffi-read-f64") orelse
+                (S =:= "ffi-write-f64"))
     end.
 
 %% Allowlist of pure built-in functions permitted during the static purity audit.
@@ -3897,7 +3909,9 @@ xan_thread_expand_top_loop(Forms, N, Used, Acc) ->
                     (Hd =:= defstruct) orelse
                     (Hd =:= data) orelse
                     (Hd =:= type) orelse
-                    (Hd =:= export)) of
+                    (Hd =:= export) orelse
+                    (Hd =:= 'extern-c') orelse
+                    (Hd =:= 'export-c')) of
                     true -> xan_thread_expand_top_loop(al_cdr(Forms), N, Used, al_cons(F, Acc));
                     false -> case (al_truthy(xan_def_head_p(Hd)) andalso
                         al_pairp(al_cdr(F)) andalso
@@ -6673,7 +6687,7 @@ xan_collect_decls(Forms, Tmap, NormAmap, Smap, Snames, Dmap, Vmap, Defuns, Fnmap
                                                     end]
                                                 )
                                         end;
-                                        false -> case (Hd =:= export) of
+                                        false -> case ((Hd =:= export) orelse (Hd =:= 'export-c')) of
                                             true -> xan_collect_decls(
                                                 al_cdr(Forms),
                                                 Tmap,
@@ -6689,7 +6703,28 @@ xan_collect_decls(Forms, Tmap, NormAmap, Smap, Snames, Dmap, Vmap, Defuns, Fnmap
                                                 Allowed,
                                                 Used
                                             );
-                                            false -> al_cons(nil, ("Unsupported top-level form (" ++ al_str(Hd) ++ ") in verified program"))
+                                            false -> case (Hd =:= 'extern-c') of
+                                                true -> Eff1_1 = case (al_pairp(al_cdr(F)) andalso is_atom(al_car(al_cdr(F)))) of
+                                                    true -> al_put(Effects, al_car(al_cdr(F)), "!ffi");
+                                                    false -> Effects
+                                                end,
+                                                xan_collect_decls(
+                                                    al_cdr(Forms),
+                                                    Tmap,
+                                                    NormAmap,
+                                                    Smap,
+                                                    Snames,
+                                                    Dmap,
+                                                    Vmap,
+                                                    Defuns,
+                                                    Fnmap,
+                                                    Laws,
+                                                    Eff1_1,
+                                                    Allowed,
+                                                    Used
+                                                );
+                                                false -> al_cons(nil, ("Unsupported top-level form (" ++ al_str(Hd) ++ ") in verified program"))
+                                            end
                                         end
                                     end
                                 end

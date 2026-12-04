@@ -2897,6 +2897,22 @@ function xaireTcSlotInfo(name) {
     return [65536n, null];
   } else if (al_equal(name, "efw")) {
     return [66560n, null];
+  } else if (al_equal(name, "ffi-saved-hp")) {
+    return [70016n, null];
+  } else if (al_equal(name, "ffi-saved-hl")) {
+    return [70024n, null];
+  } else if (al_equal(name, "ffi-host-gs")) {
+    return [70032n, null];
+  } else if (al_equal(name, "ffi-depth")) {
+    return [70040n, null];
+  } else if (al_equal(name, "ffi-last-err")) {
+    return [70048n, null];
+  } else if (al_equal(name, "ffi-saved-fp")) {
+    return [70056n, null];
+  } else if (al_equal(name, "ffi-cleanup-top")) {
+    return [70064n, null];
+  } else if (al_equal(name, "ffi-tramp-prev")) {
+    return [70072n, null];
   } else {
     return null;
   }
@@ -3232,7 +3248,7 @@ function xaireTcInit() {
   const tc_6 = mapPut(tc_5, 200n, 0n);
   const tc_7 = mapPut(tc_6, 208n, 0n);
   const tc_8 = mapPut(tc_7, 216n, 0n);
-  const tc_9 = mapPut(tc_8, 496n, 511n);
+  const tc_9 = mapPut(tc_8, 496n, 1023n);
   const tc_10 = mapPut(tc_9, 65496n, 0n);
   const tc_11 = mapPut(tc_10, -1n, 268500992n);
   const tc_12 = mapPut(tc_11, -2n, 536870912n);
@@ -4145,16 +4161,22 @@ function xaireOpTakesSym0P(op) {
       (
         al_equal(op, "call.rt") ||
         (
-          al_equal(op, "tailcall") ||
+          al_equal(op, "call.ext") ||
           (
-            al_equal(op, "tailcall.u") ||
+            al_equal(op, "call.ext.raw") ||
             (
-              al_equal(op, "tailcall.rt") ||
+              al_equal(op, "tailcall") ||
               (
-                al_equal(op, "h.clo.new") ||
+                al_equal(op, "tailcall.u") ||
                 (
-                  al_equal(op, "l.cpu.has") ||
-                  (al_equal(op, "l.sys") || (al_equal(op, "l.sym.addr") || al_equal(op, "trap")))
+                  al_equal(op, "tailcall.rt") ||
+                  (
+                    al_equal(op, "h.clo.new") ||
+                    (
+                      al_equal(op, "l.cpu.has") ||
+                      (al_equal(op, "l.sys") || (al_equal(op, "l.sym.addr") || al_equal(op, "trap")))
+                    )
+                  )
                 )
               )
             )
@@ -12714,6 +12736,19 @@ function xaireExecInst(inst, st) {
         } else {
           return xaireExecCloCall(head(vals), tail(vals), dsts, null, st);
         }
+      }
+    }
+    case sym("call.ext"):
+    case sym("call.ext.raw"):
+    {
+      if (((xaireListLen(args) < 2n) ||
+        (!(al_eq(head(nth(0n, args)), sym("imm-sym")))) ||
+        (!(al_eq(head(nth(1n, args)), sym("imm-i")))) ||
+        (nth(1n, nth(1n, args)) < 0n))) {
+        return [null, [sym("trap"), "arity", (op + " expects (sym C_NAME) (i nfixed) metadata operands")]];
+      } else {
+        const cname = nth(1n, nth(0n, args));
+        return [null, [sym("trap"), "cap", (op + " not supported in alien-air-eval interpreter: " + cname)]];
       }
     }
     case sym("call.rt"):

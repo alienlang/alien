@@ -793,18 +793,24 @@ pub fn xaf_thread_bad_head_p(hn: Val) -> Val {
                                                                                                                         (
                                                                                                                             (hn == "export") ||
                                                                                                                             (
-                                                                                                                                (hn == "setq") ||
+                                                                                                                                (hn == "extern-c") ||
                                                                                                                                 (
-                                                                                                                                    (hn == "defvar") ||
+                                                                                                                                    (hn == "export-c") ||
                                                                                                                                     (
-                                                                                                                                        (hn == "while") ||
+                                                                                                                                        (hn == "setq") ||
                                                                                                                                         (
-                                                                                                                                            (hn == "with-arena") ||
+                                                                                                                                            (hn == "defvar") ||
                                                                                                                                             (
-                                                                                                                                                (hn == "catch-return") ||
+                                                                                                                                                (hn == "while") ||
                                                                                                                                                 (
-                                                                                                                                                    (hn == "return-val") ||
-                                                                                                                                                    ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
+                                                                                                                                                    (hn == "with-arena") ||
+                                                                                                                                                    (
+                                                                                                                                                        (hn == "catch-return") ||
+                                                                                                                                                        (
+                                                                                                                                                            (hn == "return-val") ||
+                                                                                                                                                            ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
+                                                                                                                                                        )
+                                                                                                                                                    )
                                                                                                                                                 )
                                                                                                                                             )
                                                                                                                                         )
@@ -1753,7 +1759,7 @@ pub fn xaf_par_let_seq_safe_p(bitems: Val, bound: Val) -> Val {
     }
 }
 
-/// Distinguish effect capability markers (`!io`, `!fs`, etc.) from linear/unique `!Type` annotations.
+/// Distinguish effect capability markers (`!io`, `!fs`, `!ffi`, etc.) from linear/unique `!Type` annotations.
 pub fn xaf_cap_sym_p(s: Val) -> Val {
     (
         (s == "!io") ||
@@ -1767,7 +1773,10 @@ pub fn xaf_cap_sym_p(s: Val) -> Val {
                         (s == "!net") ||
                         (
                             (s == "!exec") ||
-                            ((s == "!actors") || ((s == "!jit") || ((s == "!try") || ((s == "!dyn") || (s == "!pure")))))
+                            (
+                                (s == "!actors") ||
+                                ((s == "!jit") || ((s == "!try") || ((s == "!dyn") || ((s == "!ffi") || (s == "!pure")))))
+                            )
                         )
                     )
                 )
@@ -4546,7 +4555,13 @@ pub fn xaf_t2_bad_tmpl_head_p(hd: Val) -> Val {
                                                                     (hn == "import") ||
                                                                     (
                                                                         (hn == "export") ||
-                                                                        ((hn == "quote") || ((hn == "quasiquote") || ((hn == "unquote") || (hn == "unquote-splicing"))))
+                                                                        (
+                                                                            (hn == "extern-c") ||
+                                                                            (
+                                                                                (hn == "export-c") ||
+                                                                                ((hn == "quote") || ((hn == "quasiquote") || ((hn == "unquote") || (hn == "unquote-splicing"))))
+                                                                            )
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -6022,6 +6037,8 @@ pub fn xaf_xform_node_inner(nd: Val, bound: Val, flags: Val) -> Val {
                 (hn == "data") ||
                 (hn == "export") ||
                 (hn == "import") ||
+                (hn == "extern-c") ||
+                (hn == "export-c") ||
                 (hn == "law") ||
                 (hn == "bidi-law") ||
                 (hn == "verify-theorem") ||
@@ -7428,40 +7445,48 @@ pub fn xaf_disc_skip_form_p(hn: Val, bound: Val) -> Val {
                                             if (hn == "import") {
                                                 true
                                             } else {
-                                                if (hn == "law") {
+                                                if (hn == "extern-c") {
                                                     true
                                                 } else {
-                                                    if (hn == "bidi-law") {
+                                                    if (hn == "export-c") {
                                                         true
                                                     } else {
-                                                        if (hn == "verify-theorem") {
+                                                        if (hn == "law") {
                                                             true
                                                         } else {
-                                                            if (hn == "requires") {
+                                                            if (hn == "bidi-law") {
                                                                 true
                                                             } else {
-                                                                if (hn == "ensures") {
+                                                                if (hn == "verify-theorem") {
                                                                     true
                                                                 } else {
-                                                                    if (hn == "decreases") {
+                                                                    if (hn == "requires") {
                                                                         true
                                                                     } else {
-                                                                        if (hn == "invariant") {
+                                                                        if (hn == "ensures") {
                                                                             true
                                                                         } else {
-                                                                            if (hn == "def") {
+                                                                            if (hn == "decreases") {
                                                                                 true
                                                                             } else {
-                                                                                if (hn == "defun") {
+                                                                                if (hn == "invariant") {
                                                                                     true
                                                                                 } else {
-                                                                                    if (hn == "def-") {
+                                                                                    if (hn == "def") {
                                                                                         true
                                                                                     } else {
-                                                                                        if (hn == "defun-local") {
+                                                                                        if (hn == "defun") {
                                                                                             true
                                                                                         } else {
-                                                                                            al_or(xaf_is_user_mac_p(hn, bound), || xaf_is_t1_active_head_p(hn, bound))
+                                                                                            if (hn == "def-") {
+                                                                                                true
+                                                                                            } else {
+                                                                                                if (hn == "defun-local") {
+                                                                                                    true
+                                                                                                } else {
+                                                                                                    al_or(xaf_is_user_mac_p(hn, bound), || xaf_is_t1_active_head_p(hn, bound))
+                                                                                                }
+                                                                                            }
                                                                                         }
                                                                                     }
                                                                                 }
@@ -10039,7 +10064,7 @@ pub fn xaf_run_wave_t7_self_tests() -> Val {
             print(concat("[FAIL] t7-typed-lambda-skip-discover:\n", out));
             None
         }
-    }, xaf_st_case("t7-ext-import-new-types-thread", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (let* ((a (step1 x))\n         (b (step2 a)))\n    (step3 b)))\n", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (->> x\n    step1\n    step2\n    step3))\n", all), xaf_st_case("t7-typed-lambda-and-bind-thread", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (let* ((p (g1 x))\n               (q (g2 p)))\n          (g3 q)))\n      a\n      b)))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (->> x\n          g1\n          g2\n          g3))\n      a\n      b)))\n", all), xaf_st_unchanged("t7-t2-reject-unquote-in-lambda-ret-type", "(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n", all_fold), xaf_st_unchanged("w8-fmt1-lambda-ret-mod-local-struct-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> Box (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p Box) (q Box)) -> Box\n    (funcall (lambda (x) -> Box (if (> x 0) p q)) 1)))\n", all_fold), xaf_st_unchanged("w8-fmt1-lambda-ret-compound-mod-local-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> (? (list Box)) (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p (? (list Box))) (q (? (list Box)))) -> (? (list Box))\n    (funcall (lambda (x) -> (? (list Box)) (if (> x 0) p q)) 1)))\n", all_fold), xaf_st_unchanged("w8-fmt2-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type MyTy str)\n  (defmacro mk (b)\n    `(lambda ((x MyTy)) (if (null x) ,b x)))\n  (def (run MyTy) ((p MyTy) (q MyTy)) -> MyTy\n    (funcall (lambda ((x MyTy)) (if (null x) q x)) p)))\n", all_fold), xaf_st_unchanged("w8-fmt2-generic-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n", all_fold))
+    }, xaf_st_case("t7-ext-import-new-types-thread", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (let* ((a (step1 x))\n         (b (step2 a)))\n    (step3 b)))\n", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (->> x\n    step1\n    step2\n    step3))\n", all), xaf_st_case("t7-typed-lambda-and-bind-thread", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (let* ((p (g1 x))\n               (q (g2 p)))\n          (g3 q)))\n      a\n      b)))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (->> x\n          g1\n          g2\n          g3))\n      a\n      b)))\n", all), xaf_st_unchanged("t7-t2-reject-unquote-in-lambda-ret-type", "(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n", all_fold), xaf_st_unchanged("w8-fmt1-lambda-ret-mod-local-struct-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> Box (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p Box) (q Box)) -> Box\n    (funcall (lambda (x) -> Box (if (> x 0) p q)) 1)))\n", all_fold), xaf_st_unchanged("w8-fmt1-lambda-ret-compound-mod-local-no-fold", "(module m\n  (export run)\n  (struct Box (v str))\n  (defmacro mk (a b)\n    `(lambda (x#) -> (? (list Box)) (if (> x# 0) ,a ,b)))\n  (def (run Box) ((p (? (list Box))) (q (? (list Box)))) -> (? (list Box))\n    (funcall (lambda (x) -> (? (list Box)) (if (> x 0) p q)) 1)))\n", all_fold), xaf_st_unchanged("w8-fmt2-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type MyTy str)\n  (defmacro mk (b)\n    `(lambda ((x MyTy)) (if (null x) ,b x)))\n  (def (run MyTy) ((p MyTy) (q MyTy)) -> MyTy\n    (funcall (lambda ((x MyTy)) (if (null x) q x)) p)))\n", all_fold), xaf_st_unchanged("w8-fmt2-generic-type-alias-mod-local-no-fold", "(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n", all_fold), xaf_st_unchanged("ffi-extern-c-export-c-cap-preserve", "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n(def my-norm ((x f64) (y f64)) -> f64 !ffi\n  (c-hypot x y))\n(def pure-add ((a i64) (b i64)) -> i64\n  (+ a b))\n(export-c \"exact_add\" pure-add ((a i64) (b i64)) -> i64)\n", all_fold))
 }
 
 /// Self-test suite covering Wave-T9A typing features: closed unions `(or ...)`, typed actors `(pid M)`,

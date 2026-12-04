@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 355 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 373 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -684,6 +684,8 @@ func xaOpId(op any) int64 {
 				return 68
 			} else if alEqual(op, "ror-ri32") {
 				return 137
+			} else if alEqual(op, "rdgsbase") {
+				return 177
 			} else {
 				return xaOpIdBad(op)
 			}
@@ -709,6 +711,12 @@ func xaOpId(op any) int64 {
 			}
 		case 118:
 			return xaOpIdV(op)
+		case 119:
+			if alEqual(op, "wrgsbase") {
+				return 178
+			} else {
+				return xaOpIdBad(op)
+			}
 		case 120:
 			if alEqual(op, "xor-rr") {
 				return 27
@@ -2161,9 +2169,9 @@ func xaPeepOpModifiesRegP(ins any, reg any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176:
+	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148, 163:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148, 163, 177:
 		return (nth(1, ins) == reg)
 	case 76, 140, 145:
 		return (nth(2, ins) == reg)
@@ -2958,7 +2966,7 @@ func xaGcdRegpos(op any) any {
 		return nil
 	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 139, 163:
 		return []any{1, 2}
-	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 80, 84, 93, 132, 137, 138, 141:
+	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 80, 84, 93, 132, 137, 138, 141, 177, 178:
 		return []any{1}
 	case 2, 14, 38, 135, 143:
 		return []any{1}
@@ -4431,6 +4439,10 @@ func xaGasInst(ins any) any {
 		return xaGasYyy("  vfmadd213pd ", nth(1, ins), nth(2, ins), nth(3, ins))
 	case 176:
 		return xaGasYyy("  vfmadd213ps ", nth(1, ins), nth(2, ins), nth(3, ins))
+	case 177:
+		return xaCat3("  rdgsbase ", xaRegName(nth(1, ins)), "\n")
+	case 178:
+		return xaCat3("  wrgsbase ", xaRegName(nth(1, ins)), "\n")
 	default:
 		return xaGasAluLine(alCat("  ", xaGasAluOp(op)), xaRegName(nth(1, ins)), xaRegName(nth(2, ins)))
 	}
@@ -4758,7 +4770,7 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return 4
 		}
-	case 164, 165, 166, 167, 172, 173, 174, 175, 176:
+	case 164, 165, 166, 167, 172, 173, 174, 175, 176, 177, 178:
 		return 5
 	case 168:
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
@@ -5298,9 +5310,18 @@ func xaEncInstRaw(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncVexYyyRaw(2, 1, 168, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 176:
 		return xaEncVexYyyPpRaw(2, 1, 0, 168, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+	case 177:
+		return xaEncGsbaseRaw(1, nth(1, ins), acc)
+	case 178:
+		return xaEncGsbaseRaw(3, nth(1, ins), acc)
 	default:
 		return xaEncUnaryRaw(op, nth(1, ins), acc)
 	}
+}
+
+// Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r.
+func xaEncGsbaseRaw(ext any, r any, acc any) any {
+	return alCons(xaPk5(243, xaRexB(xaRegHi(r)), 15, 174, xaModrm(3, ext, xaRegLo(r))), acc)
 }
 
 // Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
@@ -7847,6 +7868,437 @@ func xaChunksToHexLoop(xs []any, acc XaIrStrList) string {
 		return xaJoinRev(acc)
 	} else {
 		return xaChunksToHexLoop(alTail(xs), alCons(xaChunkToHex(alHead(xs)), acc))
+	}
+}
+
+// Unpack cnt little-endian bytes from a packed fixnum chunk onto reversed byte list acc.
+func xaObjUnpackPk(val any, cnt any, acc any) any {
+	if (cnt <= 0) {
+		return acc
+	} else {
+		return xaObjUnpackPk(alShr(val, 8), alWrap((cnt - 1)), alCons((val & 255), acc))
+	}
+}
+
+// Push n zero bytes onto reversed byte list acc.
+func xaObjUnpackZeros(n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaObjUnpackZeros(alWrap((n - 1)), alCons(0, acc))
+	}
+}
+
+// Push raw bytes of string s[i..lim) onto reversed byte list acc.
+func xaObjUnpackStr(s any, i any, lim any, acc any) any {
+	if (i >= lim) {
+		return acc
+	} else {
+		return xaObjUnpackStr(s, alWrap((i + 1)), lim, alCons(alAt(s, i), acc))
+	}
+}
+
+// Convert a forward-ordered list of packed IR byte chunks into a forward byte list (0..255).
+func xaObjUnpackChunksLoop(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ch := alHead(xs)
+		return xaObjUnpackChunksLoop(
+			alTail(xs),
+			func() any {
+				if stringp(ch) {
+					return xaObjUnpackStr(ch, 0, alLen(ch), acc)
+				} else if (ch < 0) {
+					return xaObjUnpackZeros((0 - ch), acc)
+				} else {
+					return xaObjUnpackPk(ch, alShr(ch, 56), acc)
+				}
+			}(),
+		)
+	}
+}
+
+// Return true when label string starts with '.' (compiler-internal basic-block label).
+func xaObjDotLblP(s any) any {
+	return (stringp(s) && (alLen(s) > 0) && (alAt(s, 0) == 46))
+}
+
+// Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list.
+func xaObjX64Pass1(insts any, pos any, lmap any, revOrd any) any {
+	if (insts == nil) {
+		return []any{pos, lmap, reverse(revOrd)}
+	} else {
+		ins := alHead(insts)
+		op := alHead(ins)
+		if (op == 0) {
+			lbl := nth(1, ins)
+			return xaObjX64Pass1(alTail(insts), pos, alPut(lmap, lbl, pos), alCons(alCons(lbl, pos), revOrd))
+		} else {
+			return xaObjX64Pass1(alTail(insts), alWrap((pos + xaInstSize(ins, pos))), lmap, revOrd)
+		}
+	}
+}
+
+// Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none.
+func xaObjX64NextNondotOff(ord any, secEnd any) any {
+	if (ord == nil) {
+		return secEnd
+	} else if ((!stringp(alHead(alHead(ord)))) || alTruthy(xaObjDotLblP(alHead(alHead(ord))))) {
+		return xaObjX64NextNondotOff(alTail(ord), secEnd)
+	} else {
+		return alTail(alHead(ord))
+	}
+}
+
+// Convert ordered (name . off) pairs into local symbol definitions with accurate function/object st_size.
+func xaObjX64MkSecSyms(ord any, sec any, secEnd any, kind any, acc any) any {
+	if (ord == nil) {
+		return reverse(acc)
+	} else {
+		cur := alHead(ord)
+		nm := alHead(cur)
+		off := alTail(cur)
+		if (!stringp(nm)) {
+			return xaObjX64MkSecSyms(alTail(ord), sec, secEnd, kind, acc)
+		} else {
+			sz := func() any {
+				if alTruthy(xaObjDotLblP(nm)) {
+					return 0
+				} else if alEq(kind, alSym("func")) {
+					return alWrap((xaObjX64NextNondotOff(alTail(ord), secEnd) - off))
+				} else if pairp(alTail(ord)) {
+					return alWrap((alTail(alHead(alTail(ord))) - off))
+				} else {
+					return alWrap((secEnd - off))
+				}
+			}()
+			return xaObjX64MkSecSyms(
+				alTail(ord),
+				sec,
+				secEnd,
+				kind,
+				alCons([]any{nm, sec, off, func() any { if (sz < 0) { return 0 }; return sz }(), kind}, acc),
+			)
+		}
+	}
+}
+
+// Look up which section symbol (text, data, bss, or ext) owns lbl, failing closed if undefined.
+func xaObjX64ClassifyLbl(lbl any, textM any, dataM any, bssM any, extM any) any {
+	if alHas(textM, lbl) {
+		return alSym("text")
+	} else if alHas(dataM, lbl) {
+		return alSym("data")
+	} else if alHas(bssM, lbl) {
+		return alSym("bss")
+	} else if alHas(extM, lbl) {
+		return alSym("ext")
+	} else {
+		panic(alCat("xa-emit-x64-obj-bundle: undefined symbol reference: ", lbl))
+	}
+}
+
+// Pass 2 for relocatable .text: resolve intra-.text branches directly, record cross-section RIP and external PLT32 relocs.
+func xaObjX64Pass2Code(insts any, pos any, textM any, dataM any, bssM any, extM any, bytesAcc any, relsAcc any) any {
+	if (insts == nil) {
+		return alCons(reverse(bytesAcc), reverse(relsAcc))
+	} else {
+		ins := alHead(insts)
+		op := alHead(ins)
+		sz := xaInstSize(ins, pos)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 0:
+			return xaObjX64Pass2Code(alTail(insts), pos, textM, dataM, bssM, extM, bytesAcc, relsAcc)
+		case 7, 9:
+			lbl := nth(1, ins)
+			if alHas(textM, lbl) {
+				return xaObjX64Pass2Code(
+					alTail(insts),
+					alWrap((pos + sz)),
+					textM,
+					dataM,
+					bssM,
+					extM,
+					xaEncRel5Dst(
+						func() any { if (op == 9) { return 232 }; return 233 }(),
+						lbl,
+						alGet(textM, lbl),
+						pos,
+						bytesAcc,
+					),
+					relsAcc,
+				)
+			} else if alHas(extM, lbl) {
+				return xaObjX64Pass2Code(
+					alTail(insts),
+					alWrap((pos + sz)),
+					textM,
+					dataM,
+					bssM,
+					extM,
+					alCons(xaPk1U32(func() any { if (op == 9) { return 232 }; return 233 }(), 0), bytesAcc),
+					alCons([]any{alWrap((pos + 1)), alSym("x64-plt32"), alSym("ext"), lbl, 0, alWrap((pos + 5))}, relsAcc),
+				)
+			} else {
+				panic(alCat("xa-emit-x64-obj-bundle: undefined call/jmp target: ", lbl))
+			}
+		case 5, 6, 8:
+			lbl := func() any { if (op == 8) { return nth(1, ins) }; return nth(2, ins) }()
+			dst := alGet(textM, lbl)
+			if (dst == nil) {
+				panic(alCat("xa-emit-x64-obj-bundle: undefined intra-text branch target: ", lbl))
+			} else {
+				nb := func() any {
+					__xar_case_k_2 := op
+					switch __xar_case_k_2 {
+					case 5:
+						return xaEncJccDst(nth(1, ins), lbl, dst, pos, bytesAcc)
+					case 6:
+						return xaEncJccsRaw(nth(1, ins), lbl, pos, textM, bytesAcc)
+					default:
+						return xaEncJmpsRawTo(lbl, pos, textM, bytesAcc)
+					}
+				}()
+				return xaObjX64Pass2Code(alTail(insts), alWrap((pos + sz)), textM, dataM, bssM, extM, nb, relsAcc)
+			}
+		case 15, 16, 17:
+			lbl := func() any { if (op == 17) { return nth(1, ins) }; return nth(2, ins) }()
+			r := func() any { if (op == 17) { return nth(2, ins) }; return nth(1, ins) }()
+			opc := func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 15:
+					return 141
+				case 16:
+					return 139
+				default:
+					return 137
+				}
+			}()
+			skind := xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM)
+			nb := alCons(xaPk3U32(xaRexW1(xaRegHi(r), 0), opc, xaModrm(0, xaRegLo(r), 5), 0), bytesAcc)
+			nr := alCons([]any{alWrap((pos + 3)), alSym("x64-pc32"), skind, lbl, 0, alWrap((pos + 7))}, relsAcc)
+			return xaObjX64Pass2Code(alTail(insts), alWrap((pos + sz)), textM, dataM, bssM, extM, nb, nr)
+		case 47:
+			panic(alCat("xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: ", alStr(nth(1, ins))))
+		default:
+			return xaObjX64Pass2Code(
+				alTail(insts),
+				alWrap((pos + sz)),
+				textM,
+				dataM,
+				bssM,
+				extM,
+				xaEncInstRaw(ins, pos, textM, bytesAcc),
+				relsAcc,
+			)
+		}
+	}
+}
+
+// Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries.
+func xaObjX64Pass2Data(insts any, pos any, textM any, dataM any, bssM any, extM any, bytesAcc any, relsAcc any) any {
+	if (insts == nil) {
+		return alCons(reverse(bytesAcc), reverse(relsAcc))
+	} else {
+		ins := alHead(insts)
+		op := alHead(ins)
+		sz := xaInstSize(ins, pos)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 0:
+			return xaObjX64Pass2Data(alTail(insts), pos, textM, dataM, bssM, extM, bytesAcc, relsAcc)
+		case 46:
+			return xaObjX64Pass2Data(
+				alTail(insts),
+				alWrap((pos + 8)),
+				textM,
+				dataM,
+				bssM,
+				extM,
+				xaPushDataU64Raw(nth(1, ins), bytesAcc),
+				relsAcc,
+			)
+		case 47:
+			lbl := nth(1, ins)
+			skind := xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM)
+			return xaObjX64Pass2Data(
+				alTail(insts),
+				alWrap((pos + 8)),
+				textM,
+				dataM,
+				bssM,
+				extM,
+				xaPushZerosRaw(8, bytesAcc),
+				alCons([]any{pos, skind, lbl, 0}, relsAcc),
+			)
+		case 48:
+			s := nth(1, ins)
+			return xaObjX64Pass2Data(
+				alTail(insts),
+				alWrap((pos + alLen(s))),
+				textM,
+				dataM,
+				bssM,
+				extM,
+				xaPushAsciiRaw(s, bytesAcc),
+				relsAcc,
+			)
+		case 49:
+			n := nth(1, ins)
+			return xaObjX64Pass2Data(
+				alTail(insts),
+				alWrap((pos + n)),
+				textM,
+				dataM,
+				bssM,
+				extM,
+				xaPushZerosRaw(n, bytesAcc),
+				relsAcc,
+			)
+		case 50:
+			pad := xaAlign8Pad(pos)
+			return xaObjX64Pass2Data(
+				alTail(insts),
+				alWrap((pos + pad)),
+				textM,
+				dataM,
+				bssM,
+				extM,
+				xaPushZerosRaw(pad, bytesAcc),
+				relsAcc,
+			)
+		case 51:
+			pad := xaAlign16Pad(pos)
+			return xaObjX64Pass2Data(
+				alTail(insts),
+				alWrap((pos + pad)),
+				textM,
+				dataM,
+				bssM,
+				extM,
+				xaPushZerosRaw(pad, bytesAcc),
+				relsAcc,
+			)
+		default:
+			panic(alCat("xa-emit-x64-obj-bundle: unsupported .data opcode: ", alStr(op)))
+		}
+	}
+}
+
+// Build a lookup map from a list of string keys to t.
+func xaObjX64StrSet(xs any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		return xaObjX64StrSet(alTail(xs), alPut(m, alHead(xs), true))
+	}
+}
+
+// Build a lookup map from an alist of (name . off) pairs and produce corresponding .bss local symbol records.
+func xaObjX64IndexBss(pairs any, m any, syms any) any {
+	if (pairs == nil) {
+		return alCons(m, reverse(syms))
+	} else {
+		p := alHead(pairs)
+		nm := alHead(p)
+		off := alTail(p)
+		return xaObjX64IndexBss(
+			alTail(pairs),
+			alPut(m, nm, off),
+			alCons([]any{nm, alSym("bss"), off, 0, alSym("obj")}, syms),
+		)
+	}
+}
+
+// Build a name -> sym-record lookup map from local symbol definitions.
+func xaObjX64SymMap(syms any, m any) any {
+	if (syms == nil) {
+		return m
+	} else {
+		return xaObjX64SymMap(alTail(syms), alPut(m, nth(0, alHead(syms)), alHead(syms)))
+	}
+}
+
+// Resolve global-defs entries (either symbol name strings or prebuilt 5-tuple records) against local-defs.
+func xaObjX64ResolveGlobals(gdefs any, symM any, acc any) any {
+	if (gdefs == nil) {
+		return reverse(acc)
+	} else {
+		g := alHead(gdefs)
+		if pairp(g) {
+			return xaObjX64ResolveGlobals(alTail(gdefs), symM, alCons(g, acc))
+		} else {
+			hit := alGet(symM, g)
+			if (hit == nil) {
+				panic(alCat("xa-emit-x64-obj-bundle: exported global symbol not defined: ", alStr(g)))
+			} else {
+				return xaObjX64ResolveGlobals(alTail(gdefs), symM, alCons(hit, acc))
+			}
+		}
+	}
+}
+
+// Look up an optional key in opts alist, returning default when absent.
+func xaObjX64OptGet(opts any, key any, defval any) any {
+	if (opts == nil) {
+		return defval
+	} else if (pairp(alHead(opts)) && alEqual(alHead(alHead(opts)), key)) {
+		return alTail(alHead(opts))
+	} else {
+		return xaObjX64OptGet(alTail(opts), key, defval)
+	}
+}
+
+// Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
+func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs any, extSyms any, opts any) any {
+	ncode := xaNormInsts(codeInsts)
+	ndata := xaNormInsts(dataInsts)
+	cp1 := xaObjX64Pass1(ncode, 0, map[any]any{}, nil)
+	textSz := nth(0, cp1)
+	textM := nth(1, cp1)
+	textOrd := nth(2, cp1)
+	dp1 := xaObjX64Pass1(ndata, 0, map[any]any{}, nil)
+	dataSz := nth(0, dp1)
+	dataM := nth(1, dp1)
+	dataOrd := nth(2, dp1)
+	bssPairs0 := xaObjX64OptGet(opts, alSym("bss-labels"), nil)
+	bssPairs := func() any { if (assoc("xa_bss_base", bssPairs0) == nil) { return alCons(alCons("xa_bss_base", 0), bssPairs0) }; return bssPairs0 }()
+	bssR := xaObjX64IndexBss(bssPairs, map[any]any{}, nil)
+	bssM := alHead(bssR)
+	bssSyms := alTail(bssR)
+	extM := xaObjX64StrSet(extSyms, map[any]any{})
+	textSyms := xaObjX64MkSecSyms(textOrd, alSym("text"), textSz, alSym("func"), nil)
+	dataSyms := xaObjX64MkSecSyms(dataOrd, alSym("data"), dataSz, alSym("obj"), nil)
+	localDefs := append(textSyms, append(dataSyms, bssSyms))
+	symM := xaObjX64SymMap(localDefs, map[any]any{})
+	gdefsResolved := xaObjX64ResolveGlobals(globalDefs, symM, nil)
+	cp2 := xaObjX64Pass2Code(ncode, 0, textM, dataM, bssM, extM, nil, nil)
+	textBytes := xaObjUnpackChunksLoop(alHead(cp2), nil)
+	trelocs := alTail(cp2)
+	dp2 := xaObjX64Pass2Data(ndata, 0, textM, dataM, bssM, extM, nil, nil)
+	dataBytes := xaObjUnpackChunksLoop(alHead(dp2), nil)
+	drelocs := alTail(dp2)
+	libP := xaObjX64OptGet(opts, alSym("lib-p"), nil)
+	libPfx := xaObjX64OptGet(opts, alSym("lib-pfx"), "")
+	return []any{
+		"x86-64",
+		"linux",
+		"elf64",
+		libP,
+		libPfx,
+		0,
+		0,
+		textBytes,
+		dataBytes,
+		bssSize,
+		trelocs,
+		drelocs,
+		localDefs,
+		gdefsResolved,
+		extSyms,
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1456 fns, 0 structs | 105 effectful]
+// [Alien pure view (go) | 1462 fns, 0 structs | 105 effectful]
 // effects: sys-exec=53, spawn=1
 package alien
 
@@ -3776,8 +3776,8 @@ func xarSplitContractsLoop(forms any, reqsRev any, ensRev any, decsRev any) (any
 	}
 }
 
-// Recognize the eleven static capability/effect names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`,
-// `actors`, `jit`, `try`, `dyn`, `pure`).
+// Recognize the twelve static capability/effect names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`,
+// `actors`, `jit`, `try`, `dyn`, `ffi`, `pure`).
 func xarCapNameValidP(low any) any {
 	return (alEqual(low, "io") ||
 		alEqual(low, "fs-ro") ||
@@ -3789,6 +3789,7 @@ func xarCapNameValidP(low any) any {
 		alEqual(low, "jit") ||
 		alEqual(low, "try") ||
 		alEqual(low, "dyn") ||
+		alEqual(low, "ffi") ||
 		alEqual(low, "pure"))
 }
 
@@ -12139,7 +12140,9 @@ func xarDocblockFormP(f any) any {
 			alEqual(hn, "data") ||
 			alEqual(hn, "type") ||
 			alEqual(hn, "module") ||
-			alEqual(hn, "defmacro"))
+			alEqual(hn, "defmacro") ||
+			alEqual(hn, "extern-c") ||
+			alEqual(hn, "export-c"))
 	} else {
 		return nil
 	}
@@ -12457,6 +12460,122 @@ func xarRenderModule(form any, stbl any, lang any, annotate any) any {
 	}
 }
 
+// Map an Alien FFI boundary type name to its Rust C-ABI type string.
+func xarFfiRustTy(tname string) string {
+	if alEqual(tname, "i64") {
+		return "i64"
+	} else if alEqual(tname, "u64") {
+		return "u64"
+	} else if alEqual(tname, "i32") {
+		return "i32"
+	} else if alEqual(tname, "u32") {
+		return "u32"
+	} else if alEqual(tname, "f64") {
+		return "f64"
+	} else if alEqual(tname, "f32") {
+		return "f32"
+	} else if alEqual(tname, "bool") {
+		return "bool"
+	} else if alEqual(tname, "c-ptr") {
+		return "*mut core::ffi::c_void"
+	} else if alEqual(tname, "c-str") {
+		return "*const core::ffi::c_char"
+	} else if alEqual(tname, "void") {
+		return "()"
+	} else {
+		return tname
+	}
+}
+
+// Format typed FFI parameter list `((p1 t1) ...)` for Rust signatures or comment declarations.
+func xarFfiFmtParamsLoop(ps any, lang any, kw any, acc any) any {
+	if (!pairp(ps)) {
+		return stringJoin(reverse(acc), ", ")
+	} else {
+		p := alHead(ps)
+		pn := func() any { if (pairp(p) && symbolp(alHead(p))) { return xarSanitizeIdent(alStr(alHead(p)), lang, kw) }; return xarSanitizeIdent(alStr(p), lang, kw) }()
+		pt := func() any { if (pairp(p) && pairp(alTail(p))) { return stringDowncase(alStr(alHead(alTail(p)))) }; return "i64" }()
+		ts := func() any { if alEqual(lang, "rust") { return xarFfiRustTy(pt) }; return pt }()
+		return xarFfiFmtParamsLoop(alTail(ps), lang, kw, alCons(alCat(pn, ": ", ts), acc))
+	}
+}
+
+// Extract sanitized argument names from an FFI parameter list for Rust `export-c` forwarding calls.
+func xarFfiArgNamesLoop(ps any, lang any, kw any, acc any) any {
+	if (!pairp(ps)) {
+		return stringJoin(reverse(acc), ", ")
+	} else {
+		p := alHead(ps)
+		pn := func() any { if (pairp(p) && symbolp(alHead(p))) { return xarSanitizeIdent(alStr(alHead(p)), lang, kw) }; return xarSanitizeIdent(alStr(p), lang, kw) }()
+		return xarFfiArgNamesLoop(alTail(ps), lang, kw, alCons(pn, acc))
+	}
+}
+
+// Extract the lowercased return type name following optional `->` in an FFI declaration tail.
+func xarFfiRetName(tail any) string {
+	if (pairp(tail) &&
+		symbolp(alHead(tail)) &&
+		alEqual(alStr(alHead(tail)), "->") &&
+		pairp(alTail(tail))) {
+		return stringDowncase(alStr(alHead(alTail(tail))))
+	} else if pairp(tail) {
+		return stringDowncase(alStr(alHead(tail)))
+	} else {
+		return "void"
+	}
+}
+
+// Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+func xarRenderExternC(f any, env any, lang any) string {
+	kw := xarEnvKw(env)
+	aname := func() any { if pairp(alTail(f)) { return alStr(alHead(alTail(f))) }; return "extern_fn" }()
+	csym := func() any { if (pairp(alTail(f)) && pairp(alTail(alTail(f)))) { return alStr(nth(2, f)) }; return aname }()
+	ps := func() any { if (xarProperListLen(f) >= 4) { return nth(3, f) }; return nil }()
+	rtail := func() any { if (xarProperListLen(f) >= 5) { return alTail(alTail(alTail(alTail(f)))) }; return nil }()
+	rname := xarFfiRetName(rtail)
+	san := xarSanitizeIdent(aname, lang, kw)
+	pstr := xarFfiFmtParamsLoop(ps, lang, kw, nil)
+	csan := xarSanitizeComment(csym, nil)
+	if alEqual(lang, "rust") {
+		retS := func() any { if alEqual(rname, "void") { return "" }; return alCat(" -> ", xarFfiRustTy(rname)) }()
+		lnk := func() any { if alEqual(san, csym) { return "" }; return alCat("    #[link_name = ", xarEscapeStr(csym), "]\n") }()
+		return alCat("// !caps: !ffi\nextern \"C\" {\n", lnk, "    pub fn ", san, "(", pstr, ")", retS, ";\n}\n\n")
+	} else if alEqual(lang, "py") {
+		return alCat("# !caps: !ffi\n# extern-c: ", xarSanitizeComment(aname, nil), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n")
+	} else if alEqual(lang, "erl") {
+		return alCat("% !caps: !ffi\n% extern-c: ", xarSanitizeComment(aname, nil), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n")
+	} else {
+		return alCat("// !caps: !ffi\n// extern-c: ", xarSanitizeComment(aname, nil), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n")
+	}
+}
+
+// Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+func xarRenderExportC(f any, env any, lang any) string {
+	kw := xarEnvKw(env)
+	csym := func() any { if pairp(alTail(f)) { return alStr(alHead(alTail(f))) }; return "export_fn" }()
+	afn := func() any { if (pairp(alTail(f)) && pairp(alTail(alTail(f)))) { return alStr(nth(2, f)) }; return csym }()
+	ps := func() any { if (xarProperListLen(f) >= 4) { return nth(3, f) }; return nil }()
+	rtail := func() any { if (xarProperListLen(f) >= 5) { return alTail(alTail(alTail(alTail(f)))) }; return nil }()
+	rname := xarFfiRetName(rtail)
+	pstr := xarFfiFmtParamsLoop(ps, lang, kw, nil)
+	csan := xarSanitizeComment(csym, nil)
+	asan := xarSanitizeComment(afn, nil)
+	if alEqual(lang, "rust") {
+		fnSan := xarSanitizeIdent(afn, "rust", kw)
+		argsS := xarFfiArgNamesLoop(ps, "rust", kw, nil)
+		isVoid := alEqual(rname, "void")
+		retS := func() any { if alTruthy(isVoid) { return "" }; return alCat(" -> ", xarFfiRustTy(rname)) }()
+		callS := alCat(fnSan, "(", argsS, ")", func() any { if alTruthy(isVoid) { return ";" }; return "" }())
+		return alCat("#[no_mangle]\npub extern \"C\" fn ", csym, "(", pstr, ")", retS, " {\n    ", callS, "\n}\n\n")
+	} else if alEqual(lang, "py") {
+		return alCat("# export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n")
+	} else if alEqual(lang, "erl") {
+		return alCat("% export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n")
+	} else {
+		return alCat("// export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n")
+	}
+}
+
 // Return true when a top-level or module form renders as a declaration item rather than a bare statement.
 func xarTopDeclFormP(f any) any {
 	if (pairp(f) && symbolp(alHead(f))) {
@@ -12493,6 +12612,8 @@ func xarTopDeclFormP(f any) any {
 										(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) ||
 									alEqual(hn, "export") ||
 									alEqual(hn, "import") ||
+									alEqual(hn, "extern-c") ||
+									alEqual(hn, "export-c") ||
 									(alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))))
 							},
 						)
@@ -12534,6 +12655,10 @@ func xarRenderTopFormEnv(f any, env any, stbl any, lang any, annotate any, docma
 			return xarRenderTypeAliasEnv(f, env, stbl, lang)
 		} else if alEqual(hn, "export") {
 			return xarRenderExport(alTail(f), lang)
+		} else if alEqual(hn, "extern-c") {
+			return xarRenderExternC(f, env, lang)
+		} else if alEqual(hn, "export-c") {
+			return xarRenderExportC(f, env, lang)
 		} else if alEqual(hn, "import") {
 			if (alEqual(lang, "ts") && (!(xarEnvCurmod(env) == nil)) && alTruthy(xarTsExtImportP(f, stbl))) {
 				return ""
@@ -18759,6 +18884,10 @@ func xarGoRenderTopForm(f any, env any, stbl any, annotate any, docmap any, docP
 			return alCat("var ", vnm, " = ", vval, "\n\n")
 		} else if alEqual(hn, "export") {
 			return alCat("// export: ", xarSanitizeComment(stringJoin(xarExportNames(alTail(f), nil), ", "), nil), "\n\n")
+		} else if alEqual(hn, "extern-c") {
+			return xarRenderExternC(f, env, "go")
+		} else if alEqual(hn, "export-c") {
+			return xarRenderExportC(f, env, "go")
 		} else if alEqual(hn, "import") {
 			return xarGoRenderImport(alTail(f), stbl)
 		} else if (alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
@@ -23101,6 +23230,38 @@ func xarErlRenderFormsLoop(forms any, env any, stbl any, docs any, docPfx any, p
 					recAcc,
 					typeAcc,
 					fnAcc,
+					topAcc,
+				)
+			} else if alEqual(hn, "extern-c") {
+				code := alCat(doc, xarRenderExternC(f, xarEnvEmptyS("erl", stbl), "erl"))
+				return xarErlRenderFormsLoop(
+					rem,
+					env,
+					stbl,
+					docs,
+					docPfx,
+					posPfx,
+					nidx,
+					annotate,
+					recAcc,
+					typeAcc,
+					alCons(code, fnAcc),
+					topAcc,
+				)
+			} else if alEqual(hn, "export-c") {
+				code := alCat(doc, xarRenderExportC(f, xarEnvEmptyS("erl", stbl), "erl"))
+				return xarErlRenderFormsLoop(
+					rem,
+					env,
+					stbl,
+					docs,
+					docPfx,
+					posPfx,
+					nidx,
+					annotate,
+					recAcc,
+					typeAcc,
+					alCons(code, fnAcc),
 					topAcc,
 				)
 			} else if alEqual(hn, "import") {
@@ -29789,6 +29950,42 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 			)
 		} else if alEqual(hn, "export") {
 			code := alCat("// export: ", xarCppSanitizeComment(stringJoin(xarExportNames(alTail(f), nil), ", "), nil), "\n\n")
+			ann := func() any { if alTruthy(annotate) { return xarCppAnnotateLine(f) }; return "" }()
+			return xarCppRenderPass1(
+				rem,
+				lastTy,
+				allTys,
+				fwdTypes,
+				defined,
+				splitMods,
+				splitStates,
+				stbl,
+				annotate,
+				env,
+				docmap,
+				docPfx,
+				alCons(code, alCons(ann, acc)),
+			)
+		} else if alEqual(hn, "extern-c") {
+			code := xarRenderExternC(f, env, "cpp")
+			ann := func() any { if alTruthy(annotate) { return xarCppAnnotateLine(f) }; return "" }()
+			return xarCppRenderPass1(
+				rem,
+				lastTy,
+				allTys,
+				fwdTypes,
+				defined,
+				splitMods,
+				splitStates,
+				stbl,
+				annotate,
+				env,
+				docmap,
+				docPfx,
+				alCons(code, alCons(ann, acc)),
+			)
+		} else if alEqual(hn, "export-c") {
+			code := xarRenderExportC(f, env, "cpp")
 			ann := func() any { if alTruthy(annotate) { return xarCppAnnotateLine(f) }; return "" }()
 			return xarCppRenderPass1(
 				rem,

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 355 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 373 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -644,6 +644,8 @@ function xaOpId(op) {
           return 68n;
         } else if (al_equal(op, "ror-ri32")) {
           return 137n;
+        } else if (al_equal(op, "rdgsbase")) {
+          return 177n;
         } else {
           return xaOpIdBad(op);
         }
@@ -677,6 +679,14 @@ function xaOpId(op) {
       case 118n:
       {
         return xaOpIdV(op);
+      }
+      case 119n:
+      {
+        if (al_equal(op, "wrgsbase")) {
+          return 178n;
+        } else {
+          return xaOpIdBad(op);
+        }
       }
       case 120n:
       {
@@ -2524,6 +2534,7 @@ function xaPeepOpModifiesRegP(ins, reg) {
     case 174n:
     case 175n:
     case 176n:
+    case 178n:
     {
       return null;
     }
@@ -2576,6 +2587,7 @@ function xaPeepOpModifiesRegP(ins, reg) {
     case 143n:
     case 148n:
     case 163n:
+    case 177n:
     {
       return al_bool((nth(1n, ins) === reg));
     }
@@ -3648,6 +3660,8 @@ function xaGcdRegpos(op) {
     case 137n:
     case 138n:
     case 141n:
+    case 177n:
+    case 178n:
     {
       return [1n];
     }
@@ -5446,6 +5460,14 @@ function xaGasInst(ins) {
     {
       return xaGasYyy("  vfmadd213ps ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
     }
+    case 177n:
+    {
+      return xaCat3("  rdgsbase ", xaRegName(nth(1n, ins)), "\n");
+    }
+    case 178n:
+    {
+      return xaCat3("  wrgsbase ", xaRegName(nth(1n, ins)), "\n");
+    }
     default:
     {
       return xaGasAluLine(("  " + xaGasAluOp(op)), xaRegName(nth(1n, ins)), xaRegName(nth(2n, ins)));
@@ -5986,6 +6008,8 @@ function xaInstSize(ins, pos) {
     case 174n:
     case 175n:
     case 176n:
+    case 177n:
+    case 178n:
     {
       return 5n;
     }
@@ -6910,11 +6934,24 @@ function xaEncInstRaw(ins, vaddr, lbls, acc) {
     {
       return xaEncVexYyyPpRaw(2n, 1n, 0n, 168n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
+    case 177n:
+    {
+      return xaEncGsbaseRaw(1n, nth(1n, ins), acc);
+    }
+    case 178n:
+    {
+      return xaEncGsbaseRaw(3n, nth(1n, ins), acc);
+    }
     default:
     {
       return xaEncUnaryRaw(op, nth(1n, ins), acc);
     }
   }
+}
+
+/** Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r. */
+function xaEncGsbaseRaw(ext, r, acc) {
+  return cons(xaPk5(243n, xaRexB(xaRegHi(r)), 15n, 174n, xaModrm(3n, ext, xaRegLo(r))), acc);
 }
 
 /** Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8. */
@@ -9181,5 +9218,363 @@ function xaChunksToHexLoop(xs, acc) {
   } else {
     return xaChunksToHexLoop(tail(xs), cons(xaChunkToHex(head(xs)), acc));
   }
+}
+
+/** Unpack cnt little-endian bytes from a packed fixnum chunk onto reversed byte list acc. */
+function xaObjUnpackPk(val, cnt, acc) {
+  if ((cnt <= 0n)) {
+    return acc;
+  } else {
+    return xaObjUnpackPk((val >> 8n), al_wrap((cnt - 1n)), cons((val & 255n), acc));
+  }
+}
+
+/** Push n zero bytes onto reversed byte list acc. */
+function xaObjUnpackZeros(n, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaObjUnpackZeros(al_wrap((n - 1n)), cons(0n, acc));
+  }
+}
+
+/** Push raw bytes of string s[i..lim) onto reversed byte list acc. */
+function xaObjUnpackStr(s, i, lim, acc) {
+  if ((i >= lim)) {
+    return acc;
+  } else {
+    return xaObjUnpackStr(s, al_wrap((i + 1n)), lim, cons(al_at(s, i), acc));
+  }
+}
+
+/** Convert a forward-ordered list of packed IR byte chunks into a forward byte list (0..255). */
+function xaObjUnpackChunksLoop(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ch = head(xs);
+    return xaObjUnpackChunksLoop(tail(xs), (stringp(ch) ? xaObjUnpackStr(ch, 0n, al_len(ch), acc) : ((ch < 0n) ? xaObjUnpackZeros((0n - ch), acc) : xaObjUnpackPk(ch, (ch >> 56n), acc))));
+  }
+}
+
+/** Return true when label string starts with '.' (compiler-internal basic-block label). */
+function xaObjDotLblP(s) {
+  return (stringp(s) && (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 46n))));
+}
+
+/** Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list. */
+function xaObjX64Pass1(insts, pos, lmap, revOrd) {
+  if ((insts === null)) {
+    return [pos, lmap, reverse(revOrd)];
+  } else {
+    const ins = head(insts);
+    const op = head(ins);
+    if ((op === 0n)) {
+      const lbl = nth(1n, ins);
+      return xaObjX64Pass1(tail(insts), pos, mapPut(lmap, lbl, pos), cons(cons(lbl, pos), revOrd));
+    } else {
+      return xaObjX64Pass1(tail(insts), al_wrap((pos + xaInstSize(ins, pos))), lmap, revOrd);
+    }
+  }
+}
+
+/** Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none. */
+function xaObjX64NextNondotOff(ord, secEnd) {
+  if ((ord === null)) {
+    return secEnd;
+  } else if (((!stringp(head(head(ord)))) || al_truthy(xaObjDotLblP(head(head(ord)))))) {
+    return xaObjX64NextNondotOff(tail(ord), secEnd);
+  } else {
+    return tail(head(ord));
+  }
+}
+
+/** Convert ordered (name . off) pairs into local symbol definitions with accurate function/object st_size. */
+function xaObjX64MkSecSyms(ord, sec, secEnd, kind, acc) {
+  if ((ord === null)) {
+    return reverse(acc);
+  } else {
+    const cur = head(ord);
+    const nm = head(cur);
+    const off = tail(cur);
+    if ((!stringp(nm))) {
+      return xaObjX64MkSecSyms(tail(ord), sec, secEnd, kind, acc);
+    } else {
+      const sz = (al_truthy(xaObjDotLblP(nm)) ? 0n : (al_eq(kind, sym("func")) ? al_wrap((xaObjX64NextNondotOff(tail(ord), secEnd) - off)) : (pairp(tail(ord)) ? al_wrap((tail(head(tail(ord))) - off)) : al_wrap((secEnd - off)))));
+      return xaObjX64MkSecSyms(tail(ord), sec, secEnd, kind, cons([nm, sec, off, ((sz < 0n) ? 0n : sz), kind], acc));
+    }
+  }
+}
+
+/** Look up which section symbol (text, data, bss, or ext) owns lbl, failing closed if undefined. */
+function xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM) {
+  if (textM.has(lbl)) {
+    return sym("text");
+  } else if (dataM.has(lbl)) {
+    return sym("data");
+  } else if (bssM.has(lbl)) {
+    return sym("bss");
+  } else if (extM.has(lbl)) {
+    return sym("ext");
+  } else {
+    throw new Error(("xa-emit-x64-obj-bundle: undefined symbol reference: " + lbl));
+  }
+}
+
+/** Pass 2 for relocatable .text: resolve intra-.text branches directly, record cross-section RIP and external PLT32 relocs. */
+function xaObjX64Pass2Code(insts, pos, textM, dataM, bssM, extM, bytesAcc, relsAcc) {
+  if ((insts === null)) {
+    return cons(reverse(bytesAcc), reverse(relsAcc));
+  } else {
+    const ins = head(insts);
+    const op = head(ins);
+    const sz = xaInstSize(ins, pos);
+    switch (op) {
+      case 0n:
+      {
+        return xaObjX64Pass2Code(tail(insts), pos, textM, dataM, bssM, extM, bytesAcc, relsAcc);
+      }
+      case 7n:
+      case 9n:
+      {
+        const lbl = nth(1n, ins);
+        if (textM.has(lbl)) {
+          return xaObjX64Pass2Code(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, xaEncRel5Dst(((op === 9n) ? 232n : 233n), lbl, textM.get(lbl), pos, bytesAcc), relsAcc);
+        } else if (extM.has(lbl)) {
+          return xaObjX64Pass2Code(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, cons(xaPk1U32(((op === 9n) ? 232n : 233n), 0n), bytesAcc), cons([al_wrap((pos + 1n)), sym("x64-plt32"), sym("ext"), lbl, 0n, al_wrap((pos + 5n))], relsAcc));
+        } else {
+          throw new Error(("xa-emit-x64-obj-bundle: undefined call/jmp target: " + lbl));
+        }
+      }
+      case 5n:
+      case 6n:
+      case 8n:
+      {
+        const lbl = ((op === 8n) ? nth(1n, ins) : nth(2n, ins));
+        const dst = textM.get(lbl);
+        if ((dst === null)) {
+          throw new Error(("xa-emit-x64-obj-bundle: undefined intra-text branch target: " + lbl));
+        } else {
+          const nb = (() => {
+            switch (op) {
+              case 5n:
+              {
+                return xaEncJccDst(nth(1n, ins), lbl, dst, pos, bytesAcc);
+              }
+              case 6n:
+              {
+                return xaEncJccsRaw(nth(1n, ins), lbl, pos, textM, bytesAcc);
+              }
+              default:
+              {
+                return xaEncJmpsRawTo(lbl, pos, textM, bytesAcc);
+              }
+            }
+          })();
+          return xaObjX64Pass2Code(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, nb, relsAcc);
+        }
+      }
+      case 15n:
+      case 16n:
+      case 17n:
+      {
+        const lbl = ((op === 17n) ? nth(1n, ins) : nth(2n, ins));
+        const r = ((op === 17n) ? nth(2n, ins) : nth(1n, ins));
+        const opc = (() => {
+          switch (op) {
+            case 15n:
+            {
+              return 141n;
+            }
+            case 16n:
+            {
+              return 139n;
+            }
+            default:
+            {
+              return 137n;
+            }
+          }
+        })();
+        const skind = xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM);
+        const nb = cons(xaPk3U32(xaRexW1(xaRegHi(r), 0n), opc, xaModrm(0n, xaRegLo(r), 5n), 0n), bytesAcc);
+        const nr = cons([al_wrap((pos + 3n)), sym("x64-pc32"), skind, lbl, 0n, al_wrap((pos + 7n))], relsAcc);
+        return xaObjX64Pass2Code(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, nb, nr);
+      }
+      case 47n:
+      {
+        throw new Error(("xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " + String(nth(1n, ins))));
+      }
+      default:
+      {
+        return xaObjX64Pass2Code(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, xaEncInstRaw(ins, pos, textM, bytesAcc), relsAcc);
+      }
+    }
+  }
+}
+
+/** Pass 2 for relocatable .data: emit raw data bytes and record 64-bit relocations for quad-label entries. */
+function xaObjX64Pass2Data(insts, pos, textM, dataM, bssM, extM, bytesAcc, relsAcc) {
+  if ((insts === null)) {
+    return cons(reverse(bytesAcc), reverse(relsAcc));
+  } else {
+    const ins = head(insts);
+    const op = head(ins);
+    const sz = xaInstSize(ins, pos);
+    switch (op) {
+      case 0n:
+      {
+        return xaObjX64Pass2Data(tail(insts), pos, textM, dataM, bssM, extM, bytesAcc, relsAcc);
+      }
+      case 46n:
+      {
+        return xaObjX64Pass2Data(tail(insts), al_wrap((pos + 8n)), textM, dataM, bssM, extM, xaPushDataU64Raw(nth(1n, ins), bytesAcc), relsAcc);
+      }
+      case 47n:
+      {
+        const lbl = nth(1n, ins);
+        const skind = xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM);
+        return xaObjX64Pass2Data(tail(insts), al_wrap((pos + 8n)), textM, dataM, bssM, extM, xaPushZerosRaw(8n, bytesAcc), cons([pos, skind, lbl, 0n], relsAcc));
+      }
+      case 48n:
+      {
+        const s = nth(1n, ins);
+        return xaObjX64Pass2Data(tail(insts), al_wrap((pos + al_len(s))), textM, dataM, bssM, extM, xaPushAsciiRaw(s, bytesAcc), relsAcc);
+      }
+      case 49n:
+      {
+        const n = nth(1n, ins);
+        return xaObjX64Pass2Data(tail(insts), al_wrap((pos + n)), textM, dataM, bssM, extM, xaPushZerosRaw(n, bytesAcc), relsAcc);
+      }
+      case 50n:
+      {
+        const pad = xaAlign8Pad(pos);
+        return xaObjX64Pass2Data(tail(insts), al_wrap((pos + pad)), textM, dataM, bssM, extM, xaPushZerosRaw(pad, bytesAcc), relsAcc);
+      }
+      case 51n:
+      {
+        const pad = xaAlign16Pad(pos);
+        return xaObjX64Pass2Data(tail(insts), al_wrap((pos + pad)), textM, dataM, bssM, extM, xaPushZerosRaw(pad, bytesAcc), relsAcc);
+      }
+      default:
+      {
+        throw new Error(("xa-emit-x64-obj-bundle: unsupported .data opcode: " + String(op)));
+      }
+    }
+  }
+}
+
+/** Build a lookup map from a list of string keys to t. */
+function xaObjX64StrSet(xs, m) {
+  if ((xs === null)) {
+    return m;
+  } else {
+    return xaObjX64StrSet(tail(xs), mapPut(m, head(xs), true));
+  }
+}
+
+/** Build a lookup map from an alist of (name . off) pairs and produce corresponding .bss local symbol records. */
+function xaObjX64IndexBss(pairs, m, syms) {
+  if ((pairs === null)) {
+    return cons(m, reverse(syms));
+  } else {
+    const p = head(pairs);
+    const nm = head(p);
+    const off = tail(p);
+    return xaObjX64IndexBss(tail(pairs), mapPut(m, nm, off), cons([nm, sym("bss"), off, 0n, sym("obj")], syms));
+  }
+}
+
+/** Build a name -> sym-record lookup map from local symbol definitions. */
+function xaObjX64SymMap(syms, m) {
+  if ((syms === null)) {
+    return m;
+  } else {
+    return xaObjX64SymMap(tail(syms), mapPut(m, nth(0n, head(syms)), head(syms)));
+  }
+}
+
+/** Resolve global-defs entries (either symbol name strings or prebuilt 5-tuple records) against local-defs. */
+function xaObjX64ResolveGlobals(gdefs, symM, acc) {
+  if ((gdefs === null)) {
+    return reverse(acc);
+  } else {
+    const g = head(gdefs);
+    if (pairp(g)) {
+      return xaObjX64ResolveGlobals(tail(gdefs), symM, cons(g, acc));
+    } else {
+      const hit = symM.get(g);
+      if ((hit === null)) {
+        throw new Error(("xa-emit-x64-obj-bundle: exported global symbol not defined: " + String(g)));
+      } else {
+        return xaObjX64ResolveGlobals(tail(gdefs), symM, cons(hit, acc));
+      }
+    }
+  }
+}
+
+/** Look up an optional key in opts alist, returning default when absent. */
+function xaObjX64OptGet(opts, key, defval) {
+  if ((opts === null)) {
+    return defval;
+  } else if ((pairp(head(opts)) && al_equal(head(head(opts)), key))) {
+    return tail(head(opts));
+  } else {
+    return xaObjX64OptGet(tail(opts), key, defval);
+  }
+}
+
+/** Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit. */
+function xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, opts) {
+  const ncode = xaNormInsts(codeInsts);
+  const ndata = xaNormInsts(dataInsts);
+  const cp1 = xaObjX64Pass1(ncode, 0n, new Map(), null);
+  const textSz = nth(0n, cp1);
+  const textM = nth(1n, cp1);
+  const textOrd = nth(2n, cp1);
+  const dp1 = xaObjX64Pass1(ndata, 0n, new Map(), null);
+  const dataSz = nth(0n, dp1);
+  const dataM = nth(1n, dp1);
+  const dataOrd = nth(2n, dp1);
+  const bssPairs0 = xaObjX64OptGet(opts, sym("bss-labels"), null);
+  const bssPairs = (
+    (assoc("xa_bss_base", bssPairs0) === null)
+      ? cons(cons("xa_bss_base", 0n), bssPairs0)
+      : bssPairs0
+  );
+  const bssR = xaObjX64IndexBss(bssPairs, new Map(), null);
+  const bssM = head(bssR);
+  const bssSyms = tail(bssR);
+  const extM = xaObjX64StrSet(extSyms, new Map());
+  const textSyms = xaObjX64MkSecSyms(textOrd, sym("text"), textSz, sym("func"), null);
+  const dataSyms = xaObjX64MkSecSyms(dataOrd, sym("data"), dataSz, sym("obj"), null);
+  const localDefs = append(textSyms, append(dataSyms, bssSyms));
+  const symM = xaObjX64SymMap(localDefs, new Map());
+  const gdefsResolved = xaObjX64ResolveGlobals(globalDefs, symM, null);
+  const cp2 = xaObjX64Pass2Code(ncode, 0n, textM, dataM, bssM, extM, null, null);
+  const textBytes = xaObjUnpackChunksLoop(head(cp2), null);
+  const trelocs = tail(cp2);
+  const dp2 = xaObjX64Pass2Data(ndata, 0n, textM, dataM, bssM, extM, null, null);
+  const dataBytes = xaObjUnpackChunksLoop(head(dp2), null);
+  const drelocs = tail(dp2);
+  const libP = xaObjX64OptGet(opts, sym("lib-p"), null);
+  const libPfx = xaObjX64OptGet(opts, sym("lib-pfx"), "");
+  return [
+    "x86-64",
+    "linux",
+    "elf64",
+    libP,
+    libPfx,
+    0n,
+    0n,
+    textBytes,
+    dataBytes,
+    bssSize,
+    trelocs,
+    drelocs,
+    localDefs,
+    gdefsResolved,
+    extSyms
+  ];
 }
 

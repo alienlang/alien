@@ -5554,7 +5554,8 @@ func xaeCapNameValidP(low any) any {
 		alEqual(low, "actors") ||
 		alEqual(low, "jit") ||
 		alEqual(low, "try") ||
-		alEqual(low, "dyn"))
+		alEqual(low, "dyn") ||
+		alEqual(low, "ffi"))
 }
 
 // Validates a single !cap or declared !e annotation on a def header, rejecting the removed !pure annotation.
@@ -8165,6 +8166,35 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 	case alSym("export"):
 		xaeCheckSymList(args, "export")
 		return alValues(nil, genv)
+	case alSym("extern-c"):
+		if (!(pairp(args) && symbolp(alHead(args)) && pairp(alTail(args)) && stringp(alHead(alTail(args))))) {
+			return xaeRaise("FFI error: malformed extern-c form; expected (extern-c alien-name \"c_sym\" ((p ty) ...) -> ret)")
+		} else {
+			aname := alHead(args)
+			csym := alHead(alTail(args))
+			msg := alCat("FFI error: cannot execute extern-c function '", alStr(aname), "' (\"", csym, "\") in alien-eval interpreter (compile with --out-obj)")
+			clo := xaeMakeCloTr(
+				[]any{alSym("_ffi_args")},
+				[]any{[]any{alSym("error"), msg}},
+				nil,
+				genv,
+				alStr(aname),
+				nil,
+				nil,
+				nil,
+				nil,
+				nil,
+				0,
+			)
+			ng := xaeEnvDefineGlobal(aname, clo, genv)
+			return alValues(aname, ng)
+		}
+	case alSym("export-c"):
+		if (!(pairp(args) && stringp(alHead(args)) && pairp(alTail(args)) && symbolp(alHead(alTail(args))))) {
+			return xaeRaise("FFI error: malformed export-c form; expected (export-c \"c_sym\" alien-fn ((p ty) ...) -> ret)")
+		} else {
+			return alValues(nil, genv)
+		}
 	case alSym("defstruct"), alSym("struct"):
 		return xaeEvalDefstruct(args, genv)
 	case alSym("data"):
@@ -16975,7 +17005,9 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 				alEqual(hn, "defstruct") ||
 				alEqual(hn, "data") ||
 				alEqual(hn, "type") ||
-				alEqual(hn, "export")) {
+				alEqual(hn, "export") ||
+				alEqual(hn, "extern-c") ||
+				alEqual(hn, "export-c")) {
 				return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc))
 			} else if (!(alTruthy(xaeMacUsesAny([]any{f}, mmap)))) {
 				return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc))
@@ -19562,6 +19594,8 @@ func xaeSmvTopForm(f any, tbl any) any {
 		alEqual(hn, "data") ||
 		alEqual(hn, "export") ||
 		alEqual(hn, "type") ||
+		alEqual(hn, "extern-c") ||
+		alEqual(hn, "export-c") ||
 		alEqual(hn, "defmacro") ||
 		alEqual(hn, "__xa_mod_priv_meta") ||
 		alEqual(hn, "__xa_type_meta")) {
@@ -21213,6 +21247,14 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 		return xaeBXaStdParseLispTry(argVals, genv)
 	case alSym("futurep"):
 		return xaeBFuturep(argVals, genv)
+	case alSym("ffi-null-ptr"):
+		xaeArity0(argVals, "ffi-null-ptr")
+		return 0
+	case alSym("ffi-ptr-null?"):
+		p := xaeExpectInt(xaeArity1(argVals, "ffi-ptr-null?"), "ffi-ptr-null?")
+		return (p == 0)
+	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"):
+		return xaeRaise(alCat("FFI error: cannot execute foreign memory builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
 	default:
 		return xaeRaise(alCat("Unknown builtin: ", alStr(bname)))
 	}
@@ -21801,6 +21843,17 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("pvec-get-or"),
 			alSym("list-head-or"),
 			alSym("try-parse-lisp"),
+			alSym("ffi-null-ptr"),
+			alSym("ffi-ptr-null?"),
+			alSym("ffi-ptr-add"),
+			alSym("ffi-read-bytes"),
+			alSym("ffi-write-bytes"),
+			alSym("ffi-read-str"),
+			alSym("ffi-read-cstr"),
+			alSym("ffi-read-i64"),
+			alSym("ffi-write-i64"),
+			alSym("ffi-read-f64"),
+			alSym("ffi-write-f64"),
 		},
 	)
 	return []any{
@@ -21876,6 +21929,15 @@ func xaeMakePureEnv() []any {
 			alSym("proc-read-line"),
 			alSym("proc-wait"),
 			alSym("xa-try"),
+			alSym("ffi-ptr-add"),
+			alSym("ffi-read-bytes"),
+			alSym("ffi-write-bytes"),
+			alSym("ffi-read-str"),
+			alSym("ffi-read-cstr"),
+			alSym("ffi-read-i64"),
+			alSym("ffi-write-i64"),
+			alSym("ffi-read-f64"),
+			alSym("ffi-write-f64"),
 		},
 	)
 	return alPut(xaeGenvWithBindings(env, bm), 7, alCons(alSym("pure-env"), nil))

@@ -1,0 +1,239 @@
+# Alien Multi-Target & C-ABI Embedding Guide
+
+[Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [AIR Spec](AIR.md) · [Compiler Internals](internals.md) · [Multi-Target Design](MULTI-TARGET-DESIGN.md)
+
+Alien compiles pure S-expression modules directly to standalone static Linux ELF64 executables by default, and also emits standard relocatable object files (`.o`) for Linux (`ELF64 ET_REL`) and Apple Silicon (`Mach-O 64-bit MH_OBJECT`) with **zero external assembler**. From a `.o` file, standard host tools (`ar`, `libtool`, `cc`, `clang`, `ld64`) build static libraries (`.a`), shared libraries (`.so`/`.dylib`), and executables embedded in C, C++, Rust, Swift (`ExactKit`), or Xcode projects.
+
+## 1. Supported Targets & Default Static Invariant
+
+| Canonical `--target` | Accepted Aliases | Object Format | Symbol Prefix | Default Mode & Target Restrictions |
+|---|---|---|---|---|
+| `x86-64-linux` *(default)* | `x86_64-linux` | `ELF64` | *(none)* | Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`) |
+| `aarch64-linux` | `arm64-linux` | `ELF64` | *(none)* | Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`) |
+| `aarch64-apple-darwin` | `arm64-apple-darwin`, `arm64-macos` | `Mach-O 64` | `_` | Relocatable `.o` (`--out-obj` required); rejects `--out-elf`, `--safe-jit`, `--acr` |
+| `aarch64-apple-ios` | `arm64-ios` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied, `--out-obj` required); rejects `--out-elf`, `!jit`, `!exec`, `--acr` |
+| `aarch64-apple-ios-sim` | `arm64-ios-sim` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied, `--out-obj` required); rejects `--out-elf`, `!jit`, `!exec`, `--acr` |
+
+**What stays untouched by default:**
+- `alien --file app.aln --out-elf app` on `x86-64-linux` and `aarch64-linux` remains 100% static, zero-libc, and zero-`as`/`ld`/`cc` with unchanged runtime speed (`src/xa_air_rt_x64_tmpl.aln` serves this fast path).
+- Static `--out-elf` rejects `(extern-c ...)`, `!ffi`, and `--lib` fail-closed, directing you to `--out-obj <path.o>`.
+- Emitted Linux `.o` files use pure PIC codegen (zero `TEXTREL`) and include a non-executable `.note.GNU-stack` section.
+
+## 2. Object Emission, Library Mode & Host Link Flags
+
+### Relocatable Objects & Library Flags
+
+- `--out-obj <path>`: Emit a relocatable `.o` file (`ELF64` on Linux, `Mach-O 64` on Apple Silicon) with zero external tools.
+- `--lib`: Library mode (valid with `--out-obj`; implied on `aarch64-apple-ios*`, `--link-shared`, and `--link-staticlib`). Omits `_start`/`_main`, keeps all internal symbols local, tree-shakes unused CLI/REPL code, forbids mutable `defvar` globals, and exports only user `(export-c ...)` symbols plus the 5 lifecycle functions.
+- `--lib-prefix <ident>`: Optional ASCII C identifier matching `^[A-Za-z_][A-Za-z0-9_]*$` (default `""`). Applies **only** to the 5 lifecycle exports (`<pfx>alien_*`), letting multiple Alien static libraries link into one host binary without symbol collisions. User `(export-c "c_name" ...)` and `(extern-c ...)` names are never prefixed.
+- `--emit-header <path>`: Emit a deterministic C99/C++-guarded header declaring the 5 prefixed lifecycle exports and every `(export-c ...)` function.
+- `--minos <major.minor[.patch]>`: Override `LC_BUILD_VERSION.minos` on Apple targets (defaults: `14.0.0` macOS, `17.0.0` iOS and iOS Simulator).
+- `--sdk-version <major.minor[.patch]>`: Optional `LC_BUILD_VERSION.sdk` on Apple targets (default `0` / `n/a`, matching `clang`).
+
+### Optional Host Link Convenience Flags (`alien` CLI)
+
+The `alien` CLI can emit a temporary `.o` and invoke host `cc` or `ar` directly (failing cleanly if the host tool is absent):
+
+- `--link-exe <path>`: Emit a temp `.o` and link a native executable via host `cc` (automatically passes `-pthread` on Linux).
+- `--link-shared <path>`: Emit a temp `.o` in `--lib` mode and link a shared library (`.so` with `-shared -pthread` on Linux; `.dylib` with `-dynamiclib` on macOS).
+- `--link-staticlib <path>`: Emit a temp `.o` in `--lib` mode and archive a static library (`.a`) via `ar rcs`.
+- `--link-lib <name>` / `--link-dir <dir>`: Repeatable `-l<name>` and `-L<dir>` flags forwarded to `--link-exe` and `--link-shared`.
+
+**Linux host linking contract:** Linux `--out-obj --lib` objects and `.a` archives call standard POSIX `pthread_*` and `getauxval` symbols for thread-local GC contexts and stack-limit probing. Always link Linux host binaries with `-pthread` (and standard `libc`). On macOS and iOS, all required symbols live in `libSystem` (`-lSystem`, linked automatically by `clang`/`ld64`).
+
+## 3. C-ABI Language Surface: `export-c`, `extern-c`, and `!ffi`
+
+### Top-Level Declarations
+
+```lisp
+;; Import a C function from libc / libm / host code (callers require !ffi)
+(extern-c c-hypot "hypot" ((x f64) (y f64)) -> f64)
+(extern-c c-strlen "strlen" ((s c-str)) -> i64)
+
+;; Export a pure or effectful Alien function with a C-ABI trampoline
+(def my-compute ((a i64) (b f64)) -> f64
+  (+ (* (int->f64 a) 2.0) b))
+
+(export-c "exact_compute" my-compute ((a i64) (b f64)) -> f64)
+```
+
+Static validation rules:
+- All C symbol names and `--lib-prefix` must match `^[A-Za-z_][A-Za-z0-9_]*$`, with zero collisions across `export-c`, `extern-c`, lifecycle exports, and `main`/`_start`.
+- Duplicate `extern-c` declarations for the same C symbol must have identical C signatures.
+- Register-only C ABI in v1: at most 6 GPR + 8 FPR parameters on x86-64, and 8 GPR + 8 FPR parameters on AArch64.
+- `export-c` targets must be monomorphic, non-variadic, single-return top-level `def`/`def-` functions with no affine `!T` parameters.
+
+### `!ffi` Capability & Security Boundaries
+
+`!ffi` is capability bit 9 (`512`) and represents an **unsafe foreign-memory capability** (analogous to Rust `unsafe`):
+- Moving Alien heap pointers (`val`) never escape into C.
+- Alien enforces null checks (`ptr != 0`), length bounds (`0 <= len <= 256 MiB`), 64-bit pointer arithmetic overflow checks, and interior-NUL checks on outbound `c-str`.
+- Validity, mappedness, alignment, and lifetime of foreign C pointers are C-side preconditions. Passing a dangling or unmapped pointer from C can fault the host process outside `xa-try` containment.
+- `--caps none` rejects `!ffi`. Sandboxes (`xa-jit-sandbox*`) unconditionally reject `"ffi"` (sandbox `"all"` stays `191`, never including `!ffi`).
+- Pure `def` functions targeted by `export-c` keep full Lean 4 (`--verify`) and native (`--verify-native`) proof extraction because `export-c` wraps them separately without tainting the pure target. Functions calling `extern-c` or `ffi-*` are treated as opaque `!ffi` effects.
+
+### Closed v1 FFI Type Subset
+
+Alien's source `i64` type is a **61-bit signed fixnum** (`[-2^60, 2^60 - 1]`), while `int` represents arbitrary-precision integers (61-bit fixnum fast path plus BigInt promotion). The v1 FFI table maps them without silent truncation:
+
+| FFI Type | C99 Type (`--emit-header`) | Permitted Alien Type(s) | Positions | Marshaling Contract |
+|---|---|---|---|---|
+| `i64` | `int64_t` | `int` *(full 64-bit)* or `i64` *(61-bit checked)* | param, return | `int`: exact signed 64-bit (fixnum or 2-limb BigInt; outbound traps outside `[-2^63, 2^63-1]`). `i64`: 61-bit fixnum; inbound outside `[-2^60, 2^60-1]` traps cleanly. |
+| `u64` | `uint64_t` | `int` | param, return | Exact unsigned 64-bit (outbound traps if `< 0` or `>= 2^64`). |
+| `i32` | `int32_t` | `i64` or `int` | param, return | Inbound sign-extended; outbound checked in `[-2^31, 2^31-1]`. |
+| `u32` | `uint32_t` | `i64` or `int` | param, return | Inbound zero-extended; outbound checked in `[0, 2^32-1]`. |
+| `f64` | `double` | `f64` | param, return | Direct IEEE-754 double (`xmm0..7` / `d0..7`). |
+| `f32` | `float` | `f64` | param, return | Widened `f32 -> f64` on entry; narrowed `f64 -> f32` on exit. |
+| `bool` | `bool` | `bool` | param, return | `0` <-> `nil`, non-zero <-> `t` (returns `0`/`1`). |
+| `c-ptr` | `void *` | `int` *(opaque 64-bit address)* | param, return | Bit-preserving unsigned 64-bit address (preserves ARM64 TBI/PAC top bits; never traced by GC). |
+| `c-str` | `const char *` | `str` | **param only** | `export-c`: rejects `NULL`, bounded `strnlen` up to 16 MiB, copies into immutable Alien `str`. `extern-c`: rejects interior NUL bytes, copies to NUL-terminated temp buffer freed on return or unwind. Disallowed as return type in v1. |
+| `void` | `void` | any | **return only** | Discards Alien return value. |
+
+### Foreign Memory Builtins (`ffi-*`)
+
+All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
+
+| Builtin | Signature | Cap | Behavior |
+|---|---|---|---|
+| `(ffi-null-ptr)` | `-> int` | *(pure)* | Returns `0`. |
+| `(ffi-ptr-null? p)` | `int -> bool` | *(pure)* | Returns `(= p 0)`. |
+| `(ffi-ptr-add p off)` | `int int -> int` | `!ffi` | Rejects `p == 0` and 64-bit wraparound overflow; returns `p + off`. |
+| `(ffi-read-bytes ptr len)` | `int i64 -> u8-vec` | `!ffi` | Checks `ptr != 0` and `0 <= len <= 256 MiB`; copies into immutable `u8-vec`. |
+| `(ffi-write-bytes ptr cap bytes)` | `int i64 u8-vec -> i64` | `!ffi` | Checks `ptr != 0` and `(len bytes) <= cap`; copies into `ptr`, returns bytes written. |
+| `(ffi-read-str ptr len)` | `int i64 -> str` | `!ffi` | Checks `ptr != 0` and `0 <= len <= 256 MiB`; copies into Alien `str`. |
+| `(ffi-read-cstr ptr max-len)` | `int i64 -> (? str)` | `!ffi` | Returns `nil` if `ptr == 0`; else scans up to `min(max-len, 16 MiB)` for NUL (traps if unterminated). |
+| `(ffi-read-i64 ptr off)` | `int int -> int` | `!ffi` | Null-checked and wrap-checked 64-bit signed load at `ptr + off`. |
+| `(ffi-write-i64 ptr off val)` | `int int int -> i64` | `!ffi` | Null-checked and wrap-checked 64-bit store at `ptr + off`. |
+| `(ffi-read-f64 ptr off)` | `int int -> f64` | `!ffi` | Null-checked and wrap-checked IEEE-754 `f64` load at `ptr + off`. |
+| `(ffi-write-f64 ptr off val)` | `int int f64 -> i64` | `!ffi` | Null-checked and wrap-checked IEEE-754 `f64` store at `ptr + off`. |
+
+### C-ABI Lifecycle Functions & `dlclose` Quiescence Contract
+
+Every `--lib` artifact exports 5 lifecycle functions (prefixed by `--lib-prefix` when set):
+
+```c
+uint32_t    <pfx>alien_abi_version(void);       /* Returns 1 */
+int32_t     <pfx>alien_lib_init(void);          /* 0 = ok, -1 = failed (idempotent) */
+int32_t     <pfx>alien_lib_thread_detach(void); /* 0 = ok, -1 = busy (reentrant) or TLS error */
+int32_t     <pfx>alien_lib_shutdown(void);      /* 0 = ok, -1 = active attached threads remain */
+const char *<pfx>alien_last_error(void);        /* Thread-local UTF-8 message or NULL */
+```
+
+- **Thread safety & reentrancy**: Calling `<pfx>alien_lib_init()` explicitly is recommended, though the first `export-c` call also initializes lazily. Each calling OS thread lazily attaches a private Alien Thread Context (TC) stored in a `pthread_key_t` (zero locks on hot-path calls) and automatically cleans it up on thread exit. Reentrant `C -> Alien -> C -> Alien` call chains and GC across arbitrary C frames are fully supported.
+- **Fault containment**: Alien runtime traps never unwind through foreign C/C++/Swift frames and never call `exit_group`/`_exit`. On trap, the trampoline cleans up arenas and temporary FFI buffers, records the UTF-8 message for `<pfx>alien_last_error()` (valid until the next Alien call or thread detach on that thread), and returns a zero sentinel (`0`, `0.0`, or `NULL`). Throwing C++ exceptions, calling `longjmp()`, or POSIX thread cancellation across active Alien frames is Undefined Behavior.
+- **Host quiescence & `dlclose` contract**: Before calling `<pfx>alien_lib_shutdown()` or `dlclose()`, the host **must quiesce** all concurrent calls into the library (including unattached callers, `alien_lib_init()`, `alien_last_error()`, and `export-c` functions) and either join all worker threads or call `<pfx>alien_lib_thread_detach()` on every thread that invoked the library. `<pfx>alien_lib_shutdown()` fails closed with `-1` (`EBUSY`) if any attached thread remains, and otherwise deletes the `pthread_key_t`, unmaps all permanent allocator slabs, and destroys Darwin futex table mutexes/condvars with zero leaks across `dlopen`/`dlclose` cycles.
+
+## 4. Apple Silicon Mach-O Embedding (macOS, iOS & Swift/Xcode)
+
+Alien cross-compiles directly from Linux or macOS to Apple Silicon `Mach-O 64-bit` relocatable objects (`MH_OBJECT`) with zero Apple SDK or assembler required during `.o` emission:
+
+```bash
+# macOS Apple Silicon static library + C header
+build/alien --target aarch64-apple-darwin --lib --lib-prefix exact_ \
+  --minos 14.0 --file exact_core.aln \
+  --out-obj build/exact_core_macos.o \
+  --emit-header build/exact_core.h
+
+# iOS device and iOS Simulator object files (--lib is implied on iOS)
+build/alien --target aarch64-apple-ios --lib-prefix exact_ \
+  --minos 17.0 --file exact_core.aln --out-obj build/exact_core_ios.o
+
+build/alien --target aarch64-apple-ios-sim --lib-prefix exact_ \
+  --minos 17.0 --file exact_core.aln --out-obj build/exact_core_iossim.o
+```
+
+On macOS/Xcode, archive and bundle into an XCFramework or Swift package (`ExactKit` / C target):
+
+```bash
+# Package each slice into a static archive
+libtool -static -o build/libexact_macos.a build/exact_core_macos.o
+libtool -static -o build/libexact_ios.a build/exact_core_ios.o
+libtool -static -o build/libexact_iossim.a build/exact_core_iossim.o
+
+# Or create an XCFramework with build/exact_core.h for Xcode / SwiftPM
+xcodebuild -create-xcframework \
+  -library build/libexact_ios.a -headers build/ \
+  -library build/libexact_iossim.a -headers build/ \
+  -library build/libexact_macos.a -headers build/ \
+  -output build/ExactCore.xcframework
+```
+
+**Apple platform invariants:**
+- **100% public `libSystem` ABI**: Every OS operation lowers through `src/xa_air_rt_pal.aln` to public `libSystem` C symbols (`_mmap`, `_pthread_*`, `_clock_gettime`, `_arc4random_buf`, `___error`, etc.). Zero raw `svc #0x80` syscalls and zero private SPIs (futex parking uses a 64-bucket `pthread_mutex_t`/`pthread_cond_t` table).
+- **Strict iOS fail-closed rules**: `aarch64-apple-ios` and `aarch64-apple-ios-sim` reject `!jit`, `!exec`, `--out-elf`, `--acr`, and non-`--lib` builds at compile time. macOS-only symbols (`_posix_spawn`, `_NSGetExecutablePath`, `MAP_JIT`, `_pthread_jit_write_protect_np`) are never emitted in iOS objects.
+- **ARM64 ABI discipline**: Register `x18` (Apple platform register) is strictly reserved and never allocated or clobbered.
+
+## 5. Runnable Quickstart: Linux x86-64 C + Alien `.a` / `.so`
+
+Save the Alien library as `calc.aln`:
+
+```lisp
+(def add-scaled ((a i64) (b f64)) -> f64
+  (+ (* (int->f64 a) 10.0) b))
+
+(def greet-len ((s str)) -> i64
+  (len s))
+
+(export-c "calc_add_scaled" add-scaled ((a i64) (b f64)) -> f64)
+(export-c "calc_greet_len" greet-len ((s c-str)) -> i64)
+```
+
+Save the C host as `host.c`:
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include "calc.h"
+
+int main(void) {
+    if (calc_alien_abi_version() != 1 || calc_alien_lib_init() != 0) {
+        fprintf(stderr, "init failed: %s\n", calc_alien_last_error());
+        return 1;
+    }
+
+    double r = calc_add_scaled(4, 2.5);
+    int64_t n = calc_greet_len("hello alien");
+    printf("add_scaled=%.1f greet_len=%lld\n", r, (long long)n);
+
+    /* Fault containment: NULL c-str traps cleanly instead of crashing */
+    (void)calc_greet_len(NULL);
+    const char *err = calc_alien_last_error();
+    if (err != NULL) {
+        printf("contained error: %s\n", err);
+    }
+
+    calc_alien_lib_thread_detach();
+    if (calc_alien_lib_shutdown() != 0) {
+        fprintf(stderr, "shutdown failed\n");
+        return 1;
+    }
+    return 0;
+}
+```
+
+### Option A: Static Library (`.a`)
+
+```bash
+# 1. Emit relocatable .o and C99 header with zero external tools
+build/alien --file calc.aln --lib --lib-prefix calc_ \
+  --out-obj calc.o --emit-header calc.h
+
+# 2. Archive .a and link with the C host (-pthread required on Linux)
+ar rcs libcalc.a calc.o
+cc -O2 host.c libcalc.a -pthread -o host_static
+./host_static
+# => add_scaled=42.5 greet_len=11
+# => contained error: FFI: null pointer
+```
+
+*(Or combine steps 1 and 2 with `build/alien --file calc.aln --lib-prefix calc_ --emit-header calc.h --link-staticlib libcalc.a`.)*
+
+### Option B: Shared Library (`.so`)
+
+```bash
+build/alien --file calc.aln --lib-prefix calc_ \
+  --emit-header calc.h --link-shared libcalc.so
+
+cc -O2 host.c -L. -lcalc -Wl,-rpath,'$ORIGIN' -pthread -o host_shared
+./host_shared
+```

@@ -251,9 +251,23 @@ xa_air_rt_w2p_lock_codec_routines() ->
                                                 [ret, 0]
                                             ]
                                         ],
-                                        ['set!', p, m],
-                                        ['set!', pend, ['+', m, 8388608]],
-                                        [store, i64, pe_addr, 0, pend]
+                                        [
+                                            impl,
+                                            [static, ['set!', p, m], ['set!', pend, ['+', m, 8388608]], [store, i64, pe_addr, 0, pend]],
+                                            [
+                                                portable,
+                                                [
+                                                    'let',
+                                                    [[hp_addr, ptr, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]]]],
+                                                    [store, i64, ['i64->ptr', m], 0, [load, i64, hp_addr, 0]],
+                                                    [store, i64, ['i64->ptr', m], 8, 8388608],
+                                                    [store, i64, hp_addr, 0, m]
+                                                ],
+                                                ['set!', p, ['+', m, 16]],
+                                                ['set!', pend, ['+', m, 8388608]],
+                                                [store, i64, pe_addr, 0, pend]
+                                            ]
+                                        ]
                                     ]
                                 ],
                                 [store, i64, pp_addr, 0, ['+', p, 32768]],
@@ -319,7 +333,8 @@ xa_air_rt_w2p_lock_codec_routines() ->
                             [
                                 'let*',
                                 [
-                                    [chunk, i64, ['if', ['u<', sz, 8388608], 8388608, ['and', ['+', sz, 4095], -4096]]],
+                                    [need, i64, ['+', sz, 16]],
+                                    [chunk, i64, ['if', ['u<', need, 8388608], 8388608, ['and', ['+', need, 4095], -4096]]],
                                     [m, i64, [sys, mmap, 0, chunk, 3, 34, -1, 0]]
                                 ],
                                 [
@@ -332,9 +347,23 @@ xa_air_rt_w2p_lock_codec_routines() ->
                                         [ret, 0]
                                     ]
                                 ],
-                                ['set!', p, m],
-                                ['set!', pend, ['+', m, chunk]],
-                                [store, i64, pe_addr, 0, pend]
+                                [
+                                    impl,
+                                    [static, ['set!', p, m], ['set!', pend, ['+', m, chunk]], [store, i64, pe_addr, 0, pend]],
+                                    [
+                                        portable,
+                                        [
+                                            'let',
+                                            [[hp_addr, ptr, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]]]],
+                                            [store, i64, ['i64->ptr', m], 0, [load, i64, hp_addr, 0]],
+                                            [store, i64, ['i64->ptr', m], 8, chunk],
+                                            [store, i64, hp_addr, 0, m]
+                                        ],
+                                        ['set!', p, ['+', m, 16]],
+                                        ['set!', pend, ['+', m, chunk]],
+                                        [store, i64, pe_addr, 0, pend]
+                                    ]
+                                ]
                             ]
                         ],
                         [store, i64, pp_addr, 0, ['+', p, sz]],
@@ -1720,7 +1749,7 @@ xa_air_rt_w2p_lock_codec_routines() ->
             [[tc, i64], [unmap_tab, i64]],
             '->',
             nil,
-            [attrs, noguard],
+            [attrs, noguard, 'no-tc'],
             [store, i64, ['i64->ptr', ['+', tc, 69704]], 0, 0],
             [store, i64, ['i64->ptr', ['+', tc, 69712]], 0, 0],
             [
@@ -1744,7 +1773,11 @@ xa_air_rt_w2p_lock_codec_routines() ->
                             [
                                 'if',
                                 ['==', [xadd, i64, ['i64->ptr', m], 8, -1], 1],
-                                ['sys-void', munmap, m, [load, i64, ['i64->ptr', m], 0]]
+                                [
+                                    impl,
+                                    [apple, ['call-void', "rt_pal_munmap_raw", m, [load, i64, ['i64->ptr', m], 0]]],
+                                    [portable, ['sys-void', munmap, m, [load, i64, ['i64->ptr', m], 0]]]
+                                ]
                             ]
                         ],
                         ['set!', i, ['+', i, 1]]
@@ -1757,7 +1790,11 @@ xa_air_rt_w2p_lock_codec_routines() ->
                             'let',
                             [[bytes, i64, ['and', ['+', ['+', 16, [shl, cap, 4]], 4095], -4096]]],
                             [store, i64, ['i64->ptr', ['+', tc, 69648]], 0, 0],
-                            ['sys-void', munmap, tab, bytes]
+                            [
+                                impl,
+                                [apple, ['call-void', "rt_pal_munmap_raw", tab, bytes]],
+                                [portable, ['sys-void', munmap, tab, bytes]]
+                            ]
                         ]
                     ]
                 ]

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1456 fns, 0 structs | 105 effectful]
+// [Alien pure view (rust) | 1462 fns, 0 structs | 105 effectful]
 // effects: sys-exec=53, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3524,8 +3524,8 @@ pub fn xar_split_contracts_loop(forms: Val, reqs_rev: Val, ens_rev: Val, decs_re
     }
 }
 
-/// Recognize the eleven static capability/effect names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`,
-/// `actors`, `jit`, `try`, `dyn`, `pure`).
+/// Recognize the twelve static capability/effect names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`,
+/// `actors`, `jit`, `try`, `dyn`, `ffi`, `pure`).
 pub fn xar_cap_name_valid_p(low: Val) -> Val {
     (
         (low == "io") ||
@@ -3541,7 +3541,7 @@ pub fn xar_cap_name_valid_p(low: Val) -> Val {
                             (low == "exec") ||
                             (
                                 (low == "actors") ||
-                                ((low == "jit") || ((low == "try") || ((low == "dyn") || (low == "pure"))))
+                                ((low == "jit") || ((low == "try") || ((low == "dyn") || ((low == "ffi") || (low == "pure")))))
                             )
                         )
                     )
@@ -11460,7 +11460,13 @@ pub fn xar_docblock_form_p(f: Val) -> Val {
                             (hn == "struct") ||
                             (
                                 (hn == "defstruct") ||
-                                ((hn == "data") || ((hn == "type") || ((hn == "module") || (hn == "defmacro"))))
+                                (
+                                    (hn == "data") ||
+                                    (
+                                        (hn == "type") ||
+                                        ((hn == "module") || ((hn == "defmacro") || ((hn == "extern-c") || (hn == "export-c"))))
+                                    )
+                                )
                             )
                         )
                     )
@@ -11772,6 +11778,130 @@ pub fn xar_render_module(form: Val, stbl: Val, lang: Val, annotate: Val) -> Val 
     }
 }
 
+/// Map an Alien FFI boundary type name to its Rust C-ABI type string.
+pub fn xar_ffi_rust_ty(tname: String) -> String {
+    if (tname == "i64") {
+        "i64"
+    } else if (tname == "u64") {
+        "u64"
+    } else if (tname == "i32") {
+        "i32"
+    } else if (tname == "u32") {
+        "u32"
+    } else if (tname == "f64") {
+        "f64"
+    } else if (tname == "f32") {
+        "f32"
+    } else if (tname == "bool") {
+        "bool"
+    } else if (tname == "c-ptr") {
+        "*mut core::ffi::c_void"
+    } else if (tname == "c-str") {
+        "*const core::ffi::c_char"
+    } else if (tname == "void") {
+        "()"
+    } else {
+        tname
+    }
+}
+
+/// Format typed FFI parameter list `((p1 t1) ...)` for Rust signatures or comment declarations.
+pub fn xar_ffi_fmt_params_loop(ps: Val, lang: Val, kw: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        string_join(reverse(acc), ", ")
+    } else {
+        let p = head(ps);
+        let pn = if (pairp(p) && symbolp(head(p))) {
+            xar_sanitize_ident(head(p).to_string(), lang, kw)
+        } else {
+            xar_sanitize_ident(p.to_string(), lang, kw)
+        };
+        let pt = (if (pairp(p) && pairp(tail(p))) { string_downcase(head(tail(p)).to_string()) } else { "i64" });
+        let ts = (if (lang == "rust") { xar_ffi_rust_ty(pt) } else { pt });
+        xar_ffi_fmt_params_loop(tail(ps), lang, kw, cons(concat(pn, ": ", ts), acc))
+    }
+}
+
+/// Extract sanitized argument names from an FFI parameter list for Rust `export-c` forwarding calls.
+pub fn xar_ffi_arg_names_loop(ps: Val, lang: Val, kw: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        string_join(reverse(acc), ", ")
+    } else {
+        let p = head(ps);
+        let pn = if (pairp(p) && symbolp(head(p))) {
+            xar_sanitize_ident(head(p).to_string(), lang, kw)
+        } else {
+            xar_sanitize_ident(p.to_string(), lang, kw)
+        };
+        xar_ffi_arg_names_loop(tail(ps), lang, kw, cons(pn, acc))
+    }
+}
+
+/// Extract the lowercased return type name following optional `->` in an FFI declaration tail.
+pub fn xar_ffi_ret_name(tail_2: Val) -> String {
+    if (pairp(tail_2) &&
+        symbolp(head(tail_2)) &&
+        (head(tail_2).to_string() == "->") &&
+        pairp(tail(tail_2))) {
+        string_downcase(head(tail(tail_2)).to_string())
+    } else if pairp(tail_2) {
+        string_downcase(head(tail_2).to_string())
+    } else {
+        "void"
+    }
+}
+
+/// Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+pub fn xar_render_extern_c(f: Val, env: Val, lang: Val) -> String {
+    let kw = xar_env_kw(env);
+    let aname = (if pairp(tail(f)) { head(tail(f)).to_string() } else { "extern_fn" });
+    let csym = (if (pairp(tail(f)) && pairp(tail(tail(f)))) { (nth(2, f)).to_string() } else { aname });
+    let ps = (if (xar_proper_list_len(f) >= 4) { nth(3, f) } else { None });
+    let rtail = (if (xar_proper_list_len(f) >= 5) { tail(tail(tail(tail(f)))) } else { None });
+    let rname = xar_ffi_ret_name(rtail);
+    let san = xar_sanitize_ident(aname, lang, kw);
+    let pstr = xar_ffi_fmt_params_loop(ps, lang, kw, None);
+    let csan = xar_sanitize_comment(csym, None);
+    if (lang == "rust") {
+        let ret_s = (if (rname == "void") { "" } else { concat(" -> ", xar_ffi_rust_ty(rname)) });
+        let lnk = (if (san == csym) { "" } else { concat("    #[link_name = ", xar_escape_str(csym), "]\n") });
+        concat("// !caps: !ffi\nextern \"C\" {\n", lnk, "    pub fn ", san, "(", pstr, ")", ret_s, ";\n}\n\n")
+    } else if (lang == "py") {
+        concat("# !caps: !ffi\n# extern-c: ", xar_sanitize_comment(aname, None), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n")
+    } else if (lang == "erl") {
+        concat("% !caps: !ffi\n% extern-c: ", xar_sanitize_comment(aname, None), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n")
+    } else {
+        concat("// !caps: !ffi\n// extern-c: ", xar_sanitize_comment(aname, None), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n")
+    }
+}
+
+/// Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+pub fn xar_render_export_c(f: Val, env: Val, lang: Val) -> String {
+    let kw = xar_env_kw(env);
+    let csym = (if pairp(tail(f)) { head(tail(f)).to_string() } else { "export_fn" });
+    let afn = (if (pairp(tail(f)) && pairp(tail(tail(f)))) { (nth(2, f)).to_string() } else { csym });
+    let ps = (if (xar_proper_list_len(f) >= 4) { nth(3, f) } else { None });
+    let rtail = (if (xar_proper_list_len(f) >= 5) { tail(tail(tail(tail(f)))) } else { None });
+    let rname = xar_ffi_ret_name(rtail);
+    let pstr = xar_ffi_fmt_params_loop(ps, lang, kw, None);
+    let csan = xar_sanitize_comment(csym, None);
+    let asan = xar_sanitize_comment(afn, None);
+    if (lang == "rust") {
+        let fn_san = xar_sanitize_ident(afn, "rust", kw);
+        let args_s = xar_ffi_arg_names_loop(ps, "rust", kw, None);
+        let is_void = (rname == "void");
+        let ret_s = (if al_truthy(is_void) { "" } else { concat(" -> ", xar_ffi_rust_ty(rname)) });
+        let call_s = concat(fn_san, "(", args_s, ")", (if al_truthy(is_void) { ";" } else { "" }));
+        concat("#[no_mangle]\npub extern \"C\" fn ", csym, "(", pstr, ")", ret_s, " {\n    ", call_s, "\n}\n\n")
+    } else if (lang == "py") {
+        concat("# export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n")
+    } else if (lang == "erl") {
+        concat("% export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n")
+    } else {
+        concat("// export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n")
+    }
+}
+
 /// Return true when a top-level or module form renders as a declaration item rather than a bare statement.
 pub fn xar_top_decl_form_p(f: Val) -> Val {
     if (pairp(f) && symbolp(head(f))) {
@@ -11813,7 +11943,13 @@ pub fn xar_top_decl_form_p(f: Val) -> Val {
                             ) ||
                             (
                                 (hn == "export") ||
-                                ((hn == "import") || ((hn == "module") && ((flen >= 2) && symbolp(head(tail(f))))))
+                                (
+                                    (hn == "import") ||
+                                    (
+                                        (hn == "extern-c") ||
+                                        ((hn == "export-c") || ((hn == "module") && ((flen >= 2) && symbolp(head(tail(f))))))
+                                    )
+                                )
                             )
                         )
                     )
@@ -11851,6 +11987,10 @@ pub fn xar_render_top_form_env(f: Val, env: Val, stbl: Val, lang: Val, annotate:
             xar_render_type_alias_env(f, env, stbl, lang)
         } else if (hn == "export") {
             xar_render_export(tail(f), lang)
+        } else if (hn == "extern-c") {
+            xar_render_extern_c(f, env, lang)
+        } else if (hn == "export-c") {
+            xar_render_export_c(f, env, lang)
         } else if (hn == "import") {
             if ((lang == "ts") && (!xar_env_curmod(env).is_none()) && al_truthy(xar_ts_ext_import_p(f, stbl))) {
                 ""
@@ -17671,6 +17811,10 @@ pub fn xar_go_render_top_form(f: Val, env: Val, stbl: Val, annotate: Val, docmap
             concat("var ", vnm, " = ", vval, "\n\n")
         } else if (hn == "export") {
             concat("// export: ", xar_sanitize_comment(string_join(xar_export_names(tail(f), None), ", "), None), "\n\n")
+        } else if (hn == "extern-c") {
+            xar_render_extern_c(f, env, "go")
+        } else if (hn == "export-c") {
+            xar_render_export_c(f, env, "go")
         } else if (hn == "import") {
             xar_go_render_import(tail(f), stbl)
         } else if ((hn == "module") && (flen >= 2) && symbolp(head(tail(f)))) {
@@ -21854,6 +21998,12 @@ pub fn xar_erl_render_forms_loop(forms: Val, env: Val, stbl: Val, docs: Val, doc
                 xar_erl_render_forms_loop(rem, env, stbl, docs, doc_pfx, pos_pfx, nidx, annotate, rec_acc, type_acc, cons(code, fn_acc), top_acc)
             } else if (hn == "export") {
                 xar_erl_render_forms_loop(rem, env, stbl, docs, doc_pfx, pos_pfx, nidx, annotate, rec_acc, type_acc, fn_acc, top_acc)
+            } else if (hn == "extern-c") {
+                let code = concat(doc, xar_render_extern_c(f, xar_env_empty_s("erl", stbl), "erl"));
+                xar_erl_render_forms_loop(rem, env, stbl, docs, doc_pfx, pos_pfx, nidx, annotate, rec_acc, type_acc, cons(code, fn_acc), top_acc)
+            } else if (hn == "export-c") {
+                let code = concat(doc, xar_render_export_c(f, xar_env_empty_s("erl", stbl), "erl"));
+                xar_erl_render_forms_loop(rem, env, stbl, docs, doc_pfx, pos_pfx, nidx, annotate, rec_acc, type_acc, cons(code, fn_acc), top_acc)
             } else if (hn == "import") {
                 let env2 = xar_erl_env_apply_import(env, f, stbl);
                 xar_erl_render_forms_loop(rem, env2, stbl, docs, doc_pfx, pos_pfx, nidx, annotate, rec_acc, type_acc, fn_acc, top_acc)
@@ -28149,6 +28299,14 @@ pub fn xar_cpp_render_pass1(items: Val, last_ty: Val, all_tys: Val, fwd_types: V
             xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env2, docmap, doc_pfx, cons(code2, cons(ann, acc)))
         } else if (hn == "export") {
             let code = concat("// export: ", xar_cpp_sanitize_comment(string_join(xar_export_names(tail(f), None), ", "), None), "\n\n");
+            let ann = (if al_truthy(annotate) { xar_cpp_annotate_line(f) } else { "" });
+            xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
+        } else if (hn == "extern-c") {
+            let code = xar_render_extern_c(f, env, "cpp");
+            let ann = (if al_truthy(annotate) { xar_cpp_annotate_line(f) } else { "" });
+            xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
+        } else if (hn == "export-c") {
+            let code = xar_render_export_c(f, env, "cpp");
             let ann = (if al_truthy(annotate) { xar_cpp_annotate_line(f) } else { "" });
             xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
         } else if (hn == "module") {

@@ -5386,7 +5386,10 @@ pub fn xae_cap_name_valid_p(low: Val) -> Val {
                         (low == "net") ||
                         (
                             (low == "exec") ||
-                            ((low == "actors") || ((low == "jit") || ((low == "try") || (low == "dyn"))))
+                            (
+                                (low == "actors") ||
+                                ((low == "jit") || ((low == "try") || ((low == "dyn") || (low == "ffi"))))
+                            )
                         )
                     )
                 )
@@ -7763,6 +7766,23 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
     } else if __xar_case_k == sym("export") {
         xae_check_sym_list(args, "export");
         (None, genv)
+    } else if __xar_case_k == sym("extern-c") {
+        if (!(pairp(args) && symbolp(head(args)) && pairp(tail(args)) && stringp(head(tail(args))))) {
+            xae_raise("FFI error: malformed extern-c form; expected (extern-c alien-name \"c_sym\" ((p ty) ...) -> ret)")
+        } else {
+            let aname = head(args);
+            let csym = head(tail(args));
+            let msg = concat("FFI error: cannot execute extern-c function '", aname.to_string(), "' (\"", csym, "\") in alien-eval interpreter (compile with --out-obj)");
+            let clo = xae_make_clo_tr(vec![sym("_ffi_args")], vec![vec![sym("error"), msg]], None, genv, aname.to_string(), None, None, None, None, None, 0);
+            let ng = xae_env_define_global(aname, clo, genv);
+            (aname, ng)
+        }
+    } else if __xar_case_k == sym("export-c") {
+        if (!(pairp(args) && stringp(head(args)) && pairp(tail(args)) && symbolp(head(tail(args))))) {
+            xae_raise("FFI error: malformed export-c form; expected (export-c \"c_sym\" alien-fn ((p ty) ...) -> ret)")
+        } else {
+            (None, genv)
+        }
     } else if __xar_case_k == sym("defstruct") || __xar_case_k == sym("struct") {
         xae_eval_defstruct(args, genv)
     } else if __xar_case_k == sym("data") {
@@ -16038,7 +16058,9 @@ pub fn xae_mac_exp_top_loop(todo: Val, mmap: Val, mid: Val, tot: Val, menv: Val,
                 (hn == "defstruct") ||
                 (hn == "data") ||
                 (hn == "type") ||
-                (hn == "export")) {
+                (hn == "export") ||
+                (hn == "extern-c") ||
+                (hn == "export-c")) {
                 xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
             } else if (!(al_truthy(xae_mac_uses_any(vec![f], mmap)))) {
                 xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
@@ -18293,6 +18315,8 @@ pub fn xae_smv_top_form(f: Val, tbl: Val) -> Val {
         (hn == "data") ||
         (hn == "export") ||
         (hn == "type") ||
+        (hn == "extern-c") ||
+        (hn == "export-c") ||
         (hn == "defmacro") ||
         (hn == "__xa_mod_priv_meta") ||
         (hn == "__xa_type_meta")) {
@@ -19674,6 +19698,14 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_xa_std_parse_lisp_try(arg_vals, genv)
     } else if __xar_case_k == sym("futurep") {
         xae_b_futurep(arg_vals, genv)
+    } else if __xar_case_k == sym("ffi-null-ptr") {
+        xae_arity0(arg_vals, "ffi-null-ptr");
+        0
+    } else if __xar_case_k == sym("ffi-ptr-null?") {
+        let p = xae_expect_int(xae_arity1(arg_vals, "ffi-ptr-null?"), "ffi-ptr-null?");
+        (p == 0)
+    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") {
+        xae_raise(concat("FFI error: cannot execute foreign memory builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
     } else {
         xae_raise(concat("Unknown builtin: ", bname.to_string()))
     }
@@ -20247,7 +20279,18 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("vec-get-or"),
         sym("pvec-get-or"),
         sym("list-head-or"),
-        sym("try-parse-lisp")
+        sym("try-parse-lisp"),
+        sym("ffi-null-ptr"),
+        sym("ffi-ptr-null?"),
+        sym("ffi-ptr-add"),
+        sym("ffi-read-bytes"),
+        sym("ffi-write-bytes"),
+        sym("ffi-read-str"),
+        sym("ffi-read-cstr"),
+        sym("ffi-read-i64"),
+        sym("ffi-write-i64"),
+        sym("ffi-read-f64"),
+        sym("ffi-write-f64")
     ]);
     vec![
         m2,
@@ -20319,7 +20362,16 @@ pub fn xae_make_pure_env() -> Vec<Val> {
         sym("proc-write"),
         sym("proc-read-line"),
         sym("proc-wait"),
-        sym("xa-try")
+        sym("xa-try"),
+        sym("ffi-ptr-add"),
+        sym("ffi-read-bytes"),
+        sym("ffi-write-bytes"),
+        sym("ffi-read-str"),
+        sym("ffi-read-cstr"),
+        sym("ffi-read-i64"),
+        sym("ffi-write-i64"),
+        sym("ffi-read-f64"),
+        sym("ffi-write-f64")
     ]);
     map_put(xae_genv_with_bindings(env, bm), 7, cons(sym("pure-env"), None))
 }
