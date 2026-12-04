@@ -46,7 +46,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 
 - **Isolated heaps & guarded stacks**: Each green actor receives a private 64 KiB initial nursery (grows via stock `rt_gc_grow_for`), a 131,072-byte private TC, and a demand-paged guarded stack (default 256 KiB via `ALIEN_ACR_STACK_KB`, 4 KiB `PROT_NONE` red-zone guard page, soft stack-overflow trap at `TC+504`).
 - **M:N scheduler & work-stealing**: `AcrWorker` OS threads (`ALIEN_ACR_WORKERS`, default `min(nproc, 8)`, range `1..64`) use power-of-two-choices spawn placement, acyclic locking (`actor.mbox_lock -> worker.lock`), intrusive active-timer compaction on every loop iteration, and non-blocking `cmpxchg` trylock work-stealing with Dekker idle-worker wakeups (`ALIEN_ACR_WORK_STEAL=1`) so idle workers wake immediately and rebalance CPU-bound actors without deadlock risk.
-- **Zero-syscall `(stack, TC)` pooling**: A bounded per-worker freelist (`ALIEN_ACR_POOL_CAP`, default 16) recycles reaped `(stack, TC)` pairs. It clears the entire TC off-stack without unmapping the pair.
+- **Zero-syscall `(stack, TC, nursery, remset)` pooling**: A bounded per-worker freelist (`ALIEN_ACR_POOL_CAP`, default 16) recycles reaped `(stack, TC, 64 KiB nursery, 4 KiB remset)` bundles while clearing the TC off-stack with `rt_acr_clear_tc` and recycling descriptors only after refcount `act+208` hits 0.
 - **Actor descriptors & bounds**: ACR reuses 224-byte descriptors only after their last scheduler, lookup, or link reference drops. Local PIDs are never reused. `ALIEN_ACR_MAX_LIVE` and `ALIEN_ACR_MAX_MBOX` bound live actors and mailbox depth.
 - **Distinct `ST_WAITING_IO` (state 5)**: Separates in-flight I/O parks from mailbox/exit wakes so incoming messages or exit signals cannot prematurely wake an actor while the dirty I/O pool or `epoll` reactor owns its request.
 - **Crash isolation, links, and supervisors**: Uncaught errors, division by zero, OOM, and stack overflow unwind through `rt_acr_actor_catch`, reclaim heap memory, switch off-stack to the scheduler worker, unlink the actor, propagate links (`src/xa_acr_links.aln`), and deliver zero-GC `(down pid normal|error)` monitor notices. `lib/acr_supervisor.aln` exposes `link`, `unlink`, `trap-exit`, `exit-actor`, `start-supervisor`, and `start-supervisor-opts` supporting `one-for-one`, `one-for-all`, and `rest-for-one` restart strategies with monotonic sliding restart-intensity windows (`max-restarts` within `max-seconds`).
@@ -55,20 +55,19 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 
 ACR provides two non-blocking I/O engines so scheduler workers never stall on kernel I/O:
 
-- **Bounded dirty I/O thread pool (`src/xa_acr_dirty_io.aln`)**: Maintains `ALIEN_ACR_DIRTY_WORKERS` OS threads (default 2, range `1..16`) offloading `read-file`, `write-file`, `append-file`, `bytes-write-file`, `sys-stat`, `sys-mkdir`, `sys-rename`, and `sys-unlink`. Blocking filesystem calls marshal arguments off-heap, park the calling green actor in `ST_WAITING_IO` (state 5, `yk=5`), run the syscall on a dirty worker, wake the actor via `rt_acr_wake_from_io`, and construct the Alien return value on the actor's own private heap with full GC safety.
-- **Dedicated single Linux `epoll` + `eventfd2` reactor (`src/xa_acr_reactor.aln`)**: A single dedicated reactor OS thread multiplexes all 8 non-blocking `unix-*` builtins (`unix-listen`, `unix-connect`, `unix-accept`, `unix-read-line`, `unix-read-line-bounded`, `unix-write`, `unix-write-bounded`, `unix-close`) and all 6 `lib/acr_net.aln` IPv4 TCP primitives (`acr-tcp-listen`, `acr-tcp-accept`, `acr-tcp-connect`, `acr-tcp-read`, `acr-tcp-write`, `acr-tcp-close`) backed by an owned 4,096-slot handle table and `MSG_NOSIGNAL`. The reactor handles both x86-64 (12-byte packed `epoll_event`) and AArch64 (16-byte aligned `epoll_event`) layouts using ABA-free `fd+1` event data, parking actors in `ST_WAITING_IO` with zero worker or dirty-pool stalling.
+- **Bounded dirty I/O thread pool (`src/xa_acr_dirty_io.aln`)**: Maintains `ALIEN_ACR_DIRTY_WORKERS` OS threads (default 2, range `1..16`) offloading `read-file`, `write-file`, `append-file`, `bytes-write-file`, `sys-stat`, `sys-lstat`, `sys-readlink`, `sys-getcwd`, `sys-readdir`, `sys-mkdir`, `sys-rename`, `sys-unlink`, `read-line`, `sys-exec`, and `proc-{spawn,write,read-line,wait}`. Blocking calls marshal arguments off-heap, park the calling green actor in `ST_WAITING_IO` (state 5, `yk=5`), run on a dirty worker with zero GC access, wake the actor via `rt_acr_wake_from_io`, and construct the Alien return value on the actor's private heap.
+- **Dedicated single Linux `epoll` + `eventfd2` reactor (`src/xa_acr_reactor.aln`)**: A single dedicated reactor OS thread multiplexes all 8 non-blocking `unix-*` builtins, IPv4 & IPv6 TCP (`acr-tcp-*`, `acr-tcp6-*`), IPv4 & IPv6 UDP (`acr-udp-*`), pure-Alien RFC-1035 DNS (`acr-dns-*` in `lib/acr_net.aln`), and supervised green-actor HTTP/1.1 + chunked/SSE (`lib/acr_http.aln`) backed by an ABA-safe 4,096-slot handle table (`CLOSING` sentinel + `close_key` cancellation) and `MSG_NOSIGNAL` across both x86-64 (12-byte packed `epoll_event`) and AArch64 (16-byte aligned `epoll_event`).
+- **Unified structured parallelism (`src/xa_acr_par.aln`)**: Lowers `future`, `force`, `pmap`, `pmap-vec`, `pfold`, `par-run`, and `par-let` directly onto ACR green actors (`ST_WAITING_IO` waiting in `rt_acr_force`, refcount-pinned waiter lists, exact stock `air-m4b` stdout parity on x86-64 and AArch64).
 
 ## 3. Compiler preemption pass and post-RA CFG verifier
 
 `src/xa_acr_pass.aln` runs on AIR-L after Stage 1 optimization and before register allocation (on both x86-64 via `src/xa_acr_compile.aln` and AArch64 via `src/xa_acr_compile_a64.aln`):
 
-1. **Static feature audit (fail-closed)**: Walks all user `call.rt`, `tailcall.rt`, `h.clo.new`, `l.sym.addr`, quotes, data, and `bclo-refs`. Fails closed with `acr-pass:` on unsupported primitives:
+1. **Static feature audit (fail-closed)**: Walks all user `call.rt`, `tailcall.rt`, `h.clo.new`, `l.sym.addr`, quotes, data, and `bclo-refs`. Fails closed with `acr-pass:` / `acr-compile:` on remaining unsupported primitives:
    - Distributed TCP nodes: `node-listen`, `node-connect`
    - In-process JIT / sandboxes: `xa-jit-call`, `xa-jit-sandbox*`
-   - Stock fork-join / futures: `future`, `force`, `pmap`, `pmap-vec`, `pfold`, `par-run`
-   - Subprocesses: `proc-*`, `sys-exec`
-   - Unwired blocking I/O & dir/stat calls: `read-line`, `mmap-file`, `sys-lstat`, `sys-readlink`, `sys-getcwd`, `sys-readdir`
-2. **Runtime rewriting**: Rewrites stock actor builtins and first-class closures to `rt_acr_*` / `rt_acr_clo_*`, routes all 8 `unix-*` builtins to the `epoll` reactor, routes supported filesystem builtins to `rt_acr_io_*`, and lowers supervision (`lib/acr_supervisor.aln`) and TCP (`lib/acr_net.aln`) hooks directly to `call.rt`/`tailcall.rt`.
+   - Memory-mapped files: `mmap-file`
+2. **Runtime rewriting**: Rewrites stock actor builtins, structured parallelism (`future`/`force`/`pmap`/`pmap-vec`/`pfold`/`par-run`), and first-class closures to `rt_acr_*` / `rt_acr_clo_*`, routes all 8 `unix-*` builtins to the `epoll` reactor, routes supported filesystem/subprocess/`read-line` builtins to `rt_acr_io_*`, and lowers supervision (`lib/acr_supervisor.aln`) and TCP/UDP/IPv6 (`lib/acr_net.aln`) hooks directly to `call.rt`/`tailcall.rt`.
 3. **Preemption checkpoint insertion**: Finds every AIR-L cycle header via 3-color DFS, verifies no cycle header takes raw `ptr` block parameters, inserts ordinary GC-safepoint `(call.rt (sym rt_acr_poll))` at entry block 0 and every cycle header (omitted only when `--acr-coop` is explicitly requested), and verifies the module with `xa-air-verify-mod-opts`. On x86-64, the `rt_acr_poll` fast path is 3 instructions (`sub qword ptr gs:[122880], 1; jle rt_acr_poll_slow; ret`).
 4. **Post-RA CFG verification**: Runs `xa-acr-verify-post-ra-cfg` after register allocation and peephole optimization on every user function, verifying complete jump-table target coverage (`xjta_*`/`xjtd_*`), zero poll-free cycles, zero unpolled external or indirect tail-jumps from entry or labeled 0-indegree roots, and a finite straight-line bound (`<= 100000` instructions).
 
@@ -102,8 +101,8 @@ ACR provides two non-blocking I/O engines so scheduler workers never stall on ke
 
 ### Test gates (`make test-acr`, `make test-acr-a64`)
 
-- **x86-64 (`tests/acr/run-acr-tests.aln --strict`)**: **65/65 PASS, 0 FAIL, 0 SKIP** covering `t01`..`t13` across `-O1`/`-O2` and `W=1`/`W=4`, CPU-hog fairness ablation (`--acr-coop` vs preemptive), work-stealing scaling, FSGSBASE & pool churn, dirty file I/O under `W=1`, links/supervisors (`one-for-one`, `one-for-all`, `rest-for-one`, sliding restart-intensity windows), single-thread `epoll` reactor (64 TCP clients + 16 Unix domain socket clients + concurrent CPU ticker + 20 dirty file reads + timeouts), stock `air-m4b` parity, negative fail-closed rejections, and 100,000 live actors.
-- **AArch64 E2E (`tests/acr/run-acr-a64-tests.aln` under `qemu-aarch64`)**: **14/14 PASS** plus `t12` (links & supervisors) and `t13` (TCP + `unix-*` `epoll` reactor + concurrent ticker + dirty I/O) **PASS**, with work-stealing scaling of **`3.12x` to `3.65x`** on `W=4`.
+- **x86-64 (`tests/acr/run-acr-tests.aln --strict`)**: **91/91 PASS, 0 FAIL, 0 SKIP** covering `t01`..`t19` + `t13_lifecycle` across `-O1`/`-O2` and `W=1`/`W=4`, CPU-hog fairness ablation (`--acr-coop` vs preemptive), work-stealing scaling, FSGSBASE & pool churn, dirty file/proc/exec/read-line I/O under `W=1`, links/supervisors (`one-for-one`, `one-for-all`, `rest-for-one`, sliding restart-intensity windows), single-thread `epoll` reactor (IPv4/IPv6 TCP, UDP, RFC-1035 DNS, Unix sockets, HTTP/1.1 + SSE with handler crash isolation), unified `future`/`pmap`/`pfold`/`par-let`, stock `air-m4b` parity, negative fail-closed rejections, and 100,000 live actors.
+- **AArch64 E2E (`tests/acr/run-acr-a64-tests.aln` under `qemu-aarch64`)**: **22/22 PASS, 0 FAIL** covering all `t01`..`t19` including links/supervisors, TCP/IPv6/UDP/DNS `epoll` reactor, HTTP/1.1 + SSE, non-blocking `sys-exec`/`proc-*`/`read-line`, unified `future`/`pmap`/`pfold`/`par-let`, and work-stealing scaling (`3.12x-3.65x` on `W=4`).
 
 ### Head-to-head benchmark (`make bench-acr`, `bench/acr/run_acr_bench.aln`, Linux x86-64, `-O2`)
 
@@ -113,11 +112,12 @@ ACR provides two non-blocking I/O engines so scheduler workers never stall on ke
 | `examples/multicore_actors.aln` | ACR `-O2` (`W=4`) | parity=ok (identical stdout) | 14 | 2,656 KB |
 | `pingpong 50000` | stock `air-m4b` | `8666 ns/hop` | 878 | -- |
 | `pingpong 50000` | ACR `W=1` (`FSGSBASE=0`) | `737 ns/hop` | 84 | `arch_prctl` fallback |
-| `pingpong 50000` | ACR `W=1` (`FSGSBASE=1`) | **`363 ns/hop` (23.9x faster)** | 50 | **2.03x** from `wrgsbase` |
-| `pingpong 50000` | ACR `W=4` (`FSGSBASE=1`) | `412 ns/hop` | 52 | -- |
+| `pingpong 50000` | ACR `W=1` (`FSGSBASE=1`) | **`161 ns/hop` (53.8x faster)** | 16 | `wrgsbase` + Dekker futex skip |
+| `pingpong 50000` | ACR `W=4` (`FSGSBASE=1`) | **`161 ns/hop` (53.8x faster)** | 16 | `wrgsbase` + Dekker futex skip |
 | `churn 5000` | stock `air-m4b` | `255.20 us/actor` | 1,291 | -- |
 | `churn 5000` | ACR `POOL_CAP=0` | `23.04 us/actor` | 128 | 1,328 KB |
-| `churn 5000` | ACR `POOL_CAP=16` | **`14.00 us/actor` (18.2x faster)** | 82 | **1.65x** from `(stack, TC)` pooling |
+| `churn 5000` | ACR `POOL_CAP=16` (`W=1`) | **`6.23 us/actor` (41.0x faster)** | 31 | Pooled `(stack, TC, nursery, remset)` |
+| `acr_http_bench` (`64` clients, `W=4`) | ACR HTTP/1.1 (`lib/acr_http.aln`) | **`14,388 req/sec`** keep-alive (`p50=987 us`) / **`6,391 req/sec`** fresh-conn | 444 / 250 | Supervised green-actor HTTP/1.1 + SSE |
 | `fanout 1000` | stock `air-m4b` | `254 ms` (1,001 OS threads) | 269 | 18,592 KB |
 | `fanout 1000` | ACR `W=4` | **`157 ms` (1.62x faster, 5 OS threads)** | 169 | 26,560 KB |
 | `fanout 10000` | ACR `W=4` | `1747 ms` (5 OS threads) | 1,756 | 306,768 KB |
