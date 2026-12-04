@@ -203,8 +203,10 @@
              ((fx<= nkv 0) (err "infer-parse-hf-config: num_key_value_heads must be positive"))
              ((not (fx= (fxmod nh-raw nkv) 0))
               (err "infer-parse-hf-config: n_heads not divisible by n_kv_heads"))
-             ((not (fx= (fxmod hd 2) 0))
-              (err "infer-parse-hf-config: head_dim must be even for RoPE"))
+             ((or (fx<= hd 0) (not (fx= (fxmod hd 2) 0)))
+              (err "infer-parse-hf-config: head_dim must be positive and even for RoPE"))
+             ((or (not (num/f64-finite-p theta)) (not (f64> theta 0.0)))
+              (err "infer-parse-hf-config: rope_theta must be finite and positive"))
              (t
               (ok (cons 'llama
                         (make-infermodelconfig
@@ -388,15 +390,21 @@
       ((eq quant-mode 'q4_g128) (if (fx= (fxmod kk 128) 0) 'q4_g128 'q8_0))
       (t 'none)))
 
+  ;; Reject unsupported RoPE parameters before pooling or uploading any weights.
+  (def- valid-head-config-p ((cfg InferModelConfig)) -> bool
+    (let ((hd (infermodelconfig-head-dim cfg)) (theta (infermodelconfig-rope-theta cfg)))
+      (and (fx> hd 0)
+           (or (not (eq (infermodelconfig-arch cfg) 'llama))
+               (and (fx= (fxmod hd 2) 0) (num/f64-finite-p theta) (f64> theta 0.0))))))
+
   ;; Uploads and binds all parameter tensors, optionally quantizing linear projections.
   (def infer-bind-weights! ((sess rt/RtSession) (cfg InferModelConfig)
                             (params (map str ten/Tensor)) (quant-mode sym)
                             (owns-handles bool)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((arch (infermodelconfig-arch cfg))
-           (norm-params (if (eq arch 'gpt2)
-                          (normalize-gpt2-params params cfg)
-                          params)))
-      (bind-weights-loop sess cfg (map-keys norm-params) norm-params quant-mode owns-handles (map) (map))))
+    (if (not (valid-head-config-p cfg)) (err "infer-bind-weights: invalid head_dim or rope_theta")
+      (let* ((arch (infermodelconfig-arch cfg))
+             (norm-params (if (eq arch 'gpt2) (normalize-gpt2-params params cfg) params)))
+        (bind-weights-loop sess cfg (map-keys norm-params) norm-params quant-mode owns-handles (map) (map)))))
 
   ;; Iterates parameter keys to upload/quantize and collect fp-handles and q-weights.
   (def- bind-weights-loop ((sess rt/RtSession) (cfg InferModelConfig)
@@ -1017,10 +1025,25 @@
            (arch (infermodelconfig-arch cfg))
            (total-tokens (length token-ids))
            (batch (length q-lens)))
-      (ragged-upload-and-run! sess mw cfg arch total-tokens batch
-                              k-pools v-pools copy-ops-i32 num-copies
-                              slot-map-i32 token-ids pos-ids q-lens seq-lens
-                              block-table-i32 max-blocks adapter-slices)))
+      (cond
+        ((not (valid-head-config-p cfg)) (err "infer-ragged-forward: invalid head_dim or rope_theta"))
+        ((or (not (fx= total-tokens (len pos-ids)))
+             (not (position-ids-valid-p pos-ids (infermodelconfig-max-seq-len cfg))))
+         (err "infer-ragged-forward: invalid position IDs"))
+        (t
+         ;; No handles escape this forward. Pop the epoch even on a late error or exception.
+         (let ((r (rt/with-ml-epoch sess
+                    (lambda ()
+                      (ragged-upload-and-run! sess mw cfg arch total-tokens batch
+                        k-pools v-pools copy-ops-i32 num-copies slot-map-i32 token-ids pos-ids
+                        q-lens seq-lens block-table-i32 max-blocks adapter-slices)) nil)))
+           (if (ok-p r) (cdr r) r))))))
+
+  ;; Check offsets before narrowing to the daemon's signed i32 position lanes.
+  (def- position-ids-valid-p ((ids (list i64)) (limit i64)) -> bool
+    (or (null ids)
+        (and (fx>= (car ids) 0) (fx< (car ids) limit) (fx<= (car ids) 2147483647)
+             (position-ids-valid-p (cdr ids) limit))))
 
   ;; Uploads all inputs and runs the forward pass.
   (def- ragged-upload-and-run! ((sess rt/RtSession) (mw ModelWeights) (cfg InferModelConfig)

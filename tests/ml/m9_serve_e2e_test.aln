@@ -555,6 +555,113 @@
                         (print "  [OK] Gate 4: Multi-tenant LoRA divergence + zero Radix cross-sharing + mid-stream hot-swap drain")
                         t))))))))))))
 
+;; Negate a synthetic adapter's output direction without changing its input projection.
+(def- negate-f64s ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (negate-f64s (cdr xs) (cons (f64- 0.0 (car xs)) acc))))
+
+;; Match isolated output when two synthetic adapter snapshots are runnable in the same scheduler tick.
+(def- test-concurrent-adapters! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((base (assert-ok "mixed adapter init"
+                 (eng/infer-engine-init-live! sess (make-tiny-llama-cfg) (make-tiny-llama-params 42) 'none 24 4 t)))
+         (lcfg (lora/make-loraconfig 1 128.0 (list "v_proj.weight")))
+         (a-key "model.layers.0.self_attn.v_proj.lora_A")
+         (b-key "model.layers.0.self_attn.v_proj.lora_B")
+         (a (make-lora-tensor (list 1 8) 200))
+         (b (make-lora-list 8 201 nil))
+         (bp (ten/tensor-from-f32-list (list 8 1) b))
+         (bn (ten/tensor-from-f32-list (list 8 1) (negate-f64s b nil)))
+         (ea (assert-ok "mixed publish A" (eng/infer-publish-lora! base "fixture_a" lcfg (map a-key a b-key bp) t)))
+         (eb (assert-ok "mixed publish B" (eng/infer-publish-lora! ea "fixture_b" lcfg (map a-key a b-key bn) t)))
+         (prompt (list 1 5 10))
+         (greedy (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 nil nil))
+         (ra (assert-ok "isolated A" (eng/infer-generate-batch! eb (list prompt) "fixture_a" greedy nil 1)))
+         (rb (assert-ok "isolated B" (eng/infer-generate-batch! (car ra) (list prompt) "fixture_b" greedy nil 1)))
+         (ta (eng/rolloutresult-gen-ids (car (cdr ra))))
+         (tb (eng/rolloutresult-gen-ids (car (cdr rb))))
+         (sa (assert-ok "mixed submit A" (eng/infer-submit-request! (car rb) prompt "fixture_a" greedy nil 1)))
+         (sb (assert-ok "mixed submit B" (eng/infer-submit-request! (car sa) prompt "fixture_b" greedy nil 1)))
+         (end (run-to-completion (run-to-completion (car sb) (cdr sa) 8) (cdr sb) 8)))
+    (assert-true "isolation fixture distinguishes the snapshots" (not (equal ta tb)))
+    (assert-eq "mixed-cohort A equals its isolated result" ta
+      (car (assert-ok "poll mixed A" (eng/infer-poll-request end (cdr sa)))))
+    (assert-eq "mixed-cohort B equals its isolated result" tb
+      (car (assert-ok "poll mixed B" (eng/infer-poll-request end (cdr sb)))))
+    (assert-ok "mixed LoRA teardown" (eng/infer-engine-teardown! end))
+    t))
+
+;; Use a projection error after earlier layers have already allocated temporaries.
+(def- test-forward-error-handles! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((bad (del (make-tiny-llama-params 42) "model.layers.0.self_attn.k_proj.weight"))
+         (engine (assert-ok "error fixture init" (eng/infer-engine-init-live! sess (make-tiny-llama-cfg) bad 'none 8 4 t)))
+         (before (map-get-or (assert-ok "rt-info before failure" (rt/rt-info sess)) "active_handles" "missing"))
+         (req (assert-ok "error fixture submit" (eng/infer-submit-request! engine (list 1) ""
+                 (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 nil nil) nil 2))))
+    (assert-err "forward fails with missing projection" (eng/infer-step-scheduler! (car req)))
+    (assert-handles! "failed forward leaves no temporary handles" sess before)
+    (let ((mw (eng/weightsnapshot-weights (car (eng/inferengine-weight-snaps engine)))))
+      (assert-eq "negative RoPE offset rejected before dispatch" "infer-ragged-forward: invalid position IDs"
+        (assert-err "negative position" (mdl/infer-ragged-forward! sess mw
+          (eng/inferengine-k-pools engine) (eng/inferengine-v-pools engine)
+          nil 0 (list 0) (list 1) (list -1) (list 1) (list 1) (list 0) 1 nil)))
+      (assert-handles! "invalid RoPE offset leaves no temporary handles" sess before))
+    (assert-ok "error fixture teardown" (eng/infer-engine-teardown! engine))
+    t))
+
+;; Reject zero and odd Llama head dimensions at the config boundary.
+(def- test-rope-config! () -> bool
+  (let ((base "{\"model_type\":\"llama\",\"num_attention_heads\":2,\"hidden_size\":8,\"num_hidden_layers\":1,\"intermediate_size\":16,\"vocab_size\":32,\"head_dim\":"))
+    (assert-err "zero RoPE head dim" (mdl/infer-parse-hf-config (cat base "0}")))
+    (assert-err "odd RoPE head dim" (mdl/infer-parse-hf-config (cat base "3}")))
+    t))
+
+;; Collect scheduler and live speculative edge verdicts under one deterministic daemon fixture.
+(def- test-live-invariants! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (make-tiny-llama-cfg))
+         (params (make-tiny-llama-params 42))
+         (scfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 nil nil))
+         (prompt (list 1 5 10))
+         (target (assert-ok "spec target" (eng/infer-engine-init-live! sess cfg params 'none 8 4 t)))
+         (ref (assert-ok "greedy reference" (eng/infer-generate-batch! target (list prompt) "" scfg nil 1)))
+         (first (car (eng/rolloutresult-gen-ids (car (cdr ref)))))
+         (draft-cfg (mdl/make-infermodelconfig 'llama 1 2 2 8 4 16 32 64 1e-5 10000.0 1 (list 0) nil))
+         (draft (assert-ok "spec draft" (eng/infer-engine-init-live! sess draft-cfg
+                  (put params "lm_head.weight" (make-zeros-tensor (list 32 8))) 'none 2 2 t)))
+         (bad-cfg (mdl/make-infermodelconfig 'llama 1 2 2 8 4 16 31 64 1e-5 10000.0 1 nil nil))
+         (bad (assert-ok "different vocab fixture" (eng/infer-engine-init-live! sess bad-cfg params 'none 2 2 t)))
+         (sa (assert-ok "scheduler submit" (eng/infer-submit-request! (car ref) prompt "" scfg nil 2)))
+         (step (assert-ok "scheduler commits prompt" (eng/infer-step-scheduler! (car sa))))
+         (kv-len (kp/pager-seq-len (eng/inferengine-pager step) (eng/inferengine-next-seq-id (car ref))))
+         (mismatch (eng/infer-spec-generate! bad (car ref) prompt scfg 2 0))
+         (zero (eng/infer-spec-generate! draft (car ref) (list 1 2 3 4 5) scfg 2 0))
+         (reject-eos (eng/infer-spec-generate! draft (car ref) prompt scfg 2 1)))
+    (assert-true "draft and target propose different first tokens" (not (fx= first 0)))
+    (assert-eq "scheduler commits prompt, rejects vocab mismatch, and verifies a draft-only EOS"
+      (list 3 'err 'ok 'ok (list first))
+      (list kv-len (car mismatch) (car zero) (car reject-eos)
+            (if (ok-p reject-eos) (car (cdr reject-eos)) nil)))
+    (assert-eq "zero-budget live generation" (list nil 0 0 0 'length)
+      (let ((r (cdr zero))) (list (car r) (list-nth r 1) (list-nth r 2) (list-nth r 3) (list-nth r 4))))
+    (assert-ok "spec edge teardown bad" (eng/infer-engine-teardown! bad))
+    (assert-ok "spec edge teardown draft" (eng/infer-engine-teardown! draft))
+    (assert-ok "spec edge teardown target" (eng/infer-engine-teardown! step))
+    t))
+
+;; One-token rollouts must fork before any child samples or releases the shared prompt.
+(def- test-fork-first-token! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((base (assert-ok "fork init" (eng/infer-engine-init-live! sess (make-tiny-llama-cfg)
+                 (make-tiny-llama-params 42) 'none 8 4 t)))
+         (greedy (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 nil nil))
+         (ref (assert-ok "fork standalone" (eng/infer-generate-batch! base (list (list 1)) "" greedy nil 1)))
+         (rr (assert-ok "fork with one new token" (eng/infer-fork-rollouts! (car ref) (list 1) 2 "" greedy 1)))
+         (rs (cdr rr))
+         (want (eng/rolloutresult-gen-ids (car (cdr ref)))))
+    (assert-eq "both children sample from shared prefill logits" (list want want)
+      (list (eng/rolloutresult-gen-ids (car rs)) (eng/rolloutresult-gen-ids (car (cdr rs)))))
+    (assert-eq "live children release every weight-snapshot pin" 0
+      (eng/weightsnapshot-active-reqs (car (eng/inferengine-weight-snaps (car rr)))))
+    (assert-ok "fork first token teardown" (eng/infer-engine-teardown! (car rr)))
+    t))
+
 ;; Runs scheduler steps until a request finishes or hits the iteration limit.
 (def- run-to-completion ((eng eng/InferEngine) (rid i64) (max-steps i64)) -> eng/InferEngine (!io !fs !net !try)
   (if (fx<= max-steps 0) eng
@@ -619,8 +726,8 @@
 (def- test-preemption-recompute! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((cfg (make-tiny-llama-cfg))
          (params (make-tiny-llama-params 42))
-         ;; Very small pool: 6 blocks of size 2 forces preemption with 2 sequences
-         (rinit (eng/infer-engine-init-live! sess cfg params 'none 6 2 t)))
+         ;; Four blocks fit either full sequence, but not both at once.
+         (rinit (eng/infer-engine-init-live! sess cfg params 'none 4 2 t)))
     (assert-true "preempt engine init" (ok-p rinit))
     (let* ((engine (cdr rinit))
            (scfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 (list 2) nil))
@@ -634,6 +741,7 @@
              (r1 (car (cdr results)))
              (g0 (eng/rolloutresult-gen-ids r0))
              (g1 (eng/rolloutresult-gen-ids r1)))
+        (assert-true "actual preemption allocated a replacement sequence" (fx> (eng/inferengine-next-seq-id eng2) 3))
         ;; Both should have generated some tokens (preempted one recovers)
         (assert-true "preempt seq 0 generated" (fx> (list-len g0) 0))
         (assert-true "preempt seq 1 generated" (fx> (list-len g1) 0))
@@ -726,6 +834,7 @@
               (print "=== M9-D Serve E2E Test Suite ===")
               ;; Gate 1: Pure tests (no daemon needed)
               (test-pure-openai-codec!)
+              (test-rope-config!)
               ;; Gates 2-5, 7: Need live alien-ml-rt daemon
               (let* ((gcc-bin (sh/sys-which "gcc")))
                 (if (null gcc-bin)
@@ -744,11 +853,15 @@
                               ;; Gate 3: Continuous batching
                               (test-continuous-batching! sess)
                               (test-fork-rollouts! sess)
+                              (test-fork-first-token! sess)
                               ;; Gate 4: LoRA isolation + hot-swap drain
                               (test-lora-isolation! sess)
+                              (test-concurrent-adapters! sess)
                               ;; Gate 5: Spec decode + preemption
                               (test-spec-decode! sess)
+                              (test-live-invariants! sess)
                               (test-preemption-recompute! sess)
+                              (test-forward-error-handles! sess)
                               ;; Gate 7: active_handles == 0
                               (test-teardown-handles! b-native)
                               t)))
