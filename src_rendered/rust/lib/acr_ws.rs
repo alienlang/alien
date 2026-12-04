@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 97 fns, 17 structs | 37 effectful]
+// [Alien pure view (rust) | 97 fns, 16 structs | 37 effectful]
 // effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -70,19 +70,11 @@ pub mod acr_ws {
         WsServer { lfd, port, sup, reaper }
     }
 
-    /// Control messages accepted by a lib/acr_supervisor.aln supervisor handle: list-shaped commands such as
-    /// (list 'stop reply-to) pairing a command symbol with the handle that receives the matching notice.
-    pub type WsSupCmd = Vec<AlienVal<(Symbol, Pid<WsSupNotice>)>>;
+    /// Control messages accepted by a lib/acr_supervisor.aln supervisor handle.
+    pub type WsSupCmd = sup::Supctl;
 
     /// Notices a supervisor sends back to a reply-to handle, for example (list 'sup-stopped supervisor).
-    pub type WsSupNotice = Vec<AlienVal<(Symbol, Pid<WsSupOpaque>)>>;
-
-    /// Opaque leaf closing the otherwise cyclic supervisor alias chain: no value of it is ever built or sent
-    /// here, it only names the supervisor handle carried inside a notice, which acr-ws-stop matches by shape.
-    #[derive(Debug, Clone, PartialEq)]
-    pub enum WsSupOpaque {
-        WsSupUnmodelled,
-    }
+    pub type WsSupNotice = sup::Supnotice;
 
     /// Replies an actor owning a WsConn receives from the connection's dedicated writer and reader actors.
     pub type WsConnReply = AlienVal<(WsWriterReply, WsReaderReply)>;
@@ -2050,7 +2042,7 @@ pub mod acr_ws {
                 None
             );
             let specs = vec![vec![sym("ws-listener"), ws_accept_loop, vec![lfd, reaper, poll_ms]]];
-            let sup_pid = sup::start_supervisor_opts(sym("one-for-one"), specs, 100, 60);
+            let sup_pid: Pid<WsSupCmd> = sup::start_supervisor_opts(sym("one-for-one"), specs, 100, 60);
             let _ready = {
                 let __xar_msg = recv_timeout(5000); // recv-match
                 match __xar_msg {
