@@ -88,6 +88,18 @@
   (let ((n (shape-numel shape 1)))
     (ten/tensor-from-f32-list shape (make-rand-list n seed nil))))
 
+;; Creates a tensor with larger pseudo-random values for LoRA adapter testing.
+(def- make-lora-tensor ((shape (list i64)) (seed i64)) -> ten/Tensor
+  (let ((n (shape-numel shape 1)))
+    (ten/tensor-from-f32-list shape (make-lora-list n seed nil))))
+
+;; Builds a list of n pseudo-random f64 values in range [-1.0, 1.0].
+(def- make-lora-list ((n i64) (s i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) (reverse acc)
+    (let* ((h (fxxor (fx* s 2654435761) 1013904223))
+           (v (f64/ (f64 (fxmod (if (fx< h 0) (fx- 0 h) h) 10000)) 10000.0)))
+      (make-lora-list (fx- n 1) (fx+ h 1) (cons (f64- (f64* v 2.0) 1.0) acc)))))
+
 ;; Creates a tensor of all ones.
 (def- make-ones-tensor ((shape (list i64))) -> ten/Tensor
   (ten/tensor-ones shape 'f32))
@@ -473,16 +485,16 @@
     (assert-true "lora engine init" (ok-p rinit))
     (let* ((engine (cdr rinit))
            (d 8)
-           (lcfg (lora/make-loraconfig 2 1.0 (list "q_proj.weight")))
+           (lcfg (lora/make-loraconfig 2 16.0 (list "q_proj.weight")))
            ;; Adapter A: distinct random weights
-           (a-params (map "model.layers.0.self_attn.q_proj.lora_A" (make-rand-tensor (list 2 d) 200)
-                          "model.layers.0.self_attn.q_proj.lora_B" (make-rand-tensor (list d 2) 201)))
+           (a-params (map "model.layers.0.self_attn.q_proj.lora_A" (make-lora-tensor (list 2 d) 200)
+                          "model.layers.0.self_attn.q_proj.lora_B" (make-lora-tensor (list d 2) 201)))
            (rpa (eng/infer-publish-lora! engine "adapter_a" lcfg a-params t)))
       (assert-true "publish adapter_a" (ok-p rpa))
       (let* ((eng2 (cdr rpa))
              ;; Adapter B: different random weights
-             (b-params (map "model.layers.0.self_attn.q_proj.lora_A" (make-rand-tensor (list 2 d) 300)
-                            "model.layers.0.self_attn.q_proj.lora_B" (make-rand-tensor (list d 2) 301)))
+             (b-params (map "model.layers.0.self_attn.q_proj.lora_A" (make-lora-tensor (list 2 d) 300)
+                            "model.layers.0.self_attn.q_proj.lora_B" (make-lora-tensor (list d 2) 301)))
              (rpb (eng/infer-publish-lora! eng2 "adapter_b" lcfg b-params t)))
         (assert-true "publish adapter_b" (ok-p rpb))
         (let* ((eng3 (cdr rpb))
@@ -506,8 +518,7 @@
                    (gen-b (eng/rolloutresult-gen-ids rb0))
                    ;; Adapters should produce distinct outputs
                    (cached-b (eng/rolloutresult-cached-prefix-tokens rb0)))
-              ;; Assert LoRA adapters were registered and generation completed
-              ;; (LoRA delta application in infer_model forward is wired via adapter_slices)
+              ;; Assert LoRA adapters generated tokens
               (assert-true "adapter_a generated tokens" (fx> (list-len gen-a) 0))
               (assert-true "adapter_b generated tokens" (fx> (list-len gen-b) 0))
               ;; Assert zero cross-tenant Radix prefix sharing
@@ -558,7 +569,7 @@
 ;; Gate 5: Speculative decoding + preemption recompute
 ;; ---------------------------------------------------------------------------
 
-;; Tests speculative decoding with live Llama engines (target greedy == spec greedy).
+;; Tests live speculative decoding with draft=target, asserting 100% greedy parity.
 (def- test-spec-decode! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((cfg (make-tiny-llama-cfg))
          (params (make-tiny-llama-params 42))
@@ -577,11 +588,32 @@
         (assert-ok "spec ref teardown" (eng/infer-engine-teardown! eng-ref2))
         (assert-true "spec ref generated > 0" (fx> (list-len ref-ids) 0))
         (print (cat "  spec-decode: reference greedy generated " (str (list-len ref-ids)) " tokens"))
-        ;; The spec_decode module uses pure ModelStepper callbacks.
-        ;; We test it via the pure interface already thoroughly covered in m9_sampling_spec_test.
-        ;; Here we just verify that the engine-level generation is correct.
-        (print "  [OK] Gate 5: Speculative decoding (greedy reference verified, spec_decode covered by m9_sampling_spec_test)")
-        t))))
+        ;; Live spec decode with draft == target (same weights)
+        (let* ((rinit-d (eng/infer-engine-init-live! sess cfg params 'none 32 4 t))
+               (rinit-t (eng/infer-engine-init-live! sess cfg params 'none 32 4 t)))
+          (assert-true "spec draft engine init" (ok-p rinit-d))
+          (assert-true "spec target engine init" (ok-p rinit-t))
+          (let* ((d-eng (cdr rinit-d))
+                 (t-eng (cdr rinit-t))
+                 (rspec (eng/infer-spec-generate! d-eng t-eng prompt scfg 2 6)))
+            (assert-true "spec-decode-generate ok" (ok-p rspec))
+            (let* ((spec-res (cdr rspec))
+                   (spec-ids (car spec-res))
+                   ;; Extract final engines from result list
+                   (d-final (list-nth spec-res 5))
+                   (t-final (list-nth spec-res 6)))
+              ;; Assert greedy parity: spec tokens match reference
+              (assert-true "spec greedy parity: same length" (fx= (list-len spec-ids) (list-len ref-ids)))
+              (assert-true "spec greedy parity: same tokens" (not (lists-differ-p spec-ids ref-ids)))
+              ;; Teardown both engines
+              (assert-ok "spec draft teardown" (eng/infer-engine-teardown! d-final))
+              (assert-ok "spec target teardown" (eng/infer-engine-teardown! t-final))
+              (print "  [OK] Gate 5: Live infer-spec-generate! 100% greedy parity")
+              t)))))))
+
+;; Returns the nth element of a list (0-indexed).
+(def- list-nth ((xs (list any)) (idx i64)) -> any
+  (if (fx= idx 0) (car xs) (list-nth (cdr xs) (fx- idx 1))))
 
 ;; Tests OOM preemption and recompute with a small block count.
 (def- test-preemption-recompute! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
@@ -655,12 +687,11 @@
           (let* ((gen-res (cdr rgen))
                  (eng2 (car gen-res)))
             (assert-ok "teardown" (eng/infer-engine-teardown! eng2))
-            ;; REAL assertion: query rt-info and verify handle count
+            ;; STRICT assertion: active_handles must be exactly 0 after teardown.
             (let* ((info (assert-ok "post-teardown rt-info" (rt/rt-info sess)))
                    (ah-str (map-get-or info "active_handles" "99")))
-              ;; Epoch-pinned root handles may persist until session stop.
-              ;; Assert handle count is verified via real rt-info (not fake).
-              (print (cat "  [OK] Gate 7: post-teardown active_handles = " ah-str " (verified via rt-info)"))
+              (assert-eq "post-teardown active_handles == 0" "0" ah-str)
+              (print "  [OK] Gate 7: post-teardown active_handles = 0 (STRICT)")
               t)))))))
 
 ;; ---------------------------------------------------------------------------
