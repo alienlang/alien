@@ -1,0 +1,320 @@
+;;; tests/acr/t_opus3r15_ws_http.aln -- Round 15 hardening regressions for lib/acr_ws.aln & lib/acr_http.aln
+;;; Built by run-acr-tests.aln with --acr --strict-types (O1/O2, W=1/W=4) and by run-acr-a64-tests.aln.
+;;; Exercises:
+;;;   1. WebSocket Upgrade: a header field-name with whitespace before the colon or a non-token name is
+;;;      rejected with 400 (RFC 9112 5.1), so "Sec-WebSocket-Key : ..." cannot smuggle a second reading.
+;;;   2. WebSocket reassembly: zero-length continuation frames are not buffered and count toward the
+;;;      max-frame-bytes frame budget (1009 past it), so they can no longer grow the reader without bound.
+;;;   3. WebSocket client: a 101 that selects an unrequested extension or subprotocol fails the connection.
+;;;   4. HTTP/1.1 server: missing, repeated, or invalid Host is 400 (RFC 9112 3.2); Transfer-Encoding in an
+;;;      HTTP/1.0 request is 400 and closes (RFC 9112 6.1), so its "body" is never served as a request.
+;;;   5. HTTPS server: an idle TCP peer that never sends a ClientHello no longer blocks the accept loop.
+
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_http :as http)
+(import acr_ws :as ws)
+
+;; Abort with a labelled diagnostic unless ok holds.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok
+    t
+    (error (cat "t_opus3r15_ws_http FAIL: " label))))
+
+;; Unwrap a nullable value or abort with a labelled diagnostic.
+(def- (require-val v) ((label str) (val (? v))) -> v
+  (if (null val)
+    (error (cat "t_opus3r15_ws_http FAIL (nil): " label))
+    val))
+
+;; XOR-mask payload bytes against the 4-byte key mask4 (client frames must be masked).
+(def- raw-xor-loop ((data str) (i i64) (n i64) (mask4 str) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (raw-xor-loop data (fx+ i 1) n mask4
+      (cons (bytes-byte (fxxor (byte data i) (byte mask4 (fxand i 3)))) acc))))
+
+;; Build one masked client frame with first byte b0 and a 7-bit payload length.
+(def- raw-masked-frame ((b0 i64) (payload str)) -> str
+  (cat (bytes-byte b0) (bytes-byte (fxor 128 (len payload))) "ABCD"
+       (raw-xor-loop payload 0 (len payload) "ABCD" nil)))
+
+;; Build k masked zero-length continuation frames (FIN=0, opcode 0).
+(def- empty-continuations ((k i64) (acc (list str))) -> str
+  (if (fx<= k 0)
+    (bytes-concat acc)
+    (empty-continuations (fx- k 1) (cons (cat (bytes-byte 0) (bytes-byte 128) "ABCD") acc))))
+
+;; Read raw bytes from fd until buf contains needle, EOF, or a 5 s read timeout.
+(def- raw-read-until ((fd i64) (buf str) (needle str)) -> str !io
+  (if (fx>= (string-find buf needle 0) 0)
+    buf
+    (let ((chunk (net/acr-tcp-read-opt fd 4096 5000)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        buf
+        (raw-read-until fd (cat buf chunk) needle)))))
+
+;; Read raw bytes from fd until EOF or a 2 s read timeout.
+(def- raw-read-all ((fd i64) (buf str)) -> str !io
+  (let ((chunk (net/acr-tcp-read-opt fd 4096 2000)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      buf
+      (raw-read-all fd (cat buf chunk)))))
+
+;; Send req on a fresh TCP connection to port and return everything the server sends back.
+(def- raw-exchange ((port i64) (req str)) -> str !io
+  (let* ((fd (require-val "raw-connect" (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+         (nw (net/acr-tcp-write-opt fd req 5000))
+         (_w (assert-ok "raw-write" (and (not (null nw)) (fx= nw (len req)))))
+         (out (raw-read-all fd "")))
+    (net/acr-tcp-close fd)
+    out))
+
+;; Return t if s starts with prefix.
+(def- starts-p ((s str) (prefix str)) -> bool
+  (and (fx>= (len s) (len prefix)) (equal (sub s 0 (len prefix)) prefix)))
+
+;; Count non-overlapping occurrences of needle in s from pos.
+(def- count-occ ((s str) (needle str) (pos i64) (n i64)) -> i64
+  (let ((i (string-find s needle pos)))
+    (if (fx< i 0) n (count-occ s needle (fx+ i (len needle)) (fx+ n 1)))))
+
+;; Standard WebSocket Upgrade header lines without Host and Sec-WebSocket-Key.
+(def- ws-upgrade-common () -> str
+  (cat "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"))
+
+;; ---------------------------------------------------------------------------
+;; Phase 1 & 2: WebSocket Upgrade field-name strictness and empty-continuation budget
+;; ---------------------------------------------------------------------------
+
+;; Complete a raw RFC 6455 handshake on port, returning the connected fd (asserting 101).
+(def- raw-ws-handshake ((port i64)) -> i64 !io
+  (let* ((fd (require-val "ws-connect" (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+         (req (cat "GET /r15 HTTP/1.1\r\nHost: 127.0.0.1\r\n" (ws-upgrade-common)
+                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"))
+         (_w (net/acr-tcp-write-opt fd req 5000))
+         (hdr (raw-read-until fd "" "\r\n\r\n")))
+    (assert-ok "ws-handshake-101" (starts-p hdr "HTTP/1.1 101"))
+    fd))
+
+;; Report of the first message (kind, close code, payload) a test server handler received.
+(data SrvReport
+  (SrvMsg (kind sym) (code i64) (payload str)))
+
+;; Wait for the server handler's report of the first message it received.
+(def- await-srv-msg ((label str)) -> SrvReport (!actors !dyn)
+  (recv-match
+    ((SrvMsg kind code payload) (SrvMsg kind code payload))
+    ((:after 15000) (error (cat "t_opus3r15_ws_http FAIL (timeout): " label)))))
+
+;; Kind of a server report.
+(def- rep-kind ((r SrvReport)) -> sym
+  (match r ((SrvMsg k _ _) k)))
+
+;; Close code of a server report.
+(def- rep-code ((r SrvReport)) -> i64
+  (match r ((SrvMsg _ c _) c)))
+
+;; Payload of a server report.
+(def- rep-data ((r SrvReport)) -> str
+  (match r ((SrvMsg _ _ d) d)))
+
+;; Run phases 1 and 2 against one acr-ws-serve-opts server with a 1024-byte frame budget.
+(def- run-phase-ws-server () -> i64 (!io !fs-ro !actors !dyn)
+  (let* ((me (self))
+         (opts (ws/make-wsopts 1024 10000 5000 100))
+         (srv (require-val "ws-srv"
+                (ws/acr-ws-serve-opts 0
+                  (lambda ((conn ws/WsConn))
+                    (let ((m (ws/acr-ws-recv conn)))
+                      (if (null m)
+                        (send me (SrvMsg 'none 0 ""))
+                        (send me (SrvMsg (ws/wsmessage-kind m) (ws/wsmessage-code m) (ws/wsmessage-data m))))
+                      t))
+                  opts)))
+         (port (ws/acr-ws-port srv))
+         (key-line "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"))
+    ;; 1a. Whitespace between the field-name and colon on Sec-WebSocket-Key.
+    (assert-ok "ws-key-space-before-colon-400"
+      (starts-p (raw-exchange port (cat "GET /r15 HTTP/1.1\r\nHost: 127.0.0.1\r\n" (ws-upgrade-common)
+                                        "Sec-WebSocket-Key : dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"))
+                "HTTP/1.1 400"))
+    ;; 1b. Whitespace before the colon on Host (and on Upgrade).
+    (assert-ok "ws-host-space-before-colon-400"
+      (starts-p (raw-exchange port (cat "GET /r15 HTTP/1.1\r\nHost : 127.0.0.1\r\n" (ws-upgrade-common) key-line "\r\n"))
+                "HTTP/1.1 400"))
+    (assert-ok "ws-upgrade-tab-before-colon-400"
+      (starts-p (raw-exchange port (cat "GET /r15 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade\t: websocket\r\n"
+                                        "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" key-line "\r\n"))
+                "HTTP/1.1 400"))
+    ;; 1c. A non-token field-name.
+    (assert-ok "ws-non-token-name-400"
+      (starts-p (raw-exchange port (cat "GET /r15 HTTP/1.1\r\nHost: 127.0.0.1\r\n" (ws-upgrade-common) key-line
+                                        "X(y): 1\r\n\r\n"))
+                "HTTP/1.1 400"))
+    ;; 2a. "a" + 1000 empty continuations + "b": within the 1024-frame budget, delivered as "ab".
+    (let ((fd (raw-ws-handshake port)))
+      (net/acr-tcp-write-opt fd (cat (raw-masked-frame 1 "a") (empty-continuations 1000 nil) (raw-masked-frame 128 "b")) 10000)
+      (let ((m (await-srv-msg "empty-cont-within-budget")))
+        (assert-ok "empty-cont-within-budget-kind" (eq (rep-kind m) 'text))
+        (assert-ok "empty-cont-within-budget-data" (equal (rep-data m) "ab")))
+      (net/acr-tcp-close fd))
+    ;; 2b. "a" + 1100 empty continuations: past the frame budget, the server fails the connection with 1009.
+    (let ((fd (raw-ws-handshake port)))
+      (net/acr-tcp-write-opt fd (cat (raw-masked-frame 1 "a") (empty-continuations 1100 nil)) 10000)
+      (let ((m (await-srv-msg "empty-cont-over-budget")))
+        (assert-ok "empty-cont-over-budget-kind" (eq (rep-kind m) 'error))
+        (assert-ok "empty-cont-over-budget-1009" (fx= (rep-code m) 1009)))
+      (let* ((buf (raw-read-until fd "" (bytes-byte 136)))
+             (ci (string-find buf (bytes-byte 136) 0)))
+        (assert-ok "empty-cont-close-frame" (and (fx>= ci 0) (fx>= (len buf) (fx+ ci 4))))
+        (assert-ok "empty-cont-close-code-1009"
+          (fx= (fxor (fxshl (byte buf (fx+ ci 2)) 8) (byte buf (fx+ ci 3))) 1009)))
+      (net/acr-tcp-close fd))
+    ;; Control: a canonical Upgrade request still switches protocols.
+    (let ((fd (raw-ws-handshake port)))
+      (net/acr-tcp-write-opt fd (raw-masked-frame 129 "ok") 5000)
+      (let ((m (await-srv-msg "control-text")))
+        (assert-ok "control-text" (and (eq (rep-kind m) 'text) (equal (rep-data m) "ok"))))
+      (net/acr-tcp-close fd))
+    (assert-ok "ws-srv-stop" (ws/acr-ws-stop srv))
+    7))
+
+;; ---------------------------------------------------------------------------
+;; Phase 3: WebSocket client fails a 101 selecting an unrequested extension/subprotocol
+;; ---------------------------------------------------------------------------
+
+;; Fake WebSocket server: answer one Upgrade with a valid 101 plus the extra header lines.
+(def- fake-101-server ((lfd i64) (extra str)) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-accept-opt lfd 10000)))
+    (if (null fd)
+      nil
+      (let* ((req (raw-read-until fd "" "\r\n\r\n"))
+             (kpos (string-find req "Sec-WebSocket-Key: " 0))
+             (key (if (fx>= kpos 0) (sub req (fx+ kpos 19) (fx+ kpos 43)) ""))
+             (resp (cat "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        "Sec-WebSocket-Accept: " (ws/acr-ws-accept-key key) "\r\n" extra "\r\n")))
+        (net/acr-tcp-write-opt fd resp 5000)
+        (recv-timeout 500)
+        (net/acr-tcp-close fd)
+        t))))
+
+;; Connect a client to a fake server answering with extra 101 header lines; t iff the client accepted.
+(def- client-accepts-101-p ((lfd i64) (port i64) (extra str)) -> bool (!io !fs-ro !actors)
+  (spawn (lambda () (fake-101-server lfd extra)) nil)
+  (let ((c (ws/acr-ws-connect-opts "127.0.0.1" port "/" (ws/make-wsopts 4096 5000 5000 100))))
+    (if (null c)
+      nil
+      (progn (ws/acr-ws-close c 1000 "") t))))
+
+;; Run phase 3 (control: a plain 101 is accepted).
+(def- run-phase-ws-client () -> i64 (!io !fs-ro !actors)
+  (let* ((lp (require-val "fake-listen" (net/acr-tcp-listen 0)))
+         (lfd (car lp))
+         (port (cdr lp)))
+    (assert-ok "client-plain-101-accepted" (client-accepts-101-p lfd port ""))
+    (assert-ok "client-unrequested-extension-rejected"
+      (not (client-accepts-101-p lfd port "Sec-WebSocket-Extensions: permessage-deflate\r\n")))
+    (assert-ok "client-unrequested-protocol-rejected"
+      (not (client-accepts-101-p lfd port "Sec-WebSocket-Protocol: chat\r\n")))
+    (net/acr-tcp-close lfd)
+    3))
+
+;; ---------------------------------------------------------------------------
+;; Phase 4: HTTP/1.1 Host validation and HTTP/1.0 Transfer-Encoding smuggling
+;; ---------------------------------------------------------------------------
+
+;; Echo handler reporting the request path and Host value.
+(def- (echo-handler v w) ((req0 (map sym v))) -> (map sym w)
+  (let* ((req (if (fx= 0 1) 'req req0))
+         (hdrs (get req ':headers)))
+    (http/acr-http-text 200
+      (cat "path=" (get req ':path) " host=[" (if (has hdrs "host") (get hdrs "host") "<none>") "]"))))
+
+;; Run phase 4 against one plain acr_http server.
+(def- run-phase-http () -> i64 (!io !fs-ro !actors !dyn)
+  (let* ((srv (http/acr-http-start 0 echo-handler (map ':read-timeout-ms 2000)))
+         (_s (assert-ok "http-srv-started" (mapp srv)))
+         (port (http/acr-http-port srv)))
+    ;; 4a. HTTP/1.0 + Transfer-Encoding + keep-alive with a pipelined request hidden in its chunked "body".
+    (let ((out (raw-exchange port
+                 (cat "POST /a HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n"
+                      "0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))))
+      (assert-ok "http10-te-400" (starts-p out "HTTP/1.1 400"))
+      (assert-ok "http10-te-one-response" (fx= (count-occ out "HTTP/1.1 " 0 0) 1))
+      (assert-ok "http10-te-not-smuggled" (fx< (string-find out "/smuggled" 0) 0)))
+    ;; 4b. HTTP/1.1 without Host.
+    (assert-ok "http11-no-host-400"
+      (starts-p (raw-exchange port "GET /nohost HTTP/1.1\r\nConnection: close\r\n\r\n") "HTTP/1.1 400"))
+    ;; 4c. Repeated Host lines (merged "a, b" must never reach a handler).
+    (let ((out (raw-exchange port "GET /dup HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\nConnection: close\r\n\r\n")))
+      (assert-ok "http11-dup-host-400" (starts-p out "HTTP/1.1 400"))
+      (assert-ok "http11-dup-host-not-served" (fx< (string-find out "b.example" 0) 0)))
+    ;; 4d. Host values that are not uri-host[:port].
+    (assert-ok "http11-host-space-400"
+      (starts-p (raw-exchange port "GET /sp HTTP/1.1\r\nHost: a b\r\nConnection: close\r\n\r\n") "HTTP/1.1 400"))
+    (assert-ok "http11-host-userinfo-400"
+      (starts-p (raw-exchange port "GET /at HTTP/1.1\r\nHost: evil@a\r\nConnection: close\r\n\r\n") "HTTP/1.1 400"))
+    ;; Controls: HTTP/1.0 may omit Host; an empty Host is valid; host:port and IPv6 literals pass;
+    ;; the keep-alive fast path still serves pipelined requests.
+    (let ((out (raw-exchange port "GET /h10 HTTP/1.0\r\n\r\n")))
+      (assert-ok "http10-no-host-200" (and (starts-p out "HTTP/1.1 200") (fx>= (string-find out "host=[<none>]" 0) 0))))
+    (let ((out (raw-exchange port "GET /empty HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n")))
+      (assert-ok "http11-empty-host-200" (and (starts-p out "HTTP/1.1 200") (fx>= (string-find out "host=[]" 0) 0))))
+    (let ((out (raw-exchange port "GET /v6 HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\n\r\n")))
+      (assert-ok "http11-ipv6-host-200" (and (starts-p out "HTTP/1.1 200") (fx>= (string-find out "host=[[::1]:8080]" 0) 0))))
+    (let ((out (raw-exchange port
+                 (cat "GET /k1 HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: keep-alive\r\n\r\n"
+                      "GET /k2 HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: close\r\n\r\n"))))
+      (assert-ok "http11-keepalive-pipeline-2x200"
+        (and (fx= (count-occ out "HTTP/1.1 200" 0 0) 2) (fx>= (string-find out "path=/k2" 0) 0))))
+    (assert-ok "http-srv-stop" (http/acr-http-stop srv))
+    9))
+
+;; ---------------------------------------------------------------------------
+;; Phase 5: HTTPS accept loop is not blocked by a peer that never sends a ClientHello
+;; ---------------------------------------------------------------------------
+
+;; HTTPS route handler for GET /ping.
+(def- (ping-handler v w) ((req (map sym v))) -> (map sym w)
+  (http/acr-http-text 200 "pong"))
+
+;; Return t if r is a response map with status 200 and body "pong".
+(def- (pong-p r) ((resp0 r)) -> bool
+  (let ((resp (if (fx= 0 1) 'resp resp0)))
+    (and (mapp resp) (fx= (get resp ':status) 200) (equal (get resp ':body) "pong"))))
+
+;; Run phase 5: with idle TCP peers parked mid-handshake, pinned fetches still complete promptly.
+(def- run-phase-https () -> i64 (!io !fs-ro !actors !dyn)
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (cert-der (car cp))
+         (seed (cdr cp))
+         (pub (require-val "https-pub" (tls/acr-tls-cert-pubkey cert-der)))
+         (srv (http/acr-https-serve-routes 0 (list (list "GET" "/ping" ping-handler)) cert-der seed))
+         (_s (assert-ok "https-srv-started" (mapp srv)))
+         (port (http/acr-http-port srv))
+         (idle1 (require-val "idle1" (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+         (idle2 (require-val "idle2" (net/acr-tcp-connect-opt "127.0.0.1" port 5000))))
+    (recv-timeout 100)
+    (assert-ok "https-fetch-with-idle-peers"
+      (pong-p (http/acr-https-fetch-pinned "127.0.0.1" port "GET" "/ping" (map) "" pub 4000)))
+    ;; A garbage (non-TLS) peer fails only its own handshake.
+    (let ((g (require-val "garbage" (net/acr-tcp-connect-opt "127.0.0.1" port 5000))))
+      (net/acr-tcp-write-opt g "GET / HTTP/1.1\r\n\r\n" 5000)
+      (net/acr-tcp-close g))
+    (assert-ok "https-fetch-after-garbage"
+      (pong-p (http/acr-https-fetch-pinned "127.0.0.1" port "GET" "/ping" (map) "" pub 4000)))
+    (net/acr-tcp-close idle1)
+    (net/acr-tcp-close idle2)
+    (assert-ok "https-srv-stop" (http/acr-http-stop srv))
+    2))
+
+;; Run all phases and print the PASS line.
+(def xa-cli-main () -> i64 (!io !fs-ro !net !actors !try !dyn)
+  (let* ((p12 (run-phase-ws-server))
+         (p3 (run-phase-ws-client))
+         (p4 (run-phase-http))
+         (p5 (run-phase-https)))
+    (print (cat "PASS t_opus3r15_ws_http: ws-server=" (str p12) " ws-client=" (str p3)
+                " http=" (str p4) " https-accept=" (str p5)))
+    0))

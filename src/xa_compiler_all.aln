@@ -168853,7 +168853,9 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         (call-void "rt_spin_unlock" lk)))
 
     ;; Linearizably attach a remote watcher to live local actor target_lid under target.mbox_lock -> acr_rwatch_lock.
-    ;; Enforces deduplication on (watcher_node, watcher_lid, ref) and hard caps (4096/peer conn, 16384 global).
+    ;; Deduplicates only an exact repeat on the same connection (conn, target_lid, watcher_node, watcher_lid, ref):
+    ;; a stale entry on another connection (a restarted node's half-open old link) or a rogue peer replaying the
+    ;; same (node, lid, ref) can never swallow a fresh MON_REQ. Hard caps: 4096 per peer conn, 16384 global.
     ;; Returns: 1 = attached (+1 ref on conn), 2 = duplicate (already tracked), 0 = target dead/missing, -1 = quota/OOM.
     (routine "rt_acr_rwatch_attach" ((target_lid i64) (remote_pid i64) (watcher_node i64) (watcher_lid i64) (ref i64) (conn i64)) -> (i64)
       (attrs noguard)
@@ -168881,7 +168883,9 @@ SV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                 (let ((cur i64 (load i64 (i64->ptr rhd) 0)))
                   (while (!= cur 0)
                     (let ((cp ptr (i64->ptr cur)))
-                      (if (and (== (load i64 cp 24) watcher_node)
+                      (if (and (== (load i64 cp 48) conn)
+                               (== (load i64 cp 8) target_lid)
+                               (== (load i64 cp 24) watcher_node)
                                (== (load i64 cp 32) watcher_lid)
                                (== (load i64 cp 40) ref))
                         (progn (set! dup 1) (break))))

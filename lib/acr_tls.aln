@@ -14,7 +14,8 @@
     ecdsa-p256-verify rsa-pss-sha256-verify rsa-pkcs1-sha256-verify
     acr-tls-hostname-match acr-tls-parse-pem acr-tls-load-system-ca
     acr-tls-self-signed-cert acr-tls-cert-pubkey
-    acr-tls-connect acr-tls-connect-pinned acr-tls-connect-ca acr-tls-accept acr-tls-read acr-tls-write acr-tls-close
+    acr-tls-connect acr-tls-connect-pinned acr-tls-connect-ca acr-tls-accept acr-tls-accept-fd
+    acr-tls-read acr-tls-write acr-tls-close
     acr-https-start acr-https-port acr-https-stop
     acr-https-get acr-https-get-pinned acr-https-get-ca
     acr-https-request acr-https-request-pinned acr-https-request-ca)
@@ -2353,6 +2354,12 @@
   (def acr-tls-accept ((lfd i64) (cert-der str) (priv-seed str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
     (let ((fd (acr-tcp-accept lfd timeout-ms)))
       (if (null fd) nil (tls-server-hs fd cert-der priv-seed timeout-ms))))
+
+  ;; Run the TLS 1.3 server handshake on an already-accepted TCP handle, so a server can accept in one
+  ;; actor and handshake in per-connection actors (one silent peer never stalls the accept loop).
+  ;; Returns the connection, or nil after closing fd when the handshake fails or times out.
+  (def acr-tls-accept-fd ((fd i64) (cert-der str) (priv-seed str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
+    (tls-server-hs fd cert-der priv-seed timeout-ms))
 
   ;; Reassemble and validate ClientHello before deriving keys or writing the server flight.
   (def- tls-server-hs ((fd i64) (cert-der str) (seed str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)

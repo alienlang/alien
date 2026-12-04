@@ -458,7 +458,8 @@
                        (parse-headers-loop raw next-pos n (put acc k v) dups ndups strict))))))))))))
 
   ;; Recognizes the dominant two-header keep-alive request shape while validating its only dynamic
-  ;; field. Returns canonical header keys/values without generic map growth or lowercase allocations.
+  ;; field. Returns canonical header keys/values without generic map growth or lowercase allocations;
+  ;; any Host value the generic path would trim or reject falls back to it (nil).
   (def- parse-common-request-headers ((raw str) (pos i64) (n i64)) -> (? (map str str))
     (let ((host-eol (string-find raw "\r\n" pos)))
       (if (or (fx< host-eol (fx+ pos 6))
@@ -468,10 +469,37 @@
                (conn-len 22))
           (if (and (fx= n (fx+ conn-pos conn-len))
                    (string-eq-at raw conn-pos "Connection: keep-alive")
-                   (no-ctl-loop raw (fx+ pos 6) host-eol))
+                   (host-value-loop raw (fx+ pos 6) host-eol))
             (map "host" (sub raw (fx+ pos 6) host-eol)
                  "connection" "keep-alive")
             nil)))))
+
+  ;; Returns t if byte b may appear in a Host field value: RFC 3986 uri-host (reg-name, IP-literal,
+  ;; IPv4) characters and the ":" before a port. Whitespace, CTLs, "/", "?", "#", and "@" never may.
+  (def- host-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126) (fx= b 37)
+        (fx= b 33) (fx= b 36) (fx= b 38) (fx= b 39) (fx= b 40) (fx= b 41)
+        (fx= b 42) (fx= b 43) (fx= b 44) (fx= b 59) (fx= b 61)
+        (fx= b 58) (fx= b 91) (fx= b 93)))
+
+  ;; Returns t if every byte of s[i..n) is a Host value byte (an empty value is valid, RFC 9112 3.2).
+  (def- host-value-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((host-byte-p (char-code-at s i)) (host-value-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Enforces RFC 9112 3.2 on a parsed request head: an HTTP/1.1 request carries exactly one Host field
+  ;; and any Host value is a uri-host[:port]. Repeated Host lines arrive merged as "a, b" and fail on the
+  ;; space, so routing, logging, and virtual hosting can never see two different authorities.
+  (def- request-host-ok-p ((version str) (headers (map str str))) -> bool
+    (if (has headers "host")
+      (let ((h (get headers "host")))
+        (host-value-loop h 0 (len h)))
+      (equal version "HTTP/1.0")))
 
   ;; Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
   (def- intern-method ((raw str) (lo i64) (hi i64)) -> str
@@ -1279,6 +1307,8 @@
              (vec 'bad-request (at rl 1) nil ""))
             ((null headers)
              (vec 'bad-request "invalid header field" nil ""))
+            ((not (request-host-ok-p (at rl 4) headers))
+             (vec 'bad-request "missing, repeated or invalid host" nil ""))
             (t
              (let* ((method (at rl 1))
                     (path (at rl 2))
@@ -1293,6 +1323,10 @@
                (cond
                  ((and has-te has-cl)
                   (vec 'bad-request "conflicting transfer-encoding and content-length" nil ""))
+                 ;; RFC 9112 6.1: Transfer-Encoding in an HTTP/1.0 message is faulty framing (a 1.0
+                 ;; intermediary reads no body), so decoding it and keeping the connection would smuggle.
+                 ((and has-te (equal version "HTTP/1.0"))
+                  (vec 'bad-request "transfer-encoding in an HTTP/1.0 request" nil ""))
                  (has-te
                   (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
                     (vec 'bad-request "unsupported transfer-encoding" nil "")
@@ -1552,6 +1586,8 @@
               (vec 'bad-request (at rl 1) nil "" c1))
              ((null headers)
               (vec 'bad-request "invalid header field" nil "" c1))
+             ((not (request-host-ok-p (at rl 4) headers))
+              (vec 'bad-request "missing, repeated or invalid host" nil "" c1))
              (t
               (let* ((method (at rl 1))
                      (path (at rl 2))
@@ -1564,6 +1600,8 @@
                 (cond
                   ((and has-te has-cl)
                    (vec 'bad-request "conflicting transfer-encoding and content-length" nil "" c1))
+                  ((and has-te (equal version "HTTP/1.0"))
+                   (vec 'bad-request "transfer-encoding in an HTTP/1.0 request" nil "" c1))
                   (has-te
                    (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
                      (vec 'bad-request "unsupported transfer-encoding" nil "" c1)
@@ -1642,17 +1680,25 @@
               (t
                (tls-write-http-response c1 (acr-http-text 500 "Invalid Handler Response") nil nil))))))))
 
-  ;; Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
-  (def- (https-conn-actor v w) ((conn tls/TLSConnection) (handler (fn ((map sym v)) (map sym w)))
-                                (cfg (map sym i64)) (reaper pid)) -> sym (!io !actors !dyn)
-    (let ((final-conn (https-conn-serve-loop conn "" handler cfg (get cfg ':max-keep-alive-requests) reaper)))
-      (if (not (null final-conn))
-        (tls/acr-tls-close final-conn)
-        nil)
-      (send reaper (list 'closed (self)))
-      'ok))
+  ;; Per-connection green actor for HTTPS: runs the TLS 1.3 server handshake on its accepted TCP handle
+  ;; (so a silent or slow peer stalls only itself, never the accept loop), then serves keep-alive
+  ;; requests, sends close_notify, and notifies the reaper. A failed handshake has already closed cfd.
+  (def- (https-conn-actor v w) ((cfd i64) (cert-der str) (priv-seed str) (hs-tmo i64)
+                                (handler (fn ((map sym v)) (map sym w)))
+                                (cfg (map sym i64)) (reaper pid)) -> sym (!io !fs-ro !actors !dyn)
+    (let ((conn (tls/acr-tls-accept-fd cfd cert-der priv-seed hs-tmo)))
+      (if (null conn)
+        (progn
+          (send reaper (list 'closed (self)))
+          'handshake-failed)
+        (let ((final-conn (https-conn-serve-loop conn "" handler cfg (get cfg ':max-keep-alive-requests) reaper)))
+          (if (not (null final-conn))
+            (tls/acr-tls-close final-conn)
+            nil)
+          (send reaper (list 'closed (self)))
+          'ok))))
 
-  ;; Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late TLS sockets raw.
+  ;; Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late accepted sockets.
   (def- https-reaper-await-downs ((active (map pid i64)) (deadline-ns i64)) -> bool (!io !actors)
     (if (fx= (len active) 0)
       t
@@ -1669,32 +1715,33 @@
                      (https-reaper-await-downs
                        (if (and (pidp cpid) (has active cpid)) (del active cpid) active)
                        deadline-ns)))
-                  ((and (pairp msg) (eq (car msg) 'accept-tls))
-                   (net/acr-tcp-close (tls-conn-fd (nth 1 msg)))
+                  ((and (pairp msg) (eq (car msg) 'accept-raw))
+                   (net/acr-tcp-close (nth 1 msg))
                    (https-reaper-await-downs active deadline-ns))
                   (t
                    (https-reaper-await-downs active deadline-ns))))))))))
 
   ;; Connection spawner & crash-cleanup reaper for HTTPS connections.
-  ;; Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
+  ;; Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce;
+  ;; each accepted socket is tracked from before its handshake, so stop and crashes also reap handshaking peers.
   (def- (https-reaper-loop v w) ((handler (fn ((map sym v)) (map sym w))) (cfg (map sym i64))
-                                (reaper-self pid) (active (map pid i64))) -> sym (!io !actors !dyn)
+                                (cert-der str) (priv-seed str) (hs-tmo i64)
+                                (reaper-self pid) (active (map pid i64))) -> sym (!io !fs-ro !actors !dyn)
     (let ((msg (recv)))
       (cond
-        ((and (pairp msg) (eq (car msg) 'accept-tls))
-         (let* ((conn (nth 1 msg))
-                (cfd (tls-conn-fd conn))
-                (cpid (spawn (lambda () (https-conn-actor conn handler cfg reaper-self)) nil)))
+        ((and (pairp msg) (eq (car msg) 'accept-raw))
+         (let* ((cfd (nth 1 msg))
+                (cpid (spawn (lambda () (https-conn-actor cfd cert-der priv-seed hs-tmo handler cfg reaper-self)) nil)))
            (monitor cpid)
-           (https-reaper-loop handler cfg reaper-self (put active cpid cfd))))
+           (https-reaper-loop handler cfg cert-der priv-seed hs-tmo reaper-self (put active cpid cfd))))
         ((and (pairp msg) (eq (car msg) 'track-writer))
          (let ((wpid (nth 1 msg)))
            (monitor wpid)
-           (https-reaper-loop handler cfg reaper-self (put active wpid -1))))
+           (https-reaper-loop handler cfg cert-der priv-seed hs-tmo reaper-self (put active wpid -1))))
         ((and (pairp msg) (eq (car msg) 'closed))
          (let* ((cpid (nth 1 msg))
                 (next-active (if (has active cpid) (del active cpid) active)))
-           (https-reaper-loop handler cfg reaper-self next-active)))
+           (https-reaper-loop handler cfg cert-der priv-seed hs-tmo reaper-self next-active)))
         ((and (pairp msg) (eq (car msg) 'down))
          (let ((cpid (nth 1 msg))
                (reason (nth 2 msg)))
@@ -1703,24 +1750,24 @@
                (if (and (not (eq reason 'normal)) (fx>= cfd 0))
                  (net/acr-tcp-close cfd)
                  nil)
-               (https-reaper-loop handler cfg reaper-self (del active cpid)))
-             (https-reaper-loop handler cfg reaper-self active))))
+               (https-reaper-loop handler cfg cert-der priv-seed hs-tmo reaper-self (del active cpid)))
+             (https-reaper-loop handler cfg cert-der priv-seed hs-tmo reaper-self active))))
         ((and (pairp msg) (eq (car msg) 'stop))
          (reaper-kill-all active (map-keys active))
          (https-reaper-await-downs active (+ (sys-time-ns) 2000000000))
          (send (nth 1 msg) (list 'reaper-stopped reaper-self))
          'stopped)
         (t
-         (https-reaper-loop handler cfg reaper-self active)))))
+         (https-reaper-loop handler cfg cert-der priv-seed hs-tmo reaper-self active)))))
 
-  ;; Supervised TLS 1.3 accept loop forwarding each authenticated TLSConnection to the HTTPS reaper.
-  (def- https-accept-loop-actor ((lfd i64) (cert-der str) (priv-seed str) (reaper pid) (hs-tmo i64))
-                                -> sym (!io !fs-ro !actors)
-    (let ((conn (tls/acr-tls-accept lfd cert-der priv-seed hs-tmo)))
-      (if (not (null conn))
-        (send reaper (list 'accept-tls conn))
+  ;; Supervised TCP accept loop forwarding each accepted socket to the HTTPS reaper. The TLS handshake
+  ;; runs in the per-connection actor, so a peer that never sends its ClientHello cannot block accepts.
+  (def- https-accept-loop-actor ((lfd i64) (reaper pid) (poll-ms i64)) -> sym (!io !actors)
+    (let ((cfd (net/acr-tcp-accept-opt lfd poll-ms)))
+      (if (not (null cfd))
+        (send reaper (list 'accept-raw cfd))
         nil)
-      (https-accept-loop-actor lfd cert-der priv-seed reaper hs-tmo)))
+      (https-accept-loop-actor lfd reaper poll-ms)))
 
   ;; Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
   (def- (https-start-impl u v w x) ((port i64) (handler (fn ((map sym v)) (map sym w)))
@@ -1738,9 +1785,10 @@
                          ':max-body-bytes (opt-i64 opts ':max-body-bytes 16777216)
                          ':max-keep-alive-requests (opt-i64 opts ':max-keep-alive-requests 1000)))
                (hs-tmo (opt-i64 opts ':handshake-timeout-ms rd-tmo))
-               (reaper (spawn (lambda () (https-reaper-loop handler cfg (self) (map))) nil))
+               (poll-ms (opt-i64 opts ':accept-poll-ms 200))
+               (reaper (spawn (lambda () (https-reaper-loop handler cfg cert-der priv-seed hs-tmo (self) (map))) nil))
                (specs (list (list 'https-listener https-accept-loop-actor
-                                  (list lfd cert-der priv-seed reaper hs-tmo))))
+                                  (list lfd reaper poll-ms))))
                (sup-pid (sup/start-supervisor-opts 'one-for-one specs 100 60))
                (_ready (recv-match
                          ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
