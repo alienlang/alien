@@ -534,8 +534,11 @@
     -> ten/Tensor
     (let* ((_ (validate-llama-cfg cfg))
            (ids (normalize-token-ids token-ids))
-           (tlen (nth-i64 (ten/tensor-shape ids) 1)))
+           (ish (ten/tensor-shape ids))
+           (b (nth-i64 ish 0))
+           (tlen (nth-i64 ish 1)))
       (cond
+        ((fx<= b 0) (error "llama-forward: batch size must be positive"))
         ((fx<= tlen 0) (error "llama-forward: sequence length must be positive"))
         ((fx> tlen (llamaconfig-max-seq-len cfg))
          (error "llama-forward: sequence length exceeds max-seq-len"))
@@ -578,6 +581,7 @@
            (tlen (nth-i64 ish 1))
            (max-seq (llamaconfig-max-seq-len cfg)))
       (cond
+        ((fx<= b 0) (error "llama-prefill: batch size must be positive"))
         ((fx<= tlen 0) (error "llama-prefill: sequence length must be positive"))
         ((fx> tlen max-seq)
          (error "llama-prefill: sequence length exceeds max-seq-len"))
@@ -758,12 +762,16 @@
   (def llama-logits-argmax ((logits ten/Tensor)) -> i64
     (let* ((sh (ten/tensor-shape logits))
            (r (ten/tensor-rank logits)))
-      (if (or (not (fx= r 3)) (not (fx= (nth-i64 sh 0) 1)))
-        (error "llama-logits-argmax: logits must have shape (1, T, V)")
-        (let* ((tlen (nth-i64 sh 1))
-               (last-slice (ten/t-slice logits 1 (fx- tlen 1) tlen))
-               (vals (ten/tensor-to-list last-slice)))
-          (argmax-f64-loop (cdr vals) 1 0 (car vals))))))
+      (cond
+        ((or (not (fx= r 3)) (not (fx= (nth-i64 sh 0) 1)))
+         (error "llama-logits-argmax: logits must have shape (1, T, V)"))
+        ((or (fx<= (nth-i64 sh 1) 0) (fx<= (nth-i64 sh 2) 0))
+         (error "llama-logits-argmax: logits must have positive sequence length and vocab size"))
+        (t
+         (let* ((tlen (nth-i64 sh 1))
+                (last-slice (ten/t-slice logits 1 (fx- tlen 1) tlen))
+                (vals (ten/tensor-to-list last-slice)))
+           (argmax-f64-loop (cdr vals) 1 0 (car vals)))))))
 
   ;; Iteratively runs greedy KV-cached decode steps for rem remaining tokens.
   (def- generate-loop ((cfg LlamaConfig) (params (map str ten/Tensor))
