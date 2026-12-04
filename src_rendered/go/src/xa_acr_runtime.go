@@ -6675,7 +6675,11 @@ func xaAcrRtAbiRoutines() any {
 						},
 						[]any{
 							alSym("if"),
-							[]any{alSym("!="), alSym("dst_node"), alSym("my_node")},
+							[]any{
+								alSym("and"),
+								[]any{alSym("!="), alSym("dst_node"), alSym("my_node")},
+								[]any{alSym("!="), alSym("dst_node"), 0},
+							},
 							[]any{
 								alSym("tailcall"),
 								"rt_acr_node_send_remote",
@@ -7150,7 +7154,11 @@ func xaAcrRtAbiRoutines() any {
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym("=="), alSym("dst_node"), alSym("my_node")},
+						[]any{
+							alSym("or"),
+							[]any{alSym("=="), alSym("dst_node"), alSym("my_node")},
+							[]any{alSym("=="), alSym("dst_node"), 0},
+						},
 						[]any{
 							alSym("progn"),
 							[]any{

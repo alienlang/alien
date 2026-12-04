@@ -452,8 +452,7 @@ fn xa_acr_c_show_selftest(res: Val) -> Val {
 }
 
 /// True when the quad right after (label lbl) in normalized .data xs holds exactly v.
-// local
-fn xa_acr_c_quad_after_p(xs: Val, lbl: Val, v: Val) -> Val {
+pub fn xa_acr_c_quad_after_p(xs: Val, lbl: Val, v: Val) -> Val {
     if (xs.is_none() || tail(xs).is_none()) {
         None
     } else if ((head(head(xs)) == 0) && (nth(1, head(xs)) == lbl)) {

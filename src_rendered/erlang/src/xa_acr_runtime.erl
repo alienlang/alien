@@ -3247,7 +3247,11 @@ xa_acr_rt_abi_routines() ->
                             [dst_local, i64, ['and', raw_pid, 4294967295]],
                             [my_node, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_node_id"]], 0]]
                         ],
-                        ['if', ['!=', dst_node, my_node], [tailcall, "rt_acr_node_send_remote", raw_pid, dst_node, msg]],
+                        [
+                            'if',
+                            ['and', ['!=', dst_node, my_node], ['!=', dst_node, 0]],
+                            [tailcall, "rt_acr_node_send_remote", raw_pid, dst_node, msg]
+                        ],
                         [
                             'let*',
                             [
@@ -3501,7 +3505,7 @@ xa_acr_rt_abi_routines() ->
                     ],
                     [
                         'if',
-                        ['==', dst_node, my_node],
+                        ['or', ['==', dst_node, my_node], ['==', dst_node, 0]],
                         [
                             progn,
                             [

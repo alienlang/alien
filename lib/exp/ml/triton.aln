@@ -1,9 +1,10 @@
 ;;; lib/exp/ml/triton.aln -- Pure Certifying Triton-Like Tile-Level GPU DSL & Auto-Optimizing Compiler.
 ;;;
 ;;; 100% pure (--caps none). Provides:
-;;;   - High-level Triton-style Tile IR & staged hygienic (deftile ...) macro
-;;;   - TileOptConfig & TileOptReport structs
-;;;   - 5 pure automatic GPU optimization passes:
+;;;   - Four specialized kernel families and a generic 1D elementwise subset of Tile IR.
+;;;   - (deftile name (params...) body...) or (deftile name ((params...) :meta (NAMES...)) body...).
+;;;     Call (name nil) for the TileSpec or (name cfg) for a verified kernel and pass report.
+;;;   - TileOptConfig and TileOptReport structs. Lowering applies the passes supported by the family:
 ;;;       Pass 1: Coalesced lane mapping & masked load/store lowering
 ;;;       Pass 2: Automatic shared-memory bank-conflict elimination (swizzle / +1-padding)
 ;;;       Pass 3: Automatic cp.async 2-stage double-buffered software pipelining
@@ -1954,10 +1955,11 @@
              (error (cat who ": params and :meta must be proper lists"))))))
       (t (list sig nil))))
 
-  ;; Defines a tile-level GPU kernel via Triton-style syntax:
-  ;;   (deftile name ((params...) :meta (BLOCK_M BLOCK_N ...)) body...)
-  ;; Calling (name nil) returns its TileSpec; calling (name cfg) compiles, optimizes,
-  ;; and verifies it, returning (ok (list GirKernel TileOptReport)).
+  ;; Defines a tile-level GPU kernel as (deftile name (params...) body...) or with
+  ;; ((params...) :meta (NAMES...)) to record symbolic names; config fields supply the sizes.
+  ;; Calling (name nil) returns its TileSpec; (name cfg) returns (ok (list GirKernel TileOptReport)) or (err . message).
+  ;; Specialized families lower known templates. Generic 1D lowering uses implicit linear indexing and an automatic
+  ;; bound from the first i32 parameter. It does not evaluate index operands or custom :mask expressions.
   (defmacro deftile (name sig &rest body)
     (let* ((_n (if (dt-valid-ident-p name)
                  t
@@ -2221,9 +2223,8 @@
                     (err (cat tag " on " nm ": max-diff " (str md) " exceeds tol " (str tol))))
                    (t (compare-out-maps-loop (cdr names) m1 m2 tol md ep tag)))))))))))
 
-  ;; Compiles both unoptimized reference (num-stages=1, swizzle-pad=0, use-mma=nil) and
-  ;; auto-optimized opt-cfg, verifies both with gpu_verify, runs simt_sim on both, runs
-  ;; ptx_emit -> ptx_parse -> ptx_interp on opt, and certifies exact numerical equivalence.
+  ;; Compare named output buffers on the supplied launch. Reference versus optimized uses ref-opt-tol;
+  ;; optimized SIMT versus interpreted PTX must match bit for bit. This validates the given inputs, not all inputs.
   (def verify-tile-opt-equiv ((spec TileSpec) (opt-cfg TileOptConfig) (grid (list i64))
                               (args (list any)) (out-names (list str))
                               (ref-opt-tol f64) (arch sym) (max-steps i64)) -> (pair sym any)

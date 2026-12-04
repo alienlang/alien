@@ -316,7 +316,7 @@
   (print (if (stringp res) res (str res))))
 
 ;; True when the quad right after (label lbl) in normalized .data xs holds exactly v.
-(def- xa-acr-c-quad-after-p (xs lbl v)
+(def xa-acr-c-quad-after-p (xs lbl v)
   (cond
     ((or (null xs) (null (cdr xs))) nil)
     ((and (equal (car (car xs)) 0) (equal (nth 1 (car xs)) lbl))

@@ -274,7 +274,7 @@ xa_acr_links_routines() ->
                     ],
                     [
                         'if',
-                        ['==', dst_node, my_node],
+                        ['or', ['==', dst_node, my_node], ['==', dst_node, 0]],
                         [
                             'let',
                             [[target, i64, [call, "rt_acr_tbl_lookup", dst_local]]],
@@ -388,7 +388,7 @@ xa_acr_links_routines() ->
                     ],
                     [
                         'if',
-                        ['==', dst_node, my_node],
+                        ['or', ['==', dst_node, my_node], ['==', dst_node, 0]],
                         [
                             'let',
                             [[target, i64, [call, "rt_acr_tbl_lookup", dst_local]]],
@@ -481,7 +481,7 @@ xa_acr_links_routines() ->
                     [
                         'let',
                         [[self_act, i64, [call, "rt_acr_current_actor"]]],
-                        ['if', ['!=', dst_node, my_node], [ret, [true]]],
+                        ['if', ['and', ['!=', dst_node, my_node], ['!=', dst_node, 0]], [ret, [true]]],
                         [
                             'let',
                             [[target, i64, [call, "rt_acr_tbl_lookup", dst_local]]],

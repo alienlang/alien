@@ -157,6 +157,7 @@
     (data "rt_d_w2p_msg_nc_sh" "string" "node-connect: truncated handshake greeting (listener closed the connection or timed out mid-greeting; not an Alien node?)\n")
     (data "rt_d_w2p_msg_nc_rst" "string" "node-connect: network error while reading the listener's handshake greeting (connection reset)\n")
     (data "rt_d_w2p_msg_auth" "string" "node-connect: peer failed ALIEN_NODE_COOKIE authentication (wrong cookie, not an Alien node, or handshake timeout)\n")
+    (data "rt_d_w2p_msg_id0" "string" "node-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n")
     (data "rt_d_w2p_msg_xfer_big" "string" "Task value too large to transfer between threads (over 512 MiB)\n")
     (data "rt_d_w2p_msg_xfer_cell" "string" "Task value holds a mutable cell and cannot be transferred between threads\n")
     (data "rt_d_w2p_msg_xfer_bad" "string" "Task value has a corrupt object header\n")
@@ -1585,9 +1586,14 @@
                 (call-void "rt_w2p_enc_hnode" est root (+ depth 1))
                 (ret)))
             (if (or (== sub 72) (== sub 216))
-              (let* ((raw_v i64 (load i64 (i64->ptr (- w 5)) 8))
+              (let* ((raw0 i64 (load i64 (i64->ptr (- w 5)) 8))
                      (op i64 (if (== sub 72) 8 11))
                      (ep ptr (i64->ptr est))
+                     ;; A remote TCP frame names a pid minted before node-listen (node-0 local alias) with this
+                     ;; node's id once it has one, so the receiver can route replies back here.
+                     (raw_v i64 (if (and (== sub 72) (== (load i64 ep 24) 1) (== (shr raw0 32) 0))
+                                  (or raw0 (shl (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0) 32))
+                                  raw0))
                      (m i64 (load i64 ep 0))
                      (u i64 (load i64 ep 8)))
                 (if (u<= (+ u 9) (load i64 ep 16))
@@ -2013,8 +2019,12 @@
           (if (or (== op 8) (== op 11))
             (progn
               (if (u> (+ cur 8) end) (ret (call "rt_w2p_dec_fail" cst)))
-              (let ((raw_v i64 (load i64 (i64->ptr cur) 0))
-                    (hdr i64 (if (== op 8) 4168 4312)))
+              (let* ((raw0 i64 (load i64 (i64->ptr cur) 0))
+                     (hdr i64 (if (== op 8) 4168 4312))
+                     ;; A node-0 pid in a remote frame came from a sender without a node id: decode it as the
+                     ;; unroutable node 4294967295 so it can never alias one of this node's local actors (stock and
+                     ;; --acr node-listen/node-connect both reserve 4294967295, so it is never this node or a peer).
+                     (raw_v i64 (if (and (== op 8) (!= is_rem 0) (== (shr raw0 32) 0)) (or raw0 -4294967296) raw0)))
                 (store i64 cp 0 (+ cur 8))
                 (let ((p i64 (call "rt_alloc" 16)))
                   (store i64 (i64->ptr p) 0 hdr)
@@ -5778,7 +5788,9 @@
           (let ((dst_node i64 (shr raw_pid 32))
                 (dst_local i64 (and raw_pid 4294967295))
                 (my_node i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0)))
-            (if (!= dst_node my_node)
+            ;; Node 0 is the local alias every pid minted before node-listen carries (node-listen/node-connect
+            ;; reserve it), so such pids stay local after this node takes its id, as under --acr.
+            (if (and (!= dst_node my_node) (!= dst_node 0))
               (tailcall "rt_w2p_send_remote" raw_pid dst_node msg))
             (let* ((mw i64 (val->i64 msg))
                    (is_fx b1 (== (and mw 7) 0))
@@ -5977,7 +5989,8 @@
                 (ok_s val (call "rt_b_string_to_symbol" (data "rt_d_w2p_sym_ok"))))
             (ret (call "rt_b_cons" ok_s mv_keep))))))
 
-    ;; monitor(pid) -> t, sends (down pid reason) on exit or immediately if dead/remote
+    ;; monitor(pid) -> t, sends (down pid reason) on exit or immediately if dead/remote. Node 0 is the local alias
+    ;; (as in rt_b_send), so a pid minted before node-listen still monitors the live local actor afterwards.
     (routine "rt_b_monitor" ((pid val)) -> (val)
       (call-void "rt_w1s_chk_cap" 32)
       (let ((wp i64 (val->i64 pid)))
@@ -5989,7 +6002,7 @@
                (dst_node i64 (shr raw_pid 32))
                (dst_local i64 (and raw_pid 4294967295))
                (my_node i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0)))
-          (if (== dst_node my_node)
+          (if (or (== dst_node my_node) (== dst_node 0))
             (let ((target i64 (call "rt_w2p_actor_lookup" dst_local)))
               (if (!= target 0)
                 (let ((mn i64 (call "rt_w2p_mon_alloc"))
@@ -6701,7 +6714,9 @@
                       (call "rt_w2p_hs_rel" cfd)
                       (sys-void close cfd))))))))))
 
-    ;; node-listen(node_id, port)
+    ;; node-listen(node_id, port). Node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (the
+    ;; unroutable node a remote node-0 pid decodes to) are reserved, exactly as under --acr: a listener with id
+    ;; 4294967295 would take replies to an anonymous peer's pids as its own local actors.
     (routine "rt_b_node_listen" ((node_id val) (port val)) -> (val)
       (call-void "rt_w1s_chk_cap" 8)
       (if (== (tc-load sandbox) 2)
@@ -6712,6 +6727,8 @@
           (progn (call-void "rt_err_not_num") (ret (nil))))
         (let ((ni i64 (sar wn 3))
               (pi i64 (sar wp 3)))
+          (if (or (== ni 0) (== ni 4294967295))
+            (progn (call-void "rt_fatal_str" (data "rt_d_w2p_msg_id0")) (ret (nil))))
           (if (or (< ni 0) (u> ni 4294967295) (< pi 0) (> pi 65535))
             (progn (call-void "rt_prim_oob") (ret (nil))))
           (let-mv ((ck_p i64) (ck_l i64)) (call "rt_w2p_cookie_get")
@@ -6759,7 +6776,8 @@
                                (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil))))))
                   (ret (true)))))))))
 
-    ;; node-connect(node_id, host, port)
+    ;; node-connect(node_id, host, port). Refuses the reserved node ids 0 and 4294967295 like node-listen, so no peer
+    ;; entry can ever route the local alias or an anonymous peer's (unroutable) pids to another node.
     (routine "rt_b_node_connect" ((node_id val) (host val) (port val)) -> (val)
       (call-void "rt_w1s_chk_cap" 8)
       (if (== (tc-load sandbox) 2)
@@ -6773,6 +6791,8 @@
           (progn (call-void "rt_err_not_str") (ret (nil))))
         (let ((ni i64 (sar wn 3))
               (pi i64 (sar wp 3)))
+          (if (or (== ni 0) (== ni 4294967295))
+            (progn (call-void "rt_fatal_str" (data "rt_d_w2p_msg_id0")) (ret (nil))))
           (if (or (< ni 0) (u> ni 4294967295) (< pi 1) (> pi 65535))
             (progn (call-void "rt_prim_oob") (ret (nil))))
           (let-mv ((ck_p i64) (ck_l i64)) (call "rt_w2p_cookie_get")

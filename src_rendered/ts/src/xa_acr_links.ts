@@ -344,7 +344,7 @@ export function xaAcrLinksRoutines(): unknown {
           ],
           [
             sym("if"),
-            [sym("=="), sym("dst_node"), sym("my_node")],
+            [sym("or"), [sym("=="), sym("dst_node"), sym("my_node")], [sym("=="), sym("dst_node"), 0n]],
             [
               sym("let"),
               [[sym("target"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
@@ -514,7 +514,7 @@ export function xaAcrLinksRoutines(): unknown {
           ],
           [
             sym("if"),
-            [sym("=="), sym("dst_node"), sym("my_node")],
+            [sym("or"), [sym("=="), sym("dst_node"), sym("my_node")], [sym("=="), sym("dst_node"), 0n]],
             [
               sym("let"),
               [[sym("target"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
@@ -669,7 +669,11 @@ export function xaAcrLinksRoutines(): unknown {
           [
             sym("let"),
             [[sym("self_act"), sym("i64"), [sym("call"), "rt_acr_current_actor"]]],
-            [sym("if"), [sym("!="), sym("dst_node"), sym("my_node")], [sym("ret"), [sym("true")]]],
+            [
+              sym("if"),
+              [sym("and"), [sym("!="), sym("dst_node"), sym("my_node")], [sym("!="), sym("dst_node"), 0n]],
+              [sym("ret"), [sym("true")]]
+            ],
             [
               sym("let"),
               [[sym("target"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],

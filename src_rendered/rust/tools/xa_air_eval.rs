@@ -1649,8 +1649,9 @@ pub fn xaire_reify_mem_val(v: Val, mem: XaaeMemMap) -> Val {
     xaire_reify_mem_loop(sym("enter"), v, None, mem)
 }
 
-/// Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href or an arena wrapper through
-/// pairs, vectors or maps; such keys need a canonical form because host `equal` would compare their addresses/generations.
+/// Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href, arena wrapper, or
+/// internal map-entry box (xaire-mkv / nanreg) through pairs, vectors, structs or maps; such keys need a canonical form
+/// because host `equal` would compare their addresses, generations, or internal wrapper boxes.
 pub fn xaire_key_canon_loop(wl: XaaeAnyList, top: bool) -> bool {
     if wl.is_none() {
         None
@@ -1665,6 +1666,10 @@ pub fn xaire_key_canon_loop(wl: XaaeAnyList, top: bool) -> bool {
             } else {
                 true
             }
+        } else if al_truthy(xaire_tag_head_p(v, sym("xaire-struct"))) {
+            xaire_key_canon_loop(append(nth(2, v), rem), None)
+        } else if (al_truthy(xaire_mkv_p(v)) || al_truthy(xaire_nanreg_key_p(v))) {
+            true
         } else if (pairp(v) && (!al_truthy(xaire_raw_p(v))) && (!al_truthy(xaire_special_val_p(v)))) {
             xaire_key_canon_loop(cons(head(v), cons(tail(v), rem)), None)
         } else if vecp(v) {

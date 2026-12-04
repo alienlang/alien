@@ -2419,8 +2419,7 @@ def xav_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, rsp:
             roff = al_wrap((al_wrap((be + off)) + 8))
             return (xav_vk_set(vk, dst, xav_frame_load_kind(roff, -40, rslots, xav_is_gc_slot_p(framed, nslots, roff))), rslots, xav_nfx_put(nfx, dst, (al_bool(al_num_eq((roff & 7), 0)) and al_eq(rslots.get(roff), sym("nfx")))))
         elif numberp(be):
-            ea = al_wrap((be + off))
-            return (xav_vk_set(vk, dst, (2 if ((not al_num_eq((ea & 7), 0)) or (ea > -8)) else 3)), rslots, xav_nfx_clr(nfx, dst))
+            return (xav_vk_set(vk, dst, 2), rslots, xav_nfx_clr(nfx, dst))
         else:
             return (xav_vk_set(vk, dst, 3), rslots, xav_nfx_clr(nfx, dst))
     elif al_equal(__xar_case_k, 3):
@@ -2627,11 +2626,11 @@ def xav_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, rsp:
         return (xav_vk_set(vk, d, (2 if (not (be is None)) else 3)), rslots, xav_nfx_clr(nfx, d))
     elif al_equal(__xar_case_k, 19):
         d = nth(1, ins)
-        return (xav_vk_set(vk, d, 3), rslots, xav_nfx_clr(nfx, d))
+        return (xav_vk_set(vk, d, (2 if (al_num_eq(d, 5) or (not al_truthy(framed))) else 3)), rslots, xav_nfx_clr(nfx, d))
     elif al_equal(__xar_case_k, 70):
         dst = nth(1, ins)
         off = nth(2, ins)
-        return (xav_vk_set(vk, dst, (1 if ((off >= 232) and (off <= 256)) else 3)), rslots, xav_nfx_clr(nfx, dst))
+        return (xav_vk_set(vk, dst, (2 if (not al_truthy(xav_tc_value_off_p(off))) else (1 if ((off >= 232) and (off <= 256)) else 3))), rslots, xav_nfx_clr(nfx, dst))
     elif al_equal(__xar_case_k, 76):
         d = nth(2, ins)
         s = nth(3, ins)
@@ -2648,9 +2647,9 @@ def xav_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, rsp:
         )
         return (xav_vk_set(xav_vk_set(vk, 0, k), 2, k), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
     elif al_equal(__xar_case_k, 104):
-        return (xav_vk_set(xav_vk_set(vk, 0, 3), 2, 3), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
+        return (xav_vk_set(xav_vk_set(vk, 0, 2), 2, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
     elif al_equal(__xar_case_k, 103):
-        return (xav_vk_set(xav_vk_set(xav_vk_set(xav_vk_set(vk, 0, 3), 1, 3), 2, 3), 3, 3), rslots, (nfx & 65520))
+        return (xav_vk_set(xav_vk_set(xav_vk_set(xav_vk_set(vk, 0, 2), 1, 2), 2, 2), 3, 2), rslots, (nfx & 65520))
     else:
         return (vk, rslots, nfx)
 
@@ -5506,14 +5505,14 @@ def xav_tc_value_off_p(off: int) -> bool:
 
 # True when an AIR MIR load leaves a word that is never an Alien value in its destination, which must then be raw (2)
 # rather than "any" (3), so it can neither enter a GC root nor serve as a header-untag base (R2-03): a frame header or
-# caller-frame word (the [rbp-8] slot count, saved rbp, return address, anything above, an unaligned frame word, an
-# rbp-relative load outside a frame or an rsp-relative one unaligned or overlapping [entry_rsp+0]), a frame slot still
-# marked 'uninit since `sub rsp` reserved it (`rc-frame` nil: outside running-count frames, where 'uninit only ever
-# means never written; a running-count frame also marks slots left unscanned across a GC call 'uninit, and the
-# compiler legitimately keeps fixnums there), a loaded heap-object header word (`aux1`: provenance after the load), or
-# a thread-context word outside xav-tc-value-off-p, the TC base gs:[0] and unaligned offsets included. Covers mov-rm
-# (2), mov-rgs (70), SIB loads (44) and lock xadd / xchg / cmpxchg (72..74) on the frame. A load through any other raw
-# base stays "any": the backend addresses heap fields through raw `lea r, [obj + off - tag]` pointers.
+# caller-frame word (the [rbp-8] slot count, saved rbp, return address, anything above, an unaligned frame word, or any
+# unframed rbp/rsp/fp-copy stack load), a frame slot still marked 'uninit since `sub rsp` reserved it (`rc-frame` nil:
+# outside running-count frames, where 'uninit only ever means never written; a running-count frame also marks slots
+# left unscanned across a GC call 'uninit, and the compiler legitimately keeps fixnums there), a loaded heap-object
+# header word (`aux1`: provenance after the load), or a thread-context word outside xav-tc-value-off-p, the TC base
+# gs:[0] and unaligned offsets included. Covers mov-rm (2), mov-rgs (70), SIB loads (44) and lock xadd / xchg / cmpxchg
+# (72..74) on the frame. A load through any other raw base stays "any": the backend addresses heap fields through raw
+# `lea r, [obj + off - tag]` pointers.
 def xav_amir_raw_load_p(ins: list[Any], rsp: int, framed: bool, rc_frame: bool, rslots: XaiRslotsMap, aux1: int, fpm: XaiFpMap) -> bool:
     op = head(ins)
     if al_num_eq(op, 70):
@@ -5534,8 +5533,7 @@ def xav_amir_raw_load_p(ins: list[Any], rsp: int, framed: bool, rc_frame: bool, 
                 )
             )
         elif numberp(be):
-            ea = al_wrap((be + off))
-            return (al_bool((not al_num_eq((ea & 7), 0))) or al_bool((ea > -8)))
+            return True
         else:
             return xav_amir_hdr_has_p(aux1, nth(1, ins))
     elif al_num_eq(op, 44):
@@ -5740,8 +5738,7 @@ def xav_amir_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int,
             roff = al_wrap((al_wrap((be + off)) + 8))
             return (xav_vk_set(vk, dst, xav_frame_load_kind(roff, -16, rslots, xav_amir_is_gc_slot_p(framed, has_pushi, nslots, roff))), rslots, xav_nfx_put(nfx, dst, (al_bool(al_num_eq((roff & 7), 0)) and al_eq(rslots.get(roff), sym("nfx")))))
         elif numberp(be):
-            ea = al_wrap((be + off))
-            return (xav_vk_set(vk, dst, (2 if ((not al_num_eq((ea & 7), 0)) or (ea > -8)) else 3)), rslots, xav_nfx_clr(nfx, dst))
+            return (xav_vk_set(vk, dst, 2), rslots, xav_nfx_clr(nfx, dst))
         else:
             return (xav_vk_set(vk, dst, 3), rslots, xav_nfx_clr(nfx, dst))
     elif al_equal(__xar_case_k, 3):
@@ -5864,19 +5861,46 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
             al_num_eq(op, 72) or
             al_num_eq(op, 73) or
             al_num_eq(op, 74)) and
-        (al_num_eq(base, 5) or al_num_eq(base, 4)) and
+        al_truthy((
+            lambda be:
+                (
+                    (
+                        xav_amir_uninit_gc_read_p(rslots, al_wrap((al_wrap((be + disp)) + 8)), width, meta_ngc)
+                        if (meta_ngc > 0)
+                        else None
+                    )
+                    if numberp(be)
+                    else None
+                )
+        )(xav_fp_base_ea(base, rsp, framed, fpm)))):
+        return (None, st, (fn_name + "@" + str(idx) + ": read of a GC slot never written or left unscanned across a GC call"))
+    elif (al_truthy(xav_flag_p(flags, 1024)) and
+        al_truthy(framed) and
+        al_num_eq(op, 19) and
         (meta_ngc > 0) and
-        al_truthy(xav_amir_uninit_gc_read_p(rslots, rbp_off, width, meta_ngc))):
+        al_truthy(xav_amir_uninit_gc_read_p(rslots, al_wrap((rsp + 8)), 8, meta_ngc))):
         return (None, st, (fn_name + "@" + str(idx) + ": read of a GC slot never written or left unscanned across a GC call"))
     elif (al_truthy(xav_flag_p(flags, 1024)) and
         al_truthy(framed) and
         al_num_eq(op, 14) and
-        al_num_eq(nth(2, ins), 5) and
         (meta_ngc > 0) and
-        (nth(3, ins) <= -16) and
-        (nth(3, ins) >= al_wrap((-8 * al_wrap((meta_ngc + 1))))) and
-        (nth(3, ins) < gc_lo)):
-        return (None, st, (fn_name + "@" + str(idx) + ": address of GC slot [rbp" + str(nth(3, ins)) + "] escapes outside the counted window (nslots=" + str(nslots) + ")"))
+        al_truthy((
+            lambda be:
+                (
+                    (
+                        lambda loff:
+                            (
+                                al_bool((loff <= -16)) and
+                                (al_bool((loff >= al_wrap((-8 * al_wrap((meta_ngc + 1)))))) and al_bool((loff < gc_lo)))
+                            )
+                    )(al_wrap((al_wrap((be + nth(3, ins))) + 8)))
+                    if numberp(be)
+                    else None
+                )
+        )(xav_fp_base_ea(nth(2, ins), rsp, framed, fpm)))):
+        be = xav_fp_base_ea(nth(2, ins), rsp, framed, fpm)
+        loff = al_wrap((al_wrap((be + nth(3, ins))) + 8))
+        return (None, st, (fn_name + "@" + str(idx) + ": address of GC slot [rbp" + str(loff) + "] escapes outside the counted window (nslots=" + str(nslots) + ")"))
     elif (al_truthy(is_sib_wr) and (al_num_eq(base, 5) or al_num_eq(base, 4))):
         return (None, st, (fn_name + "@" + str(idx) + ": forbidden SIB store via " + xav_reg_name(base)))
     elif (al_truthy(is_bd) and (not al_truthy(framed)) and al_num_eq(base, 4) and (disp < 0)):
@@ -6147,9 +6171,18 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                     nfl = (xav_flag_clr(f4, 2623) if al_num_eq(r, 5) else xav_flag_clr(f4, 512))
                     nsoffs = ({} if al_num_eq(r, 5) else soffs1)
                     nrslots = (map_del(rslots, poff) if (al_truthy(framed) and (poff in rslots)) else rslots)
-                    pop_vk = (1 if al_eq(rtag, sym("nfx")) else (3 if al_eq(rtag, sym("uninit")) else (2 if (not (rtag is None)) else 3)))
-                    nnfx = xav_nfx_put(nfx, r, al_eq(rtag, sym("nfx")))
-                    return (True, xav_amir_mk_st(nrsp, nslots, nfl, am1, b1, xav_vk_set(vk, r, (2 if (al_eq(rtag, sym("uninit")) and (not al_truthy(xav_flag_p(f4, 1024)))) else pop_vk)), nrslots, nsoffs, aux1, nnfx, fpm1), None)
+                    pop_vk = (2 if (al_num_eq(r, 5) or (not al_truthy(framed))) else (2 if (poff > -16) else (1 if al_eq(rtag, sym("nfx")) else ((
+                        2
+                        if ((not al_truthy(xav_flag_p(f4, 1024))) or
+                            al_truthy(xav_amir_is_gc_slot_p(framed, has_pushi, nhi, poff)))
+                        else 3
+                    ) if al_eq(rtag, sym("uninit")) else (2 if (not (rtag is None)) else 3)))))
+                    nnfx = xav_nfx_put(nfx, r, (
+                        (al_bool((not al_num_eq(r, 5))) and (al_bool((poff <= -16)) and al_eq(rtag, sym("nfx"))))
+                        if al_truthy(framed)
+                        else None
+                    ))
+                    return (True, xav_amir_mk_st(nrsp, nslots, nfl, am1, b1, xav_vk_set(vk, r, pop_vk), nrslots, nsoffs, aux1, nnfx, fpm1), None)
             elif (al_num_eq(op, 1) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(2, ins), 4)):
                 return (True, xav_amir_mk_st(rsp, nslots, xav_flag_set(f4, 1), am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), None)
             elif (al_num_eq(op, 1) and al_num_eq(nth(1, ins), 4) and al_num_eq(nth(2, ins), 5)):
@@ -6866,18 +6899,79 @@ def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiIntListMap, imap: XaiInst
                 else:
                     return xav_amir_wl_loop(wl2, nb, bmap, imap, llist, l2b, is2, fn_name, meta_ngc, rt_tbls, code_lbls, has_jtbl_meta, jtbl_map, seen2, al_wrap((steps - 1)))
 
-# Check entry stack guard (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
-def xav_amir_has_guard_p(insts: list[Any]) -> bool:
+# Check entry stack guard covering `min-frame` bytes: fast 3-instruction `gs:[504]` guard for frames <= 4096 B,
+# or the 7-instruction frame-sized guard (or 4-instruction huge-frame trap) with verified size and skip target.
+def xav_amir_has_guard_p(insts: list[Any], min_frame) -> bool:
     if (insts is None):
         return None
     elif (pairp(tail(insts)) and
         pairp(tail(tail(insts))) and
         al_equal(head(insts), [70, 11, 504]) and
-        al_equal(nth(1, insts), [22, 4, 11]) and
-        al_equal(nth(2, insts), [5, "be", "rt_sb_stack_err"])):
+        (((min_frame <= 4096) and
+                al_equal(nth(1, insts), [22, 4, 11]) and
+                al_equal(nth(2, insts), [5, "be", "rt_sb_stack_err"])) or
+            (al_equal(nth(1, insts), [28, 11, 11]) and
+                pairp(nth(2, insts)) and
+                al_equal(head(nth(2, insts)), 5) and
+                al_equal(nth(1, nth(2, insts)), "e") and
+                pairp(tail(tail(tail(insts)))) and
+                al_truthy((
+                    lambda lok, r3:
+                        (
+                            True
+                            if (al_equal(head(r3), [7, "rt_sb_stack_err"]) and
+                                pairp(tail(r3)) and
+                                al_equal(nth(1, r3), [0, lok]))
+                            else (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                al_equal(nth(1, r3), [5, "b", "rt_sb_stack_err"]) and
+                                                                (
+                                                                    al_equal(nth(2, r3), [22, 4, 11]) and
+                                                                    (al_equal(nth(3, r3), [5, "be", "rt_sb_stack_err"]) and al_equal(nth(4, r3), [0, lok]))
+                                                                )
+                                                            )
+                                                            if al_truthy((
+                                                                lambda imm:
+                                                                    (
+                                                                        numberp(imm) and
+                                                                        (al_bool((not f64p(imm))) and (al_bool((imm > 4096)) and al_bool((imm >= min_frame))))
+                                                                    )
+                                                            )(nth(2, head(r3))))
+                                                            else None
+                                                        )
+                                                        if al_equal(nth(1, head(r3)), 11)
+                                                        else None
+                                                    )
+                                                    if al_equal(head(head(r3)), 11)
+                                                    else None
+                                                )
+                                                if pairp(head(r3))
+                                                else None
+                                            )
+                                            if pairp(tail(tail(tail(tail(r3)))))
+                                            else None
+                                        )
+                                        if pairp(tail(tail(tail(r3))))
+                                        else None
+                                    )
+                                    if pairp(tail(tail(r3)))
+                                    else None
+                                )
+                                if pairp(tail(r3))
+                                else None
+                            )
+                        )
+                )(nth(2, nth(2, insts)), tail(tail(tail(insts)))))))):
         return True
     else:
-        return xav_amir_has_guard_p(tail(insts))
+        return xav_amir_has_guard_p(tail(insts), min_frame)
 
 # Verify one AIR-lowered x86-64 MIR function entry: (fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])
 def xav_amir_verify_fn(fent, fn_entries: XaiStrSet, rt_tbls: list[Any], code_lbls: XaiStrSet):
@@ -6887,15 +6981,17 @@ def xav_amir_verify_fn(fent, fn_entries: XaiStrSet, rt_tbls: list[Any], code_lbl
     else:
         fn_name = str(nth(0, fent))
         meta_ngc = nth(1, fent)
+        tot_bytes = nth(2, fent)
         noguard_p = nth(3, fent)
         insts = nth(4, fent)
         has_jtbl_meta = al_bool(al_num_eq(flen, 6))
+        req_frame = ((tot_bytes + 16) if (numberp(tot_bytes) and (not f64p(tot_bytes)) and (tot_bytes > 0)) else 0)
         if ((insts is None) or
             (xav_list_len(insts) < 1) or
             (not pairp(head(insts))) or
             (not al_equal(head(head(insts)), 0))):
             return (None, (fn_name + ": AIR MIR function must start with (0 fn-lbl)"), 0)
-        elif ((noguard_p is None) and (not al_truthy(xav_amir_has_guard_p(insts)))):
+        elif ((noguard_p is None) and (not al_truthy(xav_amir_has_guard_p(insts, req_frame)))):
             return (None, (fn_name + ": missing entry stack guard (gs:[504])"), 0)
         else:
             local_lbls = xav_collect_labels_loop(insts, {})
@@ -7707,7 +7803,17 @@ def xav_air_negative_tests():
         xav_amir_neg("air-mir-neg-gcd-xchg-read-partial-uninit", "xfn_aneg119", 4, True, [0, "xfn_aneg119"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 1, 12345], [136, 5, -40, 1], [4, 1, 8], [73, 5, -40, 1], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-count-word-launder", "xfn_aneg120", 2, True, [0, "xfn_aneg120"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 2, 5, -8], [3, 5, -24, 2], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-uninit-gc-load-launder", "xfn_aneg121", 3, True, [0, "xfn_aneg121"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [20, 7], [12, 4, 64], [2, 2, 5, -32], [4, 0, 7], [3, 5, -32, 0], [3, 5, -24, 2], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
-        xav_amir_neg("air-mir-neg-uninit-gc-xchg-launder", "xfn_aneg122", 3, True, [0, "xfn_aneg122"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [20, 7], [12, 4, 64], [4, 1, 8], [73, 5, -32, 1], [4, 0, 7], [3, 5, -32, 0], [3, 5, -24, 1], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
+        xav_amir_neg("air-mir-neg-uninit-gc-xchg-launder", "xfn_aneg122", 3, True, [0, "xfn_aneg122"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [20, 7], [12, 4, 64], [4, 1, 8], [73, 5, -32, 1], [4, 0, 7], [3, 5, -32, 0], [3, 5, -24, 1], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-unframed-saved-rbp-launder", "xfn_aneg126", 2, True, [0, "xfn_aneg126"], [18, 5], [2, 10, 4, 0], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-unframed-stack-launder", "xfn_aneg127", 2, True, [0, "xfn_aneg127"], [12, 4, 16], [4, 1, 12345], [3, 4, 0, 1], [2, 10, 4, 0], [11, 4, 16], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-unframed-push-pop-raw", "xfn_aneg128", 2, True, [0, "xfn_aneg128"], [4, 1, 12345], [18, 1], [19, 2], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [3, 5, -24, 2], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-gcd-pop-uninit", "xfn_aneg129", 4, True, [0, "xfn_aneg129"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 8], [19, 2], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-gcd-lea-rsp-outside-window", "xfn_aneg130", 4, True, [0, "xfn_aneg130"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 0, 7], [3, 5, -40, 0], [14, 7, 4, 8], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-xgetbv-launder", "xfn_aneg131", 2, True, [0, "xfn_aneg131"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [104], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-cpuid-launder", "xfn_aneg132", 2, True, [0, "xfn_aneg132"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 0], [103], [3, 5, -24, 2], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-rdtsc-launder", "xfn_aneg133", 2, True, [0, "xfn_aneg133"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [68], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-pop-rbp-launder", "xfn_aneg134", 2, True, [0, "xfn_aneg134"], [18, 5], [1, 5, 4], [1, 4, 5], [19, 5], [1, 10, 5], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-unframed-caller-arg-launder", "xfn_aneg135", 2, True, [0, "xfn_aneg135"], [2, 10, 4, 8], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
     ]
 
 # Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
@@ -8035,6 +8141,46 @@ def xav_air_neg_expected() -> XaiStrPairList:
         cons(
             "air-mir-neg-uninit-gc-xchg-launder",
             "xfn_aneg122@12: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-unframed-saved-rbp-launder",
+            "xfn_aneg126@9: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-unframed-stack-launder",
+            "xfn_aneg127@13: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-unframed-push-pop-raw",
+            "xfn_aneg128@11: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-gcd-pop-uninit",
+            "xfn_aneg129@8: read of a GC slot never written or left unscanned"
+        ),
+        cons(
+            "air-mir-neg-gcd-lea-rsp-outside-window",
+            "xfn_aneg130@10: address of GC slot [rbp-40] escapes outside the counted window"
+        ),
+        cons(
+            "air-mir-neg-xgetbv-launder",
+            "xfn_aneg131@9: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-cpuid-launder",
+            "xfn_aneg132@10: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-rdtsc-launder",
+            "xfn_aneg133@9: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-pop-rbp-launder",
+            "xfn_aneg134@13: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-unframed-caller-arg-launder",
+            "xfn_aneg135@9: R1 violation: raw/uninit value live in GC-root slot"
         )
     ]
 

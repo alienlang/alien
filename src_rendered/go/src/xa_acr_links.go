@@ -451,7 +451,11 @@ func xaAcrLinksRoutines() any {
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym("=="), alSym("dst_node"), alSym("my_node")},
+						[]any{
+							alSym("or"),
+							[]any{alSym("=="), alSym("dst_node"), alSym("my_node")},
+							[]any{alSym("=="), alSym("dst_node"), 0},
+						},
 						[]any{
 							alSym("let"),
 							[]any{
@@ -692,7 +696,11 @@ func xaAcrLinksRoutines() any {
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym("=="), alSym("dst_node"), alSym("my_node")},
+						[]any{
+							alSym("or"),
+							[]any{alSym("=="), alSym("dst_node"), alSym("my_node")},
+							[]any{alSym("=="), alSym("dst_node"), 0},
+						},
 						[]any{
 							alSym("let"),
 							[]any{
@@ -913,7 +921,11 @@ func xaAcrLinksRoutines() any {
 						[]any{[]any{alSym("self_act"), alSym("i64"), []any{alSym("call"), "rt_acr_current_actor"}}},
 						[]any{
 							alSym("if"),
-							[]any{alSym("!="), alSym("dst_node"), alSym("my_node")},
+							[]any{
+								alSym("and"),
+								[]any{alSym("!="), alSym("dst_node"), alSym("my_node")},
+								[]any{alSym("!="), alSym("dst_node"), 0},
+							},
 							[]any{alSym("ret"), []any{alSym("true")}},
 						},
 						[]any{

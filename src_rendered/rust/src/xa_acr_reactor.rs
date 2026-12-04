@@ -6328,7 +6328,13 @@ fn xa_acr_reactor_node_data_forms() -> Val {
             sym("data"),
             "acr_d_node_msg_relisten",
             "string",
-            "node-listen: this process already listens as a node (repeat calls must pass the same node-id and port)\n"
+            "node-listen: this node is already listening (a repeat call needs the same node-id and port 0 or the bound port)\n"
+        ],
+        vec![
+            sym("data"),
+            "acr_d_node_msg_id0",
+            "string",
+            "node-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n"
         ],
         vec![sym("data"), "acr_d_node_magic", "raw", vec![65, 76, 78, 79, 68, 69, 48, 50]],
         vec![sym("data"), "acr_d_node_lbl_c", "raw", vec![65, 76, 78, 79, 68, 69, 45, 67]],
@@ -9104,6 +9110,15 @@ fn xa_acr_reactor_node_routines() -> Val {
                     ],
                     vec![
                         sym("if"),
+                        vec![sym("or"), vec![sym("=="), sym("ni"), 0], vec![sym("=="), sym("ni"), 4294967295]],
+                        vec![
+                            sym("progn"),
+                            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_node_msg_id0"]],
+                            vec![sym("ret"), vec![None]]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
                         vec![
                             sym("or"),
                             vec![sym("<"), sym("ni"), 0],
@@ -9129,23 +9144,27 @@ fn xa_acr_reactor_node_routines() -> Val {
                     ],
                     vec![
                         sym("let"),
-                        vec![vec![sym("baddr"), sym("i64"), vec![sym("call"), "rt_w2p_bind_addr"]]],
                         vec![
-                            sym("let"),
-                            vec![
-                                vec![
-                                    sym("claim_p"),
-                                    sym("ptr"),
-                                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_node_listen_claimed"]]
-                                ]
-                            ],
+                            vec![sym("baddr"), sym("i64"), vec![sym("call"), "rt_w2p_bind_addr"]],
+                            vec![sym("claim_a"), sym("i64"), vec![sym("sym-addr"), "acr_node_listen_claimed"]],
+                            vec![sym("wts_i"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 16]]],
+                            vec![sym("spins"), sym("i64"), 0]
+                        ],
+                        vec![sym("call-void"), "rt_w2p_enter_multicore"],
+                        vec![sym("call-void"), "rt_acr_ensure_sched"],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("wts_i")], 0, 0],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("wts_i")], 8, 100000],
+                        vec![
+                            sym("while"),
+                            vec![sym("=="), 1, 1],
                             vec![
                                 sym("let-mv"),
                                 vec![vec![sym("old_c"), sym("i64")], vec![sym("claimed_ok"), sym("b1")]],
-                                vec![sym("cas"), sym("i64"), sym("claim_p"), 0, 0, 1],
+                                vec![sym("cas"), sym("i64"), vec![sym("i64->ptr"), sym("claim_a")], 0, 0, 1],
+                                vec![sym("if"), sym("claimed_ok"), vec![sym("break")]],
                                 vec![
                                     sym("if"),
-                                    vec![sym("not"), sym("claimed_ok")],
+                                    vec![sym("=="), sym("old_c"), 2],
                                     vec![
                                         sym("let"),
                                         vec![
@@ -9164,9 +9183,8 @@ fn xa_acr_reactor_node_routines() -> Val {
                                             sym("if"),
                                             vec![
                                                 sym("and"),
-                                                vec![sym("=="), sym("old_c"), 2],
                                                 vec![sym("=="), sym("ni"), sym("cur_nid")],
-                                                vec![sym("=="), sym("pi"), sym("cur_port")]
+                                                vec![sym("or"), vec![sym("=="), sym("pi"), 0], vec![sym("=="), sym("pi"), sym("cur_port")]]
                                             ],
                                             vec![sym("ret"), vec![sym("true")]],
                                             vec![
@@ -9176,7 +9194,18 @@ fn xa_acr_reactor_node_routines() -> Val {
                                             ]
                                         ]
                                     ]
-                                ]
+                                ],
+                                vec![sym("set!"), sym("spins"), vec![sym("+"), sym("spins"), 1]],
+                                vec![
+                                    sym("if"),
+                                    vec![sym(">"), sym("spins"), 100000],
+                                    vec![
+                                        sym("progn"),
+                                        vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_node_msg_relisten"]],
+                                        vec![sym("ret"), vec![None]]
+                                    ]
+                                ],
+                                vec![sym("sys-void"), sym("nanosleep"), sym("wts_i"), 0]
                             ]
                         ],
                         vec![
@@ -9202,20 +9231,12 @@ fn xa_acr_reactor_node_routines() -> Val {
                                 ],
                                 vec![
                                     sym("progn"),
-                                    vec![
-                                        sym("store-rel"),
-                                        sym("i64"),
-                                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_node_listen_claimed"]],
-                                        0,
-                                        0
-                                    ],
+                                    vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("claim_a")], 0, 0],
                                     vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_node_msg_relisten"]],
                                     vec![sym("ret"), vec![None]]
                                 ]
                             ]
                         ],
-                        vec![sym("call-void"), "rt_w2p_enter_multicore"],
-                        vec![sym("call-void"), "rt_acr_ensure_sched"],
                         vec![
                             sym("let"),
                             vec![vec![sym("fd"), sym("i64"), vec![sym("sys"), sym("socket"), 2, 524289, 0]]],
@@ -9224,13 +9245,7 @@ fn xa_acr_reactor_node_routines() -> Val {
                                 vec![sym("<"), sym("fd"), 0],
                                 vec![
                                     sym("progn"),
-                                    vec![
-                                        sym("store-rel"),
-                                        sym("i64"),
-                                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_node_listen_claimed"]],
-                                        0,
-                                        0
-                                    ],
+                                    vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("claim_a")], 0, 0],
                                     vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_node_msg_net_err"]],
                                     vec![sym("ret"), vec![None]]
                                 ]
@@ -9239,7 +9254,10 @@ fn xa_acr_reactor_node_routines() -> Val {
                                 sym("let"),
                                 vec![
                                     vec![sym("one"), sym("ptr"), vec![sym("alloca"), 4]],
-                                    vec![sym("sa"), sym("ptr"), vec![sym("alloca"), 16]]
+                                    vec![sym("sa"), sym("ptr"), vec![sym("alloca"), 16]],
+                                    vec![sym("sa_out_i"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 16]]],
+                                    vec![sym("alen_i"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 8]]],
+                                    vec![sym("bport"), sym("i64"), sym("pi")]
                                 ],
                                 vec![sym("store"), sym("i32"), sym("one"), 0, vec![sym("trunc"), sym("i32"), 1]],
                                 vec![sym("sys-void"), sym("setsockopt"), sym("fd"), 1, 2, vec![sym("ptr->i64"), sym("one")], 4],
@@ -9260,13 +9278,7 @@ fn xa_acr_reactor_node_routines() -> Val {
                                     vec![
                                         sym("progn"),
                                         vec![sym("sys-void"), sym("close"), sym("fd")],
-                                        vec![
-                                            sym("store-rel"),
-                                            sym("i64"),
-                                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_node_listen_claimed"]],
-                                            0,
-                                            0
-                                        ],
+                                        vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("claim_a")], 0, 0],
                                         vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_node_msg_bind_err"]],
                                         vec![sym("ret"), vec![None]]
                                     ]
@@ -9277,15 +9289,46 @@ fn xa_acr_reactor_node_routines() -> Val {
                                     vec![
                                         sym("progn"),
                                         vec![sym("sys-void"), sym("close"), sym("fd")],
-                                        vec![
-                                            sym("store-rel"),
-                                            sym("i64"),
-                                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_node_listen_claimed"]],
-                                            0,
-                                            0
-                                        ],
+                                        vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("claim_a")], 0, 0],
                                         vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_node_msg_bind_err"]],
                                         vec![sym("ret"), vec![None]]
+                                    ]
+                                ],
+                                vec![sym("memset"), vec![sym("i64->ptr"), sym("sa_out_i")], vec![sym("trunc"), sym("i8"), 0], 16],
+                                vec![
+                                    sym("store"),
+                                    sym("i32"),
+                                    vec![sym("i64->ptr"), sym("alen_i")],
+                                    0,
+                                    vec![sym("trunc"), sym("i32"), 16]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym(">="),
+                                        vec![sym("call"), "rt_acr_sys_getsockname", sym("fd"), sym("sa_out_i"), sym("alen_i")],
+                                        0
+                                    ],
+                                    vec![
+                                        sym("set!"),
+                                        sym("bport"),
+                                        vec![
+                                            sym("or"),
+                                            vec![
+                                                sym("shl"),
+                                                vec![
+                                                    sym("zext"),
+                                                    sym("i64"),
+                                                    vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("sa_out_i")], 2]
+                                                ],
+                                                8
+                                            ],
+                                            vec![
+                                                sym("zext"),
+                                                sym("i64"),
+                                                vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("sa_out_i")], 3]
+                                            ]
+                                        ]
                                     ]
                                 ],
                                 vec![
@@ -9348,7 +9391,7 @@ fn xa_acr_reactor_node_routines() -> Val {
                                             sym("i64"),
                                             vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_listen_port"]],
                                             0,
-                                            sym("pi")
+                                            sym("bport")
                                         ],
                                         vec![
                                             sym("store-rel"),
@@ -9457,6 +9500,15 @@ fn xa_acr_reactor_node_routines() -> Val {
                     vec![
                         vec![sym("ni"), sym("i64"), vec![sym("sar"), sym("wn"), 3]],
                         vec![sym("pi"), sym("i64"), vec![sym("sar"), sym("wp"), 3]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("or"), vec![sym("=="), sym("ni"), 0], vec![sym("=="), sym("ni"), 4294967295]],
+                        vec![
+                            sym("progn"),
+                            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_node_msg_id0"]],
+                            vec![sym("ret"), vec![None]]
+                        ]
                     ],
                     vec![
                         sym("if"),

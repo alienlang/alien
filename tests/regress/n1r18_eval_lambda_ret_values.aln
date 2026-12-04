@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; MED-1 parity: lambdas with direct and aliased `-> (values ...)` return annotations stay valid across AOT and eval.
+(type PairRet (values i64 i64))
+
+;; Calls both direct and aliased multi-value typed lambdas and returns their paired results.
+(def main () -> (list i64)
+  (let ((f1 (lambda ((x i64)) -> (values i64 i64) (values x (+ x 1))))
+        (f2 (lambda ((x i64)) -> PairRet (values x (* x 2)))))
+    (bind (a b) (funcall f1 10)
+      (bind (c d) (funcall f2 21)
+        (list a b c d)))))

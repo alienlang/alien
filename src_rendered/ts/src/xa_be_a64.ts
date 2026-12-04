@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 972 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 982 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -16070,6 +16070,31 @@ export function xaBeA64EmitSbFuel(st: unknown): unknown {
 }
 
 /**
+ * Emit the `[x28 + 504]` entry stack guard; frames larger than 4 KiB add `frame-bytes` to the limit
+ * with unsigned-wrap trapping so a large `sub sp` cannot jump into or past a guard page.
+ */
+export function xaBeA64EmitStackGuard(frameBytes: unknown, st: unknown): unknown {
+  if ((frameBytes <= 4096n)) {
+    const __th_1 = st;
+    const __th_2 = xaBeA64Emit([sym("ldr-x"), 16n, 28n, 504n], __th_1);
+    const __th_3 = xaBeA64Emit([sym("cmp-sp"), 31n, 16n], __th_2);
+    return xaBeA64Emit([sym("bcond"), "ls", "rt_sb_stack_err"], __th_3);
+  } else {
+    const lr = xaBeA64NewLbl(".Lsg_", st);
+    const lok = head(lr);
+    const __th_1 = tail(lr);
+    const __th_2 = xaBeA64Emit([sym("ldr-x"), 16n, 28n, 504n], __th_1);
+    const __th_3 = xaBeA64Emit([sym("cbz"), 16n, lok], __th_2);
+    const __th_4 = xaBeA64EmitImm64(17n, frameBytes, __th_3);
+    const __th_5 = xaBeA64Emit([sym("adds-r"), 16n, 16n, 17n], __th_4);
+    const __th_6 = xaBeA64Emit([sym("bcond"), "cs", "rt_sb_stack_err"], __th_5);
+    const __th_7 = xaBeA64Emit([sym("cmp-sp"), 31n, 16n], __th_6);
+    const __th_8 = xaBeA64Emit([sym("bcond"), "ls", "rt_sb_stack_err"], __th_7);
+    return xaBeA64Emit([sym("lbl"), lok], __th_8);
+  }
+}
+
+/**
  * Emit AArch64 function prologue: entry label(s), `[x28 + 504]` stack guard, optional sandbox fuel check,
  * counted/uncounted/frameless `stp x29, x30` setup, `[x29 - 8]` GC header, callee saves, and profiler hook.
  */
@@ -16090,12 +16115,7 @@ export function xaBeA64EmitPrologueOpts(fnLbl: unknown, aliases: unknown, noguar
   const st1a = (
     al_truthy(noguardP)
       ? st0
-      : (() => {
-        const __th_1 = st0;
-        const __th_2 = xaBeA64Emit([sym("ldr-x"), 16n, 28n, 504n], __th_1);
-        const __th_3 = xaBeA64Emit([sym("cmp-sp"), 31n, 16n], __th_2);
-        return xaBeA64Emit([sym("bcond"), "ls", "rt_sb_stack_err"], __th_3);
-      })()
+      : xaBeA64EmitStackGuard((al_truthy(framelessP) ? 0n : al_wrap((totBelow + 16n))), st0)
   );
   const st1 = (al_truthy(sbP) ? xaBeA64EmitSbFuel(st1a) : st1a);
   if (al_truthy(framelessP)) {
@@ -25193,34 +25213,244 @@ export function xaBeA64ChkUpdateX16(ins: unknown, curX16: unknown): unknown {
   }
 }
 
+/** Compute `acc * 2^k` tail-recursively using exact integer arithmetic for AArch64 immediate decoding. */
+export function xaBeA64ChkPow2(k: unknown, acc: unknown): unknown {
+  if ((k <= 0n)) {
+    return acc;
+  } else {
+    return xaBeA64ChkPow2(al_wrap((k - 1n)), (acc * 2n));
+  }
+}
+
+/** Replicate an `esize`-bit bitmask pattern across a 64-bit unsigned integer starting at bit offset `shift`. */
+export function xaBeA64ChkRepBm(pat: unknown, esize: unknown, shift: unknown, acc: unknown): unknown {
+  if ((shift >= 64n)) {
+    return acc;
+  } else {
+    return xaBeA64ChkRepBm(pat, esize, al_wrap((shift + esize)), (acc + (pat * xaBeA64ChkPow2(shift, 1n))));
+  }
+}
+
+/** Decode an AArch64 logical bitmask immediate `(n-bit immr imms)` into its exact unsigned 64-bit value, or nil if invalid. */
+export function xaBeA64ChkDecodeBm(nBit: unknown, immr: unknown, imms: unknown): unknown {
+  if ((!(numberp(immr) &&
+    (!f64p(immr)) &&
+    (immr >= 0n) &&
+    (immr <= 63n) &&
+    numberp(imms) &&
+    (!f64p(imms)) &&
+    (imms >= 0n) &&
+    (imms <= 63n)))) {
+    return null;
+  } else {
+    const esize = ((nBit === 1n) ? 64n : ((imms < 32n) ? 32n : ((imms < 48n) ? 16n : ((imms < 56n) ? 8n : ((imms < 60n) ? 4n : ((imms < 62n) ? 2n : 0n))))));
+    const mask = al_wrap((esize - 1n));
+    const s = (imms & mask);
+    const r = (immr & mask);
+    if (((esize === 0n) || (s >= mask))) {
+      return null;
+    } else {
+      const ones = (xaBeA64ChkPow2(al_wrap((s + 1n)), 1n) - 1n);
+      const elem = (
+        (r === 0n)
+          ? ones
+          : (() => {
+            const pr = xaBeA64ChkPow2(r, 1n);
+            const lo = al_mod(ones, pr);
+            const hi = al_div((ones - lo), pr);
+            return ((lo * xaBeA64ChkPow2(al_wrap((esize - r)), 1n)) + hi);
+          })()
+      );
+      if ((esize === 64n)) {
+        return elem;
+      } else {
+        return xaBeA64ChkRepBm(elem, esize, 0n, 0n);
+      }
+    }
+  }
+}
+
+/** Track a constant materialized into `x17` by `movz`/`movk`/`movn`/`orr-bm`/`orr-bm0`, returning the updated unsigned value or nil. */
+export function xaBeA64ChkUpdateX17(ins: unknown, cur: unknown): unknown {
+  if ((!pairp(ins))) {
+    return null;
+  } else {
+    const op = head(ins);
+    if ((al_eq(op, sym("movz")) &&
+      al_equal(nth(1n, ins), 17n) &&
+      numberp(nth(2n, ins)) &&
+      (!(f64p(nth(2n, ins)))) &&
+      numberp(nth(3n, ins)) &&
+      (!(f64p(nth(3n, ins)))))) {
+      return (nth(2n, ins) * (() => {
+        switch (nth(3n, ins)) {
+          case 0n:
+          {
+            return 1n;
+          }
+          case 1n:
+          {
+            return 65536n;
+          }
+          case 2n:
+          {
+            return 4294967296n;
+          }
+          default:
+          {
+            return 281474976710656n;
+          }
+        }
+      })());
+    } else if ((al_eq(op, sym("movn")) &&
+      al_equal(nth(1n, ins), 17n) &&
+      numberp(nth(2n, ins)) &&
+      (!(f64p(nth(2n, ins)))) &&
+      numberp(nth(3n, ins)) &&
+      (!(f64p(nth(3n, ins)))))) {
+      return (18446744073709551615n - (nth(2n, ins) * (() => {
+        switch (nth(3n, ins)) {
+          case 0n:
+          {
+            return 1n;
+          }
+          case 1n:
+          {
+            return 65536n;
+          }
+          case 2n:
+          {
+            return 4294967296n;
+          }
+          default:
+          {
+            return 281474976710656n;
+          }
+        }
+      })()));
+    } else if ((al_eq(op, sym("movk")) &&
+      al_equal(nth(1n, ins), 17n) &&
+      (!(cur === null)) &&
+      numberp(nth(2n, ins)) &&
+      (!(f64p(nth(2n, ins)))) &&
+      numberp(nth(3n, ins)) &&
+      (!(f64p(nth(3n, ins)))))) {
+      const s = (() => {
+        switch (nth(3n, ins)) {
+          case 0n:
+          {
+            return 1n;
+          }
+          case 1n:
+          {
+            return 65536n;
+          }
+          case 2n:
+          {
+            return 4294967296n;
+          }
+          default:
+          {
+            return 281474976710656n;
+          }
+        }
+      })();
+      const oldLane = al_mod(al_div((cur - al_mod(cur, s)), s), 65536n);
+      return ((cur - (oldLane * s)) + (nth(2n, ins) * s));
+    } else if ((al_eq(op, sym("orr-bm")) && al_equal(nth(1n, ins), 17n) && al_equal(nth(2n, ins), 31n))) {
+      return xaBeA64ChkDecodeBm(1n, nth(3n, ins), nth(4n, ins));
+    } else if ((al_eq(op, sym("orr-bm0")) && al_equal(nth(1n, ins), 17n) && al_equal(nth(2n, ins), 31n))) {
+      return xaBeA64ChkDecodeBm(0n, nth(3n, ins), nth(4n, ins));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Match the tail of a frame-sized AArch64 entry stack guard (`adds-r 16 16 17; bcond "cs" "rt_sb_stack_err";
+ * cmp-sp 31 16; bcond "ls" "rt_sb_stack_err"; (lbl lok)`) with `x17 >= max(4097, min-frame)`.
+ */
+export function xaBeA64ChkGuardTailP(xs: unknown, fuel: unknown, lok: unknown, minFrame: unknown, curX17: unknown): unknown {
+  if (((xs === null) || (fuel <= 0n))) {
+    return null;
+  } else if ((pairp(tail(xs)) &&
+    pairp(tail(tail(xs))) &&
+    pairp(tail(tail(tail(xs)))) &&
+    pairp(tail(tail(tail(tail(xs))))) &&
+    al_equal(head(xs), [sym("adds-r"), 16n, 16n, 17n]) &&
+    al_equal(nth(1n, xs), [sym("bcond"), "cs", "rt_sb_stack_err"]) &&
+    al_equal(nth(2n, xs), [sym("cmp-sp"), 31n, 16n]) &&
+    al_equal(nth(3n, xs), [sym("bcond"), "ls", "rt_sb_stack_err"]) &&
+    al_equal(nth(4n, xs), [sym("lbl"), lok]) &&
+    (!(curX17 === null)) &&
+    (curX17 > 4096n) &&
+    (curX17 >= minFrame))) {
+    return true;
+  } else {
+    const nx17 = xaBeA64ChkUpdateX17(head(xs), curX17);
+    if ((nx17 === null)) {
+      return null;
+    } else {
+      return xaBeA64ChkGuardTailP(tail(xs), al_wrap((fuel - 1n)), lok, minFrame, nx17);
+    }
+  }
+}
+
+/**
+ * Check whether `xs` begins with a valid `[x28 + 504]` stack guard covering `min-frame` bytes (fast 3-inst guard
+ * only for frames <= 4096 B; frame-sized guard with verified size and matching skip target otherwise).
+ */
+export function xaBeA64ChkGuardAtP(xs: unknown, minFrame: unknown): unknown {
+  return (
+    pairp(xs)
+      ? (
+        pairp(tail(xs))
+          ? (
+            pairp(tail(tail(xs)))
+              ? (
+                al_equal(head(xs), [sym("ldr-x"), 16n, 28n, 504n])
+                  ? (
+                    ((minFrame <= 4096n) &&
+                      al_equal(nth(1n, xs), [sym("cmp-sp"), 31n, 16n]) &&
+                      al_equal(nth(2n, xs), [sym("bcond"), "ls", "rt_sb_stack_err"]))
+                      ? true
+                      : (
+                        pairp(nth(1n, xs))
+                          ? (
+                            al_eq(head(nth(1n, xs)), sym("cbz"))
+                              ? (
+                                al_equal(nth(1n, nth(1n, xs)), 16n)
+                                  ? xaBeA64ChkGuardTailP(tail(tail(xs)), 5n, nth(2n, nth(1n, xs)), minFrame, null)
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /**
  * Single-pass IR scanner verifying instruction legality, `[x28+504]` stack guard, `stp`/`mov x29, sp` order,
  * counted `[x29-8]` header value, negative-fp accesses, and local label definitions/references.
  */
-export function xaBeA64ChkScanLoop(xs: unknown, idx: unknown, hasGuard: unknown, hasStp: unknown, hasMovfp: unknown, x16Val: unknown, nHdr: unknown, usesNegFp: unknown, definedLbls: unknown, refLbls: unknown, errs: unknown): unknown {
+export function xaBeA64ChkScanLoop(xs: unknown, idx: unknown, hasGuard: unknown, hasStp: unknown, hasMovfp: unknown, x16Val: unknown, nHdr: unknown, usesNegFp: unknown, definedLbls: unknown, refLbls: unknown, errs: unknown, minFrame: unknown): unknown {
   if ((xs === null)) {
     return [hasGuard, hasStp, hasMovfp, nHdr, definedLbls, refLbls, errs, usesNegFp];
   } else {
     const ins = head(xs);
     const op = (pairp(ins) ? head(ins) : null);
     const e1 = xaBeA64ChkOneInst(ins, idx, errs);
-    const hg1 = (
-      al_truthy(hasGuard)
-        ? hasGuard
-        : (
-          pairp(tail(xs)) &&
-          (
-            pairp(tail(tail(xs))) &&
-            (
-              al_equal(ins, [sym("ldr-x"), 16n, 28n, 504n]) &&
-              (
-                al_equal(head(tail(xs)), [sym("cmp-sp"), 31n, 16n]) &&
-                al_equal(head(tail(tail(xs))), [sym("bcond"), "ls", "rt_sb_stack_err"])
-              )
-            )
-          )
-        )
-    );
+    const hg1 = (al_truthy(hasGuard) ? hasGuard : xaBeA64ChkGuardAtP(xs, minFrame));
     const hstp = (al_truthy(hasStp) ? hasStp : al_equal(ins, [sym("stp-pre"), 29n, 30n, 31n, -2n]));
     const hmfp = (
       al_truthy(hasMovfp)
@@ -25239,7 +25469,7 @@ export function xaBeA64ChkScanLoop(xs: unknown, idx: unknown, hasGuard: unknown,
       numberp(x16Val)) ? x16Val : null)))));
     const dl1 = (al_eq(op, sym("lbl")) ? mapPut(definedLbls, nth(1n, ins), true) : definedLbls);
     const rl1 = ((al_eq(op, sym("b")) || al_eq(op, sym("bl"))) ? cons(nth(1n, ins), refLbls) : ((al_eq(op, sym("bcond")) || al_eq(op, sym("cbz")) || al_eq(op, sym("cbnz"))) ? cons(nth(2n, ins), refLbls) : ((al_eq(op, sym("tbz")) || al_eq(op, sym("tbnz"))) ? cons(nth(3n, ins), refLbls) : refLbls)));
-    return xaBeA64ChkScanLoop(tail(xs), al_wrap((idx + 1n)), hg1, hstp, hmfp, nx16, n1, unfp, dl1, rl1, e1);
+    return xaBeA64ChkScanLoop(tail(xs), al_wrap((idx + 1n)), hg1, hstp, hmfp, nx16, n1, unfp, dl1, rl1, e1, minFrame);
   }
 }
 
@@ -25258,14 +25488,14 @@ export function xaBeA64ChkLocalRefs(refs: unknown, definedLbls: unknown, errs: u
   }
 }
 
-/** Run post-emission structural verification on a compiled AArch64 IR function. */
-export function xaBeA64CheckIrOpts(a64IrList: unknown, countedP: unknown, nGcSlots: unknown, noguardP: unknown): unknown {
+/** Run post-emission structural verification on a compiled AArch64 IR function with an explicit minimum guard size. */
+export function xaBeA64CheckIrFull(a64IrList: unknown, countedP: unknown, nGcSlots: unknown, noguardP: unknown, minFrame: unknown): unknown {
   if (((a64IrList === null) ||
     (!pairp(head(a64IrList))) ||
     (!(al_eq(head(head(a64IrList)), sym("lbl")))))) {
     return cons(null, ["a64-ir-list must start with (lbl fn-lbl)"]);
   } else {
-    const sr = xaBeA64ChkScanLoop(a64IrList, 0n, null, null, null, null, null, null, new Map(), null, null);
+    const sr = xaBeA64ChkScanLoop(a64IrList, 0n, null, null, null, null, null, null, new Map(), null, null, minFrame);
     const hasGuard = nth(0n, sr);
     const hasStp = nth(1n, sr);
     const hasMovfp = nth(2n, sr);
@@ -25293,6 +25523,11 @@ export function xaBeA64CheckIrOpts(a64IrList: unknown, countedP: unknown, nGcSlo
     const finalErrs = reverse(e3);
     return cons(al_bool((finalErrs === null)), finalErrs);
   }
+}
+
+/** Run post-emission structural verification on a compiled AArch64 IR function. */
+export function xaBeA64CheckIrOpts(a64IrList: unknown, countedP: unknown, nGcSlots: unknown, noguardP: unknown): unknown {
+  return xaBeA64CheckIrFull(a64IrList, countedP, nGcSlots, noguardP, 0n);
 }
 
 /** Run post-emission AArch64 IR verification with stack-guard checking enabled. */
@@ -31052,9 +31287,10 @@ export function xaBeA64CompileFnWithTgtSv(airLFn: unknown, fnLblMap: unknown, da
     const nVregs = al_len(xaAirRaMfnVregs(mfn));
     const nGcSlots = xaBeA64FrNTot(fr);
     const totBytes = xaBeA64FrTotBelow(fr);
+    const minGuard = (al_truthy(xaBeA64FrFramelessP(fr)) ? 0n : al_wrap((totBytes + 16n)));
     const chk = (
       al_truthy(checkP)
-        ? xaBeA64CheckIrOpts(irList, xaBeA64FrCountedP(fr), nGcSlots, noguardP)
+        ? xaBeA64CheckIrFull(irList, xaBeA64FrCountedP(fr), nGcSlots, noguardP, minGuard)
         : cons(true, null)
     );
     if ((head(chk) === null)) {
@@ -34378,6 +34614,13 @@ export function xaBeA64TrampSbIr(): unknown {
     [sym("add-i12"), 11n, 28n, 15n],
     [sym("add-i"), 11n, 11n, 1952n],
     [sym("cmp-r"), 10n, 11n],
+    [sym("bcond"), "ne", ".La_jit_cb_nj"],
+    [sym("add-i12"), 10n, 28n, 16n],
+    [sym("add-i"), 10n, 10n, 1088n],
+    [sym("b"), ".La_jit_cb_push"],
+    [sym("lbl"), ".La_jit_cb_nj"],
+    [sym("add-i12"), 11n, 28n, 17n],
+    [sym("cmp-r"), 10n, 11n],
     [sym("bcond"), "cs", "rt_err_catch_depth"],
     [sym("b"), ".La_jit_cb_push"],
     [sym("lbl"), ".La_jit_cb_zero"],
@@ -34545,6 +34788,10 @@ export function xaBeA64TrampSbIr(): unknown {
     [sym("stur-x"), 0n, 29n, -56n],
     [sym("b"), ".La_jit_mkvec"],
     [sym("lbl"), "rt_sb_catch_a64"],
+    [sym("ldur-x"), 19n, 29n, -16n],
+    [sym("ldur-x"), 20n, 29n, -24n],
+    [sym("ldur-x"), 21n, 29n, -32n],
+    [sym("ldur-x"), 22n, 29n, -40n],
     [sym("stur-x"), 0n, 29n, -48n],
     [sym("ldr-x"), 16n, 31n, 24n],
     [sym("cmp-i"), 16n, 2n],
@@ -34942,13 +35189,14 @@ export function xaBeA64InitProgramIrAs(initlbl: unknown, allowskip: unknown, cmo
   const st0 = [null, null, cmod1];
   const st0a = xaBeA64Emit([sym("lbl"), initlbl], st0);
   const st0b = (
-    al_truthy(sbP)
+    (al_truthy(sbP) || (allowskip === null))
       ? (() => {
-        const __th_1 = st0a;
-        const __th_2 = xaBeA64Emit([sym("ldr-x"), 16n, 28n, 504n], __th_1);
-        const __th_3 = xaBeA64Emit([sym("cmp-sp"), 31n, 16n], __th_2);
-        const __th_4 = xaBeA64Emit([sym("bcond"), "ls", "rt_sb_stack_err"], __th_3);
-        return xaBeA64EmitSbFuel(__th_4);
+        const stG = xaBeA64EmitStackGuard(al_wrap((totBelow + 16n)), st0a);
+        if (al_truthy(sbP)) {
+          return xaBeA64EmitSbFuel(stG);
+        } else {
+          return stG;
+        }
       })()
       : st0a
   );
@@ -34962,7 +35210,11 @@ export function xaBeA64InitProgramIrAs(initlbl: unknown, allowskip: unknown, cmo
     const __th_7 = xaBeA64Emit([sym("movz"), 16n, 7n, 0n], __th_6);
     return xaBeA64InitNilSlotsLoop(0n, nslots, __th_7);
   })();
-  const st2 = [xaRevPrepend(reverse(quocodeRev), xaRevPrepend(reverse(symbigRev), nth(0n, st1))), null, cmod1];
+  const st2 = [
+    xaRevPrepend(reverse(quocodeRev), xaRevPrepend(reverse(symbigRev), nth(0n, st1))),
+    null,
+    nth(2n, st1)
+  ];
   const splitXao = (
     al_truthy(allowskip)
       ? (al_bool((sbP === null)) && al_bool((!(al_equal(initlbl, "xa_init_program")))))
@@ -35036,7 +35288,7 @@ export function xaBeA64InitProgramIrAs(initlbl: unknown, allowskip: unknown, cmo
         return xaBeA64Emit([sym("ret")], __th_3);
       })()
   );
-  return cons(cmod1, reverse(nth(0n, st4)));
+  return cons(nth(2n, st4), reverse(nth(0n, st4)));
 }
 
 /** Synthesize the standard `xa_init_program` initializer with sandbox-worker top-level skip enabled. */
@@ -38978,6 +39230,39 @@ export function xaBeA64R6CodegenSelftest(): unknown {
 }
 
 /**
+ * Scan instructions after an AArch64 unwind landing pad to confirm `x19..x22` are reloaded from
+ * `[x29, -16..-40]` before the first `bl` call.
+ */
+export function xaBeA64PadReloadsRootsScan(xs: unknown, mask: unknown): unknown {
+  if ((xs === null)) {
+    return al_bool((mask === 15n));
+  } else if (al_eq(head(head(xs)), sym("bl"))) {
+    return al_bool((mask === 15n));
+  } else if (al_equal(head(xs), [sym("ldur-x"), 19n, 29n, -16n])) {
+    return xaBeA64PadReloadsRootsScan(tail(xs), (mask | 1n));
+  } else if (al_equal(head(xs), [sym("ldur-x"), 20n, 29n, -24n])) {
+    return xaBeA64PadReloadsRootsScan(tail(xs), (mask | 2n));
+  } else if (al_equal(head(xs), [sym("ldur-x"), 21n, 29n, -32n])) {
+    return xaBeA64PadReloadsRootsScan(tail(xs), (mask | 4n));
+  } else if (al_equal(head(xs), [sym("ldur-x"), 22n, 29n, -40n])) {
+    return xaBeA64PadReloadsRootsScan(tail(xs), (mask | 8n));
+  } else {
+    return xaBeA64PadReloadsRootsScan(tail(xs), mask);
+  }
+}
+
+/** Locate unwind landing pad `lbl` in trampoline IR and verify `x19..x22` reload before any `bl`. */
+export function xaBeA64PadReloadsRootsP(ir: unknown, lbl: unknown): unknown {
+  if ((ir === null)) {
+    return null;
+  } else if (al_equal(head(ir), [sym("lbl"), lbl])) {
+    return xaBeA64PadReloadsRootsScan(tail(ir), 0n);
+  } else {
+    return xaBeA64PadReloadsRootsP(tail(ir), lbl);
+  }
+}
+
+/**
  * Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
  * full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
  */
@@ -40544,11 +40829,109 @@ export function xaBeA64Selftest(): unknown {
     [sym("csel"), 2n, 1n, 0n, "eq"],
     [sym("lbl"), 10n]
   ]);
+  const bigfPr = xaAirParseStr("(air-module bigf_mod (attrs privileged)\n                       (func bigf_alloca ((x i64)) -> (i64)\n                         (attrs (effects read write) (caps))\n                         (block entry ((x i64))\n                           (= (buf ptr) (l.alloca (i 8192)))\n                           (l.store (type i64) buf (i 0) x)\n                           (= (v i64) (l.load (type i64) buf (i 0)))\n                           (ret v))))");
+  const bigfMod = (
+    al_truthy(head(bigfPr))
+      ? tail(bigfPr)
+      : (() => { throw new Error(("a64 bigf parse: " + tail(bigfPr))); })()
+  );
+  const bigfFmap = mapPut(new Map(), "bigf_alloca", ["xfn_bigf_alloca", "xclo_bigf_alloca", 1n]);
+  const bigfCr = xaBeA64CompileModOpts(bigfMod, bigfFmap, cmod0, null, true);
+  const bigfIr = (al_truthy(xaAirErrP(bigfCr)) ? null : nth(0n, nth(0n, tail(bigfCr))));
+  const tryTrIr = xaBeA64TrampTryIr();
+  const badSgFast = xaBeA64CheckIrFull([
+    [sym("lbl"), "f"],
+    [sym("ldr-x"), 16n, 28n, 504n],
+    [sym("cmp-sp"), 31n, 16n],
+    [sym("bcond"), "ls", "rt_sb_stack_err"],
+    [sym("ret")]
+  ], null, 0n, null, 8208n);
+  const badSgSmall = xaBeA64CheckIrFull([
+    [sym("lbl"), "f"],
+    [sym("ldr-x"), 16n, 28n, 504n],
+    [sym("cbz"), 16n, ".Lsg_0"],
+    [sym("movz"), 17n, 4112n, 0n],
+    [sym("adds-r"), 16n, 16n, 17n],
+    [sym("bcond"), "cs", "rt_sb_stack_err"],
+    [sym("cmp-sp"), 31n, 16n],
+    [sym("bcond"), "ls", "rt_sb_stack_err"],
+    [sym("lbl"), ".Lsg_0"],
+    [sym("ret")]
+  ], null, 0n, null, 8208n);
+  const badSgSkip = xaBeA64CheckIrFull([
+    [sym("lbl"), "f"],
+    [sym("ldr-x"), 16n, 28n, 504n],
+    [sym("cbz"), 16n, ".Lwrong"],
+    [sym("movz"), 17n, 8208n, 0n],
+    [sym("adds-r"), 16n, 16n, 17n],
+    [sym("bcond"), "cs", "rt_sb_stack_err"],
+    [sym("cmp-sp"), 31n, 16n],
+    [sym("bcond"), "ls", "rt_sb_stack_err"],
+    [sym("lbl"), ".Lsg_0"],
+    [sym("ret")]
+  ], null, 0n, null, 8208n);
+  const okSgBig = xaBeA64CheckIrFull([
+    [sym("lbl"), "f"],
+    [sym("ldr-x"), 16n, 28n, 504n],
+    [sym("cbz"), 16n, ".Lsg_0"],
+    [sym("movz"), 17n, 8208n, 0n],
+    [sym("adds-r"), 16n, 16n, 17n],
+    [sym("bcond"), "cs", "rt_sb_stack_err"],
+    [sym("cmp-sp"), 31n, 16n],
+    [sym("bcond"), "ls", "rt_sb_stack_err"],
+    [sym("lbl"), ".Lsg_0"],
+    [sym("ret")]
+  ], null, 0n, null, 8208n);
+  const r15Ok = (
+    al_truthy(xaBeA64PadReloadsRootsP(tryTrIr, "rt_try_catch"))
+      ? (
+        al_truthy(xaBeA64PadReloadsRootsP(sbTrIr, "rt_sb_catch_a64"))
+          ? (
+            al_truthy(xaBeA64IrHasExactOpP(sbTrIr, [sym("add-i12"), 10n, 28n, 16n]))
+              ? (
+                al_truthy(xaBeA64IrHasExactOpP(sbTrIr, [sym("add-i"), 10n, 10n, 1088n]))
+                  ? (
+                    al_truthy(xaBeA64IrHasExactOpP(sbTrIr, [sym("add-i12"), 11n, 28n, 17n]))
+                      ? (
+                        (!al_truthy(xaAirErrP(bigfCr)))
+                          ? (
+                            al_truthy(xaBeA64IrHasExactOpP(bigfIr, [sym("adds-r"), 16n, 16n, 17n]))
+                              ? (
+                                al_truthy(xaBeA64IrHasExactOpP(bigfIr, [sym("bcond"), "cs", "rt_sb_stack_err"]))
+                                  ? (
+                                    al_truthy(xaBeA64IrHasExactOpP(bigfIr, [sym("cmp-sp"), 31n, 16n]))
+                                      ? (
+                                        al_truthy(xaBeA64IrHasExactOpP(bigfIr, [sym("bcond"), "ls", "rt_sb_stack_err"]))
+                                          ? (
+                                            (head(badSgFast) === null)
+                                              ? ((head(badSgSmall) === null) ? ((head(badSgSkip) === null) ? head(okSgBig) : null) : null)
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
   const advOk = (
     (!al_truthy(xaAirErrP(bjCr)))
       ? (
         al_truthy(xaBeA64IrHasOpP(bjIr, sym("cset")))
-          ? xaBeA64IrHasExactOpP(flPeep, [sym("cmp-i"), 0n, 0n])
+          ? (al_truthy(xaBeA64IrHasExactOpP(flPeep, [sym("cmp-i"), 0n, 0n])) ? r15Ok : null)
           : null
       )
       : null
@@ -40592,6 +40975,8 @@ export function xaBeA64Selftest(): unknown {
     r4Ok,
     sym("r5"),
     r5Ok,
+    sym("r15"),
+    r15Ok,
     sym("wcbz"),
     wCbz,
     sym("wcbnz"),

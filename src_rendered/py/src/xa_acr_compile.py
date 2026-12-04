@@ -401,7 +401,6 @@ def xa_acr_c_show_selftest(res):
     return print((res if stringp(res) else str(res)))
 
 # True when the quad right after (label lbl) in normalized .data xs holds exactly v.
-# local
 def xa_acr_c_quad_after_p(xs, lbl, v):
     if ((xs is None) or (tail(xs) is None)):
         return None

@@ -1458,8 +1458,9 @@ def xaire_map_from_reified(ps: XaaePairList[Any, Any], m: XaaeEnvMap) -> XaaeEnv
 def xaire_reify_mem_val(v: Any, mem: XaaeMemMap):
     return xaire_reify_mem_loop(sym("enter"), v, None, mem)
 
-# Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href or an arena wrapper through
-# pairs, vectors or maps; such keys need a canonical form because host `equal` would compare their addresses/generations.
+# Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href, arena wrapper, or
+# internal map-entry box (xaire-mkv / nanreg) through pairs, vectors, structs or maps; such keys need a canonical form
+# because host `equal` would compare their addresses, generations, or internal wrapper boxes.
 def xaire_key_canon_loop(wl: XaaeAnyList, top: bool) -> bool:
     if (wl is None):
         return None
@@ -1473,6 +1474,10 @@ def xaire_key_canon_loop(wl: XaaeAnyList, top: bool) -> bool:
                 return xaire_key_canon_loop(cons(nth(2, v), rem), None)
             else:
                 return True
+        elif al_truthy(xaire_tag_head_p(v, sym("xaire-struct"))):
+            return xaire_key_canon_loop(append(nth(2, v), rem), None)
+        elif (al_truthy(xaire_mkv_p(v)) or al_truthy(xaire_nanreg_key_p(v))):
+            return True
         elif (pairp(v) and (not al_truthy(xaire_raw_p(v))) and (not al_truthy(xaire_special_val_p(v)))):
             return xaire_key_canon_loop(cons(head(v), cons(tail(v), rem)), None)
         elif vecp(v):

@@ -108,6 +108,12 @@ pub fn xa_air_rt_w2p_data() -> Val {
             ],
             vec![
                 sym("data"),
+                "rt_d_w2p_msg_id0",
+                "string",
+                "node-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n"
+            ],
+            vec![
+                sym("data"),
                 "rt_d_w2p_msg_xfer_big",
                 "string",
                 "Task value too large to transfer between threads (over 512 MiB)\n"
@@ -4771,12 +4777,35 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                                 sym("let*"),
                                 vec![
                                     vec![
-                                        sym("raw_v"),
+                                        sym("raw0"),
                                         sym("i64"),
                                         vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("w"), 5]], 8]
                                     ],
                                     vec![sym("op"), sym("i64"), vec![sym("if"), vec![sym("=="), sym("sub"), 72], 8, 11]],
                                     vec![sym("ep"), sym("ptr"), vec![sym("i64->ptr"), sym("est")]],
+                                    vec![
+                                        sym("raw_v"),
+                                        sym("i64"),
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("and"),
+                                                vec![sym("=="), sym("sub"), 72],
+                                                vec![sym("=="), vec![sym("load"), sym("i64"), sym("ep"), 24], 1],
+                                                vec![sym("=="), vec![sym("shr"), sym("raw0"), 32], 0]
+                                            ],
+                                            vec![
+                                                sym("or"),
+                                                sym("raw0"),
+                                                vec![
+                                                    sym("shl"),
+                                                    vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_node_id"]], 0],
+                                                    32
+                                                ]
+                                            ],
+                                            sym("raw0")
+                                        ]
+                                    ],
                                     vec![sym("m"), sym("i64"), vec![sym("load"), sym("i64"), sym("ep"), 0]],
                                     vec![sym("u"), sym("i64"), vec![sym("load"), sym("i64"), sym("ep"), 8]]
                                 ],
@@ -6288,10 +6317,25 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                                 vec![sym("ret"), vec![sym("call"), "rt_w2p_dec_fail", sym("cst")]]
                             ],
                             vec![
-                                sym("let"),
+                                sym("let*"),
                                 vec![
-                                    vec![sym("raw_v"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0]],
-                                    vec![sym("hdr"), sym("i64"), vec![sym("if"), vec![sym("=="), sym("op"), 8], 4168, 4312]]
+                                    vec![sym("raw0"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0]],
+                                    vec![sym("hdr"), sym("i64"), vec![sym("if"), vec![sym("=="), sym("op"), 8], 4168, 4312]],
+                                    vec![
+                                        sym("raw_v"),
+                                        sym("i64"),
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("and"),
+                                                vec![sym("=="), sym("op"), 8],
+                                                vec![sym("!="), sym("is_rem"), 0],
+                                                vec![sym("=="), vec![sym("shr"), sym("raw0"), 32], 0]
+                                            ],
+                                            vec![sym("or"), sym("raw0"), -4294967296],
+                                            sym("raw0")
+                                        ]
+                                    ]
                                 ],
                                 vec![sym("store"), sym("i64"), sym("cp"), 0, vec![sym("+"), sym("cur"), 8]],
                                 vec![
@@ -18760,7 +18804,11 @@ pub fn xa_air_rt_w2p_actor_routines() -> Val {
                         ],
                         vec![
                             sym("if"),
-                            vec![sym("!="), sym("dst_node"), sym("my_node")],
+                            vec![
+                                sym("and"),
+                                vec![sym("!="), sym("dst_node"), sym("my_node")],
+                                vec![sym("!="), sym("dst_node"), 0]
+                            ],
                             vec![sym("tailcall"), "rt_w2p_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
                         ],
                         vec![
@@ -19515,7 +19563,11 @@ pub fn xa_air_rt_w2p_actor_routines() -> Val {
                     ],
                     vec![
                         sym("if"),
-                        vec![sym("=="), sym("dst_node"), sym("my_node")],
+                        vec![
+                            sym("or"),
+                            vec![sym("=="), sym("dst_node"), sym("my_node")],
+                            vec![sym("=="), sym("dst_node"), 0]
+                        ],
                         vec![
                             sym("let"),
                             vec![vec![sym("target"), sym("i64"), vec![sym("call"), "rt_w2p_actor_lookup", sym("dst_local")]]],
@@ -22048,6 +22100,15 @@ pub fn xa_air_rt_w2p_tcp_routines() -> Val {
                     ],
                     vec![
                         sym("if"),
+                        vec![sym("or"), vec![sym("=="), sym("ni"), 0], vec![sym("=="), sym("ni"), 4294967295]],
+                        vec![
+                            sym("progn"),
+                            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2p_msg_id0"]],
+                            vec![sym("ret"), vec![None]]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
                         vec![
                             sym("or"),
                             vec![sym("<"), sym("ni"), 0],
@@ -22271,6 +22332,15 @@ pub fn xa_air_rt_w2p_tcp_routines() -> Val {
                     vec![
                         vec![sym("ni"), sym("i64"), vec![sym("sar"), sym("wn"), 3]],
                         vec![sym("pi"), sym("i64"), vec![sym("sar"), sym("wp"), 3]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("or"), vec![sym("=="), sym("ni"), 0], vec![sym("=="), sym("ni"), 4294967295]],
+                        vec![
+                            sym("progn"),
+                            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2p_msg_id0"]],
+                            vec![sym("ret"), vec![None]]
+                        ]
                     ],
                     vec![
                         sym("if"),

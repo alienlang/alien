@@ -104,6 +104,12 @@ def xa_air_rt_w2p_data():
             ],
             [
                 sym("data"),
+                "rt_d_w2p_msg_id0",
+                "string",
+                "node-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n"
+            ],
+            [
+                sym("data"),
                 "rt_d_w2p_msg_xfer_big",
                 "string",
                 "Task value too large to transfer between threads (over 512 MiB)\n"
@@ -4138,9 +4144,32 @@ def xa_air_rt_w2p_lock_codec_routines():
                             [
                                 sym("let*"),
                                 [
-                                    [sym("raw_v"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 8]],
+                                    [sym("raw0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 8]],
                                     [sym("op"), sym("i64"), [sym("if"), [sym("=="), sym("sub"), 72], 8, 11]],
                                     [sym("ep"), sym("ptr"), [sym("i64->ptr"), sym("est")]],
+                                    [
+                                        sym("raw_v"),
+                                        sym("i64"),
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("and"),
+                                                [sym("=="), sym("sub"), 72],
+                                                [sym("=="), [sym("load"), sym("i64"), sym("ep"), 24], 1],
+                                                [sym("=="), [sym("shr"), sym("raw0"), 32], 0]
+                                            ],
+                                            [
+                                                sym("or"),
+                                                sym("raw0"),
+                                                [
+                                                    sym("shl"),
+                                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_node_id"]], 0],
+                                                    32
+                                                ]
+                                            ],
+                                            sym("raw0")
+                                        ]
+                                    ],
                                     [sym("m"), sym("i64"), [sym("load"), sym("i64"), sym("ep"), 0]],
                                     [sym("u"), sym("i64"), [sym("load"), sym("i64"), sym("ep"), 8]]
                                 ],
@@ -5422,10 +5451,25 @@ def xa_air_rt_w2p_lock_codec_routines():
                                 [sym("ret"), [sym("call"), "rt_w2p_dec_fail", sym("cst")]]
                             ],
                             [
-                                sym("let"),
+                                sym("let*"),
                                 [
-                                    [sym("raw_v"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]],
-                                    [sym("hdr"), sym("i64"), [sym("if"), [sym("=="), sym("op"), 8], 4168, 4312]]
+                                    [sym("raw0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]],
+                                    [sym("hdr"), sym("i64"), [sym("if"), [sym("=="), sym("op"), 8], 4168, 4312]],
+                                    [
+                                        sym("raw_v"),
+                                        sym("i64"),
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("and"),
+                                                [sym("=="), sym("op"), 8],
+                                                [sym("!="), sym("is_rem"), 0],
+                                                [sym("=="), [sym("shr"), sym("raw0"), 32], 0]
+                                            ],
+                                            [sym("or"), sym("raw0"), -4294967296],
+                                            sym("raw0")
+                                        ]
+                                    ]
                                 ],
                                 [sym("store"), sym("i64"), sym("cp"), 0, [sym("+"), sym("cur"), 8]],
                                 [
@@ -16289,7 +16333,7 @@ def xa_air_rt_w2p_actor_routines():
                         ],
                         [
                             sym("if"),
-                            [sym("!="), sym("dst_node"), sym("my_node")],
+                            [sym("and"), [sym("!="), sym("dst_node"), sym("my_node")], [sym("!="), sym("dst_node"), 0]],
                             [sym("tailcall"), "rt_w2p_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
                         ],
                         [
@@ -16943,7 +16987,7 @@ def xa_air_rt_w2p_actor_routines():
                     ],
                     [
                         sym("if"),
-                        [sym("=="), sym("dst_node"), sym("my_node")],
+                        [sym("or"), [sym("=="), sym("dst_node"), sym("my_node")], [sym("=="), sym("dst_node"), 0]],
                         [
                             sym("let"),
                             [[sym("target"), sym("i64"), [sym("call"), "rt_w2p_actor_lookup", sym("dst_local")]]],
@@ -19193,6 +19237,15 @@ def xa_air_rt_w2p_tcp_routines():
                     ],
                     [
                         sym("if"),
+                        [sym("or"), [sym("=="), sym("ni"), 0], [sym("=="), sym("ni"), 4294967295]],
+                        [
+                            sym("progn"),
+                            [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_id0"]],
+                            [sym("ret"), [None]]
+                        ]
+                    ],
+                    [
+                        sym("if"),
                         [
                             sym("or"),
                             [sym("<"), sym("ni"), 0],
@@ -19381,6 +19434,15 @@ def xa_air_rt_w2p_tcp_routines():
                     [
                         [sym("ni"), sym("i64"), [sym("sar"), sym("wn"), 3]],
                         [sym("pi"), sym("i64"), [sym("sar"), sym("wp"), 3]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym("=="), sym("ni"), 0], [sym("=="), sym("ni"), 4294967295]],
+                        [
+                            sym("progn"),
+                            [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_id0"]],
+                            [sym("ret"), [None]]
+                        ]
                     ],
                     [
                         sym("if"),

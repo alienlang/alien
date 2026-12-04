@@ -9192,15 +9192,11 @@ xa_air_rt_w1s_unix_routines() ->
                             'let*',
                             [
                                 [cap, i64, ['if', ['>=', tmo_ms, 0], ['+', max_b, 1], max_b]],
-                                [buf, i64, [call, "rt_w1s_mmap_anon", cap, 0]]
+                                [buf, i64, 0],
+                                [sbuf, i64, ['ptr->i64', [alloca, 4096]]]
                             ],
-                            [
-                                'if',
-                                ['<=', buf, 0],
-                                [progn, [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0], ['sys-void', close, fd], [ret, [nil]]]
-                            ],
-                            [store, i64, ['i64->ptr', ['+', tc, 88]], 0, buf],
-                            [store, i64, ['i64->ptr', ['+', tc, 312]], 0, cap],
+                            [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                            [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
                             [
                                 'let',
                                 [
@@ -9271,42 +9267,68 @@ xa_air_rt_w1s_unix_routines() ->
                                                     [c_err, i64, 0]
                                                 ],
                                                 [
-                                                    while,
-                                                    ['<', off, consume],
+                                                    'if',
+                                                    ['and', ['==', buf, 0], ['>', ['+', n, consume], 4096]],
                                                     [
                                                         'let',
-                                                        [[crc, i64, [sys, recvfrom, fd, ['+', ['+', buf, n], off], ['-', consume, off], cflags, 0, 0]]],
+                                                        [[mb, i64, [call, "rt_w1s_mmap_anon", cap, 0]]],
+                                                        ['if', ['<=', mb, 0], [progn, ['set!', failed, 1], [break]]],
+                                                        ['set!', buf, mb],
+                                                        [store, i64, ['i64->ptr', ['+', tc, 88]], 0, buf],
+                                                        [store, i64, ['i64->ptr', ['+', tc, 312]], 0, cap],
                                                         [
-                                                            'if',
-                                                            ['==', crc, -4],
+                                                            'let',
+                                                            [[ci, i64, 0]],
                                                             [
-                                                                progn,
-                                                                [
-                                                                    'if',
-                                                                    ['and', ['>=', deadline, 0], ['<=', ['-', deadline, [call, "rt_w1s_now_ns"]], 0]],
-                                                                    [progn, ['set!', c_err, 1], [break]]
-                                                                ],
-                                                                [continue]
+                                                                while,
+                                                                ['<', ci, n],
+                                                                [store, i8, ['i64->ptr', buf], ci, [load, i8, ['i64->ptr', sbuf], ci]],
+                                                                ['set!', ci, ['+', ci, 1]]
                                                             ]
-                                                        ],
+                                                        ]
+                                                    ]
+                                                ],
+                                                [
+                                                    'let',
+                                                    [[dst, i64, ['if', ['!=', buf, 0], buf, sbuf]]],
+                                                    [
+                                                        while,
+                                                        ['<', off, consume],
                                                         [
-                                                            'if',
-                                                            ['and', ['>=', deadline, 0], ['==', crc, -11]],
+                                                            'let',
+                                                            [[crc, i64, [sys, recvfrom, fd, ['+', ['+', dst, n], off], ['-', consume, off], cflags, 0, 0]]],
                                                             [
-                                                                'let',
-                                                                [[left, i64, ['-', deadline, [call, "rt_w1s_now_ns"]]]],
-                                                                ['if', ['<=', left, 0], [progn, ['set!', c_err, 1], [break]]],
+                                                                'if',
+                                                                ['==', crc, -4],
+                                                                [
+                                                                    progn,
+                                                                    [
+                                                                        'if',
+                                                                        ['and', ['>=', deadline, 0], ['<=', ['-', deadline, [call, "rt_w1s_now_ns"]], 0]],
+                                                                        [progn, ['set!', c_err, 1], [break]]
+                                                                    ],
+                                                                    [continue]
+                                                                ]
+                                                            ],
+                                                            [
+                                                                'if',
+                                                                ['and', ['>=', deadline, 0], ['==', crc, -11]],
                                                                 [
                                                                     'let',
-                                                                    [[prc, i64, [call, "rt_w1s_ppoll_fd", fd, 1, left]]],
-                                                                    ['if', ['or', ['==', prc, -4], ['>', prc, 0]], [continue]],
-                                                                    ['set!', c_err, 1],
-                                                                    [break]
+                                                                    [[left, i64, ['-', deadline, [call, "rt_w1s_now_ns"]]]],
+                                                                    ['if', ['<=', left, 0], [progn, ['set!', c_err, 1], [break]]],
+                                                                    [
+                                                                        'let',
+                                                                        [[prc, i64, [call, "rt_w1s_ppoll_fd", fd, 1, left]]],
+                                                                        ['if', ['or', ['==', prc, -4], ['>', prc, 0]], [continue]],
+                                                                        ['set!', c_err, 1],
+                                                                        [break]
+                                                                    ]
                                                                 ]
-                                                            ]
-                                                        ],
-                                                        ['if', ['<=', crc, 0], [progn, ['set!', c_err, 1], [break]]],
-                                                        ['set!', off, ['+', off, crc]]
+                                                            ],
+                                                            ['if', ['<=', crc, 0], [progn, ['set!', c_err, 1], [break]]],
+                                                            ['set!', off, ['+', off, crc]]
+                                                        ]
                                                     ]
                                                 ],
                                                 ['if', ['!=', c_err, 0], [progn, ['set!', failed, 1], [break]]],
@@ -9324,24 +9346,42 @@ xa_air_rt_w1s_unix_routines() ->
                                     ['or', ['!=', failed, 0], ['==', got, 0]],
                                     [
                                         progn,
-                                        [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
-                                        ['sys-void', munmap, buf, cap],
+                                        [
+                                            'if',
+                                            ['!=', buf, 0],
+                                            [
+                                                progn,
+                                                [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                                [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                                ['sys-void', munmap, buf, cap]
+                                            ]
+                                        ],
                                         [ret, [nil]]
                                     ]
                                 ],
                                 [
-                                    'if',
-                                    ['and', ['>', n, 0], ['==', [zext, i64, [load, i8, ['i64->ptr', buf], ['-', n, 1]]], 13]],
-                                    ['set!', n, ['-', n, 1]]
-                                ],
-                                [
                                     'let',
-                                    [[s, val, [call, "rt_w1s_str_from_buf", buf, n]]],
-                                    [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
-                                    [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
-                                    ['sys-void', munmap, buf, cap],
-                                    [ret, s]
+                                    [[src, i64, ['if', ['!=', buf, 0], buf, sbuf]]],
+                                    [
+                                        'if',
+                                        ['and', ['>', n, 0], ['==', [zext, i64, [load, i8, ['i64->ptr', src], ['-', n, 1]]], 13]],
+                                        ['set!', n, ['-', n, 1]]
+                                    ],
+                                    [
+                                        'let',
+                                        [[s, val, [call, "rt_w1s_str_from_buf", src, n]]],
+                                        [
+                                            'if',
+                                            ['!=', buf, 0],
+                                            [
+                                                progn,
+                                                [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                                [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                                ['sys-void', munmap, buf, cap]
+                                            ]
+                                        ],
+                                        [ret, s]
+                                    ]
                                 ]
                             ]
                         ]

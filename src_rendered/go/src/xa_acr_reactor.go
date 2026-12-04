@@ -7640,7 +7640,13 @@ func xaAcrReactorNodeDataForms() any {
 			alSym("data"),
 			"acr_d_node_msg_relisten",
 			"string",
-			"node-listen: this process already listens as a node (repeat calls must pass the same node-id and port)\n",
+			"node-listen: this node is already listening (a repeat call needs the same node-id and port 0 or the bound port)\n",
+		},
+		[]any{
+			alSym("data"),
+			"acr_d_node_msg_id0",
+			"string",
+			"node-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n",
 		},
 		[]any{alSym("data"), "acr_d_node_magic", "raw", []any{65, 76, 78, 79, 68, 69, 48, 50}},
 		[]any{alSym("data"), "acr_d_node_lbl_c", "raw", []any{65, 76, 78, 79, 68, 69, 45, 67}},
@@ -10875,6 +10881,19 @@ func xaAcrReactorNodeRoutines() any {
 						alSym("if"),
 						[]any{
 							alSym("or"),
+							[]any{alSym("=="), alSym("ni"), 0},
+							[]any{alSym("=="), alSym("ni"), 4294967295},
+						},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_node_msg_id0"}},
+							[]any{alSym("ret"), []any{nil}},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("or"),
 							[]any{alSym("<"), alSym("ni"), 0},
 							[]any{alSym("u>"), alSym("ni"), 4294967295},
 							[]any{alSym("<"), alSym("pi"), 0},
@@ -10898,23 +10917,27 @@ func xaAcrReactorNodeRoutines() any {
 					},
 					[]any{
 						alSym("let"),
-						[]any{[]any{alSym("baddr"), alSym("i64"), []any{alSym("call"), "rt_w2p_bind_addr"}}},
 						[]any{
-							alSym("let"),
-							[]any{
-								[]any{
-									alSym("claim_p"),
-									alSym("ptr"),
-									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_node_listen_claimed"}},
-								},
-							},
+							[]any{alSym("baddr"), alSym("i64"), []any{alSym("call"), "rt_w2p_bind_addr"}},
+							[]any{alSym("claim_a"), alSym("i64"), []any{alSym("sym-addr"), "acr_node_listen_claimed"}},
+							[]any{alSym("wts_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
+							[]any{alSym("spins"), alSym("i64"), 0},
+						},
+						[]any{alSym("call-void"), "rt_w2p_enter_multicore"},
+						[]any{alSym("call-void"), "rt_acr_ensure_sched"},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("wts_i")}, 0, 0},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("wts_i")}, 8, 100000},
+						[]any{
+							alSym("while"),
+							[]any{alSym("=="), 1, 1},
 							[]any{
 								alSym("let-mv"),
 								[]any{[]any{alSym("old_c"), alSym("i64")}, []any{alSym("claimed_ok"), alSym("b1")}},
-								[]any{alSym("cas"), alSym("i64"), alSym("claim_p"), 0, 0, 1},
+								[]any{alSym("cas"), alSym("i64"), []any{alSym("i64->ptr"), alSym("claim_a")}, 0, 0, 1},
+								[]any{alSym("if"), alSym("claimed_ok"), []any{alSym("break")}},
 								[]any{
 									alSym("if"),
-									[]any{alSym("not"), alSym("claimed_ok")},
+									[]any{alSym("=="), alSym("old_c"), 2},
 									[]any{
 										alSym("let"),
 										[]any{
@@ -10943,9 +10966,12 @@ func xaAcrReactorNodeRoutines() any {
 											alSym("if"),
 											[]any{
 												alSym("and"),
-												[]any{alSym("=="), alSym("old_c"), 2},
 												[]any{alSym("=="), alSym("ni"), alSym("cur_nid")},
-												[]any{alSym("=="), alSym("pi"), alSym("cur_port")},
+												[]any{
+													alSym("or"),
+													[]any{alSym("=="), alSym("pi"), 0},
+													[]any{alSym("=="), alSym("pi"), alSym("cur_port")},
+												},
 											},
 											[]any{alSym("ret"), []any{alSym("true")}},
 											[]any{
@@ -10956,6 +10982,17 @@ func xaAcrReactorNodeRoutines() any {
 										},
 									},
 								},
+								[]any{alSym("set!"), alSym("spins"), []any{alSym("+"), alSym("spins"), 1}},
+								[]any{
+									alSym("if"),
+									[]any{alSym(">"), alSym("spins"), 100000},
+									[]any{
+										alSym("progn"),
+										[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_node_msg_relisten"}},
+										[]any{alSym("ret"), []any{nil}},
+									},
+								},
+								[]any{alSym("sys-void"), alSym("nanosleep"), alSym("wts_i"), 0},
 							},
 						},
 						[]any{
@@ -10995,20 +11032,12 @@ func xaAcrReactorNodeRoutines() any {
 								},
 								[]any{
 									alSym("progn"),
-									[]any{
-										alSym("store-rel"),
-										alSym("i64"),
-										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_node_listen_claimed"}},
-										0,
-										0,
-									},
+									[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("claim_a")}, 0, 0},
 									[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_node_msg_relisten"}},
 									[]any{alSym("ret"), []any{nil}},
 								},
 							},
 						},
-						[]any{alSym("call-void"), "rt_w2p_enter_multicore"},
-						[]any{alSym("call-void"), "rt_acr_ensure_sched"},
 						[]any{
 							alSym("let"),
 							[]any{[]any{alSym("fd"), alSym("i64"), []any{alSym("sys"), alSym("socket"), 2, 524289, 0}}},
@@ -11017,13 +11046,7 @@ func xaAcrReactorNodeRoutines() any {
 								[]any{alSym("<"), alSym("fd"), 0},
 								[]any{
 									alSym("progn"),
-									[]any{
-										alSym("store-rel"),
-										alSym("i64"),
-										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_node_listen_claimed"}},
-										0,
-										0,
-									},
+									[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("claim_a")}, 0, 0},
 									[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_node_msg_net_err"}},
 									[]any{alSym("ret"), []any{nil}},
 								},
@@ -11033,6 +11056,9 @@ func xaAcrReactorNodeRoutines() any {
 								[]any{
 									[]any{alSym("one"), alSym("ptr"), []any{alSym("alloca"), 4}},
 									[]any{alSym("sa"), alSym("ptr"), []any{alSym("alloca"), 16}},
+									[]any{alSym("sa_out_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
+									[]any{alSym("alen_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 8}}},
+									[]any{alSym("bport"), alSym("i64"), alSym("pi")},
 								},
 								[]any{alSym("store"), alSym("i32"), alSym("one"), 0, []any{alSym("trunc"), alSym("i32"), 1}},
 								[]any{
@@ -11077,13 +11103,7 @@ func xaAcrReactorNodeRoutines() any {
 									[]any{
 										alSym("progn"),
 										[]any{alSym("sys-void"), alSym("close"), alSym("fd")},
-										[]any{
-											alSym("store-rel"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_node_listen_claimed"}},
-											0,
-											0,
-										},
+										[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("claim_a")}, 0, 0},
 										[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_node_msg_bind_err"}},
 										[]any{alSym("ret"), []any{nil}},
 									},
@@ -11094,15 +11114,51 @@ func xaAcrReactorNodeRoutines() any {
 									[]any{
 										alSym("progn"),
 										[]any{alSym("sys-void"), alSym("close"), alSym("fd")},
-										[]any{
-											alSym("store-rel"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_node_listen_claimed"}},
-											0,
-											0,
-										},
+										[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("claim_a")}, 0, 0},
 										[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_node_msg_bind_err"}},
 										[]any{alSym("ret"), []any{nil}},
+									},
+								},
+								[]any{
+									alSym("memset"),
+									[]any{alSym("i64->ptr"), alSym("sa_out_i")},
+									[]any{alSym("trunc"), alSym("i8"), 0},
+									16,
+								},
+								[]any{
+									alSym("store"),
+									alSym("i32"),
+									[]any{alSym("i64->ptr"), alSym("alen_i")},
+									0,
+									[]any{alSym("trunc"), alSym("i32"), 16},
+								},
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym(">="),
+										[]any{alSym("call"), "rt_acr_sys_getsockname", alSym("fd"), alSym("sa_out_i"), alSym("alen_i")},
+										0,
+									},
+									[]any{
+										alSym("set!"),
+										alSym("bport"),
+										[]any{
+											alSym("or"),
+											[]any{
+												alSym("shl"),
+												[]any{
+													alSym("zext"),
+													alSym("i64"),
+													[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("sa_out_i")}, 2},
+												},
+												8,
+											},
+											[]any{
+												alSym("zext"),
+												alSym("i64"),
+												[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("sa_out_i")}, 3},
+											},
+										},
 									},
 								},
 								[]any{
@@ -11175,7 +11231,7 @@ func xaAcrReactorNodeRoutines() any {
 											alSym("i64"),
 											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_listen_port"}},
 											0,
-											alSym("pi"),
+											alSym("bport"),
 										},
 										[]any{
 											alSym("store-rel"),
@@ -11302,6 +11358,19 @@ func xaAcrReactorNodeRoutines() any {
 					[]any{
 						[]any{alSym("ni"), alSym("i64"), []any{alSym("sar"), alSym("wn"), 3}},
 						[]any{alSym("pi"), alSym("i64"), []any{alSym("sar"), alSym("wp"), 3}},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("or"),
+							[]any{alSym("=="), alSym("ni"), 0},
+							[]any{alSym("=="), alSym("ni"), 4294967295},
+						},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_node_msg_id0"}},
+							[]any{alSym("ret"), []any{nil}},
+						},
 					},
 					[]any{
 						alSym("if"),

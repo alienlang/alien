@@ -1147,8 +1147,9 @@
 (def xaire-reify-mem-val ((v any) (mem xaae-mem-map))
   (xaire-reify-mem-loop 'enter v nil mem))
 
-;; Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href or an arena wrapper through
-;; pairs, vectors or maps; such keys need a canonical form because host `equal` would compare their addresses/generations.
+;; Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href, arena wrapper, or
+;; internal map-entry box (xaire-mkv / nanreg) through pairs, vectors, structs or maps; such keys need a canonical form
+;; because host `equal` would compare their addresses, generations, or internal wrapper boxes.
 (def xaire-key-canon-loop ((wl xaae-any-list) (top bool)) -> bool
   (if (null wl)
     nil
@@ -1157,6 +1158,8 @@
       (cond
         ((xaire-tag-head-p v 'xaire-href) t)
         ((xaire-tag-head-p v 'xaire-aobj) (if top (xaire-key-canon-loop (cons (nth 2 v) rem) nil) t))
+        ((xaire-tag-head-p v 'xaire-struct) (xaire-key-canon-loop (append (nth 2 v) rem) nil))
+        ((or (xaire-mkv-p v) (xaire-nanreg-key-p v)) t)
         ((and (pairp v) (not (xaire-raw-p v)) (not (xaire-special-val-p v)))
          (xaire-key-canon-loop (cons (car v) (cons (cdr v) rem)) nil))
         ((vecp v) (xaire-key-canon-loop (append (xaire-vec-to-list v) rem) nil))

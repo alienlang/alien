@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 805 fns, 0 structs | 97 effectful]
+// [Alien pure view (go) | 816 fns, 0 structs | 97 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -3614,7 +3614,7 @@ func xaXaoMkEtaParams(idx any, n any, acc any) any {
 	}
 }
 
-// Returns a parallel boolean mask marking parameter slots typed as effect-polymorphic `(fn ... !e)`, or `nil` if none.
+// Returns a parallel boolean mask marking parameter slots typed as effectful or effect-polymorphic `(fn ... !cap/!e)`, or `nil` if none.
 func xaXaoEffpolyParamMask(rawps any, anyp any, acc any) any {
 	if (rawps == nil) {
 		if alTruthy(anyp) {
@@ -3624,7 +3624,7 @@ func xaXaoEffpolyParamMask(rawps any, anyp any, acc any) any {
 		}
 	} else {
 		ef := xaFncapRawtFnEff(alHead(rawps))
-		isep := ((!(ef == nil)) && (!(alTail(ef) == nil)))
+		isep := ((!(ef == nil)) && ((nth(1, ef) > 0) || (!(nth(2, ef) == nil))))
 		return xaXaoEffpolyParamMask(alTail(rawps), alOr(anyp, func() any { return isep }), alCons(isep, acc))
 	}
 }
@@ -3651,10 +3651,18 @@ func xaXaoEffFnArity(arg any, shad any, funs any, globs any) any {
 		return -1
 	} else {
 		nm := alStr(arg)
-		if alTruthy(xaSbHasP(nm, shad)) {
+		low := stringDowncase(nm)
+		if (alTruthy(xaSbHasP(nm, shad)) || alTruthy(xaSbHasP(low, shad))) {
 			return -1
 		} else {
-			frec := xaSbGetVal(nm, funs)
+			frec := func() any {
+				h := xaSbGetVal(nm, funs)
+				if (h == nil) {
+					return xaSbGetVal(low, funs)
+				} else {
+					return h
+				}
+			}()
 			if ((frec == nil) || (numberp(nth(1, frec)) == nil) || (nth(1, frec) < 0)) {
 				return -1
 			} else if (xaXaoFnCapMask(nm, globs) > 0) {
@@ -3666,22 +3674,25 @@ func xaXaoEffFnArity(arg any, shad any, funs any, globs any) any {
 	}
 }
 
-// Wraps any direct effectful function symbol in an effect-polymorphic argument slot with a local eta-lambda so XAO emits `xfn:` instead of `xclo:`.
+// Builds a local eta-lambda `(lambda (__xa_ep0 ...) (fn __xa_ep0 ...))` for an eligible effectful function symbol, else returns `arg`.
+func xaXaoEtaWrapFn(arg any, shad any, funs any, globs any) any {
+	ar := xaXaoEffFnArity(arg, shad, funs, globs)
+	if (ar >= 0) {
+		ps := xaXaoMkEtaParams(0, ar, nil)
+		return []any{alSym("lambda"), ps, alCons(arg, ps)}
+	} else {
+		return arg
+	}
+}
+
+// Wraps any direct effectful function symbol in an effect-typed or effect-polymorphic argument slot with a local eta-lambda so XAO emits `xfn:` instead of `xclo:`.
 func xaXaoEtaWrapCallArgs(args any, epmask any, shad any, funs any, globs any, acc any) any {
 	if (args == nil) {
 		return reverse(acc)
 	} else {
 		a := alHead(args)
 		isep := alAnd(pairp(epmask), func() any { return alHead(epmask) })
-		ar := func() any { if alTruthy(isep) { return xaXaoEffFnArity(a, shad, funs, globs) }; return -1 }()
-		na := func() any {
-			if (ar >= 0) {
-				ps := xaXaoMkEtaParams(0, ar, nil)
-				return []any{alSym("lambda"), ps, alCons(a, ps)}
-			} else {
-				return a
-			}
-		}()
+		na := func() any { if alTruthy(isep) { return xaXaoEtaWrapFn(a, shad, funs, globs) }; return a }()
 		return xaXaoEtaWrapCallArgs(
 			alTail(args),
 			func() any { if pairp(epmask) { return alTail(epmask) }; return nil }(),
@@ -3690,6 +3701,42 @@ func xaXaoEtaWrapCallArgs(args any, epmask any, shad any, funs any, globs any, a
 			globs,
 			alCons(na, acc),
 		)
+	}
+}
+
+// Wraps only the leading `npos` positional arguments of an `apply` call (leaving the trailing list argument untouched).
+func xaXaoEtaWrapApplyArgs(args any, npos any, epmask any, shad any, funs any, globs any, acc any) any {
+	if ((args == nil) || (npos <= 0)) {
+		return xaRevPrepend(acc, args)
+	} else {
+		a := alHead(args)
+		isep := alAnd(pairp(epmask), func() any { return alHead(epmask) })
+		na := func() any { if alTruthy(isep) { return xaXaoEtaWrapFn(a, shad, funs, globs) }; return a }()
+		return xaXaoEtaWrapApplyArgs(
+			alTail(args),
+			(npos - 1),
+			func() any { if pairp(epmask) { return alTail(epmask) }; return nil }(),
+			shad,
+			funs,
+			globs,
+			alCons(na, acc),
+		)
+	}
+}
+
+// Looks up the effect-parameter boolean mask for an unshadowed callee `cname` when `nargs` matches (or is <= arity for `apply`).
+func xaXaoCalleeEffMask(cname any, nargs any, isApply any, shad any, stypes any) any {
+	low := stringDowncase(cname)
+	if (alTruthy(xaSbHasP(cname, shad)) || alTruthy(xaSbHasP(low, shad)) || (stypes == nil)) {
+		return nil
+	} else {
+		gh := xaSbGetVal(alCat(" ?gfn:", low), stypes)
+		if ((!(gh == nil)) &&
+			alTruthy(func() any { if alTruthy(isApply) { return (nargs <= xaListLen(alHead(gh))) }; return alEqual(nargs, xaListLen(alHead(gh))) }())) {
+			return xaXaoEffpolyParamMask(alHead(gh), nil, nil)
+		} else {
+			return nil
+		}
 	}
 }
 
@@ -3825,21 +3872,43 @@ func xaXaoEtaEval(expr any, shad any, funs any, globs any, stypes any, kstk any)
 					)
 				}
 			} else {
-				epmask := func() any {
-					if (alTruthy(xaSbHasP(hn, shad)) ||
-						(stypes == nil) ||
-						(xaSbGetVal(alCat(" ?fneffdecl:", hn), stypes) == nil)) {
-						return nil
+				lowhn := stringDowncase(hn)
+				args1 := func() any {
+					if ((alEqual(lowhn, "funcall") || alEqual(lowhn, "__xa_b_funcall")) &&
+						(xaSbHasP(hn, shad) == nil) &&
+						(xaSbHasP(lowhn, shad) == nil) &&
+						pairp(args) &&
+						symbolp(alHead(args)) &&
+						(!(alHead(args) == nil))) {
+						callee := alHead(args)
+						cargs := alTail(args)
+						epmask := xaXaoCalleeEffMask(alStr(callee), xaListLen(cargs), nil, shad, stypes)
+						wcallee := xaXaoEtaWrapFn(callee, shad, funs, globs)
+						wcargs := func() any { if (epmask == nil) { return cargs }; return xaXaoEtaWrapCallArgs(cargs, epmask, shad, funs, globs, nil) }()
+						return alCons(wcallee, wcargs)
+					} else if ((alEqual(lowhn, "apply") || alEqual(lowhn, "__xa_b_apply")) &&
+						(xaSbHasP(hn, shad) == nil) &&
+						(xaSbHasP(lowhn, shad) == nil) &&
+						pairp(args) &&
+						pairp(alTail(args)) &&
+						symbolp(alHead(args)) &&
+						(!(alHead(args) == nil))) {
+						callee := alHead(args)
+						cargs := alTail(args)
+						npos := (xaListLen(cargs) - 1)
+						epmask := func() any { if (npos > 0) { return xaXaoCalleeEffMask(alStr(callee), npos, true, shad, stypes) }; return nil }()
+						wcallee := xaXaoEtaWrapFn(callee, shad, funs, globs)
+						wcargs := func() any { if (epmask == nil) { return cargs }; return xaXaoEtaWrapApplyArgs(cargs, npos, epmask, shad, funs, globs, nil) }()
+						return alCons(wcallee, wcargs)
 					} else {
-						gh := xaSbGetVal(alCat(" ?gfn:", hn), stypes)
-						if ((!(gh == nil)) && alEqual(xaListLen(args), xaListLen(alHead(gh)))) {
-							return xaXaoEffpolyParamMask(alHead(gh), nil, nil)
+						epmask := xaXaoCalleeEffMask(hn, xaListLen(args), nil, shad, stypes)
+						if (epmask == nil) {
+							return args
 						} else {
-							return nil
+							return xaXaoEtaWrapCallArgs(args, epmask, shad, funs, globs, nil)
 						}
 					}
 				}()
-				args1 := func() any { if (epmask == nil) { return args }; return xaXaoEtaWrapCallArgs(args, epmask, shad, funs, globs, nil) }()
 				if (args1 == nil) {
 					return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
 				} else {
@@ -4276,7 +4345,12 @@ func xaXaoChkIfitems(xs any) any {
 														return alOr(
 															alAnd(alEqual(mh, "__xa_data_base"), func() any { return xaXaoDbasePinOkP(m) }),
 															func() any {
-																return alAnd(alEqual(mh, "__xa_type_meta"), func() any { return xaTaValidMetaP(m) })
+																return alOr(
+																	alAnd(alEqual(mh, "__xa_type_meta"), func() any { return xaTaValidMetaP(m) }),
+																	func() any {
+																		return alAnd(alEqual(mh, "__xa_mod_meta"), func() any { return xaModValidMetaP(m) })
+																	},
+																)
 															},
 														)
 													},
@@ -4540,6 +4614,7 @@ func xaXaoOptHooksA64(localSet any, force any) any {
 func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any) any {
 	ifm := xaXifPickItemMetas(ifitems, nil)
 	mforms := xaExpandProgramIf(forms0, ifm)
+	privmap := func() any { if alTruthy(xaModHasFormsP(forms0)) { return alTail(xaModUnitIface(forms0, ifm)) }; return nil }()
 	_pchk := xaCheckPureSyntax(mforms)
 	noTc := xaCliNoTypecheckP()
 	strictTc := func() any { if alEqual(objid, "std_") { return nil }; return xaCliStrictTypesP() }()
@@ -4547,7 +4622,7 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	mod0b := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
-	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, mod0e)
+	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e)
 	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(mod1u, nil)
@@ -4952,6 +5027,7 @@ func xaAirXaoX64CompilePar(funcs any, modData any, fnLblMap any, dataMap any, cm
 func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any) any {
 	ifm := xaXifPickItemMetas(ifitems, nil)
 	mforms := xaExpandProgramIf(forms0, ifm)
+	privmap := func() any { if alTruthy(xaModHasFormsP(forms0)) { return alTail(xaModUnitIface(forms0, ifm)) }; return nil }()
 	_pchk := xaCheckPureSyntax(mforms)
 	noTc := xaCliNoTypecheckP()
 	strictTc := func() any { if alEqual(objid, "std_") { return nil }; return xaCliStrictTypesP() }()
@@ -4959,7 +5035,7 @@ func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks a
 	mod0b := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
-	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, mod0e)
+	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e)
 	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(mod1u, nil)
@@ -5539,7 +5615,9 @@ func xaXifMetaTriggers(metas any, acc any) any {
 		return acc
 	} else {
 		m := alHead(metas)
-		if alEqual(alHead(m), alSym("__xa_data_meta")) {
+		if (alEqual(alHead(m), alSym("__xa_mod_meta")) || alEqual(alHead(m), alSym("__xa_data_base"))) {
+			return xaXifMetaTriggers(alTail(metas), acc)
+		} else if alEqual(alHead(m), alSym("__xa_data_meta")) {
 			return xaXifMetaTriggers(
 				alTail(metas),
 				xaXifVariantNames(nth(3, m), alCons(stringDowncase(alStr(nth(1, m))), acc)),
@@ -5689,6 +5767,40 @@ func xaXifExpandModForms(forms0 any, ifm any, partial any) any {
 	return xaExpandModulesIfOpt(xaXifStripForms(forms0, nil), ifm, partial)
 }
 
+// Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set.
+func xaXifCollectTypeSyms(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(x) {
+			return xaXifCollectTypeSyms(
+				rem,
+				func() any { if (x == nil) { return acc }; return xaAvlPut(stringDowncase(alStr(x)), true, acc) }(),
+			)
+		} else if pairp(x) {
+			return xaXifCollectTypeSyms(alCons(alHead(x), alCons(alTail(x), rem)), acc)
+		} else {
+			return xaXifCollectTypeSyms(rem, acc)
+		}
+	}
+}
+
+// Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable.
+func xaXifUdefsSigTypes(defs any, acc any) any {
+	if (defs == nil) {
+		return acc
+	} else {
+		f := alHead(defs)
+		if alTruthy(xaXifDefShapeOkP(f)) {
+			return xaXifUdefsSigTypes(alTail(defs), xaXifCollectTypeSyms(xaXifStubRawTypes(f), acc))
+		} else {
+			return xaXifUdefsSigTypes(alTail(defs), acc)
+		}
+	}
+}
+
 // Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 // and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 // !caps: !jit
@@ -5704,6 +5816,9 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any) any {
 			return forms0
 		}
 	}()
+	uif := func() any { if alTruthy(xaModHasFormsP(forms0)) { return xaModUnitIface(forms0, ifm) }; return alCons(nil, nil) }()
+	modMetas := alHead(uif)
+	privmap := alTail(uif)
 	tares := xaTaXifExpandIf(mforms0, ifm)
 	mforms := alHead(tares)
 	tmetas := alTail(tares)
@@ -5715,16 +5830,22 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any) any {
 	stbl := xaMacCollectBodies(sd, xaMacCollectHdrs(sd, seed, alltp))
 	exp := xaMacExpandTopLoop(sd, stbl, alCons(1, nil), nil)
 	sdmetas := xaXifPick(exp, []any{"__xa_struct_meta", "__xa_data_meta"}, nil)
-	metas := xaAppendFast(tmetas, sdmetas)
 	mod1 := xaScanPreMetas(sdmetas, xaCmodNew())
 	tt := xaCmodTyptbl(mod1)
 	stypes := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
-	gdefs := xaXifPick(exp, []any{"defun"}, nil)
-	_rsv := xaXaoChkReservedDefs(xaAppendFast(mforms, gdefs))
+	gdefs0 := xaXifPick(exp, []any{"defun"}, nil)
+	_rsv := xaXaoChkReservedDefs(xaAppendFast(mforms, gdefs0))
+	gpub := xaModFilterPubDefs(gdefs0, privmap, nil, nil)
+	gdefs := alHead(gpub)
+	gpubSet := alTail(gpub)
+	gpubKeys := func() any { if (privmap == nil) { return nil }; return xaAvlKeysStk([]any{gpubSet}, nil) }()
 	udefs := xaXifPick(mforms, []any{"def", "defun"}, nil)
+	sigTypes := func() any { if (privmap == nil) { return nil }; return xaXifUdefsSigTypes(udefs, nil) }()
+	pubMetas := xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, nil)
+	metas := xaAppendFast(modMetas, pubMetas)
 	r1 := xaXifSigLines(reverse(udefs), stypes, nil, nil, nil)
 	r2 := xaXifSigLines(reverse(gdefs), stypes, true, alTail(r1), alHead(r1))
-	trigs0 := xaXifDefTriggers(gdefs, xaXifMetaTriggers(metas, nil))
+	trigs0 := xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, nil))
 	mtrig := xaXifModTriggers(forms0, nil, trigs0)
 	trigs := xaXifSlashModTriggers(trigs0, alHead(mtrig), alTail(mtrig))
 	tline := xaJoinRev(alCons("\n", xaXifJoinNames(trigs, []any{"T"})))
@@ -6092,13 +6213,14 @@ func xaXifPreMarkGen(items any, ifm any, mod any) any {
 }
 
 // Expand built-in macros (`struct`/`data`/type aliases) against sibling metas and the linker's ADT tag-base pins,
-// enforce reserved stdlib names on expanded defs (unless compiling `std_`), resolve caller and sibling aliases for
-// Wave-2 pre-marking, and scan.
-func xaXifScanUnit(forms any, objid any, items any, ifm any, mod any) any {
+// localize module-private generated struct/data helpers, enforce reserved stdlib names on expanded defs (unless
+// compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
+func xaXifScanUnit(forms any, objid any, items any, ifm any, privmap any, mod any) any {
 	_pchk := xaCheckPureSyntax(forms)
 	_nchk := xaModChkNestedModimp(forms)
 	mforms := func() any { if alTruthy(xaModHasFormsP(forms)) { return xaExpandModulesIf(forms, ifm) }; return forms }()
-	xforms := xaExpandMacrosSeeded(mforms, xaAppendFast(ifm, xaXifPickDbasePins(items, nil)))
+	xforms0 := xaExpandMacrosSeeded(mforms, xaAppendFast(ifm, xaXifPickDbasePins(items, nil)))
+	xforms := xaModLocalizePrivDefs(xforms0, privmap, nil)
 	_rsv := func() any { if alEqual(objid, "std_") { return true }; return xaXaoChkReservedDefs(xforms) }()
 	aliasMetas := xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm))
 	__th_1 := mod
@@ -10405,9 +10527,84 @@ func xaXaoPrescanTypes(units any, acc any) any {
 	}
 }
 
+// Convert a list of `(__xa_mod_meta mname exps typs nullaries macs)` records into prelude-safe tuples without internal symbols.
+func xaXaoModMetasToEntries(ms any, acc any) any {
+	if (ms == nil) {
+		return reverse(acc)
+	} else {
+		m := alHead(ms)
+		return xaXaoModMetasToEntries(alTail(ms), alCons(alTail(m), acc))
+	}
+}
+
+// Merge one unit's extracted module interfaces into the manifest-wide `seed-mods` AVL map, rejecting duplicate module names.
+func xaXaoMergeUnitMods(ms any, seen any, acc any) any {
+	if (ms == nil) {
+		return alCons(seen, acc)
+	} else {
+		m := alHead(ms)
+		mnm := stringDowncase(nth(1, m))
+		if (!(xaSbHasP(mnm, seen) == nil)) {
+			panic(alCat("Module error: duplicate module ", mnm))
+		} else {
+			return xaXaoMergeUnitMods(alTail(ms), xaAvlPut(mnm, true, seen), alCons(m, acc))
+		}
+	}
+}
+
+// Prescan every unit in a macro-prelude manifest to collect all `(module ...)` interfaces for cross-unit `(import ...)`.
+func xaXaoPrescanMods(units any, seen any, acc any) any {
+	if (units == nil) {
+		return reverse(acc)
+	} else {
+		u := alHead(units)
+		if alTruthy(xaModHasFormsP(u)) {
+			uif := xaModUnitIface(u, nil)
+			mr := xaXaoMergeUnitMods(alHead(uif), seen, acc)
+			return xaXaoPrescanMods(alTail(units), alHead(mr), alTail(mr))
+		} else {
+			return xaXaoPrescanMods(alTail(units), seen, acc)
+		}
+	}
+}
+
+// Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
+func xaXaoOtherModsForUnit(forms any, allMods any, acc any) any {
+	if (allMods == nil) {
+		return xaModIfmMods(reverse(acc), nil)
+	} else {
+		m := alHead(allMods)
+		mnm := stringDowncase(nth(1, m))
+		if alTruthy(xaXaoUnitDefinesModP(forms, mnm)) {
+			return xaXaoOtherModsForUnit(forms, alTail(allMods), acc)
+		} else {
+			return xaXaoOtherModsForUnit(forms, alTail(allMods), alCons(m, acc))
+		}
+	}
+}
+
+// Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
+func xaXaoUnitDefinesModP(forms any, mnm any) any {
+	if (forms == nil) {
+		return nil
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "module") &&
+			pairp(alTail(f)) &&
+			symbolp(nth(1, f)) &&
+			alEqual(stringDowncase(alStr(nth(1, f))), mnm)) {
+			return true
+		} else {
+			return xaXaoUnitDefinesModP(alTail(forms), mnm)
+		}
+	}
+}
+
 // Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
 // !caps: !jit
-func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any, outerTypes any) any {
+func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any, outerTypes any, outerMods any) any {
 	if (units == nil) {
 		return alCons(pubRmap, reverse(uinfoAcc))
 	} else {
@@ -10417,7 +10614,8 @@ func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any, outerTypes a
 		_chk3 := xaUmacChkNoXamPreOnly(u0)
 		hasm := xaModHasFormsP(u0)
 		modExps := func() any { if alTruthy(hasm) { return xaXaoUnitModExports(u0, nil) }; return nil }()
-		um0 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(xaExpandModulesWithTypes(u0, outerTypes)) }; return u0 }()
+		seedMods := func() any { if (alTruthy(hasm) && (!(outerMods == nil))) { return xaXaoOtherModsForUnit(u0, outerMods, nil) }; return nil }()
+		um0 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(xaExpandModulesWithModsOpt(u0, outerTypes, seedMods, nil)) }; return u0 }()
 		um := func() any { if alTruthy(hasm) { return xaXaoExpandPrivModMacs(um0, modExps) }; return um0 }()
 		privRmap := xaXaoCollectPrivRmap(um, uid, nil)
 		pubRmap1 := xaXaoCollectPubRmap(um, uid, pubRmap)
@@ -10427,6 +10625,7 @@ func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any, outerTypes a
 			pubRmap1,
 			alCons([]any{uid, modExps, um, privRmap}, uinfoAcc),
 			outerTypes,
+			outerMods,
 		)
 	}
 }
@@ -11010,25 +11209,27 @@ func xaXaoPreTypeEntries(keys any, types any, acc any) any {
 	}
 }
 
-// Include the header lookup in the prelude so its consumer uses the same struct field syntax as prelude extraction.
+// Include the outer type and module headers in the prelude so consumers use the same struct field syntax and cross-unit imports as prelude extraction.
 // !caps: !jit
 func xaXaoMacroPrelude(units any) any {
 	outerTypes := xaXaoPrescanTypes(units, nil)
-	items := xaXaoMacroPreludeWithTypes(units, outerTypes)
-	if (alTruthy(items) && alTruthy(outerTypes)) {
+	outerMods := xaXaoPrescanMods(units, nil, nil)
+	items0 := xaXaoMacroPreludeWithTypes(units, outerTypes, outerMods)
+	items1 := func() any { if (alTruthy(items0) && alTruthy(outerMods)) { return alCons([]any{alSym("xao-pre-mods"), xaXaoModMetasToEntries(outerMods, nil)}, items0) }; return items0 }()
+	if (alTruthy(items1) && alTruthy(outerTypes)) {
 		return alCons([]any{
 			alSym("xao-pre-types"),
 			xaXaoPreTypeEntries(xaAvlKeysStk([]any{outerTypes}, nil), outerTypes, nil),
-		}, items)
+		}, items1)
 	} else {
-		return items
+		return items1
 	}
 }
 
 // Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
 // !caps: !jit
-func xaXaoMacroPreludeWithTypes(units any, outerTypes any) any {
-	p1 := xaXaoPass1Units(units, 0, nil, nil, outerTypes)
+func xaXaoMacroPreludeWithTypes(units any, outerTypes any, outerMods any) any {
+	p1 := xaXaoPass1Units(units, 0, nil, nil, outerTypes, outerMods)
 	pubRmap := alHead(p1)
 	uinfos := alTail(p1)
 	p2 := xaXaoPass2Units(uinfos, pubRmap, nil, nil, nil, nil, alCons(nil, nil), nil)
@@ -11278,6 +11479,22 @@ func xaXaoReadPreTypes(entries any, acc any) any {
 	}
 }
 
+// Decode validated `(mname exps typs nullaries macs)` entries from `xao-pre-mods` back into `__xa_mod_meta` records.
+func xaXaoReadPreMods(entries any, acc any) any {
+	if (entries == nil) {
+		return reverse(acc)
+	} else if (!pairp(entries)) {
+		panic("Malformed XAO macro prelude module headers")
+	} else {
+		m := alCons(alSym("__xa_mod_meta"), alHead(entries))
+		if alTruthy(xaModValidMetaP(m)) {
+			return xaXaoReadPreMods(alTail(entries), alCons(m, acc))
+		} else {
+			panic("Malformed XAO macro prelude module header")
+		}
+	}
+}
+
 // Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 // !caps: !jit
 func xaXaoExpandUnit(unitForms any, preludeItems any, unitIdxStr any) any {
@@ -11297,13 +11514,27 @@ func xaXaoExpandUnit(unitForms any, preludeItems any, unitIdxStr any) any {
 		}
 	}()
 	outerTypes := func() any { if alTruthy(hasTypes) { return xaXaoReadPreTypes(nth(1, alHead(prelude)), nil) }; return nil }()
-	pitems := func() any { if alTruthy(hasTypes) { return alTail(prelude) }; return prelude }()
+	pitems0 := func() any { if alTruthy(hasTypes) { return alTail(prelude) }; return prelude }()
+	hasMods := (pairp(pitems0) &&
+		pairp(alHead(pitems0)) &&
+		alEqual(alHead(alHead(pitems0)), alSym("xao-pre-mods")))
+	_mhdr := func() any {
+		if (alTruthy(hasMods) &&
+			(!(pairp(alTail(alHead(pitems0))) && (alTail(alTail(alHead(pitems0))) == nil)))) {
+			panic("Malformed XAO macro prelude module headers")
+		} else {
+			return true
+		}
+	}()
+	outerMods := func() any { if alTruthy(hasMods) { return xaXaoReadPreMods(nth(1, alHead(pitems0)), nil) }; return nil }()
+	pitems := func() any { if alTruthy(hasMods) { return alTail(pitems0) }; return pitems0 }()
 	_chk3 := xaUmacChkNoXamPreOnly(uforms)
 	_chk3b := xaUmacChkNoXamDefs(uforms)
 	_chk3p := xaUmacChkNoXamIn(pitems, true)
 	_nchk := xaModChkNestedModimp(uforms)
 	hasm := xaModHasFormsP(uforms)
-	umforms := func() any { if alTruthy(hasm) { return xaExpandModulesWithTypes(uforms, outerTypes) }; return uforms }()
+	seedMods := func() any { if (alTruthy(hasm) && (!(outerMods == nil))) { return xaXaoOtherModsForUnit(uforms, outerMods, nil) }; return nil }()
+	umforms := func() any { if alTruthy(hasm) { return xaExpandModulesWithModsOpt(uforms, outerTypes, seedMods, nil) }; return uforms }()
 	umchk := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(umforms) }; return umforms }()
 	ufnNames := xaXaoUnitFnNames(umchk, nil)
 	otherP := xaXaoExtractOtherPrelude(pitems, unitIdxStr, ufnNames, nil)

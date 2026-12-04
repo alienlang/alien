@@ -4682,7 +4682,7 @@ function xaAcrRtAbiRoutines() {
             ],
             [
               sym("if"),
-              [sym("!="), sym("dst_node"), sym("my_node")],
+              [sym("and"), [sym("!="), sym("dst_node"), sym("my_node")], [sym("!="), sym("dst_node"), 0n]],
               [sym("tailcall"), "rt_acr_node_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
             ],
             [
@@ -5030,7 +5030,7 @@ function xaAcrRtAbiRoutines() {
           ],
           [
             sym("if"),
-            [sym("=="), sym("dst_node"), sym("my_node")],
+            [sym("or"), [sym("=="), sym("dst_node"), sym("my_node")], [sym("=="), sym("dst_node"), 0n]],
             [
               sym("progn"),
               [
