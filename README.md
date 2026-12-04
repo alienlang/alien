@@ -133,7 +133,7 @@ theorem unwrap_positive_spec (__xal_var_opt : OptionVal Int) (__xal_var_fallback
   (if (> spend balance) 0 (- balance spend)))  ; dropping the `if` fails --verify / --verify-native
 ```
 
-If a refactor drops the guard, unit tests with `spend <= balance` still pass, but both `alien --verify-native` and `alien --verify` reject the changed implementation. See the 13 auto-extracted freebie theorems in [`bench/verify/contracts_demo.lean`](bench/verify/contracts_demo.lean), 8 compiler/evaluator theorems in [`bench/verify/alien_proofs.lean`](bench/verify/alien_proofs.lean), and [Why Formal Verification & Workflows](docs/verification-and-security.md#why-formal-verification-and-why-lean-4).
+If a refactor drops the guard, unit tests with `spend <= balance` still pass, but both `alien --verify-native` and `alien --verify` reject the changed implementation. See the 13 auto-extracted freebie theorems in [`bench/verify/contracts_demo.lean`](bench/verify/contracts_demo.lean), 8 compiler/evaluator theorems in [`bench/verify/alien_proofs.lean`](bench/verify/alien_proofs.lean), [Empirical Proof: Real Bugs Caught by Verification](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification), and [Why Formal Verification & Workflows](docs/verification-and-security.md#why-formal-verification-and-why-lean-4).
 
 ### 2. Parameterized Containers, Polymorphic Functions & Typed `Result`
 
@@ -523,7 +523,7 @@ In runtime comparison on the `1.36M`-node corpus, Alien `-O2` beats `rustc -O` b
 
 ### Verifiability & Token Efficiency
 
-Strict immutability, purity by default, and GC let Alien extract unmodified functions straight into **Lean 4** with **0 static hazards** (vs `145` in Rust and `967` in C11), giving free regression-proof guarantees ([`contracts_demo.lean`](bench/verify/contracts_demo.lean), [`alien_proofs.lean`](bench/verify/alien_proofs.lean), [full guide](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)) alongside the lowest LLM token and LOC count across all 6 languages:
+Strict immutability, purity by default, and GC let Alien extract unmodified functions straight into **Lean 4** with **0 static hazards** (vs `145` in Rust and `967` in C11), giving free regression-proof guarantees ([`contracts_demo.lean`](bench/verify/contracts_demo.lean), [`alien_proofs.lean`](bench/verify/alien_proofs.lean), [real bugs caught by verification](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification), [full guide](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)) alongside the lowest LLM token and LOC count across all 6 languages:
 
 ![Formal Verifiability with Lean 4: Why Purity, Immutability & GC Matter](docs/assets/bench-verification.svg)
 
