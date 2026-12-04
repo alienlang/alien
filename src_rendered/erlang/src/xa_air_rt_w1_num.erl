@@ -3521,7 +3521,7 @@ xa_air_rt_w1n_routines() ->
                 [sci, b1, ['u>=', ['+', exp, 4], 19]],
                 [int_d, i64, ['+', exp, 1]],
                 [pos, i64, sign],
-                [m1e8, i64, -6067343680855748867]
+                [m10k, i64, 3777893186295716171]
             ],
             [store, i8, buf, 0, [trunc, i8, 45]],
             [
@@ -3543,34 +3543,11 @@ xa_air_rt_w1n_routines() ->
                 ],
                 [
                     while,
-                    ['u>=', u, 100000000],
-                    [
-                        'let*',
-                        [
-                            [q, i64, [shr, [umulh, u, m1e8], 26]],
-                            [r, i64, ['-', u, ['*', q, 100000000]]],
-                            [hi4, i64, [shr, ['*', r, 109951163], 40]],
-                            [lo4, i64, ['-', r, ['*', hi4, 10000]]],
-                            [h1, i64, [shr, ['*', hi4, 5243], 19]],
-                            [h0, i64, ['-', hi4, ['*', h1, 100]]],
-                            [l1, i64, [shr, ['*', lo4, 5243], 19]],
-                            [l0, i64, ['-', lo4, ['*', l1, 100]]]
-                        ],
-                        ['set!', u, q],
-                        ['set!', wp, ['ptr+', wp, -8]],
-                        [store, i16, wp, 0, [load, i16, ['i64->ptr', ['+', tbl_i, [shl, h1, 1]]], 0]],
-                        [store, i16, wp, 2, [load, i16, ['i64->ptr', ['+', tbl_i, [shl, h0, 1]]], 0]],
-                        [store, i16, wp, 4, [load, i16, ['i64->ptr', ['+', tbl_i, [shl, l1, 1]]], 0]],
-                        [store, i16, wp, 6, [load, i16, ['i64->ptr', ['+', tbl_i, [shl, l0, 1]]], 0]]
-                    ]
-                ],
-                [
-                    'if',
                     ['u>=', u, 10000],
                     [
                         'let*',
                         [
-                            [q, i64, [shr, ['*', u, 109951163], 40]],
+                            [q, i64, [shr, [umulh, u, m10k], 11]],
                             [r, i64, ['-', u, ['*', q, 10000]]],
                             [rhi, i64, [shr, ['*', r, 5243], 19]],
                             [rlo, i64, ['-', r, ['*', rhi, 100]]]
@@ -3853,21 +3830,11 @@ xa_air_rt_w1n_routines() ->
                     ['set!', jj, ['-', ['+', ['+', pb_m1, 125], q], ['+', e2, 64]]],
                     ['set!', e10, q],
                     [
-                        'if',
-                        ['u<', q, 64],
-                        [
-                            'let',
-                            [[ep, ptr, ['i64->ptr', ['+', ['val->i64', [data, "rt_d_w1n_ryu_hot_inv"]], [shl, q, 4]]]]],
-                            ['set!', elo, [load, i64, ep, 0]],
-                            ['set!', ehi, [load, i64, ep, 8]]
-                        ],
-                        [
-                            'let-mv',
-                            [[rlo, i64], [rhi, i64]],
-                            [call, "rt_w1n_ryu_ent_cold", q, 1],
-                            ['set!', elo, rlo],
-                            ['set!', ehi, rhi]
-                        ]
+                        'let-mv',
+                        [[rlo, i64], [rhi, i64]],
+                        [call, "rt_ryu_ent_mv", q, 1],
+                        ['set!', elo, rlo],
+                        ['set!', ehi, rhi]
                     ],
                     [
                         'if',
@@ -3901,21 +3868,11 @@ xa_air_rt_w1n_routines() ->
                     ['set!', jj, ['+', ['-', q, pb_m1], 60]],
                     ['set!', e10, ['+', q, e2]],
                     [
-                        'if',
-                        ['u<', ii, 64],
-                        [
-                            'let',
-                            [[ep, ptr, ['i64->ptr', ['+', ['val->i64', [data, "rt_d_w1n_ryu_hot_pos"]], [shl, ii, 4]]]]],
-                            ['set!', elo, [load, i64, ep, 0]],
-                            ['set!', ehi, [load, i64, ep, 8]]
-                        ],
-                        [
-                            'let-mv',
-                            [[rlo, i64], [rhi, i64]],
-                            [call, "rt_w1n_ryu_ent_cold", ii, 0],
-                            ['set!', elo, rlo],
-                            ['set!', ehi, rhi]
-                        ]
+                        'let-mv',
+                        [[rlo, i64], [rhi, i64]],
+                        [call, "rt_ryu_ent_mv", ii, 0],
+                        ['set!', elo, rlo],
+                        ['set!', ehi, rhi]
                     ],
                     [
                         'if',
@@ -3979,24 +3936,20 @@ xa_air_rt_w1n_routines() ->
                         [m10, i64, -3689348814741910323]
                     ],
                     [
-                        'if',
-                        ['u>=', ['-', vp, vm], 100],
+                        while,
+                        ['==', 1, 1],
                         [
-                            while,
-                            ['==', 1, 1],
+                            'let',
+                            [[qvp, i64, [shr, [umulh, [shr, vp, 2], m25], 2]], [qvm, i64, [shr, [umulh, [shr, vm, 2], m25], 2]]],
+                            ['if', ['u<=', qvp, qvm], [break]],
                             [
-                                'let',
-                                [[qvp, i64, [shr, [umulh, [shr, vp, 2], m25], 2]], [qvm, i64, [shr, [umulh, [shr, vm, 2], m25], 2]]],
-                                ['if', ['u<=', qvp, qvm], [break]],
-                                [
-                                    'let*',
-                                    [[qvr, i64, [shr, [umulh, [shr, vr, 2], m25], 2]], [vr_rem, i64, ['-', vr, ['*', qvr, 100]]]],
-                                    ['set!', vp, qvp],
-                                    ['set!', vm, qvm],
-                                    ['set!', vr, qvr],
-                                    ['set!', round_up, [select, ['u>=', vr_rem, 50], 1, 0]],
-                                    ['set!', removed, ['+', removed, 2]]
-                                ]
+                                'let*',
+                                [[qvr, i64, [shr, [umulh, [shr, vr, 2], m25], 2]], [vr_rem, i64, ['-', vr, ['*', qvr, 100]]]],
+                                ['set!', vp, qvp],
+                                ['set!', vm, qvm],
+                                ['set!', vr, qvr],
+                                ['set!', round_up, [select, ['u>=', vr_rem, 50], 1, 0]],
+                                ['set!', removed, ['+', removed, 2]]
                             ]
                         ]
                     ],
@@ -4150,21 +4103,11 @@ xa_air_rt_w1n_routines() ->
                     [[k, i64, ['+', [shr, ['*', q, 1217359], 19], 1]]],
                     ['set!', exp2_base, ['+', ['-', ['+', k, q], lz], 10]],
                     [
-                        'if',
-                        ['u<', q, 64],
-                        [
-                            'let',
-                            [[ep, ptr, ['i64->ptr', ['+', ['val->i64', [data, "rt_d_w1n_ryu_hot_pos"]], [shl, q, 4]]]]],
-                            ['set!', elo, [load, i64, ep, 0]],
-                            ['set!', ehi, [load, i64, ep, 8]]
-                        ],
-                        [
-                            'let-mv',
-                            [[rlo, i64], [rhi, i64]],
-                            [call, "rt_w1n_ryu_ent_cold", q, 0],
-                            ['set!', elo, rlo],
-                            ['set!', ehi, rhi]
-                        ]
+                        'let-mv',
+                        [[rlo, i64], [rhi, i64]],
+                        [call, "rt_ryu_ent_mv", q, 0],
+                        ['set!', elo, rlo],
+                        ['set!', ehi, rhi]
                     ]
                 ],
                 [
@@ -4172,21 +4115,11 @@ xa_air_rt_w1n_routines() ->
                     [[ae, i64, ['-', 0, q]], [k, i64, ['+', [shr, ['*', ae, 1217359], 19], 1]]],
                     ['set!', exp2_base, ['-', ['-', ['-', 11, lz], ae], k]],
                     [
-                        'if',
-                        ['u<', ae, 64],
-                        [
-                            'let',
-                            [[ep, ptr, ['i64->ptr', ['+', ['val->i64', [data, "rt_d_w1n_ryu_hot_inv"]], [shl, ae, 4]]]]],
-                            ['set!', elo, [load, i64, ep, 0]],
-                            ['set!', ehi, [load, i64, ep, 8]]
-                        ],
-                        [
-                            'let-mv',
-                            [[rlo, i64], [rhi, i64]],
-                            [call, "rt_w1n_ryu_ent_cold", ae, 1],
-                            ['set!', elo, rlo],
-                            ['set!', ehi, rhi]
-                        ]
+                        'let-mv',
+                        [[rlo, i64], [rhi, i64]],
+                        [call, "rt_ryu_ent_mv", ae, 1],
+                        ['set!', elo, rlo],
+                        ['set!', ehi, rhi]
                     ]
                 ]
             ],
@@ -4199,7 +4132,7 @@ xa_air_rt_w1n_routines() ->
                     [p1_lo, i64, ['*', w, hi_w]],
                     [p1_hi, i64, [umulh, w, hi_w]],
                     [mid_sum, i64, ['+', p1_lo, p0_hi]],
-                    [carry, i64, [select, ['u<', mid_sum, p1_lo], 1, 0]],
+                    [carry, i64, ['if', ['u<', mid_sum, p1_lo], 1, 0]],
                     [upper, i64, ['+', p1_hi, carry]],
                     [u_low9, i64, ['and', upper, 511]]
                 ],
@@ -4788,281 +4721,68 @@ xa_air_rt_w1n_routines() ->
         [attrs, noguard],
         [
             'if',
-            ['and', ['>', slen, 0], ['<=', slen, 32]],
+            ['and', ['>', slen, 0], ['<=', slen, 19]],
             [
                 'let*',
                 [
                     [p, ptr, ['i64->ptr', buf]],
                     [first, i64, [zext, i64, [load, i8, p, 0]]],
                     [neg, i64, [select, ['==', first, 45], -9223372036854775808, 0]],
-                    [is_d0, i64, [select, ['u<', ['-', first, 48], 10], 1, 0]]
+                    [start, i64, [select, ['u<', ['-', first, 48], 10], 0, 1]]
                 ],
                 [
                     'if',
-                    ['or', ['!=', is_d0, 0], ['==', first, 45], ['==', first, 43]],
+                    ['or', ['==', start, 0], ['==', first, 45], ['==', first, 43]],
                     [
                         'let',
+                        [[i, i64, start], [dot, i64, slen], [w, i64, 0]],
                         [
-                            [i, i64, [select, ['!=', is_d0, 0], 0, 1]],
-                            [w, i64, 0],
-                            [sig, i64, 0],
-                            [saw_digit, i64, 0],
-                            [exp, i64, 0],
-                            [in_frac, i64, 0],
-                            [bad, i64, 0]
-                        ],
-                        [
-                            'if',
+                            while,
                             ['<', i, slen],
                             [
-                                progn,
+                                'if',
+                                ['<=', ['+', i, 8], slen],
                                 [
                                     'let',
-                                    [[d0, i64, ['-', [zext, i64, [load, i8, p, i]], 48]]],
+                                    [[v0, i64, ['xor', [load, i64, p, i], 3472328296227680304]]],
                                     [
                                         'if',
+                                        ['==', ['and', ['or', v0, ['+', v0, 434041037028460038]], -1085102592571150096], 0],
                                         [
-                                            'and',
-                                            ['u<', d0, 10],
-                                            ['<', ['+', i, 1], slen],
-                                            ['==', [zext, i64, [load, i8, p, ['+', i, 1]]], 46]
-                                        ],
-                                        [
-                                            progn,
-                                            ['set!', saw_digit, 1],
-                                            ['set!', w, d0],
-                                            ['set!', sig, [select, ['!=', d0, 0], 1, 0]],
-                                            ['set!', i, ['+', i, 2]],
-                                            ['set!', in_frac, 1]
-                                        ],
-                                        [
-                                            progn,
+                                            'let*',
                                             [
-                                                while,
-                                                ['and', ['<', i, slen], ['==', [zext, i64, [load, i8, p, i]], 48]],
-                                                ['set!', saw_digit, 1],
-                                                ['set!', i, ['+', i, 1]]
+                                                [v1, i64, ['and', [shr, ['*', v0, 2561], 8], 71777214294589695]],
+                                                [v2, i64, ['and', [shr, ['*', v1, 6553601], 16], 281470681808895]],
+                                                [d8, i64, [shr, ['*', v2, 42949672960001], 32]]
                                             ],
-                                            [
-                                                while,
-                                                ['and', ['<=', ['+', i, 8], slen], ['<=', sig, 11]],
-                                                [
-                                                    'let',
-                                                    [[v0, i64, ['xor', [load, i64, p, i], 3472328296227680304]]],
-                                                    ['if', ['!=', ['and', ['or', v0, ['+', v0, 434041037028460038]], -1085102592571150096], 0], [break]],
-                                                    [
-                                                        'let*',
-                                                        [
-                                                            [v1, i64, ['and', [shr, ['*', v0, 2561], 8], 71777214294589695]],
-                                                            [v2, i64, ['and', [shr, ['*', v1, 6553601], 16], 281470681808895]],
-                                                            [d8, i64, [shr, ['*', v2, 42949672960001], 32]]
-                                                        ],
-                                                        ['set!', saw_digit, 1],
-                                                        ['set!', w, ['+', ['*', w, 100000000], d8]],
-                                                        ['set!', sig, ['+', sig, 8]],
-                                                        ['set!', i, ['+', i, 8]]
-                                                    ]
-                                                ]
-                                            ],
-                                            [
-                                                while,
-                                                ['<', i, slen],
-                                                [
-                                                    'let',
-                                                    [[d, i64, ['-', [zext, i64, [load, i8, p, i]], 48]]],
-                                                    ['if', ['u>=', d, 10], [break]],
-                                                    ['set!', saw_digit, 1],
-                                                    ['if', ['>=', sig, 19], [progn, ['set!', bad, 1], [break]]],
-                                                    ['set!', w, ['+', ['*', w, 10], d]],
-                                                    ['set!', sig, ['+', sig, 1]],
-                                                    ['set!', i, ['+', i, 1]]
-                                                ]
-                                            ],
-                                            [
-                                                'if',
-                                                ['and', ['==', bad, 0], ['<', i, slen], ['==', [zext, i64, [load, i8, p, i]], 46]],
-                                                [progn, ['set!', i, ['+', i, 1]], ['set!', in_frac, 1]]
-                                            ]
-                                        ]
-                                    ]
-                                ],
-                                [
-                                    'if',
-                                    ['!=', in_frac, 0],
-                                    [
-                                        'let',
-                                        [[frac_start, i64, i]],
-                                        [
-                                            'if',
-                                            ['==', sig, 0],
-                                            [
-                                                while,
-                                                ['and', ['<', i, slen], ['==', [zext, i64, [load, i8, p, i]], 48]],
-                                                ['set!', saw_digit, 1],
-                                                ['set!', i, ['+', i, 1]]
-                                            ]
-                                        ],
-                                        [
-                                            'let',
-                                            [[sig_rem, i64, ['-', 19, sig]]],
-                                            [
-                                                while,
-                                                ['and', ['<=', ['+', i, 8], slen], ['>=', sig_rem, 8]],
-                                                [
-                                                    'let',
-                                                    [[v0, i64, ['xor', [load, i64, p, i], 3472328296227680304]]],
-                                                    ['if', ['!=', ['and', ['or', v0, ['+', v0, 434041037028460038]], -1085102592571150096], 0], [break]],
-                                                    [
-                                                        'let*',
-                                                        [
-                                                            [v1, i64, ['and', [shr, ['*', v0, 2561], 8], 71777214294589695]],
-                                                            [v2, i64, ['and', [shr, ['*', v1, 6553601], 16], 281470681808895]],
-                                                            [d8, i64, [shr, ['*', v2, 42949672960001], 32]]
-                                                        ],
-                                                        ['set!', saw_digit, 1],
-                                                        ['set!', w, ['+', ['*', w, 100000000], d8]],
-                                                        ['set!', i, ['+', i, 8]],
-                                                        ['set!', sig_rem, ['-', sig_rem, 8]]
-                                                    ]
-                                                ]
-                                            ],
-                                            [
-                                                'if',
-                                                ['and', ['<=', ['+', i, 4], slen], ['>=', sig_rem, 4]],
-                                                [
-                                                    'let*',
-                                                    [[ch4, i64, [zext, i64, [load, i32, p, i]]], [mask4, i64, 4042322160], [ascii4, i64, 808464432]],
-                                                    [
-                                                        'if',
-                                                        [
-                                                            '==',
-                                                            ['or', ['xor', ['and', ch4, mask4], ascii4], ['xor', ['and', ['+', ch4, 101058054], mask4], ascii4]],
-                                                            0
-                                                        ],
-                                                        [
-                                                            'let*',
-                                                            [
-                                                                [v0, i64, ['and', ch4, 252645135]],
-                                                                [v1, i64, ['+', ['*', ['and', v0, 16711935], 10], ['and', [shr, v0, 8], 16711935]]],
-                                                                [d4, i64, ['+', ['*', ['and', v1, 65535], 100], [shr, v1, 16]]]
-                                                            ],
-                                                            ['set!', saw_digit, 1],
-                                                            ['set!', w, ['+', ['*', w, 10000], d4]],
-                                                            ['set!', i, ['+', i, 4]],
-                                                            ['set!', sig_rem, ['-', sig_rem, 4]]
-                                                        ]
-                                                    ]
-                                                ]
-                                            ],
-                                            [
-                                                while,
-                                                ['<', i, slen],
-                                                [
-                                                    'let',
-                                                    [[d, i64, ['-', [zext, i64, [load, i8, p, i]], 48]]],
-                                                    ['if', ['u>=', d, 10], [break]],
-                                                    ['set!', saw_digit, 1],
-                                                    ['if', ['<=', sig_rem, 0], [progn, ['set!', bad, 1], [break]]],
-                                                    ['set!', w, ['+', ['*', w, 10], d]],
-                                                    ['set!', i, ['+', i, 1]],
-                                                    ['set!', sig_rem, ['-', sig_rem, 1]]
-                                                ]
-                                            ],
-                                            ['set!', exp, ['-', frac_start, i]]
-                                        ]
-                                    ]
-                                ],
-                                [
-                                    'if',
-                                    ['and', ['==', bad, 0], ['<', i, slen]],
-                                    [
-                                        'if',
-                                        ['==', ['or', [zext, i64, [load, i8, p, i]], 32], 101],
-                                        [
-                                            'let',
-                                            [[e_neg, i64, 0], [e_val, i64, 0], [e_dig, i64, 0]],
-                                            ['set!', i, ['+', i, 1]],
-                                            [
-                                                'if',
-                                                ['<', i, slen],
-                                                [
-                                                    'let',
-                                                    [[ce1, i64, [zext, i64, [load, i8, p, i]]]],
-                                                    [
-                                                        'if',
-                                                        ['==', ce1, 45],
-                                                        [progn, ['set!', e_neg, 1], ['set!', i, ['+', i, 1]]],
-                                                        ['if', ['==', ce1, 43], ['set!', i, ['+', i, 1]]]
-                                                    ]
-                                                ]
-                                            ],
-                                            [
-                                                while,
-                                                ['<', i, slen],
-                                                [
-                                                    'let',
-                                                    [[d, i64, ['-', [zext, i64, [load, i8, p, i]], 48]]],
-                                                    ['if', ['u>=', d, 10], [break]],
-                                                    ['if', ['>=', e_dig, 4], [progn, ['set!', bad, 1], [break]]],
-                                                    ['set!', e_val, ['+', ['*', e_val, 10], d]],
-                                                    ['set!', e_dig, ['+', e_dig, 1]],
-                                                    ['set!', i, ['+', i, 1]]
-                                                ]
-                                            ],
-                                            [
-                                                'if',
-                                                ['==', e_dig, 0],
-                                                ['set!', bad, 1],
-                                                ['set!', exp, ['+', exp, [select, ['!=', e_neg, 0], ['-', 0, e_val], e_val]]]
-                                            ]
-                                        ]
-                                    ]
-                                ],
-                                [
-                                    'if',
-                                    ['and', ['==', bad, 0], ['==', i, slen], ['!=', saw_digit, 0]],
-                                    [
-                                        progn,
-                                        ['if', ['==', w, 0], [ret, neg, 1]],
-                                        [
-                                            'if',
-                                            ['and', ['u<=', w, 9007199254740992], ['u<=', ['+', exp, 22], 44]],
-                                            [
-                                                'let',
-                                                [[f, f64, ['i64->f64', w]]],
-                                                [
-                                                    'if',
-                                                    ['>', exp, 0],
-                                                    [
-                                                        'set!',
-                                                        f,
-                                                        [fmul, f, [loadx, f64, ['i64->ptr', ['val->i64', [data, "rt_d_f64_pow10"]]], exp, 8, 0]]
-                                                    ],
-                                                    [
-                                                        'if',
-                                                        ['<', exp, 0],
-                                                        [
-                                                            'set!',
-                                                            f,
-                                                            [fdiv, f, [loadx, f64, ['i64->ptr', ['val->i64', [data, "rt_d_f64_pow10"]]], ['-', 0, exp], 8, 0]]
-                                                        ]
-                                                    ]
-                                                ],
-                                                [ret, ['or', ['f64->bits', f], neg], 1]
-                                            ]
-                                        ],
-                                        [
-                                            'if',
-                                            ['and', ['>=', exp, -342], ['<=', exp, 308]],
-                                            [
-                                                'let',
-                                                [[res, i64, [call, "rt_el_core", w, exp]]],
-                                                ['if', ['==', res, -1], [ret, 0, 0]],
-                                                [ret, ['or', res, neg], 1]
-                                            ]
+                                            ['set!', w, ['+', ['*', w, 100000000], d8]],
+                                            ['set!', i, ['+', i, 8]],
+                                            [continue]
                                         ]
                                     ]
                                 ]
+                            ],
+                            [
+                                'let',
+                                [[c, i64, [zext, i64, [load, i8, p, i]]]],
+                                [
+                                    'if',
+                                    ['u<', ['-', c, 48], 10],
+                                    ['set!', w, ['+', ['*', w, 10], ['-', c, 48]]],
+                                    ['if', ['and', ['==', c, 46], ['==', dot, slen]], ['set!', dot, i], [break]]
+                                ]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ],
+                        [
+                            'if',
+                            ['and', ['==', i, slen], ['>', ['-', i, start], [select, ['==', dot, slen], 0, 1]]],
+                            [
+                                tailcall,
+                                "rt_w1n_f64_short_value",
+                                w,
+                                [select, ['==', dot, slen], 0, ['-', ['+', dot, 1], i]],
+                                neg
                             ]
                         ]
                     ]

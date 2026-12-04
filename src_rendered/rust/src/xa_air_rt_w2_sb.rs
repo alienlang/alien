@@ -54,6 +54,7 @@ pub fn xa_air_rt_w2s_data() -> Val {
         vec![sym("data"), "rt_d_w2s_iso_self_exe", "string", "/proc/self/exe"],
         vec![sym("data"), "rt_d_w2s_iso_worker_flag", "string", "--sandbox-worker"],
         vec![sym("data"), "rt_d_w2s_iso_notc_flag", "string", "--no-typecheck"],
+        vec![sym("data"), "rt_d_w2s_iso_strict_flag", "string", "--strict-types"],
         vec![sym("data"), "rt_d_w2s_iso_dashdash", "string", "--"],
         vec![sym("data"), "rt_d_w2s_iso_f_call", "string", "--call"],
         vec![sym("data"), "rt_d_w2s_iso_f_args", "string", "--args"],
@@ -9114,7 +9115,7 @@ pub fn xa_air_rt_w2s_iso_routines() -> Val {
                                                     vec![
                                                         sym("let"),
                                                         vec![
-                                                            vec![sym("av_exec"), sym("ptr"), vec![sym("alloca"), 32]],
+                                                            vec![sym("av_exec"), sym("ptr"), vec![sym("alloca"), 40]],
                                                             vec![sym("ev_exec"), sym("ptr"), vec![sym("alloca"), 8]],
                                                             vec![sym("notc"), sym("i64"), 0],
                                                             vec![
@@ -9181,7 +9182,35 @@ pub fn xa_air_rt_w2s_iso_routines() -> Val {
                                                                         ],
                                                                         0
                                                                     ],
-                                                                    vec![sym("progn"), vec![sym("set!"), sym("notc"), 1], vec![sym("break")]]
+                                                                    vec![
+                                                                        sym("progn"),
+                                                                        vec![sym("set!"), sym("notc"), vec![sym("or"), sym("notc"), 1]],
+                                                                        vec![sym("set!"), sym("ai"), vec![sym("+"), sym("ai"), 1]],
+                                                                        vec![sym("continue")]
+                                                                    ]
+                                                                ],
+                                                                vec![
+                                                                    sym("if"),
+                                                                    vec![
+                                                                        sym("!="),
+                                                                        vec![
+                                                                            sym("call"),
+                                                                            "rt_w2s_cstr_eq",
+                                                                            sym("ap"),
+                                                                            vec![
+                                                                                sym("+"),
+                                                                                vec![sym("-"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w2s_iso_strict_flag"]], 2],
+                                                                                16
+                                                                            ]
+                                                                        ],
+                                                                        0
+                                                                    ],
+                                                                    vec![
+                                                                        sym("progn"),
+                                                                        vec![sym("set!"), sym("notc"), vec![sym("or"), sym("notc"), 2]],
+                                                                        vec![sym("set!"), sym("ai"), vec![sym("+"), sym("ai"), 1]],
+                                                                        vec![sym("continue")]
+                                                                    ]
                                                                 ],
                                                                 vec![
                                                                     sym("if"),
@@ -9507,7 +9536,7 @@ pub fn xa_air_rt_w2s_iso_routines() -> Val {
                                                         ],
                                                         vec![
                                                             sym("if"),
-                                                            vec![sym("!="), sym("notc"), 0],
+                                                            vec![sym("=="), sym("notc"), 3],
                                                             vec![
                                                                 sym("progn"),
                                                                 vec![
@@ -9521,9 +9550,58 @@ pub fn xa_air_rt_w2s_iso_routines() -> Val {
                                                                         16
                                                                     ]
                                                                 ],
-                                                                vec![sym("store"), sym("i64"), sym("av_exec"), 24, 0]
+                                                                vec![
+                                                                    sym("store"),
+                                                                    sym("i64"),
+                                                                    sym("av_exec"),
+                                                                    24,
+                                                                    vec![
+                                                                        sym("+"),
+                                                                        vec![sym("-"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w2s_iso_strict_flag"]], 2],
+                                                                        16
+                                                                    ]
+                                                                ],
+                                                                vec![sym("store"), sym("i64"), sym("av_exec"), 32, 0]
                                                             ],
-                                                            vec![sym("store"), sym("i64"), sym("av_exec"), 16, 0]
+                                                            vec![
+                                                                sym("if"),
+                                                                vec![sym("=="), sym("notc"), 1],
+                                                                vec![
+                                                                    sym("progn"),
+                                                                    vec![
+                                                                        sym("store"),
+                                                                        sym("i64"),
+                                                                        sym("av_exec"),
+                                                                        16,
+                                                                        vec![
+                                                                            sym("+"),
+                                                                            vec![sym("-"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w2s_iso_notc_flag"]], 2],
+                                                                            16
+                                                                        ]
+                                                                    ],
+                                                                    vec![sym("store"), sym("i64"), sym("av_exec"), 24, 0]
+                                                                ],
+                                                                vec![
+                                                                    sym("if"),
+                                                                    vec![sym("=="), sym("notc"), 2],
+                                                                    vec![
+                                                                        sym("progn"),
+                                                                        vec![
+                                                                            sym("store"),
+                                                                            sym("i64"),
+                                                                            sym("av_exec"),
+                                                                            16,
+                                                                            vec![
+                                                                                sym("+"),
+                                                                                vec![sym("-"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w2s_iso_strict_flag"]], 2],
+                                                                                16
+                                                                            ]
+                                                                        ],
+                                                                        vec![sym("store"), sym("i64"), sym("av_exec"), 24, 0]
+                                                                    ],
+                                                                    vec![sym("store"), sym("i64"), sym("av_exec"), 16, 0]
+                                                                ]
+                                                            ]
                                                         ],
                                                         vec![sym("store"), sym("i64"), sym("ev_exec"), 0, 0],
                                                         vec![

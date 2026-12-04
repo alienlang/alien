@@ -1,10 +1,14 @@
-% [Alien pure view (erlang) | 8 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 12 fns, 0 structs | 1 effectful]
 -module(alien_mod).
 -export([demo/0, al_toplevel/0]).
--export_type([scoremap/0]).
+-export_type([scoremap/0, optscore/0, scorecard/0]).
 
 %% Map associating string keys with 64-bit integer scores for lookup demos.
 -type scoremap() :: #{string() => integer()}.
+
+-type optscore() :: integer() | nil.
+
+-type scorecard() :: {string(), integer()}.
 
 %% Increments a number by 1; used as a bare-symbol step in some-> demos.
 % local
@@ -18,9 +22,9 @@ inc(N) ->
 dbl(N) ->
     (N * 2).
 
-%% Returns the map value only when strictly positive, yielding nil otherwise to drive conditional macros.
+%% Returns the map value only when strictly positive, yielding nil otherwise as a typed (? i64).
 % local
-% -spec lookup_pos(scoremap(), string()) -> any().
+% -spec lookup_pos(scoremap(), string()) -> optscore().
 lookup_pos(M, Key) ->
     V = al_map_get_or(M, Key, 0),
     case (V > 0) of
@@ -28,14 +32,42 @@ lookup_pos(M, Key) ->
         false -> nil
     end.
 
-%% Halves even integers and returns nil for odd ones to exercise nil-short-circuiting pipelines.
+%% Halves even integers and returns nil for odd ones as (? i64) to drive nil-short-circuiting pipelines.
 % local
-% -spec safe_half(integer()) -> any().
+% -spec safe_half(integer()) -> optscore().
 safe_half(N) ->
     case (al_mod(N, 2) == 0) of
         true -> al_div(N, 2);
         false -> nil
     end.
+
+%% Narrows a nullable OptScore to a guaranteed i64 via flow-sensitive null checking.
+% local
+% -spec score_or(optscore(), integer()) -> integer().
+score_or(V, Fallback) ->
+    case (not (V =:= nil orelse V =:= [])) of
+        true -> V;
+        false -> Fallback
+    end.
+
+%% Splits an integer into quotient and remainder using statically checked multiple return values.
+% local
+% -spec split_score(integer()) -> {integer(), integer()}.
+split_score(N) ->
+    {values, al_div(N, 2), al_mod(N, 2)}.
+
+%% Packs a label and narrowed optional score into a fixed-arity heterogeneous (tuple str i64).
+% local
+% -spec make_score_card(string(), optscore()) -> scorecard().
+make_score_card(Label, V) ->
+    al_vec([Label, score_or(V, 0)]).
+
+%% Applies an effect-polymorphic unary transform (fn (i64) i64 !e) to an integer score.
+% local
+% !caps: !e
+% -spec apply_score(fun((integer()) -> integer()), integer()) -> integer().
+apply_score(F, N) ->
+    F(N).
 
 %% Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
 % local
@@ -65,7 +97,8 @@ lookup_pos_opt(M, Key) ->
         false -> result:none()
     end.
 
-%% Exercises all 16 standard macros from lib/macros.aln and returns a tagged summary list.
+%% Exercises all 16 standard macros from lib/macros.aln alongside T7 typed helpers and returns a tagged summary list.
+% -spec demo() -> list(any()).
 demo() ->
     Scores = #{"alpha" => 10, "beta" => 0},
     A = when_((3 > 2), 10, 11),
@@ -93,6 +126,12 @@ demo() ->
         (x(lookup_pos_opt(Scores, "alpha")))(a_wild(result:some(0)), y(result:some(2))),
         result:some((x * y))
     ),
+    Card = make_score_card("alpha", lookup_pos(Scores, "alpha")),
+    Boosted = apply_score(fun(X) -> (X + 1) end, al_at(Card, 1)),
+    SplitSum = begin
+        {values, Q, R} = split_score(Boosted),
+        (Q + R)
+    end,
     [
         'macros-ok',
         ['when', A, unless, B, 'if-let', C, 'when-let', D],
@@ -107,7 +146,8 @@ demo() ->
             result:option_unwrap_or(Ls, 0),
             'do-with',
             result:option_unwrap_or(Dw, 0)
-        ]
+        ],
+        ['card-label', al_at(Card, 0), boosted, Boosted, 'split-sum', SplitSum]
     ].
 
 al_toplevel() ->
@@ -130,6 +170,18 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
         true -> M + B;
         false -> M
     end.
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
 
 al_map_get_or(M, K, D) when is_map(M) ->
     case maps:find(K, M) of

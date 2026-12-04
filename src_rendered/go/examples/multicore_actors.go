@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 8 fns, 1 structs | 6 effectful]
+// [Alien pure view (go) | 10 fns, 1 structs | 8 effectful]
 // effects: spawn=3
 package alien
 
@@ -13,6 +13,7 @@ type AlPair struct {
 }
 
 func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -157,6 +158,8 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alFuture(fn func() any) chan any { ch := make(chan any, 1); go func() { ch <- fn() }(); return ch }
+func alForce(ch chan any) any { return <-ch }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // Integer identifier assigned to each spawned Fibonacci worker actor.
@@ -167,6 +170,15 @@ type WorkerPids = []AlPid
 
 // Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 type EchoTuple = []any
+
+// Summary tuple carrying worker count, worker total, and combined total with future result.
+type WorkerSummary = []any
+
+// Summary tuple carrying echoed byte count, pointer-identity flags, and SIMD vector sums.
+type ZeroCopySummary = []any
+
+// Top-level result tuple returned by demo combining worker and zero-copy summaries.
+type ActorDemoResult = []any
 
 // Message protocol ADT exchanged between the demo parent and worker/echo actors.
 type ActorMsg interface {
@@ -220,11 +232,32 @@ func dblStr(s string, k int64) string {
 }
 
 // Actor shell functions (!actors)
+// Launches a typed (future i64) computing fib(n) concurrently alongside actor workers.
+// local
+// !caps: !actors
+func spawnFibFuture(n int64) any {
+	return alFuture(func() any {
+		return fib(n, 0, 1)
+	})
+}
+
+// Forces a nullable future via flow-sensitive futurep narrowing, returning 0 when absent.
+// local
+// !caps: !actors
+func awaitOptFuture(f any) int64 {
+	if alTruthy(futurep(f)) {
+		return alForce(f)
+	} else {
+		return 0
+	}
+}
+
 // Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 // local
 // !caps: !actors
-func worker(parent AlPid, id WorkerId, n int64) any {
-	return send(parent, WorkResult{Id: id, Val: fib(n, 0, 1)})
+func worker(parent AlPid, id WorkerId, n int64) AlSym {
+	send(parent, WorkResult{Id: id, Val: fib(n, 0, 1)})
+	return alSym("sent")
 }
 
 // Spawns one Fibonacci worker actor per worker id and returns their collected pids.
@@ -272,7 +305,7 @@ func collectResults(k int64, acc int64) int64 {
 // Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
 // local
 // !caps: !actors
-func echoBin(parent AlPid) any {
+func echoBin(parent AlPid) AlSym {
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		panic("Timed out waiting for BinBatch")
@@ -285,13 +318,14 @@ func echoBin(parent AlPid) any {
 			_ = fv
 			uv := __xar_v.U8s
 			_ = uv
-			return send(parent, EchoReply{Nbytes: alLen(b), B0: alAt(b, 0), Buf: b, F32s: fv, U8s: uv})
+			send(parent, EchoReply{Nbytes: alLen(b), B0: alAt(b, 0), Buf: b, F32s: fv, U8s: uv})
+			return alSym("echoed")
 		}
-		return nil
+		panic("non-exhaustive")
 	}
 }
 
-// Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks.
+// Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields into a typed EchoTuple.
 // local
 // !caps: !actors
 func recvEcho() EchoTuple {
@@ -319,12 +353,18 @@ func recvEcho() EchoTuple {
 	}
 }
 
-// Runs 4 parallel Fibonacci workers and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD fan-out check.
+// Runs 4 parallel Fibonacci workers plus a typed (future i64) and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD check.
 // !caps: !actors
-func demo() any {
+func demo() ActorDemoResult {
 	me := self()
+	var futFib any = spawnFibFuture(30)
 	_workers := spawnFibWorkers(me, []any{1, 2, 3, 4}, 30, nil)
 	total := collectResults(4, 0)
+	futVal := awaitOptFuture(futFib)
+	combine := func(a int64, b int64) int64 {
+		return (a + b)
+	}
+	grandTotal := combine(total, futVal)
 	big := dblStr("ALIEN001", 17)
 	_p := send(me, big)
 	sb := recv()
@@ -336,25 +376,14 @@ func demo() any {
 	send(w2, BinBatch{Buf: sb, F32s: fv, U8s: uv})
 	r1 := recvEcho()
 	r2 := recvEcho()
-	b1 := nth(2, r1)
-	b2 := nth(2, r2)
-	fv1 := nth(3, r1)
-	uv1 := nth(4, r1)
+	b1 := alAt(r1, 2)
+	b2 := alAt(r2, 2)
+	fv1 := alAt(r1, 3)
+	uv1 := alAt(r1, 4)
 	return []any{
 		alSym("actors-ok"),
-		[]any{alSym("workers"), 4, alSym("fib30x4"), total},
-		[]any{
-			alSym("zerocopy-bytes"),
-			nth(0, r1),
-			alSym("ptr-eq-1"),
-			alEq(sb, b1),
-			alSym("ptr-eq-2"),
-			alEq(b1, b2),
-			alSym("f32-sum"),
-			f64ToInt(alVecSum(fv1)),
-			alSym("u8-sum"),
-			alVecSum(uv1),
-		},
+		[]any{4, total, grandTotal},
+		[]any{alAt(r1, 0), alEq(sb, b1), alEq(b1, b2), f64ToInt(alVecSum(fv1)), alVecSum(uv1)},
 	}
 }
 

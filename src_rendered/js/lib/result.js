@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 16 fns, 2 structs | 0 effectful]
+// [Alien pure view (js) | 16 fns, 2 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -58,8 +58,8 @@ function result__optionUnwrapOr(o, default_) {
   return null;
 }
 
-/** Transforms a Some payload with a pure unary function while preserving None. */
-/** @template A, B @param {Result__Option<A>} o @param {((a0: A) => B)} f @returns {Result__Option<B>} */
+/** Transforms a Some payload with a unary function (propagating its effects) while preserving None. */
+/** @template A, B @param {Result__Option<A>} o @param {((a0: A) => B)} f @caps !e @returns {Result__Option<B>} */
 function result__optionMap(o, f) {
   const __xar_m = o;
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__None")) {
@@ -72,8 +72,8 @@ function result__optionMap(o, f) {
   return null;
 }
 
-/** Chains a fallible Option-returning step over Some, short-circuiting on None. */
-/** @template A, B @param {Result__Option<A>} o @param {((a0: A) => Result__Option<B>)} f @returns {Result__Option<B>} */
+/** Chains a fallible Option-returning step over Some (propagating its effects), short-circuiting on None. */
+/** @template A, B @param {Result__Option<A>} o @param {((a0: A) => Result__Option<B>)} f @caps !e @returns {Result__Option<B>} */
 function result__optionAndThen(o, f) {
   const __xar_m = o;
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__None")) {
@@ -113,8 +113,8 @@ function result__resultUnwrapOr(r, default_) {
   return null;
 }
 
-/** Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged. */
-/** @template Ok, Ok2, Err @param {Result__Result<Ok, Err>} r @param {((a0: Ok) => Ok2)} f @returns {Result__Result<Ok2, Err>} */
+/** Transforms an Ok payload with a unary function (propagating its effects) while re-wrapping Err unchanged. */
+/** @template Ok, Ok2, Err @param {Result__Result<Ok, Err>} r @param {((a0: Ok) => Ok2)} f @caps !e @returns {Result__Result<Ok2, Err>} */
 function result__resultMap(r, f) {
   const __xar_m = r;
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Ok")) {
@@ -128,8 +128,8 @@ function result__resultMap(r, f) {
   return null;
 }
 
-/** Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged. */
-/** @template Ok, Err, Err2 @param {Result__Result<Ok, Err>} r @param {((a0: Err) => Err2)} f @returns {Result__Result<Ok, Err2>} */
+/** Transforms an Err payload with a unary function (propagating its effects) while re-wrapping Ok unchanged. */
+/** @template Ok, Err, Err2 @param {Result__Result<Ok, Err>} r @param {((a0: Err) => Err2)} f @caps !e @returns {Result__Result<Ok, Err2>} */
 function result__resultMapErr(r, f) {
   const __xar_m = r;
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Ok")) {
@@ -143,8 +143,8 @@ function result__resultMapErr(r, f) {
   return null;
 }
 
-/** Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err. */
-/** @template Ok, Ok2, Err @param {Result__Result<Ok, Err>} r @param {((a0: Ok) => Result__Result<Ok2, Err>)} f @returns {Result__Result<Ok2, Err>} */
+/** Chains a fallible Result-returning step over Ok (propagating its effects), short-circuiting and re-wrapping Err. */
+/** @template Ok, Ok2, Err @param {Result__Result<Ok, Err>} r @param {((a0: Ok) => Result__Result<Ok2, Err>)} f @caps !e @returns {Result__Result<Ok2, Err>} */
 function result__resultAndThen(r, f) {
   const __xar_m = r;
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Ok")) {

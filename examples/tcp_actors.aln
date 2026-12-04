@@ -1,4 +1,6 @@
 ;;; examples/tcp_actors.aln -- Two local processes exchange typed ADT messages over authenticated TCP.
+;;; Showcases: (values Port Port) + typed bind, (? i64) nullable narrowing, heterogeneous (tuple ...),
+;;; typed lambda, and effect-annotated (fn ... (!actors !net)) callbacks.
 ;;; Run: build/alien --file examples/tcp_actors.aln --out-elf build/ex_tcp_actors
 ;;;      ALIEN_NODE_COOKIE="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" build/ex_tcp_actors --call demo
 
@@ -7,6 +9,7 @@
 
 ;; Integer vector payload transmitted inside TCP actor request messages.
 (type PayloadVec (vec i64))
+(type TcpReplyTuple (tuple sym any i64))
 
 ;; Message protocol ADT exchanged between the TCP server and client actor nodes.
 (data TcpMsg
@@ -22,6 +25,11 @@
 (def- build-tcp-reply (n (vals PayloadVec)) -> TcpMsg
   (TcpOk 'tcp-actors-ok (* n 2) (len vals)))
 
+;; Derives an adjacent (server-port, client-port) pair from a monotonic nanosecond timestamp.
+(def- choose-ports ((now i64)) -> (values Port Port)
+  (let ((server-port (+ 22000 (mod (/ now 1000) 10000))))
+    (values server-port (+ server-port 1))))
+
 ;; TCP / Actor shell functions
 ;; Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
 (def run-server ((server-port Port) (client-port Port)) (!actors !net)
@@ -33,16 +41,26 @@
     (_ (error "Invalid actor request"))
     ((:after 2000) (error "Actor server timed out"))))
 
-;; Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds.
-(def run-client ((server-port Port)) -> (list any) (!actors !net)
+;; Connects to node 1, sends a BigInt + vector TcpReq, and returns the verified TcpOk fields as a tuple.
+(def run-client ((server-port Port)) -> TcpReplyTuple (!actors !net)
   (node-connect 1 "127.0.0.1" server-port)
   (send (make-pid 1 1)
     (TcpReq 1000000000000000000000000000000 #(10 20 30 40)))
   (recv-match
     ((TcpOk tag doubled count) :when (eq tag 'tcp-actors-ok)
-     (list tag doubled count))
+     (vec tag doubled count))
     ((:after 2000)
      (error "Actor client timed out"))))
+
+;; Waits up to timeout-ms for the background server actor exit code, returning nil on timeout.
+(def- await-server-exit ((timeout-ms i64)) -> (? i64) !actors
+  (recv-match
+    ((list rc _out _err) rc)
+    ((:after timeout-ms) nil)))
+
+;; Invokes an effect-annotated client runner against server-port without requiring !dyn.
+(def- call-client ((f (fn (Port) TcpReplyTuple (!actors !net))) (server-port Port)) -> TcpReplyTuple (!actors !net)
+  (f server-port))
 
 ;; Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
 (def spawn-server ((parent pid) (program str) (server-port Port) (client-port Port)) (!actors !exec)
@@ -53,23 +71,17 @@
       "")))
 
 ;; Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
-(def demo () (!io !net !exec !actors)
-  (let* ((now (sys-time-ns))
-         (server-port (+ 22000 (mod (/ now 1000) 10000)))
-         (client-port (+ server-port 1))
-         (_ (node-listen 2 client-port))
-         (parent (self))
-         (program (list-head-or (sys-argv) ""))
-         (_worker (spawn spawn-server (list parent program server-port client-port)))
-         (early-exit
-           (recv-match
-             ((list rc _out _err) (error (cat "Actor server exited early with code " (str rc))))
-             ((:after 200) nil)))
-         (result (if early-exit early-exit (run-client server-port)))
-         (server-rc
-           (recv-match
-             ((list rc _out _err) rc)
-             ((:after 2000) -1))))
-    (if (and (pairp result) (eq (car result) 'tcp-actors-ok) (= server-rc 0))
-      result
-      (error "Actor exchange did not complete"))))
+(def demo () -> (list any) (!io !net !exec !actors)
+  (bind ((server-port Port) (client-port Port)) (choose-ports (sys-time-ns))
+    (let* ((_ (node-listen 2 client-port))
+           (parent (self))
+           (program (list-head-or (sys-argv) ""))
+           (_worker (spawn spawn-server (list parent program server-port client-port)))
+           (early-rc (await-server-exit 200)))
+      (if (not (null early-rc))
+        (error (cat "Actor server exited early with code " (str early-rc)))
+        (let* ((reply (call-client (lambda ((p Port)) -> TcpReplyTuple (run-client p)) server-port))
+               (server-rc (await-server-exit 2000)))
+          (if (and (eq (at reply 0) 'tcp-actors-ok) (not (null server-rc)) (= server-rc 0))
+            (list (at reply 0) (at reply 1) (at reply 2))
+            (error "Actor exchange did not complete")))))))

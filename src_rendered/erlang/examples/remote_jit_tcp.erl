@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 16 fns, 1 structs | 9 effectful]
+% [Alien pure view (erlang) | 19 fns, 1 structs | 12 effectful]
 % effects: sys-exec=4, xa-jit-call=1, spawn=1
 -module(alien_mod).
 -export([srv_loop/0, run_server/2, run_client/2, spawn_srv/5, demo/1]).
@@ -20,13 +20,13 @@
 %% -type jitmsg() :: {jitreq, pid(), port(), list(any()), string(), payloadmap()} | {jitresp, atom(), pid(), any()} | {jitbye}.
 
 %% Pure 0-tag helpers
-%% Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
+%% Pushes vector elements paired with depth d as (tuple any i64) onto the traversal stack for ast-bounded-loop.
 % local
 % -spec ast_push_vec(list(), integer(), integer(), integer(), astworkstack()) -> astworkstack().
 ast_push_vec(V, I, N, D, Stk) ->
     case (I >= N) of
         true -> Stk;
-        false -> ast_push_vec(V, al_wrap((I + 1)), N, D, al_cons(al_cons(al_at(V, I), D), Stk))
+        false -> ast_push_vec(V, al_wrap((I + 1)), N, D, al_cons(al_vec([al_at(V, I), D]), Stk))
     end.
 
 %% Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
@@ -39,13 +39,13 @@ ast_bounded_loop(Stk, Rem, MaxDepth) ->
             true -> true;
             false -> Item = al_car(Stk),
             Rest = al_cdr(Stk),
-            Node = al_car(Item),
-            D = al_cdr(Item),
+            Node = al_at(Item, 0),
+            D = al_at(Item, 1),
             case (D > MaxDepth) of
                 true -> nil;
                 false -> case (is_list(Node) andalso Node =/= []) of
                     true -> ast_bounded_loop(
-                        [al_cons(al_car(Node), al_wrap((D + 1))) | al_cons(al_cons(al_cdr(Node), D), Rest)],
+                        [al_vec([al_car(Node), al_wrap((D + 1))]) | al_cons(al_vec([al_cdr(Node), D]), Rest)],
                         al_wrap((Rem - 1)),
                         MaxDepth
                     );
@@ -72,7 +72,7 @@ ast_bounded_loop(Stk, Rem, MaxDepth) ->
 % local
 % -spec ast_bounded_p(any(), integer(), integer()) -> boolean().
 ast_bounded_p(Form, MaxNodes, MaxDepth) ->
-    ast_bounded_loop([al_cons(Form, 0)], MaxNodes, MaxDepth).
+    ast_bounded_loop([al_vec([Form, 0])], MaxNodes, MaxDepth).
 
 %% Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
 %% so malformed requests are dropped before reaching the JIT sandbox.
@@ -119,18 +119,18 @@ rstrip_nl_loop(S, End) ->
             end
     end.
 
-%% Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
+%% Returns a distinct (server-port, client-port) pair as multiple return values in 20000..31999.
 % local
-% -spec parse_port_pair(port(), port()) -> port().
+% -spec parse_port_pair(port(), port()) -> {port(), port()}.
 parse_port_pair(P1, P2Raw) ->
-    case (P2Raw =:= P1) of
-        true ->
-            case (P1 < 31999) of
-                true -> al_wrap((P1 + 1));
-                false -> 20000
-            end;
-        false -> P2Raw
-    end.
+    {values, P1, case (P2Raw =:= P1) of
+    true ->
+        case (P1 < 31999) of
+            true -> al_wrap((P1 + 1));
+            false -> 20000
+        end;
+    false -> P2Raw
+end}.
 
 %% Server & Client shell functions with explicit minimal effect tags
 %% Receives validated JitReq messages, executes their AST inside a zero-cap sandbox (1 MiB / 100k steps),
@@ -214,11 +214,11 @@ wait_srv_ready(Ready, Deadline) ->
         end
     end.
 
-%% Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
+%% Attempts to create a private 0700 temp directory (umask 077), returning nil on failure.
 % local
 % !caps: !exec
-% -spec mk_priv_dir() -> string().
-mk_priv_dir() ->
+% -spec try_mk_priv_dir() -> string() | nil.
+try_mk_priv_dir() ->
     Ex = sys_exec(
         [
             "/bin/sh",
@@ -231,14 +231,25 @@ mk_priv_dir() ->
     Td = rstrip_nl_loop(al_nth(1, Ex), al_len(al_nth(1, Ex))),
     case ((Rc =:= 0) andalso (al_len(Td) > 0) andalso (al_at(Td, 0) =:= 47)) of
         true -> Td;
+        false -> nil
+    end.
+
+%% Creates a private 0700 temp directory for staging the server script, narrowing (? str) or erroring.
+% local
+% !caps: !exec
+% -spec mk_priv_dir() -> string().
+mk_priv_dir() ->
+    Td = try_mk_priv_dir(),
+    case (not (Td =:= nil orelse Td =:= [])) of
+        true -> Td;
         false -> error("failed to create private temp dir")
     end.
 
-%% Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
+%% Draws a random port in 20000..31999 from the kernel CSPRNG, returning nil on command failure.
 % local
 % !caps: !exec
-% -spec random_port() -> port().
-random_port() ->
+% -spec try_random_port() -> port() | nil.
+try_random_port() ->
     R = sys_exec(
         [
             "/bin/sh",
@@ -250,6 +261,17 @@ random_port() ->
     Out = rstrip_nl_loop(al_nth(1, R), al_len(al_nth(1, R))),
     case ((al_nth(0, R) =:= 0) andalso (al_len(Out) > 0)) of
         true -> al_int(Out);
+        false -> nil
+    end.
+
+%% Random port in 20000..31999 from the kernel CSPRNG, narrowing (? Port) or erroring.
+% local
+% !caps: !exec
+% -spec random_port() -> port().
+random_port() ->
+    P = try_random_port(),
+    case (not (P =:= nil orelse P =:= [])) of
+        true -> P;
         false -> error("no random port")
     end.
 
@@ -259,10 +281,17 @@ random_port() ->
 server_exit_error(Rc, Err) ->
     error(("Remote JIT server exited (rc=" ++ al_str(Rc) ++ "): " ++ Err)).
 
+%% Invokes a client callback against server and client ports while tracking its static effect set.
+% local
+% !caps: (!actors !net)
+% -spec run_client_fn(fun((port(), port()) -> list(any())), port(), port()) -> list(any()).
+run_client_fn(F, P1, P2) ->
+    F(P1, P2).
+
 %% Runs the client only after the staged server has bound the listener, reporting early server exits cleanly.
 % local
 % !caps: (!actors !io !net !fs !exec !try)
-% -spec run_demo(string(), string(), port(), port()) -> any().
+% -spec run_demo(string(), string(), port(), port()) -> list(any()).
 run_demo(CompilerBin, Td, P1, P2) ->
     SrvLp = (Td ++ "/srv.aln"),
     Ready = (Td ++ "/ready"),
@@ -270,7 +299,7 @@ run_demo(CompilerBin, Td, P1, P2) ->
     _L = node_listen(2, P2),
     _Bg = spawn(fun() -> spawn_srv(self(), CompilerBin, SrvLp, P1, Ready) end),
     _Wait = wait_srv_ready(Ready, (sys_time_ns() + 10000000000)),
-    Attempt = al_try(fun() -> run_client(P1, P2) end),
+    Attempt = al_try(fun() -> run_client_fn(fun(Sp, Cp) -> run_client(Sp, Cp) end, P1, P2) end),
     receive
         [Rc, _Out, Err] -> case (Rc =:= 0) of
             true -> nil;
@@ -286,10 +315,9 @@ run_demo(CompilerBin, Td, P1, P2) ->
 
 %% Orchestrates the two-process demo and removes its private staging directory on success or error.
 % !caps: (!actors !io !net !fs !exec !try)
-% -spec demo(string()) -> any().
+% -spec demo(string()) -> list(any()).
 demo(CompilerBin) ->
-    P1 = random_port(),
-    P2 = parse_port_pair(P1, random_port()),
+    {values, P1, P2} = parse_port_pair(random_port(), random_port()),
     Td = mk_priv_dir(),
     Res = al_try(fun() -> run_demo(CompilerBin, Td, P1, P2) end),
     Cleanup = sys_exec(["/bin/rm", "-rf", "--", Td], ""),

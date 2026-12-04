@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 6 fns, 1 structs | 4 effectful]
+# [Alien pure view (python) | 9 fns, 1 structs | 6 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -24,6 +24,9 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
             return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
         return a / b
     raise TypeError("Cannot mix integer and float operands")
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_list_head_or(xs, d):  # head of list or default when empty
@@ -36,6 +39,8 @@ type Port = int
 
 # Integer vector payload transmitted inside TCP actor request messages.
 type PayloadVec = list[int]
+
+type TcpReplyTuple = tuple[str, Any, int]
 
 # Message protocol ADT exchanged between the TCP server and client actor nodes.
 @dataclass(frozen=True)
@@ -62,6 +67,12 @@ def valid_tcp_req_p(n, vals) -> bool:
 def build_tcp_reply(n, vals: PayloadVec) -> TcpMsg:
     return TcpOk(sym("tcp-actors-ok"), (n * 2), al_len(vals))
 
+# Derives an adjacent (server-port, client-port) pair from a monotonic nanosecond timestamp.
+# local
+def choose_ports(now: int) -> tuple[Port, Port]:
+    server_port = (22000 + (al_div(now, 1000) % 10000))
+    return (server_port, (server_port + 1))
+
 # TCP / Actor shell functions
 # Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
 # !caps: (!actors !net)
@@ -79,9 +90,9 @@ def run_server(server_port: Port, client_port: Port):
             case _:
                 raise RuntimeError("Invalid actor request")
 
-# Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds.
+# Connects to node 1, sends a BigInt + vector TcpReq, and returns the verified TcpOk fields as a tuple.
 # !caps: (!actors !net)
-def run_client(server_port: Port) -> list[Any]:
+def run_client(server_port: Port) -> TcpReplyTuple:
     node_connect(1, "127.0.0.1", server_port)
     send(make_pid(1, 1), TcpReq(1000000000000000000000000000000, [10, 20, 30, 40]))
     __xar_msg = recv_timeout(2000)  # recv-match
@@ -92,6 +103,25 @@ def run_client(server_port: Port) -> list[Any]:
         match __xar_m:
             case TcpOk(tag, doubled, count) if al_eq(tag, sym("tcp-actors-ok")):
                 return [tag, doubled, count]
+
+# Waits up to timeout-ms for the background server actor exit code, returning nil on timeout.
+# local
+# !caps: !actors
+def await_server_exit(timeout_ms: int) -> int | None:
+    __xar_msg = recv_timeout(timeout_ms)  # recv-match
+    if __xar_msg is None:
+        return None
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case [rc, _out, _err]:
+                return rc
+
+# Invokes an effect-annotated client runner against server-port without requiring !dyn.
+# local
+# !caps: (!actors !net)
+def call_client(f: Callable[[Port], TcpReplyTuple], server_port: Port) -> TcpReplyTuple:
+    return f(server_port)
 
 # Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
 # !caps: (!actors !exec)
@@ -106,47 +136,22 @@ def spawn_server(parent: Pid, program: str, server_port: Port, client_port: Port
 
 # Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
 # !caps: (!io !net !exec !actors)
-def demo():
-    now = sys_time_ns()
-    server_port = (22000 + (al_div(now, 1000) % 10000))
-    client_port = (server_port + 1)
+def demo() -> list[Any]:
+    server_port, client_port = choose_ports(sys_time_ns())
     _ = node_listen(2, client_port)
     parent = self()
     program = al_list_head_or(sys_argv(), "")
     _worker = spawn(spawn_server, [parent, program, server_port, client_port])
-    early_exit = (
-        lambda __xar_msg:
-            (
-                None
-                if (__xar_msg is None)
-                else (
-                    lambda __xar_m:
-                        (
-                            (lambda rc, _out, _err: raise_err(("Actor server exited early with code " + str(rc))))(head(__xar_m), head(tail(__xar_m)), head(tail(tail(__xar_m))))
-                            if (is_pair(__xar_m) and True and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None))))
-                            else None
-                        )
-                )(__xar_msg[1])
-            )
-    )(recv_timeout(200))
-    result = (early_exit if al_truthy(early_exit) else run_client(server_port))
-    server_rc = (
-        lambda __xar_msg:
-            (
-                -1
-                if (__xar_msg is None)
-                else (
-                    lambda __xar_m:
-                        (
-                            (lambda rc, _out, _err: rc)(head(__xar_m), head(tail(__xar_m)), head(tail(tail(__xar_m))))
-                            if (is_pair(__xar_m) and True and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None))))
-                            else None
-                        )
-                )(__xar_msg[1])
-            )
-    )(recv_timeout(2000))
-    if (pairp(result) and al_eq(head(result), sym("tcp-actors-ok")) and al_num_eq(server_rc, 0)):
-        return result
+    early_rc = await_server_exit(200)
+    if (not (early_rc is None)):
+        raise RuntimeError(("Actor server exited early with code " + str(early_rc)))
     else:
-        raise RuntimeError("Actor exchange did not complete")
+        reply = call_client((lambda p: run_client(p)), server_port)
+        server_rc = await_server_exit(2000)
+        if (al_eq(al_at(reply, 0), sym("tcp-actors-ok")) and
+            (not (server_rc is None)) and
+            al_num_eq(server_rc, 0)):
+            return [al_at(reply, 0), al_at(reply, 1), al_at(reply, 2)]
+        else:
+            raise RuntimeError("Actor exchange did not complete")
 

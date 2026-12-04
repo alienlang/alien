@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 16 fns, 2 structs | 0 effectful]
+// [Alien pure view (ts) | 16 fns, 2 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -52,7 +52,8 @@ export namespace result {
     return null;
   }
 
-  /** Transforms a Some payload with a pure unary function while preserving None. */
+  /** Transforms a Some payload with a unary function (propagating its effects) while preserving None. */
+  /** @caps !e */
   export function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B> {
     const __xar_m = o;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
@@ -65,7 +66,8 @@ export namespace result {
     return null;
   }
 
-  /** Chains a fallible Option-returning step over Some, short-circuiting on None. */
+  /** Chains a fallible Option-returning step over Some (propagating its effects), short-circuiting on None. */
+  /** @caps !e */
   export function optionAndThen<A, B>(o: Option<A>, f: ((a0: A) => Option<B>)): Option<B> {
     const __xar_m = o;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "None")) {
@@ -103,7 +105,8 @@ export namespace result {
     return null;
   }
 
-  /** Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged. */
+  /** Transforms an Ok payload with a unary function (propagating its effects) while re-wrapping Err unchanged. */
+  /** @caps !e */
   export function resultMap<Ok, Ok2, Err>(r: Result<Ok, Err>, f: ((a0: Ok) => Ok2)): Result<Ok2, Err> {
     const __xar_m = r;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
@@ -117,7 +120,8 @@ export namespace result {
     return null;
   }
 
-  /** Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged. */
+  /** Transforms an Err payload with a unary function (propagating its effects) while re-wrapping Ok unchanged. */
+  /** @caps !e */
   export function resultMapErr<Ok, Err, Err2>(r: Result<Ok, Err>, f: ((a0: Err) => Err2)): Result<Ok, Err2> {
     const __xar_m = r;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {
@@ -131,7 +135,8 @@ export namespace result {
     return null;
   }
 
-  /** Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err. */
+  /** Chains a fallible Result-returning step over Ok (propagating its effects), short-circuiting and re-wrapping Err. */
+  /** @caps !e */
   export function resultAndThen<Ok, Ok2, Err>(r: Result<Ok, Err>, f: ((a0: Ok) => Result<Ok2, Err>)): Result<Ok2, Err> {
     const __xar_m = r;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Ok")) {

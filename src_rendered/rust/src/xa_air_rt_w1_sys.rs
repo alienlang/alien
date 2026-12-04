@@ -163,7 +163,8 @@ pub fn xa_air_rt_w1s_data() -> Val {
             vec![sym("data"), "rt_d_w1s_fl_profj", "string", "--profile-json"],
             vec![sym("data"), "rt_d_w1s_fl_sbw", "string", "--sandbox-worker"],
             vec![sym("data"), "rt_d_w1s_fl_compd", "string", "--compile-daemon"],
-            vec![sym("data"), "rt_d_w1s_fl_notc", "string", "--no-typecheck"]
+            vec![sym("data"), "rt_d_w1s_fl_notc", "string", "--no-typecheck"],
+            vec![sym("data"), "rt_d_w1s_fl_strict", "string", "--strict-types"]
         ]
     )
 }
@@ -18776,6 +18777,15 @@ pub fn xa_air_rt_w1s_cli_routines() -> Val {
                 vec![
                     sym("!="),
                     vec![sym("call"), "rt_cli_cstr_eq_str", sym("arg"), vec![sym("data"), "rt_d_w1s_fl_notc"]],
+                    0
+                ],
+                vec![sym("ret"), 1]
+            ],
+            vec![
+                sym("if"),
+                vec![
+                    sym("!="),
+                    vec![sym("call"), "rt_cli_cstr_eq_str", sym("arg"), vec![sym("data"), "rt_d_w1s_fl_strict"]],
                     0
                 ],
                 vec![sym("ret"), 1]

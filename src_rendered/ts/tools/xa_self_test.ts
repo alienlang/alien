@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 653 fns, 0 structs | 316 effectful]
+// [Alien pure view (ts) | 661 fns, 0 structs | 316 effectful]
 // effects: sys-exec=113, spawn=14, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1177,6 +1177,10 @@ export function xatStage0VmNames(): unknown {
     "xa-try",
     "xa-jit-sandbox",
     "xa-jit-sandbox-stats",
+    "bytes-byte",
+    "bytes-u32",
+    "bytes-u64",
+    "bytes-concat",
     "pmap",
     "pmap-vec",
     "pfold",
@@ -1264,24 +1268,57 @@ export function xatIsTypeHead(hd: unknown): unknown {
   return al_eq(hd, sym("type"));
 }
 
-/** Validate that a generic header tail is a proper list of distinct non-reserved symbol type parameters. */
-export function xatTparamsValidP(tps: unknown, seen: unknown): unknown {
+/** Validate that a `!`-prefixed effect parameter has a non-empty suffix not colliding with builtin caps or unique bases. */
+export function xatEffParamValidP(nm: unknown): unknown {
+  if (((al_len(nm) <= 1n) || (!(al_at(nm, 0n) === 33n)))) {
+    return null;
+  } else {
+    const suf = al_sub(nm, 1n, al_len(nm));
+    return al_bool((!(al_equal(suf, "io") ||
+      al_equal(suf, "fs") ||
+      al_equal(suf, "fs-ro") ||
+      al_equal(suf, "fs-rw") ||
+      al_equal(suf, "net") ||
+      al_equal(suf, "exec") ||
+      al_equal(suf, "actors") ||
+      al_equal(suf, "jit") ||
+      al_equal(suf, "try") ||
+      al_equal(suf, "dyn") ||
+      al_equal(suf, "pure") ||
+      al_equal(suf, "vec") ||
+      al_equal(suf, "map") ||
+      al_equal(suf, "i64-vec") ||
+      al_equal(suf, "f64-vec") ||
+      al_equal(suf, "f32-vec") ||
+      al_equal(suf, "i32-vec") ||
+      al_equal(suf, "u8-vec"))));
+  }
+}
+
+/** Validate that a generic header tail is a proper list of distinct non-reserved type (and optionally effect) parameters. */
+export function xatTparamsValidP(tps: unknown, seen: unknown, allowEff: unknown): unknown {
   if ((tps === null)) {
     return true;
   } else if ((pairp(tps) && (!(head(tps) === null)) && symbolp(head(tps)))) {
     const nm = stringDowncase(String(head(tps)));
     if ((al_equal(nm, "t") || seen.has(nm))) {
       return null;
+    } else if (((al_len(nm) > 0n) && (al_at(nm, 0n) === 33n))) {
+      if ((al_truthy(allowEff) && al_truthy(xatEffParamValidP(nm)))) {
+        return xatTparamsValidP(tail(tps), mapPut(seen, nm, true), allowEff);
+      } else {
+        return null;
+      }
     } else {
-      return xatTparamsValidP(tail(tps), mapPut(seen, nm, true));
+      return xatTparamsValidP(tail(tps), mapPut(seen, nm, true), allowEff);
     }
   } else {
     return null;
   }
 }
 
-/** Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, or nil if invalid. */
-export function xatDefHdrSym(hdr: unknown): unknown {
+/** Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars when enabled. */
+export function xatHdrSym(hdr: unknown, allowEff: unknown): unknown {
   if (((!(hdr === null)) && symbolp(hdr) && (!(al_equal(stringDowncase(String(hdr)), "t"))))) {
     return hdr;
   } else if ((pairp(hdr) &&
@@ -1289,11 +1326,21 @@ export function xatDefHdrSym(hdr: unknown): unknown {
     symbolp(head(hdr)) &&
     (!(al_equal(stringDowncase(String(head(hdr))), "t"))) &&
     pairp(tail(hdr)) &&
-    al_truthy(xatTparamsValidP(tail(hdr), new Map())))) {
+    al_truthy(xatTparamsValidP(tail(hdr), new Map(), allowEff)))) {
     return head(hdr);
   } else {
     return null;
   }
+}
+
+/** Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters. */
+export function xatDefHdrSym(hdr: unknown): unknown {
+  return xatHdrSym(hdr, true);
+}
+
+/** Extract the defined symbol from a `type`/`struct`/`data` header, rejecting `!`-prefixed parameters. */
+export function xatTypeHdrSym(hdr: unknown): unknown {
+  return xatHdrSym(hdr, null);
 }
 
 /** Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation. */
@@ -1382,7 +1429,19 @@ export function xatIsTypeSpec(t0: unknown, tpset: unknown, tdecls: unknown): unk
                                                             al_equal(s, "bytes") ||
                                                             (
                                                               al_equal(s, "fn") ||
-                                                              (al_equal(s, "function") || (al_bool(tpset.has(s)) || al_bool(tdecls.has(s))))
+                                                              (
+                                                                al_equal(s, "function") ||
+                                                                (
+                                                                  al_equal(s, "?") ||
+                                                                  (
+                                                                    al_equal(s, "tuple") ||
+                                                                    (
+                                                                      al_equal(s, "future") ||
+                                                                      (al_equal(s, "values") || (al_bool(tpset.has(s)) || al_bool(tdecls.has(s))))
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
                                                             )
                                                           )
                                                         )
@@ -1492,6 +1551,44 @@ export function xatLetBindSym(lhs: unknown): unknown {
   }
 }
 
+/** Check whether a type annotation carries a `!` uniqueness prefix (symbol, string, or parameterized `(!vec T)`). */
+export function xatTypeIsUniqueP(typ: unknown): unknown {
+  if (symbolp(typ)) {
+    const s = String(typ);
+    return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
+  } else if (stringp(typ)) {
+    return (al_bool((al_len(typ) > 0n)) && al_bool((al_at(typ, 0n) === 33n)));
+  } else if (pairp(typ)) {
+    const hd = head(typ);
+    if (symbolp(hd)) {
+      const s = String(hd);
+      return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
+    } else if (stringp(hd)) {
+      return (al_bool((al_len(hd) > 0n)) && al_bool((al_at(hd, 0n) === 33n)));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Extract the bound variable symbol from a bare `x` or typed `(x Type)` lambda/bind spec, rejecting `!` unique types. */
+export function xatLamBindSym(spec: unknown): unknown {
+  if (((!(spec === null)) && symbolp(spec))) {
+    return spec;
+  } else if ((pairp(spec) &&
+    (!(head(spec) === null)) &&
+    symbolp(head(spec)) &&
+    pairp(tail(spec)) &&
+    (tail(tail(spec)) === null) &&
+    (!al_truthy(xatTypeIsUniqueP(head(tail(spec))))))) {
+    return head(spec);
+  } else {
+    return null;
+  }
+}
+
 /** Strip an optional `-> ReturnType` annotation from a `lambda` body form list. */
 export function xatLambdaBody(rest: unknown): unknown {
   if ((pairp(rest) &&
@@ -1524,6 +1621,22 @@ export function xatStripContracts(rest: unknown): unknown {
   }
 }
 
+/** Verify every element of a parenthesized capability clause is a `!`-prefixed symbol in a proper list. */
+export function xatEffListP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((pairp(xs) &&
+    symbolp(head(xs)) &&
+    al_truthy((() => {
+      const s = String(head(xs));
+      return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
+    })()))) {
+    return xatEffListP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
 /** Strip an optional `!cap` or `(!cap ...)` annotation before auditing a function body. */
 export function xatStripCap(rest: unknown): unknown {
   if ((pairp(rest) && pairp(tail(rest)))) {
@@ -1534,12 +1647,7 @@ export function xatStripCap(rest: unknown): unknown {
         return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
       })()))) {
       return tail(rest);
-    } else if ((pairp(c0) &&
-      symbolp(head(c0)) &&
-      al_truthy((() => {
-        const s = String(head(c0));
-        return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
-      })()))) {
+    } else if ((pairp(c0) && al_truthy(xatEffListP(c0)))) {
       return tail(rest);
     } else {
       return rest;
@@ -1582,7 +1690,7 @@ export function xatCollectAritiesLoop(forms: unknown, arities: unknown, names: u
           return xatCollectAritiesLoop(tail(forms), arities, names, tdecls);
         }
       } else if ((al_truthy(xatIsStructHead(head(f))) && pairp(tail(f)))) {
-        const hsym = xatDefHdrSym(head(tail(f)));
+        const hsym = xatTypeHdrSym(head(tail(f)));
         if ((!(hsym === null))) {
           const nstr = stringDowncase(String(hsym));
           const tpset = xatHdrTparamsMap(head(tail(f)));
@@ -1616,14 +1724,14 @@ export function xatCollectTypeNamesLoop(forms: unknown, acc: unknown): unknown {
         pairp(tail(f)) &&
         pairp(tail(tail(f))) &&
         (tail(tail(tail(f))) === null))) {
-        const hsym = xatDefHdrSym(head(tail(f)));
+        const hsym = xatTypeHdrSym(head(tail(f)));
         if ((!(hsym === null))) {
           return xatCollectTypeNamesLoop(tail(forms), cons(stringDowncase(String(hsym)), acc));
         } else {
           return xatCollectTypeNamesLoop(tail(forms), acc);
         }
       } else if ((al_truthy(xatIsStructHead(head(f))) && pairp(tail(f)))) {
-        const hsym = xatDefHdrSym(head(tail(f)));
+        const hsym = xatTypeHdrSym(head(tail(f)));
         if ((!(hsym === null))) {
           return xatCollectTypeNamesLoop(tail(forms), cons(stringDowncase(String(hsym)), acc));
         } else {
@@ -1743,16 +1851,45 @@ export function xatAuditCasePush(cls: unknown, bmap: unknown, stk: unknown): unk
   }
 }
 
-/** Validate and bind target variable names of a `mv-let`/`bind` form. */
-export function xatAuditMvVars(vars: unknown, bmap: unknown, fn: unknown, issues: unknown): unknown {
+/** Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope. */
+export function xatAuditLamParams(params: unknown, bmap: unknown, seen: unknown, fn: unknown, issues: unknown): unknown {
+  if ((params === null)) {
+    return [bmap, issues];
+  } else if ((pairp(params) === null)) {
+    return [bmap, cons((fn + ":bad_lambda"), issues)];
+  } else {
+    const ps = xatLamBindSym(head(params));
+    if ((ps === null)) {
+      return xatAuditLamParams(tail(params), bmap, seen, fn, cons((fn + ":bad_lambda"), issues));
+    } else {
+      const pnm = String(ps);
+      if (seen.has(pnm)) {
+        return xatAuditLamParams(tail(params), bmap, seen, fn, cons((fn + ":bad_lambda"), issues));
+      } else {
+        return xatAuditLamParams(tail(params), mapPut(bmap, pnm, true), mapPut(seen, pnm, true), fn, issues);
+      }
+    }
+  }
+}
+
+/** Validate and bind bare or typed `(var Type)` target variable names of a `mv-let`/`bind` form. */
+export function xatAuditMvVars(vars: unknown, bmap: unknown, seen: unknown, fn: unknown, issues: unknown): unknown {
   if ((vars === null)) {
     return [bmap, issues];
   } else if ((pairp(vars) === null)) {
     return [bmap, cons((fn + ":bad_mv_let"), issues)];
-  } else if ((symbolp(head(vars)) === null)) {
-    return xatAuditMvVars(tail(vars), bmap, fn, cons((fn + ":bad_mv_let"), issues));
   } else {
-    return xatAuditMvVars(tail(vars), mapPut(bmap, String(head(vars)), true), fn, issues);
+    const vs = xatLamBindSym(head(vars));
+    if ((vs === null)) {
+      return xatAuditMvVars(tail(vars), bmap, seen, fn, cons((fn + ":bad_mv_let"), issues));
+    } else {
+      const vnm = String(vs);
+      if (seen.has(vnm)) {
+        return xatAuditMvVars(tail(vars), bmap, seen, fn, cons((fn + ":bad_mv_let"), issues));
+      } else {
+        return xatAuditMvVars(tail(vars), mapPut(bmap, vnm, true), mapPut(seen, vnm, true), fn, issues);
+      }
+    }
   }
 }
 
@@ -1997,7 +2134,7 @@ export function xatAuditWalk(fn: unknown, stk: unknown, arities: unknown, builti
             (!al_truthy(xatProperListP(tail(tail(args))))))) {
             return xatAuditWalk(fn, rem, arities, builtins, specials, cons((fn + ":bad_mv_let"), issues));
           } else {
-            const [nb, iss1] = xatAuditMvVars(head(args), bound, fn, issues);
+            const [nb, iss1] = xatAuditMvVars(head(args), bound, new Map(), fn, issues);
             return xatAuditWalk(fn, cons(cons(head(tail(args)), bound), xatPushSameBound(tail(tail(args)), nb, rem)), arities, builtins, specials, iss1);
           }
         } else if (al_equal(h, "lambda")) {
@@ -2006,8 +2143,18 @@ export function xatAuditWalk(fn: unknown, stk: unknown, arities: unknown, builti
             (!al_truthy(xatProperListP(tail(args)))))) {
             return xatAuditWalk(fn, rem, arities, builtins, specials, cons((fn + ":bad_lambda"), issues));
           } else {
-            const [nb, iss1] = xatAuditParams(head(args), bound, fn, issues);
-            return xatAuditWalk(fn, xatPushSameBound(xatLambdaBody(tail(args)), nb, rem), arities, builtins, specials, iss1);
+            const [nb, iss1] = xatAuditLamParams(head(args), bound, new Map(), fn, issues);
+            const rest = tail(args);
+            const hasArrow = (
+              pairp(rest) &&
+              (symbolp(head(rest)) && (al_equal(String(head(rest)), "->") && pairp(tail(rest))))
+            );
+            if ((al_truthy(hasArrow) &&
+              ((pairp(tail(tail(rest))) === null) || al_truthy(xatTypeIsUniqueP(head(tail(rest))))))) {
+              return xatAuditWalk(fn, rem, arities, builtins, specials, cons((fn + ":bad_lambda"), iss1));
+            } else {
+              return xatAuditWalk(fn, xatPushSameBound(xatLambdaBody(rest), nb, rem), arities, builtins, specials, iss1);
+            }
           }
         } else if (al_equal(h, "cond")) {
           return xatAuditWalk(fn, xatAuditCondPush(args, bound, rem), arities, builtins, specials, issues);
@@ -2064,10 +2211,22 @@ export function xatStaticAuditLoop(forms: unknown, arities: unknown, builtins: u
         if ((pairp(tail(f)) &&
           pairp(tail(tail(f))) &&
           (tail(tail(tail(f))) === null) &&
-          (!(xatDefHdrSym(head(tail(f))) === null)))) {
+          (!(xatTypeHdrSym(head(tail(f))) === null)))) {
           return xatStaticAuditLoop(tail(forms), arities, builtins, specials, issues);
         } else {
           return xatStaticAuditLoop(tail(forms), arities, builtins, specials, cons("type:bad_decl", issues));
+        }
+      } else if (al_truthy(xatIsStructHead(head(f)))) {
+        if ((pairp(tail(f)) && (!(xatTypeHdrSym(head(tail(f))) === null)))) {
+          return xatStaticAuditLoop(tail(forms), arities, builtins, specials, issues);
+        } else {
+          return xatStaticAuditLoop(tail(forms), arities, builtins, specials, cons("struct:bad_hdr", issues));
+        }
+      } else if (al_eq(head(f), sym("data"))) {
+        if ((pairp(tail(f)) && (!(xatTypeHdrSym(head(tail(f))) === null)))) {
+          return xatStaticAuditLoop(tail(forms), arities, builtins, specials, issues);
+        } else {
+          return xatStaticAuditLoop(tail(forms), arities, builtins, specials, cons("data:bad_hdr", issues));
         }
       } else {
         return xatStaticAuditLoop(tail(forms), arities, builtins, specials, issues);
@@ -2612,6 +2771,63 @@ export function xatPhase0Wave12Selfcheck(): unknown {
   }
 }
 
+/** Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion. */
+export function xatPhase0T7Selfcheck(): unknown {
+  const okSrc = ("(type xa-OptInt (? i64))\n" + "(type xa-PairIS (tuple i64 str))\n" + "(type xa-FutInt (future i64))\n" + "(type xa-MvIS (values i64 str))\n" + "(struct xa-s-opt (v ?))\n" + "(struct xa-s-tup (v tuple))\n" + "(struct xa-s-fut (v future))\n" + "(struct xa-s-val (v values))\n" + "(def (xa-t7-poly a !e) ((x a) (f (fn (a) a !e))) -> a !e (funcall f x))\n" + "(def (xa-t7-poly2 a !e) ((x a) (f (fn (a) a !e))) -> a (!io !e) (funcall f x))\n" + "(def xa-t7-tail-bind ((x i64)) -> i64\n" + "  (if (fx<= x 0) 0 (bind ((a i64)) (values (fx- x 1)) (xa-t7-tail-bind a))))\n" + "(def xa-t7-use ((o (? i64)) (p (tuple i64 str)) (fut (future i64))) -> (values i64 str)\n" + "  (let ((inc (lambda ((n i64) d) -> i64 (+ n d)))\n" + "        (so (make-xa-s-opt o))\n" + "        (st (make-xa-s-tup p))\n" + "        (sf (make-xa-s-fut fut))\n" + "        (sv (make-xa-s-val (values 1 2))))\n" + "    (bind ((a i64) (b str)) (values (funcall inc (if (null o) 0 o) (at p 0)) (at p 1))\n" + "      (mv-let ((k i64) s) (values (+ a (force fut)) b)\n" + "        (let ((_keep (list so st sf sv)))\n" + "          (values (xa-t7-poly k inc) s))))))\n");
+  const okForms = xaStdParseLisp(okSrc);
+  const okTnames = xatCollectTypeNamesLoop(okForms, null);
+  const okTdecls = xatMapPutList(new Map(), okTnames);
+  const badTrForms = xaStdParseLisp(("(def xa-t7-nt-lam ((x i64)) -> i64 (let ((f (lambda ((y i64)) -> i64 (xa-t7-nt-lam y)))) (funcall f x)))\n" + "(def xa-t7-nt-bind1 ((x i64)) -> i64 (bind ((a i64)) (values (xa-t7-nt-bind1 x)) a))\n" + "(def xa-t7-nt-bind2 ((x i64)) -> i64 (bind ((a i64)) (values x) (+ 1 (xa-t7-nt-bind2 a))))\n"));
+  const badStForms = xaStdParseLisp(("(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n" + "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n" + "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n" + "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n" + "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n" + "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n" + "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n" + "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n" + "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n" + "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n" + "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n" + "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n" + "(type (xa-t7-bad-te !e) i64)\n" + "(struct (xa-t7-bad-se !e) (x i64))\n" + "(data (xa-t7-bad-de !e) (xa-c i64))\n"));
+  const badCapForms = xaStdParseLisp("(def (xa-t7-bad-cap !io) ((x i64)) x)\n");
+  const badUniqForms = xaStdParseLisp("(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n");
+  const badEmptyForms = xaStdParseLisp("(def (xa-t7-bad-empty !) ((x i64)) x)\n");
+  const [okAr, okNames] = xatCollectAritiesLoop(okForms, new Map(), null, okTdecls);
+  const [bsAr, _bsNames] = xatCollectAritiesLoop(badStForms, new Map(), null, new Map());
+  const okIss = xatStaticAudit(okForms, okAr);
+  const okTr = xatAuditTailRec(okForms);
+  const okNs = xatAppendList(xatCheckNsLoop(okNames, null), xatCheckTypeNsLoop(okTnames, null));
+  const btr = xatAuditTailRec(badTrForms);
+  const bst = xatStaticAudit(badStForms, bsAr);
+  const bcap = xatStaticAudit(badCapForms, new Map());
+  const buniq = xatStaticAudit(badUniqForms, new Map());
+  const bemp = xatStaticAudit(badEmptyForms, new Map());
+  if ((!(okIss === null))) {
+    return ("t7 positive static issues: " + stringJoin(okIss, ", "));
+  } else if ((!(okTr === null))) {
+    return ("t7 positive false non-tail: " + head(okTr));
+  } else if ((!(okNs === null))) {
+    return ("t7 positive false ns: " + head(okNs));
+  } else if (((member("xa-t7-nt-lam", btr) === null) ||
+    (member("xa-t7-nt-bind1", btr) === null) ||
+    (member("xa-t7-nt-bind2", btr) === null))) {
+    return "t7 missed non-tail self-rec in typed lambda or bind";
+  } else if (((member("xa-t7-ub-lam:unbound:z", bst) === null) ||
+    (member("xa-t7-ub-bind:unbound:w", bst) === null) ||
+    (member("xa-t7-bad-cl:unbound:missing-v", bst) === null))) {
+    return "t7 missed unbound var in typed lambda, bind, or malformed cap list";
+  } else if (((member("xa-t7-bad-lu:bad_lambda", bst) === null) ||
+    (member("xa-t7-bad-lup:bad_lambda", bst) === null) ||
+    (member("xa-t7-bad-lus:bad_lambda", bst) === null) ||
+    (member("xa-t7-bad-lret:bad_lambda", bst) === null) ||
+    (member("xa-t7-bad-ldup:bad_lambda", bst) === null) ||
+    (member("xa-t7-bad-lnb:bad_lambda", bst) === null) ||
+    (member("xa-t7-bad-bu:bad_mv_let", bst) === null) ||
+    (member("xa-t7-bad-bus:bad_mv_let", bst) === null) ||
+    (member("xa-t7-bad-bd:bad_mv_let", bst) === null))) {
+    return "t7 missed invalid typed lambda or bind form";
+  } else if (((member("def:bad_hdr", bcap) === null) ||
+    (member("def:bad_hdr", buniq) === null) ||
+    (member("def:bad_hdr", bemp) === null) ||
+    (member("type:bad_decl", bst) === null) ||
+    (member("struct:bad_hdr", bst) === null) ||
+    (member("data:bad_hdr", bst) === null))) {
+    return "t7 missed invalid effect/type parameter header";
+  } else {
+    return null;
+  }
+}
+
 /** Phase 0: verify 34-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions. */
 /** @caps (!io !fs-ro !exec) */
 export function xatRunPhase0(cfg: unknown): unknown {
@@ -2677,11 +2893,14 @@ export function xatRunPhase0(cfg: unknown): unknown {
           const [sibMap, fcnt] = xatScanSiblingsLoop(toolsDir, entries, new Map(), 0n);
           const dups = xatFindCollisionsLoop(names, sibMap, null);
           const w12Sc = xatPhase0Wave12Selfcheck();
+          const t7Sc = xatPhase0T7Selfcheck();
           const ms = xatMsSince(t0);
           if ((!(dups === null))) {
             return ("Phase 0 tools/src name collision: " + head(dups));
           } else if ((!(w12Sc === null))) {
             return ("Phase 0 Wave 1+2 auditor self-check: " + w12Sc);
+          } else if ((!(t7Sc === null))) {
+            return ("Phase 0 Wave T7 auditor self-check: " + t7Sc);
           } else if ((!(xatObjdumpSelfcheck() === null))) {
             return ("Phase 0 objdump sanity self-check: " + xatObjdumpSelfcheck());
           } else if ((!(xatCheckStdEmbedParity(dir) === null))) {
@@ -13973,7 +14192,7 @@ export function xatCheckP16a(cliBin: unknown, comp: unknown, td: unknown): unkno
           "p16a_rej_lam",
           "(def f () (lambda ((v !vec)) (at v 0)))\n",
           null,
-          ["typed parameters are not supported"],
+          ["not supported in lambda/bind"],
           "Phase16A-rej-lambda-uniq"
         ]
       ]);

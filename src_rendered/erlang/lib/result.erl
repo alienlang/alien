@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 16 fns, 2 structs | 0 effectful]
+% [Alien pure view (erlang) | 16 fns, 2 structs | 5 effectful]
 -module(result).
 -export([option_unwrap_or/2, option_map/2, option_and_then/2, option_or/2, result_unwrap_or/2, result_map/2, result_map_err/2, result_and_then/2, result_to_option/1, option_to_result/2, map_get_opt/2, vec_get_opt/2, pvec_get_opt/2, list_head_opt/1, from_try/1, parse_lisp_result/1]).
 
@@ -19,7 +19,8 @@ option_unwrap_or(O, Default) ->
         _ -> nil
     end.
 
-%% Transforms a Some payload with a pure unary function while preserving None.
+%% Transforms a Some payload with a unary function (propagating its effects) while preserving None.
+% !caps: !e
 % -spec option_map(option(A), fun((A) -> B)) -> option(B).
 option_map(O, F) ->
     case O of
@@ -28,7 +29,8 @@ option_map(O, F) ->
         _ -> nil
     end.
 
-%% Chains a fallible Option-returning step over Some, short-circuiting on None.
+%% Chains a fallible Option-returning step over Some (propagating its effects), short-circuiting on None.
+% !caps: !e
 % -spec option_and_then(option(A), fun((A) -> option(B))) -> option(B).
 option_and_then(O, F) ->
     case O of
@@ -55,7 +57,8 @@ result_unwrap_or(R, Default) ->
         _ -> nil
     end.
 
-%% Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged.
+%% Transforms an Ok payload with a unary function (propagating its effects) while re-wrapping Err unchanged.
+% !caps: !e
 % -spec result_map(result(Ok, Err), fun((Ok) -> Ok2)) -> result(Ok2, Err).
 result_map(R, F) ->
     case R of
@@ -64,7 +67,8 @@ result_map(R, F) ->
         _ -> nil
     end.
 
-%% Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged.
+%% Transforms an Err payload with a unary function (propagating its effects) while re-wrapping Ok unchanged.
+% !caps: !e
 % -spec result_map_err(result(Ok, Err), fun((Err) -> Err2)) -> result(Ok, Err2).
 result_map_err(R, F) ->
     case R of
@@ -73,7 +77,8 @@ result_map_err(R, F) ->
         _ -> nil
     end.
 
-%% Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err.
+%% Chains a fallible Result-returning step over Ok (propagating its effects), short-circuiting and re-wrapping Err.
+% !caps: !e
 % -spec result_and_then(result(Ok, Err), fun((Ok) -> result(Ok2, Err))) -> result(Ok2, Err).
 result_and_then(R, F) ->
     case R of

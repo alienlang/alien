@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 16 fns, 2 structs | 0 effectful]
+// [Alien pure view (rust) | 16 fns, 2 structs | 5 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -34,7 +34,8 @@ pub mod result {
         }
     }
 
-    /// Transforms a Some payload with a pure unary function while preserving None.
+    /// Transforms a Some payload with a unary function (propagating its effects) while preserving None.
+    // !caps: !e
     pub fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B> {
         match o {
             result::Option::None => {
@@ -46,7 +47,8 @@ pub mod result {
         }
     }
 
-    /// Chains a fallible Option-returning step over Some, short-circuiting on None.
+    /// Chains a fallible Option-returning step over Some (propagating its effects), short-circuiting on None.
+    // !caps: !e
     pub fn option_and_then<A, B>(o: Option<A>, f: impl Fn(A) -> Option<B>) -> Option<B> {
         match o {
             result::Option::None => {
@@ -82,7 +84,8 @@ pub mod result {
         }
     }
 
-    /// Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged.
+    /// Transforms an Ok payload with a unary function (propagating its effects) while re-wrapping Err unchanged.
+    // !caps: !e
     pub fn result_map<Ok, Ok2, Err>(r: Result<Ok, Err>, f: impl Fn(Ok) -> Ok2) -> Result<Ok2, Err> {
         match r {
             result::Result::Ok(v) => {
@@ -94,7 +97,8 @@ pub mod result {
         }
     }
 
-    /// Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged.
+    /// Transforms an Err payload with a unary function (propagating its effects) while re-wrapping Ok unchanged.
+    // !caps: !e
     pub fn result_map_err<Ok, Err, Err2>(r: Result<Ok, Err>, f: impl Fn(Err) -> Err2) -> Result<Ok, Err2> {
         match r {
             result::Result::Ok(v) => {
@@ -106,7 +110,8 @@ pub mod result {
         }
     }
 
-    /// Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err.
+    /// Chains a fallible Result-returning step over Ok (propagating its effects), short-circuiting and re-wrapping Err.
+    // !caps: !e
     pub fn result_and_then<Ok, Ok2, Err>(r: Result<Ok, Err>, f: impl Fn(Ok) -> Result<Ok2, Err>) -> Result<Ok2, Err> {
         match r {
             result::Result::Ok(v) => {
