@@ -1,0 +1,512 @@
+;;; lib/exp/ml/triton_autotune.aln -- Real ptxas -v / nvdisasm Occupancy & Spill Auto-Tuner.
+;;;
+;;; Compiles candidate TileOptConfigs to PTX 7.0/7.8 (sm_80 / sm_90), invokes real NVIDIA
+;;; ptxas --verbose and nvdisasm to extract exact register counts, smem bytes, spill counts,
+;;; and SASS instruction profiles (HMMA, LDGSTS, FFMA, LDS, STS, SHFL), computes exact
+;;; analytical sm_80 (A100) / sm_90 (H100) active warp occupancy, filters spills & bank
+;;; conflicts, ranks candidates, and provides a clean hook for live GPU cuEventElapsedTime.
+
+(module exp.ml.triton_autotune
+  (import exp.str :as strx)
+  (import exp.sh :as sh)
+  (import exp.ml.gpu_ir :as ir)
+  (import exp.ml.ptx_emit :as pe)
+  (import exp.ml.triton :as tr)
+  (export PtxasStats make-ptxasstats ptxasstats-p
+          ptxasstats-regs ptxasstats-smem-bytes ptxasstats-stack-bytes
+          ptxasstats-spill-stores ptxasstats-spill-loads
+          ptxasstats-barriers ptxasstats-cmem-bytes ptxasstats-raw-log
+          SassStats make-sassstats sassstats-p
+          sassstats-hmma sassstats-ldgsts sassstats-ffma
+          sassstats-lds sassstats-sts sassstats-shfl
+          sassstats-bar sassstats-total-insts
+          OccupancyInfo make-occupancyinfo occupancyinfo-p
+          occupancyinfo-active-blocks occupancyinfo-active-warps
+          occupancyinfo-max-warps occupancyinfo-occupancy
+          AutotuneCandidate make-autotunecandidate autotunecandidate-p
+          autotunecandidate-label autotunecandidate-config autotunecandidate-arch
+          autotunecandidate-opt-report autotunecandidate-ptxas autotunecandidate-sass
+          autotunecandidate-occ autotunecandidate-arith-intensity
+          autotunecandidate-score autotunecandidate-valid-p
+          autotunecandidate-reject-reason autotunecandidate-live-ms
+          AutotuneResult make-autotuneresult autotuneresult-p
+          autotuneresult-kernel-name autotuneresult-arch
+          autotuneresult-winner autotuneresult-candidates autotuneresult-ranked
+          autotuneresult-ptxas-bin autotuneresult-nvdisasm-bin
+          resolve-cuda-tool
+          parse-ptxas-verbose parse-sass-counts
+          compute-sm-occupancy compute-arith-intensity
+          compile-and-measure-ptxas
+          default-matmul-autotune-grid
+          autotune-tile-kernel autotune-tile-kernel-live
+          format-autotune-leaderboard)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Auto-tuner telemetry, occupancy, candidate, and result structs
+  ;; ---------------------------------------------------------------------------
+
+  (struct PtxasStats
+    (regs i64)
+    (smem-bytes i64)
+    (stack-bytes i64)
+    (spill-stores i64)
+    (spill-loads i64)
+    (barriers i64)
+    (cmem-bytes i64)
+    (raw-log str))
+
+  (struct SassStats
+    (hmma i64)
+    (ldgsts i64)
+    (ffma i64)
+    (lds i64)
+    (sts i64)
+    (shfl i64)
+    (bar i64)
+    (total-insts i64))
+
+  (struct OccupancyInfo
+    (active-blocks i64)
+    (active-warps i64)
+    (max-warps i64)
+    (occupancy f64))
+
+  (struct AutotuneCandidate
+    (label str)
+    (config tr/TileOptConfig)
+    (arch sym)
+    (opt-report any)
+    (ptxas any)
+    (sass any)
+    (occ OccupancyInfo)
+    (arith-intensity f64)
+    (score f64)
+    (valid-p bool)
+    (reject-reason str)
+    (live-ms f64))
+
+  (struct AutotuneResult
+    (kernel-name str)
+    (arch sym)
+    (winner any)
+    (candidates (list AutotuneCandidate))
+    (ranked (list AutotuneCandidate))
+    (ptxas-bin str)
+    (nvdisasm-bin str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure numeric and parsing helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wraps value v in an ok result pair.
+  (def- ok ((v any)) -> (pair sym any)
+    (cons 'ok v))
+
+  ;; Wraps error message msg in an err result pair.
+  (def- err ((msg str)) -> (pair sym any)
+    (cons 'err msg))
+
+  ;; Returns t iff r is an ok result pair.
+  (def- ok-p ((r any)) -> bool
+    (and (pairp r) (eq (car r) 'ok)))
+
+  ;; Computes ceiling division ceil(a / b) for positive b.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (if (fx<= a 0)
+      0
+      (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; Rounds n upward to the nearest multiple of gran (positive).
+  (def- align-up ((n i64) (gran i64)) -> i64
+    (if (fx<= n 0)
+      0
+      (fx* (ceil-div n gran) gran)))
+
+  ;; Returns the minimum of two integers.
+  (def- min-i64 ((a i64) (b i64)) -> i64
+    (if (fx<= a b) a b))
+
+  ;; Returns the maximum of two integers.
+  (def- max-i64 ((a i64) (b i64)) -> i64
+    (if (fx>= a b) a b))
+
+  ;; Returns t iff ASCII byte b is a decimal digit '0'..'9'.
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Scans backwards in text from i skipping spaces to find the end index of an integer token.
+  (def- scan-back-spaces ((text str) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx= (byte text i) 32))
+      (scan-back-spaces text (fx- i 1))
+      i))
+
+  ;; Scans backwards in text from i across decimal digits to find the start index of an integer token.
+  (def- scan-back-digits ((text str) (i i64)) -> i64
+    (if (and (fx>= i 0) (digit-p (byte text i)))
+      (scan-back-digits text (fx- i 1))
+      (fx+ i 1)))
+
+  ;; Extracts the non-negative decimal integer immediately preceding suffix in text, or default if absent.
+  (def- extract-int-before ((text str) (suffix str) (default i64)) -> i64
+    (let ((pos (strx/index-of text suffix)))
+      (if (fx< pos 0)
+        default
+        (let* ((end-i (scan-back-spaces text (fx- pos 1)))
+               (start-i (scan-back-digits text end-i)))
+          (if (fx> start-i end-i)
+            default
+            (let ((parsed (strx/parse-uint (sub text start-i (fx+ end-i 1)))))
+              (if (null parsed) default parsed)))))))
+
+  ;; Parses NVIDIA ptxas --verbose output into exact PtxasStats telemetry.
+  (def parse-ptxas-verbose ((raw-log str)) -> PtxasStats
+    (let ((regs (extract-int-before raw-log " registers" 0))
+          (smem (extract-int-before raw-log " bytes smem" 0))
+          (stack (extract-int-before raw-log " bytes stack frame" 0))
+          (sp-st (extract-int-before raw-log " bytes spill stores" 0))
+          (sp-ld (extract-int-before raw-log " bytes spill loads" 0))
+          (bars (extract-int-before raw-log " barriers" 0))
+          (cmem (extract-int-before raw-log " bytes cmem[0]" 0)))
+      (make-ptxasstats regs smem stack sp-st sp-ld bars cmem raw-log)))
+
+  ;; Returns t iff a disassembled SASS line is an actual executable instruction inside .text.
+  (def- sass-inst-line-p ((line str)) -> bool
+    (and (strx/contains line "/*")
+         (strx/contains line "*/")
+         (not (strx/contains line ".byte"))
+         (not (strx/contains line ".word"))
+         (not (strx/contains line ".dword"))
+         (not (strx/contains line ".string"))
+         (not (strx/contains line ".short"))))
+
+  ;; Returns t iff SASS line uses an LDS shared-memory load opcode (excluding LDGSTS).
+  (def- sass-lds-p ((line str)) -> bool
+    (and (not (strx/contains line "LDGSTS"))
+         (or (strx/contains line "LDS.")
+             (strx/contains line "LDS ")
+             (strx/contains line "\tLDS"))))
+
+  ;; Returns t iff SASS line uses an STS shared-memory store opcode (excluding LDGSTS).
+  (def- sass-sts-p ((line str)) -> bool
+    (and (not (strx/contains line "LDGSTS"))
+         (or (strx/contains line "STS.")
+             (strx/contains line "STS ")
+             (strx/contains line "\tSTS"))))
+
+  ;; Walks lines of nvdisasm output accumulating hardware SASS instruction counts.
+  (def- parse-sass-lines ((lines (list str)) (in-text bool)
+                          (hmma i64) (ldgsts i64) (ffma i64)
+                          (lds i64) (sts i64) (shfl i64)
+                          (bar i64) (tot i64)) -> SassStats
+    (if (null lines)
+      (make-sassstats hmma ldgsts ffma lds sts shfl bar tot)
+      (let* ((ln (car lines))
+             (is-sec (or (strx/contains ln ".section\t")
+                         (strx/contains ln ".section ")))
+             (next-text (cond
+                          ((and is-sec (strx/contains ln ".text.")) t)
+                          (is-sec nil)
+                          (t in-text))))
+        (if (and next-text (sass-inst-line-p ln))
+          (parse-sass-lines
+            (cdr lines)
+            next-text
+            (if (strx/contains ln "HMMA") (fx+ hmma 1) hmma)
+            (if (strx/contains ln "LDGSTS") (fx+ ldgsts 1) ldgsts)
+            (if (strx/contains ln "FFMA") (fx+ ffma 1) ffma)
+            (if (sass-lds-p ln) (fx+ lds 1) lds)
+            (if (sass-sts-p ln) (fx+ sts 1) sts)
+            (if (strx/contains ln "SHFL") (fx+ shfl 1) shfl)
+            (if (strx/contains ln "BAR.SYNC") (fx+ bar 1) bar)
+            (fx+ tot 1))
+          (parse-sass-lines (cdr lines) next-text hmma ldgsts ffma lds sts shfl bar tot)))))
+
+  ;; Parses real nvdisasm SASS output into a SassStats instruction histogram.
+  (def parse-sass-counts ((sass-text str)) -> SassStats
+    (parse-sass-lines (strx/split-lines sass-text) nil 0 0 0 0 0 0 0 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact Analytical SM Occupancy Model (sm_80 A100 & sm_90 H100)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes exact active blocks/SM, active warps/SM, and warp occupancy for sm_80 or sm_90
+  ;; using exact 4-subpartition register file granularity (16384 regs per subpartition).
+  (def compute-sm-occupancy ((arch sym) (threads-per-block i64) (regs-per-thread i64) (smem-bytes i64)) -> OccupancyInfo
+    (let ((max-warps-sm 64))
+      (if (or (fx> threads-per-block 1024) (fx<= threads-per-block 0))
+        (make-occupancyinfo 0 0 max-warps-sm 0.0)
+        (let* ((regs-per-subp 16384)
+               (num-subp 4)
+               (reg-gran 256)
+               (max-smem-sm (if (eq arch 'sm_90) 233472 167936))
+               (smem-gran 128)
+               (max-blocks-sm 32)
+               (warps-per-blk (max-i64 1 (ceil-div threads-per-block 32)))
+               (blk-by-warps (fx/ max-warps-sm warps-per-blk))
+               (regs-per-warp (if (fx<= regs-per-thread 0)
+                                reg-gran
+                                (align-up (fx* regs-per-thread 32) reg-gran)))
+               (warps-per-subp (if (fx> regs-per-warp 0)
+                                 (fx/ regs-per-subp regs-per-warp)
+                                 0))
+               (blk-by-regs (if (or (fx> regs-per-thread 255) (fx<= regs-per-warp 0))
+                              0
+                              (fx/ (fx* warps-per-subp num-subp) warps-per-blk)))
+               (smem-aligned (align-up smem-bytes smem-gran))
+               (blk-by-smem (if (fx<= smem-aligned 0)
+                              max-blocks-sm
+                              (fx/ max-smem-sm smem-aligned)))
+               (active-blks (min-i64 max-blocks-sm
+                                     (min-i64 blk-by-warps (min-i64 blk-by-regs blk-by-smem))))
+               (active-warps (fx* active-blks warps-per-blk))
+               (occ (f64/ (f64 active-warps) (f64 max-warps-sm))))
+          (make-occupancyinfo active-blks active-warps max-warps-sm occ)))))
+
+  ;; Computes arithmetic intensity (FLOPs/byte) for a TileSpec and TileOptConfig.
+  (def compute-arith-intensity ((spec tr/TileSpec) (cfg tr/TileOptConfig)) -> f64
+    (let ((bm (f64 (max-i64 1 (tr/tileoptconfig-block-m cfg))))
+          (bn (f64 (max-i64 1 (tr/tileoptconfig-block-n cfg)))))
+      (if (or (eq (tr/tilespec-kind spec) 'matmul-epilogue)
+              (eq (tr/tilespec-kind spec) 'flash-attn-fwd))
+        (f64/ (f64* bm bn) (f64* 2.0 (f64+ bm bn)))
+        1.5)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Real CUDA 13.3 ptxas & nvdisasm Tool Resolution and Execution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff bin is a non-nil path to an executable file.
+  (def- exe-path-p ((bin any)) -> bool !fs-ro
+    (and (stringp bin) (sh/file-p bin) (sh/exec-p bin)))
+
+  ;; Resolves a CUDA tool (ptxas or nvdisasm) via PATH, CUDA_HOME/bin, /usr/local/cuda/bin,
+  ;; and CUDA 13.3 third-party fallback.
+  (def resolve-cuda-tool ((tool-name str)) -> any (!fs-ro !exec)
+    (let* ((p1 (sh/which tool-name))
+           (cuda-home (sh/getenv "CUDA_HOME"))
+           (p-env (if (and (stringp cuda-home) (fx> (len cuda-home) 0))
+                    (sh/path-join (sh/path-join cuda-home "bin") tool-name)
+                    nil))
+           (p2 (cat "/usr/local/cuda/bin/" tool-name))
+           (p3 (cat "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/" tool-name)))
+      (cond
+        ((exe-path-p p1) p1)
+        ((exe-path-p p-env) p-env)
+        ((exe-path-p p2) p2)
+        ((exe-path-p p3) p3)
+        (t nil))))
+
+  ;; Compiles a PTX string with real ptxas --verbose and disassembles its cubin with real nvdisasm,
+  ;; returning (ok (list PtxasStats SassStats cubin-path)) or (err msg).
+  (def compile-and-measure-ptxas ((ptxas-bin str) (nvdisasm-bin any) (tmpdir str)
+                                  (arch sym) (tag str) (ptx-str str)) -> (pair sym any) (!fs !exec)
+    (let* ((arch-str (str arch))
+           (base (cat (pe/ptx-ident tag) "_" arch-str))
+           (ptx-path (sh/path-join tmpdir (cat base ".ptx")))
+           (cubin-path (sh/path-join tmpdir (cat base ".cubin")))
+           (_wr (bytes-write-file ptx-str ptx-path 420))
+           (res (sh/exec-cmd (list ptxas-bin (cat "--gpu-name=" arch-str) "--verbose" ptx-path "-o" cubin-path) ""))
+           (rc (at res 0))
+           (combined (cat (at res 1) "\n" (at res 2))))
+      (if (not (fx= rc 0))
+        (err (cat "ptxas failed for " base " (rc=" (str rc) "): " combined))
+        (let ((pstats (parse-ptxas-verbose combined)))
+          (if (or (null nvdisasm-bin) (not (stringp nvdisasm-bin)))
+            (ok (list pstats (make-sassstats 0 0 0 0 0 0 0 0) cubin-path))
+            (let* ((dres (sh/exec-cmd (list nvdisasm-bin cubin-path) ""))
+                   (drc (at dres 0)))
+              (if (not (fx= drc 0))
+                (err (cat "nvdisasm failed for " base " (rc=" (str drc) ")"))
+                (ok (list pstats (parse-sass-counts (at dres 1)) cubin-path)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Composite Scoring, Candidate Evaluation, and Ranking
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes the composite auto-tuner score for a valid candidate.
+  (def- score-candidate ((occ OccupancyInfo) (ai f64) (rep tr/TileOptReport)
+                         (sass SassStats) (live-ms f64)) -> f64
+    (if (f64> live-ms 0.0)
+      (f64/ 1000.0 live-ms)
+      (let* ((occ-pts (f64* (occupancyinfo-occupancy occ) 40.0))
+             (ai-cap (if (f64> ai 16.0) 16.0 ai))
+             (ai-pts (f64* ai-cap 2.5))
+             (hmma-pts (if (fx> (sassstats-hmma sass) 0) 25.0 0.0))
+             (ldgsts-pts (if (fx> (sassstats-ldgsts sass) 0) 12.0 0.0))
+             (bc-pts (if (fx<= (tr/tileoptreport-pass2-bank-conflicts-after rep) 1) 10.0 0.0))
+             (epi-pts (if (tr/tileoptreport-pass5-epilogue-fused rep) 5.0 0.0)))
+        (f64+ occ-pts (f64+ ai-pts (f64+ hmma-pts (f64+ ldgsts-pts (f64+ bc-pts epi-pts))))))))
+
+  ;; Inserts candidate c into sorted list xs in descending order of (valid-p, score).
+  (def- insert-ranked ((c AutotuneCandidate) (xs (list AutotuneCandidate))) -> (list AutotuneCandidate)
+    (if (null xs)
+      (list c)
+      (let* ((h (car xs))
+             (cv (autotunecandidate-valid-p c))
+             (hv (autotunecandidate-valid-p h))
+             (better (cond
+                       ((and cv (not hv)) t)
+                       ((and (not cv) hv) nil)
+                       (t (f64> (autotunecandidate-score c) (autotunecandidate-score h))))))
+        (if better
+          (cons c xs)
+          (cons h (insert-ranked c (cdr xs)))))))
+
+  ;; Sorts candidates in descending order of (valid-p, score).
+  (def- sort-candidates ((xs (list AutotuneCandidate)) (acc (list AutotuneCandidate))) -> (list AutotuneCandidate)
+    (if (null xs)
+      acc
+      (sort-candidates (cdr xs) (insert-ranked (car xs) acc))))
+
+  ;; Evaluates a single (label . TileOptConfig) candidate with real ptxas -v, nvdisasm, and optional live bench.
+  (def- (eval-one-candidate !e) ((spec tr/TileSpec) (label str) (cfg tr/TileOptConfig) (arch sym)
+                                 (ptxas-bin str) (nvdisasm-bin any) (tmpdir str)
+                                 (bench-fn (? (fn (ir/GirKernel tr/TileOptConfig) f64 !e))))
+    -> AutotuneCandidate (!fs !exec !e)
+    (let ((zero-occ (make-occupancyinfo 0 0 64 0.0))
+          (ai (compute-arith-intensity spec cfg))
+          (cr (tr/compile-tile-kernel spec cfg)))
+      (if (not (ok-p cr))
+        (make-autotunecandidate label cfg arch nil nil nil zero-occ ai 0.0 nil
+                                (cat "compile: " (str (cdr cr))) 0.0)
+        (let* ((k (nth 0 (cdr cr)))
+               (rep (nth 1 (cdr cr)))
+               (er (pe/emit-ptx k arch)))
+          (if (not (ok-p er))
+            (make-autotunecandidate label cfg arch rep nil nil zero-occ ai 0.0 nil
+                                    (cat "ptx_emit: " (str (cdr er))) 0.0)
+            (let* ((ptx-str (cdr er))
+                   (mr (compile-and-measure-ptxas ptxas-bin nvdisasm-bin tmpdir arch label ptx-str)))
+              (if (not (ok-p mr))
+                (make-autotunecandidate label cfg arch rep nil nil zero-occ ai 0.0 nil
+                                        (cat "ptxas: " (str (cdr mr))) 0.0)
+                (let* ((pstats (nth 0 (cdr mr)))
+                       (sstats (nth 1 (cdr mr)))
+                       (threads (ir/gir-block-size k))
+                       (occ (compute-sm-occupancy arch threads
+                                                  (ptxasstats-regs pstats)
+                                                  (ptxasstats-smem-bytes pstats)))
+                       (spills (fx+ (ptxasstats-spill-stores pstats)
+                                    (ptxasstats-spill-loads pstats)))
+                       (bc-after (tr/tileoptreport-pass2-bank-conflicts-after rep))
+                       (rej (cond
+                              ((fx> spills 0) (cat "spills=" (str spills)))
+                              ((fx> bc-after 1) (cat "bank_conflicts=" (str bc-after) "x"))
+                              ((fx<= (occupancyinfo-active-blocks occ) 0) "zero_occupancy")
+                              (t "")))
+                       (valid-p (equal rej ""))
+                       (live-ms (if (and valid-p (not (null bench-fn)))
+                                  (funcall bench-fn k cfg)
+                                  0.0))
+                       (sc (if valid-p (score-candidate occ ai rep sstats live-ms) 0.0)))
+                  (make-autotunecandidate label cfg arch rep pstats sstats occ ai sc valid-p rej live-ms)))))))))
+
+  ;; Evaluates a list of (label . TileOptConfig) candidates in sequence.
+  (def- (eval-candidates-loop !e) ((spec tr/TileSpec) (cands (list any)) (arch sym)
+                                   (ptxas-bin str) (nvdisasm-bin any) (tmpdir str)
+                                   (bench-fn (? (fn (ir/GirKernel tr/TileOptConfig) f64 !e)))
+                                   (acc (list AutotuneCandidate)))
+    -> (list AutotuneCandidate) (!fs !exec !e)
+    (if (null cands)
+      (reverse acc)
+      (let* ((item (car cands))
+             (lbl (car item))
+             (cfg (cdr item))
+             (c (eval-one-candidate spec lbl cfg arch ptxas-bin nvdisasm-bin tmpdir bench-fn)))
+        (eval-candidates-loop spec (cdr cands) arch ptxas-bin nvdisasm-bin tmpdir bench-fn (cons c acc)))))
+
+  ;; Returns the first valid candidate from ranked list xs, or nil if none passed filtering.
+  (def- first-valid-cand ((xs (list AutotuneCandidate))) -> any
+    (cond
+      ((null xs) nil)
+      ((autotunecandidate-valid-p (car xs)) (car xs))
+      (t (first-valid-cand (cdr xs)))))
+
+  ;; Returns a diverse 8-candidate (label . TileOptConfig) search grid for tiled matmul + epilogue.
+  (def default-matmul-autotune-grid () -> (list (pair str tr/TileOptConfig))
+    (list
+      (cons "16x16x16_1w_1s_nopad_fma" (tr/make-tileoptconfig 16 16 16 1 1 0 nil t 1))
+      (cons "16x16x16_2w_1s_pad1_fma"  (tr/make-tileoptconfig 16 16 16 2 1 1 nil t 1))
+      (cons "16x16x16_2w_2s_pad1_fma"  (tr/make-tileoptconfig 16 16 16 2 2 1 nil t 1))
+      (cons "32x16x16_4w_2s_pad1_fma"  (tr/make-tileoptconfig 32 16 16 4 2 1 nil t 1))
+      (cons "16x8x16_1w_1s_pad1_mma"   (tr/make-tileoptconfig 16  8 16 1 1 1 t   t 1))
+      (cons "16x16x16_2w_2s_pad1_mma"  (tr/make-tileoptconfig 16 16 16 2 2 1 t   t 1))
+      (cons "32x16x16_4w_2s_pad1_mma"  (tr/make-tileoptconfig 32 16 16 4 2 1 t   t 1))
+      (cons "32x32x16_4w_2s_pad1_mma"  (tr/make-tileoptconfig 32 32 16 4 2 1 t   t 1))))
+
+  ;; Runs real ptxas -v + nvdisasm occupancy & spill auto-tuning with an optional live GPU benchmark hook.
+  (def (autotune-tile-kernel-live !e) ((spec tr/TileSpec) (candidate-grid (list any)) (arch sym)
+                                       (tmpdir str)
+                                       (bench-fn (? (fn (ir/GirKernel tr/TileOptConfig) f64 !e))))
+    -> (pair sym any) (!fs !fs-ro !exec !e)
+    (let ((ptxas-bin (resolve-cuda-tool "ptxas"))
+          (nvdisasm-bin (resolve-cuda-tool "nvdisasm")))
+      (if (null ptxas-bin)
+        (err "autotune-tile-kernel: ptxas not found in PATH, CUDA_HOME/bin, /usr/local/cuda/bin, or CUDA 13.3 fallback")
+        (let* ((evaled (eval-candidates-loop spec candidate-grid arch ptxas-bin nvdisasm-bin tmpdir bench-fn nil))
+               (ranked (sort-candidates evaled nil))
+               (winner (first-valid-cand ranked)))
+          (ok (make-autotuneresult
+                (tr/tilespec-name spec)
+                arch
+                winner
+                evaled
+                ranked
+                ptxas-bin
+                (if (stringp nvdisasm-bin) nvdisasm-bin "")))))))
+
+  ;; Runs real ptxas -v + nvdisasm occupancy & spill auto-tuning (analytical SM occupancy scoring).
+  (def autotune-tile-kernel ((spec tr/TileSpec) (candidate-grid (list any)) (arch sym) (tmpdir str))
+    -> (pair sym any) (!fs !fs-ro !exec)
+    (autotune-tile-kernel-live spec candidate-grid arch tmpdir nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Leaderboard Table Formatter
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats one AutotuneCandidate as a single aligned leaderboard row.
+  (def- format-cand-row ((rank i64) (c AutotuneCandidate)) -> str
+    (let* ((ps (autotunecandidate-ptxas c))
+           (ss (autotunecandidate-sass c))
+           (rep (autotunecandidate-opt-report c))
+           (occ (autotunecandidate-occ c))
+           (regs-s (if (null ps) "-" (str (ptxasstats-regs ps))))
+           (smem-s (if (null ps) "-" (str (ptxasstats-smem-bytes ps))))
+           (sp-s (if (null ps) "-" (str (fx+ (ptxasstats-spill-stores ps) (ptxasstats-spill-loads ps)))))
+           (bc-s (if (null rep) "-" (cat (str (tr/tileoptreport-pass2-bank-conflicts-after rep)) "x")))
+           (occ-pct (strx/fmt-f64-1 (f64* (occupancyinfo-occupancy occ) 100.0)))
+           (ai-s (strx/fmt-f64-2 (autotunecandidate-arith-intensity c)))
+           (hmma-s (if (null ss) "-" (str (sassstats-hmma ss))))
+           (ldg-s (if (null ss) "-" (str (sassstats-ldgsts ss))))
+           (sc-s (strx/fmt-f64-1 (autotunecandidate-score c)))
+           (st-s (if (autotunecandidate-valid-p c)
+                   (if (fx= rank 1) "WINNER" "OK")
+                   (cat "FILTER(" (autotunecandidate-reject-reason c) ")"))))
+      (cat (strx/pad-left (str rank) 4 " ") " | "
+           (strx/pad-right (autotunecandidate-label c) 26 " ") " | "
+           (strx/pad-left regs-s 4 " ") " | "
+           (strx/pad-left smem-s 5 " ") " | "
+           (strx/pad-left sp-s 6 " ") " | "
+           (strx/pad-left bc-s 4 " ") " | "
+           (strx/pad-left (cat occ-pct "%") 6 " ") " | "
+           (strx/pad-left ai-s 5 " ") " | "
+           (strx/pad-left hmma-s 4 " ") " | "
+           (strx/pad-left ldg-s 6 " ") " | "
+           (strx/pad-left sc-s 5 " ") " | "
+           st-s)))
+
+  ;; Builds all formatted leaderboard rows recursively.
+  (def- format-rows-loop ((xs (list AutotuneCandidate)) (rank i64) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (format-rows-loop (cdr xs) (fx+ rank 1) (cons (format-cand-row rank (car xs)) acc))))
+
+  ;; Formats an AutotuneResult as a clean aligned ASCII leaderboard table.
+  (def format-autotune-leaderboard ((res AutotuneResult)) -> str
+    (let* ((hdr (cat "=== Triton Auto-Tuner Leaderboard: " (autotuneresult-kernel-name res)
+                     " (" (str (autotuneresult-arch res)) ") ==="))
+           (cols "Rank | Config                     | Regs |  SMEM | Spills | Bank |   Occ% |    AI | HMMA | LDGSTS | Score | Status")
+           (sep  "-----+----------------------------+------+-------+--------+------+--------+-------+------+--------+-------+--------------------")
+           (rows (format-rows-loop (autotuneresult-ranked res) 1 nil)))
+      (string-join (cons hdr (cons cols (cons sep rows))) "\n")))
+)
