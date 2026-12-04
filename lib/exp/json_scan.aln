@@ -27,12 +27,13 @@
            0))
         (t 0))))
 
-  ;; Rejects a word if any byte is non-ASCII, a control, a quote, or a backslash. Borrow between lanes can
-  ;; only cause extra rejections, which are resolved by the exact scalar check.
+  ;; Rejects a word if any lane is non-ASCII, a control, a quote, or a backslash. Combining the masks
+  ;; before testing avoids three branches. Borrow only causes false rejections, resolved by the scalar check.
   (def- plain-word-p ((w i64)) -> bool
-    (and (fx= (fxand (fxor w (fx- w 538976288)) 2155905152) 0)
-         (fx= (fxand (fx- (fxxor w 572662306) 16843009) 2155905152) 0)
-         (fx= (fxand (fx- (fxxor w 1549556828) 16843009) 2155905152) 0)))
+    (fx= (fxand (fxor (fxor w (fx- w 538976288))
+                      (fxor (fx- (fxxor w 572662306) 16843009)
+                            (fx- (fxxor w 1549556828) 16843009)))
+                2155905152) 0))
 
   ;; Advances across an unescaped JSON string run, stopping at a special byte, invalid UTF-8, or the end.
   (def scan-plain ((s str) (i i64) (n i64)) -> i64
