@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1043 fns, 0 structs | 142 effectful]
+// [Alien pure view (rust) | 1052 fns, 0 structs | 142 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3130,7 +3130,7 @@ pub fn xae_match_or_pats(pats: Val, val: Val, lenv: Val, genv: Val) -> Val {
     }
 }
 
-/// Looks up a struct or ADT variant descriptor in the registry with case-insensitive symbol fallback.
+/// Looks up a struct descriptor in the registry with case-insensitive symbol fallback.
 pub fn xae_struct_lookup(s: Val, smap: XaeSymMap) -> Val {
     al_or(
         smap.get(s),
@@ -3138,14 +3138,18 @@ pub fn xae_struct_lookup(s: Val, smap: XaeSymMap) -> Val {
     )
 }
 
-/// Tests whether a symbol names a registered ADT variant (identified by an integer variant tag).
-pub fn xae_is_adt_variant_sym_p(s: Val, smap: XaeSymMap) -> bool {
-    if (!symbolp(s)) {
-        None
+/// Looks up an ADT variant descriptor (vtag . arity) in the registry under its dedicated __dvar: namespace.
+pub fn xae_dvar_lookup(s: Val, smap: XaeSymMap) -> Val {
+    if symbolp(s) {
+        smap.get(string_to_symbol(concat("__dvar:", string_downcase(s.to_string()))))
     } else {
-        let st = xae_struct_lookup(s, smap);
-        ((!st.is_none()) && numberp(head(st)))
+        None
     }
+}
+
+/// Tests whether a symbol names a registered ADT variant (stored under __dvar: so structs and variants never collide).
+pub fn xae_is_adt_variant_sym_p(s: Val, smap: XaeSymMap) -> bool {
+    (!(xae_dvar_lookup(s, smap)).is_none())
 }
 
 /// Determines whether a match form targets an ADT so exhaustiveness, wildcard, and t/else rules match AOT.
@@ -3228,8 +3232,8 @@ pub fn xae_match_pat(pat: Val, val: Val, lenv: Val, genv: Val) -> Val {
                 None
             }
         } else {
-            let st = xae_struct_lookup(pat, xae_genv_structs(genv));
-            if ((!st.is_none()) && numberp(head(st))) {
+            let st = xae_dvar_lookup(pat, xae_genv_structs(genv));
+            if (!st.is_none()) {
                 let vtag = head(st);
                 let nf = tail(st);
                 if (!(nf == 0)) {
@@ -3296,7 +3300,8 @@ pub fn xae_match_pat(pat: Val, val: Val, lenv: Val, genv: Val) -> Val {
         } else if al_eq(hd, sym("or")) {
             xae_match_or_pats(pargs, val, lenv, genv)
         } else {
-            let st = xae_struct_lookup(hd, xae_genv_structs(genv));
+            let smap = xae_genv_structs(genv);
+            let st = al_or(xae_dvar_lookup(hd, smap), || xae_struct_lookup(hd, smap));
             if st.is_none() {
                 xae_raise(concat("match: unknown pattern head: ", hd.to_string()))
             } else {
@@ -3372,8 +3377,8 @@ pub fn xae_pat_check_dups(pat: Val, genv: Val, seen: Val) -> Val {
         if (al_eq(pat, sym("_")) || al_eq(pat, None) || al_eq(pat, true)) {
             seen
         } else {
-            let st = xae_struct_lookup(pat, xae_genv_structs(genv));
-            if ((!st.is_none()) && numberp(head(st))) {
+            let st = xae_dvar_lookup(pat, xae_genv_structs(genv));
+            if (!st.is_none()) {
                 seen
             } else if seen.contains_key(pat) {
                 xae_raise(concat("Match error: duplicate pattern variable ", pat.to_string()))
@@ -3411,8 +3416,8 @@ pub fn xae_pat_or_vars(pat: Val, genv: Val, acc: Val) -> Val {
         if (al_eq(pat, sym("_")) || al_eq(pat, None) || al_eq(pat, true)) {
             acc
         } else {
-            let st = xae_struct_lookup(pat, xae_genv_structs(genv));
-            if ((!st.is_none()) && numberp(head(st))) {
+            let st = xae_dvar_lookup(pat, xae_genv_structs(genv));
+            if (!st.is_none()) {
                 acc
             } else {
                 map_put(acc, pat, true)
@@ -3922,20 +3927,20 @@ pub fn xae_check_bang_type(typ: Val) -> Val {
     }
 }
 
-/// Validates every type expression element in a proper type argument list with the given allow-bang policy.
+/// Validates every type expression element in a proper type argument list with the given allow-bang policy (disallowing (values ...)).
 pub fn xae_validate_type_expr_list(xs: Val, allow_bang: Val) -> Val {
     if xs.is_none() {
         true
     } else if pairp(xs) {
-        xae_validate_type_expr_bangs_in(head(xs), allow_bang);
+        xae_validate_type_expr_bangs_in(head(xs), allow_bang, None);
         xae_validate_type_expr_list(tail(xs), allow_bang)
     } else {
         xae_raise("Type error: malformed type argument list")
     }
 }
 
-/// Validates !-uniqueness annotations (disallowing nested !), container arities, and non-type/reserved/wildcard args inside type expressions.
-pub fn xae_validate_type_expr_bangs_in(texpr: Val, allow_bang: Val) -> Val {
+/// Validates !-uniqueness annotations (disallowing nested !), return-only (values ...), container arities, and non-type/reserved/wildcard args.
+pub fn xae_validate_type_expr_bangs_in(texpr: Val, allow_bang: Val, allow_val: Val) -> Val {
     if texpr.is_none() {
         if al_truthy(allow_bang) {
             true
@@ -4005,9 +4010,17 @@ pub fn xae_validate_type_expr_bangs_in(texpr: Val, allow_bang: Val) -> Val {
                 } else {
                     xae_validate_type_expr_list(args, None)
                 }
-            } else if ((s == "values") || (s == "tuple")) {
+            } else if (s == "values") {
+                if (!al_truthy(allow_val)) {
+                    xae_raise(concat("Type error: (values ...) is only allowed as a return type, got ", xae_format_sexp(texpr)))
+                } else if (n < 1) {
+                    xae_raise("Type error: values expects at least 1 type argument")
+                } else {
+                    xae_validate_type_expr_list(args, None)
+                }
+            } else if (s == "tuple") {
                 if (n < 1) {
-                    xae_raise(concat("Type error: ", s, " expects at least 1 type argument"))
+                    xae_raise("Type error: tuple expects at least 1 type argument")
                 } else {
                     xae_validate_type_expr_list(args, None)
                 }
@@ -4022,7 +4035,7 @@ pub fn xae_validate_type_expr_bangs_in(texpr: Val, allow_bang: Val) -> Val {
                     xae_raise(concat("Type error: invalid ", s, " type specifier"))
                 } else {
                     xae_validate_type_expr_list(head(args), None);
-                    xae_validate_type_expr_bangs_in(head(tail(args)), None);
+                    xae_validate_type_expr_bangs_in(head(tail(args)), None, true);
                     if (n == 3) {
                         xae_validate_fn_eff_shape(nth(2, args))
                     } else {
@@ -4044,9 +4057,9 @@ pub fn xae_validate_type_expr_bangs_in(texpr: Val, allow_bang: Val) -> Val {
     }
 }
 
-/// Top-level entry validating !-uniqueness annotations and container type arguments inside a type expression.
+/// Top-level entry validating !-uniqueness annotations, non-return (values ...) bans, and container type arguments.
 pub fn xae_validate_type_expr_bangs(texpr: Val) -> Val {
-    xae_validate_type_expr_bangs_in(texpr, true)
+    xae_validate_type_expr_bangs_in(texpr, true, None)
 }
 
 /// Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future).
@@ -4351,20 +4364,20 @@ pub fn xae_alias_check_all(names: XaeStrList, done: XaeStrSet, smap: XaeSymMap) 
     }
 }
 
-/// Validates every element of a type argument list against declared types, arities, and in-scope type/effect parameters.
+/// Validates every element of a type argument list against declared types, arities, and in-scope type/effect parameters (forbidding nested (values ...)).
 pub fn xae_validate_type_list(xs: Val, smap: Val, tpset: Val, effset: Val, intarg: Val) -> Val {
     if xs.is_none() {
         true
     } else if pairp(xs) {
-        xae_validate_type_expr(head(xs), smap, tpset, effset, intarg);
+        xae_validate_type_expr(head(xs), smap, tpset, effset, intarg, None);
         xae_validate_type_list(tail(xs), smap, tpset, effset, intarg)
     } else {
         xae_raise("Type error: malformed type argument list")
     }
 }
 
-/// Strictly validates a surface type expression: !-uniqueness, builtin/user/alias arities, fn/eff types, and scoped type params.
-pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, intarg: Val) -> Val {
+/// Strictly validates a surface type expression: !-uniqueness, return-only (values ...), builtin/user/alias arities, fn/eff types, and scoped type params.
+pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, intarg: Val, allow_val: Val) -> Val {
     if texpr.is_none() {
         if al_truthy(intarg) {
             xae_raise("Type error: invalid type argument nil")
@@ -4415,7 +4428,7 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                 if (!(n == 1)) {
                     xae_raise("Type error: !vec expects 1 type argument")
                 } else {
-                    xae_validate_type_expr(head(args), smap, tpset, effset, true)
+                    xae_validate_type_expr(head(args), smap, tpset, effset, true, None)
                 }
             } else if (al_truthy(isb) && (s == "map")) {
                 if (!(n == 2)) {
@@ -4429,7 +4442,7 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                 if (!(n == 1)) {
                     xae_raise(concat("Type error: ", s, " expects 1 type argument"))
                 } else {
-                    xae_validate_type_expr(head(args), smap, tpset, effset, true)
+                    xae_validate_type_expr(head(args), smap, tpset, effset, true, None)
                 }
             } else if ((s == "map") || (s == "pair")) {
                 if (!(n == 2)) {
@@ -4437,9 +4450,17 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                 } else {
                     xae_validate_type_list(args, smap, tpset, effset, true)
                 }
-            } else if ((s == "values") || (s == "tuple")) {
+            } else if (s == "values") {
+                if (!al_truthy(allow_val)) {
+                    xae_raise(concat("Type error: (values ...) is only allowed as a return type, got ", xae_format_sexp(texpr)))
+                } else if (n < 1) {
+                    xae_raise("Type error: values expects at least 1 type argument")
+                } else {
+                    xae_validate_type_list(args, smap, tpset, effset, true)
+                }
+            } else if (s == "tuple") {
                 if (n < 1) {
-                    xae_raise(concat("Type error: ", s, " expects at least 1 type argument"))
+                    xae_raise("Type error: tuple expects at least 1 type argument")
                 } else {
                     xae_validate_type_list(args, smap, tpset, effset, true)
                 }
@@ -4454,7 +4475,7 @@ pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, effset: Val, in
                     xae_raise(concat("Type error: invalid ", s, " type specifier"))
                 } else {
                     xae_validate_type_list(head(args), smap, tpset, effset, true);
-                    xae_validate_type_expr(head(tail(args)), smap, tpset, effset, true);
+                    xae_validate_type_expr(head(tail(args)), smap, tpset, effset, true, true);
                     if (n == 3) {
                         xae_validate_fn_eff(nth(2, args), effset)
                     } else {
@@ -4612,20 +4633,44 @@ pub fn xae_expand_type(texpr: Val, smap: Val, tpset: Val, submap: Val, visiting:
     et
 }
 
-/// Validates a surface type expression, expands all type aliases, and re-validates the expanded target type.
-pub fn xae_validate_and_expand_type(texpr: Val, smap: Val, tpset: Val, effset: Val) -> Val {
-    xae_validate_type_expr(texpr, smap, tpset, effset, None);
+/// Validates a surface type expression, expands all type aliases, and re-validates the expanded target type with `allow-val`.
+pub fn xae_validate_and_expand_type_opts(texpr: Val, smap: Val, tpset: Val, effset: Val, allow_val: Val) -> Val {
+    xae_validate_type_expr(texpr, smap, tpset, effset, None, allow_val);
     let et = xae_expand_type(texpr, smap, tpset, HashMap::new(), HashMap::new());
-    xae_validate_type_expr(et, smap, tpset, effset, None);
+    xae_validate_type_expr(et, smap, tpset, effset, None, allow_val);
     et
 }
 
-/// Validates and expands a lambda/bind type annotation while rejecting top-level ! uniqueness annotations (directly or via alias).
+/// Validates and expands a non-return surface type expression (forbidding top-level or nested `(values ...)`).
+pub fn xae_validate_and_expand_type(texpr: Val, smap: Val, tpset: Val, effset: Val) -> Val {
+    xae_validate_and_expand_type_opts(texpr, smap, tpset, effset, None)
+}
+
+/// Validates and expands a return-position or type-alias RHS type expression (allowing top-level `(values ...)`).
+pub fn xae_validate_and_expand_ret_type(texpr: Val, smap: Val, tpset: Val, effset: Val) -> Val {
+    xae_validate_and_expand_type_opts(texpr, smap, tpset, effset, true)
+}
+
+/// Validates and expands a lambda/bind parameter type annotation while rejecting top-level ! uniqueness and `(values ...)`.
 pub fn xae_validate_type_nobang(texpr: Val, smap: Val, tpset: Val, effset: Val) -> Val {
     if al_truthy(xae_type_has_top_bang_p(texpr)) {
         xae_raise("Type error: uniqueness annotation ! is not supported in lambda/bind")
     } else {
         let et = xae_validate_and_expand_type(texpr, smap, tpset, effset);
+        if al_truthy(xae_type_has_top_bang_p(et)) {
+            xae_raise("Type error: uniqueness annotation ! is not supported in lambda/bind")
+        } else {
+            et
+        }
+    }
+}
+
+/// Validates and expands a lambda return type annotation (allowing `(values ...)`, rejecting top-level ! uniqueness).
+pub fn xae_validate_ret_type_nobang(texpr: Val, smap: Val, tpset: Val, effset: Val) -> Val {
+    if al_truthy(xae_type_has_top_bang_p(texpr)) {
+        xae_raise("Type error: uniqueness annotation ! is not supported in lambda/bind")
+    } else {
+        let et = xae_validate_and_expand_ret_type(texpr, smap, tpset, effset);
         if al_truthy(xae_type_has_top_bang_p(et)) {
             xae_raise("Type error: uniqueness annotation ! is not supported in lambda/bind")
         } else {
@@ -4802,7 +4847,7 @@ pub fn xae_validate_expr_types(expr: Val, smap: Val, tpset: Val, effset: Val) ->
                     let has_ret = (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")));
                     if al_truthy(has_ret) {
                         if (pairp(tail(after)) && pairp(tail(tail(after)))) {
-                            xae_validate_type_nobang(head(tail(after)), smap, tpset, effset);
+                            xae_validate_ret_type_nobang(head(tail(after)), smap, tpset, effset);
                             xae_check_ret_values_arity(head(tail(after)), smap, tpset);
                             xae_validate_exprs_types(tail(tail(after)), smap, tpset, effset)
                         } else {
@@ -6310,7 +6355,7 @@ pub fn xae_data_validate_loop(tstr: Val, variants: Val, k: Val, smap: Val, seen:
             let vsym_raw = (if symbolp(v) { v } else { head(v) });
             let vlow = string_downcase(vsym_raw.to_string());
             let vsym = string_to_symbol(vlow);
-            if (seen.contains_key(vlow) || (!smap.get(vsym).is_none())) {
+            if (seen.contains_key(vlow) || (!(smap.get(string_to_symbol(concat("__dvar:", vlow)))).is_none())) {
                 xae_raise(concat("Data error: duplicate variant name ", vlow))
             } else {
                 let raw_fields = (if pairp(v) { tail(v) } else { None });
@@ -6337,7 +6382,7 @@ pub fn xae_data_commit_loop(vspecs: Val, base_tag: Val, k: Val, genv: Val, ariti
         let vpredsym = string_to_symbol(concat(vlow, "-p"));
         let _rv = xae_chk_reserved_name(vsym);
         let _rp = xae_chk_reserved_name(vpredsym);
-        let g1 = xae_genv_with_structs(genv, map_put(xae_genv_structs(genv), vsym, cons(vtag, nf)));
+        let g1 = xae_genv_with_structs(genv, map_put(xae_genv_structs(genv), string_to_symbol(concat("__dvar:", vlow)), cons(vtag, nf)));
         let g2 = xae_env_define_global(vsym, xae_make_clo_t(fields, vec![cons(sym("__xae_b_vec"), cons(vtag, fields))], None, g1, vlow, None, None, None, xae_opt_pts(fpts), None), g1);
         let g3 = xae_env_define_global(vpredsym, xae_make_clo(vec![sym("v")], vec![
             vec![
@@ -6439,7 +6484,7 @@ pub fn xae_eval_type(args: Val, genv: Val) -> Val {
         } else {
             let smap1 = map_put(map_put(smap, string_to_symbol(concat("__typ_decl:", aname)), ntparams), string_to_symbol(concat("__typ_alias:", aname)), vec![tparams, rhs]);
             let _cyc = xae_alias_check_dfs(aname, HashMap::new(), HashMap::new(), smap1);
-            let _val = xae_validate_and_expand_type(rhs, smap1, xae_tparam_set(tparams, HashMap::new()), HashMap::new());
+            let _val = xae_validate_and_expand_ret_type(rhs, smap1, xae_tparam_set(tparams, HashMap::new()), HashMap::new());
             (None, xae_genv_with_structs(genv, smap1))
         }
     }
@@ -7167,7 +7212,11 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
             } else {
                 None
             };
-            let _rchk = (if al_truthy(has_ret) { xae_validate_type_nobang(rawret, smap, tpset, effset) } else { true });
+            let _rchk = if al_truthy(has_ret) {
+                xae_validate_ret_type_nobang(rawret, smap, tpset, effset)
+            } else {
+                true
+            };
             let _mvchk = (if al_truthy(has_ret) { xae_check_ret_values_arity(rawret, smap, tpset) } else { true });
             let body = (if al_truthy(has_ret) { tail(tail(after)) } else { after });
             let ptypes = xae_opt_pts(xae_params_ptypes(head(args), tpset, smap));
@@ -7260,7 +7309,7 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
                 cons(None, None)
             };
             let _retchk = if al_truthy(has_ret) {
-                xae_validate_and_expand_type(head(rpair), smap, tpset, effset)
+                xae_validate_and_expand_ret_type(head(rpair), smap, tpset, effset)
             } else {
                 true
             };
@@ -9191,7 +9240,8 @@ pub fn xae_b_make_pid(args: Val, genv: Val) -> Val {
     }
 }
 
-/// Builtin handler for send enforcing pure payload immutability and connected-peer checks for remote nodes.
+/// Builtin handler for send enforcing pure payload immutability and connected-peer checks for remote nodes. Node 0 is
+/// the runtime's local alias (pids minted before node-listen keep it), so it never needs a connected peer.
 // !caps: !actors
 pub fn xae_b_send(args: Val, genv: Val) -> Val {
     xae_arity2(args, "send");
@@ -9201,7 +9251,7 @@ pub fn xae_b_send(args: Val, genv: Val) -> Val {
     if (!al_truthy(xae_genv_is_child(genv))) {
         let tnid = xae_pid_node_id(pid);
         let lnid = xae_pid_node_id(self_());
-        if ((!(tnid == lnid)) && (!xae_genv_peers(genv).contains_key(tnid))) {
+        if ((!(tnid == lnid)) && (!(tnid == 0)) && (!xae_genv_peers(genv).contains_key(tnid))) {
             xae_raise(concat("send: remote node ", tnid.to_string(), " is not connected"));
         }
     }
@@ -12910,7 +12960,7 @@ pub fn xae_prescan_validate_aliases(al_names: Val, smap: Val) -> Val {
     } else {
         let arec = xae_lookup_alias(head(al_names), smap);
         if (!arec.is_none()) {
-            xae_validate_and_expand_type(al_at(arec, 1), smap, xae_tparam_set(al_at(arec, 0), HashMap::new()), HashMap::new());
+            xae_validate_and_expand_ret_type(al_at(arec, 1), smap, xae_tparam_set(al_at(arec, 0), HashMap::new()), HashMap::new());
         } else {
             true;
         }
@@ -17176,6 +17226,48 @@ pub fn xae_smv_scrut_targs(scrut: Val, tname: String, mtp: Val) -> Val {
     }
 }
 
+/// Checks the subpatterns of a validated ADT match arm (variant heads are already validated against the ADT, not structs).
+pub fn xae_smv_adt_pat_chk(pat: Val, tbl: Val) -> Val {
+    if (!pairp(pat)) {
+        true
+    } else if (!symbolp(head(pat))) {
+        xae_raise("match: invalid pattern")
+    } else if (string_downcase(head(pat).to_string()) == "or") {
+        xae_smv_adt_pat_chk_list(tail(pat), tbl)
+    } else {
+        xae_smv_pt_chk_list(tail(pat), true, tbl)
+    }
+}
+
+/// Applies xae-smv-adt-pat-chk to every disjunct of a top-level ADT `or` pattern.
+pub fn xae_smv_adt_pat_chk_list(pats: Val, tbl: Val) -> Val {
+    if pairp(pats) {
+        xae_smv_adt_pat_chk(head(pats), tbl);
+        xae_smv_adt_pat_chk_list(tail(pats), tbl)
+    } else {
+        true
+    }
+}
+
+/// Lowers a single ADT match arm: distributes variable-binding `or` subpatterns then checks each variant's field subpatterns.
+pub fn xae_smv_adt_arm_chk(pat: Val, tbl: Val) -> Val {
+    if al_truthy(xae_smv_has_or_vars(vec![pat], true, tbl)) {
+        xae_smv_adt_pat_chk_list(reverse(xae_smv_dist_ors(vec![pat], None, 0)), tbl)
+    } else {
+        xae_smv_adt_pat_chk(pat, tbl)
+    }
+}
+
+/// Lowers the validated arms of an ADT match in the compiler's last-first order without letting same-name structs shadow variants.
+pub fn xae_smv_adt_arms_chk(rscls: Val, tbl: Val) -> Val {
+    if rscls.is_none() {
+        true
+    } else {
+        xae_smv_adt_arm_chk(al_at(head(rscls), 0), tbl);
+        xae_smv_adt_arms_chk(tail(rscls), tbl)
+    }
+}
+
 /// Mirrors the checks of xa-mac-expand-match for one `match` (ctx #(table fn-tparams scoped-typed-params)): clause
 /// shapes, binder rules, ADT arm validation and exhaustiveness (when no unguarded wildcard arm), then pattern lowering.
 pub fn xae_smv_match(scrut: Val, cls: Val, ctx: Val) -> Val {
@@ -17195,7 +17287,7 @@ pub fn xae_smv_match(scrut: Val, cls: Val, ctx: Val) -> Val {
         } else {
             xae_smv_check_exhaust(al_at(drec, 1), al_at(vr, 0), tname, scls, xae_smv_scrut_targs(scrut, tname, al_at(ctx, 2)), drec, tbl, al_at(ctx, 1))
         };
-        xae_smv_arms_chk(reverse(scls), true, tbl)
+        xae_smv_adt_arms_chk(reverse(scls), tbl)
     }
 }
 
@@ -17252,12 +17344,11 @@ pub fn xae_smv_detect_recv(pcls: Val, tbl: Val) -> Val {
     }
 }
 
-/// Mirrors xa-mac-has-any-adt-p as the compiler applies it to recv-match's encoded clauses, whose head is the list
-/// (pattern has-guard): only a top-level variant symbol is found there.
+/// Mirrors xa-mac-has-any-adt-recv: checks whether any parsed recv-match clause mentions an ADT variant at any depth.
 pub fn xae_smv_any_adt_recv(pcls: Val, tbl: Val) -> Val {
     if pcls.is_none() {
         None
-    } else if al_truthy(xae_smv_any_adt_pat(vec![vec![al_at(head(pcls), 0), al_at(head(pcls), 1)]], tbl)) {
+    } else if al_truthy(xae_smv_any_adt_pat(vec![al_at(head(pcls), 0)], tbl)) {
         true
     } else {
         xae_smv_any_adt_recv(tail(pcls), tbl)
@@ -17455,9 +17546,21 @@ pub fn xae_smv_walk_bnd_inits(bnds: Val, ctx: Val) -> Val {
     }
 }
 
-/// Walks the depth-0 unquote holes of a quasiquote template (the template itself is data).
+/// Walks elements of a quasiquoted vector literal `#(...)` to validate depth-0 unquote holes.
+pub fn xae_smv_walk_qq_vec(v: Val, i: i64, n: i64, depth: i64, ctx: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        xae_smv_walk_qq(al_at(v, i), depth, ctx);
+        xae_smv_walk_qq_vec(v, al_wrap((i + 1)), n, depth, ctx)
+    }
+}
+
+/// Walks the depth-0 unquote holes of a quasiquote template (lists and vector literals; the template itself is data).
 pub fn xae_smv_walk_qq(e: Val, depth: i64, ctx: Val) -> Val {
-    if (!pairp(e)) {
+    if vecp(e) {
+        xae_smv_walk_qq_vec(e, 0, e.len(), depth, ctx)
+    } else if (!pairp(e)) {
         true
     } else if (symbolp(head(e)) &&
         pairp(tail(e)) &&

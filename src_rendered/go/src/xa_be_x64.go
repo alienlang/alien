@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 734 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 738 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4134,6 +4134,38 @@ func xaBeX64EmitSbFuelLoop(framelessP any, st any) any {
 	}
 }
 
+// Emit the `gs:[504]` entry stack guard; frames larger than 4 KiB add `frame-bytes` to the limit
+// with unsigned-wrap trapping so a large `sub rsp` cannot jump into or past a guard page.
+func xaBeX64EmitStackGuard(frameBytes any, st any) any {
+	if (frameBytes <= 4096) {
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{70, 11, 504}, __th_1)
+		__th_3 := xaBeX64Emit([]any{22, 4, 11}, __th_2)
+		return xaBeX64Emit([]any{5, "be", "rt_sb_stack_err"}, __th_3)
+	} else if alTruthy(xaBeX64I32Fits(frameBytes)) {
+		lr := xaBeX64NewLbl(".Lsg_", st)
+		lok := alHead(lr)
+		__th_1 := alTail(lr)
+		__th_2 := xaBeX64Emit([]any{70, 11, 504}, __th_1)
+		__th_3 := xaBeX64Emit([]any{28, 11, 11}, __th_2)
+		__th_4 := xaBeX64Emit([]any{5, "e", lok}, __th_3)
+		__th_5 := xaBeX64Emit([]any{11, 11, frameBytes}, __th_4)
+		__th_6 := xaBeX64Emit([]any{5, "b", "rt_sb_stack_err"}, __th_5)
+		__th_7 := xaBeX64Emit([]any{22, 4, 11}, __th_6)
+		__th_8 := xaBeX64Emit([]any{5, "be", "rt_sb_stack_err"}, __th_7)
+		return xaBeX64Emit([]any{0, lok}, __th_8)
+	} else {
+		lr := xaBeX64NewLbl(".Lsg_", st)
+		lok := alHead(lr)
+		__th_1 := alTail(lr)
+		__th_2 := xaBeX64Emit([]any{70, 11, 504}, __th_1)
+		__th_3 := xaBeX64Emit([]any{28, 11, 11}, __th_2)
+		__th_4 := xaBeX64Emit([]any{5, "e", lok}, __th_3)
+		__th_5 := xaBeX64Emit([]any{7, "rt_sb_stack_err"}, __th_4)
+		return xaBeX64Emit([]any{0, lok}, __th_5)
+	}
+}
+
 // Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
 // fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
 func xaBeX64EmitPrologueOpts(fnLbl any, aliases any, noguardP any, fr any, st any) any {
@@ -4143,17 +4175,18 @@ func xaBeX64EmitPrologueOpts(fnLbl any, aliases any, noguardP any, fr any, st an
 	savedRoots := xaBeX64FrSavedRoots(fr)
 	kRoots := xaListLen(savedRoots)
 	rawSub := xaBeX64FrRawSub(fr)
+	totBytes := xaBeX64FrTotBytes(fr)
 	sbP := alAnd((!alTruthy(noguardP)), func() any { return xaCmodSandboxP(nth(2, st)) })
-	_sbFchk := func() any { if (alTruthy(sbP) && (xaBeX64FrTotBytes(fr) > 32768)) { return func() any { panic("Sandbox frame size limit exceeded") }() }; return true }()
+	_sbFchk := func() any { if (alTruthy(sbP) && (totBytes > 32768)) { return func() any { panic("Sandbox frame size limit exceeded") }() }; return true }()
 	st0 := xaBeX64EmitEntryAliases(aliases, xaBeX64Emit([]any{0, fnLbl}, st))
 	st1a := func() any {
 		if alTruthy(noguardP) {
 			return st0
 		} else {
-			__th_1 := st0
-			__th_2 := xaBeX64Emit([]any{70, 11, 504}, __th_1)
-			__th_3 := xaBeX64Emit([]any{22, 4, 11}, __th_2)
-			return xaBeX64Emit([]any{5, "be", "rt_sb_stack_err"}, __th_3)
+			return xaBeX64EmitStackGuard(
+				func() any { if alTruthy(framelessP) { return 0 }; return alWrap((totBytes + 16)) }(),
+				st0,
+			)
 		}
 	}()
 	st1 := func() any { if alTruthy(sbP) { return xaBeX64EmitSbFuel(st1a) }; return st1a }()
@@ -14779,25 +14812,131 @@ func xaBeX64IrUsesNegRbpP(ir any) any {
 	}
 }
 
+// Check whether `xs` begins with a valid `gs:[504]` stack guard covering `min-frame` bytes (fast 3-inst guard
+// only for frames <= 4096 B; frame-sized guard with verified size and matching skip target otherwise).
+func xaBeX64ChkGuardAtP(xs any, minFrame any) any {
+	return alAnd(
+		pairp(xs),
+		func() any {
+			return alAnd(
+				pairp(alTail(xs)),
+				func() any {
+					return alAnd(
+						pairp(alTail(alTail(xs))),
+						func() any {
+							return alAnd(
+								alEqual(alHead(xs), []any{70, 11, 504}),
+								func() any {
+									return alOr(
+										((minFrame <= 4096) &&
+											alEqual(nth(1, xs), []any{22, 4, 11}) &&
+											alEqual(nth(2, xs), []any{5, "be", "rt_sb_stack_err"})),
+										func() any {
+											return alAnd(
+												alEqual(nth(1, xs), []any{28, 11, 11}),
+												func() any {
+													return alAnd(
+														pairp(nth(2, xs)),
+														func() any {
+															return alAnd(
+																(alHead(nth(2, xs)) == 5),
+																func() any {
+																	return alAnd(
+																		alEqual(nth(1, nth(2, xs)), "e"),
+																		func() any {
+																			return alAnd(
+																				pairp(alTail(alTail(alTail(xs)))),
+																				func() any {
+																					return func() any {
+																						lok := nth(2, nth(2, xs))
+																						r3 := alTail(alTail(alTail(xs)))
+																						return alOr(
+																							(alEqual(alHead(r3), []any{7, "rt_sb_stack_err"}) &&
+																								pairp(alTail(r3)) &&
+																								alEqual(nth(1, r3), []any{0, lok})),
+																							func() any {
+																								return alAnd(
+																									pairp(alTail(r3)),
+																									func() any {
+																										return alAnd(
+																											pairp(alTail(alTail(r3))),
+																											func() any {
+																												return alAnd(
+																													pairp(alTail(alTail(alTail(r3)))),
+																													func() any {
+																														return alAnd(
+																															pairp(alTail(alTail(alTail(alTail(r3))))),
+																															func() any {
+																																return alAnd(
+																																	pairp(alHead(r3)),
+																																	func() any {
+																																		return alAnd(
+																																			(alHead(alHead(r3)) == 11),
+																																			func() any {
+																																				return alAnd(
+																																					alEqual(nth(1, alHead(r3)), 11),
+																																					func() any {
+																																						return alAnd(
+																																							func() any {
+																																								imm := nth(2, alHead(r3))
+																																								return (numberp(imm) && (!f64p(imm)) && (imm > 4096) && (imm >= minFrame))
+																																							}(),
+																																							func() any {
+																																								return (alEqual(nth(1, r3), []any{5, "b", "rt_sb_stack_err"}) &&
+																																									alEqual(nth(2, r3), []any{22, 4, 11}) &&
+																																									alEqual(nth(3, r3), []any{5, "be", "rt_sb_stack_err"}) &&
+																																									alEqual(nth(4, r3), []any{0, lok}))
+																																							},
+																																						)
+																																					},
+																																				)
+																																			},
+																																		)
+																																	},
+																																)
+																															},
+																														)
+																													},
+																												)
+																											},
+																										)
+																									},
+																								)
+																							},
+																						)
+																					}()
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Single-pass IR scanner verifying per-instruction syntax, stack guard presence, frame prologue,
 // push-i GC header, negative rbp usage, and local label definitions/references.
-func xaBeX64ChkScanLoop(xs any, idx any, hasGuard any, hasPushRbp any, hasMovRbp any, pushIVal any, usesNegRbp any, definedLbls any, refLbls any, errs any) any {
+func xaBeX64ChkScanLoop(xs any, idx any, hasGuard any, hasPushRbp any, hasMovRbp any, pushIVal any, usesNegRbp any, definedLbls any, refLbls any, errs any, minFrame any) any {
 	if (xs == nil) {
 		return []any{hasGuard, hasPushRbp, hasMovRbp, pushIVal, definedLbls, refLbls, errs, usesNegRbp}
 	} else {
 		ins := alHead(xs)
 		op := func() any { if pairp(ins) { return alHead(ins) }; return -1 }()
 		e1 := xaBeX64ChkOneInst(ins, idx, errs)
-		hg1 := alOr(
-			hasGuard,
-			func() any {
-				return (pairp(alTail(xs)) &&
-					pairp(alTail(alTail(xs))) &&
-					alEqual(ins, []any{70, 11, 504}) &&
-					alEqual(alHead(alTail(xs)), []any{22, 4, 11}) &&
-					alEqual(alHead(alTail(alTail(xs))), []any{5, "be", "rt_sb_stack_err"}))
-			},
-		)
+		hg1 := alOr(hasGuard, func() any { return xaBeX64ChkGuardAtP(xs, minFrame) })
 		hpr := alOr(hasPushRbp, func() any { return alEqual(ins, []any{18, 5}) })
 		hmr := alOr(hasMovRbp, func() any { return alEqual(ins, []any{1, 5, 4}) })
 		unr := alOr(usesNegRbp, func() any { return xaBeX64ChkNegRbpP(ins) })
@@ -14812,7 +14951,19 @@ func xaBeX64ChkScanLoop(xs any, idx any, hasGuard any, hasPushRbp any, hasMovRbp
 				return refLbls
 			}
 		}()
-		return xaBeX64ChkScanLoop(alTail(xs), alWrap((idx + 1)), hg1, hpr, hmr, piv, unr, dl1, rl1, e1)
+		return xaBeX64ChkScanLoop(
+			alTail(xs),
+			alWrap((idx + 1)),
+			hg1,
+			hpr,
+			hmr,
+			piv,
+			unr,
+			dl1,
+			rl1,
+			e1,
+			minFrame,
+		)
 	}
 }
 
@@ -14834,15 +14985,14 @@ func xaBeX64ChkLocalRefs(refs any, definedLbls any, errs any) any {
 	}
 }
 
-// Run post-emission structural verification on a compiled x86-64 IR function (entry label,
-// stack guard, frameless safety, counted frame header >= n-gc-slots, and resolved local labels).
-func xaBeX64CheckIrOpts(x86IrList any, countedP any, nGcSlots any, noguardP any) any {
+// Run post-emission structural verification on a compiled x86-64 IR function with an explicit minimum guard size.
+func xaBeX64CheckIrFull(x86IrList any, countedP any, nGcSlots any, noguardP any, minFrame any) any {
 	if ((x86IrList == nil) ||
 		(!pairp(alHead(x86IrList))) ||
 		(!(alEqual(alHead(alHead(x86IrList)), 0)))) {
 		return alCons(nil, []any{"x86-ir-list must start with (0 fn-lbl)"})
 	} else {
-		sr := xaBeX64ChkScanLoop(x86IrList, 0, nil, nil, nil, nil, nil, map[any]any{}, nil, nil)
+		sr := xaBeX64ChkScanLoop(x86IrList, 0, nil, nil, nil, nil, nil, map[any]any{}, nil, nil, minFrame)
 		hasGuard := nth(0, sr)
 		hasPush := nth(1, sr)
 		hasMov := nth(2, sr)
@@ -14870,6 +15020,12 @@ func xaBeX64CheckIrOpts(x86IrList any, countedP any, nGcSlots any, noguardP any)
 		finalErrs := reverse(e3)
 		return alCons((finalErrs == nil), finalErrs)
 	}
+}
+
+// Run post-emission structural verification on a compiled x86-64 IR function (entry label,
+// stack guard, frameless safety, counted frame header >= n-gc-slots, and resolved local labels).
+func xaBeX64CheckIrOpts(x86IrList any, countedP any, nGcSlots any, noguardP any) any {
+	return xaBeX64CheckIrFull(x86IrList, countedP, nGcSlots, noguardP, 0)
 }
 
 // Value of the first push-i of a function's IR (its counted-frame header), or nil. At -O2 a header below n-gc-slots
@@ -25628,7 +25784,8 @@ func xaBeX64CompileFnRaSv(airLFn any, fnLblMap any, dataMap any, cmod any, fastR
 		totBytes := xaBeX64FrTotBytes(fr)
 		pushi0 := xaBeX64IrFirstPushi(irList)
 		nGcMin := func() any { if (numberp(pushi0) && (pushi0 < nGcSlots) && alTruthy(xaCmodO2P(cmod1))) { return xaListLen(xaBeX64FrSavedRoots(fr)) }; return nGcSlots }()
-		chk := func() any { if alTruthy(checkP) { return xaBeX64CheckIrOpts(irList, xaBeX64FrCountedP(fr), nGcMin, noguardP) }; return alCons(true, nil) }()
+		minGuard := func() any { if alTruthy(xaBeX64FrFramelessP(fr)) { return 0 }; return alWrap((totBytes + 16)) }()
+		chk := func() any { if alTruthy(checkP) { return xaBeX64CheckIrFull(irList, xaBeX64FrCountedP(fr), nGcMin, noguardP, minGuard) }; return alCons(true, nil) }()
 		if (alHead(chk) == nil) {
 			return xaAirErr(alCat("Post-emission IR check failed in ", alCat(fname, alCat(": ", xaBeX64JoinErrs(alTail(chk))))))
 		} else {
@@ -26051,25 +26208,20 @@ func xaBeX64JitInitProgramIr(cmod any, topFn any, fnLblMap any) any {
 	nslots := func() any { if ((nslots0 & 1) == 0) { return alWrap((nslots0 + 1)) }; return nslots0 }()
 	sbP := xaCmodSandboxP(smod2)
 	_sbFchk := func() any { if (alTruthy(sbP) && (nslots > 4096)) { return func() any { panic("Sandbox frame size limit exceeded") }() }; return true }()
-	b0 := xaAsm(
-		nil,
-		label("xa_init_program"),
-		movRgs(11, 504),
-		addRi(
-			11,
-			alWrap((8 * alWrap((func() any { if (nslots > 4096) { return 4096 }; return nslots }() + 4)))),
-		),
-		cmpRr(4, 11),
-		jcc("be", "rt_sb_stack_err"),
+	sgSt := xaBeX64EmitStackGuard(
+		alWrap((8 * alWrap((nslots + 4)))),
+		[]any{[]any{[]any{0, "xa_init_program"}}, nil, smod2},
 	)
+	b0 := nth(0, sgSt)
+	smod3 := nth(2, sgSt)
 	b1 := func() any { if alTruthy(sbP) { return xaAsm(b0, movRgs(11, 328), subRi(11, 1), movGsr(328, 11), jcc("l", "rt_sandbox_fuel_err")) }; return b0 }()
 	b2 := xaRtProWith(nslots, 0, b1)
-	b3 := xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, b2)
-	b4 := xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, b3)
+	b3 := xaInitSymsBuf(reverse(xaCmodXcmsymord(smod3)), objpfx, b2)
+	b4 := xaInitBigsBuf(reverse(xaCmodXcmbigord(smod3)), objpfx, b3)
 	b5 := xaRevPrepend(quocode, b4)
-	b6 := func() any { if (xaCmodXcmtops(smod2) == nil) { return b5 }; return xaAsm(b5, call(xaBeX64FnLbl(topFn, fnLblMap))) }()
+	b6 := func() any { if (xaCmodXcmtops(smod3) == nil) { return b5 }; return xaAsm(b5, call(xaBeX64FnLbl(topFn, fnLblMap))) }()
 	b7 := xaRtEpiOnto(b6)
-	return alCons(smod2, xaPeepholeForMod(reverse(b7), smod2))
+	return alCons(smod3, xaPeepholeForMod(reverse(b7), smod3))
 }
 
 // Compile AIR-L functions to peepholed x86-64 IR lists (`o2-peep-p`: the AOT O2 peephole used for non-sandbox
@@ -27125,6 +27277,161 @@ func xaBeX64AllPairsT(xs any) any {
 		return nil
 	} else {
 		return xaBeX64AllPairsT(alTail(xs))
+	}
+}
+
+// Self-test the x86-64 >4 KiB frame-sized stack guard emission (plus <=4 KiB 3-inst fast guard preservation)
+// and strict guard-checker enforcement of minimum frame size and skip-target matching.
+func xaBeX64GuardSelftest(cmod0 any) any {
+	pr := xaAirParseStr("(air-module x64_sg_mod (attrs privileged)\n                  (func bigf_alloca ((x i64)) -> (i64)\n                    (attrs (effects read write) (caps))\n                    (block entry ((x i64))\n                      (= (buf ptr) (l.alloca (i 8192)))\n                      (l.store (type i64) buf (i 0) x)\n                      (= (v i64) (l.load (type i64) buf (i 0)))\n                      (ret v)))\n                  (func smallf_alloca ((x i64)) -> (i64)\n                    (attrs (effects read write) (caps))\n                    (block entry ((x i64))\n                      (= (buf ptr) (l.alloca (i 64)))\n                      (l.store (type i64) buf (i 0) x)\n                      (= (v i64) (l.load (type i64) buf (i 0)))\n                      (ret v))))")
+	m := func() any { if alTruthy(alHead(pr)) { return alTail(pr) }; return nil }()
+	fmap := alPut(alPut(map[any]any{}, "bigf_alloca", []any{"xfn_bigf_alloca", "xclo_bigf_alloca", 1}), "smallf_alloca", []any{"xfn_smallf_alloca", "xclo_smallf_alloca", 1})
+	cr := func() any { if (m == nil) { return xaAirErr("parse") }; return xaBeX64CompileModOpts(m, fmap, cmod0, nil, true) }()
+	irs := func() any { if alTruthy(xaAirErrP(cr)) { return nil }; return nth(0, alTail(cr)) }()
+	bigIr := func() any { if pairp(irs) { return nth(0, irs) }; return nil }()
+	smlIr := func() any { if (pairp(irs) && pairp(alTail(irs))) { return nth(1, irs) }; return nil }()
+	badFast := xaBeX64CheckIrFull(
+		[]any{
+			[]any{0, "xfn_bf"},
+			[]any{70, 11, 504},
+			[]any{22, 4, 11},
+			[]any{5, "be", "rt_sb_stack_err"},
+			[]any{21},
+		},
+		nil,
+		0,
+		nil,
+		8208,
+	)
+	badSmall := xaBeX64CheckIrFull(
+		[]any{
+			[]any{0, "xfn_bs"},
+			[]any{70, 11, 504},
+			[]any{28, 11, 11},
+			[]any{5, "e", ".Lsg_0"},
+			[]any{11, 11, 4112},
+			[]any{5, "b", "rt_sb_stack_err"},
+			[]any{22, 4, 11},
+			[]any{5, "be", "rt_sb_stack_err"},
+			[]any{0, ".Lsg_0"},
+			[]any{21},
+		},
+		nil,
+		0,
+		nil,
+		8208,
+	)
+	badSkip := xaBeX64CheckIrFull(
+		[]any{
+			[]any{0, "xfn_bk"},
+			[]any{70, 11, 504},
+			[]any{28, 11, 11},
+			[]any{5, "e", ".Lwrong"},
+			[]any{11, 11, 8208},
+			[]any{5, "b", "rt_sb_stack_err"},
+			[]any{22, 4, 11},
+			[]any{5, "be", "rt_sb_stack_err"},
+			[]any{0, ".Lsg_0"},
+			[]any{21},
+		},
+		nil,
+		0,
+		nil,
+		8208,
+	)
+	okBig := xaBeX64CheckIrFull(
+		[]any{
+			[]any{0, "xfn_ok"},
+			[]any{70, 11, 504},
+			[]any{28, 11, 11},
+			[]any{5, "e", ".Lsg_0"},
+			[]any{11, 11, 8208},
+			[]any{5, "b", "rt_sb_stack_err"},
+			[]any{22, 4, 11},
+			[]any{5, "be", "rt_sb_stack_err"},
+			[]any{0, ".Lsg_0"},
+			[]any{21},
+		},
+		nil,
+		0,
+		nil,
+		8208,
+	)
+	ok := alAnd(
+		(!alTruthy(xaAirErrP(cr))),
+		func() any {
+			return alAnd(
+				pairp(bigIr),
+				func() any {
+					return alAnd(
+						xaBeX64ChkGuardAtP(alTail(bigIr), 8208),
+						func() any {
+							return alAnd(
+								xaBeX64IrHasExactOpP(bigIr, []any{28, 11, 11}),
+								func() any {
+									return alAnd(
+										xaBeX64IrHasExactOpP(bigIr, []any{5, "b", "rt_sb_stack_err"}),
+										func() any {
+											return alAnd(
+												pairp(smlIr),
+												func() any {
+													return alAnd(
+														xaBeX64ChkGuardAtP(alTail(smlIr), 0),
+														func() any {
+															return alAnd(
+																(!(alTruthy(xaBeX64IrHasExactOpP(smlIr, []any{28, 11, 11})))),
+																func() any {
+																	return alAnd(
+																		(!(alTruthy(xaBeX64IrHasExactOpP(smlIr, []any{5, "b", "rt_sb_stack_err"})))),
+																		func() any {
+																			return alAnd(
+																				(alHead(badFast) == nil),
+																				func() any {
+																					return alAnd(
+																						(alHead(badSmall) == nil),
+																						func() any {
+																							return alAnd((alHead(badSkip) == nil), func() any { return alHead(okBig) })
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	if alTruthy(ok) {
+		return true
+	} else {
+		return []any{
+			alSym("cr"),
+			(!alTruthy(xaAirErrP(cr))),
+			alSym("big"),
+			alAnd(pairp(bigIr), func() any { return xaBeX64ChkGuardAtP(alTail(bigIr), 8208) }),
+			alSym("sml"),
+			alAnd(pairp(smlIr), func() any { return xaBeX64ChkGuardAtP(alTail(smlIr), 0) }),
+			alSym("bf"),
+			alHead(badFast),
+			alSym("bs"),
+			alHead(badSmall),
+			alSym("bk"),
+			alHead(badSkip),
+			alSym("ok"),
+			alHead(okBig),
+		}
 	}
 }
 
@@ -29721,6 +30028,8 @@ func xaBeX64Selftest() any {
 	jitOk := alEq(jitRes, true)
 	simdSt := xaBeX64SimdSelftest()
 	simdOk := alEq(simdSt, true)
+	sgSt := xaBeX64GuardSelftest(cmod0)
+	sgOk := alEq(sgSt, true)
 	allOk := alAnd(
 		abiOk,
 		func() any {
@@ -29793,7 +30102,12 @@ func xaBeX64Selftest() any {
 																																															return alAnd(
 																																																cg3Ok,
 																																																func() any {
-																																																	return alAnd(rawOk, func() any { return alAnd(jitOk, func() any { return simdOk }) })
+																																																	return alAnd(
+																																																		rawOk,
+																																																		func() any {
+																																																			return alAnd(jitOk, func() any { return alAnd(simdOk, func() any { return sgOk }) })
+																																																		},
+																																																	)
 																																																},
 																																															)
 																																														},
@@ -29893,6 +30207,8 @@ func xaBeX64Selftest() any {
 				jitOk,
 				alSym("simd"),
 				simdOk,
+				alSym("stack-guard"),
+				sgOk,
 				alSym("n-funcs"),
 				func() any { if alTruthy(fullOk) { return xaListLen(nth(0, alTail(resFull))) }; return 0 }(),
 			},
@@ -30058,6 +30374,8 @@ func xaBeX64Selftest() any {
 				jitRes,
 				alSym("simd"),
 				simdSt,
+				alSym("stack-guard"),
+				sgSt,
 			},
 		)
 	}

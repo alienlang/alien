@@ -10,40 +10,107 @@
 (def- xa-acr-p-starts-with-p (s pfx)
   (and (stringp s) (string-eq-at s 0 pfx)))
 
-;; Compare a hook suffix at its exact byte offset without copying part of the name.
-(def- xa-acr-p-ends-with-p (s sfx)
-  (and (stringp s)
-       (let ((off (fx- (len s) (len sfx))))
-         (and (fx>= off 0) (string-eq-at s off sfx)))))
+;; Index of the last "/" in nm at or before byte i, or -1 when nm has no module qualifier there.
+(def- xa-acr-p-last-slash (nm i)
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (at nm i) 47) i)
+    (t (xa-acr-p-last-slash nm (fx- i 1)))))
 
-;; Look for the reserved hook marker before consulting the exact tagged-entry allowlist.
-(def- xa-acr-p-rewrite-link-hook (nm)
-  (if (and (stringp nm) (fx>= (string-find nm "__acr_rt_" 0) 0))
-    (xa-acr-p-rewrite-link-hook-allowlist nm)
+;; Base name of a possibly module-qualified AIR function name: the part after its last "/"
+;; (`acr_net/__acr_rt_tcp_listen` -> `__acr_rt_tcp_listen`).
+(def- xa-acr-p-base-name (nm)
+  (let ((i (xa-acr-p-last-slash nm (fx- (len nm) 1))))
+    (if (fx< i 0) nm (sub nm (fx+ i 1) (len nm)))))
+
+;; Map a hook stub name to its (rt_acr_* routine, capability, exact arity) triple, or nil. Only a base name
+;; that is exactly `__acr_rt_<hook>` (optionally module-qualified) is a hook: `my__acr_rt_tcp_close` and the
+;; retired raw-i64 `__acr_rt_epoll_wait_fd` stay ordinary functions. The capability is the one the trusted stubs
+;; declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io) and the arity is the rt_acr_* routine's.
+;; Every routine here takes and returns tagged vals only.
+(def- xa-acr-p-hook-info (nm)
+  (if (not (stringp nm))
+    nil
+    (let ((b (xa-acr-p-base-name nm)))
+      (cond
+        ((equal b "__acr_rt_link") (list "rt_acr_link" "actors" 1))
+        ((equal b "__acr_rt_unlink") (list "rt_acr_unlink" "actors" 1))
+        ((equal b "__acr_rt_trap_exit") (list "rt_acr_trap_exit" "actors" 1))
+        ((equal b "__acr_rt_exit_signal") (list "rt_acr_exit_signal" "actors" 2))
+        ((equal b "__acr_rt_demonitor") (list "rt_acr_demonitor" "actors" 1))
+        ((equal b "__acr_rt_tcp_listen") (list "rt_acr_tcp_listen" "io" 1))
+        ((equal b "__acr_rt_tcp_accept") (list "rt_acr_tcp_accept" "io" 2))
+        ((equal b "__acr_rt_tcp_connect") (list "rt_acr_tcp_connect" "io" 3))
+        ((equal b "__acr_rt_tcp_read") (list "rt_acr_tcp_read" "io" 3))
+        ((equal b "__acr_rt_tcp_write") (list "rt_acr_tcp_write" "io" 3))
+        ((equal b "__acr_rt_tcp_close") (list "rt_acr_tcp_close" "io" 1))
+        ((equal b "__acr_rt_tcp6_listen") (list "rt_acr_tcp6_listen" "io" 1))
+        ((equal b "__acr_rt_tcp6_connect") (list "rt_acr_tcp6_connect" "io" 3))
+        ((equal b "__acr_rt_udp_bind") (list "rt_acr_udp_bind" "io" 2))
+        ((equal b "__acr_rt_udp_send_to") (list "rt_acr_udp_send_to" "io" 5))
+        ((equal b "__acr_rt_udp_recv_from") (list "rt_acr_udp_recv_from" "io" 3))
+        ((equal b "__acr_rt_udp_close") (list "rt_acr_udp_close" "io" 1))
+        (t nil)))))
+
+;; Map a direct call/tailcall target to the hook triple of a stub that xa-acr-p-fn-name-set approved, or nil
+;; for an ordinary function (user-fns maps ordinary functions to t and approved stubs to their triple).
+(def- xa-acr-p-rewrite-link-hook (nm user-fns)
+  (if (stringp nm)
+    (let ((v (xa-sb-get-val nm user-fns)))
+      (if (pairp v) v nil))
     nil))
 
-;; Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
-;; Only targets with the tagged ABI are allowed; raw-i64 routines are never reachable here.
-(def- xa-acr-p-rewrite-link-hook-allowlist (nm)
+;; Return t iff AIR type ty (a string or symbol) is the tagged `val` representation.
+(def- xa-acr-p-val-type-p (ty)
+  (and (not (null ty)) (equal (str ty) "val")))
+
+;; Return t iff every parameter entry in params is AIR type `val` (no raw i64/f64/ptr representation).
+(def- xa-acr-p-all-val-params-p (params)
   (cond
-    ((xa-acr-p-ends-with-p nm "__acr_rt_link") "rt_acr_link")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_unlink") "rt_acr_unlink")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_trap_exit") "rt_acr_trap_exit")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_exit_signal") "rt_acr_exit_signal")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_demonitor") "rt_acr_demonitor")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_tcp_listen") "rt_acr_tcp_listen")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_tcp_accept") "rt_acr_tcp_accept")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_tcp_connect") "rt_acr_tcp_connect")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_tcp_read") "rt_acr_tcp_read")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_tcp_write") "rt_acr_tcp_write")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_tcp_close") "rt_acr_tcp_close")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_tcp6_listen") "rt_acr_tcp6_listen")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_tcp6_connect") "rt_acr_tcp6_connect")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_udp_bind") "rt_acr_udp_bind")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_udp_send_to") "rt_acr_udp_send_to")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_udp_recv_from") "rt_acr_udp_recv_from")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_udp_close") "rt_acr_udp_close")
+    ((null params) t)
+    ((not (pairp params)) nil)
+    ((xa-acr-p-val-type-p (xa-air-v-param-type (car params))) (xa-acr-p-all-val-params-p (cdr params)))
     (t nil)))
+
+;; Return t iff every call-site operand in ops is a `val` SSA value or a nil/t/symbol/string immediate; raw
+;; i64/f64 immediates and imm-data words fail, since a hook's rt_acr_* routine reads tagged words only.
+(def- xa-acr-p-all-val-ops-p (ops valtbl)
+  (cond
+    ((null ops) t)
+    ((not (pairp ops)) nil)
+    ((and (not (eq (xa-air-v-op-tag (car ops)) 'imm-data))
+          (xa-acr-p-val-type-p (xa-air-v-op-type (car ops) valtbl)))
+     (xa-acr-p-all-val-ops-p (cdr ops) valtbl))
+    (t nil)))
+
+;; Return t iff an instruction's destination list is empty or one `val`, the only shapes a val-returning
+;; rt_acr_* routine can fill.
+(def- xa-acr-p-val-dsts-p (dsts)
+  (or (null dsts)
+      (and (pairp dsts) (null (cdr dsts)) (xa-acr-p-val-type-p (xa-air-v-dst-type (car dsts))))))
+
+;; Return t iff a function return list rets is exactly one `val`.
+(def- xa-acr-p-val-rets-p (rets)
+  (and (pairp rets) (null (cdr rets)) (xa-acr-p-val-type-p (car rets))))
+
+;; Fail closed unless a direct call/tailcall of hook hk passes exactly hk's arity of `val` operands and (for
+;; a call) binds at most one `val` (for a tailcall dsts-ok-p says the caller returns one `val`), so the
+;; rt_acr_* routine never reads an unset argument register or returns into the wrong register class.
+(def- xa-acr-p-check-hook-site (hk tgt ops dsts-ok-p valtbl fn-name opstr)
+  (cond
+    ((not (fx= (xa-list-len ops) (nth 2 hk)))
+     (error (cat "acr-pass: hook stub " tgt " called with " (str (xa-list-len ops)) " argument(s) in "
+              fn-name " (" opstr "), expected " (str (nth 2 hk)))))
+    ((not (xa-acr-p-all-val-ops-p ops valtbl))
+     (error (cat "acr-pass: hook stub " tgt " called with a non-val argument in " fn-name " (" opstr ")")))
+    ((not dsts-ok-p)
+     (error (cat "acr-pass: hook stub " tgt " result is not a single val in " fn-name " (" opstr ")")))
+    (t t)))
+
+;; Prefix the hook capability attribute (cap <c>) to a rewritten call.rt/tailcall.rt attribute list, so the
+;; final AIR verification still requires the caller to hold the capability the replaced stub call needed.
+(def- xa-acr-p-hook-attrs (attrs hk)
+  (cons (list "cap" (nth 1 hk)) attrs))
 
 ;; Strip the internal __xa_b_ builtin-alias prefix when present.
 (def- xa-acr-p-strip-b-pfx (nm)
@@ -355,11 +422,53 @@
          (xa-acr-p-filter-bclo-refs (cdr refs) acc))
         (t (xa-acr-p-filter-bclo-refs (cdr refs) (cons r acc)))))))
 
-;; Build a membership map of all user-defined AIR-L function names in lmod.
+;; Return t iff AIR function fn declares capability cap (its caps mask, which lowering takes from the
+;; source effect tags of every non-entry function, holds the capability's bit).
+(def- xa-acr-p-fn-declares-cap-p (fn cap)
+  (let ((c (xa-air-fn-caps fn))
+        (b (xa-air-cap-bit cap)))
+    (and (numberp c) (fx> b 0) (xa-air-cap-allowed-p b c))))
+
+;; Return t iff a function attribute list attrs carries var-results (the function returns a variable number of values).
+(def- xa-acr-p-var-results-p (attrs)
+  (cond
+    ((null attrs) nil)
+    ((not (pairp attrs)) nil)
+    ((equal (str (car attrs)) "var-results") t)
+    (t (xa-acr-p-var-results-p (cdr attrs)))))
+
+;; Fail closed unless hook stub fn (hook triple hk) declares hk's capability, takes exactly hk's arity of
+;; `val` parameters and returns one `val`. The stock effect checker then has required that capability of
+;; every direct caller, and a wrong-arity or unboxed f64 stub can no longer hand the rt_acr_* routine an
+;; unset or wrong-class argument register (or read its result from the wrong register class).
+(def- xa-acr-p-check-hook-stub (fn hk)
+  (let ((nm (xa-air-fn-name fn))
+        (params (xa-air-fn-params fn)))
+    (cond
+      ((not (xa-acr-p-fn-declares-cap-p fn (nth 1 hk)))
+       (error (xa-cat4 "acr-pass: hook stub " nm " must declare !" (nth 1 hk))))
+      ((not (fx= (xa-list-len params) (nth 2 hk)))
+       (error (cat "acr-pass: hook stub " nm " takes " (str (xa-list-len params)) " parameter(s), expected "
+                (str (nth 2 hk)))))
+      ((not (xa-acr-p-all-val-params-p params))
+       (error (xa-cat3 "acr-pass: hook stub " nm " must take only val parameters (no raw i64/f64 representation)")))
+      ((or (not (xa-acr-p-val-rets-p (xa-air-fn-rets fn))) (xa-acr-p-var-results-p (xa-air-fn-attrs fn)))
+       (error (xa-cat3 "acr-pass: hook stub " nm " must return a single val (no raw i64/f64 representation)")))
+      (t t))))
+
+;; Build a membership map of all user-defined AIR-L function names in lmod. A function whose base name is a
+;; supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity) triple once
+;; xa-acr-p-check-hook-stub approves it (a malformed stub fails closed); every other function maps to t.
 (def- xa-acr-p-fn-name-set (fns acc)
   (if (null fns)
     acc
-    (xa-acr-p-fn-name-set (cdr fns) (xa-sb-put (xa-air-fn-name (car fns)) t acc))))
+    (let* ((fn (car fns))
+           (nm (xa-air-fn-name fn))
+           (hk (xa-acr-p-hook-info nm)))
+      (if (null hk)
+        (xa-acr-p-fn-name-set (cdr fns) (xa-sb-put nm t acc))
+        (let ((_ok (xa-acr-p-check-hook-stub fn hk)))
+          (xa-acr-p-fn-name-set (cdr fns) (xa-sb-put nm hk acc)))))))
 
 ;;; ============================================================================
 ;;; 3. AIR-L Instruction & Terminator Audit + Actor Rewrite
@@ -386,8 +495,9 @@
            (xa-acr-p-audit-ops-stk (if (pairp bref) (cons bref rest) rest) fn-name opstr)))
         (t (xa-acr-p-audit-ops-stk rest fn-name opstr))))))
 
-;; Audit and rewrite one AIR-L instruction; returns (cons new-inst delta-rewrites).
-(def- xa-acr-p-rw-inst (ins fn-name user-fns)
+;; Audit and rewrite one AIR-L instruction of a function whose SSA value table is valtbl; returns
+;; (cons new-inst delta-rewrites).
+(def- xa-acr-p-rw-inst (ins fn-name user-fns valtbl)
   (let* ((op (xa-air-inst-op ins))
          (opstr (str op))
          (args (xa-air-inst-args ins)))
@@ -407,40 +517,52 @@
       ((or (equal opstr "call") (equal opstr "call.u"))
        (let ((tgt (xa-air-v-callee-name args)))
          (xa-acr-p-audit-ops-stk (if (pairp args) (cdr args) nil) fn-name opstr)
-         (let ((rw (xa-acr-p-rewrite-link-hook tgt)))
-           (if (null rw)
+         (let ((hk (xa-acr-p-rewrite-link-hook tgt user-fns)))
+           (if (null hk)
              (cons ins 0)
-             (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "call.rt"
-                     (cons (list 'imm-sym rw) (cdr args))
-                     (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
-                   1)))))
+             (let ((_ok (xa-acr-p-check-hook-site hk tgt (if (pairp args) (cdr args) nil)
+                          (xa-acr-p-val-dsts-p (xa-air-inst-dsts ins)) valtbl fn-name opstr)))
+               (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "call.rt"
+                       (cons (list 'imm-sym (nth 0 hk)) (cdr args))
+                       (xa-air-inst-facts ins) (xa-air-inst-src ins)
+                       (xa-acr-p-hook-attrs (xa-air-inst-attrs ins) hk))
+                     1))))))
       ((equal opstr "h.clo.new")
        (let ((tgt (xa-air-v-callee-name args)))
-         (if (xa-acr-p-forbidden-hclo-p tgt user-fns)
-           (error (xa-cat4 "acr-pass: unsupported closure target in " fn-name ": " tgt))
-           (let* ((prefixed-p (xa-acr-p-starts-with-p tgt "__xa_b_"))
-                  (shadowed-p (and (not prefixed-p) (xa-sb-has-p tgt user-fns)))
-                  (rw (if shadowed-p nil (xa-acr-p-rewrite-actor-clo tgt))))
-             (xa-acr-p-audit-ops-stk (if (pairp args) (cdr args) nil) fn-name opstr)
-             (if (null rw)
-               (cons ins 0)
-               (cons (xa-air-mk-inst (xa-air-inst-dsts ins) op
-                       (cons (list 'imm-sym rw) (cdr args))
-                       (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
-                     1))))))
+         (cond
+           ((xa-acr-p-forbidden-hclo-p tgt user-fns)
+            (error (xa-cat4 "acr-pass: unsupported closure target in " fn-name ": " tgt)))
+           ;; A first-class hook stub would run the stub body instead of its rt_acr_* routine: fail closed.
+           ((not (null (xa-acr-p-rewrite-link-hook tgt user-fns)))
+            (error (xa-cat4 "acr-pass: hook stub used as a first-class value in " fn-name ": " tgt)))
+           (t
+            (let* ((prefixed-p (xa-acr-p-starts-with-p tgt "__xa_b_"))
+                   (shadowed-p (and (not prefixed-p) (xa-sb-has-p tgt user-fns)))
+                   (rw (if shadowed-p nil (xa-acr-p-rewrite-actor-clo tgt))))
+              (xa-acr-p-audit-ops-stk (if (pairp args) (cdr args) nil) fn-name opstr)
+              (if (null rw)
+                (cons ins 0)
+                (cons (xa-air-mk-inst (xa-air-inst-dsts ins) op
+                        (cons (list 'imm-sym rw) (cdr args))
+                        (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                      1)))))))
       ((or (equal opstr "l.sym.addr") (equal opstr "l.sym-addr"))
        (let ((tgt (if (pairp args) (str (xa-air-v-op-arg1 (car args))) "")))
-         (if (xa-acr-p-forbidden-sym-p tgt)
-           (error (xa-cat4 "acr-pass: unsupported l.sym.addr target in " fn-name ": " tgt))
-           (progn
-             (xa-acr-p-audit-ops-stk args fn-name opstr)
-             (cons ins 0)))))
+         (cond
+           ((xa-acr-p-forbidden-sym-p tgt)
+            (error (xa-cat4 "acr-pass: unsupported l.sym.addr target in " fn-name ": " tgt)))
+           ((not (null (xa-acr-p-rewrite-link-hook tgt user-fns)))
+            (error (xa-cat4 "acr-pass: hook stub used as a first-class value in " fn-name ": " tgt)))
+           (t
+            (xa-acr-p-audit-ops-stk args fn-name opstr)
+            (cons ins 0)))))
       (t
        (xa-acr-p-audit-ops-stk args fn-name opstr)
        (cons ins 0)))))
 
-;; Audit and rewrite one AIR-L terminator; returns (cons new-term delta-rewrites).
-(def- xa-acr-p-rw-term (term fn-name)
+;; Audit and rewrite one AIR-L terminator of a function with SSA value table valtbl and return list rets;
+;; returns (cons new-term delta-rewrites).
+(def- xa-acr-p-rw-term (term fn-name user-fns valtbl rets)
   (if (null term)
     (cons nil 0)
     (let* ((op (xa-air-term-op term))
@@ -461,22 +583,24 @@
         ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
          (let ((tgt (xa-air-v-callee-name args)))
            (xa-acr-p-audit-ops-stk (if (pairp args) (cdr args) nil) fn-name opstr)
-           (let ((rw (xa-acr-p-rewrite-link-hook tgt)))
-             (if (null rw)
+           (let ((hk (xa-acr-p-rewrite-link-hook tgt user-fns)))
+             (if (null hk)
                (cons term 0)
-               (cons (xa-air-mk-term "tailcall.rt" (cons (list 'imm-sym rw) (cdr args))
-                       (xa-air-term-src term) (xa-air-term-attrs term))
-                     1)))))
+               (let ((_ok (xa-acr-p-check-hook-site hk tgt (if (pairp args) (cdr args) nil)
+                            (xa-acr-p-val-rets-p rets) valtbl fn-name opstr)))
+                 (cons (xa-air-mk-term "tailcall.rt" (cons (list 'imm-sym (nth 0 hk)) (cdr args))
+                         (xa-air-term-src term) (xa-acr-p-hook-attrs (xa-air-term-attrs term) hk))
+                       1))))))
         (t
          (xa-acr-p-audit-ops-stk args fn-name opstr)
          (cons term 0))))))
 
 ;; Rewrite all instructions in a block; returns (cons new-insts-list rewrite-count).
-(def- xa-acr-p-rw-insts-loop (insts i n fn-name user-fns acc n-rw)
+(def- xa-acr-p-rw-insts-loop (insts i n fn-name user-fns valtbl acc n-rw)
   (if (fx>= i n)
     (cons (reverse acc) n-rw)
-    (let ((r (xa-acr-p-rw-inst (xa-air-v-inst-at insts i) fn-name user-fns)))
-      (xa-acr-p-rw-insts-loop insts (fx+ i 1) n fn-name user-fns
+    (let ((r (xa-acr-p-rw-inst (xa-air-v-inst-at insts i) fn-name user-fns valtbl)))
+      (xa-acr-p-rw-insts-loop insts (fx+ i 1) n fn-name user-fns valtbl
         (cons (car r) acc) (fx+ n-rw (cdr r))))))
 
 ;;; ============================================================================
@@ -595,8 +719,9 @@
         (xa-acr-p-insert-after-clo-self (cdr insts) poll-inst (cons ins acc))
         (xa-rev-prepend acc (cons poll-inst insts))))))
 
-;; Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function.
-(def- xa-acr-p-proc-blks (blocks i nb fn-name user-fns preempt-p headers poll-inst acc n-rw n-polls)
+;; Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function (SSA value
+;; table valtbl and return list rets feed the hook call-site checks).
+(def- xa-acr-p-proc-blks (blocks i nb fn-name user-fns valtbl rets preempt-p headers poll-inst acc n-rw n-polls)
   (if (fx>= i nb)
     (list (xa-air-list-to-vec (reverse acc)) n-rw n-polls)
     (let* ((blk (xa-air-v-blk-at blocks i))
@@ -605,10 +730,10 @@
            (insts (xa-air-blk-insts blk))
            (is-hdr (and preempt-p (xa-sb-has-p i headers)))
            (_ (if is-hdr (xa-acr-p-check-no-ptr-params bparams fn-name bname) t))
-           (ir (xa-acr-p-rw-insts-loop insts 0 (xa-air-v-ninsts insts) fn-name user-fns nil 0))
+           (ir (xa-acr-p-rw-insts-loop insts 0 (xa-air-v-ninsts insts) fn-name user-fns valtbl nil 0))
            (insts1 (car ir))
            (rw-i (cdr ir))
-           (tr (xa-acr-p-rw-term (xa-air-blk-term blk) fn-name))
+           (tr (xa-acr-p-rw-term (xa-air-blk-term blk) fn-name user-fns valtbl rets))
            (term1 (car tr))
            (rw-t (cdr tr))
            (need-poll (and preempt-p (or (fx= i 0) is-hdr)))
@@ -617,7 +742,7 @@
                      ((fx= i 0) (xa-acr-p-insert-after-clo-self insts1 poll-inst nil))
                      (t (cons poll-inst insts1))))
            (nblk (xa-air-mk-blk i bname bparams (xa-air-list-to-vec insts2) term1 (xa-air-blk-attrs blk))))
-      (xa-acr-p-proc-blks blocks (fx+ i 1) nb fn-name user-fns preempt-p headers poll-inst
+      (xa-acr-p-proc-blks blocks (fx+ i 1) nb fn-name user-fns valtbl rets preempt-p headers poll-inst
         (cons nblk acc) (fx+ n-rw (fx+ rw-i rw-t)) (fx+ n-polls (if need-poll 1 0))))))
 
 ;; Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
@@ -632,7 +757,8 @@
                                (succs-m (xa-acr-p-build-succs-map blocks 0 nb blkidx (map))))
                           (xa-acr-p-find-all-headers 0 nb (map) (map) succs-m))
                         (map)))
-             (br (xa-acr-p-proc-blks blocks 0 nb fname user-fns preempt-p headers poll-inst nil 0 0))
+             (br (xa-acr-p-proc-blks blocks 0 nb fname user-fns (xa-air-fn-valtbl fn) (xa-air-fn-rets fn)
+                   preempt-p headers poll-inst nil 0 0))
              (nfn (xa-air-opt-rebuild-fn fn (nth 0 br))))
         (list nfn (nth 1 br) (nth 2 br))))))
 
@@ -1103,6 +1229,86 @@
       (error (cat "acr-pass-selftest FAILED (expected acr-pass reject for "
                (cat label (cat "): " (format-sexp r))))))))
 
+;; Assert that xa-try result r is an acr-pass error whose message contains needle, so each hook-stub case is
+;; rejected for its own reason rather than by an earlier, unrelated check.
+(def- xa-acr-st-expect-msg (label r needle)
+  (if (and (eq (at r 0) 'err) (xa-acr-p-starts-with-p (at r 1) "acr-pass:")
+           (fx>= (string-find (at r 1) needle 0) 0))
+    t
+    (error (cat "acr-pass-selftest FAILED (expected acr-pass reject containing \"" needle "\" for "
+             label "): " (format-sexp r)))))
+
+;; Run Stage 1 (o2-p selects -O2) + xa-acr-audit-and-rewrite-mod on forms and assert an acr-pass reject naming
+;; needle.
+(def- xa-acr-st-expect-audit-msg (label forms o2-p needle) (!jit !io !try)
+  (let* ((s1 (xa-air-m4b-stage1-user forms "all" t nil o2-p))
+         (r (xa-try (lambda ()
+                      (xa-acr-audit-and-rewrite-mod (nth 4 s1) (nth 2 s1) (nth 6 s1) t)))))
+    (xa-acr-st-expect-msg label r needle)))
+
+;; Append a synthetic one-block caller fname (val parameter p, return list rets, instructions insts, terminator
+;; term) to the Stage 1 module of forms and assert that acr-pass rejects its hook call site naming needle.
+(def- xa-acr-st-expect-site-msg (label forms fname rets insts term needle) (!jit !io !try)
+  (let* ((s1 (xa-air-m4b-stage1-user forms "all" t nil nil))
+         (lmod (nth 4 s1))
+         (bad-fn (xa-air-opt-rebuild-fn
+                   (xa-air-mk-fn fname (list (list "p" "val" nil)) rets 0 0 nil nil nil nil nil)
+                   (xa-air-list-to-vec
+                     (list (xa-air-mk-blk 0 "entry" (list (list "p" "val" nil)) (xa-air-list-to-vec insts) term nil)))))
+         (mut (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
+                (cons bad-fn (xa-air-mod-funcs lmod)) (xa-air-mod-attrs lmod)))
+         (r (xa-try (lambda () (xa-acr-audit-and-rewrite-mod mut (nth 2 s1) (nth 6 s1) t)))))
+    (xa-acr-st-expect-msg label r needle)))
+
+;; Return t iff attribute list attrs carries (cap c).
+(def- xa-acr-st-attrs-cap-p (attrs c)
+  (cond
+    ((null attrs) nil)
+    ((and (pairp (car attrs)) (equal (str (car (car attrs))) "cap") (pairp (cdr (car attrs)))
+          (equal (str (nth 1 (car attrs))) c))
+     t)
+    (t (xa-acr-st-attrs-cap-p (cdr attrs) c))))
+
+;; Count call.rt instructions to rt-name in insts[i..n) that lack (cap c), plus those that carry it, as
+;; (cons missing present).
+(def- xa-acr-st-cap-insts (insts i n rt-name c miss pres)
+  (if (fx>= i n)
+    (cons miss pres)
+    (let ((ins (xa-air-v-inst-at insts i)))
+      (if (and (equal (str (xa-air-inst-op ins)) "call.rt")
+               (equal (xa-air-v-callee-name (xa-air-inst-args ins)) rt-name))
+        (if (xa-acr-st-attrs-cap-p (xa-air-inst-attrs ins) c)
+          (xa-acr-st-cap-insts insts (fx+ i 1) n rt-name c miss (fx+ pres 1))
+          (xa-acr-st-cap-insts insts (fx+ i 1) n rt-name c (fx+ miss 1) pres))
+        (xa-acr-st-cap-insts insts (fx+ i 1) n rt-name c miss pres)))))
+
+;; Count rewritten hook call.rt/tailcall.rt sites to rt-name across blocks[b..nb) as (cons missing-cap present).
+(def- xa-acr-st-cap-blks (blks b nb rt-name c acc)
+  (if (fx>= b nb)
+    acc
+    (let* ((blk (xa-air-v-blk-at blks b))
+           (insts (xa-air-blk-insts blk))
+           (r (xa-acr-st-cap-insts insts 0 (xa-air-v-ninsts insts) rt-name c (car acc) (cdr acc)))
+           (tm (xa-air-blk-term blk))
+           (tail-p (and (not (null tm)) (equal (str (xa-air-term-op tm)) "tailcall.rt")
+                        (equal (xa-air-v-callee-name (xa-air-term-args tm)) rt-name)))
+           (r2 (cond
+                 ((not tail-p) r)
+                 ((xa-acr-st-attrs-cap-p (xa-air-term-attrs tm) c) (cons (car r) (fx+ (cdr r) 1)))
+                 (t (cons (fx+ (car r) 1) (cdr r))))))
+      (xa-acr-st-cap-blks blks (fx+ b 1) nb rt-name c r2))))
+
+;; Assert that every rewritten site of rt-name across fns carries (cap c) and that at least one site exists.
+(def- xa-acr-st-assert-hook-cap (fns rt-name c acc)
+  (if (null fns)
+    (if (and (fx= (car acc) 0) (fx> (cdr acc) 0))
+      t
+      (error (cat "acr-pass-selftest FAILED: hook sites of " rt-name " missing (cap " c "): "
+               (format-sexp acc))))
+    (let ((blks (xa-air-fn-blocks (car fns))))
+      (xa-acr-st-assert-hook-cap (cdr fns) rt-name c
+        (xa-acr-st-cap-blks blks 0 (xa-air-v-nblks blks) rt-name c acc)))))
+
 ;; Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed.
 (def- xa-acr-st-expect-cfg-err (label fn-name ir) !try
   (xa-acr-st-expect-cfg-err-jt label fn-name ir nil))
@@ -1196,6 +1402,82 @@
          (nl-r (xa-try (lambda ()
                   (xa-acr-audit-and-rewrite-mod (nth 4 nl-s1) (nth 2 nl-s1) (nth 6 nl-s1) t)))))
     (xa-acr-st-assert (eq (at nl-r 0) 'ok) "node-listen should be accepted by acr-pass now"))
+  ;; 1c. Hook stubs: a stub missing the hook capability, a first-class stub, a stub with the wrong arity or an
+  ;; unboxed $f64 signature (O1 and O2) fail closed; synthetic call sites passing the wrong count, a raw i64,
+  ;; binding a raw f64 result, or tail-calling from an f64-returning function fail closed.
+  (xa-acr-st-expect-audit-msg "hook-stub-no-cap"
+    '((def __acr_rt_link (p) (eq p p)) (def f (p) (__acr_rt_link p))) nil "must declare !actors")
+  (xa-acr-st-expect-audit-msg "hook-stub-first-class"
+    '((def __acr_rt_trap_exit (flag) (!actors) (let ((s (self))) (if flag t nil)))
+      (def f () (!actors !dyn) (let ((g __acr_rt_trap_exit)) (funcall g t))))
+    nil "first-class value")
+  (xa-acr-st-expect-audit-msg "hook-stub-wrong-arity"
+    '((def __acr_rt_exit_signal (p) (!actors) (let ((s (self))) (eq p s)))
+      (def f (p) (!actors) (__acr_rt_exit_signal p)))
+    nil "takes 1 parameter(s), expected 2")
+  (xa-acr-st-expect-audit-msg "hook-stub-extra-arity"
+    '((def __acr_rt_tcp_close (fd x) !io (let ((_t (sys-time-ns))) (if (fx= _t 0) nil (eq fd x))))
+      (def f (fd) !io (__acr_rt_tcp_close fd fd)))
+    nil "takes 2 parameter(s), expected 1")
+  (xa-acr-st-expect-audit-msg "hook-stub-f64-o1"
+    '((def- __acr_rt_trap_exit ((x f64)) -> f64 (!actors) (let ((s (self))) (+ x 1.0)))
+      (def f () (!actors) (list "got" (__acr_rt_trap_exit 3.14))))
+    nil "hook stub __acr_rt_trap_exit")
+  (xa-acr-st-expect-audit-msg "hook-stub-f64-o2"
+    '((def- __acr_rt_trap_exit ((x f64)) -> f64 (!actors) (let ((s (self))) (+ x 1.0)))
+      (def f () (!actors) (list "got" (__acr_rt_trap_exit 3.14))))
+    t "hook stub __acr_rt_trap_exit")
+  (let ((link-forms '((def __acr_rt_link (p) (!actors) (let ((s (self))) (eq p s)))
+                      (def do-link (p) (!actors) (__acr_rt_link p)))))
+    (xa-acr-st-expect-site-msg "hook-site-tailcall-arity" link-forms "bad_site_arity" (list "val") nil
+      (xa-air-mk-term "tailcall" (list (list 'imm-sym "__acr_rt_link") (list 'var "p") (list 'var "p")) nil nil)
+      "called with 2 argument(s)")
+    (xa-acr-st-expect-site-msg "hook-site-call-arity" link-forms "bad_site_call0" (list "val")
+      (list (xa-air-mk-inst (list (list "r" "val")) "call" (list (list 'imm-sym "__acr_rt_link")) nil nil nil))
+      (xa-air-mk-term "ret" (list (list 'var "r")) nil nil)
+      "called with 0 argument(s)")
+    (xa-acr-st-expect-site-msg "hook-site-raw-i64-arg" link-forms "bad_site_i64" (list "val") nil
+      (xa-air-mk-term "tailcall.u" (list (list 'imm-sym "__acr_rt_link") (list 'imm-i 5)) nil nil)
+      "non-val argument")
+    (xa-acr-st-expect-site-msg "hook-site-f64-dst" link-forms "bad_site_f64" (list "val")
+      (list (xa-air-mk-inst (list (list "r" "f64")) "call.u" (list (list 'imm-sym "__acr_rt_link") (list 'var "p"))
+              nil nil nil))
+      (xa-air-mk-term "ret" (list (list 'var "p")) nil nil)
+      "result is not a single val")
+    (xa-acr-st-expect-site-msg "hook-site-f64-tail" link-forms "bad_site_f64_tail" (list "f64") nil
+      (xa-air-mk-term "tailcall" (list (list 'imm-sym "__acr_rt_link") (list 'var "p")) nil nil)
+      "result is not a single val"))
+  ;; 1d. Positive hook rewrites: suffix-named functions and the retired raw-i64 epoll name stay ordinary, while
+  ;; exact 1-, 2- and 5-argument stubs become rt_acr_* calls carrying the hook capability attribute.
+  (let* ((s-h (xa-air-m4b-stage1-user
+                '((def evil__acr_rt_exit_signal (p r) !io (let ((_t (sys-time-ns))) (if (fx= _t 0) r p)))
+                  (def pure-kill (p) !io (evil__acr_rt_exit_signal p 'kill))
+                  (def __acr_rt_epoll_wait_fd (fd ev tmo) !io (let ((_t (sys-time-ns))) (if (fx= _t 0) nil fd)))
+                  (def raw-wait (fd) !io (__acr_rt_epoll_wait_fd fd 1 0))
+                  (def __acr_rt_unlink (p) (!actors) (let ((s (self))) (eq p s)))
+                  (def do-unlink (p) (!actors) (__acr_rt_unlink p)))
+                "all" t nil nil))
+         (h-r (xa-acr-audit-and-rewrite-mod (nth 4 s-h) (nth 2 s-h) (nth 6 s-h) nil))
+         (h-fns (xa-air-mod-funcs (nth 0 h-r)))
+         (h-rt (car (xa-acr-st-scan-mod h-fns (map) (map))))
+         (s-a (xa-air-m4b-stage1-user
+                '((def __acr_rt_exit_signal (p r) (!actors) (let ((s (self))) (if (eq p s) r t)))
+                  (def do-exit (p r) (!actors) (let ((x (__acr_rt_exit_signal p r))) (if x 1 0)))
+                  (def __acr_rt_udp_send_to (fd host port data tmo) !io
+                    (let ((_t (sys-time-ns))) (if (fx= _t 0) nil (list fd host port data tmo))))
+                  (def do-udp (fd) !io (__acr_rt_udp_send_to fd "127.0.0.1" 9 "x" 0)))
+                "all" t nil t))
+         (a-r (xa-acr-audit-and-rewrite-mod (nth 4 s-a) (nth 2 s-a) (nth 6 s-a) t))
+         (a-fns (xa-air-mod-funcs (nth 0 a-r)))
+         (a-rt (car (xa-acr-st-scan-mod a-fns (map) (map)))))
+    (xa-acr-st-assert (not (xa-sb-has-p "rt_acr_exit_signal" h-rt)) "suffix-named function rewritten to a hook")
+    (xa-acr-st-assert (not (xa-sb-has-p "rt_acr_epoll_wait_fd" h-rt)) "raw-i64 epoll name rewritten to a hook")
+    (xa-acr-st-assert (xa-sb-has-p "rt_acr_unlink" h-rt) "missing rt_acr_unlink hook rewrite")
+    (xa-acr-st-assert (xa-sb-has-p "rt_acr_exit_signal" a-rt) "missing rt_acr_exit_signal hook rewrite (-O2)")
+    (xa-acr-st-assert (xa-sb-has-p "rt_acr_udp_send_to" a-rt) "missing rt_acr_udp_send_to hook rewrite (-O2)")
+    (xa-acr-st-assert-hook-cap h-fns "rt_acr_unlink" "actors" (cons 0 0))
+    (xa-acr-st-assert-hook-cap a-fns "rt_acr_exit_signal" "actors" (cons 0 0))
+    (xa-acr-st-assert-hook-cap a-fns "rt_acr_udp_send_to" "io" (cons 0 0)))
   ;; 2. Synthetic bclo-refs0 and lmod-data rejections
   (let* ((s-ok (xa-air-m4b-stage1-user '((def id (x) x)) "all" t nil nil))
          (r-bclo (xa-try (lambda ()

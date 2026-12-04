@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1043 fns, 0 structs | 142 effectful]
+// [Alien pure view (go) | 1052 fns, 0 structs | 142 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -3402,7 +3402,7 @@ func xaeMatchOrPats(pats any, val any, lenv any, genv any) any {
 	}
 }
 
-// Looks up a struct or ADT variant descriptor in the registry with case-insensitive symbol fallback.
+// Looks up a struct descriptor in the registry with case-insensitive symbol fallback.
 func xaeStructLookup(s any, smap XaeSymMap) any {
 	return alOr(
 		alGet(smap, s),
@@ -3412,14 +3412,18 @@ func xaeStructLookup(s any, smap XaeSymMap) any {
 	)
 }
 
-// Tests whether a symbol names a registered ADT variant (identified by an integer variant tag).
-func xaeIsAdtVariantSymP(s any, smap XaeSymMap) bool {
-	if (!symbolp(s)) {
-		return nil
+// Looks up an ADT variant descriptor (vtag . arity) in the registry under its dedicated __dvar: namespace.
+func xaeDvarLookup(s any, smap XaeSymMap) any {
+	if symbolp(s) {
+		return alGet(smap, alSym(alCat("__dvar:", stringDowncase(alStr(s)))))
 	} else {
-		st := xaeStructLookup(s, smap)
-		return ((!(st == nil)) && numberp(alHead(st)))
+		return nil
 	}
+}
+
+// Tests whether a symbol names a registered ADT variant (stored under __dvar: so structs and variants never collide).
+func xaeIsAdtVariantSymP(s any, smap XaeSymMap) bool {
+	return (!(xaeDvarLookup(s, smap) == nil))
 }
 
 // Determines whether a match form targets an ADT so exhaustiveness, wildcard, and t/else rules match AOT.
@@ -3502,8 +3506,8 @@ func xaeMatchPat(pat any, val any, lenv any, genv any) any {
 				return nil
 			}
 		} else {
-			st := xaeStructLookup(pat, xaeGenvStructs(genv))
-			if ((!(st == nil)) && numberp(alHead(st))) {
+			st := xaeDvarLookup(pat, xaeGenvStructs(genv))
+			if (!(st == nil)) {
 				vtag := alHead(st)
 				nf := alTail(st)
 				if (!(nf == 0)) {
@@ -3570,7 +3574,8 @@ func xaeMatchPat(pat any, val any, lenv any, genv any) any {
 		} else if alEq(hd, alSym("or")) {
 			return xaeMatchOrPats(pargs, val, lenv, genv)
 		} else {
-			st := xaeStructLookup(hd, xaeGenvStructs(genv))
+			smap := xaeGenvStructs(genv)
+			st := alOr(xaeDvarLookup(hd, smap), func() any { return xaeStructLookup(hd, smap) })
 			if (st == nil) {
 				return xaeRaise(alCat("match: unknown pattern head: ", alStr(hd)))
 			} else {
@@ -3644,8 +3649,8 @@ func xaePatCheckDups(pat any, genv any, seen any) any {
 		if (alEq(pat, alSym("_")) || alEq(pat, nil) || alEq(pat, true)) {
 			return seen
 		} else {
-			st := xaeStructLookup(pat, xaeGenvStructs(genv))
-			if ((!(st == nil)) && numberp(alHead(st))) {
+			st := xaeDvarLookup(pat, xaeGenvStructs(genv))
+			if (!(st == nil)) {
 				return seen
 			} else if alHas(seen, pat) {
 				return xaeRaise(alCat("Match error: duplicate pattern variable ", alStr(pat)))
@@ -3683,8 +3688,8 @@ func xaePatOrVars(pat any, genv any, acc any) any {
 		if (alEq(pat, alSym("_")) || alEq(pat, nil) || alEq(pat, true)) {
 			return acc
 		} else {
-			st := xaeStructLookup(pat, xaeGenvStructs(genv))
-			if ((!(st == nil)) && numberp(alHead(st))) {
+			st := xaeDvarLookup(pat, xaeGenvStructs(genv))
+			if (!(st == nil)) {
 				return acc
 			} else {
 				return alPut(acc, pat, true)
@@ -4088,20 +4093,20 @@ func xaeCheckBangType(typ any) any {
 	}
 }
 
-// Validates every type expression element in a proper type argument list with the given allow-bang policy.
+// Validates every type expression element in a proper type argument list with the given allow-bang policy (disallowing (values ...)).
 func xaeValidateTypeExprList(xs any, allowBang any) any {
 	if (xs == nil) {
 		return true
 	} else if pairp(xs) {
-		xaeValidateTypeExprBangsIn(alHead(xs), allowBang)
+		xaeValidateTypeExprBangsIn(alHead(xs), allowBang, nil)
 		return xaeValidateTypeExprList(alTail(xs), allowBang)
 	} else {
 		return xaeRaise("Type error: malformed type argument list")
 	}
 }
 
-// Validates !-uniqueness annotations (disallowing nested !), container arities, and non-type/reserved/wildcard args inside type expressions.
-func xaeValidateTypeExprBangsIn(texpr any, allowBang any) any {
+// Validates !-uniqueness annotations (disallowing nested !), return-only (values ...), container arities, and non-type/reserved/wildcard args.
+func xaeValidateTypeExprBangsIn(texpr any, allowBang any, allowVal any) any {
 	if (texpr == nil) {
 		if alTruthy(allowBang) {
 			return true
@@ -4175,9 +4180,17 @@ func xaeValidateTypeExprBangsIn(texpr any, allowBang any) any {
 				} else {
 					return xaeValidateTypeExprList(args, nil)
 				}
-			} else if (alEqual(s, "values") || alEqual(s, "tuple")) {
+			} else if alEqual(s, "values") {
+				if (!alTruthy(allowVal)) {
+					return xaeRaise(alCat("Type error: (values ...) is only allowed as a return type, got ", xaeFormatSexp(texpr)))
+				} else if (n < 1) {
+					return xaeRaise("Type error: values expects at least 1 type argument")
+				} else {
+					return xaeValidateTypeExprList(args, nil)
+				}
+			} else if alEqual(s, "tuple") {
 				if (n < 1) {
-					return xaeRaise(alCat("Type error: ", s, " expects at least 1 type argument"))
+					return xaeRaise("Type error: tuple expects at least 1 type argument")
 				} else {
 					return xaeValidateTypeExprList(args, nil)
 				}
@@ -4192,7 +4205,7 @@ func xaeValidateTypeExprBangsIn(texpr any, allowBang any) any {
 					return xaeRaise(alCat("Type error: invalid ", s, " type specifier"))
 				} else {
 					xaeValidateTypeExprList(alHead(args), nil)
-					xaeValidateTypeExprBangsIn(alHead(alTail(args)), nil)
+					xaeValidateTypeExprBangsIn(alHead(alTail(args)), nil, true)
 					if (n == 3) {
 						return xaeValidateFnEffShape(nth(2, args))
 					} else {
@@ -4214,9 +4227,9 @@ func xaeValidateTypeExprBangsIn(texpr any, allowBang any) any {
 	}
 }
 
-// Top-level entry validating !-uniqueness annotations and container type arguments inside a type expression.
+// Top-level entry validating !-uniqueness annotations, non-return (values ...) bans, and container type arguments.
 func xaeValidateTypeExprBangs(texpr any) any {
-	return xaeValidateTypeExprBangsIn(texpr, true)
+	return xaeValidateTypeExprBangsIn(texpr, true, nil)
 }
 
 // Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future).
@@ -4518,20 +4531,20 @@ func xaeAliasCheckAll(names XaeStrList, done XaeStrSet, smap XaeSymMap) XaeStrSe
 	}
 }
 
-// Validates every element of a type argument list against declared types, arities, and in-scope type/effect parameters.
+// Validates every element of a type argument list against declared types, arities, and in-scope type/effect parameters (forbidding nested (values ...)).
 func xaeValidateTypeList(xs any, smap any, tpset any, effset any, intarg any) any {
 	if (xs == nil) {
 		return true
 	} else if pairp(xs) {
-		xaeValidateTypeExpr(alHead(xs), smap, tpset, effset, intarg)
+		xaeValidateTypeExpr(alHead(xs), smap, tpset, effset, intarg, nil)
 		return xaeValidateTypeList(alTail(xs), smap, tpset, effset, intarg)
 	} else {
 		return xaeRaise("Type error: malformed type argument list")
 	}
 }
 
-// Strictly validates a surface type expression: !-uniqueness, builtin/user/alias arities, fn/eff types, and scoped type params.
-func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any) any {
+// Strictly validates a surface type expression: !-uniqueness, return-only (values ...), builtin/user/alias arities, fn/eff types, and scoped type params.
+func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any, allowVal any) any {
 	if (texpr == nil) {
 		if alTruthy(intarg) {
 			return xaeRaise("Type error: invalid type argument nil")
@@ -4582,7 +4595,7 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any)
 				if (!(n == 1)) {
 					return xaeRaise("Type error: !vec expects 1 type argument")
 				} else {
-					return xaeValidateTypeExpr(alHead(args), smap, tpset, effset, true)
+					return xaeValidateTypeExpr(alHead(args), smap, tpset, effset, true, nil)
 				}
 			} else if (alTruthy(isb) && alEqual(s, "map")) {
 				if (!(n == 2)) {
@@ -4600,7 +4613,7 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any)
 				if (!(n == 1)) {
 					return xaeRaise(alCat("Type error: ", s, " expects 1 type argument"))
 				} else {
-					return xaeValidateTypeExpr(alHead(args), smap, tpset, effset, true)
+					return xaeValidateTypeExpr(alHead(args), smap, tpset, effset, true, nil)
 				}
 			} else if (alEqual(s, "map") || alEqual(s, "pair")) {
 				if (!(n == 2)) {
@@ -4608,9 +4621,17 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any)
 				} else {
 					return xaeValidateTypeList(args, smap, tpset, effset, true)
 				}
-			} else if (alEqual(s, "values") || alEqual(s, "tuple")) {
+			} else if alEqual(s, "values") {
+				if (!alTruthy(allowVal)) {
+					return xaeRaise(alCat("Type error: (values ...) is only allowed as a return type, got ", xaeFormatSexp(texpr)))
+				} else if (n < 1) {
+					return xaeRaise("Type error: values expects at least 1 type argument")
+				} else {
+					return xaeValidateTypeList(args, smap, tpset, effset, true)
+				}
+			} else if alEqual(s, "tuple") {
 				if (n < 1) {
-					return xaeRaise(alCat("Type error: ", s, " expects at least 1 type argument"))
+					return xaeRaise("Type error: tuple expects at least 1 type argument")
 				} else {
 					return xaeValidateTypeList(args, smap, tpset, effset, true)
 				}
@@ -4625,7 +4646,7 @@ func xaeValidateTypeExpr(texpr any, smap any, tpset any, effset any, intarg any)
 					return xaeRaise(alCat("Type error: invalid ", s, " type specifier"))
 				} else {
 					xaeValidateTypeList(alHead(args), smap, tpset, effset, true)
-					xaeValidateTypeExpr(alHead(alTail(args)), smap, tpset, effset, true)
+					xaeValidateTypeExpr(alHead(alTail(args)), smap, tpset, effset, true, true)
 					if (n == 3) {
 						return xaeValidateFnEff(nth(2, args), effset)
 					} else {
@@ -4805,20 +4826,44 @@ func xaeExpandType(texpr any, smap any, tpset any, submap any, visiting any) any
 	return et
 }
 
-// Validates a surface type expression, expands all type aliases, and re-validates the expanded target type.
-func xaeValidateAndExpandType(texpr any, smap any, tpset any, effset any) any {
-	xaeValidateTypeExpr(texpr, smap, tpset, effset, nil)
+// Validates a surface type expression, expands all type aliases, and re-validates the expanded target type with `allow-val`.
+func xaeValidateAndExpandTypeOpts(texpr any, smap any, tpset any, effset any, allowVal any) any {
+	xaeValidateTypeExpr(texpr, smap, tpset, effset, nil, allowVal)
 	et := xaeExpandType(texpr, smap, tpset, map[any]any{}, map[any]any{})
-	xaeValidateTypeExpr(et, smap, tpset, effset, nil)
+	xaeValidateTypeExpr(et, smap, tpset, effset, nil, allowVal)
 	return et
 }
 
-// Validates and expands a lambda/bind type annotation while rejecting top-level ! uniqueness annotations (directly or via alias).
+// Validates and expands a non-return surface type expression (forbidding top-level or nested `(values ...)`).
+func xaeValidateAndExpandType(texpr any, smap any, tpset any, effset any) any {
+	return xaeValidateAndExpandTypeOpts(texpr, smap, tpset, effset, nil)
+}
+
+// Validates and expands a return-position or type-alias RHS type expression (allowing top-level `(values ...)`).
+func xaeValidateAndExpandRetType(texpr any, smap any, tpset any, effset any) any {
+	return xaeValidateAndExpandTypeOpts(texpr, smap, tpset, effset, true)
+}
+
+// Validates and expands a lambda/bind parameter type annotation while rejecting top-level ! uniqueness and `(values ...)`.
 func xaeValidateTypeNobang(texpr any, smap any, tpset any, effset any) any {
 	if alTruthy(xaeTypeHasTopBangP(texpr)) {
 		return xaeRaise("Type error: uniqueness annotation ! is not supported in lambda/bind")
 	} else {
 		et := xaeValidateAndExpandType(texpr, smap, tpset, effset)
+		if alTruthy(xaeTypeHasTopBangP(et)) {
+			return xaeRaise("Type error: uniqueness annotation ! is not supported in lambda/bind")
+		} else {
+			return et
+		}
+	}
+}
+
+// Validates and expands a lambda return type annotation (allowing `(values ...)`, rejecting top-level ! uniqueness).
+func xaeValidateRetTypeNobang(texpr any, smap any, tpset any, effset any) any {
+	if alTruthy(xaeTypeHasTopBangP(texpr)) {
+		return xaeRaise("Type error: uniqueness annotation ! is not supported in lambda/bind")
+	} else {
+		et := xaeValidateAndExpandRetType(texpr, smap, tpset, effset)
 		if alTruthy(xaeTypeHasTopBangP(et)) {
 			return xaeRaise("Type error: uniqueness annotation ! is not supported in lambda/bind")
 		} else {
@@ -4995,7 +5040,7 @@ func xaeValidateExprTypes(expr any, smap any, tpset any, effset any) any {
 					hasRet := (pairp(after) && symbolp(alHead(after)) && alEqual(stringDowncase(alStr(alHead(after))), "->"))
 					if alTruthy(hasRet) {
 						if (pairp(alTail(after)) && pairp(alTail(alTail(after)))) {
-							xaeValidateTypeNobang(alHead(alTail(after)), smap, tpset, effset)
+							xaeValidateRetTypeNobang(alHead(alTail(after)), smap, tpset, effset)
 							xaeCheckRetValuesArity(alHead(alTail(after)), smap, tpset)
 							return xaeValidateExprsTypes(alTail(alTail(after)), smap, tpset, effset)
 						} else {
@@ -6617,7 +6662,7 @@ func xaeDataValidateLoop(tstr any, variants any, k any, smap any, seen any, acc 
 			vsymRaw := func() any { if symbolp(v) { return v }; return alHead(v) }()
 			vlow := stringDowncase(alStr(vsymRaw))
 			vsym := alSym(vlow)
-			if (alHas(seen, vlow) || (!(alGet(smap, vsym) == nil))) {
+			if (alHas(seen, vlow) || (!(alGet(smap, alSym(alCat("__dvar:", vlow))) == nil))) {
 				return xaeRaise(alCat("Data error: duplicate variant name ", vlow))
 			} else {
 				rawFields := func() any { if pairp(v) { return alTail(v) }; return nil }()
@@ -6652,7 +6697,10 @@ func xaeDataCommitLoop(vspecs any, baseTag any, k any, genv any, aritiesRev any,
 		vpredsym := alSym(alCat(vlow, "-p"))
 		_rv := xaeChkReservedName(vsym)
 		_rp := xaeChkReservedName(vpredsym)
-		g1 := xaeGenvWithStructs(genv, alPut(xaeGenvStructs(genv), vsym, alCons(vtag, nf)))
+		g1 := xaeGenvWithStructs(
+			genv,
+			alPut(xaeGenvStructs(genv), alSym(alCat("__dvar:", vlow)), alCons(vtag, nf)),
+		)
 		g2 := xaeEnvDefineGlobal(
 			vsym,
 			xaeMakeCloT(
@@ -6802,7 +6850,7 @@ func xaeEvalType(args any, genv any) any {
 		} else {
 			smap1 := alPut(alPut(smap, alSym(alCat("__typ_decl:", aname)), ntparams), alSym(alCat("__typ_alias:", aname)), []any{tparams, rhs})
 			_cyc := xaeAliasCheckDfs(aname, map[any]any{}, map[any]any{}, smap1)
-			_val := xaeValidateAndExpandType(rhs, smap1, xaeTparamSet(tparams, map[any]any{}), map[any]any{})
+			_val := xaeValidateAndExpandRetType(rhs, smap1, xaeTparamSet(tparams, map[any]any{}), map[any]any{})
 			return alValues(nil, xaeGenvWithStructs(genv, smap1))
 		}
 	}
@@ -7561,7 +7609,7 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 			after := alTail(args)
 			hasRet := (pairp(after) && symbolp(alHead(after)) && alEqual(stringDowncase(alStr(alHead(after))), "->"))
 			rawret := func() any { if alTruthy(hasRet) { return func() any { if (pairp(alTail(after)) && pairp(alTail(alTail(after)))) { return alHead(alTail(after)) }; return xaeRaise("lambda -> requires return type and body") }() }; return nil }()
-			_rchk := func() any { if alTruthy(hasRet) { return xaeValidateTypeNobang(rawret, smap, tpset, effset) }; return true }()
+			_rchk := func() any { if alTruthy(hasRet) { return xaeValidateRetTypeNobang(rawret, smap, tpset, effset) }; return true }()
 			_mvchk := func() any { if alTruthy(hasRet) { return xaeCheckRetValuesArity(rawret, smap, tpset) }; return true }()
 			body := func() any { if alTruthy(hasRet) { return alTail(alTail(after)) }; return after }()
 			ptypes := xaeOptPts(xaeParamsPtypes(alHead(args), tpset, smap))
@@ -7637,7 +7685,7 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 			hasRet := (pairp(after) && symbolp(alHead(after)) && alEqual(stringDowncase(alStr(alHead(after))), "->"))
 			rawret := func() any { if alTruthy(hasRet) { return func() any { if (pairp(alTail(after)) && pairp(alTail(alTail(after)))) { return alHead(alTail(after)) }; return xaeRaise("defun -> requires return type and body") }() }; return nil }()
 			rpair := func() any { if alTruthy(hasRet) { return xaeSplitRetRefinement(rawret, smap, tpset) }; return alCons(nil, nil) }()
-			_retchk := func() any { if alTruthy(hasRet) { return xaeValidateAndExpandType(alHead(rpair), smap, tpset, effset) }; return true }()
+			_retchk := func() any { if alTruthy(hasRet) { return xaeValidateAndExpandRetType(alHead(rpair), smap, tpset, effset) }; return true }()
 			rpred := alTail(rpair)
 			after1 := func() any { if alTruthy(hasRet) { return alTail(alTail(after)) }; return after }()
 			rem := xaeSplitDefunCap(after1, effset)
@@ -9794,7 +9842,8 @@ func xaeBMakePid(args any, genv any) any {
 	}
 }
 
-// Builtin handler for send enforcing pure payload immutability and connected-peer checks for remote nodes.
+// Builtin handler for send enforcing pure payload immutability and connected-peer checks for remote nodes. Node 0 is
+// the runtime's local alias (pids minted before node-listen keep it), so it never needs a connected peer.
 // !caps: !actors
 func xaeBSend(args any, genv any) any {
 	xaeArity2(args, "send")
@@ -9804,7 +9853,7 @@ func xaeBSend(args any, genv any) any {
 	if (!alTruthy(xaeGenvIsChild(genv))) {
 		tnid := xaePidNodeId(pid)
 		lnid := xaePidNodeId(self())
-		if ((!(tnid == lnid)) && (!(alHas(xaeGenvPeers(genv), tnid)))) {
+		if ((!(tnid == lnid)) && (!(tnid == 0)) && (!(alHas(xaeGenvPeers(genv), tnid)))) {
 			xaeRaise(alCat("send: remote node ", alStr(tnid), " is not connected"))
 		}
 	}
@@ -13775,7 +13824,7 @@ func xaePrescanValidateAliases(alNames any, smap any) any {
 	} else {
 		arec := xaeLookupAlias(alHead(alNames), smap)
 		if (!(arec == nil)) {
-			xaeValidateAndExpandType(
+			xaeValidateAndExpandRetType(
 				alAt(arec, 1),
 				smap,
 				xaeTparamSet(alAt(arec, 0), map[any]any{}),
@@ -18339,6 +18388,48 @@ func xaeSmvScrutTargs(scrut any, tname string, mtp any) any {
 	}
 }
 
+// Checks the subpatterns of a validated ADT match arm (variant heads are already validated against the ADT, not structs).
+func xaeSmvAdtPatChk(pat any, tbl any) any {
+	if (!pairp(pat)) {
+		return true
+	} else if (!symbolp(alHead(pat))) {
+		return xaeRaise("match: invalid pattern")
+	} else if alEqual(stringDowncase(alStr(alHead(pat))), "or") {
+		return xaeSmvAdtPatChkList(alTail(pat), tbl)
+	} else {
+		return xaeSmvPtChkList(alTail(pat), true, tbl)
+	}
+}
+
+// Applies xae-smv-adt-pat-chk to every disjunct of a top-level ADT `or` pattern.
+func xaeSmvAdtPatChkList(pats any, tbl any) any {
+	if pairp(pats) {
+		xaeSmvAdtPatChk(alHead(pats), tbl)
+		return xaeSmvAdtPatChkList(alTail(pats), tbl)
+	} else {
+		return true
+	}
+}
+
+// Lowers a single ADT match arm: distributes variable-binding `or` subpatterns then checks each variant's field subpatterns.
+func xaeSmvAdtArmChk(pat any, tbl any) any {
+	if alTruthy(xaeSmvHasOrVars([]any{pat}, true, tbl)) {
+		return xaeSmvAdtPatChkList(reverse(xaeSmvDistOrs([]any{pat}, nil, 0)), tbl)
+	} else {
+		return xaeSmvAdtPatChk(pat, tbl)
+	}
+}
+
+// Lowers the validated arms of an ADT match in the compiler's last-first order without letting same-name structs shadow variants.
+func xaeSmvAdtArmsChk(rscls any, tbl any) any {
+	if (rscls == nil) {
+		return true
+	} else {
+		xaeSmvAdtArmChk(alAt(alHead(rscls), 0), tbl)
+		return xaeSmvAdtArmsChk(alTail(rscls), tbl)
+	}
+}
+
 // Mirrors the checks of xa-mac-expand-match for one `match` (ctx #(table fn-tparams scoped-typed-params)): clause
 // shapes, binder rules, ADT arm validation and exhaustiveness (when no unguarded wildcard arm), then pattern lowering.
 func xaeSmvMatch(scrut any, cls any, ctx any) any {
@@ -18369,7 +18460,7 @@ func xaeSmvMatch(scrut any, cls any, ctx any) any {
 				)
 			}
 		}()
-		return xaeSmvArmsChk(reverse(scls), true, tbl)
+		return xaeSmvAdtArmsChk(reverse(scls), tbl)
 	}
 }
 
@@ -18438,12 +18529,11 @@ func xaeSmvDetectRecv(pcls any, tbl any) any {
 	}
 }
 
-// Mirrors xa-mac-has-any-adt-p as the compiler applies it to recv-match's encoded clauses, whose head is the list
-// (pattern has-guard): only a top-level variant symbol is found there.
+// Mirrors xa-mac-has-any-adt-recv: checks whether any parsed recv-match clause mentions an ADT variant at any depth.
 func xaeSmvAnyAdtRecv(pcls any, tbl any) any {
 	if (pcls == nil) {
 		return nil
-	} else if alTruthy(xaeSmvAnyAdtPat([]any{[]any{alAt(alHead(pcls), 0), alAt(alHead(pcls), 1)}}, tbl)) {
+	} else if alTruthy(xaeSmvAnyAdtPat([]any{alAt(alHead(pcls), 0)}, tbl)) {
 		return true
 	} else {
 		return xaeSmvAnyAdtRecv(alTail(pcls), tbl)
@@ -18646,9 +18736,21 @@ func xaeSmvWalkBndInits(bnds any, ctx any) any {
 	}
 }
 
-// Walks the depth-0 unquote holes of a quasiquote template (the template itself is data).
+// Walks elements of a quasiquoted vector literal `#(...)` to validate depth-0 unquote holes.
+func xaeSmvWalkQqVec(v any, i int64, n int64, depth int64, ctx any) any {
+	if (i >= n) {
+		return true
+	} else {
+		xaeSmvWalkQq(alAt(v, i), depth, ctx)
+		return xaeSmvWalkQqVec(v, alWrap((i + 1)), n, depth, ctx)
+	}
+}
+
+// Walks the depth-0 unquote holes of a quasiquote template (lists and vector literals; the template itself is data).
 func xaeSmvWalkQq(e any, depth int64, ctx any) any {
-	if (!pairp(e)) {
+	if vecp(e) {
+		return xaeSmvWalkQqVec(e, 0, alLen(e), depth, ctx)
+	} else if (!pairp(e)) {
 		return true
 	} else if (symbolp(alHead(e)) &&
 		pairp(alTail(e)) &&

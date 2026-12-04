@@ -2109,17 +2109,20 @@
     (let ((r1 (xae-match-pat (car pats) val lenv genv)))
       (if r1 r1 (xae-match-or-pats (cdr pats) val lenv genv)))))
 
-;; Looks up a struct or ADT variant descriptor in the registry with case-insensitive symbol fallback.
+;; Looks up a struct descriptor in the registry with case-insensitive symbol fallback.
 (def xae-struct-lookup (s (smap xae-sym-map))
   (or (get smap s)
       (if (symbolp s) (get smap (sym (string-downcase (str s)))) nil)))
 
-;; Tests whether a symbol names a registered ADT variant (identified by an integer variant tag).
+;; Looks up an ADT variant descriptor (vtag . arity) in the registry under its dedicated __dvar: namespace.
+(def xae-dvar-lookup (s (smap xae-sym-map))
+  (if (symbolp s)
+    (get smap (sym (cat "__dvar:" (string-downcase (str s)))))
+    nil))
+
+;; Tests whether a symbol names a registered ADT variant (stored under __dvar: so structs and variants never collide).
 (def xae-is-adt-variant-sym-p (s (smap xae-sym-map)) -> bool
-  (if (not (symbolp s))
-    nil
-    (let ((st (xae-struct-lookup s smap)))
-      (and (not (null st)) (numberp (car st))))))
+  (not (null (xae-dvar-lookup s smap))))
 
 ;; Determines whether a match form targets an ADT so exhaustiveness, wildcard, and t/else rules match AOT.
 (def xae-is-adt-match-p (cls (smap xae-sym-map)) -> bool
@@ -2164,8 +2167,8 @@
        ((eq pat 'nil) (if (null val) (cons t lenv) nil))
        ((eq pat 't) (if (eq val t) (cons t lenv) nil))
        (t
-        (let ((st (xae-struct-lookup pat (xae-genv-structs genv))))
-          (if (and (not (null st)) (numberp (car st)))
+        (let ((st (xae-dvar-lookup pat (xae-genv-structs genv))))
+          (if (not (null st))
             (let ((vtag (car st))
                   (nf (cdr st)))
               (cond
@@ -2211,7 +2214,8 @@
          ((eq hd 'or)
           (xae-match-or-pats pargs val lenv genv))
          (t
-          (let ((st (xae-struct-lookup hd (xae-genv-structs genv))))
+          (let* ((smap (xae-genv-structs genv))
+                 (st (or (xae-dvar-lookup hd smap) (xae-struct-lookup hd smap))))
             (if (null st)
               (xae-raise (cat "match: unknown pattern head: " (str hd)))
               (let ((tag (car st))
@@ -2269,9 +2273,9 @@
     ((symbolp pat)
      (if (or (eq pat '_) (eq pat 'nil) (eq pat 't))
        seen
-       (let ((st (xae-struct-lookup pat (xae-genv-structs genv))))
+       (let ((st (xae-dvar-lookup pat (xae-genv-structs genv))))
          (cond
-           ((and (not (null st)) (numberp (car st))) seen)
+           ((not (null st)) seen)
            ((has seen pat)
             (xae-raise (cat "Match error: duplicate pattern variable " (str pat))))
            (t (put seen pat t))))))
@@ -2294,8 +2298,8 @@
     ((symbolp pat)
      (if (or (eq pat '_) (eq pat 'nil) (eq pat 't))
        acc
-       (let ((st (xae-struct-lookup pat (xae-genv-structs genv))))
-         (if (and (not (null st)) (numberp (car st))) acc (put acc pat t)))))
+       (let ((st (xae-dvar-lookup pat (xae-genv-structs genv))))
+         (if (not (null st)) acc (put acc pat t)))))
     ((or (not (pairp pat)) (not (symbolp (car pat)))) acc)
     ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) acc)
     ((eq (car pat) 'or)
@@ -2521,18 +2525,18 @@
       base
       (xae-raise "Uniqueness annotation ! only supported on vec/map/i64-vec/f64-vec/f32-vec/i32-vec/u8-vec"))))
 
-;; Validates every type expression element in a proper type argument list with the given allow-bang policy.
+;; Validates every type expression element in a proper type argument list with the given allow-bang policy (disallowing (values ...)).
 (def xae-validate-type-expr-list (xs allow-bang)
   (cond
     ((null xs) t)
     ((pairp xs)
      (progn
-       (xae-validate-type-expr-bangs-in (car xs) allow-bang)
+       (xae-validate-type-expr-bangs-in (car xs) allow-bang nil)
        (xae-validate-type-expr-list (cdr xs) allow-bang)))
     (t (xae-raise "Type error: malformed type argument list"))))
 
-;; Validates !-uniqueness annotations (disallowing nested !), container arities, and non-type/reserved/wildcard args inside type expressions.
-(def xae-validate-type-expr-bangs-in (texpr allow-bang)
+;; Validates !-uniqueness annotations (disallowing nested !), return-only (values ...), container arities, and non-type/reserved/wildcard args.
+(def xae-validate-type-expr-bangs-in (texpr allow-bang allow-val)
   (cond
     ((null texpr)
      (if allow-bang t (xae-raise "Type error: invalid type argument nil")))
@@ -2579,9 +2583,16 @@
             (if (not (fx= n 2))
               (xae-raise (cat "Type error: " s " expects 2 type arguments"))
               (xae-validate-type-expr-list args nil)))
-           ((or (equal s "values") (equal s "tuple"))
+           ((equal s "values")
+            (cond
+              ((not allow-val)
+               (xae-raise (cat "Type error: (values ...) is only allowed as a return type, got " (xae-format-sexp texpr))))
+              ((fx< n 1)
+               (xae-raise "Type error: values expects at least 1 type argument"))
+              (t (xae-validate-type-expr-list args nil))))
+           ((equal s "tuple")
             (if (fx< n 1)
-              (xae-raise (cat "Type error: " s " expects at least 1 type argument"))
+              (xae-raise "Type error: tuple expects at least 1 type argument")
               (xae-validate-type-expr-list args nil)))
            ((equal s "struct")
             (if (or (not (fx= n 1)) (not (symbolp (car args))) (null (car args)))
@@ -2593,7 +2604,7 @@
               (xae-raise (cat "Type error: invalid " s " type specifier"))
               (progn
                 (xae-validate-type-expr-list (car args) nil)
-                (xae-validate-type-expr-bangs-in (cadr args) nil)
+                (xae-validate-type-expr-bangs-in (cadr args) nil t)
                 (if (fx= n 3)
                   (xae-validate-fn-eff-shape (nth 2 args))
                   t))))
@@ -2605,9 +2616,9 @@
        (xae-raise (cat "Type error: invalid type expression " (xae-format-sexp texpr)))
        (xae-raise (cat "Type error: invalid type argument " (xae-format-sexp texpr)))))))
 
-;; Top-level entry validating !-uniqueness annotations and container type arguments inside a type expression.
+;; Top-level entry validating !-uniqueness annotations, non-return (values ...) bans, and container type arguments.
 (def xae-validate-type-expr-bangs (texpr)
-  (xae-validate-type-expr-bangs-in texpr t))
+  (xae-validate-type-expr-bangs-in texpr t nil))
 
 ;; Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future).
 (def xae-builtin-type-ctor-p (s)
@@ -2813,18 +2824,18 @@
     done
     (xae-alias-check-all (cdr names) (xae-alias-check-dfs (car names) (map) done smap) smap)))
 
-;; Validates every element of a type argument list against declared types, arities, and in-scope type/effect parameters.
+;; Validates every element of a type argument list against declared types, arities, and in-scope type/effect parameters (forbidding nested (values ...)).
 (def xae-validate-type-list (xs smap tpset effset intarg)
   (cond
     ((null xs) t)
     ((pairp xs)
      (progn
-       (xae-validate-type-expr (car xs) smap tpset effset intarg)
+       (xae-validate-type-expr (car xs) smap tpset effset intarg nil)
        (xae-validate-type-list (cdr xs) smap tpset effset intarg)))
     (t (xae-raise "Type error: malformed type argument list"))))
 
-;; Strictly validates a surface type expression: !-uniqueness, builtin/user/alias arities, fn/eff types, and scoped type params.
-(def xae-validate-type-expr (texpr smap tpset effset intarg)
+;; Strictly validates a surface type expression: !-uniqueness, return-only (values ...), builtin/user/alias arities, fn/eff types, and scoped type params.
+(def xae-validate-type-expr (texpr smap tpset effset intarg allow-val)
   (cond
     ((null texpr)
      (if intarg
@@ -2867,7 +2878,7 @@
            ((and isb (equal s "vec"))
             (if (not (fx= n 1))
               (xae-raise "Type error: !vec expects 1 type argument")
-              (xae-validate-type-expr (car args) smap tpset effset t)))
+              (xae-validate-type-expr (car args) smap tpset effset t nil)))
            ((and isb (equal s "map"))
             (if (not (fx= n 2))
               (xae-raise "Type error: !map expects 2 type arguments")
@@ -2877,14 +2888,21 @@
            ((or (equal s "vec") (equal s "list") (equal s "pvec") (equal s "?") (equal s "future"))
             (if (not (fx= n 1))
               (xae-raise (cat "Type error: " s " expects 1 type argument"))
-              (xae-validate-type-expr (car args) smap tpset effset t)))
+              (xae-validate-type-expr (car args) smap tpset effset t nil)))
            ((or (equal s "map") (equal s "pair"))
             (if (not (fx= n 2))
               (xae-raise (cat "Type error: " s " expects 2 type arguments"))
               (xae-validate-type-list args smap tpset effset t)))
-           ((or (equal s "values") (equal s "tuple"))
+           ((equal s "values")
+            (cond
+              ((not allow-val)
+               (xae-raise (cat "Type error: (values ...) is only allowed as a return type, got " (xae-format-sexp texpr))))
+              ((fx< n 1)
+               (xae-raise "Type error: values expects at least 1 type argument"))
+              (t (xae-validate-type-list args smap tpset effset t))))
+           ((equal s "tuple")
             (if (fx< n 1)
-              (xae-raise (cat "Type error: " s " expects at least 1 type argument"))
+              (xae-raise "Type error: tuple expects at least 1 type argument")
               (xae-validate-type-list args smap tpset effset t)))
            ((equal s "struct")
             (if (or (not (fx= n 1)) (not (symbolp (car args))) (null (car args)))
@@ -2896,7 +2914,7 @@
               (xae-raise (cat "Type error: invalid " s " type specifier"))
               (progn
                 (xae-validate-type-list (car args) smap tpset effset t)
-                (xae-validate-type-expr (cadr args) smap tpset effset t)
+                (xae-validate-type-expr (cadr args) smap tpset effset t t)
                 (if (fx= n 3)
                   (xae-validate-fn-eff (nth 2 args) effset)
                   t))))
@@ -3015,19 +3033,36 @@
   (bind (et _sz _rem) (xae-expand-type-in texpr smap tpset submap visiting 4096)
     et))
 
-;; Validates a surface type expression, expands all type aliases, and re-validates the expanded target type.
-(def xae-validate-and-expand-type (texpr smap tpset effset)
+;; Validates a surface type expression, expands all type aliases, and re-validates the expanded target type with `allow-val`.
+(def xae-validate-and-expand-type-opts (texpr smap tpset effset allow-val)
   (progn
-    (xae-validate-type-expr texpr smap tpset effset nil)
+    (xae-validate-type-expr texpr smap tpset effset nil allow-val)
     (let ((et (xae-expand-type texpr smap tpset (map) (map))))
-      (xae-validate-type-expr et smap tpset effset nil)
+      (xae-validate-type-expr et smap tpset effset nil allow-val)
       et)))
 
-;; Validates and expands a lambda/bind type annotation while rejecting top-level ! uniqueness annotations (directly or via alias).
+;; Validates and expands a non-return surface type expression (forbidding top-level or nested `(values ...)`).
+(def xae-validate-and-expand-type (texpr smap tpset effset)
+  (xae-validate-and-expand-type-opts texpr smap tpset effset nil))
+
+;; Validates and expands a return-position or type-alias RHS type expression (allowing top-level `(values ...)`).
+(def xae-validate-and-expand-ret-type (texpr smap tpset effset)
+  (xae-validate-and-expand-type-opts texpr smap tpset effset t))
+
+;; Validates and expands a lambda/bind parameter type annotation while rejecting top-level ! uniqueness and `(values ...)`.
 (def xae-validate-type-nobang (texpr smap tpset effset)
   (if (xae-type-has-top-bang-p texpr)
     (xae-raise "Type error: uniqueness annotation ! is not supported in lambda/bind")
     (let ((et (xae-validate-and-expand-type texpr smap tpset effset)))
+      (if (xae-type-has-top-bang-p et)
+        (xae-raise "Type error: uniqueness annotation ! is not supported in lambda/bind")
+        et))))
+
+;; Validates and expands a lambda return type annotation (allowing `(values ...)`, rejecting top-level ! uniqueness).
+(def xae-validate-ret-type-nobang (texpr smap tpset effset)
+  (if (xae-type-has-top-bang-p texpr)
+    (xae-raise "Type error: uniqueness annotation ! is not supported in lambda/bind")
+    (let ((et (xae-validate-and-expand-ret-type texpr smap tpset effset)))
       (if (xae-type-has-top-bang-p et)
         (xae-raise "Type error: uniqueness annotation ! is not supported in lambda/bind")
         et))))
@@ -3155,7 +3190,7 @@
                  (if has-ret
                    (if (and (pairp (cdr after)) (pairp (cddr after)))
                      (progn
-                       (xae-validate-type-nobang (cadr after) smap tpset effset)
+                       (xae-validate-ret-type-nobang (cadr after) smap tpset effset)
                        (xae-check-ret-values-arity (cadr after) smap tpset)
                        (xae-validate-exprs-types (cddr after) smap tpset effset))
                      (xae-raise "lambda -> requires return type and body"))
@@ -4088,7 +4123,7 @@
          (let* ((vsym-raw (if (symbolp v) v (car v)))
                 (vlow (string-downcase (str vsym-raw)))
                 (vsym (sym vlow)))
-           (if (or (has seen vlow) (not (null (get smap vsym))))
+           (if (or (has seen vlow) (not (null (get smap (sym (cat "__dvar:" vlow))))))
              (xae-raise (cat "Data error: duplicate variant name " vlow))
              (let* ((raw-fields (if (pairp v) (cdr v) nil))
                     (fields (xae-strip-param-types raw-fields "data" smap tpset)))
@@ -4111,7 +4146,7 @@
            (vpredsym (sym (cat vlow "-p")))
            (_rv (xae-chk-reserved-name vsym))
            (_rp (xae-chk-reserved-name vpredsym))
-           (g1 (xae-genv-with-structs genv (put (xae-genv-structs genv) vsym (cons vtag nf))))
+           (g1 (xae-genv-with-structs genv (put (xae-genv-structs genv) (sym (cat "__dvar:" vlow)) (cons vtag nf))))
            (g2 (xae-env-define-global vsym
                  (xae-make-clo-t fields (list (cons '__xae_b_vec (cons vtag fields))) nil g1 vlow nil nil nil
                    (xae-opt-pts fpts) nil)
@@ -4195,7 +4230,7 @@
          (let* ((smap1 (put (put smap (sym (cat "__typ_decl:" aname)) ntparams)
                             (sym (cat "__typ_alias:" aname)) (vec tparams rhs)))
                 (_cyc (xae-alias-check-dfs aname (map) (map) smap1))
-                (_val (xae-validate-and-expand-type rhs smap1 (xae-tparam-set tparams (map)) (map))))
+                (_val (xae-validate-and-expand-ret-type rhs smap1 (xae-tparam-set tparams (map)) (map))))
            (values nil (xae-genv-with-structs genv smap1))))))))
 
 ;; Parses recv-match clauses and optional trailing ((:after ms) body...) timeout arm.
@@ -4659,7 +4694,7 @@
                           (cadr after)
                           (xae-raise "lambda -> requires return type and body"))
                         nil))
-              (_rchk (if has-ret (xae-validate-type-nobang rawret smap tpset effset) t))
+              (_rchk (if has-ret (xae-validate-ret-type-nobang rawret smap tpset effset) t))
               (_mvchk (if has-ret (xae-check-ret-values-arity rawret smap tpset) t))
               (body (if has-ret (cddr after) after))
               (ptypes (xae-opt-pts (xae-params-ptypes (car args) tpset smap)))
@@ -4732,7 +4767,7 @@
               (rpair (if has-ret
                        (xae-split-ret-refinement rawret smap tpset)
                        (cons nil nil)))
-              (_retchk (if has-ret (xae-validate-and-expand-type (car rpair) smap tpset effset) t))
+              (_retchk (if has-ret (xae-validate-and-expand-ret-type (car rpair) smap tpset effset) t))
               (rpred (cdr rpair))
               (after1 (if has-ret (cddr after) after))
               (rem (xae-split-defun-cap after1 effset))
@@ -6123,7 +6158,8 @@
       (xae-raise "make-pid expects node and local ids in 0..4294967295")
       (make-pid nid lid))))
 
-;; Builtin handler for send enforcing pure payload immutability and connected-peer checks for remote nodes.
+;; Builtin handler for send enforcing pure payload immutability and connected-peer checks for remote nodes. Node 0 is
+;; the runtime's local alias (pids minted before node-listen keep it), so it never needs a connected peer.
 (def xae-b-send (args genv) !actors
   (xae-arity2 args "send")
   (let ((pid (xae-expect-pid (car args) "send"))
@@ -6133,6 +6169,7 @@
       (let ((tnid (xae-pid-node-id pid))
             (lnid (xae-pid-node-id (self))))
         (if (and (not (= tnid lnid))
+                 (not (= tnid 0))
                  (not (has (xae-genv-peers genv) tnid)))
           (xae-raise (cat "send: remote node " (str tnid) " is not connected"))
           nil))
@@ -8516,7 +8553,7 @@
     t
     (let ((arec (xae-lookup-alias (car al-names) smap)))
       (if (not (null arec))
-        (xae-validate-and-expand-type (at arec 1) smap (xae-tparam-set (at arec 0) (map)) (map))
+        (xae-validate-and-expand-ret-type (at arec 1) smap (xae-tparam-set (at arec 0) (map)) (map))
         t)
       (xae-prescan-validate-aliases (cdr al-names) smap))))
 
@@ -11249,6 +11286,37 @@
         nil))
     nil))
 
+;; Checks the subpatterns of a validated ADT match arm (variant heads are already validated against the ADT, not structs).
+(def xae-smv-adt-pat-chk (pat tbl)
+  (cond
+    ((not (pairp pat)) t)
+    ((not (symbolp (car pat))) (xae-raise "match: invalid pattern"))
+    ((equal (string-downcase (str (car pat))) "or")
+     (xae-smv-adt-pat-chk-list (cdr pat) tbl))
+    (t (xae-smv-pt-chk-list (cdr pat) t tbl))))
+
+;; Applies xae-smv-adt-pat-chk to every disjunct of a top-level ADT `or` pattern.
+(def xae-smv-adt-pat-chk-list (pats tbl)
+  (if (pairp pats)
+    (progn
+      (xae-smv-adt-pat-chk (car pats) tbl)
+      (xae-smv-adt-pat-chk-list (cdr pats) tbl))
+    t))
+
+;; Lowers a single ADT match arm: distributes variable-binding `or` subpatterns then checks each variant's field subpatterns.
+(def xae-smv-adt-arm-chk (pat tbl)
+  (if (xae-smv-has-or-vars (list pat) t tbl)
+    (xae-smv-adt-pat-chk-list (reverse (xae-smv-dist-ors (list pat) nil 0)) tbl)
+    (xae-smv-adt-pat-chk pat tbl)))
+
+;; Lowers the validated arms of an ADT match in the compiler's last-first order without letting same-name structs shadow variants.
+(def xae-smv-adt-arms-chk (rscls tbl)
+  (if (null rscls)
+    t
+    (progn
+      (xae-smv-adt-arm-chk (at (car rscls) 0) tbl)
+      (xae-smv-adt-arms-chk (cdr rscls) tbl))))
+
 ;; Mirrors the checks of xa-mac-expand-match for one `match` (ctx #(table fn-tparams scoped-typed-params)): clause
 ;; shapes, binder rules, ADT arm validation and exhaustiveness (when no unguarded wildcard arm), then pattern lowering.
 (def xae-smv-match (scrut cls ctx)
@@ -11266,7 +11334,7 @@
                    t
                    (xae-smv-check-exhaust (at drec 1) (at vr 0) tname scls
                      (xae-smv-scrut-targs scrut tname (at ctx 2)) drec tbl (at ctx 1)))))
-        (xae-smv-arms-chk (reverse scls) t tbl)))))
+        (xae-smv-adt-arms-chk (reverse scls) tbl)))))
 
 ;; Mirrors xa-mac-parse-recv-raw: #(clauses has-after after-spec) of a recv-match (clauses #(pat hasg guard body),
 ;; after-spec (timeout-expr . body)), raising its syntax errors.
@@ -11304,12 +11372,11 @@
     (let ((hit (xae-smv-detect-pat (list (at (car pcls) 0)) tbl)))
       (if (null hit) (xae-smv-detect-recv (cdr pcls) tbl) hit))))
 
-;; Mirrors xa-mac-has-any-adt-p as the compiler applies it to recv-match's encoded clauses, whose head is the list
-;; (pattern has-guard): only a top-level variant symbol is found there.
+;; Mirrors xa-mac-has-any-adt-recv: checks whether any parsed recv-match clause mentions an ADT variant at any depth.
 (def xae-smv-any-adt-recv (pcls tbl)
   (cond
     ((null pcls) nil)
-    ((xae-smv-any-adt-pat (list (list (at (car pcls) 0) (at (car pcls) 1))) tbl) t)
+    ((xae-smv-any-adt-pat (list (at (car pcls) 0)) tbl) t)
     (t (xae-smv-any-adt-recv (cdr pcls) tbl))))
 
 ;; Mirrors the per-clause checks of xa-mac-expand-recv-match from the last clause: binder rules, then pattern lowering
@@ -11434,9 +11501,18 @@
       (xae-smv-walk-bnd-inits (cdr bnds) ctx))
     t))
 
-;; Walks the depth-0 unquote holes of a quasiquote template (the template itself is data).
+;; Walks elements of a quasiquoted vector literal `#(...)` to validate depth-0 unquote holes.
+(def xae-smv-walk-qq-vec (v (i i64) (n i64) (depth i64) ctx)
+  (if (fx>= i n)
+    t
+    (progn
+      (xae-smv-walk-qq (at v i) depth ctx)
+      (xae-smv-walk-qq-vec v (fx+ i 1) n depth ctx))))
+
+;; Walks the depth-0 unquote holes of a quasiquote template (lists and vector literals; the template itself is data).
 (def xae-smv-walk-qq (e (depth i64) ctx)
   (cond
+    ((vecp e) (xae-smv-walk-qq-vec e 0 (len e) depth ctx))
     ((not (pairp e)) t)
     ((and (symbolp (car e)) (pairp (cdr e)) (null (cddr e))
           (or (equal (string-downcase (str (car e))) "unquote") (equal (string-downcase (str (car e))) "unquote-splicing")))

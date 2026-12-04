@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 805 fns, 0 structs | 97 effectful]
+// [Alien pure view (ts) | 816 fns, 0 structs | 97 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3333,7 +3333,7 @@ export function xaXaoMkEtaParams(idx: unknown, n: unknown, acc: unknown): unknow
   }
 }
 
-/** Returns a parallel boolean mask marking parameter slots typed as effect-polymorphic `(fn ... !e)`, or `nil` if none. */
+/** Returns a parallel boolean mask marking parameter slots typed as effectful or effect-polymorphic `(fn ... !cap/!e)`, or `nil` if none. */
 export function xaXaoEffpolyParamMask(rawps: unknown, anyp: unknown, acc: unknown): unknown {
   if ((rawps === null)) {
     if (al_truthy(anyp)) {
@@ -3343,7 +3343,10 @@ export function xaXaoEffpolyParamMask(rawps: unknown, anyp: unknown, acc: unknow
     }
   } else {
     const ef = xaFncapRawtFnEff(head(rawps));
-    const isep = (al_bool((!(ef === null))) && al_bool((!(tail(ef) === null))));
+    const isep = (
+      al_bool((!(ef === null))) &&
+      (al_bool((nth(1n, ef) > 0n)) || al_bool((!(nth(2n, ef) === null))))
+    );
     return xaXaoEffpolyParamMask(tail(rawps), (al_truthy(anyp) ? anyp : isep), cons(isep, acc));
   }
 }
@@ -3370,10 +3373,18 @@ export function xaXaoEffFnArity(arg: unknown, shad: unknown, funs: unknown, glob
     return -1n;
   } else {
     const nm = String(arg);
-    if (al_truthy(xaSbHasP(nm, shad))) {
+    const low = stringDowncase(nm);
+    if ((al_truthy(xaSbHasP(nm, shad)) || al_truthy(xaSbHasP(low, shad)))) {
       return -1n;
     } else {
-      const frec = xaSbGetVal(nm, funs);
+      const frec = (() => {
+        const h = xaSbGetVal(nm, funs);
+        if ((h === null)) {
+          return xaSbGetVal(low, funs);
+        } else {
+          return h;
+        }
+      })();
       if (((frec === null) || (numberp(nth(1n, frec)) === null) || (nth(1n, frec) < 0n))) {
         return -1n;
       } else if ((xaXaoFnCapMask(nm, globs) > 0n)) {
@@ -3385,23 +3396,58 @@ export function xaXaoEffFnArity(arg: unknown, shad: unknown, funs: unknown, glob
   }
 }
 
-/** Wraps any direct effectful function symbol in an effect-polymorphic argument slot with a local eta-lambda so XAO emits `xfn:` instead of `xclo:`. */
+/** Builds a local eta-lambda `(lambda (__xa_ep0 ...) (fn __xa_ep0 ...))` for an eligible effectful function symbol, else returns `arg`. */
+export function xaXaoEtaWrapFn(arg: unknown, shad: unknown, funs: unknown, globs: unknown): unknown {
+  const ar = xaXaoEffFnArity(arg, shad, funs, globs);
+  if ((ar >= 0n)) {
+    const ps = xaXaoMkEtaParams(0n, ar, null);
+    return [sym("lambda"), ps, cons(arg, ps)];
+  } else {
+    return arg;
+  }
+}
+
+/** Wraps any direct effectful function symbol in an effect-typed or effect-polymorphic argument slot with a local eta-lambda so XAO emits `xfn:` instead of `xclo:`. */
 export function xaXaoEtaWrapCallArgs(args: unknown, epmask: unknown, shad: unknown, funs: unknown, globs: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return reverse(acc);
   } else {
     const a = head(args);
     const isep = (pairp(epmask) ? head(epmask) : null);
-    const ar = (al_truthy(isep) ? xaXaoEffFnArity(a, shad, funs, globs) : -1n);
-    const na = (
-      (ar >= 0n)
-        ? (() => {
-          const ps = xaXaoMkEtaParams(0n, ar, null);
-          return [sym("lambda"), ps, cons(a, ps)];
-        })()
-        : a
-    );
+    const na = (al_truthy(isep) ? xaXaoEtaWrapFn(a, shad, funs, globs) : a);
     return xaXaoEtaWrapCallArgs(tail(args), (pairp(epmask) ? tail(epmask) : null), shad, funs, globs, cons(na, acc));
+  }
+}
+
+/** Wraps only the leading `npos` positional arguments of an `apply` call (leaving the trailing list argument untouched). */
+export function xaXaoEtaWrapApplyArgs(args: unknown, npos: unknown, epmask: unknown, shad: unknown, funs: unknown, globs: unknown, acc: unknown): unknown {
+  if (((args === null) || (npos <= 0n))) {
+    return xaRevPrepend(acc, args);
+  } else {
+    const a = head(args);
+    const isep = (pairp(epmask) ? head(epmask) : null);
+    const na = (al_truthy(isep) ? xaXaoEtaWrapFn(a, shad, funs, globs) : a);
+    return xaXaoEtaWrapApplyArgs(tail(args), (npos - 1n), (pairp(epmask) ? tail(epmask) : null), shad, funs, globs, cons(na, acc));
+  }
+}
+
+/** Looks up the effect-parameter boolean mask for an unshadowed callee `cname` when `nargs` matches (or is <= arity for `apply`). */
+export function xaXaoCalleeEffMask(cname: unknown, nargs: unknown, isApply: unknown, shad: unknown, stypes: unknown): unknown {
+  const low = stringDowncase(cname);
+  if ((al_truthy(xaSbHasP(cname, shad)) || al_truthy(xaSbHasP(low, shad)) || (stypes === null))) {
+    return null;
+  } else {
+    const gh = xaSbGetVal((" ?gfn:" + low), stypes);
+    if (((!(gh === null)) &&
+      al_truthy((
+        al_truthy(isApply)
+          ? al_bool((nargs <= xaListLen(head(gh))))
+          : al_equal(nargs, xaListLen(head(gh)))
+      )))) {
+      return xaXaoEffpolyParamMask(head(gh), null, null);
+    } else {
+      return null;
+    }
   }
 }
 
@@ -3488,21 +3534,45 @@ export function xaXaoEtaEval(expr: unknown, shad: unknown, funs: unknown, globs:
           return xaXaoEtaEval(head(args), shad, funs, globs, stypes, cons([6n, hd, shad, tail(args)], kstk));
         }
       } else {
-        const epmask = (
-          (al_truthy(xaSbHasP(hn, shad)) ||
-            (stypes === null) ||
-            (xaSbGetVal((" ?fneffdecl:" + hn), stypes) === null))
-            ? null
-            : (() => {
-              const gh = xaSbGetVal((" ?gfn:" + hn), stypes);
-              if (((!(gh === null)) && al_equal(xaListLen(args), xaListLen(head(gh))))) {
-                return xaXaoEffpolyParamMask(head(gh), null, null);
-              } else {
-                return null;
-              }
-            })()
-        );
-        const args1 = ((epmask === null) ? args : xaXaoEtaWrapCallArgs(args, epmask, shad, funs, globs, null));
+        const lowhn = stringDowncase(hn);
+        const args1 = (((al_equal(lowhn, "funcall") || al_equal(lowhn, "__xa_b_funcall")) &&
+          (xaSbHasP(hn, shad) === null) &&
+          (xaSbHasP(lowhn, shad) === null) &&
+          pairp(args) &&
+          symbolp(head(args)) &&
+          (!(head(args) === null))) ? (() => {
+          const callee = head(args);
+          const cargs = tail(args);
+          const epmask = xaXaoCalleeEffMask(String(callee), xaListLen(cargs), null, shad, stypes);
+          const wcallee = xaXaoEtaWrapFn(callee, shad, funs, globs);
+          const wcargs = ((epmask === null) ? cargs : xaXaoEtaWrapCallArgs(cargs, epmask, shad, funs, globs, null));
+          return cons(wcallee, wcargs);
+        })() : (((al_equal(lowhn, "apply") || al_equal(lowhn, "__xa_b_apply")) &&
+          (xaSbHasP(hn, shad) === null) &&
+          (xaSbHasP(lowhn, shad) === null) &&
+          pairp(args) &&
+          pairp(tail(args)) &&
+          symbolp(head(args)) &&
+          (!(head(args) === null))) ? (() => {
+          const callee = head(args);
+          const cargs = tail(args);
+          const npos = (xaListLen(cargs) - 1n);
+          const epmask = ((npos > 0n) ? xaXaoCalleeEffMask(String(callee), npos, true, shad, stypes) : null);
+          const wcallee = xaXaoEtaWrapFn(callee, shad, funs, globs);
+          const wcargs = (
+            (epmask === null)
+              ? cargs
+              : xaXaoEtaWrapApplyArgs(cargs, npos, epmask, shad, funs, globs, null)
+          );
+          return cons(wcallee, wcargs);
+        })() : (() => {
+          const epmask = xaXaoCalleeEffMask(hn, xaListLen(args), null, shad, stypes);
+          if ((epmask === null)) {
+            return args;
+          } else {
+            return xaXaoEtaWrapCallArgs(args, epmask, shad, funs, globs, null);
+          }
+        })()));
         if ((args1 === null)) {
           return xaXaoEtaCont(expr, funs, globs, stypes, kstk);
         } else {
@@ -3833,7 +3903,10 @@ export function xaXaoChkIfitems(xs: unknown): unknown {
                             ? true
                             : al_or(
                               (al_equal(mh, "__xa_data_base") ? xaXaoDbasePinOkP(m) : null),
-                              () => (al_equal(mh, "__xa_type_meta") ? xaTaValidMetaP(m) : null)
+                              () => al_or(
+                                (al_equal(mh, "__xa_type_meta") ? xaTaValidMetaP(m) : null),
+                                () => (al_equal(mh, "__xa_mod_meta") ? xaModValidMetaP(m) : null)
+                              )
                             )
                         )
                     );
@@ -4085,6 +4158,7 @@ export function xaXaoOptHooksA64(localSet: unknown, force_2: unknown): unknown {
 export function xaCompileXaoA64CoreFmt(forms0: unknown, objid: unknown, extalist: unknown, forcehooks: unknown, ifitems: unknown, xao7P: unknown): unknown {
   const ifm = xaXifPickItemMetas(ifitems, null);
   const mforms = xaExpandProgramIf(forms0, ifm);
+  const privmap = (al_truthy(xaModHasFormsP(forms0)) ? tail(xaModUnitIface(forms0, ifm)) : null);
   const _pchk = xaCheckPureSyntax(mforms);
   const noTc = xaCliNoTypecheckP();
   const strictTc = (al_equal(objid, "std_") ? null : xaCliStrictTypesP());
@@ -4096,7 +4170,7 @@ export function xaCompileXaoA64CoreFmt(forms0: unknown, objid: unknown, extalist
   );
   const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
-  const mod1a = xaXifScanUnit(mforms, objid, ifitems, ifm, mod0e);
+  const mod1a = xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e);
   const mod1 = (
     (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null))
       ? mod1a
@@ -4474,6 +4548,7 @@ export function xaAirXaoX64CompilePar(funcs: unknown, modData: unknown, fnLblMap
 export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extalist: unknown, forcehooks: unknown, ifitems: unknown, xao7P: unknown): unknown {
   const ifm = xaXifPickItemMetas(ifitems, null);
   const mforms = xaExpandProgramIf(forms0, ifm);
+  const privmap = (al_truthy(xaModHasFormsP(forms0)) ? tail(xaModUnitIface(forms0, ifm)) : null);
   const _pchk = xaCheckPureSyntax(mforms);
   const noTc = xaCliNoTypecheckP();
   const strictTc = (al_equal(objid, "std_") ? null : xaCliStrictTypesP());
@@ -4485,7 +4560,7 @@ export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extal
   );
   const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
-  const mod1a = xaXifScanUnit(mforms, objid, ifitems, ifm, mod0e);
+  const mod1a = xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e);
   const mod1 = (
     (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null))
       ? mod1a
@@ -5014,7 +5089,9 @@ export function xaXifMetaTriggers(metas: unknown, acc: unknown): unknown {
     return acc;
   } else {
     const m = head(metas);
-    if (al_equal(head(m), sym("__xa_data_meta"))) {
+    if ((al_equal(head(m), sym("__xa_mod_meta")) || al_equal(head(m), sym("__xa_data_base")))) {
+      return xaXifMetaTriggers(tail(metas), acc);
+    } else if (al_equal(head(m), sym("__xa_data_meta"))) {
       return xaXifMetaTriggers(tail(metas), xaXifVariantNames(nth(3n, m), cons(stringDowncase(String(nth(1n, m))), acc)));
     } else {
       return xaXifMetaTriggers(tail(metas), cons(stringDowncase(String(nth(1n, m))), acc));
@@ -5165,6 +5242,37 @@ export function xaXifExpandModForms(forms0: unknown, ifm: unknown, partial: unkn
   return xaExpandModulesIfOpt(xaXifStripForms(forms0, null), ifm, partial);
 }
 
+/** Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set. */
+export function xaXifCollectTypeSyms(stk: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      return xaXifCollectTypeSyms(rem, ((x === null) ? acc : xaAvlPut(stringDowncase(String(x)), true, acc)));
+    } else if (pairp(x)) {
+      return xaXifCollectTypeSyms(cons(head(x), cons(tail(x), rem)), acc);
+    } else {
+      return xaXifCollectTypeSyms(rem, acc);
+    }
+  }
+}
+
+/** Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable. */
+export function xaXifUdefsSigTypes(defs: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return acc;
+  } else {
+    const f = head(defs);
+    if (al_truthy(xaXifDefShapeOkP(f))) {
+      return xaXifUdefsSigTypes(tail(defs), xaXifCollectTypeSyms(xaXifStubRawTypes(f), acc));
+    } else {
+      return xaXifUdefsSigTypes(tail(defs), acc);
+    }
+  }
+}
+
 /**
  * Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
  * and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
@@ -5174,6 +5282,9 @@ export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, par
   const hasMac = xaUmacHasDefmacroP(forms0);
   const hasMod = (al_truthy(hasMac) ? null : xaModHasFormsP(forms0));
   const mforms0 = (al_truthy(hasMac) ? xaExpandProgramIf(forms0, ifm) : (al_truthy(hasMod) ? xaXifExpandModForms(forms0, ifm, partial) : forms0));
+  const uif = (al_truthy(xaModHasFormsP(forms0)) ? xaModUnitIface(forms0, ifm) : cons(null, null));
+  const modMetas = head(uif);
+  const privmap = tail(uif);
   const tares = xaTaXifExpandIf(mforms0, ifm);
   const mforms = head(tares);
   const tmetas = tail(tares);
@@ -5185,16 +5296,22 @@ export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, par
   const stbl = xaMacCollectBodies(sd, xaMacCollectHdrs(sd, seed, alltp));
   const exp = xaMacExpandTopLoop(sd, stbl, cons(1n, null), null);
   const sdmetas = xaXifPick(exp, ["__xa_struct_meta", "__xa_data_meta"], null);
-  const metas = xaAppendFast(tmetas, sdmetas);
   const mod1 = xaScanPreMetas(sdmetas, xaCmodNew());
   const tt = xaCmodTyptbl(mod1);
   const stypes = ((tt === null) ? null : head(tail(tt)));
-  const gdefs = xaXifPick(exp, ["defun"], null);
-  const _rsv = xaXaoChkReservedDefs(xaAppendFast(mforms, gdefs));
+  const gdefs0 = xaXifPick(exp, ["defun"], null);
+  const _rsv = xaXaoChkReservedDefs(xaAppendFast(mforms, gdefs0));
+  const gpub = xaModFilterPubDefs(gdefs0, privmap, null, null);
+  const gdefs = head(gpub);
+  const gpubSet = tail(gpub);
+  const gpubKeys = ((privmap === null) ? null : xaAvlKeysStk([gpubSet], null));
   const udefs = xaXifPick(mforms, ["def", "defun"], null);
+  const sigTypes = ((privmap === null) ? null : xaXifUdefsSigTypes(udefs, null));
+  const pubMetas = xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, null);
+  const metas = xaAppendFast(modMetas, pubMetas);
   const r1 = xaXifSigLines(reverse(udefs), stypes, null, null, null);
   const r2 = xaXifSigLines(reverse(gdefs), stypes, true, tail(r1), head(r1));
-  const trigs0 = xaXifDefTriggers(gdefs, xaXifMetaTriggers(metas, null));
+  const trigs0 = xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, null));
   const mtrig = xaXifModTriggers(forms0, null, trigs0);
   const trigs = xaXifSlashModTriggers(trigs0, head(mtrig), tail(mtrig));
   const tline = xaJoinRev(cons("\n", xaXifJoinNames(trigs, ["T"])));
@@ -5559,14 +5676,15 @@ export function xaXifPreMarkGen(items: unknown, ifm: unknown, mod: unknown): unk
 
 /**
  * Expand built-in macros (`struct`/`data`/type aliases) against sibling metas and the linker's ADT tag-base pins,
- * enforce reserved stdlib names on expanded defs (unless compiling `std_`), resolve caller and sibling aliases for
- * Wave-2 pre-marking, and scan.
+ * localize module-private generated struct/data helpers, enforce reserved stdlib names on expanded defs (unless
+ * compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
  */
-export function xaXifScanUnit(forms: unknown, objid: unknown, items: unknown, ifm: unknown, mod: unknown): unknown {
+export function xaXifScanUnit(forms: unknown, objid: unknown, items: unknown, ifm: unknown, privmap: unknown, mod: unknown): unknown {
   const _pchk = xaCheckPureSyntax(forms);
   const _nchk = xaModChkNestedModimp(forms);
   const mforms = (al_truthy(xaModHasFormsP(forms)) ? xaExpandModulesIf(forms, ifm) : forms);
-  const xforms = xaExpandMacrosSeeded(mforms, xaAppendFast(ifm, xaXifPickDbasePins(items, null)));
+  const xforms0 = xaExpandMacrosSeeded(mforms, xaAppendFast(ifm, xaXifPickDbasePins(items, null)));
+  const xforms = xaModLocalizePrivDefs(xforms0, privmap, null);
   const _rsv = (al_equal(objid, "std_") ? true : xaXaoChkReservedDefs(xforms));
   const aliasMetas = xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm));
   const __th_1 = mod;
@@ -10118,9 +10236,84 @@ export function xaXaoPrescanTypes(units: unknown, acc: unknown): unknown {
   }
 }
 
+/** Convert a list of `(__xa_mod_meta mname exps typs nullaries macs)` records into prelude-safe tuples without internal symbols. */
+export function xaXaoModMetasToEntries(ms: unknown, acc: unknown): unknown {
+  if ((ms === null)) {
+    return reverse(acc);
+  } else {
+    const m = head(ms);
+    return xaXaoModMetasToEntries(tail(ms), cons(tail(m), acc));
+  }
+}
+
+/** Merge one unit's extracted module interfaces into the manifest-wide `seed-mods` AVL map, rejecting duplicate module names. */
+export function xaXaoMergeUnitMods(ms: unknown, seen: unknown, acc: unknown): unknown {
+  if ((ms === null)) {
+    return cons(seen, acc);
+  } else {
+    const m = head(ms);
+    const mnm = stringDowncase(nth(1n, m));
+    if ((!(xaSbHasP(mnm, seen) === null))) {
+      throw new Error(("Module error: duplicate module " + mnm));
+    } else {
+      return xaXaoMergeUnitMods(tail(ms), xaAvlPut(mnm, true, seen), cons(m, acc));
+    }
+  }
+}
+
+/** Prescan every unit in a macro-prelude manifest to collect all `(module ...)` interfaces for cross-unit `(import ...)`. */
+export function xaXaoPrescanMods(units: unknown, seen: unknown, acc: unknown): unknown {
+  if ((units === null)) {
+    return reverse(acc);
+  } else {
+    const u = head(units);
+    if (al_truthy(xaModHasFormsP(u))) {
+      const uif = xaModUnitIface(u, null);
+      const mr = xaXaoMergeUnitMods(head(uif), seen, acc);
+      return xaXaoPrescanMods(tail(units), head(mr), tail(mr));
+    } else {
+      return xaXaoPrescanMods(tail(units), seen, acc);
+    }
+  }
+}
+
+/** Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`. */
+export function xaXaoOtherModsForUnit(forms: unknown, allMods: unknown, acc: unknown): unknown {
+  if ((allMods === null)) {
+    return xaModIfmMods(reverse(acc), null);
+  } else {
+    const m = head(allMods);
+    const mnm = stringDowncase(nth(1n, m));
+    if (al_truthy(xaXaoUnitDefinesModP(forms, mnm))) {
+      return xaXaoOtherModsForUnit(forms, tail(allMods), acc);
+    } else {
+      return xaXaoOtherModsForUnit(forms, tail(allMods), cons(m, acc));
+    }
+  }
+}
+
+/** Check whether `forms` directly declares a top-level `(module <mnm> ...)`. */
+export function xaXaoUnitDefinesModP(forms: unknown, mnm: unknown): unknown {
+  if ((forms === null)) {
+    return null;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) &&
+      symbolp(head(f)) &&
+      al_equal(stringDowncase(String(head(f))), "module") &&
+      pairp(tail(f)) &&
+      symbolp(nth(1n, f)) &&
+      al_equal(stringDowncase(String(nth(1n, f))), mnm))) {
+      return true;
+    } else {
+      return xaXaoUnitDefinesModP(tail(forms), mnm);
+    }
+  }
+}
+
 /** Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps. */
 /** @caps !jit */
-export function xaXaoPass1Units(units: unknown, uid: unknown, pubRmap: unknown, uinfoAcc: unknown, outerTypes: unknown): unknown {
+export function xaXaoPass1Units(units: unknown, uid: unknown, pubRmap: unknown, uinfoAcc: unknown, outerTypes: unknown, outerMods: unknown): unknown {
   if ((units === null)) {
     return cons(pubRmap, reverse(uinfoAcc));
   } else {
@@ -10130,11 +10323,20 @@ export function xaXaoPass1Units(units: unknown, uid: unknown, pubRmap: unknown, 
     const _chk3 = xaUmacChkNoXamPreOnly(u0);
     const hasm = xaModHasFormsP(u0);
     const modExps = (al_truthy(hasm) ? xaXaoUnitModExports(u0, null) : null);
-    const um0 = (al_truthy(hasm) ? xaModEnforcePrivs(xaExpandModulesWithTypes(u0, outerTypes)) : u0);
+    const seedMods = (
+      (al_truthy(hasm) && (!(outerMods === null)))
+        ? xaXaoOtherModsForUnit(u0, outerMods, null)
+        : null
+    );
+    const um0 = (
+      al_truthy(hasm)
+        ? xaModEnforcePrivs(xaExpandModulesWithModsOpt(u0, outerTypes, seedMods, null))
+        : u0
+    );
     const um = (al_truthy(hasm) ? xaXaoExpandPrivModMacs(um0, modExps) : um0);
     const privRmap = xaXaoCollectPrivRmap(um, uid, null);
     const pubRmap1 = xaXaoCollectPubRmap(um, uid, pubRmap);
-    return xaXaoPass1Units(tail(units), (uid + 1n), pubRmap1, cons([uid, modExps, um, privRmap], uinfoAcc), outerTypes);
+    return xaXaoPass1Units(tail(units), (uid + 1n), pubRmap1, cons([uid, modExps, um, privRmap], uinfoAcc), outerTypes, outerMods);
   }
 }
 
@@ -10624,25 +10826,31 @@ export function xaXaoPreTypeEntries(keys: unknown, types: unknown, acc: unknown)
   }
 }
 
-/** Include the header lookup in the prelude so its consumer uses the same struct field syntax as prelude extraction. */
+/** Include the outer type and module headers in the prelude so consumers use the same struct field syntax and cross-unit imports as prelude extraction. */
 /** @caps !jit */
 export function xaXaoMacroPrelude(units: unknown): unknown {
   const outerTypes = xaXaoPrescanTypes(units, null);
-  const items = xaXaoMacroPreludeWithTypes(units, outerTypes);
-  if ((al_truthy(items) && al_truthy(outerTypes))) {
+  const outerMods = xaXaoPrescanMods(units, null, null);
+  const items0 = xaXaoMacroPreludeWithTypes(units, outerTypes, outerMods);
+  const items1 = (
+    (al_truthy(items0) && al_truthy(outerMods))
+      ? cons([sym("xao-pre-mods"), xaXaoModMetasToEntries(outerMods, null)], items0)
+      : items0
+  );
+  if ((al_truthy(items1) && al_truthy(outerTypes))) {
     return cons(
       [sym("xao-pre-types"), xaXaoPreTypeEntries(xaAvlKeysStk([outerTypes], null), outerTypes, null)],
-      items
+      items1
     );
   } else {
-    return items;
+    return items1;
   }
 }
 
 /** Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds. */
 /** @caps !jit */
-export function xaXaoMacroPreludeWithTypes(units: unknown, outerTypes: unknown): unknown {
-  const p1 = xaXaoPass1Units(units, 0n, null, null, outerTypes);
+export function xaXaoMacroPreludeWithTypes(units: unknown, outerTypes: unknown, outerMods: unknown): unknown {
+  const p1 = xaXaoPass1Units(units, 0n, null, null, outerTypes, outerMods);
   const pubRmap = head(p1);
   const uinfos = tail(p1);
   const p2 = xaXaoPass2Units(uinfos, pubRmap, null, null, null, null, cons(null, null), null);
@@ -10887,6 +11095,22 @@ export function xaXaoReadPreTypes(entries: unknown, acc: unknown): unknown {
   }
 }
 
+/** Decode validated `(mname exps typs nullaries macs)` entries from `xao-pre-mods` back into `__xa_mod_meta` records. */
+export function xaXaoReadPreMods(entries: unknown, acc: unknown): unknown {
+  if ((entries === null)) {
+    return reverse(acc);
+  } else if ((!pairp(entries))) {
+    throw new Error("Malformed XAO macro prelude module headers");
+  } else {
+    const m = cons(sym("__xa_mod_meta"), head(entries));
+    if (al_truthy(xaModValidMetaP(m))) {
+      return xaXaoReadPreMods(tail(entries), cons(m, acc));
+    } else {
+      throw new Error("Malformed XAO macro prelude module header");
+    }
+  }
+}
+
 /** Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers. */
 /** @caps !jit */
 export function xaXaoExpandUnit(unitForms: unknown, preludeItems: unknown, unitIdxStr: unknown): unknown {
@@ -10904,13 +11128,26 @@ export function xaXaoExpandUnit(unitForms: unknown, preludeItems: unknown, unitI
       : true
   );
   const outerTypes = (al_truthy(hasTypes) ? xaXaoReadPreTypes(nth(1n, head(prelude)), null) : null);
-  const pitems = (al_truthy(hasTypes) ? tail(prelude) : prelude);
+  const pitems0 = (al_truthy(hasTypes) ? tail(prelude) : prelude);
+  const hasMods = (pairp(pitems0) && (pairp(head(pitems0)) && al_equal(head(head(pitems0)), sym("xao-pre-mods"))));
+  const _mhdr = (
+    (al_truthy(hasMods) && (!(pairp(tail(head(pitems0))) && (tail(tail(head(pitems0))) === null))))
+      ? (() => { throw new Error("Malformed XAO macro prelude module headers"); })()
+      : true
+  );
+  const outerMods = (al_truthy(hasMods) ? xaXaoReadPreMods(nth(1n, head(pitems0)), null) : null);
+  const pitems = (al_truthy(hasMods) ? tail(pitems0) : pitems0);
   const _chk3 = xaUmacChkNoXamPreOnly(uforms);
   const _chk3b = xaUmacChkNoXamDefs(uforms);
   const _chk3p = xaUmacChkNoXamIn(pitems, true);
   const _nchk = xaModChkNestedModimp(uforms);
   const hasm = xaModHasFormsP(uforms);
-  const umforms = (al_truthy(hasm) ? xaExpandModulesWithTypes(uforms, outerTypes) : uforms);
+  const seedMods = (
+    (al_truthy(hasm) && (!(outerMods === null)))
+      ? xaXaoOtherModsForUnit(uforms, outerMods, null)
+      : null
+  );
+  const umforms = (al_truthy(hasm) ? xaExpandModulesWithModsOpt(uforms, outerTypes, seedMods, null) : uforms);
   const umchk = (al_truthy(hasm) ? xaModEnforcePrivs(umforms) : umforms);
   const ufnNames = xaXaoUnitFnNames(umchk, null);
   const otherP = xaXaoExtractOtherPrelude(pitems, unitIdxStr, ufnNames, null);

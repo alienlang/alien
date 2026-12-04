@@ -7970,6 +7970,26 @@
     (xa-be-a64-emit (list 'str-x 16 28 328))
     (xa-be-a64-emit (list 'bcond "lt" "rt_sandbox_fuel_err"))))
 
+;; Emit the `[x28 + 504]` entry stack guard; frames larger than 4 KiB add `frame-bytes` to the limit
+;; with unsigned-wrap trapping so a large `sub sp` cannot jump into or past a guard page.
+(def xa-be-a64-emit-stack-guard (frame-bytes st)
+  (if (fx<= frame-bytes 4096)
+    (->> st
+      (xa-be-a64-emit (list 'ldr-x 16 28 504))
+      (xa-be-a64-emit (list 'cmp-sp 31 16))
+      (xa-be-a64-emit (list 'bcond "ls" "rt_sb_stack_err")))
+    (let* ((lr (xa-be-a64-new-lbl ".Lsg_" st))
+           (lok (car lr)))
+      (->> (cdr lr)
+        (xa-be-a64-emit (list 'ldr-x 16 28 504))
+        (xa-be-a64-emit (list 'cbz 16 lok))
+        (xa-be-a64-emit-imm64 17 frame-bytes)
+        (xa-be-a64-emit (list 'adds-r 16 16 17))
+        (xa-be-a64-emit (list 'bcond "cs" "rt_sb_stack_err"))
+        (xa-be-a64-emit (list 'cmp-sp 31 16))
+        (xa-be-a64-emit (list 'bcond "ls" "rt_sb_stack_err"))
+        (xa-be-a64-emit (list 'lbl lok))))))
+
 ;; Emit AArch64 function prologue: entry label(s), `[x28 + 504]` stack guard, optional sandbox fuel check,
 ;; counted/uncounted/frameless `stp x29, x30` setup, `[x29 - 8]` GC header, callee saves, and profiler hook.
 (def xa-be-a64-emit-prologue-opts (fn-lbl aliases noguard-p fr st)
@@ -7986,10 +8006,7 @@
          (st0 (xa-be-a64-emit-entry-aliases aliases (xa-be-a64-emit (list 'lbl fn-lbl) st)))
          (st1a (if noguard-p
                  st0
-                 (->> st0
-                   (xa-be-a64-emit (list 'ldr-x 16 28 504))
-                   (xa-be-a64-emit (list 'cmp-sp 31 16))
-                   (xa-be-a64-emit (list 'bcond "ls" "rt_sb_stack_err")))))
+                 (xa-be-a64-emit-stack-guard (if frameless-p 0 (fx+ tot-below 16)) st0)))
          (st1 (if sb-p (xa-be-a64-emit-sb-fuel st1a) st1a)))
     (if frameless-p
       st1
@@ -14209,19 +14226,115 @@
       ((and (eq op 'adr-str-x) (equal (nth 2 ins) 16)) nil)
       (t cur-x16))))
 
+;; Compute `acc * 2^k` tail-recursively using exact integer arithmetic for AArch64 immediate decoding.
+(def xa-be-a64-chk-pow2 (k acc)
+  (if (fx<= k 0)
+    acc
+    (xa-be-a64-chk-pow2 (fx- k 1) (* acc 2))))
+
+;; Replicate an `esize`-bit bitmask pattern across a 64-bit unsigned integer starting at bit offset `shift`.
+(def xa-be-a64-chk-rep-bm (pat esize shift acc)
+  (if (fx>= shift 64)
+    acc
+    (xa-be-a64-chk-rep-bm pat esize (fx+ shift esize) (+ acc (* pat (xa-be-a64-chk-pow2 shift 1))))))
+
+;; Decode an AArch64 logical bitmask immediate `(n-bit immr imms)` into its exact unsigned 64-bit value, or nil if invalid.
+(def xa-be-a64-chk-decode-bm (n-bit immr imms)
+  (if (not (and (numberp immr) (not (f64p immr)) (fx>= immr 0) (fx<= immr 63)
+                (numberp imms) (not (f64p imms)) (fx>= imms 0) (fx<= imms 63)))
+    nil
+    (let* ((esize (cond
+                    ((fx= n-bit 1) 64)
+                    ((fx< imms 32) 32)
+                    ((fx< imms 48) 16)
+                    ((fx< imms 56) 8)
+                    ((fx< imms 60) 4)
+                    ((fx< imms 62) 2)
+                    (t 0)))
+           (mask (fx- esize 1))
+           (s (fxand imms mask))
+           (r (fxand immr mask)))
+      (if (or (fx= esize 0) (fx>= s mask))
+        nil
+        (let* ((ones (- (xa-be-a64-chk-pow2 (fx+ s 1) 1) 1))
+               (elem (if (fx= r 0)
+                       ones
+                       (let* ((pr (xa-be-a64-chk-pow2 r 1))
+                              (lo (mod ones pr))
+                              (hi (/ (- ones lo) pr)))
+                         (+ (* lo (xa-be-a64-chk-pow2 (fx- esize r) 1)) hi)))))
+          (if (fx= esize 64) elem (xa-be-a64-chk-rep-bm elem esize 0 0)))))))
+
+;; Track a constant materialized into `x17` by `movz`/`movk`/`movn`/`orr-bm`/`orr-bm0`, returning the updated unsigned value or nil.
+(def xa-be-a64-chk-update-x17 (ins cur)
+  (if (not (pairp ins))
+    nil
+    (let ((op (car ins)))
+      (cond
+        ((and (eq op 'movz) (equal (nth 1 ins) 17)
+              (numberp (nth 2 ins)) (not (f64p (nth 2 ins)))
+              (numberp (nth 3 ins)) (not (f64p (nth 3 ins))))
+         (* (nth 2 ins) (case (nth 3 ins) (0 1) (1 65536) (2 4294967296) (else 281474976710656))))
+        ((and (eq op 'movn) (equal (nth 1 ins) 17)
+              (numberp (nth 2 ins)) (not (f64p (nth 2 ins)))
+              (numberp (nth 3 ins)) (not (f64p (nth 3 ins))))
+         (- 18446744073709551615
+            (* (nth 2 ins) (case (nth 3 ins) (0 1) (1 65536) (2 4294967296) (else 281474976710656)))))
+        ((and (eq op 'movk) (equal (nth 1 ins) 17) (not (null cur))
+              (numberp (nth 2 ins)) (not (f64p (nth 2 ins)))
+              (numberp (nth 3 ins)) (not (f64p (nth 3 ins))))
+         (let* ((s (case (nth 3 ins) (0 1) (1 65536) (2 4294967296) (else 281474976710656)))
+                (old-lane (mod (/ (- cur (mod cur s)) s) 65536)))
+           (+ (- cur (* old-lane s)) (* (nth 2 ins) s))))
+        ((and (eq op 'orr-bm) (equal (nth 1 ins) 17) (equal (nth 2 ins) 31))
+         (xa-be-a64-chk-decode-bm 1 (nth 3 ins) (nth 4 ins)))
+        ((and (eq op 'orr-bm0) (equal (nth 1 ins) 17) (equal (nth 2 ins) 31))
+         (xa-be-a64-chk-decode-bm 0 (nth 3 ins) (nth 4 ins)))
+        (t nil)))))
+
+;; Match the tail of a frame-sized AArch64 entry stack guard (`adds-r 16 16 17; bcond "cs" "rt_sb_stack_err";
+;; cmp-sp 31 16; bcond "ls" "rt_sb_stack_err"; (lbl lok)`) with `x17 >= max(4097, min-frame)`.
+(def xa-be-a64-chk-guard-tail-p (xs fuel lok min-frame cur-x17)
+  (cond
+    ((or (null xs) (fx<= fuel 0)) nil)
+    ((and (pairp (cdr xs)) (pairp (cdr (cdr xs))) (pairp (cdr (cdr (cdr xs)))) (pairp (cdr (cdr (cdr (cdr xs)))))
+          (equal (car xs) (list 'adds-r 16 16 17))
+          (equal (nth 1 xs) (list 'bcond "cs" "rt_sb_stack_err"))
+          (equal (nth 2 xs) (list 'cmp-sp 31 16))
+          (equal (nth 3 xs) (list 'bcond "ls" "rt_sb_stack_err"))
+          (equal (nth 4 xs) (list 'lbl lok))
+          (not (null cur-x17))
+          (> cur-x17 4096)
+          (>= cur-x17 min-frame))
+     t)
+    (t
+     (let ((nx17 (xa-be-a64-chk-update-x17 (car xs) cur-x17)))
+       (if (null nx17)
+         nil
+         (xa-be-a64-chk-guard-tail-p (cdr xs) (fx- fuel 1) lok min-frame nx17))))))
+
+;; Check whether `xs` begins with a valid `[x28 + 504]` stack guard covering `min-frame` bytes (fast 3-inst guard
+;; only for frames <= 4096 B; frame-sized guard with verified size and matching skip target otherwise).
+(def xa-be-a64-chk-guard-at-p (xs min-frame)
+  (and (pairp xs) (pairp (cdr xs)) (pairp (cdr (cdr xs)))
+       (equal (car xs) (list 'ldr-x 16 28 504))
+       (or (and (<= min-frame 4096)
+                (equal (nth 1 xs) (list 'cmp-sp 31 16))
+                (equal (nth 2 xs) (list 'bcond "ls" "rt_sb_stack_err")))
+           (and (pairp (nth 1 xs))
+                (eq (car (nth 1 xs)) 'cbz)
+                (equal (nth 1 (nth 1 xs)) 16)
+                (xa-be-a64-chk-guard-tail-p (cdr (cdr xs)) 5 (nth 2 (nth 1 xs)) min-frame nil)))))
+
 ;; Single-pass IR scanner verifying instruction legality, `[x28+504]` stack guard, `stp`/`mov x29, sp` order,
 ;; counted `[x29-8]` header value, negative-fp accesses, and local label definitions/references.
-(def xa-be-a64-chk-scan-loop (xs idx has-guard has-stp has-movfp x16-val n-hdr uses-neg-fp defined-lbls ref-lbls errs)
+(def xa-be-a64-chk-scan-loop (xs idx has-guard has-stp has-movfp x16-val n-hdr uses-neg-fp defined-lbls ref-lbls errs min-frame)
   (if (null xs)
     (list has-guard has-stp has-movfp n-hdr defined-lbls ref-lbls errs uses-neg-fp)
     (let* ((ins (car xs))
            (op (if (pairp ins) (car ins) nil))
            (e1 (xa-be-a64-chk-one-inst ins idx errs))
-           (hg1 (or has-guard
-                    (and (pairp (cdr xs)) (pairp (cdr (cdr xs)))
-                         (equal ins (list 'ldr-x 16 28 504))
-                         (equal (car (cdr xs)) (list 'cmp-sp 31 16))
-                         (equal (car (cdr (cdr xs))) (list 'bcond "ls" "rt_sb_stack_err")))))
+           (hg1 (or has-guard (xa-be-a64-chk-guard-at-p xs min-frame)))
            (hstp (or has-stp (equal ins (list 'stp-pre 29 30 31 -2))))
            (hmfp (or has-movfp (and has-stp (equal ins (list 'mov-rr 29 31)))))
            (unfp (or uses-neg-fp (xa-be-a64-chk-neg-fp-p ins)))
@@ -14241,7 +14354,7 @@
                   ((or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz)) (cons (nth 2 ins) ref-lbls))
                   ((or (eq op 'tbz) (eq op 'tbnz)) (cons (nth 3 ins) ref-lbls))
                   (t ref-lbls))))
-      (xa-be-a64-chk-scan-loop (cdr xs) (fx+ idx 1) hg1 hstp hmfp nx16 n1 unfp dl1 rl1 e1))))
+      (xa-be-a64-chk-scan-loop (cdr xs) (fx+ idx 1) hg1 hstp hmfp nx16 n1 unfp dl1 rl1 e1 min-frame))))
 
 ;; Verify that every numeric or `.La_*` local branch target referenced in the IR is defined.
 (def xa-be-a64-chk-local-refs (refs defined-lbls errs)
@@ -14254,11 +14367,11 @@
           (cons (cat "undefined local A64 label: " (str lbl)) errs))
         (xa-be-a64-chk-local-refs (cdr refs) defined-lbls errs)))))
 
-;; Run post-emission structural verification on a compiled AArch64 IR function.
-(def xa-be-a64-check-ir-opts (a64-ir-list counted-p n-gc-slots noguard-p)
+;; Run post-emission structural verification on a compiled AArch64 IR function with an explicit minimum guard size.
+(def xa-be-a64-check-ir-full (a64-ir-list counted-p n-gc-slots noguard-p min-frame)
   (if (or (null a64-ir-list) (not (pairp (car a64-ir-list))) (not (eq (car (car a64-ir-list)) 'lbl)))
     (cons nil (list "a64-ir-list must start with (lbl fn-lbl)"))
-    (let* ((sr (xa-be-a64-chk-scan-loop a64-ir-list 0 nil nil nil nil nil nil (map) nil nil))
+    (let* ((sr (xa-be-a64-chk-scan-loop a64-ir-list 0 nil nil nil nil nil nil (map) nil nil min-frame))
            (has-guard (nth 0 sr))
            (has-stp (nth 1 sr))
            (has-movfp (nth 2 sr))
@@ -14282,6 +14395,10 @@
            (e3 (xa-be-a64-chk-local-refs ref-lbls def-lbls e2))
            (final-errs (reverse e3)))
       (cons (null final-errs) final-errs))))
+
+;; Run post-emission structural verification on a compiled AArch64 IR function.
+(def xa-be-a64-check-ir-opts (a64-ir-list counted-p n-gc-slots noguard-p)
+  (xa-be-a64-check-ir-full a64-ir-list counted-p n-gc-slots noguard-p 0))
 
 ;; Run post-emission AArch64 IR verification with stack-guard checking enabled.
 (def xa-be-a64-check-ir (a64-ir-list counted-p n-gc-slots)
@@ -17204,8 +17321,9 @@
              (n-vregs (vec-len (xa-air-ra-mfn-vregs mfn)))
              (n-gc-slots (xa-be-a64-fr-n-tot fr))
              (tot-bytes (xa-be-a64-fr-tot-below fr))
+             (min-guard (if (xa-be-a64-fr-frameless-p fr) 0 (fx+ tot-bytes 16)))
              (chk (if check-p
-                    (xa-be-a64-check-ir-opts ir-list (xa-be-a64-fr-counted-p fr) n-gc-slots noguard-p)
+                    (xa-be-a64-check-ir-full ir-list (xa-be-a64-fr-counted-p fr) n-gc-slots noguard-p min-guard)
                     (cons t nil))))
         (if (null (car chk))
           (xa-air-err (cat "Post-emission A64 IR check failed in "
@@ -20000,13 +20118,20 @@
     (list 'str-x 4 31 56)
     (list 'str-x 5 31 64)
     (list 'str-x 6 31 72)
-    ;; Push catch barrier on [x28+208]
+    ;; Push catch barrier on [x28+208] (continues into overflow segment TC+66624..69632 like rt_b_xa_try)
     (list 'ldr-x 9 28 208)
     (list 'cmp-i 9 0)
     (list 'bcond "eq" ".La_jit_cb_zero")
     (list 'add-i 10 9 32)
     (list 'add-i12 11 28 15)
     (list 'add-i 11 11 1952)
+    (list 'cmp-r 10 11)
+    (list 'bcond "ne" ".La_jit_cb_nj")
+    (list 'add-i12 10 28 16)
+    (list 'add-i 10 10 1088)
+    (list 'b ".La_jit_cb_push")
+    (list 'lbl ".La_jit_cb_nj")
+    (list 'add-i12 11 28 17)
     (list 'cmp-r 10 11)
     (list 'bcond "cs" "rt_err_catch_depth")
     (list 'b ".La_jit_cb_push")
@@ -20166,6 +20291,12 @@
     (list 'b ".La_jit_mkvec")
     ;; Error unwind target: rt_sb_catch_a64(x0=err_msg_val)
     (list 'lbl "rt_sb_catch_a64")
+    ;; Reload GC-updated callee-saved roots from our counted frame BEFORE any GC-capable call
+    ;; (rt_sb_longjmp leaves unwound sandbox values in x19..x22, which rt_gc_entry would scan as roots).
+    (list 'ldur-x 19 29 -16)
+    (list 'ldur-x 20 29 -24)
+    (list 'ldur-x 21 29 -32)
+    (list 'ldur-x 22 29 -40)
     (list 'stur-x 0 29 -48)
     (list 'ldr-x 16 31 24)
     (list 'cmp-i 16 2)
@@ -20482,12 +20613,9 @@
                        (xa-be-a64-init-bigs-loop (reverse (xa-cmod-xcmbigord cmod1)) cmod1)))
          (st0 (list nil nil cmod1))
          (st0a (xa-be-a64-emit (list 'lbl initlbl) st0))
-         (st0b (if sb-p
-                 (->> st0a
-                   (xa-be-a64-emit (list 'ldr-x 16 28 504))
-                   (xa-be-a64-emit (list 'cmp-sp 31 16))
-                   (xa-be-a64-emit (list 'bcond "ls" "rt_sb_stack_err"))
-                   xa-be-a64-emit-sb-fuel)
+         (st0b (if (or sb-p (null allowskip))
+                 (let ((st-g (xa-be-a64-emit-stack-guard (fx+ tot-below 16) st0a)))
+                   (if sb-p (xa-be-a64-emit-sb-fuel st-g) st-g))
                  st0a))
          (st1 (->> st0b
                 (xa-be-a64-emit (list 'stp-pre 29 30 31 -2))
@@ -20499,7 +20627,7 @@
                 (xa-be-a64-init-nil-slots-loop 0 nslots)))
          (st2 (list (xa-rev-prepend (reverse quocode-rev)
                       (xa-rev-prepend (reverse symbig-rev) (nth 0 st1)))
-                    nil cmod1))
+                    nil (nth 2 st1)))
          (split-xao (and allowskip (null sb-p) (not (equal initlbl "xa_init_program"))))
          (has-top (or (not (null (xa-cmod-xcmtops cmod1)))
                       (and (not (null fn-lbl-map)) (has fn-lbl-map top-fn))))
@@ -20547,7 +20675,7 @@
                     (xa-be-a64-emit (list 'mov-rr 31 29))
                     (xa-be-a64-emit (list 'ldp-post 29 30 31 2))
                     (xa-be-a64-emit (list 'ret)))))))
-    (cons cmod1 (reverse (nth 0 st4)))))
+    (cons (nth 2 st4) (reverse (nth 0 st4)))))
 
 ;; Synthesize the standard `xa_init_program` initializer with sandbox-worker top-level skip enabled.
 (def xa-be-a64-init-program-ir (cmod top-fn fn-lbl-map)
@@ -23236,6 +23364,25 @@
                (format-sexp (list 'kt ok-kt 'tag ok-tag 'rng ok-rng 'rng2 ok-rng2 'rbad ok-rng-bad
                                   'madd ok-madd 'sink ok-sink 'mv ok-mv 'tco ok-tco 'cc ok-cc 'adv ok-adv)))))))
 
+;; Scan instructions after an AArch64 unwind landing pad to confirm `x19..x22` are reloaded from
+;; `[x29, -16..-40]` before the first `bl` call.
+(def xa-be-a64-pad-reloads-roots-scan (xs mask)
+  (cond
+    ((null xs) (fx= mask 15))
+    ((eq (car (car xs)) 'bl) (fx= mask 15))
+    ((equal (car xs) (list 'ldur-x 19 29 -16)) (xa-be-a64-pad-reloads-roots-scan (cdr xs) (fxor mask 1)))
+    ((equal (car xs) (list 'ldur-x 20 29 -24)) (xa-be-a64-pad-reloads-roots-scan (cdr xs) (fxor mask 2)))
+    ((equal (car xs) (list 'ldur-x 21 29 -32)) (xa-be-a64-pad-reloads-roots-scan (cdr xs) (fxor mask 4)))
+    ((equal (car xs) (list 'ldur-x 22 29 -40)) (xa-be-a64-pad-reloads-roots-scan (cdr xs) (fxor mask 8)))
+    (t (xa-be-a64-pad-reloads-roots-scan (cdr xs) mask))))
+
+;; Locate unwind landing pad `lbl` in trampoline IR and verify `x19..x22` reload before any `bl`.
+(def xa-be-a64-pad-reloads-roots-p (ir lbl)
+  (cond
+    ((null ir) nil)
+    ((equal (car ir) (list 'lbl lbl)) (xa-be-a64-pad-reloads-roots-scan (cdr ir) 0))
+    (t (xa-be-a64-pad-reloads-roots-p (cdr ir) lbl))))
+
 ;; Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 ;; full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 (def xa-be-a64-selftest ()
@@ -24000,13 +24147,65 @@
          (bj-ir (if (xa-air-err-p bj-cr) nil (nth 0 (nth 0 (cdr bj-cr)))))
          (fl-peep (xa-be-a64-peephole
                     (list (list 'cmp-i 0 0) (list 'bcond "eq" 10) (list 'mov-rr 2 3) (list 'csel 2 1 0 "eq") (list 'lbl 10))))
+         ;; 12. R15 adversarial regressions: unwind pad x19..x22 reload, jit catch-barrier overflow, >4KiB frame-sized stack guard + strict checker
+         (bigf-pr (xa-air-parse-str
+                    "(air-module bigf_mod (attrs privileged)
+                       (func bigf_alloca ((x i64)) -> (i64)
+                         (attrs (effects read write) (caps))
+                         (block entry ((x i64))
+                           (= (buf ptr) (l.alloca (i 8192)))
+                           (l.store (type i64) buf (i 0) x)
+                           (= (v i64) (l.load (type i64) buf (i 0)))
+                           (ret v))))"))
+         (bigf-mod (if (car bigf-pr) (cdr bigf-pr) (error (cat "a64 bigf parse: " (cdr bigf-pr)))))
+         (bigf-fmap (put (map) "bigf_alloca" (list "xfn_bigf_alloca" "xclo_bigf_alloca" 1)))
+         (bigf-cr (xa-be-a64-compile-mod-opts bigf-mod bigf-fmap cmod0 nil t))
+         (bigf-ir (if (xa-air-err-p bigf-cr) nil (nth 0 (nth 0 (cdr bigf-cr)))))
+         (try-tr-ir (xa-be-a64-tramp-try-ir))
+         (bad-sg-fast (xa-be-a64-check-ir-full
+                        (list (list 'lbl "f") (list 'ldr-x 16 28 504) (list 'cmp-sp 31 16)
+                              (list 'bcond "ls" "rt_sb_stack_err") (list 'ret))
+                        nil 0 nil 8208))
+         (bad-sg-small (xa-be-a64-check-ir-full
+                         (list (list 'lbl "f") (list 'ldr-x 16 28 504) (list 'cbz 16 ".Lsg_0")
+                               (list 'movz 17 4112 0) (list 'adds-r 16 16 17)
+                               (list 'bcond "cs" "rt_sb_stack_err") (list 'cmp-sp 31 16)
+                               (list 'bcond "ls" "rt_sb_stack_err") (list 'lbl ".Lsg_0") (list 'ret))
+                         nil 0 nil 8208))
+         (bad-sg-skip (xa-be-a64-check-ir-full
+                        (list (list 'lbl "f") (list 'ldr-x 16 28 504) (list 'cbz 16 ".Lwrong")
+                              (list 'movz 17 8208 0) (list 'adds-r 16 16 17)
+                              (list 'bcond "cs" "rt_sb_stack_err") (list 'cmp-sp 31 16)
+                              (list 'bcond "ls" "rt_sb_stack_err") (list 'lbl ".Lsg_0") (list 'ret))
+                        nil 0 nil 8208))
+         (ok-sg-big (xa-be-a64-check-ir-full
+                      (list (list 'lbl "f") (list 'ldr-x 16 28 504) (list 'cbz 16 ".Lsg_0")
+                            (list 'movz 17 8208 0) (list 'adds-r 16 16 17)
+                            (list 'bcond "cs" "rt_sb_stack_err") (list 'cmp-sp 31 16)
+                            (list 'bcond "ls" "rt_sb_stack_err") (list 'lbl ".Lsg_0") (list 'ret))
+                      nil 0 nil 8208))
+         (r15-ok (and (xa-be-a64-pad-reloads-roots-p try-tr-ir "rt_try_catch")
+                      (xa-be-a64-pad-reloads-roots-p sb-tr-ir "rt_sb_catch_a64")
+                      (xa-be-a64-ir-has-exact-op-p sb-tr-ir (list 'add-i12 10 28 16))
+                      (xa-be-a64-ir-has-exact-op-p sb-tr-ir (list 'add-i 10 10 1088))
+                      (xa-be-a64-ir-has-exact-op-p sb-tr-ir (list 'add-i12 11 28 17))
+                      (not (xa-air-err-p bigf-cr))
+                      (xa-be-a64-ir-has-exact-op-p bigf-ir (list 'adds-r 16 16 17))
+                      (xa-be-a64-ir-has-exact-op-p bigf-ir (list 'bcond "cs" "rt_sb_stack_err"))
+                      (xa-be-a64-ir-has-exact-op-p bigf-ir (list 'cmp-sp 31 16))
+                      (xa-be-a64-ir-has-exact-op-p bigf-ir (list 'bcond "ls" "rt_sb_stack_err"))
+                      (null (car bad-sg-fast))
+                      (null (car bad-sg-small))
+                      (null (car bad-sg-skip))
+                      (car ok-sg-big)))
          (adv-ok (and (not (xa-air-err-p bj-cr))
                       (xa-be-a64-ir-has-op-p bj-ir 'cset)
-                      (xa-be-a64-ir-has-exact-op-p fl-peep (list 'cmp-i 0 0)))))
+                      (xa-be-a64-ir-has-exact-op-p fl-peep (list 'cmp-i 0 0))
+                      r15-ok)))
     (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
-               (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok
+               (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok
                                   'wcbz w-cbz 'wcbnz w-cbnz 'wcfar w-cbz-far 'badcbz (car bad-cbz)
                                   'widen (xa-be-a64-ir-has-op-p (nth 2 widen-cbz) 'cbz-far)
                                   'reg-stp (xa-be-a64-ir-has-op-p ir-reg 'stp-pre)

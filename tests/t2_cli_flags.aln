@@ -1136,6 +1136,83 @@
     (chk (and (fx= (at r2 0) 0) (has-line-prefix (at r2 1) "42"))
          "--acr upper-case actor program runs on ACR" f1)))
 
+;; Build the bindings and sum tail of a large-frame leaf with `n` live cons cells (~8*n B stack frame).
+(def- mk-big-leaf-src ((i i64) (n i64) (binds (list str)) (sums (list str))) -> str
+  (if (fx>= i n)
+    (cat "(def- big-leaf ((seed i64)) -> i64\n  (let* (\n"
+         (bytes-concat (reverse binds))
+         "    (s seed)\n"
+         (bytes-concat (reverse sums))
+         "  ) s))\n")
+    (let ((vi (cat "v" (str i))))
+      (mk-big-leaf-src (fx+ i 1) n
+        (cons (cat "    (" vi " (cons " (str i) " seed))\n") binds)
+        (cons (cat "    (s (fx+ s (car " vi ")))\n") sums)))))
+
+;; Verify AIR-H `h.refine` guards on narrowed struct/raw-struct/tuple/symcase programs (`--emit-air`,
+;; `--jit-aln --sandbox`, `--jit-aln --safe-jit`), `__xa_vec_lit` dotted datums, and >4 KiB frame stack guards
+;; under `ulimit -s 64` (would SIGSEGV exit 139 without the frame-sized guard).
+(def- run-air-refine-and-guard-group ((alien str) (comp str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((ref-aln (sh/path-join tdir "air_refine_narrow.aln"))
+         (vec-aln (sh/path-join tdir "veclit_cw_datum.aln"))
+         (sg-aln (sh/path-join tdir "big_frame_ulimit.aln"))
+         (sg-bin (sh/path-join tdir "big_frame_ulimit_bin"))
+         (ref-src
+           (cat "(struct rawipt (a i64) (b i64))\n"
+                "(struct rawfpt (a f64) (b f64))\n"
+                "(struct mixpt (a any) (b any))\n"
+                "(def ret-rawipt (x) -> rawipt (if (progn 1 (pairp x)) x (make-rawipt 1 2)))\n"
+                "(def ret-rawfpt (x) -> rawfpt (if (progn 1 (stringp x)) x (make-rawfpt 1.5 2.5)))\n"
+                "(def ret-mixpt (x) -> mixpt (if (progn 1 (f64p x)) x (make-mixpt 3 4)))\n"
+                "(def ret-tup2 (x) -> (tuple i64 i64) (if (progn 1 (f64p x)) x (vec 5 6)))\n"
+                "(def symcase-on-f64 (x)\n"
+                "  (if (progn 1 (f64p x))\n"
+                "    (case x (aa 1) (bb 2) (cc 3) (dd 4) (ee 5) (ff 6) (gg 7) (hh 8) (else 0))\n"
+                "    -1))\n"
+                "(def raw-ref-narrow (x) (if (progn 1 (pairp x)) (rawipt-a x) 9))\n"
+                "(def main ()\n"
+                "  (list (rawipt-a (ret-rawipt 0)) (rawfpt-a (ret-rawfpt 0)) (mixpt-a (ret-mixpt 0))\n"
+                "        (ret-tup2 0) (symcase-on-f64 1.0) (symcase-on-f64 'aa) (raw-ref-narrow 0)))\n"))
+         (vec-src
+           (cat "(def- cw-inc ((x i64)) -> i64 (+ x 1))\n"
+                "(def main () (list #((->> 1 (foo . bar))) (cw-inc 41)))\n"))
+         (sg-src
+           (cat (mk-big-leaf-src 0 2500 nil nil)
+                "(def- descend ((d i64) (seed i64)) -> i64\n"
+                "  (if (fx<= d 0) (big-leaf seed) (fx+ 1 (descend (fx- d 1) seed))))\n"
+                "(def- sweep ((d i64)) !try\n"
+                "  (if (fx> d 2000) 'done\n"
+                "    (let ((r (xa-try (lambda () (descend d 1)))))\n"
+                "      (if (eq (at r 0) 'err) (list 'err-at d) (sweep (fx+ d 1))))))\n"
+                "(def xa-cli-main () (!io !try) (print (str (sweep 1))) 0)\n"))
+         (_w1 (write-file ref-aln ref-src))
+         (_w2 (write-file vec-aln vec-src))
+         (_w3 (write-file sg-aln sg-src))
+         (r1 (sh/exec-env env-base (list alien "--compiler" comp "--emit-air" "--file" ref-aln) ""))
+         (o1 (combined-out r1))
+         (f1 (chk (and (fx= (at r1 0) 0) (s/contains o1 "h.refine"))
+                  "--emit-air verifies narrowed struct/raw-struct/tuple/symcase guards" fail))
+         (r2 (sh/exec-env env-base (list alien "--compiler" comp "--jit-aln" ref-aln "--sandbox") ""))
+         (o2 (combined-out r2))
+         (f2 (chk (and (fx= (at r2 0) 0) (has-line-prefix o2 "(1 1.5 3 #(5 6) 0 -1 9)"))
+                  "--jit-aln --sandbox verifies and runs narrowed struct/symcase guards" f1))
+         (r3 (sh/exec-env env-base (list alien "--compiler" comp "--jit-aln" ref-aln "--safe-jit") ""))
+         (o3 (combined-out r3))
+         (f3 (chk (and (fx= (at r3 0) 0) (has-line-prefix o3 "(1 1.5 3 #(5 6) 0 -1 9)"))
+                  "--jit-aln --safe-jit verifies and runs narrowed struct/symcase guards" f2))
+         (r4 (sh/exec-env env-base (list alien "--compiler" comp "--emit-air" "--file" vec-aln) ""))
+         (f4 (chk (fx= (at r4 0) 0)
+                  "--emit-air accepts dotted __xa_vec_lit CW datum" f3))
+         (r5 (sh/exec-env env-base (list alien "--compiler" comp "--jit-aln" vec-aln "--sandbox") ""))
+         (f5 (chk (and (fx= (at r5 0) 0) (has-line-prefix (combined-out r5) "(#((->> 1 (foo . bar))) 42)"))
+                  "--jit-aln --sandbox runs dotted __xa_vec_lit CW datum" f4))
+         (rc6 (sh/exec-env env-base (list alien "--compiler" comp "--file" sg-aln "--bin" sg-bin) ""))
+         (r6 (if (fx= (at rc6 0) 0)
+               (sh/exec-env env-base (list "/bin/sh" "-c" "ulimit -s 64 && exec \"$1\"" "_" sg-bin) "")
+               rc6)))
+    (chk (and (fx= (at rc6 0) 0) (fx= (at r6 0) 0) (s/contains (combined-out r6) "(err-at "))
+         ">4 KiB frame stack guard catches overflow cleanly under ulimit -s 64 (no SIGSEGV)" f5)))
+
 ;; Entry point creating an isolated scratch directory and executing the CLI/tool regression groups.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((b-env (env-nonempty "BUILD" "build"))
@@ -1192,6 +1269,7 @@
              (f28 (run-acr-case-group alien tdir env-base f27))
              (f29 (run-cli-main-shadow-group alien tdir env-base f28))
              (f30 (run-strict-dead-group alien tdir env-base f29))
+             (f31 (run-air-refine-and-guard-group alien comp tdir env-base f30))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
-        (if (fx= f30 0) 0 1)))))
+        (if (fx= f31 0) 0 1)))))

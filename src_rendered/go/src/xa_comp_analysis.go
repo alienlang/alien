@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1961 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1987 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -405,12 +405,22 @@ func xaCmodTraceFn(mod any) any {
 	}
 }
 
-// Tests whether a function name matches the `--trace` filter; wildcard `*` excludes `xa-std-` helpers.
+// Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"`
+// (preventing recursive tracing when the tracer calls `xa-std-json-str` -> `xa-json-plain-*`).
+func xaTraceStdHelperP(fname string) bool {
+	n := alLen(fname)
+	return (((n >= 7) && alEqual(alSub(fname, 0, 7), "xa-std-")) ||
+		((n >= 14) && alEqual(alSub(fname, 0, 14), "xa-json-plain-")) ||
+		((n >= 8) && alEqual(alSub(fname, 0, 8), "xa-kcmp-")) ||
+		((n >= 8) && alEqual(alSub(fname, 0, 8), "xa-pvec-")))
+}
+
+// Tests whether a function name matches the `--trace` filter; wildcard `*` excludes internal stdlib helpers.
 func xaTraceMatchesP(tfn any, fname string) bool {
 	if ((tfn == nil) || alEqual(alLen(tfn), 0) || alEqual(alLen(fname), 0)) {
 		return nil
 	} else if alEqual(tfn, "*") {
-		return ((alLen(fname) < 7) || (!(alEqual(alSub(fname, 0, 7), "xa-std-"))))
+		return (!alTruthy(xaTraceStdHelperP(fname)))
 	} else {
 		return alEqual(tfn, fname)
 	}
@@ -6547,6 +6557,20 @@ func xaMacHasAnyAdtP(clauses any, stbl any) any {
 	}
 }
 
+// Reports whether any parsed `recv-match` clause mentions an ADT variant anywhere inside its pattern.
+func xaMacHasAnyAdtRecv(pcls any, stbl any) any {
+	if (pcls == nil) {
+		return nil
+	} else {
+		cl := alHead(pcls)
+		if (pairp(cl) && pairp(alHead(cl)) && alTruthy(xaMacHasAnyAdtPat([]any{alHead(alHead(cl))}, stbl))) {
+			return true
+		} else {
+			return xaMacHasAnyAdtRecv(alTail(pcls), stbl)
+		}
+	}
+}
+
 // Structural equality check detecting duplicate unguarded ADT variant patterns in earlier match arms.
 func xaMacAdtPatInListP(p any, ps any) any {
 	if (ps == nil) {
@@ -8306,7 +8330,7 @@ func xaMacExpandRecvMatch(rws any, stbl any, gid any) any {
 	allowAdt := alOr(
 		(!(xaMacAdtDetectRecv(pcls, stbl) == nil)),
 		func() any {
-			return xaMacHasAnyAdtP(pcls, stbl)
+			return xaMacHasAnyAdtRecv(pcls, stbl)
 		},
 	)
 	g0 := xaMacGensym(gid)
@@ -9351,6 +9375,7 @@ func xaInternalOpNameP(hn any) any {
 		"__xa_str_range_to_sym",
 		"__xa_map_get_str_range",
 		"__xa_mod_priv_meta",
+		"__xa_mod_meta",
 		"__xa_mod_top",
 		"__xa_contract_fail",
 		"__xa_contract_nonnegative",
@@ -12369,6 +12394,42 @@ func xaModAvlUnion(ks any, dst any) any {
 	}
 }
 
+// Parses `:as <alias>` and `:only (...)` options on a deferred Phase-1 sibling `(import ...)` without validating export membership yet.
+func xaModParseDeferredImpOpts(opts any, tname any, alias any, hasonly any) any {
+	if (opts == nil) {
+		return alias
+	} else {
+		kw := alHead(opts)
+		if (symbolp(kw) == nil) {
+			panic(alCat("Module error: invalid import option in import of ", tname))
+		} else {
+			ks := stringDowncase(alStr(kw))
+			if alEqual(ks, ":as") {
+				if (!(alias == nil)) {
+					panic(alCat("Module error: duplicate :as option in import of ", tname))
+				} else if ((pairp(alTail(opts)) == nil) || (symbolp(nth(1, opts)) == nil)) {
+					panic(alCat("Module error: invalid :as option in import of ", tname))
+				} else {
+					al := stringDowncase(alStr(nth(1, opts)))
+					if (xaModValidSegP(al) == nil) {
+						panic(alCat("Module error: invalid import alias ", alStr(nth(1, opts))))
+					} else {
+						return xaModParseDeferredImpOpts(alTail(alTail(opts)), tname, al, hasonly)
+					}
+				}
+			} else if alEqual(ks, ":only") {
+				if (alTruthy(hasonly) || (pairp(alTail(opts)) == nil) || (xaProperListP(nth(1, opts)) == nil)) {
+					panic(alCat("Module error: invalid :only option in import of ", tname))
+				} else {
+					return xaModParseDeferredImpOpts(alTail(alTail(opts)), tname, alias, true)
+				}
+			} else {
+				panic(alCat("Module error: unknown import option ", ks))
+			}
+		}
+	}
+}
+
 // Processes one `(import mod [:as alias] [:only ...])` form, validating module existence and updating
 // alias/unqualified maps.
 func xaModProcessImport(impform any, curmod any, localdefs any, unqual any, aliases any, modmap any, partial any) any {
@@ -12385,7 +12446,18 @@ func xaModProcessImport(impform any, curmod any, localdefs any, unqual any, alia
 		} else {
 			mhit := xaAvlGet(tname, modmap)
 			if (mhit == nil) {
-				panic(alCat("Module error: unknown module ", tname))
+				if (partial == nil) {
+					panic(alCat("Module error: unknown module ", tname))
+				} else {
+					alias := xaModParseDeferredImpOpts(alTail(alTail(impform)), tname, nil, nil)
+					apfx := func() any { if (alias == nil) { return tname }; return alias }()
+					aprev := xaAvlGet(apfx, aliases)
+					if ((!(aprev == nil)) && (!(alEqual(alHead(alTail(aprev)), tname)))) {
+						panic(alCat("Module error: duplicate import alias ", apfx))
+					} else {
+						return alCons(unqual, xaAvlPut(apfx, []any{tname, nil, nil, true}, aliases))
+					}
+				}
 			} else {
 				mrec := alTail(mhit)
 				expmap := nth(0, mrec)
@@ -12521,7 +12593,9 @@ func xaModRwSym(s any, lex any, istype any, env any) any {
 					} else {
 						rec := alTail(ahit)
 						tm := nth(0, rec)
-						if (xaSbHasP(mem, nth(2, rec)) == nil) {
+						if (pairp(alTail(alTail(alTail(rec)))) && alTruthy(nth(3, rec))) {
+							return alSym(alCat(tm, alCat("/", mem)))
+						} else if (xaSbHasP(mem, nth(2, rec)) == nil) {
 							panic(alCat("Module error: symbol ", alCat(mem, alCat(" is not exported by module ", tm))))
 						} else if (xaSbHasP(mem, nth(1, rec)) == nil) {
 							panic(alCat("Module error: symbol ", alCat(mem, alCat(" is not imported from module ", tm))))
@@ -15482,44 +15556,442 @@ func xaModTopDeclDefs(forms any, modmap any, stbl any, defs any) any {
 	}
 }
 
+// Checks whether `xs` is a proper list of non-empty strings (for validating `__xa_mod_meta` lists).
+func xaModValidStrListP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) == nil) {
+		return nil
+	} else if (stringp(alHead(xs)) && (alLen(alHead(xs)) > 0)) {
+		return xaModValidStrListP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Checks whether `xs` is a proper list of `(name . arity)` pairs with non-empty string names and non-negative fixnum arities.
+func xaModValidTypListP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) == nil) {
+		return nil
+	} else {
+		e := alHead(xs)
+		if (pairp(e) &&
+			stringp(alHead(e)) &&
+			(alLen(alHead(e)) > 0) &&
+			numberp(alTail(e)) &&
+			alTruthy(xaFixnumFits(alTail(e))) &&
+			(alTail(e) >= 0)) {
+			return xaModValidTypListP(alTail(xs))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Validates the shape and invariants of an `(__xa_mod_meta name exps typs nullaries macs)` XIF record.
+func xaModValidMetaP(m any) any {
+	return alAnd(
+		pairp(m),
+		func() any {
+			return alAnd(
+				xaProperListP(m),
+				func() any {
+					return alAnd(
+						alEqual(xaListLen(m), 6),
+						func() any {
+							return alAnd(
+								symbolp(alHead(m)),
+								func() any {
+									return alAnd(
+										alEqual(stringDowncase(alStr(alHead(m))), "__xa_mod_meta"),
+										func() any {
+											return alAnd(
+												stringp(nth(1, m)),
+												func() any {
+													return alAnd(
+														xaModValidNameP(stringDowncase(nth(1, m))),
+														func() any {
+															return alAnd(
+																xaModValidStrListP(nth(2, m)),
+																func() any {
+																	return alAnd(
+																		xaModValidTypListP(nth(3, m)),
+																		func() any {
+																			return alAnd(xaModValidStrListP(nth(4, m)), func() any { return xaModValidStrListP(nth(5, m)) })
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Inserts every lowercased string in `xs` into an AVL map bound to `val`.
+func xaModAvlFromStrs(xs any, val any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaModAvlFromStrs(alTail(xs), val, xaAvlPut(stringDowncase(alHead(xs)), val, acc))
+	}
+}
+
+// Inserts every `(name . arity)` entry in `xs` into a type-arity AVL map.
+func xaModAvlFromTyps(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		e := alHead(xs)
+		return xaModAvlFromTyps(alTail(xs), xaAvlPut(stringDowncase(alHead(e)), alTail(e), acc))
+	}
+}
+
+// Extracts sibling `(__xa_mod_meta ...)` records from XIF metadata into an initial `modmap` for cross-unit imports.
+func xaModIfmMods(ifm any, acc any) any {
+	if (ifm == nil) {
+		return acc
+	} else {
+		m := alHead(ifm)
+		if (pairp(m) && symbolp(alHead(m)) && alEqual(stringDowncase(alStr(alHead(m))), "__xa_mod_meta")) {
+			if (xaModValidMetaP(m) == nil) {
+				panic("Module error: malformed __xa_mod_meta record")
+			} else {
+				mnm := stringDowncase(nth(1, m))
+				expmap := xaModAvlFromStrs(nth(2, m), true, nil)
+				typmap := xaModAvlFromTyps(nth(3, m), nil)
+				adtset := xaModAvlFromStrs(nth(4, m), alSym("nullary"), nil)
+				macset := xaModAvlFromStrs(nth(5, m), true, nil)
+				mrec := []any{expmap, expmap, typmap, adtset, macset}
+				return xaModIfmMods(alTail(ifm), xaAvlPut(mnm, mrec, acc))
+			}
+		} else {
+			return xaModIfmMods(alTail(ifm), acc)
+		}
+	}
+}
+
+// Seeds `mod-exptyps` (module -> exported type-arity AVL map) from pre-seeded sibling module interfaces.
+func xaModSeedExptyps(ks any, modmap any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		mrec := alTail(xaAvlGet(k, modmap))
+		expmap := nth(0, mrec)
+		typmap := nth(2, mrec)
+		exptyps := xaModFilterExpTypes(xaAvlKeysStk([]any{typmap}, nil), typmap, expmap, nil)
+		return xaModSeedExptyps(alTail(ks), modmap, xaAvlPut(k, exptyps, acc))
+	}
+}
+
+// Collects exported `(name . arity)` pairs from a module's `typmap` and `expmap`.
+func xaModExportedTypPairs(ks any, typmap any, expmap any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		k := alHead(ks)
+		if (!(xaSbHasP(k, expmap) == nil)) {
+			return xaModExportedTypPairs(
+				alTail(ks),
+				typmap,
+				expmap,
+				alCons(alCons(k, alTail(xaAvlGet(k, typmap))), acc),
+			)
+		} else {
+			return xaModExportedTypPairs(alTail(ks), typmap, expmap, acc)
+		}
+	}
+}
+
+// Collects exported nullary ADT variant names from a module's `adtset` and `expmap`.
+func xaModExportedNullaries(ks any, adtset any, expmap any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		k := alHead(ks)
+		if ((!(xaSbHasP(k, expmap) == nil)) && alTruthy(xaModIsNullaryAdtP(k, adtset))) {
+			return xaModExportedNullaries(alTail(ks), adtset, expmap, alCons(k, acc))
+		} else {
+			return xaModExportedNullaries(alTail(ks), adtset, expmap, acc)
+		}
+	}
+}
+
+// Collects exported `defmacro` names from a module's `macset` and `expmap`.
+func xaModExportedMacs(ks any, expmap any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		k := alHead(ks)
+		if (!(xaSbHasP(k, expmap) == nil)) {
+			return xaModExportedMacs(alTail(ks), expmap, alCons(k, acc))
+		} else {
+			return xaModExportedMacs(alTail(ks), expmap, acc)
+		}
+	}
+}
+
+// Serializes one module's collected interface `mrec` into an XIF `(__xa_mod_meta ...)` form.
+func xaModMrecToMeta(mname any, mrec any) any {
+	expmap := nth(0, mrec)
+	typmap := nth(2, mrec)
+	adtset := nth(3, mrec)
+	macset := nth(4, mrec)
+	exps := xaAvlKeysStk([]any{expmap}, nil)
+	typs := xaModExportedTypPairs(xaAvlKeysStk([]any{typmap}, nil), typmap, expmap, nil)
+	nullaries := xaModExportedNullaries(xaAvlKeysStk([]any{adtset}, nil), adtset, expmap, nil)
+	macs := xaModExportedMacs(xaAvlKeysStk([]any{macset}, nil), expmap, nil)
+	return []any{alSym("__xa_mod_meta"), mname, exps, typs, nullaries, macs}
+}
+
+// Extracts `(__xa_mod_meta ...)` forms and local module names for all `(module ...)` blocks declared in `forms`.
+func xaModExtractMetasLoop(forms any, modmap any, macc any, nacc any) any {
+	if (forms == nil) {
+		return alCons(reverse(macc), reverse(nacc))
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "module") &&
+			pairp(alTail(f)) &&
+			symbolp(nth(1, f))) {
+			mname := stringDowncase(alStr(nth(1, f)))
+			mhit := xaAvlGet(mname, modmap)
+			if (mhit == nil) {
+				return xaModExtractMetasLoop(alTail(forms), modmap, macc, nacc)
+			} else {
+				return xaModExtractMetasLoop(
+					alTail(forms),
+					modmap,
+					alCons(xaModMrecToMeta(mname, alTail(mhit)), macc),
+					alCons(mname, nacc),
+				)
+			}
+		} else {
+			return xaModExtractMetasLoop(alTail(forms), modmap, macc, nacc)
+		}
+	}
+}
+
+// Computes `(mod-metas . privmap)` for all `(module ...)` blocks declared in a compilation unit, seeded by sibling `ifm`.
+func xaModUnitIface(forms any, ifm any) any {
+	outerTypes := xaModIfmTypes(ifm, nil)
+	seedMods := xaModIfmMods(ifm, nil)
+	globalTypes := xaModPrescanTypes(forms, outerTypes)
+	globalDecls := xaModPutTdecls(xaAvlKeysStk([]any{globalTypes}, nil), globalTypes, nil)
+	modExptyps := xaModPrescanModExptyps(
+		forms,
+		xaModSeedExptyps(xaAvlKeysStk([]any{seedMods}, nil), seedMods, nil),
+	)
+	col := xaModCollectLoop(forms, seedMods, nil, nil, nil, globalDecls, modExptyps)
+	modmap := nth(0, col)
+	ex := xaModExtractMetasLoop(forms, modmap, nil, nil)
+	privmap := xaModBuildPrivmapLoop(alTail(ex), modmap, nil)
+	return alCons(alHead(ex), privmap)
+}
+
+// Rewrites generated `defun`/`def` forms whose names appear in `privmap` to `defun-local` so private module struct/data helpers stay unexported in XAO.
+func xaModLocalizePrivDefs(forms any, privmap any, acc any) any {
+	if (privmap == nil) {
+		return forms
+	} else if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		nf := func() any {
+			if (pairp(f) &&
+				symbolp(alHead(f)) &&
+				pairp(alTail(f)) &&
+				alTruthy(func() any {
+					hn := stringDowncase(alStr(alHead(f)))
+					return (alEqual(hn, "defun") || alEqual(hn, "def"))
+				}())) {
+				fn0 := xaDefHdrName(nth(1, f))
+				if ((!(fn0 == nil)) && (!(xaSbHasP(stringDowncase(alStr(fn0)), privmap) == nil))) {
+					return alCons(alSym("defun-local"), alTail(f))
+				} else {
+					return f
+				}
+			} else {
+				return f
+			}
+		}()
+		return xaModLocalizePrivDefs(alTail(forms), privmap, alCons(nf, acc))
+	}
+}
+
+// Filters a list of generated `defun` forms to only those not listed as module-private in `privmap`, returning `(pub-defs . pub-name-set)`.
+func xaModFilterPubDefs(defs any, privmap any, dacc any, nset any) any {
+	if (defs == nil) {
+		return alCons(reverse(dacc), nset)
+	} else {
+		f := alHead(defs)
+		fn0 := func() any { if (pairp(f) && pairp(alTail(f))) { return xaDefHdrName(nth(1, f)) }; return nil }()
+		low := func() any { if (fn0 == nil) { return "" }; return stringDowncase(alStr(fn0)) }()
+		if ((!(privmap == nil)) && (!(fn0 == nil)) && (!(xaSbHasP(low, privmap) == nil))) {
+			return xaModFilterPubDefs(alTail(defs), privmap, dacc, nset)
+		} else {
+			return xaModFilterPubDefs(
+				alTail(defs),
+				privmap,
+				alCons(f, dacc),
+				func() any { if (fn0 == nil) { return nset }; return xaAvlPut(low, true, nset) }(),
+			)
+		}
+	}
+}
+
+// Checks whether any public generated function name in `ks` has prefix `pfx` (`"<struct>-"`).
+func xaModAnyKeyPrefixP(ks any, pfx any, plen any) any {
+	if (ks == nil) {
+		return nil
+	} else if ((alLen(alHead(ks)) >= plen) && alEqual(alSub(alHead(ks), 0, plen), pfx)) {
+		return true
+	} else {
+		return xaModAnyKeyPrefixP(alTail(ks), pfx, plen)
+	}
+}
+
+// Checks whether any variant constructor, predicate, or field accessor of a `data` meta is publicly exported in `pub-set`.
+func xaModAnyVmetaPubP(vmeta any, pubSet any, pubKeys any) any {
+	if (vmeta == nil) {
+		return nil
+	} else {
+		vname := stringDowncase(alHead(alHead(vmeta)))
+		vpfx := alCat(vname, "-")
+		if ((!(xaSbHasP(vname, pubSet) == nil)) ||
+			(!(xaSbHasP(alCat(vname, "-p"), pubSet) == nil)) ||
+			alTruthy(xaModAnyKeyPrefixP(pubKeys, vpfx, alLen(vpfx)))) {
+			return true
+		} else {
+			return xaModAnyVmetaPubP(alTail(vmeta), pubSet, pubKeys)
+		}
+	}
+}
+
+// Filters XIF1 metas to omit completely private module types unless referenced in an exported function's signature (`sig-types`),
+// keeping `(__xa_data_base name base)` reservations for private `data` ADTs so whole-program tag-base allocation never collides.
+func xaModFilterPubMetas(metas any, privmap any, pubSet any, pubKeys any, sigTypes any, acc any) any {
+	if (privmap == nil) {
+		return metas
+	} else if (metas == nil) {
+		return reverse(acc)
+	} else {
+		m := alHead(metas)
+		mh := func() any { if (pairp(m) && symbolp(alHead(m))) { return stringDowncase(alStr(alHead(m))) }; return "" }()
+		nm := func() any { if (pairp(m) && pairp(alTail(m)) && stringp(nth(1, m))) { return stringDowncase(nth(1, m)) }; return "" }()
+		inSig := ((!(sigTypes == nil)) && (!(xaSbHasP(nm, sigTypes) == nil)))
+		keep := func() any {
+			if alEqual(mh, "__xa_type_meta") {
+				return alOr((xaSbHasP(nm, privmap) == nil), func() any { return inSig })
+			} else if alEqual(mh, "__xa_struct_meta") {
+				if ((xaSbHasP(nm, privmap) == nil) || alTruthy(inSig)) {
+					return true
+				} else {
+					mp := xaSplitModPrefix(nm)
+					mk := alCat(alHead(mp), alCat("make-", alTail(mp)))
+					spfx := alCat(nm, "-")
+					return alOr(
+						(!(xaSbHasP(mk, pubSet) == nil)),
+						func() any {
+							return alOr(
+								(!(xaSbHasP(alCat(nm, "-p"), pubSet) == nil)),
+								func() any {
+									return xaModAnyKeyPrefixP(pubKeys, spfx, alLen(spfx))
+								},
+							)
+						},
+					)
+				}
+			} else if alEqual(mh, "__xa_data_meta") {
+				if ((xaSbHasP(nm, privmap) == nil) || alTruthy(inSig)) {
+					return true
+				} else {
+					return alOr(
+						(!(xaSbHasP(alCat(nm, "-p"), pubSet) == nil)),
+						func() any {
+							return alAnd(
+								pairp(alTail(alTail(alTail(m)))),
+								func() any {
+									return xaModAnyVmetaPubP(nth(3, m), pubSet, pubKeys)
+								},
+							)
+						},
+					)
+				}
+			} else {
+				return true
+			}
+		}()
+		acc1 := func() any {
+			if alTruthy(keep) {
+				return alCons(m, acc)
+			} else if (alEqual(mh, "__xa_data_meta") && pairp(alTail(alTail(m)))) {
+				return alCons([]any{alSym("__xa_data_base"), nm, nth(2, m)}, acc)
+			} else {
+				return acc
+			}
+		}()
+		return xaModFilterPubMetas(alTail(metas), privmap, pubSet, pubKeys, sigTypes, acc1)
+	}
+}
+
 // Collects XIF type names for field parsing without treating them as local module members.
 func xaModIfmTypes(ifm any, acc any) any {
 	if (ifm == nil) {
 		return acc
 	} else {
 		m := alHead(ifm)
-		hn := alHead(m)
-		nm := stringDowncase(nth(1, m))
-		arity := func() any {
-			if alEqual(hn, alSym("__xa_type_meta")) {
-				return nth(2, m)
-			} else if (pairp(alTail(alTail(alTail(alTail(m))))) && numberp(nth(4, m))) {
-				return nth(4, m)
-			} else {
-				return 0
-			}
-		}()
-		return xaModIfmTypes(alTail(ifm), xaAvlPut(nm, arity, acc))
+		hn := func() any { if (pairp(m) && symbolp(alHead(m))) { return alHead(m) }; return nil }()
+		if ((hn == nil) || alEqual(hn, alSym("__xa_mod_meta")) || alEqual(hn, alSym("__xa_data_base"))) {
+			return xaModIfmTypes(alTail(ifm), acc)
+		} else {
+			nm := stringDowncase(nth(1, m))
+			arity := func() any {
+				if alEqual(hn, alSym("__xa_type_meta")) {
+					return nth(2, m)
+				} else if (pairp(alTail(alTail(alTail(alTail(m))))) && numberp(nth(4, m))) {
+					return nth(4, m)
+				} else {
+					return 0
+				}
+			}()
+			return xaModIfmTypes(alTail(ifm), xaAvlPut(nm, arity, acc))
+		}
 	}
 }
 
-// Module-system expander with optional sibling type metadata and Phase-1 XIF partial-discovery flag.
+// Module-system expander with optional sibling type and module metadata and Phase-1 XIF partial-discovery flag.
 func xaExpandModulesIfOpt(forms any, ifm any, partial any) any {
-	return xaExpandModulesWithTypesOpt(forms, xaModIfmTypes(ifm, nil), partial)
+	return xaExpandModulesWithModsOpt(forms, xaModIfmTypes(ifm, nil), xaModIfmMods(ifm, nil), partial)
 }
 
-// Module-system expander with optional sibling type metadata for XAO builds.
+// Module-system expander with optional sibling type and module metadata for XAO builds.
 func xaExpandModulesIf(forms any, ifm any) any {
 	return xaExpandModulesIfOpt(forms, ifm, nil)
 }
 
-// Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
-// collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
-func xaExpandModulesWithTypesOpt(forms any, outerTypes any, partial any) any {
+// Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
+// sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
+func xaExpandModulesWithModsOpt(forms any, outerTypes any, seedMods any, partial any) any {
 	globalTypes := xaModPrescanTypes(forms, outerTypes)
 	globalDecls := xaModPutTdecls(xaAvlKeysStk([]any{globalTypes}, nil), globalTypes, nil)
-	modExptyps := xaModPrescanModExptyps(forms, nil)
-	col := xaModCollectLoop(forms, nil, nil, nil, nil, globalDecls, modExptyps)
+	seedExptyps := func() any { if (seedMods == nil) { return nil }; return xaModSeedExptyps(xaAvlKeysStk([]any{seedMods}, nil), seedMods, nil) }()
+	modExptyps := xaModPrescanModExptyps(forms, seedExptyps)
+	col := xaModCollectLoop(forms, seedMods, nil, nil, nil, globalDecls, modExptyps)
 	modmap := nth(0, col)
 	toptypes := nth(2, col)
 	topadt := nth(3, col)
@@ -15549,6 +16021,12 @@ func xaExpandModulesWithTypesOpt(forms any, outerTypes any, partial any) any {
 		authcounts := xaModBuildAuthcounts(globalDecls, rws, nil)
 		return alCons([]any{alSym("__xa_mod_priv_meta"), privmap, authcounts}, rws)
 	}
+}
+
+// Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
+// collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
+func xaExpandModulesWithTypesOpt(forms any, outerTypes any, partial any) any {
+	return xaExpandModulesWithModsOpt(forms, outerTypes, nil, partial)
 }
 
 // Flatten modules with the outer type namespace available for field syntax, not member qualification.
@@ -17459,35 +17937,112 @@ func xaMacMetaTparams(f any) any {
 	}
 }
 
-// Populates an initial macro table and `__all_tparams` set from cross-module interface metadata forms. A linker
-// `(__xa_data_base "name" base)` pin records the whole-program tag base the unit's own `data name` must take.
-func xaMacSeedMetas(ms any, stbl any, alltp any) any {
+// Checks whether a qualified name `mod/base` belongs to a sibling module in `seed-mods` that does NOT export `base`.
+func xaMacSeedIsPrivP(nm any, seedMods any) any {
+	if (seedMods == nil) {
+		return nil
+	} else {
+		sl := xaModLastSlash(nm, 0, -1)
+		if (sl <= 0) {
+			return nil
+		} else {
+			mhit := xaAvlGet(alSub(nm, 0, sl), seedMods)
+			if (mhit == nil) {
+				return nil
+			} else {
+				return (xaSbHasP(alSub(nm, (sl + 1), alLen(nm)), nth(0, alTail(mhit))) == nil)
+			}
+		}
+	}
+}
+
+// Filters a sibling `__xa_data_meta` variant list to exclude module-private variants before registering `__data_var:` pattern heads.
+func xaMacSeedPubVmeta(vmeta any, seedMods any, acc any) any {
+	if (vmeta == nil) {
+		return reverse(acc)
+	} else {
+		ent := alHead(vmeta)
+		vname := stringDowncase(alHead(ent))
+		return xaMacSeedPubVmeta(
+			alTail(vmeta),
+			seedMods,
+			func() any { if alTruthy(xaMacSeedIsPrivP(vname, seedMods)) { return acc }; return alCons(ent, acc) }(),
+		)
+	}
+}
+
+// Registers a sibling `__xa_data_meta` into `stbl` while omitting module-private variants from pattern matching,
+// failing closed when a different type already owns the same tag base.
+func xaMacSeedDataMetaVis(f any, seedMods any, stbl any) any {
+	tname := stringDowncase(nth(1, f))
+	base := nth(2, f)
+	owner := xaAvlGet(alCat("__data_base:", alStr(base)), stbl)
+	_bchk := func() any { if ((owner == nil) || alEqual(alTail(owner), tname)) { return true }; return func() any { panic(alCat("Data error: ADT tag base ", alCat(alStr(base), alCat(" is shared by ", alCat(alTail(owner), alCat(" and ", tname)))))) }() }()
+	vmeta := nth(3, f)
+	ntparams := func() any { if (pairp(alTail(alTail(alTail(alTail(f))))) && numberp(nth(4, f))) { return nth(4, f) }; return 0 }()
+	tparams := func() any { if pairp(alTail(alTail(alTail(alTail(alTail(f)))))) { return nth(5, f) }; return nil }()
+	rawvars := func() any { if pairp(alTail(alTail(alTail(alTail(alTail(alTail(f))))))) { return nth(6, f) }; return nil }()
+	pubVmeta := func() any { if (seedMods == nil) { return vmeta }; return xaMacSeedPubVmeta(vmeta, seedMods, nil) }()
+	s0 := xaAvlPut(
+		alCat("__data_base:", alStr(base)),
+		tname,
+		xaAvlPut(
+			alCat("__data_type:", tname),
+			[]any{tname, base, vmeta, ntparams, tparams, rawvars},
+			xaAvlPut(alCat("__typ_decl:", tname), []any{true, ntparams, tparams}, stbl),
+		),
+	)
+	return xaMacDataPutVars(pubVmeta, tname, base, vmeta, s0)
+}
+
+// Tail-recursive worker for `xa-mac-seed-metas` respecting sibling module export privacy from `seed-mods`.
+func xaMacSeedMetasLoop(ms any, seedMods any, stbl any, alltp any) any {
 	if (ms == nil) {
 		return xaAvlPut("__all_tparams", alltp, stbl)
 	} else {
 		f := alHead(ms)
 		if (pairp(f) && alEqual(alHead(f), alSym("__xa_struct_meta"))) {
-			return xaMacSeedMetas(
-				alTail(ms),
-				xaMacSeedStructMeta(f, stbl),
-				xaStrListToAvl(xaMacMetaTparams(f), alltp),
-			)
+			nm := stringDowncase(nth(1, f))
+			s1 := func() any {
+				if alTruthy(xaMacSeedIsPrivP(nm, seedMods)) {
+					return xaAvlPut(
+						alCat("__typ_decl:", nm),
+						[]any{
+							true,
+							func() any { if (pairp(alTail(alTail(alTail(alTail(f))))) && numberp(nth(4, f))) { return nth(4, f) }; return 0 }(),
+							xaMacMetaTparams(f),
+						},
+						stbl,
+					)
+				} else {
+					return xaMacSeedStructMeta(f, stbl)
+				}
+			}()
+			return xaMacSeedMetasLoop(alTail(ms), seedMods, s1, xaStrListToAvl(xaMacMetaTparams(f), alltp))
 		} else if (pairp(f) && alEqual(alHead(f), alSym("__xa_data_meta"))) {
-			return xaMacSeedMetas(
+			return xaMacSeedMetasLoop(
 				alTail(ms),
-				xaMacSeedDataMeta(f, stbl),
+				seedMods,
+				xaMacSeedDataMetaVis(f, seedMods, stbl),
 				xaStrListToAvl(xaMacMetaTparams(f), alltp),
 			)
 		} else if (pairp(f) && alEqual(alHead(f), alSym("__xa_data_base"))) {
-			return xaMacSeedMetas(
+			return xaMacSeedMetasLoop(
 				alTail(ms),
+				seedMods,
 				xaAvlPut(alCat("__data_base_pin:", stringDowncase(nth(1, f))), nth(2, f), stbl),
 				alltp,
 			)
 		} else {
-			return xaMacSeedMetas(alTail(ms), stbl, alltp)
+			return xaMacSeedMetasLoop(alTail(ms), seedMods, stbl, alltp)
 		}
 	}
+}
+
+// Populates an initial macro table and `__all_tparams` set from cross-module interface metadata forms. A linker
+// `(__xa_data_base "name" base)` pin records the whole-program tag base the unit's own `data name` must take.
+func xaMacSeedMetas(ms any, stbl any, alltp any) any {
+	return xaMacSeedMetasLoop(ms, xaModIfmMods(ms, nil), stbl, alltp)
 }
 
 // Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for

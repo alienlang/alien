@@ -129,6 +129,12 @@ func xaAirRtW2pData() any {
 		},
 		[]any{
 			alSym("data"),
+			"rt_d_w2p_msg_id0",
+			"string",
+			"node-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n",
+		},
+		[]any{
+			alSym("data"),
 			"rt_d_w2p_msg_xfer_big",
 			"string",
 			"Task value too large to transfer between threads (over 512 MiB)\n",
@@ -6140,7 +6146,7 @@ func xaAirRtW2pLockCodecRoutines() any {
 								alSym("let*"),
 								[]any{
 									[]any{
-										alSym("raw_v"),
+										alSym("raw0"),
 										alSym("i64"),
 										[]any{
 											alSym("load"),
@@ -6155,6 +6161,34 @@ func xaAirRtW2pLockCodecRoutines() any {
 										[]any{alSym("if"), []any{alSym("=="), alSym("sub"), 72}, 8, 11},
 									},
 									[]any{alSym("ep"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("est")}},
+									[]any{
+										alSym("raw_v"),
+										alSym("i64"),
+										[]any{
+											alSym("if"),
+											[]any{
+												alSym("and"),
+												[]any{alSym("=="), alSym("sub"), 72},
+												[]any{alSym("=="), []any{alSym("load"), alSym("i64"), alSym("ep"), 24}, 1},
+												[]any{alSym("=="), []any{alSym("shr"), alSym("raw0"), 32}, 0},
+											},
+											[]any{
+												alSym("or"),
+												alSym("raw0"),
+												[]any{
+													alSym("shl"),
+													[]any{
+														alSym("load-acq"),
+														alSym("i64"),
+														[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_node_id"}},
+														0,
+													},
+													32,
+												},
+											},
+											alSym("raw0"),
+										},
+									},
 									[]any{alSym("m"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ep"), 0}},
 									[]any{alSym("u"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ep"), 8}},
 								},
@@ -8113,10 +8147,10 @@ func xaAirRtW2pLockCodecRoutines() any {
 								[]any{alSym("ret"), []any{alSym("call"), "rt_w2p_dec_fail", alSym("cst")}},
 							},
 							[]any{
-								alSym("let"),
+								alSym("let*"),
 								[]any{
 									[]any{
-										alSym("raw_v"),
+										alSym("raw0"),
 										alSym("i64"),
 										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 0},
 									},
@@ -8124,6 +8158,21 @@ func xaAirRtW2pLockCodecRoutines() any {
 										alSym("hdr"),
 										alSym("i64"),
 										[]any{alSym("if"), []any{alSym("=="), alSym("op"), 8}, 4168, 4312},
+									},
+									[]any{
+										alSym("raw_v"),
+										alSym("i64"),
+										[]any{
+											alSym("if"),
+											[]any{
+												alSym("and"),
+												[]any{alSym("=="), alSym("op"), 8},
+												[]any{alSym("!="), alSym("is_rem"), 0},
+												[]any{alSym("=="), []any{alSym("shr"), alSym("raw0"), 32}, 0},
+											},
+											[]any{alSym("or"), alSym("raw0"), -4294967296},
+											alSym("raw0"),
+										},
 									},
 								},
 								[]any{alSym("store"), alSym("i64"), alSym("cp"), 0, []any{alSym("+"), alSym("cur"), 8}},
@@ -23983,7 +24032,11 @@ func xaAirRtW2pActorRoutines() any {
 						},
 						[]any{
 							alSym("if"),
-							[]any{alSym("!="), alSym("dst_node"), alSym("my_node")},
+							[]any{
+								alSym("and"),
+								[]any{alSym("!="), alSym("dst_node"), alSym("my_node")},
+								[]any{alSym("!="), alSym("dst_node"), 0},
+							},
 							[]any{
 								alSym("tailcall"),
 								"rt_w2p_send_remote",
@@ -24886,7 +24939,11 @@ func xaAirRtW2pActorRoutines() any {
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym("=="), alSym("dst_node"), alSym("my_node")},
+						[]any{
+							alSym("or"),
+							[]any{alSym("=="), alSym("dst_node"), alSym("my_node")},
+							[]any{alSym("=="), alSym("dst_node"), 0},
+						},
 						[]any{
 							alSym("let"),
 							[]any{
@@ -27966,6 +28023,19 @@ func xaAirRtW2pTcpRoutines() any {
 						alSym("if"),
 						[]any{
 							alSym("or"),
+							[]any{alSym("=="), alSym("ni"), 0},
+							[]any{alSym("=="), alSym("ni"), 4294967295},
+						},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2p_msg_id0"}},
+							[]any{alSym("ret"), []any{nil}},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("or"),
 							[]any{alSym("<"), alSym("ni"), 0},
 							[]any{alSym("u>"), alSym("ni"), 4294967295},
 							[]any{alSym("<"), alSym("pi"), 0},
@@ -28239,6 +28309,19 @@ func xaAirRtW2pTcpRoutines() any {
 					[]any{
 						[]any{alSym("ni"), alSym("i64"), []any{alSym("sar"), alSym("wn"), 3}},
 						[]any{alSym("pi"), alSym("i64"), []any{alSym("sar"), alSym("wp"), 3}},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("or"),
+							[]any{alSym("=="), alSym("ni"), 0},
+							[]any{alSym("=="), alSym("ni"), 4294967295},
+						},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2p_msg_id0"}},
+							[]any{alSym("ret"), []any{nil}},
+						},
 					},
 					[]any{
 						alSym("if"),

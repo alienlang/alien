@@ -97,6 +97,12 @@ xa_air_rt_w2p_data() ->
     ],
     [
         data,
+        "rt_d_w2p_msg_id0",
+        "string",
+        "node-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n"
+    ],
+    [
+        data,
         "rt_d_w2p_msg_xfer_big",
         "string",
         "Task value too large to transfer between threads (over 512 MiB)\n"
@@ -2845,9 +2851,19 @@ xa_air_rt_w2p_lock_codec_routines() ->
                             [
                                 'let*',
                                 [
-                                    [raw_v, i64, [load, i64, ['i64->ptr', ['-', w, 5]], 8]],
+                                    [raw0, i64, [load, i64, ['i64->ptr', ['-', w, 5]], 8]],
                                     [op, i64, ['if', ['==', sub, 72], 8, 11]],
                                     [ep, ptr, ['i64->ptr', est]],
+                                    [
+                                        raw_v,
+                                        i64,
+                                        [
+                                            'if',
+                                            ['and', ['==', sub, 72], ['==', [load, i64, ep, 24], 1], ['==', [shr, raw0, 32], 0]],
+                                            ['or', raw0, [shl, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_node_id"]], 0], 32]],
+                                            raw0
+                                        ]
+                                    ],
                                     [m, i64, [load, i64, ep, 0]],
                                     [u, i64, [load, i64, ep, 8]]
                                 ],
@@ -3751,8 +3767,21 @@ xa_air_rt_w2p_lock_codec_routines() ->
                             progn,
                             ['if', ['u>', ['+', cur, 8], 'end'], [ret, [call, "rt_w2p_dec_fail", cst]]],
                             [
-                                'let',
-                                [[raw_v, i64, [load, i64, ['i64->ptr', cur], 0]], [hdr, i64, ['if', ['==', op, 8], 4168, 4312]]],
+                                'let*',
+                                [
+                                    [raw0, i64, [load, i64, ['i64->ptr', cur], 0]],
+                                    [hdr, i64, ['if', ['==', op, 8], 4168, 4312]],
+                                    [
+                                        raw_v,
+                                        i64,
+                                        [
+                                            'if',
+                                            ['and', ['==', op, 8], ['!=', is_rem, 0], ['==', [shr, raw0, 32], 0]],
+                                            ['or', raw0, -4294967296],
+                                            raw0
+                                        ]
+                                    ]
+                                ],
                                 [store, i64, cp, 0, ['+', cur, 8]],
                                 [
                                     'let',
@@ -11331,7 +11360,11 @@ xa_air_rt_w2p_actor_routines() ->
                             [dst_local, i64, ['and', raw_pid, 4294967295]],
                             [my_node, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_node_id"]], 0]]
                         ],
-                        ['if', ['!=', dst_node, my_node], [tailcall, "rt_w2p_send_remote", raw_pid, dst_node, msg]],
+                        [
+                            'if',
+                            ['and', ['!=', dst_node, my_node], ['!=', dst_node, 0]],
+                            [tailcall, "rt_w2p_send_remote", raw_pid, dst_node, msg]
+                        ],
                         [
                             'let*',
                             [
@@ -11787,7 +11820,7 @@ xa_air_rt_w2p_actor_routines() ->
                     ],
                     [
                         'if',
-                        ['==', dst_node, my_node],
+                        ['or', ['==', dst_node, my_node], ['==', dst_node, 0]],
                         [
                             'let',
                             [[target, i64, [call, "rt_w2p_actor_lookup", dst_local]]],
@@ -13288,6 +13321,11 @@ xa_air_rt_w2p_tcp_routines() ->
                     [[ni, i64, [sar, wn, 3]], [pi, i64, [sar, wp, 3]]],
                     [
                         'if',
+                        ['or', ['==', ni, 0], ['==', ni, 4294967295]],
+                        [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w2p_msg_id0"]], [ret, [nil]]]
+                    ],
+                    [
+                        'if',
                         ['or', ['<', ni, 0], ['u>', ni, 4294967295], ['<', pi, 0], ['>', pi, 65535]],
                         [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
                     ],
@@ -13435,6 +13473,11 @@ xa_air_rt_w2p_tcp_routines() ->
                 [
                     'let',
                     [[ni, i64, [sar, wn, 3]], [pi, i64, [sar, wp, 3]]],
+                    [
+                        'if',
+                        ['or', ['==', ni, 0], ['==', ni, 4294967295]],
+                        [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w2p_msg_id0"]], [ret, [nil]]]
+                    ],
                     [
                         'if',
                         ['or', ['<', ni, 0], ['u>', ni, 4294967295], ['<', pi, 1], ['>', pi, 65535]],

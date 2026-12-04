@@ -537,7 +537,6 @@ func xaAcrCShowSelftest(res any) any {
 }
 
 // True when the quad right after (label lbl) in normalized .data xs holds exactly v.
-// local
 func xaAcrCQuadAfterP(xs any, lbl any, v any) any {
 	if ((xs == nil) || (alTail(xs) == nil)) {
 		return nil

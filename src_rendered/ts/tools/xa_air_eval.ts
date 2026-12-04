@@ -1732,8 +1732,9 @@ export function xaireReifyMemVal(v: unknown, mem: XaaeMemMap): unknown {
 }
 
 /**
- * Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href or an arena wrapper through
- * pairs, vectors or maps; such keys need a canonical form because host `equal` would compare their addresses/generations.
+ * Worklist walk: true when a (dereferenced) map key is an AIR-L heap href, or reaches an href, arena wrapper, or
+ * internal map-entry box (xaire-mkv / nanreg) through pairs, vectors, structs or maps; such keys need a canonical form
+ * because host `equal` would compare their addresses, generations, or internal wrapper boxes.
  */
 export function xaireKeyCanonLoop(wl: XaaeAnyList, top: boolean): boolean {
   if ((wl === null)) {
@@ -1749,6 +1750,10 @@ export function xaireKeyCanonLoop(wl: XaaeAnyList, top: boolean): boolean {
       } else {
         return true;
       }
+    } else if (al_truthy(xaireTagHeadP(v, sym("xaire-struct")))) {
+      return xaireKeyCanonLoop(append(nth(2n, v), rem), null);
+    } else if ((al_truthy(xaireMkvP(v)) || al_truthy(xaireNanregKeyP(v)))) {
+      return true;
     } else if ((pairp(v) && (!al_truthy(xaireRawP(v))) && (!al_truthy(xaireSpecialValP(v))))) {
       return xaireKeyCanonLoop(cons(head(v), cons(tail(v), rem)), null);
     } else if (vecp(v)) {

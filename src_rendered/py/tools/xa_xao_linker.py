@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 679 fns, 0 structs | 188 effectful]
+# [Alien pure view (python) | 690 fns, 0 structs | 193 effectful]
 # effects: sys-exec=37, spawn=7, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1741,7 +1741,13 @@ def xal_decode_xao2(raw: str):
         p18 = al_wrap((p17 + l_ce))
         p19 = al_wrap((p18 + l_cc))
         p20 = al_wrap((p19 + l_bt))
-        if ((not al_num_eq((l_tr & 7), 0)) or (not al_num_eq((l_cr & 7), 0))):
+        if (not al_num_eq((flags & -32), 0)):
+            raise RuntimeError("Malformed XAO7 flags")
+        elif al_num_eq(l_id, 0):
+            raise RuntimeError("Malformed XAO7 empty obj_id")
+        elif (al_truthy(is_a64) and (not al_num_eq((l_tb & 3), 0))):
+            raise RuntimeError("Malformed XAO7 AArch64 .text length (not a multiple of 4)")
+        elif ((not al_num_eq((l_tr & 7), 0)) or (not al_num_eq((l_cr & 7), 0))):
             raise RuntimeError("Malformed XAO7 relocation table length")
         elif (not al_num_eq(p20, n)):
             raise RuntimeError("Corrupted XAO7 payload length mismatch")
@@ -1781,6 +1787,15 @@ def xal_decode_xao2(raw: str):
                 ute
             ], None)
 
+# Decode an XAO7 binary payload, converting decoder errors into `(values nil err)` instead of raising.
+# !caps: !try
+def xal_decode_xao2_safe(raw: str):
+    r = xa_try((lambda : (lambda o, e: cons(o, e))(*(xal_decode_xao2(raw)))))
+    if al_eq(al_at(r, 0), sym("ok")):
+        return (head(al_at(r, 1)), tail(al_at(r, 1)))
+    else:
+        return (None, str(al_at(r, 1)))
+
 # Authenticate a cached .xao2 file via HMAC-SHA256 and decode its XAO7 payload.
 # !caps: (!fs-ro !try)
 def xal_load_xao2_file(key: str, path: str):
@@ -1788,7 +1803,7 @@ def xal_load_xao2_file(key: str, path: str):
     if (raw is None):
         return (None, ("Missing or unauthenticated XAO2 cache file: " + path))
     else:
-        return xal_decode_xao2(raw)
+        return xal_decode_xao2_safe(raw)
 
 # XAO1 ASCII Serializer (canonical format matching xa_xao_builder)
 # Unpack length-prefixed external relocation symbol strings into a 2-level 256-way vector.
@@ -2128,7 +2143,11 @@ def xal_parse_exp_args(s: str, p0: int, end: int):
                         n1 = xal_unesc_slice(s, a0, a1)
                         n2 = xal_unesc_slice(s, b0, b1)
                         n3 = xal_unesc_slice(s, c0, c1)
-                        if (al_truthy(ok) and (not (n1 is None)) and (not (n2 is None)) and (not (n3 is None))):
+                        if (al_truthy(ok) and
+                            (ar >= 0) and
+                            (not (n1 is None)) and
+                            (not (n2 is None)) and
+                            (not (n3 is None))):
                             return ([n1, n2, n3, ar], True)
                         else:
                             return (None, None)
@@ -2261,7 +2280,23 @@ def xal_check_defs_bounds(defs: list[XalStrIntPair], sec_len: int, disallow_empt
         else:
             return xal_check_defs_bounds(tail(defs), sec_len, disallow_empty, kind, obj_id)
 
-# Validate section sizes, arch/reloc consistency, and def bounds, then build the packed XaoObject.
+# Verify every parsed XAO1 text/cdata relocation offset lies within the section bounds (preventing 32-bit wraparound).
+def xal_check_rels_bounds(rels: list[XalIntStrPair], sec_len: int, is_a64: bool, is_cdata: bool, obj_id: str):
+    if (rels is None):
+        return None
+    else:
+        r = head(rels)
+        raw = head(r)
+        kind = ((raw >> 29) if (al_truthy(is_a64) and (not al_truthy(is_cdata))) else 0)
+        off = ((raw & 536870911) if (al_truthy(is_a64) and (not al_truthy(is_cdata))) else raw)
+        need = (8 if al_truthy(is_cdata) else (8 if (al_truthy(is_a64) and al_num_eq(kind, 3)) else 4))
+        tag = ("CDATA_REL64" if al_truthy(is_cdata) else ("TEXT_REL_A64" if al_truthy(is_a64) else "TEXT_REL32"))
+        if ((off < 0) or (al_wrap((off + need)) > sec_len)):
+            return ("Object " + obj_id + ": " + tag + " offset out of range")
+        else:
+            return xal_check_rels_bounds(tail(rels), sec_len, is_a64, is_cdata, obj_id)
+
+# Validate section sizes, arch/reloc consistency, and def/reloc bounds, then build the packed XaoObject.
 def xal_xao1_finish(st: list[Any], saw_end: bool):
     obj_id = al_at(st, 0)
     init_sym = al_at(st, 1)
@@ -2277,9 +2312,11 @@ def xal_xao1_finish(st: list[Any], saw_end: bool):
     saw_a64_rel = al_at(st, 24)
     saw_x64_rel = al_at(st, 25)
     tdefs = reverse(al_at(st, 4))
+    trels = reverse(al_at(st, 5))
     gdefs = reverse(al_at(st, 8))
     mdefs = reverse(al_at(st, 11))
     cdefs = reverse(al_at(st, 14))
+    crels = reverse(al_at(st, 15))
     exps = reverse(al_at(st, 16))
     btbl = reverse(al_at(st, 27))
     ute = al_at(st, 28)
@@ -2307,7 +2344,21 @@ def xal_xao1_finish(st: list[Any], saw_end: bool):
                                                         lambda cmap:
                                                             (
                                                                 lambda e5:
-                                                                    (e5 if al_truthy(e5) else xal_check_btbl_bounds(btbl, cmap, al_len(cb), obj_id))
+                                                                    (
+                                                                        e5
+                                                                        if al_truthy(e5)
+                                                                        else (
+                                                                            lambda e6:
+                                                                                (
+                                                                                    e6
+                                                                                    if al_truthy(e6)
+                                                                                    else (
+                                                                                        lambda e7:
+                                                                                            (e7 if al_truthy(e7) else xal_check_rels_bounds(crels, al_len(cb), is_a64, True, obj_id))
+                                                                                    )(xal_check_rels_bounds(trels, al_len(tb), is_a64, None, obj_id))
+                                                                                )
+                                                                        )(xal_check_btbl_bounds(btbl, cmap, al_len(cb), obj_id))
+                                                                    )
                                                             )(xal_check_exports_bounds(exps, cmap, al_len(cb), obj_id))
                                                     )(({} if ((exps is None) and (btbl is None)) else xal_build_cdata_off_map(cdefs, {})))
                                                 )
@@ -2347,7 +2398,7 @@ def xal_xao1_finish(st: list[Any], saw_end: bool):
     elif al_truthy(def_err):
         return (None, def_err)
     else:
-        obj0 = xal_build_obj_full(obj_id, init_sym, None, tb, tdefs, reverse(al_at(st, 5)), gb, gdefs, mb, mdefs, cb, cdefs, reverse(al_at(st, 15)), exps, is_a64, btbl, ute)
+        obj0 = xal_build_obj_full(obj_id, init_sym, None, tb, tdefs, trels, gb, gdefs, mb, mdefs, cb, cdefs, crels, exps, is_a64, btbl, ute)
         obj1 = map_put(map_put(map_put(map_put(map_put(map_put(obj0, 16, xal_pack_u64_map(al_at(st, 17))), 17, xal_pack_u64_map(al_at(st, 18))), 18, xal_pack_u64_map(al_at(st, 19))), 19, xal_pack_u64_map(al_at(st, 20))), 20, al_at(st, 21)), 21, al_at(st, 22))
         return (obj1, None)
 
@@ -2375,7 +2426,7 @@ def xal_xao1_line(text: str, l0: int, l1: int, lineno: int, st: list[Any]):
     r0 = xal_skip_ws_l(text, k1, l1)
     if al_equal(tag, "TEXT_REL32"):
         off, sym_2, ok = xal_parse_rel_args(text, r0, l1)
-        if al_truthy(ok):
+        if (al_truthy(ok) and (off >= 0) and (off <= 268435456)):
             return (map_put(map_put(st, 5, cons(cons(off, sym_2), al_at(st, 5))), 25, True), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed TEXT_REL32"))
@@ -2421,7 +2472,7 @@ def xal_xao1_line(text: str, l0: int, l1: int, lineno: int, st: list[Any]):
             return (None, None, ("Line " + str(lineno) + ": malformed CDATA_DEF"))
     elif al_equal(tag, "CDATA_REL64"):
         off, sym_2, ok = xal_parse_rel_args(text, r0, l1)
-        if al_truthy(ok):
+        if (al_truthy(ok) and (off >= 0) and (off <= 268435456)):
             return (map_put(st, 15, cons(cons(off, sym_2), al_at(st, 15))), None, None)
         else:
             return (None, None, ("Line " + str(lineno) + ": malformed CDATA_REL64"))
@@ -2505,7 +2556,9 @@ def xal_xao1_line(text: str, l0: int, l1: int, lineno: int, st: list[Any]):
     elif al_equal(tag, "END"):
         return (st, True, None)
     elif al_equal(tag, "XAO1"):
-        if (r0 >= l1):
+        if (not (al_at(st, 0) is None)):
+            return (None, None, ("Line " + str(lineno) + ": Duplicate XAO1 directive"))
+        elif (r0 >= l1):
             return (None, None, ("Line " + str(lineno) + ": XAO1 missing obj_id"))
         else:
             return (map_put(st, 0, al_sub(text, r0, l1)), None, None)
@@ -6729,7 +6782,7 @@ def xal_load_xao2_seq_map(key: str, paths: XalStrList, verified_raws: XalStrList
     else:
         p = head(paths)
         raw = (head(verified_raws) if al_truthy(verified_raws) else (raws_map.get(p) if al_truthy(raws_map) else None))
-        obj, err = (xal_decode_xao2(raw) if al_truthy(raw) else xal_load_xao2_file(key, p))
+        obj, err = (xal_decode_xao2_safe(raw) if al_truthy(raw) else xal_load_xao2_file(key, p))
         if al_truthy(err):
             return (None, err)
         else:
@@ -6866,24 +6919,25 @@ def xal_valid_plan_path_p(p: str, cache_dir: str) -> bool:
                 else None
             )
 
-# Decode and validate each object path. Reuse the existence stat to estimate authentication work.
-# The capped estimate changes only scheduling; the reader still authenticates the bytes it reads.
+# Decode and validate each object path, reporting a cache miss if any path lies outside cache-dir
+# (e.g. after moving or copying a cache directory) or is absent/inaccessible. Reuses the stat size
+# to estimate authentication work; the reader still authenticates the bytes it reads.
 # local
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xal_dec_plan_paths(buf: str, pos: int, n: int, rem: int, cache_dir: str, acc: XalStrList, bytes_left: int):
     if (rem <= 0):
         if al_num_eq(pos, n):
             return (reverse(acc), True, al_bool(al_num_eq(bytes_left, 0)))
         else:
-            raise RuntimeError("Trailing bytes in _plan_v2.bin")
+            return (None, None, None)
     elif (pos >= n):
-        raise RuntimeError("Truncated _plan_v2.bin")
+        return (None, None, None)
     else:
         p, np = xal_read_str_at(buf, pos)
         if (not al_truthy(xal_valid_plan_path_p(p, cache_dir))):
-            raise RuntimeError(("Unsafe path in _plan_v2.bin: " + p))
+            return (None, None, None)
         else:
-            st = sys_stat(p)
+            st = xal_stat_quiet(p)
             if (st is None):
                 return (None, None, None)
             else:
@@ -7084,13 +7138,13 @@ def xal_any_imports_p(sums: XalVecList) -> bool:
     else:
         return xal_any_imports_p(tail(sums))
 
-# Index '<module>/<fn>' global definitions by module prefix for fast import extern expansion.
+# Index '<module>/<fn>' global definitions by module prefix (supporting hierarchical modules a/b/fn) for fast import extern expansion.
 def xal_build_mod_sig_map_loop(keys: XalStrList, gmap: XalIntMap, umap: XalIntMap, cmap: XalIntMap, msm: dict[str, list[XalStrAnyPair]]) -> dict[str, list[XalStrAnyPair]]:
     if (keys is None):
         return msm
     else:
         k = head(keys)
-        sl = string_find(k, "/", 0)
+        sl = xal_xif_last_slash(k, 0, al_len(k), -1)
         if (sl <= 0):
             return xal_build_mod_sig_map_loop(tail(keys), gmap, umap, cmap, msm)
         else:
@@ -7217,7 +7271,33 @@ def xal_xif_unesc_line(s: str, a: int, b: int):
     else:
         return xal_xif_unesc_line_loop(s, a, b, a, None)
 
-# Validate that an unescaped XIF1 'M' payload parses as one __xa_struct_meta, __xa_data_meta, or 5-elem __xa_type_meta form.
+# Check that xs is a proper list of non-empty strings (for validating __xa_mod_meta export/nullary/macro lists).
+def xal_xif_str_list_p(xs) -> bool:
+    if (xs is None):
+        return True
+    elif (pairp(xs) and stringp(head(xs)) and (al_len(head(xs)) > 0)):
+        return xal_xif_str_list_p(tail(xs))
+    else:
+        return None
+
+# Check that xs is a proper list of (non-empty-string . non-neg-int) pairs (for validating __xa_mod_meta type lists).
+def xal_xif_typ_list_p(xs) -> bool:
+    if (xs is None):
+        return True
+    elif pairp(xs):
+        e = head(xs)
+        if (pairp(e) and
+            stringp(head(e)) and
+            (al_len(head(e)) > 0) and
+            numberp(tail(e)) and
+            (tail(e) >= 0)):
+            return xal_xif_typ_list_p(tail(xs))
+        else:
+            return None
+    else:
+        return None
+
+# Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
 def xal_xif_valid_meta_p(m: str) -> bool:
     r = try_parse_lisp(m)
     if (not al_eq(al_at(r, 0), sym("ok"))):
@@ -7231,28 +7311,97 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                         (
                             (
                                 (
-                                    lambda h:
-                                        (True if (al_equal(h, "__xa_struct_meta") or al_equal(h, "__xa_data_meta")) else ((
-                                            pairp(tail(f)) and
-                                            (
-                                                pairp(tail(tail(f))) and
+                                    (
+                                        lambda h:
+                                            ((
                                                 (
-                                                    pairp(tail(tail(tail(f)))) and
                                                     (
-                                                        pairp(tail(tail(tail(tail(f))))) and
                                                         (
-                                                            al_bool((tail(tail(tail(tail(tail(f))))) is None)) and
                                                             (
-                                                                stringp(nth(1, f)) and
-                                                                (al_bool((al_len(nth(1, f)) > 0)) and (numberp(nth(2, f)) and al_bool((nth(2, f) >= 0))))
+                                                                (xal_xif_proper_list_p(nth(3, f)) if (nth(2, f) >= 0) else None)
+                                                                if (not f64p(nth(2, f)))
+                                                                else None
+                                                            )
+                                                            if numberp(nth(2, f))
+                                                            else None
+                                                        )
+                                                        if (al_len(nth(1, f)) > 0)
+                                                        else None
+                                                    )
+                                                    if stringp(nth(1, f))
+                                                    else None
+                                                )
+                                                if (xal_list_len(f) >= 4)
+                                                else None
+                                            ) if al_equal(h, "__xa_struct_meta") else ((
+                                                (
+                                                    (
+                                                        (
+                                                            (xal_xif_proper_list_p(nth(3, f)) if (not f64p(nth(2, f))) else None)
+                                                            if numberp(nth(2, f))
+                                                            else None
+                                                        )
+                                                        if (al_len(nth(1, f)) > 0)
+                                                        else None
+                                                    )
+                                                    if stringp(nth(1, f))
+                                                    else None
+                                                )
+                                                if (xal_list_len(f) >= 4)
+                                                else None
+                                            ) if al_equal(h, "__xa_data_meta") else ((
+                                                al_bool(al_num_eq(xal_list_len(f), 3)) and
+                                                (
+                                                    stringp(nth(1, f)) and
+                                                    (
+                                                        al_bool((al_len(nth(1, f)) > 0)) and
+                                                        (
+                                                            numberp(nth(2, f)) and
+                                                            (
+                                                                al_bool((not f64p(nth(2, f)))) and
+                                                                (
+                                                                    al_bool((nth(2, f) >= 1000)) and
+                                                                    (al_bool((nth(2, f) < 6401000)) and al_bool(al_num_eq((al_wrap((nth(2, f) - 1000)) % 64), 0)))
+                                                                )
                                                             )
                                                         )
                                                     )
                                                 )
-                                            )
-                                        ) if al_equal(h, "__xa_type_meta") else None))
-                                )(string_downcase(str(head(f))))
-                                if symbolp(head(f))
+                                            ) if al_equal(h, "__xa_data_base") else ((
+                                                al_bool(al_num_eq(xal_list_len(f), 5)) and
+                                                (
+                                                    stringp(nth(1, f)) and
+                                                    (
+                                                        al_bool((al_len(nth(1, f)) > 0)) and
+                                                        (numberp(nth(2, f)) and (al_bool((not f64p(nth(2, f)))) and al_bool((nth(2, f) >= 0))))
+                                                    )
+                                                )
+                                            ) if al_equal(h, "__xa_type_meta") else ((
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (xal_xif_str_list_p(nth(5, f)) if al_truthy(xal_xif_str_list_p(nth(4, f))) else None)
+                                                                if al_truthy(xal_xif_typ_list_p(nth(3, f)))
+                                                                else None
+                                                            )
+                                                            if al_truthy(xal_xif_str_list_p(nth(2, f)))
+                                                            else None
+                                                        )
+                                                        if (al_len(nth(1, f)) > 0)
+                                                        else None
+                                                    )
+                                                    if stringp(nth(1, f))
+                                                    else None
+                                                )
+                                                if al_num_eq(xal_list_len(f), 6)
+                                                else None
+                                            ) if al_equal(h, "__xa_mod_meta") else None)))))
+                                    )(string_downcase(str(head(f))))
+                                    if symbolp(head(f))
+                                    else None
+                                )
+                                if al_truthy(xal_xif_proper_list_p(f))
                                 else None
                             )
                             if pairp(f)
@@ -7284,8 +7433,8 @@ def xal_xif_proper_list_p(xs) -> bool:
     else:
         return None
 
-# Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared signature name.
-def xal_xif_valid_stub_p(name: str, stub: str) -> bool:
+# Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared name, with optional expected arity (`< 0` skips arity match).
+def xal_xif_valid_stub_ar_p(name: str, ar: int, stub: str) -> bool:
     r = try_parse_lisp(stub)
     if (not al_eq(al_at(r, 0), sym("ok"))):
         return None
@@ -7303,13 +7452,21 @@ def xal_xif_valid_stub_p(name: str, stub: str) -> bool:
                                             (
                                                 (
                                                     (
-                                                        lambda hdr:
-                                                            (al_equal(string_downcase(str(hdr)), string_downcase(name)) if (symbolp(hdr) and (not (hdr is None))) else (al_equal(string_downcase(str(head(hdr))), string_downcase(name)) if (pairp(hdr) and
-                                                                symbolp(head(hdr)) and
-                                                                (not (head(hdr) is None)) and
-                                                                pairp(tail(hdr)) and
-                                                                al_truthy(xal_xif_sym_list_p(tail(hdr)))) else None))
-                                                    )(nth(1, f))
+                                                        (
+                                                            (
+                                                                lambda hdr:
+                                                                    (al_equal(string_downcase(str(hdr)), string_downcase(name)) if (symbolp(hdr) and (not (hdr is None))) else (al_equal(string_downcase(str(head(hdr))), string_downcase(name)) if (pairp(hdr) and
+                                                                        symbolp(head(hdr)) and
+                                                                        (not (head(hdr) is None)) and
+                                                                        pairp(tail(hdr)) and
+                                                                        al_truthy(xal_xif_sym_list_p(tail(hdr)))) else None))
+                                                            )(nth(1, f))
+                                                            if ((ar < 0) or al_num_eq(xal_list_len(nth(2, f)), ar))
+                                                            else None
+                                                        )
+                                                        if al_truthy(xal_xif_proper_list_p(nth(2, f)))
+                                                        else None
+                                                    )
                                                     if pairp(tail(tail(tail(f))))
                                                     else None
                                                 )
@@ -7339,6 +7496,10 @@ def xal_xif_valid_stub_p(name: str, stub: str) -> bool:
             else None
         )
 
+# Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared name with proper parameter list.
+def xal_xif_valid_stub_p(name: str, stub: str) -> bool:
+    return xal_xif_valid_stub_ar_p(name, -1, stub)
+
 # S line body "name arity stub": returns (vec name arity stub-text) or nil
 def xal_xif_parse_sig(body: str):
     n = al_len(body)
@@ -7358,45 +7519,51 @@ def xal_xif_parse_sig(body: str):
                 return None
             else:
                 ar, ok = xal_parse_int_slice(body, al_wrap((s1 + 1)), s2)
-                if (al_truthy(ok) and (ar >= 0) and al_truthy(xal_xif_valid_stub_p(nm, stub))):
+                if (al_truthy(ok) and (ar >= 0) and al_truthy(xal_xif_valid_stub_ar_p(nm, ar, stub))):
                     return [nm, ar, stub]
                 else:
                     return None
 
 # Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
-def xal_xif_parse_loop(text: str, pos: int, n: int, trigs: XalStrList, metas: XalStrList, sigs: XalVecList):
+def xal_xif_parse_loop(text: str, pos: int, n: int, seen_t: bool, trigs: XalStrList, metas: XalStrList, sigs: XalVecList):
     if (pos >= n):
         return ([trigs, reverse(metas), reverse(sigs)], None)
     else:
         e = xal_xif_line_end(text, pos, n)
         nxt = al_wrap((e + 1))
         if al_num_eq(e, pos):
-            return xal_xif_parse_loop(text, nxt, n, trigs, metas, sigs)
+            return xal_xif_parse_loop(text, nxt, n, seen_t, trigs, metas, sigs)
         else:
             c = al_at(text, pos)
             if ((al_wrap((e - pos)) > 1) and al_num_eq(al_at(text, al_wrap((pos + 1))), 32)):
                 if al_num_eq(c, 84):
-                    ts, terr = xal_xif_split_sp(text, al_wrap((pos + 2)), e, al_wrap((pos + 2)), None)
-                    if al_truthy(terr):
-                        return (None, terr)
+                    if al_truthy(seen_t):
+                        return (None, "Duplicate interface trigger line")
                     else:
-                        return xal_xif_parse_loop(text, nxt, n, ts, metas, sigs)
+                        ts, terr = xal_xif_split_sp(text, al_wrap((pos + 2)), e, al_wrap((pos + 2)), None)
+                        if al_truthy(terr):
+                            return (None, terr)
+                        else:
+                            return xal_xif_parse_loop(text, nxt, n, True, ts, metas, sigs)
                 elif al_num_eq(c, 77):
                     m = xal_xif_unesc_line(text, al_wrap((pos + 2)), e)
                     if (al_truthy(m) and al_truthy(xal_xif_valid_meta_p(m))):
-                        return xal_xif_parse_loop(text, nxt, n, trigs, cons(m, metas), sigs)
+                        return xal_xif_parse_loop(text, nxt, n, seen_t, trigs, cons(m, metas), sigs)
                     else:
                         return (None, "Malformed interface metadata line")
                 elif al_num_eq(c, 83):
                     sg = xal_xif_parse_sig(al_sub(text, al_wrap((pos + 2)), e))
                     if al_truthy(sg):
-                        return xal_xif_parse_loop(text, nxt, n, trigs, metas, cons(sg, sigs))
+                        return xal_xif_parse_loop(text, nxt, n, seen_t, trigs, metas, cons(sg, sigs))
                     else:
                         return (None, "Malformed interface signature line")
                 else:
                     return (None, "Unknown interface line")
             elif (al_num_eq(c, 84) and al_num_eq(al_wrap((e - pos)), 1)):
-                return xal_xif_parse_loop(text, nxt, n, None, metas, sigs)
+                if al_truthy(seen_t):
+                    return (None, "Duplicate interface trigger line")
+                else:
+                    return xal_xif_parse_loop(text, nxt, n, True, None, metas, sigs)
             else:
                 return (None, "Unknown interface line")
 
@@ -7405,11 +7572,11 @@ def xal_xif_parse(text: str):
     if (not al_truthy(string_eq_at(text, 0, "XIF1\n"))):
         return (None, "Invalid interface header")
     else:
-        return xal_xif_parse_loop(text, 5, al_len(text), None, None, None)
+        return xal_xif_parse_loop(text, 5, al_len(text), None, None, None, None)
 
 # Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.
 def xal_xif_path(cache_dir: str, comp_key: str, h16: str) -> str:
-    return xal_path_join(cache_dir, ("xif_" + xal_hash16_multi([comp_key, "xif3", h16]) + ".xif"))
+    return xal_path_join(cache_dir, ("xif_" + xal_hash16_multi([comp_key, "xif5", h16]) + ".xif"))
 
 # Check whether a byte is a true parse-lisp delimiter (whitespace 9/10/13/32 or syntax delimiters).
 def xal_prescan_delim_p(c: int) -> bool:
@@ -8030,9 +8197,10 @@ def xal_dbase_alloc(h: int, cnt: int, taken: XalIdxSet) -> int:
         else:
             return base
 
-# (name . base) of an XIF1 `__xa_data_meta` metadata text, or nil for any other meta.
+# (name . base) of an XIF1 `__xa_data_meta` or private `__xa_data_base` metadata text, or nil for any other meta.
 def xal_dbase_meta_nb(m: str):
-    if (not al_truthy(string_eq_at(m, 0, "(__xa_data_meta"))):
+    if (not (al_truthy(string_eq_at(m, 0, "(__xa_data_meta")) or
+        al_truthy(string_eq_at(m, 0, "(__xa_data_base")))):
         return None
     else:
         r = try_parse_lisp(m)
@@ -8102,39 +8270,58 @@ def xal_xif_pin_for(ictx: list[Any], idx: int) -> str:
 
 # Plan one interface re-derivation round. Mode 'pin re-derives every pinned unit from its pins alone (its isolated
 # phase-1 interface with whole-program ADT tag bases, never sibling metas); mode 'rest re-derives every unit whose
-# struct/data metas reference a sibling trigger with the sibling metas of `ictx`, plus its pins when pinned. Cached
-# refined interfaces are keyed by the header key + items, else an 'iface job carries the items. Returns
-# (values jobs plan), plan a list of (idx . ('hit . text)) / (idx . ('miss . path)).
+# struct/data metas reference a sibling trigger or that imports sibling modules and publishes an interface, skipping
+# units whose effective item string is unchanged from `prev-items`. Returns (values jobs plan next-prev-items).
 # !caps: (!fs-ro !try)
-def xal_xif_refine_plan(idx, mode, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, jobs, plan):
+def xal_xif_refine_plan(idx, mode, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, prev_items, jobs, plan):
     if (paths is None):
-        return (reverse(jobs), reverse(plan))
+        return (reverse(jobs), reverse(plan), prev_items)
     else:
         rec = imap.get(idx)
         sum_2 = head(sums)
         pin = al_map_get_or(pins, idx, "")
+        has_iface = (
+            (al_bool((not (al_at(rec, 1) is None))) or al_bool((not (al_at(rec, 2) is None))))
+            if al_truthy(rec)
+            else None
+        )
+        needs_sib = (
+            (
+                al_or(
+                    xal_xif_sd_needs_refine_p(idx, rec, ictx),
+                    lambda: (al_bool((al_len(al_at(sum_2, 6)) > 0)) if al_truthy(has_iface) else None)
+                )
+                if al_truthy(rec)
+                else None
+            )
+            if (not al_eq(mode, sym("pin")))
+            else None
+        )
         sib = (
             xal_xif_meta_text_for(idx, al_at(sum_2, 5), al_at(sum_2, 10), al_at(sum_2, 6), ictx)
-            if ((not al_eq(mode, sym("pin"))) and
-                al_truthy(rec) and
-                al_truthy(xal_xif_sd_needs_refine_p(idx, rec, ictx)))
+            if al_truthy(needs_sib)
             else ""
         )
         items = (xal_xif_items_with_pins("", pin) if al_eq(mode, sym("pin")) else ("" if al_num_eq(al_len(sib), 0) else xal_xif_items_with_pins(sib, pin)))
-        if al_num_eq(al_len(items), 0):
-            return xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, jobs, plan)
+        unchanged = (
+            al_bool((not al_eq(mode, sym("pin")))) and
+            (al_bool((al_len(items) > 0)) and al_equal(al_map_get_or(prev_items, idx, ""), items))
+        )
+        if (al_num_eq(al_len(items), 0) or al_truthy(unchanged)):
+            return xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, prev_items, jobs, plan)
         else:
             p = head(paths)
             h16 = head(hashes)
             cached_src = (src_map.get(idx) if al_truthy(src_map) else None)
             src = (cached_src if al_truthy(cached_src) else xal_read_matching_source(p, h16))
+            nprev = (prev_items if al_eq(mode, sym("pin")) else map_put(prev_items, idx, items))
             hkey, _may = xal_iface_header_key(src, h16)
-            xp = xal_xif_path(cache_dir, comp_key, xal_hash16_multi(["xifr1", hkey, items]))
+            xp = xal_xif_path(cache_dir, comp_key, xal_hash16_multi(["xifr3", hkey, items]))
             txt = xal_read_authentic(secret, xp)
             if al_truthy(txt):
-                return xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, jobs, cons(cons(idx, cons(sym("hit"), txt)), plan))
+                return xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, nprev, jobs, cons(cons(idx, cons(sym("hit"), txt)), plan))
             else:
-                return xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, cons(
+                return xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, nprev, cons(
                     [
                         sym("iface"),
                         compiler_bin,
@@ -8148,53 +8335,72 @@ def xal_xif_refine_plan(idx, mode, pins, imap, ictx, sums, orig_paths, paths, ha
                     jobs
                 ), cons(cons(idx, cons(sym("miss"), xp)), plan))
 
-# Parse every planned refined interface (authenticating misses just written) into the index->interface map.
+# Parse every planned refined interface (authenticating misses just written) into the index->interface map,
+# tracking whether any unit's parsed interface changed.
 # !caps: (!fs-ro !try)
-def xal_xif_refine_load(plan, imap, secret):
+def xal_xif_refine_load(plan, imap, secret, changed):
     if (plan is None):
-        return (imap, None)
+        return (imap, None, changed)
     else:
         idx = head(head(plan))
         ent = tail(head(plan))
         txt = (tail(ent) if al_eq(head(ent), sym("hit")) else xal_read_authentic(secret, tail(ent)))
         if (txt is None):
-            return (None, ("Cannot read refined module interface: " + tail(ent)))
+            return (None, ("Cannot read refined module interface: " + tail(ent)), None)
         else:
             rec, perr = xal_xif_parse(txt)
             if al_truthy(perr):
-                return (None, (perr + ": refined interface"))
+                return (None, (perr + ": refined interface"), None)
             else:
-                return xal_xif_refine_load(tail(plan), map_put(imap, idx, rec), secret)
+                old = imap.get(idx)
+                return xal_xif_refine_load(tail(plan), map_put(imap, idx, rec), secret, (changed if al_truthy(changed) else al_bool((not al_equal(old, rec)))))
 
 # Run one planned interface re-derivation round (`mode` 'pin or 'rest) and load its interfaces into `imap`.
 # !caps: (!io !fs !exec !actors !try)
-def xal_xif_refine_round(mode, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, nw):
-    jobs, plan = xal_xif_refine_plan(0, mode, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, None, None)
+def xal_xif_refine_round(mode, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, prev_items, nw):
+    jobs, plan, nprev = xal_xif_refine_plan(0, mode, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, prev_items, None, None)
     if (plan is None):
-        return (imap, None)
+        return (imap, None, None, nprev)
     else:
         jerr = xal_run_compile_jobs(jobs, nw)
         if al_truthy(jerr):
-            return (None, jerr)
+            return (None, jerr, None, nprev)
         else:
-            return xal_xif_refine_load(plan, imap, secret)
+            imap2, lerr, changed = xal_xif_refine_load(plan, imap, secret, None)
+            return (imap2, lerr, changed, nprev)
 
-# Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields without sibling `type`
-# aliases or struct names, while its compile sees them; re-derive such interfaces with exactly the sibling metas
-# the unit's compile receives so dependents get the same raw-f64/raw-i64 layout and single-field arity. When some
-# unit's isolated ADT tag bases are not the whole-program ones, a pins-only round first gives every unit its
-# whole-program bases, so the sibling refinement round (and every object compile) never sees a colliding base.
+# Fixed-point sibling-interface refinement loop converging multi-hop cross-unit imports and alias chains; fails closed if max-rounds is reached while still changing.
+# !caps: (!io !fs !exec !actors !try)
+def xal_xif_refine_fp(round, max_rounds, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, prev_items, nw):
+    if (round >= max_rounds):
+        return (None, ("Link error: XIF1 interface refinement did not converge within " + str(max_rounds) + " rounds"))
+    else:
+        imap1, err, changed, nprev = xal_xif_refine_round(sym("rest"), pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, prev_items, nw)
+        if al_truthy(err):
+            return (None, err)
+        elif (not al_truthy(changed)):
+            return (imap1, None)
+        else:
+            return xal_xif_refine_fp(al_wrap((round + 1)), max_rounds, pins, imap1, xal_xif_context(imap1, xal_list_len(paths), {}), sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, nprev, nw)
+
+# Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields and sibling imports without
+# sibling `type` aliases, struct names, or module interfaces, while its compile sees them; re-derive such interfaces to
+# a fixed point with exactly the sibling metas the unit's compile receives so dependents get the same raw-f64/raw-i64
+# layout, single-field arity, and qualified imported types. When some unit's isolated ADT tag bases are not the
+# whole-program ones, a pins-only round first gives every unit its whole-program bases, so refinement never collides.
 # !caps: (!io !fs !exec !actors !try)
 def xal_xif_refine(imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, nw):
-    pins = xal_dbase_pins(imap, xal_list_len(paths))
+    n = xal_list_len(paths)
+    max_rounds = (12 if (n < 8) else al_wrap((n + 4)))
+    pins = xal_dbase_pins(imap, n)
     if al_num_eq(al_len(pins), 0):
-        return xal_xif_refine_round(sym("rest"), pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, nw)
+        return xal_xif_refine_fp(0, max_rounds, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, {}, nw)
     else:
-        imap1, perr = xal_xif_refine_round(sym("pin"), pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, nw)
+        imap1, perr, _ch, _np = xal_xif_refine_round(sym("pin"), pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, {}, nw)
         if al_truthy(perr):
             return (None, perr)
         else:
-            return xal_xif_refine_round(sym("rest"), pins, imap1, xal_xif_context(imap1, xal_list_len(paths), {}), sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, nw)
+            return xal_xif_refine_fp(0, max_rounds, pins, imap1, xal_xif_context(imap1, n, {}), sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, {}, nw)
 
 # Ensure every module's interface exists (compile misses in parallel) and load them: (values imap err)
 # !caps: (!io !fs !exec !actors !try)
@@ -8242,25 +8448,32 @@ def xal_xif_meta_name(m: str):
     else:
         return None
 
-# Check one unit's struct/data metadata entries against previously seen type owners to reject cross-file type collisions.
+# Check one unit's module and struct/data/type metadata entries against previously seen owners to reject cross-file module or type collisions.
 def xal_xif_dup_metas(ms: XalStrList, idx: int, paths: XalStrList, seen: XalIntMap) -> tuple[Any, XalIntMap]:
     if (ms is None):
         return cons(None, seen)
     else:
-        nm = xal_xif_meta_name(head(ms))
+        m = head(ms)
+        nm = xal_xif_meta_name(m)
         if (nm is None):
             return xal_xif_dup_metas(tail(ms), idx, paths, seen)
         else:
-            prev = seen.get(nm)
+            is_mod = string_eq_at(m, 0, "(__xa_mod_meta")
+            key = (("mod:" if al_truthy(is_mod) else "typ:") + nm)
+            prev = seen.get(key)
             if ((not (prev is None)) and (not al_num_eq(prev, idx))):
                 return cons(
-                    ("Link error: duplicate struct/data type " + nm + " defined in both " + nth(prev, paths) + " and " + nth(idx, paths)),
+                    ((
+                        "Link error: duplicate module "
+                        if al_truthy(is_mod)
+                        else "Link error: duplicate struct/data type "
+                    ) + nm + " defined in both " + nth(prev, paths) + " and " + nth(idx, paths)),
                     seen
                 )
             else:
-                return xal_xif_dup_metas(tail(ms), idx, paths, map_put(seen, nm, idx))
+                return xal_xif_dup_metas(tail(ms), idx, paths, map_put(seen, key, idx))
 
-# Enforce that every struct/data type name across the manifest is defined by at most one module.
+# Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 def xal_xif_dup_check(i: int, n: int, imap: XalIdxVecMap, paths: XalStrList, seen: XalIntMap):
     if (i >= n):
         return None
@@ -8278,14 +8491,14 @@ def xal_xif_index_trigs(trigs: XalStrList, idx: int, tmap: dict[str, XalIntList]
     else:
         return xal_xif_index_trigs(tail(trigs), idx, map_put(tmap, head(trigs), cons(idx, al_map_get_or(tmap, head(trigs), None))))
 
-# Index XIF1 typed/unique function signatures by full name and by module prefix.
+# Index XIF1 typed/unique function signatures by full name and by module prefix (supporting hierarchical modules a/b/fn).
 def xal_xif_index_sigs(sigs: XalVecList, idx: int, smap: XalVecMap, msmap: dict[str, XalStrList]) -> list[Any]:
     if (sigs is None):
         return [smap, msmap]
     else:
         sg = head(sigs)
         nm = al_at(sg, 0)
-        sl = string_find(nm, "/", 0)
+        sl = xal_xif_last_slash(nm, 0, al_len(nm), -1)
         nms = (
             map_put(msmap, al_sub(nm, 0, sl), cons(nm, al_map_get_or(msmap, al_sub(nm, 0, sl), None)))
             if (sl > 0)
@@ -8402,10 +8615,12 @@ def xal_xif_meta_items(idxs: XalIntList, imap: XalIdxVecMap, acc: XalStrList) ->
     else:
         return xal_xif_meta_items(tail(idxs), imap, xal_xif_meta_items_one(al_at(imap.get(head(idxs)), 1), acc))
 
-# Wrap each raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form.
+# Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base reservations.
 def xal_xif_meta_items_one(metas: XalStrList, acc: XalStrList) -> XalStrList:
     if (metas is None):
         return acc
+    elif al_truthy(string_eq_at(head(metas), 0, "(__xa_data_base")):
+        return xal_xif_meta_items_one(tail(metas), acc)
     else:
         return xal_xif_meta_items_one(tail(metas), cons(("(xif-meta " + head(metas) + ")\n"), acc))
 
@@ -8531,15 +8746,15 @@ def xal_xif_mods_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]
 # Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
 def xal_xif_meta_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
     mods = al_at(xal_xif_mods_for(self, cbin, pbin, ibin, ictx), 0)
-    if al_num_eq(xal_list_len(map_keys(mods)), 0):
+    m_items = (
+        None
+        if al_num_eq(xal_list_len(map_keys(mods)), 0)
+        else xal_xif_meta_items(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None)
+    )
+    if (m_items is None):
         return ""
     else:
-        return bytes_concat(
-            cons(
-                "(",
-                append(reverse(xal_xif_meta_items(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None)), [")\n"])
-            )
-        )
+        return bytes_concat(cons("(", append(reverse(m_items), [")\n"])))
 
 # Interface item text for module `self` (or "" when it references no sibling interface names)
 def xal_xif_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
@@ -8556,7 +8771,10 @@ def xal_xif_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]
         m_items = xal_xif_meta_items(midx, al_at(ictx, 0), None)
         s_items = xal_xif_sig_items(snames, al_at(ictx, 2), None)
         u_items = xal_xif_ustd_items(xal_sort_str_list(map_keys(ustd)), None)
-        return bytes_concat(cons("(", append(reverse(m_items), append(reverse(s_items), append(reverse(u_items), [")\n"])))))
+        if ((m_items is None) and (s_items is None) and (u_items is None)):
+            return ""
+        else:
+            return bytes_concat(cons("(", append(reverse(m_items), append(reverse(s_items), append(reverse(u_items), [")\n"])))))
 
 # Drop extern entries shadowed by a unit's own XIF1-declared generated or typed definitions.
 def xal_xif_drop_self[V](exts: list[tuple[str, V]], self_names: XalStrSet, acc: list[tuple[str, V]]) -> list[tuple[str, V]]:
@@ -9120,9 +9338,9 @@ def xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, idx, compiler_bin
         exts = xal_sort_by_car_str(xal_xif_drop_self(exts_raw, xal_xif_self_names(al_at(selfrec, 2), {}), None))
         ext_bytes = (xal_format_externs(exts) + xal_xif_items_with_pins(xal_xif_text_for(idx, cbin, pbin, ibin, ictx), xal_xif_pin_for(ictx, idx)))
         key_parts = (
-            [compiler_key, "xif3", obj_id, src_h16, ext_bytes]
+            [compiler_key, "xif5", obj_id, src_h16, ext_bytes]
             if al_num_eq(al_len(global_decls_h16), 0)
-            else [compiler_key, "xif3", obj_id, src_h16, ext_bytes, global_decls_h16]
+            else [compiler_key, "xif5", obj_id, src_h16, ext_bytes, global_decls_h16]
         )
         key16 = xal_hash16_multi(key_parts)
         raw_stem = xal_strip_ext(xal_path_basename(orig_path))
@@ -10222,7 +10440,7 @@ def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq
     (
         (None, ("Missing or unauthenticated XAO2 cache file: " + std_x2))
         if (std_raw is None)
-        else xal_decode_xao2(std_raw)
+        else xal_decode_xao2_safe(std_raw)
     )
     if al_truthy(include_stdlib)
     else (None, None)
@@ -10321,7 +10539,7 @@ def xal_run_miss_build(user_paths, fstats, src_map, mkey, plan_path, manifest_pa
 # !caps: (!io !fs !try)
 def xal_ensure_cached_compiler_snap(cache_dir, comp_key, comp_bytes):
     snap = xal_path_join(cache_dir, ("_compiler_" + comp_key + ".bin"))
-    st = sys_lstat(snap)
+    st = xal_lstat_quiet(snap)
     if (al_truthy(st) and
         al_num_eq((nth(2, st) & 61440), 32768) and
         al_num_eq(head(st), al_len(comp_bytes)) and
@@ -12407,6 +12625,28 @@ def xal_st_cache_entry_checks(td: str):
         else:
             return None
 
+# Verify an authenticated _plan_v2.bin saved under another cache directory (e.g. after moving a cache dir) misses cleanly
+# instead of raising an uncaught LispError, while keeping its foreign path untouched.
+# !caps: (!io !fs !try)
+def xal_st_moved_plan_check(td: str):
+    d1 = xal_path_join(td, "plan_src")
+    d2 = xal_path_join(td, "plan_dst")
+    key = "0123456789abcdef0123456789abcdef0123456789abcdef"
+    mkey = xal_hash16("moved-plan-manifest")
+    obj1 = xal_path_join(d1, ("u_" + xal_hash16("u") + ".xao2"))
+    pl2 = xal_path_join(d2, xal_plan_file_name())
+    sys_mkdir(d1)
+    sys_mkdir(d2)
+    xal_atomic_write_auth(key, "stub", obj1, 384, "obj")
+    xal_save_plan(key, pl2, mkey, True, [obj1])
+    r = xa_try((lambda : xal_try_load_plan(key, pl2, mkey, d2)))
+    if (not al_eq(al_at(r, 0), sym("ok"))):
+        return ("moved-plan self-test: raised error instead of cache miss: " + str(al_at(r, 1)))
+    elif (not (al_at(r, 1) is None)):
+        return "moved-plan self-test: accepted plan referencing a foreign cache directory"
+    else:
+        return None
+
 # Orchestrate all cache identity, directory reaping, refused-dir, and output-aliasing self-tests in a temp directory.
 # !caps: (!io !fs !exec !actors !try)
 def xal_st_cache_checks():
@@ -12420,7 +12660,8 @@ def xal_st_cache_checks():
         else:
             e2a = xal_st_cache_dir_checks(td)
             e2c = (e2a if al_truthy(e2a) else xal_st_cache_entry_checks(td))
-            e2b = (e2c if al_truthy(e2c) else xal_st_refused_dir_check(td))
+            e2m = (e2c if al_truthy(e2c) else xal_st_moved_plan_check(td))
+            e2b = (e2m if al_truthy(e2m) else xal_st_refused_dir_check(td))
             e2 = (e2b if al_truthy(e2b) else xal_st_cache_alias_checks(td))
             xal_rm_temp_dir(td)
             return e2
@@ -13314,6 +13555,173 @@ def xal_st_xif_adt_bases(comp: str, qemu: str):
         )
     )
 
+# Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement.
+# !caps: (!io !fs !exec !actors !try)
+def xal_st_r16_malformed():
+    _o1, e1 = xal_parse_xao1("XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 -1 foo\nEND\n")
+    _o2, e2 = xal_parse_xao1("XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 4294967296 foo\nEND\n")
+    _o3, e3 = xal_parse_xao1("XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 -4294967296 foo\nEND\n")
+    _o4, e4 = xal_parse_xao1("XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 2 foo\nEND\n")
+    _o5, e5 = xal_parse_xao1("XAO1 o1_\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nCDATA_REL64 4294967296 foo\nEND\n")
+    _o6, e6 = xal_parse_xao1("XAO1 o1_\nXAO1 o2_\nEND\n")
+    _o7, e7 = xal_parse_xao1("XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\nTEXT_REL_A64_ABS64 1 foo\nEND\n")
+    _o8, e8 = xal_parse_xao1("XAO1 o1_\nCDATA_LEN 32\nCDATA_HEX 0000000000000000000000000000000000000000000000000000000000000000\nEXPORT f @cdata+0 @cdata+16 -1\nEND\n")
+    _x1, ex1 = xal_decode_xao2_safe(("XAO7" + xal_zeros(88)))
+    _x2, ex2 = xal_decode_xao2_safe(bytes_concat(["XAO7", bytes_u32(32), bytes_u32(3), xal_zeros(80), "o1_"]))
+    _x3, ex3 = xal_decode_xao2_safe(bytes_concat(["XAO7", bytes_u32(16), bytes_u32(3), bytes_u32(0), bytes_u32(5), xal_zeros(72), "o1_12345"]))
+    _i1, ei1 = xal_xif_parse("XIF1\nM (__xa_struct_meta)\n")
+    _i2, ei2 = xal_xif_parse("XIF1\nM (__xa_data_meta)\n")
+    _i3, ei3 = xal_xif_parse("XIF1\nM (__xa_mod_meta \"m\" (123) () () ())\n")
+    _i4, ei4 = xal_xif_parse("XIF1\nS f 1 (def f (x . y) nil)\n")
+    _i5, ei5 = xal_xif_parse("XIF1\nS f 99 (def f (x) nil)\n")
+    _i6, ei6 = xal_xif_parse("XIF1\nT a\nT b\n")
+    _i7, ei7 = xal_xif_parse("XIF1\nM (__xa_data_base \"m0/s\")\n")
+    _i8, ei8 = xal_xif_parse("XIF1\nM (__xa_data_base \"m0/s\" 1001)\n")
+    _i9, ei9 = xal_xif_parse("XIF1\nM (__xa_data_base \"\" 1000)\n")
+    _fp, efp = xal_xif_refine_fp(4, 4, {}, {}, [], None, None, None, None, None, "", "", "", "", None, {}, 1)
+    if (al_truthy(e1) and
+        al_truthy(e2) and
+        al_truthy(e3) and
+        al_truthy(e4) and
+        al_truthy(e5) and
+        al_truthy(e6) and
+        al_truthy(e7) and
+        al_truthy(e8) and
+        al_truthy(ex1) and
+        al_truthy(ex2) and
+        al_truthy(ex3) and
+        al_truthy(ei1) and
+        al_truthy(ei2) and
+        al_truthy(ei3) and
+        al_truthy(ei4) and
+        al_truthy(ei5) and
+        al_truthy(ei6) and
+        al_truthy(ei7) and
+        al_truthy(ei8) and
+        al_truthy(ei9) and
+        al_truthy(efp) and
+        (string_find(efp, "did not converge", 0) >= 0)):
+        return None
+    else:
+        return "malformed XAO1/XAO7/XIF1/refine-cap check unexpectedly succeeded"
+
+# Build the `m0..m<hops-1>` module-alias chain units followed by `mw` (`(struct W (x T<hops-1>))`) and `main-src`.
+def xal_st_r18_alias_chain_loop(i: int, hops: int, main_src: str, acc: XalStrList) -> XalStrList:
+    if (i >= hops):
+        last_i = str(al_wrap((hops - 1)))
+        mw = bytes_concat(["(module mw (export W make-w w-x w-p) (import m", last_i, ") (struct W (x T", last_i, ")))"])
+        return reverse(cons(main_src, cons(mw, acc)))
+    else:
+        si = str(i)
+        u = (
+            "(module m0 (export T0) (type T0 f64))"
+            if al_num_eq(i, 0)
+            else (
+                lambda sp:
+                    bytes_concat(["(module m", si, " (export T", si, ") (import m", sp, ") (type T", si, " T", sp, "))"])
+            )(str(al_wrap((i - 1))))
+        )
+        return xal_st_r18_alias_chain_loop(al_wrap((i + 1)), hops, main_src, cons(u, acc))
+
+# Construct a multi-unit manifest with a `hops`-long cross-unit module alias chain feeding `(struct W (x T<hops-1>))`.
+def xal_st_r18_alias_chain(hops: int, main_src: str) -> XalStrList:
+    return xal_st_r18_alias_chain_loop(0, hops, main_src, None)
+
+# Round-16/18 cross-unit XAO/XIF1 self-tests on x86-64 AIR and aarch64-linux: cross-unit module imports (diamond, cyclic,
+# 3/9/12-hop alias chains, ADT match, defmacro), duplicate module rejection, module privacy + opaque types + colliding
+# private ADT tag-base allocation, and concrete effect-annotated fn params + funcall/apply eta-wrapping.
+# !caps: (!io !fs !exec !actors !try)
+def xal_st_r16_xao_checks(comp: str, qemu: str):
+    tgts = ["x86_64-linux", "aarch64-linux"]
+    priv_u0 = "(module m0 (export leak leak2) (data Secret S1 S2) (def leak () -> any (S2)) (def leak2 () -> any (S1))) (import m0) (def get-leak () (leak)) (def get-leak2 () (leak2))"
+    priv_u0_ar = "(module m0 (export leak leak2) (data Secret (S1 (a i64) (b i64)) (S2 (c i64))) (def leak () -> any (S2 99)) (def leak2 () -> any (S1 1 2))) (import m0) (def get-leak () (leak)) (def get-leak2 () (leak2))"
+    nire_u1 = "(data Nire Red Green)"
+    cls_u2 = "(def classify (c) (match c (Red 'red) (Green 'green) (_ 'other))) (def main () (list (classify (get-leak)) (classify (get-leak2)) (green-p (get-leak)) (nire-p (get-leak))))"
+    return al_or(
+        xal_st_r16_malformed(),
+        lambda: al_or(
+            xal_st_xif_build_on(comp, "r16 diamond cross-unit module import + raw-f64 struct", [
+                "(module base (export Real Pt make-pt pt-x pt-y pt-p) (type Real f64) (struct Pt (x Real) (y Real)))",
+                "(module left (export add-x) (import base) (def add-x ((p Pt) (dx Real)) -> Real (f64+ (pt-x p) dx)))",
+                "(module right (export add-y) (import base) (def add-y ((p Pt) (dy Real)) -> Real (f64+ (pt-y p) dy)))",
+                "(import base) (import left) (import right)\n           (def main () (let ((p (make-pt 1.5 2.5)) (fake (vec '__struct_base/pt 1.5 2.5)))\n             (list (pt-p p) (pt-p fake) (add-x p 10.0) (add-y p 20.0) (match p ((Pt a b) (f64+ a b)) (_ -1.0)))))"
+            ], "(t nil 11.5 22.5 4.0)", None, tgts, qemu),
+            lambda: al_or(
+                xal_st_xif_build_on(comp, "r16 cyclic cross-unit module imports", [
+                    "(module m0 (export even-p) (import m1) (def even-p ((n i64)) -> bool (if (= n 0) t (odd-p (- n 1)))))",
+                    "(module m1 (export odd-p) (import m0) (def odd-p ((n i64)) -> bool (if (= n 0) nil (even-p (- n 1)))))",
+                    "(import m0) (def main () (list (even-p 10) (even-p 11)))"
+                ], "(t nil)", None, tgts, qemu),
+                lambda: al_or(
+                    xal_st_xif_build_on(comp, "r16 3-hop module alias chain + 1-field raw-f64 struct", [
+                        "(module u0 (export Real) (type Real f64))",
+                        "(module m1 (export MyR) (import u0) (type MyR Real))",
+                        "(module m2 (export Wrap make-wrap wrap-x wrap-p) (import m1) (struct Wrap (x MyR)))",
+                        "(import m2) (def main () (let ((w (make-wrap 3.5)) (fake (vec '__struct_m2/wrap 3.5))) (list (wrap-p w) (wrap-p fake) (wrap-x w))))"
+                    ], "(t nil 3.5)", None, tgts, qemu),
+                    lambda: al_or(
+                        xal_st_xif_build_on(comp, "r18 9-hop module alias chain + 1-field raw-f64 struct", xal_st_r18_alias_chain(9, "(import mw) (def main () (let ((w (make-w 3.5)) (fake (vec '__struct_mw/w 3.5))) (list (w-p w) (w-p fake) (w-x w))))"), "(t nil 3.5)", None, tgts, qemu),
+                        lambda: al_or(
+                            xal_st_xif_build_on(comp, "r18 9-hop module alias chain rejects wrong 2-arg ctor call", xal_st_r18_alias_chain(9, "(import mw) (def main () (make-w 3.5 9.25))"), "expects 1", True, tgts, qemu),
+                            lambda: al_or(
+                                xal_st_xif_build_on(comp, "r18 9-hop module alias chain rejects wrong 2-field struct pattern", xal_st_r18_alias_chain(9, "(import mw) (def main () (match (make-w 3.5) ((W a b) (list a b)) (_ nil)))"), "match: wrong arity for struct", True, tgts, qemu),
+                                lambda: al_or(
+                                    xal_st_xif_build_on(comp, "r18 12-hop module alias chain + 1-field raw-f64 struct", xal_st_r18_alias_chain(12, "(import mw) (def main () (let ((w (make-w 3.5)) (fake (vec '__struct_mw/w 3.5))) (list (w-p w) (w-p fake) (w-x w))))"), "(t nil 3.5)", None, tgts, qemu),
+                                    lambda: al_or(
+                                        xal_st_xif_build_on(comp, "r16 cross-unit imported ADT + defmacro", [
+                                            "(module m0 (export Color Red Green Blue add2) (data Color Red Green Blue) (defmacro add2 (x) `(+ ,x 2)))",
+                                            "(import m0 :as c) (def main () (list (c/add2 40) (match (c/Red) (c/Red 1) (c/Green 2) (c/Blue 3))))"
+                                        ], "(42 1)", None, tgts, qemu),
+                                        lambda: al_or(
+                                            xal_st_xif_build_on(comp, "r16 duplicate module across units rejected", [
+                                                "(module m (export f) (def f () 1))",
+                                                "(module m (export g) (def g () 2))",
+                                                "(def main () (+ (m/f) (m/g)))"
+                                            ], "duplicate module m", True, tgts, qemu),
+                                            lambda: al_or(
+                                                xal_st_xif_build_on(comp, "r16 module private struct ctor/accessor blocked", [
+                                                    "(module m0 (export pub-fn) (struct Secret (x i64)) (def pub-fn () (secret-x (make-secret 42))))",
+                                                    "(def main () (m0/secret-x (m0/make-secret 99)))"
+                                                ], "Unbound variable", True, tgts, qemu),
+                                                lambda: al_or(
+                                                    xal_st_xif_build_on(comp, "r16 module private opaque struct pass-through ok", [
+                                                        "(module m0 (export mk-op read-op) (struct Secret (x i64)) (def mk-op ((n i64)) -> Secret (make-secret n)) (def read-op ((s Secret)) -> i64 (secret-x s)))",
+                                                        "(import m0) (def main () (read-op (mk-op 42)))"
+                                                    ], "42", None, tgts, qemu),
+                                                    lambda: al_or(
+                                                        xal_st_xif_build_on(comp, "r16 module private opaque struct external match blocked", [
+                                                            "(module m0 (export mk-op read-op) (struct Secret (x i64)) (def mk-op ((n i64)) -> Secret (make-secret n)) (def read-op ((s Secret)) -> i64 (secret-x s)))",
+                                                            "(def main () (match (m0/mk-op 42) ((m0/Secret x) x) (_ -1)))"
+                                                        ], "unknown pattern head", True, tgts, qemu),
+                                                        lambda: al_or(
+                                                            xal_st_xif_build_on(comp, "r18 colliding private module ADT vs public ADT (private first, hash 46197)", [priv_u0, nire_u1, cls_u2], "(other other nil nil)", None, tgts, qemu),
+                                                            lambda: al_or(
+                                                                xal_st_xif_build_on(comp, "r18 colliding private module ADT vs public ADT (public first, private pinned)", [nire_u1, priv_u0, cls_u2], "(other other nil nil)", None, tgts, qemu),
+                                                                lambda: al_or(
+                                                                    xal_st_xif_build_on(comp, "r18 colliding private module ADT vs public ADT (differing variant arities)", [priv_u0_ar, nire_u1, cls_u2], "(other other nil nil)", None, tgts, qemu),
+                                                                    lambda: xal_st_xif_build_on(comp, "r16 concrete effect fn param + alias + funcall/apply", [
+                                                                        "(type IoFn (fn (i64) i64 !io))",
+                                                                        "(def run-io ((f IoFn) (x i64)) -> i64 !io (funcall f x))\n           (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))",
+                                                                        "(def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1))",
+                                                                        "(def main () -> (list i64) !io (list (run-io bump-io 41) (funcall apply1 bump-io 41) (apply apply1 bump-io (list 41)) (funcall run-io bump-io 41)))"
+                                                                    ], "(42 42 42 42)", None, tgts, qemu)
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
 # Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 # !caps: (!io !fs !exec !actors !try)
 def xal_run_self_test_all(comp: str):
@@ -13330,7 +13738,7 @@ def xal_run_self_test_all(comp: str):
     if (xal_rc_corpus_path() is None):
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
     print((("[PASS] " if (rerr is None) else "[FAIL] ") + "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers" + ("" if (rerr is None) else (": " + rerr))))
-    ierr = (rerr if al_truthy(rerr) else (("Compiler not found: " + comp) if ((not al_equal(comp, "")) and (sys_stat(comp) is None)) else ((
+    ierr = (rerr if al_truthy(rerr) else (("Compiler not found: " + comp) if ((not al_equal(comp, "")) and (xal_stat_quiet(comp) is None)) else ((
         lambda c:
             (
                 lambda err:
@@ -13343,13 +13751,27 @@ def xal_run_self_test_all(comp: str):
                                     lambda qemu:
                                         (
                                             lambda aerr:
-                                                (aerr if al_truthy(aerr) else ((print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)"), print("[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found"), None)[-1] if al_equal(qemu, "") else (print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)"), None)[-1]))
+                                                (
+                                                    aerr
+                                                    if al_truthy(aerr)
+                                                    else (
+                                                        lambda _p2:
+                                                            (
+                                                                lambda r16err:
+                                                                    (r16err if al_truthy(r16err) else ((print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR run, aarch64-linux built)"), print("[SKIP] XIF/XAO cross-unit imports/privacy/effects (aarch64-linux run): qemu-aarch64 not found"), None)[-1] if al_equal(qemu, "") else (print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR + aarch64-linux)"), None)[-1]))
+                                                            )(xal_st_r16_xao_checks(c, qemu))
+                                                    )((
+                                                            (print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)"), print("[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found"))[-1]
+                                                            if al_equal(qemu, "")
+                                                            else print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
+                                                        ))
+                                                )
                                         )(xal_st_xif_adt_bases(c, qemu))
                                 )(xal_st_find_qemu())
                         )(print("[PASS] XIF field resolution, Wave-2 aliases, reserved names and untyped cross-unit values (x86-64 AIR)"))
                     )
             )(xal_st_xif_resolution(c))
-    )(("build/alien-compiler" if al_equal(comp, "") else comp)) if ((not al_equal(comp, "")) or al_truthy(sys_stat("build/alien-compiler"))) else (print("[SKIP] XIF integration: build/alien-compiler not found; pass --compiler"), None)[-1])))
+    )(("build/alien-compiler" if al_equal(comp, "") else comp)) if ((not al_equal(comp, "")) or al_truthy(xal_stat_quiet("build/alien-compiler"))) else (print("[SKIP] XIF integration: build/alien-compiler not found; pass --compiler"), None)[-1])))
     if al_truthy(ierr):
         return (None, ierr)
     else:
