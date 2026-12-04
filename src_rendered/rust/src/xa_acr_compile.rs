@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 25 fns, 0 structs | 7 effectful]
+// [Alien pure view (rust) | 26 fns, 0 structs | 7 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -107,13 +107,13 @@ fn xa_acr_c_peephole(ir_list: Val, cmod: Val, o2_p: Val) -> Val {
     }
 }
 
-/// Run post-RA preemption CFG verification on one user function IR list when preempt-p is truthy.
+/// Verify post-RA CFG directly on the numeric peephole output; the public entry still normalizes symbolic fixtures.
 // local
 fn xa_acr_c_verify_user_ir(fname: Val, ir_list: Val, jtbl_map: Val, preempt_p: Val) -> Val {
     if preempt_p.is_none() {
         true
     } else {
-        let vr = xa_acr_verify_post_ra_cfg_opts(fname, ir_list, jtbl_map);
+        let vr = xa_acr_verify_post_ra_cfg_norm(fname, ir_list, jtbl_map);
         if (pairp(vr) && al_truthy(head(vr))) {
             true
         } else {
@@ -132,11 +132,47 @@ fn xa_acr_c_frame_bytes(ir_list: Val, acc: Val) -> Val {
     } else {
         let ins = head(ir_list);
         let op = (if pairp(ins) { head(ins) } else { -1 });
-        let add = (if ((op == 18) || (op == 20)) { 8 } else { (if ((op == 12) && (nth(1, ins) == 4) && numberp(nth(2, ins)) && (nth(2, ins) > 0)) { nth(2, ins) } else { (if ((op == 11) && (nth(1, ins) == 4) && numberp(nth(2, ins)) && (nth(2, ins) < 0)) { (0 - nth(2, ins)) } else { (if ((op == 14) &&
-            (nth(1, ins) == 4) &&
-            (nth(2, ins) == 4) &&
-            numberp(nth(3, ins)) &&
-            (nth(3, ins) < 0)) { (0 - nth(3, ins)) } else { (if ((op == 31) && (nth(1, ins) == 4)) { 16 } else { 0 }) }) }) }) });
+        let add = {
+            match op {
+                18 | 20 => {
+                    8
+                }
+                12 => {
+                    let k = nth(2, ins);
+                    if ((nth(1, ins) == 4) && numberp(k) && (k > 0)) {
+                        k
+                    } else {
+                        0
+                    }
+                }
+                11 => {
+                    let k = nth(2, ins);
+                    if ((nth(1, ins) == 4) && numberp(k) && (k < 0)) {
+                        (0 - k)
+                    } else {
+                        0
+                    }
+                }
+                14 => {
+                    let k = nth(3, ins);
+                    if ((nth(1, ins) == 4) && (nth(2, ins) == 4) && numberp(k) && (k < 0)) {
+                        (0 - k)
+                    } else {
+                        0
+                    }
+                }
+                31 => {
+                    if (nth(1, ins) == 4) {
+                        16
+                    } else {
+                        0
+                    }
+                }
+                _ => {
+                    0
+                }
+            }
+        };
         xa_acr_c_frame_bytes(tail(ir_list), (acc + add))
     }
 }
@@ -152,61 +188,48 @@ fn xa_acr_c_max_frame(mf: Val, ir_list: Val) -> Val {
     }
 }
 
-/// Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-/// peephole-optimize, and stream into sst; returns (cmod sst max-frame-bytes).
+/// Compile and check one function before handing IR to either assembler path.
+// local
+fn xa_acr_c_compile_one(afn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, o2_p: Val, preempt_p: Val) -> Val {
+    let old_data = xa_cmod_xcmdata(cmod);
+    let res = xa_be_x64_compile_fn(afn, fn_lbl_map, data_map, cmod, None);
+    if al_truthy(xa_air_err_p(res)) {
+        panic!("{}", tail(res));
+    } else {
+        let payload = tail(res);
+        let new_cmod = nth(1, payload);
+        let opt = xa_acr_c_peephole(head(payload), new_cmod, o2_p);
+        let jtbl_map = if al_truthy(preempt_p) {
+            xa_acr_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, HashMap::new())
+        } else {
+            None
+        };
+        xa_acr_c_verify_user_ir(xa_air_fn_name(afn), opt, jtbl_map, preempt_p);
+        cons(opt, xa_par_reset_code(new_cmod))
+    }
+}
+
+/// Stream checked non-top user definitions, retaining their maximum frame claim.
 // local
 fn xa_acr_c_compile_user_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, o2_p: Val, preempt_p: Val, sst: Val, mf: Val) -> Val {
     if funcs.is_none() {
         vec![cmod, sst, mf]
     } else {
-        let afn = head(funcs);
-        let fname = xa_air_fn_name(afn);
-        let old_data = xa_cmod_xcmdata(cmod);
-        let res = xa_be_x64_compile_fn(afn, fn_lbl_map, data_map, cmod, None);
-        if al_truthy(xa_air_err_p(res)) {
-            panic!("{}", tail(res));
-        } else {
-            let payload = tail(res);
-            let ir_list = nth(0, payload);
-            let new_cmod = nth(1, payload);
-            let opt = xa_acr_c_peephole(ir_list, new_cmod, o2_p);
-            let jtbl_map = if al_truthy(preempt_p) {
-                xa_acr_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, HashMap::new())
-            } else {
-                None
-            };
-            xa_acr_c_verify_user_ir(fname, opt, jtbl_map, preempt_p);
-            xa_acr_c_compile_user_fns(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), o2_p, preempt_p, xa_stream_add_fn_ir(opt, 4194304, sst), xa_acr_c_max_frame(mf, opt))
-        }
+        let r = xa_acr_c_compile_one(head(funcs), fn_lbl_map, data_map, cmod, o2_p, preempt_p);
+        let ir = head(r);
+        xa_acr_c_compile_user_fns(tail(funcs), fn_lbl_map, data_map, tail(r), o2_p, preempt_p, xa_stream_add_fn_ir(ir, 4194304, sst), xa_acr_c_max_frame(mf, ir))
     }
 }
 
-/// Compile separated top-init user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-/// and collect peepholed IR lists while accumulating interned literals in cmod; returns (cmod irs max-frame-bytes).
+/// Collect sequential top-init IR while retaining its contribution to the frame guard.
 // local
 fn xa_acr_c_compile_top_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, o2_p: Val, preempt_p: Val, acc: Val, mf: Val) -> Val {
     if funcs.is_none() {
         vec![cmod, reverse(acc), mf]
     } else {
-        let afn = head(funcs);
-        let fname = xa_air_fn_name(afn);
-        let old_data = xa_cmod_xcmdata(cmod);
-        let res = xa_be_x64_compile_fn(afn, fn_lbl_map, data_map, cmod, None);
-        if al_truthy(xa_air_err_p(res)) {
-            panic!("{}", tail(res));
-        } else {
-            let payload = tail(res);
-            let ir_list = nth(0, payload);
-            let new_cmod = nth(1, payload);
-            let opt = xa_acr_c_peephole(ir_list, new_cmod, o2_p);
-            let jtbl_map = if al_truthy(preempt_p) {
-                xa_acr_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, HashMap::new())
-            } else {
-                None
-            };
-            xa_acr_c_verify_user_ir(fname, opt, jtbl_map, preempt_p);
-            xa_acr_c_compile_top_fns(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), o2_p, preempt_p, cons(opt, acc), xa_acr_c_max_frame(mf, opt))
-        }
+        let r = xa_acr_c_compile_one(head(funcs), fn_lbl_map, data_map, cmod, o2_p, preempt_p);
+        let ir = head(r);
+        xa_acr_c_compile_top_fns(tail(funcs), fn_lbl_map, data_map, tail(r), o2_p, preempt_p, cons(ir, acc), xa_acr_c_max_frame(mf, ir))
     }
 }
 
@@ -338,7 +361,9 @@ fn xa_acr_compile_user_forms(forms: Val, o2_p: Val, preempt_p: Val) -> Val {
         let bclo_refs1 = nth(1, pass_res);
         let fn_lbl_map = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0))));
         let man = xa_acr_c_full_manifest();
-        let vr = xa_acr_validate_manifest(man);
+        let manifest = xa_acr_prepare_manifest(man);
+        let stock_raw = tail(manifest);
+        let vr = head(manifest);
         if (!al_truthy(xa_acr_ok_p(vr))) {
             panic!("{}", tail(vr));
         } else if (!xa_acr_man_bridge_map(man).is_none()) {
@@ -351,7 +376,6 @@ fn xa_acr_compile_user_forms(forms: Val, o2_p: Val, preempt_p: Val) -> Val {
             let opt_lbls = nth(3, vv);
             let asm_norm = nth(4, vv);
             let data_norm = nth(5, vv);
-            let stock_raw = xa_air_rt_full_raw_and_lbl_map();
             let merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw));
             let merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw));
             let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "x86-64", merged_sigs);

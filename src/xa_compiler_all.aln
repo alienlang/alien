@@ -166354,15 +166354,20 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     acc
     (xa-acr-collect-air-data-names (cdr items) (xa-sb-put (nth 0 (car items)) t acc))))
 
-;; Build the complete set of stock runtime routine, alias, and trampoline symbol names.
-(def xa-acr-stock-rt-names ()
-  (xa-sb-put "_start" t (xa-sb-put "xa_bss_base" t (xa-air-rt-full-fn-lbl-map))))
-
 ;; Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
-(def xa-acr-stock-data-names ()
-  (let* ((rt-d0 (xa-air-m4b-collect-data-lbls (xa-air-m4b-rt-data-opts nil nil) (map)))
-         (raw (xa-air-rt-full-raw-and-lbl-map)))
-    (xa-acr-collect-air-data-names (nth 0 raw) rt-d0)))
+(def- xa-acr-stock-data-names-from (items)
+  (xa-acr-collect-air-data-names items
+    (xa-air-m4b-collect-data-lbls (xa-air-m4b-rt-data-opts nil nil) (map))))
+
+;; Index trusted stock symbols once and pass the same snapshot to validation and runtime lowering.
+;; Returns (validation-result . stock-raw), so no caller can supply a competing stock symbol set.
+(def xa-acr-prepare-manifest (man)
+  (let ((stock-raw (xa-air-rt-full-raw-and-lbl-map)))
+    (cons (xa-acr-validate-manifest-with-stock man stock-raw) stock-raw)))
+
+;; Validate a standalone optional runtime manifest using the compiler's bundled stock runtime.
+(def xa-acr-validate-manifest (man)
+  (car (xa-acr-prepare-manifest man)))
 
 ;; Index expected signature allowlist ((name ptypes rtypes) ...) into a map; fail closed on duplicates.
 (def xa-acr-index-expected-sigs (xs seen)
@@ -166611,16 +166616,16 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
              (xa-acr-err (cat "acr-manifest: bridge target must return (val): " rtgt)))
             (t (xa-acr-val-bridge-map (cdr bmap) rt-ptypes (xa-sb-put ufn it seen-users)))))))))
 
-;; Validate an entire P0 optional runtime manifest; fail closed on any collision, mismatch, or unresolved reference.
-(def xa-acr-validate-manifest (man)
+;; Validate against stock labels and data indexed from the compiler's own bundled runtime.
+(def- xa-acr-validate-manifest-with-stock (man stock-raw)
   (if (not (and (pairp man) (xa-air-proper-list-p man) (= (xa-list-len man) 9) (stringp (xa-acr-man-name man))))
     (xa-acr-err "acr-manifest: malformed manifest record")
     (let ((esr (xa-acr-index-expected-sigs (xa-acr-man-expected-sigs man) (map))))
       (if (not (xa-acr-ok-p esr))
         esr
         (let* ((exp-sigs (cdr esr))
-               (stock-rt (xa-acr-stock-rt-names))
-               (stock-data (xa-acr-stock-data-names))
+               (stock-rt (xa-sb-put "_start" t (xa-sb-put "xa_bss_base" t (nth 3 stock-raw))))
+               (stock-data (xa-acr-stock-data-names-from (nth 0 stock-raw)))
                (rtr (xa-acr-val-rt-forms (xa-acr-man-rt-forms man) exp-sigs stock-rt stock-data
                       nil nil (map) (map) (map) (map) (map))))
           (if (not (xa-acr-ok-p rtr))
@@ -169739,7 +169744,9 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         (let ((raw_pid i64 (load i64 (i64->ptr (- wp 5)) 8)))
           (if (== (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
             (call-void "rt_w2p_enter_multicore"))
-          (call "rt_acr_current_actor")
+          ;; A running green actor already has a descriptor. Keep the native check and lazy main setup.
+          (if (== (load i64 (i64->ptr (tc-load base)) 122888) 0)
+            (call "rt_acr_current_actor"))
           (let ((dst_node i64 (shr raw_pid 32))
                 (dst_local i64 (and raw_pid 4294967295))
                 (my_node i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0)))
@@ -169750,12 +169757,16 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                    (imm i64 (if (or (== (and mw 7) 0) (== (and mw 7) 3) (== mw 7) (== mw (val->i64 (true)))) 1 0))
                    ;; Raw sentinel 6 encodes t without sharing a heap pointer.
                    (enc i64 (if (!= imm 0) (if (== mw (val->i64 (true))) 6 mw) (call "rt_wire_encode" msg 256)))
-                   (act i64 (call "rt_acr_tbl_lookup" dst_local))
+                   ;; The acquire-published native main is permanent. Other actors still require the
+                   ;; table lookup's pin, even if they were alive when the sender constructed the PID.
+                   (is_main b1 (== dst_local 1))
+                   (act i64 (if is_main (load-acq i64 (i64->ptr (sym-addr "acr_main_act")) 0)
+                              (call "rt_acr_tbl_lookup" dst_local)))
                    (dres i64 0))
               (if (!= act 0)
                 (progn
                   (set! dres (call "rt_acr_deliver_msg" act enc imm))
-                  (call-void "rt_acr_desc_release" act)))
+                  (if (not is_main) (call-void "rt_acr_desc_release" act))))
               (if (and (<= dres 0) (== imm 0)) (call-void "rt_w2p_msg_free" enc))
               (if (== dres -2) (progn (call-void "rt_gc_oom") (ret (nil))))
               (if (< dres 0) (progn (call-void "rt_fatal_str" (data "acr_d_msg_mbox_full")) (ret (nil))))
@@ -175812,24 +175823,25 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 ;;; 1. Stage-0 String & Table Helpers
 ;;; ============================================================================
 
-;; Return t iff string s begins with prefix pfx.
+;; Compare internal label prefixes without allocating slices for every audit or branch.
 (def- xa-acr-p-starts-with-p (s pfx)
-  (and (stringp s)
-       (let ((np (len pfx)))
-         (and (fx>= (len s) np) (equal (sub s 0 np) pfx)))))
+  (and (stringp s) (string-eq-at s 0 pfx)))
 
-;; Return t iff string s ends with suffix sfx.
+;; Compare a hook suffix at its exact byte offset without copying part of the name.
 (def- xa-acr-p-ends-with-p (s sfx)
   (and (stringp s)
-       (let ((ns (len s))
-             (nx (len sfx)))
-         (and (fx>= ns nx) (equal (sub s (fx- ns nx) ns) sfx)))))
+       (let ((off (fx- (len s) (len sfx))))
+         (and (fx>= off 0) (string-eq-at s off sfx)))))
+
+;; Look for the reserved hook marker before consulting the exact tagged-entry allowlist.
+(def- xa-acr-p-rewrite-link-hook (nm)
+  (if (and (stringp nm) (fx>= (string-find nm "__acr_rt_" 0) 0))
+    (xa-acr-p-rewrite-link-hook-allowlist nm)
+    nil))
 
 ;; Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
-;; Every target takes and returns tagged values; no raw-i64 routine (such as rt_acr_epoll_wait_fd) may
-;; be reachable here, or a user function with that name would pass fixnums as raw fds and leak raw
-;; results into the value world.
-(def- xa-acr-p-rewrite-link-hook (nm)
+;; Only targets with the tagged ABI are allowed; raw-i64 routines are never reachable here.
+(def- xa-acr-p-rewrite-link-hook-allowlist (nm)
   (cond
     ((xa-acr-p-ends-with-p nm "__acr_rt_link") "rt_acr_link")
     ((xa-acr-p-ends-with-p nm "__acr_rt_unlink") "rt_acr_unlink")
@@ -175881,7 +175893,8 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 
 ;; Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label.
 (def- xa-acr-p-forbidden-sym-p (nm)
-  (and (stringp nm) (or (xa-acr-p-forbidden-rt-p nm) (xa-acr-p-forbidden-clo-p nm))))
+  (and (xa-acr-p-starts-with-p nm "rt_")
+       (or (xa-acr-p-forbidden-rt-p nm) (xa-acr-p-forbidden-clo-p nm))))
 
 ;; Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
 (def- xa-acr-p-rewrite-actor-rt (nm)
@@ -176631,14 +176644,19 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         (t
          (xa-acr-extract-jtbls (cdr cur) stop-tail nil acc))))))
 
-;; Resolve one jump table's target label list against lbl-map into deduplicated block IDs, failing closed on missing targets.
-(def- xa-acr-cfg-resolve-jtbl-tgts (tgts lbl-map fn-name tlbl acc)
+;; Resolve a table's target labels to unique blocks, including repeated default slots and aliases.
+(def- xa-acr-cfg-resolve-jtbl-tgts (tgts lbl-map fn-name tlbl seen acc)
   (if (null tgts)
     (reverse acc)
-    (let ((hit (xa-sb-get (car tgts) lbl-map)))
-      (if (null hit)
-        (error (xa-cat4 "acr-cfg: jump table " tlbl " references unknown label in " fn-name))
-        (xa-acr-cfg-resolve-jtbl-tgts (cdr tgts) lbl-map fn-name tlbl (xa-acr-cfg-add-succ (cdr hit) acc))))))
+    (let ((bid (xa-sb-get-val (car tgts) lbl-map)))
+      (cond
+        ((null bid)
+         (error (xa-cat4 "acr-cfg: jump table " tlbl " references unknown label in " fn-name)))
+        ((xa-sb-has-p bid seen)
+         (xa-acr-cfg-resolve-jtbl-tgts (cdr tgts) lbl-map fn-name tlbl seen acc))
+        (t
+         (xa-acr-cfg-resolve-jtbl-tgts (cdr tgts) lbl-map fn-name tlbl
+           (xa-sb-put bid t seen) (cons bid acc)))))))
 
 ;; Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
 (def- xa-acr-cfg-resolve (raw-vec i nb lbl-map jtbl-map fn-name ic-acc sc-acc ex-acc)
@@ -176669,7 +176687,7 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                    (let ((jhit (if (null jtbl-map) nil (xa-sb-get targ jtbl-map))))
                      (cond
                        ((not (null jhit))
-                        (let ((tgts (xa-acr-cfg-resolve-jtbl-tgts (cdr jhit) lbl-map fn-name (str targ) nil)))
+                        (let ((tgts (xa-acr-cfg-resolve-jtbl-tgts (cdr jhit) lbl-map fn-name (str targ) nil nil)))
                           (if (null tgts)
                             (error (cat "acr-cfg: empty jump table " (cat (str targ) (cat " in " fn-name))))
                             (cons tgts nil))))
@@ -176739,59 +176757,52 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
             (xa-acr-cfg-check-entry-tail (xa-append-fast (at succs-v u) rest)
               (xa-sb-put u t seen) succs-v ext-v fn-name)))))))
 
-;; Explicit-stack 3-color DFS over the poll-free CFG: reject any cycle and collect postorder nodes.
-(def- xa-acr-cfg-dfs-cycles (stk state post succs-v fn-name)
+;; Reject a poll-free cycle and compute longest paths in one DFS. A node absent from state is
+;; unvisited, -1 is on the current DFS stack, and a nonnegative entry is its finished path length.
+(def- xa-acr-cfg-dfs-paths (stk state mx icnt-v succs-v fn-name prefix)
   (if (null stk)
-    (cons state post)
+    (cons state mx)
     (let* ((top (car stk))
            (u (car top))
-           (rem (cdr top)))
+           (best (nth 1 top))
+           (rem (cdr (cdr top)))
+           (rest (cdr stk)))
       (if (null rem)
-        (xa-acr-cfg-dfs-cycles (cdr stk) (xa-sb-put u 2 state) (cons u post) succs-v fn-name)
+        (let* ((du (fx+ (at icnt-v u) best))
+               (parent (if (null rest) nil (car rest)))
+               (next (if (and (not (null parent)) (fx> du (nth 1 parent)))
+                       (cons (cons (car parent) (cons du (cdr (cdr parent)))) (cdr rest))
+                       rest)))
+          (xa-acr-cfg-dfs-paths next (xa-sb-put u du state) (if (fx> du mx) du mx)
+            icnt-v succs-v fn-name prefix))
         (let* ((v (car rem))
-               (stk1 (cons (cons u (cdr rem)) (cdr stk)))
-               (vhit (xa-sb-get v state)))
+               (dv (xa-sb-get-val v state)))
           (cond
-            ((null vhit)
-             (xa-acr-cfg-dfs-cycles (cons (cons v (at succs-v v)) stk1)
-               (xa-sb-put v 1 state) post succs-v fn-name))
-            ((fx= (cdr vhit) 1)
-             (error (xa-cat4 "acr-cfg: poll-free cycle detected in " fn-name " at block " (str v))))
-            (t (xa-acr-cfg-dfs-cycles stk1 state post succs-v fn-name))))))))
+            ((null dv)
+             (xa-acr-cfg-dfs-paths
+               (cons (cons v (cons 0 (at succs-v v))) (cons (cons u (cons best (cdr rem))) rest))
+               (xa-sb-put v -1 state) mx icnt-v succs-v fn-name prefix))
+            ((fx= dv -1)
+             (error (xa-cat4 prefix fn-name " at block " (str v))))
+            (t
+             (xa-acr-cfg-dfs-paths (cons (cons u (cons (if (fx> dv best) dv best) (cdr rem))) rest)
+               state mx icnt-v succs-v fn-name prefix))))))))
 
-;; Run cycle detection across every machine block 0..nb-1, returning reverse-postorder list.
-(def- xa-acr-cfg-all-cycles (b nb state post succs-v fn-name)
+;; Verify every block, not just entry-reachable blocks, and return the longest poll-free path.
+(def xa-acr-cfg-all-paths (b nb state mx icnt-v succs-v fn-name prefix)
   (cond
-    ((fx>= b nb) (reverse post))
+    ((fx>= b nb) mx)
     ((xa-sb-has-p b state)
-     (xa-acr-cfg-all-cycles (fx+ b 1) nb state post succs-v fn-name))
+     (xa-acr-cfg-all-paths (fx+ b 1) nb state mx icnt-v succs-v fn-name prefix))
     (t
-     (let ((r (xa-acr-cfg-dfs-cycles (list (cons b (at succs-v b)))
-                (xa-sb-put b 1 state) post succs-v fn-name)))
-       (xa-acr-cfg-all-cycles (fx+ b 1) nb (car r) (cdr r) succs-v fn-name)))))
+     (let ((r (xa-acr-cfg-dfs-paths (list (cons b (cons 0 (at succs-v b))))
+                (xa-sb-put b -1 state) mx icnt-v succs-v fn-name prefix)))
+       (xa-acr-cfg-all-paths (fx+ b 1) nb (car r) (cdr r) icnt-v succs-v fn-name prefix)))))
 
-;; Compute max dp[v] across successor block IDs succs (0 when succs is empty).
-(def- xa-acr-cfg-max-succ-dp (succs dp best)
-  (if (null succs)
-    best
-    (let* ((v (car succs))
-           (dv (xa-sb-get-val v dp))
-           (d (if (null dv) 0 dv)))
-      (xa-acr-cfg-max-succ-dp (cdr succs) dp (if (fx> d best) d best)))))
-
-;; Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
-(def- xa-acr-cfg-longest-path (rtopo icnt-v succs-v dp best)
-  (if (null rtopo)
-    best
-    (let* ((u (car rtopo))
-           (du (fx+ (at icnt-v u) (xa-acr-cfg-max-succ-dp (at succs-v u) dp 0)))
-           (nbest (if (fx> du best) du best)))
-      (xa-acr-cfg-longest-path (cdr rtopo) icnt-v succs-v (xa-sb-put u du dp) nbest))))
-
-;; Verify post-RA x86-64 machine CFG of one user function with optional exact .data jump-table map: reject any
-;; poll-free cycle or unpolled external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
-(def xa-acr-verify-post-ra-cfg-opts (fn-name ir-list jtbl-map)
-  (let ((insts (xa-norm-insts ir-list)))
+;; Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+;; An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
+(def xa-acr-verify-post-ra-cfg-norm (fn-name insts jtbl-map)
+  (let ((insts insts))
     (if (null insts)
       (error (cat "acr-cfg: empty IR for " fn-name))
       (let* ((sr (xa-acr-cfg-split insts 0 0 nil nil (map) nil))
@@ -176809,11 +176820,15 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                  (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb has-in fn-name))
                  (roots (xa-acr-cfg-collect-roots raw-vec 0 nb has-in nil))
                  (_e (xa-acr-cfg-check-entry-tail roots (map) succs-v ext-v fn-name))
-                 (rtopo (xa-acr-cfg-all-cycles 0 nb (map) nil succs-v fn-name))
-                 (mx (xa-acr-cfg-longest-path rtopo icnt-v succs-v (map) 0)))
+                 (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
+                       "acr-cfg: poll-free cycle detected in ")))
             (if (fx> mx 100000)
               (error (xa-cat4 "acr-cfg: straight-line non-poll bound exceeded in " fn-name " max=" (str mx)))
               (cons t mx))))))))
+
+;; Normalize symbolic and mixed-opcode fixtures before using the numeric verifier.
+(def xa-acr-verify-post-ra-cfg-opts (fn-name ir-list jtbl-map)
+  (xa-acr-verify-post-ra-cfg-norm fn-name (xa-norm-insts ir-list) jtbl-map))
 
 ;; Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
 (def xa-acr-verify-post-ra-cfg (fn-name ir-list)
@@ -177058,7 +177073,12 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
              (ptr-mod (xa-air-mk-mod "ptr_bad" nil (list ptr-fn) nil))
              (ptr-r (xa-try (lambda () (xa-acr-audit-and-rewrite-mod ptr-mod nil nil t)))))
         (xa-acr-st-assert (eq (at ptr-r 0) 'err) "cycle header with raw ptr param was not rejected"))
-      ;; 5. Post-RA CFG verifier mutant rejections!
+      ;; 5. Check exact path accounting on a shared join and an independent post-poll segment.
+      (xa-acr-st-assert
+        (fx= (xa-acr-cfg-all-paths 0 5 nil 0 (vec 1 2 4 3 7)
+               (vec '(1 2) '(3) '(3) nil nil) "decimal_diamond" "acr-cfg: poll-free cycle detected in ") 8)
+        "longest post-RA path did not include the longer arm and shared join")
+      ;; 6. Post-RA CFG verifier mutant rejections!
       (xa-acr-st-expect-cfg-err "poll-free-loop-after-entry" "mut_loop"
         (list (list 0 "xfn_mut_loop") (list 18 5) (list 9 "rt_acr_poll")
               (list 0 ".Lhdr") (list 12 7 8) (list 10 7 0) (list 5 "ne" ".Lhdr")
@@ -177156,11 +177176,11 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     (xa-peephole-o2 ir-list)
     (xa-peephole-for-mod ir-list cmod)))
 
-;; Run post-RA preemption CFG verification on one user function IR list when preempt-p is truthy.
+;; Verify post-RA CFG directly on the numeric peephole output; the public entry still normalizes symbolic fixtures.
 (def- xa-acr-c-verify-user-ir (fname ir-list jtbl-map preempt-p)
   (if (null preempt-p)
     t
-    (let ((vr (xa-acr-verify-post-ra-cfg-opts fname ir-list jtbl-map)))
+    (let ((vr (xa-acr-verify-post-ra-cfg-norm fname ir-list jtbl-map)))
       (if (and (pairp vr) (car vr))
         t
         (error (cat "acr-compile: post-RA CFG verification failed in " fname))))))
@@ -177173,15 +177193,16 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     acc
     (let* ((ins (car ir-list))
            (op (if (pairp ins) (car ins) -1))
-           (add (cond
-                  ((or (equal op 18) (equal op 20)) 8)
-                  ((and (equal op 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (> (nth 2 ins) 0)) (nth 2 ins))
-                  ((and (equal op 11) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (< (nth 2 ins) 0)) (- 0 (nth 2 ins)))
-                  ((and (equal op 14) (equal (nth 1 ins) 4) (equal (nth 2 ins) 4)
-                        (numberp (nth 3 ins)) (< (nth 3 ins) 0))
-                   (- 0 (nth 3 ins)))
-                  ((and (equal op 31) (equal (nth 1 ins) 4)) 16)
-                  (t 0))))
+           (add (case op
+                  ((18 20) 8)
+                  (12 (let ((k (nth 2 ins)))
+                        (if (and (equal (nth 1 ins) 4) (numberp k) (> k 0)) k 0)))
+                  (11 (let ((k (nth 2 ins)))
+                        (if (and (equal (nth 1 ins) 4) (numberp k) (< k 0)) (- 0 k) 0)))
+                  (14 (let ((k (nth 3 ins)))
+                        (if (and (equal (nth 1 ins) 4) (equal (nth 2 ins) 4) (numberp k) (< k 0)) (- 0 k) 0)))
+                  (31 (if (equal (nth 1 ins) 4) 16 0))
+                  (else 0))))
       (xa-acr-c-frame-bytes (cdr ir-list) (+ acc add)))))
 
 ;; Larger of the running maximum frame claim `mf` and the claim of one compiled function IR list.
@@ -177189,51 +177210,38 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
   (let ((fb (xa-acr-c-frame-bytes ir-list 8)))
     (if (> fb mf) fb mf)))
 
-;; Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-;; peephole-optimize, and stream into sst; returns (cmod sst max-frame-bytes).
+;; Compile and check one function before handing IR to either assembler path.
+(def- xa-acr-c-compile-one (afn fn-lbl-map data-map cmod o2-p preempt-p)
+  (let* ((old-data (xa-cmod-xcmdata cmod))
+         (res (xa-be-x64-compile-fn afn fn-lbl-map data-map cmod nil)))
+    (if (xa-air-err-p res)
+      (error (cdr res))
+      (let* ((payload (cdr res))
+             (new-cmod (nth 1 payload))
+             (opt (xa-acr-c-peephole (car payload) new-cmod o2-p))
+             (jtbl-map (if preempt-p
+                         (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
+                         nil)))
+        (xa-acr-c-verify-user-ir (xa-air-fn-name afn) opt jtbl-map preempt-p)
+        (cons opt (xa-par-reset-code new-cmod))))))
+
+;; Stream checked non-top user definitions, retaining their maximum frame claim.
 (def- xa-acr-c-compile-user-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p sst mf)
   (if (null funcs)
     (list cmod sst mf)
-    (let* ((afn (car funcs))
-           (fname (xa-air-fn-name afn))
-           (old-data (xa-cmod-xcmdata cmod))
-           (res (xa-be-x64-compile-fn afn fn-lbl-map data-map cmod nil)))
-      (if (xa-air-err-p res)
-        (error (cdr res))
-        (let* ((payload (cdr res))
-               (ir-list (nth 0 payload))
-               (new-cmod (nth 1 payload))
-               (opt (xa-acr-c-peephole ir-list new-cmod o2-p))
-               (jtbl-map (if preempt-p
-                           (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
-                           nil)))
-          (xa-acr-c-verify-user-ir fname opt jtbl-map preempt-p)
-          (xa-acr-c-compile-user-fns (cdr funcs) fn-lbl-map data-map
-            (xa-cmod-upd new-cmod :code nil) o2-p preempt-p
-            (xa-stream-add-fn-ir opt 4194304 sst) (xa-acr-c-max-frame mf opt)))))))
+    (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p))
+           (ir (car r)))
+      (xa-acr-c-compile-user-fns (cdr funcs) fn-lbl-map data-map (cdr r) o2-p preempt-p
+        (xa-stream-add-fn-ir ir 4194304 sst) (xa-acr-c-max-frame mf ir)))))
 
-;; Compile separated top-init user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
-;; and collect peepholed IR lists while accumulating interned literals in cmod; returns (cmod irs max-frame-bytes).
+;; Collect sequential top-init IR while retaining its contribution to the frame guard.
 (def- xa-acr-c-compile-top-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p acc mf)
   (if (null funcs)
     (list cmod (reverse acc) mf)
-    (let* ((afn (car funcs))
-           (fname (xa-air-fn-name afn))
-           (old-data (xa-cmod-xcmdata cmod))
-           (res (xa-be-x64-compile-fn afn fn-lbl-map data-map cmod nil)))
-      (if (xa-air-err-p res)
-        (error (cdr res))
-        (let* ((payload (cdr res))
-               (ir-list (nth 0 payload))
-               (new-cmod (nth 1 payload))
-               (opt (xa-acr-c-peephole ir-list new-cmod o2-p))
-               (jtbl-map (if preempt-p
-                           (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
-                           nil)))
-          (xa-acr-c-verify-user-ir fname opt jtbl-map preempt-p)
-          (xa-acr-c-compile-top-fns (cdr funcs) fn-lbl-map data-map
-            (xa-cmod-upd new-cmod :code nil) o2-p preempt-p
-            (cons opt acc) (xa-acr-c-max-frame mf opt)))))))
+    (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p))
+           (ir (car r)))
+      (xa-acr-c-compile-top-fns (cdr funcs) fn-lbl-map data-map (cdr r) o2-p preempt-p
+        (cons ir acc) (xa-acr-c-max-frame mf ir)))))
 
 ;; Rewrite the normalized ACR .data so the quad after (label "acr_max_frame") holds `mf`; fails closed when the
 ;; label or its quad is missing (the runtime would otherwise size the guard margin for a zero-byte frame).
@@ -177327,7 +177335,9 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                            (xa-acr-reactor-bclo-fn-lbls
                              (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))))
              (man (xa-acr-c-full-manifest))
-             (vr (xa-acr-validate-manifest man)))
+             (manifest (xa-acr-prepare-manifest man))
+             (stock-raw (cdr manifest))
+             (vr (car manifest)))
         (cond
           ((not (xa-acr-ok-p vr))
            (error (cdr vr)))
@@ -177342,7 +177352,6 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                   (asm-norm (nth 4 vv))
                   (data-norm (nth 5 vv))
                   ;; Live-lower optional Alien-S v2 runtime routines (never touching x64 templates).
-                  (stock-raw (xa-air-rt-full-raw-and-lbl-map))
                   (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
                   (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
                   (opt-fns0 (xa-air-rt-lower-routines opt-rforms "x86-64" merged-sigs))
@@ -177469,12 +177478,9 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 ;;; 1. Small Stage-0 String & Lowered ASM Call Signature Helpers
 ;;; ============================================================================
 
-;; Return t iff string s starts with prefix pfx.
+;; Compare AArch64 labels in place, as on x86-64.
 (def- xa-acr-a64-starts-with-p (s pfx)
-  (and (stringp s)
-       (stringp pfx)
-       (fx>= (len s) (len pfx))
-       (equal (sub s 0 (len pfx)) pfx)))
+  (and (stringp s) (string-eq-at s 0 pfx)))
 
 ;; Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
 (def- xa-acr-a64-asm-root (roots name)
@@ -177731,15 +177737,19 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 (def- xa-acr-a64-add-succ (dst succs)
   (if (xa-air-v-in-list-p dst succs) succs (cons dst succs)))
 
-;; Resolve a list of jump-table label names to local block IDs via lbl-map, failing closed if unknown.
-(def- xa-acr-a64-resolve-jtbl-lbls (lbls lbl-map fn-name acc)
+;; Resolve local jump-table targets with one membership lookup per slot, keeping AArch64's edge order.
+(def- xa-acr-a64-resolve-jtbl-lbls (lbls lbl-map fn-name seen acc)
   (if (null lbls)
     acc
     (let* ((l (car lbls))
-           (hit (xa-sb-get l lbl-map)))
-      (if (null hit)
-        (error (xa-cat4 "acr-cfg-a64: jump table target not local in " fn-name ": " (str l)))
-        (xa-acr-a64-resolve-jtbl-lbls (cdr lbls) lbl-map fn-name (xa-acr-a64-add-succ (cdr hit) acc))))))
+           (bid (xa-sb-get-val l lbl-map)))
+      (cond
+        ((null bid) (error (xa-cat4 "acr-cfg-a64: jump table target not local in " fn-name ": " (str l))))
+        ((xa-sb-has-p bid seen)
+         (xa-acr-a64-resolve-jtbl-lbls (cdr lbls) lbl-map fn-name seen acc))
+        (t
+         (xa-acr-a64-resolve-jtbl-lbls (cdr lbls) lbl-map fn-name
+           (xa-sb-put bid t seen) (cons bid acc)))))))
 
 ;; Resolve raw AArch64 machine blocks into (list icnt-vec succs-vec ext-vec) for the poll-free CFG.
 (def- xa-acr-a64-cfg-resolve (raw-vec i nb lbl-map jtbl-map fn-name ic-acc sc-acc ex-acc)
@@ -177774,7 +177784,7 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                ((eq tkind 'jtbl)
                 (let ((jhit (if (null jtbl-map) nil (xa-sb-get targ jtbl-map))))
                   (if (not (null jhit))
-                    (let ((ts (xa-acr-a64-resolve-jtbl-lbls (cdr jhit) lbl-map fn-name nil)))
+                    (let ((ts (xa-acr-a64-resolve-jtbl-lbls (cdr jhit) lbl-map fn-name nil nil)))
                       (if (null ts)
                         (error (cat "acr-cfg-a64: empty jump table in " fn-name))
                         (cons ts nil)))
@@ -177833,55 +177843,6 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
             (xa-acr-a64-check-entry-tail (xa-append-fast (at succs-v u) rest)
               (xa-sb-put u t seen) succs-v ext-v fn-name)))))))
 
-;; Explicit-stack 3-color DFS over the poll-free AArch64 CFG: reject any cycle and record postorder.
-(def- xa-acr-a64-dfs-cycles (stk state post succs-v fn-name)
-  (if (null stk)
-    (cons state post)
-    (let* ((top (car stk))
-           (u (car top))
-           (rem (cdr top)))
-      (if (null rem)
-        (xa-acr-a64-dfs-cycles (cdr stk) (xa-sb-put u 2 state) (cons u post) succs-v fn-name)
-        (let* ((v (car rem))
-               (stk1 (cons (cons u (cdr rem)) (cdr stk)))
-               (vhit (xa-sb-get v state)))
-          (cond
-            ((null vhit)
-             (xa-acr-a64-dfs-cycles (cons (cons v (at succs-v v)) stk1)
-               (xa-sb-put v 1 state) post succs-v fn-name))
-            ((fx= (cdr vhit) 1)
-             (error (xa-cat4 "acr-cfg-a64: poll-free cycle detected in " fn-name " at block " (str v))))
-            (t (xa-acr-a64-dfs-cycles stk1 state post succs-v fn-name))))))))
-
-;; Run cycle detection across all machine blocks 0..nb-1, returning reverse-postorder list.
-(def- xa-acr-a64-all-cycles (b nb state post succs-v fn-name)
-  (cond
-    ((fx>= b nb) (reverse post))
-    ((xa-sb-has-p b state)
-     (xa-acr-a64-all-cycles (fx+ b 1) nb state post succs-v fn-name))
-    (t
-     (let ((r (xa-acr-a64-dfs-cycles (list (cons b (at succs-v b)))
-                (xa-sb-put b 1 state) post succs-v fn-name)))
-       (xa-acr-a64-all-cycles (fx+ b 1) nb (car r) (cdr r) succs-v fn-name)))))
-
-;; Compute max dp[v] across successor block IDs succs (0 when succs is empty).
-(def- xa-acr-a64-max-succ-dp (succs dp best)
-  (if (null succs)
-    best
-    (let* ((v (car succs))
-           (dv (xa-sb-get-val v dp))
-           (d (if (null dv) 0 dv)))
-      (xa-acr-a64-max-succ-dp (cdr succs) dp (if (fx> d best) d best)))))
-
-;; Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
-(def- xa-acr-a64-longest-path (rtopo icnt-v succs-v dp best)
-  (if (null rtopo)
-    best
-    (let* ((u (car rtopo))
-           (du (fx+ (at icnt-v u) (xa-acr-a64-max-succ-dp (at succs-v u) dp 0)))
-           (nbest (if (fx> du best) du best)))
-      (xa-acr-a64-longest-path (cdr rtopo) icnt-v succs-v (xa-sb-put u du dp) nbest))))
-
 ;; Verify post-RA AArch64 machine CFG of one user function using optional jump-table map jtbl-map:
 ;; reject any poll-free cycle or unpolled external tail-jump, returning (cons t max-nonpoll-insts).
 (def xa-acr-verify-post-ra-cfg-a64-opts (fn-name ir-list jtbl-map)
@@ -177901,8 +177862,8 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                (has-in (xa-acr-a64-collect-indeg raw-vec succs-v 0 nb (map)))
                (roots (xa-acr-a64-collect-roots raw-vec 0 nb has-in nil))
                (_e (xa-acr-a64-check-entry-tail roots (map) succs-v ext-v fn-name))
-               (rtopo (xa-acr-a64-all-cycles 0 nb (map) nil succs-v fn-name))
-               (mx (xa-acr-a64-longest-path rtopo icnt-v succs-v (map) 0)))
+               (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
+                     "acr-cfg-a64: poll-free cycle detected in ")))
           (if (fx> mx 100000)
             (error (xa-cat4 "acr-cfg-a64: straight-line non-poll bound exceeded in " fn-name " max=" (str mx)))
             (cons t mx)))))))
@@ -177922,7 +177883,7 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 ;; Conservative upper bound on the stack bytes one compiled AArch64 function claims below its entry sp:
 ;; stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
 ;; or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
-(def- xa-acr-a64-c-frame-bytes (ir-list acc)
+(def- xa-acr-a64-user-frame-bytes (ir-list acc)
   (if (null ir-list)
     acc
     (let* ((ins (car ir-list))
@@ -177956,11 +177917,11 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (next (+ acc add)))
       (if (> next 1073741824)
         (error "acr-compile-a64: frame stack claim exceeds 1 GiB limit")
-        (xa-acr-a64-c-frame-bytes (cdr ir-list) next)))))
+        (xa-acr-a64-user-frame-bytes (cdr ir-list) next)))))
 
 ;; Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
 (def- xa-acr-a64-max-frame (mf ir-list)
-  (let ((fb (xa-acr-a64-c-frame-bytes ir-list 16)))
+  (let ((fb (xa-acr-a64-user-frame-bytes ir-list 16)))
     (if (> fb mf) fb mf)))
 
 ;; Rewrite normalized ACR .data so the quad after (label "acr_max_frame") holds mf; fails closed
@@ -178060,7 +178021,9 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                              (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))))
              (a64-asm-ir (xa-acr-a64-full-asm-ir))
              (man (xa-acr-a64-manifest a64-asm-ir))
-             (vr (xa-acr-validate-manifest man)))
+             (manifest (xa-acr-prepare-manifest man))
+             (stock-raw (cdr manifest))
+             (vr (car manifest)))
         (cond
           ((not (xa-acr-ok-p vr))
            (error (cdr vr)))
@@ -178074,7 +178037,6 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                   (opt-lbls (nth 3 vv))
                   (data-norm (nth 5 vv))
                   ;; Live-lower optional Alien-S v2 ACR + dirty-I/O routines for AArch64.
-                  (stock-raw (xa-air-rt-full-raw-and-lbl-map))
                   (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
                   (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
                   (opt-fns0 (xa-air-rt-lower-routines opt-rforms "aarch64" merged-sigs))
@@ -178229,7 +178191,7 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                                   (list 'stp-pre 29 30 31 -2) (list 'mov-rr 29 31)
                                   (list 'sub-i 31 31 4095) (list 'sub-i12 31 31 2)
                                   (list 'bl "rt_acr_poll") (list 'ret)))
-                     (fb (xa-acr-a64-c-frame-bytes fg-ir 16))
+                     (fb (xa-acr-a64-user-frame-bytes fg-ir 16))
                      (expected-fb (+ 16 (+ 16 (+ 4095 8192))))
                      (mf (xa-acr-a64-max-frame (xa-acr-a64-max-frame 0 fg-ir) (list (list 'ret))))
                      (dn (xa-norm-insts (xa-acr-rt-data-ir)))
@@ -178240,21 +178202,21 @@ QV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                      (bad-q (xa-try (lambda ()
                               (xa-acr-a64-patch-max-frame (list (list 0 "acr_max_frame") (list 0 "other")) 1 nil))))
                      (bad-ext (xa-try (lambda ()
-                                (xa-acr-a64-c-frame-bytes (list (list 'sub-ext 31 31 16)) 16))))
+                                (xa-acr-a64-user-frame-bytes (list (list 'sub-ext 31 31 16)) 16))))
                      (bad-aext (xa-try (lambda ()
-                                 (xa-acr-a64-c-frame-bytes (list (list 'add-ext 31 31 16)) 16))))
+                                 (xa-acr-a64-user-frame-bytes (list (list 'add-ext 31 31 16)) 16))))
                      (bad-subr (xa-try (lambda ()
-                                 (xa-acr-a64-c-frame-bytes (list (list 'sub-r 31 31 16)) 16))))
+                                 (xa-acr-a64-user-frame-bytes (list (list 'sub-r 31 31 16)) 16))))
                      (bad-subsi (xa-try (lambda ()
-                                  (xa-acr-a64-c-frame-bytes (list (list 'subs-i 31 31 16)) 16))))
+                                  (xa-acr-a64-user-frame-bytes (list (list 'subs-i 31 31 16)) 16))))
                      (bad-subsi12 (xa-try (lambda ()
-                                    (xa-acr-a64-c-frame-bytes (list (list 'subs-i12 31 31 1)) 16))))
+                                    (xa-acr-a64-user-frame-bytes (list (list 'subs-i12 31 31 1)) 16))))
                      (bad-flt (xa-try (lambda ()
-                                (xa-acr-a64-c-frame-bytes (list (list 'sub-i 31 31 0.5)) 16))))
+                                (xa-acr-a64-user-frame-bytes (list (list 'sub-i 31 31 0.5)) 16))))
                      (bad-neg (xa-try (lambda ()
-                                (xa-acr-a64-c-frame-bytes (list (list 'sub-i 31 31 -16)) 16))))
+                                (xa-acr-a64-user-frame-bytes (list (list 'sub-i 31 31 -16)) 16))))
                      (bad-ovf (xa-try (lambda ()
-                                (xa-acr-a64-c-frame-bytes (list (list 'sub-i12 31 31 1)) 1073741824)))))
+                                (xa-acr-a64-user-frame-bytes (list (list 'sub-i12 31 31 1)) 1073741824)))))
                 (cond
                   ((not (equal fb expected-fb))
                    (error (cat "acr-a64-selftest: frame bytes " (cat (str fb) (cat " != " (str expected-fb))))))

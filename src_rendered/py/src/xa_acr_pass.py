@@ -38,33 +38,35 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Return t iff string s begins with prefix pfx.
+# Compare internal label prefixes without allocating slices for every audit or branch.
 # local
 def xa_acr_p_starts_with_p(s, pfx):
-    return (
-        (lambda np: (al_bool((al_len(s) >= np)) and al_equal(al_sub(s, 0, np), pfx)))(al_len(pfx))
-        if stringp(s)
-        else None
-    )
+    return (string_eq_at(s, 0, pfx) if stringp(s) else None)
 
-# Return t iff string s ends with suffix sfx.
+# Compare a hook suffix at its exact byte offset without copying part of the name.
 # local
 def xa_acr_p_ends_with_p(s, sfx):
     return (
         (
-            lambda ns, nx:
-                (al_bool((ns >= nx)) and al_equal(al_sub(s, al_wrap((ns - nx)), ns), sfx))
-        )(al_len(s), al_len(sfx))
+            lambda off:
+                (string_eq_at(s, off, sfx) if (off >= 0) else None)
+        )(al_wrap((al_len(s) - al_len(sfx))))
         if stringp(s)
         else None
     )
 
-# Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
-# Every target takes and returns tagged values; no raw-i64 routine (such as rt_acr_epoll_wait_fd) may
-# be reachable here, or a user function with that name would pass fixnums as raw fds and leak raw
-# results into the value world.
+# Look for the reserved hook marker before consulting the exact tagged-entry allowlist.
 # local
 def xa_acr_p_rewrite_link_hook(nm):
+    if (stringp(nm) and (string_find(nm, "__acr_rt_", 0) >= 0)):
+        return xa_acr_p_rewrite_link_hook_allowlist(nm)
+    else:
+        return None
+
+# Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
+# Only targets with the tagged ABI are allowed; raw-i64 routines are never reachable here.
+# local
+def xa_acr_p_rewrite_link_hook_allowlist(nm):
     if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_link")):
         return "rt_acr_link"
     elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_unlink")):
@@ -155,7 +157,7 @@ def xa_acr_p_forbidden_bare_p(nm):
 def xa_acr_p_forbidden_sym_p(nm):
     return (
         al_or(xa_acr_p_forbidden_rt_p(nm), lambda: xa_acr_p_forbidden_clo_p(nm))
-        if stringp(nm)
+        if al_truthy(xa_acr_p_starts_with_p(nm, "rt_"))
         else None
     )
 
@@ -1203,17 +1205,19 @@ def xa_acr_extract_jtbls(cur, stop_tail, tgts, acc):
         else:
             return xa_acr_extract_jtbls(tail(cur), stop_tail, None, acc)
 
-# Resolve one jump table's target label list against lbl-map into deduplicated block IDs, failing closed on missing targets.
+# Resolve a table's target labels to unique blocks, including repeated default slots and aliases.
 # local
-def xa_acr_cfg_resolve_jtbl_tgts(tgts, lbl_map, fn_name, tlbl, acc):
+def xa_acr_cfg_resolve_jtbl_tgts(tgts, lbl_map, fn_name, tlbl, seen, acc):
     if (tgts is None):
         return reverse(acc)
     else:
-        hit = xa_sb_get(head(tgts), lbl_map)
-        if (hit is None):
+        bid = xa_sb_get_val(head(tgts), lbl_map)
+        if (bid is None):
             raise RuntimeError(xa_cat4("acr-cfg: jump table ", tlbl, " references unknown label in ", fn_name))
+        elif al_truthy(xa_sb_has_p(bid, seen)):
+            return xa_acr_cfg_resolve_jtbl_tgts(tail(tgts), lbl_map, fn_name, tlbl, seen, acc)
         else:
-            return xa_acr_cfg_resolve_jtbl_tgts(tail(tgts), lbl_map, fn_name, tlbl, xa_acr_cfg_add_succ(tail(hit), acc))
+            return xa_acr_cfg_resolve_jtbl_tgts(tail(tgts), lbl_map, fn_name, tlbl, xa_sb_put(bid, True, seen), cons(bid, acc))
 
 # Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
 # local
@@ -1245,7 +1249,7 @@ def xa_acr_cfg_resolve(raw_vec, i, nb, lbl_map, jtbl_map, fn_name, ic_acc, sc_ac
                             if (tgts is None)
                             else cons(tgts, None)
                         )
-                )(xa_acr_cfg_resolve_jtbl_tgts(tail(jhit), lbl_map, fn_name, str(targ), None)) if (not (jhit is None)) else (raise_err(xa_cat4("acr-cfg: jump table ", str(targ), " missing from .data metadata in ", fn_name)) if (not (jtbl_map is None)) else (
+                )(xa_acr_cfg_resolve_jtbl_tgts(tail(jhit), lbl_map, fn_name, str(targ), None, None)) if (not (jhit is None)) else (raise_err(xa_cat4("acr-cfg: jump table ", str(targ), " missing from .data metadata in ", fn_name)) if (not (jtbl_map is None)) else (
                     lambda loc:
                         (
                             lambda tgts:
@@ -1326,69 +1330,55 @@ def xa_acr_cfg_check_entry_tail(stk, seen, succs_v, ext_v, fn_name):
             else:
                 return xa_acr_cfg_check_entry_tail(xa_append_fast(al_at(succs_v, u), rest), xa_sb_put(u, True, seen), succs_v, ext_v, fn_name)
 
-# Explicit-stack 3-color DFS over the poll-free CFG: reject any cycle and collect postorder nodes.
+# Reject a poll-free cycle and compute longest paths in one DFS. A node absent from state is
+# unvisited, -1 is on the current DFS stack, and a nonnegative entry is its finished path length.
 # local
-def xa_acr_cfg_dfs_cycles(stk, state, post, succs_v, fn_name):
+def xa_acr_cfg_dfs_paths(stk, state, mx, icnt_v, succs_v, fn_name, prefix):
     if (stk is None):
-        return cons(state, post)
+        return cons(state, mx)
     else:
         top = head(stk)
         u = head(top)
-        rem = tail(top)
+        best = nth(1, top)
+        rem = tail(tail(top))
+        rest = tail(stk)
         if (rem is None):
-            return xa_acr_cfg_dfs_cycles(tail(stk), xa_sb_put(u, 2, state), cons(u, post), succs_v, fn_name)
+            du = al_wrap((al_at(icnt_v, u) + best))
+            parent = (None if (rest is None) else head(rest))
+            next = (
+                cons(cons(head(parent), cons(du, tail(tail(parent)))), tail(rest))
+                if ((not (parent is None)) and (du > nth(1, parent)))
+                else rest
+            )
+            return xa_acr_cfg_dfs_paths(next, xa_sb_put(u, du, state), (du if (du > mx) else mx), icnt_v, succs_v, fn_name, prefix)
         else:
             v = head(rem)
-            stk1 = cons(cons(u, tail(rem)), tail(stk))
-            vhit = xa_sb_get(v, state)
-            if (vhit is None):
-                return xa_acr_cfg_dfs_cycles(cons(cons(v, al_at(succs_v, v)), stk1), xa_sb_put(v, 1, state), post, succs_v, fn_name)
-            elif al_num_eq(tail(vhit), 1):
-                raise RuntimeError(xa_cat4("acr-cfg: poll-free cycle detected in ", fn_name, " at block ", str(v)))
+            dv = xa_sb_get_val(v, state)
+            if (dv is None):
+                return xa_acr_cfg_dfs_paths(cons(cons(v, cons(0, al_at(succs_v, v))), cons(cons(u, cons(best, tail(rem))), rest)), xa_sb_put(v, -1, state), mx, icnt_v, succs_v, fn_name, prefix)
+            elif al_num_eq(dv, -1):
+                raise RuntimeError(xa_cat4(prefix, fn_name, " at block ", str(v)))
             else:
-                return xa_acr_cfg_dfs_cycles(stk1, state, post, succs_v, fn_name)
+                return xa_acr_cfg_dfs_paths(cons(cons(u, cons((dv if (dv > best) else best), tail(rem))), rest), state, mx, icnt_v, succs_v, fn_name, prefix)
 
-# Run cycle detection across every machine block 0..nb-1, returning reverse-postorder list.
-# local
-def xa_acr_cfg_all_cycles(b, nb, state, post, succs_v, fn_name):
+# Verify every block, not just entry-reachable blocks, and return the longest poll-free path.
+def xa_acr_cfg_all_paths(b, nb, state, mx, icnt_v, succs_v, fn_name, prefix):
     if (b >= nb):
-        return reverse(post)
+        return mx
     elif al_truthy(xa_sb_has_p(b, state)):
-        return xa_acr_cfg_all_cycles(al_wrap((b + 1)), nb, state, post, succs_v, fn_name)
+        return xa_acr_cfg_all_paths(al_wrap((b + 1)), nb, state, mx, icnt_v, succs_v, fn_name, prefix)
     else:
-        r = xa_acr_cfg_dfs_cycles([cons(b, al_at(succs_v, b))], xa_sb_put(b, 1, state), post, succs_v, fn_name)
-        return xa_acr_cfg_all_cycles(al_wrap((b + 1)), nb, head(r), tail(r), succs_v, fn_name)
+        r = xa_acr_cfg_dfs_paths([cons(b, cons(0, al_at(succs_v, b)))], xa_sb_put(b, -1, state), mx, icnt_v, succs_v, fn_name, prefix)
+        return xa_acr_cfg_all_paths(al_wrap((b + 1)), nb, head(r), tail(r), icnt_v, succs_v, fn_name, prefix)
 
-# Compute max dp[v] across successor block IDs succs (0 when succs is empty).
-# local
-def xa_acr_cfg_max_succ_dp(succs, dp, best):
-    if (succs is None):
-        return best
-    else:
-        v = head(succs)
-        dv = xa_sb_get_val(v, dp)
-        d = (0 if (dv is None) else dv)
-        return xa_acr_cfg_max_succ_dp(tail(succs), dp, (d if (d > best) else best))
-
-# Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
-# local
-def xa_acr_cfg_longest_path(rtopo, icnt_v, succs_v, dp, best):
-    if (rtopo is None):
-        return best
-    else:
-        u = head(rtopo)
-        du = al_wrap((al_at(icnt_v, u) + xa_acr_cfg_max_succ_dp(al_at(succs_v, u), dp, 0)))
-        nbest = (du if (du > best) else best)
-        return xa_acr_cfg_longest_path(tail(rtopo), icnt_v, succs_v, xa_sb_put(u, du, dp), nbest)
-
-# Verify post-RA x86-64 machine CFG of one user function with optional exact .data jump-table map: reject any
-# poll-free cycle or unpolled external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
-def xa_acr_verify_post_ra_cfg_opts(fn_name, ir_list, jtbl_map):
-    insts = xa_norm_insts(ir_list)
-    if (insts is None):
+# Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+# An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
+def xa_acr_verify_post_ra_cfg_norm(fn_name, insts, jtbl_map):
+    insts_2 = insts
+    if (insts_2 is None):
         raise RuntimeError(("acr-cfg: empty IR for " + fn_name))
     else:
-        sr = xa_acr_cfg_split(insts, 0, 0, None, None, {}, None)
+        sr = xa_acr_cfg_split(insts_2, 0, 0, None, None, {}, None)
         raw_blks = head(sr)
         lbl_map = tail(sr)
         raw_vec = xa_air_list_to_vec(raw_blks)
@@ -1404,12 +1394,15 @@ def xa_acr_verify_post_ra_cfg_opts(fn_name, ir_list, jtbl_map):
             _jcov = xa_acr_cfg_check_jtbl_covered(raw_vec, 0, nb, has_in, fn_name)
             roots = xa_acr_cfg_collect_roots(raw_vec, 0, nb, has_in, None)
             _e = xa_acr_cfg_check_entry_tail(roots, {}, succs_v, ext_v, fn_name)
-            rtopo = xa_acr_cfg_all_cycles(0, nb, {}, None, succs_v, fn_name)
-            mx = xa_acr_cfg_longest_path(rtopo, icnt_v, succs_v, {}, 0)
+            mx = xa_acr_cfg_all_paths(0, nb, None, 0, icnt_v, succs_v, fn_name, "acr-cfg: poll-free cycle detected in ")
             if (mx > 100000):
                 raise RuntimeError(xa_cat4("acr-cfg: straight-line non-poll bound exceeded in ", fn_name, " max=", str(mx)))
             else:
                 return cons(True, mx)
+
+# Normalize symbolic and mixed-opcode fixtures before using the numeric verifier.
+def xa_acr_verify_post_ra_cfg_opts(fn_name, ir_list, jtbl_map):
+    return xa_acr_verify_post_ra_cfg_norm(fn_name, xa_norm_insts(ir_list), jtbl_map)
 
 # Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
 def xa_acr_verify_post_ra_cfg(fn_name, ir_list):
@@ -1825,6 +1818,7 @@ def xa_acr_selftest_pass():
     ptr_mod = xa_air_mk_mod("ptr_bad", None, [ptr_fn], None)
     ptr_r = xa_try((lambda : xa_acr_audit_and_rewrite_mod(ptr_mod, None, None, True)))
     xa_acr_st_assert(al_eq(al_at(ptr_r, 0), sym("err")), "cycle header with raw ptr param was not rejected")
+    xa_acr_st_assert(al_bool(al_num_eq(xa_acr_cfg_all_paths(0, 5, None, 0, [1, 2, 4, 3, 7], [[1, 2], [3], [3], None, None], "decimal_diamond", "acr-cfg: poll-free cycle detected in "), 8)), "longest post-RA path did not include the longer arm and shared join")
     xa_acr_st_expect_cfg_err("poll-free-loop-after-entry", "mut_loop", [
         [0, "xfn_mut_loop"],
         [18, 5],

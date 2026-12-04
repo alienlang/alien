@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 44 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 40 fns, 0 structs | 6 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -33,21 +33,12 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
-def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
-    if not isinstance(s, str): return s[i:j]
-    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Return t iff string s starts with prefix pfx.
+# Compare AArch64 labels in place, as on x86-64.
 # local
 def xa_acr_a64_starts_with_p(s, pfx):
-    return (
-        stringp(s) and
-        (
-            stringp(pfx) and
-            (al_bool((al_len(s) >= al_len(pfx))) and al_equal(al_sub(s, 0, al_len(pfx)), pfx))
-        )
-    )
+    return (string_eq_at(s, 0, pfx) if stringp(s) else None)
 
 # Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
 # local
@@ -381,18 +372,20 @@ def xa_acr_a64_add_succ(dst, succs):
     else:
         return cons(dst, succs)
 
-# Resolve a list of jump-table label names to local block IDs via lbl-map, failing closed if unknown.
+# Resolve local jump-table targets with one membership lookup per slot, keeping AArch64's edge order.
 # local
-def xa_acr_a64_resolve_jtbl_lbls(lbls, lbl_map, fn_name, acc):
+def xa_acr_a64_resolve_jtbl_lbls(lbls, lbl_map, fn_name, seen, acc):
     if (lbls is None):
         return acc
     else:
         l = head(lbls)
-        hit = xa_sb_get(l, lbl_map)
-        if (hit is None):
+        bid = xa_sb_get_val(l, lbl_map)
+        if (bid is None):
             raise RuntimeError(xa_cat4("acr-cfg-a64: jump table target not local in ", fn_name, ": ", str(l)))
+        elif al_truthy(xa_sb_has_p(bid, seen)):
+            return xa_acr_a64_resolve_jtbl_lbls(tail(lbls), lbl_map, fn_name, seen, acc)
         else:
-            return xa_acr_a64_resolve_jtbl_lbls(tail(lbls), lbl_map, fn_name, xa_acr_a64_add_succ(tail(hit), acc))
+            return xa_acr_a64_resolve_jtbl_lbls(tail(lbls), lbl_map, fn_name, xa_sb_put(bid, True, seen), cons(bid, acc))
 
 # Resolve raw AArch64 machine blocks into (list icnt-vec succs-vec ext-vec) for the poll-free CFG.
 # local
@@ -423,7 +416,7 @@ def xa_acr_a64_cfg_resolve(raw_vec, i, nb, lbl_map, jtbl_map, fn_name, ic_acc, s
                     (
                         lambda ts:
                             (raise_err(("acr-cfg-a64: empty jump table in " + fn_name)) if (ts is None) else cons(ts, None))
-                    )(xa_acr_a64_resolve_jtbl_lbls(tail(jhit), lbl_map, fn_name, None))
+                    )(xa_acr_a64_resolve_jtbl_lbls(tail(jhit), lbl_map, fn_name, None, None))
                     if (not (jhit is None))
                     else (
                         lambda t1:
@@ -495,61 +488,6 @@ def xa_acr_a64_check_entry_tail(stk, seen, succs_v, ext_v, fn_name):
             else:
                 return xa_acr_a64_check_entry_tail(xa_append_fast(al_at(succs_v, u), rest), xa_sb_put(u, True, seen), succs_v, ext_v, fn_name)
 
-# Explicit-stack 3-color DFS over the poll-free AArch64 CFG: reject any cycle and record postorder.
-# local
-def xa_acr_a64_dfs_cycles(stk, state, post, succs_v, fn_name):
-    if (stk is None):
-        return cons(state, post)
-    else:
-        top = head(stk)
-        u = head(top)
-        rem = tail(top)
-        if (rem is None):
-            return xa_acr_a64_dfs_cycles(tail(stk), xa_sb_put(u, 2, state), cons(u, post), succs_v, fn_name)
-        else:
-            v = head(rem)
-            stk1 = cons(cons(u, tail(rem)), tail(stk))
-            vhit = xa_sb_get(v, state)
-            if (vhit is None):
-                return xa_acr_a64_dfs_cycles(cons(cons(v, al_at(succs_v, v)), stk1), xa_sb_put(v, 1, state), post, succs_v, fn_name)
-            elif al_num_eq(tail(vhit), 1):
-                raise RuntimeError(xa_cat4("acr-cfg-a64: poll-free cycle detected in ", fn_name, " at block ", str(v)))
-            else:
-                return xa_acr_a64_dfs_cycles(stk1, state, post, succs_v, fn_name)
-
-# Run cycle detection across all machine blocks 0..nb-1, returning reverse-postorder list.
-# local
-def xa_acr_a64_all_cycles(b, nb, state, post, succs_v, fn_name):
-    if (b >= nb):
-        return reverse(post)
-    elif al_truthy(xa_sb_has_p(b, state)):
-        return xa_acr_a64_all_cycles(al_wrap((b + 1)), nb, state, post, succs_v, fn_name)
-    else:
-        r = xa_acr_a64_dfs_cycles([cons(b, al_at(succs_v, b))], xa_sb_put(b, 1, state), post, succs_v, fn_name)
-        return xa_acr_a64_all_cycles(al_wrap((b + 1)), nb, head(r), tail(r), succs_v, fn_name)
-
-# Compute max dp[v] across successor block IDs succs (0 when succs is empty).
-# local
-def xa_acr_a64_max_succ_dp(succs, dp, best):
-    if (succs is None):
-        return best
-    else:
-        v = head(succs)
-        dv = xa_sb_get_val(v, dp)
-        d = (0 if (dv is None) else dv)
-        return xa_acr_a64_max_succ_dp(tail(succs), dp, (d if (d > best) else best))
-
-# Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
-# local
-def xa_acr_a64_longest_path(rtopo, icnt_v, succs_v, dp, best):
-    if (rtopo is None):
-        return best
-    else:
-        u = head(rtopo)
-        du = al_wrap((al_at(icnt_v, u) + xa_acr_a64_max_succ_dp(al_at(succs_v, u), dp, 0)))
-        nbest = (du if (du > best) else best)
-        return xa_acr_a64_longest_path(tail(rtopo), icnt_v, succs_v, xa_sb_put(u, du, dp), nbest)
-
 # Verify post-RA AArch64 machine CFG of one user function using optional jump-table map jtbl-map:
 # reject any poll-free cycle or unpolled external tail-jump, returning (cons t max-nonpoll-insts).
 def xa_acr_verify_post_ra_cfg_a64_opts(fn_name, ir_list, jtbl_map):
@@ -571,8 +509,16 @@ def xa_acr_verify_post_ra_cfg_a64_opts(fn_name, ir_list, jtbl_map):
             has_in = xa_acr_a64_collect_indeg(raw_vec, succs_v, 0, nb, {})
             roots = xa_acr_a64_collect_roots(raw_vec, 0, nb, has_in, None)
             _e = xa_acr_a64_check_entry_tail(roots, {}, succs_v, ext_v, fn_name)
-            rtopo = xa_acr_a64_all_cycles(0, nb, {}, None, succs_v, fn_name)
-            mx = xa_acr_a64_longest_path(rtopo, icnt_v, succs_v, {}, 0)
+            mx = xa_acr_cfg_all_paths(
+                0,
+                nb,
+                None,
+                0,
+                icnt_v,
+                succs_v,
+                fn_name,
+                "acr-cfg-a64: poll-free cycle detected in "
+            )
             if (mx > 100000):
                 raise RuntimeError(xa_cat4("acr-cfg-a64: straight-line non-poll bound exceeded in ", fn_name, " max=", str(mx)))
             else:
@@ -591,7 +537,7 @@ def xa_acr_a64_int_p(v):
 # stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
 # or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
 # local
-def xa_acr_a64_c_frame_bytes(ir_list, acc):
+def xa_acr_a64_user_frame_bytes(ir_list, acc):
     if (ir_list is None):
         return acc
     else:
@@ -630,12 +576,12 @@ def xa_acr_a64_c_frame_bytes(ir_list, acc):
         if (next > 1073741824):
             raise RuntimeError("acr-compile-a64: frame stack claim exceeds 1 GiB limit")
         else:
-            return xa_acr_a64_c_frame_bytes(tail(ir_list), next)
+            return xa_acr_a64_user_frame_bytes(tail(ir_list), next)
 
 # Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
 # local
 def xa_acr_a64_max_frame(mf, ir_list):
-    fb = xa_acr_a64_c_frame_bytes(ir_list, 16)
+    fb = xa_acr_a64_user_frame_bytes(ir_list, 16)
     if (fb > mf):
         return fb
     else:
@@ -744,7 +690,9 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p):
         fn_lbl_map = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0))))
         a64_asm_ir = xa_acr_a64_full_asm_ir()
         man = xa_acr_a64_manifest(a64_asm_ir)
-        vr = xa_acr_validate_manifest(man)
+        manifest = xa_acr_prepare_manifest(man)
+        stock_raw = tail(manifest)
+        vr = head(manifest)
         if (not al_truthy(xa_acr_ok_p(vr))):
             raise RuntimeError(tail(vr))
         elif (not (xa_acr_man_bridge_map(man) is None)):
@@ -756,7 +704,6 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p):
             opt_sigs = nth(2, vv)
             opt_lbls = nth(3, vv)
             data_norm = nth(5, vv)
-            stock_raw = xa_air_rt_full_raw_and_lbl_map()
             merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw))
             merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw))
             opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "aarch64", merged_sigs)
@@ -911,7 +858,7 @@ def xa_acr_selftest_a64():
                     [sym("bl"), "rt_acr_poll"],
                     [sym("ret")]
                 ]
-                fb = xa_acr_a64_c_frame_bytes(fg_ir, 16)
+                fb = xa_acr_a64_user_frame_bytes(fg_ir, 16)
                 expected_fb = (16 + (16 + (4095 + 8192)))
                 mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, fg_ir), [[sym("ret")]])
                 dn = xa_norm_insts(xa_acr_rt_data_ir())
@@ -919,14 +866,14 @@ def xa_acr_selftest_a64():
                 miss = xa_try((lambda : xa_acr_a64_patch_max_frame([[0, "acr_other"], [46, 0]], 1, None)))
                 miss_nil = xa_try((lambda : xa_acr_a64_patch_max_frame(None, 1, None)))
                 bad_q = xa_try((lambda : xa_acr_a64_patch_max_frame([[0, "acr_max_frame"], [0, "other"]], 1, None)))
-                bad_ext = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("sub-ext"), 31, 31, 16]], 16)))
-                bad_aext = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("add-ext"), 31, 31, 16]], 16)))
-                bad_subr = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("sub-r"), 31, 31, 16]], 16)))
-                bad_subsi = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("subs-i"), 31, 31, 16]], 16)))
-                bad_subsi12 = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("subs-i12"), 31, 31, 1]], 16)))
-                bad_flt = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("sub-i"), 31, 31, 0.5]], 16)))
-                bad_neg = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("sub-i"), 31, 31, -16]], 16)))
-                bad_ovf = xa_try((lambda : xa_acr_a64_c_frame_bytes([[sym("sub-i12"), 31, 31, 1]], 1073741824)))
+                bad_ext = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-ext"), 31, 31, 16]], 16)))
+                bad_aext = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("add-ext"), 31, 31, 16]], 16)))
+                bad_subr = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-r"), 31, 31, 16]], 16)))
+                bad_subsi = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("subs-i"), 31, 31, 16]], 16)))
+                bad_subsi12 = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("subs-i12"), 31, 31, 1]], 16)))
+                bad_flt = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i"), 31, 31, 0.5]], 16)))
+                bad_neg = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i"), 31, 31, -16]], 16)))
+                bad_ovf = xa_try((lambda : xa_acr_a64_user_frame_bytes([[sym("sub-i12"), 31, 31, 1]], 1073741824)))
                 if (not al_equal(fb, expected_fb)):
                     raise RuntimeError(("acr-a64-selftest: frame bytes " + (str(fb) + (" != " + str(expected_fb)))))
                 elif (not al_equal(mf, expected_fb)):

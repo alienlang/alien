@@ -6148,7 +6148,20 @@ func xaAcrRtAbiRoutines() any {
 						},
 						[]any{alSym("call-void"), "rt_w2p_enter_multicore"},
 					},
-					[]any{alSym("call"), "rt_acr_current_actor"},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("=="),
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("tc-load"), alSym("base")}},
+								122888,
+							},
+							0,
+						},
+						[]any{alSym("call"), "rt_acr_current_actor"},
+					},
 					[]any{
 						alSym("let"),
 						[]any{
@@ -6211,7 +6224,22 @@ func xaAcrRtAbiRoutines() any {
 										[]any{alSym("call"), "rt_wire_encode", alSym("msg"), 256},
 									},
 								},
-								[]any{alSym("act"), alSym("i64"), []any{alSym("call"), "rt_acr_tbl_lookup", alSym("dst_local")}},
+								[]any{alSym("is_main"), alSym("b1"), []any{alSym("=="), alSym("dst_local"), 1}},
+								[]any{
+									alSym("act"),
+									alSym("i64"),
+									[]any{
+										alSym("if"),
+										alSym("is_main"),
+										[]any{
+											alSym("load-acq"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_main_act"}},
+											0,
+										},
+										[]any{alSym("call"), "rt_acr_tbl_lookup", alSym("dst_local")},
+									},
+								},
 								[]any{alSym("dres"), alSym("i64"), 0},
 							},
 							[]any{
@@ -6224,7 +6252,11 @@ func xaAcrRtAbiRoutines() any {
 										alSym("dres"),
 										[]any{alSym("call"), "rt_acr_deliver_msg", alSym("act"), alSym("enc"), alSym("imm")},
 									},
-									[]any{alSym("call-void"), "rt_acr_desc_release", alSym("act")},
+									[]any{
+										alSym("if"),
+										[]any{alSym("not"), alSym("is_main")},
+										[]any{alSym("call-void"), "rt_acr_desc_release", alSym("act")},
+									},
 								},
 							},
 							[]any{

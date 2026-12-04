@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 270 fns, 6 structs | 46 effectful]
+// [Alien pure view (js) | 272 fns, 6 structs | 46 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -83,12 +83,14 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import acr_net
 
-/** Tail-recursive constant-time byte-string comparison helper. */
+/** Accumulate differences in four lanes where possible; the trip count depends only on length. */
 // local
 /** @param {string} a @param {string} b @param {bigint} i @param {bigint} n @param {bigint} diff @returns {boolean} */
 function acr_tls__bytesCtEqLoop(a, b, i, n, diff) {
   if ((i >= n)) {
     return al_bool((diff === 0n));
+  } else if ((al_wrap((i + 4n)) <= n)) {
+    return acr_tls__bytesCtEqLoop(a, b, al_wrap((i + 4n)), n, (diff | (bytesU32At(a, i) ^ bytesU32At(b, i))));
   } else {
     return acr_tls__bytesCtEqLoop(a, b, al_wrap((i + 1n)), n, (diff | (al_at(a, i) ^ al_at(b, i))));
   }
@@ -698,6 +700,48 @@ function acr_tls__fpSelect(a, b, bit) {
   return acr_tls__fpSelectLoop(a, b, al_wrap((-bit)), new Array(al_idx(15n)).fill(0n), 0n);
 }
 
+/**
+ * Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
+ * The access pattern is fixed and the coefficient bound matches fp-mul.
+ */
+// local
+/** @param {AcrTls__Field} a @returns {AcrTls__Field} */
+function acr_tls__fpSquare(a) {
+  const a0 = al_vec_ref(a, 0n);
+  const a1 = al_vec_ref(a, 1n);
+  const a2 = al_vec_ref(a, 2n);
+  const a3 = al_vec_ref(a, 3n);
+  const a4 = al_vec_ref(a, 4n);
+  const a5 = al_vec_ref(a, 5n);
+  const a6 = al_vec_ref(a, 6n);
+  const a7 = al_vec_ref(a, 7n);
+  const a8 = al_vec_ref(a, 8n);
+  const a9 = al_vec_ref(a, 9n);
+  const a10 = al_vec_ref(a, 10n);
+  const a11 = al_vec_ref(a, 11n);
+  const a12 = al_vec_ref(a, 12n);
+  const a13 = al_vec_ref(a, 13n);
+  const a14 = al_vec_ref(a, 14n);
+  const v = [...[
+    al_wrap((al_wrap((a0 * a0)) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a1 * a14)) + al_wrap((al_wrap((a2 * a13)) + al_wrap((a3 * a12)))))) + al_wrap((al_wrap((al_wrap((a4 * a11)) + al_wrap((a5 * a10)))) + al_wrap((al_wrap((a6 * a9)) + al_wrap((a7 * a8)))))))))))),
+    al_wrap((al_wrap((2n * al_wrap((a0 * a1)))) + al_wrap((al_wrap((19n * al_wrap((a8 * a8)))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a2 * a14)) + al_wrap((al_wrap((a3 * a13)) + al_wrap((a4 * a12)))))) + al_wrap((al_wrap((a5 * a11)) + al_wrap((al_wrap((a6 * a10)) + al_wrap((a7 * a9)))))))))))))),
+    al_wrap((al_wrap((a1 * a1)) + al_wrap((al_wrap((2n * al_wrap((a0 * a2)))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a3 * a14)) + al_wrap((al_wrap((a4 * a13)) + al_wrap((a5 * a12)))))) + al_wrap((al_wrap((a6 * a11)) + al_wrap((al_wrap((a7 * a10)) + al_wrap((a8 * a9)))))))))))))),
+    al_wrap((al_wrap((2n * al_wrap((al_wrap((a0 * a3)) + al_wrap((a1 * a2)))))) + al_wrap((al_wrap((19n * al_wrap((a9 * a9)))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a4 * a14)) + al_wrap((a5 * a13)))) + al_wrap((al_wrap((a6 * a12)) + al_wrap((al_wrap((a7 * a11)) + al_wrap((a8 * a10)))))))))))))),
+    al_wrap((al_wrap((a2 * a2)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((a0 * a4)) + al_wrap((a1 * a3)))))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a5 * a14)) + al_wrap((a6 * a13)))) + al_wrap((al_wrap((a7 * a12)) + al_wrap((al_wrap((a8 * a11)) + al_wrap((a9 * a10)))))))))))))),
+    al_wrap((al_wrap((2n * al_wrap((al_wrap((a0 * a5)) + al_wrap((al_wrap((a1 * a4)) + al_wrap((a2 * a3)))))))) + al_wrap((al_wrap((19n * al_wrap((a10 * a10)))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a6 * a14)) + al_wrap((a7 * a13)))) + al_wrap((al_wrap((a8 * a12)) + al_wrap((a9 * a11)))))))))))),
+    al_wrap((al_wrap((a3 * a3)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((a0 * a6)) + al_wrap((al_wrap((a1 * a5)) + al_wrap((a2 * a4)))))))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a7 * a14)) + al_wrap((a8 * a13)))) + al_wrap((al_wrap((a9 * a12)) + al_wrap((a10 * a11)))))))))))),
+    al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a7)) + al_wrap((a1 * a6)))) + al_wrap((al_wrap((a2 * a5)) + al_wrap((a3 * a4)))))))) + al_wrap((al_wrap((19n * al_wrap((a11 * a11)))) + al_wrap((38n * al_wrap((al_wrap((a8 * a14)) + al_wrap((al_wrap((a9 * a13)) + al_wrap((a10 * a12)))))))))))),
+    al_wrap((al_wrap((a4 * a4)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a8)) + al_wrap((a1 * a7)))) + al_wrap((al_wrap((a2 * a6)) + al_wrap((a3 * a5)))))))) + al_wrap((38n * al_wrap((al_wrap((a9 * a14)) + al_wrap((al_wrap((a10 * a13)) + al_wrap((a11 * a12)))))))))))),
+    al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a9)) + al_wrap((a1 * a8)))) + al_wrap((al_wrap((a2 * a7)) + al_wrap((al_wrap((a3 * a6)) + al_wrap((a4 * a5)))))))))) + al_wrap((al_wrap((19n * al_wrap((a12 * a12)))) + al_wrap((38n * al_wrap((al_wrap((a10 * a14)) + al_wrap((a11 * a13)))))))))),
+    al_wrap((al_wrap((a5 * a5)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a10)) + al_wrap((a1 * a9)))) + al_wrap((al_wrap((a2 * a8)) + al_wrap((al_wrap((a3 * a7)) + al_wrap((a4 * a6)))))))))) + al_wrap((38n * al_wrap((al_wrap((a11 * a14)) + al_wrap((a12 * a13)))))))))),
+    al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a11)) + al_wrap((al_wrap((a1 * a10)) + al_wrap((a2 * a9)))))) + al_wrap((al_wrap((a3 * a8)) + al_wrap((al_wrap((a4 * a7)) + al_wrap((a5 * a6)))))))))) + al_wrap((al_wrap((19n * al_wrap((a13 * a13)))) + al_wrap((38n * al_wrap((a12 * a14)))))))),
+    al_wrap((al_wrap((a6 * a6)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a12)) + al_wrap((al_wrap((a1 * a11)) + al_wrap((a2 * a10)))))) + al_wrap((al_wrap((a3 * a9)) + al_wrap((al_wrap((a4 * a8)) + al_wrap((a5 * a7)))))))))) + al_wrap((38n * al_wrap((a13 * a14)))))))),
+    al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a13)) + al_wrap((al_wrap((a1 * a12)) + al_wrap((a2 * a11)))))) + al_wrap((al_wrap((al_wrap((a3 * a10)) + al_wrap((a4 * a9)))) + al_wrap((al_wrap((a5 * a8)) + al_wrap((a6 * a7)))))))))) + al_wrap((19n * al_wrap((a14 * a14)))))),
+    al_wrap((al_wrap((a7 * a7)) + al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a14)) + al_wrap((al_wrap((a1 * a13)) + al_wrap((a2 * a12)))))) + al_wrap((al_wrap((al_wrap((a3 * a11)) + al_wrap((a4 * a10)))) + al_wrap((al_wrap((a5 * a9)) + al_wrap((a6 * a8))))))))))))
+  ]]; // !unique
+  return acr_tls__fpNormalize(v);
+}
+
 /** Repeated squares over a fixed field exponent or addition-chain segment. */
 // local
 /** @param {AcrTls__Field} a @param {bigint} count @returns {AcrTls__Field} */
@@ -705,7 +749,7 @@ function acr_tls__fpSquares(a, count) {
   if ((count === 0n)) {
     return a;
   } else {
-    return acr_tls__fpSquares(acr_tls__fpMul(a, a), al_wrap((count - 1n)));
+    return acr_tls__fpSquares(acr_tls__fpSquare(a), al_wrap((count - 1n)));
   }
 }
 
@@ -713,11 +757,11 @@ function acr_tls__fpSquares(a, count) {
 // local
 /** @param {AcrTls__Field} z @returns {[AcrTls__Field, AcrTls__Field]} */
 function acr_tls__fpChain250(z) {
-  const z2 = acr_tls__fpMul(z, z);
+  const z2 = acr_tls__fpSquare(z);
   const z8 = acr_tls__fpSquares(z2, 2n);
   const z9 = acr_tls__fpMul(z, z8);
   const z11 = acr_tls__fpMul(z2, z9);
-  const p5 = acr_tls__fpMul(acr_tls__fpMul(z11, z11), z9);
+  const p5 = acr_tls__fpMul(acr_tls__fpSquare(z11), z9);
   const p10 = acr_tls__fpMul(acr_tls__fpSquares(p5, 5n), p5);
   const p20 = acr_tls__fpMul(acr_tls__fpSquares(p10, 10n), p10);
   const p40 = acr_tls__fpMul(acr_tls__fpSquares(p20, 20n), p20);
@@ -769,9 +813,9 @@ function acr_tls__x25519Ladder(scalar, u, i, x2, z2, x3, z3, swap) {
     const nx3 = acr_tls__fpSelect(x3, x2, s);
     const nz3 = acr_tls__fpSelect(z3, z2, s);
     const a = acr_tls__fpAdd(nx2, nz2);
-    const aa = acr_tls__fpMul(a, a);
+    const aa = acr_tls__fpSquare(a);
     const b = acr_tls__fpSub(nx2, nz2);
-    const bb = acr_tls__fpMul(b, b);
+    const bb = acr_tls__fpSquare(b);
     const e = acr_tls__fpSub(aa, bb);
     const c = acr_tls__fpAdd(nx3, nz3);
     const d = acr_tls__fpSub(nx3, nz3);
@@ -779,7 +823,7 @@ function acr_tls__x25519Ladder(scalar, u, i, x2, z2, x3, z3, swap) {
     const cb = acr_tls__fpMul(c, b);
     const sum_2 = acr_tls__fpAdd(da, cb);
     const diff = acr_tls__fpSub(da, cb);
-    return acr_tls__x25519Ladder(scalar, u, al_wrap((i - 1n)), acr_tls__fpMul(aa, bb), acr_tls__fpMul(e, acr_tls__fpAdd(aa, acr_tls__fpScaleLoop(e, 121665n, new Array(al_idx(15n)).fill(0n), 0n))), acr_tls__fpMul(sum_2, sum_2), acr_tls__fpMul(u, acr_tls__fpMul(diff, diff)), bit);
+    return acr_tls__x25519Ladder(scalar, u, al_wrap((i - 1n)), acr_tls__fpMul(aa, bb), acr_tls__fpMul(e, acr_tls__fpAdd(aa, acr_tls__fpScaleLoop(e, 121665n, new Array(al_idx(15n)).fill(0n), 0n))), acr_tls__fpSquare(sum_2), acr_tls__fpMul(u, acr_tls__fpSquare(diff)), bit);
   }
 }
 
@@ -1738,6 +1782,25 @@ function acr_tls__edPointAdd(p1, p2) {
   return [x3, y3, z3, t3];
 }
 
+/** Double an extended Edwards point (a = -1) using four squares and four products. */
+// local
+/** @param {readonly AcrTls__Field[]} p @returns {readonly AcrTls__Field[]} */
+function acr_tls__edPointDouble(p) {
+  const x = nth(0n, p);
+  const y = nth(1n, p);
+  const z = nth(2n, p);
+  const a = acr_tls__fpSquare(x);
+  const b = acr_tls__fpSquare(y);
+  const z2 = acr_tls__fpSquare(z);
+  const c = acr_tls__fpAdd(z2, z2);
+  const d = acr_tls__fpSub(acr_tls__fpSmall(0n), a);
+  const e = acr_tls__fpSub(acr_tls__fpSub(acr_tls__fpSquare(acr_tls__fpAdd(x, y)), a), b);
+  const g = acr_tls__fpAdd(d, b);
+  const f = acr_tls__fpSub(g, c);
+  const h = acr_tls__fpSub(d, b);
+  return [acr_tls__fpMul(e, f), acr_tls__fpMul(g, h), acr_tls__fpMul(f, g), acr_tls__fpMul(e, h)];
+}
+
 /** Double and add using direct byte indexing; secret scalars are still variable-time. */
 // local
 /** @param {string} scalar @param {readonly AcrTls__Field[]} point @param {bigint} i @param {readonly AcrTls__Field[]} acc @returns {readonly AcrTls__Field[]} */
@@ -1745,7 +1808,7 @@ function acr_tls__edScalarmultLoop(scalar, point, i, acc) {
   if ((i < 0n)) {
     return acc;
   } else {
-    const acc2 = acr_tls__edPointAdd(acc, acc);
+    const acc2 = acr_tls__edPointDouble(acc);
     const next = ((acr_tls__scalarBit(scalar, i) === 1n) ? acr_tls__edPointAdd(acc2, point) : acc2);
     return acr_tls__edScalarmultLoop(scalar, point, al_wrap((i - 1n)), next);
   }

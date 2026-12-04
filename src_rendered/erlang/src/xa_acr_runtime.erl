@@ -2990,7 +2990,11 @@ xa_acr_rt_abi_routines() ->
                         ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_multicore_active"]], 0], 0],
                         ['call-void', "rt_w2p_enter_multicore"]
                     ],
-                    [call, "rt_acr_current_actor"],
+                    [
+                        'if',
+                        ['==', [load, i64, ['i64->ptr', ['tc-load', base]], 122888], 0],
+                        [call, "rt_acr_current_actor"]
+                    ],
                     [
                         'let',
                         [
@@ -3029,7 +3033,17 @@ xa_acr_rt_abi_routines() ->
                                         [call, "rt_wire_encode", msg, 256]
                                     ]
                                 ],
-                                [act, i64, [call, "rt_acr_tbl_lookup", dst_local]],
+                                [is_main, b1, ['==', dst_local, 1]],
+                                [
+                                    act,
+                                    i64,
+                                    [
+                                        'if',
+                                        is_main,
+                                        ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_main_act"]], 0],
+                                        [call, "rt_acr_tbl_lookup", dst_local]
+                                    ]
+                                ],
                                 [dres, i64, 0]
                             ],
                             [
@@ -3038,7 +3052,7 @@ xa_acr_rt_abi_routines() ->
                                 [
                                     progn,
                                     ['set!', dres, [call, "rt_acr_deliver_msg", act, enc, imm]],
-                                    ['call-void', "rt_acr_desc_release", act]
+                                    ['if', ['not', is_main], ['call-void', "rt_acr_desc_release", act]]
                                 ]
                             ],
                             ['if', ['and', ['<=', dres, 0], ['==', imm, 0]], ['call-void', "rt_w2p_msg_free", enc]],
