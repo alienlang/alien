@@ -20,11 +20,14 @@
     acr-https-request acr-https-request-pinned acr-https-request-ca)
   (import acr_net)
 
-  ;; Tail-recursive constant-time byte-string comparison helper.
+  ;; Accumulate differences in four lanes where possible; the trip count depends only on length.
   (def- bytes-ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
-    (if (fx>= i n)
-      (fx= diff 0)
-      (bytes-ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
+    (cond
+      ((fx>= i n) (fx= diff 0))
+      ((fx<= (fx+ i 4) n)
+       (bytes-ct-eq-loop a b (fx+ i 4) n (fxor diff (fxxor (bytes-u32-at a i) (bytes-u32-at b i)))))
+      (t
+       (bytes-ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i)))))))
 
   ;; Constant-time byte-string equality comparison for MAC/Finished verification.
   (def- bytes-ct-eq ((a str) (b str)) -> bool
@@ -349,15 +352,41 @@
   (def- fp-select ((a Field) (b Field) (bit i64)) -> Field
     (fp-select-loop a b (fx- bit) (i64-vec-make 15 0) 0))
 
+  ;; Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
+  ;; The access pattern is fixed and the coefficient bound matches fp-mul.
+  (def- fp-square ((a Field)) -> Field
+    (let* ((a0 (i64-vec-ref a 0)) (a1 (i64-vec-ref a 1)) (a2 (i64-vec-ref a 2))
+           (a3 (i64-vec-ref a 3)) (a4 (i64-vec-ref a 4)) (a5 (i64-vec-ref a 5))
+           (a6 (i64-vec-ref a 6)) (a7 (i64-vec-ref a 7)) (a8 (i64-vec-ref a 8))
+           (a9 (i64-vec-ref a 9)) (a10 (i64-vec-ref a 10)) (a11 (i64-vec-ref a 11))
+           (a12 (i64-vec-ref a 12)) (a13 (i64-vec-ref a 13)) (a14 (i64-vec-ref a 14))
+           ((v !i64-vec) (i64-vec-from-list (list
+             (fx+ (fx* a0 a0) (fx* 38 (fx+ (fx+ (fx* a1 a14) (fx+ (fx* a2 a13) (fx* a3 a12))) (fx+ (fx+ (fx* a4 a11) (fx* a5 a10)) (fx+ (fx* a6 a9) (fx* a7 a8))))))
+             (fx+ (fx* 2 (fx* a0 a1)) (fx+ (fx* 19 (fx* a8 a8)) (fx* 38 (fx+ (fx+ (fx* a2 a14) (fx+ (fx* a3 a13) (fx* a4 a12))) (fx+ (fx* a5 a11) (fx+ (fx* a6 a10) (fx* a7 a9)))))))
+             (fx+ (fx* a1 a1) (fx+ (fx* 2 (fx* a0 a2)) (fx* 38 (fx+ (fx+ (fx* a3 a14) (fx+ (fx* a4 a13) (fx* a5 a12))) (fx+ (fx* a6 a11) (fx+ (fx* a7 a10) (fx* a8 a9)))))))
+             (fx+ (fx* 2 (fx+ (fx* a0 a3) (fx* a1 a2))) (fx+ (fx* 19 (fx* a9 a9)) (fx* 38 (fx+ (fx+ (fx* a4 a14) (fx* a5 a13)) (fx+ (fx* a6 a12) (fx+ (fx* a7 a11) (fx* a8 a10)))))))
+             (fx+ (fx* a2 a2) (fx+ (fx* 2 (fx+ (fx* a0 a4) (fx* a1 a3))) (fx* 38 (fx+ (fx+ (fx* a5 a14) (fx* a6 a13)) (fx+ (fx* a7 a12) (fx+ (fx* a8 a11) (fx* a9 a10)))))))
+             (fx+ (fx* 2 (fx+ (fx* a0 a5) (fx+ (fx* a1 a4) (fx* a2 a3)))) (fx+ (fx* 19 (fx* a10 a10)) (fx* 38 (fx+ (fx+ (fx* a6 a14) (fx* a7 a13)) (fx+ (fx* a8 a12) (fx* a9 a11))))))
+             (fx+ (fx* a3 a3) (fx+ (fx* 2 (fx+ (fx* a0 a6) (fx+ (fx* a1 a5) (fx* a2 a4)))) (fx* 38 (fx+ (fx+ (fx* a7 a14) (fx* a8 a13)) (fx+ (fx* a9 a12) (fx* a10 a11))))))
+             (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a7) (fx* a1 a6)) (fx+ (fx* a2 a5) (fx* a3 a4)))) (fx+ (fx* 19 (fx* a11 a11)) (fx* 38 (fx+ (fx* a8 a14) (fx+ (fx* a9 a13) (fx* a10 a12))))))
+             (fx+ (fx* a4 a4) (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a8) (fx* a1 a7)) (fx+ (fx* a2 a6) (fx* a3 a5)))) (fx* 38 (fx+ (fx* a9 a14) (fx+ (fx* a10 a13) (fx* a11 a12))))))
+             (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a9) (fx* a1 a8)) (fx+ (fx* a2 a7) (fx+ (fx* a3 a6) (fx* a4 a5))))) (fx+ (fx* 19 (fx* a12 a12)) (fx* 38 (fx+ (fx* a10 a14) (fx* a11 a13)))))
+             (fx+ (fx* a5 a5) (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a10) (fx* a1 a9)) (fx+ (fx* a2 a8) (fx+ (fx* a3 a7) (fx* a4 a6))))) (fx* 38 (fx+ (fx* a11 a14) (fx* a12 a13)))))
+             (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a11) (fx+ (fx* a1 a10) (fx* a2 a9))) (fx+ (fx* a3 a8) (fx+ (fx* a4 a7) (fx* a5 a6))))) (fx+ (fx* 19 (fx* a13 a13)) (fx* 38 (fx* a12 a14))))
+             (fx+ (fx* a6 a6) (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a12) (fx+ (fx* a1 a11) (fx* a2 a10))) (fx+ (fx* a3 a9) (fx+ (fx* a4 a8) (fx* a5 a7))))) (fx* 38 (fx* a13 a14))))
+             (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a13) (fx+ (fx* a1 a12) (fx* a2 a11))) (fx+ (fx+ (fx* a3 a10) (fx* a4 a9)) (fx+ (fx* a5 a8) (fx* a6 a7))))) (fx* 19 (fx* a14 a14)))
+             (fx+ (fx* a7 a7) (fx* 2 (fx+ (fx+ (fx* a0 a14) (fx+ (fx* a1 a13) (fx* a2 a12))) (fx+ (fx+ (fx* a3 a11) (fx* a4 a10)) (fx+ (fx* a5 a9) (fx* a6 a8))))))))))
+      (fp-normalize v)))
+
   ;; Repeated squares over a fixed field exponent or addition-chain segment.
   (def- fp-squares ((a Field) (count i64)) -> Field
-    (if (fx= count 0) a (fp-squares (fp-mul a a) (fx- count 1))))
+    (if (fx= count 0) a (fp-squares (fp-square a) (fx- count 1))))
 
   ;; Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root.
   (def- fp-chain250 ((z Field)) -> (pair Field Field)
-    (let* ((z2 (fp-mul z z)) (z8 (fp-squares z2 2))
+    (let* ((z2 (fp-square z)) (z8 (fp-squares z2 2))
            (z9 (fp-mul z z8)) (z11 (fp-mul z2 z9))
-           (p5 (fp-mul (fp-mul z11 z11) z9))
+           (p5 (fp-mul (fp-square z11) z9))
            (p10 (fp-mul (fp-squares p5 5) p5))
            (p20 (fp-mul (fp-squares p10 10) p10))
            (p40 (fp-mul (fp-squares p20 20) p20))
@@ -389,12 +418,12 @@
       (let* ((bit (scalar-bit scalar i)) (s (fxxor swap bit))
              (nx2 (fp-select x2 x3 s)) (nz2 (fp-select z2 z3 s))
              (nx3 (fp-select x3 x2 s)) (nz3 (fp-select z3 z2 s))
-             (a (fp-add nx2 nz2)) (aa (fp-mul a a)) (b (fp-sub nx2 nz2)) (bb (fp-mul b b))
+             (a (fp-add nx2 nz2)) (aa (fp-square a)) (b (fp-sub nx2 nz2)) (bb (fp-square b))
              (e (fp-sub aa bb)) (c (fp-add nx3 nz3)) (d (fp-sub nx3 nz3))
              (da (fp-mul d a)) (cb (fp-mul c b)) (sum (fp-add da cb)) (diff (fp-sub da cb)))
         (x25519-ladder scalar u (fx- i 1) (fp-mul aa bb)
-          (fp-mul e (fp-add aa (fp-scale-loop e 121665 (i64-vec-make 15 0) 0))) (fp-mul sum sum)
-          (fp-mul u (fp-mul diff diff)) bit))))
+          (fp-mul e (fp-add aa (fp-scale-loop e 121665 (i64-vec-make 15 0) 0))) (fp-square sum)
+          (fp-mul u (fp-square diff)) bit))))
 
   ;; Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
   (def x25519-scalarmult ((k str) (u str)) -> str
@@ -831,10 +860,19 @@
            (z3 (fp-mul f g)))
       (list x3 y3 z3 t3)))
 
+  ;; Double an extended Edwards point (a = -1) using four squares and four products.
+  (def- ed-point-double ((p (list Field))) -> (list Field)
+    (let* ((x (nth 0 p)) (y (nth 1 p)) (z (nth 2 p))
+           (a (fp-square x)) (b (fp-square y)) (z2 (fp-square z))
+           (c (fp-add z2 z2)) (d (fp-sub (fp-small 0) a))
+           (e (fp-sub (fp-sub (fp-square (fp-add x y)) a) b))
+           (g (fp-add d b)) (f (fp-sub g c)) (h (fp-sub d b)))
+      (list (fp-mul e f) (fp-mul g h) (fp-mul f g) (fp-mul e h))))
+
   ;; Double and add using direct byte indexing; secret scalars are still variable-time.
   (def- ed-scalarmult-loop ((scalar str) (point (list Field)) (i i64) (acc (list Field))) -> (list Field)
     (if (fx< i 0) acc
-      (let* ((acc2 (ed-point-add acc acc))
+      (let* ((acc2 (ed-point-double acc))
              (next (if (fx= (scalar-bit scalar i) 1) (ed-point-add acc2 point) acc2)))
         (ed-scalarmult-loop scalar point (fx- i 1) next))))
 

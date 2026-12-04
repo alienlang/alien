@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 90 fns, 0 structs | 30 effectful]
+# [Alien pure view (python) | 91 fns, 0 structs | 30 effectful]
 # effects: spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -11,6 +11,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -189,11 +190,27 @@ def acr_http__hex_digit_val(b: int) -> int:
 def acr_http__ctl_byte_p(b: int) -> bool:
     return ((al_bool((b < 32)) and al_bool((not al_num_eq(b, 9)))) or al_bool(al_num_eq(b, 127)))
 
-# Returns t if s[i..n) holds no control bytes other than HTAB.
+# Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
+# With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
+# adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+# local
+def acr_http__visible_ascii_word_p(w: int) -> bool:
+    high = 2155905152
+    return (
+        al_bool(al_num_eq((w & high), 0)) and
+        (
+            al_bool(al_num_eq((al_wrap(((w | high) - 538976288)) & high), high)) and
+            al_bool(al_num_eq((al_wrap((w + 16843009)) & high), 0))
+        )
+    )
+
+# Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid).
 # local
 def acr_http__no_ctl_loop(s: str, i: int, n: int) -> bool:
     if (i >= n):
         return True
+    elif ((al_wrap((i + 4)) <= n) and al_truthy(acr_http__visible_ascii_word_p(bytes_u32_at(s, i)))):
+        return acr_http__no_ctl_loop(s, al_wrap((i + 4)), n)
     elif al_truthy(acr_http__ctl_byte_p(al_at(s, i))):
         return None
     else:
@@ -403,7 +420,7 @@ def acr_http__eq_ci_slice_loop(raw: str, lo: int, target: str, i: int, n: int) -
 def acr_http__eq_ci_slice_p(raw: str, lo: int, hi: int, target: str) -> bool:
     n = al_len(target)
     return (
-        acr_http__eq_ci_slice_loop(raw, lo, target, 0, n)
+        al_or(string_eq_at(raw, lo, target), lambda: acr_http__eq_ci_slice_loop(raw, lo, target, 0, n))
         if al_num_eq(al_wrap((hi - lo)), n)
         else None
     )
@@ -614,11 +631,8 @@ def acr_http__parse_headers_loop(raw: str, pos: int, n: int, acc: dict[str, str]
             return acr_http__parse_headers_loop(raw, next_pos, n, acc, dups, ndups, strict)
         else:
             colon = bytes_find_byte(raw, pos, 58)
-            b0 = al_at(raw, pos)
             if (al_truthy(strict) and
-                (al_num_eq(b0, 32) or
-                    al_num_eq(b0, 9) or
-                    (colon < 0) or
+                ((colon < 0) or
                     (colon >= eol) or
                     (not al_truthy(acr_http__token_range_p(raw, pos, colon))) or
                     (not al_truthy(acr_http__no_ctl_loop(raw, al_wrap((colon + 1)), eol))))):
@@ -626,8 +640,8 @@ def acr_http__parse_headers_loop(raw: str, pos: int, n: int, acc: dict[str, str]
             elif ((colon < 0) or (colon >= eol)):
                 return acr_http__parse_headers_loop(raw, next_pos, n, acc, dups, ndups, strict)
             else:
-                klo = acr_http__trim_left_idx(raw, pos, colon)
-                khi = acr_http__trim_right_idx(raw, klo, colon)
+                klo = (pos if al_truthy(strict) else acr_http__trim_left_idx(raw, pos, colon))
+                khi = (colon if al_truthy(strict) else acr_http__trim_right_idx(raw, klo, colon))
                 if (khi <= klo):
                     return acr_http__parse_headers_loop(raw, next_pos, n, acc, dups, ndups, strict)
                 else:

@@ -4818,7 +4818,15 @@ fn xa_acr_rt_abi_routines() -> Val {
                         ],
                         vec![sym("call-void"), "rt_w2p_enter_multicore"]
                     ],
-                    vec![sym("call"), "rt_acr_current_actor"],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("=="),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("tc-load"), sym("base")]], 122888],
+                            0
+                        ],
+                        vec![sym("call"), "rt_acr_current_actor"]
+                    ],
                     vec![
                         sym("let"),
                         vec![
@@ -4865,7 +4873,17 @@ fn xa_acr_rt_abi_routines() -> Val {
                                         vec![sym("call"), "rt_wire_encode", sym("msg"), 256]
                                     ]
                                 ],
-                                vec![sym("act"), sym("i64"), vec![sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]],
+                                vec![sym("is_main"), sym("b1"), vec![sym("=="), sym("dst_local"), 1]],
+                                vec![
+                                    sym("act"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("if"),
+                                        sym("is_main"),
+                                        vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_main_act"]], 0],
+                                        vec![sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]
+                                    ]
+                                ],
                                 vec![sym("dres"), sym("i64"), 0]
                             ],
                             vec![
@@ -4878,7 +4896,11 @@ fn xa_acr_rt_abi_routines() -> Val {
                                         sym("dres"),
                                         vec![sym("call"), "rt_acr_deliver_msg", sym("act"), sym("enc"), sym("imm")]
                                     ],
-                                    vec![sym("call-void"), "rt_acr_desc_release", sym("act")]
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("not"), sym("is_main")],
+                                        vec![sym("call-void"), "rt_acr_desc_release", sym("act")]
+                                    ]
                                 ]
                             ],
                             vec![

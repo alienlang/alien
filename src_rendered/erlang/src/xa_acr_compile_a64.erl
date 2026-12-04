@@ -1,14 +1,11 @@
-% [Alien pure view (erlang) | 44 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 40 fns, 0 structs | 6 effectful]
 -module(alien_mod).
 -export([xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_compile_user_forms_a64/3, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_selftest_a64/0]).
 
-%% Return t iff string s starts with prefix pfx.
+%% Compare AArch64 labels in place, as on x86-64.
 % local
 xa_acr_a64_starts_with_p(S, Pfx) ->
-    (is_list(S) andalso
-        is_list(Pfx) andalso
-        (al_len(S) >= al_len(Pfx)) andalso
-        (al_sub(S, 0, al_len(Pfx)) =:= Pfx)).
+    case is_list(S) of true -> string_eq_at(S, 0, Pfx); false -> nil end.
 
 %% Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
 % local
@@ -407,17 +404,26 @@ xa_acr_a64_add_succ(Dst, Succs) ->
         false -> al_cons(Dst, Succs)
     end.
 
-%% Resolve a list of jump-table label names to local block IDs via lbl-map, failing closed if unknown.
+%% Resolve local jump-table targets with one membership lookup per slot, keeping AArch64's edge order.
 % local
-xa_acr_a64_resolve_jtbl_lbls(Lbls, LblMap, FnName, Acc) ->
+xa_acr_a64_resolve_jtbl_lbls(Lbls, LblMap, FnName, Seen, Acc) ->
     case (Lbls =:= nil orelse Lbls =:= []) of
         true -> Acc;
         false ->
             L = al_car(Lbls),
-            Hit = xa_sb_get(L, LblMap),
-            case (Hit =:= nil orelse Hit =:= []) of
+            Bid = xa_sb_get_val(L, LblMap),
+            case (Bid =:= nil orelse Bid =:= []) of
                 true -> error(xa_cat4("acr-cfg-a64: jump table target not local in ", FnName, ": ", al_str(L)));
-                false -> xa_acr_a64_resolve_jtbl_lbls(al_cdr(Lbls), LblMap, FnName, xa_acr_a64_add_succ(al_cdr(Hit), Acc))
+                false -> case al_truthy(xa_sb_has_p(Bid, Seen)) of
+                    true -> xa_acr_a64_resolve_jtbl_lbls(al_cdr(Lbls), LblMap, FnName, Seen, Acc);
+                    false -> xa_acr_a64_resolve_jtbl_lbls(
+                        al_cdr(Lbls),
+                        LblMap,
+                        FnName,
+                        xa_sb_put(Bid, true, Seen),
+                        al_cons(Bid, Acc)
+                    )
+                end
             end
     end.
 
@@ -473,7 +479,7 @@ xa_acr_a64_cfg_resolve(RawVec, I, Nb, LblMap, JtblMap, FnName, IcAcc, ScAcc, ExA
                                     end,
                                     case (not (Jhit =:= nil orelse Jhit =:= [])) of
                                         true ->
-                                            Ts = xa_acr_a64_resolve_jtbl_lbls(al_cdr(Jhit), LblMap, FnName, nil),
+                                            Ts = xa_acr_a64_resolve_jtbl_lbls(al_cdr(Jhit), LblMap, FnName, nil, nil),
                                             case (Ts =:= nil orelse Ts =:= []) of
                                                 true -> error(("acr-cfg-a64: empty jump table in " ++ FnName));
                                                 false -> [Ts]
@@ -583,86 +589,6 @@ xa_acr_a64_check_entry_tail(Stk, Seen, SuccsV, ExtV, FnName) ->
             end
     end.
 
-%% Explicit-stack 3-color DFS over the poll-free AArch64 CFG: reject any cycle and record postorder.
-% local
-xa_acr_a64_dfs_cycles(Stk, State, Post, SuccsV, FnName) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> al_cons(State, Post);
-        false ->
-            Top = al_car(Stk),
-            U = al_car(Top),
-            Rem = al_cdr(Top),
-            case (Rem =:= nil orelse Rem =:= []) of
-                true -> xa_acr_a64_dfs_cycles(al_cdr(Stk), xa_sb_put(U, 2, State), al_cons(U, Post), SuccsV, FnName);
-                false ->
-                    V = al_car(Rem),
-                    Stk1 = al_cons(al_cons(U, al_cdr(Rem)), al_cdr(Stk)),
-                    Vhit = xa_sb_get(V, State),
-                    case (Vhit =:= nil orelse Vhit =:= []) of
-                        true -> xa_acr_a64_dfs_cycles(
-                            al_cons(al_cons(V, al_at(SuccsV, V)), Stk1),
-                            xa_sb_put(V, 1, State),
-                            Post,
-                            SuccsV,
-                            FnName
-                        );
-                        false -> case (al_cdr(Vhit) =:= 1) of
-                            true -> error(xa_cat4("acr-cfg-a64: poll-free cycle detected in ", FnName, " at block ", al_str(V)));
-                            false -> xa_acr_a64_dfs_cycles(Stk1, State, Post, SuccsV, FnName)
-                        end
-                    end
-            end
-    end.
-
-%% Run cycle detection across all machine blocks 0..nb-1, returning reverse-postorder list.
-% local
-xa_acr_a64_all_cycles(B, Nb, State, Post, SuccsV, FnName) ->
-    case (B >= Nb) of
-        true -> lists:reverse(Post);
-        false -> case al_truthy(xa_sb_has_p(B, State)) of
-            true -> xa_acr_a64_all_cycles(al_wrap((B + 1)), Nb, State, Post, SuccsV, FnName);
-            false -> R = xa_acr_a64_dfs_cycles([al_cons(B, al_at(SuccsV, B))], xa_sb_put(B, 1, State), Post, SuccsV, FnName),
-            xa_acr_a64_all_cycles(al_wrap((B + 1)), Nb, al_car(R), al_cdr(R), SuccsV, FnName)
-        end
-    end.
-
-%% Compute max dp[v] across successor block IDs succs (0 when succs is empty).
-% local
-xa_acr_a64_max_succ_dp(Succs, Dp, Best) ->
-    case (Succs =:= nil orelse Succs =:= []) of
-        true -> Best;
-        false ->
-            V = al_car(Succs),
-            Dv = xa_sb_get_val(V, Dp),
-            D = case (Dv =:= nil orelse Dv =:= []) of
-                true -> 0;
-                false -> Dv
-            end,
-            xa_acr_a64_max_succ_dp(
-                al_cdr(Succs),
-                Dp,
-                case (D > Best) of
-                    true -> D;
-                    false -> Best
-                end
-            )
-    end.
-
-%% Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
-% local
-xa_acr_a64_longest_path(Rtopo, IcntV, SuccsV, Dp, Best) ->
-    case (Rtopo =:= nil orelse Rtopo =:= []) of
-        true -> Best;
-        false ->
-            U = al_car(Rtopo),
-            Du = al_wrap((al_at(IcntV, U) + xa_acr_a64_max_succ_dp(al_at(SuccsV, U), Dp, 0))),
-            Nbest = case (Du > Best) of
-                true -> Du;
-                false -> Best
-            end,
-            xa_acr_a64_longest_path(al_cdr(Rtopo), IcntV, SuccsV, xa_sb_put(U, Du, Dp), Nbest)
-    end.
-
 %% Verify post-RA AArch64 machine CFG of one user function using optional jump-table map jtbl-map:
 %% reject any poll-free cycle or unpolled external tail-jump, returning (cons t max-nonpoll-insts).
 xa_acr_verify_post_ra_cfg_a64_opts(FnName, IrList, JtblMap) ->
@@ -684,8 +610,16 @@ xa_acr_verify_post_ra_cfg_a64_opts(FnName, IrList, JtblMap) ->
                     HasIn = xa_acr_a64_collect_indeg(RawVec, SuccsV, 0, Nb, #{}),
                     Roots = xa_acr_a64_collect_roots(RawVec, 0, Nb, HasIn, nil),
                     _E = xa_acr_a64_check_entry_tail(Roots, #{}, SuccsV, ExtV, FnName),
-                    Rtopo = xa_acr_a64_all_cycles(0, Nb, #{}, nil, SuccsV, FnName),
-                    Mx = xa_acr_a64_longest_path(Rtopo, IcntV, SuccsV, #{}, 0),
+                    Mx = xa_acr_cfg_all_paths(
+                        0,
+                        Nb,
+                        nil,
+                        0,
+                        IcntV,
+                        SuccsV,
+                        FnName,
+                        "acr-cfg-a64: poll-free cycle detected in "
+                    ),
                     case (Mx > 100000) of
                         true -> error(xa_cat4("acr-cfg-a64: straight-line non-poll bound exceeded in ", FnName, " max=", al_str(Mx)));
                         false -> al_cons(true, Mx)
@@ -706,7 +640,7 @@ xa_acr_a64_int_p(V) ->
 %% stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
 %% or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
 % local
-xa_acr_a64_c_frame_bytes(IrList, Acc) ->
+xa_acr_a64_user_frame_bytes(IrList, Acc) ->
     case (IrList =:= nil orelse IrList =:= []) of
         true -> Acc;
         false ->
@@ -757,14 +691,14 @@ xa_acr_a64_c_frame_bytes(IrList, Acc) ->
             Next = (Acc + Add),
             case (Next > 1073741824) of
                 true -> error("acr-compile-a64: frame stack claim exceeds 1 GiB limit");
-                false -> xa_acr_a64_c_frame_bytes(al_cdr(IrList), Next)
+                false -> xa_acr_a64_user_frame_bytes(al_cdr(IrList), Next)
             end
     end.
 
 %% Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
 % local
 xa_acr_a64_max_frame(Mf, IrList) ->
-    Fb = xa_acr_a64_c_frame_bytes(IrList, 16),
+    Fb = xa_acr_a64_user_frame_bytes(IrList, 16),
     case (Fb > Mf) of
         true -> Fb;
         false -> Mf
@@ -902,7 +836,9 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP) ->
             FnLblMap = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(FnLblMap0)))),
             A64AsmIr = xa_acr_a64_full_asm_ir(),
             Man = xa_acr_a64_manifest(A64AsmIr),
-            Vr = xa_acr_validate_manifest(Man),
+            Manifest = xa_acr_prepare_manifest(Man),
+            StockRaw = al_cdr(Manifest),
+            Vr = al_car(Manifest),
             case (not al_truthy(xa_acr_ok_p(Vr))) of
                 true -> error(al_cdr(Vr));
                 false -> case (not al_null(xa_acr_man_bridge_map(Man))) of
@@ -913,7 +849,6 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP) ->
                     OptSigs = al_nth(2, Vv),
                     OptLbls = al_nth(3, Vv),
                     DataNorm = al_nth(5, Vv),
-                    StockRaw = xa_air_rt_full_raw_and_lbl_map(),
                     MergedSigs = xa_acr_merge_map(OptSigs, al_nth(2, StockRaw)),
                     MergedLbls = xa_acr_merge_map(OptLbls, al_nth(3, StockRaw)),
                     OptFns0 = xa_air_rt_lower_routines(OptRforms, "aarch64", MergedSigs),
@@ -1087,7 +1022,7 @@ xa_acr_selftest_a64() ->
                                 [bl, "rt_acr_poll"],
                                 [ret]
                             ],
-                            Fb = xa_acr_a64_c_frame_bytes(FgIr, 16),
+                            Fb = xa_acr_a64_user_frame_bytes(FgIr, 16),
                             ExpectedFb = (16 + (16 + (4095 + 8192))),
                             Mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, FgIr), [[ret]]),
                             Dn = xa_norm_insts(xa_acr_rt_data_ir()),
@@ -1095,14 +1030,14 @@ xa_acr_selftest_a64() ->
                             Miss = al_try(fun() -> xa_acr_a64_patch_max_frame([[0, "acr_other"], [46, 0]], 1, nil) end),
                             MissNil = al_try(fun() -> xa_acr_a64_patch_max_frame(nil, 1, nil) end),
                             BadQ = al_try(fun() -> xa_acr_a64_patch_max_frame([[0, "acr_max_frame"], [0, "other"]], 1, nil) end),
-                            BadExt = al_try(fun() -> xa_acr_a64_c_frame_bytes([['sub-ext', 31, 31, 16]], 16) end),
-                            BadAext = al_try(fun() -> xa_acr_a64_c_frame_bytes([['add-ext', 31, 31, 16]], 16) end),
-                            BadSubr = al_try(fun() -> xa_acr_a64_c_frame_bytes([['sub-r', 31, 31, 16]], 16) end),
-                            BadSubsi = al_try(fun() -> xa_acr_a64_c_frame_bytes([['subs-i', 31, 31, 16]], 16) end),
-                            BadSubsi12 = al_try(fun() -> xa_acr_a64_c_frame_bytes([['subs-i12', 31, 31, 1]], 16) end),
-                            BadFlt = al_try(fun() -> xa_acr_a64_c_frame_bytes([['sub-i', 31, 31, 0.5]], 16) end),
-                            BadNeg = al_try(fun() -> xa_acr_a64_c_frame_bytes([['sub-i', 31, 31, -16]], 16) end),
-                            BadOvf = al_try(fun() -> xa_acr_a64_c_frame_bytes([['sub-i12', 31, 31, 1]], 1073741824) end),
+                            BadExt = al_try(fun() -> xa_acr_a64_user_frame_bytes([['sub-ext', 31, 31, 16]], 16) end),
+                            BadAext = al_try(fun() -> xa_acr_a64_user_frame_bytes([['add-ext', 31, 31, 16]], 16) end),
+                            BadSubr = al_try(fun() -> xa_acr_a64_user_frame_bytes([['sub-r', 31, 31, 16]], 16) end),
+                            BadSubsi = al_try(fun() -> xa_acr_a64_user_frame_bytes([['subs-i', 31, 31, 16]], 16) end),
+                            BadSubsi12 = al_try(fun() -> xa_acr_a64_user_frame_bytes([['subs-i12', 31, 31, 1]], 16) end),
+                            BadFlt = al_try(fun() -> xa_acr_a64_user_frame_bytes([['sub-i', 31, 31, 0.5]], 16) end),
+                            BadNeg = al_try(fun() -> xa_acr_a64_user_frame_bytes([['sub-i', 31, 31, -16]], 16) end),
+                            BadOvf = al_try(fun() -> xa_acr_a64_user_frame_bytes([['sub-i12', 31, 31, 1]], 1073741824) end),
                             case (not (Fb =:= ExpectedFb)) of
                                 true -> error(("acr-a64-selftest: frame bytes " ++ (al_str(Fb) ++ (" != " ++ al_str(ExpectedFb)))));
                                 false -> case (not (Mf =:= ExpectedFb)) of
@@ -1176,9 +1111,6 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
-
-al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
-al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

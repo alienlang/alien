@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 55 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 56 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -176,16 +176,24 @@ function xaAcrCollectAirDataNames(items, acc) {
   }
 }
 
-/** Build the complete set of stock runtime routine, alias, and trampoline symbol names. */
-function xaAcrStockRtNames() {
-  return xaSbPut("_start", true, xaSbPut("xa_bss_base", true, xaAirRtFullFnLblMap()));
+/** Build the complete set of stock .data and AIR (data ...) labels to prevent collisions. */
+// local
+function xaAcrStockDataNamesFrom(items) {
+  return xaAcrCollectAirDataNames(items, xaAirM4bCollectDataLbls(xaAirM4bRtDataOpts(null, null), new Map()));
 }
 
-/** Build the complete set of stock .data and AIR (data ...) labels to prevent collisions. */
-function xaAcrStockDataNames() {
-  const rtD0 = xaAirM4bCollectDataLbls(xaAirM4bRtDataOpts(null, null), new Map());
-  const raw = xaAirRtFullRawAndLblMap();
-  return xaAcrCollectAirDataNames(nth(0n, raw), rtD0);
+/**
+ * Index trusted stock symbols once and pass the same snapshot to validation and runtime lowering.
+ * Returns (validation-result . stock-raw), so no caller can supply a competing stock symbol set.
+ */
+function xaAcrPrepareManifest(man) {
+  const stockRaw = xaAirRtFullRawAndLblMap();
+  return cons(xaAcrValidateManifestWithStock(man, stockRaw), stockRaw);
+}
+
+/** Validate a standalone optional runtime manifest using the compiler's bundled stock runtime. */
+function xaAcrValidateManifest(man) {
+  return head(xaAcrPrepareManifest(man));
 }
 
 /** Index expected signature allowlist ((name ptypes rtypes) ...) into a map; fail closed on duplicates. */
@@ -494,8 +502,9 @@ function xaAcrValBridgeMap(bmap, rtPtypes, seenUsers) {
   }
 }
 
-/** Validate an entire P0 optional runtime manifest; fail closed on any collision, mismatch, or unresolved reference. */
-function xaAcrValidateManifest(man) {
+/** Validate against stock labels and data indexed from the compiler's own bundled runtime. */
+// local
+function xaAcrValidateManifestWithStock(man, stockRaw) {
   if ((!(pairp(man) &&
     al_truthy(xaAirProperListP(man)) &&
     (xaListLen(man) === 9n) &&
@@ -507,8 +516,8 @@ function xaAcrValidateManifest(man) {
       return esr;
     } else {
       const expSigs = tail(esr);
-      const stockRt = xaAcrStockRtNames();
-      const stockData = xaAcrStockDataNames();
+      const stockRt = xaSbPut("_start", true, xaSbPut("xa_bss_base", true, nth(3n, stockRaw)));
+      const stockData = xaAcrStockDataNamesFrom(nth(0n, stockRaw));
       const rtr = xaAcrValRtForms(xaAcrManRtForms(man), expSigs, stockRt, stockData, null, null, new Map(), new Map(), new Map(), new Map(), new Map());
       if ((!al_truthy(xaAcrOkP(rtr)))) {
         return rtr;

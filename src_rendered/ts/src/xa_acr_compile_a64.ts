@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 44 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 40 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -41,22 +41,12 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
-function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
-  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
-  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
-}
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Return t iff string s starts with prefix pfx. */
+/** Compare AArch64 labels in place, as on x86-64. */
 // local
 function xaAcrA64StartsWithP(s: unknown, pfx: unknown): unknown {
-  return (
-    stringp(s) &&
-    (
-      stringp(pfx) &&
-      (al_bool((al_len(s) >= al_len(pfx))) && al_equal(al_sub(s, 0n, al_len(pfx)), pfx))
-    )
-  );
+  return (stringp(s) ? stringEqAt(s, 0n, pfx) : null);
 }
 
 /** Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil. */
@@ -436,18 +426,20 @@ function xaAcrA64AddSucc(dst: unknown, succs: unknown): unknown {
   }
 }
 
-/** Resolve a list of jump-table label names to local block IDs via lbl-map, failing closed if unknown. */
+/** Resolve local jump-table targets with one membership lookup per slot, keeping AArch64's edge order. */
 // local
-function xaAcrA64ResolveJtblLbls(lbls: unknown, lblMap: unknown, fnName: unknown, acc: unknown): unknown {
+function xaAcrA64ResolveJtblLbls(lbls: unknown, lblMap: unknown, fnName: unknown, seen: unknown, acc: unknown): unknown {
   if ((lbls === null)) {
     return acc;
   } else {
     const l = head(lbls);
-    const hit = xaSbGet(l, lblMap);
-    if ((hit === null)) {
+    const bid = xaSbGetVal(l, lblMap);
+    if ((bid === null)) {
       throw new Error(xaCat4("acr-cfg-a64: jump table target not local in ", fnName, ": ", String(l)));
+    } else if (al_truthy(xaSbHasP(bid, seen))) {
+      return xaAcrA64ResolveJtblLbls(tail(lbls), lblMap, fnName, seen, acc);
     } else {
-      return xaAcrA64ResolveJtblLbls(tail(lbls), lblMap, fnName, xaAcrA64AddSucc(tail(hit), acc));
+      return xaAcrA64ResolveJtblLbls(tail(lbls), lblMap, fnName, xaSbPut(bid, true, seen), cons(bid, acc));
     }
   }
 }
@@ -486,7 +478,7 @@ function xaAcrA64CfgResolve(rawVec: unknown, i: unknown, nb: unknown, lblMap: un
     })() : (al_eq(tkind, sym("jtbl")) ? (() => {
       const jhit = ((jtblMap === null) ? null : xaSbGet(targ, jtblMap));
       if ((!(jhit === null))) {
-        const ts = xaAcrA64ResolveJtblLbls(tail(jhit), lblMap, fnName, null);
+        const ts = xaAcrA64ResolveJtblLbls(tail(jhit), lblMap, fnName, null, null);
         if ((ts === null)) {
           throw new Error(("acr-cfg-a64: empty jump table in " + fnName));
         } else {
@@ -572,71 +564,6 @@ function xaAcrA64CheckEntryTail(stk: unknown, seen: unknown, succsV: unknown, ex
   }
 }
 
-/** Explicit-stack 3-color DFS over the poll-free AArch64 CFG: reject any cycle and record postorder. */
-// local
-function xaAcrA64DfsCycles(stk: unknown, state: unknown, post: unknown, succsV: unknown, fnName: unknown): unknown {
-  if ((stk === null)) {
-    return cons(state, post);
-  } else {
-    const top = head(stk);
-    const u = head(top);
-    const rem = tail(top);
-    if ((rem === null)) {
-      return xaAcrA64DfsCycles(tail(stk), xaSbPut(u, 2n, state), cons(u, post), succsV, fnName);
-    } else {
-      const v = head(rem);
-      const stk1 = cons(cons(u, tail(rem)), tail(stk));
-      const vhit = xaSbGet(v, state);
-      if ((vhit === null)) {
-        return xaAcrA64DfsCycles(cons(cons(v, al_at(succsV, v)), stk1), xaSbPut(v, 1n, state), post, succsV, fnName);
-      } else if ((tail(vhit) === 1n)) {
-        throw new Error(xaCat4("acr-cfg-a64: poll-free cycle detected in ", fnName, " at block ", String(v)));
-      } else {
-        return xaAcrA64DfsCycles(stk1, state, post, succsV, fnName);
-      }
-    }
-  }
-}
-
-/** Run cycle detection across all machine blocks 0..nb-1, returning reverse-postorder list. */
-// local
-function xaAcrA64AllCycles(b: unknown, nb: unknown, state: unknown, post: unknown, succsV: unknown, fnName: unknown): unknown {
-  if ((b >= nb)) {
-    return reverse(post);
-  } else if (al_truthy(xaSbHasP(b, state))) {
-    return xaAcrA64AllCycles(al_wrap((b + 1n)), nb, state, post, succsV, fnName);
-  } else {
-    const r = xaAcrA64DfsCycles([cons(b, al_at(succsV, b))], xaSbPut(b, 1n, state), post, succsV, fnName);
-    return xaAcrA64AllCycles(al_wrap((b + 1n)), nb, head(r), tail(r), succsV, fnName);
-  }
-}
-
-/** Compute max dp[v] across successor block IDs succs (0 when succs is empty). */
-// local
-function xaAcrA64MaxSuccDp(succs: unknown, dp: unknown, best: unknown): unknown {
-  if ((succs === null)) {
-    return best;
-  } else {
-    const v = head(succs);
-    const dv = xaSbGetVal(v, dp);
-    const d = ((dv === null) ? 0n : dv);
-    return xaAcrA64MaxSuccDp(tail(succs), dp, ((d > best) ? d : best));
-  }
-}
-
-/** Compute exact finite longest poll-free instruction path over reverse-topological DAG order. */
-// local
-function xaAcrA64LongestPath(rtopo: unknown, icntV: unknown, succsV: unknown, dp: unknown, best: unknown): unknown {
-  if ((rtopo === null)) {
-    return best;
-  } else {
-    const u = head(rtopo);
-    const du = al_wrap((al_at(icntV, u) + xaAcrA64MaxSuccDp(al_at(succsV, u), dp, 0n)));
-    const nbest = ((du > best) ? du : best);
-    return xaAcrA64LongestPath(tail(rtopo), icntV, succsV, xaSbPut(u, du, dp), nbest);
-  }
-}
-
 /**
  * Verify post-RA AArch64 machine CFG of one user function using optional jump-table map jtbl-map:
  * reject any poll-free cycle or unpolled external tail-jump, returning (cons t max-nonpoll-insts).
@@ -660,8 +587,16 @@ export function xaAcrVerifyPostRaCfgA64Opts(fnName: unknown, irList: unknown, jt
       const hasIn = xaAcrA64CollectIndeg(rawVec, succsV, 0n, nb, new Map());
       const roots = xaAcrA64CollectRoots(rawVec, 0n, nb, hasIn, null);
       const _e = xaAcrA64CheckEntryTail(roots, new Map(), succsV, extV, fnName);
-      const rtopo = xaAcrA64AllCycles(0n, nb, new Map(), null, succsV, fnName);
-      const mx = xaAcrA64LongestPath(rtopo, icntV, succsV, new Map(), 0n);
+      const mx = xaAcrCfgAllPaths(
+        0n,
+        nb,
+        null,
+        0n,
+        icntV,
+        succsV,
+        fnName,
+        "acr-cfg-a64: poll-free cycle detected in "
+      );
       if ((mx > 100000n)) {
         throw new Error(xaCat4("acr-cfg-a64: straight-line non-poll bound exceeded in ", fnName, " max=", String(mx)));
       } else {
@@ -688,7 +623,7 @@ function xaAcrA64IntP(v: unknown): unknown {
  * or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
  */
 // local
-function xaAcrA64CFrameBytes(irList: unknown, acc: unknown): unknown {
+function xaAcrA64UserFrameBytes(irList: unknown, acc: unknown): unknown {
   if ((irList === null)) {
     return acc;
   } else {
@@ -733,7 +668,7 @@ function xaAcrA64CFrameBytes(irList: unknown, acc: unknown): unknown {
     if ((next > 1073741824n)) {
       throw new Error("acr-compile-a64: frame stack claim exceeds 1 GiB limit");
     } else {
-      return xaAcrA64CFrameBytes(tail(irList), next);
+      return xaAcrA64UserFrameBytes(tail(irList), next);
     }
   }
 }
@@ -741,7 +676,7 @@ function xaAcrA64CFrameBytes(irList: unknown, acc: unknown): unknown {
 /** Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR. */
 // local
 function xaAcrA64MaxFrame(mf: unknown, irList: unknown): unknown {
-  const fb = xaAcrA64CFrameBytes(irList, 16n);
+  const fb = xaAcrA64UserFrameBytes(irList, 16n);
   if ((fb > mf)) {
     return fb;
   } else {
@@ -872,7 +807,9 @@ export function xaAcrCompileUserFormsA64(forms: unknown, o2P: unknown, preemptP:
     const fnLblMap = xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))));
     const a64AsmIr = xaAcrA64FullAsmIr();
     const man = xaAcrA64Manifest(a64AsmIr);
-    const vr = xaAcrValidateManifest(man);
+    const manifest = xaAcrPrepareManifest(man);
+    const stockRaw = tail(manifest);
+    const vr = head(manifest);
     if ((!al_truthy(xaAcrOkP(vr)))) {
       throw new Error(tail(vr));
     } else if ((!(xaAcrManBridgeMap(man) === null))) {
@@ -884,7 +821,6 @@ export function xaAcrCompileUserFormsA64(forms: unknown, o2P: unknown, preemptP:
       const optSigs = nth(2n, vv);
       const optLbls = nth(3n, vv);
       const dataNorm = nth(5n, vv);
-      const stockRaw = xaAirRtFullRawAndLblMap();
       const mergedSigs = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
       const mergedLbls = xaAcrMergeMap(optLbls, nth(3n, stockRaw));
       const optFns0 = xaAirRtLowerRoutines(optRforms, "aarch64", mergedSigs);
@@ -1051,7 +987,7 @@ export function xaAcrSelftestA64(): unknown {
           [sym("bl"), "rt_acr_poll"],
           [sym("ret")]
         ];
-        const fb = xaAcrA64CFrameBytes(fgIr, 16n);
+        const fb = xaAcrA64UserFrameBytes(fgIr, 16n);
         const expectedFb = (16n + (16n + (4095n + 8192n)));
         const mf = xaAcrA64MaxFrame(xaAcrA64MaxFrame(0n, fgIr), [[sym("ret")]]);
         const dn = xaNormInsts(xaAcrRtDataIr());
@@ -1073,42 +1009,42 @@ export function xaAcrSelftestA64(): unknown {
         );
         const badExt = xaTry(
           (() => {
-            return xaAcrA64CFrameBytes([[sym("sub-ext"), 31n, 31n, 16n]], 16n);
+            return xaAcrA64UserFrameBytes([[sym("sub-ext"), 31n, 31n, 16n]], 16n);
           })
         );
         const badAext = xaTry(
           (() => {
-            return xaAcrA64CFrameBytes([[sym("add-ext"), 31n, 31n, 16n]], 16n);
+            return xaAcrA64UserFrameBytes([[sym("add-ext"), 31n, 31n, 16n]], 16n);
           })
         );
         const badSubr = xaTry(
           (() => {
-            return xaAcrA64CFrameBytes([[sym("sub-r"), 31n, 31n, 16n]], 16n);
+            return xaAcrA64UserFrameBytes([[sym("sub-r"), 31n, 31n, 16n]], 16n);
           })
         );
         const badSubsi = xaTry(
           (() => {
-            return xaAcrA64CFrameBytes([[sym("subs-i"), 31n, 31n, 16n]], 16n);
+            return xaAcrA64UserFrameBytes([[sym("subs-i"), 31n, 31n, 16n]], 16n);
           })
         );
         const badSubsi12 = xaTry(
           (() => {
-            return xaAcrA64CFrameBytes([[sym("subs-i12"), 31n, 31n, 1n]], 16n);
+            return xaAcrA64UserFrameBytes([[sym("subs-i12"), 31n, 31n, 1n]], 16n);
           })
         );
         const badFlt = xaTry(
           (() => {
-            return xaAcrA64CFrameBytes([[sym("sub-i"), 31n, 31n, 0.5]], 16n);
+            return xaAcrA64UserFrameBytes([[sym("sub-i"), 31n, 31n, 0.5]], 16n);
           })
         );
         const badNeg = xaTry(
           (() => {
-            return xaAcrA64CFrameBytes([[sym("sub-i"), 31n, 31n, -16n]], 16n);
+            return xaAcrA64UserFrameBytes([[sym("sub-i"), 31n, 31n, -16n]], 16n);
           })
         );
         const badOvf = xaTry(
           (() => {
-            return xaAcrA64CFrameBytes([[sym("sub-i12"), 31n, 31n, 1n]], 1073741824n);
+            return xaAcrA64UserFrameBytes([[sym("sub-i12"), 31n, 31n, 1n]], 1073741824n);
           })
         );
         if ((!(al_equal(fb, expectedFb)))) {

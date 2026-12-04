@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 0 structs | 30 effectful]
+// [Alien pure view (go) | 91 fns, 0 structs | 30 effectful]
 // effects: spawn=3
 package acr_http
 
@@ -309,11 +309,24 @@ func ctlByteP(b int64) bool {
 	return (((b < 32) && (!(b == 9))) || (b == 127))
 }
 
-// Returns t if s[i..n) holds no control bytes other than HTAB.
+// Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
+// With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
+// adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+// local
+func visibleAsciiWordP(w int64) bool {
+	high := 2155905152
+	return (((w & high) == 0) &&
+		((alWrap(((w | high) - 538976288)) & high) == high) &&
+		((alWrap((w + 16843009)) & high) == 0))
+}
+
+// Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid).
 // local
 func noCtlLoop(s string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
+	} else if ((alWrap((i + 4)) <= n) && alTruthy(visibleAsciiWordP(bytesU32At(s, i)))) {
+		return noCtlLoop(s, alWrap((i + 4)), n)
 	} else if alTruthy(ctlByteP(alAt(s, i))) {
 		return nil
 	} else {
@@ -553,7 +566,12 @@ func eqCiSliceLoop(raw string, lo int64, target string, i int64, n int64) bool {
 // local
 func eqCiSliceP(raw string, lo int64, hi int64, target string) bool {
 	n := alLen(target)
-	return alAnd((alWrap((hi - lo)) == n), func() any { return eqCiSliceLoop(raw, lo, target, 0, n) })
+	return alAnd(
+		(alWrap((hi - lo)) == n),
+		func() any {
+			return alOr(stringEqAt(raw, lo, target), func() any { return eqCiSliceLoop(raw, lo, target, 0, n) })
+		},
+	)
 }
 
 // Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
@@ -761,11 +779,8 @@ func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string, dup
 			return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict)
 		} else {
 			colon := bytesFindByte(raw, pos, 58)
-			b0 := alAt(raw, pos)
 			if (alTruthy(strict) &&
-				((b0 == 32) ||
-					(b0 == 9) ||
-					(colon < 0) ||
+				((colon < 0) ||
 					(colon >= eol) ||
 					(!(alTruthy(tokenRangeP(raw, pos, colon)))) ||
 					(!(alTruthy(noCtlLoop(raw, alWrap((colon + 1)), eol)))))) {
@@ -773,8 +788,8 @@ func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string, dup
 			} else if ((colon < 0) || (colon >= eol)) {
 				return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict)
 			} else {
-				klo := trimLeftIdx(raw, pos, colon)
-				khi := trimRightIdx(raw, klo, colon)
+				klo := func() any { if alTruthy(strict) { return pos }; return trimLeftIdx(raw, pos, colon) }()
+				khi := func() any { if alTruthy(strict) { return colon }; return trimRightIdx(raw, klo, colon) }()
 				if (khi <= klo) {
 					return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict)
 				} else {

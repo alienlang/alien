@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 270 fns, 6 structs | 46 effectful]
+// [Alien pure view (rust) | 272 fns, 6 structs | 46 effectful]
 // effects: spawn=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -14,11 +14,13 @@ pub mod acr_tls {
 
     use acr_net::*;
 
-    /// Tail-recursive constant-time byte-string comparison helper.
+    /// Accumulate differences in four lanes where possible; the trip count depends only on length.
     // local
     fn bytes_ct_eq_loop(a: String, b: String, i: i64, n: i64, diff: i64) -> bool {
         if (i >= n) {
             (diff == 0)
+        } else if (al_wrap((i + 4)) <= n) {
+            bytes_ct_eq_loop(a, b, al_wrap((i + 4)), n, (diff | (bytes_u32_at(a, i) ^ bytes_u32_at(b, i))))
         } else {
             bytes_ct_eq_loop(a, b, al_wrap((i + 1)), n, (diff | (al_at(a, i) ^ al_at(b, i))))
         }
@@ -585,24 +587,63 @@ pub mod acr_tls {
         fp_select_loop(a, b, al_wrap((-bit)), vec![0; (15) as usize], 0)
     }
 
+    /// Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
+    /// The access pattern is fixed and the coefficient bound matches fp-mul.
+    // local
+    fn fp_square(a: Field) -> Field {
+        let a0 = a[0];
+        let a1 = a[1];
+        let a2 = a[2];
+        let a3 = a[3];
+        let a4 = a[4];
+        let a5 = a[5];
+        let a6 = a[6];
+        let a7 = a[7];
+        let a8 = a[8];
+        let a9 = a[9];
+        let a10 = a[10];
+        let a11 = a[11];
+        let a12 = a[12];
+        let a13 = a[13];
+        let a14 = a[14];
+        let v: Vec<i64> = (vec![
+            al_wrap((al_wrap((a0 * a0)) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a1 * a14)) + al_wrap((al_wrap((a2 * a13)) + al_wrap((a3 * a12)))))) + al_wrap((al_wrap((al_wrap((a4 * a11)) + al_wrap((a5 * a10)))) + al_wrap((al_wrap((a6 * a9)) + al_wrap((a7 * a8)))))))))))),
+            al_wrap((al_wrap((2 * al_wrap((a0 * a1)))) + al_wrap((al_wrap((19 * al_wrap((a8 * a8)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a2 * a14)) + al_wrap((al_wrap((a3 * a13)) + al_wrap((a4 * a12)))))) + al_wrap((al_wrap((a5 * a11)) + al_wrap((al_wrap((a6 * a10)) + al_wrap((a7 * a9)))))))))))))),
+            al_wrap((al_wrap((a1 * a1)) + al_wrap((al_wrap((2 * al_wrap((a0 * a2)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a3 * a14)) + al_wrap((al_wrap((a4 * a13)) + al_wrap((a5 * a12)))))) + al_wrap((al_wrap((a6 * a11)) + al_wrap((al_wrap((a7 * a10)) + al_wrap((a8 * a9)))))))))))))),
+            al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a3)) + al_wrap((a1 * a2)))))) + al_wrap((al_wrap((19 * al_wrap((a9 * a9)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a4 * a14)) + al_wrap((a5 * a13)))) + al_wrap((al_wrap((a6 * a12)) + al_wrap((al_wrap((a7 * a11)) + al_wrap((a8 * a10)))))))))))))),
+            al_wrap((al_wrap((a2 * a2)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a4)) + al_wrap((a1 * a3)))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a5 * a14)) + al_wrap((a6 * a13)))) + al_wrap((al_wrap((a7 * a12)) + al_wrap((al_wrap((a8 * a11)) + al_wrap((a9 * a10)))))))))))))),
+            al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a5)) + al_wrap((al_wrap((a1 * a4)) + al_wrap((a2 * a3)))))))) + al_wrap((al_wrap((19 * al_wrap((a10 * a10)))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a6 * a14)) + al_wrap((a7 * a13)))) + al_wrap((al_wrap((a8 * a12)) + al_wrap((a9 * a11)))))))))))),
+            al_wrap((al_wrap((a3 * a3)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((a0 * a6)) + al_wrap((al_wrap((a1 * a5)) + al_wrap((a2 * a4)))))))) + al_wrap((38 * al_wrap((al_wrap((al_wrap((a7 * a14)) + al_wrap((a8 * a13)))) + al_wrap((al_wrap((a9 * a12)) + al_wrap((a10 * a11)))))))))))),
+            al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a7)) + al_wrap((a1 * a6)))) + al_wrap((al_wrap((a2 * a5)) + al_wrap((a3 * a4)))))))) + al_wrap((al_wrap((19 * al_wrap((a11 * a11)))) + al_wrap((38 * al_wrap((al_wrap((a8 * a14)) + al_wrap((al_wrap((a9 * a13)) + al_wrap((a10 * a12)))))))))))),
+            al_wrap((al_wrap((a4 * a4)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a8)) + al_wrap((a1 * a7)))) + al_wrap((al_wrap((a2 * a6)) + al_wrap((a3 * a5)))))))) + al_wrap((38 * al_wrap((al_wrap((a9 * a14)) + al_wrap((al_wrap((a10 * a13)) + al_wrap((a11 * a12)))))))))))),
+            al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a9)) + al_wrap((a1 * a8)))) + al_wrap((al_wrap((a2 * a7)) + al_wrap((al_wrap((a3 * a6)) + al_wrap((a4 * a5)))))))))) + al_wrap((al_wrap((19 * al_wrap((a12 * a12)))) + al_wrap((38 * al_wrap((al_wrap((a10 * a14)) + al_wrap((a11 * a13)))))))))),
+            al_wrap((al_wrap((a5 * a5)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a10)) + al_wrap((a1 * a9)))) + al_wrap((al_wrap((a2 * a8)) + al_wrap((al_wrap((a3 * a7)) + al_wrap((a4 * a6)))))))))) + al_wrap((38 * al_wrap((al_wrap((a11 * a14)) + al_wrap((a12 * a13)))))))))),
+            al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a11)) + al_wrap((al_wrap((a1 * a10)) + al_wrap((a2 * a9)))))) + al_wrap((al_wrap((a3 * a8)) + al_wrap((al_wrap((a4 * a7)) + al_wrap((a5 * a6)))))))))) + al_wrap((al_wrap((19 * al_wrap((a13 * a13)))) + al_wrap((38 * al_wrap((a12 * a14)))))))),
+            al_wrap((al_wrap((a6 * a6)) + al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a12)) + al_wrap((al_wrap((a1 * a11)) + al_wrap((a2 * a10)))))) + al_wrap((al_wrap((a3 * a9)) + al_wrap((al_wrap((a4 * a8)) + al_wrap((a5 * a7)))))))))) + al_wrap((38 * al_wrap((a13 * a14)))))))),
+            al_wrap((al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a13)) + al_wrap((al_wrap((a1 * a12)) + al_wrap((a2 * a11)))))) + al_wrap((al_wrap((al_wrap((a3 * a10)) + al_wrap((a4 * a9)))) + al_wrap((al_wrap((a5 * a8)) + al_wrap((a6 * a7)))))))))) + al_wrap((19 * al_wrap((a14 * a14)))))),
+            al_wrap((al_wrap((a7 * a7)) + al_wrap((2 * al_wrap((al_wrap((al_wrap((a0 * a14)) + al_wrap((al_wrap((a1 * a13)) + al_wrap((a2 * a12)))))) + al_wrap((al_wrap((al_wrap((a3 * a11)) + al_wrap((a4 * a10)))) + al_wrap((al_wrap((a5 * a9)) + al_wrap((a6 * a8))))))))))))
+        ]).clone(); // !unique
+        fp_normalize(v)
+    }
+
     /// Repeated squares over a fixed field exponent or addition-chain segment.
     // local
     fn fp_squares(a: Field, count: i64) -> Field {
         if (count == 0) {
             a
         } else {
-            fp_squares(fp_mul(a, a), al_wrap((count - 1)))
+            fp_squares(fp_square(a), al_wrap((count - 1)))
         }
     }
 
     /// Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root.
     // local
     fn fp_chain250(z: Field) -> (Field, Field) {
-        let z2 = fp_mul(z, z);
+        let z2 = fp_square(z);
         let z8 = fp_squares(z2, 2);
         let z9 = fp_mul(z, z8);
         let z11 = fp_mul(z2, z9);
-        let p5 = fp_mul(fp_mul(z11, z11), z9);
+        let p5 = fp_mul(fp_square(z11), z9);
         let p10 = fp_mul(fp_squares(p5, 5), p5);
         let p20 = fp_mul(fp_squares(p10, 10), p10);
         let p40 = fp_mul(fp_squares(p20, 20), p20);
@@ -648,9 +689,9 @@ pub mod acr_tls {
             let nx3 = fp_select(x3, x2, s);
             let nz3 = fp_select(z3, z2, s);
             let a = fp_add(nx2, nz2);
-            let aa = fp_mul(a, a);
+            let aa = fp_square(a);
             let b = fp_sub(nx2, nz2);
-            let bb = fp_mul(b, b);
+            let bb = fp_square(b);
             let e = fp_sub(aa, bb);
             let c = fp_add(nx3, nz3);
             let d = fp_sub(nx3, nz3);
@@ -658,7 +699,7 @@ pub mod acr_tls {
             let cb = fp_mul(c, b);
             let sum_2 = fp_add(da, cb);
             let diff = fp_sub(da, cb);
-            x25519_ladder(scalar, u, al_wrap((i - 1)), fp_mul(aa, bb), fp_mul(e, fp_add(aa, fp_scale_loop(e, 121665, vec![0; (15) as usize], 0))), fp_mul(sum_2, sum_2), fp_mul(u, fp_mul(diff, diff)), bit)
+            x25519_ladder(scalar, u, al_wrap((i - 1)), fp_mul(aa, bb), fp_mul(e, fp_add(aa, fp_scale_loop(e, 121665, vec![0; (15) as usize], 0))), fp_square(sum_2), fp_mul(u, fp_square(diff)), bit)
         }
     }
 
@@ -1558,13 +1599,31 @@ pub mod acr_tls {
         vec![x3, y3, z3, t3]
     }
 
+    /// Double an extended Edwards point (a = -1) using four squares and four products.
+    // local
+    fn ed_point_double(p: Vec<Field>) -> Vec<Field> {
+        let x = nth(0, p);
+        let y = nth(1, p);
+        let z = nth(2, p);
+        let a = fp_square(x);
+        let b = fp_square(y);
+        let z2 = fp_square(z);
+        let c = fp_add(z2, z2);
+        let d = fp_sub(fp_small(0), a);
+        let e = fp_sub(fp_sub(fp_square(fp_add(x, y)), a), b);
+        let g = fp_add(d, b);
+        let f = fp_sub(g, c);
+        let h = fp_sub(d, b);
+        vec![fp_mul(e, f), fp_mul(g, h), fp_mul(f, g), fp_mul(e, h)]
+    }
+
     /// Double and add using direct byte indexing; secret scalars are still variable-time.
     // local
     fn ed_scalarmult_loop(scalar: String, point: Vec<Field>, i: i64, acc: Vec<Field>) -> Vec<Field> {
         if (i < 0) {
             acc
         } else {
-            let acc2 = ed_point_add(acc, acc);
+            let acc2 = ed_point_double(acc);
             let next = (if (scalar_bit(scalar, i) == 1) { ed_point_add(acc2, point) } else { acc2 });
             ed_scalarmult_loop(scalar, point, al_wrap((i - 1)), next)
         }

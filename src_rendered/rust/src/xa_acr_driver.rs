@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 56 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -141,16 +141,22 @@ pub fn xa_acr_collect_air_data_names(items: Val, acc: Val) -> Val {
     }
 }
 
-/// Build the complete set of stock runtime routine, alias, and trampoline symbol names.
-pub fn xa_acr_stock_rt_names() -> Val {
-    xa_sb_put("_start", true, xa_sb_put("xa_bss_base", true, xa_air_rt_full_fn_lbl_map()))
+/// Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
+// local
+fn xa_acr_stock_data_names_from(items: Val) -> Val {
+    xa_acr_collect_air_data_names(items, xa_air_m4b_collect_data_lbls(xa_air_m4b_rt_data_opts(None, None), HashMap::new()))
 }
 
-/// Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
-pub fn xa_acr_stock_data_names() -> Val {
-    let rt_d0 = xa_air_m4b_collect_data_lbls(xa_air_m4b_rt_data_opts(None, None), HashMap::new());
-    let raw = xa_air_rt_full_raw_and_lbl_map();
-    xa_acr_collect_air_data_names(nth(0, raw), rt_d0)
+/// Index trusted stock symbols once and pass the same snapshot to validation and runtime lowering.
+/// Returns (validation-result . stock-raw), so no caller can supply a competing stock symbol set.
+pub fn xa_acr_prepare_manifest(man: Val) -> Val {
+    let stock_raw = xa_air_rt_full_raw_and_lbl_map();
+    cons(xa_acr_validate_manifest_with_stock(man, stock_raw), stock_raw)
+}
+
+/// Validate a standalone optional runtime manifest using the compiler's bundled stock runtime.
+pub fn xa_acr_validate_manifest(man: Val) -> Val {
+    head(xa_acr_prepare_manifest(man))
 }
 
 /// Index expected signature allowlist ((name ptypes rtypes) ...) into a map; fail closed on duplicates.
@@ -460,8 +466,9 @@ pub fn xa_acr_val_bridge_map(bmap: Val, rt_ptypes: Val, seen_users: Val) -> Val 
     }
 }
 
-/// Validate an entire P0 optional runtime manifest; fail closed on any collision, mismatch, or unresolved reference.
-pub fn xa_acr_validate_manifest(man: Val) -> Val {
+/// Validate against stock labels and data indexed from the compiler's own bundled runtime.
+// local
+fn xa_acr_validate_manifest_with_stock(man: Val, stock_raw: Val) -> Val {
     if (!(pairp(man) &&
         al_truthy(xa_air_proper_list_p(man)) &&
         (xa_list_len(man) == 9) &&
@@ -473,8 +480,8 @@ pub fn xa_acr_validate_manifest(man: Val) -> Val {
             esr
         } else {
             let exp_sigs = tail(esr);
-            let stock_rt = xa_acr_stock_rt_names();
-            let stock_data = xa_acr_stock_data_names();
+            let stock_rt = xa_sb_put("_start", true, xa_sb_put("xa_bss_base", true, nth(3, stock_raw)));
+            let stock_data = xa_acr_stock_data_names_from(nth(0, stock_raw));
             let rtr = xa_acr_val_rt_forms(xa_acr_man_rt_forms(man), exp_sigs, stock_rt, stock_data, None, None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
             if (!al_truthy(xa_acr_ok_p(rtr))) {
                 rtr

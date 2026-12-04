@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 270 fns, 6 structs | 46 effectful]
+// [Alien pure view (go) | 272 fns, 6 structs | 46 effectful]
 // effects: spawn=2
 package acr_tls
 
@@ -182,11 +182,13 @@ func alUnquote(x any) any { return x }
 
 // import acr_net
 
-// Tail-recursive constant-time byte-string comparison helper.
+// Accumulate differences in four lanes where possible; the trip count depends only on length.
 // local
 func bytesCtEqLoop(a string, b string, i int64, n int64, diff int64) bool {
 	if (i >= n) {
 		return (diff == 0)
+	} else if (alWrap((i + 4)) <= n) {
+		return bytesCtEqLoop(a, b, alWrap((i + 4)), n, (diff | (bytesU32At(a, i) ^ bytesU32At(b, i))))
 	} else {
 		return bytesCtEqLoop(a, b, alWrap((i + 1)), n, (diff | (alAt(a, i) ^ alAt(b, i))))
 	}
@@ -777,24 +779,63 @@ func fpSelect(a Field, b Field, bit int64) Field {
 	return fpSelectLoop(a, b, alWrap((-bit)), i64VecMake(15, 0), 0)
 }
 
+// Square in radix 2^17. Off-diagonal terms occur twice; terms beyond limb 14 fold by 19.
+// The access pattern is fixed and the coefficient bound matches fp-mul.
+// local
+func fpSquare(a Field) Field {
+	a0 := alVecRef(a, 0)
+	a1 := alVecRef(a, 1)
+	a2 := alVecRef(a, 2)
+	a3 := alVecRef(a, 3)
+	a4 := alVecRef(a, 4)
+	a5 := alVecRef(a, 5)
+	a6 := alVecRef(a, 6)
+	a7 := alVecRef(a, 7)
+	a8 := alVecRef(a, 8)
+	a9 := alVecRef(a, 9)
+	a10 := alVecRef(a, 10)
+	a11 := alVecRef(a, 11)
+	a12 := alVecRef(a, 12)
+	a13 := alVecRef(a, 13)
+	a14 := alVecRef(a, 14)
+	var v []int64 = alVecFromList([]any{
+		alWrap((alWrap((a0 * a0)) + alWrap((38 * alWrap((alWrap((alWrap((a1 * a14)) + alWrap((alWrap((a2 * a13)) + alWrap((a3 * a12)))))) + alWrap((alWrap((alWrap((a4 * a11)) + alWrap((a5 * a10)))) + alWrap((alWrap((a6 * a9)) + alWrap((a7 * a8)))))))))))),
+		alWrap((alWrap((2 * alWrap((a0 * a1)))) + alWrap((alWrap((19 * alWrap((a8 * a8)))) + alWrap((38 * alWrap((alWrap((alWrap((a2 * a14)) + alWrap((alWrap((a3 * a13)) + alWrap((a4 * a12)))))) + alWrap((alWrap((a5 * a11)) + alWrap((alWrap((a6 * a10)) + alWrap((a7 * a9)))))))))))))),
+		alWrap((alWrap((a1 * a1)) + alWrap((alWrap((2 * alWrap((a0 * a2)))) + alWrap((38 * alWrap((alWrap((alWrap((a3 * a14)) + alWrap((alWrap((a4 * a13)) + alWrap((a5 * a12)))))) + alWrap((alWrap((a6 * a11)) + alWrap((alWrap((a7 * a10)) + alWrap((a8 * a9)))))))))))))),
+		alWrap((alWrap((2 * alWrap((alWrap((a0 * a3)) + alWrap((a1 * a2)))))) + alWrap((alWrap((19 * alWrap((a9 * a9)))) + alWrap((38 * alWrap((alWrap((alWrap((a4 * a14)) + alWrap((a5 * a13)))) + alWrap((alWrap((a6 * a12)) + alWrap((alWrap((a7 * a11)) + alWrap((a8 * a10)))))))))))))),
+		alWrap((alWrap((a2 * a2)) + alWrap((alWrap((2 * alWrap((alWrap((a0 * a4)) + alWrap((a1 * a3)))))) + alWrap((38 * alWrap((alWrap((alWrap((a5 * a14)) + alWrap((a6 * a13)))) + alWrap((alWrap((a7 * a12)) + alWrap((alWrap((a8 * a11)) + alWrap((a9 * a10)))))))))))))),
+		alWrap((alWrap((2 * alWrap((alWrap((a0 * a5)) + alWrap((alWrap((a1 * a4)) + alWrap((a2 * a3)))))))) + alWrap((alWrap((19 * alWrap((a10 * a10)))) + alWrap((38 * alWrap((alWrap((alWrap((a6 * a14)) + alWrap((a7 * a13)))) + alWrap((alWrap((a8 * a12)) + alWrap((a9 * a11)))))))))))),
+		alWrap((alWrap((a3 * a3)) + alWrap((alWrap((2 * alWrap((alWrap((a0 * a6)) + alWrap((alWrap((a1 * a5)) + alWrap((a2 * a4)))))))) + alWrap((38 * alWrap((alWrap((alWrap((a7 * a14)) + alWrap((a8 * a13)))) + alWrap((alWrap((a9 * a12)) + alWrap((a10 * a11)))))))))))),
+		alWrap((alWrap((2 * alWrap((alWrap((alWrap((a0 * a7)) + alWrap((a1 * a6)))) + alWrap((alWrap((a2 * a5)) + alWrap((a3 * a4)))))))) + alWrap((alWrap((19 * alWrap((a11 * a11)))) + alWrap((38 * alWrap((alWrap((a8 * a14)) + alWrap((alWrap((a9 * a13)) + alWrap((a10 * a12)))))))))))),
+		alWrap((alWrap((a4 * a4)) + alWrap((alWrap((2 * alWrap((alWrap((alWrap((a0 * a8)) + alWrap((a1 * a7)))) + alWrap((alWrap((a2 * a6)) + alWrap((a3 * a5)))))))) + alWrap((38 * alWrap((alWrap((a9 * a14)) + alWrap((alWrap((a10 * a13)) + alWrap((a11 * a12)))))))))))),
+		alWrap((alWrap((2 * alWrap((alWrap((alWrap((a0 * a9)) + alWrap((a1 * a8)))) + alWrap((alWrap((a2 * a7)) + alWrap((alWrap((a3 * a6)) + alWrap((a4 * a5)))))))))) + alWrap((alWrap((19 * alWrap((a12 * a12)))) + alWrap((38 * alWrap((alWrap((a10 * a14)) + alWrap((a11 * a13)))))))))),
+		alWrap((alWrap((a5 * a5)) + alWrap((alWrap((2 * alWrap((alWrap((alWrap((a0 * a10)) + alWrap((a1 * a9)))) + alWrap((alWrap((a2 * a8)) + alWrap((alWrap((a3 * a7)) + alWrap((a4 * a6)))))))))) + alWrap((38 * alWrap((alWrap((a11 * a14)) + alWrap((a12 * a13)))))))))),
+		alWrap((alWrap((2 * alWrap((alWrap((alWrap((a0 * a11)) + alWrap((alWrap((a1 * a10)) + alWrap((a2 * a9)))))) + alWrap((alWrap((a3 * a8)) + alWrap((alWrap((a4 * a7)) + alWrap((a5 * a6)))))))))) + alWrap((alWrap((19 * alWrap((a13 * a13)))) + alWrap((38 * alWrap((a12 * a14)))))))),
+		alWrap((alWrap((a6 * a6)) + alWrap((alWrap((2 * alWrap((alWrap((alWrap((a0 * a12)) + alWrap((alWrap((a1 * a11)) + alWrap((a2 * a10)))))) + alWrap((alWrap((a3 * a9)) + alWrap((alWrap((a4 * a8)) + alWrap((a5 * a7)))))))))) + alWrap((38 * alWrap((a13 * a14)))))))),
+		alWrap((alWrap((2 * alWrap((alWrap((alWrap((a0 * a13)) + alWrap((alWrap((a1 * a12)) + alWrap((a2 * a11)))))) + alWrap((alWrap((alWrap((a3 * a10)) + alWrap((a4 * a9)))) + alWrap((alWrap((a5 * a8)) + alWrap((a6 * a7)))))))))) + alWrap((19 * alWrap((a14 * a14)))))),
+		alWrap((alWrap((a7 * a7)) + alWrap((2 * alWrap((alWrap((alWrap((a0 * a14)) + alWrap((alWrap((a1 * a13)) + alWrap((a2 * a12)))))) + alWrap((alWrap((alWrap((a3 * a11)) + alWrap((a4 * a10)))) + alWrap((alWrap((a5 * a9)) + alWrap((a6 * a8)))))))))))),
+	}) // !unique
+	return fpNormalize(v)
+}
+
 // Repeated squares over a fixed field exponent or addition-chain segment.
 // local
 func fpSquares(a Field, count int64) Field {
 	if (count == 0) {
 		return a
 	} else {
-		return fpSquares(fpMul(a, a), alWrap((count - 1)))
+		return fpSquares(fpSquare(a), alWrap((count - 1)))
 	}
 }
 
 // Compute z^(2^250-1) and z^11, the common chain for inversion and the Ed25519 square root.
 // local
 func fpChain250(z Field) struct{ Head Field; Tail Field } {
-	z2 := fpMul(z, z)
+	z2 := fpSquare(z)
 	z8 := fpSquares(z2, 2)
 	z9 := fpMul(z, z8)
 	z11 := fpMul(z2, z9)
-	p5 := fpMul(fpMul(z11, z11), z9)
+	p5 := fpMul(fpSquare(z11), z9)
 	p10 := fpMul(fpSquares(p5, 5), p5)
 	p20 := fpMul(fpSquares(p10, 10), p10)
 	p40 := fpMul(fpSquares(p20, 20), p20)
@@ -840,9 +881,9 @@ func x25519Ladder(scalar string, u Field, i int64, x2 Field, z2 Field, x3 Field,
 		nx3 := fpSelect(x3, x2, s)
 		nz3 := fpSelect(z3, z2, s)
 		a := fpAdd(nx2, nz2)
-		aa := fpMul(a, a)
+		aa := fpSquare(a)
 		b := fpSub(nx2, nz2)
-		bb := fpMul(b, b)
+		bb := fpSquare(b)
 		e := fpSub(aa, bb)
 		c := fpAdd(nx3, nz3)
 		d := fpSub(nx3, nz3)
@@ -856,8 +897,8 @@ func x25519Ladder(scalar string, u Field, i int64, x2 Field, z2 Field, x3 Field,
 			alWrap((i - 1)),
 			fpMul(aa, bb),
 			fpMul(e, fpAdd(aa, fpScaleLoop(e, 121665, i64VecMake(15, 0), 0))),
-			fpMul(sum, sum),
-			fpMul(u, fpMul(diff, diff)),
+			fpSquare(sum),
+			fpMul(u, fpSquare(diff)),
 			bit,
 		)
 	}
@@ -1850,13 +1891,31 @@ func edPointAdd(p1 []Field, p2 []Field) []Field {
 	return []any{x3, y3, z3, t3}
 }
 
+// Double an extended Edwards point (a = -1) using four squares and four products.
+// local
+func edPointDouble(p []Field) []Field {
+	x := nth(0, p)
+	y := nth(1, p)
+	z := nth(2, p)
+	a := fpSquare(x)
+	b := fpSquare(y)
+	z2 := fpSquare(z)
+	c := fpAdd(z2, z2)
+	d := fpSub(fpSmall(0), a)
+	e := fpSub(fpSub(fpSquare(fpAdd(x, y)), a), b)
+	g := fpAdd(d, b)
+	f := fpSub(g, c)
+	h := fpSub(d, b)
+	return []any{fpMul(e, f), fpMul(g, h), fpMul(f, g), fpMul(e, h)}
+}
+
 // Double and add using direct byte indexing; secret scalars are still variable-time.
 // local
 func edScalarmultLoop(scalar string, point []Field, i int64, acc []Field) []Field {
 	if (i < 0) {
 		return acc
 	} else {
-		acc2 := edPointAdd(acc, acc)
+		acc2 := edPointDouble(acc)
 		next := func() any { if (scalarBit(scalar, i) == 1) { return edPointAdd(acc2, point) }; return acc2 }()
 		return edScalarmultLoop(scalar, point, alWrap((i - 1)), next)
 	}

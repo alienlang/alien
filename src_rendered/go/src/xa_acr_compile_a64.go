@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 44 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 40 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -104,29 +104,16 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alSub(s any, i, j int64) any {
-	switch x := s.(type) {
-	case string:
-		return x[i:j]
-	case []any:
-		return x[i:j]
-	default:
-		return nil
-	}
-}
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 
-// Return t iff string s starts with prefix pfx.
+// Compare AArch64 labels in place, as on x86-64.
 // local
 func xaAcrA64StartsWithP(s any, pfx any) any {
-	return (stringp(s) &&
-		stringp(pfx) &&
-		(alLen(s) >= alLen(pfx)) &&
-		alEqual(alSub(s, 0, alLen(pfx)), pfx))
+	return alAnd(stringp(s), func() any { return stringEqAt(s, 0, pfx) })
 }
 
 // Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
@@ -519,18 +506,26 @@ func xaAcrA64AddSucc(dst any, succs any) any {
 	}
 }
 
-// Resolve a list of jump-table label names to local block IDs via lbl-map, failing closed if unknown.
+// Resolve local jump-table targets with one membership lookup per slot, keeping AArch64's edge order.
 // local
-func xaAcrA64ResolveJtblLbls(lbls any, lblMap any, fnName any, acc any) any {
+func xaAcrA64ResolveJtblLbls(lbls any, lblMap any, fnName any, seen any, acc any) any {
 	if (lbls == nil) {
 		return acc
 	} else {
 		l := alHead(lbls)
-		hit := xaSbGet(l, lblMap)
-		if (hit == nil) {
+		bid := xaSbGetVal(l, lblMap)
+		if (bid == nil) {
 			panic(xaCat4("acr-cfg-a64: jump table target not local in ", fnName, ": ", alStr(l)))
+		} else if alTruthy(xaSbHasP(bid, seen)) {
+			return xaAcrA64ResolveJtblLbls(alTail(lbls), lblMap, fnName, seen, acc)
 		} else {
-			return xaAcrA64ResolveJtblLbls(alTail(lbls), lblMap, fnName, xaAcrA64AddSucc(alTail(hit), acc))
+			return xaAcrA64ResolveJtblLbls(
+				alTail(lbls),
+				lblMap,
+				fnName,
+				xaSbPut(bid, true, seen),
+				alCons(bid, acc),
+			)
 		}
 	}
 }
@@ -580,7 +575,7 @@ func xaAcrA64CfgResolve(rawVec any, i any, nb any, lblMap any, jtblMap any, fnNa
 			} else if alEq(tkind, alSym("jtbl")) {
 				jhit := func() any { if (jtblMap == nil) { return nil }; return xaSbGet(targ, jtblMap) }()
 				if (!(jhit == nil)) {
-					ts := xaAcrA64ResolveJtblLbls(alTail(jhit), lblMap, fnName, nil)
+					ts := xaAcrA64ResolveJtblLbls(alTail(jhit), lblMap, fnName, nil, nil)
 					if (ts == nil) {
 						panic(alCat("acr-cfg-a64: empty jump table in ", fnName))
 					} else {
@@ -689,77 +684,6 @@ func xaAcrA64CheckEntryTail(stk any, seen any, succsV any, extV any, fnName any)
 	}
 }
 
-// Explicit-stack 3-color DFS over the poll-free AArch64 CFG: reject any cycle and record postorder.
-// local
-func xaAcrA64DfsCycles(stk any, state any, post any, succsV any, fnName any) any {
-	if (stk == nil) {
-		return alCons(state, post)
-	} else {
-		top := alHead(stk)
-		u := alHead(top)
-		rem := alTail(top)
-		if (rem == nil) {
-			return xaAcrA64DfsCycles(alTail(stk), xaSbPut(u, 2, state), alCons(u, post), succsV, fnName)
-		} else {
-			v := alHead(rem)
-			stk1 := alCons(alCons(u, alTail(rem)), alTail(stk))
-			vhit := xaSbGet(v, state)
-			if (vhit == nil) {
-				return xaAcrA64DfsCycles(
-					alCons(alCons(v, alAt(succsV, v)), stk1),
-					xaSbPut(v, 1, state),
-					post,
-					succsV,
-					fnName,
-				)
-			} else if (alTail(vhit) == 1) {
-				panic(xaCat4("acr-cfg-a64: poll-free cycle detected in ", fnName, " at block ", alStr(v)))
-			} else {
-				return xaAcrA64DfsCycles(stk1, state, post, succsV, fnName)
-			}
-		}
-	}
-}
-
-// Run cycle detection across all machine blocks 0..nb-1, returning reverse-postorder list.
-// local
-func xaAcrA64AllCycles(b any, nb any, state any, post any, succsV any, fnName any) any {
-	if (b >= nb) {
-		return reverse(post)
-	} else if alTruthy(xaSbHasP(b, state)) {
-		return xaAcrA64AllCycles(alWrap((b + 1)), nb, state, post, succsV, fnName)
-	} else {
-		r := xaAcrA64DfsCycles([]any{alCons(b, alAt(succsV, b))}, xaSbPut(b, 1, state), post, succsV, fnName)
-		return xaAcrA64AllCycles(alWrap((b + 1)), nb, alHead(r), alTail(r), succsV, fnName)
-	}
-}
-
-// Compute max dp[v] across successor block IDs succs (0 when succs is empty).
-// local
-func xaAcrA64MaxSuccDp(succs any, dp any, best any) any {
-	if (succs == nil) {
-		return best
-	} else {
-		v := alHead(succs)
-		dv := xaSbGetVal(v, dp)
-		d := func() any { if (dv == nil) { return 0 }; return dv }()
-		return xaAcrA64MaxSuccDp(alTail(succs), dp, func() any { if (d > best) { return d }; return best }())
-	}
-}
-
-// Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
-// local
-func xaAcrA64LongestPath(rtopo any, icntV any, succsV any, dp any, best any) any {
-	if (rtopo == nil) {
-		return best
-	} else {
-		u := alHead(rtopo)
-		du := alWrap((alAt(icntV, u) + xaAcrA64MaxSuccDp(alAt(succsV, u), dp, 0)))
-		nbest := func() any { if (du > best) { return du }; return best }()
-		return xaAcrA64LongestPath(alTail(rtopo), icntV, succsV, xaSbPut(u, du, dp), nbest)
-	}
-}
-
 // Verify post-RA AArch64 machine CFG of one user function using optional jump-table map jtbl-map:
 // reject any poll-free cycle or unpolled external tail-jump, returning (cons t max-nonpoll-insts).
 func xaAcrVerifyPostRaCfgA64Opts(fnName any, irList any, jtblMap any) any {
@@ -781,8 +705,16 @@ func xaAcrVerifyPostRaCfgA64Opts(fnName any, irList any, jtblMap any) any {
 			hasIn := xaAcrA64CollectIndeg(rawVec, succsV, 0, nb, map[any]any{})
 			roots := xaAcrA64CollectRoots(rawVec, 0, nb, hasIn, nil)
 			_e := xaAcrA64CheckEntryTail(roots, map[any]any{}, succsV, extV, fnName)
-			rtopo := xaAcrA64AllCycles(0, nb, map[any]any{}, nil, succsV, fnName)
-			mx := xaAcrA64LongestPath(rtopo, icntV, succsV, map[any]any{}, 0)
+			mx := xaAcrCfgAllPaths(
+				0,
+				nb,
+				nil,
+				0,
+				icntV,
+				succsV,
+				fnName,
+				"acr-cfg-a64: poll-free cycle detected in ",
+			)
 			if (mx > 100000) {
 				panic(xaCat4("acr-cfg-a64: straight-line non-poll bound exceeded in ", fnName, " max=", alStr(mx)))
 			} else {
@@ -807,7 +739,7 @@ func xaAcrA64IntP(v any) any {
 // stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
 // or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
 // local
-func xaAcrA64CFrameBytes(irList any, acc any) any {
+func xaAcrA64UserFrameBytes(irList any, acc any) any {
 	if (irList == nil) {
 		return acc
 	} else {
@@ -852,7 +784,7 @@ func xaAcrA64CFrameBytes(irList any, acc any) any {
 		if (next > 1073741824) {
 			panic("acr-compile-a64: frame stack claim exceeds 1 GiB limit")
 		} else {
-			return xaAcrA64CFrameBytes(alTail(irList), next)
+			return xaAcrA64UserFrameBytes(alTail(irList), next)
 		}
 	}
 }
@@ -860,7 +792,7 @@ func xaAcrA64CFrameBytes(irList any, acc any) any {
 // Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
 // local
 func xaAcrA64MaxFrame(mf any, irList any) any {
-	fb := xaAcrA64CFrameBytes(irList, 16)
+	fb := xaAcrA64UserFrameBytes(irList, 16)
 	if (fb > mf) {
 		return fb
 	} else {
@@ -997,7 +929,9 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
 		fnLblMap := xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))))
 		a64AsmIr := xaAcrA64FullAsmIr()
 		man := xaAcrA64Manifest(a64AsmIr)
-		vr := xaAcrValidateManifest(man)
+		manifest := xaAcrPrepareManifest(man)
+		stockRaw := alTail(manifest)
+		vr := alHead(manifest)
 		if (!alTruthy(xaAcrOkP(vr))) {
 			panic(alTail(vr))
 		} else if (!(xaAcrManBridgeMap(man) == nil)) {
@@ -1009,7 +943,6 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
 			optSigs := nth(2, vv)
 			optLbls := nth(3, vv)
 			dataNorm := nth(5, vv)
-			stockRaw := xaAirRtFullRawAndLblMap()
 			mergedSigs := xaAcrMergeMap(optSigs, nth(2, stockRaw))
 			mergedLbls := xaAcrMergeMap(optLbls, nth(3, stockRaw))
 			optFns0 := xaAirRtLowerRoutines(optRforms, "aarch64", mergedSigs)
@@ -1179,7 +1112,7 @@ func xaAcrSelftestA64() any {
 					[]any{alSym("bl"), "rt_acr_poll"},
 					[]any{alSym("ret")},
 				}
-				fb := xaAcrA64CFrameBytes(fgIr, 16)
+				fb := xaAcrA64UserFrameBytes(fgIr, 16)
 				expectedFb := (16 + (16 + (4095 + 8192)))
 				mf := xaAcrA64MaxFrame(xaAcrA64MaxFrame(0, fgIr), []any{[]any{alSym("ret")}})
 				dn := xaNormInsts(xaAcrRtDataIr())
@@ -1201,42 +1134,42 @@ func xaAcrSelftestA64() any {
 				)
 				badExt := xaTry(
 					func() any {
-						return xaAcrA64CFrameBytes([]any{[]any{alSym("sub-ext"), 31, 31, 16}}, 16)
+						return xaAcrA64UserFrameBytes([]any{[]any{alSym("sub-ext"), 31, 31, 16}}, 16)
 					},
 				)
 				badAext := xaTry(
 					func() any {
-						return xaAcrA64CFrameBytes([]any{[]any{alSym("add-ext"), 31, 31, 16}}, 16)
+						return xaAcrA64UserFrameBytes([]any{[]any{alSym("add-ext"), 31, 31, 16}}, 16)
 					},
 				)
 				badSubr := xaTry(
 					func() any {
-						return xaAcrA64CFrameBytes([]any{[]any{alSym("sub-r"), 31, 31, 16}}, 16)
+						return xaAcrA64UserFrameBytes([]any{[]any{alSym("sub-r"), 31, 31, 16}}, 16)
 					},
 				)
 				badSubsi := xaTry(
 					func() any {
-						return xaAcrA64CFrameBytes([]any{[]any{alSym("subs-i"), 31, 31, 16}}, 16)
+						return xaAcrA64UserFrameBytes([]any{[]any{alSym("subs-i"), 31, 31, 16}}, 16)
 					},
 				)
 				badSubsi12 := xaTry(
 					func() any {
-						return xaAcrA64CFrameBytes([]any{[]any{alSym("subs-i12"), 31, 31, 1}}, 16)
+						return xaAcrA64UserFrameBytes([]any{[]any{alSym("subs-i12"), 31, 31, 1}}, 16)
 					},
 				)
 				badFlt := xaTry(
 					func() any {
-						return xaAcrA64CFrameBytes([]any{[]any{alSym("sub-i"), 31, 31, 0.5}}, 16)
+						return xaAcrA64UserFrameBytes([]any{[]any{alSym("sub-i"), 31, 31, 0.5}}, 16)
 					},
 				)
 				badNeg := xaTry(
 					func() any {
-						return xaAcrA64CFrameBytes([]any{[]any{alSym("sub-i"), 31, 31, -16}}, 16)
+						return xaAcrA64UserFrameBytes([]any{[]any{alSym("sub-i"), 31, 31, -16}}, 16)
 					},
 				)
 				badOvf := xaTry(
 					func() any {
-						return xaAcrA64CFrameBytes([]any{[]any{alSym("sub-i12"), 31, 31, 1}}, 1073741824)
+						return xaAcrA64UserFrameBytes([]any{[]any{alSym("sub-i12"), 31, 31, 1}}, 1073741824)
 					},
 				)
 				if (!(alEqual(fb, expectedFb))) {

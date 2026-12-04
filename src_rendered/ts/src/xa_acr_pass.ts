@@ -47,41 +47,41 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Return t iff string s begins with prefix pfx. */
+/** Compare internal label prefixes without allocating slices for every audit or branch. */
 // local
 function xaAcrPStartsWithP(s: unknown, pfx: unknown): unknown {
-  return (
-    stringp(s)
-      ? (() => {
-        const np = al_len(pfx);
-        return (al_bool((al_len(s) >= np)) && al_equal(al_sub(s, 0n, np), pfx));
-      })()
-      : null
-  );
+  return (stringp(s) ? stringEqAt(s, 0n, pfx) : null);
 }
 
-/** Return t iff string s ends with suffix sfx. */
+/** Compare a hook suffix at its exact byte offset without copying part of the name. */
 // local
 function xaAcrPEndsWithP(s: unknown, sfx: unknown): unknown {
   return (
     stringp(s)
       ? (() => {
-        const ns = al_len(s);
-        const nx = al_len(sfx);
-        return (al_bool((ns >= nx)) && al_equal(al_sub(s, al_wrap((ns - nx)), ns), sfx));
+        const off = al_wrap((al_len(s) - al_len(sfx)));
+        return ((off >= 0n) ? stringEqAt(s, off, sfx) : null);
       })()
       : null
   );
 }
 
-/**
- * Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
- * Every target takes and returns tagged values; no raw-i64 routine (such as rt_acr_epoll_wait_fd) may
- * be reachable here, or a user function with that name would pass fixnums as raw fds and leak raw
- * results into the value world.
- */
+/** Look for the reserved hook marker before consulting the exact tagged-entry allowlist. */
 // local
 function xaAcrPRewriteLinkHook(nm: unknown): unknown {
+  if ((stringp(nm) && (stringFind(nm, "__acr_rt_", 0n) >= 0n))) {
+    return xaAcrPRewriteLinkHookAllowlist(nm);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
+ * Only targets with the tagged ABI are allowed; raw-i64 routines are never reachable here.
+ */
+// local
+function xaAcrPRewriteLinkHookAllowlist(nm: unknown): unknown {
   if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_link"))) {
     return "rt_acr_link";
   } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_unlink"))) {
@@ -177,7 +177,11 @@ function xaAcrPForbiddenBareP(nm: unknown): unknown {
 /** Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label. */
 // local
 function xaAcrPForbiddenSymP(nm: unknown): unknown {
-  return (stringp(nm) ? al_or(xaAcrPForbiddenRtP(nm), () => xaAcrPForbiddenCloP(nm)) : null);
+  return (
+    al_truthy(xaAcrPStartsWithP(nm, "rt_"))
+      ? al_or(xaAcrPForbiddenRtP(nm), () => xaAcrPForbiddenCloP(nm))
+      : null
+  );
 }
 
 /** Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil. */
@@ -1323,17 +1327,19 @@ export function xaAcrExtractJtbls(cur: unknown, stopTail: unknown, tgts: unknown
   }
 }
 
-/** Resolve one jump table's target label list against lbl-map into deduplicated block IDs, failing closed on missing targets. */
+/** Resolve a table's target labels to unique blocks, including repeated default slots and aliases. */
 // local
-function xaAcrCfgResolveJtblTgts(tgts: unknown, lblMap: unknown, fnName: unknown, tlbl: unknown, acc: unknown): unknown {
+function xaAcrCfgResolveJtblTgts(tgts: unknown, lblMap: unknown, fnName: unknown, tlbl: unknown, seen: unknown, acc: unknown): unknown {
   if ((tgts === null)) {
     return reverse(acc);
   } else {
-    const hit = xaSbGet(head(tgts), lblMap);
-    if ((hit === null)) {
+    const bid = xaSbGetVal(head(tgts), lblMap);
+    if ((bid === null)) {
       throw new Error(xaCat4("acr-cfg: jump table ", tlbl, " references unknown label in ", fnName));
+    } else if (al_truthy(xaSbHasP(bid, seen))) {
+      return xaAcrCfgResolveJtblTgts(tail(tgts), lblMap, fnName, tlbl, seen, acc);
     } else {
-      return xaAcrCfgResolveJtblTgts(tail(tgts), lblMap, fnName, tlbl, xaAcrCfgAddSucc(tail(hit), acc));
+      return xaAcrCfgResolveJtblTgts(tail(tgts), lblMap, fnName, tlbl, xaSbPut(bid, true, seen), cons(bid, acc));
     }
   }
 }
@@ -1364,7 +1370,7 @@ function xaAcrCfgResolve(rawVec: unknown, i: unknown, nb: unknown, lblMap: unkno
     })() : (al_eq(tkind, sym("jtbl")) ? (() => {
       const jhit = ((jtblMap === null) ? null : xaSbGet(targ, jtblMap));
       if ((!(jhit === null))) {
-        const tgts = xaAcrCfgResolveJtblTgts(tail(jhit), lblMap, fnName, String(targ), null);
+        const tgts = xaAcrCfgResolveJtblTgts(tail(jhit), lblMap, fnName, String(targ), null, null);
         if ((tgts === null)) {
           throw new Error(("acr-cfg: empty jump table " + (String(targ) + (" in " + fnName))));
         } else {
@@ -1462,81 +1468,65 @@ function xaAcrCfgCheckEntryTail(stk: unknown, seen: unknown, succsV: unknown, ex
   }
 }
 
-/** Explicit-stack 3-color DFS over the poll-free CFG: reject any cycle and collect postorder nodes. */
+/**
+ * Reject a poll-free cycle and compute longest paths in one DFS. A node absent from state is
+ * unvisited, -1 is on the current DFS stack, and a nonnegative entry is its finished path length.
+ */
 // local
-function xaAcrCfgDfsCycles(stk: unknown, state: unknown, post: unknown, succsV: unknown, fnName: unknown): unknown {
+function xaAcrCfgDfsPaths(stk: unknown, state: unknown, mx: unknown, icntV: unknown, succsV: unknown, fnName: unknown, prefix: unknown): unknown {
   if ((stk === null)) {
-    return cons(state, post);
+    return cons(state, mx);
   } else {
     const top = head(stk);
     const u = head(top);
-    const rem = tail(top);
+    const best = nth(1n, top);
+    const rem = tail(tail(top));
+    const rest = tail(stk);
     if ((rem === null)) {
-      return xaAcrCfgDfsCycles(tail(stk), xaSbPut(u, 2n, state), cons(u, post), succsV, fnName);
+      const du = al_wrap((al_at(icntV, u) + best));
+      const parent = ((rest === null) ? null : head(rest));
+      const next = (
+        ((!(parent === null)) && (du > nth(1n, parent)))
+          ? cons(cons(head(parent), cons(du, tail(tail(parent)))), tail(rest))
+          : rest
+      );
+      return xaAcrCfgDfsPaths(next, xaSbPut(u, du, state), ((du > mx) ? du : mx), icntV, succsV, fnName, prefix);
     } else {
       const v = head(rem);
-      const stk1 = cons(cons(u, tail(rem)), tail(stk));
-      const vhit = xaSbGet(v, state);
-      if ((vhit === null)) {
-        return xaAcrCfgDfsCycles(cons(cons(v, al_at(succsV, v)), stk1), xaSbPut(v, 1n, state), post, succsV, fnName);
-      } else if ((tail(vhit) === 1n)) {
-        throw new Error(xaCat4("acr-cfg: poll-free cycle detected in ", fnName, " at block ", String(v)));
+      const dv = xaSbGetVal(v, state);
+      if ((dv === null)) {
+        return xaAcrCfgDfsPaths(cons(cons(v, cons(0n, al_at(succsV, v))), cons(cons(u, cons(best, tail(rem))), rest)), xaSbPut(v, -1n, state), mx, icntV, succsV, fnName, prefix);
+      } else if ((dv === -1n)) {
+        throw new Error(xaCat4(prefix, fnName, " at block ", String(v)));
       } else {
-        return xaAcrCfgDfsCycles(stk1, state, post, succsV, fnName);
+        return xaAcrCfgDfsPaths(cons(cons(u, cons(((dv > best) ? dv : best), tail(rem))), rest), state, mx, icntV, succsV, fnName, prefix);
       }
     }
   }
 }
 
-/** Run cycle detection across every machine block 0..nb-1, returning reverse-postorder list. */
-// local
-function xaAcrCfgAllCycles(b: unknown, nb: unknown, state: unknown, post: unknown, succsV: unknown, fnName: unknown): unknown {
+/** Verify every block, not just entry-reachable blocks, and return the longest poll-free path. */
+export function xaAcrCfgAllPaths(b: unknown, nb: unknown, state: unknown, mx: unknown, icntV: unknown, succsV: unknown, fnName: unknown, prefix: unknown): unknown {
   if ((b >= nb)) {
-    return reverse(post);
+    return mx;
   } else if (al_truthy(xaSbHasP(b, state))) {
-    return xaAcrCfgAllCycles(al_wrap((b + 1n)), nb, state, post, succsV, fnName);
+    return xaAcrCfgAllPaths(al_wrap((b + 1n)), nb, state, mx, icntV, succsV, fnName, prefix);
   } else {
-    const r = xaAcrCfgDfsCycles([cons(b, al_at(succsV, b))], xaSbPut(b, 1n, state), post, succsV, fnName);
-    return xaAcrCfgAllCycles(al_wrap((b + 1n)), nb, head(r), tail(r), succsV, fnName);
-  }
-}
-
-/** Compute max dp[v] across successor block IDs succs (0 when succs is empty). */
-// local
-function xaAcrCfgMaxSuccDp(succs: unknown, dp: unknown, best: unknown): unknown {
-  if ((succs === null)) {
-    return best;
-  } else {
-    const v = head(succs);
-    const dv = xaSbGetVal(v, dp);
-    const d = ((dv === null) ? 0n : dv);
-    return xaAcrCfgMaxSuccDp(tail(succs), dp, ((d > best) ? d : best));
-  }
-}
-
-/** Compute exact finite longest poll-free instruction path over reverse-topological DAG order. */
-// local
-function xaAcrCfgLongestPath(rtopo: unknown, icntV: unknown, succsV: unknown, dp: unknown, best: unknown): unknown {
-  if ((rtopo === null)) {
-    return best;
-  } else {
-    const u = head(rtopo);
-    const du = al_wrap((al_at(icntV, u) + xaAcrCfgMaxSuccDp(al_at(succsV, u), dp, 0n)));
-    const nbest = ((du > best) ? du : best);
-    return xaAcrCfgLongestPath(tail(rtopo), icntV, succsV, xaSbPut(u, du, dp), nbest);
+    const r = xaAcrCfgDfsPaths([cons(b, cons(0n, al_at(succsV, b)))], xaSbPut(b, -1n, state), mx, icntV, succsV, fnName, prefix);
+    return xaAcrCfgAllPaths(al_wrap((b + 1n)), nb, head(r), tail(r), icntV, succsV, fnName, prefix);
   }
 }
 
 /**
- * Verify post-RA x86-64 machine CFG of one user function with optional exact .data jump-table map: reject any
- * poll-free cycle or unpolled external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
+ * Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+ * An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
  */
-export function xaAcrVerifyPostRaCfgOpts(fnName: unknown, irList: unknown, jtblMap: unknown): unknown {
-  const insts = xaNormInsts(irList);
-  if ((insts === null)) {
+export function xaAcrVerifyPostRaCfgNorm(fnName: unknown, insts: unknown, jtblMap: unknown): unknown {
+  const insts_2 = insts;
+  if ((insts_2 === null)) {
     throw new Error(("acr-cfg: empty IR for " + fnName));
   } else {
-    const sr = xaAcrCfgSplit(insts, 0n, 0n, null, null, new Map(), null);
+    const sr = xaAcrCfgSplit(insts_2, 0n, 0n, null, null, new Map(), null);
     const rawBlks = head(sr);
     const lblMap = tail(sr);
     const rawVec = xaAirListToVec(rawBlks);
@@ -1552,8 +1542,7 @@ export function xaAcrVerifyPostRaCfgOpts(fnName: unknown, irList: unknown, jtblM
       const _jcov = xaAcrCfgCheckJtblCovered(rawVec, 0n, nb, hasIn, fnName);
       const roots = xaAcrCfgCollectRoots(rawVec, 0n, nb, hasIn, null);
       const _e = xaAcrCfgCheckEntryTail(roots, new Map(), succsV, extV, fnName);
-      const rtopo = xaAcrCfgAllCycles(0n, nb, new Map(), null, succsV, fnName);
-      const mx = xaAcrCfgLongestPath(rtopo, icntV, succsV, new Map(), 0n);
+      const mx = xaAcrCfgAllPaths(0n, nb, null, 0n, icntV, succsV, fnName, "acr-cfg: poll-free cycle detected in ");
       if ((mx > 100000n)) {
         throw new Error(xaCat4("acr-cfg: straight-line non-poll bound exceeded in ", fnName, " max=", String(mx)));
       } else {
@@ -1561,6 +1550,11 @@ export function xaAcrVerifyPostRaCfgOpts(fnName: unknown, irList: unknown, jtblM
       }
     }
   }
+}
+
+/** Normalize symbolic and mixed-opcode fixtures before using the numeric verifier. */
+export function xaAcrVerifyPostRaCfgOpts(fnName: unknown, irList: unknown, jtblMap: unknown): unknown {
+  return xaAcrVerifyPostRaCfgNorm(fnName, xaNormInsts(irList), jtblMap);
 }
 
 /** Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery. */
@@ -2050,6 +2044,7 @@ export function xaAcrSelftestPass(): unknown {
     );
     xaAcrStAssert(al_eq(al_at(ptrR, 0n), sym("err")), "cycle header with raw ptr param was not rejected");
   }
+  xaAcrStAssert(al_bool((xaAcrCfgAllPaths(0n, 5n, null, 0n, [1n, 2n, 4n, 3n, 7n], [[1n, 2n], [3n], [3n], null, null], "decimal_diamond", "acr-cfg: poll-free cycle detected in ") === 8n)), "longest post-RA path did not include the longer arm and shared join");
   xaAcrStExpectCfgErr("poll-free-loop-after-entry", "mut_loop", [
     [0n, "xfn_mut_loop"],
     [18n, 5n],

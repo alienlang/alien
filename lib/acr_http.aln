@@ -134,10 +134,21 @@
   (def- ctl-byte-p ((b i64)) -> bool
     (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127)))
 
-  ;; Returns t if s[i..n) holds no control bytes other than HTAB.
+  ;; Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
+  ;; With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
+  ;; adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+  (def- visible-ascii-word-p ((w i64)) -> bool
+    (let ((high 2155905152))
+      (and (fx= (fxand w high) 0)
+           (fx= (fxand (fx- (fxor w high) 538976288) high) high)
+           (fx= (fxand (fx+ w 16843009) high) 0))))
+
+  ;; Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid).
   (def- no-ctl-loop ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
+      ((and (fx<= (fx+ i 4) n) (visible-ascii-word-p (bytes-u32-at s i)))
+       (no-ctl-loop s (fx+ i 4) n))
       ((ctl-byte-p (char-code-at s i)) nil)
       (t (no-ctl-loop s (fx+ i 1) n))))
 
@@ -274,7 +285,8 @@
   ;; Returns t if raw[lo..hi) equals lowercase ASCII string target case-insensitively.
   (def- eq-ci-slice-p ((raw str) (lo i64) (hi i64) (target str)) -> bool
     (let ((n (len target)))
-      (and (fx= (fx- hi lo) n) (eq-ci-slice-loop raw lo target 0 n))))
+      (and (fx= (fx- hi lo) n)
+           (or (string-eq-at raw lo target) (eq-ci-slice-loop raw lo target 0 n)))))
 
   ;; Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
   (def- intern-header-name ((raw str) (lo i64) (hi i64)) -> str
@@ -379,20 +391,19 @@
              (next-pos (if (fx>= crlf 0) (fx+ crlf 2) n)))
         (if (fx= eol pos)
           (parse-headers-loop raw next-pos n acc dups ndups strict)
-          (let ((colon (bytes-find-byte raw pos 58))
-                (b0 (char-code-at raw pos)))
+          (let ((colon (bytes-find-byte raw pos 58)))
             (cond
               ((and strict
-                    (or (fx= b0 32) (fx= b0 9)
-                        (fx< colon 0) (fx>= colon eol)
+                    (or (fx< colon 0) (fx>= colon eol)
                         (not (token-range-p raw pos colon))
                         (not (no-ctl-loop raw (fx+ colon 1) eol))))
                nil)
               ((or (fx< colon 0) (fx>= colon eol))
                (parse-headers-loop raw next-pos n acc dups ndups strict))
               (t
-               (let* ((klo (trim-left-idx raw pos colon))
-                      (khi (trim-right-idx raw klo colon)))
+               ;; Strict names have already passed tchar validation and cannot contain whitespace.
+               (let* ((klo (if strict pos (trim-left-idx raw pos colon)))
+                      (khi (if strict colon (trim-right-idx raw klo colon))))
                  (if (fx<= khi klo)
                    (parse-headers-loop raw next-pos n acc dups ndups strict)
                    (let* ((k (intern-header-name raw klo khi))

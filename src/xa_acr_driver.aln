@@ -92,15 +92,20 @@
     acc
     (xa-acr-collect-air-data-names (cdr items) (xa-sb-put (nth 0 (car items)) t acc))))
 
-;; Build the complete set of stock runtime routine, alias, and trampoline symbol names.
-(def xa-acr-stock-rt-names ()
-  (xa-sb-put "_start" t (xa-sb-put "xa_bss_base" t (xa-air-rt-full-fn-lbl-map))))
-
 ;; Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
-(def xa-acr-stock-data-names ()
-  (let* ((rt-d0 (xa-air-m4b-collect-data-lbls (xa-air-m4b-rt-data-opts nil nil) (map)))
-         (raw (xa-air-rt-full-raw-and-lbl-map)))
-    (xa-acr-collect-air-data-names (nth 0 raw) rt-d0)))
+(def- xa-acr-stock-data-names-from (items)
+  (xa-acr-collect-air-data-names items
+    (xa-air-m4b-collect-data-lbls (xa-air-m4b-rt-data-opts nil nil) (map))))
+
+;; Index trusted stock symbols once and pass the same snapshot to validation and runtime lowering.
+;; Returns (validation-result . stock-raw), so no caller can supply a competing stock symbol set.
+(def xa-acr-prepare-manifest (man)
+  (let ((stock-raw (xa-air-rt-full-raw-and-lbl-map)))
+    (cons (xa-acr-validate-manifest-with-stock man stock-raw) stock-raw)))
+
+;; Validate a standalone optional runtime manifest using the compiler's bundled stock runtime.
+(def xa-acr-validate-manifest (man)
+  (car (xa-acr-prepare-manifest man)))
 
 ;; Index expected signature allowlist ((name ptypes rtypes) ...) into a map; fail closed on duplicates.
 (def xa-acr-index-expected-sigs (xs seen)
@@ -349,16 +354,16 @@
              (xa-acr-err (cat "acr-manifest: bridge target must return (val): " rtgt)))
             (t (xa-acr-val-bridge-map (cdr bmap) rt-ptypes (xa-sb-put ufn it seen-users)))))))))
 
-;; Validate an entire P0 optional runtime manifest; fail closed on any collision, mismatch, or unresolved reference.
-(def xa-acr-validate-manifest (man)
+;; Validate against stock labels and data indexed from the compiler's own bundled runtime.
+(def- xa-acr-validate-manifest-with-stock (man stock-raw)
   (if (not (and (pairp man) (xa-air-proper-list-p man) (= (xa-list-len man) 9) (stringp (xa-acr-man-name man))))
     (xa-acr-err "acr-manifest: malformed manifest record")
     (let ((esr (xa-acr-index-expected-sigs (xa-acr-man-expected-sigs man) (map))))
       (if (not (xa-acr-ok-p esr))
         esr
         (let* ((exp-sigs (cdr esr))
-               (stock-rt (xa-acr-stock-rt-names))
-               (stock-data (xa-acr-stock-data-names))
+               (stock-rt (xa-sb-put "_start" t (xa-sb-put "xa_bss_base" t (nth 3 stock-raw))))
+               (stock-data (xa-acr-stock-data-names-from (nth 0 stock-raw)))
                (rtr (xa-acr-val-rt-forms (xa-acr-man-rt-forms man) exp-sigs stock-rt stock-data
                       nil nil (map) (map) (map) (map) (map))))
           (if (not (xa-acr-ok-p rtr))
