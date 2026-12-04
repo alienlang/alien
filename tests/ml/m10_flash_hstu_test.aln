@@ -236,7 +236,7 @@
     (write-file script-path py)
     script-path))
 
-;; Finds a python3 executable with PyTorch installed (checking PATH, /usr/local/bin, /usr/bin).
+;; Finds a python3 executable with PyTorch installed (checking PATH, /usr/local/bin, /usr/bin), or returns nil.
 (def find-torch-python! () (!io !fs-ro !exec)
   (let ((w (sh/which "python3")))
     (cond
@@ -249,7 +249,7 @@
       ((and (sh/exec-p "/usr/bin/python3")
             (fx= (at (sh/exec-cmd (list "/usr/bin/python3" "-c" "import torch") "") 0) 0))
        "/usr/bin/python3")
-      (t (error "python3 with PyTorch not found")))))
+      (t nil))))
 
 ;; Invokes python3 PyTorch reference script and parses returned JSON map.
 (def run-torch-ref! (py-bin script-path b total-l h d max-s scale norm-mode causal-p
@@ -278,7 +278,7 @@
          (parsed (sjson/decode (at r 1))))
     (assert-ok "parse torch ref json" parsed)))
 
-;; Runs one full forward + backward parity case against PyTorch 2.5.1 (and optionally pure mode).
+;; Runs one full forward + backward parity case against pure ref and (when available) PyTorch 2.5.1.
 (def check-hstu-case! (sess py-bin script-path label offs-xs h d max-s scale norm-mode causal-p bias-h
                        seed check-pure-p) (!io !fs !fs-ro !net !exec !try)
   (let* ((b (fx- (length offs-xs) 1))
@@ -320,31 +320,38 @@
          (rt-dk (car (cdr (cdr rt-res))))
          (rt-dv (car (cdr (cdr (cdr rt-res)))))
          (rt-db (if has-b (car (cdr (cdr (cdr (cdr rt-res))))) nil))
-         ;; PyTorch 2.5.1 reference
-         (tref (run-torch-ref! py-bin script-path b total-l h d max-s scale norm-mode causal-p
-                               q-xs k-xs v-xs offs-xs b-xs bias-h do-xs t))
          (tol 2.0e-5)
-         (do-diff (assert-close-list (cat label " O vs torch") rt-o (vec-to-list (get tref "O")) tol))
-         (dq-diff (assert-close-list (cat label " dQ vs torch") rt-dq (vec-to-list (get tref "dQ")) tol))
-         (dk-diff (assert-close-list (cat label " dK vs torch") rt-dk (vec-to-list (get tref "dK")) tol))
-         (dv-diff (assert-close-list (cat label " dV vs torch") rt-dv (vec-to-list (get tref "dV")) tol))
-         (db-diff (if has-b
-                    (assert-close-list (cat label " dB vs torch") rt-db (vec-to-list (get tref "dB")) tol)
-                    0.0))
-         (_pure (if check-pure-p
-                  (let* ((po (ten/tensor-to-list (fh/eval-hstu-attn-fwd q k v offs b-opt scale norm-mode causal-p max-s)))
-                         (pb (fh/eval-hstu-attn-bwd dout q k v offs b-opt scale norm-mode causal-p max-s))
-                         (_1 (assert-close-list (cat label " pure O vs rt") po rt-o tol))
-                         (_2 (assert-close-list (cat label " pure dQ vs rt") (ten/tensor-to-list (car pb)) rt-dq tol))
-                         (_3 (assert-close-list (cat label " pure dK vs rt") (ten/tensor-to-list (car (cdr pb))) rt-dk tol))
-                         (_4 (assert-close-list (cat label " pure dV vs rt") (ten/tensor-to-list (car (cdr (cdr pb)))) rt-dv tol)))
-                    (if has-b
-                      (assert-close-list (cat label " pure dB vs rt") (ten/tensor-to-list (car (cdr (cdr (cdr pb))))) rt-db tol)
-                      0.0))
-                  0.0)))
-    (print (cat "  [OK] " label ": max_diff O=" (str do-diff)
-                " dQ=" (str dq-diff) " dK=" (str dk-diff) " dV=" (str dv-diff)
-                (if has-b (cat " dB=" (str db-diff)) "")))
+         (run-pure-p (or check-pure-p (null py-bin)))
+         (diffs
+           (if (not (null py-bin))
+             (let* ((tref (run-torch-ref! py-bin script-path b total-l h d max-s scale norm-mode causal-p
+                                          q-xs k-xs v-xs offs-xs b-xs bias-h do-xs t))
+                    (do-diff (assert-close-list (cat label " O vs torch") rt-o (vec-to-list (get tref "O")) tol))
+                    (dq-diff (assert-close-list (cat label " dQ vs torch") rt-dq (vec-to-list (get tref "dQ")) tol))
+                    (dk-diff (assert-close-list (cat label " dK vs torch") rt-dk (vec-to-list (get tref "dK")) tol))
+                    (dv-diff (assert-close-list (cat label " dV vs torch") rt-dv (vec-to-list (get tref "dV")) tol))
+                    (db-diff (if has-b
+                               (assert-close-list (cat label " dB vs torch") rt-db (vec-to-list (get tref "dB")) tol)
+                               0.0)))
+               (list do-diff dq-diff dk-diff dv-diff db-diff))
+             nil))
+         (pure-diffs
+           (if run-pure-p
+             (let* ((po (ten/tensor-to-list (fh/eval-hstu-attn-fwd q k v offs b-opt scale norm-mode causal-p max-s)))
+                    (pb (fh/eval-hstu-attn-bwd dout q k v offs b-opt scale norm-mode causal-p max-s))
+                    (d0 (assert-close-list (cat label " pure O vs rt") po rt-o tol))
+                    (d1 (assert-close-list (cat label " pure dQ vs rt") (ten/tensor-to-list (car pb)) rt-dq tol))
+                    (d2 (assert-close-list (cat label " pure dK vs rt") (ten/tensor-to-list (car (cdr pb))) rt-dk tol))
+                    (d3 (assert-close-list (cat label " pure dV vs rt") (ten/tensor-to-list (car (cdr (cdr pb)))) rt-dv tol))
+                    (d4 (if has-b
+                          (assert-close-list (cat label " pure dB vs rt") (ten/tensor-to-list (car (cdr (cdr (cdr pb))))) rt-db tol)
+                          0.0)))
+               (list d0 d1 d2 d3 d4))
+             nil))
+         (rep (if (null diffs) pure-diffs diffs)))
+    (print (cat "  [OK] " label ": max_diff O=" (str (nth 0 rep))
+                " dQ=" (str (nth 1 rep)) " dK=" (str (nth 2 rep)) " dV=" (str (nth 3 rep))
+                (if has-b (cat " dB=" (str (nth 4 rep))) "")))
     t))
 
 ;; Replaces element at index idx in list xs with val.
@@ -457,7 +464,14 @@
 ;; 3. Long-sequence O(S)-memory test (B=2, H=4, S=512, D=32)
 ;; ---------------------------------------------------------------------------
 
-;; Verifies long-sequence Flash-HSTU forward & backward (B=2, H=4, S=512, D=32) vs PyTorch.
+;; Checks that every element of a float list is finite (non-NaN, non-Inf).
+(def all-finite-list-p (xs)
+  (cond
+    ((null xs) t)
+    ((not (num/f64-finite-p (num-to-f64 (car xs)))) nil)
+    (t (all-finite-list-p (cdr xs)))))
+
+;; Verifies long-sequence Flash-HSTU forward & backward (B=2, H=4, S=512, D=32) vs PyTorch when available.
 (def test-long-seq! (sess py-bin script-path) (!io !fs !fs-ro !net !exec !try)
   (let* ((b 2)
          (s 512)
@@ -485,16 +499,26 @@
                       (ops/t-sum (ops/t-mul yp dout) nil nil)))
                   (list q k v)))
          (rt-res (run-and-fetch-all! sess (list y (car grads) (car (cdr grads)) (car (cdr (cdr grads))))))
-         (tref (run-torch-ref! py-bin script-path b total-l h d s scale 0 t
-                               q-xs k-xs v-xs offs-xs nil 0 do-xs t))
-         (tol 2.0e-5)
-         (do-d (assert-close-list "long-seq O vs torch" (car rt-res) (vec-to-list (get tref "O")) tol))
-         (dq-d (assert-close-list "long-seq dQ vs torch" (car (cdr rt-res)) (vec-to-list (get tref "dQ")) tol))
-         (dk-d (assert-close-list "long-seq dK vs torch" (car (cdr (cdr rt-res))) (vec-to-list (get tref "dK")) tol))
-         (dv-d (assert-close-list "long-seq dV vs torch" (car (cdr (cdr (cdr rt-res)))) (vec-to-list (get tref "dV")) tol)))
-    (print (cat "  [OK] M10-3: Long-sequence B=2 H=4 S=512 D=32 O(S)-memory parity: O=" (str do-d)
-                " dQ=" (str dq-d) " dK=" (str dk-d) " dV=" (str dv-d)))
-    t))
+         (_len0 (assert-eq "long-seq O len" n-qkv (length (car rt-res))))
+         (_fin0 (assert-true "long-seq O finite" (all-finite-list-p (car rt-res))))
+         (_fin1 (assert-true "long-seq dQ finite" (all-finite-list-p (car (cdr rt-res)))))
+         (_fin2 (assert-true "long-seq dK finite" (all-finite-list-p (car (cdr (cdr rt-res))))))
+         (_fin3 (assert-true "long-seq dV finite" (all-finite-list-p (car (cdr (cdr (cdr rt-res))))))))
+    (if (null py-bin)
+      (progn
+        (print "  [OK] M10-3: Long-sequence B=2 H=4 S=512 D=32 O(S)-memory fwd+bwd daemon execution finite")
+        (print "[SKIP] M10-3 PyTorch long-seq reference cross-check: python3 with torch not found")
+        t)
+      (let* ((tref (run-torch-ref! py-bin script-path b total-l h d s scale 0 t
+                                   q-xs k-xs v-xs offs-xs nil 0 do-xs t))
+             (tol 2.0e-5)
+             (do-d (assert-close-list "long-seq O vs torch" (car rt-res) (vec-to-list (get tref "O")) tol))
+             (dq-d (assert-close-list "long-seq dQ vs torch" (car (cdr rt-res)) (vec-to-list (get tref "dQ")) tol))
+             (dk-d (assert-close-list "long-seq dK vs torch" (car (cdr (cdr rt-res))) (vec-to-list (get tref "dK")) tol))
+             (dv-d (assert-close-list "long-seq dV vs torch" (car (cdr (cdr (cdr rt-res)))) (vec-to-list (get tref "dV")) tol)))
+        (print (cat "  [OK] M10-3: Long-sequence B=2 H=4 S=512 D=32 O(S)-memory parity: O=" (str do-d)
+                    " dQ=" (str dq-d) " dK=" (str dk-d) " dV=" (str dv-d)))
+        t))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Alien-S-GPU PTX Verification (gpu_verify, simt_sim == ptx_interp, ptxas 0-spill)
@@ -532,7 +556,46 @@
            ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
            (t nil)))))))
 
-;; Assembles ptx-str with ptxas --gpu-name=<gpu-name> --verbose and asserts 0 register spills.
+;; Returns t iff ASCII byte b is a decimal digit '0'..'9'.
+(def ascii-digit-p (b)
+  (and (fx>= b 48) (fx<= b 57)))
+
+;; Walks backward over ASCII space/tab from idx, returning index of last non-ws byte or -1.
+(def skip-ws-back (s idx)
+  (if (fx< idx 0)
+    -1
+    (let ((b (byte s idx)))
+      (if (or (fx= b 32) (fx= b 9))
+        (skip-ws-back s (fx- idx 1))
+        idx))))
+
+;; Walks backward from idx over contiguous decimal digits, returning the first index of the digit token.
+(def digit-run-start (s idx)
+  (if (and (fx>= idx 0) (ascii-digit-p (byte s idx)))
+    (digit-run-start s (fx- idx 1))
+    (fx+ idx 1)))
+
+;; Verifies every occurrence of needle in out is immediately preceded by exact word-bounded count "0".
+(def check-zero-spill-needle-loop (out needle from)
+  (let ((pos (string-find out needle from)))
+    (if (fx< pos 0)
+      t
+      (let* ((end-ws (skip-ws-back out (fx- pos 1)))
+             (start-dig (digit-run-start out end-ws))
+             (tok (if (and (fx>= end-ws 0) (fx<= start-dig end-ws))
+                    (sub out start-dig (fx+ end-ws 1))
+                    ""))
+             (before-ok (or (fx<= start-dig 0) (not (ascii-digit-p (byte out (fx- start-dig 1)))))))
+        (if (and before-ok (equal tok "0"))
+          (check-zero-spill-needle-loop out needle (fx+ pos (len needle)))
+          nil)))))
+
+;; Returns t iff ptxas --verbose output reports strictly 0 bytes spill stores and 0 bytes spill loads everywhere.
+(def ptxas-output-zero-spill-p (out)
+  (and (check-zero-spill-needle-loop out "bytes spill stores" 0)
+       (check-zero-spill-needle-loop out "bytes spill loads" 0)))
+
+;; Assembles ptx-str with ptxas --gpu-name=<gpu-name> --verbose and asserts exact 0 register spills.
 (def run-ptxas-check! (ptxas-bin gpu-name tmpdir tag ptx-str) (!fs !exec)
   (let* ((ptx-path (sh/path-join tmpdir (cat tag "_" gpu-name ".ptx")))
          (cubin-path (sh/path-join tmpdir (cat tag "_" gpu-name ".cubin")))
@@ -543,12 +606,8 @@
     (cond
       ((not (fx= rc 0))
        (error (cat "ptxas FAILED for " tag " (" gpu-name "): " out)))
-      ((or (strx/contains out "bytes spill stores")
-           (strx/contains out "bytes spill loads"))
-       (if (and (strx/contains out "0 bytes spill stores")
-                (strx/contains out "0 bytes spill loads"))
-         t
-         (error (cat "ptxas SPILL DETECTED for " tag " (" gpu-name "):\n" out))))
+      ((not (ptxas-output-zero-spill-p out))
+       (error (cat "ptxas SPILL DETECTED for " tag " (" gpu-name "):\n" out)))
       (t t))))
 
 ;; Verifies kernel-jagged-flash-hstu-f32 via gpu_verify, simt_sim == ptx_interp, and ptxas sm_80/sm_90.
@@ -757,71 +816,98 @@
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Resolves the alien_ml_rt daemon path from ALIEN_ML_RT_BIN or build/alien_ml_rt.
-(def resolve-rt-bin () (!io !fs-ro !exec)
+;; Resolves the alien_ml_rt daemon path from ALIEN_ML_RT_BIN, ./build/alien_ml_rt, or builds into tmpdir.
+(def resolve-rt-bin! (tmpdir) (!io !fs !fs-ro !exec !try)
   (let ((env-b (sh/getenv "ALIEN_ML_RT_BIN")))
-    (if (and (stringp env-b) (fx> (len env-b) 0))
-      env-b
-      "./build/alien_ml_rt")))
+    (cond
+      ((and (stringp env-b) (fx> (len env-b) 0) (sh/exec-p env-b)) env-b)
+      ((sh/exec-p "./build/alien_ml_rt") "./build/alien_ml_rt")
+      (t
+       (let* ((cc (let ((g (sh/sys-which "gcc"))) (if (null g) (sh/sys-which "clang") g)))
+              (_ok (if (null cc) (error "resolve-rt-bin!: no C compiler found to build alien_ml_rt") t))
+              (out-bin (sh/path-join tmpdir "alien_ml_rt"))
+              (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                     "ext/ml/alien_ml_rt.c" "-o" out-bin "-pthread" "-ldl" "-lm") "")))
+         (if (fx= (at rc 0) 0)
+           out-bin
+           (error (cat "resolve-rt-bin!: failed building alien_ml_rt: " (at rc 2)))))))))
 
 ;; Runs all M10 Jagged Flash-HSTU purity, parity, autograd, long-seq, PTX, and benchmark gates.
 (def main () (!io !fs !fs-ro !net !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "m10-flash-hstu"))
-         (rt-bin (resolve-rt-bin))
-         (py-bin (find-torch-python!))
-         (ref-py (write-torch-ref-script! (sh/path-join tmpdir "torch_hstu_ref.py")))
-         (bench-py (write-torch-bench-script! (sh/path-join tmpdir "torch_hstu_bench.py"))))
-    (print (cat "=== M10 Jagged Flash-HSTU Suite (daemon=" rt-bin ", python=" py-bin ") ==="))
-    (let ((res (xa-try
-                 (lambda ()
-                   ;; 1. Purity gate
-                   (test-caps-none-purity! tmpdir)
-                   ;; 2 & 3 & 5. Daemon parity, autograd, long-seq, benchmark
-                   (let ((sess (assert-ok "rt-start" (rt/rt-start rt-bin "cpu"))))
-                     (let ((inner (xa-try
-                                    (lambda ()
-                                      (print "M10-2: Jagged Flash-HSTU forward & backward parity vs PyTorch 2.5.1 + pure ref...")
-                                      ;; Jagged variable-length batch with empty seq L=0, L=1, L=7, L=64 (causal, no bias, norm_mode=0)
-                                      (check-hstu-case! sess py-bin ref-py "jagged(0,1,7,64) causal no-bias norm0"
-                                                        '(0 0 1 8 72) 2 13 64 0.25 0 t 0 101 t)
-                                      ;; Non-causal, broadcast bias [1, 2*max_S-1], norm_mode=1, D=32
-                                      (check-hstu-case! sess py-bin ref-py "jagged(0,1,7,35) noncausal bias[1] norm1"
-                                                        '(0 0 1 8 43) 3 32 40 0.176776695 1 nil 1 201 nil)
-                                      ;; Causal, per-head bias [H, 2*max_S-1], norm_mode=2, L=128
-                                      (check-hstu-case! sess py-bin ref-py "jagged(1,7,128) causal bias[H] norm2"
-                                                        '(0 1 8 136) 2 32 128 0.125 2 t 2 301 nil)
-                                      ;; Empty batch / total_L=0 edge case
-                                      (check-hstu-case! sess py-bin ref-py "empty-seqs(0,0) causal no-bias norm0"
-                                                        '(0 0 0) 2 16 8 0.5 0 t 0 401 t)
-                                      ;; Non-multiple-of-16 D=19, per-head bias, non-causal, norm_mode=0
-                                      (check-hstu-case! sess py-bin ref-py "jagged(3,17,33) noncausal bias[H] norm0 D=19"
-                                                        '(0 3 20 53) 2 19 33 0.22 0 nil 2 501 t)
-                                      ;; Finite-difference VJP check
-                                      (check-finite-diff! sess)
-                                      ;; Fused recsys/hstu-layer-fwd vs flash_hstu/hstu-flash-layer-fwd
-                                      (check-hstu-layer-parity! sess)
-                                      ;; 3. Long-sequence O(S)-memory test (B=2, H=4, S=512, D=32)
-                                      (print "M10-3: Long-sequence O(S)-memory parity (B=2, H=4, S=512, D=32)...")
-                                      (test-long-seq! sess py-bin ref-py)
-                                      ;; 5. CPU benchmark (skip heavy iters if running under ASan)
-                                      (print "M10-5: CPU benchmark (Fused PLAN_RUN vs PyTorch 2.5.1 CPU)...")
-                                      (if (strx/contains rt-bin "asan")
-                                        (bench-one-shape! sess py-bin bench-py 2 4 64 32 1 3)
-                                        (progn
-                                          (bench-one-shape! sess py-bin bench-py 4 4 64 32 5 30)
-                                          (bench-one-shape! sess py-bin bench-py 4 4 256 32 3 15)))
-                                      t))))
-                       (rt/rt-stop sess)
-                       (if (and (vecp inner) (eq (at inner 0) 'ok))
-                         t
-                         (error (cat "M10 daemon tests failed: " (format-sexp inner))))))
-                   ;; 4. Alien-S-GPU PTX kernel verification
-                   (print "M10-4: Alien-S-GPU PTX kernel verification...")
-                   (test-gpu-ptx-kernel! tmpdir)
-                   t))))
-      (sh/rm-rf tmpdir)
-      (if (and (vecp res) (eq (at res 0) 'ok))
-        (progn
-          (print "=== M10 Jagged Flash-HSTU Suite: ALL PASSED ===")
-          0)
-        (error (cat "M10 SUITE FAILED: " (format-sexp res)))))))
+         (res (xa-try
+                (lambda ()
+                  (let* ((rt-bin (resolve-rt-bin! tmpdir))
+                         (py-bin (find-torch-python!))
+                         (ref-py (if (null py-bin)
+                                   ""
+                                   (write-torch-ref-script! (sh/path-join tmpdir "torch_hstu_ref.py"))))
+                         (bench-py (if (null py-bin)
+                                     ""
+                                     (write-torch-bench-script! (sh/path-join tmpdir "torch_hstu_bench.py")))))
+                    (print (cat "=== M10 Jagged Flash-HSTU Suite (daemon=" rt-bin ", python="
+                                (if (null py-bin) "<absent>" py-bin) ") ==="))
+                    ;; 0. Verify word-boundary spill detector rejects non-zero spills ending in 0
+                    (assert-true "spill detector accepts 0"
+                      (ptxas-output-zero-spill-p "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+                    (assert-true "spill detector rejects 120"
+                      (not (ptxas-output-zero-spill-p "    0 bytes stack frame, 120 bytes spill stores, 0 bytes spill loads")))
+                    (assert-true "spill detector rejects 10 loads"
+                      (not (ptxas-output-zero-spill-p "    0 bytes stack frame, 0 bytes spill stores, 10 bytes spill loads")))
+                    ;; 1. Purity gate
+                    (test-caps-none-purity! tmpdir)
+                    ;; 2 & 3 & 5. Daemon parity, autograd, long-seq, benchmark
+                    (let ((sess (assert-ok "rt-start" (rt/rt-start rt-bin "cpu"))))
+                      (let ((inner (xa-try
+                                     (lambda ()
+                                       (if (null py-bin)
+                                         (print "[SKIP] M10-2 PyTorch reference cross-check: python3 with torch not found")
+                                         nil)
+                                       (print "M10-2: Jagged Flash-HSTU forward & backward parity...")
+                                       ;; Jagged variable-length batch with empty seq L=0, L=1, L=7, L=64 (causal, no bias, norm_mode=0)
+                                       (check-hstu-case! sess py-bin ref-py "jagged(0,1,7,64) causal no-bias norm0"
+                                                         '(0 0 1 8 72) 2 13 64 0.25 0 t 0 101 t)
+                                       ;; Non-causal, broadcast bias [1, 2*max_S-1], norm_mode=1, D=32
+                                       (check-hstu-case! sess py-bin ref-py "jagged(0,1,7,35) noncausal bias[1] norm1"
+                                                         '(0 0 1 8 43) 3 32 40 0.176776695 1 nil 1 201 nil)
+                                       ;; Causal, per-head bias [H, 2*max_S-1], norm_mode=2, L=128
+                                       (check-hstu-case! sess py-bin ref-py "jagged(1,7,128) causal bias[H] norm2"
+                                                         '(0 1 8 136) 2 32 128 0.125 2 t 2 301 nil)
+                                       ;; Empty batch / total_L=0 edge case
+                                       (check-hstu-case! sess py-bin ref-py "empty-seqs(0,0) causal no-bias norm0"
+                                                         '(0 0 0) 2 16 8 0.5 0 t 0 401 t)
+                                       ;; Non-multiple-of-16 D=19, per-head bias, non-causal, norm_mode=0
+                                       (check-hstu-case! sess py-bin ref-py "jagged(3,17,33) noncausal bias[H] norm0 D=19"
+                                                         '(0 3 20 53) 2 19 33 0.22 0 nil 2 501 t)
+                                       ;; Finite-difference VJP check
+                                       (check-finite-diff! sess)
+                                       ;; Portable recsys/hstu-layer-fwd vs fused flash_hstu/hstu-flash-layer-fwd
+                                       (check-hstu-layer-parity! sess)
+                                       ;; 3. Long-sequence O(S)-memory test (B=2, H=4, S=512, D=32)
+                                       (print "M10-3: Long-sequence O(S)-memory parity (B=2, H=4, S=512, D=32)...")
+                                       (test-long-seq! sess py-bin ref-py)
+                                       ;; 5. CPU benchmark (skip cleanly when PyTorch is absent)
+                                       (if (null py-bin)
+                                         (print "[SKIP] M10-5 PyTorch CPU benchmark: python3 with torch not found")
+                                         (progn
+                                           (print "M10-5: CPU benchmark (Fused PLAN_RUN vs PyTorch 2.5.1 CPU)...")
+                                           (if (strx/contains rt-bin "asan")
+                                             (bench-one-shape! sess py-bin bench-py 2 4 64 32 1 3)
+                                             (progn
+                                               (bench-one-shape! sess py-bin bench-py 4 4 64 32 5 30)
+                                               (bench-one-shape! sess py-bin bench-py 4 4 256 32 3 15)))))
+                                       t))))
+                        (rt/rt-stop sess)
+                        (if (and (vecp inner) (eq (at inner 0) 'ok))
+                          t
+                          (error (cat "M10 daemon tests failed: " (format-sexp inner))))))
+                    ;; 4. Alien-S-GPU PTX kernel verification
+                    (print "M10-4: Alien-S-GPU PTX kernel verification...")
+                    (test-gpu-ptx-kernel! tmpdir)
+                    t)))))
+    (sh/rm-rf tmpdir)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (progn
+        (print "=== M10 Jagged Flash-HSTU Suite: ALL PASSED ===")
+        0)
+      (error (cat "M10 SUITE FAILED: " (format-sexp res))))))

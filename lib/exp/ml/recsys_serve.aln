@@ -82,18 +82,26 @@
   (def- int-in-range-p ((v any) (lo i64) (hi i64)) -> bool
     (and (exact-int-p v) (>= v lo) (<= v hi)))
 
-  ;; Converts an exact integer or finite f64 JSON number into (ok . f64) or (err . msg).
+  ;; Returns t iff x is finite and within IEEE-754 f32 finite range [-FLT_MAX, +FLT_MAX].
+  (def- f32-finite-range-p ((x f64)) -> bool
+    (and (num/f64-finite-p x)
+         (num/f64-le (num/f64-abs x) 3.4028234663852886e38)))
+
+  ;; Converts an exact integer or finite f64 JSON number into (ok . f64) within finite f32 range, or (err . msg).
   (def- parse-finite-f64 ((v any) (ctx str)) -> (pair sym any)
     (cond
       ((f64p v)
-       (if (num/f64-finite-p v)
+       (if (f32-finite-range-p v)
          (cons 'ok v)
-         (cons 'err (cat ctx ": non-finite float value"))))
+         (cons 'err (cat ctx ": float value exceeds finite f32 range"))))
       ((exact-int-p v)
-       (let ((fv (f64 v)))
-         (if (num/f64-finite-p fv)
-           (cons 'ok fv)
-           (cons 'err (cat ctx ": integer overflows finite f64 range")))))
+       (if (or (< v -340282346638528859811704183484516925440)
+               (> v 340282346638528859811704183484516925440))
+         (cons 'err (cat ctx ": integer value exceeds finite f32 range"))
+         (let ((fv (f64 v)))
+           (if (f32-finite-range-p fv)
+             (cons 'ok fv)
+             (cons 'err (cat ctx ": integer value exceeds finite f32 range"))))))
       (t (cons 'err (cat ctx ": expected finite number")))))
 
   ;; Returns the last element of a non-empty list of i64.
@@ -867,18 +875,30 @@
           (cons 'err "safetensors: header length exceeds 4 GiB limit")
           (cons 'ok (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24)))))))))
 
-  ;; Parses a JSON array of non-negative integers into (ok . (list i64)) or (err . msg).
+  ;; Parses a JSON array of non-negative integers (< 2^50) into (ok . (list i64)) or (err . msg).
   (def- parse-shape-vec-loop ((v (vec any)) (i i64) (n i64) (acc (list i64))) -> (pair sym any)
     (if (fx>= i n)
       (cons 'ok (reverse acc))
       (let ((el (at v i)))
-        (if (int-in-range-p el 0 1152921504606846975)
+        (if (int-in-range-p el 0 1125899906842623)
           (parse-shape-vec-loop v (fx+ i 1) n (cons el acc))
           (cons 'err "safetensors: invalid shape dimension")))))
 
-  ;; Computes element count of a tensor shape list.
-  (def- shape-numel-loop ((dims (list i64)) (acc i64)) -> i64
-    (if (null dims) acc (shape-numel-loop (cdr dims) (fx* acc (car dims)))))
+  ;; Computes tensor shape element count using checked BigInt arithmetic, bounding positive product to < 2^50.
+  (def- shape-numel-checked ((dims (list i64)) (pos-prod any) (has-zero bool)) -> (pair sym any)
+    (if (null dims)
+      (cons 'ok (if has-zero 0 pos-prod))
+      (let ((d (car dims)))
+        (cond
+          ((or (fx< d 0) (fx> d 1125899906842623))
+           (cons 'err "safetensors: invalid shape dimension"))
+          ((fx= d 0)
+           (shape-numel-checked (cdr dims) pos-prod t))
+          (t
+           (let ((next (* pos-prod d)))
+             (if (> next 1125899906842623)
+               (cons 'err "safetensors: tensor shape element count overflow")
+               (shape-numel-checked (cdr dims) next has-zero))))))))
 
   ;; Unpacks n little-endian IEEE-754 f32 values from byte string bs into a list of f64.
   (def- unpack-f32-list-loop ((bs str) (i i64) (acc (list f64))) -> (list f64)
@@ -927,16 +947,19 @@
                         (cons 'err (cat "safetensors: byte offsets exceed file size for " k)))
                        (t
                         (let* ((sh (cdr rsh))
-                               (numel (shape-numel-loop sh 1))
-                               (nbytes (- s1 s0)))
-                          (if (not (fx= nbytes (fx* numel 4)))
-                            (cons 'err (cat "safetensors: byte size mismatch for " k))
-                            (let* ((slice (sub w-bytes (fx+ data-base s0) (fx+ data-base s1)))
-                                   (vals (unpack-f32-list-loop slice (fx- numel 1) nil))
-                                   (t-val (ten/tensor-from-f32-list sh vals)))
-                              (decode-st-entries-loop hdr (cdr ks) w-bytes data-base total-len
-                                                      (put t-acc k t-val)
-                                                      (put r-acc k slice)))))))))))))))))
+                               (rnum (shape-numel-checked sh 1 nil)))
+                          (if (eq (car rnum) 'err)
+                            rnum
+                            (let* ((numel (cdr rnum))
+                                   (nbytes (- s1 s0)))
+                              (if (not (= nbytes (* numel 4)))
+                                (cons 'err (cat "safetensors: byte size mismatch for " k))
+                                (let* ((slice (sub w-bytes (fx+ data-base s0) (fx+ data-base s1)))
+                                       (vals (unpack-f32-list-loop slice (fx- numel 1) nil))
+                                       (t-val (ten/tensor-from-f32-list sh vals)))
+                                  (decode-st-entries-loop hdr (cdr ks) w-bytes data-base total-len
+                                                          (put t-acc k t-val)
+                                                          (put r-acc k slice)))))))))))))))))))
 
   ;; Purely verifies SHA-256 manifest.json + decodes weights.safetensors bytes into (ok . (ver cfg tree raw-bytes)).
   (def decode-infer-bundle-bytes ((manifest-str str) (weights-bytes str)) -> (pair sym any)
@@ -956,8 +979,8 @@
                  (cons 'err (cat "load-infer-bundle: unsupported bundle format: " (str fmt))))
                 ((not (equal arch "DLRM"))
                  (cons 'err (cat "load-infer-bundle: unsupported arch (expected DLRM): " (str arch))))
-                ((or (not (exact-int-p ver)) (< ver 0))
-                 (cons 'err "load-infer-bundle: manifest missing non-negative integer 'version'"))
+                ((not (int-in-range-p ver 0 1152921504606846975))
+                 (cons 'err "load-infer-bundle: manifest 'version' must be a non-negative 61-bit integer"))
                 ((not (stringp exp-sha))
                  (cons 'err "load-infer-bundle: manifest missing string 'weights_sha256'"))
                 ((not (equal (strx/bytes-to-hex (sha256 weights-bytes)) exp-sha))

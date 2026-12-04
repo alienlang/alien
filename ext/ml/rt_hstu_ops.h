@@ -446,7 +446,7 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
                 _mm512_store_ps(sw_row + 16, _mm512_setzero_ps());
                 continue;
             }
-            int64_t bias_base = qi - k0 + (max_S - 1);
+            int64_t bias_base = bias_row ? (qi - k0 + (max_S - 1)) : 0;
             /* Chunk 0: j in [0, 16) */
             {
                 __m512 s = _mm512_mul_ps(_mm512_load_ps(sw_row), vscale);
@@ -498,7 +498,7 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
                 if (cmax < j_valid) j_valid = (cmax > 0) ? (int)cmax : 0;
             }
             float *sw_row = SW_tile + r * HSTU_BC;
-            int64_t bias_base = qi - k0 + (max_S - 1);
+            int64_t bias_base = bias_row ? (qi - k0 + (max_S - 1)) : 0;
             for (int j = 0; j < j_valid; ++j) {
                 float s = sw_row[j] * scale;
                 if (bias_row) s += bias_row[bias_base - j];
@@ -527,7 +527,7 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
     float *dQb = dQ + (start_b * H + h) * D;
     float *dKb = dK + (start_b * H + h) * D;
     float *dVb = dV + (start_b * H + h) * D;
-    int64_t bias_len = 2 * max_S - 1;
+    int64_t bias_len = rel_bias ? (2 * max_S - 1) : 0;
     const float *bias_row = rel_bias ? (rel_bias + ((bias_H == 1) ? 0 : h) * bias_len) : NULL;
     float *dbias_row = dbias_local ? (dbias_local + ((bias_H == 1) ? 0 : h) * bias_len) : NULL;
 
@@ -582,7 +582,7 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
                     _mm512_store_ps(ds_row + 16, _mm512_setzero_ps());
                     continue;
                 }
-                int64_t bias_base = qi - k0 + (max_S - 1);
+                int64_t bias_base = bias_row ? (qi - k0 + (max_S - 1)) : 0;
                 /* Chunk 0: j in [0, 16) */
                 {
                     __m512 s = _mm512_mul_ps(_mm512_load_ps(s_row), vscale);
@@ -679,7 +679,7 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
                 const float *dw_row = dW_tile + r * HSTU_BC;
                 float *w_row  = W_tile + r * HSTU_BC;
                 float *ds_row = dS_tile + r * HSTU_BC;
-                int64_t bias_base = qi - k0 + (max_S - 1);
+                int64_t bias_base = bias_row ? (qi - k0 + (max_S - 1)) : 0;
                 for (int j = 0; j < j_valid; ++j) {
                     float s = s_row[j] * scale;
                     if (bias_row) s += bias_row[bias_base - j];
@@ -844,7 +844,8 @@ static bool rt_hstu_validate(const RtState *st,
         (dO_opt && dO_opt->numel != n_qkv)) {
         return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "HSTU_ATTN Q/K/V/dO numel mismatch");
     }
-    if (offs->numel != B + 1) {
+    int64_t b_plus_1 = 0;
+    if (__builtin_add_overflow(B, (int64_t)1, &b_plus_1) || offs->numel != b_plus_1) {
         return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "HSTU_ATTN seq_offsets length must be B+1");
     }
     int64_t bias_numel = 0;
@@ -867,12 +868,15 @@ static bool rt_hstu_validate(const RtState *st,
     }
 
     int64_t *off_arr = offs_buf;
-    if (B + 1 > 256) {
-        off_arr = (int64_t *)malloc((size_t)(B + 1) * sizeof(int64_t));
+    if (b_plus_1 > 256) {
+        if ((uint64_t)b_plus_1 > SIZE_MAX / sizeof(int64_t)) {
+            return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "OOM allocating offsets buffer");
+        }
+        off_arr = (int64_t *)malloc((size_t)b_plus_1 * sizeof(int64_t));
         if (!off_arr) return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "OOM allocating offsets buffer");
         *out_offs_heap = off_arr;
     }
-    for (int64_t i = 0; i <= B; ++i) off_arr[i] = hstu_read_off(offs, i);
+    for (int64_t i = 0; i < b_plus_1; ++i) off_arr[i] = hstu_read_off(offs, i);
     if (off_arr[0] != 0 || off_arr[B] != total_L) {
         if (*out_offs_heap) { free(*out_offs_heap); *out_offs_heap = NULL; }
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG",
@@ -891,7 +895,7 @@ static bool rt_hstu_validate(const RtState *st,
             return rt_op_err(errcode, errbuf, errsz, "BAD_ARG",
                              "HSTU_ATTN sequence length exceeds max_S for rel_bias");
         }
-        pairs += causal ? (0.5 * (double)L_b * (double)(L_b + 1)) : ((double)L_b * (double)L_b);
+        pairs += causal ? (0.5 * (double)L_b * ((double)L_b + 1.0)) : ((double)L_b * (double)L_b);
     }
     *out_nqkv = n_qkv;
     *out_bias_numel = bias_numel;
@@ -939,7 +943,7 @@ static bool rt_op_hstu_attn_fwd(RtState *st,
     int64_t n_tasks = 0;
     for (int64_t b = 0; b < B; ++b) {
         int64_t L_b = off_arr[b + 1] - off_arr[b];
-        if (L_b > 0) n_tasks += ((L_b + HSTU_BR - 1) / HSTU_BR) * H;
+        if (L_b > 0) n_tasks += (((L_b - 1) / HSTU_BR) + 1) * H;
     }
 
     if (est_flops >= 131072.0 && n_tasks > 1) {
@@ -1043,15 +1047,20 @@ static bool rt_op_hstu_attn_bwd(RtState *st,
     float *d_rel_bias = rel_bias ? (outp + 3 * n_qkv) : NULL;
     float fscale = (float)scale;
 
-    int64_t total_bh = B * H;
+    int64_t total_bh = 0;
+    bool bh_ok = !__builtin_mul_overflow(B, H, &total_bh);
     double est_flops = 10.0 * total_pairs * (double)H * (double)D;
-    if (est_flops >= 131072.0 && total_bh > 1) {
+    if (bh_ok && est_flops >= 131072.0 && total_bh > 1) {
         int max_t = (total_bh < RT_POOL_MAX_THREADS) ? (int)total_bh : RT_POOL_MAX_THREADS;
         float *tls_dbias = NULL;
         bool can_par = true;
         if (d_rel_bias && bias_numel > 0) {
-            tls_dbias = (float *)calloc((size_t)max_t * (size_t)bias_numel, sizeof(float));
-            if (!tls_dbias) can_par = false;
+            if ((uint64_t)bias_numel > SIZE_MAX / (uint64_t)max_t) {
+                can_par = false;
+            } else {
+                tls_dbias = (float *)calloc((size_t)max_t * (size_t)bias_numel, sizeof(float));
+                if (!tls_dbias) can_par = false;
+            }
         }
         if (can_par) {
             RtHstuBwdPoolCtx ctx;

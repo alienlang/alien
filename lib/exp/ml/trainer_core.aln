@@ -146,6 +146,10 @@
   (def- exact-int-p ((v any)) -> bool
     (and (numberp v) (not (f64p v))))
 
+  ;; Returns t iff v is an exact integer within the non-negative 61-bit fixnum range [0, 2^60 - 1].
+  (def- fixnum-nonneg-p ((v any)) -> bool
+    (and (exact-int-p v) (>= v 0) (<= v 1152921504606846975)))
+
   ;; Converts an exact integer or finite f64 value to f64, or returns nil.
   (def- as-finite-f64 ((v any)) -> (? f64)
     (cond
@@ -433,8 +437,8 @@
                   (ms-raw (get obj "step_ms"))
                   (sps-raw (get obj "samples_per_sec")))
               (cond
-                ((not (exact-int-p step))
-                 (cons 'err "train-metric-from-json: step must be an exact integer"))
+                ((not (fixnum-nonneg-p step))
+                 (cons 'err "train-metric-from-json: step must be a non-negative 61-bit integer"))
                 ((not (sjson/json-bool-p sk-raw))
                  (cons 'err "train-metric-from-json: skipped must be a JSON boolean"))
                 (t
@@ -531,35 +535,39 @@
                       (t -1)))
                   (sgs (if (has obj "scaler_good_steps") (get obj "scaler_good_steps") 0)))
               (cond
-                ((or (not (exact-int-p fv)) (not (fx= fv 1)))
+                ((not (and (exact-int-p fv) (= fv 1)))
                  (cons 'err "ckpt-manifest-from-json: unsupported or missing format_version"))
-                ((or (not (exact-int-p step)) (fx< step 0)
-                     (not (exact-int-p epoch)) (fx< epoch 0)
-                     (not (exact-int-p sidx)) (fx< sidx 0)
-                     (not (exact-int-p rc)) (fx< rc 0)
-                     (not (exact-int-p ost)) (fx< ost 0)
-                     (not (exact-int-p sgs)) (fx< sgs 0))
-                 (cons 'err "ckpt-manifest-from-json: integer progress fields must be non-negative integers"))
+                ((or (not (fixnum-nonneg-p step))
+                     (not (fixnum-nonneg-p epoch))
+                     (not (fixnum-nonneg-p sidx))
+                     (not (fixnum-nonneg-p rc))
+                     (not (fixnum-nonneg-p ost))
+                     (not (fixnum-nonneg-p sgs)))
+                 (cons 'err "ckpt-manifest-from-json: integer progress fields must be non-negative 61-bit integers"))
                 ((not (mapp sha-raw))
                  (cons 'err "ckpt-manifest-from-json: sha256_map must be a JSON object"))
                 (t
                  (let ((lr (as-finite-f64 lr-raw))
                        (ls (as-finite-f64 ls-raw))
                        (bel (if (sjson/json-null-p bel-raw) (num/f64-inf) (as-finite-f64 bel-raw))))
-                   (if (or (null lr) (null ls) (null bel))
-                     (cons 'err "ckpt-manifest-from-json: invalid float fields in manifest")
-                     (let ((sfr (json-vec-to-str-list sf-raw "shard_files")))
-                       (if (not (eq (car sfr) 'ok))
-                         sfr
-                         (let ((osfr (json-vec-to-str-list osf-raw "opt_shard_files")))
-                           (if (not (eq (car osfr) 'ok))
-                             osfr
-                             (let ((shmr (validate-str-map-loop sha-raw (map-keys sha-raw) (map))))
-                               (if (not (eq (car shmr) 'ok))
-                                 shmr
-                                 (cons 'ok (make-ckptmanifest step epoch sidx rc lr ls bel
-                                                              (cdr sfr) (cdr osfr) (cdr shmr)
-                                                              ost sgs fv))))))))))))))))))
+                   (cond
+                     ((or (null lr) (not (finite-nonneg-p lr)) (null bel))
+                      (cons 'err "ckpt-manifest-from-json: invalid float fields in manifest"))
+                     ((or (null ls) (not (finite-pos-p ls)))
+                      (cons 'err "ckpt-manifest-from-json: loss_scale must be finite and positive"))
+                     (t
+                      (let ((sfr (json-vec-to-str-list sf-raw "shard_files")))
+                        (if (not (eq (car sfr) 'ok))
+                          sfr
+                          (let ((osfr (json-vec-to-str-list osf-raw "opt_shard_files")))
+                            (if (not (eq (car osfr) 'ok))
+                              osfr
+                              (let ((shmr (validate-str-map-loop sha-raw (map-keys sha-raw) (map))))
+                                (if (not (eq (car shmr) 'ok))
+                                  shmr
+                                  (cons 'ok (make-ckptmanifest step epoch sidx rc lr ls bel
+                                                               (cdr sfr) (cdr osfr) (cdr shmr)
+                                                               ost sgs fv)))))))))))))))))))
 
   ;; Assigns sorted parameter keys round-robin into a map of bucket index to shard map.
   (def- shard-assign-loop ((ks (list str)) (params (map str ten/Tensor))

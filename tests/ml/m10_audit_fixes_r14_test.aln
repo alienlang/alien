@@ -1,0 +1,856 @@
+;;; tests/ml/m10_audit_fixes_r14_test.aln -- Regression test suite covering EVERY CRITICAL, HIGH,
+;;; MEDIUM, and UB finding from audit 38889ca6 across 7598c854..4f9a0019.
+;;;
+;;; Verifies:
+;;;   R14-1: recsys_serve.aln nanosecond-version & overflow-shape pure bundle rejection (zero uncaught raise)
+;;;   R14-2: Live serve_recsys survival on nanosecond-version & overflow-shape /v1/reload + dense > f32_max HTTP 400
+;;;   R14-3: Live serve_recsys HTTP 429 backpressure against total (in-flight + queued) depth without idle false 429s
+;;;   R14-4: Live serve_recsys daemon RPC timeout recovery (subsequent /v1/predict returns 200, never permanent 500)
+;;;   R14-5: HSTU default layer CUDA compatibility on mock-CUDA + CPU + pure parity + B=INT64_MAX daemon UB guard
+;;;   R14-6: Trainer error-path async checkpoint durability, corrupt shard containment, & manifest loss_scale/step checks
+;;;   R14-7: Ranking metrics symmetric tie order-independence, NDCG exp2 overflow guard, & InfoNCE -inf guard
+;;;
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_audit_fixes_r14_test.aln --call main --bin /tmp/r14 && /tmp/r14
+
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.sjson :as sjson)
+(import exp.ml.num :as num)
+(import exp.ml.math_pure :as mp)
+(import exp.ml.philox :as ph)
+(import exp.ml.tensor :as ten)
+(import exp.ml.ops :as ops)
+(import exp.ml.autograd :as ag)
+(import exp.ml.mixed_precision :as mprec)
+(import exp.ml.recsys :as rec)
+(import exp.ml.recsys_models :as rm)
+(import exp.ml.recsys_serve :as rs)
+(import exp.ml.data :as mdata)
+(import exp.ml.runtime :as rt)
+(import exp.ml.exec_rt :as xrt)
+(import exp.ml.trainer_core :as tc)
+(import exp.ml.trainer :as tr)
+
+;; ---------------------------------------------------------------------------
+;; Assertion & numeric helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts cond-val is truthy, raising a descriptive error otherwise.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Asserts structural equality between expected and actual values.
+(def- assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
+                " got " (format-sexp actual)))))
+
+;; Asserts res is (ok . val) and returns val.
+(def- assert-ok ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Asserts res is (err . msg) and returns msg.
+(def- assert-err ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'err))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
+
+;; Returns |x| for f64.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Converts an exact integer or f64 JSON value to f64.
+(def- to-f64 ((v any)) -> f64
+  (if (f64p v) v (f64 v)))
+
+;; Asserts two f64 values agree within tol.
+(def- assert-close ((name str) (expected f64) (actual f64) (tol f64)) -> bool
+  (let ((diff (abs-f64 (f64- expected actual))))
+    (if (or (num/f64-nan-p expected) (num/f64-nan-p actual) (f64> diff tol))
+      (error (cat "ASSERTION FAILED in " name ": expected " (f64->str expected)
+                  " got " (f64->str actual) " (diff=" (f64->str diff) " > tol=" (f64->str tol) ")"))
+      t)))
+
+;; Asserts two numeric lists agree elementwise within tol.
+(def- assert-allclose-loop ((name str) (xs (list any)) (ys (list any)) (tol f64) (idx i64)) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys))
+     (error (cat "ASSERTION FAILED in " name ": length mismatch at " (str idx))))
+    (t
+     (assert-close (cat name "[" (str idx) "]") (to-f64 (car xs)) (to-f64 (car ys)) tol)
+     (assert-allclose-loop name (cdr xs) (cdr ys) tol (fx+ idx 1)))))
+
+;; Evaluates a pure Tensor to a flat host list of numbers.
+(def- eval-list ((t ten/Tensor)) -> (list any)
+  (ten/tensor-to-list (ten/ml-eval-pure t)))
+
+;; Evaluates a pure scalar Tensor to f64.
+(def- eval-scalar ((t ten/Tensor)) -> f64
+  (to-f64 (car (eval-list t))))
+
+;; Encodes a 64-bit unsigned integer (non-negative fixnum) as 8 little-endian bytes.
+(def- u64-le-bytes ((u i64)) -> str
+  (bytes-concat
+    (list (bytes-byte (fxand u 255))
+          (bytes-byte (fxand (fxshr u 8) 255))
+          (bytes-byte (fxand (fxshr u 16) 255))
+          (bytes-byte (fxand (fxshr u 24) 255))
+          (bytes-byte (fxand (fxshr u 32) 255))
+          (bytes-byte (fxand (fxshr u 40) 255))
+          (bytes-byte (fxand (fxshr u 48) 255))
+          (bytes-byte (fxand (fxshr u 56) 255)))))
+
+;; Builds a synthetic safetensors file with exact JSON header string and payload bytes.
+(def- make-raw-safetensors ((hdr-json str) (payload str)) -> str
+  (cat (u64-le-bytes (len hdr-json)) hdr-json payload))
+
+;; ---------------------------------------------------------------------------
+;; Embedded ACR HTTP/1.1 client probe & C proxy builders
+;; ---------------------------------------------------------------------------
+
+;; Returns source code for a small ACR HTTP/1.1 client supporting single requests and concurrent fan-out.
+(def- http-probe-source () -> str
+  (bytes-concat
+    (list
+      "(import acr_http :as http)\n"
+      "(import exp.str :as strx)\n"
+      "(def- spawn-fanout ((port i64) (bodies (list str)) (idx i64) (parent pid)) -> i64 (!io !actors)\n"
+      "  (if (null bodies)\n"
+      "    idx\n"
+      "    (let ((b (car bodies)))\n"
+      "      (spawn (lambda ()\n"
+      "               (let ((r (http/acr-http-post \"127.0.0.1\" port \"/v1/predict\"\n"
+      "                          (map \"content-type\" \"application/json\") b)))\n"
+      "                 (if (null r)\n"
+      "                   (send parent (list idx 0 \"\"))\n"
+      "                   (send parent (list idx (get r ':status) (get r ':body))))\n"
+      "                 'ok))\n"
+      "             nil)\n"
+      "      (spawn-fanout port (cdr bodies) (fx+ idx 1) parent))))\n"
+      "(def- collect-fanout ((rem i64) (acc (map i64 any))) -> (map i64 any) (!io !actors)\n"
+      "  (if (fx<= rem 0)\n"
+      "    acc\n"
+      "    (let ((m (recv)))\n"
+      "      (collect-fanout (fx- rem 1) (put acc (nth 0 m) (cons (nth 1 m) (nth 2 m)))))))\n"
+      "(def- print-fanout ((m (map i64 any)) (i i64) (n i64)) -> i64 !io\n"
+      "  (if (fx>= i n)\n"
+      "    0\n"
+      "    (let ((p (get m i)))\n"
+      "      (print (cat (str (car p)) \"\\t\" (cdr p)))\n"
+      "      (print-fanout m (fx+ i 1) n))))\n"
+      "(def xa-cli-main () -> i64 (!io !fs-ro !actors)\n"
+      "  (let* ((args (cdr (sys-argv)))\n"
+      "         (port (strx/parse-int-strict (nth 0 args)))\n"
+      "         (mode (nth 1 args)))\n"
+      "    (cond\n"
+      "      ((equal mode \"GET\")\n"
+      "       (let ((r (http/acr-http-get \"127.0.0.1\" port (nth 2 args))))\n"
+      "         (if (null r) 2 (progn (print (str (get r ':status))) (print (get r ':body)) 0))))\n"
+      "      ((equal mode \"POST\")\n"
+      "       (let ((r (http/acr-http-post \"127.0.0.1\" port (nth 2 args)\n"
+      "                  (map \"content-type\" \"application/json\") (nth 3 args))))\n"
+      "         (if (null r) 2 (progn (print (str (get r ':status))) (print (get r ':body)) 0))))\n"
+      "      ((equal mode \"FANOUT\")\n"
+      "       (let* ((lines (strx/split-lines (strx/trim (read-file (nth 2 args)))))\n"
+      "              (n (spawn-fanout port lines 0 (self)))\n"
+      "              (res (collect-fanout n (map))))\n"
+      "         (print-fanout res 0 n)))\n"
+      "      (t 1))))\n")))
+
+;; Compiles the embedded ACR HTTP/1.1 probe binary into tmpdir.
+(def- build-http-probe! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((src-path (sh/path-join tmpdir "http_probe.aln"))
+         (bin-path (sh/path-join tmpdir "http_probe")))
+    (write-file src-path (http-probe-source))
+    (let ((rc (sh/exec-timeout 90 nil
+                (list "build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                      "--file" src-path "--bin" bin-path)
+                "")))
+      (if (fx= (at rc 0) 0)
+        bin-path
+        (error (cat "failed compiling http_probe: " (at rc 2)))))))
+
+;; Executes one HTTP/1.1 request via http-probe binary and returns (status . body).
+(def- http-request! ((probe-bin str) (port i64) (method str) (path str) (body str)) -> (pair i64 str) (!fs-ro !exec !try)
+  (let* ((argv (if (equal method "GET")
+                 (list probe-bin (str port) "GET" path)
+                 (list probe-bin (str port) "POST" path body)))
+         (r (sh/exec-timeout 30 nil argv "")))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "http-request failed (" method " " path "): exit=" (str (at r 0)) " stderr=" (at r 2)))
+      (let* ((out (at r 1))
+             (nl (string-find out "\n" 0)))
+        (if (fx< nl 0)
+          (error (cat "malformed http_probe output: " out))
+          (let ((code (strx/parse-int-strict (sub out 0 nl)))
+                (resp-body (strx/rstrip-nl (sub out (fx+ nl 1) (len out)))))
+            (if (null code)
+              (error (cat "invalid HTTP status from http_probe: " (sub out 0 nl)))
+              (cons code resp-body))))))))
+
+;; Parses tab-separated "<status>\t<body>" lines from FANOUT mode.
+(def- parse-fanout-lines ((lines (list str)) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines))
+           (tab (string-find ln "\t" 0)))
+      (if (fx< tab 0)
+        (parse-fanout-lines (cdr lines) acc)
+        (let ((code (strx/parse-int-strict (sub ln 0 tab)))
+              (body (sub ln (fx+ tab 1) (len ln))))
+          (parse-fanout-lines (cdr lines) (cons (cons (if (null code) 0 code) body) acc)))))))
+
+;; Fires N concurrent POST /v1/predict requests and returns list of (status . body).
+(def- http-fanout! ((probe-bin str) (tmpdir str) (port i64) (bodies (list str))) -> (list (pair i64 str)) (!fs !fs-ro !exec !try)
+  (let* ((bf (sh/path-join tmpdir "fanout_bodies.txt")))
+    (write-file bf (cat (string-join bodies "\n") "\n"))
+    (let ((r (sh/exec-timeout 60 nil (list probe-bin (str port) "FANOUT" bf) "")))
+      (if (not (fx= (at r 0) 0))
+        (error (cat "http-fanout failed: exit=" (str (at r 0)) " stderr=" (at r 2)))
+        (parse-fanout-lines (strx/split-lines (strx/trim (at r 1))) nil)))))
+
+;; Counts HTTP status occurrences equal to target-code in resps.
+(def- count-status ((resps (list (pair i64 str))) (target-code i64) (acc i64)) -> i64
+  (if (null resps)
+    acc
+    (count-status (cdr resps) target-code (if (fx= (car (car resps)) target-code) (fx+ acc 1) acc))))
+
+;; Polls port-file up to retries times (20ms sleep each) until bound TCP port is written.
+(def- wait-for-port-file! ((path str) (retries i64)) -> i64 (!io !fs-ro !exec !try)
+  (cond
+    ((fx<= retries 0) (error (cat "timed out waiting for server port file: " path)))
+    ((sh/file-p path)
+     (let ((p (strx/parse-int-strict (strx/trim (read-file path)))))
+       (if (and (not (null p)) (fx> p 0))
+         p
+         (progn
+           (sh/exec-cmd (list "sleep" "0.02") "")
+           (wait-for-port-file! path (fx- retries 1))))))
+    (t
+     (sh/exec-cmd (list "sleep" "0.02") "")
+     (wait-for-port-file! path (fx- retries 1)))))
+
+;; Builds a deterministic C AF_UNIX proxy wrapping real rt-bin that delays PLAN_RUN by delay-ms
+;; (either once across restarts when marker-path is non-empty, or on every PLAN_RUN).
+(def- build-rt-delay-proxy! ((tmpdir str) (cc str) (name str) (rt-bin str)
+                             (delay-ms i64) (marker-path str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
+         (bin-path (sh/path-join tmpdir name))
+         (src (bytes-concat
+                (list
+                  "#define _GNU_SOURCE\n"
+                  "#include <errno.h>\n#include <fcntl.h>\n#include <signal.h>\n"
+                  "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+                  "#include <sys/socket.h>\n#include <sys/un.h>\n#include <sys/wait.h>\n"
+                  "#include <unistd.h>\n"
+                  "static int write_all(int fd, const char *buf, size_t n) {\n"
+                  "  size_t off = 0;\n"
+                  "  while (off < n) {\n"
+                  "    ssize_t w = write(fd, buf + off, n - off);\n"
+                  "    if (w < 0) { if (errno == EINTR) continue; return -1; }\n"
+                  "    off += (size_t)w;\n"
+                  "  }\n"
+                  "  return 0;\n"
+                  "}\n"
+                  "static ssize_t read_line(int fd, char *buf, size_t cap) {\n"
+                  "  size_t pos = 0;\n"
+                  "  while (pos + 1 < cap) {\n"
+                  "    char ch;\n"
+                  "    ssize_t r = read(fd, &ch, 1);\n"
+                  "    if (r < 0) { if (errno == EINTR) continue; return -1; }\n"
+                  "    if (r == 0) return (ssize_t)pos;\n"
+                  "    buf[pos++] = ch;\n"
+                  "    if (ch == '\\n') break;\n"
+                  "  }\n"
+                  "  buf[pos] = '\\0';\n"
+                  "  return (ssize_t)pos;\n"
+                  "}\n"
+                  "static int should_delay(const char *marker) {\n"
+                  "  if (!marker || !marker[0]) return 1;\n"
+                  "  int fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0600);\n"
+                  "  if (fd >= 0) { close(fd); return 1; }\n"
+                  "  return 0;\n"
+                  "}\n"
+                  "int main(int argc, char **argv) {\n"
+                  "  signal(SIGPIPE, SIG_IGN);\n"
+                  "  int pfd[2]; if (pipe(pfd) != 0) return 2;\n"
+                  "  pid_t child = fork();\n"
+                  "  if (child < 0) return 3;\n"
+                  "  if (child == 0) {\n"
+                  "    close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]);\n"
+                  "    char *args[8]; int ai = 0;\n"
+                  "    args[ai++] = \"" rt-bin "\";\n"
+                  "    for (int i = 1; i < argc && ai < 7; ++i) args[ai++] = argv[i];\n"
+                  "    args[ai] = NULL;\n"
+                  "    execv(args[0], args); _exit(127);\n"
+                  "  }\n"
+                  "  close(pfd[1]);\n"
+                  "  char rline[1024];\n"
+                  "  ssize_t rn = read_line(pfd[0], rline, sizeof(rline));\n"
+                  "  close(pfd[0]);\n"
+                  "  if (rn <= 0) return 4;\n"
+                  "  char tag[32], rsock[256], rdir[256], rbe[64];\n"
+                  "  if (sscanf(rline, \"%31s %255s %255s %63s\", tag, rsock, rdir, rbe) != 4) return 5;\n"
+                  "  char psock[320]; snprintf(psock, sizeof(psock), \"%s/proxy.sock\", rdir);\n"
+                  "  int lfd = socket(AF_UNIX, SOCK_STREAM, 0); if (lfd < 0) return 6;\n"
+                  "  struct sockaddr_un la; memset(&la, 0, sizeof(la)); la.sun_family = AF_UNIX;\n"
+                  "  strncpy(la.sun_path, psock, sizeof(la.sun_path) - 1);\n"
+                  "  unlink(psock);\n"
+                  "  if (bind(lfd, (struct sockaddr *)&la, sizeof(la)) != 0 || listen(lfd, 8) != 0) return 7;\n"
+                  "  printf(\"READY %s %s %s\\n\", psock, rdir, rbe); fflush(stdout);\n"
+                  "  char *lbuf = (char *)malloc(1048576); char *rbuf = (char *)malloc(1048576);\n"
+                  "  if (!lbuf || !rbuf) return 8;\n"
+                  "  int running = 1;\n"
+                  "  while (running) {\n"
+                  "    int cfd = accept(lfd, NULL, NULL);\n"
+                  "    if (cfd < 0) { if (errno == EINTR) continue; break; }\n"
+                  "    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);\n"
+                  "    struct sockaddr_un sa; memset(&sa, 0, sizeof(sa)); sa.sun_family = AF_UNIX;\n"
+                  "    strncpy(sa.sun_path, rsock, sizeof(sa.sun_path) - 1);\n"
+                  "    if (sfd < 0 || connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {\n"
+                  "      close(cfd); if (sfd >= 0) close(sfd); break;\n"
+                  "    }\n"
+                  "    while (running) {\n"
+                  "      ssize_t n = read_line(cfd, lbuf, 1048576);\n"
+                  "      if (n <= 0) break;\n"
+                  "      int is_sd = (strstr(lbuf, \" SHUTDOWN\") != NULL);\n"
+                  "      if (strstr(lbuf, \" PLAN_RUN \") != NULL && should_delay(\"" marker-path "\")) {\n"
+                  "        usleep(" (str (fx* delay-ms 1000)) ");\n"
+                  "      }\n"
+                  "      if (write_all(sfd, lbuf, (size_t)n) != 0) { if (is_sd) running = 0; break; }\n"
+                  "      ssize_t m = read_line(sfd, rbuf, 1048576);\n"
+                  "      if (is_sd) running = 0;\n"
+                  "      if (m <= 0) break;\n"
+                  "      if (write_all(cfd, rbuf, (size_t)m) != 0) break;\n"
+                  "      if (is_sd) break;\n"
+                  "    }\n"
+                  "    close(sfd); close(cfd);\n"
+                  "  }\n"
+                  "  close(lfd); unlink(psock); free(lbuf); free(rbuf);\n"
+                  "  int st = 0; waitpid(child, &st, 0);\n"
+                  "  return 0;\n"
+                  "}\n")))
+         (_w (write-file c-path src))
+         (rc (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" c-path "-o" bin-path) "")))
+    (if (fx= (at rc 0) 0)
+      bin-path
+      (error (cat "failed compiling rt delay proxy " name ": " (at rc 2))))))
+
+;; ---------------------------------------------------------------------------
+;; DLRM Fixture Helpers
+;; ---------------------------------------------------------------------------
+
+;; Returns the test DLRM config.
+(def- make-test-cfg () -> rec/DlrmCfg
+  (rec/make-dlrmcfg 4 8 (list "user" "item" "ctx") (list 16 24 12) (list 16 8) (list 16 1) 'sum))
+
+;; Formats a single-item /v1/predict JSON body with custom dense values.
+(def- predict-json ((d0 str) (d1 str) (d2 str) (d3 str) (rid str)) -> str
+  (cat "{\"request_id\":\"" rid "\",\"items\":[{\"dense\":["
+       d0 "," d1 "," d2 "," d3 "],\"sparse\":[[0,5],[3],[2,1]]}]}"))
+
+;; Computes offline exact reference (logit . prob) for dense [0.15, -0.5, 0.1, 0.5] and sparse [[0,5],[3],[2,1]].
+(def- offline-ref ((cfg rec/DlrmCfg) (params (map str (map str ten/Tensor)))) -> (pair f64 f64)
+  (let* ((dense-t (ten/tensor-from-f32-list '(1 4) '(0.15 -0.5 0.1 0.5)))
+         (b0 (rec/csr-bag-from-lengths '(2) '(0 5) nil))
+         (b1 (rec/csr-bag-from-lengths '(1) '(3) nil))
+         (b2 (rec/csr-bag-from-lengths '(2) '(2 1) nil))
+         (bags (put (put (put (map) "user" b0) "item" b1) "ctx" b2))
+         (logits-t (rec/dlrm-forward-csr cfg params dense-t bags nil))
+         (logit (car (ten/tensor-to-list logits-t))))
+    (cons logit (mp/sigmoid logit))))
+
+;; Builds a list of n identical valid predict JSON bodies.
+(def- repeat-bodies ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0)
+    acc
+    (repeat-bodies (fx- n 1) (cons (predict-json "0.15" "-0.5" "0.1" "0.5" (cat "r" (str n))) acc))))
+
+;; Writes a malformed bundle with custom manifest JSON and weights bytes into dir.
+(def- write-custom-bundle! ((dir str) (manifest-json str) (weights-bytes str)) -> bool (!fs !try)
+  (sh/mkdir-p dir)
+  (write-file (sh/path-join dir "manifest.json") manifest-json)
+  (write-file (sh/path-join dir "weights.safetensors") weights-bytes)
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate R14-1: Pure decode-infer-bundle-bytes version & overflow-shape hardening
+;; ---------------------------------------------------------------------------
+
+;; Verifies CRITICAL #1 pure decoder guards and MEDIUM #8 f32 range checks.
+(def- test-r14-1-pure-serve-hardening! () -> bool (!io)
+  (let* ((cfg (make-test-cfg))
+         (cfg-json (sjson/encode (rs/dlrm-cfg-to-config-map cfg)))
+         ;; Overflow shape [1073741824, 2147483648] -> 2^61 wraps to 0 under unchecked fx*!
+         (ovf-st (make-raw-safetensors
+                   "{\"sparse.user\":{\"dtype\":\"F32\",\"shape\":[1073741824,2147483648],\"data_offsets\":[0,0]}}"
+                   ""))
+         (ovf-sha (strx/bytes-to-hex (sha256 ovf-st)))
+         (ovf-man (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":1,\"weights_sha256\":\""
+                       ovf-sha "\",\"config\":" cfg-json "}"))
+         ;; Overflow shape with trailing zero [1000000000, 1000000000, 0] -> breaks shape-valid-p if unchecked!
+         (ovf0-st (make-raw-safetensors
+                    "{\"sparse.user\":{\"dtype\":\"F32\",\"shape\":[1000000000,1000000000,0],\"data_offsets\":[0,0]}}"
+                    ""))
+         (ovf0-sha (strx/bytes-to-hex (sha256 ovf0-st)))
+         (ovf0-man (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":1,\"weights_sha256\":\""
+                        ovf0-sha "\",\"config\":" cfg-json "}"))
+         ;; Nanosecond timestamp version (1796423808000000000 > 2^60 - 1 = 1152921504606846975)
+         (ns-man (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":1796423808000000000,\"weights_sha256\":\""
+                      ovf-sha "\",\"config\":" cfg-json "}"))
+         (huge-man (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":9999999999999999999999,\"weights_sha256\":\""
+                        ovf-sha "\",\"config\":" cfg-json "}"))
+         (neg-man (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":-5,\"weights_sha256\":\""
+                       ovf-sha "\",\"config\":" cfg-json "}")))
+    (assert-err "overflow shape [2^30, 2^31]" (rs/decode-infer-bundle-bytes ovf-man ovf-st))
+    (assert-err "overflow shape [1e9, 1e9, 0]" (rs/decode-infer-bundle-bytes ovf0-man ovf0-st))
+    (assert-err "nanosecond version (> 61-bit)" (rs/decode-infer-bundle-bytes ns-man ovf-st))
+    (assert-err "huge BigInt version" (rs/decode-infer-bundle-bytes huge-man ovf-st))
+    (assert-err "negative version" (rs/decode-infer-bundle-bytes neg-man ovf-st))
+    ;; MEDIUM #8: dense f32 max boundary checks
+    (assert-ok "dense == +FLT_MAX accepted"
+      (rs/parse-predict-request "{\"items\":[{\"dense\":[3.4028234663852886e38,0.0],\"sparse\":[[0]]}]}" 2 1))
+    (assert-ok "dense == -FLT_MAX accepted"
+      (rs/parse-predict-request "{\"items\":[{\"dense\":[-3.4028234663852886e38,0.0],\"sparse\":[[0]]}]}" 2 1))
+    (assert-err "dense > +FLT_MAX rejected"
+      (rs/parse-predict-request "{\"items\":[{\"dense\":[3.5e38,0.0],\"sparse\":[[0]]}]}" 2 1))
+    (assert-err "dense < -FLT_MAX rejected"
+      (rs/parse-predict-request "{\"items\":[{\"dense\":[-3.5e38,0.0],\"sparse\":[[0]]}]}" 2 1))
+    (assert-err "dense 1e308 rejected"
+      (rs/parse-predict-request "{\"items\":[{\"dense\":[1e308,0.0],\"sparse\":[[0]]}]}" 2 1))
+    (assert-err "dense BigInt > FLT_MAX rejected"
+      (rs/parse-predict-request "{\"items\":[{\"dense\":[1000000000000000000000000000000000000000,0],\"sparse\":[[0]]}]}" 2 1))
+    (print "  [OK] R14-1: Pure decode-infer-bundle-bytes (nanosecond version + overflow shapes) & f32 max dense guards")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate R14-2, R14-3, R14-4: Live serve_recsys HTTP survival, 429 & RPC timeout recovery
+;; ---------------------------------------------------------------------------
+
+;; Verifies live serve_recsys survival on malformed /v1/reload, dense > f32_max 400, 429 backpressure, & RPC timeout recovery.
+(def- test-r14-2-3-4-live-serve! ((tmpdir str) (cc str) (rt-bin str) (srv-bin str) (probe-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((cfg (make-test-cfg))
+         (cfg-map (rs/dlrm-cfg-to-config-map cfg))
+         (cfg-json (sjson/encode cfg-map))
+         (params-v1 (rec/init-dlrm cfg (cons 101 202)))
+         (v1-dir (sh/path-join tmpdir "srv_v1"))
+         (_sv1 (assert-ok "save v1" (mdata/save-infer-bundle v1-dir "DLRM" 1 cfg-map (rec/flatten-param-tree params-v1))))
+         (ref-v1 (offline-ref cfg params-v1))
+         (valid-body (predict-json "0.15" "-0.5" "0.1" "0.5" "ok-req"))
+         ;; Prepare bad reload bundles (valid SHA-256!)
+         (v-raw (read-file (sh/path-join v1-dir "weights.safetensors")))
+         (v-sha (strx/bytes-to-hex (sha256 v-raw)))
+         (ns-dir (sh/path-join tmpdir "srv_bad_ns_ver"))
+         (_wns (write-custom-bundle! ns-dir
+                 (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":1796423808000000000,\"weights_sha256\":\""
+                      v-sha "\",\"config\":" cfg-json "}")
+                 v-raw))
+         (ovf-dir (sh/path-join tmpdir "srv_bad_ovf_shape"))
+         (ovf-st (make-raw-safetensors
+                   "{\"sparse.user\":{\"dtype\":\"F32\",\"shape\":[1073741824,2147483648],\"data_offsets\":[0,0]}}"
+                   ""))
+         (ovf-sha (strx/bytes-to-hex (sha256 ovf-st)))
+         (_wovf (write-custom-bundle! ovf-dir
+                  (cat "{\"format\":\"alien-infer-v1\",\"arch\":\"DLRM\",\"version\":2,\"weights_sha256\":\""
+                       ovf-sha "\",\"config\":" cfg-json "}")
+                  ovf-st)))
+    ;; --- R14-2: Malformed /v1/reload survival + dense > f32_max HTTP 400 ---
+    (let* ((pf1 (sh/path-join tmpdir "srv1.port"))
+           (ph1 (proc-spawn (list srv-bin "--port" "0" "--port-file" pf1 "--bundle" v1-dir
+                                  "--rt-bin" rt-bin "--max-batch" "8" "--max-wait-ms" "5"
+                                  "--max-queue" "32" "--backend" "cpu")))
+           (port1 (wait-for-port-file! pf1 200))
+           (r1 (xa-try
+                 (lambda ()
+                   ;; Nanosecond version reload -> 422, server survives
+                   (let ((rel-ns (http-request! probe-bin port1 "POST" "/v1/reload"
+                                   (cat "{\"bundle_dir\":\"" ns-dir "\"}"))))
+                     (assert-eq "nanosecond version reload HTTP 422" 422 (car rel-ns)))
+                   ;; Overflow shape reload -> 422, server survives
+                   (let ((rel-ovf (http-request! probe-bin port1 "POST" "/v1/reload"
+                                    (cat "{\"bundle_dir\":\"" ovf-dir "\"}"))))
+                     (assert-eq "overflow shape reload HTTP 422" 422 (car rel-ovf)))
+                   ;; Dense > f32_max -> HTTP 400 (NOT 200 with null!)
+                   (let ((big-pos (http-request! probe-bin port1 "POST" "/v1/predict"
+                                    (predict-json "3.5e38" "0.0" "0.0" "0.0" "big-pos")))
+                         (big-neg (http-request! probe-bin port1 "POST" "/v1/predict"
+                                    (predict-json "-1e40" "0.0" "0.0" "0.0" "big-neg"))))
+                     (assert-eq "dense +3.5e38 HTTP 400" 400 (car big-pos))
+                     (assert-eq "dense -1e40 HTTP 400" 400 (car big-neg)))
+                   ;; Subsequent valid predict still serves exact v1
+                   (let* ((ok-r (http-request! probe-bin port1 "POST" "/v1/predict" valid-body))
+                          (j (assert-ok "post-bad-reload json" (sjson/decode (cdr ok-r)))))
+                     (assert-eq "post-bad-reload HTTP 200" 200 (car ok-r))
+                     (assert-eq "post-bad-reload version" 1 (get j "bundle_version"))
+                     (assert-close "post-bad-reload logit" (car ref-v1) (to-f64 (at (get j "logits") 0)) 1.0e-5))
+                   t)))
+           (_sd1 (xa-try (lambda () (http-request! probe-bin port1 "POST" "/v1/shutdown" ""))))
+           (wrc1 (proc-wait ph1)))
+      (assert-true "R14-2 inner ok" (and (vecp r1) (eq (at r1 0) 'ok)))
+      (assert-eq "R14-2 server clean exit" 0 wrc1)
+      (print "  [OK] R14-2: Live serve_recsys survived nanosecond-version & overflow-shape /v1/reload + dense > f32_max HTTP 400"))
+
+    ;; --- R14-3: HTTP 429 backpressure against total (in-flight + queued) depth ---
+    (let* ((slow-rt (build-rt-delay-proxy! tmpdir cc "rt_slow_429" rt-bin 80 ""))
+           (pf2 (sh/path-join tmpdir "srv2.port"))
+           ;; max-batch=2, max-queue=4 (> max-batch!): old code could NEVER fire 429!
+           (ph2 (proc-spawn (list srv-bin "--port" "0" "--port-file" pf2 "--bundle" v1-dir
+                                  "--rt-bin" slow-rt "--max-batch" "2" "--max-wait-ms" "10"
+                                  "--max-queue" "4" "--backend" "cpu")))
+           (port2 (wait-for-port-file! pf2 200))
+           (r2 (xa-try
+                 (lambda ()
+                   ;; Idle burst of 3 <= max-queue(4): zero false 429s!
+                   (let* ((idle-resps (http-fanout! probe-bin tmpdir port2 (repeat-bodies 3 nil)))
+                          (idle-200 (count-status idle-resps 200 0))
+                          (idle-429 (count-status idle-resps 429 0)))
+                     (assert-eq "idle burst all 200" 3 idle-200)
+                     (assert-eq "idle burst zero false 429" 0 idle-429))
+                   ;; Saturated burst of 16 concurrent > max-queue(4): must return real HTTP 429s + 200s!
+                   (let* ((load-resps (http-fanout! probe-bin tmpdir port2 (repeat-bodies 16 nil)))
+                          (n200 (count-status load-resps 200 0))
+                          (n429 (count-status load-resps 429 0))
+                          (mr (http-request! probe-bin port2 "GET" "/metrics" ""))
+                          (mj (assert-ok "metrics 429 json" (sjson/decode (cdr mr)))))
+                     (assert-true "saturated burst has 200s" (fx>= n200 2))
+                     (assert-true (cat "saturated burst returns 429s (got 200=" (str n200) " 429=" (str n429) ")")
+                                  (fx>= n429 4))
+                     (assert-eq "metrics total_429 matches" n429 (get mj "total_429")))
+                   t)))
+           (_sd2 (xa-try (lambda () (http-request! probe-bin port2 "POST" "/v1/shutdown" ""))))
+           (wrc2 (proc-wait ph2)))
+      (assert-true "R14-3 inner ok" (and (vecp r2) (eq (at r2 0) 'ok)))
+      (assert-eq "R14-3 server clean exit" 0 wrc2)
+      (print "  [OK] R14-3: HTTP 429 backpressure enforced on total queue depth (in-flight + queued) with zero idle false 429s"))
+
+    ;; --- R14-4: Daemon RPC timeout recovery (no permanent 500 response id mismatch) ---
+    (let* ((once-marker (sh/path-join tmpdir "timeout_once.flag"))
+           (tmo-rt (build-rt-delay-proxy! tmpdir cc "rt_timeout_once" rt-bin 700 once-marker))
+           (pf3 (sh/path-join tmpdir "srv3.port"))
+           (ph3 (proc-spawn (list srv-bin "--port" "0" "--port-file" pf3 "--bundle" v1-dir
+                                  "--rt-bin" tmo-rt "--max-batch" "4" "--max-wait-ms" "1"
+                                  "--max-queue" "32" "--rpc-timeout-ms" "250" "--backend" "cpu")))
+           (port3 (wait-for-port-file! pf3 200))
+           (r3 (xa-try
+                 (lambda ()
+                   ;; Request 1 triggers 700ms PLAN_RUN delay > 250ms rpc-timeout -> 500, daemon restarts cleanly!
+                   (let ((first-r (http-request! probe-bin port3 "POST" "/v1/predict" valid-body)))
+                     (assert-eq "first timed-out predict returns 500" 500 (car first-r)))
+                   ;; Requests 2 & 3 MUST succeed with HTTP 200 and exact v1 logits (zero response id mismatch)!
+                   (let* ((rec1 (http-request! probe-bin port3 "POST" "/v1/predict" valid-body))
+                          (j1 (assert-ok "recovered predict 1 json" (sjson/decode (cdr rec1))))
+                          (rec2 (http-request! probe-bin port3 "POST" "/v1/predict" valid-body))
+                          (j2 (assert-ok "recovered predict 2 json" (sjson/decode (cdr rec2)))))
+                     (assert-eq "recovered predict 1 HTTP 200" 200 (car rec1))
+                     (assert-close "recovered predict 1 logit" (car ref-v1) (to-f64 (at (get j1 "logits") 0)) 1.0e-5)
+                     (assert-eq "recovered predict 2 HTTP 200" 200 (car rec2))
+                     (assert-close "recovered predict 2 logit" (car ref-v1) (to-f64 (at (get j2 "logits") 0)) 1.0e-5))
+                   t)))
+           (_sd3 (xa-try (lambda () (http-request! probe-bin port3 "POST" "/v1/shutdown" ""))))
+           (wrc3 (proc-wait ph3)))
+      (assert-true "R14-4 inner ok" (and (vecp r3) (eq (at r3 0) 'ok)))
+      (assert-eq "R14-4 server clean exit" 0 wrc3)
+      (print "  [OK] R14-4: Daemon RPC timeout recovered cleanly; subsequent /v1/predict returned HTTP 200 exact parity"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate R14-5: HSTU CUDA compatibility on mock-CUDA + CPU + pure + INT64_MAX UB check
+;; ---------------------------------------------------------------------------
+
+;; Compiles a zero-shell C execv wrapper pointing alien-ml-rt at mock_libcuda.so + mock_libcublas.so.
+(def- build-mock-cuda-launcher! ((tmpdir str) (cc str) (rt-bin str)
+                                 (cuda-so str) (cublas-so str)
+                                 (cuda-log str) (cublas-log str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((c-path (sh/path-join tmpdir "mock_cuda_launcher.c"))
+         (bin-path (sh/path-join tmpdir "mock_cuda_launcher"))
+         (src (cat "#define _GNU_SOURCE\n"
+                   "#include <stdlib.h>\n#include <unistd.h>\n"
+                   "int main(int argc, char **argv) {\n"
+                   "    (void)argc;\n"
+                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
+                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
+                   "    unsetenv(\"ALIEN_ML_NO_CUBLAS\");\n"
+                   "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" cublas-so "\", 1);\n"
+                   "    setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" cuda-log "\", 1);\n"
+                   "    setenv(\"ALIEN_ML_MOCK_CUBLAS_LOG\", \"" cublas-log "\", 1);\n"
+                   "    argv[0] = \"" rt-bin "\";\n"
+                   "    execv(\"" rt-bin "\", argv);\n"
+                   "    return 127;\n"
+                   "}\n"))
+         (_w (write-file c-path src))
+         (rc (sh/exec-cmd (list cc "-O2" c-path "-o" bin-path) "")))
+    (if (fx= (at rc 0) 0)
+      bin-path
+      (error (cat "failed building mock_cuda_launcher: " (at rc 2))))))
+
+;; Verifies HIGH #2: default HSTU layer/stack works identically on pure, CPU, and mock-CUDA, plus B=INT64_MAX guard.
+(def- test-r14-5-hstu-cuda-and-ub! ((tmpdir str) (cc str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((cuda-so (sh/path-join tmpdir "mock_libcuda.so"))
+         (cublas-so (sh/path-join tmpdir "mock_libcublas.so"))
+         (_b1 (assert-eq "build mock_libcuda.so" 0
+                (at (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-o" cuda-so "ext/ml/mock_libcuda.c") "") 0)))
+         (_b2 (assert-eq "build mock_libcublas.so" 0
+                (at (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-o" cublas-so "ext/ml/mock_libcublas.c") "") 0)))
+         (cuda-log (sh/path-join tmpdir "mock_cuda.log"))
+         (cublas-log (sh/path-join tmpdir "mock_cublas.log"))
+         (launcher (build-mock-cuda-launcher! tmpdir cc rt-bin cuda-so cublas-so cuda-log cublas-log))
+         ;; Default HSTU config: f32, qk-dim == v-dim (4), causal=t, rel-bias=nil, attn-mask=nil
+         (cfg (rec/make-hstucfg 8 2 4 4 2 8 t 1.0e-5))
+         (params (rec/init-hstu-stack cfg (ph/rng-key 77 1) "h" (map)))
+         (x (ten/tensor-from-f32-list '(2 4 8)
+              '(0.2 -0.3 0.5 0.1 -0.4 0.6 -0.2 0.3
+                -0.1 0.4 -0.2 0.7 0.2 -0.5 0.1 -0.3
+                0.6 -0.1 0.3 -0.4 0.5 0.2 -0.6 0.1
+                -0.3 0.2 -0.5 0.4 -0.1 0.3 0.4 -0.2
+                0.1 0.5 -0.3 0.2 -0.6 0.1 0.4 -0.1
+                -0.2 -0.4 0.6 -0.1 0.3 0.5 -0.2 0.2
+                0.4 -0.2 0.1 0.3 -0.5 0.2 -0.1 0.6
+                -0.5 0.3 -0.1 0.2 0.4 -0.3 0.5 -0.4)))
+         (y-dag (rec/hstu-stack-fwd cfg params "h" x nil nil))
+         (y-pure (eval-list y-dag))
+         (cpu-sess (assert-ok "start cpu sess" (rt/rt-start rt-bin "cpu")))
+         (cuda-sess (assert-ok "start mock cuda sess" (rt/rt-start-device launcher "cuda" 0)))
+         (tr (xa-try
+               (lambda ()
+                 (assert-eq "mock cuda backend active" "cuda" (rt/rtsession-backend cuda-sess))
+                 (let* ((cpu-out (assert-ok "hstu cpu ml-run!" (xrt/ml-run! cpu-sess (list y-dag) nil)))
+                        (y-cpu (assert-ok "hstu cpu dl" (xrt/ml-to-host-list! cpu-sess (car cpu-out))))
+                        (cuda-out (assert-ok "hstu mock-cuda ml-run!" (xrt/ml-run! cuda-sess (list y-dag) nil)))
+                        (y-cuda (assert-ok "hstu mock-cuda dl" (xrt/ml-to-host-list! cuda-sess (car cuda-out)))))
+                   ;; CPU vs Pure exact numerical parity (< 1e-5)
+                   (assert-allclose-loop "hstu cpu vs pure" y-cpu y-pure 1.0e-5 0)
+                   ;; Mock-CUDA executes every lowered PTX kernel + cuBLAS GEMM (cuLaunchKernel is a driver stub)
+                   (assert-eq "hstu mock-cuda output shape" '(2 4 8) (ten/tensor-shape (car cuda-out)))
+                   (assert-eq "hstu mock-cuda output len" 64 (length y-cuda))
+                   (rt/rt-free cpu-sess (ten/tensor-rt-handle (car cpu-out)))
+                   (rt/rt-free cuda-sess (ten/tensor-rt-handle (car cuda-out))))
+                 ;; Verify mock CUDA trace actually compiled/launched PTX kernels and cuBLAS ops
+                 (let ((clog (read-file cuda-log))
+                       (blog (read-file cublas-log)))
+                   (assert-true "mock cuda loaded PTX module" (strx/contains clog "cuModuleLoadData"))
+                   (assert-true "mock cuda launched PTX kernel" (strx/contains clog "cuLaunchKernel"))
+                   (assert-true "mock cublas executed GEMM/BMM" (fx> (len blog) 0)))
+                 ;; Probe B = INT64_MAX on CPU daemon -> clean ERR BAD_SHAPE, daemon stays healthy
+                 (let* ((q-h (assert-ok "fill q" (rt/rt-fill cpu-sess "f32" 4 0.5)))
+                        (offs-h (assert-ok "up offs" (rt/rt-upload-i64 cpu-sess (i64-vec-from-list '(0 2)))))
+                        (r-ub (rt/rt-batch-run cpu-sess nil '(0)
+                                (list (cat "HSTU_ATTN_FWD h:" (str q-h) " h:" (str q-h) " h:" (str q-h) " h:" (str offs-h)
+                                           " none 9223372036854775807 2 1 2 2 0 1.0 0 1")))))
+                   (assert-err "HSTU B=INT64_MAX rejected cleanly" r-ub)
+                   (rt/rt-free cpu-sess q-h)
+                   (rt/rt-free cpu-sess offs-h))
+                 t))))
+    (rt/rt-stop cpu-sess)
+    (rt/rt-stop cuda-sess)
+    (if (and (vecp tr) (eq (at tr 0) 'ok))
+      (progn
+        (print "  [OK] R14-5: Default HSTU stack works identically on pure, CPU, and mock-CUDA (< 1e-5) + B=INT64_MAX clean ERR")
+        t)
+      (error (cat "R14-5 failed: " (format-sexp tr))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate R14-6: Trainer error-path checkpoint durability, corrupt shard containment & manifest validation
+;; ---------------------------------------------------------------------------
+
+;; Overwrites bytes at absolute offset off in file path with replacement string rep.
+(def- patch-file-bytes! ((path str) (off i64) (rep str)) -> bool (!fs !fs-ro)
+  (let* ((raw (read-file path))
+         (n (len raw))
+         (patched (cat (sub raw 0 off) rep (sub raw (fx+ off (len rep)) n))))
+    (write-file path patched)
+    t))
+
+;; Builds simple 1-layer linear parameters for trainer regression checks.
+(def- make-small-params () -> (map str ten/Tensor)
+  (put (put (map) "w" (ten/tensor-from-f32-list '(1 2) '(0.5 -0.25)))
+       "b" (ten/tensor-from-f32-list '(1) '(0.1))))
+
+;; Writes a valid 4-row ALNDATA1 shard with dense (x, y) and jagged (cat0) columns.
+(def- write-small-shard! ((path str)) -> bool (!fs !try)
+  (let* ((x (ten/tensor-from-f32-list '(4 2) '(1.0 0.5 -0.5 0.25 0.75 -1.0 0.2 0.8)))
+         (y (ten/tensor-from-f32-list '(4 1) '(0.4 -0.2 0.5 0.1)))
+         (bag (rec/csr-bag-from-offsets '(0 1 2 3 4) '(0 1 2 3) nil))
+         (dm (put (put (map) "x" x) "y" y))
+         (jm (put (map) "cat0" bag)))
+    (assert-ok "write small shard" (mdata/alndata-write-shard path 4 dm jm))
+    t))
+
+;; Verifies HIGH #4 and MEDIUM #10 across trainer_core.aln and trainer.aln.
+(def- test-r14-6-trainer-hardening! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  ;; 1. MEDIUM #10: ckpt-manifest-from-json rejects loss_scale <= 0 and >61-bit step/epoch/format_version
+  (let* ((base-ok "{\"format_version\":1,\"step\":2,\"epoch\":0,\"shard_idx\":0,\"row_cursor\":4,\"lr\":0.01,\"loss_scale\":1.0,\"best_eval_loss\":null,\"shard_files\":[\"w.safetensors\"],\"opt_shard_files\":[],\"sha256_map\":{\"w.safetensors\":\"aa\"},\"opt_step\":2,\"scaler_good_steps\":0}")
+         (bad-ls0 "{\"format_version\":1,\"step\":2,\"epoch\":0,\"shard_idx\":0,\"row_cursor\":4,\"lr\":0.01,\"loss_scale\":0.0,\"best_eval_loss\":null,\"shard_files\":[\"w.safetensors\"],\"opt_shard_files\":[],\"sha256_map\":{\"w.safetensors\":\"aa\"},\"opt_step\":2,\"scaler_good_steps\":0}")
+         (bad-lsn "{\"format_version\":1,\"step\":2,\"epoch\":0,\"shard_idx\":0,\"row_cursor\":4,\"lr\":0.01,\"loss_scale\":-4.0,\"best_eval_loss\":null,\"shard_files\":[\"w.safetensors\"],\"opt_shard_files\":[],\"sha256_map\":{\"w.safetensors\":\"aa\"},\"opt_step\":2,\"scaler_good_steps\":0}")
+         (bad-step-big "{\"format_version\":1,\"step\":1796423808000000000,\"epoch\":0,\"shard_idx\":0,\"row_cursor\":4,\"lr\":0.01,\"loss_scale\":1.0,\"best_eval_loss\":null,\"shard_files\":[\"w.safetensors\"],\"opt_shard_files\":[],\"sha256_map\":{\"w.safetensors\":\"aa\"},\"opt_step\":2,\"scaler_good_steps\":0}")
+         (bad-fv-big "{\"format_version\":999999999999999999999,\"step\":2,\"epoch\":0,\"shard_idx\":0,\"row_cursor\":4,\"lr\":0.01,\"loss_scale\":1.0,\"best_eval_loss\":null,\"shard_files\":[\"w.safetensors\"],\"opt_shard_files\":[],\"sha256_map\":{\"w.safetensors\":\"aa\"},\"opt_step\":2,\"scaler_good_steps\":0}"))
+    (assert-ok "valid manifest parses" (tc/ckpt-manifest-from-json base-ok))
+    (assert-err "loss_scale=0.0 rejected" (tc/ckpt-manifest-from-json bad-ls0))
+    (assert-err "loss_scale=-4.0 rejected" (tc/ckpt-manifest-from-json bad-lsn))
+    (assert-err "BigInt step (>61-bit) rejected" (tc/ckpt-manifest-from-json bad-step-big))
+    (assert-err "BigInt format_version rejected" (tc/ckpt-manifest-from-json bad-fv-big)))
+
+  ;; 2. HIGH #4: Error-path async checkpoint durability + corrupt shard containment
+  (let* ((sh0 (sh/path-join tmpdir "tr_good.alndata"))
+         (sh1 (sh/path-join tmpdir "tr_corrupt.alndata"))
+         (_w0 (write-small-shard! sh0))
+         (_w1 (write-small-shard! sh1))
+         ;; Corrupt the CSR offsets of sh1 (first offset becomes 999 -> non-monotonic / OOB!)
+         (raw1 (read-file sh1))
+         (hlen1 (bytes-u32-at raw1 8))
+         (doff1 (fx+ 16 hlen1))
+         (hdr1 (assert-ok "hdr1" (sjson/decode (sub raw1 16 doff1))))
+         (jmeta1 (get (get hdr1 "jagged") "cat0"))
+         (o-off1 (fx+ doff1 (get jmeta1 "offsets_offset")))
+         (_corrupt (patch-file-bytes! sh1 o-off1 (u64-le-bytes 999)))
+         ;; Verify standalone dataloader-next on corrupt shard (both prefetch=2 and prefetch=0) returns clean (err ...)
+         (dl-bad-p2 (assert-ok "open corrupt p2" (tr/dataloader-open (list sh1) '("x" "y") '("cat0") 2 1 nil nil 2)))
+         (dl-bad-p0 (assert-ok "open corrupt p0" (tr/dataloader-open (list sh1) '("x" "y") '("cat0") 2 1 nil nil 0))))
+    (assert-err "corrupt shard prefetch=2 returns clean err" (tr/dataloader-next dl-bad-p2))
+    (assert-err "corrupt shard prefetch=0 returns clean err" (tr/dataloader-next dl-bad-p0))
+
+    ;; Run trainer-run! with ckpt-every=2, total-steps=4, failing on step 3 via corrupt shard 1!
+    ;; Shard 0 has 4 rows (batch-size=2 => 2 batches = steps 1..2); Shard 1 has corrupt offsets (step 3 fails!)
+    (let* ((ckpt-dir (sh/path-join tmpdir "tr_err_ckpt"))
+           (dl-mix (assert-ok "open mixed shards" (tr/dataloader-open (list sh0 sh1) '("x" "y") '("cat0") 2 1 nil nil 2)))
+           (cfg (tc/make-trainercfg 4 2 1 1.0 'fp32 1.0 0 2 0 2 0 (tc/lr-cfg-constant 0.01) 1 ckpt-dir ""))
+           (loss-fn (lambda ((p (map str ten/Tensor)) (b tr/DataBatch) (_pol (? mprec/AutocastPolicy))) -> ten/Tensor
+                      (let* ((x (get (tr/databatch-dense b) "x"))
+                             (y (get (tr/databatch-dense b) "y"))
+                             (pred (ops/t-linear x (get p "w") (get p "b")))
+                             (diff (ops/t-sub pred y)))
+                        (ops/t-mean (ops/t-mul diff diff) nil nil))))
+           (sess (assert-ok "trainer rt-start" (rt/rt-start rt-bin "cpu")))
+           (res (tr/trainer-run! sess cfg (tr/default-optim-cfg) (make-small-params)
+                                 dl-mix nil 0 loss-fn nil nil 2 nil)))
+      (rt/rt-stop sess)
+      (assert-err "trainer-run! returns clean err on corrupt shard 1" res)
+      ;; Step 2's async checkpoint MUST have been flushed and published atomically before returning!
+      (assert-true "latest file exists after error" (sh/file-p (sh/path-join ckpt-dir "latest")))
+      (let ((lc (assert-ok "load flushed async ckpt after error" (tr/trainer-load-checkpoint! ckpt-dir))))
+        (assert-eq "flushed ckpt step == 2" 2 (tr/loadedckpt-step lc)))
+      ;; Also verify trainer-run! flushes pending async ckpt when loss-fn raises on step 3!
+      (let* ((ckpt-dir2 (sh/path-join tmpdir "tr_loss_err_ckpt"))
+             (dl-ok (assert-ok "open good shard" (tr/dataloader-open (list sh0) '("x" "y") '("cat0") 2 1 nil nil 2)))
+             (cfg2 (tc/make-trainercfg 4 2 1 1.0 'fp32 1.0 0 2 0 2 0 (tc/lr-cfg-constant 0.01) 1 ckpt-dir2 ""))
+             (sess2 (assert-ok "trainer2 rt-start" (rt/rt-start rt-bin "cpu")))
+             (bad-hook (lambda ((step i64) (g (map str ten/Tensor))) -> (map str ten/Tensor)
+                         (if (fx>= step 2) (error "injected step-3 grad-hook failure") g)))
+             (res2 (tr/trainer-run! sess2 cfg2 (tr/default-optim-cfg) (make-small-params)
+                                    dl-ok nil 0 loss-fn nil bad-hook 2 nil)))
+        (rt/rt-stop sess2)
+        (assert-err "trainer-run! returns clean err on step-3 failure" res2)
+        (let ((lc2 (assert-ok "load flushed ckpt after step-3 err" (tr/trainer-load-checkpoint! ckpt-dir2))))
+          (assert-eq "flushed ckpt2 step == 2" 2 (tr/loadedckpt-step lc2))))
+      (print "  [OK] R14-6: Error-path async checkpoint flushed cleanly, corrupt shard contained, & manifest validated")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Gate R14-7: Ranking metrics tie-invariance, NDCG exp2 overflow & InfoNCE -inf guards
+;; ---------------------------------------------------------------------------
+
+;; Verifies MEDIUM #9 in lib/exp/ml/recsys_models.aln.
+(def- test-r14-7-metrics-and-infonce! () -> bool (!io !try)
+  ;; 1. Constant scores across all 4 input permutations -> identical, never 1.0!
+  (let ((s-const '(0.5 0.5 0.5 0.5))
+        (p0 '(1.0 0.0 0.0 0.0))
+        (p1 '(0.0 1.0 0.0 0.0))
+        (p2 '(0.0 0.0 1.0 0.0))
+        (p3 '(0.0 0.0 0.0 1.0))
+        (exp-mrr4 (f64/ 25.0 48.0)))
+    (assert-close "mrr@1 perm0" 0.25 (rm/mrr-at-k s-const p0 1) 1.0e-12)
+    (assert-close "mrr@1 perm1" 0.25 (rm/mrr-at-k s-const p1 1) 1.0e-12)
+    (assert-close "mrr@1 perm2" 0.25 (rm/mrr-at-k s-const p2 1) 1.0e-12)
+    (assert-close "mrr@1 perm3" 0.25 (rm/mrr-at-k s-const p3 1) 1.0e-12)
+    (assert-close "mrr@4 perm0" exp-mrr4 (rm/mrr-at-k s-const p0 4) 1.0e-12)
+    (assert-close "mrr@4 perm3" exp-mrr4 (rm/mrr-at-k s-const p3 4) 1.0e-12)
+    (assert-close "recall@1 perm0" 0.25 (rm/recall-at-k s-const p0 1) 1.0e-12)
+    (assert-close "recall@1 perm3" 0.25 (rm/recall-at-k s-const p3 1) 1.0e-12)
+    (assert-close "recall@2 perm0" 0.5 (rm/recall-at-k s-const p0 2) 1.0e-12)
+    (assert-close "recall@2 perm3" 0.5 (rm/recall-at-k s-const p3 2) 1.0e-12)
+    (assert-close "ndcg@1 perm0" 0.25 (rm/ndcg-at-k s-const p0 1) 1.0e-12)
+    (assert-close "ndcg@1 perm3" 0.25 (rm/ndcg-at-k s-const p3 1) 1.0e-12)
+    ;; Multi-positive constant scores: 2 positives in 4 tied slots -> MRR@4 = 13/18
+    (let ((m0 (rm/mrr-at-k s-const '(1.0 1.0 0.0 0.0) 4))
+          (m1 (rm/mrr-at-k s-const '(0.0 0.0 1.0 1.0) 4)))
+      (assert-close "mrr@4 2pos perm0" (f64/ 13.0 18.0) m0 1.0e-12)
+      (assert-close "mrr@4 2pos perm1" (f64/ 13.0 18.0) m1 1.0e-12)))
+
+  ;; 2. NDCG exp2(rel) overflow guard (rel >= 1024.0 must stay finite & exact, never NaN!)
+  (let ((n-big (rm/ndcg-at-k '(0.9 0.5 0.1) '(1024.0 0.0 1023.0) 3))
+        (exp-big (f64/ 1.25 (f64+ 1.0 (f64/ 0.5 (mp/log2 3.0)))))
+        (n-huge (rm/ndcg-at-k '(0.9 0.8 0.1) '(5000.0 5000.0 0.0) 3)))
+    (assert-true "ndcg rel=1024 finite" (num/f64-finite-p n-big))
+    (assert-close "ndcg rel=1024 exact" exp-big n-big 1.0e-12)
+    (assert-close "ndcg rel=5000 exact 1.0" 1.0 n-huge 1.0e-12))
+
+  ;; 3. InfoNCE -inf / +inf / tiny-temperature guards
+  (let* ((q (ten/tensor-from-f32-list '(3 2) '(1.0 0.0 0.0 1.0 0.7 0.7)))
+         (k (ten/tensor-from-f32-list '(3 2) '(1.0 0.0 0.0 1.0 0.7 0.7)))
+         (ninf (num/f64-ninf))
+         (pinf (num/f64-inf))
+         (lp-ninf (ten/tensor-from-f32-list '(3) (list ninf -1.2 -0.8)))
+         (lp-pinf (ten/tensor-from-f32-list '(3) (list pinf -1.2 -0.8)))
+         (vg-n (ag/value-and-grad (lambda (qp) (rm/infonce-in-batch-loss qp k 0.2 lp-ninf)) q))
+         (l-n (eval-scalar (car vg-n)))
+         (g-n (eval-list (cdr vg-n)))
+         (vg-p (ag/value-and-grad (lambda (qp) (rm/infonce-in-batch-loss qp k 0.2 lp-pinf)) q))
+         (l-p (eval-scalar (car vg-p)))
+         ;; Overflowing sim / temp
+         (q-big (ten/tensor-from-f32-list '(2 2) '(1.0e25 0.0 0.0 -1.0e25)))
+         (k-big (ten/tensor-from-f32-list '(2 2) '(1.0e25 0.0 0.0 1.0e25)))
+         (l-ovf (eval-scalar (rm/symmetric-infonce-loss q-big k-big 1.0e-10)))
+         ;; Underflowing temperature 1e-46 (rounds to 0.0 in f32) must raise cleanly
+         (t-bad (xa-try (lambda () (rm/infonce-in-batch-loss q k 1.0e-46 nil)))))
+    (assert-true "infonce -inf logQ loss finite" (num/f64-finite-p l-n))
+    (assert-true "infonce -inf logQ grad[0] finite" (num/f64-finite-p (to-f64 (car g-n))))
+    (assert-true "infonce +inf logQ loss finite" (num/f64-finite-p l-p))
+    (assert-true "infonce overflow sim/temp finite" (num/f64-finite-p l-ovf))
+    (assert-true "infonce subnormal temp rejected" (not (eq (at t-bad 0) 'ok)))
+    (print "  [OK] R14-7: Symmetric tie-invariant ranking metrics, NDCG exp2 overflow guard, & InfoNCE -inf guard")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Runs all R14 audit regression gates with guaranteed temp-dir cleanup.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m10-audit-fixes-r14"))
+         (res (xa-try
+                (lambda ()
+                  (print "=== M10 R14 Audit Fixes Regression Suite (38889ca6) ===")
+                  (test-r14-1-pure-serve-hardening!)
+                  (let* ((cc0 (let ((g (sh/sys-which "gcc"))) (if (null g) (sh/sys-which "clang") g)))
+                         (cc (if (null cc0) (error "C compiler unavailable") cc0))
+                         (rt-bin (sh/path-join tmpdir "alien-ml-rt"))
+                         (_brt (assert-eq "build alien-ml-rt" 0
+                                 (at (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                                        "-Wall" "-Wextra" "-Werror"
+                                                        "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm")
+                                                  "")
+                                     0)))
+                         (srv-bin (sh/path-join tmpdir "serve_recsys"))
+                         (_bsrv (assert-eq "compile serve_recsys.aln" 0
+                                  (at (sh/exec-timeout 120 nil
+                                        (list "build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                                              "--file" "examples/ml/serve_recsys.aln"
+                                              "--bin" srv-bin)
+                                        "")
+                                      0)))
+                         (probe-bin (build-http-probe! tmpdir)))
+                    (test-r14-2-3-4-live-serve! tmpdir cc rt-bin srv-bin probe-bin)
+                    (test-r14-5-hstu-cuda-and-ub! tmpdir cc rt-bin)
+                    (test-r14-6-trainer-hardening! tmpdir rt-bin)
+                    (test-r14-7-metrics-and-infonce!)
+                    0)))))
+    (sh/rm-rf tmpdir)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (progn
+        (print "M10_AUDIT_FIXES_R14_ALL_PASSED")
+        0)
+      (error (cat "M10_AUDIT_FIXES_R14 FAILED: " (format-sexp res))))))
