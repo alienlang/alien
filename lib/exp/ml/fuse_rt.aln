@@ -17,7 +17,7 @@
   (import exp.ml.cuda_ops :as cops)
   (export CompiledGraph make-compiledgraph compiledgraph-p
           compiled-graph-plan compiled-graph-kernel-ids
-          ml-compile-plan ml-exec-compiled! ml-free-compiled!)
+          ml-compile-plan ml-compile-fast ml-exec-compiled! ml-free-compiled!)
 
   ;; ---------------------------------------------------------------------------
   ;; CompiledGraph struct and accessors
@@ -567,13 +567,18 @@
                   (if (eq (car ro) 'err)
                     ro
                     (let* ((opair (cdr ro))
-                           (final-sk (put (car opair) "__runtime:session-dir" (rt/rtsession-dir sess)))
+                           (sk-owned (put (car opair) "__runtime:session-dir" (rt/rtsession-dir sess)))
+                           (final-sk (attach-daemon-plan! sess plan sk-owned nil))
                            (final-kids (reverse (cdr opair))))
                       (cons 'ok (make-compiledgraph plan final-sk final-kids))))))))))))
 
-  ;; Releases any client-side resources associated with a CompiledGraph.
-  (def ml-free-compiled! ((sess rt/RtSession) (cg CompiledGraph)) -> (pair sym any)
-    (let ((_s sess) (_c cg))
+  ;; Releases daemon-side compiled plan, pinned constants, and any client-side resources.
+  (def ml-free-compiled! ((sess rt/RtSession) (cg CompiledGraph)) -> (pair sym any) (!io !net !try)
+    (let* ((sk (compiledgraph-step-kids cg))
+           (pid (map-get-or sk "__plan:id" 0))
+           (chs (map-get-or sk "__plan:const-hs" nil))
+           (_fp (if (fx> pid 0) (rt/rt-plan-free sess pid) nil))
+           (_fc (free-handles-loop! sess chs)))
       (cons 'ok t)))
 
   ;; ---------------------------------------------------------------------------
@@ -978,6 +983,38 @@
                    (em (emit-op st line)))
               (cons 'ok em)))))))
 
+  ;; Pairs adjacent (ref . cols) items with CONCAT2 for one balanced binary-tree level.
+  (def- concat2-tree-pass ((items (list (pair str i64))) (rows i64)
+                           (st ExecState) (acc (list (pair str i64)))) -> (pair (list (pair str i64)) ExecState)
+    (cond
+      ((null items) (cons (reverse acc) st))
+      ((null (cdr items)) (cons (reverse (cons (car items) acc)) st))
+      (t
+       (let* ((a (car items))
+              (b (cadr items))
+              (em (emit-op st (cat "CONCAT2 " (car a) " " (car b) " " (str rows) " "
+                                   (str (cdr a)) " " (str (cdr b))))))
+         (concat2-tree-pass (cddr items) rows (cdr em) (cons (cons (car em) (fx+ (cdr a) (cdr b))) acc))))))
+
+  ;; Reduces a non-empty list of (ref . cols) items into one ref via a balanced CONCAT2 tree.
+  (def- concat2-tree-reduce ((items (list (pair str i64))) (rows i64) (st ExecState)) -> (pair str ExecState)
+    (if (null (cdr items))
+      (cons (car (car items)) st)
+      (let ((p (concat2-tree-pass items rows st nil)))
+        (concat2-tree-reduce (car p) rows (cdr p)))))
+
+  ;; Builds (ref . (ax-len * inner)) items for N-way concat.
+  (def- concat2-collect-items ((ins (list gr/MlNode)) (refs (list str)) (ax i64) (inner i64)) -> (list (pair str i64))
+    (if (null ins)
+      nil
+      (cons (cons (car refs) (fx* (list-nth-i64 (gr/mlnode-shape (car ins)) ax) inner))
+            (concat2-collect-items (cdr ins) (cdr refs) ax inner))))
+
+  ;; Lowers N-way concat via a balanced CONCAT2 tree (O(N log N) memcpy, zero bool masks/where).
+  (def- lower-concat-tree ((ins (list gr/MlNode)) (in-refs (list str)) (ax i64)
+                           (rows i64) (inner i64) (st ExecState)) -> (pair str ExecState)
+    (concat2-tree-reduce (concat2-collect-items ins in-refs ax inner) rows st))
+
   ;; Copies disjoint concat regions and selects between them without rounding their values.
   (def- lower-concat-loop ((in-nodes (list gr/MlNode))
                            (refs (list str))
@@ -1135,6 +1172,84 @@
                            (cols (sh/shape-numel (list-drop-i64 (gr/mlnode-shape src) idx-rank))))
                       (cons 'ok (emit-op st (cat "SCATTER_ADD " (str rows) " " (str cols) " "
                                                  (car in-refs) " " (car (cdr in-refs)))))))
+                   ((eq op 'embedding-bag)
+                    (let* ((tbl (car ins))
+                           (tsh (gr/mlnode-shape tbl))
+                           (v (car tsh))
+                           (d (list-nth-i64 tsh 1))
+                           (b (car shape))
+                           (mode-code (car attrs))
+                           (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none")))
+                      (cons 'ok (emit-op st (cat "EMBEDDING_BAG " (car in-refs) " " (car (cdr in-refs)) " "
+                                                 (car (cdr (cdr in-refs))) " " w-ref " "
+                                                 (str v) " " (str b) " " (str d) " " (str mode-code))))))
+                   ((eq op 'embedding-bag-bwd)
+                    (let* ((gout (car ins))
+                           (gsh (gr/mlnode-shape gout))
+                           (b (car gsh))
+                           (d (list-nth-i64 gsh 1))
+                           (v (car attrs))
+                           (mode-code (car (cdr attrs)))
+                           (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none")))
+                      (cons 'ok (emit-op st (cat "EMBEDDING_BAG_BWD " (car in-refs) " " (car (cdr in-refs)) " "
+                                                 (car (cdr (cdr in-refs))) " " w-ref " "
+                                                 (str v) " " (str b) " " (str d) " " (str mode-code))))))
+                   ((eq op 'rowwise-adagrad-state)
+                    (let* ((wsh (gr/mlnode-shape (car ins)))
+                           (v (car wsh))
+                           (d (list-nth-i64 wsh 1))
+                           (wd-f (format-wire-scalar 'f64 (car attrs))))
+                      (if (eq (car wd-f) 'err)
+                        (cons 'err (cons (cdr wd-f) st))
+                        (cons 'ok (emit-op st (cat "ROWWISE_ADAGRAD_STATE " (car in-refs) " " (car (cdr in-refs)) " "
+                                                   (car (cdr (cdr in-refs))) " " (str v) " " (str d) " " (cdr wd-f)))))))
+                   ((eq op 'rowwise-adagrad-param)
+                    (let* ((wsh (gr/mlnode-shape (car ins)))
+                           (v (car wsh))
+                           (d (list-nth-i64 wsh 1))
+                           (lr-f (format-wire-scalar 'f64 (car attrs)))
+                           (wd-f (format-wire-scalar 'f64 (car (cdr attrs))))
+                           (eps-f (format-wire-scalar 'f64 (car (cdr (cdr attrs))))))
+                      (cond
+                        ((eq (car lr-f) 'err) (cons 'err (cons (cdr lr-f) st)))
+                        ((eq (car wd-f) 'err) (cons 'err (cons (cdr wd-f) st)))
+                        ((eq (car eps-f) 'err) (cons 'err (cons (cdr eps-f) st)))
+                        (t
+                         (cons 'ok (emit-op st (cat "ROWWISE_ADAGRAD_PARAM " (car in-refs) " " (car (cdr in-refs)) " "
+                                                    (car (cdr (cdr in-refs))) " " (str v) " " (str d) " "
+                                                    (cdr lr-f) " " (cdr wd-f) " " (cdr eps-f))))))))
+                   ((eq op 'jagged-to-padded)
+                    (let* ((vsh (gr/mlnode-shape (car ins)))
+                           (b (car shape))
+                           (ml (car attrs))
+                           (d (list-nth-i64 vsh 1))
+                           (pv-f (format-wire-scalar dt (car (cdr attrs)))))
+                      (if (eq (car pv-f) 'err)
+                        (cons 'err (cons (cdr pv-f) st))
+                        (cons 'ok (emit-op st (cat "JAGGED_TO_PADDED " dt-s " " (car in-refs) " " (car (cdr in-refs)) " "
+                                                   (str b) " " (str ml) " " (str d) " " (cdr pv-f)))))))
+                   ((eq op 'padded-to-jagged)
+                    (let* ((dsh (gr/mlnode-shape (car ins)))
+                           (b (car dsh))
+                           (ml (list-nth-i64 dsh 1))
+                           (d (list-nth-i64 dsh 2))
+                           (l (car attrs)))
+                      (cons 'ok (emit-op st (cat "PADDED_TO_JAGGED " (car in-refs) " " (car (cdr in-refs)) " "
+                                                 (str b) " " (str ml) " " (str d) " " (str l))))))
+                   ((eq op 'argsort)
+                    (let* ((a (car ins))
+                           (ax (car attrs))
+                           (desc-p (car (cdr attrs)))
+                           (rr (sh/shape-reduce (gr/mlnode-shape a) ax nil)))
+                      (if (not (eq (car rr) 'ok))
+                        (cons 'err (cons (cat "ml-exec-compiled!: argsort shape error: " (cdr rr)) st))
+                        (cons 'ok (emit-op st (cat "ARGSORT " (car in-refs) " "
+                                                   (str (at rr 3)) " " (str (at rr 4)) " " (str (at rr 5)) " "
+                                                   (if desc-p "1" "0")))))))
+                   ((eq op 'bucketize)
+                    (let ((right-p (car attrs)))
+                      (cons 'ok (emit-op st (cat "BUCKETIZE " (car in-refs) " " (car (cdr in-refs)) " "
+                                                 (if right-p "1" "0"))))))
                    ((eq op 'concat)
                     (let* ((axis (car attrs))
                            (first-sh (gr/mlnode-shape (car ins)))
@@ -1144,13 +1259,17 @@
                       (if (not (eq (car rr) 'ok))
                         (cons 'err (cons (cat "ml-exec-compiled!: concat shape error: " (cdr rr)) st))
                         (let ((inner (at rr 5)))
-                          (if (and (pairp (cdr ins)) (null (cddr ins)))
-                            ;; Match the eager CPU lowering: no padded outputs or selection mask.
-                            (cons 'ok (emit-op st (cat "CONCAT2 " (car in-refs) " " (cadr in-refs) " " (str (at rr 3)) " "
-                                                      (str (* (at rr 4) inner)) " "
-                                                      (str (* (list-nth-i64 (gr/mlnode-shape (cadr ins)) ax) inner)))))
-                            (let ((out-st (sh/shape-contiguous-strides shape)))
-                              (cons 'ok (lower-concat-loop ins in-refs ax 0 inner numel out-st nil st))))))))
+                          (cond
+                            ((and (pairp (cdr ins)) (null (cddr ins)))
+                             ;; Match the eager CPU lowering: no padded outputs or selection mask.
+                             (cons 'ok (emit-op st (cat "CONCAT2 " (car in-refs) " " (cadr in-refs) " " (str (at rr 3)) " "
+                                                       (str (* (at rr 4) inner)) " "
+                                                       (str (* (list-nth-i64 (gr/mlnode-shape (cadr ins)) ax) inner))))))
+                            ((pairp (cdr ins))
+                             (cons 'ok (lower-concat-tree ins in-refs ax (at rr 3) inner st)))
+                            (t
+                             (let ((out-st (sh/shape-contiguous-strides shape)))
+                               (cons 'ok (lower-concat-loop ins in-refs ax 0 inner numel out-st nil st)))))))))
                    ((eq op 'tril-mask)
                     (let* ((rf-ninf (format-wire-scalar dt (num/f64-ninf)))
                            (rf-zero (format-wire-scalar dt 0.0)))
@@ -1874,7 +1993,146 @@
              (rt-t (ten/tensor-from-rt-handle h (gr/mlnode-dtype nd) (gr/mlnode-shape nd))))
         (wrap-output-tensors (cdr out-idxs) node-map (cdr hs) (cons rt-t acc)))))
 
-  ;; Executes a precompiled CompiledGraph in ONE BATCH_RUN RPC and returns (ok . (list Tensor)).
+  ;; Binds symbolic input nodes to "p:<in-pos>" plan input refs for daemon-side PLAN_CREATE.
+  (def- prebind-plan-inputs ((in-nodes (list gr/MlNode)) (st ExecState)) -> ExecState
+    (if (null in-nodes)
+      st
+      (let* ((nd (car in-nodes))
+             (nidx (gr/mlnode-idx nd))
+             (in-pos (gr/mlnode-attrs nd)))
+        (prebind-plan-inputs (cdr in-nodes) (bind-node st nidx (cat "p:" (str in-pos)))))))
+
+  ;; Returns (cons t val) iff pure tensor t has all elements equal (or numel == 1), else (cons nil 0).
+  (def- uniform-const-val-loop ((xs (list any)) (v0 any)) -> bool
+    (cond
+      ((null xs) t)
+      ((equal (car xs) v0) (uniform-const-val-loop (cdr xs) v0))
+      (t nil)))
+
+  ;; Emits FILL ops for uniform/scalar const nodes inside a daemon plan (zero persistent handles).
+  ;; When allow-upload-p is true, uploads non-uniform const tensors once and records handles in temp-hs.
+  (def- prebind-plan-consts! ((sess rt/RtSession)
+                              (const-nodes (list gr/MlNode))
+                              (allow-upload-p bool)
+                              (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+    (if (null const-nodes)
+      (cons 'ok st)
+      (let* ((nd (car const-nodes))
+             (nidx (gr/mlnode-idx nd))
+             (ct (gr/mlnode-const-tensor nd))
+             (dt (ten/tensor-dtype ct))
+             (n (ten/tensor-numel ct))
+             (vals (if (and (ten/tensor-is-pure-p ct) (fx> n 0) (fx<= n 4096))
+                     (ten/tensor-to-list ct)
+                     nil))
+             (rf (if (and (pairp vals) (uniform-const-val-loop (cdr vals) (car vals)))
+                   (format-wire-scalar dt (car vals))
+                   (cons 'err "non-uniform"))))
+        (cond
+          ((eq (car rf) 'ok)
+           (let* ((em (emit-op st (cat "FILL " (str dt) " " (str n) " " (cdr rf))))
+                  (st1 (bind-node (cdr em) nidx (car em))))
+             (prebind-plan-consts! sess (cdr const-nodes) allow-upload-p st1)))
+          (allow-upload-p
+           (let ((rb (bind-tensor-to-node! sess nidx ct st)))
+             (if (eq (car rb) 'err)
+               rb
+               (prebind-plan-consts! sess (cdr const-nodes) allow-upload-p (cdr rb)))))
+          (t (cons 'err (cons "non-uniform const requires upload" st)))))))
+
+  ;; Lowers a FusedPlan once with p:<idx> inputs and registers it as a daemon-side RtCompiledPlan.
+  ;; Returns updated step-kids map with "__plan:id" and "__plan:const-hs" on success, or original step-kids on fallback.
+  (def- attach-daemon-plan! ((sess rt/RtSession)
+                             (plan fu/FusedPlan)
+                             (sk any)
+                             (allow-upload-p bool)) -> any (!io !fs !net !try)
+    (let ((tr
+            (xa-try
+              (lambda ()
+                (let* ((g (fu/fusedplan-graph plan))
+                       (n-inputs (length (gr/mlgraph-input-specs g)))
+                       (out-idxs (gr/mlgraph-output-idxs g))
+                       (node-map (get sk "__plan:node-map"))
+                       (in-nodes (get sk "__plan:in-nodes"))
+                       (const-nodes (get sk "__plan:const-nodes"))
+                       (is-cuda (equal (rt/rtsession-backend sess) "cuda"))
+                       (has-cublas (if is-cuda (map-get-or sk "__cuda:has-cublas" nil) nil))
+                       (cuda-arch (if is-cuda (map-get-or sk "__cuda:arch" 'sm_80) 'sm_80))
+                       (st0 (prebind-plan-inputs in-nodes (make-execstate nil 0 (map) nil is-cuda has-cublas cuda-arch sk)))
+                       (rc (prebind-plan-consts! sess const-nodes allow-upload-p st0)))
+                  (if (eq (car rc) 'err)
+                    (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rc))))))
+                      sk)
+                    (let* ((st1 (cdr rc))
+                           (rl (lower-steps-loop! sess (fu/fusedplan-steps plan) sk node-map st1)))
+                      (if (eq (car rl) 'err)
+                        (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rl))))))
+                          sk)
+                        (let* ((st2 (cdr rl))
+                               (re (ensure-output-regs! sess out-idxs node-map (map) st2 nil)))
+                          (if (eq (car re) 'err)
+                            (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr re))))))
+                              sk)
+                            (let* ((out-regs (car (cdr re)))
+                                   (st3 (cdr (cdr re)))
+                                   (rp (rt/rt-plan-create sess n-inputs out-regs (reverse (execstate-ops st3)))))
+                              (if (eq (car rp) 'err)
+                                (let ((_fr (free-handles-loop! sess (execstate-temp-hs st3))))
+                                  sk)
+                                (put (put sk "__plan:id" (cdr rp))
+                                     "__plan:const-hs" (execstate-temp-hs st3))))))))))))))
+      (if (eq (at tr 0) 'ok) (at tr 1) sk)))
+
+  ;; Builds a direct rt-op FusedPlan (skipping small-cluster C11 software-SIMT kernels on CPU).
+  (def- build-direct-steps-loop ((nodes (list gr/MlNode)) (sidx i64) (acc (list fu/FusedStep))) -> (list fu/FusedStep)
+    (if (null nodes)
+      (reverse acc)
+      (let ((nd (car nodes)))
+        (if (eq (gr/mlnode-kind nd) 'op)
+          (build-direct-steps-loop (cdr nodes) (fx+ sidx 1)
+                                   (cons (fu/make-fusedstep sidx 'rt-op nil nil nil nil nil nil nil nil nd) acc))
+          (build-direct-steps-loop (cdr nodes) sidx acc)))))
+
+  ;; Compiles f into a fast daemon-side compiled plan: on CPU uses direct AVX-512F rt_ops without
+  ;; software-SIMT tiny-kernel launch overhead; on CUDA uses full fused PTX ml-compile-plan.
+  (def (ml-compile-fast !e) ((sess rt/RtSession)
+                             (name str)
+                             (version i64)
+                             (f (fn (any) any !e))
+                             (input-specs (list any))
+                             (fast-math-p bool)) -> (pair sym any) (!io !fs !net !try !e)
+    (if (equal (rt/rtsession-backend sess) "cuda")
+      (ml-compile-plan sess name version f input-specs fast-math-p)
+      (let ((rc (gr/ml-capture name version f input-specs fast-math-p)))
+        (if (eq (car rc) 'err)
+          rc
+          (let* ((g (gr/graph-optimize (cdr rc)))
+                 (nodes (gr/mlgraph-nodes g))
+                 (steps (build-direct-steps-loop nodes 0 nil))
+                 (nops (length steps))
+                 (plan (fu/make-fusedplan g steps nops nops nil))
+                 (node-map (build-node-map-loop nodes (map)))
+                 (io-pair (collect-io-nodes-loop nodes nil nil))
+                 (sk0 (put (put (put (put (map) "__plan:node-map" node-map)
+                                     "__plan:in-nodes" (car io-pair))
+                                "__plan:const-nodes" (cdr io-pair))
+                           "__runtime:session-dir" (rt/rtsession-dir sess)))
+                 (sk1 (attach-daemon-plan! sess plan sk0 t)))
+            (cons 'ok (make-compiledgraph plan sk1 nil)))))))
+
+  ;; Collects contiguous offset-0 non-view rt-handles for fast PLAN_RUN dispatch, or returns nil if fallback needed.
+  (def- collect-fast-input-hs ((ts (list ten/Tensor)) (acc (list i64))) -> (? (list i64))
+    (if (null ts)
+      (reverse acc)
+      (let ((t (car ts)))
+        (if (and (ten/tensor-is-rt-p t)
+                 (ten/tensor-contiguous-p t)
+                 (fx= (ten/tensor-offset t) 0)
+                 (not (is-view-op-node-p (ten/tensor-node t))))
+          (collect-fast-input-hs (cdr ts) (cons (ten/tensor-rt-handle t) acc))
+          nil))))
+
+  ;; Executes a precompiled CompiledGraph via daemon PLAN_RUN (fast path) or BATCH_RUN fallback.
   (def ml-exec-compiled! ((sess rt/RtSession)
                           (cg CompiledGraph)
                           (input-tensors (list ten/Tensor))
@@ -1896,46 +2154,58 @@
                    (node-map (if (has sk "__plan:node-map")
                                (get sk "__plan:node-map")
                                (build-node-map-loop (gr/mlgraph-nodes g) (map))))
-                   (is-cuda (equal (rt/rtsession-backend sess) "cuda"))
-                   (has-cublas (if is-cuda
-                                 (if (has sk "__cuda:has-cublas")
-                                   (get sk "__cuda:has-cublas")
-                                   (rt/rt-session-has-cublas sess))
-                                 nil))
-                   (cuda-arch (if is-cuda
-                                (if (has sk "__cuda:arch")
-                                  (get sk "__cuda:arch")
-                                  (rt/rt-session-arch sess))
-                                'sm_80))
-                   (st0 (make-execstate nil 0 (map) nil is-cuda has-cublas cuda-arch sk))
-                   (in-vec (if (null input-tensors) (vec) (apply vec input-tensors)))
-                   (rp (if (and (has sk "__plan:in-nodes") (has sk "__plan:const-nodes"))
-                         (let ((ri (prebind-input-nodes! sess (get sk "__plan:in-nodes") in-vec st0)))
-                           (if (eq (car ri) 'err)
-                             ri
-                             (prebind-const-nodes! sess (get sk "__plan:const-nodes") (cdr ri))))
-                         (prebind-inputs-consts! sess (gr/mlgraph-nodes g) in-vec st0))))
-              (if (eq (car rp) 'err)
-                (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rp))))))
-                  (cons 'err (car (cdr rp))))
-                (let* ((st1 (cdr rp))
-                       (rl (lower-steps-loop! sess
-                                              (fu/fusedplan-steps plan)
-                                              sk
-                                              node-map
-                                              st1)))
-                  (if (eq (car rl) 'err)
-                    (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rl))))))
-                      (cons 'err (car (cdr rl))))
-                    (let* ((st2 (cdr rl))
-                           (re (ensure-output-regs! sess out-idxs node-map (map) st2 nil)))
-                      (if (eq (car re) 'err)
-                        (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr re))))))
-                          (cons 'err (car (cdr re))))
-                        (let* ((out-regs (car (cdr re)))
-                               (st3 (cdr (cdr re)))
-                               (rb (rt/rt-batch-run sess donate-hs out-regs (reverse (execstate-ops st3))))
-                               (_fr (free-handles-loop! sess (execstate-temp-hs st3))))
-                          (if (eq (car rb) 'err)
-                            rb
-                            (cons 'ok (wrap-output-tensors out-idxs node-map (cdr rb) nil))))))))))))))))
+                   (pid (map-get-or sk "__plan:id" 0))
+                   (fast-in-hs
+                     (cond
+                       ((and (fx> pid 0) (not (null input-tensors)))
+                        (collect-fast-input-hs input-tensors nil))
+                       ((and (fx> pid 0) (null input-tensors)) '())
+                       (t nil))))
+              (if (and (fx> pid 0) (or (null input-tensors) (not (null fast-in-hs))))
+                (let ((rp (rt/rt-plan-run sess pid (if (null input-tensors) nil fast-in-hs) donate-hs)))
+                  (if (eq (car rp) 'err)
+                    rp
+                    (cons 'ok (wrap-output-tensors out-idxs node-map (cdr rp) nil))))
+                (let* ((is-cuda (equal (rt/rtsession-backend sess) "cuda"))
+                       (has-cublas (if is-cuda
+                                     (if (has sk "__cuda:has-cublas")
+                                       (get sk "__cuda:has-cublas")
+                                       (rt/rt-session-has-cublas sess))
+                                     nil))
+                       (cuda-arch (if is-cuda
+                                    (if (has sk "__cuda:arch")
+                                      (get sk "__cuda:arch")
+                                      (rt/rt-session-arch sess))
+                                    'sm_80))
+                       (st0 (make-execstate nil 0 (map) nil is-cuda has-cublas cuda-arch sk))
+                       (in-vec (if (null input-tensors) (vec) (apply vec input-tensors)))
+                       (rp (if (and (has sk "__plan:in-nodes") (has sk "__plan:const-nodes"))
+                             (let ((ri (prebind-input-nodes! sess (get sk "__plan:in-nodes") in-vec st0)))
+                               (if (eq (car ri) 'err)
+                                 ri
+                                 (prebind-const-nodes! sess (get sk "__plan:const-nodes") (cdr ri))))
+                             (prebind-inputs-consts! sess (gr/mlgraph-nodes g) in-vec st0))))
+                  (if (eq (car rp) 'err)
+                    (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rp))))))
+                      (cons 'err (car (cdr rp))))
+                    (let* ((st1 (cdr rp))
+                           (rl (lower-steps-loop! sess
+                                                  (fu/fusedplan-steps plan)
+                                                  sk
+                                                  node-map
+                                                  st1)))
+                      (if (eq (car rl) 'err)
+                        (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rl))))))
+                          (cons 'err (car (cdr rl))))
+                        (let* ((st2 (cdr rl))
+                               (re (ensure-output-regs! sess out-idxs node-map (map) st2 nil)))
+                          (if (eq (car re) 'err)
+                            (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr re))))))
+                              (cons 'err (car (cdr re))))
+                            (let* ((out-regs (car (cdr re)))
+                                   (st3 (cdr (cdr re)))
+                                   (rb (rt/rt-batch-run sess donate-hs out-regs (reverse (execstate-ops st3))))
+                                   (_fr (free-handles-loop! sess (execstate-temp-hs st3))))
+                              (if (eq (car rb) 'err)
+                                rb
+                                (cons 'ok (wrap-output-tensors out-idxs node-map (cdr rb) nil))))))))))))))))))

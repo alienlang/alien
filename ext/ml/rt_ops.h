@@ -3037,7 +3037,7 @@ static bool rt_op_gemm(RtState *st, const RtSlot *a, const RtSlot *b,
         }
         return true;
     }
-    if (M >= 2 && (double)M * (double)N * (double)K >= 262144.0) {
+    if (M >= 2 && (double)M * (double)N * (double)K >= 4194304.0) {
         RtGemmPoolCtx gctx = {
             a->dtype, a->host_ptr, b->host_ptr, out->host_ptr,
             M, N, K, trans_a, trans_b
@@ -3133,7 +3133,7 @@ static bool rt_op_bmm(RtState *st, const RtSlot *a, const RtSlot *b,
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
     if (bmn == 0 || K == 0) return true;
-    if (B >= 2 && (double)B * (double)M * (double)N * (double)K >= 262144.0) {
+    if (B >= 2 && (double)B * (double)M * (double)N * (double)K >= 4194304.0) {
         RtBmmPoolCtx bctx = {
             a->dtype, a->host_ptr, b->host_ptr, out->host_ptr,
             B, M, N, K, mk, kn, mn, trans_a, trans_b
@@ -3422,7 +3422,15 @@ static bool rt_op_scatter_add(RtState *st, int64_t rows, int64_t cols,
         if (src->dtype == DT_F32) {
             const float *sp = (const float *)src->host_ptr + i * cols;
             float *dp = (float *)out->host_ptr + r * cols;
-            for (int64_t c = 0; c < cols; ++c) dp[c] += sp[c];
+            int64_t c = 0;
+#if defined(__AVX512F__)
+            for (; c + 16 <= cols; c += 16) {
+                __m512 dv = _mm512_loadu_ps(dp + c);
+                __m512 sv = _mm512_loadu_ps(sp + c);
+                _mm512_storeu_ps(dp + c, _mm512_add_ps(dv, sv));
+            }
+#endif
+            for (; c < cols; ++c) dp[c] += sp[c];
         } else {
             const double *sp = (const double *)src->host_ptr + i * cols;
             double *dp = (double *)out->host_ptr + r * cols;
@@ -6185,6 +6193,675 @@ static bool rt_op_paged_attn(RtState *st,
 
     free(scratch);
     if (heap_tokmap) { free(tok_to_b); free(tok_to_qlocal); }
+    return true;
+}
+
+static inline int64_t rt_read_idx_elem(const RtSlot *s, int64_t i) {
+    return (s->dtype == DT_I32) ? (int64_t)((const int32_t *)s->host_ptr)[i]
+                                : ((const int64_t *)s->host_ptr)[i];
+}
+
+/* 13. Fused CSR EmbeddingBag forward (sum / mean / weighted sum, matches torch.nn.functional.embedding_bag) */
+static bool rt_op_embedding_bag(RtState *st, const RtSlot *table, const RtSlot *values,
+                                const RtSlot *offsets, const RtSlot *weights,
+                                int64_t V, int64_t B, int64_t D, int mode,
+                                uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (table && table->is_cuda) || (values && values->is_cuda) ||
+        (offsets && offsets->is_cuda) || (weights && weights->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    int64_t vd = 0, bd = 0;
+    if (!table || !values || !offsets ||
+        (table->dtype != DT_F32 && table->dtype != DT_F64) ||
+        (values->dtype != DT_I32 && values->dtype != DT_I64) ||
+        (offsets->dtype != DT_I32 && offsets->dtype != DT_I64) ||
+        (weights && (weights->dtype != table->dtype || weights->numel < values->numel)) ||
+        (weights && mode != 0) ||
+        (mode != 0 && mode != 1) ||
+        V < 0 || B < 0 || D < 0 || B >= offsets->numel ||
+        __builtin_mul_overflow(V, D, &vd) || __builtin_mul_overflow(B, D, &bd) ||
+        table->numel < vd)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid embedding_bag args");
+
+    int64_t L = values->numel;
+    int64_t prev_off = rt_read_idx_elem(offsets, 0);
+    if (prev_off < 0 || prev_off > L)
+        return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag offset out of bounds");
+    for (int64_t b = 1; b <= B; ++b) {
+        int64_t cur = rt_read_idx_elem(offsets, b);
+        if (cur < prev_off || cur > L)
+            return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag non-monotonic or OOB offset");
+        prev_off = cur;
+    }
+
+    int slot = rt_alloc_slot(st, table->dtype, bd, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    if (bd == 0) return true;
+
+    if (table->dtype == DT_F32) {
+        const float *tp = (const float *)table->host_ptr;
+        const float *wp = weights ? (const float *)weights->host_ptr : NULL;
+        float *op = (float *)out->host_ptr;
+        for (int64_t b = 0; b < B; ++b) {
+            int64_t s0 = rt_read_idx_elem(offsets, b);
+            int64_t s1 = rt_read_idx_elem(offsets, b + 1);
+            float *dst = op + b * D;
+            for (int64_t k = s0; k < s1; ++k) {
+                int64_t r = rt_read_idx_elem(values, k);
+                if (r < 0 || r >= V) {
+                    rt_free_slot_idx(st, slot); *out_h = 0;
+                    return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag value index out of bounds");
+                }
+                const float *src = tp + r * D;
+                int64_t d = 0;
+                if (!wp) {
+#if defined(__AVX512F__)
+                    for (; d + 16 <= D; d += 16) {
+                        __m512 acc = _mm512_loadu_ps(dst + d);
+                        __m512 row = _mm512_loadu_ps(src + d);
+                        _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, row));
+                    }
+#endif
+                    for (; d < D; ++d) dst[d] += src[d];
+                } else {
+                    float w = wp[k];
+#if defined(__AVX512F__)
+                    __m512 wv = _mm512_set1_ps(w);
+                    for (; d + 16 <= D; d += 16) {
+                        __m512 acc = _mm512_loadu_ps(dst + d);
+                        __m512 row = _mm512_loadu_ps(src + d);
+                        _mm512_storeu_ps(dst + d, _mm512_add_ps(acc, _mm512_mul_ps(row, wv)));
+                    }
+#endif
+                    for (; d < D; ++d) dst[d] += src[d] * w;
+                }
+            }
+            if (mode == 1 && (s1 - s0) > 1) {
+                float inv = 1.0f / (float)(s1 - s0);
+                int64_t d = 0;
+#if defined(__AVX512F__)
+                __m512 iv = _mm512_set1_ps(inv);
+                for (; d + 16 <= D; d += 16)
+                    _mm512_storeu_ps(dst + d, _mm512_mul_ps(_mm512_loadu_ps(dst + d), iv));
+#endif
+                for (; d < D; ++d) dst[d] *= inv;
+            }
+        }
+    } else {
+        const double *tp = (const double *)table->host_ptr;
+        const double *wp = weights ? (const double *)weights->host_ptr : NULL;
+        double *op = (double *)out->host_ptr;
+        for (int64_t b = 0; b < B; ++b) {
+            int64_t s0 = rt_read_idx_elem(offsets, b);
+            int64_t s1 = rt_read_idx_elem(offsets, b + 1);
+            double *dst = op + b * D;
+            for (int64_t k = s0; k < s1; ++k) {
+                int64_t r = rt_read_idx_elem(values, k);
+                if (r < 0 || r >= V) {
+                    rt_free_slot_idx(st, slot); *out_h = 0;
+                    return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag value index out of bounds");
+                }
+                const double *src = tp + r * D;
+                if (!wp) {
+                    for (int64_t d = 0; d < D; ++d) dst[d] += src[d];
+                } else {
+                    double w = wp[k];
+                    for (int64_t d = 0; d < D; ++d) dst[d] += src[d] * w;
+                }
+            }
+            if (mode == 1 && (s1 - s0) > 1) {
+                double inv = 1.0 / (double)(s1 - s0);
+                for (int64_t d = 0; d < D; ++d) dst[d] *= inv;
+            }
+        }
+    }
+    return true;
+}
+
+/* 14. Fused CSR EmbeddingBag backward directly into [V, D] gradient table */
+static bool rt_op_embedding_bag_bwd(RtState *st, const RtSlot *grad_out, const RtSlot *values,
+                                    const RtSlot *offsets, const RtSlot *weights,
+                                    int64_t V, int64_t B, int64_t D, int mode,
+                                    uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (grad_out && grad_out->is_cuda) || (values && values->is_cuda) ||
+        (offsets && offsets->is_cuda) || (weights && weights->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    int64_t vd = 0, bd = 0;
+    if (!grad_out || !values || !offsets ||
+        (grad_out->dtype != DT_F32 && grad_out->dtype != DT_F64) ||
+        (values->dtype != DT_I32 && values->dtype != DT_I64) ||
+        (offsets->dtype != DT_I32 && offsets->dtype != DT_I64) ||
+        (weights && (weights->dtype != grad_out->dtype || weights->numel < values->numel)) ||
+        (weights && mode != 0) ||
+        (mode != 0 && mode != 1) ||
+        V < 0 || B < 0 || D < 0 || B >= offsets->numel ||
+        __builtin_mul_overflow(V, D, &vd) || __builtin_mul_overflow(B, D, &bd) ||
+        grad_out->numel < bd)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid embedding_bag_bwd args");
+
+    int64_t L = values->numel;
+    int64_t prev_off = rt_read_idx_elem(offsets, 0);
+    if (prev_off < 0 || prev_off > L)
+        return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag_bwd offset out of bounds");
+    for (int64_t b = 1; b <= B; ++b) {
+        int64_t cur = rt_read_idx_elem(offsets, b);
+        if (cur < prev_off || cur > L)
+            return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag_bwd non-monotonic or OOB offset");
+        prev_off = cur;
+    }
+
+    int slot = rt_alloc_slot(st, grad_out->dtype, vd, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    if (vd == 0 || L == 0) return true;
+
+    if (grad_out->dtype == DT_F32) {
+        const float *gp = (const float *)grad_out->host_ptr;
+        const float *wp = weights ? (const float *)weights->host_ptr : NULL;
+        float *op = (float *)out->host_ptr;
+        for (int64_t b = 0; b < B; ++b) {
+            int64_t s0 = rt_read_idx_elem(offsets, b);
+            int64_t s1 = rt_read_idx_elem(offsets, b + 1);
+            if (s0 >= s1) continue;
+            const float *gsrc = gp + b * D;
+            float mean_scale = (mode == 1) ? (1.0f / (float)(s1 - s0)) : 1.0f;
+            for (int64_t k = s0; k < s1; ++k) {
+                int64_t r = rt_read_idx_elem(values, k);
+                if (r < 0 || r >= V) {
+                    rt_free_slot_idx(st, slot); *out_h = 0;
+                    return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag_bwd index out of bounds");
+                }
+                float scale = wp ? wp[k] : mean_scale;
+                float *dst = op + r * D;
+                int64_t d = 0;
+                if (scale == 1.0f) {
+#if defined(__AVX512F__)
+                    for (; d + 16 <= D; d += 16)
+                        _mm512_storeu_ps(dst + d, _mm512_add_ps(_mm512_loadu_ps(dst + d), _mm512_loadu_ps(gsrc + d)));
+#endif
+                    for (; d < D; ++d) dst[d] += gsrc[d];
+                } else {
+#if defined(__AVX512F__)
+                    __m512 sv = _mm512_set1_ps(scale);
+                    for (; d + 16 <= D; d += 16)
+                        _mm512_storeu_ps(dst + d, _mm512_add_ps(_mm512_loadu_ps(dst + d), _mm512_mul_ps(_mm512_loadu_ps(gsrc + d), sv)));
+#endif
+                    for (; d < D; ++d) dst[d] += gsrc[d] * scale;
+                }
+            }
+        }
+    } else {
+        const double *gp = (const double *)grad_out->host_ptr;
+        const double *wp = weights ? (const double *)weights->host_ptr : NULL;
+        double *op = (double *)out->host_ptr;
+        for (int64_t b = 0; b < B; ++b) {
+            int64_t s0 = rt_read_idx_elem(offsets, b);
+            int64_t s1 = rt_read_idx_elem(offsets, b + 1);
+            if (s0 >= s1) continue;
+            const double *gsrc = gp + b * D;
+            double mean_scale = (mode == 1) ? (1.0 / (double)(s1 - s0)) : 1.0;
+            for (int64_t k = s0; k < s1; ++k) {
+                int64_t r = rt_read_idx_elem(values, k);
+                if (r < 0 || r >= V) {
+                    rt_free_slot_idx(st, slot); *out_h = 0;
+                    return rt_op_err(errcode, errbuf, errsz, "OOB", "embedding_bag_bwd index out of bounds");
+                }
+                double scale = wp ? wp[k] : mean_scale;
+                double *dst = op + r * D;
+                for (int64_t d = 0; d < D; ++d) dst[d] += gsrc[d] * scale;
+            }
+        }
+    }
+    return true;
+}
+
+/* 15a. Fused RowWiseAdagrad state update: new_sum_sq[v] = sum_sq[v] + mean_d((g[v,d] + wd*w[v,d])^2) */
+static bool rt_op_rowwise_adagrad_state(RtState *st, const RtSlot *weight, const RtSlot *grad,
+                                        const RtSlot *sum_sq, int64_t V, int64_t D, double wd,
+                                        uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (weight && weight->is_cuda) || (grad && grad->is_cuda) || (sum_sq && sum_sq->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    int64_t vd = 0;
+    if (!weight || !grad || !sum_sq ||
+        (weight->dtype != DT_F32 && weight->dtype != DT_F64) ||
+        grad->dtype != weight->dtype || sum_sq->dtype != weight->dtype ||
+        V < 0 || D <= 0 || __builtin_mul_overflow(V, D, &vd) ||
+        weight->numel < vd || grad->numel < vd || sum_sq->numel < V)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid rowwise_adagrad_state args");
+    int slot = rt_alloc_slot_ex(st, weight->dtype, V, false, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    if (weight->dtype == DT_F32) {
+        const float *wp = (const float *)weight->host_ptr;
+        const float *gp = (const float *)grad->host_ptr;
+        const float *sp = (const float *)sum_sq->host_ptr;
+        float *op = (float *)out->host_ptr;
+        float wdf = (float)wd;
+        float inv_d = 1.0f / (float)D;
+        for (int64_t v = 0; v < V; ++v) {
+            const float *gr = gp + v * D;
+            float acc = 0.0f;
+            if (wdf == 0.0f) {
+                int64_t d = 0;
+#if defined(__AVX512F__)
+                __m512 sumv = _mm512_setzero_ps();
+                for (; d + 16 <= D; d += 16) {
+                    __m512 gv = _mm512_loadu_ps(gr + d);
+                    sumv = _mm512_add_ps(sumv, _mm512_mul_ps(gv, gv));
+                }
+                acc = _mm512_reduce_add_ps(sumv);
+#endif
+                for (; d < D; ++d) acc += gr[d] * gr[d];
+            } else {
+                const float *wr = wp + v * D;
+                for (int64_t d = 0; d < D; ++d) {
+                    float ge = gr[d] + wdf * wr[d];
+                    acc += ge * ge;
+                }
+            }
+            op[v] = (acc == 0.0f) ? sp[v] : (sp[v] + acc * inv_d);
+        }
+    } else {
+        const double *wp = (const double *)weight->host_ptr;
+        const double *gp = (const double *)grad->host_ptr;
+        const double *sp = (const double *)sum_sq->host_ptr;
+        double *op = (double *)out->host_ptr;
+        double inv_d = 1.0 / (double)D;
+        for (int64_t v = 0; v < V; ++v) {
+            const double *gr = gp + v * D;
+            const double *wr = wp + v * D;
+            double acc = 0.0;
+            for (int64_t d = 0; d < D; ++d) {
+                double ge = (wd == 0.0) ? gr[d] : (gr[d] + wd * wr[d]);
+                acc += ge * ge;
+            }
+            op[v] = (acc == 0.0) ? sp[v] : (sp[v] + acc * inv_d);
+        }
+    }
+    return true;
+}
+
+/* 15b. Fused RowWiseAdagrad param update: new_w[v,d] = w[v,d] - lr * g_eff / (sqrt(new_sum_sq[v]) + eps) */
+static bool rt_op_rowwise_adagrad_param(RtState *st, const RtSlot *weight, const RtSlot *grad,
+                                        const RtSlot *new_sum_sq, int64_t V, int64_t D,
+                                        double lr, double wd, double eps,
+                                        uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (weight && weight->is_cuda) || (grad && grad->is_cuda) || (new_sum_sq && new_sum_sq->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    int64_t vd = 0;
+    if (!weight || !grad || !new_sum_sq ||
+        (weight->dtype != DT_F32 && weight->dtype != DT_F64) ||
+        grad->dtype != weight->dtype || new_sum_sq->dtype != weight->dtype ||
+        V < 0 || D <= 0 || __builtin_mul_overflow(V, D, &vd) ||
+        weight->numel < vd || grad->numel < vd || new_sum_sq->numel < V)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid rowwise_adagrad_param args");
+    int slot = rt_alloc_slot_ex(st, weight->dtype, vd, false, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    if (weight->dtype == DT_F32) {
+        const float *wp = (const float *)weight->host_ptr;
+        const float *gp = (const float *)grad->host_ptr;
+        const float *sp = (const float *)new_sum_sq->host_ptr;
+        float *op = (float *)out->host_ptr;
+        float lrf = (float)lr, wdf = (float)wd, epsf = (float)eps;
+        for (int64_t v = 0; v < V; ++v) {
+            const float *wr = wp + v * D;
+            const float *gr = gp + v * D;
+            float *dst = op + v * D;
+            if (wdf == 0.0f) {
+                bool nonzero = false;
+                for (int64_t d = 0; d < D; ++d) {
+                    if (gr[d] != 0.0f) { nonzero = true; break; }
+                }
+                if (!nonzero) {
+                    memcpy(dst, wr, (size_t)D * sizeof(float));
+                    continue;
+                }
+                float scale = lrf / (sqrtf(sp[v]) + epsf);
+                int64_t d = 0;
+#if defined(__AVX512F__)
+                __m512 sv = _mm512_set1_ps(scale);
+                for (; d + 16 <= D; d += 16) {
+                    __m512 wv = _mm512_loadu_ps(wr + d);
+                    __m512 gv = _mm512_loadu_ps(gr + d);
+                    _mm512_storeu_ps(dst + d, _mm512_sub_ps(wv, _mm512_mul_ps(gv, sv)));
+                }
+#endif
+                for (; d < D; ++d) dst[d] = wr[d] - gr[d] * scale;
+            } else {
+                float scale = lrf / (sqrtf(sp[v]) + epsf);
+                for (int64_t d = 0; d < D; ++d) {
+                    float ge = gr[d] + wdf * wr[d];
+                    dst[d] = wr[d] - ge * scale;
+                }
+            }
+        }
+    } else {
+        const double *wp = (const double *)weight->host_ptr;
+        const double *gp = (const double *)grad->host_ptr;
+        const double *sp = (const double *)new_sum_sq->host_ptr;
+        double *op = (double *)out->host_ptr;
+        for (int64_t v = 0; v < V; ++v) {
+            const double *wr = wp + v * D;
+            const double *gr = gp + v * D;
+            double *dst = op + v * D;
+            if (wd == 0.0) {
+                bool nonzero = false;
+                for (int64_t d = 0; d < D; ++d) {
+                    if (gr[d] != 0.0) { nonzero = true; break; }
+                }
+                if (!nonzero) {
+                    memcpy(dst, wr, (size_t)D * sizeof(double));
+                    continue;
+                }
+            }
+            double scale = lr / (sqrt(sp[v]) + eps);
+            for (int64_t d = 0; d < D; ++d) {
+                double ge = (wd == 0.0) ? gr[d] : (gr[d] + wd * wr[d]);
+                dst[d] = wr[d] - ge * scale;
+            }
+        }
+    }
+    return true;
+}
+
+/* 16. Jagged CSR [L, D] -> Padded Dense [B, max_len, D] */
+static bool rt_op_jagged_to_padded(RtState *st, const RtSlot *values, const RtSlot *offsets,
+                                   int64_t B, int64_t max_len, int64_t D, const AlienArg *pad_val,
+                                   uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (values && values->is_cuda) || (offsets && offsets->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    int64_t bm = 0, bmd = 0;
+    if (!values || !offsets || !pad_val ||
+        (values->dtype != DT_F32 && values->dtype != DT_F64 && values->dtype != DT_I32 && values->dtype != DT_I64) ||
+        (offsets->dtype != DT_I32 && offsets->dtype != DT_I64) ||
+        B < 0 || max_len < 0 || D <= 0 || B >= offsets->numel ||
+        (values->numel % D) != 0 ||
+        __builtin_mul_overflow(B, max_len, &bm) || __builtin_mul_overflow(bm, D, &bmd))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid jagged_to_padded args");
+    int64_t L = values->numel / D;
+    int64_t prev = rt_read_idx_elem(offsets, 0);
+    if (prev < 0 || prev > L)
+        return rt_op_err(errcode, errbuf, errsz, "OOB", "jagged_to_padded offset out of bounds");
+    for (int64_t b = 1; b <= B; ++b) {
+        int64_t cur = rt_read_idx_elem(offsets, b);
+        if (cur < prev || cur > L)
+            return rt_op_err(errcode, errbuf, errsz, "OOB", "jagged_to_padded non-monotonic or OOB offset");
+        prev = cur;
+    }
+    int slot = rt_alloc_slot_ex(st, values->dtype, bmd, false, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    if (bmd == 0) return true;
+    /* Fill padding value across output, then copy valid prefix per batch element. */
+    if (values->dtype == DT_F32) {
+        float pv = pad_val->val.f32;
+        float *op = (float *)out->host_ptr;
+        for (int64_t i = 0; i < bmd; ++i) op[i] = pv;
+    } else if (values->dtype == DT_F64) {
+        double pv = pad_val->val.f64;
+        double *op = (double *)out->host_ptr;
+        for (int64_t i = 0; i < bmd; ++i) op[i] = pv;
+    } else if (values->dtype == DT_I32) {
+        int32_t pv = pad_val->val.i32;
+        int32_t *op = (int32_t *)out->host_ptr;
+        for (int64_t i = 0; i < bmd; ++i) op[i] = pv;
+    } else {
+        int64_t pv = pad_val->val.i64;
+        int64_t *op = (int64_t *)out->host_ptr;
+        for (int64_t i = 0; i < bmd; ++i) op[i] = pv;
+    }
+    size_t row_bytes = (size_t)D * rt_dtype_size(values->dtype);
+    const uint8_t *vp = (const uint8_t *)values->host_ptr;
+    uint8_t *op_b = (uint8_t *)out->host_ptr;
+    for (int64_t b = 0; b < B; ++b) {
+        int64_t s0 = rt_read_idx_elem(offsets, b);
+        int64_t s1 = rt_read_idx_elem(offsets, b + 1);
+        int64_t cnt = s1 - s0;
+        if (cnt > max_len) cnt = max_len;
+        if (cnt > 0) {
+            memcpy(op_b + (size_t)(b * max_len) * row_bytes,
+                   vp + (size_t)s0 * row_bytes,
+                   (size_t)cnt * row_bytes);
+        }
+    }
+    return true;
+}
+
+/* 17. Padded Dense [B, max_len, D] -> Jagged CSR [L, D] (exact dual / VJP of jagged_to_padded) */
+static bool rt_op_padded_to_jagged(RtState *st, const RtSlot *dense, const RtSlot *offsets,
+                                   int64_t B, int64_t max_len, int64_t D, int64_t L,
+                                   uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (dense && dense->is_cuda) || (offsets && offsets->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    int64_t bm = 0, bmd = 0, ld = 0;
+    if (!dense || !offsets ||
+        (dense->dtype != DT_F32 && dense->dtype != DT_F64 && dense->dtype != DT_I32 && dense->dtype != DT_I64) ||
+        (offsets->dtype != DT_I32 && offsets->dtype != DT_I64) ||
+        B < 0 || max_len < 0 || D <= 0 || L < 0 || B >= offsets->numel ||
+        __builtin_mul_overflow(B, max_len, &bm) || __builtin_mul_overflow(bm, D, &bmd) ||
+        __builtin_mul_overflow(L, D, &ld) || dense->numel < bmd)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid padded_to_jagged args");
+    int64_t prev = rt_read_idx_elem(offsets, 0);
+    if (prev < 0 || prev > L)
+        return rt_op_err(errcode, errbuf, errsz, "OOB", "padded_to_jagged offset out of bounds");
+    for (int64_t b = 1; b <= B; ++b) {
+        int64_t cur = rt_read_idx_elem(offsets, b);
+        if (cur < prev || cur > L)
+            return rt_op_err(errcode, errbuf, errsz, "OOB", "padded_to_jagged non-monotonic or OOB offset");
+        prev = cur;
+    }
+    int slot = rt_alloc_slot(st, dense->dtype, ld, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    if (ld == 0) return true;
+    size_t row_bytes = (size_t)D * rt_dtype_size(dense->dtype);
+    const uint8_t *dp = (const uint8_t *)dense->host_ptr;
+    uint8_t *op_b = (uint8_t *)out->host_ptr;
+    for (int64_t b = 0; b < B; ++b) {
+        int64_t s0 = rt_read_idx_elem(offsets, b);
+        int64_t s1 = rt_read_idx_elem(offsets, b + 1);
+        int64_t cnt = s1 - s0;
+        if (cnt > max_len) cnt = max_len;
+        if (cnt > 0) {
+            memcpy(op_b + (size_t)s0 * row_bytes,
+                   dp + (size_t)(b * max_len) * row_bytes,
+                   (size_t)cnt * row_bytes);
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    double key;
+    int64_t ikey;
+    bool is_int;
+    bool is_nan;
+    int64_t idx;
+} RtSortItem;
+
+static bool rt_sort_item_less(const RtSortItem *a, const RtSortItem *b, bool descending) {
+    if (a->is_int) {
+        if (a->ikey != b->ikey) return descending ? (a->ikey > b->ikey) : (a->ikey < b->ikey);
+        return a->idx < b->idx;
+    }
+    /* Match PyTorch argsort(stable=True): NaN is treated as +infinity (last in asc, first in desc). */
+    if (a->is_nan != b->is_nan) return descending ? a->is_nan : !a->is_nan;
+    if (!a->is_nan && a->key != b->key) return descending ? (a->key > b->key) : (a->key < b->key);
+    return a->idx < b->idx;
+}
+
+static void rt_mergesort_items(RtSortItem *arr, RtSortItem *tmp, int64_t n, bool descending) {
+    for (int64_t width = 1; width < n; width *= 2) {
+        for (int64_t i = 0; i < n; i += 2 * width) {
+            int64_t mid = (i + width < n) ? (i + width) : n;
+            int64_t end = (i + 2 * width < n) ? (i + 2 * width) : n;
+            int64_t l = i, r = mid, k = i;
+            while (l < mid && r < end) {
+                if (rt_sort_item_less(&arr[l], &arr[r], descending)) tmp[k++] = arr[l++];
+                else tmp[k++] = arr[r++];
+            }
+            while (l < mid) tmp[k++] = arr[l++];
+            while (r < end) tmp[k++] = arr[r++];
+            memcpy(arr + i, tmp + i, (size_t)(end - i) * sizeof(RtSortItem));
+        }
+    }
+}
+
+/* 18. Stable Argsort along axis [outer, axis_len, inner] -> i64 indices (matches torch.argsort(stable=True)) */
+static bool rt_op_argsort(RtState *st, const RtSlot *in, int64_t outer, int64_t axis_len,
+                          int64_t inner, bool descending,
+                          uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (in && in->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    int64_t oa = 0, total = 0;
+    if (!in ||
+        (in->dtype != DT_F32 && in->dtype != DT_F64 && in->dtype != DT_I32 && in->dtype != DT_I64) ||
+        outer < 0 || axis_len < 0 || inner < 0 ||
+        __builtin_mul_overflow(outer, axis_len, &oa) || __builtin_mul_overflow(oa, inner, &total) ||
+        in->numel < total)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid argsort args");
+    int slot = rt_alloc_slot_ex(st, DT_I64, total, false, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    if (total == 0) return true;
+    RtSortItem *items = (RtSortItem *)malloc((size_t)axis_len * sizeof(RtSortItem));
+    RtSortItem *tmp = (RtSortItem *)malloc((size_t)axis_len * sizeof(RtSortItem));
+    if (!items || !tmp) {
+        free(items); free(tmp);
+        rt_free_slot_idx(st, slot); *out_h = 0;
+        return rt_op_err(errcode, errbuf, errsz, "ALLOC_FAIL", "argsort scratch OOM");
+    }
+    int64_t *op = (int64_t *)out->host_ptr;
+    for (int64_t o = 0; o < outer; ++o) {
+        int64_t base = o * axis_len * inner;
+        for (int64_t inr = 0; inr < inner; ++inr) {
+            for (int64_t a = 0; a < axis_len; ++a) {
+                int64_t idx = base + a * inner + inr;
+                double v = 0.0;
+                int64_t iv = 0;
+                bool is_int = false;
+                bool nanp = false;
+                if (in->dtype == DT_F32) {
+                    float f = ((const float *)in->host_ptr)[idx];
+                    nanp = isnan(f); v = (double)f;
+                } else if (in->dtype == DT_F64) {
+                    double d = ((const double *)in->host_ptr)[idx];
+                    nanp = isnan(d); v = d;
+                } else if (in->dtype == DT_I32) {
+                    is_int = true; iv = (int64_t)((const int32_t *)in->host_ptr)[idx];
+                } else {
+                    is_int = true; iv = ((const int64_t *)in->host_ptr)[idx];
+                }
+                items[a].key = v;
+                items[a].ikey = iv;
+                items[a].is_int = is_int;
+                items[a].is_nan = nanp;
+                items[a].idx = a;
+            }
+            if (axis_len > 1) rt_mergesort_items(items, tmp, axis_len, descending);
+            for (int64_t a = 0; a < axis_len; ++a) {
+                op[base + a * inner + inr] = items[a].idx;
+            }
+        }
+    }
+    free(items); free(tmp);
+    return true;
+}
+
+/* 19. Bucketize against sorted 1D boundaries -> i64 bucket indices (matches torch.bucketize) */
+static bool rt_op_bucketize(RtState *st, const RtSlot *in, const RtSlot *boundaries, bool right,
+                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (in && in->is_cuda) || (boundaries && boundaries->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (!in || !boundaries ||
+        (in->dtype != DT_F32 && in->dtype != DT_F64 && in->dtype != DT_I32 && in->dtype != DT_I64) ||
+        boundaries->dtype != in->dtype)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid bucketize args");
+    int slot = rt_alloc_slot_ex(st, DT_I64, in->numel, false, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    int64_t nb = boundaries->numel;
+    int64_t *op = (int64_t *)out->host_ptr;
+    for (int64_t i = 0; i < in->numel; ++i) {
+        int64_t lo = 0, hi = nb;
+        if (in->dtype == DT_F32) {
+            float x = ((const float *)in->host_ptr)[i];
+            const float *bp = (const float *)boundaries->host_ptr;
+            if (isnan(x)) { op[i] = nb; continue; }
+            while (lo < hi) {
+                int64_t mid = lo + (hi - lo) / 2;
+                if (right ? (bp[mid] <= x) : (bp[mid] < x)) lo = mid + 1; else hi = mid;
+            }
+        } else if (in->dtype == DT_F64) {
+            double x = ((const double *)in->host_ptr)[i];
+            const double *bp = (const double *)boundaries->host_ptr;
+            if (isnan(x)) { op[i] = nb; continue; }
+            while (lo < hi) {
+                int64_t mid = lo + (hi - lo) / 2;
+                if (right ? (bp[mid] <= x) : (bp[mid] < x)) lo = mid + 1; else hi = mid;
+            }
+        } else if (in->dtype == DT_I32) {
+            int32_t x = ((const int32_t *)in->host_ptr)[i];
+            const int32_t *bp = (const int32_t *)boundaries->host_ptr;
+            while (lo < hi) {
+                int64_t mid = lo + (hi - lo) / 2;
+                if (right ? (bp[mid] <= x) : (bp[mid] < x)) lo = mid + 1; else hi = mid;
+            }
+        } else {
+            int64_t x = ((const int64_t *)in->host_ptr)[i];
+            const int64_t *bp = (const int64_t *)boundaries->host_ptr;
+            while (lo < hi) {
+                int64_t mid = lo + (hi - lo) / 2;
+                if (right ? (bp[mid] <= x) : (bp[mid] < x)) lo = mid + 1; else hi = mid;
+            }
+        }
+        op[i] = lo;
+    }
+    return true;
+}
+
+static inline bool rt_elem_eq(RtDtype dt, const uint8_t *base, int64_t i, int64_t j) {
+    if (dt == DT_F32) {
+        const float *p = (const float *)base;
+        return p[i] == p[j];
+    }
+    if (dt == DT_F64) {
+        const double *p = (const double *)base;
+        return p[i] == p[j];
+    }
+    if (dt == DT_I32) {
+        const int32_t *p = (const int32_t *)base;
+        return p[i] == p[j];
+    }
+    const int64_t *p = (const int64_t *)base;
+    return p[i] == p[j];
+}
+
+/* 20. 1D UniqueConsecutive (matches torch.unique_consecutive) */
+static bool rt_op_unique_consecutive(RtState *st, const RtSlot *in,
+                                     uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (in && in->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (!in || (in->dtype != DT_F32 && in->dtype != DT_F64 && in->dtype != DT_I32 && in->dtype != DT_I64))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid unique_consecutive args");
+    int64_t n = in->numel;
+    size_t es = rt_dtype_size(in->dtype);
+    int64_t uniq = 0;
+    const uint8_t *ip = (const uint8_t *)in->host_ptr;
+    for (int64_t i = 0; i < n; ++i) {
+        if (i == 0 || !rt_elem_eq(in->dtype, ip, i, i - 1)) uniq++;
+    }
+    int slot = rt_alloc_slot_ex(st, in->dtype, uniq, false, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    uint8_t *op = (uint8_t *)st->slots[slot].host_ptr;
+    int64_t k = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (i == 0 || !rt_elem_eq(in->dtype, ip, i, i - 1)) {
+            memcpy(op + (size_t)k * es, ip + (size_t)i * es, es);
+            k++;
+        }
+    }
     return true;
 }
 

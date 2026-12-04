@@ -1,0 +1,415 @@
+;;; lib/exp/ml/data.aln -- Zero-copy columnar binary dataset shards (ALNDATA1) and inference bundles
+;;;
+;;; Provides a streaming mmap-backed binary columnar shard format (dense tensors + CSR jagged
+;;; features, designed for exporting Parquet/Arrow/NumPy/PyTorch datasets to Alien-ML) and
+;;; SHA-256 verified standalone inference serving bundles (.safetensors + manifest.json).
+
+(module exp.ml.data
+  (import exp.str :as s)
+  (import exp.sh :as sh)
+  (import exp.sjson :as sjson)
+  (import exp.ml.bin_codec :as bc)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.recsys :as rec)
+  (import exp.ml.ckpt :as ckpt)
+  (export AlnDataShard make-alndatashard alndatashard-p
+          alndatashard-num-rows alndatashard-dense-meta alndatashard-jagged-meta
+          alndata-open alndata-write-shard
+          alndata-read-dense-batch alndata-read-jagged-batch
+          save-infer-bundle load-infer-bundle)
+
+  ;; Open mmap-backed ALNDATA1 columnar binary shard.
+  (struct AlnDataShard
+    (raw str)
+    (data-offset i64)
+    (num-rows i64)
+    (dense-meta any)
+    (jagged-meta any))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Binary encoding / decoding helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns element byte size for supported ALNDATA1 dtypes.
+  (def- dtype-elem-bytes ((dt str)) -> i64
+    (cond
+      ((or (equal dt "f32") (equal dt "i32")) 4)
+      ((or (equal dt "f64") (equal dt "i64")) 8)
+      (t 0)))
+
+  ;; Converts a numeric value to f64.
+  (def- to-f64 ((v any)) -> f64
+    (if (f64p v) v (f64 v)))
+
+  ;; Decodes count little-endian f32 values from raw starting at byte offset off.
+  (def- decode-f32-loop ((raw str) (off i64) (i i64) (count i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i count)
+      (reverse acc)
+      (let* ((bits (bytes-u32-at raw (fx+ off (fx* i 4))))
+             (v (bc/bits-to-f32 bits)))
+        (decode-f32-loop raw off (fx+ i 1) count (cons v acc)))))
+
+  ;; Decodes count little-endian f64 values from raw starting at byte offset off.
+  (def- decode-f64-loop ((raw str) (off i64) (i i64) (count i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i count)
+      (reverse acc)
+      (let* ((p (fx+ off (fx* i 8)))
+             (lo (bytes-u32-at raw p))
+             (hi (bytes-u32-at raw (fx+ p 4)))
+             (v (bc/bits-to-f64 (cons lo hi))))
+        (decode-f64-loop raw off (fx+ i 1) count (cons v acc)))))
+
+  ;; Decodes count little-endian signed i32 values from raw starting at byte offset off.
+  (def- decode-i32-loop ((raw str) (off i64) (i i64) (count i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i count)
+      (reverse acc)
+      (let* ((u (bytes-u32-at raw (fx+ off (fx* i 4))))
+             (v (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+        (decode-i32-loop raw off (fx+ i 1) count (cons v acc)))))
+
+  ;; Decodes count little-endian signed i64 values from raw starting at byte offset off.
+  (def- decode-i64-loop ((raw str) (off i64) (i i64) (count i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i count)
+      (reverse acc)
+      (let ((v (bytes-i64-at raw (fx+ off (fx* i 8)))))
+        (decode-i64-loop raw off (fx+ i 1) count (cons v acc)))))
+
+  ;; Encodes a list of f32 values to little-endian bytes in 256-word chunks.
+  (def- encode-f32-loop ((xs (list any)) (n i64) (words (list str)) (chunks (list str))) -> str
+    (cond
+      ((null xs) (bytes-concat (reverse (cons (bytes-concat (reverse words)) chunks))))
+      ((fx= n 256) (encode-f32-loop xs 0 nil (cons (bytes-concat (reverse words)) chunks)))
+      (t (encode-f32-loop (cdr xs) (fx+ n 1) (cons (bytes-u32 (bc/f32-to-bits (to-f64 (car xs)))) words) chunks))))
+
+  ;; Encodes a list of f64 values to little-endian bytes in 256-word chunks.
+  (def- encode-f64-loop ((xs (list any)) (n i64) (words (list str)) (chunks (list str))) -> str
+    (cond
+      ((null xs) (bytes-concat (reverse (cons (bytes-concat (reverse words)) chunks))))
+      ((fx= n 256) (encode-f64-loop xs 0 nil (cons (bytes-concat (reverse words)) chunks)))
+      (t
+       (let ((bits (bc/f64-to-bits (to-f64 (car xs)))))
+         (encode-f64-loop (cdr xs) (fx+ n 1)
+                          (cons (bytes-u32 (cdr bits)) (cons (bytes-u32 (car bits)) words)) chunks)))))
+
+  ;; Encodes a list of i64 values to little-endian bytes in 256-word chunks.
+  (def- encode-i64-loop ((xs (list any)) (n i64) (words (list str)) (chunks (list str))) -> str
+    (cond
+      ((null xs) (bytes-concat (reverse (cons (bytes-concat (reverse words)) chunks))))
+      ((fx= n 256) (encode-i64-loop xs 0 nil (cons (bytes-concat (reverse words)) chunks)))
+      (t (encode-i64-loop (cdr xs) (fx+ n 1) (cons (bytes-u64 (car xs)) words) chunks))))
+
+  ;; Encodes a list of i32 values to little-endian bytes in 256-word chunks.
+  (def- encode-i32-loop ((xs (list any)) (n i64) (words (list str)) (chunks (list str))) -> str
+    (cond
+      ((null xs) (bytes-concat (reverse (cons (bytes-concat (reverse words)) chunks))))
+      ((fx= n 256) (encode-i32-loop xs 0 nil (cons (bytes-concat (reverse words)) chunks)))
+      (t (encode-i32-loop (cdr xs) (fx+ n 1) (cons (bytes-u32 (fxand (car xs) 4294967295)) words) chunks))))
+
+  ;; Encodes a pure Tensor's flat elements to little-endian bytes.
+  (def- encode-tensor-bytes ((t ten/Tensor)) -> str
+    (let* ((dt (ten/tensor-dtype t))
+           (xs (ten/tensor-to-list t)))
+      (cond
+        ((eq dt 'f32) (encode-f32-loop xs 0 nil nil))
+        ((eq dt 'f64) (encode-f64-loop xs 0 nil nil))
+        ((eq dt 'i64) (encode-i64-loop xs 0 nil nil))
+        ((eq dt 'i32) (encode-i32-loop xs 0 nil nil))
+        (t (error (cat "alndata-write-shard: unsupported dtype: " (str dt)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; ALNDATA1 Shard Open, Batch Read, and Atomic Write
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates dense column descriptors against payload length and num-rows.
+  (def- validate-dense-loop ((dm any) (ks (list str)) (num-rows i64) (payload-len i64)) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok t)
+      (let* ((k (car ks))
+             (m (get dm k))
+             (dt (map-get-or m "dtype" ""))
+             (dim (map-get-or m "dim" -1))
+             (off (map-get-or m "offset" -1))
+             (nb (map-get-or m "nbytes" -1))
+             (es (dtype-elem-bytes dt))
+             (cols (if (fx= dim 0) 1 dim)))
+        (cond
+          ((fx= es 0) (cons 'err (cat "alndata-open: unsupported dense dtype for " k)))
+          ((or (fx< dim 0) (fx< off 0) (fx< nb 0)) (cons 'err (cat "alndata-open: invalid dense meta for " k)))
+          ((not (fx= nb (fx* (fx* num-rows cols) es)))
+           (cons 'err (cat "alndata-open: dense byte size mismatch for " k)))
+          ((fx> (fx+ off nb) payload-len)
+           (cons 'err (cat "alndata-open: dense column out of bounds for " k)))
+          (t (validate-dense-loop dm (cdr ks) num-rows payload-len))))))
+
+  ;; Validates jagged CSR column descriptors against payload length and num-rows.
+  (def- validate-jagged-loop ((jm any) (ks (list str)) (num-rows i64) (payload-len i64)) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok t)
+      (let* ((k (car ks))
+             (m (get jm k))
+             (vdt (map-get-or m "values_dtype" "i64"))
+             (ves (dtype-elem-bytes vdt))
+             (o-off (map-get-or m "offsets_offset" -1))
+             (o-nb (map-get-or m "offsets_nbytes" -1))
+             (v-off (map-get-or m "values_offset" -1))
+             (v-nb (map-get-or m "values_nbytes" -1))
+             (w-off (map-get-or m "weights_offset" -1))
+             (w-nb (map-get-or m "weights_nbytes" 0)))
+        (cond
+          ((not (or (equal vdt "i64") (equal vdt "i32")))
+           (cons 'err (cat "alndata-open: jagged values_dtype must be i64 or i32 for " k)))
+          ((or (fx< o-off 0) (not (fx= o-nb (fx* (fx+ num-rows 1) 8))) (fx> (fx+ o-off o-nb) payload-len))
+           (cons 'err (cat "alndata-open: invalid jagged offsets bounds for " k)))
+          ((or (fx< v-off 0) (fx< v-nb 0) (not (fx= (fxmod v-nb ves) 0)) (fx> (fx+ v-off v-nb) payload-len))
+           (cons 'err (cat "alndata-open: invalid jagged values bounds for " k)))
+          ((and (fx>= w-off 0)
+                (or (fx< w-nb 0) (not (fx= (fxmod w-nb 4) 0)) (fx> (fx+ w-off w-nb) payload-len)))
+           (cons 'err (cat "alndata-open: invalid jagged weights bounds for " k)))
+          (t (validate-jagged-loop jm (cdr ks) num-rows payload-len))))))
+
+  ;; Opens and validates a zero-copy mmap-backed ALNDATA1 binary dataset shard.
+  (def alndata-open ((path str)) -> (pair sym any) (!fs-ro !try)
+    (let ((mr (xa-try (lambda () (mmap-file path)))))
+      (if (not (eq (at mr 0) 'ok))
+        (cons 'err (cat "alndata-open: failed to mmap " path ": " (str (at mr 1))))
+        (let* ((raw (at mr 1))
+               (n (len raw)))
+          (if (fx< n 16)
+            (cons 'err "alndata-open: file too short (< 16 bytes)")
+            (let* ((magic (sub raw 0 8))
+                   (hdr-len (bytes-i64-at raw 8)))
+              (cond
+                ((not (equal magic "ALNDATA1"))
+                 (cons 'err "alndata-open: invalid magic (expected ALNDATA1)"))
+                ((or (fx<= hdr-len 0) (fx> hdr-len 67108864) (fx> (fx+ 16 hdr-len) n))
+                 (cons 'err "alndata-open: invalid header length"))
+                (t
+                 (let ((jr (sjson/decode (sub raw 16 (fx+ 16 hdr-len)))))
+                   (if (eq (car jr) 'err)
+                     (cons 'err (cat "alndata-open: invalid JSON header: " (cdr jr)))
+                     (let* ((hdr (cdr jr))
+                            (num-rows (map-get-or hdr "num_rows" -1))
+                            (dm (map-get-or hdr "dense" (make-map)))
+                            (jm (map-get-or hdr "jagged" (make-map)))
+                            (data-off (fx+ 16 hdr-len))
+                            (payload-len (fx- n data-off)))
+                       (if (fx< num-rows 0)
+                         (cons 'err "alndata-open: missing or negative num_rows")
+                         (let ((vd (validate-dense-loop dm (map-keys dm) num-rows payload-len)))
+                           (if (eq (car vd) 'err)
+                             vd
+                             (let ((vj (validate-jagged-loop jm (map-keys jm) num-rows payload-len)))
+                               (if (eq (car vj) 'err)
+                                 vj
+                                 (cons 'ok (make-alndatashard raw data-off num-rows dm jm))))))))))))))))))
+
+  ;; Reads dense column rows [start, end) from shard into a Tensor of shape (B, dim) or (B,).
+  (def alndata-read-dense-batch ((shard AlnDataShard) (col-name str)
+                                 (start i64) (end i64)) -> (pair sym any)
+    (let* ((nr (alndatashard-num-rows shard))
+           (dm (alndatashard-dense-meta shard))
+           (m (map-get-or dm col-name nil)))
+      (cond
+        ((null m) (cons 'err (cat "alndata-read-dense-batch: unknown column: " col-name)))
+        ((or (fx< start 0) (fx< end start) (fx> end nr))
+         (cons 'err "alndata-read-dense-batch: row range out of bounds"))
+        (t
+         (let* ((dt (get m "dtype"))
+                (dim (get m "dim"))
+                (b (fx- end start))
+                (cols (if (fx= dim 0) 1 dim))
+                (es (dtype-elem-bytes dt))
+                (shape (if (fx= dim 0) (list b) (list b dim)))
+                (count (fx* b cols))
+                (byte-off (fx+ (fx+ (alndatashard-data-offset shard) (get m "offset"))
+                               (fx* (fx* start cols) es)))
+                (raw (alndatashard-raw shard)))
+           (cond
+             ((equal dt "f32")
+              (cons 'ok (ten/tensor-from-f32-list shape (decode-f32-loop raw byte-off 0 count nil))))
+             ((equal dt "f64")
+              (cons 'ok (ten/tensor-from-f64-list shape (decode-f64-loop raw byte-off 0 count nil))))
+             ((equal dt "i64")
+              (cons 'ok (ten/tensor-from-i64-list shape (decode-i64-loop raw byte-off 0 count nil))))
+             ((equal dt "i32")
+              (cons 'ok (ten/tensor-from-i32-list shape (decode-i32-loop raw byte-off 0 count nil))))
+             (t (cons 'err (cat "alndata-read-dense-batch: unsupported dtype: " dt)))))))))
+
+  ;; Rebases raw CSR offsets [o0, o1, ..., oB] by subtracting base o0.
+  (def- rebase-offsets-loop ((xs (list i64)) (base i64) (acc (list i64))) -> (list i64)
+    (if (null xs)
+      (reverse acc)
+      (rebase-offsets-loop (cdr xs) base (cons (fx- (car xs) base) acc))))
+
+  ;; Reads jagged CSR column rows [start, end) from shard into a rebased rec/CsrBag.
+  (def alndata-read-jagged-batch ((shard AlnDataShard) (col-name str)
+                                  (start i64) (end i64)) -> (pair sym any)
+    (let* ((nr (alndatashard-num-rows shard))
+           (jm (alndatashard-jagged-meta shard))
+           (m (map-get-or jm col-name nil)))
+      (cond
+        ((null m) (cons 'err (cat "alndata-read-jagged-batch: unknown column: " col-name)))
+        ((or (fx< start 0) (fx<= end start) (fx> end nr))
+         (cons 'err "alndata-read-jagged-batch: row range out of bounds"))
+        (t
+         (let* ((raw (alndatashard-raw shard))
+                (doff (alndatashard-data-offset shard))
+                (b (fx- end start))
+                (o-base (fx+ (fx+ doff (get m "offsets_offset")) (fx* start 8)))
+                (raw-offs (decode-i64-loop raw o-base 0 (fx+ b 1) nil))
+                (first-off (car raw-offs))
+                (rebased (rebase-offsets-loop raw-offs first-off nil))
+                (last-rel (letrec-last-i64 rebased))
+                (vdt (get m "values_dtype"))
+                (ves (dtype-elem-bytes vdt))
+                (v-base (fx+ (fx+ doff (get m "values_offset")) (fx* first-off ves)))
+                (v-nb (get m "values_nbytes"))
+                (w-off (map-get-or m "weights_offset" -1))
+                (w-nb (map-get-or m "weights_nbytes" 0)))
+           (cond
+             ((or (fx< first-off 0) (fx< last-rel 0) (fx> (fx* (fx+ first-off last-rel) ves) v-nb))
+              (cons 'err (cat "alndata-read-jagged-batch: CSR offsets out of values bounds for " col-name)))
+             ((and (fx>= w-off 0) (fx> (fx* (fx+ first-off last-rel) 4) w-nb))
+              (cons 'err (cat "alndata-read-jagged-batch: CSR offsets out of weights bounds for " col-name)))
+             (t
+              (let* ((vals (if (equal vdt "i64")
+                             (decode-i64-loop raw v-base 0 last-rel nil)
+                             (decode-i32-loop raw v-base 0 last-rel nil)))
+                     (w-opt (if (fx< w-off 0)
+                              nil
+                              (decode-f32-loop raw (fx+ (fx+ doff w-off) (fx* first-off 4)) 0 last-rel nil))))
+                (cons 'ok (rec/csr-bag-from-offsets rebased vals w-opt))))))))))
+
+  ;; Returns the last integer in a non-empty list of i64.
+  (def- letrec-last-i64 ((xs (list i64))) -> i64
+    (if (null (cdr xs)) (car xs) (letrec-last-i64 (cdr xs))))
+
+  ;; Appends dense column payloads and records metadata entries.
+  (def- pack-dense-cols ((dm (map str ten/Tensor)) (ks (list str)) (cur-off i64)
+                         (meta any) (chunks (list str))) -> (list any)
+    (if (null ks)
+      (list cur-off meta chunks)
+      (let* ((k (car ks))
+             (t (get dm k))
+             (sh (ten/tensor-shape t))
+             (dim (if (fx= (length sh) 1) 0 (car (cdr sh))))
+             (bs (encode-tensor-bytes t))
+             (nb (len bs))
+             (entry (put (put (put (put (make-map) "dtype" (str (ten/tensor-dtype t)))
+                                   "dim" dim)
+                              "offset" cur-off)
+                         "nbytes" nb)))
+        (pack-dense-cols dm (cdr ks) (fx+ cur-off nb) (put meta k entry) (cons bs chunks)))))
+
+  ;; Appends jagged CsrBag payloads and records metadata entries.
+  (def- pack-jagged-cols ((jm (map str rec/CsrBag)) (ks (list str)) (cur-off i64)
+                          (meta any) (chunks (list str))) -> (list any)
+    (if (null ks)
+      (list cur-off meta chunks)
+      (let* ((k (car ks))
+             (bag (get jm k))
+             (obs (encode-tensor-bytes (rec/csrbag-offsets bag)))
+             (onb (len obs))
+             (v-t (rec/csrbag-values bag))
+             (vbs (encode-tensor-bytes v-t))
+             (vnb (len vbs))
+             (w-t (rec/csrbag-weights bag))
+             (has-w (not (null w-t)))
+             (_chk-w (if (and (not (null w-t)) (not (eq (ten/tensor-dtype w-t) 'f32)))
+                       (error (cat "alndata-write-shard: jagged weights must be f32 for " k))
+                       t))
+             (wbs (if (null w-t) "" (encode-tensor-bytes w-t)))
+             (wnb (len wbs))
+             (o-off cur-off)
+             (v-off (fx+ cur-off onb))
+             (w-off (if has-w (fx+ v-off vnb) -1))
+             (next-off (fx+ (fx+ v-off vnb) wnb))
+             (entry (put (put (put (put (put (put (put (make-map)
+                                                       "values_dtype" (str (ten/tensor-dtype v-t)))
+                                                  "offsets_offset" o-off)
+                                             "offsets_nbytes" onb)
+                                        "values_offset" v-off)
+                                   "values_nbytes" vnb)
+                              "weights_offset" w-off)
+                         "weights_nbytes" wnb))
+             (ch1 (cons vbs (cons obs chunks)))
+             (ch2 (if has-w (cons wbs ch1) ch1)))
+        (pack-jagged-cols jm (cdr ks) next-off (put meta k entry) ch2))))
+
+  ;; Atomically writes an ALNDATA1 binary dataset shard from dense Tensor and CsrBag maps.
+  (def alndata-write-shard ((path str) (num-rows i64)
+                            (dense-cols (map str ten/Tensor))
+                            (jagged-cols (map str rec/CsrBag))) -> (pair sym any) (!fs !try)
+    (let* ((dres (pack-dense-cols dense-cols (map-keys dense-cols) 0 (make-map) nil))
+           (jres (pack-jagged-cols jagged-cols (map-keys jagged-cols) (at dres 0) (make-map) (at dres 2)))
+           (hdr (put (put (put (make-map) "num_rows" num-rows) "dense" (at dres 1)) "jagged" (at jres 1)))
+           (hdr-str (sjson/encode hdr))
+           (all-bytes (bytes-concat (cons "ALNDATA1" (cons (bytes-u64 (len hdr-str)) (cons hdr-str (reverse (at jres 2)))))))
+           (tmp (cat path ".tmp"))
+           (wr (xa-try (lambda ()
+                         (bytes-write-file all-bytes tmp 420)
+                         (sys-rename tmp path)
+                         t))))
+      (if (eq (at wr 0) 'ok)
+        (cons 'ok path)
+        (cons 'err (cat "alndata-write-shard: write failed: " (str (at wr 1)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Standalone Inference Serving Bundles (.safetensors + SHA-256 manifest.json)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Saves a SHA-256 verified standalone inference bundle directory (weights.safetensors + manifest.json).
+  (def save-infer-bundle ((dir-path str) (arch str) (version i64)
+                          (config-map any) (flat-weights (map str ten/Tensor))) -> (pair sym any) (!fs !fs-ro !try)
+    (let* ((_mk (sh/mkdir-p dir-path))
+           (w-path (sh/path-join dir-path "weights.safetensors"))
+           (m-path (sh/path-join dir-path "manifest.json"))
+           (meta (put (put (make-map) "arch" arch) "version" (str version)))
+           (sv (ckpt/safetensors-save w-path flat-weights meta)))
+      (if (eq (car sv) 'err)
+        sv
+        (let* ((w-bytes (read-file w-path))
+               (digest (s/bytes-to-hex (sha256 w-bytes)))
+               (manifest (put (put (put (put (put (make-map) "format" "alien-infer-v1")
+                                             "arch" arch)
+                                        "version" version)
+                                   "weights_sha256" digest)
+                              "config" config-map))
+               (tmp-m (cat m-path ".tmp"))
+               (wr (xa-try (lambda ()
+                             (write-file tmp-m (sjson/encode manifest))
+                             (sys-rename tmp-m m-path)
+                             t))))
+          (if (eq (at wr 0) 'ok)
+            (cons 'ok dir-path)
+            (cons 'err (cat "save-infer-bundle: failed writing manifest: " (str (at wr 1)))))))))
+
+  ;; Loads and SHA-256 verifies a standalone inference bundle, returning (ok . (manifest . flat-weights)).
+  (def load-infer-bundle ((dir-path str)) -> (pair sym any) (!fs-ro !try)
+    (let* ((w-path (sh/path-join dir-path "weights.safetensors"))
+           (m-path (sh/path-join dir-path "manifest.json"))
+           (mr (xa-try (lambda () (read-file m-path)))))
+      (if (not (eq (at mr 0) 'ok))
+        (cons 'err (cat "load-infer-bundle: failed to read manifest.json: " (str (at mr 1))))
+        (let ((jr (sjson/decode (at mr 1))))
+          (if (eq (car jr) 'err)
+            (cons 'err (cat "load-infer-bundle: invalid manifest JSON: " (cdr jr)))
+            (let* ((manifest (cdr jr))
+                   (fmt (map-get-or manifest "format" ""))
+                   (exp-sha (map-get-or manifest "weights_sha256" ""))
+                   (wr (xa-try (lambda () (read-file w-path)))))
+              (cond
+                ((not (equal fmt "alien-infer-v1"))
+                 (cons 'err (cat "load-infer-bundle: unsupported bundle format: " fmt)))
+                ((not (eq (at wr 0) 'ok))
+                 (cons 'err (cat "load-infer-bundle: failed to read weights.safetensors: " (str (at wr 1)))))
+                (t
+                 (let* ((w-bytes (at wr 1))
+                        (got-sha (s/bytes-to-hex (sha256 w-bytes))))
+                   (if (not (equal got-sha exp-sha))
+                     (cons 'err "load-infer-bundle: weights.safetensors SHA-256 mismatch")
+                     ;; Decode the exact in-memory bytes just verified (zero TOCTOU re-read).
+                     (let ((ld (ckpt/safetensors-decode w-bytes)))
+                       (if (eq (car ld) 'err)
+                         ld
+                         (cons 'ok (cons manifest (car (cdr ld)))))))))))))))))

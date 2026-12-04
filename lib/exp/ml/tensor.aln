@@ -849,6 +849,250 @@
       ((fx>= c s) (eval-tril-mask-loop (fx+ r 1) 0 s ninf dst))
       (t (eval-tril-mask-loop r (fx+ c 1) s ninf (pvec-push dst (if (fx> c r) ninf 0.0))))))
 
+  ;; Rounds a float value to the target dtype (f32 vs f64).
+  (def- eval-cast-flt ((dt sym) (v f64)) -> f64
+    (if (eq dt 'f32) (num/f32-round v) v))
+
+  ;; Accumulates scale * src[src-off + j] into dst[dst-off + j] for j in [0, d).
+  (def- eval-scaled-add-row ((src any) (src-off i64) (dst-off i64) (scale f64) (dt sym) (j i64) (d i64) (dst any)) -> any
+    (if (fx>= j d)
+      dst
+      (let* ((sv (to-f64 (pvec-ref src (fx+ src-off j))))
+             (dv (to-f64 (pvec-ref dst (fx+ dst-off j))))
+             (nv (eval-cast-flt dt (f64+ dv (eval-cast-flt dt (f64* sv scale))))))
+        (eval-scaled-add-row src src-off dst-off scale dt (fx+ j 1) d (pvec-set dst (fx+ dst-off j) nv)))))
+
+  ;; Scales dst[dst-off + j] by scale for j in [0, d).
+  (def- eval-scale-row ((dst-off i64) (scale f64) (dt sym) (j i64) (d i64) (dst any)) -> any
+    (if (fx>= j d)
+      dst
+      (let* ((dv (to-f64 (pvec-ref dst (fx+ dst-off j))))
+             (nv (eval-cast-flt dt (f64* dv scale))))
+        (eval-scale-row dst-off scale dt (fx+ j 1) d (pvec-set dst (fx+ dst-off j) nv)))))
+
+  ;; Loops entries k in [s0, s1) for one bag of embedding-bag forward.
+  (def- eval-eb-bag-loop ((tpv any) (vpv any) (wpv any) (v i64) (d i64) (b i64) (k i64) (s1 i64) (dt sym) (dst any)) -> any
+    (if (fx>= k s1)
+      dst
+      (let ((r (pvec-ref vpv k)))
+        (if (or (fx< r 0) (fx>= r v))
+          (error "ml-eval-pure: embedding-bag value index out of bounds")
+          (let ((sc (if (null wpv) 1.0 (to-f64 (pvec-ref wpv k)))))
+            (eval-eb-bag-loop tpv vpv wpv v d b (fx+ k 1) s1 dt
+                              (eval-scaled-add-row tpv (fx* r d) (fx* b d) sc dt 0 d dst)))))))
+
+  ;; Loops bags b in [0, B) for embedding-bag forward.
+  (def- eval-eb-bags-loop ((tpv any) (vpv any) (opv any) (wpv any) (v i64) (b i64) (bsz i64) (d i64) (mode i64) (dt sym) (dst any)) -> any
+    (if (fx>= b bsz)
+      dst
+      (let* ((s0 (pvec-ref opv b))
+             (s1 (pvec-ref opv (fx+ b 1)))
+             (l (pvec-len vpv)))
+        (if (or (fx< s0 0) (fx< s1 s0) (fx> s1 l))
+          (error "ml-eval-pure: embedding-bag offset out of bounds")
+          (let* ((dst1 (eval-eb-bag-loop tpv vpv wpv v d b s0 s1 dt dst))
+                 (cnt (fx- s1 s0))
+                 (dst2 (if (and (fx= mode 1) (fx> cnt 1))
+                         (eval-scale-row (fx* b d) (f64/ 1.0 (f64 cnt)) dt 0 d dst1)
+                         dst1)))
+            (eval-eb-bags-loop tpv vpv opv wpv v (fx+ b 1) bsz d mode dt dst2))))))
+
+  ;; Evaluates fused CSR embedding-bag forward purely.
+  (def- eval-embedding-bag ((table Tensor) (vals Tensor) (offs Tensor) (w-opt any) (mode i64)) -> any
+    (if (and (not (null w-opt)) (not (fx= mode 0)))
+      (error "ml-eval-pure: embedding-bag weighted mode only supports sum")
+      (let* ((tsh (tensor-shape table))
+             (v (car tsh))
+             (d (car (cdr tsh)))
+             (bsz (fx- (tensor-numel offs) 1))
+             (dt (tensor-dtype table))
+             (tpv (ensure-pure-contiguous-vec table))
+             (vpv (ensure-pure-contiguous-vec vals))
+             (opv (ensure-pure-contiguous-vec offs))
+             (wpv (if (null w-opt) nil (ensure-pure-contiguous-vec w-opt)))
+             (init (fill-pvec-loop (fx* bsz d) 0.0 (pvec-empty))))
+        (eval-eb-bags-loop tpv vpv opv wpv v 0 bsz d mode dt init))))
+
+  ;; Loops entries k in [s0, s1) for one bag of embedding-bag backward.
+  (def- eval-eb-bwd-bag-loop ((gpv any) (vpv any) (wpv any) (v i64) (d i64) (b i64) (k i64) (s1 i64) (msc f64) (dt sym) (dst any)) -> any
+    (if (fx>= k s1)
+      dst
+      (let ((r (pvec-ref vpv k)))
+        (if (or (fx< r 0) (fx>= r v))
+          (error "ml-eval-pure: embedding-bag-bwd value index out of bounds")
+          (let ((sc (if (null wpv) msc (to-f64 (pvec-ref wpv k)))))
+            (eval-eb-bwd-bag-loop gpv vpv wpv v d b (fx+ k 1) s1 msc dt
+                                  (eval-scaled-add-row gpv (fx* b d) (fx* r d) sc dt 0 d dst)))))))
+
+  ;; Loops bags b in [0, B) for embedding-bag backward.
+  (def- eval-eb-bwd-bags-loop ((gpv any) (vpv any) (opv any) (wpv any) (v i64) (b i64) (bsz i64) (d i64) (mode i64) (dt sym) (dst any)) -> any
+    (if (fx>= b bsz)
+      dst
+      (let* ((s0 (pvec-ref opv b))
+             (s1 (pvec-ref opv (fx+ b 1)))
+             (l (pvec-len vpv)))
+        (if (or (fx< s0 0) (fx< s1 s0) (fx> s1 l))
+          (error "ml-eval-pure: embedding-bag-bwd offset out of bounds")
+          (let* ((cnt (fx- s1 s0))
+                 (msc (if (and (fx= mode 1) (fx> cnt 0)) (f64/ 1.0 (f64 cnt)) 1.0))
+                 (dst1 (eval-eb-bwd-bag-loop gpv vpv wpv v d b s0 s1 msc dt dst)))
+            (eval-eb-bwd-bags-loop gpv vpv opv wpv v (fx+ b 1) bsz d mode dt dst1))))))
+
+  ;; Evaluates fused CSR embedding-bag backward purely.
+  (def- eval-embedding-bag-bwd ((grad-out Tensor) (vals Tensor) (offs Tensor) (w-opt any) (v i64) (mode i64)) -> any
+    (if (and (not (null w-opt)) (not (fx= mode 0)))
+      (error "ml-eval-pure: embedding-bag-bwd weighted mode only supports sum")
+      (let* ((gsh (tensor-shape grad-out))
+             (bsz (car gsh))
+             (d (car (cdr gsh)))
+             (dt (tensor-dtype grad-out))
+             (gpv (ensure-pure-contiguous-vec grad-out))
+             (vpv (ensure-pure-contiguous-vec vals))
+             (opv (ensure-pure-contiguous-vec offs))
+             (wpv (if (null w-opt) nil (ensure-pure-contiguous-vec w-opt)))
+             (init (fill-pvec-loop (fx* v d) 0.0 (pvec-empty))))
+        (eval-eb-bwd-bags-loop gpv vpv opv wpv v 0 bsz d mode dt init))))
+
+  ;; Computes sum of squared effective grads for row v of RowWiseAdagrad.
+  (def- eval-rwa-row-sq ((wpv any) (gpv any) (off i64) (j i64) (d i64) (wd f64) (dt sym) (acc f64)) -> f64
+    (if (fx>= j d)
+      acc
+      (let* ((g (to-f64 (pvec-ref gpv (fx+ off j))))
+             (w (to-f64 (pvec-ref wpv (fx+ off j))))
+             (ge (if (f64= wd 0.0) g (eval-cast-flt dt (f64+ g (eval-cast-flt dt (f64* wd w))))))
+             (sq (eval-cast-flt dt (f64* ge ge))))
+        (eval-rwa-row-sq wpv gpv off (fx+ j 1) d wd dt (eval-cast-flt dt (f64+ acc sq))))))
+
+  ;; Evaluates fused RowWiseAdagrad state update purely.
+  (def- eval-rwa-state-loop ((wpv any) (gpv any) (spv any) (v i64) (vs i64) (d i64) (wd f64) (dt sym) (dst any)) -> any
+    (if (fx>= v vs)
+      dst
+      (let* ((sq (eval-rwa-row-sq wpv gpv (fx* v d) 0 d wd dt 0.0))
+             (s0 (to-f64 (pvec-ref spv v)))
+             (ns (if (f64= sq 0.0) s0 (eval-cast-flt dt (f64+ s0 (eval-cast-flt dt (f64/ sq (f64 d))))))))
+        (eval-rwa-state-loop wpv gpv spv (fx+ v 1) vs d wd dt (pvec-push dst ns)))))
+
+  ;; Evaluates one row of fused RowWiseAdagrad parameter update purely.
+  (def- eval-rwa-param-row ((wpv any) (gpv any) (off i64) (j i64) (d i64) (sc f64) (wd f64) (dt sym) (dst any)) -> any
+    (if (fx>= j d)
+      dst
+      (let* ((w (to-f64 (pvec-ref wpv (fx+ off j))))
+             (g (to-f64 (pvec-ref gpv (fx+ off j))))
+             (ge (if (f64= wd 0.0) g (eval-cast-flt dt (f64+ g (eval-cast-flt dt (f64* wd w))))))
+             (nw (eval-cast-flt dt (f64- w (eval-cast-flt dt (f64* ge sc))))))
+        (eval-rwa-param-row wpv gpv off (fx+ j 1) d sc wd dt (pvec-push dst nw)))))
+
+  ;; Evaluates fused RowWiseAdagrad parameter update purely.
+  (def- eval-rwa-param-loop ((wpv any) (gpv any) (spv any) (v i64) (vs i64) (d i64) (lr f64) (wd f64) (eps f64) (dt sym) (dst any)) -> any
+    (if (fx>= v vs)
+      dst
+      (let* ((s (to-f64 (pvec-ref spv v)))
+             (sc (eval-cast-flt dt (f64/ lr (eval-cast-flt dt (f64+ (eval-cast-flt dt (f64sqrt s)) eps)))))
+             (dst1 (eval-rwa-param-row wpv gpv (fx* v d) 0 d sc wd dt dst)))
+        (eval-rwa-param-loop wpv gpv spv (fx+ v 1) vs d lr wd eps dt dst1))))
+
+  ;; Copies n-elems from src[src-off..] into dst[dst-off..] using pvec-set.
+  (def- eval-copy-into ((src any) (src-off i64) (dst-off i64) (j i64) (n i64) (dst any)) -> any
+    (if (fx>= j n)
+      dst
+      (eval-copy-into src src-off dst-off (fx+ j 1) n (pvec-set dst (fx+ dst-off j) (pvec-ref src (fx+ src-off j))))))
+
+  ;; Loops batches for jagged-to-padded pure evaluation.
+  (def- eval-j2p-loop ((vpv any) (opv any) (b i64) (bsz i64) (ml i64) (d i64) (l i64) (dst any)) -> any
+    (if (fx>= b bsz)
+      dst
+      (let* ((s0 (pvec-ref opv b))
+             (s1 (pvec-ref opv (fx+ b 1))))
+        (if (or (fx< s0 0) (fx< s1 s0) (fx> s1 l))
+          (error "ml-eval-pure: jagged-to-padded offset out of bounds")
+          (let* ((cnt0 (fx- s1 s0))
+                 (cnt (if (fx> cnt0 ml) ml cnt0))
+                 (dst1 (eval-copy-into vpv (fx* s0 d) (fx* (fx* b ml) d) 0 (fx* cnt d) dst)))
+            (eval-j2p-loop vpv opv (fx+ b 1) bsz ml d l dst1))))))
+
+  ;; Loops batches for padded-to-jagged pure evaluation.
+  (def- eval-p2j-loop ((dpv any) (opv any) (b i64) (bsz i64) (ml i64) (d i64) (l i64) (dst any)) -> any
+    (if (fx>= b bsz)
+      dst
+      (let* ((s0 (pvec-ref opv b))
+             (s1 (pvec-ref opv (fx+ b 1))))
+        (if (or (fx< s0 0) (fx< s1 s0) (fx> s1 l))
+          (error "ml-eval-pure: padded-to-jagged offset out of bounds")
+          (let* ((cnt0 (fx- s1 s0))
+                 (cnt (if (fx> cnt0 ml) ml cnt0))
+                 (dst1 (eval-copy-into dpv (fx* (fx* b ml) d) (fx* s0 d) 0 (fx* cnt d) dst)))
+            (eval-p2j-loop dpv opv (fx+ b 1) bsz ml d l dst1))))))
+
+  ;; Compares two (val . idx) pairs for stable argsort (NaN last in asc, first in desc).
+  (def- eval-sort-less-p ((a any) (b any) (dt sym) (desc-p bool)) -> bool
+    (let ((va (car a)) (vb (car b)) (ia (cdr a)) (ib (cdr b)))
+      (if (or (eq dt 'i32) (eq dt 'i64))
+        (cond
+          ((not (fx= va vb)) (if desc-p (fx> va vb) (fx< va vb)))
+          (t (fx< ia ib)))
+        (let* ((fa (to-f64 va)) (fb (to-f64 vb))
+               (na (num/f64-nan-p fa)) (nb (num/f64-nan-p fb)))
+          (cond
+            ((not (eq na nb)) (if desc-p na (not na)))
+            ((and (not na) (not (f64= fa fb))) (if desc-p (f64> fa fb) (f64< fa fb)))
+            (t (fx< ia ib)))))))
+
+  ;; Stable insertion sort over small/medium list of (val . idx) pairs.
+  (def- eval-insert-sorted ((item any) (xs (list any)) (dt sym) (desc-p bool)) -> (list any)
+    (cond
+      ((null xs) (list item))
+      ((eval-sort-less-p item (car xs) dt desc-p) (cons item xs))
+      (t (cons (car xs) (eval-insert-sorted item (cdr xs) dt desc-p)))))
+
+  ;; Collects axis slice items (val . idx) into sorted order.
+  (def- eval-argsort-slice ((pv any) (base i64) (a i64) (alen i64) (inner i64) (dt sym) (desc-p bool) (acc (list any))) -> (list any)
+    (if (fx>= a alen)
+      acc
+      (let ((item (cons (pvec-ref pv (fx+ base (fx* a inner))) a)))
+        (eval-argsort-slice pv base (fx+ a 1) alen inner dt desc-p (eval-insert-sorted item acc dt desc-p)))))
+
+  ;; Writes sorted axis indices back into dst.
+  (def- eval-argsort-write ((sorted (list any)) (base i64) (a i64) (inner i64) (dst any)) -> any
+    (if (null sorted)
+      dst
+      (eval-argsort-write (cdr sorted) base (fx+ a 1) inner
+                          (pvec-set dst (fx+ base (fx* a inner)) (cdr (car sorted))))))
+
+  ;; Loops outer/inner coordinates for stable argsort.
+  (def- eval-argsort-loop ((pv any) (o i64) (outer i64) (inr i64) (inner i64) (alen i64) (dt sym) (desc-p bool) (dst any)) -> any
+    (cond
+      ((fx>= o outer) dst)
+      ((fx>= inr inner) (eval-argsort-loop pv (fx+ o 1) outer 0 inner alen dt desc-p dst))
+      (t
+       (let* ((base (fx+ (fx* (fx* o alen) inner) inr))
+              (sorted (eval-argsort-slice pv base 0 alen inner dt desc-p '()))
+              (dst1 (eval-argsort-write sorted base 0 inner dst)))
+         (eval-argsort-loop pv o outer (fx+ inr 1) inner alen dt desc-p dst1)))))
+
+  ;; Binary search bucket index for one scalar x against sorted boundaries bpv.
+  (def- eval-bsearch ((x any) (bpv any) (lo i64) (hi i64) (dt sym) (right-p bool)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
+             (bv (pvec-ref bpv mid))
+             (go-right (if (or (eq dt 'i32) (eq dt 'i64))
+                         (if right-p (fx<= bv x) (fx< bv x))
+                         (let ((fx (to-f64 x)) (fb (to-f64 bv)))
+                           (if right-p (or (f64< fb fx) (f64= fb fx)) (f64< fb fx))))))
+        (if go-right
+          (eval-bsearch x bpv (fx+ mid 1) hi dt right-p)
+          (eval-bsearch x bpv lo mid dt right-p)))))
+
+  ;; Evaluates bucketize elementwise purely.
+  (def- eval-bucketize-loop ((pv any) (bpv any) (i i64) (n i64) (nb i64) (dt sym) (right-p bool) (dst any)) -> any
+    (if (fx>= i n)
+      dst
+      (let* ((v (pvec-ref pv i))
+             (idx (if (and (float-dtype-p dt) (num/f64-nan-p (to-f64 v)))
+                    nb
+                    (eval-bsearch v bpv 0 nb dt right-p))))
+        (eval-bucketize-loop pv bpv (fx+ i 1) n nb dt right-p (pvec-push dst idx)))))
+
   ;; ---------------------------------------------------------------------------
   ;; Pure DAG evaluator with 120-bit ID memoization
   ;; ---------------------------------------------------------------------------
@@ -946,6 +1190,67 @@
         ((eq op 'tril-mask)
          (let* ((s (if (pairp attrs) (car attrs) (car (tensor-shape x)))))
            (realize-with-pvec x (eval-tril-mask-loop 0 0 s (num/f64-ninf) (pvec-empty)))))
+        ((eq op 'embedding-bag)
+         (let* ((w-opt (if (pairp (cdr (cdr (cdr ins)))) (car (cdr (cdr (cdr ins)))) nil)))
+           (realize-with-pvec x (eval-embedding-bag (car ins) (car (cdr ins)) (car (cdr (cdr ins))) w-opt (car attrs)))))
+        ((eq op 'embedding-bag-bwd)
+         (let* ((w-opt (if (pairp (cdr (cdr (cdr ins)))) (car (cdr (cdr (cdr ins)))) nil)))
+           (realize-with-pvec x (eval-embedding-bag-bwd (car ins) (car (cdr ins)) (car (cdr (cdr ins))) w-opt (car attrs) (car (cdr attrs))))))
+        ((eq op 'rowwise-adagrad-state)
+         (let* ((w (car ins)) (g (car (cdr ins))) (s (car (cdr (cdr ins))))
+                (wsh (tensor-shape w)))
+           (realize-with-pvec x (eval-rwa-state-loop (ensure-pure-contiguous-vec w)
+                                                     (ensure-pure-contiguous-vec g)
+                                                     (ensure-pure-contiguous-vec s)
+                                                     0 (car wsh) (car (cdr wsh)) (to-f64 (car attrs)) dt (pvec-empty)))))
+        ((eq op 'rowwise-adagrad-param)
+         (let* ((w (car ins)) (g (car (cdr ins))) (s (car (cdr (cdr ins))))
+                (wsh (tensor-shape w)))
+           (realize-with-pvec x (eval-rwa-param-loop (ensure-pure-contiguous-vec w)
+                                                     (ensure-pure-contiguous-vec g)
+                                                     (ensure-pure-contiguous-vec s)
+                                                     0 (car wsh) (car (cdr wsh))
+                                                     (to-f64 (car attrs)) (to-f64 (car (cdr attrs)))
+                                                     (to-f64 (car (cdr (cdr attrs)))) dt (pvec-empty)))))
+        ((eq op 'jagged-to-padded)
+         (let* ((vals (car ins)) (offs (car (cdr ins)))
+                (vsh (tensor-shape vals))
+                (bsz (fx- (tensor-numel offs) 1))
+                (ml (car attrs))
+                (pv-raw (car (cdr attrs)))
+                (pv (if (float-dtype-p dt) (eval-cast-flt dt (to-f64 pv-raw)) (int (to-f64 pv-raw))))
+                (init (fill-pvec-loop (fx* (fx* bsz ml) (car (cdr vsh))) pv (pvec-empty))))
+           (realize-with-pvec x (eval-j2p-loop (ensure-pure-contiguous-vec vals)
+                                               (ensure-pure-contiguous-vec offs)
+                                               0 bsz ml (car (cdr vsh)) (car vsh) init))))
+        ((eq op 'padded-to-jagged)
+         (let* ((dense (car ins)) (offs (car (cdr ins)))
+                (dsh (tensor-shape dense))
+                (bsz (car dsh)) (ml (car (cdr dsh))) (d (car (cdr (cdr dsh))))
+                (l (car attrs))
+                (zero (if (float-dtype-p dt) 0.0 0))
+                (init (fill-pvec-loop (fx* l d) zero (pvec-empty))))
+           (realize-with-pvec x (eval-p2j-loop (ensure-pure-contiguous-vec dense)
+                                               (ensure-pure-contiguous-vec offs)
+                                               0 bsz ml d l init))))
+        ((eq op 'argsort)
+         (let* ((a (car ins))
+                (ax (car attrs))
+                (desc-p (car (cdr attrs)))
+                (info (unwrap-shape-res "eval-argsort" (sh/shape-reduce (tensor-shape a) ax nil)))
+                (outer (car (cdr (cdr info))))
+                (alen (car (cdr (cdr (cdr info)))))
+                (inner (car (cdr (cdr (cdr (cdr info))))))
+                (init (fill-pvec-loop (tensor-numel a) 0 (pvec-empty))))
+           (realize-with-pvec x (eval-argsort-loop (ensure-pure-contiguous-vec a)
+                                                   0 outer 0 inner alen (tensor-dtype a) desc-p init))))
+        ((eq op 'bucketize)
+         (let* ((a (car ins)) (b (car (cdr ins)))
+                (right-p (car attrs)))
+           (realize-with-pvec x (eval-bucketize-loop (ensure-pure-contiguous-vec a)
+                                                     (ensure-pure-contiguous-vec b)
+                                                     0 (tensor-numel a) (tensor-numel b)
+                                                     (tensor-dtype a) right-p (pvec-empty)))))
         (t (error "ml-eval-pure: unsupported op")))))
 
   ;; Evaluates a single Tensor node with O(V+E) 120-bit ID memoization.

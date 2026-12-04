@@ -20,6 +20,7 @@
           distgroup-world-size distgroup-backend
           dist-init! dist-destroy! dist-barrier! dist-chunk-bounds
           dist-all-reduce! dist-all-gather! dist-reduce-scatter! dist-broadcast!
+          dist-all-to-all! dist-all-to-all-v! sharded-embedding-bag-fwd!
           ddp-sync-grads! ddp-minigpt-step!
           zero1-init! zero1-step!
           fsdp-shard-layer! fsdp-mlp-step!
@@ -326,6 +327,185 @@
           (if (eq (car r) 'err)
             r
             (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt shape) (fx+ seq 1))))))))
+
+  ;; Equal-split AllToAll collective across all ranks in pg, preserving shape and dtype.
+  (def dist-all-to-all! ((pg DistGroup) (seq i64) (t ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (pg-id (distgroup-pg-id pg))
+           (dt (ten/tensor-dtype t))
+           (shape (ten/tensor-shape t))
+           (rh (ensure-rt-handle! sess t)))
+      (if (eq (car rh) 'err)
+        rh
+        (let* ((in-h (car (cdr rh)))
+               (owned (cdr (cdr rh)))
+               (r (rt/rt-dist-all-to-all sess pg-id seq in-h))
+               (_d7 (free-if-owned! sess in-h owned)))
+          (if (eq (car r) 'err)
+            r
+            (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt shape) (fx+ seq 1))))))))
+
+  ;; Returns t iff every element in xs is non-negative.
+  (def- all-nonneg-i64-p ((xs (list i64))) -> bool
+    (cond
+      ((null xs) t)
+      ((fx< (car xs) 0) nil)
+      (t (all-nonneg-i64-p (cdr xs)))))
+
+  ;; Variable-split AllToAllv collective across pg (matches torch.distributed.all_to_all_single).
+  (def dist-all-to-all-v! ((pg DistGroup)
+                           (seq i64)
+                           (t ten/Tensor)
+                           (send-splits (list i64))
+                           (recv-splits (list i64))
+                           (out-shape (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (pg-id (distgroup-pg-id pg))
+           (w (distgroup-world-size pg))
+           (dt (ten/tensor-dtype t)))
+      (cond
+        ((or (not (fx= (length send-splits) w)) (not (fx= (length recv-splits) w)))
+         (cons 'err "dist-all-to-all-v!: split list length must equal world-size"))
+        ((or (not (all-nonneg-i64-p send-splits)) (not (all-nonneg-i64-p recv-splits)))
+         (cons 'err "dist-all-to-all-v!: splits must be non-negative"))
+        ((not (fx= (sum-i64-list send-splits 0) (ten/tensor-numel t)))
+         (cons 'err "dist-all-to-all-v!: sum(send-splits) must equal input numel"))
+        ((not (fx= (sum-i64-list recv-splits 0) (sh/shape-numel out-shape)))
+         (cons 'err "dist-all-to-all-v!: sum(recv-splits) must equal out-shape numel"))
+        (t
+         (let ((rh (ensure-rt-handle! sess t)))
+           (if (eq (car rh) 'err)
+             rh
+             (let* ((in-h (car (cdr rh)))
+                    (owned (cdr (cdr rh)))
+                    (r (rt/rt-dist-all-to-all-v sess pg-id seq in-h send-splits recv-splits))
+                    (_d8 (free-if-owned! sess in-h owned)))
+               (if (eq (car r) 'err)
+                 r
+                 (cons 'ok (cons (ten/tensor-from-rt-handle (cdr r) dt out-shape) (fx+ seq 1)))))))))))
+
+  ;; Helper: repeats val n times into a list of i64.
+  (def- repeat-i64-loop ((val i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (repeat-i64-loop val (fx- n 1) (cons val acc))))
+
+  ;; Helper: multiplies each element of xs by scale.
+  (def- scale-i64-list ((xs (list i64)) (scale i64)) -> (list i64)
+    (if (null xs) '() (cons (fx* (car xs) scale) (scale-i64-list (cdr xs) scale))))
+
+  ;; Helper: sums a list of i64.
+  (def- sum-i64-list ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-i64-list (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Evaluates local embedding tables on global batch (W * local-b) and concatenates along last dim.
+  (def- eval-local-eb-list ((tables (list ten/Tensor))
+                            (vals-list (list ten/Tensor))
+                            (offs-list (list ten/Tensor))
+                            (mode sym)
+                            (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null tables)
+      (reverse acc)
+      (let ((out (ops/t-embedding-bag (car tables) (car vals-list) (car offs-list) nil mode)))
+        (eval-local-eb-list (cdr tables) (cdr vals-list) (cdr offs-list) mode (cons out acc)))))
+
+  ;; Splits a flat AllToAllv output of rank-major blocks [r_0: (local_b, T_0*D), ..., r_{W-1}: (local_b, T_{W-1}*D)]
+  ;; and concatenates them along feature axis into (local_b, total_T * D).
+  (def- unpack-rank-blocks-loop ((flat ten/Tensor)
+                                 (rank-table-counts (list i64))
+                                 (local-b i64)
+                                 (emb-dim i64)
+                                 (off i64)
+                                 (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null rank-table-counts)
+      (reverse acc)
+      (let* ((tc (car rank-table-counts))
+             (cols (fx* tc emb-dim))
+             (elems (fx* local-b cols)))
+        (if (fx= elems 0)
+          (unpack-rank-blocks-loop flat (cdr rank-table-counts) local-b emb-dim off acc)
+          (let* ((sl (ten/t-slice flat 0 off (fx+ off elems)))
+                 (blk (ten/t-reshape sl (list local-b cols))))
+            (unpack-rank-blocks-loop flat (cdr rank-table-counts) local-b emb-dim (fx+ off elems) (cons blk acc)))))))
+
+  ;; Validates local embedding tables and CSR offsets match (emb-dim, global-b).
+  (def- validate-sharded-tables-loop ((tables (list ten/Tensor))
+                                      (offs (list ten/Tensor))
+                                      (emb-dim i64)
+                                      (global-b i64)) -> bool
+    (cond
+      ((null tables) t)
+      (t
+       (let* ((tsh (ten/tensor-shape (car tables)))
+              (osh (ten/tensor-shape (car offs))))
+         (if (and (fx= (ten/tensor-rank (car tables)) 2)
+                  (fx= (nth-i64 tsh 1) emb-dim)
+                  (fx= (ten/tensor-rank (car offs)) 1)
+                  (fx= (car osh) (fx+ global-b 1)))
+           (validate-sharded-tables-loop (cdr tables) (cdr offs) emb-dim global-b)
+           nil)))))
+
+  ;; Table-wise sharded EmbeddingBagCollection forward over AllToAllv.
+  ;; Each rank holds local-tables (count = rank-table-counts[rank]), runs fused EmbeddingBag on the global
+  ;; batch (W * local-b), exchanges rank chunks via dist-all-to-all-v!, and returns (local-b, total_T * D).
+  (def sharded-embedding-bag-fwd! ((pg DistGroup)
+                                   (seq i64)
+                                   (local-tables (list ten/Tensor))
+                                   (global-vals (list ten/Tensor))
+                                   (global-offs (list ten/Tensor))
+                                   (rank-table-counts (list i64))
+                                   (local-b i64)
+                                   (emb-dim i64)
+                                   (mode sym)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((sess (distgroup-sess pg))
+           (w (distgroup-world-size pg))
+           (my-rank (distgroup-rank pg))
+           (local-t (if (fx= (length rank-table-counts) w) (nth-i64 rank-table-counts my-rank) -1))
+           (total-t (sum-i64-list rank-table-counts 0))
+           (local-cols (fx* local-t emb-dim))
+           (send-chunk (fx* local-b local-cols))
+           (send-splits (repeat-i64-loop send-chunk w '()))
+           (recv-splits (scale-i64-list rank-table-counts (fx* local-b emb-dim)))
+           (recv-total (fx* local-b (fx* total-t emb-dim))))
+      (cond
+        ((not (fx= (length rank-table-counts) w))
+         (cons 'err "sharded-embedding-bag-fwd!: rank-table-counts length must equal world-size"))
+        ((or (fx<= local-b 0) (fx<= emb-dim 0) (not (all-nonneg-i64-p rank-table-counts)))
+         (cons 'err "sharded-embedding-bag-fwd!: local-b/emb-dim must be positive and counts non-negative"))
+        ((not (or (eq mode 'sum) (eq mode 'mean)))
+         (cons 'err "sharded-embedding-bag-fwd!: mode must be 'sum or 'mean"))
+        ((not (fx= (length local-tables) local-t))
+         (cons 'err "sharded-embedding-bag-fwd!: local-tables count mismatch"))
+        ((or (not (fx= (length global-vals) local-t)) (not (fx= (length global-offs) local-t)))
+         (cons 'err "sharded-embedding-bag-fwd!: global-vals/global-offs count mismatch"))
+        ((not (validate-sharded-tables-loop local-tables global-offs emb-dim (fx* w local-b)))
+         (cons 'err "sharded-embedding-bag-fwd!: table dim or offsets batch length mismatch"))
+        (t
+         (let* ((dt (if (null local-tables) 'f32 (ten/tensor-dtype (car local-tables))))
+                (local-pooled (if (fx= local-t 0)
+                                (ten/tensor-zeros (list 0) dt)
+                                (let* ((outs (eval-local-eb-list local-tables global-vals global-offs mode '()))
+                                       (cat-t (if (null (cdr outs)) (car outs) (ops/t-concat outs 1))))
+                                  (ten/t-reshape cat-t (list (fx* w send-chunk))))))
+                (r-loc (ex/ml-run! sess (list local-pooled) nil)))
+           (if (eq (car r-loc) 'err)
+             r-loc
+             (let* ((loc-real (car (cdr r-loc)))
+                    (a2a (dist-all-to-all-v! pg seq loc-real send-splits recv-splits (list recv-total)))
+                    (_fl (free-tensor! sess loc-real)))
+               (if (eq (car a2a) 'err)
+                 a2a
+                 (let* ((flat-recv (car (cdr a2a)))
+                        (seq1 (cdr (cdr a2a)))
+                        (blocks (unpack-rank-blocks-loop flat-recv rank-table-counts local-b emb-dim 0 '()))
+                        (combined
+                          (cond
+                            ((null blocks)
+                             (ten/tensor-zeros (list local-b 0) dt))
+                            ((null (cdr blocks)) (car blocks))
+                            (t (ops/t-concat blocks 1))))
+                        (r-out (ex/ml-run! sess (list combined) (list flat-recv))))
+                   (if (eq (car r-out) 'err)
+                     (let ((_ff (free-tensor! sess flat-recv))) r-out)
+                     (cons 'ok (cons (car (cdr r-out)) seq1))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Distributed Data Parallel (DDP)
