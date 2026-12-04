@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1101 fns, 0 structs | 95 effectful]
+// [Alien pure view (rust) | 1121 fns, 0 structs | 98 effectful]
 // effects: sys-exec=48, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1537,11 +1537,21 @@ pub fn xar_sanitize_ident(raw: Val, lang: Val, kw: Val) -> Val {
 }
 
 /// `p/m` is a module-qualified reference only when p names a module or import alias declared by the program
-/// (the keyword map built by xar-build-mangle carries "qm: <lowercase name>"). Any other name containing `/`
-/// (a def, let or lambda binder such as `a/b`) is an ordinary symbol: `/` is sanitized like every other special char,
-/// never turned into `a.b` / `a::b`. Without a mangling table (plain keyword map) the legacy rule applies.
-pub fn xar_qual_prefix_ok(pfx: Val, kw: Val) -> Val {
-    ((!kw.contains_key("qm-on")) || kw.contains_key(concat("qm: ", string_downcase(pfx))))
+/// (the keyword map built by xar-build-mangle carries "qm: <lowercase name>") and the whole symbol is not itself
+/// a top-level declaration or one of its helpers ("tl: <lowercase name>", e.g. accessor `|m/s-x|` of struct `|m/s|`).
+/// Any other name containing `/` (a def, let or lambda binder such as `a/b`) is an ordinary symbol: `/` is sanitized
+/// like every other special char, never turned into `a.b` / `a::b`. Without a mangling table the legacy rule applies.
+pub fn xar_qual_prefix_ok(raw: Val, pfx: Val, kw: Val) -> Val {
+    (
+        (!(al_truthy(xar_top_slash_sym_p(raw, kw)))) &&
+        ((!kw.contains_key("qm-on")) || kw.contains_key(concat("qm: ", string_downcase(pfx))))
+    )
+}
+
+/// Test whether a whole symbol was marked as a top-level slash-bearing declaration (or a derived
+/// helper of one), so splitting it at the slash would resolve it to the wrong entity.
+pub fn xar_top_slash_sym_p(raw: Val, kw: Val) -> Val {
+    ((!kw.is_none()) && kw.contains_key(concat("tl: ", string_downcase(raw))))
 }
 
 /// Base non-injective identifier sanitizer that splits declared `mod/member` paths and sanitizes bare
@@ -1558,7 +1568,7 @@ pub fn xar_sanitize_ident_base(raw: Val, lang: Val, kw: Val) -> Val {
         };
         if ((sl > 0) &&
             (al_wrap((sl + 1)) < n) &&
-            al_truthy(xar_qual_prefix_ok((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
+            al_truthy(xar_qual_prefix_ok(raw, (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
             let pfx = (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let mem = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let sep = (if (lang == "rust") { "::" } else { "." });
@@ -1661,7 +1671,9 @@ pub fn xar_ts_resolve_alias_pfx(raw: Val, env: Val, stbl: Val) -> Val {
         } else {
             xar_last_slash_loop(raw, 0, n, -1)
         };
-        if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
+        if ((sl > 0) &&
+            (al_wrap((sl + 1)) < n) &&
+            (!(al_truthy(xar_top_slash_sym_p(raw, xar_env_kw(env)))))) {
             let pfx = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
             let mem = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let al = xar_env_aliases(env);
@@ -1700,21 +1712,17 @@ pub fn xar_mod_has_def_p(mlow: Val, syml: Val, stbl: Val) -> Val {
     }
 }
 
-/// Check whether an inline module declares a given struct or algebraic data type.
+/// Check whether an inline module declares a given struct, type alias, or algebraic data type/variant.
 pub fn xar_mod_has_type_p(mlow: Val, syml: Val, stbl: Val) -> Val {
     (
         (!stbl.is_none()) &&
-        (
-            (!mlow.is_none()) &&
-            (
-                stbl.contains_key(concat("__type_", mlow, "/", syml)) ||
-                (
-                    stbl.contains_key(concat("__adt_", mlow, "/", syml)) ||
-                    stbl.contains_key(concat(mlow, "/", syml))
-                )
-            )
-        )
+        ((!mlow.is_none()) && stbl.contains_key(concat("__mod_type_", mlow, "/", syml)))
     )
+}
+
+/// Return true when a raw type/variant name was declared directly at top level (never a module member).
+pub fn xar_top_type_p(raw: Val, stbl: Val) -> Val {
+    ((!stbl.is_none()) && stbl.contains_key(concat("__top_type_", string_downcase(raw))))
 }
 
 /// Resolve a qualified, module-local, or unqualified-imported symbol to its owning inline module and
@@ -1723,39 +1731,47 @@ pub fn xar_resolve_mod_sym(raw: Val, is_type: Val, env: Val, stbl: Val) -> Val {
     if stbl.is_none() {
         (None, None)
     } else {
-        let n = raw.len();
-        let sl = if ((raw == "/") || (raw == "fx/") || (raw == "f64/")) {
-            -1
+        let low = string_downcase(raw);
+        let cm = xar_env_curmod(env);
+        if (al_truthy(is_type) && al_truthy(xar_mod_has_type_p(cm, low, stbl))) {
+            (cm, raw)
         } else {
-            xar_last_slash_loop(raw, 0, n, -1)
-        };
-        if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
-            let pfx = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-            let mem = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let al = xar_env_aliases(env);
-            let tm = (if al.is_none() { pfx } else { al_map_get_or(al, pfx, pfx) });
-            if al_truthy(xar_inline_mod_p(tm, stbl)) {
-                (tm, mem)
+            let n = raw.len();
+            let sl = if ((raw == "/") || (raw == "fx/") || (raw == "f64/")) {
+                -1
             } else {
-                (None, None)
-            }
-        } else {
-            let low = string_downcase(raw);
-            let cm = xar_env_curmod(env);
-            let hit_cm = if al_truthy(is_type) {
-                xar_mod_has_type_p(cm, low, stbl)
-            } else {
-                xar_mod_has_def_p(cm, low, stbl)
+                xar_last_slash_loop(raw, 0, n, -1)
             };
-            if al_truthy(hit_cm) {
-                (cm, raw)
-            } else {
-                let uq = xar_env_unqual(env);
-                let tm = (if uq.is_none() { None } else { uq.get(low) });
-                if al_truthy(xar_inline_mod_p(tm, stbl)) {
-                    (tm, raw)
+            if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
+                let pfx = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                let mem = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let al = xar_env_aliases(env);
+                let tm = (if al.is_none() { pfx } else { al_map_get_or(al, pfx, pfx) });
+                if (al_truthy(xar_inline_mod_p(tm, stbl)) &&
+                    (!(al_truthy(xar_top_slash_sym_p(raw, xar_env_kw(env))))) &&
+                    (!(al_truthy(is_type) &&
+                        (!(al_truthy(xar_mod_has_type_p(tm, string_downcase(mem), stbl)))) &&
+                        al_truthy(xar_top_type_p(raw, stbl))))) {
+                    (tm, mem)
                 } else {
                     (None, None)
+                }
+            } else {
+                let hit_cm = if al_truthy(is_type) {
+                    xar_mod_has_type_p(cm, low, stbl)
+                } else {
+                    xar_mod_has_def_p(cm, low, stbl)
+                };
+                if al_truthy(hit_cm) {
+                    (cm, raw)
+                } else {
+                    let uq = xar_env_unqual(env);
+                    let tm = (if uq.is_none() { None } else { uq.get(low) });
+                    if al_truthy(xar_inline_mod_p(tm, stbl)) {
+                        (tm, raw)
+                    } else {
+                        (None, None)
+                    }
                 }
             }
         }
@@ -1776,34 +1792,34 @@ pub fn xar_lookup_pascal_in(raw: Val, env: Val, stbl: Val, kw: Val, lang: Val) -
             xar_lookup_pascal(raw, stbl, kw)
         }
     } else if (lang == "ts") {
-        let (tpfx, mem) = xar_ts_resolve_alias_pfx(raw, env, stbl);
-        if (!tpfx.is_none()) {
-            let al = xar_env_aliases(env);
-            let sl = xar_last_slash_loop(raw, 0, raw.len(), -1);
-            let pfx_low = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-            let tm = (if al.is_none() { None } else { al.get(pfx_low) });
-            let qlow = (if tm.is_none() { string_downcase(mem) } else { concat(tm, "/", string_downcase(mem)) });
-            let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", qlow)) });
-            let mbase = (if hit.is_none() { xar_pascal_loop(mem, 0, mem.len(), true, None) } else { hit });
-            concat(tpfx, ".", xar_fix_ident_head(mbase, kw))
+        let cm = (if env.is_none() { None } else { xar_env_curmod(env) });
+        let hit_cm = if ((!cm.is_none()) && (!stbl.is_none())) {
+            stbl.get(concat("__pascal_", cm, "/", string_downcase(raw)))
         } else {
-            let cm = (if env.is_none() { None } else { xar_env_curmod(env) });
-            let sl = xar_last_slash_loop(raw, 0, raw.len(), -1);
-            let hit_cm = if ((!cm.is_none()) && (sl < 0) && (!stbl.is_none())) {
-                stbl.get(concat("__pascal_", cm, "/", string_downcase(raw)))
-            } else {
-                None
-            };
-            if (!hit_cm.is_none()) {
-                xar_fix_ident_head(hit_cm, kw)
+            None
+        };
+        if (!hit_cm.is_none()) {
+            xar_fix_ident_head(hit_cm, kw)
+        } else if al_truthy(xar_top_type_p(raw, stbl)) {
+            xar_lookup_pascal(raw, stbl, kw)
+        } else {
+            let (tpfx, mem) = xar_ts_resolve_alias_pfx(raw, env, stbl);
+            if (!tpfx.is_none()) {
+                let al = xar_env_aliases(env);
+                let sl = xar_last_slash_loop(raw, 0, raw.len(), -1);
+                let pfx_low = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                let tm = (if al.is_none() { None } else { al.get(pfx_low) });
+                let qlow = (if tm.is_none() { string_downcase(mem) } else { concat(tm, "/", string_downcase(mem)) });
+                let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", qlow)) });
+                let mbase = (if hit.is_none() { xar_pascal_loop(mem, 0, mem.len(), true, None) } else { hit });
+                concat(tpfx, ".", xar_fix_ident_head(mbase, kw))
             } else {
                 xar_lookup_pascal(raw, stbl, kw)
             }
         }
     } else {
         let cm = (if env.is_none() { None } else { xar_env_curmod(env) });
-        let sl = xar_last_slash_loop(raw, 0, raw.len(), -1);
-        let hit_cm = if ((!cm.is_none()) && (sl < 0) && (!stbl.is_none())) {
+        let hit_cm = if ((!cm.is_none()) && (!stbl.is_none())) {
             stbl.get(concat("__pascal_", cm, "/", string_downcase(raw)))
         } else {
             None
@@ -1817,7 +1833,7 @@ pub fn xar_lookup_pascal_in(raw: Val, env: Val, stbl: Val, kw: Val, lang: Val) -
 }
 
 /// Look up a type or variant's collision-resolved PascalCase name in the symbol table, supporting
-/// `mod/Type` paths.
+/// `mod/Type` paths only when the prefix is a declared module/alias and the name is not a top-level bare type.
 pub fn xar_lookup_pascal(raw: Val, stbl: Val, kw: Val) -> Val {
     let n = raw.len();
     let sl = if ((raw == "/") || (raw == "fx/") || (raw == "f64/")) {
@@ -1825,7 +1841,10 @@ pub fn xar_lookup_pascal(raw: Val, stbl: Val, kw: Val) -> Val {
     } else {
         xar_last_slash_loop(raw, 0, n, -1)
     };
-    if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
+    if ((sl > 0) &&
+        (al_wrap((sl + 1)) < n) &&
+        al_truthy(xar_qual_prefix_ok(raw, (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw)) &&
+        (!(al_truthy(xar_top_type_p(raw, stbl))))) {
         let pfx = (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         let mem = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         let lang = xar_kw_lang_from_map(kw);
@@ -2257,12 +2276,111 @@ pub fn xar_mark_internal(ks: XarStrList, taken: HashMap<Val, Val>) -> HashMap<Va
     }
 }
 
-/// Build the per-target keyword + injective-mangling table (`qm:`, `int:`, `mg:`, `out:`) for an
-/// entire parsed program.
-pub fn xar_build_mangle(forms: Val, lang: String) -> HashMap<Val, Val> {
+/// Record one `tl:` mark for a slash-bearing top-level name, unless the module its prefix names
+/// defines that exact member itself, so genuine `module/member` references keep splitting.
+pub fn xar_top_slash_mark_one(nm: Val, stbl: Val, kw: Val) -> Val {
+    let low = string_downcase(nm);
+    let n = low.len();
+    let sl = xar_last_slash_loop(low, 0, n, -1);
+    if ((sl > 0) &&
+        (al_wrap((sl + 1)) < n) &&
+        (!(al_truthy(xar_mod_has_def_p((&low[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&low[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), stbl)))) &&
+        (!(al_truthy(xar_mod_has_type_p((&low[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&low[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), stbl))))) {
+        map_put(kw, concat("tl: ", low), true)
+    } else {
+        kw
+    }
+}
+
+/// Mark a top-level struct's field accessors and updaters (`X-field`, `X-with-field`) so they stay
+/// whole names when the struct's own name contains a slash.
+pub fn xar_top_slash_field_marks(base: Val, fields: Val, stbl: Val, kw: Val) -> Val {
+    if fields.is_none() {
+        kw
+    } else {
+        let f = string_downcase(head(fields).to_string());
+        xar_top_slash_field_marks(base, tail(fields), stbl, xar_top_slash_mark_one(concat(base, "-with-", f), stbl, xar_top_slash_mark_one(concat(base, "-", f), stbl, kw)))
+    }
+}
+
+/// Walk the symbol table and mark every slash-bearing top-level declaration plus its derived
+/// `make-`/`-p`/field helpers, so `|m/s-x|` reads as an accessor of top-level `|m/s|`, not module `m`.
+pub fn xar_top_slash_marks_loop(ks: Val, stbl: Val, kw: Val) -> Val {
+    if ks.is_none() {
+        kw
+    } else {
+        let k = head(ks);
+        if ((k.len() > 11) &&
+            ((&k[0..11] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__top_type_") &&
+            (xar_last_slash_loop(k, 11, k.len(), -1) > 0)) {
+            let base = (&k[11..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let kw1 = xar_top_slash_mark_one(base, stbl, kw);
+            let kw2 = xar_top_slash_mark_one(concat("make-", base), stbl, kw1);
+            let kw3 = xar_top_slash_mark_one(concat(base, "-p"), stbl, kw2);
+            xar_top_slash_marks_loop(tail(ks), stbl, xar_top_slash_field_marks(base, stbl.get(base), stbl, kw3))
+        } else {
+            xar_top_slash_marks_loop(tail(ks), stbl, kw)
+        }
+    }
+}
+
+/// Seed a keyword table with the program's top-level slash-name marks before any identifier is
+/// sanitized, so mangling and rendering agree on which names are module-qualified.
+pub fn xar_top_slash_marks(stbl: Val, kw: Val) -> Val {
+    if stbl.is_none() {
+        kw
+    } else {
+        xar_top_slash_marks_loop(map_keys(stbl), stbl, kw)
+    }
+}
+
+/// Collect the raw `make-<struct>` constructor names the Rust backend synthesizes. They never appear as symbols in
+/// the source, so without them the mangling table is not injective over the names actually emitted: `(struct a-b ...)`
+/// beside `(struct a_b ...)`, or `(struct point ...)` beside a user `make_point` def, would collide on one `pub fn`.
+pub fn xar_synth_ctor_names(stk: Val, seen: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(stk);
+        let rest = tail(stk);
+        if (!(pairp(f) && symbolp(head(f)))) {
+            xar_synth_ctor_names(rest, seen, acc)
+        } else if (al_eq(head(f), sym("module")) && pairp(tail(f))) {
+            xar_synth_ctor_names(xar_append_fast(tail(tail(f)), rest), seen, acc)
+        } else if ((al_eq(head(f), sym("struct")) || al_eq(head(f), sym("defstruct"))) && pairp(tail(f))) {
+            let (_ssym, sraw, _tps) = xar_split_type_hdr(head(tail(f)));
+            let nm = concat("make-", sraw);
+            if ((sraw.len() == 0) || seen.contains_key(nm)) {
+                xar_synth_ctor_names(rest, seen, acc)
+            } else {
+                xar_synth_ctor_names(rest, map_put(seen, nm, true), cons(nm, acc))
+            }
+        } else {
+            xar_synth_ctor_names(rest, seen, acc)
+        }
+    }
+}
+
+/// Build the seen-set of already-collected program symbols so a synthesized constructor name is never mangled twice.
+pub fn xar_name_set(names: XarStrList, acc: XarStrSet) -> XarStrSet {
+    if names.is_none() {
+        acc
+    } else {
+        xar_name_set(tail(names), map_put(acc, head(names), true))
+    }
+}
+
+/// Build the per-target keyword + injective-mangling table (`qm:`, `tl:`, `int:`, `mg:`, `out:`) for
+/// an entire parsed program.
+pub fn xar_build_mangle(forms: Val, lang: String, stbl: Val) -> HashMap<Val, Val> {
     let kw00 = map_put(xar_kw_map(lang), "qm-on", true);
-    let kw0 = xar_merge_map(kw00, xar_qual_mods_loop(forms, HashMap::new()));
-    let names = xar_collect_syms_loop(vec![forms], HashMap::new(), None);
+    let kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, HashMap::new())));
+    let names0 = xar_collect_syms_loop(vec![forms], HashMap::new(), None);
+    let names = if (lang == "rust") {
+        xar_append_fast(names0, xar_synth_ctor_names(forms, xar_name_set(names0, HashMap::new()), None))
+    } else {
+        names0
+    };
     let udefs = xar_user_defs_loop(forms, HashMap::new());
     let inames = xar_internal_names();
     let taken0 = xar_mark_internal(map_keys(inames), xar_mangle_reserved(lang));
@@ -2306,14 +2424,21 @@ pub fn xar_pascal_key_p(k: String) -> bool {
     )
 }
 
-/// Extract the unqualified lowercased type/variant name from a `__pascal_*` symbol-table key.
-pub fn xar_pascal_ulow(k: String) -> String {
+/// Extract the unqualified lowercased type/variant name from a `__pascal_*` symbol-table key,
+/// preserving slashes inside top-level bare symbols while stripping inline module prefixes.
+pub fn xar_pascal_ulow(k: String, stbl: HashMap<Val, Val>) -> String {
     let low = (&k[9..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-    let sl = xar_last_slash_loop(low, 0, low.len(), -1);
-    if ((sl >= 0) && (al_wrap((sl + 1)) < low.len())) {
-        (&low[al_wrap((sl + 1))..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-    } else {
+    if stbl.contains_key(concat("__top_type_", low)) {
         low
+    } else {
+        let sl = bytes_find_byte(low, 0, 47);
+        if ((sl > 0) &&
+            (al_wrap((sl + 1)) < low.len()) &&
+            al_truthy(xar_inline_mod_p((&low[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), stbl))) {
+            (&low[al_wrap((sl + 1))..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            low
+        }
     }
 }
 
@@ -2324,8 +2449,10 @@ pub fn xar_pascal_collect(ks: XarStrList, stbl: HashMap<Val, Val>, bases: HashMa
         (bases, reverse(order))
     } else {
         let k = head(ks);
-        if (al_truthy(xar_pascal_key_p(k)) && (!(bases.contains_key(concat("low: ", xar_pascal_ulow(k)))))) {
-            xar_pascal_collect(tail(ks), stbl, map_put(map_put(bases, concat("low: ", xar_pascal_ulow(k)), stbl.get(k)), concat("all: ", stbl.get(k)), true), cons(xar_pascal_ulow(k), order))
+        if (al_truthy(xar_pascal_key_p(k)) &&
+            (!(bases.contains_key(concat("low: ", xar_pascal_ulow(k, stbl)))))) {
+            let ul = xar_pascal_ulow(k, stbl);
+            xar_pascal_collect(tail(ks), stbl, map_put(map_put(bases, concat("low: ", ul), stbl.get(k)), concat("all: ", stbl.get(k)), true), cons(ul, order))
         } else {
             xar_pascal_collect(tail(ks), stbl, bases, order)
         }
@@ -2366,7 +2493,7 @@ pub fn xar_pascal_apply(ks: XarStrList, stbl: HashMap<Val, Val>, final_: XarStrM
         stbl
     } else {
         let k = head(ks);
-        let hit = (if al_truthy(xar_pascal_key_p(k)) { final_.get(xar_pascal_ulow(k)) } else { None });
+        let hit = (if al_truthy(xar_pascal_key_p(k)) { final_.get(xar_pascal_ulow(k, stbl)) } else { None });
         xar_pascal_apply(tail(ks), (if hit.is_none() { stbl } else { map_put(stbl, k, hit) }), final_)
     }
 }
@@ -4005,7 +4132,8 @@ pub fn xar_prescan_data_variants(tlow: Val, variants: Val, stbl: Val, cases: Val
             let vlow = string_downcase(vraw);
             let pbase = xar_pascal_base_for(vraw, cases);
             let key = (if mod_pfx.is_none() { vlow } else { concat(mod_pfx, "/", vlow) });
-            let st0 = map_put(map_put(map_put(map_put(stbl, key, None), concat("__adt_", key), tlow), concat("__adt_self_", key), None), concat("__pascal_", key), pbase);
+            let st00 = map_put(map_put(map_put(map_put(stbl, key, None), concat("__adt_", key), tlow), concat("__adt_self_", key), None), concat("__pascal_", key), pbase);
+            let st0 = map_put(st00, concat((if mod_pfx.is_none() { "__top_type_" } else { "__mod_type_" }), key), true);
             xar_prescan_data_variants(tlow, tail(variants), st0, cases, mod_pfx)
         } else if (pairp(v) && symbolp(head(v))) {
             let vraw = head(v).to_string();
@@ -4014,7 +4142,8 @@ pub fn xar_prescan_data_variants(tlow: Val, variants: Val, stbl: Val, cases: Val
             let fnames = xar_field_names_loop(tail(v), None);
             let sflags = xar_data_self_flags(tail(v), tlow, None);
             let key = (if mod_pfx.is_none() { vlow } else { concat(mod_pfx, "/", vlow) });
-            let st0 = map_put(map_put(map_put(map_put(stbl, key, fnames), concat("__adt_", key), tlow), concat("__adt_self_", key), sflags), concat("__pascal_", key), pbase);
+            let st00 = map_put(map_put(map_put(map_put(stbl, key, fnames), concat("__adt_", key), tlow), concat("__adt_self_", key), sflags), concat("__pascal_", key), pbase);
+            let st0 = map_put(st00, concat((if mod_pfx.is_none() { "__top_type_" } else { "__mod_type_" }), key), true);
             xar_prescan_data_variants(tlow, tail(variants), st0, cases, mod_pfx)
         } else {
             xar_prescan_data_variants(tlow, tail(variants), stbl, cases, mod_pfx)
@@ -4055,7 +4184,8 @@ pub fn xar_prescan_type_hdrs_loop(forms: Val, stbl: Val, cases: Val, mod_pfx: Va
                 let tlow = string_downcase(traw);
                 let tpbase = xar_pascal_base_for(traw, cases);
                 let key = (if mod_pfx.is_none() { tlow } else { concat(mod_pfx, "/", tlow) });
-                let st0 = map_put(map_put(map_put(stbl, concat("__type_", key), true), concat("__pascal_", key), tpbase), "__has_type_alias", true);
+                let st00 = map_put(map_put(map_put(stbl, concat("__type_", key), true), concat("__pascal_", key), tpbase), "__has_type_alias", true);
+                let st0 = map_put(st00, concat((if mod_pfx.is_none() { "__top_type_" } else { "__mod_type_" }), key), true);
                 let st1 = (if tps.is_none() { st0 } else { map_put(st0, concat("__type_tparams_", key), tps) });
                 let st2 = xar_mod_put_def(st1, mod_pfx, tlow);
                 xar_prescan_type_hdrs_loop(rem, st2, cases, mod_pfx)
@@ -4066,7 +4196,8 @@ pub fn xar_prescan_type_hdrs_loop(forms: Val, stbl: Val, cases: Val, mod_pfx: Va
                 let slow = string_downcase(sname);
                 let pbase = xar_pascal_base_for(sname, cases);
                 let key = (if mod_pfx.is_none() { slow } else { concat(mod_pfx, "/", slow) });
-                let st0 = map_put(map_put(stbl, concat("__type_", key), true), concat("__pascal_", key), pbase);
+                let st00 = map_put(map_put(stbl, concat("__type_", key), true), concat("__pascal_", key), pbase);
+                let st0 = map_put(st00, concat((if mod_pfx.is_none() { "__top_type_" } else { "__mod_type_" }), key), true);
                 let st1 = if tps.is_none() {
                     st0
                 } else {
@@ -4082,7 +4213,8 @@ pub fn xar_prescan_type_hdrs_loop(forms: Val, stbl: Val, cases: Val, mod_pfx: Va
                 let tpbase = xar_pascal_base_for(traw, cases);
                 let dtag = xar_data_pick_dtag(tail(tail(f)));
                 let key = (if mod_pfx.is_none() { tlow } else { concat(mod_pfx, "/", tlow) });
-                let st0 = map_put(map_put(map_put(stbl, concat("__type_", key), true), concat("__adt_dtag_", key), dtag), concat("__pascal_", key), tpbase);
+                let st00 = map_put(map_put(map_put(stbl, concat("__type_", key), true), concat("__adt_dtag_", key), dtag), concat("__pascal_", key), tpbase);
+                let st0 = map_put(st00, concat((if mod_pfx.is_none() { "__top_type_" } else { "__mod_type_" }), key), true);
                 let st1 = if tps.is_none() {
                     st0
                 } else {
@@ -6540,6 +6672,41 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
     }
 }
 
+/// Resolve a bare variant symbol against the enclosing module, unqualified imports, and top-level ADT
+/// entries, returning nil keys when the symbol names no variant.
+pub fn xar_resolve_adt_var_bare(raw: Val, env: Val, stbl: Val) -> Val {
+    let low = string_downcase(raw);
+    let cm = (if env.is_none() { None } else { xar_env_curmod(env) });
+    if ((!cm.is_none()) && stbl.contains_key(concat("__adt_", cm, "/", low))) {
+        let bk = concat(cm, "/", low);
+        (concat("__adt_", bk), bk, raw, cm)
+    } else {
+        let uq = (if env.is_none() { None } else { xar_env_unqual(env) });
+        let tm = (if uq.is_none() { None } else { uq.get(low) });
+        if ((!tm.is_none()) && stbl.contains_key(concat("__adt_", tm, "/", low))) {
+            let bk = concat(tm, "/", low);
+            (concat("__adt_", bk), bk, raw, tm)
+        } else {
+            let ak = concat("__adt_", low);
+            if stbl.contains_key(ak) {
+                (ak, low, raw, None)
+            } else {
+                (None, None, raw, None)
+            }
+        }
+    }
+}
+
+/// Decide whether a slash-bearing variant symbol is a real `module/variant` reference, so a top-level
+/// variant whose own name contains a slash (`|V/a|`) is never split at that slash.
+pub fn xar_adt_var_qual_p(raw: Val, tm: Val, meml: Val, stbl: Val) -> Val {
+    if al_truthy(xar_mod_has_type_p(tm, meml, stbl)) {
+        true
+    } else {
+        (!(al_truthy(xar_top_type_p(raw, stbl))))
+    }
+}
+
 /// Resolve a variant constructor symbol across qualified, module-local, imported, and top-level ADT
 /// entries in the symbol table.
 pub fn xar_resolve_adt_var(raw: Val, env: Val, stbl: Val) -> Val {
@@ -6560,32 +6727,13 @@ pub fn xar_resolve_adt_var(raw: Val, env: Val, stbl: Val) -> Val {
             let tm = (if al.is_none() { pfx } else { al_map_get_or(al, pfx, pfx) });
             let bk = concat(tm, "/", meml);
             let ak = concat("__adt_", bk);
-            if stbl.contains_key(ak) {
+            if (stbl.contains_key(ak) && al_truthy(xar_adt_var_qual_p(raw, tm, meml, stbl))) {
                 (ak, bk, mem, tm)
             } else {
-                (None, None, raw, None)
+                xar_resolve_adt_var_bare(raw, env, stbl)
             }
         } else {
-            let low = string_downcase(raw);
-            let cm = (if env.is_none() { None } else { xar_env_curmod(env) });
-            if ((!cm.is_none()) && stbl.contains_key(concat("__adt_", cm, "/", low))) {
-                let bk = concat(cm, "/", low);
-                (concat("__adt_", bk), bk, raw, cm)
-            } else {
-                let uq = (if env.is_none() { None } else { xar_env_unqual(env) });
-                let tm = (if uq.is_none() { None } else { uq.get(low) });
-                if ((!tm.is_none()) && stbl.contains_key(concat("__adt_", tm, "/", low))) {
-                    let bk = concat(tm, "/", low);
-                    (concat("__adt_", bk), bk, raw, tm)
-                } else {
-                    let ak = concat("__adt_", low);
-                    if stbl.contains_key(ak) {
-                        (ak, low, raw, None)
-                    } else {
-                        (None, None, raw, None)
-                    }
-                }
-            }
+            xar_resolve_adt_var_bare(raw, env, stbl)
         }
     }
 }
@@ -8443,15 +8591,45 @@ pub fn xar_rust_compile_pat_in(pat: Val, env: Val, stbl: Val, shared: Val) -> Va
             } else {
                 sname
             };
-            let (ps, env2) = xar_rust_compile_pat_list_in(args, env, stbl, shared, None);
-            if ((!ak.is_none()) && ps.is_none()) {
-                (ctor, env2)
+            if (ak.is_none() && al_truthy(xar_stbl_has_in_p(hn, env, stbl))) {
+                xar_rust_compile_struct_pat(sname, xar_stbl_get_fields_in(hn, env, stbl), args, env, stbl, shared, kw)
             } else {
-                (concat(ctor, "(", string_join(ps, ", "), ")"), env2)
+                let (ps, env2) = xar_rust_compile_pat_list_in(args, env, stbl, shared, None);
+                if ((!ak.is_none()) && ps.is_none()) {
+                    (ctor, env2)
+                } else {
+                    (concat(ctor, "(", string_join(ps, ", "), ")"), env2)
+                }
             }
         }
     } else {
         ("_", env)
+    }
+}
+
+/// Compile the `field: subpattern` items of a Rust braced struct pattern, threading lexical variable
+/// allocations across sub-patterns.
+pub fn xar_rust_struct_pat_items(fields: Val, args: Val, env: Val, stbl: Val, shared: Val, kw: Val, acc: Val) -> Val {
+    if (fields.is_none() || args.is_none()) {
+        (reverse(acc), env)
+    } else {
+        let (ps, env2) = xar_rust_compile_pat_in(head(args), env, stbl, shared);
+        let fnm = xar_sanitize_ident(head(fields).to_string(), "rust", kw);
+        let item = (if (fnm == ps) { fnm } else { concat(fnm, ": ", ps) });
+        xar_rust_struct_pat_items(tail(fields), tail(args), env2, stbl, shared, kw, cons(item, acc))
+    }
+}
+
+/// Render a declared struct as a Rust braced `Name { field: pat, .. }` pattern, since rendered Alien
+/// structs are named-field structs and never tuple structs.
+pub fn xar_rust_compile_struct_pat(sname: Val, fields: Val, args: Val, env: Val, stbl: Val, shared: Val, kw: Val) -> Val {
+    let (items, env2) = xar_rust_struct_pat_items(fields, args, env, stbl, shared, kw, None);
+    let partial = (xar_proper_list_len(args) < xar_proper_list_len(fields));
+    let all = (if al_truthy(partial) { append(items, vec![".."]) } else { items });
+    if all.is_none() {
+        (concat(sname, " {}"), env2)
+    } else {
+        (concat(sname, " { ", string_join(all, ", "), " }"), env2)
     }
 }
 
@@ -10056,7 +10234,7 @@ pub fn xar_pascal_tparams(tparams: Val, kw: Val, acc: Val) -> Val {
 }
 
 /// Render a `struct`/`defstruct` declaration as a frozen Python dataclass, frozen JS class, TS
-/// interface, or Rust struct.
+/// interface, or Rust struct plus its `make_*` constructor.
 pub fn xar_render_defstruct_env(form: Val, env: Val, stbl: Val, lang: Val) -> Val {
     let (_ssym, sname_raw, tparams) = xar_split_type_hdr(head(tail(form)));
     let kw = xar_env_kw(env);
@@ -10080,7 +10258,29 @@ pub fn xar_render_defstruct_env(form: Val, env: Val, stbl: Val, lang: Val) -> Va
         concat("export interface ", cname, tgen_br, " {\n", flines, "}\n\n")
     } else {
         let flines = xar_rust_struct_fields(fnames, ftypes, None);
-        concat("pub struct ", cname, tgen_br, " {\n", flines, "}\n\n")
+        concat("pub struct ", cname, tgen_br, " {\n", flines, "}\n\n", xar_rust_struct_ctor(sname_raw, cname, tgen_br, fnames, ftypes, env, kw))
+    }
+}
+
+/// Format `name: Type` parameters for a Rust struct constructor, defaulting untyped fields to `Val`
+/// exactly as the struct's own fields do.
+pub fn xar_rust_ctor_params(fs: Val, ts: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        string_join(reverse(acc), ", ")
+    } else {
+        let ty = (if head(ts).is_none() { "Val" } else { head(ts) });
+        xar_rust_ctor_params(tail(fs), tail(ts), cons(concat(head(fs), ": ", ty), acc))
+    }
+}
+
+/// Emit the Rust `make_*` struct constructor (the counterpart of the Go and Erlang ones) so rendered
+/// `(make-X ...)` calls resolve, skipping it when the program defines that function itself.
+pub fn xar_rust_struct_ctor(sname_raw: Val, cname: Val, tgen: Val, fnames: Val, ftypes: Val, env: Val, kw: Val) -> Val {
+    let make_raw = concat("make-", sname_raw);
+    if (!xar_env_rmap(env).get(make_raw).is_none()) {
+        ""
+    } else {
+        concat("pub fn ", xar_sanitize_ident(make_raw, "rust", kw), tgen, "(", xar_rust_ctor_params(fnames, ftypes, None), ") -> ", cname, tgen, " {\n", "    ", cname, " {", (if fnames.is_none() { "" } else { concat(" ", string_join(fnames, ", "), " ") }), "}\n}\n\n")
     }
 }
 
@@ -12703,7 +12903,7 @@ pub fn xar_cs_handle_atom(src: Val, i: Val, end: Val, n: Val, topfns: Val, stk: 
             (cons(vec![fk, al_wrap((fidx + 1)), 0, fbound, fextra, None, 0], rem), span_start, out)
         } else if ((al_eq(fk, sym("defun")) || al_eq(fk, sym("lambda"))) &&
             (fidx == (if al_eq(fk, sym("defun")) { 3 } else { 2 }))) {
-            if ((al_wrap((end - i)) == 2) && (al_at(src, i) == 45) && (al_at(src, al_wrap((i + 1))) == 62)) {
+            if (xar_cs_decode_sym(src, i, end) == "->") {
                 (cons(vec![fk, al_wrap((fidx + 1)), 0, fbound, fextra, sym("ret-ty"), 0], rem), span_start, out)
             } else {
                 (cons(xar_cs_bump(fr), rem), span_start, out)
@@ -13348,7 +13548,7 @@ pub fn xar_render_program_dispatch(forms: Val, lang: Val, annotate: Val, cases: 
     } else {
         let r = {
             let stats = xar_prescan_with_cases(forms, cases);
-            let stbl0 = xar_fix_pascal_collisions(map_put(al_at(stats, 7), concat("__kw_", lang), xar_build_mangle(forms, lang)));
+            let stbl0 = xar_fix_pascal_collisions(map_put(al_at(stats, 7), concat("__kw_", lang), xar_build_mangle(forms, lang, al_at(stats, 7))));
             let stbl = (if (lang == "ts") { xar_ts_prescan_imports(forms, stbl0) } else { stbl0 });
             let banner0 = xar_render_banner(stats, lang);
             let body = xar_render_top_loop_env(forms, stbl, lang, annotate, xar_env_seed_top_defs(forms, xar_env_empty_s(lang, stbl), lang), docmap, "t:", 0, None);
@@ -13798,7 +13998,7 @@ pub fn xar_go_sanitize_ident_base(raw: Val, kw: Val) -> Val {
         };
         if ((sl > 0) &&
             (al_wrap((sl + 1)) < n) &&
-            al_truthy(xar_qual_prefix_ok((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
+            al_truthy(xar_qual_prefix_ok(raw, (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
             let pfx = (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let mem = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             concat(xar_go_fmt_mod_path(pfx, kw), ".", xar_go_sanitize_ident(mem, kw))
@@ -13903,9 +14103,9 @@ pub fn xar_go_mangle_assign(names: Val, kw: Val, bases: Val, taken: Val, ov: Val
 }
 
 /// Build the per-program Go keyword and injective mangling map preventing symbol, builtin, and helper collisions.
-pub fn xar_go_build_mangle(forms: Val) -> Val {
+pub fn xar_go_build_mangle(forms: Val, stbl: Val) -> Val {
     let kw00 = map_put(xar_go_kw_map(), "qm-on", true);
-    let kw0 = xar_merge_map(kw00, xar_qual_mods_loop(forms, HashMap::new()));
+    let kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, HashMap::new())));
     let names = xar_collect_syms_loop(vec![forms], HashMap::new(), None);
     let bases = xar_go_mangle_bases(names, kw0, HashMap::new());
     let udefs = xar_go_user_defs_loop(forms, HashMap::new());
@@ -14071,7 +14271,10 @@ pub fn xar_go_lookup_pascal(raw: Val, env: Val, stbl: Val, kw: Val) -> Val {
         } else {
             xar_last_slash_loop(raw, 0, n, -1)
         };
-        if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
+        if ((sl > 0) &&
+            (al_wrap((sl + 1)) < n) &&
+            al_truthy(xar_qual_prefix_ok(raw, (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw)) &&
+            (!(al_truthy(xar_top_type_p(raw, stbl))))) {
             let pfx = (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let mem_2 = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let low = string_downcase(raw);
@@ -17280,7 +17483,7 @@ pub fn xar_go_prescan_extras(forms: Val, mod_pfx: Val, kw: Val, stbl: Val) -> Va
 pub fn xar_render_go_program_full(forms: Val, annotate: Val, cases: Val, docs: Val) -> Val {
     let r = {
         let stats = xar_prescan_with_cases(forms, cases);
-        let kw = xar_go_build_mangle(forms);
+        let kw = xar_go_build_mangle(forms, al_at(stats, 7));
         let sole_mod = xar_go_detect_sole_mod(forms);
         let pkg_name = xar_go_pkg_name(sole_mod, kw);
         let stbl0 = xar_fix_pascal_collisions(map_put(al_at(stats, 7), "__kw_go", kw));
@@ -17830,9 +18033,9 @@ pub fn xar_erl_collect_all_udefs(stk: Val, acc: Val) -> Val {
 }
 
 /// Build the per-program Erlang keyword and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions.
-pub fn xar_erl_build_mangle(forms: Val) -> Val {
+pub fn xar_erl_build_mangle(forms: Val, stbl: Val) -> Val {
     let kw00 = map_put(xar_erl_kw(), "qm-on", true);
-    let kw0 = xar_merge_map(kw00, xar_qual_mods_loop(forms, HashMap::new()));
+    let kw0 = xar_top_slash_marks(stbl, xar_merge_map(kw00, xar_qual_mods_loop(forms, HashMap::new())));
     let names = xar_collect_syms_loop(vec![forms], HashMap::new(), None);
     let bases = xar_erl_mangle_bases(names, kw0, HashMap::new());
     let udefs = xar_erl_collect_all_udefs(forms, HashMap::new());
@@ -18179,29 +18382,30 @@ pub fn xar_erl_render_type_list(tys: Val, env: Val, stbl: Val, tpset: Val, acc: 
 /// returning `(values rendered-name is-remote)`.
 pub fn xar_erl_resolve_type_atom(raw: Val, env: Val, stbl: Val) -> Val {
     let kw = xar_erl_env_kw(env);
-    let n = raw.len();
-    let sl = if ((raw == "/") || (raw == "fx/") || (raw == "f64/")) {
-        -1
+    let low = string_downcase(raw);
+    let cm = xar_erl_env_curmod(env);
+    if ((!cm.is_none()) && al_truthy(xar_mod_has_type_p(cm, low, stbl))) {
+        (xar_erl_flat_fn_name(raw, cm, kw, stbl), None)
     } else {
-        xar_last_slash_loop(raw, 0, n, -1)
-    };
-    if ((sl > 0) &&
-        (al_wrap((sl + 1)) < n) &&
-        al_truthy(xar_qual_prefix_ok((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
-        let pfx = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-        let mem = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let al = xar_erl_env_aliases(env);
-        let tm = (if al.is_none() { pfx } else { al_map_get_or(al, pfx, pfx) });
-        if al_truthy(xar_inline_mod_p(tm, stbl)) {
-            (xar_erl_flat_fn_name(mem, tm, kw, stbl), None)
+        let n = raw.len();
+        let sl = if ((raw == "/") || (raw == "fx/") || (raw == "f64/")) {
+            -1
         } else {
-            (concat(xar_erl_mod_atom(tm, kw), ":", xar_erl_atom_ident(mem, kw)), true)
-        }
-    } else {
-        let low = string_downcase(raw);
-        let cm = xar_erl_env_curmod(env);
-        if ((!cm.is_none()) && al_truthy(xar_mod_has_type_p(cm, low, stbl))) {
-            (xar_erl_flat_fn_name(raw, cm, kw, stbl), None)
+            xar_last_slash_loop(raw, 0, n, -1)
+        };
+        if ((sl > 0) &&
+            (al_wrap((sl + 1)) < n) &&
+            al_truthy(xar_qual_prefix_ok(raw, (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw)) &&
+            (!(al_truthy(xar_top_type_p(raw, stbl))))) {
+            let pfx = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            let mem = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let al = xar_erl_env_aliases(env);
+            let tm = (if al.is_none() { pfx } else { al_map_get_or(al, pfx, pfx) });
+            if al_truthy(xar_inline_mod_p(tm, stbl)) {
+                (xar_erl_flat_fn_name(mem, tm, kw, stbl), None)
+            } else {
+                (concat(xar_erl_mod_atom(tm, kw), ":", xar_erl_atom_ident(mem, kw)), true)
+            }
         } else if al_truthy({
             let uq = xar_erl_env_unqual(env);
             let tm = (if uq.is_none() { None } else { uq.get(low) });
@@ -18416,7 +18620,7 @@ pub fn xar_erl_resolve_call_target(raw: Val, env: Val, stbl: Val) -> Val {
     };
     if ((sl > 0) &&
         (al_wrap((sl + 1)) < n) &&
-        al_truthy(xar_qual_prefix_ok((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
+        al_truthy(xar_qual_prefix_ok(raw, (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
         let pfx = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
         let mem = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         let al = xar_erl_env_aliases(env);
@@ -18458,7 +18662,7 @@ pub fn xar_erl_lookup_fun_entry(raw: Val, env: Val, stbl: Val) -> Val {
     };
     if ((sl > 0) &&
         (al_wrap((sl + 1)) < n) &&
-        al_truthy(xar_qual_prefix_ok((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
+        al_truthy(xar_qual_prefix_ok(raw, (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
         let pfx = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
         let meml = string_downcase((&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
         let al = xar_erl_env_aliases(env);
@@ -18496,7 +18700,7 @@ pub fn xar_erl_lookup_var_macro(raw: Val, env: Val, stbl: Val) -> Val {
     };
     if ((sl > 0) &&
         (al_wrap((sl + 1)) < n) &&
-        al_truthy(xar_qual_prefix_ok((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
+        al_truthy(xar_qual_prefix_ok(raw, (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
         let pfx = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
         let meml = string_downcase((&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
         let al = xar_erl_env_aliases(env);
@@ -18551,7 +18755,8 @@ pub fn xar_erl_adt_tag(vmem: Val, kw: Val) -> Val {
     xar_erl_atom_ident(vmem, kw)
 }
 
-/// Resolve struct record name atom
+/// Resolve struct record name atom, keeping a top-level name whose own text contains a slash
+/// (`|S/a|` -> `s_div_a`) intact instead of reading it as a `module/member` record.
 pub fn xar_erl_struct_rec_name(raw: Val, env: Val, stbl: Val) -> Val {
     let kw = xar_erl_env_kw(env);
     let key = xar_stbl_resolve_key(raw, env, stbl);
@@ -18559,12 +18764,14 @@ pub fn xar_erl_struct_rec_name(raw: Val, env: Val, stbl: Val) -> Val {
         xar_erl_atom_ident(raw, kw)
     } else {
         let sl = xar_last_slash_loop(key, 0, key.len(), -1);
-        if ((sl > 0) && (al_wrap((sl + 1)) < key.len())) {
+        if ((sl > 0) &&
+            (al_wrap((sl + 1)) < key.len()) &&
+            al_truthy(xar_mod_has_type_p((&key[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&key[al_wrap((sl + 1))..key.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), stbl))) {
             let tm = (&key[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let mem = (&key[al_wrap((sl + 1))..key.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             xar_erl_flat_fn_name(mem, tm, kw, stbl)
         } else {
-            xar_erl_atom_ident(key, kw)
+            xar_erl_atom_ident((if (string_downcase(raw) == key) { raw } else { key }), kw)
         }
     }
 }
@@ -21240,7 +21447,7 @@ pub fn xar_render_erl_program_docs(forms: Val, annotate: Val, cases: Val, docs: 
         let df = al_at(stats, 0);
         let st = al_at(stats, 1);
         let ef = al_at(stats, 2);
-        let kw = xar_erl_build_mangle(forms);
+        let kw = xar_erl_build_mangle(forms, al_at(stats, 7));
         let smod = xar_erl_single_mod(forms);
         let stbl0 = map_put(al_at(stats, 7), "__kw_erl", kw);
         let stbl = (if smod.is_none() { stbl0 } else { map_put(stbl0, "__erl_single_mod", smod) });
@@ -25637,7 +25844,374 @@ pub fn xar_st_neon_adv_12(td: Val) -> Val {
     })
 }
 
-/// Dispatch one numbered self-test case (1..36) in an isolated temp directory for `--st-case` worker subprocesses.
+/// Render one self-test source across all seven targets, returning the views in
+/// py/js/ts/rust/go/erl/compact order so one case can assert on every target at once.
+pub fn xar_st_render_all7(src: Val, forms: Val) -> Val {
+    let (py, _a1, _b1, _c1, _d1) = xar_render_program_src(src, forms, "py", None);
+    let (js, _a2, _b2, _c2, _d2) = xar_render_program_src(src, forms, "js", None);
+    let (ts, _a3, _b3, _c3, _d3) = xar_render_program_src(src, forms, "ts", None);
+    let (rs, _a4, _b4, _c4, _d4) = xar_render_program_src(src, forms, "rust", None);
+    let (go, _a5, _b5, _c5, _d5) = xar_render_program_src(src, forms, "go", None);
+    let (er, _a6, _b6, _c6, _d6) = xar_render_program_src(src, forms, "erl", None);
+    let (cp, _a7, _b7, _c7, _d7) = xar_render_compact_src(src, forms, None);
+    vec![py, js, ts, rs, go, er, cp]
+}
+
+/// Live-validate the rendered views of one self-test source with python3, node, Node TS stripping,
+/// rustc, gofmt and erlc, skipping only the Rust check for sources using unmodelled Rust helpers.
+// !caps: (!io !fs !exec !try)
+pub fn xar_st_validate_all7(td: Val, tag: Val, rv: Val, rust_live: Val) -> Val {
+    let f_py = xar_path_join(td, concat(tag, ".py"));
+    let f_js = xar_path_join(td, concat(tag, ".js"));
+    let f_ts = xar_path_join(td, concat(tag, ".ts"));
+    let f_rs = xar_path_join(td, concat(tag, ".rs"));
+    let f_go = xar_path_join(td, concat(tag, ".go"));
+    write_file(f_py, al_at(rv, 0));
+    write_file(f_js, al_at(rv, 1));
+    write_file(f_ts, al_at(rv, 2));
+    write_file(f_rs, al_at(rv, 3));
+    write_file(f_go, al_at(rv, 4));
+    let (okp, ep) = xar_validate_py(f_py);
+    let (okj, ej) = xar_validate_js(f_js);
+    let (okt, et) = xar_validate_ts(f_ts);
+    let (okr, er) = (if al_truthy(rust_live) { xar_validate_rust(f_rs, td) } else { (true, "SKIPPED-BY-CASE") });
+    let (okg, eg) = xar_validate_go(f_go);
+    let (oke, ee) = xar_st_check_erl_str(td, al_at(rv, 5));
+    xar_safe_unlink(f_py);
+    xar_safe_unlink(f_js);
+    xar_safe_unlink(f_ts);
+    xar_safe_unlink(f_rs);
+    xar_safe_unlink(f_go);
+    (if al_truthy(okp) {
+        if al_truthy(okj) {
+            if al_truthy(okt) {
+                (if al_truthy(okr) { (if al_truthy(okg) { oke } else { None }) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }, concat(tag, ": py=", xar_okstr(okp, ep), " js=", xar_okstr(okj, ej), " ts=", xar_okstr(okt, et), " rs=", xar_okstr(okr, er), " go=", xar_okstr(okg, eg), " erl=", xar_okstr(oke, ee)))
+}
+
+/// Assert that the rendered views of the bar-escaped slash struct/ADT reproducer name the right
+/// struct record, enum and variants on every target (AdvRev-B R1 regression).
+pub fn xar_st_w8_slash_adt_ok(rv: Val) -> Val {
+    if al_truthy(xar_has_all(al_at(rv, 0), "class SDivA:", "class VDivA:", "class WDivA:", "DDivA = VDivA | WDivA")) {
+        if al_truthy(xar_has_all(al_at(rv, 1), "class SDivA", "tag: \"VDivA\"", "tag: \"WDivA\"")) {
+            if al_truthy(xar_has_all(al_at(rv, 2), "export interface SDivA", "export type DDivA =", "tag: \"WDivA\"")) {
+                if al_truthy(xar_has_all(al_at(rv, 3), "pub struct SDivA", "pub enum DDivA", "pub fn make_s_div_a", "SDivA { x }", "DDivA::VDivA(y)", "DDivA::WDivA(z)")) {
+                    if (!(al_truthy(xar_str_contains_p(al_at(rv, 3), "VDivDDivA")))) {
+                        if (!(al_truthy(xar_str_contains_p(al_at(rv, 3), "SDivA(x)")))) {
+                            if al_truthy(xar_has_all(al_at(rv, 4), "type SDivA struct", "type VDivA struct", "type WDivA struct")) {
+                                if al_truthy(xar_has_all(al_at(rv, 5), "-record(s_div_a, {x})", "#s_div_a{x = X}", "{v_div_a, Y}", "{w_div_a, Z}", "make_s_div_a(10)")) {
+                                    if (!(al_truthy(xar_str_contains_p(al_at(rv, 5), "#s__a{")))) {
+                                        if (!(al_truthy(xar_str_contains_p(al_at(rv, 5), "{a, Y}")))) {
+                                            xar_has_all(al_at(rv, 6), "(struct |S/a| (x i64))", "(data |D/a| (|V/a| (y i64)) (|W/a| (z i64)))", "(|make-S/a| 10)")
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Assert that top-level slash names coexisting with a same-named `(module m ...)` resolve to the
+/// top-level entity while genuine module members keep their module qualification (AdvRev-B R1b).
+pub fn xar_st_w8_slash_mod_ok(rv: Val, rva: Val) -> Val {
+    if al_truthy(xar_has_all(al_at(rv, 0), "class M__MyStruct:", "class MDivS:", "m__foo()")) {
+        if al_truthy(xar_has_all(al_at(rv, 3), "pub struct MDivS", "MDivD::MDivV", "m::foo()")) {
+            if (!(al_truthy(xar_str_contains_p(al_at(rv, 3), "MDivMDivD")))) {
+                if al_truthy(xar_has_all(al_at(rv, 5), "-record(m_div_s, {x})", "#m_div_s{x = X}", "{m_div_v, Y}", "m__foo()")) {
+                    if al_truthy(xar_has_all(al_at(rva, 0), "m_div_s_p(make_m_div_s(5))", "m_div_s_x(make_m_div_s(6))", "m__foo()")) {
+                        if (!(al_truthy(xar_str_contains_p(al_at(rva, 0), "m__s_x")))) {
+                            if al_truthy(xar_has_all(al_at(rva, 3), "m_div_s_x(make_m_div_s(6))", "m::foo()")) {
+                                if (!(al_truthy(xar_str_contains_p(al_at(rva, 3), "m::s_x")))) {
+                                    if al_truthy(xar_has_all(al_at(rva, 5), "m_div_s_x(#m_div_s{x = Val}) -> Val.", "m_div_s_x(make_m_div_s(6))", "m__foo()")) {
+                                        (!(al_truthy(xar_str_contains_p(al_at(rva, 5), "m__s_x"))))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Rust `make-<struct>` constructors are synthesized rather than declared, so they must pass through the same
+/// injective mangling as source names: two structs differing only in `-` vs `_`, and a user `make_x` def beside
+/// `(struct x ...)`, must render as distinct `pub fn`s that `rustc` accepts (W8-Rev-BugTools-Merge R3).
+// !caps: (!io !fs !exec !try)
+pub fn xar_st_w8_ctor_mangle(td: Val) -> Val {
+    let s4 = concat("(struct a-b (x i64))\n", "(struct a_b (y i64))\n", "(def main () -> i64 42)\n");
+    let s5 = concat("(struct point (x i64))\n", "(def make_point () -> i64 1)\n", "(def main () -> i64 (make_point))\n");
+    let p4 = xar_parse_lisp(s4);
+    let p5 = xar_parse_lisp(s5);
+    if (head(p4).is_none() || head(p5).is_none()) {
+        vec![None, "parse error in w8 ctor-mangle case"]
+    } else {
+        let (r4, _a4, _b4, _c4, _d4) = xar_render_program_src(s4, tail(p4), "rust", None);
+        let (r5, _a5, _b5, _c5, _d5) = xar_render_program_src(s5, tail(p5), "rust", None);
+        let f4 = xar_path_join(td, "w8_ctor4.rs");
+        let f5 = xar_path_join(td, "w8_ctor5.rs");
+        write_file(f4, r4);
+        write_file(f5, r5);
+        let (ok4, e4) = xar_validate_rust(f4, td);
+        let (ok5, e5) = xar_validate_rust(f5, td);
+        xar_safe_unlink(f4);
+        xar_safe_unlink(f5);
+        let names_ok = if al_truthy(xar_has_all(r4, "pub fn make_a_b(x: i64) -> AB", "pub fn make_a_b_2(y: i64) -> AB2")) {
+            xar_has_all(r5, "pub fn make_point_2(x: i64) -> Point", "pub fn make_point() -> i64")
+        } else {
+            None
+        };
+        let ok = (if al_truthy(ok4) { (if al_truthy(ok5) { names_ok } else { None }) } else { None });
+        vec![
+            ok,
+            concat("ctor-dash-underscore=", xar_okstr(ok4, e4), " ctor-vs-userdef=", xar_okstr(ok5, e5), " distinct_names=", (if al_truthy(names_ok) { "t" } else { "nil" }))
+        ]
+    }
+}
+
+/// Verify bar-escaped slash type/struct names across all 7 targets plus module-qualified types and compact `|->|` return types.
+// !caps: (!io !fs !exec !try)
+pub fn xar_st_w8_bug_render(td: Val) -> Val {
+    let s1 = "(type |T/a| (? i64))\n(struct |S/a| (x i64))\n(def main () -> i64 42)\n";
+    let s1m = concat("(module m\n", "  (export MyStruct)\n", "  (struct MyStruct (v i64)))\n", "(import m)\n", "(type |m/a| (? i64))\n", "(def take-s ((s m/MyStruct)) -> i64 1)\n", "(def main () -> i64 42)\n");
+    let s2 = concat("(type (map-get a) (list a))\n", "(def f ((x (map-get i64))) |->| (map-get i64) x)\n", "(def g () -> (fn ((map-get i64)) (map-get i64))\n", "  (lambda ((x (map-get i64))) |->| (map-get i64) x))\n", "(def main () -> i64 (car (f (list 42))))\n");
+    let s3 = concat("(struct |S/a| (x i64))\n", "(data |D/a| (|V/a| (y i64)) (|W/a| (z i64)))\n", "(def f ((s |S/a|) (d |D/a|)) -> i64\n", "  (+ (match s ((|S/a| x) x))\n", "     (match d ((|V/a| y) y) ((|W/a| z) z))))\n", "(def main () -> i64 (f (|make-S/a| 10) (|W/a| 20)))\n");
+    let s3m = concat("(module m\n", "  (export MyStruct foo)\n", "  (struct MyStruct (v i64))\n", "  (def foo () -> i64 7))\n", "(import m)\n", "(struct |m/s| (x i64))\n", "(data |m/D| (|m/V| (y i64)))\n", "(def use-m ((s |m/s|) (d |m/D|)) -> i64\n", "  (+ (match s ((|m/s| x) x)) (match d ((|m/V| y) y)) (m/foo)))\n", "(def main () -> i64 (use-m (|make-m/s| 1) (|m/V| 3)))\n");
+    let s3a = concat("(struct |m/s| (x i64))\n", "(module m\n", "  (export foo)\n", "  (def foo () -> i64 7))\n", "(import m)\n", "(def g () -> i64 (if (|m/s-p| (|make-m/s| 5)) (|m/s-x| (|make-m/s| 6)) (m/foo)))\n", "(def main () -> i64 (g))\n");
+    let p1 = xar_parse_lisp(s1);
+    let p1m = xar_parse_lisp(s1m);
+    let p2 = xar_parse_lisp(s2);
+    let p3 = xar_parse_lisp(s3);
+    let p3m = xar_parse_lisp(s3m);
+    let p3a = xar_parse_lisp(s3a);
+    if (head(p1).is_none() ||
+        head(p1m).is_none() ||
+        head(p2).is_none() ||
+        head(p3).is_none() ||
+        head(p3m).is_none() ||
+        head(p3a).is_none()) {
+        xar_st_report("w8-bug-render", None, "parse error in w8-bug-render self-test")
+    } else {
+        let (r1_py, _a1, _b1, _c1, _d1) = xar_render_program_src(s1, tail(p1), "py", None);
+        let (r1_js, _a2, _b2, _c2, _d2) = xar_render_program_src(s1, tail(p1), "js", None);
+        let (r1_ts, _a3, _b3, _c3, _d3) = xar_render_program_src(s1, tail(p1), "ts", None);
+        let (r1_rs, _a4, _b4, _c4, _d4) = xar_render_program_src(s1, tail(p1), "rust", None);
+        let (r1_go, _a5, _b5, _c5, _d5) = xar_render_program_src(s1, tail(p1), "go", None);
+        let (r1_er, _a6, _b6, _c6, _d6) = xar_render_program_src(s1, tail(p1), "erl", None);
+        let (r1m_py, _e1, _f1, _g1, _h1) = xar_render_program_src(s1m, tail(p1m), "py", None);
+        let (r1m_ts, _e2, _f2, _g2, _h2) = xar_render_program_src(s1m, tail(p1m), "ts", None);
+        let (r1m_rs, _e3, _f3, _g3, _h3) = xar_render_program_src(s1m, tail(p1m), "rust", None);
+        let (r1m_go, _e4, _f4, _g4, _h4) = xar_render_program_src(s1m, tail(p1m), "go", None);
+        let (r2_cmp, _i1, _i2, _i3, _i4) = xar_render_compact_src(s2, tail(p2), None);
+        let f_py = xar_path_join(td, "w8_r1.py");
+        let f_js = xar_path_join(td, "w8_r1.js");
+        let f_ts = xar_path_join(td, "w8_r1.ts");
+        let f_rs = xar_path_join(td, "w8_r1.rs");
+        let f_go = xar_path_join(td, "w8_r1.go");
+        let fm_ts = xar_path_join(td, "w8_r1m.ts");
+        let fm_rs = xar_path_join(td, "w8_r1m.rs");
+        let fm_go = xar_path_join(td, "w8_r1m.go");
+        write_file(f_py, r1_py);
+        write_file(f_js, r1_js);
+        write_file(f_ts, r1_ts);
+        write_file(f_rs, r1_rs);
+        write_file(f_go, r1_go);
+        write_file(fm_ts, r1m_ts);
+        write_file(fm_rs, r1m_rs);
+        write_file(fm_go, r1m_go);
+        let (okp, ep) = xar_validate_py(f_py);
+        let (okj, ej) = xar_validate_js(f_js);
+        let (okt, et) = xar_validate_ts(f_ts);
+        let (okr, er) = xar_validate_rust(f_rs, td);
+        let (okg, eg) = xar_validate_go(f_go);
+        let (oke, ee) = xar_st_check_erl_str(td, r1_er);
+        let (okmt, emt) = xar_validate_ts(fm_ts);
+        let (okmr, emr) = xar_validate_rust(fm_rs, td);
+        let (okmg, emg) = xar_validate_go(fm_go);
+        xar_safe_unlink(f_py);
+        xar_safe_unlink(f_js);
+        xar_safe_unlink(f_ts);
+        xar_safe_unlink(f_rs);
+        xar_safe_unlink(f_go);
+        xar_safe_unlink(fm_ts);
+        xar_safe_unlink(fm_rs);
+        xar_safe_unlink(fm_go);
+        let rv3 = xar_st_render_all7(s3, tail(p3));
+        let rv3m = xar_st_render_all7(s3m, tail(p3m));
+        let rv3a = xar_st_render_all7(s3a, tail(p3a));
+        let (ok3, e3) = xar_st_validate_all7(td, "w8_s3", rv3, true);
+        let (ok3m, e3m) = xar_st_validate_all7(td, "w8_s3m", rv3m, true);
+        let (ok3a, e3a) = xar_st_validate_all7(td, "w8_s3a", rv3a, None);
+        let t1_ok = if al_truthy(xar_has_all(r1_py, "type TDivA =", "class SDivA:")) {
+            if al_truthy(xar_has_all(r1_js, "TDivA", "class SDivA")) {
+                if al_truthy(xar_has_all(r1_ts, "export type TDivA =", "export interface SDivA")) {
+                    if al_truthy(xar_has_all(r1_rs, "pub type TDivA =", "pub struct SDivA")) {
+                        if al_truthy(xar_has_all(r1_go, "type TDivA =", "type SDivA struct")) {
+                            (
+                                (!(al_truthy(xar_str_contains_p(r1_py, "t.TDivA")))) &&
+                                (
+                                    (!(al_truthy(xar_str_contains_p(r1_rs, "t::TDivA")))) &&
+                                    (!(al_truthy(xar_str_contains_p(r1_go, "t.TDivA"))))
+                                )
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let tm_ok = if al_truthy(xar_has_all(r1m_py, "type MDivA =", "M__MyStruct")) {
+            if al_truthy(xar_has_all(r1m_ts, "export type MDivA =", "m.MyStruct")) {
+                if al_truthy(xar_has_all(r1m_rs, "pub type MDivA =", "m::MyStruct")) {
+                    xar_has_all(r1m_go, "type MDivA =", "M__MyStruct")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let c2_ok = if al_truthy(xar_has_all(r2_cmp, "(def f ((x (map-get i64))) |->| (map-get i64) x)", "(lambda ((x (map-get i64))) |->| (map-get i64) x)")) {
+            (!(al_truthy(xar_str_contains_p(r2_cmp, "(get i64)"))))
+        } else {
+            None
+        };
+        let sa_ok = xar_st_w8_slash_adt_ok(rv3);
+        let sm_ok = xar_st_w8_slash_mod_ok(rv3m, rv3a);
+        let cm = xar_st_w8_ctor_mangle(td);
+        let cm_ok = al_at(cm, 0);
+        let all_ok = if al_truthy(okp) {
+            if al_truthy(okj) {
+                if al_truthy(okt) {
+                    if al_truthy(okr) {
+                        if al_truthy(okg) {
+                            if al_truthy(oke) {
+                                if al_truthy(okmt) {
+                                    if al_truthy(okmr) {
+                                        if al_truthy(okmg) {
+                                            if al_truthy(t1_ok) {
+                                                if al_truthy(tm_ok) {
+                                                    if al_truthy(c2_ok) {
+                                                        if al_truthy(ok3) {
+                                                            if al_truthy(ok3m) {
+                                                                if al_truthy(ok3a) {
+                                                                    (if al_truthy(sa_ok) { (if al_truthy(sm_ok) { cm_ok } else { None }) } else { None })
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xar_st_report("w8-bug-render", all_ok, if al_truthy(all_ok) {
+            "bar-escaped slash types, slash struct/ADT match patterns, slash-vs-module names across all 7 targets, compact |->| def/lambda and injectively mangled synthesized Rust make-* constructors ok"
+        } else {
+            concat("py=", xar_okstr(okp, ep), " js=", xar_okstr(okj, ej), " ts=", xar_okstr(okt, et), " rs=", xar_okstr(okr, er), " go=", xar_okstr(okg, eg), " erl=", xar_okstr(oke, ee), " mts=", xar_okstr(okmt, emt), " mrs=", xar_okstr(okmr, emr), " mgo=", xar_okstr(okmg, emg), " t1=", (if al_truthy(t1_ok) { "t" } else { "nil" }), " tm=", (if al_truthy(tm_ok) { "t" } else { "nil" }), " c2=", (if al_truthy(c2_ok) { "t" } else { "nil" }), " [", e3, "] [", e3m, "] [", e3a, "]", " sa=", (if al_truthy(sa_ok) { "t" } else { "nil" }), " sm=", (if al_truthy(sm_ok) { "t" } else { "nil" }), " [", al_at(cm, 1), "]")
+        })
+    }
+}
+
+/// Dispatch one numbered self-test case (1..37) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
     match idx {
@@ -25748,6 +26322,9 @@ pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
         }
         36 => {
             xar_st_neon_adv_12(td)
+        }
+        37 => {
+            xar_st_w8_bug_render(td)
         }
         _ => {
             None
@@ -25897,6 +26474,7 @@ pub fn xar_run_self_test() -> Val {
             15,
             35,
             36,
+            37,
             32,
             33,
             34,
@@ -25934,7 +26512,7 @@ pub fn xar_run_self_test() -> Val {
         let pids = xar_st_spawn_workers(self_(), self_exe, td, 6, None);
         let (rem, pend, active) = xar_st_dispatch_init(pids, order, 0, HashMap::new());
         let rmap = xar_st_pool_loop(rem, pend, 6, HashMap::new(), active);
-        let (all_ok, nskip) = xar_st_collect(1, 36, td, rmap, true, 0);
+        let (all_ok, nskip) = xar_st_collect(1, 37, td, rmap, true, 0);
         let ms = xar_format_ms((sys_time_ns() - t0));
         print(concat("SUMMARY: ", (if al_truthy(all_ok) { "all checks PASS" } else { "FAIL present" }), "; SKIP=", nskip.to_string(), " optional-tool checks skipped (not counted as PASS)"));
         xar_rm_temp_dir(td);
@@ -26142,8 +26720,8 @@ pub fn xa_cli_main() -> Val {
             xar_err(concat("invalid --st-case index: ", sidx))
         } else {
             let idx = (sidx as i64);
-            if ((idx < 1) || (idx > 36)) {
-                xar_err(concat("invalid --st-case index (expected 1..36): ", sidx))
+            if ((idx < 1) || (idx > 37)) {
+                xar_err(concat("invalid --st-case index (expected 1..37): ", sidx))
             } else if al_truthy(xar_st_run_one(idx, nth(2, args))) {
                 0
             } else {
