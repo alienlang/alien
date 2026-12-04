@@ -16793,7 +16793,14 @@ pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: 
                                                 None
                                             }
                                         }
-                                        17 | 71 | 79 | 92 => {
+                                        17 => {
+                                            if ((nth(2, o0) == r) && (!(s == 11))) {
+                                                vec![17, nth(1, o0), s]
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        71 | 79 | 92 => {
                                             if (nth(2, o0) == r) {
                                                 vec![o0_op, nth(1, o0), s]
                                             } else {
@@ -22398,6 +22405,35 @@ pub fn xa_be_x64_selftest() -> Val {
         vec![1, 0, 11],
         vec![21]
     ]);
+    let p2_ripr_mv11 = xa_be_x64_liveness_opt(vec![vec![0, "xfn_ripr_mv11"], vec![4, 11, 42], vec![1, 8, 11], vec![17, "ext_g", 8], vec![21]]);
+    let p2_ripr_chain11 = xa_be_x64_liveness_opt(vec![
+        vec![0, "xfn_ripr_chain11"],
+        vec![4, 11, 42],
+        vec![1, 9, 11],
+        vec![15, 10, "ext_g"],
+        vec![3, 10, 0, 9],
+        vec![21]
+    ]);
+    let p2_ripr_jc = vec![
+        map_put(map_put(HashMap::new(), "xfn_ripr_mv11", true), "xfn_ripr_chain11", true),
+        map_put(HashMap::new(), "ext_g", 140737488355328),
+        4194304
+    ];
+    let p2_ripr_jit_mv = xa_be_x64_jit_rw_loop(p2_ripr_mv11, p2_ripr_jc, 0, HashMap::new(), None, None);
+    let p2_ripr_jit_ch = xa_be_x64_jit_rw_loop(p2_ripr_chain11, p2_ripr_jc, 0, HashMap::new(), None, None);
+    let p2_setcc_live = xa_be_x64_liveness_opt(vec![
+        vec![0, "xfn_setcc_live"],
+        vec![22, 7, 6],
+        vec![140, "l", 8],
+        vec![141, 8],
+        vec![10, 8, 0],
+        vec![6, "e", 10],
+        vec![1, 0, 8],
+        vec![21],
+        vec![0, 10],
+        vec![14, 0, 8, 5],
+        vec![21]
+    ]);
     let p2_sib_st = xa_be_x64_peephole(vec![
         vec![0, "xfn_sib_st"],
         vec![3, 5, -16, 7],
@@ -22439,11 +22475,43 @@ pub fn xa_be_x64_selftest() -> Val {
                                                                                             if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_boom5, vec![148, 0, 8, 8, 0, 0])) {
                                                                                                 if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_jmps, vec![1, 0, 1])) {
                                                                                                     if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_ripr_r11, 17)))) {
-                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_st, vec![2, 0, 5, -16])) {
-                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, vec![2, 0, 5, -16])) {
-                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, vec![2, 0, 5, -16])) {
-                                                                                                                    if (xa_be_x64_peep_fold_lea_load(vec![14, 8, 5, -16], vec![148, 8, 7, 8, 0, 0])).is_none() {
-                                                                                                                        xa_be_x64_ins_rbp_below_p(vec![148, 8, 7, 5, 0, -16], -8)
+                                                                                                        if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_mv11, vec![17, "ext_g", 11])))) {
+                                                                                                            if (!(al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_chain11, vec![17, "ext_g", 11])))) {
+                                                                                                                if pairp(nth(0, p2_ripr_jit_mv)) {
+                                                                                                                    if pairp(nth(0, p2_ripr_jit_ch)) {
+                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, vec![140, "l", 8])) {
+                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, vec![141, 8])) {
+                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, vec![6, "ge", 10])) {
+                                                                                                                                    if (!(al_truthy(xa_be_x64_ir_has_op_p(p2_setcc_live, 10)))) {
+                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_st, vec![2, 0, 5, -16])) {
+                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, vec![2, 0, 5, -16])) {
+                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, vec![2, 0, 5, -16])) {
+                                                                                                                                                    if (xa_be_x64_peep_fold_lea_load(vec![14, 8, 5, -16], vec![148, 8, 7, 8, 0, 0])).is_none() {
+                                                                                                                                                        xa_be_x64_ins_rbp_below_p(vec![148, 8, 7, 5, 0, -16], -8)
+                                                                                                                                                    } else {
+                                                                                                                                                        None
+                                                                                                                                                    }
+                                                                                                                                                } else {
+                                                                                                                                                    None
+                                                                                                                                                }
+                                                                                                                                            } else {
+                                                                                                                                                None
+                                                                                                                                            }
+                                                                                                                                        } else {
+                                                                                                                                            None
+                                                                                                                                        }
+                                                                                                                                    } else {
+                                                                                                                                        None
+                                                                                                                                    }
+                                                                                                                                } else {
+                                                                                                                                    None
+                                                                                                                                }
+                                                                                                                            } else {
+                                                                                                                                None
+                                                                                                                            }
+                                                                                                                        } else {
+                                                                                                                            None
+                                                                                                                        }
                                                                                                                     } else {
                                                                                                                         None
                                                                                                                     }

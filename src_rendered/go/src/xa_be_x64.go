@@ -19063,7 +19063,13 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 									} else {
 										return nil
 									}
-								case 17, 71, 79, 92:
+								case 17:
+									if ((nth(2, o0) == r) && (!(s == 11))) {
+										return []any{17, nth(1, o0), s}
+									} else {
+										return nil
+									}
+								case 71, 79, 92:
 									if (nth(2, o0) == r) {
 										return []any{o0Op, nth(1, o0), s}
 									} else {
@@ -25207,6 +25213,47 @@ func xaBeX64Selftest() any {
 			[]any{21},
 		},
 	)
+	p2RiprMv11 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{0, "xfn_ripr_mv11"},
+			[]any{4, 11, 42},
+			[]any{1, 8, 11},
+			[]any{17, "ext_g", 8},
+			[]any{21},
+		},
+	)
+	p2RiprChain11 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{0, "xfn_ripr_chain11"},
+			[]any{4, 11, 42},
+			[]any{1, 9, 11},
+			[]any{15, 10, "ext_g"},
+			[]any{3, 10, 0, 9},
+			[]any{21},
+		},
+	)
+	p2RiprJc := []any{
+		alPut(alPut(map[any]any{}, "xfn_ripr_mv11", true), "xfn_ripr_chain11", true),
+		alPut(map[any]any{}, "ext_g", 140737488355328),
+		4194304,
+	}
+	p2RiprJitMv := xaBeX64JitRwLoop(p2RiprMv11, p2RiprJc, 0, map[any]any{}, nil, nil)
+	p2RiprJitCh := xaBeX64JitRwLoop(p2RiprChain11, p2RiprJc, 0, map[any]any{}, nil, nil)
+	p2SetccLive := xaBeX64LivenessOpt(
+		[]any{
+			[]any{0, "xfn_setcc_live"},
+			[]any{22, 7, 6},
+			[]any{140, "l", 8},
+			[]any{141, 8},
+			[]any{10, 8, 0},
+			[]any{6, "e", 10},
+			[]any{1, 0, 8},
+			[]any{21},
+			[]any{0, 10},
+			[]any{14, 0, 8, 5},
+			[]any{21},
+		},
+	)
 	p2SibSt := xaBeX64Peephole(
 		[]any{
 			[]any{0, "xfn_sib_st"},
@@ -25320,18 +25367,58 @@ func xaBeX64Selftest() any {
 																																																		(!(alTruthy(xaBeX64IrHasOpP(p2RiprR11, 17)))),
 																																																		func() any {
 																																																			return alAnd(
-																																																				xaBeX64IrHasExactOpP(p2SibSt, []any{2, 0, 5, -16}),
+																																																				(!(alTruthy(xaBeX64IrHasExactOpP(p2RiprMv11, []any{17, "ext_g", 11})))),
 																																																				func() any {
 																																																					return alAnd(
-																																																						xaBeX64IrHasExactOpP(p2OvlSt, []any{2, 0, 5, -16}),
+																																																						(!(alTruthy(xaBeX64IrHasExactOpP(p2RiprChain11, []any{17, "ext_g", 11})))),
 																																																						func() any {
 																																																							return alAnd(
-																																																								xaBeX64IrHasExactOpP(p2SibEsc, []any{2, 0, 5, -16}),
+																																																								pairp(nth(0, p2RiprJitMv)),
 																																																								func() any {
 																																																									return alAnd(
-																																																										(xaBeX64PeepFoldLeaLoad([]any{14, 8, 5, -16}, []any{148, 8, 7, 8, 0, 0}) == nil),
+																																																										pairp(nth(0, p2RiprJitCh)),
 																																																										func() any {
-																																																											return xaBeX64InsRbpBelowP([]any{148, 8, 7, 5, 0, -16}, -8)
+																																																											return alAnd(
+																																																												xaBeX64IrHasExactOpP(p2SetccLive, []any{140, "l", 8}),
+																																																												func() any {
+																																																													return alAnd(
+																																																														xaBeX64IrHasExactOpP(p2SetccLive, []any{141, 8}),
+																																																														func() any {
+																																																															return alAnd(
+																																																																xaBeX64IrHasExactOpP(p2SetccLive, []any{6, "ge", 10}),
+																																																																func() any {
+																																																																	return alAnd(
+																																																																		(!(alTruthy(xaBeX64IrHasOpP(p2SetccLive, 10)))),
+																																																																		func() any {
+																																																																			return alAnd(
+																																																																				xaBeX64IrHasExactOpP(p2SibSt, []any{2, 0, 5, -16}),
+																																																																				func() any {
+																																																																					return alAnd(
+																																																																						xaBeX64IrHasExactOpP(p2OvlSt, []any{2, 0, 5, -16}),
+																																																																						func() any {
+																																																																							return alAnd(
+																																																																								xaBeX64IrHasExactOpP(p2SibEsc, []any{2, 0, 5, -16}),
+																																																																								func() any {
+																																																																									return alAnd(
+																																																																										(xaBeX64PeepFoldLeaLoad([]any{14, 8, 5, -16}, []any{148, 8, 7, 8, 0, 0}) == nil),
+																																																																										func() any {
+																																																																											return xaBeX64InsRbpBelowP([]any{148, 8, 7, 5, 0, -16}, -8)
+																																																																										},
+																																																																									)
+																																																																								},
+																																																																							)
+																																																																						},
+																																																																					)
+																																																																				},
+																																																																			)
+																																																																		},
+																																																																	)
+																																																																},
+																																																															)
+																																																														},
+																																																													)
+																																																												},
+																																																											)
 																																																										},
 																																																									)
 																																																								},

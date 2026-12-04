@@ -31,8 +31,10 @@ import result as result
 # Map associating string keys with 64-bit integer scores for lookup demos.
 type ScoreMap = dict[str, int]
 
+# Nullable score used by the nil-short-circuiting macro examples.
 type OptScore = int | None
 
+# Fixed-shape card pairing an entry label with its normalized score.
 type ScoreCard = tuple[str, int]
 
 newtype(score, i64)

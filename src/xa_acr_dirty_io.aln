@@ -154,6 +154,9 @@
 ;;;   +72: res2     (i64) out_cap / st_size
 ;;;   +80: res3     (i64) st_mtime
 ;;;   +88: err_code (i64) 0=ok, 1=io_err, <0=errno
+;;;   +96..+112: sys-exec stderr buffer, used length and capacity
+;;;   +120: done    (i64) 0 while queued; the dirty worker publishes 1 with release after the last
+;;;                       result write and never touches the job again (the submitter loops on it)
 ;;; ============================================================================
 
 ;; Return static AIR (data ...) forms for dirty I/O env key, empty string, and errors.
@@ -1342,8 +1345,12 @@
                 (continue)))
             (let ((act i64 (load i64 (i64->ptr job) 8)))
               (call-void "rt_acr_dio_exec_job" job)
-              ;; Completion publishes the job results. Never touch the caller's stack afterward.
-              (call-void "rt_acr_wake_from_io" act))))))
+              ;; Pin the parked submitter, then hand the stack-pinned job back by publishing done (+120):
+              ;; past that store the submitter may return and reuse the job bytes, so never touch job again.
+              (xadd i64 (i64->ptr act) 208 1)
+              (store-rel i64 (i64->ptr job) 120 1)
+              (call-void "rt_acr_wake_from_io" act)
+              (call-void "rt_acr_desc_release" act))))))
 
     ;; Lazily initialize bounded dirty I/O worker pool (ALIEN_ACR_DIRTY_WORKERS, default 2, 1..16).
     (routine "rt_acr_dio_ensure" () -> ()
@@ -1391,12 +1398,15 @@
           (store-rel i64 (i64->ptr (sym-addr "acr_dio_inited")) 0 1)
           (call-void "rt_spin_unlock" lk))))
 
-    ;; Enqueue job onto dirty worker FIFO queue, wake one dirty worker, and park calling actor.
+    ;; Enqueue job onto the dirty worker FIFO, wake one dirty worker, and park the calling actor until the
+    ;; worker publishes job.done (+120). A late wake from an earlier reactor or future wait can never return
+    ;; a job whose result words are still unwritten while the worker keeps using the caller's frame.
     (routine "rt_acr_dio_submit_and_wait" ((act i64) (job i64)) -> ()
       (attrs noguard)
       (call-void "rt_acr_dio_ensure")
       (store i64 (i64->ptr job) 0 0)
       (store i64 (i64->ptr job) 8 act)
+      (store i64 (i64->ptr job) 120 0)
       (store-rel i64 (i64->ptr act) 216 0)
       (let ((qlk i64 (sym-addr "acr_dio_q_lock"))
             (qhd i64 (sym-addr "acr_dio_q_head"))
@@ -1414,7 +1424,8 @@
         (xadd i64 (i64->ptr qft) 0 1)
         (call-void "rt_spin_unlock" qlk)
         (sys-void futex qft 129 1 0 0 0))
-      (call-void "rt_acr_park_wait_io" act))
+      (while (== (load-acq i64 (i64->ptr job) 120) 0)
+        (call-void "rt_acr_park_wait_io" act)))
    ))
 
 ;; Return Alien-S v2 routines for epoll_wait_fd and the 8 nonblocking dirty-pool FS builtins.

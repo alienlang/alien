@@ -23,7 +23,7 @@ Modern ML engineering splits one problem across four incompatible worlds: Python
 
 ## 60-Second Quickstart
 
-Every code sample in this guide comes from six runnable, tested scripts in [`examples/ml/guide/`](../examples/ml/guide/). Run them from the repository root:
+The examples in this guide come from six runnable scripts in [`examples/ml/guide/`](../examples/ml/guide/). Run them from the repository root with the Alien toolchain already built. The daemon-backed examples also need a C11 compiler (`cc`, `gcc`, or `clang`); the CPU path needs no CUDA SDK or GPU. The Python renderings are review views, not standalone Python programs. The Alien excerpts below omit their surrounding imports and helpers; use the linked scripts to run them. The separate [DDP training showcase](../examples/ml/train_ddp_minigpt.aln) always parses its generated PTX with Alien and runs NVIDIA `ptxas` only when it finds the assembler.
 
 ```bash
 # Run any guide example directly (compiles to native ELF64 and runs)
@@ -37,6 +37,8 @@ Every code sample in this guide comes from six runnable, tested scripts in [`exa
 # Render any Alien-ML file as clean, reviewable Python
 ./build/alien-render --lang py examples/ml/guide/guide_01_minigpt.aln
 ```
+
+`auto` keeps this quickstart usable on a CPU-only host. In the example outputs below, the compiler's build line and the native runner's printed return value (`0` for the daemon-backed scripts) are omitted.
 
 Pure modules (autograd, layers, optimizer math, kernel parser/verifier, SIMT simulator, PTX emitter) compile with zero capabilities (`--caps none`):
 
@@ -113,7 +115,15 @@ Here is the core training step from [`examples/ml/guide/guide_01_minigpt.aln`](.
                           (append (map-vals (optim/adamstate-m opt-state) ks)
                                   (map-vals (optim/adamstate-v opt-state) ks))))
          (realized (unwrap "ml-run!" (xrt/ml-run! sess outs donated)))
-         ...)))
+         (n (length ks))
+         (loss-val (car (unwrap "dl-loss" (xrt/ml-to-host-list! sess (car realized)))))
+         (_free (unwrap "free-loss" (rt/rt-free sess (ten/tensor-rt-handle (car realized)))))
+         (rest1 (cdr realized))
+         (p1 (zip-map ks (take n rest1) (make-map)))
+         (rest2 (drop n rest1))
+         (m1 (zip-map ks (take n rest2) (make-map)))
+         (v1 (zip-map ks (drop n rest2) (make-map))))
+    (list loss-val p1 (optim/make-adamstate (optim/adamstate-step new-opt) m1 v1))))
 ```
 
 Now look at the exact Python view rendered directly by Alien's toolchain:
@@ -627,7 +637,7 @@ GUIDE_04_OK
 ### 2.4 Portable CPU/CUDA Execution, `cuBLAS` Fast Path & `with-ml-epoch`
 
 The exact same Alien-S-GPU kernel compiles seamlessly to either:
-- **CUDA (`sm_80` / `sm_90`)**: `rt/rt-kernel-load` emits PTX 7.x and loads it via `cuModuleLoadDataEx` onto the session's async CUDA stream (`cuStreamCreate`), while `GEMM`/`BMM` dispatch to `dlopen`-loaded `libcublas` (`cublasSgemm_v2` / `cublasDgemm_v2` / `cublasSgemmStridedBatched`) bound to that same stream with `CUBLAS_PEDANTIC_MATH` (preventing silent TF32 contraction on Ampere).
+- **CUDA (`sm_80` / `sm_90`)**: `rt/rt-kernel-load` selects the PTX target for the session and loads the module via `cuModuleLoadDataEx`. Kernel launches and available `cuBLAS` GEMM/BMM routines execute on the session's CUDA stream. The daemon enables cuBLAS only if `cublasSetMathMode` is present and successfully sets `CUBLAS_PEDANTIC_MATH`. If the setter is missing or fails, the daemon destroys the cuBLAS handle, unloads `libcublas`, and uses generated PTX for supported GEMM/BMM instead.
 - **Compiled C11 CPU**: `cpu_emit.aln` lowers uniform regions outside work-item loops, splits at every `sync-threads` and `warp-shfl-*`, compiles with `-std=c11 -O3 -ffp-contract=off -fno-fast-math`, caches `.so` artifacts under a SHA-256-verified `0700` directory, and parallelizes blocks across a fixed pthread pool.
 
 Look at [`examples/ml/guide/guide_06_cuda_gpu.aln`](../examples/ml/guide/guide_06_cuda_gpu.aln) (`scaled-residual` in compact Alien S-expr, followed by the verbatim Python rendering of its portable launch & `with-ml-epoch` leak-free scope):
@@ -726,7 +736,7 @@ backend=cpu active_handles=0 cuda_reuses=0
 GUIDE_06_OK
 ```
 
-Notice `active_handles=0`: `rt.with_ml_epoch` automatically retires every non-exported handle created inside its body, bumps their generation tags (so any escaped handle fails closed with `ERR_STALE_HANDLE`), and returns CUDA blocks to the stream-event-guarded pool (`cuda_reuses`).
+Notice `active_handles=0`: no handles existed before the example entered the epoch, and it exports none. `rt/with-ml-epoch` retires non-exported handles created by its body; it does not retire handles from outer epochs. On CUDA, reusable buffers go back to the session's stream-ordered pool.
 
 ---
 
@@ -823,7 +833,7 @@ def run_worker_bang(rank, port, rt_bin, out_path):
 ```text
 DDP synced grad=(0.20000000298023224 0.30000001192092896 0.4000000059604645 0.5)
 ZeRO-1 weights=(0.9494999647140503 1.9490000009536743 2.948499917984009 3.947999954223633) TP grad_norm=0.16906987314937852
-Preflight safety=ERR 747130348 0 ERR_DIST_SCHEDULE_MISMATCH collective schedule mismatch (seq=8 vs 8, op=1 vs 1)
+Preflight safety=ERR <request-id> 0 ERR_DIST_SCHEDULE_MISMATCH collective schedule mismatch (seq=8 vs 8, op=1 vs 1)
 GUIDE_05_OK
 ```
 
@@ -901,7 +911,7 @@ make all
 
 ### Inspecting Live `INFO` Telemetry Fields
 
-Calling `(rt/rt-info sess)` queries `ext/ml/alien_ml_rt.c`'s `INFO` RPC and returns a map with exact hardware and performance counters:
+Calling `(rt/rt-info sess)` queries the daemon's `INFO` RPC. It returns `(ok . fields)` with string keys and values, or `(err . message)` if the RPC fails:
 
 | `INFO` Field | Meaning & What to Check on Live Silicon |
 | :--- | :--- |

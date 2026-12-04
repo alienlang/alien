@@ -25441,7 +25441,6 @@ func xaAirRtW1sProcRoutines() any {
 											[]any{alSym("dbuf"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 2048}}},
 											[]any{alSym("pfd"), alSym("ptr"), []any{alSym("alloca"), 8}},
 											[]any{alSym("ts"), alSym("ptr"), []any{alSym("alloca"), 16}},
-											[]any{alSym("drained"), alSym("i64"), 0},
 											[]any{alSym("poll_ms"), alSym("i64"), 5},
 										},
 										[]any{
@@ -25545,8 +25544,6 @@ func xaAirRtW1sProcRoutines() any {
 														},
 														[]any{alSym("if"), []any{alSym("=="), alSym("rc"), -4}, []any{alSym("continue")}},
 														[]any{alSym("if"), []any{alSym("<="), alSym("rc"), 0}, []any{alSym("break")}},
-														[]any{alSym("set!"), alSym("drained"), []any{alSym("+"), alSym("drained"), alSym("rc")}},
-														[]any{alSym("if"), []any{alSym(">="), alSym("drained"), 2097152}, []any{alSym("break")}},
 													},
 												},
 											},

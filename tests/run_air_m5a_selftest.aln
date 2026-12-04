@@ -945,7 +945,25 @@
       "(print (f (cons 10 20) 1 2 3 4 5 6 (cons 30 40) 987654321))\n"
       "(print (len (churn-unused9 250 nil)))")))
 
-;; Run checks 69-75: all 6 audit regression groups (7 checks) live under qemu-aarch64.
+;; Regression fixture for AArch64 peep-dce-retarget preserving dead-arena GC-root scrubs on x19..x22 across rt_arena_exit.
+(def- src-audit-arena-root-scrub ()
+  (bytes-concat
+    (list
+      "(def opaque-rec (n x) (if (<= n 0) x (opaque-rec (- n 1) x)))\n"
+      "(def force-gc (n acc) (if (<= n 0) acc (force-gc (- n 1) (cons n acc))))\n"
+      "(def test-arena-scrub (k s1 s2)\n"
+      "  (let ((_ (with-arena\n"
+      "             (let* ((a (cons k 1)) (b (cons k 2)) (c (cons k 3)) (d (cons k 4))\n"
+      "                    (ra (opaque-rec 1 a)) (rb (opaque-rec 1 b))\n"
+      "                    (rc (opaque-rec 1 c)) (rd (opaque-rec 1 d)))\n"
+      "               (+ (+ (car ra) (car rb)) (+ (car rc) (car rd)))))))\n"
+      "    (let ((_s (cat s1 s2)))\n"
+      "      (car (force-gc 4000 nil)))))\n"
+      "(print (test-arena-scrub 10\n"
+      "         \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\"\n"
+      "         \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\"))")))
+
+;; Run checks 69-77: all audit regression groups live under qemu-aarch64 (including -O1/-O2 GC64K arena root scrub).
 (def- step-audit-regressions (w comp alien qemu stress-elf-out pass-cnt) (!io !fs !exec)
   (let* ((stk-aln (cat w "/audit_a1_1_stk.aln"))
          (stk-a64 (cat w "/audit_a1_1_stk.a64"))
@@ -1003,7 +1021,30 @@
                                            (r-f64 (diff-m5a w comp alien qemu "audit_a1_2_f64_quote"
                                                             "(def f () '(1.5)) (print (pairp (f)))"
                                                             nil)))
-                                      (if (not (at r-f64 0)) nil (fx+ p6 1))))))))))))))))))))))
+                                      (if (not (at r-f64 0))
+                                        nil
+                                        (let* ((p7 (fx+ p6 1))
+                                               (r-ar2 (diff-m5a w comp alien qemu "audit_arena_root_scrub_o2"
+                                                                (src-audit-arena-root-scrub) gc64)))
+                                          (if (not (at r-ar2 0))
+                                            nil
+                                            (let* ((p8 (fx+ p7 1))
+                                                   (ar1-aln (cat w "/audit_arena_root_scrub_o1.aln"))
+                                                   (ar1-a64 (cat w "/audit_arena_root_scrub_o1.a64"))
+                                                   (_w1 (write-file ar1-aln (cat (src-audit-arena-root-scrub) "\n")))
+                                                   (c-ar1 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "-O1" "--file" ar1-aln "--out-elf" ar1-a64) "")))
+                                              (cond
+                                                ((not (fx= (at c-ar1 0) 0))
+                                                 (print (cat "FAIL: audit_arena_root_scrub_o1 compile failed (rc=" (str (at c-ar1 0)) "): " (combined-out c-ar1)))
+                                                 nil)
+                                                ((not (check-a64-elf-hdr ar1-a64)) nil)
+                                                (t
+                                                 (let ((r-ar1 (sh/exec-cmd (list qemu ar1-a64 "--gc-size" "65536" "--") "")))
+                                                   (if (and (fx= (at r-ar1 0) 0) (equal (at r-ar1 1) (at r-ar2 3)))
+                                                     (fx+ p8 1)
+                                                     (progn
+                                                       (print (cat "FAIL: audit_arena_root_scrub_o1 mismatch (rc=" (str (at r-ar1 0)) " out=" (at r-ar1 1) " err=" (at r-ar1 2) ")"))
+                                                       nil)))))))))))))))))))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Step 10: AArch64 NEON execution fixture (AIR v.* lowering under qemu-aarch64)

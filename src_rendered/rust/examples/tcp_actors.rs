@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 9 fns, 1 structs | 6 effectful]
+// [Alien pure view (rust) | 10 fns, 1 structs | 7 effectful]
 // effects: sys-exec=1, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -14,6 +14,7 @@ pub type Port = i64;
 /// Integer vector payload transmitted inside TCP actor request messages.
 pub type PayloadVec = Vec<i64>;
 
+/// Reply fields keep the doubled arbitrary-precision integer unconstrained by an i64 guard.
 pub type TcpReplyTuple = (Symbol, Val, i64);
 
 /// Message protocol ADT exchanged between the TCP server and client actor nodes.
@@ -120,32 +121,33 @@ fn call_client(f: impl Fn(Port) -> TcpReplyTuple, server_port: Port) -> TcpReply
     f(server_port)
 }
 
-/// Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
+/// Background actor that launches a server command and forwards its exit tuple.
 // !caps: (!actors !exec)
-pub fn spawn_server(parent: Pid, program: String, server_port: Port, client_port: Port) -> Val {
+pub fn spawn_server(parent: Pid, argv: Vec<String>, server_port: Port, client_port: Port) -> Val {
     send(
         parent,
         sys_exec(
-            vec![
-                program,
-                "--call",
-                "run-server",
-                "--args",
-                concat("(", server_port.to_string(), " ", client_port.to_string(), ")")
-            ],
+            append(
+                argv,
+                vec![
+                    "--call",
+                    "run-server",
+                    "--args",
+                    concat("(", server_port.to_string(), " ", client_port.to_string(), ")")
+                ]
+            ),
             ""
         )
     )
 }
 
-/// Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
+/// Runs the loopback exchange with either a compiled server or an evaluator command prefix.
 // !caps: (!io !net !exec !actors)
-pub fn demo() -> Vec<Val> {
+pub fn demo_with_server(argv: Vec<String>) -> Vec<Val> {
     let (server_port, client_port): (Port, Port) = choose_ports(sys_time_ns());
     let _ = node_listen(2, client_port);
     let parent = self_();
-    let program = al_list_head_or(sys_argv(), "");
-    let _worker = spawn(spawn_server, vec![parent, program, server_port, client_port]);
+    let _worker = spawn(spawn_server, vec![parent, argv, server_port, client_port]);
     let early_rc = await_server_exit(200);
     if (!early_rc.is_none()) {
         panic!("{}", concat("Actor server exited early with code ", early_rc.to_string()));
@@ -160,5 +162,11 @@ pub fn demo() -> Vec<Val> {
             panic!("{}", "Actor exchange did not complete");
         }
     }
+}
+
+/// Re-executes the current native program as the server, preserving the default demo entry point.
+// !caps: (!io !net !exec !actors)
+pub fn demo() -> Vec<Val> {
+    demo_with_server(vec![al_list_head_or(sys_argv(), "")])
 }
 

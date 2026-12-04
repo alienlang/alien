@@ -16327,7 +16327,7 @@ def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_i
                                     [145, nth(1, o0), nth(2, o0), s]
                                     if (al_num_eq(nth(3, o0), r) and (not al_num_eq(nth(2, o0), r)))
                                     else None
-                                ) if al_equal(__xar_k_2, 145) else (([o0_op, nth(1, o0), s] if al_num_eq(nth(2, o0), r) else None) if al_equal(__xar_k_2, 17) or al_equal(__xar_k_2, 71) or al_equal(__xar_k_2, 79) or al_equal(__xar_k_2, 92) else (([o0_op, nth(1, o0), s, nth(3, o0)] if al_num_eq(nth(2, o0), r) else None) if al_equal(__xar_k_2, 81) or al_equal(__xar_k_2, 95) or al_equal(__xar_k_2, 97) or al_equal(__xar_k_2, 106) or al_equal(__xar_k_2, 111) or al_equal(__xar_k_2, 114) or al_equal(__xar_k_2, 121) or al_equal(__xar_k_2, 126) or al_equal(__xar_k_2, 127) or al_equal(__xar_k_2, 134) or al_equal(__xar_k_2, 171) else (([o0_op, s, nth(2, o0), nth(3, o0)] if al_num_eq(nth(1, o0), r) else None) if al_equal(__xar_k_2, 96) or al_equal(__xar_k_2, 98) or al_equal(__xar_k_2, 107) or al_equal(__xar_k_2, 115) or al_equal(__xar_k_2, 122) or al_equal(__xar_k_2, 128) or al_equal(__xar_k_2, 151) else None))))))))))))))(o0_op))
+                                ) if al_equal(__xar_k_2, 145) else (([17, nth(1, o0), s] if (al_num_eq(nth(2, o0), r) and (not al_num_eq(s, 11))) else None) if al_equal(__xar_k_2, 17) else (([o0_op, nth(1, o0), s] if al_num_eq(nth(2, o0), r) else None) if al_equal(__xar_k_2, 71) or al_equal(__xar_k_2, 79) or al_equal(__xar_k_2, 92) else (([o0_op, nth(1, o0), s, nth(3, o0)] if al_num_eq(nth(2, o0), r) else None) if al_equal(__xar_k_2, 81) or al_equal(__xar_k_2, 95) or al_equal(__xar_k_2, 97) or al_equal(__xar_k_2, 106) or al_equal(__xar_k_2, 111) or al_equal(__xar_k_2, 114) or al_equal(__xar_k_2, 121) or al_equal(__xar_k_2, 126) or al_equal(__xar_k_2, 127) or al_equal(__xar_k_2, 134) or al_equal(__xar_k_2, 171) else (([o0_op, s, nth(2, o0), nth(3, o0)] if al_num_eq(nth(1, o0), r) else None) if al_equal(__xar_k_2, 96) or al_equal(__xar_k_2, 98) or al_equal(__xar_k_2, 107) or al_equal(__xar_k_2, 115) or al_equal(__xar_k_2, 122) or al_equal(__xar_k_2, 128) or al_equal(__xar_k_2, 151) else None)))))))))))))))(o0_op))
                             if ((not al_num_eq(r, s)) and
                                 (not al_num_eq(r, 4)) and
                                 (not al_num_eq(r, 5)) and
@@ -21322,6 +21322,28 @@ def xa_be_x64_selftest():
     p2_boom5 = xa_be_x64_peephole([[0, "xfn_b5"], [1, 8, 7], [3, 6, 0, 8], [11, 8, 5], [23, 8, 8], [1, 0, 8], [21]], sx_sp_fr, None, None)
     p2_jmps = xa_be_x64_peephole([[0, "xfn_js"], [1, 1, 7], [10, 6, 0], [5, "e", 30], [1, 1, 2], [8, 30], [0, 30], [1, 0, 1], [21]], sx_sp_fr, None, None)
     p2_ripr_r11 = xa_be_x64_liveness_opt([[0, "xfn_ripr_r11"], [4, 11, 99], [15, 8, "ext_g"], [3, 8, 0, 7], [1, 0, 11], [21]])
+    p2_ripr_mv11 = xa_be_x64_liveness_opt([[0, "xfn_ripr_mv11"], [4, 11, 42], [1, 8, 11], [17, "ext_g", 8], [21]])
+    p2_ripr_chain11 = xa_be_x64_liveness_opt([[0, "xfn_ripr_chain11"], [4, 11, 42], [1, 9, 11], [15, 10, "ext_g"], [3, 10, 0, 9], [21]])
+    p2_ripr_jc = [
+        map_put(map_put({}, "xfn_ripr_mv11", True), "xfn_ripr_chain11", True),
+        map_put({}, "ext_g", 140737488355328),
+        4194304
+    ]
+    p2_ripr_jit_mv = xa_be_x64_jit_rw_loop(p2_ripr_mv11, p2_ripr_jc, 0, {}, None, None)
+    p2_ripr_jit_ch = xa_be_x64_jit_rw_loop(p2_ripr_chain11, p2_ripr_jc, 0, {}, None, None)
+    p2_setcc_live = xa_be_x64_liveness_opt([
+        [0, "xfn_setcc_live"],
+        [22, 7, 6],
+        [140, "l", 8],
+        [141, 8],
+        [10, 8, 0],
+        [6, "e", 10],
+        [1, 0, 8],
+        [21],
+        [0, 10],
+        [14, 0, 8, 5],
+        [21]
+    ])
     p2_sib_st = xa_be_x64_peephole([[0, "xfn_sib_st"], [3, 5, -16, 7], [45, 5, 8, 6, -16], [2, 0, 5, -16], [21]], sx_sp_fr, None, None)
     p2_ovl_st = xa_be_x64_peephole([[0, "xfn_ovl_st"], [3, 5, -16, 7], [3, 5, -20, 6], [2, 0, 5, -16], [21]], sx_sp_fr, None, None)
     p2_sib_esc = xa_be_x64_peephole([[0, "xfn_sib_esc"], [3, 5, -16, 7], [148, 8, 5, 9, 0, -16], [3, 8, 0, 6], [2, 0, 5, -16], [21]], sx_sp_fr, None, None)
@@ -21354,17 +21376,49 @@ def xa_be_x64_selftest():
                                                                                                             (
                                                                                                                 (
                                                                                                                     (
-                                                                                                                        xa_be_x64_ins_rbp_below_p([148, 8, 7, 5, 0, -16], -8)
-                                                                                                                        if (xa_be_x64_peep_fold_lea_load([14, 8, 5, -16], [148, 8, 7, 8, 0, 0]) is None)
+                                                                                                                        (
+                                                                                                                            (
+                                                                                                                                (
+                                                                                                                                    (
+                                                                                                                                        (
+                                                                                                                                            (
+                                                                                                                                                (
+                                                                                                                                                    (
+                                                                                                                                                        xa_be_x64_ins_rbp_below_p([148, 8, 7, 5, 0, -16], -8)
+                                                                                                                                                        if (xa_be_x64_peep_fold_lea_load([14, 8, 5, -16], [148, 8, 7, 8, 0, 0]) is None)
+                                                                                                                                                        else None
+                                                                                                                                                    )
+                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, [2, 0, 5, -16]))
+                                                                                                                                                    else None
+                                                                                                                                                )
+                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, [2, 0, 5, -16]))
+                                                                                                                                                else None
+                                                                                                                                            )
+                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_st, [2, 0, 5, -16]))
+                                                                                                                                            else None
+                                                                                                                                        )
+                                                                                                                                        if (not al_truthy(xa_be_x64_ir_has_op_p(p2_setcc_live, 10)))
+                                                                                                                                        else None
+                                                                                                                                    )
+                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, [6, "ge", 10]))
+                                                                                                                                    else None
+                                                                                                                                )
+                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, [141, 8]))
+                                                                                                                                else None
+                                                                                                                            )
+                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_live, [140, "l", 8]))
+                                                                                                                            else None
+                                                                                                                        )
+                                                                                                                        if pairp(nth(0, p2_ripr_jit_ch))
                                                                                                                         else None
                                                                                                                     )
-                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, [2, 0, 5, -16]))
+                                                                                                                    if pairp(nth(0, p2_ripr_jit_mv))
                                                                                                                     else None
                                                                                                                 )
-                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, [2, 0, 5, -16]))
+                                                                                                                if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_chain11, [17, "ext_g", 11])))
                                                                                                                 else None
                                                                                                             )
-                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_st, [2, 0, 5, -16]))
+                                                                                                            if (not al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ripr_mv11, [17, "ext_g", 11])))
                                                                                                             else None
                                                                                                         )
                                                                                                         if (not al_truthy(xa_be_x64_ir_has_op_p(p2_ripr_r11, 17)))

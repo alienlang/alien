@@ -58,8 +58,10 @@ func alMapGetOr(m any, k any, d any) any {
 // Map associating string keys with 64-bit integer scores for lookup demos.
 type ScoreMap = map[string]int64
 
+// Nullable score used by the nil-short-circuiting macro examples.
 type OptScore = *int64
 
+// Fixed-shape card pairing an entry label with its normalized score.
 type ScoreCard = []any
 
 func init() {

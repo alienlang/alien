@@ -10,7 +10,7 @@
 ;;;
 ;;; AcrActor (224 B): mailbox lock +64 protects queue, length +168 and inline word +200.
 ;;; Link nodes +176 and lookups hold refs at +208; the scheduler owns one ref until reap.
-;;; Dirty completion +216 is published only after the worker has finished the stack job.
+;;; Wake token +216 is consumed once per park; each waiter loops on its own completion word.
 ;;; AcrWorker (192 B): +0 protects runqueue +8/+16 and timers +24; +176 is the atomic sleep intent.
 ;;; ============================================================================
 
@@ -909,10 +909,16 @@
                             (call-void "rt_acr_wake_sleeping_peer" w)))
                         (sys-void exit_group 125)))))))))))
 
-    ;; Race-free dirty-I/O / epoll park helper: waits until act.io_done (+216) becomes non-zero.
+    ;; Park until one act.io_done (+216) wake token can be CONSUMED (xchg, a full barrier on both arches).
+    ;; The token is one-shot, never a sticky flag: every completer publishes its own completion word with
+    ;; release (reactor waiter+56, dirty job+120, future node+16) BEFORE waking, so callers loop on that word.
+    ;; Completers wake after publishing, so a still-running actor can see its word and move on before that
+    ;; wake lands. Consuming makes such a late wake cost the next wait one spurious iteration; a sticky flag
+    ;; instead satisfied the next park while its dirty job was still queued (the caller then freed buffers
+    ;; through stale result words and reused the job frame the worker was still writing).
     (routine "rt_acr_park_wait_io" ((act i64)) -> ()
       (attrs noguard)
-      (while (== (load-acq i64 (i64->ptr act) 216) 0)
+      (while (== (xchg i64 (i64->ptr act) 216 0) 0)
         (if (< (load i64 (i64->ptr act) 8) 0)
           (sys-void futex (+ act 216) 128 0 0 0 0)
           (let* ((tc i64 (tc-load base))

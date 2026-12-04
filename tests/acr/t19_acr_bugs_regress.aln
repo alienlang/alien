@@ -3,6 +3,7 @@
 ;;; 2. Concurrent acr-tcp-close unblocks actor parked in acr-tcp-read.
 ;;; 3. Concurrent acr-udp-close unblocks actor parked in acr-udp-recv-from.
 ;;; 4. Self-targeted (exit-actor (self) 'kill) terminates immediately without running subsequent code.
+;;; 5. acr-udp-bind does not set SO_REUSEADDR (second bind to live port fails; ephemeral ports stay unique).
 
 (import acr_net :as net)
 (import acr_supervisor :as sup)
@@ -95,13 +96,47 @@
       (assert-ok "no-post-kill-msg" (null extra))))
   t)
 
+;; Bind n concurrent ephemeral UDP sockets and collect their (fd . port) pairs.
+(def- bind-udp-many ((i i64) (n i64) (acc list)) -> list !io
+  (if (fx>= i n)
+    acc
+    (let ((ur (net/acr-udp-bind "127.0.0.1" 0)))
+      (assert-ok "udp-ephemeral-bind" (pairp ur))
+      (bind-udp-many (fx+ i 1) n (cons ur acc)))))
+
+;; Close all UDP handles in pairs and verify every bound port is unique.
+(def- close-and-check-udp-ports ((pairs list) (seen (map i64 bool))) -> bool !io
+  (if (null pairs)
+    t
+    (let* ((p (car pairs))
+           (fd (car p))
+           (port (cdr p))
+           (dup (has seen port)))
+      (net/acr-udp-close fd)
+      (if dup nil (close-and-check-udp-ports (cdr pairs) (put seen port t))))))
+
+;; Test 5: acr-udp-bind rejects hijacking an already-bound port and allocates distinct ephemeral ports.
+(def test-udp-bind-exclusive () (!io)
+  (let* ((u1 (net/acr-udp-bind "127.0.0.1" 0))
+         (_ok1 (assert-ok "udp-excl-first" (pairp u1)))
+         (fd1 (car u1))
+         (p1 (cdr u1))
+         (u2 (net/acr-udp-bind "127.0.0.1" p1)))
+    (if (pairp u2) (net/acr-udp-close (car u2)) nil)
+    (net/acr-udp-close fd1)
+    (assert-ok "udp-excl-dup-rejected" (null u2)))
+  (let ((many (bind-udp-many 0 64 nil)))
+    (assert-ok "udp-excl-ephemeral-unique" (close-and-check-udp-ports many (make-map))))
+  t)
+
 ;; Run all ACR regression checks.
 (def main () (!io !actors)
   (test-close-wakes-accept)
   (test-close-wakes-read)
   (test-udp-close-wakes-recv)
   (test-self-kill-immediate)
-  (print "PASS t19_acr_bugs_regress: close_accept=ok close_read=ok close_udp=ok self_kill=ok")
+  (test-udp-bind-exclusive)
+  (print "PASS t19_acr_bugs_regress: close_accept=ok close_read=ok close_udp=ok self_kill=ok udp_excl=ok")
   0)
 
 (main)

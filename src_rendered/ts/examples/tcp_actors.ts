@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 9 fns, 1 structs | 6 effectful]
+// [Alien pure view (ts) | 10 fns, 1 structs | 7 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -56,6 +56,7 @@ export type Port = bigint;
 /** Integer vector payload transmitted inside TCP actor request messages. */
 export type PayloadVec = readonly bigint[];
 
+/** Reply fields keep the doubled arbitrary-precision integer unconstrained by an i64 guard. */
 export type TcpReplyTuple = [string, unknown, bigint];
 
 /** Message protocol ADT exchanged between the TCP server and client actor nodes. */
@@ -157,32 +158,28 @@ function callClient(f: ((a0: Port) => TcpReplyTuple), serverPort: Port): TcpRepl
   return f(serverPort);
 }
 
-/** Background actor that re-execs this binary with --call run-server and forwards its exit tuple. */
+/** Background actor that launches a server command and forwards its exit tuple. */
 /** @caps (!actors !exec) */
-export function spawnServer(parent: Pid, program: string, serverPort: Port, clientPort: Port): unknown {
+export function spawnServer(parent: Pid, argv: readonly string[], serverPort: Port, clientPort: Port): unknown {
   return send(
     parent,
     sysExec(
-      [
-        program,
-        "--call",
-        "run-server",
-        "--args",
-        ("(" + String(serverPort) + " " + String(clientPort) + ")")
-      ],
+      append(
+        argv,
+        ["--call", "run-server", "--args", ("(" + String(serverPort) + " " + String(clientPort) + ")")]
+      ),
       ""
     )
   );
 }
 
-/** Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip. */
+/** Runs the loopback exchange with either a compiled server or an evaluator command prefix. */
 /** @caps (!io !net !exec !actors) */
-export function demo(): readonly unknown[] {
+export function demoWithServer(argv: readonly string[]): readonly unknown[] {
   const [serverPort, clientPort]: [Port, Port] = choosePorts(sysTimeNs());
   const _ = nodeListen(2n, clientPort);
   const parent = self();
-  const program = al_list_head_or(sysArgv(), "");
-  const _worker = spawn(spawnServer, [parent, program, serverPort, clientPort]);
+  const _worker = spawn(spawnServer, [parent, argv, serverPort, clientPort]);
   const earlyRc = awaitServerExit(200n);
   if ((!(earlyRc === null))) {
     throw new Error(("Actor server exited early with code " + String(earlyRc)));
@@ -197,5 +194,11 @@ export function demo(): readonly unknown[] {
       throw new Error("Actor exchange did not complete");
     }
   }
+}
+
+/** Re-executes the current native program as the server, preserving the default demo entry point. */
+/** @caps (!io !net !exec !actors) */
+export function demo(): readonly unknown[] {
+  return demoWithServer([al_list_head_or(sysArgv(), "")]);
 }
 

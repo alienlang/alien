@@ -50,8 +50,10 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 /** Map associating string keys with 64-bit integer scores for lookup demos. */
 /** @typedef {ReadonlyMap<string, bigint>} ScoreMap */
 
+/** Nullable score used by the nil-short-circuiting macro examples. */
 /** @typedef {(bigint | null)} OptScore */
 
+/** Fixed-shape card pairing an entry label with its normalized score. */
 /** @typedef {[string, bigint]} ScoreCard */
 
 newtype(score, i64);

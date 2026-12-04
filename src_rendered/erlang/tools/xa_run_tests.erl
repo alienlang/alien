@@ -1640,7 +1640,7 @@ xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath, Work) ->
             end
     end.
 
-%% Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
+%% Compile and run the loopback exchange in both a native binary and two evaluator processes.
 % !caps: (!fs-ro !exec)
 % -spec xrt_ex_tcp_actors(string(), boolean(), string(), string()) -> xrt_cmd_res().
 xrt_ex_tcp_actors(RepoRoot, NeedCd, ScriptPath, Work) ->
@@ -1655,17 +1655,42 @@ xrt_ex_tcp_actors(RepoRoot, NeedCd, ScriptPath, Work) ->
     case (not (al_at(R1, 0) =:= 0)) of
         true -> R1;
         false ->
-            R2 = xrt_exec_in_repo(
-                RepoRoot,
-                NeedCd,
-                [al_cons("PATH", ScriptPath), al_cons("ALIEN_NODE_COOKIE", exp_sh:rand_hex(24))],
-                [Bin, "--call", "demo"]
-            ),
-            al_vec([
-                al_at(R2, 0),
-                xrt_combine_output(al_at(R1, 1), al_at(R2, 1)),
-                xrt_combine_output(al_at(R1, 2), al_at(R2, 2))
-            ])
+            Env = [al_cons("ALIEN_NODE_BIND", "127.0.0.1") | al_cons(al_cons("ALIEN_NODE_COOKIE", exp_sh:rand_hex(24)), Env0)],
+            R2 = xrt_exec_in_repo(RepoRoot, NeedCd, Env, [Bin, "--call", "demo"]),
+            case (not (al_at(R2, 0) =:= 0)) of
+                true -> R2;
+                false ->
+                    R3 = xrt_exec_in_repo(
+                        RepoRoot,
+                        NeedCd,
+                        Env,
+                        [
+                            "build/alien-eval",
+                            "--eval-file",
+                            "examples/tcp_actors.aln",
+                            "--call",
+                            "demo-with-server",
+                            "--args",
+                            "((\"build/alien-eval\" \"--eval-file\" \"examples/tcp_actors.aln\"))"
+                        ]
+                    ),
+                    Want = "(tcp-actors-ok 2000000000000000000000000000000 4)",
+                    case (not (al_at(R3, 0) =:= 0)) of
+                        true -> R3;
+                        false -> case (not ((exp_str:rstrip_nl(al_at(R2, 1)) =:= Want) andalso (exp_str:rstrip_nl(al_at(R3, 1)) =:= Want))) of
+                            true -> al_vec([
+                                1,
+                                xrt_combine_output(al_at(R2, 1), al_at(R3, 1)),
+                                "TCP actor exchange returned an unexpected result"
+                            ]);
+                            false -> al_vec([
+                                0,
+                                xrt_combine_output(al_at(R1, 1), al_at(R2, 1)),
+                                xrt_combine_output(al_at(R1, 2), al_at(R2, 2))
+                            ])
+                        end
+                    end
+            end
     end.
 
 %% Construct a tagged job spec vector #(kind label log-save payload).

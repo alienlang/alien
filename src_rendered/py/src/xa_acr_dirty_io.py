@@ -3295,7 +3295,10 @@ def xa_acr_dio_pool_routines():
                             sym("let"),
                             [[sym("act"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 8]]],
                             [sym("call-void"), "rt_acr_dio_exec_job", sym("job")],
-                            [sym("call-void"), "rt_acr_wake_from_io", sym("act")]
+                            [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("act")], 208, 1],
+                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("job")], 120, 1],
+                            [sym("call-void"), "rt_acr_wake_from_io", sym("act")],
+                            [sym("call-void"), "rt_acr_desc_release", sym("act")]
                         ]
                     ]
                 ]
@@ -3451,6 +3454,7 @@ def xa_acr_dio_pool_routines():
             [sym("call-void"), "rt_acr_dio_ensure"],
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 0, 0],
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 8, sym("act")],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 120, 0],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("act")], 216, 0],
             [
                 sym("let"),
@@ -3483,7 +3487,11 @@ def xa_acr_dio_pool_routines():
                 [sym("call-void"), "rt_spin_unlock", sym("qlk")],
                 [sym("sys-void"), sym("futex"), sym("qft"), 129, 1, 0, 0, 0]
             ],
-            [sym("call-void"), "rt_acr_park_wait_io", sym("act")]
+            [
+                sym("while"),
+                [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("job")], 120], 0],
+                [sym("call-void"), "rt_acr_park_wait_io", sym("act")]
+            ]
         ]
     ]
 
