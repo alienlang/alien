@@ -135,7 +135,7 @@
     (cons in-t tgt-t)))
 
 ;; Runs one MiniGPT AdamW training step with cosine warmup, grad clipping, and whole-graph :donate.
-(def train-step! (sess cfg ks params opt-state x-ids y-ids step total-steps) (!io !fs !fs-ro !net !try !dyn)
+(def train-step! (sess cfg ks params opt-state x-ids y-ids step total-steps) (!io !fs !fs-ro !net !try)
   (let* ((lr (opt/cosine-warmup-lr (fx- step 1) 5 total-steps 0.03 0.003))
          (vg (ag/value-and-grad (lambda (p) (nn/minigpt-loss cfg p x-ids y-ids -100)) params))
          (loss-expr (car vg))
@@ -169,7 +169,7 @@
     (list loss-val params1 opt1)))
 
 ;; Runs the training loop from step to total-steps, tracking loss_1 and loss_last.
-(def train-loop! (sess cfg ks params opt-state x-ids y-ids step total-steps loss-first loss-last) (!io !fs !fs-ro !net !try !dyn)
+(def train-loop! (sess cfg ks params opt-state x-ids y-ids step total-steps loss-first loss-last) (!io !fs !fs-ro !net !try)
   (if (fx> step total-steps)
     (list loss-first loss-last params opt-state)
     (let* ((res (train-step! sess cfg ks params opt-state x-ids y-ids step total-steps))
@@ -199,7 +199,7 @@
       (verify-reloaded-params expected actual (cdr ks)))))
 
 ;; Runs the end-to-end 2-layer MiniGPT training demo and saves/reloads a .safetensors checkpoint.
-(def run-demo! (sess tmpdir backend device total-steps) (!io !fs !fs-ro !net !try !dyn)
+(def run-demo! (sess tmpdir backend device total-steps) (!io !fs !fs-ro !net !try)
   (let* ((cfg (nn/make-minigptcfg 32 16 2 2 32 8 10000.0 1e-5))
          (key (ph/rng-key 42 7))
          (init-params (nn/init-minigpt cfg key))
@@ -251,7 +251,7 @@
     t))
 
 ;; Entry point for the MiniGPT training demo; supports --backend, --device, and --steps.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
          (backend (cli-get args "--backend" "cpu"))
          (_vb (assert-true (cat "valid --backend (cpu|cuda|auto), got " backend)
