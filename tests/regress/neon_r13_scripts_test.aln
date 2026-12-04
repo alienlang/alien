@@ -1,0 +1,413 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;;; Regression suite for scripts/setup-deps.sh, scripts/sync-doc-links.aln,
+;;; scripts/update-bench-docs.aln, scripts/render-src.aln, and tests/ml/run_ml_tests.aln.
+
+;; Assert cond-p is truthy or raise a descriptive error naming label and detail.
+(def- r13-assert ((cond-p bool) (label str) (detail str)) -> bool
+  (if cond-p
+    t
+    (error (cat "neon_r13_scripts_test FAIL [" label "]: " detail))))
+
+;; Check whether needle occurs anywhere inside hay.
+(def- r13-contains ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Run a command via sys-exec and return (list rc stdout stderr).
+(def- r13-exec ((argv (list str))) -> (list any) !exec
+  (sys-exec argv ""))
+
+;; Run a POSIX shell snippet with positional arguments and return (list rc stdout stderr).
+(def- r13-sh ((script str) (args (list str))) -> (list any) !exec
+  (sys-exec (append (list "/bin/sh" "-c" script "_") args) ""))
+
+;; Strip trailing LF/CR bytes from s.
+(def- r13-rstrip-nl ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (r13-rstrip-nl (sub s 0 (fx- n 1)))
+      s)))
+
+;; Verify scripts/setup-deps.sh syntax, --check exit, curl -o ordering before --, proxy sync, and ELAN/CARGO_HOME.
+(def- test-setup-deps ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((script (cat root "/scripts/setup-deps.sh"))
+         (r-syn (r13-exec (list "bash" "-n" script)))
+         (_1 (r13-assert (fx= (nth 0 r-syn) 0) "setup-deps bash -n" (nth 2 r-syn)))
+         (r-chk (r13-sh "PATH=\"$HOME/.local/bin:$PATH\" \"$1\" --check" (list script)))
+         (_2 (r13-assert (fx= (nth 0 r-chk) 0) "setup-deps --check" (cat (nth 1 r-chk) (nth 2 r-chk))))
+         (mock-dir (cat work "/mock_bin"))
+         (_md (sys-mkdir mock-dir))
+         (mock-curl (cat mock-dir "/curl"))
+         (_wc (write-file mock-curl
+                (cat "#!/usr/bin/env bash\n"
+                     "set -eu\n"
+                     "out=\"\"; url=\"\"; dd=0\n"
+                     "while [ \"$#\" -gt 0 ]; do\n"
+                     "  if [ \"$dd\" -eq 0 ] && [ \"$1\" = \"--\" ]; then dd=1; shift; continue; fi\n"
+                     "  if [ \"$dd\" -eq 0 ] && [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n"
+                     "  if [ \"$dd\" -eq 1 ]; then url=\"$1\"; shift; continue; fi\n"
+                     "  shift\n"
+                     "done\n"
+                     "[ -n \"$out\" ] || { echo \"ERR_NO_OUT_BEFORE_DD\" >&2; exit 91; }\n"
+                     "[ -n \"$url\" ] || { echo \"ERR_NO_URL_AFTER_DD\" >&2; exit 92; }\n"
+                     "printf 'FETCHED:%s' \"$url\" > \"$out\"\n")))
+         (_ch (r13-exec (list "chmod" "755" mock-curl)))
+         (out-f (cat work "/curl_dest.bin"))
+         (r-fetch
+           (r13-exec
+             (list "bash" "-c"
+                   (cat "set -euo pipefail; PATH=\"$1:$PATH\"; "
+                        "eval \"$(sed -n '/^have_cmd()/,/^}/p; /^require_cmd()/,/^}/p; /^fetch()/,/^}/p' \"$2\")\"; "
+                        "fetch 'https://example.invalid/artifact.tar.xz' \"$3\"")
+                   "_" mock-dir script out-f)))
+         (_3 (r13-assert (and (fx= (nth 0 r-fetch) 0)
+                              (equal (nth 1 r-fetch) "")
+                              (equal (read-file out-f) "FETCHED:https://example.invalid/artifact.tar.xz"))
+               "setup-deps fetch curl -o before --"
+               (cat "rc=" (str (nth 0 r-fetch)) " out=" (nth 1 r-fetch) " err=" (nth 2 r-fetch))))
+         (r-proxy
+           (r13-exec
+             (list "bash" "-c"
+                   (cat "set -euo pipefail; cd \"$2\"; unset http_proxy https_proxy no_proxy; "
+                        "export HTTP_PROXY='http://p1:8080' HTTPS_PROXY='http://p2:8080' NO_PROXY='localhost' "
+                        "ELAN_HOME='rel_elan' CARGO_HOME='./rel_cargo'; "
+                        "eval \"$(sed -n '/^resolve_abs_dir()/,/^export PATH=/p' \"$1\")\"; "
+                        "printf '%s|%s|%s|%s|%s|%s|%s' \"$http_proxy\" \"$https_proxy\" \"$no_proxy\" "
+                        "\"$ELAN_BIN\" \"$CARGO_BIN\" \"$ELAN_HOME\" \"$CARGO_HOME\"")
+                   "_" script work)))
+         (_4 (r13-assert (and (fx= (nth 0 r-proxy) 0)
+                              (equal (nth 1 r-proxy)
+                                     (cat "http://p1:8080|http://p2:8080|localhost|"
+                                          work "/rel_elan/bin|" work "/rel_cargo/bin|"
+                                          work "/rel_elan|" work "/rel_cargo")))
+               "setup-deps proxy sync & relative ELAN/CARGO_HOME resolved absolute"
+               (cat "rc=" (str (nth 0 r-proxy)) " out=" (nth 1 r-proxy) " err=" (nth 2 r-proxy))))
+         ;; Verify run_apt_install uses sudo --preserve-env=... and never leaks proxy creds/Acquire:: in argv.
+         (sudo-log (cat work "/sudo_argv.log"))
+         (mock-sudo (cat mock-dir "/sudo"))
+         (mock-id (cat mock-dir "/id"))
+         (_ws (write-file mock-sudo
+                (cat "#!/usr/bin/env bash\n"
+                     "printf '%s\\n' \"$*\" >> \"$MOCK_SUDO_LOG\"\n"
+                     "exit 0\n")))
+         (_wi (write-file mock-id "#!/usr/bin/env bash\necho 1000\n"))
+         (_ch2 (r13-exec (list "chmod" "755" mock-sudo mock-id)))
+         (r-apt
+           (r13-exec
+             (list "bash" "-c"
+                   (cat "set -euo pipefail; PATH=\"$1:$PATH\"; export MOCK_SUDO_LOG=\"$3\"; "
+                        "export http_proxy='http://u:s3cr3t@p1:8080' https_proxy='http://u:s3cr3t@p2:8080' no_proxy='localhost'; "
+                        "eval \"$(sed -n '/^run_apt_install()/,/^}/p' \"$2\")\"; "
+                        "run_apt_install make")
+                   "_" mock-dir script sudo-log)))
+         (slog (read-file sudo-log))
+         (_5 (r13-assert (and (fx= (nth 0 r-apt) 0)
+                              (r13-contains slog "--preserve-env=http_proxy,https_proxy,no_proxy,HTTP_PROXY,HTTPS_PROXY,NO_PROXY")
+                              (not (r13-contains slog "Acquire::"))
+                              (not (r13-contains slog "s3cr3t")))
+               "setup-deps run_apt_install preserves proxy env without argv secrets"
+               (cat "rc=" (str (nth 0 r-apt)) " log=" slog " err=" (nth 2 r-apt)))))
+    t))
+
+;; Verify scripts/sync-doc-links.aln on both the live repo and a synthetic fixture covering strings, bar symbols, quotes, Lean, C, and drift sync.
+(def- test-sync-doc-links ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/scripts/sync-doc-links.aln"))
+         (r-live (r13-exec (list runner script "--root" root "--check")))
+         (_1 (r13-assert (and (fx= (nth 0 r-live) 0)
+                              (r13-contains (nth 1 r-live) "(0 errors, 0 drift)"))
+               "sync-doc-links live repo --check"
+               (cat (nth 1 r-live) (nth 2 r-live))))
+         (repo (cat work "/syn_repo"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_d2 (sys-mkdir (cat repo "/src")))
+         (_d3 (sys-mkdir (cat repo "/tools")))
+         (_w1 (write-file (cat repo "/src/sample.aln")
+                (cat ";; sample header\n"
+                     "(def top-fn (x) x)\n"
+                     "  (def- helper-fn (y) y)\n"
+                     "(def str-fn ()\n"
+                     "  \"multi-line\n"
+                     "(label \"fake_in_str\")\n"
+                     "  end \\\"quote\\\"\" (label \"real_after_str\"))\n"
+                     "(def bar-fn () |a;b| (routine \"rt_bar_ok\"))\n"
+                     "    '(def quoted-s-fn (z) z)\n"
+                     "(xa-rt-data-cstr \"lbl_data\" \"my-cstr\")\n"
+                     "(def hi|j () '(label \"actual\"))\n"
+                     "\r(def cr-lead () 0)\n"
+                     "(def bar-skip () |a (label \"fake_in_bar\") b| (label \"after_bar\"))\n")))
+         (_w2 (write-file (cat repo "/src/proof.lean")
+                (cat "-- Invariant 7: sample\n"
+                     "theorem demo_thm : True := trivial\n")))
+         (_w3 (write-file (cat repo "/src/rt.c")
+                (cat "/* comment */\n"
+                     "int c_entry(int x) {\n"
+                     "  return x;\n"
+                     "}\n")))
+         (_w4 (write-file (cat repo "/docs/guide.md")
+                (cat "# Guide Title\n"
+                     "\n"
+                     "## Sub Section\n"
+                     "\n"
+                     "Links: [`top-fn`](../src/sample.aln#L99) "
+                     "[`helper-fn`](../src/sample.aln#L99) "
+                     "[`real_after_str`](../src/sample.aln#L99) "
+                     "[`rt_bar_ok`](../src/sample.aln#L99) "
+                     "[`quoted-s-fn`](../src/sample.aln#L99) "
+                     "[`my_cstr`](../src/sample.aln#L99) "
+                     "[`actual`](../src/sample.aln#L99) "
+                     "[`cr-lead`](../src/sample.aln#L99) "
+                     "[`after_bar`](../src/sample.aln#L99) "
+                     "[`Lean 4 Invariant 7`](../src/proof.lean#L99) "
+                     "[`demo_thm`](../src/proof.lean#L99) "
+                     "[`c_entry`](../src/rt.c#L99)\n")))
+         (_w5 (write-file (cat repo "/README.md")
+                (cat "# Demo Repo\n"
+                     "\n"
+                     "See [Sub Section](docs/guide.md#sub-section).\n")))
+         (r-drift (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (and (fx= (nth 0 r-drift) 1)
+                              (r13-contains (nth 2 r-drift) "12 drifted link(s)"))
+               "sync-doc-links detects 12 synthetic drifts"
+               (cat (nth 1 r-drift) (nth 2 r-drift))))
+         (r-sync (r13-exec (list runner script "--root" repo)))
+         (_3 (r13-assert (and (fx= (nth 0 r-sync) 0)
+                              (r13-contains (nth 1 r-sync) "Synchronized 12 link(s)"))
+               "sync-doc-links rewrites synthetic drifts"
+               (cat (nth 1 r-sync) (nth 2 r-sync))))
+         (r-clean (r13-exec (list runner script "--root" repo "--check")))
+         (_4 (r13-assert (and (fx= (nth 0 r-clean) 0)
+                              (r13-contains (nth 1 r-clean) "(0 errors, 0 drift)"))
+               "sync-doc-links clean after sync"
+               (cat (nth 1 r-clean) (nth 2 r-clean))))
+         (guide-after (read-file (cat repo "/docs/guide.md")))
+         (_5 (r13-assert (and (r13-contains guide-after "[`top-fn`](../src/sample.aln#L2)")
+                              (r13-contains guide-after "[`helper-fn`](../src/sample.aln#L3)")
+                              (r13-contains guide-after "[`real_after_str`](../src/sample.aln#L7)")
+                              (r13-contains guide-after "[`rt_bar_ok`](../src/sample.aln#L8)")
+                              (r13-contains guide-after "[`quoted-s-fn`](../src/sample.aln#L9)")
+                              (r13-contains guide-after "[`my_cstr`](../src/sample.aln#L10)")
+                              (r13-contains guide-after "[`actual`](../src/sample.aln#L11)")
+                              (r13-contains guide-after "[`cr-lead`](../src/sample.aln#L12)")
+                              (r13-contains guide-after "[`after_bar`](../src/sample.aln#L13)")
+                              (r13-contains guide-after "[`Lean 4 Invariant 7`](../src/proof.lean#L1)")
+                              (r13-contains guide-after "[`demo_thm`](../src/proof.lean#L2)")
+                              (r13-contains guide-after "[`c_entry`](../src/rt.c#L2)"))
+               "sync-doc-links exact rewritten line numbers"
+               guide-after))
+         ;; Ensure fake_in_str (inside multi-line string) and fake_in_bar (inside |...|) are NOT resolved.
+         (_w6 (write-file (cat repo "/README.md")
+                "# Demo\n[`fake_in_str`](src/sample.aln#L6)\n[`fake_in_bar`](src/sample.aln#L13)\n"))
+         (r-fake (r13-exec (list runner script "--root" repo "--check")))
+         (_6 (r13-assert (and (fx= (nth 0 r-fake) 1)
+                              (r13-contains (nth 2 r-fake) "unresolved symbol 'fake_in_str'")
+                              (r13-contains (nth 2 r-fake) "unresolved symbol 'fake_in_bar'"))
+               "sync-doc-links ignores symbols inside multi-line strings and |...| bar quotes"
+               (cat (nth 1 r-fake) (nth 2 r-fake)))))
+    t))
+
+;; Verify scripts/update-bench-docs.aln --check and byte-for-byte regeneration parity in a scratch copy.
+(def- test-update-bench-docs ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/scripts/update-bench-docs.aln"))
+         (r-chk (r13-exec (list runner script "--root" root "--check")))
+         (_1 (r13-assert (and (fx= (nth 0 r-chk) 0)
+                              (r13-contains (nth 1 r-chk) "9 benchmark output files"))
+               "update-bench-docs live --check"
+               (cat (nth 1 r-chk) (nth 2 r-chk))))
+         (copy-root (cat work "/bench_repo"))
+         (r-setup
+           (r13-sh
+             (cat "set -eu; root=$1; dst=$2; mkdir -p \"$dst/docs/assets\" \"$dst/bench/verify\" \"$dst/bench/acr/conc_bench\"; "
+                  "cp \"$root/bench/results.json\" \"$dst/bench/results.json\"; "
+                  "cp \"$root/bench/verify/verif_results.json\" \"$dst/bench/verify/verif_results.json\"; "
+                  "cp \"$root/bench/acr/conc_bench/results.json\" \"$dst/bench/acr/conc_bench/results.json\"; "
+                  "cp \"$root/README.md\" \"$dst/README.md\"; "
+                  "cp \"$root/docs/benchmarks.md\" \"$dst/docs/benchmarks.md\"; "
+                  "cp \"$root/docs/concurrency-guide.md\" \"$dst/docs/concurrency-guide.md\"")
+             (list root copy-root)))
+         (_2 (r13-assert (fx= (nth 0 r-setup) 0) "update-bench-docs stage copy" (nth 2 r-setup)))
+         ;; Generate all 6 SVGs from scratch and verify byte-for-byte equality with committed files.
+         (r-gen (r13-exec (list runner script "--root" copy-root)))
+         (_3 (r13-assert (fx= (nth 0 r-gen) 0) "update-bench-docs regenerate" (cat (nth 1 r-gen) (nth 2 r-gen))))
+         (r-cmp
+           (r13-sh
+             (cat "set -eu; root=$1; dst=$2; "
+                  "for f in README.md docs/benchmarks.md docs/concurrency-guide.md "
+                  "docs/assets/bench-compile-time.svg docs/assets/bench-steady-state.svg "
+                  "docs/assets/bench-concurrency.svg docs/assets/bench-verification.svg "
+                  "docs/assets/bench-tokens.svg docs/assets/bench-code-and-binary.svg; do "
+                  "  cmp -s \"$root/$f\" \"$dst/$f\" || { echo \"MISMATCH:$f\" >&2; exit 1; }; "
+                  "done")
+             (list root copy-root)))
+         (_4 (r13-assert (fx= (nth 0 r-cmp) 0) "update-bench-docs 9-file byte parity" (nth 2 r-cmp)))
+         (r-chk2 (r13-exec (list runner script "--root" copy-root "--check")))
+         (_5 (r13-assert (fx= (nth 0 r-chk2) 0) "update-bench-docs --check on regenerated copy" (nth 2 r-chk2)))
+         ;; Tamper one SVG and confirm --check reports stale.
+         (_tamper (write-file (cat copy-root "/docs/assets/bench-tokens.svg") "<svg/>\n"))
+         (r-stale (r13-exec (list runner script "--root" copy-root "--check")))
+         (_6 (r13-assert (and (fx= (nth 0 r-stale) 1)
+                              (r13-contains (nth 2 r-stale) "[STALE]"))
+               "update-bench-docs --check catches tampered SVG"
+               (cat (nth 1 r-stale) (nth 2 r-stale)))))
+    t))
+
+;; Verify scripts/render-src.aln cold render, byte parity, incremental skip, racy-git same-second same-size edit, and pruning.
+(def- test-render-src ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/scripts/render-src.aln"))
+         (rbin (cat root "/build/alien-render"))
+         (mini (cat work "/mini_render"))
+         (out-dir (cat mini "/out"))
+         (stamp-dir (cat mini "/stamps"))
+         (_d0 (sys-mkdir mini))
+         (_d1 (sys-mkdir (cat mini "/src")))
+         (_d2 (sys-mkdir (cat mini "/lib")))
+         (_w1 (write-file (cat mini "/src/xa_demo.aln") "(def xa-demo (x) (+ x 10))\n"))
+         (_w2 (write-file (cat mini "/lib/util.aln") "(def util-id (x) x)\n"))
+         ;; Cold render of 2 sources x 2 langs (py, go).
+         (r-cold
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
+             (list mini runner script rbin out-dir stamp-dir)))
+         (_1 (r13-assert (and (fx= (nth 0 r-cold) 0)
+                              (r13-contains (nth 1 r-cold) "updated=2 skipped=0 total=2 (2 langs)"))
+               "render-src cold render"
+               (cat (nth 1 r-cold) (nth 2 r-cold))))
+         ;; Byte parity with direct alien-render output.
+         (r-ref (r13-exec (list rbin "--lang" "py" "--file" (cat mini "/src/xa_demo.aln"))))
+         (got-py (read-file (cat out-dir "/py/src/xa_demo.py")))
+         (_2 (r13-assert (and (fx= (nth 0 r-ref) 0) (equal got-py (nth 1 r-ref)))
+               "render-src py output byte-identical to alien-render"
+               "output mismatch"))
+         ;; Incremental skip run.
+         (r-inc
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
+             (list mini runner script rbin out-dir stamp-dir)))
+         (_3 (r13-assert (and (fx= (nth 0 r-inc) 0)
+                              (r13-contains (nth 1 r-inc) "updated=0 skipped=2 total=2 (2 langs)"))
+               "render-src incremental skip"
+               (cat (nth 1 r-inc) (nth 2 r-inc))))
+         ;; Racy-git check: same-second, exact-same-length edit (27 bytes -> 27 bytes) MUST trigger re-render!
+         (_w1b (write-file (cat mini "/src/xa_demo.aln") "(def xa-demo (x) (+ x 99))\n"))
+         (r-racy
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
+             (list mini runner script rbin out-dir stamp-dir)))
+         (got-py2 (read-file (cat out-dir "/py/src/xa_demo.py")))
+         (_4 (r13-assert (and (fx= (nth 0 r-racy) 0)
+                              (r13-contains (nth 1 r-racy) "updated=1 skipped=1 total=2 (2 langs)")
+                              (r13-contains got-py2 "99"))
+               "render-src racy same-second same-size edit detected"
+               (cat (nth 1 r-racy) (nth 2 r-racy) " py=" got-py2)))
+         ;; Prune stale rendered output and stamp after deleting lib/util.aln.
+         (_del (sys-unlink (cat mini "/lib/util.aln")))
+         (r-prune
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py go' -j 2"
+             (list mini runner script rbin out-dir stamp-dir)))
+         (_5 (r13-assert (and (fx= (nth 0 r-prune) 0)
+                              (null (sys-lstat (cat out-dir "/py/lib/util.py")))
+                              (null (sys-lstat (cat out-dir "/go/lib/util.go")))
+                              (null (sys-lstat (cat stamp-dir "/lib__util.aln.sha256"))))
+               "render-src prunes deleted source outputs and stamps"
+               (cat (nth 1 r-prune) (nth 2 r-prune))))
+         ;; Finding 1 regression: mid-render same-second same-size source edit crossing into T+1 must NOT cache stale digest.
+         (racy-dir (cat work "/racy_render"))
+         (racy-out (cat racy-dir "/out"))
+         (racy-st (cat racy-dir "/stamps"))
+         (racy-flag (cat racy-dir "/mutated_once"))
+         (racy-wrap (cat racy-dir "/wrap_render.sh"))
+         (_rd0 (sys-mkdir racy-dir))
+         (_rd1 (sys-mkdir (cat racy-dir "/src")))
+         (_rw1 (write-file (cat racy-dir "/src/xa_race.aln") "(def xa-race (x) (+ x 11))\n"))
+         (_rw2 (write-file racy-wrap
+                 (cat "#!/usr/bin/env bash\n"
+                      "set -eu\n"
+                      "\"$REAL_RENDER\" \"$@\"\n"
+                      "if [ ! -e \"$RACY_FLAG\" ]; then\n"
+                      "  : > \"$RACY_FLAG\"\n"
+                      "  mt=$(stat -c %Y -- \"$RACY_SRC\")\n"
+                      "  printf '(def xa-race (x) (+ x 88))\\n' > \"$RACY_SRC\"\n"
+                      "  touch -d \"@${mt}\" -- \"$RACY_SRC\"\n"
+                      "  while [ \"$(date +%s)\" -le \"$mt\" ]; do sleep 0.05; done\n"
+                      "fi\n")))
+         (_rch (r13-exec (list "chmod" "755" racy-wrap)))
+         (r-race1
+           (r13-sh
+             (cat "cd \"$1\" && REAL_RENDER=\"$4\" RACY_FLAG=\"$7\" RACY_SRC=\"$1/src/xa_race.aln\" "
+                  "\"$2\" \"$3\" --render-bin \"$8\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1")
+             (list racy-dir runner script rbin racy-out racy-st racy-flag racy-wrap)))
+         (_6 (r13-assert (and (fx= (nth 0 r-race1) 0)
+                              (r13-contains (nth 1 r-race1) "updated=1 skipped=0 total=1 (1 lang)"))
+               "render-src racy mid-render first pass"
+               (cat (nth 1 r-race1) (nth 2 r-race1))))
+         (r-race2
+           (r13-sh
+             (cat "cd \"$1\" && REAL_RENDER=\"$4\" RACY_FLAG=\"$7\" RACY_SRC=\"$1/src/xa_race.aln\" "
+                  "\"$2\" \"$3\" --render-bin \"$8\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1")
+             (list racy-dir runner script rbin racy-out racy-st racy-flag racy-wrap)))
+         (got-race-py (read-file (cat racy-out "/py/src/xa_race.py")))
+         (_7 (r13-assert (and (fx= (nth 0 r-race2) 0)
+                              (r13-contains (nth 1 r-race2) "updated=1 skipped=0 total=1 (1 lang)")
+                              (r13-contains got-race-py "88"))
+               "render-src mid-render cross-second same-size mutation is not skipped by stale cache"
+               (cat (nth 1 r-race2) (nth 2 r-race2) " py=" got-race-py)))
+         ;; Finding 3 regression: --render-bin inside a path with spaces + non-executable refusal.
+         (sp-dir (cat work "/bin with space"))
+         (sp-bin (cat sp-dir "/alien-render"))
+         (_sd0 (sys-mkdir sp-dir))
+         (_scp (r13-exec (list "cp" rbin sp-bin)))
+         (_sch1 (r13-exec (list "chmod" "755" sp-bin)))
+         (r-sp-ok
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1"
+             (list mini runner script sp-bin out-dir stamp-dir)))
+         (_8 (r13-assert (fx= (nth 0 r-sp-ok) 0)
+               "render-src accepts executable --render-bin in spaced directory"
+               (cat (nth 1 r-sp-ok) (nth 2 r-sp-ok))))
+         (_sch2 (r13-exec (list "chmod" "644" sp-bin)))
+         (r-sp-no
+           (r13-sh "cd \"$1\" && \"$2\" \"$3\" --render-bin \"$4\" --out-dir \"$5\" --stamp-dir \"$6\" --langs 'py' -j 1"
+             (list mini runner script sp-bin out-dir stamp-dir)))
+         (_9 (r13-assert (and (fx= (nth 0 r-sp-no) 1)
+                              (r13-contains (nth 2 r-sp-no) "not executable"))
+               "render-src rejects non-executable --render-bin in spaced directory"
+               (cat (nth 1 r-sp-no) (nth 2 r-sp-no)))))
+    t))
+
+;; Verify tests/ml/run_ml_tests.aln CLI help, fail-closed invalid ALIEN_BIN, and xa-cli-main wiring for m8_llama.
+(def- test-ml-runner ((root str)) -> bool (!fs-ro !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (ml-run (cat root "/tests/ml/run_ml_tests.aln"))
+         (r-help (r13-exec (list runner ml-run "--help")))
+         (_1 (r13-assert (and (fx= (nth 0 r-help) 0)
+                              (r13-contains (nth 1 r-help) "m8_llama"))
+               "run_ml_tests --help lists m8_llama"
+               (cat (nth 1 r-help) (nth 2 r-help))))
+         (r-bad (r13-sh "ALIEN_BIN=/nonexistent/alien_r13 \"$1\" \"$2\" m8_llama" (list runner ml-run)))
+         (_2 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains (nth 2 r-bad) "alien binary not found"))
+               "run_ml_tests fails closed on invalid ALIEN_BIN"
+               (cat (nth 1 r-bad) (nth 2 r-bad))))
+         (src (read-file ml-run))
+         (_3 (r13-assert (and (r13-contains src "\"m8_llama_test\"")
+                              (r13-contains src "\"xa-cli-main\""))
+               "run_ml_tests invokes m8_llama_test via xa-cli-main"
+               "missing xa-cli-main entry")))
+    t))
+
+;; Run all R13 script, setup-deps, and ML-runner regression checks inside a private scratch dir and return marker.
+(def main () -> str (!io !fs !exec !try)
+  (let* ((root (sys-getcwd))
+         (mk (r13-exec (list "mktemp" "-d" "/tmp/neon_r13_scripts.XXXXXXXX")))
+         (_m0 (r13-assert (fx= (nth 0 mk) 0) "mktemp scratch" (nth 2 mk)))
+         (work (r13-rstrip-nl (nth 1 mk)))
+         (tr (xa-try
+               (lambda ()
+                 (test-setup-deps root work)
+                 (test-sync-doc-links root work)
+                 (test-update-bench-docs root work)
+                 (test-render-src root work)
+                 (test-ml-runner root)
+                 "NEON_R13_SCRIPTS_OK")))
+         (_rm (r13-exec (list "rm" "-rf" "--" work))))
+    (if (eq (at tr 0) 'ok)
+      (at tr 1)
+      (error (str (at tr 1))))))

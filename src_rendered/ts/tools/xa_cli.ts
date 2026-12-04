@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 488 fns, 0 structs | 177 effectful]
-// effects: sys-exec=61, io=3
+// [Alien pure view (ts) | 517 fns, 0 structs | 199 effectful]
+// effects: sys-exec=62, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -958,10 +958,18 @@ export function xacAbsPathP(p: unknown): boolean {
   return (al_bool((!(p === null))) && (al_bool((al_len(p) > 0n)) && al_bool((al_at(p, 0n) === 47n))));
 }
 
-/** Check via a single sys-stat that a path exists, is a regular file (S_IFREG), and has an execute bit. */
-/** @caps (!fs-ro !try) */
-export function xacRegularExecP(path: string): boolean {
-  const st = xacTryStat(path);
+/** Check via a precomputed sys-stat tuple whether a path is a regular file (S_IFREG). */
+// local
+function xacStatRegularP(st: unknown): boolean {
+  return (
+    al_bool((!(st === null))) &&
+    (al_bool((!(al_truthy(nth(3n, st))))) && al_bool(((nth(2n, st) & 61440n) === 32768n)))
+  );
+}
+
+/** Check via a precomputed sys-stat tuple whether a path is an executable regular file (S_IFREG + x-bit). */
+// local
+function xacStatRegularExecP(st: unknown): boolean {
   return (
     (!(st === null))
       ? (
@@ -976,15 +984,41 @@ export function xacRegularExecP(path: string): boolean {
   );
 }
 
+/** Check via a single sys-stat that a path exists, is a regular file (S_IFREG), and has an execute bit. */
+/** @caps (!fs-ro !try) */
+export function xacRegularExecP(path: string): boolean {
+  return xacStatRegularExecP(xacTryStat(path));
+}
+
+/** Return (path . stat-tuple) for the first absolute, regular, executable path from a candidate list, or nil. */
+// local
+/** @caps (!fs-ro !try) */
+function xacProbeExecSt(paths: XacStrList): unknown {
+  if ((paths === null)) {
+    return null;
+  } else {
+    const p = head(paths);
+    if (al_truthy(xacAbsPathP(p))) {
+      const st = xacTryStat(p);
+      if (al_truthy(xacStatRegularExecP(st))) {
+        return cons(p, st);
+      } else {
+        return xacProbeExecSt(tail(paths));
+      }
+    } else {
+      return xacProbeExecSt(tail(paths));
+    }
+  }
+}
+
 /** Return the first absolute, regular, executable path from a candidate list. */
 /** @caps (!fs-ro !try) */
 export function xacProbeExec(paths: XacStrList): unknown {
-  if ((paths === null)) {
+  const hit = xacProbeExecSt(paths);
+  if ((hit === null)) {
     return null;
-  } else if ((al_truthy(xacAbsPathP(head(paths))) && al_truthy(xacRegularExecP(head(paths))))) {
-    return head(paths);
   } else {
-    return xacProbeExec(tail(paths));
+    return head(hit);
   }
 }
 
@@ -1219,15 +1253,33 @@ export function xacJoinAll(dir: string, names: XacStrList): XacStrList {
 /**
  * The real executable (kernel view, symlinks resolved) is always consulted first;
  * argv0 is only a fallback when /proc is unavailable.  Never trust a dir next to a symlink.
+ * Returns (path . stat-tuple-or-nil), or nil if no tool is found.
  */
+// local
 /** @caps (!fs-ro !exec !try) */
-export function xacFindTool(argv0: string, names: XacStrList): unknown {
+function xacFindToolSt(argv0: string, names: XacStrList): unknown {
   const d = xacRealSelfDir(argv0);
-  const hit = xacProbeExec(xacJoinAll(d, names));
+  const hit = xacProbeExecSt(xacJoinAll(d, names));
   if ((!(hit === null))) {
     return hit;
   } else {
-    return xacWhichFirst(names);
+    const w = xacWhichFirst(names);
+    if ((w === null)) {
+      return null;
+    } else {
+      return cons(w, null);
+    }
+  }
+}
+
+/** Resolve a sibling tool next to the running binary or via trusted PATH lookup. */
+/** @caps (!fs-ro !exec !try) */
+export function xacFindTool(argv0: string, names: XacStrList): unknown {
+  const hit = xacFindToolSt(argv0, names);
+  if ((hit === null)) {
+    return null;
+  } else {
+    return head(hit);
   }
 }
 
@@ -1246,23 +1298,38 @@ export function xacWhichFirst(names: XacStrList): unknown {
   }
 }
 
-/** Create a mode-0700 private temporary directory under $TMPDIR or /tmp. */
-/** @caps !exec */
+/** Read $TMPDIR without forking via /proc/self/environ, defaulting to /tmp when unset or empty. */
+// local
+/** @caps (!fs-ro !exec !try) */
+function xacTmpBase(): string {
+  const td = xacGetenv("TMPDIR");
+  if ((stringp(td) && (al_len(td) > 0n))) {
+    return td;
+  } else {
+    return "/tmp";
+  }
+}
+
+/** Create a mode-0700 private temporary directory under $TMPDIR or /tmp using a single mktemp exec when possible. */
+/** @caps (!fs-ro !exec !try) */
 export function xacMktempDir(pfx: string): XacResult<string> {
-  const ex = sysExec(
-    [
-      "/bin/sh",
-      "-c",
-      "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf %s \"$d\"",
-      "_",
-      pfx
-    ],
-    ""
-  );
+  const template = xacPathJoin(xacTmpBase(), (pfx + ".XXXXXX"));
+  const ex = sysExec(["mktemp", "-d", "--", template], "");
   const rc = nth(0n, ex);
   const out = xacTrim(nth(1n, ex));
   if (((rc === 0n) && (al_len(out) > 0n))) {
-    return cons(true, out);
+    const st = xacTryLstat(out);
+    if (((!(st === null)) && ((nth(2n, st) & 4095n) === 448n))) {
+      return cons(true, out);
+    } else {
+      const ch = sysExec(["chmod", "00700", "--", out], "");
+      if ((nth(0n, ch) === 0n)) {
+        return cons(true, out);
+      } else {
+        xacRmTempDir(out);
+        return cons(null, "failed to create private temporary directory");
+      }
+    }
   } else {
     return cons(null, "failed to create private temporary directory");
   }
@@ -1276,6 +1343,201 @@ export function xacRmTempDir(dir: unknown): unknown {
     return null;
   } else {
     return null;
+  }
+}
+
+/** Return true when every byte of s is an ASCII hex digit or '-'. */
+// local
+function xacUuidCharsP(s: string, i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const c = al_at(s, i);
+    if ((((c >= 48n) && (c <= 57n)) ||
+      ((c >= 97n) && (c <= 102n)) ||
+      ((c >= 65n) && (c <= 70n)) ||
+      (c === 45n))) {
+      return xacUuidCharsP(s, al_wrap((i + 1n)), n);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Read a 36-byte kernel CSPRNG UUID from /proc/sys/kernel/random/uuid without forking, or nil if unavailable. */
+// local
+/** @caps (!fs-ro !try) */
+function xacReadProcUuid(): unknown {
+  const r = xaTry(
+    (() => {
+      return readFile("/proc/sys/kernel/random/uuid");
+    })
+  );
+  if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
+    return null;
+  } else {
+    const s = xacTrim(al_at(r, 1n));
+    const n = al_len(s);
+    if (((n >= 36n) && (n <= 64n) && al_truthy(xacUuidCharsP(s, 0n, n)))) {
+      return s;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Parse effective UID from /proc/self/status without forking, returning true only when proven non-root. */
+// local
+/** @caps (!fs-ro !try) */
+function xacProcEuidNonzeroP(): boolean {
+  const r = xaTry(
+    (() => {
+      return readFile("/proc/self/status");
+    })
+  );
+  if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
+    return null;
+  } else {
+    const txt = al_at(r, 1n);
+    const n = al_len(txt);
+    const pos = stringFind(txt, "\nUid:\t", 0n);
+    if ((pos < 0n)) {
+      return null;
+    } else {
+      const p0 = al_wrap((pos + 6n));
+      const t1 = bytesFindByte(txt, p0, 9n);
+      if (((t1 < 0n) || (al_wrap((t1 + 1n)) >= n))) {
+        return null;
+      } else {
+        const p1 = al_wrap((t1 + 1n));
+        const t2 = bytesFindByte(txt, p1, 9n);
+        const euid = ((t2 > p1) ? al_sub(txt, p1, t2) : "");
+        return (
+          (al_len(euid) > 0n)
+            ? (al_truthy(xacAllDigitsP(euid)) ? al_bool((!(al_equal(euid, "0")))) : null)
+            : null
+        );
+      }
+    }
+  }
+}
+
+/** Check whether Linux kernel fs.protected_symlinks is enabled ("1") via /proc without forking. */
+// local
+/** @caps (!fs-ro !try) */
+function xacProtectedSymlinksP(): boolean {
+  const r = xaTry(
+    (() => {
+      return readFile("/proc/sys/fs/protected_symlinks");
+    })
+  );
+  return (al_eq(al_at(r, 0n), sym("ok")) && al_equal(xacTrim(al_at(r, 1n)), "1"));
+}
+
+/**
+ * Verify dir is safe for a pre-created mode-0600 CSPRNG staging file without a staging subdirectory:
+ * standard root-owned sticky temp dirs (/tmp, /var/tmp, /dev/shm) verified via lstat (non-symlink + sticky bit)
+ * under a non-root EUID with kernel protected_symlinks enabled, or a non-group/world-writable dir under a non-root EUID.
+ */
+// local
+/** @caps (!fs-ro !try) */
+function xacStagingDirSafeForFileP(dir: string): boolean {
+  if ((al_equal(dir, "/tmp") || al_equal(dir, "/var/tmp") || al_equal(dir, "/dev/shm"))) {
+    const st = xacTryLstat(dir);
+    return (
+      (!(st === null))
+        ? (
+          (!(nth(3n, st) === null))
+            ? (() => {
+              const mode = nth(2n, st);
+              return (
+                ((mode & 61440n) === 16384n)
+                  ? (
+                    (!((mode & 512n) === 0n))
+                      ? (al_truthy(xacProcEuidNonzeroP()) ? xacProtectedSymlinksP() : null)
+                      : null
+                  )
+                  : null
+              );
+            })()
+            : null
+        )
+        : null
+    );
+  } else {
+    const st = xacTryStat(dir);
+    return (
+      (!(st === null))
+        ? (
+          (!(nth(3n, st) === null))
+            ? (() => {
+              const mode = nth(2n, st);
+              return (((mode & 61440n) === 16384n) ? (((mode & 18n) === 0n) ? xacProcEuidNonzeroP() : null) : null);
+            })()
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * Pre-create a private mode-0600 staging file in dir using 122-bit kernel CSPRNG entropy before spawning the compiler.
+ * Returns ('file . path) on success, or nil to fall back to mktemp -d staging (unlinking any partial file created on failure).
+ */
+// local
+/** @caps (!fs !try) */
+function xacAllocStagingFile(dir: string): unknown {
+  if (((al_len(dir) === 0n) || (!al_truthy(xacStagingDirSafeForFileP(dir))))) {
+    return null;
+  } else {
+    const uuid = xacReadProcUuid();
+    if ((uuid === null)) {
+      return null;
+    } else {
+      const path = xacPathJoin(dir, (".alien-build." + uuid));
+      if ((!(xacTryLstat(path) === null))) {
+        return null;
+      } else {
+        const w = xaTry(
+          (() => {
+            return bytesWriteFile("", path, 384n);
+          })
+        );
+        if ((!(al_eq(al_at(w, 0n), sym("ok"))))) {
+          const stFail = xacTryLstat(path);
+          if (((!(stFail === null)) && (nth(3n, stFail) === null) && ((nth(2n, stFail) & 61440n) === 32768n))) {
+            const _ = xaTry(
+              (() => {
+                return sysUnlink(path);
+              })
+            );
+            return null;
+          } else {
+            return null;
+          }
+        } else {
+          const st = xacTryLstat(path);
+          if (((!(st === null)) &&
+            (nth(3n, st) === null) &&
+            ((nth(2n, st) & 61440n) === 32768n) &&
+            (nth(0n, st) === 0n) &&
+            ((nth(2n, st) & 511n) === 384n))) {
+            return cons(sym("file"), path);
+          } else {
+            if (((!(st === null)) && (nth(3n, st) === null) && ((nth(2n, st) & 61440n) === 32768n))) {
+              const _ = xaTry(
+                (() => {
+                  return sysUnlink(path);
+                })
+              );
+              null;
+            }
+            return null;
+          }
+        }
+      }
+    }
   }
 }
 
@@ -1334,27 +1596,42 @@ export function xacResolveTool(opts: XacOpts, key: string, selfDir: string, name
   }
 }
 
-/** Resolve the native Alien compiler binary (alien-compiler or xa_stage2) from --compiler, sibling dir, or PATH. */
+/** Resolve the native Alien compiler binary along with its cached stat tuple (when probed), avoiding redundant stats. */
+// local
 /** @caps (!fs-ro !exec !try) */
-export function xacResolveCompiler(opts: XacOpts, selfDir: string): XacResult<string> {
+function xacResolveCompilerSt(opts: XacOpts, selfDir: string): XacResult<unknown> {
   const explicit = xacExplicitPath(opts.get("compiler"));
   if ((!(explicit === null))) {
     if ((al_len(explicit) === 0n)) {
       return cons(null, "compiler binary path cannot be empty");
-    } else if ((!al_truthy(xacRegularFileP(explicit)))) {
-      return cons(null, ("compiler binary not found: " + explicit));
-    } else if ((!(al_truthy(xacExecutableP(explicit)) && al_truthy(xacExecOkP(explicit))))) {
-      return cons(null, ("compiler binary is not executable: " + explicit));
     } else {
-      return cons(true, explicit);
+      const st = xacTryStat(explicit);
+      if ((!al_truthy(xacStatRegularP(st)))) {
+        return cons(null, ("compiler binary not found: " + explicit));
+      } else if ((!(al_truthy(xacStatRegularExecP(st)) && al_truthy(xacExecOkP(explicit))))) {
+        return cons(null, ("compiler binary is not executable: " + explicit));
+      } else {
+        return cons(true, cons(explicit, st));
+      }
     }
   } else {
-    const hit = xacFindTool(selfDir, ["alien-compiler", "xa_stage2"]);
+    const hit = xacFindToolSt(selfDir, ["alien-compiler", "xa_stage2"]);
     if ((!(hit === null))) {
       return cons(true, hit);
     } else {
       return cons(null, "no native compiler found (pass --compiler <path> or run 'make all')");
     }
+  }
+}
+
+/** Resolve the native Alien compiler binary (alien-compiler or xa_stage2) from --compiler, sibling dir, or PATH. */
+/** @caps (!fs-ro !exec !try) */
+export function xacResolveCompiler(opts: XacOpts, selfDir: string): XacResult<string> {
+  const r = xacResolveCompilerSt(opts, selfDir);
+  if (al_truthy(head(r))) {
+    return cons(true, head(tail(r)));
+  } else {
+    return r;
   }
 }
 
@@ -3702,22 +3979,30 @@ export function xacInputFlags(opts: XacOpts): XacStrList {
   }
 }
 
-/** Print the human-readable build summary line with output size, backend/target, and elapsed ms. */
+/** Print the human-readable build summary line using a precomputed byte size when >= 0 to avoid re-statting output. */
+// local
 /** @caps (!io !fs-ro !try) */
-export function xacBuildSummary(opts: XacOpts, binPath: string, backend: string, t0: bigint): unknown {
+function xacBuildSummarySized(opts: XacOpts, binPath: string, backend: string, t0: bigint, knownSz: bigint): unknown {
   const t1 = sysTimeNs();
-  const sz = xacFileSize(binPath);
+  const sz = ((knownSz >= 0n) ? knownSz : xacFileSize(binPath));
   const ms = xacFormatMs((t1 - t0));
   const desc = (al_truthy(xacNonX64TargetP(opts)) ? ("target=" + opts.get("target")) : ("backend=" + backend));
   return print(("Built " + binPath + " (" + String(sz) + " B, " + desc + ") in " + ms + " ms"));
 }
 
-/** Emit compile-stage success output as single-line JSON or stderr diagnostics plus a build summary. */
+/** Print the human-readable build summary line with output size, backend/target, and elapsed ms. */
+/** @caps (!io !fs-ro !try) */
+export function xacBuildSummary(opts: XacOpts, binPath: string, backend: string, t0: bigint): unknown {
+  return xacBuildSummarySized(opts, binPath, backend, t0, -1n);
+}
+
+/** Emit compile-stage success output as single-line JSON or stderr diagnostics plus build summary, reusing known-sz when >= 0. */
+// local
 /** @caps (!io !fs !try) */
-export function xacEmitBuildOk(opts: XacOpts, binPath: string, backend: string, err: string, t0: bigint): unknown {
+function xacEmitBuildOkSized(opts: XacOpts, binPath: string, backend: string, err: string, t0: bigint, knownSz: bigint): unknown {
   if (al_truthy(opts.get("json"))) {
     const t1 = sysTimeNs();
-    const sz = xacFileSize(binPath);
+    const sz = ((knownSz >= 0n) ? knownSz : xacFileSize(binPath));
     const ms = xacFormatMs((t1 - t0));
     const tgtJson = (al_truthy(xacNonX64TargetP(opts)) ? (",\"target\":" + xacJsonStr(opts.get("target"))) : "");
     return print(
@@ -3738,18 +4023,24 @@ export function xacEmitBuildOk(opts: XacOpts, binPath: string, backend: string, 
     );
   } else {
     xacWriteStderr(err);
-    return xacBuildSummary(opts, binPath, backend, t0);
+    return xacBuildSummarySized(opts, binPath, backend, t0, knownSz);
   }
 }
 
+/** Emit compile-stage success output as single-line JSON or stderr diagnostics plus a build summary. */
+/** @caps (!io !fs !try) */
+export function xacEmitBuildOk(opts: XacOpts, binPath: string, backend: string, err: string, t0: bigint): unknown {
+  return xacEmitBuildOkSized(opts, binPath, backend, err, t0, -1n);
+}
+
 /** Build next to the destination so publication is a same-filesystem rename. */
-/** @caps !exec */
+/** @caps (!fs-ro !exec !try) */
 export function xacBuildStagingDir(destination: unknown): XacResult<string> {
   if ((destination === null)) {
     return xacMktempDir("xa_cli_bin");
   } else {
     const template = xacPathJoin(xacDirname(destination), ".alien-build.XXXXXX");
-    const ex = sysExec(["/usr/bin/mktemp", "-d", "--", template], "");
+    const ex = sysExec(["mktemp", "-d", "--", template], "");
     const out = head(tail(ex));
     if (((head(ex) === 0n) && (al_len(out) > 1n))) {
       return cons(true, al_sub(out, 0n, al_wrap((al_len(out) - 1n))));
@@ -3759,18 +4050,25 @@ export function xacBuildStagingDir(destination: unknown): XacResult<string> {
   }
 }
 
-/** Atomically rename a staged binary into the requested --bin destination and emit build success output. */
+/** Atomically rename a staged binary into the requested --bin destination and emit build success output with known byte size. */
+// local
 /** @caps (!io !fs !try) */
-export function xacFinishBuild(opts: XacOpts, staged: string, backend: string, err: string, t0: bigint, emitOk: boolean): bigint {
+function xacFinishBuildSized(opts: XacOpts, staged: string, backend: string, err: string, t0: bigint, emitOk: boolean, knownSz: bigint): bigint {
   const destination = opts.get("bin");
   if ((al_truthy(destination) && (!(al_truthy(sysRename(staged, destination)))))) {
     return xacErrOpts(opts, "compile", ("could not publish output: " + destination), 1n, t0);
   } else {
     if (al_truthy(emitOk)) {
-      xacEmitBuildOk(opts, (al_truthy(destination) ? destination : staged), backend, err, t0);
+      xacEmitBuildOkSized(opts, (al_truthy(destination) ? destination : staged), backend, err, t0, knownSz);
     }
     return 0n;
   }
+}
+
+/** Atomically rename a staged binary into the requested --bin destination and emit build success output. */
+/** @caps (!io !fs !try) */
+export function xacFinishBuild(opts: XacOpts, staged: string, backend: string, err: string, t0: bigint, emitOk: boolean): bigint {
+  return xacFinishBuildSized(opts, staged, backend, err, t0, emitOk, -1n);
 }
 
 /** Report a compile-stage failure via structured JSON or forwarded child stdout/stderr. */
@@ -3922,7 +4220,7 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
   }
 }
 
-/** Invoke ELF compilation, verify the staged output file exists, and publish it under the reported backend label. */
+/** Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size. */
 /** @caps (!io !fs !exec !try) */
 export function xacBuildElfAs(opts: XacOpts, compiler: string, binPath: string, bname: string, t0: bigint, emitOk: boolean): bigint {
   const ex = xacRunElfCompile(opts, compiler, binPath);
@@ -3931,15 +4229,21 @@ export function xacBuildElfAs(opts: XacOpts, compiler: string, binPath: string, 
   const err = nth(2n, ex);
   if ((!(rc === 0n))) {
     return xacEmitBuildFail(opts, out, err, rc, "compiler failed", t0);
-  } else if ((!al_truthy(xacRegularFileP(binPath)))) {
-    if (al_truthy(opts.get("json"))) {
-      return xacEmitJsonErr("compile", xacPickErrMsg(out, err, "compiler produced no output"), 1n, t0);
-    } else {
-      xacForwardIo(out, err);
-      return xacErr("compiler produced no output");
-    }
   } else {
-    return xacFinishBuild(opts, binPath, bname, err, t0, emitOk);
+    const st = xacTryLstat(binPath);
+    if (((st === null) ||
+      al_truthy(nth(3n, st)) ||
+      (!((nth(2n, st) & 61440n) === 32768n)) ||
+      (nth(0n, st) <= 0n))) {
+      if (al_truthy(opts.get("json"))) {
+        return xacEmitJsonErr("compile", xacPickErrMsg(out, err, "compiler produced no output"), 1n, t0);
+      } else {
+        xacForwardIo(out, err);
+        return xacErr("compiler produced no output");
+      }
+    } else {
+      return xacFinishBuildSized(opts, binPath, bname, err, t0, emitOk, nth(0n, st));
+    }
   }
 }
 
@@ -4345,6 +4649,37 @@ export function xacDoCompileObj(opts: XacOpts, compiler: string, t0: bigint): bi
   })());
 }
 
+/** Allocate staging for a build: returns (cons t (vec tmp-dir staged-file)) or (cons nil err). */
+// local
+/** @caps (!fs !exec !try) */
+function xacAllocBuildStage(opts: XacOpts, destination: unknown, xaoDestination: unknown): XacResult<unknown> {
+  if (al_truthy(xaoDestination)) {
+    return cons(true, [null, null]);
+  } else if (((!(destination === null)) &&
+    (opts.get("xao-cache") === null) &&
+    (!al_truthy(xacFastEligibleP(opts))))) {
+    const stageDir = xacDirname(destination);
+    const sf = xacAllocStagingFile(stageDir);
+    if ((pairp(sf) && al_eq(head(sf), sym("file")))) {
+      return cons(true, [null, tail(sf)]);
+    } else {
+      const dr = xacBuildStagingDir(destination);
+      if (al_truthy(head(dr))) {
+        return cons(true, [tail(dr), null]);
+      } else {
+        return dr;
+      }
+    }
+  } else {
+    const dr = xacBuildStagingDir(destination);
+    if (al_truthy(head(dr))) {
+      return cons(true, [tail(dr), null]);
+    } else {
+      return dr;
+    }
+  }
+}
+
 /** Stage and execute the selected build (object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it. */
 /** @caps (!io !fs !net !exec !try) */
 export function xacDoCompileWith(opts: XacOpts, compiler: string, selfDir: string, t0: bigint): bigint {
@@ -4353,8 +4688,14 @@ export function xacDoCompileWith(opts: XacOpts, compiler: string, selfDir: strin
   } else {
     const destination = opts.get("bin");
     const xaoDestination = (al_truthy(opts.get("xao-cache")) ? destination : null);
-    return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), (tmpDir((al_truthy(xaoDestination) ? cons(true, null) : xacBuildStagingDir(destination))))(), (() => {
-      const staged = (al_truthy(xaoDestination) ? xaoDestination : xacPathJoin(tmpDir, "out_bin"));
+    return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), (stage(xacAllocBuildStage(opts, destination, xaoDestination)))(), (() => {
+      const tmpDir = al_at(stage, 0n);
+      const stagedFile = al_at(stage, 1n);
+      const staged = (
+        al_truthy(xaoDestination)
+          ? xaoDestination
+          : (al_truthy(stagedFile) ? stagedFile : xacPathJoin(tmpDir, "out_bin"))
+      );
       const fastStaged = (al_truthy(tmpDir) ? xacPathJoin(tmpDir, "out_fast") : null);
       const willRun = (
         (!(opts.get("run") === null))
@@ -4374,7 +4715,16 @@ export function xacDoCompileWith(opts: XacOpts, compiler: string, selfDir: strin
           ? xacRunBuilt(opts, runPath, al_bool((destination === null)), usedBackend, t0)
           : brc
       );
-      xacRmTempDir(tmpDir);
+      if ((!(tmpDir === null))) {
+        xacRmTempDir(tmpDir);
+      } else if (((!(stagedFile === null)) && (!(brc === 0n)))) {
+        const _ = xaTry(
+          (() => {
+            return sysUnlink(stagedFile);
+          })
+        );
+        null;
+      }
       return rc;
     })());
   }
@@ -4792,8 +5142,9 @@ export function xacAcrSourceActorFreeP(path: string): boolean {
 }
 
 /** Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes. */
+// local
 /** @caps (!io !fs !net !exec !try) */
-export function xacDoCompileFile(opts: XacOpts, fileP: string, compiler: string, selfDir: string, t0: bigint): bigint {
+function xacDoCompileFileEx(opts: XacOpts, fileP: string, compiler: string, selfDir: string, t0: bigint, libOk: boolean): bigint {
   const acrFp = (
     al_truthy(opts.get("acr"))
       ? (
@@ -4824,7 +5175,7 @@ export function xacDoCompileFile(opts: XacOpts, fileP: string, compiler: string,
     if ((!(secErr === null))) {
       return xacErrOpts(effOpts, "compile", secErr, 1n, t0);
     } else {
-      const dres = xacResolveEntryDeps(effOpts, fileP);
+      const dres = xacResolveEntryDepsEx(effOpts, fileP, libOk);
       if (al_eq(head(dres), sym("err"))) {
         return xacErrOpts(effOpts, "compile", tail(dres), 1n, t0);
       } else if (al_eq(head(dres), sym("direct"))) {
@@ -4835,7 +5186,7 @@ export function xacDoCompileFile(opts: XacOpts, fileP: string, compiler: string,
       }
     }
   } else {
-    return xacLetTagged(e(xacErrOpts(effOpts, "compile", e, 1n, t0)), sym("bundled"), workPath, bpair, xacPrepareBundledFile(effOpts, fileP), (() => {
+    return xacLetTagged(e(xacErrOpts(effOpts, "compile", e, 1n, t0)), sym("bundled"), workPath, bpair, xacPrepareBundledFileEx(effOpts, fileP, libOk), (() => {
       const optsW = mapPut(effOpts, "file", workPath);
       if (al_truthy(optsW.get("opt"))) {
         return xacLetTagged(e(
@@ -4865,28 +5216,40 @@ export function xacDoCompileFile(opts: XacOpts, fileP: string, compiler: string,
   }
 }
 
+/** Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes. */
+/** @caps (!io !fs !net !exec !try) */
+export function xacDoCompileFile(opts: XacOpts, fileP: string, compiler: string, selfDir: string, t0: bigint): bigint {
+  return xacDoCompileFileEx(opts, fileP, compiler, selfDir, t0, null);
+}
+
+/** Compare precomputed stat tuples for output and input, falling back to realpath / test -ef only when size/mtime/mode match. */
+// local
+/** @caps (!fs-ro !exec !try) */
+function xacOutputAliasStsP(output: unknown, outSt: unknown, input: unknown, inSt: unknown): boolean {
+  if (((output === null) || (outSt === null) || (input === null) || (inSt === null))) {
+    return null;
+  } else if (((!(al_equal(nth(0n, outSt), nth(0n, inSt)))) ||
+    (!(al_equal(nth(1n, outSt), nth(1n, inSt)))) ||
+    (!(nth(2n, outSt) === nth(2n, inSt))))) {
+    return null;
+  } else {
+    const ro = xacRealpath(output);
+    const ri = xacRealpath(input);
+    if ((al_truthy(ro) && al_truthy(ri) && al_equal(ro, ri))) {
+      return true;
+    } else {
+      return al_bool((head(sysExec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", output, input], "")) === 0n));
+    }
+  }
+}
+
 /** Check whether output (with precomputed sys-stat tuple out-st) aliases input, falling back to shell test -ef only for distinct canonical paths sharing size/mtime/mode (hard links). */
 /** @caps (!fs-ro !exec !try) */
 export function xacOutputAliasStP(output: unknown, outSt: unknown, input: unknown): boolean {
   if (((output === null) || (outSt === null) || (input === null))) {
     return null;
   } else {
-    const inSt = xacTryStat(input);
-    if ((inSt === null)) {
-      return null;
-    } else if (((!(al_equal(nth(0n, outSt), nth(0n, inSt)))) ||
-      (!(al_equal(nth(1n, outSt), nth(1n, inSt)))) ||
-      (!(nth(2n, outSt) === nth(2n, inSt))))) {
-      return null;
-    } else {
-      const ro = xacRealpath(output);
-      const ri = xacRealpath(input);
-      if ((al_truthy(ro) && al_truthy(ri) && al_equal(ro, ri))) {
-        return true;
-      } else {
-        return al_bool((head(sysExec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", output, input], "")) === 0n));
-      }
-    }
+    return xacOutputAliasStsP(output, outSt, input, xacTryStat(input));
   }
 }
 
@@ -4923,9 +5286,10 @@ export function xacManifestOutputAliasLoop(text: string, pos: bigint, output: st
   }
 }
 
-/** Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member. */
+/** Check whether a proposed build output aliases the compiler, source, manifest, or manifest members, reusing cached stat tuples. */
+// local
 /** @caps (!exec !fs-ro !try) */
-export function xacBuildOutputAliasP(opts: XacOpts, output: unknown, compiler: string): boolean {
+function xacBuildOutputAliasWithStP(opts: XacOpts, output: unknown, compiler: string, compSt: unknown, fileSt: unknown): boolean {
   if ((output === null)) {
     return null;
   } else {
@@ -4934,10 +5298,15 @@ export function xacBuildOutputAliasP(opts: XacOpts, output: unknown, compiler: s
       return null;
     } else {
       const manifest = opts.get("manifest");
+      const fileP = opts.get("file");
       return al_or(
-        xacOutputAliasStP(output, outSt, compiler),
+        (
+          (compSt === null)
+            ? xacOutputAliasStP(output, outSt, compiler)
+            : xacOutputAliasStsP(output, outSt, compiler, compSt)
+        ),
         () => al_or(
-          xacOutputAliasStP(output, outSt, opts.get("file")),
+          ((fileP === null) ? null : ((fileSt === null) ? xacOutputAliasStP(output, outSt, fileP) : xacOutputAliasStsP(output, outSt, fileP, fileSt))),
           () => al_or(
             xacOutputAliasStP(output, outSt, manifest),
             () => (
@@ -4950,6 +5319,12 @@ export function xacBuildOutputAliasP(opts: XacOpts, output: unknown, compiler: s
       );
     }
   }
+}
+
+/** Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member. */
+/** @caps (!exec !fs-ro !try) */
+export function xacBuildOutputAliasP(opts: XacOpts, output: unknown, compiler: string): boolean {
+  return xacBuildOutputAliasWithStP(opts, output, compiler, null, null);
 }
 
 /**
@@ -5190,19 +5565,18 @@ export function xacValidateObjOutputs(opts: XacOpts, compiler: string): unknown 
   }
 }
 
-/**
- * Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, --run shadowing and output
- * aliasing before building.
- */
+/** Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file. */
+// local
 /** @caps (!io !fs !net !exec !try) */
-export function xacDoCompile(opts: XacOpts, selfDir: string, t0: bigint): bigint {
+function xacDoCompileSt(opts: XacOpts, selfDir: string, t0: bigint, cachedFileSt: unknown): bigint {
   const fileP = opts.get("file");
   const manP = opts.get("manifest");
+  const fileSt = ((fileP === null) ? null : (al_truthy(cachedFileSt) ? cachedFileSt : xacTryStat(fileP)));
   if ((al_truthy(opts.get("sandbox")) || al_truthy(opts.get("safe-jit")))) {
     return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1n, t0);
   } else if (((fileP === null) && (manP === null))) {
     return xacErrOpts(opts, "cli", "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>", 1n, t0);
-  } else if (((!(fileP === null)) && (!al_truthy(xacRegularFileP(fileP))))) {
+  } else if (((!(fileP === null)) && (!al_truthy(xacStatRegularP(fileSt))))) {
     return xacErrOpts(opts, "cli", ("input file not found: " + fileP), 1n, t0);
   } else if (((!(manP === null)) && (!al_truthy(xacRegularFileP(manP))))) {
     return xacErrOpts(opts, "cli", ("manifest file not found: " + manP), 1n, t0);
@@ -5217,15 +5591,17 @@ export function xacDoCompile(opts: XacOpts, selfDir: string, t0: bigint): bigint
       if ((!(libErr === null))) {
         return xacErrOpts(opts, "cli", libErr, 1n, t0);
       } else {
-        return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(), (() => {
+        return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), (compPair(xacResolveCompilerSt(opts, selfDir)))(), (() => {
+          const compiler = head(compPair);
+          const compSt = tail(compPair);
           const binary = opts.get("bin");
-          const objErr = xacValidateObjOutputs(opts, compiler);
+          const objErr = xacValidateObjOutputs(opts, head(compPair));
           if ((!(objErr === null))) {
             return xacErrOpts(opts, "compile", objErr, 1n, t0);
-          } else if (al_truthy(xacBuildOutputAliasP(opts, binary, compiler))) {
+          } else if (al_truthy(xacBuildOutputAliasWithStP(opts, binary, compiler, compSt, fileSt))) {
             return xacErrOpts(opts, "compile", "output aliases a compiler input", 1n, t0);
           } else if (al_truthy(fileP)) {
-            return xacDoCompileFile(opts, fileP, compiler, selfDir, t0);
+            return xacDoCompileFileEx(opts, fileP, compiler, selfDir, t0, true);
           } else {
             return xacDoCompileWith(opts, compiler, selfDir, t0);
           }
@@ -5233,6 +5609,12 @@ export function xacDoCompile(opts: XacOpts, selfDir: string, t0: bigint): bigint
       }
     }
   }
+}
+
+/** Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, --run shadowing and output aliasing before building. */
+/** @caps (!io !fs !net !exec !try) */
+export function xacDoCompile(opts: XacOpts, selfDir: string, t0: bigint): bigint {
+  return xacDoCompileSt(opts, selfDir, t0, null);
 }
 
 /** The limits are spliced unquoted into the daemon request: digits only, positive, no bignums. */
@@ -6190,6 +6572,54 @@ export function xacDoEmitAir(opts: XacOpts, selfDir: string, t0: bigint): bigint
   }
 }
 
+/** Return the smaller non-negative position of a and b, or -1 when both are negative. */
+// local
+function xacMinPos(a: bigint, b: bigint): bigint {
+  if (((a >= 0n) && (b >= 0n))) {
+    if ((a < b)) {
+      return a;
+    } else {
+      return b;
+    }
+  } else if ((a >= 0n)) {
+    return a;
+  } else {
+    return b;
+  }
+}
+
+/**
+ * Find earliest index >= start where s[st..st+5] matches ASCII case-insensitive "import",
+ * scanning on the rarer 'p'/'P' byte at offset +2 to minimize candidate probes.
+ */
+// local
+function xacFindImportCiFrom(s: string, i: bigint, last: bigint, pLo: bigint, pHi: bigint): bigint {
+  const p1 = (((pLo === -2n) || ((pLo >= 0n) && (pLo < i))) ? bytesFindByte(s, i, 112n) : pLo);
+  const p2 = (((pHi === -2n) || ((pHi >= 0n) && (pHi < i))) ? bytesFindByte(s, i, 80n) : pHi);
+  const hit = xacMinPos(p1, p2);
+  if (((hit < 0n) || (hit > last))) {
+    return -1n;
+  } else {
+    const st = al_wrap((hit - 2n));
+    if ((((bytesU32At(s, st) & 3755991007n) === 1330662729n) &&
+      ((bytesU32At(s, hit) & 3755991007n) === 1414680400n))) {
+      return st;
+    } else {
+      return xacFindImportCiFrom(s, al_wrap((hit + 1n)), last, p1, p2);
+    }
+  }
+}
+
+/** Return earliest index >= start where case-insensitive "import" occurs in s, or -1. */
+// local
+function xacFindImportPos(s: string, start: bigint, n: bigint): bigint {
+  if ((al_wrap((start + 6n)) > n)) {
+    return -1n;
+  } else {
+    return xacFindImportCiFrom(s, al_wrap((start + 2n)), al_wrap((n - 4n)), -2n, -2n);
+  }
+}
+
 /** Search only at a candidate i/I. Folding bit 5 matches ASCII case pairs without copying the source. */
 export function xacFindImportCase(s: string, i: bigint, last: bigint, lead: bigint): boolean {
   const p = bytesFindByte(s, i, lead);
@@ -6209,87 +6639,87 @@ export function xacFindImportCase(s: string, i: bigint, last: bigint, lead: bigi
   );
 }
 
-/** Advance past a double-quoted string literal body starting at i, returning the index after the closing quote or -1 on EOF. */
-export function xacSkipStrBody(s: string, i: bigint, n: bigint): bigint {
+/** Strictly O(n) string-body skipper retaining the next '"' position across non-quote escapes (\n, \\, etc.). */
+// local
+function xacSkipStrBodyQ(s: string, i: bigint, n: bigint, q: bigint): bigint {
   if ((i >= n)) {
     return -1n;
   } else {
-    const c = al_at(s, i);
-    if ((c === 34n)) {
-      return al_wrap((i + 1n));
-    } else if ((c === 92n)) {
-      if ((al_wrap((i + 1n)) >= n)) {
+    const q1 = (((q === -2n) || ((q >= 0n) && (q < i))) ? bytesFindByte(s, i, 34n) : q);
+    if ((q1 < 0n)) {
+      return -1n;
+    } else {
+      const bs = bytesFindByte(s, i, 92n);
+      if (((bs < 0n) || (bs > q1))) {
+        return al_wrap((q1 + 1n));
+      } else if ((al_wrap((bs + 1n)) >= n)) {
         return -1n;
       } else {
-        return xacSkipStrBody(s, al_wrap((i + 2n)), n);
+        return xacSkipStrBodyQ(s, al_wrap((bs + 2n)), n, q1);
       }
-    } else {
-      return xacSkipStrBody(s, al_wrap((i + 1n)), n);
     }
   }
 }
 
-/** Zero-allocation scan outside strings and ';' comments for '|', '\', or case-insensitive "import". */
-export function xacScanCodeImportLoop(s: string, i: bigint, n: bigint, last: bigint): boolean {
+/** Advance past a double-quoted string literal body starting at i in O(n) time, returning index after closing '"' or -1 on EOF. */
+export function xacSkipStrBody(s: string, i: bigint, n: bigint): bigint {
+  return xacSkipStrBodyQ(s, i, n, -2n);
+}
+
+/** Jump-scan outside strings and ';' comments for '|' or case-insensitive "import" using cached native byte-search cursors. */
+// local
+function xacScanCodeImportFast(s: string, i: bigint, n: bigint, nq: bigint, ns: bigint, nb: bigint, ni: bigint): boolean {
   if ((i >= n)) {
     return null;
   } else {
-    const c = al_at(s, i);
-    if ((c === 34n)) {
-      const nxt = xacSkipStrBody(s, al_wrap((i + 1n)), n);
-      if ((nxt < 0n)) {
-        return true;
-      } else {
-        return xacScanCodeImportLoop(s, nxt, n, last);
-      }
-    } else if ((c === 59n)) {
-      const nl = bytesFindByte(s, al_wrap((i + 1n)), 10n);
-      if ((nl < 0n)) {
-        return null;
-      } else {
-        return xacScanCodeImportLoop(s, al_wrap((nl + 1n)), n, last);
-      }
-    } else if (((c === 124n) || (c === 92n))) {
-      return true;
-    } else if ((((c === 105n) || (c === 73n)) &&
-      (i <= last) &&
-      ((bytesU32At(s, i) & 3755991007n) === 1330662729n) &&
-      ((bytesU32At(s, al_wrap((i + 2n))) & 3755991007n) === 1414680400n))) {
-      return true;
+    const b1 = (((nb === -2n) || ((nb >= 0n) && (nb < i))) ? bytesFindByte(s, i, 124n) : nb);
+    const i1 = (((ni === -2n) || ((ni >= 0n) && (ni < i))) ? xacFindImportPos(s, i, n) : ni);
+    const hit = xacMinPos(b1, i1);
+    if ((hit < 0n)) {
+      return null;
     } else {
-      return xacScanCodeImportLoop(s, al_wrap((i + 1n)), n, last);
+      const q1 = (((nq === -2n) || ((nq >= 0n) && (nq < i))) ? bytesFindByte(s, i, 34n) : nq);
+      const s1 = (((ns === -2n) || ((ns >= 0n) && (ns < i))) ? bytesFindByte(s, i, 59n) : ns);
+      const delim = xacMinPos(q1, s1);
+      if (((delim < 0n) || (hit < delim))) {
+        return true;
+      } else if ((delim === q1)) {
+        const nxt = xacSkipStrBody(s, al_wrap((delim + 1n)), n);
+        if ((nxt < 0n)) {
+          return true;
+        } else {
+          return xacScanCodeImportFast(s, nxt, n, -2n, s1, b1, i1);
+        }
+      } else {
+        const nl = bytesFindByte(s, al_wrap((delim + 1n)), 10n);
+        if ((nl < 0n)) {
+          return null;
+        } else {
+          return xacScanCodeImportFast(s, al_wrap((nl + 1n)), n, q1, -2n, b1, i1);
+        }
+      }
     }
   }
 }
 
-/** Return nil when no '|', '\', or case-insensitive "import" occurs outside strings and comments, skipping full AST parse. */
+/** Return nil when no '|' or case-insensitive "import" occurs outside strings and comments, skipping full AST parse. */
 export function xacSrcMayHaveImportCodeP(s: string): boolean {
   const n = al_len(s);
   const st = xacSkipShebang(s, n);
-  return xacScanCodeImportLoop(s, st, n, al_wrap((n - 6n)));
+  return xacScanCodeImportFast(s, st, n, -2n, -2n, -2n, -2n);
 }
 
 /** Preserve the conservative reader gate: import text anywhere, bars, or backslashes trigger the full parse. */
 export function xacMayHaveImportP(s: unknown): boolean {
   return (
-    (!(s === null))
-      ? (
-        (bytesFindByte(s, 0n, 124n) >= 0n)
-          ? true
-          : (
-            (bytesFindByte(s, 0n, 92n) >= 0n)
-              ? true
-              : (
-                (stringFind(s, "import", 0n) >= 0n)
-                  ? true
-                  : (() => {
-                    const last = al_wrap((al_len(s) - 6n));
-                    return al_or(xacFindImportCase(s, 0n, last, 73n), () => xacFindImportCase(s, 0n, last, 105n));
-                  })()
-              )
-          )
+    al_bool((!(s === null))) &&
+    (
+      al_bool((bytesFindByte(s, 0n, 124n) >= 0n)) ||
+      (
+        al_bool((bytesFindByte(s, 0n, 92n) >= 0n)) ||
+        al_bool((xacFindImportPos(s, 0n, al_len(s)) >= 0n))
       )
-      : null
+    )
   );
 }
 
@@ -6872,15 +7302,16 @@ export function xacModuleOutputAliasP(output: unknown, modules: readonly XacStrP
   }
 }
 
-/** Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing. */
+/** Resolve transitive external imports for an entry file, skipping --lib-dir re-validation when lib-ok is true. */
+// local
 /** @caps (!fs-ro !exec !try) */
-export function xacResolveEntryDeps(opts: XacOpts, entryPath: string): XacTagged<unknown> {
-  const libErr = xacValidateLibDir(opts);
+function xacResolveEntryDepsEx(opts: XacOpts, entryPath: string, libOk: boolean): XacTagged<unknown> {
+  const libErr = (al_truthy(libOk) ? null : xacValidateLibDir(opts));
   if ((!(libErr === null))) {
     return cons(sym("err"), libErr);
   } else {
     const src = readFile(entryPath);
-    if (((!al_truthy(xacMayHaveImportP(src))) || (!al_truthy(xacSrcMayHaveImportCodeP(src))))) {
+    if ((!al_truthy(xacSrcMayHaveImportCodeP(src)))) {
       return cons(sym("direct"), cons(entryPath, src));
     } else {
       return xacLetOkWith(e(cons(sym("err"), e)), (info(xacScanFileImports(entryPath, src)))(), (() => {
@@ -6906,6 +7337,12 @@ export function xacResolveEntryDeps(opts: XacOpts, entryPath: string): XacTagged
   }
 }
 
+/** Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing. */
+/** @caps (!fs-ro !exec !try) */
+export function xacResolveEntryDeps(opts: XacOpts, entryPath: string): XacTagged<unknown> {
+  return xacResolveEntryDepsEx(opts, entryPath, null);
+}
+
 /**
  * Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string,
  * stripping any byte-0 `#!` shebang from each file (replacing with LF so line 2 cannot become a shebang).
@@ -6925,29 +7362,113 @@ export function xacConcatPairContentsLoop(pairs: readonly XacStrPair[], acc: Xac
   }
 }
 
-/** Return the entry file directly when self-contained, or materialize a temp bundle combining all resolved imports. */
+/** Return the entry file directly when self-contained, or materialize a private bundle combining all resolved imports. */
+// local
 /** @caps (!fs !exec !try) */
-export function xacPrepareBundledFile(opts: XacOpts, entryPath: string): XacTagged<unknown> {
-  const dres = xacResolveEntryDeps(opts, entryPath);
+function xacPrepareBundledFileEx(opts: XacOpts, entryPath: string, libOk: boolean): XacTagged<unknown> {
+  const dres = xacResolveEntryDepsEx(opts, entryPath, libOk);
   if (al_eq(head(dres), sym("err"))) {
     return dres;
   } else if (al_eq(head(dres), sym("direct"))) {
     return cons(sym("direct"), entryPath);
   } else {
-    return xacLetOkWith(e(cons(sym("err"), e)), tmpDir(xacMktempDir("xa_cli_mod"))(), (() => {
-      const bundlePath = xacPathJoin(tmpDir, "bundle.aln");
-      const bundleSrc = xacConcatPairContentsLoop(tail(dres), null);
-      writeFile(bundlePath, bundleSrc);
-      return cons(sym("bundled"), cons(tmpDir, bundlePath));
-    })());
+    const bundleSrc = xacConcatPairContentsLoop(tail(dres), null);
+    const tbase = xacTmpBase();
+    const sf = (
+      al_truthy(xacStagingDirSafeForFileP(tbase))
+        ? (() => {
+          const uuid = xacReadProcUuid();
+          if ((uuid === null)) {
+            return null;
+          } else {
+            const bpath = xacPathJoin(tbase, (".alien-bundle." + uuid + ".aln"));
+            if ((!(xacTryLstat(bpath) === null))) {
+              return null;
+            } else {
+              const w = xaTry(
+                (() => {
+                  return bytesWriteFile(bundleSrc, bpath, 384n);
+                })
+              );
+              if ((!(al_eq(al_at(w, 0n), sym("ok"))))) {
+                const stFail = xacTryLstat(bpath);
+                if (((!(stFail === null)) && (nth(3n, stFail) === null) && ((nth(2n, stFail) & 61440n) === 32768n))) {
+                  const _ = xaTry(
+                    (() => {
+                      return sysUnlink(bpath);
+                    })
+                  );
+                  return null;
+                } else {
+                  return null;
+                }
+              } else {
+                const st = xacTryLstat(bpath);
+                if (((!(st === null)) &&
+                  (nth(3n, st) === null) &&
+                  ((nth(2n, st) & 61440n) === 32768n) &&
+                  (nth(0n, st) === al_len(bundleSrc)) &&
+                  ((nth(2n, st) & 511n) === 384n))) {
+                  return bpath;
+                } else {
+                  if (((!(st === null)) && (nth(3n, st) === null) && ((nth(2n, st) & 61440n) === 32768n))) {
+                    const _ = xaTry(
+                      (() => {
+                        return sysUnlink(bpath);
+                      })
+                    );
+                    null;
+                  }
+                  return null;
+                }
+              }
+            }
+          }
+        })()
+        : null
+    );
+    if ((!(sf === null))) {
+      return cons(sym("bundled"), cons(cons(sym("file"), sf), sf));
+    } else {
+      return xacLetOkWith(e(cons(sym("err"), e)), tmpDir(xacMktempDir("xa_cli_mod"))(), (() => {
+        const bundlePath = xacPathJoin(tmpDir, "bundle.aln");
+        const w = xaTry(
+          (() => {
+            return bytesWriteFile(bundleSrc, bundlePath, 384n);
+          })
+        );
+        if (al_eq(al_at(w, 0n), sym("ok"))) {
+          return cons(sym("bundled"), cons(tmpDir, bundlePath));
+        } else {
+          xacRmTempDir(tmpDir);
+          return cons(sym("err"), "cannot write temporary module bundle");
+        }
+      })());
+    }
   }
 }
 
-/** Remove the temporary bundle directory created by xac-prepare-bundled-file. */
-/** @caps !exec */
+/** Return the entry file directly when self-contained, or materialize a private bundle combining all resolved imports. */
+/** @caps (!fs !exec !try) */
+export function xacPrepareBundledFile(opts: XacOpts, entryPath: string): XacTagged<unknown> {
+  return xacPrepareBundledFileEx(opts, entryPath, null);
+}
+
+/** Remove the temporary bundle file or directory created by xac-prepare-bundled-file. */
+/** @caps (!fs !exec !try) */
 export function xacCleanupBundle(bpair: unknown): unknown {
   if ((!(bpair === null))) {
-    return xacRmTempDir(head(bpair));
+    const tok = head(bpair);
+    if ((pairp(tok) && al_eq(head(tok), sym("file")))) {
+      const _ = xaTry(
+        (() => {
+          return sysUnlink(tail(tok));
+        })
+      );
+      return null;
+    } else {
+      return xacRmTempDir(tok);
+    }
   } else {
     return null;
   }
@@ -9413,19 +9934,17 @@ export function xacHasPrefixP(s: string, pfx: string): boolean {
   return (al_bool((al_len(s) >= al_len(pfx))) && al_equal(al_sub(s, 0n, al_len(pfx)), pfx));
 }
 
-/**
- * Returns the fd number string for fd-style paths, "" for other stream
- * paths (FIFO, char device, socket), nil for ordinary paths.
- */
+/** Return (fd-or-nil . stat-or-nil) for p so callers can reuse the sys-stat tuple on ordinary regular files. */
+// local
 /** @caps (!fs-ro !try) */
-export function xacStreamFd(p: string): unknown {
+function xacStreamFdWithStat(p: string): [unknown, unknown] {
   if (al_equal(p, "/dev/stdin")) {
-    return "0";
+    return cons("0", null);
   } else if ((al_truthy(xacHasPrefixP(p, "/dev/fd/")) && al_truthy(xacAllDigitsP(al_sub(p, 8n, al_len(p)))))) {
-    return al_sub(p, 8n, al_len(p));
+    return cons(al_sub(p, 8n, al_len(p)), null);
   } else if ((al_truthy(xacHasPrefixP(p, "/proc/self/fd/")) &&
     al_truthy(xacAllDigitsP(al_sub(p, 14n, al_len(p)))))) {
-    return al_sub(p, 14n, al_len(p));
+    return cons(al_sub(p, 14n, al_len(p)), null);
   } else {
     const st = xacTryStat(p);
     if (((!(st === null)) &&
@@ -9434,11 +9953,20 @@ export function xacStreamFd(p: string): unknown {
         const ty = (nth(2n, st) & 61440n);
         return (al_bool((ty === 4096n)) || (al_bool((ty === 8192n)) || al_bool((ty === 49152n))));
       })()))) {
-      return "";
+      return cons("", st);
     } else {
-      return null;
+      return cons(null, st);
     }
   }
+}
+
+/**
+ * Returns the fd number string for fd-style paths, "" for other stream
+ * paths (FIFO, char device, socket), nil for ordinary paths.
+ */
+/** @caps (!fs-ro !try) */
+export function xacStreamFd(p: string): unknown {
+  return head(xacStreamFdWithStat(p));
 }
 
 /**
@@ -9468,12 +9996,13 @@ export function xacReadStream(p: string, fdn: string): XacResult<string> {
 }
 
 /**
- * -> (ok . (opts . tmpdir)) | (nil . (msg . tmpdir))
- * Snapshot any non-regular stream inputs referenced by the listed CLI option keys into private temp files.
+ * -> (ok . #(opts tmpdir file-st)) | (nil . (msg . tmpdir))
+ * Snapshot any non-regular stream inputs referenced by the listed CLI option keys into private temp files,
+ * returning any cached stat tuple for ordinary --file paths separately so opts stays pure CLI flags.
  */
 /** @caps (!fs !exec !try) */
 export function xacMatKeys(keys: XacStrList, opts: XacOpts, td: unknown): XacResult<unknown> {
-  return xacMatKeysSeen(keys, opts, td, new Map());
+  return xacMatKeysSeen(keys, opts, td, new Map(), null);
 }
 
 /**
@@ -9481,17 +10010,24 @@ export function xacMatKeys(keys: XacStrList, opts: XacOpts, td: unknown): XacRes
  * and shared by every option that names it (a pipe cannot be read twice).
  */
 /** @caps (!fs !exec !try) */
-export function xacMatKeysSeen(keys: XacStrList, opts: XacOpts, td: unknown, seen: XacStrMap): XacResult<unknown> {
+export function xacMatKeysSeen(keys: XacStrList, opts: XacOpts, td: unknown, seen: XacStrMap, fileSt: unknown): XacResult<unknown> {
   if ((keys === null)) {
-    return cons(true, cons(opts, td));
+    return cons(true, [opts, td, fileSt]);
   } else {
     const k = head(keys);
     const p = opts.get(k);
-    const fdn = (((!(p === null)) && stringp(p) && (al_len(p) > 0n)) ? xacStreamFd(p) : null);
+    const sres = (
+      ((!(p === null)) && stringp(p) && (al_len(p) > 0n))
+        ? xacStreamFdWithStat(p)
+        : cons(null, null)
+    );
+    const fdn = head(sres);
+    const st = tail(sres);
     if ((fdn === null)) {
-      return xacMatKeysSeen(tail(keys), opts, td, seen);
+      const fst1 = ((al_equal(k, "file") && (!(st === null))) ? st : fileSt);
+      return xacMatKeysSeen(tail(keys), opts, td, seen, fst1);
     } else if (seen.has(xacSeenKey(p, fdn))) {
-      return xacMatKeysSeen(tail(keys), xacMatNote(k, p, mapPut(opts, k, seen.get(xacSeenKey(p, fdn)))), td, seen);
+      return xacMatKeysSeen(tail(keys), xacMatNote(k, p, mapPut(opts, k, seen.get(xacSeenKey(p, fdn)))), td, seen, fileSt);
     } else {
       return xacLetOkWith(e(cons(null, cons(e, td))), (bytes(xacReadStream(p, fdn)))(dir(((td === null) ? xacMktempDir("xa_cli_in") : cons(true, td)))), (() => {
         const dest = xacPathJoin(dir, (k + ".in"));
@@ -9501,7 +10037,7 @@ export function xacMatKeysSeen(keys: XacStrList, opts: XacOpts, td: unknown, see
           })
         );
         if (al_eq(al_at(w, 0n), sym("ok"))) {
-          return xacMatKeysSeen(tail(keys), xacMatNote(k, p, mapPut(opts, k, dest)), dir, mapPut(seen, xacSeenKey(p, fdn), dest));
+          return xacMatKeysSeen(tail(keys), xacMatNote(k, p, mapPut(opts, k, dest)), dir, mapPut(seen, xacSeenKey(p, fdn), dest), fileSt);
         } else {
           return cons(null, cons(("cannot snapshot input " + p), dir));
         }
@@ -9686,9 +10222,10 @@ export function xacSourceOutputConflictErr(opts: XacOpts): unknown {
   }
 }
 
-/** Top-level mode dispatcher handling --help, --verify-native, optional chained --assemble, and build/tool modes. */
+/** Top-level mode dispatcher with optional cached sys-stat tuple for --file. */
+// local
 /** @caps (!io !fs !net !exec !try) */
-export function xacDispatch(opts: XacOpts, selfDir: string, t0: bigint): bigint {
+function xacDispatchSt(opts: XacOpts, selfDir: string, t0: bigint, fileSt: unknown): bigint {
   if (al_truthy(opts.get("help"))) {
     return xacPrintHelp();
   } else if ((al_truthy(opts.get("native")) &&
@@ -9707,17 +10244,24 @@ export function xacDispatch(opts: XacOpts, selfDir: string, t0: bigint): bigint 
       if (((!(arc === 0n)) || (!al_truthy(hasNext)))) {
         return arc;
       } else {
-        return xacDispatchBuild(opts, selfDir, t0);
+        return xacDispatchBuildSt(opts, selfDir, t0, null);
       }
     } else {
-      return xacDispatchBuild(opts, selfDir, t0);
+      return xacDispatchBuildSt(opts, selfDir, t0, fileSt);
     }
   }
 }
 
-/** Dispatch parsed CLI options to the active tool, daemon, verification, JIT, formatting, or compilation handler. */
+/** Top-level mode dispatcher handling --help, --verify-native, optional chained --assemble, and build/tool modes. */
 /** @caps (!io !fs !net !exec !try) */
-export function xacDispatchBuild(opts: XacOpts, selfDir: string, t0: bigint): bigint {
+export function xacDispatch(opts: XacOpts, selfDir: string, t0: bigint): bigint {
+  return xacDispatchSt(opts, selfDir, t0, null);
+}
+
+/** Dispatch parsed CLI options with optional cached sys-stat tuple for --file. */
+// local
+/** @caps (!io !fs !net !exec !try) */
+function xacDispatchBuildSt(opts: XacOpts, selfDir: string, t0: bigint, fileSt: unknown): bigint {
   if (al_truthy(opts.get("reader-self-test"))) {
     return xacReaderSelfTest();
   } else if ((al_truthy(opts.get("native")) &&
@@ -9753,8 +10297,14 @@ export function xacDispatchBuild(opts: XacOpts, selfDir: string, t0: bigint): bi
   } else if (al_truthy(opts.get("fmt"))) {
     return xacDoFmt(opts, selfDir, t0);
   } else {
-    return xacDoCompile(opts, selfDir, t0);
+    return xacDoCompileSt(opts, selfDir, t0, fileSt);
   }
+}
+
+/** Dispatch parsed CLI options to the active tool, daemon, verification, JIT, formatting, or compilation handler. */
+/** @caps (!io !fs !net !exec !try) */
+export function xacDispatchBuild(opts: XacOpts, selfDir: string, t0: bigint): bigint {
+  return xacDispatchBuildSt(opts, selfDir, t0, null);
 }
 
 /** Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, shebang, malformed forms) for --reader-self-test. */
@@ -10536,8 +11086,9 @@ export function xaCliMain(): bigint {
           xacRmTempDir(tail(tail(mres)));
           return rc;
         } else {
-          const rc = xacDispatch(head(tail(mres)), selfDir, t0);
-          xacRmTempDir(tail(tail(mres)));
+          const mp = tail(mres);
+          const rc = xacDispatchSt(al_at(mp, 0n), selfDir, t0, al_at(mp, 2n));
+          xacRmTempDir(al_at(mp, 1n));
           return rc;
         }
       }

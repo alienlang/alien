@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 418 fns, 0 structs | 24 effectful]
+# [Alien pure view (python) | 439 fns, 0 structs | 24 effectful]
 # effects: sys-exec=24, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -496,21 +496,48 @@ def xaf_skip_lit_loop(src: str, i: int, n: int, term: int, ls: int):
         else:
             return xaf_skip_lit_loop(src, next, n, term, (next if al_num_eq(c, 10) else ls))
 
-# Consume horizontal whitespace and an optional trailing `;` comment on the same line.
-def xaf_scan_eol_cmt(src: str, i: int, n: int):
+# Check whether an ASCII string contains any uppercase A..Z byte, avoiding string-downcase allocation when already lowercase.
+# local
+def xaf_has_upper_p(s: str, i: int, n: int) -> bool:
     if (i >= n):
-        return ("", i)
+        return None
+    else:
+        c = al_at(s, i)
+        if ((c >= 65) and (c <= 90)):
+            return True
+        else:
+            return xaf_has_upper_p(s, al_wrap((i + 1)), n)
+
+# Return `s` unchanged when already lowercase, falling back to `string-downcase` only when A..Z is present.
+# local
+def xaf_fast_downcase(s: str) -> str:
+    if al_truthy(xaf_has_upper_p(s, 0, al_len(s))):
+        return string_downcase(s)
+    else:
+        return s
+
+# Advance past contiguous horizontal ASCII whitespace (` `, `\t`, `\r`) in a tight loop.
+# local
+def xaf_skip_horiz_ws(src: str, i: int, n: int) -> int:
+    if (i >= n):
+        return n
     else:
         c = al_at(src, i)
         if (al_num_eq(c, 32) or al_num_eq(c, 9) or al_num_eq(c, 13)):
-            return xaf_scan_eol_cmt(src, al_wrap((i + 1)), n)
-        elif al_num_eq(c, 59):
-            nl = bytes_find_byte(src, i, 10)
-            end = (n if (nl < 0) else nl)
-            txt = xaf_trim_right(al_sub(src, i, end))
-            return (txt, end)
+            return xaf_skip_horiz_ws(src, al_wrap((i + 1)), n)
         else:
-            return ("", i)
+            return i
+
+# Consume horizontal whitespace and an optional trailing `;` comment on the same line.
+def xaf_scan_eol_cmt(src: str, i: int, n: int):
+    p = xaf_skip_horiz_ws(src, i, n)
+    if ((p < n) and al_num_eq(al_at(src, p), 59)):
+        nl = bytes_find_byte(src, p, 10)
+        end = (n if (nl < 0) else nl)
+        txt = xaf_trim_right(al_sub(src, p, end))
+        return (txt, end)
+    else:
+        return ("", p)
 
 # Advance past leading trivia, also tracking current line-start offset ls in O(1).
 # Collect leading comments and blank-line separators preceding the next token.
@@ -520,7 +547,7 @@ def xaf_scan_trivia_loop(src: str, i: int, n: int, nls: int, ls: int, acc):
     else:
         c = al_at(src, i)
         if (al_num_eq(c, 32) or al_num_eq(c, 9) or al_num_eq(c, 13)):
-            return xaf_scan_trivia_loop(src, al_wrap((i + 1)), n, nls, ls, acc)
+            return xaf_scan_trivia_loop(src, xaf_skip_horiz_ws(src, al_wrap((i + 1)), n), n, nls, ls, acc)
         elif al_num_eq(c, 10):
             next = bytes_skip_ws(src, al_wrap((i + 1)))
             last = xaf_find_last_nl(src, al_wrap((next - 1)))
@@ -582,10 +609,37 @@ def xaf_parse_add_node(src: str, end_pos: int, n: int, ls: int, frames: list[lis
     next, item = xaf_attach_node(src, node, end_pos, quotes, triv)
     return xaf_parse_loop(src, next, n, ls, frames, None, cons(item, ritems))
 
+# Fast inline EOL scan + attach for unquoted nodes, skipping `xaf-scan-eol-cmt` on `)`, `\n`, EOF, or single-space-before-token.
+# local
+def xaf_parse_add_fast(src: str, end_pos: int, n: int, ls: int, frames: list[list[Any]], quotes: list[list[Any]], triv: list[tuple[Any, Any]], ritems: list[list[Any]], node: list[Any]):
+    if (not (quotes is None)):
+        return xaf_parse_add_node(src, end_pos, n, ls, frames, quotes, triv, ritems, node)
+    elif (end_pos >= n):
+        return xaf_parse_loop(src, n, n, ls, frames, None, cons([sym("item"), triv, node, ""], ritems))
+    else:
+        c1 = al_at(src, end_pos)
+        if (al_num_eq(c1, 41) or al_num_eq(c1, 10)):
+            return xaf_parse_loop(src, end_pos, n, ls, frames, None, cons([sym("item"), triv, node, ""], ritems))
+        elif (al_num_eq(c1, 32) and
+            (al_wrap((end_pos + 1)) < n) and
+            al_truthy((
+                lambda c2:
+                    (al_bool((c2 > 32)) and al_bool((not al_num_eq(c2, 59))))
+            )(al_at(src, al_wrap((end_pos + 1)))))):
+            return xaf_parse_loop(src, al_wrap((end_pos + 1)), n, ls, frames, None, cons([sym("item"), triv, node, ""], ritems))
+        else:
+            eol, next = xaf_scan_eol_cmt(src, end_pos, n)
+            return xaf_parse_loop(src, next, n, ls, frames, None, cons([sym("item"), triv, node, eol], ritems))
+
 # Save only suspended parents on the stack. The current items and quotes stay in the loop arguments.
 # local
 def xaf_parse_loop(src: str, i: int, n: int, ls: int, frames: list[list[Any]], quotes: list[list[Any]], ritems: list[list[Any]]):
-    triv, p, ls1 = xaf_scan_trivia_loop(src, i, n, 0, ls, None)
+    triv, p, ls1 = (
+    (None, i, ls)
+    if ((i < n) and
+        al_truthy((lambda c0: (al_bool((c0 > 32)) and al_bool((not al_num_eq(c0, 59)))))(al_at(src, i))))
+    else xaf_scan_trivia_loop(src, i, n, 0, ls, None)
+)
     if (p >= n):
         if (pairp(frames) or pairp(quotes)):
             return (None, "Unclosed '(' or '#(' or dangling quote", None)
@@ -631,7 +685,7 @@ def xaf_parse_loop(src: str, i: int, n: int, ls: int, frames: list[list[Any]], q
                         if al_truthy(dotted)
                         else [kind, reverse(ritems), triv, start, end_pos, col]
                     )
-                    return xaf_parse_add_node(src, end_pos, n, ls1, tail(frames), al_at(fr, 4), al_at(fr, 5), al_at(fr, 3), node)
+                    return xaf_parse_add_fast(src, end_pos, n, ls1, tail(frames), al_at(fr, 4), al_at(fr, 5), al_at(fr, 3), node)
         elif (al_num_eq(c, 34) or al_num_eq(c, 124)):
             ok, end_pos, ls2 = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, ls1)
             if (ok is None):
@@ -647,7 +701,7 @@ def xaf_parse_loop(src: str, i: int, n: int, ls: int, frames: list[list[Any]], q
                     al_wrap((p - ls1)),
                     al_bool((not al_num_eq(c, 34)))
                 ]
-                return xaf_parse_add_node(src, end_pos, n, ls2, frames, quotes, triv, ritems, node)
+                return xaf_parse_add_fast(src, end_pos, n, ls2, frames, quotes, triv, ritems, node)
         else:
             end_pos = bytes_scan_atom(src, p)
             raw = al_sub(src, p, end_pos)
@@ -659,17 +713,145 @@ def xaf_parse_loop(src: str, i: int, n: int, ls: int, frames: list[list[Any]], q
             node = [
                 sym("atom"),
                 raw,
-                string_downcase(raw),
+                xaf_fast_downcase(raw),
                 p,
                 end_pos,
                 al_wrap((p - ls1)),
                 al_bool((not al_truthy(numeric)))
             ]
-            if (quotes is None):
-                eol, next = xaf_scan_eol_cmt(src, end_pos, n)
-                return xaf_parse_loop(src, next, n, ls1, frames, None, cons(xaf_mk_item(triv, node, eol), ritems))
+            return xaf_parse_add_fast(src, end_pos, n, ls1, frames, quotes, triv, ritems, node)
+
+# Attach one completed item in single-form streaming mode: returns immediately at top level (`frames` = nil), else continues inside enclosing frame.
+# local
+def xaf_parse_one_add(src: str, end_pos: int, n: int, ls: int, frames: list[list[Any]], quotes: list[list[Any]], triv: list[tuple[Any, Any]], ritems: list[list[Any]], node: list[Any]):
+    if (not (quotes is None)):
+        next, item = xaf_attach_node(src, node, end_pos, quotes, triv)
+        if (frames is None):
+            return (sym("ok"), item, next, ls)
+        else:
+            return xaf_parse_one_loop(src, next, n, ls, frames, None, cons(item, ritems))
+    elif (end_pos >= n):
+        item = [sym("item"), triv, node, ""]
+        if (frames is None):
+            return (sym("ok"), item, n, ls)
+        else:
+            return xaf_parse_one_loop(src, n, n, ls, frames, None, cons(item, ritems))
+    else:
+        c1 = al_at(src, end_pos)
+        if (al_num_eq(c1, 41) or al_num_eq(c1, 10)):
+            item = [sym("item"), triv, node, ""]
+            if (frames is None):
+                return (sym("ok"), item, end_pos, ls)
             else:
-                return xaf_parse_add_node(src, end_pos, n, ls1, frames, quotes, triv, ritems, node)
+                return xaf_parse_one_loop(src, end_pos, n, ls, frames, None, cons(item, ritems))
+        elif (al_num_eq(c1, 32) and
+            (al_wrap((end_pos + 1)) < n) and
+            al_truthy((
+                lambda c2:
+                    (al_bool((c2 > 32)) and al_bool((not al_num_eq(c2, 59))))
+            )(al_at(src, al_wrap((end_pos + 1)))))):
+            item = [sym("item"), triv, node, ""]
+            if (frames is None):
+                return (sym("ok"), item, al_wrap((end_pos + 1)), ls)
+            else:
+                return xaf_parse_one_loop(src, al_wrap((end_pos + 1)), n, ls, frames, None, cons(item, ritems))
+        else:
+            eol, next = xaf_scan_eol_cmt(src, end_pos, n)
+            item = [sym("item"), triv, node, eol]
+            if (frames is None):
+                return (sym("ok"), item, next, ls)
+            else:
+                return xaf_parse_one_loop(src, next, n, ls, frames, None, cons(item, ritems))
+
+# Parse exactly one top-level CST item starting at `(i, ls)` so streaming mode can process each form inside a small per-form arena.
+# local
+def xaf_parse_one_loop(src: str, i: int, n: int, ls: int, frames: list[list[Any]], quotes: list[list[Any]], ritems: list[list[Any]]):
+    triv, p, ls1 = (
+    (None, i, ls)
+    if ((i < n) and
+        al_truthy((lambda c0: (al_bool((c0 > 32)) and al_bool((not al_num_eq(c0, 59)))))(al_at(src, i))))
+    else xaf_scan_trivia_loop(src, i, n, 0, ls, None)
+)
+    if (p >= n):
+        if (pairp(frames) or pairp(quotes)):
+            return (sym("err"), "Unclosed '(' or '#(' or dangling quote", n, ls1)
+        else:
+            return (sym("eof"), None, n, ls1)
+    else:
+        c = al_at(src, p)
+        if (al_num_eq(c, 39) or al_num_eq(c, 96) or al_num_eq(c, 44)):
+            splice = (
+                al_bool(al_num_eq(c, 44)) and
+                (al_bool((al_wrap((p + 1)) < n)) and al_bool(al_num_eq(al_at(src, al_wrap((p + 1))), 64)))
+            )
+            qstr = ("'" if al_num_eq(c, 39) else ("`" if al_num_eq(c, 96) else (",@" if al_truthy(splice) else ",")))
+            next = al_wrap((p + (2 if al_truthy(splice) else 1)))
+            return xaf_parse_one_loop(src, next, n, ls1, frames, cons([qstr, p, al_wrap((p - ls1)), triv], quotes), ritems)
+        elif (al_num_eq(c, 40) or
+            (al_num_eq(c, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40))):
+            fr = [(sym("list") if al_num_eq(c, 40) else sym("vec")), p, al_wrap((p - ls1)), ritems, quotes, triv]
+            return xaf_parse_one_loop(src, al_wrap((p + (1 if al_num_eq(c, 40) else 2))), n, ls1, cons(fr, frames), None, None)
+        elif al_num_eq(c, 41):
+            if ((frames is None) or pairp(quotes)):
+                return (sym("err"), "Unexpected ')'", p, ls1)
+            else:
+                fr = head(frames)
+                kind = al_at(fr, 0)
+                start = al_at(fr, 1)
+                col = al_at(fr, 2)
+                end_pos = al_wrap((p + 1))
+                dotted = xaf_dot_penult_p(ritems)
+                if (al_truthy(dotted) and al_eq(kind, sym("vec"))):
+                    return (sym("err"), "Dotted pair syntax not allowed inside vector literal", p, ls1)
+                else:
+                    node = (
+                        [
+                            sym("dot"),
+                            reverse(tail(tail(ritems))),
+                            xaf_merge_dot_tail(head(tail(ritems)), head(ritems)),
+                            triv,
+                            start,
+                            end_pos,
+                            col
+                        ]
+                        if al_truthy(dotted)
+                        else [kind, reverse(ritems), triv, start, end_pos, col]
+                    )
+                    return xaf_parse_one_add(src, end_pos, n, ls1, tail(frames), al_at(fr, 4), al_at(fr, 5), al_at(fr, 3), node)
+        elif (al_num_eq(c, 34) or al_num_eq(c, 124)):
+            ok, end_pos, ls2 = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, ls1)
+            if (ok is None):
+                return (sym("err"), end_pos, p, ls1)
+            else:
+                raw = al_sub(src, p, end_pos)
+                node = [
+                    sym("atom"),
+                    raw,
+                    (raw if al_num_eq(c, 34) else xaf_bar_low(raw)),
+                    p,
+                    end_pos,
+                    al_wrap((p - ls1)),
+                    al_bool((not al_num_eq(c, 34)))
+                ]
+                return xaf_parse_one_add(src, end_pos, n, ls2, frames, quotes, triv, ritems, node)
+        else:
+            end_pos = bytes_scan_atom(src, p)
+            raw = al_sub(src, p, end_pos)
+            numeric = (
+                xaf_atom_is_num_p(raw)
+                if (al_num_eq(c, 45) or al_num_eq(c, 43) or ((c >= 48) and (c <= 57)))
+                else None
+            )
+            node = [
+                sym("atom"),
+                raw,
+                xaf_fast_downcase(raw),
+                p,
+                end_pos,
+                al_wrap((p - ls1)),
+                al_bool((not al_truthy(numeric)))
+            ]
+            return xaf_parse_one_add(src, end_pos, n, ls1, frames, quotes, triv, ritems, node)
 
 # Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
 def xaf_shebang_end(src: str) -> int:
@@ -827,35 +1009,53 @@ def xaf_is_kw_sym_p(nd):
 def xaf_has_kw_arg_p(items: list[list[Any]]) -> bool:
     return xaf_any_p(items, (lambda it: xaf_is_kw_sym_p(xaf_item_node(it))))
 
+# Test whether `name` is registered in `bound`'s macro set without allocating a prefixed lookup key.
+# local
+def xaf_has_mac_p(name: str, bound: dict[Any, Any]) -> bool:
+    ms = bound.get("__xaf_mac_set__")
+    return (al_bool((not (ms is None))) and al_bool((name in ms)))
+
+# Record one macro name into `bound`'s `"__xaf_mac_set__"` sub-map.
+# local
+def xaf_put_mac(bmap: dict[Any, Any], name: str) -> dict[Any, Any]:
+    ms = bmap.get("__xaf_mac_set__")
+    return map_put(bmap, "__xaf_mac_set__", map_put(({} if (ms is None) else ms), name, True))
+
+# Record one local top-level def name into `bound`'s `"__xaf_ldef_set__"` sub-map.
+# local
+def xaf_put_ldef(bmap: dict[Any, Any], name: str) -> dict[Any, Any]:
+    ls = bmap.get("__xaf_ldef_set__")
+    return map_put(bmap, "__xaf_ldef_set__", map_put(({} if (ls is None) else ls), name, True))
+
 # Identify calls to user-defined, compiler-internal, or opaque imported macros to block unsafe rewrites.
 def xaf_is_user_mac_p(hn, bound):
     return (
-        al_bool((not (hn is None))) and
         (
-            al_equal(hn, "xa-asm") or
-            (
-                al_equal(hn, "xa-emit") or
-                (
+            True
+            if ((al_len(hn) > 2) and
+                al_num_eq(al_at(hn, 0), 120) and
+                (al_equal(hn, "xa-asm") or
+                    al_equal(hn, "xa-emit") or
                     al_equal(hn, "xa-cmod-upd") or
+                    al_equal(hn, "xa-fnctx-upd")))
+            else al_or(
+                xaf_has_mac_p(hn, bound),
+                lambda: (
                     (
-                        al_equal(hn, "xa-fnctx-upd") or
                         (
-                            al_bool((("__xaf_mac__" + hn) in bound)) or
-                            (
-                                al_bool(("__xaf_ext_imp__" in bound)) and
-                                (
-                                    al_bool((not (("__xaf_ldef__" + hn) in bound))) and
-                                    (
-                                        al_bool((not al_truthy(xaf_thread_bad_head_p(hn)))) and
-                                        al_bool((not al_truthy(xaf_is_core_fn_p(hn))))
-                                    )
-                                )
-                            )
+                            al_bool((not al_truthy(xaf_thread_bad_head_p(hn)))) and
+                            al_bool((not al_truthy(xaf_is_core_fn_p(hn))))
                         )
+                        if al_truthy((lambda ls: (al_bool((ls is None)) or al_bool((not (hn in ls)))))(bound.get("__xaf_ldef_set__")))
+                        else None
                     )
+                    if ("__xaf_ext_imp__" in bound)
+                    else None
                 )
             )
         )
+        if (not (hn is None))
+        else None
     )
 
 # Whitelist built-in core functions known not to be macros even when opaque imports are present.
@@ -1029,7 +1229,7 @@ def xaf_add_mac_names(pfx, mns, acc):
     if (mns is None):
         return acc
     else:
-        return xaf_add_mac_names(pfx, tail(mns), map_put(acc, ("__xaf_mac__" + (head(mns) if (pfx is None) else (pfx + "/" + head(mns)))), True))
+        return xaf_add_mac_names(pfx, tail(mns), xaf_put_mac(acc, (head(mns) if (pfx is None) else (pfx + "/" + head(mns)))))
 
 # Gather `defmacro` names declared directly inside a `(module ...)` body.
 def xaf_collect_mod_macs(items, acc):
@@ -1083,10 +1283,10 @@ def xaf_collect_top_pass1(items, bmap, mmods, mexports):
             hn = xaf_sym_low(xaf_item_node(head(xs)))
             if (al_equal(hn, "defmacro") and pairp(tail(xs))):
                 mn = xaf_sym_low(xaf_item_node(head(tail(xs))))
-                return xaf_collect_top_pass1(tail(items), (bmap if (mn is None) else map_put(bmap, ("__xaf_mac__" + mn), True)), mmods, mexports)
+                return xaf_collect_top_pass1(tail(items), (bmap if (mn is None) else xaf_put_mac(bmap, mn)), mmods, mexports)
             elif (al_truthy(xaf_defun_head_p(hn)) and pairp(tail(xs))):
                 fn = xaf_type_hdr_name(xaf_item_node(head(tail(xs))))
-                return xaf_collect_top_pass1(tail(items), (bmap if (fn is None) else map_put(bmap, ("__xaf_ldef__" + fn), True)), mmods, mexports)
+                return xaf_collect_top_pass1(tail(items), (bmap if (fn is None) else xaf_put_ldef(bmap, fn)), mmods, mexports)
             elif (al_equal(hn, "module") and pairp(tail(xs))):
                 modn = xaf_sym_low(xaf_item_node(head(tail(xs))))
                 if (modn is None):
@@ -1915,11 +2115,20 @@ def xaf_bind_params_map(pitems, bmap):
         return bmap
     else:
         pn = xaf_item_node(head(pitems))
-        nm = ((lambda s: (None if al_equal(s, "&rest") else s))(al_at(pn, 2)) if al_truthy(xaf_is_sym_node(pn)) else ((lambda s: (None if al_equal(s, "&rest") else s))(al_at(xaf_item_node(head(al_at(pn, 1))), 2)) if (al_eq(al_at(pn, 0), sym("list")) and
+        if al_truthy(xaf_is_sym_node(pn)):
+            s = al_at(pn, 2)
+            return xaf_bind_params_map(tail(pitems), (bmap if al_equal(s, "&rest") else map_put(bmap, s, True)))
+        elif (al_eq(al_at(pn, 0), sym("list")) and
             pairp(al_at(pn, 1)) and
-            al_truthy(xaf_is_sym_node(xaf_item_node(head(al_at(pn, 1)))))) else None))
-        tag = (sym("uniq") if al_truthy(xaf_lhs_is_uniq_p(pn, bmap)) else True)
-        return xaf_bind_params_map(tail(pitems), (bmap if (nm is None) else map_put(bmap, nm, tag)))
+            al_truthy(xaf_is_sym_node(xaf_item_node(head(al_at(pn, 1)))))):
+            nm = al_at(xaf_item_node(head(al_at(pn, 1))), 2)
+            if al_equal(nm, "&rest"):
+                return xaf_bind_params_map(tail(pitems), bmap)
+            else:
+                tag = (sym("uniq") if al_truthy(xaf_lhs_is_uniq_p(pn, bmap)) else True)
+                return xaf_bind_params_map(tail(pitems), map_put(bmap, nm, tag))
+        else:
+            return xaf_bind_params_map(tail(pitems), bmap)
 
 # Record let-binding LHS names (tagging unique `!Type` bindings) in the lexical scope map.
 def xaf_bind_let_bnds_map(bitems, bmap):
@@ -2288,61 +2497,79 @@ def xaf_try_thread_letstar(hd_it, bnds_it, body_it, trail, bound):
 # Preserves every comment in exact source order!
 def xaf_flatten_let_loop(cur_nd, acc_bnds, acc_trail, any_merged, bound):
     items = al_at(cur_nd, 1)
-    hd_it = head(items)
-    hn = xaf_sym_low(xaf_item_node(hd_it))
-    bnds_it = head(tail(items))
-    bnds_nd = xaf_item_node(bnds_it)
     body = tail(tail(items))
-    cur_trail = xaf_strip_blank_triv(al_at(cur_nd, 2), None)
-    if ((not al_eq(al_at(bnds_nd, 0), sym("list"))) or
-        (body is None) or
-        (not al_truthy(xaf_all_bnds_valid_p(al_at(bnds_nd, 1))))):
+    if ((any_merged is None) and
+        ((body is None) or
+            (not (tail(body) is None)) or
+            al_truthy((
+                lambda b0_hn:
+                    al_bool((not (al_equal(b0_hn, "let") or al_equal(b0_hn, "let*"))))
+            )(xaf_list_head_low(xaf_item_node(head(body))))))):
         return (None, cur_nd)
     else:
-        bitems = al_at(bnds_nd, 1)
-        is_let = al_equal(hn, "let")
-        seq_ok = (xaf_par_let_seq_safe_p(bitems, bound) if al_truthy(is_let) else True)
-        if ((any_merged is None) and (not al_truthy(seq_ok))):
+        hd_it = head(items)
+        hn = xaf_sym_low(xaf_item_node(hd_it))
+        bnds_it = head(tail(items))
+        bnds_nd = xaf_item_node(bnds_it)
+        cur_trail = xaf_strip_blank_triv(al_at(cur_nd, 2), None)
+        if ((not al_eq(al_at(bnds_nd, 0), sym("list"))) or
+            (body is None) or
+            (not al_truthy(xaf_all_bnds_valid_p(al_at(bnds_nd, 1))))):
             return (None, cur_nd)
         else:
-            pre_bnds = xaf_append(xaf_item_extra_cmts(hd_it), xaf_strip_blank_triv(xaf_item_triv(bnds_it), None))
-            bitems2 = (
-                cons(xaf_prepend_triv_to_item(pre_bnds, head(bitems)), tail(bitems))
-                if (pairp(bitems) and (not (pre_bnds is None)))
-                else bitems
-            )
-            nacc = xaf_append(acc_bnds, bitems2)
-            after_bnds0 = xaf_append((pre_bnds if (bitems is None) else None), xaf_strip_blank_triv(al_at(bnds_nd, 2), None))
-            after_bnds = (
-                xaf_append(after_bnds0, [cons(sym("cmt"), xaf_item_eol(bnds_it))])
-                if (al_len(xaf_item_eol(bnds_it)) > 0)
-                else after_bnds0
-            )
-            ntrail = xaf_append(cur_trail, acc_trail)
-            if (tail(body) is None):
-                b0_it = head(body)
-                b0_nd = xaf_item_node(b0_it)
-                b0_hn = xaf_list_head_low(b0_nd)
-                if ((al_equal(b0_hn, "let") or al_equal(b0_hn, "let*")) and
-                    (xaf_list_len(al_at(b0_nd, 1)) >= 3) and
-                    al_truthy((
-                        lambda ib:
-                            (
+            bitems = al_at(bnds_nd, 1)
+            is_let = al_equal(hn, "let")
+            seq_ok = (xaf_par_let_seq_safe_p(bitems, bound) if al_truthy(is_let) else True)
+            if ((any_merged is None) and (not al_truthy(seq_ok))):
+                return (None, cur_nd)
+            else:
+                pre_bnds = xaf_append(xaf_item_extra_cmts(hd_it), xaf_strip_blank_triv(xaf_item_triv(bnds_it), None))
+                bitems2 = (
+                    cons(xaf_prepend_triv_to_item(pre_bnds, head(bitems)), tail(bitems))
+                    if (pairp(bitems) and (not (pre_bnds is None)))
+                    else bitems
+                )
+                nacc = xaf_append(acc_bnds, bitems2)
+                after_bnds0 = xaf_append((pre_bnds if (bitems is None) else None), xaf_strip_blank_triv(al_at(bnds_nd, 2), None))
+                after_bnds = (
+                    xaf_append(after_bnds0, [cons(sym("cmt"), xaf_item_eol(bnds_it))])
+                    if (al_len(xaf_item_eol(bnds_it)) > 0)
+                    else after_bnds0
+                )
+                ntrail = xaf_append(cur_trail, acc_trail)
+                if (tail(body) is None):
+                    b0_it = head(body)
+                    b0_nd = xaf_item_node(b0_it)
+                    b0_hn = xaf_list_head_low(b0_nd)
+                    if ((al_equal(b0_hn, "let") or al_equal(b0_hn, "let*")) and
+                        (xaf_list_len(al_at(b0_nd, 1)) >= 3) and
+                        al_truthy((
+                            lambda ib:
                                 (
-                                    (True if al_equal(b0_hn, "let*") else xaf_par_let_seq_safe_p(al_at(ib, 1), bound))
-                                    if al_truthy(xaf_all_bnds_valid_p(al_at(ib, 1)))
+                                    (
+                                        (True if al_equal(b0_hn, "let*") else xaf_par_let_seq_safe_p(al_at(ib, 1), bound))
+                                        if al_truthy(xaf_all_bnds_valid_p(al_at(ib, 1)))
+                                        else None
+                                    )
+                                    if al_eq(al_at(ib, 0), sym("list"))
                                     else None
                                 )
-                                if al_eq(al_at(ib, 0), sym("list"))
-                                else None
-                            )
-                    )(xaf_item_node(head(tail(al_at(b0_nd, 1))))))):
-                    b0_lead = xaf_append(after_bnds, xaf_strip_blank_triv(xaf_item_triv(b0_it), None))
-                    b0_eol = ([cons(sym("cmt"), xaf_item_eol(b0_it))] if (al_len(xaf_item_eol(b0_it)) > 0) else None)
-                    iitems = al_at(b0_nd, 1)
-                    ihd_it = xaf_prepend_triv_to_item(b0_lead, head(iitems))
-                    next_nd = xaf_mk_list_node(cons(ihd_it, tail(iitems)), al_at(b0_nd, 2))
-                    return xaf_flatten_let_loop(next_nd, nacc, xaf_append(b0_eol, ntrail), True, bound)
+                        )(xaf_item_node(head(tail(al_at(b0_nd, 1))))))):
+                        b0_lead = xaf_append(after_bnds, xaf_strip_blank_triv(xaf_item_triv(b0_it), None))
+                        b0_eol = ([cons(sym("cmt"), xaf_item_eol(b0_it))] if (al_len(xaf_item_eol(b0_it)) > 0) else None)
+                        iitems = al_at(b0_nd, 1)
+                        ihd_it = xaf_prepend_triv_to_item(b0_lead, head(iitems))
+                        next_nd = xaf_mk_list_node(cons(ihd_it, tail(iitems)), al_at(b0_nd, 2))
+                        return xaf_flatten_let_loop(next_nd, nacc, xaf_append(b0_eol, ntrail), True, bound)
+                    elif al_truthy(any_merged):
+                        body2 = (
+                            body
+                            if (after_bnds is None)
+                            else cons(xaf_prepend_triv_to_item(after_bnds, head(body)), tail(body))
+                        )
+                        return (True, xaf_mk_list_node(cons(xaf_mk_sym_item("let*"), cons(xaf_mk_item(None, xaf_mk_list_node(nacc, None), ""), body2)), ntrail))
+                    else:
+                        return (None, cur_nd)
                 elif al_truthy(any_merged):
                     body2 = (
                         body
@@ -2352,15 +2579,6 @@ def xaf_flatten_let_loop(cur_nd, acc_bnds, acc_trail, any_merged, bound):
                     return (True, xaf_mk_list_node(cons(xaf_mk_sym_item("let*"), cons(xaf_mk_item(None, xaf_mk_list_node(nacc, None), ""), body2)), ntrail))
                 else:
                     return (None, cur_nd)
-            elif al_truthy(any_merged):
-                body2 = (
-                    body
-                    if (after_bnds is None)
-                    else cons(xaf_prepend_triv_to_item(after_bnds, head(body)), tail(body))
-                )
-                return (True, xaf_mk_list_node(cons(xaf_mk_sym_item("let*"), cons(xaf_mk_item(None, xaf_mk_list_node(nacc, None), ""), body2)), ntrail))
-            else:
-                return (None, cur_nd)
 
 # Transform C: Nested else-if chains -> (cond ...)
 # Reject `t`/`else`/`otherwise` as `if` tests when building `cond` so default clauses aren't misread.
@@ -2740,7 +2958,7 @@ def xaf_core_unshadowed_p(sym_2, bound, fctx):
         al_bool((bound.get(sym_2) is None)) and
         (
             al_bool((topdefs.get(sym_2) is None)) and
-            (al_bool((mcnts.get(sym_2) is None)) and al_bool((bound.get(("__xaf_mac__" + sym_2)) is None)))
+            (al_bool((mcnts.get(sym_2) is None)) and al_bool((not al_truthy(xaf_has_mac_p(sym_2, bound)))))
         )
     )
 
@@ -5104,20 +5322,36 @@ def xaf_xform_let_bnds(bitems, eval_bound, cur_bound, seq_p, flags, acc, any_chg
     else:
         bi = head(bitems)
         bnd = xaf_item_node(bi)
-        if (al_eq(al_at(bnd, 0), sym("list")) and al_num_eq(xaf_list_len(al_at(bnd, 1)), 2)):
-            lhs_it = head(al_at(bnd, 1))
-            rhs_it = head(tail(al_at(bnd, 1)))
-            nm = xaf_bnd_lhs_sym(bnd)
-            tag = (sym("uniq") if al_truthy(xaf_lhs_is_uniq_p(xaf_item_node(lhs_it), cur_bound)) else True)
+        if (al_eq(al_at(bnd, 0), sym("list")) and
+            al_truthy((
+                lambda bs:
+                    (pairp(bs) and (pairp(tail(bs)) and al_bool((tail(tail(bs)) is None))))
+            )(al_at(bnd, 1)))):
+            bs = al_at(bnd, 1)
+            lhs_it = head(bs)
+            rhs_it = head(tail(bs))
+            lhs_nd = xaf_item_node(lhs_it)
+            rhs_nd = xaf_item_node(rhs_it)
+            nm = (al_at(lhs_nd, 2) if al_truthy(xaf_is_sym_node(lhs_nd)) else (al_at(xaf_item_node(head(al_at(lhs_nd, 1))), 2) if (al_eq(al_at(lhs_nd, 0), sym("list")) and
+                pairp(al_at(lhs_nd, 1)) and
+                al_truthy(xaf_is_sym_node(xaf_item_node(head(al_at(lhs_nd, 1)))))) else None))
+            tag = (
+                sym("uniq")
+                if (al_eq(al_at(lhs_nd, 0), sym("list")) and al_truthy(xaf_lhs_is_uniq_p(lhs_nd, cur_bound)))
+                else True
+            )
             eb = (cur_bound if al_truthy(seq_p) else eval_bound)
             nb = (cur_bound if (nm is None) else map_put(cur_bound, nm, tag))
-            chg, rhs2 = xaf_xform_node(xaf_item_node(rhs_it), eb, flags)
-            bi2 = (
-                xaf_item_with_node(bi, xaf_mk_list_node([lhs_it, xaf_item_with_node(rhs_it, rhs2)], al_at(bnd, 2)))
-                if al_truthy(chg)
-                else bi
-            )
-            return xaf_xform_let_bnds(tail(bitems), eval_bound, nb, seq_p, flags, cons(bi2, acc), (any_chg if al_truthy(any_chg) else chg))
+            if al_eq(al_at(rhs_nd, 0), sym("list")):
+                chg, rhs2 = xaf_xform_node(rhs_nd, eb, flags)
+                bi2 = (
+                    xaf_item_with_node(bi, xaf_mk_list_node([lhs_it, xaf_item_with_node(rhs_it, rhs2)], al_at(bnd, 2)))
+                    if al_truthy(chg)
+                    else bi
+                )
+                return xaf_xform_let_bnds(tail(bitems), eval_bound, nb, seq_p, flags, cons(bi2, acc), (any_chg if al_truthy(any_chg) else chg))
+            else:
+                return xaf_xform_let_bnds(tail(bitems), eval_bound, nb, seq_p, flags, cons(bi, acc), any_chg)
         else:
             return xaf_xform_let_bnds(tail(bitems), eval_bound, cur_bound, seq_p, flags, cons(bi, acc), any_chg)
 
@@ -5231,7 +5465,8 @@ def xaf_xform_let_form(nd, hn, bound, flags):
             )
             flat2, fnd2 = (
     xaf_flatten_let_loop(cur, None, None, None, bound)
-    if (al_truthy(al_at(flags, 0)) and
+    if (al_truthy(bdchg) and
+        al_truthy(al_at(flags, 0)) and
         (not ("let*" in bound)) and
         (al_equal(fhn, "let") or al_equal(fhn, "let*")))
     else (None, cur)
@@ -5370,140 +5605,205 @@ def xaf_xform_node(nd, bound, flags):
     else:
         return xaf_xform_node_inner(nd, bound, flags)
 
+# Check whether a head symbol belongs to the skip-untouched special/declaration forms (fast first-byte dispatch).
+# local
+def xaf_skip_head_p(hn: str, c0: int) -> bool:
+    __xar_case_k = c0
+    if al_equal(__xar_case_k, 113):
+        return (al_equal(hn, "quote") or al_equal(hn, "quasiquote"))
+    elif al_equal(__xar_case_k, 117):
+        return (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing"))
+    elif al_equal(__xar_case_k, 100):
+        return (al_equal(hn, "defmacro") or (al_equal(hn, "defstruct") or al_equal(hn, "data")))
+    elif al_equal(__xar_case_k, 95):
+        return al_equal(hn, "__xa_vec_lit")
+    elif al_equal(__xar_case_k, 115):
+        return al_equal(hn, "struct")
+    elif al_equal(__xar_case_k, 101):
+        return (al_equal(hn, "export") or (al_equal(hn, "extern-c") or al_equal(hn, "export-c")))
+    elif al_equal(__xar_case_k, 105):
+        return al_equal(hn, "import")
+    elif al_equal(__xar_case_k, 108):
+        return al_equal(hn, "law")
+    elif al_equal(__xar_case_k, 98):
+        return al_equal(hn, "bidi-law")
+    elif al_equal(__xar_case_k, 118):
+        return al_equal(hn, "verify-theorem")
+    else:
+        return None
+
+# Transform a normal function-call list node, skipping head inspection and `xaf-finish-list-node` in standard mode.
+# local
+def xaf_xform_call_default(nd, items, bound, flags):
+    if ((not al_truthy(al_at(flags, 4))) and
+        (not al_eq(al_at(xaf_item_node(head(items)), 0), sym("list")))):
+        chg, xs2 = xaf_xform_items(tail(items), bound, flags)
+        if al_truthy(chg):
+            return (True, xaf_mk_list_node(cons(head(items), xs2), al_at(nd, 2)))
+        else:
+            return (None, nd)
+    else:
+        chg, xs2 = xaf_xform_items(items, bound, flags)
+        return xaf_finish_list_node(chg, xs2, al_at(nd, 2), nd, bound, flags)
+
 # Dispatch lexical-scope-aware AST transformations across all Alien special forms and function calls.
 def xaf_xform_node_inner(nd, bound, flags):
     k = al_at(nd, 0)
-    if (al_eq(k, sym("atom")) or
-        al_eq(k, sym("quote")) or
-        al_eq(k, sym("vec")) or
-        al_eq(k, sym("dot"))):
+    if (not al_eq(k, sym("list"))):
         return (None, nd)
-    elif al_eq(k, sym("list")):
+    else:
         items = al_at(nd, 1)
         if (items is None):
             return (None, nd)
         else:
             hn = xaf_sym_low(xaf_item_node(head(items)))
-            if (al_equal(hn, "quote") or
-                al_equal(hn, "quasiquote") or
-                al_equal(hn, "unquote") or
-                al_equal(hn, "unquote-splicing") or
-                al_equal(hn, "defmacro") or
-                al_equal(hn, "__xa_vec_lit") or
-                al_equal(hn, "struct") or
-                al_equal(hn, "defstruct") or
-                al_equal(hn, "data") or
-                al_equal(hn, "export") or
-                al_equal(hn, "import") or
-                al_equal(hn, "extern-c") or
-                al_equal(hn, "export-c") or
-                al_equal(hn, "law") or
-                al_equal(hn, "bidi-law") or
-                al_equal(hn, "verify-theorem") or
-                al_truthy(xaf_is_user_mac_p(hn, bound)) or
-                (al_truthy(al_at(flags, 4)) and
-                    (al_equal(hn, "requires") or
-                        al_equal(hn, "ensures") or
-                        al_equal(hn, "decreases") or
-                        al_equal(hn, "invariant") or
-                        al_truthy(xaf_is_t1_active_head_p(hn, bound))))):
-                return (None, nd)
-            elif (al_truthy(xaf_defun_head_p(hn)) and
-                (xaf_list_len(items) >= 4) and
-                al_eq(al_at(xaf_item_node(nth(2, items)), 0), sym("list"))):
-                hdr_nd = xaf_item_node(head(tail(items)))
-                pitems = al_at(xaf_item_node(nth(2, items)), 1)
-                b1 = (
-                    map_put(bound, "__xaf_fn_tparams__", xaf_type_hdr_tparams(hdr_nd))
-                    if al_eq(al_at(hdr_nd, 0), sym("list"))
-                    else bound
-                )
-                b2 = xaf_bind_params_map(pitems, b1)
-                hdr, rest1 = xaf_skip_defun_header(tail(tail(tail(items))))
-                ctrs, body = xaf_skip_defun_contracts(rest1, None)
-                chg, body2 = xaf_xform_items(body, b2, flags)
-                return xaf_ret_list_if(chg, cons(
-                    head(items),
-                    cons(head(tail(items)), cons(nth(2, items), xaf_append(hdr, xaf_append(ctrs, body2))))
-                ), al_at(nd, 2), nd)
-            elif (al_equal(hn, "module") and (xaf_list_len(items) >= 3)):
-                modn = xaf_sym_low(xaf_item_node(head(tail(items))))
-                mmacs = xaf_collect_mod_macs(tail(tail(items)), None)
-                mtypes = bound.get("__xaf_mtypes__")
-                mb00 = xaf_add_mac_names(None, mmacs, bound)
-                mb0 = (
-                    map_put(mb00, "__xaf_types__", mtypes.get(modn))
-                    if ((not (modn is None)) and (not (mtypes is None)) and (modn in mtypes))
-                    else mb00
-                )
-                if al_truthy(al_at(flags, 4)):
-                    mmods = bound.get("__xaf_mmods__")
-                    mexports = bound.get("__xaf_mexports__")
-                    ftd = bound.get("__xaf_file_topdefs__")
-                    mfctx = xaf_build_fold_ctx_init(tail(tail(items)), True, ftd)
-                    maconf = xaf_collect_alias_conflicts(tail(tail(items)), mmods, {})
-                    mb = map_put(mb0, "__xaf_fold_ctx__", mfctx)
-                    chg, b2 = xaf_xform_scope_items(tail(tail(items)), mb, flags, mmods, mexports, maconf, None, None)
-                    return xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2), nd)
-                else:
-                    chg, b2 = xaf_xform_decl_items(tail(tail(items)), mb0, flags, None, None)
-                    return xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2), nd)
-            elif ((al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")) and
-                (xaf_list_len(items) >= 3)):
-                return xaf_xform_let_form(nd, hn, bound, flags)
-            elif ((al_equal(hn, "mv-let") or al_equal(hn, "bind")) and
-                (xaf_list_len(items) >= 4) and
-                al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))):
-                vitems = al_at(xaf_item_node(head(tail(items))), 1)
-                b2 = xaf_bind_params_map(vitems, bound)
-                chg1, p2 = xaf_xform_node(xaf_item_node(nth(2, items)), bound, flags)
-                chg2, bd2 = xaf_xform_items(tail(tail(tail(items))), b2, flags)
-                return xaf_finish_list_node((chg1 if al_truthy(chg1) else chg2), cons(head(items), cons(head(tail(items)), cons(xaf_item_with_node(nth(2, items), p2), bd2))), al_at(nd, 2), nd, bound, flags)
-            elif (al_equal(hn, "lambda") and
-                (xaf_list_len(items) >= 3) and
-                al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))):
-                b2 = xaf_bind_params_map(al_at(xaf_item_node(head(tail(items))), 1), bound)
-                lhdr, lbody = xaf_skip_lambda_header(tail(tail(items)))
-                chg, bd2 = xaf_xform_items(lbody, b2, flags)
-                return xaf_finish_list_node(chg, cons(head(items), cons(head(tail(items)), xaf_append(lhdr, bd2))), al_at(nd, 2), nd, bound, flags)
-            elif al_equal(hn, "if"):
-                return xaf_xform_if_form(nd, bound, flags)
-            elif (al_equal(hn, "case") and (xaf_list_len(items) >= 2)):
-                chg1, k2 = xaf_xform_node(xaf_item_node(head(tail(items))), bound, flags)
-                chg2, c2 = xaf_xform_case_cls(tail(tail(items)), bound, flags, None, None)
-                return xaf_finish_list_node((chg1 if al_truthy(chg1) else chg2), cons(head(items), cons(xaf_item_with_node(head(tail(items)), k2), c2)), al_at(nd, 2), nd, bound, flags)
-            elif (al_equal(hn, "match") and (xaf_list_len(items) >= 2)):
-                chg1, s2 = xaf_xform_node(xaf_item_node(head(tail(items))), bound, flags)
-                chg2, c2 = xaf_xform_match_cls(tail(tail(items)), bound, flags, None, None)
-                return xaf_finish_list_node((chg1 if al_truthy(chg1) else chg2), cons(head(items), cons(xaf_item_with_node(head(tail(items)), s2), c2)), al_at(nd, 2), nd, bound, flags)
-            elif al_equal(hn, "recv-match"):
-                chg, c2 = xaf_xform_match_cls(tail(items), bound, flags, None, None)
-                return xaf_finish_list_node(chg, cons(head(items), c2), al_at(nd, 2), nd, bound, flags)
-            elif (al_equal(hn, "->>") and pairp(tail(items))):
-                chg1, init2 = xaf_xform_node(xaf_item_node(head(tail(items))), bound, flags)
-                chg2, steps2 = xaf_xform_thread_steps(tail(tail(items)), bound, flags, None, None)
-                return xaf_finish_list_node((chg1 if al_truthy(chg1) else chg2), cons(
-                    head(items),
-                    cons(
-                        (xaf_item_with_node(head(tail(items)), init2) if al_truthy(chg1) else head(tail(items))),
-                        steps2
-                    )
-                ), al_at(nd, 2), nd, bound, flags)
-            elif al_equal(hn, "cond"):
-                chg, cls2 = xaf_xform_cond_cls(tail(items), bound, flags, None, None)
-                return xaf_finish_list_node(chg, cons(head(items), cls2), al_at(nd, 2), nd, bound, flags)
-            elif (al_truthy(al_at(flags, 3)) and
-                (al_equal(hn, "and") or al_equal(hn, "or")) and
-                (not (hn in bound)) and
-                pairp(tail(items))):
-                achg, a2 = xaf_xform_items(tail(items), bound, flags)
-                fchg, flat_a, ftrail = xaf_flatten_andor_items(a2, hn, None, None, al_at(nd, 2), None)
-                return xaf_finish_list_node((achg if al_truthy(achg) else fchg), cons(head(items), flat_a), ftrail, nd, bound, flags)
+            if ((hn is None) or al_num_eq(al_len(hn), 0)):
+                return xaf_xform_call_default(nd, items, bound, flags)
             else:
-                chg, xs2 = xaf_xform_items(items, bound, flags)
-                return xaf_finish_list_node(chg, xs2, al_at(nd, 2), nd, bound, flags)
-    else:
-        return (None, nd)
+                c0 = al_at(hn, 0)
+                if (al_truthy(xaf_skip_head_p(hn, c0)) or
+                    al_truthy(xaf_is_user_mac_p(hn, bound)) or
+                    (al_truthy(al_at(flags, 4)) and
+                        (al_equal(hn, "requires") or
+                            al_equal(hn, "ensures") or
+                            al_equal(hn, "decreases") or
+                            al_equal(hn, "invariant") or
+                            al_truthy(xaf_is_t1_active_head_p(hn, bound))))):
+                    return (None, nd)
+                else:
+                    __xar_case_k = c0
+                    if al_equal(__xar_case_k, 100):
+                        if (al_truthy(xaf_defun_head_p(hn)) and
+                            (xaf_list_len(items) >= 4) and
+                            al_eq(al_at(xaf_item_node(nth(2, items)), 0), sym("list"))):
+                            hdr_nd = xaf_item_node(head(tail(items)))
+                            pitems = al_at(xaf_item_node(nth(2, items)), 1)
+                            b1 = (
+                                map_put(bound, "__xaf_fn_tparams__", xaf_type_hdr_tparams(hdr_nd))
+                                if al_eq(al_at(hdr_nd, 0), sym("list"))
+                                else bound
+                            )
+                            b2 = xaf_bind_params_map(pitems, b1)
+                            hdr, rest1 = xaf_skip_defun_header(tail(tail(tail(items))))
+                            ctrs, body = xaf_skip_defun_contracts(rest1, None)
+                            chg, body2 = xaf_xform_items(body, b2, flags)
+                            return xaf_ret_list_if(chg, cons(
+                                head(items),
+                                cons(head(tail(items)), cons(nth(2, items), xaf_append(hdr, xaf_append(ctrs, body2))))
+                            ), al_at(nd, 2), nd)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    elif al_equal(__xar_case_k, 109):
+                        if (al_equal(hn, "module") and (xaf_list_len(items) >= 3)):
+                            modn = xaf_sym_low(xaf_item_node(head(tail(items))))
+                            mmacs = xaf_collect_mod_macs(tail(tail(items)), None)
+                            mtypes = bound.get("__xaf_mtypes__")
+                            mb00 = xaf_add_mac_names(None, mmacs, bound)
+                            mb0 = (
+                                map_put(mb00, "__xaf_types__", mtypes.get(modn))
+                                if ((not (modn is None)) and (not (mtypes is None)) and (modn in mtypes))
+                                else mb00
+                            )
+                            if al_truthy(al_at(flags, 4)):
+                                mmods = bound.get("__xaf_mmods__")
+                                mexports = bound.get("__xaf_mexports__")
+                                ftd = bound.get("__xaf_file_topdefs__")
+                                mfctx = xaf_build_fold_ctx_init(tail(tail(items)), True, ftd)
+                                maconf = xaf_collect_alias_conflicts(tail(tail(items)), mmods, {})
+                                mb = map_put(mb0, "__xaf_fold_ctx__", mfctx)
+                                chg, b2 = xaf_xform_scope_items(tail(tail(items)), mb, flags, mmods, mexports, maconf, None, None)
+                                return xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2), nd)
+                            else:
+                                chg, b2 = xaf_xform_decl_items(tail(tail(items)), mb0, flags, None, None)
+                                return xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2), nd)
+                        elif (al_equal(hn, "mv-let") and
+                            (xaf_list_len(items) >= 4) and
+                            al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))):
+                            vitems = al_at(xaf_item_node(head(tail(items))), 1)
+                            b2 = xaf_bind_params_map(vitems, bound)
+                            chg1, p2 = xaf_xform_node(xaf_item_node(nth(2, items)), bound, flags)
+                            chg2, bd2 = xaf_xform_items(tail(tail(tail(items))), b2, flags)
+                            return xaf_finish_list_node((chg1 if al_truthy(chg1) else chg2), cons(head(items), cons(head(tail(items)), cons(xaf_item_with_node(nth(2, items), p2), bd2))), al_at(nd, 2), nd, bound, flags)
+                        elif (al_equal(hn, "match") and (xaf_list_len(items) >= 2)):
+                            chg1, s2 = xaf_xform_node(xaf_item_node(head(tail(items))), bound, flags)
+                            chg2, c2 = xaf_xform_match_cls(tail(tail(items)), bound, flags, None, None)
+                            return xaf_finish_list_node((chg1 if al_truthy(chg1) else chg2), cons(head(items), cons(xaf_item_with_node(head(tail(items)), s2), c2)), al_at(nd, 2), nd, bound, flags)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    elif al_equal(__xar_case_k, 108):
+                        if ((al_equal(hn, "let") or al_equal(hn, "let*")) and (xaf_list_len(items) >= 3)):
+                            return xaf_xform_let_form(nd, hn, bound, flags)
+                        elif (al_equal(hn, "lambda") and
+                            (xaf_list_len(items) >= 3) and
+                            al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))):
+                            b2 = xaf_bind_params_map(al_at(xaf_item_node(head(tail(items))), 1), bound)
+                            lhdr, lbody = xaf_skip_lambda_header(tail(tail(items)))
+                            chg, bd2 = xaf_xform_items(lbody, b2, flags)
+                            return xaf_finish_list_node(chg, cons(head(items), cons(head(tail(items)), xaf_append(lhdr, bd2))), al_at(nd, 2), nd, bound, flags)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    elif al_equal(__xar_case_k, 112):
+                        if (al_equal(hn, "par-let") and (xaf_list_len(items) >= 3)):
+                            return xaf_xform_let_form(nd, hn, bound, flags)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    elif al_equal(__xar_case_k, 98):
+                        if (al_equal(hn, "bind") and
+                            (xaf_list_len(items) >= 4) and
+                            al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))):
+                            vitems = al_at(xaf_item_node(head(tail(items))), 1)
+                            b2 = xaf_bind_params_map(vitems, bound)
+                            chg1, p2 = xaf_xform_node(xaf_item_node(nth(2, items)), bound, flags)
+                            chg2, bd2 = xaf_xform_items(tail(tail(tail(items))), b2, flags)
+                            return xaf_finish_list_node((chg1 if al_truthy(chg1) else chg2), cons(head(items), cons(head(tail(items)), cons(xaf_item_with_node(nth(2, items), p2), bd2))), al_at(nd, 2), nd, bound, flags)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    elif al_equal(__xar_case_k, 105):
+                        if al_equal(hn, "if"):
+                            return xaf_xform_if_form(nd, bound, flags)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    elif al_equal(__xar_case_k, 99):
+                        if al_equal(hn, "cond"):
+                            chg, cls2 = xaf_xform_cond_cls(tail(items), bound, flags, None, None)
+                            return xaf_finish_list_node(chg, cons(head(items), cls2), al_at(nd, 2), nd, bound, flags)
+                        elif (al_equal(hn, "case") and (xaf_list_len(items) >= 2)):
+                            chg1, k2 = xaf_xform_node(xaf_item_node(head(tail(items))), bound, flags)
+                            chg2, c2 = xaf_xform_case_cls(tail(tail(items)), bound, flags, None, None)
+                            return xaf_finish_list_node((chg1 if al_truthy(chg1) else chg2), cons(head(items), cons(xaf_item_with_node(head(tail(items)), k2), c2)), al_at(nd, 2), nd, bound, flags)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    elif al_equal(__xar_case_k, 114):
+                        if al_equal(hn, "recv-match"):
+                            chg, c2 = xaf_xform_match_cls(tail(items), bound, flags, None, None)
+                            return xaf_finish_list_node(chg, cons(head(items), c2), al_at(nd, 2), nd, bound, flags)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    elif al_equal(__xar_case_k, 45):
+                        if (al_equal(hn, "->>") and pairp(tail(items))):
+                            chg1, init2 = xaf_xform_node(xaf_item_node(head(tail(items))), bound, flags)
+                            chg2, steps2 = xaf_xform_thread_steps(tail(tail(items)), bound, flags, None, None)
+                            return xaf_finish_list_node((chg1 if al_truthy(chg1) else chg2), cons(
+                                head(items),
+                                cons(
+                                    (xaf_item_with_node(head(tail(items)), init2) if al_truthy(chg1) else head(tail(items))),
+                                    steps2
+                                )
+                            ), al_at(nd, 2), nd, bound, flags)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    elif al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 111):
+                        if (al_truthy(al_at(flags, 3)) and
+                            (al_equal(hn, "and") or al_equal(hn, "or")) and
+                            (not (hn in bound)) and
+                            pairp(tail(items))):
+                            achg, a2 = xaf_xform_items(tail(items), bound, flags)
+                            fchg, flat_a, ftrail = xaf_flatten_andor_items(a2, hn, None, None, al_at(nd, 2), None)
+                            return xaf_finish_list_node((achg if al_truthy(achg) else fchg), cons(head(items), flat_a), ftrail, nd, bound, flags)
+                        else:
+                            return xaf_xform_call_default(nd, items, bound, flags)
+                    else:
+                        return xaf_xform_call_default(nd, items, bound, flags)
 
 # Splice nested same-operator `(and ...)` or `(or ...)` children while preserving comments and skipping 0-arg forms.
 def xaf_flatten_andor_items(items, op, acc, acc_trail, orig_trail, chg):
@@ -6006,13 +6306,13 @@ def xaf_emit_checked(src: str, sb_pfx: str, items, trail):
     out = bytes_concat(reverse(cons(xaf_emit_triv(trail, 0, None), body)))
     return xaf_checked_out(sb_pfx, out)
 
-# The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. A source it rejects is
-# rejected with its message; a source it accepts but this CST reader does not is an internal reader disagreement (fail closed);
-# and a rewritten file that try-parse-lisp no longer reads is never returned.
+# The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. Run it inside
+# an arena and drop the parsed AST immediately on ok so large files never pin tens of MB on the GC heap.
 def xaf_ref_parse(src: str) -> XafParseRes:
+    # with-arena
     r = try_parse_lisp(src)
     if al_eq(al_at(r, 0), sym("ok")):
-        return cons(True, al_at(r, 1))
+        return cons(True, None)
     else:
         return cons(None, al_at(r, 1))
 
@@ -6052,31 +6352,440 @@ def xaf_guard_lead_shebang(sb_pfx: str, items):
         else:
             return items
 
+# Advance past ASCII whitespace and `;`-to-newline comments during zero-CST raw prescanning.
+# local
+def xaf_raw_skip_ws(src: str, i: int, n: int) -> int:
+    p = bytes_skip_ws(src, i)
+    if (p >= n):
+        return n
+    elif al_num_eq(al_at(src, p), 59):
+        nl = bytes_find_byte(src, al_wrap((p + 1)), 10)
+        if (nl < 0):
+            return n
+        else:
+            return xaf_raw_skip_ws(src, al_wrap((nl + 1)), n)
+    else:
+        return p
+
+# Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, returning `(values ok next-pos)` without CST allocation.
+# local
+def xaf_raw_skip_balanced(src: str, i: int, n: int, depth: int):
+    p = xaf_raw_skip_ws(src, i, n)
+    if (p >= n):
+        return (None, n)
+    else:
+        c = al_at(src, p)
+        if al_num_eq(c, 41):
+            if (depth <= 1):
+                return (True, al_wrap((p + 1)))
+            else:
+                return xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, al_wrap((depth - 1)))
+        elif al_num_eq(c, 40):
+            return xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, al_wrap((depth + 1)))
+        elif (al_num_eq(c, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
+            return xaf_raw_skip_balanced(src, al_wrap((p + 2)), n, al_wrap((depth + 1)))
+        elif (al_num_eq(c, 34) or al_num_eq(c, 124)):
+            ok, end_pos, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, 0)
+            if (ok is None):
+                return (None, n)
+            else:
+                return xaf_raw_skip_balanced(src, end_pos, n, depth)
+        elif (al_num_eq(c, 39) or al_num_eq(c, 96)):
+            return xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, depth)
+        elif al_num_eq(c, 44):
+            step = (2 if ((al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 64)) else 1)
+            return xaf_raw_skip_balanced(src, al_wrap((p + step)), n, depth)
+        else:
+            end = bytes_scan_atom(src, p)
+            return xaf_raw_skip_balanced(src, (al_wrap((p + 1)) if (end <= p) else end), n, depth)
+
+# Skip one single raw datum (used for quoted forms that `xaf-items-have-uq-or-imp-loop` does not descend into).
+# local
+def xaf_raw_skip_datum(src: str, i: int, n: int):
+    p = xaf_raw_skip_ws(src, i, n)
+    if (p >= n):
+        return (None, n)
+    else:
+        c = al_at(src, p)
+        if al_num_eq(c, 41):
+            return (None, p)
+        elif al_num_eq(c, 40):
+            return xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, 1)
+        elif (al_num_eq(c, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
+            return xaf_raw_skip_balanced(src, al_wrap((p + 2)), n, 1)
+        elif (al_num_eq(c, 34) or al_num_eq(c, 124)):
+            ok, end_pos, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, 0)
+            if (ok is None):
+                return (None, n)
+            else:
+                return (True, end_pos)
+        elif (al_num_eq(c, 39) or al_num_eq(c, 96)):
+            return xaf_raw_skip_datum(src, al_wrap((p + 1)), n)
+        elif al_num_eq(c, 44):
+            step = (2 if ((al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 64)) else 1)
+            return xaf_raw_skip_datum(src, al_wrap((p + step)), n)
+        else:
+            end = bytes_scan_atom(src, p)
+            return (True, (al_wrap((p + 1)) if (end <= p) else end))
+
+# Scan a balanced list body (`depth >= 1`) without building CST nodes, tracking whether any unquoted `(import ...)` or non-cap `!Type` appears.
+# local
+def xaf_scan_uq_and_skip(src: str, i: int, n: int, depth: int, at_head: bool, has_uq: bool):
+    p = xaf_raw_skip_ws(src, i, n)
+    if (p >= n):
+        return (None, n, has_uq)
+    else:
+        c = al_at(src, p)
+        if al_num_eq(c, 41):
+            if (depth <= 1):
+                return (True, al_wrap((p + 1)), has_uq)
+            else:
+                return xaf_scan_uq_and_skip(src, al_wrap((p + 1)), n, al_wrap((depth - 1)), None, has_uq)
+        elif al_num_eq(c, 40):
+            if al_truthy(has_uq):
+                ok, end = xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, al_wrap((depth + 1)))
+                return (ok, end, True)
+            else:
+                return xaf_scan_uq_and_skip(src, al_wrap((p + 1)), n, al_wrap((depth + 1)), True, None)
+        elif (al_num_eq(c, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
+            ok, end = xaf_raw_skip_balanced(src, al_wrap((p + 2)), n, 1)
+            if (ok is None):
+                return (None, n, has_uq)
+            else:
+                return xaf_scan_uq_and_skip(src, end, n, depth, None, has_uq)
+        elif (al_num_eq(c, 39) or al_num_eq(c, 96) or al_num_eq(c, 44)):
+            step = (
+                2
+                if (al_num_eq(c, 44) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 64))
+                else 1
+            )
+            ok, end = xaf_raw_skip_datum(src, al_wrap((p + step)), n)
+            if (ok is None):
+                return (None, n, has_uq)
+            else:
+                return xaf_scan_uq_and_skip(src, end, n, depth, None, has_uq)
+        elif al_num_eq(c, 34):
+            ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 34, 0)
+            if (ok is None):
+                return (None, n, has_uq)
+            else:
+                return xaf_scan_uq_and_skip(src, end, n, depth, None, has_uq)
+        elif al_num_eq(c, 124):
+            ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 124, 0)
+            if (ok is None):
+                return (None, n, has_uq)
+            else:
+                nuq = (
+                    True
+                    if al_truthy(has_uq)
+                    else (
+                        lambda low:
+                            al_or(
+                                (al_equal(low, "import") if al_truthy(at_head) else None),
+                                lambda: (
+                                    al_bool((al_len(low) > 1)) and
+                                    (al_bool(al_num_eq(al_at(low, 0), 33)) and al_bool((not al_truthy(xaf_cap_sym_p(low)))))
+                                )
+                            )
+                    )(xaf_bar_low(al_sub(src, p, end)))
+                )
+                if al_truthy(nuq):
+                    ok2, end2 = xaf_raw_skip_balanced(src, end, n, depth)
+                    return (ok2, end2, True)
+                else:
+                    return xaf_scan_uq_and_skip(src, end, n, depth, None, None)
+        else:
+            end = bytes_scan_atom(src, p)
+            nuq = (True if al_truthy(has_uq) else (al_bool((not al_truthy(xaf_cap_sym_p(xaf_fast_downcase(al_sub(src, p, end)))))) if (al_num_eq(c, 33) and (al_wrap((end - p)) > 1)) else (al_equal(xaf_fast_downcase(al_sub(src, p, end)), "import") if (al_truthy(at_head) and
+                al_num_eq(al_wrap((end - p)), 6) and
+                (al_num_eq(c, 105) or al_num_eq(c, 73))) else None)))
+            if al_truthy(nuq):
+                ok2, end2 = xaf_raw_skip_balanced(src, end, n, depth)
+                return (ok2, end2, True)
+            else:
+                return xaf_scan_uq_and_skip(src, end, n, depth, None, None)
+
+# Extract the lowercased function name (second token or `(name ...)` head) from a raw `(def* ...)` header.
+# local
+def xaf_raw_peek_defun_name(src: str, i: int, n: int) -> Any:
+    p0 = xaf_raw_skip_ws(src, i, n)
+    if (p0 >= n):
+        return None
+    else:
+        c0 = al_at(src, p0)
+        p = (xaf_raw_skip_ws(src, al_wrap((p0 + 1)), n) if al_num_eq(c0, 40) else p0)
+        if (p >= n):
+            return None
+        else:
+            c = al_at(src, p)
+            if (al_num_eq(c, 40) or
+                al_num_eq(c, 41) or
+                al_num_eq(c, 34) or
+                al_num_eq(c, 39) or
+                al_num_eq(c, 96) or
+                al_num_eq(c, 44)):
+                return None
+            elif al_num_eq(c, 124):
+                ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 124, 0)
+                if al_truthy(ok):
+                    return xaf_bar_low(al_sub(src, p, end))
+                else:
+                    return None
+            else:
+                end = bytes_scan_atom(src, p)
+                raw = al_sub(src, p, end)
+                if ((al_num_eq(c, 45) or al_num_eq(c, 43) or ((c >= 48) and (c <= 57))) and
+                    al_truthy(xaf_atom_is_num_p(raw))):
+                    return None
+                else:
+                    return xaf_fast_downcase(raw)
+
+# Confirm a raw `has-uq` hit on one top-level form at offset `p` via exact CST `xaf-items-have-uq-or-imp-loop` inside an arena.
+# local
+def xaf_stream_confirm_uq(src: str, p: int, n: int) -> str:
+    # with-arena
+    st, it, _end, _ls = xaf_parse_one_loop(src, p, n, 0, None, None, None)
+    if (not al_eq(st, sym("ok"))):
+        return sym("err")
+    elif al_truthy(xaf_items_have_uq_or_imp_loop([it], None)):
+        return sym("yes")
+    else:
+        return sym("no")
+
+# Pass 1 of streaming formatter: scan top-level forms collecting declaration CST items, local def names, and `!Type`/`import` presence.
+# local
+def xaf_stream_prescan(src: str, i: int, n: int, decls: list[list[Any]], ldefs: dict[Any, Any], has_uq: bool):
+    p = xaf_raw_skip_ws(src, i, n)
+    if (p >= n):
+        return (sym("ok"), reverse(decls), ldefs, has_uq)
+    else:
+        c = al_at(src, p)
+        if al_num_eq(c, 41):
+            return (sym("err"), None, ldefs, has_uq)
+        elif (al_num_eq(c, 39) or al_num_eq(c, 96) or al_num_eq(c, 44)):
+            step = (
+                2
+                if (al_num_eq(c, 44) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 64))
+                else 1
+            )
+            ok, end = xaf_raw_skip_datum(src, al_wrap((p + step)), n)
+            if (ok is None):
+                return (sym("err"), None, ldefs, has_uq)
+            else:
+                return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
+        elif (al_num_eq(c, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
+            ok, end = xaf_raw_skip_balanced(src, al_wrap((p + 2)), n, 1)
+            if (ok is None):
+                return (sym("err"), None, ldefs, has_uq)
+            else:
+                return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
+        elif al_num_eq(c, 34):
+            ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 34, 0)
+            if (ok is None):
+                return (sym("err"), None, ldefs, has_uq)
+            else:
+                return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
+        elif al_num_eq(c, 124):
+            ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 124, 0)
+            if (ok is None):
+                return (sym("err"), None, ldefs, has_uq)
+            else:
+                nuq = (
+                    has_uq
+                    if al_truthy(has_uq)
+                    else (
+                        lambda low:
+                            (
+                                al_bool((al_len(low) > 1)) and
+                                (al_bool(al_num_eq(al_at(low, 0), 33)) and al_bool((not al_truthy(xaf_cap_sym_p(low)))))
+                            )
+                    )(xaf_bar_low(al_sub(src, p, end)))
+                )
+                return xaf_stream_prescan(src, end, n, decls, ldefs, nuq)
+        elif al_num_eq(c, 40):
+            hp = xaf_raw_skip_ws(src, al_wrap((p + 1)), n)
+            if (hp >= n):
+                return (sym("err"), None, ldefs, has_uq)
+            else:
+                hc = al_at(src, hp)
+                if al_num_eq(hc, 41):
+                    return xaf_stream_prescan(src, al_wrap((hp + 1)), n, decls, ldefs, has_uq)
+                elif al_num_eq(hc, 124):
+                    st, it, end, _ls = xaf_parse_one_loop(src, p, n, 0, None, None, None)
+                    if al_eq(st, sym("ok")):
+                        return xaf_stream_prescan(src, end, n, cons(it, decls), ldefs, has_uq)
+                    else:
+                        return (sym("err"), None, ldefs, has_uq)
+                elif (al_num_eq(hc, 40) or
+                    al_num_eq(hc, 34) or
+                    al_num_eq(hc, 39) or
+                    al_num_eq(hc, 96) or
+                    al_num_eq(hc, 44) or
+                    (al_num_eq(hc, 35) and (al_wrap((hp + 1)) < n) and al_num_eq(al_at(src, al_wrap((hp + 1))), 40))):
+                    ok, end, nuq = xaf_scan_uq_and_skip(src, hp, n, 1, None, has_uq)
+                    if (ok is None):
+                        return (sym("err"), None, ldefs, has_uq)
+                    elif ((not al_truthy(has_uq)) and al_truthy(nuq)):
+                        cf = xaf_stream_confirm_uq(src, p, n)
+                        if al_eq(cf, sym("err")):
+                            return (sym("err"), None, ldefs, has_uq)
+                        else:
+                            return xaf_stream_prescan(src, end, n, decls, ldefs, al_eq(cf, sym("yes")))
+                    else:
+                        return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
+                else:
+                    hend = bytes_scan_atom(src, hp)
+                    hlen = al_wrap((hend - hp))
+                    hn = xaf_fast_downcase(al_sub(src, hp, hend))
+                    if al_equal(hn, "module"):
+                        ok, end = xaf_raw_skip_balanced(src, hend, n, 1)
+                        if (ok is None):
+                            return (sym("err"), None, ldefs, has_uq)
+                        elif (al_wrap((al_wrap((end - p)) * 4)) > n):
+                            return (sym("fallback"), None, ldefs, has_uq)
+                        else:
+                            st, it, end2, _ls = xaf_parse_one_loop(src, p, n, 0, None, None, None)
+                            if al_eq(st, sym("ok")):
+                                return xaf_stream_prescan(src, end2, n, cons(it, decls), ldefs, has_uq)
+                            else:
+                                return (sym("err"), None, ldefs, has_uq)
+                    elif (al_equal(hn, "defmacro") or
+                        al_equal(hn, "import") or
+                        al_equal(hn, "type") or
+                        al_equal(hn, "struct") or
+                        al_equal(hn, "defstruct") or
+                        al_equal(hn, "data")):
+                        st, it, end, _ls = xaf_parse_one_loop(src, p, n, 0, None, None, None)
+                        if al_eq(st, sym("ok")):
+                            return xaf_stream_prescan(src, end, n, cons(it, decls), ldefs, has_uq)
+                        else:
+                            return (sym("err"), None, ldefs, has_uq)
+                    elif al_truthy(xaf_defun_head_p(hn)):
+                        fn = xaf_raw_peek_defun_name(src, hend, n)
+                        ldefs2 = (ldefs if (fn is None) else map_put(ldefs, fn, True))
+                        ok, end, nuq = xaf_scan_uq_and_skip(src, hend, n, 1, None, has_uq)
+                        if (ok is None):
+                            return (sym("err"), None, ldefs2, has_uq)
+                        elif ((not al_truthy(has_uq)) and al_truthy(nuq)):
+                            cf = xaf_stream_confirm_uq(src, p, n)
+                            if al_eq(cf, sym("err")):
+                                return (sym("err"), None, ldefs2, has_uq)
+                            else:
+                                return xaf_stream_prescan(src, end, n, decls, ldefs2, al_eq(cf, sym("yes")))
+                        else:
+                            return xaf_stream_prescan(src, end, n, decls, ldefs2, has_uq)
+                    else:
+                        nuq0 = (
+                            has_uq
+                            if al_truthy(has_uq)
+                            else (
+                                al_bool(al_num_eq(hc, 33)) and
+                                (al_bool((hlen > 1)) and al_bool((not al_truthy(xaf_cap_sym_p(hn)))))
+                            )
+                        )
+                        ok, end, nuq = xaf_scan_uq_and_skip(src, hend, n, 1, None, nuq0)
+                        if (ok is None):
+                            return (sym("err"), None, ldefs, has_uq)
+                        elif ((not al_truthy(has_uq)) and al_truthy(nuq)):
+                            cf = xaf_stream_confirm_uq(src, p, n)
+                            if al_eq(cf, sym("err")):
+                                return (sym("err"), None, ldefs, has_uq)
+                            else:
+                                return xaf_stream_prescan(src, end, n, decls, ldefs, al_eq(cf, sym("yes")))
+                        else:
+                            return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
+        else:
+            end = bytes_scan_atom(src, p)
+            nuq = (
+                has_uq
+                if al_truthy(has_uq)
+                else (
+                    al_bool(al_num_eq(c, 33)) and
+                    (
+                        al_bool((al_wrap((end - p)) > 1)) and
+                        al_bool((not al_truthy(xaf_cap_sym_p(xaf_fast_downcase(al_sub(src, p, end))))))
+                    )
+                )
+            )
+            return xaf_stream_prescan(src, end, n, decls, ldefs, nuq)
+
+# Pass 2 of streaming formatter: parse and check one top-level form at a time inside its own small arena.
+# local
+def xaf_stream_check_loop(src: str, pos: int, n: int, ls: int, b0: dict[Any, Any], flags: list[Any]) -> str:
+    step = (
+        lambda st, it, next_pos, next_ls:
+            ([sym("eof"), next_pos, next_ls] if al_eq(st, sym("eof")) else ([sym("err"), 0, 0] if al_eq(st, sym("err")) else (
+                lambda nd:
+                    (
+                        [sym("ok"), next_pos, next_ls]
+                        if al_equal(xaf_list_head_low(nd), "type")
+                        else (
+                            lambda chg, _nd2:
+                                [(sym("changed") if al_truthy(chg) else sym("ok")), next_pos, next_ls]
+                        )(*(xaf_xform_node(nd, b0, flags)))
+                    )
+            )(xaf_item_node(it))))
+    )(*(xaf_parse_one_loop(src, pos, n, ls, None, None, None)))
+    st = al_at(step, 0)
+    if al_eq(st, sym("ok")):
+        return xaf_stream_check_loop(src, al_at(step, 1), n, al_at(step, 2), b0, flags)
+    elif al_eq(st, sym("eof")):
+        return sym("clean")
+    elif al_eq(st, sym("changed")):
+        return sym("changed")
+    else:
+        return sym("err")
+
+# Format already-parsed CST items (building scope tables, transforming, emitting, and checking rewritten output).
+# local
+def xaf_format_parsed(src: str, flags: list[Any], items, trail):
+    sb_pfx = al_sub(src, 0, xaf_shebang_end(src))
+    has_uq = xaf_items_have_uq_or_imp_loop(items, None)
+    init_b = (map_put({}, "__xaf_uq_file__", True) if al_truthy(has_uq) else {})
+    b0, mmods, mexports = xaf_collect_macros_with_mods(items, init_b)
+    if al_truthy(al_vec_get_or(flags, 4, None)):
+        fctx0 = xaf_build_fold_ctx_init(items, None, None)
+        aconf = xaf_collect_alias_conflicts(items, mmods, {})
+        b1 = map_put(map_put(map_put(map_put(b0, "__xaf_mmods__", mmods), "__xaf_mexports__", mexports), "__xaf_file_topdefs__", al_at(fctx0, 2)), "__xaf_fold_ctx__", fctx0)
+        chg, items2 = xaf_xform_scope_items(items, b1, flags, mmods, mexports, aconf, None, None)
+        if (not al_truthy(chg)):
+            return (True, None, src)
+        else:
+            return xaf_emit_checked(src, sb_pfx, items2, trail)
+    else:
+        chg, items2 = xaf_xform_decl_items(items, b0, flags, None, None)
+        if (not al_truthy(chg)):
+            return (True, None, src)
+        else:
+            return xaf_emit_checked(src, sb_pfx, items2, trail)
+
 # Parse, collect scope/macro tables, transform, emit, and re-parse-check a source string.
 def xaf_format_checked(src: str, flags: list[Any]):
     ok, items, trail = xaf_parse_cst(src)
     if (ok is None):
         return (None, ("internal reader disagreement (parse-lisp accepts this source): " + items), None)
     else:
-        sb_pfx = al_sub(src, 0, xaf_shebang_end(src))
-        has_uq = xaf_items_have_uq_or_imp_loop(items, None)
-        init_b = (map_put({}, "__xaf_uq_file__", True) if al_truthy(has_uq) else {})
-        b0, mmods, mexports = xaf_collect_macros_with_mods(items, init_b)
-        if al_truthy(al_vec_get_or(flags, 4, None)):
-            fctx0 = xaf_build_fold_ctx_init(items, None, None)
-            aconf = xaf_collect_alias_conflicts(items, mmods, {})
-            b1 = map_put(map_put(map_put(map_put(b0, "__xaf_mmods__", mmods), "__xaf_mexports__", mexports), "__xaf_file_topdefs__", al_at(fctx0, 2)), "__xaf_fold_ctx__", fctx0)
-            chg, items2 = xaf_xform_scope_items(items, b1, flags, mmods, mexports, aconf, None, None)
-            if (not al_truthy(chg)):
-                return (True, None, src)
-            else:
-                return xaf_emit_checked(src, sb_pfx, items2, trail)
+        return xaf_format_parsed(src, flags, items, trail)
+
+# Run full-file CST formatting inside an arena, deferring `xaf-ref-parse` to syntax-error fallback and rewritten-output validation.
+# local
+def xaf_format_full(src: str, flags: list[Any]):
+    res = (
+        lambda ok, items, trail:
+            (
+                [sym("parse-err"), items, None]
+                if (ok is None)
+                else (lambda fok, chg, out: [fok, chg, out])(*(xaf_format_parsed(src, flags, items, trail)))
+            )
+    )(*(xaf_parse_cst(src)))
+    if al_eq(al_at(res, 0), sym("parse-err")):
+        ref = xaf_ref_parse(src)
+        if al_truthy(head(ref)):
+            return (None, ("internal reader disagreement (parse-lisp accepts this source): " + al_at(res, 1)), None)
         else:
-            chg, items2 = xaf_xform_decl_items(items, b0, flags, None, None)
-            if (not al_truthy(chg)):
-                return (True, None, src)
-            else:
-                return xaf_emit_checked(src, sb_pfx, items2, trail)
+            return (None, tail(ref), None)
+    else:
+        return (al_at(res, 0), al_at(res, 1), al_at(res, 2))
 
 # Verify rewritten output still parses and preserves the exact byte-0 shebang prefix (fail closed).
 def xaf_checked_out(sb_pfx: str, out: str):
@@ -6089,13 +6798,33 @@ def xaf_checked_out(sb_pfx: str, out: str):
     else:
         return (True, True, out)
 
-# Public formatting pipeline: validate input via pure `try-parse-lisp`, transform, and fail closed on any parse error.
+# Public formatting pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
 def xaf_format_source(src: str, flags: list[Any]):
-    ref = xaf_ref_parse(src)
-    if al_truthy(head(ref)):
-        return xaf_format_checked(src, flags)
+    n = al_len(src)
+    if (al_truthy(al_vec_get_or(flags, 4, None)) or (n <= 4096)):
+        return xaf_format_full(src, flags)
     else:
-        return (None, tail(ref), None)
+        sb_end = xaf_shebang_end(src)
+        start = (
+            al_wrap((sb_end - 1))
+            if ((sb_end > 0) and al_num_eq(al_at(src, al_wrap((sb_end - 1))), 10))
+            else sb_end
+        )
+        pst, decls, ldefs, has_uq0 = xaf_stream_prescan(src, sb_end, n, None, {}, None)
+        if al_eq(pst, sym("err")):
+            return xaf_format_full(src, flags)
+        elif al_eq(pst, sym("fallback")):
+            return xaf_format_full(src, flags)
+        else:
+            has_uq = (has_uq0 if al_truthy(has_uq0) else xaf_items_have_uq_or_imp_loop(decls, None))
+            init_b0 = (map_put({}, "__xaf_uq_file__", True) if al_truthy(has_uq) else {})
+            init_b = (map_put(init_b0, "__xaf_ldef_set__", ldefs) if (al_len(ldefs) > 0) else init_b0)
+            b0, _mm, _me = xaf_collect_macros_with_mods(decls, init_b)
+            res = xaf_stream_check_loop(src, start, n, sb_end, b0, flags)
+            if al_eq(res, sym("clean")):
+                return (True, None, src)
+            else:
+                return xaf_format_full(src, flags)
 
 # Lexicographically compare two strings byte-by-byte for deterministic candidate tie-breaking.
 def xaf_disc_str_cmp_loop(a: str, b: str, i: int, na: int, nb: int) -> int:
@@ -9213,7 +9942,7 @@ def xaf_process_files(files: XafStrList, in_place, check_only, flags: list[Any],
             ok, chg, out = xaf_format_source(src, flags)
             if (ok is None):
                 raise RuntimeError(("alien-fmt parse error in " + path + ": " + chg))
-            elif (not al_truthy(xaf_check_comments_preserved(src, out))):
+            elif ((not al_eq(src, out)) and (not al_truthy(xaf_check_comments_preserved(src, out)))):
                 raise RuntimeError(("alien-fmt internal error: comment drift in " + path))
             elif al_truthy(check_only):
                 if al_truthy(chg):
