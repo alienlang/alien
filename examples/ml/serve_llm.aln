@@ -1,7 +1,6 @@
-;;; examples/ml/serve_llm.aln -- Supervised green-actor HTTP/1.1 + SSE LLM server
-;;; with OpenAI-subset endpoints, real Coordinator Actor protocol, bounded queue
-;;; returning HTTP 429, streaming SSE with client disconnect cancel, and
-;;; byte-matching deterministic generation via a compact tokenizer + generator.
+;;; examples/ml/serve_llm.aln -- ACR HTTP/1.1 and SSE OpenAI-subset demo.
+;;; Runs a deterministic byte-token fixture against a loopback client. It does
+;;; not start the live inference engine or own an admission queue or KV pool.
 ;;;
 ;;; Compile: build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main
 
@@ -9,7 +8,6 @@
 (import exp.str :as strx)
 (import exp.sjson :as j)
 (import exp.sse :as sse)
-(import exp.ml.num :as num)
 (import exp.ml.sampling :as samp)
 (import exp.ml.infer_openai :as oai)
 
@@ -35,10 +33,6 @@
            (ch (if (or (fx< tid 32) (fx> tid 126)) "?" (bytes-byte tid))))
       (byte-detok-loop (cdr ids) (cons ch acc)))))
 
-;; Counts elements in a list.
-(def- list-len ((xs (list any))) -> i64
-  (if (null xs) 0 (fx+ 1 (list-len (cdr xs)))))
-
 ;; Returns t iff r is an ok result pair.
 (def- ok-p ((r any)) -> bool
   (and (pairp r) (eq (car r) 'ok)))
@@ -57,14 +51,15 @@
         (cons (reverse acc) 'stop)
         (generate-tokens seed vocab eos-ids max-new (fx+ step 1) (cons tok acc))))))
 
-;; Runs inference: tokenize prompt, generate, detokenize. Returns (gen-ids reason text).
-(def- run-inference ((prompt-str str) (seed i64) (max-new i64) (vocab i64) (eos-ids (list i64)))
-  -> (list any)
-  (let* ((gen-result (generate-tokens seed vocab eos-ids max-new 0 nil))
-         (gen-ids (car gen-result))
-         (reason (cdr gen-result))
-         (text (byte-detokenize gen-ids)))
-    (list gen-ids reason text)))
+;; Generates fixture bytes and applies the same stop semantics in either response mode.
+(def- run-inference ((seed i64) (max-new i64) (vocab i64) (eos-ids (list i64))
+                     (stops (list str))) -> (list any)
+  (let* ((gen (generate-tokens seed vocab eos-ids max-new 0 nil))
+         (r (oai/stop-buffer-push (oai/stop-buffer-init stops) (byte-detokenize (car gen))))
+         (buf (car r)))
+    (if (oai/stopbufferstate-stopped buf)
+      (list (cdr r) 'stop (fx+ (len (cdr r)) (len (oai/stopbufferstate-matched-stop buf))))
+      (list (cat (cdr r) (cdr (oai/stop-buffer-flush buf))) (cdr gen) (length (car gen))))))
 
 ;; ---------------------------------------------------------------------------
 ;; HTTP route handlers
@@ -78,81 +73,61 @@
 (def- handle-models ((req map) (model-name str)) -> map
   (http/acr-http-json 200 (oai/format-models-json (list model-name) 0)))
 
-;; Handles POST /v1/chat/completions (non-streaming and streaming).
-(def- handle-chat ((req map) (model-name str) (vocab i64) (eos-ids (list i64))) -> map (!io !actors)
-  (let* ((body (get req ':body))
-         (rp (oai/parse-chat-request body model-name eos-ids)))
-    (if (not (and (pairp rp) (eq (car rp) 'ok)))
-      (http/acr-http-json 400 (oai/format-error-json (str (cdr rp)) "invalid_request_error" ""))
-      (let* ((oai-req (cdr rp))
-             (msgs (oai/openaireq-messages oai-req))
-             (prompt-str (oai/format-chat-template 'chatml msgs))
-             (scfg (oai/openaireq-sampling-cfg oai-req))
-             (max-new (oai/openaireq-max-tokens oai-req))
-             (stream (oai/openaireq-stream oai-req))
-             (seed (samp/samplingconfig-seed scfg))
-             (rid-str (cat "chatcmpl-" (str (len body))))
-             (result (run-inference prompt-str seed max-new vocab eos-ids))
-             (gen-ids (car result))
-             (reason (car (cdr result)))
-             (text (car (cdr (cdr result))))
-             (ptoks (len prompt-str))
-             (ctoks (list-len gen-ids))
-             (fr-str (oai/finish-reason-to-str reason)))
-        (if stream
-          ;; Streaming SSE: role chunk, content chunk, finish chunk, [DONE]
-          (let* ((st (http/acr-http-stream-start req 200
-                       (map "content-type" "text/event-stream; charset=utf-8"
-                            "cache-control" "no-cache")))
-                 (_cr (http/acr-http-stream-chunk st
-                        (oai/format-chat-sse-chunk rid-str 0 model-name "assistant" nil nil)))
-                 (cok (http/acr-http-stream-chunk st
-                        (oai/format-chat-sse-chunk rid-str 0 model-name nil text nil))))
-            (if (null cok)
-              ;; Client disconnected mid-stream
-              (http/acr-http-stream-end st)
-              (let* ((_fc (http/acr-http-stream-chunk st
-                        (oai/format-chat-sse-chunk rid-str 0 model-name nil nil fr-str)))
-                     (_fd (http/acr-http-stream-chunk st (oai/format-sse-done))))
-                (http/acr-http-stream-end st))))
-          ;; Non-streaming response
-          (http/acr-http-json 200
-            (oai/format-chat-response-json rid-str 0 model-name text fr-str ptoks ctoks)))))))
+;; Stops issuing chunks after a failed write and hands a close-only marker to the server.
+(def- send-sse! ((st map) (frames (list str))) -> map (!io !actors)
+  (cond
+    ((null frames) (http/acr-http-stream-end st))
+    ((http/acr-http-stream-chunk st (car frames)) (send-sse! st (cdr frames)))
+    (t (http/acr-http-stream-end (put st ':ok nil)))))
 
-;; Handles POST /v1/completions (non-streaming and streaming).
-(def- handle-completions ((req map) (model-name str) (vocab i64) (eos-ids (list i64))) -> map (!io !actors)
+;; Sends the selected OpenAI response without keeping a demo generation alive after a write failure.
+(def- respond ((req map) (r oai/OpenAiReq) (model-name str) (vocab i64)
+               (eos-ids (list i64))) -> map (!io !actors)
+  (let* ((chat (eq (oai/openaireq-endpoint r) 'chat))
+         (prompt (if chat (oai/format-chat-template 'chatml (oai/openaireq-messages r))
+                   (oai/openaireq-prompt r)))
+         (seed (samp/samplingconfig-seed (oai/openaireq-sampling-cfg r)))
+         (rid (cat (if chat "chatcmpl-" "cmpl-") (str (get req ':fd))))
+         (res (run-inference seed (oai/openaireq-max-tokens r) vocab eos-ids (oai/openaireq-stop-strings r)))
+         (text (car res))
+         (fr (oai/finish-reason-to-str (nth 1 res)))
+         (ptoks (len prompt))
+         (ctoks (nth 2 res)))
+    (if (oai/openaireq-stream r)
+      (let* ((st (http/acr-http-stream-start req 200
+                   (map "content-type" "text/event-stream; charset=utf-8"
+                        "cache-control" "no-cache" "connection" "close")))
+             (done (list (oai/format-sse-done)))
+             (tail (if (oai/openaireq-include-usage r)
+                     (cons (oai/format-sse-usage-chunk rid 0 model-name chat ptoks ctoks) done)
+                     done))
+             (frames (if chat
+                       (cons (oai/format-chat-sse-chunk rid 0 model-name "assistant" nil nil)
+                         (cons (oai/format-chat-sse-chunk rid 0 model-name nil text nil)
+                           (cons (oai/format-chat-sse-chunk rid 0 model-name nil nil fr) tail)))
+                       (cons (oai/format-completions-sse-chunk rid 0 model-name text nil)
+                         (cons (oai/format-completions-sse-chunk rid 0 model-name "" fr) tail)))))
+        (send-sse! st frames))
+      (http/acr-http-json 200
+        (if chat (oai/format-chat-response-json rid 0 model-name text fr ptoks ctoks)
+          (oai/format-completions-response-json rid 0 model-name text fr ptoks ctoks))))))
+
+;; Parses and validates the common demo subset before starting inference or sending SSE headers.
+(def- handle-completion ((req map) (chat bool) (model-name str) (vocab i64)
+                         (eos-ids (list i64))) -> map (!io !actors)
   (let* ((body (get req ':body))
-         (rp (oai/parse-completions-request body model-name eos-ids)))
-    (if (not (and (pairp rp) (eq (car rp) 'ok)))
-      (http/acr-http-json 400 (oai/format-error-json (str (cdr rp)) "invalid_request_error" ""))
-      (let* ((oai-req (cdr rp))
-             (prompt-str (oai/openaireq-prompt oai-req))
-             (scfg (oai/openaireq-sampling-cfg oai-req))
-             (max-new (oai/openaireq-max-tokens oai-req))
-             (stream (oai/openaireq-stream oai-req))
-             (seed (samp/samplingconfig-seed scfg))
-             (rid-str (cat "cmpl-" (str (len body))))
-             (result (run-inference prompt-str seed max-new vocab eos-ids))
-             (gen-ids (car result))
-             (reason (car (cdr result)))
-             (text (car (cdr (cdr result))))
-             (ptoks (len prompt-str))
-             (ctoks (list-len gen-ids))
-             (fr-str (oai/finish-reason-to-str reason)))
-        (if stream
-          (let* ((st (http/acr-http-stream-start req 200
-                       (map "content-type" "text/event-stream; charset=utf-8"
-                            "cache-control" "no-cache")))
-                 (cok (http/acr-http-stream-chunk st
-                        (oai/format-completions-sse-chunk rid-str 0 model-name text nil))))
-            (if (null cok)
-              (http/acr-http-stream-end st)
-              (let* ((_fc (http/acr-http-stream-chunk st
-                        (oai/format-completions-sse-chunk rid-str 0 model-name "" fr-str)))
-                     (_fd (http/acr-http-stream-chunk st (oai/format-sse-done))))
-                (http/acr-http-stream-end st))))
-          (http/acr-http-json 200
-            (oai/format-completions-response-json rid-str 0 model-name text fr-str ptoks ctoks)))))))
+         (parsed (if chat (oai/parse-chat-request body model-name eos-ids)
+                   (oai/parse-completions-request body model-name eos-ids))))
+    (if (not (ok-p parsed))
+      (http/acr-http-json 400 (oai/format-error-json (cdr parsed) "invalid_request_error" ""))
+      (let ((r (cdr parsed)))
+        (cond
+          ((not (equal (oai/openaireq-model r) model-name))
+           (http/acr-http-json 404 (oai/format-error-json "unknown model" "invalid_request_error" "model_not_found")))
+          ((or (oai/openaireq-json-mode r) (not (equal (oai/openaireq-adapter-id r) "")))
+           (http/acr-http-json 400 (oai/format-error-json "the demo does not support JSON mode or adapters"
+                                    "invalid_request_error" "")))
+          (t (respond req r model-name vocab eos-ids)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Server setup
@@ -169,9 +144,9 @@
         ((and (equal method "GET") (equal path "/v1/models"))
          (handle-models req model-name))
         ((and (equal method "POST") (equal path "/v1/chat/completions"))
-         (handle-chat req model-name vocab eos-ids))
+         (handle-completion req t model-name vocab eos-ids))
         ((and (equal method "POST") (equal path "/v1/completions"))
-         (handle-completions req model-name vocab eos-ids))
+         (handle-completion req nil model-name vocab eos-ids))
         (t (http/acr-http-text 404 "Not Found"))))))
 
 ;; ---------------------------------------------------------------------------
@@ -245,7 +220,7 @@
                 "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"n\":2}")))
       (assert-st "n:2 400" (and (mapp r7) (fx= (get r7 ':status) 400)))
       (print "  [OK] hostile 400 (unsupported n: 2)"))
-    ;; Verify /health reports active_reqs == 0 and zero leaked KV blocks
+    ;; Verify the fixture health response remains available after rejected requests.
     (let ((rh (http/acr-http-get "127.0.0.1" port "/health")))
       (assert-st "post-test health 200" (fx= (get rh ':status) 200))
       (let* ((hbody (get rh ':body))
@@ -253,7 +228,16 @@
              (hobj (cdr hdec))
              (hactive (get hobj "active_requests")))
         (assert-st "active_reqs == 0" (fx= hactive 0))
-        (print "  [OK] /health reports active_reqs == 0, zero leaked KV blocks")))
+        (print "  [OK] /health responds after rejected requests")))
+    (let* ((headers (map "Content-Type" "application/json"))
+           (bad (http/acr-http-post "127.0.0.1" port "/v1/completions" headers
+                  "{\"model\":\"unknown\",\"prompt\":\"hello\"}"))
+           (stream (http/acr-http-post "127.0.0.1" port "/v1/completions" headers
+                     "{\"prompt\":\"hello\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"stop\":\"?\"}")))
+      (assert-st "unknown model 404" (fx= (get bad ':status) 404))
+      (assert-st "text stream 200" (fx= (get stream ':status) 200))
+      (assert-st "text stream usage" (strx/contains (get stream ':body) "\"completion_tokens\":1"))
+      (assert-st "text stream honored stop" (strx/contains (get stream ':body) "\"finish_reason\":\"stop\"")))
     ;; Stop HTTP server
     (http/acr-http-stop srv)
     (print "SERVE_LLM_SELF_TEST_PASSED")
