@@ -19,14 +19,16 @@
              (nx (len sfx)))
          (and (fx>= ns nx) (equal (sub s (fx- ns nx) ns) sfx)))))
 
-;; Map a direct call/tailcall to a __acr_rt_* supervision/epoll/tcp hook stub to rt_acr_*, or nil.
+;; Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
+;; Every target takes and returns tagged values; no raw-i64 routine (such as rt_acr_epoll_wait_fd) may
+;; be reachable here, or a user function with that name would pass fixnums as raw fds and leak raw
+;; results into the value world.
 (def- xa-acr-p-rewrite-link-hook (nm)
   (cond
     ((xa-acr-p-ends-with-p nm "__acr_rt_link") "rt_acr_link")
     ((xa-acr-p-ends-with-p nm "__acr_rt_unlink") "rt_acr_unlink")
     ((xa-acr-p-ends-with-p nm "__acr_rt_trap_exit") "rt_acr_trap_exit")
     ((xa-acr-p-ends-with-p nm "__acr_rt_exit_signal") "rt_acr_exit_signal")
-    ((xa-acr-p-ends-with-p nm "__acr_rt_epoll_wait_fd") "rt_acr_epoll_wait_fd")
     ((xa-acr-p-ends-with-p nm "__acr_rt_tcp_listen") "rt_acr_tcp_listen")
     ((xa-acr-p-ends-with-p nm "__acr_rt_tcp_accept") "rt_acr_tcp_accept")
     ((xa-acr-p-ends-with-p nm "__acr_rt_tcp_connect") "rt_acr_tcp_connect")

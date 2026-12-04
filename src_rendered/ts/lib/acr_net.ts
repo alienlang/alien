@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 70 fns, 0 structs | 31 effectful]
+// [Alien pure view (ts) | 71 fns, 0 structs | 31 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -507,6 +507,23 @@ export namespace acr_net {
       }
     } else {
       return ipv6LitLoop(s, 0n, n, 0n, null);
+    }
+  }
+
+  /** Collect the decimal octet values of a validated dotted-decimal IPv4 literal s[pos..n). */
+  // local
+  function ipv4Octets(s: string, pos: bigint, n: bigint, acc: readonly bigint[]): readonly bigint[] {
+    const r = ipv4ParseOct(s, pos, n, 0n, 0n);
+    if ((r === null)) {
+      return reverse(acc);
+    } else {
+      const npos = head(r);
+      const acc1 = cons(tail(r), acc);
+      if ((npos < n)) {
+        return ipv4Octets(s, al_wrap((npos + 1n)), n, acc1);
+      } else {
+        return reverse(acc1);
+      }
     }
   }
 
@@ -1033,10 +1050,19 @@ export namespace acr_net {
     }
   }
 
-  /** Canonicalize a valid IPv6 literal into RFC-5952 lowercase form matching rt_acr_fmt_ipv6. */
+  /**
+   * Canonicalize a nameserver literal into the text rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 report for its
+   * replies: dotted decimal without leading zeros for IPv4 ("localhost" as 127.0.0.1) and RFC-5952
+   * lowercase form for IPv6. Non-literals are returned unchanged.
+   */
   // local
   function dnsCanonicalIp(ip: string): string {
-    if ((!al_truthy(ipv6LiteralP(ip)))) {
+    if (al_equal(ip, "localhost")) {
+      return "127.0.0.1";
+    } else if (al_truthy(ipv4LiteralP(ip))) {
+      const os = ipv4Octets(ip, 0n, al_len(ip), null);
+      return (String(nth(0n, os)) + "." + String(nth(1n, os)) + "." + String(nth(2n, os)) + "." + String(nth(3n, os)));
+    } else if ((!al_truthy(ipv6LiteralP(ip)))) {
       return ip;
     } else {
       const n = al_len(ip);
@@ -1055,7 +1081,10 @@ export namespace acr_net {
     }
   }
 
-  /** Receive loop on UDP fd waiting for a matching DNS response before deadline-ns. */
+  /**
+   * Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
+   * Accepts only datagrams whose peer equals server-ip (already canonicalized) and server-port.
+   */
   // local
   /** @caps !io */
   function dnsRecvLoop(fd: bigint, txid: bigint, qtype: bigint, serverIp: string, serverPort: bigint, deadlineNs: bigint): readonly string[] {
