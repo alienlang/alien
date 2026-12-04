@@ -714,24 +714,22 @@
       ((eq op 'log) (list '* (list 'log2-approx (car args)) 0.6931471805599453))
       ((eq op 'sigmoid)
        (let ((x (car args)))
-         (list 'if (list '>= x 0.0)
-               (list '/ 1.0 (list '+ 1.0 (list 'exp2-approx (list '* (list 'neg x) 1.4426950408889634))))
-               (list 'let (list (list 'e 'f32 (list 'exp2-approx (list '* x 1.4426950408889634))))
-                     '(/ e (+ 1.0 e))))))
+         (list 'let*
+               (list (list 'e 'f32 (list 'exp2-approx (list '* (list 'neg (list 'abs x)) 1.4426950408889634)))
+                     '(inv f32 (/ 1.0 (+ 1.0 e))))
+               (list 'if (list '< x 0.0) '(* e inv) 'inv))))
       ((eq op 'tanh)
        (let ((x (car args)))
-         (list 'if (list '>= x 0.0)
-               (list 'let (list (list 'e 'f32 (list 'exp2-approx (list '* (list '* -2.0 x) 1.4426950408889634))))
-                     '(/ (- 1.0 e) (+ 1.0 e)))
-               (list 'let (list (list 'e 'f32 (list 'exp2-approx (list '* (list '* 2.0 x) 1.4426950408889634))))
-                     '(/ (- e 1.0) (+ e 1.0))))))
+         (list 'let*
+               (list (list 'e 'f32 (list 'exp2-approx (list '* (list '* -2.0 (list 'abs x)) 1.4426950408889634)))
+                     '(tval f32 (/ (- 1.0 e) (+ 1.0 e))))
+               (list 'if (list '< x 0.0) '(neg tval) 'tval))))
       ((eq op 'silu)
        (let ((x (car args)))
-         (list '* x
-               (list 'if (list '>= x 0.0)
-                     (list '/ 1.0 (list '+ 1.0 (list 'exp2-approx (list '* (list 'neg x) 1.4426950408889634))))
-                     (list 'let (list (list 'e 'f32 (list 'exp2-approx (list '* x 1.4426950408889634))))
-                           '(/ e (+ 1.0 e)))))))
+         (list 'let*
+               (list (list 'e 'f32 (list 'exp2-approx (list '* (list 'neg (list 'abs x)) 1.4426950408889634)))
+                     '(inv f32 (/ 1.0 (+ 1.0 e))))
+               (list '* x (list 'if (list '< x 0.0) '(* e inv) 'inv)))))
       ((eq op 'gelu)
        (let ((x (car args)))
          (list 'let*
@@ -833,6 +831,7 @@
                         (in-dts (list sym))
                         (i i64)
                         (d-dim i64)
+                        (pw-bx i64)
                         (acc any)) -> any
     (if (null in-idxs)
       (rev-any acc nil)
@@ -844,9 +843,12 @@
              (idx-expr
                (cond
                  ((eq mode 'scalar) '(cast i64 0))
+                 ((and (eq mode 'inner-1d) (fx> d-dim 0) (fx= (fxmod d-dim pw-bx) 0))
+                  (list '+ (list '% (list '* '(cast i64 (bid-x)) '(cast i64 (bdim-x))) (list 'cast 'i64 d-dim))
+                        '(cast i64 (tid-x))))
                  ((eq mode 'inner-1d) (list '% 'idx64 (list 'cast 'i64 d-dim)))
                  (t 'idx64))))
-        (build-in-loads (cdr in-idxs) (cdr in-modes) (cdr in-dts) (fx+ i 1) d-dim
+        (build-in-loads (cdr in-idxs) (cdr in-modes) (cdr in-dts) (fx+ i 1) d-dim pw-bx
                         (cons (list vname elem-ty (list 'at pname idx-expr)) acc)))))
 
   ;; Resolves operand symbol for a node input inside a pointwise cluster.
@@ -887,13 +889,14 @@
       (build-pw-stores (cdr out-idxs) (fx+ i 1)
                        (cons (list 'put! (sym-idx "out" i) 'idx64 (sym-idx "v" (car out-idxs))) acc))))
 
-  ;; Synthesizes a :block (64 1 1) Alien-S-GPU kernel AST for a pointwise cluster.
+  ;; Synthesizes a :block (pw-bx 1 1) Alien-S-GPU kernel AST for a pointwise cluster.
   (def- make-pointwise-ast ((kname sym)
                             (nmap any)
                             (c-nodes (list i64))
                             (c-set any)
                             (out-idxs (list i64))
-                            (target-sh (list i64))) -> any
+                            (target-sh (list i64))
+                            (pw-bx i64)) -> any
     (let* ((in-info (collect-cluster-inputs nmap c-nodes c-set target-sh (map) nil nil nil))
            (in-idxs (nth 0 in-info))
            (in-modes (nth 1 in-info))
@@ -902,13 +905,13 @@
            (params (append-any
                      (build-in-params in-idxs in-dts 0 nil)
                      (append-any (build-out-params out-idxs 0 nil) '((n i32)))))
-           (load-binds (build-in-loads in-idxs in-modes in-dts 0 d-dim nil))
+           (load-binds (build-in-loads in-idxs in-modes in-dts 0 d-dim pw-bx nil))
            (comp-binds (build-pw-binds nmap c-nodes c-set target-sh nil))
            (stores (build-pw-stores out-idxs 0 nil))
            (inner-body (cons 'let* (cons (append-any load-binds comp-binds) stores))))
       (list (list 'def-kernel kname
                   params
-                  '(:block (64 1 1))
+                  (list ':block (list pw-bx 1 1))
                   (list 'let*
                         '((idx64 i64 (+ (* (cast i64 (bid-x)) (cast i64 (bdim-x))) (cast i64 (tid-x))))
                           (n64 i64 (cast i64 n)))
@@ -1273,16 +1276,18 @@
                   (out-idxs (nth 2 info))
                   (target-sh (nth 3 info))
                   (numel (prod-i64 target-sh))
+                  (d-dim (if (null target-sh) 1 (last-i64 target-sh)))
+                  (pw-bx (if (and (fx>= numel 256) (fx> d-dim 0) (fx= (fxmod d-dim 256) 0)) 256 64))
                   (kname (sym-idx "fused_pw_" k-idx))
-                  (pw-res (make-pointwise-ast kname nmap c-nodes c-set out-idxs target-sh))
+                  (pw-res (make-pointwise-ast kname nmap c-nodes c-set out-idxs target-sh pw-bx))
                   (ast (nth 0 pw-res))
                   (in-idxs (nth 1 pw-res))
                   (vr (parse-and-verify ast)))
              (if (not (ok-p vr))
                vr
                (let* ((gir (cdr vr))
-                      (grid (list (div-ceil-i64 numel 64) 1 1))
-                      (blk (list 64 1 1))
+                      (grid (list (div-ceil-i64 numel pw-bx) 1 1))
+                      (blk (list pw-bx 1 1))
                       (st (make-fusedstep step-idx 'fused-kernel ast gir grid blk
                                           in-idxs out-idxs (list numel) nil nil)))
                  (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map
