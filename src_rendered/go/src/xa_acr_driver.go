@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 56 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -226,16 +226,25 @@ func xaAcrCollectAirDataNames(items any, acc any) any {
 	}
 }
 
-// Build the complete set of stock runtime routine, alias, and trampoline symbol names.
-func xaAcrStockRtNames() any {
-	return xaSbPut("_start", true, xaSbPut("xa_bss_base", true, xaAirRtFullFnLblMap()))
+// Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
+// local
+func xaAcrStockDataNamesFrom(items any) any {
+	return xaAcrCollectAirDataNames(
+		items,
+		xaAirM4bCollectDataLbls(xaAirM4bRtDataOpts(nil, nil), map[any]any{}),
+	)
 }
 
-// Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
-func xaAcrStockDataNames() any {
-	rtD0 := xaAirM4bCollectDataLbls(xaAirM4bRtDataOpts(nil, nil), map[any]any{})
-	raw := xaAirRtFullRawAndLblMap()
-	return xaAcrCollectAirDataNames(nth(0, raw), rtD0)
+// Index trusted stock symbols once and pass the same snapshot to validation and runtime lowering.
+// Returns (validation-result . stock-raw), so no caller can supply a competing stock symbol set.
+func xaAcrPrepareManifest(man any) any {
+	stockRaw := xaAirRtFullRawAndLblMap()
+	return alCons(xaAcrValidateManifestWithStock(man, stockRaw), stockRaw)
+}
+
+// Validate a standalone optional runtime manifest using the compiler's bundled stock runtime.
+func xaAcrValidateManifest(man any) any {
+	return alHead(xaAcrPrepareManifest(man))
 }
 
 // Index expected signature allowlist ((name ptypes rtypes) ...) into a map; fail closed on duplicates.
@@ -588,8 +597,9 @@ func xaAcrValBridgeMap(bmap any, rtPtypes any, seenUsers any) any {
 	}
 }
 
-// Validate an entire P0 optional runtime manifest; fail closed on any collision, mismatch, or unresolved reference.
-func xaAcrValidateManifest(man any) any {
+// Validate against stock labels and data indexed from the compiler's own bundled runtime.
+// local
+func xaAcrValidateManifestWithStock(man any, stockRaw any) any {
 	if (!(pairp(man) &&
 		alTruthy(xaAirProperListP(man)) &&
 		(xaListLen(man) == 9) &&
@@ -601,8 +611,8 @@ func xaAcrValidateManifest(man any) any {
 			return esr
 		} else {
 			expSigs := alTail(esr)
-			stockRt := xaAcrStockRtNames()
-			stockData := xaAcrStockDataNames()
+			stockRt := xaSbPut("_start", true, xaSbPut("xa_bss_base", true, nth(3, stockRaw)))
+			stockData := xaAcrStockDataNamesFrom(nth(0, stockRaw))
 			rtr := xaAcrValRtForms(
 				xaAcrManRtForms(man),
 				expSigs,

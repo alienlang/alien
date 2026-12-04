@@ -4330,7 +4330,15 @@ function xaAcrRtAbiRoutines() {
             ],
             [sym("call-void"), "rt_w2p_enter_multicore"]
           ],
-          [sym("call"), "rt_acr_current_actor"],
+          [
+            sym("if"),
+            [
+              sym("=="),
+              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("tc-load"), sym("base")]], 122888n],
+              0n
+            ],
+            [sym("call"), "rt_acr_current_actor"]
+          ],
           [
             sym("let"),
             [
@@ -4377,7 +4385,17 @@ function xaAcrRtAbiRoutines() {
                     [sym("call"), "rt_wire_encode", sym("msg"), 256n]
                   ]
                 ],
-                [sym("act"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]],
+                [sym("is_main"), sym("b1"), [sym("=="), sym("dst_local"), 1n]],
+                [
+                  sym("act"),
+                  sym("i64"),
+                  [
+                    sym("if"),
+                    sym("is_main"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_main_act"]], 0n],
+                    [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]
+                  ]
+                ],
                 [sym("dres"), sym("i64"), 0n]
               ],
               [
@@ -4386,7 +4404,7 @@ function xaAcrRtAbiRoutines() {
                 [
                   sym("progn"),
                   [sym("set!"), sym("dres"), [sym("call"), "rt_acr_deliver_msg", sym("act"), sym("enc"), sym("imm")]],
-                  [sym("call-void"), "rt_acr_desc_release", sym("act")]
+                  [sym("if"), [sym("not"), sym("is_main")], [sym("call-void"), "rt_acr_desc_release", sym("act")]]
                 ]
               ],
               [

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 44 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 40 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -6,19 +6,10 @@
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Return t iff string s starts with prefix pfx.
+/// Compare AArch64 labels in place, as on x86-64.
 // local
 fn xa_acr_a64_starts_with_p(s: Val, pfx: Val) -> Val {
-    (
-        stringp(s) &&
-        (
-            stringp(pfx) &&
-            (
-                (s.len() >= pfx.len()) &&
-                ((&s[0..pfx.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx)
-            )
-        )
-    )
+    (if stringp(s) { string_eq_at(s, 0, pfx) } else { None })
 }
 
 /// Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
@@ -393,18 +384,20 @@ fn xa_acr_a64_add_succ(dst: Val, succs: Val) -> Val {
     }
 }
 
-/// Resolve a list of jump-table label names to local block IDs via lbl-map, failing closed if unknown.
+/// Resolve local jump-table targets with one membership lookup per slot, keeping AArch64's edge order.
 // local
-fn xa_acr_a64_resolve_jtbl_lbls(lbls: Val, lbl_map: Val, fn_name: Val, acc: Val) -> Val {
+fn xa_acr_a64_resolve_jtbl_lbls(lbls: Val, lbl_map: Val, fn_name: Val, seen: Val, acc: Val) -> Val {
     if lbls.is_none() {
         acc
     } else {
         let l = head(lbls);
-        let hit = xa_sb_get(l, lbl_map);
-        if hit.is_none() {
+        let bid = xa_sb_get_val(l, lbl_map);
+        if bid.is_none() {
             panic!("{}", xa_cat4("acr-cfg-a64: jump table target not local in ", fn_name, ": ", l.to_string()));
+        } else if al_truthy(xa_sb_has_p(bid, seen)) {
+            xa_acr_a64_resolve_jtbl_lbls(tail(lbls), lbl_map, fn_name, seen, acc)
         } else {
-            xa_acr_a64_resolve_jtbl_lbls(tail(lbls), lbl_map, fn_name, xa_acr_a64_add_succ(tail(hit), acc))
+            xa_acr_a64_resolve_jtbl_lbls(tail(lbls), lbl_map, fn_name, xa_sb_put(bid, true, seen), cons(bid, acc))
         }
     }
 }
@@ -447,7 +440,7 @@ fn xa_acr_a64_cfg_resolve(raw_vec: Val, i: Val, nb: Val, lbl_map: Val, jtbl_map:
         } } else { (if al_eq(tkind, sym("jtbl")) { {
             let jhit = (if jtbl_map.is_none() { None } else { xa_sb_get(targ, jtbl_map) });
             if (!jhit.is_none()) {
-                let ts = xa_acr_a64_resolve_jtbl_lbls(tail(jhit), lbl_map, fn_name, None);
+                let ts = xa_acr_a64_resolve_jtbl_lbls(tail(jhit), lbl_map, fn_name, None, None);
                 if ts.is_none() {
                     panic!("{}", concat("acr-cfg-a64: empty jump table in ", fn_name));
                 } else {
@@ -533,71 +526,6 @@ fn xa_acr_a64_check_entry_tail(stk: Val, seen: Val, succs_v: Val, ext_v: Val, fn
     }
 }
 
-/// Explicit-stack 3-color DFS over the poll-free AArch64 CFG: reject any cycle and record postorder.
-// local
-fn xa_acr_a64_dfs_cycles(stk: Val, state: Val, post: Val, succs_v: Val, fn_name: Val) -> Val {
-    if stk.is_none() {
-        cons(state, post)
-    } else {
-        let top = head(stk);
-        let u = head(top);
-        let rem = tail(top);
-        if rem.is_none() {
-            xa_acr_a64_dfs_cycles(tail(stk), xa_sb_put(u, 2, state), cons(u, post), succs_v, fn_name)
-        } else {
-            let v = head(rem);
-            let stk1 = cons(cons(u, tail(rem)), tail(stk));
-            let vhit = xa_sb_get(v, state);
-            if vhit.is_none() {
-                xa_acr_a64_dfs_cycles(cons(cons(v, al_at(succs_v, v)), stk1), xa_sb_put(v, 1, state), post, succs_v, fn_name)
-            } else if (tail(vhit) == 1) {
-                panic!("{}", xa_cat4("acr-cfg-a64: poll-free cycle detected in ", fn_name, " at block ", v.to_string()));
-            } else {
-                xa_acr_a64_dfs_cycles(stk1, state, post, succs_v, fn_name)
-            }
-        }
-    }
-}
-
-/// Run cycle detection across all machine blocks 0..nb-1, returning reverse-postorder list.
-// local
-fn xa_acr_a64_all_cycles(b: Val, nb: Val, state: Val, post: Val, succs_v: Val, fn_name: Val) -> Val {
-    if (b >= nb) {
-        reverse(post)
-    } else if al_truthy(xa_sb_has_p(b, state)) {
-        xa_acr_a64_all_cycles(al_wrap((b + 1)), nb, state, post, succs_v, fn_name)
-    } else {
-        let r = xa_acr_a64_dfs_cycles(vec![cons(b, al_at(succs_v, b))], xa_sb_put(b, 1, state), post, succs_v, fn_name);
-        xa_acr_a64_all_cycles(al_wrap((b + 1)), nb, head(r), tail(r), succs_v, fn_name)
-    }
-}
-
-/// Compute max dp[v] across successor block IDs succs (0 when succs is empty).
-// local
-fn xa_acr_a64_max_succ_dp(succs: Val, dp: Val, best: Val) -> Val {
-    if succs.is_none() {
-        best
-    } else {
-        let v = head(succs);
-        let dv = xa_sb_get_val(v, dp);
-        let d = (if dv.is_none() { 0 } else { dv });
-        xa_acr_a64_max_succ_dp(tail(succs), dp, (if (d > best) { d } else { best }))
-    }
-}
-
-/// Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
-// local
-fn xa_acr_a64_longest_path(rtopo: Val, icnt_v: Val, succs_v: Val, dp: Val, best: Val) -> Val {
-    if rtopo.is_none() {
-        best
-    } else {
-        let u = head(rtopo);
-        let du = al_wrap((al_at(icnt_v, u) + xa_acr_a64_max_succ_dp(al_at(succs_v, u), dp, 0)));
-        let nbest = (if (du > best) { du } else { best });
-        xa_acr_a64_longest_path(tail(rtopo), icnt_v, succs_v, xa_sb_put(u, du, dp), nbest)
-    }
-}
-
 /// Verify post-RA AArch64 machine CFG of one user function using optional jump-table map jtbl-map:
 /// reject any poll-free cycle or unpolled external tail-jump, returning (cons t max-nonpoll-insts).
 pub fn xa_acr_verify_post_ra_cfg_a64_opts(fn_name: Val, ir_list: Val, jtbl_map: Val) -> Val {
@@ -619,8 +547,16 @@ pub fn xa_acr_verify_post_ra_cfg_a64_opts(fn_name: Val, ir_list: Val, jtbl_map: 
             let has_in = xa_acr_a64_collect_indeg(raw_vec, succs_v, 0, nb, HashMap::new());
             let roots = xa_acr_a64_collect_roots(raw_vec, 0, nb, has_in, None);
             let _e = xa_acr_a64_check_entry_tail(roots, HashMap::new(), succs_v, ext_v, fn_name);
-            let rtopo = xa_acr_a64_all_cycles(0, nb, HashMap::new(), None, succs_v, fn_name);
-            let mx = xa_acr_a64_longest_path(rtopo, icnt_v, succs_v, HashMap::new(), 0);
+            let mx = xa_acr_cfg_all_paths(
+                0,
+                nb,
+                None,
+                0,
+                icnt_v,
+                succs_v,
+                fn_name,
+                "acr-cfg-a64: poll-free cycle detected in "
+            );
             if (mx > 100000) {
                 panic!("{}", xa_cat4("acr-cfg-a64: straight-line non-poll bound exceeded in ", fn_name, " max=", mx.to_string()));
             } else {
@@ -645,7 +581,7 @@ fn xa_acr_a64_int_p(v: Val) -> Val {
 /// stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
 /// or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
 // local
-fn xa_acr_a64_c_frame_bytes(ir_list: Val, acc: Val) -> Val {
+fn xa_acr_a64_user_frame_bytes(ir_list: Val, acc: Val) -> Val {
     if ir_list.is_none() {
         acc
     } else {
@@ -684,7 +620,7 @@ fn xa_acr_a64_c_frame_bytes(ir_list: Val, acc: Val) -> Val {
         if (next > 1073741824) {
             panic!("{}", "acr-compile-a64: frame stack claim exceeds 1 GiB limit");
         } else {
-            xa_acr_a64_c_frame_bytes(tail(ir_list), next)
+            xa_acr_a64_user_frame_bytes(tail(ir_list), next)
         }
     }
 }
@@ -692,7 +628,7 @@ fn xa_acr_a64_c_frame_bytes(ir_list: Val, acc: Val) -> Val {
 /// Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
 // local
 fn xa_acr_a64_max_frame(mf: Val, ir_list: Val) -> Val {
-    let fb = xa_acr_a64_c_frame_bytes(ir_list, 16);
+    let fb = xa_acr_a64_user_frame_bytes(ir_list, 16);
     if (fb > mf) {
         fb
     } else {
@@ -813,7 +749,9 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val) -> V
         let fn_lbl_map = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0))));
         let a64_asm_ir = xa_acr_a64_full_asm_ir();
         let man = xa_acr_a64_manifest(a64_asm_ir);
-        let vr = xa_acr_validate_manifest(man);
+        let manifest = xa_acr_prepare_manifest(man);
+        let stock_raw = tail(manifest);
+        let vr = head(manifest);
         if (!al_truthy(xa_acr_ok_p(vr))) {
             panic!("{}", tail(vr));
         } else if (!xa_acr_man_bridge_map(man).is_none()) {
@@ -825,7 +763,6 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val) -> V
             let opt_sigs = nth(2, vv);
             let opt_lbls = nth(3, vv);
             let data_norm = nth(5, vv);
-            let stock_raw = xa_air_rt_full_raw_and_lbl_map();
             let merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw));
             let merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw));
             let opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "aarch64", merged_sigs);
@@ -993,7 +930,7 @@ pub fn xa_acr_selftest_a64() -> Val {
                     vec![sym("bl"), "rt_acr_poll"],
                     vec![sym("ret")]
                 ];
-                let fb = xa_acr_a64_c_frame_bytes(fg_ir, 16);
+                let fb = xa_acr_a64_user_frame_bytes(fg_ir, 16);
                 let expected_fb = (16 + (16 + (4095 + 8192)));
                 let mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, fg_ir), vec![vec![sym("ret")]]);
                 let dn = xa_norm_insts(xa_acr_rt_data_ir());
@@ -1015,42 +952,42 @@ pub fn xa_acr_selftest_a64() -> Val {
                 );
                 let bad_ext = xa_try(
                     (|| {
-                        xa_acr_a64_c_frame_bytes(vec![vec![sym("sub-ext"), 31, 31, 16]], 16)
+                        xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-ext"), 31, 31, 16]], 16)
                     })
                 );
                 let bad_aext = xa_try(
                     (|| {
-                        xa_acr_a64_c_frame_bytes(vec![vec![sym("add-ext"), 31, 31, 16]], 16)
+                        xa_acr_a64_user_frame_bytes(vec![vec![sym("add-ext"), 31, 31, 16]], 16)
                     })
                 );
                 let bad_subr = xa_try(
                     (|| {
-                        xa_acr_a64_c_frame_bytes(vec![vec![sym("sub-r"), 31, 31, 16]], 16)
+                        xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-r"), 31, 31, 16]], 16)
                     })
                 );
                 let bad_subsi = xa_try(
                     (|| {
-                        xa_acr_a64_c_frame_bytes(vec![vec![sym("subs-i"), 31, 31, 16]], 16)
+                        xa_acr_a64_user_frame_bytes(vec![vec![sym("subs-i"), 31, 31, 16]], 16)
                     })
                 );
                 let bad_subsi12 = xa_try(
                     (|| {
-                        xa_acr_a64_c_frame_bytes(vec![vec![sym("subs-i12"), 31, 31, 1]], 16)
+                        xa_acr_a64_user_frame_bytes(vec![vec![sym("subs-i12"), 31, 31, 1]], 16)
                     })
                 );
                 let bad_flt = xa_try(
                     (|| {
-                        xa_acr_a64_c_frame_bytes(vec![vec![sym("sub-i"), 31, 31, 0.5]], 16)
+                        xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-i"), 31, 31, 0.5]], 16)
                     })
                 );
                 let bad_neg = xa_try(
                     (|| {
-                        xa_acr_a64_c_frame_bytes(vec![vec![sym("sub-i"), 31, 31, -16]], 16)
+                        xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-i"), 31, 31, -16]], 16)
                     })
                 );
                 let bad_ovf = xa_try(
                     (|| {
-                        xa_acr_a64_c_frame_bytes(vec![vec![sym("sub-i12"), 31, 31, 1]], 1073741824)
+                        xa_acr_a64_user_frame_bytes(vec![vec![sym("sub-i12"), 31, 31, 1]], 1073741824)
                     })
                 );
                 if (!(fb == expected_fb)) {

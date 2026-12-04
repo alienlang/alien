@@ -120,41 +120,40 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 
-// Return t iff string s begins with prefix pfx.
+// Compare internal label prefixes without allocating slices for every audit or branch.
 // local
 func xaAcrPStartsWithP(s any, pfx any) any {
-	return alAnd(
-		stringp(s),
-		func() any {
-			return func() any {
-				np := alLen(pfx)
-				return ((alLen(s) >= np) && alEqual(alSub(s, 0, np), pfx))
-			}()
-		},
-	)
+	return alAnd(stringp(s), func() any { return stringEqAt(s, 0, pfx) })
 }
 
-// Return t iff string s ends with suffix sfx.
+// Compare a hook suffix at its exact byte offset without copying part of the name.
 // local
 func xaAcrPEndsWithP(s any, sfx any) any {
 	return alAnd(
 		stringp(s),
 		func() any {
 			return func() any {
-				ns := alLen(s)
-				nx := alLen(sfx)
-				return ((ns >= nx) && alEqual(alSub(s, alWrap((ns - nx)), ns), sfx))
+				off := alWrap((alLen(s) - alLen(sfx)))
+				return alAnd((off >= 0), func() any { return stringEqAt(s, off, sfx) })
 			}()
 		},
 	)
 }
 
-// Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
-// Every target takes and returns tagged values; no raw-i64 routine (such as rt_acr_epoll_wait_fd) may
-// be reachable here, or a user function with that name would pass fixnums as raw fds and leak raw
-// results into the value world.
+// Look for the reserved hook marker before consulting the exact tagged-entry allowlist.
 // local
 func xaAcrPRewriteLinkHook(nm any) any {
+	if (stringp(nm) && (stringFind(nm, "__acr_rt_", 0) >= 0)) {
+		return xaAcrPRewriteLinkHookAllowlist(nm)
+	} else {
+		return nil
+	}
+}
+
+// Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
+// Only targets with the tagged ABI are allowed; raw-i64 routines are never reachable here.
+// local
+func xaAcrPRewriteLinkHookAllowlist(nm any) any {
 	if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_link")) {
 		return "rt_acr_link"
 	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_unlink")) {
@@ -236,7 +235,7 @@ func xaAcrPForbiddenBareP(nm any) any {
 // local
 func xaAcrPForbiddenSymP(nm any) any {
 	return alAnd(
-		stringp(nm),
+		xaAcrPStartsWithP(nm, "rt_"),
 		func() any {
 			return alOr(xaAcrPForbiddenRtP(nm), func() any { return xaAcrPForbiddenCloP(nm) })
 		},
@@ -1370,17 +1369,26 @@ func xaAcrExtractJtbls(cur any, stopTail any, tgts any, acc any) any {
 	}
 }
 
-// Resolve one jump table's target label list against lbl-map into deduplicated block IDs, failing closed on missing targets.
+// Resolve a table's target labels to unique blocks, including repeated default slots and aliases.
 // local
-func xaAcrCfgResolveJtblTgts(tgts any, lblMap any, fnName any, tlbl any, acc any) any {
+func xaAcrCfgResolveJtblTgts(tgts any, lblMap any, fnName any, tlbl any, seen any, acc any) any {
 	if (tgts == nil) {
 		return reverse(acc)
 	} else {
-		hit := xaSbGet(alHead(tgts), lblMap)
-		if (hit == nil) {
+		bid := xaSbGetVal(alHead(tgts), lblMap)
+		if (bid == nil) {
 			panic(xaCat4("acr-cfg: jump table ", tlbl, " references unknown label in ", fnName))
+		} else if alTruthy(xaSbHasP(bid, seen)) {
+			return xaAcrCfgResolveJtblTgts(alTail(tgts), lblMap, fnName, tlbl, seen, acc)
 		} else {
-			return xaAcrCfgResolveJtblTgts(alTail(tgts), lblMap, fnName, tlbl, xaAcrCfgAddSucc(alTail(hit), acc))
+			return xaAcrCfgResolveJtblTgts(
+				alTail(tgts),
+				lblMap,
+				fnName,
+				tlbl,
+				xaSbPut(bid, true, seen),
+				alCons(bid, acc),
+			)
 		}
 	}
 }
@@ -1418,7 +1426,7 @@ func xaAcrCfgResolve(rawVec any, i any, nb any, lblMap any, jtblMap any, fnName 
 			} else if alEq(tkind, alSym("jtbl")) {
 				jhit := func() any { if (jtblMap == nil) { return nil }; return xaSbGet(targ, jtblMap) }()
 				if (!(jhit == nil)) {
-					tgts := xaAcrCfgResolveJtblTgts(alTail(jhit), lblMap, fnName, alStr(targ), nil)
+					tgts := xaAcrCfgResolveJtblTgts(alTail(jhit), lblMap, fnName, alStr(targ), nil, nil)
 					if (tgts == nil) {
 						panic(alCat("acr-cfg: empty jump table ", alCat(alStr(targ), alCat(" in ", fnName))))
 					} else {
@@ -1537,85 +1545,89 @@ func xaAcrCfgCheckEntryTail(stk any, seen any, succsV any, extV any, fnName any)
 	}
 }
 
-// Explicit-stack 3-color DFS over the poll-free CFG: reject any cycle and collect postorder nodes.
+// Reject a poll-free cycle and compute longest paths in one DFS. A node absent from state is
+// unvisited, -1 is on the current DFS stack, and a nonnegative entry is its finished path length.
 // local
-func xaAcrCfgDfsCycles(stk any, state any, post any, succsV any, fnName any) any {
+func xaAcrCfgDfsPaths(stk any, state any, mx any, icntV any, succsV any, fnName any, prefix any) any {
 	if (stk == nil) {
-		return alCons(state, post)
+		return alCons(state, mx)
 	} else {
 		top := alHead(stk)
 		u := alHead(top)
-		rem := alTail(top)
+		best := nth(1, top)
+		rem := alTail(alTail(top))
+		rest := alTail(stk)
 		if (rem == nil) {
-			return xaAcrCfgDfsCycles(alTail(stk), xaSbPut(u, 2, state), alCons(u, post), succsV, fnName)
+			du := alWrap((alAt(icntV, u) + best))
+			parent := func() any { if (rest == nil) { return nil }; return alHead(rest) }()
+			next := func() any { if ((!(parent == nil)) && (du > nth(1, parent))) { return alCons(alCons(alHead(parent), alCons(du, alTail(alTail(parent)))), alTail(rest)) }; return rest }()
+			return xaAcrCfgDfsPaths(
+				next,
+				xaSbPut(u, du, state),
+				func() any { if (du > mx) { return du }; return mx }(),
+				icntV,
+				succsV,
+				fnName,
+				prefix,
+			)
 		} else {
 			v := alHead(rem)
-			stk1 := alCons(alCons(u, alTail(rem)), alTail(stk))
-			vhit := xaSbGet(v, state)
-			if (vhit == nil) {
-				return xaAcrCfgDfsCycles(
-					alCons(alCons(v, alAt(succsV, v)), stk1),
-					xaSbPut(v, 1, state),
-					post,
+			dv := xaSbGetVal(v, state)
+			if (dv == nil) {
+				return xaAcrCfgDfsPaths(
+					alCons(alCons(v, alCons(0, alAt(succsV, v))), alCons(alCons(u, alCons(best, alTail(rem))), rest)),
+					xaSbPut(v, -1, state),
+					mx,
+					icntV,
 					succsV,
 					fnName,
+					prefix,
 				)
-			} else if (alTail(vhit) == 1) {
-				panic(xaCat4("acr-cfg: poll-free cycle detected in ", fnName, " at block ", alStr(v)))
+			} else if (dv == -1) {
+				panic(xaCat4(prefix, fnName, " at block ", alStr(v)))
 			} else {
-				return xaAcrCfgDfsCycles(stk1, state, post, succsV, fnName)
+				return xaAcrCfgDfsPaths(
+					alCons(alCons(u, alCons(func() any { if (dv > best) { return dv }; return best }(), alTail(rem))), rest),
+					state,
+					mx,
+					icntV,
+					succsV,
+					fnName,
+					prefix,
+				)
 			}
 		}
 	}
 }
 
-// Run cycle detection across every machine block 0..nb-1, returning reverse-postorder list.
-// local
-func xaAcrCfgAllCycles(b any, nb any, state any, post any, succsV any, fnName any) any {
+// Verify every block, not just entry-reachable blocks, and return the longest poll-free path.
+func xaAcrCfgAllPaths(b any, nb any, state any, mx any, icntV any, succsV any, fnName any, prefix any) any {
 	if (b >= nb) {
-		return reverse(post)
+		return mx
 	} else if alTruthy(xaSbHasP(b, state)) {
-		return xaAcrCfgAllCycles(alWrap((b + 1)), nb, state, post, succsV, fnName)
+		return xaAcrCfgAllPaths(alWrap((b + 1)), nb, state, mx, icntV, succsV, fnName, prefix)
 	} else {
-		r := xaAcrCfgDfsCycles([]any{alCons(b, alAt(succsV, b))}, xaSbPut(b, 1, state), post, succsV, fnName)
-		return xaAcrCfgAllCycles(alWrap((b + 1)), nb, alHead(r), alTail(r), succsV, fnName)
+		r := xaAcrCfgDfsPaths(
+			[]any{alCons(b, alCons(0, alAt(succsV, b)))},
+			xaSbPut(b, -1, state),
+			mx,
+			icntV,
+			succsV,
+			fnName,
+			prefix,
+		)
+		return xaAcrCfgAllPaths(alWrap((b + 1)), nb, alHead(r), alTail(r), icntV, succsV, fnName, prefix)
 	}
 }
 
-// Compute max dp[v] across successor block IDs succs (0 when succs is empty).
-// local
-func xaAcrCfgMaxSuccDp(succs any, dp any, best any) any {
-	if (succs == nil) {
-		return best
-	} else {
-		v := alHead(succs)
-		dv := xaSbGetVal(v, dp)
-		d := func() any { if (dv == nil) { return 0 }; return dv }()
-		return xaAcrCfgMaxSuccDp(alTail(succs), dp, func() any { if (d > best) { return d }; return best }())
-	}
-}
-
-// Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
-// local
-func xaAcrCfgLongestPath(rtopo any, icntV any, succsV any, dp any, best any) any {
-	if (rtopo == nil) {
-		return best
-	} else {
-		u := alHead(rtopo)
-		du := alWrap((alAt(icntV, u) + xaAcrCfgMaxSuccDp(alAt(succsV, u), dp, 0)))
-		nbest := func() any { if (du > best) { return du }; return best }()
-		return xaAcrCfgLongestPath(alTail(rtopo), icntV, succsV, xaSbPut(u, du, dp), nbest)
-	}
-}
-
-// Verify post-RA x86-64 machine CFG of one user function with optional exact .data jump-table map: reject any
-// poll-free cycle or unpolled external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
-func xaAcrVerifyPostRaCfgOpts(fnName any, irList any, jtblMap any) any {
-	insts := xaNormInsts(irList)
-	if (insts == nil) {
+// Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+// An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
+func xaAcrVerifyPostRaCfgNorm(fnName any, insts any, jtblMap any) any {
+	insts_2 := insts
+	if (insts_2 == nil) {
 		panic(alCat("acr-cfg: empty IR for ", fnName))
 	} else {
-		sr := xaAcrCfgSplit(insts, 0, 0, nil, nil, map[any]any{}, nil)
+		sr := xaAcrCfgSplit(insts_2, 0, 0, nil, nil, map[any]any{}, nil)
 		rawBlks := alHead(sr)
 		lblMap := alTail(sr)
 		rawVec := xaAirListToVec(rawBlks)
@@ -1631,8 +1643,7 @@ func xaAcrVerifyPostRaCfgOpts(fnName any, irList any, jtblMap any) any {
 			_jcov := xaAcrCfgCheckJtblCovered(rawVec, 0, nb, hasIn, fnName)
 			roots := xaAcrCfgCollectRoots(rawVec, 0, nb, hasIn, nil)
 			_e := xaAcrCfgCheckEntryTail(roots, map[any]any{}, succsV, extV, fnName)
-			rtopo := xaAcrCfgAllCycles(0, nb, map[any]any{}, nil, succsV, fnName)
-			mx := xaAcrCfgLongestPath(rtopo, icntV, succsV, map[any]any{}, 0)
+			mx := xaAcrCfgAllPaths(0, nb, nil, 0, icntV, succsV, fnName, "acr-cfg: poll-free cycle detected in ")
 			if (mx > 100000) {
 				panic(xaCat4("acr-cfg: straight-line non-poll bound exceeded in ", fnName, " max=", alStr(mx)))
 			} else {
@@ -1640,6 +1651,11 @@ func xaAcrVerifyPostRaCfgOpts(fnName any, irList any, jtblMap any) any {
 			}
 		}
 	}
+}
+
+// Normalize symbolic and mixed-opcode fixtures before using the numeric verifier.
+func xaAcrVerifyPostRaCfgOpts(fnName any, irList any, jtblMap any) any {
+	return xaAcrVerifyPostRaCfgNorm(fnName, xaNormInsts(irList), jtblMap)
 }
 
 // Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
@@ -2274,6 +2290,19 @@ func xaAcrSelftestPass() any {
 			"cycle header with raw ptr param was not rejected",
 		)
 	}
+	xaAcrStAssert(
+		(xaAcrCfgAllPaths(
+			0,
+			5,
+			nil,
+			0,
+			[]any{1, 2, 4, 3, 7},
+			[]any{[]any{1, 2}, []any{3}, []any{3}, nil, nil},
+			"decimal_diamond",
+			"acr-cfg: poll-free cycle detected in ",
+		) == 8),
+		"longest post-RA path did not include the longer arm and shared join",
+	)
 	xaAcrStExpectCfgErr(
 		"poll-free-loop-after-entry",
 		"mut_loop",
