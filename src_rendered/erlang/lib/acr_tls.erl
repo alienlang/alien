@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 272 fns, 6 structs | 46 effectful]
+% [Alien pure view (erlang) | 285 fns, 6 structs | 46 effectful]
 % effects: spawn=2
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_write/2, acr_tls_read/2, acr_tls_close/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
@@ -99,20 +99,232 @@ dns_equal(A, B) ->
         false -> nil
     end.
 
-%% Check whether a byte string contains a colon, identifying an IPv6 literal conservatively.
+%% Parse one canonical IPv4 decimal octet (0..255, no leading zeros) at s[off..end).
 % local
-% -spec hostname_ip_literal(string()) -> boolean().
-hostname_ip_literal(S) ->
-    case (bytes_find_byte(S, 0, 58) >= 0) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            begin
-                Dot = bytes_find_byte(S, 0, 46),
-                ((Dot >= 0) andalso (al_at(S, 0) >= 48) andalso (al_at(S, 0) =< 57))
+% -spec parse_ipv4_octet(string(), integer(), integer(), integer(), integer()) -> {integer(), integer()} | nil.
+parse_ipv4_octet(S, Off, End, Val, Digits) ->
+    case (Off >= End) of
+        true ->
+            case (Digits > 0) of
+                true -> al_cons(Val, Off);
+                false -> nil
+            end;
+        false ->
+            C = al_at(S, Off),
+            case (C =:= 46) of
+                true -> case (Digits > 0) of
+                    true -> al_cons(Val, Off);
+                    false -> nil
+                end;
+                false -> case ((C >= 48) andalso (C =< 57)) of
+                    true -> case ((Digits >= 3) orelse ((Digits > 0) andalso (Val =:= 0))) of
+                        true -> nil;
+                        false ->
+                            Next = al_wrap((al_wrap((Val * 10)) + al_wrap((C - 48)))),
+                            case (Next > 255) of
+                                true -> nil;
+                                false -> parse_ipv4_octet(S, al_wrap((Off + 1)), End, Next, al_wrap((Digits + 1)))
+                            end
+                    end;
+                    false -> nil
+                end
             end
     end.
 
-%% Match one RFC 6125 DNS identity, allowing only a complete leftmost-label wildcard.
+%% Parse dotted-quad IPv4 literal into its 4-byte binary representation, or nil if not IPv4.
+% local
+% -spec parse_ipv4_bytes(string()) -> string() | nil.
+parse_ipv4_bytes(S) ->
+    N = al_len(S),
+    O1 = parse_ipv4_octet(S, 0, N, 0, 0),
+    case ((O1 =:= nil orelse O1 =:= []) orelse
+        (al_cdr(O1) >= N) orelse
+        (not (al_at(S, al_cdr(O1)) =:= 46))) of
+        true -> nil;
+        false ->
+            O2 = parse_ipv4_octet(S, al_wrap((al_cdr(O1) + 1)), N, 0, 0),
+            case ((O2 =:= nil orelse O2 =:= []) orelse
+                (al_cdr(O2) >= N) orelse
+                (not (al_at(S, al_cdr(O2)) =:= 46))) of
+                true -> nil;
+                false ->
+                    O3 = parse_ipv4_octet(S, al_wrap((al_cdr(O2) + 1)), N, 0, 0),
+                    case ((O3 =:= nil orelse O3 =:= []) orelse
+                        (al_cdr(O3) >= N) orelse
+                        (not (al_at(S, al_cdr(O3)) =:= 46))) of
+                        true -> nil;
+                        false ->
+                            O4 = parse_ipv4_octet(S, al_wrap((al_cdr(O3) + 1)), N, 0, 0),
+                            case ((O4 =:= nil orelse O4 =:= []) orelse (not (al_cdr(O4) =:= N))) of
+                                true -> nil;
+                                false -> (bytes_byte(al_car(O1)) ++ bytes_byte(al_car(O2)) ++ bytes_byte(al_car(O3)) ++ bytes_byte(al_car(O4)))
+                            end
+                    end
+            end
+    end.
+
+%% Decode one ASCII hexadecimal digit to 0..15, or -1 on invalid input.
+% local
+% -spec ipv6_hex_nibble(integer()) -> integer().
+ipv6_hex_nibble(C) ->
+    case ((C >= 48) andalso (C =< 57)) of
+        true -> al_wrap((C - 48));
+        false -> case ((C >= 65) andalso (C =< 70)) of
+            true -> al_wrap((C - 55));
+            false -> case ((C >= 97) andalso (C =< 102)) of
+                true -> al_wrap((C - 87));
+                false -> -1
+            end
+        end
+    end.
+
+%% Format one nibble 0..15 as a lowercase ASCII hex byte.
+% local
+% -spec ipv6_nibble_char(integer()) -> string().
+ipv6_nibble_char(N) ->
+    bytes_byte(
+        case (N < 10) of
+            true -> al_wrap((48 + N));
+            false -> al_wrap((87 + N))
+        end
+    ).
+
+%% Format a 16-byte binary IPv6 address as eight colon-separated 4-hex-digit groups.
+% local
+% -spec format_ipv6_hex(string(), integer(), list(string())) -> string().
+format_ipv6_hex(Raw, I, Acc) ->
+    case (I >= 16) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            Hi = al_at(Raw, I),
+            Lo = al_at(Raw, al_wrap((I + 1))),
+            Grp = (ipv6_nibble_char((Hi bsr 4)) ++ ipv6_nibble_char((Hi band 15)) ++ ipv6_nibble_char((Lo bsr 4)) ++ ipv6_nibble_char((Lo band 15))),
+            Acc2 = case (I =:= 0) of
+                true -> al_cons(Grp, Acc);
+                false -> [Grp | al_cons(":", Acc)]
+            end,
+            format_ipv6_hex(Raw, al_wrap((I + 2)), Acc2)
+    end.
+
+%% Parse one 1..4 hex-digit IPv6 group at s[off..end), returning (cons val next-off) or nil.
+% local
+% -spec parse_ipv6_group(string(), integer(), integer(), integer(), integer()) -> {integer(), integer()} | nil.
+parse_ipv6_group(S, Off, End, Val, Digits) ->
+    case (Off >= End) of
+        true ->
+            case (Digits > 0) of
+                true -> al_cons(Val, Off);
+                false -> nil
+            end;
+        false ->
+            C = al_at(S, Off),
+            case (C =:= 58) of
+                true ->
+                    case (Digits > 0) of
+                        true -> al_cons(Val, Off);
+                        false -> nil
+                    end;
+                false ->
+                    D = ipv6_hex_nibble(C),
+                    case ((D < 0) orelse (Digits >= 4)) of
+                        true -> nil;
+                        false -> parse_ipv6_group(S, al_wrap((Off + 1)), End, (al_wrap((Val bsl 4)) bor D), al_wrap((Digits + 1)))
+                    end
+            end
+    end.
+
+%% Parse colon-separated 16-bit IPv6 groups in non-empty slice s[off..end), returning nil on syntax error.
+% local
+% -spec parse_ipv6_groups(string(), integer(), integer(), list(integer())) -> list(integer()) | nil.
+parse_ipv6_groups(S, Off, End, Acc) ->
+    G = parse_ipv6_group(S, Off, End, 0, 0),
+    case (G =:= nil orelse G =:= []) of
+        true -> nil;
+        false ->
+            Next = al_cdr(G),
+            Acc2 = al_cons(al_car(G), Acc),
+            case (Next =:= End) of
+                true -> lists:reverse(Acc2);
+                false -> case ((al_at(S, Next) =:= 58) andalso (al_wrap((Next + 1)) < End)) of
+                    true -> parse_ipv6_groups(S, al_wrap((Next + 1)), End, Acc2);
+                    false -> nil
+                end
+            end
+    end.
+
+%% Prepend count zero 16-bit groups onto acc.
+% local
+% -spec prepend_zeros(integer(), list(integer())) -> list(integer()).
+prepend_zeros(Count, Acc) ->
+    case (Count =< 0) of
+        true -> Acc;
+        false -> prepend_zeros(al_wrap((Count - 1)), al_cons(0, Acc))
+    end.
+
+%% Serialize a list of 16-bit big-endian IPv6 groups into a binary string.
+% local
+% -spec encode_ipv6_groups(list(integer()), list(string())) -> string().
+encode_ipv6_groups(Gs, Acc) ->
+    case (Gs =:= nil orelse Gs =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false -> encode_ipv6_groups(al_cdr(Gs), al_cons(bytes_u16_be(al_car(Gs)), Acc))
+    end.
+
+%% Parse an RFC 4291 IPv6 literal (supporting :: compression and optional brackets) to 16 bytes, or nil.
+% local
+% -spec parse_ipv6_bytes(string()) -> string() | nil.
+parse_ipv6_bytes(S0) ->
+    N0 = al_len(S0),
+    S = case ((N0 >= 2) andalso (al_at(S0, 0) =:= 91) andalso (al_at(S0, al_wrap((N0 - 1))) =:= 93)) of
+        true -> al_sub(S0, 1, al_wrap((N0 - 1)));
+        false -> S0
+    end,
+    N = al_len(S),
+    Dpos = string_find(S, "::", 0),
+    case (Dpos < 0) of
+        true -> Gs = case (N =:= 0) of
+            true -> nil;
+            false -> parse_ipv6_groups(S, 0, N, nil)
+        end,
+        case ((Gs =:= nil orelse Gs =:= []) orelse (not (al_len(Gs) =:= 8))) of
+            true -> nil;
+            false -> encode_ipv6_groups(Gs, nil)
+        end;
+        false -> case (string_find(S, "::", al_wrap((Dpos + 2))) >= 0) of
+            true -> nil;
+            false -> Rstart = al_wrap((Dpos + 2)),
+            LeftOk = (Dpos =:= 0),
+            RightOk = (Rstart =:= N),
+            Left = case al_truthy(LeftOk) of
+                true -> nil;
+                false -> parse_ipv6_groups(S, 0, Dpos, nil)
+            end,
+            Right = case al_truthy(RightOk) of
+                true -> nil;
+                false -> parse_ipv6_groups(S, Rstart, N, nil)
+            end,
+            case (((not al_truthy(LeftOk)) andalso (Left =:= nil orelse Left =:= [])) orelse
+                ((not al_truthy(RightOk)) andalso (Right =:= nil orelse Right =:= []))) of
+                true -> nil;
+                false ->
+                    Missing = al_wrap((8 - al_wrap((al_len(Left) + al_len(Right))))),
+                    case (Missing =< 0) of
+                        true -> nil;
+                        false -> encode_ipv6_groups((Left ++ prepend_zeros(Missing, Right)), nil)
+                    end
+            end
+        end
+    end.
+
+%% Return t if s is a valid IPv4 or IPv6 literal (or contains a colon), never misclassifying digit-leading DNS names.
+% local
+% -spec hostname_ip_literal(string()) -> boolean().
+hostname_ip_literal(S) ->
+    ((bytes_find_byte(S, 0, 58) >= 0) orelse
+        (not al_null(parse_ipv4_bytes(S))) orelse
+        (not al_null(parse_ipv6_bytes(S)))).
+
+%% Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
 % local
 % -spec hostname_pattern_match(string(), string()) -> boolean().
 hostname_pattern_match(Host, Pattern) ->
@@ -121,25 +333,39 @@ hostname_pattern_match(Host, Pattern) ->
         (bytes_find_byte(Host, 0, 0) >= 0) orelse
         (bytes_find_byte(Pattern, 0, 0) >= 0)) of
         true -> nil;
-        false -> case (not ((al_len(Pattern) > 2) andalso (al_at(Pattern, 0) =:= 42) andalso (al_at(Pattern, 1) =:= 46))) of
-            true -> dns_equal(Host, Pattern);
-            false -> case al_truthy(hostname_ip_literal(Host)) of
-                true -> nil;
-                false -> Suffix = al_sub(Pattern, 1, al_len(Pattern)),
-                Dot2 = bytes_find_byte(Suffix, 1, 46),
-                Split = bytes_find_byte(Host, 0, 46),
-                case (Dot2 >= 0) of
-                    true ->
-                        case (Split > 0) of
+        false -> case (not al_null(parse_ipv6_bytes(Host))) of
+            true -> Hb = parse_ipv6_bytes(Host),
+            Pb = parse_ipv6_bytes(Pattern),
+            ((not (Hb =:= nil orelse Hb =:= [])) andalso
+                (not (Pb =:= nil orelse Pb =:= [])) andalso
+                (Hb =:= Pb));
+            false -> case (not al_null(parse_ipv4_bytes(Host))) of
+                true -> Hb_1 = parse_ipv4_bytes(Host),
+                Pb_1 = parse_ipv4_bytes(Pattern),
+                ((not (Hb_1 =:= nil orelse Hb_1 =:= [])) andalso
+                    (not (Pb_1 =:= nil orelse Pb_1 =:= [])) andalso
+                    (Hb_1 =:= Pb_1));
+                false -> case (not ((al_len(Pattern) > 2) andalso (al_at(Pattern, 0) =:= 42) andalso (al_at(Pattern, 1) =:= 46))) of
+                    true -> dns_equal(Host, Pattern);
+                    false -> case al_truthy(hostname_ip_literal(Host)) of
+                        true -> nil;
+                        false -> Suffix = al_sub(Pattern, 1, al_len(Pattern)),
+                        Dot2 = bytes_find_byte(Suffix, 1, 46),
+                        Split = bytes_find_byte(Host, 0, 46),
+                        case (Dot2 >= 0) of
                             true ->
-                                case (al_wrap((al_len(Host) - Split)) =:= al_len(Suffix)) of
+                                case (Split > 0) of
                                     true ->
-                                        dns_equal(al_sub(Host, Split, al_len(Host)), Suffix);
+                                        case (al_wrap((al_len(Host) - Split)) =:= al_len(Suffix)) of
+                                            true ->
+                                                dns_equal(al_sub(Host, Split, al_len(Host)), Suffix);
+                                            false -> nil
+                                        end;
                                     false -> nil
                                 end;
                             false -> nil
-                        end;
-                    false -> nil
+                        end
+                    end
                 end
             end
         end
@@ -2699,7 +2925,7 @@ tls_abort(Fd) ->
     acr_tcp_close(Fd),
     nil.
 
-%% Build ClientHello handshake message.
+%% Build ClientHello handshake message, omitting RFC 6066 SNI for empty or IP-literal hosts.
 % local
 % -spec tls_build_client_hello(string(), string(), string()) -> string().
 tls_build_client_hello(Random, PubKey, SniHost) ->
@@ -2710,8 +2936,12 @@ tls_build_client_hello(Random, PubKey, SniHost) ->
     ExtSig = (bytes_u16_be(13) ++ bytes_u16_be(8) ++ bytes_u16_be(6) ++ bytes_byte(8) ++ bytes_byte(7) ++ bytes_byte(4) ++ bytes_byte(3) ++ bytes_byte(8) ++ bytes_byte(4)),
     Ke = (bytes_u16_be(29) ++ bytes_u16_be(32) ++ PubKey),
     ExtKs = (bytes_u16_be(51) ++ bytes_u16_be(al_wrap((2 + al_len(Ke)))) ++ bytes_u16_be(al_len(Ke)) ++ Ke),
-    SniE = (bytes_byte(0) ++ bytes_u16_be(al_len(SniHost)) ++ SniHost),
-    ExtSni = (bytes_u16_be(0) ++ bytes_u16_be(al_wrap((2 + al_len(SniE)))) ++ bytes_u16_be(al_len(SniE)) ++ SniE),
+    ExtSni = case ((al_len(SniHost) =:= 0) orelse al_truthy(hostname_ip_literal(SniHost))) of
+        true -> "";
+        false ->
+            SniE = (bytes_byte(0) ++ bytes_u16_be(al_len(SniHost)) ++ SniHost),
+            (bytes_u16_be(0) ++ bytes_u16_be(al_wrap((2 + al_len(SniE)))) ++ bytes_u16_be(al_len(SniE)) ++ SniE)
+    end,
     Exts = (ExtSni ++ ExtVer ++ ExtGrp ++ ExtSig ++ ExtKs),
     ChBody = (bytes_byte(3) ++ bytes_byte(3) ++ Random ++ bytes_byte(0) ++ Ciphers ++ Comp ++ bytes_u16_be(al_len(Exts)) ++ Exts),
     (bytes_byte(1) ++ bytes_u24_be(al_len(ChBody)) ++ ChBody).
@@ -3032,37 +3262,45 @@ tls_build_finished(BaseKey, Th) ->
     (bytes_byte(20) ++ bytes_u24_be(al_len(Verify)) ++ Verify).
 
 %% Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys.
+%% Fails closed before connecting when require-ca is true and sni or the CA trust store is invalid/empty.
 % local
 % !caps: (!io !fs-ro)
-% -spec tls_connect_impl(string(), integer(), string(), string(), string(), integer()) -> tlsconnection() | nil.
-tls_connect_impl(Host, Port, Sni, PinPub, CaPem, TimeoutMs) ->
-    Fd = acr_tcp_connect(Host, Port, TimeoutMs),
-    case (Fd =:= nil orelse Fd =:= []) of
+% -spec tls_connect_impl(string(), integer(), string(), string(), string(), boolean(), integer()) -> tlsconnection() | nil.
+tls_connect_impl(Host, Port, Sni, PinPub, CaPem, RequireCa, TimeoutMs) ->
+    case (al_truthy(RequireCa) andalso
+        ((not al_truthy(https_wire_atom_p(Sni))) orelse
+            (CaPem =:= "") orelse
+            al_null(x509_parse_roots(acr_tls_parse_pem(CaPem), nil)))) of
         true -> nil;
         false ->
-            Priv = random32(),
-            Pub = x25519_base(Priv),
-            Ch = tls_build_client_hello(random32(), Pub, Sni),
-            Wr = tls_write_record(Fd, 22, Ch),
-            Rec = case (Wr =:= nil orelse Wr =:= []) of
+            Fd = acr_tcp_connect(Host, Port, TimeoutMs),
+            case (Fd =:= nil orelse Fd =:= []) of
                 true -> nil;
-                false -> tls_read_hs(Fd, TimeoutMs, "", "", tls_seq_zero(), "", 2, nil)
-            end,
-            case ((Rec =:= nil orelse Rec =:= []) orelse (not (al_at(Rec, 1) =:= ""))) of
-                true -> tls_abort(Fd);
                 false ->
-                    Sh = al_at(Rec, 0),
-                    Spub = tls_parse_server_hello(Sh),
-                    Shared = case (Spub =:= nil orelse Spub =:= []) of
+                    Priv = random32(),
+                    Pub = x25519_base(Priv),
+                    Ch = tls_build_client_hello(random32(), Pub, Sni),
+                    Wr = tls_write_record(Fd, 22, Ch),
+                    Rec = case (Wr =:= nil orelse Wr =:= []) of
                         true -> nil;
-                        false -> tls_shared_secret(Priv, Spub)
+                        false -> tls_read_hs(Fd, TimeoutMs, "", "", tls_seq_zero(), "", 2, nil)
                     end,
-                    case (Shared =:= nil orelse Shared =:= []) of
+                    case ((Rec =:= nil orelse Rec =:= []) orelse (not (al_at(Rec, 1) =:= ""))) of
                         true -> tls_abort(Fd);
                         false ->
-                            Tr = (Ch ++ Sh),
-                            Hk = tls13_derive_hs_secrets(Shared, sha256(Tr)),
-                            tls_client_process_hs(Fd, Hk, Tr, PinPub, CaPem, Sni, TimeoutMs)
+                            Sh = al_at(Rec, 0),
+                            Spub = tls_parse_server_hello(Sh),
+                            Shared = case (Spub =:= nil orelse Spub =:= []) of
+                                true -> nil;
+                                false -> tls_shared_secret(Priv, Spub)
+                            end,
+                            case (Shared =:= nil orelse Shared =:= []) of
+                                true -> tls_abort(Fd);
+                                false ->
+                                    Tr = (Ch ++ Sh),
+                                    Hk = tls13_derive_hs_secrets(Shared, sha256(Tr)),
+                                    tls_client_process_hs(Fd, Hk, Tr, PinPub, CaPem, RequireCa, Sni, TimeoutMs)
+                            end
                     end
             end
     end.
@@ -3074,7 +3312,7 @@ tls_connect_impl(Host, Port, Sni, PinPub, CaPem, TimeoutMs) ->
 acr_tls_connect_pinned(Host, Port, ExpectedPub, TimeoutMs) ->
     case (not (al_len(ExpectedPub) =:= 32)) of
         true -> nil;
-        false -> tls_connect_impl(Host, Port, Host, ExpectedPub, "", TimeoutMs)
+        false -> tls_connect_impl(Host, Port, Host, ExpectedPub, "", nil, TimeoutMs)
     end.
 
 %% Establish TLS 1.3 connection verifying CertificateVerify + Finished without a PKI root pin.
@@ -3082,14 +3320,19 @@ acr_tls_connect_pinned(Host, Port, ExpectedPub, TimeoutMs) ->
 % !caps: (!io !fs-ro)
 % -spec acr_tls_connect(string(), integer(), integer()) -> tlsconnection() | nil.
 acr_tls_connect(Host, Port, TimeoutMs) ->
-    tls_connect_impl(Host, Port, Host, "", "", TimeoutMs).
+    tls_connect_impl(Host, Port, Host, "", "", nil, TimeoutMs).
 
 %% Establish TLS 1.3 with a PEM trust bundle and RFC 6125 SNI hostname validation.
+%% Always fails closed when the CA bundle is empty or contains no usable trust anchors.
 % !caps: (!io !fs-ro)
 % -spec acr_tls_connect_ca(string(), integer(), string(), string()) -> tlsconnection() | nil.
 acr_tls_connect_ca(Host, Port, Sni, CaPemOrPath) ->
-    Pem = x509_load_ca_argument(CaPemOrPath),
-    tls_connect_impl(Host, Port, Sni, "", Pem, 15000).
+    case (not al_truthy(https_wire_atom_p(Sni))) of
+        true -> nil;
+        false ->
+            Pem = x509_load_ca_argument(CaPemOrPath),
+            tls_connect_impl(Host, Port, Sni, "", Pem, true, 15000)
+    end.
 
 %% Parse one ASN.1 DER TLV at buf[off..end), returning (list tag val-start val-end next-off) or nil.
 % local
@@ -3449,7 +3692,7 @@ calendar_to_epoch(Year, Month, Day, Hour, Minute, Second) ->
         false -> al_wrap((al_wrap((al_wrap((days_before_year(Year, 1970, 0) + al_wrap((days_before_month(Year, Month, 1, 0) + al_wrap((Day - 1)))))) * 86400)) + al_wrap((al_wrap((Hour * 3600)) + al_wrap((al_wrap((Minute * 60)) + Second))))))
     end.
 
-%% Decode canonical Zulu UTCTime or GeneralizedTime to Unix seconds.
+%% Decode canonical Zulu UTCTime or GeneralizedTime to Unix seconds, rejecting non-digit years.
 % local
 % -spec x509_time(string(), list(integer())) -> integer().
 x509_time(Buf, Tlv) ->
@@ -3466,25 +3709,33 @@ x509_time(Buf, Tlv) ->
         true -> -1;
         false ->
             Yy = decimal_2(S, 0),
-            Year = case al_truthy(General) of
-                true -> al_wrap((al_wrap((Yy * 100)) + decimal_2(S, 2)));
-                false -> case (Yy >= 50) of
-                    true -> al_wrap((1900 + Yy));
-                    false -> al_wrap((2000 + Yy))
-                end
+            Ylo = case al_truthy(General) of
+                true -> decimal_2(S, 2);
+                false -> 0
             end,
-            Off = case al_truthy(General) of
-                true -> 4;
-                false -> 2
-            end,
-            calendar_to_epoch(
-                Year,
-                decimal_2(S, Off),
-                decimal_2(S, al_wrap((Off + 2))),
-                decimal_2(S, al_wrap((Off + 4))),
-                decimal_2(S, al_wrap((Off + 6))),
-                decimal_2(S, al_wrap((Off + 8)))
-            )
+            case ((Yy < 0) orelse (Ylo < 0)) of
+                true -> -1;
+                false ->
+                    Year = case al_truthy(General) of
+                        true -> al_wrap((al_wrap((Yy * 100)) + Ylo));
+                        false -> case (Yy >= 50) of
+                            true -> al_wrap((1900 + Yy));
+                            false -> al_wrap((2000 + Yy))
+                        end
+                    end,
+                    Off = case al_truthy(General) of
+                        true -> 4;
+                        false -> 2
+                    end,
+                    calendar_to_epoch(
+                        Year,
+                        decimal_2(S, Off),
+                        decimal_2(S, al_wrap((Off + 2))),
+                        decimal_2(S, al_wrap((Off + 4))),
+                        decimal_2(S, al_wrap((Off + 6))),
+                        decimal_2(S, al_wrap((Off + 8)))
+                    )
+            end
     end.
 
 %% Extract the first commonName value from a Name.
@@ -3523,12 +3774,12 @@ x509_name_cn(Buf, Name, Off) ->
 x509_extension_defaults() ->
     make_x509extensions(nil, nil, nil, -1, nil, nil).
 
-%% Decode dNSName and iPAddress GeneralNames into comparable strings.
+%% Decode dNSName and IPv4/IPv6 iPAddress GeneralNames, returning (cons t names) or nil on malformed SAN DER.
 % local
-% -spec x509_san_loop(string(), integer(), integer(), list(string())) -> list(string()) | nil.
+% -spec x509_san_loop(string(), integer(), integer(), list(string())) -> {boolean(), list(string())} | nil.
 x509_san_loop(Buf, Off, End, Acc) ->
     case (Off =:= End) of
-        true -> lists:reverse(Acc);
+        true -> al_cons(true, lists:reverse(Acc));
         false ->
             Name = der_read_tlv(Buf, Off, End),
             case (Name =:= nil orelse Name =:= []) of
@@ -3543,14 +3794,21 @@ x509_san_loop(Buf, Off, End, Acc) ->
                     false -> case (al_nth(0, Name) =:= 135) of
                         true -> N = al_wrap((al_nth(2, Name) - al_nth(1, Name))),
                         case (N =:= 4) of
-                            true ->
-                                x509_san_loop(
+                            true -> x509_san_loop(
+                                Buf,
+                                al_nth(3, Name),
+                                End,
+                                al_cons((al_str(al_at(Buf, al_nth(1, Name))) ++ "." ++ al_str(al_at(Buf, al_wrap((al_nth(1, Name) + 1)))) ++ "." ++ al_str(al_at(Buf, al_wrap((al_nth(1, Name) + 2)))) ++ "." ++ al_str(al_at(Buf, al_wrap((al_nth(1, Name) + 3))))), Acc)
+                            );
+                            false -> case (N =:= 16) of
+                                true -> x509_san_loop(
                                     Buf,
                                     al_nth(3, Name),
                                     End,
-                                    al_cons((al_str(al_at(Buf, al_nth(1, Name))) ++ "." ++ al_str(al_at(Buf, al_wrap((al_nth(1, Name) + 1)))) ++ "." ++ al_str(al_at(Buf, al_wrap((al_nth(1, Name) + 2)))) ++ "." ++ al_str(al_at(Buf, al_wrap((al_nth(1, Name) + 3))))), Acc)
+                                    al_cons(format_ipv6_hex(al_sub(Buf, al_nth(1, Name), al_nth(2, Name)), 0, nil), Acc)
                                 );
-                            false -> x509_san_loop(Buf, al_nth(3, Name), End, Acc)
+                                false -> nil
+                            end
                         end;
                         false -> x509_san_loop(Buf, al_nth(3, Name), End, Acc)
                     end
@@ -3588,20 +3846,12 @@ x509_apply_extension(Buf, Ext, State) ->
                     (not (al_nth(3, Seq) =:= InnerEnd))) of
                     true -> nil;
                     false ->
-                        Names = x509_san_loop(Buf, al_nth(1, Seq), al_nth(2, Seq), nil),
-                        case (Names =:= nil orelse Names =:= []) of
-                            true ->
-                                make_x509extensions(
-                                    nil,
-                                    true,
-                                    x509extensions_is_ca(State),
-                                    x509extensions_path_len(State),
-                                    x509extensions_key_usage_present(State),
-                                    x509extensions_key_cert_sign(State)
-                                );
+                        Parsed = x509_san_loop(Buf, al_nth(1, Seq), al_nth(2, Seq), nil),
+                        case (Parsed =:= nil orelse Parsed =:= []) of
+                            true -> nil;
                             false ->
                                 make_x509extensions(
-                                    Names,
+                                    al_cdr(Parsed),
                                     true,
                                     x509extensions_is_ca(State),
                                     x509extensions_path_len(State),
@@ -3813,11 +4063,22 @@ x509_parse_certificate(Der) ->
                             Key = x509_parse_spki(Der, Spki),
                             Ext = x509_parse_extensions(Der, al_nth(3, Spki), al_nth(2, Tbs)),
                             Kind = x509_signature_kind(Der, OuterAlg),
+                            NbSec = case (Nb =:= nil orelse Nb =:= []) of
+                                true -> -1;
+                                false -> x509_time(Der, Nb)
+                            end,
+                            NaSec = case (Na =:= nil orelse Na =:= []) of
+                                true -> -1;
+                                false -> x509_time(Der, Na)
+                            end,
                             case ((Nb =:= nil orelse Nb =:= []) orelse
                                 (Na =:= nil orelse Na =:= []) orelse
                                 (Key =:= nil orelse Key =:= []) orelse
                                 (Ext =:= nil orelse Ext =:= []) orelse
                                 (Kind =:= nil orelse Kind =:= []) orelse
+                                (NbSec < 0) orelse
+                                (NaSec < 0) orelse
+                                (NbSec > NaSec) orelse
                                 (not (al_nth(3, Na) =:= al_nth(2, Validity)))) of
                                 true -> nil;
                                 false ->
@@ -3828,8 +4089,8 @@ x509_parse_certificate(Der) ->
                                         al_sub(Der, al_wrap((al_nth(1, Sigbits) + 1)), al_nth(2, Sigbits)),
                                         al_sub(Der, al_nth(3, InnerAlg), al_nth(3, Issuer)),
                                         al_sub(Der, al_nth(3, Validity), al_nth(3, Subject)),
-                                        x509_time(Der, Nb),
-                                        x509_time(Der, Na),
+                                        NbSec,
+                                        NaSec,
                                         x509_name_cn(Der, Subject, al_nth(1, Subject)),
                                         x509extensions_san_names(Ext),
                                         x509extensions_san_present(Ext),
@@ -3927,7 +4188,9 @@ decimal_at(S, Off, V) ->
             end
     end.
 
-%% Obtain Unix time from Linux boot time plus /proc uptime, including suspended time.
+%% Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
+%% /sys/class/rtc/rtc0/since_epoch when present and within 2s (eliminating floor(btime)+floor(uptime)
+%% 0..1.99s truncation lag without trusting an unsynced or local-time hardware RTC).
 % local
 % !caps: !fs-ro
 % -spec x509_now_seconds() -> integer().
@@ -3935,9 +4198,23 @@ x509_now_seconds() ->
     Stat = read_file("/proc/stat"),
     At = string_find(Stat, "btime ", 0),
     Uptime = read_file("/proc/uptime"),
-    case (At < 0) of
+    ProcNow = case (At < 0) of
         true -> -1;
         false -> al_wrap((decimal_at(Stat, al_wrap((At + 6)), 0) + decimal_at(Uptime, 0, 0)))
+    end,
+    case ((ProcNow < 0) orelse al_null(sys_stat("/sys/class/rtc/rtc0/since_epoch"))) of
+        true -> ProcNow;
+        false ->
+            RtcS = read_file("/sys/class/rtc/rtc0/since_epoch"),
+            case ((al_len(RtcS) > 0) andalso (al_at(RtcS, 0) >= 48) andalso (al_at(RtcS, 0) =< 57)) of
+                true ->
+                    Rtc = decimal_at(RtcS, 0, 0),
+                    case ((Rtc >= ProcNow) andalso (al_wrap((Rtc - ProcNow)) =< 2)) of
+                        true -> Rtc;
+                        false -> ProcNow
+                    end;
+                false -> ProcNow
+            end
     end.
 
 %% Verify one certificate signature with the issuer public key.
@@ -3984,48 +4261,67 @@ x509_issuer_valid(Cert, Now) ->
         false -> nil
     end.
 
-%% Find a certificate by exact DER Name subject.
+%% Return t if issuer is a valid CA within pathLenConstraint that verifies cert's signature.
 % local
-% -spec x509_find_subject(string(), list(x509certificate())) -> x509certificate() | nil.
-x509_find_subject(Name, Certs) ->
-    case (Certs =:= nil orelse Certs =:= []) of
+% -spec x509_issuer_signs_cert(x509certificate(), x509certificate(), integer(), integer()) -> boolean().
+x509_issuer_signs_cert(Cert, Issuer, Now, CaBelow) ->
+    case (x509certificate_issuer(Cert) =:= x509certificate_subject(Issuer)) of
+        true ->
+            case al_truthy(x509_issuer_valid(Issuer, Now)) of
+                true ->
+                    case ((x509certificate_path_len(Issuer) < 0) orelse (CaBelow =< x509certificate_path_len(Issuer))) of
+                        true ->
+                            x509_verify_signature(Cert, Issuer);
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed.
+% local
+% -spec x509_try_roots(x509certificate(), list(x509certificate()), integer(), integer()) -> boolean().
+x509_try_roots(Cert, Roots, Now, CaBelow) ->
+    case (Roots =:= nil orelse Roots =:= []) of
         true -> nil;
-        false -> case (Name =:= x509certificate_subject(al_car(Certs))) of
-            true -> al_car(Certs);
-            false -> x509_find_subject(Name, al_cdr(Certs))
+        false -> case al_truthy(x509_issuer_signs_cert(Cert, al_car(Roots), Now, CaBelow)) of
+            true -> true;
+            false -> x509_try_roots(Cert, al_cdr(Roots), Now, CaBelow)
         end
     end.
 
-%% Validate a linear leaf-to-anchor path with CA and pathLen constraints.
+%% Try every matching intermediate candidate in cands and continue path building toward roots.
+% local
+% -spec x509_try_intermediates(x509certificate(), list(x509certificate()), list(x509certificate()), list(x509certificate()), integer(), integer(), integer()) -> boolean().
+x509_try_intermediates(Cert, Cands, AllInter, Roots, Now, CaBelow, Depth) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> nil;
+        false -> case (al_truthy(x509_issuer_signs_cert(Cert, al_car(Cands), Now, CaBelow)) andalso
+            al_truthy(x509_validate_path_loop(
+                al_car(Cands),
+                AllInter,
+                Roots,
+                Now,
+                al_wrap((CaBelow + 1)),
+                al_wrap((Depth + 1))
+            ))) of
+            true -> true;
+            false -> x509_try_intermediates(Cert, al_cdr(Cands), AllInter, Roots, Now, CaBelow, Depth)
+        end
+    end.
+
+%% Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen constraints.
 % local
 % -spec x509_validate_path_loop(x509certificate(), list(x509certificate()), list(x509certificate()), integer(), integer(), integer()) -> boolean().
 x509_validate_path_loop(Cert, Intermediates, Roots, Now, CaBelow, Depth) ->
     case (Depth > 16) of
         true -> nil;
         false ->
-            IssuerName = x509certificate_issuer(Cert),
-            Intermediate = x509_find_subject(IssuerName, Intermediates),
-            Root = x509_find_subject(IssuerName, Roots),
-            Issuer = case (Root =:= nil orelse Root =:= []) of
-                true -> Intermediate;
-                false -> Root
-            end,
-            case ((Issuer =:= nil orelse Issuer =:= []) orelse
-                (not al_truthy(x509_issuer_valid(Issuer, Now))) orelse
-                ((x509certificate_path_len(Issuer) >= 0) andalso (CaBelow > x509certificate_path_len(Issuer))) orelse
-                (not al_truthy(x509_verify_signature(Cert, Issuer)))) of
-                true -> nil;
-                false -> case (not (Root =:= nil orelse Root =:= [])) of
-                    true -> true;
-                    false -> x509_validate_path_loop(
-                        Issuer,
-                        Intermediates,
-                        Roots,
-                        Now,
-                        al_wrap((CaBelow + 1)),
-                        al_wrap((Depth + 1))
-                    )
-                end
+            case x509_try_roots(Cert, Roots, Now, CaBelow) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    x509_try_intermediates(Cert, Intermediates, Intermediates, Roots, Now, CaBelow, Depth)
             end
     end.
 
@@ -4098,14 +4394,17 @@ x509_parse_roots(Ders, Acc) ->
             )
     end.
 
-%% Read a CA argument as inline PEM when marked, otherwise as a filesystem path.
+%% Read a CA argument as inline PEM when marked, empty string as empty, otherwise as a filesystem path.
 % local
 % !caps: !fs-ro
 % -spec x509_load_ca_argument(string()) -> string().
 x509_load_ca_argument(PemOrPath) ->
-    case (string_find(PemOrPath, "-----BEGIN CERTIFICATE-----", 0) >= 0) of
-        true -> PemOrPath;
-        false -> read_file(PemOrPath)
+    case (al_len(PemOrPath) =:= 0) of
+        true -> "";
+        false -> case (string_find(PemOrPath, "-----BEGIN CERTIFICATE-----", 0) >= 0) of
+            true -> PemOrPath;
+            false -> read_file(PemOrPath)
+        end
     end.
 
 %% Check each CertificateEntry length and extension vector without treating the chain as PKI trust.
@@ -4224,8 +4523,8 @@ tls_verify_cv(Msg, CertPub, Transcript) ->
 %% Allows at most one RFC 8446 middlebox compatibility CCS strictly before EncryptedExtensions.
 % local
 % !caps: (!io !fs-ro)
-% -spec tls_client_flight(integer(), #{atom() => string()}, string(), string(), string(), string(), integer(), integer(), word64(), string(), x509publickey()) -> tlsconnection() | nil.
-tls_client_flight(Fd, Hk, Tr, Pin, CaPem, Sni, TimeoutMs, Expected, Seq, Buf, Pub) ->
+% -spec tls_client_flight(integer(), #{atom() => string()}, string(), string(), string(), boolean(), string(), integer(), integer(), word64(), string(), x509publickey()) -> tlsconnection() | nil.
+tls_client_flight(Fd, Hk, Tr, Pin, CaPem, RequireCa, Sni, TimeoutMs, Expected, Seq, Buf, Pub) ->
     AllowCcs = ((Expected =:= 8) andalso
         (word64_hi(Seq) =:= 0) andalso
         (word64_lo(Seq) =:= 0) andalso
@@ -4250,7 +4549,7 @@ tls_client_flight(Fd, Hk, Tr, Pin, CaPem, Sni, TimeoutMs, Expected, Seq, Buf, Pu
                 true -> Ext = tls_ext_at(Msg, 4),
                 case ((Ext =:= nil orelse Ext =:= []) orelse (not al_truthy(tls_ee_valid(Ext)))) of
                     true -> tls_abort(Fd);
-                    false -> tls_client_flight(Fd, Hk, (Tr ++ Msg), Pin, CaPem, Sni, TimeoutMs, 11, Next, Rest, Pub)
+                    false -> tls_client_flight(Fd, Hk, (Tr ++ Msg), Pin, CaPem, RequireCa, Sni, TimeoutMs, 11, Next, Rest, Pub)
                 end;
                 false -> case (Expected =:= 11) of
                     true -> Ders = tls_extract_cert_chain(Msg),
@@ -4262,7 +4561,7 @@ tls_client_flight(Fd, Hk, Tr, Pin, CaPem, Sni, TimeoutMs, Expected, Seq, Buf, Pu
                         true -> nil;
                         false -> make_x509publickey(ed25519, EdKey, 0)
                     end,
-                    Chain = case ((not (CaPem =:= "")) orelse (FastKey =:= nil orelse FastKey =:= [])) of
+                    Chain = case (al_truthy(RequireCa) orelse (FastKey =:= nil orelse FastKey =:= [])) of
                         true ->
                             case (Ders =:= nil orelse Ders =:= []) of
                                 true -> nil;
@@ -4282,11 +4581,11 @@ tls_client_flight(Fd, Hk, Tr, Pin, CaPem, Sni, TimeoutMs, Expected, Seq, Buf, Pu
                             end;
                         false -> FastKey
                     end,
-                    Roots = case (CaPem =:= "") of
+                    Roots = case (not al_truthy(RequireCa)) of
                         true -> nil;
                         false -> x509_parse_roots(acr_tls_parse_pem(CaPem), nil)
                     end,
-                    Trusted = case (CaPem =:= "") of
+                    Trusted = case (not al_truthy(RequireCa)) of
                         true -> true;
                         false ->
                             case (not (Roots =:= nil orelse Roots =:= [])) of
@@ -4310,11 +4609,11 @@ tls_client_flight(Fd, Hk, Tr, Pin, CaPem, Sni, TimeoutMs, Expected, Seq, Buf, Pu
                     end,
                     case ((Key =:= nil orelse Key =:= []) orelse (not al_truthy(Trusted)) orelse (not al_truthy(Pinned))) of
                         true -> tls_abort(Fd);
-                        false -> tls_client_flight(Fd, Hk, (Tr ++ Msg), Pin, CaPem, Sni, TimeoutMs, 15, Next, Rest, Key)
+                        false -> tls_client_flight(Fd, Hk, (Tr ++ Msg), Pin, CaPem, RequireCa, Sni, TimeoutMs, 15, Next, Rest, Key)
                     end;
                     false -> case (Expected =:= 15) of
                         true -> case al_truthy(tls_verify_cv(Msg, Pub, Tr)) of
-                            true -> tls_client_flight(Fd, Hk, (Tr ++ Msg), Pin, CaPem, Sni, TimeoutMs, 20, Next, Rest, Pub);
+                            true -> tls_client_flight(Fd, Hk, (Tr ++ Msg), Pin, CaPem, RequireCa, Sni, TimeoutMs, 20, Next, Rest, Pub);
                             false -> tls_abort(Fd)
                         end;
                         false -> case (Expected =:= 20) of
@@ -4372,14 +4671,15 @@ tls_finished_ok(Msg, Key, Th) ->
 %% Start the authenticated server flight with EncryptedExtensions, before accepting any certificate.
 % local
 % !caps: (!io !fs-ro)
-% -spec tls_client_process_hs(integer(), #{atom() => string()}, string(), string(), string(), string(), integer()) -> tlsconnection() | nil.
-tls_client_process_hs(Fd, Hk, Tr, Pin, CaPem, Sni, TimeoutMs) ->
+% -spec tls_client_process_hs(integer(), #{atom() => string()}, string(), string(), string(), boolean(), string(), integer()) -> tlsconnection() | nil.
+tls_client_process_hs(Fd, Hk, Tr, Pin, CaPem, RequireCa, Sni, TimeoutMs) ->
     tls_client_flight(
         Fd,
         Hk,
         Tr,
         Pin,
         CaPem,
+        RequireCa,
         Sni,
         TimeoutMs,
         8,
@@ -5189,7 +5489,20 @@ acr_https_request_pinned(Host, Port, Method, Path, Body, ExpectedPub, TimeoutMs)
         false -> acr_https_request_impl(Host, Port, Method, Path, Body, ExpectedPub, TimeoutMs)
     end.
 
+%% Format an HTTP Host header value from sni, wrapping bare IPv6 literals in brackets per RFC 9110.
+% local
+% -spec https_host_header(string()) -> string().
+https_host_header(Sni) ->
+    case ((bytes_find_byte(Sni, 0, 58) >= 0) andalso
+        (not ((al_len(Sni) >= 2) andalso
+            (al_at(Sni, 0) =:= 91) andalso
+            (al_at(Sni, al_wrap((al_len(Sni) - 1))) =:= 93)))) of
+        true -> ("[" ++ Sni ++ "]");
+        false -> Sni
+    end.
+
 %% Make a CA-verified HTTPS request with an explicit SNI/hostname identity.
+%% Rejects control/whitespace/empty sni, host, method, or path and empty CA bundles before connecting.
 % !caps: (!io !fs-ro)
 % -spec acr_https_request_ca(string(), integer(), string(), string(), string(), string(), string(), integer()) -> string() | nil.
 acr_https_request_ca(Host, Port, Sni, Method, Path, Body, CaPemOrPath, TimeoutMs) ->
@@ -5198,14 +5511,15 @@ acr_https_request_ca(Host, Port, Sni, Method, Path, Body, CaPemOrPath, TimeoutMs
         false -> "/"
     end,
     case (not (al_truthy(https_wire_atom_p(Host)) andalso
+        al_truthy(https_wire_atom_p(Sni)) andalso
         al_truthy(https_wire_atom_p(Method)) andalso
         al_truthy(https_wire_atom_p(ReqPath)))) of
         true -> nil;
         false ->
             Pem = x509_load_ca_argument(CaPemOrPath),
             acr_https_request_connection(
-                tls_connect_impl(Host, Port, Sni, "", Pem, TimeoutMs),
-                Host,
+                tls_connect_impl(Host, Port, Sni, "", Pem, true, TimeoutMs),
+                https_host_header(Sni),
                 Method,
                 ReqPath,
                 Body,

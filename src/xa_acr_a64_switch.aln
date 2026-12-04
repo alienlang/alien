@@ -386,19 +386,55 @@
     (list 'lbl "rt_acr_desc_release.done")
     (list 'ret)))
 
-;; Clear a retired descriptor or TC in 16-byte pairs before publishing it for reuse.
+;; Clear a retired descriptor or only the live control/root regions of a TC before reuse.
 (def- xa-acr-a64-clear-ir ()
   (list
     (list 'lbl "rt_acr_clear_desc")
     (list 'movz 1 14 0)
-    (list 'b "rt_acr_clear_zero")
-    (list 'lbl "rt_acr_clear_tc")
-    (list 'movz 1 8192 0)
-    (list 'lbl "rt_acr_clear_zero")
+    (list 'lbl "rt_acr_clear_desc.loop")
     (list 'stp-off 31 31 0 0)
     (list 'add-i 0 0 16)
     (list 'subs-i 1 1 1)
-    (list 'bcond "ne" "rt_acr_clear_zero")
+    (list 'bcond "ne" "rt_acr_clear_desc.loop")
+    (list 'ret)
+    (list 'lbl "rt_acr_clear_tc")
+    (list 'mov-rr 9 0)
+    ;; [0..512): fixed TC slots (32 pairs).
+    (list 'movz 1 32 0)
+    (list 'lbl "rt_acr_clear_tc.fixed")
+    (list 'stp-off 31 31 0 0)
+    (list 'add-i 0 0 16)
+    (list 'subs-i 1 1 1)
+    (list 'bcond "ne" "rt_acr_clear_tc.fixed")
+    ;; [63392..63424): actor hook, sort-keys, try stop ptr, hash budget (2 pairs).
+    (list 'add-i12 0 9 15)
+    (list 'add-i 0 0 1952)
+    (list 'stp-off 31 31 0 0)
+    (list 'stp-off 31 31 0 2)
+    ;; [65472..65536): sandbox stack limit, root-stash, arena/fd slots (4 pairs).
+    (list 'add-i12 0 9 15)
+    (list 'add-i 0 0 4032)
+    (list 'stp-off 31 31 0 0)
+    (list 'stp-off 31 31 0 2)
+    (list 'stp-off 31 31 0 4)
+    (list 'stp-off 31 31 0 6)
+    ;; [69632..69800): jev/sbin/pool/weak-fut/reader-sym cache slots (10 pairs + 1 qword).
+    (list 'add-i12 0 9 17)
+    (list 'movz 1 10 0)
+    (list 'lbl "rt_acr_clear_tc.cache")
+    (list 'stp-off 31 31 0 0)
+    (list 'add-i 0 0 16)
+    (list 'subs-i 1 1 1)
+    (list 'bcond "ne" "rt_acr_clear_tc.cache")
+    (list 'str-x 31 0 0)
+    ;; [122880..122992): ACR scheduler and pool fields (7 pairs).
+    (list 'add-i12 0 9 30)
+    (list 'movz 1 7 0)
+    (list 'lbl "rt_acr_clear_tc.acr")
+    (list 'stp-off 31 31 0 0)
+    (list 'add-i 0 0 16)
+    (list 'subs-i 1 1 1)
+    (list 'bcond "ne" "rt_acr_clear_tc.acr")
     (list 'ret)))
 
 ;; Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.

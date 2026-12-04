@@ -30,6 +30,7 @@
     ((xa-acr-p-ends-with-p nm "__acr_rt_unlink") "rt_acr_unlink")
     ((xa-acr-p-ends-with-p nm "__acr_rt_trap_exit") "rt_acr_trap_exit")
     ((xa-acr-p-ends-with-p nm "__acr_rt_exit_signal") "rt_acr_exit_signal")
+    ((xa-acr-p-ends-with-p nm "__acr_rt_demonitor") "rt_acr_demonitor")
     ((xa-acr-p-ends-with-p nm "__acr_rt_tcp_listen") "rt_acr_tcp_listen")
     ((xa-acr-p-ends-with-p nm "__acr_rt_tcp_accept") "rt_acr_tcp_accept")
     ((xa-acr-p-ends-with-p nm "__acr_rt_tcp_connect") "rt_acr_tcp_connect")

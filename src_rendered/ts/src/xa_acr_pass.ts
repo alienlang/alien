@@ -90,6 +90,8 @@ function xaAcrPRewriteLinkHookAllowlist(nm: unknown): unknown {
     return "rt_acr_trap_exit";
   } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_exit_signal"))) {
     return "rt_acr_exit_signal";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_demonitor"))) {
+    return "rt_acr_demonitor";
   } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_listen"))) {
     return "rt_acr_tcp_listen";
   } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_accept"))) {
