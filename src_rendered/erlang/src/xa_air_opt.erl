@@ -2681,7 +2681,7 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                         end,
                         Er = xa_air_opt_h_enrich_consumer(Opstr, Args, Attrs, Fm),
                         Nattrs = al_car(Er),
-                        RefPairV = al_cdr(Er),
+                        PostFact = al_cdr(Er),
                         Fchg_1 = ((not (Nfacts_2 =:= Facts0)) orelse (not (Nattrs =:= Attrs))),
                         Nins_6 = case al_truthy(Fchg_1) of
                             true -> xa_air_mk_inst(Dsts, Op, Args, Nfacts_2, Src, Nattrs);
@@ -2691,15 +2691,16 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                             true -> xa_air_opt_fmap_add_list(Fm, D0, Nfacts_2);
                             false -> Fm
                         end,
-                        Fm1p = case is_list(RefPairV) of
-                            true ->
-                                xa_air_opt_h_add_carcdr_parents(
-                                    RefPairV,
-                                    CarcdrM,
-                                    xa_air_opt_fmap_add(Fm1_1, RefPairV, ["kind", "pair"]),
-                                    0
-                                );
-                            false -> Fm1_1
+                        Fm1p = case (PostFact =:= nil orelse PostFact =:= []) of
+                            true -> Fm1_1;
+                            false ->
+                                V = al_car(PostFact),
+                                K = al_cdr(PostFact),
+                                F = xa_air_opt_fmap_add(Fm1_1, V, ["kind", K]),
+                                case (K =:= "pair") of
+                                    true -> xa_air_opt_h_add_carcdr_parents(V, CarcdrM, F, 0);
+                                    false -> F
+                                end
                         end,
                         Nfm_1 = case ((Opstr =:= "h.refine") andalso
                             is_list(D0) andalso
@@ -2827,7 +2828,8 @@ xa_air_opt_h_fix2_op_p(Opstr) ->
     end.
 
 %% Attaches flow-sensitive operand-kind attributes (`k0`/`k1`/`k2`/`non-nil`) from `fm` onto H-level
-%% consumer instructions so H-to-L lowering elides redundant tag checks; returns `(attrs . refined-pair-var)`.
+%% consumer instructions so H-to-L lowering elides redundant tag checks; returns `(attrs . (var . kind))`,
+%% with the optional kind fact valid only after the instruction completes normally.
 xa_air_opt_h_enrich_consumer(Opstr, Args, Attrs, Fm) ->
     case ((Args =:= nil orelse Args =:= []) orelse (al_len(Opstr) < 3)) of
         true -> [Attrs];
@@ -2871,16 +2873,26 @@ xa_air_opt_h_enrich_consumer(Opstr, Args, Attrs, Fm) ->
                     false -> case (C2 =:= 99) of
                         true -> case ((Opstr =:= "h.car") orelse (Opstr =:= "h.cdr")) of
                             true ->
-                                A0 = al_nth(0, Args),
+                                A0 = al_car(Args),
                                 F0 = xa_air_opt_h_op_facts(A0, Fm),
+                                V = case (xa_air_v_op_tag(A0) =:= var) of
+                                    true -> xa_air_v_op_arg1(A0);
+                                    false -> nil
+                                end,
                                 case al_truthy(xa_air_opt_h_facts_satisfy_p(F0, "pair")) of
                                     true -> [xa_air_opt_attrs_set(Attrs, "k0", "pair")];
                                     false -> case al_truthy(xa_air_opt_h_facts_non_nil_p(F0)) of
-                                        true -> al_cons(xa_air_opt_attrs_set(Attrs, "non-nil", true), case (xa_air_v_op_tag(A0) =:= var) of
-    true -> xa_air_v_op_arg1(A0);
-    false -> nil
+                                        true -> al_cons(xa_air_opt_attrs_set(Attrs, "non-nil", true), case (V =:= nil orelse V =:= []) of
+    true -> nil;
+    false -> al_cons(V, "pair")
 end);
-                                        false -> [Attrs]
+                                        false -> case al_truthy(xa_air_opt_h_facts_satisfy_p(F0, "list")) of
+                                            true -> [xa_air_opt_attrs_set(Attrs, "k0", "list")];
+                                            false -> al_cons(Attrs, case (V =:= nil orelse V =:= []) of
+    true -> nil;
+    false -> al_cons(V, "list")
+end)
+                                        end
                                     end
                                 end;
                             false -> [Attrs]

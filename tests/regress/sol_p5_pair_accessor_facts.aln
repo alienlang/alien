@@ -1,0 +1,25 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; A successful pair accessor licenses a later nil check, but only on paths that ran it.
+
+;; The first accessor must still trap on a non-pair and must accept nil and dotted pairs.
+(def pair-fields (x)
+  (let ((head (car x)))
+    (list head (cdr x))))
+
+;; At the join, the path that skipped the first accessor cannot inherit its proof.
+(def maybe-access (first x)
+  (let ((head (if first (car x) 'skipped)))
+    (list head (cdr x))))
+
+;; Report success or failure without depending on a backend's error printing.
+(def- outcome (r)
+  (if (and (vecp r) (eq (at r 0) 'err)) 'trapped 'ok))
+
+;; The dynamic input prevents compile-time rejection of the deliberate non-pair calls.
+(def main () (!try)
+  (let ((bad (car (parse-lisp "27"))))
+    (list (pair-fields nil) (pair-fields '(a b)) (pair-fields '(a . b))
+          (maybe-access nil '(a . b)) (maybe-access t nil)
+          (outcome (xa-try (lambda () (pair-fields bad))))
+          (outcome (xa-try (lambda () (maybe-access t bad))))
+          (outcome (xa-try (lambda () (maybe-access nil bad)))))))
