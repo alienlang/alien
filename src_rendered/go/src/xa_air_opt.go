@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 506 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 509 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -9966,13 +9966,15 @@ func xaAirOptGvnInEdge(state any, bname any) any {
 			if (nkey == nil) {
 				return av1
 			} else {
+				ndef := alGet(alVecRef(av, 0), nkey)
+				origin := func() any { if (ndef == nil) { return def }; return ndef }()
 				return xaAirOptPmapPut(
 					av1,
 					alCat("?", nkey),
 					[]any{
-						alHead(def),
-						nth(1, def),
-						nth(2, def),
+						alHead(origin),
+						nth(1, origin),
+						nth(2, origin),
 						func() any { if alEq(truth, alSym("true")) { return alSym("false") }; return alSym("true") }(),
 					},
 				)
@@ -13169,29 +13171,15 @@ func xaAirOptLFdCountWant(blocks any, b any, nb any, want any, um any) any {
 	}
 }
 
-// Counts SSA var uses inside a single block (instructions and terminator).
-func xaAirOptLFdBlkUses(blk any) any {
+// Counts only candidate join definitions used by an arm; unrelated SSA values need no counts.
+func xaAirOptLFdBlkUses(blk any, want any) any {
 	insts := xaAirBlkInsts(blk)
-	u1 := xaAirOptLFdBlkInstUses(insts, 0, alLen(insts), map[any]any{})
+	u1 := xaAirOptLFdCountWantInsts(insts, 0, alLen(insts), want, map[any]any{})
 	term := xaAirBlkTerm(blk)
 	if (term == nil) {
 		return u1
 	} else {
-		return xaAirOptLFdUseOps(xaAirTermArgs(term), nil, u1)
-	}
-}
-
-// Helper accumulating SSA var uses across a block's instructions.
-func xaAirOptLFdBlkInstUses(insts any, i any, n any, um any) any {
-	if (i >= n) {
-		return um
-	} else {
-		return xaAirOptLFdBlkInstUses(
-			insts,
-			alWrap((i + 1)),
-			n,
-			xaAirOptLFdUseOps(xaAirInstArgs(alVecRef(insts, i)), nil, um),
-		)
+		return xaAirOptLFdUseOps(xaAirTermArgs(term), want, u1)
 	}
 }
 
@@ -13466,17 +13454,24 @@ func xaAirOptLFdFuseFrom(p any, c1 any, h1 any, c1b any, blocks any, blkidx any,
 							(!(alTruthy(xaAirOptLFdAllVarsP(alTail(j1a))) && alTruthy(xaAirOptLFdAllVarsP(alTail(j1b)))))))) {
 					return []any{blksM, deadM, fused}
 				} else {
-					sp := xaAirOptLFdSplitJ1(
-						j1i,
-						0,
-						alLen(j1i),
-						c2,
-						um,
-						xaAirOptLFdBlkUses(bh2),
-						xaAirOptLFdBlkUses(bc2),
-						nil,
-						nil,
-					)
+					ni := alLen(j1i)
+					sp := func() any {
+						if (ni == 0) {
+							return alCons(nil, nil)
+						} else {
+							return xaAirOptLFdSplitJ1(
+								j1i,
+								0,
+								ni,
+								c2,
+								um,
+								xaAirOptLFdBlkUses(bh2, um),
+								xaAirOptLFdBlkUses(bc2, um),
+								nil,
+								nil,
+							)
+						}
+					}()
 					if (sp == nil) {
 						return []any{blksM, deadM, fused}
 					} else {
@@ -13633,7 +13628,7 @@ func xaAirOptLFuseDiamondsCore(blocks any, blkidx any, hasHnd any, hasHcase any)
 		if (alTail(wr) == nil) {
 			return alCons(blocks, nil)
 		} else {
-			um := xaAirOptLFdCountWant(blocks, 0, nb, want, map[any]any{})
+			um := func() any { if (alLen(want) == 0) { return map[any]any{} }; return xaAirOptLFdCountWant(blocks, 0, nb, want, map[any]any{}) }()
 			lr := xaAirOptLFdLoop(blocks, 0, nb, blkidx, ic, um, eqM, map[any]any{}, map[any]any{}, nil)
 			if (alTail(lr) == nil) {
 				return alCons(blocks, nil)
@@ -14109,6 +14104,190 @@ func xaAirOptStDceVectorP() any {
 		(nth(2, kept) == nil))
 }
 
+// Check every current shortcut member against the authoritative effects/flags, not the optimized path itself.
+func xaAirOptStShortcutsP(ops any) any {
+	if (ops == nil) {
+		return true
+	} else {
+		op := alHead(ops)
+		info := xaAirOpInfo(op)
+		pure := xaAirOptDcePureFastP(op)
+		return alAnd(
+			(!(info == nil)),
+			func() any {
+				return alAnd(
+					xaAirOptGvnNonbarrierFastP(op),
+					func() any {
+						return alAnd(
+							(!(alTruthy(xaAirOptGvnBarrierP(op, []any{alSym("test-metadata")})))),
+							func() any {
+								return alAnd(
+									((!alTruthy(pure)) ||
+										((nth(4, info) == 0) && (nth(5, info) == 0) && (!alTruthy(xaAirOptProtectedOpP(op))))),
+									func() any {
+										return xaAirOptStShortcutsP(alTail(ops))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Ensure shortcut opcodes keep their metadata contracts, including purity for the DCE subset.
+func xaAirOptStOpShortcutsP() any {
+	return xaAirOptStShortcutsP(
+		[]any{
+			"h.const",
+			"h.car",
+			"h.cdr",
+			"h.eq",
+			"h.fx.add",
+			"h.fx.sub",
+			"h.fx.mul",
+			"h.fx.and",
+			"h.fx.or",
+			"h.fx.xor",
+			"h.fx.shl",
+			"h.fx.shr",
+			"h.fx.eq",
+			"h.fx.lt",
+			"h.fx.gt",
+			"h.fx.le",
+			"h.fx.ge",
+			"h.is",
+			"h.null?",
+			"h.refine",
+			"h.str.len",
+			"h.str.byte",
+			"h.vec.len",
+			"h.vec.ref",
+			"l.add",
+			"l.and",
+			"l.add.ovf",
+			"l.eq",
+			"l.fix.word",
+			"l.fadd",
+			"l.fsub",
+			"l.fmul",
+			"l.fdiv",
+			"l.fsqrt",
+			"l.fma",
+			"l.fcmp",
+			"l.gt",
+			"l.ge",
+			"l.load",
+			"l.loadx",
+			"l.load.imm",
+			"l.lt",
+			"l.le",
+			"l.mul",
+			"l.mul.ovf",
+			"l.ne",
+			"l.neg",
+			"l.not",
+			"l.or",
+			"l.sub",
+			"l.sub.ovf",
+			"l.shl",
+			"l.shr",
+			"l.sar",
+			"l.select",
+			"l.sext",
+			"l.tag",
+			"l.tc.load",
+			"l.ult",
+			"l.ule",
+			"l.ugt",
+			"l.uge",
+			"l.val.bits",
+			"l.xor",
+			"l.zext",
+		},
+	)
+}
+
+// Exercise GVN's own branch fold, not the later jump threader, on both edges and at their merge.
+func xaAirOptStGvnPrecomputedComplementP() any {
+	lt := "h.fxcmp.lt:vi:x:0"
+	ge := "h.fxcmp.ge:vi:x:0"
+	av := xaAirOptPmapAdd(
+		xaAirOptPmapAdd(xaAirOptPmapEmpty(), lt, []any{"lt", "b1", nil}),
+		ge,
+		[]any{"ge", "b1", nil},
+	)
+	state := alCons(av, []any{lt, "taken", "untaken"})
+	tests := map[any]any{"lt": lt, "ge": ge}
+	term := xaAirMkTerm(
+		"br",
+		[]any{
+			[]any{alSym("var"), "ge"},
+			[]any{alSym("blk-ref"), "yes", []any{[]any{alSym("var"), "x"}}},
+			[]any{alSym("blk-ref"), "no", []any{[]any{alSym("var"), "y"}}},
+		},
+		nil,
+		nil,
+	)
+	yes := xaAirOptGvnInEdge(state, "untaken")
+	no := xaAirOptGvnInEdge(state, "taken")
+	jyes := xaAirOptGvnTerm(term, yes, tests)
+	jno := xaAirOptGvnTerm(term, no, tests)
+	return (alEqual(xaAirTermOp(jyes), "jump") &&
+		alEqual(xaAirTermArgs(jyes), []any{[]any{alSym("blk-ref"), "yes", []any{[]any{alSym("var"), "x"}}}}) &&
+		alEqual(xaAirTermOp(jno), "jump") &&
+		alEqual(xaAirTermArgs(jno), []any{[]any{alSym("blk-ref"), "no", []any{[]any{alSym("var"), "y"}}}}) &&
+		alEq(term, xaAirOptGvnTerm(term, xaAirOptPmapInter(yes, no), tests)))
+}
+
+// Verify that two successive fusions keep all three joins' edge values in SSA order.
+func xaAirOptStFdChainP() any {
+	src := alCat("(air-module fd_chain\n", "  (func f ((test b1) (x i64) (y i64)) -> (i64)\n", "    (block entry ((test b1) (x i64) (y i64)) (br test h1 c1))\n", "    (block h1 () (jump j1 x))\n", "    (block c1 () (jump j1 y))\n", "    (block j1 ((a i64)) (br test h2 c2))\n", "    (block h2 () (= (xh i64) (l.add a x)) (jump j2 xh))\n", "    (block c2 () (= (yc i64) (l.sub a x)) (jump j2 yc))\n", "    (block j2 ((b i64)) (br test h3 c3))\n", "    (block h3 () (= (rh i64) (l.add a b)) (jump j3 rh))\n", "    (block c3 () (= (rc i64) (l.sub a b)) (jump j3 rc))\n", "    (block j3 ((r i64)) (= (s i64) (l.add a b)) (= (v i64) (l.add s r)) (ret v))))")
+	pr := xaAirParseStr(src)
+	m := func() any { if alTruthy(xaAirErrP(pr)) { return nil }; return alTail(pr) }()
+	fn := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "f") }()
+	return alAnd(
+		fn,
+		func() any {
+			return alAnd(
+				alHead(xaAirVerifyMod(m)),
+				func() any {
+					return func() any {
+						idx := xaAirFnBlkidx(fn)
+						fd := xaAirOptLFuseDiamondsCore(xaAirFnBlocks(fn), idx, nil, nil)
+						p := xaAirOptPruneUnreachableCore(alHead(fd), idx)
+						f := xaAirOptRebuildFn(fn, nth(0, p))
+						j := alGet(xaAirFnBlkidx(f), "j3")
+						return alAnd(
+							alTail(fd),
+							func() any {
+								return alAnd(
+									(alLen(xaAirFnBlocks(f)) == 4),
+									func() any {
+										return alAnd(
+											(!(j == nil)),
+											func() any {
+												return alAnd(
+													alEqual(xaAirBlkParams(alVecRef(xaAirFnBlocks(f), j)), []any{[]any{"a", "i64", nil}, []any{"b", "i64", nil}, []any{"r", "i64", nil}}),
+													func() any {
+														return alHead(xaAirVerifyMod(xaAirMkMod("fd_chain", nil, []any{f}, nil)))
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					}()
+				},
+			)
+		},
+	)
+}
+
 // End-to-end optimizer self-test suite verifying AIR-H (facts, check elision, catch isolation, subkinds, cfold,
 // inlining/caps), AIR-L (strength reduction, div/rem, tag0, f64 box forwarding, jump threading, coalescing), and H->L.
 func xaAirOptSelftest() any {
@@ -14197,6 +14376,9 @@ func xaAirOptSelftest() any {
 	fnEffUnpriv := func() any { if alTruthy(xaAirErrP(effO)) { return nil }; return xaAirOptStFindFn(alTail(effO), "f") }()
 	checks := []any{
 		xaAirOptStCheck(xaAirOptStDceVectorP(), "dce-vector-reuse"),
+		xaAirOptStCheck(xaAirOptStOpShortcutsP(), "op-shortcuts-match-metadata"),
+		xaAirOptStCheck(xaAirOptStGvnPrecomputedComplementP(), "h-gvn-precomputed-complement"),
+		xaAirOptStCheck(xaAirOptStFdChainP(), "l-fuse-diamond-chain"),
 		xaAirOptStCheck((!(alHead(hver) == nil)), "h-verify"),
 		xaAirOptStCheck(
 			((!(fnHf == nil)) && (xaAirOptStCountOp(fnHf, "h.check") == 0)),
