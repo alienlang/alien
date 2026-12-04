@@ -653,10 +653,10 @@
                             (store-rel i64 (i64->ptr act) 8 (load i64 (i64->ptr cur_w) 72))
                             (store i64 (i64->ptr (+ (load i64 (i64->ptr act) 32) 122896)) 0 cur_w)
                             (xadd i64 (i64->ptr w) 56 -1)
-                            (xadd i64 (i64->ptr cur_w) 56 1)))
-                        (call-void "rt_spin_unlock" w)
-                        (set! w cur_w)
-                        (call-void "rt_spin_lock" w)
+                            (xadd i64 (i64->ptr cur_w) 56 1)
+                            (call-void "rt_spin_unlock" w)
+                            (set! w cur_w)
+                            (call-void "rt_spin_lock" w)))
                         (let ((old_next i64 (load i64 (i64->ptr w) 80)))
                           (if (!= old_next 0)
                             (call-void "rt_acr_runq_push_locked" w old_next))
@@ -682,6 +682,57 @@
           (if (!= need_wake 0) (sys-void futex (+ w 32) 129 1 0 0 0))
           (if (!= wake_peer 0) (call-void "rt_acr_wake_sleeping_peer" w))
           (ret 1))))
+
+    ;; Release the mailbox lock carried across a direct actor-to-actor recv handoff once the
+    ;; outgoing actor's stack is saved in act+24 and off-CPU (Linux finish_task_switch pattern).
+    (routine "rt_acr_finish_handoff" () -> ()
+      (attrs noguard)
+      (let ((w i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
+        (if (!= w 0)
+          (let ((prev i64 (load i64 (i64->ptr w) 96)))
+            (if (!= prev 0)
+              (progn
+                (store i64 (i64->ptr w) 96 0)
+                (call-void "rt_spin_unlock" (+ prev 64))))))))
+
+    ;; Park an untimed receiver and switch directly to its local runnext actor, bypassing the scheduler stack.
+    ;; Keeps act.mbox_lock held across rt_acr_ctx_switch (released on the incoming actor's stack via
+    ;; rt_acr_finish_handoff) so no other worker can wake and resume act before act+24 is saved.
+    (routine "rt_acr_try_recv_handoff" ((act i64)) -> (i64)
+      (attrs noguard)
+      (let* ((tc i64 (tc-load base))
+             (w i64 (load i64 (i64->ptr (+ tc 122896)) 0)))
+        (if (== w 0) (ret 0))
+        (let ((mlk i64 (+ act 64)))
+          (call-void "rt_spin_lock" mlk)
+          (if (or (!= (load i64 (i64->ptr act) 168) 0)
+                  (== (load-acq i64 (i64->ptr act) 192) 2))
+            (progn
+              (call-void "rt_spin_unlock" mlk)
+              (ret 0)))
+          (call-void "rt_spin_lock" w)
+          (let ((next i64 (load i64 (i64->ptr w) 80)))
+            (if (== next 0)
+              (progn
+                (call-void "rt_spin_unlock" w)
+                (call-void "rt_spin_unlock" mlk)
+                (ret 0)))
+            (let ((ntc i64 (load i64 (i64->ptr next) 32)))
+              (store i64 (i64->ptr w) 80 0)
+              (store-rel i64 (i64->ptr act) 16 4)
+              (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
+              (store i64 (i64->ptr act) 128 0)
+              (store i64 (i64->ptr next) 16 1)
+              (store i64 (i64->ptr (+ ntc 122912)) 0 0)
+              (store i64 (i64->ptr (+ ntc 122928)) 0 0)
+              (if (== (load-acq i64 (i64->ptr next) 192) 2)
+                (store i64 (i64->ptr (+ ntc 122880)) 0 0))
+              (store i64 (i64->ptr w) 88 next)
+              (store i64 (i64->ptr w) 96 act)
+              (call-void "rt_spin_unlock" w)
+              (call-void "rt_acr_ctx_switch" (+ act 24) (load i64 (i64->ptr next) 24) ntc)
+              (call-void "rt_acr_finish_handoff")
+              (ret 1))))))
 
     ;; Off-stack reap of a terminated green actor running on worker w's OS stack & sched_tc.
     ;; Recycles (stack, tc) into w's freelist when enabled, unlinks hash entry, drains unread msgs,
@@ -770,7 +821,13 @@
                 (let ((wid i64 (load i64 (i64->ptr mc) 0))
                       (nxt i64 (load i64 (i64->ptr mc) 8)))
                   (call-void "rt_w2p_mon_free" mc)
-                  (let ((wact i64 (call "rt_acr_tbl_lookup" wid)))
+                  ;; The terminating actor normally sent its result to this watcher moments ago.
+                  ;; Borrow the worker's retained destination pin instead of relocking its table stripe.
+                  (let* ((cached i64 (load i64 (i64->ptr w) 104))
+                         (borrowed b1 (and (!= cached 0)
+                                           (== (load i64 (i64->ptr w) 112) wid)
+                                           (!= (load-acq i64 (i64->ptr cached) 88) 0)))
+                         (wact i64 (if borrowed cached (call "rt_acr_tbl_lookup" wid))))
                     (if (!= wact 0)
                       (let ((enc i64 (if (!= (load-acq i64 (i64->ptr wact) 88) 0)
                                        (call "rt_w2p_msg_alloc" 0) 0)))
@@ -783,7 +840,7 @@
                             (store i64 (i64->ptr enc) 16 (if (== is_err 0) 33 32))
                             (if (<= (call "rt_acr_deliver_msg" wact enc 0) 0)
                               (call-void "rt_w2p_msg_free" enc))))
-                        (call-void "rt_acr_desc_release" wact))))
+                        (if (not borrowed) (call-void "rt_acr_desc_release" wact)))))
                   (set! mc nxt)))))
           (call-void "rt_acr_desc_release" act))))
 
@@ -908,7 +965,17 @@
               (store i64 (i64->ptr (+ atc 122880)) 0 budget)
               (store i64 (i64->ptr (+ atc 122912)) 0 0)
               (store i64 (i64->ptr (+ atc 122928)) 0 0)
+              (store i64 (i64->ptr w) 88 act)
               (call-void "rt_acr_ctx_switch" (+ w 40) (load i64 (i64->ptr act) 24) atc)
+              ;; Complete any pending handoff lock release if an actor returned immediately after handoff.
+              (let ((hprev i64 (load i64 (i64->ptr w) 96)))
+                (if (!= hprev 0)
+                  (progn
+                    (store i64 (i64->ptr w) 96 0)
+                    (call-void "rt_spin_unlock" (+ hprev 64)))))
+              ;; A direct actor-to-actor handoff may return a different actor to this scheduler frame.
+              (set! act (load i64 (i64->ptr w) 88))
+              (set! atc (load i64 (i64->ptr act) 32))
               ;; Back on worker stack & sched_tc after green actor yielded, parked, or exited.
               (let ((yk i64 (load i64 (i64->ptr (+ atc 122928)) 0)))
                 (if (== yk 1)
@@ -1011,7 +1078,8 @@
                  (sched_rsp i64 (load i64 (i64->ptr w) 40))
                  (sched_tc i64 (load i64 (i64->ptr w) 48)))
             (store i64 (i64->ptr (+ tc 122928)) 0 5)
-            (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc))))
+            (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
+            (call-void "rt_acr_finish_handoff"))))
       ;; If a forced exit (act+192 == 2) arrived while parked in ST_WAITING_IO, force immediate check on next poll.
       (if (and (>= (load i64 (i64->ptr act) 8) 0) (== (load-acq i64 (i64->ptr act) 192) 2))
         (store i64 (i64->ptr (+ (tc-load base) 122880)) 0 0)))
@@ -1130,7 +1198,7 @@
                (stk_bytes i64 (+ (and (+ (* stk_kb 1024) 4095) -4096) guard_bytes))
                (max_live i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_live")) 19 100000 1 1000000))
                (max_mbox i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_mbox")) 19 1000000 1 100000000))
-               (pool_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_pool_cap")) 19 64 0 256))
+               (pool_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_pool_cap")) 19 256 0 256))
                (steal_en i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_work_steal")) 21 1 0 1))
                (fsgs_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_fsgsbase")) 19 1 0 1))
                (use_fsgs i64 (if (!= fsgs_env 0) (call "rt_acr_probe_fsgsbase") 0)))
@@ -1323,6 +1391,7 @@
     ;; releases sbin/fut refs & private heap, and switches off-stack to scheduler for final reaping.
     (routine "rt_acr_actor_entry" () -> ()
       (attrs noguard noreturn)
+      (call-void "rt_acr_finish_handoff")
       (let* ((tc0 i64 (tc-load base))
              (act i64 (load i64 (i64->ptr (+ tc0 122888)) 0))
              (wclo val (i64->val (+ (sym-addr "acr_apply_list_clo") 4)))
@@ -1417,6 +1486,7 @@
           (store i64 (i64->ptr (+ tc 122912)) 0 0)
           (store i64 (i64->ptr (+ tc 122928)) 0 1)
           (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
+          (call-void "rt_acr_finish_handoff")
           (ret))))
    ))
 
@@ -1474,6 +1544,9 @@
               (if (== m 0)
                 (progn
                   (if (== dl_ns 0) (ret (nil) 0))
+                  (if (and (!= is_green 0) (< dl_ns 0)
+                           (!= (call "rt_acr_try_recv_handoff" act) 0))
+                    (continue))
                   (let ((now i64 0))
                     (if (> dl_ns 0)
                       (progn
@@ -1486,7 +1559,8 @@
                              (sched_tc i64 (load i64 (i64->ptr w) 48)))
                         (store i64 (i64->ptr (+ tc 122928)) 0 2)
                         (store i64 (i64->ptr (+ tc 122936)) 0 dl_ns)
-                        (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc))
+                        (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
+                        (call-void "rt_acr_finish_handoff"))
                       ;; Native main first spins briefly for mail, so a reply that lands within microseconds is
                       ;; taken without a futex sleep/wake pair. Only then does it publish its sleeping flag (act+120,
                       ;; which only the worker park paths of green actors otherwise touch) with a full barrier;
@@ -1790,16 +1864,29 @@
                    (imm i64 (if (or (== (and mw 7) 0) (== (and mw 7) 3) (== mw 7) (== mw (val->i64 (true)))) 1 0))
                    ;; Raw sentinel 6 encodes t without sharing a heap pointer.
                    (enc i64 (if (!= imm 0) (if (== mw (val->i64 (true))) 6 mw) (call "rt_wire_encode" msg 256)))
-                   ;; The acquire-published native main is permanent. Other actors still require the
-                   ;; table lookup's pin, even if they were alive when the sender constructed the PID.
+                   ;; A worker retains one reference to its most recent local destination. Churn and
+                   ;; fan-in actors then bypass the contended table stripe on repeated sends.
+                   (cur_w i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0))
+                   (cached i64 (if (!= cur_w 0) (load i64 (i64->ptr cur_w) 104) 0))
+                   (cache_hit b1 (and (!= cached 0)
+                                      (== (load i64 (i64->ptr cur_w) 112) dst_local)
+                                      (!= (load-acq i64 (i64->ptr cached) 88) 0)))
+                   ;; The acquire-published native main is permanent. A cache miss retains the lookup
+                   ;; pin in the worker cache until its next distinct destination.
                    (is_main b1 (== dst_local 1))
                    (act i64 (if is_main (load-acq i64 (i64->ptr (sym-addr "acr_main_act")) 0)
-                              (call "rt_acr_tbl_lookup" dst_local)))
+                              (if cache_hit cached (call "rt_acr_tbl_lookup" dst_local))))
                    (dres i64 0))
               (if (!= act 0)
                 (progn
                   (set! dres (call "rt_acr_deliver_msg" act enc imm))
-                  (if (not is_main) (call-void "rt_acr_desc_release" act))))
+                  (if (and (not is_main) (not cache_hit))
+                    (if (!= cur_w 0)
+                      (let ((old_cached i64 (load i64 (i64->ptr cur_w) 104)))
+                        (store i64 (i64->ptr cur_w) 104 act)
+                        (store i64 (i64->ptr cur_w) 112 dst_local)
+                        (if (!= old_cached 0) (call-void "rt_acr_desc_release" old_cached)))
+                      (call-void "rt_acr_desc_release" act)))))
               (if (and (<= dres 0) (== imm 0)) (call-void "rt_w2p_msg_free" enc))
               (if (== dres -2) (progn (call-void "rt_gc_oom") (ret (nil))))
               (if (< dres 0) (progn (call-void "rt_fatal_str" (data "acr_d_msg_mbox_full")) (ret (nil))))
@@ -1947,6 +2034,8 @@
       (list "rt_acr_current_actor" nil (list "i64"))
       (list "rt_acr_claim_worker_wake" (list "i64") (list "i64"))
       (list "rt_acr_deliver_msg" (list "i64" "i64" "i64") (list "i64"))
+      (list "rt_acr_finish_handoff" nil nil)
+      (list "rt_acr_try_recv_handoff" (list "i64") (list "i64"))
       (list "rt_acr_reap_actor" (list "i64" "i64" "i64") nil)
       (list "rt_acr_worker_entry" (list "i64") nil)
       (list "rt_acr_park_wait_io" (list "i64") nil)

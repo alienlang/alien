@@ -64,6 +64,16 @@
             (if (!= (load-acq i64 (i64->ptr target) 88) 0)
               (progn
                 (store-rel i64 (i64->ptr target) 192 2)
+                ;; A dirty subprocess job publishes its stack frame in the stable actor TC and its child PID
+                ;; in job.done. mbox_lock keeps that frame pinned while we read it; SIGKILL unblocks pipe I/O
+                ;; and lets the dirty worker reap/close the process before handing the frame back.
+                (let ((tc i64 (load i64 (i64->ptr target) 32)))
+                  (if (!= tc 0)
+                    (let ((job i64 (load-acq i64 (i64->ptr (+ tc 122984)) 0)))
+                      (if (!= job 0)
+                        (let ((child_pid i64 (load-acq i64 (i64->ptr job) 120)))
+                          (if (> child_pid 1)
+                            (sys-void kill (- 0 child_pid) 9)))))))
                 (set! marked 1)
                 (set! widx (load-acq i64 (i64->ptr target) 8))
                 (if (>= widx 0)

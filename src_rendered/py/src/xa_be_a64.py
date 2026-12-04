@@ -13439,6 +13439,10 @@ def xa_be_a64_sys_num(sname):
         return 129
     elif al_equal(sname, "rt_sigaction"):
         return 134
+    elif al_equal(sname, "setpgid"):
+        return 154
+    elif al_equal(sname, "waitid"):
+        return 95
     elif al_equal(sname, "getrlimit"):
         return 163
     elif al_equal(sname, "umask"):

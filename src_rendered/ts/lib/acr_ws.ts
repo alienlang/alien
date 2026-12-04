@@ -947,14 +947,21 @@ export namespace acr_ws {
     );
   }
 
-  /** Return t iff code is a legal RFC 6455 Section 7.4.1 on-the-wire close status code. */
+  /**
+   * Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code.
+   * Accepts 1000-1003, 1007-1011, 1012-2999 (IANA-assigned/reserved), and 3000-4999 (private use).
+   * Rejects 0-999, 1004-1006 (reserved, MUST NOT appear on wire), 1015, and 5000+.
+   */
   // local
   function wsValidCloseCodeP(code: bigint): boolean {
     return (
       (al_bool((code >= 1000n)) && al_bool((code <= 1003n))) ||
       (
         (al_bool((code >= 1007n)) && al_bool((code <= 1011n))) ||
-        (al_bool((code >= 3000n)) && al_bool((code <= 4999n)))
+        (
+          (al_bool((code >= 1012n)) && (al_bool((code <= 2999n)) && al_bool((!(code === 1015n))))) ||
+          (al_bool((code >= 3000n)) && al_bool((code <= 4999n)))
+        )
       )
     );
   }

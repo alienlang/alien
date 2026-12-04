@@ -164,6 +164,54 @@ func xaAcrLinksRoutines() any {
 							[]any{
 								alSym("progn"),
 								[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 192, 2},
+								[]any{
+									alSym("let"),
+									[]any{
+										[]any{
+											alSym("tc"),
+											alSym("i64"),
+											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 32},
+										},
+									},
+									[]any{
+										alSym("if"),
+										[]any{alSym("!="), alSym("tc"), 0},
+										[]any{
+											alSym("let"),
+											[]any{
+												[]any{
+													alSym("job"),
+													alSym("i64"),
+													[]any{
+														alSym("load-acq"),
+														alSym("i64"),
+														[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 122984}},
+														0,
+													},
+												},
+											},
+											[]any{
+												alSym("if"),
+												[]any{alSym("!="), alSym("job"), 0},
+												[]any{
+													alSym("let"),
+													[]any{
+														[]any{
+															alSym("child_pid"),
+															alSym("i64"),
+															[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 120},
+														},
+													},
+													[]any{
+														alSym("if"),
+														[]any{alSym(">"), alSym("child_pid"), 1},
+														[]any{alSym("sys-void"), alSym("kill"), []any{alSym("-"), 0, alSym("child_pid")}, 9},
+													},
+												},
+											},
+										},
+									},
+								},
 								[]any{alSym("set!"), alSym("marked"), 1},
 								[]any{
 									alSym("set!"),

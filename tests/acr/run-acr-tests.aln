@@ -491,7 +491,10 @@
                                  "t_huntlib_http"
                                  "t_hunta64_guard_frame"
                                  "t_hunt2a_kill_io_hang"
-                                 "t_hunt2a_kill_read_hang"))
+                                 "t_hunt2a_kill_read_hang"
+                                 "t_hunt3a_refcount_cap"
+                                 "t_hunt3a_ws_close_code"
+                                 "t_hunt3b_kill_proc_read"))
              ;; Built with --strict-types: Wave-T7 interop, recv-match TCO, TLS/WS/Dist v2, and ACR lib regressions.
              (strict-fixtures (list "t22_acr_wave_t7_types"
                                     "t26_acr_strict_libs"
