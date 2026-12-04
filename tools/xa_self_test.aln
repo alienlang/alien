@@ -5201,7 +5201,7 @@
     "(def skd (s i j) (let ((slice-to-string (lambda (y) 78))) (slice-to-string (slice s i j))))\n"
     "(def ske (s i j) (let ((v (slice s i j))) (let ((v \"other\")) (slice-to-string v))))\n"))
 
-;; Return 20 parity cases for let-sunk slices ensuring -O2 preserves bounds errors, evaluation order, and shadowing.
+;; Return 21 parity cases for let-sunk slices ensuring -O2 preserves bounds errors, evaluation order, and shadowing.
 (def xat-sec-sink-cases ()
   (list
     (list "sk1-ok" "(sk1 \"abcdef\" 1 4)" "bcd")
@@ -5223,7 +5223,8 @@
     (list "skb-shadow-str" "(skb \"abcdef\" 1 4)" "77")
     (list "skc-two-uses" "(skc \"abcdef\" 1 4)" "bcd")
     (list "skd-shadow-consumer" "(skd \"abcdef\" 1 4)" "78")
-    (list "ske-inner-v" "(ske \"abcdef\" 1 4)" "Index out of bounds")))
+    (list "ske-inner-v" "(ske \"abcdef\" 1 4)" "Expected slice")
+    (list "ske-outer-oob" "(ske \"abcdef\" 3 1)" "Index out of bounds")))
 
 ;; the optimizer must keep trapping expressions and effect order in unused/folded positions.
 ;; Return helpers with trapping expressions in unused bindings, `(fx* ... 0)`, `(car (cons ...))`, and ordered I/O.
@@ -7577,7 +7578,7 @@
     (write-file lp-htr "(def htr (list cat str) (if (fx= list 1) (+ cat str) 0))\n(def run-htr () (htr 1 20 22))\n")
     (write-file lp-vbad1 "(def vbad1 ((x i64)) -> i64 (ensures (= result -1)) (car (cons x 0)))\n")
     (write-file lp-vbad2 "(def vbad2 ((x i64)) -> i64 (ensures (= result 0)) (/ x 0))\n")
-    (write-file lp-vopt "(def p12-vopt-fn ((x i64) (y i64)) -> i64 (requires (>= x 0)) (ensures (>= result 0)) (- (+ (+ x 0) y) y))\n")
+    (write-file lp-vopt "(def p12-vopt-fn ((x i64) (y i64)) -> i64 (requires (and (>= x 0) (>= y 0))) (ensures (>= result 0)) (+ (if t x 0) (if nil 0 y)))\n")
     (write-file lp-evillaw "(law add-zero-r (x) (+ x 0) 999)\n")
     (write-file lp-cap1 "(def f () !fs (xa-write-elf-raw \"/tmp/no\" nil))\n")
     (write-file lp-cap2 "(def f () !io (read-line))\n")
