@@ -58,6 +58,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make bench` | Runs the 6-language head-to-head Mini-Alien benchmark suite ([`./bench/run_bench.aln`](../bench/run_bench.aln): Alien `-O1`/`-O2` vs C, Rust, Go, Erlang, and Python) and automatically updates benchmark charts and tables (`update-bench-docs`). |
 | `make verify` | Runs Workload 5 Lean 4.36.0 extraction, the 512 suite proofs (minimum counts asserted by the harness), and the Live IR, Live Opt-Cert, Live `seccomp-bpf` Bytecode Parity, and Live CFG/Encoder gates (`0..176` opcodes) via [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) ([`audit_verif.aln`](../bench/verify/audit_verif.aln) + [`opt_law_obligations.aln`](../bench/verify/opt_law_obligations.aln)), then updates benchmark charts and tables (`update-bench-docs`). **Needs only `lean` (zero `python3`); fails closed (exit 1) if `lean` is missing.** |
 | `make update-bench-docs` | Regenerates the 5 benchmark SVG charts (`docs/assets/bench-*.svg`) and updates auto-generated tables and highlights in [`README.md`](../README.md) and [`docs/benchmarks.md`](benchmarks.md) from [`bench/results.json`](../bench/results.json) and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) via [`./scripts/update-bench-docs.aln`](../scripts/update-bench-docs.aln) (pure Alien, zero `python3`; run `PATH="$PWD/build:$PATH" ./scripts/update-bench-docs.aln --check` to verify freshness). |
+| `make sync-doc-links` | Synchronizes shifted `#L<line>` source deep links and verifies all relative Markdown links and `#anchor` fragments via [`./scripts/sync-doc-links.aln`](../scripts/sync-doc-links.aln) (pure Alien, zero `python3`; `./scripts/sync-doc-links.aln --check` is wired into `make test`). |
 | `make bootstrap` | **One-time cold Stage-0 bootstrap** on a fresh Linux x86-64 host with no prebuilt `build/alien-compiler`. Uses `$(CC)` (C11) + `libm` once to compile [`bootstrap/stage0_vm.c`](../bootstrap/stage0_vm.c), bootstraps Stage-1 -> Stage-2 == Stage-3, then builds `tools`. |
 | `make setup-deps` | Runs [`./scripts/setup-deps.sh`](../scripts/setup-deps.sh) to install optional dev/test/verify/bench host dependencies (supports rootless `~/.local`). |
 | `make check-deps` / `make deps` | Runs [`./scripts/setup-deps.sh`](../scripts/setup-deps.sh) `--check` or `build/alien-runner deps` dependency preflight. |
@@ -207,7 +208,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 | `--safe-jit` | Run `--jit-aln` in the Tier 2 OS-isolated `seccomp-bpf` sandbox (`--caps none`). |
 | `--compile-daemon` | Invoke native compiler `--compile-daemon` (batch stdin mode). |
 | `--daemon-input <file>` | Batch stdin file for `--compile-daemon`. |
-| `--daemon-start` | Start persistent background `AF_UNIX` compile daemon in `--daemon-dir` (with `--backend air-m4b`: starts the portable daemon [`xa-unix-daemon-serve-air`](../src/xa_comp_mod.aln#L6191), serving `air-m4b` builds only). |
+| `--daemon-start` | Start persistent background `AF_UNIX` compile daemon in `--daemon-dir` (with `--backend air-m4b`: starts the portable daemon [`xa-unix-daemon-serve-air`](../src/xa_comp_mod.aln#L6210), serving `air-m4b` builds only). |
 | `--daemon-stop` | Stop persistent background compile daemon. |
 | `--daemon-status` | Report persistent compile daemon status. |
 | `--daemon-dir <dir>` | Daemon socket/PID directory (default: private per-user mode-`0700` dir). |
@@ -353,7 +354,7 @@ Across all CLI modes, `--json` emits a single-line JSON object containing:
 
 ## 4. Runtime Flags & Telemetry of Compiled Binaries
 
-Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L11352)) accept the following runtime flags directly:
+Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L11417)) accept the following runtime flags directly:
 
 | Runtime Flag | Value / Range | Description |
 |---|---|---|
@@ -408,7 +409,7 @@ build/alien --daemon-stop
 ### Operational Details & Security
 
 - **Speed**: Warm `--fast` compiles take **`~29 ms`** (`29.2 ms` measured); `--eval-fast` runs in **`0.7 ms`** over zero-fork RPC.
-- **Supported compile flags**: `--fast` supports both `--backend elf` and `--backend air-m4b` across the full daemon compile flag set (`-O1`, `-O2`, `--shake`/`--no-shake`, `--caps`, `--check-contracts`, `--trace`, and per-request `--no-typecheck`, sent as the optional 14th element of the `compile-v2` RPC plus an optional 15th `"air-m4b"` backend element) and falls back cleanly to a cold compile when ineligible (e.g. `--profile*`, `--gc-size`, `--xao-cache`, `--target aarch64-linux`). `--daemon-start --backend air-m4b` launches the portable daemon ([`xa-unix-daemon-serve-air`](../src/xa_comp_mod.aln#L6191)), serving `air-m4b` builds only. `--eval-fast` likewise accepts per-request `--no-typecheck` (sent as the optional 8th element of the `eval` RPC).
+- **Supported compile flags**: `--fast` supports both `--backend elf` and `--backend air-m4b` across the full daemon compile flag set (`-O1`, `-O2`, `--shake`/`--no-shake`, `--caps`, `--check-contracts`, `--trace`, and per-request `--no-typecheck`, sent as the optional 14th element of the `compile-v2` RPC plus an optional 15th `"air-m4b"` backend element) and falls back cleanly to a cold compile when ineligible (e.g. `--profile*`, `--gc-size`, `--xao-cache`, `--target aarch64-linux`). `--daemon-start --backend air-m4b` launches the portable daemon ([`xa-unix-daemon-serve-air`](../src/xa_comp_mod.aln#L6210)), serving `air-m4b` builds only. `--eval-fast` likewise accepts per-request `--no-typecheck` (sent as the optional 8th element of the `eval` RPC).
 - **Socket & process isolation**: Uses a private per-user mode-`0700` `--daemon-dir` and **generation-pinned bounded Unix socket FDs**. `--eval-fast` executes in a subprocess-isolated sandbox guarded with `prlimit`/`timeout`.
 - **Lazy sibling resolution**: Sibling tool binaries are resolved lazily via `/proc/<pid>/exe`.
 - **Source-path resolution**: `--fast` resolves relative source paths from the **invoking checkout**, not the daemon's startup directory.
@@ -614,6 +615,7 @@ Alien's source reader skips a leading `#!` shebang on line 0, enabling directly 
 ```bash
 # Run directly with shebang (or invoke via build/alien-run)
 PATH="$PWD/build:$PATH" ./scripts/render-src.aln --force -j 8
+PATH="$PWD/build:$PATH" ./scripts/sync-doc-links.aln --check
 build/alien-run --caps none --check-contracts my_script.aln arg1 arg2
 
 # Compile/fetch cached ELF binary path only, or bypass cache / offline typechecking
@@ -625,5 +627,5 @@ build/alien-run --self-test
 ```
 
 - **Caching & environment**: Hashes the script, all transitively imported modules (auto-detecting `<repo>/lib`), compile flags (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`, `--no-typecheck`), and compiler/CLI fingerprints into a mode-`0700` user-owned `--cache-dir` (default `$ALIEN_SCRIPT_CACHE`, else `<repo>/.build_cache/scripts`, else `${TMPDIR:-/tmp}/alien-script-cache-<uid>`). Setting `ALIEN_SCRIPT_NO_CACHE=1` bypasses the binary cache like `--no-cache` (unless `--build-only` is passed). Warm hits execute with zero extra forks (`~11 ms`) and inject the canonical `ALIEN_SCRIPT_PATH` environment variable into the running script.
-- **Capabilities & flags**: `--caps <list>` accepts `none`, `all`, `*`, or a comma-separated list of `io,fs-ro,fs-rw,fs,net,exec,actors,jit,try`; `--gc-size <N>` / `--gc-thresh <N>` before `<script.aln>` tune `alien-run`'s own runtime heap (and `--self-test` children), whereas passing them after `<script.aln>` tunes the script's own heap; all arguments after `<script.aln>` (or `--`) are forwarded verbatim to [`(def xa-cli-main () ...)`](../tools/xa_run.aln#L2755).
+- **Capabilities & flags**: `--caps <list>` accepts `none`, `all`, `*`, or a comma-separated list of `io,fs-ro,fs-rw,fs,net,exec,actors,jit,try`; `--gc-size <N>` / `--gc-thresh <N>` before `<script.aln>` tune `alien-run`'s own runtime heap (and `--self-test` children), whereas passing them after `<script.aln>` tunes the script's own heap; all arguments after `<script.aln>` (or `--`) are forwarded verbatim to [`(def xa-cli-main () ...)`](../tools/xa_run.aln#L2731).
 - See [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md) for the complete `alien-run` guide and opt-in [`lib/exp/`](../lib/exp/) scripting modules ([`exp.{str,sjson,cli,sh,bench,testkit}`](api-reference.md#scripting-extensions-expstr-expsjson-expcli-expsh-expbench-exptestkit)).

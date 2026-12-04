@@ -2008,7 +2008,7 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "bench/verify/audit_verif.aln",
     "bench/verify/run_verify.aln"
   ];
-  const scriptFs = ["scripts/render-src.aln", "scripts/update-bench-docs.aln"];
+  const scriptFs = ["scripts/render-src.aln", "scripts/update-bench-docs.aln", "scripts/sync-doc-links.aln"];
   const testFs = [
     "tests/tooling_harness_check.aln",
     "tests/t2_cli_flags.aln",
@@ -2150,7 +2150,8 @@ export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
     xrtCmdJob("alien-ir-verify --self-test", irvLog, ["build/alien-ir-verify", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], envS, wd, null),
-    xrtCmdJob("alien-fmt --check", "", cons("build/alien-fmt", cons("--check", fmtFiles)), envS, wd, null)
+    xrtCmdJob("alien-fmt --check", "", cons("build/alien-fmt", cons("--check", fmtFiles)), envS, wd, null),
+    xrtCmdJob("sync-doc-links --check", "", xrtAlnScript(repo, "scripts/sync-doc-links.aln", ["--check"]), envS, wd, null)
   ];
 }
 

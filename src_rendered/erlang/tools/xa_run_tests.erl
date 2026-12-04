@@ -2026,7 +2026,7 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/verify/audit_verif.aln",
         "bench/verify/run_verify.aln"
     ],
-    ScriptFs = ["scripts/render-src.aln", "scripts/update-bench-docs.aln"],
+    ScriptFs = ["scripts/render-src.aln", "scripts/update-bench-docs.aln", "scripts/sync-doc-links.aln"],
     TestFs = [
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
@@ -2415,6 +2415,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "alien-fmt --check",
             "",
             ["build/alien-fmt" | al_cons("--check", FmtFiles)],
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "sync-doc-links --check",
+            "",
+            xrt_aln_script(Repo, "scripts/sync-doc-links.aln", ["--check"]),
             EnvS,
             Wd,
             nil

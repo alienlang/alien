@@ -1990,7 +1990,7 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/verify/audit_verif.aln",
         "bench/verify/run_verify.aln"
     ];
-    let script_fs = vec!["scripts/render-src.aln", "scripts/update-bench-docs.aln"];
+    let script_fs = vec!["scripts/render-src.aln", "scripts/update-bench-docs.aln", "scripts/sync-doc-links.aln"];
     let test_fs = vec![
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
@@ -2144,7 +2144,8 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
         xrt_cmd_job("alien-ir-verify --self-test", irv_log, vec!["build/alien-ir-verify", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-verify --self-test", "", vec!["build/alien-verify", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-fmt --self-test", "", vec!["build/alien-fmt", "--self-test"], env_s, wd, None),
-        xrt_cmd_job("alien-fmt --check", "", cons("build/alien-fmt", cons("--check", fmt_files)), env_s, wd, None)
+        xrt_cmd_job("alien-fmt --check", "", cons("build/alien-fmt", cons("--check", fmt_files)), env_s, wd, None),
+        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "scripts/sync-doc-links.aln", vec!["--check"]), env_s, wd, None)
     ]
 }
 
