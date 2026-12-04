@@ -140,9 +140,10 @@
        (run-one-model-tier t1 alien-run stock-comp stock-cli t)))))
 
 ;; Run one compiled ACR fixture under a worker count (stress flags for t03, the 64 KiB minimum stack for
-;; t15_small_stack_deep_equal and W=1 cells of t16_guard_headroom), recording pass/fail and stdout.
+;; t15_small_stack_deep_equal, t27_large_frame_stack_guard, and W=1 cells of t16_guard_headroom), recording pass/fail and stdout.
 (def- run-acr-matrix-cell ((tly Tally) (name str) (tier str) (bin str) (workers i64) (budget1-p bool) (verbose bool) (outputs (map str str))) (!io !fs-ro !exec)
   (let* ((small-stack-p (or (equal name "t15_small_stack_deep_equal")
+                            (equal name "t27_large_frame_stack_guard")
                             (and (equal name "t16_guard_headroom") (fx= workers 1))))
          (env0 (list (cons "ALIEN_ACR_WORKERS" (str workers))))
          (env1 (if small-stack-p (cons (cons "ALIEN_ACR_STACK_KB" "64") env0) env0))
@@ -356,6 +357,44 @@
 
 ;; Stage 6b: Verify alien --acr fails closed on compile flags it cannot honor, for both an actor program and an
 ;; actor-free one (which would otherwise be delegated to stock air-m4b).
+
+;; Return (fixture . expected-message) cases for forged or malformed __acr_rt_* hook stubs that acr-pass must reject
+;; for their own reason (wrong arity, unboxed f64 ABI, missing capability, first-class use).
+(def- hook-negative-cases () -> (list any)
+  (list (cons "t08_reject_hook_wrong_arity" "takes 1 parameter(s), expected 2")
+        (cons "t08_reject_hook_f64" "must return a single val")
+        (cons "t08_reject_hook_nocap" "must declare !io")
+        (cons "t08_reject_hook_first_class" "first-class value")))
+
+;; Compile one hook fixture with entry (O1 or O2) and return "" when it is rejected with needle and no ELF, else
+;; the failure detail.
+(def- hook-negative-one ((acr-comp str) (work-dir str) (name str) (needle str) (entry str) (tier str)) -> str (!io !fs !exec)
+  (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
+         (out-elf (sh/path-join work-dir (cat name "_" tier "_should_not_exist")))
+         (_rm (if (sh/exists-p out-elf) (sys-unlink out-elf) nil))
+         (res (acr-compile-fixture acr-comp entry src out-elf))
+         (rc (at res 0))
+         (diag (cat (at res 1) "\n" (at res 2)))
+         (elf-exists (sh/exists-p out-elf)))
+    (if (and (not (fx= rc 0)) (fx< rc 128) (not elf-exists) (s/contains diag "acr-pass:") (s/contains diag needle))
+      ""
+      (cat tier ": rc=" (str rc) " elf_exists=" (if elf-exists "true" "false") " expected \"" needle "\" "
+           (short-diag (at res 1) (at res 2))))))
+
+;; Stage 6c: Verify each forged hook stub fixture is rejected at -O1 and -O2 for its own reason with no output ELF.
+(def- run-stage-hook-negatives ((tly Tally) (acr-comp str) (work-dir str) cases) -> Tally (!io !fs !exec)
+  (if (null cases)
+    tly
+    (let* ((c (car cases))
+           (e1 (hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-elf-packed" "O1"))
+           (e2 (if (equal e1 "")
+                 (hook-negative-one acr-comp work-dir (car c) (cdr c) "xa-acr-compile-elf-o2-packed" "O2")
+                 e1))
+           (tly2 (if (equal e2 "")
+                   (record-pass tly (cat "hook reject: " (car c) " (O1+O2, \"" (cdr c) "\", no ELF)"))
+                   (record-fail tly (cat "hook reject: " (car c)) e2))))
+      (run-stage-hook-negatives tly2 acr-comp work-dir (cdr cases)))))
+
 (def- run-stage-cli-fail-closed ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str)) -> Tally (!io !fs-ro !exec)
   (if (or (null alien-cli) (not (sh/exec-p alien-cli)))
     (record-skip tly "alien --acr fail-closed flags: build/alien not found")
@@ -463,7 +502,8 @@
                                   "t10_pool_fsgsbase_churn"
                                   "t11_dirty_io_nonblocking"
                                   "t15_small_stack_deep_equal"
-                                  "t16_guard_headroom"))
+                                  "t16_guard_headroom"
+                                  "t27_large_frame_stack_guard"))
              (parity-fixtures (list "t01_basic_ping_pong"
                                     "t03_forced_budget1_stress"
                                     "t04_recv_match_timers"
@@ -487,7 +527,7 @@
                                  "t21_acr_tls_https"
                                  "t21_tc_lifetime_stress"
                                  "t24_acr_kill_handles_http_regress"
-                                 "t25_reactor_dio_handoff"
+                                 "t25_reactor_dio_handoff" "t26_acr_dist_hook_audit"
                                  "t_huntlib_http"
                                  "t_hunta64_guard_frame"
                                  "t_hunt2a_kill_io_hang"
@@ -528,7 +568,8 @@
                     (record-skip t4 "stock air-m4b parity: build/alien-compiler not found"))
                    (t (run-stage-parity-loop t4 stock-comp work-dir parity-fixtures outputs))))
              (t6a (run-stage-negatives t5 acr-comp work-dir neg-fixtures))
-             (t6b (run-stage-cli-fail-closed t6a acr-comp stock-cli work-dir))
+             (t6h (run-stage-hook-negatives t6a acr-comp work-dir (hook-negative-cases)))
+             (t6b (run-stage-cli-fail-closed t6h acr-comp stock-cli work-dir))
              (t6 (test-bench-cleanup t6b alien-run stock-comp stock-cli))
              (t7 (run-stage-scale t6 work-dir scale-n (get opts "skip-scale"))))
         (print (cat "=== ACR Test Suite Summary: PASS=" (str (at t7 0))

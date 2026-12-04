@@ -487,8 +487,7 @@ function xaAcrCShowSelftest(res: unknown): unknown {
 }
 
 /** True when the quad right after (label lbl) in normalized .data xs holds exactly v. */
-// local
-function xaAcrCQuadAfterP(xs: unknown, lbl: unknown, v: unknown): unknown {
+export function xaAcrCQuadAfterP(xs: unknown, lbl: unknown, v: unknown): unknown {
   if (((xs === null) || (tail(xs) === null))) {
     return null;
   } else if ((al_equal(head(head(xs)), 0n) && al_equal(nth(1n, head(xs)), lbl))) {

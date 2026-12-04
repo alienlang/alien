@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 805 fns, 0 structs | 97 effectful]
+# [Alien pure view (python) | 816 fns, 0 structs | 97 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2815,7 +2815,7 @@ def xa_xao_mk_eta_params(idx, n, acc):
     else:
         return xa_xao_mk_eta_params((idx + 1), n, cons(string_to_symbol(("__xa_ep" + str(idx))), acc))
 
-# Returns a parallel boolean mask marking parameter slots typed as effect-polymorphic `(fn ... !e)`, or `nil` if none.
+# Returns a parallel boolean mask marking parameter slots typed as effectful or effect-polymorphic `(fn ... !cap/!e)`, or `nil` if none.
 def xa_xao_effpoly_param_mask(rawps, anyp, acc):
     if (rawps is None):
         if al_truthy(anyp):
@@ -2824,7 +2824,10 @@ def xa_xao_effpoly_param_mask(rawps, anyp, acc):
             return None
     else:
         ef = xa_fncap_rawt_fn_eff(head(rawps))
-        isep = (al_bool((not (ef is None))) and al_bool((not (tail(ef) is None))))
+        isep = (
+            al_bool((not (ef is None))) and
+            (al_bool((nth(1, ef) > 0)) or al_bool((not (nth(2, ef) is None))))
+        )
         return xa_xao_effpoly_param_mask(tail(rawps), (anyp if al_truthy(anyp) else isep), cons(isep, acc))
 
 # Looks up a function's capability mask from XAO module `globs` (` ?xf ` local or ` ?xc ` extern).
@@ -2846,10 +2849,11 @@ def xa_xao_eff_fn_arity(arg, shad, funs, globs):
         return -1
     else:
         nm = str(arg)
-        if al_truthy(xa_sb_has_p(nm, shad)):
+        low = string_downcase(nm)
+        if (al_truthy(xa_sb_has_p(nm, shad)) or al_truthy(xa_sb_has_p(low, shad))):
             return -1
         else:
-            frec = xa_sb_get_val(nm, funs)
+            frec = (lambda h: (xa_sb_get_val(low, funs) if (h is None) else h))(xa_sb_get_val(nm, funs))
             if ((frec is None) or (numberp(nth(1, frec)) is None) or (nth(1, frec) < 0)):
                 return -1
             elif (xa_xao_fn_cap_mask(nm, globs) > 0):
@@ -2857,20 +2861,51 @@ def xa_xao_eff_fn_arity(arg, shad, funs, globs):
             else:
                 return -1
 
-# Wraps any direct effectful function symbol in an effect-polymorphic argument slot with a local eta-lambda so XAO emits `xfn:` instead of `xclo:`.
+# Builds a local eta-lambda `(lambda (__xa_ep0 ...) (fn __xa_ep0 ...))` for an eligible effectful function symbol, else returns `arg`.
+def xa_xao_eta_wrap_fn(arg, shad, funs, globs):
+    ar = xa_xao_eff_fn_arity(arg, shad, funs, globs)
+    if (ar >= 0):
+        ps = xa_xao_mk_eta_params(0, ar, None)
+        return [sym("lambda"), ps, cons(arg, ps)]
+    else:
+        return arg
+
+# Wraps any direct effectful function symbol in an effect-typed or effect-polymorphic argument slot with a local eta-lambda so XAO emits `xfn:` instead of `xclo:`.
 def xa_xao_eta_wrap_call_args(args, epmask, shad, funs, globs, acc):
     if (args is None):
         return reverse(acc)
     else:
         a = head(args)
         isep = (head(epmask) if pairp(epmask) else None)
-        ar = (xa_xao_eff_fn_arity(a, shad, funs, globs) if al_truthy(isep) else -1)
-        na = (
-            (lambda ps: [sym("lambda"), ps, cons(a, ps)])(xa_xao_mk_eta_params(0, ar, None))
-            if (ar >= 0)
-            else a
-        )
+        na = (xa_xao_eta_wrap_fn(a, shad, funs, globs) if al_truthy(isep) else a)
         return xa_xao_eta_wrap_call_args(tail(args), (tail(epmask) if pairp(epmask) else None), shad, funs, globs, cons(na, acc))
+
+# Wraps only the leading `npos` positional arguments of an `apply` call (leaving the trailing list argument untouched).
+def xa_xao_eta_wrap_apply_args(args, npos, epmask, shad, funs, globs, acc):
+    if ((args is None) or (npos <= 0)):
+        return xa_rev_prepend(acc, args)
+    else:
+        a = head(args)
+        isep = (head(epmask) if pairp(epmask) else None)
+        na = (xa_xao_eta_wrap_fn(a, shad, funs, globs) if al_truthy(isep) else a)
+        return xa_xao_eta_wrap_apply_args(tail(args), (npos - 1), (tail(epmask) if pairp(epmask) else None), shad, funs, globs, cons(na, acc))
+
+# Looks up the effect-parameter boolean mask for an unshadowed callee `cname` when `nargs` matches (or is <= arity for `apply`).
+def xa_xao_callee_eff_mask(cname, nargs, is_apply, shad, stypes):
+    low = string_downcase(cname)
+    if (al_truthy(xa_sb_has_p(cname, shad)) or al_truthy(xa_sb_has_p(low, shad)) or (stypes is None)):
+        return None
+    else:
+        gh = xa_sb_get_val((" ?gfn:" + low), stypes)
+        if ((not (gh is None)) and
+            al_truthy((
+                al_bool((nargs <= xa_list_len(head(gh))))
+                if al_truthy(is_apply)
+                else al_equal(nargs, xa_list_len(head(gh)))
+            ))):
+            return xa_xao_effpoly_param_mask(head(gh), None, None)
+        else:
+            return None
 
 # Explicit-stack AST rewriter eta-wrapping direct effectful function args passed to effect-polymorphic callees in XAO units.
 def xa_xao_eta_eval(expr, shad, funs, globs, stypes, kstk):
@@ -2944,21 +2979,63 @@ def xa_xao_eta_eval(expr, shad, funs, globs, stypes, kstk):
                 else:
                     return xa_xao_eta_eval(head(args), shad, funs, globs, stypes, cons([6, hd, shad, tail(args)], kstk))
             else:
-                epmask = (
-                    None
-                    if (al_truthy(xa_sb_has_p(hn, shad)) or
-                        (stypes is None) or
-                        (xa_sb_get_val((" ?fneffdecl:" + hn), stypes) is None))
-                    else (
-                        lambda gh:
-                            (
-                                xa_xao_effpoly_param_mask(head(gh), None, None)
-                                if ((not (gh is None)) and al_equal(xa_list_len(args), xa_list_len(head(gh))))
-                                else None
-                            )
-                    )(xa_sb_get_val((" ?gfn:" + hn), stypes))
-                )
-                args1 = (args if (epmask is None) else xa_xao_eta_wrap_call_args(args, epmask, shad, funs, globs, None))
+                lowhn = string_downcase(hn)
+                args1 = ((
+                    lambda callee:
+                        (
+                            lambda cargs:
+                                (
+                                    lambda epmask:
+                                        (
+                                            lambda wcallee:
+                                                (
+                                                    lambda wcargs:
+                                                        cons(wcallee, wcargs)
+                                                )((
+                                                        cargs
+                                                        if (epmask is None)
+                                                        else xa_xao_eta_wrap_call_args(cargs, epmask, shad, funs, globs, None)
+                                                    ))
+                                        )(xa_xao_eta_wrap_fn(callee, shad, funs, globs))
+                                )(xa_xao_callee_eff_mask(str(callee), xa_list_len(cargs), None, shad, stypes))
+                        )(tail(args))
+                )(head(args)) if ((al_equal(lowhn, "funcall") or al_equal(lowhn, "__xa_b_funcall")) and
+                    (xa_sb_has_p(hn, shad) is None) and
+                    (xa_sb_has_p(lowhn, shad) is None) and
+                    pairp(args) and
+                    symbolp(head(args)) and
+                    (not (head(args) is None))) else ((
+                    lambda callee:
+                        (
+                            lambda cargs:
+                                (
+                                    lambda npos:
+                                        (
+                                            lambda epmask:
+                                                (
+                                                    lambda wcallee:
+                                                        (
+                                                            lambda wcargs:
+                                                                cons(wcallee, wcargs)
+                                                        )((
+                                                                cargs
+                                                                if (epmask is None)
+                                                                else xa_xao_eta_wrap_apply_args(cargs, npos, epmask, shad, funs, globs, None)
+                                                            ))
+                                                )(xa_xao_eta_wrap_fn(callee, shad, funs, globs))
+                                        )((xa_xao_callee_eff_mask(str(callee), npos, True, shad, stypes) if (npos > 0) else None))
+                                )((xa_list_len(cargs) - 1))
+                        )(tail(args))
+                )(head(args)) if ((al_equal(lowhn, "apply") or al_equal(lowhn, "__xa_b_apply")) and
+                    (xa_sb_has_p(hn, shad) is None) and
+                    (xa_sb_has_p(lowhn, shad) is None) and
+                    pairp(args) and
+                    pairp(tail(args)) and
+                    symbolp(head(args)) and
+                    (not (head(args) is None))) else (
+                    lambda epmask:
+                        (args if (epmask is None) else xa_xao_eta_wrap_call_args(args, epmask, shad, funs, globs, None))
+                )(xa_xao_callee_eff_mask(hn, xa_list_len(args), None, shad, stypes))))
                 if (args1 is None):
                     return xa_xao_eta_cont(expr, funs, globs, stypes, kstk)
                 else:
@@ -3227,7 +3304,10 @@ def xa_xao_chk_ifitems(xs):
                                                 if al_equal(mh, "__xa_data_meta")
                                                 else al_or(
                                                     (xa_xao_dbase_pin_ok_p(m) if al_equal(mh, "__xa_data_base") else None),
-                                                    lambda: (xa_ta_valid_meta_p(m) if al_equal(mh, "__xa_type_meta") else None)
+                                                    lambda: al_or(
+                                                        (xa_ta_valid_meta_p(m) if al_equal(mh, "__xa_type_meta") else None),
+                                                        lambda: (xa_mod_valid_meta_p(m) if al_equal(mh, "__xa_mod_meta") else None)
+                                                    )
                                                 )
                                             )
                                         )
@@ -3443,6 +3523,7 @@ def xa_xao_opt_hooks_a64(local_set, force_2):
 def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
     ifm = xa_xif_pick_item_metas(ifitems, None)
     mforms = xa_expand_program_if(forms0, ifm)
+    privmap = (tail(xa_mod_unit_iface(forms0, ifm)) if al_truthy(xa_mod_has_forms_p(forms0)) else None)
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
     strict_tc = (None if al_equal(objid, "std_") else xa_cli_strict_types_p())
@@ -3454,7 +3535,7 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     )
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
-    mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, mod0e)
+    mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, privmap, mod0e)
     mod1 = (
         mod1a
         if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None))
@@ -3799,6 +3880,7 @@ def xa_air_xao_x64_compile_par(funcs, mod_data, fn_lbl_map, data_map, cmod):
 def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
     ifm = xa_xif_pick_item_metas(ifitems, None)
     mforms = xa_expand_program_if(forms0, ifm)
+    privmap = (tail(xa_mod_unit_iface(forms0, ifm)) if al_truthy(xa_mod_has_forms_p(forms0)) else None)
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
     strict_tc = (None if al_equal(objid, "std_") else xa_cli_strict_types_p())
@@ -3810,7 +3892,7 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
     )
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
-    mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, mod0e)
+    mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, privmap, mod0e)
     mod1 = (
         mod1a
         if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None))
@@ -4279,7 +4361,9 @@ def xa_xif_meta_triggers(metas, acc):
         return acc
     else:
         m = head(metas)
-        if al_equal(head(m), sym("__xa_data_meta")):
+        if (al_equal(head(m), sym("__xa_mod_meta")) or al_equal(head(m), sym("__xa_data_base"))):
+            return xa_xif_meta_triggers(tail(metas), acc)
+        elif al_equal(head(m), sym("__xa_data_meta")):
             return xa_xif_meta_triggers(tail(metas), xa_xif_variant_names(nth(3, m), cons(string_downcase(str(nth(1, m))), acc)))
         else:
             return xa_xif_meta_triggers(tail(metas), cons(string_downcase(str(nth(1, m))), acc))
@@ -4398,6 +4482,31 @@ def xa_xif_expand_mod_forms(forms0, ifm, partial):
     _fe = xa_fe_scan_forms_opts(forms0, None)
     return xa_expand_modules_if_opt(xa_xif_strip_forms(forms0, None), ifm, partial)
 
+# Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set.
+def xa_xif_collect_type_syms(stk, acc):
+    if (stk is None):
+        return acc
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if symbolp(x):
+            return xa_xif_collect_type_syms(rem, (acc if (x is None) else xa_avl_put(string_downcase(str(x)), True, acc)))
+        elif pairp(x):
+            return xa_xif_collect_type_syms(cons(head(x), cons(tail(x), rem)), acc)
+        else:
+            return xa_xif_collect_type_syms(rem, acc)
+
+# Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable.
+def xa_xif_udefs_sig_types(defs, acc):
+    if (defs is None):
+        return acc
+    else:
+        f = head(defs)
+        if al_truthy(xa_xif_def_shape_ok_p(f)):
+            return xa_xif_udefs_sig_types(tail(defs), xa_xif_collect_type_syms(xa_xif_stub_raw_types(f), acc))
+        else:
+            return xa_xif_udefs_sig_types(tail(defs), acc)
+
 # Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 # and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 # !caps: !jit
@@ -4405,6 +4514,9 @@ def xa_xao_iface_core(forms0, ifm, pins, partial):
     has_mac = xa_umac_has_defmacro_p(forms0)
     has_mod = (None if al_truthy(has_mac) else xa_mod_has_forms_p(forms0))
     mforms0 = (xa_expand_program_if(forms0, ifm) if al_truthy(has_mac) else (xa_xif_expand_mod_forms(forms0, ifm, partial) if al_truthy(has_mod) else forms0))
+    uif = (xa_mod_unit_iface(forms0, ifm) if al_truthy(xa_mod_has_forms_p(forms0)) else cons(None, None))
+    mod_metas = head(uif)
+    privmap = tail(uif)
     tares = xa_ta_xif_expand_if(mforms0, ifm)
     mforms = head(tares)
     tmetas = tail(tares)
@@ -4416,16 +4528,29 @@ def xa_xao_iface_core(forms0, ifm, pins, partial):
     stbl = xa_mac_collect_bodies(sd, xa_mac_collect_hdrs(sd, seed, alltp))
     exp = xa_mac_expand_top_loop(sd, stbl, cons(1, None), None)
     sdmetas = xa_xif_pick(exp, ["__xa_struct_meta", "__xa_data_meta"], None)
-    metas = xa_append_fast(tmetas, sdmetas)
     mod1 = xa_scan_pre_metas(sdmetas, xa_cmod_new())
     tt = xa_cmod_typtbl(mod1)
     stypes = (None if (tt is None) else head(tail(tt)))
-    gdefs = xa_xif_pick(exp, ["defun"], None)
-    _rsv = xa_xao_chk_reserved_defs(xa_append_fast(mforms, gdefs))
+    gdefs0 = xa_xif_pick(exp, ["defun"], None)
+    _rsv = xa_xao_chk_reserved_defs(xa_append_fast(mforms, gdefs0))
+    gpub = xa_mod_filter_pub_defs(gdefs0, privmap, None, None)
+    gdefs = head(gpub)
+    gpub_set = tail(gpub)
+    gpub_keys = (None if (privmap is None) else xa_avl_keys_stk([gpub_set], None))
     udefs = xa_xif_pick(mforms, ["def", "defun"], None)
+    sig_types = (None if (privmap is None) else xa_xif_udefs_sig_types(udefs, None))
+    pub_metas = xa_mod_filter_pub_metas(
+        xa_append_fast(tmetas, sdmetas),
+        privmap,
+        gpub_set,
+        gpub_keys,
+        sig_types,
+        None
+    )
+    metas = xa_append_fast(mod_metas, pub_metas)
     r1 = xa_xif_sig_lines(reverse(udefs), stypes, None, None, None)
     r2 = xa_xif_sig_lines(reverse(gdefs), stypes, True, tail(r1), head(r1))
-    trigs0 = xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(metas, None))
+    trigs0 = xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None))
     mtrig = xa_xif_mod_triggers(forms0, None, trigs0)
     trigs = xa_xif_slash_mod_triggers(trigs0, head(mtrig), tail(mtrig))
     tline = xa_join_rev(cons("\n", xa_xif_join_names(trigs, ["T"])))
@@ -4715,13 +4840,14 @@ def xa_xif_pre_mark_gen(items, ifm, mod):
         return mod
 
 # Expand built-in macros (`struct`/`data`/type aliases) against sibling metas and the linker's ADT tag-base pins,
-# enforce reserved stdlib names on expanded defs (unless compiling `std_`), resolve caller and sibling aliases for
-# Wave-2 pre-marking, and scan.
-def xa_xif_scan_unit(forms, objid, items, ifm, mod):
+# localize module-private generated struct/data helpers, enforce reserved stdlib names on expanded defs (unless
+# compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
+def xa_xif_scan_unit(forms, objid, items, ifm, privmap, mod):
     _pchk = xa_check_pure_syntax(forms)
     _nchk = xa_mod_chk_nested_modimp(forms)
     mforms = (xa_expand_modules_if(forms, ifm) if al_truthy(xa_mod_has_forms_p(forms)) else forms)
-    xforms = xa_expand_macros_seeded(mforms, xa_append_fast(ifm, xa_xif_pick_dbase_pins(items, None)))
+    xforms0 = xa_expand_macros_seeded(mforms, xa_append_fast(ifm, xa_xif_pick_dbase_pins(items, None)))
+    xforms = xa_mod_localize_priv_defs(xforms0, privmap, None)
     _rsv = (True if al_equal(objid, "std_") else xa_xao_chk_reserved_defs(xforms))
     alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm))
     __th_1 = mod
@@ -8499,9 +8625,70 @@ def xa_xao_prescan_types(units, acc):
     else:
         return xa_xao_prescan_types(tail(units), xa_mod_prescan_types(head(units), acc))
 
+# Convert a list of `(__xa_mod_meta mname exps typs nullaries macs)` records into prelude-safe tuples without internal symbols.
+def xa_xao_mod_metas_to_entries(ms, acc):
+    if (ms is None):
+        return reverse(acc)
+    else:
+        m = head(ms)
+        return xa_xao_mod_metas_to_entries(tail(ms), cons(tail(m), acc))
+
+# Merge one unit's extracted module interfaces into the manifest-wide `seed-mods` AVL map, rejecting duplicate module names.
+def xa_xao_merge_unit_mods(ms, seen, acc):
+    if (ms is None):
+        return cons(seen, acc)
+    else:
+        m = head(ms)
+        mnm = string_downcase(nth(1, m))
+        if (not (xa_sb_has_p(mnm, seen) is None)):
+            raise RuntimeError(("Module error: duplicate module " + mnm))
+        else:
+            return xa_xao_merge_unit_mods(tail(ms), xa_avl_put(mnm, True, seen), cons(m, acc))
+
+# Prescan every unit in a macro-prelude manifest to collect all `(module ...)` interfaces for cross-unit `(import ...)`.
+def xa_xao_prescan_mods(units, seen, acc):
+    if (units is None):
+        return reverse(acc)
+    else:
+        u = head(units)
+        if al_truthy(xa_mod_has_forms_p(u)):
+            uif = xa_mod_unit_iface(u, None)
+            mr = xa_xao_merge_unit_mods(head(uif), seen, acc)
+            return xa_xao_prescan_mods(tail(units), head(mr), tail(mr))
+        else:
+            return xa_xao_prescan_mods(tail(units), seen, acc)
+
+# Build a `seed-mods` AVL map containing every sibling module interface except those defined locally in `forms`.
+def xa_xao_other_mods_for_unit(forms, all_mods, acc):
+    if (all_mods is None):
+        return xa_mod_ifm_mods(reverse(acc), None)
+    else:
+        m = head(all_mods)
+        mnm = string_downcase(nth(1, m))
+        if al_truthy(xa_xao_unit_defines_mod_p(forms, mnm)):
+            return xa_xao_other_mods_for_unit(forms, tail(all_mods), acc)
+        else:
+            return xa_xao_other_mods_for_unit(forms, tail(all_mods), cons(m, acc))
+
+# Check whether `forms` directly declares a top-level `(module <mnm> ...)`.
+def xa_xao_unit_defines_mod_p(forms, mnm):
+    if (forms is None):
+        return None
+    else:
+        f = head(forms)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            al_equal(string_downcase(str(head(f))), "module") and
+            pairp(tail(f)) and
+            symbolp(nth(1, f)) and
+            al_equal(string_downcase(str(nth(1, f))), mnm)):
+            return True
+        else:
+            return xa_xao_unit_defines_mod_p(tail(forms), mnm)
+
 # Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
 # !caps: !jit
-def xa_xao_pass1_units(units, uid, pub_rmap, uinfo_acc, outer_types):
+def xa_xao_pass1_units(units, uid, pub_rmap, uinfo_acc, outer_types, outer_mods):
     if (units is None):
         return cons(pub_rmap, reverse(uinfo_acc))
     else:
@@ -8511,11 +8698,20 @@ def xa_xao_pass1_units(units, uid, pub_rmap, uinfo_acc, outer_types):
         _chk3 = xa_umac_chk_no_xam_pre_only(u0)
         hasm = xa_mod_has_forms_p(u0)
         mod_exps = (xa_xao_unit_mod_exports(u0, None) if al_truthy(hasm) else None)
-        um0 = (xa_mod_enforce_privs(xa_expand_modules_with_types(u0, outer_types)) if al_truthy(hasm) else u0)
+        seed_mods = (
+            xa_xao_other_mods_for_unit(u0, outer_mods, None)
+            if (al_truthy(hasm) and (not (outer_mods is None)))
+            else None
+        )
+        um0 = (
+            xa_mod_enforce_privs(xa_expand_modules_with_mods_opt(u0, outer_types, seed_mods, None))
+            if al_truthy(hasm)
+            else u0
+        )
         um = (xa_xao_expand_priv_mod_macs(um0, mod_exps) if al_truthy(hasm) else um0)
         priv_rmap = xa_xao_collect_priv_rmap(um, uid, None)
         pub_rmap1 = xa_xao_collect_pub_rmap(um, uid, pub_rmap)
-        return xa_xao_pass1_units(tail(units), (uid + 1), pub_rmap1, cons([uid, mod_exps, um, priv_rmap], uinfo_acc), outer_types)
+        return xa_xao_pass1_units(tail(units), (uid + 1), pub_rmap1, cons([uid, mod_exps, um, priv_rmap], uinfo_acc), outer_types, outer_mods)
 
 # Pass 2 of XAO macro-prelude extraction: index all unit helpers and collect all alpha-renamed exported macros.
 def xa_xao_pass2_units(uinfos, pub_rmap, mset, macs_acc, hmap, tmap, raw_pair, rmaps_acc):
@@ -8938,26 +9134,32 @@ def xa_xao_pre_type_entries(keys, types, acc):
         key = head(keys)
         return xa_xao_pre_type_entries(tail(keys), types, cons([key, tail(xa_avl_get(key, types))], acc))
 
-# Include the header lookup in the prelude so its consumer uses the same struct field syntax as prelude extraction.
+# Include the outer type and module headers in the prelude so consumers use the same struct field syntax and cross-unit imports as prelude extraction.
 # !caps: !jit
 def xa_xao_macro_prelude(units):
     outer_types = xa_xao_prescan_types(units, None)
-    items = xa_xao_macro_prelude_with_types(units, outer_types)
-    if (al_truthy(items) and al_truthy(outer_types)):
+    outer_mods = xa_xao_prescan_mods(units, None, None)
+    items0 = xa_xao_macro_prelude_with_types(units, outer_types, outer_mods)
+    items1 = (
+        cons([sym("xao-pre-mods"), xa_xao_mod_metas_to_entries(outer_mods, None)], items0)
+        if (al_truthy(items0) and al_truthy(outer_mods))
+        else items0
+    )
+    if (al_truthy(items1) and al_truthy(outer_types)):
         return cons(
             [
                 sym("xao-pre-types"),
                 xa_xao_pre_type_entries(xa_avl_keys_stk([outer_types], None), outer_types, None)
             ],
-            items
+            items1
         )
     else:
-        return items
+        return items1
 
 # Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
 # !caps: !jit
-def xa_xao_macro_prelude_with_types(units, outer_types):
-    p1 = xa_xao_pass1_units(units, 0, None, None, outer_types)
+def xa_xao_macro_prelude_with_types(units, outer_types, outer_mods):
+    p1 = xa_xao_pass1_units(units, 0, None, None, outer_types, outer_mods)
     pub_rmap = head(p1)
     uinfos = tail(p1)
     p2 = xa_xao_pass2_units(uinfos, pub_rmap, None, None, None, None, cons(None, None), None)
@@ -9167,6 +9369,19 @@ def xa_xao_read_pre_types(entries, acc):
         else:
             raise RuntimeError("Malformed XAO macro prelude type header")
 
+# Decode validated `(mname exps typs nullaries macs)` entries from `xao-pre-mods` back into `__xa_mod_meta` records.
+def xa_xao_read_pre_mods(entries, acc):
+    if (entries is None):
+        return reverse(acc)
+    elif (not pairp(entries)):
+        raise RuntimeError("Malformed XAO macro prelude module headers")
+    else:
+        m = cons(sym("__xa_mod_meta"), head(entries))
+        if al_truthy(xa_mod_valid_meta_p(m)):
+            return xa_xao_read_pre_mods(tail(entries), cons(m, acc))
+        else:
+            raise RuntimeError("Malformed XAO macro prelude module header")
+
 # Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 # !caps: !jit
 def xa_xao_expand_unit(unit_forms, prelude_items, unit_idx_str):
@@ -9185,13 +9400,34 @@ def xa_xao_expand_unit(unit_forms, prelude_items, unit_idx_str):
         else True
     )
     outer_types = (xa_xao_read_pre_types(nth(1, head(prelude)), None) if al_truthy(has_types) else None)
-    pitems = (tail(prelude) if al_truthy(has_types) else prelude)
+    pitems0 = (tail(prelude) if al_truthy(has_types) else prelude)
+    has_mods = (
+        pairp(pitems0) and
+        (pairp(head(pitems0)) and al_equal(head(head(pitems0)), sym("xao-pre-mods")))
+    )
+    _mhdr = (
+        raise_err("Malformed XAO macro prelude module headers")
+        if (al_truthy(has_mods) and
+            (not (pairp(tail(head(pitems0))) and (tail(tail(head(pitems0))) is None))))
+        else True
+    )
+    outer_mods = (xa_xao_read_pre_mods(nth(1, head(pitems0)), None) if al_truthy(has_mods) else None)
+    pitems = (tail(pitems0) if al_truthy(has_mods) else pitems0)
     _chk3 = xa_umac_chk_no_xam_pre_only(uforms)
     _chk3b = xa_umac_chk_no_xam_defs(uforms)
     _chk3p = xa_umac_chk_no_xam_in(pitems, True)
     _nchk = xa_mod_chk_nested_modimp(uforms)
     hasm = xa_mod_has_forms_p(uforms)
-    umforms = (xa_expand_modules_with_types(uforms, outer_types) if al_truthy(hasm) else uforms)
+    seed_mods = (
+        xa_xao_other_mods_for_unit(uforms, outer_mods, None)
+        if (al_truthy(hasm) and (not (outer_mods is None)))
+        else None
+    )
+    umforms = (
+        xa_expand_modules_with_mods_opt(uforms, outer_types, seed_mods, None)
+        if al_truthy(hasm)
+        else uforms
+    )
     umchk = (xa_mod_enforce_privs(umforms) if al_truthy(hasm) else umforms)
     ufn_names = xa_xao_unit_fn_names(umchk, None)
     other_p = xa_xao_extract_other_prelude(pitems, unit_idx_str, ufn_names, None)

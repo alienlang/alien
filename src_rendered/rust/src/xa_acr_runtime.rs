@@ -5191,7 +5191,11 @@ fn xa_acr_rt_abi_routines() -> Val {
                         ],
                         vec![
                             sym("if"),
-                            vec![sym("!="), sym("dst_node"), sym("my_node")],
+                            vec![
+                                sym("and"),
+                                vec![sym("!="), sym("dst_node"), sym("my_node")],
+                                vec![sym("!="), sym("dst_node"), 0]
+                            ],
                             vec![sym("tailcall"), "rt_acr_node_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
                         ],
                         vec![
@@ -5615,7 +5619,11 @@ fn xa_acr_rt_abi_routines() -> Val {
                     ],
                     vec![
                         sym("if"),
-                        vec![sym("=="), sym("dst_node"), sym("my_node")],
+                        vec![
+                            sym("or"),
+                            vec![sym("=="), sym("dst_node"), sym("my_node")],
+                            vec![sym("=="), sym("dst_node"), 0]
+                        ],
                         vec![
                             sym("progn"),
                             vec![

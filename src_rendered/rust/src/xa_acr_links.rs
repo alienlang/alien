@@ -373,7 +373,11 @@ pub fn xa_acr_links_routines() -> Val {
                     ],
                     vec![
                         sym("if"),
-                        vec![sym("=="), sym("dst_node"), sym("my_node")],
+                        vec![
+                            sym("or"),
+                            vec![sym("=="), sym("dst_node"), sym("my_node")],
+                            vec![sym("=="), sym("dst_node"), 0]
+                        ],
                         vec![
                             sym("let"),
                             vec![vec![sym("target"), sym("i64"), vec![sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
@@ -547,7 +551,11 @@ pub fn xa_acr_links_routines() -> Val {
                     ],
                     vec![
                         sym("if"),
-                        vec![sym("=="), sym("dst_node"), sym("my_node")],
+                        vec![
+                            sym("or"),
+                            vec![sym("=="), sym("dst_node"), sym("my_node")],
+                            vec![sym("=="), sym("dst_node"), 0]
+                        ],
                         vec![
                             sym("let"),
                             vec![vec![sym("target"), sym("i64"), vec![sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
@@ -721,7 +729,11 @@ pub fn xa_acr_links_routines() -> Val {
                         vec![vec![sym("self_act"), sym("i64"), vec![sym("call"), "rt_acr_current_actor"]]],
                         vec![
                             sym("if"),
-                            vec![sym("!="), sym("dst_node"), sym("my_node")],
+                            vec![
+                                sym("and"),
+                                vec![sym("!="), sym("dst_node"), sym("my_node")],
+                                vec![sym("!="), sym("dst_node"), 0]
+                            ],
                             vec![sym("ret"), vec![sym("true")]]
                         ],
                         vec![

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 72 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 90 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -53,72 +53,189 @@ function xaAcrPStartsWithP(s, pfx) {
   return (stringp(s) ? stringEqAt(s, 0n, pfx) : null);
 }
 
-/** Compare a hook suffix at its exact byte offset without copying part of the name. */
+/** Index of the last "/" in nm at or before byte i, or -1 when nm has no module qualifier there. */
 // local
-function xaAcrPEndsWithP(s, sfx) {
-  return (
-    stringp(s)
-      ? (() => {
-        const off = al_wrap((al_len(s) - al_len(sfx)));
-        return ((off >= 0n) ? stringEqAt(s, off, sfx) : null);
-      })()
-      : null
-  );
+function xaAcrPLastSlash(nm, i) {
+  if ((i < 0n)) {
+    return -1n;
+  } else if ((al_at(nm, i) === 47n)) {
+    return i;
+  } else {
+    return xaAcrPLastSlash(nm, al_wrap((i - 1n)));
+  }
 }
 
-/** Look for the reserved hook marker before consulting the exact tagged-entry allowlist. */
+/**
+ * Base name of a possibly module-qualified AIR function name: the part after its last "/"
+ * (`acr_net/__acr_rt_tcp_listen` -> `__acr_rt_tcp_listen`).
+ */
 // local
-function xaAcrPRewriteLinkHook(nm) {
-  if ((stringp(nm) && (stringFind(nm, "__acr_rt_", 0n) >= 0n))) {
-    return xaAcrPRewriteLinkHookAllowlist(nm);
+function xaAcrPBaseName(nm) {
+  const i = xaAcrPLastSlash(nm, al_wrap((al_len(nm) - 1n)));
+  if ((i < 0n)) {
+    return nm;
+  } else {
+    return al_sub(nm, al_wrap((i + 1n)), al_len(nm));
+  }
+}
+
+/**
+ * Map a hook stub name to its (rt_acr_* routine, capability, exact arity) triple, or nil. Only a base name
+ * that is exactly `__acr_rt_<hook>` (optionally module-qualified) is a hook: `my__acr_rt_tcp_close` and the
+ * retired raw-i64 `__acr_rt_epoll_wait_fd` stay ordinary functions. The capability is the one the trusted stubs
+ * declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io) and the arity is the rt_acr_* routine's.
+ * Every routine here takes and returns tagged vals only.
+ */
+// local
+function xaAcrPHookInfo(nm) {
+  if ((!stringp(nm))) {
+    return null;
+  } else {
+    const b = xaAcrPBaseName(nm);
+    if (al_equal(b, "__acr_rt_link")) {
+      return ["rt_acr_link", "actors", 1n];
+    } else if (al_equal(b, "__acr_rt_unlink")) {
+      return ["rt_acr_unlink", "actors", 1n];
+    } else if (al_equal(b, "__acr_rt_trap_exit")) {
+      return ["rt_acr_trap_exit", "actors", 1n];
+    } else if (al_equal(b, "__acr_rt_exit_signal")) {
+      return ["rt_acr_exit_signal", "actors", 2n];
+    } else if (al_equal(b, "__acr_rt_demonitor")) {
+      return ["rt_acr_demonitor", "actors", 1n];
+    } else if (al_equal(b, "__acr_rt_tcp_listen")) {
+      return ["rt_acr_tcp_listen", "io", 1n];
+    } else if (al_equal(b, "__acr_rt_tcp_accept")) {
+      return ["rt_acr_tcp_accept", "io", 2n];
+    } else if (al_equal(b, "__acr_rt_tcp_connect")) {
+      return ["rt_acr_tcp_connect", "io", 3n];
+    } else if (al_equal(b, "__acr_rt_tcp_read")) {
+      return ["rt_acr_tcp_read", "io", 3n];
+    } else if (al_equal(b, "__acr_rt_tcp_write")) {
+      return ["rt_acr_tcp_write", "io", 3n];
+    } else if (al_equal(b, "__acr_rt_tcp_close")) {
+      return ["rt_acr_tcp_close", "io", 1n];
+    } else if (al_equal(b, "__acr_rt_tcp6_listen")) {
+      return ["rt_acr_tcp6_listen", "io", 1n];
+    } else if (al_equal(b, "__acr_rt_tcp6_connect")) {
+      return ["rt_acr_tcp6_connect", "io", 3n];
+    } else if (al_equal(b, "__acr_rt_udp_bind")) {
+      return ["rt_acr_udp_bind", "io", 2n];
+    } else if (al_equal(b, "__acr_rt_udp_send_to")) {
+      return ["rt_acr_udp_send_to", "io", 5n];
+    } else if (al_equal(b, "__acr_rt_udp_recv_from")) {
+      return ["rt_acr_udp_recv_from", "io", 3n];
+    } else if (al_equal(b, "__acr_rt_udp_close")) {
+      return ["rt_acr_udp_close", "io", 1n];
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Map a direct call/tailcall target to the hook triple of a stub that xa-acr-p-fn-name-set approved, or nil
+ * for an ordinary function (user-fns maps ordinary functions to t and approved stubs to their triple).
+ */
+// local
+function xaAcrPRewriteLinkHook(nm, userFns) {
+  if (stringp(nm)) {
+    const v = xaSbGetVal(nm, userFns);
+    if (pairp(v)) {
+      return v;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Return t iff AIR type ty (a string or symbol) is the tagged `val` representation. */
+// local
+function xaAcrPValTypeP(ty) {
+  return (al_bool((!(ty === null))) && al_equal(String(ty), "val"));
+}
+
+/** Return t iff every parameter entry in params is AIR type `val` (no raw i64/f64/ptr representation). */
+// local
+function xaAcrPAllValParamsP(params) {
+  if ((params === null)) {
+    return true;
+  } else if ((!pairp(params))) {
+    return null;
+  } else if (al_truthy(xaAcrPValTypeP(xaAirVParamType(head(params))))) {
+    return xaAcrPAllValParamsP(tail(params));
   } else {
     return null;
   }
 }
 
 /**
- * Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
- * Only targets with the tagged ABI are allowed; raw-i64 routines are never reachable here.
+ * Return t iff every call-site operand in ops is a `val` SSA value or a nil/t/symbol/string immediate; raw
+ * i64/f64 immediates and imm-data words fail, since a hook's rt_acr_* routine reads tagged words only.
  */
 // local
-function xaAcrPRewriteLinkHookAllowlist(nm) {
-  if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_link"))) {
-    return "rt_acr_link";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_unlink"))) {
-    return "rt_acr_unlink";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_trap_exit"))) {
-    return "rt_acr_trap_exit";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_exit_signal"))) {
-    return "rt_acr_exit_signal";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_demonitor"))) {
-    return "rt_acr_demonitor";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_listen"))) {
-    return "rt_acr_tcp_listen";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_accept"))) {
-    return "rt_acr_tcp_accept";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_connect"))) {
-    return "rt_acr_tcp_connect";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_read"))) {
-    return "rt_acr_tcp_read";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_write"))) {
-    return "rt_acr_tcp_write";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_close"))) {
-    return "rt_acr_tcp_close";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp6_listen"))) {
-    return "rt_acr_tcp6_listen";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp6_connect"))) {
-    return "rt_acr_tcp6_connect";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_udp_bind"))) {
-    return "rt_acr_udp_bind";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_udp_send_to"))) {
-    return "rt_acr_udp_send_to";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_udp_recv_from"))) {
-    return "rt_acr_udp_recv_from";
-  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_udp_close"))) {
-    return "rt_acr_udp_close";
+function xaAcrPAllValOpsP(ops, valtbl) {
+  if ((ops === null)) {
+    return true;
+  } else if ((!pairp(ops))) {
+    return null;
+  } else if (((!(al_eq(xaAirVOpTag(head(ops)), sym("imm-data")))) &&
+    al_truthy(xaAcrPValTypeP(xaAirVOpType(head(ops), valtbl))))) {
+    return xaAcrPAllValOpsP(tail(ops), valtbl);
   } else {
     return null;
   }
+}
+
+/**
+ * Return t iff an instruction's destination list is empty or one `val`, the only shapes a val-returning
+ * rt_acr_* routine can fill.
+ */
+// local
+function xaAcrPValDstsP(dsts) {
+  return (
+    (dsts === null)
+      ? true
+      : (
+        pairp(dsts)
+          ? ((tail(dsts) === null) ? xaAcrPValTypeP(xaAirVDstType(head(dsts))) : null)
+          : null
+      )
+  );
+}
+
+/** Return t iff a function return list rets is exactly one `val`. */
+// local
+function xaAcrPValRetsP(rets) {
+  return (pairp(rets) ? ((tail(rets) === null) ? xaAcrPValTypeP(head(rets)) : null) : null);
+}
+
+/**
+ * Fail closed unless a direct call/tailcall of hook hk passes exactly hk's arity of `val` operands and (for
+ * a call) binds at most one `val` (for a tailcall dsts-ok-p says the caller returns one `val`), so the
+ * rt_acr_* routine never reads an unset argument register or returns into the wrong register class.
+ */
+// local
+function xaAcrPCheckHookSite(hk, tgt, ops, dstsOkP, valtbl, fnName, opstr) {
+  if ((!(xaListLen(ops) === nth(2n, hk)))) {
+    throw new Error(("acr-pass: hook stub " + tgt + " called with " + String(xaListLen(ops)) + " argument(s) in " + fnName + " (" + opstr + "), expected " + String(nth(2n, hk))));
+  } else if ((!(al_truthy(xaAcrPAllValOpsP(ops, valtbl))))) {
+    throw new Error(("acr-pass: hook stub " + tgt + " called with a non-val argument in " + fnName + " (" + opstr + ")"));
+  } else if ((!al_truthy(dstsOkP))) {
+    throw new Error(("acr-pass: hook stub " + tgt + " result is not a single val in " + fnName + " (" + opstr + ")"));
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Prefix the hook capability attribute (cap <c>) to a rewritten call.rt/tailcall.rt attribute list, so the
+ * final AIR verification still requires the caller to hold the capability the replaced stub call needed.
+ */
+// local
+function xaAcrPHookAttrs(attrs, hk) {
+  return cons(["cap", nth(1n, hk)], attrs);
 }
 
 /** Strip the internal __xa_b_ builtin-alias prefix when present. */
@@ -676,13 +793,74 @@ function xaAcrPFilterBcloRefs(refs, acc) {
   }
 }
 
-/** Build a membership map of all user-defined AIR-L function names in lmod. */
+/**
+ * Return t iff AIR function fn declares capability cap (its caps mask, which lowering takes from the
+ * source effect tags of every non-entry function, holds the capability's bit).
+ */
+// local
+function xaAcrPFnDeclaresCapP(fn, cap) {
+  const c = xaAirFnCaps(fn);
+  const b = xaAirCapBit(cap);
+  return (numberp(c) ? ((b > 0n) ? xaAirCapAllowedP(b, c) : null) : null);
+}
+
+/** Return t iff a function attribute list attrs carries var-results (the function returns a variable number of values). */
+// local
+function xaAcrPVarResultsP(attrs) {
+  if ((attrs === null)) {
+    return null;
+  } else if ((!pairp(attrs))) {
+    return null;
+  } else if (al_equal(String(head(attrs)), "var-results")) {
+    return true;
+  } else {
+    return xaAcrPVarResultsP(tail(attrs));
+  }
+}
+
+/**
+ * Fail closed unless hook stub fn (hook triple hk) declares hk's capability, takes exactly hk's arity of
+ * `val` parameters and returns one `val`. The stock effect checker then has required that capability of
+ * every direct caller, and a wrong-arity or unboxed f64 stub can no longer hand the rt_acr_* routine an
+ * unset or wrong-class argument register (or read its result from the wrong register class).
+ */
+// local
+function xaAcrPCheckHookStub(fn, hk) {
+  const nm = xaAirFnName(fn);
+  const params = xaAirFnParams(fn);
+  if ((!(al_truthy(xaAcrPFnDeclaresCapP(fn, nth(1n, hk)))))) {
+    throw new Error(xaCat4("acr-pass: hook stub ", nm, " must declare !", nth(1n, hk)));
+  } else if ((!(xaListLen(params) === nth(2n, hk)))) {
+    throw new Error(("acr-pass: hook stub " + nm + " takes " + String(xaListLen(params)) + " parameter(s), expected " + String(nth(2n, hk))));
+  } else if ((!al_truthy(xaAcrPAllValParamsP(params)))) {
+    throw new Error(xaCat3("acr-pass: hook stub ", nm, " must take only val parameters (no raw i64/f64 representation)"));
+  } else if (((!al_truthy(xaAcrPValRetsP(xaAirFnRets(fn)))) ||
+    al_truthy(xaAcrPVarResultsP(xaAirFnAttrs(fn))))) {
+    throw new Error(xaCat3("acr-pass: hook stub ", nm, " must return a single val (no raw i64/f64 representation)"));
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Build a membership map of all user-defined AIR-L function names in lmod. A function whose base name is a
+ * supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity) triple once
+ * xa-acr-p-check-hook-stub approves it (a malformed stub fails closed); every other function maps to t.
+ */
 // local
 function xaAcrPFnNameSet(fns, acc) {
   if ((fns === null)) {
     return acc;
   } else {
-    return xaAcrPFnNameSet(tail(fns), xaSbPut(xaAirFnName(head(fns)), true, acc));
+    const fn = head(fns);
+    const nm = xaAirFnName(fn);
+    const hk = xaAcrPHookInfo(nm);
+    if ((hk === null)) {
+      return xaAcrPFnNameSet(tail(fns), xaSbPut(nm, true, acc));
+    } else {
+      const _ok = xaAcrPCheckHookStub(fn, hk);
+      return xaAcrPFnNameSet(tail(fns), xaSbPut(nm, hk, acc));
+    }
   }
 }
 
@@ -713,9 +891,12 @@ function xaAcrPAuditOpsStk(stk, fnName, opstr) {
   }
 }
 
-/** Audit and rewrite one AIR-L instruction; returns (cons new-inst delta-rewrites). */
+/**
+ * Audit and rewrite one AIR-L instruction of a function whose SSA value table is valtbl; returns
+ * (cons new-inst delta-rewrites).
+ */
 // local
-function xaAcrPRwInst(ins, fnName, userFns) {
+function xaAcrPRwInst(ins, fnName, userFns, valtbl) {
   const op = xaAirInstOp(ins);
   const opstr = String(op);
   const args = xaAirInstArgs(ins);
@@ -745,18 +926,19 @@ function xaAcrPRwInst(ins, fnName, userFns) {
   } else if ((al_equal(opstr, "call") || al_equal(opstr, "call.u"))) {
     const tgt = xaAirVCalleeName(args);
     xaAcrPAuditOpsStk((pairp(args) ? tail(args) : null), fnName, opstr);
-    const rw = xaAcrPRewriteLinkHook(tgt);
-    if ((rw === null)) {
+    const hk = xaAcrPRewriteLinkHook(tgt, userFns);
+    if ((hk === null)) {
       return cons(ins, 0n);
     } else {
+      const _ok = xaAcrPCheckHookSite(hk, tgt, (pairp(args) ? tail(args) : null), xaAcrPValDstsP(xaAirInstDsts(ins)), valtbl, fnName, opstr);
       return cons(
         xaAirMkInst(
           xaAirInstDsts(ins),
           "call.rt",
-          cons([sym("imm-sym"), rw], tail(args)),
+          cons([sym("imm-sym"), nth(0n, hk)], tail(args)),
           xaAirInstFacts(ins),
           xaAirInstSrc(ins),
-          xaAirInstAttrs(ins)
+          xaAcrPHookAttrs(xaAirInstAttrs(ins), hk)
         ),
         1n
       );
@@ -765,6 +947,8 @@ function xaAcrPRwInst(ins, fnName, userFns) {
     const tgt = xaAirVCalleeName(args);
     if (al_truthy(xaAcrPForbiddenHcloP(tgt, userFns))) {
       throw new Error(xaCat4("acr-pass: unsupported closure target in ", fnName, ": ", tgt));
+    } else if ((!(xaAcrPRewriteLinkHook(tgt, userFns) === null))) {
+      throw new Error(xaCat4("acr-pass: hook stub used as a first-class value in ", fnName, ": ", tgt));
     } else {
       const prefixedP = xaAcrPStartsWithP(tgt, "__xa_b_");
       const shadowedP = ((!al_truthy(prefixedP)) ? xaSbHasP(tgt, userFns) : null);
@@ -790,6 +974,8 @@ function xaAcrPRwInst(ins, fnName, userFns) {
     const tgt = (pairp(args) ? String(xaAirVOpArg1(head(args))) : "");
     if (al_truthy(xaAcrPForbiddenSymP(tgt))) {
       throw new Error(xaCat4("acr-pass: unsupported l.sym.addr target in ", fnName, ": ", tgt));
+    } else if ((!(xaAcrPRewriteLinkHook(tgt, userFns) === null))) {
+      throw new Error(xaCat4("acr-pass: hook stub used as a first-class value in ", fnName, ": ", tgt));
     } else {
       xaAcrPAuditOpsStk(args, fnName, opstr);
       return cons(ins, 0n);
@@ -800,9 +986,12 @@ function xaAcrPRwInst(ins, fnName, userFns) {
   }
 }
 
-/** Audit and rewrite one AIR-L terminator; returns (cons new-term delta-rewrites). */
+/**
+ * Audit and rewrite one AIR-L terminator of a function with SSA value table valtbl and return list rets;
+ * returns (cons new-term delta-rewrites).
+ */
 // local
-function xaAcrPRwTerm(term, fnName) {
+function xaAcrPRwTerm(term, fnName, userFns, valtbl, rets) {
   if ((term === null)) {
     return cons(null, 0n);
   } else {
@@ -828,16 +1017,17 @@ function xaAcrPRwTerm(term, fnName) {
     } else if ((al_equal(opstr, "tailcall") || al_equal(opstr, "tailcall.u"))) {
       const tgt = xaAirVCalleeName(args);
       xaAcrPAuditOpsStk((pairp(args) ? tail(args) : null), fnName, opstr);
-      const rw = xaAcrPRewriteLinkHook(tgt);
-      if ((rw === null)) {
+      const hk = xaAcrPRewriteLinkHook(tgt, userFns);
+      if ((hk === null)) {
         return cons(term, 0n);
       } else {
+        const _ok = xaAcrPCheckHookSite(hk, tgt, (pairp(args) ? tail(args) : null), xaAcrPValRetsP(rets), valtbl, fnName, opstr);
         return cons(
           xaAirMkTerm(
             "tailcall.rt",
-            cons([sym("imm-sym"), rw], tail(args)),
+            cons([sym("imm-sym"), nth(0n, hk)], tail(args)),
             xaAirTermSrc(term),
-            xaAirTermAttrs(term)
+            xaAcrPHookAttrs(xaAirTermAttrs(term), hk)
           ),
           1n
         );
@@ -851,12 +1041,12 @@ function xaAcrPRwTerm(term, fnName) {
 
 /** Rewrite all instructions in a block; returns (cons new-insts-list rewrite-count). */
 // local
-function xaAcrPRwInstsLoop(insts, i, n, fnName, userFns, acc, nRw) {
+function xaAcrPRwInstsLoop(insts, i, n, fnName, userFns, valtbl, acc, nRw) {
   if ((i >= n)) {
     return cons(reverse(acc), nRw);
   } else {
-    const r = xaAcrPRwInst(xaAirVInstAt(insts, i), fnName, userFns);
-    return xaAcrPRwInstsLoop(insts, al_wrap((i + 1n)), n, fnName, userFns, cons(head(r), acc), al_wrap((nRw + tail(r))));
+    const r = xaAcrPRwInst(xaAirVInstAt(insts, i), fnName, userFns, valtbl);
+    return xaAcrPRwInstsLoop(insts, al_wrap((i + 1n)), n, fnName, userFns, valtbl, cons(head(r), acc), al_wrap((nRw + tail(r))));
   }
 }
 
@@ -1015,9 +1205,12 @@ function xaAcrPInsertAfterCloSelf(insts, pollInst, acc) {
   }
 }
 
-/** Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function. */
+/**
+ * Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function (SSA value
+ * table valtbl and return list rets feed the hook call-site checks).
+ */
 // local
-function xaAcrPProcBlks(blocks, i, nb, fnName, userFns, preemptP, headers, pollInst, acc, nRw, nPolls) {
+function xaAcrPProcBlks(blocks, i, nb, fnName, userFns, valtbl, rets, preemptP, headers, pollInst, acc, nRw, nPolls) {
   if ((i >= nb)) {
     return [xaAirListToVec(reverse(acc)), nRw, nPolls];
   } else {
@@ -1027,16 +1220,16 @@ function xaAcrPProcBlks(blocks, i, nb, fnName, userFns, preemptP, headers, pollI
     const insts = xaAirBlkInsts(blk);
     const isHdr = (al_truthy(preemptP) ? xaSbHasP(i, headers) : null);
     const _ = (al_truthy(isHdr) ? xaAcrPCheckNoPtrParams(bparams, fnName, bname) : true);
-    const ir = xaAcrPRwInstsLoop(insts, 0n, xaAirVNinsts(insts), fnName, userFns, null, 0n);
+    const ir = xaAcrPRwInstsLoop(insts, 0n, xaAirVNinsts(insts), fnName, userFns, valtbl, null, 0n);
     const insts1 = head(ir);
     const rwI = tail(ir);
-    const tr = xaAcrPRwTerm(xaAirBlkTerm(blk), fnName);
+    const tr = xaAcrPRwTerm(xaAirBlkTerm(blk), fnName, userFns, valtbl, rets);
     const term1 = head(tr);
     const rwT = tail(tr);
     const needPoll = (al_truthy(preemptP) ? ((i === 0n) ? true : isHdr) : null);
     const insts2 = ((!al_truthy(needPoll)) ? insts1 : ((i === 0n) ? xaAcrPInsertAfterCloSelf(insts1, pollInst, null) : cons(pollInst, insts1)));
     const nblk = xaAirMkBlk(i, bname, bparams, xaAirListToVec(insts2), term1, xaAirBlkAttrs(blk));
-    return xaAcrPProcBlks(blocks, al_wrap((i + 1n)), nb, fnName, userFns, preemptP, headers, pollInst, cons(nblk, acc), al_wrap((nRw + al_wrap((rwI + rwT)))), al_wrap((nPolls + (al_truthy(needPoll) ? 1n : 0n))));
+    return xaAcrPProcBlks(blocks, al_wrap((i + 1n)), nb, fnName, userFns, valtbl, rets, preemptP, headers, pollInst, cons(nblk, acc), al_wrap((nRw + al_wrap((rwI + rwT)))), al_wrap((nPolls + (al_truthy(needPoll) ? 1n : 0n))));
   }
 }
 
@@ -1058,7 +1251,7 @@ function xaAcrPProcFn(fn, userFns, preemptP, pollInst) {
         })()
         : new Map()
     );
-    const br = xaAcrPProcBlks(blocks, 0n, nb, fname, userFns, preemptP, headers, pollInst, null, 0n, 0n);
+    const br = xaAcrPProcBlks(blocks, 0n, nb, fname, userFns, xaAirFnValtbl(fn), xaAirFnRets(fn), preemptP, headers, pollInst, null, 0n, 0n);
     const nfn = xaAirOptRebuildFn(fn, nth(0n, br));
     return [nfn, nth(1n, br), nth(2n, br)];
   }
@@ -1687,6 +1880,139 @@ function xaAcrStExpectAuditErr(label, forms) {
   }
 }
 
+/**
+ * Assert that xa-try result r is an acr-pass error whose message contains needle, so each hook-stub case is
+ * rejected for its own reason rather than by an earlier, unrelated check.
+ */
+// local
+function xaAcrStExpectMsg(label, r, needle) {
+  if ((al_eq(al_at(r, 0n), sym("err")) &&
+    al_truthy(xaAcrPStartsWithP(al_at(r, 1n), "acr-pass:")) &&
+    (stringFind(al_at(r, 1n), needle, 0n) >= 0n))) {
+    return true;
+  } else {
+    throw new Error(("acr-pass-selftest FAILED (expected acr-pass reject containing \"" + needle + "\" for " + label + "): " + formatSexp(r)));
+  }
+}
+
+/**
+ * Run Stage 1 (o2-p selects -O2) + xa-acr-audit-and-rewrite-mod on forms and assert an acr-pass reject naming
+ * needle.
+ */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStExpectAuditMsg(label, forms, o2P, needle) {
+  const s1 = xaAirM4bStage1User(forms, "all", true, null, o2P);
+  const r = xaTry(
+    (() => {
+      return xaAcrAuditAndRewriteMod(nth(4n, s1), nth(2n, s1), nth(6n, s1), true);
+    })
+  );
+  return xaAcrStExpectMsg(label, r, needle);
+}
+
+/**
+ * Append a synthetic one-block caller fname (val parameter p, return list rets, instructions insts, terminator
+ * term) to the Stage 1 module of forms and assert that acr-pass rejects its hook call site naming needle.
+ */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStExpectSiteMsg(label, forms, fname, rets, insts, term, needle) {
+  const s1 = xaAirM4bStage1User(forms, "all", true, null, null);
+  const lmod = nth(4n, s1);
+  const badFn = xaAirOptRebuildFn(
+    xaAirMkFn(fname, [["p", "val", null]], rets, 0n, 0n, null, null, null, null, null),
+    xaAirListToVec([xaAirMkBlk(0n, "entry", [["p", "val", null]], xaAirListToVec(insts), term, null)])
+  );
+  const mut = xaAirMkMod(
+    xaAirModName(lmod),
+    xaAirModData(lmod),
+    cons(badFn, xaAirModFuncs(lmod)),
+    xaAirModAttrs(lmod)
+  );
+  const r = xaTry(
+    (() => {
+      return xaAcrAuditAndRewriteMod(mut, nth(2n, s1), nth(6n, s1), true);
+    })
+  );
+  return xaAcrStExpectMsg(label, r, needle);
+}
+
+/** Return t iff attribute list attrs carries (cap c). */
+// local
+function xaAcrStAttrsCapP(attrs, c) {
+  if ((attrs === null)) {
+    return null;
+  } else if ((pairp(head(attrs)) &&
+    al_equal(String(head(head(attrs))), "cap") &&
+    pairp(tail(head(attrs))) &&
+    al_equal(String(nth(1n, head(attrs))), c))) {
+    return true;
+  } else {
+    return xaAcrStAttrsCapP(tail(attrs), c);
+  }
+}
+
+/**
+ * Count call.rt instructions to rt-name in insts[i..n) that lack (cap c), plus those that carry it, as
+ * (cons missing present).
+ */
+// local
+function xaAcrStCapInsts(insts, i, n, rtName, c, miss, pres) {
+  if ((i >= n)) {
+    return cons(miss, pres);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    if ((al_equal(String(xaAirInstOp(ins)), "call.rt") &&
+      al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), rtName))) {
+      if (al_truthy(xaAcrStAttrsCapP(xaAirInstAttrs(ins), c))) {
+        return xaAcrStCapInsts(insts, al_wrap((i + 1n)), n, rtName, c, miss, al_wrap((pres + 1n)));
+      } else {
+        return xaAcrStCapInsts(insts, al_wrap((i + 1n)), n, rtName, c, al_wrap((miss + 1n)), pres);
+      }
+    } else {
+      return xaAcrStCapInsts(insts, al_wrap((i + 1n)), n, rtName, c, miss, pres);
+    }
+  }
+}
+
+/** Count rewritten hook call.rt/tailcall.rt sites to rt-name across blocks[b..nb) as (cons missing-cap present). */
+// local
+function xaAcrStCapBlks(blks, b, nb, rtName, c, acc) {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    const blk = xaAirVBlkAt(blks, b);
+    const insts = xaAirBlkInsts(blk);
+    const r = xaAcrStCapInsts(insts, 0n, xaAirVNinsts(insts), rtName, c, head(acc), tail(acc));
+    const tm = xaAirBlkTerm(blk);
+    const tailP = (
+      al_bool((!(tm === null))) &&
+      (
+        al_equal(String(xaAirTermOp(tm)), "tailcall.rt") &&
+        al_equal(xaAirVCalleeName(xaAirTermArgs(tm)), rtName)
+      )
+    );
+    const r2 = ((!al_truthy(tailP)) ? r : (al_truthy(xaAcrStAttrsCapP(xaAirTermAttrs(tm), c)) ? cons(head(r), al_wrap((tail(r) + 1n))) : cons(al_wrap((head(r) + 1n)), tail(r))));
+    return xaAcrStCapBlks(blks, al_wrap((b + 1n)), nb, rtName, c, r2);
+  }
+}
+
+/** Assert that every rewritten site of rt-name across fns carries (cap c) and that at least one site exists. */
+// local
+function xaAcrStAssertHookCap(fns, rtName, c, acc) {
+  if ((fns === null)) {
+    if (((head(acc) === 0n) && (tail(acc) > 0n))) {
+      return true;
+    } else {
+      throw new Error(("acr-pass-selftest FAILED: hook sites of " + rtName + " missing (cap " + c + "): " + formatSexp(acc)));
+    }
+  } else {
+    const blks = xaAirFnBlocks(head(fns));
+    return xaAcrStAssertHookCap(tail(fns), rtName, c, xaAcrStCapBlks(blks, 0n, xaAirVNblks(blks), rtName, c, acc));
+  }
+}
+
 /** Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed. */
 // local
 /** @caps !try */
@@ -1852,6 +2178,238 @@ function xaAcrSelftestPass() {
       })
     );
     xaAcrStAssert(al_eq(al_at(nlR, 0n), sym("ok")), "node-listen should be accepted by acr-pass now");
+  }
+  xaAcrStExpectAuditMsg("hook-stub-no-cap", [
+    [sym("def"), sym("__acr_rt_link"), [sym("p")], [sym("eq"), sym("p"), sym("p")]],
+    [sym("def"), sym("f"), [sym("p")], [sym("__acr_rt_link"), sym("p")]]
+  ], null, "must declare !actors");
+  xaAcrStExpectAuditMsg("hook-stub-first-class", [
+    [
+      sym("def"),
+      sym("__acr_rt_trap_exit"),
+      [sym("flag")],
+      [sym("!actors")],
+      [sym("let"), [[sym("s"), [sym("self")]]], [sym("if"), sym("flag"), true, null]]
+    ],
+    [
+      sym("def"),
+      sym("f"),
+      null,
+      [sym("!actors"), sym("!dyn")],
+      [sym("let"), [[sym("g"), sym("__acr_rt_trap_exit")]], [sym("funcall"), sym("g"), true]]
+    ]
+  ], null, "first-class value");
+  xaAcrStExpectAuditMsg("hook-stub-wrong-arity", [
+    [
+      sym("def"),
+      sym("__acr_rt_exit_signal"),
+      [sym("p")],
+      [sym("!actors")],
+      [sym("let"), [[sym("s"), [sym("self")]]], [sym("eq"), sym("p"), sym("s")]]
+    ],
+    [sym("def"), sym("f"), [sym("p")], [sym("!actors")], [sym("__acr_rt_exit_signal"), sym("p")]]
+  ], null, "takes 1 parameter(s), expected 2");
+  xaAcrStExpectAuditMsg("hook-stub-extra-arity", [
+    [
+      sym("def"),
+      sym("__acr_rt_tcp_close"),
+      [sym("fd"), sym("x")],
+      sym("!io"),
+      [
+        sym("let"),
+        [[sym("_t"), [sym("sys-time-ns")]]],
+        [sym("if"), [sym("fx="), sym("_t"), 0n], null, [sym("eq"), sym("fd"), sym("x")]]
+      ]
+    ],
+    [sym("def"), sym("f"), [sym("fd")], sym("!io"), [sym("__acr_rt_tcp_close"), sym("fd"), sym("fd")]]
+  ], null, "takes 2 parameter(s), expected 1");
+  xaAcrStExpectAuditMsg("hook-stub-f64-o1", [
+    [
+      sym("def-"),
+      sym("__acr_rt_trap_exit"),
+      [[sym("x"), sym("f64")]],
+      sym("->"),
+      sym("f64"),
+      [sym("!actors")],
+      [sym("let"), [[sym("s"), [sym("self")]]], [sym("+"), sym("x"), 1.0]]
+    ],
+    [
+      sym("def"),
+      sym("f"),
+      null,
+      [sym("!actors")],
+      [sym("list"), "got", [sym("__acr_rt_trap_exit"), 3.14]]
+    ]
+  ], null, "hook stub __acr_rt_trap_exit");
+  xaAcrStExpectAuditMsg("hook-stub-f64-o2", [
+    [
+      sym("def-"),
+      sym("__acr_rt_trap_exit"),
+      [[sym("x"), sym("f64")]],
+      sym("->"),
+      sym("f64"),
+      [sym("!actors")],
+      [sym("let"), [[sym("s"), [sym("self")]]], [sym("+"), sym("x"), 1.0]]
+    ],
+    [
+      sym("def"),
+      sym("f"),
+      null,
+      [sym("!actors")],
+      [sym("list"), "got", [sym("__acr_rt_trap_exit"), 3.14]]
+    ]
+  ], true, "hook stub __acr_rt_trap_exit");
+  {
+    const linkForms = [
+      [
+        sym("def"),
+        sym("__acr_rt_link"),
+        [sym("p")],
+        [sym("!actors")],
+        [sym("let"), [[sym("s"), [sym("self")]]], [sym("eq"), sym("p"), sym("s")]]
+      ],
+      [sym("def"), sym("do-link"), [sym("p")], [sym("!actors")], [sym("__acr_rt_link"), sym("p")]]
+    ];
+    xaAcrStExpectSiteMsg("hook-site-tailcall-arity", linkForms, "bad_site_arity", ["val"], null, xaAirMkTerm(
+      "tailcall",
+      [[sym("imm-sym"), "__acr_rt_link"], [sym("var"), "p"], [sym("var"), "p"]],
+      null,
+      null
+    ), "called with 2 argument(s)");
+    xaAcrStExpectSiteMsg("hook-site-call-arity", linkForms, "bad_site_call0", ["val"], [xaAirMkInst([["r", "val"]], "call", [[sym("imm-sym"), "__acr_rt_link"]], null, null, null)], xaAirMkTerm("ret", [[sym("var"), "r"]], null, null), "called with 0 argument(s)");
+    xaAcrStExpectSiteMsg("hook-site-raw-i64-arg", linkForms, "bad_site_i64", ["val"], null, xaAirMkTerm("tailcall.u", [[sym("imm-sym"), "__acr_rt_link"], [sym("imm-i"), 5n]], null, null), "non-val argument");
+    xaAcrStExpectSiteMsg("hook-site-f64-dst", linkForms, "bad_site_f64", ["val"], [
+      xaAirMkInst(
+        [["r", "f64"]],
+        "call.u",
+        [[sym("imm-sym"), "__acr_rt_link"], [sym("var"), "p"]],
+        null,
+        null,
+        null
+      )
+    ], xaAirMkTerm("ret", [[sym("var"), "p"]], null, null), "result is not a single val");
+    xaAcrStExpectSiteMsg("hook-site-f64-tail", linkForms, "bad_site_f64_tail", ["f64"], null, xaAirMkTerm("tailcall", [[sym("imm-sym"), "__acr_rt_link"], [sym("var"), "p"]], null, null), "result is not a single val");
+  }
+  {
+    const sH = xaAirM4bStage1User(
+      [
+        [
+          sym("def"),
+          sym("evil__acr_rt_exit_signal"),
+          [sym("p"), sym("r")],
+          sym("!io"),
+          [
+            sym("let"),
+            [[sym("_t"), [sym("sys-time-ns")]]],
+            [sym("if"), [sym("fx="), sym("_t"), 0n], sym("r"), sym("p")]
+          ]
+        ],
+        [
+          sym("def"),
+          sym("pure-kill"),
+          [sym("p")],
+          sym("!io"),
+          [sym("evil__acr_rt_exit_signal"), sym("p"), [sym("quote"), sym("kill")]]
+        ],
+        [
+          sym("def"),
+          sym("__acr_rt_epoll_wait_fd"),
+          [sym("fd"), sym("ev"), sym("tmo")],
+          sym("!io"),
+          [
+            sym("let"),
+            [[sym("_t"), [sym("sys-time-ns")]]],
+            [sym("if"), [sym("fx="), sym("_t"), 0n], null, sym("fd")]
+          ]
+        ],
+        [
+          sym("def"),
+          sym("raw-wait"),
+          [sym("fd")],
+          sym("!io"),
+          [sym("__acr_rt_epoll_wait_fd"), sym("fd"), 1n, 0n]
+        ],
+        [
+          sym("def"),
+          sym("__acr_rt_unlink"),
+          [sym("p")],
+          [sym("!actors")],
+          [sym("let"), [[sym("s"), [sym("self")]]], [sym("eq"), sym("p"), sym("s")]]
+        ],
+        [sym("def"), sym("do-unlink"), [sym("p")], [sym("!actors")], [sym("__acr_rt_unlink"), sym("p")]]
+      ],
+      "all",
+      true,
+      null,
+      null
+    );
+    const hR = xaAcrAuditAndRewriteMod(nth(4n, sH), nth(2n, sH), nth(6n, sH), null);
+    const hFns = xaAirModFuncs(nth(0n, hR));
+    const hRt = head(xaAcrStScanMod(hFns, new Map(), new Map()));
+    const sA = xaAirM4bStage1User(
+      [
+        [
+          sym("def"),
+          sym("__acr_rt_exit_signal"),
+          [sym("p"), sym("r")],
+          [sym("!actors")],
+          [
+            sym("let"),
+            [[sym("s"), [sym("self")]]],
+            [sym("if"), [sym("eq"), sym("p"), sym("s")], sym("r"), true]
+          ]
+        ],
+        [
+          sym("def"),
+          sym("do-exit"),
+          [sym("p"), sym("r")],
+          [sym("!actors")],
+          [
+            sym("let"),
+            [[sym("x"), [sym("__acr_rt_exit_signal"), sym("p"), sym("r")]]],
+            [sym("if"), sym("x"), 1n, 0n]
+          ]
+        ],
+        [
+          sym("def"),
+          sym("__acr_rt_udp_send_to"),
+          [sym("fd"), sym("host"), sym("port"), sym("data"), sym("tmo")],
+          sym("!io"),
+          [
+            sym("let"),
+            [[sym("_t"), [sym("sys-time-ns")]]],
+            [
+              sym("if"),
+              [sym("fx="), sym("_t"), 0n],
+              null,
+              [sym("list"), sym("fd"), sym("host"), sym("port"), sym("data"), sym("tmo")]
+            ]
+          ]
+        ],
+        [
+          sym("def"),
+          sym("do-udp"),
+          [sym("fd")],
+          sym("!io"),
+          [sym("__acr_rt_udp_send_to"), sym("fd"), "127.0.0.1", 9n, "x", 0n]
+        ]
+      ],
+      "all",
+      true,
+      null,
+      true
+    );
+    const aR = xaAcrAuditAndRewriteMod(nth(4n, sA), nth(2n, sA), nth(6n, sA), true);
+    const aFns = xaAirModFuncs(nth(0n, aR));
+    const aRt = head(xaAcrStScanMod(aFns, new Map(), new Map()));
+    xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_acr_exit_signal", hRt))))), "suffix-named function rewritten to a hook");
+    xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_acr_epoll_wait_fd", hRt))))), "raw-i64 epoll name rewritten to a hook");
+    xaAcrStAssert(xaSbHasP("rt_acr_unlink", hRt), "missing rt_acr_unlink hook rewrite");
+    xaAcrStAssert(xaSbHasP("rt_acr_exit_signal", aRt), "missing rt_acr_exit_signal hook rewrite (-O2)");
+    xaAcrStAssert(xaSbHasP("rt_acr_udp_send_to", aRt), "missing rt_acr_udp_send_to hook rewrite (-O2)");
+    xaAcrStAssertHookCap(hFns, "rt_acr_unlink", "actors", cons(0n, 0n));
+    xaAcrStAssertHookCap(aFns, "rt_acr_exit_signal", "actors", cons(0n, 0n));
+    xaAcrStAssertHookCap(aFns, "rt_acr_udp_send_to", "io", cons(0n, 0n));
   }
   {
     const sOk = xaAirM4bStage1User([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", true, null, null);

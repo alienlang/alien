@@ -487,7 +487,6 @@ function xaAcrCShowSelftest(res) {
 }
 
 /** True when the quad right after (label lbl) in normalized .data xs holds exactly v. */
-// local
 function xaAcrCQuadAfterP(xs, lbl, v) {
   if (((xs === null) || (tail(xs) === null))) {
     return null;

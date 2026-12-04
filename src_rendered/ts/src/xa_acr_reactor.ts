@@ -5630,7 +5630,13 @@ function xaAcrReactorNodeDataForms(): unknown {
       sym("data"),
       "acr_d_node_msg_relisten",
       "string",
-      "node-listen: this process already listens as a node (repeat calls must pass the same node-id and port)\n"
+      "node-listen: this node is already listening (a repeat call needs the same node-id and port 0 or the bound port)\n"
+    ],
+    [
+      sym("data"),
+      "acr_d_node_msg_id0",
+      "string",
+      "node-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n"
     ],
     [sym("data"), "acr_d_node_magic", "raw", [65n, 76n, 78n, 79n, 68n, 69n, 48n, 50n]],
     [sym("data"), "acr_d_node_lbl_c", "raw", [65n, 76n, 78n, 79n, 68n, 69n, 45n, 67n]],
@@ -8150,6 +8156,15 @@ function xaAcrReactorNodeRoutines(): unknown {
           ],
           [
             sym("if"),
+            [sym("or"), [sym("=="), sym("ni"), 0n], [sym("=="), sym("ni"), 4294967295n]],
+            [
+              sym("progn"),
+              [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_node_msg_id0"]],
+              [sym("ret"), [null]]
+            ]
+          ],
+          [
+            sym("if"),
             [
               sym("or"),
               [sym("<"), sym("ni"), 0n],
@@ -8175,17 +8190,27 @@ function xaAcrReactorNodeRoutines(): unknown {
           ],
           [
             sym("let"),
-            [[sym("baddr"), sym("i64"), [sym("call"), "rt_w2p_bind_addr"]]],
             [
-              sym("let"),
-              [[sym("claim_p"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "acr_node_listen_claimed"]]]],
+              [sym("baddr"), sym("i64"), [sym("call"), "rt_w2p_bind_addr"]],
+              [sym("claim_a"), sym("i64"), [sym("sym-addr"), "acr_node_listen_claimed"]],
+              [sym("wts_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16n]]],
+              [sym("spins"), sym("i64"), 0n]
+            ],
+            [sym("call-void"), "rt_w2p_enter_multicore"],
+            [sym("call-void"), "rt_acr_ensure_sched"],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("wts_i")], 0n, 0n],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("wts_i")], 8n, 100000n],
+            [
+              sym("while"),
+              [sym("=="), 1n, 1n],
               [
                 sym("let-mv"),
                 [[sym("old_c"), sym("i64")], [sym("claimed_ok"), sym("b1")]],
-                [sym("cas"), sym("i64"), sym("claim_p"), 0n, 0n, 1n],
+                [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("claim_a")], 0n, 0n, 1n],
+                [sym("if"), sym("claimed_ok"), [sym("break")]],
                 [
                   sym("if"),
-                  [sym("not"), sym("claimed_ok")],
+                  [sym("=="), sym("old_c"), 2n],
                   [
                     sym("let"),
                     [
@@ -8204,9 +8229,8 @@ function xaAcrReactorNodeRoutines(): unknown {
                       sym("if"),
                       [
                         sym("and"),
-                        [sym("=="), sym("old_c"), 2n],
                         [sym("=="), sym("ni"), sym("cur_nid")],
-                        [sym("=="), sym("pi"), sym("cur_port")]
+                        [sym("or"), [sym("=="), sym("pi"), 0n], [sym("=="), sym("pi"), sym("cur_port")]]
                       ],
                       [sym("ret"), [sym("true")]],
                       [
@@ -8216,7 +8240,18 @@ function xaAcrReactorNodeRoutines(): unknown {
                       ]
                     ]
                   ]
-                ]
+                ],
+                [sym("set!"), sym("spins"), [sym("+"), sym("spins"), 1n]],
+                [
+                  sym("if"),
+                  [sym(">"), sym("spins"), 100000n],
+                  [
+                    sym("progn"),
+                    [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_node_msg_relisten"]],
+                    [sym("ret"), [null]]
+                  ]
+                ],
+                [sym("sys-void"), sym("nanosleep"), sym("wts_i"), 0n]
               ]
             ],
             [
@@ -8242,20 +8277,12 @@ function xaAcrReactorNodeRoutines(): unknown {
                 ],
                 [
                   sym("progn"),
-                  [
-                    sym("store-rel"),
-                    sym("i64"),
-                    [sym("i64->ptr"), [sym("sym-addr"), "acr_node_listen_claimed"]],
-                    0n,
-                    0n
-                  ],
+                  [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("claim_a")], 0n, 0n],
                   [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_node_msg_relisten"]],
                   [sym("ret"), [null]]
                 ]
               ]
             ],
-            [sym("call-void"), "rt_w2p_enter_multicore"],
-            [sym("call-void"), "rt_acr_ensure_sched"],
             [
               sym("let"),
               [[sym("fd"), sym("i64"), [sym("sys"), sym("socket"), 2n, 524289n, 0n]]],
@@ -8264,20 +8291,20 @@ function xaAcrReactorNodeRoutines(): unknown {
                 [sym("<"), sym("fd"), 0n],
                 [
                   sym("progn"),
-                  [
-                    sym("store-rel"),
-                    sym("i64"),
-                    [sym("i64->ptr"), [sym("sym-addr"), "acr_node_listen_claimed"]],
-                    0n,
-                    0n
-                  ],
+                  [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("claim_a")], 0n, 0n],
                   [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_node_msg_net_err"]],
                   [sym("ret"), [null]]
                 ]
               ],
               [
                 sym("let"),
-                [[sym("one"), sym("ptr"), [sym("alloca"), 4n]], [sym("sa"), sym("ptr"), [sym("alloca"), 16n]]],
+                [
+                  [sym("one"), sym("ptr"), [sym("alloca"), 4n]],
+                  [sym("sa"), sym("ptr"), [sym("alloca"), 16n]],
+                  [sym("sa_out_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16n]]],
+                  [sym("alen_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8n]]],
+                  [sym("bport"), sym("i64"), sym("pi")]
+                ],
                 [sym("store"), sym("i32"), sym("one"), 0n, [sym("trunc"), sym("i32"), 1n]],
                 [sym("sys-void"), sym("setsockopt"), sym("fd"), 1n, 2n, [sym("ptr->i64"), sym("one")], 4n],
                 [sym("memset"), sym("sa"), [sym("trunc"), sym("i8"), 0n], 16n],
@@ -8291,13 +8318,7 @@ function xaAcrReactorNodeRoutines(): unknown {
                   [
                     sym("progn"),
                     [sym("sys-void"), sym("close"), sym("fd")],
-                    [
-                      sym("store-rel"),
-                      sym("i64"),
-                      [sym("i64->ptr"), [sym("sym-addr"), "acr_node_listen_claimed"]],
-                      0n,
-                      0n
-                    ],
+                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("claim_a")], 0n, 0n],
                     [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_node_msg_bind_err"]],
                     [sym("ret"), [null]]
                   ]
@@ -8308,15 +8329,28 @@ function xaAcrReactorNodeRoutines(): unknown {
                   [
                     sym("progn"),
                     [sym("sys-void"), sym("close"), sym("fd")],
-                    [
-                      sym("store-rel"),
-                      sym("i64"),
-                      [sym("i64->ptr"), [sym("sym-addr"), "acr_node_listen_claimed"]],
-                      0n,
-                      0n
-                    ],
+                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("claim_a")], 0n, 0n],
                     [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_node_msg_bind_err"]],
                     [sym("ret"), [null]]
+                  ]
+                ],
+                [sym("memset"), [sym("i64->ptr"), sym("sa_out_i")], [sym("trunc"), sym("i8"), 0n], 16n],
+                [sym("store"), sym("i32"), [sym("i64->ptr"), sym("alen_i")], 0n, [sym("trunc"), sym("i32"), 16n]],
+                [
+                  sym("if"),
+                  [sym(">="), [sym("call"), "rt_acr_sys_getsockname", sym("fd"), sym("sa_out_i"), sym("alen_i")], 0n],
+                  [
+                    sym("set!"),
+                    sym("bport"),
+                    [
+                      sym("or"),
+                      [
+                        sym("shl"),
+                        [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("sa_out_i")], 2n]],
+                        8n
+                      ],
+                      [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("sa_out_i")], 3n]]
+                    ]
                   ]
                 ],
                 [
@@ -8373,7 +8407,7 @@ function xaAcrReactorNodeRoutines(): unknown {
                       sym("i64"),
                       [sym("i64->ptr"), [sym("sym-addr"), "rt_listen_port"]],
                       0n,
-                      sym("pi")
+                      sym("bport")
                     ],
                     [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_listen_fd"]], 0n, sym("fd")],
                     [
@@ -8464,6 +8498,15 @@ function xaAcrReactorNodeRoutines(): unknown {
           [
             [sym("ni"), sym("i64"), [sym("sar"), sym("wn"), 3n]],
             [sym("pi"), sym("i64"), [sym("sar"), sym("wp"), 3n]]
+          ],
+          [
+            sym("if"),
+            [sym("or"), [sym("=="), sym("ni"), 0n], [sym("=="), sym("ni"), 4294967295n]],
+            [
+              sym("progn"),
+              [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_node_msg_id0"]],
+              [sym("ret"), [null]]
+            ]
           ],
           [
             sym("if"),

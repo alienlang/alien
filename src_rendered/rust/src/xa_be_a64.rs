@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 972 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 982 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -12404,6 +12404,29 @@ pub fn xa_be_a64_emit_sb_fuel(st: Val) -> Val {
     xa_be_a64_emit(vec![sym("bcond"), "lt", "rt_sandbox_fuel_err"], __th_4)
 }
 
+/// Emit the `[x28 + 504]` entry stack guard; frames larger than 4 KiB add `frame-bytes` to the limit
+/// with unsigned-wrap trapping so a large `sub sp` cannot jump into or past a guard page.
+pub fn xa_be_a64_emit_stack_guard(frame_bytes: Val, st: Val) -> Val {
+    if (frame_bytes <= 4096) {
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 28, 504], __th_1);
+        let __th_3 = xa_be_a64_emit(vec![sym("cmp-sp"), 31, 16], __th_2);
+        xa_be_a64_emit(vec![sym("bcond"), "ls", "rt_sb_stack_err"], __th_3)
+    } else {
+        let lr = xa_be_a64_new_lbl(".Lsg_", st);
+        let lok = head(lr);
+        let __th_1 = tail(lr);
+        let __th_2 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 28, 504], __th_1);
+        let __th_3 = xa_be_a64_emit(vec![sym("cbz"), 16, lok], __th_2);
+        let __th_4 = xa_be_a64_emit_imm64(17, frame_bytes, __th_3);
+        let __th_5 = xa_be_a64_emit(vec![sym("adds-r"), 16, 16, 17], __th_4);
+        let __th_6 = xa_be_a64_emit(vec![sym("bcond"), "cs", "rt_sb_stack_err"], __th_5);
+        let __th_7 = xa_be_a64_emit(vec![sym("cmp-sp"), 31, 16], __th_6);
+        let __th_8 = xa_be_a64_emit(vec![sym("bcond"), "ls", "rt_sb_stack_err"], __th_7);
+        xa_be_a64_emit(vec![sym("lbl"), lok], __th_8)
+    }
+}
+
 /// Emit AArch64 function prologue: entry label(s), `[x28 + 504]` stack guard, optional sandbox fuel check,
 /// counted/uncounted/frameless `stp x29, x30` setup, `[x29 - 8]` GC header, callee saves, and profiler hook.
 pub fn xa_be_a64_emit_prologue_opts(fn_lbl: Val, aliases: Val, noguard_p: Val, fr: Val, st: Val) -> Val {
@@ -12423,12 +12446,7 @@ pub fn xa_be_a64_emit_prologue_opts(fn_lbl: Val, aliases: Val, noguard_p: Val, f
     let st1a = if al_truthy(noguard_p) {
         st0
     } else {
-        {
-            let __th_1 = st0;
-            let __th_2 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 28, 504], __th_1);
-            let __th_3 = xa_be_a64_emit(vec![sym("cmp-sp"), 31, 16], __th_2);
-            xa_be_a64_emit(vec![sym("bcond"), "ls", "rt_sb_stack_err"], __th_3)
-        }
+        xa_be_a64_emit_stack_guard((if al_truthy(frameless_p) { 0 } else { al_wrap((tot_below + 16)) }), st0)
     };
     let st1 = (if al_truthy(sb_p) { xa_be_a64_emit_sb_fuel(st1a) } else { st1a });
     if al_truthy(frameless_p) {
@@ -20993,32 +21011,226 @@ pub fn xa_be_a64_chk_update_x16(ins: Val, cur_x16: Val) -> Val {
     }
 }
 
+/// Compute `acc * 2^k` tail-recursively using exact integer arithmetic for AArch64 immediate decoding.
+pub fn xa_be_a64_chk_pow2(k: Val, acc: Val) -> Val {
+    if (k <= 0) {
+        acc
+    } else {
+        xa_be_a64_chk_pow2(al_wrap((k - 1)), (acc * 2))
+    }
+}
+
+/// Replicate an `esize`-bit bitmask pattern across a 64-bit unsigned integer starting at bit offset `shift`.
+pub fn xa_be_a64_chk_rep_bm(pat: Val, esize: Val, shift: Val, acc: Val) -> Val {
+    if (shift >= 64) {
+        acc
+    } else {
+        xa_be_a64_chk_rep_bm(pat, esize, al_wrap((shift + esize)), (acc + (pat * xa_be_a64_chk_pow2(shift, 1))))
+    }
+}
+
+/// Decode an AArch64 logical bitmask immediate `(n-bit immr imms)` into its exact unsigned 64-bit value, or nil if invalid.
+pub fn xa_be_a64_chk_decode_bm(n_bit: Val, immr: Val, imms: Val) -> Val {
+    if (!(numberp(immr) &&
+        (!f64p(immr)) &&
+        (immr >= 0) &&
+        (immr <= 63) &&
+        numberp(imms) &&
+        (!f64p(imms)) &&
+        (imms >= 0) &&
+        (imms <= 63))) {
+        None
+    } else {
+        let esize = (if (n_bit == 1) { 64 } else { (if (imms < 32) { 32 } else { (if (imms < 48) { 16 } else { (if (imms < 56) { 8 } else { (if (imms < 60) { 4 } else { (if (imms < 62) { 2 } else { 0 }) }) }) }) }) });
+        let mask = al_wrap((esize - 1));
+        let s = (imms & mask);
+        let r = (immr & mask);
+        if ((esize == 0) || (s >= mask)) {
+            None
+        } else {
+            let ones = (xa_be_a64_chk_pow2(al_wrap((s + 1)), 1) - 1);
+            let elem = if (r == 0) {
+                ones
+            } else {
+                {
+                    let pr = xa_be_a64_chk_pow2(r, 1);
+                    let lo = al_mod(ones, pr);
+                    let hi = al_div((ones - lo), pr);
+                    ((lo * xa_be_a64_chk_pow2(al_wrap((esize - r)), 1)) + hi)
+                }
+            };
+            if (esize == 64) {
+                elem
+            } else {
+                xa_be_a64_chk_rep_bm(elem, esize, 0, 0)
+            }
+        }
+    }
+}
+
+/// Track a constant materialized into `x17` by `movz`/`movk`/`movn`/`orr-bm`/`orr-bm0`, returning the updated unsigned value or nil.
+pub fn xa_be_a64_chk_update_x17(ins: Val, cur: Val) -> Val {
+    if (!pairp(ins)) {
+        None
+    } else {
+        let op = head(ins);
+        if (al_eq(op, sym("movz")) &&
+            (nth(1, ins) == 17) &&
+            numberp(nth(2, ins)) &&
+            (!(f64p(nth(2, ins)))) &&
+            numberp(nth(3, ins)) &&
+            (!(f64p(nth(3, ins))))) {
+            (nth(2, ins) * {
+                match nth(3, ins) {
+                    0 => {
+                        1
+                    }
+                    1 => {
+                        65536
+                    }
+                    2 => {
+                        4294967296
+                    }
+                    _ => {
+                        281474976710656
+                    }
+                }
+            })
+        } else if (al_eq(op, sym("movn")) &&
+            (nth(1, ins) == 17) &&
+            numberp(nth(2, ins)) &&
+            (!(f64p(nth(2, ins)))) &&
+            numberp(nth(3, ins)) &&
+            (!(f64p(nth(3, ins))))) {
+            (bigint("18446744073709551615") - (nth(2, ins) * {
+                match nth(3, ins) {
+                    0 => {
+                        1
+                    }
+                    1 => {
+                        65536
+                    }
+                    2 => {
+                        4294967296
+                    }
+                    _ => {
+                        281474976710656
+                    }
+                }
+            }))
+        } else if (al_eq(op, sym("movk")) &&
+            (nth(1, ins) == 17) &&
+            (!cur.is_none()) &&
+            numberp(nth(2, ins)) &&
+            (!(f64p(nth(2, ins)))) &&
+            numberp(nth(3, ins)) &&
+            (!(f64p(nth(3, ins))))) {
+            let s = {
+                match nth(3, ins) {
+                    0 => {
+                        1
+                    }
+                    1 => {
+                        65536
+                    }
+                    2 => {
+                        4294967296
+                    }
+                    _ => {
+                        281474976710656
+                    }
+                }
+            };
+            let old_lane = al_mod(al_div((cur - al_mod(cur, s)), s), 65536);
+            ((cur - (old_lane * s)) + (nth(2, ins) * s))
+        } else if (al_eq(op, sym("orr-bm")) && (nth(1, ins) == 17) && (nth(2, ins) == 31)) {
+            xa_be_a64_chk_decode_bm(1, nth(3, ins), nth(4, ins))
+        } else if (al_eq(op, sym("orr-bm0")) && (nth(1, ins) == 17) && (nth(2, ins) == 31)) {
+            xa_be_a64_chk_decode_bm(0, nth(3, ins), nth(4, ins))
+        } else {
+            None
+        }
+    }
+}
+
+/// Match the tail of a frame-sized AArch64 entry stack guard (`adds-r 16 16 17; bcond "cs" "rt_sb_stack_err";
+/// cmp-sp 31 16; bcond "ls" "rt_sb_stack_err"; (lbl lok)`) with `x17 >= max(4097, min-frame)`.
+pub fn xa_be_a64_chk_guard_tail_p(xs: Val, fuel: Val, lok: Val, min_frame: Val, cur_x17: Val) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else if (pairp(tail(xs)) &&
+        pairp(tail(tail(xs))) &&
+        pairp(tail(tail(tail(xs)))) &&
+        pairp(tail(tail(tail(tail(xs))))) &&
+        (head(xs) == vec![sym("adds-r"), 16, 16, 17]) &&
+        (nth(1, xs) == vec![sym("bcond"), "cs", "rt_sb_stack_err"]) &&
+        (nth(2, xs) == vec![sym("cmp-sp"), 31, 16]) &&
+        (nth(3, xs) == vec![sym("bcond"), "ls", "rt_sb_stack_err"]) &&
+        (nth(4, xs) == vec![sym("lbl"), lok]) &&
+        (!cur_x17.is_none()) &&
+        (cur_x17 > 4096) &&
+        (cur_x17 >= min_frame)) {
+        true
+    } else {
+        let nx17 = xa_be_a64_chk_update_x17(head(xs), cur_x17);
+        if nx17.is_none() {
+            None
+        } else {
+            xa_be_a64_chk_guard_tail_p(tail(xs), al_wrap((fuel - 1)), lok, min_frame, nx17)
+        }
+    }
+}
+
+/// Check whether `xs` begins with a valid `[x28 + 504]` stack guard covering `min-frame` bytes (fast 3-inst guard
+/// only for frames <= 4096 B; frame-sized guard with verified size and matching skip target otherwise).
+pub fn xa_be_a64_chk_guard_at_p(xs: Val, min_frame: Val) -> Val {
+    if pairp(xs) {
+        if pairp(tail(xs)) {
+            if pairp(tail(tail(xs))) {
+                if (head(xs) == vec![sym("ldr-x"), 16, 28, 504]) {
+                    if ((min_frame <= 4096) &&
+                            (nth(1, xs) == vec![sym("cmp-sp"), 31, 16]) &&
+                            (nth(2, xs) == vec![sym("bcond"), "ls", "rt_sb_stack_err"])) {
+                        true
+                    } else {
+                        if pairp(nth(1, xs)) {
+                            if al_eq(head(nth(1, xs)), sym("cbz")) {
+                                if (nth(1, nth(1, xs)) == 16) {
+                                    xa_be_a64_chk_guard_tail_p(tail(tail(xs)), 5, nth(2, nth(1, xs)), min_frame, None)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Single-pass IR scanner verifying instruction legality, `[x28+504]` stack guard, `stp`/`mov x29, sp` order,
 /// counted `[x29-8]` header value, negative-fp accesses, and local label definitions/references.
-pub fn xa_be_a64_chk_scan_loop(xs: Val, idx: Val, has_guard: Val, has_stp: Val, has_movfp: Val, x16_val: Val, n_hdr: Val, uses_neg_fp: Val, defined_lbls: Val, ref_lbls: Val, errs: Val) -> Val {
+pub fn xa_be_a64_chk_scan_loop(xs: Val, idx: Val, has_guard: Val, has_stp: Val, has_movfp: Val, x16_val: Val, n_hdr: Val, uses_neg_fp: Val, defined_lbls: Val, ref_lbls: Val, errs: Val, min_frame: Val) -> Val {
     if xs.is_none() {
         vec![has_guard, has_stp, has_movfp, n_hdr, defined_lbls, ref_lbls, errs, uses_neg_fp]
     } else {
         let ins = head(xs);
         let op = (if pairp(ins) { head(ins) } else { None });
         let e1 = xa_be_a64_chk_one_inst(ins, idx, errs);
-        let hg1 = if al_truthy(has_guard) {
-            has_guard
-        } else {
-            (
-                pairp(tail(xs)) &&
-                (
-                    pairp(tail(tail(xs))) &&
-                    (
-                        (ins == vec![sym("ldr-x"), 16, 28, 504]) &&
-                        (
-                            (head(tail(xs)) == vec![sym("cmp-sp"), 31, 16]) &&
-                            (head(tail(tail(xs))) == vec![sym("bcond"), "ls", "rt_sb_stack_err"])
-                        )
-                    )
-                )
-            )
-        };
+        let hg1 = (if al_truthy(has_guard) { has_guard } else { xa_be_a64_chk_guard_at_p(xs, min_frame) });
         let hstp = (if al_truthy(has_stp) { has_stp } else { (ins == vec![sym("stp-pre"), 29, 30, 31, -2]) });
         let hmfp = if al_truthy(has_movfp) {
             has_movfp
@@ -21034,7 +21246,7 @@ pub fn xa_be_a64_chk_scan_loop(xs: Val, idx: Val, has_guard: Val, has_stp: Val, 
             numberp(x16_val)) { x16_val } else { None }) }) }) }) });
         let dl1 = (if al_eq(op, sym("lbl")) { map_put(defined_lbls, nth(1, ins), true) } else { defined_lbls });
         let rl1 = (if (al_eq(op, sym("b")) || al_eq(op, sym("bl"))) { cons(nth(1, ins), ref_lbls) } else { (if (al_eq(op, sym("bcond")) || al_eq(op, sym("cbz")) || al_eq(op, sym("cbnz"))) { cons(nth(2, ins), ref_lbls) } else { (if (al_eq(op, sym("tbz")) || al_eq(op, sym("tbnz"))) { cons(nth(3, ins), ref_lbls) } else { ref_lbls }) }) });
-        xa_be_a64_chk_scan_loop(tail(xs), al_wrap((idx + 1)), hg1, hstp, hmfp, nx16, n1, unfp, dl1, rl1, e1)
+        xa_be_a64_chk_scan_loop(tail(xs), al_wrap((idx + 1)), hg1, hstp, hmfp, nx16, n1, unfp, dl1, rl1, e1, min_frame)
     }
 }
 
@@ -21056,14 +21268,14 @@ pub fn xa_be_a64_chk_local_refs(refs: Val, defined_lbls: Val, errs: Val) -> Val 
     }
 }
 
-/// Run post-emission structural verification on a compiled AArch64 IR function.
-pub fn xa_be_a64_check_ir_opts(a64_ir_list: Val, counted_p: Val, n_gc_slots: Val, noguard_p: Val) -> Val {
+/// Run post-emission structural verification on a compiled AArch64 IR function with an explicit minimum guard size.
+pub fn xa_be_a64_check_ir_full(a64_ir_list: Val, counted_p: Val, n_gc_slots: Val, noguard_p: Val, min_frame: Val) -> Val {
     if (a64_ir_list.is_none() ||
         (!pairp(head(a64_ir_list))) ||
         (!(al_eq(head(head(a64_ir_list)), sym("lbl"))))) {
         cons(None, vec!["a64-ir-list must start with (lbl fn-lbl)"])
     } else {
-        let sr = xa_be_a64_chk_scan_loop(a64_ir_list, 0, None, None, None, None, None, None, HashMap::new(), None, None);
+        let sr = xa_be_a64_chk_scan_loop(a64_ir_list, 0, None, None, None, None, None, None, HashMap::new(), None, None, min_frame);
         let has_guard = nth(0, sr);
         let has_stp = nth(1, sr);
         let has_movfp = nth(2, sr);
@@ -21091,6 +21303,11 @@ pub fn xa_be_a64_check_ir_opts(a64_ir_list: Val, counted_p: Val, n_gc_slots: Val
         let final_errs = reverse(e3);
         cons(final_errs.is_none(), final_errs)
     }
+}
+
+/// Run post-emission structural verification on a compiled AArch64 IR function.
+pub fn xa_be_a64_check_ir_opts(a64_ir_list: Val, counted_p: Val, n_gc_slots: Val, noguard_p: Val) -> Val {
+    xa_be_a64_check_ir_full(a64_ir_list, counted_p, n_gc_slots, noguard_p, 0)
 }
 
 /// Run post-emission AArch64 IR verification with stack-guard checking enabled.
@@ -25428,8 +25645,9 @@ pub fn xa_be_a64_compile_fn_with_tgt_sv(air_l_fn: Val, fn_lbl_map: Val, data_map
         let n_vregs = xa_air_ra_mfn_vregs(mfn).len();
         let n_gc_slots = xa_be_a64_fr_n_tot(fr);
         let tot_bytes = xa_be_a64_fr_tot_below(fr);
+        let min_guard = (if al_truthy(xa_be_a64_fr_frameless_p(fr)) { 0 } else { al_wrap((tot_bytes + 16)) });
         let chk = if al_truthy(check_p) {
-            xa_be_a64_check_ir_opts(ir_list, xa_be_a64_fr_counted_p(fr), n_gc_slots, noguard_p)
+            xa_be_a64_check_ir_full(ir_list, xa_be_a64_fr_counted_p(fr), n_gc_slots, noguard_p, min_guard)
         } else {
             cons(true, None)
         };
@@ -28751,6 +28969,13 @@ pub fn xa_be_a64_tramp_sb_ir() -> Val {
         vec![sym("add-i12"), 11, 28, 15],
         vec![sym("add-i"), 11, 11, 1952],
         vec![sym("cmp-r"), 10, 11],
+        vec![sym("bcond"), "ne", ".La_jit_cb_nj"],
+        vec![sym("add-i12"), 10, 28, 16],
+        vec![sym("add-i"), 10, 10, 1088],
+        vec![sym("b"), ".La_jit_cb_push"],
+        vec![sym("lbl"), ".La_jit_cb_nj"],
+        vec![sym("add-i12"), 11, 28, 17],
+        vec![sym("cmp-r"), 10, 11],
         vec![sym("bcond"), "cs", "rt_err_catch_depth"],
         vec![sym("b"), ".La_jit_cb_push"],
         vec![sym("lbl"), ".La_jit_cb_zero"],
@@ -28918,6 +29143,10 @@ pub fn xa_be_a64_tramp_sb_ir() -> Val {
         vec![sym("stur-x"), 0, 29, -56],
         vec![sym("b"), ".La_jit_mkvec"],
         vec![sym("lbl"), "rt_sb_catch_a64"],
+        vec![sym("ldur-x"), 19, 29, -16],
+        vec![sym("ldur-x"), 20, 29, -24],
+        vec![sym("ldur-x"), 21, 29, -32],
+        vec![sym("ldur-x"), 22, 29, -40],
         vec![sym("stur-x"), 0, 29, -48],
         vec![sym("ldr-x"), 16, 31, 24],
         vec![sym("cmp-i"), 16, 2],
@@ -29317,13 +29546,14 @@ pub fn xa_be_a64_init_program_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top
     };
     let st0 = vec![None, None, cmod1];
     let st0a = xa_be_a64_emit(vec![sym("lbl"), initlbl], st0);
-    let st0b = if al_truthy(sb_p) {
+    let st0b = if (al_truthy(sb_p) || allowskip.is_none()) {
         {
-            let __th_1 = st0a;
-            let __th_2 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 28, 504], __th_1);
-            let __th_3 = xa_be_a64_emit(vec![sym("cmp-sp"), 31, 16], __th_2);
-            let __th_4 = xa_be_a64_emit(vec![sym("bcond"), "ls", "rt_sb_stack_err"], __th_3);
-            xa_be_a64_emit_sb_fuel(__th_4)
+            let st_g = xa_be_a64_emit_stack_guard(al_wrap((tot_below + 16)), st0a);
+            if al_truthy(sb_p) {
+                xa_be_a64_emit_sb_fuel(st_g)
+            } else {
+                st_g
+            }
         }
     } else {
         st0a
@@ -29341,7 +29571,7 @@ pub fn xa_be_a64_init_program_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top
     let st2 = vec![
         xa_rev_prepend(reverse(quocode_rev), xa_rev_prepend(reverse(symbig_rev), nth(0, st1))),
         None,
-        cmod1
+        nth(2, st1)
     ];
     let split_xao = if al_truthy(allowskip) {
         (sb_p.is_none() && (!(initlbl == "xa_init_program")))
@@ -29416,7 +29646,7 @@ pub fn xa_be_a64_init_program_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top
             xa_be_a64_emit(vec![sym("ret")], __th_3)
         }
     };
-    cons(cmod1, reverse(nth(0, st4)))
+    cons(nth(2, st4), reverse(nth(0, st4)))
 }
 
 /// Synthesize the standard `xa_init_program` initializer with sandbox-worker top-level skip enabled.
@@ -33357,6 +33587,37 @@ pub fn xa_be_a64_r6_codegen_selftest() -> Val {
     }
 }
 
+/// Scan instructions after an AArch64 unwind landing pad to confirm `x19..x22` are reloaded from
+/// `[x29, -16..-40]` before the first `bl` call.
+pub fn xa_be_a64_pad_reloads_roots_scan(xs: Val, mask: Val) -> Val {
+    if xs.is_none() {
+        (mask == 15)
+    } else if al_eq(head(head(xs)), sym("bl")) {
+        (mask == 15)
+    } else if (head(xs) == vec![sym("ldur-x"), 19, 29, -16]) {
+        xa_be_a64_pad_reloads_roots_scan(tail(xs), (mask | 1))
+    } else if (head(xs) == vec![sym("ldur-x"), 20, 29, -24]) {
+        xa_be_a64_pad_reloads_roots_scan(tail(xs), (mask | 2))
+    } else if (head(xs) == vec![sym("ldur-x"), 21, 29, -32]) {
+        xa_be_a64_pad_reloads_roots_scan(tail(xs), (mask | 4))
+    } else if (head(xs) == vec![sym("ldur-x"), 22, 29, -40]) {
+        xa_be_a64_pad_reloads_roots_scan(tail(xs), (mask | 8))
+    } else {
+        xa_be_a64_pad_reloads_roots_scan(tail(xs), mask)
+    }
+}
+
+/// Locate unwind landing pad `lbl` in trampoline IR and verify `x19..x22` reload before any `bl`.
+pub fn xa_be_a64_pad_reloads_roots_p(ir: Val, lbl: Val) -> Val {
+    if ir.is_none() {
+        None
+    } else if (head(ir) == vec![sym("lbl"), lbl]) {
+        xa_be_a64_pad_reloads_roots_scan(tail(ir), 0)
+    } else {
+        xa_be_a64_pad_reloads_roots_p(tail(ir), lbl)
+    }
+}
+
 /// Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 /// full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 pub fn xa_be_a64_selftest() -> Val {
@@ -34964,9 +35225,115 @@ pub fn xa_be_a64_selftest() -> Val {
         vec![sym("csel"), 2, 1, 0, "eq"],
         vec![sym("lbl"), 10]
     ]);
+    let bigf_pr = xa_air_parse_str("(air-module bigf_mod (attrs privileged)\n                       (func bigf_alloca ((x i64)) -> (i64)\n                         (attrs (effects read write) (caps))\n                         (block entry ((x i64))\n                           (= (buf ptr) (l.alloca (i 8192)))\n                           (l.store (type i64) buf (i 0) x)\n                           (= (v i64) (l.load (type i64) buf (i 0)))\n                           (ret v))))");
+    let bigf_mod = if al_truthy(head(bigf_pr)) {
+        tail(bigf_pr)
+    } else {
+        panic!("{}", concat("a64 bigf parse: ", tail(bigf_pr)))
+    };
+    let bigf_fmap = map_put(HashMap::new(), "bigf_alloca", vec!["xfn_bigf_alloca", "xclo_bigf_alloca", 1]);
+    let bigf_cr = xa_be_a64_compile_mod_opts(bigf_mod, bigf_fmap, cmod0, None, true);
+    let bigf_ir = (if al_truthy(xa_air_err_p(bigf_cr)) { None } else { nth(0, nth(0, tail(bigf_cr))) });
+    let try_tr_ir = xa_be_a64_tramp_try_ir();
+    let bad_sg_fast = xa_be_a64_check_ir_full(vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("ldr-x"), 16, 28, 504],
+        vec![sym("cmp-sp"), 31, 16],
+        vec![sym("bcond"), "ls", "rt_sb_stack_err"],
+        vec![sym("ret")]
+    ], None, 0, None, 8208);
+    let bad_sg_small = xa_be_a64_check_ir_full(vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("ldr-x"), 16, 28, 504],
+        vec![sym("cbz"), 16, ".Lsg_0"],
+        vec![sym("movz"), 17, 4112, 0],
+        vec![sym("adds-r"), 16, 16, 17],
+        vec![sym("bcond"), "cs", "rt_sb_stack_err"],
+        vec![sym("cmp-sp"), 31, 16],
+        vec![sym("bcond"), "ls", "rt_sb_stack_err"],
+        vec![sym("lbl"), ".Lsg_0"],
+        vec![sym("ret")]
+    ], None, 0, None, 8208);
+    let bad_sg_skip = xa_be_a64_check_ir_full(vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("ldr-x"), 16, 28, 504],
+        vec![sym("cbz"), 16, ".Lwrong"],
+        vec![sym("movz"), 17, 8208, 0],
+        vec![sym("adds-r"), 16, 16, 17],
+        vec![sym("bcond"), "cs", "rt_sb_stack_err"],
+        vec![sym("cmp-sp"), 31, 16],
+        vec![sym("bcond"), "ls", "rt_sb_stack_err"],
+        vec![sym("lbl"), ".Lsg_0"],
+        vec![sym("ret")]
+    ], None, 0, None, 8208);
+    let ok_sg_big = xa_be_a64_check_ir_full(vec![
+        vec![sym("lbl"), "f"],
+        vec![sym("ldr-x"), 16, 28, 504],
+        vec![sym("cbz"), 16, ".Lsg_0"],
+        vec![sym("movz"), 17, 8208, 0],
+        vec![sym("adds-r"), 16, 16, 17],
+        vec![sym("bcond"), "cs", "rt_sb_stack_err"],
+        vec![sym("cmp-sp"), 31, 16],
+        vec![sym("bcond"), "ls", "rt_sb_stack_err"],
+        vec![sym("lbl"), ".Lsg_0"],
+        vec![sym("ret")]
+    ], None, 0, None, 8208);
+    let r15_ok = if al_truthy(xa_be_a64_pad_reloads_roots_p(try_tr_ir, "rt_try_catch")) {
+        if al_truthy(xa_be_a64_pad_reloads_roots_p(sb_tr_ir, "rt_sb_catch_a64")) {
+            if al_truthy(xa_be_a64_ir_has_exact_op_p(sb_tr_ir, vec![sym("add-i12"), 10, 28, 16])) {
+                if al_truthy(xa_be_a64_ir_has_exact_op_p(sb_tr_ir, vec![sym("add-i"), 10, 10, 1088])) {
+                    if al_truthy(xa_be_a64_ir_has_exact_op_p(sb_tr_ir, vec![sym("add-i12"), 11, 28, 17])) {
+                        if (!al_truthy(xa_air_err_p(bigf_cr))) {
+                            if al_truthy(xa_be_a64_ir_has_exact_op_p(bigf_ir, vec![sym("adds-r"), 16, 16, 17])) {
+                                if al_truthy(xa_be_a64_ir_has_exact_op_p(bigf_ir, vec![sym("bcond"), "cs", "rt_sb_stack_err"])) {
+                                    if al_truthy(xa_be_a64_ir_has_exact_op_p(bigf_ir, vec![sym("cmp-sp"), 31, 16])) {
+                                        if al_truthy(xa_be_a64_ir_has_exact_op_p(bigf_ir, vec![sym("bcond"), "ls", "rt_sb_stack_err"])) {
+                                            if head(bad_sg_fast).is_none() {
+                                                if head(bad_sg_small).is_none() {
+                                                    (if head(bad_sg_skip).is_none() { head(ok_sg_big) } else { None })
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let adv_ok = if (!al_truthy(xa_air_err_p(bj_cr))) {
         if al_truthy(xa_be_a64_ir_has_op_p(bj_ir, sym("cset"))) {
-            xa_be_a64_ir_has_exact_op_p(fl_peep, vec![sym("cmp-i"), 0, 0])
+            if al_truthy(xa_be_a64_ir_has_exact_op_p(fl_peep, vec![sym("cmp-i"), 0, 0])) {
+                r15_ok
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -35012,6 +35379,8 @@ pub fn xa_be_a64_selftest() -> Val {
         r4_ok,
         sym("r5"),
         r5_ok,
+        sym("r15"),
+        r15_ok,
         sym("wcbz"),
         w_cbz,
         sym("wcbnz"),

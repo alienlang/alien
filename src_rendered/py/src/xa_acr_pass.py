@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 72 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 90 fns, 0 structs | 6 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -43,66 +43,156 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 def xa_acr_p_starts_with_p(s, pfx):
     return (string_eq_at(s, 0, pfx) if stringp(s) else None)
 
-# Compare a hook suffix at its exact byte offset without copying part of the name.
+# Index of the last "/" in nm at or before byte i, or -1 when nm has no module qualifier there.
 # local
-def xa_acr_p_ends_with_p(s, sfx):
+def xa_acr_p_last_slash(nm, i):
+    if (i < 0):
+        return -1
+    elif al_num_eq(al_at(nm, i), 47):
+        return i
+    else:
+        return xa_acr_p_last_slash(nm, al_wrap((i - 1)))
+
+# Base name of a possibly module-qualified AIR function name: the part after its last "/"
+# (`acr_net/__acr_rt_tcp_listen` -> `__acr_rt_tcp_listen`).
+# local
+def xa_acr_p_base_name(nm):
+    i = xa_acr_p_last_slash(nm, al_wrap((al_len(nm) - 1)))
+    if (i < 0):
+        return nm
+    else:
+        return al_sub(nm, al_wrap((i + 1)), al_len(nm))
+
+# Map a hook stub name to its (rt_acr_* routine, capability, exact arity) triple, or nil. Only a base name
+# that is exactly `__acr_rt_<hook>` (optionally module-qualified) is a hook: `my__acr_rt_tcp_close` and the
+# retired raw-i64 `__acr_rt_epoll_wait_fd` stay ordinary functions. The capability is the one the trusted stubs
+# declare (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io) and the arity is the rt_acr_* routine's.
+# Every routine here takes and returns tagged vals only.
+# local
+def xa_acr_p_hook_info(nm):
+    if (not stringp(nm)):
+        return None
+    else:
+        b = xa_acr_p_base_name(nm)
+        if al_equal(b, "__acr_rt_link"):
+            return ["rt_acr_link", "actors", 1]
+        elif al_equal(b, "__acr_rt_unlink"):
+            return ["rt_acr_unlink", "actors", 1]
+        elif al_equal(b, "__acr_rt_trap_exit"):
+            return ["rt_acr_trap_exit", "actors", 1]
+        elif al_equal(b, "__acr_rt_exit_signal"):
+            return ["rt_acr_exit_signal", "actors", 2]
+        elif al_equal(b, "__acr_rt_demonitor"):
+            return ["rt_acr_demonitor", "actors", 1]
+        elif al_equal(b, "__acr_rt_tcp_listen"):
+            return ["rt_acr_tcp_listen", "io", 1]
+        elif al_equal(b, "__acr_rt_tcp_accept"):
+            return ["rt_acr_tcp_accept", "io", 2]
+        elif al_equal(b, "__acr_rt_tcp_connect"):
+            return ["rt_acr_tcp_connect", "io", 3]
+        elif al_equal(b, "__acr_rt_tcp_read"):
+            return ["rt_acr_tcp_read", "io", 3]
+        elif al_equal(b, "__acr_rt_tcp_write"):
+            return ["rt_acr_tcp_write", "io", 3]
+        elif al_equal(b, "__acr_rt_tcp_close"):
+            return ["rt_acr_tcp_close", "io", 1]
+        elif al_equal(b, "__acr_rt_tcp6_listen"):
+            return ["rt_acr_tcp6_listen", "io", 1]
+        elif al_equal(b, "__acr_rt_tcp6_connect"):
+            return ["rt_acr_tcp6_connect", "io", 3]
+        elif al_equal(b, "__acr_rt_udp_bind"):
+            return ["rt_acr_udp_bind", "io", 2]
+        elif al_equal(b, "__acr_rt_udp_send_to"):
+            return ["rt_acr_udp_send_to", "io", 5]
+        elif al_equal(b, "__acr_rt_udp_recv_from"):
+            return ["rt_acr_udp_recv_from", "io", 3]
+        elif al_equal(b, "__acr_rt_udp_close"):
+            return ["rt_acr_udp_close", "io", 1]
+        else:
+            return None
+
+# Map a direct call/tailcall target to the hook triple of a stub that xa-acr-p-fn-name-set approved, or nil
+# for an ordinary function (user-fns maps ordinary functions to t and approved stubs to their triple).
+# local
+def xa_acr_p_rewrite_link_hook(nm, user_fns):
+    if stringp(nm):
+        v = xa_sb_get_val(nm, user_fns)
+        if pairp(v):
+            return v
+        else:
+            return None
+    else:
+        return None
+
+# Return t iff AIR type ty (a string or symbol) is the tagged `val` representation.
+# local
+def xa_acr_p_val_type_p(ty):
+    return (al_bool((not (ty is None))) and al_equal(str(ty), "val"))
+
+# Return t iff every parameter entry in params is AIR type `val` (no raw i64/f64/ptr representation).
+# local
+def xa_acr_p_all_val_params_p(params):
+    if (params is None):
+        return True
+    elif (not pairp(params)):
+        return None
+    elif al_truthy(xa_acr_p_val_type_p(xa_air_v_param_type(head(params)))):
+        return xa_acr_p_all_val_params_p(tail(params))
+    else:
+        return None
+
+# Return t iff every call-site operand in ops is a `val` SSA value or a nil/t/symbol/string immediate; raw
+# i64/f64 immediates and imm-data words fail, since a hook's rt_acr_* routine reads tagged words only.
+# local
+def xa_acr_p_all_val_ops_p(ops, valtbl):
+    if (ops is None):
+        return True
+    elif (not pairp(ops)):
+        return None
+    elif ((not al_eq(xa_air_v_op_tag(head(ops)), sym("imm-data"))) and
+        al_truthy(xa_acr_p_val_type_p(xa_air_v_op_type(head(ops), valtbl)))):
+        return xa_acr_p_all_val_ops_p(tail(ops), valtbl)
+    else:
+        return None
+
+# Return t iff an instruction's destination list is empty or one `val`, the only shapes a val-returning
+# rt_acr_* routine can fill.
+# local
+def xa_acr_p_val_dsts_p(dsts):
     return (
-        (
-            lambda off:
-                (string_eq_at(s, off, sfx) if (off >= 0) else None)
-        )(al_wrap((al_len(s) - al_len(sfx))))
-        if stringp(s)
-        else None
+        True
+        if (dsts is None)
+        else (
+            (xa_acr_p_val_type_p(xa_air_v_dst_type(head(dsts))) if (tail(dsts) is None) else None)
+            if pairp(dsts)
+            else None
+        )
     )
 
-# Look for the reserved hook marker before consulting the exact tagged-entry allowlist.
+# Return t iff a function return list rets is exactly one `val`.
 # local
-def xa_acr_p_rewrite_link_hook(nm):
-    if (stringp(nm) and (string_find(nm, "__acr_rt_", 0) >= 0)):
-        return xa_acr_p_rewrite_link_hook_allowlist(nm)
-    else:
-        return None
+def xa_acr_p_val_rets_p(rets):
+    return ((xa_acr_p_val_type_p(head(rets)) if (tail(rets) is None) else None) if pairp(rets) else None)
 
-# Map a direct call/tailcall to a __acr_rt_* supervision/tcp/udp hook stub to rt_acr_*, or nil.
-# Only targets with the tagged ABI are allowed; raw-i64 routines are never reachable here.
+# Fail closed unless a direct call/tailcall of hook hk passes exactly hk's arity of `val` operands and (for
+# a call) binds at most one `val` (for a tailcall dsts-ok-p says the caller returns one `val`), so the
+# rt_acr_* routine never reads an unset argument register or returns into the wrong register class.
 # local
-def xa_acr_p_rewrite_link_hook_allowlist(nm):
-    if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_link")):
-        return "rt_acr_link"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_unlink")):
-        return "rt_acr_unlink"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_trap_exit")):
-        return "rt_acr_trap_exit"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_exit_signal")):
-        return "rt_acr_exit_signal"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_demonitor")):
-        return "rt_acr_demonitor"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_listen")):
-        return "rt_acr_tcp_listen"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_accept")):
-        return "rt_acr_tcp_accept"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_connect")):
-        return "rt_acr_tcp_connect"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_read")):
-        return "rt_acr_tcp_read"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_write")):
-        return "rt_acr_tcp_write"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_close")):
-        return "rt_acr_tcp_close"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp6_listen")):
-        return "rt_acr_tcp6_listen"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp6_connect")):
-        return "rt_acr_tcp6_connect"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_udp_bind")):
-        return "rt_acr_udp_bind"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_udp_send_to")):
-        return "rt_acr_udp_send_to"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_udp_recv_from")):
-        return "rt_acr_udp_recv_from"
-    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_udp_close")):
-        return "rt_acr_udp_close"
+def xa_acr_p_check_hook_site(hk, tgt, ops, dsts_ok_p, valtbl, fn_name, opstr):
+    if (not al_num_eq(xa_list_len(ops), nth(2, hk))):
+        raise RuntimeError(("acr-pass: hook stub " + tgt + " called with " + str(xa_list_len(ops)) + " argument(s) in " + fn_name + " (" + opstr + "), expected " + str(nth(2, hk))))
+    elif (not al_truthy(xa_acr_p_all_val_ops_p(ops, valtbl))):
+        raise RuntimeError(("acr-pass: hook stub " + tgt + " called with a non-val argument in " + fn_name + " (" + opstr + ")"))
+    elif (not al_truthy(dsts_ok_p)):
+        raise RuntimeError(("acr-pass: hook stub " + tgt + " result is not a single val in " + fn_name + " (" + opstr + ")"))
     else:
-        return None
+        return True
+
+# Prefix the hook capability attribute (cap <c>) to a rewritten call.rt/tailcall.rt attribute list, so the
+# final AIR verification still requires the caller to hold the capability the replaced stub call needed.
+# local
+def xa_acr_p_hook_attrs(attrs, hk):
+    return cons(["cap", nth(1, hk)], attrs)
 
 # Strip the internal __xa_b_ builtin-alias prefix when present.
 # local
@@ -635,13 +725,66 @@ def xa_acr_p_filter_bclo_refs(refs, acc):
         else:
             return xa_acr_p_filter_bclo_refs(tail(refs), cons(r, acc))
 
-# Build a membership map of all user-defined AIR-L function names in lmod.
+# Return t iff AIR function fn declares capability cap (its caps mask, which lowering takes from the
+# source effect tags of every non-entry function, holds the capability's bit).
+# local
+def xa_acr_p_fn_declares_cap_p(fn, cap):
+    c = xa_air_fn_caps(fn)
+    b = xa_air_cap_bit(cap)
+    return ((xa_air_cap_allowed_p(b, c) if (b > 0) else None) if numberp(c) else None)
+
+# Return t iff a function attribute list attrs carries var-results (the function returns a variable number of values).
+# local
+def xa_acr_p_var_results_p(attrs):
+    if (attrs is None):
+        return None
+    elif (not pairp(attrs)):
+        return None
+    elif al_equal(str(head(attrs)), "var-results"):
+        return True
+    else:
+        return xa_acr_p_var_results_p(tail(attrs))
+
+# Fail closed unless hook stub fn (hook triple hk) declares hk's capability, takes exactly hk's arity of
+# `val` parameters and returns one `val`. The stock effect checker then has required that capability of
+# every direct caller, and a wrong-arity or unboxed f64 stub can no longer hand the rt_acr_* routine an
+# unset or wrong-class argument register (or read its result from the wrong register class).
+# local
+def xa_acr_p_check_hook_stub(fn, hk):
+    nm = xa_air_fn_name(fn)
+    params = xa_air_fn_params(fn)
+    if (not al_truthy(xa_acr_p_fn_declares_cap_p(fn, nth(1, hk)))):
+        raise RuntimeError(xa_cat4("acr-pass: hook stub ", nm, " must declare !", nth(1, hk)))
+    elif (not al_num_eq(xa_list_len(params), nth(2, hk))):
+        raise RuntimeError(("acr-pass: hook stub " + nm + " takes " + str(xa_list_len(params)) + " parameter(s), expected " + str(nth(2, hk))))
+    elif (not al_truthy(xa_acr_p_all_val_params_p(params))):
+        raise RuntimeError(xa_cat3(
+    "acr-pass: hook stub ",
+    nm,
+    " must take only val parameters (no raw i64/f64 representation)"
+))
+    elif ((not al_truthy(xa_acr_p_val_rets_p(xa_air_fn_rets(fn)))) or
+        al_truthy(xa_acr_p_var_results_p(xa_air_fn_attrs(fn)))):
+        raise RuntimeError(xa_cat3("acr-pass: hook stub ", nm, " must return a single val (no raw i64/f64 representation)"))
+    else:
+        return True
+
+# Build a membership map of all user-defined AIR-L function names in lmod. A function whose base name is a
+# supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity) triple once
+# xa-acr-p-check-hook-stub approves it (a malformed stub fails closed); every other function maps to t.
 # local
 def xa_acr_p_fn_name_set(fns, acc):
     if (fns is None):
         return acc
     else:
-        return xa_acr_p_fn_name_set(tail(fns), xa_sb_put(xa_air_fn_name(head(fns)), True, acc))
+        fn = head(fns)
+        nm = xa_air_fn_name(fn)
+        hk = xa_acr_p_hook_info(nm)
+        if (hk is None):
+            return xa_acr_p_fn_name_set(tail(fns), xa_sb_put(nm, True, acc))
+        else:
+            _ok = xa_acr_p_check_hook_stub(fn, hk)
+            return xa_acr_p_fn_name_set(tail(fns), xa_sb_put(nm, hk, acc))
 
 # Audit every operand in an instruction or terminator for forbidden rt_b_* / rt_clo_* imm-sym refs.
 # local
@@ -666,9 +809,10 @@ def xa_acr_p_audit_ops_stk(stk, fn_name, opstr):
         else:
             return xa_acr_p_audit_ops_stk(rest, fn_name, opstr)
 
-# Audit and rewrite one AIR-L instruction; returns (cons new-inst delta-rewrites).
+# Audit and rewrite one AIR-L instruction of a function whose SSA value table is valtbl; returns
+# (cons new-inst delta-rewrites).
 # local
-def xa_acr_p_rw_inst(ins, fn_name, user_fns):
+def xa_acr_p_rw_inst(ins, fn_name, user_fns, valtbl):
     op = xa_air_inst_op(ins)
     opstr = str(op)
     args = xa_air_inst_args(ins)
@@ -696,18 +840,19 @@ def xa_acr_p_rw_inst(ins, fn_name, user_fns):
     elif (al_equal(opstr, "call") or al_equal(opstr, "call.u")):
         tgt = xa_air_v_callee_name(args)
         xa_acr_p_audit_ops_stk((tail(args) if pairp(args) else None), fn_name, opstr)
-        rw = xa_acr_p_rewrite_link_hook(tgt)
-        if (rw is None):
+        hk = xa_acr_p_rewrite_link_hook(tgt, user_fns)
+        if (hk is None):
             return cons(ins, 0)
         else:
+            _ok = xa_acr_p_check_hook_site(hk, tgt, (tail(args) if pairp(args) else None), xa_acr_p_val_dsts_p(xa_air_inst_dsts(ins)), valtbl, fn_name, opstr)
             return cons(
                 xa_air_mk_inst(
                     xa_air_inst_dsts(ins),
                     "call.rt",
-                    cons([sym("imm-sym"), rw], tail(args)),
+                    cons([sym("imm-sym"), nth(0, hk)], tail(args)),
                     xa_air_inst_facts(ins),
                     xa_air_inst_src(ins),
-                    xa_air_inst_attrs(ins)
+                    xa_acr_p_hook_attrs(xa_air_inst_attrs(ins), hk)
                 ),
                 1
             )
@@ -715,6 +860,8 @@ def xa_acr_p_rw_inst(ins, fn_name, user_fns):
         tgt = xa_air_v_callee_name(args)
         if al_truthy(xa_acr_p_forbidden_hclo_p(tgt, user_fns)):
             raise RuntimeError(xa_cat4("acr-pass: unsupported closure target in ", fn_name, ": ", tgt))
+        elif (not (xa_acr_p_rewrite_link_hook(tgt, user_fns) is None)):
+            raise RuntimeError(xa_cat4("acr-pass: hook stub used as a first-class value in ", fn_name, ": ", tgt))
         else:
             prefixed_p = xa_acr_p_starts_with_p(tgt, "__xa_b_")
             shadowed_p = (xa_sb_has_p(tgt, user_fns) if (not al_truthy(prefixed_p)) else None)
@@ -738,6 +885,8 @@ def xa_acr_p_rw_inst(ins, fn_name, user_fns):
         tgt = (str(xa_air_v_op_arg1(head(args))) if pairp(args) else "")
         if al_truthy(xa_acr_p_forbidden_sym_p(tgt)):
             raise RuntimeError(xa_cat4("acr-pass: unsupported l.sym.addr target in ", fn_name, ": ", tgt))
+        elif (not (xa_acr_p_rewrite_link_hook(tgt, user_fns) is None)):
+            raise RuntimeError(xa_cat4("acr-pass: hook stub used as a first-class value in ", fn_name, ": ", tgt))
         else:
             xa_acr_p_audit_ops_stk(args, fn_name, opstr)
             return cons(ins, 0)
@@ -745,9 +894,10 @@ def xa_acr_p_rw_inst(ins, fn_name, user_fns):
         xa_acr_p_audit_ops_stk(args, fn_name, opstr)
         return cons(ins, 0)
 
-# Audit and rewrite one AIR-L terminator; returns (cons new-term delta-rewrites).
+# Audit and rewrite one AIR-L terminator of a function with SSA value table valtbl and return list rets;
+# returns (cons new-term delta-rewrites).
 # local
-def xa_acr_p_rw_term(term, fn_name):
+def xa_acr_p_rw_term(term, fn_name, user_fns, valtbl, rets):
     if (term is None):
         return cons(None, 0)
     else:
@@ -776,16 +926,17 @@ def xa_acr_p_rw_term(term, fn_name):
         elif (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")):
             tgt = xa_air_v_callee_name(args)
             xa_acr_p_audit_ops_stk((tail(args) if pairp(args) else None), fn_name, opstr)
-            rw = xa_acr_p_rewrite_link_hook(tgt)
-            if (rw is None):
+            hk = xa_acr_p_rewrite_link_hook(tgt, user_fns)
+            if (hk is None):
                 return cons(term, 0)
             else:
+                _ok = xa_acr_p_check_hook_site(hk, tgt, (tail(args) if pairp(args) else None), xa_acr_p_val_rets_p(rets), valtbl, fn_name, opstr)
                 return cons(
                     xa_air_mk_term(
                         "tailcall.rt",
-                        cons([sym("imm-sym"), rw], tail(args)),
+                        cons([sym("imm-sym"), nth(0, hk)], tail(args)),
                         xa_air_term_src(term),
-                        xa_air_term_attrs(term)
+                        xa_acr_p_hook_attrs(xa_air_term_attrs(term), hk)
                     ),
                     1
                 )
@@ -795,12 +946,12 @@ def xa_acr_p_rw_term(term, fn_name):
 
 # Rewrite all instructions in a block; returns (cons new-insts-list rewrite-count).
 # local
-def xa_acr_p_rw_insts_loop(insts, i, n, fn_name, user_fns, acc, n_rw):
+def xa_acr_p_rw_insts_loop(insts, i, n, fn_name, user_fns, valtbl, acc, n_rw):
     if (i >= n):
         return cons(reverse(acc), n_rw)
     else:
-        r = xa_acr_p_rw_inst(xa_air_v_inst_at(insts, i), fn_name, user_fns)
-        return xa_acr_p_rw_insts_loop(insts, al_wrap((i + 1)), n, fn_name, user_fns, cons(head(r), acc), al_wrap((n_rw + tail(r))))
+        r = xa_acr_p_rw_inst(xa_air_v_inst_at(insts, i), fn_name, user_fns, valtbl)
+        return xa_acr_p_rw_insts_loop(insts, al_wrap((i + 1)), n, fn_name, user_fns, valtbl, cons(head(r), acc), al_wrap((n_rw + tail(r))))
 
 # Construct a fresh block-name to block-index map for an AIR-L function.
 # local
@@ -929,9 +1080,10 @@ def xa_acr_p_insert_after_clo_self(insts, poll_inst, acc):
         else:
             return xa_rev_prepend(acc, cons(poll_inst, insts))
 
-# Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function.
+# Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function (SSA value
+# table valtbl and return list rets feed the hook call-site checks).
 # local
-def xa_acr_p_proc_blks(blocks, i, nb, fn_name, user_fns, preempt_p, headers, poll_inst, acc, n_rw, n_polls):
+def xa_acr_p_proc_blks(blocks, i, nb, fn_name, user_fns, valtbl, rets, preempt_p, headers, poll_inst, acc, n_rw, n_polls):
     if (i >= nb):
         return [xa_air_list_to_vec(reverse(acc)), n_rw, n_polls]
     else:
@@ -941,16 +1093,16 @@ def xa_acr_p_proc_blks(blocks, i, nb, fn_name, user_fns, preempt_p, headers, pol
         insts = xa_air_blk_insts(blk)
         is_hdr = (xa_sb_has_p(i, headers) if al_truthy(preempt_p) else None)
         _ = (xa_acr_p_check_no_ptr_params(bparams, fn_name, bname) if al_truthy(is_hdr) else True)
-        ir = xa_acr_p_rw_insts_loop(insts, 0, xa_air_v_ninsts(insts), fn_name, user_fns, None, 0)
+        ir = xa_acr_p_rw_insts_loop(insts, 0, xa_air_v_ninsts(insts), fn_name, user_fns, valtbl, None, 0)
         insts1 = head(ir)
         rw_i = tail(ir)
-        tr = xa_acr_p_rw_term(xa_air_blk_term(blk), fn_name)
+        tr = xa_acr_p_rw_term(xa_air_blk_term(blk), fn_name, user_fns, valtbl, rets)
         term1 = head(tr)
         rw_t = tail(tr)
         need_poll = ((True if al_num_eq(i, 0) else is_hdr) if al_truthy(preempt_p) else None)
         insts2 = (insts1 if (not al_truthy(need_poll)) else (xa_acr_p_insert_after_clo_self(insts1, poll_inst, None) if al_num_eq(i, 0) else cons(poll_inst, insts1)))
         nblk = xa_air_mk_blk(i, bname, bparams, xa_air_list_to_vec(insts2), term1, xa_air_blk_attrs(blk))
-        return xa_acr_p_proc_blks(blocks, al_wrap((i + 1)), nb, fn_name, user_fns, preempt_p, headers, poll_inst, cons(nblk, acc), al_wrap((n_rw + al_wrap((rw_i + rw_t)))), al_wrap((n_polls + (1 if al_truthy(need_poll) else 0))))
+        return xa_acr_p_proc_blks(blocks, al_wrap((i + 1)), nb, fn_name, user_fns, valtbl, rets, preempt_p, headers, poll_inst, cons(nblk, acc), al_wrap((n_rw + al_wrap((rw_i + rw_t)))), al_wrap((n_polls + (1 if al_truthy(need_poll) else 0))))
 
 # Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
 # local
@@ -972,7 +1124,7 @@ def xa_acr_p_proc_fn(fn, user_fns, preempt_p, poll_inst):
             if al_truthy(preempt_p)
             else {}
         )
-        br = xa_acr_p_proc_blks(blocks, 0, nb, fname, user_fns, preempt_p, headers, poll_inst, None, 0, 0)
+        br = xa_acr_p_proc_blks(blocks, 0, nb, fname, user_fns, xa_air_fn_valtbl(fn), xa_air_fn_rets(fn), preempt_p, headers, poll_inst, None, 0, 0)
         nfn = xa_air_opt_rebuild_fn(fn, nth(0, br))
         return [nfn, nth(1, br), nth(2, br)]
 
@@ -1506,6 +1658,108 @@ def xa_acr_st_expect_audit_err(label, forms):
     else:
         raise RuntimeError(("acr-pass-selftest FAILED (expected acr-pass reject for " + (label + ("): " + format_sexp(r)))))
 
+# Assert that xa-try result r is an acr-pass error whose message contains needle, so each hook-stub case is
+# rejected for its own reason rather than by an earlier, unrelated check.
+# local
+def xa_acr_st_expect_msg(label, r, needle):
+    if (al_eq(al_at(r, 0), sym("err")) and
+        al_truthy(xa_acr_p_starts_with_p(al_at(r, 1), "acr-pass:")) and
+        (string_find(al_at(r, 1), needle, 0) >= 0)):
+        return True
+    else:
+        raise RuntimeError(("acr-pass-selftest FAILED (expected acr-pass reject containing \"" + needle + "\" for " + label + "): " + format_sexp(r)))
+
+# Run Stage 1 (o2-p selects -O2) + xa-acr-audit-and-rewrite-mod on forms and assert an acr-pass reject naming
+# needle.
+# local
+# !caps: (!jit !io !try)
+def xa_acr_st_expect_audit_msg(label, forms, o2_p, needle):
+    s1 = xa_air_m4b_stage1_user(forms, "all", True, None, o2_p)
+    r = xa_try((lambda : xa_acr_audit_and_rewrite_mod(nth(4, s1), nth(2, s1), nth(6, s1), True)))
+    return xa_acr_st_expect_msg(label, r, needle)
+
+# Append a synthetic one-block caller fname (val parameter p, return list rets, instructions insts, terminator
+# term) to the Stage 1 module of forms and assert that acr-pass rejects its hook call site naming needle.
+# local
+# !caps: (!jit !io !try)
+def xa_acr_st_expect_site_msg(label, forms, fname, rets, insts, term, needle):
+    s1 = xa_air_m4b_stage1_user(forms, "all", True, None, None)
+    lmod = nth(4, s1)
+    bad_fn = xa_air_opt_rebuild_fn(
+        xa_air_mk_fn(fname, [["p", "val", None]], rets, 0, 0, None, None, None, None, None),
+        xa_air_list_to_vec([xa_air_mk_blk(0, "entry", [["p", "val", None]], xa_air_list_to_vec(insts), term, None)])
+    )
+    mut = xa_air_mk_mod(
+        xa_air_mod_name(lmod),
+        xa_air_mod_data(lmod),
+        cons(bad_fn, xa_air_mod_funcs(lmod)),
+        xa_air_mod_attrs(lmod)
+    )
+    r = xa_try((lambda : xa_acr_audit_and_rewrite_mod(mut, nth(2, s1), nth(6, s1), True)))
+    return xa_acr_st_expect_msg(label, r, needle)
+
+# Return t iff attribute list attrs carries (cap c).
+# local
+def xa_acr_st_attrs_cap_p(attrs, c):
+    if (attrs is None):
+        return None
+    elif (pairp(head(attrs)) and
+        al_equal(str(head(head(attrs))), "cap") and
+        pairp(tail(head(attrs))) and
+        al_equal(str(nth(1, head(attrs))), c)):
+        return True
+    else:
+        return xa_acr_st_attrs_cap_p(tail(attrs), c)
+
+# Count call.rt instructions to rt-name in insts[i..n) that lack (cap c), plus those that carry it, as
+# (cons missing present).
+# local
+def xa_acr_st_cap_insts(insts, i, n, rt_name, c, miss, pres):
+    if (i >= n):
+        return cons(miss, pres)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        if (al_equal(str(xa_air_inst_op(ins)), "call.rt") and
+            al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), rt_name)):
+            if al_truthy(xa_acr_st_attrs_cap_p(xa_air_inst_attrs(ins), c)):
+                return xa_acr_st_cap_insts(insts, al_wrap((i + 1)), n, rt_name, c, miss, al_wrap((pres + 1)))
+            else:
+                return xa_acr_st_cap_insts(insts, al_wrap((i + 1)), n, rt_name, c, al_wrap((miss + 1)), pres)
+        else:
+            return xa_acr_st_cap_insts(insts, al_wrap((i + 1)), n, rt_name, c, miss, pres)
+
+# Count rewritten hook call.rt/tailcall.rt sites to rt-name across blocks[b..nb) as (cons missing-cap present).
+# local
+def xa_acr_st_cap_blks(blks, b, nb, rt_name, c, acc):
+    if (b >= nb):
+        return acc
+    else:
+        blk = xa_air_v_blk_at(blks, b)
+        insts = xa_air_blk_insts(blk)
+        r = xa_acr_st_cap_insts(insts, 0, xa_air_v_ninsts(insts), rt_name, c, head(acc), tail(acc))
+        tm = xa_air_blk_term(blk)
+        tail_p = (
+            al_bool((not (tm is None))) and
+            (
+                al_equal(str(xa_air_term_op(tm)), "tailcall.rt") and
+                al_equal(xa_air_v_callee_name(xa_air_term_args(tm)), rt_name)
+            )
+        )
+        r2 = (r if (not al_truthy(tail_p)) else (cons(head(r), al_wrap((tail(r) + 1))) if al_truthy(xa_acr_st_attrs_cap_p(xa_air_term_attrs(tm), c)) else cons(al_wrap((head(r) + 1)), tail(r))))
+        return xa_acr_st_cap_blks(blks, al_wrap((b + 1)), nb, rt_name, c, r2)
+
+# Assert that every rewritten site of rt-name across fns carries (cap c) and that at least one site exists.
+# local
+def xa_acr_st_assert_hook_cap(fns, rt_name, c, acc):
+    if (fns is None):
+        if (al_num_eq(head(acc), 0) and (tail(acc) > 0)):
+            return True
+        else:
+            raise RuntimeError(("acr-pass-selftest FAILED: hook sites of " + rt_name + " missing (cap " + c + "): " + format_sexp(acc)))
+    else:
+        blks = xa_air_fn_blocks(head(fns))
+        return xa_acr_st_assert_hook_cap(tail(fns), rt_name, c, xa_acr_st_cap_blks(blks, 0, xa_air_v_nblks(blks), rt_name, c, acc))
+
 # Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed.
 # local
 # !caps: !try
@@ -1640,6 +1894,234 @@ def xa_acr_selftest_pass():
     nl_s1 = xa_air_m4b_stage1_user(nl_forms, "all", True, None, None)
     nl_r = xa_try((lambda : xa_acr_audit_and_rewrite_mod(nth(4, nl_s1), nth(2, nl_s1), nth(6, nl_s1), True)))
     xa_acr_st_assert(al_eq(al_at(nl_r, 0), sym("ok")), "node-listen should be accepted by acr-pass now")
+    xa_acr_st_expect_audit_msg("hook-stub-no-cap", [
+        [sym("def"), sym("__acr_rt_link"), [sym("p")], [sym("eq"), sym("p"), sym("p")]],
+        [sym("def"), sym("f"), [sym("p")], [sym("__acr_rt_link"), sym("p")]]
+    ], None, "must declare !actors")
+    xa_acr_st_expect_audit_msg("hook-stub-first-class", [
+        [
+            sym("def"),
+            sym("__acr_rt_trap_exit"),
+            [sym("flag")],
+            [sym("!actors")],
+            [sym("let"), [[sym("s"), [sym("self")]]], [sym("if"), sym("flag"), True, None]]
+        ],
+        [
+            sym("def"),
+            sym("f"),
+            None,
+            [sym("!actors"), sym("!dyn")],
+            [sym("let"), [[sym("g"), sym("__acr_rt_trap_exit")]], [sym("funcall"), sym("g"), True]]
+        ]
+    ], None, "first-class value")
+    xa_acr_st_expect_audit_msg("hook-stub-wrong-arity", [
+        [
+            sym("def"),
+            sym("__acr_rt_exit_signal"),
+            [sym("p")],
+            [sym("!actors")],
+            [sym("let"), [[sym("s"), [sym("self")]]], [sym("eq"), sym("p"), sym("s")]]
+        ],
+        [sym("def"), sym("f"), [sym("p")], [sym("!actors")], [sym("__acr_rt_exit_signal"), sym("p")]]
+    ], None, "takes 1 parameter(s), expected 2")
+    xa_acr_st_expect_audit_msg("hook-stub-extra-arity", [
+        [
+            sym("def"),
+            sym("__acr_rt_tcp_close"),
+            [sym("fd"), sym("x")],
+            sym("!io"),
+            [
+                sym("let"),
+                [[sym("_t"), [sym("sys-time-ns")]]],
+                [sym("if"), [sym("fx="), sym("_t"), 0], None, [sym("eq"), sym("fd"), sym("x")]]
+            ]
+        ],
+        [sym("def"), sym("f"), [sym("fd")], sym("!io"), [sym("__acr_rt_tcp_close"), sym("fd"), sym("fd")]]
+    ], None, "takes 2 parameter(s), expected 1")
+    xa_acr_st_expect_audit_msg("hook-stub-f64-o1", [
+        [
+            sym("def-"),
+            sym("__acr_rt_trap_exit"),
+            [[sym("x"), sym("f64")]],
+            sym("->"),
+            sym("f64"),
+            [sym("!actors")],
+            [sym("let"), [[sym("s"), [sym("self")]]], [sym("+"), sym("x"), 1.0]]
+        ],
+        [
+            sym("def"),
+            sym("f"),
+            None,
+            [sym("!actors")],
+            [sym("list"), "got", [sym("__acr_rt_trap_exit"), 3.14]]
+        ]
+    ], None, "hook stub __acr_rt_trap_exit")
+    xa_acr_st_expect_audit_msg("hook-stub-f64-o2", [
+        [
+            sym("def-"),
+            sym("__acr_rt_trap_exit"),
+            [[sym("x"), sym("f64")]],
+            sym("->"),
+            sym("f64"),
+            [sym("!actors")],
+            [sym("let"), [[sym("s"), [sym("self")]]], [sym("+"), sym("x"), 1.0]]
+        ],
+        [
+            sym("def"),
+            sym("f"),
+            None,
+            [sym("!actors")],
+            [sym("list"), "got", [sym("__acr_rt_trap_exit"), 3.14]]
+        ]
+    ], True, "hook stub __acr_rt_trap_exit")
+    link_forms = [
+        [
+            sym("def"),
+            sym("__acr_rt_link"),
+            [sym("p")],
+            [sym("!actors")],
+            [sym("let"), [[sym("s"), [sym("self")]]], [sym("eq"), sym("p"), sym("s")]]
+        ],
+        [sym("def"), sym("do-link"), [sym("p")], [sym("!actors")], [sym("__acr_rt_link"), sym("p")]]
+    ]
+    xa_acr_st_expect_site_msg("hook-site-tailcall-arity", link_forms, "bad_site_arity", ["val"], None, xa_air_mk_term(
+        "tailcall",
+        [[sym("imm-sym"), "__acr_rt_link"], [sym("var"), "p"], [sym("var"), "p"]],
+        None,
+        None
+    ), "called with 2 argument(s)")
+    xa_acr_st_expect_site_msg("hook-site-call-arity", link_forms, "bad_site_call0", ["val"], [xa_air_mk_inst([["r", "val"]], "call", [[sym("imm-sym"), "__acr_rt_link"]], None, None, None)], xa_air_mk_term("ret", [[sym("var"), "r"]], None, None), "called with 0 argument(s)")
+    xa_acr_st_expect_site_msg("hook-site-raw-i64-arg", link_forms, "bad_site_i64", ["val"], None, xa_air_mk_term("tailcall.u", [[sym("imm-sym"), "__acr_rt_link"], [sym("imm-i"), 5]], None, None), "non-val argument")
+    xa_acr_st_expect_site_msg("hook-site-f64-dst", link_forms, "bad_site_f64", ["val"], [
+        xa_air_mk_inst(
+            [["r", "f64"]],
+            "call.u",
+            [[sym("imm-sym"), "__acr_rt_link"], [sym("var"), "p"]],
+            None,
+            None,
+            None
+        )
+    ], xa_air_mk_term("ret", [[sym("var"), "p"]], None, None), "result is not a single val")
+    xa_acr_st_expect_site_msg("hook-site-f64-tail", link_forms, "bad_site_f64_tail", ["f64"], None, xa_air_mk_term("tailcall", [[sym("imm-sym"), "__acr_rt_link"], [sym("var"), "p"]], None, None), "result is not a single val")
+    s_h = xa_air_m4b_stage1_user(
+        [
+            [
+                sym("def"),
+                sym("evil__acr_rt_exit_signal"),
+                [sym("p"), sym("r")],
+                sym("!io"),
+                [
+                    sym("let"),
+                    [[sym("_t"), [sym("sys-time-ns")]]],
+                    [sym("if"), [sym("fx="), sym("_t"), 0], sym("r"), sym("p")]
+                ]
+            ],
+            [
+                sym("def"),
+                sym("pure-kill"),
+                [sym("p")],
+                sym("!io"),
+                [sym("evil__acr_rt_exit_signal"), sym("p"), [sym("quote"), sym("kill")]]
+            ],
+            [
+                sym("def"),
+                sym("__acr_rt_epoll_wait_fd"),
+                [sym("fd"), sym("ev"), sym("tmo")],
+                sym("!io"),
+                [
+                    sym("let"),
+                    [[sym("_t"), [sym("sys-time-ns")]]],
+                    [sym("if"), [sym("fx="), sym("_t"), 0], None, sym("fd")]
+                ]
+            ],
+            [
+                sym("def"),
+                sym("raw-wait"),
+                [sym("fd")],
+                sym("!io"),
+                [sym("__acr_rt_epoll_wait_fd"), sym("fd"), 1, 0]
+            ],
+            [
+                sym("def"),
+                sym("__acr_rt_unlink"),
+                [sym("p")],
+                [sym("!actors")],
+                [sym("let"), [[sym("s"), [sym("self")]]], [sym("eq"), sym("p"), sym("s")]]
+            ],
+            [sym("def"), sym("do-unlink"), [sym("p")], [sym("!actors")], [sym("__acr_rt_unlink"), sym("p")]]
+        ],
+        "all",
+        True,
+        None,
+        None
+    )
+    h_r = xa_acr_audit_and_rewrite_mod(nth(4, s_h), nth(2, s_h), nth(6, s_h), None)
+    h_fns = xa_air_mod_funcs(nth(0, h_r))
+    h_rt = head(xa_acr_st_scan_mod(h_fns, {}, {}))
+    s_a = xa_air_m4b_stage1_user(
+        [
+            [
+                sym("def"),
+                sym("__acr_rt_exit_signal"),
+                [sym("p"), sym("r")],
+                [sym("!actors")],
+                [
+                    sym("let"),
+                    [[sym("s"), [sym("self")]]],
+                    [sym("if"), [sym("eq"), sym("p"), sym("s")], sym("r"), True]
+                ]
+            ],
+            [
+                sym("def"),
+                sym("do-exit"),
+                [sym("p"), sym("r")],
+                [sym("!actors")],
+                [
+                    sym("let"),
+                    [[sym("x"), [sym("__acr_rt_exit_signal"), sym("p"), sym("r")]]],
+                    [sym("if"), sym("x"), 1, 0]
+                ]
+            ],
+            [
+                sym("def"),
+                sym("__acr_rt_udp_send_to"),
+                [sym("fd"), sym("host"), sym("port"), sym("data"), sym("tmo")],
+                sym("!io"),
+                [
+                    sym("let"),
+                    [[sym("_t"), [sym("sys-time-ns")]]],
+                    [
+                        sym("if"),
+                        [sym("fx="), sym("_t"), 0],
+                        None,
+                        [sym("list"), sym("fd"), sym("host"), sym("port"), sym("data"), sym("tmo")]
+                    ]
+                ]
+            ],
+            [
+                sym("def"),
+                sym("do-udp"),
+                [sym("fd")],
+                sym("!io"),
+                [sym("__acr_rt_udp_send_to"), sym("fd"), "127.0.0.1", 9, "x", 0]
+            ]
+        ],
+        "all",
+        True,
+        None,
+        True
+    )
+    a_r = xa_acr_audit_and_rewrite_mod(nth(4, s_a), nth(2, s_a), nth(6, s_a), True)
+    a_fns = xa_air_mod_funcs(nth(0, a_r))
+    a_rt = head(xa_acr_st_scan_mod(a_fns, {}, {}))
+    xa_acr_st_assert(al_bool((not al_truthy(xa_sb_has_p("rt_acr_exit_signal", h_rt)))), "suffix-named function rewritten to a hook")
+    xa_acr_st_assert(al_bool((not al_truthy(xa_sb_has_p("rt_acr_epoll_wait_fd", h_rt)))), "raw-i64 epoll name rewritten to a hook")
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_unlink", h_rt), "missing rt_acr_unlink hook rewrite")
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_exit_signal", a_rt), "missing rt_acr_exit_signal hook rewrite (-O2)")
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_udp_send_to", a_rt), "missing rt_acr_udp_send_to hook rewrite (-O2)")
+    xa_acr_st_assert_hook_cap(h_fns, "rt_acr_unlink", "actors", cons(0, 0))
+    xa_acr_st_assert_hook_cap(a_fns, "rt_acr_exit_signal", "actors", cons(0, 0))
+    xa_acr_st_assert_hook_cap(a_fns, "rt_acr_udp_send_to", "io", cons(0, 0))
     s_ok = xa_air_m4b_stage1_user([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", True, None, None)
     r_bclo = xa_try((lambda : xa_acr_audit_and_rewrite_mod(nth(4, s_ok), nth(2, s_ok), ["rt_clo_mmap_file"], True)))
     bad_lmod = xa_air_mk_mod(
