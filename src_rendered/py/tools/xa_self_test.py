@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 646 fns, 0 structs | 317 effectful]
+# [Alien pure view (python) | 652 fns, 0 structs | 317 effectful]
 # effects: sys-exec=118, spawn=14, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -59,6 +59,9 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Discovered pure test-assertion macros (via alien-fmt --discover-macros)
@@ -1294,6 +1297,41 @@ def xat_add_struct_field_arities(nstr, fields, arities, names):
         else:
             return xat_add_struct_field_arities(nstr, tail(fields), arities, names)
 
+# Recognize the `&rest` marker introducing a function's rest parameter (never a bound variable, never counted in arity).
+def xat_rest_marker_p(p):
+    return (al_bool((not (p is None))) and (symbolp(p) and al_equal(string_downcase(str(p)), "&rest")))
+
+# Count a parameter list's declared arity, skipping the `&rest` marker so `(a &rest (xs (list T)))` stays arity 2.
+def xat_params_arity(ps, acc):
+    if (pairp(ps) is None):
+        return acc
+    else:
+        return xat_params_arity(tail(ps), (acc if al_truthy(xat_rest_marker_p(head(ps))) else al_wrap((acc + 1))))
+
+# Count only the fixed leading parameters, stopping at `&rest`, and report whether the list declares
+# a variadic tail, so `(a &rest (xs (list T)))` is 1 fixed parameter plus any number of rest arguments.
+def xat_params_fixed_arity(ps, acc):
+    if (pairp(ps) is None):
+        return (acc, None)
+    elif al_truthy(xat_rest_marker_p(head(ps))):
+        return (acc, True)
+    else:
+        return xat_params_fixed_arity(tail(ps), al_wrap((acc + 1)))
+
+# Symbol-table key marking a collected function as variadic, kept out of the function namespace by
+# the embedded space (every auditable definition is a single `xa-` prefixed token).
+def xat_varfn_key(nm):
+    return ("&rest " + nm)
+
+# Check a call's argument count against the collected arity table: a variadic `&rest` callee accepts
+# its fixed leading parameters plus any number of rest arguments, a fixed callee an exact match.
+def xat_arity_call_ok_p(nm, got, arities):
+    exp = arities.get(nm)
+    if (xat_varfn_key(nm) in arities):
+        return al_bool((got >= exp))
+    else:
+        return al_bool(al_num_eq(got, exp))
+
 # Extract the parameter symbol from either a bare parameter or typed `(name Type [pred])` form, or nil if invalid.
 def xat_param_sym(p):
     if ((not (p is None)) and symbolp(p)):
@@ -1429,10 +1467,11 @@ def xat_collect_arities_loop(forms, arities, names, tdecls):
             if (al_truthy(xat_is_defun_head(head(f))) and pairp(tail(f)) and pairp(tail(tail(f)))):
                 hsym = xat_def_hdr_sym(head(tail(f)))
                 if (not (hsym is None)):
+                    ar, is_var = xat_params_fixed_arity(nth(2, f), 0)
                     nm = str(hsym)
-                    ps = nth(2, f)
-                    ar = xat_list_len(ps)
-                    return xat_collect_arities_loop(tail(forms), map_put(arities, nm, ar), cons(nm, names), tdecls)
+                    a1 = map_put(arities, nm, ar)
+                    a2 = (map_put(a1, xat_varfn_key(nm), True) if al_truthy(is_var) else a1)
+                    return xat_collect_arities_loop(tail(forms), a2, cons(nm, names), tdecls)
                 else:
                     return xat_collect_arities_loop(tail(forms), arities, names, tdecls)
             elif (al_truthy(xat_is_struct_head(head(f))) and pairp(tail(f))):
@@ -1498,6 +1537,8 @@ def xat_audit_params(params, bmap, fn, issues):
         return (bmap, issues)
     elif (pairp(params) is None):
         return (bmap, cons((fn + ":bad_params"), issues))
+    elif al_truthy(xat_rest_marker_p(head(params))):
+        return xat_audit_params(tail(params), bmap, fn, issues)
     else:
         ps = xat_param_sym(head(params))
         if (ps is None):
@@ -1574,12 +1615,15 @@ def xat_audit_case_push(cls, bmap, stk):
         else:
             return xat_audit_case_push(tail(cls), bmap, stk)
 
-# Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope.
+# Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope,
+# passing over the `&rest` marker so only its trailing binder enters the lambda's lexical scope.
 def xat_audit_lam_params(params, bmap, seen, fn, issues):
     if (params is None):
         return (bmap, issues)
     elif (pairp(params) is None):
         return (bmap, cons((fn + ":bad_lambda"), issues))
+    elif al_truthy(xat_rest_marker_p(head(params))):
+        return xat_audit_lam_params(tail(params), bmap, seen, fn, issues)
     else:
         ps = xat_lam_bind_sym(head(params))
         if (ps is None):
@@ -1727,7 +1771,11 @@ def xat_audit_thread_steps(fn, steps, bound, arities, builtins, stk, issues):
         st = head(steps)
         if symbolp(st):
             sh = str(st)
-            iss1 = (cons((fn + ":bad_thread:" + sh), issues) if ((st is None) or al_truthy(xat_thread_bad_head_p(sh))) else (cons((fn + ":call_local:" + sh), issues) if (sh in bound) else ((issues if al_num_eq(arities.get(sh), 1) else cons((fn + ":arity:" + sh), issues)) if (sh in arities) else (issues if (sh in builtins) else cons((fn + ":unknown:" + sh), issues)))))
+            iss1 = (cons((fn + ":bad_thread:" + sh), issues) if ((st is None) or al_truthy(xat_thread_bad_head_p(sh))) else (cons((fn + ":call_local:" + sh), issues) if (sh in bound) else ((
+                issues
+                if al_truthy(xat_arity_call_ok_p(sh, 1, arities))
+                else cons((fn + ":arity:" + sh), issues)
+            ) if (sh in arities) else (issues if (sh in builtins) else cons((fn + ":unknown:" + sh), issues)))))
             return xat_audit_thread_steps(fn, tail(steps), bound, arities, builtins, stk, iss1)
         elif (pairp(st) and al_truthy(xat_proper_list_p(st))):
             shd = head(st)
@@ -1737,9 +1785,10 @@ def xat_audit_thread_steps(fn, steps, bound, arities, builtins, stk, issues):
             else:
                 sh = str(shd)
                 iss1 = (cons((fn + ":bad_thread:" + sh), issues) if ((shd is None) or al_truthy(xat_thread_bad_head_p(sh))) else (cons((fn + ":call_local:" + sh), issues) if (sh in bound) else ((
-                    lambda exp, got:
-                        (issues if al_num_eq(got, exp) else cons((fn + ":arity:" + sh), issues))
-                )(arities.get(sh), al_wrap((xat_list_len(sargs) + 1))) if (sh in arities) else (issues if (sh in builtins) else cons((fn + ":unknown:" + sh), issues)))))
+                    issues
+                    if al_truthy(xat_arity_call_ok_p(sh, al_wrap((xat_list_len(sargs) + 1)), arities))
+                    else cons((fn + ":arity:" + sh), issues)
+                ) if (sh in arities) else (issues if (sh in builtins) else cons((fn + ":unknown:" + sh), issues)))))
                 return xat_audit_thread_steps(fn, tail(steps), bound, arities, builtins, xat_push_same_bound(sargs, bound, stk), iss1)
         else:
             return xat_audit_thread_steps(fn, tail(steps), bound, arities, builtins, stk, cons((fn + ":bad_thread"), issues))
@@ -1865,7 +1914,11 @@ def xat_audit_walk(fn, stk, arities, builtins, specials, issues):
                     return xat_audit_walk(fn, xat_push_same_bound(args, bound, rem), arities, builtins, specials, issues)
                 else:
                     arity = arities.get(h)
-                    iss1 = (cons((fn + ":call_local:" + h), issues) if (h in bound) else ((issues if al_num_eq(xat_list_len(args), arity) else cons((fn + ":arity:" + h), issues)) if (not (arity is None)) else (issues if (h in builtins) else cons((fn + ":unknown:" + h), issues))))
+                    iss1 = (cons((fn + ":call_local:" + h), issues) if (h in bound) else ((
+                        issues
+                        if al_truthy(xat_arity_call_ok_p(h, xat_list_len(args), arities))
+                        else cons((fn + ":arity:" + h), issues)
+                    ) if (not (arity is None)) else (issues if (h in builtins) else cons((fn + ":unknown:" + h), issues))))
                     return xat_audit_walk(fn, xat_push_same_bound(args, bound, rem), arities, builtins, specials, iss1)
 
 # Run `xat-audit-walk` across every top-level function body in the assembled compiler source and validate `type` declarations.
@@ -2428,6 +2481,55 @@ def xat_phase0_t7_selfcheck():
     else:
         return None
 
+# Verify the Phase 0 auditor reads Wave-T9A forms (typed &rest binders, typed actors (pid M), closed unions)
+# cleanly: no false static issues, arity counts only the fixed leading parameters, a variadic call with
+# any number of rest arguments passes, and under-application plus bad rest/lambda shapes are still caught.
+def xat_phase0_t9a_selfcheck():
+    ok_src = ("(type xa-t9a-u (or i64 str))\n" + "(type xa-t9a-ou (? (or i64 str)))\n" + "(struct xa-s-t9a (v (or i64 str)) (p (pid i64)))\n" + "(def xa-t9a-pick ((x (or i64 str))) -> (or i64 str) x)\n" + "(def xa-t9a-pid ((p (pid i64))) -> (pid i64) p)\n" + "(def xa-t9a-rest ((a i64) &rest (xs (list i64))) -> i64 (fx+ a (len xs)))\n" + "(def xa-t9a-rest-bare ((a i64) &rest xs) -> i64 (fx+ a (len xs)))\n" + "(def xa-t9a-use ((n i64) (p (pid i64))) -> i64\n" + "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs)))))\n" + "    (fx+ (xa-t9a-rest n)\n" + "         (fx+ (xa-t9a-rest n n n)\n" + "              (fx+ (xa-t9a-rest-bare n n)\n" + "                   (fx+ (funcall f n n n)\n" + "                        (len (list (xa-t9a-pick n)\n" + "                                   (make-xa-s-t9a n (xa-t9a-pid p))))))))))\n")
+    ok_forms = xa_std_parse_lisp(ok_src)
+    ok_tnames = xat_collect_type_names_loop(ok_forms, None)
+    ok_tdecls = xat_map_put_list({}, ok_tnames)
+    bad_forms = xa_std_parse_lisp(("(def xa-t9a-bad-lu () (lambda ((a i64) &rest (zs !vec)) a))\n" + "(def xa-t9a-bad-ub ((a i64) &rest (zs (list i64))) (fx+ a (len qq)))\n"))
+    bad_arity_forms = xa_std_parse_lisp(("(def xa-t9a-r2 ((a i64) &rest (xs (list i64))) -> i64 a)\n" + "(def xa-t9a-f1 ((a i64)) -> i64 a)\n" + "(def xa-t9a-call3 ((a i64)) -> i64 (xa-t9a-r2 a a a))\n" + "(def xa-t9a-call1 ((a i64)) -> i64 (xa-t9a-r2 a))\n" + "(def xa-t9a-call0 () -> i64 (xa-t9a-r2))\n" + "(def xa-t9a-call2 ((a i64)) -> i64 (xa-t9a-f1 a a))\n"))
+    ok_ar, ok_names = xat_collect_arities_loop(ok_forms, {}, None, ok_tdecls)
+    bad_ar, _bn = xat_collect_arities_loop(bad_forms, {}, None, {})
+    ba_ar, _ban = xat_collect_arities_loop(bad_arity_forms, {}, None, {})
+    ok_iss = xat_static_audit(ok_forms, ok_ar)
+    ok_tr = xat_audit_tail_rec(ok_forms)
+    ok_ns = xat_append_list(xat_check_ns_loop(ok_names, None), xat_check_type_ns_loop(ok_tnames, None))
+    bad_iss = xat_static_audit(bad_forms, bad_ar)
+    ba_iss = xat_static_audit(bad_arity_forms, ba_ar)
+    if (not (ok_iss is None)):
+        return ("t9a positive static issues: " + string_join(ok_iss, ", "))
+    elif (not (ok_tr is None)):
+        return ("t9a positive false non-tail: " + head(ok_tr))
+    elif (not (ok_ns is None)):
+        return ("t9a positive false ns: " + head(ok_ns))
+    elif (not al_num_eq(al_map_get_or(ok_ar, "xa-t9a-rest", -1), 1)):
+        return "t9a &rest arity must count only the fixed leading parameters"
+    elif (not al_num_eq(al_map_get_or(ok_ar, "xa-t9a-rest-bare", -1), 1)):
+        return "t9a bare &rest arity must count only the fixed leading parameters"
+    elif (not (xat_varfn_key("xa-t9a-rest") in ok_ar)):
+        return "t9a arity table lost the variadic marker for a typed &rest def"
+    elif (not (xat_varfn_key("xa-t9a-rest-bare") in ok_ar)):
+        return "t9a arity table lost the variadic marker for a bare &rest def"
+    elif (xat_varfn_key("xa-t9a-pick") in ok_ar):
+        return "t9a marked a fixed-arity def as variadic"
+    elif (member("xa-t9a-bad-lu:bad_lambda", bad_iss) is None):
+        return "t9a missed a !unique typed &rest lambda binder"
+    elif (member("xa-t9a-bad-ub:unbound:qq", bad_iss) is None):
+        return "t9a missed an unbound variable in a typed &rest def body"
+    elif (not (member("xa-t9a-call3:arity:xa-t9a-r2", ba_iss) is None)):
+        return "t9a flagged a valid variadic call with two rest arguments as over-application"
+    elif (not (member("xa-t9a-call1:arity:xa-t9a-r2", ba_iss) is None)):
+        return "t9a flagged a valid variadic call with zero rest arguments as an arity error"
+    elif (member("xa-t9a-call0:arity:xa-t9a-r2", ba_iss) is None):
+        return "t9a missed an under-applied call to a typed &rest def"
+    elif (member("xa-t9a-call2:arity:xa-t9a-f1", ba_iss) is None):
+        return "t9a missed an over-applied call to a fixed-arity def"
+    else:
+        return None
+
 # Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 # !caps: (!io !fs-ro !exec)
 def xat_run_phase0(cfg):
@@ -2496,14 +2598,19 @@ def xat_run_phase0(cfg):
                     dups = xat_find_collisions_loop(names, sib_map, None)
                     w12_sc = xat_phase0_wave12_selfcheck()
                     t7_sc = xat_phase0_t7_selfcheck()
+                    t9a_sc = xat_phase0_t9a_selfcheck()
                     obj_err = (
                         None
-                        if (al_truthy(dups) or al_truthy(w12_sc) or al_truthy(t7_sc))
+                        if (al_truthy(dups) or al_truthy(w12_sc) or al_truthy(t7_sc) or al_truthy(t9a_sc))
                         else xat_objdump_selfcheck()
                     )
                     embed_err = (
                         None
-                        if (al_truthy(dups) or al_truthy(w12_sc) or al_truthy(t7_sc) or al_truthy(obj_err))
+                        if (al_truthy(dups) or
+                            al_truthy(w12_sc) or
+                            al_truthy(t7_sc) or
+                            al_truthy(t9a_sc) or
+                            al_truthy(obj_err))
                         else xat_check_std_embed_parity(dir)
                     )
                     ms = xat_ms_since(t0)
@@ -2513,6 +2620,8 @@ def xat_run_phase0(cfg):
                         return ("Phase 0 Wave 1+2 auditor self-check: " + w12_sc)
                     elif (not (t7_sc is None)):
                         return ("Phase 0 Wave T7 auditor self-check: " + t7_sc)
+                    elif (not (t9a_sc is None)):
+                        return ("Phase 0 Wave T9A auditor self-check: " + t9a_sc)
                     elif al_truthy(obj_err):
                         return ("Phase 0 objdump sanity self-check: " + obj_err)
                     elif al_truthy(embed_err):
@@ -7176,7 +7285,11 @@ def xat_rtfix_err_cases():
             "(addi 1152921504606846975 (hide 1))",
             "i64 overflow: value is outside the 61-bit i64 range"
         ],
-        ["jit-call", "(xa-jit-call \"(def f () 1)\" \"f\" nil)", "JIT compiler not available in binary"],
+        [
+            "jit-call",
+            "(xa-jit-call \"(def f () 1)\" \"f\" nil)",
+            "JIT compiler is not available in this binary"
+        ],
         ["funcall-arity", "(funcall (hide sq) 1)", "Arity mismatch: sq expects 2 arguments, got 1"],
         ["apply-arity", "(apply (hide sq) (list 1 2 3))", "Arity mismatch: sq expects 2 arguments, got 3"],
         [

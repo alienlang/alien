@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A merge-review H1: every JIT pipeline now lowers `&rest` before typechecking, like the AOT and
+;; XAO pipelines, so a typed rest binder still rejects an extra argument of the wrong element type (the
+;; same diagnostic the four JIT front ends produce for `--jit-aln`, `--sandbox` and `--safe-jit`).
+(def mix ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))
+
+(def main () -> i64 (mix 1 "x" 'sym))

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; A false `pidp` branch on a `(? (pid M))` local leaves only `nil`, so the target is no longer sendable.
+(def bad ((x (? (pid i64)))) -> i64 !actors
+  (if (pidp x) 1 (progn (send x 2) 0)))
+
+(def main () -> i64 0)

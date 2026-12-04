@@ -136,7 +136,7 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 
 ### Predicates & Equality (`9`)
 
-Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, `functionp`, plus `vecp`, `pvecp`, `mapp`, `slicep`, `pidp`, `f64p`, `futurep`, packed vector predicates, and compiler-generated `<struct>-p`/`<data>-p`) drive **flow-sensitive type narrowing** on nullable `(? T)` and `any` variables across `if`, `cond`, `and`, and `or` branches (see [Language Guide: Nullable Types (`(? T)`) & Flow-Sensitive Narrowing](language-guide.md#nullable-types--t--flow-sensitive-narrowing)).
+Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, `functionp`, plus `vecp`, `pvecp`, `mapp`, `slicep`, [`pidp`](#os-thread-actors--distributed-tcp-nodes), `f64p`, `futurep`, packed vector predicates, and compiler-generated `<struct>-p`/`<data>-p`) drive **flow-sensitive type narrowing** on nullable `(? T)`, closed unions `(or T1 T2 ...)`, and `any` variables across `if`, `cond`, `and`, and `or` branches (see [Language Guide: Nullable Types (`(? T)`) & Flow-Sensitive Narrowing](language-guide.md#nullable-types--t--flow-sensitive-narrowing) and [Closed Unions (`or`)](language-guide.md#closed-unions-or)). `pidp` tests actor handles (`pid` and `(pid M)`).
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
@@ -170,7 +170,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 | [`write-stdout`](../src/xa_air_rt_w1_sys.aln#L4023) | `(write-stdout s)` | `!io` | Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure). |
 | [`cli-args`](../src/xa_air_rt_w1_sys.aln#L3257) | `(cli-args)` | `!io` | Return program user arguments (after `--` or runtime flags) as a list of strings. |
 | [`error`](../src/xa_air_rt.aln#L5865) | `(error msg ...)` | `pure` | Abort execution with a `LispError` diagnostic (trappable by `xa-try` or sandbox). |
-| [`xa-try`](../src/xa_comp_mod.aln#L10548) | `(xa-try thunk)` | `!try` | Invoke 0-arg closure `thunk`, returning `#(ok val)` on success or `#(err msg)` on `LispError`. **Nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`, isolating `catch-return` barriers, `with-arena` frames, and `xa-jit-call` arenas while preserving actor selective-receive stashes (`recv-match`) across unwinds. Independent of `!jit`; **disallowed** inside `xa-jit-sandbox*` (`"xa-try is not available inside a sandbox"`). |
+| [`xa-try`](../src/xa_comp_mod.aln#L10639) | `(xa-try thunk)` | `!try` | Invoke 0-arg closure `thunk`, returning `#(ok val)` on success or `#(err msg)` on `LispError`. **Nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`, isolating `catch-return` barriers, `with-arena` frames, and `xa-jit-call` arenas while preserving actor selective-receive stashes (`recv-match`) across unwinds. Independent of `!jit`; **disallowed** inside `xa-jit-sandbox*` (`"xa-try is not available inside a sandbox"`). |
 
 ---
 
@@ -184,7 +184,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`#(...)`](../src/xa_air_lower.aln#L4738) | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal whose elements are unevaluated quoted data (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`). |
+| [`#(...)`](../src/xa_air_lower.aln#L4852) | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal whose elements are unevaluated quoted data (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`). |
 | [`vec`](../src/xa_air_rt.aln#L5550) | `(vec x ...)` | `pure` | Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). |
 | [`vecp`](../src/xa_air_rt.aln#L3889) | `(vecp x)` | `pure` | `t` iff `x` is a flat vector (narrows `(? T)` / `any`). |
 | [`vec-len`](../src/xa_air_rt.aln#L5583) | `(vec-len v)` | `pure` | Number of elements in flat vector or tuple `v`. |
@@ -198,7 +198,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`map`](../src/xa_air_lower.aln#L3158) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). |
+| [`map`](../src/xa_air_lower.aln#L3272) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). |
 | [`make-map`](../src/xa_air_rt_w1_data.aln#L2207) | `(make-map)` | `pure` | Construct an empty HAMT map. |
 | [`map-get`](../src/xa_air_rt_w1_data.aln#L2313) | `(map-get m key)` | `pure` | HAMT map lookup returning value or `nil` (explicit equivalent of `get`). |
 | [`map-put`](../src/xa_air_rt_w1_data.aln#L3162) | `(map-put m key val)` | `pure` | Functional HAMT insert/update (in-place FBIP on `(!map K V)`; explicit equivalent of `put`). |
@@ -428,39 +428,31 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| `par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_analysis.aln#L5253)) | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
+| `par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_analysis.aln#L5416)) | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
 | [`pmap-vec`](../src/xa_air_rt_w2_par.aln#L4528) | `(pmap-vec f v)` | `pure` | Chunked parallel map of pure function `f` over vector `v`. |
 | [`pfold`](../src/xa_air_rt_w2_par.aln#L4639) | `(pfold f c e xs)` | `pure` | Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. |
-| `future` ([`xa-mac-rw-future`](../src/xa_comp_analysis.aln#L5268)) | `(future expr)` | `pure` | Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`. |
+| `future` ([`xa-mac-rw-future`](../src/xa_comp_analysis.aln#L5431)) | `(future expr)` | `pure` | Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`. |
 | [`force`](../src/xa_air_rt_w2_par.aln#L5079) | `(force fut)` | `pure` | Wait for and return the result of a `future`. Unwraps `(future T) -> T` (or gradual `future -> any`) and statically rejects non-future arguments. |
 | [`futurep`](../src/xa_air_rt_w2_par.aln#L5029) | `(futurep x)` | `pure` | `t` iff `x` is a `future` (tag `5`, subtag `176`; runtime guard on both targets and in `alien-eval`). Narrows `(? (future T))` to `(future T)` and `any` to `future`. |
 
 ### OS-Thread Actors & Distributed TCP Nodes
+
+Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`) or left as bare untyped `pid`; see [Language Guide: Typed Actors (`(pid M)`)](language-guide.md#typed-actors-pid-m).
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | [`pmap`](../src/xa_air_rt_w2_par.aln#L4440) | `(pmap f xs)` | `!actors` | Parallel map of pure function `f` over list `xs`. Stock `pmap` borrows read-only inputs (`<= 126` items, no `mmap`/`munmap`); ACR maps with green actors. |
 | [`spawn`](../src/xa_air_rt_w2_par.aln#L5593) | `(spawn fn args-list)` | `!actors` | Spawn a new OS-thread (`clone`) actor with a private `2 MiB` nursery running `(apply fn args-list)`; returns its `pid`. `args-list` must be a proper list (else `spawn: expected proper list, got <type>`, checked before the actor starts). |
 | [`self`](../src/xa_air_rt_w2_par.aln#L5446) | `(self)` | `!actors` | Return the calling actor's own `pid`. |
-| [`pidp`](../src/xa_air_rt_w2_par.aln#L5438) | `(pidp x)` | `pure` | `t` iff `x` is a `pid`. |
-| [`send`](../src/xa_air_rt_w2_par.aln#L5776) | `(send pid msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` (binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids). |
+| [`pidp`](../src/xa_air_rt_w2_par.aln#L5438) | `(pidp x)` | `pure` | `t` iff `x` is an actor handle (`pid` or `(pid M)`). Drives flow-sensitive narrowing on `(? (pid M))`, closed unions `(or ...)`, and `any`. |
+| [`send`](../src/xa_air_rt_w2_par.aln#L5776) | `(send p msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids.) |
 | [`recv`](../src/xa_air_rt_w2_par.aln#L5888) | `(recv)` | `!actors` | Block (`futex`) until the next mailbox message arrives and return it. |
 | [`recv-timeout`](../src/xa_air_rt_w2_par.aln#L5901) | `(recv-timeout ms)` | `!actors` | Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout. |
-| `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_analysis.aln#L5108)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
+| `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_analysis.aln#L5271)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
 | [`monitor`](../src/xa_air_rt_w2_par.aln#L5994) | `(monitor pid)` | `!actors` | Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`. |
 | [`make-pid`](../src/xa_air_rt_w2_par.aln#L5422) | `(make-pid node-id actor-id)` | `!net` | Construct a remote `pid` targeting `actor-id` on connected node `node-id`. |
 | [`node-listen`](../src/xa_air_rt_w2_par.aln#L6720) | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |
 | [`node-connect`](../src/xa_air_rt_w2_par.aln#L6781) | `(node-connect remote-node-id host port)` | `!net` | Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`). |
-
-### ACR-only networking modules
-
-Compile with `--acr --lib-dir lib`. These are imports, not additional builtins:
-
-- [`acr_ws`](../lib/acr_ws.aln): `acr-ws-serve(port, handler)` returns an optional `WsServer`; `acr-ws-port` gets the bound port (pass `0` to use an ephemeral port) and `acr-ws-stop` shuts down the server. `acr-ws-connect(host, port, path)` and `acr-ws-upgrade(fd, opts)` return an optional `WsConn`. Use `acr-ws-send-text`, `acr-ws-send-binary`, `acr-ws-send-fragment`, and `acr-ws-ping` to send. `acr-ws-recv` and `acr-ws-recv-timeout` return `nil` on EOF or timeout; otherwise inspect `wsmessage-kind`, `wsmessage-data`, and `wsmessage-code`. Call `acr-ws-close(conn, code, reason)` to close.
-- [`acr_http`](../lib/acr_http.aln): `acr-https-serve` and `acr-https-serve-routes` take an Ed25519 certificate and private seed. Use `acr-https-fetch-pinned` with the server's public key for one request. For keep-alive, use `acr-https-connect-pinned`, pass the updated session returned by `acr-https-session-request` to the next request, and close it with `acr-https-session-close`.
-- [`acr_cluster`](../lib/acr_cluster.aln): `cluster-start(node-id, port)` starts the local registry, `cluster-reg-pid` returns its PID for peers, and `cluster-connect(cluster, peer-node-id, host, peer-port, peer-reg-pid)` connects and synchronizes names. Use `cluster-register`, `cluster-whereis`, `cluster-unregister`, `cluster-nodes`, and `cluster-stop` to manage names and the local registry. Registry traffic uses the authenticated actor transport, not TLS. The separate `cluster-tls-listen` / `cluster-tls-connect-pinned` API uses a 32-byte Ed25519 server-key pin; pass the updated connection returned by `cluster-tls-send` to later calls, and close with `cluster-tls-close`.
-
-Under ACR, `monitor` of a remote PID returns a reference and delivers `(:DOWN ref pid reason)`; `acr_cluster/demonitor` cancels an active remote monitor by reference. Local monitors retain the `(down pid reason)` format. See the [ACR reference](ACR.md) and the runnable [WebSocket/HTTPS](../tests/acr/t29_acr_ws_https.aln) and [distributed registry](../tests/acr/t30_acr_dist_v2.aln) fixtures.
 
 ---
 
@@ -625,13 +617,11 @@ build/alien --lib-dir lib --file app.aln --run main
 
 ### `exp.json` ([`lib/exp/json.aln`](../lib/exp/json.aln))
 
-Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). When object keys repeat, `parse` keeps the last decoded value; use `parse-unique` (or [`exp.sjson`](../lib/exp/SCRIPTING.md#experimental-scripting-modules-libexp)) to reject duplicates.
+Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). When object keys repeat, the last decoded value wins; use [`exp.sjson`](../lib/exp/SCRIPTING.md#experimental-scripting-modules-libexp) to reject duplicates.
 
 | Function / Form | Signature | Cap | Description |
 |---|---|---|---|
 | [`parse`](../lib/exp/json.aln#L318) | `(parse s)` | `pure` | Parse JSON string into `(cons t val)` or `(cons nil err-msg)`. Enforces strict RFC 8259 (rejects leading zeros, non-finite floats, unpaired surrogates, control characters; nesting limit 128). |
-| [`parse-unique`](../lib/exp/json.aln#L324) | `(parse-unique s)` | `pure` | Like `parse`, but rejects any object whose decoded member names repeat (escapes are decoded first, so `"\u0061"` and `"a"` collide), at every depth. |
-| [`parse-array-item`](../lib/exp/json.aln#L321) | `(parse-array-item s)` | `pure` | Like `parse`, but reserves one nesting level for an enclosing array (127 levels inside); [`parse-unique-array-item`](../lib/exp/json.aln#L327) also rejects duplicate names. |
 | [`stringify`](../lib/exp/json.aln#L524) | `(stringify val)` | `pure` | Serialize Alien values (maps, vectors, strings, numbers, booleans, null) to RFC 8259 JSON string (non-finite floats serialize to `null`). |
 | [`get-str`](../lib/exp/json.aln#L536) | `(get-str m key fallback)` | `pure` | Safe string lookup from JSON map `m` returning `fallback` if key is missing or not a string. |
 | [`get-int`](../lib/exp/json.aln#L547) | `(get-int m key fallback)` | `pure` | Safe integer lookup with 61-bit fixnum bounds protection `[-1152921504606846976, 1152921504606846975]`, avoiding runtime integer conversion overflow. |

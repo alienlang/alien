@@ -5,7 +5,7 @@ package alien
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -239,10 +239,10 @@ type XafzWorkerRes = []any
 type XafzPoolRes = []any
 
 // List of worker actor process IDs in the bounded parallel pool.
-type XafzPidList = []AlPid
+type XafzPidList = []AlPid[any]
 
 // Map from worker actor PID to active job metadata.
-type XafzActiveMap = map[AlPid]XafzJobMetaT
+type XafzActiveMap = map[AlPid[any]]XafzJobMetaT
 
 // Map from deterministic job index to settled worker result tuple.
 type XafzPoolResMap = map[int64]XafzPoolRes
@@ -2565,7 +2565,7 @@ func xafJobMeta(job []any) XafzJobMetaT {
 
 // Receive fuzz jobs from the coordinator, run each under xa-try, and send tagged results back until nil shutdown.
 // !caps: (!actors !fs !exec !try)
-func xafPoolWorkerLoop(parent AlPid, cfg XafzCfg, td string) any {
+func xafPoolWorkerLoop(parent AlPid[any], cfg XafzCfg, td string) any {
 	cont := func() any {
 		__xar_msg := alRecv() // recv-match
 		if (__xar_msg == nil) {
@@ -2600,14 +2600,14 @@ func xafPoolWorkerLoop(parent AlPid, cfg XafzCfg, td string) any {
 
 // Actor entrypoint that reconstructs worker config from spawn arguments and enters the job loop.
 // !caps: (!actors !fs !exec !try)
-func xafPoolWorker(parent AlPid, td string, comp string, optBin string, evalBin string, airEvalBin string, irVer string, irVerify bool, leanTool string, leanBin any, leanOracle bool) any {
+func xafPoolWorker(parent AlPid[any], td string, comp string, optBin string, evalBin string, airEvalBin string, irVer string, irVerify bool, leanTool string, leanBin any, leanOracle bool) any {
 	cfg := xafWorkerCfg(comp, optBin, evalBin, airEvalBin, irVer, irVerify, leanTool, leanBin, leanOracle)
 	return xafPoolWorkerLoop(parent, cfg, td)
 }
 
 // Spawn and monitor n worker actors for bounded parallel fuzz execution.
 // !caps: (!actors !fs !exec !try)
-func xafSpawnPoolWorkers(parent AlPid, n int64, td string, cfg XafzCfg, acc XafzPidList) XafzPidList {
+func xafSpawnPoolWorkers(parent AlPid[any], n int64, td string, cfg XafzCfg, acc XafzPidList) XafzPidList {
 	if (n <= 0) {
 		return acc
 	} else {

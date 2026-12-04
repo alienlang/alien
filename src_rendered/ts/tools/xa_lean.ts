@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 918 fns, 0 structs | 66 effectful]
+// [Alien pure view (ts) | 942 fns, 0 structs | 69 effectful]
 // effects: sys-exec=6, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -983,6 +983,7 @@ export function xalBuiltinArityRange(op: unknown): unknown {
     case sym("stringp"):
     case sym("vecp"):
     case sym("mapp"):
+    case sym("pidp"):
     case sym("i64-vecp"):
     case sym("f64-vecp"):
     case sym("f32-vecp"):
@@ -1271,6 +1272,10 @@ export function xalPureBuiltinP(op: unknown): unknown {
     {
       return true;
     }
+    case sym("pidp"):
+    {
+      return true;
+    }
     case sym("i64-vecp"):
     {
       return true;
@@ -1546,15 +1551,27 @@ export function xalPureBuiltinP(op: unknown): unknown {
   }
 }
 
-/** Parses a let/bind/lambda target into `(vec sym has-ty ty)` (or nil on nil/t rebinding or bad shape). */
+/** Recognizes the variadic `&rest` parameter delimiter symbol (case-insensitively). */
+export function xalRestSymP(x: unknown): unknown {
+  return (
+    symbolp(x) &&
+    (
+      al_bool((!(x === null))) &&
+      (al_bool((!(al_eq(x, true)))) && al_equal(stringDowncase(String(x)), "&rest"))
+    )
+  );
+}
+
+/** Parses a let/bind/lambda target into `(vec sym has-ty ty)` (or nil on nil/t/&rest rebinding or bad shape). */
 export function xalLetLhsParts(lhs: unknown): unknown {
-  if ((symbolp(lhs) && (!(lhs === null)) && (!(al_eq(lhs, true))))) {
+  if ((symbolp(lhs) && (!(lhs === null)) && (!(al_eq(lhs, true))) && (!al_truthy(xalRestSymP(lhs))))) {
     return [lhs, null, null];
   } else if ((pairp(lhs) &&
     (xalProperListLen(lhs) === 2n) &&
     symbolp(head(lhs)) &&
     (!(head(lhs) === null)) &&
-    (!(al_truthy(xalnTagP(lhs, true)))))) {
+    (!(al_truthy(xalnTagP(lhs, true)))) &&
+    (!al_truthy(xalRestSymP(head(lhs)))))) {
     return [head(lhs), true, head(tail(lhs))];
   } else {
     return null;
@@ -1597,11 +1614,7 @@ export function xalAvalGuardSupportedP(ty: unknown): unknown {
     return true;
   } else if (symbolp(ty)) {
     const s = xalUnbangTypeStr(ty);
-    return al_bool((!(al_equal(s, "fn") ||
-      al_equal(s, "function") ||
-      al_equal(s, "slice") ||
-      al_equal(s, "pid") ||
-      al_equal(s, "future"))));
+    return al_bool((!(al_equal(s, "fn") || al_equal(s, "function") || al_equal(s, "slice") || al_equal(s, "future"))));
   } else if ((pairp(ty) && al_truthy(xalProperListP(ty)) && symbolp(head(ty)))) {
     const s = xalUnbangTypeStr(head(ty));
     const args = tail(ty);
@@ -1609,6 +1622,10 @@ export function xalAvalGuardSupportedP(ty: unknown): unknown {
       return null;
     } else if (al_equal(s, "?")) {
       return (pairp(args) ? xalAvalGuardSupportedP(head(args)) : null);
+    } else if (al_equal(s, "pid")) {
+      return (pairp(args) ? ((tail(args) === null) ? xalAvalGuardSupportedP(head(args)) : null) : null);
+    } else if (al_equal(s, "or")) {
+      return ((xalProperListLen(args) >= 2n) ? xalOptTypesAvalGuardSupportedP(args) : null);
     } else if (al_equal(s, "tuple")) {
       return true;
     } else if (al_equal(s, "struct")) {
@@ -1695,12 +1712,39 @@ export function xalValidMvBindersP(bnds: unknown, tmap: unknown, epset: unknown,
   }
 }
 
-/** Parses a lambda parameter list of bare or typed (sym T) binders while rejecting duplicates, nil/t rebinding, and explicit nil/t/_ types. */
+/** Parses a lambda parameter list of bare or typed (sym T) binders plus optional trailing `&rest` param, rejecting duplicates and invalid types. */
 export function xalParseLambdaParamsLoop(ps: unknown, seen: unknown, names: unknown, types: unknown): unknown {
   if ((ps === null)) {
-    return cons(true, cons(reverse(names), reverse(types)));
+    return cons(true, [reverse(names), reverse(types), null, null, null]);
   } else if ((!pairp(ps))) {
     return cons(null, null);
+  } else if (al_truthy(xalRestSymP(head(ps)))) {
+    if ((pairp(tail(ps)) && (tail(tail(ps)) === null))) {
+      const lp = xalLetLhsParts(head(tail(ps)));
+      if (((lp === null) ||
+        (al_truthy(al_at(lp, 1n)) &&
+          ((al_at(lp, 2n) === null) || al_eq(al_at(lp, 2n), true) || al_eq(al_at(lp, 2n), sym("_")))))) {
+        return cons(null, null);
+      } else {
+        const key = stringDowncase(String(al_at(lp, 0n)));
+        if (seen.has(key)) {
+          return cons(null, null);
+        } else {
+          return cons(
+            true,
+            [
+              reverse(names),
+              reverse(types),
+              true,
+              al_at(lp, 0n),
+              (al_truthy(al_at(lp, 1n)) ? al_at(lp, 2n) : null)
+            ]
+          );
+        }
+      }
+    } else {
+      return cons(null, null);
+    }
   } else {
     const lp = xalLetLhsParts(head(ps));
     if (((lp === null) ||
@@ -1718,7 +1762,7 @@ export function xalParseLambdaParamsLoop(ps: unknown, seen: unknown, names: unkn
   }
 }
 
-/** Parses `(lambda ((x T1) y) [-> RetType] body...)` into `(vec params ptypes has-ret ret-ty body)` or nil on bad syntax. */
+/** Parses `(lambda ((x T1) y [&rest (xs (list T))]) [-> RetType] body...)` into an 8-slot vector or nil on bad syntax. */
 export function xalParseLambdaForm(expr: unknown): unknown {
   if ((pairp(expr) &&
     al_truthy(xalProperListP(expr)) &&
@@ -1729,17 +1773,21 @@ export function xalParseLambdaForm(expr: unknown): unknown {
     if ((head(pr) === null)) {
       return null;
     } else {
-      const params = head(tail(pr));
-      const ptypes = tail(tail(pr));
+      const pi = tail(pr);
+      const params = al_at(pi, 0n);
+      const ptypes = al_at(pi, 1n);
+      const hasRest = al_at(pi, 2n);
+      const rname = al_at(pi, 3n);
+      const rty = al_at(pi, 4n);
       const rest = tail(tail(expr));
       if ((pairp(rest) && al_truthy(xalArrowSymP(head(rest))))) {
         if ((pairp(tail(rest)) && pairp(tail(tail(rest))))) {
-          return [params, ptypes, true, head(tail(rest)), tail(tail(rest))];
+          return [params, ptypes, true, head(tail(rest)), tail(tail(rest)), hasRest, rname, rty];
         } else {
           return null;
         }
       } else if (pairp(rest)) {
-        return [params, ptypes, null, null, rest];
+        return [params, ptypes, null, null, rest, hasRest, rname, rty];
       } else {
         return null;
       }
@@ -2055,8 +2103,18 @@ export function xalCheckExprPureLoop(stk: unknown, ctx: unknown, allowed: unknow
       const hd = head(expr);
       if ((pairp(hd) && al_eq(head(hd), sym("lambda")))) {
         const li = xalParseLambdaForm(hd);
-        if (((!(li === null)) &&
-          al_truthy(xalProperListP(tail(expr))) &&
+        if ((li === null)) {
+          return cons(null, ("purity violation in " + ctx + ": malformed or invalid lambda application"));
+        } else if (al_truthy(al_at(li, 5n))) {
+          if (((!(al_at(li, 7n) === null)) && (!(al_truthy(xalRestListTypeP(al_at(li, 7n), tmap, epset)))))) {
+            return cons(null, ("Type error: invalid &rest parameter type in lambda in " + ctx));
+          } else {
+            return cons(
+              null,
+              ("Lean verify error: variadic &rest parameter in lambda in " + ctx + " is unsupported in pure Lean extraction")
+            );
+          }
+        } else if ((al_truthy(xalProperListP(tail(expr))) &&
           (xalProperListLen(tail(expr)) === xalProperListLen(al_at(li, 0n))) &&
           al_truthy(xalCheckOptTypesValidEffP(al_at(li, 1n), tmap, epset, null, true)) &&
           al_truthy(xalOptTypesPureOkP(al_at(li, 1n))) &&
@@ -2080,8 +2138,18 @@ export function xalCheckExprPureLoop(stk: unknown, ctx: unknown, allowed: unknow
         return cons(null, ("purity violation in " + ctx + ": forbidden impure form (" + String(hd) + " ...)"));
       } else if (al_eq(hd, sym("lambda"))) {
         const li = xalParseLambdaForm(expr);
-        if (((!(li === null)) &&
-          al_truthy(xalCheckOptTypesValidEffP(al_at(li, 1n), tmap, epset, null, true)) &&
+        if ((li === null)) {
+          return cons(null, ("purity violation in " + ctx + ": malformed or invalid lambda form"));
+        } else if (al_truthy(al_at(li, 5n))) {
+          if (((!(al_at(li, 7n) === null)) && (!(al_truthy(xalRestListTypeP(al_at(li, 7n), tmap, epset)))))) {
+            return cons(null, ("Type error: invalid &rest parameter type in lambda in " + ctx));
+          } else {
+            return cons(
+              null,
+              ("Lean verify error: variadic &rest parameter in lambda in " + ctx + " is unsupported in pure Lean extraction")
+            );
+          }
+        } else if ((al_truthy(xalCheckOptTypesValidEffP(al_at(li, 1n), tmap, epset, null, true)) &&
           al_truthy(xalOptTypesPureOkP(al_at(li, 1n))) &&
           al_truthy(xalOptTypesAvalGuardSupportedP(al_at(li, 1n))) &&
           ((al_at(li, 2n) === null) ||
@@ -2484,29 +2552,64 @@ export function xalDataCtorLets(names: XalStrList, es: XalStrList): string {
   }
 }
 
-/** Tail-recursively parses bare, typed (x ty), and refined (x ty pred) parameter declarations. */
-export function xalParseParamListLoop(ps: unknown, names: unknown, types: unknown, hasT: unknown, preqs: unknown): unknown {
+/** Tail-recursively parses bare, typed (x ty), refined (x ty pred), and optional trailing `&rest` parameter declarations. */
+export function xalParseParamListLoop(ps: unknown, allowRest: unknown, names: unknown, types: unknown, hasT: unknown, preqs: unknown): unknown {
   if ((ps === null)) {
-    return cons(true, [reverse(names), reverse(types), hasT, reverse(preqs)]);
+    return cons(true, [reverse(names), reverse(types), hasT, reverse(preqs), null, null, null]);
   } else if ((!pairp(ps))) {
     return cons(null, null);
   } else {
     const p = head(ps);
-    if (symbolp(p)) {
-      return xalParseParamListLoop(tail(ps), cons(p, names), cons(null, types), hasT, preqs);
-    } else if ((pairp(p) && (xalProperListLen(p) === 2n) && symbolp(head(p)) && (!(head(p) === null)))) {
-      return xalParseParamListLoop(tail(ps), cons(head(p), names), cons(head(tail(p)), types), true, preqs);
-    } else if ((pairp(p) && (xalProperListLen(p) === 3n) && symbolp(head(p)) && (!(head(p) === null)))) {
-      return xalParseParamListLoop(tail(ps), cons(head(p), names), cons(head(tail(p)), types), true, cons(nth(2n, p), preqs));
+    if (al_truthy(xalRestSymP(p))) {
+      if ((al_truthy(allowRest) && pairp(tail(ps)) && (tail(tail(ps)) === null))) {
+        const rp = head(tail(ps));
+        if ((symbolp(rp) && (!(rp === null)) && (!(al_eq(rp, true))) && (!al_truthy(xalRestSymP(rp))))) {
+          return cons(true, [reverse(names), reverse(types), hasT, reverse(preqs), true, rp, null]);
+        } else if ((pairp(rp) &&
+          al_truthy(xalProperListP(rp)) &&
+          (xalProperListLen(rp) === 2n) &&
+          symbolp(head(rp)) &&
+          (!(head(rp) === null)) &&
+          (!(al_eq(head(rp), true))) &&
+          (!al_truthy(xalRestSymP(head(rp)))) &&
+          (!(head(tail(rp)) === null)) &&
+          (!(al_eq(head(tail(rp)), true))) &&
+          (!(al_eq(head(tail(rp)), sym("_")))))) {
+          return cons(true, [reverse(names), reverse(types), true, reverse(preqs), true, head(rp), head(tail(rp))]);
+        } else {
+          return cons(null, null);
+        }
+      } else {
+        return cons(null, null);
+      }
+    } else if (symbolp(p)) {
+      return xalParseParamListLoop(tail(ps), allowRest, cons(p, names), cons(null, types), hasT, preqs);
+    } else if ((pairp(p) &&
+      (xalProperListLen(p) === 2n) &&
+      symbolp(head(p)) &&
+      (!(head(p) === null)) &&
+      (!al_truthy(xalRestSymP(head(p)))))) {
+      return xalParseParamListLoop(tail(ps), allowRest, cons(head(p), names), cons(head(tail(p)), types), true, preqs);
+    } else if ((pairp(p) &&
+      (xalProperListLen(p) === 3n) &&
+      symbolp(head(p)) &&
+      (!(head(p) === null)) &&
+      (!al_truthy(xalRestSymP(head(p)))))) {
+      return xalParseParamListLoop(tail(ps), allowRest, cons(head(p), names), cons(head(tail(p)), types), true, cons(nth(2n, p), preqs));
     } else {
       return cons(null, null);
     }
   }
 }
 
-/** Parses a function/struct/variant parameter list into names, type annotations, typed-flag, and preconditions. */
+/** Parses a parameter list with explicit control over whether a trailing `&rest` parameter is permitted. */
+export function xalParseParamListWith(ps: unknown, allowRest: unknown): unknown {
+  return xalParseParamListLoop(ps, allowRest, null, null, null, null);
+}
+
+/** Parses a struct/variant field list (disallowing `&rest`) into names, type annotations, typed-flag, and preconditions. */
 export function xalParseParamList(ps: unknown): unknown {
-  return xalParseParamListLoop(ps, null, null, null, null);
+  return xalParseParamListWith(ps, null);
 }
 
 /** Recognizes the `->` return-type delimiter symbol in function headers. */
@@ -2828,7 +2931,22 @@ export function xalTypeExprListP(xs: unknown, tmap: unknown, allowBang: unknown)
   return xalTypeExprListEffP(xs, tmap, null, allowBang);
 }
 
-/** Recognizes valid built-in, nullable, tuple, future, effect-annotated fn, and user Alien type expressions. */
+/** Validates union `(or T1 T2 ...)` members: forbids `!unique`, rejects all-nil unions, allows `nil` beside non-nil types. */
+export function xalOrMemberListEffP(xs: unknown, tmap: unknown, epset: unknown, hasNonNil: unknown): unknown {
+  if ((xs === null)) {
+    return hasNonNil;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else if ((head(xs) === null)) {
+    return xalOrMemberListEffP(tail(xs), tmap, epset, hasNonNil);
+  } else if (al_truthy(xalTypeExprPWithEff(head(xs), tmap, epset, null, true))) {
+    return xalOrMemberListEffP(tail(xs), tmap, epset, true);
+  } else {
+    return null;
+  }
+}
+
+/** Recognizes valid built-in, nullable, union, parameterized pid, tuple, future, effect-annotated fn, and user Alien type expressions. */
 export function xalTypeExprPWithEff(expr: unknown, tmap: unknown, epset: unknown, allowBang: unknown, inArg: unknown): unknown {
   if ((expr === null)) {
     return al_bool((inArg === null));
@@ -2863,12 +2981,17 @@ export function xalTypeExprPWithEff(expr: unknown, tmap: unknown, epset: unknown
       al_equal(s, "vec") ||
       al_equal(s, "pvec") ||
       al_equal(s, "?") ||
-      al_equal(s, "future"))) {
+      al_equal(s, "future") ||
+      al_equal(s, "pid"))) {
       return ((n === 1n) ? xalTypeExprPWithEff(head(args), tmap, epset, null, true) : null);
+    } else if (al_equal(s, "or")) {
+      return ((n >= 2n) ? xalOrMemberListEffP(args, tmap, epset, null) : null);
     } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
       return ((n === 2n) ? xalTypeExprListEffP(args, tmap, epset, null) : null);
-    } else if ((al_equal(s, "values") || al_equal(s, "tuple"))) {
+    } else if (al_equal(s, "tuple")) {
       return ((n >= 1n) ? xalTypeExprListEffP(args, tmap, epset, null) : null);
+    } else if (al_equal(s, "values")) {
+      return ((inArg === null) ? ((n >= 1n) ? xalTypeExprListEffP(args, tmap, epset, null) : null) : null);
     } else if (al_equal(s, "struct")) {
       return (
         al_bool((n === 1n)) &&
@@ -2911,6 +3034,23 @@ export function xalTypeExprPWithEff(expr: unknown, tmap: unknown, epset: unknown
       const nt = ((tmap === null) ? 0n : al_map_get_or(tmap, hd, 0n));
       return ((nt > 0n) ? ((n === nt) ? xalTypeExprListEffP(args, tmap, epset, null) : null) : null);
     }
+  } else {
+    return null;
+  }
+}
+
+/** Validates that a `&rest` parameter's expanded type annotation is `list` or `(list T)` with a valid non-unique element type. */
+export function xalRestListTypeP(ty: unknown, tmap: unknown, epset: unknown): unknown {
+  if ((symbolp(ty) && (!(ty === null)) && (!(al_eq(ty, true))) && (!al_truthy(xalSymBangP(ty))))) {
+    return al_equal(stringDowncase(String(ty)), "list");
+  } else if ((pairp(ty) &&
+    al_truthy(xalProperListP(ty)) &&
+    (xalProperListLen(ty) === 2n) &&
+    symbolp(head(ty)) &&
+    (!(head(ty) === null)) &&
+    (!al_truthy(xalSymBangP(head(ty)))) &&
+    al_equal(stringDowncase(String(head(ty))), "list"))) {
+    return xalTypeExprPWithEff(head(tail(ty)), tmap, epset, null, true);
   } else {
     return null;
   }
@@ -3024,7 +3164,10 @@ export function xalRetPredHeadP(p0: unknown): unknown {
                                                             al_equal(s, "pvecp") ||
                                                             (
                                                               al_equal(s, "mapp") ||
-                                                              (al_equal(s, "numberp") || (al_equal(s, "stringp") || al_equal(s, "symbolp")))
+                                                              (
+                                                                al_equal(s, "pidp") ||
+                                                                (al_equal(s, "numberp") || (al_equal(s, "stringp") || al_equal(s, "symbolp")))
+                                                              )
                                                             )
                                                           )
                                                         )
@@ -3072,7 +3215,7 @@ export function xalTparamsHasNameP(tps: unknown, name: unknown): unknown {
  * Splits a return type `(ty pred)` into base type and postcondition exactly like the compiler's return splitter
  * (xa-split-ret-refinement-tp), so a refinement the compiler checks at runtime is never read as a type (V-03).
  */
-export function xalSplitRetRefinementIn(rawret: unknown, tmap: unknown, resIsTp: unknown): unknown {
+export function xalSplitRetRefinementIn(rawret: unknown, tmap: unknown, epset: unknown, resIsTp: unknown): unknown {
   if ((pairp(rawret) && (xalProperListLen(rawret) === 2n))) {
     const t0 = head(rawret);
     const p0 = nth(1n, rawret);
@@ -3089,10 +3232,13 @@ export function xalSplitRetRefinementIn(rawret: unknown, tmap: unknown, resIsTp:
         al_equal(ts, "function") ||
         al_equal(ts, "struct") ||
         al_equal(ts, "?") ||
-        al_equal(ts, "tuple"))) {
+        al_equal(ts, "tuple") ||
+        al_equal(ts, "or"))) {
         return cons(rawret, null);
       } else if ((nt > 0n)) {
-        if (((nt === 1n) && (!al_truthy(mres)) && al_truthy(xalTypeExprPWith(p0, tmap, null, true)))) {
+        if (((nt === 1n) &&
+          (!al_truthy(mres)) &&
+          al_truthy(xalTypeExprPWithEff(p0, tmap, epset, null, true)))) {
           return cons(rawret, null);
         } else if (al_truthy(mres)) {
           return cons(t0, p0);
@@ -3103,8 +3249,14 @@ export function xalSplitRetRefinementIn(rawret: unknown, tmap: unknown, resIsTp:
         al_equal(ts, "vec") ||
         al_equal(ts, "pvec") ||
         al_equal(ts, "!vec") ||
-        al_equal(ts, "future"))) {
-        if ((al_truthy(mres) || al_truthy(xalRetPredHeadP(p0)))) {
+        al_equal(ts, "future") ||
+        al_equal(ts, "pid"))) {
+        if (((!al_truthy(mres)) &&
+          symbolp(head(p0)) &&
+          al_equal(stringDowncase(String(head(p0))), "or") &&
+          al_truthy(xalTypeExprPWithEff(p0, tmap, epset, null, true)))) {
+          return cons(rawret, null);
+        } else if ((al_truthy(mres) || al_truthy(xalRetPredHeadP(p0)))) {
           return cons(t0, p0);
         } else {
           return cons(rawret, null);
@@ -3120,7 +3272,7 @@ export function xalSplitRetRefinementIn(rawret: unknown, tmap: unknown, resIsTp:
 
 /** Splits a return type `(ty pred)` when `result` is not shadowed by a generic type parameter. */
 export function xalSplitRetRefinementWith(rawret: unknown, tmap: unknown): unknown {
-  return xalSplitRetRefinementIn(rawret, tmap, null);
+  return xalSplitRetRefinementIn(rawret, tmap, null, null);
 }
 
 /** Strips leading `(requires ...)`, `(ensures ...)`, and `(decreases ...)` clauses from a function body. */
@@ -3156,12 +3308,18 @@ export function xalReservedTypeNameP(sym_2: unknown): unknown {
           (
             al_equal(s, "future") ||
             (
-              al_equal(s, "values") ||
+              al_equal(s, "or") ||
               (
-                al_equal(s, "struct") ||
+                al_equal(s, "&rest") ||
                 (
-                  al_equal(s, "data") ||
-                  (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                  al_equal(s, "values") ||
+                  (
+                    al_equal(s, "struct") ||
+                    (
+                      al_equal(s, "data") ||
+                      (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                    )
+                  )
                 )
               )
             )
@@ -3310,7 +3468,7 @@ export function xalParseTypeAliasHeaderChecked(hdr: unknown): unknown {
   }
 }
 
-/** Returns nil or (vec nm params body ptypes ret-ty has-t reqs ens decs cap-mode cap-err cap-spec tparams eparams) */
+/** Returns nil or (vec nm params body ptypes ret-ty has-t reqs ens decs cap-mode cap-err cap-spec tparams eparams has-rest rest-name rest-ty) */
 export function xalParseDefunFormWith(f: unknown, tmap: unknown): unknown {
   if ((pairp(f) &&
     (al_truthy(xalnTagP(f, sym("defun"))) ||
@@ -3318,7 +3476,7 @@ export function xalParseDefunFormWith(f: unknown, tmap: unknown): unknown {
       al_truthy(xalnTagP(f, sym("def"))) ||
       al_truthy(xalnTagP(f, sym("def-")))) &&
     (xalProperListLen(f) >= 4n))) {
-    return xalLetOkNil(hdr(xalParseDefunHeaderChecked(head(tail(f))))(info(xalParseParamList(nth(2n, f)))), (() => {
+    return xalLetOkNil(hdr(xalParseDefunHeaderChecked(head(tail(f))))(info(xalParseParamListWith(nth(2n, f), true))), (() => {
       const fnm = al_at(hdr, 0n);
       const tparams = al_at(hdr, 1n);
       const eparams = al_at(hdr, 2n);
@@ -3328,10 +3486,13 @@ export function xalParseDefunFormWith(f: unknown, tmap: unknown): unknown {
       const ptypes = al_at(info, 1n);
       const hasPt = al_at(info, 2n);
       const preqs = al_at(info, 3n);
+      const hasRest = al_at(info, 4n);
+      const restName = al_at(info, 5n);
+      const restTy = al_at(info, 6n);
       const after = tail(tail(tail(f)));
       if ((pairp(after) && al_truthy(xalArrowSymP(head(after))))) {
         if ((xalProperListLen(after) >= 3n)) {
-          const rr = xalSplitRetRefinementIn(head(tail(after)), tmap2, xalTparamsHasNameP(tparams, "result"));
+          const rr = xalSplitRetRefinementIn(head(tail(after)), tmap2, epset, xalTparamsHasNameP(tparams, "result"));
           const retTy = head(rr);
           const retPred = tail(rr);
           const rest1 = tail(tail(after));
@@ -3358,7 +3519,10 @@ export function xalParseDefunFormWith(f: unknown, tmap: unknown): unknown {
               al_at(cvec, 1n),
               al_at(cvec, 2n),
               tparams,
-              eparams
+              eparams,
+              hasRest,
+              restName,
+              restTy
             ];
           }
         } else {
@@ -3387,7 +3551,10 @@ export function xalParseDefunFormWith(f: unknown, tmap: unknown): unknown {
             al_at(cvec, 1n),
             al_at(cvec, 2n),
             tparams,
-            eparams
+            eparams,
+            hasRest,
+            restName,
+            restTy
           ];
         }
       }
@@ -3807,6 +3974,175 @@ export function xalTaExpandTypeListBudget(xs: unknown, amap: unknown, subst: unk
   }
 }
 
+/** Wraps a type in `(? ...)` while collapsing idempotent `(? (? T))` to `(? T)`. */
+export function xalTaMakeOpt(inner: unknown): unknown {
+  if ((pairp(inner) &&
+    al_truthy(xalProperListP(inner)) &&
+    symbolp(head(inner)) &&
+    al_equal(stringDowncase(String(head(inner))), "?") &&
+    (xalProperListLen(tail(inner)) === 1n))) {
+    return inner;
+  } else {
+    return [sym("?"), inner];
+  }
+}
+
+/** Canonicalizes built-in primitive type synonym symbols (int/fixnum -> i64, string -> str, etc.) for union deduplication. */
+export function xalCanonPrimSym(s: unknown): unknown {
+  const low = stringDowncase(String(s));
+  if ((al_equal(low, "i64") || al_equal(low, "int") || al_equal(low, "fixnum"))) {
+    return sym("i64");
+  } else if ((al_equal(low, "f64") || al_equal(low, "float"))) {
+    return sym("f64");
+  } else if ((al_equal(low, "bool") || al_equal(low, "boolean"))) {
+    return sym("bool");
+  } else if ((al_equal(low, "str") || al_equal(low, "string"))) {
+    return sym("str");
+  } else if ((al_equal(low, "sym") || al_equal(low, "symbol"))) {
+    return sym("sym");
+  } else if ((al_equal(low, "vec") || al_equal(low, "vector"))) {
+    return sym("vec");
+  } else if ((al_equal(low, "fn") || al_equal(low, "function"))) {
+    return sym("fn");
+  } else if ((al_equal(low, "any") || al_equal(low, "val"))) {
+    return sym("any");
+  } else if (al_equal(low, "list")) {
+    return sym("list");
+  } else if (al_equal(low, "pair")) {
+    return sym("pair");
+  } else if (al_equal(low, "map")) {
+    return sym("map");
+  } else if (al_equal(low, "pvec")) {
+    return sym("pvec");
+  } else if (al_equal(low, "pid")) {
+    return sym("pid");
+  } else if (al_equal(low, "tuple")) {
+    return sym("tuple");
+  } else if (al_equal(low, "or")) {
+    return sym("or");
+  } else if (al_equal(low, "?")) {
+    return sym("?");
+  } else if (al_equal(low, "i64-vec")) {
+    return sym("i64-vec");
+  } else if (al_equal(low, "f64-vec")) {
+    return sym("f64-vec");
+  } else if (al_equal(low, "f32-vec")) {
+    return sym("f32-vec");
+  } else if (al_equal(low, "i32-vec")) {
+    return sym("i32-vec");
+  } else if (al_equal(low, "u8-vec")) {
+    return sym("u8-vec");
+  } else {
+    return s;
+  }
+}
+
+/** Recursively canonicalizes built-in primitive type synonyms across a list of type expressions. */
+export function xalCanonPrimTypeList(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xalCanonPrimTypeList(tail(xs), cons(xalCanonPrimTypeExpr(head(xs)), acc));
+  }
+}
+
+/** Recursively canonicalizes primitive type synonyms inside a type expression for union member deduplication. */
+export function xalCanonPrimTypeExpr(ty: unknown): unknown {
+  if (((ty === null) || al_eq(ty, true))) {
+    return ty;
+  } else if (symbolp(ty)) {
+    return xalCanonPrimSym(ty);
+  } else if ((pairp(ty) && al_truthy(xalProperListP(ty)) && symbolp(head(ty)) && (!(head(ty) === null)))) {
+    const hd = head(ty);
+    const hs = stringDowncase(String(hd));
+    const n = xalProperListLen(ty);
+    if (al_equal(hs, "struct")) {
+      return ty;
+    } else if (((al_equal(hs, "fn") || al_equal(hs, "function")) &&
+      ((n === 3n) || (n === 4n)) &&
+      al_truthy(xalProperListP(head(tail(ty)))))) {
+      const ps = xalCanonPrimTypeList(head(tail(ty)), null);
+      const rt = xalCanonPrimTypeExpr(nth(2n, ty));
+      if ((n === 4n)) {
+        return [sym("fn"), ps, rt, nth(3n, ty)];
+      } else {
+        return [sym("fn"), ps, rt];
+      }
+    } else {
+      return cons(xalCanonPrimSym(hd), xalCanonPrimTypeList(tail(ty), null));
+    }
+  } else {
+    return ty;
+  }
+}
+
+/** Checks structural membership of a canonicalized type expression in a list. */
+export function xalTypeMemberP(ty: unknown, xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(ty, head(xs))) {
+    return true;
+  } else {
+    return xalTypeMemberP(ty, tail(xs));
+  }
+}
+
+/** Detects top-level `!unique` type forms (bare `!vec` or compound `(!vec T)` / `(!map K V)`) forbidden in unions. */
+export function xalTypeIsUniqueP(ty: unknown): unknown {
+  if (symbolp(ty)) {
+    return ((!(ty === null)) ? ((!(al_eq(ty, true))) ? xalSymBangP(ty) : null) : null);
+  } else if ((pairp(ty) && symbolp(head(ty)) && (!(head(ty) === null)))) {
+    return xalSymBangP(head(ty));
+  } else {
+    return null;
+  }
+}
+
+/** Flattens nested `(or ...)` and `(? T)`, rejects `!unique`/`t`/`_`/`(values ...)`, canonicalizes synonyms, and deduplicates members. */
+export function xalTaFlattenOr(xs: unknown, nonNilRev: unknown, hasNil: unknown): unknown {
+  if ((xs === null)) {
+    return cons(true, cons(hasNil, reverse(nonNilRev)));
+  } else {
+    const m = head(xs);
+    if ((m === null)) {
+      return xalTaFlattenOr(tail(xs), nonNilRev, true);
+    } else if ((al_eq(m, true) || al_eq(m, sym("_")))) {
+      return cons(null, ("Type error: invalid member " + String(m) + " in union type or"));
+    } else if (al_truthy(xalTypeIsUniqueP(m))) {
+      return cons(null, ("Type error: unique '!' type is not allowed inside (or ...) union: " + formatSexp(m)));
+    } else if ((pairp(m) &&
+      al_truthy(xalProperListP(m)) &&
+      symbolp(head(m)) &&
+      (!(head(m) === null)) &&
+      (!al_truthy(xalSymBangP(head(m)))) &&
+      al_equal(stringDowncase(String(head(m))), "values"))) {
+      return cons(null, "Type error: (values ...) is not allowed inside (or ...) union");
+    } else if ((pairp(m) &&
+      al_truthy(xalProperListP(m)) &&
+      symbolp(head(m)) &&
+      (!(head(m) === null)) &&
+      (!al_truthy(xalSymBangP(head(m)))) &&
+      al_equal(stringDowncase(String(head(m))), "or"))) {
+      return xalTaFlattenOr(xalAppendFast(tail(m), tail(xs)), nonNilRev, hasNil);
+    } else if ((pairp(m) &&
+      al_truthy(xalProperListP(m)) &&
+      (xalProperListLen(m) === 2n) &&
+      symbolp(head(m)) &&
+      (!(head(m) === null)) &&
+      (!al_truthy(xalSymBangP(head(m)))) &&
+      al_equal(stringDowncase(String(head(m))), "?"))) {
+      return xalTaFlattenOr(cons(head(tail(m)), tail(xs)), nonNilRev, true);
+    } else {
+      const cm = xalCanonPrimTypeExpr(m);
+      if (al_truthy(xalTypeMemberP(cm, nonNilRev))) {
+        return xalTaFlattenOr(tail(xs), nonNilRev, hasNil);
+      } else {
+        return xalTaFlattenOr(tail(xs), cons(cm, nonNilRev), hasNil);
+      }
+    }
+  }
+}
+
 /** Expands type aliases in one type expression with a shared step/node budget, rejecting cycles, arity errors, and DoS blowups. */
 export function xalTaExpandTypeBudget(ty: unknown, amap: unknown, subst: unknown, active: unknown, depth: unknown, budget: unknown): unknown {
   if ((budget <= 0n)) {
@@ -3856,16 +4192,33 @@ export function xalTaExpandTypeBudget(ty: unknown, amap: unknown, subst: unknown
       if ((!(n === 1n))) {
         return cons(null, ("Type error: nullable type ? expects 1 type argument, got " + String(n)));
       } else {
-        return xalLetOk((er(xalTaExpandTypeBudget(head(args), amap, subst, active, depth, b1)))(), (() => {
-          const inner = head(er);
-          if ((pairp(inner) &&
-            al_truthy(xalProperListP(inner)) &&
-            symbolp(head(inner)) &&
-            al_equal(stringDowncase(String(head(inner))), "?") &&
-            (xalProperListLen(tail(inner)) === 1n))) {
-            return cons(true, cons(inner, tail(er)));
+        return xalLetOk((er(xalTaExpandTypeBudget(head(args), amap, subst, active, depth, b1)))(), cons(true, cons(xalTaMakeOpt(head(er)), tail(er))));
+      }
+    } else if (al_equal(s, "pid")) {
+      if ((!(n === 1n))) {
+        return cons(null, ("Type error: pid type expects 1 type argument, got " + String(n)));
+      } else {
+        return xalLetOk((er(xalTaExpandTypeBudget(head(args), amap, subst, active, depth, b1)))(), cons(true, cons([sym("pid"), head(er)], tail(er))));
+      }
+    } else if (al_equal(s, "or")) {
+      if ((n < 2n)) {
+        return cons(null, ("Type error: union type or expects at least 2 type arguments, got " + String(n)));
+      } else {
+        return xalLetOk((eargs(xalTaExpandTypeListBudget(args, amap, subst, active, depth, b1, null)))(flat(xalTaFlattenOr(head(eargs), null, null))), (() => {
+          const hasNil = head(flat);
+          const mems = tail(flat);
+          if ((mems === null)) {
+            return cons(null, "Type error: union type or cannot contain only nil");
+          } else if (al_truthy(hasNil)) {
+            if ((tail(mems) === null)) {
+              return cons(true, cons(xalTaMakeOpt(head(mems)), tail(eargs)));
+            } else {
+              return cons(true, cons([sym("?"), cons(sym("or"), mems)], tail(eargs)));
+            }
+          } else if ((tail(mems) === null)) {
+            return cons(true, cons(head(mems), tail(eargs)));
           } else {
-            return cons(true, cons([sym("?"), inner], tail(er)));
+            return cons(true, cons(cons(sym("or"), mems), tail(eargs)));
           }
         })());
       }
@@ -4260,6 +4613,8 @@ export function xalTaRwFormsLoop(forms: unknown, amap: unknown, allTmap: unknown
         } else {
           return xalLetOk(hr(xalParseDefunHeaderChecked(head(tail(f))))(), (() => {
             const tparams = al_at(hr, 1n);
+            const eparams = al_at(hr, 2n);
+            const epset = ((eparams === null) ? null : xalModStrListToMap(eparams, new Map()));
             const subst = xalTaIdSubst(tparams, new Map());
             const tmapFn = ((tparams === null) ? wave1Tmap : xalTmapWithTparams(allTmap, tparams));
             const resIsTp = xalTparamsHasNameP(tparams, "result");
@@ -4272,7 +4627,7 @@ export function xalTaRwFormsLoop(forms: unknown, amap: unknown, allTmap: unknown
                 (
                   al_truthy(hasret)
                     ? (() => {
-                      const rr = xalSplitRetRefinementIn(al_at(sig, 1n), tmapFn, resIsTp);
+                      const rr = xalSplitRetRefinementIn(al_at(sig, 1n), tmapFn, epset, resIsTp);
                       const rt0 = head(rr);
                       const rp0 = tail(rr);
                       return xalLetOk((ert(xalTaExpandType(rt0, amap, subst, new Map(), 64n)))(), (
@@ -4324,7 +4679,35 @@ export function xalHasSymLoop(stk: unknown, target: unknown): unknown {
   }
 }
 
-/** Validates function type-parameter headers, expands `(type ...)` aliases, and normalizes `(? (? T))` before purity/type checks. */
+/** Fast worklist scan checking whether `?`, `or`, or `pid` (case-insensitively) appears anywhere in a parsed form list. */
+export function xalHasNormTypeSymLoop(stk: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    if ((al_eq(e, sym("?")) || al_eq(e, sym("or")) || al_eq(e, sym("pid")))) {
+      return true;
+    } else if ((symbolp(e) && (!(e === null)) && (!(al_eq(e, true))))) {
+      const s = String(e);
+      if (((al_len(s) <= 3n) &&
+        al_truthy((() => {
+          const low = stringDowncase(s);
+          return (al_equal(low, "or") || al_equal(low, "pid"));
+        })()))) {
+        return true;
+      } else {
+        return xalHasNormTypeSymLoop(rem);
+      }
+    } else if (pairp(e)) {
+      return xalHasNormTypeSymLoop(cons(head(e), cons(tail(e), rem)));
+    } else {
+      return xalHasNormTypeSymLoop(rem);
+    }
+  }
+}
+
+/** Validates function type-parameter headers, expands `(type ...)` aliases, and normalizes `(? (? T))`, `(or ...)`, and `(pid M)` before purity/type checks. */
 export function xalExpandTypeAliases(forms: unknown): unknown {
   return xalLetOk((col(xalTaCollectLoop(forms, new Map(), null, new Map(), new Map(), null)))(), (() => {
     const amap = al_at(col, 0n);
@@ -4332,12 +4715,23 @@ export function xalExpandTypeAliases(forms: unknown): unknown {
     const baseTmap = al_at(col, 2n);
     const allTmap = al_at(col, 3n);
     const wave1Tmap = al_at(col, 4n);
-    if (((aorder === null) && (!(al_truthy(xalHasSymLoop([forms], sym("?"))))))) {
+    if (((aorder === null) && (!al_truthy(xalHasNormTypeSymLoop([forms]))))) {
       return cons(true, forms);
     } else {
       return xalLetOk((_ok(xalTaValidateAll(aorder, amap, baseTmap)))(), xalTaRwFormsLoop(forms, amap, allTmap, wave1Tmap, null));
     }
   })());
+}
+
+/** Checks whether a lowercased parameter name already occurs among a function's fixed parameter symbols. */
+export function xalParamDupCiP(ps: unknown, targetLow: unknown): unknown {
+  if ((ps === null)) {
+    return null;
+  } else if (al_equal(stringDowncase(String(head(ps))), targetLow)) {
+    return true;
+  } else {
+    return xalParamDupCiP(tail(ps), targetLow);
+  }
 }
 
 /** Enforce Lean-extraction purity and type-annotation validity across pre-parsed `defun`, `struct`, `data`, laws, and top-level forms. */
@@ -4352,6 +4746,9 @@ export function xalVerifyPurityWithParsed(parsed: unknown, tmap: unknown, fnTmap
       const drec = al_at(it, 2n);
       const ftps = al_at(drec, 12n);
       const feps = al_at(drec, 13n);
+      const hasRest = al_at(drec, 14n);
+      const restName = al_at(drec, 15n);
+      const restTy = al_at(drec, 16n);
       const epset = ((feps === null) ? null : xalModStrListToMap(feps, new Map()));
       const localFnTmap = ((ftps === null) ? fnTmap : xalTmapWithTparams(tmap, ftps));
       if ((!(al_at(drec, 10n) === null))) {
@@ -4360,8 +4757,32 @@ export function xalVerifyPurityWithParsed(parsed: unknown, tmap: unknown, fnTmap
         ((al_at(drec, 4n) === null) ||
           al_truthy(xalTypeExprPWithEff(al_at(drec, 4n), localFnTmap, epset, true, null)))))) {
         return cons(null, ("invalid type annotation in defun " + String(al_at(drec, 0n))));
+      } else if ((al_truthy(hasRest) &&
+        al_truthy(xalParamDupCiP(al_at(drec, 1n), stringDowncase(String(restName)))))) {
+        return cons(
+          null,
+          ("Type error: duplicate &rest parameter " + String(restName) + " in defun " + String(al_at(drec, 0n)))
+        );
+      } else if ((al_truthy(hasRest) &&
+        (!(restTy === null)) &&
+        (!(al_truthy(xalRestListTypeP(restTy, localFnTmap, epset)))))) {
+        return cons(null, ("Type error: invalid &rest parameter type in defun " + String(al_at(drec, 0n))));
       } else if (al_eq(al_at(drec, 9n), sym("effect"))) {
-        return xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap);
+        if (((!(al_at(drec, 6n) === null)) ||
+          (!(al_at(drec, 7n) === null)) ||
+          (!(al_at(drec, 8n) === null)))) {
+          return cons(
+            null,
+            ("Lean verify error: effectful function " + String(al_at(drec, 0n)) + " cannot have requires/ensures/decreases contracts")
+          );
+        } else {
+          return xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap);
+        }
+      } else if (al_truthy(hasRest)) {
+        return cons(
+          null,
+          ("Lean verify error: variadic &rest parameter in defun " + String(al_at(drec, 0n)) + " is unsupported in pure Lean extraction")
+        );
       } else if ((!(al_truthy(xalOptTypesPureOkP(al_at(drec, 3n))) &&
         ((al_at(drec, 4n) === null) || al_truthy(xalTypePureOkP(al_at(drec, 4n))))))) {
         return cons(
@@ -6207,11 +6628,22 @@ export function xalEmitPreludeBody(): unknown {
       "@[simp] def aGuard (ok : Bool) (v : AVal) : AVal := if ok then v else AVal.err \"i64-range\"\n",
       "@[simp] def aRet61 (v : AVal) : AVal := if aIn61 v then v else AVal.err \"i64-range\"\n",
       "@[simp] def aGuardTy (ok : Bool) (x v : AVal) : AVal := if ok then v else aUnmodelled \"type\" (AVal.pair x v)\n",
+      "@[simp] def aGuardUnion (ok : Bool) (x v : AVal) : AVal := if ok then v else aUnmodelled \"union\" (AVal.pair x v)\n",
       "@[simp] def aGuardUnmodelled (tag : String) (x v : AVal) : AVal := aUnmodelled tag (AVal.pair x v)\n",
       "@[simp] def aGuardOptUnmodelled (tag : String) (x v : AVal) : AVal :=\n",
       "  match x with\n",
       "  | AVal.nil => v\n",
       "  | _ => aUnmodelled tag (AVal.pair x v)\n",
+      "opaque aIsPid (v : AVal) : Bool\n",
+      "@[simp] theorem aTruth_if_true_nil (b : Bool) : (match (if b = true then aTrue else AVal.nil) with | AVal.nil => false | _ => true) = b := by cases b <;> rfl\n",
+      "opaque aIsUnmodelledTag (tag : String) (v : AVal) : Bool\n",
+      "@[simp] def aIsBoolMember : AVal -> Bool\n",
+      "  | AVal.nil => true\n",
+      "  | AVal.sym \"t\" => true\n",
+      "  | v => aIsUnmodelledTag \"bool\" v\n",
+      "@[simp] def aIsUnion : List (AVal -> Bool) -> AVal -> Bool\n",
+      "  | [], _ => false\n",
+      "  | p :: ps, v => p v || aIsUnion ps v\n",
       "@[simp] def aIsFloat : AVal -> Bool | AVal.float _ => true | _ => false\n",
       "@[simp] def aVecSet : AVal -> AVal -> AVal -> AVal\n",
       "  | AVal.vec xs, AVal.int i, v =>\n",
@@ -6719,7 +7151,7 @@ export function xalEmitPreludeExports(): unknown {
       "aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP ",
       "aMapP aKeyEq aMapEmpty aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList ",
       "aMapHas aMapDel aMapLen aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr ",
-      "aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aGuardTy aGuardUnmodelled aGuardOptUnmodelled aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen ",
+      "aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen ",
       "aI64VecRef aI64VecSet aSumInts aI64VecSum aI64VecLenTyped aI64VecMakeTyped aI64VecRefTyped aI64VecSetTyped aI64VecLenTyped_set aValToFloat ",
       "aValToF64Bits aF64VecRef aF64VecSet aIntToF32Bits aIntToF32Float aValToF32Bits aI32Wrap aU8Wrap aF32VecMake aPairListToF32Bits ",
       "aF32VecFromList aF32VecLen aF32VecRef aF32VecSet aF32VecAdd aF32VecScale aF32VecDot aF32VecSum aI32VecMake aPairListToI32s ",
@@ -7567,6 +7999,75 @@ export function xalAvalDataTagPreds(tname: unknown, vs: unknown, acc: unknown): 
   }
 }
 
+/** Maps one union member type to a total `AVal -> Bool` Lean guard predicate, using opaque predicates for unmodeled tags. */
+export function xalAvalUnionMemberPred(m: unknown, tenv: unknown): unknown {
+  const smap = xalTenvSmap(tenv);
+  const dmap = xalTenvDmap(tenv);
+  const tps = (((!(tenv === null)) && (al_len(tenv) >= 5n)) ? al_at(tenv, 4n) : null);
+  if ((m === null)) {
+    return "(fun __xal_v => match __xal_v with | AVal.nil => true | _ => false)";
+  } else if (symbolp(m)) {
+    if (((!(tps === null)) && (!(member(m, tps) === null)))) {
+      return "(fun _ => true)";
+    } else {
+      const s = xalUnbangTypeStr(m);
+      if ((al_equal(s, "any") || al_equal(s, "val"))) {
+        return "(fun _ => true)";
+      } else if ((al_equal(s, "bool") || al_equal(s, "boolean"))) {
+        return "aIsBoolMember";
+      } else if (al_equal(s, "pid")) {
+        return "aIsPid";
+      } else if ((al_equal(s, "fn") || al_equal(s, "function") || al_equal(s, "slice") || al_equal(s, "future"))) {
+        return ("(aIsUnmodelledTag " + xalLeanStr(s) + ")");
+      } else {
+        const p = xalAvalTypePredFn(m, tenv);
+        if ((p === null)) {
+          return "(aIsUnmodelledTag \"unknown\")";
+        } else {
+          return p;
+        }
+      }
+    }
+  } else if ((pairp(m) && al_truthy(xalProperListP(m)) && symbolp(head(m)))) {
+    const args = tail(m);
+    const s = xalUnbangTypeStr(head(m));
+    if (al_equal(s, "pid")) {
+      return "aIsPid";
+    } else if (al_equal(s, "?")) {
+      return ("(aIsOpt " + xalAvalUnionMemberPred(head(args), tenv) + ")");
+    } else if (al_equal(s, "or")) {
+      return ("(aIsUnion [" + xalJoin(xalAvalUnionPreds(args, tenv, null), ", ") + "])");
+    } else if ((al_equal(s, "fn") || al_equal(s, "function") || al_equal(s, "future") || al_equal(s, "values"))) {
+      return ("(aIsUnmodelledTag " + xalLeanStr(s) + ")");
+    } else if (al_equal(s, "struct")) {
+      const nm = (pairp(args) ? head(args) : null);
+      if ((symbolp(nm) && (((!(smap === null)) && smap.has(nm)) || ((!(dmap === null)) && dmap.has(nm))))) {
+        return xalAvalUnionMemberPred(nm, tenv);
+      } else {
+        return "(aIsUnmodelledTag \"unknown\")";
+      }
+    } else {
+      const p = xalAvalTypePredFn(m, tenv);
+      if ((p === null)) {
+        return "(aIsUnmodelledTag \"unknown\")";
+      } else {
+        return p;
+      }
+    }
+  } else {
+    return "(aIsUnmodelledTag \"unknown\")";
+  }
+}
+
+/** Maps a list of union member types to Lean `AVal -> Bool` predicate expressions for `aIsUnion`. */
+export function xalAvalUnionPreds(ms: unknown, tenv: unknown, acc: unknown): unknown {
+  if ((ms === null)) {
+    return reverse(acc);
+  } else {
+    return xalAvalUnionPreds(tail(ms), tenv, cons(xalAvalUnionMemberPred(head(ms), tenv), acc));
+  }
+}
+
 /** Maps an Alien type expression to its Lean `AVal -> Bool` runtime guard predicate (nil when no runtime check exists). */
 export function xalAvalTypePredFn(ty: unknown, tenv: unknown): unknown {
   const smap = xalTenvSmap(tenv);
@@ -7589,6 +8090,8 @@ export function xalAvalTypePredFn(ty: unknown, tenv: unknown): unknown {
         return "aIsSym";
       } else if ((al_equal(s, "bool") || al_equal(s, "boolean") || al_equal(s, "any") || al_equal(s, "val"))) {
         return null;
+      } else if (al_equal(s, "pid")) {
+        return "aIsPid";
       } else if (al_equal(s, "pair")) {
         return "aIsPair";
       } else if (al_equal(s, "list")) {
@@ -7633,6 +8136,10 @@ export function xalAvalTypePredFn(ty: unknown, tenv: unknown): unknown {
       } else {
         return ("(aIsOpt " + ip + ")");
       }
+    } else if (al_equal(s, "pid")) {
+      return "aIsPid";
+    } else if (al_equal(s, "or")) {
+      return ("(aIsUnion [" + xalJoin(xalAvalUnionPreds(args, tenv, null), ", ") + "])");
     } else if (al_equal(s, "tuple")) {
       return ("(aIsTuple " + String(xalProperListLen(args)) + ")");
     } else if (al_equal(s, "list")) {
@@ -7671,8 +8178,8 @@ export function xalAvalTypePredFn(ty: unknown, tenv: unknown): unknown {
 
 /**
  * Wraps `body-expr` with an AOT-faithful runtime type guard on `val-expr` for type `ty`, using `aGuard` for
- * bare `i64` (preserving `"i64-range"`), `aGuardTy` for boolean checks (including distinct `AVal.rawStruct` vs
- * plain `AVal.vec` tuple/struct checks), and kernel-opaque `aGuardUnmodelled` for unmodeled runtime tags.
+ * bare `i64` (preserving `"i64-range"`), `aGuardUnion` for unions, `aGuardTy` for boolean/pid/struct/ADT/tuple checks,
+ * and kernel-opaque `aGuardUnmodelled` for unmodeled runtime tags.
  */
 export function xalAvalWrapValGuard(ty: unknown, valExpr: unknown, bodyExpr: unknown, tenv: unknown, allowBig: unknown): unknown {
   const smap = xalTenvSmap(tenv);
@@ -7697,11 +8204,7 @@ export function xalAvalWrapValGuard(ty: unknown, valExpr: unknown, bodyExpr: unk
         }
       } else if ((al_equal(s, "bool") || al_equal(s, "boolean") || al_equal(s, "any") || al_equal(s, "val"))) {
         return bodyExpr;
-      } else if ((al_equal(s, "fn") ||
-        al_equal(s, "function") ||
-        al_equal(s, "slice") ||
-        al_equal(s, "pid") ||
-        al_equal(s, "future"))) {
+      } else if ((al_equal(s, "fn") || al_equal(s, "function") || al_equal(s, "slice") || al_equal(s, "future"))) {
         return ("(" + unmFn + " " + xalLeanStr(("guard-" + s)) + " " + valExpr + " " + bodyExpr + ")");
       } else {
         const p = xalAvalTypePredFn(inner, tenv);
@@ -7720,6 +8223,19 @@ export function xalAvalWrapValGuard(ty: unknown, valExpr: unknown, bodyExpr: unk
     const s = xalUnbangTypeStr(head(inner));
     if ((al_equal(s, "values") || al_equal(s, "struct"))) {
       return bodyExpr;
+    } else if (al_equal(s, "pid")) {
+      if (al_truthy(isOpt)) {
+        return ("(aGuardTy (aIsOpt aIsPid " + valExpr + ") " + valExpr + " " + bodyExpr + ")");
+      } else {
+        return ("(aGuardTy (aIsPid " + valExpr + ") " + valExpr + " " + bodyExpr + ")");
+      }
+    } else if (al_equal(s, "or")) {
+      const p = xalAvalTypePredFn(inner, tenv);
+      if (al_truthy(isOpt)) {
+        return ("(aGuardUnion (aIsOpt " + p + " " + valExpr + ") " + valExpr + " " + bodyExpr + ")");
+      } else {
+        return ("(aGuardUnion (" + p + " " + valExpr + ") " + valExpr + " " + bodyExpr + ")");
+      }
     } else if (al_equal(s, "tuple")) {
       const n = xalProperListLen(args);
       if (al_truthy(isOpt)) {
@@ -8469,6 +8985,8 @@ export function xalEmitExpr(expr: unknown, nf: unknown, intVars: unknown, tenv: 
     } else if (al_eq(hd, sym("i64-vec-set"))) {
       const es = xalEmitExprList(args, nf, intVars, tenv, bvars, null);
       return ("(aI64VecSet " + xalJoin(es, " ") + ")");
+    } else if ((al_eq(hd, sym("pidp")) && (xalProperListLen(args) === 1n))) {
+      return ("(if aIsPid " + xalEmitExpr(head(args), nf, intVars, tenv, bvars) + " then aTrue else AVal.nil)");
     } else if (((!(xalBuiltinUnary(hd) === null)) && (xalProperListLen(args) === 1n))) {
       return ("(" + xalBuiltinUnary(hd) + " " + xalEmitExpr(head(args), nf, intVars, tenv, bvars) + ")");
     } else if (((al_eq(hd, sym("fxshl")) || al_eq(hd, sym("fxshr"))) &&
@@ -8933,9 +9451,11 @@ export function xalTypeKindIn(ty: unknown, tpEnv: unknown, smap: unknown, dmap: 
     if ((al_equal(stringDowncase(String(hd)), "list") && (tlen === 1n))) {
       const ik = xalTypeKindIn(head(targs), tpEnv, smap, dmap, true);
       return [sym("list"), ((ik === null) ? sym("aval") : ik)];
-    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec") || al_equal(hs, "?")) && (tlen === 1n)) ||
+    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec") || al_equal(hs, "?") || al_equal(hs, "pid")) &&
+        (tlen === 1n)) ||
       ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)) ||
-      ((al_equal(hs, "tuple") || al_equal(hs, "values")) && (tlen >= 1n)))) {
+      ((al_equal(hs, "tuple") || al_equal(hs, "values")) && (tlen >= 1n)) ||
+      (al_equal(hs, "or") && (tlen >= 2n)))) {
       if (al_truthy(allowAval)) {
         return sym("aval");
       } else {
@@ -8987,6 +9507,37 @@ export function xalFieldTypeKindIn(ty: unknown, tpEnv: unknown, smap: unknown, d
     } else {
       return k;
     }
+  }
+}
+
+/** Detects whether a struct/variant field type is erased to `AVal` in `_typed` despite enforcing a runtime field guard. */
+export function xalAvalFieldGuardedP(ty: unknown, tps: unknown, tpEnv: unknown, smap: unknown, dmap: unknown): unknown {
+  if ((ty === null)) {
+    return null;
+  } else if (symbolp(ty)) {
+    if (((!(tps === null)) && (!(member(ty, tps) === null)))) {
+      return null;
+    } else {
+      const s = xalUnbangTypeStr(ty);
+      if ((al_equal(s, "any") || al_equal(s, "val") || al_equal(s, "bool") || al_equal(s, "boolean"))) {
+        return null;
+      } else {
+        return al_bool((xalTypeKindIn(ty, tpEnv, smap, dmap, null) === null));
+      }
+    }
+  } else {
+    return al_bool((xalTypeKindIn(ty, tpEnv, smap, dmap, null) === null));
+  }
+}
+
+/** Checks whether any field in a struct or data variant has an `AVal`-erased runtime-guarded type. */
+export function xalAnyAvalFieldGuardedP(ftypes: unknown, tps: unknown, tpEnv: unknown, smap: unknown, dmap: unknown): unknown {
+  if ((ftypes === null)) {
+    return null;
+  } else if (al_truthy(xalAvalFieldGuardedP(head(ftypes), tps, tpEnv, smap, dmap))) {
+    return true;
+  } else {
+    return xalAnyAvalFieldGuardedP(tail(ftypes), tps, tpEnv, smap, dmap);
   }
 }
 
@@ -9124,9 +9675,11 @@ export function xalTypeToLeanInner(ty: unknown, tpset: unknown, smap: unknown, d
       } else {
         return ("(" + inner + ")");
       }
-    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec") || al_equal(hs, "?")) && (tlen === 1n)) ||
+    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec") || al_equal(hs, "?") || al_equal(hs, "pid")) &&
+        (tlen === 1n)) ||
       ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)) ||
-      ((al_equal(hs, "tuple") || al_equal(hs, "values")) && (tlen >= 1n)))) {
+      ((al_equal(hs, "tuple") || al_equal(hs, "values")) && (tlen >= 1n)) ||
+      (al_equal(hs, "or") && (tlen >= 2n)))) {
       return "AVal";
     } else if ((((!(dmap === null)) && dmap.has(hd) && (tlen === xalProperListLen(al_at(dmap.get(hd), 2n)))) ||
       ((!(smap === null)) &&
@@ -9190,9 +9743,11 @@ export function xalTypeDecidableEqMemo(ty: unknown, tpset: unknown, smap: unknow
     const hs = xalUnbangTypeStr(head(ty));
     if ((al_equal(stringDowncase(String(hd)), "list") && (tlen === 1n))) {
       return xalTypeDecidableEqMemo(head(targs), tpset, smap, dmap, al_wrap((depth - 1n)), memo);
-    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec") || al_equal(hs, "?")) && (tlen === 1n)) ||
+    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec") || al_equal(hs, "?") || al_equal(hs, "pid")) &&
+        (tlen === 1n)) ||
       ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)) ||
-      ((al_equal(hs, "tuple") || al_equal(hs, "values")) && (tlen >= 1n)))) {
+      ((al_equal(hs, "tuple") || al_equal(hs, "values")) && (tlen >= 1n)) ||
+      (al_equal(hs, "or") && (tlen >= 2n)))) {
       return [true, memo];
     } else if (((!(smap === null)) &&
       smap.has(hd) &&
@@ -13670,11 +14225,15 @@ export function xalTypedExprCore(expr: unknown, vt: unknown, tsigs: unknown, ten
       if ((!(len_2 === xalProperListLen(ftypes)))) {
         return null;
       } else if ((tps === null)) {
-        const fkinds = xalFieldKindsList(ftypes, smap, dmap, null);
-        return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons(
-          [sym("data"), tname, null],
-          ((astrs === null) ? cname : ("(" + cname + " " + xalJoin(astrs, " ") + ")"))
-        ));
+        if (al_truthy(xalAnyAvalFieldGuardedP(ftypes, null, null, smap, dmap))) {
+          return null;
+        } else {
+          const fkinds = xalFieldKindsList(ftypes, smap, dmap, null);
+          return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons(
+            [sym("data"), tname, null],
+            ((astrs === null) ? cname : ("(" + cname + " " + xalJoin(astrs, " ") + ")"))
+          ));
+        }
       } else {
         const expTargs = (
           (pairp(expectedK) &&
@@ -13685,11 +14244,15 @@ export function xalTypedExprCore(expr: unknown, vt: unknown, tsigs: unknown, ten
         );
         if ((!(expTargs === null))) {
           const tpEnv = xalMakeTpEnv(tps, expTargs, new Map());
-          const fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null);
-          return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), (() => {
-            const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
-            return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
-          })());
+          if (al_truthy(xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap))) {
+            return null;
+          } else {
+            const fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null);
+            return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), (() => {
+              const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
+              return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
+            })());
+          }
         } else {
           const ir = xalTypedInferCtorArgs(args, ftypes, tps, new Map(), vt, tsigs, tenv, null);
           if ((head(ir) === null)) {
@@ -13697,11 +14260,15 @@ export function xalTypedExprCore(expr: unknown, vt: unknown, tsigs: unknown, ten
           } else {
             const tpEnv = head(tail(ir));
             const astrs = tail(tail(ir));
-            return xalLetOkNil((tr(xalResolveTargsFromMap(tps, tpEnv, null)))(), (() => {
-              const rk = [sym("data"), tname, tr];
-              const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
-              return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
-            })());
+            if (al_truthy(xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap))) {
+              return null;
+            } else {
+              return xalLetOkNil((tr(xalResolveTargsFromMap(tps, tpEnv, null)))(), (() => {
+                const rk = [sym("data"), tname, tr];
+                const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
+                return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
+              })());
+            }
           }
         }
       }
@@ -13716,11 +14283,15 @@ export function xalTypedExprCore(expr: unknown, vt: unknown, tsigs: unknown, ten
         if ((!(len_2 === xalProperListLen(ftypes)))) {
           return null;
         } else if ((tps === null)) {
-          const fkinds = xalFieldKindsList(ftypes, smap, dmap, null);
-          return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons(
-            [sym("struct"), sn, null],
-            ((astrs === null) ? mkname : ("(" + mkname + " " + xalJoin(astrs, " ") + ")"))
-          ));
+          if (al_truthy(xalAnyAvalFieldGuardedP(ftypes, null, null, smap, dmap))) {
+            return null;
+          } else {
+            const fkinds = xalFieldKindsList(ftypes, smap, dmap, null);
+            return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons(
+              [sym("struct"), sn, null],
+              ((astrs === null) ? mkname : ("(" + mkname + " " + xalJoin(astrs, " ") + ")"))
+            ));
+          }
         } else {
           const expTargs = (
             (pairp(expectedK) &&
@@ -13731,11 +14302,15 @@ export function xalTypedExprCore(expr: unknown, vt: unknown, tsigs: unknown, ten
           );
           if ((!(expTargs === null))) {
             const tpEnv = xalMakeTpEnv(tps, expTargs, new Map());
-            const fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null);
-            return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), (() => {
-              const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
-              return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
-            })());
+            if (al_truthy(xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap))) {
+              return null;
+            } else {
+              const fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null);
+              return xalLetOkNil((astrs(xalTypedCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), (() => {
+                const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
+                return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
+              })());
+            }
           } else {
             const ir = xalTypedInferCtorArgs(args, ftypes, tps, new Map(), vt, tsigs, tenv, null);
             if ((head(ir) === null)) {
@@ -13743,11 +14318,15 @@ export function xalTypedExprCore(expr: unknown, vt: unknown, tsigs: unknown, ten
             } else {
               const tpEnv = head(tail(ir));
               const astrs = tail(tail(ir));
-              return xalLetOkNil((tr(xalResolveTargsFromMap(tps, tpEnv, null)))(), (() => {
-                const rk = [sym("struct"), sn, tr];
-                const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
-                return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
-              })());
+              if (al_truthy(xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap))) {
+                return null;
+              } else {
+                return xalLetOkNil((tr(xalResolveTargsFromMap(tps, tpEnv, null)))(), (() => {
+                  const rk = [sym("struct"), sn, tr];
+                  const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
+                  return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
+                })());
+              }
             }
           }
         }
@@ -13773,15 +14352,19 @@ export function xalTypedExprCore(expr: unknown, vt: unknown, tsigs: unknown, ten
           return null;
         } else {
           const tpEnv = xalMakeTpEnv(tps, xalKindTargs(xalStripUtd(head(r0))), new Map());
-          const fk = xalFieldTypeKindIn(al_at(opinfo, 3n), tpEnv, smap, dmap);
-          const r1 = xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, fk);
-          if (((!(r1 === null)) && al_truthy(xalKindBoundaryOkP(head(r1), fk, true)))) {
-            return cons(
-              xalStripUtd(head(r0)),
-              ("{ " + tail(r0) + " with " + xalLeanIdent(al_at(opinfo, 2n)) + " := " + tail(r1) + " }")
-            );
-          } else {
+          if (al_truthy(xalAvalFieldGuardedP(al_at(opinfo, 3n), tps, tpEnv, smap, dmap))) {
             return null;
+          } else {
+            const fk = xalFieldTypeKindIn(al_at(opinfo, 3n), tpEnv, smap, dmap);
+            const r1 = xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, fk);
+            if (((!(r1 === null)) && al_truthy(xalKindBoundaryOkP(head(r1), fk, true)))) {
+              return cons(
+                xalStripUtd(head(r0)),
+                ("{ " + tail(r0) + " with " + xalLeanIdent(al_at(opinfo, 2n)) + " := " + tail(r1) + " }")
+              );
+            } else {
+              return null;
+            }
           }
         }
       } else {
@@ -13879,9 +14462,11 @@ export function xalTypeAvalfreePWith(ty: unknown, tpset: unknown, smap: unknown,
     const hs = xalUnbangTypeStr(head(ty));
     if ((al_equal(stringDowncase(String(hd)), "list") && (tlen === 1n))) {
       return xalTypeAvalfreePWith(head(targs), tpset, smap, dmap, al_wrap((depth - 1n)));
-    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec") || al_equal(hs, "?")) && (tlen === 1n)) ||
+    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec") || al_equal(hs, "?") || al_equal(hs, "pid")) &&
+        (tlen === 1n)) ||
       ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)) ||
-      ((al_equal(hs, "tuple") || al_equal(hs, "values")) && (tlen >= 1n)))) {
+      ((al_equal(hs, "tuple") || al_equal(hs, "values")) && (tlen >= 1n)) ||
+      (al_equal(hs, "or") && (tlen >= 2n)))) {
       return null;
     } else if (((!(smap === null)) &&
       smap.has(hd) &&
@@ -14726,11 +15311,15 @@ export function xalContractTermCore(expr: unknown, vt: unknown, tsigs: unknown, 
       if ((!(len_2 === xalProperListLen(ftypes)))) {
         return null;
       } else if ((tps === null)) {
-        const fkinds = xalFieldKindsList(ftypes, smap, dmap, null);
-        return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons(
-          [sym("data"), tname, null],
-          ((astrs === null) ? cname : ("(" + cname + " " + xalJoin(astrs, " ") + ")"))
-        ));
+        if (al_truthy(xalAnyAvalFieldGuardedP(ftypes, null, null, smap, dmap))) {
+          return null;
+        } else {
+          const fkinds = xalFieldKindsList(ftypes, smap, dmap, null);
+          return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons(
+            [sym("data"), tname, null],
+            ((astrs === null) ? cname : ("(" + cname + " " + xalJoin(astrs, " ") + ")"))
+          ));
+        }
       } else {
         const expTargs = (
           (pairp(expectedK) &&
@@ -14741,11 +15330,15 @@ export function xalContractTermCore(expr: unknown, vt: unknown, tsigs: unknown, 
         );
         if ((!(expTargs === null))) {
           const tpEnv = xalMakeTpEnv(tps, expTargs, new Map());
-          const fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null);
-          return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), (() => {
-            const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
-            return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
-          })());
+          if (al_truthy(xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap))) {
+            return null;
+          } else {
+            const fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null);
+            return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), (() => {
+              const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
+              return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
+            })());
+          }
         } else {
           const ir = xalContractInferCtorArgs(args, ftypes, tps, new Map(), vt, tsigs, tenv, null);
           if ((head(ir) === null)) {
@@ -14753,11 +15346,15 @@ export function xalContractTermCore(expr: unknown, vt: unknown, tsigs: unknown, 
           } else {
             const tpEnv = head(tail(ir));
             const astrs = tail(tail(ir));
-            return xalLetOkNil((tr(xalResolveTargsFromMap(tps, tpEnv, null)))(), (() => {
-              const rk = [sym("data"), tname, tr];
-              const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
-              return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
-            })());
+            if (al_truthy(xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap))) {
+              return null;
+            } else {
+              return xalLetOkNil((tr(xalResolveTargsFromMap(tps, tpEnv, null)))(), (() => {
+                const rk = [sym("data"), tname, tr];
+                const app = ((astrs === null) ? cname : (cname + " " + xalJoin(astrs, " ")));
+                return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
+              })());
+            }
           }
         }
       }
@@ -14772,11 +15369,15 @@ export function xalContractTermCore(expr: unknown, vt: unknown, tsigs: unknown, 
         if ((!(len_2 === xalProperListLen(ftypes)))) {
           return null;
         } else if ((tps === null)) {
-          const fkinds = xalFieldKindsList(ftypes, smap, dmap, null);
-          return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons(
-            [sym("struct"), sn, null],
-            ((astrs === null) ? mkname : ("(" + mkname + " " + xalJoin(astrs, " ") + ")"))
-          ));
+          if (al_truthy(xalAnyAvalFieldGuardedP(ftypes, null, null, smap, dmap))) {
+            return null;
+          } else {
+            const fkinds = xalFieldKindsList(ftypes, smap, dmap, null);
+            return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), cons(
+              [sym("struct"), sn, null],
+              ((astrs === null) ? mkname : ("(" + mkname + " " + xalJoin(astrs, " ") + ")"))
+            ));
+          }
         } else {
           const expTargs = (
             (pairp(expectedK) &&
@@ -14787,11 +15388,15 @@ export function xalContractTermCore(expr: unknown, vt: unknown, tsigs: unknown, 
           );
           if ((!(expTargs === null))) {
             const tpEnv = xalMakeTpEnv(tps, expTargs, new Map());
-            const fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null);
-            return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), (() => {
-              const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
-              return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
-            })());
+            if (al_truthy(xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap))) {
+              return null;
+            } else {
+              const fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, null);
+              return xalLetOkNil((astrs(xalContractCallArgs(args, fkinds, vt, tsigs, tenv, null)))(), (() => {
+                const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
+                return cons(expectedK, ("(" + app + " : " + xalKindLeanType(expectedK) + ")"));
+              })());
+            }
           } else {
             const ir = xalContractInferCtorArgs(args, ftypes, tps, new Map(), vt, tsigs, tenv, null);
             if ((head(ir) === null)) {
@@ -14799,11 +15404,15 @@ export function xalContractTermCore(expr: unknown, vt: unknown, tsigs: unknown, 
             } else {
               const tpEnv = head(tail(ir));
               const astrs = tail(tail(ir));
-              return xalLetOkNil((tr(xalResolveTargsFromMap(tps, tpEnv, null)))(), (() => {
-                const rk = [sym("struct"), sn, tr];
-                const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
-                return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
-              })());
+              if (al_truthy(xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap))) {
+                return null;
+              } else {
+                return xalLetOkNil((tr(xalResolveTargsFromMap(tps, tpEnv, null)))(), (() => {
+                  const rk = [sym("struct"), sn, tr];
+                  const app = ((astrs === null) ? mkname : (mkname + " " + xalJoin(astrs, " ")));
+                  return cons(rk, ("(" + app + " : " + xalKindLeanType(rk) + ")"));
+                })());
+              }
             }
           }
         }
@@ -14829,15 +15438,19 @@ export function xalContractTermCore(expr: unknown, vt: unknown, tsigs: unknown, 
           return null;
         } else {
           const tpEnv = xalMakeTpEnv(tps, xalKindTargs(xalStripUtd(head(r0))), new Map());
-          const fk = xalFieldTypeKindIn(al_at(opinfo, 3n), tpEnv, smap, dmap);
-          const r1 = xalContractTerm(nth(1n, args), vt, tsigs, tenv, fk);
-          if (((!(r1 === null)) && al_truthy(xalKindBoundaryOkP(head(r1), fk, true)))) {
-            return cons(
-              xalStripUtd(head(r0)),
-              ("{ " + tail(r0) + " with " + xalLeanIdent(al_at(opinfo, 2n)) + " := " + tail(r1) + " }")
-            );
-          } else {
+          if (al_truthy(xalAvalFieldGuardedP(al_at(opinfo, 3n), tps, tpEnv, smap, dmap))) {
             return null;
+          } else {
+            const fk = xalFieldTypeKindIn(al_at(opinfo, 3n), tpEnv, smap, dmap);
+            const r1 = xalContractTerm(nth(1n, args), vt, tsigs, tenv, fk);
+            if (((!(r1 === null)) && al_truthy(xalKindBoundaryOkP(head(r1), fk, true)))) {
+              return cons(
+                xalStripUtd(head(r0)),
+                ("{ " + tail(r0) + " with " + xalLeanIdent(al_at(opinfo, 2n)) + " := " + tail(r1) + " }")
+              );
+            } else {
+              return null;
+            }
           }
         }
       } else {
@@ -17331,13 +17944,17 @@ export function xalModStrListToMap(xs: unknown, m: unknown): unknown {
   }
 }
 
-/** Adds bare or `(name type)` parameter symbols into a lowercased lexical-scope map. */
+/** Adds bare or `(name type)` parameter symbols (ignoring `&rest`) into a lowercased lexical-scope map. */
 export function xalModSymListToStrMap(xs: unknown, m: unknown): unknown {
   if ((xs === null)) {
     return m;
   } else {
     const nm = (pairp(head(xs)) ? head(head(xs)) : head(xs));
-    return xalModSymListToStrMap(tail(xs), (symbolp(nm) ? mapPut(m, stringDowncase(String(nm)), true) : m));
+    return xalModSymListToStrMap(tail(xs), (
+      (symbolp(nm) && (!al_truthy(xalRestSymP(nm))))
+        ? mapPut(m, stringDowncase(String(nm)), true)
+        : m
+    ));
   }
 }
 
@@ -18036,6 +18653,21 @@ export function xalModTypeExprListP(xs: unknown, env: unknown, allowBang: unknow
   }
 }
 
+/** Validates union `(or T1 T2 ...)` members in module-flattening visibility: forbids `!unique` and all-nil unions. */
+export function xalModOrMemberListP(xs: unknown, env: unknown, hasNonNil: unknown): unknown {
+  if ((xs === null)) {
+    return hasNonNil;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else if ((head(xs) === null)) {
+    return xalModOrMemberListP(tail(xs), env, hasNonNil);
+  } else if (al_truthy(xalModTypeExprPWith(head(xs), env, null, true))) {
+    return xalModOrMemberListP(tail(xs), env, true);
+  } else {
+    return null;
+  }
+}
+
 /** Recognizes built-in and module-visible user type expressions while enforcing `!` and type-arg placement rules. */
 export function xalModTypeExprPWith(expr: unknown, env: unknown, allowBang: unknown, inArg: unknown): unknown {
   if ((expr === null)) {
@@ -18069,12 +18701,17 @@ export function xalModTypeExprPWith(expr: unknown, env: unknown, allowBang: unkn
       al_equal(s, "vec") ||
       al_equal(s, "pvec") ||
       al_equal(s, "?") ||
-      al_equal(s, "future"))) {
+      al_equal(s, "future") ||
+      al_equal(s, "pid"))) {
       return ((n === 1n) ? xalModTypeExprPWith(head(args), env, null, true) : null);
+    } else if (al_equal(s, "or")) {
+      return ((n >= 2n) ? xalModOrMemberListP(args, env, null) : null);
     } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
       return ((n === 2n) ? xalModTypeExprListP(args, env, null) : null);
-    } else if ((al_equal(s, "values") || al_equal(s, "tuple"))) {
+    } else if (al_equal(s, "tuple")) {
       return ((n >= 1n) ? xalModTypeExprListP(args, env, null) : null);
+    } else if (al_equal(s, "values")) {
+      return ((inArg === null) ? ((n >= 1n) ? xalModTypeExprListP(args, env, null) : null) : null);
     } else if (al_equal(s, "struct")) {
       return (
         (n === 1n)
@@ -18649,7 +19286,8 @@ export function xalModRetIsRefinementP(rawret: unknown, env: unknown): unknown {
       al_equal(ts, "function") ||
       al_equal(ts, "struct") ||
       al_equal(ts, "?") ||
-      al_equal(ts, "tuple"))) {
+      al_equal(ts, "tuple") ||
+      al_equal(ts, "or"))) {
       return null;
     } else if ((al_equal(ts, "list") ||
       al_equal(ts, "vec") ||
@@ -18658,8 +19296,16 @@ export function xalModRetIsRefinementP(rawret: unknown, env: unknown): unknown {
       al_equal(ts, "map") ||
       al_equal(ts, "!map") ||
       al_equal(ts, "pair") ||
-      al_equal(ts, "future"))) {
-      return (al_truthy(mres) ? mres : xalRetPredHeadP(p0));
+      al_equal(ts, "future") ||
+      al_equal(ts, "pid"))) {
+      if (((!al_truthy(mres)) &&
+        symbolp(head(p0)) &&
+        al_equal(stringDowncase(String(head(p0))), "or") &&
+        al_truthy(xalModTypeExprPWith(p0, env, null, true)))) {
+        return null;
+      } else {
+        return (al_truthy(mres) ? mres : xalRetPredHeadP(p0));
+      }
     } else {
       const ar = xalModTypeAritySym(t0, env);
       if (((!(ar === null)) && (ar > 0n))) {
@@ -23229,6 +23875,310 @@ export function xalStFinishW8(leanBin: unknown, tmpDir: unknown, prep: unknown, 
   }
 }
 
+/** Positive Wave-T9A `(pid M)`, `(or T1 T2 ...)`, and effectful `&rest (xs (list T))` parity source for live Lean 4.36.0. */
+export function xalStT9aPosSrc(): unknown {
+  return ("(type Score9 i64)\n" + "(type Atom9 (or Score9 str))\n" + "(type OptAtom9 (or Score9 nil))\n" + "(type OptAtomRev9 (or nil Score9))\n" + "(type PidInt9 (pid Score9))\n" + "(type PidMsg9 (pid (or Score9 str)))\n" + "(type StrList9 (list str))\n" + "(module T9AMod\n" + "  (export MUnion MPid m-union-tag m-log-rest)\n" + "  (type MUnion (or i64 str))\n" + "  (type MPid (pid MUnion))\n" + "  (def m-union-tag ((x MUnion)) -> i64 (if (numberp x) (+ x 1) (string-length x)))\n" + "  (def m-log-rest (tag &rest (xs (list MUnion))) -> i64 !io (print xs) 0))\n" + "(import T9AMod :as t9m)\n" + "(struct RawPt9 (x i64) (y i64))\n" + "(struct UBox9 (v (or i64 str)) (target (pid i64)))\n" + "(data Tag9 (TagA9 (n i64)) (TagB9 (u (or i64 str))) (TagP9 (p (pid str))))\n" + "(def u-tag ((x (or i64 str))) -> i64\n" + "  (if (numberp x) (+ x 10) (if (equal x \"abc\") 3 99)))\n" + "(def u-flat-left ((x (or (or i64 str) sym))) -> i64\n" + "  (cond ((numberp x) 1) ((stringp x) 2) (t 3)))\n" + "(def u-flat-right ((x (or i64 (or str sym)))) -> i64\n" + "  (cond ((numberp x) 1) ((stringp x) 2) (t 3)))\n" + "(def u-flat-alias ((x (or Atom9 sym))) -> i64\n" + "  (cond ((numberp x) 1) ((stringp x) 2) (t 3)))\n" + "(def u-opt-collapse ((x (or i64 nil)) (y (or nil i64))) -> i64\n" + "  (+ (if (null x) 0 x) (if (null y) 0 y)))\n" + "(def u-opt-alias ((x OptAtom9) (y OptAtomRev9)) -> (or i64 nil)\n" + "  (if (null x) y x))\n" + "(def u-opt-three ((x (or i64 str nil))) -> (or i64 str)\n" + "  (cond ((null x) 0) ((numberp x) x) (t (cat \"s:\" x))))\n" + "(def u-ret ((flag i64)) -> (or i64 str)\n" + "  (if (> flag 0) 42 \"ok\"))\n" + "(def u-ret-list ((flag i64)) -> (list (or i64 str))\n" + "  (if (> flag 0) (list 1 \"a\") nil))\n" + "(def u-with-pid ((x (or i64 (pid str)))) -> i64\n" + "  (if (numberp x) (+ x 1) 99))\n" + "(def u-pid-first ((x (or (pid str) i64))) -> i64\n" + "  (if (numberp x) (+ x 2) 99))\n" + "(def u-with-bool ((x (or i64 bool))) -> i64\n" + "  (cond ((null x) 0) ((numberp x) x) (t 1)))\n" + "(def u-with-raw ((v (or RawPt9 str))) -> (or i64 str)\n" + "  (if (stringp v) v (rawpt9-x v)))\n" + "(def u-with-adt ((v (or Tag9 i64))) -> i64\n" + "  (if (numberp v) v (match v ((TagA9 n) n) ((TagB9 _) 2) ((TagP9 _) 3) (_ 0))))\n" + "(def pid-opt ((p (? (pid i64)))) -> i64\n" + "  (if (null p) 0 1))\n" + "(def pid-or-nil ((p (or (pid i64) nil))) -> i64\n" + "  (if (null p) 7 1))\n" + "(def pid-id ((p PidInt9)) -> (pid i64) p)\n" + "(def pid-msg-id ((p PidMsg9)) -> (pid (or i64 str)) p)\n" + "(def u-let-bind ((x (or i64 str))) -> (or i64 str)\n" + "  (let (((a (or i64 str)) x))\n" + "    (bind ((b (or i64 str))) (values a)\n" + "      (if (numberp b) b (cat \"b:\" b)))))\n" + "(def u-lam-apply ((x (or i64 str))) -> i64\n" + "  ((lambda ((v (or i64 str))) -> i64 (if (numberp v) (+ v 5) 8)) x))\n" + "(def u-lam-val () (lambda ((v (or i64 str)) (p (pid i64))) -> (or i64 str) v))\n" + "(def (u-generic a) ((x (or a i64))) -> i64 (if (numberp x) x 0))\n" + "(def (pid-or-eff !e) ((p (pid (or i64 (fn (i64) i64 !e))))) -> (pid (or i64 (fn (i64) i64 !e))) p)\n" + "(def (list-or-eff !e) ((xs (list (or i64 (fn (i64) i64 !e))))) -> (list (or i64 (fn (i64) i64 !e))) xs)\n" + "(def u-mod-call ((x (or i64 str))) -> i64 (t9m/m-union-tag x))\n" + "(def ok-p9 ((x i64)) -> bool t)\n" + "(def list-or-ref1 ((xs list) (n i64)) -> (list (or (ok-p9 n) (= n 0))) xs)\n" + "(def list-or-ref2 ((xs list) (n i64)) -> (list (or (ok-p9 n) (ok-p9 1))) xs)\n" + "(def list-or-ref3 ((xs list)) -> (list (or t)) xs)\n" + "(def pidp-check ((x (or (pid i64) i64))) -> i64 (if (pidp x) 1 0))\n" + "(def u-dedup-same ((x (or i64 i64))) -> i64 (ensures (= result x)) x)\n" + "(def u-dedup-syn ((x (or i64 int fixnum))) -> i64 (ensures (= result (+ x 1))) (+ x 1))\n" + "(def u-dedup-opt ((x (or (? i64) int))) -> (? i64) x)\n" + "(def eff-rest-typed (a &rest (xs (list i64))) -> i64 !io (print xs) a)\n" + "(def eff-rest-union (&rest (xs (list (or i64 str)))) -> i64 !io (print xs) 0)\n" + "(def eff-rest-bare-list (&rest (xs list)) -> i64 !io (print xs) 0)\n" + "(def eff-rest-alias (&rest (xs StrList9)) -> i64 !io (print xs) 0)\n" + "(def eff-rest-untyped (a &rest xs) !io (print xs) a)\n" + "(law law-t9a-u-int () (u-tag 5) 15)\n" + "(law law-t9a-u-str () (u-tag \"abc\") 3)\n" + "(law law-t9a-flat-l () (u-flat-left 'k) 3)\n" + "(law law-t9a-flat-r () (u-flat-right \"hi\") 2)\n" + "(law law-t9a-flat-a () (u-flat-alias 9) 1)\n" + "(law law-t9a-opt-c () (u-opt-collapse nil 8) 8)\n" + "(law law-t9a-opt-a () (u-opt-alias nil 4) 4)\n" + "(law law-t9a-opt3-nil () (u-opt-three nil) 0)\n" + "(law law-t9a-opt3-int () (u-opt-three 6) 6)\n" + "(law law-t9a-opt3-str () (u-opt-three \"abcd\") \"s:abcd\")\n" + "(law law-t9a-ret-i () (u-ret 1) 42)\n" + "(law law-t9a-ret-s () (u-ret 0) \"ok\")\n" + "(law law-t9a-ret-list () (u-ret-list 1) (list 1 \"a\"))\n" + "(law law-t9a-u-pid () (u-with-pid 7) 8)\n" + "(law law-t9a-u-pid-first () (u-pid-first 7) 9)\n" + "(law law-t9a-u-bool-t () (u-with-bool t) 1)\n" + "(law law-t9a-u-bool-nil () (u-with-bool nil) 0)\n" + "(law law-t9a-u-bool-int () (u-with-bool 12) 12)\n" + "(law law-t9a-u-raw () (u-with-raw (make-rawpt9 11 22)) 11)\n" + "(law law-t9a-u-raw-str () (u-with-raw \"xy\") \"xy\")\n" + "(law law-t9a-u-adt-a () (u-with-adt (TagA9 13)) 13)\n" + "(law law-t9a-u-adt-b () (u-with-adt (TagB9 \"ok\")) 2)\n" + "(law law-t9a-pid-opt-nil () (pid-opt nil) 0)\n" + "(law law-t9a-pid-ornil () (pid-or-nil nil) 7)\n" + "(law law-t9a-let-bind () (u-let-bind \"hello\") \"b:hello\")\n" + "(law law-t9a-lam-int () (u-lam-apply 4) 9)\n" + "(law law-t9a-lam-str () (u-lam-apply \"ok\") 8)\n" + "(law law-t9a-mod () (u-mod-call 20) 21)\n" + "(law law-t9a-pidp-refl (x) (pidp x) (pidp x))\n" + "(law law-t9a-pidp-same () (if (pidp 5) 7 7) 7)\n" + "(law law-t9a-dedup-opt () (u-dedup-opt nil) nil)\n" + "(law law-t9a-dedup-opt-i () (u-dedup-opt 9) 9)\n");
+}
+
+/** Extraction-time rejections for Wave-T9A: invalid `(pid M)` / `(or ...)` arity or `!unique`, contracts, and fail-closed `&rest`. */
+export function xalStT9aExtractNegs(): unknown {
+  return [
+    "(def bad-p1 ((p (pid))) -> i64 0)",
+    "(def bad-p2 ((p (pid i64 str))) -> i64 0)",
+    "(def bad-p3 ((p (pid !vec))) -> i64 0)",
+    "(def bad-p4 ((p (pid (!vec i64)))) -> i64 0)",
+    "(type UV (!vec i64)) (def bad-p5 ((p (pid UV))) -> i64 0)",
+    "(def bad-p6 ((p (pid nil))) -> i64 0)",
+    "(def bad-p7 ((p (pid t))) -> i64 0)",
+    "(def bad-p8 ((p (pid _))) -> i64 0)",
+    "(def bad-p9 ((p (!pid i64))) -> i64 0)",
+    "(def bad-p10 ((p (pid UnknownT))) -> i64 0)",
+    "(def bad-p11 ((p (pid (future i64)))) -> i64 0)",
+    "(def bad-p12 ((p (pid (fn (i64) i64 !io)))) -> i64 0)",
+    "(type BadPA1 (pid))",
+    "(type BadPA2 (pid i64 str))",
+    "(type BadPA3 (pid !vec))",
+    "(struct BadPS (p (pid !vec)))",
+    "(data BadPD (MkBP (p (pid i64 str))))",
+    "(def bad-pl () (lambda ((p (pid !vec))) 0))",
+    "(def bad-plet (x) (let (((p (pid !vec)) x)) 0))",
+    "(def bad-o1 ((x (or))) -> i64 0)",
+    "(def bad-o2 ((x (or i64))) -> i64 0)",
+    "(def bad-o3 ((x or)) -> i64 0)",
+    "(struct BadOS (x or))",
+    "(type or i64)",
+    "(struct or (x i64))",
+    "(data or (MkOr))",
+    "(type BadOA1 (or))",
+    "(type BadOA2 (or i64))",
+    "(type BadOA3 (or nil nil))",
+    "(def bad-o4 ((x (or nil nil))) -> i64 0)",
+    "(def bad-o5 ((x (or i64 !vec))) -> i64 0)",
+    "(def bad-o6 ((x (or !vec nil))) -> i64 0)",
+    "(def bad-o7 ((x (or i64 (!vec i64)))) -> i64 0)",
+    "(type UV (!vec i64)) (def bad-o8 ((x (or i64 UV))) -> i64 0)",
+    "(type UV (!vec i64)) (def bad-o9 ((x (or UV nil))) -> i64 0)",
+    "(def bad-o10 ((x (or i64 t))) -> i64 0)",
+    "(def bad-o11 ((x (or i64 _))) -> i64 0)",
+    "(def bad-o12 ((x (or t nil))) -> i64 0)",
+    "(def bad-o13 ((x (!or i64 str))) -> i64 0)",
+    "(def bad-o14 ((x (or i64 UnknownT))) -> i64 0)",
+    "(def bad-o15 ((x (or (future i64) i64))) -> i64 0)",
+    "(def bad-o16 ((x (or (fn (i64) i64 !io) i64))) -> i64 0)",
+    "(def bad-o17 () (lambda ((x (or i64 (fn (i64) i64)))) x))",
+    "(def bad-o18 (x) (let (((v (or i64 !vec)) x)) 0))",
+    "(def bad-c1 ((x (or i64 str))) -> i64 (ensures (>= result 0)) 0)",
+    "(def bad-c2 ((p (pid i64))) -> i64 (ensures (>= result 0)) 0)",
+    "(def bad-c3 ((x i64)) -> ((or i64 str) (not (null result))) x)",
+    "(def bad-c4 ((p (pid i64))) -> ((pid i64) (not (null result))) p)",
+    "(struct UBoxC (v (or i64 str))) (struct PBoxC (n i64) (target (pid i64))) (def bad-c5 ((b UBoxC)) -> i64 (ensures (= result 42)) (pboxc-n (make-pboxc 42 (uboxc-v b))))",
+    "(struct UBoxC (v (or i64 str))) (struct PBoxC (n i64) (target (pid i64))) (def bad-c6 ((b UBoxC) (p PBoxC)) -> i64 (ensures (= result (pboxc-n p))) (pboxc-n (pboxc-with-target p (uboxc-v b))))",
+    "(struct UBoxC (v (or i64 str))) (struct UBoxC2 (w (or str sym))) (def bad-c7 ((b UBoxC)) -> UBoxC2 (ensures (= 1 1)) (make-uboxc2 (uboxc-v b)))",
+    "(data BoxAC (MkAC (v (or i64 str)))) (data BoxPC (MkPC (target (pid i64)))) (def bad-c8 ((a BoxAC)) -> BoxPC (ensures (= 1 1)) (match a ((MkAC v) (MkPC v))))",
+    "(def bad-io-or1 ((p (pid i64))) -> (pid (or (!vec i64) str)) !io p)",
+    "(def bad-io-or2 () -> (list (or i64)) !io nil)",
+    "(def bad-io-or3 () -> (pid (or nil nil)) !io nil)",
+    "(def bad-io-or4 ((x i64)) -> (list (or (!vec i64) str)) !io nil)",
+    "(module BadModOr (export f) (def f ((p (pid i64))) -> (pid (or (!vec i64) str)) !io p))",
+    "(def bad-io-or5 () -> (list (or (or (!vec i64) str) i64)) !io nil)",
+    "(def bad-r-pure1 (a &rest (xs (list i64))) -> i64 a)",
+    "(def bad-r-pure2 (&rest (xs (list str))) -> i64 0)",
+    "(def bad-r-pure3 (&rest (xs list)) -> i64 0)",
+    "(def bad-r-pure4 (a &rest xs) a)",
+    "(type Ints9 (list i64)) (def bad-r-pure5 (&rest (xs Ints9)) -> i64 0)",
+    "(def bad-r-lam1 () (lambda (a &rest (xs (list i64))) a))",
+    "(def bad-r-lam2 () ((lambda (a &rest (xs (list i64))) a) 1))",
+    "(def bad-r-lam3 () (lambda (&rest xs) xs))",
+    "(def bad-r-syn1 (&rest) -> i64 !io 0)",
+    "(def bad-r-syn2 (&rest xs ys) -> i64 !io 0)",
+    "(def bad-r-syn3 (&rest (xs i64)) -> i64 !io 0)",
+    "(def bad-r-syn4 (&rest (xs (vec i64))) -> i64 !io 0)",
+    "(def bad-r-syn5 (&rest (xs (!vec i64))) -> i64 !io 0)",
+    "(def bad-r-syn6 (&rest (xs (list !vec))) -> i64 !io 0)",
+    "(type UV (!vec i64)) (def bad-r-syn7 (&rest (xs (list UV))) -> i64 !io 0)",
+    "(def bad-r-syn8 (&rest (xs (list UnknownT))) -> i64 !io 0)",
+    "(def bad-r-syn9 (x &rest (x (list i64))) -> i64 !io 0)",
+    "(def bad-r-syn10 (x &rest (X (list i64))) -> i64 !io 0)",
+    "(def bad-r-syn11 (&rest &rest) -> i64 !io 0)",
+    "(def bad-r-syn12 (&rest nil) -> i64 !io 0)",
+    "(def bad-r-syn13 (&rest (xs nil)) -> i64 !io 0)",
+    "(struct BadRS1 (&rest xs))",
+    "(struct BadRS2 (&rest (xs (list i64))))",
+    "(data BadRD1 (MkRD1 &rest (xs (list i64))))",
+    "(def bad-r-let () (let ((&rest 1)) 0))",
+    "(def bad-r-bind () (bind (&rest) (values 1) 0))",
+    "(def eff-r (&rest (xs (list i64))) -> i64 !io 0) (def bad-r-call () (eff-r 1))",
+    "(def bad-pidp0 () (pidp))",
+    "(def bad-pidp2 (a b) (pidp a b))",
+    "(def bad-v1 ((x (or i64 (values i64 str)))) -> i64 0)",
+    "(def bad-v2 ((p (pid (values i64 str)))) -> i64 0)",
+    "(def bad-v3 ((xs (list (values i64 str)))) -> i64 0)",
+    "(def bad-v4 ((x (? (values i64 str)))) -> i64 0)",
+    "(def bad-v5 () (lambda ((p (pid (fn (i64) i64)))) p))",
+    "(def bad-v6 () (lambda ((p (pid (values i64 str)))) p))",
+    "(module BadModV (export f) (def f ((x (or i64 (values i64 str)))) -> i64 0))",
+    "(def bad-dup-u1 ((x (or !vec !vec))) -> i64 0)",
+    "(def bad-dup-u2 ((x (or (!vec i64) (!vec i64)))) -> i64 0)",
+    "(type UV (!vec i64)) (def bad-dup-u3 ((x (or UV UV))) -> i64 0)",
+    "(def bad-dup-u4 ((x (or t t))) -> i64 0)",
+    "(def bad-dup-u5 ((x (or _ _))) -> i64 0)"
+  ];
+}
+
+/** Wave-T9A bogus laws that MUST extract cleanly and be REFUTED by the live Lean 4.36.0 kernel (`kernel_refuted`). */
+export function xalStT9aKernelNegs(): unknown {
+  return [
+    "(def f ((x (or i64 str))) -> i64 0) (law bogus-u-sym () (f 'bad) 0)",
+    "(def f ((x (or i64 str))) -> i64 0) (law bogus-u-nil () (f nil) 0)",
+    "(def f ((x (or i64 str))) -> i64 0) (law bogus-u-ovf () (f 1152921504606846976) 0)",
+    "(def f ((x (or i64 str))) -> i64 0) (law bogus-u-forall (x) (f x) 0)",
+    "(def f ((x (or i64 str))) -> i64 0) (law bogus-u-distinct () (f 'a) (f 'b))",
+    "(def f (x) -> (or i64 str) x) (law bogus-u-ret () (f 'bad) 'bad)",
+    "(def f (x) -> (or i64 str) x) (law bogus-u-ret-ovf () (f 1152921504606846976) 1152921504606846976)",
+    "(def f ((x (or i64 nil))) -> i64 0) (law bogus-u-opt-str () (f \"bad\") 0)",
+    "(def f ((x (or nil i64))) -> i64 0) (law bogus-u-opt-ovf () (f 1152921504606846976) 0)",
+    "(def f ((x (or i64 str nil))) -> i64 0) (law bogus-u-opt3-sym () (f 'bad) 0)",
+    "(struct UBox (v (or i64 str))) (law bogus-u-struct () (ubox-p (make-ubox 'bad)) t)",
+    "(struct UBox (v (or i64 str))) (law bogus-u-upd () (ubox-v (ubox-with-v (make-ubox 1) 'bad)) 'bad)",
+    "(data UData (MkU (v (or i64 str)))) (law bogus-u-data () (match (MkU 'bad) ((MkU _) 1) (_ 0)) 1)",
+    "(law bogus-u-lam () ((lambda ((x (or i64 str))) 0) 'bad) 0)",
+    "(law bogus-u-lam-ret () ((lambda (x) -> (or i64 str) x) 'bad) 'bad)",
+    "(struct RawP (x i64) (y i64)) (def f ((v (or RawP str))) -> i64 0) (law bogus-u-raw-forge () (f (vec '__struct_rawp 1 2)) 0)",
+    "(def f ((x (or i64 bool))) -> i64 0) (law bogus-u-bool-str () (f \"bad\") 0)",
+    "(def f ((p (pid i64))) -> i64 0) (law bogus-pid-int () (f 42) 0)",
+    "(def f ((p (pid i64))) -> i64 0) (law bogus-pid-nil () (f nil) 0)",
+    "(def f ((p (pid i64))) -> i64 0) (law bogus-pid-forall (p) (f p) 0)",
+    "(def f ((p (pid i64))) -> (pid i64) p) (law bogus-pid-id (p) (f p) p)",
+    "(def f ((p (pid i64))) -> i64 (if (numberp p) 1 0)) (law bogus-pid-not-num (p) (f p) 0)",
+    "(def f ((p (pid i64))) -> i64 (if (vecp p) 1 0)) (law bogus-pid-not-vec (p) (f p) 0)",
+    "(def f ((p (? (pid i64)))) -> i64 (if (null p) 0 1)) (law bogus-opt-pid-int () (f 42) 1)",
+    "(def f ((x (or i64 (pid str)))) -> i64 0) (law bogus-u-pid-str () (f \"bad\") 0)",
+    "(def f ((x (or (pid str) i64))) -> i64 0) (law bogus-u-pid-first-str () (f \"bad\") 0)",
+    "(def f ((x (or i64 (pid str)))) -> i64 0) (def g ((x i64)) -> i64 0) (law bogus-pid-empty (x) (f x) (g x))",
+    "(law bogus-lam-pid () ((lambda ((p (pid i64))) 0) 42) 0)",
+    "(struct PBox (target (pid i64))) (law bogus-struct-pid () (pbox-p (make-pbox 42)) t)",
+    "(data PData (MkP (p (pid i64)))) (law bogus-data-pid () (match (MkP 42) ((MkP _) 1) (_ 0)) 1)",
+    "(law bogus-pidp-int-nil () (pidp 42) nil)",
+    "(law bogus-pidp-int-t () (pidp 42) t)",
+    "(def f ((x (or (pid i64) i64))) -> i64 (if (pidp x) 1 0)) (law bogus-pidp-branch (x) (f x) 0)",
+    "(law bogus-pidp-no-struct-leak (p) (if (pidp p) (if (numberp p) 1 0) 0) 0)"
+  ];
+}
+
+/** Writes one Lean file per Wave-T9A kernel-refutation negative into `tmp-dir` for parallel verification. */
+/** @caps !fs */
+export function xalStT9aPrepNegs(srcs: unknown, tmpDir: unknown, idx: unknown, usePre: unknown, jobs: unknown, keys: unknown): unknown {
+  if ((srcs === null)) {
+    return cons(reverse(jobs), reverse(keys));
+  } else {
+    const pr = xalParseLisp(head(srcs));
+    if ((head(pr) === null)) {
+      return xalStT9aPrepNegs(tail(srcs), tmpDir, al_wrap((idx + 1n)), usePre, jobs, cons(null, keys));
+    } else {
+      const [ok, code, _dc, _lc] = xalTranslateProgramOpts(tail(pr), ("T9ANeg" + String(idx)), usePre);
+      if ((ok === null)) {
+        return xalStT9aPrepNegs(tail(srcs), tmpDir, al_wrap((idx + 1n)), usePre, jobs, cons(null, keys));
+      } else {
+        const key = ("t9a_neg_" + String(idx));
+        const path = (tmpDir + "/" + key + ".lean");
+        writeFile(path, code);
+        return xalStT9aPrepNegs(tail(srcs), tmpDir, al_wrap((idx + 1n)), usePre, cons([key, path], jobs), cons(cons(key, path), keys));
+      }
+    }
+  }
+}
+
+/** Prepares the Wave-T9A `(pid M)`, `(or ...)`, and `&rest` parity self-test (positive file, rejections, and kernel negatives). */
+/** @caps !fs */
+export function xalStPrepT9aTypes(leanBin: unknown, tmpDir: unknown, usePre: unknown): unknown {
+  const negs = xalStT9aExtractNegs();
+  const allRej = xalStAllRejectedP(negs);
+  const rejCnt = xalProperListLen(negs);
+  const pres = xalParseLisp(xalStT9aPosSrc());
+  if ((allRej === null)) {
+    return [sym("done"), null, "T9A negative extraction parity case was not rejected"];
+  } else if ((head(pres) === null)) {
+    return [sym("done"), null, tail(pres)];
+  } else if ((leanBin === null)) {
+    return [sym("skip")];
+  } else {
+    const [ok, leanCode, dcnt, _lcnt] = xalTranslateProgramOpts(tail(pres), "T9AParityTest", usePre);
+    if ((ok === null)) {
+      return [sym("done"), null, ("T9A positive suite failed to extract: " + leanCode)];
+    } else {
+      const p = (tmpDir + "/t9a_parity.lean");
+      const hasModel = (
+        al_truthy(xalStrContainsP(leanCode, "aIsUnion"))
+          ? (
+            al_truthy(xalStrContainsP(leanCode, "aGuardUnion"))
+              ? (
+                al_truthy(xalStrContainsP(leanCode, "aIsPid"))
+                  ? (
+                    al_truthy(xalStrContainsP(leanCode, "if aIsPid "))
+                      ? (
+                        al_truthy(xalStrContainsP(leanCode, "theorem list_or_ref1_spec"))
+                          ? (
+                            al_truthy(xalStrContainsP(leanCode, "theorem list_or_ref2_spec"))
+                              ? (
+                                al_truthy(xalStrContainsP(leanCode, "theorem list_or_ref3_spec"))
+                                  ? (
+                                    al_truthy(xalStrContainsP(leanCode, "theorem u_dedup_same_spec"))
+                                      ? xalStrContainsP(leanCode, "theorem u_dedup_syn_spec")
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      const noEffRest = (
+        al_bool((!(al_truthy(xalStrContainsP(leanCode, "def eff_rest_typed"))))) &&
+        (
+          al_bool((!(al_truthy(xalStrContainsP(leanCode, "def eff_rest_union"))))) &&
+          (
+            al_bool((!(al_truthy(xalStrContainsP(leanCode, "def eff_rest_bare_list"))))) &&
+            (
+              al_bool((!(al_truthy(xalStrContainsP(leanCode, "def eff_rest_alias"))))) &&
+              (
+                al_bool((!(al_truthy(xalStrContainsP(leanCode, "def eff_rest_untyped"))))) &&
+                al_bool((!(al_truthy(xalStrContainsP(leanCode, "def t9amod_m_log_rest")))))
+              )
+            )
+          )
+        )
+      );
+      const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(leanCode, "sorry")))));
+      const nr = (() => {
+        writeFile(p, leanCode);
+        return xalStT9aPrepNegs(xalStT9aKernelNegs(), tmpDir, 0n, usePre, null, null);
+      })();
+      return [
+        sym("run"),
+        cons(["t9a_parity", p], head(nr)),
+        [p, dcnt, rejCnt, noSorrySrc, hasModel, noEffRest, tail(nr)]
+      ];
+    }
+  }
+}
+
+/** Checks live Lean 4.36.0 kernel results for the Wave-T9A suite (positive proofs + kernel negatives refuted, 0 sorry, 0 warnings). */
+/** @caps (!io !exec) */
+export function xalStFinishT9aTypes(leanBin: unknown, tmpDir: unknown, prep: unknown, resMap: unknown, usePre: unknown): unknown {
+  const tag = al_at(prep, 0n);
+  if (al_eq(tag, sym("skip"))) {
+    return xalStSkip("t9a-types-parity-lean4");
+  } else if (al_eq(tag, sym("done"))) {
+    return xalStReport("t9a-types-parity-lean4", al_at(prep, 1n), al_at(prep, 2n));
+  } else {
+    const st = al_at(prep, 2n);
+    const p = al_at(st, 0n);
+    const dcnt = al_at(st, 1n);
+    const rejCnt = al_at(st, 2n);
+    const noSorrySrc = al_at(st, 3n);
+    const hasModel = al_at(st, 4n);
+    const noEffRest = al_at(st, 5n);
+    const nkeys = al_at(st, 6n);
+    const ex = xalStGetLeanRes(leanBin, tmpDir, resMap, "t9a_parity", p, usePre);
+    const rc = nth(0n, ex);
+    const out = nth(1n, ex);
+    const err = nth(2n, ex);
+    const noSorryAx = xalStNoSorryAxP(out, err);
+    const noWarn = xalStNoWarnP(out, err);
+    const kernOk = xalStTaNegsRefutedP(leanBin, tmpDir, resMap, nkeys, usePre);
+    const pass = (
+      (rc === 0n)
+        ? (
+          al_truthy(noSorrySrc)
+            ? (
+              al_truthy(noSorryAx)
+                ? (
+                  al_truthy(noWarn)
+                    ? (al_truthy(hasModel) ? (al_truthy(noEffRest) ? kernOk : null) : null)
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xalStReport("t9a-types-parity-lean4", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 warnings=0 defuns=" + String(dcnt) + " rejected=" + String(rejCnt) + " kernel_refuted=" + String(xalProperListLen(nkeys)))
+        : ("rc=" + String(rc) + " warn_ok=" + (al_truthy(noWarn) ? "t" : "nil") + " has_model=" + (al_truthy(hasModel) ? "t" : "nil") + " no_eff_rest=" + (al_truthy(noEffRest) ? "t" : "nil") + " kernel_refuted=" + (al_truthy(kernOk) ? "t" : "nil") + " err=" + err + " out=" + out)
+    ));
+  }
+}
+
 /** Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present). */
 /** @caps (!io !fs !exec) */
 export function xalRunSelfTestSerial(leanBin: unknown, tmpDir: unknown): unknown {
@@ -23256,6 +24206,7 @@ export function xalRunSelfTestSerial(leanBin: unknown, tmpDir: unknown): unknown
     const k17 = xalStFinishT7Types(leanBin, tmpDir, xalStPrepT7Types(leanBin, tmpDir, usePre), null, usePre);
     const k18 = xalStFinishR6(leanBin, tmpDir, xalStPrepR6(leanBin, tmpDir, usePre), null, usePre);
     const k19 = xalStFinishW8(leanBin, tmpDir, xalStPrepW8(leanBin, tmpDir, usePre), null, usePre);
+    const k20 = xalStFinishT9aTypes(leanBin, tmpDir, xalStPrepT9aTypes(leanBin, tmpDir, usePre), null, usePre);
     return (
       al_truthy(xalStCallgraphCycles())
         ? (
@@ -23288,7 +24239,11 @@ export function xalRunSelfTestSerial(leanBin: unknown, tmpDir: unknown): unknown
                                                               al_truthy(k14)
                                                                 ? (
                                                                   al_truthy(k15)
-                                                                    ? (al_truthy(k16) ? (al_truthy(k17) ? (al_truthy(k18) ? k19 : null) : null) : null)
+                                                                    ? (
+                                                                      al_truthy(k16)
+                                                                        ? (al_truthy(k17) ? (al_truthy(k18) ? (al_truthy(k19) ? k20 : null) : null) : null)
+                                                                        : null
+                                                                    )
                                                                     : null
                                                                 )
                                                                 : null
@@ -23348,7 +24303,8 @@ export function xalRunSelfTestParallel(leanBin: unknown, tmpDir: unknown, njobs:
     const p17 = xalStPrepT7Types(leanBin, tmpDir, true);
     const p18 = xalStPrepR6(leanBin, tmpDir, true);
     const p19 = xalStPrepW8(leanBin, tmpDir, true);
-    const allJobs = xalStCollectJobs([p8, p15, p9, p12, p3, p4, p7, p16, p17, p19, p6, p2, p5, p13, p18], null);
+    const p20 = xalStPrepT9aTypes(leanBin, tmpDir, true);
+    const allJobs = xalStCollectJobs([p8, p15, p9, p12, p3, p4, p7, p16, p17, p19, p20, p6, p2, p5, p13, p18], null);
     const resMap = xalStRunLeanPool(leanBin, tmpDir, allJobs, njobs, wthreads, true);
     const k2 = xalStFinishLive(leanBin, tmpDir, p2, resMap, true);
     const k3 = xalStFinishTyped(leanBin, tmpDir, p3, resMap, true);
@@ -23368,6 +24324,7 @@ export function xalRunSelfTestParallel(leanBin: unknown, tmpDir: unknown, njobs:
     const k17 = xalStFinishT7Types(leanBin, tmpDir, p17, resMap, true);
     const k18 = xalStFinishR6(leanBin, tmpDir, p18, resMap, true);
     const k19 = xalStFinishW8(leanBin, tmpDir, p19, resMap, true);
+    const k20 = xalStFinishT9aTypes(leanBin, tmpDir, p20, resMap, true);
     return (
       al_truthy(xalStCallgraphCycles())
         ? (
@@ -23400,7 +24357,11 @@ export function xalRunSelfTestParallel(leanBin: unknown, tmpDir: unknown, njobs:
                                                               al_truthy(k14)
                                                                 ? (
                                                                   al_truthy(k15)
-                                                                    ? (al_truthy(k16) ? (al_truthy(k17) ? (al_truthy(k18) ? k19 : null) : null) : null)
+                                                                    ? (
+                                                                      al_truthy(k16)
+                                                                        ? (al_truthy(k17) ? (al_truthy(k18) ? (al_truthy(k19) ? k20 : null) : null) : null)
+                                                                        : null
+                                                                    )
                                                                     : null
                                                                 )
                                                                 : null
@@ -23451,11 +24412,11 @@ export function xalRunSelfTestIn(opts: ReadonlyMap<string, unknown>, tmpDir: str
   print(
     ("SELF-TEST " + (
       al_truthy(allOk)
-        ? ((leanBin === null) ? "PASSED WITH 15 SKIPPED CHECKS (lean not found)" : "ALL PASSED")
+        ? ((leanBin === null) ? "PASSED WITH 16 SKIPPED CHECKS (lean not found)" : "ALL PASSED")
         : "FAILED"
     ) + " in " + ms + " ms" + (
       (leanBin === null)
-        ? " (15 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+        ? " (16 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
         : ""
     ))
   );

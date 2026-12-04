@@ -3532,12 +3532,20 @@ static void compile_emit_errf(Compiler *c, bool tail, const char *fmt, ...) {
     if (!tail) comp_bump_depth(c, c->stack_depth + 1);
 }
 
-static bool extract_bind_sym_opt(Val lhs, uint32_t *out_sym) {
-    if (is_sym(lhs)) { *out_sym = sym_id(lhs); return true; }
+static bool extract_bind_sym_opt(VM *vm, Val lhs, uint32_t *out_sym) {
+    uint32_t rest_id = vm->sp_syms.sym_rest;
+    if (is_sym(lhs)) {
+        uint32_t sid = sym_id(lhs);
+        if (sid == rest_id) return false;
+        *out_sym = sid;
+        return true;
+    }
     if (is_pair(lhs)) {
         Pair *p = as_pair(lhs);
         if (is_sym(p->car) && is_pair(p->cdr) && is_nil(as_pair(p->cdr)->cdr)) {
-            *out_sym = sym_id(p->car);
+            uint32_t sid = sym_id(p->car);
+            if (sid == rest_id) return false;
+            *out_sym = sid;
             return true;
         }
     }
@@ -3546,17 +3554,27 @@ static bool extract_bind_sym_opt(Val lhs, uint32_t *out_sym) {
 
 static uint32_t extract_bind_sym(VM *vm, Val lhs, const char *form_name) {
     uint32_t sid = 0;
-    if (extract_bind_sym_opt(lhs, &sid)) return sid;
+    if (extract_bind_sym_opt(vm, lhs, &sid)) return sid;
     Val s = format_sexp_val(vm, lhs);
     vm_errorf(vm, "Invalid %s binding: %s", form_name, ((ObjStr *)as_obj(s))->data);
 }
 
 static uint32_t extract_param_sym(VM *vm, Val p, const char *form_name) {
-    if (is_sym(p)) return sym_id(p);
+    if (is_sym(p)) {
+        uint32_t sid = sym_id(p);
+        if (sid == vm->sp_syms.sym_rest) {
+            vm_errorf(vm, "Invalid parameter name &rest in %s", form_name);
+        }
+        return sid;
+    }
     if (is_pair(p) && is_sym(as_pair(p)->car) && is_pair(as_pair(p)->cdr)) {
         Val tl2 = as_pair(as_pair(p)->cdr)->cdr;
         if (is_nil(tl2) || (is_pair(tl2) && is_nil(as_pair(tl2)->cdr))) {
-            return sym_id(as_pair(p)->car);
+            uint32_t sid = sym_id(as_pair(p)->car);
+            if (sid == vm->sp_syms.sym_rest) {
+                vm_errorf(vm, "Invalid parameter name &rest in %s", form_name);
+            }
+            return sid;
         }
     }
     vm_errorf(vm, "%s parameter must be symbol or (name Type [pred])", form_name);
@@ -3582,16 +3600,119 @@ static bool s0_type_is_unique(VM *vm, Val typ) {
 }
 
 static uint32_t s0_extract_lambda_or_bind_sym(VM *vm, Val spec, const char *err_msg) {
-    if (is_sym(spec)) return sym_id(spec);
+    if (is_sym(spec)) {
+        uint32_t sid = sym_id(spec);
+        if (sid == vm->sp_syms.sym_rest) {
+            vm_errorf(vm, "Invalid parameter name &rest");
+        }
+        return sid;
+    }
     if (is_pair(spec) && is_sym(as_pair(spec)->car) &&
         is_pair(as_pair(spec)->cdr) && is_nil(as_pair(as_pair(spec)->cdr)->cdr)) {
+        uint32_t sid = sym_id(as_pair(spec)->car);
+        if (sid == vm->sp_syms.sym_rest) {
+            vm_errorf(vm, "Invalid parameter name &rest");
+        }
         Val typ = as_pair(as_pair(spec)->cdr)->car;
         if (s0_type_is_unique(vm, typ)) {
             vm_errorf(vm, "Type error: uniqueness annotation ! is not supported in lambda/bind");
         }
-        return sym_id(as_pair(spec)->car);
+        return sid;
     }
     vm_errorf(vm, "%s", err_msg);
+}
+
+/* Parse a def/defun/def-/defun-local/lambda parameter list into params[0..*out_np-1].
+   &rest is a marker (never a bound parameter) followed by exactly one rest spec
+   placed in the last parameter slot. Stage-0 keeps fixed Proto arity (fixed + 1)
+   with no variadic calling convention because the native toolchain has none yet
+   (variadic call lowering belongs to the frontend); stage0 only binds the rest name. */
+static uint32_t *s0_parse_fn_params(VM *vm, Val plist, const char *form_name, bool is_lambda,
+                                    uint32_t *pbuf, uint32_t pbuf_cap, CompCleanup *cc_par,
+                                    uint32_t *out_np) {
+    SpecialSyms *ss = &vm->sp_syms;
+    uint32_t *params = pbuf;
+    uint32_t np = 0, pcap = pbuf_cap;
+    Val pc = plist;
+    while (is_pair(pc)) {
+        Val pe = as_pair(pc)->car;
+        uint32_t psid;
+        bool is_rest_param = false;
+        if (is_sym(pe) && sym_id(pe) == ss->sym_rest) {
+            Val rrem = as_pair(pc)->cdr;
+            if (is_nil(rrem)) {
+                vm_errorf(vm, "Malformed &rest in %s: missing rest parameter", form_name);
+            }
+            if (!is_pair(rrem)) {
+                vm_errorf(vm, "Malformed %s params", form_name);
+            }
+            Val rspec = as_pair(rrem)->car;
+            if (is_sym(rspec) && sym_id(rspec) == ss->sym_rest) {
+                vm_errorf(vm, "Duplicate &rest in %s", form_name);
+            }
+            if (is_lambda) {
+                psid = s0_extract_lambda_or_bind_sym(vm, rspec, "Malformed lambda params");
+            } else {
+                psid = extract_param_sym(vm, rspec, form_name);
+            }
+            Val after = as_pair(rrem)->cdr;
+            if (!is_nil(after)) {
+                Val ac = after;
+                while (is_pair(ac)) {
+                    Val ae = as_pair(ac)->car;
+                    if (is_sym(ae) && sym_id(ae) == ss->sym_rest) {
+                        vm_errorf(vm, "Duplicate &rest in %s", form_name);
+                    }
+                    ac = as_pair(ac)->cdr;
+                }
+                if (is_pair(after)) {
+                    vm_errorf(vm, "Parameters are not allowed after &rest in %s", form_name);
+                }
+                vm_errorf(vm, "Malformed %s params", form_name);
+            }
+            for (uint32_t i = 0; i < np; i++) {
+                if (params[i] == psid) {
+                    vm_errorf(vm, "Duplicate parameter %s in %s",
+                              vm->syms[psid].name, form_name);
+                }
+            }
+            is_rest_param = true;
+            pc = VAL_NIL;
+        } else {
+            if (is_lambda) {
+                psid = s0_extract_lambda_or_bind_sym(vm, pe, "Malformed lambda params");
+                for (uint32_t i = 0; i < np; i++) {
+                    if (params[i] == psid) {
+                        vm_errorf(vm, "Duplicate parameter %s in %s",
+                                  vm->syms[psid].name, form_name);
+                    }
+                }
+            } else {
+                psid = extract_param_sym(vm, pe, form_name);
+            }
+            pc = as_pair(pc)->cdr;
+        }
+        if (np == pcap) {
+            size_t nc = (size_t)pcap * 2u;
+            uint32_t *np2 = xmalloc(nc * sizeof(uint32_t));
+            memcpy(np2, params, np * sizeof(uint32_t));
+            if (params != pbuf) free(params);
+            params = np2;
+            pcap = (uint32_t)nc;
+            cc_par->ptr = params;
+        }
+        params[np++] = psid;
+        if (is_rest_param) break;
+    }
+    if (!is_nil(pc)) {
+        vm_errorf(vm, "Malformed %s params", form_name);
+    }
+    /* Proto.arity is 16-bit: 65536 parameters (fixed + rest) would silently wrap to 0 */
+    if (np > 65535u) {
+        vm_errorf(vm, "Too many parameters in %s (>65535)", form_name);
+    }
+    *out_np = np;
+    return params;
 }
 
 static bool s0_is_valid_eff_param_name(const SymEntry *se) {
@@ -4373,7 +4494,7 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                     vm_errorf(vm, "Invalid %s binding", fname);
                 }
                 uint32_t bsym = 0;
-                bool bad = !extract_bind_sym_opt(as_pair(b)->car, &bsym);
+                bool bad = !extract_bind_sym_opt(vm, as_pair(b)->car, &bsym);
                 bool dup = false;
                 for (uint32_t i = 0; !bad && i < nb; i++) {
                     if (bsym_buf[i] == bsym) dup = true;
@@ -4979,35 +5100,10 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             Val plist = as_pair(args)->car;
             Val body = as_pair(args)->cdr;
             uint32_t pbuf[64];
-            uint32_t *params = pbuf;
-            uint32_t np = 0, pcap = 64;
+            uint32_t np = 0;
             CompCleanup cc_par;
             vm_cleanup_push(vm, &cc_par, NULL);
-            Val pc = plist;
-            while (is_pair(pc)) {
-                Val pe = as_pair(pc)->car;
-                uint32_t psid = s0_extract_lambda_or_bind_sym(
-                    vm, pe, "Malformed lambda params");
-                for (uint32_t i = 0; i < np; i++) {
-                    if (params[i] == psid) {
-                        vm_errorf(vm, "Duplicate parameter %s in lambda",
-                                  vm->syms[psid].name);
-                    }
-                }
-                if (np == pcap) {
-                    size_t nc = pcap * 2u;
-                    uint32_t *np2 = xmalloc(nc * sizeof(uint32_t));
-                    memcpy(np2, params, np * sizeof(uint32_t));
-                    if (params != pbuf) free(params);
-                    params = np2; pcap = (uint32_t)nc;
-                    cc_par.ptr = params;
-                }
-                params[np++] = psid;
-                pc = as_pair(pc)->cdr;
-            }
-            if (!is_nil(pc)) {
-                vm_errorf(vm, "Malformed lambda params");
-            }
+            uint32_t *params = s0_parse_fn_params(vm, plist, "lambda", true, pbuf, 64, &cc_par, &np);
             if (is_pair(body) && is_sym(as_pair(body)->car) &&
                 sym_id(as_pair(body)->car) == ss->sym_arrow) {
                 if (!is_pair(as_pair(body)->cdr)) {
@@ -5022,8 +5118,6 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                 }
                 body = as_pair(as_pair(body)->cdr)->cdr;
             }
-            /* Proto.arity is 16-bit: 65536 parameters would silently wrap to 0 */
-            if (np > 65535u) vm_errorf(vm, "Too many parameters in lambda (>65535)");
             Proto *sub = compile_fn_proto(c, "<lambda>", 8u, np ? params : NULL, (uint16_t)np, body);
             vm_cleanup_pop(vm, &cc_par);
             if (params != pbuf) free(params);
@@ -5055,27 +5149,10 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
             Val body = as_pair(as_pair(args)->cdr)->cdr;
 
             uint32_t pbuf[64];
-            uint32_t *params = pbuf;
-            uint32_t np = 0, pcap = 64;
+            uint32_t np = 0;
             CompCleanup cc_par;
             vm_cleanup_push(vm, &cc_par, NULL);
-            Val pc = plist;
-            while (is_pair(pc)) {
-                uint32_t psid = extract_param_sym(vm, as_pair(pc)->car, vm->syms[hid].name);
-                if (np == pcap) {
-                    size_t nc = pcap * 2u;
-                    uint32_t *np2 = xmalloc(nc * sizeof(uint32_t));
-                    memcpy(np2, params, np * sizeof(uint32_t));
-                    if (params != pbuf) free(params);
-                    params = np2; pcap = (uint32_t)nc;
-                    cc_par.ptr = params;
-                }
-                params[np++] = psid;
-                pc = as_pair(pc)->cdr;
-            }
-            if (!is_nil(pc)) {
-                vm_errorf(vm, "Malformed %s params", vm->syms[hid].name);
-            }
+            uint32_t *params = s0_parse_fn_params(vm, plist, vm->syms[hid].name, false, pbuf, 64, &cc_par, &np);
 
             /* Strip optional return type (-> T), effect (!eff), and contracts */
             if (is_pair(body) && is_sym(as_pair(body)->car) &&
@@ -5097,8 +5174,6 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                 } else break;
             }
 
-            /* Proto.arity is 16-bit: 65536 parameters would silently wrap to 0 */
-            if (np > 65535u) vm_errorf(vm, "Too many parameters in %s (>65535)", vm->syms[hid].name);
             Proto *sub = compile_fn_proto(c, vm->syms[fn_sym].name, vm->syms[fn_sym].len,
                                           np ? params : NULL, (uint16_t)np, body);
             vm_cleanup_pop(vm, &cc_par);
@@ -9295,18 +9370,18 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                         root_push(vm, nb);
                         if (is_star) {
                             Val ls = is_pair(lhs) ? as_pair(lhs)->car : lhs;
-                            if (is_sym(ls)) s0_lex_push(vm, sym_id(ls));
+                            if (is_sym(ls) && sym_id(ls) != ss->sym_rest) s0_lex_push(vm, sym_id(ls));
                         }
                     } else if (is_pair(b) && is_nil(as_pair(b)->cdr)) {
                         root_push(vm, b);
                         if (is_star) {
                             Val lhs = as_pair(b)->car;
                             Val ls = is_pair(lhs) ? as_pair(lhs)->car : lhs;
-                            if (is_sym(ls)) s0_lex_push(vm, sym_id(ls));
+                            if (is_sym(ls) && sym_id(ls) != ss->sym_rest) s0_lex_push(vm, sym_id(ls));
                         }
                     } else if (is_sym(b)) {
                         root_push(vm, b);
-                        if (is_star) s0_lex_push(vm, sym_id(b));
+                        if (is_star && sym_id(b) != ss->sym_rest) s0_lex_push(vm, sym_id(b));
                     } else {
                         root_push(vm, b);
                     }
@@ -9330,7 +9405,7 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                         } else if (is_sym(b)) {
                             ls = b;
                         }
-                        if (is_sym(ls)) s0_lex_push(vm, sym_id(ls));
+                        if (is_sym(ls) && sym_id(ls) != ss->sym_rest) s0_lex_push(vm, sym_id(ls));
                         cur = as_pair(cur)->cdr;
                     }
                 }
@@ -9350,7 +9425,7 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                 Val vc = vars;
                 while (is_pair(vc)) {
                     uint32_t vsid = 0;
-                    if (extract_bind_sym_opt(as_pair(vc)->car, &vsid)) s0_lex_push(vm, vsid);
+                    if (extract_bind_sym_opt(vm, as_pair(vc)->car, &vsid)) s0_lex_push(vm, vsid);
                     vc = as_pair(vc)->cdr;
                 }
                 Val nbody = s0_expand_list_items(vm, as_pair(as_pair(args)->cdr)->cdr, false, 0);
@@ -9367,7 +9442,7 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                 Val pc = plist;
                 while (is_pair(pc)) {
                     uint32_t psid = 0;
-                    if (extract_bind_sym_opt(as_pair(pc)->car, &psid)) s0_lex_push(vm, psid);
+                    if (extract_bind_sym_opt(vm, as_pair(pc)->car, &psid)) s0_lex_push(vm, psid);
                     pc = as_pair(pc)->cdr;
                 }
                 size_t hdr_start = vm->root_top;
@@ -9494,7 +9569,7 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                     while (is_pair(pc)) {
                         Val p = as_pair(pc)->car;
                         Val s = is_pair(p) ? as_pair(p)->car : p;
-                        if (is_sym(s)) s0_lex_push(vm, sym_id(s));
+                        if (is_sym(s) && sym_id(s) != ss->sym_rest) s0_lex_push(vm, sym_id(s));
                         pc = as_pair(pc)->cdr;
                     }
 
@@ -10193,14 +10268,15 @@ cleanup:
  * 16. Built-in Self-Test Suite (--self-test)
  * ========================================================================= */
 
-/* Self-test helper: a lambda (or def) with 65536 parameters must fail to compile with "Too many
-   parameters" instead of wrapping the 16-bit arity to 0. */
-static bool s0_selftest_wide_params_rejected(bool as_def) {
-    const int np = 65536;
-    size_t cap = (size_t)np * 8u + 128u;
+/* Self-test helper: a lambda (or def) with 65536 parameters (including fixed + &rest) must fail to
+   compile with "Too many parameters" instead of wrapping the 16-bit arity to 0. */
+static bool s0_selftest_wide_params_rejected(bool as_def, bool with_rest) {
+    const int nfix = with_rest ? 65535 : 65536;
+    size_t cap = (size_t)nfix * 8u + 160u;
     char *src = xmalloc(cap);
     size_t o = (size_t)snprintf(src, cap, as_def ? "(def wide-f (" : "((lambda (");
-    for (int i = 0; i < np; i++) o += (size_t)snprintf(src + o, cap - o, "p%d ", i);
+    for (int i = 0; i < nfix; i++) o += (size_t)snprintf(src + o, cap - o, "p%d ", i);
+    if (with_rest) o += (size_t)snprintf(src + o, cap - o, "&rest r");
     snprintf(src + o, cap - o, as_def ? ") 42)" : ") 42))");
     VM avm;
     vm_init(&avm, false);
@@ -10614,6 +10690,60 @@ static int run_self_test(bool gc_stress) {
         "(assert-eq \"t7-mac-bind\" (bind ((my-when (fn (i64) i64))) (values (lambda (x) (+ x 2))) (my-when 8)) 10)\n"
         "(assert-eq \"t7-sb-lam-dm\" (xa-jit-sandbox '((def (g a !e) ((x a) (f (fn (a) a !e))) -> a !e (funcall f x)) (def entry () (g 41 (lambda ((x i64)) -> (fn (defmacro) i64) (+ x 1))))) \"entry\" '() \"none\" 67108864 100000) #(ok 42))\n"
         "(assert-eq \"t7-sb-cap-dm\" (at (xa-jit-sandbox '((def (g a !e) ((x a)) -> a (!io (defmacro m () 1)) x) (def entry () (g 1))) \"entry\" '() \"none\" 67108864 100000) 0) 'err)\n"
+        ";; 14. Wave T9A: typed &rest params and (pid M) / (or T1 T2 ...) type annotations\n"
+        "(type T9Msg (or i64 str bool))\n"
+        "(type T9Pid (pid T9Msg))\n"
+        "(type (T9Inbox m) (pid (or m str)))\n"
+        "(type (T9Either a b) (or a b))\n"
+        "(def t9-r0 (&rest xs) xs)\n"
+        "(def t9-r1 (a &rest xs) (cons a xs))\n"
+        "(defun t9-r2 ((a i64) (b i64) &rest (xs (list i64))) -> (list i64) (cons (+ a b) xs))\n"
+        "(def- t9-r3 ((a i64) &rest (xs (list i64) (pairp xs))) -> (list i64) (cons a xs))\n"
+        "(defun-local t9-r4 (&rest (xs (list (or i64 str)))) -> (list (or i64 str)) xs)\n"
+        "(def (t9-rgen a) ((x a) &rest (xs (list a))) -> (list a) (cons x xs))\n"
+        "(def t9-unbound-rest (&rest xs) &rest)\n"
+        "(def t9-mac-r1 (a &rest my-when) (my-when a))\n"
+        "(def t9-mac-r2 (a &rest (my-when (fn (i64) i64))) (my-when a))\n"
+        "(assert-eq \"t9-r0\" (t9-r0 '(1 2 3)) '(1 2 3))\n"
+        "(assert-eq \"t9-r1\" (t9-r1 1 '(2 3)) '(1 2 3))\n"
+        "(assert-eq \"t9-r2\" (t9-r2 10 20 '(30 40)) '(30 30 40))\n"
+        "(assert-eq \"t9-r3\" (t9-r3 7 '(8 9)) '(7 8 9))\n"
+        "(assert-eq \"t9-r4\" (t9-r4 '(1 \"a\")) '(1 \"a\"))\n"
+        "(assert-eq \"t9-rgen\" (t9-rgen 'k '(v1 v2)) '(k v1 v2))\n"
+        "(assert-eq \"t9-lam-r0\" ((lambda (&rest xs) xs) '(4 5)) '(4 5))\n"
+        "(assert-eq \"t9-lam-r1\" ((lambda ((a i64) &rest (xs (list i64))) -> (list i64) (cons a xs)) 1 '(2 3)) '(1 2 3))\n"
+        "(assert-eq \"t9-arity-fixed\" (xa-try (lambda () (t9-r1 1 2 3))) #(err \"Function t9-r1 expects 2 args, got 3\"))\n"
+        "(assert-eq \"t9-lam-arity\" (xa-try (lambda () ((lambda (a &rest xs) (cons a xs)) 1 2 3))) #(err \"Function <lambda> expects 2 args, got 3\"))\n"
+        "(assert-eq \"t9-rest-unbound-def\" (xa-try (lambda () (t9-unbound-rest '(1)))) #(err \"Unbound symbol: &rest\"))\n"
+        "(assert-eq \"t9-rest-unbound-lam\" (xa-try (lambda () ((lambda (&rest xs) &rest) '(1)))) #(err \"Unbound symbol: &rest\"))\n"
+        "(assert-eq \"t9-mac-r1\" (t9-mac-r1 5 (lambda (z) (* z 2))) 10)\n"
+        "(assert-eq \"t9-mac-r2\" (t9-mac-r2 5 (lambda (z) (* z 3))) 15)\n"
+        "(assert-eq \"t9-mac-lam-r\" ((lambda (a &rest (my-when (fn (i64) i64))) (my-when a)) 5 (lambda (z) (* z 4))) 20)\n"
+        "(def t9-pid-or ((p (pid i64)) (u (or i64 str bool) (not (null u))) &rest (xs (list (or i64 str))))\n"
+        "  -> (or (pid (or i64 str)) i64) !actors (requires (> p 0))\n"
+        "  (or nil (+ p (+ u (len xs)))))\n"
+        "(def t9-or-body ((u (or i64 str))) -> (or i64 str)\n"
+        "  (or nil 1)\n"
+        "  (+ u 1))\n"
+        "(def (t9-poly-pid m !e) ((p (pid m)) (u (or m str)) (f (fn ((pid m)) (or m str) !e))) -> (or m str) (!io !e)\n"
+        "  (or nil (funcall f p)))\n"
+        "(assert-eq \"t9-pid-or\" (t9-pid-or 10 30 '(1 \"x\")) 42)\n"
+        "(assert-eq \"t9-or-body\" (t9-or-body 41) 42)\n"
+        "(assert-eq \"t9-poly-pid\" (t9-poly-pid 40 \"hi\" (lambda ((q (pid i64))) -> (or i64 str) (+ q 2))) 42)\n"
+        "(assert-eq \"t9-lam-pid-or\" ((lambda ((p (pid i64)) (u (or i64 str)) &rest (xs (list (or i64 str)))) -> (pid (or i64 str)) (+ p (+ u (len xs)))) 10 30 '(1 2)) 42)\n"
+        "(assert-eq \"t9-bind-pid-or\" (bind ((p (pid i64)) (u (or i64 str bool))) (values 10 32) (+ p u)) 42)\n"
+        "(assert-eq \"t9-mvlet-pid-or\" (mv-let ((p (pid (or i64 str))) (u (or i64 str))) (values 20 22) (+ p u)) 42)\n"
+        "(assert-eq \"t9-let-pid-or\" (let (((p (pid i64)) 10) ((u (or i64 str bool)) 32)) (+ p u)) 42)\n"
+        "(assert-eq \"t9-let*-pid-or\" (let* (((p (pid (or i64 str))) 10) ((u (or i64 str)) (+ p 32))) u) 42)\n"
+        "(assert-eq \"t9-parlet-pid-or\" (par-let (((p (pid i64)) 20) ((u (or i64 str)) 22)) (+ p u)) 42)\n"
+        "(assert-eq \"t9-sb-pid-or\" (xa-jit-sandbox\n"
+        "  '((type M (or i64 defmacro))\n"
+        "    (type P (pid (or i64 defmacro)))\n"
+        "    (def entry ((p (pid defmacro)) (u (or i64 defmacro)) &rest (xs (list (or i64 defmacro)))) -> (or i64 defmacro)\n"
+        "      (let (((a (pid defmacro)) p) ((b (or i64 defmacro)) u))\n"
+        "        (bind ((c (pid defmacro)) (d (or i64 defmacro))) (values a b)\n"
+        "          ((lambda ((x (pid defmacro)) (y (or i64 defmacro))) -> (or i64 defmacro) (+ x (+ y (len xs)))) c d)))))\n"
+        "  \"entry\" '(10 30 (1 2)) \"none\" 67108864 100000) #(ok 42))\n"
         "'macro-self-test-ok\n";
 
     VM vm2;
@@ -10791,6 +10921,95 @@ static int run_self_test(bool gc_stress) {
             }
             vm_trap_pop(&cvm, &ctf);
             vm_destroy(&cvm);
+        }
+
+        /* Wave T9A: &rest validation rejections and macro-unexpanded (pid ...) type checks */
+        static const struct { const char *src; const char *want; } t9a_rej[] = {
+            { "(def f (&rest) 1)", "Malformed &rest in def: missing rest parameter" },
+            { "(defun f (x &rest) x)", "Malformed &rest in defun: missing rest parameter" },
+            { "(def- f (&rest) 1)", "Malformed &rest in def-: missing rest parameter" },
+            { "(defun-local f (&rest) 1)", "Malformed &rest in defun-local: missing rest parameter" },
+            { "(lambda (&rest) 1)", "Malformed &rest in lambda: missing rest parameter" },
+            { "(lambda (x &rest) x)", "Malformed &rest in lambda: missing rest parameter" },
+            { "(def f (&rest . xs) xs)", "Malformed def params" },
+            { "(lambda (&rest . xs) xs)", "Malformed lambda params" },
+            { "(def f (&rest xs . y) xs)", "Malformed def params" },
+            { "(lambda (&rest xs . y) xs)", "Malformed lambda params" },
+            { "(def f (&rest (xs)) 1)", "def parameter must be symbol or (name Type [pred])" },
+            { "(def f (&rest 123) 1)", "def parameter must be symbol or (name Type [pred])" },
+            { "(def f (&rest nil) 1)", "def parameter must be symbol or (name Type [pred])" },
+            { "(def f (&rest ((xs) (list i64))) 1)", "def parameter must be symbol or (name Type [pred])" },
+            { "(def f (&rest (xs . i64)) 1)", "def parameter must be symbol or (name Type [pred])" },
+            { "(def f (&rest (xs i64 p extra)) 1)", "def parameter must be symbol or (name Type [pred])" },
+            { "(lambda (&rest (xs)) 1)", "Malformed lambda params" },
+            { "(lambda (&rest 123) 1)", "Malformed lambda params" },
+            { "(lambda (&rest nil) 1)", "Malformed lambda params" },
+            { "(lambda (&rest (xs . i64)) 1)", "Malformed lambda params" },
+            { "(lambda (&rest (xs (list i64) (pairp xs))) xs)", "Malformed lambda params" },
+            { "(lambda (&rest (xs !vec)) xs)", "Type error: uniqueness annotation ! is not supported in lambda/bind" },
+            { "(lambda (&rest (xs (!vec i64))) xs)", "Type error: uniqueness annotation ! is not supported in lambda/bind" },
+            { "(lambda (&rest (xs \"!vec\")) xs)", "Type error: uniqueness annotation ! is not supported in lambda/bind" },
+            { "(def f (&rest xs y) xs)", "Parameters are not allowed after &rest in def" },
+            { "(def- f (a &rest (xs (list i64)) b) xs)", "Parameters are not allowed after &rest in def-" },
+            { "(lambda (&rest xs y) xs)", "Parameters are not allowed after &rest in lambda" },
+            { "(def f (&rest &rest) 1)", "Duplicate &rest in def" },
+            { "(def f (&rest xs &rest ys) xs)", "Duplicate &rest in def" },
+            { "(def f (&rest xs y &rest zs) xs)", "Duplicate &rest in def" },
+            { "(lambda (&rest &rest) 1)", "Duplicate &rest in lambda" },
+            { "(lambda (&rest xs &rest ys) xs)", "Duplicate &rest in lambda" },
+            { "(def f (x &rest x) x)", "Duplicate parameter x in def" },
+            { "(defun-local f ((x i64) &rest (x (list i64))) x)", "Duplicate parameter x in defun-local" },
+            { "(lambda (x &rest x) x)", "Duplicate parameter x in lambda" },
+            { "(lambda ((x i64) &rest (x (list i64))) x)", "Duplicate parameter x in lambda" },
+            { "(def f ((&rest i64)) 1)", "Invalid parameter name &rest in def" },
+            { "(def f (&rest (&rest (list i64))) 1)", "Invalid parameter name &rest in def" },
+            { "(lambda ((&rest i64)) 1)", "Invalid parameter name &rest" },
+            { "(lambda (&rest (&rest (list i64))) 1)", "Invalid parameter name &rest" },
+            { "(bind (&rest) (values 1) 1)", "Invalid parameter name &rest" },
+            { "(bind ((&rest i64)) (values 1) 1)", "Invalid parameter name &rest" },
+            { "(mv-let (&rest) (values 1) 1)", "Invalid parameter name &rest" },
+            { "(let ((&rest 1)) 1)", "Invalid let binding" },
+            { "(let (((&rest i64) 1)) 1)", "Invalid let binding" },
+            { "(let* ((&rest 1)) 1)", "Invalid let* binding" },
+            { "(let* (((&rest i64) 1)) 1)", "Invalid let* binding" },
+            { "(par-let ((&rest 1)) 1)", "Invalid par-let binding" }
+        };
+        for (volatile size_t ti = 0; ti < sizeof(t9a_rej) / sizeof(t9a_rej[0]); ti++) {
+            VM tvm;
+            vm_init(&tvm, gc_stress);
+            TrapFrame ttf;
+            vm_trap_push(&tvm, &ttf);
+            if (setjmp(ttf.env) == 0) {
+                vm_run_source(&tvm, t9a_rej[ti].src, strlen(t9a_rej[ti].src), NULL);
+                fprintf(stderr, "[stage0_vm --self-test] T9A expected error for: %s\n", t9a_rej[ti].src);
+                ok3 = false;
+            } else if (!strstr(tvm.err_msg, t9a_rej[ti].want)) {
+                fprintf(stderr, "[stage0_vm --self-test] T9A msg mismatch for %s: got '%s', want '%s'\n",
+                        t9a_rej[ti].src, tvm.err_msg, t9a_rej[ti].want);
+                ok3 = false;
+            }
+            vm_trap_pop(&tvm, &ttf);
+            vm_destroy(&tvm);
+        }
+        {
+            static const char *const pid_mac_src =
+                "(defmacro pid (x) '(error \"PID-MACRO-RAN\"))\n"
+                "(type T9MP (pid i64))\n"
+                "(def t9m-f ((p (pid i64)) &rest (xs (list (pid i64)))) -> (pid (or i64 str))\n"
+                "  (let (((a (pid i64)) p))\n"
+                "    (let* (((b (pid (or i64 str))) (+ a (len xs))))\n"
+                "      (par-let (((c (pid i64)) b))\n"
+                "        (bind ((d (pid i64))) (values c)\n"
+                "          ((lambda ((e (pid i64))) -> (pid str) e) d))))))\n"
+                "(t9m-f 40 '(1 2))\n";
+            VM pvm;
+            vm_init(&pvm, gc_stress);
+            Val pr = vm_run_source(&pvm, pid_mac_src, strlen(pid_mac_src), NULL);
+            if (!(is_fix(pr) && unbox_fix(pr) == 42)) {
+                fprintf(stderr, "[stage0_vm --self-test] T9A pid-macro type safety FAILED\n");
+                ok3 = false;
+            }
+            vm_destroy(&pvm);
         }
     }
     {
@@ -11110,8 +11329,9 @@ static int run_self_test(bool gc_stress) {
             }
             vm_destroy(&uvm);
         }
-        /* S0-3: 65536 parameters are a clean compile error (no uint16_t arity wrap to 0) */
-        if (!s0_selftest_wide_params_rejected(false) || !s0_selftest_wide_params_rejected(true)) {
+        /* S0-3: 65536 parameters (fixed or fixed + &rest) are a clean compile error (no uint16_t arity wrap to 0) */
+        if (!s0_selftest_wide_params_rejected(false, false) || !s0_selftest_wide_params_rejected(true, false) ||
+            !s0_selftest_wide_params_rejected(false, true) || !s0_selftest_wide_params_rejected(true, true)) {
             fprintf(stderr, "[stage0_vm --self-test] S0-3 arity block FAILED\n");
             ok5 = false;
         }

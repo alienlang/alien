@@ -36023,7 +36023,14 @@ xa_be_a64_compile_jit_from_cmod(Cmod0, Symalist, Jitvbase) ->
 % !caps: (!jit !io !try)
 xa_be_a64_compile_jit(Forms, Symalist, Jitvbase) ->
     Uforms = xa_expand_user_macros(Forms),
-    Mforms = xa_prep_forms_with(Uforms, xa_forms_use_std_p([Uforms])),
+    Mforms = xa_prep_forms_with(
+        Uforms,
+        case xa_forms_use_std_p([Uforms]) of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                xa_air_rest_apply_plp_p(Uforms)
+        end
+    ),
     NoTc = xa_cli_no_typecheck_p(),
     StrictTc = xa_cli_strict_types_p(),
     Mod0a = xa_cmod_new(),
@@ -36031,7 +36038,7 @@ xa_be_a64_compile_jit(Forms, Symalist, Jitvbase) ->
         true -> xa_cmod_upd(Mod0a, ':o2', [nil, nil, nil, xa_cflags_with_tc(nil, NoTc, StrictTc)]);
         false -> Mod0a
     end,
-    Mod1 = xa_scan_top_loop(Mforms, Mod0),
+    Mod1 = xa_rstl_lower_cmod(xa_scan_top_loop(Mforms, Mod0)),
     Mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(Mod1), nil)), nil),
     Mod1f = xa_infer_fixparams(Mod1s),
     Mod1ty = xa_infer_types_mod(Mod1f),
@@ -36066,7 +36073,7 @@ xa_be_a64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     ),
     Mod0a = xa_cmod_new(),
     Mod0 = xa_cmod_upd(Mod0a, ':pure', true, ':o2', [nil, nil, nil, Cf]),
-    Mod1 = xa_scan_top_loop(Pforms, Mod0),
+    Mod1 = xa_rstl_lower_cmod(xa_scan_top_loop(Pforms, Mod0)),
     Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(Mod1), true)),
     Mod1s = xa_shake_mod(Mod1u, nil),
     Mod1c = xa_check_caps_mod(xa_check_fn_caps_mod(Mod1s, true)),

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 818 fns, 0 structs | 97 effectful]
+// [Alien pure view (rust) | 826 fns, 0 structs | 97 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4134,11 +4134,13 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, privmap, mod0e);
-    let mod1 = if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
-        mod1a
-    } else {
-        xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a)
-    };
+    let mod1 = xa_rstl_lower_cmod(
+        if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
+            mod1a
+        } else {
+            xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a)
+        }
+    );
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None));
     let mod1s0 = xa_shake_mod(mod1u, None);
     let mod1s = if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)) {
@@ -4530,11 +4532,13 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
     let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, privmap, mod0e);
-    let mod1 = if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
-        mod1a
-    } else {
-        xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a)
-    };
+    let mod1 = xa_rstl_lower_cmod(
+        if (!(xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a))).is_none()) {
+            mod1a
+        } else {
+            xa_xao_seed_externs(vec![cons("xa-std-proper-list-p", 1)], mod1a)
+        }
+    );
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None));
     let mod1s0 = xa_shake_mod(mod1u, None);
     let mod1s = if al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)) {
@@ -4767,6 +4771,24 @@ pub fn xa_xif_strip_params(ps: Val, acc: Val) -> Val {
     }
 }
 
+/// Test whether a parameter-list entry is the `&rest` marker, which names no parameter of its own: the spec after
+/// it (bare `xs` or typed `(xs (list T))`) is the one bound parameter the tail contributes.
+pub fn xa_xif_rest_marker_p(p: Val) -> Val {
+    (symbolp(p) && ((!p.is_none()) && (string_downcase(p.to_string()) == "&rest")))
+}
+
+/// Count the parameters an XIF1 `S` line declares, skipping `&rest` markers so a typed `&rest (xs (list T))` tail
+/// is counted once, as the definition itself binds it.
+pub fn xa_xif_param_count(ps: Val, n: Val) -> Val {
+    if pairp(ps).is_none() {
+        n
+    } else if al_truthy(xa_xif_rest_marker_p(head(ps))) {
+        xa_xif_param_count(tail(ps), n)
+    } else {
+        xa_xif_param_count(tail(ps), (n + 1))
+    }
+}
+
 /// Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
 pub fn xa_xif_params_typed_p(ps: Val) -> Val {
     if pairp(ps).is_none() {
@@ -4779,6 +4801,11 @@ pub fn xa_xif_params_typed_p(ps: Val) -> Val {
 }
 
 /// Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
+/// `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
+/// round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
+/// a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
+/// (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
+/// predicate, and only the predicate mentions `result`.
 pub fn xa_xif_strip_ret_ref(rawret: Val, fntpset: Val) -> Val {
     if (pairp(rawret) &&
         al_truthy(xa_proper_list_p(rawret)) &&
@@ -4794,8 +4821,11 @@ pub fn xa_xif_strip_ret_ref(rawret: Val, fntpset: Val) -> Val {
                 (string_downcase(t0.to_string()) == "fn") ||
                 (string_downcase(t0.to_string()) == "struct") ||
                 (string_downcase(t0.to_string()) == "?") ||
+                (string_downcase(t0.to_string()) == "or") ||
                 (string_downcase(t0.to_string()) == "tuple") ||
                 (string_downcase(t0.to_string()) == "future"))) {
+            rawret
+        } else if al_truthy(xa_xif_union_type_arg_p(p0, ment_res)) {
             rawret
         } else if (al_truthy(ment_res) || al_truthy(xa_ret_pred_head_p(p0))) {
             t0
@@ -4805,6 +4835,15 @@ pub fn xa_xif_strip_ret_ref(rawret: Val, fntpset: Val) -> Val {
     } else {
         rawret
     }
+}
+
+/// True when the second item of a 2-element return spec is a closed union type argument rather than a
+/// refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
+pub fn xa_xif_union_type_arg_p(p0: Val, ment_res: Val) -> Val {
+    (
+        ment_res.is_none() &&
+        (pairp(p0) && (symbolp(head(p0)) && (string_downcase(head(p0).to_string()) == "or")))
+    )
 }
 
 /// Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect vars.
@@ -4963,8 +5002,10 @@ pub fn xa_xif_body_mv_count(body: Val) -> Val {
     }
 }
 
-/// Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+/// Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
 /// without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
+/// A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
+/// has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
 pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
     let hdr = nth(1, f);
     let isgenfn = pairp(hdr);
@@ -4981,7 +5022,8 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
     if (al_truthy(isgen) ||
         al_truthy(isgenfn) ||
         al_truthy(hasret) ||
-        al_truthy(xa_xif_params_typed_p(params))) {
+        al_truthy(xa_xif_params_typed_p(params)) ||
+        (xa_rest_marker_idx(params, 0) >= 0)) {
         let sp = xa_xif_strip_params(params, None);
         let pts = xa_xif_param_raw_types(sp, None);
         let rawtypes = (if al_truthy(hasret) { cons(rawret, pts) } else { pts });
@@ -5006,7 +5048,7 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
             "S ",
             xa_xao_esc(fname),
             " ",
-            xa_list_len(params).to_string(),
+            (xa_xif_param_count(params, 0)).to_string(),
             concat(" ", xa_xif_esc_line(xa_std_format_sexp(stub)), "\n")
         )
     } else if (mv_cnt > 1) {
@@ -5016,7 +5058,7 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
             "S ",
             xa_xao_esc(fname),
             " ",
-            xa_list_len(params).to_string(),
+            (xa_xif_param_count(params, 0)).to_string(),
             concat(" ", xa_xif_esc_line(xa_std_format_sexp(stub)), "\n")
         )
     } else {
@@ -5546,11 +5588,31 @@ pub fn xa_xif_apply_sig_if(name: Val, stub0: Val, ifm: Val, mod_: Val) -> Val {
         xa_xif_record_gfn(sname, rawptypes, rawret, ret_ok, fntps, need_gen, mod4)
     };
     let mod6 = xa_scan_record_fneff(name, fneff, fneffdecl, mod5);
+    let ridx = xa_rest_marker_idx(rawparams, 0);
+    let mod7 = (if (ridx < 0) { mod6 } else { xa_xif_record_rest(name, ridx, mod6) });
     if (sname == name) {
-        mod6
+        mod7
     } else {
-        xa_scan_record_fneff(sname, fneff, fneffdecl, mod6)
+        let mod8 = xa_scan_record_fneff(sname, fneff, fneffdecl, mod7);
+        if (ridx < 0) {
+            mod8
+        } else {
+            xa_xif_record_rest(sname, ridx, mod8)
+        }
     }
+}
+
+/// Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
+/// the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
+pub fn xa_xif_record_rest(name: Val, ridx: Val, mod_: Val) -> Val {
+    let tt = xa_cmod_typtbl(mod_);
+    let ft = (if tt.is_none() { None } else { head(tt) });
+    let st = (if tt.is_none() { None } else { head(tail(tt)) });
+    let st1 = xa_sb_put(concat(" ?rest:", name), ridx, st);
+    xa_cmod_set_typtbl(
+        mod_,
+        vec![ft, xa_sb_put(" ?rest_ext", cons(name, xa_sb_get_val(" ?rest_ext", st1)), st1)]
+    )
 }
 
 /// Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
@@ -10520,6 +10582,31 @@ pub fn xa_xao_param_names_only(ps: Val, acc: Val) -> Val {
     }
 }
 
+/// Argument list a forwarding alias passes on: the bound parameter names only. The `&rest` marker names no
+/// value, so it is dropped here while the alias keeps it in its own parameter list, and the rest parameter
+/// (`&rest (xs (list T))` -> `xs`) forwards as the one positional slot that holds its list.
+pub fn xa_xao_param_args_only(ps: Val, acc: Val) -> Val {
+    if pairp(ps).is_none() {
+        reverse(acc)
+    } else if al_truthy(xa_xif_rest_marker_p(head(ps))) {
+        xa_xao_param_args_only(tail(ps), acc)
+    } else {
+        let p = head(ps);
+        xa_xao_param_args_only(tail(ps), cons((if pairp(p) { head(p) } else { p }), acc))
+    }
+}
+
+/// Body a forwarding alias calls its target with. A variadic alias forwards through `apply` so the rest
+/// list it received is spread back into the target's rest slot; a plain call would hand that list on as
+/// one more extra argument and the variadic lowering would pack it a second time.
+pub fn xa_xao_alias_call(msym: Val, ps: Val, pargs: Val) -> Val {
+    if (xa_rest_marker_idx(ps, 0) < 0) {
+        cons(msym, pargs)
+    } else {
+        cons(sym("apply"), cons(msym, pargs))
+    }
+}
+
 /// Generate `xao-pre-alias` forwarding stubs for public helpers referenced by macro-generating macros.
 pub fn xa_xao_collect_mg_pub_syms(syms: Val, pub_raw: Val, seen: Val, extra_todo: Val, aliases: Val) -> Val {
     if syms.is_none() {
@@ -10537,8 +10624,9 @@ pub fn xa_xao_collect_mg_pub_syms(syms: Val, pub_raw: Val, seen: Val, extra_todo
                 let huid = nth(0, info);
                 let onm = nth(1, info);
                 let ps = xa_xao_param_names_only(nth(2, info), None);
+                let pargs = xa_xao_param_args_only(nth(2, info), None);
                 let msym = nth(3, info);
-                let fdef = vec![sym("def"), string_to_symbol(onm), ps, cons(msym, ps)];
+                let fdef = vec![sym("def"), string_to_symbol(onm), ps, xa_xao_alias_call(msym, ps, pargs)];
                 let aitem = vec![sym("xao-pre-alias"), huid, onm, fdef];
                 xa_xao_collect_mg_pub_syms(tail(syms), pub_raw, xa_avl_put(nm, true, seen), cons(cons(None, string_downcase(msym.to_string())), extra_todo), cons(aitem, aliases))
             }
@@ -10584,8 +10672,9 @@ pub fn xa_xao_collect_mg_priv_syms(syms: Val, muid: Val, priv_raw: Val, pub_raw:
             } else {
                 let onm = nth(1, info);
                 let ps = xa_xao_param_names_only(nth(2, info), None);
+                let pargs = xa_xao_param_args_only(nth(2, info), None);
                 let msym = nth(3, info);
-                let fdef = vec![sym("def"), string_to_symbol(onm), ps, cons(msym, ps)];
+                let fdef = vec![sym("def"), string_to_symbol(onm), ps, xa_xao_alias_call(msym, ps, pargs)];
                 let aitem = vec![sym("xao-pre-alias"), huid, onm, fdef];
                 xa_xao_collect_mg_priv_syms(tail(syms), muid, priv_raw, pub_raw, xa_avl_put(nm, true, seen), xa_avl_put(nm, huid, priv_owners), cons(cons(None, string_downcase(msym.to_string())), extra_todo), cons(aitem, aliases))
             }
@@ -10673,8 +10762,9 @@ pub fn xa_xao_collect_pub_aliases(helpers: Val, pub_raw: Val, seen: Val, acc: Va
                     let info = tail(hit);
                     let huid = nth(0, info);
                     let ps = xa_xao_param_names_only(nth(2, info), None);
+                    let pargs = xa_xao_param_args_only(nth(2, info), None);
                     let msym = nth(3, info);
-                    let fdef = vec![sym("def"), string_to_symbol(onm), ps, cons(msym, ps)];
+                    let fdef = vec![sym("def"), string_to_symbol(onm), ps, xa_xao_alias_call(msym, ps, pargs)];
                     let aitem = vec![sym("xao-pre-alias"), huid, onm, fdef];
                     xa_xao_collect_pub_aliases(tail(helpers), pub_raw, xa_avl_put(onm, true, seen), cons(aitem, acc))
                 }
@@ -11230,6 +11320,35 @@ pub fn xa_air_needed_hook_mask(forms: Val, no_std_hooks_p: Val, has_user_std: Va
     }
 }
 
+/// Walks forms for a reference to `apply`, the only head whose variadic lowering can emit a runtime
+/// proper-list guard.
+pub fn xa_air_has_apply_loop(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let e = head(stk);
+        let rem = tail(stk);
+        if (symbolp(e) && (string_downcase(e.to_string()) == "apply")) {
+            true
+        } else if pairp(e) {
+            xa_air_has_apply_loop(cons(head(e), cons(tail(e), rem)))
+        } else {
+            xa_air_has_apply_loop(rem)
+        }
+    }
+}
+
+/// True when a program can make the variadic lowering emit its runtime proper-list guard, which calls the
+/// embedded `xa-std-proper-list-p`: that happens only for an `apply` whose callee is a `&rest` function or
+/// lambda, so a program carrying both a `&rest` marker and an `apply` has to keep the prelude alive.
+pub fn xa_air_rest_apply_plp_p(forms: Val) -> Val {
+    if al_truthy(xa_rstl_has_rest_loop(vec![forms])) {
+        xa_air_has_apply_loop(vec![forms])
+    } else {
+        None
+    }
+}
+
 /// Derive the minimal list of embedded stdlib root functions to keep alive during AIR tree-shaking.
 pub fn xa_air_std_roots(no_std_hooks_p: Val, mask: Val, tfn: Val) -> Val {
     let r0 = (if ((!tfn.is_none()) && (tfn.len() > 0)) { vec!["xa-std-json-str"] } else { None });
@@ -11419,21 +11538,24 @@ pub fn xa_air_prep_cmod_core(forms: Val, caps_str: Val, shk: Val, prof: Val, pur
     let uforms = (if al_truthy(pre_p) { forms } else { xa_expand_user_macros_opts(forms, allow_stash) });
     let has_user_std = (!(xa_prep_user_std_defs(uforms, None)).is_none());
     let hmask = xa_air_needed_hook_mask(uforms, no_std_hooks_p, has_user_std);
+    let needs_plp = xa_air_rest_apply_plp_p(uforms);
     let need_embed = if no_std_hooks_p.is_none() {
         true
     } else {
         if al_truthy(has_user_std) {
             has_user_std
         } else {
-            ((!tfn.is_none()) || (!((hmask & 96) == 0)))
+            (if al_truthy(needs_plp) { needs_plp } else { ((!tfn.is_none()) || (!((hmask & 96) == 0))) })
         }
     };
     let pforms = xa_prep_forms_opts(uforms, need_embed, allow_stash);
-    let std_roots = xa_air_std_roots(no_std_hooks_p, hmask, tfn);
+    let std_roots0 = xa_air_std_roots(no_std_hooks_p, hmask, tfn);
+    let std_roots = (if al_truthy(needs_plp) { cons("xa-std-proper-list-p", std_roots0) } else { std_roots0 });
     let mod0a = xa_cmod_new();
     let xcmo2 = (if (al_truthy(o2) || (!cflags.is_none())) { vec![o2, None, None, cflags] } else { None });
     let mod0 = xa_cmod_upd(mod0a, _prof, prof, _pure, (if al_truthy(pure) { true } else { true }), _o2, xcmo2);
-    let mod1 = xa_scan_top_loop_pre(pforms, mod0);
+    let mod1r = xa_scan_top_loop_pre(pforms, mod0);
+    let mod1 = xa_rstl_lower_cmod(mod1r);
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, shk.is_none()));
     let mod1s = xa_air_shake_mod(mod1u, shk, std_roots, has_user_std);
     let _dead = xa_air_check_dropped_user_fns(mod1u, mod1s);
