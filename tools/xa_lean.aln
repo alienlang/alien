@@ -2720,64 +2720,50 @@
 (def xal-find-cycles (defuns cg)
   (xal-find-cycles-loop defuns cg (map) (map)))
 
-;; Reports whether any key in a list is present in a map.
-(def (xal-any-in-map-p k v) ((xs (list k)) (m (map k v))) -> bool
-  (cond
-    ((null xs) nil)
-    ((has m (car xs)) t)
-    (t (xal-any-in-map-p (cdr xs) m))))
+;; Add a caller to each callee's reverse edge list, used only when a recursive component exists.
+(def- xal-add-caller ((deps xal-SymList) (caller sym) (rev xal-SymListUMap)) -> xal-SymListUMap
+  (if (null deps)
+    rev
+    (let* ((callee (car deps))
+           (callers (get rev callee)))
+      (xal-add-caller (cdr deps) caller (put rev callee (cons caller callers))))))
 
-;; Propagate needs-fuel backwards: f needs fuel if f is in cyc-map or calls any needs-fuel fn
-(def xal-prop-fuel-pass (defuns cg nf chg)
-  (if (null defuns)
-    (cons chg nf)
-    (let ((nm (at (car defuns) 0)))
-      (cond
-        ((has nf nm) (xal-prop-fuel-pass (cdr defuns) cg nf chg))
-        ((xal-any-in-map-p (get cg nm) nf)
-         (xal-prop-fuel-pass (cdr defuns) cg (put nf nm t) t))
-        (t (xal-prop-fuel-pass (cdr defuns) cg nf chg))))))
+;; Reverse the call graph so needs-fuel reaches callers without rescanning unrelated definitions.
+(def- xal-reverse-callgraph ((fns xal-SymList) cg (rev xal-SymListUMap)) -> xal-SymListUMap
+  (if (null fns)
+    rev
+    (let ((caller (car fns)))
+      (xal-reverse-callgraph (cdr fns) cg (xal-add-caller (get cg caller) caller rev)))))
 
-;; Iterates backwards fuel propagation to a fixed point (bounded by function count).
-(def xal-prop-fuel-loop (defuns cg nf lim)
-  (if (fx<= lim 0)
-    nf
-    (let ((res (xal-prop-fuel-pass defuns cg nf nil)))
-      (if (null (car res))
-        (cdr res)
-        (xal-prop-fuel-loop defuns cg (cdr res) (fx- lim 1))))))
+;; Seed a reachability worklist with the neighbors of already-marked recursive definitions.
+(def- xal-fuel-seed ((roots xal-SymList) edges (work xal-SymList)) -> xal-SymList
+  (if (null roots)
+    work
+    (xal-fuel-seed (cdr roots) edges (xal-rev-append (get edges (car roots)) work))))
+
+;; Visit each reached definition once; a non-nil domain limits the walk to fuel-taking functions.
+(def- xal-fuel-reach ((work xal-SymList) edges domain marked)
+  (if (null work)
+    marked
+    (let ((name (car work))
+          (rest (cdr work)))
+      (if (or (has marked name) (and (not (null domain)) (not (has domain name))))
+        (xal-fuel-reach rest edges domain marked)
+        (xal-fuel-reach (xal-rev-append (get edges name) rest) edges domain (put marked name t))))))
 
 ;; Partition defuns:
 ;;  1) pure-nonfuel: not in nf (emitted in topological order, NO fuel arg)
 ;;  2) mutual-fuel: in cyc-map OR (in nf and called by some mutual-fuel fn)
 ;;  3) wrapper-fuel: in nf and not in mutual-fuel (emitted after mutual block)
-;; Propagates mutual-block membership to fuel-using callees invoked by functions already in the mutual block.
-(def xal-mark-mutual-pass (defuns cg mut nf chg)
-  (if (null defuns)
-    (cons chg mut)
-    (let ((nm (at (car defuns) 0)))
-      (if (has mut nm)
-        (let ((callees (get cg nm)))
-          (xal-mark-mutual-callees callees mut nf (cdr defuns) cg chg))
-        (xal-mark-mutual-pass (cdr defuns) cg mut nf chg)))))
-
-;; Helper for xal-mark-mutual-pass scanning a single function's callee list for fuel-needing targets.
-(def xal-mark-mutual-callees (callees mut nf rest-defuns cg chg)
-  (if (null callees)
-    (xal-mark-mutual-pass rest-defuns cg mut nf chg)
-    (let ((c (car callees)))
-      (if (and (has nf c) (not (has mut c)))
-        (xal-mark-mutual-callees (cdr callees) (put mut c t) nf rest-defuns cg t)
-        (xal-mark-mutual-callees (cdr callees) mut nf rest-defuns cg chg)))))
-
-;; Computes the closure of functions that must be emitted inside Lean's `mutual ... end` block.
-(def xal-mark-mutual-loop (defuns cg mut nf lim)
-  (if (fx<= lim 0)
-    mut
-    (let ((res (xal-mark-mutual-pass defuns cg mut nf nil)))
-      (if (null (car res))
-        (cdr res)
-        (xal-mark-mutual-loop defuns cg (cdr res) nf (fx- lim 1))))))
+;; Compute both fuel closures without changing function emission order or the SCC classification.
+(def- xal-fuel-closures (cg cyc)
+  (if (fx= (len cyc) 0)
+    (values cyc cyc)
+    (let* ((roots (map-keys cyc))
+           (rev (xal-reverse-callgraph (map-keys cg) cg (map)))
+           (nf (xal-fuel-reach (xal-fuel-seed roots rev nil) rev nil cyc))
+           (mut (xal-fuel-reach (xal-fuel-seed roots cg nil) cg nf cyc)))
+      (values nf mut))))
 
 ;; Topological sort for acyclic subsets of defuns
 ;; Checks whether all tracked dependencies of a function or type have already been emitted.
@@ -13195,13 +13181,10 @@
 ;; Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
 (def xal-translate-emit-opts (mod-name defuns tdecls-ord laws def-map tenv use-pre)
   (let* ((cg (xal-build-callgraph-loop defuns def-map (map)))
-         (cyc (xal-find-cycles defuns cg))
-         (dcnt0 (xal-proper-list-len defuns))
-         (fp-lim (if (fx> dcnt0 256) dcnt0 256))
-         (nf (if (fx= (len cyc) 0) cyc (xal-prop-fuel-loop defuns cg cyc fp-lim)))
-         (mut (if (fx= (len cyc) 0) cyc (xal-mark-mutual-loop defuns cg cyc nf fp-lim))))
-    (bind (nonf mutf wrapf)
-      (xal-split-defuns-loop defuns nf mut nil nil nil)
+         (cyc (xal-find-cycles defuns cg)))
+    (bind (nf mut) (xal-fuel-closures cg cyc)
+      (bind (nonf mutf wrapf)
+        (xal-split-defuns-loop defuns nf mut nil nil nil)
       (let* ((nonf-ord (xal-topo-sort nonf cg))
              (wrapf-ord (xal-topo-sort wrapf cg))
              (cg-noself (xal-build-noself-cg-loop mutf cg (map)))
@@ -13225,7 +13208,10 @@
               (let ((wrap-t-res (xal-emit-rec-typed-loop wrapf-ord cyc cg nf (at mut-t-res 2) tenv nil)))
                 (if (null (at wrap-t-res 0))
                   (vec nil (at wrap-t-res 1) 0 0)
-                 (let ((rq (xal-check-untyped-req-calls defuns (at wrap-t-res 2) (xal-collect-req-names defuns (map)))))
+                 (let* ((reqs (xal-collect-req-names defuns (map)))
+                        (rq (if (fx= (len reqs) 0)
+                              (cons t nil)
+                              (xal-check-untyped-req-calls defuns (at wrap-t-res 2) reqs))))
                   (if (null (car rq))
                   (vec nil (cdr rq) 0 0)
                   (let* ((s-rec-t (cat (at mut-t-res 1) (at wrap-t-res 1)))
@@ -13234,7 +13220,7 @@
                                                   "end " mod-name "\n")))
                          (dcnt (xal-proper-list-len defuns))
                          (lcnt (xal-count-lines out)))
-                    (vec t out dcnt lcnt)))))))))))))
+                    (vec t out dcnt lcnt))))))))))))))
 
 ;; Runs call-graph/SCC/fuel analysis and emits the standalone Lean 4 namespace with inline prelude.
 (def xal-translate-emit (mod-name defuns tdecls-ord laws def-map tenv)
@@ -15283,7 +15269,7 @@
              (cat "exit=0 sorry=0 bad_rejected=8 defuns=" (str dcnt))
              (cat "rc=" (str rc) " err=" err " out=" out))))))))
 
-;; Unit self-test verifying Gabow SCC cycle detection on diamonds, mutual recursion, and self-recursion in both orders.
+;; Unit self-test for SCC and fuel membership across branching dependencies, cycles, and declaration orders.
 (def xal-st-callgraph-cycles () !io
   (let* ((diamond (list (vec 'root) (vec 'left) (vec 'right) (vec 'leaf)))
          (cg (put (put (put (map) 'root '(left right)) 'left '(leaf)) 'right '(leaf)))
@@ -15293,7 +15279,13 @@
                               'first '(second)) 'second '(first)) 'self '(self)))
          (forward (xal-find-cycles mixed mixed-cg))
          (backward (xal-find-cycles (reverse mixed) mixed-cg))
-         (pass (and (fx= (len (xal-find-cycles diamond cg)) 0)
+         (fuel-cg (put (put (put mixed-cg 'second '(first helper)) 'helper '(self leaf)) 'outer '(wrapper)))
+         (fuel-ok (bind (nf mut) (xal-fuel-closures fuel-cg forward)
+                    (and (fx= (len nf) 6) (fx= (len mut) 4)
+                         (has nf 'outer) (has nf 'wrapper) (has mut 'helper)
+                         (not (has mut 'wrapper)) (not (has nf 'leaf))
+                         (eq (get nf 'first) 'mutual) (eq (get mut 'self) 'self))))
+         (pass (and fuel-ok (fx= (len (xal-find-cycles diamond cg)) 0)
                     (fx= (len (xal-find-cycles (reverse diamond) cg)) 0)
                     (fx= (len forward) 3)
                     (eq (get forward 'first) 'mutual)
@@ -15308,8 +15300,8 @@
                     (null (get backward 'wrapper))
                     (null (get backward 'leaf)))))
     (xal-st-report "callgraph-cycles" pass
-      (if pass "diamond, mutual and self recursion in both declaration orders"
-        "incorrect cycle membership"))))
+      (if pass "diamond, mutual and self recursion in both declaration orders; fuel closure stays in its partition"
+        "incorrect cycle or fuel membership"))))
 
 ;; Regression suite covering R5 soundness fixes (match nil fallthrough, NaN equal/map guards, quoted #(...) vecs, and ->> parity).
 (def xal-st-r5-soundness () !io

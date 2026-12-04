@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 738 fns, 0 structs | 27 effectful]
+# [Alien pure view (python) | 741 fns, 0 structs | 27 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -8848,9 +8848,44 @@ def xan_s_collect_tids_loop(i, n, acc):
     else:
         return xan_s_collect_tids_loop(al_wrap((i + 1)), n, cons(i, acc))
 
+# Find an exact opposing coefficient vector in a short hypothesis prefix. A miss still goes to full search.
+# local
+def xan_s_quick_opposite(hyps: list[Any], idx: int, cs: list[Any], threshold: Any) -> int | None:
+    if ((hyps is None) or (idx > 32)):
+        return None
+    elif ((caar(hyps) > threshold) and al_equal(cdar(hyps), cs)):
+        return idx
+    else:
+        return xan_s_quick_opposite(tail(hyps), al_wrap((idx + 1)), cs, threshold)
+
+# Build a plain CG certificate for a constant contradiction or two exact opposing inequalities.
+# Bank indices are in input order; the unmodified kernel replays all arithmetic and checks the conclusion.
+# local
+def xan_s_quick_cg(hyps: list[Any]) -> Any:
+    if (hyps is None):
+        return None
+    else:
+        h = head(hyps)
+        if (tail(h) is None):
+            if (head(h) > 0):
+                return [sym("cg"), None, 0]
+            else:
+                return None
+        elif (tail(hyps) is None):
+            return None
+        else:
+            idx = xan_s_quick_opposite(tail(hyps), 1, xan_lin_neg_coeffs(tail(h), None), (0 - head(h)))
+            if (idx is None):
+                return None
+            else:
+                return [sym("cg"), [[sym("comb"), [cons(0, 1), cons(idx, 1)]]], xan_proper_list_len(hyps)]
+
 # Attempt a pure LIA refutation using precomputed nonlinear metadata and return the certificate only if the kernel checker verifies it.
 def xan_s_prove_lia_only_ex(hyps_le, hyps_teq, all_tids, terms, nl_info):
-    cert = xan_s_refute_lia_ex(hyps_le, hyps_teq, all_tids, terms, None, nl_info, 0)
+    cert = al_or(
+        xan_s_quick_cg(hyps_le),
+        lambda: xan_s_refute_lia_ex(hyps_le, hyps_teq, all_tids, terms, None, nl_info, 0)
+    )
     if ((not (cert is None)) and
         al_truthy(xan_k_check_refutation(hyps_le, hyps_teq, None, terms, cert, 0))):
         return cert
@@ -9083,10 +9118,16 @@ def xan_prove_refutation_core(hyps_le, hyps_teq, hyps_tne, next_id, terms):
                         else:
                             return cons(sym("kernel-err"), "Internal kernel rejection on NO-LIA certificate")
 
-# Run the EUF+LIA+NL refutation prover inside a scratch arena so temporary solver structures are reclaimed immediately after proof generation.
+# Run the refutation prover in a scratch arena, avoiding graph construction for a direct CG contradiction.
 def xan_prove_refutation(hyps_le, hyps_teq, hyps_tne, next_id, terms):
     # with-arena
-    return xan_prove_refutation_core(hyps_le, hyps_teq, hyps_tne, next_id, terms)
+    cert = xan_s_quick_cg(hyps_le)
+    if (cert is None):
+        return xan_prove_refutation_core(hyps_le, hyps_teq, hyps_tne, next_id, terms)
+    elif al_truthy(xan_k_check_refutation(hyps_le, hyps_teq, hyps_tne, terms, cert, 0)):
+        return cons(sym("ok"), cert)
+    else:
+        return cons(sym("kernel-err"), "Internal kernel rejection on direct CG certificate")
 
 # Create the initial symbolic state with canonical boolean literal terms t (id 0), nil (id 1), and t != nil.
 def xan_st_init():
@@ -15132,6 +15173,33 @@ def xan_st_all_rejected(srcs: XanStrList, idx: int) -> XanResPair:
         else:
             return cons(None, ("case #" + str(idx) + " unexpectedly PASSED: " + head(srcs)))
 
+# Assert that the direct CG candidate shares the kernel's exact arithmetic and indexing.
+# local
+def xan_st_direct_cg() -> bool:
+    big = 1152921504606846976
+    h1 = cons(big, [cons(0, 1), cons(1, -2)])
+    h2 = cons((1 - big), [cons(0, -1), cons(1, 2)])
+    zero_sum = cons((0 - big), tail(h2))
+    hyps = [h1, xan_lin_const(0), h2]
+    cert = xan_s_quick_cg(hyps)
+    return (
+        (
+            (
+                (
+                    xan_k_check_refutation([xan_lin_const(big)], None, None, {}, xan_s_quick_cg([xan_lin_const(big)]), 0)
+                    if (not al_truthy(xan_k_check_refutation([h1, xan_lin_const(0), zero_sum], None, None, {}, cert, 0)))
+                    else None
+                )
+                if (xan_s_quick_cg([h1, zero_sum]) is None)
+                else None
+            )
+            if al_truthy(xan_k_check_refutation(hyps, None, None, {}, cert, 0))
+            else None
+        )
+        if (not (cert is None))
+        else None
+    )
+
 # Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
 # local
 def xan_st_solver_keys() -> bool:
@@ -15149,7 +15217,11 @@ def xan_st_solver_keys() -> bool:
                         (
                             (
                                 (
-                                    xan_k_check_refutation(hyps, None, None, {}, [sym("cg"), None, head(first)], 0)
+                                    (
+                                        xan_st_direct_cg()
+                                        if al_truthy(xan_k_check_refutation(hyps, None, None, {}, [sym("cg"), None, head(first)], 0))
+                                        else None
+                                    )
                                     if al_eq(head(first), 1)
                                     else None
                                 )

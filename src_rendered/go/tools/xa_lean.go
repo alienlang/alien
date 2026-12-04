@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 919 fns, 0 structs | 66 effectful]
+// [Alien pure view (go) | 918 fns, 0 structs | 66 effectful]
 // effects: sys-exec=6, spawn=1
 package alien
 
@@ -4686,43 +4686,51 @@ func xalFindCycles(defuns any, cg any) any {
 	return xalFindCyclesLoop(defuns, cg, map[any]any{}, map[any]any{})
 }
 
-// Reports whether any key in a list is present in a map.
-func xalAnyInMapP[K any, V any](xs []K, m map[K]V) bool {
-	if (xs == nil) {
-		return nil
-	} else if alHas(m, alHead(xs)) {
-		return true
+// Add a caller to each callee's reverse edge list, used only when a recursive component exists.
+// local
+func xalAddCaller(deps XalSymList, caller AlSym, rev XalSymListUMap) XalSymListUMap {
+	if (deps == nil) {
+		return rev
 	} else {
-		return xalAnyInMapP(alTail(xs), m)
+		callee := alHead(deps)
+		callers := alGet(rev, callee)
+		return xalAddCaller(alTail(deps), caller, alPut(rev, callee, alCons(caller, callers)))
 	}
 }
 
-// Propagate needs-fuel backwards: f needs fuel if f is in cyc-map or calls any needs-fuel fn
-func xalPropFuelPass(defuns any, cg any, nf any, chg any) any {
-	if (defuns == nil) {
-		return alCons(chg, nf)
+// Reverse the call graph so needs-fuel reaches callers without rescanning unrelated definitions.
+// local
+func xalReverseCallgraph(fns XalSymList, cg any, rev XalSymListUMap) XalSymListUMap {
+	if (fns == nil) {
+		return rev
 	} else {
-		nm := alAt(alHead(defuns), 0)
-		if alHas(nf, nm) {
-			return xalPropFuelPass(alTail(defuns), cg, nf, chg)
-		} else if alTruthy(xalAnyInMapP(alGet(cg, nm), nf)) {
-			return xalPropFuelPass(alTail(defuns), cg, alPut(nf, nm, true), true)
-		} else {
-			return xalPropFuelPass(alTail(defuns), cg, nf, chg)
-		}
+		caller := alHead(fns)
+		return xalReverseCallgraph(alTail(fns), cg, xalAddCaller(alGet(cg, caller), caller, rev))
 	}
 }
 
-// Iterates backwards fuel propagation to a fixed point (bounded by function count).
-func xalPropFuelLoop(defuns any, cg any, nf any, lim any) any {
-	if (lim <= 0) {
-		return nf
+// Seed a reachability worklist with the neighbors of already-marked recursive definitions.
+// local
+func xalFuelSeed(roots XalSymList, edges any, work XalSymList) XalSymList {
+	if (roots == nil) {
+		return work
 	} else {
-		res := xalPropFuelPass(defuns, cg, nf, nil)
-		if (alHead(res) == nil) {
-			return alTail(res)
+		return xalFuelSeed(alTail(roots), edges, xalRevAppend(alGet(edges, alHead(roots)), work))
+	}
+}
+
+// Visit each reached definition once; a non-nil domain limits the walk to fuel-taking functions.
+// local
+func xalFuelReach(work XalSymList, edges any, domain any, marked any) any {
+	if (work == nil) {
+		return marked
+	} else {
+		name := alHead(work)
+		rest := alTail(work)
+		if (alHas(marked, name) || ((!(domain == nil)) && (!(alHas(domain, name))))) {
+			return xalFuelReach(rest, edges, domain, marked)
 		} else {
-			return xalPropFuelLoop(defuns, cg, alTail(res), alWrap((lim - 1)))
+			return xalFuelReach(xalRevAppend(alGet(edges, name), rest), edges, domain, alPut(marked, name, true))
 		}
 	}
 }
@@ -4731,46 +4739,17 @@ func xalPropFuelLoop(defuns any, cg any, nf any, lim any) any {
 //  1) pure-nonfuel: not in nf (emitted in topological order, NO fuel arg)
 //  2) mutual-fuel: in cyc-map OR (in nf and called by some mutual-fuel fn)
 //  3) wrapper-fuel: in nf and not in mutual-fuel (emitted after mutual block)
-// Propagates mutual-block membership to fuel-using callees invoked by functions already in the mutual block.
-func xalMarkMutualPass(defuns any, cg any, mut any, nf any, chg any) any {
-	if (defuns == nil) {
-		return alCons(chg, mut)
+// Compute both fuel closures without changing function emission order or the SCC classification.
+// local
+func xalFuelClosures(cg any, cyc any) (any, any) {
+	if (alLen(cyc) == 0) {
+		return cyc, cyc
 	} else {
-		nm := alAt(alHead(defuns), 0)
-		if alHas(mut, nm) {
-			callees := alGet(cg, nm)
-			return xalMarkMutualCallees(callees, mut, nf, alTail(defuns), cg, chg)
-		} else {
-			return xalMarkMutualPass(alTail(defuns), cg, mut, nf, chg)
-		}
-	}
-}
-
-// Helper for xal-mark-mutual-pass scanning a single function's callee list for fuel-needing targets.
-func xalMarkMutualCallees(callees any, mut any, nf any, restDefuns any, cg any, chg any) any {
-	if (callees == nil) {
-		return xalMarkMutualPass(restDefuns, cg, mut, nf, chg)
-	} else {
-		c := alHead(callees)
-		if (alHas(nf, c) && (!(alHas(mut, c)))) {
-			return xalMarkMutualCallees(alTail(callees), alPut(mut, c, true), nf, restDefuns, cg, true)
-		} else {
-			return xalMarkMutualCallees(alTail(callees), mut, nf, restDefuns, cg, chg)
-		}
-	}
-}
-
-// Computes the closure of functions that must be emitted inside Lean's `mutual ... end` block.
-func xalMarkMutualLoop(defuns any, cg any, mut any, nf any, lim any) any {
-	if (lim <= 0) {
-		return mut
-	} else {
-		res := xalMarkMutualPass(defuns, cg, mut, nf, nil)
-		if (alHead(res) == nil) {
-			return alTail(res)
-		} else {
-			return xalMarkMutualLoop(defuns, cg, alTail(res), nf, alWrap((lim - 1)))
-		}
+		roots := mapKeys(cyc)
+		rev := xalReverseCallgraph(mapKeys(cg), cg, map[any]any{})
+		nf := xalFuelReach(xalFuelSeed(roots, rev, nil), rev, nil, cyc)
+		mut := xalFuelReach(xalFuelSeed(roots, cg, nil), cg, nf, cyc)
+		return nf, mut
 	}
 }
 
@@ -20600,10 +20579,7 @@ func xalCheckUntypedReqCalls(defuns any, tsigs any, reqs any) any {
 func xalTranslateEmitOpts(modName any, defuns any, tdeclsOrd any, laws any, defMap any, tenv any, usePre any) any {
 	cg := xalBuildCallgraphLoop(defuns, defMap, map[any]any{})
 	cyc := xalFindCycles(defuns, cg)
-	dcnt0 := xalProperListLen(defuns)
-	fpLim := func() any { if (dcnt0 > 256) { return dcnt0 }; return 256 }()
-	nf := func() any { if (alLen(cyc) == 0) { return cyc }; return xalPropFuelLoop(defuns, cg, cyc, fpLim) }()
-	mut := func() any { if (alLen(cyc) == 0) { return cyc }; return xalMarkMutualLoop(defuns, cg, cyc, nf, fpLim) }()
+	nf, mut := xalFuelClosures(cg, cyc)
 	nonf, mutf, wrapf := xalSplitDefunsLoop(defuns, nf, mut, nil, nil, nil)
 	nonfOrd := xalTopoSort(nonf, cg)
 	wrapfOrd := xalTopoSort(wrapf, cg)
@@ -20635,7 +20611,8 @@ func xalTranslateEmitOpts(modName any, defuns any, tdeclsOrd any, laws any, defM
 			if (alAt(wrapTRes, 0) == nil) {
 				return []any{nil, alAt(wrapTRes, 1), 0, 0}
 			} else {
-				rq := xalCheckUntypedReqCalls(defuns, alAt(wrapTRes, 2), xalCollectReqNames(defuns, map[any]any{}))
+				reqs := xalCollectReqNames(defuns, map[any]any{})
+				rq := func() any { if (alLen(reqs) == 0) { return alCons(true, nil) }; return xalCheckUntypedReqCalls(defuns, alAt(wrapTRes, 2), reqs) }()
 				if (alHead(rq) == nil) {
 					return []any{nil, alTail(rq), 0, 0}
 				} else {
@@ -22918,7 +22895,7 @@ func xalStFinishThread(leanBin any, tmpDir any, prep any, resMap any, usePre any
 	}
 }
 
-// Unit self-test verifying Gabow SCC cycle detection on diamonds, mutual recursion, and self-recursion in both orders.
+// Unit self-test for SCC and fuel membership across branching dependencies, cycles, and declaration orders.
 // !caps: !io
 func xalStCallgraphCycles() any {
 	diamond := []any{[]any{alSym("root")}, []any{alSym("left")}, []any{alSym("right")}, []any{alSym("leaf")}}
@@ -22935,24 +22912,42 @@ func xalStCallgraphCycles() any {
 	mixedCg := alPut(alPut(alPut(alPut(cg, alSym("wrapper"), []any{alSym("first"), alSym("leaf")}), alSym("first"), []any{alSym("second")}), alSym("second"), []any{alSym("first")}), alSym("self"), []any{alSym("self")})
 	forward := xalFindCycles(mixed, mixedCg)
 	backward := xalFindCycles(reverse(mixed), mixedCg)
-	pass := ((alLen(xalFindCycles(diamond, cg)) == 0) &&
-		(alLen(xalFindCycles(reverse(diamond), cg)) == 0) &&
-		(alLen(forward) == 3) &&
-		alEq(alGet(forward, alSym("first")), alSym("mutual")) &&
-		alEq(alGet(forward, alSym("second")), alSym("mutual")) &&
-		alEq(alGet(forward, alSym("self")), alSym("self")) &&
-		(alGet(forward, alSym("wrapper")) == nil) &&
-		(alGet(forward, alSym("leaf")) == nil) &&
-		(alLen(backward) == 3) &&
-		alEq(alGet(backward, alSym("first")), alSym("mutual")) &&
-		alEq(alGet(backward, alSym("second")), alSym("mutual")) &&
-		alEq(alGet(backward, alSym("self")), alSym("self")) &&
-		(alGet(backward, alSym("wrapper")) == nil) &&
-		(alGet(backward, alSym("leaf")) == nil))
+	fuelCg := alPut(alPut(alPut(mixedCg, alSym("second"), []any{alSym("first"), alSym("helper")}), alSym("helper"), []any{alSym("self"), alSym("leaf")}), alSym("outer"), []any{alSym("wrapper")})
+	fuelOk := func() any {
+		nf, mut := xalFuelClosures(fuelCg, forward)
+		return ((alLen(nf) == 6) &&
+			(alLen(mut) == 4) &&
+			alHas(nf, alSym("outer")) &&
+			alHas(nf, alSym("wrapper")) &&
+			alHas(mut, alSym("helper")) &&
+			(!(alHas(mut, alSym("wrapper")))) &&
+			(!(alHas(nf, alSym("leaf")))) &&
+			alEq(alGet(nf, alSym("first")), alSym("mutual")) &&
+			alEq(alGet(mut, alSym("self")), alSym("self")))
+	}()
+	pass := alAnd(
+		fuelOk,
+		func() any {
+			return ((alLen(xalFindCycles(diamond, cg)) == 0) &&
+				(alLen(xalFindCycles(reverse(diamond), cg)) == 0) &&
+				(alLen(forward) == 3) &&
+				alEq(alGet(forward, alSym("first")), alSym("mutual")) &&
+				alEq(alGet(forward, alSym("second")), alSym("mutual")) &&
+				alEq(alGet(forward, alSym("self")), alSym("self")) &&
+				(alGet(forward, alSym("wrapper")) == nil) &&
+				(alGet(forward, alSym("leaf")) == nil) &&
+				(alLen(backward) == 3) &&
+				alEq(alGet(backward, alSym("first")), alSym("mutual")) &&
+				alEq(alGet(backward, alSym("second")), alSym("mutual")) &&
+				alEq(alGet(backward, alSym("self")), alSym("self")) &&
+				(alGet(backward, alSym("wrapper")) == nil) &&
+				(alGet(backward, alSym("leaf")) == nil))
+		},
+	)
 	return xalStReport(
 		"callgraph-cycles",
 		pass,
-		func() any { if alTruthy(pass) { return "diamond, mutual and self recursion in both declaration orders" }; return "incorrect cycle membership" }(),
+		func() any { if alTruthy(pass) { return "diamond, mutual and self recursion in both declaration orders; fuel closure stays in its partition" }; return "incorrect cycle or fuel membership" }(),
 	)
 }
 
