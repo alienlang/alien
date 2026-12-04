@@ -34,7 +34,10 @@
     (loop-mut-vars any)
     (cp-async-pending bool)
     (cp-async-uncommitted bool)
-    (cp-async-smem any))
+    (cp-async-smem any)
+    (in-loop bool)
+    (in-lmut-ctrl bool)
+    (cp-async-gsrc any))
 
   ;; Wraps a value in an ok result pair.
   (def- ok ((v any)) -> (pair sym any)
@@ -188,6 +191,27 @@
          (or (expr-uses-any-var-p (nth 3 e) vset)
              (expr-uses-any-var-p (nth 4 e) vset)))
         (t nil))))
+
+  ;; Returns t iff any expression in es is not pure and non-trapping (may vary between loop iterations).
+  (def- any-expr-impure-p ((es (list any))) -> bool
+    (cond
+      ((null es) nil)
+      ((not (ir/expr-pure-non-trapping-p (car es))) t)
+      (t (any-expr-impure-p (cdr es)))))
+
+  ;; Adds cp.async source slice sname, and every mutable slice :alias-declared with it, to set gs.
+  (def- add-cp-async-src ((gs any) (sname str) (aliases (list (pair str str)))) -> any
+    (if (null aliases)
+      (put gs sname t)
+      (let ((a (car aliases)))
+        (add-cp-async-src (if (equal (car a) sname) (put gs (cdr a) t) gs) sname (cdr aliases)))))
+
+  ;; Rejects a global write to sname while a pending cp.async may still read that memory: the async
+  ;; copy is unordered with later same-thread stores until cp-async-wait completes, so it is a WAR race.
+  (def- check-cp-async-src-write ((st VerifyState) (sname str) (what str)) -> (pair sym any)
+    (if (has (verifystate-cp-async-gsrc st) sname)
+      (err (cat what " to " sname " races with a pending cp-async that reads it; issue cp-async-commit and cp-async-wait 0 first"))
+      (ok t)))
 
   ;; Appends a versioned index expression to slice-name's list in alias-idxs.
   (def- record-alias-idx ((alias-idxs any) (sname str) (vexpr any)) -> any
@@ -388,10 +412,15 @@
          (ok t)
          (err (cat "unop bit-not requires matching integer type, got "
                    (str ta) " -> " (str ty)))))
-      ((or (eq op 'sqrt) (eq op 'rsqrt-approx) (eq op 'exp2-approx) (eq op 'log2-approx))
+      ((eq op 'sqrt)
        (if (and (eq ta ty) (ir/float-ty-p ty))
          (ok t)
-         (err (cat "unop " (str op) " requires matching float type, got "
+         (err (cat "unop sqrt requires matching float type, got "
+                   (str ta) " -> " (str ty)))))
+      ((or (eq op 'rsqrt-approx) (eq op 'exp2-approx) (eq op 'log2-approx))
+       (if (and (eq ta 'f32) (eq ty 'f32))
+         (ok t)
+         (err (cat "unop " (str op) " requires f32 -> f32 (ptx_emit lowers only the .approx.f32 forms), got "
                    (str ta) " -> " (str ty)))))
       ((or (eq op 'f32-to-bf16-u32) (eq op 'f32-to-f16-u32))
        (if (and (eq ta 'f32) (eq ty 'u32))
@@ -827,11 +856,13 @@
                                   (if (not (ok-p rv))
                                     rv
                                     (let* ((tv (nth 0 (cdr rv)))
-                                           (st2 (nth 2 (cdr rv))))
+                                           (st2 (nth 2 (cdr rv)))
+                                           (rw (check-cp-async-src-write st2 sname "atomic-add")))
                                       (cond
                                         ((not (eq tv ty))
                                          (err (cat "atomic-add value type mismatch on " sname
                                                    ": expected " (str ty) ", got " (str tv))))
+                                        ((not (ok-p rw)) rw)
                                         ((has (verifyctx-aliased-mut ctx) sname)
                                          (let ((ra (check-and-record-alias-idx st2 sname idx-e)))
                                            (if (not (ok-p ra))
@@ -881,9 +912,16 @@
                            (outer-locals (verifystate-local-vars st0))
                            (outer-in-div (verifystate-in-div-ctrl st0))
                            (outer-saw-ret (verifystate-saw-div-return st0))
+                           (outer-in-loop (verifystate-in-loop st0))
+                           (outer-lmut-ctrl (verifystate-in-lmut-ctrl st0))
+                           (cond-lmut (or outer-lmut-ctrl
+                                          (expr-uses-any-var-p cond-e (verifystate-loop-mut-vars st0))
+                                          (and outer-in-loop (not (ir/expr-pure-non-trapping-p cond-e)))))
                            (branch-unif (and uc (not outer-in-div) (not outer-saw-ret)))
                            (branch-in-div (not branch-unif))
-                           (st-branch-in (verifystate-with-in-div-ctrl st0 branch-in-div))
+                           (st-branch-in (verifystate-with-in-lmut-ctrl
+                                           (verifystate-with-in-div-ctrl st0 branch-in-div)
+                                           cond-lmut))
                            (rt (verify-stmts ctx st-branch-in then-ss nil)))
                       (if (not (ok-p rt))
                         rt
@@ -915,7 +953,7 @@
                                    (lmut-then (set-restrict (verifystate-loop-mut-vars st-then) outer-vtypes))
                                    (lmut-else (set-restrict (verifystate-loop-mut-vars st-else) outer-vtypes))
                                    (merged-lmut-0 (set-union lmut-then lmut-else))
-                                   (merged-lmut (if (expr-uses-any-var-p cond-e (verifystate-loop-mut-vars st0))
+                                   (merged-lmut (if cond-lmut
                                                   (set-union merged-lmut-0
                                                              (set-restrict
                                                                (collect-written-vars else-ss
@@ -928,6 +966,8 @@
                                                               (verifystate-cp-async-uncommitted st-else)))
                                    (merged-cp-smem (set-union (verifystate-cp-async-smem st-then)
                                                               (verifystate-cp-async-smem st-else)))
+                                   (merged-cp-gsrc (set-union (verifystate-cp-async-gsrc st-then)
+                                                              (verifystate-cp-async-gsrc st-else)))
                                    (st-out (make-verifystate outer-vtypes
                                                              outer-locals
                                                              merged-div
@@ -940,7 +980,10 @@
                                                              merged-lmut
                                                              merged-cp-pending
                                                              merged-cp-uncommitted
-                                                             merged-cp-smem)))
+                                                             merged-cp-smem
+                                                             outer-in-loop
+                                                             outer-lmut-ctrl
+                                                             merged-cp-gsrc)))
                               (ok (cons (ir/s-if cond-e then-v else-v branch-unif) st-out))))))))))))))))
 
   ;; Runs monotonic fixed-point iteration over an s-while loop until divergence state converges.
@@ -954,10 +997,13 @@
                          (cur-saw-ret bool)
                          (cur-cp-pending bool)
                          (cur-cp-uncommitted bool)
-                         (cur-cp-smem any)) -> (pair sym any)
+                         (cur-cp-smem any)
+                         (cur-cp-gsrc any)) -> (pair sym any)
     (let* ((outer-vtypes (verifystate-var-types st0))
            (outer-locals (verifystate-local-vars st0))
            (outer-in-div (verifystate-in-div-ctrl st0))
+           (outer-in-loop (verifystate-in-loop st0))
+           (outer-lmut-ctrl (verifystate-in-lmut-ctrl st0))
            (entry-bump (bump-vars-ver (verifystate-var-ver st0)
                                       outer-written
                                       (verifystate-ver-cnt st0)))
@@ -976,7 +1022,10 @@
                                       loop-mut-in
                                       cur-cp-pending
                                       cur-cp-uncommitted
-                                      cur-cp-smem))
+                                      cur-cp-smem
+                                      t
+                                      outer-lmut-ctrl
+                                      cur-cp-gsrc))
            (rc (verify-expr ctx st-head cond-e)))
       (if (not (ok-p rc))
         rc
@@ -1005,12 +1054,14 @@
                            (next-cp-pending (or cur-cp-pending (verifystate-cp-async-pending st-body)))
                            (next-cp-uncommitted (or cur-cp-uncommitted (verifystate-cp-async-uncommitted st-body)))
                            (next-cp-smem (set-union cur-cp-smem (verifystate-cp-async-smem st-body)))
+                           (next-cp-gsrc (set-union cur-cp-gsrc (verifystate-cp-async-gsrc st-body)))
                            (converged (and (set-eq next-div cur-div)
                                            (set-eq next-dirty cur-dirty)
                                            (eq next-saw-ret cur-saw-ret)
                                            (eq next-cp-pending cur-cp-pending)
                                            (eq next-cp-uncommitted cur-cp-uncommitted)
-                                           (set-eq next-cp-smem cur-cp-smem))))
+                                           (set-eq next-cp-smem cur-cp-smem)
+                                           (set-eq next-cp-gsrc cur-cp-gsrc))))
                       (if converged
                         (let* ((exit-bump (bump-vars-ver (verifystate-var-ver st0)
                                                          outer-written
@@ -1029,7 +1080,10 @@
                                                          (verifystate-loop-mut-vars st0)
                                                          next-cp-pending
                                                          next-cp-uncommitted
-                                                         next-cp-smem)))
+                                                         next-cp-smem
+                                                         outer-in-loop
+                                                         outer-lmut-ctrl
+                                                         next-cp-gsrc)))
                           (ok (cons (ir/s-while cond-e body-v loop-unif) st-out)))
                         (verify-while-fp ctx
                                          st0
@@ -1041,7 +1095,8 @@
                                          next-saw-ret
                                          next-cp-pending
                                          next-cp-uncommitted
-                                         next-cp-smem))))))))))))
+                                         next-cp-smem
+                                         next-cp-gsrc))))))))))))
 
   ;; Verifies an s-while statement by launching fixed-point uniformity iteration.
   (def- verify-while ((ctx VerifyCtx) (st VerifyState) (s any)) -> (pair sym any)
@@ -1063,7 +1118,8 @@
                              (verifystate-saw-div-return st)
                              (verifystate-cp-async-pending st)
                              (verifystate-cp-async-uncommitted st)
-                             (verifystate-cp-async-smem st)))))))
+                             (verifystate-cp-async-smem st)
+                             (verifystate-cp-async-gsrc st)))))))
 
   ;; Verifies a list of expressions each having expected type exp-ty, threading VerifyState.
   (def- verify-expr-list-ty ((ctx VerifyCtx) (st VerifyState) (es (list any)) (exp-ty sym) (label str)) -> (pair sym any)
@@ -1143,7 +1199,11 @@
                                   (next-vc (fx+ (verifystate-ver-cnt st1) 1))
                                   (vver1 (put (verifystate-var-ver st1) name next-vc))
                                   (lmut0 (verifystate-loop-mut-vars st1))
-                                  (lmut1 (if (expr-uses-any-var-p init-e lmut0)
+                                  (in-lp (verifystate-in-loop st1))
+                                  (in-lc (verifystate-in-lmut-ctrl st1))
+                                  (lmut1 (if (or in-lc
+                                                 (expr-uses-any-var-p init-e lmut0)
+                                                 (and in-lp (not (ir/expr-pure-non-trapping-p init-e))))
                                            (put lmut0 name t)
                                            lmut0))
                                   (st2 (make-verifystate vtypes1
@@ -1158,7 +1218,10 @@
                                                          lmut1
                                                          (verifystate-cp-async-pending st1)
                                                          (verifystate-cp-async-uncommitted st1)
-                                                         (verifystate-cp-async-smem st1))))
+                                                         (verifystate-cp-async-smem st1)
+                                                         in-lp
+                                                         in-lc
+                                                         (verifystate-cp-async-gsrc st1))))
                              (ok (cons s st2))))))))))))
 
           ((eq tag 's-set)
@@ -1193,7 +1256,11 @@
                                   (next-vc (fx+ (verifystate-ver-cnt st1) 1))
                                   (vver1 (put (verifystate-var-ver st1) name next-vc))
                                   (lmut0 (verifystate-loop-mut-vars st1))
-                                  (lmut1 (if (expr-uses-any-var-p val-e lmut0)
+                                  (in-lp (verifystate-in-loop st1))
+                                  (in-lc (verifystate-in-lmut-ctrl st1))
+                                  (lmut1 (if (or in-lc
+                                                 (expr-uses-any-var-p val-e lmut0)
+                                                 (and in-lp (not (ir/expr-pure-non-trapping-p val-e))))
                                            (put lmut0 name t)
                                            lmut0))
                                   (st2 (make-verifystate (verifystate-var-types st1)
@@ -1208,7 +1275,10 @@
                                                          lmut1
                                                          (verifystate-cp-async-pending st1)
                                                          (verifystate-cp-async-uncommitted st1)
-                                                         (verifystate-cp-async-smem st1))))
+                                                         (verifystate-cp-async-smem st1)
+                                                         in-lp
+                                                         in-lc
+                                                         (verifystate-cp-async-gsrc st1))))
                              (ok (cons s st2))))))))))))
 
           ((eq tag 's-store-global)
@@ -1236,6 +1306,8 @@
                       ((not (eq ty (ir/girparam-elem-ty p)))
                        (err (cat "s-store-global type mismatch on " sname ": expected "
                                  (str (ir/girparam-elem-ty p)) ", got " (str ty))))
+                      ((has (verifystate-cp-async-gsrc st) sname)
+                       (check-cp-async-src-write st sname "put!"))
                       (t
                        (let ((ri (verify-expr ctx st idx-e)))
                          (if (not (ok-p ri))
@@ -1334,6 +1406,8 @@
                       ((not (eq ty (ir/girparam-elem-ty p)))
                        (err (cat "atomic-add type mismatch on " sname ": expected "
                                  (str (ir/girparam-elem-ty p)) ", got " (str ty))))
+                      ((has (verifystate-cp-async-gsrc st) sname)
+                       (check-cp-async-src-write st sname "atomic-add"))
                       (t
                        (let ((ri (verify-expr ctx st idx-e)))
                          (if (not (ok-p ri))
@@ -1411,15 +1485,19 @@
                                           (st2 (nth 2 (cdr rgi))))
                                      (if (not (eq tgi 'i64))
                                        (err (cat "s-cp-async global index on " sname " must be i64, got " (str tgi)))
-                                       (let* ((st3 (verifystate-with-cp-async-smem
-                                                     (verifystate-with-cp-async-uncommitted
-                                                       (verifystate-with-cp-async-pending
-                                                         (verifystate-with-dirty-smem
-                                                           st2
-                                                           (put (verifystate-dirty-smem st2) aname t))
+                                       (let* ((st3 (verifystate-with-cp-async-gsrc
+                                                     (verifystate-with-cp-async-smem
+                                                       (verifystate-with-cp-async-uncommitted
+                                                         (verifystate-with-cp-async-pending
+                                                           (verifystate-with-dirty-smem
+                                                             st2
+                                                             (put (verifystate-dirty-smem st2) aname t))
+                                                           t)
                                                          t)
-                                                       t)
-                                                     (put (verifystate-cp-async-smem st2) aname t)))
+                                                       (put (verifystate-cp-async-smem st2) aname t))
+                                                     (add-cp-async-src (verifystate-cp-async-gsrc st2)
+                                                                       sname
+                                                                       (verifyctx-aliases ctx))))
                                               (is-aliased (or (has (verifyctx-aliased-ro ctx) sname)
                                                               (has (verifyctx-aliased-mut ctx) sname))))
                                          (if is-aliased
@@ -1448,8 +1526,10 @@
              ((or (not (numberp (nth 1 s))) (< (nth 1 s) 0) (> (nth 1 s) 16))
               (err "cp-async-wait group count must be an integer in [0, 16]"))
              ((and (= (nth 1 s) 0) (not (verifystate-cp-async-uncommitted st)))
-              (ok (cons s (verifystate-with-cp-async-smem
-                            (verifystate-with-cp-async-pending st nil)
+              (ok (cons s (verifystate-with-cp-async-gsrc
+                            (verifystate-with-cp-async-smem
+                              (verifystate-with-cp-async-pending st nil)
+                              (map))
                             (map)))))
              (t (ok (cons s st)))))
 
@@ -1496,9 +1576,16 @@
                                                                   (verifystate-var-ver st1)
                                                                   (verifystate-ver-cnt st1)))
                                           (lmut0 (verifystate-loop-mut-vars st1))
-                                          (uses-lm (or (any-expr-uses-var-p a-es lmut0)
+                                          (in-lp (verifystate-in-loop st1))
+                                          (in-lc (verifystate-in-lmut-ctrl st1))
+                                          (uses-lm (or in-lc
+                                                       (any-expr-uses-var-p a-es lmut0)
                                                        (any-expr-uses-var-p b-es lmut0)
-                                                       (any-expr-uses-var-p c-es lmut0)))
+                                                       (any-expr-uses-var-p c-es lmut0)
+                                                       (and in-lp
+                                                            (or (any-expr-impure-p a-es)
+                                                                (any-expr-impure-p b-es)
+                                                                (any-expr-impure-p c-es)))))
                                           (lmut1 (if uses-lm (set-add-keys lmut0 d-vars) lmut0))
                                           (st2 (make-verifystate (verifystate-var-types st1)
                                                                  (verifystate-local-vars st1)
@@ -1512,7 +1599,10 @@
                                                                  lmut1
                                                                  (verifystate-cp-async-pending st1)
                                                                  (verifystate-cp-async-uncommitted st1)
-                                                                 (verifystate-cp-async-smem st1))))
+                                                                 (verifystate-cp-async-smem st1)
+                                                                 in-lp
+                                                                 in-lc
+                                                                 (verifystate-cp-async-gsrc st1))))
                                      (ok (cons s st2)))))))))))))))))
 
           ((eq tag 's-sync)
@@ -1608,7 +1698,7 @@
                       (let* ((aro (car (cdr ra)))
                              (amut (cdr (cdr ra)))
                              (ctx (make-verifyctx bsz pmap smap aro amut aliases))
-                             (st0 (make-verifystate vtypes (map) (map) (map) nil nil vver (map) 0 (map) nil nil (map)))
+                             (st0 (make-verifystate vtypes (map) (map) (map) nil nil vver (map) 0 (map) nil nil (map) nil nil (map)))
                              (body (ir/girkernel-body k)))
                         (if (not (proper-list-p body))
                           (err "kernel body must be a proper list of statements")

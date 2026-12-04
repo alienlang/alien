@@ -1591,32 +1591,56 @@ def xa_air_rt_w1s_gc_arena_routines():
                 sym("let"),
                 [[sym("depth"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
                 [sym("if"), [sym("u<="), sym("depth"), sym("target_depth")], [sym("ret")]],
-                [sym("tc-store"), sym("arena-depth"), sym("target_depth")],
-                [
-                    sym("if"),
-                    [sym("=="), sym("target_depth"), 0],
-                    [sym("progn"), [sym("tc-store"), sym("arena-base"), 0], [sym("ret")]]
-                ],
                 [
                     sym("let*"),
                     [
                         [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
-                        [
-                            sym("ent"),
-                            sym("i64"),
-                            [sym("+"), [sym("+"), sym("tc"), 63424], [sym("shl"), [sym("-"), sym("target_depth"), 1], 5]]
-                        ]
+                        [sym("arr"), sym("i64"), [sym("+"), sym("tc"), 63424]],
+                        [sym("dirty"), sym("i64"), sym("mark_dirty")],
+                        [sym("k"), sym("i64"), sym("target_depth")]
                     ],
-                    [sym("tc-store"), sym("arena-base"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ent")], 0]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("k"), sym("depth")],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("fl"),
+                                    sym("i64"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("arr"), [sym("shl"), sym("k"), 5]]], 16]
+                                ]
+                            ],
+                            [sym("if"), [sym("!="), [sym("and"), sym("fl"), 3], 0], [sym("set!"), sym("dirty"), 1]]
+                        ],
+                        [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
+                    ],
+                    [sym("tc-store"), sym("arena-depth"), sym("target_depth")],
                     [
                         sym("if"),
-                        [sym("!="), sym("mark_dirty"), 0],
+                        [sym("=="), sym("target_depth"), 0],
+                        [sym("progn"), [sym("tc-store"), sym("arena-base"), 0], [sym("ret")]]
+                    ],
+                    [
+                        sym("let"),
                         [
-                            sym("store"),
-                            sym("i64"),
-                            [sym("i64->ptr"), sym("ent")],
-                            16,
-                            [sym("or"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ent")], 16], 1]
+                            [
+                                sym("ent"),
+                                sym("i64"),
+                                [sym("+"), sym("arr"), [sym("shl"), [sym("-"), sym("target_depth"), 1], 5]]
+                            ]
+                        ],
+                        [sym("tc-store"), sym("arena-base"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ent")], 0]],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("dirty"), 0],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("ent")],
+                                16,
+                                [sym("or"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ent")], 16], 1]
+                            ]
                         ]
                     ]
                 ]

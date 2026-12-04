@@ -12856,6 +12856,7 @@ func xaBeA64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 		abnSuccs := alGet(abnEdgesM, i)
 		succs := xaAirRaIsetFromList(xaAppendFast(abnSuccs, xaAppendFast(alHead(hcaseRefs), alHead(trefs))))
 		ecs := xaAppendFast(alTail(hcaseRefs), alTail(trefs))
+		ceTargets := func() any { if (!((bodyFmask & 64) == 0)) { return xaAirRaBridgeCatchEntersInsts(insts, 0, ni, bmap, nil) }; return nil }()
 		blkCatch := alOr(
 			handlerP,
 			func() any {
@@ -12863,7 +12864,7 @@ func xaBeA64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 			},
 		)
 		blkSp := alOr(blkCatch, func() any { return (!((allFmask & 1) == 0)) })
-		mblk := xaAirRaMkMblkH(i, bname, coldP, handlerP, params, minsts, succs, ecs)
+		mblk := xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets)
 		return xaBeA64MirBlocksLoop(
 			blocks,
 			alWrap((i + 1)),

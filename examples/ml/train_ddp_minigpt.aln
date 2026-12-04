@@ -184,18 +184,23 @@
       0
       (error (cat "DDP showcase worker rank " (str rank) " failed: " (str (at tr 1)))))))
 
-;; Finds a working NVIDIA ptxas binary via PATH or standard CUDA install locations.
+;; Finds ptxas at an explicit absolute path or through the usual safe host probes.
 (def find-ptxas () (!fs-ro !exec)
-  (let ((from-path (sh/which "ptxas"))
-        (u0 "/usr/local/cuda/bin/ptxas")
-        (u13 "/usr/local/cuda-13.3/bin/ptxas")
-        (u12 "/usr/local/cuda-12.0/bin/ptxas"))
-    (cond
-      ((exe-path-p from-path) from-path)
-      ((exe-path-p u0) u0)
-      ((exe-path-p u13) u13)
-      ((exe-path-p u12) u12)
-      (t ""))))
+  (let ((override (sh/getenv "ALIEN_ML_PTXAS")))
+    (if (and (stringp override) (fx> (len override) 0))
+      (if (and (strx/starts-with override "/") (exe-path-p override))
+        override
+        (error "ALIEN_ML_PTXAS must name an executable absolute path"))
+      (let ((from-path (sh/which "ptxas"))
+            (u0 "/usr/local/cuda/bin/ptxas")
+            (u13 "/usr/local/cuda-13.3/bin/ptxas")
+            (u12 "/usr/local/cuda-12.0/bin/ptxas"))
+        (cond
+          ((exe-path-p from-path) from-path)
+          ((exe-path-p u0) u0)
+          ((exe-path-p u13) u13)
+          ((exe-path-p u12) u12)
+          (t ""))))))
 
 ;; Compiles PTX text with real ptxas for arch ("sm_80" or "sm_90") in tmpdir.
 (def run-ptxas-check! (ptxas-bin tmpdir name arch ptx-text) (!fs !exec)
@@ -234,7 +239,7 @@
            (_v (verify-kernel-ptx! ptxas-bin tmpdir (cat prefix "_" kname "_" (str idx)) gir)))
       (verify-plan-kernels-loop! ptxas-bin tmpdir prefix (cdr ks) (fx+ idx 1)))))
 
-;; Captures and fuses a MiniGPT RMSNorm + Softmax + SwiGLU subgraph and verifies PTX via ptxas.
+;; Captures a fused MiniGPT subgraph and reports parsing separately from optional assembly.
 (def verify-minigpt-fused-ptx! (tmpdir) (!io !fs !fs-ro !exec !dyn)
   (let* ((ptxas-bin (find-ptxas))
          (sub-fn (lambda (ins)

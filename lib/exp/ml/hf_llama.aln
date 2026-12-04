@@ -96,14 +96,19 @@
         (error (cat "hf_llama: missing parameter key: " k))
         v)))
 
-  ;; Resolves lm_head.weight, falling back to model.embed_tokens.weight when tied.
+  ;; Resolves the model output weight, always using the input embedding when tied.
   (def- lm-head-weight ((cfg LlamaConfig) (params (map str ten/Tensor))) -> ten/Tensor
-    (let ((w (map-get-or params "lm_head.weight" nil)))
-      (cond
-        ((not (null w)) w)
-        ((llamaconfig-tie-word-embeddings cfg)
-         (param-get params "model.embed_tokens.weight"))
-        (t (error "hf_llama: missing parameter key: lm_head.weight")))))
+    (if (llamaconfig-tie-word-embeddings cfg)
+      (param-get params "model.embed_tokens.weight")
+      (param-get params "lm_head.weight")))
+
+  ;; Applies a Llama or Qwen attention projection, with its optional HuggingFace bias.
+  (def- attn-project ((x ten/Tensor) (params (map str ten/Tensor)) (key str)) -> ten/Tensor
+    (let* ((w (param-get params (cat key ".weight")))
+           (bias (map-get-or params (cat key ".bias") nil)))
+      (if (or (null bias) (equal (ten/tensor-shape bias) (list (car (ten/tensor-shape w)))))
+        (ops/t-linear x w bias)
+        (error (cat "hf_llama: shape mismatch for " key ".bias")))))
 
   ;; Converts an integer seed or existing Philox key pair into a normalized Philox key pair.
   (def- seed-to-key ((seed any)) -> (pair i64 i64)
@@ -121,7 +126,10 @@
       ((ten/tensor-p token-ids)
        (let ((r (ten/tensor-rank token-ids)))
          (cond
-           ((fx= r 2) token-ids)
+           ((fx= r 2)
+            (if (fx> (car (ten/tensor-shape token-ids)) 0)
+              token-ids
+              (error "hf_llama: token-ids batch size must be positive")))
            ((fx= r 1) (ten/t-unsqueeze token-ids 0))
            (t (error "hf_llama: token-ids tensor must have rank 1 or 2")))))
       ((or (null token-ids) (pairp token-ids))
@@ -160,10 +168,13 @@
   ;; Converts prompt-ids (list of i64 or batch-1 Tensor) to a plain list of i64 token IDs.
   (def- prompt-to-i64-list ((prompt-ids any)) -> (list i64)
     (cond
-      ((pairp prompt-ids) prompt-ids)
+      ((or (null prompt-ids) (pairp prompt-ids)) prompt-ids)
       ((ten/tensor-p prompt-ids)
-       (let ((r (ten/tensor-rank prompt-ids)))
+       (let ((r (ten/tensor-rank prompt-ids))
+             (dt (ten/tensor-dtype prompt-ids)))
          (cond
+           ((not (or (eq dt 'i32) (eq dt 'i64)))
+            (error "llama-generate: prompt tensor must have integer dtype"))
            ((fx= r 1) (ten/tensor-to-list prompt-ids))
            ((and (fx= r 2) (fx= (nth-i64 (ten/tensor-shape prompt-ids) 0) 1))
             (ten/tensor-to-list prompt-ids))
@@ -251,15 +262,17 @@
                          (nn/init-normal-tensor (ph/rng-split key 1) (list v d) 0.02)))))
       (init-llama-layers-loop cfg key 0 nl base1)))
 
-  ;; Builds a standard LoRA config targeting q_proj, v_proj, and optionally gate_proj weights.
+  ;; Builds a validated LoRA config for q_proj, v_proj, and optionally gate_proj.
   (def llama-default-lora-config ((rank i64) (alpha f64) (include-gate-proj bool)) -> lora/LoraConfig
-    (let ((targets (if include-gate-proj
-                     (list ".self_attn.q_proj.weight"
-                           ".self_attn.v_proj.weight"
-                           ".mlp.gate_proj.weight")
-                     (list ".self_attn.q_proj.weight"
-                           ".self_attn.v_proj.weight"))))
-      (lora/make-loraconfig rank alpha targets)))
+    (cond
+      ((fx<= rank 0) (error "lora: rank must be positive"))
+      ((not (num/f64-finite-p alpha)) (error "lora: alpha must be finite"))
+      ((f64< alpha 0.0) (error "lora: alpha must be non-negative"))
+      (t
+       (lora/make-loraconfig rank alpha
+         (if include-gate-proj
+           (list ".self_attn.q_proj.weight" ".self_attn.v_proj.weight" ".mlp.gate_proj.weight")
+           (list ".self_attn.q_proj.weight" ".self_attn.v_proj.weight"))))))
 
   ;; ---------------------------------------------------------------------------
   ;; HuggingFace Llama .safetensors save and load round-trip
@@ -336,6 +349,20 @@
           res
           (load-specs-loop raw (cdr specs) (cdr res))))))
 
+  ;; Validates and retains optional HF attention biases without changing bias-free checkpoints.
+  (def- load-attn-biases ((raw (map str ten/Tensor)) (specs (list (pair str (list i64))))
+                         (dst (map str ten/Tensor))) -> (pair sym any)
+    (if (null specs)
+      (cons 'ok dst)
+      (let* ((spec (car specs))
+             (key (car spec)))
+        (if (not (has raw key))
+          (load-attn-biases raw (cdr specs) dst)
+          (let ((res (load-checked-tensor raw key (cdr spec) dst)))
+            (if (eq (car res) 'err)
+              res
+              (load-attn-biases raw (cdr specs) (cdr res))))))))
+
   ;; Loads and validates all Llama transformer layer weights for layers li .. n-layers - 1.
   (def- load-llama-layers-loop ((cfg LlamaConfig) (raw (map str ten/Tensor))
                                 (li i64) (n-layers i64)
@@ -360,7 +387,14 @@
              (res (load-specs-loop raw specs dst)))
         (if (eq (car res) 'err)
           res
-          (load-llama-layers-loop cfg raw (fx+ li 1) n-layers (cdr res))))))
+          (let* ((bias-specs (list (cons (cat p ".self_attn.q_proj.bias") (list d))
+                                   (cons (cat p ".self_attn.k_proj.bias") (list kv-dim))
+                                   (cons (cat p ".self_attn.v_proj.bias") (list kv-dim))
+                                   (cons (cat p ".self_attn.o_proj.bias") (list d))))
+                 (with-biases (load-attn-biases raw bias-specs (cdr res))))
+            (if (eq (car with-biases) 'err)
+              with-biases
+              (load-llama-layers-loop cfg raw (fx+ li 1) n-layers (cdr with-biases))))))))
 
   ;; Loads a HuggingFace Llama .safetensors file and validates all canonical keys and shapes.
   (def llama-load-hf-safetensors ((path str) (cfg LlamaConfig)) -> (pair sym any) (!fs-ro !try)
@@ -382,7 +416,10 @@
                (top-res (load-specs-loop norm-map top-specs (map))))
           (if (eq (car top-res) 'err)
             top-res
-            (load-llama-layers-loop cfg norm-map 0 nl (cdr top-res)))))))
+            (let ((top (if (llamaconfig-tie-word-embeddings cfg)
+                         (del (cdr top-res) "lm_head.weight")
+                         (cdr top-res))))
+              (load-llama-layers-loop cfg norm-map 0 nl top)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pre-allocated KV-cache helpers
@@ -486,18 +523,14 @@
            (tlen (nth-i64 xsh 1))
            (p (cat "model.layers." (str li)))
            (in-ln-w (param-get params (cat p ".input_layernorm.weight")))
-           (wq (param-get params (cat p ".self_attn.q_proj.weight")))
-           (wk (param-get params (cat p ".self_attn.k_proj.weight")))
-           (wv (param-get params (cat p ".self_attn.v_proj.weight")))
-           (wo (param-get params (cat p ".self_attn.o_proj.weight")))
            (post-ln-w (param-get params (cat p ".post_attention_layernorm.weight")))
            (w-gate (param-get params (cat p ".mlp.gate_proj.weight")))
            (w-up (param-get params (cat p ".mlp.up_proj.weight")))
            (w-down (param-get params (cat p ".mlp.down_proj.weight")))
            (h1 (ops/t-rmsnorm x in-ln-w eps))
-           (q-lin (ops/t-linear h1 wq nil))
-           (k-lin (ops/t-linear h1 wk nil))
-           (v-lin (ops/t-linear h1 wv nil))
+           (q-lin (attn-project h1 params (cat p ".self_attn.q_proj")))
+           (k-lin (attn-project h1 params (cat p ".self_attn.k_proj")))
+           (v-lin (attn-project h1 params (cat p ".self_attn.v_proj")))
            (qh (ten/t-transpose (ten/t-reshape q-lin (list b tlen nh dh)) 1 2))
            (kh (ten/t-transpose (ten/t-reshape k-lin (list b tlen nkv dh)) 1 2))
            (vh (ten/t-contiguous (ten/t-transpose (ten/t-reshape v-lin (list b tlen nkv dh)) 1 2)))
@@ -507,7 +540,7 @@
            (v-rep (llama-repeat-kv vh n-rep))
            (attn (ops/t-causal-sdpa q-rot k-rep v-rep))
            (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list b tlen d)))
-           (x1 (ops/t-add x (ops/t-linear merged wo nil)))
+           (x1 (ops/t-add x (attn-project merged params (cat p ".self_attn.o_proj"))))
            (h2 (ops/t-rmsnorm x1 post-ln-w eps))
            (mlp-out (llama-swiglu h2 w-gate w-up w-down))
            (x2 (ops/t-add x1 mlp-out)))
@@ -625,18 +658,14 @@
            (dt (ten/tensor-dtype x))
            (p (cat "model.layers." (str li)))
            (in-ln-w (param-get params (cat p ".input_layernorm.weight")))
-           (wq (param-get params (cat p ".self_attn.q_proj.weight")))
-           (wk (param-get params (cat p ".self_attn.k_proj.weight")))
-           (wv (param-get params (cat p ".self_attn.v_proj.weight")))
-           (wo (param-get params (cat p ".self_attn.o_proj.weight")))
            (post-ln-w (param-get params (cat p ".post_attention_layernorm.weight")))
            (w-gate (param-get params (cat p ".mlp.gate_proj.weight")))
            (w-up (param-get params (cat p ".mlp.up_proj.weight")))
            (w-down (param-get params (cat p ".mlp.down_proj.weight")))
            (h1 (ops/t-rmsnorm x in-ln-w eps))
-           (q-lin (ops/t-linear h1 wq nil))
-           (k-lin (ops/t-linear h1 wk nil))
-           (v-lin (ops/t-linear h1 wv nil))
+           (q-lin (attn-project h1 params (cat p ".self_attn.q_proj")))
+           (k-lin (attn-project h1 params (cat p ".self_attn.k_proj")))
+           (v-lin (attn-project h1 params (cat p ".self_attn.v_proj")))
            (q-new (ten/t-transpose (ten/t-reshape q-lin (list batch-size 1 nh dh)) 1 2))
            (k-new (ten/t-transpose (ten/t-reshape k-lin (list batch-size 1 nkv dh)) 1 2))
            (v-new (ten/t-contiguous (ten/t-transpose (ten/t-reshape v-lin (list batch-size 1 nkv dh)) 1 2)))
@@ -652,7 +681,7 @@
            (weights (ops/t-softmax scores -1))
            (attn (ops/t-matmul weights v-rep))
            (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list batch-size 1 d)))
-           (x1 (ops/t-add x (ops/t-linear merged wo nil)))
+           (x1 (ops/t-add x (attn-project merged params (cat p ".self_attn.o_proj"))))
            (h2 (ops/t-rmsnorm x1 post-ln-w eps))
            (mlp-out (llama-swiglu h2 w-gate w-up w-down))
            (x2 (ops/t-add x1 mlp-out))
@@ -792,24 +821,37 @@
              (next-tok (llama-logits-argmax (car real-res))))
         (generate-loop cfg params next-tok (cdr real-res) (fx- rem 1) (cons next-tok gen-rev)))))
 
-  ;; Generates up to max-new-tokens greedily using KV caching and returns prompt + generated IDs.
+  ;; Rejects invalid IDs even when generation has no budget and never evaluates an embedding lookup.
+  (def- validate-prompt-ids ((ids (list i64)) (vocab-size i64)) -> bool
+    (if (null ids)
+      t
+      (let ((id (car ids)))
+        (if (or (fx< id 0) (fx>= id vocab-size))
+          (error "llama-generate: prompt token ID out of vocabulary range")
+          (validate-prompt-ids (cdr ids) vocab-size)))))
+
+  ;; Generates up to max-new-tokens greedily without exceeding the configured context length.
   (def llama-generate ((cfg LlamaConfig) (params (map str ten/Tensor))
                        (prompt-ids any) (max-new-tokens i64)) -> (list i64)
     (let* ((_ (validate-llama-cfg cfg))
            (prompt-list (prompt-to-i64-list prompt-ids))
-           (plen (length prompt-list)))
+           (plen (length prompt-list))
+           (room (fx- (llamaconfig-max-seq-len cfg) plen)))
       (cond
         ((fx<= plen 0)
          (error "llama-generate: prompt length must be positive"))
-        ((fx> plen (llamaconfig-max-seq-len cfg))
+        ((fx< room 0)
          (error "llama-generate: prompt length exceeds max-seq-len"))
         ((fx< max-new-tokens 0)
          (error "llama-generate: max-new-tokens must be non-negative"))
-        ((fx= max-new-tokens 0) prompt-list)
         (t
-         (let* ((pre (llama-prefill cfg params prompt-list))
-                (real-pre (eval-logits-and-cache (car pre) (cdr pre)))
-                (first-tok (llama-logits-argmax (car real-pre)))
-                (gen-tokens (generate-loop cfg params first-tok (cdr real-pre)
-                                           (fx- max-new-tokens 1) (list first-tok))))
-           (append prompt-list gen-tokens)))))))
+         (let* ((_ids (validate-prompt-ids prompt-list (llamaconfig-vocab-size cfg)))
+                (budget (if (fx< max-new-tokens room) max-new-tokens room)))
+           (if (fx= budget 0)
+             prompt-list
+             (let* ((pre (llama-prefill cfg params prompt-list))
+                    (real-pre (eval-logits-and-cache (car pre) (cdr pre)))
+                    (first-tok (llama-logits-argmax (car real-pre)))
+                    (gen-tokens (generate-loop cfg params first-tok (cdr real-pre)
+                                               (fx- budget 1) (list first-tok))))
+               (append prompt-list gen-tokens)))))))))

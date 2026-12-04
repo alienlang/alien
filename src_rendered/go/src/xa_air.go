@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 510 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 511 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -9216,6 +9216,17 @@ func xaAirVStackCatchFrame(rstk any) any {
 	}
 }
 
+// Returns the arena nesting depth strictly below the innermost active catch frame on `rstk`.
+func xaAirVStackCatchArenaDepth(rstk any) any {
+	if (rstk == nil) {
+		return 0
+	} else if (pairp(alHead(rstk)) && alEq(alHead(alHead(rstk)), alSym("catch"))) {
+		return xaAirVStackArenaDepth(alTail(rstk), 0)
+	} else {
+		return xaAirVStackCatchArenaDepth(alTail(rstk))
+	}
+}
+
 // Rejects handler uses of SSA values defined in the same block at or after the h.catch.enter site.
 func xaAirVCheckLateCatchVars(vars any, ceBlk any, ceIdx any, valtbl any, fnName any, blkName any, src any, errs any) any {
 	if (vars == nil) {
@@ -9747,7 +9758,7 @@ func xaAirVStepArenaInsts(insts any, i any, n any, rstk any, avals any, killed a
 		nh1 := func() any {
 			if ((!(cf == nil)) && (!(nth(1, cf) == nil)) && alTruthy(xaAirVAnyCallOpP(opstr))) {
 				hid := nth(1, cf)
-				hAd := xaAirVStackArenaDepth(rstk, 0)
+				hAd := xaAirVStackCatchArenaDepth(rstk)
 				akeys := func() any { if ((avals == nil) || (alLen(avals) == 0)) { return nil }; return mapKeys(avals) }()
 				kres := xaAirVKillArenaAbove(akeys, avals, killed, hAd)
 				return alCons([]any{[]any{[]any{hid, nil, true}}, alHead(kres), alTail(kres)}, handlerOuts)
@@ -10073,7 +10084,7 @@ func xaAirVArenaDfLoop(wl any, inWl any, blocks any, blkidx any, rstackM any, ai
 					(!(nth(1, cf) == nil)) &&
 					alEqual(alStr(xaAirTermOp(term)), "h.catch-ret")) {
 					hid := nth(1, cf)
-					hAd := xaAirVStackArenaDepth(orstk, 0)
+					hAd := xaAirVStackCatchArenaDepth(orstk)
 					akeys := func() any { if ((aout == nil) || (alLen(aout) == 0)) { return nil }; return mapKeys(aout) }()
 					kres := xaAirVKillArenaAbove(akeys, aout, kout, hAd)
 					return alCons([]any{[]any{[]any{hid, nil, true}}, alHead(kres), alTail(kres)}, houts0)

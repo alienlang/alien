@@ -175,8 +175,8 @@
          (u-bf16 (car (mp/grad-scaler-unscale-grads sc (list g-bf16))))
          (vals-f16 (ten/tensor-to-list u-f16))
          (vals-bf16 (ten/tensor-to-list u-bf16)))
-    (assert-eq "f16 unscale preserves dtype" 'f16 (ten/tensor-dtype u-f16))
-    (assert-eq "bf16 unscale preserves dtype" 'bf16 (ten/tensor-dtype u-bf16))
+    (assert-eq "f16 unscale returns f32 without half downcast" 'f32 (ten/tensor-dtype u-f16))
+    (assert-eq "bf16 unscale returns f32 without half downcast" 'f32 (ten/tensor-dtype u-bf16))
     ;; Before fix, 1e-7 rounded to f16 subnormal 1.192e-7 gave 0.001953 (19.2% error!) vs 0.0016384
     (allclose-loop "f16 unscale @ 1e7 exact nearest f16" '(0.0016384 0.0032768) vals-f16 5.0e-6 0)
     (allclose-loop "bf16 unscale @ 1e7 accurate" '(0.0016384 0.0032768) vals-bf16 3.0e-5 0))

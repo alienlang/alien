@@ -7,7 +7,7 @@
 ;;; (with-donated-pytree ...) defmacro.
 
 (module exp.ml.pytree_uniq
-  (import exp.str :as s)
+  (import exp.ml.pytree_keys :as keys)
   (import exp.ml.tensor :as ten)
   (export PyTreeDef make-pytreedef pytreedef-p
           pytreedef-tag pytreedef-aux pytreedef-children pytreedef-leaf-count
@@ -66,43 +66,22 @@
       seg
       (cat prefix (cat "/" seg))))
 
-  ;; Populates type-prefixed stringified keys and a lookup map back to original map keys.
-  (def- build-key-lookup ((ks (list any)) (str-ks (list str)) (lookup any)) -> (pair (list str) any)
-    (if (null ks)
-      (cons str-ks lookup)
-      (let* ((k (car ks))
-             (ks-str (cond
-                       ((stringp k) (cat "S:" k))
-                       ((symbolp k) (cat "Y:" (str k)))
-                       ((numberp k) (cat "I:" (str k)))
-                       (t (cat "O:" (format-sexp k))))))
-        (build-key-lookup (cdr ks) (cons ks-str str-ks) (put lookup ks-str k)))))
-
-  ;; Returns (cons sorted-str-keys lookup-map) for deterministic map traversal.
-  (def- sorted-map-keys ((m any)) -> (pair (list str) any)
-    (let* ((raw-ks (map-keys m))
-           (pair-res (build-key-lookup raw-ks '() (map)))
-           (str-ks (s/sort-strings (car pair-res)))
-           (lookup (cdr pair-res)))
-      (cons str-ks lookup)))
-
   ;; ---------------------------------------------------------------------------
   ;; Nested PyTree flatten and unflatten
   ;; ---------------------------------------------------------------------------
 
   ;; Flattens map entries in sorted key order, returning (list orig-keys child-defs rev-acc leaf-count).
-  (def- flatten-map-loop ((m any) (ks (list str)) (lookup any) (path str)
+  (def- flatten-map-loop ((m any) (entries (list (pair str any))) (path str)
                           (orig-ks (list any)) (cdefs (list PyTreeDef))
                           (acc (list (pair str ten/Tensor))) (cnt i64)) -> (list any)
-    (if (null ks)
+    (if (null entries)
       (list (reverse orig-ks) (reverse cdefs) acc cnt)
-      (let* ((kstr (car ks))
-             (orig-k (get lookup kstr))
-             (seg (cat "m" (cat (str (len kstr)) (cat ":" kstr))))
-             (sub (flatten-node (get m orig-k) (join-path path seg) acc))
+      (let* ((entry (car entries))
+             (orig-k (cdr entry))
+             (sub (flatten-node (get m orig-k) (join-path path (car entry)) acc))
              (cdef (car sub))
              (acc1 (cdr sub)))
-        (flatten-map-loop m (cdr ks) lookup path
+        (flatten-map-loop m (cdr entries) path
                           (cons orig-k orig-ks)
                           (cons cdef cdefs)
                           acc1
@@ -145,8 +124,7 @@
       ((null x)
        (cons (make-pytreedef 'null nil nil 0) acc))
       ((mapp x)
-       (let* ((sk (sorted-map-keys x))
-              (res (flatten-map-loop x (car sk) (cdr sk) path nil nil acc 0)))
+       (let ((res (flatten-map-loop x (keys/pytree-map-entries x) path nil nil acc 0)))
          (cons (make-pytreedef 'map (nth 0 res) (nth 1 res) (nth 3 res))
                (nth 2 res))))
       ((vecp x)
@@ -187,14 +165,16 @@
 
   ;; Unflattens map children in sorted key order, returning (ok (cons map remaining-leaves)).
   (def- unflatten-map-loop ((ks (list any)) (cdefs (list PyTreeDef)) (leaves (list any)) (acc any)) -> (pair sym any)
-    (if (null ks)
-      (mk-ok (cons acc leaves))
-      (let ((r (unflatten-node (car cdefs) leaves)))
-        (if (not (eq (car r) 'ok))
-          r
-          (let* ((val (car (cdr r)))
-                 (rest (cdr (cdr r))))
-            (unflatten-map-loop (cdr ks) (cdr cdefs) rest (put acc (car ks) val)))))))
+    (cond
+      ((and (null ks) (null cdefs)) (mk-ok (cons acc leaves)))
+      ((or (null ks) (null cdefs)) (cons 'err "pytree-unflatten: map key/child count mismatch"))
+      (t
+       (let ((r (unflatten-node (car cdefs) leaves)))
+         (if (not (eq (car r) 'ok))
+           r
+           (let* ((val (car (cdr r)))
+                  (rest (cdr (cdr r))))
+             (unflatten-map-loop (cdr ks) (cdr cdefs) rest (put acc (car ks) val))))))))
 
   ;; Unflattens sequential children (list or vec), returning (ok (cons rev-elems remaining-leaves)).
   (def- unflatten-seq-loop ((cdefs (list PyTreeDef)) (leaves (list any)) (acc (list any))) -> (pair sym any)
@@ -220,23 +200,29 @@
         ((eq tag 'const)
          (mk-ok (cons (pytreedef-aux td) leaves)))
         ((eq tag 'map)
-         (unflatten-map-loop (pytreedef-aux td) (pytreedef-children td) leaves (map)))
-        ((eq tag 'list)
-         (unflatten-seq-loop (pytreedef-children td) leaves nil))
-        ((eq tag 'vec)
-         (let ((r (unflatten-seq-loop (pytreedef-children td) leaves nil)))
-           (if (not (eq (car r) 'ok))
-             r
-             (mk-ok (cons (apply vec (car (cdr r))) (cdr (cdr r)))))))
+         (let ((keys (pytreedef-aux td)))
+           (if (proper-list-p keys)
+             (unflatten-map-loop keys (pytreedef-children td) leaves (map))
+             (cons 'err "pytree-unflatten: map keys must be a list"))))
+        ((or (eq tag 'list) (eq tag 'vec))
+         (let ((children (pytreedef-children td)))
+           (if (not (equal (pytreedef-aux td) (length children)))
+             (cons 'err "pytree-unflatten: sequence size/child count mismatch")
+             (let ((r (unflatten-seq-loop children leaves nil)))
+               (if (and (eq tag 'vec) (eq (car r) 'ok))
+                 (mk-ok (cons (apply vec (car (cdr r))) (cdr (cdr r))))
+                 r)))))
         ((eq tag 'pair)
-         (let* ((cs (pytreedef-children td))
-                (r0 (unflatten-node (nth 0 cs) leaves)))
-           (if (not (eq (car r0) 'ok))
-             r0
-             (let ((r1 (unflatten-node (nth 1 cs) (cdr (cdr r0)))))
-               (if (not (eq (car r1) 'ok))
-                 r1
-                 (mk-ok (cons (cons (car (cdr r0)) (car (cdr r1))) (cdr (cdr r1)))))))))
+         (let ((cs (pytreedef-children td)))
+           (if (not (fx= (length cs) 2))
+             (cons 'err "pytree-unflatten: pair requires exactly two children")
+             (let ((r0 (unflatten-node (car cs) leaves)))
+               (if (not (eq (car r0) 'ok))
+                 r0
+                 (let ((r1 (unflatten-node (cadr cs) (cdr (cdr r0)))))
+                   (if (not (eq (car r1) 'ok))
+                     r1
+                     (mk-ok (cons (cons (car (cdr r0)) (car (cdr r1))) (cdr (cdr r1)))))))))))
         (t (cons 'err (cat "pytree-unflatten: unknown treedef tag: " (str tag)))))))
 
   ;; Reconstructs a nested PyTree from a PyTreeDef and flat leaf list, returning (ok . tree) or (err . msg).
@@ -441,29 +427,43 @@
           ((and (pairp p) (symbolp (car p))) (pu-lambda-params (cdr ps) (cons (car p) acc)))
           (t (pu-lambda-params (cdr ps) acc))))))
 
+  ;; Returns the variable a let binding introduces, bare (x init) or typed ((x T) init), or nil if malformed.
+  (def- pu-binding-name (b)
+    (cond
+      ((not (and (pairp b) (pairp (cdr b)))) nil)
+      ((symbolp (car b)) (car b))
+      ((and (pairp (car b)) (symbolp (car (car b)))) (car (car b)))
+      (t nil)))
+
   ;; Walks parallel let bindings, checking init forms under outer bound set and collecting new names.
+  ;; A binding of unknown shape is scanned whole, so a donated symbol inside it still counts as a use.
   (def- pu-find-let-inits (bnds target bound acc-names)
     (if (null bnds)
       (cons nil acc-names)
-      (let ((b (car bnds)))
-        (if (and (pairp b) (pairp (cdr b)) (symbolp (car b)))
-          (let ((hit (pu-expr-uses-sym (cadr b) target bound)))
-            (if hit
-              (cons hit acc-names)
-              (pu-find-let-inits (cdr bnds) target bound (cons (car b) acc-names))))
-          (pu-find-let-inits (cdr bnds) target bound acc-names)))))
+      (let* ((b (car bnds))
+             (name (pu-binding-name b)))
+        (cond
+          ((not (null name))
+           (if (pu-expr-uses-sym (cadr b) target bound)
+             (cons t acc-names)
+             (pu-find-let-inits (cdr bnds) target bound (cons name acc-names))))
+          ((pu-expr-uses-sym b target bound) (cons t acc-names))
+          (t (pu-find-let-inits (cdr bnds) target bound acc-names))))))
 
   ;; Walks sequential let* bindings, extending bound set as each binding is introduced.
+  ;; A binding of unknown shape is scanned whole, so a donated symbol inside it still counts as a use.
   (def- pu-find-let*-inits (bnds target bound)
     (if (null bnds)
       (cons nil bound)
-      (let ((b (car bnds)))
-        (if (and (pairp b) (pairp (cdr b)) (symbolp (car b)))
-          (let ((hit (pu-expr-uses-sym (cadr b) target bound)))
-            (if hit
-              (cons hit bound)
-              (pu-find-let*-inits (cdr bnds) target (cons (car b) bound))))
-          (pu-find-let*-inits (cdr bnds) target bound)))))
+      (let* ((b (car bnds))
+             (name (pu-binding-name b)))
+        (cond
+          ((not (null name))
+           (if (pu-expr-uses-sym (cadr b) target bound)
+             (cons t bound)
+             (pu-find-let*-inits (cdr bnds) target (cons name bound))))
+          ((pu-expr-uses-sym b target bound) (cons t bound))
+          (t (pu-find-let*-inits (cdr bnds) target bound))))))
 
   ;; Checks a list of AST forms for any free reference to target not shadowed by bound.
   (def- pu-forms-use-sym (forms target bound)
