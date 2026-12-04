@@ -8553,6 +8553,30 @@ func xaireHostLoadShortcut(op string, mty any, base any, off any, dgen XaaeGenSe
 			} else {
 				return nil, nil
 			}
+		} else if (i64Vecp(dv) && (off == 3)) {
+			return true, xaireMkI64(alLen(dv))
+		} else if (i64Vecp(dv) && alEqual(mty, "i64") && (off >= 11) && (alMod((off - 11), 8) == 0)) {
+			idx := alDiv((off - 11), 8)
+			if ((idx >= 0) && (idx < alLen(dv))) {
+				return true, xaireMkI64(alVecRef(dv, idx))
+			} else {
+				return nil, nil
+			}
+		} else if (f64Vecp(dv) && (off == 3)) {
+			return true, xaireMkI64(alLen(dv))
+		} else if (f64Vecp(dv) && alEqual(mty, "f64") && (off >= 11) && (alMod((off - 11), 8) == 0)) {
+			idx := alDiv((off - 11), 8)
+			if ((idx >= 0) && (idx < alLen(dv))) {
+				return true, xaireMkF64(alVecRef(dv, idx))
+			} else {
+				return nil, nil
+			}
+		} else if (f32Vecp(dv) && (off == 3)) {
+			return true, xaireMkI64(alLen(dv))
+		} else if (i32Vecp(dv) && (off == 3)) {
+			return true, xaireMkI64(alLen(dv))
+		} else if (u8Vecp(dv) && (off == 3)) {
+			return true, xaireMkI64(alLen(dv))
 		} else if (stringp(dv) && (off == 6)) {
 			return true, xaireMkI64(alLen(dv))
 		} else if (stringp(dv) && alEqual(mty, "i8") && (off >= 14)) {
@@ -8616,6 +8640,20 @@ func xaireHostLoadxShortcut(base any, idx any, scale any, disp any, mty any, dge
 		(idx >= 0) &&
 		(idx < alLen(dv))) {
 		return alValues(true, alVecRef(dv, idx))
+	} else if (i64Vecp(dv) &&
+		alEqual(mty, "i64") &&
+		(scale == 8) &&
+		(disp == 11) &&
+		(idx >= 0) &&
+		(idx < alLen(dv))) {
+		return alValues(true, xaireMkI64(alVecRef(dv, idx)))
+	} else if (f64Vecp(dv) &&
+		alEqual(mty, "f64") &&
+		(scale == 8) &&
+		(disp == 11) &&
+		(idx >= 0) &&
+		(idx < alLen(dv))) {
+		return alValues(true, xaireMkF64(alVecRef(dv, idx)))
 	} else if (stringp(dv) &&
 		alEqual(mty, "i8") &&
 		(scale == 1) &&
