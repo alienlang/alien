@@ -585,9 +585,43 @@
            (_fr (free-tensors! sess outs)))
       (bench-unfused-loop! sess fn inputs (fx- n 1)))))
 
+;; Repeats a byte pattern with logarithmically many concatenations and no boxed tensor intermediates.
+(def- repeat-fixture-bytes ((chunk str) (n i64) (out str)) -> str
+  (cond
+    ((fx= n 0) out)
+    ((fx= n 1) (cat out chunk))
+    (t (repeat-fixture-bytes (cat chunk chunk) (fxshr n 1)
+         (if (fx= (fxand n 1) 0) out (cat out chunk))))))
+
+;; Encodes one period in the same little-endian format as ordinary f32 uploads.
+(def- encode-fixture-period ((samples (list f64)) (acc (list str))) -> str
+  (if (null samples)
+    (string-join (reverse acc) "")
+    (encode-fixture-period (cdr samples) (cons (bytes-u32 (bc/f32-to-bits (car samples))) acc))))
+
+;; Uploads the same 19-element periodic fixture as make-det-f32 without materializing a large pure tensor.
+(def- upload-det-f32! ((sess rt/RtSession) (shape (list i64)) (scale f64) (offset f64))
+  -> ten/Tensor (!io !fs !net !try)
+  (let* ((n (shx/shape-numel shape))
+         (samples (make-det-vals-loop 19 0 scale offset nil))
+         (period (encode-fixture-period samples nil))
+         (raw (cat (repeat-fixture-bytes period (fx/ n 19) "")
+                   (sub period 0 (fx* 4 (fxmod n 19)))))
+         (handle (assert-ok "upload pointwise benchmark fixture" (rt/rt-upload-bytes sess 'f32 n raw))))
+    (ten/tensor-from-rt-handle handle 'f32 shape)))
+
 ;; Runs Gate 3: 10+ op pointwise chain on (256, 256) with launch-count and speedup gates.
 (def test-gate3-speedup! (sess) (!io !fs !fs-ro !net !try !dyn)
   (print "[Gate 3] Measuring launch-count reduction and wall-time speedup...")
+  (let* ((fixture (upload-det-f32! sess '(22) 0.1 0.05))
+         (handle (ten/tensor-rt-handle fixture))
+         (ref (f32-vec-from-list (make-det-vals-loop 22 0 0.1 0.05 nil)))
+         (ref-handle (assert-ok "upload reference fixture" (rt/rt-upload-f32 sess ref))))
+    (assert-eq "periodic fixture matches elementwise upload bytes"
+      (assert-ok "download reference fixture" (rt/rt-download-bytes sess ref-handle))
+      (assert-ok "download periodic fixture" (rt/rt-download-bytes sess handle)))
+    (assert-ok "free reference fixture" (rt/rt-free sess ref-handle))
+    (assert-ok "free periodic fixture" (rt/rt-free sess handle)))
   (let* ((chain-fn (lambda (ins)
                      (let* ((x (nth 0 ins))
                             (y (nth 1 ins))
@@ -612,10 +646,10 @@
          (plan (frt/compiled-graph-plan cg))
          (unfused-ops (fu/fusedplan-unfused-ops plan))
          (fused-launches (fu/fusedplan-fused-launches plan))
-         ;; Upload inputs once so we benchmark pure compute + dispatch, not host upload.
-         (tx (assert-ok "upload x" (xrt/ml-upload-tensor! sess (make-det-f32 '(256 256) 0.1 0.05))))
-         (ty (assert-ok "upload y" (xrt/ml-upload-tensor! sess (make-det-f32 '(256 256) 0.1 -0.05))))
-         (tb (assert-ok "upload b" (xrt/ml-upload-tensor! sess (make-det-f32 '(256) 0.05 0.0))))
+         ;; Upload the unchanged inputs outside the timed region without a large boxed tensor at GC64K.
+         (tx (upload-det-f32! sess '(256 256) 0.1 0.05))
+         (ty (upload-det-f32! sess '(256 256) 0.1 -0.05))
+         (tb (upload-det-f32! sess '(256) 0.05 0.0))
          (ins (list tx ty tb))
          ;; Warmup (3 runs each)
          (_wu1 (bench-unfused-loop! sess chain-fn ins 3))
