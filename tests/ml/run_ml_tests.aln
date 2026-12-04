@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/exp/ml/ suites
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|cuda] (default: all)
-;;;   m0..m6  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K, air-m4b)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|cuda] (default: all)
+;;;   m0..m7  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K, air-m4b)
 ;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu)
 
 (import exp.str :as s)
@@ -417,6 +417,98 @@
                  tally))))
     (run-modes repo-dir alien "m6_cuda_cert_test" "tests/ml/m6_cuda_cert_test.aln" nil "M6_ALL_TESTS_PASSED" (ml-modes) t1)))
 
+;; Build a pure --caps none probe source importing all 7 pure M7/Track 3 modules.
+(def m7-pure-probe-src () -> str
+  (cat "(import exp.ml.tensor :as ten)\n"
+       "(import exp.ml.gpu_fe :as fe)\n"
+       "(import exp.ml.gpu_verify :as gv)\n"
+       "(import exp.ml.mixed_precision :as mp)\n"
+       "(import exp.ml.bpe :as bpe)\n"
+       "(import exp.ml.lora :as lora)\n"
+       "(import exp.ml.flash_attn :as fa)\n"
+       "(import exp.ml.defkernel :as dk)\n"
+       "(import exp.ml.air_ptx :as ap)\n"
+       "(import exp.ml.pytree_uniq :as pu)\n\n"
+       ";; Minimal defkernel smoke probe for pure --caps none compilation.\n"
+       "(dk/defkernel probe-dk-noop\n"
+       "  ((x (slice f32 global mut))\n"
+       "   (n i64))\n"
+       "  (:block (32 1 1))\n"
+       "  (let ((i i64 (cast i64 (tid-x))))\n"
+       "    (if (< i n)\n"
+       "      (put! x i 0.0))))\n\n"
+       ";; Smoke-test pure --caps none compilation of all 7 pure M7/Track 3 modules.\n"
+       "(def main () -> str\n"
+       "  (let* ((pol (mp/make-bf16-policy))\n"
+       "         (sc (mp/grad-scaler-init 64.0))\n"
+       "         (tok (bpe/bpe-train \"ab ab ab\" 2))\n"
+       "         (bpe-ok (equal (bpe/bpe-decode tok (bpe/bpe-encode tok \"ab\")) \"ab\"))\n"
+       "         (lcfg (lora/make-loraconfig 4 8.0 (list \"attn.c_attn.weight\")))\n"
+       "         (lora-ok (lora/lora-target-key-p \"attn.c_attn.weight\" lcfg))\n"
+       "         (fk (fe/parse-kernel (fa/flash-attn-fwd-kernel 4 4 8 nil)))\n"
+       "         (fv (if (eq (car fk) 'ok) (gv/verify-kernel (cdr fk)) fk))\n"
+       "         (dkv (gv/verify-kernel (probe-dk-noop)))\n"
+       "         (apr (ap/air-routine->ptx '(routine probe_id ((n i64) (x (slice f32 mut)))\n"
+       "                                      (par-for (i 0 n) (put! x i (at x i))))\n"
+       "                                   32 'sm_80))\n"
+       "         (t1 (ten/tensor-from-f32-list '(2) '(1.0 2.0)))\n"
+       "         (fl (pu/pytree-flatten (list t1)))\n"
+       "         (rb (pu/pytree-unflatten (cdr fl) (car fl))))\n"
+       "    (if (and (eq (mp/autocastpolicy-compute-dtype pol) 'bf16)\n"
+       "             (f64= (mp/gradscaler-scale sc) 64.0)\n"
+       "             bpe-ok\n"
+       "             lora-ok\n"
+       "             (eq (car fv) 'ok)\n"
+       "             (eq (car dkv) 'ok)\n"
+       "             (eq (car apr) 'ok)\n"
+       "             (eq (car rb) 'ok))\n"
+       "      \"M7_PURE_CAPS_NONE_OK\"\n"
+       "      (error \"m7 pure probe failed\"))))\n"))
+
+;; Run the M7 suite: --caps none purity check on all 7 pure M7/Track 3 modules plus all 4 M7 tests across all modes.
+(def run-m7 (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
+  (let* ((probe-path (sh/path-join tmp-dir "m7_pure_probe.aln"))
+         (wr (sh/write-atomic probe-path (m7-pure-probe-src) 384)))
+    (->>
+      (if (not wr)
+        (progn
+          (print (cat "[FAIL] m7 pure probe write failed: " probe-path))
+          (tally-fail tally))
+        (run-marker-check repo-dir
+          "m7 pure --caps none (mixed_precision + bpe + lora + flash_attn + defkernel + air_ptx + pytree_uniq)"
+          (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
+          nil
+          "M7_PURE_CAPS_NONE_OK"
+          tally))
+      (run-modes repo-dir
+        alien
+        "m7_mixed_prec_test"
+        "tests/ml/m7_mixed_prec_test.aln"
+        nil
+        "M7_MIXED_PREC_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m7_flash_mma_test"
+        "tests/ml/m7_flash_mma_test.aln"
+        nil
+        "M7_FLASH_MMA_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "m7_track3_test"
+        "tests/ml/m7_track3_test.aln"
+        nil
+        "M7_TRACK3_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
+        "gpt2_lora_demo"
+        "examples/ml/gpt2_lora_demo.aln"
+        nil
+        "GPT2_LORA_DEMO_OK"
+        (ml-modes)))))
+
 ;; Compile and run m6_cuda_cert_test with --require-gpu for live NVIDIA GPU silicon certification.
 (def run-cuda (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
   (let* ((bin-path (sh/path-join tmp-dir "m6_cuda_cert_bin"))
@@ -465,10 +557,13 @@
            (t8 (if (or all-p (equal section "m4")) (run-m4 repo-dir alien tmp-dir t7) t7))
            (t9 (if (or all-p (equal section "m5"))
                  (run-modes repo-dir alien "m5_dist_test" "tests/ml/m5_dist_test.aln" nil "M5_ALL_TESTS_PASSED" (ml-modes) t8)
-                 t8)))
-      (if (or all-p (equal section "m6"))
-        (run-m6 repo-dir alien tmp-dir t9)
-        t9))))
+                 t8))
+           (t10 (if (or all-p (equal section "m6"))
+                  (run-m6 repo-dir alien tmp-dir t9)
+                  t9)))
+      (if (or all-p (equal section "m7"))
+        (run-m7 repo-dir alien tmp-dir t10)
+        t10))))
 
 ;; Entry point parsing CLI arguments, running selected ML suites, and returning exit status 0 iff zero failures.
 (def xa-cli-main () (!io !fs !fs-ro !exec !try)
@@ -477,12 +572,12 @@
     (cond
       ((or (equal section "-h") (equal section "--help"))
        (progn
-         (print "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|cuda]")
+         (print "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|cuda]")
          0))
       ((or (and (pairp args) (not (null (cdr args))))
-           (not (member section (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "cuda"))))
+           (not (member section (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "cuda"))))
        (progn
-         (print-err "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|cuda]")
+         (print-err "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|cuda]")
          2))
       (t
        (let ((repo-dir (resolve-repo-dir)))
