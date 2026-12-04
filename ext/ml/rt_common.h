@@ -42,6 +42,7 @@
 #define RT_POOL_MAX_THREADS 8
 #define RT_MAX_LINE_BYTES (4 * 1024 * 1024)
 #define RT_MAX_BLOB_READ_BYTES (256ULL * 1024ULL * 1024ULL)
+#define RT_MAX_SLOT_BYTES (16ULL * 1024ULL * 1024ULL * 1024ULL)
 
 typedef void (*RtPoolTaskFn)(void *ctx, int tid, int nthreads);
 

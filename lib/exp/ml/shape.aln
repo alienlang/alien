@@ -9,7 +9,13 @@
           shape-contiguous-strides shape-is-contiguous-p
           shape-has-zero-stride-p shape-broadcast shape-broadcast-strides
           shape-matmul shape-reduce shape-transpose shape-permute
-          shape-slice shape-reshape shape-expand)
+          shape-slice shape-reshape shape-expand
+          flat-offset-1d-safe flat-offset-2d-safe flat-offset-3d-safe
+          matmul-out-rows matmul-out-cols matmul-inner-match-p
+          flash-tile-count flash-tile-end flash-causal-valid-p
+          kv-cache-write-safe kv-cache-next-pos
+          shard-start shard-end shard-len shard-disjoint-p
+          shard-contiguous-p)
 
   ;; Validate and return a non-negative tensor dimension.
   (def dim-nonneg ((d i64 (>= d 0))) -> (i64 (>= result 0))
@@ -50,6 +56,133 @@
       (if (or (< off 0) (> off 1125899906842623))
         0
         off)))
+
+  ;; Compute a provably in-bounds 1D flat buffer offset given valid index, stride, and buffer length.
+  (def flat-offset-1d-safe ((i i64) (dim0 i64) (s0 i64) (buf-len i64)) -> i64
+    (requires (and (>= i 0) (< i dim0) (>= s0 0) (> buf-len 0)
+                   (>= (* i s0) 0) (< (* i s0) buf-len)))
+    (ensures (and (>= result 0) (< result buf-len)))
+    (* i s0))
+
+  ;; Compute a provably in-bounds 2D flat buffer offset given valid indices, strides, and buffer length.
+  (def flat-offset-2d-safe ((i i64) (j i64) (dim0 i64) (dim1 i64)
+                            (s0 i64) (s1 i64) (buf-len i64)) -> i64
+    (requires (and (>= i 0) (< i dim0) (>= j 0) (< j dim1)
+                   (>= s0 0) (>= s1 0) (> buf-len 0)
+                   (>= (* i s0) 0) (>= (* j s1) 0)
+                   (< (+ (* i s0) (* j s1)) buf-len)))
+    (ensures (and (>= result 0) (< result buf-len)))
+    (+ (* i s0) (* j s1)))
+
+  ;; Compute a provably in-bounds 3D flat buffer offset given valid indices, strides, and buffer length.
+  (def flat-offset-3d-safe ((i i64) (j i64) (k i64)
+                            (dim0 i64) (dim1 i64) (dim2 i64)
+                            (s0 i64) (s1 i64) (s2 i64) (buf-len i64)) -> i64
+    (requires (and (>= i 0) (< i dim0) (>= j 0) (< j dim1) (>= k 0) (< k dim2)
+                   (>= s0 0) (>= s1 0) (>= s2 0) (> buf-len 0)
+                   (>= (* i s0) 0) (>= (* j s1) 0) (>= (* k s2) 0)
+                   (< (+ (+ (* i s0) (* j s1)) (* k s2)) buf-len)))
+    (ensures (and (>= result 0) (< result buf-len)))
+    (+ (+ (* i s0) (* j s1)) (* k s2)))
+
+  ;; Return the validated non-negative output row count M for an (M, K) x (K, N) matmul.
+  (def matmul-out-rows ((m i64) (k-a i64) (k-b i64) (n i64)) -> i64
+    (requires (and (>= m 0) (>= k-a 0) (>= k-b 0) (>= n 0) (= k-a k-b)))
+    (ensures (and (>= result 0) (= result m)))
+    m)
+
+  ;; Return the validated non-negative output column count N for an (M, K) x (K, N) matmul.
+  (def matmul-out-cols ((m i64) (k-a i64) (k-b i64) (n i64)) -> i64
+    (requires (and (>= m 0) (>= k-a 0) (>= k-b 0) (>= n 0) (= k-a k-b)))
+    (ensures (and (>= result 0) (= result n)))
+    n)
+
+  ;; Check whether two non-negative inner matmul dimensions agree, returning 1 iff k-a == k-b.
+  (def matmul-inner-match-p ((k-a i64) (k-b i64)) -> i64
+    (requires (and (>= k-a 0) (>= k-b 0)))
+    (ensures (and (>= result 0) (<= result 1)
+                  (or (= result 0) (= k-a k-b))
+                  (or (= result 1) (not (= k-a k-b)))))
+    (if (= k-a k-b) 1 0))
+
+  ;; Compute the non-negative FlashAttention-2 tile count ceil(seq-len / tile-size) for tile-size >= 1.
+  (def flash-tile-count ((seq-len i64) (tile-size i64)) -> i64
+    (requires (and (>= seq-len 0) (>= tile-size 1) (<= seq-len 1125899906842623) (<= tile-size 1125899906842623)))
+    (ensures (>= result 0))
+    (if (= seq-len 0)
+      0
+      (let ((q (/ (+ seq-len (- tile-size 1)) tile-size)))
+        (if (< q 0) 0 q))))
+
+  ;; Compute the clamped FlashAttention-2 tile end index in [tile-start, seq-len].
+  (def flash-tile-end ((tile-start i64) (tile-size i64) (seq-len i64)) -> i64
+    (requires (and (>= tile-start 0) (>= tile-size 1) (>= seq-len 0) (<= tile-start seq-len)))
+    (ensures (and (>= result tile-start) (<= result seq-len) (<= (- result tile-start) tile-size)))
+    (let ((cand (+ tile-start tile-size)))
+      (if (> cand seq-len) seq-len cand)))
+
+  ;; Verify FlashAttention-2 causal attention index validity: 0 <= kv-pos <= q-pos < seq-len.
+  (def flash-causal-valid-p ((q-pos i64) (kv-pos i64) (seq-len i64)) -> i64
+    (requires (>= seq-len 0))
+    (ensures (and (>= result 0) (<= result 1)
+                  (or (= result 0)
+                      (and (>= kv-pos 0) (<= kv-pos q-pos) (< q-pos seq-len)))))
+    (if (and (>= kv-pos 0) (<= kv-pos q-pos) (< q-pos seq-len))
+      1
+      0))
+
+  ;; Prove KV-cache write bounds pos + seq <= max-seq and return non-negative remaining capacity.
+  (def kv-cache-write-safe ((pos i64) (seq i64) (max-seq i64)) -> i64
+    (requires (and (>= pos 0) (>= seq 0) (<= (+ pos seq) max-seq)))
+    (ensures (and (= result (- max-seq (+ pos seq)))
+                  (>= result 0)
+                  (<= result max-seq)
+                  (<= (+ pos seq) max-seq)))
+    (- max-seq (+ pos seq)))
+
+  ;; Compute the next KV-cache write cursor pos + seq within [pos, max-seq] with non-negative slack.
+  (def kv-cache-next-pos ((pos i64) (seq i64) (max-seq i64)) -> i64
+    (requires (and (>= pos 0) (>= seq 0) (<= (+ pos seq) max-seq)))
+    (ensures (and (= result (+ pos seq)) (>= result pos) (<= result max-seq) (>= (- max-seq result) 0)))
+    (+ pos seq))
+
+  ;; Compute the start offset of shard rank within [0, total] for ZeRO-1/FSDP/1D-TP partitioning.
+  (def shard-start ((rank i64) (chunk i64) (total i64)) -> i64
+    (requires (and (>= rank 0) (>= chunk 0) (>= total 0) (>= (* rank chunk) 0)))
+    (ensures (and (>= result 0) (<= result total)))
+    (let ((s (* rank chunk)))
+      (if (> s total) total s)))
+
+  ;; Compute the exclusive end offset of shard rank within [shard-start, total].
+  (def shard-end ((rank i64) (chunk i64) (total i64)) -> i64
+    (requires (and (>= rank 0) (>= chunk 0) (>= total 0)
+                   (>= (* rank chunk) 0)
+                   (>= (+ (* rank chunk) chunk) 0)))
+    (ensures (and (>= result 0) (<= result total)))
+    (let ((e (+ (* rank chunk) chunk)))
+      (if (> e total) total e)))
+
+  ;; Compute the non-negative length end - start of a validated shard interval [start, end) <= total.
+  (def shard-len ((start i64) (end i64) (total i64)) -> i64
+    (requires (and (>= start 0) (<= start end) (<= end total)))
+    (ensures (and (>= result 0) (<= result total) (= (+ start result) end)))
+    (- end start))
+
+  ;; Verify that two valid shard intervals [s0, e0) and [s1, e1) are pairwise disjoint.
+  (def shard-disjoint-p ((s0 i64) (e0 i64) (s1 i64) (e1 i64)) -> i64
+    (requires (and (>= s0 0) (<= s0 e0) (>= s1 0) (<= s1 e1)))
+    (ensures (and (>= result 0) (<= result 1)
+                  (or (= result 0) (or (<= e0 s1) (<= e1 s0)))))
+    (if (or (<= e0 s1) (<= e1 s0)) 1 0))
+
+  ;; Verify that adjacent shards [s0, e0) and [s1, e1) are disjoint, contiguous (e0 == s1), and inside [0, total].
+  (def shard-contiguous-p ((s0 i64) (e0 i64) (s1 i64) (e1 i64) (total i64)) -> i64
+    (requires (and (>= s0 0) (<= s0 e0) (>= s1 0) (<= s1 e1) (>= total 0)))
+    (ensures (and (>= result 0) (<= result 1)
+                  (or (= result 0)
+                      (and (= e0 s1) (<= e1 total)
+                           (= (+ (- e0 s0) (- e1 s1)) (- e1 s0))))))
+    (if (and (= e0 s1) (<= e1 total)) 1 0))
 
   ;; Reverse a list of integers using an accumulator.
   (def- rev-ints ((xs (list i64)) (acc (list i64))) -> (list i64)
