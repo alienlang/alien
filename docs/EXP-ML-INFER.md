@@ -18,7 +18,7 @@ Modern LLM serving is fragmented across five incompatible runtimes: a Python con
    - **Zero-Serialization Shared-Slot Live Train <-> Serve**: Trainer (`autograd`/`optim`/`lora`) and inference engine (`infer_engine`) share immutable, root-epoch-pinned runtime tensor handles (`SlotId`) inside `RtSession` via generation-stamped `WeightSnapshot` and `AdapterSnapshot` descriptors -- avoiding `.safetensors` serialization, disk writes, and HTTP/NCCL weight-sync stalls while guaranteeing zero use-after-free and zero mid-stream weight tearing.
    - **Multi-Tenant Zero-Copy LoRA Hot-Swapping**: Serve concurrent requests with distinct `(adapter_id, adapter_version)` overlays on one shared base model and atomically publish newly trained LoRA or full weights with deferred retirement once active requests drain.
    - **Closed-Loop Online RLVR / GRPO in One Process**: A single binary prefill-evaluates each prompt once, forks its KV state across all $G$ completions via first-class `pager-fork-seq` (sharing partial tail blocks copy-on-write), grades completions inside a bounded `--caps none` deterministic verifier, computes GRPO group-relative advantages + Schulman `k3` KL against the frozen base policy (`adapter = nil`, zero duplicate weights), updates FP32 LoRA parameters via `autograd` + `optim`, and publishes the updated adapter directly into the live engine.
-   - **Formal Verifiability Across Serving (`0 sorry` Lean 4 + `--verify-native` + Translation Validation)**: Mechanize 34 new Lean 4 `0 sorry` theorems across `verify_paged_kv.aln` (18 theorems: slot/physical/byte bounds, GQA mapping, CoW exclusivity, conservation, prefix-match remainder `>= 1`, fork/truncation deltas) and `verify_infer.aln` (16 theorems: Q8/Q4 byte-index & scale-group bounds, VNNI chunk overflow safety, speculative cursor conservation, grammar mask non-deadlock, top-k/top-p survival), integrated directly into `./tests/ml/run_ml_tests.aln verify` alongside C11 invariant checks, differential tests, and ASan/UBSan/TSan fuzzing.
+   - **Formal Verifiability Across Serving (`0 sorry` Lean 4 + `--verify-native` + Translation Validation)**: Mechanize 35 new Lean 4 `0 sorry` theorems across `verify_paged_kv.aln` (18 theorems: slot/physical/byte bounds, GQA mapping, CoW exclusivity, conservation, prefix-match remainder `>= 1`, fork/truncation deltas) and `verify_infer.aln` (17 theorems: Q8/Q4 byte-index & scale-group bounds, VNNI chunk overflow safety, speculative cursor conservation, grammar mask non-deadlock, top-k/top-p survival), integrated directly into `./tests/ml/run_ml_tests.aln verify` alongside C11 invariant checks, differential tests, and ASan/UBSan/TSan fuzzing.
 2. **Zero-Pain HuggingFace / PyTorch `.safetensors` Drop-In**:
    - Reuses already-landed `hf_gpt2.aln`, `hf_llama.aln`, `ckpt.aln`, and `bpe.aln` with an explicit weight-normalization layer (GPT-2 `Conv1D` `[in, out] -> [out, in]` transpose + fused `c_attn` split, tied `embed_tokens`/`lm_head` handling, `config.json` parsing via `exp.sjson` for `rope_theta`, `rms_norm_eps`, `bos_token_id`, plural `eos_token_ids`, and `bf16`/`f16` -> `f32` upcast). Zero Python and zero `pickle`.
 
@@ -75,9 +75,9 @@ Modern LLM serving is fragmented across five incompatible runtimes: a Python con
 |  - Leaf-Only LRU Radix |           |  - Bounded-Depth Cached JSON  |       |  - Draft Bonus Sync + Roll- |
 |  - pager-fork-seq CoW  |           |    PDA + Budget-Aware Close   |       |    back (KV + Grammar)      |
 +-----------+------------+           +-------------------------------+       +-----------------------------+
-            | 34 Lean 4 0-sorry theorems:
+            | 35 Lean 4 0-sorry theorems:
             |   lib/exp/ml/verify_paged_kv.aln (18)
-            |   lib/exp/ml/verify_infer.aln    (16)
+            |   lib/exp/ml/verify_infer.aln    (17)
             v
 +----------------------------------------------------------------------------------------------------------+
 | lib/exp/ml/quant.aln  +  lib/exp/ml/triton.aln (deftile Q4/Q8/Paged PTX) + ext/ml/rt_ops.h / alien_ml_rt |
@@ -251,9 +251,9 @@ Both are pure single-output compute verbs (compatible with `BATCH_RUN` / `BATCH_
    - `pager-free-seq` decrements `seq_refs` on all sequence blocks; non-radix blocks with `seq_refs == 0` return immediately to `free_list`, radix blocks remain warm evictable leaves.
    - `pager-invalidate-namespace` removes matching Radix nodes bottom-up (clearing `radix_ref`), immediately returning unreferenced (`seq_refs == 0`) blocks to `free_list` while keeping blocks still held by active sequences (`seq_refs > 0`) alive until those sequences finish; AND defensively marks any still-active matching sequence with `radix_eligible = nil` and `block_entry_ids = [-1, ...]` so no dangling `parent_id` can ever exist even if invoked before drain!
 7. **Runtime Invariant Checker (`pager-check-invariants(st)`)**:
-   - Verifies on concrete `KvPagerState`: (a) `free_list` has no duplicates and all IDs in `[0, num_blocks)`, (b) no free block has `seq_refs > 0` or `radix_ref == t`, (c) exact `seq_refs[p]` equals total occurrences across `seq_tables`, (d) exact `radix_ref[p]` matches `radix_by_id`, (e) exact `child_count` matches live children in `radix_by_id`, (f) `len(free_list) + unique_owned_blocks == num_blocks`, and (g) `len(seq.blocks) == ceil(seq.written_len / block_size)`. Asserted after EVERY operation in `m9_formal_infer_test.aln`!
+   - Verifies on concrete `KvPagerState`: (a) `free_list` has no duplicates and all IDs in `[0, num_blocks)`, (b) no free block has `seq_refs > 0` or `radix_ref == t`, (c) exact `seq_refs[p]` equals total occurrences across `seq_tables`, (d) exact `radix_ref[p]` matches `radix_by_id`, (e) exact `child_count` matches live children in `radix_by_id`, (f) `len(free_list) + unique_owned_blocks == num_blocks`, (g) `len(seq.blocks) == ceil(seq.written_len / block_size)`, and (h) every non-sentinel `block_entry_id` extends its predecessor (`parent_id` chain, no entry after a `-1`), shares the sequence namespace, and caches exactly that block's committed tokens (token history length `== written_len`), with every radix `entry_id` below `next_entry_id`. Asserted after EVERY operation in `m9_formal_infer_test.aln`!
 
-#### Concrete Mechanized Lean 4 `0 sorry` Theorem Inventory (34 New Theorems Total!)
+#### Concrete Mechanized Lean 4 `0 sorry` Theorem Inventory (35 New Theorems Total!)
 Both modules are standalone (`--caps none`, `0 !dyn`), verified by `./build/alien --verify-native` AND `./build/alien --verify` (repo Lean 4 toolchain, `0 sorry`):
 
 **Module 1: `lib/exp/ml/verify_paged_kv.aln` (18 theorems)**
@@ -276,7 +276,7 @@ Both modules are standalone (`--caps none`, `0 !dyn`), verified by `./build/alie
 17. `kv-truncate-blocks-monotone`: `0 <= new_len <= old_len, bsz > 0 => ceil_div(new_len, bsz) <= ceil_div(old_len, bsz)` and freed delta `>= 0`.
 18. `kv-fork-refcount-pos`: `src_refs >= 1 => after fork, src_refs + 1 >= 2` (forcing CoW on next partial-tail write!).
 
-**Module 2: `lib/exp/ml/verify_infer.aln` (16 theorems)**
+**Module 2: `lib/exp/ml/verify_infer.aln` (17 theorems: 16 contracts + 1 law)**
 1. `q8-packed-index-in-bounds`: `0 <= n < N, 0 <= k < K => n * K + k < N * K`.
 2. `q4-packed-byte-in-bounds`: `0 <= n < N, 0 <= k < K, K % 2 == 0 => n * (K / 2) + (k / 2) < N * (K / 2)`.
 3. `q4-group-index-in-bounds`: `0 <= n < N, 0 <= k < K, G > 0, K % G == 0 => n * (K / G) + (k / G) < N * (K / G)`.
@@ -289,10 +289,11 @@ Both modules are standalone (`--caps none`, `0 !dyn`), verified by `./build/alie
 10. `spec-kv-len-after-reject`: `N >= 0, 0 <= reject_idx < K => N + reject_idx + 1 <= N + K`.
 11. `spec-kv-len-after-all-accept`: `N >= 0, K >= 1 => N + K + 1 == (N + K) + 1` (target vs draft+1 sync length!).
 12. `spec-rollback-nonneg`: `0 <= reject_idx < K => (N + K + 1) - (N + reject_idx + 1) == K - reject_idx >= 1`.
-13. `grammar-nonempty-mask-progress`: `valid_count >= 1, vocab > 0 => selected_idx < vocab` (immediate non-deadlock progress).
+13. `grammar-nonempty-mask-progress`: `mask[fallback] == 1` (nonempty-mask witness) `=> selected_idx < vocab && mask[selected_idx] == 1` (immediate non-deadlock progress to a grammar-allowed token).
 14. `grammar-depth-bound-preserved`: `0 <= depth < max_depth => push_depth <= max_depth` and `depth > 0 => pop_depth >= 0`.
 15. `sampling-topk-effective-pos`: `vocab >= 1, top_k >= 0 => effective_k(vocab, top_k) >= 1 && effective_k <= vocab`.
 16. `sampling-topp-keeps-top1`: `vocab >= 1 => surviving_count >= 1` (top-p/min-p always retain at least the highest-probability valid token!).
+17. `q8-vnni-bias-chunk-step`: `raw_dot - 128 * w_sum == signed_dot => next_raw - 128 * next_w_sum == signed_dot + term` (one VNNI chunk accumulator step preserves the bias-correction identity).
 
 ---
 
@@ -464,7 +465,7 @@ Decoupled from `infer_engine.aln` via a pure step-callback interface `ModelStepp
 ## 5. Verification Gates & Measurable Acceptance Criteria
 
 1. **Formal Verification (`0 sorry`, `./tests/ml/run_ml_tests.aln verify`)**:
-   - `verify_paged_kv.aln` (18 theorems) + `verify_infer.aln` (16 theorems) both pass `--verify-native` AND real Lean 4 `--verify` with **0 sorry**.
+   - `verify_paged_kv.aln` (18 theorems) + `verify_infer.aln` (17 theorems) both pass `--verify-native` AND real Lean 4 `--verify` with **0 sorry**.
    - Full turnkey `./tests/ml/run_ml_tests.aln verify` emits valid JSON certificate with **7 pure modules (`>= 157` theorems, 0 sorry)**, `status: PASS`.
 2. **Runtime Quantization, PagedAttention & Sanitizer Hardening (`m9_quant_paged_test.aln`)**:
    - Zero compiler warnings (`gcc -Wall -Wextra -Werror` across `-O3 -march=native`, `-O2`, `-mavx2`, plus `clang.par` ASan/UBSan & TSan).

@@ -104,11 +104,12 @@
   ;; Generic list, arithmetic, and hash helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Compute exact integer ceiling division ceil(n / d) for n >= 0 and d >= 1.
+  ;; Compute exact integer ceiling division ceil(n / d) for n >= 0 and d >= 1 as floor plus remainder
+  ;; carry, so huge n or block sizes never wrap the 61-bit fixnum (n + d - 1 can overflow).
   (def- ceil-div ((n i64) (d i64)) -> i64
     (if (fx<= n 0)
       0
-      (fx/ (fx+ n (fx- d 1)) d)))
+      (fx+ (fx/ n d) (if (fx= (fxmod n d) 0) 0 1))))
 
   ;; Build ascending integer list [lo, hi) tail-recursively.
   (def- range-list-loop ((cur i64) (acc (list i64))) -> (list i64)
@@ -346,9 +347,17 @@
             (kvpagerstate-pending-writes st)
             (kvpagerstate-hash-override-key st))))))
 
+  ;; Return t iff xs holds at least n elements, walking at most n cells instead of the whole list.
+  (def- len-at-least-p ((xs (list i64)) (n i64)) -> bool
+    (cond
+      ((fx<= n 0) t)
+      ((null xs) nil)
+      (t (len-at-least-p (cdr xs) (fx- n 1)))))
+
   ;; Evict LRU leaves repeatedly until at least target-free blocks exist in free-list, or return nil on OOM.
+  ;; Uses a bounded length probe so each single-block allocation is O(1), not O(len(free-list)).
   (def- ensure-free-blocks ((st KvPagerState) (target-free i64) (pinned (map i64 bool))) -> (? KvPagerState)
-    (if (fx>= (length (kvpagerstate-free-list st)) target-free)
+    (if (len-at-least-p (kvpagerstate-free-list st) target-free)
       st
       (let ((st1 (evict-one-leaf st pinned)))
         (if (null st1)
@@ -701,9 +710,10 @@
            (cons 'err "negative num_new_tokens"))
           (t
            (let* ((seq (get (kvpagerstate-seq-tables st) seq-id))
-                  (wlen (seqkventry-written-len seq))
-                  (next-len (fx+ wlen num-new)))
-             (if (fx> (ceil-div next-len bsz) max-blks)
+                  (wlen (seqkventry-written-len seq)))
+             ;; Exact BigInt-promoting check (ceil((wlen + n) / bsz) > max <=> wlen + n > max * bsz):
+             ;; a wrapping fx+ let a near-2^60 num_new bypass the cap and scan the whole pool.
+             (if (> (+ wlen num-new) (* max-blks bsz))
                (cons 'err "write exceeds max_blocks_per_seq")
                (let ((sr (prepare-seq-tokens-loop st seq-id wlen num-new bsz
                                                   pinned rev-copies rev-slots)))
@@ -1166,7 +1176,7 @@
         (seqkventry-written-len seq))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Runtime invariant checker (verifies all 7 structural and conservation invariants)
+  ;; Runtime invariant checker (verifies all 8 structural, ancestry, and conservation invariants)
   ;; ---------------------------------------------------------------------------
 
   ;; Verify free-list entries are distinct, in [0, num-blocks), and have zero seq-refs and no radix-ref.
@@ -1213,7 +1223,28 @@
                (cons 'err (cat "inv(g): block_entry_id phys mismatch for eid " (str eid))))
               (t (check-seq-eids-loop (cdr eids) (cdr blks) rby))))))))
 
-  ;; Verify invariant (g) across all sequences and tally exact expected seq_refs counts.
+  ;; Verify invariant (h) on one sequence: each non-sentinel block_entry_id extends the previous entry
+  ;; (none may follow a -1), shares the sequence namespace, and caches exactly that block's committed tokens.
+  (def- check-seq-ancestry-loop ((eids (list i64)) (prev i64) (idx i64) (toks (list i64))
+                                 (ns CacheNamespace) (bsz i64) (rby (map i64 RadixEntry)) (sid i64)) -> (pair sym any)
+    (if (null eids)
+      (cons 'ok t)
+      (let ((eid (car eids))
+            (rest (drop-ints toks bsz)))
+        (if (fx= eid -1)
+          (check-seq-ancestry-loop (cdr eids) -2 (fx+ idx 1) rest ns bsz rby sid)
+          (let ((ent (get rby eid))
+                (want-parent (if (fx= idx 0) -1 prev)))
+            (cond
+              ((not (fx= (radixentry-parent-id ent) want-parent))
+               (cons 'err (cat "inv(h): broken radix ancestry at block " (str idx) " on seq " (str sid))))
+              ((not (equal (radixentry-ns ent) ns))
+               (cons 'err (cat "inv(h): radix namespace mismatch at block " (str idx) " on seq " (str sid))))
+              ((not (equal (radixentry-exact-tokens ent) (take-ints-loop toks bsz '())))
+               (cons 'err (cat "inv(h): radix tokens mismatch at block " (str idx) " on seq " (str sid))))
+              (t (check-seq-ancestry-loop (cdr eids) eid (fx+ idx 1) rest ns bsz rby sid))))))))
+
+  ;; Verify invariants (g) and (h) across all sequences and tally exact expected seq_refs counts.
   (def- check-seqs-loop ((sids (list i64)) (st KvPagerState) (acc-refs (map i64 i64))) -> (pair sym any)
     (if (null sids)
       (cons 'ok acc-refs)
@@ -1242,10 +1273,17 @@
            (let ((ec (check-seq-eids-loop eids blks (kvpagerstate-radix-by-id st))))
              (if (eq (car ec) 'err)
                ec
-               (let ((ar (accum-seq-blocks-loop blks num-blocks acc-refs)))
-                 (if (eq (car ar) 'err)
-                   ar
-                   (check-seqs-loop (cdr sids) st (cdr ar)))))))))))
+               (let* ((rev (get-or (kvpagerstate-seq-rev-tokens st) sid '()))
+                      (hc (if (not (fx= (length rev) wlen))
+                            (cons 'err (cat "inv(h): token history length != written_len on seq " (str sid)))
+                            (check-seq-ancestry-loop eids -1 0 (rev-ints rev) (seqkventry-ns seq) bsz
+                                                     (kvpagerstate-radix-by-id st) sid))))
+                 (if (eq (car hc) 'err)
+                   hc
+                   (let ((ar (accum-seq-blocks-loop blks num-blocks acc-refs)))
+                     (if (eq (car ar) 'err)
+                       ar
+                       (check-seqs-loop (cdr sids) st (cdr ar)))))))))))))
 
   ;; Verify two i64->i64 maps have identical key sets and positive values.
   (def- check-ref-map-eq-loop ((ks (list i64)) (actual (map i64 i64)) (expected (map i64 i64))) -> (pair sym any)
@@ -1278,6 +1316,8 @@
         (cond
           ((not (fx= (radixentry-entry-id ent) eid))
            (cons 'err (cat "inv(d): radix entry-id key mismatch: " (str eid))))
+          ((fx>= eid (kvpagerstate-next-entry-id st))
+           (cons 'err (cat "inv(d): radix entry-id not below next_entry_id: " (str eid))))
           ((or (fx< phys 0) (fx>= phys num-blocks))
            (cons 'err (cat "inv(d): radix phys block out of bounds: " (str phys))))
           ((has exp-rref phys)
@@ -1345,7 +1385,7 @@
       acc
       (add-keys-to-set (cdr ks) (put acc (car ks) t))))
 
-  ;; Check all 7 PagedKV and Radix invariants on st, returning ('ok . t) or ('err . diagnostic).
+  ;; Check all 8 PagedKV and Radix invariants (a)-(h) on st, returning ('ok . t) or ('err . diagnostic).
   (def pager-check-invariants ((st KvPagerState)) -> (pair sym any)
     (let* ((cfg (kvpagerstate-cfg st))
            (num-blocks (pagedkvconfig-num-blocks cfg))

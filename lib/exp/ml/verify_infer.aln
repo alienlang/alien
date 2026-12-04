@@ -129,13 +129,20 @@
 ;; Constrained JSON PDA progress/depth and sampling top-k / top-p survival
 ;; ---------------------------------------------------------------------------
 
-;; Scan grammar validity mask[0 .. rem) to select a valid token index in [0, vocab) with termination proof.
+;; Scan grammar validity mask[0 .. rem) for an allowed token, falling back to a known-allowed token (a
+;; nonempty-mask witness), and prove the selected index is in [0, vocab) AND allowed by the mask.
 (def grammar-nonempty-mask-progress ((mask i64-vec) (rem i64) (fallback i64)) -> i64
   (requires (and (>= (i64-vec-len mask) 1)
                  (>= rem 0) (<= rem (i64-vec-len mask))
-                 (>= fallback 0) (< fallback (i64-vec-len mask))))
+                 (>= fallback 0) (< fallback (i64-vec-len mask))
+                 (if (and (>= fallback 0) (< fallback (i64-vec-len mask)))
+                   (= (i64-vec-ref mask fallback) 1)
+                   nil)))
   (decreases rem)
-  (ensures (and (>= result 0) (< result (i64-vec-len mask))))
+  (ensures (and (>= result 0) (< result (i64-vec-len mask))
+                (if (and (>= result 0) (< result (i64-vec-len mask)))
+                  (= (i64-vec-ref mask result) 1)
+                  nil)))
   (if (<= rem 0)
     fallback
     (let ((idx (- rem 1)))

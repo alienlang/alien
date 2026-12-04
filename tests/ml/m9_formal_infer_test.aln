@@ -1,4 +1,4 @@
-;;; tests/ml/m9_formal_infer_test.aln -- M9 PagedKV, Radix cache, and 34+ Lean 4 0-sorry theorem verification suite
+;;; tests/ml/m9_formal_infer_test.aln -- M9 PagedKV, Radix cache, and 35 Lean 4 0-sorry theorem verification suite
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_formal_infer_test.aln --run main
 
@@ -66,21 +66,31 @@
       (assert-true (cat tag " copy dst not in src_set") (not (has srcs d)))
       (check-copy-ops-loop (cdr ops) bsz num-blocks srcs (put seen-dsts d t) tag))))
 
-;; Verify all WriteSlotOp descriptors are in bounds and have strictly unique flat keys phys*bsz + off.
+;; Verify all WriteSlotOp descriptors are in bounds and have strictly unique (phys, off) slot keys.
 (def- check-write-slots-loop ((slots (list kp/WriteSlotOp)) (bsz i64) (num-blocks i64)
-                              (seen (map i64 bool)) (tag str)) -> bool
+                              (seen (map str bool)) (tag str)) -> bool
   (if (null slots)
     t
     (let* ((sl (car slots))
            (p (kp/writeslotop-phys-blk sl))
            (off (kp/writeslotop-slot-off sl))
-           (flat (fx+ (fx* p bsz) off)))
+           (flat (cat (str p) ":" (str off))))
       (assert-true (cat tag " write phys in bounds") (and (fx>= p 0) (fx< p num-blocks)))
       (assert-true (cat tag " write slot_off in [0, bsz)") (and (fx>= off 0) (fx< off bsz)))
       (assert-true (cat tag " write flat slot unique") (not (has seen flat)))
       (check-write-slots-loop (cdr slots) bsz num-blocks (put seen flat t) tag))))
 
-;; Validate a KvApplyPlan against all KV_POOL_APPLY Phase-1 safety rules.
+;; Verify every write slot targets an exclusive block (seq_refs == 1, no radix_ref) in the prepared state,
+;; the CoW rule that keeps shared and Radix-cached KV blocks immutable (copies run before writes in Phase 2).
+(def- check-exclusive-writes-loop ((slots (list kp/WriteSlotOp)) (st kp/KvPagerState) (tag str)) -> bool
+  (if (null slots)
+    t
+    (let ((p (kp/writeslotop-phys-blk (car slots))))
+      (assert-eq (cat tag " write target seq_refs == 1") 1 (get-or (kp/kvpagerstate-seq-refs st) p 0))
+      (assert-true (cat tag " write target not radix-owned") (not (get-or (kp/kvpagerstate-radix-ref st) p nil)))
+      (check-exclusive-writes-loop (cdr slots) st tag))))
+
+;; Validate a KvApplyPlan against all KV_POOL_APPLY Phase-1 safety rules, including exclusive-writer CoW safety.
 (def check-apply-plan! ((tag str) (st kp/KvPagerState) (plan kp/KvApplyPlan)) -> bool
   (let* ((cfg (kp/kvpagerstate-cfg st))
          (num-blocks (kp/pagedkvconfig-num-blocks cfg))
@@ -89,7 +99,8 @@
          (wslots (kp/kvapplyplan-write-slots plan))
          (srcs (collect-copy-srcs cops (map))))
     (check-copy-ops-loop cops bsz num-blocks srcs (map) tag)
-    (check-write-slots-loop wslots bsz num-blocks (map) tag)))
+    (check-write-slots-loop wslots bsz num-blocks (map) tag)
+    (check-exclusive-writes-loop wslots st tag)))
 
 ;; Helper to prepare and commit a single sequence write while checking invariants and apply plan.
 (def write-and-commit-one! ((tag str) (st kp/KvPagerState) (seq-id i64) (toks (list i64))) -> kp/KvPagerState
@@ -99,6 +110,8 @@
          (plan (cdr pr))
          (_inv1 (check-inv! (cat tag " prepared") st-prep))
          (_chk (check-apply-plan! tag st-prep plan))
+         (_nsl (assert-eq (cat tag " one write slot per token") (length toks)
+                          (length (kp/kvapplyplan-write-slots plan))))
          (st-done (assert-ok (cat tag " commit")
                              (kp/pager-commit-writes st-prep (list (cons seq-id toks))))))
     (check-inv! (cat tag " committed") st-done)))
@@ -135,8 +148,10 @@
 ;; Section 1: Live --verify-native and Lean 4 --verify (0 sorry) on 34+ theorems
 ;; ---------------------------------------------------------------------------
 
-;; Run both --verify-native and real Lean 4 --verify on one standalone proof file and check theorem count.
-(def verify-proof-module! ((path str) (min-theorems i64) (env-pairs (list (pair str str)))) -> i64 (!io !exec)
+;; Run both --verify-native and real Lean 4 --verify on one standalone proof file, requiring EXACT
+;; contract and theorem counts so a silently skipped contract or dropped theorem fails the suite.
+(def verify-proof-module! ((path str) (want-contracts i64) (want-theorems i64)
+                           (env-pairs (list (pair str str)))) -> i64 (!io !exec)
   (let* ((r-nat (sh/exec-in-dir "." env-pairs
                   (list "build/alien" "--verify-native" "--file" path "--json") ""))
          (_rc-nat (assert-eq (cat path " --verify-native rc") 0 (at r-nat 0)))
@@ -145,6 +160,7 @@
          (_pure-nat (assert-true (cat path " --verify-native pure") (sjson/json-true-p (get j-nat "pure"))))
          (_caps-nat (assert-eq (cat path " --verify-native caps") "none" (get j-nat "caps")))
          (c-nat (get j-nat "contracts"))
+         (_cnt-nat (assert-eq (cat path " --verify-native contracts") want-contracts c-nat))
          (vcs (get j-nat "vcs"))
          (certs (get j-nat "kernel_certs"))
          (r-lean (sh/exec-in-dir "." env-pairs
@@ -157,18 +173,19 @@
          (_lexit (assert-eq (cat path " --verify (Lean 4) lean_exit") 0 (get j-lean "lean_exit")))
          (_sorry (assert-eq (cat path " --verify (Lean 4) sorry == 0") 0 (get j-lean "sorry")))
          (thms (get j-lean "theorems")))
-    (assert-true (cat path " theorems >= min") (fx>= thms min-theorems))
+    (assert-eq (cat path " Lean 4 theorems") want-theorems thms)
     (print (cat "  [PASS] " path ": native(" (str c-nat) " contracts, " (str vcs) " VCs, "
                 (str certs) " certs) + Lean 4(" (str thms) " theorems, 0 sorry)"))
     thms))
 
-;; Verify both M9 formal proof modules (verify_paged_kv >= 18, verify_infer >= 16, total >= 34, 0 sorry).
+;; Verify both M9 formal proof modules (verify_paged_kv 18 contracts/theorems, verify_infer 16 contracts
+;; plus 1 law = 17 theorems, total exactly 35, 0 sorry).
 (def test-formal-proofs! () -> any (!io !exec)
   (let* ((env-pairs (lean-env-pairs))
-         (t-kv (verify-proof-module! "lib/exp/ml/verify_paged_kv.aln" 18 env-pairs))
-         (t-inf (verify-proof-module! "lib/exp/ml/verify_infer.aln" 16 env-pairs))
+         (t-kv (verify-proof-module! "lib/exp/ml/verify_paged_kv.aln" 18 18 env-pairs))
+         (t-inf (verify-proof-module! "lib/exp/ml/verify_infer.aln" 16 17 env-pairs))
          (tot (fx+ t-kv t-inf)))
-    (assert-true "total M9 Lean 4 0-sorry theorems >= 34" (fx>= tot 34))
+    (assert-eq "total M9 Lean 4 0-sorry theorems" 35 tot)
     (print (cat "  [PASS] M9 formal proofs verified: " (str tot)
                 " Lean 4 0-sorry theorems (" (str t-kv) " paged_kv + " (str t-inf) " infer)"))))
 
@@ -533,7 +550,107 @@
     (print "  [PASS] OOM rollback atomicity and pending-transaction guards verified")))
 
 ;; ---------------------------------------------------------------------------
-;; Section 9: Exhaustive deterministic fuzz test (320 steps, invariant check EVERY step)
+;; Section 9: Overflow-safe write caps/ceil-div and radix ancestry invariant (h) regressions
+;; ---------------------------------------------------------------------------
+
+;; Verify write caps and ceil-div never wrap the 61-bit fixnum for num_new or block_size near 2^60.
+(def test-overflow-guards! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 1 "" 0 'f32))
+         (imax 1152921504606846975)
+         (cap-msg "write exceeds max_blocks_per_seq")
+         (st0 (check-inv! "ovf init" (kp/pager-init 8 4 4)))
+         (st1 (check-inv! "ovf alloc" (assert-ok "ovf alloc" (kp/pager-alloc-seq st0 1 ns (list 1 2 3)))))
+         ;; wlen == 0: ceil-div(n + d - 1) used to wrap negative so the cap passed and the pool was scanned to OOM.
+         (_c0 (assert-eq "ovf cap wlen=0" cap-msg
+                         (assert-err "ovf cap wlen=0" (kp/pager-prepare-writes st1 (list (cons 1 imax))))))
+         (st2 (write-and-commit-one! "ovf commit 3" st1 1 (list 1 2 3)))
+         ;; wlen == 3: wlen + num_new used to wrap negative and bypass the cap the same way.
+         (_c1 (assert-eq "ovf cap wlen=3" cap-msg
+                         (assert-err "ovf cap wlen=3" (kp/pager-prepare-writes st2 (list (cons 1 imax))))))
+         (_c2 (assert-eq "ovf cap wlen=3 imax-2" cap-msg
+                         (assert-err "ovf cap imax-2"
+                                     (kp/pager-prepare-writes st2 (list (cons 1 (fx- imax 2)))))))
+         ;; Exact cap boundary: 3 + 13 == 4 * 4 tokens fits, 3 + 14 does not.
+         (fit (assert-ok "ovf cap exact fit" (kp/pager-prepare-writes st2 (list (cons 1 13)))))
+         (_fit (check-inv! "ovf cap exact fit prepared" (car fit)))
+         (_c3 (assert-eq "ovf cap exact+1" cap-msg
+                         (assert-err "ovf cap exact+1" (kp/pager-prepare-writes st2 (list (cons 1 14))))))
+         ;; block_size == 2^60 - 1: ceil-div(3, bsz) must be 1 (it wrapped to -1 and broke inv(g) on valid states).
+         (h0 (check-inv! "huge bsz init" (kp/pager-init 4 imax 2)))
+         (h1 (check-inv! "huge bsz alloc" (assert-ok "huge bsz alloc" (kp/pager-alloc-seq h0 1 ns (list 1 2 3)))))
+         (h2 (write-and-commit-one! "huge bsz commit" h1 1 (list 1 2 3)))
+         (_hb (assert-eq "huge bsz seq holds 1 block" 1
+                         (length (kp/seqkventry-blocks (get (kp/kvpagerstate-seq-tables h2) 1))))))
+    (print "  [PASS] overflow-safe write caps and ceil-div (num_new and block_size near 2^60)")))
+
+;; Verify a truncated fork may write in place below another fork's CoW copy prefix of the same block
+;; (safe because KV_POOL_APPLY Phase 2 runs every copy before any write) while all writes stay exclusive.
+(def test-truncated-fork-cow-plan! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 1 "" 0 'f32))
+         (s0 (check-inv! "tfk init" (kp/pager-init 8 4 4)))
+         (s1 (check-inv! "tfk alloc" (assert-ok "tfk alloc" (kp/pager-alloc-seq s0 1 ns (list 1 2 3 4 5 6)))))
+         (s2 (write-and-commit-one! "tfk commit 6" s1 1 (list 1 2 3 4 5 6)))
+         (tail (nth 1 (kp/pager-seq-block-table s2 1 4)))
+         (s3 (check-inv! "tfk fork" (assert-ok "tfk fork" (kp/pager-fork-seq s2 1 2))))
+         (s4 (check-inv! "tfk trunc fork" (assert-ok "tfk trunc" (kp/pager-truncate-seq s3 2 5))))
+         (pr (assert-ok "tfk prepare" (kp/pager-prepare-writes s4 (list (cons 1 1) (cons 2 1)))))
+         (sp (check-inv! "tfk prepared" (car pr)))
+         (plan (cdr pr))
+         (_chk (check-apply-plan! "tfk plan" sp plan))
+         (cops (kp/kvapplyplan-copy-ops plan))
+         (slots (kp/kvapplyplan-write-slots plan))
+         (_nc (assert-eq "tfk 1 CoW copy" 1 (length cops)))
+         (_cs (assert-eq "tfk copy src == shared tail" tail (kp/copyblockop-src-blk (car cops))))
+         (_cv (assert-eq "tfk copy valid_tokens == 2" 2 (kp/copyblockop-valid-tokens (car cops))))
+         (_w2 (assert-eq "tfk truncated fork writes tail slot 1 in place" (list tail 1)
+                         (list (kp/writeslotop-phys-blk (nth 1 slots)) (kp/writeslotop-slot-off (nth 1 slots)))))
+         (s5 (check-inv! "tfk commit"
+                         (assert-ok "tfk commit" (kp/pager-commit-writes sp (list (cons 1 (list 7)) (cons 2 (list 70))))))))
+    (assert-eq "tfk seq 1 len" 7 (kp/pager-seq-len s5 1))
+    (assert-eq "tfk seq 2 len" 6 (kp/pager-seq-len s5 2))
+    (print "  [PASS] truncated-fork in-place write beside a CoW copy of the same block stays exclusive")))
+
+;; Rebuild st with seq 1's committed token history (reversed), block-entry IDs, and next-entry-id replaced.
+(def- forge-seq1 ((st kp/KvPagerState) (rev-toks (list i64)) (eids (list i64)) (next-id i64)) -> kp/KvPagerState
+  (let* ((seq (get (kp/kvpagerstate-seq-tables st) 1))
+         (seq1 (kp/make-seqkventry (kp/seqkventry-ns seq) (kp/seqkventry-blocks seq)
+                                   (kp/seqkventry-written-len seq) eids (kp/seqkventry-radix-eligible seq))))
+    (kp/make-kvpagerstate (kp/kvpagerstate-cfg st) (kp/kvpagerstate-free-list st) (kp/kvpagerstate-seq-refs st)
+                          (kp/kvpagerstate-radix-ref st) (put (kp/kvpagerstate-seq-tables st) 1 seq1)
+                          (kp/kvpagerstate-radix-nodes st) (kp/kvpagerstate-radix-by-id st) next-id
+                          (kp/kvpagerstate-tick st) (map 1 rev-toks) (map) nil)))
+
+;; Verify pager-check-invariants rejects radix poisoning, broken ancestry, and stale entry IDs it used to accept.
+(def test-ancestry-invariant-forgery! () -> any !io
+  (let* ((ns (kp/make-cachenamespace 1 "" 0 'f32))
+         (p9 (list 1 2 3 4 5 6 7 8 9))
+         (s0 (check-inv! "anc init" (kp/pager-init 8 4 4)))
+         (s1 (check-inv! "anc alloc" (assert-ok "anc alloc" (kp/pager-alloc-seq s0 1 ns p9))))
+         (s2 (write-and-commit-one! "anc commit" s1 1 p9))
+         (eids (kp/seqkventry-block-entry-ids (get (kp/kvpagerstate-seq-tables s2) 1)))
+         (nid (kp/kvpagerstate-next-entry-id s2))
+         (_n2 (assert-eq "anc 2 registered blocks" 2 (length eids)))
+         ;; A faithful re-forge of the true history still passes.
+         (_ok (check-inv! "anc faithful forge" (forge-seq1 s2 (reverse p9) eids nid)))
+         ;; Committed tokens disagree with the cached block tokens (radix poisoning).
+         (_e1 (assert-true "anc poisoned tokens rejected"
+                           (strx/starts-with
+                             (assert-err "anc poisoned" (kp/pager-check-invariants
+                                                          (forge-seq1 s2 (reverse (list 1 2 3 4 5 6 7 99 9)) eids nid)))
+                             "inv(h)")))
+         ;; Token history shorter than written_len.
+         (_e2 (assert-err "anc short history" (kp/pager-check-invariants
+                                                (forge-seq1 s2 (reverse (list 1 2 3 4 5 6 7 8)) eids nid))))
+         ;; A live entry after a -1 sentinel (child of an unregistered block) breaks ancestry.
+         (_e3 (assert-err "anc entry after sentinel" (kp/pager-check-invariants
+                                                       (forge-seq1 s2 (reverse p9) (list -1 (nth 1 eids)) nid))))
+         ;; A next_entry_id at or below a live entry ID would let the next insert overwrite that entry.
+         (_e4 (assert-err "anc stale next-entry-id" (kp/pager-check-invariants
+                                                      (forge-seq1 s2 (reverse p9) eids (car eids))))))
+    (print "  [PASS] radix ancestry invariant (h) rejects poisoned tokens, broken chains, and stale entry IDs")))
+
+;; ---------------------------------------------------------------------------
+;; Section 10: Exhaustive deterministic fuzz test (320 steps, invariant check EVERY step)
 ;; ---------------------------------------------------------------------------
 
 ;; Advance a deterministic 31-bit LCG pseudo-random generator state.
@@ -707,6 +824,9 @@
   (test-truncate-into-radix-cow!)
   (test-namespace-invalidation-live!)
   (test-oom-atomicity!)
+  (test-overflow-guards!)
+  (test-truncated-fork-cow-plan!)
+  (test-ancestry-invariant-forgery!)
   (test-exhaustive-fuzz!)
   (print "M9_FORMAL_INFER_ALL_PASSED")
   0)
