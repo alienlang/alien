@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 620 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 622 fns, 0 structs | 23 effectful]
 // effects: pmap=2
 package alien
 
@@ -6353,10 +6353,12 @@ func xanLinScaleCoeffs(cs any, w any, acc any) any {
 	}
 }
 
-// Multiply a canonical linear inequality by an exact BigInt scalar.
+// Multiply a canonical linear inequality by an exact BigInt scalar, sharing it for unit weight.
 func xanLinScale(lin any, w any) any {
 	if (w == 0) {
 		return alCons(0, nil)
+	} else if alEq(w, 1) {
+		return lin
 	} else {
 		return alCons((alHead(lin) * w), xanLinScaleCoeffs(alTail(lin), w, nil))
 	}
@@ -8330,29 +8332,23 @@ func xanSEmitStep(st any, step any, lin any) any {
 	return []any{nbank, alWrap((bn + 1)), alCons(step, srev), alCons(alCons(bn, lin), act), lim}
 }
 
-// Initialize the untrusted CG solver state from linear inequality hypotheses with a 6000-step budget.
-func xanSLoadHyps(hyps []any, idx int64, bank XanIntAnyUMap, actRev []any) []any {
+// Load inequalities in bank order, or return the first constant contradiction without building its suffix.
+// local
+func xanSLoadHyps(hyps []any, idx int64, bank XanIntAnyUMap, actRev []any) any {
 	if (hyps == nil) {
-		return []any{bank, idx, nil, reverse(actRev), 6000}
+		return alCons(nil, []any{bank, idx, nil, reverse(actRev), 6000})
 	} else {
 		h := alHead(hyps)
-		return xanSLoadHyps(
-			alTail(hyps),
-			alWrap((idx + 1)),
-			alPut(bank, idx, h),
-			alCons(alCons(idx, h), actRev),
-		)
-	}
-}
-
-// Return the bank index of the first constant contradiction (c0 <= 0, c0 > 0) in the active list.
-func xanSFindContra(act any) any {
-	if (act == nil) {
-		return nil
-	} else if alTruthy(xanLinIsContraP(alTail(alHead(act)))) {
-		return alHead(alHead(act))
-	} else {
-		return xanSFindContra(alTail(act))
+		if alTruthy(xanLinIsContraP(h)) {
+			return alCons(idx, nil)
+		} else {
+			return xanSLoadHyps(
+				alTail(hyps),
+				alWrap((idx + 1)),
+				alPut(bank, idx, h),
+				alCons(alCons(idx, h), actRev),
+			)
+		}
 	}
 }
 
@@ -8483,7 +8479,36 @@ func xanSGcdNormLoop(act any, bank any, bn any, srev any, outAct any) any {
 	}
 }
 
-// Deduplicate by structural coeff-alist key + instant 1-step opposite-sign contradiction check
+// Encode a unit singleton direction in one fixnum; other directions retain their exact structural keys.
+// Term IDs are nonnegative, so v and -1-v distinguish the two signs without fixnum overflow.
+// local
+func xanSCsKey(cs []any) any {
+	if (pairp(cs) && (alTail(cs) == nil)) {
+		p := alHead(cs)
+		v := alHead(p)
+		c := alTail(p)
+		if (c == 1) {
+			return v
+		} else if (c == -1) {
+			return alWrap((-1 - v))
+		} else {
+			return cs
+		}
+	} else {
+		return cs
+	}
+}
+
+// Look up the opposite direction using the fixnum encoding or exact coefficient negation.
+// local
+func xanSCsOppositeKey(key any) any {
+	if numberp(key) {
+		return alWrap((-1 - key))
+	} else {
+		return xanLinNegCoeffs(key, nil)
+	}
+}
+
 // Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
 func xanSDedupActiveLoop(act []any, bestMap XanAnyUMap, keyOrder []any) any {
 	if (act == nil) {
@@ -8491,21 +8516,20 @@ func xanSDedupActiveLoop(act []any, bestMap XanAnyUMap, keyOrder []any) any {
 	} else {
 		item := alHead(act)
 		lin := alTail(item)
-		cs := alTail(lin)
-		negCs := xanLinNegCoeffs(cs, nil)
-		opp := alGet(bestMap, negCs)
+		key := xanSCsKey(alTail(lin))
+		opp := alGet(bestMap, xanSCsOppositeKey(key))
 		if ((!(opp == nil)) && ((alHead(lin) + alHead(alTail(opp))) > 0)) {
 			return alCons(alCons(item, opp), nil)
 		} else {
-			prev := alGet(bestMap, cs)
+			prev := alGet(bestMap, key)
 			if (!(prev == nil)) {
 				if (alHead(lin) > alHead(alTail(prev))) {
-					return xanSDedupActiveLoop(alTail(act), alPut(bestMap, cs, item), keyOrder)
+					return xanSDedupActiveLoop(alTail(act), alPut(bestMap, key, item), keyOrder)
 				} else {
 					return xanSDedupActiveLoop(alTail(act), bestMap, keyOrder)
 				}
 			} else {
-				return xanSDedupActiveLoop(alTail(act), alPut(bestMap, cs, item), alCons(cs, keyOrder))
+				return xanSDedupActiveLoop(alTail(act), alPut(bestMap, key, item), alCons(key, keyOrder))
 			}
 		}
 	}
@@ -8727,12 +8751,13 @@ func xanSFindEqPairs(act []any, tbl XanAnyUMap, eqs []any) []any {
 	} else {
 		it := alHead(act)
 		lin := alTail(it)
-		negLin := xanLinNeg(lin)
-		hit := alGet(tbl, negLin)
+		csKey := xanSCsKey(alTail(lin))
+		oppKey := alCons((0 - alHead(lin)), xanSCsOppositeKey(csKey))
+		hit := alGet(tbl, oppKey)
 		if (!(hit == nil)) {
 			return xanSFindEqPairs(alTail(act), tbl, alCons(alCons(it, hit), eqs))
 		} else {
-			return xanSFindEqPairs(alTail(act), alPut(tbl, lin, it), eqs)
+			return xanSFindEqPairs(alTail(act), alPut(tbl, alCons(alHead(lin), csKey), it), eqs)
 		}
 	}
 }
@@ -9444,11 +9469,12 @@ func xanSPropBoundsRounds(act any, lom any, him any, st any, rounds any) any {
 
 // Top-level certifying refutation search (with B&B split depth limit & preclassified NL info)
 func xanSRefuteLiaEx(hypsLe any, hypsTeq any, allTids any, terms any, ccEqs any, nlInfo any, bbDepth any) any {
-	st0 := xanSLoadHyps(hypsLe, 0, map[any]any{}, nil)
-	c0 := xanSFindContra(alAt(st0, 3))
+	initial := xanSLoadHyps(hypsLe, 0, map[any]any{}, nil)
+	c0 := alHead(initial)
 	if (!(c0 == nil)) {
 		return []any{alSym("cg"), nil, c0}
 	} else {
+		st0 := alTail(initial)
 		staticNl := alAt(nlInfo, 0)
 		dynNl := alAt(nlInfo, 1)
 		hasMul := alAt(nlInfo, 2)
@@ -15958,6 +15984,58 @@ func xanStAllRejected(srcs XanStrList, idx int64) XanResPair {
 	}
 }
 
+// Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
+// local
+func xanStSolverKeys() bool {
+	vmax := xanFxMax()
+	unit := alTail(xanLinVar(vmax))
+	nonunit := []any{alCons(0, 1152921504606846976)}
+	mixed := []any{alCons(0, -1), alCons(1, 1)}
+	hyps := []any{xanLinVar(0), xanLinConst(7), xanLinConst(8)}
+	first := xanSLoadHyps(hyps, 0, map[any]any{}, nil)
+	return alAnd(
+		alEq(xanSCsKey(unit), vmax),
+		func() any {
+			return alAnd(
+				alEq(xanSCsOppositeKey(vmax), xanFxMin()),
+				func() any {
+					return alAnd(
+						alEq(xanSCsOppositeKey(xanFxMin()), vmax),
+						func() any {
+							return alAnd(
+								alEq(xanSCsKey(alTail(xanLinVar(0))), 0),
+								func() any {
+									return alAnd(
+										alEq(xanSCsKey(alTail(xanLinVarC(0, -1))), -1),
+										func() any {
+											return alAnd(
+												alEqual(xanSCsOppositeKey(xanSCsKey(nonunit)), []any{alCons(0, -1152921504606846976)}),
+												func() any {
+													return alAnd(
+														alEqual(xanSCsOppositeKey(xanSCsKey(mixed)), []any{alCons(0, 1), alCons(1, -1)}),
+														func() any {
+															return alAnd(
+																alEq(alHead(first), 1),
+																func() any {
+																	return xanKCheckRefutation(hyps, nil, nil, map[any]any{}, []any{alSym("cg"), nil, alHead(first)}, 0)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Test 1: Independent Kernel Forgery Rejection (direct attacks on xan-k-check-*)
 // !caps: !io
 func xanStKernelForgeries() any {
@@ -16223,7 +16301,12 @@ func xanStKernelForgeries() any {
 																																											return alAnd(
 																																												(a22 == nil),
 																																												func() any {
-																																													return alAnd((a23 == nil), func() any { return alAnd(validCg, func() any { return validD3 }) })
+																																													return alAnd(
+																																														(a23 == nil),
+																																														func() any {
+																																															return alAnd(validCg, func() any { return alAnd(validD3, func() any { return xanStSolverKeys() }) })
+																																														},
+																																													)
 																																												},
 																																											)
 																																										},

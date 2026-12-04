@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 620 fns, 0 structs | 23 effectful]
+// [Alien pure view (ts) | 622 fns, 0 structs | 23 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -6010,10 +6010,12 @@ export function xanLinScaleCoeffs(cs: unknown, w: unknown, acc: unknown): unknow
   }
 }
 
-/** Multiply a canonical linear inequality by an exact BigInt scalar. */
+/** Multiply a canonical linear inequality by an exact BigInt scalar, sharing it for unit weight. */
 export function xanLinScale(lin: unknown, w: unknown): unknown {
   if ((w === 0n)) {
     return cons(0n, null);
+  } else if (al_eq(w, 1n)) {
+    return lin;
   } else {
     return cons((head(lin) * w), xanLinScaleCoeffs(tail(lin), w, null));
   }
@@ -7736,24 +7738,18 @@ export function xanSEmitStep(st: unknown, step: unknown, lin: unknown): unknown 
   return [nbank, al_wrap((bn + 1n)), cons(step, srev), cons(cons(bn, lin), act), lim];
 }
 
-/** Initialize the untrusted CG solver state from linear inequality hypotheses with a 6000-step budget. */
-export function xanSLoadHyps(hyps: readonly unknown[], idx: bigint, bank: XanIntAnyUMap, actRev: readonly unknown[]): readonly unknown[] {
+/** Load inequalities in bank order, or return the first constant contradiction without building its suffix. */
+// local
+function xanSLoadHyps(hyps: readonly unknown[], idx: bigint, bank: XanIntAnyUMap, actRev: readonly unknown[]): unknown {
   if ((hyps === null)) {
-    return [bank, idx, null, reverse(actRev), 6000n];
+    return cons(null, [bank, idx, null, reverse(actRev), 6000n]);
   } else {
     const h = head(hyps);
-    return xanSLoadHyps(tail(hyps), al_wrap((idx + 1n)), mapPut(bank, idx, h), cons(cons(idx, h), actRev));
-  }
-}
-
-/** Return the bank index of the first constant contradiction (c0 <= 0, c0 > 0) in the active list. */
-export function xanSFindContra(act: unknown): unknown {
-  if ((act === null)) {
-    return null;
-  } else if (al_truthy(xanLinIsContraP(tail(head(act))))) {
-    return head(head(act));
-  } else {
-    return xanSFindContra(tail(act));
+    if (al_truthy(xanLinIsContraP(h))) {
+      return cons(idx, null);
+    } else {
+      return xanSLoadHyps(tail(hyps), al_wrap((idx + 1n)), mapPut(bank, idx, h), cons(cons(idx, h), actRev));
+    }
   }
 }
 
@@ -7878,30 +7874,58 @@ export function xanSGcdNormLoop(act: unknown, bank: unknown, bn: unknown, srev: 
 }
 
 /**
- * Deduplicate by structural coeff-alist key + instant 1-step opposite-sign contradiction check
- * Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
+ * Encode a unit singleton direction in one fixnum; other directions retain their exact structural keys.
+ * Term IDs are nonnegative, so v and -1-v distinguish the two signs without fixnum overflow.
  */
+// local
+function xanSCsKey(cs: readonly unknown[]): unknown {
+  if ((pairp(cs) && (tail(cs) === null))) {
+    const p = head(cs);
+    const v = head(p);
+    const c = tail(p);
+    if ((c === 1n)) {
+      return v;
+    } else if ((c === -1n)) {
+      return al_wrap((-1n - v));
+    } else {
+      return cs;
+    }
+  } else {
+    return cs;
+  }
+}
+
+/** Look up the opposite direction using the fixnum encoding or exact coefficient negation. */
+// local
+function xanSCsOppositeKey(key: unknown): unknown {
+  if (numberp(key)) {
+    return al_wrap((-1n - key));
+  } else {
+    return xanLinNegCoeffs(key, null);
+  }
+}
+
+/** Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term. */
 export function xanSDedupActiveLoop(act: readonly unknown[], bestMap: XanAnyUMap, keyOrder: readonly unknown[]): unknown {
   if ((act === null)) {
     return cons(null, xanSDedupCollect(keyOrder, bestMap, null));
   } else {
     const item = head(act);
     const lin = tail(item);
-    const cs = tail(lin);
-    const negCs = xanLinNegCoeffs(cs, null);
-    const opp = bestMap.get(negCs);
+    const key = xanSCsKey(tail(lin));
+    const opp = bestMap.get(xanSCsOppositeKey(key));
     if (((!(opp === null)) && ((head(lin) + head(tail(opp))) > 0n))) {
       return cons(cons(item, opp), null);
     } else {
-      const prev = bestMap.get(cs);
+      const prev = bestMap.get(key);
       if ((!(prev === null))) {
         if ((head(lin) > head(tail(prev)))) {
-          return xanSDedupActiveLoop(tail(act), mapPut(bestMap, cs, item), keyOrder);
+          return xanSDedupActiveLoop(tail(act), mapPut(bestMap, key, item), keyOrder);
         } else {
           return xanSDedupActiveLoop(tail(act), bestMap, keyOrder);
         }
       } else {
-        return xanSDedupActiveLoop(tail(act), mapPut(bestMap, cs, item), cons(cs, keyOrder));
+        return xanSDedupActiveLoop(tail(act), mapPut(bestMap, key, item), cons(key, keyOrder));
       }
     }
   }
@@ -8133,12 +8157,13 @@ export function xanSFindEqPairs(act: readonly unknown[], tbl: XanAnyUMap, eqs: r
   } else {
     const it = head(act);
     const lin = tail(it);
-    const negLin = xanLinNeg(lin);
-    const hit = tbl.get(negLin);
+    const csKey = xanSCsKey(tail(lin));
+    const oppKey = cons((0n - head(lin)), xanSCsOppositeKey(csKey));
+    const hit = tbl.get(oppKey);
     if ((!(hit === null))) {
       return xanSFindEqPairs(tail(act), tbl, cons(cons(it, hit), eqs));
     } else {
-      return xanSFindEqPairs(tail(act), mapPut(tbl, lin, it), eqs);
+      return xanSFindEqPairs(tail(act), mapPut(tbl, cons(head(lin), csKey), it), eqs);
     }
   }
 }
@@ -8790,11 +8815,12 @@ export function xanSPropBoundsRounds(act: unknown, lom: unknown, him: unknown, s
 
 /** Top-level certifying refutation search (with B&B split depth limit & preclassified NL info) */
 export function xanSRefuteLiaEx(hypsLe: unknown, hypsTeq: unknown, allTids: unknown, terms: unknown, ccEqs: unknown, nlInfo: unknown, bbDepth: unknown): unknown {
-  const st0 = xanSLoadHyps(hypsLe, 0n, new Map(), null);
-  const c0 = xanSFindContra(al_at(st0, 3n));
+  const initial = xanSLoadHyps(hypsLe, 0n, new Map(), null);
+  const c0 = head(initial);
   if ((!(c0 === null))) {
     return [sym("cg"), null, c0];
   } else {
+    const st0 = tail(initial);
     const staticNl = al_at(nlInfo, 0n);
     const dynNl = al_at(nlInfo, 1n);
     const hasMul = al_at(nlInfo, 2n);
@@ -14482,6 +14508,50 @@ export function xanStAllRejected(srcs: XanStrList, idx: bigint): XanResPair {
   }
 }
 
+/** Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing. */
+// local
+function xanStSolverKeys(): boolean {
+  const vmax = xanFxMax();
+  const unit = tail(xanLinVar(vmax));
+  const nonunit = [cons(0n, 1152921504606846976n)];
+  const mixed = [cons(0n, -1n), cons(1n, 1n)];
+  const hyps = [xanLinVar(0n), xanLinConst(7n), xanLinConst(8n)];
+  const first = xanSLoadHyps(hyps, 0n, new Map(), null);
+  return (
+    al_eq(xanSCsKey(unit), vmax)
+      ? (
+        al_eq(xanSCsOppositeKey(vmax), xanFxMin())
+          ? (
+            al_eq(xanSCsOppositeKey(xanFxMin()), vmax)
+              ? (
+                al_eq(xanSCsKey(tail(xanLinVar(0n))), 0n)
+                  ? (
+                    al_eq(xanSCsKey(tail(xanLinVarC(0n, -1n))), -1n)
+                      ? (
+                        al_equal(xanSCsOppositeKey(xanSCsKey(nonunit)), [cons(0n, -1152921504606846976n)])
+                          ? (
+                            al_equal(xanSCsOppositeKey(xanSCsKey(mixed)), [cons(0n, 1n), cons(1n, -1n)])
+                              ? (
+                                al_eq(head(first), 1n)
+                                  ? xanKCheckRefutation(hyps, null, null, new Map(), [sym("cg"), null, head(first)], 0n)
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /** Test 1: Independent Kernel Forgery Rejection (direct attacks on xan-k-check-*) */
 /** @caps !io */
 export function xanStKernelForgeries(): unknown {
@@ -14571,7 +14641,15 @@ export function xanStKernelForgeries(): unknown {
                                                                                 (a20 === null)
                                                                                   ? (
                                                                                     (a21 === null)
-                                                                                      ? ((a22 === null) ? ((a23 === null) ? (al_truthy(validCg) ? validD3 : null) : null) : null)
+                                                                                      ? (
+                                                                                        (a22 === null)
+                                                                                          ? (
+                                                                                            (a23 === null)
+                                                                                              ? (al_truthy(validCg) ? (al_truthy(validD3) ? xanStSolverKeys() : null) : null)
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
                                                                                       : null
                                                                                   )
                                                                                   : null

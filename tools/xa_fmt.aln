@@ -2942,7 +2942,7 @@
                                                            (at bnd-nd 2)))
                                        bi)))
                            (if (xaf-progn-unwrap-ok-p thn-nd thn-it nb fctx)
-                             (bind (pchg pbody2) (xaf-xform-items (cdr (at thn-nd 1)) nb flags nil nil)
+                             (bind (pchg pbody2) (xaf-xform-items (cdr (at thn-nd 1)) nb flags)
                                (let* ((lead (xaf-append body-lead (xaf-strip-blank-triv (xaf-item-triv thn-it) nil)))
                                       (b-its (if (null lead)
                                                pbody2
@@ -3510,7 +3510,7 @@
            (snd (xaf-item-node it)))
       (if (and (eq (at snd 0) 'list) (pairp (at snd 1))
                (xaf-is-sym-node (xaf-item-node (car (at snd 1)))))
-        (bind (chg args2) (xaf-xform-items (cdr (at snd 1)) bound flags nil nil)
+        (bind (chg args2) (xaf-xform-items (cdr (at snd 1)) bound flags)
           (let ((it2 (if chg
                        (xaf-item-with-node it (xaf-mk-list-node (cons (car (at snd 1)) args2) (at snd 2)))
                        it)))
@@ -3519,14 +3519,40 @@
           (let ((it2 (if chg (xaf-item-with-node it nd2) it)))
             (xaf-xform-thread-steps (cdr items) bound flags (cons it2 acc) (or any-chg chg))))))))
 
-;; Recursive bottom-up CST transformation respecting lexical scope and quotes!
-(def xaf-xform-items (items bound flags acc any-chg)
+;; Transform siblings bottom-up, then reverse the rebuilt list after the first edit.
+(def- xaf-xform-items-changed ((items (list vec)) (bound map) (flags vec) (acc (list vec)))
   (if (null items)
-    (values any-chg (reverse acc))
-    (let ((it (car items)))
-      (bind (chg nd2) (xaf-xform-node (xaf-item-node it) bound flags)
-        (let ((it2 (if chg (xaf-item-with-node it nd2) it)))
-          (xaf-xform-items (cdr items) bound flags (cons it2 acc) (or any-chg chg)))))))
+    (values t (reverse acc))
+    (let* ((it (car items))
+           (nd (xaf-item-node it)))
+      (if (eq (at nd 0) 'list)
+        (bind (chg nd2) (xaf-xform-node nd bound flags)
+          (xaf-xform-items-changed (cdr items) bound flags (cons (if chg (xaf-item-with-node it nd2) it) acc)))
+        (xaf-xform-items-changed (cdr items) bound flags (cons it acc))))))
+
+;; Copy only the prefix that precedes an actual rewrite.
+(def- xaf-xform-items-prefix ((items (list vec)) (n i64) (acc (list vec))) -> (list vec)
+  (if (fx= n 0)
+    acc
+    (xaf-xform-items-prefix (cdr items) (fx- n 1) (cons (car items) acc))))
+
+;; Scan unchanged siblings without allocating; only list nodes are transformable.
+(def- xaf-xform-items-loop ((items (list vec)) (bound map) (flags vec) (orig (list vec)) (n i64))
+  (if (null items)
+    (values nil orig)
+    (let* ((it (car items))
+           (nd (xaf-item-node it)))
+      (if (eq (at nd 0) 'list)
+        (bind (chg nd2) (xaf-xform-node nd bound flags)
+          (if chg
+            (xaf-xform-items-changed (cdr items) bound flags
+              (cons (xaf-item-with-node it nd2) (xaf-xform-items-prefix orig n nil)))
+            (xaf-xform-items-loop (cdr items) bound flags orig (fx+ n 1))))
+        (xaf-xform-items-loop (cdr items) bound flags orig (fx+ n 1))))))
+
+;; Transform siblings under one lexical scope, sharing the input list when no node changed.
+(def- xaf-xform-items ((items (list vec)) (bound map) (flags vec))
+  (xaf-xform-items-loop items bound flags items 0))
 
 ;; Recognize function definition heads (`def`, `defun`, `def-`, `defun-local`).
 (def xaf-defun-head-p (name)
@@ -3595,7 +3621,7 @@
     (let* ((ci (car cls))
            (cnd (xaf-item-node ci)))
       (if (and (eq (at cnd 0) 'list) (pairp (at cnd 1)))
-        (bind (chg b2) (xaf-xform-items (cdr (at cnd 1)) bound flags nil nil)
+        (bind (chg b2) (xaf-xform-items (cdr (at cnd 1)) bound flags)
           (let ((ci2 (if chg
                        (xaf-item-with-node ci
                          (xaf-mk-list-node (cons (car (at cnd 1)) b2) (at cnd 2)))
@@ -3628,7 +3654,7 @@
           (if (and (equal (xaf-sym-low (xaf-item-node (car rest))) ":when")
                    (pairp (cdr rest)) (pairp (cddr rest)))
             (bind (chg1 g2) (xaf-xform-node (xaf-item-node (cadr rest)) b2 flags)
-              (bind (chg2 bd2) (xaf-xform-items (cddr rest) b2 flags nil nil)
+              (bind (chg2 bd2) (xaf-xform-items (cddr rest) b2 flags)
                 (let* ((chg (or chg1 chg2))
                        (ci2 (if chg
                               (xaf-item-with-node ci
@@ -3639,7 +3665,7 @@
                                   (at cnd 2)))
                               ci)))
                   (xaf-xform-match-cls (cdr cls) bound flags (cons ci2 acc) (or any-chg chg)))))
-            (bind (chg bd2) (xaf-xform-items rest b2 flags nil nil)
+            (bind (chg bd2) (xaf-xform-items rest b2 flags)
               (let ((ci2 (if chg
                            (xaf-item-with-node ci
                              (xaf-mk-list-node (cons (car (at cnd 1)) bd2) (at cnd 2)))
@@ -3677,7 +3703,7 @@
                    (fstar (equal fhn "let*")))
               (bind (bchg b2 nb)
                 (xaf-xform-let-bnds (at fbnds-nd 1) bound bound fstar flags nil nil)
-                (bind (bdchg bd2) (xaf-xform-items fbody nb flags nil nil)
+                (bind (bdchg bd2) (xaf-xform-items fbody nb flags)
                   (let* ((any1 (or flat-chg bchg bdchg))
                          (cur (if any1
                                 (xaf-mk-list-node
@@ -3711,7 +3737,7 @@
 ;; Orchestrate then-guard `and` folding, else-if `cond` flattening, and Tier 1/Tier 2 folding on `if` forms.
 (def xaf-xform-if-form (nd bound flags)
   (let ((items (at nd 1)))
-    (bind (achg a2) (xaf-xform-items (cdr items) bound flags nil nil)
+    (bind (achg a2) (xaf-xform-items (cdr items) bound flags)
       (let* ((cur (if achg (xaf-mk-list-node (cons (car items) a2) (at nd 2)) nd)))
         (bind (gchg gnd)
           (if (at flags 3) (xaf-try-then-guard cur bound) (values nil cur))
@@ -3805,7 +3831,7 @@
                        (b2 (xaf-bind-params-map pitems b1)))
                   (bind (hdr rest1) (xaf-skip-defun-header (cdr (cddr items)))
                     (bind (ctrs body) (xaf-skip-defun-contracts rest1 nil)
-                      (bind (chg body2) (xaf-xform-items body b2 flags nil nil)
+                      (bind (chg body2) (xaf-xform-items body b2 flags)
                         (xaf-ret-list-if chg
                           (cons (car items)
                                 (cons (cadr items)
@@ -3843,7 +3869,7 @@
                 (let* ((vitems (at (xaf-item-node (cadr items)) 1))
                        (b2 (xaf-bind-params-map vitems bound)))
                   (bind (chg1 p2) (xaf-xform-node (xaf-item-node (nth 2 items)) bound flags)
-                    (bind (chg2 bd2) (xaf-xform-items (cdr (cddr items)) b2 flags nil nil)
+                    (bind (chg2 bd2) (xaf-xform-items (cdr (cddr items)) b2 flags)
                       (xaf-finish-list-node (or chg1 chg2)
                         (cons (car items)
                               (cons (cadr items)
@@ -3852,7 +3878,7 @@
                ((and (equal hn "lambda") (fx>= (xaf-list-len items) 3)
                      (eq (at (xaf-item-node (cadr items)) 0) 'list))
                 (let ((b2 (xaf-bind-params-map (at (xaf-item-node (cadr items)) 1) bound)))
-                  (bind (chg bd2) (xaf-xform-items (cddr items) b2 flags nil nil)
+                  (bind (chg bd2) (xaf-xform-items (cddr items) b2 flags)
                     (xaf-finish-list-node chg
                       (cons (car items) (cons (cadr items) bd2))
                       (at nd 2) nd bound flags))))
@@ -3886,11 +3912,11 @@
                   (xaf-finish-list-node chg (cons (car items) cls2) (at nd 2) nd bound flags)))
                ((and (at flags 3) (or (equal hn "and") (equal hn "or"))
                      (not (has bound hn)) (pairp (cdr items)))
-                (bind (achg a2) (xaf-xform-items (cdr items) bound flags nil nil)
+                (bind (achg a2) (xaf-xform-items (cdr items) bound flags)
                   (bind (fchg flat-a ftrail) (xaf-flatten-andor-items a2 hn nil nil (at nd 2) nil)
                     (xaf-finish-list-node (or achg fchg) (cons (car items) flat-a) ftrail nd bound flags))))
                (t
-                (bind (chg xs2) (xaf-xform-items items bound flags nil nil)
+                (bind (chg xs2) (xaf-xform-items items bound flags)
                   (xaf-finish-list-node chg xs2 (at nd 2) nd bound flags))))))))
       (t (values nil nd)))))
 
@@ -3924,7 +3950,7 @@
     (let* ((ci (car cls))
            (cnd (xaf-item-node ci)))
       (if (eq (at cnd 0) 'list)
-        (bind (chg xs2) (xaf-xform-items (at cnd 1) bound flags nil nil)
+        (bind (chg xs2) (xaf-xform-items (at cnd 1) bound flags)
           (let ((ci2 (if chg
                        (xaf-mk-item (xaf-item-triv ci)
                          (xaf-mk-list-node xs2 (at cnd 2))
@@ -6328,34 +6354,36 @@
 ;;; Section 6: Verification & Self-Test Suite (--self-test)
 ;;; ============================================================================
 
-;; Extract every `;` comment outside strings and `|symbol|` literals in exact source order.
-(def xaf-collect-cmts-loop ((s str) (i i64) (n i64) m esc (acc xaf-StrList)) -> xaf-StrList
-  (if (fx>= i n)
-    (reverse acc)
-    (let ((c (at s i)))
-      (cond
-        ((xaf-lit-p m)
-         (cond
-           (esc (xaf-collect-cmts-loop s (fx+ i 1) n m nil acc))
-           ((fx= c 92) (xaf-collect-cmts-loop s (fx+ i 1) n m t acc))
-           ((fx= c m) (xaf-collect-cmts-loop s (fx+ i 1) n nil nil acc))
-           (t (xaf-collect-cmts-loop s (fx+ i 1) n m nil acc))))
-        ((fx= c 59)
-         (let* ((nl (bytes-find-byte s i 10))
-                (end (if (fx< nl 0) n nl))
-                (txt (xaf-trim-right (sub s i end)))
-                (nxt (if (fx< nl 0) n (fx+ nl 1))))
-           (xaf-collect-cmts-loop s nxt n nil nil (cons txt acc))))
-        ((and (eq m 1) (fx= c 124)) (xaf-collect-cmts-loop s (fx+ i 1) n 1 nil acc))
-        (t (xaf-collect-cmts-loop s (fx+ i 1) n (xaf-step-mode c) nil acc))))))
+;; Extract every `;` comment outside literals, skipping whole whitespace and atom runs.
+(def- xaf-collect-cmts-loop ((s str) (i i64) (n i64) (acc xaf-StrList)) -> xaf-StrList
+  (let ((p (bytes-skip-ws s i)))
+    (if (fx>= p n)
+      (reverse acc)
+      (let ((c (byte s p)))
+        (cond
+          ((fx= c 59)
+           (let* ((nl (bytes-find-byte s p 10))
+                  (end (if (fx< nl 0) n nl))
+                  (txt (xaf-trim-right (sub s p end)))
+                  (nxt (if (fx< nl 0) n (fx+ nl 1))))
+             (xaf-collect-cmts-loop s nxt n (cons txt acc))))
+          ((or (fx= c 34) (fx= c 124))
+           (bind (ok end ls) (xaf-skip-lit-loop s (fx+ p 1) n c 0)
+             (if ok (xaf-collect-cmts-loop s end n acc) (reverse acc))))
+          (t
+           ;; A bar starts a literal only at a token boundary. Inside a plain atom
+           ;; bytes-scan-atom consumes it. At delimiters it returns p unchanged.
+           (let ((end (bytes-scan-atom s p)))
+             (xaf-collect-cmts-loop s (if (fx= p end) (fx+ p 1) end) n acc))))))))
 
 ;; Verify that formatting neither dropped, altered, nor reordered any shebang line or comment.
 (def xaf-check-comments-preserved ((before str) (after str)) -> bool
-  (let ((sb-b (xaf-shebang-end before))
-        (sb-a (xaf-shebang-end after)))
-    (and (equal (sub before 0 sb-b) (sub after 0 sb-a))
-         (equal (xaf-collect-cmts-loop before sb-b (len before) nil nil nil)
-                (xaf-collect-cmts-loop after sb-a (len after) nil nil nil)))))
+  (or (equal before after)
+      (let ((sb-b (xaf-shebang-end before))
+            (sb-a (xaf-shebang-end after)))
+        (and (equal (sub before 0 sb-b) (sub after 0 sb-a))
+             (equal (xaf-collect-cmts-loop before sb-b (len before) nil)
+                    (xaf-collect-cmts-loop after sb-a (len after) nil))))))
 
 ;; Self-test assertion checking exact formatted output, lossless comment preservation, and idempotency.
 (def xaf-st-case ((name str) (src str) (expected str) (flags vec)) -> bool !io
@@ -7114,6 +7142,9 @@
              (and (xaf-st-cmt-ok "comment-after-bar-with-quote"
                      "(def f (x)\n  (list |a\"b| x)) ; real\n"
                      all)
+                   (let* ((s " \t\r\npre|mid ; first  \r\n|escaped\\|;inside| ; second\n\"escaped\\\";inside\nnext\" ; third\n")
+                          (ok (equal (xaf-collect-cmts-loop s 0 (len s) nil) (list "; first" "; second" "; third"))))
+                     (if ok t (progn (print "[FAIL] comment scanner token boundaries") nil)))
                    (xaf-st-parse-err "reject-unterminated-bar" "(def f () |abc)\n" all)
                    (xaf-st-parse-err "reject-dotted-vec-after-bar" "(def f () #(|a| . 2))\n" all))
              (and (xaf-st-case "dot-is-ordinary-unless-penultimate-in-list"

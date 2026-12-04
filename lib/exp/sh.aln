@@ -156,15 +156,20 @@
   (def- last-slash-idx ((s str) (idx i64)) -> i64
     (cond
       ((fx< idx 0) -1)
-      ((fx= (at s idx) 47) idx)
+      ((fx= (byte s idx) 47) idx)
       (t (last-slash-idx s (fx- idx 1)))))
+
+  ;; Finds the end before a trailing slash run without copying prefixes.
+  (def- strip-slash-end ((s str) (end i64)) -> i64
+    (if (and (fx> end 1) (fx= (byte s (fx- end 1)) 47))
+      (strip-slash-end s (fx- end 1))
+      end))
 
   ;; Strip trailing '/' bytes while keeping a single leading '/' for root paths.
   (def- strip-trailing-slashes ((s str)) -> str
-    (let ((n (len s)))
-      (if (and (fx> n 1) (fx= (at s (fx- n 1)) 47))
-        (strip-trailing-slashes (sub s 0 (fx- n 1)))
-        s)))
+    (let* ((n (len s))
+           (end (strip-slash-end s n)))
+      (if (fx= end n) s (sub s 0 end))))
 
   ;; Convert a 4-bit nibble (0..15) to its lowercase ASCII hexadecimal byte code.
   (def- hex-nibble-byte ((v i64)) -> i64
@@ -328,24 +333,24 @@
   (def dirname (path) -> str
     (if (or (null path) (not (stringp path)) (fx= (len path) 0))
       "."
-      (let ((s (strip-trailing-slashes path)))
-        (if (equal s "/")
-          "/"
-          (let ((sl (last-slash-idx s (fx- (len s) 1))))
-            (cond
-              ((fx< sl 0) ".")
-              ((fx= sl 0) "/")
-              (t (strip-trailing-slashes (sub s 0 sl)))))))))
+      (let* ((end (strip-slash-end path (len path)))
+             (sl (last-slash-idx path (fx- end 1))))
+        (cond
+          ((fx< sl 0) ".")
+          ((fx= sl 0) "/")
+          (t (sub path 0 (strip-slash-end path sl)))))))
 
   ;; Return the final path component following POSIX basename rules (empty string stays empty).
   (def basename (path) -> str
     (if (or (null path) (not (stringp path)) (fx= (len path) 0))
       ""
-      (let ((s (strip-trailing-slashes path)))
-        (if (equal s "/")
-          "/"
-          (let ((sl (last-slash-idx s (fx- (len s) 1))))
-            (if (fx< sl 0) s (sub s (fx+ sl 1) (len s))))))))
+      (let* ((n (len path))
+             (end (strip-slash-end path n))
+             (sl (last-slash-idx path (fx- end 1))))
+        (cond
+          ((and (fx< sl 0) (fx= end n)) path)
+          ((and (fx= sl 0) (fx= end 1)) "/")
+          (t (sub path (fx+ sl 1) end))))))
 
   ;; Join two path segments cleanly, letting an absolute second segment override the first.
   (def path-join (a b) -> str

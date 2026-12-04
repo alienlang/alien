@@ -353,26 +353,23 @@ def macros__expand_let_some(bnds, body, ogs, idx, some_ctor, none_ctor):
         rest = macros__expand_let_some(tail(bnds), body, ogs, (idx + 1), some_ctor, none_ctor)
         return [sym("let"), [[osym, expr]], [sym("match"), osym, [[none_ctor], osym], [[some_ctor, var], rest]]]
 
-# Builds the short-circuiting let/if chain for and-let*, yielding the last bound value when
-# body is empty or t when both bindings and body are empty.
+# Expands only the required short-circuit checks. A user binding can be the test itself because nil is
+# returned unconditionally on failure. A final body-less initializer is already the result.
 # local
-def macros__expand_and_let(bnds, body, vgs, idx, last_vsym):
+def macros__expand_and_let(bnds, body):
     if (bnds is None):
-        if (not (body is None)):
-            return macros__seq_body(body)
-        elif (last_vsym is None):
+        if (body is None):
             return [sym("quote"), True]
         else:
-            return last_vsym
+            return macros__seq_body(body)
     else:
         b = head(bnds)
-        var = head(b)
-        expr = nth(1, b)
-        vsym = string_to_symbol((str(vgs) + ("_" + str(idx))))
         rem = tail(bnds)
-        rest = macros__expand_and_let(rem, body, vgs, (idx + 1), vsym)
-        then_expr = (vsym if ((rem is None) and (body is None)) else [sym("let"), [[var, vsym]], rest])
-        return [sym("let"), [[vsym, expr]], [sym("if"), vsym, then_expr, None]]
+        var = head(b)
+        if ((rem is None) and (body is None)):
+            return head(tail(b))
+        else:
+            return [sym("let"), [b], [sym("if"), var, macros__expand_and_let(rem, body), None]]
 
 # Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
 # local
@@ -588,7 +585,7 @@ def macros__and_let_star_(bindings, *body):
         raise RuntimeError("and-let*: body must be a proper list")
     else:
         _ok = macros__check_bnds_for(bindings, "and-let*")
-        return macros__expand_and_let(bindings, body, sym("a#"), 0, None)
+        return macros__expand_and_let(bindings, body)
 
 # Short-circuiting sequential binder over Result ADTs; defaults to result/Ok and result/Err,
 # or accepts an explicit leading (OkCtor ErrCtor) pair for custom or module-local Result types.

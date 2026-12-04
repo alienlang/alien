@@ -20,7 +20,8 @@
           get-bool json-get-bool
           json-null json-true json-false
           json-null-p json-true-p json-false-p json-bool-p
-          quote-str json-quote-str)
+          quote-str json-quote-str
+          parse-array-item)
 
   ;; Persistent map representing a decoded JSON object with string keys.
   (type JsonObj (map str any))
@@ -213,17 +214,25 @@
   (def- f64-finite-p ((x f64)) -> bool
     (let ((d (f64- x x))) (f64= d d)))
 
+  ;; Folds an already validated run of at most 18 decimal digits into a fixnum without a token copy.
+  (def- small-decimal ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (small-decimal s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
   ;; Parses an RFC 8259 strict numeric token, rejecting leading zeros, non-finite floats, and integer literals over
   ;; 4300 digits (the BigInt conversion is quadratic; the cap keeps parse linear in the input size).
   (def- parse-number ((s str) (i i64) (n i64))
     (let* ((start i)
-           (i1 (if (and (fx< i n) (fx= (byte s i) 45)) (fx+ i 1) i))
-           (i2 (scan-digits s i1 n)))
+           (neg (fx= (byte s i) 45))
+           (i1 (if neg (fx+ i 1) i))
+           (i2 (scan-digits s i1 n))
+           (digits (fx- i2 i1)))
       (cond
         ((fx= i2 i1)
          (values nil "invalid JSON number" start))
         ;; RFC 8259 forbids leading zeros like 01, -01, 00
-        ((and (fx> (fx- i2 i1) 1) (fx= (byte s i1) 48))
+        ((and (fx> digits 1) (fx= (byte s i1) 48))
          (values nil "leading zero in JSON number" start))
         (t
          (let* ((has-frac (and (fx< i2 n) (fx= (byte s i2) 46)))
@@ -243,18 +252,20 @@
                             e1))
                         i3))
                     (i4 (if has-exp (scan-digits s exp-digits-start n) i3)))
-               (if (and has-exp (fx= i4 exp-digits-start))
-                 (values nil "invalid exponent in JSON number" i3)
-                 (let ((tok (sub s start i4)))
-                   (cond
-                     ((or has-frac has-exp)
-                      (let ((fv (f64 tok)))
-                        (if (f64-finite-p fv)
-                          (values t fv i4)
-                          (values nil "JSON float overflow (non-finite)" start))))
-                     ((fx> (fx- i2 i1) 4300)
-                      (values nil "JSON integer literal exceeds 4300 digits" start))
-                     (t (values t (int tok) i4))))))))))))
+               (cond
+                 ((and has-exp (fx= i4 exp-digits-start))
+                  (values nil "invalid exponent in JSON number" i3))
+                 ((or has-frac has-exp)
+                  (let ((fv (f64 (sub s start i4))))
+                    (if (f64-finite-p fv)
+                      (values t fv i4)
+                      (values nil "JSON float overflow (non-finite)" start))))
+                 ((fx<= digits 18)
+                  (let ((v (small-decimal s i1 i2 0)))
+                    (values t (if neg (fx- 0 v) v) i4)))
+                 ((fx> digits 4300)
+                  (values nil "JSON integer literal exceeds 4300 digits" start))
+                 (t (values t (int (sub s start i4)) i4))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Array & Object parser
@@ -339,16 +350,22 @@
           (t
            (values nil (cat "unexpected character at offset " (str p)) p))))))
 
-  ;; Parses a full JSON document string, returning (cons t val) or (cons nil error-message).
-  (def parse ((s str)) -> ParseResult
+  ;; Parses a full document with a known number of enclosing containers.
+  (def- parse-at-depth ((s str) (depth i64)) -> ParseResult
     (let ((n (len s)))
-      (bind (ok val pos) (parse-value s (bytes-skip-ws s 0) n 0)
+      (bind (ok val pos) (parse-value s (bytes-skip-ws s 0) n depth)
         (if (not ok)
           (cons nil val)
           (let ((end (skip-ws s pos n)))
             (if (fx= end n)
               (cons t val)
               (cons nil (cat "trailing characters at offset " (str end)))))))))
+
+  ;; Parses a full JSON document string, returning (cons t val) or (cons nil error-message).
+  (def parse ((s str)) -> ParseResult (parse-at-depth s 0))
+
+  ;; Parses one complete JSON value as an array item, reserving one level of the nesting limit for its parent.
+  (def parse-array-item ((s str)) -> ParseResult (parse-at-depth s 1))
 
   ;; Parses a full JSON document string (convenience alias for parse).
   (def json-parse ((s str)) -> ParseResult (parse s))
@@ -538,7 +555,7 @@
   ;; parsed value is accepted, so untrusted input can never crash the caller), the key is missing, or not a string.
   (def get-str (m (k str) (fallback str)) -> str
     (if (mapp m)
-      (let ((v (map-get-or m k nil)))
+      (let ((v (get m k)))
         (if (stringp v) v fallback))
       fallback))
 
@@ -549,7 +566,7 @@
   ;; floats, and bignums (so `-> i64` callers never overflow).
   (def get-int (m (k str) (fallback i64)) -> i64
     (if (mapp m)
-      (let ((v (map-get-or m k nil)))
+      (let ((v (get m k)))
         (if (and (numberp v) (not (f64p v))
                  (>= v -1152921504606846976)
                  (<= v 1152921504606846975))

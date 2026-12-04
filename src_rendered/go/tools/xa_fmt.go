@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 402 fns, 0 structs | 20 effectful]
+// [Alien pure view (go) | 405 fns, 0 structs | 20 effectful]
 // effects: sys-exec=17, pmap=2
 package alien
 
@@ -4654,7 +4654,7 @@ func xafTryFoldLetT1(nd any, bound any, flags any) (any, any) {
 						rchg, rhs2 := xafXformNode(xafItemNode(rhsIt), bound, flags)
 						bi2 := func() any { if alTruthy(rchg) { return xafItemWithNode(bi, xafMkListNode([]any{lhsIt, xafItemWithNode(rhsIt, rhs2)}, alAt(bndNd, 2))) }; return bi }()
 						if alTruthy(xafPrognUnwrapOkP(thnNd, thnIt, nb, fctx)) {
-							pchg, pbody2 := xafXformItems(alTail(alAt(thnNd, 1)), nb, flags, nil, nil)
+							pchg, pbody2 := xafXformItems(alTail(alAt(thnNd, 1)), nb, flags)
 							lead := xafAppend(bodyLead, xafStripBlankTriv(xafItemTriv(thnIt), nil))
 							bIts := func() any { if (lead == nil) { return pbody2 }; return alCons(xafPrependTrivToItem(lead, alHead(pbody2)), alTail(pbody2)) }()
 							res := xafMkListNode(alCons(xafMkSymItem(tgt), alCons(bi2, bIts)), alAt(nd, 2))
@@ -5433,7 +5433,7 @@ func xafXformThreadSteps(items any, bound any, flags any, acc any, anyChg any) (
 		if (alEq(alAt(snd, 0), alSym("list")) &&
 			pairp(alAt(snd, 1)) &&
 			alTruthy(xafIsSymNode(xafItemNode(alHead(alAt(snd, 1)))))) {
-			chg, args2 := xafXformItems(alTail(alAt(snd, 1)), bound, flags, nil, nil)
+			chg, args2 := xafXformItems(alTail(alAt(snd, 1)), bound, flags)
 			it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, xafMkListNode(alCons(alHead(alAt(snd, 1)), args2), alAt(snd, 2))) }; return it }()
 			return xafXformThreadSteps(
 				alTail(items),
@@ -5456,22 +5456,68 @@ func xafXformThreadSteps(items any, bound any, flags any, acc any, anyChg any) (
 	}
 }
 
-// Recursive bottom-up CST transformation respecting lexical scope and quotes!
-func xafXformItems(items any, bound any, flags any, acc any, anyChg any) (any, any) {
+// Transform siblings bottom-up, then reverse the rebuilt list after the first edit.
+// local
+func xafXformItemsChanged(items [][]any, bound map[any]any, flags []any, acc [][]any) (any, any) {
 	if (items == nil) {
-		return anyChg, reverse(acc)
+		return true, reverse(acc)
 	} else {
 		it := alHead(items)
-		chg, nd2 := xafXformNode(xafItemNode(it), bound, flags)
-		it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }()
-		return xafXformItems(
-			alTail(items),
-			bound,
-			flags,
-			alCons(it2, acc),
-			alOr(anyChg, func() any { return chg }),
-		)
+		nd := xafItemNode(it)
+		if alEq(alAt(nd, 0), alSym("list")) {
+			chg, nd2 := xafXformNode(nd, bound, flags)
+			return xafXformItemsChanged(
+				alTail(items),
+				bound,
+				flags,
+				alCons(func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }(), acc),
+			)
+		} else {
+			return xafXformItemsChanged(alTail(items), bound, flags, alCons(it, acc))
+		}
 	}
+}
+
+// Copy only the prefix that precedes an actual rewrite.
+// local
+func xafXformItemsPrefix(items [][]any, n int64, acc [][]any) [][]any {
+	if (n == 0) {
+		return acc
+	} else {
+		return xafXformItemsPrefix(alTail(items), alWrap((n - 1)), alCons(alHead(items), acc))
+	}
+}
+
+// Scan unchanged siblings without allocating; only list nodes are transformable.
+// local
+func xafXformItemsLoop(items [][]any, bound map[any]any, flags []any, orig [][]any, n int64) (any, any) {
+	if (items == nil) {
+		return nil, orig
+	} else {
+		it := alHead(items)
+		nd := xafItemNode(it)
+		if alEq(alAt(nd, 0), alSym("list")) {
+			chg, nd2 := xafXformNode(nd, bound, flags)
+			if alTruthy(chg) {
+				return xafXformItemsChanged(
+					alTail(items),
+					bound,
+					flags,
+					alCons(xafItemWithNode(it, nd2), xafXformItemsPrefix(orig, n, nil)),
+				)
+			} else {
+				return xafXformItemsLoop(alTail(items), bound, flags, orig, alWrap((n + 1)))
+			}
+		} else {
+			return xafXformItemsLoop(alTail(items), bound, flags, orig, alWrap((n + 1)))
+		}
+	}
+}
+
+// Transform siblings under one lexical scope, sharing the input list when no node changed.
+// local
+func xafXformItems(items [][]any, bound map[any]any, flags []any) any {
+	return xafXformItemsLoop(items, bound, flags, items, 0)
 }
 
 // Recognize function definition heads (`def`, `defun`, `def-`, `defun-local`).
@@ -5577,7 +5623,7 @@ func xafXformCaseCls(cls any, bound any, flags any, acc any, anyChg any) (any, a
 		ci := alHead(cls)
 		cnd := xafItemNode(ci)
 		if (alEq(alAt(cnd, 0), alSym("list")) && pairp(alAt(cnd, 1))) {
-			chg, b2 := xafXformItems(alTail(alAt(cnd, 1)), bound, flags, nil, nil)
+			chg, b2 := xafXformItems(alTail(alAt(cnd, 1)), bound, flags)
 			ci2 := func() any { if alTruthy(chg) { return xafItemWithNode(ci, xafMkListNode(alCons(alHead(alAt(cnd, 1)), b2), alAt(cnd, 2))) }; return ci }()
 			return xafXformCaseCls(
 				alTail(cls),
@@ -5619,7 +5665,7 @@ func xafXformMatchCls(cls any, bound any, flags any, acc any, anyChg any) (any, 
 				pairp(alTail(rest)) &&
 				pairp(alTail(alTail(rest)))) {
 				chg1, g2 := xafXformNode(xafItemNode(alHead(alTail(rest))), b2, flags)
-				chg2, bd2 := xafXformItems(alTail(alTail(rest)), b2, flags, nil, nil)
+				chg2, bd2 := xafXformItems(alTail(alTail(rest)), b2, flags)
 				chg := alOr(chg1, func() any { return chg2 })
 				ci2 := func() any {
 					if alTruthy(chg) {
@@ -5642,7 +5688,7 @@ func xafXformMatchCls(cls any, bound any, flags any, acc any, anyChg any) (any, 
 					alOr(anyChg, func() any { return chg }),
 				)
 			} else {
-				chg, bd2 := xafXformItems(rest, b2, flags, nil, nil)
+				chg, bd2 := xafXformItems(rest, b2, flags)
 				ci2 := func() any { if alTruthy(chg) { return xafItemWithNode(ci, xafMkListNode(alCons(alHead(alAt(cnd, 1)), bd2), alAt(cnd, 2))) }; return ci }()
 				return xafXformMatchCls(
 					alTail(cls),
@@ -5688,7 +5734,7 @@ func xafXformLetForm(nd any, hn any, bound any, flags any) (any, any) {
 			fbody := alTail(alTail(fitems))
 			fstar := alEqual(fhn, "let*")
 			bchg, b2, nb := xafXformLetBnds(alAt(fbndsNd, 1), bound, bound, fstar, flags, nil, nil)
-			bdchg, bd2 := xafXformItems(fbody, nb, flags, nil, nil)
+			bdchg, bd2 := xafXformItems(fbody, nb, flags)
 			any1 := alOr(flatChg, func() any { return alOr(bchg, func() any { return bdchg }) })
 			cur := func() any {
 				if alTruthy(any1) {
@@ -5756,7 +5802,7 @@ func xafXformLetForm(nd any, hn any, bound any, flags any) (any, any) {
 // Orchestrate then-guard `and` folding, else-if `cond` flattening, and Tier 1/Tier 2 folding on `if` forms.
 func xafXformIfForm(nd any, bound any, flags any) (any, any) {
 	items := alAt(nd, 1)
-	achg, a2 := xafXformItems(alTail(items), bound, flags, nil, nil)
+	achg, a2 := xafXformItems(alTail(items), bound, flags)
 	cur := func() any { if alTruthy(achg) { return xafMkListNode(alCons(alHead(items), a2), alAt(nd, 2)) }; return nd }()
 	gchg, gnd := func() any { if alTruthy(alAt(flags, 3)) { return xafTryThenGuard(cur, bound) }; return alValues(nil, cur) }()
 	cur2 := func() any { if alTruthy(gchg) { return gnd }; return cur }()
@@ -5912,7 +5958,7 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 				b2 := xafBindParamsMap(pitems, b1)
 				hdr, rest1 := xafSkipDefunHeader(alTail(alTail(alTail(items))))
 				ctrs, body := xafSkipDefunContracts(rest1, nil)
-				chg, body2 := xafXformItems(body, b2, flags, nil, nil)
+				chg, body2 := xafXformItems(body, b2, flags)
 				return xafRetListIf(
 					chg,
 					alCons(alHead(items), alCons(alHead(alTail(items)), alCons(nth(2, items), xafAppend(hdr, xafAppend(ctrs, body2))))),
@@ -5947,7 +5993,7 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 				vitems := alAt(xafItemNode(alHead(alTail(items))), 1)
 				b2 := xafBindParamsMap(vitems, bound)
 				chg1, p2 := xafXformNode(xafItemNode(nth(2, items)), bound, flags)
-				chg2, bd2 := xafXformItems(alTail(alTail(alTail(items))), b2, flags, nil, nil)
+				chg2, bd2 := xafXformItems(alTail(alTail(alTail(items))), b2, flags)
 				return xafFinishListNode(
 					alOr(chg1, func() any { return chg2 }),
 					alCons(alHead(items), alCons(alHead(alTail(items)), alCons(xafItemWithNode(nth(2, items), p2), bd2))),
@@ -5960,7 +6006,7 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 				(xafListLen(items) >= 3) &&
 				alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
 				b2 := xafBindParamsMap(alAt(xafItemNode(alHead(alTail(items))), 1), bound)
-				chg, bd2 := xafXformItems(alTail(alTail(items)), b2, flags, nil, nil)
+				chg, bd2 := xafXformItems(alTail(alTail(items)), b2, flags)
 				return xafFinishListNode(
 					chg,
 					alCons(alHead(items), alCons(alHead(alTail(items)), bd2)),
@@ -6014,7 +6060,7 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 				(alEqual(hn, "and") || alEqual(hn, "or")) &&
 				(!(alHas(bound, hn))) &&
 				pairp(alTail(items))) {
-				achg, a2 := xafXformItems(alTail(items), bound, flags, nil, nil)
+				achg, a2 := xafXformItems(alTail(items), bound, flags)
 				fchg, flatA, ftrail := xafFlattenAndorItems(a2, hn, nil, nil, alAt(nd, 2), nil)
 				return xafFinishListNode(
 					alOr(achg, func() any { return fchg }),
@@ -6025,7 +6071,7 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 					flags,
 				)
 			} else {
-				chg, xs2 := xafXformItems(items, bound, flags, nil, nil)
+				chg, xs2 := xafXformItems(items, bound, flags)
 				return xafFinishListNode(chg, xs2, alAt(nd, 2), nd, bound, flags)
 			}
 		}
@@ -6082,7 +6128,7 @@ func xafXformCondCls(cls any, bound any, flags any, acc any, anyChg any) (any, a
 		ci := alHead(cls)
 		cnd := xafItemNode(ci)
 		if alEq(alAt(cnd, 0), alSym("list")) {
-			chg, xs2 := xafXformItems(alAt(cnd, 1), bound, flags, nil, nil)
+			chg, xs2 := xafXformItems(alAt(cnd, 1), bound, flags)
 			ci2 := func() any { if alTruthy(chg) { return xafMkItem(xafItemTriv(ci), xafMkListNode(xs2, alAt(cnd, 2)), xafItemEol(ci)) }; return ci }()
 			return xafXformCondCls(
 				alTail(cls),
@@ -9668,42 +9714,52 @@ func xafDiscoverFiles(files XafStrList, dcfg []any) int64 {
 	}
 }
 
-// Extract every `;` comment outside strings and `|symbol|` literals in exact source order.
-func xafCollectCmtsLoop(s string, i int64, n int64, m any, esc any, acc XafStrList) XafStrList {
-	if (i >= n) {
+// Extract every `;` comment outside literals, skipping whole whitespace and atom runs.
+// local
+func xafCollectCmtsLoop(s string, i int64, n int64, acc XafStrList) XafStrList {
+	p := bytesSkipWs(s, i)
+	if (p >= n) {
 		return reverse(acc)
 	} else {
-		c := alAt(s, i)
-		if alTruthy(xafLitP(m)) {
-			if alTruthy(esc) {
-				return xafCollectCmtsLoop(s, alWrap((i + 1)), n, m, nil, acc)
-			} else if (c == 92) {
-				return xafCollectCmtsLoop(s, alWrap((i + 1)), n, m, true, acc)
-			} else if (c == m) {
-				return xafCollectCmtsLoop(s, alWrap((i + 1)), n, nil, nil, acc)
-			} else {
-				return xafCollectCmtsLoop(s, alWrap((i + 1)), n, m, nil, acc)
-			}
-		} else if (c == 59) {
-			nl := bytesFindByte(s, i, 10)
+		c := alAt(s, p)
+		if (c == 59) {
+			nl := bytesFindByte(s, p, 10)
 			end := func() any { if (nl < 0) { return n }; return nl }()
-			txt := xafTrimRight(alSub(s, i, end))
+			txt := xafTrimRight(alSub(s, p, end))
 			nxt := func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }()
-			return xafCollectCmtsLoop(s, nxt, n, nil, nil, alCons(txt, acc))
-		} else if (alEq(m, 1) && (c == 124)) {
-			return xafCollectCmtsLoop(s, alWrap((i + 1)), n, 1, nil, acc)
+			return xafCollectCmtsLoop(s, nxt, n, alCons(txt, acc))
+		} else if ((c == 34) || (c == 124)) {
+			ok, end, ls := xafSkipLitLoop(s, alWrap((p + 1)), n, c, 0)
+			if alTruthy(ok) {
+				return xafCollectCmtsLoop(s, end, n, acc)
+			} else {
+				return reverse(acc)
+			}
 		} else {
-			return xafCollectCmtsLoop(s, alWrap((i + 1)), n, xafStepMode(c), nil, acc)
+			end := bytesScanAtom(s, p)
+			return xafCollectCmtsLoop(
+				s,
+				func() any { if (p == end) { return alWrap((p + 1)) }; return end }(),
+				n,
+				acc,
+			)
 		}
 	}
 }
 
 // Verify that formatting neither dropped, altered, nor reordered any shebang line or comment.
 func xafCheckCommentsPreserved(before string, after string) bool {
-	sbB := xafShebangEnd(before)
-	sbA := xafShebangEnd(after)
-	return (alEqual(alSub(before, 0, sbB), alSub(after, 0, sbA)) &&
-		alEqual(xafCollectCmtsLoop(before, sbB, alLen(before), nil, nil, nil), xafCollectCmtsLoop(after, sbA, alLen(after), nil, nil, nil)))
+	return alOr(
+		alEqual(before, after),
+		func() any {
+			return func() any {
+				sbB := xafShebangEnd(before)
+				sbA := xafShebangEnd(after)
+				return (alEqual(alSub(before, 0, sbB), alSub(after, 0, sbA)) &&
+					alEqual(xafCollectCmtsLoop(before, sbB, alLen(before), nil), xafCollectCmtsLoop(after, sbA, alLen(after), nil)))
+			}()
+		},
+	)
 }
 
 // Self-test assertion checking exact formatted output, lossless comment preservation, and idempotency.
@@ -10930,9 +10986,23 @@ func xafRunSelfTest() any {
 			xafStCmtOk("comment-after-bar-with-quote", "(def f (x)\n  (list |a\"b| x)) ; real\n", all),
 			func() any {
 				return alAnd(
-					xafStParseErr("reject-unterminated-bar", "(def f () |abc)\n", all),
 					func() any {
-						return xafStParseErr("reject-dotted-vec-after-bar", "(def f () #(|a| . 2))\n", all)
+						s := " \t\r\npre|mid ; first  \r\n|escaped\\|;inside| ; second\n\"escaped\\\";inside\nnext\" ; third\n"
+						ok := alEqual(xafCollectCmtsLoop(s, 0, alLen(s), nil), []any{"; first", "; second", "; third"})
+						if alTruthy(ok) {
+							return true
+						} else {
+							print("[FAIL] comment scanner token boundaries")
+							return nil
+						}
+					}(),
+					func() any {
+						return alAnd(
+							xafStParseErr("reject-unterminated-bar", "(def f () |abc)\n", all),
+							func() any {
+								return xafStParseErr("reject-dotted-vec-after-bar", "(def f () #(|a| . 2))\n", all)
+							},
+						)
 					},
 				)
 			},

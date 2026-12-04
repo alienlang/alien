@@ -41,23 +41,13 @@
   ;; Internal string, whitespace, UTF-8 & numeric-sort helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Checks whether an ASCII byte code is standard whitespace (space, tab, LF, CR).
-  (def- ws-byte-p ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
-
-  ;; Advances forward from index i to the first non-whitespace byte offset.
-  (def- trim-start ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (not (ws-byte-p (char-code-at s i))))
-      i
-      (trim-start s (fx+ i 1) n)))
-
   ;; Recognizes the OpenAI sentinel without allocating a trimmed copy of every payload.
   (def- done-data-p ((s str)) -> bool
     (let* ((n (len s))
-           (start (trim-start s 0 n)))
+           (start (bytes-skip-ws s 0)))
       (and (fx<= (fx+ start 6) n)
            (string-eq-at s start "[DONE]")
-           (fx= (trim-start s (fx+ start 6) n) n))))
+           (fx= (bytes-skip-ws s (fx+ start 6)) n))))
 
   ;; Strips one trailing LF and/or CR line terminator so line classifiers accept raw or chomped lines.
   (def- strip-line-ending ((line str)) -> str
@@ -354,20 +344,18 @@
 
   ;; Dispatches buffered data lines from a line-level SSE state, preserving last-id, retry, and seen-line.
   (def- sse-flush-line-state ((st map))
-    (let ((parts (get st "data-parts"))
-          (last-id (get st "last-id"))
-          (retry (get st "retry"))
-          (seen-line (get st "seen-line")))
-      (if (null parts)
-        (if (fx= (len (get st "event-type")) 0)
-          (cons st nil)
-          (cons (map "data-parts" nil "event-type" "" "last-id" last-id "retry" retry "seen-line" seen-line) nil))
-        (let* ((ev-raw (get st "event-type"))
-               (ev-type (if (fx= (len ev-raw) 0) "message" ev-raw))
-               (data-str (if (null (cdr parts)) (car parts) (string-join (reverse parts) "\n")))
-               (ev (map "event" ev-type "data" data-str "id" last-id))
-               (next-st (map "data-parts" nil "event-type" "" "last-id" last-id "retry" retry "seen-line" seen-line)))
-          (cons next-st ev)))))
+    (let* ((parts (get st "data-parts"))
+           (ev-raw (get st "event-type"))
+           (default-event (fx= (len ev-raw) 0)))
+      (cond
+        ((null parts)
+         (cons (if default-event st (put st "event-type" "")) nil))
+        (t
+         (let* ((ev-type (if default-event "message" ev-raw))
+                (data-str (if (null (cdr parts)) (car parts) (string-join (reverse parts) "\n")))
+                (ev (map "event" ev-type "data" data-str "id" (get st "last-id")))
+                (cleared (put st "data-parts" nil)))
+           (cons (if default-event cleared (put cleared "event-type" "")) ev))))))
 
   ;; Dispatches buffered data lines into an event map if any data: line was seen, preserving last-id, retry, and seen-line.
   ;; Accepts both line state (sse-state-init) and byte-chunk state (sse-chunk-state-init).

@@ -251,7 +251,7 @@
       (cond
         ((not (ok-p pr)) pr)
         ((eq kind 'multi-str)
-         (let ((prev (map-get-or multi-rev name nil)))
+         (let ((prev (get multi-rev name)))
            (ok (cons vals (put multi-rev name (cons (cdr pr) prev))))))
         (t (ok (cons (put vals name (cdr pr)) multi-rev))))))
 
@@ -270,21 +270,22 @@
 
   ;; Looks up a long option entry, synthesizing the built-in "help" flag when not explicitly specified.
   (def- lookup-long ((name str) (by-long SpecMap))
-    (cond
-      ((has by-long name) (get by-long name))
-      ((equal name "help") (vec "help" 'flag "-h" nil))
-      (t nil)))
+    (let ((entry (get by-long name)))
+      (if (and (null entry) (equal name "help"))
+        (vec "help" 'flag "-h" nil)
+        entry)))
 
   ;; Looks up a short option entry, synthesizing built-in "-h" only when neither "-h" nor "help" is user-defined.
   (def- lookup-short ((sh str) (by-short SpecMap) (by-long SpecMap))
-    (cond
-      ((has by-short sh) (get by-short sh))
-      ((and (equal sh "-h") (not (has by-long "help"))) (vec "help" 'flag "-h" nil))
-      (t nil)))
+    (let ((entry (get by-short sh)))
+      (if (and (null entry) (equal sh "-h") (not (has by-long "help")))
+        (vec "help" 'flag "-h" nil)
+        entry)))
 
   ;; Tests whether base names a declared flag, so --no-<base> can turn it off (needed for flags defaulting to t).
   (def- negatable-flag-p ((base str) (by-long SpecMap)) -> bool
-    (and (has by-long base) (eq (at (get by-long base) 1) 'flag)))
+    (let ((entry (get by-long base)))
+      (and (not (null entry)) (eq (at entry 1) 'flag))))
 
   ;; Tests whether tok is "--" or names a known option (declared or built-in --long[=v], --no-<flag>, or -x[...]),
   ;; so a value-taking option never swallows the next option as its separate-token value.
@@ -293,7 +294,7 @@
       (cond
         ((equal tok "--") t)
         ((and (fx> nt 2) (s/starts-with tok "--"))
-         (let* ((eq-i (s/index-of tok "="))
+         (let* ((eq-i (bytes-find-byte tok 2 61))
                 (name (sub tok 2 (if (fx>= eq-i 0) eq-i nt))))
            (or (not (null (lookup-long name by-long)))
                (and (s/starts-with name "no-") (negatable-flag-p (sub name 3 (len name)) by-long)))))
@@ -315,7 +316,7 @@
                   (v2 (finalize-multis (map-keys multi-rev) multi-rev vals)))
              (ok (put v2 "_pos" (reverse p2)))))
           ((and (fx> nt 2) (s/starts-with tok "--"))
-           (let ((eq-i (s/index-of tok "=")))
+           (let ((eq-i (bytes-find-byte tok 2 61)))
              (if (fx>= eq-i 0)
                (let* ((name (sub tok 2 eq-i))
                       (raw (sub tok (fx+ eq-i 1) nt))
@@ -366,7 +367,7 @@
                        (parse-args-loop (cdr rest) by-long by-short (car (cdr ar)) (cdr (cdr ar)) pos-rev))))))
                ((eq (at entry 1) 'flag)
                 (err (cat "flag " sh " does not take a value: " tok)))
-               ((equal tok (cat sh "="))
+               ((and (fx= nt 3) (fx= (byte tok 2) 61))
                 (err (cat "empty value for option " sh "=")))
                (t
                 (let* ((raw0 (sub tok 2 nt))

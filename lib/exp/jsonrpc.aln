@@ -140,7 +140,7 @@
                  (d (at item 3)))
              (if (null ks)
                (check-payload-loop rest max-depth lim)
-               (check-payload-loop (cons (vec 'val (map-get-or m (car ks) nil) d) (cons (vec 'map m (cdr ks) d) rest)) max-depth lim))))))))
+               (check-payload-loop (cons (vec 'val (get m (car ks)) d) (cons (vec 'map m (cdr ks) d) rest)) max-depth lim))))))))
 
   ;; Validates that val fits within max-depth nested JSON containers and exp.json's 4300-digit integer limit.
   (def- check-json-payload (val (max-depth i64))
@@ -186,10 +186,8 @@
   ;; Validates an already-decoded JSON-RPC 2.0 response error object requiring an exact integer code and string message.
   (def- valid-error-obj-p (e) -> bool
     (and (mapp e)
-         (has e "code")
          (let ((c (get e "code")))
            (and (numberp c) (not (f64p c))))
-         (has e "message")
          (stringp (get e "message"))))
 
   ;; Checks whether xs is a proper list containing only string elements.
@@ -211,12 +209,11 @@
       (let ((m (get obj "method")))
         (if (not (stringp m))
           (proto-err (err-invalid-request) "method must be a string" safe-id)
-          (let ((has-params (has obj "params")))
-            (if (and has-params
-                     (let ((p (get obj "params")))
-                       (not (or (mapp p) (vecp p)))))
+          (let* ((p (get obj "params"))
+                 (has-params (not (null p))))
+            (if (and has-params (not (or (mapp p) (vecp p))))
               (proto-err (err-invalid-request) "params must be a JSON object or array" safe-id)
-              (let ((params (if has-params (get obj "params") 'json-null)))
+              (let ((params (if has-params p 'json-null)))
                 (if has-id
                   (cons t (map "kind" 'request
                                "id" safe-id
@@ -258,11 +255,13 @@
   (def- validate-object-frame (val)
     (if (not (mapp val))
       (proto-err (err-invalid-request) "JSON-RPC frame must be a JSON object" 'json-null)
-      (let* ((has-id (has val "id"))
-             (id-valid (if has-id (valid-parsed-id-p (get val "id")) t))
-             (safe-id (if (and has-id id-valid) (normalize-id (get val "id")) 'json-null)))
+      ;; Decoded JSON null is a sentinel symbol, so nil unambiguously means an absent member.
+      (let* ((id (get val "id"))
+             (has-id (not (null id)))
+             (id-valid (valid-parsed-id-p id))
+             (safe-id (if id-valid (normalize-id id) 'json-null)))
         (cond
-          ((or (not (has val "jsonrpc")) (not (equal (get val "jsonrpc") "2.0")))
+          ((not (equal (get val "jsonrpc") "2.0"))
            (proto-err (err-invalid-request) "invalid or missing jsonrpc version (expected \"2.0\")" safe-id))
           ((not id-valid)
            (proto-err (err-invalid-request) "invalid id type (expected number, string, or null)" 'json-null))
@@ -400,10 +399,8 @@
          (fx> (len s) 0)
          (fx< (bytes-find-byte s 0 10) 0)
          (fx< (bytes-find-byte s 0 13) 0)
-         (let ((pr (json/parse (cat "[" s "]"))))
-           (and (car pr)
-                (fx= (len (cdr pr)) 1)
-                (not (null (car (validate-object-frame (at (cdr pr) 0)))))))))
+         (let ((pr (json/parse-array-item s)))
+           (and (car pr) (not (null (car (validate-object-frame (cdr pr)))))))))
 
   ;; Checks that every string element in a proper list satisfies valid-batch-item-str-p.
   (def- valid-batch-items-p (xs) -> bool

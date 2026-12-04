@@ -346,31 +346,24 @@ expand_let_some(Bnds, Body, Ogs, Idx, SomeCtor, NoneCtor) ->
             ['let', [[Osym, Expr]], [match, Osym, [[NoneCtor], Osym], [[SomeCtor, Var], Rest]]]
     end.
 
-%% Builds the short-circuiting let/if chain for and-let*, yielding the last bound value when
-%% body is empty or t when both bindings and body are empty.
+%% Expands only the required short-circuit checks. A user binding can be the test itself because nil is
+%% returned unconditionally on failure. A final body-less initializer is already the result.
 % local
-expand_and_let(Bnds, Body, Vgs, Idx, LastVsym) ->
+expand_and_let(Bnds, Body) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true ->
-            case (not (Body =:= nil orelse Body =:= [])) of
-                true -> seq_body(Body);
-                false -> case (LastVsym =:= nil orelse LastVsym =:= []) of
-                    true -> [quote, true];
-                    false -> LastVsym
-                end
+            case (Body =:= nil orelse Body =:= []) of
+                true -> [quote, true];
+                false -> seq_body(Body)
             end;
         false ->
             B = al_car(Bnds),
-            Var = al_car(B),
-            Expr = al_nth(1, B),
-            Vsym = al_sym((al_str(Vgs) ++ ("_" ++ al_str(Idx)))),
             Rem = al_cdr(Bnds),
-            Rest = expand_and_let(Rem, Body, Vgs, (Idx + 1), Vsym),
-            ThenExpr = case ((Rem =:= nil orelse Rem =:= []) andalso (Body =:= nil orelse Body =:= [])) of
-                true -> Vsym;
-                false -> ['let', [[Var, Vsym]], Rest]
-            end,
-            ['let', [[Vsym, Expr]], ['if', Vsym, ThenExpr, nil]]
+            Var = al_car(B),
+            case ((Rem =:= nil orelse Rem =:= []) andalso (Body =:= nil orelse Body =:= [])) of
+                true -> al_car(al_cdr(B));
+                false -> ['let', [B], ['if', Var, expand_and_let(Rem, Body), nil]]
+            end
     end.
 
 %% Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
@@ -609,7 +602,7 @@ and_let_star_(Bindings, Body) ->
                 true -> error("and-let*: body must be a proper list");
                 false ->
                     _Ok = check_bnds_for(Bindings, "and-let*"),
-                    expand_and_let(Bindings, Body, 'a#', 0, nil)
+                    expand_and_let(Bindings, Body)
             end
     end.
 
