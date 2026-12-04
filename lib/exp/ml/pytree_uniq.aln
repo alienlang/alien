@@ -21,7 +21,7 @@
           tensor-identity-key
           plan-pytree-donation plan-pytree-donation!
           plan-consume-donated plan-check-use plan-check-use-tree
-          analyze-donation-ast
+          analyze-donation-ast pytree-list
           with-donated-pytree)
 
   ;; Structural descriptor for a nested PyTree enabling exact leaf reconstruction.
@@ -566,6 +566,11 @@
                r2
                (pu-check-after-uses donate-syms after-forms))))))))
 
+  ;; Collects the :donate or :live trees of a with-donated-pytree expansion into one list. The macro
+  ;; emits this module-qualified call because a raw (list ...) would call any local binding named list.
+  (def pytree-list (&rest (trees (list any))) -> (list any)
+    trees)
+
   ;; Parses keyword options (:donate, :live, :after) from a with-donated-pytree header tail.
   (def- pu-parse-opts (opts don live aft has-don has-live has-aft)
     (cond
@@ -628,8 +633,8 @@
                        (pu-check-after-uses (cons plan-var (cons leaves-var don-syms)) after-forms)
                        (error "with-donated-pytree: :after must be a list of forms")))
                (_c3 (if (eq (car chk3) 'ok) t (error (str (cdr (cdr chk3))))))
-               (don-expr (if (= (length don-syms) 1) (car don-syms) (cons 'list don-syms)))
-               (live-expr (if (null live-syms) 'nil (cons 'list live-syms))))
+               (don-expr (if (= (length don-syms) 1) (car don-syms) `(pytree-list ,@don-syms)))
+               (live-expr (if (null live-syms) 'nil `(pytree-list ,@live-syms))))
           (if (null after-forms)
             `(let* ((,plan-var (plan-pytree-donation! ,don-expr ,live-expr))
                     (,leaves-var (donationplan-donate-leaves ,plan-var))

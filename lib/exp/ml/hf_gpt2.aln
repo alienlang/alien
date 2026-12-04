@@ -632,16 +632,38 @@
                                      (kvcache-batch-size cache))))
       (cons real-logits real-cache)))
 
-  ;; Scans a list of f64 values returning the index of the maximum element.
+  ;; Scans f64 values for torch.argmax's greedy pick: the first NaN, else the first maximum.
   (def- argmax-f64-loop ((xs (list f64)) (idx i64) (best-idx i64) (best-val f64)) -> i64
-    (if (null xs)
-      best-idx
-      (let ((v (car xs)))
-        (if (f64> v best-val)
-          (argmax-f64-loop (cdr xs) (fx+ idx 1) idx v)
-          (argmax-f64-loop (cdr xs) (fx+ idx 1) best-idx best-val)))))
+    (cond
+      ((null xs) best-idx)
+      ((not (f64= (car xs) (car xs))) idx)
+      ((f64> (car xs) best-val) (argmax-f64-loop (cdr xs) (fx+ idx 1) idx (car xs)))
+      (t (argmax-f64-loop (cdr xs) (fx+ idx 1) best-idx best-val))))
 
-  ;; Returns the greedy argmax token ID from the final sequence position of (1, T, V) logits.
+  ;; Same pick over n elements of storage pv read in place at off, off + st, ..., from index i.
+  (def- argmax-pvec-loop ((pv any) (off i64) (st i64) (i i64) (n i64) (best-idx i64) (best-val f64)) -> i64
+    (if (fx>= i n)
+      best-idx
+      (let ((x (pvec-ref pv (fx+ off (fx* i st)))))
+        (cond
+          ((not (f64= x x)) i)
+          ((f64> x best-val) (argmax-pvec-loop pv off st (fx+ i 1) n i x))
+          (t (argmax-pvec-loop pv off st (fx+ i 1) n best-idx best-val))))))
+
+  ;; Greedy pick over a (1, 1, V) logits row: in place from realized float storage, else via a list.
+  (def- argmax-row ((row ten/Tensor) (vlen i64)) -> i64
+    (if (and (ten/tensor-is-pure-p row)
+             (or (eq (ten/tensor-dtype row) 'f32) (eq (ten/tensor-dtype row) 'f64)
+                 (eq (ten/tensor-dtype row) 'bf16) (eq (ten/tensor-dtype row) 'f16)))
+      (let* ((pv (car (cdr (ten/tensor-storage row))))
+             (off (ten/tensor-offset row))
+             (st (nth-i64 (ten/tensor-strides row) 2))
+             (x0 (pvec-ref pv off)))
+        (if (f64= x0 x0) (argmax-pvec-loop pv off st 1 vlen 0 x0) 0))
+      (let ((vals (ten/tensor-to-list row)))
+        (if (f64= (car vals) (car vals)) (argmax-f64-loop (cdr vals) 1 0 (car vals)) 0))))
+
+  ;; Returns the greedy token ID at the final position of (1, T, V) logits (first NaN, else first max).
   (def gpt2-logits-argmax ((logits ten/Tensor)) -> i64
     (let* ((sh (ten/tensor-shape logits))
            (r (ten/tensor-rank logits)))
@@ -652,8 +674,8 @@
           (if (or (fx<= tlen 0) (fx<= vlen 0))
             (error "gpt2-logits-argmax: sequence length and vocabulary size must be positive")
             (let* ((last-slice (ten/t-slice logits 1 (fx- tlen 1) tlen))
-                   (vals (ten/tensor-to-list last-slice)))
-              (argmax-f64-loop (cdr vals) 1 0 (car vals))))))))
+                   (pick (argmax-row last-slice vlen)))
+              pick))))))
 
   ;; Iteratively runs greedy KV-cached decode steps for rem remaining tokens.
   (def- generate-loop ((cfg Gpt2Config) (params (map str ten/Tensor))
