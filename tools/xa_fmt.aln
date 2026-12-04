@@ -1730,19 +1730,23 @@
                       (fx> (len (xaf-item-eol tst2-it)) 0)
                       (fx> (len (xaf-item-eol thn1-it)) 0)
                       (xaf-item-has-cmts-p els2-it)
+                      (xaf-cst-has-cmts-p (xaf-item-node els2-it))
                       (not (null (xaf-strip-blank-triv (at thn1-nd 2) nil)))
                       (not (xaf-and-splice-ok-p (xaf-item-node tst1-it)))
                       (not (xaf-and-splice-ok-p (xaf-item-node tst2-it))))
                 (values nil nd)
                 (let* ((p1 (xaf-and-parts (xaf-item-node tst1-it)))
                        (p2 (xaf-and-parts (xaf-item-node tst2-it)))
-                       (and-nd (xaf-mk-list-node (cons (xaf-mk-sym-item "and") (xaf-append p1 p2)) nil))
-                       (cmts (xaf-append (xaf-strip-blank-triv (xaf-item-triv tst1-it) nil)
-                               (xaf-append (xaf-strip-blank-triv (xaf-item-triv thn1-it) nil)
-                                           (xaf-strip-blank-triv (xaf-item-triv tst2-it) nil)))))
+                       (lead1 (xaf-strip-blank-triv (xaf-item-triv tst1-it) nil))
+                       (mid-cmts (xaf-append (xaf-strip-blank-triv (xaf-item-triv thn1-it) nil)
+                                             (xaf-strip-blank-triv (xaf-item-triv tst2-it) nil)))
+                       (p2-adj (if (null mid-cmts)
+                                 p2
+                                 (cons (xaf-prepend-triv-to-item mid-cmts (car p2)) (cdr p2))))
+                       (and-nd (xaf-mk-list-node (cons (xaf-mk-sym-item "and") (xaf-append p1 p2-adj)) nil)))
                   (values t (xaf-mk-list-node
                               (list (xaf-mk-sym-item "if")
-                                    (xaf-mk-item cmts and-nd "")
+                                    (xaf-mk-item lead1 and-nd "")
                                     body-it
                                     els1-it)
                               (at nd 2))))))
@@ -7141,6 +7145,12 @@
              (xaf-st-cmt-ok "if-and-andor-comments-preserved"
                "(def f (a b c)\n  (list\n    (if a ; tst1-eol\n      (if b ; tst2-eol\n        42\n        nil)\n      nil)\n    (and a (and ; spliced-hd\n      b c ; inner-trail\n      ) ; outer-trail\n      )))\n"
                all)
+             (xaf-st-cmt-ok "then-guard-inner-else-quote-comment"
+               "(def f (a b)\n  (if a\n    (if b\n      1\n      ' ; qc\n      foo)\n    'foo))\n"
+               all)
+             (xaf-st-cmt-ok "then-guard-tst1-inner-vs-between-comment-order"
+               "(def f ()\n  (if #(\n; c1\n    \"abc\")\n; c4\n    (if (cons ; c5\n          \"a\" \"b\")\n      1\n      'err)\n    'err))\n"
+               all)
              (xaf-all-pass
                (xaf-st-cmt-ok "nested-quote-comment" "(def nq ()\n  ' ; q1\n  'a)\n" all)
                (xaf-st-parse-err "reject-dotted-vec" "(def dv () #(1 . 2))\n" all))
@@ -7298,7 +7308,7 @@
              (xaf-run-n08-n09-self-tests)
              (xaf-run-wave-t7-self-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 181/181 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 183/183 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
 
 ;;; ============================================================================
@@ -7404,9 +7414,9 @@
         ((equal a "--no-and")
          (xaf-parse-cli (cdr args) in-place check-only self-test (put flags 3 nil) dcfg files))
         ((equal a "--fold-macros")
-         (xaf-parse-cli (cdr args) in-place check-only self-test (put flags 4 t) dcfg files))
+         (xaf-parse-cli (cdr args) in-place check-only self-test (put (put flags 4 t) 6 t) dcfg files))
         ((equal a "--fold-discovered")
-         (xaf-parse-cli (cdr args) in-place check-only self-test (vec nil nil nil nil t t) dcfg files))
+         (xaf-parse-cli (cdr args) in-place check-only self-test (put (put flags 4 t) 5 t) dcfg files))
         ((equal a "--discover-macros")
          (xaf-parse-cli (cdr args) in-place check-only self-test flags (put (put dcfg 0 t) 5 t) files))
         ((equal a "--discover-higher-order")
@@ -7457,14 +7467,17 @@
 
 ;; Parse argv using shared CLI defaults; discovery tracks explicit mode/tuning even when values equal defaults.
 (def xaf-cli-config (args)
-  (xaf-parse-cli args nil nil nil (vec t t t t nil nil) (vec nil "auto-mac-" 25 15 nil nil nil) nil))
+  (xaf-parse-cli args nil nil nil (vec t t t t nil nil nil) (vec nil "auto-mac-" 25 15 nil nil nil) nil))
 
 ;; Reject combinations that would silently ignore a requested CLI action or setting.
 (def xaf-cli-mode-error (in-place check-only self-test flags dcfg files)
-  (let ((formatting (or (not (at flags 0)) (not (at flags 1)) (not (at flags 2))
-                        (not (at flags 3)) (at flags 4)))
-        (discovery (at dcfg 0))
-        (tuning (at dcfg 6)))
+  (let* ((no-xform (or (not (at flags 0)) (not (at flags 1)) (not (at flags 2))
+                       (not (at flags 3))))
+         (fold-mac (at flags 6))
+         (fold-disc (at flags 5))
+         (formatting (or no-xform (at flags 4) fold-mac fold-disc))
+         (discovery (at dcfg 0))
+         (tuning (at dcfg 6)))
     (cond
       ((and self-test (or in-place check-only discovery tuning formatting (not (null files))))
        "--self-test cannot be combined with formatting, discovery, or file arguments")
@@ -7476,6 +7489,10 @@
        "discovery tuning requires --discover-macros or --discover-higher-order")
       ((and discovery (or in-place check-only formatting))
        "macro discovery cannot be combined with -i/--in-place, --check, or formatting flags")
+      ((and fold-mac fold-disc)
+       "--fold-macros and --fold-discovered are mutually exclusive")
+      ((and fold-disc no-xform)
+       "--fold-discovered cannot be combined with --no-letstar/--no-thread/--no-cond/--no-and")
       ((and (null files) (or in-place check-only discovery formatting))
        "at least one input file is required")
       (t nil))))
@@ -7495,6 +7512,10 @@
          (r-both (sys-exec (list self "--discover-macros" "--discover-higher-order" "unused.aln") ""))
          (r-reversed (sys-exec (list self "--discover-higher-order" "--discover-macros" "unused.aln") ""))
          (r-tuning (sys-exec (list self "--discover-prefix" "foo" "unused.aln") ""))
+         (r-fmf (sys-exec (list self "--fold-macros" "--fold-discovered" "unused.aln") ""))
+         (r-fdf (sys-exec (list self "--fold-discovered" "--fold-macros" "unused.aln") ""))
+         (r-fnox1 (sys-exec (list self "--no-letstar" "--fold-discovered" "unused.aln") ""))
+         (r-fnox2 (sys-exec (list self "--fold-discovered" "--no-and" "unused.aln") ""))
          (r-empty (sys-exec (list self "--check") ""))
          (ok (and (fx= (nth 0 r-check) 2) (fx>= (string-find (nth 2 r-check) "macro discovery cannot be combined" 0) 0)
                   (fx= (nth 0 r-write) 2) (fx>= (string-find (nth 2 r-write) "macro discovery cannot be combined" 0) 0)
@@ -7502,6 +7523,10 @@
                   (fx= (nth 0 r-both) 2) (fx>= (string-find (nth 2 r-both) "mutually exclusive" 0) 0)
                   (fx= (nth 0 r-reversed) 2) (equal (nth 2 r-reversed) (nth 2 r-both))
                   (fx= (nth 0 r-tuning) 2) (fx>= (string-find (nth 2 r-tuning) "discovery tuning requires" 0) 0)
+                  (fx= (nth 0 r-fmf) 2) (fx>= (string-find (nth 2 r-fmf) "mutually exclusive" 0) 0)
+                  (fx= (nth 0 r-fdf) 2) (equal (nth 2 r-fdf) (nth 2 r-fmf))
+                  (fx= (nth 0 r-fnox1) 2) (fx>= (string-find (nth 2 r-fnox1) "--fold-discovered cannot be combined" 0) 0)
+                  (fx= (nth 0 r-fnox2) 2) (equal (nth 2 r-fnox2) (nth 2 r-fnox1))
                   (xaf-st-self-test-conflict-p (list "--discover-macros"))
                   (xaf-st-self-test-conflict-p (list "--no-letstar"))
                   (xaf-st-self-test-conflict-p (list "--discover-prefix" "foo"))
@@ -7533,4 +7558,8 @@
             (print (xaf-usage-line))
             0)
            ((at dcfg 0) (xaf-discover-files files dcfg))
-           (t (xaf-process-files files in-place check-only flags 0))))))))
+           (t
+            (let ((eff-flags (if (at flags 5)
+                               (vec nil nil nil nil t t)
+                               (vec (at flags 0) (at flags 1) (at flags 2) (at flags 3) (at flags 4) nil))))
+              (xaf-process-files files in-place check-only eff-flags 0)))))))))

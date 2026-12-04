@@ -15843,15 +15843,45 @@
 ;;; 12. Standalone CLI Entry Point (xa-cli-main)
 ;;; ============================================================================
 
+;; Check whether a second primary CLI mode is requested and return an error message on conflict.
+(def xae-cli-set-mode (cur next)
+  (if (null cur)
+    nil
+    (cat "Conflicting CLI modes: cannot combine " (str cur) " with " (str next))))
+
+;; Reject option combinations that the active alien-eval mode would otherwise silently ignore.
+(def xae-cli-mode-err (mode call-fn args-str (raw-flag bool) (contracts bool))
+  (cond
+    ((and (not (eq mode 'eval-file)) (not (null call-fn)))
+     "--call is only valid with --eval-file")
+    ((and (not (eq mode 'eval-file)) (not (null args-str)))
+     "--args is only valid with --eval-file")
+    ((and (eq mode 'eval-file) (null call-fn) (not (null args-str)))
+     "--args requires --call with --eval-file")
+    ((and (eq mode 'self-test) raw-flag)
+     "--raw cannot be combined with --self-test")
+    ((and (eq mode 'self-test) contracts)
+     "--check-contracts cannot be combined with --self-test")
+    ((and (eq mode 'dist-node2) (or raw-flag contracts))
+     "--dist-node2 cannot be combined with --raw or --check-contracts")
+    (t nil)))
+
 ;; Parse flags once so a path or argument that spells --check-contracts stays data.
 (def xae-cli-parse ((argv xae-str-list) mode eval-file call-fn args-str (raw-flag bool) eval-expr dist-args (contracts bool)) -> vec
   (if (null argv)
-    (vec mode eval-file call-fn args-str raw-flag eval-expr dist-args contracts)
+    (let ((merr (if (or (null mode) (eq mode 'help) (eq mode 'err))
+                  nil
+                  (xae-cli-mode-err mode call-fn args-str raw-flag contracts))))
+      (if (not (null merr))
+        (vec 'err merr)
+        (vec mode eval-file call-fn args-str raw-flag eval-expr dist-args contracts)))
     (let ((a (car argv))
           (rem (cdr argv)))
       (cond
         ((equal a "--")
-         (vec mode eval-file call-fn args-str raw-flag eval-expr dist-args contracts))
+         (if (not (null rem))
+           (vec 'err (cat "Unexpected argument after --: " (car rem)))
+           (xae-cli-parse nil mode eval-file call-fn args-str raw-flag eval-expr dist-args contracts)))
         ((or (equal a "--gc-size") (equal a "--gc-thresh"))
          (if (pairp rem)
            (xae-cli-parse (cdr rem) mode eval-file call-fn args-str raw-flag eval-expr dist-args contracts)
@@ -15863,13 +15893,19 @@
         ((or (equal a "--help") (equal a "-h"))
          (vec 'help))
         ((equal a "--self-test")
-         (xae-cli-parse rem 'self-test eval-file call-fn args-str raw-flag eval-expr dist-args contracts))
+         (let ((cerr (xae-cli-set-mode mode 'self-test)))
+           (if (not (null cerr))
+             (vec 'err cerr)
+             (xae-cli-parse rem 'self-test eval-file call-fn args-str raw-flag eval-expr dist-args contracts))))
         ((equal a "--raw")
          (xae-cli-parse rem mode eval-file call-fn args-str t eval-expr dist-args contracts))
         ((equal a "--eval-file")
-         (if (pairp rem)
-           (xae-cli-parse (cdr rem) 'eval-file (car rem) call-fn args-str raw-flag eval-expr dist-args contracts)
-           (vec 'err "Missing path for --eval-file")))
+         (let ((cerr (xae-cli-set-mode mode 'eval-file)))
+           (cond
+             ((not (null cerr)) (vec 'err cerr))
+             ((pairp rem)
+              (xae-cli-parse (cdr rem) 'eval-file (car rem) call-fn args-str raw-flag eval-expr dist-args contracts))
+             (t (vec 'err "Missing path for --eval-file")))))
         ((equal a "--call")
          (if (pairp rem)
            (xae-cli-parse (cdr rem) mode eval-file (car rem) args-str raw-flag eval-expr dist-args contracts)
@@ -15879,14 +15915,20 @@
            (xae-cli-parse (cdr rem) mode eval-file call-fn (car rem) raw-flag eval-expr dist-args contracts)
            (vec 'err "Missing sexp for --args")))
         ((equal a "--eval")
-         (if (pairp rem)
-           (xae-cli-parse (cdr rem) 'eval-expr eval-file call-fn args-str raw-flag (car rem) dist-args contracts)
-           (vec 'err "Missing expr for --eval")))
+         (let ((cerr (xae-cli-set-mode mode 'eval-expr)))
+           (cond
+             ((not (null cerr)) (vec 'err cerr))
+             ((pairp rem)
+              (xae-cli-parse (cdr rem) 'eval-expr eval-file call-fn args-str raw-flag (car rem) dist-args contracts))
+             (t (vec 'err "Missing expr for --eval")))))
         ((equal a "--dist-node2")
-         (if (and (pairp rem) (pairp (cdr rem)) (pairp (cddr rem)))
-           (xae-cli-parse (cdr (cddr rem)) 'dist-node2 eval-file call-fn args-str raw-flag eval-expr
-                          (list (car rem) (cadr rem) (nth 2 rem)) contracts)
-           (vec 'err "Missing args for --dist-node2")))
+         (let ((cerr (xae-cli-set-mode mode 'dist-node2)))
+           (cond
+             ((not (null cerr)) (vec 'err cerr))
+             ((and (pairp rem) (pairp (cdr rem)) (pairp (cddr rem)))
+              (xae-cli-parse (cdr (cddr rem)) 'dist-node2 eval-file call-fn args-str raw-flag eval-expr
+                             (list (car rem) (cadr rem) (nth 2 rem)) contracts))
+             (t (vec 'err "Missing args for --dist-node2")))))
         (t
          (vec 'err (cat "Unknown CLI option: " a)))))))
 

@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Verify force installs a catch-return barrier while allowing catch-return strictly inside a future.
+
+;; Confirm return-val cannot cross force to an outer catch-return, while an inner catch-return works.
+(def main () !try
+  (let ((outer-r (xa-try (lambda ()
+                           (catch-return
+                             (let ((f (future (return-val 7))))
+                               (force f))))))
+        (inner-r (xa-try (lambda ()
+                           (let ((f (future (catch-return (return-val 7)))))
+                             (force f))))))
+    (list (at outer-r 0) inner-r)))

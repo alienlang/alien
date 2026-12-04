@@ -4477,6 +4477,12 @@
         ((= tag 0) (xaire-format-sexp-loop rem (cons item out)))
         ((and (pairp item) (eq (car item) xaire-fmt-raw-tag))
          (xaire-format-sexp-loop rem (cons (cdr item) out)))
+        ((and (pairp item)
+              (eq (car item) 'quote)
+              (pairp (cdr item))
+              (not (eq (car (cdr item)) xaire-fmt-raw-tag))
+              (null (cdr (cdr item))))
+         (xaire-format-sexp-loop (cons (cons 1 (car (cdr item))) rem) (cons "'" out)))
         ((pairp item)
          (let ((col (xaire-collect-reified-pair item nil)))
            (xaire-format-sexp-loop
@@ -4715,6 +4721,13 @@
          (bind (okk res) (xaire-val-is-kind-p (nth 0 vals) "future" dgen mem)
            (if (null okk) (values nil res) (values t (list (if res t nil)))))
          (values nil (list 'trap "arity" "rt_b_futurep expects 1 arg"))))
+      ((equal rname "rt_b_error")
+       (if (null vals)
+         (values nil (list 'trap "user" "error"))
+         (bind (okf parts) (xaire-fmt-trap-vals vals dgen mem nil)
+           (if (null okf)
+             (values nil parts)
+             (values nil (list 'trap "user" (xaire-join-sp parts)))))))
       ((or (equal rname "rt_cons_slow") (equal rname "rt_b_cons"))
        (if (= (xaire-list-len vals) 2)
          (values t (list (xaire-wrap-arena (cons (nth 0 vals) (nth 1 vals)) astk)))
@@ -6664,6 +6677,12 @@
                                    (nth 5 fr) (nth 6 fr) (nth 7 fr) (xaire-rg-add rg (nth 8 fr))
                                    (nth 9 fr) (nth 10 fr) (nth 11 fr))
                              (cdr cstk))))
+                    ((eq (car (car cstk)) 'task-frame)
+                     (let ((fr (car cstk)))
+                       (cons (list 'task-frame (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr)
+                                   (nth 5 fr) (nth 6 fr) (nth 7 fr) (xaire-rg-add rg (nth 8 fr))
+                                   (nth 9 fr) (nth 10 fr) (nth 11 fr) (nth 12 fr))
+                             (cdr cstk))))
                     (t
                      (let ((fr (car cstk)))
                        (cons (list (nth 0 fr) (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr)
@@ -6756,6 +6775,23 @@
     (let ((ch (char-code-at name i)))
       (xaire-packed-builtin-label name (fx+ i 1) (cons (bytes-byte (if (fx= ch 45) 95 ch)) acc)))))
 
+;; Populates a map from alternating key/value arguments for first-class `map` closure calls.
+(def xaire-rt-map-ctor-loop ((rest xaae-any-list) (acc any) (dgen xaae-gen-set) (agen xaae-int-map) (mem xaae-mem-map) (astk xaae-arena-stack))
+  (cond
+    ((null rest) (values t (list (xaire-wrap-arena acc astk))))
+    ((null (cdr rest))
+     (values nil (list 'trap "arity" "map expects even number of key/value arguments\n")))
+    (t
+     (let ((kv (car rest))
+           (vv (cadr rest)))
+       (bind (okc err) (xaire-check-no-dead-wl (list kv) dgen agen)
+         (if (null okc)
+           (values nil err)
+           (bind (okd dk) (xaire-deref-mem kv dgen mem)
+             (if (null okd)
+               (values nil dk)
+               (xaire-rt-map-ctor-loop (cddr rest) (xaire-map-put-key acc dk vv mem) dgen agen mem astk)))))))))
+
 ;; Dispatches `__xa_b_*` first-class builtin closures inside `call.clo`.
 (def xaire-call-builtin-vals ((bname str) (vals xaae-any-list) (st xaae-state)) !try
   (let ((dgen (xaire-st-dgen st))
@@ -6763,6 +6799,9 @@
         (mem (xaire-st-mem st)))
     (cond
       ((equal bname "vec") (xaire-call-rt "rt_b_vec" vals st))
+      ((equal bname "error") (xaire-call-rt "rt_b_error" vals st))
+      ((equal bname "map") (xaire-rt-map-ctor-loop vals (map) dgen (xaire-st-agen st) mem astk))
+      ((or (equal bname "future") (equal bname "__xa_future")) (xaire-call-rt "rt_b_future" vals st))
       ((equal bname "+")
        (cond
          ((null vals) (values t (list 0)))
@@ -6952,7 +6991,7 @@
         (xaire-st-asize st) (nth 6 tf)))
 
 ;; Unwinds arenas to a specific `'try-frame`'s saved depth and delivers `#(err msg)` to its continuation.
-(def xaire-unwind-trap-frame ((trap-res xaae-any-list) (tf xaae-any-list) (outer-cstk xaae-any-list) (st xaae-state))
+(def xaire-unwind-trap-frame ((trap-res xaae-any-list) (tf xaae-any-list) (outer-cstk xaae-any-list) (st xaae-state)) (!io !try)
   (let* ((ua (xaire-unwind-arenas-to (xaire-st-astk st) (nth 11 tf) (xaire-st-dgen st)))
          (nastk (car ua))
          (ndgen (cdr ua))
@@ -6961,7 +7000,7 @@
     (xaire-return-rvals (list err-vec) (nth 7 tf) (nth 9 tf) st-out)))
 
 ;; Catches non-fuel `'trap` outcomes into the nearest enclosing `'try-frame`; passes through `'done`, `'fact-fail`, `"fuel"`, and uncaught traps.
-(def xaire-unwind-trap ((res xaae-any-list) (st xaae-state))
+(def xaire-unwind-trap ((res xaae-any-list) (st xaae-state)) (!io !try)
   (if (and (pairp res) (eq (car res) 'trap) (not (equal (nth 1 res) "fuel")))
     (bind (tf outer-cstk) (xaire-find-try-frame (xaire-st-cstk st))
       (if (null tf)
@@ -6970,8 +7009,8 @@
     (values nil res)))
 
 ;; Delivers runtime/builtin return values to the current call's destinations, or directly
-;; to the caller frame (popping stale catches and unwinding `'try-frame` boundaries) on tail calls.
-(def xaire-return-rvals ((rvals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state))
+;; to the caller frame (popping stale catches and unwinding `'try-frame`/`'task-frame` boundaries) on tail calls.
+(def xaire-return-rvals ((rvals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
   (let ((fn (xaire-st-fn st))
         (blk (xaire-st-blk st))
         (pc (xaire-st-pc st))
@@ -7004,6 +7043,10 @@
                           (v0 (if (pairp rvals1) (car rvals1) nil))
                           (ok-vec (xaire-wrap-arena (vec 'ok v0) nastk)))
                      (xaire-return-rvals (list ok-vec) (nth 7 fr) (nth 9 fr) st-out))))
+                ((eq (car fr) 'task-frame)
+                 (if (null okrg)
+                   (xaire-unwind-trap rvals1 st)
+                   (xaire-resume-task-frame rvals1 fr (cdr cstk) st)))
                 ((null okrg) (xaire-unwind-trap rvals1 st))
                 ((eq (car fr) 'root-rg)
                  (values nil (cons 'done (xaire-reify-mem-list rvals1 mem dgen nil))))
@@ -7033,7 +7076,7 @@
                                (xaire-st-data st) (xaire-st-fmap st) chkf (vec-ref st 18) rfid (xaire-st-asize st) rclo))))))))))))))
 
 ;; Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`.
-(def xaire-exec-write-stdout ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) !io
+(def xaire-exec-write-stdout ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
   (if (not (= (xaire-list-len vals) 1))
     (values nil (list 'trap "arity" "rt_b_write_stdout expects 1 arg"))
     (bind (okd dv) (xaire-deref (nth 0 vals) (xaire-st-dgen st))
@@ -7095,7 +7138,210 @@
                  (values t res)
                  (xaire-unwind-trap res st-try))))))))))
 
-;; Evaluates `rt_b_force` by invoking the future's wrapped closure thunk in either tail or non-tail position.
+;; Builds a state with a newly pushed `'task-frame` catch-return barrier (`kstk = nil`) for parallel/future tasks.
+(def xaire-push-task-frame ((st xaae-state) (dsts xaae-any-list) (is-tail bool) (tstate any)) -> xaae-state
+  (let* ((nfid (xaire-st-nfid st))
+         (astk (xaire-st-astk st))
+         (tf (list 'task-frame
+                   (xaire-st-fn st)
+                   (xaire-st-blk st)
+                   (xaire-st-pc st)
+                   (xaire-st-env st)
+                   (xaire-st-cfid st)
+                   (xaire-st-cur-clo st)
+                   dsts
+                   nil
+                   is-tail
+                   (xaire-st-kstk st)
+                   (xaire-list-len astk)
+                   tstate)))
+    (vec (xaire-st-fn st) (xaire-st-blk st) (xaire-st-pc st) (xaire-st-env st)
+          (cons tf (xaire-st-cstk st))
+          nil
+          astk
+          (xaire-st-ngen st) (xaire-st-dgen st) (xaire-st-agen st)
+          (xaire-st-mem st) (xaire-st-hp st) (xaire-st-tc st)
+          (xaire-st-fuel st) (xaire-st-cyc st)
+          (xaire-st-data st) (xaire-st-fmap st) (xaire-st-chkf st)
+          (+ nfid 1) nfid (xaire-st-asize st) (xaire-st-cur-clo st))))
+
+;; Advances an active `'task-frame` to its next continuation state with `rgs = nil` and `kstk = nil`.
+(def xaire-next-task-st ((fr xaae-any-list) (outer-cstk xaae-any-list) (nastk xaae-arena-stack) (ndgen xaae-gen-set) (tstate any) (st xaae-state)) -> xaae-state
+  (let* ((nfid (xaire-st-nfid st))
+         (nfr (list 'task-frame
+                    (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr)
+                    (nth 5 fr) (nth 6 fr) (nth 7 fr) nil
+                    (nth 9 fr) (nth 10 fr) (nth 11 fr) tstate)))
+    (vec (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr)
+          (cons nfr outer-cstk)
+          nil
+          nastk
+          (xaire-st-ngen st) ndgen (xaire-st-agen st)
+          (xaire-st-mem st) (xaire-st-hp st) (xaire-st-tc st)
+          (- (xaire-st-fuel st) 1) (+ (xaire-st-cyc st) 1)
+          (xaire-st-data st) (xaire-st-fmap st) (xaire-st-chkf st)
+          (+ nfid 1) nfid (xaire-st-asize st) (nth 6 fr))))
+
+;; Resumes a `'task-frame` continuation with the completed subtask value, stepping to the next subtask or returning to caller.
+(def xaire-resume-task-frame ((rvals xaae-any-list) (fr xaae-any-list) (outer-cstk xaae-any-list) (st xaae-state)) (!io !try)
+  (let* ((dgen (xaire-st-dgen st))
+         (ua (xaire-unwind-arenas-to (xaire-st-astk st) (nth 11 fr) dgen))
+         (nastk (car ua))
+         (ndgen (cdr ua))
+         (v0 (if (pairp rvals) (car rvals) nil))
+         (ts (nth 12 fr))
+         (kind (car ts)))
+    (cond
+      ((eq kind 'force)
+       (let ((st-out (xaire-restore-try-st fr outer-cstk nastk ndgen st)))
+         (xaire-return-rvals (list v0) (nth 7 fr) (nth 9 fr) st-out)))
+      ((eq kind 'par-run)
+       (let ((rem (nth 1 ts))
+             (nacc (cons v0 (nth 2 ts))))
+         (cond
+           ((null rem)
+            (let ((st-out (xaire-restore-try-st fr outer-cstk nastk ndgen st))
+                  (res-v (xaire-wrap-arena (xaire-list-to-vec (reverse nacc)) nastk)))
+              (xaire-return-rvals (list res-v) (nth 7 fr) (nth 9 fr) st-out)))
+           ((<= (xaire-st-fuel st) 0)
+            (values nil (list 'trap "fuel" "fuel limit exhausted")))
+           (t
+            (let ((st-next (xaire-next-task-st fr outer-cstk nastk ndgen (list 'par-run (cdr rem) nacc) st)))
+              (xaire-exec-clo-call (car rem) nil nil t st-next))))))
+      ((eq kind 'pmap)
+       (let ((fclo (nth 1 ts))
+             (rem (nth 2 ts))
+             (nacc (cons v0 (nth 3 ts))))
+         (cond
+           ((null rem)
+            (let ((st-out (xaire-restore-try-st fr outer-cstk nastk ndgen st))
+                  (res-l (xaire-wrap-arena (reverse nacc) nastk)))
+              (xaire-return-rvals (list res-l) (nth 7 fr) (nth 9 fr) st-out)))
+           ((<= (xaire-st-fuel st) 0)
+            (values nil (list 'trap "fuel" "fuel limit exhausted")))
+           (t
+            (let ((st-next (xaire-next-task-st fr outer-cstk nastk ndgen (list 'pmap fclo (cdr rem) nacc) st)))
+              (xaire-exec-clo-call fclo (list (car rem)) nil t st-next))))))
+      ((eq kind 'pmap-vec)
+       (let ((fclo (nth 1 ts))
+             (rem (nth 2 ts))
+             (nacc (cons v0 (nth 3 ts))))
+         (cond
+           ((null rem)
+            (let ((st-out (xaire-restore-try-st fr outer-cstk nastk ndgen st))
+                  (res-v (xaire-wrap-arena (xaire-list-to-vec (reverse nacc)) nastk)))
+              (xaire-return-rvals (list res-v) (nth 7 fr) (nth 9 fr) st-out)))
+           ((<= (xaire-st-fuel st) 0)
+            (values nil (list 'trap "fuel" "fuel limit exhausted")))
+           (t
+            (let ((st-next (xaire-next-task-st fr outer-cstk nastk ndgen (list 'pmap-vec fclo (cdr rem) nacc) st)))
+              (xaire-exec-clo-call fclo (list (car rem)) nil t st-next))))))
+      ((eq kind 'pfold-map)
+       (let ((mclo (nth 1 ts))
+             (cclo (nth 2 ts))
+             (acc (nth 3 ts))
+             (rem (nth 4 ts)))
+         (if (<= (xaire-st-fuel st) 0)
+           (values nil (list 'trap "fuel" "fuel limit exhausted"))
+           (let ((st-next (xaire-next-task-st fr outer-cstk nastk ndgen (list 'pfold-comb mclo cclo rem) st)))
+             (xaire-exec-clo-call cclo (list acc v0) nil t st-next)))))
+      ((eq kind 'pfold-comb)
+       (let ((mclo (nth 1 ts))
+             (cclo (nth 2 ts))
+             (rem (nth 3 ts)))
+         (cond
+           ((null rem)
+            (let ((st-out (xaire-restore-try-st fr outer-cstk nastk ndgen st)))
+              (xaire-return-rvals (list v0) (nth 7 fr) (nth 9 fr) st-out)))
+           ((<= (xaire-st-fuel st) 0)
+            (values nil (list 'trap "fuel" "fuel limit exhausted")))
+           (t
+            (let ((st-next (xaire-next-task-st fr outer-cstk nastk ndgen (list 'pfold-map mclo cclo v0 (cdr rem)) st)))
+              (xaire-exec-clo-call mclo (list (car rem)) nil t st-next))))))
+      (t (values nil (list 'trap "user" "unknown task-frame state"))))))
+
+;; Validates that every item in a list is a live closure value before starting parallel execution.
+(def xaire-check-all-clos ((xs xaae-any-list) (dgen xaae-gen-set) (rname str))
+  (if (null xs)
+    (values t t)
+    (bind (ok dv) (xaire-deref (car xs) dgen)
+      (cond
+        ((null ok) (values nil dv))
+        ((not (xaire-tag-head-p dv 'xaire-clo))
+         (values nil (list 'trap "type" (cat rname " expects closures"))))
+        (t (xaire-check-all-clos (cdr xs) dgen rname))))))
+
+;; Extracts elements of a host or AIR-L heap vector, trapping on non-vector or dead arena references.
+(def xaire-extract-vec-elems ((v any) (dgen xaae-gen-set) (agen xaae-int-map) (mem xaae-mem-map) (rname str))
+  (bind (ok dv) (xaire-packed-deref v dgen agen mem)
+    (cond
+      ((null ok) (values nil dv))
+      ((vecp dv) (values t (xaire-vec-to-list dv)))
+      ((and (xaire-tag-head-p dv 'xaire-href) (= (nth 2 dv) 5)
+            (equal (xaire-href-hdr-kind (nth 1 dv) mem) 104))
+       (let ((vlen (xaire-unwrap-int (xaire-mem-load mem (+ (nth 1 dv) 8) "i64"))))
+         (values t (xaire-href-vec-to-list mem (nth 1 dv) 0 vlen nil))))
+      (t (values nil (list 'trap "type" (cat rname " expects vec")))))))
+
+;; Extracts elements from a host packed numeric vector into a list of runtime values for `rt_b_pfold`.
+(def xaire-extract-host-packed-loop ((v any) (kind sym) (i i64) (n i64) (astk xaae-arena-stack) (acc xaae-any-list)) -> xaae-any-list
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((el (cond
+                ((eq kind 'i64)
+                 (let ((iv (i64-vec-ref v i)))
+                   (if (xaire-fixnum-p iv) iv (xaire-wrap-arena iv astk))))
+                ((eq kind 'f64) (xaire-wrap-arena (f64-vec-ref v i) astk))
+                ((eq kind 'f32) (xaire-wrap-arena (f32-vec-ref v i) astk))
+                ((eq kind 'i32) (i32-vec-ref v i))
+                (t (u8-vec-ref v i)))))
+      (xaire-extract-host-packed-loop v kind (fx+ i 1) n astk (cons el acc)))))
+
+;; Extracts elements from an AIR-L heap packed numeric vector into a list of runtime values for `rt_b_pfold`.
+(def xaire-extract-href-packed-loop ((mem xaae-mem-map) (addr any) (hk i64) (i i64) (n i64) (astk xaae-arena-stack) (acc xaae-any-list)) -> xaae-any-list
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((el (cond
+                ((= hk 136)
+                 (let ((iv (xaire-unwrap-int (xaire-mem-load mem (+ addr 16 (* i 8)) "i64"))))
+                   (if (xaire-fixnum-p iv) iv (xaire-wrap-arena iv astk))))
+                ((= hk 56)
+                 (xaire-wrap-arena (xaire-unwrap-f64 (xaire-mem-load mem (+ addr 16 (* i 8)) "f64")) astk))
+                ((= hk 88)
+                 (xaire-wrap-arena (xaire-unwrap-f64 (xaire-mem-load mem (+ addr 16 (* i 4)) "f32")) astk))
+                ((= hk 184)
+                 (xaire-unwrap-int (xaire-mem-load mem (+ addr 16 (* i 4)) "i32")))
+                (t (fxand (xaire-unwrap-int (xaire-mem-load mem (+ addr 16 i) "i8")) 255)))))
+      (xaire-extract-href-packed-loop mem addr hk (fx+ i 1) n astk (cons el acc)))))
+
+;; Extracts elements from any collection supported by `rt_b_pfold` (list, vec, or packed numeric vector).
+(def xaire-extract-pfold-elems ((xs any) (dgen xaae-gen-set) (agen xaae-int-map) (mem xaae-mem-map) (astk xaae-arena-stack))
+  (bind (ok dv) (xaire-packed-deref xs dgen agen mem)
+    (cond
+      ((null ok) (values nil dv))
+      ((null dv) (values t nil))
+      ((and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv)))
+       (xaire-packed-list xs dgen agen mem nil))
+      ((vecp dv) (values t (xaire-vec-to-list dv)))
+      ((i64-vecp dv) (values t (xaire-extract-host-packed-loop dv 'i64 0 (i64-vec-len dv) astk nil)))
+      ((f64-vecp dv) (values t (xaire-extract-host-packed-loop dv 'f64 0 (f64-vec-len dv) astk nil)))
+      ((f32-vecp dv) (values t (xaire-extract-host-packed-loop dv 'f32 0 (f32-vec-len dv) astk nil)))
+      ((i32-vecp dv) (values t (xaire-extract-host-packed-loop dv 'i32 0 (i32-vec-len dv) astk nil)))
+      ((u8-vecp dv) (values t (xaire-extract-host-packed-loop dv 'u8 0 (u8-vec-len dv) astk nil)))
+      ((and (xaire-tag-head-p dv 'xaire-href) (= (nth 2 dv) 5))
+       (let* ((addr (nth 1 dv))
+              (hk (xaire-href-hdr-kind addr mem)))
+         (cond
+           ((equal hk 104)
+            (let ((vlen (xaire-unwrap-int (xaire-mem-load mem (+ addr 8) "i64"))))
+              (values t (xaire-href-vec-to-list mem addr 0 vlen nil))))
+           ((and (numberp hk) (or (= hk 136) (= hk 56) (= hk 88) (= hk 184) (= hk 248)))
+            (let ((vlen (xaire-unwrap-int (xaire-mem-load mem (+ addr 8) "i64"))))
+              (values t (xaire-extract-href-packed-loop mem addr hk 0 vlen astk nil))))
+           (t (values nil (list 'trap "type" "rt_b_pfold expects list or vector"))))))
+      (t (values nil (list 'trap "type" "rt_b_pfold expects list or vector"))))))
+
+;; Evaluates `rt_b_force` inside a `'task-frame` catch-return barrier so `return-val` cannot escape the future thunk.
 (def xaire-exec-force ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
   (if (not (= (xaire-list-len vals) 1))
     (values nil (list 'trap "arity" "rt_b_force expects 1 arg"))
@@ -7104,7 +7350,106 @@
         ((null okd) (values nil dv))
         ((not (xaire-tag-head-p dv 'xaire-fut))
          (values nil (list 'trap "type" (cat "rt_b_force: expected future, got " (xaire-format-val (nth 0 vals))))))
-        (t (xaire-exec-clo-call (nth 1 dv) nil dsts is-tail st))))))
+        (t
+         (let ((st-task (xaire-push-task-frame st dsts is-tail (list 'force))))
+           (xaire-exec-clo-call (nth 1 dv) nil nil t st-task)))))))
+
+;; Evaluates `rt_b_par_run` on a vector of 0-arg thunks via `'task-frame`, returning a result vector.
+(def xaire-exec-par-run ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
+  (if (not (= (xaire-list-len vals) 1))
+    (values nil (list 'trap "arity" "rt_b_par_run expects 1 arg"))
+    (let ((dgen (xaire-st-dgen st))
+          (agen (xaire-st-agen st))
+          (mem (xaire-st-mem st))
+          (astk (xaire-st-astk st)))
+      (bind (okv thunks) (xaire-extract-vec-elems (nth 0 vals) dgen agen mem "rt_b_par_run")
+        (if (null okv)
+          (values nil thunks)
+          (bind (okc cerr) (xaire-check-all-clos thunks dgen "rt_b_par_run")
+            (cond
+              ((null okc) (values nil cerr))
+              ((null thunks)
+               (xaire-return-rvals (list (xaire-wrap-arena (xaire-list-to-vec nil) astk)) dsts is-tail st))
+              (t
+               (let ((st-task (xaire-push-task-frame st dsts is-tail (list 'par-run (cdr thunks) nil))))
+                 (xaire-exec-clo-call (car thunks) nil nil t st-task))))))))))
+
+;; Evaluates `rt_b_pmap` over a proper list via `'task-frame`, returning a mapped list.
+(def xaire-exec-pmap ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
+  (if (not (= (xaire-list-len vals) 2))
+    (values nil (list 'trap "arity" "rt_b_pmap expects 2 args"))
+    (let ((dgen (xaire-st-dgen st))
+          (agen (xaire-st-agen st))
+          (mem (xaire-st-mem st))
+          (fclo (nth 0 vals)))
+      (bind (okf df) (xaire-deref fclo dgen)
+        (cond
+          ((null okf) (values nil df))
+          ((not (xaire-tag-head-p df 'xaire-clo))
+           (values nil (list 'trap "type" "rt_b_pmap expects closure")))
+          (t
+           (bind (okl elems) (xaire-packed-list (nth 1 vals) dgen agen mem nil)
+             (cond
+               ((null okl) (values nil elems))
+               ((null elems) (xaire-return-rvals (list nil) dsts is-tail st))
+               (t
+                (let ((st-task (xaire-push-task-frame st dsts is-tail (list 'pmap fclo (cdr elems) nil))))
+                  (xaire-exec-clo-call fclo (list (car elems)) nil t st-task)))))))))))
+
+;; Evaluates `rt_b_pmap_vec` over a vector via `'task-frame`, returning a mapped vector.
+(def xaire-exec-pmap-vec ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
+  (if (not (= (xaire-list-len vals) 2))
+    (values nil (list 'trap "arity" "rt_b_pmap_vec expects 2 args"))
+    (let ((dgen (xaire-st-dgen st))
+          (agen (xaire-st-agen st))
+          (mem (xaire-st-mem st))
+          (astk (xaire-st-astk st))
+          (fclo (nth 0 vals)))
+      (bind (okf df) (xaire-deref fclo dgen)
+        (cond
+          ((null okf) (values nil df))
+          ((not (xaire-tag-head-p df 'xaire-clo))
+           (values nil (list 'trap "type" "rt_b_pmap_vec expects closure")))
+          (t
+           (bind (okv elems) (xaire-extract-vec-elems (nth 1 vals) dgen agen mem "rt_b_pmap_vec")
+             (cond
+               ((null okv) (values nil elems))
+               ((null elems)
+                (xaire-return-rvals (list (xaire-wrap-arena (xaire-list-to-vec nil) astk)) dsts is-tail st))
+               (t
+                (let ((st-task (xaire-push-task-frame st dsts is-tail (list 'pmap-vec fclo (cdr elems) nil))))
+                  (xaire-exec-clo-call fclo (list (car elems)) nil t st-task)))))))))))
+
+;; Evaluates `rt_b_pfold` (`(pfold map-fn combine init xs)`) via `'task-frame` over lists, vectors, and packed numeric vectors.
+(def xaire-exec-pfold ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
+  (if (not (= (xaire-list-len vals) 4))
+    (values nil (list 'trap "arity" "rt_b_pfold expects 4 args"))
+    (let ((dgen (xaire-st-dgen st))
+          (agen (xaire-st-agen st))
+          (mem (xaire-st-mem st))
+          (astk (xaire-st-astk st))
+          (mclo (nth 0 vals))
+          (cclo (nth 1 vals))
+          (init-v (nth 2 vals)))
+      (bind (okm dm) (xaire-deref mclo dgen)
+        (cond
+          ((null okm) (values nil dm))
+          ((not (xaire-tag-head-p dm 'xaire-clo))
+           (values nil (list 'trap "type" "rt_b_pfold expects closure")))
+          (t
+           (bind (okc dc) (xaire-deref cclo dgen)
+             (cond
+               ((null okc) (values nil dc))
+               ((not (xaire-tag-head-p dc 'xaire-clo))
+                (values nil (list 'trap "type" "rt_b_pfold expects closure")))
+               (t
+                (bind (oke elems) (xaire-extract-pfold-elems (nth 3 vals) dgen agen mem astk)
+                  (cond
+                    ((null oke) (values nil elems))
+                    ((null elems) (xaire-return-rvals (list init-v) dsts is-tail st))
+                    (t
+                     (let ((st-task (xaire-push-task-frame st dsts is-tail (list 'pfold-map mclo cclo init-v (cdr elems)))))
+                       (xaire-exec-clo-call mclo (list (car elems)) nil t st-task))))))))))))))
 
 ;; Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 ;; arity) or to `__xa_b_*` builtin routines.
@@ -7136,6 +7481,10 @@
                ((equal cname "write-stdout") (xaire-exec-write-stdout bargs dsts is-tail st))
                ((equal cname "xa-try") (xaire-exec-xa-try bargs dsts is-tail st))
                ((equal cname "force") (xaire-exec-force bargs dsts is-tail st))
+               ((or (equal cname "par-run") (equal cname "__xa_par_run")) (xaire-exec-par-run bargs dsts is-tail st))
+               ((equal cname "pmap") (xaire-exec-pmap bargs dsts is-tail st))
+               ((equal cname "pmap-vec") (xaire-exec-pmap-vec bargs dsts is-tail st))
+               ((equal cname "pfold") (xaire-exec-pfold bargs dsts is-tail st))
                ((equal cname "funcall")
                 (if (null bargs)
                   (values nil (list 'trap "arity" "rt_b_funcall expects closure"))
@@ -7703,11 +8052,13 @@
                            (+ (vec-ref st 14) 1) mdata fmap chkf (vec-ref st 18) (vec-ref st 19) (vec-ref st 20) (vec-ref st 21))))))))))
 
       (h.arena.enter
-       (let ((nastk (cons (cons ngen (xaire-st-cfid st)) astk)))
-         (values t
-           (vec fn blk (fx+ pc 1) env (vec-ref st 4) (vec-ref st 5) nastk (+ ngen 1) dgen
-                 (vec-ref st 9) mem (vec-ref st 11) (vec-ref st 12) (- (vec-ref st 13) 1)
-                 (+ (vec-ref st 14) 1) mdata fmap chkf (vec-ref st 18) (vec-ref st 19) (vec-ref st 20) (vec-ref st 21)))))
+       (if (>= (xaire-list-len astk) 64)
+         (values nil (list 'trap "arena" "with-arena nesting depth exceeded (max 64)"))
+         (let ((nastk (cons (cons ngen (xaire-st-cfid st)) astk)))
+           (values t
+             (vec fn blk (fx+ pc 1) env (vec-ref st 4) (vec-ref st 5) nastk (+ ngen 1) dgen
+                   (vec-ref st 9) mem (vec-ref st 11) (vec-ref st 12) (- (vec-ref st 13) 1)
+                   (+ (vec-ref st 14) 1) mdata fmap chkf (vec-ref st 18) (vec-ref st 19) (vec-ref st 20) (vec-ref st 21))))))
 
       (h.arena.exit
        (if (or (null astk) (not (= (cdr (car astk)) (xaire-st-cfid st))))
@@ -7821,6 +8172,14 @@
                 (xaire-exec-xa-try vals dsts nil st))
                ((equal rname "rt_b_force")
                 (xaire-exec-force vals dsts nil st))
+               ((equal rname "rt_b_par_run")
+                (xaire-exec-par-run vals dsts nil st))
+               ((equal rname "rt_b_pmap")
+                (xaire-exec-pmap vals dsts nil st))
+               ((equal rname "rt_b_pmap_vec")
+                (xaire-exec-pmap-vec vals dsts nil st))
+               ((equal rname "rt_b_pfold")
+                (xaire-exec-pfold vals dsts nil st))
                (t
                 (bind (okr rvals) (xaire-call-rt rname vals st)
                   (if (null okr)
@@ -8388,7 +8747,7 @@
                (values nil (cons 'done (xaire-reify-mem-list rvals mem dgen nil)))
                (let* ((fr (car cstk))
                       (rgs (nth 8 fr)))
-                 (if (eq (car fr) 'try-frame)
+                 (if (or (eq (car fr) 'try-frame) (eq (car fr) 'task-frame))
                    (xaire-return-rvals rvals nil t st)
                    (bind (okrg rvals1) (xaire-apply-frame-rgs rgs rvals dgen mem)
                      (cond
@@ -8475,6 +8834,14 @@
                     (xaire-exec-xa-try vals nil t st1))
                    ((equal rname "rt_b_force")
                     (xaire-exec-force vals nil t st1))
+                   ((equal rname "rt_b_par_run")
+                    (xaire-exec-par-run vals nil t st1))
+                   ((equal rname "rt_b_pmap")
+                    (xaire-exec-pmap vals nil t st1))
+                   ((equal rname "rt_b_pmap_vec")
+                    (xaire-exec-pmap-vec vals nil t st1))
+                   ((equal rname "rt_b_pfold")
+                    (xaire-exec-pfold vals nil t st1))
                    (t
                     (bind (okr rvals) (xaire-call-rt rname vals st1)
                       (if (null okr) (values nil rvals) (xaire-return-rvals rvals nil t st1)))))))))))
@@ -8567,12 +8934,12 @@
 
       (else (values nil (list 'trap "user" (cat "unsupported terminator: " op)))))))
 
-;; Unwinds the call stack down to the frame owning a `h.catch-ret` target handler, never crossing a `'try-frame`.
+;; Unwinds the call stack down to the frame owning a `h.catch-ret` target handler, never crossing a `'try-frame` or `'task-frame`.
 (def xaire-unwind-cstk-to ((cstk xaae-any-list) (target-fid i64)) -> xaae-any-list
   (if (null cstk)
     nil
     (let ((fr (car cstk)))
-      (if (or (eq (car fr) 'root-rg) (eq (car fr) 'try-frame) (< (nth 5 fr) target-fid))
+      (if (or (eq (car fr) 'root-rg) (eq (car fr) 'try-frame) (eq (car fr) 'task-frame) (< (nth 5 fr) target-fid))
         cstk
         (xaire-unwind-cstk-to (cdr cstk) target-fid)))))
 
@@ -10276,6 +10643,142 @@
                       (= x (h.const 7))
                       (= v (call.rt (sym rt_b_force) x))
                       (ret v))))")
+         ;; 61. R22 quote shorthand formatting (`rt_b_format_sexp`)
+         (m61 "(air-module m61
+                  (func xa_main () -> (val val val val)
+                    (block entry ()
+                      (= q (h.const (sym quote)))
+                      (= a (h.const (sym a)))
+                      (= b (h.const (sym b)))
+                      (= nilv (h.const nil))
+                      (= la (h.cons a nilv))
+                      (= qa (h.cons q la))
+                      (= lqa (h.cons qa nilv))
+                      (= qqa (h.cons q lqa))
+                      (= q0 (h.cons q nilv))
+                      (= lb (h.cons b nilv))
+                      (= lab (h.cons a lb))
+                      (= qab (h.cons q lab))
+                      (= s1 (call.rt (sym rt_b_format_sexp) qa))
+                      (= s2 (call.rt (sym rt_b_format_sexp) qqa))
+                      (= s3 (call.rt (sym rt_b_format_sexp) q0))
+                      (= s4 (call.rt (sym rt_b_format_sexp) qab))
+                      (ret s1 s2 s3 s4))))")
+         ;; 62. R22 64-deep with-arena nesting cap (depth 64 ok, depth 65 traps arena)
+         (m62 "(air-module m62
+                  (func nest ((n val)) -> (val)
+                    (block entry ((n val))
+                      (= z (h.const 0))
+                      (= done (h.fx.le n z))
+                      (br done b_base b_rec))
+                    (block b_base ()
+                      (= r (h.const 99))
+                      (ret r))
+                    (block b_rec ()
+                      (h.arena.enter)
+                      (= one (h.const 1))
+                      (= n1 (h.fx.sub n one))
+                      (= rv (call nest n1))
+                      (= out (h.arena.exit rv))
+                      (ret out)))
+                  (func ok64 () -> (val)
+                    (block entry ()
+                      (= n (h.const 64))
+                      (= r (call nest n))
+                      (ret r)))
+                  (func fail65 () -> (val)
+                    (block entry ()
+                      (= n (h.const 65))
+                      (= r (call nest n))
+                      (ret r))))")
+         ;; 63. R22 rt_b_par_run / rt_b_pmap / rt_b_pmap_vec / rt_b_pfold + tailcall + empty
+         (m63 "(air-module m63
+                  (func th1 () -> (val) (block entry () (= v (h.const 10)) (ret v)))
+                  (func th2 () -> (val) (block entry () (= v (h.const 32)) (ret v)))
+                  (func inc1 ((x val)) -> (val)
+                    (block entry ((x val))
+                      (= one (h.const 1))
+                      (= r (h.add x one))
+                      (ret r)))
+                  (func sq ((x val)) -> (val)
+                    (block entry ((x val))
+                      (= r (h.mul x x))
+                      (ret r)))
+                  (func add2 ((a val) (b val)) -> (val)
+                    (block entry ((a val) (b val))
+                      (= r (h.add a b))
+                      (ret r)))
+                  (func xa_main () -> (val val val val val)
+                    (block entry ()
+                      (= c1 (h.clo.new th1))
+                      (= c2 (h.clo.new th2))
+                      (= thv (h.vec.new c1 c2))
+                      (= pr (call.rt (sym rt_b_par_run) thv))
+                      (= inc (h.clo.new inc1))
+                      (= z (h.const 0))
+                      (= v1 (h.const 1))
+                      (= v2 (h.const 2))
+                      (= v3 (h.const 3))
+                      (= v4 (h.const 4))
+                      (= v7 (h.const 7))
+                      (= nilv (h.const nil))
+                      (= l3 (h.cons v3 nilv))
+                      (= l2 (h.cons v2 l3))
+                      (= xs (h.cons v1 l2))
+                      (= pm (call.rt (sym rt_b_pmap) inc xs))
+                      (= vv (h.vec.new v2 v3 v4))
+                      (= pmv (call.rt (sym rt_b_pmap_vec) inc vv))
+                      (= sqc (h.clo.new sq))
+                      (= addc (h.clo.new add2))
+                      (= pf (call.rt (sym rt_b_pfold) sqc addc z xs))
+                      (= pf0 (call.rt (sym rt_b_pfold) sqc addc v7 nilv))
+                      (ret pr pm pmv pf pf0)))
+                  (func tail_pmap () -> (val)
+                    (block entry ()
+                      (= inc (h.clo.new inc1))
+                      (= v4 (h.const 4))
+                      (= v5 (h.const 5))
+                      (= nilv (h.const nil))
+                      (= l5 (h.cons v5 nilv))
+                      (= xs (h.cons v4 l5))
+                      (tailcall.rt (sym rt_b_pmap) inc xs))))")
+         ;; 64. R22 force catch-return barrier + first-class error/map/future
+         (m64 "(air-module m64
+                  (func bad_ret () -> (val)
+                    (block entry ()
+                      (= v (h.const 7))
+                      (h.catch-ret v)))
+                  (func force_barrier () -> (val)
+                    (block entry ()
+                      (h.catch.enter h_out)
+                      (= c (h.clo.new bad_ret))
+                      (= f (call.rt (sym rt_b_future) c))
+                      (= r (call.rt (sym rt_b_force) f))
+                      (= r2 (h.catch.exit r))
+                      (ret r2))
+                    (block h_out ((cv val))
+                      (ret cv)))
+                  (func err_thunk () -> (val)
+                    (block entry ()
+                      (= eclo (h.clo.new (sym error)))
+                      (= msg (h.const \"boom\"))
+                      (tailcall.clo eclo msg)))
+                  (func fc_builtins () -> (val val val)
+                    (block entry ()
+                      (= eth (h.clo.new err_thunk))
+                      (= er (call.rt (sym rt_b_xa_try) eth))
+                      (= mclo (h.clo.new (sym map)))
+                      (= k (h.const (sym k)))
+                      (= v (h.const 42))
+                      (= mv (call.rt (sym rt_b_funcall) mclo k v))
+                      (= got (call.rt (sym rt_b_map_get) mv k))
+                      (= fclo (h.clo.new (sym future)))
+                      (= th (h.clo.new ret9))
+                      (= fut (call.rt (sym rt_b_funcall) fclo th))
+                      (= fv (call.rt (sym rt_b_force) fut))
+                      (ret er got fv)))
+                  (func ret9 () -> (val)
+                    (block entry () (= v (h.const 9)) (ret v))))")
          (exp200 (xaire-repeat-wrap 200 "7")))
     (->> acc
       (xaire-st-check "53a.rt_map_len_href" m53 "heap_count" nil 1000 nil 'done "3")
@@ -10304,6 +10807,16 @@
       (xaire-st-check "60a.future_force_futurep" m60 "xa_main" nil 2000 nil 'done
         "(values t nil 42 \"#<future>\")")
       (xaire-st-check "60b.force_non_future_trap" m60 "bad_force" nil 2000 nil 'trap "type")
+      (xaire-st-check "61.quote_shorthand_format_sexp" m61 "xa_main" nil 2000 nil 'done
+        "(values \"'a\" \"''a\" \"(quote)\" \"(quote a b)\")")
+      (xaire-st-check "62a.arena_nesting_64_ok" m62 "ok64" nil 5000 nil 'done "99")
+      (xaire-st-check "62b.arena_nesting_65_trap" m62 "fail65" nil 5000 nil 'trap "arena")
+      (xaire-st-check "63a.par_run_pmap_pmap_vec_pfold" m63 "xa_main" nil 5000 nil 'done
+        "(values #(10 32) (2 3 4) #(3 4 5) 14 7)")
+      (xaire-st-check "63b.tailcall_pmap" m63 "tail_pmap" nil 5000 nil 'done "(5 6)")
+      (xaire-st-check "64a.force_catch_return_barrier" m64 "force_barrier" nil 2000 nil 'trap "user")
+      (xaire-st-check "64b.first_class_error_map_future" m64 "fc_builtins" nil 2000 nil 'done
+        "(values #(err \"boom\") 42 9)")
       reverse)))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
@@ -10370,6 +10883,7 @@
          (m (put m "args" nil))
          (m (put m "check-facts" nil))
          (m (put m "fuel" 10000000))
+         (m (put m "fuel-set" nil))
          (m (put m "expect-trap" nil))
          (m (put m "help" nil)))
     m))
@@ -10406,7 +10920,7 @@
            (let ((fv (xaire-parse-int-str (car rem))))
              (if (or (null fv) (< fv 0))
                (cons nil (cat "invalid --fuel value: " (car rem)))
-               (xaire-parse-cli (cdr rem) (put cfg "fuel" fv))))))
+               (xaire-parse-cli (cdr rem) (put (put cfg "fuel" fv) "fuel-set" t))))))
         ((equal a "--expect-trap")
          (if (null rem) (cons nil "missing value for --expect-trap")
            (xaire-parse-cli (cdr rem) (put cfg "expect-trap" (car rem)))))
@@ -10444,6 +10958,18 @@
       (at r 1)
       (xaire-err (cat "could not read file: " fp ": " (str (at r 1)))))))
 
+;; Reject execution flags that `--self-test` would otherwise silently ignore.
+(def xaire-self-test-conflict-err ((cfg xaae-str-map)) -> (? str)
+  (cond
+    ((not (null (get cfg "file"))) "--self-test cannot be combined with --file")
+    ((not (null (get cfg "eval"))) "--self-test cannot be combined with --eval")
+    ((not (null (get cfg "call"))) "--self-test cannot be combined with --call")
+    ((not (null (get cfg "args"))) "--self-test cannot be combined with --args")
+    ((get cfg "check-facts") "--self-test cannot be combined with --check-facts")
+    ((get cfg "fuel-set") "--self-test cannot be combined with --fuel")
+    ((not (null (get cfg "expect-trap"))) "--self-test cannot be combined with --expect-trap")
+    (t nil)))
+
 ;; Exported CLI entrypoint dispatching --help, --self-test, or a module run with --expect-trap.
 (def xa-cli-main () -> i64 (!io !fs-ro !try)
   (let ((pres (xaire-parse-cli (cdr (sys-argv)) (xaire-default-cfg))))
@@ -10453,7 +10979,10 @@
         (cond
           ((get cfg "help") (xaire-print-help))
           ((get cfg "self-test")
-           (xaire-report-self-tests (xaire-run-all-self-tests) 0 0))
+           (let ((cerr (xaire-self-test-conflict-err cfg)))
+             (if (not (null cerr))
+               (xaire-usage-err cerr)
+               (xaire-report-self-tests (xaire-run-all-self-tests) 0 0))))
           ((and (null (get cfg "file")) (null (get cfg "eval")))
            (xaire-usage-err "must specify --self-test, --file <path>, or --eval '<air-module>'"))
           ((and (not (null (get cfg "file"))) (not (null (get cfg "eval"))))

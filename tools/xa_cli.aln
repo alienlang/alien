@@ -2922,37 +2922,40 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
   (xac-let-ok-with (e (xac-err-opts opts "lean" e 1 t0))
     ((lean-bin (xac-resolve-lean-bin opts self-dir)))
     (let* ((out-p (get opts "lean-out"))
-           (mod-p (get opts "lean-module"))
-           (stats-p (get opts "stats"))
-           (r0 (reverse (list lean-bin "--file" src-path)))
-           (r1 (if (null out-p) r0 (xac-push-opt-kv r0 "--out" out-p)))
-           (r2 (if (null mod-p) r1 (xac-push-opt-kv r1 "--module" mod-p)))
-           (r3 (if (null stats-p) r2 (xac-push-opt-flag r2 "--stats" t)))
-           (cmd (reverse r3))
-           (ex (sys-exec cmd ""))
-           (rc (nth 0 ex))
-           (out (nth 1 ex))
-           (err (nth 2 ex))
-           (nrc (xac-norm-rc rc)))
-      (if (get opts "json")
-        (if (fx= rc 0)
-          (progn
-            (print
-              (bytes-concat
-                (list
-                  "{\"ok\":true,\"stage\":\"lean\",\"file\":"
-                  (xac-json-str orig-path)
-                  ",\"stdout\":" (xac-json-str out)
-                  ",\"stderr\":" (xac-json-str err)
-                  ",\"rc\":0,\"ms\":"
-                  (xac-format-ms (- (sys-time-ns) t0))
-                  "}")))
-            0)
-          (xac-emit-json-err "lean"
-            (xac-pick-err-msg out err "alien-lean failed") nrc t0))
-        (progn
-          (xac-forward-io out err)
-          nrc)))))
+           (oerr (xac-validate-expand-out opts out-p lean-bin)))
+      (if (not (null oerr))
+        (xac-err-opts opts "lean" oerr 1 t0)
+        (let* ((mod-p (get opts "lean-module"))
+               (stats-p (get opts "stats"))
+               (r0 (reverse (list lean-bin "--file" src-path)))
+               (r1 (if (null out-p) r0 (xac-push-opt-kv r0 "--out" out-p)))
+               (r2 (if (null mod-p) r1 (xac-push-opt-kv r1 "--module" mod-p)))
+               (r3 (if (null stats-p) r2 (xac-push-opt-flag r2 "--stats" t)))
+               (cmd (reverse r3))
+               (ex (sys-exec cmd ""))
+               (rc (nth 0 ex))
+               (out (nth 1 ex))
+               (err (nth 2 ex))
+               (nrc (xac-norm-rc rc)))
+          (if (get opts "json")
+            (if (fx= rc 0)
+              (progn
+                (print
+                  (bytes-concat
+                    (list
+                      "{\"ok\":true,\"stage\":\"lean\",\"file\":"
+                      (xac-json-str orig-path)
+                      ",\"stdout\":" (xac-json-str out)
+                      ",\"stderr\":" (xac-json-str err)
+                      ",\"rc\":0,\"ms\":"
+                      (xac-format-ms (- (sys-time-ns) t0))
+                      "}")))
+                0)
+              (xac-emit-json-err "lean"
+                (xac-pick-err-msg out err "alien-lean failed") nrc t0))
+            (progn
+              (xac-forward-io out err)
+              nrc)))))))
 
 ;; Handle --lean mode: bundle imports, expand macros, optionally run alien-opt, and extract to Lean 4.
 (def xac-do-lean ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
@@ -2993,38 +2996,41 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     ((render-bin (xac-resolve-render-bin opts self-dir)))
     (let* ((lang-p (get opts "render"))
            (out-p (get opts "lean-out"))
-           (ann-p (get opts "annotate"))
-           (stats-p (get opts "stats"))
-           (r0 (reverse (list render-bin "--file" src-path "--lang" lang-p)))
-           (r1 (if (null out-p) r0 (xac-push-opt-kv r0 "--out" out-p)))
-           (r2 (if (null ann-p) r1 (xac-push-opt-flag r1 "--annotate" t)))
-           (r3 (if (null stats-p) r2 (xac-push-opt-flag r2 "--stats" t)))
-           (cmd (reverse r3))
-           (ex (sys-exec cmd ""))
-           (rc (nth 0 ex))
-           (out (nth 1 ex))
-           (err (nth 2 ex))
-           (nrc (xac-norm-rc rc)))
-      (if (get opts "json")
-        (if (fx= rc 0)
-          (progn
-            (print
-              (bytes-concat
-                (list
-                  "{\"ok\":true,\"stage\":\"render\",\"file\":"
-                  (xac-json-str orig-path)
-                  ",\"lang\":" (xac-json-str lang-p)
-                  ",\"stdout\":" (xac-json-str out)
-                  ",\"stderr\":" (xac-json-str err)
-                  ",\"rc\":0,\"ms\":"
-                  (xac-format-ms (- (sys-time-ns) t0))
-                  "}")))
-            0)
-          (xac-emit-json-err "render"
-            (xac-pick-err-msg out err "alien-render failed") nrc t0))
-        (progn
-          (xac-forward-io out err)
-          nrc)))))
+           (oerr (xac-validate-expand-out opts out-p render-bin)))
+      (if (not (null oerr))
+        (xac-err-opts opts "render" oerr 1 t0)
+        (let* ((ann-p (get opts "annotate"))
+               (stats-p (get opts "stats"))
+               (r0 (reverse (list render-bin "--file" src-path "--lang" lang-p)))
+               (r1 (if (null out-p) r0 (xac-push-opt-kv r0 "--out" out-p)))
+               (r2 (if (null ann-p) r1 (xac-push-opt-flag r1 "--annotate" t)))
+               (r3 (if (null stats-p) r2 (xac-push-opt-flag r2 "--stats" t)))
+               (cmd (reverse r3))
+               (ex (sys-exec cmd ""))
+               (rc (nth 0 ex))
+               (out (nth 1 ex))
+               (err (nth 2 ex))
+               (nrc (xac-norm-rc rc)))
+          (if (get opts "json")
+            (if (fx= rc 0)
+              (progn
+                (print
+                  (bytes-concat
+                    (list
+                      "{\"ok\":true,\"stage\":\"render\",\"file\":"
+                      (xac-json-str orig-path)
+                      ",\"lang\":" (xac-json-str lang-p)
+                      ",\"stdout\":" (xac-json-str out)
+                      ",\"stderr\":" (xac-json-str err)
+                      ",\"rc\":0,\"ms\":"
+                      (xac-format-ms (- (sys-time-ns) t0))
+                      "}")))
+                0)
+              (xac-emit-json-err "render"
+                (xac-pick-err-msg out err "alien-render failed") nrc t0))
+            (progn
+              (xac-forward-io out err)
+              nrc)))))))
 
 ;; Handle --render mode: bundle imports, expand macros, optionally run alien-opt, and render to the target syntax.
 (def xac-do-render ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
@@ -4568,8 +4574,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                   (xac-let-ok-with (e (cons 'err e))
                     ((mods (xac-resolve-dfs-loop init-st (map) nil (map) 0 nil entry-dir lib-dir)))
                     (if (or (xac-module-output-alias-p (get opts "bin") mods)
-                            (and (get opts "expand-macros")
-                                 (xac-module-output-alias-p (get opts "lean-out") mods)))
+                            (xac-module-output-alias-p (get opts "lean-out") mods))
                       (cons 'err "output aliases an imported source")
                       (cons 'mods (append mods (list (cons entry-path src)))))))))))))))
 
@@ -6401,6 +6406,51 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-has-action-after-assemble ((opts xac-Opts)) -> bool
   (or (xac-non-compile-mode-p opts) (get opts "file") (get opts "manifest")))
 
+;; Collect every active primary CLI mode flag in dispatch order to detect conflicting mode combinations.
+(def xac-active-primary-modes ((opts xac-Opts)) -> xac-StrList
+  (let* ((m0 nil)
+         (m1 (if (get opts "fmt") (cons "--fmt" m0) m0))
+         (m2 (if (not (null (get opts "render"))) (cons "--render" m1) m1))
+         (m3 (if (get opts "emit-air-l") (cons "--emit-air-l" m2) m2))
+         (m4 (if (get opts "emit-air") (cons "--emit-air" m3) m3))
+         (m5 (if (get opts "expand-macros") (cons "--expand-macros" m4) m4))
+         (m6 (if (get opts "lean") (cons "--lean" m5) m5))
+         (m7 (if (not (null (get opts "jit-aln"))) (cons "--jit-aln" m6) m6))
+         (m8 (if (not (null (get opts "setup-git-diff"))) (cons "--setup-git-diff" m7) m7))
+         (m9 (if (not (null (get opts "eval-fast"))) (cons "--eval-fast" m8) m8))
+         (m10 (if (get opts "daemon-status") (cons "--daemon-status" m9) m9))
+         (m11 (if (get opts "daemon-stop") (cons "--daemon-stop" m10) m10))
+         (m12 (if (get opts "daemon-start") (cons "--daemon-start" m11) m11))
+         (m13 (if (get opts "compile-daemon") (cons "--compile-daemon" m12) m12))
+         (m14 (if (and (get opts "verify") (null (get opts "native"))) (cons "--verify" m13) m13))
+         (m15 (if (or (get opts "verify-native") (and (get opts "verify") (get opts "native"))) (cons "--verify-native" m14) m14))
+         (m16 (if (get opts "reader-self-test") (cons "--reader-self-test" m15) m15)))
+    m16))
+
+;; Return the flag spelling if a non-file primary mode is active, or nil for file/compile modes.
+(def xac-non-file-primary-mode ((opts xac-Opts)) -> any
+  (cond
+    ((get opts "reader-self-test") "--reader-self-test")
+    ((get opts "compile-daemon") "--compile-daemon")
+    ((get opts "daemon-start") "--daemon-start")
+    ((get opts "daemon-stop") "--daemon-stop")
+    ((get opts "daemon-status") "--daemon-status")
+    ((not (null (get opts "eval-fast"))) "--eval-fast")
+    ((not (null (get opts "setup-git-diff"))) "--setup-git-diff")
+    (t nil)))
+
+;; Reject invocations combining two or more primary modes or pairing non-file modes with --file/--aln-manifest.
+(def xac-mode-conflict-err ((opts xac-Opts)) -> any
+  (let ((modes (xac-active-primary-modes opts)))
+    (if (and (pairp modes) (pairp (cdr modes)))
+      (cat (car modes) " cannot be combined with " (cadr modes))
+      (let ((nf (xac-non-file-primary-mode opts))
+            (file-p (get opts "file"))
+            (man-p (get opts "manifest")))
+        (if (and (not (null nf)) (or file-p man-p))
+          (cat nf " cannot be combined with " (if file-p "--file" "--aln-manifest"))
+          nil)))))
+
 ;; Reject incompatible source inputs before dispatch, stream reads, or other side effects.
 (def xac-source-output-conflict-err ((opts xac-Opts)) -> any
   (let ((file-p (get opts "file"))
@@ -6413,7 +6463,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        "--jit-aln is mutually exclusive with --file and --aln-manifest")
       ((and auto-xao man-p)
        "--auto-xao cannot be combined with --aln-manifest (use --file <path>)")
-      (t nil))))
+      (t (xac-mode-conflict-err opts)))))
 
 ;; Top-level mode dispatcher handling --help, --verify-native, optional chained --assemble, and build/tool modes.
 (def xac-dispatch ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)

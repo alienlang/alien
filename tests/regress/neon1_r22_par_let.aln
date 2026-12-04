@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Verify par-let evaluation and error propagation across native, eval, AIR-H, and AIR-L.
+
+;; Exercise basic, nested, and error-propagating par-let expressions.
+(def main () !try
+  (let ((a (par-let ((x (+ 10 20)) (y (* 3 4))) (+ x y)))
+        (b (par-let ((u (par-let ((p 2) (q 3)) (+ p q)))
+                     (v (* 5 6)))
+             (* u v)))
+        (c (at (xa-try (lambda () (par-let ((x 1) (y (error "par-boom"))) (+ x y)))) 0)))
+    (list a b c)))

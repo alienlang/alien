@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Verify first-class error and force closure calls match across native, eval, AIR-H, and AIR-L.
+
+;; Invoke error and force via funcall/higher-order passing and verify caught error message.
+(def main () !try
+  (let ((e1 (xa-try (lambda () (funcall error "boom"))))
+        (f1 (future (+ 20 22))))
+    (list (at e1 0) (at e1 1) (futurep f1) (funcall force f1))))
