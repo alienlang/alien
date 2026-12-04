@@ -2795,6 +2795,29 @@
         (if (and (pairp xs) (eq (car (car xs)) 'lbl)) (nth 1 (car xs)) nil) nil)
       ssm 64)))
 
+;; Replace a branch over one register-only assignment with the corresponding conditional select.
+;; The fallthrough assignment is not an independent entry point; the join label and NZCV stay intact.
+(def xa-be-a64-peep-branch-select (br rest tgt)
+  (if (and (eq (car br) 'bcond) (pairp rest) (xa-be-a64-peep-leading-lbl-p (cdr rest) tgt)
+           (fx< (xa-be-a64-cc-code (nth 1 br)) 14))
+    (let* ((ins (car rest))
+           (op (car ins))
+           (d (nth 1 ins))
+           (s (nth 2 ins))
+           (cc (nth 1 br)))
+      (case op
+        ((mov-rr neg-r mvn-r add-i)
+         (if (and (fx< d 31) (fx< s 31) (or (not (eq op 'add-i)) (equal (nth 3 ins) 1)))
+           (list (case op (mov-rr 'csel) (neg-r 'csneg) (mvn-r 'csinv) (else 'csinc)) d d s cc)
+           nil))
+        ((movn movz)
+         (if (and (fx< d 31) (fx= (nth 3 ins) 0)
+                  (or (fx= s 0) (and (eq op 'movz) (fx= s 1))))
+           (list (cond ((eq op 'movn) 'csinv) ((fx= s 1) 'csinc) (t 'csel)) d d 31 cc)
+           nil))
+        (else nil)))
+    nil))
+
 ;; Single-pass O(n) local peephole optimizer core with unpacked label maps, `[x28+224]` clear tracking, and x29-derived
 ;; register tracking (`fpd` under `fpd-env`, nil when slot forwarding is off) so aliasing stores drop the slot caches.
 (def xa-be-a64-peep-run-loop (xs ref-m flag-m ret1-m safe-slot-min has-jtbl-p fpd-env fpd copy-m and-m slot-m0 qslot-m0 ext-m cmp-sig mvclr-p acc)
@@ -2869,9 +2892,12 @@
                 (xa-be-a64-peep-run-loop r1 ref-m flag-m ret1-m safe-slot-min has-jtbl-p fpd-env fpd1 nil nil nil nil nil nil nil (cons ins acc)))))
            (t (xa-be-a64-peep-run-loop r1 ref-m flag-m ret1-m safe-slot-min has-jtbl-p fpd-env fpd1 nil nil nil nil nil nil nil (cons ins acc)))))
         ((bcond cbz cbnz tbz tbnz)
-         (let ((tgt (xa-be-a64-peep-br-tgt ins))
-               (r1s (xa-be-a64-peep-skip-unref-lbls r1 ref-m)))
+         (let* ((tgt (xa-be-a64-peep-br-tgt ins))
+                (r1s (xa-be-a64-peep-skip-unref-lbls r1 ref-m))
+                (select (xa-be-a64-peep-branch-select ins r1 tgt)))
            (cond
+             ((not (null select))
+              (xa-be-a64-peep-run-loop (cons select (cdr r1)) ref-m flag-m ret1-m safe-slot-min has-jtbl-p fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m cmp-sig mvclr-p acc))
              ((xa-be-a64-peep-leading-lbl-p r1 tgt)
               (xa-be-a64-peep-run-loop r1 ref-m flag-m ret1-m safe-slot-min has-jtbl-p fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m cmp-sig mvclr-p acc))
              ((and (pairp r1s) (eq (car (car r1s)) 'b)
@@ -4064,10 +4090,25 @@
     ((ldr-w ldur-w ldr-rw) 31)
     (else -1)))
 
-;; Fold 3-instruction backward patterns:
-;; 1) LHS shift + `cmp-r d b` + `bcond cc tgt` -> `cmp-r-<sh> b rn k; bcond (swap-cc cc) tgt` when `d` & flags are dead.
-;; 2) Zero-extending narrow load + `lsl #k` + `cmp-i d2 imm` -> load + `cmp-i d (imm >> k)` when `d2` is dead & `top+k <= 62`.
-;; Returns `(kind ins-a ins-b tail-out tail-lout laft)` or nil.
+;; Fold an address add across one independent ordinary load without changing memory order.
+;; The load must neither consume the address temporary nor overwrite either component of the address.
+(def xa-be-a64-peep-bwd-fold-addr-middle (ins mid mem laft)
+  (let ((d (nth 1 ins))
+        (rn (nth 2 ins))
+        (rm (nth 3 ins))
+        (op (car mid)))
+    (if (and (fx>= d 0) (fx<= d 25)
+             (or (not (null (xa-be-a64-peep-load-wk op)))
+                 (case op ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx) t) (else nil)))
+             (not (equal (nth 1 mid) rn)) (not (equal (nth 1 mid) rm))
+             (not (equal (nth 1 mid) d)) (not (equal (nth 2 mid) d))
+             (or (not (null (xa-be-a64-peep-load-wk op))) (not (equal (nth 3 mid) d)))
+             (pairp (cdr (cdr mem))) (equal (nth 2 mem) d))
+      (xa-be-a64-peep-bwd-fuse2 ins mem (fx= (fxand laft (xa-be-a64-peep-gbit d)) 0))
+      nil)))
+
+;; Fold 3-instruction backward patterns, returning `(kind ins-a ins-b tail-out tail-lout laft)` or nil.
+;; Keep independent loads in place when eliding an address calculation or a shifted comparison temporary.
 (def xa-be-a64-peep-bwd-fuse3 (ins out lout flag-m ft-fdead)
   (if (not (and (pairp out) (pairp (cdr out))))
     nil
@@ -4077,6 +4118,10 @@
            (tail-out (cdr (cdr out)))
            (tail-lout (cdr (cdr lout))))
       (cond
+        ((or (eq op 'add-r) (eq op 'add-r-lsl))
+         (let* ((laft (car (cdr lout)))
+                (fused (xa-be-a64-peep-bwd-fold-addr-middle ins o0 o1 laft)))
+           (if (null fused) nil (list 'addr o0 fused tail-out tail-lout laft))))
         ((and (or (eq op 'ubfm) (eq op 'sbfm))
               (eq (car o0) 'cmp-r)
               (eq (car o1) 'bcond))
@@ -4148,7 +4193,7 @@
                     (nlive (fxor (fxand laft (fxxor 536870911 (fxshr ud 29))) (fxand ud 536870911))))
                (xa-be-a64-peep-bwd-blk rem nlive (cons fins tout) (cons laft tlout) bl-use trap-live call-use-m flag-m ft-fdead))
              (let ((f3 (if (case op
-                             ((ubfm sbfm ldr-b ldur-b ldr-rb ldr-h ldur-h ldr-rh ldr-w ldur-w ldr-rw) t)
+                             ((add-r add-r-lsl ubfm sbfm ldr-b ldur-b ldr-rb ldr-h ldur-h ldr-rh ldr-w ldur-w ldr-rw) t)
                              (else nil))
                          (xa-be-a64-peep-bwd-fuse3 ins out lout flag-m ft-fdead)
                          nil)))
@@ -4232,11 +4277,65 @@
        (let ((lin-m (xa-be-a64-peep-live-solve rev-blks lbl-m (map) trap-live call-use-m 8)))
          (xa-be-a64-peep-bwd-all rev-blks lbl-m lin-m bl-use trap-live call-use-m flag-m nil))))))
 
-;; Run jump-threading, label stripping, local peephole, and global 29-bit liveness DCE/retarget/fusion (without final LDP/STP pairing).
+;; Recognize a short, side-effect-free loop test followed by the fallthrough body label.
+(def xa-be-a64-peep-loop-test (xs fuel rev-test)
+  (if (null xs)
+    nil
+    (let* ((ins (car xs))
+           (rest (cdr xs))
+           (exit-lbl (xa-be-a64-peep-br-tgt ins)))
+      (cond
+        ((and (xa-be-a64-peep-local-lbl-p exit-lbl) (pairp rest)
+              (eq (car (car rest)) 'lbl) (xa-be-a64-peep-local-lbl-p (nth 1 (car rest)))
+              (not (xa-be-a64-peep-leading-lbl-p rest exit-lbl)))
+         (let ((back (xa-be-a64-peep-invert-br ins (nth 1 (car rest)))))
+           (if (null back) nil (list rev-test back exit-lbl rest))))
+        ((and (fx> fuel 0) (xa-be-a64-peep-pure-cmp-p (car ins)))
+         (xa-be-a64-peep-loop-test rest (fx- fuel 1) (cons ins rev-test)))
+        (t nil)))))
+
+;; Find a nearby backedge to the test whose new fallthrough is the original exit.
+(def xa-be-a64-peep-loop-latch (xs hdr exit-lbl fuel rev-body)
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs))
+           (op (car ins))
+           (rest (cdr xs)))
+      (cond
+        ((and (eq op 'b) (equal (nth 1 ins) hdr) (xa-be-a64-peep-leading-lbl-p rest exit-lbl))
+         (cons rev-body rest))
+        ;; Do not lay out a loop across alignment, inline data, or another function entry.
+        ((or (eq op 'align8) (eq op 'align16) (eq op 'zeros) (eq op 'u64-lbl) (eq op 'addr)
+             (eq op 'u32) (eq op 'u64) (and (eq op 'lbl) (not (xa-be-a64-peep-local-lbl-p (nth 1 ins)))))
+         nil)
+        (t (xa-be-a64-peep-loop-latch rest hdr exit-lbl (fx- fuel 1) (cons ins rev-body)))))))
+
+;; Move the header to its latch: initial entry jumps to the same test, while a body iteration falls into it.
+;; The loop's taken edge still tests the same values; no instruction, frame transition or safepoint is duplicated.
+(def xa-be-a64-peep-rotate-loops (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs))
+           (rest (cdr xs))
+           (hdr (if (eq (car ins) 'lbl) (nth 1 ins) nil))
+           (test (if (xa-be-a64-peep-local-lbl-p hdr) (xa-be-a64-peep-loop-test rest 2 nil) nil))
+           (exit-lbl (if (null test) nil (nth 2 test)))
+           (latch (if (or (null test) (equal hdr exit-lbl)) nil
+                    (xa-be-a64-peep-loop-latch (nth 3 test) hdr exit-lbl 96 nil))))
+      (if (null latch)
+        (xa-be-a64-peep-rotate-loops rest (cons ins acc))
+        (let* ((prev (if (null acc) nil (car (car acc))))
+               (entry (if (case prev ((b b-far br ret brk) t) (else nil)) acc (cons (list 'b hdr) acc)))
+               (body (xa-append-fast (car latch) entry))
+               (end (cons (nth 1 test) (xa-append-fast (nth 0 test) (cons ins body)))))
+          (xa-be-a64-peep-rotate-loops (cdr latch) end))))))
+
+;; Run loop layout, jump-threading, label stripping, local peephole, and global liveness DCE/retarget/fusion.
 (def xa-be-a64-peephole-core (ir-list safe-slot-min has-jtbl-p call-use-m)
   (if (null ir-list)
     ir-list
-    (let* ((ir1 (xa-be-a64-peep-thread-jmps ir-list))
+    (let* ((ir0 (if has-jtbl-p ir-list (xa-be-a64-peep-rotate-loops ir-list nil)))
+           (ir1 (xa-be-a64-peep-thread-jmps ir0))
            (info (xa-be-a64-peep-label-info ir1 (map) (map) (map)))
            (ir1s (xa-be-a64-peep-strip-unref-lbls ir1 (nth 0 info)))
            (ir2 (xa-be-a64-peep-run ir1s info safe-slot-min has-jtbl-p nil nil nil nil nil nil nil)))
@@ -6578,6 +6677,29 @@
      (xa-be-a64-init-nil-slots-loop (fx+ idx 1) lim
        (xa-be-a64-emit-store-off 'x 16 29 (xa-be-a64-gc-slot-off idx) 17 st)))))
 
+;; Fill aligned runs of four counted root slots with one pair of 128-bit nil vectors.
+(def xa-be-a64-init-nil-quads (idx end st)
+  (if (fx>= idx end)
+    st
+    (let ((off (xa-be-a64-gc-slot-off (fx+ idx 3))))
+      (xa-be-a64-init-nil-quads (fx+ idx 4) end
+        (xa-be-a64-emit (list 'stp-q-off 31 31 29 (/ off 16)) st)))))
+
+;; Use the reserved v31 scratch only in entry initialization, where no SIMD operands are live in it.
+;; Retain the scalar path unless at least two aligned quads fit the pair store's signed imm7.
+(def xa-be-a64-init-nil-slots (idx lim st)
+  (let* ((start (if (fx= (fxand idx 1) 0) (fx+ idx 1) idx))
+         (bound (if (fx< lim 127) lim 127))
+         (n (fx- bound start)))
+    (if (fx< n 8)
+      (xa-be-a64-init-nil-slots-loop idx lim st)
+      (let ((end (fx+ start (fxand n -4))))
+        (->> st
+          (xa-be-a64-init-nil-slots-loop idx start)
+          (xa-be-a64-emit '(v-dup-gpr d2 31 16))
+          (xa-be-a64-init-nil-quads start end)
+          (xa-be-a64-init-nil-slots-loop end lim))))))
+
 ;; Pair each callee-saved root GPR with its counted GC slot offset (`-16, -24, ...`).
 (def xa-be-a64-root-reg-offs (regs idx acc)
   (if (null regs)
@@ -6773,7 +6895,7 @@
                      (let* ((s3a (xa-be-a64-save-regs-onto-gc saved-roots 0 st2))
                             (s3b (->> s3a
                                    (xa-be-a64-emit (list 'movz 16 7 0))
-                                   (xa-be-a64-init-nil-slots-loop k-roots n-tot))))
+                                   (xa-be-a64-init-nil-slots k-roots n-tot))))
                        (xa-be-a64-save-raw-pairs 'x (xa-be-a64-fr-saved-rawsave fr) s3b)))
                     (t
                      (xa-be-a64-save-raw-pairs 'x
@@ -13919,6 +14041,11 @@
                                 (xa-be-a64-rcs-strip-frame ir-rw nil nil)
                                 ir-rw))))))))))))))))
 
+;; Recognize a v31 pair store used only immediately after the canonical prologue's nil broadcast.
+(def xa-be-a64-sw-nil-quad-p (ins)
+  (and (eq (car ins) 'stp-q-off) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)
+       (equal (nth 3 ins) 29) (fx< (nth 4 ins) 0)))
+
 ;; Verify a contiguous `(movk 16 ...)` tail terminates in a prologue `[x29, #-off]` store of `x16`.
 (def xa-be-a64-sw-x16-pro-store-p (xs)
   (if (null xs)
@@ -13932,7 +14059,15 @@
         ((and (eq nop 'stp-off) (equal (nth 3 nx) 29) (fx< (nth 4 nx) 0)
               (or (equal (nth 1 nx) 16) (equal (nth 2 nx) 16)))
          t)
+        ((and (equal nx '(v-dup-gpr d2 31 16)) (pairp (cdr xs))
+              (xa-be-a64-sw-nil-quad-p (nth 1 xs))) t)
         (t nil)))))
+
+;; Absorb a contiguous run of vector nil stores into the same prologue as its broadcast.
+(def xa-be-a64-sw-take-nil-quads (xs acc)
+  (if (and (pairp xs) (xa-be-a64-sw-nil-quad-p (car xs)))
+    (xa-be-a64-sw-take-nil-quads (cdr xs) (cons (car xs) acc))
+    (cons acc xs)))
 
 ;; Split a framed AArch64 function into `(list pre-pro pro rest spill-m)` for early-exit prologue shrink-wrapping,
 ;; absorbing canonical `stp/mov x29, sp/sub sp/header/callee saves/nil inits` and up to 4 initial entry-param spills.
@@ -13988,6 +14123,10 @@
            ((and (eq op 'stp-d-off) (equal (nth 3 ins) 29) (fx< (nth 4 ins) 0)
                  (fx>= (nth 1 ins) 8) (fx<= (nth 1 ins) 15) (fx>= (nth 2 ins) 8) (fx<= (nth 2 ins) 15))
             (xa-be-a64-sw-split-pro (cdr xs) 3 pre-acc (cons ins pro-acc) seen-hdr pro-has-16 nsp spill-m))
+           ((and seen-hdr pro-has-16 (equal ins '(v-dup-gpr d2 31 16))
+                 (pairp (cdr xs)) (xa-be-a64-sw-nil-quad-p (nth 1 xs)))
+            (let ((run (xa-be-a64-sw-take-nil-quads (cdr xs) (cons ins pro-acc))))
+              (xa-be-a64-sw-split-pro (cdr run) 3 pre-acc (car run) seen-hdr pro-has-16 nsp spill-m)))
            ((and (equal (nth 1 ins) 16)
                  (or (eq op 'movz)
                      (and (eq op 'movk) (pairp pro-acc)
@@ -14509,6 +14648,28 @@
 (def xa-be-a64-emit-fn-body (air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m emit-ord cmod1)
   (xa-be-a64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m nil emit-ord t cmod1))
 
+;; Drop an adjacent same-register, same-width reload of a private frame slot after late register rewrites.
+;; Keep the store (including GC roots), and never cross a label, call, or other instruction.
+(def xa-be-a64-peep-final-reloads (xs safe-slot-min acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs))
+           (previous (if (null acc) nil (car acc))))
+      (if (and (eq (car ins) 'ldur-x) (equal (nth 2 ins) 29)
+               (fx< (nth 1 ins) 29) (fx< (nth 3 ins) -8) (fx>= (nth 3 ins) safe-slot-min)
+               (not (null previous))
+               (case (car previous)
+                 (stur-x (equal (cdr previous) (cdr ins)))
+                 (stp-off
+                  (and (equal (nth 3 previous) 29)
+                       (let* ((off (fx* (nth 4 previous) 8))
+                              (rt (nth 1 ins)))
+                         (or (and (equal (nth 3 ins) off) (equal (nth 1 previous) rt))
+                             (and (equal (nth 3 ins) (fx+ off 8)) (equal (nth 2 previous) rt))))))
+                 (else nil)))
+        (xa-be-a64-peep-final-reloads (cdr xs) safe-slot-min acc)
+        (xa-be-a64-peep-final-reloads (cdr xs) safe-slot-min (cons ins acc))))))
+
 ;; Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target: MIR build,
 ;; full or fast RA, optimistic frameless emission with automatic framed retry, and optional IR check.
 (def xa-be-a64-compile-fn-with-tgt (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target)
@@ -14565,7 +14726,8 @@
              (ir-dss (xa-be-a64-dead-slot-stores ir-rcs fr safe-slot-min has-fp))
              (ir-trim (xa-be-a64-trim-frame ir-dss fr))
              (sw-res (xa-be-a64-shrink-wrap ir-trim fr noguard-p has-fp (cdr em)))
-             (ir-list (xa-be-a64-peep-pair-ldst (car sw-res) nil))
+             (ir-pair (xa-be-a64-peep-pair-ldst (car sw-res) nil))
+             (ir-list (if (fx< safe-slot-min -8) (xa-be-a64-peep-final-reloads ir-pair safe-slot-min nil) ir-pair))
              (new-cmod (cdr sw-res))
              (n-vregs (vec-len (xa-air-ra-mfn-vregs mfn)))
              (n-gc-slots (xa-be-a64-fr-n-tot fr))
@@ -19933,10 +20095,42 @@
                (format-sexp (list 'peep3 peep3-ok 'rcs rcs-ok 'sw sw-ok 'isel3 isel3-ok 'mv3 mv3-ok
                                   'r3-p r3-p 'rcs-leaf rcs-leaf 'sw-out sw-out 'sw-haz sw-haz 'ir-r3 ir-r3)))))))
 
+;; Exercise late branch, addressing, and frame peepholes and their rejection cases.
+(def xa-be-a64-r5-local-peep-selftest ()
+  (let* ((loop-ir '((lbl "fn") (movz 0 0 0) (lbl 10) (cmp-i 0 3) (bcond "ge" 12)
+                   (lbl 11) (add-i 0 0 1) (b 10) (lbl 12) (ret)))
+         (loop-out '((lbl "fn") (movz 0 0 0) (b 10) (lbl 11) (add-i 0 0 1)
+                    (lbl 10) (cmp-i 0 3) (bcond "lt" 11) (lbl 12) (ret)))
+         (no-rotate '((lbl "fn") (lbl 10) (cbz 3 12) (lbl 11) (align8) (b 10) (lbl 12) (ret)))
+         (adr '(add-r-lsl 13 8 12 3))
+         (mid '(ldr-rx 14 9 12 0))
+         (mem '(stur-x 14 13 0))
+         (store-ir '((stur-x 0 29 -16) (ldur-x 0 29 -16) (stp-off 1 2 29 -4)
+                    (ldur-x 2 29 -24) (lbl 1) (ldur-x 1 29 -32) (ret)))
+         (store-out '((stur-x 0 29 -16) (stp-off 1 2 29 -4) (lbl 1) (ldur-x 1 29 -32) (ret)))
+         (wide (reverse (nth 0 (xa-be-a64-init-nil-slots 0 10 (list nil nil nil)))))
+         (wide-edge (reverse (nth 0 (xa-be-a64-init-nil-slots 119 127 (list nil nil nil))))))
+    (and (equal (xa-be-a64-peep-rotate-loops loop-ir nil) loop-out)
+         (equal (xa-be-a64-peep-rotate-loops no-rotate nil) no-rotate)
+         (equal (xa-be-a64-peep-branch-select '(bcond "eq" 12) '((add-i 0 1 1) (lbl 12)) 12) '(csinc 0 0 1 "eq"))
+         (equal (xa-be-a64-peep-branch-select '(bcond "ne" 12) '((movn 2 0 0) (lbl 12)) 12) '(csinv 2 2 31 "ne"))
+         (null (xa-be-a64-peep-branch-select '(bcond "eq" 12) '((mov-rr 0 31) (lbl 12)) 12))
+         (null (xa-be-a64-peep-branch-select '(bcond "eq" 12) '((lbl 11) (mov-rr 0 1) (lbl 12)) 12))
+         (equal (xa-be-a64-peep-bwd-fold-addr-middle adr mid mem 0) '(str-rx 14 8 12 1))
+         (null (xa-be-a64-peep-bwd-fold-addr-middle adr '(ldr-rx 8 9 12 0) mem 0))
+         (null (xa-be-a64-peep-bwd-fold-addr-middle adr '(ldr-rx 14 9 13 0) mem 0))
+         (null (xa-be-a64-peep-bwd-fold-addr-middle adr mid mem (xa-be-a64-peep-gbit 13)))
+         (equal (xa-be-a64-peep-final-reloads store-ir -64 nil) store-out)
+         (equal (xa-be-a64-peep-final-reloads store-ir -8 nil) store-ir)
+         (equal wide '((stur-x 16 29 -16) (v-dup-gpr d2 31 16) (stp-q-off 31 31 29 -3)
+                       (stp-q-off 31 31 29 -5) (stur-x 16 29 -88)))
+         (equal wide-edge '((v-dup-gpr d2 31 16) (stp-q-off 31 31 29 -62) (stp-q-off 31 31 29 -64))))))
+
 ;; Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 ;; full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 (def xa-be-a64-selftest ()
   (let* ((_tail-frame-check (xa-be-x64-tail-frame-selftest t))
+         (_local-peep-check (if (xa-be-a64-r5-local-peep-selftest) t (error "a64 R5 local peephole selftest failed")))
          ;; 1. Encoder bit-pattern spot checks
          (w-ret (xa-be-a64-inst-word (list 'ret) 4194480 nil))
          (w-svc (xa-be-a64-inst-word (list 'svc 0) 4194480 nil))
