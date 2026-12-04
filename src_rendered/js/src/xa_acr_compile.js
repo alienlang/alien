@@ -214,13 +214,19 @@ function xaAcrCLegacyEpollWaitAsm() {
   return reverse(xaAsm(null, label("rt_acr_sys_epoll_wait"), movRr(10n, 1n), movRi(0n, 232n), syscall(), ret()));
 }
 
-/** Construct the combined ACR runtime + dirty I/O + epoll reactor manifest for x86-64 compilation. */
+/** Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation. */
 // local
 function xaAcrCFullManifest() {
   const dioForms = xaAcrCDropDioEpollForms(xaAcrDioForms(), null);
   const dioSigs = xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), null);
-  const allForms = xaAppendFast(xaAcrRtForms(), xaAppendFast(dioForms, xaAcrReactorForms()));
-  const allSigs = xaAppendFast(xaAcrRtExpectedSigs(), xaAppendFast(dioSigs, xaAcrReactorExpectedSigs()));
+  const allForms = xaAppendFast(
+    xaAcrRtForms(),
+    xaAppendFast(dioForms, xaAppendFast(xaAcrReactorForms(), xaAcrParForms()))
+  );
+  const allSigs = xaAppendFast(
+    xaAcrRtExpectedSigs(),
+    xaAppendFast(dioSigs, xaAppendFast(xaAcrReactorExpectedSigs(), xaAcrParExpectedSigs()))
+  );
   const allAsm = xaAppendFast(xaAcrRtAsmIr(), xaAppendFast(xaAcrReactorX64AsmIr(), xaAcrCLegacyEpollWaitAsm()));
   const allRoots = xaAppendFast(
     xaAcrRtAsmRoots(),
@@ -229,14 +235,23 @@ function xaAcrCFullManifest() {
       [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
     )
   );
-  const allData = xaAppendFast(xaAcrRtDataIr(), xaAppendFast(xaAcrDioDataIr(), xaAcrReactorDataIr()));
-  const allDlbls = xaAppendFast(xaAcrRtDataLabels(), xaAppendFast(xaAcrDioDataLabels(), xaAcrReactorDataLabels()));
+  const allData = xaAppendFast(
+    xaAcrRtDataIr(),
+    xaAppendFast(xaAcrDioDataIr(), xaAppendFast(xaAcrReactorDataIr(), xaAcrParDataIr()))
+  );
+  const allDlbls = xaAppendFast(
+    xaAcrRtDataLabels(),
+    xaAppendFast(xaAcrDioDataLabels(), xaAppendFast(xaAcrReactorDataLabels(), xaAcrParDataLabels()))
+  );
   const allRelocs = xaAppendFast(
     xaAcrRtRelocTargets(),
-    xaAppendFast(xaAcrDioRelocTargets(), xaAcrReactorRelocTargets())
+    xaAppendFast(
+      xaAcrDioRelocTargets(),
+      xaAppendFast(xaAcrReactorRelocTargets(), xaAcrParRelocTargets())
+    )
   );
   return xaAcrMkManifest(
-    "xa_acr_runtime_dio_reactor",
+    "xa_acr_runtime_dio_reactor_par",
     allForms,
     allSigs,
     null,
@@ -271,7 +286,7 @@ function xaAcrCompileUserForms(forms, o2P, preemptP) {
     const passRes = xaAcrAuditAndRewriteMod(lmod0, cmod0b, bcloRefs0, preemptP);
     const lmod1 = nth(0n, passRes);
     const bcloRefs1 = nth(1n, passRes);
-    const fnLblMap = xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0)));
+    const fnLblMap = xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))));
     const man = xaAcrCFullManifest();
     const vr = xaAcrValidateManifest(man);
     if ((!al_truthy(xaAcrOkP(vr)))) {
@@ -369,6 +384,8 @@ function xaAcrSelftestAll() {
   const _5 = xaAcrCShowSelftest(r5);
   const r6 = xaAcrSelftestPass();
   const _6 = xaAcrCShowSelftest(r6);
-  return "acr-selftest-all ok (6/6)";
+  const r7 = xaAcrSelftestPar();
+  const _7 = xaAcrCShowSelftest(r7);
+  return "acr-selftest-all ok (7/7)";
 }
 

@@ -658,95 +658,129 @@ pub fn xa_acr_links_routines() -> Val {
                             vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_node_id"]], 0]
                         ]
                     ],
-                    vec![sym("call"), "rt_acr_current_actor"],
-                    vec![
-                        sym("if"),
-                        vec![sym("!="), sym("dst_node"), sym("my_node")],
-                        vec![sym("ret"), vec![sym("true")]]
-                    ],
                     vec![
                         sym("let"),
-                        vec![vec![sym("target"), sym("i64"), vec![sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
-                        vec![sym("if"), vec![sym("=="), sym("target"), 0], vec![sym("ret"), vec![sym("true")]]],
+                        vec![vec![sym("self_act"), sym("i64"), vec![sym("call"), "rt_acr_current_actor"]]],
                         vec![
                             sym("if"),
-                            vec![sym("!="), sym("is_kill"), 0],
-                            vec![
-                                sym("progn"),
-                                vec![sym("call-void"), "rt_acr_otp_force_exit", sym("target")],
-                                vec![sym("call-void"), "rt_acr_desc_release", sym("target")],
-                                vec![sym("ret"), vec![sym("true")]]
-                            ]
+                            vec![sym("!="), sym("dst_node"), sym("my_node")],
+                            vec![sym("ret"), vec![sym("true")]]
                         ],
                         vec![
                             sym("let"),
-                            vec![
-                                vec![
-                                    sym("trap"),
-                                    sym("i64"),
-                                    vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 184]
-                                ]
-                            ],
+                            vec![vec![sym("target"), sym("i64"), vec![sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
+                            vec![sym("if"), vec![sym("=="), sym("target"), 0], vec![sym("ret"), vec![sym("true")]]],
                             vec![
                                 sym("if"),
-                                vec![sym("=="), sym("trap"), 0],
+                                vec![sym("!="), sym("is_kill"), 0],
                                 vec![
                                     sym("progn"),
                                     vec![
                                         sym("if"),
-                                        vec![sym("=="), sym("is_norm"), 0],
-                                        vec![sym("call-void"), "rt_acr_otp_force_exit", sym("target")]
+                                        vec![
+                                            sym("and"),
+                                            vec![sym("=="), sym("target"), sym("self_act")],
+                                            vec![sym(">="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 8], 0]
+                                        ],
+                                        vec![
+                                            sym("progn"),
+                                            vec![sym("call-void"), "rt_acr_desc_release", sym("target")],
+                                            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_msg_killed"]],
+                                            vec![sym("ret"), vec![sym("true")]]
+                                        ]
                                     ],
+                                    vec![sym("call-void"), "rt_acr_otp_force_exit", sym("target")],
                                     vec![sym("call-void"), "rt_acr_desc_release", sym("target")],
                                     vec![sym("ret"), vec![sym("true")]]
                                 ]
-                            ]
-                        ],
-                        vec![sym("call-void"), "rt_acr_desc_release", sym("target")],
-                        vec![
-                            sym("let*"),
-                            vec![
-                                vec![sym("sender_pid"), sym("val"), vec![sym("call"), "rt_acr_self"]],
-                                vec![
-                                    sym("exit_sym"),
-                                    sym("val"),
-                                    vec![sym("call"), "rt_b_string_to_symbol", vec![sym("data"), "acr_d_sym_exit"]]
-                                ],
-                                vec![sym("tail1"), sym("val"), vec![sym("call"), "rt_b_cons", sym("reason_keep"), vec![None]]],
-                                vec![sym("tail2"), sym("val"), vec![sym("call"), "rt_b_cons", sym("sender_pid"), sym("tail1")]],
-                                vec![sym("msg_val"), sym("val"), vec![sym("call"), "rt_b_cons", sym("exit_sym"), sym("tail2")]],
-                                vec![sym("enc"), sym("i64"), vec![sym("call"), "rt_wire_encode", sym("msg_val"), 256]]
                             ],
                             vec![
-                                sym("if"),
-                                vec![sym("!="), sym("enc"), 0],
+                                sym("let"),
                                 vec![
-                                    sym("let"),
                                     vec![
-                                        vec![sym("dst"), sym("i64"), vec![sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]],
-                                        vec![sym("delivered"), sym("i64"), 0]
-                                    ],
+                                        sym("trap"),
+                                        sym("i64"),
+                                        vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 184]
+                                    ]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("trap"), 0],
                                     vec![
-                                        sym("if"),
-                                        vec![sym("!="), sym("dst"), 0],
+                                        sym("progn"),
                                         vec![
-                                            sym("progn"),
+                                            sym("if"),
+                                            vec![sym("=="), sym("is_norm"), 0],
                                             vec![
-                                                sym("set!"),
-                                                sym("delivered"),
-                                                vec![sym("call"), "rt_acr_deliver_msg", sym("dst"), sym("enc"), 0]
-                                            ],
-                                            vec![sym("call-void"), "rt_acr_desc_release", sym("dst")]
-                                        ]
-                                    ],
-                                    vec![
-                                        sym("if"),
-                                        vec![sym("<="), sym("delivered"), 0],
-                                        vec![sym("call-void"), "rt_w2p_msg_free", sym("enc")]
+                                                sym("progn"),
+                                                vec![
+                                                    sym("if"),
+                                                    vec![
+                                                        sym("and"),
+                                                        vec![sym("=="), sym("target"), sym("self_act")],
+                                                        vec![sym(">="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 8], 0]
+                                                    ],
+                                                    vec![
+                                                        sym("progn"),
+                                                        vec![sym("call-void"), "rt_acr_desc_release", sym("target")],
+                                                        vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_msg_killed"]],
+                                                        vec![sym("ret"), vec![sym("true")]]
+                                                    ]
+                                                ],
+                                                vec![sym("call-void"), "rt_acr_otp_force_exit", sym("target")]
+                                            ]
+                                        ],
+                                        vec![sym("call-void"), "rt_acr_desc_release", sym("target")],
+                                        vec![sym("ret"), vec![sym("true")]]
                                     ]
                                 ]
                             ],
-                            vec![sym("ret"), vec![sym("true")]]
+                            vec![sym("call-void"), "rt_acr_desc_release", sym("target")],
+                            vec![
+                                sym("let*"),
+                                vec![
+                                    vec![sym("sender_pid"), sym("val"), vec![sym("call"), "rt_acr_self"]],
+                                    vec![
+                                        sym("exit_sym"),
+                                        sym("val"),
+                                        vec![sym("call"), "rt_b_string_to_symbol", vec![sym("data"), "acr_d_sym_exit"]]
+                                    ],
+                                    vec![sym("tail1"), sym("val"), vec![sym("call"), "rt_b_cons", sym("reason_keep"), vec![None]]],
+                                    vec![sym("tail2"), sym("val"), vec![sym("call"), "rt_b_cons", sym("sender_pid"), sym("tail1")]],
+                                    vec![sym("msg_val"), sym("val"), vec![sym("call"), "rt_b_cons", sym("exit_sym"), sym("tail2")]],
+                                    vec![sym("enc"), sym("i64"), vec![sym("call"), "rt_wire_encode", sym("msg_val"), 256]]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("!="), sym("enc"), 0],
+                                    vec![
+                                        sym("let"),
+                                        vec![
+                                            vec![sym("dst"), sym("i64"), vec![sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]],
+                                            vec![sym("delivered"), sym("i64"), 0]
+                                        ],
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("!="), sym("dst"), 0],
+                                            vec![
+                                                sym("progn"),
+                                                vec![
+                                                    sym("set!"),
+                                                    sym("delivered"),
+                                                    vec![sym("call"), "rt_acr_deliver_msg", sym("dst"), sym("enc"), 0]
+                                                ],
+                                                vec![sym("call-void"), "rt_acr_desc_release", sym("dst")]
+                                            ]
+                                        ],
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("<="), sym("delivered"), 0],
+                                            vec![sym("call-void"), "rt_w2p_msg_free", sym("enc")]
+                                        ]
+                                    ]
+                                ],
+                                vec![sym("ret"), vec![sym("true")]]
+                            ]
                         ]
                     ]
                 ]

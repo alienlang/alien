@@ -610,77 +610,111 @@ def xa_acr_links_routines():
                             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_node_id"]], 0]
                         ]
                     ],
-                    [sym("call"), "rt_acr_current_actor"],
-                    [sym("if"), [sym("!="), sym("dst_node"), sym("my_node")], [sym("ret"), [sym("true")]]],
                     [
                         sym("let"),
-                        [[sym("target"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
-                        [sym("if"), [sym("=="), sym("target"), 0], [sym("ret"), [sym("true")]]],
-                        [
-                            sym("if"),
-                            [sym("!="), sym("is_kill"), 0],
-                            [
-                                sym("progn"),
-                                [sym("call-void"), "rt_acr_otp_force_exit", sym("target")],
-                                [sym("call-void"), "rt_acr_desc_release", sym("target")],
-                                [sym("ret"), [sym("true")]]
-                            ]
-                        ],
+                        [[sym("self_act"), sym("i64"), [sym("call"), "rt_acr_current_actor"]]],
+                        [sym("if"), [sym("!="), sym("dst_node"), sym("my_node")], [sym("ret"), [sym("true")]]],
                         [
                             sym("let"),
-                            [[sym("trap"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 184]]],
+                            [[sym("target"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
+                            [sym("if"), [sym("=="), sym("target"), 0], [sym("ret"), [sym("true")]]],
                             [
                                 sym("if"),
-                                [sym("=="), sym("trap"), 0],
+                                [sym("!="), sym("is_kill"), 0],
                                 [
                                     sym("progn"),
                                     [
                                         sym("if"),
-                                        [sym("=="), sym("is_norm"), 0],
-                                        [sym("call-void"), "rt_acr_otp_force_exit", sym("target")]
+                                        [
+                                            sym("and"),
+                                            [sym("=="), sym("target"), sym("self_act")],
+                                            [sym(">="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 8], 0]
+                                        ],
+                                        [
+                                            sym("progn"),
+                                            [sym("call-void"), "rt_acr_desc_release", sym("target")],
+                                            [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_killed"]],
+                                            [sym("ret"), [sym("true")]]
+                                        ]
                                     ],
+                                    [sym("call-void"), "rt_acr_otp_force_exit", sym("target")],
                                     [sym("call-void"), "rt_acr_desc_release", sym("target")],
                                     [sym("ret"), [sym("true")]]
                                 ]
-                            ]
-                        ],
-                        [sym("call-void"), "rt_acr_desc_release", sym("target")],
-                        [
-                            sym("let*"),
-                            [
-                                [sym("sender_pid"), sym("val"), [sym("call"), "rt_acr_self"]],
-                                [
-                                    sym("exit_sym"),
-                                    sym("val"),
-                                    [sym("call"), "rt_b_string_to_symbol", [sym("data"), "acr_d_sym_exit"]]
-                                ],
-                                [sym("tail1"), sym("val"), [sym("call"), "rt_b_cons", sym("reason_keep"), [None]]],
-                                [sym("tail2"), sym("val"), [sym("call"), "rt_b_cons", sym("sender_pid"), sym("tail1")]],
-                                [sym("msg_val"), sym("val"), [sym("call"), "rt_b_cons", sym("exit_sym"), sym("tail2")]],
-                                [sym("enc"), sym("i64"), [sym("call"), "rt_wire_encode", sym("msg_val"), 256]]
                             ],
                             [
-                                sym("if"),
-                                [sym("!="), sym("enc"), 0],
+                                sym("let"),
+                                [[sym("trap"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 184]]],
                                 [
-                                    sym("let"),
+                                    sym("if"),
+                                    [sym("=="), sym("trap"), 0],
                                     [
-                                        [sym("dst"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]],
-                                        [sym("delivered"), sym("i64"), 0]
-                                    ],
-                                    [
-                                        sym("if"),
-                                        [sym("!="), sym("dst"), 0],
+                                        sym("progn"),
                                         [
-                                            sym("progn"),
-                                            [sym("set!"), sym("delivered"), [sym("call"), "rt_acr_deliver_msg", sym("dst"), sym("enc"), 0]],
-                                            [sym("call-void"), "rt_acr_desc_release", sym("dst")]
-                                        ]
-                                    ],
-                                    [sym("if"), [sym("<="), sym("delivered"), 0], [sym("call-void"), "rt_w2p_msg_free", sym("enc")]]
+                                            sym("if"),
+                                            [sym("=="), sym("is_norm"), 0],
+                                            [
+                                                sym("progn"),
+                                                [
+                                                    sym("if"),
+                                                    [
+                                                        sym("and"),
+                                                        [sym("=="), sym("target"), sym("self_act")],
+                                                        [sym(">="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 8], 0]
+                                                    ],
+                                                    [
+                                                        sym("progn"),
+                                                        [sym("call-void"), "rt_acr_desc_release", sym("target")],
+                                                        [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_killed"]],
+                                                        [sym("ret"), [sym("true")]]
+                                                    ]
+                                                ],
+                                                [sym("call-void"), "rt_acr_otp_force_exit", sym("target")]
+                                            ]
+                                        ],
+                                        [sym("call-void"), "rt_acr_desc_release", sym("target")],
+                                        [sym("ret"), [sym("true")]]
+                                    ]
                                 ]
                             ],
-                            [sym("ret"), [sym("true")]]
+                            [sym("call-void"), "rt_acr_desc_release", sym("target")],
+                            [
+                                sym("let*"),
+                                [
+                                    [sym("sender_pid"), sym("val"), [sym("call"), "rt_acr_self"]],
+                                    [
+                                        sym("exit_sym"),
+                                        sym("val"),
+                                        [sym("call"), "rt_b_string_to_symbol", [sym("data"), "acr_d_sym_exit"]]
+                                    ],
+                                    [sym("tail1"), sym("val"), [sym("call"), "rt_b_cons", sym("reason_keep"), [None]]],
+                                    [sym("tail2"), sym("val"), [sym("call"), "rt_b_cons", sym("sender_pid"), sym("tail1")]],
+                                    [sym("msg_val"), sym("val"), [sym("call"), "rt_b_cons", sym("exit_sym"), sym("tail2")]],
+                                    [sym("enc"), sym("i64"), [sym("call"), "rt_wire_encode", sym("msg_val"), 256]]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("!="), sym("enc"), 0],
+                                    [
+                                        sym("let"),
+                                        [
+                                            [sym("dst"), sym("i64"), [sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]],
+                                            [sym("delivered"), sym("i64"), 0]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("dst"), 0],
+                                            [
+                                                sym("progn"),
+                                                [sym("set!"), sym("delivered"), [sym("call"), "rt_acr_deliver_msg", sym("dst"), sym("enc"), 0]],
+                                                [sym("call-void"), "rt_acr_desc_release", sym("dst")]
+                                            ]
+                                        ],
+                                        [sym("if"), [sym("<="), sym("delivered"), 0], [sym("call-void"), "rt_w2p_msg_free", sym("enc")]]
+                                    ]
+                                ],
+                                [sym("ret"), [sym("true")]]
+                            ]
                         ]
                     ]
                 ]

@@ -52,7 +52,25 @@ xa_acr_p_rewrite_link_hook(Nm) ->
                                             true -> "rt_acr_tcp_write";
                                             false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_close")) of
                                                 true -> "rt_acr_tcp_close";
-                                                false -> nil
+                                                false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp6_listen")) of
+                                                    true -> "rt_acr_tcp6_listen";
+                                                    false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp6_connect")) of
+                                                        true -> "rt_acr_tcp6_connect";
+                                                        false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_udp_bind")) of
+                                                            true -> "rt_acr_udp_bind";
+                                                            false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_udp_send_to")) of
+                                                                true -> "rt_acr_udp_send_to";
+                                                                false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_udp_recv_from")) of
+                                                                    true -> "rt_acr_udp_recv_from";
+                                                                    false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_udp_close")) of
+                                                                        true -> "rt_acr_udp_close";
+                                                                        false -> nil
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
                                             end
                                         end
                                     end
@@ -82,23 +100,7 @@ xa_acr_p_forbidden_rt_p(Nm) ->
         (Nm =:= "rt_b_xa_jit_sandbox") orelse
         (Nm =:= "rt_b_xa_jit_sandbox_stats") orelse
         (Nm =:= "rt_b_xa_jit_sandbox_isolated") orelse
-        (Nm =:= "rt_b_future") orelse
-        (Nm =:= "rt_b_force") orelse
-        (Nm =:= "rt_b_pmap") orelse
-        (Nm =:= "rt_b_pmap_vec") orelse
-        (Nm =:= "rt_b_pfold") orelse
-        (Nm =:= "rt_b_par_run") orelse
-        (Nm =:= "rt_b_proc_spawn") orelse
-        (Nm =:= "rt_b_proc_write") orelse
-        (Nm =:= "rt_b_proc_read_line") orelse
-        (Nm =:= "rt_b_proc_wait") orelse
-        (Nm =:= "rt_b_sys_exec") orelse
-        (Nm =:= "rt_b_read_line") orelse
-        (Nm =:= "rt_b_mmap_file") orelse
-        (Nm =:= "rt_b_sys_lstat") orelse
-        (Nm =:= "rt_b_sys_readlink") orelse
-        (Nm =:= "rt_b_sys_getcwd") orelse
-        (Nm =:= "rt_b_sys_readdir")).
+        (Nm =:= "rt_b_mmap_file")).
 
 %% Return t iff lbl is a stock builtin-closure label forbidden under the ACR runtime.
 % local
@@ -109,23 +111,7 @@ xa_acr_p_forbidden_clo_p(Lbl) ->
         (Lbl =:= "rt_clo_xa_jit_sandbox") orelse
         (Lbl =:= "rt_clo_xa_jit_sandbox_stats") orelse
         (Lbl =:= "rt_clo_xa_jit_sandbox_isolated") orelse
-        (Lbl =:= "rt_clo_future") orelse
-        (Lbl =:= "rt_clo_force") orelse
-        (Lbl =:= "rt_clo_pmap") orelse
-        (Lbl =:= "rt_clo_pmap_vec") orelse
-        (Lbl =:= "rt_clo_pfold") orelse
-        (Lbl =:= "rt_clo_par_run") orelse
-        (Lbl =:= "rt_clo_proc_spawn") orelse
-        (Lbl =:= "rt_clo_proc_write") orelse
-        (Lbl =:= "rt_clo_proc_read_line") orelse
-        (Lbl =:= "rt_clo_proc_wait") orelse
-        (Lbl =:= "rt_clo_sys_exec") orelse
-        (Lbl =:= "rt_clo_read_line") orelse
-        (Lbl =:= "rt_clo_mmap_file") orelse
-        (Lbl =:= "rt_clo_sys_lstat") orelse
-        (Lbl =:= "rt_clo_sys_readlink") orelse
-        (Lbl =:= "rt_clo_sys_getcwd") orelse
-        (Lbl =:= "rt_clo_sys_readdir")).
+        (Lbl =:= "rt_clo_mmap_file")).
 
 %% Return t iff bare builtin name nm (after stripping __xa_b_) is forbidden under ACR.
 % local
@@ -136,25 +122,7 @@ xa_acr_p_forbidden_bare_p(Nm) ->
         (Nm =:= "xa-jit-sandbox") orelse
         (Nm =:= "xa-jit-sandbox-stats") orelse
         (Nm =:= "xa-jit-sandbox-isolated") orelse
-        (Nm =:= "future") orelse
-        (Nm =:= "__xa_future") orelse
-        (Nm =:= "force") orelse
-        (Nm =:= "pmap") orelse
-        (Nm =:= "pmap-vec") orelse
-        (Nm =:= "pfold") orelse
-        (Nm =:= "par-run") orelse
-        (Nm =:= "__xa_par_run") orelse
-        (Nm =:= "proc-spawn") orelse
-        (Nm =:= "proc-write") orelse
-        (Nm =:= "proc-read-line") orelse
-        (Nm =:= "proc-wait") orelse
-        (Nm =:= "sys-exec") orelse
-        (Nm =:= "read-line") orelse
-        (Nm =:= "mmap-file") orelse
-        (Nm =:= "sys-lstat") orelse
-        (Nm =:= "sys-readlink") orelse
-        (Nm =:= "sys-getcwd") orelse
-        (Nm =:= "sys-readdir")).
+        (Nm =:= "mmap-file")).
 
 %% Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label.
 % local
@@ -202,23 +170,71 @@ xa_acr_p_rewrite_actor_rt(Nm) ->
                                                             true -> "rt_acr_io_sys_rename";
                                                             false -> case (Nm =:= "rt_b_sys_unlink") of
                                                                 true -> "rt_acr_io_sys_unlink";
-                                                                false -> case (Nm =:= "rt_b_unix_listen") of
-                                                                    true -> "rt_acr_unix_listen";
-                                                                    false -> case (Nm =:= "rt_b_unix_connect") of
-                                                                        true -> "rt_acr_unix_connect";
-                                                                        false -> case (Nm =:= "rt_b_unix_accept") of
-                                                                            true -> "rt_acr_unix_accept";
-                                                                            false -> case (Nm =:= "rt_b_unix_read_line") of
-                                                                                true -> "rt_acr_unix_read_line";
-                                                                                false -> case (Nm =:= "rt_b_unix_read_line_bounded") of
-                                                                                    true -> "rt_acr_unix_read_line_bounded";
-                                                                                    false -> case (Nm =:= "rt_b_unix_write") of
-                                                                                        true -> "rt_acr_unix_write";
-                                                                                        false -> case (Nm =:= "rt_b_unix_write_bounded") of
-                                                                                            true -> "rt_acr_unix_write_bounded";
-                                                                                            false -> case (Nm =:= "rt_b_unix_close") of
-                                                                                                true -> "rt_acr_unix_close";
-                                                                                                false -> nil
+                                                                false -> case (Nm =:= "rt_b_read_line") of
+                                                                    true -> "rt_acr_io_read_line";
+                                                                    false -> case (Nm =:= "rt_b_sys_exec") of
+                                                                        true -> "rt_acr_io_sys_exec";
+                                                                        false -> case (Nm =:= "rt_b_proc_spawn") of
+                                                                            true -> "rt_acr_io_proc_spawn";
+                                                                            false -> case (Nm =:= "rt_b_proc_write") of
+                                                                                true -> "rt_acr_io_proc_write";
+                                                                                false -> case (Nm =:= "rt_b_proc_read_line") of
+                                                                                    true -> "rt_acr_io_proc_read_line";
+                                                                                    false -> case (Nm =:= "rt_b_proc_wait") of
+                                                                                        true -> "rt_acr_io_proc_wait";
+                                                                                        false -> case (Nm =:= "rt_b_sys_lstat") of
+                                                                                            true -> "rt_acr_io_sys_lstat";
+                                                                                            false -> case (Nm =:= "rt_b_sys_readlink") of
+                                                                                                true -> "rt_acr_io_sys_readlink";
+                                                                                                false -> case (Nm =:= "rt_b_sys_getcwd") of
+                                                                                                    true -> "rt_acr_io_sys_getcwd";
+                                                                                                    false -> case (Nm =:= "rt_b_sys_readdir") of
+                                                                                                        true -> "rt_acr_io_sys_readdir";
+                                                                                                        false -> case (Nm =:= "rt_b_unix_listen") of
+                                                                                                            true -> "rt_acr_unix_listen";
+                                                                                                            false -> case (Nm =:= "rt_b_unix_connect") of
+                                                                                                                true -> "rt_acr_unix_connect";
+                                                                                                                false -> case (Nm =:= "rt_b_unix_accept") of
+                                                                                                                    true -> "rt_acr_unix_accept";
+                                                                                                                    false -> case (Nm =:= "rt_b_unix_read_line") of
+                                                                                                                        true -> "rt_acr_unix_read_line";
+                                                                                                                        false -> case (Nm =:= "rt_b_unix_read_line_bounded") of
+                                                                                                                            true -> "rt_acr_unix_read_line_bounded";
+                                                                                                                            false -> case (Nm =:= "rt_b_unix_write") of
+                                                                                                                                true -> "rt_acr_unix_write";
+                                                                                                                                false -> case (Nm =:= "rt_b_unix_write_bounded") of
+                                                                                                                                    true -> "rt_acr_unix_write_bounded";
+                                                                                                                                    false -> case (Nm =:= "rt_b_unix_close") of
+                                                                                                                                        true -> "rt_acr_unix_close";
+                                                                                                                                        false -> case (Nm =:= "rt_b_future") of
+                                                                                                                                            true -> "rt_acr_future";
+                                                                                                                                            false -> case (Nm =:= "rt_b_force") of
+                                                                                                                                                true -> "rt_acr_force";
+                                                                                                                                                false -> case (Nm =:= "rt_b_pmap") of
+                                                                                                                                                    true -> "rt_acr_pmap";
+                                                                                                                                                    false -> case (Nm =:= "rt_b_pmap_vec") of
+                                                                                                                                                        true -> "rt_acr_pmap_vec";
+                                                                                                                                                        false -> case (Nm =:= "rt_b_pfold") of
+                                                                                                                                                            true -> "rt_acr_pfold";
+                                                                                                                                                            false -> case (Nm =:= "rt_b_par_run") of
+                                                                                                                                                                true -> "rt_acr_par_run";
+                                                                                                                                                                false -> nil
+                                                                                                                                                            end
+                                                                                                                                                        end
+                                                                                                                                                    end
+                                                                                                                                                end
+                                                                                                                                            end
+                                                                                                                                        end
+                                                                                                                                    end
+                                                                                                                                end
+                                                                                                                            end
+                                                                                                                        end
+                                                                                                                    end
+                                                                                                                end
+                                                                                                            end
+                                                                                                        end
+                                                                                                    end
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end
@@ -308,47 +324,135 @@ xa_acr_p_rewrite_actor_clo(Nm) ->
                                                                 (S =:= "rt_b_sys_unlink") orelse
                                                                 (S =:= "rt_clo_sys_unlink")) of
                                                                 true -> "__acr_b_sys_unlink";
-                                                                false -> case ((S =:= "unix-listen") orelse
-                                                                    (S =:= "unix_listen") orelse
-                                                                    (S =:= "rt_b_unix_listen") orelse
-                                                                    (S =:= "rt_clo_unix_listen")) of
-                                                                    true -> "__acr_b_unix_listen";
-                                                                    false -> case ((S =:= "unix-connect") orelse
-                                                                        (S =:= "unix_connect") orelse
-                                                                        (S =:= "rt_b_unix_connect") orelse
-                                                                        (S =:= "rt_clo_unix_connect")) of
-                                                                        true -> "__acr_b_unix_connect";
-                                                                        false -> case ((S =:= "unix-accept") orelse
-                                                                            (S =:= "unix_accept") orelse
-                                                                            (S =:= "rt_b_unix_accept") orelse
-                                                                            (S =:= "rt_clo_unix_accept")) of
-                                                                            true -> "__acr_b_unix_accept";
-                                                                            false -> case ((S =:= "unix-read-line") orelse
-                                                                                (S =:= "unix_read_line") orelse
-                                                                                (S =:= "rt_b_unix_read_line") orelse
-                                                                                (S =:= "rt_clo_unix_read_line")) of
-                                                                                true -> "__acr_b_unix_read_line";
-                                                                                false -> case ((S =:= "unix-read-line-bounded") orelse
-                                                                                    (S =:= "unix_read_line_bounded") orelse
-                                                                                    (S =:= "rt_b_unix_read_line_bounded") orelse
-                                                                                    (S =:= "rt_clo_unix_read_line_bounded")) of
-                                                                                    true -> "__acr_b_unix_read_line_bounded";
-                                                                                    false -> case ((S =:= "unix-write") orelse
-                                                                                        (S =:= "unix_write") orelse
-                                                                                        (S =:= "rt_b_unix_write") orelse
-                                                                                        (S =:= "rt_clo_unix_write")) of
-                                                                                        true -> "__acr_b_unix_write";
-                                                                                        false -> case ((S =:= "unix-write-bounded") orelse
-                                                                                            (S =:= "unix_write_bounded") orelse
-                                                                                            (S =:= "rt_b_unix_write_bounded") orelse
-                                                                                            (S =:= "rt_clo_unix_write_bounded")) of
-                                                                                            true -> "__acr_b_unix_write_bounded";
-                                                                                            false -> case ((S =:= "unix-close") orelse
-                                                                                                (S =:= "unix_close") orelse
-                                                                                                (S =:= "rt_b_unix_close") orelse
-                                                                                                (S =:= "rt_clo_unix_close")) of
-                                                                                                true -> "__acr_b_unix_close";
-                                                                                                false -> nil
+                                                                false -> case ((S =:= "read-line") orelse
+                                                                    (S =:= "read_line") orelse
+                                                                    (S =:= "rt_b_read_line") orelse
+                                                                    (S =:= "rt_clo_read_line")) of
+                                                                    true -> "__acr_b_read_line";
+                                                                    false -> case ((S =:= "sys-exec") orelse
+                                                                        (S =:= "sys_exec") orelse
+                                                                        (S =:= "rt_b_sys_exec") orelse
+                                                                        (S =:= "rt_clo_sys_exec")) of
+                                                                        true -> "__acr_b_sys_exec";
+                                                                        false -> case ((S =:= "proc-spawn") orelse
+                                                                            (S =:= "proc_spawn") orelse
+                                                                            (S =:= "rt_b_proc_spawn") orelse
+                                                                            (S =:= "rt_clo_proc_spawn")) of
+                                                                            true -> "__acr_b_proc_spawn";
+                                                                            false -> case ((S =:= "proc-write") orelse
+                                                                                (S =:= "proc_write") orelse
+                                                                                (S =:= "rt_b_proc_write") orelse
+                                                                                (S =:= "rt_clo_proc_write")) of
+                                                                                true -> "__acr_b_proc_write";
+                                                                                false -> case ((S =:= "proc-read-line") orelse
+                                                                                    (S =:= "proc_read_line") orelse
+                                                                                    (S =:= "rt_b_proc_read_line") orelse
+                                                                                    (S =:= "rt_clo_proc_read_line")) of
+                                                                                    true -> "__acr_b_proc_read_line";
+                                                                                    false -> case ((S =:= "proc-wait") orelse
+                                                                                        (S =:= "proc_wait") orelse
+                                                                                        (S =:= "rt_b_proc_wait") orelse
+                                                                                        (S =:= "rt_clo_proc_wait")) of
+                                                                                        true -> "__acr_b_proc_wait";
+                                                                                        false -> case ((S =:= "sys-lstat") orelse
+                                                                                            (S =:= "sys_lstat") orelse
+                                                                                            (S =:= "rt_b_sys_lstat") orelse
+                                                                                            (S =:= "rt_clo_sys_lstat")) of
+                                                                                            true -> "__acr_b_sys_lstat";
+                                                                                            false -> case ((S =:= "sys-readlink") orelse
+                                                                                                (S =:= "sys_readlink") orelse
+                                                                                                (S =:= "rt_b_sys_readlink") orelse
+                                                                                                (S =:= "rt_clo_sys_readlink")) of
+                                                                                                true -> "__acr_b_sys_readlink";
+                                                                                                false -> case ((S =:= "sys-getcwd") orelse
+                                                                                                    (S =:= "sys_getcwd") orelse
+                                                                                                    (S =:= "rt_b_sys_getcwd") orelse
+                                                                                                    (S =:= "rt_clo_sys_getcwd")) of
+                                                                                                    true -> "__acr_b_sys_getcwd";
+                                                                                                    false -> case ((S =:= "sys-readdir") orelse
+                                                                                                        (S =:= "sys_readdir") orelse
+                                                                                                        (S =:= "rt_b_sys_readdir") orelse
+                                                                                                        (S =:= "rt_clo_sys_readdir")) of
+                                                                                                        true -> "__acr_b_sys_readdir";
+                                                                                                        false -> case ((S =:= "unix-listen") orelse
+                                                                                                            (S =:= "unix_listen") orelse
+                                                                                                            (S =:= "rt_b_unix_listen") orelse
+                                                                                                            (S =:= "rt_clo_unix_listen")) of
+                                                                                                            true -> "__acr_b_unix_listen";
+                                                                                                            false -> case ((S =:= "unix-connect") orelse
+                                                                                                                (S =:= "unix_connect") orelse
+                                                                                                                (S =:= "rt_b_unix_connect") orelse
+                                                                                                                (S =:= "rt_clo_unix_connect")) of
+                                                                                                                true -> "__acr_b_unix_connect";
+                                                                                                                false -> case ((S =:= "unix-accept") orelse
+                                                                                                                    (S =:= "unix_accept") orelse
+                                                                                                                    (S =:= "rt_b_unix_accept") orelse
+                                                                                                                    (S =:= "rt_clo_unix_accept")) of
+                                                                                                                    true -> "__acr_b_unix_accept";
+                                                                                                                    false -> case ((S =:= "unix-read-line") orelse
+                                                                                                                        (S =:= "unix_read_line") orelse
+                                                                                                                        (S =:= "rt_b_unix_read_line") orelse
+                                                                                                                        (S =:= "rt_clo_unix_read_line")) of
+                                                                                                                        true -> "__acr_b_unix_read_line";
+                                                                                                                        false -> case ((S =:= "unix-read-line-bounded") orelse
+                                                                                                                            (S =:= "unix_read_line_bounded") orelse
+                                                                                                                            (S =:= "rt_b_unix_read_line_bounded") orelse
+                                                                                                                            (S =:= "rt_clo_unix_read_line_bounded")) of
+                                                                                                                            true -> "__acr_b_unix_read_line_bounded";
+                                                                                                                            false -> case ((S =:= "unix-write") orelse
+                                                                                                                                (S =:= "unix_write") orelse
+                                                                                                                                (S =:= "rt_b_unix_write") orelse
+                                                                                                                                (S =:= "rt_clo_unix_write")) of
+                                                                                                                                true -> "__acr_b_unix_write";
+                                                                                                                                false -> case ((S =:= "unix-write-bounded") orelse
+                                                                                                                                    (S =:= "unix_write_bounded") orelse
+                                                                                                                                    (S =:= "rt_b_unix_write_bounded") orelse
+                                                                                                                                    (S =:= "rt_clo_unix_write_bounded")) of
+                                                                                                                                    true -> "__acr_b_unix_write_bounded";
+                                                                                                                                    false -> case ((S =:= "unix-close") orelse
+                                                                                                                                        (S =:= "unix_close") orelse
+                                                                                                                                        (S =:= "rt_b_unix_close") orelse
+                                                                                                                                        (S =:= "rt_clo_unix_close")) of
+                                                                                                                                        true -> "__acr_b_unix_close";
+                                                                                                                                        false -> case ((S =:= "future") orelse
+                                                                                                                                            (S =:= "__xa_future") orelse
+                                                                                                                                            (S =:= "rt_b_future") orelse
+                                                                                                                                            (S =:= "rt_clo_future")) of
+                                                                                                                                            true -> "__acr_b_future";
+                                                                                                                                            false -> case ((S =:= "force") orelse (S =:= "rt_b_force") orelse (S =:= "rt_clo_force")) of
+                                                                                                                                                true -> "__acr_b_force";
+                                                                                                                                                false -> case ((S =:= "pmap") orelse (S =:= "rt_b_pmap") orelse (S =:= "rt_clo_pmap")) of
+                                                                                                                                                    true -> "__acr_b_pmap";
+                                                                                                                                                    false -> case ((S =:= "pmap-vec") orelse
+                                                                                                                                                        (S =:= "pmap_vec") orelse
+                                                                                                                                                        (S =:= "rt_b_pmap_vec") orelse
+                                                                                                                                                        (S =:= "rt_clo_pmap_vec")) of
+                                                                                                                                                        true -> "__acr_b_pmap_vec";
+                                                                                                                                                        false -> case ((S =:= "pfold") orelse (S =:= "rt_b_pfold") orelse (S =:= "rt_clo_pfold")) of
+                                                                                                                                                            true -> "__acr_b_pfold";
+                                                                                                                                                            false -> case ((S =:= "par-run") orelse
+                                                                                                                                                                (S =:= "par_run") orelse
+                                                                                                                                                                (S =:= "__xa_par_run") orelse
+                                                                                                                                                                (S =:= "rt_b_par_run") orelse
+                                                                                                                                                                (S =:= "rt_clo_par_run")) of
+                                                                                                                                                                true -> "__acr_b_par_run";
+                                                                                                                                                                false -> nil
+                                                                                                                                                            end
+                                                                                                                                                        end
+                                                                                                                                                    end
+                                                                                                                                                end
+                                                                                                                                            end
+                                                                                                                                        end
+                                                                                                                                    end
+                                                                                                                                end
+                                                                                                                            end
+                                                                                                                        end
+                                                                                                                    end
+                                                                                                                end
+                                                                                                            end
+                                                                                                        end
+                                                                                                    end
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end
@@ -391,6 +495,16 @@ xa_acr_p_actor_stock_clo_p(Lbl) ->
         (Lbl =:= "rt_clo_sys_mkdir") orelse
         (Lbl =:= "rt_clo_sys_rename") orelse
         (Lbl =:= "rt_clo_sys_unlink") orelse
+        (Lbl =:= "rt_clo_read_line") orelse
+        (Lbl =:= "rt_clo_sys_exec") orelse
+        (Lbl =:= "rt_clo_proc_spawn") orelse
+        (Lbl =:= "rt_clo_proc_write") orelse
+        (Lbl =:= "rt_clo_proc_read_line") orelse
+        (Lbl =:= "rt_clo_proc_wait") orelse
+        (Lbl =:= "rt_clo_sys_lstat") orelse
+        (Lbl =:= "rt_clo_sys_readlink") orelse
+        (Lbl =:= "rt_clo_sys_getcwd") orelse
+        (Lbl =:= "rt_clo_sys_readdir") orelse
         (Lbl =:= "rt_clo_unix_listen") orelse
         (Lbl =:= "rt_clo_unix_connect") orelse
         (Lbl =:= "rt_clo_unix_accept") orelse
@@ -398,7 +512,13 @@ xa_acr_p_actor_stock_clo_p(Lbl) ->
         (Lbl =:= "rt_clo_unix_read_line_bounded") orelse
         (Lbl =:= "rt_clo_unix_write") orelse
         (Lbl =:= "rt_clo_unix_write_bounded") orelse
-        (Lbl =:= "rt_clo_unix_close")).
+        (Lbl =:= "rt_clo_unix_close") orelse
+        (Lbl =:= "rt_clo_future") orelse
+        (Lbl =:= "rt_clo_force") orelse
+        (Lbl =:= "rt_clo_pmap") orelse
+        (Lbl =:= "rt_clo_pmap_vec") orelse
+        (Lbl =:= "rt_clo_pfold") orelse
+        (Lbl =:= "rt_clo_par_run")).
 
 %% Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
 % local
@@ -1467,7 +1587,13 @@ xa_acr_st_add_acr_bclos(Fm) ->
     _Th5 = xa_sb_put("__acr_b_recv", ["rt_acr_recv", "rt_acr_clo_recv", 0], _Th4),
     _Th6 = xa_sb_put("__acr_b_recv_timeout", ["rt_acr_recv_timeout", "rt_acr_clo_recv_timeout", 1], _Th5),
     _Th7 = xa_sb_put("__acr_b_recv_mbox_raw", ["rt_acr_recv_mbox_raw", "rt_acr_clo_recv_mbox_raw", 1], _Th6),
-    xa_sb_put("__acr_b_monitor", ["rt_acr_monitor", "rt_acr_clo_monitor", 1], _Th7).
+    _Th8 = xa_sb_put("__acr_b_monitor", ["rt_acr_monitor", "rt_acr_clo_monitor", 1], _Th7),
+    _Th9 = xa_sb_put("__acr_b_future", ["rt_acr_future", "rt_acr_clo_future", 1], _Th8),
+    _Th10 = xa_sb_put("__acr_b_force", ["rt_acr_force", "rt_acr_clo_force", 1], _Th9),
+    _Th11 = xa_sb_put("__acr_b_pmap", ["rt_acr_pmap", "rt_acr_clo_pmap", 2], _Th10),
+    _Th12 = xa_sb_put("__acr_b_pmap_vec", ["rt_acr_pmap_vec", "rt_acr_clo_pmap_vec", 2], _Th11),
+    _Th13 = xa_sb_put("__acr_b_pfold", ["rt_acr_pfold", "rt_acr_clo_pfold", 4], _Th12),
+    xa_sb_put("__acr_b_par_run", ["rt_acr_par_run", "rt_acr_clo_par_run", 1], _Th13).
 
 %% Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
 % local
@@ -1593,22 +1719,10 @@ xa_acr_st_no_stock_actor_bclos(Refs) ->
 % !caps: (!jit !io !try)
 xa_acr_selftest_pass() ->
     xa_acr_st_expect_audit_err(
-        "pmap",
-        [[def, f, [xs], ['!actors'], [pmap, [lambda, [x], ['+', x, 1]], xs]]]
-    ),
-    xa_acr_st_expect_audit_err(
         "node-listen",
         [[def, f, nil, ['!net', '!actors'], ['node-listen', 1, 9000]]]
     ),
-    xa_acr_st_expect_audit_err("read-line", [[def, f, nil, ['!io'], ['read-line']]]),
-    xa_acr_st_expect_audit_err(
-        "sys-exec",
-        [[def, f, nil, ['!exec'], ['sys-exec', [list, "/bin/true"], ""]]]
-    ),
-    xa_acr_st_expect_audit_err(
-        "proc-spawn",
-        [[def, f, nil, ['!exec'], ['proc-spawn', [list, "/bin/true"]]]]
-    ),
+    xa_acr_st_expect_audit_err("mmap-file", [[def, f, nil, ['!fs-ro'], ['mmap-file', "/tmp/x"]]]),
     xa_acr_st_expect_audit_err(
         "xa-jit-call",
         [
@@ -1622,26 +1736,21 @@ xa_acr_selftest_pass() ->
         ]
     ),
     xa_acr_st_expect_audit_err(
-        "hclo-force",
-        [[def, f, nil, ['!actors', '!dyn'], ['let', [[g, force]], g]]]
-    ),
-    xa_acr_st_expect_audit_err("future-macro", [[def, f, nil, ['!actors'], [future, 42]]]),
-    xa_acr_st_expect_audit_err(
-        "par-let-macro",
-        [[def, f, nil, ['!actors'], ['par-let', [[a, 1], [b, 2]], ['+', a, b]]]]
+        "hclo-mmap-file",
+        [[def, f, nil, ['!fs-ro', '!dyn'], ['let', [[g, 'mmap-file']], g]]]
     ),
     begin
         SOk = xa_air_m4b_stage1_user([[def, id, [x], x]], "all", true, nil, nil),
-        RBclo = al_try(fun() -> xa_acr_audit_and_rewrite_mod(al_nth(4, SOk), al_nth(2, SOk), ["rt_clo_pmap"], true) end),
+        RBclo = al_try(fun() -> xa_acr_audit_and_rewrite_mod(al_nth(4, SOk), al_nth(2, SOk), ["rt_clo_mmap_file"], true) end),
         BadLmod = xa_air_mk_mod(
             "m",
-            [["d0", "sym", "rt_b_read_line"]],
+            [["d0", "sym", "rt_b_mmap_file"]],
             xa_air_mod_funcs(al_nth(4, SOk)),
             xa_air_mod_attrs(al_nth(4, SOk))
         ),
         RData = al_try(fun() -> xa_acr_audit_and_rewrite_mod(BadLmod, al_nth(2, SOk), nil, true) end),
-        xa_acr_st_assert((al_at(RBclo, 0) =:= err), "bclo-refs0 rt_clo_pmap not rejected"),
-        xa_acr_st_assert((al_at(RData, 0) =:= err), "lmod-data rt_b_read_line not rejected")
+        xa_acr_st_assert((al_at(RBclo, 0) =:= err), "bclo-refs0 rt_clo_mmap_file not rejected"),
+        xa_acr_st_assert((al_at(RData, 0) =:= err), "lmod-data rt_b_mmap_file not rejected")
     end,
     Forms = [
         [
@@ -1688,6 +1797,25 @@ xa_acr_selftest_pass() ->
             [x],
             ['!try'],
             ['xa-try', [lambda, nil, ['if', ['fx=', x, 0], [error, "boom"], ['fx+', x, 1]]]]
+        ],
+        [
+            def,
+            'par-demo',
+            [xs, v],
+            ['!actors', '!dyn'],
+            [
+                'let*',
+                [
+                    [f, [future, ['+', 1, 2]]],
+                    [fv, [force, f]],
+                    [pl, ['par-let', [[a, ['+', 10, 20]], [b, ['+', 30, 40]]], ['+', a, b]]],
+                    [m1, [pmap, [lambda, [x], ['+', x, 1]], xs]],
+                    [m2, ['pmap-vec', [lambda, [x], ['+', x, 1]], v]],
+                    [pf, [pfold, [lambda, [x], x], [lambda, [a, b], ['+', a, b]], 0, xs]],
+                    [pclos, [list, force]]
+                ],
+                [list, fv, pl, m1, m2, pf, pclos]
+            ]
         ],
         [
             def,

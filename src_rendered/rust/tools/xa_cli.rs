@@ -4533,10 +4533,11 @@ pub fn xac_acr_source_actor_free_p(path: String) -> bool {
         None
     } else {
         xac_acr_no_needles_p(al_at(r, 1), vec![
-            "(import",
-            "(load",
-            "(include",
-            "(require",
+            "import",
+            "load",
+            "include",
+            "require",
+            "defmacro",
             "spawn",
             "self",
             "send",
@@ -4552,12 +4553,19 @@ pub fn xac_acr_source_actor_free_p(path: String) -> bool {
             "epoll",
             "__acr",
             "acr-",
+            "acr_",
             "unix-",
             "node-",
             "future",
             "pmap",
             "pfold",
-            "par-run"
+            "par-run",
+            "par-let",
+            "proc-",
+            "sys-exec",
+            "read-line",
+            "mmap-file",
+            "xa-jit"
         ])
     }
 }

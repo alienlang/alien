@@ -276,13 +276,19 @@ func xaAcrCLegacyEpollWaitAsm() any {
 	return reverse(xaAsm(nil, label("rt_acr_sys_epoll_wait"), movRr(10, 1), movRi(0, 232), syscall(), ret()))
 }
 
-// Construct the combined ACR runtime + dirty I/O + epoll reactor manifest for x86-64 compilation.
+// Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 // local
 func xaAcrCFullManifest() any {
 	dioForms := xaAcrCDropDioEpollForms(xaAcrDioForms(), nil)
 	dioSigs := xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), nil)
-	allForms := xaAppendFast(xaAcrRtForms(), xaAppendFast(dioForms, xaAcrReactorForms()))
-	allSigs := xaAppendFast(xaAcrRtExpectedSigs(), xaAppendFast(dioSigs, xaAcrReactorExpectedSigs()))
+	allForms := xaAppendFast(
+		xaAcrRtForms(),
+		xaAppendFast(dioForms, xaAppendFast(xaAcrReactorForms(), xaAcrParForms())),
+	)
+	allSigs := xaAppendFast(
+		xaAcrRtExpectedSigs(),
+		xaAppendFast(dioSigs, xaAppendFast(xaAcrReactorExpectedSigs(), xaAcrParExpectedSigs())),
+	)
 	allAsm := xaAppendFast(xaAcrRtAsmIr(), xaAppendFast(xaAcrReactorX64AsmIr(), xaAcrCLegacyEpollWaitAsm()))
 	allRoots := xaAppendFast(
 		xaAcrRtAsmRoots(),
@@ -291,14 +297,23 @@ func xaAcrCFullManifest() any {
 			[]any{[]any{"rt_acr_sys_epoll_wait", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}}},
 		),
 	)
-	allData := xaAppendFast(xaAcrRtDataIr(), xaAppendFast(xaAcrDioDataIr(), xaAcrReactorDataIr()))
-	allDlbls := xaAppendFast(xaAcrRtDataLabels(), xaAppendFast(xaAcrDioDataLabels(), xaAcrReactorDataLabels()))
+	allData := xaAppendFast(
+		xaAcrRtDataIr(),
+		xaAppendFast(xaAcrDioDataIr(), xaAppendFast(xaAcrReactorDataIr(), xaAcrParDataIr())),
+	)
+	allDlbls := xaAppendFast(
+		xaAcrRtDataLabels(),
+		xaAppendFast(xaAcrDioDataLabels(), xaAppendFast(xaAcrReactorDataLabels(), xaAcrParDataLabels())),
+	)
 	allRelocs := xaAppendFast(
 		xaAcrRtRelocTargets(),
-		xaAppendFast(xaAcrDioRelocTargets(), xaAcrReactorRelocTargets()),
+		xaAppendFast(
+			xaAcrDioRelocTargets(),
+			xaAppendFast(xaAcrReactorRelocTargets(), xaAcrParRelocTargets()),
+		),
 	)
 	return xaAcrMkManifest(
-		"xa_acr_runtime_dio_reactor",
+		"xa_acr_runtime_dio_reactor_par",
 		allForms,
 		allSigs,
 		nil,
@@ -331,7 +346,7 @@ func xaAcrCompileUserForms(forms any, o2P any, preemptP any) any {
 		passRes := xaAcrAuditAndRewriteMod(lmod0, cmod0b, bcloRefs0, preemptP)
 		lmod1 := nth(0, passRes)
 		bcloRefs1 := nth(1, passRes)
-		fnLblMap := xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0)))
+		fnLblMap := xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))))
 		man := xaAcrCFullManifest()
 		vr := xaAcrValidateManifest(man)
 		if (!alTruthy(xaAcrOkP(vr))) {
@@ -429,6 +444,8 @@ func xaAcrSelftestAll() any {
 	_5 := xaAcrCShowSelftest(r5)
 	r6 := xaAcrSelftestPass()
 	_6 := xaAcrCShowSelftest(r6)
-	return "acr-selftest-all ok (6/6)"
+	r7 := xaAcrSelftestPar()
+	_7 := xaAcrCShowSelftest(r7)
+	return "acr-selftest-all ok (7/7)"
 }
 

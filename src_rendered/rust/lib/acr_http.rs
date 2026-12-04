@@ -1,0 +1,1351 @@
+// [Alien pure view (rust) | 59 fns, 0 structs | 26 effectful]
+// effects: spawn=2
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+pub mod acr_http {
+    // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-request, acr-http-get, acr-http-post
+
+    use acr_net as net;
+
+    use acr_supervisor as sup;
+
+    /// Returns t if ASCII byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
+    // local
+    fn ows_byte_p(b: i64) -> bool {
+        ((b == 32) || ((b == 9) || ((b == 13) || (b == 10))))
+    }
+
+    /// Scans forward from i to find the first uppercase ASCII letter 'A'..'Z', or returns n.
+    // local
+    fn find_upper_loop(s: String, i: i64, n: i64) -> i64 {
+        if (i >= n) {
+            n
+        } else if al_truthy({
+            let b = al_at(s, i);
+            ((b >= 65) && (b <= 90))
+        }) {
+            i
+        } else {
+            find_upper_loop(s, al_wrap((i + 1)), n)
+        }
+    }
+
+    /// Builds lowercased byte chunks for s[i..n), copying unchanged runs as slices.
+    // local
+    fn lower_chunks_loop(s: String, i: i64, n: i64, acc: Vec<Val>) -> String {
+        if (i >= n) {
+            bytes_concat(reverse(acc))
+        } else {
+            let u = find_upper_loop(s, i, n);
+            if (u >= n) {
+                bytes_concat(
+                    reverse(
+                        if (n > i) {
+                            cons((&s[i..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+                        } else {
+                            acc
+                        }
+                    )
+                )
+            } else {
+                let acc1 = if (u > i) {
+                    cons((&s[i..u] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+                } else {
+                    acc
+                };
+                let lb = bytes_byte(al_wrap((al_at(s, u) + 32)));
+                lower_chunks_loop(s, al_wrap((u + 1)), n, cons(lb, acc1))
+            }
+        }
+    }
+
+    /// Converts ASCII uppercase letters in s to lowercase, returning s zero-copy if already lowercase.
+    // local
+    fn ascii_lower(s: String) -> String {
+        let n = s.len();
+        let u = find_upper_loop(s, 0, n);
+        if (u >= n) {
+            s
+        } else {
+            lower_chunks_loop(s, 0, n, None)
+        }
+    }
+
+    /// Advances index i past leading HTTP optional whitespace.
+    // local
+    fn trim_left_idx(s: String, i: i64, n: i64) -> i64 {
+        if ((i >= n) || (!(al_truthy(ows_byte_p(al_at(s, i)))))) {
+            i
+        } else {
+            trim_left_idx(s, al_wrap((i + 1)), n)
+        }
+    }
+
+    /// Retreats index hi past trailing HTTP optional whitespace.
+    // local
+    fn trim_right_idx(s: String, lo: i64, hi: i64) -> i64 {
+        if ((hi <= lo) || (!(al_truthy(ows_byte_p(al_at(s, al_wrap((hi - 1)))))))) {
+            hi
+        } else {
+            trim_right_idx(s, lo, al_wrap((hi - 1)))
+        }
+    }
+
+    /// Trims leading and trailing HTTP optional whitespace from s.
+    // local
+    fn trim_ows(s: String) -> String {
+        let n = s.len();
+        let lo = trim_left_idx(s, 0, n);
+        let hi = trim_right_idx(s, lo, n);
+        if ((lo == 0) && (hi == n)) {
+            s
+        } else {
+            (&s[lo..hi] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
+    }
+
+    /// Parses non-empty ASCII decimal digits into a non-negative i64, or returns -1 on error.
+    // local
+    fn parse_uint_loop(s: String, i: i64, n: i64, acc: i64) -> i64 {
+        if (i >= n) {
+            acc
+        } else {
+            let b = al_at(s, i);
+            if ((b < 48) || (b > 57)) {
+                -1
+            } else {
+                let d = al_wrap((b - 48));
+                if (acc > 115292150460684697) {
+                    -1
+                } else {
+                    parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
+                }
+            }
+        }
+    }
+
+    /// Parses a trimmed non-negative decimal integer string, returning -1 on invalid input.
+    // local
+    fn parse_nonneg_int(raw: String) -> i64 {
+        let s = trim_ows(raw);
+        let n = s.len();
+        if (n == 0) {
+            -1
+        } else {
+            parse_uint_loop(s, 0, n, 0)
+        }
+    }
+
+    /// Converts an ASCII hex digit byte to 0..15, or returns -1 if not a hex digit.
+    // local
+    fn hex_digit_val(b: i64) -> i64 {
+        if ((b >= 48) && (b <= 57)) {
+            al_wrap((b - 48))
+        } else if ((b >= 97) && (b <= 102)) {
+            al_wrap((b - 87))
+        } else if ((b >= 65) && (b <= 70)) {
+            al_wrap((b - 55))
+        } else {
+            -1
+        }
+    }
+
+    /// Parses leading ASCII hex digits until end-of-string, ';', or whitespace, returning -1 on invalid input.
+    // local
+    fn parse_hex_loop(s: String, i: i64, n: i64, acc: i64, digits: i64) -> i64 {
+        if (i >= n) {
+            if (digits > 0) {
+                acc
+            } else {
+                -1
+            }
+        } else {
+            let b = al_at(s, i);
+            let v = hex_digit_val(b);
+            if (v >= 0) {
+                if (acc > 72057594037927935) {
+                    -1
+                } else {
+                    parse_hex_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 16)) + v)), al_wrap((digits + 1)))
+                }
+            } else if ((digits > 0) && ((b == 59) || al_truthy(ows_byte_p(b)))) {
+                acc
+            } else {
+                -1
+            }
+        }
+    }
+
+    /// Parses an HTTP/1.1 chunk-size hex prefix (allowing optional ';ext' suffix), returning -1 on error.
+    // local
+    fn parse_hex_int(raw: String) -> i64 {
+        let s = trim_ows(raw);
+        let n = s.len();
+        if (n == 0) {
+            -1
+        } else {
+            parse_hex_loop(s, 0, n, 0, 0)
+        }
+    }
+
+    /// Encodes a single 0..15 nibble into its lowercase ASCII hex byte string.
+    // local
+    fn nibble_to_hex(d: i64) -> String {
+        bytes_byte((if (d < 10) { al_wrap((48 + d)) } else { al_wrap((87 + d)) }))
+    }
+
+    /// Builds reversed lowercase hex digit chunks for positive integer n.
+    // local
+    fn int_to_hex_loop(n: i64, acc: Vec<Val>) -> String {
+        if (n == 0) {
+            bytes_concat(acc)
+        } else {
+            int_to_hex_loop(al_div(n, 16), cons(nibble_to_hex(al_mod(n, 16)), acc))
+        }
+    }
+
+    /// Formats a non-negative integer as a lowercase hexadecimal string.
+    // local
+    fn int_to_hex(n: i64) -> String {
+        if (n <= 0) {
+            "0"
+        } else {
+            int_to_hex_loop(n, None)
+        }
+    }
+
+    /// Returns t if lowercase needle appears inside haystack (case-insensitive).
+    // local
+    fn str_contains_ci(haystack: String, needle_lower: String) -> bool {
+        (string_find(ascii_lower(haystack), needle_lower, 0) >= 0)
+    }
+
+    /// Returns t if string s begins with prefix.
+    // local
+    fn starts_with_p(s: String, prefix: String) -> bool {
+        let ns = s.len();
+        let np = prefix.len();
+        (if (np <= ns) { string_eq_at(s, 0, prefix) } else { None })
+    }
+
+    /// Returns the standard HTTP/1.1 reason phrase for status code.
+    // local
+    fn status_reason(code: i64) -> String {
+        match code {
+            200 => {
+                "OK"
+            }
+            201 => {
+                "Created"
+            }
+            202 => {
+                "Accepted"
+            }
+            204 => {
+                "No Content"
+            }
+            301 => {
+                "Moved Permanently"
+            }
+            302 => {
+                "Found"
+            }
+            304 => {
+                "Not Modified"
+            }
+            307 => {
+                "Temporary Redirect"
+            }
+            308 => {
+                "Permanent Redirect"
+            }
+            400 => {
+                "Bad Request"
+            }
+            401 => {
+                "Unauthorized"
+            }
+            403 => {
+                "Forbidden"
+            }
+            404 => {
+                "Not Found"
+            }
+            405 => {
+                "Method Not Allowed"
+            }
+            408 => {
+                "Request Timeout"
+            }
+            409 => {
+                "Conflict"
+            }
+            413 => {
+                "Content Too Large"
+            }
+            422 => {
+                "Unprocessable Content"
+            }
+            429 => {
+                "Too Many Requests"
+            }
+            431 => {
+                "Request Header Fields Too Large"
+            }
+            500 => {
+                "Internal Server Error"
+            }
+            501 => {
+                "Not Implemented"
+            }
+            502 => {
+                "Bad Gateway"
+            }
+            503 => {
+                "Service Unavailable"
+            }
+            504 => {
+                "Gateway Timeout"
+            }
+            _ => {
+                "OK"
+            }
+        }
+    }
+
+    /// Extracts an integer option from opts map or returns default-val.
+    // local
+    fn opt_i64(opts: Val, key: Val, default_val: i64) -> i64 {
+        if (mapp(opts) && opts.contains_key(key)) {
+            let v = opts.get(key);
+            if (numberp(v) && (!f64p(v))) {
+                v
+            } else {
+                default_val
+            }
+        } else {
+            default_val
+        }
+    }
+
+    /// Parses header lines from raw[pos..n) into a map with lowercased header names.
+    // local
+    fn parse_headers_loop(raw: String, pos: i64, n: i64, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+        if (pos >= n) {
+            acc
+        } else {
+            let crlf = string_find(raw, "\r\n", pos);
+            let eol = (if (crlf >= 0) { crlf } else { n });
+            let next_pos = (if (crlf >= 0) { al_wrap((crlf + 2)) } else { n });
+            if (eol == pos) {
+                parse_headers_loop(raw, next_pos, n, acc)
+            } else {
+                let colon = bytes_find_byte(raw, pos, 58);
+                if ((colon < 0) || (colon >= eol)) {
+                    parse_headers_loop(raw, next_pos, n, acc)
+                } else {
+                    let k = ascii_lower(trim_ows((&raw[pos..colon] /* approximate: byte-string sub, panics off a UTF-8 boundary */)));
+                    let v = trim_ows((&raw[al_wrap((colon + 1))..eol] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+                    let acc1 = (if (k.len() == 0) { acc } else { (if acc.contains_key(k) { map_put(acc, k, concat(acc.get(k), ", ", v)) } else { map_put(acc, k, v) }) });
+                    parse_headers_loop(raw, next_pos, n, acc1)
+                }
+            }
+        }
+    }
+
+    /// Parses an HTTP/1.1 request line into (list 'ok method path query version) or (cons 'err msg).
+    // local
+    fn parse_request_line(line: String) -> Val {
+        let n = line.len();
+        let sp1 = bytes_find_byte(line, 0, 32);
+        if (sp1 <= 0) {
+            cons(sym("err"), "bad request line")
+        } else {
+            let sp2 = bytes_find_byte(line, al_wrap((sp1 + 1)), 32);
+            if ((sp2 <= al_wrap((sp1 + 1))) || (al_wrap((sp2 + 1)) >= n)) {
+                cons(sym("err"), "bad request line")
+            } else {
+                let method = (&line[0..sp1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let target = (&line[al_wrap((sp1 + 1))..sp2] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let version = (&line[al_wrap((sp2 + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let qidx = bytes_find_byte(target, 0, 63);
+                let path = if (qidx >= 0) {
+                    (&target[0..qidx] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                } else {
+                    target
+                };
+                let query = if (qidx >= 0) {
+                    (&target[al_wrap((qidx + 1))..target.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                } else {
+                    ""
+                };
+                vec![sym("ok"), method, path, query, version]
+            }
+        }
+    }
+
+    /// Parses an HTTP/1.1 status line into (list 'ok version status-i64 reason) or (cons 'err msg).
+    // local
+    fn parse_status_line(line: String) -> Val {
+        let n = line.len();
+        let sp1 = bytes_find_byte(line, 0, 32);
+        if (sp1 <= 0) {
+            cons(sym("err"), "bad status line")
+        } else {
+            let version = (&line[0..sp1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let sp2 = bytes_find_byte(line, al_wrap((sp1 + 1)), 32);
+            let code_str = if (sp2 >= 0) {
+                (&line[al_wrap((sp1 + 1))..sp2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            } else {
+                (&line[al_wrap((sp1 + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            };
+            let reason = if ((sp2 >= 0) && (al_wrap((sp2 + 1)) < n)) {
+                (&line[al_wrap((sp2 + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            } else {
+                ""
+            };
+            let code = parse_nonneg_int(code_str);
+            if ((code < 100) || (code > 999)) {
+                cons(sym("err"), "invalid status code")
+            } else {
+                vec![sym("ok"), version, code, reason]
+            }
+        }
+    }
+
+    /// Determines whether an HTTP connection should be kept alive given version and lowercased headers.
+    // local
+    fn should_keep_alive_p(version: String, headers: HashMap<Val, Val>) -> bool {
+        let conn = (if headers.contains_key("connection") { headers.get("connection") } else { "" });
+        if ((conn.len() > 0) && al_truthy(str_contains_ci(conn, "close"))) {
+            None
+        } else if (version == "HTTP/1.0") {
+            (if (conn.len() > 0) { str_contains_ci(conn, "keep-alive") } else { None })
+        } else {
+            true
+        }
+    }
+
+    /// Reads bytes from fd until "\r\n\r\n" is found (bounded by max-bytes), returning
+    /// (list 'ok header-block rest-buf) or (cons err-tag detail).
+    // local
+    // !caps: !io
+    fn read_header_block(fd: i64, buf: String, max_bytes: i64, timeout_ms: i64, scan_from: i64) -> Val {
+        let idx = string_find(buf, "\r\n\r\n", scan_from);
+        if (idx >= 0) {
+            if (idx > max_bytes) {
+                cons(sym("too-large"), "header too large")
+            } else {
+                vec![
+                    sym("ok"),
+                    (&buf[0..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    (&buf[al_wrap((idx + 4))..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                ]
+            }
+        } else {
+            let blen = buf.len();
+            if (blen >= al_wrap((max_bytes + 4))) {
+                cons(sym("too-large"), "header too large")
+            } else {
+                let rem = al_wrap((al_wrap((max_bytes + 4)) - blen));
+                let want = (if (rem < 4096) { rem } else { 4096 });
+                let chunk = net::acr_tcp_read(fd, want, timeout_ms);
+                if chunk.is_none() {
+                    cons(sym("timeout"), "header read timeout")
+                } else if (chunk.len() == 0) {
+                    if (blen == 0) {
+                        cons(sym("eof"), "clean eof")
+                    } else {
+                        cons(sym("eof-partial"), "unexpected eof in headers")
+                    }
+                } else {
+                    let next_buf = (if (blen == 0) { chunk } else { concat(buf, chunk) });
+                    let next_scan = (if (blen > 3) { al_wrap((blen - 3)) } else { 0 });
+                    read_header_block(fd, next_buf, max_bytes, timeout_ms, next_scan)
+                }
+            }
+        }
+    }
+
+    /// Reads remaining bytes into reversed chunk list until exactly want bytes are collected.
+    // local
+    // !caps: !io
+    fn read_exact_loop(fd: i64, want: i64, got: i64, timeout_ms: i64, chunks: Vec<Val>) -> Val {
+        if (got >= want) {
+            vec![sym("ok"), bytes_concat(reverse(chunks)), ""]
+        } else {
+            let rem = al_wrap((want - got));
+            let ask = (if (rem < 16384) { rem } else { 16384 });
+            let chunk = net::acr_tcp_read(fd, ask, timeout_ms);
+            if (chunk.is_none() || (chunk.len() == 0)) {
+                cons(sym("err"), "unexpected eof or timeout reading body")
+            } else {
+                read_exact_loop(fd, want, al_wrap((got + chunk.len())), timeout_ms, cons(chunk, chunks))
+            }
+        }
+    }
+
+    /// Reads exactly want bytes starting from buf then fd, returning (list 'ok body rest-buf) or (cons 'err msg).
+    // local
+    // !caps: !io
+    fn read_exact_body(fd: i64, buf: String, want: i64, timeout_ms: i64) -> Val {
+        let blen = buf.len();
+        if (want <= 0) {
+            vec![sym("ok"), "", buf]
+        } else if (blen >= want) {
+            vec![
+                sym("ok"),
+                (&buf[0..want] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                (&buf[want..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            ]
+        } else if (blen == 0) {
+            read_exact_loop(fd, want, 0, timeout_ms, None)
+        } else {
+            read_exact_loop(fd, want, blen, timeout_ms, vec![buf])
+        }
+    }
+
+    /// Reads bytes until "\r\n" (bounded by max-line), returning (list 'ok line rest-buf) or (cons 'err msg).
+    // local
+    // !caps: !io
+    fn read_line_crlf(fd: i64, buf: String, max_line: i64, timeout_ms: i64, scan_from: i64) -> Val {
+        let idx = string_find(buf, "\r\n", scan_from);
+        if (idx >= 0) {
+            if (idx > max_line) {
+                cons(sym("err"), "line too long")
+            } else {
+                vec![
+                    sym("ok"),
+                    (&buf[0..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    (&buf[al_wrap((idx + 2))..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                ]
+            }
+        } else {
+            let blen = buf.len();
+            if (blen >= al_wrap((max_line + 2))) {
+                cons(sym("err"), "line too long")
+            } else {
+                let rem = al_wrap((al_wrap((max_line + 2)) - blen));
+                let want = (if (rem < 1024) { rem } else { 1024 });
+                let chunk = net::acr_tcp_read(fd, want, timeout_ms);
+                if (chunk.is_none() || (chunk.len() == 0)) {
+                    cons(sym("err"), "unexpected eof or timeout reading line")
+                } else {
+                    let next_buf = (if (blen == 0) { chunk } else { concat(buf, chunk) });
+                    let next_scan = (if (blen > 1) { al_wrap((blen - 1)) } else { 0 });
+                    read_line_crlf(fd, next_buf, max_line, timeout_ms, next_scan)
+                }
+            }
+        }
+    }
+
+    /// Consumes trailing chunked headers until an empty CRLF line, returning (list 'ok rest-buf) or (cons 'err msg).
+    // local
+    // !caps: !io
+    fn consume_trailers(fd: i64, buf: String, timeout_ms: i64, max_lines: i64) -> Val {
+        if (max_lines <= 0) {
+            cons(sym("err"), "too many trailer lines")
+        } else {
+            let lr = read_line_crlf(fd, buf, 8192, timeout_ms, 0);
+            if (!(al_eq(head(lr), sym("ok")))) {
+                lr
+            } else {
+                let line = nth(1, lr);
+                let rest = nth(2, lr);
+                if (line.len() == 0) {
+                    vec![sym("ok"), rest]
+                } else {
+                    consume_trailers(fd, rest, timeout_ms, al_wrap((max_lines - 1)))
+                }
+            }
+        }
+    }
+
+    /// Reads HTTP/1.1 chunked transfer-encoded body chunks, returning (list 'ok body rest-buf) or (cons 'err msg).
+    // local
+    // !caps: !io
+    fn read_chunked_loop(fd: i64, buf: String, max_body: i64, timeout_ms: i64, total: i64, parts: Vec<Val>) -> Val {
+        let lr = read_line_crlf(fd, buf, 1024, timeout_ms, 0);
+        if (!(al_eq(head(lr), sym("ok")))) {
+            lr
+        } else {
+            let sz_line = nth(1, lr);
+            let buf1 = nth(2, lr);
+            let sz = parse_hex_int(sz_line);
+            if (sz < 0) {
+                cons(sym("err"), "invalid chunk size")
+            } else if (sz == 0) {
+                let tr = consume_trailers(fd, buf1, timeout_ms, 64);
+                if (!(al_eq(head(tr), sym("ok")))) {
+                    tr
+                } else {
+                    vec![sym("ok"), bytes_concat(reverse(parts)), nth(1, tr)]
+                }
+            } else if (al_wrap((total + sz)) > max_body) {
+                cons(sym("err"), "chunked body too large")
+            } else {
+                let br = read_exact_body(fd, buf1, sz, timeout_ms);
+                if (!(al_eq(head(br), sym("ok")))) {
+                    br
+                } else {
+                    let chunk_data = nth(1, br);
+                    let buf2 = nth(2, br);
+                    let cr = read_exact_body(fd, buf2, 2, timeout_ms);
+                    if (!(al_eq(head(cr), sym("ok")))) {
+                        cr
+                    } else if (!(nth(1, cr) == "\r\n")) {
+                        cons(sym("err"), "missing chunk CRLF")
+                    } else {
+                        read_chunked_loop(fd, nth(2, cr), max_body, timeout_ms, al_wrap((total + sz)), cons(chunk_data, parts))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads all remaining bytes from fd until clean EOF, bounded by max-body.
+    // local
+    // !caps: !io
+    fn read_until_eof_loop(fd: i64, max_body: i64, timeout_ms: i64, total: i64, chunks: Vec<Val>) -> Val {
+        if (total >= max_body) {
+            cons(sym("err"), "body too large")
+        } else {
+            let rem = al_wrap((max_body - total));
+            let ask = (if (rem < 16384) { rem } else { 16384 });
+            let chunk = net::acr_tcp_read(fd, ask, timeout_ms);
+            if chunk.is_none() {
+                cons(sym("err"), "timeout reading body")
+            } else if (chunk.len() == 0) {
+                vec![sym("ok"), bytes_concat(reverse(chunks)), ""]
+            } else {
+                read_until_eof_loop(fd, max_body, timeout_ms, al_wrap((total + chunk.len())), cons(chunk, chunks))
+            }
+        }
+    }
+
+    /// Builds an HTTP response map with :status, :headers, and :body fields.
+    pub fn acr_http_response(status: i64, headers: Val, body: String) -> HashMap<Val, Val> {
+        HashMap::from([
+            (sym(":status"), status),
+            (sym(":headers"), (if mapp(headers) { headers } else { HashMap::new() })),
+            (sym(":body"), (if stringp(body) { body } else { "" }))
+        ])
+    }
+
+    /// Builds a JSON HTTP response with Content-Type: application/json; charset=utf-8.
+    pub fn acr_http_json(status: i64, body: String) -> HashMap<Val, Val> {
+        acr_http_response(status, HashMap::from([("content-type", "application/json; charset=utf-8")]), body)
+    }
+
+    /// Builds a plain-text HTTP response with Content-Type: text/plain; charset=utf-8.
+    pub fn acr_http_text(status: i64, body: String) -> HashMap<Val, Val> {
+        acr_http_response(status, HashMap::from([("content-type", "text/plain; charset=utf-8")]), body)
+    }
+
+    /// Returns t if headers map contains any key matching lower-name case-insensitively.
+    // local
+    fn has_header_ci_loop(hdrs: HashMap<Val, Val>, keys: Vec<Val>, lower_name: String) -> bool {
+        if keys.is_none() {
+            None
+        } else if (ascii_lower(head(keys).to_string()) == lower_name) {
+            true
+        } else {
+            has_header_ci_loop(hdrs, tail(keys), lower_name)
+        }
+    }
+
+    /// Checks whether headers map contains a header name case-insensitively.
+    // local
+    fn has_header_ci(hdrs: HashMap<Val, Val>, lower_name: String) -> bool {
+        if mapp(hdrs) {
+            has_header_ci_loop(hdrs, map_keys(hdrs), lower_name)
+        } else {
+            None
+        }
+    }
+
+    /// Strip CR/LF bytes from header names/values to prevent HTTP response splitting / CRLF injection.
+    // local
+    fn strip_crlf_loop(s: String, i: i64, n: i64, acc: Vec<Val>) -> String {
+        if (i >= n) {
+            bytes_concat(reverse(acc))
+        } else {
+            let c = al_at(s, i);
+            if ((c == 13) || (c == 10)) {
+                strip_crlf_loop(s, al_wrap((i + 1)), n, acc)
+            } else {
+                strip_crlf_loop(s, al_wrap((i + 1)), n, cons(bytes_byte(c), acc))
+            }
+        }
+    }
+
+    /// Sanitize a header token or value string by removing any CR or LF bytes.
+    // local
+    fn sanitize_hdr_str(s: String) -> String {
+        if ((bytes_find_byte(s, 13, 0) < 0) && (bytes_find_byte(s, 10, 0) < 0)) {
+            s
+        } else {
+            strip_crlf_loop(s, 0, s.len(), None)
+        }
+    }
+
+    /// Serializes a headers map into reversed "Name: Value\r\n" string chunks.
+    // local
+    fn format_headers_loop(hdrs: HashMap<Val, Val>, keys: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+        if keys.is_none() {
+            acc
+        } else {
+            let k = head(keys);
+            let ks = sanitize_hdr_str(k.to_string());
+            let vs = sanitize_hdr_str(hdrs.get(k).to_string());
+            format_headers_loop(hdrs, tail(keys), cons(concat(ks, ": ", vs, "\r\n"), acc))
+        }
+    }
+
+    /// Serializes and writes a complete non-chunked HTTP/1.1 response to fd.
+    // local
+    // !caps: !io
+    fn write_http_response(fd: i64, resp: HashMap<Val, Val>, keep_alive: bool, timeout_ms: i64) -> bool {
+        let status = (if resp.contains_key(sym(":status")) { resp.get(sym(":status")) } else { 200 });
+        let hdrs = if (resp.contains_key(sym(":headers")) && mapp(resp.get(sym(":headers")))) {
+            resp.get(sym(":headers"))
+        } else {
+            HashMap::new()
+        };
+        let body = if (resp.contains_key(sym(":body")) && stringp(resp.get(sym(":body")))) {
+            resp.get(sym(":body"))
+        } else {
+            ""
+        };
+        let status_line = concat("HTTP/1.1 ", status.to_string(), " ", status_reason(status), "\r\n");
+        let h1 = format_headers_loop(hdrs, map_keys(hdrs), vec![status_line]);
+        let h2 = if al_truthy(has_header_ci(hdrs, "content-length")) {
+            h1
+        } else {
+            cons(concat("content-length: ", body.len().to_string(), "\r\n"), h1)
+        };
+        let h3 = if al_truthy(has_header_ci(hdrs, "connection")) {
+            h2
+        } else {
+            cons(
+                (if al_truthy(keep_alive) { "connection: keep-alive\r\n" } else { "connection: close\r\n" }),
+                h2
+            )
+        };
+        let parts = (if (body.len() > 0) { cons(body, cons("\r\n", h3)) } else { cons("\r\n", h3) });
+        let wire = bytes_concat(reverse(parts));
+        let nw = net::acr_tcp_write(fd, wire, timeout_ms);
+        ((!nw.is_none()) && (nw == wire.len()))
+    }
+
+    /// Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately.
+    /// Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+    // !caps: !io
+    pub fn acr_http_stream_start(req_or_fd: Val, status: i64, headers: Val) -> HashMap<Val, Val> {
+        let is_req = mapp(req_or_fd);
+        let fd = (if al_truthy(is_req) { req_or_fd.get(sym(":fd")) } else { req_or_fd });
+        let ka = if (al_truthy(is_req) && req_or_fd.contains_key(sym(":keep-alive"))) {
+            req_or_fd.get(sym(":keep-alive"))
+        } else {
+            None
+        };
+        let tmo = if (al_truthy(is_req) && req_or_fd.contains_key(sym(":write-timeout-ms"))) {
+            req_or_fd.get(sym(":write-timeout-ms"))
+        } else {
+            15000
+        };
+        let hdrs = (if mapp(headers) { headers } else { HashMap::new() });
+        let status_line = concat("HTTP/1.1 ", status.to_string(), " ", status_reason(status), "\r\n");
+        let h1 = format_headers_loop(hdrs, map_keys(hdrs), vec![status_line]);
+        let h2 = if al_truthy(has_header_ci(hdrs, "transfer-encoding")) {
+            h1
+        } else {
+            cons("transfer-encoding: chunked\r\n", h1)
+        };
+        let h3 = if al_truthy(has_header_ci(hdrs, "connection")) {
+            h2
+        } else {
+            cons((if al_truthy(ka) { "connection: keep-alive\r\n" } else { "connection: close\r\n" }), h2)
+        };
+        let wire = bytes_concat(reverse(cons("\r\n", h3)));
+        let nw = net::acr_tcp_write(fd, wire, tmo);
+        let ok = ((!nw.is_none()) && (nw == wire.len()));
+        HashMap::from([
+            (sym(":fd"), fd),
+            (sym(":keep-alive"), ka),
+            (sym(":timeout-ms"), tmo),
+            (sym(":ok"), ok)
+        ])
+    }
+
+    /// Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st, returning t on success or nil on error.
+    // !caps: !io
+    pub fn acr_http_stream_chunk(st: HashMap<Val, Val>, data: String) -> bool {
+        if (!al_truthy(st.get(sym(":ok")))) {
+            None
+        } else {
+            let n = data.len();
+            if (n == 0) {
+                true
+            } else {
+                let fd = st.get(sym(":fd"));
+                let tmo = st.get(sym(":timeout-ms"));
+                let frame = concat(int_to_hex(n), "\r\n", data, "\r\n");
+                let nw = net::acr_tcp_write(fd, frame, tmo);
+                ((!nw.is_none()) && (nw == frame.len()))
+            }
+        }
+    }
+
+    /// Finalizes a chunked HTTP/1.1 stream by writing the terminating "0\r\n\r\n" chunk.
+    /// Returns a streamed completion marker map so handlers can return it directly.
+    // !caps: !io
+    pub fn acr_http_stream_end(st: HashMap<Val, Val>) -> HashMap<Val, Val> {
+        if (!al_truthy(st.get(sym(":ok")))) {
+            HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), None), (sym(":ok"), None)])
+        } else {
+            let fd = st.get(sym(":fd"));
+            let tmo = st.get(sym(":timeout-ms"));
+            let nw = net::acr_tcp_write(fd, "0\r\n\r\n", tmo);
+            let ok = ((!nw.is_none()) && (nw == 5));
+            HashMap::from([
+                (sym(":streamed"), true),
+                (sym(":keep-alive"), (if al_truthy(ok) { st.get(sym(":keep-alive")) } else { None })),
+                (sym(":ok"), ok)
+            ])
+        }
+    }
+
+    /// Checks whether route method matches request method ("*" matches any method).
+    // local
+    fn route_method_ok_p(route_method: String, req_method: String) -> bool {
+        ((route_method == "*") || (route_method == req_method))
+    }
+
+    /// Dispatches req against routes list: supports (list 'prefix method prefix handler)
+    /// and (list method pattern handler) where trailing "*" denotes a prefix route.
+    // local
+    // !caps: (!io !actors !dyn)
+    fn router_dispatch_loop(routes: Val, req: HashMap<Val, Val>, method: String, path: String) -> Val {
+        if routes.is_none() {
+            acr_http_text(404, "Not Found")
+        } else {
+            let r = head(routes);
+            if (pairp(r) && al_eq(head(r), sym("prefix"))) {
+                let rm = nth(1, r);
+                let rp = nth(2, r);
+                let rfn = nth(3, r);
+                if (al_truthy(route_method_ok_p(rm, method)) && al_truthy(starts_with_p(path, rp))) {
+                    rfn(req)
+                } else {
+                    router_dispatch_loop(tail(routes), req, method, path)
+                }
+            } else if pairp(r) {
+                let rm = nth(0, r);
+                let rp = nth(1, r);
+                let rfn = nth(2, r);
+                let rplen = rp.len();
+                let matched = (if (!(al_truthy(route_method_ok_p(rm, method)))) { None } else { (if ((rplen > 0) && (al_at(rp, al_wrap((rplen - 1))) == 42)) { starts_with_p(path, (&rp[0..al_wrap((rplen - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { (path == rp) }) });
+                if al_truthy(matched) {
+                    rfn(req)
+                } else {
+                    router_dispatch_loop(tail(routes), req, method, path)
+                }
+            } else {
+                router_dispatch_loop(tail(routes), req, method, path)
+            }
+        }
+    }
+
+    /// Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
+    // !caps: (!io !actors !dyn)
+    pub fn acr_http_router(routes: Vec<Val>) -> Val {
+        (|req| {
+            router_dispatch_loop(routes, req, req.get(sym(":method")), req.get(sym(":path")))
+        })
+    }
+
+    /// Parses one complete HTTP/1.1 request from fd + leftover buf, returning (list 'ok req next-buf)
+    /// or (cons err-tag detail).
+    // local
+    // !caps: !io
+    fn read_http_request(fd: i64, buf: String, cfg: HashMap<Val, Val>) -> Val {
+        let max_hdr = cfg.get(sym(":max-header-bytes"));
+        let max_body = cfg.get(sym(":max-body-bytes"));
+        let rd_tmo = cfg.get(sym(":read-timeout-ms"));
+        let wr_tmo = cfg.get(sym(":write-timeout-ms"));
+        let hr = read_header_block(fd, buf, max_hdr, rd_tmo, 0);
+        if (!(al_eq(head(hr), sym("ok")))) {
+            hr
+        } else {
+            let hdr_block = nth(1, hr);
+            let rest0 = nth(2, hr);
+            let hblen = hdr_block.len();
+            let first_crlf = string_find(hdr_block, "\r\n", 0);
+            let rline = if (first_crlf >= 0) {
+                (&hdr_block[0..first_crlf] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            } else {
+                hdr_block
+            };
+            let hdr_start = (if (first_crlf >= 0) { al_wrap((first_crlf + 2)) } else { hblen });
+            let rl = parse_request_line(rline);
+            if (!(al_eq(head(rl), sym("ok")))) {
+                cons(sym("bad-request"), tail(rl))
+            } else {
+                let method = nth(1, rl);
+                let path = nth(2, rl);
+                let query = nth(3, rl);
+                let version = nth(4, rl);
+                let headers = parse_headers_loop(hdr_block, hdr_start, hblen, HashMap::new());
+                let ka = should_keep_alive_p(version, headers);
+                let te = (if headers.contains_key("transfer-encoding") { headers.get("transfer-encoding") } else { "" });
+                let has_cl = headers.contains_key("content-length");
+                if ((te.len() > 0) && al_truthy(has_cl)) {
+                    cons(sym("bad-request"), "conflicting transfer-encoding and content-length")
+                } else if (te.len() > 0) {
+                    if (!(ascii_lower(trim_ows(te)) == "chunked")) {
+                        cons(sym("bad-request"), "unsupported transfer-encoding")
+                    } else {
+                        let br = read_chunked_loop(fd, rest0, max_body, rd_tmo, 0, None);
+                        if (!(al_eq(head(br), sym("ok")))) {
+                            cons(sym("bad-request"), tail(br))
+                        } else {
+                            vec![
+                                sym("ok"),
+                                HashMap::from([
+                                    (sym(":method"), method),
+                                    (sym(":path"), path),
+                                    (sym(":query"), query),
+                                    (sym(":version"), version),
+                                    (sym(":headers"), headers),
+                                    (sym(":body"), nth(1, br)),
+                                    (sym(":fd"), fd),
+                                    (sym(":keep-alive"), ka),
+                                    (sym(":write-timeout-ms"), wr_tmo)
+                                ]),
+                                nth(2, br)
+                            ]
+                        }
+                    }
+                } else if al_truthy(has_cl) {
+                    let cl = parse_nonneg_int(headers.get("content-length"));
+                    if (cl < 0) {
+                        cons(sym("bad-request"), "invalid content-length")
+                    } else if (cl > max_body) {
+                        cons(sym("too-large"), "body too large")
+                    } else {
+                        let br = read_exact_body(fd, rest0, cl, rd_tmo);
+                        if (!(al_eq(head(br), sym("ok")))) {
+                            cons(sym("bad-request"), tail(br))
+                        } else {
+                            vec![
+                                sym("ok"),
+                                HashMap::from([
+                                    (sym(":method"), method),
+                                    (sym(":path"), path),
+                                    (sym(":query"), query),
+                                    (sym(":version"), version),
+                                    (sym(":headers"), headers),
+                                    (sym(":body"), nth(1, br)),
+                                    (sym(":fd"), fd),
+                                    (sym(":keep-alive"), ka),
+                                    (sym(":write-timeout-ms"), wr_tmo)
+                                ]),
+                                nth(2, br)
+                            ]
+                        }
+                    }
+                } else {
+                    vec![
+                        sym("ok"),
+                        HashMap::from([
+                            (sym(":method"), method),
+                            (sym(":path"), path),
+                            (sym(":query"), query),
+                            (sym(":version"), version),
+                            (sym(":headers"), headers),
+                            (sym(":body"), ""),
+                            (sym(":fd"), fd),
+                            (sym(":keep-alive"), ka),
+                            (sym(":write-timeout-ms"), wr_tmo)
+                        ]),
+                        rest0
+                    ]
+                }
+            }
+        }
+    }
+
+    /// Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection.
+    // local
+    // !caps: (!io !actors !dyn)
+    fn conn_serve_loop(fd: i64, buf: String, handler: Val, cfg: HashMap<Val, Val>, rem_reqs: i64) -> Val {
+        if (rem_reqs <= 0) {
+            sym("max-requests")
+        } else {
+            let rr = read_http_request(fd, buf, cfg);
+            if (!(al_eq(head(rr), sym("ok")))) {
+                let tag = head(rr);
+                let wr_tmo = cfg.get(sym(":write-timeout-ms"));
+                if al_eq(tag, sym("too-large")) {
+                    write_http_response(fd, acr_http_text(431, "Request Too Large"), None, wr_tmo);
+                } else if al_eq(tag, sym("bad-request")) {
+                    write_http_response(fd, acr_http_text(400, "Bad Request"), None, wr_tmo);
+                } else {
+                    None;
+                }
+                tag
+            } else {
+                let req = nth(1, rr);
+                let next_buf = nth(2, rr);
+                let ka = (if al_truthy(req.get(sym(":keep-alive"))) { (rem_reqs > 1) } else { None });
+                let wr_tmo = cfg.get(sym(":write-timeout-ms"));
+                let resp = handler(req);
+                if (mapp(resp) && al_truthy(resp.get(sym(":streamed")))) {
+                    if (al_truthy(ka) && al_truthy(resp.get(sym(":keep-alive")))) {
+                        conn_serve_loop(fd, next_buf, handler, cfg, al_wrap((rem_reqs - 1)))
+                    } else {
+                        sym("stream-done")
+                    }
+                } else if mapp(resp) {
+                    let wok = write_http_response(fd, resp, ka, wr_tmo);
+                    if (al_truthy(wok) && al_truthy(ka)) {
+                        conn_serve_loop(fd, next_buf, handler, cfg, al_wrap((rem_reqs - 1)))
+                    } else {
+                        sym("done")
+                    }
+                } else {
+                    write_http_response(fd, acr_http_text(500, "Invalid Handler Response"), None, wr_tmo);
+                    sym("bad-resp")
+                }
+            }
+        }
+    }
+
+    /// Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
+    // local
+    // !caps: (!io !actors !dyn)
+    fn conn_actor(fd: i64, handler: Val, cfg: HashMap<Val, Val>, reaper: Pid) -> Val {
+        conn_serve_loop(fd, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")));
+        net::acr_tcp_close(fd);
+        send(reaper, vec![sym("closed"), self_()]);
+        sym("ok")
+    }
+
+    /// Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
+    /// and immediately closes any client fd whose connection actor crashed before normal cleanup.
+    // local
+    // !caps: (!io !actors !dyn)
+    fn conn_reaper_loop(handler: Val, cfg: HashMap<Val, Val>, active: HashMap<Val, Val>) -> Val {
+        let msg = recv();
+        if (pairp(msg) && al_eq(head(msg), sym("accept"))) {
+            let cfd = nth(1, msg);
+            let reaper_self = self_();
+            let cpid = spawn(
+                (|| {
+                    conn_actor(cfd, handler, cfg, reaper_self)
+                }),
+                None
+            );
+            monitor(cpid);
+            conn_reaper_loop(handler, cfg, map_put(active, cpid, cfd))
+        } else if (pairp(msg) && al_eq(head(msg), sym("closed"))) {
+            let cpid = nth(1, msg);
+            let next_active = (if active.contains_key(cpid) { map_del(active, cpid) } else { active });
+            conn_reaper_loop(handler, cfg, next_active)
+        } else if (pairp(msg) && al_eq(head(msg), sym("down"))) {
+            let cpid = nth(1, msg);
+            let reason = nth(2, msg);
+            if active.contains_key(cpid) {
+                if (!(al_eq(reason, sym("normal")))) {
+                    net::acr_tcp_close(active.get(cpid));
+                }
+                conn_reaper_loop(handler, cfg, map_del(active, cpid))
+            } else {
+                conn_reaper_loop(handler, cfg, active)
+            }
+        } else if (pairp(msg) && al_eq(head(msg), sym("stop"))) {
+            send(nth(1, msg), vec![sym("reaper-stopped"), self_()]);
+            sym("stopped")
+        } else {
+            conn_reaper_loop(handler, cfg, active)
+        }
+    }
+
+    /// Supervised TCP accept loop forwarding each accepted client fd to the connection reaper.
+    // local
+    // !caps: (!io !actors)
+    fn accept_loop_actor(lfd: i64, reaper: Pid, poll_ms: i64) -> Val {
+        let cfd = net::acr_tcp_accept(lfd, poll_ms);
+        if (!cfd.is_none()) {
+            send(reaper, vec![sym("accept"), cfd]);
+        }
+        accept_loop_actor(lfd, reaper, poll_ms)
+    }
+
+    /// Starts a supervised green-actor HTTP/1.1 server on port (0 for ephemeral 127.0.0.1 port) with opts map.
+    /// Returns a server handle map on success, or nil if binding fails.
+    // !caps: (!io !actors !dyn)
+    pub fn acr_http_start(port: i64, handler: Val, opts: Val) -> Val {
+        let lp = net::acr_tcp_listen(port);
+        if lp.is_none() {
+            None
+        } else {
+            let lfd = head(lp);
+            let bound_port = tail(lp);
+            let cfg = HashMap::from([
+                (sym(":read-timeout-ms"), opt_i64(opts, sym(":read-timeout-ms"), 15000)),
+                (sym(":write-timeout-ms"), opt_i64(opts, sym(":write-timeout-ms"), 15000)),
+                (sym(":max-header-bytes"), opt_i64(opts, sym(":max-header-bytes"), 65536)),
+                (sym(":max-body-bytes"), opt_i64(opts, sym(":max-body-bytes"), 16777216)),
+                (sym(":max-keep-alive-requests"), opt_i64(opts, sym(":max-keep-alive-requests"), 1000))
+            ]);
+            let poll_ms = opt_i64(opts, sym(":accept-poll-ms"), 200);
+            let reaper = spawn(
+                (|| {
+                    conn_reaper_loop(handler, cfg, HashMap::new())
+                }),
+                None
+            );
+            let specs = vec![vec![sym("http-listener"), accept_loop_actor, vec![lfd, reaper, poll_ms]]];
+            let sup_pid = sup::start_supervisor_opts(sym("one-for-one"), specs, 100, 60);
+            let _ready = {
+                let __xar_msg = recv_timeout(5000); // recv-match
+                match __xar_msg {
+                    None => {
+                        sym("timeout")
+                    }
+                    Some(__xar_m) => {
+                        if ((is_pair(__xar_m) && (head(__xar_m) == sym("sup-ready")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                            (|p| (p == sup_pid))(head(tail(__xar_m)))) {
+                            let p = head(tail(__xar_m));
+                            sym("ok")
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            HashMap::from([
+                (sym(":lfd"), lfd),
+                (sym(":port"), bound_port),
+                (sym(":sup"), sup_pid),
+                (sym(":reaper"), reaper)
+            ])
+        }
+    }
+
+    /// Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
+    // !caps: (!io !actors !dyn)
+    pub fn acr_http_listen(port: i64, handler: Val) -> Val {
+        acr_http_start(port, handler, HashMap::new())
+    }
+
+    /// Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
+    // !caps: (!io !actors !dyn)
+    pub fn acr_http_serve(port: i64, handler: Val) -> Val {
+        acr_http_start(port, handler, HashMap::new())
+    }
+
+    /// Returns the bound TCP port number of a running HTTP server handle.
+    pub fn acr_http_port(handle: HashMap<Val, Val>) -> i64 {
+        handle.get(sym(":port"))
+    }
+
+    /// Cleanly stops a running HTTP server: shuts down supervisor, closes listener socket, and stops reaper.
+    // !caps: (!io !actors)
+    pub fn acr_http_stop(handle: HashMap<Val, Val>) -> bool {
+        let sup_pid = handle.get(sym(":sup"));
+        let lfd = handle.get(sym(":lfd"));
+        let reaper = handle.get(sym(":reaper"));
+        let me = self_();
+        send(sup_pid, sym("stop"));
+        net::acr_tcp_close(lfd);
+        {
+            let __xar_msg = recv_timeout(5000); // recv-match
+            match __xar_msg {
+                None => {
+                    sym("timeout");
+                }
+                Some(__xar_m) => {
+                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("sup-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+                        (|p| (p == sup_pid))(head(tail(__xar_m)))) {
+                        let p = head(tail(__xar_m));
+                        sym("ok");
+                    }
+                }
+            }
+        }
+        send(reaper, vec![sym("stop"), me]);
+        {
+            let __xar_msg = recv_timeout(5000); // recv-match
+            match __xar_msg {
+                None => {
+                    sym("timeout");
+                }
+                Some(__xar_m) => {
+                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("reaper-stopped")) && (is_pair(tail(__xar_m)) && tail(tail(__xar_m)).is_none())) &&
+                        (|p| (p == reaper))(head(tail(__xar_m)))) {
+                        let p = head(tail(__xar_m));
+                        sym("ok");
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
+    // local
+    // !caps: !io
+    fn read_http_response(fd: i64, method: String, timeout_ms: i64) -> Val {
+        let hr = read_header_block(fd, "", 65536, timeout_ms, 0);
+        if (!(al_eq(head(hr), sym("ok")))) {
+            None
+        } else {
+            let hdr_block = nth(1, hr);
+            let rest0 = nth(2, hr);
+            let hblen = hdr_block.len();
+            let first_crlf = string_find(hdr_block, "\r\n", 0);
+            let sline = if (first_crlf >= 0) {
+                (&hdr_block[0..first_crlf] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            } else {
+                hdr_block
+            };
+            let hdr_start = (if (first_crlf >= 0) { al_wrap((first_crlf + 2)) } else { hblen });
+            let sl = parse_status_line(sline);
+            if (!(al_eq(head(sl), sym("ok")))) {
+                None
+            } else {
+                let version = nth(1, sl);
+                let status = nth(2, sl);
+                let reason = nth(3, sl);
+                let headers = parse_headers_loop(hdr_block, hdr_start, hblen, HashMap::new());
+                let te = (if headers.contains_key("transfer-encoding") { headers.get("transfer-encoding") } else { "" });
+                let has_cl = headers.contains_key("content-length");
+                let no_body = ((method == "HEAD") || ((status == 204) || (status == 304)));
+                if al_truthy(no_body) {
+                    HashMap::from([
+                        (sym(":status"), status),
+                        (sym(":reason"), reason),
+                        (sym(":version"), version),
+                        (sym(":headers"), headers),
+                        (sym(":body"), "")
+                    ])
+                } else if ((te.len() > 0) && al_truthy(str_contains_ci(te, "chunked"))) {
+                    let br = read_chunked_loop(fd, rest0, 16777216, timeout_ms, 0, None);
+                    if (!(al_eq(head(br), sym("ok")))) {
+                        None
+                    } else {
+                        HashMap::from([
+                            (sym(":status"), status),
+                            (sym(":reason"), reason),
+                            (sym(":version"), version),
+                            (sym(":headers"), headers),
+                            (sym(":body"), nth(1, br))
+                        ])
+                    }
+                } else if al_truthy(has_cl) {
+                    let cl = parse_nonneg_int(headers.get("content-length"));
+                    if ((cl < 0) || (cl > 16777216)) {
+                        None
+                    } else {
+                        let br = read_exact_body(fd, rest0, cl, timeout_ms);
+                        if (!(al_eq(head(br), sym("ok")))) {
+                            None
+                        } else {
+                            HashMap::from([
+                                (sym(":status"), status),
+                                (sym(":reason"), reason),
+                                (sym(":version"), version),
+                                (sym(":headers"), headers),
+                                (sym(":body"), nth(1, br))
+                            ])
+                        }
+                    }
+                } else {
+                    let br = if (rest0.len() > 0) {
+                        read_until_eof_loop(fd, 16777216, timeout_ms, rest0.len(), vec![rest0])
+                    } else {
+                        read_until_eof_loop(fd, 16777216, timeout_ms, 0, None)
+                    };
+                    if (!(al_eq(head(br), sym("ok")))) {
+                        None
+                    } else {
+                        HashMap::from([
+                            (sym(":status"), status),
+                            (sym(":reason"), reason),
+                            (sym(":version"), version),
+                            (sym(":headers"), headers),
+                            (sym(":body"), nth(1, br))
+                        ])
+                    }
+                }
+            }
+        }
+    }
+
+    /// Performs an HTTP/1.1 request to host:port with method, path, headers map, body, and timeout-ms.
+    /// Supports Content-Length and Transfer-Encoding: chunked responses; returns response map or nil.
+    // !caps: !io
+    pub fn acr_http_request(host: String, port: i64, method: String, path: String, headers: Val, body: String, timeout_ms: i64) -> Val {
+        let fd = net::acr_tcp_connect(host, port, timeout_ms);
+        if fd.is_none() {
+            None
+        } else {
+            let hdrs = (if mapp(headers) { headers } else { HashMap::new() });
+            let req_body = (if stringp(body) { body } else { "" });
+            let req_path = (if (stringp(path) && (path.len() > 0)) { path } else { "/" });
+            let req_line = concat(method, " ", req_path, " HTTP/1.1\r\n");
+            let h1 = format_headers_loop(hdrs, map_keys(hdrs), vec![req_line]);
+            let h2 = if al_truthy(has_header_ci(hdrs, "host")) {
+                h1
+            } else {
+                cons(concat("Host: ", host, ":", port.to_string(), "\r\n"), h1)
+            };
+            let h3 = if al_truthy(has_header_ci(hdrs, "connection")) {
+                h2
+            } else {
+                cons("Connection: close\r\n", h2)
+            };
+            let h4 = if (al_truthy(has_header_ci(hdrs, "content-length")) ||
+                    ((req_body.len() == 0) && ((method == "GET") || (method == "HEAD")))) {
+                h3
+            } else {
+                cons(concat("Content-Length: ", req_body.len().to_string(), "\r\n"), h3)
+            };
+            let parts = (if (req_body.len() > 0) { cons(req_body, cons("\r\n", h4)) } else { cons("\r\n", h4) });
+            let wire = bytes_concat(reverse(parts));
+            let nw = net::acr_tcp_write(fd, wire, timeout_ms);
+            if (nw.is_none() || (!(nw == wire.len()))) {
+                net::acr_tcp_close(fd);
+                None
+            } else {
+                let resp = read_http_response(fd, method, timeout_ms);
+                net::acr_tcp_close(fd);
+                resp
+            }
+        }
+    }
+
+    /// Convenience HTTP/1.1 GET client returning response map or nil on error.
+    // !caps: !io
+    pub fn acr_http_get(host: String, port: i64, path: String) -> Val {
+        acr_http_request(host, port, "GET", path, HashMap::new(), "", 10000)
+    }
+
+    /// Convenience HTTP/1.1 POST client returning response map or nil on error.
+    // !caps: !io
+    pub fn acr_http_post(host: String, port: i64, path: String, headers: Val, body: String) -> Val {
+        acr_http_request(host, port, "POST", path, headers, body, 10000)
+    }
+
+}
+

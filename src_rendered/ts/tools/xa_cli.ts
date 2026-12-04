@@ -4520,10 +4520,11 @@ export function xacAcrSourceActorFreeP(path: string): boolean {
     return null;
   } else {
     return xacAcrNoNeedlesP(al_at(r, 1n), [
-      "(import",
-      "(load",
-      "(include",
-      "(require",
+      "import",
+      "load",
+      "include",
+      "require",
+      "defmacro",
       "spawn",
       "self",
       "send",
@@ -4539,12 +4540,19 @@ export function xacAcrSourceActorFreeP(path: string): boolean {
       "epoll",
       "__acr",
       "acr-",
+      "acr_",
       "unix-",
       "node-",
       "future",
       "pmap",
       "pfold",
-      "par-run"
+      "par-run",
+      "par-let",
+      "proc-",
+      "sys-exec",
+      "read-line",
+      "mmap-file",
+      "xa-jit"
     ]);
   }
 }

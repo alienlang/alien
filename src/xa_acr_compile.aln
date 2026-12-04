@@ -152,14 +152,16 @@
       (syscall)
       (ret))))
 
-;; Construct the combined ACR runtime + dirty I/O + epoll reactor manifest for x86-64 compilation.
+;; Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 (def- xa-acr-c-full-manifest ()
   (let* ((dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
          (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
          (all-forms (xa-append-fast (xa-acr-rt-forms)
-                      (xa-append-fast dio-forms (xa-acr-reactor-forms))))
+                      (xa-append-fast dio-forms
+                        (xa-append-fast (xa-acr-reactor-forms) (xa-acr-par-forms)))))
          (all-sigs (xa-append-fast (xa-acr-rt-expected-sigs)
-                     (xa-append-fast dio-sigs (xa-acr-reactor-expected-sigs))))
+                     (xa-append-fast dio-sigs
+                       (xa-append-fast (xa-acr-reactor-expected-sigs) (xa-acr-par-expected-sigs)))))
          (all-asm (xa-append-fast (xa-acr-rt-asm-ir)
                     (xa-append-fast (xa-acr-reactor-x64-asm-ir) (xa-acr-c-legacy-epoll-wait-asm))))
          (all-roots (xa-append-fast (xa-acr-rt-asm-roots)
@@ -167,12 +169,15 @@
                         (list (list "rt_acr_sys_epoll_wait"
                                 (list "i64" "i64" "i64" "i64") (list "i64"))))))
          (all-data (xa-append-fast (xa-acr-rt-data-ir)
-                     (xa-append-fast (xa-acr-dio-data-ir) (xa-acr-reactor-data-ir))))
+                     (xa-append-fast (xa-acr-dio-data-ir)
+                       (xa-append-fast (xa-acr-reactor-data-ir) (xa-acr-par-data-ir)))))
          (all-dlbls (xa-append-fast (xa-acr-rt-data-labels)
-                      (xa-append-fast (xa-acr-dio-data-labels) (xa-acr-reactor-data-labels))))
+                      (xa-append-fast (xa-acr-dio-data-labels)
+                        (xa-append-fast (xa-acr-reactor-data-labels) (xa-acr-par-data-labels)))))
          (all-relocs (xa-append-fast (xa-acr-rt-reloc-targets)
-                       (xa-append-fast (xa-acr-dio-reloc-targets) (xa-acr-reactor-reloc-targets)))))
-    (xa-acr-mk-manifest "xa_acr_runtime_dio_reactor"
+                       (xa-append-fast (xa-acr-dio-reloc-targets)
+                         (xa-append-fast (xa-acr-reactor-reloc-targets) (xa-acr-par-reloc-targets))))))
+    (xa-acr-mk-manifest "xa_acr_runtime_dio_reactor_par"
       all-forms all-sigs nil all-asm all-roots all-data all-dlbls all-relocs)))
 
 ;; Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
@@ -193,8 +198,9 @@
       (let* ((pass-res (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo-refs0 preempt-p))
              (lmod1 (nth 0 pass-res))
              (bclo-refs1 (nth 1 pass-res))
-             (fn-lbl-map (xa-acr-reactor-bclo-fn-lbls
-                           (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0))))
+             (fn-lbl-map (xa-acr-par-bclo-fn-lbls
+                           (xa-acr-reactor-bclo-fn-lbls
+                             (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))))
              (man (xa-acr-c-full-manifest))
              (vr (xa-acr-validate-manifest man)))
         (cond
@@ -287,5 +293,7 @@
          (r5 (xa-acr-selftest-reactor))
          (_5 (xa-acr-c-show-selftest r5))
          (r6 (xa-acr-selftest-pass))
-         (_6 (xa-acr-c-show-selftest r6)))
-    "acr-selftest-all ok (6/6)"))
+         (_6 (xa-acr-c-show-selftest r6))
+         (r7 (xa-acr-selftest-par))
+         (_7 (xa-acr-c-show-selftest r7)))
+    "acr-selftest-all ok (7/7)"))

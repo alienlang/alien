@@ -449,66 +449,96 @@ xa_acr_links_routines() ->
                         [dst_local, i64, ['and', raw_pid, 4294967295]],
                         [my_node, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_node_id"]], 0]]
                     ],
-                    [call, "rt_acr_current_actor"],
-                    ['if', ['!=', dst_node, my_node], [ret, [true]]],
                     [
                         'let',
-                        [[target, i64, [call, "rt_acr_tbl_lookup", dst_local]]],
-                        ['if', ['==', target, 0], [ret, [true]]],
-                        [
-                            'if',
-                            ['!=', is_kill, 0],
-                            [
-                                progn,
-                                ['call-void', "rt_acr_otp_force_exit", target],
-                                ['call-void', "rt_acr_desc_release", target],
-                                [ret, [true]]
-                            ]
-                        ],
+                        [[self_act, i64, [call, "rt_acr_current_actor"]]],
+                        ['if', ['!=', dst_node, my_node], [ret, [true]]],
                         [
                             'let',
-                            [[trap, i64, ['load-acq', i64, ['i64->ptr', target], 184]]],
+                            [[target, i64, [call, "rt_acr_tbl_lookup", dst_local]]],
+                            ['if', ['==', target, 0], [ret, [true]]],
                             [
                                 'if',
-                                ['==', trap, 0],
+                                ['!=', is_kill, 0],
                                 [
                                     progn,
-                                    ['if', ['==', is_norm, 0], ['call-void', "rt_acr_otp_force_exit", target]],
+                                    [
+                                        'if',
+                                        ['and', ['==', target, self_act], ['>=', ['load-acq', i64, ['i64->ptr', target], 8], 0]],
+                                        [
+                                            progn,
+                                            ['call-void', "rt_acr_desc_release", target],
+                                            ['call-void', "rt_fatal_str", [data, "acr_d_msg_killed"]],
+                                            [ret, [true]]
+                                        ]
+                                    ],
+                                    ['call-void', "rt_acr_otp_force_exit", target],
                                     ['call-void', "rt_acr_desc_release", target],
                                     [ret, [true]]
                                 ]
-                            ]
-                        ],
-                        ['call-void', "rt_acr_desc_release", target],
-                        [
-                            'let*',
-                            [
-                                [sender_pid, val, [call, "rt_acr_self"]],
-                                [exit_sym, val, [call, "rt_b_string_to_symbol", [data, "acr_d_sym_exit"]]],
-                                [tail1, val, [call, "rt_b_cons", reason_keep, [nil]]],
-                                [tail2, val, [call, "rt_b_cons", sender_pid, tail1]],
-                                [msg_val, val, [call, "rt_b_cons", exit_sym, tail2]],
-                                [enc, i64, [call, "rt_wire_encode", msg_val, 256]]
                             ],
                             [
-                                'if',
-                                ['!=', enc, 0],
+                                'let',
+                                [[trap, i64, ['load-acq', i64, ['i64->ptr', target], 184]]],
                                 [
-                                    'let',
-                                    [[dst, i64, [call, "rt_acr_tbl_lookup", dst_local]], [delivered, i64, 0]],
+                                    'if',
+                                    ['==', trap, 0],
                                     [
-                                        'if',
-                                        ['!=', dst, 0],
+                                        progn,
                                         [
-                                            progn,
-                                            ['set!', delivered, [call, "rt_acr_deliver_msg", dst, enc, 0]],
-                                            ['call-void', "rt_acr_desc_release", dst]
-                                        ]
-                                    ],
-                                    ['if', ['<=', delivered, 0], ['call-void', "rt_w2p_msg_free", enc]]
+                                            'if',
+                                            ['==', is_norm, 0],
+                                            [
+                                                progn,
+                                                [
+                                                    'if',
+                                                    ['and', ['==', target, self_act], ['>=', ['load-acq', i64, ['i64->ptr', target], 8], 0]],
+                                                    [
+                                                        progn,
+                                                        ['call-void', "rt_acr_desc_release", target],
+                                                        ['call-void', "rt_fatal_str", [data, "acr_d_msg_killed"]],
+                                                        [ret, [true]]
+                                                    ]
+                                                ],
+                                                ['call-void', "rt_acr_otp_force_exit", target]
+                                            ]
+                                        ],
+                                        ['call-void', "rt_acr_desc_release", target],
+                                        [ret, [true]]
+                                    ]
                                 ]
                             ],
-                            [ret, [true]]
+                            ['call-void', "rt_acr_desc_release", target],
+                            [
+                                'let*',
+                                [
+                                    [sender_pid, val, [call, "rt_acr_self"]],
+                                    [exit_sym, val, [call, "rt_b_string_to_symbol", [data, "acr_d_sym_exit"]]],
+                                    [tail1, val, [call, "rt_b_cons", reason_keep, [nil]]],
+                                    [tail2, val, [call, "rt_b_cons", sender_pid, tail1]],
+                                    [msg_val, val, [call, "rt_b_cons", exit_sym, tail2]],
+                                    [enc, i64, [call, "rt_wire_encode", msg_val, 256]]
+                                ],
+                                [
+                                    'if',
+                                    ['!=', enc, 0],
+                                    [
+                                        'let',
+                                        [[dst, i64, [call, "rt_acr_tbl_lookup", dst_local]], [delivered, i64, 0]],
+                                        [
+                                            'if',
+                                            ['!=', dst, 0],
+                                            [
+                                                progn,
+                                                ['set!', delivered, [call, "rt_acr_deliver_msg", dst, enc, 0]],
+                                                ['call-void', "rt_acr_desc_release", dst]
+                                            ]
+                                        ],
+                                        ['if', ['<=', delivered, 0], ['call-void', "rt_w2p_msg_free", enc]]
+                                    ]
+                                ],
+                                [ret, [true]]
+                            ]
                         ]
                     ]
                 ]

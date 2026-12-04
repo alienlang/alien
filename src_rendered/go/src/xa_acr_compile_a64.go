@@ -266,9 +266,15 @@ func xaAcrA64Manifest(a64AsmIr any) any {
 			dioForms := xaAcrCDropDioEpollForms(xaAcrDioForms(), nil)
 			dioSigs := xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), nil)
 			return xaAcrMkManifest(
-				"xa_acr_runtime_dio_reactor_a64",
-				xaAppendFast(xaAcrRtForms(), xaAppendFast(dioForms, xaAcrReactorForms())),
-				xaAppendFast(xaAcrRtExpectedSigs(), xaAppendFast(dioSigs, xaAcrReactorExpectedSigs())),
+				"xa_acr_runtime_dio_reactor_par_a64",
+				xaAppendFast(
+					xaAcrRtForms(),
+					xaAppendFast(dioForms, xaAppendFast(xaAcrReactorForms(), xaAcrParForms())),
+				),
+				xaAppendFast(
+					xaAcrRtExpectedSigs(),
+					xaAppendFast(dioSigs, xaAppendFast(xaAcrReactorExpectedSigs(), xaAcrParExpectedSigs())),
+				),
 				nil,
 				alTail(lsr),
 				xaAppendFast(
@@ -278,11 +284,20 @@ func xaAcrA64Manifest(a64AsmIr any) any {
 						[]any{[]any{"rt_acr_sys_epoll_wait", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}}},
 					),
 				),
-				xaAppendFast(xaAcrRtDataIr(), xaAppendFast(xaAcrDioDataIr(), xaAcrReactorDataIr())),
-				xaAppendFast(xaAcrRtDataLabels(), xaAppendFast(xaAcrDioDataLabels(), xaAcrReactorDataLabels())),
+				xaAppendFast(
+					xaAcrRtDataIr(),
+					xaAppendFast(xaAcrDioDataIr(), xaAppendFast(xaAcrReactorDataIr(), xaAcrParDataIr())),
+				),
+				xaAppendFast(
+					xaAcrRtDataLabels(),
+					xaAppendFast(xaAcrDioDataLabels(), xaAppendFast(xaAcrReactorDataLabels(), xaAcrParDataLabels())),
+				),
 				xaAppendFast(
 					xaAcrRtRelocTargets(),
-					xaAppendFast(xaAcrDioRelocTargets(), xaAcrReactorRelocTargets()),
+					xaAppendFast(
+						xaAcrDioRelocTargets(),
+						xaAppendFast(xaAcrReactorRelocTargets(), xaAcrParRelocTargets()),
+					),
 				),
 			)
 		}
@@ -887,7 +902,7 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
 		passRes := xaAcrAuditAndRewriteMod(lmod0, cmod0b, bcloRefs0, preemptP)
 		lmod1 := nth(0, passRes)
 		bcloRefs1 := nth(1, passRes)
-		fnLblMap := xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0)))
+		fnLblMap := xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))))
 		a64AsmIr := xaAcrA64FullAsmIr()
 		man := xaAcrA64Manifest(a64AsmIr)
 		vr := xaAcrValidateManifest(man)
