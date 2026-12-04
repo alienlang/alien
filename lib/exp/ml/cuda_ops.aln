@@ -38,6 +38,8 @@
           cuda-op-cast-kernel
           cuda-op-copy-strided-kernel
           cuda-op-reduce-axis-kernel
+          cuda-op-reduce-warp-kernel
+          cuda-op-reduce-block-kernel
           cuda-op-gather-kernel
           cuda-op-scatter-add-kernel
           cuda-op-gemm-kernel
@@ -881,6 +883,118 @@
                                     (i i64 (- idx o_inner))
                                     (base i64 (+ (* o_inner axis_len) i)))
                                   reduce-body))))))))
+
+  ;; Builds unrolled shared-memory tree-reduction steps from stride s down to 1.
+  (def- make-smem-tree-fold ((comb sym) (s i64)) -> (list any)
+    (if (fx<= s 0)
+      nil
+      (cons (list 'if (list '< 'tid s)
+                  (list 'shared-put! 'sdata 'tid
+                        (list comb '(shared-at sdata tid) (list 'shared-at 'sdata (list '+ 'tid s)))))
+            (cons '(sync-threads)
+                  (make-smem-tree-fold comb (fx/ s 2))))))
+
+  ;; Builds and verifies a 1-warp (32-thread) parallel axis reduction kernel for f32/f64 (axis_len >= 32).
+  (def cuda-op-reduce-warp-kernel ((op sym) (dt sym)) -> ir/GirKernel
+    (if (not (and (or (eq dt 'f32) (eq dt 'f64)) (or (eq op 'sum) (eq op 'max))))
+      (error (cat "cuda-op-reduce-warp-kernel: unsupported op/dtype " (str op) "/" (str dt)))
+      (let* ((comb (if (eq op 'sum) '+ 'max))
+             (use-shfl (eq dt 'f32))
+             (hdr (if use-shfl
+                    '(:block (32 1 1))
+                    (list ':block '(32 1 1) ':smem (list (list 'sdata dt 32)))))
+             (finish-stmts
+               (if use-shfl
+                 (list (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 16)))
+                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 8)))
+                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 4)))
+                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 2)))
+                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 1)))
+                       '(if (= tid 0) (put! out idx acc)))
+                 (append (list '(shared-put! sdata tid acc) '(sync-threads))
+                         (append (make-smem-tree-fold comb 16)
+                                 (list '(if (= tid 0) (put! out idx (shared-at sdata 0)))))))))
+        (compile-and-verify
+          (list 'def-kernel (ksym (list "cuda_op_reduce_warp_" (str op) "_" (str dt)))
+                (list (list 'in (list 'slice dt 'global))
+                      (list 'out (list 'slice dt 'global 'mut))
+                      '(outer i64)
+                      '(axis_len i64)
+                      '(inner i64))
+                hdr
+                (list 'let*
+                      '((tid i32 (tid-x))
+                        (tid64 i64 (cast i64 tid))
+                        (idx i64 (cast i64 (bid-x)))
+                        (total i64 (* outer inner)))
+                      (list 'if '(and (< idx total) (and (> inner (cast i64 0)) (>= axis_len (cast i64 32))))
+                            (cons 'let*
+                                  (cons (list '(o i64 (/ idx inner))
+                                              '(o_inner i64 (* o inner))
+                                              '(i i64 (- idx o_inner))
+                                              '(base i64 (+ (* o_inner axis_len) i))
+                                              '(step i64 (* (cast i64 32) inner))
+                                              '(pos i64 (+ base (* tid64 inner)))
+                                              (list 'acc dt '(at in pos))
+                                              '(k i64 (+ tid64 (cast i64 32))))
+                                        (cons (list 'while '(< k axis_len)
+                                                    '(set! pos (+ pos step))
+                                                    (list 'set! 'acc (list comb 'acc '(at in pos)))
+                                                    '(set! k (+ k (cast i64 32))))
+                                              finish-stmts))))))))))
+
+  ;; Builds and verifies a 4-warp (128-thread) block-parallel axis reduction kernel for f32/f64 (axis_len >= 128).
+  (def cuda-op-reduce-block-kernel ((op sym) (dt sym)) -> ir/GirKernel
+    (if (not (and (or (eq dt 'f32) (eq dt 'f64)) (or (eq op 'sum) (eq op 'max))))
+      (error (cat "cuda-op-reduce-block-kernel: unsupported op/dtype " (str op) "/" (str dt)))
+      (let* ((comb (if (eq op 'sum) '+ 'max))
+             (use-shfl (eq dt 'f32))
+             (hdr (list ':block '(128 1 1) ':smem (list (list 'sdata dt 128))))
+             (finish-stmts
+               (if use-shfl
+                 (list (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 16)))
+                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 8)))
+                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 4)))
+                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 2)))
+                       (list 'set! 'acc (list comb 'acc '(warp-shfl-down acc 1)))
+                       '(shared-put! sdata tid acc)
+                       '(sync-threads)
+                       (list 'if '(= tid 0)
+                             (list 'put! 'out 'idx
+                                   (list comb
+                                         (list comb '(shared-at sdata 0) '(shared-at sdata 32))
+                                         (list comb '(shared-at sdata 64) '(shared-at sdata 96))))))
+                 (append (list '(shared-put! sdata tid acc) '(sync-threads))
+                         (append (make-smem-tree-fold comb 64)
+                                 (list '(if (= tid 0) (put! out idx (shared-at sdata 0)))))))))
+        (compile-and-verify
+          (list 'def-kernel (ksym (list "cuda_op_reduce_blk_" (str op) "_" (str dt)))
+                (list (list 'in (list 'slice dt 'global))
+                      (list 'out (list 'slice dt 'global 'mut))
+                      '(outer i64)
+                      '(axis_len i64)
+                      '(inner i64))
+                hdr
+                (list 'let*
+                      '((tid i32 (tid-x))
+                        (tid64 i64 (cast i64 tid))
+                        (idx i64 (cast i64 (bid-x)))
+                        (total i64 (* outer inner)))
+                      (list 'if '(and (< idx total) (and (> inner (cast i64 0)) (>= axis_len (cast i64 128))))
+                            (cons 'let*
+                                  (cons (list '(o i64 (/ idx inner))
+                                              '(o_inner i64 (* o inner))
+                                              '(i i64 (- idx o_inner))
+                                              '(base i64 (+ (* o_inner axis_len) i))
+                                              '(step i64 (* (cast i64 128) inner))
+                                              '(pos i64 (+ base (* tid64 inner)))
+                                              (list 'acc dt '(at in pos))
+                                              '(k i64 (+ tid64 (cast i64 128))))
+                                        (cons (list 'while '(< k axis_len)
+                                                    '(set! pos (+ pos step))
+                                                    (list 'set! 'acc (list comb 'acc '(at in pos)))
+                                                    '(set! k (+ k (cast i64 128))))
+                                              finish-stmts))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 9. Gather kernel
