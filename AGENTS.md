@@ -64,8 +64,8 @@ Each worker gets an isolated git worktree/branch, a disjoint file scope where po
   - Typed Alien-S portable runtime leaf dialect -> `docs/ALIEN-S.md`
   - Opt-in ACR (Alien Concurrent Runtime) green-actor runtime -> `docs/ACR.md`
   - Concurrency usage guide (pure fork-join, stock OS-thread actors, `--acr`) -> `docs/concurrency-guide.md`
-- **Benchmark Charts & Tables (`docs/assets/bench-*.svg`, `README.md`, `docs/benchmarks.md`)**:
-  - **Re-run `make bench` after perf changes**: Whenever you land compiler, runtime, optimizer, or benchmark performance changes (or modify `bench/mini_alien.*`), run `make bench` (and `make verify` when verification/Lean metrics change) before committing and pushing to `main`. Both targets automatically invoke `./scripts/update-bench-docs.aln` (zero Python), regenerating `docs/assets/bench-*.svg` and updating all benchmark tables, summaries, and speed/token highlights in `README.md` and `docs/benchmarks.md`.
+- **Benchmark Charts & Tables (`docs/assets/bench-*.svg`, `README.md`, `docs/benchmarks.md`, `docs/concurrency-guide.md`)**:
+  - **Re-run benchmarks after perf changes**: Whenever you land compiler, runtime, optimizer, ACR concurrency, or benchmark performance changes (or modify `bench/mini_alien.*` or `bench/acr/conc_bench/*`), run `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh` (for ACR concurrency, writing `bench/acr/conc_bench/results.json`), and `make verify` (when verification/Lean metrics change) before committing and pushing to `main`. All three automatically invoke `./scripts/update-bench-docs.aln` (zero Python), managing 9 outputs (6 SVG charts under `docs/assets/bench-*.svg` plus 3 Markdown files: `README.md`, `docs/benchmarks.md`, and `docs/concurrency-guide.md`).
   - Never hand-edit delimited `<!-- BENCH:*:START/END -->` blocks or generated SVGs; regenerate via `make update-bench-docs` (`./scripts/update-bench-docs.aln`) and confirm `./scripts/update-bench-docs.aln --check` exits `0` before pushing.
 - **Verify Before Pushing Docs**:
   - Test every new or modified `.aln` example and CLI flag against the live `build/alien*` binaries (never copy stale counts or guess argument order).

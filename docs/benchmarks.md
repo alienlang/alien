@@ -1,20 +1,21 @@
 # Alien Benchmarks & Performance
 
-Head-to-head benchmark charts and auto-updated tables comparing **6 languages** (**Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Erlang/OTP (BEAM)**, and **Python (CPython)**) across the 4-workload **Mini-Alien** core, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**.
+Head-to-head benchmark charts and auto-updated tables comparing **6 languages** (**Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Erlang/OTP (BEAM)**, and **Python (CPython)**) across the 4-workload **Mini-Alien** core, **5-Language ACR Concurrency & HTTP/1.1**, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**.
 
-> **Related docs:** [README](../README.md) · [Docs Index](README.md) · [Language Guide](language-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmark Methodology](../bench/BENCHMARK.md)
+> **Related docs:** [README](../README.md) · [Docs Index](README.md) · [Language Guide](language-guide.md) · [Concurrency Guide](concurrency-guide.md) · [ACR Runtime](ACR.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmark Methodology](../bench/BENCHMARK.md)
 
 ## Table of Contents
 
 1. [Overview & Methodology](#1-overview--methodology)
 2. [Compile Time](#2-compile-time)
 3. [Runtime Comparison](#3-runtime-comparison)
-4. [Workload 5: Lean 4 Formal Verifiability](#4-workload-5-lean-4-formal-verifiability)
-5. [Token Efficiency, Code & Binary Footprint](#5-token-efficiency-code--binary-footprint)
-   - [5.1 Agent Token Efficiency & Code Compactness](#51-agent-token-efficiency--code-compactness)
-   - [5.2 Code & Compiled Binary Footprint](#52-code--compiled-binary-footprint)
-6. [Additional A/B Harnesses](#6-additional-ab-harnesses)
-7. [Reproducing & Auto-Updating](#7-reproducing--auto-updating)
+4. [Concurrency Comparison (`--acr`, 5 Languages)](#4-concurrency-comparison---acr-5-languages)
+5. [Workload 5: Lean 4 Formal Verifiability](#5-workload-5-lean-4-formal-verifiability)
+6. [Token Efficiency, Code & Binary Footprint](#6-token-efficiency-code--binary-footprint)
+   - [6.1 Agent Token Efficiency & Code Compactness](#61-agent-token-efficiency--code-compactness)
+   - [6.2 Code & Compiled Binary Footprint](#62-code--compiled-binary-footprint)
+7. [Additional A/B Harnesses](#7-additional-ab-harnesses)
+8. [Reproducing & Auto-Updating](#8-reproducing--auto-updating)
 
 ---
 
@@ -22,7 +23,7 @@ Head-to-head benchmark charts and auto-updated tables comparing **6 languages** 
 
 > **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers on this page are a point-in-time snapshot and may continue to improve as optimizations land.
 
-All 5 charts and all tables in Sections 2–5 are generated automatically from [`bench/results.json`](../bench/results.json) and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`scripts/update-bench-docs.aln`](../scripts/update-bench-docs.aln) (pure Alien, zero Python).
+All 6 charts and all tables in Sections 2–6 are generated automatically from [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`scripts/update-bench-docs.aln`](../scripts/update-bench-docs.aln) (pure Alien, zero Python).
 
 - **Bit-for-bit output parity**: Every execution arm (`Alien -O1`, `Alien -O2`, `C -O0`, `C -O2`, `Rust -O0`, `Rust -O`, `Go`, `Erlang`, `Python`) implements the exact same Mini-Alien parser, static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and dynamic codegen workload, asserted to emit **100% identical stdout**.
 - **No artificial handicaps**: C uses chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Go uses native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`; Erlang uses BEAM OTP persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`; Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`; Alien uses 1-token defaults with gradual type hints, 32-way HAMT, [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), scoped [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena), and static zero-libc ELF64 emission.
@@ -67,7 +68,31 @@ In runtime comparison on the `1.36M`-node corpus, Alien `-O2` beats `rustc -O` b
 
 ---
 
-## 4. Workload 5: Lean 4 Formal Verifiability
+## 4. Concurrency Comparison (`--acr`, 5 Languages)
+
+Head-to-head comparison of Alien's opt-in [`--acr`](ACR.md) M:N green-actor runtime (`-O2`, 4 workers) against **Go**, **Erlang/BEAM**, **C (`pthreads`/`epoll`)**, and **Rust (`std`)**, using standard libraries only with zero external packages and bit-for-bit verified checksums. See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.md), [methodology](../bench/acr/conc_bench/README.md), and [raw JSON results](../bench/acr/conc_bench/results.json).
+
+![Concurrency Comparison: Alien ACR vs. Go, Erlang, C & Rust](assets/bench-concurrency.svg)
+
+<!-- BENCH:CONCURRENCY_TABLE:START -->
+| Workload | Metric | **Alien ACR** | Go (`go1.27.3`) | Erlang (`OTP-26`) | C (`pthreads`/`epoll`) | Rust (`std`) |
+|---|---|---:|---:|---:|---:|---:|
+| `pingpong` (`100k` rounds / `200k` hops) | ns/hop (wall ms) | **111.53** (22.30 ms) | 275.43 (55.09 ms) | 384.75 (76.95 ms) | 9,451.48 (1,890.30 ms) | 10,525.66 (2,105.13 ms) |
+| `ring` (`N=1,000`, `M=100` / `100k` hops) | ns/hop (wall ms) | 462.56 (46.25 ms) | **418.17** (41.82 ms) | 538.99 (53.90 ms) | 26,693.73 (2,669.37 ms) | 30,140.33 (3,014.03 ms) |
+| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | 3,913.99 ms / 1,366,512 KB (27.33 KB/act, N=50k) | **161.36 ms / 135,604 KB** (2.71 KB/act, N=50k) | 401.33 ms / 194,108 KB (3.88 KB/act, N=50k) | 77.46 ms / 5,316 KB (5.32 KB/act, N=1k OS-limit) | 108.43 ms / 5,356 KB (5.36 KB/act, N=1k OS-limit) |
+| `churn` (`N=10,000`, `batch=64`) | us/actor (wall ms) | 4.37 (43.77 ms) | **1.29** (12.85 ms) | 4.89 (48.92 ms) | 36.15 (361.53 ms) | 37.73 (377.31 ms) |
+| `http_ka` (`64x200` = `12,800` reqs) | req/s (`p50` / `p99` us, server VmHWM) | 195,799.7 (257.9 / 1,943.0 us, 7,500 KB) | 96,380.2 (487.0 / 2,836.2 us, 14,272 KB) | 138,212.8 (332.9 / 1,072.2 us, 67,648 KB) | **334,548.9** (151.1 / 503.2 us, 2,220 KB) | 260,157.7 (127.8 / 459.7 us, 3,476 KB) |
+
+Verified bit-for-bit identical checksums across all 5 languages (`W=4` workers, median of 3 runs, stdlib-only with zero external packages, commit `7f516d9`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+<!-- BENCH:CONCURRENCY_TABLE:END -->
+
+<!-- BENCH:CONCURRENCY_SUMMARY:START -->
+On `W=4` workers (median of 3 runs, zero external packages, verified identical checksums), Alien ACR (`--acr -O2`) leads `pingpong` at **111.5 ns/hop** (**2.47x** faster than Go, **3.45x** faster than Erlang, **85x** faster than C pthreads, and **94x** faster than Rust `std`, at `1.35 MB` VmHWM), delivers **195.8k req/s** on HTTP/1.1 keep-alive (**2.03x** Go `net/http` and **1.42x** Erlang with full actor-per-connection isolation), beats Erlang on both `ring` (`462.6` vs `539.0 ns/hop`, within 11% of Go) and `churn` (`4.37` vs `4.89 us/actor`, **8.3x–8.6x** faster than C/Rust), and scales to `50,000` simultaneously live actors on 4 workers (where C/Rust hit OS-thread limits at `1,000`, while Go and Erlang use `2.71` and `3.88 KB/actor` vs Alien's `27.33 KB/actor` guarded stacks).
+<!-- BENCH:CONCURRENCY_SUMMARY:END -->
+
+---
+
+## 5. Workload 5: Lean 4 Formal Verifiability
 
 **Why measure formal verifiability?** Unit tests only verify sampled inputs; formal verification in a proof assistant like **Lean 4** mathematically proves that invariants (bounds safety, algebraic laws, security rules, termination) hold across **every possible input**, catching subtle corner cases that tests miss and giving AI-generated code an unforgeable correctness gate. This benchmark measures how much friction each language adds when trying to prove real code correct.
 
@@ -109,9 +134,9 @@ In addition to the 7 benchmark theorems, `make verify` kernel-checks **512 forma
 
 ---
 
-## 5. Token Efficiency, Code & Binary Footprint
+## 6. Token Efficiency, Code & Binary Footprint
 
-### 5.1 Agent Token Efficiency & Code Compactness
+### 6.1 Agent Token Efficiency & Code Compactness
 
 Pure S-expressions, 1-token polymorphic defaults, GC (eliminating ownership/lifetime boilerplate), and hygienic macros give Alien the lowest estimated LLM token cost, non-comment LOC, code byte size, and gzip entropy across all 6 implementations of `bench/mini_alien.*` ([`bench/mini_alien.aln`](../bench/mini_alien.aln)).
 
@@ -130,7 +155,7 @@ Pure S-expressions, 1-token polymorphic defaults, GC (eliminating ownership/life
 *Comments are stripped before measuring `Code LOC`, `Code Bytes`, `Est. LLM Tokens`, `Lex Tokens`, and `Gzip Entropy`. Note that S-expression parentheses are counted individually in `Lex Tokens` (where Python (`mini_alien.py`) is lowest) while Alien has the fewest non-comment LOC, code bytes, estimated LLM tokens, and compressed gzip entropy across all 6 languages.*
 <!-- BENCH:TOKEN_TABLE:END -->
 
-### 5.2 Code & Compiled Binary Footprint
+### 6.2 Code & Compiled Binary Footprint
 
 Total source size and compiled binary/bytecode footprint across all 6 languages. Alien emits standalone, fully static zero-libc ELF64 executables that need only the Linux kernel.
 
@@ -152,7 +177,7 @@ Total source size and compiled binary/bytecode footprint across all 6 languages.
 
 ---
 
-## 6. Additional A/B Harnesses
+## 7. Additional A/B Harnesses
 
 Interleaved A/B harnesses compare two compiler builds on focused runtime routines; each benchmark prints a checksum or digest prefix so the two builds' results can be compared:
 
@@ -164,15 +189,16 @@ Interleaved A/B harnesses compare two compiler builds on focused runtime routine
 
 ---
 
-## 7. Reproducing & Auto-Updating
+## 8. Reproducing & Auto-Updating
 
-Running `make bench` or `make verify` automatically refreshes the SVG charts and delimited Markdown tables whenever full results are written:
+Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes the SVG charts and delimited Markdown tables whenever full results are written:
 
 ```bash
-make all                  # Build self-hosted compiler + all 14 native tools
-make bench                # Workloads 1-4 (writes bench/results.json + updates charts/docs)
-make verify               # Workload 5 Lean 4 proofs (writes verif_results.json + updates charts/docs)
-make update-bench-docs    # Regenerate docs/assets/bench-*.svg + README.md + docs/benchmarks.md
+make all                                   # Build self-hosted compiler + all 14 native tools
+make bench                                 # Workloads 1-4 (writes bench/results.json + updates charts/docs)
+./bench/acr/conc_bench/run_conc_bench.sh   # 5-language ACR concurrency suite (writes bench/acr/conc_bench/results.json + updates charts/docs)
+make verify                                # Workload 5 Lean 4 proofs (writes verif_results.json + updates charts/docs)
+make update-bench-docs                     # Regenerate docs/assets/bench-*.svg + README.md + docs/benchmarks.md
 ```
 
 Check whether committed charts and tables match the latest JSON data (pure Alien, zero Python):
@@ -181,4 +207,4 @@ Check whether committed charts and tables match the latest JSON data (pure Alien
 PATH="$PWD/build:$PATH" ./scripts/update-bench-docs.aln --check
 ```
 
-To run [`./bench/run_bench.aln`](../bench/run_bench.aln) or [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) without modifying documentation files, pass `UPDATE_BENCH_DOCS=0`.
+To run [`./bench/run_bench.aln`](../bench/run_bench.aln), [`./bench/acr/conc_bench/run_conc_bench.sh`](../bench/acr/conc_bench/run_conc_bench.sh), or [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) without modifying documentation files, pass `UPDATE_BENCH_DOCS=0`.
