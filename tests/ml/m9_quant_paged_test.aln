@@ -263,47 +263,94 @@
 ;; Pure reference implementations for quantization dequant, GEMM, and dense attention
 ;; ---------------------------------------------------------------------------
 
-;; Unpacks signed int8 value from raw byte b in [0, 255].
+;; Converts a raw byte to signed int8 for scalar reference checks.
 (def- byte-to-i8 ((b i64)) -> i64
   (if (fx>= b 128) (fx- b 256) b))
 
-;; Dequantizes q8_0 packed bytes + f32 scales directly into an unboxed f32-vec [n, k].
-(def- dequant-q8-vec-loop ((raw str) (sc f32-vec) (v !f32-vec) (row i64) (col i64) (n i64) (k i64)) -> !f32-vec
-  (cond
-    ((fx>= row n) v)
-    ((fx>= col k) (dequant-q8-vec-loop raw sc v (fx+ row 1) 0 n k))
-    (t
-     (let* ((idx (fx+ (fx* row k) col))
-            (q (byte-to-i8 (byte raw idx)))
-            (s (f32-vec-ref sc row))
-            ((v1 !f32-vec) (put v idx (num/f32-round (f64* (f64 q) s)))))
-       (dequant-q8-vec-loop raw sc v1 row (fx+ col 1) n k)))))
+;; Decodes one signed-int8 row with its scale held outside the element loop.
+(def- dequant-q8-row ((raw str) (v !f32-vec) (i i64) (end i64) (s f64)) -> !f32-vec
+  (if (fx>= i end)
+    v
+    (let* ((q (fx- (fxxor (byte raw i) 128) 128))
+           ((v1 !f32-vec) (put v i (f64* (f64 q) s))))
+      (dequant-q8-row raw v1 (fx+ i 1) end s))))
 
-;; Dequantizes q8_0 packed bytes + f32 scales into an unboxed f32-vec [n, k].
+;; Walks contiguous q8 rows, letting the f32 store perform the sole rounding.
+(def- dequant-q8-vec-loop ((raw str) (sc f32-vec) (v !f32-vec) (row i64) (start i64) (n i64) (k i64)) -> !f32-vec
+  (if (fx>= row n)
+    v
+    (let* ((end (fx+ start k))
+           ((v1 !f32-vec) (dequant-q8-row raw v start end (f32-vec-ref sc row))))
+      (dequant-q8-vec-loop raw sc v1 (fx+ row 1) end n k))))
+
+;; Dequantizes q8_0 packed bytes and one f32 scale per row into an f32-vec [n, k].
 (def- dequant-q8-vec ((raw str) (sc f32-vec) (n i64) (k i64)) -> f32-vec
   (let (((v !f32-vec) (f32-vec-make (fx* n k) 0.0)))
-    (dequant-q8-vec-loop raw sc v 0 0 n k)))
+    (if (fx= k 0) v (dequant-q8-vec-loop raw sc v 0 0 n k))))
 
-;; Dequantizes q4_g* packed bytes + f32 group scales directly into an unboxed f32-vec [n, k].
-(def- dequant-q4-vec-loop ((raw str) (sc f32-vec) (gsz i64) (v !f32-vec) (row i64) (col i64) (n i64) (k i64)) -> !f32-vec
-  (cond
-    ((fx>= row n) v)
-    ((fx>= col k) (dequant-q4-vec-loop raw sc gsz v (fx+ row 1) 0 n k))
-    (t
-     (let* ((half-k (fx/ k 2))
-            (ng (fx/ k gsz))
-            (idx (fx+ (fx* row k) col))
-            (b (byte raw (fx+ (fx* row half-k) (fx/ col 2))))
-            (nib (if (fx= (fxand col 1) 0) (fxand b 15) (fxand (fxshr b 4) 15)))
-            (q (fx- nib 8))
-            (s (f32-vec-ref sc (fx+ (fx* row ng) (fx/ col gsz))))
-            ((v1 !f32-vec) (put v idx (num/f32-round (f64* (f64 q) s)))))
-       (dequant-q4-vec-loop raw sc gsz v1 row (fx+ col 1) n k)))))
+;; Decodes both nibbles of each byte, in low/high order, with a single group scale.
+(def- dequant-q4-group ((raw str) (v !f32-vec) (i i64) (end i64) (s f64)) -> !f32-vec
+  (if (fx>= i end)
+    v
+    (let* ((b (byte raw i))
+           (j (fxshl i 1))
+           (lo (fx- (fxand b 15) 8))
+           (hi (fx- (fxshr b 4) 8))
+           ((v1 !f32-vec) (put v j (f64* (f64 lo) s)))
+           ((v2 !f32-vec) (put v1 (fx+ j 1) (f64* (f64 hi) s))))
+      (dequant-q4-group raw v2 (fx+ i 1) end s))))
 
-;; Dequantizes q4_g* packed bytes + f32 group scales into an unboxed f32-vec [n, k].
+;; Walks the flat group stream without row-stride or group divisions in the hot loop.
+(def- dequant-q4-vec-loop ((raw str) (sc f32-vec) (v !f32-vec) (g i64) (start i64) (ng i64) (half-g i64)) -> !f32-vec
+  (if (fx>= g ng)
+    v
+    (let* ((end (fx+ start half-g))
+           ((v1 !f32-vec) (dequant-q4-group raw v start end (f32-vec-ref sc g))))
+      (dequant-q4-vec-loop raw sc v1 (fx+ g 1) end ng half-g))))
+
+;; Dequantizes q4_g* into an f32-vec [n, k]; runtime groups are even and divide k.
 (def- dequant-q4-vec ((raw str) (sc f32-vec) (gsz i64) (n i64) (k i64)) -> f32-vec
   (let (((v !f32-vec) (f32-vec-make (fx* n k) 0.0)))
-    (dequant-q4-vec-loop raw sc gsz v 0 0 n k)))
+    (dequant-q4-vec-loop raw sc v 0 0 (fx* n (fx/ k gsz)) (fxshr gsz 1))))
+
+;; Builds every byte value in order, exercising both int8 signs and all nibble pairs.
+(def- byte-ramp ((i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0)
+    acc
+    (byte-ramp (fx- i 1) (cons (bytes-byte i) acc))))
+
+;; Cross-checks every lane against a scalar decoder, including f32 subnormals and signed zeros.
+(def- check-decode-lanes ((raw str) (sc f32-vec) (group-size i64) (q4 bool) (v f32-vec) (i i64) (end i64)) -> bool
+  (if (fx= i end)
+    t
+    (let* ((b (byte raw (if q4 (fx/ i 2) i)))
+           (q (cond
+                ((not q4) (byte-to-i8 b))
+                ((fx= (fxmod i 2) 0) (fx- (fxmod b 16) 8))
+                (t (fx- (fx/ b 16) 8))))
+           (s (f32-vec-ref sc (fx/ i group-size)))
+           (want (bc/f32-to-bits (f64* (f64 q) s)))
+           (got (bc/f32-to-bits (f32-vec-ref v i))))
+      (if (fx= want got)
+        (check-decode-lanes raw sc group-size q4 v (fx+ i 1) end)
+        (error (cat "dequant bits differ at lane " (str i)))))))
+
+;; Checks the reference decoder independently of the daemon and can run on either target.
+(def test-quant-decode-pure () -> bool
+  (let* ((raw (bytes-concat (byte-ramp 255 nil)))
+         ((q8-sc !f32-vec) (f32-vec-make 4 0.5))
+         ((q8-sc1 !f32-vec) (put q8-sc 1 (bc/bits-to-f32 1)))
+         ((q8-sc2 !f32-vec) (put q8-sc1 2 (num/f64-neg-zero)))
+         (q8-sc3 (put q8-sc2 3 (bc/bits-to-f32 2139095039)))
+         ((q4-sc !f32-vec) (f32-vec-make 16 0.25))
+         ((q4-sc1 !f32-vec) (put q4-sc 1 (bc/bits-to-f32 1)))
+         ((q4-sc2 !f32-vec) (put q4-sc1 7 (num/f64-neg-zero)))
+         (q4-sc3 (put q4-sc2 8 (bc/bits-to-f32 2139095039)))
+         (empty (f32-vec-make 0 0.0)))
+    (assert-eq "empty q8 decode" 0 (f32-vec-len (dequant-q8-vec "" empty 1 0)))
+    (assert-eq "empty q4 decode" 0 (f32-vec-len (dequant-q4-vec "" empty 32 0 32)))
+    (check-decode-lanes raw q8-sc3 64 nil (dequant-q8-vec raw q8-sc3 4 64) 0 256)
+    (check-decode-lanes raw q4-sc3 32 t (dequant-q4-vec raw q4-sc3 32 2 256) 0 512)))
 
 ;; Converts list of f64 values into an f32-vec for O(1) indexed reference math.
 (def- list->f32-vec-loop ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
@@ -1454,6 +1501,144 @@
       t
       (error (cat "test-certifying-triton-ptx! failed: " (format-sexp res))))))
 
+;; Constructs zero, underflowing and representable subnormal, extreme, and half-tie groups.
+(def- quant-edge-weight ((g i64) (j i64) (qmax i64)) -> f64
+  (cond
+    ((fx= g 0) (if (fx= j 0) (num/f64-neg-zero) 0.0))
+    ((fx= g 1) (if (fx= j 0) (bc/bits-to-f32 1) 0.0))
+    ((fx= g 2) (cond ((fx= j 0) (bc/bits-to-f32 2139095039))
+                     ((fx= j 1) (bc/bits-to-f32 4286578687))
+                     (t 0.0)))
+    ((fx= g 4) (cond ((fx= j 0) (bc/bits-to-f32 (fx* qmax 2)))
+                     ((fx= j 1) (bc/bits-to-f32 (fx+ 2147483648 (fx* qmax 2))))
+                     (t 0.0)))
+    (t (let* ((s (if (fx= g 3) 1.0 3.0))
+              (x (cond
+                   ((fx= j 0) (f64 qmax)) ((fx= j 1) (f64 (fx- 0 qmax)))
+                   ((fx= j 2) 0.5) ((fx= j 3) -0.5)
+                   ((fx= j 4) 1.5) ((fx= j 5) -1.5)
+                   ((fx= j 6) 2.5) ((fx= j 7) -2.5)
+                   (t 0.0))))
+         (f64* s x)))))
+
+;; Writes six contiguous golden-fixture groups in the daemon's row-major input order.
+(def- fill-quant-edges ((v !f32-vec) (width i64) (qmax i64) (i i64) (end i64)) -> !f32-vec
+  (if (fx= i end)
+    v
+    (let (((v1 !f32-vec) (put v i (quant-edge-weight (fx/ i width) (fxmod i width) qmax))))
+      (fill-quant-edges v1 width qmax (fx+ i 1) end))))
+
+;; Gives the analytically expected signed value, independently of daemon rounding.
+(def- quant-edge-lane ((i i64) (width i64) (qmax i64)) -> i64
+  (let ((g (fx/ i width)) (j (fxmod i width)))
+    (cond
+      ((fx< g 2) 0)
+      ((fx= j 0) qmax)
+      ((fx= j 1) (fx- 0 qmax))
+      ((or (fx= g 3) (fx= g 5))
+       (cond ((or (fx= j 4) (fx= j 6)) 2) ((or (fx= j 5) (fx= j 7)) -2) (t 0)))
+      (t 0))))
+
+;; Checks every packed byte, including low/high nibble order and signed int8 masking.
+(def- check-quant-edge-bytes ((raw str) (width i64) (qmax i64) (i i64) (end i64)) -> bool
+  (if (fx= i end)
+    t
+    (let ((want (if (fx= qmax 127)
+                  (fxand (quant-edge-lane i width qmax) 255)
+                  (let* ((j (fx* i 2))
+                         (lo (fx+ 8 (quant-edge-lane j width qmax)))
+                         (hi (fx+ 8 (quant-edge-lane (fx+ j 1) width qmax))))
+                    (fx+ lo (fx* hi 16))))))
+      (if (fx= (byte raw i) want)
+        (check-quant-edge-bytes raw width qmax (fx+ i 1) end)
+        (error (cat "quant pack differs at byte " (str i)))))))
+
+;; Checks the production pack against golden bytes and all six scale bit patterns.
+(def- test-quant-edge-scheme! ((sess rt/RtSession) (scheme sym) (gsz i64)) -> bool (!io !fs !net !try)
+  (let* ((q8 (fx= gsz 0))
+         (width (if q8 9 gsz))
+         (qmax (if q8 127 7))
+         (lanes (fx* 6 width))
+         (n (if q8 6 3))
+         (k (if q8 width (fx* 2 width)))
+         (w (fill-quant-edges (f32-vec-make lanes 0.0) width qmax 0 lanes))
+         (h (assert-ok "upload edge weights" (rt/rt-upload-f32 sess w)))
+         (qw (assert-ok "pack edge weights" (qnt/quantize-weight! sess scheme h n k)))
+         (raw (assert-ok "packed edge bytes" (rt/rt-download-bytes sess (qnt/quantweight-w-handle qw))))
+         (sc (assert-ok "packed edge scales" (rt/rt-download-f32 sess (qnt/quantweight-s-handle qw))))
+         (nbytes (if q8 lanes (fx/ lanes 2))))
+    (assert-eq "canonical scheme" (if q8 'q8_0 scheme) (qnt/quantweight-scheme qw))
+    (assert-eq "packed byte count" nbytes (len raw))
+    (assert-eq "packed footprint" (fx+ nbytes 24) (qnt/quantweight-weight-bytes qw))
+    (check-quant-edge-bytes raw width qmax 0 nbytes)
+    (assert-f32-bits-eq "edge scales"
+      (list 1.0 1.0 (f64/ (bc/bits-to-f32 2139095039) (f64 qmax)) 1.0 (bc/bits-to-f32 2) 3.0)
+      (f32-vec->list sc))
+    (assert-ok "free edge pack" (qnt/quant-free-weight! sess qw))
+    (assert-ok "free edge source" (rt/rt-free sess h))
+    t))
+
+;; Tests rejection of non-finite weights by both Q8 and Q4 through the public wrapper.
+(def- test-quant-nonfinite! ((sess rt/RtSession) (x f64)) -> bool (!io !fs !net !try)
+  (let* (((v !f32-vec) (f32-vec-make 64 1.0))
+         (h (assert-ok "upload non-finite weight" (rt/rt-upload-f32 sess (put v 63 x)))))
+    (assert-err-code "q8 rejects non-finite" (qnt/quantize-weight! sess 'q8_0 h 2 32) "NON_FINITE")
+    (assert-err-code "q4 rejects non-finite" (qnt/quantize-weight! sess 'q4_g32 h 2 32) "NON_FINITE")
+    (assert-ok "free non-finite source" (rt/rt-free sess h))
+    t))
+
+;; Checks the batched biased path against the same operations dispatched separately.
+(def- test-quant-bias-parity! ((sess rt/RtSession) (qw qnt/QuantWeight) (x i64) (b i64) (m i64)) -> bool (!io !fs !net !try)
+  (let* ((y (assert-ok "standalone GEMM" (qnt/quant-linear! sess 'q8_0 x m qw 0)))
+         (expanded (if (fx= m 1) b
+                     (assert-ok "standalone bias expansion"
+                       (rt/rt-copy-strided sess b 0 (list m 2) (list 0 1) (fx* m 2) 0 (list 2 1)))))
+         (want (assert-ok "standalone bias add" (rt/rt-ew-binary sess 'add y expanded)))
+         (got (assert-ok "batched biased GEMM" (qnt/quant-linear! sess 'q8_0 x m qw b))))
+    (assert-eq "batched bias is bit-exact"
+      (assert-ok "standalone output bytes" (rt/rt-download-bytes sess want))
+      (assert-ok "batched output bytes" (rt/rt-download-bytes sess got)))
+    (if (fx= m 1) t (assert-ok "free expanded bias" (rt/rt-free sess expanded)))
+    (free-hs-loop! sess (list y want got))))
+
+;; Exercises arithmetic edges and checks that success and error paths leave no live handles.
+(def- test-quant-edges! ((rt-bin str)) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (assert-ok "start quant edges" (rt/rt-start rt-bin "cpu")))
+         (r (xa-try
+              (lambda ()
+                (test-quant-edge-scheme! sess 'q8_0 0)
+                (test-quant-edge-scheme! sess 'q8_vnni 0)
+                (test-quant-edge-scheme! sess 'q4_g32 32)
+                (test-quant-edge-scheme! sess 'q4_g64 64)
+                (test-quant-edge-scheme! sess 'q4_g128 128)
+                (test-quant-nonfinite! sess (num/f64-nan))
+                (test-quant-nonfinite! sess (num/f64-inf))
+                (test-quant-nonfinite! sess (num/f64-ninf))
+                (let* ((w (assert-ok "weights" (rt/rt-arange sess 'f32 6)))
+                       (x1 (assert-ok "one activation row" (rt/rt-arange sess 'f32 3)))
+                       (x3 (assert-ok "three activation rows" (rt/rt-arange sess 'f32 9)))
+                       (b (assert-ok "bias" (up-f32! sess (list -0.5 0.25))))
+                       (b-int (assert-ok "integer bias" (up-i32! sess (list 1 2))))
+                       (qw (assert-ok "pack bias fixture" (qnt/quantize-weight! sess 'q8_0 w 2 3))))
+                  (assert-err-code "empty n" (qnt/quantize-weight! sess 'q8_0 w 0 3) "n and k must be >= 1")
+                  (assert-err-code "empty k" (qnt/quantize-weight! sess 'q4_g32 w 1 0) "n and k must be >= 1")
+                  (assert-err-code "partial q4 group" (qnt/quantize-weight! sess 'q4_g32 w 1 31) "not divisible")
+                  (assert-err-code "n*k overflow" (qnt/quantize-weight! sess 'q8_0 w 1152921504606846975 32) "OVERFLOW")
+                  (assert-err-code "weight shape mismatch" (qnt/quantize-weight! sess 'q8_0 w 1 5) "BAD_SHAPE")
+                  (assert-err-code "asymmetric format unsupported" (qnt/quantize-weight! sess 'q4_asym w 1 6) "unsupported scheme")
+                  (test-quant-bias-parity! sess qw x1 b 1)
+                  (test-quant-bias-parity! sess qw x3 b 3)
+                  (assert-err-code "oversized bias is not truncated" (qnt/quant-linear! sess 'q8_0 x3 3 qw x1) "SHAPE_MISMATCH")
+                  (assert-err-code "overflowing dimensions" (qnt/quant-linear! sess 'q8_0 x3 1152921504606846975 qw b) "BAD_SHAPE")
+                  (assert-err-code "add failure rolls back intermediates" (qnt/quant-linear! sess 'q8_0 x3 3 qw b-int) "BAD_DTYPE")
+                  (assert-ok "free bias fixture" (qnt/quant-free-weight! sess qw))
+                  (free-hs-loop! sess (list w x1 x3 b b-int)))
+                (assert-zero-handles! "quant edges" sess)))))
+    (assert-ok "stop quant edges" (rt/rt-stop sess))
+    (if (and (vecp r) (eq (at r 0) 'ok))
+      t
+      (error (cat "quant edges failed: " (format-sexp r))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
@@ -1472,6 +1657,9 @@
                      (b-tsan (nth 4 bins)))
                 (print "M9-2: Cross-SIMD parity (scalar | avx2 | avx512) for q8_0, q8_vnni, q4_g32/g64/g128...")
                 (test-cross-simd-qgemm! tmpdir b-native)
+                (test-quant-decode-pure)
+                (test-quant-edges! b-native)
+                (print "  [OK] M9-2: Quantization edge bits and cleanup passed")
                 (print "M9-3: Compact 2-layer Llama logit cosine similarity (FP32 vs q8_0, q8_vnni, q4_g32)...")
                 (test-llama-logit-cosine! b-native)
                 (print "M9-4: PAGED_ATTN vs dense attention (ragged, GQA, CoW, -1 pad, D=320, BATCH_INLINE)...")
