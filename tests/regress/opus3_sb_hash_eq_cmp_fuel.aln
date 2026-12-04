@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Opus-3 R1: Tier-1 sandbox fuel must cover every O(n) non-allocating runtime walk on both runtimes. Before the fix the
 ;; portable runtime (m4b/a64) hashed map keys (strings, slices, BigInts, maps, shared vector DAGs) and compared maps and
 ;; BigInts (= < equal) for O(1) fuel, and the legacy runtime compared u8/i32/i64-vecs and BigInts the same way, so a few

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 440 fns, 0 structs | 27 effectful]
+// [Alien pure view (rust) | 441 fns, 0 structs | 27 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2147,11 +2147,15 @@ pub fn xaire_fmt_loop(stk: XaaeFmtStk, out: XaaeStrList) -> String {
             xaire_fmt_loop(xaire_push_sep_items(es, cons(cons(0, ")"), rem)), cons("#(", out))
         } else if pairp(item) {
             let col = xaire_collect_pair(item, None);
-            xaire_fmt_loop(xaire_push_sep_items(reverse(head(col)), if tail(col).is_none() {
-                cons(cons(0, ")"), rem)
+            if (tail(col).is_none() && al_truthy(xaire_quote_form_rev_p(head(col)))) {
+                xaire_fmt_loop(cons(cons(1, head(head(col))), rem), cons("'", out))
             } else {
-                cons(cons(0, " . "), cons(cons(1, tail(col)), cons(cons(0, ")"), rem)))
-            }), cons("(", out))
+                xaire_fmt_loop(xaire_push_sep_items(reverse(head(col)), if tail(col).is_none() {
+                    cons(cons(0, ")"), rem)
+                } else {
+                    cons(cons(0, " . "), cons(cons(1, tail(col)), cons(cons(0, ")"), rem)))
+                }), cons("(", out))
+            }
         } else if vecp(item) {
             let es = xaire_vec_to_list(item);
             xaire_fmt_loop(xaire_push_sep_items(es, cons(cons(0, ")"), rem)), cons("#(", out))
@@ -2169,6 +2173,17 @@ pub fn xaire_fmt_loop(stk: XaaeFmtStk, out: XaaeStrList) -> String {
             xaire_fmt_loop(rem, cons(format_sexp(item), out))
         }
     }
+}
+
+/// True when reversed proper-list elements spell `(quote x)`, which the native printer abbreviates as `'x`.
+pub fn xaire_quote_form_rev_p(ritems: XaaeAnyList) -> bool {
+    (
+        pairp(ritems) &&
+        (
+            pairp(tail(ritems)) &&
+            (tail(tail(ritems)).is_none() && al_eq(head(tail(ritems)), sym("quote")))
+        )
+    )
 }
 
 /// Walks a cons spine (unwrapping arena objects) to separate list elements from any non-nil dotted tail.

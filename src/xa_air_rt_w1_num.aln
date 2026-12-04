@@ -227,6 +227,22 @@
       (store i64 (i64->ptr (+ (tc-load base) 424)) 0 1)
       (tailcall "rt_fatal_str" (data "rt_d_w1n_sb_mem")))
 
+    ;; Count the leading ASCII whitespace bytes (space, LF, TAB, CR) of buf[0..n) that string->number skips.
+    (routine "rt_w1n_ws_prefix" ((buf i64) (n i64)) -> (i64)
+      (attrs noguard)
+      (let ((i i64 0))
+        (while (< i n)
+          (let ((c i64 (zext i64 (load i8 (i64->ptr buf) i))))
+            (if (and (!= c 32) (!= c 10) (!= c 9) (!= c 13)) (break))
+            (set! i (+ i 1))))
+        (ret i)))
+
+    ;; Tier-1 sandbox fuel for string->number's whitespace skip: one unit per skipped byte plus the terminating step,
+    ;; so a long whitespace run cannot outrun the fuel limit. Callers invoke it only in sandbox mode 2.
+    (routine "rt_w1n_s2n_ws_fuel" ((buf i64) (n i64)) -> ()
+      (attrs noguard)
+      (call-void "rt_w1n_sb_charge" (+ (call "rt_w1n_ws_prefix" buf n) 1)))
+
     (routine "rt_w1n_sb_charge" ((cost i64)) -> ()
       (attrs noguard)
       (let ((tc i64 (tc-load base)))
@@ -889,7 +905,7 @@
           (let ((sa i64 (load i64 (i64->ptr (- wa 6)) 8))
                 (sb i64 (load i64 (i64->ptr (- wb 6)) 8)))
             (if (!= sa sb) (ret sa))
-            ;; Same-sign magnitudes compare limb by limb: charge limbs/64 + 1 Tier-1 fuel (legacy rt_cmp parity).
+            ;; Same-sign magnitudes compare limb by limb: charge limbs/64 + 1 Tier-1 fuel.
             (if (== (tc-load sandbox) 2)
               (call-void "rt_w1n_sb_charge" (+ (shr (load i64 (i64->ptr (- wa 6)) 16) 6) 1)))
             (if (>= sa 0) (tailcall "rt_big_cmp_abs" a b))
@@ -1266,6 +1282,7 @@
         (ret wp)))
 
     (routine "rt_cstr_to_num" ((buf i64) (n i64)) -> (val)
+      (if (== (tc-load sandbox) 2) (call-void "rt_w1n_s2n_ws_fuel" buf n))
       (let ((fast i64 (call "rt_w1n_parse_fixnum_fast" buf n)))
         (if (== (and fast 7) 0) (ret (i64->val fast)))
         (if (> n 67108864)
@@ -1283,6 +1300,8 @@
     (routine "rt_b_string_to_number" ((s val)) -> (val)
       (let ((ws i64 (val->i64 s)))
         (if (!= (and ws 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
+        (if (== (tc-load sandbox) 2)
+          (call-void "rt_w1n_s2n_ws_fuel" (+ (- ws 2) 16) (load i64 (i64->ptr (- ws 2)) 8)))
         (let* ((os0 i64 (- ws 2))
                (slen i64 (load i64 (i64->ptr os0) 8))
                (fast i64 (call "rt_w1n_parse_fixnum_fast" (+ os0 16) slen)))

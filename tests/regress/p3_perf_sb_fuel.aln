@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; P3-PERF: verify R3-3 proportional sandbox fuel metering is strictly preserved on SSE2/SWAR string-find,
 ;; string-eq-at, slice-eq, and bytes-find-byte (OOM on large scans, early-hit success on tiny fuel).
 
@@ -50,11 +50,11 @@
   (let* ((nm (car forms))
          (ar (cadr forms))
          (hit (assoc nm symalist)))
-    (if (null hit)
-      (error (cat "missing sym: " nm))
-      (if (not (null (assoc "__xa_arch_a64" symalist)))
-        (mk-a64-tramp-pkg (cdr hit) ar jitvbase)
-        (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
 
 (def dbl (n s) (if (<= n 0) s (dbl (- n 1) (cat s s))))
 

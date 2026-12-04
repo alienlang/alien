@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 782 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 789 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1146,11 +1146,139 @@ function xaAirLEmitF64(f, st) {
   return xaAirLEmit1("v", "val", "h.const", [[sym("imm-data"), head(dr)]], tail(dr));
 }
 
+/** True when element x is a list headed by the reader's `__xa_vec_lit` vector-literal marker. */
+/** @returns {boolean} */
+function xaAirLVecLitHeadP(x) {
+  return (pairp(x) ? (symbolp(head(x)) ? xaAirLSymEq(head(x), "__xa_vec_lit") : null) : null);
+}
+
+/** Push every car of list spine x, then a non-nil improper tail, onto the element worklist. */
+function xaAirLMlSpinePush(x, work) {
+  if (pairp(x)) {
+    return xaAirLMlSpinePush(tail(x), cons(head(x), work));
+  } else if ((x === null)) {
+    return work;
+  } else {
+    return cons(x, work);
+  }
+}
+
+/** Push the elements of vector v from index i onto acc (the result is the element list reversed). */
+/** @param {bigint} i */
+function xaAirLMlVecRev(v, i, acc) {
+  if ((i >= al_len(v))) {
+    return acc;
+  } else {
+    return xaAirLMlVecRev(v, al_wrap((i + 1n)), cons(al_vec_ref(v, i), acc));
+  }
+}
+
+/** Scan a worklist of element-position values for a `(__xa_vec_lit ...)` form inside pairs or vectors. */
+/** @returns {boolean} */
+function xaAirLHasVecLitLoop(work) {
+  if ((work === null)) {
+    return null;
+  } else {
+    const x = head(work);
+    if (al_truthy(xaAirLVecLitHeadP(x))) {
+      return true;
+    } else if (pairp(x)) {
+      return xaAirLHasVecLitLoop(xaAirLMlSpinePush(x, tail(work)));
+    } else if (vecp(x)) {
+      return xaAirLHasVecLitLoop(xaAirLMlVecRev(x, 0n, tail(work)));
+    } else {
+      return xaAirLHasVecLitLoop(tail(work));
+    }
+  }
+}
+
+/** Turn reversed elements into `(v e)` conversion items in source order ahead of work. */
+function xaAirLMlPushRev(rev, work) {
+  if ((rev === null)) {
+    return work;
+  } else {
+    return xaAirLMlPushRev(tail(rev), cons([sym("v"), head(rev)], work));
+  }
+}
+
+/** Pop n converted values from vals onto acc (restoring source order); returns (acc . remaining-vals). */
+/** @param {bigint} n */
+function xaAirLMlPop(n, vals, acc) {
+  if ((n <= 0n)) {
+    return cons(acc, vals);
+  } else {
+    return xaAirLMlPop(al_wrap((n - 1n)), tail(vals), cons(head(vals), acc));
+  }
+}
+
+/** Walk list spine x collecting its cars reversed and their count; returns (rev-cars n tail). */
+/** @param {bigint} n */
+function xaAirLMlSpine(x, rev, n) {
+  if (pairp(x)) {
+    return xaAirLMlSpine(tail(x), cons(head(x), rev), al_wrap((n + 1n)));
+  } else {
+    return [rev, n, x];
+  }
+}
+
+/**
+ * Iterative post-order rebuild: `(v x)` converts an element, `(w n)` pops n values into a vector and
+ * `(l n tail?)` pops n cars (after the converted improper tail when tail? is set) into a list.
+ */
+function xaAirLMlLoop(work, vals) {
+  if ((work === null)) {
+    return head(vals);
+  } else {
+    const it = head(work);
+    const rest = tail(work);
+    const tag = head(it);
+    if (al_eq(tag, sym("v"))) {
+      const x = nth(1n, it);
+      if ((al_truthy(xaAirLVecLitHeadP(x)) && al_truthy(xaAirProperListP(x)))) {
+        return xaAirLMlLoop(xaAirLMlPushRev(reverse(tail(x)), cons([sym("w"), xaListLen(tail(x))], rest)), vals);
+      } else if (pairp(x)) {
+        const sp = xaAirLMlSpine(x, null, 0n);
+        const tl = nth(2n, sp);
+        const hasTl = al_bool((!(tl === null)));
+        const rev = (al_truthy(hasTl) ? cons(tl, head(sp)) : head(sp));
+        return xaAirLMlLoop(xaAirLMlPushRev(rev, cons([sym("l"), nth(1n, sp), hasTl], rest)), vals);
+      } else if (vecp(x)) {
+        return xaAirLMlLoop(xaAirLMlPushRev(xaAirLMlVecRev(x, 0n, null), cons([sym("w"), al_len(x)], rest)), vals);
+      } else {
+        return xaAirLMlLoop(rest, cons(x, vals));
+      }
+    } else if (al_eq(tag, sym("w"))) {
+      const pr = xaAirLMlPop(nth(1n, it), vals, null);
+      return xaAirLMlLoop(rest, cons(xaAirListToVec(head(pr)), tail(pr)));
+    } else {
+      const hasTl = nth(2n, it);
+      const tl = (al_truthy(hasTl) ? head(vals) : null);
+      const vals1 = (al_truthy(hasTl) ? tail(vals) : vals);
+      const pr = xaAirLMlPop(nth(1n, it), vals1, tl);
+      return xaAirLMlLoop(rest, cons(head(pr), tail(pr)));
+    }
+  }
+}
+
+/**
+ * Materialize every nested `(__xa_vec_lit ...)` form of quoted or vector literal data into a real vector (improper
+ * pairs preserved) so module data, `--emit-air` text and alien-air-eval agree with native code; marker-free data is
+ * returned unchanged.
+ */
+function xaAirLMaterializeVecLits(x) {
+  if (al_truthy(xaAirLHasVecLitLoop([x]))) {
+    return xaAirLMlLoop([[sym("v"), x]], null);
+  } else {
+    return x;
+  }
+}
+
 /**
  * Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
  * formatting on giant literal tables) and emit an `h.const` referencing its label.
  */
-function xaAirLEmitPairData(p, st) {
+function xaAirLEmitPairData(p0, st) {
+  const p = xaAirLMaterializeVecLits(p0);
   const dr = (
     al_truthy(xaAirLSmallSexpP(p, null, 128n))
       ? xaAirLInternData("pair_", "pair", ("P:" + xaStdFormatSexp(p)), p, st)
@@ -1163,7 +1291,8 @@ function xaAirLEmitPairData(p, st) {
  * Intern a constant vector literal in module data (deduplicating compact vectors) and emit an `h.const`
  * referencing its label.
  */
-function xaAirLEmitVecData(v, st) {
+function xaAirLEmitVecData(v0, st) {
+  const v = xaAirLMaterializeVecLits(v0);
   const dr = (
     al_truthy(xaAirLSmallSexpP(v, null, 128n))
       ? xaAirLInternData("vec_", "vec", ("V:" + xaStdFormatSexp(v)), v, st)
@@ -1862,11 +1991,10 @@ function xaAirLInferRetcntLoop(stk, fnRetMap, hasMv, maxCnt) {
     } else {
       const hn = symbolToString(head(e));
       const args = tail(e);
-      if ((al_equal(hn, "quote") || al_equal(hn, "lambda"))) {
+      if ((al_equal(hn, "quote") || al_equal(hn, "lambda") || al_equal(hn, "__xa_vec_lit"))) {
         const nc = ((al_eq(mode, sym("tail")) && (maxCnt < 1n)) ? 1n : maxCnt);
         return xaAirLInferRetcntLoop(rem, fnRetMap, hasMv, nc);
-      } else if ((al_equal(hn, "__xa_vec_lit") ||
-        al_equal(hn, "__xa_while") ||
+      } else if ((al_equal(hn, "__xa_while") ||
         al_equal(hn, "__xa_raw_f64_struct") ||
         al_equal(hn, "__xa_raw_f64_ref") ||
         al_equal(hn, "__xa_raw_i64_struct") ||
@@ -2148,10 +2276,9 @@ function xaAirLExprCanMvLoop(stk, mvSet, fnRetMap) {
     } else {
       const hn = symbolToString(head(e));
       const args = tail(e);
-      if ((al_equal(hn, "quote") || al_equal(hn, "lambda"))) {
+      if ((al_equal(hn, "quote") || al_equal(hn, "lambda") || al_equal(hn, "__xa_vec_lit"))) {
         return xaAirLExprCanMvLoop(rem, mvSet, fnRetMap);
-      } else if ((al_equal(hn, "__xa_vec_lit") ||
-        al_equal(hn, "__xa_while") ||
+      } else if ((al_equal(hn, "__xa_while") ||
         al_equal(hn, "__xa_raw_f64_struct") ||
         al_equal(hn, "__xa_raw_f64_ref") ||
         al_equal(hn, "__xa_raw_i64_struct") ||
@@ -2677,53 +2804,6 @@ function xaAirLValidateThreadSteps(steps) {
       return xaAirErr("air-lower: invalid ->> step");
     }
   }
-}
-
-/**
- * Iteratively fold nested `__xa_vec_lit` and quoted constants into a compile-time vector when all
- * elements are constant.
- */
-function xaAirLConstVecLoop(stk) {
-  if ((stk === null)) {
-    return null;
-  } else {
-    const fr = head(stk);
-    const rem = tail(stk);
-    const todo = head(fr);
-    const acc = tail(fr);
-    if ((todo === null)) {
-      const v = xaAirListToVec(reverse(acc));
-      if ((rem === null)) {
-        return cons(true, v);
-      } else {
-        const pfr = head(rem);
-        return xaAirLConstVecLoop(cons(cons(head(pfr), cons(v, tail(pfr))), tail(rem)));
-      }
-    } else {
-      const e = head(todo);
-      const rest = tail(todo);
-      if (((e === null) || al_eq(e, true) || numberp(e) || f64p(e) || stringp(e) || vecp(e))) {
-        return xaAirLConstVecLoop(cons(cons(rest, cons(e, acc)), rem));
-      } else if ((pairp(e) && al_truthy(xaAirProperListP(e)) && symbolp(head(e)))) {
-        const hn = symbolToString(head(e));
-        const args = tail(e);
-        if ((al_equal(hn, "quote") && (xaListLen(args) === 1n))) {
-          return xaAirLConstVecLoop(cons(cons(rest, cons(head(args), acc)), rem));
-        } else if (al_equal(hn, "__xa_vec_lit")) {
-          return xaAirLConstVecLoop(cons(cons(args, null), cons(cons(rest, acc), rem)));
-        } else {
-          return null;
-        }
-      } else {
-        return null;
-      }
-    }
-  }
-}
-
-/** Attempt to evaluate a `__xa_vec_lit` element list as a compile-time constant vector, or return nil if dynamic. */
-function xaAirLConstVecElems(xs) {
-  return xaAirLConstVecLoop([cons(xs, null)]);
 }
 
 /** Lower a `quote` datum into an `h.const` immediate or interned module data reference. */
@@ -4461,7 +4541,7 @@ function xaAirLDirectCalleeP(s, env, fnSigs) {
   );
 }
 
-/** Format a compile-time call arity mismatch error matching legacy compiler wording. */
+/** Format a compile-time call arity mismatch error. */
 function xaAirLArityErr(name, lo, hi, argc) {
   return xaAirErr(("Arity mismatch: " + (name + (" expects " + (((lo === hi) ? (numberToString(lo) + ((lo === 1n) ? " argument" : " arguments")) : ((hi < 0n) ? ("at least " + (numberToString(lo) + ((lo === 1n) ? " argument" : " arguments"))) : (numberToString(lo) + (" to " + (numberToString(hi) + " arguments"))))) + (", got " + numberToString(argc)))))));
 }
@@ -4721,7 +4801,7 @@ function xaAirLScanSetqLoop(stk, acc) {
     } else {
       const hn = symbolToString(head(e));
       const args = tail(e);
-      if ((al_equal(hn, "quote") || al_equal(hn, "lambda"))) {
+      if ((al_equal(hn, "quote") || al_equal(hn, "lambda") || al_equal(hn, "__xa_vec_lit"))) {
         return xaAirLScanSetqLoop(rem, acc);
       } else if (al_equal(hn, "__xa_setq")) {
         const nm = ((pairp(args) && symbolp(head(args))) ? symbolToString(head(args)) : null);
@@ -4825,7 +4905,7 @@ function xaAirLCollectMkeysLoop(stk, env, seen, accRev) {
     } else {
       const hn = symbolToString(head(e));
       const args = tail(e);
-      if ((al_equal(hn, "quote") || al_equal(hn, "lambda"))) {
+      if ((al_equal(hn, "quote") || al_equal(hn, "lambda") || al_equal(hn, "__xa_vec_lit"))) {
         return xaAirLCollectMkeysLoop(rem, env, seen, accRev);
       } else if (al_equal(hn, "__xa_setq")) {
         const nm = ((pairp(args) && symbolp(head(args))) ? symbolToString(head(args)) : null);
@@ -4929,7 +5009,7 @@ function xaAirLFreeVarsLoop(stk, env, st, seen, accRev) {
     } else {
       const hn = symbolToString(head(e));
       const args = tail(e);
-      if (al_equal(hn, "quote")) {
+      if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaAirLFreeVarsLoop(rem, env, st, seen, accRev);
       } else if (al_equal(hn, "lambda")) {
         if (((args === null) || (!al_truthy(xaAirProperListP(head(args)))))) {
@@ -5384,7 +5464,7 @@ function xaAirLKnownStructMap(kst, env, acc) {
 
 /**
  * Map `(pname uniq base)` unique (`!T`) parameter entries through the entry environment to ownership entries at arena
- * depth 0 (the legacy `__u:<param>` seeds).
+ * depth 0 (the `__u:<param>` seeds).
  */
 function xaAirLUniqParamMap(kst, env, acc) {
   if ((kst === null)) {
@@ -6471,13 +6551,8 @@ function xaAirLEvalCall(expr, env, inTail, wantMv, kstk, st) {
           return xaAirLReturn([sym("ok"), head(qr)], inTail, wantMv, kstk, tail(qr));
         }
       } else if (al_equal(hn, "__xa_vec_lit")) {
-        const cv = xaAirLConstVecElems(args);
-        if ((!(cv === null))) {
-          const r = xaAirLEmitVecData(tail(cv), st);
-          return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
-        } else {
-          return xaAirLEvalArgs(args, env, sym("prim-h"), ["h.vec.new", inTail, wantMv], kstk, st);
-        }
+        const r = xaAirLEmitVecData(xaAirListToVec(args), st);
+        return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
       } else if (al_equal(hn, "__xa_uniq")) {
         if ((argc < 2n)) {
           return xaAirLCont([sym("err"), "air-lower: malformed __xa_uniq"], kstk, st);
@@ -6908,7 +6983,7 @@ function xaAirLUniqPend(st, v, base) {
 }
 
 /**
- * Track unique ownership through a lexical binding of `nm` to `v`, mirroring the legacy `__u:` entries: binding a
+ * Track unique ownership through a lexical binding of `nm` to `v`, mirroring the `__u:` entries: binding a
  * pending `__xa_uniq` result makes `nm` its owner; any other binding of `nm` to `v` drops a stale ownership.
  */
 function xaAirLUniqBind(st, nm, v) {
@@ -10882,7 +10957,7 @@ function xaAirLCwEvList(e, env, ks, vs, ctx) {
     } else if (al_equal(hn, "quote")) {
       return xaAirLCwRun(ks, cons(((argc === 1n) ? xaAirLCwDatumKind(head(args)) : sym("none")), vs), ctx);
     } else if (al_equal(hn, "__xa_vec_lit")) {
-      return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("popn"), argc, "vec"], ks)), vs, ctx);
+      return xaAirLCwRun(ks, cons("vec", vs), ctx);
     } else if (al_equal(hn, "__xa_uniq")) {
       if ((argc >= 2n)) {
         return xaAirLCwEv(nth(1n, args), env, ks, vs, ctx);
@@ -11991,7 +12066,7 @@ function xaAirLRccUsesOkP(stk, p, rraw, fpar, pm, fnSigs) {
       const hn = xaBiName(hn0);
       const args = tail(e);
       const cls = xaAirLRccF64OpClass(hn, fnSigs);
-      return xaAirLRccUsesOkP((al_equal(hn0, "quote") ? rem : (al_equal(hn0, "if") ? (
+      return xaAirLRccUsesOkP(((al_equal(hn0, "quote") || al_equal(hn0, "__xa_vec_lit")) ? rem : (al_equal(hn0, "if") ? (
         pairp(args)
           ? cons(cons(head(args), sym("none")), xaAirLRccPushNoneCtx(tail(args), tl, rem))
           : rem

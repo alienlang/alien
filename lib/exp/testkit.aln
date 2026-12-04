@@ -316,42 +316,27 @@
   ;; Backend entrypoint selection & compiler invocation
   ;; -------------------------------------------------------------------------
 
-  ;; Map a backend name ("elf", "air", "air-m4a", "air-m4b", "aarch64") and o2-p flag to its compiler entrypoint, or nil.
+  ;; Map a target name ("x86-64" or "aarch64") and o2-p flag to its AIR compiler entrypoint, or nil.
   (def backend-entry (backend o2-p) -> (? str)
     (cond
-      ((equal backend "elf")
-       (if o2-p "xa-compile-to-elf-o2" "xa-compile-to-elf-packed"))
-      ((equal backend "air")
-       (if o2-p "xa-compile-air-to-elf-full" "xa-compile-air-to-elf-packed"))
-      ((equal backend "air-m4a")
-       (if o2-p "xa-compile-air-m4a-elf-full" "xa-compile-air-m4a-elf-packed"))
-      ((equal backend "air-m4b")
-       (if o2-p "xa-compile-air-m4b-elf-full" "xa-compile-air-m4b-elf-packed"))
+      ((equal backend "x86-64")
+       (if o2-p "xa-compile-air-m4b-elf-o2" "xa-compile-air-m4b-elf-packed"))
       ((equal backend "aarch64")
-       (if o2-p "xa-compile-air-a64-to-elf-full" "xa-compile-air-a64-to-elf-packed"))
+       (if o2-p "xa-compile-air-a64-to-elf-o2" "xa-compile-air-a64-to-elf-packed"))
       (t nil)))
 
-  ;; Compile src-path to out-elf with the given compiler binary, backend, and -O2 flag, returning #(rc stdout stderr).
+  ;; Compile src-path to out-elf with the given compiler binary, target, and -O2 flag, returning #(rc stdout stderr).
   (def compile-aln (compiler backend o2-p src-path out-elf) -> CompileRes !exec
     (let ((entry (backend-entry backend o2-p)))
       (cond
         ((null entry)
-         (vec 2 "" (cat "compile-aln: unknown backend: " (if (stringp backend) backend (str backend)))))
+         (vec 2 "" (cat "compile-aln: unknown target: " (if (stringp backend) backend (str backend)))))
         ((or (not (valid-nonempty-str-p compiler))
              (not (valid-nonempty-str-p src-path))
              (not (valid-nonempty-str-p out-elf)))
          (vec 2 "" "compile-aln: invalid path argument"))
         (t
-         (let* ((argv (cond
-                        ((and o2-p (equal backend "air"))
-                         (list compiler "--call" entry "--aln-file-arg" src-path
-                               "--args" "(\"all\" nil t t nil nil)" "--out-elf" out-elf))
-                        ((and o2-p (or (equal backend "air-m4a") (equal backend "air-m4b") (equal backend "aarch64")))
-                         (list compiler "--call" entry "--aln-file-arg" src-path
-                               "--args" "(\"all\" t t t)" "--out-elf" out-elf))
-                        (t
-                         (list compiler "--call" entry "--aln-file-arg" src-path "--out-elf" out-elf))))
-                (ex (sys-exec argv "")))
+         (let ((ex (sys-exec (list compiler "--call" entry "--aln-file-arg" src-path "--out-elf" out-elf) "")))
            (vec (norm-rc (car ex)) (cadr ex) (nth 2 ex)))))))
 
   ;; -------------------------------------------------------------------------

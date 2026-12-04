@@ -8998,20 +8998,21 @@ func xaAirRtCoreListRoutines() any {
 				[]any{
 					[]any{alSym("cur"), alSym("val"), alSym("lst")},
 					[]any{alSym("out"), alSym("val"), alSym("acc")},
-					[]any{
-						alSym("sb"),
-						alSym("i64"),
-						[]any{alSym("if"), []any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2}, 1, 0},
-					},
+					[]any{alSym("sb"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}},
 				},
 				[]any{
 					alSym("if"),
-					[]any{alSym("!="), alSym("sb"), 0},
-					[]any{alSym("call-void"), "rt_sb_charge", 1},
+					[]any{alSym("=="), alSym("sb"), 2},
+					[]any{alSym("call-void"), "rt_sandbox_tick"},
 				},
 				[]any{
 					alSym("while"),
 					[]any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("cur")}, 7}, 1},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("sb"), 2},
+						[]any{alSym("call-void"), "rt_sandbox_tick"},
+					},
 					[]any{
 						alSym("let"),
 						[]any{
@@ -9038,11 +9039,6 @@ func xaAirRtCoreListRoutines() any {
 						},
 						[]any{alSym("set!"), alSym("out"), []any{alSym("call"), "rt_b_cons", alSym("hd"), alSym("out")}},
 						[]any{alSym("set!"), alSym("cur"), alSym("tl")},
-					},
-					[]any{
-						alSym("if"),
-						[]any{alSym("!="), alSym("sb"), 0},
-						[]any{alSym("call-void"), "rt_sb_charge", 1},
 					},
 				},
 				[]any{alSym("ret"), alSym("out")},
@@ -18414,7 +18410,7 @@ func xaAirRtJitSymsDedup(xs any, seen any, acc any) any {
 }
 
 // Emits the x86-64 O(1)-stack return-guard and MV-truncation trampoline (`rt_tail_guard`, `rt_tail_guard_ret`,
-// `rt_tail_guard_chk`) onto an xa-asm accumulator, shared by portable AIR (m4b/m4a) and legacy ELF with zero legacy deps.
+// `rt_tail_guard_chk`) onto an xa-asm accumulator.
 // Entry (via jmp after caller epilogue): rdi..r9 = args 0..5, r10 = clo, r11 = target code addr,
 // rax = guard code (0 = MV truncation only, 1..21 = primitive type guard + MV truncation).
 // Pushes at most one 0-GC-slot frame ([rbp-8] = 0, [rbp-16] = 45-bit exact-order guard state):

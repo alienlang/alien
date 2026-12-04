@@ -519,20 +519,101 @@
   (let ((dr (xa-air-l-intern-data "f64_" "f64" (cat "F:" (f64->str f)) f st)))
     (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-data (car dr))) (cdr dr))))
 
+;; True when element x is a list headed by the reader's `__xa_vec_lit` vector-literal marker.
+(def xa-air-l-vec-lit-head-p (x) -> bool
+  (and (pairp x) (symbolp (car x)) (xa-air-l-sym-eq (car x) "__xa_vec_lit")))
+
+;; Push every car of list spine x, then a non-nil improper tail, onto the element worklist.
+(def xa-air-l-ml-spine-push (x work)
+  (cond
+    ((pairp x) (xa-air-l-ml-spine-push (cdr x) (cons (car x) work)))
+    ((null x) work)
+    (t (cons x work))))
+
+;; Push the elements of vector v from index i onto acc (the result is the element list reversed).
+(def xa-air-l-ml-vec-rev (v (i i64) acc)
+  (if (fx>= i (vec-len v)) acc (xa-air-l-ml-vec-rev v (fx+ i 1) (cons (vec-ref v i) acc))))
+
+;; Scan a worklist of element-position values for a `(__xa_vec_lit ...)` form inside pairs or vectors.
+(def xa-air-l-has-vec-lit-loop (work) -> bool
+  (if (null work)
+    nil
+    (let ((x (car work)))
+      (cond
+        ((xa-air-l-vec-lit-head-p x) t)
+        ((pairp x) (xa-air-l-has-vec-lit-loop (xa-air-l-ml-spine-push x (cdr work))))
+        ((vecp x) (xa-air-l-has-vec-lit-loop (xa-air-l-ml-vec-rev x 0 (cdr work))))
+        (t (xa-air-l-has-vec-lit-loop (cdr work)))))))
+
+;; Turn reversed elements into `(v e)` conversion items in source order ahead of work.
+(def xa-air-l-ml-push-rev (rev work)
+  (if (null rev) work (xa-air-l-ml-push-rev (cdr rev) (cons (list 'v (car rev)) work))))
+
+;; Pop n converted values from vals onto acc (restoring source order); returns (acc . remaining-vals).
+(def xa-air-l-ml-pop ((n i64) vals acc)
+  (if (fx<= n 0) (cons acc vals) (xa-air-l-ml-pop (fx- n 1) (cdr vals) (cons (car vals) acc))))
+
+;; Walk list spine x collecting its cars reversed and their count; returns (rev-cars n tail).
+(def xa-air-l-ml-spine (x rev (n i64))
+  (if (pairp x) (xa-air-l-ml-spine (cdr x) (cons (car x) rev) (fx+ n 1)) (list rev n x)))
+
+;; Iterative post-order rebuild: `(v x)` converts an element, `(w n)` pops n values into a vector and
+;; `(l n tail?)` pops n cars (after the converted improper tail when tail? is set) into a list.
+(def xa-air-l-ml-loop (work vals)
+  (if (null work)
+    (car vals)
+    (let* ((it (car work))
+           (rest (cdr work))
+           (tag (car it)))
+      (cond
+        ((eq tag 'v)
+         (let ((x (nth 1 it)))
+           (cond
+             ((and (xa-air-l-vec-lit-head-p x) (xa-air-proper-list-p x))
+              (xa-air-l-ml-loop (xa-air-l-ml-push-rev (reverse (cdr x)) (cons (list 'w (xa-list-len (cdr x))) rest)) vals))
+             ((pairp x)
+              (let* ((sp (xa-air-l-ml-spine x nil 0))
+                     (tl (nth 2 sp))
+                     (has-tl (not (null tl)))
+                     (rev (if has-tl (cons tl (car sp)) (car sp))))
+                (xa-air-l-ml-loop (xa-air-l-ml-push-rev rev (cons (list 'l (nth 1 sp) has-tl) rest)) vals)))
+             ((vecp x)
+              (xa-air-l-ml-loop (xa-air-l-ml-push-rev (xa-air-l-ml-vec-rev x 0 nil) (cons (list 'w (vec-len x)) rest)) vals))
+             (t (xa-air-l-ml-loop rest (cons x vals))))))
+        ((eq tag 'w)
+         (let ((pr (xa-air-l-ml-pop (nth 1 it) vals nil)))
+           (xa-air-l-ml-loop rest (cons (xa-air-list-to-vec (car pr)) (cdr pr)))))
+        (t
+         (let* ((has-tl (nth 2 it))
+                (tl (if has-tl (car vals) nil))
+                (vals1 (if has-tl (cdr vals) vals))
+                (pr (xa-air-l-ml-pop (nth 1 it) vals1 tl)))
+           (xa-air-l-ml-loop rest (cons (car pr) (cdr pr)))))))))
+
+;; Materialize every nested `(__xa_vec_lit ...)` form of quoted or vector literal data into a real vector (improper
+;; pairs preserved) so module data, `--emit-air` text and alien-air-eval agree with native code; marker-free data is
+;; returned unchanged.
+(def xa-air-l-materialize-vec-lits (x)
+  (if (xa-air-l-has-vec-lit-loop (list x))
+    (xa-air-l-ml-loop (list (list 'v x)) nil)
+    x))
+
 ;; Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
 ;; formatting on giant literal tables) and emit an `h.const` referencing its label.
-(def xa-air-l-emit-pair-data (p st)
-  (let ((dr (if (xa-air-l-small-sexp-p p nil 128)
-              (xa-air-l-intern-data "pair_" "pair" (cat "P:" (xa-std-format-sexp p)) p st)
-              (xa-air-l-alloc-data "pair_" "pair" p st))))
+(def xa-air-l-emit-pair-data (p0 st)
+  (let* ((p (xa-air-l-materialize-vec-lits p0))
+         (dr (if (xa-air-l-small-sexp-p p nil 128)
+               (xa-air-l-intern-data "pair_" "pair" (cat "P:" (xa-std-format-sexp p)) p st)
+               (xa-air-l-alloc-data "pair_" "pair" p st))))
     (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-data (car dr))) (cdr dr))))
 
 ;; Intern a constant vector literal in module data (deduplicating compact vectors) and emit an `h.const`
 ;; referencing its label.
-(def xa-air-l-emit-vec-data (v st)
-  (let ((dr (if (xa-air-l-small-sexp-p v nil 128)
-              (xa-air-l-intern-data "vec_" "vec" (cat "V:" (xa-std-format-sexp v)) v st)
-              (xa-air-l-alloc-data "vec_" "vec" v st))))
+(def xa-air-l-emit-vec-data (v0 st)
+  (let* ((v (xa-air-l-materialize-vec-lits v0))
+         (dr (if (xa-air-l-small-sexp-p v nil 128)
+               (xa-air-l-intern-data "vec_" "vec" (cat "V:" (xa-std-format-sexp v)) v st)
+               (xa-air-l-alloc-data "vec_" "vec" v st))))
     (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-data (car dr))) (cdr dr))))
 
 ;; Emit an `h.const` producing an immediate symbol value.
@@ -964,10 +1045,10 @@
          (let ((hn (symbol-to-string (car e)))
                (args (cdr e)))
            (cond
-             ((or (equal hn "quote") (equal hn "lambda"))
+             ((or (equal hn "quote") (equal hn "lambda") (equal hn "__xa_vec_lit"))
               (let ((nc (if (and (eq mode 'tail) (fx< max-cnt 1)) 1 max-cnt)))
                 (xa-air-l-infer-retcnt-loop rem fn-ret-map has-mv nc)))
-             ((or (equal hn "__xa_vec_lit") (equal hn "__xa_while")
+             ((or (equal hn "__xa_while")
                   (equal hn "__xa_raw_f64_struct") (equal hn "__xa_raw_f64_ref")
                   (equal hn "__xa_raw_i64_struct") (equal hn "__xa_raw_i64_ref")
                   (equal hn "__xa_plain_vec_p") (equal hn "__xa_raw_f64_struct_p")
@@ -1175,9 +1256,9 @@
          (let ((hn (symbol-to-string (car e)))
                (args (cdr e)))
            (cond
-             ((or (equal hn "quote") (equal hn "lambda"))
+             ((or (equal hn "quote") (equal hn "lambda") (equal hn "__xa_vec_lit"))
               (xa-air-l-expr-can-mv-loop rem mv-set fn-ret-map))
-             ((or (equal hn "__xa_vec_lit") (equal hn "__xa_while")
+             ((or (equal hn "__xa_while")
                   (equal hn "__xa_raw_f64_struct") (equal hn "__xa_raw_f64_ref")
                   (equal hn "__xa_raw_i64_struct") (equal hn "__xa_raw_i64_ref")
                   (equal hn "__xa_plain_vec_p") (equal hn "__xa_raw_f64_struct_p")
@@ -1556,41 +1637,6 @@
            (xa-air-err (cat "air-lower: special form not allowed as ->> step: " (symbol-to-string (car s))))
            (xa-air-l-validate-thread-steps (cdr steps))))
         (t (xa-air-err "air-lower: invalid ->> step"))))))
-
-;; Iteratively fold nested `__xa_vec_lit` and quoted constants into a compile-time vector when all
-;; elements are constant.
-(def xa-air-l-const-vec-loop (stk)
-  (if (null stk)
-    nil
-    (let* ((fr (car stk))
-           (rem (cdr stk))
-           (todo (car fr))
-           (acc (cdr fr)))
-      (if (null todo)
-        (let ((v (xa-air-list-to-vec (reverse acc))))
-          (if (null rem)
-            (cons t v)
-            (let ((pfr (car rem)))
-              (xa-air-l-const-vec-loop (cons (cons (car pfr) (cons v (cdr pfr))) (cdr rem))))))
-        (let ((e (car todo))
-              (rest (cdr todo)))
-          (cond
-            ((or (null e) (eq e t) (numberp e) (f64p e) (stringp e) (vecp e))
-             (xa-air-l-const-vec-loop (cons (cons rest (cons e acc)) rem)))
-            ((and (pairp e) (xa-air-proper-list-p e) (symbolp (car e)))
-             (let ((hn (symbol-to-string (car e)))
-                   (args (cdr e)))
-               (cond
-                 ((and (equal hn "quote") (fx= (xa-list-len args) 1))
-                  (xa-air-l-const-vec-loop (cons (cons rest (cons (car args) acc)) rem)))
-                 ((equal hn "__xa_vec_lit")
-                  (xa-air-l-const-vec-loop (cons (cons args nil) (cons (cons rest acc) rem))))
-                 (t nil))))
-            (t nil)))))))
-
-;; Attempt to evaluate a `__xa_vec_lit` element list as a compile-time constant vector, or return nil if dynamic.
-(def xa-air-l-const-vec-elems (xs)
-  (xa-air-l-const-vec-loop (list (cons xs nil))))
 
 ;; Lower a `quote` datum into an `h.const` immediate or interned module data reference.
 (def xa-air-l-quote-eval (qval st)
@@ -2944,7 +2990,7 @@
       (and (pairp s) (xa-air-proper-list-p s) (xa-air-l-sym-eq (car s) "lambda")
            (pairp (cdr s)) (xa-air-l-kw-free-p "lambda" env fn-sigs))))
 
-;; Format a compile-time call arity mismatch error matching legacy compiler wording.
+;; Format a compile-time call arity mismatch error.
 (def xa-air-l-arity-err (name lo hi argc)
   (xa-air-err
     (cat "Arity mismatch: "
@@ -3039,7 +3085,7 @@
          (t
           (xa-air-ok (list 'prim-call-rt (list rtn cap in-tail want-mv)))))))
     (t
-     ;; legacy text for a name that is neither a user function nor a builtin; known builtins AIR cannot lower keep the AIR text
+     ;; the unknown-function text for a name that is neither a user function nor a builtin; known builtins AIR cannot lower keep the AIR text
      (if (null (xa-builtin-info fn-name))
        (xa-air-err (cat "Unbound variable: " fn-name))
        (xa-air-err (cat "air-lower: unknown function " fn-name))))))
@@ -3148,7 +3194,7 @@
          (let ((hn (symbol-to-string (car e)))
                (args (cdr e)))
            (cond
-             ((or (equal hn "quote") (equal hn "lambda"))
+             ((or (equal hn "quote") (equal hn "lambda") (equal hn "__xa_vec_lit"))
               (xa-air-l-scan-setq-loop rem acc))
              ((equal hn "__xa_setq")
               (let* ((nm (if (and (pairp args) (symbolp (car args))) (symbol-to-string (car args)) nil))
@@ -3225,7 +3271,7 @@
          (let ((hn (symbol-to-string (car e)))
                (args (cdr e)))
            (cond
-             ((or (equal hn "quote") (equal hn "lambda"))
+             ((or (equal hn "quote") (equal hn "lambda") (equal hn "__xa_vec_lit"))
               (xa-air-l-collect-mkeys-loop rem env seen acc-rev))
              ((equal hn "__xa_setq")
               (let* ((nm (if (and (pairp args) (symbolp (car args))) (symbol-to-string (car args)) nil))
@@ -3318,7 +3364,7 @@
          (let ((hn (symbol-to-string (car e)))
                (args (cdr e)))
            (cond
-             ((equal hn "quote")
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
               (xa-air-l-free-vars-loop rem env st seen acc-rev))
              ((equal hn "lambda")
               (if (or (null args) (not (xa-air-proper-list-p (car args))))
@@ -3560,7 +3606,7 @@
                   (xa-air-mk-term "jump" (list (list 'blk-ref (car bd) (list (list 'var (car rfr))))) nil nil)
                   (cdr rfr)))
            ;; not a fixnum: a bignum goes through rt_val_to_raw_i64 (64-bit range check), anything else is the typed-i64
-           ;; guard failure ("Type error: expected i64, got <type>") like the legacy struct constructors
+           ;; guard failure ("Type error: expected i64, got <type>") like the other struct constructors
            (st4 (xa-air-l-open-blk (car bs) nil (list "cold") st3))
            (is6 (xa-air-l-emit1 "ib6" "b1" "l.eq" (list (list 'var (car tgr)) (list 'imm-i 6)) st4))
            (st4a (xa-air-l-close-blk
@@ -3650,7 +3696,7 @@
           acc)))))
 
 ;; Map `(pname uniq base)` unique (`!T`) parameter entries through the entry environment to ownership entries at arena
-;; depth 0 (the legacy `__u:<param>` seeds).
+;; depth 0 (the `__u:<param>` seeds).
 (def xa-air-l-uniq-param-map (kst env acc)
   (if (null kst)
     acc
@@ -4498,11 +4544,8 @@
                (let ((qr (xa-air-l-quote-eval (car args) st)))
                  (xa-air-l-return (list 'ok (car qr)) in-tail want-mv kstk (cdr qr)))))
             ((equal hn "__xa_vec_lit")
-             (let ((cv (xa-air-l-const-vec-elems args)))
-               (if (not (null cv))
-                 (let ((r (xa-air-l-emit-vec-data (cdr cv) st)))
-                   (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r)))
-                 (xa-air-l-eval-args args env 'prim-h (list "h.vec.new" in-tail want-mv) kstk st))))
+             (let ((r (xa-air-l-emit-vec-data (xa-air-list-to-vec args) st)))
+               (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
             ((equal hn "__xa_uniq")
              (cond
                ((fx< argc 2) (xa-air-l-cont (list 'err "air-lower: malformed __xa_uniq") kstk st))
@@ -4809,7 +4852,7 @@
                       (let* ((a0 (car args))
                              (r (xa-air-l-emit-f64 (if (f64p a0) a0 (f64 a0)) st)))
                         (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
-                     ;; Legacy contract: a literal shift count is reduced mod 64 at compile time (bignum literals included).
+                     ;; Contract: a literal shift count is reduced mod 64 at compile time (bignum literals included).
                      ((and (eq tag 'prim-h)
                            (or (equal (nth 0 data) "h.fx.shl") (equal (nth 0 data) "h.fx.shr"))
                            (fx= argc 2)
@@ -4874,7 +4917,7 @@
   (let ((pm (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 4)))
     (xa-air-l-st-set-fbip-at st 4 (xa-sb-put v (cons base (xa-air-l-st-adepth st)) (if (null pm) (map) pm)))))
 
-;; Track unique ownership through a lexical binding of `nm` to `v`, mirroring the legacy `__u:` entries: binding a
+;; Track unique ownership through a lexical binding of `nm` to `v`, mirroring the `__u:` entries: binding a
 ;; pending `__xa_uniq` result makes `nm` its owner; any other binding of `nm` to `v` drops a stale ownership.
 (def xa-air-l-uniq-bind (st nm v)
   (let* ((fb (xa-air-l-st-fbip st))
@@ -7793,7 +7836,7 @@
         ((equal hn "quote")
          (xa-air-l-cw-run ks (cons (if (fx= argc 1) (xa-air-l-cw-datum-kind (car args)) 'none) vs) ctx))
         ((equal hn "__xa_vec_lit")
-         (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc "vec") ks)) vs ctx))
+         (xa-air-l-cw-run ks (cons "vec" vs) ctx))
         ((equal hn "__xa_uniq")
          (if (fx>= argc 2)
            (xa-air-l-cw-ev (nth 1 args) env ks vs ctx)
@@ -8515,7 +8558,7 @@
                 (cls (xa-air-l-rcc-f64-op-class hn fn-sigs)))
            (xa-air-l-rcc-uses-ok-p
              (cond
-               ((equal hn0 "quote") rem)
+               ((or (equal hn0 "quote") (equal hn0 "__xa_vec_lit")) rem)
                ((equal hn0 "if")
                 (if (pairp args)
                   (cons (cons (car args) 'none) (xa-air-l-rcc-push-none-ctx (cdr args) tl rem))

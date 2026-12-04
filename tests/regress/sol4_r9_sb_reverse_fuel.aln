@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Sol-4 R9: a sandboxed reverse / FBIP reverse must charge one fuel unit per step (n + 1 for n cells) in the portable
 ;; AIR runtime (m4b/a64), as the native rt_rev_slow does; it charged nothing, so an O(n) walk cost O(1) fuel.
 

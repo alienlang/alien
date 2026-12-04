@@ -1529,12 +1529,14 @@
              (cons "#(" out))))
         ((pairp item)
          (let ((col (xaire-collect-pair item nil)))
-           (xaire-fmt-loop
-             (xaire-push-sep-items (reverse (car col))
-               (if (null (cdr col))
-                 (cons (cons 0 ")") rem)
-                 (cons (cons 0 " . ") (cons (cons 1 (cdr col)) (cons (cons 0 ")") rem)))))
-             (cons "(" out))))
+           (if (and (null (cdr col)) (xaire-quote-form-rev-p (car col)))
+             (xaire-fmt-loop (cons (cons 1 (car (car col))) rem) (cons "'" out))
+             (xaire-fmt-loop
+               (xaire-push-sep-items (reverse (car col))
+                 (if (null (cdr col))
+                   (cons (cons 0 ")") rem)
+                   (cons (cons 0 " . ") (cons (cons 1 (cdr col)) (cons (cons 0 ")") rem)))))
+               (cons "(" out)))))
         ((vecp item)
          (let ((es (xaire-vec-to-list item)))
            (xaire-fmt-loop
@@ -1552,6 +1554,10 @@
          (xaire-fmt-loop rem (cons (xaire-fmt-f64 item) out)))
         (t
          (xaire-fmt-loop rem (cons (format-sexp item) out)))))))
+
+;; True when reversed proper-list elements spell `(quote x)`, which the native printer abbreviates as `'x`.
+(def xaire-quote-form-rev-p ((ritems xaae-any-list)) -> bool
+  (and (pairp ritems) (pairp (cdr ritems)) (null (cdr (cdr ritems))) (eq (car (cdr ritems)) 'quote)))
 
 ;; Walks a cons spine (unwrapping arena objects) to separate list elements from any non-nil dotted tail.
 (def xaire-collect-pair ((p any) (acc xaae-any-list)) -> (pair xaae-any-list any)

@@ -3218,7 +3218,7 @@
               (set! steps (+ steps 1)))))
         (ret printed)))
 
-    ;; Terminate an uncaught-error line: runtime messages already end in "\n" (legacy table), user errors do not
+    ;; Terminate an uncaught-error line: runtime messages already end in "\n", user errors do not
     (routine "rt_fatal_nl" ((msg val)) -> ()
       (attrs noguard)
       (let* ((obj i64 (- (val->i64 msg) 2))
@@ -3236,7 +3236,7 @@
       (sys-void exit_group 1)
       (ret))
 
-    ;; Runtime diagnostic names match the legacy rt_ef_type classifier.
+    ;; Runtime diagnostic names of the rt_ef_type classifier.
     (routine "rt_type_name" ((v val)) -> (val)
       (attrs noguard)
       (let* ((word i64 (val->i64 v))
@@ -3335,7 +3335,7 @@
       (attrs noguard noreturn)
       (tailcall "rt_fatal_str" (data "rt_d_msg_i64raw_ovf")))
 
-    ;; Typed-i64 guard failure (trap kind "i64"; value in the first argument): the legacy runtime's
+    ;; Typed-i64 guard failure (trap kind "i64"; value in the first argument): the
     ;; "Type error: expected i64, got <type>" / "i64 overflow: ... 61-bit ..." text. Static messages only: this routine is
     ;; reached by a plain jump from an AIR frame, so it must not allocate.
     (routine "rt_err_i64_msg" ((w i64)) -> (val)
@@ -3416,7 +3416,7 @@
         (if (!= (sar s 3) x) (progn (call-void "rt_err_i64raw_ovf") (ret (nil))))
         (ret (i64->val s))))
 
-    ;; Raise "<pfx><type of word w>\n" (legacy rt_err_expects)
+    ;; Raise "<pfx><type of word w>\n"
     (routine "rt_err_expects" ((pfx val) (w i64)) -> ()
       (attrs noreturn)
       (let* ((ty val (call "rt_type_name" (i64->val w)))
@@ -3459,7 +3459,7 @@
                   (memcpy (i64->ptr (+ (- (val->i64 nm) 2) 16)) (i64->ptr name) n)))))
           (ret nm))))
 
-    ;; Closure arity mismatch (legacy rt_err_arity_clo): "Arity mismatch: <name> expects N argument(s), got M\n".
+    ;; Closure arity mismatch: "Arity mismatch: <name> expects N argument(s), got M\n".
     (routine "rt_err_arity_clo" ((clo val) (got i64)) -> ()
       (attrs noreturn)
       (let* ((w i64 (val->i64 clo))
@@ -4052,7 +4052,7 @@
             (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16))))
           (ret (fix-word (shl cnt 3))))))
 
-    ;; Sandbox mode 2 list walk of rt_b_length: charges 1 fuel unit per 64 nodes (like the legacy runtime), so a long
+    ;; Sandbox mode 2 list walk of rt_b_length: charges 1 fuel unit per 64 nodes, so a long
     ;; walk cannot outrun the fuel limit.
     (routine "rt_length_slow" ((v val)) -> (val)
       (attrs noguard)
@@ -4123,19 +4123,19 @@
       (tailcall "rt_reverse_onto" lst (nil)))
 
     ;; Conses the elements of lst onto acc in reverse order through rt_b_cons (collecting as needed, both kept rooted):
-    ;; the sandbox mode 2 reverse, and the rest of an rt_b_reverse whose inline nursery bumps ran out of room. Sandbox
-    ;; mode 2 charges one fuel unit per step like the legacy rt_rev_slow (n + 1 for an n-cell list).
+    ;; the sandbox mode 2 reverse, and the rest of an rt_b_reverse whose inline nursery bumps ran out of room.
+    ;; Sandbox mode 2 ticks one fuel unit per visited cell plus the terminating step.
     (routine "rt_reverse_onto" ((lst val) (acc val)) -> (val)
       (let ((cur val lst)
             (out val acc)
-            (sb i64 (if (== (tc-load sandbox) 2) 1 0)))
-        (if (!= sb 0) (call-void "rt_sb_charge" 1))
+            (sb i64 (tc-load sandbox)))
+        (if (== sb 2) (call-void "rt_sandbox_tick"))
         (while (== (and (val->i64 cur) 7) 1)
+          (if (== sb 2) (call-void "rt_sandbox_tick"))
           (let ((hd val (load val (i64->ptr (- (val->i64 cur) 1)) 8))
                 (tl val (load val (i64->ptr (- (val->i64 cur) 1)) 16)))
             (set! out (call "rt_b_cons" hd out))
-            (set! cur tl))
-          (if (!= sb 0) (call-void "rt_sb_charge" 1)))
+            (set! cur tl)))
         (ret out)))
 
     ;; Frameless single-pass reverse of the proper prefix, bump-allocating consecutive fresh cells in the nursery so each
@@ -4256,7 +4256,7 @@
         (let ((head val (nil))
               (tail val (nil))
               (i i64 0))
-          ;; Legacy long apply processes nonfinal append arguments right to left.
+          ;; Long apply processes nonfinal append arguments right to left.
           (if (!= (val->i64 args) 7)
             (let ((j i64 (- lim 1)))
               (while (>= j 0)
@@ -4896,7 +4896,7 @@
         (while (< i argc)
           (let* ((s val (call "rt_variadic_arg" args av i))
                  (ws i64 (val->i64 s)))
-            ;; Legacy/alien-eval wording: only a > 1030-argument (long apply) call names the offending type.
+            ;; alien-eval wording: only a > 1030-argument (long apply) call names the offending type.
             (if (!= (and ws 7) 2)
               (progn
                 (if (> argc 1030)
@@ -6739,7 +6739,7 @@
         (xa-air-rt-jit-syms-dedup (cdr xs) seen acc)))))
 
 ;; Emits the x86-64 O(1)-stack return-guard and MV-truncation trampoline (`rt_tail_guard`, `rt_tail_guard_ret`,
-;; `rt_tail_guard_chk`) onto an xa-asm accumulator, shared by portable AIR (m4b/m4a) and legacy ELF with zero legacy deps.
+;; `rt_tail_guard_chk`) onto an xa-asm accumulator.
 ;; Entry (via jmp after caller epilogue): rdi..r9 = args 0..5, r10 = clo, r11 = target code addr,
 ;; rax = guard code (0 = MV truncation only, 1..21 = primitive type guard + MV truncation).
 ;; Pushes at most one 0-GC-slot frame ([rbp-8] = 0, [rbp-16] = 45-bit exact-order guard state):

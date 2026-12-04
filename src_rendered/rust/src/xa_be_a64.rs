@@ -6831,7 +6831,7 @@ pub fn xa_be_a64_par_merge_packed(code_chunks: Val, data_forms: Val, bss_size: V
 }
 
 /// Single-segment compatibility wrapper (for origin/arm64-style form lists)
-/// Translate legacy/origin-style AArch64 mnemonic aliases (`label`, `adr`, `ldr`, `add`, etc.) to internal IR forms.
+/// Translate raw AArch64 mnemonic aliases (`label`, `adr`, `ldr`, `add`, etc.) to internal IR forms.
 pub fn xa_be_a64_norm_raw_form(f: Val) -> Val {
     let op = head(f);
     let __xar_case_k = op;
@@ -6874,7 +6874,7 @@ pub fn xa_be_a64_norm_raw_form(f: Val) -> Val {
     }
 }
 
-/// Normalize a list of legacy raw AArch64 assembly forms.
+/// Normalize a list of raw AArch64 assembly forms.
 pub fn xa_be_a64_norm_raw_forms(fs: Val, acc: Val) -> Val {
     if fs.is_none() {
         reverse(acc)
@@ -6907,7 +6907,7 @@ pub fn xa_be_a64_emit_raw_elf_nfs(nfs: Val) -> Val {
 
 /// Test support for tests/run_air_m5a_selftest.aln: compile the privileged `(air-module ...)` form that heads `forms`
 /// (full RA, or the fast RA after a leading `(fast-ra)` form) and emit a raw ELF of the remaining raw driver forms
-/// (which define `_start`) followed by the compiled code, which skips the legacy raw-form normalization (its
+/// (which define `_start`) followed by the compiled code, which skips the raw-form normalization (its
 /// `movz`/`movk` operands are already internal). Raises on a parse or compile error.
 pub fn xa_be_a64_emit_air_raw_elf(forms: Val) -> Val {
     let fast_p = (head(forms) == vec![sym("fast-ra")]);

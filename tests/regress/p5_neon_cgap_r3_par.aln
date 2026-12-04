@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Regression suite for Neon CGap-R3 multicore symbol freezing, leaf interning, and 5-class transfer block pool.
 
 ;; Build a cons list of n integers to exercise transfer buffers across 64 KiB / 256 KiB / 1 MiB pool classes.

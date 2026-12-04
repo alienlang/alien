@@ -3,7 +3,7 @@
 ;;;   1. Backend x86-64 codegen unit self-test (xa-be-x64-selftest).
 ;;;   2. CLI --emit-air & --emit-air-l: emit, parse, verify (xa-air-verify-str),
 ;;;      and evaluate identically in alien-air-eval vs native ELF.
-;;;   3. 26-case Differential Suite (--backend elf vs --backend air):
+;;;   3. 26-case Differential Suite (-O1 vs -O2):
 ;;;      exact stdout + exit-code parity across fixnum/BigInt, GC stress (--gc-size 65536),
 ;;;      vecs/strs/maps, deep self/mutual/closure TCO, 10-arg calls/tailcalls,
 ;;;      2/4/6-value MV, with-arena + GC, local/cross-fn/arena/indirect catch-return,
@@ -39,9 +39,9 @@
 (def selftest-ok-out-p (out)
   (or (equal out "t") (s/starts-with out "(t ")))
 
-;; Build an alien CLI compile argv list for backend, optional extra flags, input file, and output binary.
-(def alien-compile-argv (alien comp backend comp-flags src-path out-elf)
-  (append (list alien "--compiler" comp "--backend" backend)
+;; Build an alien CLI compile argv list for an optimization level (-O1/-O2), extra flags, input file, and output binary.
+(def alien-compile-argv (alien comp opt comp-flags src-path out-elf)
+  (append (list alien "--compiler" comp opt)
           (append comp-flags (list "--file" src-path "--out-elf" out-elf))))
 
 ;; Build a compiled-binary invocation argv list with --call and optional --args / --gc-size flags.
@@ -54,40 +54,40 @@
       (append a1 (list "--gc-size" run-gc))
       a1)))
 
-;; Compile src with both --backend elf and --backend air, asserting identical exit codes and exact stdout bytes.
+;; Compile src at -O1 and -O2, asserting identical exit codes and exact stdout bytes.
 (def diff-air (w comp alien name src call-fn args-sexp run-gc comp-flags) (!io !fs !exec)
   (let* ((aln (sh/path-join w (cat name ".aln")))
-         (elf-bin (sh/path-join w (cat name ".elf")))
-         (air-bin (sh/path-join w (cat name ".air.elf")))
+         (o1-bin (sh/path-join w (cat name ".o1")))
+         (o2-bin (sh/path-join w (cat name ".o2")))
          (_w (write-file aln (cat src "\n")))
-         (c-elf (sh/exec-cmd (alien-compile-argv alien comp "elf" comp-flags aln elf-bin) "")))
-    (if (not (fx= (at c-elf 0) 0))
+         (c-o1 (sh/exec-cmd (alien-compile-argv alien comp "-O1" comp-flags aln o1-bin) "")))
+    (if (not (fx= (at c-o1 0) 0))
       (progn
-        (print (cat "FAIL: " name " elf compile (rc=" (str (at c-elf 0)) "): "
-                    (s/rstrip-nl (cat (at c-elf 1) (at c-elf 2)))))
+        (print (cat "FAIL: " name " -O1 compile (rc=" (str (at c-o1 0)) "): "
+                    (s/rstrip-nl (cat (at c-o1 1) (at c-o1 2)))))
         nil)
-      (let ((c-air (sh/exec-cmd (alien-compile-argv alien comp "air" comp-flags aln air-bin) "")))
-        (if (not (fx= (at c-air 0) 0))
+      (let ((c-o2 (sh/exec-cmd (alien-compile-argv alien comp "-O2" comp-flags aln o2-bin) "")))
+        (if (not (fx= (at c-o2 0) 0))
           (progn
-            (print (cat "FAIL: " name " air compile (rc=" (str (at c-air 0)) "): "
-                        (s/rstrip-nl (cat (at c-air 1) (at c-air 2)))))
+            (print (cat "FAIL: " name " -O2 compile (rc=" (str (at c-o2 0)) "): "
+                        (s/rstrip-nl (cat (at c-o2 1) (at c-o2 2)))))
             nil)
-          (let* ((r-elf (sh/exec-cmd (bin-run-argv elf-bin call-fn args-sexp run-gc) ""))
-                 (r-air (sh/exec-cmd (bin-run-argv air-bin call-fn args-sexp run-gc) ""))
-                 (elf-rc (at r-elf 0))
-                 (air-rc (at r-air 0))
-                 (elf-out (at r-elf 1))
-                 (air-out (at r-air 1)))
+          (let* ((r-o1 (sh/exec-cmd (bin-run-argv o1-bin call-fn args-sexp run-gc) ""))
+                 (r-o2 (sh/exec-cmd (bin-run-argv o2-bin call-fn args-sexp run-gc) ""))
+                 (o1-rc (at r-o1 0))
+                 (o2-rc (at r-o2 0))
+                 (o1-out (at r-o1 1))
+                 (o2-out (at r-o2 1)))
             (cond
-              ((not (fx= elf-rc air-rc))
-               (print (cat "FAIL: " name " exit code mismatch (elf=" (str elf-rc) " air=" (str air-rc) ")"))
-               (print (cat "  elf err: " (s/rstrip-nl (at r-elf 2))))
-               (print (cat "  air err: " (s/rstrip-nl (at r-air 2))))
+              ((not (fx= o1-rc o2-rc))
+               (print (cat "FAIL: " name " exit code mismatch (o1=" (str o1-rc) " o2=" (str o2-rc) ")"))
+               (print (cat "  -O1 err: " (s/rstrip-nl (at r-o1 2))))
+               (print (cat "  -O2 err: " (s/rstrip-nl (at r-o2 2))))
                nil)
-              ((not (equal elf-out air-out))
+              ((not (equal o1-out o2-out))
                (print (cat "FAIL: " name " stdout mismatch:"))
-               (print (cat "  elf: " (s/rstrip-nl elf-out)))
-               (print (cat "  air: " (s/rstrip-nl air-out)))
+               (print (cat "  -O1: " (s/rstrip-nl o1-out)))
+               (print (cat "  -O2: " (s/rstrip-nl o2-out)))
                nil)
               (t t))))))))
 
@@ -208,8 +208,8 @@
             (print (cat "FAIL: --emit-air-l verification failed: " vl-out))
             nil)
            (t
-            (let ((cn (sh/exec-cmd (alien-compile-argv alien comp "elf" nil src-path nat-bin) ""))
-                  (ca (sh/exec-cmd (alien-compile-argv alien comp "air" nil src-path air-bin) "")))
+            (let ((cn (sh/exec-cmd (alien-compile-argv alien comp "-O1" nil src-path nat-bin) ""))
+                  (ca (sh/exec-cmd (alien-compile-argv alien comp "-O2" nil src-path air-bin) "")))
               (if (or (not (fx= (at cn 0) 0)) (not (fx= (at ca 0) 0)))
                 (progn
                   (print "FAIL: emit_test compile failed")
@@ -585,16 +585,16 @@
         "\n")
       "run" "" "" (list "--check-contracts"))))
 
-;; Verify Test 16: --caps "" rejects !io print at compile time on both elf and air backends.
+;; Verify Test 16: --caps "" rejects !io print at compile time at both -O1 and -O2.
 (def check-caps-enforcement (w comp alien) (!io !fs !exec)
   (let* ((src-path (sh/path-join w "caps_fail.aln"))
          (_w (write-file src-path "(def run () !io (progn (print \"nope\") 1))\n"))
          (r-elf (sh/exec-cmd
-                  (list alien "--compiler" comp "--backend" "elf" "--caps" ""
+                  (list alien "--compiler" comp "-O1" "--caps" ""
                         "--file" src-path "--out-elf" (sh/path-join w "cap_elf.bin"))
                   ""))
          (r-air (sh/exec-cmd
-                  (list alien "--compiler" comp "--backend" "air" "--caps" ""
+                  (list alien "--compiler" comp "-O2" "--caps" ""
                         "--file" src-path "--out-elf" (sh/path-join w "cap_air.bin"))
                   ""))
          (elf-rc (at r-elf 0))
@@ -621,8 +621,8 @@
          (air-bin (sh/path-join w "trace_air.elf"))
          (_w (write-file src-path
                "(def add2 ((x i64) (y i64)) -> i64 (fx+ x y))\n(def run () (add2 20 22))\n"))
-         (ce (sh/exec-cmd (alien-compile-argv alien comp "elf" (list "--trace" "add2") src-path elf-bin) ""))
-         (ca (sh/exec-cmd (alien-compile-argv alien comp "air" (list "--trace" "add2") src-path air-bin) "")))
+         (ce (sh/exec-cmd (alien-compile-argv alien comp "-O1" (list "--trace" "add2") src-path elf-bin) ""))
+         (ca (sh/exec-cmd (alien-compile-argv alien comp "-O2" (list "--trace" "add2") src-path air-bin) "")))
     (if (or (not (fx= (at ce 0) 0)) (not (fx= (at ca 0) 0)))
       (progn
         (print "FAIL: trace_parity compile failed")
@@ -644,15 +644,15 @@
            nil)
           (t t))))))
 
-;; Verify one (backend, opt) cell of the trace_mv multiple-value preservation matrix under GC64K.
-(def check-trace-mv-one (w comp alien src-path backend opt) (!io !fs !exec)
-  (let* ((tr-bin (sh/path-join w (cat "trace_mv." backend)))
-         (un-bin (sh/path-join w (cat "untraced_mv." backend)))
-         (c-tr (sh/exec-cmd (alien-compile-argv alien comp backend (list opt "--trace" "*") src-path tr-bin) ""))
-         (c-un (sh/exec-cmd (alien-compile-argv alien comp backend (list opt) src-path un-bin) "")))
+;; Verify one optimization-level cell of the trace_mv multiple-value preservation matrix under GC64K.
+(def check-trace-mv-one (w comp alien src-path opt) (!io !fs !exec)
+  (let* ((tr-bin (sh/path-join w (cat "trace_mv" opt)))
+         (un-bin (sh/path-join w (cat "untraced_mv" opt)))
+         (c-tr (sh/exec-cmd (alien-compile-argv alien comp opt (list "--trace" "*") src-path tr-bin) ""))
+         (c-un (sh/exec-cmd (alien-compile-argv alien comp opt nil src-path un-bin) "")))
     (if (or (not (fx= (at c-tr 0) 0)) (not (fx= (at c-un 0) 0)))
       (progn
-        (print (cat "FAIL: " backend " " opt " trace_mv compile failed"))
+        (print (cat "FAIL: " opt " trace_mv compile failed"))
         nil)
       (let* ((r-tr (sh/exec-cmd (list tr-bin "--call" "run" "--gc-size" "65536") ""))
              (r-un (sh/exec-cmd (list un-bin "--call" "run" "--gc-size" "65536") ""))
@@ -664,11 +664,11 @@
                 (not (equal (s/rstrip-nl (at r-tr 1)) exp-out))
                 (not (s/contains (at r-tr 2) needle)))
           (progn
-            (print (cat "FAIL: " backend " " opt " trace changed multiple-value returns"))
+            (print (cat "FAIL: " opt " trace changed multiple-value returns"))
             nil)
           t)))))
 
-;; Run all 4 (elf/air x -O1/-O2) trace_mv checks, returning updated pass-cnt or -1 on failure.
+;; Run both (-O1/-O2) trace_mv checks, returning updated pass-cnt or -1 on failure.
 (def run-trace-mv-matrix (w comp alien pass-cnt) (!io !fs !exec)
   (let* ((src-path (sh/path-join w "trace_mv.aln"))
          (src (string-join
@@ -698,11 +698,9 @@
                 "\n"))
          (_w (write-file src-path (cat src "\n"))))
     (cond
-      ((not (check-trace-mv-one w comp alien src-path "elf" "-O1")) -1)
-      ((not (check-trace-mv-one w comp alien src-path "elf" "-O2")) -1)
-      ((not (check-trace-mv-one w comp alien src-path "air" "-O1")) -1)
-      ((not (check-trace-mv-one w comp alien src-path "air" "-O2")) -1)
-      (t (fx+ pass-cnt 4)))))
+      ((not (check-trace-mv-one w comp alien src-path "-O1")) -1)
+      ((not (check-trace-mv-one w comp alien src-path "-O2")) -1)
+      (t (fx+ pass-cnt 2)))))
 
 ;; Verify Test 20 (negative CLI flag conflicts) and Test 21 (AIR-L eval edge predicates), returning final count or -1.
 (def check-neg-flags-and-eval-edge (w comp alien eval-bin pass-cnt) (!io !fs !exec)
@@ -713,7 +711,7 @@
                    (list alien "--compiler" comp "--emit-air" "--emit-air-l" "--file" trace-src) "")))
     (cond
       ((fx= (at r-be 0) 0)
-       (print "FAIL: --emit-air --backend elf unexpectedly succeeded")
+       (print "FAIL: --emit-air with the removed --backend flag unexpectedly succeeded")
        -1)
       ((fx= (at r-both 0) 0)
        (print "FAIL: --emit-air --emit-air-l unexpectedly succeeded")

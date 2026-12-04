@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Static closure records must stay 8-byte aligned in .data (air-m4b "Not callable", exposed by 86cab7f). The AIR
 ;; backends emitted a raw runtime string whose length is a multiple of 8 ("/proc/self/task/", used by the thread reaper
 ;; that spawn pulls in) with a single NUL, so the runtime data ended 1 byte past an 8-byte boundary. The fused (>= 64

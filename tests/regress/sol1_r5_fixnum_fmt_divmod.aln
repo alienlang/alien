@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Sol-1 R5: pin the portable runtime's direct short decimal packing (1..4 digits plus sign), the >=10000 fixnum
 ;; formatter, the 18-digit string->number chunk loop, and the single-division floor `/` and tagged-remainder `mod`
 ;; fast paths against independent references at every fixnum boundary and on a deterministic LCG sample.

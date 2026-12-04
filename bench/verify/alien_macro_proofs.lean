@@ -61,7 +61,7 @@ namespace AlienMacroProofs
     Shared Helpers: ASCII Case-Folding, Prefix Matching & Core S-Expression AST
     ============================================================================ -/
 
-/-- Exact ASCII lowercase matching Alien `string-downcase` (`src/xa_rt_prims.aln`). -/
+/-- Exact ASCII lowercase matching Alien `string-downcase` (`src/xa_air_rt_w1_data.aln`). -/
 @[simp] def asciiLowerChar (c : Char) : Char :=
   if 'A' ≤ c ∧ c ≤ 'Z' then Char.ofNat (c.toNat + 32) else c
 

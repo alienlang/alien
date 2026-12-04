@@ -183,7 +183,7 @@ function xaAcrStockRtNames() {
 
 /** Build the complete set of stock .data and AIR (data ...) labels to prevent collisions. */
 function xaAcrStockDataNames() {
-  const rtD0 = xaAirM4bCollectDataLbls(xaAirM4bRtData(null), new Map());
+  const rtD0 = xaAirM4bCollectDataLbls(xaAirM4bRtDataOpts(null, null), new Map());
   const raw = xaAirRtFullRawAndLblMap();
   return xaAcrCollectAirDataNames(nth(0n, raw), rtD0);
 }
@@ -717,7 +717,6 @@ function xaAcrCheckAsmBlocks(bs, i, n, table, rets, roots) {
 }
 
 /** Check all handwritten call boundaries before emitting native code. */
-// local
 function xaAcrCheckAsmCalls(fs, roots) {
   if ((fs === null)) {
     return true;

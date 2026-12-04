@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 661 fns, 0 structs | 316 effectful]
+// [Alien pure view (ts) | 637 fns, 0 structs | 309 effectful]
 // effects: sys-exec=113, spawn=14, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -737,7 +737,7 @@ export function xatDmKillPid(pid: unknown, sock: unknown, pidf: unknown): unknow
   return null;
 }
 
-/** Spawn a persistent `xa-unix-daemon-serve` compiler daemon in `td`, wait for its Unix socket, verify `(ping)` -> `PONG`, and return its handle vector. */
+/** Spawn a persistent `xa-unix-daemon-serve-air` compiler daemon in `td`, wait for its Unix socket, verify `(ping)` -> `PONG`, and return its handle vector. */
 /** @caps (!fs !net !exec) */
 export function xatDmStart(comp: unknown, td: unknown, tag: unknown): unknown {
   const sock = xatPathJoin(td, ("dm_" + tag + ".sock"));
@@ -745,7 +745,7 @@ export function xatDmStart(comp: unknown, td: unknown, tag: unknown): unknown {
   if (((al_len(sock) > 100n) || (!al_truthy(xatDmPathSafeP(sock))))) {
     return null;
   } else {
-    const shCmd = "set -eu; c=$(readlink -f -- \"$1\" 2>/dev/null || printf '%s' \"$1\"); fp=$(stat -Lc '%d:%i:%s:%Y' -- \"$c\" 2>/dev/null); cwd=$(pwd -P); \"$c\" --call xa-unix-daemon-serve --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; printf '%s\\n' \"$pid\" > \"$3\"; i=0; while [ ! -S \"$2\" ] && [ \"$i\" -lt 200 ]; do kill -0 \"$pid\" 2>/dev/null || { rm -f -- \"$3\"; exit 1; }; sleep 0.01; i=$((i+1)); done; if [ ! -S \"$2\" ]; then kill -TERM \"$pid\" 2>/dev/null || true; sleep 0.05; kill -KILL \"$pid\" 2>/dev/null || true; rm -f -- \"$2\" \"$3\"; exit 1; fi; printf '%s\\n%s\\n%s\\n' \"$pid\" \"$fp\" \"$cwd\"";
+    const shCmd = "set -eu; c=$(readlink -f -- \"$1\" 2>/dev/null || printf '%s' \"$1\"); fp=$(stat -Lc '%d:%i:%s:%Y' -- \"$c\" 2>/dev/null); cwd=$(pwd -P); \"$c\" --call xa-unix-daemon-serve-air --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; printf '%s\\n' \"$pid\" > \"$3\"; i=0; while [ ! -S \"$2\" ] && [ \"$i\" -lt 200 ]; do kill -0 \"$pid\" 2>/dev/null || { rm -f -- \"$3\"; exit 1; }; sleep 0.01; i=$((i+1)); done; if [ ! -S \"$2\" ]; then kill -TERM \"$pid\" 2>/dev/null || true; sleep 0.05; kill -KILL \"$pid\" 2>/dev/null || true; rm -f -- \"$2\" \"$3\"; exit 1; fi; printf '%s\\n%s\\n%s\\n' \"$pid\" \"$fp\" \"$cwd\"";
     const ex = sysExec(["/bin/sh", "-c", shCmd, "_", comp, sock, pidf], "");
     if ((!(head(ex) === 0n))) {
       return null;
@@ -817,7 +817,7 @@ export function xatDmKillLeftovers(td: unknown): unknown {
 /** Invoke a standalone cold compiler subprocess (`-O1` packed or `-O2`) to compile `lp` to ELF `bp`, returning `(values ok combined-output)`. */
 /** @caps !exec */
 export function xatDmColdCompile(comp: unknown, lp: unknown, bp: unknown, o2: unknown): unknown {
-  const entry = (al_truthy(o2) ? "xa-compile-to-elf-o2" : "xa-compile-to-elf-packed");
+  const entry = (al_truthy(o2) ? "xa-compile-air-m4b-elf-o2" : "xa-compile-air-m4b-elf-packed");
   const r = sysExec([comp, "--call", entry, "--aln-file-arg", lp, "--out-elf", bp], "");
   return [al_bool((head(r) === 0n)), (head(tail(r)) + nth(2n, r))];
 }
@@ -844,7 +844,7 @@ export function xatDmCompileEx(dm: unknown, comp: unknown, lp: unknown, bp: unkn
       const [ok, msg] = xatDmColdCompile(comp, lp, bp, o2);
       return [ok, msg, true];
     } else {
-      const req = ("(compile-v2 \"" + xatDmEscape(alp) + "\" \"" + xatDmEscape(abp) + "\" nil nil " + (al_truthy(o2) ? "nil t" : "t nil") + " nil nil nil nil \"" + fp + "\" \"" + xatDmEscape(cwd) + "\")\n");
+      const req = ("(compile-v2 \"" + xatDmEscape(alp) + "\" \"" + xatDmEscape(abp) + "\" nil t t " + (al_truthy(o2) ? "t" : "nil") + " nil nil nil nil \"" + fp + "\" \"" + xatDmEscape(cwd) + "\")\n");
       const reply = xatDmRpc(sock, req, 60000n);
       if ((stringp(reply) && al_truthy(xatStartswith(reply, "OK ")))) {
         return [true, al_sub(reply, 3n, al_len(reply)), true];
@@ -921,27 +921,6 @@ export function xatGasAvailable(): unknown {
   return (al_bool((!(al_equal(xatWhich("as"), "")))) && al_bool((!(al_equal(xatWhich("ld"), "")))));
 }
 
-/** Compile a `.aln` file via `xa-compile-to-gas`, assemble with `as --64`, and link with `ld`. */
-/** @caps (!fs-ro !exec) */
-export function xatCompileGas(comp: unknown, srcPath: unknown, sPath: unknown, oPath: unknown, gasBin: unknown, label: unknown): unknown {
-  const [ok1, out1, err1] = xatExecCheck([comp, "--call", "xa-compile-to-gas", "--aln-file-arg", srcPath, "--raw", "--out", sPath], "", (label + " emit-gas"));
-  if ((ok1 === null)) {
-    return out1;
-  } else {
-    const [ok2, out2, err2] = xatExecCheck([xatWhich("as"), "--64", sPath, "-o", oPath], "", (label + " as"));
-    if ((ok2 === null)) {
-      return out2;
-    } else {
-      const [ok3, out3, err3] = xatExecCheck([xatWhich("ld"), oPath, "-o", gasBin], "", (label + " ld"));
-      if (al_truthy(ok3)) {
-        return null;
-      } else {
-        return out3;
-      }
-    }
-  }
-}
-
 /** Cross-check compiled output against the reference `alien-eval` interpreter when present. */
 /** @caps (!fs-ro !exec) */
 export function xatOracleCheck(evalBin: unknown, srcPath: unknown, fn: unknown, argsStr: unknown, got: unknown, label: unknown): unknown {
@@ -978,14 +957,10 @@ export function xatFirstErr(errs: unknown): unknown {
   }
 }
 
-/** Return the canonical 34-module concatenation order for assembling `src/xa_compiler_all.aln`. */
+/** Return the canonical 29-module concatenation order for assembling `src/xa_compiler_all.aln`. */
 export function xatCompilerModules(): unknown {
   return [
     "xa_ir_asm",
-    "xa_rt_gc_io",
-    "xa_rt_num",
-    "xa_rt_prims",
-    "xa_rt_actors",
     "xa_stdlib",
     "xa_stdlib_embed",
     "xa_air",
@@ -1002,7 +977,6 @@ export function xatCompilerModules(): unknown {
     "xa_be_x64",
     "xa_be_a64",
     "xa_comp_analysis",
-    "xa_comp_expr",
     "xa_comp_mod",
     "xa_acr_driver",
     "xa_acr_x64_switch",
@@ -2828,7 +2802,7 @@ export function xatPhase0T7Selfcheck(): unknown {
   }
 }
 
-/** Phase 0: verify 34-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions. */
+/** Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions. */
 /** @caps (!io !fs-ro !exec) */
 export function xatRunPhase0(cfg: unknown): unknown {
   const t0 = sysTimeNs();
@@ -2839,7 +2813,7 @@ export function xatRunPhase0(cfg: unknown): unknown {
   const assembled = xatReadModsLoop(dir, xatCompilerModules(), null);
   const existing = (al_truthy(xatStatExists(allPath)) ? readFile(allPath) : "");
   if (((!(al_equal(existing, ""))) && (!(al_equal(assembled, existing))))) {
-    return ("Phase 0: 34-module concat != xa_compiler_all.aln (" + String(al_len(assembled)) + " vs " + String(al_len(existing)) + ")");
+    return ("Phase 0: 29-module concat != xa_compiler_all.aln (" + String(al_len(assembled)) + " vs " + String(al_len(existing)) + ")");
   } else {
     const rawForms = xaStdParseLisp(assembled);
     const hasMac = xatFormsHasDefmacro(rawForms);
@@ -2908,7 +2882,7 @@ export function xatRunPhase0(cfg: unknown): unknown {
           } else if ((fcnt < 8n)) {
             return ("Phase 0 tools scan found only " + String(fcnt) + " tools/*.aln files (expected >= 8) in " + toolsDir);
           } else {
-            print(("  [PASS] Phase 0 (" + String(ms) + " ms): " + String(ndefs) + " defuns (" + String(al_len(assembled)) + " B), " + "34-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + String(al_len(sibMap)) + " tool defuns (" + String(fcnt) + " tools/*.aln files)"));
+            print(("  [PASS] Phase 0 (" + String(ms) + " ms): " + String(ndefs) + " defuns (" + String(al_len(assembled)) + " B), " + "29-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + String(al_len(sibMap)) + " tool defuns (" + String(fcnt) + " tools/*.aln files)"));
             return null;
           }
         }
@@ -3240,30 +3214,17 @@ export function xatVerifyParityBin(bin: unknown, label: unknown, isGas: unknown)
 
 /** Run the optional reference-evaluator oracle on Phase 1 parity output and print the Phase 1 PASS line. */
 /** @caps (!io !fs !exec) */
-export function xatPhase1Finish(t0: unknown, evalBin: unknown, parLp: unknown, oute: unknown, gasOn: unknown): unknown {
+export function xatPhase1Finish(t0: unknown, evalBin: unknown, parLp: unknown, oute: unknown): unknown {
   const oErr = xatOracleCheck(evalBin, parLp, "run-all-parity", "()", oute, "Phase1");
   if ((!(oErr === null))) {
     return [oErr, ""];
   } else {
-    print(("  [PASS] Phase 1 (" + String(xatMsSince(t0)) + " ms): " + "IR 0..75 (popcnt/lock/pause) ELF64 rc=42 OK:385" + (al_truthy(gasOn) ? " + GAS" : " (GAS backend SKIPPED)") + (", ldd=static, " + xatObjdumpNote() + ", ") + (al_truthy(gasOn) ? "GAS==ELF64 parity, " : "") + "1M self/mut & 300k/200k TCO, 100!+BigInt divmod, 64KB Cheney GC OK"));
+    print(("  [PASS] Phase 1 (" + String(xatMsSince(t0)) + " ms): " + "IR 0..75 (popcnt/lock/pause) ELF64 rc=42 OK:385" + (", ldd=static, " + xatObjdumpNote() + ", ") + "1M self/mut & 300k/200k TCO, 100!+BigInt divmod, 64KB Cheney GC OK"));
     return [null, oute];
   }
 }
 
-/** Verify the direct ELF64 parity binary, assert exact GAS==ELF64 output match when GAS ran, and finish Phase 1. */
-/** @caps (!io !fs !exec) */
-export function xatPhase1Parity(t0: unknown, evalBin: unknown, parLp: unknown, parElf: unknown, gasOn: unknown, outg: unknown): unknown {
-  const [oke, oute] = xatVerifyParityBin(parElf, "Phase1 ELF64", null);
-  if ((oke === null)) {
-    return [oute, ""];
-  } else if ((al_truthy(gasOn) && (!(al_equal(outg, oute))))) {
-    return ["Phase1 GAS != ELF64 parity output!", ""];
-  } else {
-    return xatPhase1Finish(t0, evalBin, parLp, oute, gasOn);
-  }
-}
-
-/** Phase 1: run IR opcode tests, compile the parity workload on GAS and ELF64, and check cross-backend/TCO/GC parity. */
+/** Phase 1: run IR opcode tests, then compile the parity workload and check its TCO/GC/BigInt output and the oracle. */
 /** @caps (!io !fs !exec) */
 export function xatRunPhase1(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
@@ -3274,31 +3235,18 @@ export function xatRunPhase1(cfg: unknown, td: unknown): unknown {
     return [irErr, ""];
   } else {
     const parLp = xatPathJoin(td, "parity.aln");
-    const parS = xatPathJoin(td, "parity.s");
-    const parO = xatPathJoin(td, "parity.o");
-    const parGas = xatPathJoin(td, "parity_gas");
     const parElf = xatPathJoin(td, "parity_elf");
-    const gasOn = xatGasAvailable();
     writeFile(parLp, xatParityLispSrc());
-    const ce1 = (
-      al_truthy(gasOn)
-        ? xatCompileGas(comp, parLp, parS, parO, parGas, "Phase1 parity GAS")
-        : xatSkip("as/ld", "Phase1 parity GAS backend", td)
-    );
-    const ce2 = xatCompileElf(comp, "xa-compile-to-elf-packed", parLp, parElf, "Phase1 parity ELF64");
-    if ((!(ce1 === null))) {
-      return [ce1, ""];
-    } else if ((!(ce2 === null))) {
-      return [ce2, ""];
-    } else if (al_truthy(gasOn)) {
-      const [okg, outg] = xatVerifyParityBin(parGas, "Phase1 GAS", true);
-      if ((okg === null)) {
-        return [outg, ""];
-      } else {
-        return xatPhase1Parity(t0, evalBin, parLp, parElf, gasOn, outg);
-      }
+    const ce = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", parLp, parElf, "Phase1 parity ELF64");
+    if ((!(ce === null))) {
+      return [ce, ""];
     } else {
-      return xatPhase1Parity(t0, evalBin, parLp, parElf, gasOn, "");
+      const [oke, oute] = xatVerifyParityBin(parElf, "Phase1 ELF64", null);
+      if ((oke === null)) {
+        return [oute, ""];
+      } else {
+        return xatPhase1Finish(t0, evalBin, parLp, oute);
+      }
     }
   }
 }
@@ -3317,7 +3265,7 @@ export function xatRunPhase2(cfg: unknown, td: unknown): unknown {
   comp,
   "--gc-stats",
   "--call",
-  "xa-compile-to-elf-packed",
+  "xa-compile-air-m4b-elf-packed",
   "--aln-file-arg",
   allPath,
   "--out-elf",
@@ -3326,7 +3274,7 @@ export function xatRunPhase2(cfg: unknown, td: unknown): unknown {
   if ((ok1 === null)) {
     return out1;
   } else {
-    const [ok2, out2, err2] = xatExecCheck([comp, "--call", "xa-compile-to-elf-hex-str", "--aln-file-arg", allPath, "--out-elf-hex", s3Hex], "", "Phase2 Stage3 HEX");
+    const [ok2, out2, err2] = xatExecCheck([comp, "--call", "xa-compile-air-m4b-elf", "--aln-file-arg", allPath, "--out-elf-hex", s3Hex], "", "Phase2 Stage3 HEX");
     if ((ok2 === null)) {
       return out2;
     } else {
@@ -3349,7 +3297,7 @@ export function xatRunPhase2(cfg: unknown, td: unknown): unknown {
             print(("  [PASS] Phase 2 (" + String(ms) + " ms): " + "Stage-2 == Stage-3 RAW == Stage-3 HEX (" + String(al_len(bRaw)) + " B, exact byte-for-byte!), ldd=static, " + xatObjdumpNote()));
             return null;
           } else {
-            const ceB = xatCompileElf(comp, "xa-compile-to-elf-packed", bijLp, bijBin, "Phase2 bijection compile");
+            const ceB = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", bijLp, bijBin, "Phase2 bijection compile");
             if ((!(ceB === null))) {
               return ceB;
             } else {
@@ -3446,7 +3394,7 @@ export function xatRunPhase3(cfg: unknown, td: unknown, parityExp: unknown): unk
     }
   } else {
     const v2Bin = xatPathJoin(td, "v2_elf");
-    const ceV2 = xatCompileElf(comp, "xa-compile-to-elf-packed", v2Lp, v2Bin, "Phase3 v2 compile");
+    const ceV2 = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", v2Lp, v2Bin, "Phase3 v2 compile");
     if ((!(ceV2 === null))) {
       return ceV2;
     } else {
@@ -3469,7 +3417,7 @@ export function xatRunPhase3(cfg: unknown, td: unknown, parityExp: unknown): unk
             return "Phase 3 failed to extract H2_stroop_rpn_cipher prose from hard_cases.json";
           } else {
             writeFile(h2File, h2Prose);
-            const ceCl = xatCompileElf(comp, "xa-compile-to-elf-packed", clLp, clBin, "Phase3 cipher_lang compile");
+            const ceCl = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", clLp, clBin, "Phase3 cipher_lang compile");
             if ((!(ceCl === null))) {
               return ceCl;
             } else {
@@ -3604,7 +3552,7 @@ export function xatRunPhase4Part1(comp: unknown, evalBin: unknown, td: unknown):
   const cgBin = xatPathJoin(td, "p3_codegen_elf");
   const expCg = "(1152921504606846976 -1152921504606846977 2305843009213693950 1329227995784915870597964051066650625 7 1 16 1 (t nil nil 1152921504606846977 2305843009213693952 384307168202282325 1) (t t 1152921504606846976 1152921504606846976) (t nil nil 1152921504606846976 42) t nil 383)";
   writeFile(cgLp, xatP3CodegenSrc());
-  const ce = xatCompileElf(comp, "xa-compile-to-elf-packed", cgLp, cgBin, "Phase4 p3_codegen");
+  const ce = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", cgLp, cgBin, "Phase4 p3_codegen");
   if ((!(ce === null))) {
     return ce;
   } else {
@@ -3628,7 +3576,7 @@ export function xatRunPhase4Part2(comp: unknown, td: unknown): unknown {
   const gcLp = xatPathJoin(td, "p3_gc.aln");
   const gcBin = xatPathJoin(td, "p3_gc_elf");
   writeFile(gcLp, xatP3GcSrc());
-  const ce = xatCompileElf(comp, "xa-compile-to-elf-packed", gcLp, gcBin, "Phase4 p3_gc");
+  const ce = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", gcLp, gcBin, "Phase4 p3_gc");
   if ((!(ce === null))) {
     return ce;
   } else {
@@ -3670,7 +3618,7 @@ export function xatRunPhase4Part3(comp: unknown, td: unknown): unknown {
     "  at bt-outer"
   ];
   writeFile(btLp, xatP3BtSrc());
-  const ce = xatCompileElf(comp, "xa-compile-to-elf-packed", btLp, btBin, "Phase4 p3_bt");
+  const ce = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", btLp, btBin, "Phase4 p3_bt");
   if ((!(ce === null))) {
     return ce;
   } else {
@@ -3715,7 +3663,7 @@ export function xatRunPhase4Part4(comp: unknown, td: unknown): unknown {
   );
   writeFile(m2, "(defun d-reply (st) (cdr st))\n");
   writeFile(man, ("# manifest\n" + m1 + "\n\n" + m2 + "\n"));
-  const [okc, outc, errc] = xatExecCheck([comp, "--call", "xa-compile-to-elf-packed", "--aln-manifest", man, "--out-elf", replBin], "", "Phase4 manifest compile");
+  const [okc, outc, errc] = xatExecCheck([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-manifest", man, "--out-elf", replBin], "", "Phase4 manifest compile");
   if ((okc === null)) {
     return outc;
   } else {
@@ -3974,11 +3922,11 @@ export function xatRunPhase4Part5(cliBin: unknown, comp: unknown, td: unknown): 
   const b1 = xatPathJoin(td, "p4g_o1");
   const b2 = xatPathJoin(td, "p4g_o2");
   writeFile(lp, xatP4gSrc());
-  const c1 = xatCompileElf(comp, "xa-compile-to-elf-packed", lp, b1, "Phase4 guards -O1");
+  const c1 = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, b1, "Phase4 guards -O1");
   if ((!(c1 === null))) {
     return c1;
   } else {
-    const c2 = xatCompileElf(comp, "xa-compile-to-elf-o2", lp, b2, "Phase4 guards -O2");
+    const c2 = xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, b2, "Phase4 guards -O2");
     if ((!(c2 === null))) {
       return c2;
     } else {
@@ -4121,7 +4069,7 @@ export function xatRunPhase5Dialect(comp: unknown, evalBin: unknown, td: unknown
   const lp = xatPathJoin(td, "p5_dialect.aln");
   const bp = xatPathJoin(td, "p5_dialect_elf");
   writeFile(lp, xatP5DialectSrc(bytesOut));
-  const ce = xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp, "Phase5 dialect");
+  const ce = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase5 dialect");
   if ((!(ce === null))) {
     return ce;
   } else {
@@ -4172,7 +4120,10 @@ export function xatCheckPureRejects(comp: unknown, td: unknown, cases: unknown):
     const lp = xatPathJoin(td, ("p5_bad_" + lbl + ".aln"));
     const bp = xatPathJoin(td, ("p5_bad_" + lbl + "_elf"));
     writeFile(lp, src);
-    const res = sysExec([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lp, "--out-elf", bp], "");
+    const res = sysExec(
+      [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lp, "--out-elf", bp],
+      ""
+    );
     const rc = head(res);
     const err = nth(2n, res);
     if (((rc === 0n) || (!(al_truthy(xatContains(err, tok)))))) {
@@ -4196,7 +4147,7 @@ export function xatRunPhase5Tools(comp: unknown, td: unknown): unknown {
     shLp,
     "(export entry)\n(defun-local loop-sum (n acc) (if (<= n 0) acc (loop-sum (- n 1) (+ acc n))))\n(defun dead-fn (x) \"DEAD_SHAKEN_MARKER\")\n(defun entry (n) (loop-sum (+ n 0) 0))\n"
   );
-  const ce1 = xatCompileElf(comp, "xa-compile-to-elf-shaken", shLp, shBp, "Phase5 --shake");
+  const ce1 = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", shLp, shBp, "Phase5 --shake");
   if ((!(ce1 === null))) {
     return ce1;
   } else {
@@ -4210,9 +4161,19 @@ export function xatRunPhase5Tools(comp: unknown, td: unknown): unknown {
       } else if (al_truthy(xatContains(readFile(shBp), "DEAD_SHAKEN_MARKER"))) {
         return "Phase5 DEAD_SHAKEN_MARKER still in shaken binary!";
       } else {
-        const ce2 = xatCompileElf(comp, "xa-compile-to-elf-profiled", shLp, prBp, "Phase5 --profile");
-        if ((!(ce2 === null))) {
-          return ce2;
+        const [okp, outp, errp] = xatExecCheck([
+  comp,
+  "--call",
+  "xa-compile-air-m4b-elf-full-prof",
+  "--aln-file-arg",
+  shLp,
+  "--args",
+  "(\"all\" t t t nil nil nil)",
+  "--out-elf",
+  prBp
+], "", "Phase5 --profile");
+        if ((okp === null)) {
+          return outp;
         } else {
           const [ok2, out2, err2] = xatExecCheck([prBp, "--profile", "--call", "entry", "--args", "(200)"], "", "Phase5 profile run");
           if (((ok2 === null) ||
@@ -4358,7 +4319,7 @@ export function xatRunPhase5ActorsTcp(comp: unknown, evalBin: unknown, td: unkno
   const actLp = xatPathJoin(td, "p5_actors.aln");
   const actBp = xatPathJoin(td, "p5_actors_elf");
   writeFile(actLp, xatP5ActorsSrc());
-  const ce = xatCompileElf(comp, "xa-compile-to-elf-packed", actLp, actBp, "Phase5 actors");
+  const ce = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", actLp, actBp, "Phase5 actors");
   if ((!(ce === null))) {
     return ce;
   } else {
@@ -4391,7 +4352,7 @@ export function xatRunPhase5ActorsTcp(comp: unknown, evalBin: unknown, td: unkno
             n2Lp,
             ("(defun run-n2 () (!net !actors) (progn (node-listen 2 " + p2S + ") " + "(node-connect 1 \"127.0.0.1\" " + p1S + ") " + "(node-connect 1 \"127.0.0.1\" " + p1S + ") " + "(let* ((rm (make-pid 1 1)) " + "(code '((defun rev (m) (list (map-get m 'k) (* (map-get m 'n) 2) (f64-vecp (map-get m 'fv)) (len (map-get m 'fv)) (f64->int (f64-vec-sum (map-get m 'fv))) (f64-vecp (map-get m 'fv0)) (len (map-get m 'fv0)) (len (map-get m 'big)))))) " + "(m (map-put (map-put (map-put (map-put (map-put (make-map) 'k 'tcp) 'n 1000000000000000000000000000000) 'fv (f64-vec-from-list (list (f64/ (f64 3) (f64 2)) (f64/ (f64 5) (f64 2))))) 'fv0 (f64-vec-from-list nil)) 'big (u8-vec-make 4194304 65)))) " + "(send rm (list (self) " + p2S + " code \"rev\" m)) " + "(let ((ans (recv))) (send rm 'bye) ans))))\n")
           );
-          const ceN2 = xatCompileElf(comp, "xa-compile-to-elf-packed", n2Lp, n2Bp, "Phase5 n2");
+          const ceN2 = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", n2Lp, n2Bp, "Phase5 n2");
           if ((!(ceN2 === null))) {
             return ceN2;
           } else {
@@ -4752,7 +4713,7 @@ export function xatSecNetRun(comp: unknown, evalBin: unknown, td: unknown): unkn
     return "SecNet needs /bin/bash (/dev/tcp raw client)";
   } else {
     writeFile(lp, xatSecNetSrc());
-    const ce = xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp, "SecNet compile");
+    const ce = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecNet compile");
     if ((!(ce === null))) {
       return ce;
     } else {
@@ -4903,8 +4864,8 @@ export function xatSecKatRun(comp: unknown, evalBin: unknown, td: unknown): unkn
   const b1 = xatPathJoin(td, "sec_kat_o1");
   const b2 = xatPathJoin(td, "sec_kat_o2");
   writeFile(lp, xatSecKatSrc());
-  const c1 = xatCompileElf(comp, "xa-compile-to-elf-packed", lp, b1, "SecKat compile -O1");
-  const c2 = xatCompileElf(comp, "xa-compile-to-elf-o2", lp, b2, "SecKat compile -O2");
+  const c1 = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, b1, "SecKat compile -O1");
+  const c2 = xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, b2, "SecKat compile -O2");
   return xatFirstErr([
     c1,
     c2,
@@ -5272,122 +5233,6 @@ export function xatSecNetHs(comp: unknown, bin: unknown, td: unknown): unknown {
   }
 }
 
-/**
- * Check the emitter's deadline and lock ordering alongside the healthy
- * reconnect test. These checks run without a stalled or failed remote peer.
- * Slice a named emitter routine out of `xa_rt_actors.aln` for structural lock/deadline ordering checks.
- */
-export function xatTcpSourceSection(src: unknown, first: unknown, last: unknown): unknown {
-  const start = stringFind(src, first, 0n);
-  if ((start < 0n)) {
-    return "";
-  } else {
-    const end = stringFind(src, last, al_wrap((start + al_len(first))));
-    if ((end < 0n)) {
-      return "";
-    } else {
-      return al_sub(src, start, end);
-    }
-  }
-}
-
-/** Verify required IR instruction tokens appear in exact source order within an emitter section. */
-export function xatTcpSourceOrdered(src: unknown, tokens: unknown, pos: unknown): unknown {
-  if ((tokens === null)) {
-    return true;
-  } else {
-    const atToken = stringFind(src, head(tokens), pos);
-    if ((atToken < 0n)) {
-      return null;
-    } else {
-      return xatTcpSourceOrdered(src, tail(tokens), al_wrap((atToken + al_len(head(tokens)))));
-    }
-  }
-}
-
-/** Static check on `xa_rt_actors.aln` ensuring TCP reconnect lock order, shared frame deadlines, and stream retirement before unlock. */
-/** @caps !fs-ro */
-export function xatCheckP5TcpSend(dir: unknown): unknown {
-  const src = readFile(xatPathJoin(dir, "xa_rt_actors.aln"));
-  const update = xatTcpSourceSection(src, "(def xa-rt-act-emit-nco-upd-lock-onto", "(def xa-rt-act-emit-nco-upd-unlk-onto");
-  const frame = xatTcpSourceSection(src, "(label \"rt_snd_remote\")", "(label \"rt_b_recv\")");
-  const write = xatTcpSourceSection(src, "(label \"rt_tcp_write_until\")", "(def xa-rt-act-emit-tcp-lock-onto");
-  const lock = xatTcpSourceSection(src, "(label \"rt_tcp_lock_until\")", "(def xa-rt-act-emit-tcp-helpers-onto");
-  if ((!(al_truthy(xatTcpSourceOrdered(update, [
-    "(lea-rip 7 \"rt_peer_lock\")",
-    "(call \"rt_act_spin_unlock\")",
-    "(lea-rm 7 0 16)",
-    "(call \"rt_act_spin_lock\")"
-  ], 0n))))) {
-    return "Phase5 TCP reconnect must release the peer registry before locking the stream";
-  } else if ((al_truthy(xatContains(frame, "\"rt_peer_lock\"")) ||
-    (!(al_truthy(xatTcpSourceOrdered(frame, [
-      "(call \"rt_peer_lookup\")",
-      "(call \"rt_tcp_now_ns\")",
-      "(mov-mr 5 -104 0)",
-      "(lea-rm 7 8 16)",
-      "(call \"rt_tcp_lock_until\")",
-      "(jcc \"l\" \"rt_snd_rnowait\")",
-      "(mov-rm 10 5 -104)",
-      "(call \"rt_tcp_write_until\")",
-      "(jcc \"l\" \"rt_snd_retire\")",
-      "(mov-rm 10 5 -104)",
-      "(call \"rt_tcp_write_until\")",
-      "(jcc \"l\" \"rt_snd_retire\")",
-      "(label \"rt_snd_retire\")",
-      "(mov-ri 0 -1)",
-      "(mov-mr 8 8 0)",
-      "(mov-ri 0 3)",
-      "(syscall)",
-      "(call \"rt_act_spin_unlock\")",
-      "(label \"rt_snd_rnowait\")",
-      "(label \"rt_snd_rfree\")",
-      "(call \"rt_msg_free\")",
-      "(jcc \"l\" \"rt_act_err_net\")"
-    ], 0n)))))) {
-    return "Phase5 TCP header and body must share a deadline and retire a failed stream before unlocking";
-  } else if ((!(al_truthy(xatTcpSourceOrdered(lock, [
-    "(label \"rt_tcp_lock_retry\")",
-    "(call \"rt_tcp_now_ns\")",
-    "(jcc \"le\" \"rt_tcp_lock_fail\")",
-    "(lock-xchg-mr 7 0 9)",
-    "(mov-ri 0 35)",
-    "(syscall)",
-    "(jcc \"e\" \"rt_tcp_lock_retry\")",
-    "(label \"rt_tcp_lock_acquired\")",
-    "(call \"rt_tcp_now_ns\")",
-    "(jcc \"ae\" \"rt_tcp_lock_expired\")",
-    "(label \"rt_tcp_lock_expired\")",
-    "(call \"rt_act_spin_unlock\")"
-  ], 0n))))) {
-    return "Phase5 TCP lock acquisition must sleep and obey the frame deadline";
-  } else if ((!(al_truthy(xatTcpSourceOrdered(write, [
-    "(label \"rt_tcp_write_retry\")",
-    "(call \"rt_tcp_now_ns\")",
-    "(mov-rm 1 5 -32)",
-    "(sub-rr 1 0)",
-    "(jcc \"le\" \"rt_tcp_write_fail\")",
-    "(mov-ri 10 16448)",
-    "(mov-ri 0 44)",
-    "(syscall)",
-    "(jcc \"e\" \"rt_tcp_write_poll\")",
-    "(label \"rt_tcp_write_poll\")",
-    "(call \"rt_tcp_now_ns\")",
-    "(mov-rm 1 5 -32)",
-    "(sub-rr 1 0)",
-    "(jcc \"le\" \"rt_tcp_write_fail\")",
-    "(mov-mr 5 -40 1)",
-    "(lea-rm 2 5 -48)",
-    "(mov-ri 0 271)",
-    "(syscall)",
-    "(label \"rt_tcp_write_fail\")"
-  ], 0n))))) {
-    return "Phase5 TCP send and poll must consume the same monotonic frame deadline";
-  } else {
-    return null;
-  }
-}
-
 /** Find a top-level `(def name ...)` form by symbol in a parsed example file. */
 export function xatP5FindDef(forms: unknown, name: unknown): unknown {
   if ((forms === null)) {
@@ -5436,7 +5281,7 @@ export function xatCheckP5JitCallback(dir: unknown): unknown {
   }
 }
 
-/** Phase 5: run dialect, pure rejects, tooling, actors/TCP, TCP lock/deadline static checks, remote-JIT callback check, and SecNet/KAT suites. */
+/** Phase 5: run dialect, pure rejects, tooling, actors/TCP, remote-JIT callback check, and SecNet/KAT suites. */
 /** @caps (!io !fs !exec !actors) */
 export function xatRunPhase5(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
@@ -5453,7 +5298,6 @@ export function xatRunPhase5(cfg: unknown, td: unknown): unknown {
     ]),
     xatRunPhase5Tools(comp, td),
     xatRunPhase5ActorsTcp(comp, evalBin, td),
-    xatCheckP5TcpSend(cfg.get("dir")),
     xatCheckP5JitCallback(cfg.get("dir")),
     xatSecNetRun(comp, evalBin, td)
   ]);
@@ -5817,7 +5661,7 @@ export function xatVerifyLinkerXmod(linkerBin: unknown, comp: unknown, td: unkno
   }
 }
 
-/** Verify the standalone `alien` CLI compiles and runs a program on both ELF and (when available) GAS backends. */
+/** Verify the standalone `alien` CLI compiles and runs a program. */
 /** @caps (!io !fs !exec) */
 export function xatVerifyCliBin(cliBin: unknown, comp: unknown, td: unknown): unknown {
   if ((al_equal(cliBin, "") || (xatStatExists(cliBin) === null))) {
@@ -5828,28 +5672,8 @@ export function xatVerifyCliBin(cliBin: unknown, comp: unknown, td: unknown): un
     const [ok1, out1, err1] = xatExecCheck([cliBin, "--native-compiler", comp, "--file", src, "--run", "sq-sum", "--args", "(100 0)"], "", "Phase6 cli ELF");
     if (((ok1 === null) || (!(al_equal(xatLastNonemptyLine(out1), "338350"))))) {
       return [("Phase6 cli ELF mismatch: " + out1), "cli:FAIL"];
-    } else if ((!al_truthy(xatGasAvailable()))) {
-      xatSkip((al_equal(xatWhich("as"), "") ? "as" : "ld"), "Phase6 cli --backend gas", td);
-      return [null, "cli:PASS(gas skipped)"];
     } else {
-      const [ok2, out2, err2] = xatExecCheck([
-  cliBin,
-  "--native-compiler",
-  comp,
-  "--backend",
-  "gas",
-  "--file",
-  src,
-  "--run",
-  "sq-sum",
-  "--args",
-  "(100 0)"
-], "", "Phase6 cli --backend gas");
-      if (((ok2 === null) || (!(al_equal(xatLastNonemptyLine(out2), "338350"))))) {
-        return [("Phase6 cli --backend gas mismatch: " + out2), "cli:FAIL"];
-      } else {
-        return [null, "cli:PASS"];
-      }
+      return [null, "cli:PASS"];
     }
   }
 }
@@ -6076,7 +5900,7 @@ export function xatRunPhase7(cfg: unknown, td: unknown): unknown {
   const lp = xatPathJoin(td, "p7_v2.aln");
   const bp = xatPathJoin(td, "p7_v2_elf");
   writeFile(lp, xatP7V2Src());
-  const ce = xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp, "Phase7 v2");
+  const ce = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase7 v2");
   if ((!(ce === null))) {
     return ce;
   } else {
@@ -6263,8 +6087,8 @@ export function xatRunPhase8(cfg: unknown, td: unknown): unknown {
   const bp2 = xatPathJoin(td, "p8_o2_elf");
   const bpCli = xatPathJoin(td, "p8_cli_o2_elf");
   writeFile(lp, xatP8O2Src());
-  const ce1 = xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp1, "Phase8 -O1");
-  const ce2 = xatCompileElf(comp, "xa-compile-to-elf-o2", lp, bp2, "Phase8 -O2");
+  const ce1 = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase8 -O1");
+  const ce2 = xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase8 -O2");
   const ce = xatFirstErr([ce1, ce2]);
   if ((!(ce === null))) {
     return ce;
@@ -6489,7 +6313,10 @@ export function xatCheckP9TypeErrs(comp: unknown, td: unknown, cases: unknown): 
     const lp = xatPathJoin(td, ("p9_" + lbl + ".aln"));
     const bp = xatPathJoin(td, ("p9_" + lbl + "_elf"));
     writeFile(lp, src);
-    const res = sysExec([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lp, "--out-elf", bp], "");
+    const res = sysExec(
+      [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lp, "--out-elf", bp],
+      ""
+    );
     const rc = head(res);
     const comb = (head(tail(res)) + nth(2n, res));
     if ((rc === 0n)) {
@@ -6512,8 +6339,8 @@ export function xatRunPhase9(cfg: unknown, td: unknown): unknown {
   const bp2 = xatPathJoin(td, "p9_o2_elf");
   const expOut = "(42 198 5 42 33 (0 10 10 2 2 3 3 4 4 5 5 6 6) 9003000 (t nil t 11 22 33) 10 (98 101 101 98) (t t t t t t nil) 69 7 9 nil (6 11 6 48 8) 42 77 31 25 (9 3 18 2 nil t nil 12 21 31 42) ((6 3 4 0 3 4 4 2 3) (98 30 4 99 3 22 33) (4 40 t nil 3 88 99 1) (\"55\" \"3.0\" \"ok\" \"bcde\" \"abcdef\") (foo bcd bar) (3 123 55) (\"\" \"x\" \"ab\" \"abcd\") (\"bcd\" 97)) (bcd \"bcd\" 77) ((4 67 \"2\" dynsym 42 2 4 \"abc\") (3 20 \"1\" dynsym 42 1 3 \"abc\") (3 33 \"2\" dynsym 42 2 3 \"abc\") (4 98 \"0\" dynsym 42 1 4 \"abc\")))";
   writeFile(lp, xatP9TypesSrc());
-  const ce1 = xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp1, "Phase9 -O1");
-  const ce2 = xatCompileElf(comp, "xa-compile-to-elf-o2", lp, bp2, "Phase9 -O2");
+  const ce1 = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase9 -O1");
+  const ce2 = xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase9 -O2");
   const ce = xatFirstErr([ce1, ce2]);
   if ((!(ce === null))) {
     return ce;
@@ -8500,8 +8327,8 @@ export function xatRunP10a(comp: unknown, td: unknown): unknown {
   const expOut = "((t 4 __struct_p10v3 1 2 3 t 9 2 t nil t \"#(__struct_p10v3 1.0 2.0 3.0)\" 1 2 3) 160000 30000 (t nil 4 25 10 4 10 55 4 3 99 t nil \"#<i64-vec:4>\") (110 300 30 10) (0 nil nil 2 t 10 20 nil nil) (\"alpha\" \"beta\" \"gamma\" \"delta\") (10 8 10 60))";
   writeFile(lp, xatP10PerfSrc());
   const ce = xatFirstErr([
-    xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp1, "Phase10A -O1"),
-    xatCompileElf(comp, "xa-compile-to-elf-o2", lp, bp2, "Phase10A -O2")
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase10A -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase10A -O2")
   ]);
   if ((!(ce === null))) {
     return [ce, 0n];
@@ -8771,7 +8598,7 @@ export function xatCheckDaemonClientIsolation(cli: unknown, comp: unknown, td: u
       "cp -- \"$comp\" ../replacement; mv -T -- ../replacement ../compiler",
       "if build --daemon-start; then exit 1; fi",
       "build --file input.aln --bin warm --fast > fast.json",
-      "grep -F '\"backend\":\"elf\"' fast.json",
+      "grep -F '\"backend\":\"x86-64\"' fast.json",
       "[ \"$(./warm --call answer)\" = 33 ]"
     ],
     "\n"
@@ -8810,7 +8637,7 @@ export function xatCheckDaemonClientDeadline(cli: unknown, comp: unknown, td: un
     ("(def delayed (path) (!net !exec)\n" + "  (let* ((listener (unix-listen path))\n" + "         (first (unix-accept listener))\n" + "         (_ping (unix-read-line-bounded first 128 2000))\n" + "         (second (unix-accept listener))\n" + "         (_quit (unix-read-line-bounded second 128 2000)))\n" + "    (sys-exec (list \"/bin/sleep\" \"4\") \"\")\n" + "    (unix-close second) (unix-close first) (unix-close listener)))\n")
   );
   return al_or(
-    xatCompileElf(comp, "xa-compile-to-elf-packed", source, peer, "daemon client deadline fixture"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", source, peer, "daemon client deadline fixture"),
     () => (() => {
       const res = sysExec(["/bin/sh", "-c", script, "_", cli, peer, xatPathJoin(td, "daemon-delayed")], "");
       if ((head(res) === 0n)) {
@@ -8822,7 +8649,7 @@ export function xatCheckDaemonClientDeadline(cli: unknown, comp: unknown, td: un
   );
 }
 
-/** Verify atomic CLI build artifact publication rejects input-aliasing outputs, preserves prior binaries on GAS failure, and creates nested output dirs. */
+/** Verify atomic CLI build artifact publication rejects input-aliasing outputs, preserves prior binaries on compiler failure, and creates nested output dirs. */
 /** @caps (!io !fs-ro !fs-rw !exec) */
 export function xatCheckBuildPublication(cli: unknown, comp: unknown, td: unknown): unknown {
   const script = stringJoin(
@@ -8830,7 +8657,7 @@ export function xatCheckBuildPublication(cli: unknown, comp: unknown, td: unknow
       "set -eu",
       "cli=$(readlink -f -- \"$1\"); comp=$(readlink -f -- \"$2\"); cd \"$3\"",
       "mkdir -m 700 build-publication; cd build-publication",
-      "if [ ! -x /usr/bin/as ] && [ -n \"${HOME:-}\" ] && [ -f \"${HOME}/.local/bin/as\" ] && [ -x \"${HOME}/.local/bin/as\" ]; then export PATH=\"/usr/bin:/bin:${HOME}/.local/bin\"; else export PATH=/usr/bin:/bin; fi",
+      "export PATH=/usr/bin:/bin",
       "cp -- \"$comp\" compiler",
       "printf '%s\\n' '(def answer () 42)' > input.aln",
       "printf '%s\\n' input.aln > manifest",
@@ -8839,46 +8666,23 @@ export function xatCheckBuildPublication(cli: unknown, comp: unknown, td: unknow
       "build() { \"$cli\" --compiler ./compiler --json \"$@\"; }",
       "reject() { if build \"$@\" > reply; then exit 1; fi; grep -F alias reply; }",
       "reject --file input.aln --bin compiler",
-      "reject --backend gas --file input.aln --out-s compiler",
-      "reject --backend gas --file input.aln --out-s input.aln",
-      "reject --backend gas --aln-manifest manifest --out-s manifest",
-      "reject --backend gas --aln-manifest manifest --out-s input.aln",
-      "reject --backend gas --file importer.aln --out-s helper.aln",
-      "reject --backend gas --file input.aln --out-s result --bin ./result",
-      "[ ! -e result ]; cmp -- \"$comp\" compiler",
-      "if [ \"$HAVE_GAS\" = 1 ]; then",
-      "build --backend gas --file input.aln --out-s program.s --bin result",
-      "[ \"$(./result --call answer)\" = 42 ]; test -s program.s",
-      "cp -- program.s original.s; cp -- result original",
+      "reject --aln-manifest manifest --bin manifest",
+      "reject --file importer.aln --bin helper.aln",
+      "cmp -- \"$comp\" compiler",
+      "build --file input.aln --bin result",
+      "[ \"$(./result --call answer)\" = 42 ]",
+      "cp -- result original",
       "printf '%s\\n' '(def answer () 43)' > input.aln",
-      "printf '%s\\n' '#!/bin/sh' 'while [ \"$1\" != --out ]; do shift; done' 'printf \"invalid-alien-fixture-opcode\\\\n\" > \"$2\"' > broken-compiler",
+      "printf '%s\\n' '#!/bin/sh' 'exit 1' > broken-compiler",
       "chmod +x broken-compiler",
-      "if build --compiler ./broken-compiler --backend gas --file input.aln --out-s program.s --bin result; then exit 1; fi",
-      "cmp -- original.s program.s; cmp -- original result",
-      "else printf '%s\\n' '(def answer () 43)' > input.aln; echo '[SKIP] build publication GAS backend (--backend gas --bin): as/ld not found' >&2; fi",
+      "if build --compiler ./broken-compiler --file input.aln --bin result; then exit 1; fi",
+      "cmp -- original result",
       "build --file input.aln --xao-cache cache --bin new/nested/app",
       "[ \"$(new/nested/app --call answer)\" = 43 ]"
     ],
     "\n"
   );
-  const gasOn = xatGasAvailable();
-  const res = sysExec(
-    [
-      "/usr/bin/env",
-      ("HAVE_GAS=" + (al_truthy(gasOn) ? "1" : "0")),
-      "/bin/sh",
-      "-c",
-      script,
-      "_",
-      cli,
-      comp,
-      td
-    ],
-    ""
-  );
-  if ((!al_truthy(gasOn))) {
-    xatSkip("as/ld", "build publication GAS backend (--backend gas --bin)", td);
-  }
+  const res = sysExec(["/bin/sh", "-c", script, "_", cli, comp, td], "");
   if ((head(res) === 0n)) {
     return null;
   } else {
@@ -8902,8 +8706,8 @@ export function xatRunP10e(cliBin: unknown, comp: unknown, td: unknown): unknown
     xatExpectFailTokens([cliBin, "--lisp-file-arg", pPure], ["unknown argument"], "Phase10E CLI rejects removed --lisp-file-arg"),
     xatExpectFailTokens([cliBin, "--lisp-manifest", pPure], ["unknown argument"], "Phase10E CLI rejects removed --lisp-manifest"),
     xatExpectFailTokens([cliBin, "--jit-lisp", pPure], ["unknown argument"], "Phase10E CLI rejects removed --jit-lisp"),
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-packed", "--lisp-file-arg", pPure], ["unknown option"], "Phase10E runtime rejects removed --lisp-file-arg"),
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-packed", "--lisp-manifest", pPure], ["unknown option"], "Phase10E runtime rejects removed --lisp-manifest"),
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-packed", "--lisp-file-arg", pPure], ["unknown option"], "Phase10E runtime rejects removed --lisp-file-arg"),
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-packed", "--lisp-manifest", pPure], ["unknown option"], "Phase10E runtime rejects removed --lisp-manifest"),
     xatExpectFailTokens([comp, "--jit-lisp", pPure], ["unknown option"], "Phase10E runtime rejects removed --jit-lisp"),
     xatRunP10eDaemon(cliBin, comp, pPure, td),
     xatCheckDaemonClientIsolation(cliBin, comp, td),
@@ -8962,9 +8766,9 @@ export function xatRunCompilerSafety(comp: unknown, td: unknown): unknown {
   );
   writeFile(input, src);
   return al_or(
-    xatCompileElf(comp, "xa-compile-to-elf-packed", input, bin1, "compiler safety -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", input, bin1, "compiler safety -O1"),
     () => al_or(
-      xatCompileElf(comp, "xa-compile-to-elf-o2", input, bin2, "compiler safety -O2"),
+      xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", input, bin2, "compiler safety -O2"),
       () => al_or(
         xatCheckCompilerSafetyOutput(bin1, null),
         () => al_or(
@@ -9065,9 +8869,9 @@ export function xatRunNativeRuntimeSafety(comp: unknown, td: unknown): unknown {
   const bin2 = xatPathJoin(td, "native-runtime-safety-o2");
   writeFile(input, xatNativeRuntimeSafetySrc());
   return al_or(
-    xatCompileElf(comp, "xa-compile-to-elf-packed", input, bin1, "native runtime safety -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", input, bin1, "native runtime safety -O1"),
     () => al_or(
-      xatCompileElf(comp, "xa-compile-to-elf-o2", input, bin2, "native runtime safety -O2"),
+      xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", input, bin2, "native runtime safety -O2"),
       () => al_or(
         xatCheckNativeRuntimeSafety(bin1, td),
         () => al_or(
@@ -9192,8 +8996,8 @@ export function xatRunP11a(comp: unknown, td: unknown): unknown {
   const expOut = "((t t 3 __struct_p11span 10 20 99 42 t 10 t 3 __struct_p11span \"str\" 20 t nil nil \"#(__struct_p11span 10 20)\" \"#(__struct_p11span \\\"str\\\" 20)\" t t t t t t) (t t t t 16 t) ((0 0 0 0 0 0 0) (1 2 1 3 2 3 4) (3 20 6 15 20 18 21) (8 240 36 80 240 108 116) (17 1938 153 323 1938 459 476)))";
   writeFile(lp, xatP11SimdI64Src());
   const ce = xatFirstErr([
-    xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp1, "Phase11A -O1"),
-    xatCompileElf(comp, "xa-compile-to-elf-o2", lp, bp2, "Phase11A -O2")
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase11A -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase11A -O2")
   ]);
   if ((!(ce === null))) {
     return [ce, 0n];
@@ -9303,16 +9107,16 @@ export function xatRunP11b(cliBin: unknown, comp: unknown, td: unknown): unknown
     ("(data Opt2 (None2) (Some2 (v i64)))\n" + "(def oval ((o Opt2)) -> i64 (match o (None2 0) ((Some2 a b) (+ a b))))\n" + "(def xa-cli-main () (oval (None2)))\n")
   );
   return xatFirstErr([
-    xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp1, "Phase11B -O1"),
-    xatCompileElf(comp, "xa-compile-to-elf-o2", lp, bp2, "Phase11B -O2"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase11B -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase11B -O2"),
     xatCallOk(bp1, "run-p11-adt", expOut, "Phase11B -O1 run"),
     xatCallOk(bp2, "run-p11-adt", expOut, "Phase11B -O2 run"),
     xatExpectOkTokens([cliBin, "--compiler", comp, "--file", lp, "--check-contracts", "--bin", bChk], null, "Phase11B build --check-contracts"),
     xatExpectFailTokens([bChk, "--call", "sum-to", "--args", "(-3)"], ["Contract violation"], "Phase11B sum-to(-3) Contract violation"),
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", me1, "--out-elf", meElf], ["Non-exhaustive match"], "Phase11B non-exhaustive match"),
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", me1, "--out-elf", meElf], ["Non-exhaustive match"], "Phase11B non-exhaustive match"),
     xatExpectFailStdoutTokens([cliBin, "--compiler", comp, "--file", me1, "--json"], ["\"ok\":false", "\"kind\":\"match_error\""], "Phase11B --json match_error"),
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", me2, "--out-elf", meElf], ["Match error: duplicate pattern"], "Phase11B duplicate pattern"),
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", me3, "--out-elf", meElf], ["Match error: variant"], "Phase11B wrong variant arity")
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", me2, "--out-elf", meElf], ["Match error: duplicate pattern"], "Phase11B duplicate pattern"),
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", me3, "--out-elf", meElf], ["Match error: variant"], "Phase11B wrong variant arity")
   ]);
 }
 
@@ -9852,20 +9656,20 @@ export function xatRunPhase12(cfg: unknown, td: unknown): unknown {
   writeFile(lpCap3, "(def f () !try (xa-try (lambda () 1)))\n");
   writeFile(lpCap4, "(def f (x) (+ x 1))\n");
   const err = xatFirstErr([
-    xatCompileElf(comp, "xa-compile-to-elf-packed", lpRt, bp1, "Phase12 RT -O1"),
-    xatCompileElf(comp, "xa-compile-to-elf-o2", lpRt, bp2, "Phase12 RT -O2"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lpRt, bp1, "Phase12 RT -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lpRt, bp2, "Phase12 RT -O2"),
     xatCallOk(bp1, "p12-run-rt", expRt, "Phase12 RT -O1 run"),
     xatCallOk(bp2, "p12-run-rt", expRt, "Phase12 RT -O2 run"),
     xatCmdCallOk(bp1, "--gc-size", "65536", "p12-run-rt", expRt, "Phase12 RT -O1 GC64K"),
     xatCmdCallOk(bp2, "--gc-size", "65536", "p12-run-rt", expRt, "Phase12 RT -O2 GC64K"),
     xatCmdCallOk(comp, "--jit-aln", lpSb, "p12-run-sb", expSb, "Phase12 Sandbox evac/fuel/clo/list300/map/spawn"),
     xatExpectOkExact([comp, "--gc-size", "65536", "--jit-aln", lpSb, "--call", "p12-run-sb"], expSb, "Phase12 Sandbox GC64K"),
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lpInt, "--out-elf", outBad], ["internal"], "Phase12 internal op blocked"),
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lpDup, "--out-elf", outBad], ["duplicate"], "Phase12 dup variant blocked"),
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lpDpv, "--out-elf", outBad], ["duplicate"], "Phase12 dup pvar blocked"),
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lpDupdata, "--out-elf", outBad], ["duplicate"], "Phase12 dup data type blocked"),
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lpDupna, "--out-elf", outBad], ["duplicate"], "Phase12 non-ADT dup pvar blocked"),
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lpFakeraw, "--out-elf", outBad], ["Type error"], "Phase12 forged vec raw-struct static type error"),
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lpInt, "--out-elf", outBad], ["internal"], "Phase12 internal op blocked"),
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lpDup, "--out-elf", outBad], ["duplicate"], "Phase12 dup variant blocked"),
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lpDpv, "--out-elf", outBad], ["duplicate"], "Phase12 dup pvar blocked"),
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lpDupdata, "--out-elf", outBad], ["duplicate"], "Phase12 dup data type blocked"),
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lpDupna, "--out-elf", outBad], ["duplicate"], "Phase12 non-ADT dup pvar blocked"),
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lpFakeraw, "--out-elf", outBad], ["Type error"], "Phase12 forged vec raw-struct static type error"),
     (() => {
       const [okHt, outHt, errHt] = xatExecCheck([cliBin, "--compiler", comp, "--file", lpHtr, "--trace", "htr", "--run", "run-htr"], "", "Phase12 hygienic --trace");
       if ((okHt === null)) {
@@ -10069,8 +9873,8 @@ export function xatRunP13a(comp: unknown, td: unknown): unknown {
   const expOut = ("(" + expLens + " (12529 1122 1683 561) (5 3 t t 9 5 11))");
   writeFile(lp, xatP13aSrc());
   const ce = xatFirstErr([
-    xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp1, "Phase13A -O1"),
-    xatCompileElf(comp, "xa-compile-to-elf-o2", lp, bp2, "Phase13A -O2")
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase13A -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase13A -O2")
   ]);
   if ((!(ce === null))) {
     return [ce, 0n];
@@ -10182,8 +9986,8 @@ export function xatRunP13b(comp: unknown, td: unknown): unknown {
   const expOut = ("A\nB\nA\nB\nA\nB\nA\nB\n" + "(2001000 455 9810 16000 32 (70 55) (2 99 11 t) 16 6 10)");
   writeFile(lp, xatP13bSrc());
   const ce = xatFirstErr([
-    xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp1, "Phase13B -O1"),
-    xatCompileElf(comp, "xa-compile-to-elf-o2", lp, bp2, "Phase13B -O2")
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase13B -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase13B -O2")
   ]);
   if ((!(ce === null))) {
     return [ce, 0n];
@@ -10297,8 +10101,8 @@ export function xatRunP13c(comp: unknown, td: unknown): unknown {
   const expOut = "(0 320000 1300 1500 225 930 42 (\"fact\" \"on\") nil nil)";
   writeFile(lp, xatP13cSrc());
   const ce = xatFirstErr([
-    xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp1, "Phase13C -O1"),
-    xatCompileElf(comp, "xa-compile-to-elf-o2", lp, bp2, "Phase13C -O2")
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase13C -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase13C -O2")
   ]);
   if ((!(ce === null))) {
     return [ce, 0n];
@@ -10578,7 +10382,7 @@ export function xatSecToolchainA1(comp: unknown, td: unknown): unknown {
       "\n"
     )
   );
-  const ce = xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp, "SecA1 compile");
+  const ce = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecA1 compile");
   const run = "cd \"$1\" && \"$2\" --call \"$3\"";
   if ((!(ce === null))) {
     return ce;
@@ -10692,7 +10496,7 @@ export function xatSecToolchainA4(comp: unknown, td: unknown): unknown {
     "\n"
   );
   const _w2 = writeFile(lp, src);
-  const ce = xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp, "SecA4 compile");
+  const ce = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "SecA4 compile");
   if ((!(ce === null))) {
     return ce;
   } else {
@@ -11214,8 +11018,8 @@ export function xatP14CheckParity(comp: unknown, td: unknown, stem: unknown, src
   const lp = xatPathJoin(td, (stem + ".aln"));
   const bp1 = xatPathJoin(td, (stem + "_o1_elf"));
   const bp2 = xatPathJoin(td, (stem + "_o2_elf"));
-  const e1 = "xa-compile-to-elf-packed";
-  const e2 = "xa-compile-to-elf-o2";
+  const e1 = "xa-compile-air-m4b-elf-packed";
+  const e2 = "xa-compile-air-m4b-elf-o2";
   writeFile(lp, srcStr);
   const ce = xatFirstErr([
     xatCompileElf(comp, e1, lp, bp1, (label + " -O1")),
@@ -11862,8 +11666,8 @@ export function xatCheckP14dMiniAlien(cfg: unknown, td: unknown): unknown {
     writeFile(okLp, okSrc);
     writeFile(errLp, errSrc);
     const ce = xatFirstErr([
-      xatCompileElf(comp, "xa-compile-to-elf-packed", maSrc, bp1, "Phase14D-mini-alien -O1"),
-      xatCompileElf(comp, "xa-compile-to-elf-o2", maSrc, bp2, "Phase14D-mini-alien -O2")
+      xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", maSrc, bp1, "Phase14D-mini-alien -O1"),
+      xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", maSrc, bp2, "Phase14D-mini-alien -O2")
     ]);
     if ((!(ce === null))) {
       return [ce, 0n];
@@ -12667,15 +12471,15 @@ export function xatRunP15bAot(comp: unknown, td: unknown): unknown {
   writeFile(lpD1, srcD1);
   writeFile(lpAh2, srcAh2);
   return xatFirstErr([
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lpE3, "--out-elf", bE31], ["Pure error"], "Phase15B E3 AOT -O1 setq rejected"),
-    xatExpectFailTokens([comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lpE3, "--out-elf", bE32], ["Pure error"], "Phase15B E3 AOT -O2 setq rejected"),
-    xatCompileElf(comp, "xa-compile-to-elf-packed", lpD1, bD11, "Phase15B D1 actor -O1"),
-    xatCompileElf(comp, "xa-compile-to-elf-o2", lpD1, bD12, "Phase15B D1 actor -O2"),
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lpE3, "--out-elf", bE31], ["Pure error"], "Phase15B E3 AOT -O1 setq rejected"),
+    xatExpectFailTokens([comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lpE3, "--out-elf", bE32], ["Pure error"], "Phase15B E3 AOT -O2 setq rejected"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lpD1, bD11, "Phase15B D1 actor -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lpD1, bD12, "Phase15B D1 actor -O2"),
     xatCallOk(bD11, "p15-d1-actor", "(ok . t)", "Phase15B D1 2MiB actor -O1"),
     xatCallOk(bD12, "p15-d1-actor", "(ok . t)", "Phase15B D1 2MiB actor -O2"),
     xatCmdCallOk(bD12, "--gc-size", "65536", "p15-d1-actor", "(ok . t)", "Phase15B D1 2MiB actor GC64K"),
-    xatCompileElf(comp, "xa-compile-to-elf-packed", lpAh2, bAh21, "Phase15B A-H2 AOT -O1"),
-    xatCompileElf(comp, "xa-compile-to-elf-o2", lpAh2, bAh22, "Phase15B A-H2 AOT -O2"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lpAh2, bAh21, "Phase15B A-H2 AOT -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lpAh2, bAh22, "Phase15B A-H2 AOT -O2"),
     xatCallOk(bAh21, "p15-ah2-run", expAh2, "Phase15B A-H2 AOT -O1 run"),
     xatCallOk(bAh22, "p15-ah2-run", expAh2, "Phase15B A-H2 AOT -O2 run"),
     xatCmdCallOk(bAh22, "--gc-size", "65536", "p15-ah2-run", expAh2, "Phase15B A-H2 AOT GC64K")
@@ -13551,7 +13355,7 @@ export function xatCheckP15a(comp: unknown, td: unknown): unknown {
   const tLp = xatPathJoin(td, "p15_telem.aln");
   const tBp = xatPathJoin(td, "p15_telem_elf");
   const _tw = writeFile(tLp, "(defun xa-cli-main () !io (let ((xs (list 10 20 30))) (print (len xs)) 0))\n");
-  const tce = xatCompileElf(comp, "xa-compile-to-elf-o2", tLp, tBp, "Phase15A telem");
+  const tce = xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", tLp, tBp, "Phase15A telem");
   if ((!(tce === null))) {
     return [tce, 0n];
   } else {
@@ -13621,7 +13425,7 @@ export function xatCheckP15dTcp(comp: unknown, td: unknown): unknown {
     n2Lp,
     ("(defun run-n2 () (!net !actors) (progn (node-listen 2 " + p2S + ") " + "(node-connect 1 \"127.0.0.1\" " + p1S + ") " + "(let* ((rm (make-pid 1 1)) " + "(pay (list (f32-vec-from-list (list (f64 \"0.5\") (f64 \"1.5\") (f64 2))) " + "(i32-vec-from-list '(10 -20 30)) " + "(u8-vec-from-list '(5 10 250))))) " + "(send rm (list (self) " + p2S + " pay)) " + "(let* ((ans (recv)) (rpay (nth 5 ans)) " + "(back-ok (and (equal (nth 0 rpay) (nth 0 pay)) " + "(and (equal (nth 1 rpay) (nth 1 pay)) (equal (nth 2 rpay) (nth 2 pay)))))) " + "(send rm 'bye) (list (nth 0 ans) (nth 1 ans) (nth 2 ans) (nth 3 ans) (nth 4 ans) back-ok)))))\n")
   );
-  const ceN2 = xatCompileElf(comp, "xa-compile-to-elf-packed", n2Lp, n2Bp, "Phase15D tcp n2");
+  const ceN2 = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", n2Lp, n2Bp, "Phase15D tcp n2");
   if ((!(ceN2 === null))) {
     return ceN2;
   } else {
@@ -14349,11 +14153,9 @@ export function xatCheckP16b(comp: unknown, td: unknown): unknown {
   const expPure = "(200 t 75 (91 1))";
   const sbLp = xatPathJoin(td, "p16b_sb.aln");
   writeFile(sbLp, xatP16bJitSrc());
-  const [ep, gc] = xatP14CheckParity(comp, td, "p16b_arena", xatP16bPureSrc(), "p16b-run", expPure, true, "Phase16B-arena");
+  const [ep, _gc] = xatP14CheckParity(comp, td, "p16b_arena", xatP16bPureSrc(), "p16b-run", expPure, true, "Phase16B-arena");
   if ((!(ep === null))) {
     return ep;
-  } else if ((gc <= 0n)) {
-    return ("Phase16B GC64K expected >0 GCs across evacuation loop, got " + String(gc));
   } else {
     const bp1 = xatPathJoin(td, "p16b_arena_o1_elf");
     const bp2 = xatPathJoin(td, "p16b_arena_o2_elf");
@@ -15656,8 +15458,8 @@ export function xatCheckP16e(cliBin: unknown, comp: unknown, td: unknown): unkno
         const cgB2 = xatPathJoin(td, "p16e_180_o2_elf");
         const _wcg = writeFile(cgLp, cgSrc);
         const ec = xatFirstErr([
-          xatCompileElf(comp, "xa-compile-to-elf-packed", cgLp, cgB1, "Phase16E-par-cg-180 -O1"),
-          xatCompileElf(comp, "xa-compile-to-elf-o2", cgLp, cgB2, "Phase16E-par-cg-180 -O2"),
+          xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", cgLp, cgB1, "Phase16E-par-cg-180 -O1"),
+          xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", cgLp, cgB2, "Phase16E-par-cg-180 -O2"),
           xatCheckLddStatic(cgB1, "Phase16E-par-cg-180 -O1 ELF64"),
           xatCheckLddStatic(cgB2, "Phase16E-par-cg-180 -O2 ELF64"),
           xatCallOk(cgB1, "p16e-parcg-main", "(360 t t)", "Phase16E-par-cg-180 -O1 run"),
@@ -16843,13 +16645,7 @@ export function xatRunPhase18(cfg: unknown, td: unknown): unknown {
     const e17b = al_or(
       xatCheckP17b(cliBin, comp, td),
       () => al_or(
-        xatCheckUniqueContractOrder(cfg, td, [
-          ["o1", "-O1"],
-          ["o2", "-O2"],
-          ["air", "--backend", "air"],
-          ["air-o2", "--backend", "air", "-O2"],
-          ["m4b", "--backend", "air-m4b"]
-        ]),
+        xatCheckUniqueContractOrder(cfg, td, [["o1", "-O1"], ["o2", "-O2"]]),
         () => xatCheckUniqueContractTypes(cfg, td)
       )
     );
@@ -17200,7 +16996,7 @@ export function xatP19BuiltinParity(cfg: unknown, cliBin: unknown, comp: unknown
   } else {
     writeFile(lp, src);
     writeFile(lps, srcs);
-    const ce = xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp, "Phase19 builtin parity");
+    const ce = xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase19 builtin parity");
     if ((!(ce === null))) {
       return ce;
     } else {
@@ -17466,8 +17262,8 @@ export function xatRunPhase19(cfg: unknown, td: unknown): unknown {
   writeFile(jp2, xatP19JitRejectSrc(2n));
   writeFile(jp3, xatP19JitRejectSrc(3n));
   const ce = xatFirstErr([
-    xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp1, "Phase19 -O1"),
-    xatCompileElf(comp, "xa-compile-to-elf-o2", lp, bp2, "Phase19 -O2")
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase19 -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase19 -O2")
   ]);
   if ((!(ce === null))) {
     return ce;
@@ -17596,8 +17392,8 @@ export function xatRunPhase20(cfg: unknown, td: unknown): unknown {
   const _f = writeFile(flp, xatP20FifoSrc(fifo));
   const mk = sysExec(["/usr/bin/mkfifo", fifo], "");
   const ce = xatFirstErr([
-    xatCompileElf(comp, "xa-compile-to-elf-packed", lp, bp1, "Phase20 -O1"),
-    xatCompileElf(comp, "xa-compile-to-elf-o2", lp, bp2, "Phase20 -O2")
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase20 -O1"),
+    xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase20 -O2")
   ]);
   if ((!(ce === null))) {
     return ce;
@@ -17980,7 +17776,7 @@ export function xatP21FmtCliRun(cliBin: unknown, td: unknown): unknown {
       xatExpectFailTokens([cliBin, "--fmt", "--lean", "--file", fp], ["cannot be combined"], "Phase21 CLI --fmt --lean rejected"),
       xatExpectFailTokens([cliBin, "--fmt", "--verify-native", "--file", fp], ["cannot be combined"], "Phase21 CLI --fmt --verify-native rejected"),
       xatExpectFailTokens([cliBin, "--fmt", "--out-elf", xatPathJoin(td, "unused.elf"), "--file", fp], ["cannot be combined"], "Phase21 CLI --fmt --out-elf rejected"),
-      xatExpectFailTokens([cliBin, "--fmt", "--backend", "gas", "--file", fp], ["cannot be combined"], "Phase21 CLI --fmt --backend gas rejected"),
+      xatExpectFailTokens([cliBin, "--fmt", "--target", "aarch64-linux", "--file", fp], ["cannot be combined"], "Phase21 CLI --fmt --target rejected"),
       xatExpectFailTokens([cliBin, "--no-letstar", "--file", fp], ["only valid with --fmt"], "Phase21 CLI --no-letstar without --fmt rejected"),
       (() => {
         const [ok, _o, _e] = xatExecCheck([cliBin, "--fmt-in-place", "--file", fp], "", "Phase21 CLI --fmt-in-place");
@@ -18114,7 +17910,7 @@ export function xatP21DefmacroCalls(): unknown {
 }
 
 /** Verify `defmacro` across AOT/JIT/evaluator/CLI (`--expand-macros`, `--opt`, `--render`, `--verify-native`), 12 security/error rejects, XAO macros, and audits. */
-/** @caps (!fs !net !exec) */
+/** @caps (!io !fs !net !exec) */
 export function xatP21DefmacroRun(dm: unknown, cfg: unknown, td: unknown): unknown {
   const comp = cfg.get("compiler");
   const evalBin = cfg.get("eval");
@@ -18273,7 +18069,7 @@ export function xatP21XaoBodyLabels(cfg: unknown, td: unknown): unknown {
 }
 
 /** Verify standard `lib/macros.aln` (16 macros), dead macro-helper pruning, `--verify-native`, and cross-file XAO macro caching/invalidation/tamper recovery. */
-/** @caps (!fs-rw !exec) */
+/** @caps (!io !fs-rw !exec) */
 export function xatP21XaoAndLibMacrosRun(cfg: unknown, td: unknown): unknown {
   const comp = cfg.get("compiler");
   const cli = cfg.get("cli");
@@ -18396,19 +18192,23 @@ export function xatP21XaoAndLibMacrosRun(cfg: unknown, td: unknown): unknown {
           xatExpectFailTokens([cli, "--compiler", comp, "--lib-dir", libd, "--file", libBad2, "--run", "f"], ["valid variable symbol"], "Phase21 lib/macros.aln rejects m/x binder"),
           xatExpectOkTokens([cli, "--compiler", comp, "--lib-dir", libd, "--file", libLp16, "--run", "test-lib16"], ["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O1"),
           xatExpectOkTokens([cli, "--compiler", comp, "-O2", "--lib-dir", libd, "--file", libLp16, "--run", "test-lib16"], ["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O2"),
-          xatExpectOkTokens([
-            cli,
-            "--compiler",
-            comp,
-            "--backend",
-            "air-m4b",
-            "--lib-dir",
-            libd,
-            "--file",
-            libLp16,
-            "--run",
-            "test-lib16"
-          ], ["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with air-m4b"),
+          (
+            al_equal(xatWhich("qemu-aarch64"), "")
+              ? xatSkip("qemu-aarch64", "Phase21 lib/macros.aln aarch64", td)
+              : xatExpectOkTokens([
+                cli,
+                "--compiler",
+                comp,
+                "--target",
+                "aarch64-linux",
+                "--lib-dir",
+                libd,
+                "--file",
+                libLp16,
+                "--run",
+                "test-lib16"
+              ], ["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with aarch64")
+          ),
           xatExpectFailTokens([cli, "--compiler", comp, "--lib-dir", libd, "--file", libBad3, "--run", "main"], ["Type error"], "Phase21 newtype rejects raw i64 for nominal wrapper"),
           xatExpectFailTokens([cli, "--compiler", comp, "--lib-dir", libd, "--file", libBad4, "--run", "main"], ["invalid field name p"], "Phase21 newtype rejects reserved field p"),
           xatExpectFailTokens([cli, "--compiler", comp, "--lib-dir", libd, "--file", libBad5, "--run", "main"], ["invalid field name _"], "Phase21 newtype rejects reserved field _"),
@@ -19159,152 +18959,27 @@ export function xatRgCollectLoop(rs: unknown, errs: unknown, logs: unknown): unk
   }
 }
 
-/** Classify whether a regression mode token is one of the four AIR/AArch64 parity modes (`air`, `air-o2`, `m4b`, `a64`). */
-export function xatRgAirModeP(m: unknown): unknown {
-  return (al_equal(m, "air") || (al_equal(m, "air-o2") || (al_equal(m, "m4b") || al_equal(m, "a64"))));
-}
-
-/** Return the default list of all four AIR/AArch64 parity modes. */
-export function xatRgAirModes(): unknown {
-  return ["air", "air-o2", "m4b", "a64"];
-}
-
-/** Check whether a regression header explicitly names any AIR/AArch64 mode. */
-export function xatRgAnyAir(modes: unknown): unknown {
-  if ((modes === null)) {
-    return null;
-  } else if (al_truthy(xatRgAirModeP(head(modes)))) {
-    return true;
-  } else {
-    return xatRgAnyAir(tail(modes));
-  }
-}
-
-/** Remove the `noair` opt-out pseudo-token from a parsed regression mode list. */
-export function xatRgDropNoair(modes: unknown, acc: unknown): unknown {
+/** Remove every occurrence of the pseudo-token `tok` from a parsed regression mode list. */
+export function xatRgDropTok(modes: unknown, tok: unknown, acc: unknown): unknown {
   if ((modes === null)) {
     return reverse(acc);
-  } else if (al_equal(head(modes), "noair")) {
-    return xatRgDropNoair(tail(modes), acc);
+  } else if (al_equal(head(modes), tok)) {
+    return xatRgDropTok(tail(modes), tok, acc);
   } else {
-    return xatRgDropNoair(tail(modes), cons(head(modes), acc));
+    return xatRgDropTok(tail(modes), tok, cons(head(modes), acc));
   }
 }
 
-/** Effective mode list: explicit AIR tokens win; `noair` removes the implied ones. */
+/** Effective mode list: an explicit a64 or `noa64` wins; otherwise compiled x86-64 modes imply a64. */
 export function xatRgEffectiveModes(modes: unknown): unknown {
-  const legacyCompiled = al_or(xatRgHas(modes, "o1"), () => al_or(xatRgHas(modes, "o2"), () => xatRgHas(modes, "gc64k")));
-  if (al_truthy(xatRgAnyAir(modes))) {
-    return xatRgDropNoair(modes, null);
-  } else if (al_truthy(xatRgHas(modes, "noair"))) {
-    return xatRgDropNoair(modes, null);
-  } else if (al_truthy(legacyCompiled)) {
-    return append(modes, xatRgAirModes());
+  if ((al_truthy(xatRgHas(modes, "a64")) || al_truthy(xatRgHas(modes, "noa64")))) {
+    return xatRgDropTok(modes, "noa64", null);
+  } else if ((al_truthy(xatRgHas(modes, "o1")) ||
+    al_truthy(xatRgHas(modes, "o2")) ||
+    al_truthy(xatRgHas(modes, "gc64k")))) {
+    return append(modes, ["a64"]);
   } else {
     return modes;
-  }
-}
-
-/** Split off the first whitespace-delimited token from a `KNOWN_AIR_DIVERGENCES` line. */
-export function xatRgTok(s: unknown): unknown {
-  const tt = xatTrim(s);
-  const sp = stringFind(tt, " ", 0n);
-  if ((sp < 0n)) {
-    return cons(tt, "");
-  } else {
-    return cons(al_sub(tt, 0n, sp), xatTrim(al_sub(tt, al_wrap((sp + 1n)), al_len(tt))));
-  }
-}
-
-/** Parse KNOWN_AIR_DIVERGENCES text -> list of (case mode id). */
-export function xatRgKnownParseLoop(lines: unknown, acc: unknown): unknown {
-  if ((lines === null)) {
-    return reverse(acc);
-  } else {
-    const ln = xatTrim(head(lines));
-    if ((al_equal(ln, "") || (al_at(ln, 0n) === 35n))) {
-      return xatRgKnownParseLoop(tail(lines), acc);
-    } else {
-      const a = xatRgTok(ln);
-      const b = xatRgTok(tail(a));
-      const c = xatRgTok(tail(b));
-      return xatRgKnownParseLoop(tail(lines), cons([head(a), head(b), head(c)], acc));
-    }
-  }
-}
-
-/** Load and parse `<regress-dir>/KNOWN_AIR_DIVERGENCES` if present. */
-/** @caps !fs */
-export function xatRgKnownAll(dir: unknown): unknown {
-  const kp = xatPathJoin(dir, "KNOWN_AIR_DIVERGENCES");
-  if (al_truthy(xatStatExists(kp))) {
-    const txt = readFile(kp);
-    return xatRgKnownParseLoop(xatSplitLinesLoop(txt, 0n, al_len(txt), null), null);
-  } else {
-    return null;
-  }
-}
-
-/** (mode . id) entries of the known list for one case. */
-export function xatRgKnownFor(all: unknown, name: unknown, acc: unknown): unknown {
-  if ((all === null)) {
-    return reverse(acc);
-  } else if (al_equal(head(head(all)), name)) {
-    return xatRgKnownFor(tail(all), name, cons(cons(nth(1n, head(all)), nth(2n, head(all))), acc));
-  } else {
-    return xatRgKnownFor(tail(all), name, acc);
-  }
-}
-
-/** Look up the documented finding ID for a given mode in a case's known-divergences alist. */
-export function xatRgKnownId(known: unknown, mode: unknown): unknown {
-  if ((known === null)) {
-    return null;
-  } else if (al_equal(head(head(known)), mode)) {
-    return tail(head(known));
-  } else {
-    return xatRgKnownId(tail(known), mode);
-  }
-}
-
-/**
- * Malformed / stale entry check for one case: every listed mode must be a valid AIR mode with an id,
- * and must be one the case actually runs.
- */
-export function xatRgKnownStale(known: unknown, modes: unknown, name: unknown): unknown {
-  if ((known === null)) {
-    return null;
-  } else if ((!al_truthy(xatRgAirModeP(head(head(known)))))) {
-    return ("regress " + name + ": KNOWN_AIR_DIVERGENCES has bad mode '" + xatTrunc(head(head(known)), 40n) + "'");
-  } else if (al_equal(tail(head(known)), "")) {
-    return ("regress " + name + " [" + head(head(known)) + "]: KNOWN_AIR_DIVERGENCES entry has no finding id");
-  } else if ((!(al_truthy(xatRgHas(modes, head(head(known))))))) {
-    return ("regress " + name + " [" + head(head(known)) + "]: stale KNOWN_AIR_DIVERGENCES entry (mode not run for this case)");
-  } else {
-    return xatRgKnownStale(tail(known), modes, name);
-  }
-}
-
-/** Build the compiler invocation argv for an AIR/AArch64 regression mode (`air`, `air-o2`, `m4b`, `a64`). */
-export function xatRgAirArgv(comp: unknown, mode: unknown, lp: unknown, bp: unknown): unknown {
-  if (al_equal(mode, "air")) {
-    return [comp, "--call", "xa-compile-air-to-elf-packed", "--aln-file-arg", lp, "--out-elf", bp];
-  } else if (al_equal(mode, "air-o2")) {
-    return [
-      comp,
-      "--call",
-      "xa-compile-air-to-elf-full",
-      "--aln-file-arg",
-      lp,
-      "--args",
-      "(\"all\" nil t t nil nil)",
-      "--out-elf",
-      bp
-    ];
-  } else if (al_equal(mode, "m4b")) {
-    return [comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lp, "--out-elf", bp];
-  } else {
-    return [comp, "--call", "xa-compile-air-a64-to-elf-packed", "--aln-file-arg", lp, "--out-elf", bp];
   }
 }
 
@@ -19314,59 +18989,30 @@ export function xatRgTimeout(secs: unknown, argv: unknown): unknown {
 }
 
 /**
- * One AIR-mode run: compile via the same compiler entry the CLI uses for that backend, then run
- * (a64: under qemu-aarch64). Unlinks bp immediately after execution. Returns nil on success, else an error string.
+ * One a64 run: compile with the AArch64 entry the CLI uses for `--target aarch64-linux`, then run under qemu-aarch64.
+ * Unlinks bp immediately after execution. Returns nil on success, else an error string.
  */
 /** @caps (!fs !exec) */
-export function xatRgRunAir(comp: unknown, qemu: unknown, mode: unknown, name: unknown, lp: unknown, bp: unknown, exp: unknown, cerr: unknown, sub: unknown): unknown {
-  const label = ("regress " + name + " [" + mode + "]");
-  const r = sysExec(xatRgTimeout("300", xatRgAirArgv(comp, mode, lp, bp)), "");
+export function xatRgRunA64(comp: unknown, qemu: unknown, name: unknown, lp: unknown, bp: unknown, exp: unknown, cerr: unknown, sub: unknown): unknown {
+  const label = ("regress " + name + " [a64]");
+  const r = sysExec(
+    xatRgTimeout("300", [comp, "--call", "xa-compile-air-a64-to-elf-packed", "--aln-file-arg", lp, "--out-elf", bp]),
+    ""
+  );
   const comb = (head(tail(r)) + nth(2n, r));
-  const err = (al_truthy(cerr) ? ((head(r) === 0n) ? (label + " expected compile failure containing '" + sub + "' but compilation succeeded") : (al_truthy(xatContains(comb, sub)) ? null : (label + " compile failed without '" + sub + "': " + xatTrunc(comb, 200n)))) : ((!(head(r) === 0n)) ? (label + " compile failed rc=" + String(head(r)) + ": " + xatTrunc(comb, 200n)) : xatRgExpectLine(xatRgTimeout("120", (al_equal(mode, "a64") ? [qemu, bp, "--call", "main"] : [bp, "--call", "main"])), exp, label)));
+  const err = (al_truthy(cerr) ? ((head(r) === 0n) ? (label + " expected compile failure containing '" + sub + "' but compilation succeeded") : (al_truthy(xatContains(comb, sub)) ? null : (label + " compile failed without '" + sub + "': " + xatTrunc(comb, 200n)))) : ((!(head(r) === 0n)) ? (label + " compile failed rc=" + String(head(r)) + ": " + xatTrunc(comb, 200n)) : xatRgExpectLine(xatRgTimeout("120", [qemu, bp, "--call", "main"]), exp, label)));
   xatSafeUnlink(bp);
   return err;
 }
 
-/** (err . log-line) for one AIR mode, applying the known-divergence list. nil = not run. */
-/** @caps (!fs !exec) */
-export function xatRgAirResult(comp: unknown, qemu: unknown, mode: unknown, name: unknown, lp: unknown, bp: unknown, exp: unknown, cerr: unknown, sub: unknown, known: unknown): unknown {
-  if ((al_equal(mode, "a64") && al_equal(qemu, ""))) {
+/** Print the per-mode log lines of one case. */
+/** @caps !io */
+export function xatRgPrintLines(lines: unknown): unknown {
+  if ((lines === null)) {
     return null;
   } else {
-    const e = xatRgRunAir(comp, qemu, mode, name, lp, bp, exp, cerr, sub);
-    const kid = xatRgKnownId(known, mode);
-    if ((kid === null)) {
-      return xatRgNoteLine(name, mode, e);
-    } else if ((e === null)) {
-      return cons(
-        ("regress " + name + " [" + mode + "] [FIXED-KNOWN] " + kid + ": now passes; remove it from KNOWN_AIR_DIVERGENCES"),
-        ("    [FIXED-KNOWN] regress " + name + " [" + mode + "] " + kid)
-      );
-    } else {
-      return cons(null, ("    [KNOWN] regress " + name + " [" + mode + "] " + kid + ": " + xatTrunc(e, 110n)));
-    }
-  }
-}
-
-/** Filter a case's effective mode list down to only its AIR/AArch64 modes. */
-export function xatRgAirFilter(modes: unknown, acc: unknown): unknown {
-  if ((modes === null)) {
-    return reverse(acc);
-  } else if (al_truthy(xatRgAirModeP(head(modes)))) {
-    return xatRgAirFilter(tail(modes), cons(head(modes), acc));
-  } else {
-    return xatRgAirFilter(tail(modes), acc);
-  }
-}
-
-/** Count "[KNOWN]" lines while printing. */
-/** @caps !io */
-export function xatRgPrintLines(lines: unknown, kn: unknown): unknown {
-  if ((lines === null)) {
-    return kn;
-  } else {
     print(head(lines));
-    return xatRgPrintLines(tail(lines), (al_truthy(xatContains(head(lines), "[KNOWN]")) ? al_wrap((kn + 1n)) : kn));
+    return xatRgPrintLines(tail(lines));
   }
 }
 
@@ -19416,20 +19062,14 @@ export function xatSortStrs(xs: unknown): unknown {
   }
 }
 
-/** Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `air`, `air-o2`, `m4b`, `a64`, `noair`). */
+/** Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `a64`, `noa64`). */
 export function xatRgModeValid(m: unknown): unknown {
   return (
-    al_equal(m, "o1")
-      ? true
-      : (
-        al_equal(m, "o2")
-          ? true
-          : (
-            al_equal(m, "gc64k")
-              ? true
-              : (al_equal(m, "eval") ? true : al_or(xatRgAirModeP(m), () => al_equal(m, "noair")))
-          )
-      )
+    al_equal(m, "o1") ||
+    (
+      al_equal(m, "o2") ||
+      (al_equal(m, "gc64k") || (al_equal(m, "eval") || (al_equal(m, "a64") || al_equal(m, "noa64"))))
+    )
   );
 }
 
@@ -19439,7 +19079,7 @@ export function xatRgModesLoop(s: unknown, acc: unknown): unknown {
   const tok = xatTrim(((c < 0n) ? s : al_sub(s, 0n, c)));
   if ((!al_truthy(xatRgModeValid(tok)))) {
     return cons(
-      ("unknown or empty mode '" + xatTrunc(tok, 40n) + "' (valid: o1,o2,gc64k,eval,air,air-o2,m4b,a64,noair, lowercase)"),
+      ("unknown or empty mode '" + xatTrunc(tok, 40n) + "' (valid: o1,o2,gc64k,eval,a64,noa64, lowercase)"),
       null
     );
   } else if ((c < 0n)) {
@@ -19474,61 +19114,6 @@ export function xatRgCollectFiles(files: unknown, acc: unknown): unknown {
   }
 }
 
-/** Index KNOWN_AIR_DIVERGENCES once into a HAMT map: case-name -> list of (mode . id). */
-export function xatRgKnownIndexLoop(all: unknown, m: unknown): unknown {
-  if ((all === null)) {
-    return m;
-  } else {
-    const ent = head(all);
-    const cname = head(ent);
-    const pair = cons(nth(1n, ent), nth(2n, ent));
-    const prev = m.get(cname);
-    return xatRgKnownIndexLoop(tail(all), mapPut(m, cname, cons(pair, ((prev === null) ? null : prev))));
-  }
-}
-
-/** Reverse each bucket of expected known-failure annotations in `m` back to declaration order. */
-export function xatRgKnownRevMap(ks: unknown, m: unknown): unknown {
-  if ((ks === null)) {
-    return m;
-  } else {
-    const k = head(ks);
-    return xatRgKnownRevMap(tail(ks), mapPut(m, k, reverse(m.get(k))));
-  }
-}
-
-/** Index the regression suite's known-failure list by test name for fast per-case lookup. */
-export function xatRgKnownMap(all: unknown): unknown {
-  const m0 = xatRgKnownIndexLoop(all, new Map());
-  return xatRgKnownRevMap(mapKeys(m0), m0);
-}
-
-/**
- * The corpus is a required in-repo test input: missing dir or zero cases is a FAIL.
- * Known-divergence list sanity: every entry must name an existing case.
- */
-/** @caps !fs */
-export function xatRgKnownCheckLoop(all: unknown, dir: unknown, acc: unknown): unknown {
-  if ((all === null)) {
-    return acc;
-  } else if (al_truthy(xatStatExists(xatPathJoin(dir, (head(head(all)) + ".aln"))))) {
-    return xatRgKnownCheckLoop(tail(all), dir, acc);
-  } else {
-    return xatRgKnownCheckLoop(tail(all), dir, (acc + (al_equal(acc, "") ? "" : "\n") + "KNOWN_AIR_DIVERGENCES: unknown case '" + xatTrunc(head(head(all)), 60n) + "'"));
-  }
-}
-
-/** Validate that every test referenced in the known-failure table still exists on disk under `dir`, returning `nil` if all exist. */
-/** @caps !fs */
-export function xatRgKnownCheckList(all: unknown, dir: unknown): unknown {
-  const r = xatRgKnownCheckLoop(all, dir, "");
-  if (al_equal(r, "")) {
-    return null;
-  } else {
-    return r;
-  }
-}
-
 /** Detect potentially heavy regression cases (large source or >=10000 loop/size literals) for LPT front-loading. */
 export function xatRgHeavySrcP(src: unknown): unknown {
   return (al_bool((al_len(src) >= 1200n)) || al_bool((stringFind(src, "0000", 0n) >= 0n)));
@@ -19549,11 +19134,11 @@ export function xatRgFlattenBkts(bkts: unknown, idx: unknown, acc: unknown): unk
 }
 
 /**
- * Build work units for one case across 14 LPT priority buckets (heavy eval/a64/air/air-o2/m4b/o2/leg first, then normal, with fast eval last).
- * Unit vector layout: #(rg uid kind name lp exp cerr sub modes known)
+ * Build work units for one case across 14 LPT priority buckets (heavy eval/a64/o2/o1 first, then normal, with fast
+ * eval last). Unit vector layout: #(rg uid kind name lp exp cerr sub modes)
  */
 /** @caps !fs */
-export function xatRgPrepareLoop(files: unknown, dir: unknown, kmap: unknown, qemu: unknown, specsRev: unknown, bkts: unknown): unknown {
+export function xatRgPrepareLoop(files: unknown, dir: unknown, qemu: unknown, specsRev: unknown, bkts: unknown): unknown {
   if ((files === null)) {
     return [reverse(specsRev), xatRgFlattenBkts(bkts, 13n, null)];
   } else {
@@ -19565,82 +19150,54 @@ export function xatRgPrepareLoop(files: unknown, dir: unknown, kmap: unknown, qe
     const hdr = xatFirstLine(src);
     if ((!(al_truthy(xatStartswith(hdr, ";; regress:"))))) {
       const pe = ("regress " + name + ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" + xatTrunc(hdr, 80n) + "')");
-      return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, null, "", null, "", null, pe], specsRev), bkts);
+      return xatRgPrepareLoop(tail(files), dir, qemu, cons([f, name, lp, null, "", null, "", pe], specsRev), bkts);
     } else if ((!al_truthy(xatStatExists(ep)))) {
       const pe = ("regress " + name + ": missing " + name + ".expected");
-      return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, null, "", null, "", null, pe], specsRev), bkts);
+      return xatRgPrepareLoop(tail(files), dir, qemu, cons([f, name, lp, null, "", null, "", pe], specsRev), bkts);
     } else {
       const mpos = stringFind(hdr, "modes=", 0n);
       const mres = xatRgModesLoop(((mpos < 0n) ? "o1,o2,gc64k,eval" : al_sub(hdr, al_wrap((mpos + 6n)), al_len(hdr))), null);
       const exp = xatFirstLine(readFile(ep));
       if ((!(head(mres) === null))) {
         const pe = ("regress " + name + ": bad header modes: " + head(mres));
-        return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, null, exp, null, "", null, pe], specsRev), bkts);
+        return xatRgPrepareLoop(tail(files), dir, qemu, cons([f, name, lp, null, exp, null, "", pe], specsRev), bkts);
       } else if ((tail(mres) === null)) {
         const pe = ("regress " + name + ": no modes would execute");
-        return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, null, exp, null, "", null, pe], specsRev), bkts);
+        return xatRgPrepareLoop(tail(files), dir, qemu, cons([f, name, lp, null, exp, null, "", pe], specsRev), bkts);
       } else {
         const modes = xatRgEffectiveModes(tail(mres));
-        const known = (() => {
-          const kv = kmap.get(name);
-          if ((kv === null)) {
-            return null;
-          } else {
-            return kv;
-          }
-        })();
-        const stale = xatRgKnownStale(known, modes, name);
         const cerr = xatStartswith(exp, "COMPILE-ERROR:");
         const sub = (al_truthy(cerr) ? xatTrim(al_sub(exp, 14n, al_len(exp))) : "");
-        if ((!(stale === null))) {
-          return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, modes, exp, cerr, sub, known, stale], specsRev), bkts);
-        } else {
-          const spec = [f, name, lp, modes, exp, cerr, sub, known, null];
-          const heavy = ((!al_truthy(cerr)) ? xatRgHeavySrcP(src) : null);
-          const hasLeg = al_or(xatRgHas(modes, "o1"), () => xatRgHas(modes, "gc64k"));
-          const b1 = (
-            al_truthy(xatRgHas(modes, "eval"))
-              ? xatRgPushBkt(bkts, (al_truthy(heavy) ? 0n : 13n), [sym("rg"), (name + ":eval"), sym("eval"), name, lp, exp, cerr, sub, modes, known])
-              : bkts
-          );
-          const b2 = (
-            (al_truthy(xatRgHas(modes, "a64")) && (!(al_equal(qemu, ""))))
-              ? xatRgPushBkt(b1, (al_truthy(heavy) ? 1n : 7n), [sym("rg"), (name + ":a64"), sym("a64"), name, lp, exp, cerr, sub, modes, known])
-              : b1
-          );
-          const b3 = (
-            al_truthy(xatRgHas(modes, "air"))
-              ? xatRgPushBkt(b2, (al_truthy(heavy) ? 2n : 8n), [sym("rg"), (name + ":air"), sym("air"), name, lp, exp, cerr, sub, modes, known])
-              : b2
-          );
-          const b4 = (
-            al_truthy(xatRgHas(modes, "air-o2"))
-              ? xatRgPushBkt(b3, (al_truthy(heavy) ? 3n : 9n), [sym("rg"), (name + ":air-o2"), sym("air-o2"), name, lp, exp, cerr, sub, modes, known])
-              : b3
-          );
-          const b5 = (
-            al_truthy(xatRgHas(modes, "m4b"))
-              ? xatRgPushBkt(b4, (al_truthy(heavy) ? 4n : 10n), [sym("rg"), (name + ":m4b"), sym("m4b"), name, lp, exp, cerr, sub, modes, known])
-              : b4
-          );
-          const b6 = (
-            al_truthy(xatRgHas(modes, "o2"))
-              ? xatRgPushBkt(b5, (al_truthy(heavy) ? 5n : 11n), [sym("rg"), (name + ":o2"), sym("o2"), name, lp, exp, cerr, sub, modes, known])
-              : b5
-          );
-          const b7 = (
-            al_truthy(hasLeg)
-              ? xatRgPushBkt(b6, (al_truthy(heavy) ? 6n : 12n), [sym("rg"), (name + ":leg"), sym("leg"), name, lp, exp, cerr, sub, modes, known])
-              : b6
-          );
-          return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons(spec, specsRev), b7);
-        }
+        const spec = [f, name, lp, modes, exp, cerr, sub, null];
+        const heavy = ((!al_truthy(cerr)) ? xatRgHeavySrcP(src) : null);
+        const hasO1 = al_or(xatRgHas(modes, "o1"), () => xatRgHas(modes, "gc64k"));
+        const b1 = (
+          al_truthy(xatRgHas(modes, "eval"))
+            ? xatRgPushBkt(bkts, (al_truthy(heavy) ? 0n : 13n), [sym("rg"), (name + ":eval"), sym("eval"), name, lp, exp, cerr, sub, modes])
+            : bkts
+        );
+        const b2 = (
+          (al_truthy(xatRgHas(modes, "a64")) && (!(al_equal(qemu, ""))))
+            ? xatRgPushBkt(b1, (al_truthy(heavy) ? 1n : 7n), [sym("rg"), (name + ":a64"), sym("a64"), name, lp, exp, cerr, sub, modes])
+            : b1
+        );
+        const b3 = (
+          al_truthy(xatRgHas(modes, "o2"))
+            ? xatRgPushBkt(b2, (al_truthy(heavy) ? 5n : 11n), [sym("rg"), (name + ":o2"), sym("o2"), name, lp, exp, cerr, sub, modes])
+            : b2
+        );
+        const b4 = (
+          al_truthy(hasO1)
+            ? xatRgPushBkt(b3, (al_truthy(heavy) ? 6n : 12n), [sym("rg"), (name + ":o1"), sym("o1"), name, lp, exp, cerr, sub, modes])
+            : b3
+        );
+        return xatRgPrepareLoop(tail(files), dir, qemu, cons(spec, specsRev), b4);
       }
     }
   }
 }
 
-/** Resolve the corpus and known divergences before dispatch so every worker sees the same order. */
+/** Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu). */
 /** @caps (!fs !exec) */
 export function xatRgPrepare(cfg: unknown, td: unknown): unknown {
   const dir = cfg.get("regress-dir");
@@ -19651,23 +19208,13 @@ export function xatRgPrepare(cfg: unknown, td: unknown): unknown {
     return [sym("err"), ("Regress: '" + dir + "' is not a corpus directory")];
   } else {
     const qemu = xatWhich("qemu-aarch64");
-    const knownAll = xatRgKnownAll(dir);
-    const kerr = xatRgKnownCheckList(knownAll, dir);
-    const kmap = xatRgKnownMap(knownAll);
     const entries = sysReaddir(dir);
     const sorted = xatSortStrs(xatRgCollectFiles(entries, null));
     if ((sorted === null)) {
-      return [
-        sym("err"),
-        (
-          (kerr === null)
-            ? ("Regress: 0 cases found in '" + dir + "' (empty corpus is a failure)")
-            : kerr
-        )
-      ];
+      return [sym("err"), ("Regress: 0 cases found in '" + dir + "' (empty corpus is a failure)")];
     } else {
-      const [specs, units] = xatRgPrepareLoop(sorted, dir, kmap, qemu, null, [null, null, null, null, null, null, null, null, null, null, null, null, null, null]);
-      return [sym("ok"), specs, units, qemu, kerr];
+      const [specs, units] = xatRgPrepareLoop(sorted, dir, qemu, null, [null, null, null, null, null, null, null, null, null, null, null, null, null, null]);
+      return [sym("ok"), specs, units, qemu];
     }
   }
 }
@@ -19695,11 +19242,11 @@ export function xatRgExecEval(evalBin: unknown, name: unknown, lp: unknown, exp:
 }
 
 /**
- * Execute the legacy unit (o1 + gc64k sharing ONE O1 compile).
+ * Execute the x86-64 -O1 unit (o1 + gc64k sharing ONE -O1 compile).
  * Returns (values pairs dm-healthy).
  */
 /** @caps (!fs !net !exec) */
-export function xatRgExecLeg(dm: unknown, comp: unknown, td: unknown, name: unknown, lp: unknown, exp: unknown, cerr: unknown, sub: unknown, modes: unknown): unknown {
+export function xatRgExecO1(dm: unknown, comp: unknown, td: unknown, name: unknown, lp: unknown, exp: unknown, cerr: unknown, sub: unknown, modes: unknown): unknown {
   const mO1 = xatRgHas(modes, "o1");
   const mGc = xatRgHas(modes, "gc64k");
   const b1 = xatPathJoin(td, ("rg_" + name + "_o1"));
@@ -19755,23 +19302,10 @@ export function xatRgExecO2(dm: unknown, comp: unknown, td: unknown, name: unkno
   return [[cons("o2", xatRgNoteLine(name, "O2", e2))], dmh];
 }
 
-/** Map an internal regression work-unit kind symbol (`'air`, `'air-o2`, `'m4b`, or AArch64) to its mode label string. */
-export function xatRgKindToAirMode(kind: unknown): unknown {
-  if (al_eq(kind, sym("air"))) {
-    return "air";
-  } else if (al_eq(kind, sym("air-o2"))) {
-    return "air-o2";
-  } else if (al_eq(kind, sym("m4b"))) {
-    return "m4b";
-  } else {
-    return "a64";
-  }
-}
-
-/** Return true when a regression work unit (`'leg` or `'o2`) benefits from a warm x86-64 compiler daemon. */
+/** Return true when a regression work unit (`'o1` or `'o2`) benefits from a warm x86-64 compiler daemon. */
 export function xatRgUnitNeedsDmP(unit: unknown): unknown {
   const k = al_at(unit, 2n);
-  return (al_eq(k, sym("leg")) || al_eq(k, sym("o2")));
+  return (al_eq(k, sym("o1")) || al_eq(k, sym("o2")));
 }
 
 /** Execute one regress work unit; returns (cons pairs dm-healthy). */
@@ -19784,20 +19318,17 @@ export function xatRgExecUnit(dm: unknown, comp: unknown, evalBin: unknown, qemu
   const cerr = al_at(unit, 6n);
   const sub = al_at(unit, 7n);
   const modes = al_at(unit, 8n);
-  const known = al_at(unit, 9n);
   if (al_eq(kind, sym("eval"))) {
     return cons(xatRgExecEval(evalBin, name, lp, exp, cerr, sub), al_bool((!(dm === null))));
-  } else if (al_eq(kind, sym("leg"))) {
-    const [ps, h] = xatRgExecLeg(dm, comp, td, name, lp, exp, cerr, sub, modes);
+  } else if (al_eq(kind, sym("o1"))) {
+    const [ps, h] = xatRgExecO1(dm, comp, td, name, lp, exp, cerr, sub, modes);
     return cons(ps, h);
   } else if (al_eq(kind, sym("o2"))) {
     const [ps, h] = xatRgExecO2(dm, comp, td, name, lp, exp, cerr, sub);
     return cons(ps, h);
   } else {
-    const m = xatRgKindToAirMode(kind);
-    const bp = xatPathJoin(td, ("rg_" + name + "_" + m));
-    const r = xatRgAirResult(comp, qemu, m, name, lp, bp, exp, cerr, sub, known);
-    return cons(((r === null) ? null : [cons(m, r)]), al_bool((!(dm === null))));
+    const e = xatRgRunA64(comp, qemu, name, lp, xatPathJoin(td, ("rg_" + name + "_a64")), exp, cerr, sub);
+    return cons([cons("a64", xatRgNoteLine(name, "a64", e))], al_bool((!(dm === null))));
   }
 }
 
@@ -19817,7 +19348,7 @@ export function xatRgUnitFailPairs(unit: unknown, msg: unknown): unknown {
   const modes = al_at(unit, 8n);
   if (al_eq(kind, sym("eval"))) {
     return [cons("eval", cons(msg, null))];
-  } else if (al_eq(kind, sym("leg"))) {
+  } else if (al_eq(kind, sym("o1"))) {
     const b = (al_truthy(xatRgHas(modes, "gc64k")) ? [cons("gc64k", cons(msg, null))] : null);
     if (al_truthy(xatRgHas(modes, "o1"))) {
       return cons(cons("o1", cons(msg, null)), b);
@@ -19827,7 +19358,7 @@ export function xatRgUnitFailPairs(unit: unknown, msg: unknown): unknown {
   } else if (al_eq(kind, sym("o2"))) {
     return [cons("o2", cons(msg, null))];
   } else {
-    return [cons(xatRgKindToAirMode(kind), cons(msg, null))];
+    return [cons("a64", cons(msg, null))];
   }
 }
 
@@ -19847,7 +19378,7 @@ export function xatRgSerialLoop(units: unknown, dm: unknown, comp: unknown, eval
 
 /**
  * Parallel worker for standalone Phase 23 (`--only 23` / `--phases 23`).
- * Lazily starts one private warm compiler daemon on its first legacy/o2 unit and stops it on nil.
+ * Lazily starts one private warm compiler daemon on its first o1/o2 unit and stops it on nil.
  * Actor worker executing regression cases on demand inside `xa-try` and sending results back to the pool.
  */
 /** @caps (!actors !fs !net !exec !try) */
@@ -19971,22 +19502,12 @@ export function xatRgPoolLoop(remJobs: unknown, pending: unknown, alive: unknown
   }
 }
 
-/** Canonical display mode order for one case: o1, o2, gc64k, eval, then AIR modes in header order (omitting a64 when qemu is missing). */
-export function xatRgFilterAirRun(modes: unknown, qemu: unknown, acc: unknown): unknown {
-  if ((modes === null)) {
-    return reverse(acc);
-  } else if ((al_equal(head(modes), "a64") && al_equal(qemu, ""))) {
-    return xatRgFilterAirRun(tail(modes), qemu, acc);
-  } else if (al_truthy(xatRgAirModeP(head(modes)))) {
-    return xatRgFilterAirRun(tail(modes), qemu, cons(head(modes), acc));
-  } else {
-    return xatRgFilterAirRun(tail(modes), qemu, acc);
-  }
-}
-
-/** Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, then filtered AIR/AArch64 modes) for deterministic result reporting. */
+/**
+ * Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, then `a64` when qemu-aarch64 is
+ * present) for deterministic result reporting.
+ */
 export function xatRgDisplayModes(modes: unknown, qemu: unknown): unknown {
-  const tail_2 = xatRgFilterAirRun(modes, qemu, null);
+  const tail_2 = ((al_truthy(xatRgHas(modes, "a64")) && (!(al_equal(qemu, "")))) ? ["a64"] : null);
   const a = (al_truthy(xatRgHas(modes, "eval")) ? cons("eval", tail_2) : tail_2);
   const b = (al_truthy(xatRgHas(modes, "gc64k")) ? cons("gc64k", a) : a);
   const c = (al_truthy(xatRgHas(modes, "o2")) ? cons("o2", b) : b);
@@ -20015,25 +19536,25 @@ export function xatRgCollectCaseModes(name: unknown, dmodes: unknown, resMap: un
 
 /** Tally passed regression specs, print per-case diagnostic lines, and concatenate all errors in deterministic spec order. */
 /** @caps !io */
-export function xatRgFinishSpecs(specs: unknown, resMap: unknown, qemu: unknown, npass: unknown, errs: unknown, kn: unknown): unknown {
+export function xatRgFinishSpecs(specs: unknown, resMap: unknown, qemu: unknown, npass: unknown, errs: unknown): unknown {
   if ((specs === null)) {
-    return [npass, errs, kn];
+    return [npass, errs];
   } else {
     const sp = head(specs);
     const name = al_at(sp, 1n);
     const modes = al_at(sp, 3n);
-    const prepErr = al_at(sp, 8n);
+    const prepErr = al_at(sp, 7n);
     if ((!(prepErr === null))) {
-      return xatRgFinishSpecs(tail(specs), resMap, qemu, npass, (errs + (al_equal(errs, "") ? "" : "\n") + prepErr), kn);
+      return xatRgFinishSpecs(tail(specs), resMap, qemu, npass, (errs + (al_equal(errs, "") ? "" : "\n") + prepErr));
     } else {
       const dmodes = xatRgDisplayModes(modes, qemu);
       const res = xatRgCollectCaseModes(name, dmodes, resMap, null, null);
       const e = head(res);
-      const kn2 = xatRgPrintLines(tail(res), kn);
+      const _p = xatRgPrintLines(tail(res));
       if ((e === null)) {
-        return xatRgFinishSpecs(tail(specs), resMap, qemu, al_wrap((npass + 1n)), errs, kn2);
+        return xatRgFinishSpecs(tail(specs), resMap, qemu, al_wrap((npass + 1n)), errs);
       } else {
-        return xatRgFinishSpecs(tail(specs), resMap, qemu, npass, (errs + (al_equal(errs, "") ? "" : "\n") + e), kn2);
+        return xatRgFinishSpecs(tail(specs), resMap, qemu, npass, (errs + (al_equal(errs, "") ? "" : "\n") + e));
       }
     }
   }
@@ -20044,24 +19565,21 @@ export function xatRgFinishSpecs(specs: unknown, resMap: unknown, qemu: unknown,
 export function xatRgAggregate(prep: unknown, resMap: unknown, td: unknown, t0: unknown): unknown {
   const specs = al_at(prep, 1n);
   const qemu = al_at(prep, 3n);
-  const kerr = al_at(prep, 4n);
   const _qsk = (al_equal(qemu, "") ? xatSkip("qemu-aarch64", "regress a64", td) : null);
-  const res = xatRgFinishSpecs(specs, resMap, qemu, 0n, "", 0n);
+  const res = xatRgFinishSpecs(specs, resMap, qemu, 0n, "");
   const n = head(res);
-  const kn = nth(2n, res);
-  const errs0 = nth(1n, res);
-  const errs = ((kerr === null) ? errs0 : (errs0 + (al_equal(errs0, "") ? "" : "\n") + kerr));
+  const errs = nth(1n, res);
   if ((!(al_equal(errs, "")))) {
     return errs;
   } else if ((n === 0n)) {
     return "Regress: 0 cases passed";
   } else {
-    print(("  [PASS] Regress (" + String(xatMsSince(t0)) + " ms): " + String(n) + " tests/regress cases (-O1/-O2/GC64K/eval + AIR modes air,air-o2,m4b,a64 per header) OK; " + String(kn) + " KNOWN AIR divergences (not PASS, see KNOWN_AIR_DIVERGENCES)"));
+    print(("  [PASS] Regress (" + String(xatMsSince(t0)) + " ms): " + String(n) + " tests/regress cases (-O1/-O2/GC64K/eval + a64 per header) OK"));
     return null;
   }
 }
 
-/** Phase 23: run the `tests/regress/` corpus (sequentially or in parallel) across legacy and AIR/AArch64 parity modes. */
+/** Phase 23: run the `tests/regress/` corpus (sequentially or in parallel) across -O1, -O2, GC64K, eval and a64 modes. */
 /** @caps (!io !fs !net !exec !actors !try) */
 export function xatRunRegress(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();

@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Regression suite for Neon CGap-R3 runtime & compiler optimizations:
 ;; rt_equal_bool flat fast paths (incl. NaN/BigInt/strings 0..24), rt_b_string_downcase SWAR scan,
 ;; symbol interning (lengths 0..24, CI, "t"/"T"), format-sexp via string-join, and direct quote-init.

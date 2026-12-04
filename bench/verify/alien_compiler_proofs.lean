@@ -6,7 +6,7 @@
 --   1. x86-64 Assembler Encoding Bounds (`src/xa_ir_asm.aln`):
 --      signed i32 round-trip, rel32 branch target exactness, SIB `idx ≠ rsp` guard,
 --      and `mov r32, 0` RFLAGS preservation vs `xor r32, r32` RFLAGS clobbering.
---   2. GC-Root Safepoint Soundness Across `rt_alloc` (`src/xa_comp_expr.aln`):
+--   2. GC-Root Safepoint Soundness Across `rt_alloc` (`src/xa_be_x64.aln`):
 --      Cheney semi-space relocation commutation (single-step & multi-step execution)
 --      plus unspilled live-register dangling-pointer counterexample.
 --   3. TCO Stack-Frame Preservation & Entry Type-Guard Invariance (`src/xa_comp_mod.aln`):
@@ -328,7 +328,7 @@ theorem xor_zero_clobbers_rflags (dst : Reg) :
 
 
 /-! ============================================================================
-    Part 2: GC-Root Safepoint Soundness Across `rt_alloc` (`src/xa_comp_expr.aln`)
+    Part 2: GC-Root Safepoint Soundness Across `rt_alloc` (`src/xa_be_x64.aln`)
     ============================================================================ -/
 
 abbrev Addr := Nat
@@ -1323,7 +1323,7 @@ structure FrameState where
   atBodyLbl  : Bool
   deriving Repr
 
-/-- Call-stack frame transitions matching `src/xa_comp_mod.aln` and `src/xa_comp_expr.aln`. -/
+/-- Call-stack frame transitions matching `src/xa_comp_mod.aln` and `src/xa_be_x64.aln`. -/
 inductive FrameAction where
   | enterBody                                                     -- entry guards -> bodylbl
   | call     (calleeTypes : List ParamType) (args : List RuntimeVal)
@@ -1557,7 +1557,7 @@ theorem untyped_self_tco_violates_param_type :
   simp [ParamTypesOK, valMatchesType] at h
 
 /-- Guarded self-TCO transition (A3-C1, matching gradual `any -> T` self-TCO in
-    `src/xa_comp_mod.aln` / `src/xa_comp_expr.aln`): checks `paramTypesOKB st.paramTypes nextArgs`
+    `src/xa_comp_mod.aln` / `src/xa_be_x64.aln`): checks `paramTypesOKB st.paramTypes nextArgs`
     before jumping to `bodylbl`, reusing the current stack frame (`frameDepth` unchanged, `O(1)`),
     and trapping (`none`) immediately on any argument type mismatch. -/
 @[simp] def stepSelfTCOGuarded (nextArgs : List RuntimeVal) (st : FrameState) : Option FrameState :=
@@ -1830,7 +1830,7 @@ theorem verifyIRFn_rejects_bad_kernels :
 
 
 /-! ============================================================================
-    Part 5: Live Raw IR Stream Encoding Validator (`xa-dump-ir-lean` Bridge)
+    Part 5: Live Raw IR Stream Encoding Validator (`xa-dump-air-lean` Bridge)
     ============================================================================ -/
 
 /-- Signed 8-bit range predicate for short relative branches (`rel8`: `-128 ≤ v ≤ 127`). -/
@@ -1854,7 +1854,7 @@ theorem fitsI8B_iff (v : Int) : fitsI8B v = true ↔ fitsI8 v := by
 theorem fitsI64OrU64B_iff (v : Int) : fitsI64OrU64B v = true ↔ fitsI64OrU64 v := by
   simp [fitsI64OrU64B, fitsI64OrU64]
 
-/-- Exact raw x86-64 IR encoding check record emitted by `xa-dump-ir-lean` for every
+/-- Exact raw x86-64 IR encoding check record emitted by `xa-dump-air-lean` for every
     lowered machine instruction in a compiled Alien program. `memImm32` models the
     store-immediate form `mov qword [base+disp32], imm32` (`REX.W C7 /0 id`, IR opcode 142
     `mov-mi64`, encoded by `xa-enc-mov-mi64-raw`), whose imm32 the CPU sign-extends to 64 bits. -/
@@ -1922,7 +1922,7 @@ def allRawEncBoundsOK : List RawEncCheck → Prop
   | []        => True
   | c :: rest => rawEncBoundsOK c ∧ allRawEncBoundsOK rest
 
-/-- Executable live IR stream validator checked by the Lean 4 kernel on `xa-dump-ir-lean` output. -/
+/-- Executable live IR stream validator checked by the Lean 4 kernel on `xa-dump-air-lean` output. -/
 def verifyRawIRStream : List RawEncCheck → Bool
   | []        => true
   | c :: rest => rawEncBoundsOKB c && verifyRawIRStream rest

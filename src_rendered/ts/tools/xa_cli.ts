@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 453 fns, 0 structs | 175 effectful]
-// effects: sys-exec=62, io=3
+// [Alien pure view (ts) | 438 fns, 0 structs | 168 effectful]
+// effects: sys-exec=58, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1415,7 +1415,6 @@ export function xacPrintHelp(): bigint {
   print("  --compile-daemon          Invoke native compiler --compile-daemon");
   print("  --daemon-input <file>     Batch stdin file for --compile-daemon");
   print("  --daemon-start            Start persistent background compile daemon in --daemon-dir");
-  print("                            (with --backend air-m4b: the portable daemon, serving air-m4b builds only)");
   print("  --daemon-stop             Stop persistent background compile daemon");
   print("  --daemon-status           Report persistent compile daemon status");
   print("  --daemon-dir <dir>        Daemon socket/PID directory (default: private per-user 0700 dir)");
@@ -1437,18 +1436,15 @@ export function xacPrintHelp(): bigint {
   print("  --setup-git-diff <py|js|ts|rust|go|erl>");
   print("                            Configure git diff.alien.textconv + .gitattributes for Alien files");
   print("");
-  print("Backend & Output:");
-  print("  --backend <elf|gas|air|air-m4a|air-m4b>");
-  print("                            Backend: elf (default), gas, air, air-m4a, or air-m4b");
+  print("Target & Output:");
   print("  --acr                     Opt-in ACR M:N preemptive green-actor runtime (zero stock overhead)");
   print("  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)");
   print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)");
   print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)");
   print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr");
   print("  --target <x86-64-linux|aarch64-linux>");
-  print("                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)");
+  print("                            Target OS/arch of the AIR backend (default: x86-64-linux)");
   print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)");
-  print("  --out-s <path>            Keep GAS .s assembly (requires --backend gas on x86-64 without XAO caching)");
   print("  --check-contracts         Enable runtime requires/ensures contract checks");
   print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration");
   print("                            (preserves runtime type/memory safety guards and capability checks)");
@@ -1456,8 +1452,7 @@ export function xacPrintHelp(): bigint {
   print("  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try");
   print("                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)");
   print("  --                        End of options; arguments after -- are rejected (use --args for function arguments)");
-  print("  --fast                    Use warm background compile daemon when eligible (--backend elf or air-m4b;");
-  print("                            falls back to cold)");
+  print("  --fast                    Use warm background compile daemon when eligible (x86-64; falls back to cold)");
   print("  --json                    Emit machine-readable single-line JSON output and diagnostics");
   print("  --dry-run                 Preview --setup-git-diff changes without writing config or files");
   print("  --opt                     Run proof-carrying E-Graph AST optimizer (alien-opt) before compile");
@@ -1478,8 +1473,8 @@ export function xacPrintHelp(): bigint {
   print("  --no-thread               Disable linear let* -> ->> in --fmt mode");
   print("  --no-cond                 Disable else-if -> cond in --fmt mode");
   print("  --no-and                  Disable then-guard/and/or flattening in --fmt mode");
-  print("  --shake                   Dead-code elimination (tree-shaken ELF64)");
-  print("  --no-shake                Disable dead-code elimination (overrides AArch64 default)");
+  print("  --shake                   Dead-code elimination (tree-shaken ELF64; the default)");
+  print("  --no-shake                Disable dead-code elimination");
   print("  -O1, --O1                 Default fast optimization tier (~45 ms cold compile)");
   print("  -O2, --O2                 Release optimization tier (leaf loops, peel inline, escape, FBIP, O2 peephole)");
   print("  --profile                 Compile instrumented ELF64 and pass --profile on run");
@@ -1510,9 +1505,9 @@ export function xacPrintHelp(): bigint {
   return 0n;
 }
 
-/** Construct the initial CLI options map with backend defaulted to 'elf'. */
+/** Construct the initial (empty) CLI options map. */
 export function xacDefaultOpts(): XacOpts {
-  return mapPut(new Map(), "backend", "elf");
+  return new Map();
 }
 
 /** Consume a required string flag argument and continue parsing CLI options. */
@@ -1554,24 +1549,6 @@ export function xacTakeUint(flag: string, rest: XacStrList, opts: XacOpts, key: 
       return cons(null, ("invalid non-negative integer for " + flag + ": " + raw));
     } else {
       return xacParseArgsLoop(tail(rest), mapPut(opts, key, raw));
-    }
-  }
-}
-
-/** Consume and validate the --backend flag (elf, gas, air, air-m4a, air-m4b). */
-export function xacTakeBackend(rest: XacStrList, opts: XacOpts): XacResult<unknown> {
-  if ((rest === null)) {
-    return cons(null, "missing value for --backend (expected elf, gas, air, air-m4a, or air-m4b)");
-  } else {
-    const b = head(rest);
-    if ((al_equal(b, "elf") ||
-      al_equal(b, "gas") ||
-      al_equal(b, "air") ||
-      al_equal(b, "air-m4a") ||
-      al_equal(b, "air-m4b"))) {
-      return xacParseArgsLoop(tail(rest), mapPut(mapPut(opts, "backend", b), "backend-set", true));
-    } else {
-      return cons(null, ("invalid --backend value: " + b + " (expected elf, gas, air, air-m4a, or air-m4b)"));
     }
   }
 }
@@ -1880,8 +1857,6 @@ export function xacParseArgsLoop(args: XacStrList, opts: XacOpts): XacResult<unk
       return xacParseArgsLoop(rest, mapPut(opts, "strict-types", true));
     } else if (al_equal(a, "--caps")) {
       return xacTakeCaps(rest, opts);
-    } else if (al_equal(a, "--backend")) {
-      return xacTakeBackend(rest, opts);
     } else if (al_equal(a, "--acr")) {
       return xacParseArgsLoop(rest, mapPut(mapPut(opts, "acr", true), "runtime-set", true));
     } else if (al_equal(a, "--runtime")) {
@@ -1900,8 +1875,6 @@ export function xacParseArgsLoop(args: XacStrList, opts: XacOpts): XacResult<unk
       return xacTakeTarget(rest, opts);
     } else if ((al_equal(a, "--bin") || al_equal(a, "--out-elf"))) {
       return xacTakeStr(a, rest, opts, "bin");
-    } else if (al_equal(a, "--out-s")) {
-      return xacTakeStr(a, rest, opts, "out-s");
     } else if ((al_equal(a, "--native-compiler") || al_equal(a, "--compiler"))) {
       return xacTakeStr(a, rest, opts, "compiler");
     } else if (al_equal(a, "--xao-cache")) {
@@ -2050,10 +2023,6 @@ export function xacAppendRunFlags(baseCmd: XacStrList, opts: XacOpts): XacStrLis
 export function xacCompilerModules(): XacStrList {
   return [
     "xa_ir_asm.aln",
-    "xa_rt_gc_io.aln",
-    "xa_rt_num.aln",
-    "xa_rt_prims.aln",
-    "xa_rt_actors.aln",
     "xa_stdlib.aln",
     "xa_stdlib_embed.aln",
     "xa_air.aln",
@@ -2070,7 +2039,6 @@ export function xacCompilerModules(): XacStrList {
     "xa_be_x64.aln",
     "xa_be_a64.aln",
     "xa_comp_analysis.aln",
-    "xa_comp_expr.aln",
     "xa_comp_mod.aln",
     "xa_acr_driver.aln",
     "xa_acr_x64_switch.aln",
@@ -2449,43 +2417,16 @@ export function xacReleaseStartLock(lockdir: string): unknown {
   return null;
 }
 
-/**
- * Daemon entry `--daemon-start` launches: the portable `xa-unix-daemon-serve-air` for `--backend air-m4b`, else the
- * legacy `xa-unix-daemon-serve` (which also serves air-m4b requests).
- */
-export function xacDaemonEntry(opts: XacOpts): string {
-  if (al_equal(opts.get("backend"), "air-m4b")) {
-    return "xa-unix-daemon-serve-air";
-  } else {
-    return "xa-unix-daemon-serve";
-  }
+/** Compiler entry `--daemon-start` launches: the warm AIR x86-64 compile daemon. */
+export function xacDaemonEntry(): string {
+  return "xa-unix-daemon-serve-air";
 }
 
-/** Backend flavour a daemon entry compiles (the `(flavor)` reply): "air-m4b" for the portable entry, else "elf". */
-export function xacEntryFlavor(entry: string): string {
-  if (al_equal(entry, "xa-unix-daemon-serve-air")) {
-    return "air-m4b";
-  } else {
-    return "elf";
-  }
-}
-
-/** Ask a running daemon for its flavour; daemons that predate `(flavor)` (reply ERR) are legacy "elf" daemons. */
-/** @caps (!fs-ro !exec) */
-export function xacDaemonFlavor(sock: string): string {
-  const r = xacUxRpcControl(sock, "(flavor)");
-  if ((al_truthy(head(r)) && al_truthy(xacStartsWithP(tail(r), "FLAVOR ")))) {
-    return al_sub(tail(r), 7n, al_len(tail(r)));
-  } else {
-    return "elf";
-  }
-}
-
-/** Start the daemon `entry` (see `xac-daemon-entry`) detached in the background, record its PID, and await identity readiness. */
+/** Start the compile daemon (`xac-daemon-entry`) detached in the background, record its PID, and await identity readiness. */
 /** @caps (!fs !exec) */
-export function xacLaunchDaemon(ddir: string, sock: string, pidfile: string, compiler: string, fingerprint: string, entry: string): XacResult<unknown> {
+export function xacLaunchDaemon(ddir: string, sock: string, pidfile: string, compiler: string, fingerprint: string): XacResult<unknown> {
   const shCmd = "\"$1\" --call \"$4\" --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; /bin/rm -f -- \"$3\" && printf '%s\\n' \"$pid\" > \"$3\"";
-  const ex = sysExec(["/bin/sh", "-c", shCmd, "_", compiler, sock, pidfile, entry], "");
+  const ex = sysExec(["/bin/sh", "-c", shCmd, "_", compiler, sock, pidfile, xacDaemonEntry()], "");
   if ((!(head(ex) === 0n))) {
     return cons(null, xacPickErrMsg(head(tail(ex)), nth(2n, ex), "failed to launch compile daemon"));
   } else if (al_truthy(xacWaitDaemonLoop(ddir, sock, fingerprint, 40n))) {
@@ -2519,30 +2460,22 @@ export function xacReapStaleDaemonSock(sock: string, socketId: string): boolean 
 
 /** Under the start lock, reuse a matching daemon or replace only a confirmed stale socket. */
 /** @caps (!fs !exec) */
-export function xacDaemonStartLocked(ddir: string, sock: string, pidfile: string, compiler: string, fingerprint: string, entry: string): XacResult<unknown> {
+export function xacDaemonStartLocked(ddir: string, sock: string, pidfile: string, compiler: string, fingerprint: string): XacResult<unknown> {
   const sockSt = xacCheckDaemonSock(ddir, sock);
   if (al_equal(sockSt, "untrusted")) {
     return cons(null, "untrusted daemon socket ownership or symlink");
   } else if (al_equal(sockSt, "missing")) {
-    return xacLaunchDaemon(ddir, sock, pidfile, compiler, fingerprint, entry);
+    return xacLaunchDaemon(ddir, sock, pidfile, compiler, fingerprint);
   } else {
     const socketId = xacDaemonSocketId(sock);
     const reply = xacUxRpcControl(sock, "(identity)");
     if (al_truthy(xacDaemonIdentityMatchesP(reply, fingerprint))) {
-      const fl = xacDaemonFlavor(sock);
-      if (al_equal(fl, xacEntryFlavor(entry))) {
-        return cons(true, null);
-      } else {
-        return cons(
-          null,
-          ("running daemon serves --backend " + fl + "; use --daemon-stop before starting a --backend " + xacEntryFlavor(entry) + " daemon")
-        );
-      }
+      return cons(true, null);
     } else if (((head(reply) === null) &&
       al_equal(tail(reply), "daemon not running") &&
       al_truthy(socketId) &&
       al_truthy(xacReapStaleDaemonSock(sock, socketId)))) {
-      return xacLaunchDaemon(ddir, sock, pidfile, compiler, fingerprint, entry);
+      return xacLaunchDaemon(ddir, sock, pidfile, compiler, fingerprint);
     } else {
       return cons(null, "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)");
     }
@@ -2564,7 +2497,7 @@ export function xacDoDaemonStart(opts: XacOpts, selfDir: string, t0: bigint): bi
     } else if ((!(al_truthy(xacAcquireStartLock(lockdir, 100n))))) {
       return xacErrOpts(opts, "daemon-start", "timeout waiting for daemon start lock", 1n, t0);
     } else {
-      const res = xacDaemonStartLocked(ddir, sock, pidfile, compiler, fingerprint, xacDaemonEntry(opts));
+      const res = xacDaemonStartLocked(ddir, sock, pidfile, compiler, fingerprint);
       xacReleaseStartLock(lockdir);
       if (al_truthy(head(res))) {
         return xacEmitDaemonStartOk(opts, xacReadTrustedPid(pidfile), sock, ddir, t0);
@@ -2575,7 +2508,7 @@ export function xacDoDaemonStart(opts: XacOpts, selfDir: string, t0: bigint): bi
   })());
 }
 
-/** Confirm /proc/<pid>/cmdline is a managed daemon (either entry) on this socket before waiting for exit or sending SIGTERM. */
+/** Confirm /proc/<pid>/cmdline is the managed daemon on this socket before waiting for exit or sending SIGTERM. */
 /** @caps !exec */
 export function xacStopManagedDaemon(pidStr: string, sock: string): boolean {
   const pid = xacParseUint(pidStr);
@@ -2584,7 +2517,7 @@ export function xacStopManagedDaemon(pidStr: string, sock: string): boolean {
       ? (
         (pid > 1n)
           ? (() => {
-            const shCmd = ("PATH=/usr/bin:/bin; " + "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} " + "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} " + "END {exit !(NR==5 && a==\"--call\" && (b==\"xa-unix-daemon-serve\" || b==\"xa-unix-daemon-serve-air\") && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; " + "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do " + "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; " + "is_daemon \"$1\" \"$2\" || exit 1; " + "wait_daemon \"$1\" \"$2\" || { is_daemon \"$1\" \"$2\" && kill \"$1\" 2>/dev/null; wait_daemon \"$1\" \"$2\"; }");
+            const shCmd = ("PATH=/usr/bin:/bin; " + "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} " + "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} " + "END {exit !(NR==5 && a==\"--call\" && b==\"xa-unix-daemon-serve-air\" && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; " + "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do " + "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; " + "is_daemon \"$1\" \"$2\" || exit 1; " + "wait_daemon \"$1\" \"$2\" || { is_daemon \"$1\" \"$2\" && kill \"$1\" 2>/dev/null; wait_daemon \"$1\" \"$2\"; }");
             const ex = sysExec(["/bin/sh", "-c", shCmd, "_", pidStr, sock], "");
             return al_bool((head(ex) === 0n));
           })()
@@ -2663,7 +2596,6 @@ export function xacDoDaemonStatus(opts: XacOpts, t0: bigint): bigint {
               xacJsonStr(sock),
               ",\"dir\":",
               xacJsonStr(ddir),
-              (al_truthy(running) ? (",\"backend\":" + xacJsonStr(xacDaemonFlavor(sock))) : ""),
               "}"
             ]
           )
@@ -2811,30 +2743,18 @@ export function xacUnsupportedSecFlagsErr(opts: XacOpts, mode: string): unknown 
   }
 }
 
-/** Check whether a backend name selects one of the AIR codegen pipelines (air, air-m4a, air-m4b). */
-export function xacAirBackendP(b: unknown): boolean {
-  return (al_equal(b, "air") || (al_equal(b, "air-m4a") || al_equal(b, "air-m4b")));
-}
-
 /**
- * Reject compiler flags (--caps, --check-contracts, --no-typecheck, --backend air, --backend air-m4a, aarch64 + air-m4b,
- * -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO7 objects).
+ * Reject compiler flags (--caps, --check-contracts, --no-typecheck, -O2, --shake, --profile, --trace) unsupported by
+ * XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
  */
 export function xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: string): unknown {
   const secErr = xacUnsupportedSecFlagsErr(opts, mode);
-  const b = opts.get("backend");
   if ((!(secErr === null))) {
     return secErr;
   } else if (al_truthy(opts.get("no-typecheck"))) {
     return (mode + " does not support --no-typecheck");
   } else if (al_truthy(opts.get("strict-types"))) {
     return (mode + " does not support --strict-types");
-  } else if (al_equal(b, "air")) {
-    return (mode + " does not support --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)");
-  } else if (al_equal(b, "air-m4a")) {
-    return (mode + " does not support --backend " + b);
-  } else if ((al_truthy(xacA64TargetP(opts)) && al_equal(b, "air-m4b"))) {
-    return (mode + " does not support --target aarch64-linux with --backend " + b);
   } else if (al_truthy(opts.get("o2"))) {
     return (mode + " does not support -O2");
   } else if (al_truthy(opts.get("shake"))) {
@@ -3156,7 +3076,7 @@ export function xacJitInspectBin(path: string): [bigint, unknown] {
 
 /**
  * Resolve the JIT compiler: an explicit --compiler wins; otherwise prefer an `alt-name` build (e.g.
- * alien-compiler-air-m4b) next to the CLI's real executable, or on an absolute $PATH entry when it passes
+ * alien-compiler-a64) next to the CLI's real executable, or on an absolute $PATH entry when it passes
  * `xac-jit-safe-exec-p`, before the default alien-compiler.
  */
 /** @caps (!fs-ro !exec !try) */
@@ -3201,8 +3121,7 @@ export function xacJitAbsComp(comp: string): string {
 
 /**
  * Resolve how to run a --jit-aln compiler as (exec-prefix . compiler): AArch64 targets need an AArch64 AIR binary
- * carrying the A64 JIT note (through qemu-aarch64 off-host); --backend air-m4b needs the M4B x86-64 JIT note and
- * never falls back to a legacy JIT compiler; the default backend runs the resolved compiler directly.
+ * carrying the A64 JIT note (through qemu-aarch64 off-host); x86-64 needs a compiler carrying the M4B x86-64 JIT note.
  */
 /** @caps (!fs-ro !exec !try) */
 export function xacJitResolveRunner(opts: XacOpts, selfDir: string): XacResult<unknown> {
@@ -3237,8 +3156,8 @@ export function xacJitResolveRunner(opts: XacOpts, selfDir: string): XacResult<u
         }
       }
     }
-  } else if (al_equal(opts.get("backend"), "air-m4b")) {
-    const cr = xacJitResolveCompFor(opts, selfDir, "alien-compiler-air-m4b");
+  } else {
+    const cr = xacResolveCompiler(opts, selfDir);
     if ((head(cr) === null)) {
       return cr;
     } else {
@@ -3248,16 +3167,9 @@ export function xacJitResolveRunner(opts: XacOpts, selfDir: string): XacResult<u
       } else {
         return cons(
           null,
-          ("--jit-aln --backend air-m4b requires an x86-64 air-m4b JIT compiler binary (pass --compiler <air-m4b-compiler>; refusing legacy JIT fallback on: " + comp + ")")
+          ("--jit-aln requires a JIT-capable x86-64 compiler binary (missing M4B x86-64 JIT ELF note in: " + comp + ")")
         );
       }
-    }
-  } else {
-    const cr = xacResolveCompiler(opts, selfDir);
-    if ((head(cr) === null)) {
-      return cr;
-    } else {
-      return cons(true, cons(null, tail(cr)));
     }
   }
 }
@@ -3420,27 +3332,20 @@ export function xacDoJitSandboxed(opts: XacOpts, selfDir: string, safeJit: boole
 }
 
 /**
- * Handle --jit-aln: validate the backend/target combination (elf, air-m4b, or aarch64-linux through qemu off-host),
- * then route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
+ * Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route
+ * --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
  */
 /** @caps (!io !fs !exec !try) */
 export function xacDoJit(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   const safeJit = al_bool((!(opts.get("safe-jit") === null)));
   const sandbox = al_bool((!(opts.get("sandbox") === null)));
-  const b = opts.get("backend");
   const a64 = xacA64TargetP(opts);
-  const airMode = (al_truthy(a64) ? a64 : al_equal(b, "air-m4b"));
-  const modeS = (al_truthy(a64) ? "--target aarch64-linux" : "--backend air-m4b");
-  if ((!(al_equal(b, "elf") || al_equal(b, "air-m4b")))) {
-    return xacErrOpts(opts, "jit", ("--jit-aln does not support --backend " + b), 1n, t0);
-  } else if ((al_truthy(a64) && al_equal(b, "air-m4b"))) {
-    return xacErrOpts(opts, "jit", "--jit-aln --target aarch64-linux does not support --backend air-m4b (an x86-64 backend)", 1n, t0);
-  } else if ((al_truthy(airMode) && (!(opts.get("bench") === null)))) {
-    return xacErrOpts(opts, "jit", ("--jit-aln with " + modeS + " does not support --bench"), 1n, t0);
-  } else if ((al_truthy(airMode) && al_truthy(opts.get("profile")))) {
-    return xacErrOpts(opts, "jit", ("--jit-aln with " + modeS + " does not support --profile / --profile-json"), 1n, t0);
-  } else if ((al_truthy(airMode) && al_truthy(opts.get("format-program")))) {
-    return xacErrOpts(opts, "jit", ("--jit-aln with " + modeS + " does not support --format-program"), 1n, t0);
+  if ((!(opts.get("bench") === null))) {
+    return xacErrOpts(opts, "jit", "--jit-aln does not support --bench", 1n, t0);
+  } else if (al_truthy(opts.get("profile"))) {
+    return xacErrOpts(opts, "jit", "--jit-aln does not support --profile / --profile-json", 1n, t0);
+  } else if (al_truthy(opts.get("format-program"))) {
+    return xacErrOpts(opts, "jit", "--jit-aln does not support --format-program", 1n, t0);
   } else if ((al_truthy(a64) && al_truthy(safeJit) && (!al_truthy(xacJitHostA64P())))) {
     return xacErrOpts(opts, "jit", "--jit-aln --target aarch64-linux --safe-jit requires a native aarch64 host (seccomp-bpf is unsupported under qemu-aarch64; use --sandbox for Tier-1 in-process sandboxing)", 1n, t0);
   } else if ((al_truthy(safeJit) || al_truthy(sandbox))) {
@@ -3502,28 +3407,6 @@ export function xacDoJit(opts: XacOpts, selfDir: string, t0: bigint): bigint {
         })()));
       }
     }
-  }
-}
-
-/** Pick the default compiler ELF entrypoint symbol matching the requested -O2, --shake, and --profile flags. */
-export function xacSelectElfEntry(opts: XacOpts): string {
-  const shake = opts.get("shake");
-  const prof = opts.get("profile");
-  const o2 = opts.get("o2");
-  if ((al_truthy(o2) && (prof === null))) {
-    if (al_truthy(shake)) {
-      return "xa-compile-to-elf-shaken-o2";
-    } else {
-      return "xa-compile-to-elf-o2";
-    }
-  } else if ((al_truthy(shake) && al_truthy(prof))) {
-    return "xa-compile-to-elf-shaken-profiled";
-  } else if (al_truthy(prof)) {
-    return "xa-compile-to-elf-profiled";
-  } else if (al_truthy(shake)) {
-    return "xa-compile-to-elf-shaken";
-  } else {
-    return "xa-compile-to-elf-packed";
   }
 }
 
@@ -3654,11 +3537,7 @@ export function xacBuildXao(opts: XacOpts, compiler: string, selfDir: string, bi
             const workersS = opts.get("workers");
             const r0 = reverse([linker, "--manifest", manPath, "--out-elf", binPath, "--compiler", compiler, "--cache-dir", xaoDir]);
             const r1 = (al_truthy(xacPosUintStr(workersS)) ? xacPushOptKv(r0, "--workers", workersS) : r0);
-            const r2 = (
-              al_truthy(xacA64TargetP(opts))
-                ? xacPushOptKv(r1, "--target", "aarch64-linux")
-                : (al_equal(opts.get("backend"), "air-m4b") ? xacPushOptKv(r1, "--backend", "air-m4b") : r1)
-            );
+            const r2 = (al_truthy(xacA64TargetP(opts)) ? xacPushOptKv(r1, "--target", "aarch64-linux") : r1);
             const cmd = reverse(r2);
             const ex = sysExec(cmd, "");
             const rc = nth(0n, ex);
@@ -3686,29 +3565,9 @@ export function xacBuildXao(opts: XacOpts, compiler: string, selfDir: string, bi
   }
 }
 
-/** Serialize caps, shake, optional profile, packed, O2, contract-check, and trace flags as an S-expression arg list. */
-export function xacElfArgsStr(opts: XacOpts, withProf: boolean): string {
-  const capsStr = al_map_get_or(opts, "caps", "all");
-  const traceRaw = opts.get("trace");
-  const traceEnc = ((traceRaw === null) ? "nil" : xacLispStr(traceRaw));
-  const profPart = (al_truthy(withProf) ? (al_truthy(opts.get("profile")) ? "t " : "nil ") : "");
-  return ("(" + xacLispStr(capsStr) + " " + (al_truthy(opts.get("shake")) ? "t " : "nil ") + profPart + "t " + (al_truthy(opts.get("o2")) ? "t " : "nil ") + (al_truthy(opts.get("check-contracts")) ? "t " : "nil ") + traceEnc + ")");
-}
-
-/** Build the full compiler entrypoint argument list without a separate profile boolean. */
-export function xacElfFullArgs(opts: XacOpts): string {
-  return xacElfArgsStr(opts, null);
-}
-
-/** Build the full compiler entrypoint argument list including the instrumentation profile boolean. */
-export function xacElfFullProfArgs(opts: XacOpts): string {
-  return xacElfArgsStr(opts, true);
-}
-
 /**
- * Build the argument S-expression for the AArch64 and air-m4b `*-full-prof` entrypoints: caps, shake unless
- * `--no-shake` (matching their packed defaults), profile, packed, O2, contract checks, trace target. air-m4a keeps
- * `xac-elf-full-prof-args` (shake only with `--shake`): its fixed core runtime cannot back every shaken instrumented build.
+ * Build the argument S-expression for the x86-64 and AArch64 `*-full-prof` entrypoints: caps, shake unless
+ * `--no-shake` (matching their packed defaults), profile, packed, O2, contract checks, trace target.
  */
 export function xacAirFullProfArgs(opts: XacOpts): string {
   const traceRaw = opts.get("trace");
@@ -3716,21 +3575,31 @@ export function xacAirFullProfArgs(opts: XacOpts): string {
   return ("(" + xacLispStr(al_map_get_or(opts, "caps", "all")) + " " + (al_truthy(opts.get("no-shake")) ? "nil " : "t ") + (al_truthy(opts.get("profile")) ? "t " : "nil ") + "t " + (al_truthy(opts.get("o2")) ? "t " : "nil ") + (al_truthy(opts.get("check-contracts")) ? "t " : "nil ") + traceEnc + ")");
 }
 
-/** Dispatch ELF compilation to the matching compiler entrypoint for AArch64, AIR, AIR-M4a/b, or native x86-64 backends. */
+/**
+ * Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
+ * the `*-full-prof` entry with the flag argument list.
+ */
 /** @caps !exec */
 export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: string): readonly unknown[] {
   if ((al_truthy(xacHasBadCtrlP(opts.get("caps"))) || al_truthy(xacHasBadCtrlP(opts.get("trace"))))) {
     return [1n, "", "unsafe control character in compiler option"];
   } else {
     const isA64 = xacA64TargetP(opts);
-    const b = opts.get("backend");
-    const isAir = al_equal(b, "air");
-    const isAirM4a = al_equal(b, "air-m4a");
-    const isAirM4b = al_equal(b, "air-m4b");
-    const prof = opts.get("profile");
-    const useFull = (
-      al_bool((!(opts.get("caps") === null))) ||
-      (al_bool((!(opts.get("check-contracts") === null))) || al_bool((!(opts.get("trace") === null))))
+    const useFull = al_or(
+      opts.get("profile"),
+      () => (
+        (!(opts.get("caps") === null))
+          ? true
+          : (
+            (!(opts.get("check-contracts") === null))
+              ? true
+              : (
+                (!(opts.get("trace") === null))
+                  ? true
+                  : al_or(opts.get("shake"), () => al_or(opts.get("no-shake"), () => opts.get("o2")))
+              )
+          )
+      )
     );
     const inFlags = xacInputFlags(opts);
     const gcszS = opts.get("gc-size");
@@ -3745,65 +3614,24 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
       const o2 = opts.get("o2");
       const entry = ((al_truthy(isA64) && al_truthy(coop)) ? "xa-acr-compile-a64-elf-coop-packed" : ((al_truthy(isA64) && al_truthy(o2)) ? "xa-acr-compile-a64-elf-o2-packed" : (al_truthy(isA64) ? "xa-acr-compile-a64-elf-packed" : (al_truthy(coop) ? "xa-acr-compile-elf-coop-packed" : (al_truthy(o2) ? "xa-acr-compile-elf-o2-packed" : "xa-acr-compile-elf-packed")))));
       return append([compiler, "--call", entry], inFlags, tail_2);
-    })() : (al_truthy(isA64) ? (
-      (al_truthy(prof) ||
-        al_truthy(useFull) ||
-        al_truthy(opts.get("no-shake")) ||
-        al_truthy(opts.get("o2")))
-        ? append(
-          [compiler, "--call", "xa-compile-air-a64-to-elf-full-prof"],
-          inFlags,
-          ["--args", xacAirFullProfArgs(opts)],
-          tail_2
-        )
-        : append([compiler, "--call", "xa-compile-air-a64-to-elf-packed"], inFlags, tail_2)
-    ) : (al_truthy(isAirM4b) ? (
-      (al_truthy(prof) ||
-        al_truthy(useFull) ||
-        al_truthy(opts.get("shake")) ||
-        al_truthy(opts.get("no-shake")) ||
-        al_truthy(opts.get("o2")))
-        ? append(
-          [compiler, "--call", "xa-compile-air-m4b-elf-full-prof"],
-          inFlags,
-          ["--args", xacAirFullProfArgs(opts)],
-          tail_2
-        )
-        : append([compiler, "--call", "xa-compile-air-m4b-elf-packed"], inFlags, tail_2)
-    ) : (al_truthy(isAirM4a) ? (
-      (al_truthy(prof) ||
-        al_truthy(useFull) ||
-        al_truthy(opts.get("shake")) ||
-        al_truthy(opts.get("no-shake")) ||
-        al_truthy(opts.get("o2")))
-        ? append(
-          [compiler, "--call", "xa-compile-air-m4a-elf-full-prof"],
-          inFlags,
-          ["--args", xacElfFullProfArgs(opts)],
-          tail_2
-        )
-        : append([compiler, "--call", "xa-compile-air-m4a-elf-packed"], inFlags, tail_2)
-    ) : (al_truthy(isAir) ? (al_truthy(prof) ? append(
-      [compiler, "--call", "xa-compile-air-to-elf-full-prof"],
+    })() : (al_truthy(useFull) ? append(
+      [
+        compiler,
+        "--call",
+        (al_truthy(isA64) ? "xa-compile-air-a64-to-elf-full-prof" : "xa-compile-air-m4b-elf-full-prof")
+      ],
       inFlags,
-      ["--args", xacElfFullProfArgs(opts)],
+      ["--args", xacAirFullProfArgs(opts)],
       tail_2
-    ) : ((al_truthy(useFull) || al_truthy(opts.get("shake")) || al_truthy(opts.get("o2"))) ? append(
-      [compiler, "--call", "xa-compile-air-to-elf-full"],
+    ) : append(
+      [
+        compiler,
+        "--call",
+        (al_truthy(isA64) ? "xa-compile-air-a64-to-elf-packed" : "xa-compile-air-m4b-elf-packed")
+      ],
       inFlags,
-      ["--args", xacElfFullArgs(opts)],
       tail_2
-    ) : append([compiler, "--call", "xa-compile-air-to-elf-packed"], inFlags, tail_2))) : (al_truthy(prof) ? append(
-      [compiler, "--call", "xa-compile-to-elf-full-prof"],
-      inFlags,
-      ["--args", xacElfFullProfArgs(opts)],
-      tail_2
-    ) : (al_truthy(useFull) ? append(
-      [compiler, "--call", "xa-compile-to-elf-full"],
-      inFlags,
-      ["--args", xacElfFullArgs(opts)],
-      tail_2
-    ) : append([compiler, "--call", xacSelectElfEntry(opts)], inFlags, tail_2))))))));
+    )));
     return sysExec(cmd, "");
   }
 }
@@ -3829,15 +3657,15 @@ export function xacBuildElfAs(opts: XacOpts, compiler: string, binPath: string, 
   }
 }
 
-/** Compile an Alien source or manifest to an ELF64 binary under the default 'elf' backend label. */
+/** Compile an Alien source or manifest to an x86-64 ELF64 binary under the `x86-64` backend label. */
 /** @caps (!io !fs !exec !try) */
 export function xacBuildElf(opts: XacOpts, compiler: string, binPath: string, t0: bigint, emitOk: boolean): bigint {
-  return xacBuildElfAs(opts, compiler, binPath, "elf", t0, emitOk);
+  return xacBuildElfAs(opts, compiler, binPath, "x86-64", t0, emitOk);
 }
 
 /**
  * Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
- * (x86-64 `--backend elf` or `--backend air-m4b`, without XAO, `--gc-size` or profiling).
+ * (x86-64, without XAO, `--gc-size` or profiling).
  */
 export function xacFastEligibleP(opts: XacOpts): boolean {
   return (
@@ -3845,15 +3673,12 @@ export function xacFastEligibleP(opts: XacOpts): boolean {
     (
       al_bool((!al_truthy(xacA64TargetP(opts)))) &&
       (
-        (al_equal(opts.get("backend"), "elf") || al_equal(opts.get("backend"), "air-m4b")) &&
+        al_bool((opts.get("emit-air") === null)) &&
         (
-          al_bool((opts.get("emit-air") === null)) &&
+          al_bool((opts.get("emit-air-l") === null)) &&
           (
-            al_bool((opts.get("emit-air-l") === null)) &&
-            (
-              al_bool((opts.get("xao-cache") === null)) &&
-              (al_bool((opts.get("gc-size") === null)) && al_bool((opts.get("profile") === null)))
-            )
+            al_bool((opts.get("xao-cache") === null)) &&
+            (al_bool((opts.get("gc-size") === null)) && al_bool((opts.get("profile") === null)))
           )
         )
       )
@@ -3887,8 +3712,8 @@ export function xacCallerPath(cwd: unknown, path: string): string {
 
 /**
  * Attempt a warm AF_UNIX compile-v2 RPC against a fingerprint-verified daemon, returning nil to fall back to cold compile.
- * `--backend air-m4b` requests carry the explicit `--no-typecheck` slot plus a 15th "air-m4b" backend element, and their
- * shake slot follows the air-m4b default (on unless `--no-shake`), mirroring the cold `xa-compile-air-m4b-*` entries.
+ * Requests carry the explicit `--no-typecheck` slot (14 elements) and shake unless `--no-shake`, mirroring the cold
+ * `xa-compile-air-m4b-*` entries.
  */
 /** @caps (!fs !exec !try) */
 export function xacTryBuildFast(opts: XacOpts, compiler: string, binPath: string): boolean {
@@ -3917,9 +3742,8 @@ export function xacTryBuildFast(opts: XacOpts, compiler: string, binPath: string
         (!(al_truthy(xacDaemonMatchesP(sock, fingerprint)))))) {
         return null;
       } else {
-        const m4b = al_equal(opts.get("backend"), "air-m4b");
-        const noTcPart = (al_truthy(opts.get("no-typecheck")) ? " t" : (al_truthy(opts.get("strict-types")) ? " strict" : (al_truthy(m4b) ? " nil" : "")));
-        const shk = (al_truthy(m4b) ? al_bool((opts.get("no-shake") === null)) : opts.get("shake"));
+        const noTcPart = (al_truthy(opts.get("no-typecheck")) ? " t" : (al_truthy(opts.get("strict-types")) ? " strict" : " nil"));
+        const shk = al_bool((opts.get("no-shake") === null));
         const req = bytesConcat(
           [
             "(compile-v2 ",
@@ -3943,7 +3767,6 @@ export function xacTryBuildFast(opts: XacOpts, compiler: string, binPath: string
             " ",
             xacLispStr(cwd),
             noTcPart,
-            (al_truthy(m4b) ? " \"air-m4b\"" : ""),
             ")"
           ]
         );
@@ -3958,26 +3781,8 @@ export function xacTryBuildFast(opts: XacOpts, compiler: string, binPath: string
   }
 }
 
-/** Verify GAS/ld outputs, safely rename any requested --out-s assembly file, and publish the final ELF binary. */
-/** @caps (!io !fs !try) */
-export function xacPublishGas(opts: XacOpts, sPath: string, binPath: string, err: string, t0: bigint, emitOk: boolean): bigint {
-  const outS = opts.get("out-s");
-  const destination = opts.get("bin");
-  if ((!al_truthy(xacRegularFileP(binPath)))) {
-    return xacErrOpts(opts, "compile", "ld produced no output", 1n, t0);
-  } else if ((al_truthy(outS) && (!al_truthy(xacRegularFileP(sPath))))) {
-    return xacErrOpts(opts, "compile", "compiler produced no GAS assembly", 1n, t0);
-  } else if ((al_truthy(destination) && al_truthy(nth(3n, xacTryStat(destination))))) {
-    return xacErrOpts(opts, "compile", ("could not publish output: " + destination), 1n, t0);
-  } else if ((al_truthy(outS) && (!(al_truthy(sysRename(sPath, outS)))))) {
-    return xacErrOpts(opts, "compile", ("could not publish GAS assembly: " + outS), 1n, t0);
-  } else {
-    return xacFinishBuild(opts, binPath, "gas", err, t0, emitOk);
-  }
-}
-
 /**
- * Locate an external host tool (as/ld/qemu) in standard system bin dirs or an owner-, mode- and ancestor-verified
+ * Locate an external host tool (qemu) in standard system bin dirs or an owner-, mode- and ancestor-verified
  * ~/.local/bin (`xac-sh-trust-fns`); the bare name when neither has it.
  */
 /** @caps !exec */
@@ -3989,85 +3794,6 @@ export function xacResolveExtBin(name: string): string {
     return p;
   } else {
     return name;
-  }
-}
-
-/** Link an assembled x86-64 object file into a standalone ELF64 executable using host ld. */
-/** @caps (!io !fs !exec !try) */
-export function xacBuildGasLd(opts: XacOpts, sPath: string, oPath: string, binPath: string, t0: bigint, emitOk: boolean): bigint {
-  const ldBin = xacResolveExtBin("ld");
-  const ex = sysExec([ldBin, oPath, "-o", binPath], "");
-  const rc = head(ex);
-  const out = head(tail(ex));
-  const err = nth(2n, ex);
-  if ((!(rc === 0n))) {
-    return xacEmitBuildFail(opts, out, err, rc, "ld failed", t0);
-  } else {
-    return xacPublishGas(opts, sPath, binPath, err, t0, emitOk);
-  }
-}
-
-/** Assemble emitted GNU assembly (.s) into a 64-bit object file using host as, then invoke ld. */
-/** @caps (!io !fs !exec !try) */
-export function xacBuildGasAs(opts: XacOpts, sPath: string, oPath: string, binPath: string, t0: bigint, emitOk: boolean): bigint {
-  const asBin = xacResolveExtBin("as");
-  const ex = sysExec([asBin, "--64", sPath, "-o", oPath], "");
-  const rc = head(ex);
-  const out = head(tail(ex));
-  const err = nth(2n, ex);
-  if ((!(rc === 0n))) {
-    return xacEmitBuildFail(opts, out, err, rc, "as failed", t0);
-  } else {
-    if ((opts.get("json") === null)) {
-      xacWriteStderr(err);
-    }
-    return xacBuildGasLd(opts, sPath, oPath, binPath, t0, emitOk);
-  }
-}
-
-/** Invoke xa-compile-to-gas to emit GNU assembly and pass it through the host as + ld pipeline. */
-/** @caps (!io !fs !exec !try) */
-export function xacCompileGas(opts: XacOpts, compiler: string, sPath: string, binPath: string, t0: bigint, emitOk: boolean): bigint {
-  const inFlags = xacInputFlags(opts);
-  const gcszS = opts.get("gc-size");
-  const tail0 = (
-    al_truthy(xacPosUintStr(gcszS))
-      ? ["--raw", "--out", sPath, "--gc-size", gcszS]
-      : ["--raw", "--out", sPath]
-  );
-  const tail_2 = (al_truthy(opts.get("no-typecheck")) ? append(tail0, ["--no-typecheck"]) : (al_truthy(opts.get("strict-types")) ? append(tail0, ["--strict-types"]) : tail0));
-  const cmd = append([compiler, "--call", "xa-compile-to-gas"], inFlags, tail_2);
-  const ex = sysExec(cmd, "");
-  const rc = head(ex);
-  const out = head(tail(ex));
-  const err = nth(2n, ex);
-  if ((!(rc === 0n))) {
-    return xacEmitBuildFail(opts, out, err, rc, "compiler failed", t0);
-  } else if ((!al_truthy(xacRegularFileP(sPath)))) {
-    return xacErrOpts(opts, "compile", "compiler produced no GAS assembly", 1n, t0);
-  } else {
-    if ((opts.get("json") === null)) {
-      xacWriteStderr(err);
-    }
-    return xacBuildGasAs(opts, sPath, (binPath + ".o"), binPath, t0, emitOk);
-  }
-}
-
-/** Orchestrate --backend gas compilation, staging any --out-s assembly beside its destination for atomic rename. */
-/** @caps (!io !fs !exec !try) */
-export function xacBuildGas(opts: XacOpts, compiler: string, binPath: string, t0: bigint, emitOk: boolean): bigint {
-  const secErr = xacUnsupportedSecFlagsErr(opts, "--backend gas");
-  const outS = opts.get("out-s");
-  if (al_truthy(secErr)) {
-    return xacErrOpts(opts, "compile", secErr, 1n, t0);
-  } else if ((outS === null)) {
-    return xacCompileGas(opts, compiler, (binPath + ".s"), binPath, t0, emitOk);
-  } else {
-    return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), dir(xacBuildStagingDir(outS))(), (() => {
-      const rc = xacCompileGas(opts, compiler, xacPathJoin(dir, "out.s"), binPath, t0, emitOk);
-      xacRmTempDir(dir);
-      return rc;
-    })());
   }
 }
 
@@ -4154,7 +3880,7 @@ export function xacRunBuilt(opts: XacOpts, binPath: string, tmpBin: boolean, use
   }
 }
 
-/** Stage and execute the selected compile backend (ACR, XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it. */
+/** Stage and execute the selected build (ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it. */
 /** @caps (!io !fs !net !exec !try) */
 export function xacDoCompileWith(opts: XacOpts, compiler: string, selfDir: string, t0: bigint): bigint {
   const destination = opts.get("bin");
@@ -4171,13 +3897,7 @@ export function xacDoCompileWith(opts: XacOpts, compiler: string, selfDir: strin
     const res = ((al_truthy(opts.get("acr")) && (opts.get("acr-fastpath") === null)) ? (() => {
       const bname = (al_truthy(xacA64TargetP(opts)) ? "acr-a64" : "acr");
       return cons(xacBuildElfAs(opts, compiler, staged, bname, t0, emitOk), bname);
-    })() : (al_truthy(opts.get("xao-cache")) ? cons(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao") : (al_truthy(xacA64TargetP(opts)) ? (al_equal(opts.get("backend"), "gas") ? cons(
-      xacErrOpts(opts, "compile", "--target aarch64-linux does not support --backend gas", 1n, t0),
-      "air-a64"
-    ) : cons(xacBuildElfAs(opts, compiler, staged, "air-a64", t0, emitOk), "air-a64")) : (al_equal(opts.get("backend"), "gas") ? cons(xacBuildGas(opts, compiler, staged, t0, emitOk), "gas") : ((al_truthy(xacFastEligibleP(opts)) && al_truthy(xacTryBuildFast(opts, compiler, fastStaged))) ? cons(xacFinishBuild(opts, fastStaged, "daemon", "", t0, emitOk), "daemon") : (() => {
-      const bname = opts.get("backend");
-      return cons(xacBuildElfAs(opts, compiler, staged, bname, t0, emitOk), bname);
-    })())))));
+    })() : (al_truthy(opts.get("xao-cache")) ? cons(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao") : (al_truthy(xacA64TargetP(opts)) ? cons(xacBuildElfAs(opts, compiler, staged, "aarch64", t0, emitOk), "aarch64") : ((al_truthy(xacFastEligibleP(opts)) && al_truthy(xacTryBuildFast(opts, compiler, fastStaged))) ? cons(xacFinishBuild(opts, fastStaged, "daemon", "", t0, emitOk), "daemon") : cons(xacBuildElf(opts, compiler, staged, t0, emitOk), "x86-64")))));
     const brc = head(res);
     const usedBackend = tail(res);
     const runPath = (al_truthy(destination) ? destination : (al_equal(usedBackend, "daemon") ? fastStaged : staged));
@@ -4291,8 +4011,6 @@ export function xacDoLean(opts: XacOpts, selfDir: string, t0: bigint): bigint {
     return xacErrOpts(opts, "lean", "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)", 1n, t0);
   } else if (al_truthy(xacA64TargetP(opts))) {
     return xacErrOpts(opts, "lean", "--lean does not support --target aarch64-linux", 1n, t0);
-  } else if ((al_equal(opts.get("backend"), "gas") || al_truthy(xacAirBackendP(opts.get("backend"))))) {
-    return xacErrOpts(opts, "lean", ("--lean does not support --backend " + opts.get("backend")), 1n, t0);
   } else if ((fileP === null)) {
     return xacErrOpts(opts, "lean", "--lean requires --file <path>", 1n, t0);
   } else if ((!al_truthy(xacRegularFileP(fileP)))) {
@@ -4382,8 +4100,6 @@ export function xacDoRender(opts: XacOpts, selfDir: string, t0: bigint): bigint 
   const fileP = opts.get("file");
   if (al_truthy(xacA64TargetP(opts))) {
     return xacErrOpts(opts, "render", "--render does not support --target aarch64-linux", 1n, t0);
-  } else if ((al_equal(opts.get("backend"), "gas") || al_truthy(xacAirBackendP(opts.get("backend"))))) {
-    return xacErrOpts(opts, "render", ("--render does not support --backend " + opts.get("backend")), 1n, t0);
   } else if ((fileP === null)) {
     return xacErrOpts(opts, "render", "--render requires --file <path>", 1n, t0);
   } else if ((!al_truthy(xacRegularFileP(fileP)))) {
@@ -4622,7 +4338,7 @@ export function xacDoCompileFile(opts: XacOpts, fileP: string, compiler: string,
       )
       : null
   );
-  const opts0 = (al_truthy(acrFp) ? mapPut(mapPut(opts, "acr-fastpath", true), "backend", "air-m4b") : opts);
+  const opts0 = (al_truthy(acrFp) ? mapPut(opts, "acr-fastpath", true) : opts);
   const effOpts = (
     (al_truthy(opts0.get("auto-xao")) && (opts0.get("xao-cache") === null))
       ? mapPut(opts0, "xao-cache", xacPathJoin(xacDirname(fileP), ".alien_xao_cache"))
@@ -4734,17 +4450,6 @@ export function xacManifestOutputAliasLoop(text: string, pos: bigint, output: st
   }
 }
 
-/** Check whether compilation can emit GAS assembly rather than selecting XAO or AArch64. */
-export function xacGasOutputP(opts: XacOpts): boolean {
-  return (
-    al_equal(opts.get("backend"), "gas") &&
-    (
-      al_bool((!al_truthy(xacA64TargetP(opts)))) &&
-      (al_bool((opts.get("xao-cache") === null)) && al_bool((opts.get("auto-xao") === null)))
-    )
-  );
-}
-
 /** Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member. */
 /** @caps (!exec !fs-ro !try) */
 export function xacBuildOutputAliasP(opts: XacOpts, output: unknown, compiler: string): boolean {
@@ -4772,44 +4477,6 @@ export function xacBuildOutputAliasP(opts: XacOpts, output: unknown, compiler: s
       );
     }
   }
-}
-
-/**
- * Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path without forking,
- * falling back to /bin/readlink -m only when native canonicalization hits a symlink loop (nil).
- */
-/** @caps (!fs-ro !exec !try) */
-export function xacSameOutputPathP(a: unknown, b: unknown): boolean {
-  return (
-    al_truthy(a)
-      ? (
-        al_truthy(b)
-          ? al_or(
-            xacOutputAliasP(a, b),
-            () => (() => {
-              const ra = xacRealpathMissing(a);
-              const rb = xacRealpathMissing(b);
-              if ((al_truthy(ra) && al_truthy(rb))) {
-                return al_equal(ra, rb);
-              } else {
-                return al_bool((head(sysExec(
-                  [
-                    "/bin/sh",
-                    "-c",
-                    "set -e; a=$(/bin/readlink -m -- \"$1\" && printf .); b=$(/bin/readlink -m -- \"$2\" && printf .); [ \"$a\" = \"$b\" ]",
-                    "_",
-                    a,
-                    b
-                  ],
-                  ""
-                )) === 0n));
-              }
-            })()
-          )
-          : null
-      )
-      : null
-  );
 }
 
 /**
@@ -4933,12 +4600,8 @@ export function xacDoCompile(opts: XacOpts, selfDir: string, t0: bigint): bigint
       } else {
         return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(), (() => {
           const binary = opts.get("bin");
-          const assembly = opts.get("out-s");
-          if ((al_truthy(xacBuildOutputAliasP(opts, binary, compiler)) ||
-            al_truthy(xacBuildOutputAliasP(opts, assembly, compiler)))) {
+          if (al_truthy(xacBuildOutputAliasP(opts, binary, compiler))) {
             return xacErrOpts(opts, "compile", "output aliases a compiler input", 1n, t0);
-          } else if (al_truthy(xacSameOutputPathP(binary, assembly))) {
-            return xacErrOpts(opts, "compile", "GAS assembly and ELF output paths alias", 1n, t0);
           } else if (al_truthy(fileP)) {
             return xacDoCompileFile(opts, fileP, compiler, selfDir, t0);
           } else {
@@ -5625,10 +5288,7 @@ export function xacExpandMacrosAllowedKeyP(k: string): boolean {
             al_equal(k, "lean-out") ||
             (
               al_equal(k, "compiler") ||
-              (
-                al_equal(k, "lib-dir") ||
-                (al_equal(k, "json") || (al_equal(k, "backend") || al_equal(k, "assemble")))
-              )
+              (al_equal(k, "lib-dir") || (al_equal(k, "json") || al_equal(k, "assemble")))
             )
           )
         )
@@ -5642,19 +5302,13 @@ export function xacExpandMacrosBadKey(ks: XacStrList, opts: XacOpts): unknown {
   return xacFindBadOptKey(ks, opts, xacExpandMacrosAllowedKeyP);
 }
 
-/** Validate that --expand-macros is not combined with unsupported backends or conflicting flags. */
+/** Validate that --expand-macros is not combined with conflicting flags. */
 export function xacExpandMacrosConflictErr(opts: XacOpts): unknown {
-  if (al_equal(opts.get("backend"), "gas")) {
-    return "--expand-macros does not support --backend gas";
-  } else if (al_truthy(xacAirBackendP(opts.get("backend")))) {
-    return ("--expand-macros does not support --backend " + opts.get("backend"));
+  const badk = xacExpandMacrosBadKey(mapKeys(opts), opts);
+  if ((badk === null)) {
+    return null;
   } else {
-    const badk = xacExpandMacrosBadKey(mapKeys(opts), opts);
-    if ((badk === null)) {
-      return null;
-    } else {
-      return ("--expand-macros cannot be combined with " + xacFlagForKey(opts, badk));
-    }
+    return ("--expand-macros cannot be combined with " + xacFlagForKey(opts, badk));
   }
 }
 
@@ -5786,10 +5440,7 @@ export function xacEmitAirAllowedKeyP(k: string): boolean {
                           al_equal(k, "o2") ||
                           (
                             al_equal(k, "o1-set") ||
-                            (
-                              al_equal(k, "strict-types") ||
-                              (al_equal(k, "json") || (al_equal(k, "backend") || al_equal(k, "assemble")))
-                            )
+                            (al_equal(k, "strict-types") || (al_equal(k, "json") || al_equal(k, "assemble")))
                           )
                         )
                       )
@@ -5814,10 +5465,6 @@ export function xacEmitAirBadKey(ks: XacStrList, opts: XacOpts): unknown {
 export function xacEmitAirConflictErr(opts: XacOpts): unknown {
   if ((al_truthy(opts.get("emit-air")) && al_truthy(opts.get("emit-air-l")))) {
     return "--emit-air and --emit-air-l are mutually exclusive";
-  } else if (al_truthy(opts.get("backend-set"))) {
-    return ("--emit-air/--emit-air-l cannot be combined with --backend " + opts.get("backend"));
-  } else if (al_equal(opts.get("backend"), "gas")) {
-    return "--emit-air/--emit-air-l does not support --backend gas";
   } else if ((!(opts.get("manifest") === null))) {
     return "--emit-air/--emit-air-l does not support --aln-manifest (use --file <path>)";
   } else if (al_truthy(xacHasBadCtrlP(opts.get("caps")))) {
@@ -6566,7 +6213,6 @@ export function xacResolveEntryDeps(opts: XacOpts, entryPath: string): XacTagged
           const initSt = xacPushVisitFrames(reverse(extImps), 1n, null);
           return xacLetOkWith(e(cons(sym("err"), e)), (mods(xacResolveDfsLoop(initSt, new Map(), null, new Map(), 0n, null, entryDir, libDir)))(), (
             (al_truthy(xacModuleOutputAliasP(opts.get("bin"), mods)) ||
-              al_truthy(xacModuleOutputAliasP(opts.get("out-s"), mods)) ||
               (al_truthy(opts.get("expand-macros")) &&
                 al_truthy(xacModuleOutputAliasP(opts.get("lean-out"), mods))))
               ? cons(sym("err"), "output aliases an imported source")
@@ -8740,28 +8386,22 @@ export function xacVerifyNativeAllowedKeyP(k: string): boolean {
             (
               al_equal(k, "orig-file") ||
               (
-                al_equal(k, "backend") ||
+                al_equal(k, "caps") ||
                 (
-                  al_equal(k, "backend-set") ||
+                  al_equal(k, "opt") ||
                   (
-                    al_equal(k, "caps") ||
+                    al_equal(k, "opt-bin") ||
                     (
-                      al_equal(k, "opt") ||
+                      al_equal(k, "opt-stats") ||
                       (
-                        al_equal(k, "opt-bin") ||
+                        al_equal(k, "verify-bin") ||
                         (
-                          al_equal(k, "opt-stats") ||
+                          al_equal(k, "compiler") ||
                           (
-                            al_equal(k, "verify-bin") ||
+                            al_equal(k, "lib-dir") ||
                             (
-                              al_equal(k, "compiler") ||
-                              (
-                                al_equal(k, "lib-dir") ||
-                                (
-                                  al_equal(k, "json") ||
-                                  (al_equal(k, "o2") || (al_equal(k, "o1-set") || al_equal(k, "strict-types")))
-                                )
-                              )
+                              al_equal(k, "json") ||
+                              (al_equal(k, "o2") || (al_equal(k, "o1-set") || al_equal(k, "strict-types")))
                             )
                           )
                         )
@@ -8783,7 +8423,7 @@ export function xacVerifyNativeBadKey(ks: XacStrList, opts: XacOpts): unknown {
   return xacFindBadOptKey(ks, opts, xacVerifyNativeAllowedKeyP);
 }
 
-/** Validate that --verify-native is not combined with disallowed laws, manifests, capabilities, backends, or flags. */
+/** Validate that --verify-native is not combined with disallowed laws, manifests, capabilities, or flags. */
 export function xacVerifyNativeConflictErr(opts: XacOpts): unknown {
   if (al_truthy(opts.get("no-typecheck"))) {
     return "--verify-native cannot be combined with --no-typecheck (formal verification requires full static type checking)";
@@ -8793,10 +8433,6 @@ export function xacVerifyNativeConflictErr(opts: XacOpts): unknown {
     return "--verify-native does not support --aln-manifest (use --file <path>)";
   } else if (((!(opts.get("caps") === null)) && (!(al_equal(opts.get("caps"), "none"))))) {
     return "--verify-native requires --caps none (or omit --caps)";
-  } else if (al_equal(opts.get("backend"), "gas")) {
-    return "--verify-native does not support --backend gas";
-  } else if (al_truthy(xacAirBackendP(opts.get("backend")))) {
-    return ("--verify-native does not support --backend " + opts.get("backend"));
   } else if (((opts.get("opt") === null) &&
     ((!(opts.get("opt-bin") === null)) || al_truthy(opts.get("opt-stats"))))) {
     return "--verify-native: --opt-bin and --opt-stats require --opt";
@@ -8863,10 +8499,8 @@ export function xacDoVerify(opts: XacOpts, selfDir: string, t0: bigint): bigint 
       return xacErrOpts(opts, "verify", ("input file not found: " + fileP), 1n, t0);
     } else if (al_truthy(xacA64TargetP(opts))) {
       return xacErrOpts(opts, "verify", "--verify does not support --target aarch64-linux", 1n, t0);
-    } else if (((!(opts.get("xao-cache") === null)) ||
-      al_equal(opts.get("backend"), "gas") ||
-      al_truthy(xacAirBackendP(opts.get("backend"))))) {
-      return xacErrOpts(opts, "verify", "--verify does not support --xao-cache, --backend gas, or --backend air*", 1n, t0);
+    } else if ((!(opts.get("xao-cache") === null))) {
+      return xacErrOpts(opts, "verify", "--verify does not support --xao-cache", 1n, t0);
     } else if (((!(opts.get("caps") === null)) && (!(al_equal(opts.get("caps"), "none"))))) {
       return xacErrOpts(opts, "verify", "--verify requires --caps none (or omit --caps)", 1n, t0);
     } else if (al_truthy(opts.get("opt-laws"))) {
@@ -9074,10 +8708,7 @@ export function xacFmtAllowedKeyP(k: string): boolean {
                   al_equal(k, "no-cond") ||
                   (
                     al_equal(k, "no-and") ||
-                    (
-                      al_equal(k, "file") ||
-                      (al_equal(k, "orig-file") || (al_equal(k, "json") || al_equal(k, "backend")))
-                    )
+                    (al_equal(k, "file") || (al_equal(k, "orig-file") || al_equal(k, "json")))
                   )
                 )
               )
@@ -9128,10 +8759,6 @@ export function xacFmtOnlyOptErr(opts: XacOpts): unknown {
 export function xacFmtConflictErr(opts: XacOpts): unknown {
   if ((al_truthy(opts.get("fmt-in-place")) && al_truthy(opts.get("fmt-check")))) {
     return "--fmt-in-place and --fmt-check are mutually exclusive";
-  } else if (al_truthy(opts.get("backend-set"))) {
-    return "--fmt cannot be combined with --backend";
-  } else if (al_equal(opts.get("backend"), "gas")) {
-    return "--fmt cannot be combined with --backend gas";
   } else if (al_truthy(opts.get("o1-set"))) {
     return "--fmt cannot be combined with -O1";
   } else if ((!(opts.get("manifest") === null))) {
@@ -9195,11 +8822,10 @@ export function xacHasActionAfterAssemble(opts: XacOpts): boolean {
   return al_or(xacNonCompileModeP(opts), () => al_or(opts.get("file"), () => opts.get("manifest")));
 }
 
-/** Reject incompatible sources and assembly output before dispatch, stream reads, or other side effects. */
+/** Reject incompatible source inputs before dispatch, stream reads, or other side effects. */
 export function xacSourceOutputConflictErr(opts: XacOpts): unknown {
   const fileP = opts.get("file");
   const manP = opts.get("manifest");
-  const outS = opts.get("out-s");
   const autoXao = opts.get("auto-xao");
   if ((al_truthy(fileP) && al_truthy(manP))) {
     return "--file and --aln-manifest are mutually exclusive";
@@ -9207,13 +8833,6 @@ export function xacSourceOutputConflictErr(opts: XacOpts): unknown {
     return "--jit-aln is mutually exclusive with --file and --aln-manifest";
   } else if ((al_truthy(autoXao) && al_truthy(manP))) {
     return "--auto-xao cannot be combined with --aln-manifest (use --file <path>)";
-  } else if ((al_truthy(autoXao) && al_truthy(outS))) {
-    return "--auto-xao cannot be combined with --out-s";
-  } else if ((al_truthy(outS) &&
-    (al_truthy(xacNonCompileModeP(opts)) ||
-      (!(al_truthy(fileP) || al_truthy(manP))) ||
-      (!al_truthy(xacGasOutputP(opts)))))) {
-    return "--out-s requires --backend gas on x86-64 without XAO caching (AOT compile only)";
   } else {
     return null;
   }
@@ -9687,8 +9306,6 @@ export function xacAcrConflictErr(opts: XacOpts): unknown {
     return cons("cli", "--acr cannot be combined with --jit-aln");
   } else if ((al_truthy(opts.get("sandbox")) || al_truthy(opts.get("safe-jit")))) {
     return cons("cli", "--acr cannot be combined with --sandbox or --safe-jit");
-  } else if ((al_truthy(opts.get("backend-set")) && (!(al_equal(opts.get("backend"), "air-m4b"))))) {
-    return cons("compile", ("--acr does not support --backend " + opts.get("backend")));
   } else if (al_truthy(opts.get("fast"))) {
     return cons("compile", "--acr cannot be combined with --fast");
   } else if ((al_truthy(opts.get("xao-cache")) || al_truthy(opts.get("auto-xao")))) {

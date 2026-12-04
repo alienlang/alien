@@ -101,8 +101,6 @@ def xa_air_rt_w1s_data():
             [sym("data"), "rt_d_w1s_bad_call", "string", "Unknown exported function"],
             [sym("data"), "rt_d_w1s_dmn_pfx", "string", "xa-daemon-prefix"],
             [sym("data"), "rt_d_w1s_dmn_comp", "string", "xa-daemon-compile"],
-            [sym("data"), "rt_d_w1s_pfx_build", "string", "xa-rt-stream-prefix"],
-            [sym("data"), "rt_d_w1s_comp_pfx", "string", "xa-stream-compile-pfx"],
             [sym("data"), "rt_d_w1s_vcf_err", "string", "error: "],
             [sym("data"), "rt_d_w1s_vcf_unk", "string", "unknown option '"],
             [
@@ -1012,10 +1010,16 @@ def xa_air_rt_w1s_hof_routines():
             [sym("val")],
             [
                 sym("let"),
-                [[sym("cur"), sym("val"), sym("lst")], [sym("acc"), sym("val"), sym("acc_in")]],
+                [
+                    [sym("cur"), sym("val"), sym("lst")],
+                    [sym("acc"), sym("val"), sym("acc_in")],
+                    [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]
+                ],
+                [sym("if"), [sym("=="), sym("sb"), 2], [sym("call-void"), "rt_sandbox_tick"]],
                 [
                     sym("while"),
                     [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7], 1],
+                    [sym("if"), [sym("=="), sym("sb"), 2], [sym("call-void"), "rt_sandbox_tick"]],
                     [
                         sym("let"),
                         [
@@ -17228,7 +17232,7 @@ def xa_air_rt_w1s_cli_routines():
                 [
                     [sym("etab"), sym("i64"), [sym("sym-addr"), "xa_exports_table"]],
                     [
-                        sym("npfx_clo"),
+                        sym("pfx_clo"),
                         sym("val"),
                         [
                             sym("call"),
@@ -17238,57 +17242,13 @@ def xa_air_rt_w1s_cli_routines():
                         ]
                     ],
                     [
-                        sym("ncomp_clo"),
+                        sym("comp_clo"),
                         sym("val"),
                         [
                             sym("call"),
                             "rt_find_export",
                             sym("etab"),
                             [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w1s_dmn_comp"]], 2], 16]
-                        ]
-                    ],
-                    [
-                        sym("neutral"),
-                        sym("i64"),
-                        [
-                            sym("if"),
-                            [
-                                sym("and"),
-                                [sym("!="), [sym("val->i64"), sym("npfx_clo")], 0],
-                                [sym("!="), [sym("val->i64"), sym("ncomp_clo")], 0]
-                            ],
-                            1,
-                            0
-                        ]
-                    ],
-                    [
-                        sym("pfx_clo"),
-                        sym("val"),
-                        [
-                            sym("if"),
-                            [sym("!="), sym("neutral"), 0],
-                            sym("npfx_clo"),
-                            [
-                                sym("call"),
-                                "rt_find_export",
-                                sym("etab"),
-                                [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w1s_pfx_build"]], 2], 16]
-                            ]
-                        ]
-                    ],
-                    [
-                        sym("comp_clo"),
-                        sym("val"),
-                        [
-                            sym("if"),
-                            [sym("!="), sym("neutral"), 0],
-                            sym("ncomp_clo"),
-                            [
-                                sym("call"),
-                                "rt_find_export",
-                                sym("etab"),
-                                [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w1s_comp_pfx"]], 2], 16]
-                            ]
                         ]
                     ]
                 ],

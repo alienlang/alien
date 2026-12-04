@@ -576,7 +576,7 @@ See the [subprocess and stdin fixture](../tests/acr/t18_acr_proc_readline.aln) f
 | `--acr` *(or `--runtime=acr`)* | Compile and link with the opt-in ACR M:N green-actor runtime (default is `--runtime=stock`). |
 | `--acr-workers <N>` | Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..64`); not embedded in the output binary. |
 | `--acr-coop` | Disable preemptive reduction polls (for fairness ablations). Requires `--acr` and cannot be combined with `-O2`. |
-| `--no-actor-fastpath` | Disable the [stock `air-m4b` fast path](ACR.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files. |
+| `--no-actor-fastpath` | Disable the [stock fast path](ACR.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files. |
 | `--target <x86-64-linux\|aarch64-linux>` | Target architecture (`x86-64-linux` default; full AArch64 E2E supported under `--acr`). |
 | `--lib-dir lib` | Search root for `acr_supervisor`, `acr_net`, and `acr_http` imports. |
 
@@ -624,7 +624,7 @@ These historical measurements were reported in `a0fb6f3` (Linux x86-64, `-O2`). 
 
 ### Core Microbenchmarks & Scale (ACR vs. Stock OS Threads, `-O2`)
 
-| Workload | Stock OS Threads (`air-m4b`) | ACR Green Actors (`--acr`) | Speedup / Takeaway |
+| Workload | Stock OS Threads | ACR Green Actors (`--acr`) | Speedup / Takeaway |
 |---|---:|---:|---|
 | `pingpong 50000` (hop latency) | `8,666 ns/hop` (`878 ms`) | **`161 ns/hop`** (`16 ms`, `W=4` & `W=1`, `FSGSBASE=1` + Dekker wake skip) | **53.8x faster** overall |
 | `churn 5000` (spawn + exit, `W=1`) | `255.20 us/actor` (`1,291 ms`) | **`6.23 us/actor`** (`31 ms`, pooled `(stack, TC, nursery, remset)`) | **41.0x faster** overall |

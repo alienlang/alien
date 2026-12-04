@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Verify DAG-safe NaN container equality (H2) and aliasing-independent NaN key lookup/update/delete (H3).
 (struct Fp (x f64) (y f64))
 

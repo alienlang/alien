@@ -183,7 +183,7 @@ export function xaAcrStockRtNames(): unknown {
 
 /** Build the complete set of stock .data and AIR (data ...) labels to prevent collisions. */
 export function xaAcrStockDataNames(): unknown {
-  const rtD0 = xaAirM4bCollectDataLbls(xaAirM4bRtData(null), new Map());
+  const rtD0 = xaAirM4bCollectDataLbls(xaAirM4bRtDataOpts(null, null), new Map());
   const raw = xaAirRtFullRawAndLblMap();
   return xaAcrCollectAirDataNames(nth(0n, raw), rtD0);
 }
@@ -717,8 +717,7 @@ function xaAcrCheckAsmBlocks(bs: unknown, i: unknown, n: unknown, table: unknown
 }
 
 /** Check all handwritten call boundaries before emitting native code. */
-// local
-function xaAcrCheckAsmCalls(fs: unknown, roots: unknown): unknown {
+export function xaAcrCheckAsmCalls(fs: unknown, roots: unknown): unknown {
   if ((fs === null)) {
     return true;
   } else {

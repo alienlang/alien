@@ -941,7 +941,6 @@
     (print "  --compile-daemon          Invoke native compiler --compile-daemon")
     (print "  --daemon-input <file>     Batch stdin file for --compile-daemon")
     (print "  --daemon-start            Start persistent background compile daemon in --daemon-dir")
-    (print "                            (with --backend air-m4b: the portable daemon, serving air-m4b builds only)")
     (print "  --daemon-stop             Stop persistent background compile daemon")
     (print "  --daemon-status           Report persistent compile daemon status")
     (print "  --daemon-dir <dir>        Daemon socket/PID directory (default: private per-user 0700 dir)")
@@ -963,18 +962,15 @@
     (print "  --setup-git-diff <py|js|ts|rust|go|erl>")
     (print "                            Configure git diff.alien.textconv + .gitattributes for Alien files")
     (print "")
-    (print "Backend & Output:")
-    (print "  --backend <elf|gas|air|air-m4a|air-m4b>")
-    (print "                            Backend: elf (default), gas, air, air-m4a, or air-m4b")
+    (print "Target & Output:")
     (print "  --acr                     Opt-in ACR M:N preemptive green-actor runtime (zero stock overhead)")
     (print "  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)")
     (print "  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
     (print "  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
     (print "  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
     (print "  --target <x86-64-linux|aarch64-linux>")
-    (print "                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)")
+    (print "                            Target OS/arch of the AIR backend (default: x86-64-linux)")
     (print "  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
-    (print "  --out-s <path>            Keep GAS .s assembly (requires --backend gas on x86-64 without XAO caching)")
     (print "  --check-contracts         Enable runtime requires/ensures contract checks")
     (print "  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
     (print "                            (preserves runtime type/memory safety guards and capability checks)")
@@ -982,8 +978,7 @@
     (print "  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try")
     (print "                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)")
     (print "  --                        End of options; arguments after -- are rejected (use --args for function arguments)")
-    (print "  --fast                    Use warm background compile daemon when eligible (--backend elf or air-m4b;")
-    (print "                            falls back to cold)")
+    (print "  --fast                    Use warm background compile daemon when eligible (x86-64; falls back to cold)")
     (print "  --json                    Emit machine-readable single-line JSON output and diagnostics")
     (print "  --dry-run                 Preview --setup-git-diff changes without writing config or files")
     (print "  --opt                     Run proof-carrying E-Graph AST optimizer (alien-opt) before compile")
@@ -1004,8 +999,8 @@
     (print "  --no-thread               Disable linear let* -> ->> in --fmt mode")
     (print "  --no-cond                 Disable else-if -> cond in --fmt mode")
     (print "  --no-and                  Disable then-guard/and/or flattening in --fmt mode")
-    (print "  --shake                   Dead-code elimination (tree-shaken ELF64)")
-    (print "  --no-shake                Disable dead-code elimination (overrides AArch64 default)")
+    (print "  --shake                   Dead-code elimination (tree-shaken ELF64; the default)")
+    (print "  --no-shake                Disable dead-code elimination")
     (print "  -O1, --O1                 Default fast optimization tier (~45 ms cold compile)")
     (print "  -O2, --O2                 Release optimization tier (leaf loops, peel inline, escape, FBIP, O2 peephole)")
     (print "  --profile                 Compile instrumented ELF64 and pass --profile on run")
@@ -1039,9 +1034,9 @@
 ;; CLI Argument Parsing (Pure HAMT, 100% tail-recursive)
 ;; ---------------------------------------------------------------------------
 
-;; Construct the initial CLI options map with backend defaulted to 'elf'.
+;; Construct the initial (empty) CLI options map.
 (def xac-default-opts () -> xac-Opts
-  (put (map) "backend" "elf"))
+  (map))
 
 ;; Consume a required string flag argument and continue parsing CLI options.
 (def xac-take-str ((flag str) (rest xac-StrList) (opts xac-Opts) (key str)) -> (xac-Result any)
@@ -1071,16 +1066,6 @@
       (if (null val)
         (cons nil (cat "invalid non-negative integer for " flag ": " raw))
         (xac-parse-args-loop (cdr rest) (put opts key raw))))))
-
-;; Consume and validate the --backend flag (elf, gas, air, air-m4a, air-m4b).
-(def xac-take-backend ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
-  (if (null rest)
-    (cons nil "missing value for --backend (expected elf, gas, air, air-m4a, or air-m4b)")
-    (let ((b (car rest)))
-      (if (or (equal b "elf") (equal b "gas") (equal b "air")
-              (equal b "air-m4a") (equal b "air-m4b"))
-        (xac-parse-args-loop (cdr rest) (put (put opts "backend" b) "backend-set" t))
-        (cons nil (cat "invalid --backend value: " b " (expected elf, gas, air, air-m4a, or air-m4b)"))))))
 
 ;; Validate and store a --runtime value ("stock" or "acr") into opts.
 (def xac-set-runtime ((val str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
@@ -1282,8 +1267,6 @@
          (xac-parse-args-loop rest (put opts "strict-types" t)))
         ((equal a "--caps")
          (xac-take-caps rest opts))
-        ((equal a "--backend")
-         (xac-take-backend rest opts))
         ((equal a "--acr")
          (xac-parse-args-loop rest (put (put opts "acr" t) "runtime-set" t)))
         ((equal a "--runtime")
@@ -1302,8 +1285,6 @@
          (xac-take-target rest opts))
         ((or (equal a "--bin") (equal a "--out-elf"))
          (xac-take-str a rest opts "bin"))
-        ((equal a "--out-s")
-         (xac-take-str a rest opts "out-s"))
         ((or (equal a "--native-compiler") (equal a "--compiler"))
          (xac-take-str a rest opts "compiler"))
         ((equal a "--xao-cache")
@@ -1438,17 +1419,13 @@
     (reverse r9)))
 
 ;; ---------------------------------------------------------------------------
-;; Mode 1: --assemble <dir> (34 modular .aln files -> xa_compiler_all.aln)
+;; Mode 1: --assemble <dir> (29 modular .aln files -> xa_compiler_all.aln)
 ;; ---------------------------------------------------------------------------
 
 ;; Return the compiler module names in Makefile COMPILER_MODULES order for --assemble.
 (def xac-compiler-modules () -> xac-StrList
   (list
     "xa_ir_asm.aln"
-    "xa_rt_gc_io.aln"
-    "xa_rt_num.aln"
-    "xa_rt_prims.aln"
-    "xa_rt_actors.aln"
     "xa_stdlib.aln"
     "xa_stdlib_embed.aln"
     "xa_air.aln"
@@ -1465,7 +1442,6 @@
     "xa_be_x64.aln"
     "xa_be_a64.aln"
     "xa_comp_analysis.aln"
-    "xa_comp_expr.aln"
     "xa_comp_mod.aln"
     "xa_acr_driver.aln"
     "xa_acr_x64_switch.aln"
@@ -1757,27 +1733,15 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
   (let ((_ (sys-exec (list "/bin/rmdir" lockdir) "")))
     nil))
 
-;; Daemon entry `--daemon-start` launches: the portable `xa-unix-daemon-serve-air` for `--backend air-m4b`, else the
-;; legacy `xa-unix-daemon-serve` (which also serves air-m4b requests).
-(def xac-daemon-entry ((opts xac-Opts)) -> str
-  (if (equal (get opts "backend") "air-m4b") "xa-unix-daemon-serve-air" "xa-unix-daemon-serve"))
+;; Compiler entry `--daemon-start` launches: the warm AIR x86-64 compile daemon.
+(def xac-daemon-entry () -> str
+  "xa-unix-daemon-serve-air")
 
-;; Backend flavour a daemon entry compiles (the `(flavor)` reply): "air-m4b" for the portable entry, else "elf".
-(def xac-entry-flavor ((entry str)) -> str
-  (if (equal entry "xa-unix-daemon-serve-air") "air-m4b" "elf"))
-
-;; Ask a running daemon for its flavour; daemons that predate `(flavor)` (reply ERR) are legacy "elf" daemons.
-(def xac-daemon-flavor ((sock str)) -> str (!fs-ro !exec)
-  (let ((r (xac-ux-rpc-control sock "(flavor)")))
-    (if (and (car r) (xac-starts-with-p (cdr r) "FLAVOR "))
-      (sub (cdr r) 7 (len (cdr r)))
-      "elf")))
-
-;; Start the daemon `entry` (see `xac-daemon-entry`) detached in the background, record its PID, and await identity readiness.
-(def xac-launch-daemon ((ddir str) (sock str) (pidfile str) (compiler str) (fingerprint str) (entry str)) -> (xac-Result any)
+;; Start the compile daemon (`xac-daemon-entry`) detached in the background, record its PID, and await identity readiness.
+(def xac-launch-daemon ((ddir str) (sock str) (pidfile str) (compiler str) (fingerprint str)) -> (xac-Result any)
   (!fs !exec)
   (let* ((sh-cmd "\"$1\" --call \"$4\" --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; /bin/rm -f -- \"$3\" && printf '%s\\n' \"$pid\" > \"$3\"")
-         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" compiler sock pidfile entry) "")))
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" compiler sock pidfile (xac-daemon-entry)) "")))
     (cond
       ((not (fx= (car ex) 0))
        (cons nil (xac-pick-err-msg (cadr ex) (nth 2 ex) "failed to launch compile daemon")))
@@ -1804,26 +1768,21 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (fx= (car ex) 0)))
 
 ;; Under the start lock, reuse a matching daemon or replace only a confirmed stale socket.
-(def xac-daemon-start-locked ((ddir str) (sock str) (pidfile str) (compiler str) (fingerprint str) (entry str)) -> (xac-Result any) (!fs !exec)
+(def xac-daemon-start-locked ((ddir str) (sock str) (pidfile str) (compiler str) (fingerprint str)) -> (xac-Result any) (!fs !exec)
   (let ((sock-st (xac-check-daemon-sock ddir sock)))
     (cond
       ((equal sock-st "untrusted")
        (cons nil "untrusted daemon socket ownership or symlink"))
       ((equal sock-st "missing")
-       (xac-launch-daemon ddir sock pidfile compiler fingerprint entry))
+       (xac-launch-daemon ddir sock pidfile compiler fingerprint))
       (t
        (let* ((socket-id (xac-daemon-socket-id sock))
               (reply (xac-ux-rpc-control sock "(identity)")))
          (cond
-           ((xac-daemon-identity-matches-p reply fingerprint)
-            (let ((fl (xac-daemon-flavor sock)))
-              (if (equal fl (xac-entry-flavor entry))
-                (cons t nil)
-                (cons nil (cat "running daemon serves --backend " fl "; use --daemon-stop before starting a --backend "
-                               (xac-entry-flavor entry) " daemon")))))
+           ((xac-daemon-identity-matches-p reply fingerprint) (cons t nil))
            ((and (null (car reply)) (equal (cdr reply) "daemon not running")
                  socket-id (xac-reap-stale-daemon-sock sock socket-id))
-            (xac-launch-daemon ddir sock pidfile compiler fingerprint entry))
+            (xac-launch-daemon ddir sock pidfile compiler fingerprint))
            (t
             (cons nil "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)"))))))))
 
@@ -1847,13 +1806,13 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         ((not (xac-acquire-start-lock lockdir 100))
          (xac-err-opts opts "daemon-start" "timeout waiting for daemon start lock" 1 t0))
         (t
-         (let ((res (xac-daemon-start-locked ddir sock pidfile compiler fingerprint (xac-daemon-entry opts))))
+         (let ((res (xac-daemon-start-locked ddir sock pidfile compiler fingerprint)))
            (xac-release-start-lock lockdir)
            (if (car res)
              (xac-emit-daemon-start-ok opts (xac-read-trusted-pid pidfile) sock ddir t0)
              (xac-err-opts opts "daemon-start" (cdr res) 1 t0))))))))
 
-;; Confirm /proc/<pid>/cmdline is a managed daemon (either entry) on this socket before waiting for exit or sending SIGTERM.
+;; Confirm /proc/<pid>/cmdline is the managed daemon on this socket before waiting for exit or sending SIGTERM.
 (def xac-stop-managed-daemon ((pid-str str) (sock str)) -> bool !exec
   (let ((pid (xac-parse-uint pid-str)))
     (and pid (> pid 1)
@@ -1861,7 +1820,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                   "PATH=/usr/bin:/bin; "
                   "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} "
                   "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} "
-                  "END {exit !(NR==5 && a==\"--call\" && (b==\"xa-unix-daemon-serve\" || b==\"xa-unix-daemon-serve-air\") && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; "
+                  "END {exit !(NR==5 && a==\"--call\" && b==\"xa-unix-daemon-serve-air\" && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; "
                   "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do "
                   "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; "
                   "is_daemon \"$1\" \"$2\" || exit 1; "
@@ -1936,7 +1895,6 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                     (if running "true" "false")
                     ",\"sock\":" (xac-json-str sock)
                     ",\"dir\":" (xac-json-str ddir)
-                    (if running (cat ",\"backend\":" (xac-json-str (xac-daemon-flavor sock))) "")
                     "}")))
               (if running
                 (print (cat "Daemon running (sock=" sock ", dir=" ddir ")"))
@@ -2050,24 +2008,14 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
      (cat mode " does not support --check-contracts"))
     (t nil)))
 
-;; Check whether a backend name selects one of the AIR codegen pipelines (air, air-m4a, air-m4b).
-(def xac-air-backend-p ((b any)) -> bool
-  (or (equal b "air") (equal b "air-m4a") (equal b "air-m4b")))
-
-;; Reject compiler flags (--caps, --check-contracts, --no-typecheck, --backend air, --backend air-m4a, aarch64 + air-m4b,
-;; -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO7 objects).
+;; Reject compiler flags (--caps, --check-contracts, --no-typecheck, -O2, --shake, --profile, --trace) unsupported by
+;; XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
 (def xac-unsupported-xao-flags-err ((opts xac-Opts) (mode str)) -> any
-  (let ((sec-err (xac-unsupported-sec-flags-err opts mode))
-        (b (get opts "backend")))
+  (let ((sec-err (xac-unsupported-sec-flags-err opts mode)))
     (cond
       ((not (null sec-err)) sec-err)
       ((get opts "no-typecheck") (cat mode " does not support --no-typecheck"))
       ((get opts "strict-types") (cat mode " does not support --strict-types"))
-      ((equal b "air")
-       (cat mode " does not support --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)"))
-      ((equal b "air-m4a") (cat mode " does not support --backend " b))
-      ((and (xac-a64-target-p opts) (equal b "air-m4b"))
-       (cat mode " does not support --target aarch64-linux with --backend " b))
       ((get opts "o2") (cat mode " does not support -O2"))
       ((get opts "shake") (cat mode " does not support --shake"))
       ((get opts "profile") (cat mode " does not support --profile / --profile-json"))
@@ -2267,7 +2215,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         (cons 0 nil)))))
 
 ;; Resolve the JIT compiler: an explicit --compiler wins; otherwise prefer an `alt-name` build (e.g.
-;; alien-compiler-air-m4b) next to the CLI's real executable, or on an absolute $PATH entry when it passes
+;; alien-compiler-a64) next to the CLI's real executable, or on an absolute $PATH entry when it passes
 ;; `xac-jit-safe-exec-p`, before the default alien-compiler.
 (def xac-jit-resolve-comp-for ((opts xac-Opts) (self-dir str) (alt-name any)) -> (xac-Result str) (!fs-ro !exec !try)
   (if (and (null (get opts "compiler")) (stringp alt-name))
@@ -2288,8 +2236,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (if (and (stringp rp) (xac-abs-path-p rp)) rp comp)))
 
 ;; Resolve how to run a --jit-aln compiler as (exec-prefix . compiler): AArch64 targets need an AArch64 AIR binary
-;; carrying the A64 JIT note (through qemu-aarch64 off-host); --backend air-m4b needs the M4B x86-64 JIT note and
-;; never falls back to a legacy JIT compiler; the default backend runs the resolved compiler directly.
+;; carrying the A64 JIT note (through qemu-aarch64 off-host); x86-64 needs a compiler carrying the M4B x86-64 JIT note.
 (def xac-jit-resolve-runner ((opts xac-Opts) (self-dir str)) -> (xac-Result any) (!fs-ro !exec !try)
   (cond
     ((xac-a64-target-p opts)
@@ -2311,19 +2258,14 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                   (cons nil (cat "--jit-aln --target aarch64-linux requires a JIT-capable AArch64 AIR compiler binary (missing A64 AIR JIT ELF note in: " comp ")")))
                  (t
                   (cons nil (cat "--jit-aln --target aarch64-linux requires an AArch64 AIR compiler binary (pass --compiler <aarch64-compiler>; got non-AArch64 binary: " comp ")"))))))))))
-    ((equal (get opts "backend") "air-m4b")
-     (let ((cr (xac-jit-resolve-comp-for opts self-dir "alien-compiler-air-m4b")))
+    (t
+     (let ((cr (xac-resolve-compiler opts self-dir)))
        (if (null (car cr))
          cr
          (let ((comp (cdr cr)))
            (if (eq (cdr (xac-jit-inspect-bin comp)) 'm4b-x64-jit)
              (cons t (cons nil comp))
-             (cons nil (cat "--jit-aln --backend air-m4b requires an x86-64 air-m4b JIT compiler binary (pass --compiler <air-m4b-compiler>; refusing legacy JIT fallback on: " comp ")")))))))
-    (t
-     (let ((cr (xac-resolve-compiler opts self-dir)))
-       (if (null (car cr))
-         cr
-         (cons t (cons nil (cdr cr))))))))
+             (cons nil (cat "--jit-aln requires a JIT-capable x86-64 compiler binary (missing M4B x86-64 JIT ELF note in: " comp ")")))))))))
 
 ;; Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver (behind `exec-pfx`,
 ;; e.g. qemu-aarch64, when non-nil), and format output.
@@ -2448,26 +2390,19 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                 (list src args-src farg-data lfarg-data)
                 fn-name caps-str max-bytes max-steps timeout-ms safe-jit t0)))))))))
 
-;; Handle --jit-aln: validate the backend/target combination (elf, air-m4b, or aarch64-linux through qemu off-host),
-;; then route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
+;; Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route
+;; --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
 (def xac-do-jit ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let* ((safe-jit (not (null (get opts "safe-jit"))))
          (sandbox (not (null (get opts "sandbox"))))
-         (b (get opts "backend"))
-         (a64 (xac-a64-target-p opts))
-         (air-mode (or a64 (equal b "air-m4b")))
-         (mode-s (if a64 "--target aarch64-linux" "--backend air-m4b")))
+         (a64 (xac-a64-target-p opts)))
     (cond
-      ((not (or (equal b "elf") (equal b "air-m4b")))
-       (xac-err-opts opts "jit" (cat "--jit-aln does not support --backend " b) 1 t0))
-      ((and a64 (equal b "air-m4b"))
-       (xac-err-opts opts "jit" "--jit-aln --target aarch64-linux does not support --backend air-m4b (an x86-64 backend)" 1 t0))
-      ((and air-mode (not (null (get opts "bench"))))
-       (xac-err-opts opts "jit" (cat "--jit-aln with " mode-s " does not support --bench") 1 t0))
-      ((and air-mode (get opts "profile"))
-       (xac-err-opts opts "jit" (cat "--jit-aln with " mode-s " does not support --profile / --profile-json") 1 t0))
-      ((and air-mode (get opts "format-program"))
-       (xac-err-opts opts "jit" (cat "--jit-aln with " mode-s " does not support --format-program") 1 t0))
+      ((not (null (get opts "bench")))
+       (xac-err-opts opts "jit" "--jit-aln does not support --bench" 1 t0))
+      ((get opts "profile")
+       (xac-err-opts opts "jit" "--jit-aln does not support --profile / --profile-json" 1 t0))
+      ((get opts "format-program")
+       (xac-err-opts opts "jit" "--jit-aln does not support --format-program" 1 t0))
       ((and a64 safe-jit (not (xac-jit-host-a64-p)))
        (xac-err-opts opts "jit"
          "--jit-aln --target aarch64-linux --safe-jit requires a native aarch64 host (seccomp-bpf is unsupported under qemu-aarch64; use --sandbox for Tier-1 in-process sandboxing)"
@@ -2525,21 +2460,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                           nrc))))))))))))))
 
 ;; ---------------------------------------------------------------------------
-;; Mode 4: Compile (ELF64 / GAS / XAO / Daemon Fast-Path) + Optional Run
+;; Mode 4: Compile (ELF64 / XAO / Daemon Fast-Path) + Optional Run
 ;; ---------------------------------------------------------------------------
-
-;; Pick the default compiler ELF entrypoint symbol matching the requested -O2, --shake, and --profile flags.
-(def xac-select-elf-entry ((opts xac-Opts)) -> str
-  (let ((shake (get opts "shake"))
-        (prof (get opts "profile"))
-        (o2 (get opts "o2")))
-    (cond
-      ((and o2 (null prof))
-       (if shake "xa-compile-to-elf-shaken-o2" "xa-compile-to-elf-o2"))
-      ((and shake prof) "xa-compile-to-elf-shaken-profiled")
-      (prof "xa-compile-to-elf-profiled")
-      (shake "xa-compile-to-elf-shaken")
-      (t "xa-compile-to-elf-packed"))))
 
 ;; Build the compiler CLI input flags for either --aln-manifest or --aln-file-arg.
 (def xac-input-flags ((opts xac-Opts)) -> xac-StrList
@@ -2662,9 +2584,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                                 r0))
                           (r2 (if (xac-a64-target-p opts)
                                 (xac-push-opt-kv r1 "--target" "aarch64-linux")
-                                (if (equal (get opts "backend") "air-m4b")
-                                  (xac-push-opt-kv r1 "--backend" "air-m4b")
-                                  r1)))
+                                r1))
                           (cmd (reverse r2))
                           (ex (sys-exec cmd ""))
                           (rc (nth 0 ex))
@@ -2688,31 +2608,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                             (if emit-ok (xac-emit-build-ok opts bin-path "xao" err t0) nil)
                             0)))))))))))))))
 
-;; Serialize caps, shake, optional profile, packed, O2, contract-check, and trace flags as an S-expression arg list.
-(def xac-elf-args-str ((opts xac-Opts) (with-prof bool)) -> str
-  (let* ((caps-str (map-get-or opts "caps" "all"))
-         (trace-raw (get opts "trace"))
-         (trace-enc (if (null trace-raw) "nil" (xac-lisp-str trace-raw)))
-         (prof-part (if with-prof (if (get opts "profile") "t " "nil ") "")))
-    (cat "(" (xac-lisp-str caps-str) " "
-         (if (get opts "shake") "t " "nil ")
-         prof-part
-         "t "
-         (if (get opts "o2") "t " "nil ")
-         (if (get opts "check-contracts") "t " "nil ")
-         trace-enc ")")))
-
-;; Build the full compiler entrypoint argument list without a separate profile boolean.
-(def xac-elf-full-args ((opts xac-Opts)) -> str
-  (xac-elf-args-str opts nil))
-
-;; Build the full compiler entrypoint argument list including the instrumentation profile boolean.
-(def xac-elf-full-prof-args ((opts xac-Opts)) -> str
-  (xac-elf-args-str opts t))
-
-;; Build the argument S-expression for the AArch64 and air-m4b `*-full-prof` entrypoints: caps, shake unless
-;; `--no-shake` (matching their packed defaults), profile, packed, O2, contract checks, trace target. air-m4a keeps
-;; `xac-elf-full-prof-args` (shake only with `--shake`): its fixed core runtime cannot back every shaken instrumented build.
+;; Build the argument S-expression for the x86-64 and AArch64 `*-full-prof` entrypoints: caps, shake unless
+;; `--no-shake` (matching their packed defaults), profile, packed, O2, contract checks, trace target.
 (def xac-air-full-prof-args ((opts xac-Opts)) -> str
   (let* ((trace-raw (get opts "trace"))
          (trace-enc (if (null trace-raw) "nil" (xac-lisp-str trace-raw))))
@@ -2724,20 +2621,20 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
          (if (get opts "check-contracts") "t " "nil ")
          trace-enc ")")))
 
-;; Dispatch ELF compilation to the matching compiler entrypoint for AArch64, AIR, AIR-M4a/b, or native x86-64 backends.
+;; Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
+;; the `*-full-prof` entry with the flag argument list.
 (def xac-run-elf-compile ((opts xac-Opts) (compiler str) (bin-path str)) -> (list any) !exec
   (if (or (xac-has-bad-ctrl-p (get opts "caps"))
           (xac-has-bad-ctrl-p (get opts "trace")))
     (list 1 "" "unsafe control character in compiler option")
     (let* ((is-a64 (xac-a64-target-p opts))
-           (b (get opts "backend"))
-           (is-air (equal b "air"))
-           (is-air-m4a (equal b "air-m4a"))
-           (is-air-m4b (equal b "air-m4b"))
-           (prof (get opts "profile"))
-           (use-full (or (not (null (get opts "caps")))
+           (use-full (or (get opts "profile")
+                         (not (null (get opts "caps")))
                          (not (null (get opts "check-contracts")))
-                         (not (null (get opts "trace")))))
+                         (not (null (get opts "trace")))
+                         (get opts "shake")
+                         (get opts "no-shake")
+                         (get opts "o2")))
            (in-flags (xac-input-flags opts))
            (gcsz-s (get opts "gc-size"))
            (tail0 (if (xac-pos-uint-str gcsz-s)
@@ -2763,61 +2660,13 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                      (append (list compiler "--call" entry)
                              in-flags
                              tail)))
-                  (is-a64
-                   (if (or prof use-full (get opts "no-shake") (get opts "o2"))
-                     (append (list compiler "--call" "xa-compile-air-a64-to-elf-full-prof")
-                             in-flags
-                             (list "--args" (xac-air-full-prof-args opts))
-                             tail)
-                     (append (list compiler "--call" "xa-compile-air-a64-to-elf-packed")
-                             in-flags
-                             tail)))
-                  (is-air-m4b
-                   (if (or prof use-full (get opts "shake") (get opts "no-shake") (get opts "o2"))
-                     (append (list compiler "--call" "xa-compile-air-m4b-elf-full-prof")
-                             in-flags
-                             (list "--args" (xac-air-full-prof-args opts))
-                             tail)
-                     (append (list compiler "--call" "xa-compile-air-m4b-elf-packed")
-                             in-flags
-                             tail)))
-                  (is-air-m4a
-                   (if (or prof use-full (get opts "shake") (get opts "no-shake") (get opts "o2"))
-                     (append (list compiler "--call" "xa-compile-air-m4a-elf-full-prof")
-                             in-flags
-                             (list "--args" (xac-elf-full-prof-args opts))
-                             tail)
-                     (append (list compiler "--call" "xa-compile-air-m4a-elf-packed")
-                             in-flags
-                             tail)))
-                  (is-air
-                   (cond
-                     (prof
-                      (append (list compiler "--call" "xa-compile-air-to-elf-full-prof")
-                              in-flags
-                              (list "--args" (xac-elf-full-prof-args opts))
-                              tail))
-                     ((or use-full (get opts "shake") (get opts "o2"))
-                      (append (list compiler "--call" "xa-compile-air-to-elf-full")
-                              in-flags
-                              (list "--args" (xac-elf-full-args opts))
-                              tail))
-                     (t
-                      (append (list compiler "--call" "xa-compile-air-to-elf-packed")
-                              in-flags
-                              tail))))
-                  (prof
-                   (append (list compiler "--call" "xa-compile-to-elf-full-prof")
-                           in-flags
-                           (list "--args" (xac-elf-full-prof-args opts))
-                           tail))
                   (use-full
-                   (append (list compiler "--call" "xa-compile-to-elf-full")
+                   (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-to-elf-full-prof" "xa-compile-air-m4b-elf-full-prof"))
                            in-flags
-                           (list "--args" (xac-elf-full-args opts))
+                           (list "--args" (xac-air-full-prof-args opts))
                            tail))
                   (t
-                   (append (list compiler "--call" (xac-select-elf-entry opts))
+                   (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-to-elf-packed" "xa-compile-air-m4b-elf-packed"))
                            in-flags
                            tail)))))
       (sys-exec cmd ""))))
@@ -2840,16 +2689,15 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            (xac-err "compiler produced no output"))))
       (t (xac-finish-build opts bin-path bname err t0 emit-ok)))))
 
-;; Compile an Alien source or manifest to an ELF64 binary under the default 'elf' backend label.
+;; Compile an Alien source or manifest to an x86-64 ELF64 binary under the `x86-64` backend label.
 (def xac-build-elf ((opts xac-Opts) (compiler str) (bin-path str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
-  (xac-build-elf-as opts compiler bin-path "elf" t0 emit-ok))
+  (xac-build-elf-as opts compiler bin-path "x86-64" t0 emit-ok))
 
 ;; Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
-;; (x86-64 `--backend elf` or `--backend air-m4b`, without XAO, `--gc-size` or profiling).
+;; (x86-64, without XAO, `--gc-size` or profiling).
 (def xac-fast-eligible-p ((opts xac-Opts)) -> bool
   (and (not (null (get opts "fast")))
        (not (xac-a64-target-p opts))
-       (or (equal (get opts "backend") "elf") (equal (get opts "backend") "air-m4b"))
        (null (get opts "emit-air"))
        (null (get opts "emit-air-l"))
        (null (get opts "xao-cache"))
@@ -2868,8 +2716,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
   (if (xac-abs-path-p path) path (xac-path-join cwd path)))
 
 ;; Attempt a warm AF_UNIX compile-v2 RPC against a fingerprint-verified daemon, returning nil to fall back to cold compile.
-;; `--backend air-m4b` requests carry the explicit `--no-typecheck` slot plus a 15th "air-m4b" backend element, and their
-;; shake slot follows the air-m4b default (on unless `--no-shake`), mirroring the cold `xa-compile-air-m4b-*` entries.
+;; Requests carry the explicit `--no-typecheck` slot (14 elements) and shake unless `--no-shake`, mirroring the cold
+;; `xa-compile-air-m4b-*` entries.
 (def xac-try-build-fast ((opts xac-Opts) (compiler str) (bin-path str)) -> bool (!fs !exec !try)
   (let* ((man (get opts "manifest"))
          (src (or man (get opts "file")))
@@ -2893,13 +2741,11 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                     (not (equal (xac-check-daemon-sock ddir sock) "ok"))
                     (not (xac-daemon-matches-p sock fingerprint)))
               nil
-              (let* ((m4b (equal (get opts "backend") "air-m4b"))
-                     (no-tc-part (cond
+              (let* ((no-tc-part (cond
                                    ((get opts "no-typecheck") " t")
                                    ((get opts "strict-types") " strict")
-                                   (m4b " nil")
-                                   (t "")))
-                     (shk (if m4b (null (get opts "no-shake")) (get opts "shake")))
+                                   (t " nil")))
+                     (shk (null (get opts "no-shake")))
                      (req (bytes-concat
                             (list "(compile-v2 "
                                   (xac-lisp-str (xac-caller-path cwd src)) " "
@@ -2912,101 +2758,19 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                                   (if man "t" "nil") " nil "
                                   (xac-lisp-str fingerprint) " "
                                   (xac-lisp-str cwd)
-                                  no-tc-part
-                                  (if m4b " \"air-m4b\"" "") ")")))
+                                  no-tc-part ")")))
                      (res (xac-ux-rpc sock req "30s" "30000")))
                 (and (car res)
                      (xac-starts-with-p (cdr res) "OK ")
                      (xac-regular-file-p bin-path))))))))))
 
-;; Verify GAS/ld outputs, safely rename any requested --out-s assembly file, and publish the final ELF binary.
-(def xac-publish-gas ((opts xac-Opts) (s-path str) (bin-path str) (err str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !try)
-  (let ((out-s (get opts "out-s"))
-        (destination (get opts "bin")))
-    (cond
-      ((not (xac-regular-file-p bin-path))
-       (xac-err-opts opts "compile" "ld produced no output" 1 t0))
-      ((and out-s (not (xac-regular-file-p s-path)))
-       (xac-err-opts opts "compile" "compiler produced no GAS assembly" 1 t0))
-      ((and destination (nth 3 (xac-try-stat destination)))
-       (xac-err-opts opts "compile" (cat "could not publish output: " destination) 1 t0))
-      ((and out-s (not (sys-rename s-path out-s)))
-       (xac-err-opts opts "compile" (cat "could not publish GAS assembly: " out-s) 1 t0))
-      (t
-       (xac-finish-build opts bin-path "gas" err t0 emit-ok)))))
-
-;; Locate an external host tool (as/ld/qemu) in standard system bin dirs or an owner-, mode- and ancestor-verified
+;; Locate an external host tool (qemu) in standard system bin dirs or an owner-, mode- and ancestor-verified
 ;; ~/.local/bin (`xac-sh-trust-fns`); the bare name when neither has it.
 (def xac-resolve-ext-bin ((name str)) -> str !exec
   (let* ((sh-cmd (cat (xac-sh-trust-fns) "; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; for d in /usr/bin /bin /usr/local/bin; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\" && chk_hit \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac"))
          (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) ""))
          (p (if (fx= (car ex) 0) (cadr ex) "")))
     (if (fx> (len p) 0) p name)))
-
-;; Link an assembled x86-64 object file into a standalone ELF64 executable using host ld.
-(def xac-build-gas-ld ((opts xac-Opts) (s-path str) (o-path str) (bin-path str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
-  (let* ((ld-bin (xac-resolve-ext-bin "ld"))
-         (ex (sys-exec (list ld-bin o-path "-o" bin-path) ""))
-         (rc (car ex))
-         (out (cadr ex))
-         (err (nth 2 ex)))
-    (if (not (fx= rc 0))
-      (xac-emit-build-fail opts out err rc "ld failed" t0)
-      (xac-publish-gas opts s-path bin-path err t0 emit-ok))))
-
-;; Assemble emitted GNU assembly (.s) into a 64-bit object file using host as, then invoke ld.
-(def xac-build-gas-as ((opts xac-Opts) (s-path str) (o-path str) (bin-path str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
-  (let* ((as-bin (xac-resolve-ext-bin "as"))
-         (ex (sys-exec (list as-bin "--64" s-path "-o" o-path) ""))
-         (rc (car ex))
-         (out (cadr ex))
-         (err (nth 2 ex)))
-    (if (not (fx= rc 0))
-      (xac-emit-build-fail opts out err rc "as failed" t0)
-      (progn
-        (if (null (get opts "json")) (xac-write-stderr err) nil)
-        (xac-build-gas-ld opts s-path o-path bin-path t0 emit-ok)))))
-
-;; Invoke xa-compile-to-gas to emit GNU assembly and pass it through the host as + ld pipeline.
-(def xac-compile-gas ((opts xac-Opts) (compiler str) (s-path str) (bin-path str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
-  (let* ((in-flags (xac-input-flags opts))
-         (gcsz-s (get opts "gc-size"))
-         (tail0 (if (xac-pos-uint-str gcsz-s)
-                  (list "--raw" "--out" s-path "--gc-size" gcsz-s)
-                  (list "--raw" "--out" s-path)))
-         (tail (cond
-                 ((get opts "no-typecheck")
-                  (append tail0 (list "--no-typecheck")))
-                 ((get opts "strict-types")
-                  (append tail0 (list "--strict-types")))
-                 (t tail0)))
-         (cmd (append (list compiler "--call" "xa-compile-to-gas") in-flags tail))
-         (ex (sys-exec cmd ""))
-         (rc (car ex))
-         (out (cadr ex))
-         (err (nth 2 ex)))
-    (cond
-      ((not (fx= rc 0)) (xac-emit-build-fail opts out err rc "compiler failed" t0))
-      ((not (xac-regular-file-p s-path))
-       (xac-err-opts opts "compile" "compiler produced no GAS assembly" 1 t0))
-      (t
-       (if (null (get opts "json")) (xac-write-stderr err) nil)
-       (xac-build-gas-as opts s-path (cat bin-path ".o") bin-path t0 emit-ok)))))
-
-;; Orchestrate --backend gas compilation, staging any --out-s assembly beside its destination for atomic rename.
-(def xac-build-gas ((opts xac-Opts) (compiler str) (bin-path str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
-  (let ((sec-err (xac-unsupported-sec-flags-err opts "--backend gas"))
-        (out-s (get opts "out-s")))
-    (cond
-      (sec-err (xac-err-opts opts "compile" sec-err 1 t0))
-      ((null out-s)
-       (xac-compile-gas opts compiler (cat bin-path ".s") bin-path t0 emit-ok))
-      (t
-       (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
-         ((dir (xac-build-staging-dir out-s)))
-         (let ((rc (xac-compile-gas opts compiler (xac-path-join dir "out.s") bin-path t0 emit-ok)))
-           (xac-rm-temp-dir dir)
-           rc))))))
 
 ;; Execute the built binary's --run/--call entrypoint (or direct standalone execution for --acr without --bin),
 ;; applying optional ALIEN_ACR_WORKERS and qemu-aarch64 emulation, and cleaning up temporary executables afterward.
@@ -3062,7 +2826,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
               (if tmp-bin (xac-safe-unlink bin-path) nil)
               nrc)))))))
 
-;; Stage and execute the selected compile backend (ACR, XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
+;; Stage and execute the selected build (ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
 (def xac-do-compile-with ((opts xac-Opts) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (let* ((destination (get opts "bin"))
          ;; An explicit XAO destination is published by the linker, including
@@ -3087,19 +2851,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                     ((get opts "xao-cache")
                      (cons (xac-build-xao opts compiler self-dir staged t0 emit-ok) "xao"))
                     ((xac-a64-target-p opts)
-                     (cond
-                       ((equal (get opts "backend") "gas")
-                        (cons (xac-err-opts opts "compile" "--target aarch64-linux does not support --backend gas" 1 t0) "air-a64"))
-                       (t
-                        (cons (xac-build-elf-as opts compiler staged "air-a64" t0 emit-ok) "air-a64"))))
-                    ((equal (get opts "backend") "gas")
-                     (cons (xac-build-gas opts compiler staged t0 emit-ok) "gas"))
+                     (cons (xac-build-elf-as opts compiler staged "aarch64" t0 emit-ok) "aarch64"))
                     ((and (xac-fast-eligible-p opts)
                           (xac-try-build-fast opts compiler fast-staged))
                      (cons (xac-finish-build opts fast-staged "daemon" "" t0 emit-ok) "daemon"))
                     (t
-                     (let ((bname (get opts "backend")))
-                       (cons (xac-build-elf-as opts compiler staged bname t0 emit-ok) bname)))))
+                     (cons (xac-build-elf opts compiler staged t0 emit-ok) "x86-64"))))
              (brc (car res))
              (used-backend (cdr res))
              (run-path (or destination (if (equal used-backend "daemon") fast-staged staged)))
@@ -3190,8 +2947,6 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-err-opts opts "lean" "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)" 1 t0))
       ((xac-a64-target-p opts)
        (xac-err-opts opts "lean" "--lean does not support --target aarch64-linux" 1 t0))
-      ((or (equal (get opts "backend") "gas") (xac-air-backend-p (get opts "backend")))
-       (xac-err-opts opts "lean" (cat "--lean does not support --backend " (get opts "backend")) 1 t0))
       ((null file-p)
        (xac-err-opts opts "lean" "--lean requires --file <path>" 1 t0))
       ((not (xac-regular-file-p file-p))
@@ -3262,8 +3017,6 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (cond
       ((xac-a64-target-p opts)
        (xac-err-opts opts "render" "--render does not support --target aarch64-linux" 1 t0))
-      ((or (equal (get opts "backend") "gas") (xac-air-backend-p (get opts "backend")))
-       (xac-err-opts opts "render" (cat "--render does not support --backend " (get opts "backend")) 1 t0))
       ((null file-p)
        (xac-err-opts opts "render" "--render requires --file <path>" 1 t0))
       ((not (xac-regular-file-p file-p))
@@ -3428,7 +3181,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                       (not (xac-a64-target-p opts))
                       (xac-acr-source-actor-free-p file-p)))
          (opts0 (if acr-fp
-                  (put (put opts "acr-fastpath" t) "backend" "air-m4b")
+                  (put opts "acr-fastpath" t)
                   opts))
          (eff-opts (if (and (get opts0 "auto-xao") (null (get opts0 "xao-cache")))
                      (put opts0 "xao-cache" (xac-path-join (xac-dirname file-p) ".alien_xao_cache"))
@@ -3509,13 +3262,6 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         t
         (xac-manifest-output-alias-loop text (fx+ end 1) output out-st man-dir)))))
 
-;; Check whether compilation can emit GAS assembly rather than selecting XAO or AArch64.
-(def xac-gas-output-p ((opts xac-Opts)) -> bool
-  (and (equal (get opts "backend") "gas")
-       (not (xac-a64-target-p opts))
-       (null (get opts "xao-cache"))
-       (null (get opts "auto-xao"))))
-
 ;; Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
 (def xac-build-output-alias-p ((opts xac-Opts) (output any) (compiler str)) -> bool (!exec !fs-ro !try)
   (if (null output)
@@ -3531,22 +3277,6 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                    (xac-manifest-output-alias-loop
                      (read-file manifest) 0 output out-st
                      (if (get opts "xao-cache") (xac-dirname manifest) nil)))))))))
-
-;; Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path without forking,
-;; falling back to /bin/readlink -m only when native canonicalization hits a symlink loop (nil).
-(def xac-same-output-path-p ((a any) (b any)) -> bool (!fs-ro !exec !try)
-  (and a b
-       (or (xac-output-alias-p a b)
-           (let ((ra (xac-realpath-missing a))
-                 (rb (xac-realpath-missing b)))
-             (if (and ra rb)
-               (equal ra rb)
-               (fx= (car (sys-exec
-                           (list "/bin/sh" "-c"
-                             "set -e; a=$(/bin/readlink -m -- \"$1\" && printf .); b=$(/bin/readlink -m -- \"$2\" && printf .); [ \"$a\" = \"$b\" ]"
-                             "_" a b)
-                           ""))
-                    0))))))
 
 ;; Cross-file duplicate top-level definitions (`def`/`defun`/`def-`/`defun-local` directly at file level; forms inside
 ;; `module` are namespaced and never collide) are a compile error in every build mode. Repeats inside one file keep
@@ -3641,14 +3371,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                (xac-err-opts opts "cli" lib-err 1 t0)
                (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
                  ((compiler (xac-resolve-compiler opts self-dir)))
-                 (let ((binary (get opts "bin"))
-                       (assembly (get opts "out-s")))
+                 (let ((binary (get opts "bin")))
                    (cond
-                     ((or (xac-build-output-alias-p opts binary compiler)
-                          (xac-build-output-alias-p opts assembly compiler))
+                     ((xac-build-output-alias-p opts binary compiler)
                       (xac-err-opts opts "compile" "output aliases a compiler input" 1 t0))
-                     ((xac-same-output-path-p binary assembly)
-                      (xac-err-opts opts "compile" "GAS assembly and ELF output paths alias" 1 t0))
                      (file-p
                       (xac-do-compile-file opts file-p compiler self-dir t0))
                      (t
@@ -4101,19 +3827,15 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-expand-macros-allowed-key-p ((k str)) -> bool
   (or (equal k "lean-out-flag") (equal k "expand-macros") (equal k "file") (equal k "orig-file")
       (equal k "lean-out") (equal k "compiler") (equal k "lib-dir")
-      (equal k "json") (equal k "backend") (equal k "assemble")))
+      (equal k "json") (equal k "assemble")))
 
 ;; Find the first active CLI option key incompatible with --expand-macros.
 (def xac-expand-macros-bad-key ((ks xac-StrList) (opts xac-Opts)) -> any
   (xac-find-bad-opt-key ks opts xac-expand-macros-allowed-key-p))
 
-;; Validate that --expand-macros is not combined with unsupported backends or conflicting flags.
+;; Validate that --expand-macros is not combined with conflicting flags.
 (def xac-expand-macros-conflict-err ((opts xac-Opts)) -> any
   (cond
-    ((equal (get opts "backend") "gas")
-     "--expand-macros does not support --backend gas")
-    ((xac-air-backend-p (get opts "backend"))
-     (cat "--expand-macros does not support --backend " (get opts "backend")))
     (t
      (let ((badk (xac-expand-macros-bad-key (map-keys opts) opts)))
        (if (null badk)
@@ -4205,7 +3927,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       (equal k "compiler") (equal k "lib-dir")
       (equal k "caps") (equal k "shake") (equal k "no-shake")
       (equal k "o2") (equal k "o1-set") (equal k "strict-types")
-      (equal k "json") (equal k "backend") (equal k "assemble")))
+      (equal k "json") (equal k "assemble")))
 
 ;; Find the first active CLI option key incompatible with --emit-air / --emit-air-l.
 (def xac-emit-air-bad-key ((ks xac-StrList) (opts xac-Opts)) -> any
@@ -4216,10 +3938,6 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
   (cond
     ((and (get opts "emit-air") (get opts "emit-air-l"))
      "--emit-air and --emit-air-l are mutually exclusive")
-    ((get opts "backend-set")
-     (cat "--emit-air/--emit-air-l cannot be combined with --backend " (get opts "backend")))
-    ((equal (get opts "backend") "gas")
-     "--emit-air/--emit-air-l does not support --backend gas")
     ((not (null (get opts "manifest")))
      "--emit-air/--emit-air-l does not support --aln-manifest (use --file <path>)")
     ((xac-has-bad-ctrl-p (get opts "caps"))
@@ -4738,7 +4456,6 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                   (xac-let-ok-with (e (cons 'err e))
                     ((mods (xac-resolve-dfs-loop init-st (map) nil (map) 0 nil entry-dir lib-dir)))
                     (if (or (xac-module-output-alias-p (get opts "bin") mods)
-                            (xac-module-output-alias-p (get opts "out-s") mods)
                             (and (get opts "expand-macros")
                                  (xac-module-output-alias-p (get opts "lean-out") mods)))
                       (cons 'err "output aliases an imported source")
@@ -6222,7 +5939,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-verify-native-allowed-key-p ((k str)) -> bool
   (or (equal k "lean-out-flag") (equal k "verify-native") (equal k "verify") (equal k "native")
       (equal k "file") (equal k "orig-file")
-      (equal k "backend") (equal k "backend-set") (equal k "caps")
+      (equal k "caps")
       (equal k "opt") (equal k "opt-bin") (equal k "opt-stats")
       (equal k "verify-bin") (equal k "compiler") (equal k "lib-dir")
       (equal k "json") (equal k "o2") (equal k "o1-set") (equal k "strict-types")))
@@ -6231,7 +5948,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-verify-native-bad-key ((ks xac-StrList) (opts xac-Opts)) -> any
   (xac-find-bad-opt-key ks opts xac-verify-native-allowed-key-p))
 
-;; Validate that --verify-native is not combined with disallowed laws, manifests, capabilities, backends, or flags.
+;; Validate that --verify-native is not combined with disallowed laws, manifests, capabilities, or flags.
 (def xac-verify-native-conflict-err ((opts xac-Opts)) -> any
   (cond
     ((get opts "no-typecheck")
@@ -6242,10 +5959,6 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
      "--verify-native does not support --aln-manifest (use --file <path>)")
     ((and (not (null (get opts "caps"))) (not (equal (get opts "caps") "none")))
      "--verify-native requires --caps none (or omit --caps)")
-    ((equal (get opts "backend") "gas")
-     "--verify-native does not support --backend gas")
-    ((xac-air-backend-p (get opts "backend"))
-     (cat "--verify-native does not support --backend " (get opts "backend")))
     ((and (null (get opts "opt")) (or (not (null (get opts "opt-bin"))) (get opts "opt-stats")))
      "--verify-native: --opt-bin and --opt-stats require --opt")
     (t
@@ -6299,8 +6012,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-err-opts opts "verify" (cat "input file not found: " file-p) 1 t0))
       ((xac-a64-target-p opts)
        (xac-err-opts opts "verify" "--verify does not support --target aarch64-linux" 1 t0))
-      ((or (not (null (get opts "xao-cache"))) (equal (get opts "backend") "gas") (xac-air-backend-p (get opts "backend")))
-       (xac-err-opts opts "verify" "--verify does not support --xao-cache, --backend gas, or --backend air*" 1 t0))
+      ((not (null (get opts "xao-cache")))
+       (xac-err-opts opts "verify" "--verify does not support --xao-cache" 1 t0))
       ((and (not (null (get opts "caps"))) (not (equal (get opts "caps") "none")))
        (xac-err-opts opts "verify" "--verify requires --caps none (or omit --caps)" 1 t0))
       ((get opts "opt-laws")
@@ -6444,7 +6157,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       (equal k "fmt-bin") (equal k "no-letstar") (equal k "no-thread")
       (equal k "no-cond") (equal k "no-and")
       (equal k "file") (equal k "orig-file")
-      (equal k "json") (equal k "backend")))
+      (equal k "json")))
 
 ;; Convert an internal options map key back into its user-facing '--flag' spelling for error messages.
 (def xac-flag-for-key ((opts xac-Opts) (k str)) -> str
@@ -6473,10 +6186,6 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
   (cond
     ((and (get opts "fmt-in-place") (get opts "fmt-check"))
      "--fmt-in-place and --fmt-check are mutually exclusive")
-    ((get opts "backend-set")
-     "--fmt cannot be combined with --backend")
-    ((equal (get opts "backend") "gas")
-     "--fmt cannot be combined with --backend gas")
     ((get opts "o1-set")
      "--fmt cannot be combined with -O1")
     ((not (null (get opts "manifest")))
@@ -6510,11 +6219,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-has-action-after-assemble ((opts xac-Opts)) -> bool
   (or (xac-non-compile-mode-p opts) (get opts "file") (get opts "manifest")))
 
-;; Reject incompatible sources and assembly output before dispatch, stream reads, or other side effects.
+;; Reject incompatible source inputs before dispatch, stream reads, or other side effects.
 (def xac-source-output-conflict-err ((opts xac-Opts)) -> any
   (let ((file-p (get opts "file"))
         (man-p (get opts "manifest"))
-        (out-s (get opts "out-s"))
         (auto-xao (get opts "auto-xao")))
     (cond
       ((and file-p man-p)
@@ -6523,12 +6231,6 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        "--jit-aln is mutually exclusive with --file and --aln-manifest")
       ((and auto-xao man-p)
        "--auto-xao cannot be combined with --aln-manifest (use --file <path>)")
-      ((and auto-xao out-s)
-       "--auto-xao cannot be combined with --out-s")
-      ((and out-s (or (xac-non-compile-mode-p opts)
-                      (not (or file-p man-p))
-                      (not (xac-gas-output-p opts))))
-       "--out-s requires --backend gas on x86-64 without XAO caching (AOT compile only)")
       (t nil))))
 
 ;; Top-level mode dispatcher handling --help, --verify-native, optional chained --assemble, and build/tool modes.
@@ -6789,8 +6491,6 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
      (cons "cli" "--acr cannot be combined with --jit-aln"))
     ((or (get opts "sandbox") (get opts "safe-jit"))
      (cons "cli" "--acr cannot be combined with --sandbox or --safe-jit"))
-    ((and (get opts "backend-set") (not (equal (get opts "backend") "air-m4b")))
-     (cons "compile" (cat "--acr does not support --backend " (get opts "backend"))))
     ((get opts "fast")
      (cons "compile" "--acr cannot be combined with --fast"))
     ((or (get opts "xao-cache") (get opts "auto-xao"))

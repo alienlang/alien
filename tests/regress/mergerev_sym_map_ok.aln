@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Rev1-H1 & Rev1-H2: symbol-to-string accepts bool (t/nil); map-from-pairs & map-merge accept heterogeneous/inferred maps.
 (def (id a) ((x a)) -> a x)
 (def check ((b bool) (xs list) (m map))

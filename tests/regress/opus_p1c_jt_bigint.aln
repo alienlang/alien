@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Jump threading (opus p1c) evaluates join branches from edge constants: a fixnum whose tagged word does not fit a
 ;; fixnum (|n| >= 2^57) once crashed the compiler with "Expected integer". Exact words stay fixnum-sized (large
 ;; constants only prove their fixnum tag), at both boundaries of the exact range and at the fixnum limits.

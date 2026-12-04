@@ -169,8 +169,7 @@ fn xa_acr_c_compile_top_fns(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Va
 }
 
 /// Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-// local
-fn xa_acr_c_drop_dio_epoll_forms(forms: Val, acc: Val) -> Val {
+pub fn xa_acr_c_drop_dio_epoll_forms(forms: Val, acc: Val) -> Val {
     if forms.is_none() {
         reverse(acc)
     } else {
@@ -187,8 +186,7 @@ fn xa_acr_c_drop_dio_epoll_forms(forms: Val, acc: Val) -> Val {
 }
 
 /// Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-// local
-fn xa_acr_c_drop_dio_epoll_sigs(sigs: Val, acc: Val) -> Val {
+pub fn xa_acr_c_drop_dio_epoll_sigs(sigs: Val, acc: Val) -> Val {
     if sigs.is_none() {
         reverse(acc)
     } else {

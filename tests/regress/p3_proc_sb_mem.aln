@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; Verify Tier-1 sandbox memory-budget enforcement in read-line and proc-read-line with zero fd leaks.
 
 ;; Build an x86-64 JIT trampoline package invoking runtime helper fn-addr with arity args.

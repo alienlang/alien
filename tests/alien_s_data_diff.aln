@@ -2,8 +2,7 @@
 ;;   - rt_w1d_eq_bytes_raw (via rt_w1d_slice_eq_range, rt_b_slice_eq, rt_str_range_eq, rt_b_string_eq_at)
 ;;   - rt_w1d_find_byte_raw (via rt_b_u8_vec_find, preserving rt_w1d_sb_charge fuel accounting)
 ;;   - rt_w1d_cmp_bytes regression check (via map-keys)
-;; Must produce identical stdout across --backend elf, --backend air-m4b (x86-64),
-;; and --target aarch64-linux, under -O1, -O2, and --gc-size 65536.
+;; Must produce identical stdout across x86-64 and --target aarch64-linux, under -O1, -O2, and --gc-size 65536.
 
 ;; Opaque identity helper to prevent constant folding in runtime error tests.
 (def id (x) x)

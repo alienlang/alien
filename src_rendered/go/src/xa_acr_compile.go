@@ -239,7 +239,6 @@ func xaAcrCCompileTopFns(funcs any, fnLblMap any, dataMap any, cmod any, o2P any
 }
 
 // Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-// local
 func xaAcrCDropDioEpollForms(forms any, acc any) any {
 	if (forms == nil) {
 		return reverse(acc)
@@ -257,7 +256,6 @@ func xaAcrCDropDioEpollForms(forms any, acc any) any {
 }
 
 // Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-// local
 func xaAcrCDropDioEpollSigs(sigs any, acc any) any {
 	if (sigs == nil) {
 		return reverse(acc)

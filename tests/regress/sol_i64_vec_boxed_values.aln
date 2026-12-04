@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Consume a unique vector so the runtime exercises its FBIP packed-integer setter.
 (def- update ((v !i64-vec) x) -> !i64-vec (i64-vec-set v -1 x))
 

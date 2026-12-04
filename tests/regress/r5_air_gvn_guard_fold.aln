@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Differential correctness regressions for 0104f0f dominator-scoped AIR-H/AIR-L GVN/CSE,
 ;; cross-block guard folding, zext-b1 folding, nil-threading, GC barriers, traps, and f64 -0.0/NaN.
 

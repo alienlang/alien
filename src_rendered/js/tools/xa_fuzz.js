@@ -1627,11 +1627,11 @@ function xafVerifyAdvCase(cfg, td, caseId, lp, src) {
     const bp2 = xafPathJoin(td, (caseId + "_o2"));
     const lpOpt = xafPathJoin(td, (caseId + "_opt.aln"));
     const bpOpt = xafPathJoin(td, (caseId + "_opt_o2"));
-    const [okC1, mC1] = xafRunCmd([comp, "--call", "xa-compile-to-elf-packed", "--aln-file-arg", lp, "--out-elf", bp1], (caseId + " compile -O1"));
+    const [okC1, mC1] = xafRunCmd([comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", lp, "--out-elf", bp1], (caseId + " compile -O1"));
     if ((okC1 === null)) {
       return mC1;
     } else {
-      const [okC2, mC2] = xafRunCmd([comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lp, "--out-elf", bp2], (caseId + " compile -O2"));
+      const [okC2, mC2] = xafRunCmd([comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lp, "--out-elf", bp2], (caseId + " compile -O2"));
       if ((okC2 === null)) {
         return mC2;
       } else {
@@ -1665,7 +1665,7 @@ function xafVerifyAdvCase(cfg, td, caseId, lp, src) {
                       if ((oko === null)) {
                         return mo;
                       } else {
-                        const [okco, mco] = xafRunCmd([comp, "--call", "xa-compile-to-elf-o2", "--aln-file-arg", lpOpt, "--out-elf", bpOpt], (caseId + " compile opt-O2"));
+                        const [okco, mco] = xafRunCmd([comp, "--call", "xa-compile-air-m4b-elf-o2", "--aln-file-arg", lpOpt, "--out-elf", bpOpt], (caseId + " compile opt-O2"));
                         if ((okco === null)) {
                           return mco;
                         } else {
@@ -1719,8 +1719,8 @@ function xafVerifyPureCase(cfg, td, caseId, mode, lp) {
   const comp = cfg.get("compiler");
   const evalBin = cfg.get("eval");
   const optBin = cfg.get("opt");
-  const cO1 = ((mode === 5n) ? "xa-compile-to-elf-contracts" : "xa-compile-to-elf-packed");
-  const cO2 = ((mode === 5n) ? "xa-compile-to-elf-contracts-o2" : "xa-compile-to-elf-o2");
+  const cO1 = ((mode === 5n) ? "xa-compile-air-m4b-elf-contracts" : "xa-compile-air-m4b-elf-packed");
+  const cO2 = ((mode === 5n) ? "xa-compile-air-m4b-elf-contracts-o2" : "xa-compile-air-m4b-elf-o2");
   const bp1 = xafPathJoin(td, (caseId + "_o1"));
   const bp2 = xafPathJoin(td, (caseId + "_o2"));
   const lpOpt = xafPathJoin(td, (caseId + "_opt.aln"));

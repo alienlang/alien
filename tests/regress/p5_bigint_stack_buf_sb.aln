@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; P5 BigInt sandbox fuel & memory metering regression: verifies stack-path and mmap-fallback
 ;; BigInt parse/format enforce sandbox fuel and memory limits cleanly without corrupting TLS unwind state.
 

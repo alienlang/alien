@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,eval,m4b
+;; regress: modes=o1,o2,gc64k,eval,noa64
 ;; Macro-generated `def` templates scope `result` only inside return refinements and `ensures`, never shadowing
 ;; a module-local function named `result` in parameter refinements, `requires`, or the function body.
 (module lim

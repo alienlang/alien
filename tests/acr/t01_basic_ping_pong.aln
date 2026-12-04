@@ -1,5 +1,5 @@
 ;;; tests/acr/t01_basic_ping_pong.aln -- Basic ping-pong, nil message, payload types, and closure capture copying
-;;; Run: alien --backend air-m4b --file tests/acr/t01_basic_ping_pong.aln --bin /tmp/t01 && /tmp/t01
+;;; Run: alien --file tests/acr/t01_basic_ping_pong.aln --bin /tmp/t01 && /tmp/t01
 
 ;; Assert that ok is truthy, aborting with a descriptive message on failure.
 (def- assert-ok ((label str) ok)

@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
-;;; tests/air_m6_features_test.aln -- AIR M6 portable-runtime feature parity gate (legacy-free air-m4b/air-m4a/AArch64):
+;;; tests/air_m6_features_test.aln -- AIR M6 runtime feature gate (x86-64 -O1/-O2 and AArch64):
 ;;;   1. --check-contracts, 2. --trace <fn>|'*', 3. --profile / --profile-json / ALIEN_PROFILE_JSON=1 (incl. >=160-fn
-;;;      fused parallel builds and JSON symbol escaping), 4. portable CLI driver flags (--aln-manifest, REPL,
-;;;      --format-program, --compile-daemon neutral hooks, unknown/invalid flag exit 2), 5. x86-64 AIR XAO6 via
-;;;      alien-link / --xao-cache (incl. the whole compiler linked through AIR XAO6), 6. stage0_vm.c --bootstrap-entry,
-;;;   7. the warm AF_UNIX daemon: `--fast --backend air-m4b` served byte-identically to cold builds by the portable
-;;;      (`--backend air-m4b --daemon-start`) and legacy daemons, protocol refusals, and --daemon-dir symlink guards.
+;;;      fused parallel builds and JSON symbol escaping), 4. runtime CLI driver flags (--aln-manifest, REPL,
+;;;      --format-program, --compile-daemon xa-daemon-* hooks, unknown/invalid flag exit 2), 5. x86-64 XAO via
+;;;      alien-link / --xao-cache (incl. the whole compiler linked through XAO), 6. stage0_vm.c --bootstrap-entry,
+;;;   7. the warm AF_UNIX daemon: `--fast` served byte-identically to cold builds, protocol refusals, and --daemon-dir
+;;;      symlink guards.
 ;;; AArch64 runs need qemu-aarch64 and the stage0_vm.c checks need cc; each prints [SKIP] when its tool is missing.
 ;;; Usage: PATH="$PWD/build:$PATH" ./tests/air_m6_features_test.aln [work-dir]
 
@@ -89,13 +89,12 @@
   (run (append (list (ctx-alien ctx) "--compiler" (ctx-comp ctx))
                (append flags (list "--file" src "--out-elf" out)))))
 
-;; Backend selection flags for a test target tag ("m4a", "m4b", "a64", or "elf").
+;; Build flags for a test target tag ("o1" = x86-64 -O1, "o2" = x86-64 -O2, "a64" = AArch64).
 (def- target-flags (tag)
   (cond
     ((equal tag "a64") (list "--target" "aarch64-linux"))
-    ((equal tag "m4a") (list "--backend" "air-m4a"))
-    ((equal tag "m4b") (list "--backend" "air-m4b"))
-    (t (list "--backend" "elf"))))
+    ((equal tag "o2") (list "-O2"))
+    (t nil)))
 
 ;; Return t when stdout (trimmed of trailing newlines) equals `want`.
 (def- out-is (r want)
@@ -146,7 +145,7 @@
         nil))))
 
 ;; ============================================================================
-;; Section 1: --check-contracts on air-m4a, air-m4b, and aarch64-linux
+;; Section 1: --check-contracts on x86-64 (-O1/-O2) and aarch64-linux
 ;; ============================================================================
 
 ;; Source with scalar and multi-value contracts (declared, untyped, and forwarding) plus requires/ensures failure paths.
@@ -182,13 +181,12 @@
              (cat "ok=" (both r1) " req=" (both r2) " ens=" (both r3) " mv=" (both r4) " mvbad=" (both r5))
              fail)))))
 
-;; Run section 1 across elf, air-m4a, air-m4b, and (with qemu) aarch64-linux.
+;; Run section 1 across x86-64 -O1, -O2, and (with qemu) aarch64-linux.
 (def- section-contracts (ctx fail) (!io !fs !exec)
   (let* ((src (wpath ctx "contracts.aln"))
          (_w (write-file src (contracts-src)))
-         (f0 (contracts-one ctx "elf" src fail))
-         (f1 (contracts-one ctx "m4a" src f0))
-         (f2 (contracts-one ctx "m4b" src f1)))
+         (f1 (contracts-one ctx "o1" src fail))
+         (f2 (contracts-one ctx "o2" src f1)))
     (if (null (ctx-qemu ctx))
       (skip "--check-contracts (aarch64-linux)" "qemu-aarch64" f2)
       (contracts-one ctx "a64" src f2))))
@@ -229,12 +227,12 @@
          (r2 (if (fx= (at rb2 0) 0) (run-bin ctx a64-p (list b2 "--call" "run")) rb2)))
     (chk (trace-all-ok-p r2) (cat "--trace * incl. escaping and multiple values (" tag ")") (both r2) f1)))
 
-;; Run section 2 across air-m4a, air-m4b, and (with qemu) aarch64-linux.
+;; Run section 2 across x86-64 -O1, -O2, and (with qemu) aarch64-linux.
 (def- section-trace (ctx fail) (!io !fs !exec)
   (let* ((src (wpath ctx "trace_test.aln"))
          (_w (write-file src (trace-src)))
-         (f1 (trace-one ctx "m4a" src fail))
-         (f2 (trace-one ctx "m4b" src f1)))
+         (f1 (trace-one ctx "o1" src fail))
+         (f2 (trace-one ctx "o2" src f1)))
     (if (null (ctx-qemu ctx))
       (skip "--trace * (aarch64-linux)" "qemu-aarch64" f2)
       (trace-one ctx "a64" src f2))))
@@ -247,7 +245,7 @@
 (def- prof-src ()
   "(def fib-p (n)\n  (if (<= n 1) n (+ (fib-p (- n 1)) (fib-p (- n 2)))))\n(def run () (fib-p 10))\n")
 
-;; Profile checks for one target against the legacy `elf` call-count baseline.
+;; Profile checks for one target against the x86-64 -O1 call-count baseline.
 (def- profile-one (ctx tag src want-calls fail) (!io !exec)
   (let* ((a64-p (equal tag "a64"))
          (bin (wpath ctx (cat "prof_" tag)))
@@ -269,14 +267,14 @@
                   (s/contains (at r3 2) (cat "\"fn\":\"fib-p\",\"calls\":" want-calls ",\"cycles\":")))
              (cat "ALIEN_PROFILE_JSON=1 environment telemetry (" tag ")") (both r3) f2)))))
 
-;; air-m4a CLI regression: a missing value for --call / --gc-size / -s exits 2 with "Invalid CLI option".
-(def- m4a-missing-value-loop (ctx bin flags fail) (!io !exec)
+;; Runtime CLI regression: a missing value for --call / --gc-size / -s exits 2 with "missing value for '<flag>'".
+(def- missing-value-loop (ctx bin flags fail) (!io !exec)
   (if (null flags)
     fail
     (let* ((r (run (list bin (car flags))))
-           (f1 (chk (and (fx= (at r 0) 2) (s/contains (at r 2) "Invalid CLI option"))
-                    (cat "air-m4a missing value for " (car flags) " exits 2") (both r) fail)))
-      (m4a-missing-value-loop ctx bin (cdr flags) f1))))
+           (f1 (chk (and (fx= (at r 0) 2) (s/contains (at r 2) (cat "missing value for '" (car flags) "'")))
+                    (cat "missing value for " (car flags) " exits 2") (both r) fail)))
+      (missing-value-loop ctx bin (cdr flags) f1))))
 
 ;; Program with 165 small functions plus quote/backslash and distinct control-byte symbols, forcing the fused 8-worker path.
 (def- big-prof-src-loop (i acc)
@@ -308,15 +306,15 @@
     (cat acc "(def one (x) x)\n(def main () 42)\n")
     (dead-src-loop (fx+ i 1) (cat acc "(def- dead-fn-" (str i) " (x) (+ x " (str i) " 1 2 3 4 5))\n"))))
 
-;; Per-backend shake check: `--profile` output omits dead helpers, `--no-shake --profile` keeps them.
+;; Per-target shake check: `--profile` output omits dead helpers, `--no-shake --profile` keeps them.
 (def- shake-loop (ctx src bes fail) (!io !fs !exec !try)
   (if (null bes)
     fail
     (let* ((be (car bes))
            (b1 (wpath ctx (cat "shk_" be)))
            (b2 (wpath ctx (cat "noshk_" be)))
-           (r1 (build ctx (list "--backend" be "--profile") src b1))
-           (r2 (build ctx (list "--backend" be "--no-shake" "--profile") src b2))
+           (r1 (build ctx (append (target-flags be) (list "--profile")) src b1))
+           (r2 (build ctx (append (target-flags be) (list "--no-shake" "--profile")) src b2))
            (f1 (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
                          (not (s/contains (sh/read-file-or b1 "") "dead-fn-1"))
                          (s/contains (sh/read-file-or b2 "") "dead-fn-1")
@@ -324,78 +322,71 @@
                     (cat "--profile keeps tree-shaking, --no-shake disables it (" be ")") (cat (both r1) (both r2)) fail)))
       (shake-loop ctx src (cdr bes) f1))))
 
-;; air-m4b keeps tree-shaking under --profile (like its packed default) unless --no-shake, and the m4a --call miss /
+;; Builds keep tree-shaking under --profile (like the packed default) unless --no-shake, and the --call miss /
 ;; arity paths fail cleanly through 16-byte-aligned calls into the noreturn error routines.
 (def- shake-check (ctx fail) (!io !fs !exec !try)
   (let* ((src (wpath ctx "dead.aln"))
          (_w (write-file src (dead-src-loop 1 "")))
-         (r (shake-loop ctx src (list "air-m4b") fail))
-         (bin (wpath ctx "dead_m4a"))
-         (rb (build ctx (list "--backend" "air-m4a") src bin))
+         (r (shake-loop ctx src (list "o1" "o2") fail))
+         (bin (wpath ctx "dead_o1"))
+         (rb (build ctx nil src bin))
          (rm (run (list bin "--call" "nope")))
          (ra (run (list bin "--call" "one"))))
     (chk (and (fx= (at rb 0) 0)
               (fx= (at rm 0) 1) (s/contains (at rm 2) "Unknown exported function")
               (fx= (at ra 0) 1) (s/contains (at ra 2) "Arity mismatch"))
-         "air-m4a --call unknown export / arity mismatch fail cleanly" (cat (both rb) (both rm) (both ra)) r)))
+         "--call unknown export / arity mismatch fail cleanly" (cat (both rb) (both rm) (both ra)) r)))
 
-;; Run section 3: per-target reports, env telemetry, the m4a CLI guard, alien --run, fused builds, -O2 combos.
+;; Run section 3: per-target reports, env telemetry, the runtime CLI guard, alien --run, fused builds, -O2 combos.
 (def- section-profile (ctx fail) (!io !fs !exec !try)
   (let* ((src (wpath ctx "prof_test.aln"))
          (_w (write-file src (prof-src)))
-         (elf-bin (wpath ctx "prof_elf"))
-         (rbe (build ctx (list "--backend" "elf" "--profile") src elf-bin))
-         (re (run (list elf-bin "--call" "run" "--profile")))
+         (base-bin (wpath ctx "prof_base"))
+         (rbe (build ctx (list "--profile") src base-bin))
+         (re (run (list base-bin "--call" "run" "--profile")))
          (want (count-after (at re 2) "fib-p calls="))
          (f0 (chk (and (fx= (at rbe 0) 0) (fx> (len want) 0) (not (equal want "0")))
-                  (cat "legacy elf --profile baseline (fib-p calls=" want ")") (both re) fail)))
+                  (cat "--profile baseline (fib-p calls=" want ")") (both re) fail)))
     (if (fx> f0 fail)
       f0
-      (let* ((f1 (profile-one ctx "m4a" src want f0))
-             (f2 (profile-one ctx "m4b" src want f1))
-             (f3 (m4a-missing-value-loop ctx (wpath ctx "prof_m4a") (list "--call" "--gc-size" "-s") f2))
-             (rc (run (list (ctx-alien ctx) "--compiler" (ctx-comp ctx) "--backend" "air-m4b" "--profile-json"
+      (let* ((f1 (profile-one ctx "o1" src want f0))
+             (f2 (profile-one ctx "o2" src want f1))
+             (f3 (missing-value-loop ctx (wpath ctx "prof_o1") (list "--call" "--gc-size" "-s") f2))
+             (rc (run (list (ctx-alien ctx) "--compiler" (ctx-comp ctx) "--profile-json"
                             "--file" src "--run" "run")))
              (f4 (chk (and (fx= (at rc 0) 0) (s/contains (at rc 1) "55")
                            (s/contains (at rc 2) (cat "\"fn\":\"fib-p\",\"calls\":" want ",")))
-                      "alien CLI --backend air-m4b --profile-json --run" (both rc) f3))
+                      "alien CLI --profile-json --run" (both rc) f3))
              (f5 (if (null (ctx-qemu ctx))
                    (skip "--profile / --profile-json (aarch64-linux)" "qemu-aarch64" f4)
                    (profile-one ctx "a64" src want f4)))
              (big (wpath ctx "big_prof.aln"))
              (_wb (write-file big (big-prof-src-loop 0 "")))
-             (f6e (big-prof-one ctx "elf" big f5))
-             (f6 (big-prof-one ctx "m4b" big f6e))
+             (f6e (big-prof-one ctx "o1" big f5))
+             (f6 (big-prof-one ctx "o2" big f6e))
              (f7 (if (null (ctx-qemu ctx))
                    (skip ">=160-fn fused parallel profiling (aarch64-linux)" "qemu-aarch64" f6)
                    (big-prof-one ctx "a64" big f6)))
              (f7s (shake-check ctx f7))
              (con (wpath ctx "contracts.aln"))
              (combo (wpath ctx "con_combo"))
-             (rbc (build ctx (list "--backend" "air-m4b" "-O2" "--check-contracts" "--trace" "safe-inc") con combo))
+             (rbc (build ctx (list "-O2" "--check-contracts" "--trace" "safe-inc") con combo))
              (rcc (if (fx= (at rbc 0) 0) (run (list combo "--call" "ok-run")) rbc)))
         (chk (and (out-is rcc "42")
                   (s/contains (at rcc 2) "TRACE {\"fn\":\"safe-inc\",\"args\":\"(41)\",\"ret\":\"42\",\"ns\":"))
-             "combined -O2 --check-contracts --trace (air-m4b)" (both rcc) f7s)))))
+             "combined -O2 --check-contracts --trace" (both rcc) f7s)))))
 
 ;; ============================================================================
-;; Section 4: portable CLI driver flags
+;; Section 4: runtime CLI driver flags
 ;; ============================================================================
 
-;; Driver fixture: manifest/format/REPL entry points plus both compile-daemon hook pairs.
+;; Driver fixture: manifest/format/REPL entry points plus the `xa-daemon-*` compile-daemon hooks.
 (def- driver-src ()
   (cat "(def count-forms (forms) (len forms))\n(def echo-forms (forms) forms)\n(def id-int (n) n)\n"
        "(def repl-init () 0)\n(def repl-step (line st) (+ st (int line)))\n"
        "(def repl-reply (st) (cat \"sum=\" (str st)))\n"
-       "(def xa-rt-stream-prefix () 100)\n"
-       "(def xa-stream-compile-pfx (forms pfx)\n  (let ((s (cat \"CD:\" (str (+ pfx (len forms))) \"\\n\")))\n"
-       "    (cons (len s) (list s))))\n"))
-
-;; Same fixture extended with the backend-neutral daemon hooks the portable runtime prefers.
-(def- driver-neutral-src ()
-  (cat (driver-src)
-       "(def xa-daemon-prefix () 7)\n"
-       "(def xa-daemon-compile (forms pfx)\n  (let ((s (cat \"ND:\" (str (+ pfx (len forms))) \"\\n\")))\n"
+       "(def xa-daemon-prefix () 100)\n"
+       "(def xa-daemon-compile (forms pfx)\n  (let ((s (cat \"CD:\" (str (+ pfx (len forms))) \"\\n\")))\n"
        "    (cons (len s) (list s))))\n"))
 
 ;; Malformed flag vectors that must exit 2 (unknown flag, bad --int-arg, bad sizes, bad --bench, bad -s).
@@ -413,7 +404,7 @@
                     (cat "flag validation exits 2 for " (s/join-nonempty (car cases) " ") " (" tag ")") (both r) fail)))
       (validate-loop ctx a64-p bin (cdr cases) tag f1))))
 
-;; Driver-flag parity checks of one portable target against the legacy `elf` reference outputs.
+;; Driver-flag checks of one target against the x86-64 -O1 reference outputs.
 (def- driver-one (ctx tag bin refs fail) (!io !fs !exec !try)
   (let* ((a64-p (equal tag "a64"))
          (w (ctx-w ctx))
@@ -423,7 +414,7 @@
          (f1 (chk (out-is rm "3") (cat "--aln-manifest (GC64K) (" tag ")") (both rm) fail))
          (rf (run-bin ctx a64-p (list bin "--call" "echo-forms" "--aln-file-arg" m1 "--format-program")))
          (f2 (chk (and (fx= (at rf 0) 0) (equal (at rf 1) (at refs 0)))
-                  (cat "--format-program matches legacy (" tag ")") (both rf) f1))
+                  (cat "--format-program matches the reference (" tag ")") (both rf) f1))
          (fo (sh/path-join w (cat "cd_" tag "_f.out")))
          (mo (sh/path-join w (cat "cd_" tag "_m.out")))
          (rd (run-in (if a64-p (list (ctx-qemu ctx) bin "--compile-daemon") (list bin "--compile-daemon"))
@@ -431,7 +422,7 @@
          (f3 (chk (and (fx= (at rd 0) 0)
                        (s/contains (at rd 1) (cat "OK " fo)) (s/contains (at rd 1) (cat "OK " mo))
                        (equal (sh/read-file-or fo "") "CD:102\n") (equal (sh/read-file-or mo "") "CD:103\n"))
-                  (cat "--compile-daemon file + manifest requests, legacy-protocol hooks (" tag ")") (both rd) f2))
+                  (cat "--compile-daemon file + manifest requests through xa-daemon-* hooks (" tag ")") (both rd) f2))
          (f4 (validate-loop ctx a64-p bin (bad-flag-cases) tag f3))
          (rp (run-bin ctx a64-p (list bin "--call" "id-int" "--int-arg" "+42")))
          (rn (run-bin ctx a64-p (list bin "--call" "id-int" "--int-arg" "-42")))
@@ -442,34 +433,15 @@
          (rr (run-bin ctx a64-p (list bin "--gc-size" "65536" "--repl-init" "repl-init" "--repl-step" "repl-step"
                                       "--repl-reply" "repl-reply" "--script-file" (wpath ctx "repl_lines.txt"))))
          (f6 (chk (and (fx= (at rr 0) 0) (equal (at rr 1) (at refs 1)))
-                  (cat "REPL --script-file framing matches legacy (" tag ")") (both rr) f5))
+                  (cat "REPL --script-file framing matches the reference (" tag ")") (both rr) f5))
          (rs (run-in (append (if a64-p (list (ctx-qemu ctx) bin) (list bin))
                              (list "--repl-init" "repl-init" "--repl-step" "repl-step" "--repl-reply" "repl-reply"
                                    "--turn-sep" "---" "--raw"))
                      (sh/read-file-or (wpath ctx "repl_sep.txt") ""))))
     (chk (and (fx= (at rs 0) 0) (equal (at rs 1) (at refs 2)))
-         (cat "REPL --turn-sep --raw matches legacy (" tag ")") (both rs) f6)))
+         (cat "REPL --turn-sep --raw matches the reference (" tag ")") (both rs) f6)))
 
-;; Neutral daemon hooks: the portable runtime prefers `xa-daemon-*`; the legacy runtime keeps its protocol names.
-(def- daemon-hooks-check (ctx fail) (!io !fs !exec !try)
-  (let* ((src (wpath ctx "driver_neutral.aln"))
-         (_w (write-file src (driver-neutral-src)))
-         (m1 (wpath ctx "m1.aln"))
-         (bm (wpath ctx "drvn_m4b"))
-         (be (wpath ctx "drvn_elf"))
-         (rb1 (build ctx (list "--backend" "air-m4b") src bm))
-         (rb2 (build ctx (list "--backend" "elf") src be))
-         (om (wpath ctx "cdn_m4b.out"))
-         (oe (wpath ctx "cdn_elf.out"))
-         (rm (if (fx= (at rb1 0) 0) (run-in (list bm "--compile-daemon") (cat "f " m1 " " om "\nq\n")) rb1))
-         (re (if (fx= (at rb2 0) 0) (run-in (list be "--compile-daemon") (cat "f " m1 " " oe "\nq\n")) rb2)))
-    (chk (and (fx= (at rm 0) 0) (fx= (at re 0) 0)
-              (equal (sh/read-file-or om "") "ND:9\n")
-              (equal (sh/read-file-or oe "") "CD:102\n"))
-         "--compile-daemon prefers neutral xa-daemon-* hooks on air-m4b (legacy runtime keeps its protocol)"
-         (cat (both rm) (both re)) fail)))
-
-;; Run section 4: build the driver fixture on elf/air-m4b/aarch64 and compare portable runtimes with legacy.
+;; Run section 4: build the driver fixture on x86-64 (-O1/-O2) and aarch64 and compare with the -O1 reference.
 (def- section-driver (ctx fail) (!io !fs !exec !try)
   (let* ((w (ctx-w ctx))
          (src (wpath ctx "driver_test.aln"))
@@ -480,8 +452,8 @@
                 (cat "# leading comment\n\n  " (sh/path-join w "m1.aln") " \t\n# middle\n" (sh/path-join w "m2.aln") "\n")))
          (_rl (write-file (wpath ctx "repl_lines.txt") "# comment\n10\n\n25\nquit\n99\n"))
          (_rs (write-file (wpath ctx "repl_sep.txt") "7\n---\n8\n---\nexit\n---\n"))
-         (be (wpath ctx "drv_elf"))
-         (rbe (build ctx (list "--backend" "elf") src be))
+         (be (wpath ctx "drv_o1"))
+         (rbe (build ctx nil src be))
          (refs (vec (at (run (list be "--call" "echo-forms" "--aln-file-arg" (wpath ctx "m1.aln") "--format-program")) 1)
                     (at (run (list be "--repl-init" "repl-init" "--repl-step" "repl-step" "--repl-reply" "repl-reply"
                                    "--script-file" (wpath ctx "repl_lines.txt"))) 1)
@@ -489,13 +461,13 @@
                                       "--turn-sep" "---" "--raw")
                                 (sh/read-file-or (wpath ctx "repl_sep.txt") "")) 1)))
          (f0 (chk (and (fx= (at rbe 0) 0) (s/contains (at refs 1) "===TURN 1===") (s/contains (at refs 1) "sum=35"))
-                  "legacy elf driver reference outputs" (both rbe) fail))
-         (bm (wpath ctx "drv_m4b"))
-         (rbm (build ctx (list "--backend" "air-m4b") src bm))
-         (f1 (if (fx= (at rbm 0) 0)
-               (driver-one ctx "m4b" bm refs f0)
-               (chk nil "driver fixture build (m4b)" (both rbm) f0)))
-         (f2 (daemon-hooks-check ctx f1)))
+                  "x86-64 -O1 driver reference outputs" (both rbe) fail))
+         (f1 (if (fx= (at rbe 0) 0) (driver-one ctx "o1" be refs f0) f0))
+         (bm (wpath ctx "drv_o2"))
+         (rbm (build ctx (list "-O2") src bm))
+         (f2 (if (fx= (at rbm 0) 0)
+               (driver-one ctx "o2" bm refs f1)
+               (chk nil "driver fixture build (o2)" (both rbm) f1))))
     (if (null (ctx-qemu ctx))
       (skip "driver flags (aarch64-linux)" "qemu-aarch64" f2)
       (let* ((ba (wpath ctx "drv_a64"))
@@ -505,7 +477,7 @@
           (chk nil "driver fixture build (a64)" (both rba) f2))))))
 
 ;; ============================================================================
-;; Section 5: x86-64 AIR XAO6 / alien-link
+;; Section 5: x86-64 XAO / alien-link
 ;; ============================================================================
 
 ;; Multi-module XAO fixture: structs, typed + multiple-value signatures, closures, !unique, stdlib, futures.
@@ -590,7 +562,7 @@
               (fx= ecnt 1))
          (cat tag ": top-level init barrier backtrace (no duplicate entry-fn)") bt f3)))
 
-;; Run multi-module XAO7 BTBL backtrace regressions on both legacy elf and air-m4b (default heap, GC64K, warm cache).
+;; Run multi-module XAO7 BTBL backtrace regressions (default heap, GC64K, warm cache).
 (def- check-xao-bt-suite (ctx cache fail) (!io !fs !exec !try)
   (let* ((comp (ctx-comp ctx))
          (link (ctx-link ctx))
@@ -606,38 +578,22 @@
          (_w3 (write-file mt (xao-bt-top-src)))
          (_w4 (write-file aman (cat ma "\n" mb "\n")))
          (_w5 (write-file tman (cat mt "\n")))
-         (app-leg (wpath ctx "bt_app_elf"))
-         (app-leg2 (wpath ctx "bt_app_elf_warm"))
-         (top-leg (wpath ctx "bt_top_elf"))
-         (app-air (wpath ctx "bt_app_air"))
-         (app-air2 (wpath ctx "bt_app_air_warm"))
-         (top-air (wpath ctx "bt_top_air"))
-         (rl1 (run (list link "--compiler" comp "--cache-dir" cache "--manifest" aman "--out-elf" app-leg)))
-         (rl2 (run (list link "--compiler" comp "--cache-dir" cache "--manifest" aman "--out-elf" app-leg2)))
-         (rlt (run (list link "--compiler" comp "--cache-dir" cache "--manifest" tman "--out-elf" top-leg)))
-         (ra1 (run (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" aman "--out-elf" app-air)))
-         (ra2 (run (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" aman "--out-elf" app-air2)))
-         (rat (run (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" tman "--out-elf" top-air)))
+         (app1 (wpath ctx "bt_app"))
+         (app2 (wpath ctx "bt_app_warm"))
+         (top1 (wpath ctx "bt_top"))
+         (rl1 (run (list link "--compiler" comp "--cache-dir" cache "--manifest" aman "--out-elf" app1)))
+         (rl2 (run (list link "--compiler" comp "--cache-dir" cache "--manifest" aman "--out-elf" app2)))
+         (rlt (run (list link "--compiler" comp "--cache-dir" cache "--manifest" tman "--out-elf" top1)))
          (f1 (chk (and (fx= (at rl1 0) 0) (fx= (at rl2 0) 0) (fx= (at rlt 0) 0)
-                       (sh/files-equal-p app-leg app-leg2) (s/contains (both rl2) "cache 4/4 hits"))
-                  "XAO7 BTBL legacy elf cold+warm cache link (4/4 hits, byte-identical)"
+                       (sh/files-equal-p app1 app2) (s/contains (both rl2) "cache 4/4 hits"))
+                  "XAO7 BTBL cold+warm cache link (4/4 hits, byte-identical)"
                   (cat (both rl1) (both rl2) (both rlt)) fail))
-         (f2 (chk (and (fx= (at ra1 0) 0) (fx= (at ra2 0) 0) (fx= (at rat 0) 0)
-                       (sh/files-equal-p app-air app-air2) (s/contains (both ra2) "cache 4/4 hits"))
-                  "XAO7 BTBL air-m4b cold+warm cache link (4/4 hits, byte-identical)"
-                  (cat (both ra1) (both ra2) (both rat)) f1))
-         (f3 (if (and (fx= (at rl1 0) 0) (fx= (at rlt 0) 0))
-               (check-xao-bt-pair "XAO7 elf" app-leg top-leg nil f2)
-               f2))
-         (f4 (if (and (fx= (at rl2 0) 0) (fx= (at rlt 0) 0))
-               (check-xao-bt-pair "XAO7 elf warm+GC64K" app-leg2 top-leg (list "--gc-size" "65536") f3)
-               f3))
-         (f5 (if (and (fx= (at ra1 0) 0) (fx= (at rat 0) 0))
-               (check-xao-bt-pair "XAO7 air-m4b" app-air top-air nil f4)
-               f4)))
-    (if (and (fx= (at ra2 0) 0) (fx= (at rat 0) 0))
-      (check-xao-bt-pair "XAO7 air-m4b warm+GC64K" app-air2 top-air (list "--gc-size" "65536") f5)
-      f5)))
+         (f2 (if (and (fx= (at rl1 0) 0) (fx= (at rlt 0) 0))
+               (check-xao-bt-pair "XAO7" app1 top1 nil f1)
+               f1)))
+    (if (and (fx= (at rl2 0) 0) (fx= (at rlt 0) 0))
+      (check-xao-bt-pair "XAO7 warm+GC64K" app2 top1 (list "--gc-size" "65536") f2)
+      f2)))
 
 ;; Return the sorted duplicate `TEXT_DEF` names in an XAO1 text object (none expected).
 (def- text-def-dups (text)
@@ -698,23 +654,20 @@
          (_w2 (write-file app (xao-app-src)))
          (man (sh/path-join proj "manifest.txt"))
          (_w3 (write-file man (cat math "\n" app "\n")))
-         (leg (wpath ctx "xao_legacy"))
          (air (wpath ctx "xao_air"))
-         (r1 (run (list link "--compiler" comp "--cache-dir" cache "--manifest" man "--out-elf" leg)))
-         (r2 (run (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" man "--out-elf" air)))
-         (ol (run (list leg)))
+         (r2 (run (list link "--compiler" comp "--cache-dir" cache "--manifest" man "--out-elf" air)))
          (oa (run (list air)))
          (oa64 (run (list air "--gc-size" "65536")))
-         (f1 (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at oa 0) 0)
+         (f1 (chk (and (fx= (at r2 0) 0) (fx= (at oa 0) 0)
                        (s/contains (at oa 1) "(39 42 #(10 99 30) (10 11) ((+ 1 2)) 390)")
                        (s/contains (at oa 1) "(1.5 \"q\" sym #(1 2 (3 4)) 123456789012345678901234567890 (nested (deeper t)))")
-                       (equal (at ol 1) (at oa 1)) (equal (at ol 1) (at oa64 1)))
-                  "AIR XAO6 multi-module parity with legacy XAO incl. quoted constants (shared cache, GC64K)"
-                  (cat (both r1) (both r2) (both ol) (both oa) (both oa64)) fail))
+                       (equal (at oa 1) (at oa64 1)))
+                  "XAO multi-module link incl. quoted constants (default heap == GC64K)"
+                  (cat (both r2) (both oa) (both oa64)) fail))
          (air2 (wpath ctx "xao_air2"))
-         (r3 (run (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" man "--out-elf" air2)))
+         (r3 (run (list link "--compiler" comp "--cache-dir" cache "--manifest" man "--out-elf" air2)))
          (f2 (chk (and (fx= (at r3 0) 0) (sh/files-equal-p air air2) (s/contains (both r3) "cache 4/4 hits"))
-                  "AIR XAO6 warm cache: 4/4 hits and byte-identical output" (both r3) f1))
+                  "XAO warm cache: 4/4 hits and byte-identical output" (both r3) f1))
          (rt (run (list comp "--call" "xa-compile-rt-xao-air-x64" "--raw")))
          (dups (text-def-dups (at rt 1)))
          (f3 (chk (and (fx= (at rt 0) 0) (s/contains (at rt 1) "TEXT_DEF ") (null dups))
@@ -725,50 +678,34 @@
          (_wh (write-file hman (cat hello "\n")))
          (hx (wpath ctx "hello_xao_air"))
          (he (wpath ctx "hello_elf"))
-         (rhx (run (list link "--compiler" comp "--target" "x86_64-linux-air" "--cache-dir" cache "--manifest" hman "--out-elf" hx)))
-         (rhe (build ctx (list "--backend" "elf") hello he))
+         (rhx (run (list link "--compiler" comp "--target" "x86_64-linux" "--cache-dir" cache "--manifest" hman "--out-elf" hx)))
+         (rhe (build ctx nil hello he))
          (oh-x (run (list hx "--call" "demo")))
          (oh-e (run (list he "--call" "demo")))
          (f4 (chk (and (fx= (at rhx 0) 0) (fx= (at rhe 0) 0) (fx> (len (at oh-e 1)) 0) (equal (at oh-x 1) (at oh-e 1)))
-                  "alien-link --target x86_64-linux-air hello_pure demo parity" (cat (both rhx) (both oh-x)) f3))
-         (cm (wpath ctx "hello_cli_xao_m4b"))
-         (ca (wpath ctx "hello_cli_xao_air"))
-         (rcm (run (list (ctx-alien ctx) "--compiler" comp "--backend" "air-m4b" "--xao-cache" cache "--file" hello "--out-elf" cm)))
-         (rca (run (list (ctx-alien ctx) "--compiler" comp "--backend" "air" "--xao-cache" cache "--file" hello "--out-elf" ca)))
+                  "alien-link --target x86_64-linux hello_pure demo parity" (cat (both rhx) (both oh-x)) f3))
+         (cm (wpath ctx "hello_cli_xao"))
+         (rcm (run (list (ctx-alien ctx) "--compiler" comp "--xao-cache" cache "--file" hello "--out-elf" cm)))
          (f5 (chk (and (fx= (at rcm 0) 0)
-                       (equal (at (run (list cm "--call" "demo")) 1) (at oh-e 1))
-                       (not (fx= (at rca 0) 0))
-                       (s/contains (both rca) "does not support --backend air"))
-                  "alien --backend air-m4b --xao-cache parity & --backend air --xao-cache rejected cleanly"
-                  (cat (both rcm) (both rca)) f4))
+                       (equal (at (run (list cm "--call" "demo")) 1) (at oh-e 1)))
+                  "alien --xao-cache hello_pure demo parity" (both rcm) f4))
          (fut-src (wpath ctx "fut_msg.aln"))
          (_wf (write-file fut-src "(def main () (!try !actors)\n  (let* ((me (self)) (r1 (xa-try (lambda () (send me (future 1)))))) (list (vec-ref r1 0))))\n"))
-         (fd-e (wpath ctx "fut_d_elf"))
-         (fx-e (wpath ctx "fut_x_elf"))
-         (fd-m (wpath ctx "fut_d_m4b"))
-         (fx-m (wpath ctx "fut_x_m4b"))
-         (fd-a (wpath ctx "fut_d_air"))
-         (_bde (build ctx (list "--backend" "elf") fut-src fd-e))
-         (_bxe (run (list (ctx-alien ctx) "--compiler" comp "--backend" "elf" "--xao-cache" cache "--file" fut-src "--out-elf" fx-e)))
-         (_bdm (build ctx (list "--backend" "air-m4b") fut-src fd-m))
-         (_bxm (run (list (ctx-alien ctx) "--compiler" comp "--backend" "air-m4b" "--xao-cache" cache "--file" fut-src "--out-elf" fx-m)))
-         (_bda (build ctx (list "--backend" "air") fut-src fd-a))
-         (ode (run (list fd-e "--call" "main")))
-         (oxe (run (list fx-e "--call" "main")))
+         (fd-m (wpath ctx "fut_d"))
+         (fx-m (wpath ctx "fut_x"))
+         (_bdm (build ctx nil fut-src fd-m))
+         (_bxm (run (list (ctx-alien ctx) "--compiler" comp "--xao-cache" cache "--file" fut-src "--out-elf" fx-m)))
          (odm (run (list fd-m "--call" "main")))
          (oxm (run (list fx-m "--call" "main")))
-         (oda (run (list fd-a "--call" "main")))
-         (f5b (chk (and (out-is ode "(err)") (out-is oxe "(err)")
-                        (out-is odm "(ok)") (out-is oxm "(ok)")
-                        (out-is oda "(err)"))
-                   "direct vs --xao-cache runtime consistency on future-in-message (elf/air-m4b/air)"
-                   (cat "elf=" (both ode) "/" (both oxe) " m4b=" (both odm) "/" (both oxm) " air=" (both oda)) f5))
+         (f5b (chk (and (out-is odm "(ok)") (out-is oxm "(ok)"))
+                   "direct vs --xao-cache runtime consistency on future-in-message"
+                   (cat (both odm) "/" (both oxm)) f5))
          (tc (sh/path-join proj "mod_top_col.aln"))
          (_wt (write-file tc "(def xa_top_o0_ (x) (+ x 1))\n(def main () (xa_top_o0_ 41))\n"))
          (tman (sh/path-join proj "top_col.manifest"))
          (_wtm (write-file tman (cat tc "\n")))
          (tbin (wpath ctx "xao_top_col"))
-         (rtc (run (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" tman "--out-elf" tbin)))
+         (rtc (run (list link "--compiler" comp "--cache-dir" cache "--manifest" tman "--out-elf" tbin)))
          (otc (if (fx= (at rtc 0) 0) (run (list tbin "--call" "main")) rtc))
          (f6 (chk (out-is otc "42") "user def named xa_top_o0_ never aliases the synthetic XAO top-level init"
                   (both otc) f5b))
@@ -776,34 +713,28 @@
          (_wb (write-file bu "(def bad-use ()\n  (let* ((v (vec 1 2 3))\n         (v1 (uniq-update v 0 9)))\n    (list v v1)))\n"))
          (bman (sh/path-join proj "bad_manifest.txt"))
          (_wbm (write-file bman (cat math "\n" bu "\n")))
-         (rbu (run (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" bman
+         (rbu (run (list link "--compiler" comp "--cache-dir" cache "--manifest" bman
                          "--out-elf" (wpath ctx "xao_bad_uniq"))))
-         (f7 (chk (not (fx= (at rbu 0) 0)) "AIR XAO6 rejects a cross-module !unique violation" (both rbu) f6))
+         (f7 (chk (not (fx= (at rbu 0) 0)) "XAO rejects a cross-module !unique violation" (both rbu) f6))
          (fz (sh/path-join repo "tests/regress/r2gc_freeze_top_spawn.aln"))
          (fzman (sh/path-join proj "freeze_top.manifest"))
          (_wfz (write-file fzman (cat fz "\n")))
          (fzbin (wpath ctx "xao_freeze_top"))
-         (rfz (run (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" fzman "--out-elf" fzbin)))
+         (rfz (run (list link "--compiler" comp "--cache-dir" cache "--manifest" fzman "--out-elf" fzbin)))
          (ofz (if (fx= (at rfz 0) 0) (run (list fzbin "--gc-size" "65536" "--call" "main")) rfz))
          (f7b (chk (and (fx= (at ofz 0) 0)
                         (equal (s/rstrip-nl (at ofz 1))
                                (s/rstrip-nl (sh/read-file-or (sh/path-join repo "tests/regress/r2gc_freeze_top_spawn.expected") "?"))))
-                   "AIR XAO6 units split xa_init_* / xa_top_* so constants freeze before a top-level spawn (GC64K)"
+                   "XAO units split xa_init_* / xa_top_* so constants freeze before a top-level spawn (GC64K)"
                    (both ofz) f7))
-         (rc1 (run (list link "--compiler" comp "--target" "aarch64-linux" "--backend" "elf" "--cache-dir" cache
+         (rc1 (run (list link "--compiler" comp "--target" "x86_64-linux-air" "--cache-dir" cache
                          "--manifest" hman "--out-elf" (wpath ctx "conf1"))))
-         (rc2 (run (list link "--compiler" comp "--target" "aarch64-linux" "--backend" "air-m4b" "--cache-dir" cache
+         (rc2 (run (list link "--compiler" comp "--backend" "elf" "--cache-dir" cache
                          "--manifest" hman "--out-elf" (wpath ctx "conf2"))))
-         (rc3 (run (list link "--compiler" comp "--backend" "bogus" "--cache-dir" cache "--manifest" hman
-                         "--out-elf" (wpath ctx "conf3"))))
-         (rc4 (run (list link "--compiler" comp "--backend" "air" "--cache-dir" cache "--manifest" hman
-                         "--out-elf" (wpath ctx "conf4"))))
          (f8 (chk (and (not (fx= (at rc1 0) 0)) (not (fx= (at rc2 0) 0))
-                       (not (fx= (at rc3 0) 0)) (not (fx= (at rc4 0) 0))
-                       (s/contains (both rc1) "incompatible") (s/contains (both rc2) "incompatible")
-                       (s/contains (both rc3) "Invalid --backend") (s/contains (both rc4) "Invalid --backend"))
-                  "alien-link rejects conflicting --target/--backend pairs, --backend air, and unknown --backend"
-                  (cat (both rc1) (both rc2) (both rc3) (both rc4)) f7b))
+                       (s/contains (both rc1) "Invalid --target") (s/contains (both rc2) "Unknown argument: --backend"))
+                  "alien-link rejects an unknown --target and the removed --backend flag"
+                  (cat (both rc1) (both rc2)) f7b))
          (f8b (check-xao-bt-suite ctx cache f8))
          (mods (compiler-modules repo)))
     (if (null mods)
@@ -811,7 +742,7 @@
       (let* ((cman (wpath ctx "compiler.manifest"))
              (_wc (write-file cman (s/join-nonempty (map-join-repo repo mods nil) "\n")))
              (fast (wpath ctx "alien-compiler-fast-air"))
-             (rf (run (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--workers" "4"
+             (rf (run (list link "--compiler" comp "--cache-dir" cache "--workers" "4"
                             "--manifest" cman "--out-elf" fast)))
              (hf (wpath ctx "hello_from_fast_air"))
              (rh (if (fx= (at rf 0) 0)
@@ -819,7 +750,7 @@
                    rf))
              (oh (if (fx= (at rh 0) 0) (run (list hf "--call" "demo")) rh)))
         (chk (and (fx= (at oh 0) 0) (equal (at oh 1) (at oh-e 1)))
-             (cat "whole compiler (" (str (list-count mods 0)) " modules) linked via AIR XAO7 compiles and runs hello_pure demo")
+             (cat "whole compiler (" (str (list-count mods 0)) " modules) linked via XAO7 compiles and runs hello_pure demo")
              (cat (both rf) (both rh) (both oh)) f8b)))))
 
 ;; Prefix each repository-relative module path with the repository root, one per manifest line.
@@ -861,7 +792,7 @@
           (chk (fx= (at rout 0) 2) "stage0_vm rejects --bootstrap-entry outside --bootstrap" (both rout) f5))))))
 
 ;; ============================================================================
-;; Section 7: warm AF_UNIX compile daemon with `--fast --backend air-m4b`
+;; Section 7: warm AF_UNIX compile daemon with `--fast`
 ;; ============================================================================
 
 ;; Fast-path fixture: typed function, quoted f64 / vector / string / symbol data and an !io entry point.
@@ -887,83 +818,62 @@
 (def- daemon-rpc (ctx sock req) !exec
   (run-in (list (ctx-alien ctx) "--internal-daemon-rpc" sock "30000") (cat req "\n")))
 
-;; `compile-v2` request line for `src` with fingerprint `fp` and a 15th backend element (no `--no-typecheck`).
-(def- fast-req (src out fp backend)
-  (cat "(compile-v2 \"" src "\" \"" out "\" \"all\" t t nil nil nil nil nil \"" fp "\" \"/tmp\" nil \"" backend "\")"))
+;; 14-element `compile-v2` request line for `src` with fingerprint `fp` (the 14th element is `--no-typecheck` = nil),
+;; followed by `extra` raw elements (a 15th element makes the request malformed).
+(def- fast-req (src out fp extra)
+  (cat "(compile-v2 \"" src "\" \"" out "\" \"all\" t t nil nil nil nil nil \"" fp "\" \"/tmp\" nil" extra ")"))
 
-;; Daemon flavour flags: the portable daemon is started (and compiles) with `--backend air-m4b`, the legacy one without.
-(def- flavor-flags (portable)
-  (if portable (list "--backend" "air-m4b") nil))
-
-;; Build / protocol / flavour checks against a running daemon (`dd`, socket under it); `wd` holds the outputs.
+;; Build and protocol checks against a running daemon (`dd`, socket under it); `wd` holds the outputs.
 (def- fast-daemon-checks (ctx tag dd wd fail) (!io !fs !exec !try)
-  (let* ((portable (equal tag "portable"))
-         (src (wpath ctx "fast_src.aln"))
+  (let* ((src (wpath ctx "fast_src.aln"))
          (tsrc (wpath ctx "fast_ty.aln"))
          (man (sh/path-join wd "fast.man"))
-         (fb (sh/path-join wd "fast_m4b"))
-         (ok1 (fast-pair-ok-p ctx dd (list "--backend" "air-m4b") src fb (sh/path-join wd "cold_m4b")))
+         (fb (sh/path-join wd "fast_x64"))
+         (ok1 (fast-pair-ok-p ctx dd nil src fb (sh/path-join wd "cold_x64")))
          (rr (run (list fb "--call" "main")))
          (f1 (chk (and ok1 (s/contains (at rr 1) "(42 (1.5 #(2 3.25) \"q\" sym))"))
-                  (cat "--fast --backend air-m4b is daemon-served and byte-identical to the cold build (" tag ")")
+                  (cat "--fast is daemon-served and byte-identical to the cold build (" tag ")")
                   (both rr) fail))
-         (ok2 (fast-pair-ok-p ctx dd (list "--backend" "air-m4b" "-O2" "--check-contracts" "--no-shake") src
+         (ok2 (fast-pair-ok-p ctx dd (list "-O2" "--check-contracts" "--no-shake") src
                 (sh/path-join wd "fast_o2") (sh/path-join wd "cold_o2")))
-         (f2 (chk ok2 (cat "--fast --backend air-m4b -O2 --check-contracts --no-shake matches cold (" tag ")") "" f1))
-         (ok3 (fast-pair-ok-p ctx dd (list "--backend" "air-m4b" "--no-typecheck") tsrc
+         (f2 (chk ok2 (cat "--fast -O2 --check-contracts --no-shake matches cold (" tag ")") "" f1))
+         (ok3 (fast-pair-ok-p ctx dd (list "--no-typecheck") tsrc
                 (sh/path-join wd "fast_notc") (sh/path-join wd "cold_notc")))
          (sock (sh/path-join dd "alien.sock"))
          (fp (s/trim (at (sh/exec-cmd (list "/usr/bin/stat" "-Lc" "%d:%i:%s:%Y" "--" (ctx-comp ctx)) "") 1)))
          (tb (sh/path-join wd "rpc_tyerr"))
-         (rt (daemon-rpc ctx sock (fast-req tsrc tb fp "air-m4b")))
+         (rt (daemon-rpc ctx sock (fast-req tsrc tb fp "")))
          (f3 (chk (and ok3 (s/starts-with (at rt 1) "ERR ") (s/contains (at rt 1) "Type error") (not (sh/exists-p tb)))
-                  (cat "air-m4b daemon type-checks unless the request sets --no-typecheck (" tag ")") (both rt) f2))
+                  (cat "daemon type-checks unless the request sets --no-typecheck (" tag ")") (both rt) f2))
          (_m (write-file man (cat "# fast manifest\n" src "\n")))
          (mf (sh/path-join wd "fast_man"))
          (mc (sh/path-join wd "cold_man"))
-         (rmf (alien-run ctx (list "--fast" "--daemon-dir" dd "--json" "--backend" "air-m4b" "--aln-manifest" man "--bin" mf)))
-         (rmc (alien-run ctx (list "--backend" "air-m4b" "--aln-manifest" man "--bin" mc)))
+         (rmf (alien-run ctx (list "--fast" "--daemon-dir" dd "--json" "--aln-manifest" man "--bin" mf)))
+         (rmc (alien-run ctx (list "--aln-manifest" man "--bin" mc)))
          (f4 (chk (and (fx= (at rmf 0) 0) (s/contains (at rmf 1) "\"backend\":\"daemon\"") (fx= (at rmc 0) 0)
                        (sh/files-equal-p mf mc))
-                  (cat "--fast --backend air-m4b --aln-manifest matches cold (" tag ")") (cat (both rmf) (both rmc)) f3))
-         (eb (sh/path-join wd "fast_elf"))
-         (re (alien-run ctx (list "--fast" "--daemon-dir" dd "--json" "--file" src "--bin" eb)))
-         (rer (run (list eb "--call" "main")))
-         (want-be (if portable "\"backend\":\"elf\"" "\"backend\":\"daemon\""))
-         (f5 (chk (and (fx= (at re 0) 0) (s/contains (at re 1) want-be)
-                       (s/contains (at rer 1) "(42 (1.5 #(2 3.25) \"q\" sym))"))
-                  (cat "--fast --backend elf " (if portable "falls back to a cold build" "is daemon-served")
-                       " (" tag " daemon)")
-                  (cat (both re) (both rer)) f4))
+                  (cat "--fast --aln-manifest matches cold (" tag ")") (cat (both rmf) (both rmc)) f3))
          (ro (sh/path-join wd "rpc_out"))
-         (r-bad (daemon-rpc ctx sock (fast-req src ro "0:0:0:0" "air-m4b")))
-         (r-be (daemon-rpc ctx sock (fast-req src ro fp "rv64")))
-         (r-elf (daemon-rpc ctx sock (fast-req src ro fp "elf")))
-         (f6 (chk (and (s/contains (at r-bad 1) "ERR bad compile request or compiler identity mismatch")
-                       (s/contains (at r-be 1) "ERR unsupported compile backend")
-                       (if portable
-                         (and (s/contains (at r-elf 1) "ERR backend elf unavailable") (not (sh/exists-p ro)))
-                         (s/starts-with (at r-elf 1) "OK ")))
-                  (cat "daemon refuses forged identity and unknown backends; elf requests "
-                       (if portable "refused" "served") " (" tag ")")
-                  (cat (both r-bad) (both r-be) (both r-elf)) f5))
-         (r-same (alien-run ctx (append (flavor-flags portable) (list "--daemon-start" "--daemon-dir" dd "--json"))))
-         (r-other (alien-run ctx (append (flavor-flags (not portable)) (list "--daemon-start" "--daemon-dir" dd "--json"))))
-         (flavor (if portable "air-m4b" "elf"))
-         (f7 (chk (and (fx= (at r-same 0) 0) (not (fx= (at r-other 0) 0))
-                       (s/contains (both r-other) (cat "running daemon serves --backend " flavor)))
-                  (cat "--daemon-start reuses a same-flavour daemon and refuses the other flavour (" tag ")")
-                  (cat (both r-same) (both r-other)) f6))
+         (r-bad (daemon-rpc ctx sock (fast-req src ro "0:0:0:0" "")))
+         (r-long (daemon-rpc ctx sock (fast-req src ro fp " \"x86-64\"")))
+         (f5 (chk (and (s/contains (at r-bad 1) "ERR bad compile request or compiler identity mismatch")
+                       (s/contains (at r-long 1) "ERR bad compile request or compiler identity mismatch")
+                       (not (sh/exists-p ro)))
+                  (cat "daemon refuses forged identity and 15-element requests (" tag ")")
+                  (cat (both r-bad) (both r-long)) f4))
+         (r-same (alien-run ctx (list "--daemon-start" "--daemon-dir" dd "--json")))
+         (f6 (chk (fx= (at r-same 0) 0)
+                  (cat "--daemon-start reuses the running daemon (" tag ")") (both r-same) f5))
          (rst (alien-run ctx (list "--daemon-status" "--daemon-dir" dd "--json"))))
-    (chk (and (s/contains (at rst 1) "\"running\":true") (s/contains (at rst 1) (cat "\"backend\":\"" flavor "\"")))
-         (cat "--daemon-status reports the running " flavor " daemon (" tag ")") (both rst) f7)))
+    (chk (s/contains (at rst 1) "\"running\":true")
+         (cat "--daemon-status reports the running daemon (" tag ")") (both rst) f6)))
 
 ;; Kill our own test daemon without giving it a chance to unlink the socket.
 (def- fast-force-stop (pid sock) !exec
   (let ((script (cat "set -eu; PATH=/usr/bin:/bin; "
                      "case \"$1\" in ''|*[!0-9]*|0|1) exit 1;; esac; "
                      "DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} "
-                     "END {exit !(NR==5 && a==\"--call\" && (b==\"xa-unix-daemon-serve\" || b==\"xa-unix-daemon-serve-air\") "
+                     "END {exit !(NR==5 && a==\"--call\" && b==\"xa-unix-daemon-serve-air\" "
                      "&& c==\"--arg\" && d==ENVIRON[\"DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\"; kill -KILL \"$1\"")))
     (sh/exec-cmd (list "/bin/sh" "-c" script "_" pid sock) "")))
 
@@ -977,7 +887,7 @@
                   (cat "forced exit leaves a stopped " tag " socket") (cat (both rk) (both rst)) fail)))
     (if (fx> f1 fail)
       f1
-      (let* ((opts (append (flavor-flags (equal tag "portable")) (list "--daemon-start" "--daemon-dir" dd "--json")))
+      (let* ((opts (list "--daemon-start" "--daemon-dir" dd "--json"))
              (script (cat "\"$@\" & a=$!; \"$@\" & b=$!; ra=0; rb=0; "
                           "wait \"$a\" || ra=$?; wait \"$b\" || rb=$?; [ \"$ra:$rb\" = 0:0 ]"))
              (rr (run (append (list "/bin/sh" "-c" script "_" (ctx-alien ctx) "--compiler" (ctx-comp ctx)) opts)))
@@ -988,24 +898,21 @@
                            (not (equal p1 "0")) (not (equal p1 pid)) (equal p1 p2))
                       (cat "concurrent starts recover one " tag " daemon without an explicit stop") (both rr) f1))
              (ok (and (fx= f1 f2)
-                      (fast-pair-ok-p ctx dd (flavor-flags (equal tag "portable")) (wpath ctx "fast_src.aln")
+                      (fast-pair-ok-p ctx dd nil (wpath ctx "fast_src.aln")
                         (sh/path-join wd "recovered_fast") (sh/path-join wd "recovered_cold")))))
         (chk ok (cat "recovered " tag " daemon serves --fast and matches cold output") "" f2)))))
 
-;; Start one daemon flavour in a short private dir, check its process entry, run `fast-daemon-checks` under `xa-try`,
+;; Start the daemon in a short private dir, check its process entry, run `fast-daemon-checks` under `xa-try`,
 ;; and always stop the daemon (verifying the process and socket are gone).
 (def- fast-daemon-run (ctx tag fail) (!io !fs !exec !try)
-  (let* ((portable (equal tag "portable"))
-         (wd (sh/mktemp-dir "afd"))
+  (let* ((wd (sh/mktemp-dir "afd"))
          (dd (sh/path-join wd "d"))
-         (rs (alien-run ctx (append (flavor-flags portable) (list "--daemon-start" "--daemon-dir" dd "--json"))))
+         (rs (alien-run ctx (list "--daemon-start" "--daemon-dir" dd "--json")))
          (pid (count-after (at rs 1) "\"pid\":"))
          (cmd (if (fx> (len pid) 0) (sh/read-file-or (cat "/proc/" pid "/cmdline") "") ""))
-         (entry-ok (if portable
-                     (s/contains cmd "xa-unix-daemon-serve-air")
-                     (and (s/contains cmd "xa-unix-daemon-serve") (not (s/contains cmd "xa-unix-daemon-serve-air")))))
+         (entry-ok (s/contains cmd "xa-unix-daemon-serve-air"))
          (f1 (chk (and (fx= (at rs 0) 0) (s/contains (at rs 1) "\"ok\":true") entry-ok)
-                  (cat "--daemon-start launches the " tag " daemon entry" (if portable " (xa-unix-daemon-serve-air)" ""))
+                  (cat "--daemon-start launches the " tag " entry (xa-unix-daemon-serve-air)")
                   (cat (both rs) " cmdline=" cmd) fail))
          (cres (if (fx> f1 fail) (vec 'ok f1) (xa-try (lambda () (fast-daemon-checks ctx tag dd wd f1)))))
          (f2 (if (equal (at cres 0) 'ok)
@@ -1025,22 +932,22 @@
          (_rm (sh/rm-rf wd)))
     f4))
 
-;; `--daemon-dir` symlink guards also cover the portable daemon: start is refused and `--fast` compiles cold.
+;; `--daemon-dir` symlink guards: start is refused and `--fast` compiles cold.
 (def- fast-security (ctx fail) (!io !fs !exec !try)
   (let* ((wd (sh/mktemp-dir "afs"))
          (real (sh/path-join wd "real"))
          (lnk (sh/path-join wd "link"))
          (_m (sh/mkdir-p real))
          (_l (sh/exec-cmd (list "/bin/ln" "-s" real lnk) ""))
-         (rs (alien-run ctx (list "--backend" "air-m4b" "--daemon-start" "--daemon-dir" lnk)))
+         (rs (alien-run ctx (list "--daemon-start" "--daemon-dir" lnk)))
          (f1 (chk (and (not (fx= (at rs 0) 0)) (s/contains (both rs) "symlinked --daemon-dir"))
-                  "--backend air-m4b --daemon-start refuses a symlinked --daemon-dir" (both rs) fail))
-         (fb (sh/path-join wd "fast_sym_m4b"))
-         (rf (alien-run ctx (list "--fast" "--daemon-dir" lnk "--json" "--backend" "air-m4b" "--file" (wpath ctx "fast_src.aln")
+                  "--daemon-start refuses a symlinked --daemon-dir" (both rs) fail))
+         (fb (sh/path-join wd "fast_sym"))
+         (rf (alien-run ctx (list "--fast" "--daemon-dir" lnk "--json" "--file" (wpath ctx "fast_src.aln")
                                   "--bin" fb)))
-         (f2 (chk (and (fx= (at rf 0) 0) (s/contains (at rf 1) "\"backend\":\"air-m4b\"")
+         (f2 (chk (and (fx= (at rf 0) 0) (s/contains (at rf 1) "\"backend\":\"x86-64\"")
                        (not (sh/exists-p (sh/path-join real "alien.sock"))))
-                  "--fast --backend air-m4b with a symlinked --daemon-dir falls back to a cold build" (both rf) f1))
+                  "--fast with a symlinked --daemon-dir falls back to a cold build" (both rf) f1))
          ;; R3-04: daemon identity ignores ctime (%Z), so adding a hardlink to the compiler binary keeps --fast warm.
          (hl-dd (sh/path-join wd "hl_d"))
          (hl-comp (sh/path-join wd "comp_copy"))
@@ -1048,14 +955,14 @@
          (hl-bin (sh/path-join wd "hl_out"))
          (_cp (sh/exec-cmd (list "/bin/cp" "--" (ctx-comp ctx) hl-comp) ""))
          (_ch (sh/exec-cmd (list "/bin/chmod" "755" "--" hl-comp) ""))
-         (r-hs (sh/exec-cmd (list (ctx-alien ctx) "--compiler" hl-comp "--backend" "air-m4b"
+         (r-hs (sh/exec-cmd (list (ctx-alien ctx) "--compiler" hl-comp
                                   "--daemon-start" "--daemon-dir" hl-dd "--json") ""))
          (_sl (sh/exec-cmd (list "/bin/sleep" "1.1") ""))
          (_ln (sh/exec-cmd (list "/bin/ln" "--" hl-comp hl-link) ""))
-         (r-hf (sh/exec-cmd (list (ctx-alien ctx) "--compiler" hl-comp "--backend" "air-m4b"
+         (r-hf (sh/exec-cmd (list (ctx-alien ctx) "--compiler" hl-comp
                                   "--fast" "--daemon-dir" hl-dd "--json" "--file" (wpath ctx "fast_src.aln")
                                   "--bin" hl-bin) ""))
-         (r-hr (sh/exec-cmd (list (ctx-alien ctx) "--compiler" hl-comp "--backend" "air-m4b"
+         (r-hr (sh/exec-cmd (list (ctx-alien ctx) "--compiler" hl-comp
                                   "--daemon-start" "--daemon-dir" hl-dd "--json") ""))
          (_st (sh/exec-cmd (list (ctx-alien ctx) "--compiler" hl-comp "--daemon-stop" "--daemon-dir" hl-dd "--json") ""))
          (f3 (chk (and (fx= (at r-hs 0) 0) (fx= (at r-hf 0) 0) (s/contains (at r-hf 1) "\"backend\":\"daemon\"")
@@ -1091,11 +998,11 @@
          (_rm (sh/rm-rf wd)))
     f2))
 
-;; Run section 7: the portable and legacy daemons, then the daemon-dir and socket guards.
+;; Run section 7: the daemon, then the daemon-dir and socket guards.
 (def- section-fast (ctx fail) (!io !fs !exec !try)
   (let* ((_s (write-file (wpath ctx "fast_src.aln") (fast-src)))
          (_t (write-file (wpath ctx "fast_ty.aln") (fast-tyerr-src))))
-    (fast-sock-security ctx (fast-security ctx (fast-daemon-run ctx "legacy" (fast-daemon-run ctx "portable" fail))))))
+    (fast-sock-security ctx (fast-security ctx (fast-daemon-run ctx "daemon" fail)))))
 
 ;; ============================================================================
 ;; Entry point

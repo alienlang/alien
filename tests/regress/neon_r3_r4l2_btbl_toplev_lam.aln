@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; regress: modes=o1,o2,gc64k,a64
 ;; R4-L2: non-XAO ELF backtraces must emit a barrier BTBL entry before trailing top-level lambdas
 ;; so an error inside a top-level lambda never blames the last uncalled defun (`zzz-last`).
 

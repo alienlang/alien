@@ -24,9 +24,9 @@
     explicit
     (find-first-exec (list "build/alien-compiler"))))
 
-;; Compile a source file with stock air-m4b (-O2) into out-elf.
+;; Compile a source file with the stock compiler (-O2) into out-elf.
 (def- compile-stock-o2 ((stock-comp str) (src str) (out-elf str)) (!io !exec)
-  (let ((res (tk/compile-aln stock-comp "air-m4b" t src out-elf)))
+  (let ((res (tk/compile-aln stock-comp "x86-64" t src out-elf)))
     (if (fx= (at res 0) 0)
       t
       (error (cat "stock -O2 compile failed for " src ": " (at res 2))))))

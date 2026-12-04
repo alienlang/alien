@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 400 fns, 0 structs | 60 effectful]
+// [Alien pure view (go) | 322 fns, 0 structs | 45 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -119,16 +119,6 @@ func alSub(s any, i, j int64) any {
 		return x[i:j]
 	default:
 		return nil
-	}
-}
-func alInt(x any) int64 {
-	switch v := x.(type) {
-	case int64:
-		return v
-	case float64:
-		return int64(v)
-	default:
-		return 0
 	}
 }
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
@@ -294,11 +284,6 @@ func xavNegCase(name any, noalloc any, insts ...any) any {
 // macro
 func xavNegFramed(name any, noalloc any, fnName any, nslots any, body ...any) any {
 	return alQuasiquote(alList(alSym("xav-neg-case"), alUnquote(name), alUnquote(noalloc), alList(alSym("list"), 0, alUnquote(fnName)), alList(alSym("list"), 18, 5), alList(alSym("list"), 1, 5, 4), alList(alSym("list"), 20, alUnquote(nslots)), alList(alSym("list"), 18, 3), alList(alSym("list"), 18, 14), alList(alSym("list"), 18, 15), alUnquoteSplice(body), alList(alSym("list"), 2, 15, 5, -32), alList(alSym("list"), 2, 14, 5, -24), alList(alSym("list"), 2, 3, 5, -16), alList(alSym("list"), 1, 4, 5), alList(alSym("list"), 19, 5), alList(alSym("list"), 21)))
-}
-
-// Return a 2-value failure tuple for xav-bind-ok error-chaining.
-func xavFail2(msg string) (bool, string) {
-	return nil, msg
 }
 
 // Return a 3-value failure tuple for xav-bind-ok error-chaining.
@@ -538,30 +523,6 @@ func xavAllHexP(s string) bool {
 		return nil
 	} else {
 		return xavAllHexLoop(s, 0, n)
-	}
-}
-
-// Accumulate an unsigned decimal integer from ASCII digits, returning nil on invalid bytes.
-func xavParseUintLoop(s string, i int64, n int64, acc any) any {
-	if (i >= n) {
-		return acc
-	} else {
-		c := alAt(s, i)
-		if ((c >= 48) && (c <= 57)) {
-			return xavParseUintLoop(s, alWrap((i + 1)), n, ((acc * 10) + alWrap((c - 48))))
-		} else {
-			return nil
-		}
-	}
-}
-
-// Parse a non-empty unsigned decimal digit string, or return nil if malformed.
-func xavParseUint(s string) any {
-	n := alLen(s)
-	if (n == 0) {
-		return nil
-	} else {
-		return xavParseUintLoop(s, 0, n, 0)
 	}
 }
 
@@ -843,19 +804,6 @@ func xavCollectCodeLblsInsts(insts any, m XaiStrSet) XaiStrSet {
 	}
 }
 
-// Collect all .text code labels defined across a list of `(fn-name . insts)` entries.
-func xavCollectCodeLblsFns(fns any, m XaiStrSet) XaiStrSet {
-	if (!pairp(fns)) {
-		return m
-	} else {
-		f := alHead(fns)
-		return xavCollectCodeLblsFns(
-			alTail(fns),
-			func() any { if pairp(f) { return xavCollectCodeLblsInsts(alTail(f), m) }; return m }(),
-		)
-	}
-}
-
 // Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts)`.
 func xavAmirCollectCodeLbls(fents any, m XaiStrSet) XaiStrSet {
 	if (!pairp(fents)) {
@@ -866,308 +814,6 @@ func xavAmirCollectCodeLbls(fents any, m XaiStrSet) XaiStrSet {
 		m2 := func() any { if (pairp(fe) && (xavListLen(fe) == 5)) { return xavCollectCodeLblsInsts(nth(4, fe), m1) }; return m1 }()
 		return xavAmirCollectCodeLbls(alTail(fents), m2)
 	}
-}
-
-// Advance past SSE2-scanned whitespace and semicolon line comments in S-expression input.
-func xavSkipWs(s string, idx int64, n int64) int64 {
-	p := bytesSkipWs(s, idx)
-	if (p >= n) {
-		return n
-	} else if (alAt(s, p) == 59) {
-		nl := bytesFindByte(s, alWrap((p + 1)), 10)
-		if (nl < 0) {
-			return n
-		} else {
-			return xavSkipWs(s, alWrap((nl + 1)), n)
-		}
-	} else {
-		return p
-	}
-}
-
-// Translate a backslash-escaped character inside an S-expression string literal.
-func xavUnescChar(ncc int64, s string, idx1 int64) string {
-	__xar_case_k := ncc
-	switch __xar_case_k {
-	case 110:
-		return "\n"
-	case 116:
-		return "\t"
-	case 114:
-		return "\r"
-	case 34:
-		return "\""
-	case 92:
-		return "\\"
-	default:
-		return stringRef(s, idx1)
-	}
-}
-
-// Slow-path string literal scanner handling backslash escapes via chunked byte slices.
-func xavScanStrEsc(s string, idx int64, n int64, segStart int64, acc XaiStrList) any {
-	if (idx >= n) {
-		return alCons(nil, "unterminated string literal")
-	} else {
-		cc := alAt(s, idx)
-		if (cc == 34) {
-			acc2 := func() any { if (idx > segStart) { return alCons(alSub(s, segStart, idx), acc) }; return acc }()
-			return alCons(true, alCons(alWrap((idx + 1)), bytesConcat(reverse(acc2))))
-		} else if ((cc == 92) && (alWrap((idx + 1)) < n)) {
-			acc2 := func() any { if (idx > segStart) { return alCons(alSub(s, segStart, idx), acc) }; return acc }()
-			idx1 := alWrap((idx + 1))
-			rep := xavUnescChar(alAt(s, idx1), s, idx1)
-			nxt := alWrap((idx + 2))
-			return xavScanStrEsc(s, nxt, n, nxt, alCons(rep, acc2))
-		} else {
-			return xavScanStrEsc(s, alWrap((idx + 1)), n, segStart, acc)
-		}
-	}
-}
-
-// Find the first backslash before a closing quote to choose fast-slice vs escape scanning.
-func xavFindBsBefore(s string, idx int64, end int64) int64 {
-	if (idx >= end) {
-		return -1
-	} else if (alAt(s, idx) == 92) {
-		return idx
-	} else {
-		return xavFindBsBefore(s, alWrap((idx + 1)), end)
-	}
-}
-
-// Scan a double-quoted string literal, slicing directly when no escapes are present.
-func xavScanStrFast(s string, start int64, n int64) any {
-	q := bytesFindByte(s, start, 34)
-	if (q < 0) {
-		return alCons(nil, "unterminated string literal")
-	} else {
-		bs := xavFindBsBefore(s, start, q)
-		if (bs < 0) {
-			return alCons(true, alCons(alWrap((q + 1)), alSub(s, start, q)))
-		} else {
-			return xavScanStrEsc(s, bs, n, start, nil)
-		}
-	}
-}
-
-// Parse a short decimal integer slice directly into a fixnum without intermediate substrings.
-func xavScanFixnum(s string, idx int64, end int64, acc int64) *int64 {
-	if (idx >= end) {
-		return acc
-	} else {
-		cc := alAt(s, idx)
-		if ((cc >= 48) && (cc <= 57)) {
-			return xavScanFixnum(s, alWrap((idx + 1)), end, alWrap((alWrap((acc * 10)) + alWrap((cc - 48)))))
-		} else {
-			panic("non-exhaustive")
-		}
-	}
-}
-
-// Intern a symbol slice case-insensitively using a slice-keyed cache to avoid duplicate allocations.
-func xavInternSym(s string, idx int64, end int64, symtab XaiSymCache) (AlSym, XaiSymCache) {
-	sl := alSub(s, idx, end)
-	hit := alGet(symtab, sl)
-	if alTruthy(hit) {
-		return hit, symtab
-	} else {
-		low := stringDowncase(alStr(sl))
-		sy := alSym(low)
-		return sy, alPut(symtab, sl, sy)
-	}
-}
-
-// Decode an unquoted S-expression atom slice into a fixnum, bigint, nil, t, or interned symbol.
-func xavParseAtomSlice(s string, idx int64, end int64, symtab XaiSymCache) (any, XaiSymCache) {
-	nlen := alWrap((end - idx))
-	c0 := alAt(s, idx)
-	if ((c0 >= 48) && (c0 <= 57)) {
-		if (nlen <= 17) {
-			v := xavScanFixnum(s, alWrap((idx + 1)), end, alWrap((c0 - 48)))
-			if (v == nil) {
-				return xavInternSym(s, idx, end, symtab)
-			} else {
-				return v, symtab
-			}
-		} else if alTruthy(xavAllDigitsP(s, alWrap((idx + 1)), end)) {
-			return alInt(alSub(s, idx, end)), symtab
-		} else {
-			return xavInternSym(s, idx, end, symtab)
-		}
-	} else if ((nlen == 3) &&
-		((c0 == 110) || (c0 == 78)) &&
-		alTruthy(func() any {
-			c1 := alAt(s, alWrap((idx + 1)))
-			return ((c1 == 105) || (c1 == 73))
-		}()) &&
-		alTruthy(func() any {
-			c2 := alAt(s, alWrap((idx + 2)))
-			return ((c2 == 108) || (c2 == 76))
-		}())) {
-		return nil, symtab
-	} else if ((nlen == 1) && ((c0 == 116) || (c0 == 84))) {
-		return true, symtab
-	} else if ((c0 == 45) &&
-		(nlen > 1) &&
-		alTruthy(func() any {
-			c1 := alAt(s, alWrap((idx + 1)))
-			return ((c1 >= 48) && (c1 <= 57))
-		}())) {
-		if (nlen <= 18) {
-			v := xavScanFixnum(s, alWrap((idx + 1)), end, 0)
-			if (v == nil) {
-				return xavInternSym(s, idx, end, symtab)
-			} else {
-				return alWrap((0 - v)), symtab
-			}
-		} else if alTruthy(xavAllDigitsP(s, alWrap((idx + 1)), end)) {
-			return alInt(alSub(s, idx, end)), symtab
-		} else {
-			return xavInternSym(s, idx, end, symtab)
-		}
-	} else {
-		return xavInternSym(s, idx, end, symtab)
-	}
-}
-
-// Wrap a parsed S-expression in the pending count of (quote ...) forms.
-func xavWrapQuotes(val any, cnt int64) any {
-	if (cnt <= 0) {
-		return val
-	} else {
-		return xavWrapQuotes([]any{alSym("quote"), val}, alWrap((cnt - 1)))
-	}
-}
-
-// Iterative explicit-stack S-expression parser for dumped IR files without recursion-depth limits.
-func xavParseLoop(s string, idx int64, n int64, stk [][]any, qstk XaiIntList, symtab XaiSymCache) any {
-	i := xavSkipWs(s, idx, n)
-	if (i >= n) {
-		if (pairp(alTail(stk)) || (alHead(qstk) > 0)) {
-			return alCons(nil, "unclosed '(' or dangling quote")
-		} else {
-			return alCons(true, reverse(alHead(stk)))
-		}
-	} else {
-		cc := alAt(s, i)
-		if (cc > 41) {
-			end := bytesScanAtom(s, alWrap((i + 1)))
-			val, symtab2 := xavParseAtomSlice(s, i, end, symtab)
-			q := alHead(qstk)
-			if (q == 0) {
-				return xavParseLoop(s, end, n, alCons(alCons(val, alHead(stk)), alTail(stk)), qstk, symtab2)
-			} else {
-				return xavParseLoop(
-					s,
-					end,
-					n,
-					alCons(alCons(xavWrapQuotes(val, q), alHead(stk)), alTail(stk)),
-					alCons(0, alTail(qstk)),
-					symtab2,
-				)
-			}
-		} else if (cc == 40) {
-			return xavParseLoop(s, alWrap((i + 1)), n, alCons(nil, stk), alCons(0, qstk), symtab)
-		} else if (cc == 41) {
-			if (alTail(stk) == nil) {
-				return alCons(nil, "unexpected ')'")
-			} else if (alHead(qstk) > 0) {
-				return alCons(nil, "dangling quote before ')'")
-			} else {
-				closed := reverse(alHead(stk))
-				pstk := alTail(stk)
-				pqstk := alTail(qstk)
-				pq := alHead(pqstk)
-				if (pq == 0) {
-					return xavParseLoop(
-						s,
-						alWrap((i + 1)),
-						n,
-						alCons(alCons(closed, alHead(pstk)), alTail(pstk)),
-						pqstk,
-						symtab,
-					)
-				} else {
-					return xavParseLoop(
-						s,
-						alWrap((i + 1)),
-						n,
-						alCons(alCons(xavWrapQuotes(closed, pq), alHead(pstk)), alTail(pstk)),
-						alCons(0, alTail(pqstk)),
-						symtab,
-					)
-				}
-			}
-		} else if (cc == 34) {
-			sres := xavScanStrFast(s, alWrap((i + 1)), n)
-			if (alHead(sres) == nil) {
-				return sres
-			} else {
-				pair := alTail(sres)
-				nidx := alHead(pair)
-				sv := alTail(pair)
-				q := alHead(qstk)
-				if (q == 0) {
-					return xavParseLoop(s, nidx, n, alCons(alCons(sv, alHead(stk)), alTail(stk)), qstk, symtab)
-				} else {
-					return xavParseLoop(
-						s,
-						nidx,
-						n,
-						alCons(alCons(xavWrapQuotes(sv, q), alHead(stk)), alTail(stk)),
-						alCons(0, alTail(qstk)),
-						symtab,
-					)
-				}
-			}
-		} else if (cc == 39) {
-			return xavParseLoop(
-				s,
-				alWrap((i + 1)),
-				n,
-				stk,
-				alCons(alWrap((alHead(qstk) + 1)), alTail(qstk)),
-				symtab,
-			)
-		} else {
-			end := bytesScanAtom(s, alWrap((i + 1)))
-			val, symtab2 := xavParseAtomSlice(s, i, end, symtab)
-			q := alHead(qstk)
-			if (q == 0) {
-				return xavParseLoop(s, end, n, alCons(alCons(val, alHead(stk)), alTail(stk)), qstk, symtab2)
-			} else {
-				return xavParseLoop(
-					s,
-					end,
-					n,
-					alCons(alCons(xavWrapQuotes(val, q), alHead(stk)), alTail(stk)),
-					alCons(0, alTail(qstk)),
-					symtab2,
-				)
-			}
-		}
-	}
-}
-
-// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
-func xavSkipShebang(s string, n int64) int64 {
-	if ((n >= 2) && (alAt(s, 0) == 35) && (alAt(s, 1) == 33)) {
-		nl := bytesFindByte(s, 2, 10)
-		if (nl < 0) {
-			return n
-		} else {
-			return alWrap((nl + 1))
-		}
-	} else {
-		return 0
-	}
-}
-
-// Parse an IR dump source string into a list of S-expression forms or an error pair.
-func xavParseSexps(src string) struct{ Head bool; Tail any } {
-	n := alLen(src)
-	return xavParseLoop(src, xavSkipShebang(src, n), n, []any{nil}, []any{0}, map[any]any{})
 }
 
 // Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics.
@@ -2073,41 +1719,6 @@ func xavIsTgSublabelP(lbl string) bool {
 	}
 }
 
-// Top-level function boundary label (keeps ONLY cur-fn's own $u, _body, _ret, and _tgN inside owning fn!)
-func xavFnStartLabelP(lbl any, curFn any) bool {
-	if (!stringp(lbl)) {
-		return nil
-	} else if ((!(curFn == nil)) &&
-		(alEqual(lbl, alCat(curFn, "$u")) ||
-			alEqual(lbl, alCat(curFn, "_body")) ||
-			alEqual(lbl, alCat(curFn, "_ret")) ||
-			alTruthy(xavStrStartsWithP(lbl, alCat(curFn, "_tg"))))) {
-		return nil
-	} else {
-		return alOr(
-			alEqual(lbl, "xa_init_program"),
-			func() any {
-				return alOr(
-					xavStrStartsWithP(lbl, "xa_init_"),
-					func() any {
-						return alOr(
-							xavStrStartsWithP(lbl, "xfn_"),
-							func() any {
-								return alOr(
-									xavStrStartsWithP(lbl, "xfn:"),
-									func() any {
-										return alOr(xavStrStartsWithP(lbl, "xlam_"), func() any { return alEqual(lbl, "_start") })
-									},
-								)
-							},
-						)
-					},
-				)
-			},
-		)
-	}
-}
-
 // Collect local label definitions in an instruction stream into a map
 func xavCollectLabelsLoop(insts []any, m XaiStrSet) XaiStrSet {
 	if (insts == nil) {
@@ -2120,298 +1731,6 @@ func xavCollectLabelsLoop(insts []any, m XaiStrSet) XaiStrSet {
 			return xavCollectLabelsLoop(alTail(insts), m)
 		}
 	}
-}
-
-// Collect ONLY valid callable function entry labels (top-level fn name + optional "$u" entry)
-// Check whether a function's instruction list defines a specific label key (e.g. its $u entry).
-func xavFnHasLblLoop(insts []any, key string) bool {
-	if (insts == nil) {
-		return nil
-	} else {
-		ins := alHead(insts)
-		if (pairp(ins) &&
-			numberp(alHead(ins)) &&
-			(alHead(ins) == 0) &&
-			pairp(alTail(ins)) &&
-			alEqual(xavLblKey(nth(1, ins)), key)) {
-			return true
-		} else {
-			return xavFnHasLblLoop(alTail(insts), key)
-		}
-	}
-}
-
-// Record every callable function entry label and its optional $u unchecked entry in a lookup map.
-func xavCollectFnEntriesLoop(fns []any, m XaiStrSet) XaiStrSet {
-	if (fns == nil) {
-		return m
-	} else {
-		ent := alHead(fns)
-		fname := alHead(ent)
-		finsts := alTail(ent)
-		m1 := alPut(m, xavLblKey(fname), true)
-		ukey := xavLblKey(alCat(fname, "$u"))
-		m2 := func() any { if alTruthy(xavFnHasLblLoop(finsts, ukey)) { return alPut(m1, ukey, true) }; return m1 }()
-		return xavCollectFnEntriesLoop(alTail(fns), m2)
-	}
-}
-
-// Split instruction stream into list of (cons fn-name fn-insts)
-func xavSplitFnsLoop(insts []any, curFn any, curAcc []any, out []any) []any {
-	if (insts == nil) {
-		out2 := func() any { if (curFn == nil) { return out }; return alCons(alCons(curFn, reverse(curAcc)), out) }()
-		return reverse(out2)
-	} else {
-		ins := alHead(insts)
-		if (pairp(ins) &&
-			numberp(alHead(ins)) &&
-			(alHead(ins) == 0) &&
-			pairp(alTail(ins)) &&
-			alTruthy(xavFnStartLabelP(nth(1, ins), curFn))) {
-			lbl := nth(1, ins)
-			out2 := func() any { if (curFn == nil) { return out }; return alCons(alCons(curFn, reverse(curAcc)), out) }()
-			return xavSplitFnsLoop(alTail(insts), lbl, []any{ins}, out2)
-		} else if (curFn == nil) {
-			if (pairp(ins) && numberp(alHead(ins)) && ((alHead(ins) == 50) || (alHead(ins) == 51))) {
-				return xavSplitFnsLoop(alTail(insts), curFn, curAcc, out)
-			} else {
-				return xavSplitFnsLoop(alTail(insts), "_anon", []any{ins}, out)
-			}
-		} else {
-			return xavSplitFnsLoop(alTail(insts), curFn, alCons(ins, curAcc), out)
-		}
-	}
-}
-
-// Partition a flat IR instruction stream into per-function (name . insts) entries.
-func xavSplitFns(insts []any) []any {
-	return xavSplitFnsLoop(insts, nil, nil, nil)
-}
-
-// Pure alias trampoline: only labels / align + single unconditional jmp to an EXTERNAL fn entry or rt_*
-func xavAliasTargetLoop(insts []any, localLbls XaiStrIntMap, fnEntries XaiStrSet, seenJmp any) any {
-	if (insts == nil) {
-		if (seenJmp == nil) {
-			return nil
-		} else {
-			k := xavLblKey(seenJmp)
-			if ((!(alHas(localLbls, k))) &&
-				(alHas(fnEntries, k) || (stringp(seenJmp) && alTruthy(xavStrStartsWithP(seenJmp, "rt_"))))) {
-				return seenJmp
-			} else {
-				return nil
-			}
-		}
-	} else {
-		ins := alHead(insts)
-		op := alHead(ins)
-		if ((op == 0) || (op == 50) || (op == 51)) {
-			return xavAliasTargetLoop(alTail(insts), localLbls, fnEntries, seenJmp)
-		} else if ((seenJmp == nil) && ((op == 7) || (op == 8))) {
-			return xavAliasTargetLoop(alTail(insts), localLbls, fnEntries, nth(1, ins))
-		} else {
-			return nil
-		}
-	}
-}
-
-// Pre-pass for H2: compute guaranteed minimum MV return count (1..4) per function
-func xavScanFnMvLoop(insts []any, localLbls XaiStrSet, prev2 any, prev1 any, minRet int64, tailCals XaiStrList, dead bool) struct{ Head int64; Tail XaiStrList } {
-	if (insts == nil) {
-		return alCons(minRet, tailCals)
-	} else {
-		ins := alHead(insts)
-		op := func() any { if (pairp(ins) && numberp(alHead(ins))) { return alHead(ins) }; return -1 }()
-		if (op == 0) {
-			return xavScanFnMvLoop(alTail(insts), localLbls, nil, nil, minRet, tailCals, nil)
-		} else if alTruthy(dead) {
-			return xavScanFnMvLoop(alTail(insts), localLbls, nil, nil, minRet, tailCals, true)
-		} else if ((op == 9) && pairp(alTail(ins)) && alTruthy(xavTrapLabelP(nth(1, ins)))) {
-			return xavScanFnMvLoop(alTail(insts), localLbls, nil, nil, minRet, tailCals, true)
-		} else if (op == 21) {
-			isMv := ((!(prev1 == nil)) &&
-				pairp(prev1) &&
-				(alHead(prev1) == 71) &&
-				(xavListLen(prev1) == 3) &&
-				alEqual(nth(1, prev1), 216) &&
-				alEqual(nth(2, prev1), 9) &&
-				(!(prev2 == nil)) &&
-				pairp(prev2) &&
-				(alHead(prev2) == 4) &&
-				(xavListLen(prev2) == 3) &&
-				alEqual(nth(1, prev2), 9) &&
-				numberp(nth(2, prev2)) &&
-				(nth(2, prev2) >= 2))
-			rv := func() any {
-				if alTruthy(isMv) {
-					nv := nth(2, prev2)
-					if (nv > 4) {
-						return 4
-					} else {
-						return nv
-					}
-				} else {
-					return 1
-				}
-			}()
-			mr2 := func() any { if (rv < minRet) { return rv }; return minRet }()
-			return xavScanFnMvLoop(alTail(insts), localLbls, nil, nil, mr2, tailCals, true)
-		} else if ((op == 7) || (op == 8)) {
-			tgt := func() any { if pairp(alTail(ins)) { return nth(1, ins) }; return nil }()
-			k := func() any { if (tgt == nil) { return "" }; return xavLblKey(tgt) }()
-			if ((tgt == nil) || alHas(localLbls, k) || alTruthy(xavTrapLabelP(tgt))) {
-				return xavScanFnMvLoop(alTail(insts), localLbls, nil, nil, minRet, tailCals, true)
-			} else if (stringp(tgt) && alTruthy(xavStrStartsWithP(tgt, "rt_"))) {
-				return xavScanFnMvLoop(alTail(insts), localLbls, nil, nil, 1, tailCals, true)
-			} else {
-				return xavScanFnMvLoop(
-					alTail(insts),
-					localLbls,
-					nil,
-					nil,
-					minRet,
-					alCons(xavNormCalleeFn(tgt), tailCals),
-					true,
-				)
-			}
-		} else if (op == 60) {
-			isJtbl := alAnd(
-				(!(prev1 == nil)),
-				func() any {
-					return alAnd(
-						pairp(prev1),
-						func() any {
-							return alAnd(
-								(alHead(prev1) == 44),
-								func() any {
-									return alAnd(
-										(xavListLen(prev1) == 4),
-										func() any {
-											return alAnd(
-												alEqual(nth(1, prev1), nth(1, ins)),
-												func() any {
-													return alAnd(
-														(!(prev2 == nil)),
-														func() any {
-															return alAnd(
-																pairp(prev2),
-																func() any {
-																	return alAnd(
-																		(alHead(prev2) == 15),
-																		func() any {
-																			return alAnd(
-																				(xavListLen(prev2) == 3),
-																				func() any {
-																					return alAnd(
-																						alEqual(nth(1, prev2), nth(2, prev1)),
-																						func() any {
-																							return alAnd(stringp(nth(2, prev2)), func() any { return xavStrContainsP(nth(2, prev2), ".Lctbl_") })
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-			return xavScanFnMvLoop(
-				alTail(insts),
-				localLbls,
-				nil,
-				nil,
-				func() any { if alTruthy(isJtbl) { return minRet }; return 1 }(),
-				tailCals,
-				true,
-			)
-		} else {
-			return xavScanFnMvLoop(alTail(insts), localLbls, prev1, ins, minRet, tailCals, nil)
-		}
-	}
-}
-
-// Seed per-function minimum MV return counts and tail-call edges for the H2 MV fixed-point pass.
-func xavSeedMvInfoLoop(fns []any, info map[string]struct{ Head int64; Tail XaiStrList }, cur XaiStrIntMap, names XaiStrList) []any {
-	if (fns == nil) {
-		return []any{info, cur, reverse(names)}
-	} else {
-		ent := alHead(fns)
-		fname := alHead(ent)
-		finsts := alTail(ent)
-		loc := xavCollectLabelsLoop(finsts, map[any]any{})
-		res := xavScanFnMvLoop(finsts, loc, nil, nil, 5, nil, nil)
-		mr := alHead(res)
-		tcs := alTail(res)
-		initV := func() any { if (mr == 5) { return func() any { if (tcs == nil) { return 1 }; return 4 }() }; return mr }()
-		return xavSeedMvInfoLoop(
-			alTail(fns),
-			alPut(info, fname, res),
-			alPut(cur, fname, initV),
-			alCons(fname, names),
-		)
-	}
-}
-
-// Lower a function's guaranteed MV return count by the minimum across all of its tail callees.
-func xavMinTailMvLoop(tcs XaiStrList, cur XaiStrIntMap, acc int64) int64 {
-	if (tcs == nil) {
-		return acc
-	} else {
-		tv := alMapGetOr(cur, alHead(tcs), 1)
-		acc2 := func() any { if (tv < acc) { return tv }; return acc }()
-		return xavMinTailMvLoop(alTail(tcs), cur, acc2)
-	}
-}
-
-// Run one relaxation pass propagating minimum MV return counts across interprocedural tail calls.
-func xavMvFixptPass(names XaiStrList, info map[string]struct{ Head int64; Tail XaiStrList }, cur XaiStrIntMap, changed bool) (XaiStrIntMap, bool) {
-	if (names == nil) {
-		return cur, changed
-	} else {
-		fn := alHead(names)
-		v0 := alGet(cur, fn)
-		tcs := alTail(alGet(info, fn))
-		v1 := xavMinTailMvLoop(tcs, cur, v0)
-		if (v1 < v0) {
-			return xavMvFixptPass(alTail(names), info, alPut(cur, fn, v1), true)
-		} else {
-			return xavMvFixptPass(alTail(names), info, cur, changed)
-		}
-	}
-}
-
-// Iterate MV return-count relaxation until fixed point or iteration cap.
-func xavMvFixptLoop(names XaiStrList, info map[string]struct{ Head int64; Tail XaiStrList }, cur XaiStrIntMap, iters int64) XaiStrIntMap {
-	if (iters <= 0) {
-		return cur
-	} else {
-		cur2, ch := xavMvFixptPass(names, info, cur, nil)
-		if (ch == nil) {
-			return cur2
-		} else {
-			return xavMvFixptLoop(names, info, cur2, alWrap((iters - 1)))
-		}
-	}
-}
-
-// Compute each function's statically guaranteed minimum MV return count (1..4) for Analysis 5.
-func xavComputeFnMvMin(allFns []any) XaiStrIntMap {
-	seeded := xavSeedMvInfoLoop(allFns, map[any]any{}, map[any]any{}, nil)
-	info := nth(0, seeded)
-	cur0 := nth(1, seeded)
-	names := nth(2, seeded)
-	return xavMvFixptLoop(names, info, cur0, 12)
 }
 
 // Index function instructions into map (idx -> ins), lbl-to-idx map, local-lbls list, block-starts set
@@ -2611,16 +1930,6 @@ func xavBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist
 	}
 }
 
-// Pack the 9 components of the unified CFG abstract state into a fixed-layout list.
-func xavMkSt(rsp int64, nslots int64, flags int64, r12c int64, r12b int64, vk int64, rslots XaiRslotsMap, gcl int64, xcl int64, nfx int64) []any {
-	return []any{rsp, nslots, flags, r12c, r12b, vk, rslots, gcl, xcl, nfx}
-}
-
-// Initial reg-vkind: all 16 GPRs start tagged (1 = 0b01 -> 0x55555555 = 1431655765)
-func xavEntryState() []any {
-	return xavMkSt(0, 0, 0, 4096, 0, 1431655765, map[any]any{}, 0, 0, 0)
-}
-
 // Test whether a bit is set in the abstract state's frame/provenance flags word.
 func xavFlagP(flags int64, bit int64) bool {
 	return (!((flags & bit) == 0))
@@ -2684,64 +1993,6 @@ func xavVkJoin(v1 int64, v2 int64) int64 {
 	right := (rightHiWins | (rightLoWins & (1431655765 ^ hiDiff)))
 	lanes := (right | alWrap(alShl(right, 1)))
 	return (v1 ^ (lanes & diff))
-}
-
-// Test exact equality of two CFG abstract states to detect worklist fixed-point convergence.
-func xavStateEqP(s1 []any, s2 []any) bool {
-	return ((nth(0, s1) == nth(0, s2)) &&
-		(nth(1, s1) == nth(1, s2)) &&
-		(nth(2, s1) == nth(2, s2)) &&
-		(nth(3, s1) == nth(3, s2)) &&
-		(nth(4, s1) == nth(4, s2)) &&
-		(nth(5, s1) == nth(5, s2)) &&
-		(nth(7, s1) == nth(7, s2)) &&
-		(nth(8, s1) == nth(8, s2)) &&
-		(nth(9, s1) == nth(9, s2)) &&
-		alEqual(nth(6, s1), nth(6, s2)))
-}
-
-// Merge two abstract states at a CFG join point.
-// Structural frame bits (0..5, 9 = 575) MUST match EXACTLY across incoming edges; counted frames merge to the smaller
-// running GC slot count (xa-gcd-run stores counts per path), while a noalloc (0) count must match exactly.
-// Returns (values ok-p merged-or-err)
-func xavStateMerge(old []any, new_2 []any, fnName string, blk int64) any {
-	rsp1 := nth(0, old)
-	rsp2 := nth(0, new_2)
-	ns1 := nth(1, old)
-	ns2 := nth(1, new_2)
-	fl1 := nth(2, old)
-	fl2 := nth(2, new_2)
-	if (!(rsp1 == rsp2)) {
-		return alValues(nil, alCat(fnName, " blk#", alStr(blk), ": stack depth mismatch at merge (", alStr(rsp1), " vs ", alStr(rsp2), ")"))
-	} else if (!((fl1 & 575) == (fl2 & 575))) {
-		return alValues(nil, alCat(fnName, " blk#", alStr(blk), ": frame structural state mismatch at merge (", alStr((fl1 & 575)), " vs ", alStr((fl2 & 575)), ")"))
-	} else if (alTruthy(xavFlagP(fl1, 1)) && (!(ns1 == ns2)) && ((ns1 < 3) || (ns2 < 3))) {
-		return alValues(nil, alCat(fnName, " blk#", alStr(blk), ": frame nslots mismatch at merge (", alStr(ns1), " vs ", alStr(ns2), ")"))
-	} else {
-		structFl := (fl1 & 575)
-		dirtyFl := ((fl1 | fl2) & 448)
-		andFl := ((fl1 & fl2) & 7168)
-		mfl := ((structFl | (dirtyFl | andFl)) | alWrap(alShl(func() any { if (xavHi(fl1) > xavHi(fl2)) { return xavHi(fl1) }; return xavHi(fl2) }(), 16)))
-		mr12c := (nth(3, old) & nth(3, new_2))
-		mr12b := (nth(4, old) & nth(4, new_2))
-		mvk := xavVkJoin(nth(5, old), nth(5, new_2))
-		mrslots := xavRslotsMerge(nth(6, old), nth(6, new_2))
-		mgcl := (nth(7, old) | nth(7, new_2))
-		mxcl := (nth(8, old) | nth(8, new_2))
-		mnfx := (nth(9, old) | nth(9, new_2))
-		return alValues(true, xavMkSt(
-			rsp1,
-			func() any { if (ns2 < ns1) { return ns2 }; return ns1 }(),
-			mfl,
-			mr12c,
-			mr12b,
-			mvk,
-			mrslots,
-			mgcl,
-			mxcl,
-			mnfx,
-		))
-	}
 }
 
 // Return (values gpr-reads gpr-writes xmm-reads xmm-writes) bitmasks for instruction
@@ -2919,19 +2170,6 @@ func xavTaintGcLoop(slot int64, endSlot int64, rslots XaiRslotsMap) XaiRslotsMap
 	}
 }
 
-// Clamp a stack write byte span to the GC-root window and taint every overlapped 8-byte GC slot.
-func xavTaintGcRange(lo int64, hi int64, gcLo int64, rslots XaiRslotsMap) XaiRslotsMap {
-	alo := func() any { if (lo > gcLo) { return lo }; return gcLo }()
-	ahi := func() any { if (hi < -32) { return hi }; return -32 }()
-	if (alo >= ahi) {
-		return rslots
-	} else {
-		s0 := xavAlignDown8(alo)
-		s1 := xavAlignDown8(alWrap((ahi - 1)))
-		return xavTaintGcLoop(s0, s1, rslots)
-	}
-}
-
 // Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
 // while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable.
 func xavTaintStoreLoop(slot int64, endSlot int64, lo int64, hi int64, rslots XaiRslotsMap) XaiRslotsMap {
@@ -2948,7 +2186,7 @@ func xavTaintStoreLoop(slot int64, endSlot int64, lo int64, hi int64, rslots Xai
 	}
 }
 
-// Clamp a legacy stack store span [lo, hi) to [min(gc-lo, -408), -32) and apply coverage-aware raw tainting.
+// Clamp a stack store span [lo, hi) to [min(gc-lo, -408), -32) and apply coverage-aware raw tainting.
 func xavTaintStoreRange(lo int64, hi int64, gcLo int64, rslots XaiRslotsMap) XaiRslotsMap {
 	minlo := func() any { if (gcLo < -408) { return gcLo }; return -408 }()
 	alo := func() any { if (lo > minlo) { return lo }; return minlo }()
@@ -2975,34 +2213,6 @@ func xavUninitRangeLoop(off any, end any, rslots any, keepRaw any) any {
 	}
 }
 
-// Running GC slot counts (xa-gcd-run in the compiler): the slots of rbp-offset range [lo, hi) that lie below the
-// active GC window and no deeper than -408 (slot 49, the deepest running-count slot) become 'uninit: freshly reserved
-// by sub rsp, or left unscanned (possibly stale) across a GC-capable call. A later count store that brings such a
-// slot into the window before it is rewritten is rejected (see xav-count-store).
-func xavUninitBelowWindow(lo any, hi any, nslots any, rslots any, keepRaw any) any {
-	top := func() any { if (nslots > 3) { return alWrap((-8 * alWrap((nslots + 1)))) }; return -32 }()
-	h := func() any { if (hi < top) { return hi }; return top }()
-	l := func() any { if (lo > -408) { return lo }; return -408 }()
-	if (l >= h) {
-		return rslots
-	} else {
-		return xavUninitRangeLoop(xavAlignDown8(alWrap((h - 1))), (alWrap((l + 7)) & -8), rslots, keepRaw)
-	}
-}
-
-// True when the rbp-offset byte range [lo, lo+w) overlaps a frame slot (at or below -40) marked 'uninit: never
-// written since reserved, or left unscanned across a GC-capable call (see xav-uninit-below-window).
-func xavUninitReadP(rslots any, lo any, w any) any {
-	s := xavAlignDown8(lo)
-	if (s >= alWrap((lo + w))) {
-		return nil
-	} else if ((s <= -40) && alEq(alGet(rslots, s), alSym("uninit"))) {
-		return true
-	} else {
-		return xavUninitReadP(rslots, alWrap((s + 8)), alWrap((w - alWrap((alWrap((s + 8)) - lo)))))
-	}
-}
-
 // Running GC slot counts: bits 16.. of the frame flags word hold HI, the largest count any path into this point may
 // have in [rbp-8], while nslots holds the smallest (xav-state-merge keeps both).
 func xavHi(flags any) any {
@@ -3012,72 +2222,6 @@ func xavHi(flags any) any {
 // Replace HI in a frame flags word.
 func xavHiSet(flags any, h any) any {
 	return ((flags & 65535) | alWrap(alShl(h, 16)))
-}
-
-// GC-root window check at a GC call: a raw or nursery-pointer tagged slot below HI (scanned on some path), or an
-// 'uninit slot below LO (scanned on every path), holds a value the GC must not see.
-func xavRslotsBadLoop(ks any, rslots any, framed any, lo any, hi any) any {
-	if (ks == nil) {
-		return nil
-	} else if alTruthy(func() any {
-		v := alGet(rslots, alHead(ks))
-		if alEq(v, alSym("nfx")) {
-			return nil
-		} else if alEq(v, alSym("uninit")) {
-			return xavIsGcSlotP(framed, lo, alHead(ks))
-		} else {
-			return xavIsGcSlotP(framed, hi, alHead(ks))
-		}
-	}()) {
-		return true
-	} else {
-		return xavRslotsBadLoop(alTail(ks), rslots, framed, lo, hi)
-	}
-}
-
-// True when a GC call would scan a bad slot (see xav-rslots-bad-loop); HI below LO counts as LO.
-func xavRslotsBadP(rslots any, framed any, lo any, hi any) any {
-	h := func() any { if (hi > lo) { return hi }; return lo }()
-	if ((!alTruthy(framed)) || (h <= 3) || (alLen(rslots) == 0)) {
-		return nil
-	} else {
-		return xavRslotsBadLoop(mapKeys(rslots), rslots, framed, lo, h)
-	}
-}
-
-// Running GC slot count store (142 rbp -8 c) emitted by xa-gcd-run: only inside a counted frame after its prologue,
-// never below the saved callee roots, within the reserved frame, and every slot it brings into the GC window must
-// already hold a GC-safe value (written or nil-filled since it was last left unscanned).
-func xavCountStore(ins any, st any, fnName any, idx any) any {
-	c := nth(3, ins)
-	rsp := nth(0, st)
-	nslots := nth(1, st)
-	flags := nth(2, st)
-	framed := xavFlagP(flags, 1)
-	if (!(alTruthy(framed) && alTruthy(xavFlagP(flags, 2)) && (nslots >= 3))) {
-		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": GC slot count store outside a counted frame body"))
-	} else if (c < 3) {
-		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": GC slot count ", alStr(c), " below the saved callee roots"))
-	} else if (c > 50) {
-		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": GC slot count ", alStr(c), " above the running-count limit 50"))
-	} else if (rsp > alWrap((-8 * alWrap((c + 2))))) {
-		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": GC slot count ", alStr(c), " exceeds allocated stack rsp_delta=", alStr(rsp)))
-	} else if alTruthy(xavRslotsHasGcP(nth(6, st), framed, c)) {
-		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": GC slot count ", alStr(c), " covers a raw/uninit slot"))
-	} else {
-		return alValues(true, xavMkSt(
-			rsp,
-			c,
-			xavHiSet(flags, c),
-			nth(3, st),
-			nth(4, st),
-			nth(5, st),
-			nth(6, st),
-			nth(7, st),
-			nth(8, st),
-			nth(9, st),
-		), nil)
-	}
 }
 
 // Classify memory access via [base+disp] or SIB, returning (values mkind base disp width):
@@ -3155,259 +2299,6 @@ func xavMemAccessInfo(ins any) any {
 		return alValues(7, nth(1, ins), 0, 8)
 	default:
 		return alValues(0, 0, 0, 0)
-	}
-}
-
-// Check callee-saved (rbp/rbx/r14/r15) / r12 / r13 write rules and update dirty flags + r12 tracking
-// Returns (values ok-p new-flags new-r12c new-r12b err-msg)
-func xavCheckRegWrites(ins any, wmask any, rsp any, framed any, rbpSaved any, flags any, r12c any, r12b any, fnName any, idx any) (any, any, any, any, any) {
-	op := alHead(ins)
-	if (!((wmask & 8192) == 0)) {
-		return nil, flags, r12c, r12b, alCat(fnName, "@", alStr(idx), ": forbidden write to nursery limit reg r13")
-	} else {
-		w12 := (!((wmask & 4096) == 0))
-		r12Ok := func() any {
-			if (!alTruthy(w12)) {
-				return true
-			} else {
-				return (((op == 11) && (nth(1, ins) == 12) && (nth(2, ins) > 0) && ((nth(2, ins) & 7) == 0)) ||
-					((op == 14) &&
-						(nth(1, ins) == 12) &&
-						(nth(2, ins) == 12) &&
-						(nth(3, ins) > 0) &&
-						((nth(3, ins) & 7) == 0)) ||
-					((op == 1) && (nth(1, ins) == 12) && (!((r12b & xavBit(nth(2, ins))) == 0))))
-			}
-		}()
-		if (!alTruthy(r12Ok)) {
-			return nil, flags, r12c, r12b, alCat(fnName, "@", alStr(idx), ": unauthorized write to nursery pointer r12")
-		} else {
-			wRbp := (!((wmask & 32) == 0))
-			rbpOk := func() any {
-				if (!alTruthy(wRbp)) {
-					return true
-				} else {
-					return alOr(
-						alAnd(
-							(op == 1),
-							func() any {
-								return alAnd(
-									(nth(1, ins) == 5),
-									func() any {
-										return alAnd(
-											(nth(2, ins) == 4),
-											func() any {
-												return alAnd(
-													(!alTruthy(framed)),
-													func() any {
-														return alAnd((rsp == -8), func() any { return rbpSaved })
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						),
-						func() any {
-							return alAnd(
-								(op == 19),
-								func() any {
-									return alAnd(
-										(nth(1, ins) == 5),
-										func() any {
-											return alAnd(rbpSaved, func() any { return (rsp == -8) })
-										},
-									)
-								},
-							)
-						},
-					)
-				}
-			}()
-			if (!alTruthy(rbpOk)) {
-				return nil, flags, r12c, r12b, alCat(fnName, "@", alStr(idx), ": unauthorized write to callee-saved frame pointer rbp")
-			} else {
-				wCs := (wmask & 49160)
-				if ((!alTruthy(framed)) && (!(wCs == 0))) {
-					return nil, flags, r12c, r12b, alCat(fnName, "@", alStr(idx), ": unframed path clobbers callee-saved reg ", xavRegName(xavFirstBitLoop(wCs, 0)))
-				} else {
-					isRestRbx := alAnd(
-						(op == 2),
-						func() any {
-							return alAnd(
-								(nth(1, ins) == 3),
-								func() any {
-									return alAnd(
-										(nth(2, ins) == 5),
-										func() any {
-											return alAnd((nth(3, ins) == -16), func() any { return xavFlagP(flags, 8) })
-										},
-									)
-								},
-							)
-						},
-					)
-					isRestR14 := alAnd(
-						(op == 2),
-						func() any {
-							return alAnd(
-								(nth(1, ins) == 14),
-								func() any {
-									return alAnd(
-										(nth(2, ins) == 5),
-										func() any {
-											return alAnd((nth(3, ins) == -24), func() any { return xavFlagP(flags, 16) })
-										},
-									)
-								},
-							)
-						},
-					)
-					isRestR15 := alAnd(
-						(op == 2),
-						func() any {
-							return alAnd(
-								(nth(1, ins) == 15),
-								func() any {
-									return alAnd(
-										(nth(2, ins) == 5),
-										func() any {
-											return alAnd((nth(3, ins) == -32), func() any { return xavFlagP(flags, 32) })
-										},
-									)
-								},
-							)
-						},
-					)
-					f1 := func() any {
-						if alTruthy(isRestRbx) {
-							return xavFlagClr(flags, 64)
-						} else if (!((wmask & 8) == 0)) {
-							return xavFlagSet(flags, 64)
-						} else {
-							return flags
-						}
-					}()
-					f2 := func() any {
-						if alTruthy(isRestR14) {
-							return xavFlagClr(f1, 128)
-						} else if (!((wmask & 16384) == 0)) {
-							return xavFlagSet(f1, 128)
-						} else {
-							return f1
-						}
-					}()
-					f3 := func() any {
-						if alTruthy(isRestR15) {
-							return xavFlagClr(f2, 256)
-						} else if (!((wmask & 32768) == 0)) {
-							return xavFlagSet(f2, 256)
-						} else {
-							return f2
-						}
-					}()
-					f4a := func() any {
-						if (((op == 4) && (nth(1, ins) == 10) && alEqual(nth(2, ins), 1)) ||
-							((op == 70) && (nth(1, ins) == 10) && (nth(2, ins) == 216))) {
-							return xavFlagSet(f3, 1024)
-						} else if (!((wmask & 1024) == 0)) {
-							return xavFlagClr(f3, 1024)
-						} else {
-							return f3
-						}
-					}()
-					f4b := func() any {
-						if ((op == 1) &&
-							(nth(1, ins) == 10) &&
-							((nth(2, ins) == 12) || ((nth(2, ins) == 0) && alTruthy(xavFlagP(f4a, 4096))))) {
-							return xavFlagSet(f4a, 2048)
-						} else if (!((wmask & 1024) == 0)) {
-							return xavFlagClr(f4a, 2048)
-						} else {
-							return f4a
-						}
-					}()
-					f4 := func() any { if (!((wmask & 1) == 0)) { return xavFlagClr(f4b, 4096) }; return f4b }()
-					notw := ((wmask ^ 65535) & 65535)
-					c1 := func() any {
-						if alTruthy(w12) {
-							return 4096
-						} else {
-							c0 := ((r12c & notw) | 4096)
-							if ((op == 1) && (nth(2, ins) == 12)) {
-								return (c0 | xavBit(nth(1, ins)))
-							} else {
-								return c0
-							}
-						}
-					}()
-					b1 := func() any {
-						if alTruthy(w12) {
-							return 0
-						} else {
-							b0 := (r12b & notw)
-							if ((op == 14) && (nth(2, ins) == 12) && (nth(3, ins) > 0) && ((nth(3, ins) & 7) == 0)) {
-								return (b0 | xavBit(nth(1, ins)))
-							} else if ((op == 11) &&
-								(nth(2, ins) > 0) &&
-								((nth(2, ins) & 7) == 0) &&
-								((!((r12c & xavBit(nth(1, ins))) == 0)) || (!((r12b & xavBit(nth(1, ins))) == 0)))) {
-								return (b0 | xavBit(nth(1, ins)))
-							} else {
-								return b0
-							}
-						}
-					}()
-					return true, f4, c1, b1, nil
-				}
-			}
-		}
-	}
-}
-
-// Downgrade any 'alloc stack markers to plain raw (t) across GC-capable calls (GC may move nursery!)
-func xavRslotsClearAllocLoop(ks XaiIntList, src XaiRslotsMap, dst XaiRslotsMap) XaiRslotsMap {
-	if (ks == nil) {
-		return dst
-	} else {
-		k := alHead(ks)
-		return xavRslotsClearAllocLoop(
-			alTail(ks),
-			src,
-			func() any { if alEq(alGet(src, k), alSym("alloc")) { return alPut(dst, k, true) }; return dst }(),
-		)
-	}
-}
-
-// Invalidate nursery-pointer 'alloc stack slot markers across GC-capable calls.
-func xavRslotsClearAlloc(rslots XaiRslotsMap) XaiRslotsMap {
-	if (alLen(rslots) == 0) {
-		return rslots
-	} else {
-		return xavRslotsClearAllocLoop(mapKeys(rslots), rslots, rslots)
-	}
-}
-
-// Check whether rslots contains any raw/uninit tainted offset inside GC-root window [-8*(nslots+1), -40]
-// ('nfx marks known non-fixnum tagged values like nil/ptrs, which are valid GC roots!)
-func xavRslotsHasGcLoop(ks XaiIntList, rslots XaiRslotsMap, framed bool, nslots int64) bool {
-	if (ks == nil) {
-		return nil
-	} else if ((!(alEq(alGet(rslots, alHead(ks)), alSym("nfx")))) &&
-		alTruthy(xavIsGcSlotP(framed, nslots, alHead(ks)))) {
-		return true
-	} else {
-		return xavRslotsHasGcLoop(alTail(ks), rslots, framed, nslots)
-	}
-}
-
-// Return true if any tainted raw/uninit slot currently lies within the active GC-root window.
-func xavRslotsHasGcP(rslots XaiRslotsMap, framed bool, nslots int64) bool {
-	if ((!alTruthy(framed)) || (nslots <= 3) || (alLen(rslots) == 0)) {
-		return nil
-	} else {
-		return xavRslotsHasGcLoop(mapKeys(rslots), rslots, framed, nslots)
 	}
 }
 
@@ -4027,504 +2918,6 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 	}
 }
 
-// Detect mv-let guarded cmovge: r10-mv-cnt set AND exact (10 10 K) immediately before (76 "ge" dst src)
-func xavIsMvGuardedCmovP(prevIns any, ins []any, flags int64) bool {
-	return alAnd(
-		xavFlagP(flags, 1024),
-		func() any {
-			return alAnd(
-				(!(prevIns == nil)),
-				func() any {
-					return alAnd(
-						(alHead(prevIns) == 10),
-						func() any {
-							return alAnd(
-								(nth(1, prevIns) == 10),
-								func() any {
-									return alAnd(
-										(alHead(ins) == 76),
-										func() any {
-											return alAnd(
-												alEqual(nth(1, ins), "ge"),
-												func() any {
-													return func() any {
-														k := nth(2, prevIns)
-														src := nth(3, ins)
-														return (((k == 2) && (src == 2)) || ((k == 3) && (src == 1)) || ((k == 4) && (src == 8)))
-													}()
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
-}
-
-// Step a single instruction on abstract state st.
-// Returns (values ok-p next-st err-msg)
-func xavStepInst(ins []any, prevIns any, prevVk int64, prevNfx int64, st []any, fnName string, idx int64, isJtblLast bool, l2b XaiStrIntMap, rtTbls []any, fnMvMin XaiStrIntMap, codeLbls XaiStrSet) any {
-	op := alHead(ins)
-	rsp := nth(0, st)
-	nslots := nth(1, st)
-	flags := nth(2, st)
-	r12c := nth(3, st)
-	r12b := nth(4, st)
-	vk := nth(5, st)
-	rslots := nth(6, st)
-	gcl := nth(7, st)
-	xcl := nth(8, st)
-	nfx := nth(9, st)
-	framed := xavFlagP(flags, 1)
-	proDone := xavFlagP(flags, 2)
-	rbpSaved := xavFlagP(flags, 4)
-	strictNoalloc := nth(0, rtTbls)
-	rmask, wmask, xrmask, xwmask := xavInstRwMasks(ins)
-	effRmask := func() any { if alTruthy(xavIsMvGuardedCmovP(prevIns, ins, flags)) { return xavBit(nth(2, ins)) }; return rmask }()
-	badGpr := (gcl & effRmask)
-	badXmm := (xcl & xrmask)
-	if (!(badGpr == 0)) {
-		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": read of caller-saved GPR ", xavRegName(xavFirstBitLoop(badGpr, 0)), " clobbered by prior call"))
-	} else if (!(badXmm == 0)) {
-		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": read of caller-saved xmm", alStr(xavFirstBitLoop(badXmm, 0)), " clobbered by prior call"))
-	} else if ((op == 142) && alEq(nth(1, ins), 5) && alEq(nth(2, ins), -8)) {
-		return xavCountStore(ins, st, fnName, idx)
-	} else {
-		mkind, base, disp, width := xavMemAccessInfo(ins)
-		isWr := ((mkind == 3) || (mkind == 4) || (mkind == 5))
-		isFlt := (mkind == 5)
-		isSibWr := (mkind == 7)
-		isBd := ((mkind >= 1) && (mkind <= 5))
-		rbpOff := func() any { if (base == 5) { return disp }; return alWrap((alWrap((rsp + 8)) + disp)) }()
-		rbpEnd := alWrap((rbpOff + width))
-		gcLo := alWrap((-8 * alWrap((nslots + 1))))
-		nhi := func() any { if (xavHi(flags) > nslots) { return xavHi(flags) }; return nslots }()
-		gcHi := alWrap((-8 * alWrap((nhi + 1))))
-		if (alTruthy(isSibWr) && ((base == 5) || (base == 4))) {
-			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": forbidden SIB store with stack/frame pointer base ", xavRegName(base)))
-		} else if (alTruthy(isBd) && (!alTruthy(framed)) && (base == 4) && (disp < 0)) {
-			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": unframed stack access [rsp+", alStr(disp), "] below rsp"))
-		} else if (alTruthy(isBd) &&
-			(!alTruthy(framed)) &&
-			alTruthy(isWr) &&
-			(base == 4) &&
-			alTruthy(func() any { if alTruthy(rbpSaved) { return (alWrap((alWrap((rsp + disp)) + width)) > -8) }; return (alWrap((alWrap((rsp + disp)) + width)) > 0) }())) {
-			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": unframed write [rsp+", alStr(disp), "] overlaps saved rbp or caller return address/frame"))
-		} else if (alTruthy(isBd) && (!alTruthy(framed)) && alTruthy(isWr) && (base == 5)) {
-			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": unframed write through caller frame pointer [rbp+", alStr(disp), "]"))
-		} else if (alTruthy(isBd) &&
-			alTruthy(framed) &&
-			((base == 5) || (base == 4)) &&
-			(rbpOff < alWrap((rsp + 8)))) {
-			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": frame/stack access [", xavRegName(base), "+", alStr(disp), "] (rbp", alStr(rbpOff), ") below current rsp (min ", alStr(alWrap((rsp + 8))), ")"))
-		} else if (alTruthy(isBd) &&
-			alTruthy(framed) &&
-			alTruthy(isWr) &&
-			((base == 5) || (base == 4)) &&
-			(rbpEnd > -32)) {
-			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": write [", xavRegName(base), "+", alStr(disp), "] (width=", alStr(width), ", rbp", alStr(rbpOff), "..", alStr(rbpEnd), ") overlaps protected frame slot [rbp-32..+inf)"))
-		} else if (alTruthy(isBd) &&
-			alTruthy(framed) &&
-			alTruthy(isFlt) &&
-			((base == 5) || (base == 4)) &&
-			(nhi > 3) &&
-			(rbpOff < -32) &&
-			(rbpEnd > gcHi)) {
-			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": unboxed float/SIMD write [", xavRegName(base), "+", alStr(disp), "] (width=", alStr(width), ") overlaps GC-root slots"))
-		} else if (alTruthy(framed) &&
-			(op == 14) &&
-			(nth(2, ins) == 5) &&
-			(nth(3, ins) <= -40) &&
-			(nth(3, ins) < gcLo)) {
-			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": address of frame slot [rbp", alStr(nth(3, ins)), "] escapes outside the counted GC window (nslots=", alStr(nslots), ")"))
-		} else if (alTruthy(framed) &&
-			((mkind == 1) || (mkind == 2)) &&
-			((base == 5) || (base == 4)) &&
-			alTruthy(xavUninitReadP(rslots, rbpOff, width))) {
-			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": read [", xavRegName(base), "+", alStr(disp), "] of a frame slot never written or left unscanned across a GC call"))
-		} else {
-			wOk, flW, r12cW, r12bW, wErr := xavCheckRegWrites(ins, wmask, rsp, framed, rbpSaved, flags, r12c, r12b, fnName, idx)
-			if (wOk == nil) {
-				return alValues(nil, st, wErr)
-			} else {
-				gcl1 := (gcl & ((wmask ^ 65535) & 65535))
-				xcl1 := (xcl & ((xwmask ^ 65535) & 65535))
-				if (op == 18) {
-					r := nth(1, ins)
-					nrsp := alWrap((rsp - 8))
-					poff := alWrap((nrsp + 8))
-					if ((r == 5) && (alTruthy(framed) || (!(rsp == 0)) || alTruthy(rbpSaved))) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": non-canonical push rbp (must occur unframed at rsp_delta=0)"))
-					} else if (alTruthy(framed) && (!alTruthy(proDone)) && (rsp == -8)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": framed prologue must initialize [rbp-8] nslots via push-i"))
-					} else if (alTruthy(framed) &&
-						(!alTruthy(proDone)) &&
-						(!(((r == 3) && (rsp == -16)) ||
-							((r == 14) && (rsp == -24) && alTruthy(xavFlagP(flW, 8))) ||
-							((r == 15) && (rsp == -32) && alTruthy(xavFlagP(flW, 8)) && alTruthy(xavFlagP(flW, 16)))))) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": non-canonical push inside incomplete framed prologue (rsp_delta=", alStr(rsp), ")"))
-					} else if (alTruthy(framed) && alTruthy(proDone) && (poff > -40)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": push overwrites protected frame slot [rbp-32..+inf) (poff=", alStr(poff), ")"))
-					} else {
-						nfl := func() any {
-							if ((r == 5) && (!alTruthy(framed)) && (rsp == 0) && (!alTruthy(rbpSaved))) {
-								return xavFlagSet(flW, 4)
-							} else if (alTruthy(framed) && (!alTruthy(proDone)) && (r == 3) && (rsp == -16)) {
-								return xavFlagSet(flW, 8)
-							} else if (alTruthy(framed) &&
-								(!alTruthy(proDone)) &&
-								(r == 14) &&
-								(rsp == -24) &&
-								alTruthy(xavFlagP(flW, 8))) {
-								return xavFlagSet(flW, 16)
-							} else if (alTruthy(framed) &&
-								(!alTruthy(proDone)) &&
-								(r == 15) &&
-								(rsp == -32) &&
-								alTruthy(xavFlagP(flW, 8)) &&
-								alTruthy(xavFlagP(flW, 16))) {
-								return xavFlagSet(xavFlagSet(flW, 32), 2)
-							} else {
-								return flW
-							}
-						}()
-						nrslots := func() any {
-							if (alTruthy(framed) && (poff <= -40)) {
-								rk := xavVkGet(vk, r)
-								if ((r == 10) && alTruthy(xavFlagP(flW, 2048))) {
-									return alPut(rslots, poff, alSym("alloc"))
-								} else if ((rk == 2) || (rk == 0)) {
-									return alPut(rslots, poff, true)
-								} else if alTruthy(xavNfxP(nfx, r)) {
-									return alPut(rslots, poff, alSym("nfx"))
-								} else {
-									if alHas(rslots, poff) {
-										return alDel(rslots, poff)
-									} else {
-										return rslots
-									}
-								}
-							} else {
-								return rslots
-							}
-						}()
-						return alValues(true, xavMkSt(nrsp, nslots, nfl, r12cW, r12bW, vk, nrslots, gcl1, xcl1, nfx), nil)
-					}
-				} else if (op == 20) {
-					imm := nth(1, ins)
-					nrsp := alWrap((rsp - 8))
-					poff := alWrap((nrsp + 8))
-					if (alTruthy(framed) && (!alTruthy(proDone)) && (rsp == -8)) {
-						if (imm < 0) {
-							return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": negative prologue nslots ", alStr(imm)))
-						} else {
-							nfl := func() any { if (imm == 0) { return xavFlagSet(flW, 512) }; return flW }()
-							return alValues(true, xavMkSt(nrsp, imm, xavHiSet(nfl, imm), r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), nil)
-						}
-					} else if (alTruthy(framed) && (!alTruthy(proDone))) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": non-canonical push-i inside incomplete framed prologue (rsp_delta=", alStr(rsp), ")"))
-					} else if (alTruthy(framed) && alTruthy(proDone) && (poff > -40)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": push-i overwrites protected frame slot [rbp-32..+inf) (poff=", alStr(poff), ")"))
-					} else {
-						nrslots := func() any {
-							if (alTruthy(framed) && (poff <= -40)) {
-								if alEqual(imm, 7) {
-									return alPut(rslots, poff, alSym("nfx"))
-								} else if alEqual(alMod(imm, 8), 0) {
-									if alHas(rslots, poff) {
-										return alDel(rslots, poff)
-									} else {
-										return rslots
-									}
-								} else {
-									return alPut(rslots, poff, true)
-								}
-							} else {
-								return rslots
-							}
-						}()
-						return alValues(true, xavMkSt(nrsp, nslots, flW, r12cW, r12bW, vk, nrslots, gcl1, xcl1, nfx), nil)
-					}
-				} else if (op == 19) {
-					r := nth(1, ins)
-					nrsp := alWrap((rsp + 8))
-					if (r == 4) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": forbidden pop into rsp"))
-					} else if (nrsp > 0) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": pop underflow (rsp_delta > 0)"))
-					} else if ((r == 5) && ((!alTruthy(rbpSaved)) || (!(rsp == -8)))) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": non-canonical pop rbp"))
-					} else if (alTruthy(framed) && (nrsp > -40)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": pop rises into protected frame [rbp-32..+inf)"))
-					} else if (alTruthy(rbpSaved) && (!(r == 5)) && (nrsp > -8)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": pop rises above saved rbp slot"))
-					} else {
-						poff := alWrap((rsp + 8))
-						rtag := func() any { if (alTruthy(framed) && (poff <= -40)) { return alGet(rslots, poff) }; return nil }()
-						nfl0 := func() any { if (r == 5) { return xavFlagClr(flW, 63) }; return flW }()
-						nfl := func() any { if ((r == 10) && alEq(rtag, alSym("alloc"))) { return xavFlagSet(nfl0, 2048) }; return nfl0 }()
-						popVk := func() any {
-							if alEq(rtag, alSym("nfx")) {
-								return 1
-							} else if alEq(rtag, alSym("uninit")) {
-								return 3
-							} else if (!(rtag == nil)) {
-								return 2
-							} else {
-								return 3
-							}
-						}()
-						nnfx := xavNfxPut(nfx, r, alEq(rtag, alSym("nfx")))
-						nrslots := func() any { if (alTruthy(framed) && alHas(rslots, poff)) { return alDel(rslots, poff) }; return rslots }()
-						nvk := xavVkSet(vk, r, popVk)
-						return alValues(true, xavMkSt(nrsp, nslots, nfl, r12cW, r12bW, nvk, nrslots, gcl1, xcl1, nnfx), nil)
-					}
-				} else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
-					return alValues(true, xavMkSt(rsp, nslots, xavFlagSet(flW, 1), r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), nil)
-				} else if ((op == 1) && (nth(1, ins) == 4) && (nth(2, ins) == 5)) {
-					if (!(alTruthy(framed) && alTruthy(rbpSaved))) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": illegal mov rsp, rbp (requires framed & rbp-saved)"))
-					} else {
-						nfl := xavFlagClr(flW, 59)
-						return alValues(true, xavMkSt(-8, nslots, nfl, r12cW, r12bW, vk, map[any]any{}, gcl1, xcl1, nfx), nil)
-					}
-				} else if ((op == 12) && (nth(1, ins) == 4)) {
-					k := nth(2, ins)
-					if (alTruthy(framed) && (!alTruthy(proDone))) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": sub rsp inside incomplete framed prologue (rsp_delta=", alStr(rsp), ")"))
-					} else if ((k < 0) || (!((k & 7) == 0))) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": invalid sub rsp, ", alStr(k)))
-					} else {
-						nrsp := alWrap((rsp - k))
-						nrslots0 := func() any { if (alTruthy(framed) && (nslots > 3)) { return xavTaintGcRange(alWrap((nrsp + 8)), alWrap((rsp + 8)), gcLo, rslots) }; return rslots }()
-						nrslots := func() any { if alTruthy(framed) { return xavUninitBelowWindow(alWrap((nrsp + 8)), alWrap((rsp + 8)), nslots, nrslots0, nil) }; return nrslots0 }()
-						return alValues(true, xavMkSt(nrsp, nslots, flW, r12cW, r12bW, vk, nrslots, gcl1, xcl1, nfx), nil)
-					}
-				} else if ((op == 11) && (nth(1, ins) == 4)) {
-					k := nth(2, ins)
-					nrsp := alWrap((rsp + k))
-					if ((k < 0) ||
-						(!((k & 7) == 0)) ||
-						(nrsp > 0) ||
-						(alTruthy(framed) && (nrsp > -40)) ||
-						(alTruthy(rbpSaved) && (nrsp > -8))) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": invalid add rsp, ", alStr(k)))
-					} else {
-						return alValues(true, xavMkSt(nrsp, nslots, flW, r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), nil)
-					}
-				} else if ((op == 9) || (op == 59)) {
-					tgt := func() any { if (op == 9) { return nth(1, ins) }; return nil }()
-					if ((rsp > 0) || (!((rsp & 7) == 0))) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": unaligned/positive rsp_delta=", alStr(rsp), " at call"))
-					} else if ((!(tgt == nil)) && alTruthy(xavTrapLabelP(tgt))) {
-						return alValues(true, st, nil)
-					} else if ((alTruthy(framed) || alTruthy(rbpSaved)) && (!alTruthy(proDone))) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": call inside incomplete/torn-down frame prologue"))
-					} else {
-						isF64abiTgt := alAnd((!(tgt == nil)), func() any { return xavStrEndsWithP(tgt, "$f64") })
-						isGcCall := ((!alTruthy(isF64abiTgt)) && ((tgt == nil) || (!(alHas(strictNoalloc, tgt)))))
-						if (alTruthy(isGcCall) && (!alTruthy(framed))) {
-							return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": GC-capable call ", func() any { if (tgt == nil) { return "<indirect>" }; return tgt }(), " inside unframed function"))
-						} else if (alTruthy(isGcCall) &&
-							alTruthy(framed) &&
-							(nslots > 0) &&
-							((nslots < 3) || (rsp > alWrap((-8 * alWrap((nslots + 2))))))) {
-							return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": frame nslots=", alStr(nslots), " exceeds allocated stack rsp_delta=", alStr(rsp), " at GC call ", func() any { if (tgt == nil) { return "<indirect>" }; return tgt }()))
-						} else if (alTruthy(isGcCall) &&
-							alTruthy(framed) &&
-							(nslots > 0) &&
-							alTruthy(xavRslotsBadP(rslots, framed, nslots, nhi))) {
-							return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": raw/uninit value live in GC-root slot at GC call ", func() any { if (tgt == nil) { return "<indirect>" }; return tgt }()))
-						} else if (alTruthy(isGcCall) &&
-							alTruthy(framed) &&
-							(nslots > 0) &&
-							((xavVkGet(vk, 3) == 2) || (xavVkGet(vk, 14) == 2) || (xavVkGet(vk, 15) == 2))) {
-							return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": raw unboxed value live in callee-saved GC root at GC call ", func() any { if (tgt == nil) { return "<indirect>" }; return tgt }()))
-						} else {
-							gset, gclr, xset, xclr := xavCallClobberMasks(tgt, rtTbls, fnMvMin)
-							ngcl := ((gcl1 | gset) & ((gclr ^ 65535) & 65535))
-							nxcl := ((xcl1 | xset) & ((xclr ^ 65535) & 65535))
-							nfl0 := xavFlagClr(flW, 7168)
-							nfl := func() any { if alEqual(tgt, "rt_alloc") { return xavFlagSet(nfl0, 4096) }; return nfl0 }()
-							retVk := func() any { if (alTruthy(isF64abiTgt) || alTruthy(xavRtI64UnboxP(tgt)) || alEqual(tgt, "rt_alloc")) { return 2 }; return 1 }()
-							vk1 := xavVkSet(vk, 0, retVk)
-							isUserCall := ((!alTruthy(isF64abiTgt)) &&
-								((tgt == nil) ||
-									alEqual(tgt, "rt_call_clo") ||
-									alEqual(tgt, "rt_b_apply") ||
-									(!(alTruthy(xavStrStartsWithP(tgt, "rt_"))))))
-							vk2 := func() any { if alTruthy(isUserCall) { return xavVkSet(xavVkSet(xavVkSet(vk1, 2, 1), 1, 1), 8, 1) }; return vk1 }()
-							nr12c := func() any { if alTruthy(isGcCall) { return 4096 }; return ((r12cW & 53256) | 4096) }()
-							nr12b := func() any { if alTruthy(isGcCall) { return 0 }; return (r12bW & 53256) }()
-							nrslots0 := func() any { if alTruthy(isGcCall) { return xavRslotsClearAlloc(rslots) }; return rslots }()
-							nrslots := func() any { if (alTruthy(isGcCall) && alTruthy(framed) && (nslots >= 3)) { return xavUninitBelowWindow(alWrap((rsp + 8)), -32, nslots, nrslots0, true) }; return nrslots0 }()
-							nnfx0 := (nfx & ((gset ^ 65535) & 65535))
-							nnfx := xavNfxPut(nnfx0, 0, xavRtNonfxRetP(tgt))
-							return alValues(true, xavMkSt(rsp, nslots, nfl, nr12c, nr12b, vk2, nrslots, ngcl, nxcl, nnfx), nil)
-						}
-					}
-				} else if (op == 21) {
-					if (!(rsp == 0)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": ret with non-zero rsp_delta=", alStr(rsp)))
-					} else if alTruthy(xavFlagP(flW, 4)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": ret with saved rbp not popped"))
-					} else if (!((flW & 448) == 0)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": ret with dirty callee-saved reg not restored"))
-					} else if (alTruthy(xavStrEndsWithP(fnName, "$f64")) && (!((xcl1 & 1) == 0))) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": ret from $f64 with clobbered xmm0"))
-					} else if ((!(alTruthy(xavStrEndsWithP(fnName, "$f64")))) && (!((gcl1 & 1) == 0))) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": ret with clobbered rax"))
-					} else {
-						return alValues(true, xavMkSt(rsp, nslots, flW, r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), nil)
-					}
-				} else if ((op == 7) || (op == 8)) {
-					tgt := nth(1, ins)
-					if (alHas(l2b, xavLblKey(tgt)) || alTruthy(xavTrapLabelP(tgt))) {
-						return alValues(true, xavMkSt(rsp, nslots, flW, r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), nil)
-					} else if (!(rsp == 0)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": tail jmp to ", alStr(tgt), " with non-zero rsp_delta=", alStr(rsp)))
-					} else if alTruthy(xavFlagP(flW, 4)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": tail jmp to ", alStr(tgt), " with saved rbp not popped"))
-					} else if (!((flW & 448) == 0)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": tail jmp to ", alStr(tgt), " with dirty callee-saved reg not restored"))
-					} else {
-						return alValues(true, xavMkSt(rsp, nslots, flW, r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), nil)
-					}
-				} else if (op == 60) {
-					if alTruthy(isJtblLast) {
-						return alValues(true, xavMkSt(rsp, nslots, flW, r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), nil)
-					} else if (!(rsp == 0)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": indirect tail jmp-r with non-zero rsp_delta=", alStr(rsp)))
-					} else if alTruthy(xavFlagP(flW, 4)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": indirect tail jmp-r with saved rbp not popped"))
-					} else if (!((flW & 448) == 0)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": indirect tail jmp-r with dirty callee-saved reg not restored"))
-					} else {
-						return alValues(true, xavMkSt(rsp, nslots, flW, r12cW, r12bW, vk, rslots, gcl1, xcl1, nfx), nil)
-					}
-				} else {
-					if (!((wmask & 16) == 0)) {
-						return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": unauthorized write to stack pointer rsp"))
-					} else {
-						nvk, nrslots, nnfx := xavUpdateVkind(
-	ins,
-	prevIns,
-	prevVk,
-	prevNfx,
-	rsp,
-	framed,
-	nhi,
-	vk,
-	rslots,
-	xavFlagP(flW, 2048),
-	nfx,
-	codeLbls,
-)
-						return alValues(true, xavMkSt(rsp, nslots, flW, r12cW, r12bW, nvk, nrslots, gcl1, xcl1, nnfx), nil)
-					}
-				}
-			}
-		}
-	}
-}
-
-// Execute all instructions in block b from start..end-1, collecting any catch-handler edges from lea-rip (15)
-// Returns (values ok-p out-st catch-edges err-msg)
-func xavExecBlockLoop(idx int64, end int64, imap XaiInstVec, st []any, fnName string, isJtbl bool, l2b XaiStrIntMap, rtTbls []any, fnMvMin XaiStrIntMap, codeLbls XaiStrSet, catchEdges XaiEdgeList, prevIns any, prevVk int64, prevNfx int64) (any, any, any, any) {
-	if (idx >= end) {
-		return true, st, catchEdges, nil
-	} else {
-		ins := alAt(imap, idx)
-		isLast := (idx == alWrap((end - 1)))
-		curVk := nth(5, st)
-		curNfx := nth(9, st)
-		ok, nst, err := xavStepInst(
-	ins,
-	prevIns,
-	prevVk,
-	prevNfx,
-	st,
-	fnName,
-	idx,
-	alAnd(isLast, func() any { return isJtbl }),
-	l2b,
-	rtTbls,
-	fnMvMin,
-	codeLbls,
-)
-		if (ok == nil) {
-			return nil, st, catchEdges, err
-		} else {
-			ce2 := func() any {
-				if ((alHead(ins) == 15) && alHas(l2b, xavLblKey(nth(2, ins)))) {
-					hblk := alGet(l2b, xavLblKey(nth(2, ins)))
-					hst := xavMkSt(
-						nth(0, nst),
-						nth(1, nst),
-						xavFlagClr(nth(2, nst), 1024),
-						4096,
-						0,
-						xavVkSet(nth(5, nst), 0, 1),
-						nth(6, nst),
-						4038,
-						65535,
-						(nth(9, nst) & 53256),
-					)
-					return alCons(alCons(hblk, hst), catchEdges)
-				} else {
-					return catchEdges
-				}
-			}()
-			return xavExecBlockLoop(
-				alWrap((idx + 1)),
-				end,
-				imap,
-				nst,
-				fnName,
-				isJtbl,
-				l2b,
-				rtTbls,
-				fnMvMin,
-				codeLbls,
-				ce2,
-				ins,
-				curVk,
-				curNfx,
-			)
-		}
-	}
-}
-
-// Propagate state into a list of (blk . st) targets
-// Returns (values ok-p new-in-states new-wl err-msg)
-func xavPropagateEdges(edges XaiEdgeList, inStates XaiStateMap, wl XaiIntList, fnName string) (any, any, any, any) {
-	if (edges == nil) {
-		return true, inStates, wl, nil
-	} else {
-		e := alHead(edges)
-		tgt := alHead(e)
-		st := alTail(e)
-		if (!(alHas(inStates, tgt))) {
-			return xavPropagateEdges(alTail(edges), alPut(inStates, tgt, st), alCons(tgt, wl), fnName)
-		} else {
-			prev := alGet(inStates, tgt)
-			ok, merged := xavStateMerge(prev, st, fnName, tgt)
-			if (ok == nil) {
-				return nil, inStates, wl, merged
-			} else if alTruthy(xavStateEqP(prev, merged)) {
-				return xavPropagateEdges(alTail(edges), inStates, wl, fnName)
-			} else {
-				return xavPropagateEdges(alTail(edges), alPut(inStates, tgt, merged), alCons(tgt, wl), fnName)
-			}
-		}
-	}
-}
-
 // Return a conservative 16-bit superset of all GPRs written by `ins`, failing closed (65535) on calls or unknown ops.
 func xavGprWriteSuperset(ins []any) int64 {
 	op := alHead(ins)
@@ -4689,404 +3082,6 @@ func xavFxGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk
 			}
 		}
 	}
-}
-
-// Pair CFG successors with the outgoing state, clearing proven-fixnum `nfx` bits along the ZF=1 edge (`fx-blk`).
-func xavPairSuccsFx(succs XaiIntList, st []any, fxBlk int64, fxClr int64, acc XaiEdgeList) XaiEdgeList {
-	if (succs == nil) {
-		return acc
-	} else {
-		sb := alHead(succs)
-		est := func() any {
-			if ((!(fxClr == 0)) && (sb == fxBlk)) {
-				return xavMkSt(
-					nth(0, st),
-					nth(1, st),
-					nth(2, st),
-					nth(3, st),
-					nth(4, st),
-					nth(5, st),
-					nth(6, st),
-					nth(7, st),
-					nth(8, st),
-					(nth(9, st) & ((fxClr ^ 65535) & 65535)),
-				)
-			} else {
-				return st
-			}
-		}()
-		return xavPairSuccsFx(alTail(succs), st, fxBlk, fxClr, alCons(alCons(sb, est), acc))
-	}
-}
-
-// Worklist fixed-point loop over CFG blocks
-// Returns (values ok-p in-states fn-is-noalloc err-msg)
-func xavCfgWorklist(wl XaiIntList, inStates XaiStateMap, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string, rtTbls []any, fnMvMin XaiStrIntMap, codeLbls XaiStrSet, fnNoalloc bool) (any, any, any, any) {
-	if (wl == nil) {
-		return true, inStates, fnNoalloc, nil
-	} else {
-		b := alHead(wl)
-		rem := alTail(wl)
-		st0 := alGet(inStates, b)
-		br := alGet(bmap, b)
-		s := nth(0, br)
-		e := nth(1, br)
-		succs, isJtbl, fallErr := xavBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName)
-		if (!(fallErr == nil)) {
-			return nil, inStates, fnNoalloc, fallErr
-		} else {
-			ok, outSt, catchEdges, err := xavExecBlockLoop(
-	s,
-	e,
-	imap,
-	st0,
-	fnName,
-	isJtbl,
-	l2b,
-	rtTbls,
-	fnMvMin,
-	codeLbls,
-	nil,
-	nil,
-	nth(5, st0),
-	nth(9, st0),
-)
-			if (ok == nil) {
-				return nil, inStates, fnNoalloc, err
-			} else {
-				na2 := alOr(fnNoalloc, func() any { return xavFlagP(nth(2, outSt), 512) })
-				fxBlk, fxClr := xavFxGuardEdge(imap, s, e, l2b, alWrap((b + 1)))
-				allEdges := xavPairSuccsFx(succs, outSt, fxBlk, fxClr, catchEdges)
-				pok, in2, wl2, perr := xavPropagateEdges(allEdges, inStates, rem, fnName)
-				if (pok == nil) {
-					return nil, in2, na2, perr
-				} else {
-					return xavCfgWorklist(wl2, in2, nb, bmap, imap, llist, l2b, fnName, rtTbls, fnMvMin, codeLbls, na2)
-				}
-			}
-		}
-	}
-}
-
-// Extract function metadata for Analysis 4c (noalloc call-graph soundness):
-// is-noalloc is derived DIRECTLY from CFG state (fn-noalloc), never pattern-matched!
-// Returns (list is-noalloc is-framed has-inline-alloc has-indirect callees)
-func xavScanFnSummaryLoop(idx int64, n int64, imap XaiInstVec, l2b XaiStrIntMap, bstarts XaiIntSet, isNoalloc bool, isFramed bool, hasAlloc bool, hasInd bool, callees XaiStrList) []any {
-	if (idx >= n) {
-		return []any{isNoalloc, isFramed, hasAlloc, hasInd, callees}
-	} else {
-		ins := alAt(imap, idx)
-		op := alHead(ins)
-		prev := func() any { if ((idx > 0) && (!(alHas(bstarts, idx)))) { return alAt(imap, alWrap((idx - 1))) }; return nil }()
-		prev2 := func() any { if ((idx >= 2) && (!(alHas(bstarts, idx))) && (!(alHas(bstarts, alWrap((idx - 1)))))) { return alAt(imap, alWrap((idx - 2))) }; return nil }()
-		tgDirectTgt := func() any {
-			if ((op == 7) &&
-				alEqual(nth(1, ins), "rt_tail_guard") &&
-				(!(prev == nil)) &&
-				(alHead(prev) == 4) &&
-				(nth(1, prev) == 0) &&
-				(!(prev2 == nil)) &&
-				(alHead(prev2) == 15) &&
-				(nth(1, prev2) == 11) &&
-				stringp(nth(2, prev2))) {
-				return nth(2, prev2)
-			} else {
-				return nil
-			}
-		}()
-		tgIndirectP := ((op == 7) && alEqual(nth(1, ins), "rt_tail_guard") && (tgDirectTgt == nil))
-		fr2 := func() any { if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) { return true }; return isFramed }()
-		alloc2 := func() any {
-			if ((((op == 11) || (op == 12) || (op == 1) || (op == 14)) && (nth(1, ins) == 12)) ||
-				((op == 9) && alEqual(nth(1, ins), "rt_alloc"))) {
-				return true
-			} else {
-				return hasAlloc
-			}
-		}()
-		ind2 := func() any {
-			if (op == 59) {
-				return true
-			} else if alTruthy(tgIndirectP) {
-				return true
-			} else if (op == 60) {
-				if (xavJtblLabelAt(imap, 0, idx, nth(1, ins)) == nil) {
-					return true
-				} else {
-					return hasInd
-				}
-			} else {
-				return hasInd
-			}
-		}()
-		isVref0 := ((!(prev == nil)) && (alHead(prev) == 4) && (nth(1, prev) == 6) && alEqual(nth(2, prev), 0))
-		cal2 := func() any {
-			if (op == 9) {
-				tgt0 := nth(1, ins)
-				tgt := func() any { if (alEqual(tgt0, "rt_b_vec_ref") && alTruthy(isVref0)) { return "rt_b_vec_ref_idx0" }; return tgt0 }()
-				if alTruthy(xavTrapLabelP(tgt)) {
-					return callees
-				} else {
-					return alCons(tgt, callees)
-				}
-			} else if alTruthy(tgIndirectP) {
-				return callees
-			} else if (!(tgDirectTgt == nil)) {
-				if (alHas(l2b, xavLblKey(tgDirectTgt)) || alTruthy(xavTrapLabelP(tgDirectTgt))) {
-					return callees
-				} else {
-					return alCons(tgDirectTgt, callees)
-				}
-			} else if ((op == 7) || (op == 8)) {
-				tgt0 := nth(1, ins)
-				tgt := func() any { if (alEqual(tgt0, "rt_b_vec_ref") && alTruthy(isVref0)) { return "rt_b_vec_ref_idx0" }; return tgt0 }()
-				if (alHas(l2b, xavLblKey(tgt)) || alTruthy(xavTrapLabelP(tgt))) {
-					return callees
-				} else {
-					return alCons(tgt, callees)
-				}
-			} else {
-				return callees
-			}
-		}()
-		return xavScanFnSummaryLoop(
-			alWrap((idx + 1)),
-			n,
-			imap,
-			l2b,
-			bstarts,
-			isNoalloc,
-			fr2,
-			alloc2,
-			ind2,
-			cal2,
-		)
-	}
-}
-
-// Run Analysis 1 on every instruction of a function
-func xavCheckFnBoundsLoop(idx int64, n int64, imap XaiInstVec, fnName string, l2i XaiStrIntMap, fnEntries XaiStrSet) any {
-	if (idx >= n) {
-		return nil
-	} else {
-		err := xavCheckInstBounds(alAt(imap, idx), fnName, idx, l2i, fnEntries)
-		if (!(err == nil)) {
-			return err
-		} else {
-			return xavCheckFnBoundsLoop(alWrap((idx + 1)), n, imap, fnName, l2i, fnEntries)
-		}
-	}
-}
-
-// Verify a single function (Analyses 1, 2, 3, 4a/4b, 5) and return summary for 4c
-// Returns (values ok-p summary-or-err inst-count)
-func xavVerifyFn(fnName string, insts []any, fnEntries XaiStrSet, rtTbls []any, fnMvMin XaiStrIntMap, codeLbls XaiStrSet) (any, any, any) {
-	idxed := xavIndexFn(insts)
-	n := nth(0, idxed)
-	imap := nth(1, idxed)
-	l2i := nth(2, idxed)
-	llist := nth(3, idxed)
-	bstarts := nth(4, idxed)
-	bErr := xavCheckFnBoundsLoop(0, n, imap, fnName, l2i, fnEntries)
-	if (!(bErr == nil)) {
-		return nil, bErr, n
-	} else {
-		aliasTgt := xavAliasTargetLoop(insts, l2i, fnEntries, nil)
-		if (!(aliasTgt == nil)) {
-			return true, []any{nil, nil, nil, nil, []any{aliasTgt}}, n
-		} else {
-			bres := xavBuildBlocksLoop(0, n, bstarts, 0, 0, map[any]any{}, map[any]any{})
-			nb := nth(0, bres)
-			bmap := nth(1, bres)
-			i2b := nth(2, bres)
-			l2b := xavMapLblsToBlks(mapKeys(l2i), l2i, i2b, map[any]any{})
-			est := xavEntryState()
-			uKey := xavLblKey(alCat(fnName, "$u"))
-			uBlk := alMapGetOr(l2b, uKey, -1)
-			in0 := alPut(map[any]any{}, 0, est)
-			in1 := func() any { if (uBlk > 0) { return alPut(in0, uBlk, est) }; return in0 }()
-			wl0 := func() any { if (uBlk > 0) { return []any{0, uBlk} }; return []any{0} }()
-			ok, _inFinal, fnNoalloc, err := xavCfgWorklist(wl0, in1, nb, bmap, imap, llist, l2b, fnName, rtTbls, fnMvMin, codeLbls, nil)
-			if (ok == nil) {
-				return nil, err, n
-			} else {
-				summ := xavScanFnSummaryLoop(0, n, imap, l2b, bstarts, fnNoalloc, nil, nil, nil, nil)
-				return true, summ, n
-			}
-		}
-	}
-}
-
-// BFS from a noalloc root function checking that no reachable callee allocates
-// (sound rule: ONLY allow strictly non-allocating rt_* or provably idx==0 rt_b_vec_ref_idx0!)
-func xavNoallocBfs(root string, wl XaiStrList, vis XaiStrSet, summaries map[string][]any, strictNoalloc XaiStrSet) any {
-	if (wl == nil) {
-		return nil
-	} else {
-		cur := alHead(wl)
-		rem := alTail(wl)
-		if alHas(vis, cur) {
-			return xavNoallocBfs(root, rem, vis, summaries, strictNoalloc)
-		} else {
-			vis2 := alPut(vis, cur, true)
-			if alTruthy(xavTrapLabelP(cur)) {
-				return xavNoallocBfs(root, rem, vis2, summaries, strictNoalloc)
-			} else if (stringp(cur) && alTruthy(xavStrStartsWithP(cur, "rt_"))) {
-				if (alHas(strictNoalloc, cur) || alEqual(cur, "rt_b_vec_ref_idx0")) {
-					return xavNoallocBfs(root, rem, vis2, summaries, strictNoalloc)
-				} else {
-					return alCat(root, ": noalloc function transitively calls allocating runtime helper ", cur)
-				}
-			} else {
-				fnk := xavNormCalleeFn(cur)
-				summ := alGet(summaries, fnk)
-				if (summ == nil) {
-					return alCat(root, ": noalloc function calls unknown/external symbol ", cur)
-				} else {
-					hasAlloc := nth(2, summ)
-					hasInd := nth(3, summ)
-					callees := nth(4, summ)
-					if alTruthy(hasAlloc) {
-						return alCat(root, ": noalloc function transitively performs inline allocation in ", fnk)
-					} else if alTruthy(hasInd) {
-						return alCat(root, ": noalloc function transitively makes indirect call in ", fnk)
-					} else {
-						return xavNoallocBfs(root, xavRevAppend(callees, rem), vis2, summaries, strictNoalloc)
-					}
-				}
-			}
-		}
-	}
-}
-
-// Analysis 4c driver: verify every noalloc and $f64-ABI function never transitively allocates.
-func xavCheckAllNoallocLoop(fnNames XaiStrList, summaries map[string][]any, strictNoalloc XaiStrSet) any {
-	if (fnNames == nil) {
-		return nil
-	} else {
-		fn := alHead(fnNames)
-		summ := alGet(summaries, fn)
-		if ((!(summ == nil)) && (alTruthy(nth(0, summ)) || alTruthy(xavStrEndsWithP(fn, "$f64")))) {
-			err := xavNoallocBfs(fn, []any{fn}, map[any]any{}, summaries, strictNoalloc)
-			if (!(err == nil)) {
-				return err
-			} else {
-				return xavCheckAllNoallocLoop(alTail(fnNames), summaries, strictNoalloc)
-			}
-		} else {
-			return xavCheckAllNoallocLoop(alTail(fnNames), summaries, strictNoalloc)
-		}
-	}
-}
-
-// Run intraprocedural Analyses 1..5 over every function in a module and accumulate call-graph summaries.
-func xavVerifyFnListLoop(fns []any, fnEntries XaiStrSet, rtTbls []any, fnMvMin XaiStrIntMap, codeLbls XaiStrSet, summaries map[string][]any, fnNames XaiStrList, totInsts int64) (any, any, any, any, any) {
-	if (fns == nil) {
-		return true, summaries, reverse(fnNames), totInsts, nil
-	} else {
-		ent := alHead(fns)
-		fname := alHead(ent)
-		finsts := alTail(ent)
-		ok, res, cnt := xavVerifyFn(fname, finsts, fnEntries, rtTbls, fnMvMin, codeLbls)
-		if (ok == nil) {
-			return nil, summaries, fnNames, totInsts, res
-		} else {
-			return xavVerifyFnListLoop(
-				alTail(fns),
-				fnEntries,
-				rtTbls,
-				fnMvMin,
-				codeLbls,
-				alPut(summaries, fname, res),
-				alCons(fname, fnNames),
-				alWrap((totInsts + cnt)),
-			)
-		}
-	}
-}
-
-// Verify an already-parsed IR dump: (xa-ir-dump o2 std-insts user-insts)
-// OR a raw list of instructions ((0 "xfn_...") ...)
-// Returns (values ok-p msg fn-count inst-count)
-// Verify parsed IR forms using pre-built runtime tables to avoid rebuilding HAMT tables on every file or negative test.
-func xavVerifyIrFormsRt(forms any, rtTbls []any) (any, any, any, any) {
-	if (forms == nil) {
-		return nil, "empty IR input", 0, 0
-	} else {
-		f0 := alHead(forms)
-		isDump := (pairp(f0) && symbolp(alHead(f0)) && alEqual(alStr(alHead(f0)), "xa-ir-dump"))
-		stdInsts := func() any { if alTruthy(isDump) { return nth(2, f0) }; return nil }()
-		usrInsts := func() any { if alTruthy(isDump) { return nth(3, f0) }; return forms }()
-		stdFns := xavSplitFns(stdInsts)
-		usrFns := xavSplitFns(usrInsts)
-		allFns := xavAppendFast(stdFns, usrFns)
-		fnEntries := xavCollectFnEntriesLoop(allFns, map[any]any{})
-		codeLbls := xavCollectCodeLblsFns(allFns, map[any]any{})
-		fnMvMin := xavComputeFnMvMin(allFns)
-		if (allFns == nil) {
-			return nil, "no functions found in IR", 0, 0
-		} else {
-			ok, summaries, fnNames, totInsts, err := xavVerifyFnListLoop(allFns, fnEntries, rtTbls, fnMvMin, codeLbls, map[any]any{}, nil, 0)
-			if (ok == nil) {
-				return nil, err, xavListLen(allFns), totInsts
-			} else {
-				naErr := xavCheckAllNoallocLoop(fnNames, summaries, nth(0, rtTbls))
-				if (!(naErr == nil)) {
-					return nil, naErr, xavListLen(allFns), totInsts
-				} else {
-					return true, "OK", xavListLen(allFns), totInsts
-				}
-			}
-		}
-	}
-}
-
-// Verify parsed IR forms (either (xa-ir-dump ...) or raw instruction list) with freshly built runtime tables.
-func xavVerifyIrForms(forms any) any {
-	return xavVerifyIrFormsRt(forms, xavMakeRtTables())
-}
-
-// Read, parse, and verify a dumped IR S-expression file using pre-built runtime tables.
-// !caps: !fs-ro
-func xavVerifyIrFileRt(irPath string, rtTbls []any) (any, any, any, any) {
-	if (!alTruthy(xavFileExistsP(irPath))) {
-		return nil, alCat("IR file not found: ", irPath), 0, 0
-	} else {
-		pres := xavParseSexps(readFile(irPath))
-		if (alHead(pres) == nil) {
-			return nil, alCat("IR parse error in ", irPath, ": ", alTail(pres)), 0, 0
-		} else {
-			return xavVerifyIrFormsRt(alTail(pres), rtTbls)
-		}
-	}
-}
-
-// Read, parse, and verify a dumped IR S-expression file.
-// !caps: !fs-ro
-func xavVerifyIrFile(irPath string) any {
-	return xavVerifyIrFileRt(irPath, xavMakeRtTables())
-}
-
-// Dump and verify -O1 or -O2 live IR for a .aln source file using pre-built runtime tables.
-// !caps: (!fs-ro !exec)
-func xavVerifyLispOptRt(comp string, lispPath string, td string, tag string, o2P bool, rtTbls []any) (any, any, any, any) {
-	irPath := xavPathJoin(td, alCat(tag, ".ir"))
-	fnName := func() any { if alTruthy(o2P) { return "xa-dump-ir-sexp-o2-to" }; return "xa-dump-ir-sexp-to" }()
-	okD, msgD := xavRunCmd(
-	[]any{comp, "--call", fnName, "--aln-file-arg", lispPath, "--arg", irPath},
-	alCat("dump-ir ", tag),
-)
-	if (okD == nil) {
-		return nil, msgD, 0, 0
-	} else {
-		return xavVerifyIrFileRt(irPath, rtTbls)
-	}
-}
-
-// Invoke the compiler to dump -O1 or -O2 IR for a .aln source file and verify the resulting dump.
-// !caps: (!fs-ro !exec)
-func xavVerifyLispOpt(comp string, lispPath string, td string, tag string, o2P bool) any {
-	return xavVerifyLispOptRt(comp, lispPath, td, tag, o2P, xavMakeRtTables())
 }
 
 // Format a single raw IR instruction as S-expression text (tail-recursive, zero-overhead)
@@ -6050,16 +4045,6 @@ func xavRunCheckSizesOnlyQuiet(comp string, td string) (any, any, any) {
 	}
 }
 
-// Fallback encoder gate when objdump is unavailable: verify exact instruction size predictions via xa-check-enc-sizes.
-// !caps: (!io !fs !exec)
-func xavRunCheckSizesOnly(comp string, td string) (any, any) {
-	ok, msg, skipMsg := xavRunCheckSizesOnlyQuiet(comp, td)
-	if (!(skipMsg == nil)) {
-		print(skipMsg)
-	}
-	return ok, msg
-}
-
 // Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
 // !caps: (!fs !exec)
 func xavRunCheckEncoderQuiet(comp string, td string) (any, any, any) {
@@ -6152,1083 +4137,6 @@ func xavRunCheckEncoder(comp string, td string) (any, any) {
 	return ok, msg
 }
 
-// Return the built-in suite of fault-injection IR cases that the CFG/GC/clobber verifier must reject.
-func xavNegativeTests() any {
-	return []any{
-		xavNegCase(
-			"neg-stack-unbalanced",
-			nil,
-			[]any{0, "xfn_neg1"},
-			[]any{10, 7, 0},
-			[]any{5, "e", ".L1"},
-			[]any{18, 0},
-			[]any{0, ".L1"},
-			[]any{21},
-		),
-		xavNegCase("neg-stack-ret-non0", nil, []any{0, "xfn_neg2"}, []any{18, 0}, []any{21}),
-		xavNegCase("neg-leaf-clobber-rbx", nil, []any{0, "xfn_neg3"}, []any{4, 3, 8}, []any{21}),
-		xavNegCase(
-			"neg-framed-missing-r14-restore",
-			nil,
-			[]any{0, "xfn_neg4"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{4, 14, 16},
-			[]any{2, 15, 5, -32},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegFramed(
-			"neg-float-in-gc-slot",
-			nil,
-			"xfn_neg5",
-			4,
-			[]any{20, 7},
-			[]any{92, 0, 7},
-			[]any{96, 5, -40, 0},
-		),
-		xavNegFramed(
-			"neg-raw-gpr-in-gc-slot-at-call",
-			nil,
-			"xfn_neg6",
-			4,
-			[]any{20, 7},
-			[]any{92, 0, 7},
-			[]any{93, 0, 0},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-load32-raw-in-gc-slot-at-call",
-			nil,
-			"xfn_neg6b",
-			4,
-			[]any{20, 7},
-			[]any{135, 0, 7, 0},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-ror32-raw-in-gc-slot-at-call",
-			nil,
-			"xfn_neg6c",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 8},
-			[]any{137, 0, 3},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-bswap32-raw-in-gc-slot-at-call",
-			nil,
-			"xfn_neg6d",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 8},
-			[]any{138, 0},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-store32-taints-gc-slot-at-call",
-			nil,
-			"xfn_neg6e",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 8},
-			[]any{3, 5, -40, 0},
-			[]any{136, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-noalloc-calls-alloc",
-			true,
-			"xfn_neg7",
-			0,
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegCase(
-			"neg-caller-saved-r9-clobber",
-			nil,
-			[]any{0, "xfn_foo"},
-			[]any{4, 0, 8},
-			[]any{21},
-			[]any{0, "xfn_neg8"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{4, 9, 8},
-			[]any{9, "xfn_foo"},
-			[]any{23, 0, 9},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegCase(
-			"neg-caller-saved-xmm12-clobber",
-			nil,
-			[]any{0, "xfn_foo"},
-			[]any{4, 0, 8},
-			[]any{21},
-			[]any{0, "xfn_neg9"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{92, 12, 7},
-			[]any{9, "xfn_foo"},
-			[]any{92, 0, 0},
-			[]any{86, 0, 12},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegCase("neg-sib-idx-rsp", nil, []any{0, "xfn_neg10"}, []any{44, 0, 3, 4}, []any{21}),
-		xavNegFramed("neg-write-retaddr", nil, "xfn_neg11", 3, []any{4, 0, 0}, []any{3, 5, 8, 0}),
-		xavNegFramed(
-			"neg-c1-sandbox-tick-dead",
-			nil,
-			"xfn_neg12",
-			3,
-			[]any{9, "rt_sandbox_tick"},
-			[]any{4, 13, 0},
-		),
-		xavNegCase("neg-c2-leaf-rbp-clobber", nil, []any{0, "xfn_neg13"}, []any{4, 5, 8}, []any{21}),
-		xavNegCase(
-			"neg-c2-unsaved-rbx-restore",
-			nil,
-			[]any{0, "xfn_neg14"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 0},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{4, 3, 16},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegCase(
-			"neg-c2-push-before-rbp",
-			nil,
-			[]any{0, "xfn_neg15"},
-			[]any{18, 0},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegCase(
-			"neg-c3-pre-prodone-retaddr",
-			nil,
-			[]any{0, "xfn_neg16"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{4, 0, 0},
-			[]any{3, 5, 8, 0},
-			[]any{18, 15},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegFramed(
-			"neg-c3-sib-retaddr",
-			nil,
-			"xfn_neg17",
-			3,
-			[]any{4, 1, 1},
-			[]any{4, 0, 0},
-			[]any{45, 5, 1, 0},
-		),
-		xavNegFramed("neg-c3-rsp-retaddr", nil, "xfn_neg18", 3, []any{4, 0, 0}, []any{3, 4, 40, 0}),
-		xavNegFramed(
-			"neg-c3-32b-overflow",
-			nil,
-			"xfn_neg19",
-			3,
-			[]any{12, 4, 8},
-			[]any{113, 0, 0, 0},
-			[]any{107, 5, -40, 0},
-		),
-		xavNegFramed(
-			"neg-c4-nslots-too-big",
-			nil,
-			"xfn_neg20",
-			100,
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-c4-push-raw-gc",
-			nil,
-			"xfn_neg21",
-			4,
-			[]any{92, 0, 7},
-			[]any{93, 0, 0},
-			[]any{18, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-c4-launder-raw-add",
-			nil,
-			"xfn_neg22",
-			4,
-			[]any{20, 7},
-			[]any{92, 0, 7},
-			[]any{93, 0, 0},
-			[]any{11, 0, 1},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegCase(
-			"neg-c5-noalloc-gap",
-			true,
-			[]any{0, "xfn_neg23"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{4, 0, 0},
-			[]any{20, 0},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegCase(
-			"neg-c6-fallthrough-eof",
-			nil,
-			[]any{0, "xfn_neg24"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{4, 0, 8},
-		),
-		xavNegCase(
-			"neg-c6-call-dead-label",
-			nil,
-			[]any{0, "xfn_victim"},
-			[]any{4, 0, 8},
-			[]any{21},
-			[]any{0, ".Lsecret"},
-			[]any{4, 13, 0},
-			[]any{21},
-			[]any{0, "xfn_neg25"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{9, ".Lsecret"},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegFramed(
-			"neg-h1-axpy-xmm8",
-			nil,
-			"xfn_neg26",
-			3,
-			[]any{92, 8, 7},
-			[]any{9, "rt_b_f64_vec_axpy"},
-			[]any{92, 0, 0},
-			[]any{86, 0, 8},
-		),
-		xavNegCase(
-			"neg-h2-user-call-rdx",
-			nil,
-			[]any{0, "xfn_foo"},
-			[]any{4, 0, 8},
-			[]any{21},
-			[]any{0, "xfn_neg27"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{4, 2, 16},
-			[]any{9, "xfn_foo"},
-			[]any{23, 0, 2},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegCase("neg-h3-r12-rewind", nil, []any{0, "xfn_neg28"}, []any{12, 12, 65536}, []any{21}),
-		xavNegFramed(
-			"neg-h3-r12-stale-gc",
-			nil,
-			"xfn_neg29",
-			3,
-			[]any{1, 3, 12},
-			[]any{11, 3, 16},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-			[]any{1, 12, 3},
-		),
-		xavNegCase(
-			"neg-f1-unframed-gc-call",
-			nil,
-			[]any{0, "xfn_neg30"},
-			[]any{12, 4, 8},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-			[]any{11, 4, 8},
-			[]any{21},
-		),
-		xavNegCase(
-			"neg-f1-f64-at-call",
-			true,
-			[]any{0, "xfn_neg31$f64"},
-			[]any{12, 4, 8},
-			[]any{9, "rt_b_at"},
-			[]any{11, 4, 8},
-			[]any{21},
-		),
-		xavNegFramed(
-			"neg-f2-rt-at-xmm0",
-			nil,
-			"xfn_neg32",
-			3,
-			[]any{92, 0, 7},
-			[]any{9, "rt_b_at"},
-			[]any{86, 0, 0},
-		),
-		xavNegFramed(
-			"neg-f3-raw-imm-gc-slot",
-			nil,
-			"xfn_neg33",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 5},
-			[]any{3, 5, -40, 0},
-			[]any{9, "rt_gc"},
-		),
-		xavNegFramed(
-			"neg-f3-push-pop-raw-rbx",
-			nil,
-			"xfn_neg34",
-			4,
-			[]any{20, 7},
-			[]any{36, 3, 1},
-			[]any{18, 3},
-			[]any{19, 3},
-			[]any{9, "rt_gc"},
-		),
-		xavNegFramed(
-			"neg-f3-syscall-raw-gc",
-			nil,
-			"xfn_neg35",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 24},
-			[]any{53},
-			[]any{3, 5, -40, 0},
-			[]any{9, "rt_gc"},
-		),
-		xavNegCase(
-			"neg-f4-rt-gadget-lbl",
-			nil,
-			[]any{0, "xfn_neg36"},
-			[]any{4, 0, 8},
-			[]any{21},
-			[]any{0, "rt_evil"},
-			[]any{4, 13, 0},
-			[]any{21},
-		),
-		xavNegCase(
-			"neg-f4-empty-jtbl-spoof",
-			nil,
-			[]any{0, "xfn_neg37"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{15, 10, "xfn_other.Lctbl_0"},
-			[]any{44, 0, 10, 1},
-			[]any{60, 0},
-		),
-		xavNegFramed(
-			"neg-f3-lea-r10-raw",
-			nil,
-			"xfn_neg38",
-			4,
-			[]any{20, 7},
-			[]any{36, 10, 3},
-			[]any{14, 3, 10, 1},
-			[]any{9, "rt_gc"},
-		),
-		xavNegFramed(
-			"neg-f3-imul-raw-imm",
-			nil,
-			"xfn_neg39",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 13},
-			[]any{4, 1, 5},
-			[]any{36, 0, 3},
-			[]any{37, 0, 1},
-			[]any{3, 5, -40, 0},
-			[]any{9, "rt_gc"},
-		),
-		xavNegFramed(
-			"neg-map-keys-xmm-clobber",
-			nil,
-			"xfn_neg40",
-			3,
-			[]any{92, 0, 7},
-			[]any{9, "rt_b_map_keys"},
-			[]any{86, 0, 0},
-		),
-		xavNegCase(
-			"neg-r5-8-push-r15",
-			nil,
-			[]any{0, "xfn_clobber_r15_via_push"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{11, 4, 8},
-			[]any{4, 0, 7992},
-			[]any{18, 0},
-			[]any{4, 15, 0},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegCase(
-			"neg-r5-8-nslots-smash",
-			nil,
-			[]any{0, "xfn_smash_nslots"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 4},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{20, 7},
-			[]any{11, 4, 40},
-			[]any{20, 999999},
-			[]any{12, 4, 24},
-			[]any{20, 7},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegFramed("neg-r5-8-pop-protected", nil, "xfn_pop_prot", 3, []any{19, 0}, []any{18, 0}),
-		xavNegFramed(
-			"neg-r5-9-corrupt-gc-ptr",
-			nil,
-			"xfn_corrupt_gc_ptr",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 0},
-			[]any{11, 0, 1},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegCase(
-			"neg-r5-9-codeptr-gc",
-			nil,
-			[]any{0, "xfn_other"},
-			[]any{4, 0, 0},
-			[]any{21},
-			[]any{0, "xfn_codeptr_gc"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 4},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{20, 7},
-			[]any{15, 0, "xfn_other"},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegCase(
-			"neg-r5-9-codeptr-add4-gc",
-			nil,
-			[]any{0, "xfn_other2"},
-			[]any{4, 0, 0},
-			[]any{21},
-			[]any{0, "xfn_codeptr_add4_gc"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 4},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{20, 7},
-			[]any{15, 0, "xfn_other2"},
-			[]any{11, 0, 4},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegFramed(
-			"neg-r5-9-lea-rm-forge-gc",
-			nil,
-			"xfn_lea_rm_forge",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 0},
-			[]any{14, 0, 0, 1},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegCase(
-			"neg-rev-h1-epilogue-add-rsp-rbp",
-			nil,
-			[]any{0, "xfn_rev_h1a"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{11, 4, 8},
-			[]any{4, 0, 0},
-			[]any{18, 0},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegCase(
-			"neg-rev-h1-preframe-pop-rbp",
-			nil,
-			[]any{0, "xfn_rev_h1b"},
-			[]any{18, 5},
-			[]any{19, 0},
-			[]any{18, 0},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegCase(
-			"neg-rev-h2-incomplete-pro-pushi",
-			nil,
-			[]any{0, "xfn_rev_h2a"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{20, 1},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegCase(
-			"neg-rev-h2-incomplete-pro-raw-push",
-			nil,
-			[]any{0, "xfn_rev_h2b"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 3},
-			[]any{18, 3},
-			[]any{18, 0},
-			[]any{18, 15},
-			[]any{2, 15, 5, -32},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegFramed(
-			"neg-rev-h3-and-ri-tag-forge",
-			nil,
-			"xfn_rev_h3a",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 7},
-			[]any{31, 0, 1},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-rev-h3-not-r-tag-forge",
-			nil,
-			"xfn_rev_h3b",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 8},
-			[]any{62, 0},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-rev-h3-neg-nil-tag-forge",
-			nil,
-			"xfn_rev_h3c",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 7},
-			[]any{61, 0},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-rev-h3-sub-rr-nil-tag-forge",
-			nil,
-			"xfn_rev_h3d",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 8},
-			[]any{4, 1, 7},
-			[]any{24, 0, 1},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegCase(
-			"neg-rev-m2-xstr-code-fn",
-			nil,
-			[]any{0, "xstr_fake_code"},
-			[]any{4, 0, 0},
-			[]any{21},
-			[]any{0, "xfn_rev_m2a"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 4},
-			[]any{18, 3},
-			[]any{18, 14},
-			[]any{18, 15},
-			[]any{20, 7},
-			[]any{15, 0, "xstr_fake_code"},
-			[]any{11, 0, 2},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-			[]any{2, 15, 5, -32},
-			[]any{2, 14, 5, -24},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavNegFramed(
-			"neg-rev-m2-xstr-local-lbl",
-			nil,
-			"xfn_rev_m2b",
-			4,
-			[]any{20, 7},
-			[]any{0, "xstr_local_code"},
-			[]any{15, 0, "xstr_local_code"},
-			[]any{11, 0, 2},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-gcd-count-covers-uninit",
-			nil,
-			"xfn_neggcd1",
-			3,
-			[]any{12, 4, 16},
-			[]any{142, 5, -8, 4},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-gcd-count-covers-stale",
-			nil,
-			"xfn_neggcd2",
-			3,
-			[]any{12, 4, 16},
-			[]any{4, 0, 8},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-			[]any{142, 5, -8, 4},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-gcd-count-below-roots",
-			nil,
-			"xfn_neggcd3",
-			3,
-			[]any{12, 4, 16},
-			[]any{142, 5, -8, 2},
-		),
-		xavNegFramed("neg-gcd-count-exceeds-frame", nil, "xfn_neggcd4", 3, []any{142, 5, -8, 4}),
-		xavNegFramed(
-			"neg-gcd-live-slot-uncounted",
-			nil,
-			"xfn_neggcd5",
-			3,
-			[]any{12, 4, 16},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-			[]any{2, 0, 5, -40},
-		),
-		xavNegFramed(
-			"neg-gcd-read-never-written",
-			nil,
-			"xfn_neggcd6",
-			3,
-			[]any{12, 4, 16},
-			[]any{2, 0, 5, -40},
-		),
-		xavNegFramed(
-			"neg-gcd-merge-raw-in-scanned-slot",
-			nil,
-			"xfn_neggcd7",
-			3,
-			[]any{12, 4, 16},
-			[]any{142, 5, -40, 7},
-			[]any{10, 7, 0},
-			[]any{5, "e", ".Lgcd7"},
-			[]any{142, 5, -8, 4},
-			[]any{0, ".Lgcd7"},
-			[]any{4, 0, 1},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-gcd-staged-outside-window",
-			nil,
-			"xfn_neggcd8",
-			3,
-			[]any{12, 4, 16},
-			[]any{142, 5, -40, 7},
-			[]any{142, 5, -48, 7},
-			[]any{14, 6, 5, -48},
-			[]any{4, 7, 2},
-			[]any{9, "rt_b_list"},
-		),
-		xavNegFramed(
-			"neg-gcd-count-above-limit",
-			nil,
-			"xfn_neggcd9",
-			3,
-			[]any{12, 4, 512},
-			[]any{142, 5, -8, 55},
-		),
-		xavNegFramed(
-			"neg-gcd-count-covers-raw-float",
-			nil,
-			"xfn_neggcd10",
-			3,
-			[]any{12, 4, 16},
-			[]any{92, 0, 7},
-			[]any{96, 4, 8, 0},
-			[]any{142, 5, -8, 4},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-gcd-movss-uninit-read",
-			nil,
-			"xfn_neggcd11",
-			3,
-			[]any{12, 4, 16},
-			[]any{92, 0, 7},
-			[]any{115, 4, 8, 0},
-			[]any{2, 0, 5, -40},
-		),
-		xavNegFramed(
-			"neg-gcd-unaligned-movsd-uninit-read",
-			nil,
-			"xfn_neggcd12",
-			3,
-			[]any{12, 4, 16},
-			[]any{92, 0, 7},
-			[]any{96, 5, -44, 0},
-			[]any{2, 0, 5, -48},
-		),
-		xavNegFramed(
-			"neg-gcd-stale-movss-launder",
-			nil,
-			"xfn_neggcd13",
-			3,
-			[]any{12, 4, 16},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-			[]any{3, 5, -48, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-			[]any{92, 0, 0},
-			[]any{115, 5, -48, 0},
-			[]any{2, 1, 5, -48},
-		),
-		xavNegFramed(
-			"neg-gcd-partial-gpr-below-window",
-			nil,
-			"xfn_neggcd14",
-			3,
-			[]any{12, 4, 16},
-			[]any{4, 0, 8},
-			[]any{3, 5, -40, 0},
-			[]any{4, 1, 12345},
-			[]any{136, 5, -40, 1},
-			[]any{142, 5, -8, 4},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-gcd-unaligned-gpr-below-window",
-			nil,
-			"xfn_neggcd15",
-			3,
-			[]any{12, 4, 16},
-			[]any{4, 0, 8},
-			[]any{3, 5, -40, 0},
-			[]any{3, 5, -48, 0},
-			[]any{4, 1, 12345},
-			[]any{3, 5, -44, 1},
-			[]any{142, 5, -8, 5},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-n20-or-clobbered-alias",
-			nil,
-			"xfn_negn20a",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 8},
-			[]any{4, 6, 8},
-			[]any{1, 7, 0},
-			[]any{4, 7, 7},
-			[]any{25, 0, 6},
-			[]any{13, 0, 7},
-			[]any{5, "ne", "rt_err_not_num"},
-			[]any{1, 0, 7},
-			[]any{23, 0, 6},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-n20-add-not-or-guard",
-			nil,
-			"xfn_negn20b",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 7},
-			[]any{4, 6, 8},
-			[]any{1, 7, 0},
-			[]any{23, 0, 6},
-			[]any{13, 0, 7},
-			[]any{5, "ne", "rt_err_not_num"},
-			[]any{1, 0, 7},
-			[]any{23, 0, 6},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-n20-wrong-edge-je",
-			nil,
-			"xfn_negn20c",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 7},
-			[]any{4, 6, 8},
-			[]any{1, 7, 0},
-			[]any{25, 0, 6},
-			[]any{13, 0, 7},
-			[]any{5, "e", ".Ln20c_ok"},
-			[]any{1, 0, 7},
-			[]any{23, 0, 6},
-			[]any{3, 5, -40, 0},
-			[]any{0, ".Ln20c_ok"},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-		xavNegFramed(
-			"neg-n20-test-mask6-incomplete",
-			nil,
-			"xfn_negn20d",
-			4,
-			[]any{20, 7},
-			[]any{4, 0, 7},
-			[]any{4, 6, 8},
-			[]any{1, 7, 0},
-			[]any{25, 0, 6},
-			[]any{13, 0, 6},
-			[]any{5, "ne", "rt_err_not_num"},
-			[]any{1, 0, 7},
-			[]any{23, 0, 6},
-			[]any{3, 5, -40, 0},
-			[]any{4, 7, 8},
-			[]any{4, 6, 7},
-			[]any{9, "rt_b_cons"},
-		),
-	}
-}
-
-// Run a suite of negative fault-injection cases through a checked verifier callback, failing if any is accepted.
-// !caps: !io
-func xavRunNegCases(tests XaiNegCaseList, cnt int64, verbose any, failPfx string, checkFn XaiNegChecker) (any, any, any) {
-	if (tests == nil) {
-		return true, cnt, nil
-	} else {
-		tc := alHead(tests)
-		tname := alHead(tc)
-		res := checkFn(alTail(tc))
-		if alTruthy(alHead(res)) {
-			return nil, cnt, alCat(failPfx, tname)
-		} else {
-			if alTruthy(verbose) {
-				print(alCat("  [OK-REJECT] ", tname, " -> ", alTail(res)))
-			}
-			return xavRunNegCases(alTail(tests), alWrap((cnt + 1)), verbose, failPfx, checkFn)
-		}
-	}
-}
-
-// Run legacy IR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
-func xavRunNegTestsRtLoop(tests XaiNegCaseList, rtTbls []any, cnt int64, verbose any, logsRev XaiStrList) (any, any, any, any) {
-	if (tests == nil) {
-		return true, cnt, reverse(logsRev), nil
-	} else {
-		tc := alHead(tests)
-		name := alHead(tc)
-		forms := alTail(tc)
-		ok, msg, _nf, _ni := xavVerifyIrFormsRt(forms, rtTbls)
-		if alTruthy(ok) {
-			return nil, cnt, reverse(logsRev), alCat("negative test FAILED to reject: ", name)
-		} else {
-			nlogs := func() any { if alTruthy(verbose) { return alCons(alCat("  [REJECT OK] ", name, ": ", msg), logsRev) }; return logsRev }()
-			return xavRunNegTestsRtLoop(alTail(tests), rtTbls, alWrap((cnt + 1)), verbose, nlogs)
-		}
-	}
-}
-
 // Print a list of buffered diagnostic lines in canonical order.
 // !caps: !io
 func xavPrintLines(lines XaiStrList) any {
@@ -7240,86 +4148,6 @@ func xavPrintLines(lines XaiStrList) any {
 	}
 }
 
-// Run all legacy IR negative fault-injection tests via the shared checked negative-case runner.
-// !caps: !io
-func xavRunNegTestsLoop(tests XaiNegCaseList, cnt int64, verbose any) (any, any, any) {
-	ok, ncnt, logs, err := xavRunNegTestsRtLoop(tests, xavMakeRtTables(), cnt, verbose, nil)
-	xavPrintLines(logs)
-	return ok, ncnt, err
-}
-
-// Return the 4 real Alien programs verified at both -O1 and -O2 during --self-test.
-func xavSelfTestTargets() XaiStrPairList {
-	return []any{
-		alCons("verif_targets", "bench/verify/verif_targets.aln"),
-		alCons("mini_alien", "bench/mini_alien.aln"),
-		alCons("xa_fuzz", "tools/xa_fuzz.aln"),
-		alCons("xa_stdlib", "src/xa_stdlib.aln"),
-	}
-}
-
-// Dump and verify -O1 and -O2 live IR for each positive self-test target program.
-// !caps: (!io !fs-ro !exec)
-func xavRunPosTargetsLoop(targets XaiStrPairList, comp string, td string, totFns int64, totInsts int64, verbose any) (any, any, any, any) {
-	if (targets == nil) {
-		return true, totFns, totInsts, nil
-	} else {
-		ent := alHead(targets)
-		tag := alHead(ent)
-		path := alTail(ent)
-		if (!alTruthy(xavFileExistsP(path))) {
-			return nil, totFns, totInsts, alCat("self-test target missing: ", path)
-		} else {
-			ok1, msg1, nf1, ni1 := xavVerifyLispOpt(comp, path, td, alCat(tag, "_o1"), nil)
-			if (ok1 == nil) {
-				return nil, totFns, totInsts, alCat(path, " (-O1): ", msg1)
-			} else {
-				if alTruthy(verbose) {
-					print(alCat("  [OK] ", path, " -O1: fns=", alStr(nf1), " insts=", alStr(ni1)))
-				}
-				ok2, msg2, nf2, ni2 := xavVerifyLispOpt(comp, path, td, alCat(tag, "_o2"), true)
-				if (ok2 == nil) {
-					return nil, totFns, totInsts, alCat(path, " (-O2): ", msg2)
-				} else {
-					if alTruthy(verbose) {
-						print(alCat("  [OK] ", path, " -O2: fns=", alStr(nf2), " insts=", alStr(ni2)))
-					}
-					return xavRunPosTargetsLoop(
-						alTail(targets),
-						comp,
-						td,
-						alWrap((totFns + alWrap((nf1 + nf2)))),
-						alWrap((totInsts + alWrap((ni1 + ni2)))),
-						verbose,
-					)
-				}
-			}
-		}
-	}
-}
-
-// Write the rt_cmp_i regression source file into `td` and return its path.
-// !caps: !fs
-func xavWriteCmpIReg(td string) string {
-	lp := alCat(td, "/reg_cmp_i.aln")
-	_w := writeFile(
-		lp,
-		alCat("(def leaf-le (a b) (<= a b))\n", "(def leaf-ge (a b) (>= a b))\n", "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n", "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n"),
-	)
-	return lp
-}
-
-// Write the N-20 `-O2` inlined `(nth K xs)` + fixnum-guard regression source file into `td` and return its path.
-// !caps: !fs
-func xavWriteN20Reg(td string) string {
-	lp := alCat(td, "/reg_n20.aln")
-	_w := writeFile(
-		lp,
-		alCat("(def comb ((i i64) (n i64) (acc i64)) -> i64\n", "  (if (>= i n)\n", "    acc\n", "    (let ((xs (list 0 i)))\n", "      (comb (+ i 1) n (+ acc (+ (+ (+ i i) (+ (nth 1 xs) i)) (+ (+ i i) (+ i i))))))))\n", "(def add-nth ((xs (list i64)) (x i64)) -> i64\n", "  (let ((s (+ (nth 1 xs) x))) (+ s (length xs))))\n", "(def main () (list (comb 0 5 0) (add-nth (list 10 20) 5)))\n"),
-	)
-	return lp
-}
-
 // Write the N-22 AIR multi-value `(return-val (values ...))` regression source file into `td` and return its path.
 // !caps: !fs
 func xavWriteN22Reg(td string) string {
@@ -7329,23 +4157,6 @@ func xavWriteN22Reg(td string) string {
 		alCat("(def throw2 () (return-val (values 10 20)))\n", "(def throw3 () (return-val (values 10 20 30)))\n", "(def throw8 () (return-val (values 1 2 3 4 5 6 7 8)))\n", "(def throw-loop ((i i64) (n i64))\n", "  (if (>= i n)\n", "    (return-val (values i (+ i 1) (+ i 2)))\n", "    (if (= i 3)\n", "      (return-val (values 100 200))\n", "      (throw-loop (+ i 1) n))))\n", "(def throw-arena ((x i64))\n", "  (with-arena\n", "    (let ((xs (list x (+ x 1))))\n", "      (return-val (values (car xs) (car (cdr xs)))))))\n", "(def main ()\n", "  (list\n", "    (mv-let (a b) (catch-return (throw2)) (list a b))\n", "    (mv-let (a b c) (catch-return (throw3)) (list a b c))\n", "    (mv-let (a b c d e f g h) (catch-return (throw8)) (list a b c d e f g h))\n", "    (mv-let (a b) (catch-return (throw-loop 0 5)) (list a b))\n", "    (mv-let (a b c) (catch-return (throw-loop 4 6)) (list a b c))\n", "    (mv-let (a b) (catch-return (throw-arena 41)) (list a b))))\n"),
 	)
 	return lp
-}
-
-// Regression check ensuring rt_cmp_i register-preservation paths verify cleanly at -O1 and -O2.
-// !caps: (!io !fs !exec)
-func xavRunCmpIReg(comp string, td string) (any, any, any, any) {
-	lp := xavWriteCmpIReg(td)
-	ok1, m1, nf1, ni1 := xavVerifyLispOpt(comp, lp, td, "reg_cmp_i_o1", nil)
-	if (ok1 == nil) {
-		return nil, alCat("reg_cmp_i -O1: ", m1), 0, 0
-	} else {
-		ok2, m2, nf2, ni2 := xavVerifyLispOpt(comp, lp, td, "reg_cmp_i_o2", true)
-		if (ok2 == nil) {
-			return nil, alCat("reg_cmp_i -O2: ", m2), 0, 0
-		} else {
-			return true, "OK", alWrap((nf1 + nf2)), alWrap((ni1 + ni2))
-		}
-	}
 }
 
 // Normalize symbol/string identifier to lowercase string (nil for non-ident)
@@ -8015,21 +4826,6 @@ func xavAirAddPreds(sids XaiIntList, fromB int64, predsM XaiIntListMap) XaiIntLi
 		sb := alHead(sids)
 		cur := alMapGetOr(predsM, sb, nil)
 		return xavAirAddPreds(alTail(sids), fromB, alPut(predsM, sb, alCons(fromB, cur)))
-	}
-}
-
-// Reachability BFS/DFS from entry block 0
-func xavAirReachLoop(wl XaiIntList, succsM XaiIntListMap, seen XaiIntSet) XaiIntSet {
-	if (wl == nil) {
-		return seen
-	} else {
-		b := alHead(wl)
-		rem := alTail(wl)
-		if alHas(seen, b) {
-			return xavAirReachLoop(rem, succsM, seen)
-		} else {
-			return xavAirReachLoop(xavAppendFast(alMapGetOr(succsM, b, nil), rem), succsM, alPut(seen, b, true))
-		}
 	}
 }
 
@@ -10758,15 +7554,6 @@ func xavAmirPropEdges(edges XaiEdgeList, inStates XaiStateMap, wl XaiIntList, fn
 	}
 }
 
-// Pair each successor key in `succs` with the same outgoing state `st`.
-func xavAmirMakeEdges[A any, B any](succs []A, st B, acc []struct{ Head A; Tail B }) []struct{ Head A; Tail B } {
-	if (succs == nil) {
-		return acc
-	} else {
-		return xavAmirMakeEdges(alTail(succs), st, alCons(alCons(alHead(succs), st), acc))
-	}
-}
-
 // Recognize AIR switch jump-table dispatch:
 //   (15 base "xjtbl_<id>") (44 dst base idx) [<=3 non-dst-writing reloads] (60 dst)
 // Collects local "xjta_*" and "xjtd_*" blocks defined in THIS function (never cross-function!).
@@ -11114,12 +7901,6 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 	}
 }
 
-// Verify either an (air-module ...) OR a full (xa-air-mir-dump mode air-h air-l mir-fns)
-// Returns (values ok-p msg air-fns mir-fns mir-insts)
-func xavVerifyAirForm(form any) any {
-	return xavVerifyAirFormRt(form, xavMakeRtTables())
-}
-
 // Read, parse via try-parse-lisp, and verify an `.airdump` S-expression file using pre-built runtime tables.
 // !caps: (!fs-ro !try)
 func xavVerifyAirFileRt(airPath string, rtTbls []any) (bool, string, int64, int64, int64) {
@@ -11185,12 +7966,6 @@ func xavVerifyLispAirRt(comp string, lispPath string, td string, tag string, m4b
 	} else {
 		return xavVerifyAirFileRt(ap, rtTbls)
 	}
-}
-
-// Compile a `.aln` source file through the compiler's AIR or M4b dump entrypoint into a temporary `.airdump` and run the full AIR+MIR verifier on it.
-// !caps: (!fs-ro !exec !try)
-func xavVerifyLispAir(comp string, lispPath string, td string, tag string, m4bP bool) any {
-	return xavVerifyLispAirRt(comp, lispPath, td, tag, m4bP, xavMakeRtTables())
 }
 
 // Helper for AIR negative MIR cases: wraps insts in (xa-air-mir-dump "neg" nil nil ((fn-lbl meta-ngc 80 t insts)))
@@ -12884,7 +9659,7 @@ func xavAirSelfTestTargets() XaiStrPairList {
 
 // Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
 func xavStCrashRes(kind any, msg string) any {
-	if (alEq(kind, alSym("neg-leg")) || alEq(kind, alSym("neg-air")) || alEq(kind, alSym("gcd"))) {
+	if (alEq(kind, alSym("neg-air")) || alEq(kind, alSym("gcd"))) {
 		return []any{nil, 0, 0, nil, msg}
 	} else if alEq(kind, alSym("enc")) {
 		return []any{nil, msg, nil}
@@ -12893,22 +9668,12 @@ func xavStCrashRes(kind any, msg string) any {
 	}
 }
 
-// Execute one parallel self-test work unit (`'leg`, `'air`, `'air-o2`, `'gcd`, `'enc`, `'neg-leg`, or `'neg-air`) using
-// shared runtime tables.
+// Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`) using shared runtime
+// tables.
 // !caps: (!fs !exec !try)
 func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) any {
 	kind := alAt(job, 0)
-	if alEq(kind, alSym("leg")) {
-		path := alAt(job, 2)
-		tag := alAt(job, 3)
-		o2P := alAt(job, 4)
-		if (!alTruthy(xavFileExistsP(path))) {
-			return []any{nil, alCat("self-test target missing: ", path), 0, 0}
-		} else {
-			ok, msg, nf, ni := xavVerifyLispOptRt(comp, path, td, tag, o2P, rtTbls)
-			return []any{ok, msg, nf, ni}
-		}
-	} else if alEq(kind, alSym("air")) {
+	if alEq(kind, alSym("air")) {
 		path := alAt(job, 2)
 		tag := alAt(job, 3)
 		m4bP := alAt(job, 4)
@@ -12934,10 +9699,6 @@ func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) 
 	} else if alEq(kind, alSym("enc")) {
 		ok, msg, skipMsg := xavRunCheckEncoderQuiet(comp, td)
 		return []any{ok, msg, skipMsg}
-	} else if alEq(kind, alSym("neg-leg")) {
-		negs := xavNegativeTests()
-		ok, ncnt, logs, err := xavRunNegTestsRtLoop(negs, rtTbls, 0, verbose, nil)
-		return []any{ok, ncnt, xavListLen(negs), logs, err}
 	} else if alEq(kind, alSym("neg-air")) {
 		negs := xavAirNegativeTests()
 		ok, ncnt, logs, err := xavRunAirNegRtLoop(negs, rtTbls, 0, verbose, nil)
@@ -13108,42 +9869,7 @@ func xavStRunPool(jobList any, comp string, td string, rtTbls []any, verbose any
 	}
 }
 
-// Aggregate legacy positive target results (-O1 and -O2) from the parallel result map in canonical target order.
-// !caps: !io
-func xavCollectLegPos(targets XaiStrPairList, rmap any, totFns int64, totInsts int64, verbose any) (any, any, any, any) {
-	if (targets == nil) {
-		return true, totFns, totInsts, nil
-	} else {
-		ent := alHead(targets)
-		tag := alHead(ent)
-		path := alTail(ent)
-		r1 := alGet(rmap, alCat("leg:", tag, ":o1"))
-		r2 := alGet(rmap, alCat("leg:", tag, ":o2"))
-		if ((r1 == nil) || (alAt(r1, 0) == nil)) {
-			return nil, totFns, totInsts, alCat(path, " (-O1): ", func() any { if (r1 == nil) { return "missing worker result" }; return alAt(r1, 1) }())
-		} else {
-			if alTruthy(verbose) {
-				print(alCat("  [OK] ", path, " -O1: fns=", alStr(alAt(r1, 2)), " insts=", alStr(alAt(r1, 3))))
-			}
-			if ((r2 == nil) || (alAt(r2, 0) == nil)) {
-				return nil, totFns, totInsts, alCat(path, " (-O2): ", func() any { if (r2 == nil) { return "missing worker result" }; return alAt(r2, 1) }())
-			} else {
-				if alTruthy(verbose) {
-					print(alCat("  [OK] ", path, " -O2: fns=", alStr(alAt(r2, 2)), " insts=", alStr(alAt(r2, 3))))
-				}
-				return xavCollectLegPos(
-					alTail(targets),
-					rmap,
-					alWrap((totFns + alWrap((alAt(r1, 2) + alAt(r2, 2))))),
-					alWrap((totInsts + alWrap((alAt(r1, 3) + alAt(r2, 3))))),
-					verbose,
-				)
-			}
-		}
-	}
-}
-
-// Aggregate AIR positive target results (--backend air and air-m4b) from the parallel result map in canonical order.
+// Aggregate AIR positive target results (AIR and AIR m4b) from the parallel result map in canonical order.
 // !caps: !io
 func xavCollectAirPos(targets XaiStrPairList, rmap any, totAf int64, totMf int64, totMi int64, verbose any) (any, any, any, any, any) {
 	if (targets == nil) {
@@ -13155,16 +9881,16 @@ func xavCollectAirPos(targets XaiStrPairList, rmap any, totAf int64, totMf int64
 		r1 := alGet(rmap, alCat("air:", tag, ":air"))
 		r2 := alGet(rmap, alCat("air:", tag, ":m4b"))
 		if ((r1 == nil) || (alAt(r1, 0) == nil)) {
-			return nil, totAf, totMf, totMi, alCat(path, " (--backend air): ", func() any { if (r1 == nil) { return "missing worker result" }; return alAt(r1, 1) }())
+			return nil, totAf, totMf, totMi, alCat(path, " (AIR): ", func() any { if (r1 == nil) { return "missing worker result" }; return alAt(r1, 1) }())
 		} else {
 			if alTruthy(verbose) {
-				print(alCat("  [OK] ", path, " --backend air: air_fns=", alStr(alAt(r1, 2)), " mir_fns=", alStr(alAt(r1, 3)), " mir_insts=", alStr(alAt(r1, 4))))
+				print(alCat("  [OK] ", path, " AIR: air_fns=", alStr(alAt(r1, 2)), " mir_fns=", alStr(alAt(r1, 3)), " mir_insts=", alStr(alAt(r1, 4))))
 			}
 			if ((r2 == nil) || (alAt(r2, 0) == nil)) {
-				return nil, totAf, totMf, totMi, alCat(path, " (--backend air-m4b): ", func() any { if (r2 == nil) { return "missing worker result" }; return alAt(r2, 1) }())
+				return nil, totAf, totMf, totMi, alCat(path, " (AIR m4b): ", func() any { if (r2 == nil) { return "missing worker result" }; return alAt(r2, 1) }())
 			} else {
 				if alTruthy(verbose) {
-					print(alCat("  [OK] ", path, " --backend air-m4b: air_fns=", alStr(alAt(r2, 2)), " mir_fns=", alStr(alAt(r2, 3)), " mir_insts=", alStr(alAt(r2, 4))))
+					print(alCat("  [OK] ", path, " AIR m4b: air_fns=", alStr(alAt(r2, 2)), " mir_fns=", alStr(alAt(r2, 3)), " mir_insts=", alStr(alAt(r2, 4))))
 				}
 				return xavCollectAirPos(
 					alTail(targets),
@@ -13210,10 +9936,10 @@ func xavCollectAirO2Loop(targets XaiStrPairList, rmap any, totAf int64, totMf in
 		ent := alHead(targets)
 		r := alGet(rmap, alCat("air:", alHead(ent), ":o2"))
 		if ((r == nil) || (alAt(r, 0) == nil)) {
-			return nil, totAf, totMf, totMi, alCat(alTail(ent), " (--backend air -O2): ", func() any { if (r == nil) { return "missing worker result" }; return alAt(r, 1) }())
+			return nil, totAf, totMf, totMi, alCat(alTail(ent), " (AIR -O2): ", func() any { if (r == nil) { return "missing worker result" }; return alAt(r, 1) }())
 		} else {
 			if alTruthy(verbose) {
-				print(alCat("  [OK] ", alTail(ent), " --backend air -O2: air_fns=", alStr(alAt(r, 2)), " mir_fns=", alStr(alAt(r, 3)), " mir_insts=", alStr(alAt(r, 4))))
+				print(alCat("  [OK] ", alTail(ent), " AIR -O2: air_fns=", alStr(alAt(r, 2)), " mir_fns=", alStr(alAt(r, 3)), " mir_insts=", alStr(alAt(r, 4))))
 			}
 			return xavCollectAirO2Loop(
 				alTail(targets),
@@ -13228,9 +9954,9 @@ func xavCollectAirO2Loop(targets XaiStrPairList, rmap any, totAf int64, totMf in
 }
 
 // Final self-test summary: fail when the xa-gcd-run unit check job failed (printing its logs), else join the
-// legacy part LEG, the gcd unit count and the AIR/encoder part REST.
+// AIR part HEAD, the gcd unit count and the encoder part REST.
 // !caps: !io
-func xavStGcdSummary(rg any, leg string, rest string) any {
+func xavStGcdSummary(rg any, head string, rest string) any {
 	if (rg == nil) {
 		return alValues(nil, "xa-gcd-run unit checks: missing worker result")
 	} else {
@@ -13240,7 +9966,7 @@ func xavStGcdSummary(rg any, leg string, rest string) any {
 		if (alAt(rg, 0) == nil) {
 			return alValues(nil, alStr(alAt(rg, 4)))
 		} else {
-			return alValues(true, alCat(leg, " gcd_units=", alStr(alAt(rg, 1)), "/", alStr(alAt(rg, 2)), " ", rest))
+			return alValues(true, alCat(head, " gcd_units=", alStr(alAt(rg, 1)), "/", alStr(alAt(rg, 2)), " ", rest))
 		}
 	}
 }
@@ -13252,103 +9978,18 @@ func xavCollectAirRegN22(rmap any, af int64, mf int64, mi int64, verbose any) an
 	r2 := alGet(rmap, "air:reg_n22:m4b")
 	r3 := alGet(rmap, "air:reg_n22:o2")
 	if ((r1 == nil) || (alAt(r1, 0) == nil)) {
-		return alValues(nil, af, mf, mi, alCat("reg_n22 (--backend air): ", func() any { if (r1 == nil) { return "missing worker result" }; return alAt(r1, 1) }()))
+		return alValues(nil, af, mf, mi, alCat("reg_n22 (AIR): ", func() any { if (r1 == nil) { return "missing worker result" }; return alAt(r1, 1) }()))
 	} else if ((r2 == nil) || (alAt(r2, 0) == nil)) {
-		return alValues(nil, af, mf, mi, alCat("reg_n22 (--backend air-m4b): ", func() any { if (r2 == nil) { return "missing worker result" }; return alAt(r2, 1) }()))
+		return alValues(nil, af, mf, mi, alCat("reg_n22 (AIR m4b): ", func() any { if (r2 == nil) { return "missing worker result" }; return alAt(r2, 1) }()))
 	} else if ((r3 == nil) || (alAt(r3, 0) == nil)) {
-		return alValues(nil, af, mf, mi, alCat("reg_n22 (--backend air -O2): ", func() any { if (r3 == nil) { return "missing worker result" }; return alAt(r3, 1) }()))
+		return alValues(nil, af, mf, mi, alCat("reg_n22 (AIR -O2): ", func() any { if (r3 == nil) { return "missing worker result" }; return alAt(r3, 1) }()))
 	} else {
 		if alTruthy(verbose) {
-			print(alCat("  [OK] reg_n22 --backend air: air_fns=", alStr(alAt(r1, 2)), " mir_fns=", alStr(alAt(r1, 3)), " mir_insts=", alStr(alAt(r1, 4))))
-			print(alCat("  [OK] reg_n22 --backend air-m4b: air_fns=", alStr(alAt(r2, 2)), " mir_fns=", alStr(alAt(r2, 3)), " mir_insts=", alStr(alAt(r2, 4))))
-			print(alCat("  [OK] reg_n22 --backend air -O2: air_fns=", alStr(alAt(r3, 2)), " mir_fns=", alStr(alAt(r3, 3)), " mir_insts=", alStr(alAt(r3, 4))))
+			print(alCat("  [OK] reg_n22 AIR: air_fns=", alStr(alAt(r1, 2)), " mir_fns=", alStr(alAt(r1, 3)), " mir_insts=", alStr(alAt(r1, 4))))
+			print(alCat("  [OK] reg_n22 AIR m4b: air_fns=", alStr(alAt(r2, 2)), " mir_fns=", alStr(alAt(r2, 3)), " mir_insts=", alStr(alAt(r2, 4))))
+			print(alCat("  [OK] reg_n22 AIR -O2: air_fns=", alStr(alAt(r3, 2)), " mir_fns=", alStr(alAt(r3, 3)), " mir_insts=", alStr(alAt(r3, 4))))
 		}
 		return alValues(true, alWrap((af + alWrap((alAt(r1, 2) + alWrap((alAt(r2, 2) + alAt(r3, 2))))))), alWrap((mf + alWrap((alAt(r1, 3) + alWrap((alAt(r2, 3) + alAt(r3, 3))))))), alWrap((mi + alWrap((alAt(r1, 4) + alWrap((alAt(r2, 4) + alAt(r3, 4))))))), nil)
-	}
-}
-
-// Run the complete AIR+MIR verifier self-test suite in parallel across `jobs` workers and return a summary string.
-// !caps: (!io !fs !exec !actors !try)
-func xavRunAirSuiteJobs(comp string, td string, verbose any, jobs int64) (any, any) {
-	rtTbls := xavMakeRtTables()
-	n22Lp := xavWriteN22Reg(td)
-	airJobs := []any{
-		[]any{alSym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil},
-		[]any{alSym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true},
-		[]any{alSym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil},
-		[]any{
-			alSym("air"),
-			"air:multicore_actors:air",
-			"examples/multicore_actors.aln",
-			"multicore_actors_air",
-			nil,
-		},
-		[]any{
-			alSym("air"),
-			"air:verif_targets:air",
-			"bench/verify/verif_targets.aln",
-			"verif_targets_air",
-			nil,
-		},
-		[]any{alSym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true},
-		[]any{
-			alSym("air"),
-			"air:multicore_actors:m4b",
-			"examples/multicore_actors.aln",
-			"multicore_actors_m4b",
-			true,
-		},
-		[]any{
-			alSym("air"),
-			"air:verif_targets:m4b",
-			"bench/verify/verif_targets.aln",
-			"verif_targets_m4b",
-			true,
-		},
-		[]any{alSym("air-o2"), "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"},
-		[]any{
-			alSym("air-o2"),
-			"air:multicore_actors:o2",
-			"examples/multicore_actors.aln",
-			"multicore_actors_air_o2",
-		},
-		[]any{
-			alSym("air-o2"),
-			"air:verif_targets:o2",
-			"bench/verify/verif_targets.aln",
-			"verif_targets_air_o2",
-		},
-		[]any{alSym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", nil},
-		[]any{alSym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true},
-		[]any{alSym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"},
-		[]any{alSym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", nil},
-		[]any{alSym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true},
-		[]any{alSym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"},
-		[]any{alSym("neg-air"), "neg:air"},
-	}
-	rmap := xavStRunPool(airJobs, comp, td, rtTbls, verbose, jobs)
-	okP0, af0, mf0, mi0, errP0 := xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0, 0, 0, verbose)
-	if (okP0 == nil) {
-		return nil, errP0
-	} else {
-		okP, af, mf, mi, errP := xavCollectAirRegN22(rmap, af0, mf0, mi0, verbose)
-		if (okP == nil) {
-			return nil, errP
-		} else {
-			rn := alGet(rmap, "neg:air")
-			if (rn == nil) {
-				return nil, "AIR negative test suite missing worker result"
-			} else {
-				if pairp(alAt(rn, 3)) {
-					xavPrintLines(alAt(rn, 3))
-				}
-				if (alAt(rn, 0) == nil) {
-					return nil, alStr(alAt(rn, 4))
-				} else {
-					return true, alCat("air_targets=5x2+4xO2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(alAt(rn, 1)), "/", alStr(alAt(rn, 2)))
-				}
-			}
-		}
 	}
 }
 
@@ -13430,25 +10071,16 @@ func xavRunGcdUnitsRtLoop(cases any, comp string, cnt int64, verbose any, logsRe
 	}
 }
 
-// Run the complete AIR+MIR verifier self-test suite, including optimized and fault-injection cases.
-// !caps: (!io !fs !exec !actors !try)
-func xavRunAirSuite(comp string, td string, verbose any) any {
-	return xavRunAirSuiteJobs(comp, td, verbose, 8)
-}
-
-// Run the legacy, AIR/MIR, GC slot count, and encoder suites plus their regressions in parallel LPT order.
+// Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22 regression), the AIR fault-injection
+// negative tests, the xa-gcd-run unit checks, and the encoder cross-check in parallel LPT order.
 // !caps: (!io !fs !exec !actors !try)
 func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) {
 	rtTbls := xavMakeRtTables()
-	ciLp := xavWriteCmpIReg(td)
-	n20Lp := xavWriteN20Reg(td)
 	n22Lp := xavWriteN22Reg(td)
 	allJobs := []any{
 		[]any{alSym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil},
 		[]any{alSym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true},
 		[]any{alSym("enc"), "enc"},
-		[]any{alSym("leg"), "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", true},
-		[]any{alSym("leg"), "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", true},
 		[]any{alSym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil},
 		[]any{
 			alSym("air"),
@@ -13464,24 +10096,6 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 			"verif_targets_air",
 			nil,
 		},
-		[]any{alSym("leg"), "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", nil},
-		[]any{alSym("leg"), "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", nil},
-		[]any{
-			alSym("leg"),
-			"leg:verif_targets:o2",
-			"bench/verify/verif_targets.aln",
-			"verif_targets_o2",
-			true,
-		},
-		[]any{alSym("leg"), "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", true},
-		[]any{
-			alSym("leg"),
-			"leg:verif_targets:o1",
-			"bench/verify/verif_targets.aln",
-			"verif_targets_o1",
-			nil,
-		},
-		[]any{alSym("leg"), "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", nil},
 		[]any{alSym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true},
 		[]any{
 			alSym("air"),
@@ -13497,10 +10111,6 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 			"verif_targets_m4b",
 			true,
 		},
-		[]any{alSym("leg"), "leg:reg_cmp_i:o2", ciLp, "reg_cmp_i_o2", true},
-		[]any{alSym("leg"), "leg:reg_cmp_i:o1", ciLp, "reg_cmp_i_o1", nil},
-		[]any{alSym("leg"), "leg:reg_n20:o2", n20Lp, "reg_n20_o2", true},
-		[]any{alSym("leg"), "leg:reg_n20:o1", n20Lp, "reg_n20_o1", nil},
 		[]any{alSym("air-o2"), "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"},
 		[]any{
 			alSym("air-o2"),
@@ -13521,76 +10131,42 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		[]any{alSym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true},
 		[]any{alSym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"},
 		[]any{alSym("gcd"), "gcd"},
-		[]any{alSym("neg-leg"), "neg:leg"},
 		[]any{alSym("neg-air"), "neg:air"},
 	}
 	rmap := xavStRunPool(allJobs, comp, td, rtTbls, verbose, jobs)
-	okPos, totFns0, totInsts0, errPos := xavCollectLegPos(xavSelfTestTargets(), rmap, 0, 0, verbose)
-	if (okPos == nil) {
-		return nil, errPos
+	okAp0, af0, mf0, mi0, errAp0 := xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0, 0, 0, verbose)
+	if (okAp0 == nil) {
+		return nil, alCat("AIR verification failed: ", errAp0)
 	} else {
-		rci1 := alGet(rmap, "leg:reg_cmp_i:o1")
-		rci2 := alGet(rmap, "leg:reg_cmp_i:o2")
-		rn20a := alGet(rmap, "leg:reg_n20:o1")
-		rn20b := alGet(rmap, "leg:reg_n20:o2")
-		if ((rci1 == nil) || (alAt(rci1, 0) == nil)) {
-			return nil, alCat("reg_cmp_i -O1: ", func() any { if (rci1 == nil) { return "missing worker result" }; return alAt(rci1, 1) }())
-		} else if ((rci2 == nil) || (alAt(rci2, 0) == nil)) {
-			return nil, alCat("reg_cmp_i -O2: ", func() any { if (rci2 == nil) { return "missing worker result" }; return alAt(rci2, 1) }())
-		} else if ((rn20a == nil) || (alAt(rn20a, 0) == nil)) {
-			return nil, alCat("reg_n20 -O1: ", func() any { if (rn20a == nil) { return "missing worker result" }; return alAt(rn20a, 1) }())
-		} else if ((rn20b == nil) || (alAt(rn20b, 0) == nil)) {
-			return nil, alCat("reg_n20 -O2: ", func() any { if (rn20b == nil) { return "missing worker result" }; return alAt(rn20b, 1) }())
+		okAp, af, mf, mi, errAp := xavCollectAirRegN22(rmap, af0, mf0, mi0, verbose)
+		if (okAp == nil) {
+			return nil, alCat("AIR verification failed: ", errAp)
 		} else {
-			totFns := alWrap((totFns0 + alWrap((alWrap((alAt(rci1, 2) + alAt(rci2, 2))) + alWrap((alAt(rn20a, 2) + alAt(rn20b, 2)))))))
-			totInsts := alWrap((totInsts0 + alWrap((alWrap((alAt(rci1, 3) + alAt(rci2, 3))) + alWrap((alAt(rn20a, 3) + alAt(rn20b, 3)))))))
-			rnLeg := alGet(rmap, "neg:leg")
-			if (rnLeg == nil) {
-				return nil, "legacy negative test suite missing worker result"
+			rnAir := alGet(rmap, "neg:air")
+			if (rnAir == nil) {
+				return nil, "AIR verification failed: missing negative test worker result"
 			} else {
-				if pairp(alAt(rnLeg, 3)) {
-					xavPrintLines(alAt(rnLeg, 3))
+				if pairp(alAt(rnAir, 3)) {
+					xavPrintLines(alAt(rnAir, 3))
 				}
-				if (alAt(rnLeg, 0) == nil) {
-					return nil, alStr(alAt(rnLeg, 4))
+				if (alAt(rnAir, 0) == nil) {
+					return nil, alCat("AIR verification failed: ", alStr(alAt(rnAir, 4)))
 				} else {
-					okAp0, af0, mf0, mi0, errAp0 := xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0, 0, 0, verbose)
-					if (okAp0 == nil) {
-						return nil, alCat("AIR verification failed: ", errAp0)
+					renc := alGet(rmap, "enc")
+					if (renc == nil) {
+						return nil, "encoder cross-check failed: missing worker result"
 					} else {
-						okAp, af, mf, mi, errAp := xavCollectAirRegN22(rmap, af0, mf0, mi0, verbose)
-						if (okAp == nil) {
-							return nil, alCat("AIR verification failed: ", errAp)
+						if stringp(alAt(renc, 2)) {
+							print(alAt(renc, 2))
+						}
+						if (alAt(renc, 0) == nil) {
+							return nil, alCat("encoder cross-check failed: ", alAt(renc, 1))
 						} else {
-							rnAir := alGet(rmap, "neg:air")
-							if (rnAir == nil) {
-								return nil, "AIR verification failed: missing negative test worker result"
-							} else {
-								if pairp(alAt(rnAir, 3)) {
-									xavPrintLines(alAt(rnAir, 3))
-								}
-								if (alAt(rnAir, 0) == nil) {
-									return nil, alCat("AIR verification failed: ", alStr(alAt(rnAir, 4)))
-								} else {
-									renc := alGet(rmap, "enc")
-									if (renc == nil) {
-										return nil, "encoder cross-check failed: missing worker result"
-									} else {
-										if stringp(alAt(renc, 2)) {
-											print(alAt(renc, 2))
-										}
-										if (alAt(renc, 0) == nil) {
-											return nil, alCat("encoder cross-check failed: ", alAt(renc, 1))
-										} else {
-											return xavStGcdSummary(
-												alGet(rmap, "gcd"),
-												alCat("targets=4x2 fns=", alStr(totFns), " insts=", alStr(totInsts), " neg_rejected=", alStr(alAt(rnLeg, 1)), "/", alStr(alAt(rnLeg, 2))),
-												alCat("air_targets=5x2+4xO2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " ", alAt(renc, 1)),
-											)
-										}
-									}
-								}
-							}
+							return xavStGcdSummary(
+								alGet(rmap, "gcd"),
+								alCat("targets=5x2+4xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2))),
+								alAt(renc, 1),
+							)
 						}
 					}
 				}
@@ -13602,18 +10178,14 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 // Print CLI usage and option descriptions for alien-ir-verify.
 // !caps: !io
 func xavPrintHelp() any {
-	print("Alien Pure Native Live IR + AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker")
+	print("Alien Pure Native AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker")
 	print("")
 	print("Usage: alien-ir-verify [options]")
-	print("  --file <aln>        Dump & verify live IR (-O1 & -O2; or AIR/MIR with --air) of a .aln file")
-	print("  --o1                With --file, verify -O1 only")
-	print("  --o2                With --file, verify -O2 only")
-	print("  --air               Verify AIR-H/AIR-L CFG/SSA/P1 + AIR x86-64 MIR CFG/R1-R4 (with --file or full AIR suite)")
+	print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 + x86-64 MIR CFG/R1-R4 (AIR, AIR m4b, AIR -O2)")
 	print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
-	print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
 	print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
-	print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (5x2+4xO2 + 71 neg) & encoder cross-check")
-	print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)")
+	print("  --self-test         Run AIR/MIR (5x2+4xO2 + negative faults), xa-gcd-run units & encoder cross-check")
+	print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
 	print("  --compiler <path>   Compiler binary (default: next to this executable)")
 	print("  --verbose, -v       Print per-target verification details")
 	print("  --help, -h          Show this help message")
@@ -13679,18 +10251,14 @@ func xavFillDefaults(cfg XaiCfgMap) XaiCfgMap {
 func xavDefaultCfg() XaiCfgMap {
 	m := map[any]any{}
 	m_2 := alPut(m, "file", nil)
-	m_3 := alPut(m_2, "ir-file", nil)
-	m_4 := alPut(m_3, "air-file", nil)
-	m_5 := alPut(m_4, "air", nil)
-	m_6 := alPut(m_5, "o1-only", nil)
-	m_7 := alPut(m_6, "o2-only", nil)
-	m_8 := alPut(m_7, "check-encoder", nil)
-	m_9 := alPut(m_8, "self-test", nil)
-	m_10 := alPut(m_9, "compiler", nil)
-	m_11 := alPut(m_10, "jobs", 8)
-	m_12 := alPut(m_11, "verbose", nil)
-	m_13 := alPut(m_12, "help", nil)
-	return m_13
+	m_3 := alPut(m_2, "air-file", nil)
+	m_4 := alPut(m_3, "check-encoder", nil)
+	m_5 := alPut(m_4, "self-test", nil)
+	m_6 := alPut(m_5, "compiler", nil)
+	m_7 := alPut(m_6, "jobs", 8)
+	m_8 := alPut(m_7, "verbose", nil)
+	m_9 := alPut(m_8, "help", nil)
+	return m_9
 }
 
 // Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
@@ -13718,12 +10286,6 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 			return xavParseArgsLoop(rem, alPut(cfg, "help", true))
 		} else if (alEqual(a, "--verbose") || alEqual(a, "-v")) {
 			return xavParseArgsLoop(rem, alPut(cfg, "verbose", true))
-		} else if alEqual(a, "--o1") {
-			return xavParseArgsLoop(rem, alPut(cfg, "o1-only", true))
-		} else if alEqual(a, "--o2") {
-			return xavParseArgsLoop(rem, alPut(cfg, "o2-only", true))
-		} else if alEqual(a, "--air") {
-			return xavParseArgsLoop(rem, alPut(cfg, "air", true))
 		} else if alEqual(a, "--check-encoder") {
 			return xavParseArgsLoop(rem, alPut(cfg, "check-encoder", true))
 		} else if alEqual(a, "--self-test") {
@@ -13745,12 +10307,6 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 				return alCons(nil, "missing value for --file")
 			} else {
 				return xavParseArgsLoop(alTail(rem), alPut(cfg, "file", alHead(rem)))
-			}
-		} else if alEqual(a, "--ir-file") {
-			if (rem == nil) {
-				return alCons(nil, "missing value for --ir-file")
-			} else {
-				return xavParseArgsLoop(alTail(rem), alPut(cfg, "ir-file", alHead(rem)))
 			}
 		} else if alEqual(a, "--air-file") {
 			if (rem == nil) {
@@ -13784,69 +10340,40 @@ func xavFinish(td any, t0 any, okP bool, msg string) int64 {
 	}
 }
 
-// Verify a single .aln source file under -O1, -O2, or both according to CLI flags.
+// Verify a single .aln source file's AIR-H/AIR-L/MIR under AIR, AIR m4b, and AIR -O2.
 // !caps: (!io !fs-ro !exec !try)
 func xavRunFileMode(cfg XaiCfgMap, td string, t0 any) int64 {
 	comp := alGet(cfg, "compiler")
 	lp := alGet(cfg, "file")
-	airP := alGet(cfg, "air")
-	o1Only := alGet(cfg, "o1-only")
-	o2Only := alGet(cfg, "o2-only")
-	doO1 := alOr((!alTruthy(o2Only)), func() any { return o1Only })
-	doO2 := alOr((!alTruthy(o1Only)), func() any { return o2Only })
 	if (!alTruthy(xavFileExistsP(lp))) {
 		return xavFinish(td, t0, nil, alCat("source file not found: ", lp))
-	} else if alTruthy(airP) {
+	} else {
 		rtTbls := xavMakeRtTables()
 		ok1, m1, af1, mf1, mi1 := xavVerifyLispAirRt(comp, lp, td, "file_air", nil, rtTbls)
 		if (ok1 == nil) {
-			return xavFinish(td, t0, nil, alCat(lp, " (--backend air): ", m1))
+			return xavFinish(td, t0, nil, alCat(lp, " (AIR): ", m1))
 		} else {
 			ok2, m2, af2, mf2, mi2 := xavVerifyLispAirRt(comp, lp, td, "file_m4b", true, rtTbls)
 			if (ok2 == nil) {
-				return xavFinish(td, t0, nil, alCat(lp, " (--backend air-m4b): ", m2))
-			} else if alTruthy(o2Only) {
+				return xavFinish(td, t0, nil, alCat(lp, " (AIR m4b): ", m2))
+			} else {
 				ok3, m3, af3, mf3, mi3 := xavVerifyLispAirO2Rt(comp, lp, td, "file_air_o2", rtTbls)
 				if (ok3 == nil) {
-					return xavFinish(td, t0, nil, alCat(lp, " (--backend air -O2): ", m3))
+					return xavFinish(td, t0, nil, alCat(lp, " (AIR -O2): ", m3))
 				} else {
 					return xavFinish(
 						td,
 						t0,
 						true,
-						alCat("air-file=", lp, " air(air_fns=", alStr(af1), ",mir_fns=", alStr(mf1), ",mir_insts=", alStr(mi1), ")", " air-m4b(air_fns=", alStr(af2), ",mir_fns=", alStr(mf2), ",mir_insts=", alStr(mi2), ")", " air-o2(air_fns=", alStr(af3), ",mir_fns=", alStr(mf3), ",mir_insts=", alStr(mi3), ")"),
+						alCat("file=", lp, " air(air_fns=", alStr(af1), ",mir_fns=", alStr(mf1), ",mir_insts=", alStr(mi1), ")", " air-m4b(air_fns=", alStr(af2), ",mir_fns=", alStr(mf2), ",mir_insts=", alStr(mi2), ")", " air-o2(air_fns=", alStr(af3), ",mir_fns=", alStr(mf3), ",mir_insts=", alStr(mi3), ")"),
 					)
 				}
-			} else {
-				return xavFinish(
-					td,
-					t0,
-					true,
-					alCat("air-file=", lp, " air(air_fns=", alStr(af1), ",mir_fns=", alStr(mf1), ",mir_insts=", alStr(mi1), ")", " air-m4b(air_fns=", alStr(af2), ",mir_fns=", alStr(mf2), ",mir_insts=", alStr(mi2), ")"),
-				)
-			}
-		}
-	} else {
-		ok1, msg1, nf1, ni1 := func() any { if alTruthy(doO1) { return xavVerifyLispOpt(comp, lp, td, "file_o1", nil) }; return alValues(true, "OK", 0, 0) }()
-		if (ok1 == nil) {
-			return xavFinish(td, t0, nil, alCat(lp, " (-O1): ", msg1))
-		} else {
-			ok2, msg2, nf2, ni2 := func() any { if alTruthy(doO2) { return xavVerifyLispOpt(comp, lp, td, "file_o2", true) }; return alValues(true, "OK", 0, 0) }()
-			if (ok2 == nil) {
-				return xavFinish(td, t0, nil, alCat(lp, " (-O2): ", msg2))
-			} else {
-				return xavFinish(
-					td,
-					t0,
-					true,
-					alCat("file=", lp, func() any { if alTruthy(doO1) { return alCat(" -O1(fns=", alStr(nf1), ",insts=", alStr(ni1), ")") }; return "" }(), func() any { if alTruthy(doO2) { return alCat(" -O2(fns=", alStr(nf2), ",insts=", alStr(ni2), ")") }; return "" }()),
-				)
 			}
 		}
 	}
 }
 
-// Exported CLI entrypoint dispatching --ir-file, --file, --check-encoder, and --self-test modes.
+// Exported CLI entrypoint dispatching --air-file, --file, --check-encoder, and --self-test modes.
 // !caps: (!io !fs !exec !actors !try)
 func xaCliMain() any {
 	t0 := sysTimeNs()
@@ -13857,14 +10384,6 @@ func xaCliMain() any {
 		cfg := xavFillDefaults(alTail(pres))
 		if alTruthy(alGet(cfg, "help")) {
 			return xavPrintHelp()
-		} else if (!(alGet(cfg, "ir-file") == nil)) {
-			irp := alGet(cfg, "ir-file")
-			ok, msg, nf, ni := xavVerifyIrFile(irp)
-			if alTruthy(ok) {
-				return xavFinish(nil, t0, true, alCat("ir-file=", irp, " fns=", alStr(nf), " insts=", alStr(ni)))
-			} else {
-				return xavFinish(nil, t0, nil, alCat(irp, ": ", msg))
-			}
 		} else if (!(alGet(cfg, "air-file") == nil)) {
 			ap := alGet(cfg, "air-file")
 			ok, msg, af, mf, mi := xavVerifyAirFile(ap)
@@ -13880,7 +10399,6 @@ func xaCliMain() any {
 			}
 		} else if (alTruthy(alGet(cfg, "self-test")) ||
 			alTruthy(alGet(cfg, "check-encoder")) ||
-			alTruthy(alGet(cfg, "air")) ||
 			(!(alGet(cfg, "file") == nil))) {
 			comp := alGet(cfg, "compiler")
 			if (!alTruthy(xavFileExistsP(comp))) {
@@ -13896,9 +10414,6 @@ func xaCliMain() any {
 						return xavFinish(td, t0, ok, msg)
 					} else if alTruthy(alGet(cfg, "check-encoder")) {
 						ok, msg := xavRunCheckEncoder(comp, td)
-						return xavFinish(td, t0, ok, msg)
-					} else if (alTruthy(alGet(cfg, "air")) && (alGet(cfg, "file") == nil)) {
-						ok, msg := xavRunAirSuiteJobs(comp, td, alGet(cfg, "verbose"), alGet(cfg, "jobs"))
 						return xavFinish(td, t0, ok, msg)
 					} else {
 						return xavRunFileMode(cfg, td, t0)

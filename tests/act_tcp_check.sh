@@ -19,17 +19,17 @@
 #      cap plus the shared 32 MiB small-connection pool keeps max RSS under 340 MiB (stated bound 288 MiB + runtime); the
 #      refused/closed late connections are expected.
 #   Scenarios 5..8 run in the background alongside 1..4 (their servers/clients use their own ports).
-# Usage: [BACKEND=elf|air-m4b|aarch64] sh tests/act_tcp_check.sh [--backend elf|air-m4b|aarch64] [work-dir]
+# Usage: [TARGET=x86-64|aarch64] sh tests/act_tcp_check.sh [--target x86-64|aarch64] [work-dir]
 set -eu
-usage() { echo "Usage: $0 [--backend elf|air-m4b|aarch64] [work-dir]"; }
-BACKEND="${BACKEND:-elf}"
+usage() { echo "Usage: $0 [--target x86-64|aarch64] [work-dir]"; }
+TARGET="${TARGET:-x86-64}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    --backend)
-      [ "$#" -ge 2 ] || { echo "ERROR: --backend requires elf|air-m4b|aarch64" >&2; exit 2; }
-      BACKEND="$2"; shift 2 ;;
-    --backend=*) BACKEND="${1#--backend=}"; shift ;;
+    --target)
+      [ "$#" -ge 2 ] || { echo "ERROR: --target requires x86-64|aarch64" >&2; exit 2; }
+      TARGET="$2"; shift 2 ;;
+    --target=*) TARGET="${1#--target=}"; shift ;;
     --) shift; break ;;
     -*) echo "ERROR: unknown option '$1'" >&2; exit 2 ;;
     *) break ;;
@@ -38,9 +38,8 @@ done
 RUN_PFX=""
 FLOOD_RSS_MAX=80000
 STALE_RSS_MAX=348160
-case "$BACKEND" in
-  elf) COMP_CALL="xa-compile-to-elf-packed" ;;
-  air-m4b) COMP_CALL="xa-compile-air-m4b-elf-packed" ;;
+case "$TARGET" in
+  x86-64) COMP_CALL="xa-compile-air-m4b-elf-packed" ;;
   aarch64)
     COMP_CALL="xa-compile-air-a64-to-elf-packed"
     if command -v qemu-aarch64 >/dev/null 2>&1; then RUN_PFX="$(command -v qemu-aarch64)"
@@ -51,14 +50,14 @@ case "$BACKEND" in
     fi
     FLOOD_RSS_MAX=160000
     STALE_RSS_MAX=430080 ;;
-  *) echo "ERROR: unknown BACKEND '$BACKEND' (expected elf, air-m4b, or aarch64)" >&2; exit 2 ;;
+  *) echo "ERROR: unknown TARGET '$TARGET' (expected x86-64 or aarch64)" >&2; exit 2 ;;
 esac
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "[SKIP] act_tcp_check ($BACKEND): python3 not found"; exit 0
+  echo "[SKIP] act_tcp_check ($TARGET): python3 not found"; exit 0
 fi
 if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
 if [ ! -x /usr/bin/time ]; then
-  echo "[SKIP] act_tcp_check ($BACKEND): /usr/bin/time not found"; exit 0
+  echo "[SKIP] act_tcp_check ($TARGET): /usr/bin/time not found"; exit 0
 fi
 . "$(dirname -- "$0")/act_harness_common.sh"
 act_init "${1:-${TMPDIR:-/tmp}}"
@@ -237,7 +236,7 @@ SP=$ACT_PID; SS=$ACT_SERVER
 python3 -I "$W/flood.py" "$ACT_PORT" "$W"
 act_wait_server "$SP" "$SS"
 rss=$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$W/slow.out")
-echo "flooded listener max RSS ($BACKEND): ${rss} KiB"
+echo "flooded listener max RSS ($TARGET): ${rss} KiB"
 [ "${rss:-999999999}" -lt "$FLOOD_RSS_MAX" ] || { echo "FAIL: listener RSS not bounded by the remote backpressure cap"; fail=1; }
 # --- 3. head-of-line blocking: connection 1 floods the busy main actor (never receives), connection 2 sends 2 MiB to actor B ---
 cat > "$W/hol.aln" <<'AL'
@@ -318,7 +317,7 @@ grep -q "^handshake after timeout: OK\$" "$W/aband.cl" || { echo "FAIL: abandone
 at=$(sed -n 's/^threads after 35s //p' "$W/aband.cl")
 [ "${at:-9999}" -lt 30 ] || { echo "FAIL: abandoned reader threads not released ($at left)"; fail=1; }
 srss=$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$W/stale.out")
-echo "stale-orphan listener max RSS ($BACKEND): ${srss} KiB"
+echo "stale-orphan listener max RSS ($TARGET): ${srss} KiB"
 [ "${srss:-999999999}" -lt "$STALE_RSS_MAX" ] || { echo "FAIL: orphaned remote bytes not hard-bounded (RSS ${srss} KiB, $(cat "$W/stale.cl" 2>/dev/null))"; fail=1; }
-[ $fail -eq 0 ] && echo "act_tcp_check ($BACKEND): PASS"
+[ $fail -eq 0 ] && echo "act_tcp_check ($TARGET): PASS"
 exit $fail

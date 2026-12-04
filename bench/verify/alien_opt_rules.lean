@@ -113,7 +113,7 @@ instance (n : Int) : Decidable (isFixnumInt n) :=
 @[simp] def decodeFixBV (w : UInt64) : BitVec 61 :=
   BitVec.setWidth 61 (w.toBitVec >>> 3)
 
-/-- Exact x86-64 low-tagged machine operations from `src/xa_rt_num.aln`. -/
+/-- Exact x86-64 low-tagged machine operations from `src/xa_air_rt_w1_num.aln`. -/
 @[simp] def rawFxAdd (a b : UInt64) : UInt64 := a + b
 @[simp] def rawFxSub (a b : UInt64) : UInt64 := a - b
 @[simp] def rawFxMul (a b : UInt64) : UInt64 := (sar64 a 3) * b
@@ -650,7 +650,7 @@ inductive isProperList : OptVal → Prop where
   | .ok v => if isTruthyBool v then .ok v else b
   | .mv v v2 rest => if isTruthyBool v then .mv v v2 rest else b
 
-/-- Exact list primitives matching `src/xa_rt_prims.aln` (`rt_b_cons`/`car`/`cdr`/`reverse`/`append`).
+/-- Exact list primitives matching `src/xa_air_rt_w1_data.aln` (`rt_b_cons`/`car`/`cdr`/`reverse`/`append`).
     Strict call arguments truncate multi-value inputs to their primary value. -/
 @[simp] def evalCons (ra rb : EvalRes) : EvalRes :=
   match ra.primary?, rb.primary? with
