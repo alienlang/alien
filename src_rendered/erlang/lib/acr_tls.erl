@@ -2,7 +2,7 @@
 % effects: spawn=3
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
--export_type([field/0, tlsrecord/0, tlsposths/0]).
+-export_type([field/0, tlsrecord/0, tlsposths/0, httpsreapermsg/0]).
 
 %% Represent an unsigned 64-bit word as two independent fixnum lanes.
 -record(word64, {hi, lo}).
@@ -38,6 +38,9 @@
 
 %% Post-handshake reassembly result: complete messages, held fragments, bytes held, full length or -1.
 -type tlsposths() :: {list(string()), list(string()), integer(), integer()}.
+
+%% Internal messages handled by the HTTPS connection reaper actor.
+-type httpsreapermsg() :: atom() | {atom(), list(integer() | pid())}.
 
 % module acr_tls
 

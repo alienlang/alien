@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Once a polymorphic `map` value unification variable binds to a closed union, invariance still rejects a
+;; second `map` with a narrower value type.
+(def (same-map k v) ((m1 (map k v)) (m2 (map k v))) -> i64
+  (+ (len m1) (len m2)))
+
+(def bad ((a (map str (or i64 str))) (b (map str i64))) -> i64
+  (same-map a b))
+
+(def main () -> i64 0)

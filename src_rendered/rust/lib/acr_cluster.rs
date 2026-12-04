@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 36 fns, 2 structs | 29 effectful]
+// [Alien pure view (rust) | 37 fns, 3 structs | 29 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -8,20 +8,44 @@
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_cluster {
-    // export: clusternode, clustertlslistener, demonitor, cluster-start, cluster-reg-pid, cluster-connect, cluster-register, cluster-whereis, cluster-unregister, cluster-nodes, cluster-stop, cluster-tls-listen, cluster-tls-port, cluster-tls-stop, cluster-tls-connect-pinned, cluster-tls-send, cluster-tls-close
+    // export: clusternode, clustertlslistener, clusterregmsg, demonitor, cluster-start, cluster-reg-pid, cluster-connect, cluster-register, cluster-whereis, cluster-unregister, cluster-nodes, cluster-stop, cluster-tls-listen, cluster-tls-port, cluster-tls-stop, cluster-tls-connect-pinned, cluster-tls-send, cluster-tls-close
 
     use acr_net as net;
 
     use acr_tls as tls;
 
+    /// Opaque actor handle stored in the cluster registry (the registry only monitors and returns it).
+    pub type RegTargetPid = Pid<Symbol>;
+
+    /// Serializable name->pid entry used during peer synchronization.
+    pub type RegAlistEntry = (String, Vec<RegTargetPid>);
+
+    /// Reply messages sent back to local cluster-* callers.
+    pub type RegCallerReply = (Symbol, Vec<AlienVal<(bool, Option<RegTargetPid>, Vec<i64>)>>);
+
+    /// Messages accepted by a cluster registry coordinator actor (local commands and peer gossip).
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum ClusterRegMsg {
+        RegCmdRegister(Pid<RegCallerReply>, String, RegTargetPid),
+        RegCmdWhereis(Pid<RegCallerReply>, String),
+        RegCmdUnregister(Pid<RegCallerReply>, String),
+        RegCmdNodes(Pid<RegCallerReply>),
+        RegCmdAddPeer(Pid<RegCallerReply>, i64, String, Pid<ClusterRegMsg>),
+        RegCmdStop(Pid<RegCallerReply>),
+        RegPeerHello(i64, String, i64, Pid<ClusterRegMsg>, Vec<RegAlistEntry>, Pid<RegCallerReply>),
+        RegPeerHelloAck(i64, Pid<ClusterRegMsg>, Vec<RegAlistEntry>, Pid<RegCallerReply>),
+        RegPeerReg(String, RegTargetPid),
+        RegPeerUnreg(String, RegTargetPid),
+    }
+
     /// Handle to a running local ACR cluster registry node.
     pub struct ClusterNode {
         pub node_id: i64,
         pub port: i64,
-        pub reg_pid: Pid,
+        pub reg_pid: Pid<ClusterRegMsg>,
     }
 
-    pub fn make_clusternode(node_id: i64, port: i64, reg_pid: Pid) -> ClusterNode {
+    pub fn make_clusternode(node_id: i64, port: i64, reg_pid: Pid<ClusterRegMsg>) -> ClusterNode {
         ClusterNode { node_id, port, reg_pid }
     }
 
@@ -31,10 +55,10 @@ pub mod acr_cluster {
         pub port: i64,
         pub cert_der: String,
         pub pub_key: String,
-        pub srv_pid: Pid,
+        pub srv_pid: Pid<Symbol>,
     }
 
-    pub fn make_clustertlslistener(lfd: i64, port: i64, cert_der: String, pub_key: String, srv_pid: Pid) -> ClusterTlsListener {
+    pub fn make_clustertlslistener(lfd: i64, port: i64, cert_der: String, pub_key: String, srv_pid: Pid<Symbol>) -> ClusterTlsListener {
         ClusterTlsListener { lfd, port, cert_der, pub_key, srv_pid }
     }
 
@@ -62,7 +86,7 @@ pub mod acr_cluster {
 
     /// Convert a name->pid registry map into a serializable list of (list name pid) entries.
     // local
-    fn names_to_alist_loop(ks: Vec<String>, names: HashMap<String, Pid>, acc: Vec<(String, Vec<Pid>)>) -> Vec<(String, Vec<Pid>)> {
+    fn names_to_alist_loop(ks: Vec<String>, names: HashMap<String, RegTargetPid>, acc: Vec<RegAlistEntry>) -> Vec<RegAlistEntry> {
         if ks.is_none() {
             acc
         } else {
@@ -77,14 +101,14 @@ pub mod acr_cluster {
 
     /// Serialize all active registry name bindings for initial peer synchronization.
     // local
-    fn names_to_alist(names: HashMap<String, Pid>) -> Vec<(String, Vec<Pid>)> {
+    fn names_to_alist(names: HashMap<String, RegTargetPid>) -> Vec<RegAlistEntry> {
         names_to_alist_loop(map_keys(names), names, None)
     }
 
     /// Broadcast a wire message to every connected peer registry actor in peers.
     // local
     // !caps: (!actors !try)
-    fn broadcast_peers_loop<M>(ks: Vec<i64>, peers: HashMap<i64, Pid>, msg: M) -> bool {
+    fn broadcast_peers_loop<M>(ks: Vec<i64>, peers: HashMap<i64, Pid<M>>, msg: M) -> bool {
         if ks.is_none() {
             true
         } else {
@@ -104,7 +128,7 @@ pub mod acr_cluster {
     /// Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
     // local
     // !caps: (!actors !try)
-    fn broadcast_peers<M>(peers: HashMap<i64, Pid>, msg: M) -> bool {
+    fn broadcast_peers<M>(peers: HashMap<i64, Pid<M>>, msg: M) -> bool {
         broadcast_peers_loop(map_keys(peers), peers, msg)
     }
 
@@ -140,7 +164,7 @@ pub mod acr_cluster {
 
     /// Collect all registered names currently bound to target-pid.
     // local
-    fn find_names_for_pid(ks: Vec<String>, names: HashMap<String, Pid>, target: Pid, acc: Vec<String>) -> Vec<String> {
+    fn find_names_for_pid(ks: Vec<String>, names: HashMap<String, RegTargetPid>, target: RegTargetPid, acc: Vec<String>) -> Vec<String> {
         if ks.is_none() {
             acc
         } else {
@@ -156,12 +180,12 @@ pub mod acr_cluster {
     /// Remove a list of names from names and broadcast peer-unreg notices for dead-pid.
     // local
     // !caps: (!actors !try)
-    fn evict_names_loop(ks: Vec<String>, names: HashMap<String, Pid>, peers: HashMap<i64, Pid>, dead_pid: Pid) -> HashMap<String, Pid> {
+    fn evict_names_loop(ks: Vec<String>, names: HashMap<String, RegTargetPid>, peers: HashMap<i64, Pid<ClusterRegMsg>>, dead_pid: RegTargetPid) -> HashMap<String, RegTargetPid> {
         if ks.is_none() {
             names
         } else {
             let k = head(ks);
-            broadcast_peers(peers, vec![sym("peer-unreg"), k, dead_pid]);
+            broadcast_peers(peers, acr_cluster::ClusterRegMsg::RegPeerUnreg(k, dead_pid));
             evict_names_loop(tail(ks), map_del(names, k), peers, dead_pid)
         }
     }
@@ -170,7 +194,7 @@ pub mod acr_cluster {
     /// Returns (vec names2 rmon-names2 name-rmons2).
     // local
     // !caps: (!actors !dyn)
-    fn reg_bind_name(name: String, target: Pid, names: HashMap<String, Pid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> (HashMap<String, Pid>, HashMap<i64, String>, HashMap<String, i64>) {
+    fn reg_bind_name(name: String, target: RegTargetPid, names: HashMap<String, RegTargetPid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> (HashMap<String, RegTargetPid>, HashMap<i64, String>, HashMap<String, i64>) {
         let had_old = name_rmons.contains_key(name);
         let old_ref = (if al_truthy(had_old) { name_rmons.get(name) } else { 0 });
         let _dm = (if al_truthy(had_old) { demonitor(old_ref) } else { None });
@@ -189,7 +213,7 @@ pub mod acr_cluster {
     /// Merge a synced (list (list name pid) ...) alist from a peer into local registry state.
     // local
     // !caps: (!actors !dyn)
-    fn reg_merge_alist(entries: Vec<(String, Vec<Pid>)>, names: HashMap<String, Pid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> (HashMap<String, Pid>, HashMap<i64, String>, HashMap<String, i64>) {
+    fn reg_merge_alist(entries: Vec<RegAlistEntry>, names: HashMap<String, RegTargetPid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>) -> (HashMap<String, RegTargetPid>, HashMap<i64, String>, HashMap<String, i64>) {
         if entries.is_none() {
             vec![names, rmon_names, name_rmons]
         } else {
@@ -209,7 +233,7 @@ pub mod acr_cluster {
     /// Returns (vec peers2 peer-rmons2 node-rmons2).
     // local
     // !caps: (!actors !dyn)
-    fn reg_track_peer(peer_nid: i64, peer_reg: Pid, peers: HashMap<i64, Pid>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>) -> (HashMap<i64, Pid>, HashMap<i64, i64>, HashMap<i64, i64>) {
+    fn reg_track_peer(peer_nid: i64, peer_reg: Pid<ClusterRegMsg>, peers: HashMap<i64, Pid<ClusterRegMsg>>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>) -> (HashMap<i64, Pid<ClusterRegMsg>>, HashMap<i64, i64>, HashMap<i64, i64>) {
         let had_old = node_rmons.contains_key(peer_nid);
         let old_ref = (if al_truthy(had_old) { node_rmons.get(peer_nid) } else { 0 });
         let _dm = (if al_truthy(had_old) { demonitor(old_ref) } else { None });
@@ -225,128 +249,21 @@ pub mod acr_cluster {
         }
     }
 
+    /// Erase the message-type parameter of a pid for storage in the heterogeneous named registry.
+    /// The registry never sends user messages to registered pids; it only monitors and returns them.
+    // local
+    fn reg_erase_pid<M>(p: Pid<M>) -> RegTargetPid {
+        nth(0, vec![p, sym("pid")])
+    }
+
     /// Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
     // local
     // !caps: (!net !actors !try !dyn)
-    fn reg_loop(my_nid: i64, my_port: i64, names: HashMap<String, Pid>, peers: HashMap<i64, Pid>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>) -> Symbol {
+    fn reg_loop(my_nid: i64, my_port: i64, names: HashMap<String, RegTargetPid>, peers: HashMap<i64, Pid<ClusterRegMsg>>, rmon_names: HashMap<i64, String>, name_rmons: HashMap<String, i64>, peer_rmons: HashMap<i64, i64>, node_rmons: HashMap<i64, i64>) -> Symbol {
         let msg = recv();
-        if (!pairp(msg)) {
-            reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
-        } else {
+        if pairp(msg) {
             let tag = head(msg);
-            if al_eq(tag, sym("cmd-register")) {
-                let reply_to = nth(1, msg);
-                let nm = nth(2, msg);
-                let tp = nth(3, msg);
-                let upd = reg_bind_name(nm, tp, names, rmon_names, name_rmons);
-                let names2 = al_at(upd, 0);
-                let rmon_names2 = al_at(upd, 1);
-                let name_rmons2 = al_at(upd, 2);
-                broadcast_peers(peers, vec![sym("peer-reg"), nm, tp]);
-                send(reply_to, vec![sym("reg-ok"), true]);
-                reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("cmd-whereis")) {
-                let reply_to = nth(1, msg);
-                let nm = nth(2, msg);
-                let res = (if names.contains_key(nm) { names.get(nm) } else { None });
-                send(reply_to, vec![sym("whereis-reply"), res]);
-                reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("cmd-unregister")) {
-                let reply_to = nth(1, msg);
-                let nm = nth(2, msg);
-                let had = names.contains_key(nm);
-                let old_pid = (if al_truthy(had) { names.get(nm) } else { self_() });
-                let had_r = name_rmons.contains_key(nm);
-                let old_ref = (if al_truthy(had_r) { name_rmons.get(nm) } else { 0 });
-                let _dm = (if al_truthy(had_r) { demonitor(old_ref) } else { None });
-                let names2 = (if al_truthy(had) { map_del(names, nm) } else { names });
-                let rmon_names2 = (if al_truthy(had_r) { map_del(rmon_names, old_ref) } else { rmon_names });
-                let name_rmons2 = (if al_truthy(had_r) { map_del(name_rmons, nm) } else { name_rmons });
-                if al_truthy(had) {
-                    broadcast_peers(peers, vec![sym("peer-unreg"), nm, old_pid]);
-                }
-                send(reply_to, vec![sym("unreg-ok"), had]);
-                reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("cmd-nodes")) {
-                let reply_to = nth(1, msg);
-                send(reply_to, vec![sym("nodes-reply"), cons(my_nid, map_keys(peers))]);
-                reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("cmd-add-peer")) {
-                let reply_to = nth(1, msg);
-                let peer_nid = nth(2, msg);
-                let peer_host = nth(3, msg);
-                let peer_reg = nth(4, msg);
-                let pupd = reg_track_peer(peer_nid, peer_reg, peers, peer_rmons, node_rmons);
-                let peers2 = al_at(pupd, 0);
-                let peer_rmons2 = al_at(pupd, 1);
-                let node_rmons2 = al_at(pupd, 2);
-                xa_try(
-                    (|| {
-                        send(
-                            peer_reg,
-                            vec![sym("peer-hello"), my_nid, peer_host, my_port, self_(), names_to_alist(names), reply_to]
-                        )
-                    })
-                );
-                reg_loop(my_nid, my_port, names, peers2, rmon_names, name_rmons, peer_rmons2, node_rmons2)
-            } else if al_eq(tag, sym("peer-hello")) {
-                let from_nid = nth(1, msg);
-                let from_host = nth(2, msg);
-                let from_port = nth(3, msg);
-                let from_reg = nth(4, msg);
-                let from_alist = nth(5, msg);
-                let waiter = nth(6, msg);
-                let _conn = if ((!peers.contains_key(from_nid)) && stringp(from_host) && numberp(from_port) && (from_port > 0)) {
-                    xa_try(
-                        (|| {
-                            node_connect(from_nid, from_host, from_port)
-                        })
-                    )
-                } else {
-                    None
-                };
-                let pupd = reg_track_peer(from_nid, from_reg, peers, peer_rmons, node_rmons);
-                let peers2 = al_at(pupd, 0);
-                let peer_rmons2 = al_at(pupd, 1);
-                let node_rmons2 = al_at(pupd, 2);
-                let mupd = reg_merge_alist(from_alist, names, rmon_names, name_rmons);
-                let names2 = al_at(mupd, 0);
-                let rmon_names2 = al_at(mupd, 1);
-                let name_rmons2 = al_at(mupd, 2);
-                xa_try(
-                    (|| {
-                        send(from_reg, vec![sym("peer-hello-ack"), my_nid, self_(), names_to_alist(names), waiter])
-                    })
-                );
-                reg_loop(my_nid, my_port, names2, peers2, rmon_names2, name_rmons2, peer_rmons2, node_rmons2)
-            } else if al_eq(tag, sym("peer-hello-ack")) {
-                let from_alist = nth(3, msg);
-                let waiter = nth(4, msg);
-                let mupd = reg_merge_alist(from_alist, names, rmon_names, name_rmons);
-                let names2 = al_at(mupd, 0);
-                let rmon_names2 = al_at(mupd, 1);
-                let name_rmons2 = al_at(mupd, 2);
-                if al_truthy(pidp(waiter)) {
-                    send(waiter, vec![sym("peer-connected"), true]);
-                }
-                reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("peer-reg")) {
-                let nm = nth(1, msg);
-                let tp = nth(2, msg);
-                let upd = reg_bind_name(nm, tp, names, rmon_names, name_rmons);
-                reg_loop(my_nid, my_port, al_at(upd, 0), peers, al_at(upd, 1), al_at(upd, 2), peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("peer-unreg")) {
-                let nm = nth(1, msg);
-                let tp = nth(2, msg);
-                let matches = (names.contains_key(nm) && (names.get(nm) == tp));
-                let had_r = (if al_truthy(matches) { name_rmons.contains_key(nm) } else { None });
-                let old_ref = (if al_truthy(had_r) { name_rmons.get(nm) } else { 0 });
-                let _dm = (if al_truthy(had_r) { demonitor(old_ref) } else { None });
-                let names2 = (if al_truthy(matches) { map_del(names, nm) } else { names });
-                let rmon_names2 = (if al_truthy(had_r) { map_del(rmon_names, old_ref) } else { rmon_names });
-                let name_rmons2 = (if al_truthy(had_r) { map_del(name_rmons, nm) } else { name_rmons });
-                reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
-            } else if al_eq(tag, sym("down")) {
+            if al_eq(tag, sym("down")) {
                 let dead_pid = nth(1, msg);
                 let victims = if al_truthy(pidp(dead_pid)) {
                     find_names_for_pid(map_keys(names), names, dead_pid, None)
@@ -382,15 +299,127 @@ pub mod acr_cluster {
                     node_rmons
                 };
                 reg_loop(my_nid, my_port, names1, peers1, rmon_names1, name_rmons1, peer_rmons1, node_rmons1)
-            } else if al_eq(tag, sym("cmd-stop")) {
-                let reply_to = nth(1, msg);
-                demonitor_str_refs(map_keys(name_rmons), name_rmons);
-                demonitor_i64_refs(map_keys(node_rmons), node_rmons);
-                send(reply_to, vec![sym("stopped"), true]);
-                sym("stopped")
             } else {
                 reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
             }
+        } else if al_truthy(clusterregmsg_p(msg)) {
+            match msg {
+                acr_cluster::ClusterRegMsg::RegCmdRegister(reply_to, nm, tp) => {
+                    let upd = reg_bind_name(nm, tp, names, rmon_names, name_rmons);
+                    let names2 = al_at(upd, 0);
+                    let rmon_names2 = al_at(upd, 1);
+                    let name_rmons2 = al_at(upd, 2);
+                    broadcast_peers(peers, acr_cluster::ClusterRegMsg::RegPeerReg(nm, tp));
+                    send(reply_to, vec![sym("reg-ok"), true]);
+                    reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
+                }
+                acr_cluster::ClusterRegMsg::RegCmdWhereis(reply_to, nm) => {
+                    let res = (if names.contains_key(nm) { names.get(nm) } else { None });
+                    send(reply_to, vec![sym("whereis-reply"), res]);
+                    reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
+                }
+                acr_cluster::ClusterRegMsg::RegCmdUnregister(reply_to, nm) => {
+                    let had = names.contains_key(nm);
+                    let old_pid = (if al_truthy(had) { names.get(nm) } else { self_() });
+                    let had_r = name_rmons.contains_key(nm);
+                    let old_ref = (if al_truthy(had_r) { name_rmons.get(nm) } else { 0 });
+                    let _dm = (if al_truthy(had_r) { demonitor(old_ref) } else { None });
+                    let names2 = (if al_truthy(had) { map_del(names, nm) } else { names });
+                    let rmon_names2 = (if al_truthy(had_r) { map_del(rmon_names, old_ref) } else { rmon_names });
+                    let name_rmons2 = (if al_truthy(had_r) { map_del(name_rmons, nm) } else { name_rmons });
+                    if al_truthy(had) {
+                        broadcast_peers(peers, acr_cluster::ClusterRegMsg::RegPeerUnreg(nm, old_pid));
+                    }
+                    send(reply_to, vec![sym("unreg-ok"), had]);
+                    reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
+                }
+                acr_cluster::ClusterRegMsg::RegCmdNodes(reply_to) => {
+                    send(reply_to, vec![sym("nodes-reply"), cons(my_nid, map_keys(peers))]);
+                    reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
+                }
+                acr_cluster::ClusterRegMsg::RegCmdAddPeer(reply_to, peer_nid, peer_host, peer_reg) => {
+                    let pupd = reg_track_peer(peer_nid, peer_reg, peers, peer_rmons, node_rmons);
+                    let peers2 = al_at(pupd, 0);
+                    let peer_rmons2 = al_at(pupd, 1);
+                    let node_rmons2 = al_at(pupd, 2);
+                    xa_try(
+                        (|| {
+                            send(
+                                peer_reg,
+                                acr_cluster::ClusterRegMsg::RegPeerHello(
+                                    my_nid,
+                                    peer_host,
+                                    my_port,
+                                    self_(),
+                                    names_to_alist(names),
+                                    reply_to
+                                )
+                            )
+                        })
+                    );
+                    reg_loop(my_nid, my_port, names, peers2, rmon_names, name_rmons, peer_rmons2, node_rmons2)
+                }
+                acr_cluster::ClusterRegMsg::RegPeerHello(from_nid, from_host, from_port, from_reg, from_alist, waiter) => {
+                    let _conn = if ((!peers.contains_key(from_nid)) && stringp(from_host) && numberp(from_port) && (from_port > 0)) {
+                        xa_try(
+                            (|| {
+                                node_connect(from_nid, from_host, from_port)
+                            })
+                        )
+                    } else {
+                        None
+                    };
+                    let pupd = reg_track_peer(from_nid, from_reg, peers, peer_rmons, node_rmons);
+                    let peers2 = al_at(pupd, 0);
+                    let peer_rmons2 = al_at(pupd, 1);
+                    let node_rmons2 = al_at(pupd, 2);
+                    let mupd = reg_merge_alist(from_alist, names, rmon_names, name_rmons);
+                    let names2 = al_at(mupd, 0);
+                    let rmon_names2 = al_at(mupd, 1);
+                    let name_rmons2 = al_at(mupd, 2);
+                    xa_try(
+                        (|| {
+                            send(
+                                from_reg,
+                                acr_cluster::ClusterRegMsg::RegPeerHelloAck(my_nid, self_(), names_to_alist(names), waiter)
+                            )
+                        })
+                    );
+                    reg_loop(my_nid, my_port, names2, peers2, rmon_names2, name_rmons2, peer_rmons2, node_rmons2)
+                }
+                acr_cluster::ClusterRegMsg::RegPeerHelloAck(_from_nid, _from_reg, from_alist, waiter) => {
+                    let mupd = reg_merge_alist(from_alist, names, rmon_names, name_rmons);
+                    let names2 = al_at(mupd, 0);
+                    let rmon_names2 = al_at(mupd, 1);
+                    let name_rmons2 = al_at(mupd, 2);
+                    if al_truthy(pidp(waiter)) {
+                        send(waiter, vec![sym("peer-connected"), true]);
+                    }
+                    reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
+                }
+                acr_cluster::ClusterRegMsg::RegPeerReg(nm, tp) => {
+                    let upd = reg_bind_name(nm, tp, names, rmon_names, name_rmons);
+                    reg_loop(my_nid, my_port, al_at(upd, 0), peers, al_at(upd, 1), al_at(upd, 2), peer_rmons, node_rmons)
+                }
+                acr_cluster::ClusterRegMsg::RegPeerUnreg(nm, tp) => {
+                    let matches = (names.contains_key(nm) && (names.get(nm) == tp));
+                    let had_r = (if al_truthy(matches) { name_rmons.contains_key(nm) } else { None });
+                    let old_ref = (if al_truthy(had_r) { name_rmons.get(nm) } else { 0 });
+                    let _dm = (if al_truthy(had_r) { demonitor(old_ref) } else { None });
+                    let names2 = (if al_truthy(matches) { map_del(names, nm) } else { names });
+                    let rmon_names2 = (if al_truthy(had_r) { map_del(rmon_names, old_ref) } else { rmon_names });
+                    let name_rmons2 = (if al_truthy(had_r) { map_del(name_rmons, nm) } else { name_rmons });
+                    reg_loop(my_nid, my_port, names2, peers, rmon_names2, name_rmons2, peer_rmons, node_rmons)
+                }
+                acr_cluster::ClusterRegMsg::RegCmdStop(reply_to) => {
+                    demonitor_str_refs(map_keys(name_rmons), name_rmons);
+                    demonitor_i64_refs(map_keys(node_rmons), node_rmons);
+                    send(reply_to, vec![sym("stopped"), true]);
+                    sym("stopped")
+                }
+            }
+        } else {
+            reg_loop(my_nid, my_port, names, peers, rmon_names, name_rmons, peer_rmons, node_rmons)
         }
     }
 
@@ -423,17 +452,17 @@ pub mod acr_cluster {
     }
 
     /// Return the registry coordinator actor pid of a running ClusterNode.
-    pub fn cluster_reg_pid(cluster: ClusterNode) -> Pid {
+    pub fn cluster_reg_pid(cluster: ClusterNode) -> Pid<ClusterRegMsg> {
         clusternode_reg_pid(cluster)
     }
 
     /// Connect this cluster node to a remote peer node, install bidirectional remote monitors, and sync names.
     // !caps: (!net !actors !dyn)
-    pub fn cluster_connect(cluster: ClusterNode, peer_node_id: i64, host: String, peer_port: i64, peer_reg_pid: Pid) -> bool {
+    pub fn cluster_connect(cluster: ClusterNode, peer_node_id: i64, host: String, peer_port: i64, peer_reg_pid: Pid<ClusterRegMsg>) -> bool {
         node_connect(peer_node_id, host, peer_port);
         send(
             clusternode_reg_pid(cluster),
-            vec![sym("cmd-add-peer"), self_(), peer_node_id, host, peer_reg_pid]
+            acr_cluster::ClusterRegMsg::RegCmdAddPeer(self_(), peer_node_id, host, peer_reg_pid)
         );
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
@@ -453,8 +482,11 @@ pub mod acr_cluster {
 
     /// Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
     // !caps: (!actors !dyn)
-    pub fn cluster_register(cluster: ClusterNode, name: String, target_pid: Pid) -> bool {
-        send(clusternode_reg_pid(cluster), vec![sym("cmd-register"), self_(), name, target_pid]);
+    pub fn cluster_register<M>(cluster: ClusterNode, name: String, target_pid: Pid<M>) -> bool {
+        send(
+            clusternode_reg_pid(cluster),
+            acr_cluster::ClusterRegMsg::RegCmdRegister(self_(), name, reg_erase_pid(target_pid))
+        );
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
             None => {
@@ -473,8 +505,8 @@ pub mod acr_cluster {
 
     /// Look up the live pid (local or remote) registered under name across the cluster, or return nil.
     // !caps: (!actors !dyn)
-    pub fn cluster_whereis(cluster: ClusterNode, name: String) -> Option<Pid> {
-        send(clusternode_reg_pid(cluster), vec![sym("cmd-whereis"), self_(), name]);
+    pub fn cluster_whereis<M>(cluster: ClusterNode, name: String) -> Option<Pid<M>> {
+        send(clusternode_reg_pid(cluster), acr_cluster::ClusterRegMsg::RegCmdWhereis(self_(), name));
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
             None => {
@@ -498,7 +530,7 @@ pub mod acr_cluster {
     /// Remove name from the cluster registry and propagate unregistration to connected peers.
     // !caps: (!actors !dyn)
     pub fn cluster_unregister(cluster: ClusterNode, name: String) -> bool {
-        send(clusternode_reg_pid(cluster), vec![sym("cmd-unregister"), self_(), name]);
+        send(clusternode_reg_pid(cluster), acr_cluster::ClusterRegMsg::RegCmdUnregister(self_(), name));
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
             None => {
@@ -518,7 +550,7 @@ pub mod acr_cluster {
     /// Return the list of currently connected live cluster node IDs (including this node).
     // !caps: (!actors !dyn)
     pub fn cluster_nodes(cluster: ClusterNode) -> Vec<i64> {
-        send(clusternode_reg_pid(cluster), vec![sym("cmd-nodes"), self_()]);
+        send(clusternode_reg_pid(cluster), acr_cluster::ClusterRegMsg::RegCmdNodes(self_()));
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
             None => {
@@ -538,7 +570,7 @@ pub mod acr_cluster {
     /// Cleanly stop the local cluster registry actor and cancel its active remote monitors.
     // !caps: (!actors !dyn)
     pub fn cluster_stop(cluster: ClusterNode) -> bool {
-        send(clusternode_reg_pid(cluster), vec![sym("cmd-stop"), self_()]);
+        send(clusternode_reg_pid(cluster), acr_cluster::ClusterRegMsg::RegCmdStop(self_()));
         let __xar_msg = recv_timeout(5000); // recv-match
         match __xar_msg {
             None => {

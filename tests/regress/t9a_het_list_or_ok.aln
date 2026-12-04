@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Heterogeneous `(list ...)`, `(vec ...)`, and quoted lists carry their element types into closed-union
+;; containers, `(pair ...)` views, and typed `(pid (or ...))` sends, and `reverse` reverses those slots.
+(def want-l ((xs (list (or sym i64)))) -> i64 (len xs))
+
+(def want-v ((xs (vec (or sym i64)))) -> i64 (len xs))
+
+(def want-p ((xs (pair sym (list i64)))) -> i64 (+ (len xs) (car (cdr xs))))
+
+(def want-rev ((xs (pair i64 (list sym)))) -> i64 (car xs))
+
+(def check-send ((p (pid (or sym (pair sym (list i64)))))) -> i64 !actors
+  (if (= 0 1)
+    (progn (send p 'stop) (send p (list 'go 7)) 0)
+    1))
+
+(def main () -> (list i64) (!net !actors)
+  (list (want-l (list 'a 1))
+        (want-l '(a 2))
+        (want-v (vec 'a 3))
+        (want-p (list 'a 4))
+        (want-rev (reverse (list 'a 5)))
+        (check-send (make-pid 1 0))))

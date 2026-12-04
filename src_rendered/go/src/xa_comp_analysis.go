@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2125 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2127 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -26407,14 +26407,27 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 				return alCons(nil, subst)
 			}
 		} else if (pairp(t1) && alEqual(alHead(t1), "h") && pairp(t2) && alEqual(alHead(t2), "g")) {
-			if (alEqual(nth(1, t1), "vec") && alEqual(nth(1, t2), "tuple")) {
-				lits := xaNthSafe(2, t1)
-				es := nth(2, t2)
+			hc := nth(1, t1)
+			lits := xaNthSafe(2, t1)
+			gc := nth(1, t2)
+			es := nth(2, t2)
+			if (alEqual(hc, "vec") && alEqual(gc, "tuple")) {
 				if (pairp(lits) && alEqual(xaListLen(lits), xaListLen(es))) {
 					return xaGtypUnifyLoopN(xaGtypPushPairs(lits, es, rem), subst, n)
 				} else {
 					return alCons(nil, subst)
 				}
+			} else if (pairp(lits) &&
+				alEqual(hc, gc) &&
+				(alEqual(hc, "list") || alEqual(hc, "vec")) &&
+				alEqual(xaListLen(es), 1)) {
+				return xaGtypUnifyLoopN(xaGtypPushAllToOne(lits, alHead(es), rem), subst, n)
+			} else if (pairp(lits) && alEqual(hc, "list") && alEqual(gc, "pair") && alEqual(xaListLen(es), 2)) {
+				return xaGtypUnifyLoopN(
+					alCons(alCons(alHead(lits), nth(0, es)), alCons(alCons(func() any { if (alTail(lits) == nil) { return "nil" }; return []any{"h", "list", alTail(lits)} }(), nth(1, es)), rem)),
+					subst,
+					n,
+				)
 			} else if alTruthy(xaGtypHetCompatGP(t1, t2, subst)) {
 				return xaGtypUnifyLoopN(rem, subst, n)
 			} else {
@@ -26575,13 +26588,50 @@ func xaGtypOrSetEqP(as any, bs any) any {
 	return alAnd(alEqual(xaListLen(as), xaListLen(bs)), func() any { return xaGtypOrSubsetP(as, bs) })
 }
 
+// Tests whether `x` matches some member of union list `bs` under recursive structural invariance.
+func xaGtypInvOrHasP(x any, bs any, subst any) any {
+	if (bs == nil) {
+		return nil
+	} else if alTruthy(xaGtypInvEqLoop([]any{alCons(x, alHead(bs))}, subst)) {
+		return true
+	} else {
+		return xaGtypInvOrHasP(x, alTail(bs), subst)
+	}
+}
+
+// Tests whether every member of `as` has a structurally invariant match in `bs` under `subst`.
+func xaGtypInvOrSubP(as any, bs any, subst any) any {
+	if (as == nil) {
+		return true
+	} else if alTruthy(xaGtypInvOrHasP(alHead(as), bs, subst)) {
+		return xaGtypInvOrSubP(alTail(as), bs, subst)
+	} else {
+		return nil
+	}
+}
+
 // Invariance guard for a container's type argument: a closed union may only meet an identical union
-// there, because `(pid (or i64 str))` and `(pid i64)` must stay distinct message protocols.
+// there (or an open `any`/`__err__`/`uv` slot so inference and polymorphic builtins can bind it),
+// because `(pid (or i64 str))` and `(pid i64)` must stay distinct message protocols.
 func xaGtypInvArgOkP(a any, b any, subst any) any {
 	da := xaGtypDeref(a, subst)
 	db := xaGtypDeref(b, subst)
-	if (alTruthy(xaGtypOrP(da)) && alTruthy(xaGtypOrP(db))) {
-		return xaGtypOrSetEqP(nth(1, da), nth(1, db))
+	if ((da == nil) || (db == nil) || alEqual(da, "__err__") || alEqual(db, "__err__")) {
+		return true
+	} else if ((pairp(da) && alEqual(alHead(da), "uv")) || (pairp(db) && alEqual(alHead(db), "uv"))) {
+		return true
+	} else if (alTruthy(xaGtypOrP(da)) && alTruthy(xaGtypOrP(db))) {
+		return alAnd(
+			alEqual(xaListLen(nth(1, da)), xaListLen(nth(1, db))),
+			func() any {
+				return alAnd(
+					xaGtypInvOrSubP(nth(1, da), nth(1, db), subst),
+					func() any {
+						return xaGtypInvOrSubP(nth(1, db), nth(1, da), subst)
+					},
+				)
+			},
+		)
 	} else if alTruthy(xaGtypOrP(da)) {
 		return nil
 	} else if alTruthy(xaGtypOrP(db)) {
@@ -26592,13 +26642,18 @@ func xaGtypInvArgOkP(a any, b any, subst any) any {
 }
 
 // Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
-// may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), while a wider
-// actual union into a narrower expected element stays rejected.
+// may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open
+// `any`/`__err__`/`uv` slot stays bindable, while a wider actual union into a narrower expected element
+// stays rejected.
 func xaGtypCovArgOkP(a any, b any, subst any) any {
 	da := xaGtypDeref(a, subst)
 	db := xaGtypDeref(b, subst)
-	if (alTruthy(xaGtypOrP(da)) && alTruthy(xaGtypOrP(db))) {
-		return xaGtypOrSubsetP(nth(1, da), nth(1, db))
+	if ((da == nil) || (db == nil) || alEqual(da, "__err__") || alEqual(db, "__err__")) {
+		return true
+	} else if ((pairp(da) && alEqual(alHead(da), "uv")) || (pairp(db) && alEqual(alHead(db), "uv"))) {
+		return true
+	} else if (alTruthy(xaGtypOrP(da)) && alTruthy(xaGtypOrP(db))) {
+		return xaGtypInvOrSubP(nth(1, da), nth(1, db), subst)
 	} else if alTruthy(xaGtypOrP(da)) {
 		return nil
 	} else {
@@ -26640,7 +26695,10 @@ func xaGtypInvEqLoop(stk any, subst any) any {
 		} else if (alEqual(alHead(a), alHead(b)) == nil) {
 			return nil
 		} else if alTruthy(xaGtypOrP(a)) {
-			if (alTruthy(xaGtypOrP(b)) && alTruthy(xaGtypOrSetEqP(nth(1, a), nth(1, b)))) {
+			if (alTruthy(xaGtypOrP(b)) &&
+				alEqual(xaListLen(nth(1, a)), xaListLen(nth(1, b))) &&
+				alTruthy(xaGtypInvOrSubP(nth(1, a), nth(1, b), subst)) &&
+				alTruthy(xaGtypInvOrSubP(nth(1, b), nth(1, a), subst))) {
 				return xaGtypInvEqLoop(rem, subst)
 			} else {
 				return nil
@@ -27057,6 +27115,18 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		alTruthy(xaGtypGradualCompatP(d2, d1))) {
 		return xaGtypJoinCont(
 			func() any { if ((!(strictP == nil)) && alEq(xaGtypInvMode(nth(1, d2)), alSym("strict"))) { return d2 }; return xaGtypNormBase(d1) }(),
+			kstk,
+			dyn,
+			n1,
+			strictP,
+		)
+	} else if (pairp(d1) &&
+		pairp(d2) &&
+		alEqual(alHead(d1), "h") &&
+		alEqual(alHead(d2), "h") &&
+		alEqual(nth(1, d1), nth(1, d2))) {
+		return xaGtypJoinCont(
+			func() any { if alEqual(d1, d2) { return d1 }; return []any{"h", nth(1, d1)} }(),
 			kstk,
 			dyn,
 			n1,
@@ -28246,6 +28316,17 @@ func xaGtypJoinListLoop(xs any, acc any, hasany any, dyn any) any {
 		} else if (((pairp(d1) && alEqual(alHead(d1), "uv")) || (pairp(d2) && alEqual(alHead(d2), "uv"))) &&
 			(!(alEqual(d1, d2)))) {
 			return xaGtypJoinListLoop(alTail(xs), d1, true, dyn)
+		} else if (pairp(d1) &&
+			pairp(d2) &&
+			alEqual(alHead(d1), "h") &&
+			alEqual(alHead(d2), "h") &&
+			alEqual(nth(1, d1), nth(1, d2))) {
+			return xaGtypJoinListLoop(
+				alTail(xs),
+				func() any { if alEqual(d1, d2) { return d1 }; return []any{"h", nth(1, d1)} }(),
+				hasany,
+				dyn,
+			)
 		} else {
 			ur := xaGtypUnifyOne(d1, d2, dyn)
 			if alTruthy(alHead(ur)) {
@@ -28774,17 +28855,27 @@ func xaGtypSlotStrictFitP(stk any, subst any) any {
 				return nil
 			}
 		} else if (pairp(a) && alEqual(alHead(a), "h") && pairp(b) && alEqual(alHead(b), "g")) {
-			if (alEqual(nth(1, a), "vec") && alEqual(nth(1, b), "tuple")) {
-				lits := xaNthSafe(2, a)
-				es := nth(2, b)
+			hc := nth(1, a)
+			lits := xaNthSafe(2, a)
+			gc := nth(1, b)
+			es := nth(2, b)
+			if (alEqual(hc, "vec") && alEqual(gc, "tuple")) {
 				if (pairp(lits) && alEqual(xaListLen(lits), xaListLen(es))) {
 					return xaGtypSlotStrictFitP(xaGtypPushPairs(lits, es, rem), subst)
 				} else {
 					return nil
 				}
-			} else if (alEqual(nth(1, a), nth(1, b)) &&
-				alEqual(xaListLen(nth(2, b)), 1) &&
-				(xaGtypDeref(alHead(nth(2, b)), subst) == nil)) {
+			} else if (pairp(lits) &&
+				alEqual(hc, gc) &&
+				(alEqual(hc, "list") || alEqual(hc, "vec")) &&
+				alEqual(xaListLen(es), 1)) {
+				return xaGtypSlotStrictFitP(xaGtypPushAllToOne(lits, alHead(es), rem), subst)
+			} else if (pairp(lits) && alEqual(hc, "list") && alEqual(gc, "pair") && alEqual(xaListLen(es), 2)) {
+				return xaGtypSlotStrictFitP(
+					alCons(alCons(alHead(lits), nth(0, es)), alCons(alCons(func() any { if (alTail(lits) == nil) { return "nil" }; return []any{"h", "list", alTail(lits)} }(), nth(1, es)), rem)),
+					subst,
+				)
+			} else if (alEqual(hc, gc) && alEqual(xaListLen(es), 1) && (xaGtypDeref(alHead(es), subst) == nil)) {
 				return xaGtypSlotStrictFitP(rem, subst)
 			} else {
 				return nil
@@ -29006,11 +29097,7 @@ func xaGtypQuoteCont(val any, kstk any, dyn any) any {
 				jt := alHead(jr)
 				dyn1 := alTail(jr)
 				if alEqual(jt, "__het__") {
-					return xaGtypQuoteCont(
-						func() any { if alEqual(ctor, "vec") { return []any{"h", ctor, elems} }; return []any{"h", ctor} }(),
-						rem,
-						dyn1,
-					)
+					return xaGtypQuoteCont([]any{"h", ctor, elems}, rem, dyn1)
 				} else if alEqual(jt, "__err__") {
 					gid := alTail(dyn1)
 					return xaGtypQuoteCont(
@@ -29631,7 +29718,7 @@ func xaGtypEvalBiPoly(hn any, argc any, args_orig any, arg_vals any, state any, 
 			jt := alHead(jr)
 			dyn1 := alTail(jr)
 			if alEqual(jt, "__het__") {
-				return alCons([]any{"h", "list"}, dyn1)
+				return alCons([]any{"h", "list", arg_vals}, dyn1)
 			} else if alEqual(jt, "__err__") {
 				gid := alTail(dyn1)
 				return alCons([]any{"g", "list", []any{[]any{"uv", gid}}}, alCons(alHead(dyn1), (gid + 1)))
@@ -29904,7 +29991,7 @@ func xaGtypEvalBiPoly(hn any, argc any, args_orig any, arg_vals any, state any, 
 			alEqual(xaListLen(nth(2, t0)), 1)) {
 			return alCons(t0, dyn)
 		} else if (pairp(t0) && alEqual(alHead(t0), "h") && alEqual(nth(1, t0), "list")) {
-			return alCons(t0, dyn)
+			return alCons(func() any { if pairp(xaNthSafe(2, t0)) { return []any{"h", "list", reverse(nth(2, t0))} }; return t0 }(), dyn)
 		} else {
 			return alCons(nil, dyn)
 		}

@@ -7,7 +7,7 @@
 (type WorkerId i64)
 
 ;; Ordered list of spawned worker actor PIDs.
-(type WorkerPids (list pid))
+(type WorkerPids (list (pid ActorMsg)))
 
 ;; Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 (type EchoTuple (tuple i64 i64 str f32-vec u8-vec))
@@ -46,13 +46,13 @@
   (if (futurep f) (force f) 0))
 
 ;; Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
-(def- worker ((parent pid) (id WorkerId) (n i64)) -> sym !actors
+(def- worker ((parent (pid ActorMsg)) (id WorkerId) (n i64)) -> sym !actors
   (progn
     (send parent (WorkResult id (fib n 0 1)))
     'sent))
 
 ;; Spawns one Fibonacci worker actor per worker id and returns their collected pids.
-(def- spawn-fib-workers ((parent pid) (ids (list WorkerId)) (n i64) (acc WorkerPids)) -> WorkerPids !actors
+(def- spawn-fib-workers ((parent (pid ActorMsg)) (ids (list WorkerId)) (n i64) (acc WorkerPids)) -> WorkerPids !actors
   (if (null ids)
     (reverse acc)
     (spawn-fib-workers parent (cdr ids) n (cons (spawn worker (list parent (car ids) n)) acc))))
@@ -68,7 +68,7 @@
        (error "Timed out waiting for actor worker result")))))
 
 ;; Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
-(def- echo-bin ((parent pid)) -> sym !actors
+(def- echo-bin ((parent (pid ActorMsg))) -> sym !actors
   (recv-match
     ((BinBatch b fv uv)
      (progn

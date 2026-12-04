@@ -146103,16 +146103,25 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (xa-gtyp-unify-loop-n rem subst n)
            (cons nil subst)))
         ((and (pairp t1) (equal (car t1) "h") (pairp t2) (equal (car t2) "g"))
-         (cond
-           ((and (equal (nth 1 t1) "vec") (equal (nth 1 t2) "tuple"))
-            (let ((lits (xa-nth-safe 2 t1))
-                  (es (nth 2 t2)))
+         (let ((hc (nth 1 t1))
+               (lits (xa-nth-safe 2 t1))
+               (gc (nth 1 t2))
+               (es (nth 2 t2)))
+           (cond
+             ((and (equal hc "vec") (equal gc "tuple"))
               (if (and (pairp lits) (equal (xa-list-len lits) (xa-list-len es)))
                 (xa-gtyp-unify-loop-n (xa-gtyp-push-pairs lits es rem) subst n)
-                (cons nil subst))))
-           ((xa-gtyp-het-compat-g-p t1 t2 subst)
-            (xa-gtyp-unify-loop-n rem subst n))
-           (t (cons nil subst))))
+                (cons nil subst)))
+             ((and (pairp lits) (equal hc gc) (or (equal hc "list") (equal hc "vec")) (equal (xa-list-len es) 1))
+              (xa-gtyp-unify-loop-n (xa-gtyp-push-all-to-one lits (car es) rem) subst n))
+             ((and (pairp lits) (equal hc "list") (equal gc "pair") (equal (xa-list-len es) 2))
+              (xa-gtyp-unify-loop-n
+                (cons (cons (car lits) (nth 0 es))
+                  (cons (cons (if (null (cdr lits)) "nil" (list "h" "list" (cdr lits))) (nth 1 es)) rem))
+                subst n))
+             ((xa-gtyp-het-compat-g-p t1 t2 subst)
+              (xa-gtyp-unify-loop-n rem subst n))
+             (t (cons nil subst)))))
         ((and (pairp t1) (equal (car t1) "g") (pairp t2) (equal (car t2) "h"))
          (if (xa-gtyp-het-compat-g-p t2 t1 subst)
            (xa-gtyp-unify-loop-n rem subst n)
@@ -146215,25 +146224,49 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 (def xa-gtyp-or-set-eq-p (as bs)
   (and (equal (xa-list-len as) (xa-list-len bs)) (xa-gtyp-or-subset-p as bs)))
 
+;; Tests whether `x` matches some member of union list `bs` under recursive structural invariance.
+(def xa-gtyp-inv-or-has-p (x bs subst)
+  (cond
+    ((null bs) nil)
+    ((xa-gtyp-inv-eq-loop (list (cons x (car bs))) subst) t)
+    (t (xa-gtyp-inv-or-has-p x (cdr bs) subst))))
+
+;; Tests whether every member of `as` has a structurally invariant match in `bs` under `subst`.
+(def xa-gtyp-inv-or-sub-p (as bs subst)
+  (cond
+    ((null as) t)
+    ((xa-gtyp-inv-or-has-p (car as) bs subst) (xa-gtyp-inv-or-sub-p (cdr as) bs subst))
+    (t nil)))
+
 ;; Invariance guard for a container's type argument: a closed union may only meet an identical union
-;; there, because `(pid (or i64 str))` and `(pid i64)` must stay distinct message protocols.
+;; there (or an open `any`/`__err__`/`uv` slot so inference and polymorphic builtins can bind it),
+;; because `(pid (or i64 str))` and `(pid i64)` must stay distinct message protocols.
 (def xa-gtyp-inv-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
-      ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-set-eq-p (nth 1 da) (nth 1 db)))
+      ((or (null da) (null db) (equal da "__err__") (equal db "__err__")) t)
+      ((or (and (pairp da) (equal (car da) "uv")) (and (pairp db) (equal (car db) "uv"))) t)
+      ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db))
+       (and (equal (xa-list-len (nth 1 da)) (xa-list-len (nth 1 db)))
+            (xa-gtyp-inv-or-sub-p (nth 1 da) (nth 1 db) subst)
+            (xa-gtyp-inv-or-sub-p (nth 1 db) (nth 1 da) subst)))
       ((xa-gtyp-or-p da) nil)
       ((xa-gtyp-or-p db) nil)
       (t t))))
 
 ;; Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
-;; may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), while a wider
-;; actual union into a narrower expected element stays rejected.
+;; may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open
+;; `any`/`__err__`/`uv` slot stays bindable, while a wider actual union into a narrower expected element
+;; stays rejected.
 (def xa-gtyp-cov-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
-      ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-subset-p (nth 1 da) (nth 1 db)))
+      ((or (null da) (null db) (equal da "__err__") (equal db "__err__")) t)
+      ((or (and (pairp da) (equal (car da) "uv")) (and (pairp db) (equal (car db) "uv"))) t)
+      ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db))
+       (xa-gtyp-inv-or-sub-p (nth 1 da) (nth 1 db) subst))
       ((xa-gtyp-or-p da) nil)
       (t t))))
 
@@ -146258,7 +146291,10 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         ((or (null (pairp a)) (null (pairp b))) (if (equal a b) (xa-gtyp-inv-eq-loop rem subst) nil))
         ((null (equal (car a) (car b))) nil)
         ((xa-gtyp-or-p a)
-         (if (and (xa-gtyp-or-p b) (xa-gtyp-or-set-eq-p (nth 1 a) (nth 1 b)))
+         (if (and (xa-gtyp-or-p b)
+                  (equal (xa-list-len (nth 1 a)) (xa-list-len (nth 1 b)))
+                  (xa-gtyp-inv-or-sub-p (nth 1 a) (nth 1 b) subst)
+                  (xa-gtyp-inv-or-sub-p (nth 1 b) (nth 1 a) subst))
            (xa-gtyp-inv-eq-loop rem subst)
            nil))
         ((equal (car a) "?")
@@ -146494,6 +146530,8 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
        (xa-gtyp-join-cont
          (if (and (not (null strict-p)) (eq (xa-gtyp-inv-mode (nth 1 d2)) 'strict)) d2 (xa-gtyp-norm-base d1))
          kstk dyn n1 strict-p))
+      ((and (pairp d1) (pairp d2) (equal (car d1) "h") (equal (car d2) "h") (equal (nth 1 d1) (nth 1 d2)))
+       (xa-gtyp-join-cont (if (equal d1 d2) d1 (list "h" (nth 1 d1))) kstk dyn n1 strict-p))
       ((and (stringp d2) (pairp d1) (equal (car d1) "h") (xa-gtyp-het-compat-str-p d1 d2))
        (xa-gtyp-join-cont (xa-gtyp-norm-base d2) kstk dyn n1 strict-p))
       ((and (stringp d1) (pairp d2) (equal (car d2) "h") (xa-gtyp-het-compat-str-p d2 d1))
@@ -147207,6 +147245,8 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                   (and (pairp d2) (equal (car d2) "uv")))
            (not (equal d1 d2)))
          (xa-gtyp-join-list-loop (cdr xs) d1 t dyn))
+        ((and (pairp d1) (pairp d2) (equal (car d1) "h") (equal (car d2) "h") (equal (nth 1 d1) (nth 1 d2)))
+         (xa-gtyp-join-list-loop (cdr xs) (if (equal d1 d2) d1 (list "h" (nth 1 d1))) hasany dyn))
         (t
          (let ((ur (xa-gtyp-unify-one d1 d2 dyn)))
            (if (car ur)
@@ -147624,17 +147664,26 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
             (xa-gtyp-slot-strict-fit-p rem subst))
            (t nil)))
         ((and (pairp a) (equal (car a) "h") (pairp b) (equal (car b) "g"))
-         (cond
-           ((and (equal (nth 1 a) "vec") (equal (nth 1 b) "tuple"))
-            (let ((lits (xa-nth-safe 2 a))
-                  (es (nth 2 b)))
+         (let ((hc (nth 1 a))
+               (lits (xa-nth-safe 2 a))
+               (gc (nth 1 b))
+               (es (nth 2 b)))
+           (cond
+             ((and (equal hc "vec") (equal gc "tuple"))
               (if (and (pairp lits) (equal (xa-list-len lits) (xa-list-len es)))
                 (xa-gtyp-slot-strict-fit-p (xa-gtyp-push-pairs lits es rem) subst)
-                nil)))
-           ((and (equal (nth 1 a) (nth 1 b)) (equal (xa-list-len (nth 2 b)) 1)
-                 (null (xa-gtyp-deref (car (nth 2 b)) subst)))
-            (xa-gtyp-slot-strict-fit-p rem subst))
-           (t nil)))
+                nil))
+             ((and (pairp lits) (equal hc gc) (or (equal hc "list") (equal hc "vec")) (equal (xa-list-len es) 1))
+              (xa-gtyp-slot-strict-fit-p (xa-gtyp-push-all-to-one lits (car es) rem) subst))
+             ((and (pairp lits) (equal hc "list") (equal gc "pair") (equal (xa-list-len es) 2))
+              (xa-gtyp-slot-strict-fit-p
+                (cons (cons (car lits) (nth 0 es))
+                  (cons (cons (if (null (cdr lits)) "nil" (list "h" "list" (cdr lits))) (nth 1 es)) rem))
+                subst))
+             ((and (equal hc gc) (equal (xa-list-len es) 1)
+                   (null (xa-gtyp-deref (car es) subst)))
+              (xa-gtyp-slot-strict-fit-p rem subst))
+             (t nil))))
         ((and (pairp a) (equal (car a) "fn") (pairp b) (equal (car b) "fn"))
          (if (equal (xa-list-len (nth 1 a)) (xa-list-len (nth 1 b)))
            (xa-gtyp-slot-strict-fit-p (cons (cons (nth 2 a) (nth 2 b)) (xa-gtyp-push-pairs (nth 1 b) (nth 1 a) rem)) subst)
@@ -147831,7 +147880,7 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                     (dyn1 (cdr jr)))
                (cond
                  ((equal jt "__het__")
-                  (xa-gtyp-quote-cont (if (equal ctor "vec") (list "h" ctor elems) (list "h" ctor)) rem dyn1))
+                  (xa-gtyp-quote-cont (list "h" ctor elems) rem dyn1))
                  ((equal jt "__err__")
                   (let ((gid (cdr dyn1)))
                     (xa-gtyp-quote-cont (if (equal ctor "vec") (list "g" ctor (list (list "uv" gid)) elems) (list "g" ctor (list (list "uv" gid)))) rem (cons (car dyn1) (+ gid 1)))))
@@ -148284,7 +148333,7 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
               (jt (car jr))
               (dyn1 (cdr jr)))
          (cond
-           ((equal jt "__het__") (cons (list "h" "list") dyn1))
+           ((equal jt "__het__") (cons (list "h" "list" arg_vals) dyn1))
            ((equal jt "__err__")
             (let ((gid (cdr dyn1)))
               (cons (list "g" "list" (list (list "uv" gid))) (cons (car dyn1) (+ gid 1)))))
@@ -148507,7 +148556,7 @@ gV A69 $60:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "list") (equal (xa-list-len (nth 2 t0)) 1))
           (cons t0 dyn))
          ((and (pairp t0) (equal (car t0) "h") (equal (nth 1 t0) "list"))
-          (cons t0 dyn))
+          (cons (if (pairp (xa-nth-safe 2 t0)) (list "h" "list" (reverse (nth 2 t0))) t0) dyn))
          (t (cons nil dyn)))))
     ((equal hn "append")
      (xa-gtyp-eval-append arg_vals dyn))

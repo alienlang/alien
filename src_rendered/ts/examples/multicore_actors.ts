@@ -34,7 +34,7 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 export type WorkerId = bigint;
 
 /** Ordered list of spawned worker actor PIDs. */
-export type WorkerPids = readonly Pid[];
+export type WorkerPids = readonly Pid<ActorMsg>[];
 
 /** Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors. */
 export type EchoTuple = [bigint, bigint, string, Float32Array, Uint8Array];
@@ -101,7 +101,7 @@ function awaitOptFuture(f: Promise<bigint> | null): bigint {
 /** Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent. */
 // local
 /** @caps !actors */
-function worker(parent: Pid, id: WorkerId, n: bigint): string {
+function worker(parent: Pid<ActorMsg>, id: WorkerId, n: bigint): string {
   send(parent, WorkResult(id, fib(n, 0n, 1n)));
   return sym("sent");
 }
@@ -109,7 +109,7 @@ function worker(parent: Pid, id: WorkerId, n: bigint): string {
 /** Spawns one Fibonacci worker actor per worker id and returns their collected pids. */
 // local
 /** @caps !actors */
-function spawnFibWorkers(parent: Pid, ids: readonly WorkerId[], n: bigint, acc: WorkerPids): WorkerPids {
+function spawnFibWorkers(parent: Pid<ActorMsg>, ids: readonly WorkerId[], n: bigint, acc: WorkerPids): WorkerPids {
   if ((ids === null)) {
     return reverse(acc);
   } else {
@@ -144,7 +144,7 @@ function collectResults(k: bigint, acc: bigint): bigint {
 /** Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers. */
 // local
 /** @caps !actors */
-function echoBin(parent: Pid): string {
+function echoBin(parent: Pid<ActorMsg>): string {
   const __xar_msg = recvTimeout(5000n); // recv-match
   if (__xar_msg === null) {
     throw new Error("Timed out waiting for BinBatch");

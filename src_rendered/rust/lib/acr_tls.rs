@@ -5206,10 +5206,13 @@ pub mod acr_tls {
         65536
     }
 
+    /// Internal messages handled by the HTTPS connection reaper actor.
+    pub type HttpsReaperMsg = AlienVal<(Symbol, (Symbol, Vec<AlienVal<(i64, Pid<Symbol>)>>))>;
+
     /// Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
     // local
     // !caps: (!io !fs-ro !actors !dyn)
-    fn https_conn_actor<R>(fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, reaper: Pid) -> bool {
+    fn https_conn_actor<R>(fd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, reaper: Pid<HttpsReaperMsg>) -> bool {
         acr_https_handle_conn(fd, cert_der, priv_seed, handler);
         send(reaper, vec![sym("closed"), self_()]);
         true
@@ -5220,7 +5223,7 @@ pub mod acr_tls {
     /// After 'stop it exits once every worker has finished.
     // local
     // !caps: (!io !fs-ro !actors !dyn)
-    fn https_reaper<R>(cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, active: HashMap<Pid, i64>, stopping: bool) -> bool {
+    fn https_reaper<R>(cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, active: HashMap<Pid<Symbol>, i64>, stopping: bool) -> bool {
         if (al_truthy(stopping) && (active.len() == 0)) {
             true
         } else {
@@ -5256,7 +5259,7 @@ pub mod acr_tls {
     /// silently ending the server; accept itself waits indefinitely, so idle periods are harmless.
     // local
     // !caps: (!io !actors)
-    fn acr_https_accept_loop(lfd: i64, reaper: Pid) -> bool {
+    fn acr_https_accept_loop(lfd: i64, reaper: Pid<HttpsReaperMsg>) -> bool {
         let fd = acr_tcp_accept(lfd, -1);
         if (!fd.is_none()) {
             send(reaper, vec![sym("accept"), fd]);

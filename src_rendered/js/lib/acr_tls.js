@@ -5590,9 +5590,12 @@ function acr_tls__httpsMaxHeader() {
   return 65536n;
 }
 
+/** Internal messages handled by the HTTPS connection reaper actor. */
+/** @typedef {(string | [string, readonly (bigint | Pid<string>)[]])} AcrTls__HttpsReaperMsg */
+
 /** Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper. */
 // local
-/** @template R @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {Pid} reaper @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
+/** @template R @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {Pid<AcrTls__HttpsReaperMsg>} reaper @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
 function acr_tls__httpsConnActor(fd, certDer, privSeed, handler, reaper) {
   acr_tls__acrHttpsHandleConn(fd, certDer, privSeed, handler);
   send(reaper, [sym("closed"), self()]);
@@ -5605,7 +5608,7 @@ function acr_tls__httpsConnActor(fd, certDer, privSeed, handler, reaper) {
  * After 'stop it exits once every worker has finished.
  */
 // local
-/** @template R @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {ReadonlyMap<Pid, bigint>} active @param {boolean} stopping @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
+/** @template R @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {ReadonlyMap<Pid<string>, bigint>} active @param {boolean} stopping @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
 function acr_tls__httpsReaper(certDer, privSeed, handler, active, stopping) {
   if ((al_truthy(stopping) && (al_len(active) === 0n))) {
     return true;
@@ -5643,7 +5646,7 @@ function acr_tls__httpsReaper(certDer, privSeed, handler, active, stopping) {
  * silently ending the server; accept itself waits indefinitely, so idle periods are harmless.
  */
 // local
-/** @param {bigint} lfd @param {Pid} reaper @caps (!io !actors) @returns {boolean} */
+/** @param {bigint} lfd @param {Pid<AcrTls__HttpsReaperMsg>} reaper @caps (!io !actors) @returns {boolean} */
 function acr_tls__acrHttpsAcceptLoop(lfd, reaper) {
   const fd = acrTcpAccept(lfd, -1n);
   if ((!(fd === null))) {

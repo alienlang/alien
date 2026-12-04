@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; `reverse` reverses the tracked slot types of a heterogeneous list literal, so `(reverse (list 'a 1))`
+;; cannot satisfy `(pair sym (list i64))`.
+(def want-p ((xs (pair sym (list i64)))) -> i64 (len xs))
+
+(def main () -> i64 (want-p (reverse (list 'a 1))))

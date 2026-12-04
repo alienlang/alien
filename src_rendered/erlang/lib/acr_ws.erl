@@ -2,6 +2,7 @@
 % effects: spawn=4
 -module(acr_ws).
 -export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1]).
+-export_type([wsreaperstopreply/0, wstrackedpid/0]).
 
 %% Configuration options for WebSocket servers, upgrades, and clients.
 %% max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
@@ -35,6 +36,12 @@
 
 %% Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid.
 %% -type wsreaderreply() :: {wsreadans, pid(), wsmessage() | nil}.
+
+%% Reply sent by the WebSocket reaper when server shutdown finishes.
+-type wsreaperstopreply() :: {atom(), list(pid())}.
+
+%% Closed union of actor handles tracked by the WebSocket reaper during server shutdown.
+-type wstrackedpid() :: pid().
 
 %% Internal messages handled by the WebSocket server connection reaper actor.
 %% -type wsreapermsg() :: {wsreaperaccept, integer()} | {wsreapertrack, pid(), pid(), pid()} | {wsreaperclosed, pid()} | {wsreaperstop, pid()}.
@@ -1794,7 +1801,7 @@ ws_reaper_cleanup(Tr) ->
 %% Close every active connection socket, monitor helper actors, kill all active actors, and return pending pids.
 % local
 % !caps: (!io !actors)
-% -spec ws_reaper_kill_all(#{pid() => wsconntrack()}, list(pid()), #{pid() => boolean()}) -> #{pid() => boolean()}.
+% -spec ws_reaper_kill_all(#{pid() => wsconntrack()}, list(pid()), #{wstrackedpid() => boolean()}) -> #{wstrackedpid() => boolean()}.
 ws_reaper_kill_all(Active, Pids, Pending) ->
     case (Pids =:= nil orelse Pids =:= []) of
         true -> Pending;
@@ -1832,7 +1839,7 @@ ws_reaper_kill_all(Active, Pids, Pending) ->
 %% Wait for 'down from every killed connection/reader/writer actor (or deadline), cleaning up late arrivals.
 % local
 % !caps: (!io !actors)
-% -spec ws_reaper_await_downs(#{pid() => boolean()}, integer()) -> boolean().
+% -spec ws_reaper_await_downs(#{wstrackedpid() => boolean()}, integer()) -> boolean().
 ws_reaper_await_downs(Pending, DeadlineNs) ->
     case (al_len(Pending) =:= 0) of
         true -> true;

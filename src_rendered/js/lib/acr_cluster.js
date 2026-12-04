@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 36 fns, 2 structs | 29 effectful]
+// [Alien pure view (js) | 37 fns, 3 structs | 29 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -49,11 +49,43 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_cluster
 
-// export: clusternode, clustertlslistener, demonitor, cluster-start, cluster-reg-pid, cluster-connect, cluster-register, cluster-whereis, cluster-unregister, cluster-nodes, cluster-stop, cluster-tls-listen, cluster-tls-port, cluster-tls-stop, cluster-tls-connect-pinned, cluster-tls-send, cluster-tls-close
+// export: clusternode, clustertlslistener, clusterregmsg, demonitor, cluster-start, cluster-reg-pid, cluster-connect, cluster-register, cluster-whereis, cluster-unregister, cluster-nodes, cluster-stop, cluster-tls-listen, cluster-tls-port, cluster-tls-stop, cluster-tls-connect-pinned, cluster-tls-send, cluster-tls-close
 
 // import acr_net as net
 
 // import acr_tls as tls
+
+/** Opaque actor handle stored in the cluster registry (the registry only monitors and returns it). */
+/** @typedef {Pid<string>} AcrCluster__RegTargetPid */
+
+/** Serializable name->pid entry used during peer synchronization. */
+/** @typedef {[string, readonly AcrCluster__RegTargetPid[]]} AcrCluster__RegAlistEntry */
+
+/** Reply messages sent back to local cluster-* callers. */
+/** @typedef {[string, readonly (boolean | (AcrCluster__RegTargetPid | null) | readonly bigint[])[]]} AcrCluster__RegCallerReply */
+
+/** Messages accepted by a cluster registry coordinator actor (local commands and peer gossip). */
+/** @typedef {{ tag: "AcrCluster__RegCmdRegister", replyTo: Pid<AcrCluster__RegCallerReply>, name: string, targetPid: AcrCluster__RegTargetPid } | { tag: "AcrCluster__RegCmdWhereis", replyTo: Pid<AcrCluster__RegCallerReply>, name: string } | { tag: "AcrCluster__RegCmdUnregister", replyTo: Pid<AcrCluster__RegCallerReply>, name: string } | { tag: "AcrCluster__RegCmdNodes", replyTo: Pid<AcrCluster__RegCallerReply> } | { tag: "AcrCluster__RegCmdAddPeer", replyTo: Pid<AcrCluster__RegCallerReply>, peerNid: bigint, peerHost: string, peerRegPid: Pid<AcrCluster__ClusterRegMsg> } | { tag: "AcrCluster__RegCmdStop", replyTo: Pid<AcrCluster__RegCallerReply> } | { tag: "AcrCluster__RegPeerHello", fromNid: bigint, fromHost: string, fromPort: bigint, fromReg: Pid<AcrCluster__ClusterRegMsg>, fromAlist: readonly AcrCluster__RegAlistEntry[], waiter: Pid<AcrCluster__RegCallerReply> } | { tag: "AcrCluster__RegPeerHelloAck", fromNid: bigint, fromReg: Pid<AcrCluster__ClusterRegMsg>, fromAlist: readonly AcrCluster__RegAlistEntry[], waiter: Pid<AcrCluster__RegCallerReply> } | { tag: "AcrCluster__RegPeerReg", name: string, targetPid: AcrCluster__RegTargetPid } | { tag: "AcrCluster__RegPeerUnreg", name: string, targetPid: AcrCluster__RegTargetPid }} AcrCluster__ClusterRegMsg */
+/** @param {Pid<AcrCluster__RegCallerReply>} replyTo @param {string} name @param {AcrCluster__RegTargetPid} targetPid @returns {AcrCluster__ClusterRegMsg} */
+function AcrCluster__RegCmdRegister(replyTo, name, targetPid) { return { tag: "AcrCluster__RegCmdRegister", replyTo, name, targetPid }; }
+/** @param {Pid<AcrCluster__RegCallerReply>} replyTo @param {string} name @returns {AcrCluster__ClusterRegMsg} */
+function AcrCluster__RegCmdWhereis(replyTo, name) { return { tag: "AcrCluster__RegCmdWhereis", replyTo, name }; }
+/** @param {Pid<AcrCluster__RegCallerReply>} replyTo @param {string} name @returns {AcrCluster__ClusterRegMsg} */
+function AcrCluster__RegCmdUnregister(replyTo, name) { return { tag: "AcrCluster__RegCmdUnregister", replyTo, name }; }
+/** @param {Pid<AcrCluster__RegCallerReply>} replyTo @returns {AcrCluster__ClusterRegMsg} */
+function AcrCluster__RegCmdNodes(replyTo) { return { tag: "AcrCluster__RegCmdNodes", replyTo }; }
+/** @param {Pid<AcrCluster__RegCallerReply>} replyTo @param {bigint} peerNid @param {string} peerHost @param {Pid<AcrCluster__ClusterRegMsg>} peerRegPid @returns {AcrCluster__ClusterRegMsg} */
+function AcrCluster__RegCmdAddPeer(replyTo, peerNid, peerHost, peerRegPid) { return { tag: "AcrCluster__RegCmdAddPeer", replyTo, peerNid, peerHost, peerRegPid }; }
+/** @param {Pid<AcrCluster__RegCallerReply>} replyTo @returns {AcrCluster__ClusterRegMsg} */
+function AcrCluster__RegCmdStop(replyTo) { return { tag: "AcrCluster__RegCmdStop", replyTo }; }
+/** @param {bigint} fromNid @param {string} fromHost @param {bigint} fromPort @param {Pid<AcrCluster__ClusterRegMsg>} fromReg @param {readonly AcrCluster__RegAlistEntry[]} fromAlist @param {Pid<AcrCluster__RegCallerReply>} waiter @returns {AcrCluster__ClusterRegMsg} */
+function AcrCluster__RegPeerHello(fromNid, fromHost, fromPort, fromReg, fromAlist, waiter) { return { tag: "AcrCluster__RegPeerHello", fromNid, fromHost, fromPort, fromReg, fromAlist, waiter }; }
+/** @param {bigint} fromNid @param {Pid<AcrCluster__ClusterRegMsg>} fromReg @param {readonly AcrCluster__RegAlistEntry[]} fromAlist @param {Pid<AcrCluster__RegCallerReply>} waiter @returns {AcrCluster__ClusterRegMsg} */
+function AcrCluster__RegPeerHelloAck(fromNid, fromReg, fromAlist, waiter) { return { tag: "AcrCluster__RegPeerHelloAck", fromNid, fromReg, fromAlist, waiter }; }
+/** @param {string} name @param {AcrCluster__RegTargetPid} targetPid @returns {AcrCluster__ClusterRegMsg} */
+function AcrCluster__RegPeerReg(name, targetPid) { return { tag: "AcrCluster__RegPeerReg", name, targetPid }; }
+/** @param {string} name @param {AcrCluster__RegTargetPid} targetPid @returns {AcrCluster__ClusterRegMsg} */
+function AcrCluster__RegPeerUnreg(name, targetPid) { return { tag: "AcrCluster__RegPeerUnreg", name, targetPid }; }
 
 /** Handle to a running local ACR cluster registry node. */
 class AcrCluster__ClusterNode {
@@ -103,7 +135,7 @@ function acr_cluster__demonitor(ref) {
 
 /** Convert a name->pid registry map into a serializable list of (list name pid) entries. */
 // local
-/** @param {readonly string[]} ks @param {ReadonlyMap<string, Pid>} names @param {readonly [string, readonly Pid[]][]} acc @returns {readonly [string, readonly Pid[]][]} */
+/** @param {readonly string[]} ks @param {ReadonlyMap<string, AcrCluster__RegTargetPid>} names @param {readonly AcrCluster__RegAlistEntry[]} acc @returns {readonly AcrCluster__RegAlistEntry[]} */
 function acr_cluster__namesToAlistLoop(ks, names, acc) {
   if ((ks === null)) {
     return acc;
@@ -119,14 +151,14 @@ function acr_cluster__namesToAlistLoop(ks, names, acc) {
 
 /** Serialize all active registry name bindings for initial peer synchronization. */
 // local
-/** @param {ReadonlyMap<string, Pid>} names @returns {readonly [string, readonly Pid[]][]} */
+/** @param {ReadonlyMap<string, AcrCluster__RegTargetPid>} names @returns {readonly AcrCluster__RegAlistEntry[]} */
 function acr_cluster__namesToAlist(names) {
   return acr_cluster__namesToAlistLoop(mapKeys(names), names, null);
 }
 
 /** Broadcast a wire message to every connected peer registry actor in peers. */
 // local
-/** @template M @param {readonly bigint[]} ks @param {ReadonlyMap<bigint, Pid>} peers @param {M} msg @caps (!actors !try) @returns {boolean} */
+/** @template M @param {readonly bigint[]} ks @param {ReadonlyMap<bigint, Pid<M>>} peers @param {M} msg @caps (!actors !try) @returns {boolean} */
 function acr_cluster__broadcastPeersLoop(ks, peers, msg) {
   if ((ks === null)) {
     return true;
@@ -146,7 +178,7 @@ function acr_cluster__broadcastPeersLoop(ks, peers, msg) {
 
 /** Best-effort broadcast to all peer registry actors without failing on a racing disconnect. */
 // local
-/** @template M @param {ReadonlyMap<bigint, Pid>} peers @param {M} msg @caps (!actors !try) @returns {boolean} */
+/** @template M @param {ReadonlyMap<bigint, Pid<M>>} peers @param {M} msg @caps (!actors !try) @returns {boolean} */
 function acr_cluster__broadcastPeers(peers, msg) {
   return acr_cluster__broadcastPeersLoop(mapKeys(peers), peers, msg);
 }
@@ -183,7 +215,7 @@ function acr_cluster__demonitorI64Refs(ks, m) {
 
 /** Collect all registered names currently bound to target-pid. */
 // local
-/** @param {readonly string[]} ks @param {ReadonlyMap<string, Pid>} names @param {Pid} target @param {readonly string[]} acc @returns {readonly string[]} */
+/** @param {readonly string[]} ks @param {ReadonlyMap<string, AcrCluster__RegTargetPid>} names @param {AcrCluster__RegTargetPid} target @param {readonly string[]} acc @returns {readonly string[]} */
 function acr_cluster__findNamesForPid(ks, names, target, acc) {
   if ((ks === null)) {
     return acc;
@@ -199,13 +231,13 @@ function acr_cluster__findNamesForPid(ks, names, target, acc) {
 
 /** Remove a list of names from names and broadcast peer-unreg notices for dead-pid. */
 // local
-/** @param {readonly string[]} ks @param {ReadonlyMap<string, Pid>} names @param {ReadonlyMap<bigint, Pid>} peers @param {Pid} deadPid @caps (!actors !try) @returns {ReadonlyMap<string, Pid>} */
+/** @param {readonly string[]} ks @param {ReadonlyMap<string, AcrCluster__RegTargetPid>} names @param {ReadonlyMap<bigint, Pid<AcrCluster__ClusterRegMsg>>} peers @param {AcrCluster__RegTargetPid} deadPid @caps (!actors !try) @returns {ReadonlyMap<string, AcrCluster__RegTargetPid>} */
 function acr_cluster__evictNamesLoop(ks, names, peers, deadPid) {
   if ((ks === null)) {
     return names;
   } else {
     const k = head(ks);
-    acr_cluster__broadcastPeers(peers, [sym("peer-unreg"), k, deadPid]);
+    acr_cluster__broadcastPeers(peers, AcrCluster__RegPeerUnreg(k, deadPid));
     return acr_cluster__evictNamesLoop(tail(ks), mapDel(names, k), peers, deadPid);
   }
 }
@@ -215,7 +247,7 @@ function acr_cluster__evictNamesLoop(ks, names, peers, deadPid) {
  * Returns (vec names2 rmon-names2 name-rmons2).
  */
 // local
-/** @param {string} name @param {Pid} target @param {ReadonlyMap<string, Pid>} names @param {ReadonlyMap<bigint, string>} rmonNames @param {ReadonlyMap<string, bigint>} nameRmons @caps (!actors !dyn) @returns {[ReadonlyMap<string, Pid>, ReadonlyMap<bigint, string>, ReadonlyMap<string, bigint>]} */
+/** @param {string} name @param {AcrCluster__RegTargetPid} target @param {ReadonlyMap<string, AcrCluster__RegTargetPid>} names @param {ReadonlyMap<bigint, string>} rmonNames @param {ReadonlyMap<string, bigint>} nameRmons @caps (!actors !dyn) @returns {[ReadonlyMap<string, AcrCluster__RegTargetPid>, ReadonlyMap<bigint, string>, ReadonlyMap<string, bigint>]} */
 function acr_cluster__regBindName(name, target, names, rmonNames, nameRmons) {
   const hadOld = al_bool(nameRmons.has(name));
   const oldRef = (al_truthy(hadOld) ? nameRmons.get(name) : 0n);
@@ -234,7 +266,7 @@ function acr_cluster__regBindName(name, target, names, rmonNames, nameRmons) {
 
 /** Merge a synced (list (list name pid) ...) alist from a peer into local registry state. */
 // local
-/** @param {readonly [string, readonly Pid[]][]} entries @param {ReadonlyMap<string, Pid>} names @param {ReadonlyMap<bigint, string>} rmonNames @param {ReadonlyMap<string, bigint>} nameRmons @caps (!actors !dyn) @returns {[ReadonlyMap<string, Pid>, ReadonlyMap<bigint, string>, ReadonlyMap<string, bigint>]} */
+/** @param {readonly AcrCluster__RegAlistEntry[]} entries @param {ReadonlyMap<string, AcrCluster__RegTargetPid>} names @param {ReadonlyMap<bigint, string>} rmonNames @param {ReadonlyMap<string, bigint>} nameRmons @caps (!actors !dyn) @returns {[ReadonlyMap<string, AcrCluster__RegTargetPid>, ReadonlyMap<bigint, string>, ReadonlyMap<string, bigint>]} */
 function acr_cluster__regMergeAlist(entries, names, rmonNames, nameRmons) {
   if ((entries === null)) {
     return [names, rmonNames, nameRmons];
@@ -256,7 +288,7 @@ function acr_cluster__regMergeAlist(entries, names, rmonNames, nameRmons) {
  * Returns (vec peers2 peer-rmons2 node-rmons2).
  */
 // local
-/** @param {bigint} peerNid @param {Pid} peerReg @param {ReadonlyMap<bigint, Pid>} peers @param {ReadonlyMap<bigint, bigint>} peerRmons @param {ReadonlyMap<bigint, bigint>} nodeRmons @caps (!actors !dyn) @returns {[ReadonlyMap<bigint, Pid>, ReadonlyMap<bigint, bigint>, ReadonlyMap<bigint, bigint>]} */
+/** @param {bigint} peerNid @param {Pid<AcrCluster__ClusterRegMsg>} peerReg @param {ReadonlyMap<bigint, Pid<AcrCluster__ClusterRegMsg>>} peers @param {ReadonlyMap<bigint, bigint>} peerRmons @param {ReadonlyMap<bigint, bigint>} nodeRmons @caps (!actors !dyn) @returns {[ReadonlyMap<bigint, Pid<AcrCluster__ClusterRegMsg>>, ReadonlyMap<bigint, bigint>, ReadonlyMap<bigint, bigint>]} */
 function acr_cluster__regTrackPeer(peerNid, peerReg, peers, peerRmons, nodeRmons) {
   const hadOld = al_bool(nodeRmons.has(peerNid));
   const oldRef = (al_truthy(hadOld) ? nodeRmons.get(peerNid) : 0n);
@@ -273,128 +305,24 @@ function acr_cluster__regTrackPeer(peerNid, peerReg, peers, peerRmons, nodeRmons
   }
 }
 
+/**
+ * Erase the message-type parameter of a pid for storage in the heterogeneous named registry.
+ * The registry never sends user messages to registered pids; it only monitors and returns them.
+ */
+// local
+/** @template M @param {Pid<M>} p @returns {AcrCluster__RegTargetPid} */
+function acr_cluster__regErasePid(p) {
+  return nth(0n, [p, sym("pid")]);
+}
+
 /** Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction. */
 // local
-/** @param {bigint} myNid @param {bigint} myPort @param {ReadonlyMap<string, Pid>} names @param {ReadonlyMap<bigint, Pid>} peers @param {ReadonlyMap<bigint, string>} rmonNames @param {ReadonlyMap<string, bigint>} nameRmons @param {ReadonlyMap<bigint, bigint>} peerRmons @param {ReadonlyMap<bigint, bigint>} nodeRmons @caps (!net !actors !try !dyn) @returns {string} */
+/** @param {bigint} myNid @param {bigint} myPort @param {ReadonlyMap<string, AcrCluster__RegTargetPid>} names @param {ReadonlyMap<bigint, Pid<AcrCluster__ClusterRegMsg>>} peers @param {ReadonlyMap<bigint, string>} rmonNames @param {ReadonlyMap<string, bigint>} nameRmons @param {ReadonlyMap<bigint, bigint>} peerRmons @param {ReadonlyMap<bigint, bigint>} nodeRmons @caps (!net !actors !try !dyn) @returns {string} */
 function acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons) {
   const msg = recv();
-  if ((!pairp(msg))) {
-    return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
-  } else {
+  if (pairp(msg)) {
     const tag = head(msg);
-    if (al_eq(tag, sym("cmd-register"))) {
-      const replyTo = nth(1n, msg);
-      const nm = nth(2n, msg);
-      const tp = nth(3n, msg);
-      const upd = acr_cluster__regBindName(nm, tp, names, rmonNames, nameRmons);
-      const names2 = al_at(upd, 0n);
-      const rmonNames2 = al_at(upd, 1n);
-      const nameRmons2 = al_at(upd, 2n);
-      acr_cluster__broadcastPeers(peers, [sym("peer-reg"), nm, tp]);
-      send(replyTo, [sym("reg-ok"), true]);
-      return acr_cluster__regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons);
-    } else if (al_eq(tag, sym("cmd-whereis"))) {
-      const replyTo = nth(1n, msg);
-      const nm = nth(2n, msg);
-      const res = (names.has(nm) ? names.get(nm) : null);
-      send(replyTo, [sym("whereis-reply"), res]);
-      return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
-    } else if (al_eq(tag, sym("cmd-unregister"))) {
-      const replyTo = nth(1n, msg);
-      const nm = nth(2n, msg);
-      const had = al_bool(names.has(nm));
-      const oldPid = (al_truthy(had) ? names.get(nm) : self());
-      const hadR = al_bool(nameRmons.has(nm));
-      const oldRef = (al_truthy(hadR) ? nameRmons.get(nm) : 0n);
-      const _dm = (al_truthy(hadR) ? acr_cluster__demonitor(oldRef) : null);
-      const names2 = (al_truthy(had) ? mapDel(names, nm) : names);
-      const rmonNames2 = (al_truthy(hadR) ? mapDel(rmonNames, oldRef) : rmonNames);
-      const nameRmons2 = (al_truthy(hadR) ? mapDel(nameRmons, nm) : nameRmons);
-      if (al_truthy(had)) {
-        acr_cluster__broadcastPeers(peers, [sym("peer-unreg"), nm, oldPid]);
-      }
-      send(replyTo, [sym("unreg-ok"), had]);
-      return acr_cluster__regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons);
-    } else if (al_eq(tag, sym("cmd-nodes"))) {
-      const replyTo = nth(1n, msg);
-      send(replyTo, [sym("nodes-reply"), cons(myNid, mapKeys(peers))]);
-      return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
-    } else if (al_eq(tag, sym("cmd-add-peer"))) {
-      const replyTo = nth(1n, msg);
-      const peerNid = nth(2n, msg);
-      const peerHost = nth(3n, msg);
-      const peerReg = nth(4n, msg);
-      const pupd = acr_cluster__regTrackPeer(peerNid, peerReg, peers, peerRmons, nodeRmons);
-      const peers2 = al_at(pupd, 0n);
-      const peerRmons2 = al_at(pupd, 1n);
-      const nodeRmons2 = al_at(pupd, 2n);
-      xaTry(
-        (() => {
-          return send(
-            peerReg,
-            [sym("peer-hello"), myNid, peerHost, myPort, self(), acr_cluster__namesToAlist(names), replyTo]
-          );
-        })
-      );
-      return acr_cluster__regLoop(myNid, myPort, names, peers2, rmonNames, nameRmons, peerRmons2, nodeRmons2);
-    } else if (al_eq(tag, sym("peer-hello"))) {
-      const fromNid = nth(1n, msg);
-      const fromHost = nth(2n, msg);
-      const fromPort = nth(3n, msg);
-      const fromReg = nth(4n, msg);
-      const fromAlist = nth(5n, msg);
-      const waiter = nth(6n, msg);
-      const _conn = (
-        ((!peers.has(fromNid)) && stringp(fromHost) && numberp(fromPort) && (fromPort > 0n))
-          ? xaTry(
-            (() => {
-              return nodeConnect(fromNid, fromHost, fromPort);
-            })
-          )
-          : null
-      );
-      const pupd = acr_cluster__regTrackPeer(fromNid, fromReg, peers, peerRmons, nodeRmons);
-      const peers2 = al_at(pupd, 0n);
-      const peerRmons2 = al_at(pupd, 1n);
-      const nodeRmons2 = al_at(pupd, 2n);
-      const mupd = acr_cluster__regMergeAlist(fromAlist, names, rmonNames, nameRmons);
-      const names2 = al_at(mupd, 0n);
-      const rmonNames2 = al_at(mupd, 1n);
-      const nameRmons2 = al_at(mupd, 2n);
-      xaTry(
-        (() => {
-          return send(fromReg, [sym("peer-hello-ack"), myNid, self(), acr_cluster__namesToAlist(names), waiter]);
-        })
-      );
-      return acr_cluster__regLoop(myNid, myPort, names2, peers2, rmonNames2, nameRmons2, peerRmons2, nodeRmons2);
-    } else if (al_eq(tag, sym("peer-hello-ack"))) {
-      const fromAlist = nth(3n, msg);
-      const waiter = nth(4n, msg);
-      const mupd = acr_cluster__regMergeAlist(fromAlist, names, rmonNames, nameRmons);
-      const names2 = al_at(mupd, 0n);
-      const rmonNames2 = al_at(mupd, 1n);
-      const nameRmons2 = al_at(mupd, 2n);
-      if (al_truthy(pidp(waiter))) {
-        send(waiter, [sym("peer-connected"), true]);
-      }
-      return acr_cluster__regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons);
-    } else if (al_eq(tag, sym("peer-reg"))) {
-      const nm = nth(1n, msg);
-      const tp = nth(2n, msg);
-      const upd = acr_cluster__regBindName(nm, tp, names, rmonNames, nameRmons);
-      return acr_cluster__regLoop(myNid, myPort, al_at(upd, 0n), peers, al_at(upd, 1n), al_at(upd, 2n), peerRmons, nodeRmons);
-    } else if (al_eq(tag, sym("peer-unreg"))) {
-      const nm = nth(1n, msg);
-      const tp = nth(2n, msg);
-      const matches = (al_bool(names.has(nm)) && al_equal(names.get(nm), tp));
-      const hadR = (al_truthy(matches) ? al_bool(nameRmons.has(nm)) : null);
-      const oldRef = (al_truthy(hadR) ? nameRmons.get(nm) : 0n);
-      const _dm = (al_truthy(hadR) ? acr_cluster__demonitor(oldRef) : null);
-      const names2 = (al_truthy(matches) ? mapDel(names, nm) : names);
-      const rmonNames2 = (al_truthy(hadR) ? mapDel(rmonNames, oldRef) : rmonNames);
-      const nameRmons2 = (al_truthy(hadR) ? mapDel(nameRmons, nm) : nameRmons);
-      return acr_cluster__regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons);
-    } else if (al_eq(tag, sym("down"))) {
+    if (al_eq(tag, sym("down"))) {
       const deadPid = nth(1n, msg);
       const victims = (
         al_truthy(pidp(deadPid))
@@ -426,15 +354,144 @@ function acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons,
           : nodeRmons
       );
       return acr_cluster__regLoop(myNid, myPort, names1, peers1, rmonNames1, nameRmons1, peerRmons1, nodeRmons1);
-    } else if (al_eq(tag, sym("cmd-stop"))) {
-      const replyTo = nth(1n, msg);
+    } else {
+      return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
+    }
+  } else if (al_truthy(acr_cluster__clusterregmsgP(msg))) {
+    const __xar_m = msg;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCluster__RegCmdRegister")) {
+      const replyTo = __xar_m.replyTo;
+      const nm = __xar_m.name;
+      const tp = __xar_m.targetPid;
+      const upd = acr_cluster__regBindName(nm, tp, names, rmonNames, nameRmons);
+      const names2 = al_at(upd, 0n);
+      const rmonNames2 = al_at(upd, 1n);
+      const nameRmons2 = al_at(upd, 2n);
+      acr_cluster__broadcastPeers(peers, AcrCluster__RegPeerReg(nm, tp));
+      send(replyTo, [sym("reg-ok"), true]);
+      return acr_cluster__regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCluster__RegCmdWhereis")) {
+      const replyTo = __xar_m.replyTo;
+      const nm = __xar_m.name;
+      const res = (names.has(nm) ? names.get(nm) : null);
+      send(replyTo, [sym("whereis-reply"), res]);
+      return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCluster__RegCmdUnregister")) {
+      const replyTo = __xar_m.replyTo;
+      const nm = __xar_m.name;
+      const had = al_bool(names.has(nm));
+      const oldPid = (al_truthy(had) ? names.get(nm) : self());
+      const hadR = al_bool(nameRmons.has(nm));
+      const oldRef = (al_truthy(hadR) ? nameRmons.get(nm) : 0n);
+      const _dm = (al_truthy(hadR) ? acr_cluster__demonitor(oldRef) : null);
+      const names2 = (al_truthy(had) ? mapDel(names, nm) : names);
+      const rmonNames2 = (al_truthy(hadR) ? mapDel(rmonNames, oldRef) : rmonNames);
+      const nameRmons2 = (al_truthy(hadR) ? mapDel(nameRmons, nm) : nameRmons);
+      if (al_truthy(had)) {
+        acr_cluster__broadcastPeers(peers, AcrCluster__RegPeerUnreg(nm, oldPid));
+      }
+      send(replyTo, [sym("unreg-ok"), had]);
+      return acr_cluster__regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCluster__RegCmdNodes")) {
+      const replyTo = __xar_m.replyTo;
+      send(replyTo, [sym("nodes-reply"), cons(myNid, mapKeys(peers))]);
+      return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCluster__RegCmdAddPeer")) {
+      const replyTo = __xar_m.replyTo;
+      const peerNid = __xar_m.peerNid;
+      const peerHost = __xar_m.peerHost;
+      const peerReg = __xar_m.peerRegPid;
+      const pupd = acr_cluster__regTrackPeer(peerNid, peerReg, peers, peerRmons, nodeRmons);
+      const peers2 = al_at(pupd, 0n);
+      const peerRmons2 = al_at(pupd, 1n);
+      const nodeRmons2 = al_at(pupd, 2n);
+      xaTry(
+        (() => {
+          return send(
+            peerReg,
+            AcrCluster__RegPeerHello(myNid, peerHost, myPort, self(), acr_cluster__namesToAlist(names), replyTo)
+          );
+        })
+      );
+      return acr_cluster__regLoop(myNid, myPort, names, peers2, rmonNames, nameRmons, peerRmons2, nodeRmons2);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCluster__RegPeerHello")) {
+      const fromNid = __xar_m.fromNid;
+      const fromHost = __xar_m.fromHost;
+      const fromPort = __xar_m.fromPort;
+      const fromReg = __xar_m.fromReg;
+      const fromAlist = __xar_m.fromAlist;
+      const waiter = __xar_m.waiter;
+      const _conn = (
+        ((!peers.has(fromNid)) && stringp(fromHost) && numberp(fromPort) && (fromPort > 0n))
+          ? xaTry(
+            (() => {
+              return nodeConnect(fromNid, fromHost, fromPort);
+            })
+          )
+          : null
+      );
+      const pupd = acr_cluster__regTrackPeer(fromNid, fromReg, peers, peerRmons, nodeRmons);
+      const peers2 = al_at(pupd, 0n);
+      const peerRmons2 = al_at(pupd, 1n);
+      const nodeRmons2 = al_at(pupd, 2n);
+      const mupd = acr_cluster__regMergeAlist(fromAlist, names, rmonNames, nameRmons);
+      const names2 = al_at(mupd, 0n);
+      const rmonNames2 = al_at(mupd, 1n);
+      const nameRmons2 = al_at(mupd, 2n);
+      xaTry(
+        (() => {
+          return send(fromReg, AcrCluster__RegPeerHelloAck(myNid, self(), acr_cluster__namesToAlist(names), waiter));
+        })
+      );
+      return acr_cluster__regLoop(myNid, myPort, names2, peers2, rmonNames2, nameRmons2, peerRmons2, nodeRmons2);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCluster__RegPeerHelloAck")) {
+      const _fromNid = __xar_m.fromNid;
+      const _fromReg = __xar_m.fromReg;
+      const fromAlist = __xar_m.fromAlist;
+      const waiter = __xar_m.waiter;
+      const mupd = acr_cluster__regMergeAlist(fromAlist, names, rmonNames, nameRmons);
+      const names2 = al_at(mupd, 0n);
+      const rmonNames2 = al_at(mupd, 1n);
+      const nameRmons2 = al_at(mupd, 2n);
+      if (al_truthy(pidp(waiter))) {
+        send(waiter, [sym("peer-connected"), true]);
+      }
+      return acr_cluster__regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCluster__RegPeerReg")) {
+      const nm = __xar_m.name;
+      const tp = __xar_m.targetPid;
+      const upd = acr_cluster__regBindName(nm, tp, names, rmonNames, nameRmons);
+      return acr_cluster__regLoop(myNid, myPort, al_at(upd, 0n), peers, al_at(upd, 1n), al_at(upd, 2n), peerRmons, nodeRmons);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCluster__RegPeerUnreg")) {
+      const nm = __xar_m.name;
+      const tp = __xar_m.targetPid;
+      const matches = (al_bool(names.has(nm)) && al_equal(names.get(nm), tp));
+      const hadR = (al_truthy(matches) ? al_bool(nameRmons.has(nm)) : null);
+      const oldRef = (al_truthy(hadR) ? nameRmons.get(nm) : 0n);
+      const _dm = (al_truthy(hadR) ? acr_cluster__demonitor(oldRef) : null);
+      const names2 = (al_truthy(matches) ? mapDel(names, nm) : names);
+      const rmonNames2 = (al_truthy(hadR) ? mapDel(rmonNames, oldRef) : rmonNames);
+      const nameRmons2 = (al_truthy(hadR) ? mapDel(nameRmons, nm) : nameRmons);
+      return acr_cluster__regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrCluster__RegCmdStop")) {
+      const replyTo = __xar_m.replyTo;
       acr_cluster__demonitorStrRefs(mapKeys(nameRmons), nameRmons);
       acr_cluster__demonitorI64Refs(mapKeys(nodeRmons), nodeRmons);
       send(replyTo, [sym("stopped"), true]);
       return sym("stopped");
-    } else {
-      return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
     }
+    return null;
+  } else {
+    return acr_cluster__regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons);
   }
 }
 
@@ -464,18 +521,18 @@ function acr_cluster__clusterStart(nodeId, port) {
 }
 
 /** Return the registry coordinator actor pid of a running ClusterNode. */
-/** @param {AcrCluster__ClusterNode} cluster @returns {Pid} */
+/** @param {AcrCluster__ClusterNode} cluster @returns {Pid<AcrCluster__ClusterRegMsg>} */
 function acr_cluster__clusterRegPid(cluster) {
   return acr_cluster__clusternodeRegPid(cluster);
 }
 
 /** Connect this cluster node to a remote peer node, install bidirectional remote monitors, and sync names. */
-/** @param {AcrCluster__ClusterNode} cluster @param {bigint} peerNodeId @param {string} host @param {bigint} peerPort @param {Pid} peerRegPid @caps (!net !actors !dyn) @returns {boolean} */
+/** @param {AcrCluster__ClusterNode} cluster @param {bigint} peerNodeId @param {string} host @param {bigint} peerPort @param {Pid<AcrCluster__ClusterRegMsg>} peerRegPid @caps (!net !actors !dyn) @returns {boolean} */
 function acr_cluster__clusterConnect(cluster, peerNodeId, host, peerPort, peerRegPid) {
   nodeConnect(peerNodeId, host, peerPort);
   send(
     acr_cluster__clusternodeRegPid(cluster),
-    [sym("cmd-add-peer"), self(), peerNodeId, host, peerRegPid]
+    AcrCluster__RegCmdAddPeer(self(), peerNodeId, host, peerRegPid)
   );
   const __xar_msg = recvTimeout(5000n); // recv-match
   if (__xar_msg === null) {
@@ -491,9 +548,12 @@ function acr_cluster__clusterConnect(cluster, peerNodeId, host, peerPort, peerRe
 }
 
 /** Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit. */
-/** @param {AcrCluster__ClusterNode} cluster @param {string} name @param {Pid} targetPid @caps (!actors !dyn) @returns {boolean} */
+/** @template M @param {AcrCluster__ClusterNode} cluster @param {string} name @param {Pid<M>} targetPid @caps (!actors !dyn) @returns {boolean} */
 function acr_cluster__clusterRegister(cluster, name, targetPid) {
-  send(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-register"), self(), name, targetPid]);
+  send(
+    acr_cluster__clusternodeRegPid(cluster),
+    AcrCluster__RegCmdRegister(self(), name, acr_cluster__regErasePid(targetPid))
+  );
   const __xar_msg = recvTimeout(5000n); // recv-match
   if (__xar_msg === null) {
     return null;
@@ -508,9 +568,9 @@ function acr_cluster__clusterRegister(cluster, name, targetPid) {
 }
 
 /** Look up the live pid (local or remote) registered under name across the cluster, or return nil. */
-/** @param {AcrCluster__ClusterNode} cluster @param {string} name @caps (!actors !dyn) @returns {(Pid | null)} */
+/** @template M @param {AcrCluster__ClusterNode} cluster @param {string} name @caps (!actors !dyn) @returns {(Pid<M> | null)} */
 function acr_cluster__clusterWhereis(cluster, name) {
-  send(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-whereis"), self(), name]);
+  send(acr_cluster__clusternodeRegPid(cluster), AcrCluster__RegCmdWhereis(self(), name));
   const __xar_msg = recvTimeout(5000n); // recv-match
   if (__xar_msg === null) {
     return null;
@@ -531,7 +591,7 @@ function acr_cluster__clusterWhereis(cluster, name) {
 /** Remove name from the cluster registry and propagate unregistration to connected peers. */
 /** @param {AcrCluster__ClusterNode} cluster @param {string} name @caps (!actors !dyn) @returns {boolean} */
 function acr_cluster__clusterUnregister(cluster, name) {
-  send(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-unregister"), self(), name]);
+  send(acr_cluster__clusternodeRegPid(cluster), AcrCluster__RegCmdUnregister(self(), name));
   const __xar_msg = recvTimeout(5000n); // recv-match
   if (__xar_msg === null) {
     return null;
@@ -548,7 +608,7 @@ function acr_cluster__clusterUnregister(cluster, name) {
 /** Return the list of currently connected live cluster node IDs (including this node). */
 /** @param {AcrCluster__ClusterNode} cluster @caps (!actors !dyn) @returns {readonly bigint[]} */
 function acr_cluster__clusterNodes(cluster) {
-  send(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-nodes"), self()]);
+  send(acr_cluster__clusternodeRegPid(cluster), AcrCluster__RegCmdNodes(self()));
   const __xar_msg = recvTimeout(5000n); // recv-match
   if (__xar_msg === null) {
     return [acr_cluster__clusternodeNodeId(cluster)];
@@ -565,7 +625,7 @@ function acr_cluster__clusterNodes(cluster) {
 /** Cleanly stop the local cluster registry actor and cancel its active remote monitors. */
 /** @param {AcrCluster__ClusterNode} cluster @caps (!actors !dyn) @returns {boolean} */
 function acr_cluster__clusterStop(cluster) {
-  send(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-stop"), self()]);
+  send(acr_cluster__clusternodeRegPid(cluster), AcrCluster__RegCmdStop(self()));
   const __xar_msg = recvTimeout(5000n); // recv-match
   if (__xar_msg === null) {
     return null;

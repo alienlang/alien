@@ -51,8 +51,11 @@
       acc
       (drain-proc-loop h (cat acc ln "\n")))))
 
+;; Protocol accepted by the remote named calculator service registered in cluster registry.
+(type CalcSvcMsg (or sym (pair sym (list (or i64 (pid (pair sym (list i64))))))))
+
 ;; Background W=1 fairness ticker actor verifying scheduler responsiveness during distributed RPC.
-(def- ticker-loop ((parent pid) (n i64)) -> sym (!io !actors)
+(def- ticker-loop ((parent (pid (pair sym (list i64)))) (n i64)) -> sym (!io !actors)
   (recv-match
     ('stop (send parent (list 'ticks n)) 'stopped)
     ((:after 25) (ticker-loop parent (fx+ n 1)))))
@@ -91,7 +94,7 @@
       (t (ping-worker-loop)))))
 
 ;; Wait for (:DOWN expected-ref expected-pid expected-reason) within 5 seconds.
-(def- expect-remote-down ((label str) (expected-ref i64) (expected-pid pid) (expected-reason sym)) -> bool (!actors !dyn)
+(def- (expect-remote-down m) ((label str) (expected-ref i64) (expected-pid (pid m)) (expected-reason sym)) -> bool (!actors !dyn)
   (let ((m (recv-match
              ((list ':DOWN r p reason) :when (fx= r expected-ref) (list 'got p reason))
              ((:after 5000) 'timeout))))
@@ -112,7 +115,7 @@
           (wait-evicted c name (fx- tries 1)))))))
 
 ;; Poll cluster-whereis until name appears via peer gossip or retries exhaust.
-(def- wait-registered ((c cluster/ClusterNode) (name str) (tries i64)) -> (? pid) (!actors !dyn)
+(def- (wait-registered m) ((c cluster/ClusterNode) (name str) (tries i64)) -> (? (pid m)) (!actors !dyn)
   (if (fx<= tries 0)
     nil
     (let ((p (cluster/cluster-whereis c name)))
@@ -130,7 +133,7 @@
     (t (list-has-i64 (cdr xs) target))))
 
 ;; Find the local actor ID of target on node nid by scanning [cur, limit].
-(def- find-local-id ((nid i64) (target pid) (cur i64) (limit i64)) -> i64 !net
+(def- (find-local-id m) ((nid i64) (target (pid m)) (cur i64) (limit i64)) -> i64 !net
   (cond
     ((fx> cur limit) -1)
     ((equal (make-pid nid cur) target) cur)
@@ -204,7 +207,7 @@
 
 ;; Spawn n short-lived watcher actors monitoring target and exiting immediately without demonitor,
 ;; waiting for all n watchers to finish their monitor call before returning.
-(def- run-watcher-batch ((target pid) (n i64) (parent pid)) -> bool !actors
+(def- (run-watcher-batch m) ((target (pid m)) (n i64) (parent (pid sym))) -> bool !actors
   (if (fx<= n 0)
     t
     (progn
@@ -226,7 +229,7 @@
       (wait-watcher-batch (fx- n 1)))))
 
 ;; Run total short-lived watchers in batches of bsz (> 4096 total) to prove exiting watchers send DEMON_REQ.
-(def- run-short-watchers ((target pid) (rem i64) (bsz i64) (parent pid)) -> bool (!actors !dyn)
+(def- (run-short-watchers m) ((target (pid m)) (rem i64) (bsz i64) (parent (pid sym))) -> bool (!actors !dyn)
   (if (fx<= rem 0)
     t
     (let ((k (if (fx< rem bsz) rem bsz)))
@@ -237,7 +240,7 @@
 ;; Rogue ALNODE02 server actor (node 98): completes server handshake, reads Node 1's MON_REQ for ref-98,
 ;; sends cross-peer forged MON_DOWN (for ref-real on node 2) and wrong-pid forged MON_DOWN (for ref-98),
 ;; then waits for 'send-real-down from parent and sends the genuine MON_DOWN for ref-98.
-(def- rogue-peer-server ((lfd i64) (cookie str) (parent pid) (ref-real i64) (w-stay-raw i64)) -> bool (!io !actors !dyn)
+(def- rogue-peer-server ((lfd i64) (cookie str) (parent (pid (pair sym (list (or str i64))))) (ref-real i64) (w-stay-raw i64)) -> bool (!io !actors !dyn)
   (let ((fd (net/acr-tcp-accept-opt lfd 10000)))
     (if (null fd)
       (progn (send parent (list 'rogue-err "accept-timeout")) nil)
@@ -473,7 +476,7 @@
       (let ((ns (cluster/cluster-nodes c1)))
         (assert-ok "cluster-nodes-has-1" (list-has-i64 ns 1))
         (assert-ok "cluster-nodes-has-2" (list-has-i64 ns 2)))
-      (let ((found-svc (wait-registered c1 "calc-svc" 80)))
+      (let (((found-svc (? (pid CalcSvcMsg))) (wait-registered c1 "calc-svc" 80)))
         (if (null found-svc)
           (error "t30 FAIL: cluster-whereis-remote returned nil")
           (progn

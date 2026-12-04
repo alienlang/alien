@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Joining two distinct heterogeneous list literals widens to element-unknown `("h" "list")` instead of
+;; keeping one branch's slot types.
+(def want-p ((xs (pair sym (list i64)))) -> i64 (len xs))
+
+(def bad ((flag bool)) -> i64 (want-p (if flag (list 'a 1) (list 'b "bad"))))
+
+(def main () -> i64 0)

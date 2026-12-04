@@ -39,7 +39,7 @@
                       (bytes-byte a) (bytes-byte b) (bytes-byte c) (bytes-byte d))))
 
 ;; Mock DNS server replying according to scenario tag: 'normal, 'tc, 'trunc-rr2, 'hdr-ptr.
-(def- mock-dns-one ((sfd i64) (mode sym) (parent pid)) -> bool (!io !actors)
+(def- mock-dns-one ((sfd i64) (mode sym) (parent (pid (list sym)))) -> bool (!io !actors)
   (let ((rec (net/acr-udp-recv-from-opt sfd 4096 2000)))
     (if (null rec)
       (progn (send parent (list 'srv-no-query mode)) nil)

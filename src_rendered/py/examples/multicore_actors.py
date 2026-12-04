@@ -24,7 +24,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 type WorkerId = int
 
 # Ordered list of spawned worker actor PIDs.
-type WorkerPids = list[Pid]
+type WorkerPids = list[Pid[ActorMsg]]
 
 # Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 type EchoTuple = tuple[int, int, str, list[float], list[int]]
@@ -96,14 +96,14 @@ def await_opt_future(f: Future[int] | None) -> int:
 # Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 # local
 # !caps: !actors
-def worker(parent: Pid, id: WorkerId, n: int) -> str:
+def worker(parent: Pid[ActorMsg], id: WorkerId, n: int) -> str:
     send(parent, WorkResult(id, fib(n, 0, 1)))
     return sym("sent")
 
 # Spawns one Fibonacci worker actor per worker id and returns their collected pids.
 # local
 # !caps: !actors
-def spawn_fib_workers(parent: Pid, ids: list[WorkerId], n: int, acc: WorkerPids) -> WorkerPids:
+def spawn_fib_workers(parent: Pid[ActorMsg], ids: list[WorkerId], n: int, acc: WorkerPids) -> WorkerPids:
     if (ids is None):
         return reverse(acc)
     else:
@@ -128,7 +128,7 @@ def collect_results(k: int, acc: int) -> int:
 # Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
 # local
 # !caps: !actors
-def echo_bin(parent: Pid) -> str:
+def echo_bin(parent: Pid[ActorMsg]) -> str:
     __xar_msg = recv_timeout(5000)  # recv-match
     if __xar_msg is None:
         raise RuntimeError("Timed out waiting for BinBatch")

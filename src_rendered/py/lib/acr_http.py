@@ -109,12 +109,12 @@ AcrHttp__TlsBufRes = AcrHttp__TlsBufOk | AcrHttp__TlsBufTooLarge | AcrHttp__TlsB
 # Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS.
 @dataclass(frozen=True)
 class AcrHttp__TlsStreamWrite:
-    reply_to: Pid
+    reply_to: Pid[AcrHttp__TlsStreamAns]
     wire: str
 
 @dataclass(frozen=True)
 class AcrHttp__TlsStreamFinish:
-    reply_to: Pid
+    reply_to: Pid[AcrHttp__TlsStreamAns]
     wire: str
 
 @dataclass(frozen=True)
@@ -130,16 +130,22 @@ AcrHttp__TlsStreamCmd = AcrHttp__TlsStreamWrite | AcrHttp__TlsStreamFinish | Acr
 # Replies from the per-stream TLS writer actor.
 @dataclass(frozen=True)
 class AcrHttp__TlsStreamWriteRes:
-    from_: Pid
+    from_: Pid[AcrHttp__TlsStreamCmd]
     ok: bool
 
 @dataclass(frozen=True)
 class AcrHttp__TlsStreamFinishRes:
-    from_: Pid
+    from_: Pid[AcrHttp__TlsStreamCmd]
     ok: bool
     conn: tls.Tlsconnection | None
 
 AcrHttp__TlsStreamAns = AcrHttp__TlsStreamWriteRes | AcrHttp__TlsStreamFinishRes
+
+# Internal messages handled by the plain-HTTP connection reaper actor.
+type AcrHttp__HttpReaperMsg = int | tuple[str, list[int | Pid[str]]]
+
+# Internal messages handled by the HTTPS connection reaper actor.
+type AcrHttp__HttpsReaperMsg = tuple[str, list[tls.Tlsconnection | Pid[AcrHttp__TlsStreamCmd] | Pid[str]]]
 
 # Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
 @dataclass(frozen=True)
@@ -1467,7 +1473,7 @@ def acr_http__tls_close_raw_fd(conn: tls.Tlsconnection | None) -> bool:
 # closes on normal exit while the HTTPS reaper owns crash cleanup so the fd is closed exactly once.
 # local
 # !caps: (!io !actors)
-def acr_http__tls_stream_writer_loop(conn: tls.Tlsconnection | None, owner: Pid, reaper_owned: bool) -> str:
+def acr_http__tls_stream_writer_loop[M](conn: tls.Tlsconnection | None, owner: Pid[M], reaper_owned: bool) -> str:
     wself = self()
     __xar_msg = recv()  # recv-match
     match __xar_msg:
@@ -1918,7 +1924,7 @@ def acr_http__conn_serve_loop[V, W](fd: int, buf: str, handler: Callable[[dict[s
 # Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
 # local
 # !caps: (!io !actors !dyn)
-def acr_http__conn_actor[V, W](fd: int, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper: Pid) -> str:
+def acr_http__conn_actor[V, W](fd: int, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper: Pid[AcrHttp__HttpReaperMsg]) -> str:
     acr_http__conn_serve_loop(fd, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")))
     net.acr_tcp_close(fd)
     send(reaper, [sym("closed"), self()])
@@ -1927,7 +1933,7 @@ def acr_http__conn_actor[V, W](fd: int, handler: Callable[[dict[str, V]], dict[s
 # Close every active connection socket (when fd >= 0) and forcefully kill its actor during server shutdown.
 # local
 # !caps: (!io !actors)
-def acr_http__reaper_kill_all(active: dict[Pid, int], pids: list[Pid]) -> bool:
+def acr_http__reaper_kill_all[M](active: dict[Pid[M], int], pids: list[Pid[M]]) -> bool:
     if (pids is None):
         return True
     else:
@@ -1941,7 +1947,7 @@ def acr_http__reaper_kill_all(active: dict[Pid, int], pids: list[Pid]) -> bool:
 # Wait for 'down from every killed plain-HTTP connection actor (or deadline), closing any late accepted sockets.
 # local
 # !caps: (!io !actors)
-def acr_http__reaper_await_downs(active: dict[Pid, int], deadline_ns: int) -> bool:
+def acr_http__reaper_await_downs[M](active: dict[Pid[M], int], deadline_ns: int) -> bool:
     if al_num_eq(al_len(active), 0):
         return True
     else:
@@ -1970,7 +1976,7 @@ def acr_http__reaper_await_downs(active: dict[Pid, int], deadline_ns: int) -> bo
 # and immediately closes any client fd whose connection actor crashed before normal cleanup.
 # local
 # !caps: (!io !actors !dyn)
-def acr_http__conn_reaper_loop[V, W](handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper_self: Pid, active: dict[Pid, int]) -> str:
+def acr_http__conn_reaper_loop[V, W](handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper_self: Pid[AcrHttp__HttpReaperMsg], active: dict[Pid[str], int]) -> str:
     msg = recv()
     if (numberp(msg) and (not f64p(msg))):
         cfd = msg
@@ -2006,7 +2012,7 @@ def acr_http__conn_reaper_loop[V, W](handler: Callable[[dict[str, V]], dict[str,
 # Supervised TCP accept loop forwarding each accepted client fd to the connection reaper.
 # local
 # !caps: (!io !actors)
-def acr_http__accept_loop_actor(lfd: int, reaper: Pid, poll_ms: int) -> str:
+def acr_http__accept_loop_actor(lfd: int, reaper: Pid[AcrHttp__HttpReaperMsg], poll_ms: int) -> str:
     cfd = net.acr_tcp_accept_opt(lfd, poll_ms)
     if (not (cfd is None)):
         send(reaper, cfd)
@@ -2226,7 +2232,7 @@ def acr_http__tls_read_http_request[V](conn: tls.Tlsconnection, buf: str, cfg: d
 # Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
 # local
 # !caps: (!io !actors !dyn)
-def acr_http__https_conn_serve_loop[V, W](conn: tls.Tlsconnection, buf: str, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], rem_reqs: int, reaper: Pid) -> tls.Tlsconnection | None:
+def acr_http__https_conn_serve_loop[V, W](conn: tls.Tlsconnection, buf: str, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], rem_reqs: int, reaper: Pid[AcrHttp__HttpsReaperMsg]) -> tls.Tlsconnection | None:
     if (rem_reqs <= 0):
         return conn
     else:
@@ -2279,7 +2285,7 @@ def acr_http__https_conn_serve_loop[V, W](conn: tls.Tlsconnection, buf: str, han
 # Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
 # local
 # !caps: (!io !actors !dyn)
-def acr_http__https_conn_actor[V, W](conn: tls.Tlsconnection, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper: Pid) -> str:
+def acr_http__https_conn_actor[V, W](conn: tls.Tlsconnection, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper: Pid[AcrHttp__HttpsReaperMsg]) -> str:
     final_conn = acr_http__https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper)
     if (not (final_conn is None)):
         tls.acr_tls_close(final_conn)
@@ -2289,7 +2295,7 @@ def acr_http__https_conn_actor[V, W](conn: tls.Tlsconnection, handler: Callable[
 # Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late TLS sockets raw.
 # local
 # !caps: (!io !actors)
-def acr_http__https_reaper_await_downs(active: dict[Pid, int], deadline_ns: int) -> bool:
+def acr_http__https_reaper_await_downs[M](active: dict[Pid[M], int], deadline_ns: int) -> bool:
     if al_num_eq(al_len(active), 0):
         return True
     else:
@@ -2315,7 +2321,7 @@ def acr_http__https_reaper_await_downs(active: dict[Pid, int], deadline_ns: int)
 # Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
 # local
 # !caps: (!io !actors !dyn)
-def acr_http__https_reaper_loop[V, W](handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper_self: Pid, active: dict[Pid, int]) -> str:
+def acr_http__https_reaper_loop[V, W](handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper_self: Pid[AcrHttp__HttpsReaperMsg], active: dict[Pid[str], int]) -> str:
     msg = recv()
     if (pairp(msg) and al_eq(head(msg), sym("accept-tls"))):
         conn = nth(1, msg)
@@ -2352,7 +2358,7 @@ def acr_http__https_reaper_loop[V, W](handler: Callable[[dict[str, V]], dict[str
 # Supervised TLS 1.3 accept loop forwarding each authenticated TLSConnection to the HTTPS reaper.
 # local
 # !caps: (!io !fs-ro !actors)
-def acr_http__https_accept_loop_actor(lfd: int, cert_der: str, priv_seed: str, reaper: Pid, hs_tmo: int) -> str:
+def acr_http__https_accept_loop_actor(lfd: int, cert_der: str, priv_seed: str, reaper: Pid[AcrHttp__HttpsReaperMsg], hs_tmo: int) -> str:
     conn = tls.acr_tls_accept(lfd, cert_der, priv_seed, hs_tmo)
     if (not (conn is None)):
         send(reaper, [sym("accept-tls"), conn])

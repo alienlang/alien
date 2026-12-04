@@ -10,7 +10,7 @@
 pub type WorkerId = i64;
 
 /// Ordered list of spawned worker actor PIDs.
-pub type WorkerPids = Vec<Pid>;
+pub type WorkerPids = Vec<Pid<ActorMsg>>;
 
 /// Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 pub type EchoTuple = (i64, i64, String, Vec<f32>, Vec<u8>);
@@ -75,7 +75,7 @@ fn await_opt_future(f: Option<Future<i64>>) -> i64 {
 /// Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 // local
 // !caps: !actors
-fn worker(parent: Pid, id: WorkerId, n: i64) -> Symbol {
+fn worker(parent: Pid<ActorMsg>, id: WorkerId, n: i64) -> Symbol {
     send(parent, ActorMsg::WorkResult(id, fib(n, 0, 1)));
     sym("sent")
 }
@@ -83,7 +83,7 @@ fn worker(parent: Pid, id: WorkerId, n: i64) -> Symbol {
 /// Spawns one Fibonacci worker actor per worker id and returns their collected pids.
 // local
 // !caps: !actors
-fn spawn_fib_workers(parent: Pid, ids: Vec<WorkerId>, n: i64, acc: WorkerPids) -> WorkerPids {
+fn spawn_fib_workers(parent: Pid<ActorMsg>, ids: Vec<WorkerId>, n: i64, acc: WorkerPids) -> WorkerPids {
     if ids.is_none() {
         reverse(acc)
     } else {
@@ -118,7 +118,7 @@ fn collect_results(k: i64, acc: i64) -> i64 {
 /// Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
 // local
 // !caps: !actors
-fn echo_bin(parent: Pid) -> Symbol {
+fn echo_bin(parent: Pid<ActorMsg>) -> Symbol {
     let __xar_msg = recv_timeout(5000); // recv-match
     match __xar_msg {
         None => {

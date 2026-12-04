@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 2125 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 2127 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -24949,14 +24949,26 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
         return cons(null, subst);
       }
     } else if ((pairp(t1) && al_equal(head(t1), "h") && pairp(t2) && al_equal(head(t2), "g"))) {
-      if ((al_equal(nth(1n, t1), "vec") && al_equal(nth(1n, t2), "tuple"))) {
-        const lits = xaNthSafe(2n, t1);
-        const es = nth(2n, t2);
+      const hc = nth(1n, t1);
+      const lits = xaNthSafe(2n, t1);
+      const gc = nth(1n, t2);
+      const es = nth(2n, t2);
+      if ((al_equal(hc, "vec") && al_equal(gc, "tuple"))) {
         if ((pairp(lits) && al_equal(xaListLen(lits), xaListLen(es)))) {
           return xaGtypUnifyLoopN(xaGtypPushPairs(lits, es, rem), subst, n);
         } else {
           return cons(null, subst);
         }
+      } else if ((pairp(lits) &&
+        al_equal(hc, gc) &&
+        (al_equal(hc, "list") || al_equal(hc, "vec")) &&
+        al_equal(xaListLen(es), 1n))) {
+        return xaGtypUnifyLoopN(xaGtypPushAllToOne(lits, head(es), rem), subst, n);
+      } else if ((pairp(lits) && al_equal(hc, "list") && al_equal(gc, "pair") && al_equal(xaListLen(es), 2n))) {
+        return xaGtypUnifyLoopN(cons(
+          cons(head(lits), nth(0n, es)),
+          cons(cons(((tail(lits) === null) ? "nil" : ["h", "list", tail(lits)]), nth(1n, es)), rem)
+        ), subst, n);
       } else if (al_truthy(xaGtypHetCompatGP(t1, t2, subst))) {
         return xaGtypUnifyLoopN(rem, subst, n);
       } else {
@@ -25109,15 +25121,50 @@ export function xaGtypOrSetEqP(as: unknown, bs: unknown): unknown {
   return (al_equal(xaListLen(as), xaListLen(bs)) ? xaGtypOrSubsetP(as, bs) : null);
 }
 
+/** Tests whether `x` matches some member of union list `bs` under recursive structural invariance. */
+export function xaGtypInvOrHasP(x: unknown, bs: unknown, subst: unknown): unknown {
+  if ((bs === null)) {
+    return null;
+  } else if (al_truthy(xaGtypInvEqLoop([cons(x, head(bs))], subst))) {
+    return true;
+  } else {
+    return xaGtypInvOrHasP(x, tail(bs), subst);
+  }
+}
+
+/** Tests whether every member of `as` has a structurally invariant match in `bs` under `subst`. */
+export function xaGtypInvOrSubP(as: unknown, bs: unknown, subst: unknown): unknown {
+  if ((as === null)) {
+    return true;
+  } else if (al_truthy(xaGtypInvOrHasP(head(as), bs, subst))) {
+    return xaGtypInvOrSubP(tail(as), bs, subst);
+  } else {
+    return null;
+  }
+}
+
 /**
  * Invariance guard for a container's type argument: a closed union may only meet an identical union
- * there, because `(pid (or i64 str))` and `(pid i64)` must stay distinct message protocols.
+ * there (or an open `any`/`__err__`/`uv` slot so inference and polymorphic builtins can bind it),
+ * because `(pid (or i64 str))` and `(pid i64)` must stay distinct message protocols.
  */
 export function xaGtypInvArgOkP(a: unknown, b: unknown, subst: unknown): unknown {
   const da = xaGtypDeref(a, subst);
   const db = xaGtypDeref(b, subst);
-  if ((al_truthy(xaGtypOrP(da)) && al_truthy(xaGtypOrP(db)))) {
-    return xaGtypOrSetEqP(nth(1n, da), nth(1n, db));
+  if (((da === null) || (db === null) || al_equal(da, "__err__") || al_equal(db, "__err__"))) {
+    return true;
+  } else if (((pairp(da) && al_equal(head(da), "uv")) || (pairp(db) && al_equal(head(db), "uv")))) {
+    return true;
+  } else if ((al_truthy(xaGtypOrP(da)) && al_truthy(xaGtypOrP(db)))) {
+    return (
+      al_equal(xaListLen(nth(1n, da)), xaListLen(nth(1n, db)))
+        ? (
+          al_truthy(xaGtypInvOrSubP(nth(1n, da), nth(1n, db), subst))
+            ? xaGtypInvOrSubP(nth(1n, db), nth(1n, da), subst)
+            : null
+        )
+        : null
+    );
   } else if (al_truthy(xaGtypOrP(da))) {
     return null;
   } else if (al_truthy(xaGtypOrP(db))) {
@@ -25129,14 +25176,19 @@ export function xaGtypInvArgOkP(a: unknown, b: unknown, subst: unknown): unknown
 
 /**
  * Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
- * may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), while a wider
- * actual union into a narrower expected element stays rejected.
+ * may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open
+ * `any`/`__err__`/`uv` slot stays bindable, while a wider actual union into a narrower expected element
+ * stays rejected.
  */
 export function xaGtypCovArgOkP(a: unknown, b: unknown, subst: unknown): unknown {
   const da = xaGtypDeref(a, subst);
   const db = xaGtypDeref(b, subst);
-  if ((al_truthy(xaGtypOrP(da)) && al_truthy(xaGtypOrP(db)))) {
-    return xaGtypOrSubsetP(nth(1n, da), nth(1n, db));
+  if (((da === null) || (db === null) || al_equal(da, "__err__") || al_equal(db, "__err__"))) {
+    return true;
+  } else if (((pairp(da) && al_equal(head(da), "uv")) || (pairp(db) && al_equal(head(db), "uv")))) {
+    return true;
+  } else if ((al_truthy(xaGtypOrP(da)) && al_truthy(xaGtypOrP(db)))) {
+    return xaGtypInvOrSubP(nth(1n, da), nth(1n, db), subst);
   } else if (al_truthy(xaGtypOrP(da))) {
     return null;
   } else {
@@ -25180,7 +25232,10 @@ export function xaGtypInvEqLoop(stk: unknown, subst: unknown): unknown {
     } else if ((al_equal(head(a), head(b)) === null)) {
       return null;
     } else if (al_truthy(xaGtypOrP(a))) {
-      if ((al_truthy(xaGtypOrP(b)) && al_truthy(xaGtypOrSetEqP(nth(1n, a), nth(1n, b))))) {
+      if ((al_truthy(xaGtypOrP(b)) &&
+        al_equal(xaListLen(nth(1n, a)), xaListLen(nth(1n, b))) &&
+        al_truthy(xaGtypInvOrSubP(nth(1n, a), nth(1n, b), subst)) &&
+        al_truthy(xaGtypInvOrSubP(nth(1n, b), nth(1n, a), subst)))) {
         return xaGtypInvEqLoop(rem, subst);
       } else {
         return null;
@@ -25531,6 +25586,12 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
         ? d2
         : xaGtypNormBase(d1)
     ), kstk, dyn, n1, strictP);
+  } else if ((pairp(d1) &&
+    pairp(d2) &&
+    al_equal(head(d1), "h") &&
+    al_equal(head(d2), "h") &&
+    al_equal(nth(1n, d1), nth(1n, d2)))) {
+    return xaGtypJoinCont((al_equal(d1, d2) ? d1 : ["h", nth(1n, d1)]), kstk, dyn, n1, strictP);
   } else if ((stringp(d2) && pairp(d1) && al_equal(head(d1), "h") && al_truthy(xaGtypHetCompatStrP(d1, d2)))) {
     return xaGtypJoinCont(xaGtypNormBase(d2), kstk, dyn, n1, strictP);
   } else if ((stringp(d1) && pairp(d2) && al_equal(head(d2), "h") && al_truthy(xaGtypHetCompatStrP(d2, d1)))) {
@@ -26730,6 +26791,12 @@ export function xaGtypJoinListLoop(xs: unknown, acc: unknown, hasany: unknown, d
     } else if ((((pairp(d1) && al_equal(head(d1), "uv")) || (pairp(d2) && al_equal(head(d2), "uv"))) &&
       (!(al_equal(d1, d2))))) {
       return xaGtypJoinListLoop(tail(xs), d1, true, dyn);
+    } else if ((pairp(d1) &&
+      pairp(d2) &&
+      al_equal(head(d1), "h") &&
+      al_equal(head(d2), "h") &&
+      al_equal(nth(1n, d1), nth(1n, d2)))) {
+      return xaGtypJoinListLoop(tail(xs), (al_equal(d1, d2) ? d1 : ["h", nth(1n, d1)]), hasany, dyn);
     } else {
       const ur = xaGtypUnifyOne(d1, d2, dyn);
       if (al_truthy(head(ur))) {
@@ -27256,17 +27323,27 @@ export function xaGtypSlotStrictFitP(stk: unknown, subst: unknown): unknown {
         return null;
       }
     } else if ((pairp(a) && al_equal(head(a), "h") && pairp(b) && al_equal(head(b), "g"))) {
-      if ((al_equal(nth(1n, a), "vec") && al_equal(nth(1n, b), "tuple"))) {
-        const lits = xaNthSafe(2n, a);
-        const es = nth(2n, b);
+      const hc = nth(1n, a);
+      const lits = xaNthSafe(2n, a);
+      const gc = nth(1n, b);
+      const es = nth(2n, b);
+      if ((al_equal(hc, "vec") && al_equal(gc, "tuple"))) {
         if ((pairp(lits) && al_equal(xaListLen(lits), xaListLen(es)))) {
           return xaGtypSlotStrictFitP(xaGtypPushPairs(lits, es, rem), subst);
         } else {
           return null;
         }
-      } else if ((al_equal(nth(1n, a), nth(1n, b)) &&
-        al_equal(xaListLen(nth(2n, b)), 1n) &&
-        (xaGtypDeref(head(nth(2n, b)), subst) === null))) {
+      } else if ((pairp(lits) &&
+        al_equal(hc, gc) &&
+        (al_equal(hc, "list") || al_equal(hc, "vec")) &&
+        al_equal(xaListLen(es), 1n))) {
+        return xaGtypSlotStrictFitP(xaGtypPushAllToOne(lits, head(es), rem), subst);
+      } else if ((pairp(lits) && al_equal(hc, "list") && al_equal(gc, "pair") && al_equal(xaListLen(es), 2n))) {
+        return xaGtypSlotStrictFitP(cons(
+          cons(head(lits), nth(0n, es)),
+          cons(cons(((tail(lits) === null) ? "nil" : ["h", "list", tail(lits)]), nth(1n, es)), rem)
+        ), subst);
+      } else if ((al_equal(hc, gc) && al_equal(xaListLen(es), 1n) && (xaGtypDeref(head(es), subst) === null))) {
         return xaGtypSlotStrictFitP(rem, subst);
       } else {
         return null;
@@ -27480,7 +27557,7 @@ export function xaGtypQuoteCont(val: unknown, kstk: unknown, dyn: unknown): unkn
         const jt = head(jr);
         const dyn1 = tail(jr);
         if (al_equal(jt, "__het__")) {
-          return xaGtypQuoteCont((al_equal(ctor, "vec") ? ["h", ctor, elems] : ["h", ctor]), rem, dyn1);
+          return xaGtypQuoteCont(["h", ctor, elems], rem, dyn1);
         } else if (al_equal(jt, "__err__")) {
           const gid = tail(dyn1);
           return xaGtypQuoteCont((al_equal(ctor, "vec") ? ["g", ctor, [["uv", gid]], elems] : ["g", ctor, [["uv", gid]]]), rem, cons(head(dyn1), (gid + 1n)));
@@ -28098,7 +28175,7 @@ export function xaGtypEvalBiPoly(hn: unknown, argc: unknown, args_orig: unknown,
       const jt = head(jr);
       const dyn1 = tail(jr);
       if (al_equal(jt, "__het__")) {
-        return cons(["h", "list"], dyn1);
+        return cons(["h", "list", arg_vals], dyn1);
       } else if (al_equal(jt, "__err__")) {
         const gid = tail(dyn1);
         return cons(["g", "list", [["uv", gid]]], cons(head(dyn1), (gid + 1n)));
@@ -28371,7 +28448,7 @@ export function xaGtypEvalBiPoly(hn: unknown, argc: unknown, args_orig: unknown,
       al_equal(xaListLen(nth(2n, t0)), 1n))) {
       return cons(t0, dyn);
     } else if ((pairp(t0) && al_equal(head(t0), "h") && al_equal(nth(1n, t0), "list"))) {
-      return cons(t0, dyn);
+      return cons((pairp(xaNthSafe(2n, t0)) ? ["h", "list", reverse(nth(2n, t0))] : t0), dyn);
     } else {
       return cons(null, dyn);
     }

@@ -130,8 +130,11 @@
 ;; Phase 2: WebSocket Echo (7-bit, 16-bit, 64-bit, Fragmentation, Ping->Pong, Close 1000)
 ;; ---------------------------------------------------------------------------
 
+;; Status messages reported by the WebSocket echo server actor to its parent.
+(type WsEchoEv (list (or sym i64 str)))
+
 ;; Server echo loop echoing text/binary messages and reporting received Close details to parent.
-(def- ws-echo-loop ((conn ws/WsConn) (parent pid)) -> bool !actors
+(def- ws-echo-loop ((conn ws/WsConn) (parent (pid WsEchoEv))) -> bool !actors
   (let ((msg (ws/acr-ws-recv conn)))
     (if (null msg)
       (progn (send parent (list 'echo-eof)) nil)
@@ -224,7 +227,7 @@
   (HubJoin (id i64) (conn ws/WsConn))
   (HubLeave (id i64))
   (HubBroadcast (text str))
-  (HubStop (reply-to pid)))
+  (HubStop (reply-to (pid sym))))
 
 ;; Broadcast text to all currently subscribed WebSocket connections in conns.
 (def- hub-broadcast-all ((conns (list ws/WsConn)) (text str)) -> bool !actors
@@ -241,7 +244,7 @@
     (map-vals-loop m (cdr ks) (cons (get m (car ks)) acc))))
 
 ;; Pub/sub broadcast hub actor maintaining active subscribers and pushing broadcasts concurrently.
-(def- ws-hub-loop ((subs (map i64 ws/WsConn)) (expected-joins i64) (ready-to pid) (notified bool)) -> sym !actors
+(def- ws-hub-loop ((subs (map i64 ws/WsConn)) (expected-joins i64) (ready-to (pid sym)) (notified bool)) -> sym !actors
   (let ((cmd (recv)))
     (match cmd
       ((HubJoin id conn)
@@ -261,7 +264,7 @@
        'stopped))))
 
 ;; Per-connection server handler joining the pub/sub hub and forwarding client publishes to HubBroadcast.
-(def- ws-hub-conn-loop ((conn ws/WsConn) (hub pid) (cid i64)) -> bool !actors
+(def- ws-hub-conn-loop ((conn ws/WsConn) (hub (pid HubCmd)) (cid i64)) -> bool !actors
   (let ((msg (ws/acr-ws-recv conn)))
     (cond
       ((null msg)
@@ -291,7 +294,7 @@
       (pubsub-recv-loop conn (fx- rem 1) (put seen (ws/wsmessage-data msg) t)))))
 
 ;; Full-duplex pub/sub client actor: joins hub, spawns concurrent publisher while reading broadcasts.
-(def- pubsub-client-actor ((port i64) (cid i64) (n-msgs i64) (total-expected i64) (parent pid)) -> sym (!io !fs-ro !actors)
+(def- pubsub-client-actor ((port i64) (cid i64) (n-msgs i64) (total-expected i64) (parent (pid (pair sym (list i64))))) -> sym (!io !fs-ro !actors)
   (let ((conn (require-val "pubsub-connect"
                 (ws/acr-ws-connect "127.0.0.1" port (cat "/room?id=" (str cid))))))
     (send parent (list 'client-connected cid))
@@ -314,7 +317,7 @@
 
 ;; Spawn n concurrent pub/sub client actors and collect their pids.
 (def- spawn-pubsub-clients ((port i64) (i i64) (n i64) (n-msgs i64) (total i64)
-                            (parent pid) (acc (list pid))) -> (list pid) (!io !fs-ro !actors)
+                            (parent (pid (pair sym (list i64)))) (acc (list (pid sym)))) -> (list (pid sym)) (!io !fs-ro !actors)
   (if (fx>= i n)
     acc
     (let ((p (spawn (lambda () (pubsub-client-actor port i n-msgs total parent)) nil)))
@@ -329,7 +332,7 @@
       ((:after 10000) (error "t29 FAIL: pubsub connect timeout")))))
 
 ;; Send 'go-publish to every client pid.
-(def- send-go-all ((pids (list pid))) -> bool !actors
+(def- send-go-all ((pids (list (pid sym)))) -> bool !actors
   (if (null pids)
     t
     (progn

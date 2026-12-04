@@ -91,8 +91,8 @@ class AcrWs__WsConn:
     is_client: bool
     max_frame_bytes: int
     timeout_ms: int
-    writer: Pid
-    reader: Pid
+    writer: Pid[AcrWs__WsWriterCmd]
+    reader: Pid[AcrWs__WsReaderCmd]
     path: str
     headers: dict[str, str]
 
@@ -109,34 +109,34 @@ class AcrWs__WsMessage:
 class AcrWs__WsServer:
     lfd: int
     port: int
-    sup: Pid
-    reaper: Pid
+    sup: Pid[sup.Supcmd]
+    reaper: Pid[AcrWs__WsReaperMsg]
 
 # Messages sent to a connection's dedicated writer actor.
 @dataclass(frozen=True)
 class AcrWs__WsWriteFrame:
-    reply_to: Pid
+    reply_to: Pid[AcrWs__WsWriterReply]
     opcode: int
     fin: bool
     payload: str
 
 @dataclass(frozen=True)
 class AcrWs__WsWriteClose:
-    reply_to: Pid
+    reply_to: Pid[AcrWs__WsWriterReply]
     code: int
     reason: str
     shutdown_fd: bool
 
 @dataclass(frozen=True)
 class AcrWs__WsWriterStop:
-    reply_to: Pid
+    reply_to: Pid[AcrWs__WsWriterReply]
 
 AcrWs__WsWriterCmd = AcrWs__WsWriteFrame | AcrWs__WsWriteClose | AcrWs__WsWriterStop
 
 # Reply from writer actor confirming whether the frame/close completed, tagged with writer pid.
 @dataclass(frozen=True)
 class AcrWs__WsWriteAck:
-    from_: Pid
+    from_: Pid[AcrWs__WsWriterCmd]
     ok: bool
     already_closed: bool
 
@@ -145,27 +145,33 @@ AcrWs__WsWriterReply = AcrWs__WsWriteAck
 # Messages sent to a connection's dedicated reader actor.
 @dataclass(frozen=True)
 class AcrWs__WsReadMsg:
-    reply_to: Pid
+    reply_to: Pid[AcrWs__WsReaderReply]
     timeout_ms: int
 
 @dataclass(frozen=True)
 class AcrWs__WsReaderDrainClose:
-    reply_to: Pid
+    reply_to: Pid[AcrWs__WsReaderReply]
     timeout_ms: int
 
 @dataclass(frozen=True)
 class AcrWs__WsReaderStop:
-    reply_to: Pid
+    reply_to: Pid[AcrWs__WsReaderReply]
 
 AcrWs__WsReaderCmd = AcrWs__WsReadMsg | AcrWs__WsReaderDrainClose | AcrWs__WsReaderStop
 
 # Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid.
 @dataclass(frozen=True)
 class AcrWs__WsReadAns:
-    from_: Pid
+    from_: Pid[AcrWs__WsReaderCmd]
     msg: AcrWs__WsMessage | None
 
 AcrWs__WsReaderReply = AcrWs__WsReadAns
+
+# Reply sent by the WebSocket reaper when server shutdown finishes.
+type AcrWs__WsReaperStopReply = tuple[str, list[Pid[AcrWs__WsReaperMsg]]]
+
+# Closed union of actor handles tracked by the WebSocket reaper during server shutdown.
+type AcrWs__WsTrackedPid = Pid[str] | Pid[AcrWs__WsWriterCmd] | Pid[AcrWs__WsReaderCmd]
 
 # Internal messages handled by the WebSocket server connection reaper actor.
 @dataclass(frozen=True)
@@ -174,17 +180,17 @@ class AcrWs__WsReaperAccept:
 
 @dataclass(frozen=True)
 class AcrWs__WsReaperTrack:
-    cpid: Pid
-    writer: Pid
-    reader: Pid
+    cpid: Pid[str]
+    writer: Pid[AcrWs__WsWriterCmd]
+    reader: Pid[AcrWs__WsReaderCmd]
 
 @dataclass(frozen=True)
 class AcrWs__WsReaperClosed:
-    cpid: Pid
+    cpid: Pid[str]
 
 @dataclass(frozen=True)
 class AcrWs__WsReaperStop:
-    reply_to: Pid
+    reply_to: Pid[AcrWs__WsReaperStopReply]
 
 AcrWs__WsReaperMsg = AcrWs__WsReaperAccept | AcrWs__WsReaperTrack | AcrWs__WsReaperClosed | AcrWs__WsReaperStop
 
@@ -192,8 +198,8 @@ AcrWs__WsReaperMsg = AcrWs__WsReaperAccept | AcrWs__WsReaperTrack | AcrWs__WsRea
 @dataclass(frozen=True)
 class AcrWs__WsConnTrack:
     cfd: int
-    writer: Pid | None
-    reader: Pid | None
+    writer: Pid[AcrWs__WsWriterCmd] | None
+    reader: Pid[AcrWs__WsReaderCmd] | None
 
 # Result of reading one raw WebSocket frame from the buffered TCP stream.
 @dataclass(frozen=True)
@@ -1070,7 +1076,7 @@ def acr_ws__read_one_frame(fd: int, buf: str, is_client: bool, max_frame_bytes: 
 # Synchronously request writer actor to transmit one frame, returning t on success.
 # local
 # !caps: !actors
-def acr_ws__writer_send_frame(writer: Pid, opcode: int, fin: bool, payload: str) -> bool:
+def acr_ws__writer_send_frame(writer: Pid[AcrWs__WsWriterCmd], opcode: int, fin: bool, payload: str) -> bool:
     me = self()
     send(writer, AcrWs__WsWriteFrame(me, opcode, fin, payload))
     __xar_msg = recv_timeout(30000)  # recv-match
@@ -1085,7 +1091,7 @@ def acr_ws__writer_send_frame(writer: Pid, opcode: int, fin: bool, payload: str)
 # Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply.
 # local
 # !caps: !actors
-def acr_ws__writer_send_close_ack(writer: Pid, code: int, reason: str, shutdown_fd: bool) -> AcrWs__WsWriterReply:
+def acr_ws__writer_send_close_ack(writer: Pid[AcrWs__WsWriterCmd], code: int, reason: str, shutdown_fd: bool) -> AcrWs__WsWriterReply:
     me = self()
     send(writer, AcrWs__WsWriteClose(me, code, reason, shutdown_fd))
     __xar_msg = recv_timeout(15000)  # recv-match
@@ -1100,7 +1106,7 @@ def acr_ws__writer_send_close_ack(writer: Pid, code: int, reason: str, shutdown_
 # Synchronously request writer actor to send a Close frame (at most once), returning t on success.
 # local
 # !caps: !actors
-def acr_ws__writer_send_close(writer: Pid, code: int, reason: str, shutdown_fd: bool) -> bool:
+def acr_ws__writer_send_close(writer: Pid[AcrWs__WsWriterCmd], code: int, reason: str, shutdown_fd: bool) -> bool:
     match acr_ws__writer_send_close_ack(writer, code, reason, shutdown_fd):
         case AcrWs__WsWriteAck(_, ok, _):
             return ok
@@ -1108,7 +1114,7 @@ def acr_ws__writer_send_close(writer: Pid, code: int, reason: str, shutdown_fd: 
 # Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
 # local
 # !caps: (!io !fs-ro !actors)
-def acr_ws__ws_writer_loop(fd: int, is_client: bool, write_tmo: int, close_sent: bool, fd_closed: bool, owner: Pid | None) -> str:
+def acr_ws__ws_writer_loop(fd: int, is_client: bool, write_tmo: int, close_sent: bool, fd_closed: bool, owner: Pid[str] | None) -> str:
     wself = self()
     __xar_msg = recv()  # recv-match
     match __xar_msg:
@@ -1157,7 +1163,7 @@ def acr_ws__ws_writer_loop(fd: int, is_client: bool, write_tmo: int, close_sent:
 # Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
 # local
 # !caps: (!io !actors)
-def acr_ws__ws_read_message_loop(fd: int, buf: str, is_client: bool, max_frame_bytes: int, timeout_ms: int, writer: Pid, frag_op: int, frag_len: int, frag_parts: list[str]) -> AcrWs__WsReadStep:
+def acr_ws__ws_read_message_loop(fd: int, buf: str, is_client: bool, max_frame_bytes: int, timeout_ms: int, writer: Pid[AcrWs__WsWriterCmd], frag_op: int, frag_len: int, frag_parts: list[str]) -> AcrWs__WsReadStep:
     match acr_ws__read_one_frame(fd, buf, is_client, max_frame_bytes, timeout_ms):
         case AcrWs__WsFrameTimeout():
             if al_num_eq(frag_op, 0):
@@ -1266,7 +1272,7 @@ def acr_ws__ws_read_message_loop(fd: int, buf: str, is_client: bool, max_frame_b
 # Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
 # local
 # !caps: (!io !actors)
-def acr_ws__ws_reader_loop(fd: int, buf: str, is_client: bool, max_frame_bytes: int, writer: Pid, closed: bool, owner: Pid | None) -> str:
+def acr_ws__ws_reader_loop(fd: int, buf: str, is_client: bool, max_frame_bytes: int, writer: Pid[AcrWs__WsWriterCmd], closed: bool, owner: Pid[str] | None) -> str:
     rself = self()
     __xar_msg = recv()  # recv-match
     match __xar_msg:
@@ -1300,7 +1306,7 @@ def acr_ws__ws_reader_loop(fd: int, buf: str, is_client: bool, max_frame_bytes: 
 # Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set).
 # local
 # !caps: (!io !fs-ro !actors)
-def acr_ws__ws_make_conn(fd: int, is_client: bool, opts: AcrWs__WsOpts, leftover: str, path: str, headers: dict[str, str], owner: Pid | None) -> AcrWs__WsConn:
+def acr_ws__ws_make_conn(fd: int, is_client: bool, opts: AcrWs__WsOpts, leftover: str, path: str, headers: dict[str, str], owner: Pid[str] | None) -> AcrWs__WsConn:
     max_fb = acr_ws__wsopts_max_frame_bytes(opts)
     rd_tmo = acr_ws__wsopts_read_timeout_ms(opts)
     wr_tmo = acr_ws__wsopts_write_timeout_ms(opts)
@@ -1359,7 +1365,7 @@ def acr_ws__ws_valid_host_p(host: str) -> bool:
 # Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
 # local
 # !caps: (!io !fs-ro !actors)
-def acr_ws__ws_upgrade_impl(fd: int, opts: AcrWs__WsOpts, owner: Pid | None) -> AcrWs__WsConn | None:
+def acr_ws__ws_upgrade_impl(fd: int, opts: AcrWs__WsOpts, owner: Pid[str] | None) -> AcrWs__WsConn | None:
     rd_tmo = acr_ws__wsopts_read_timeout_ms(opts)
     wr_tmo = acr_ws__wsopts_write_timeout_ms(opts)
     match acr_ws__read_http_hdr_block(fd, "", 16384, rd_tmo, 0):
@@ -1615,7 +1621,7 @@ def acr_ws__acr_ws_close(conn: AcrWs__WsConn, code: int, reason: str) -> bool:
 # Per-connection green actor: performs Upgrade handshake, invokes user handler, and cleans up.
 # local
 # !caps: (!io !fs-ro !actors !e)
-def acr_ws__ws_conn_actor[R](cfd: int, handler: Callable[[AcrWs__WsConn], R], opts: AcrWs__WsOpts, reaper: Pid) -> str:
+def acr_ws__ws_conn_actor[R](cfd: int, handler: Callable[[AcrWs__WsConn], R], opts: AcrWs__WsOpts, reaper: Pid[AcrWs__WsReaperMsg]) -> str:
     conn = acr_ws__ws_upgrade_impl(cfd, opts, self())
     if (conn is None):
         net.acr_tcp_close(cfd)
@@ -1644,7 +1650,7 @@ def acr_ws__ws_reaper_cleanup(tr: AcrWs__WsConnTrack) -> bool:
 # Close every active connection socket, monitor helper actors, kill all active actors, and return pending pids.
 # local
 # !caps: (!io !actors)
-def acr_ws__ws_reaper_kill_all(active: dict[Pid, AcrWs__WsConnTrack], pids: list[Pid], pending: dict[Pid, bool]) -> dict[Pid, bool]:
+def acr_ws__ws_reaper_kill_all(active: dict[Pid[str], AcrWs__WsConnTrack], pids: list[Pid[str]], pending: dict[AcrWs__WsTrackedPid, bool]) -> dict[AcrWs__WsTrackedPid, bool]:
     if (pids is None):
         return pending
     else:
@@ -1666,7 +1672,7 @@ def acr_ws__ws_reaper_kill_all(active: dict[Pid, AcrWs__WsConnTrack], pids: list
 # Wait for 'down from every killed connection/reader/writer actor (or deadline), cleaning up late arrivals.
 # local
 # !caps: (!io !actors)
-def acr_ws__ws_reaper_await_downs(pending: dict[Pid, bool], deadline_ns: int) -> bool:
+def acr_ws__ws_reaper_await_downs(pending: dict[AcrWs__WsTrackedPid, bool], deadline_ns: int) -> bool:
     if al_num_eq(al_len(pending), 0):
         return True
     else:
@@ -1695,7 +1701,7 @@ def acr_ws__ws_reaper_await_downs(pending: dict[Pid, bool], deadline_ns: int) ->
 # Connection spawner & crash-cleanup reaper for supervised WebSocket servers.
 # local
 # !caps: (!io !fs-ro !actors !e)
-def acr_ws__ws_reaper_loop[R](handler: Callable[[AcrWs__WsConn], R], opts: AcrWs__WsOpts, reaper_self: Pid, active: dict[Pid, AcrWs__WsConnTrack]) -> str:
+def acr_ws__ws_reaper_loop[R](handler: Callable[[AcrWs__WsConn], R], opts: AcrWs__WsOpts, reaper_self: Pid[AcrWs__WsReaperMsg], active: dict[Pid[str], AcrWs__WsConnTrack]) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
         case [_xa_m0, cpid, reason] if _xa_m0 == sym("down"):
@@ -1728,7 +1734,7 @@ def acr_ws__ws_reaper_loop[R](handler: Callable[[AcrWs__WsConn], R], opts: AcrWs
 # Supervised TCP accept loop forwarding each accepted socket to the WebSocket reaper.
 # local
 # !caps: (!io !actors)
-def acr_ws__ws_accept_loop(lfd: int, reaper: Pid, poll_ms: int) -> str:
+def acr_ws__ws_accept_loop(lfd: int, reaper: Pid[AcrWs__WsReaperMsg], poll_ms: int) -> str:
     cfd = net.acr_tcp_accept_opt(lfd, poll_ms)
     if (not (cfd is None)):
         send(reaper, AcrWs__WsReaperAccept(cfd))

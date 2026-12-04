@@ -55,8 +55,8 @@
     (is-client bool)
     (max-frame-bytes i64)
     (timeout-ms i64)
-    (writer pid)
-    (reader pid)
+    (writer (pid WsWriterCmd))
+    (reader (pid WsReaderCmd))
     (path str)
     (headers (map str str)))
 
@@ -71,8 +71,8 @@
   (struct WsServer
     (lfd i64)
     (port i64)
-    (sup pid)
-    (reaper pid))
+    (sup (pid sup/SupCmd))
+    (reaper (pid WsReaperMsg)))
 
   ;; ---------------------------------------------------------------------------
   ;; Internal Actor Protocol ADTs & Helper Types
@@ -80,36 +80,42 @@
 
   ;; Messages sent to a connection's dedicated writer actor.
   (data WsWriterCmd
-    (WsWriteFrame (reply-to pid) (opcode i64) (fin bool) (payload str))
-    (WsWriteClose (reply-to pid) (code i64) (reason str) (shutdown-fd bool))
-    (WsWriterStop (reply-to pid)))
+    (WsWriteFrame (reply-to (pid WsWriterReply)) (opcode i64) (fin bool) (payload str))
+    (WsWriteClose (reply-to (pid WsWriterReply)) (code i64) (reason str) (shutdown-fd bool))
+    (WsWriterStop (reply-to (pid WsWriterReply))))
 
   ;; Reply from writer actor confirming whether the frame/close completed, tagged with writer pid.
   (data WsWriterReply
-    (WsWriteAck (from pid) (ok bool) (already-closed bool)))
+    (WsWriteAck (from (pid WsWriterCmd)) (ok bool) (already-closed bool)))
 
   ;; Messages sent to a connection's dedicated reader actor.
   (data WsReaderCmd
-    (WsReadMsg (reply-to pid) (timeout-ms i64))
-    (WsReaderDrainClose (reply-to pid) (timeout-ms i64))
-    (WsReaderStop (reply-to pid)))
+    (WsReadMsg (reply-to (pid WsReaderReply)) (timeout-ms i64))
+    (WsReaderDrainClose (reply-to (pid WsReaderReply)) (timeout-ms i64))
+    (WsReaderStop (reply-to (pid WsReaderReply))))
 
   ;; Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid.
   (data WsReaderReply
-    (WsReadAns (from pid) (msg (? WsMessage))))
+    (WsReadAns (from (pid WsReaderCmd)) (msg (? WsMessage))))
+
+  ;; Reply sent by the WebSocket reaper when server shutdown finishes.
+  (type WsReaperStopReply (pair sym (list (pid WsReaperMsg))))
+
+  ;; Closed union of actor handles tracked by the WebSocket reaper during server shutdown.
+  (type WsTrackedPid (or (pid sym) (pid WsWriterCmd) (pid WsReaderCmd)))
 
   ;; Internal messages handled by the WebSocket server connection reaper actor.
   (data WsReaperMsg
     (WsReaperAccept (cfd i64))
-    (WsReaperTrack (cpid pid) (writer pid) (reader pid))
-    (WsReaperClosed (cpid pid))
-    (WsReaperStop (reply-to pid)))
+    (WsReaperTrack (cpid (pid sym)) (writer (pid WsWriterCmd)) (reader (pid WsReaderCmd)))
+    (WsReaperClosed (cpid (pid sym)))
+    (WsReaperStop (reply-to (pid WsReaperStopReply))))
 
   ;; Tracked resource record for one active server connection actor.
   (struct WsConnTrack
     (cfd i64)
-    (writer (? pid))
-    (reader (? pid)))
+    (writer (? (pid WsWriterCmd)))
+    (reader (? (pid WsReaderCmd))))
 
   ;; Result of reading one raw WebSocket frame from the buffered TCP stream.
   (data WsFrameRes
@@ -800,7 +806,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Synchronously request writer actor to transmit one frame, returning t on success.
-  (def- writer-send-frame ((writer pid) (opcode i64) (fin bool) (payload str)) -> bool !actors
+  (def- writer-send-frame ((writer (pid WsWriterCmd)) (opcode i64) (fin bool) (payload str)) -> bool !actors
     (let ((me (self)))
       (send writer (WsWriteFrame me opcode fin payload))
       (recv-match
@@ -808,7 +814,7 @@
         ((:after 30000) nil))))
 
   ;; Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply.
-  (def- writer-send-close-ack ((writer pid) (code i64) (reason str) (shutdown-fd bool)) -> WsWriterReply !actors
+  (def- writer-send-close-ack ((writer (pid WsWriterCmd)) (code i64) (reason str) (shutdown-fd bool)) -> WsWriterReply !actors
     (let ((me (self)))
       (send writer (WsWriteClose me code reason shutdown-fd))
       (recv-match
@@ -816,13 +822,13 @@
         ((:after 15000) (WsWriteAck writer nil t)))))
 
   ;; Synchronously request writer actor to send a Close frame (at most once), returning t on success.
-  (def- writer-send-close ((writer pid) (code i64) (reason str) (shutdown-fd bool)) -> bool !actors
+  (def- writer-send-close ((writer (pid WsWriterCmd)) (code i64) (reason str) (shutdown-fd bool)) -> bool !actors
     (match (writer-send-close-ack writer code reason shutdown-fd)
       ((WsWriteAck _ ok _) ok)))
 
   ;; Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
   (def- ws-writer-loop ((fd i64) (is-client bool) (write-tmo i64)
-                        (close-sent bool) (fd-closed bool) (owner (? pid))) -> sym (!io !fs-ro !actors)
+                        (close-sent bool) (fd-closed bool) (owner (? (pid sym)))) -> sym (!io !fs-ro !actors)
     (let ((wself (self)))
       (recv-match
         ((list 'down p reason) :when (and (not (null owner)) (equal p owner))
@@ -865,7 +871,7 @@
 
   ;; Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
   (def- ws-read-message-loop ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64)
-                              (timeout-ms i64) (writer pid)
+                              (timeout-ms i64) (writer (pid WsWriterCmd))
                               (frag-op i64) (frag-len i64) (frag-parts (list str))) -> WsReadStep (!io !actors)
     (match (read-one-frame fd buf is-client max-frame-bytes timeout-ms)
       ((WsFrameTimeout)
@@ -954,7 +960,7 @@
 
   ;; Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
   (def- ws-reader-loop ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64)
-                        (writer pid) (closed bool) (owner (? pid))) -> sym (!io !actors)
+                        (writer (pid WsWriterCmd)) (closed bool) (owner (? (pid sym)))) -> sym (!io !actors)
     (let ((rself (self)))
       (recv-match
         ((list 'down p _) :when (and (not (null owner)) (equal p owner))
@@ -986,7 +992,7 @@
 
   ;; Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set).
   (def- ws-make-conn ((fd i64) (is-client bool) (opts WsOpts) (leftover str)
-                      (path str) (headers (map str str)) (owner (? pid))) -> WsConn (!io !fs-ro !actors)
+                      (path str) (headers (map str str)) (owner (? (pid sym)))) -> WsConn (!io !fs-ro !actors)
     (let* ((max-fb (wsopts-max-frame-bytes opts))
            (rd-tmo (wsopts-read-timeout-ms opts))
            (wr-tmo (wsopts-write-timeout-ms opts))
@@ -1042,7 +1048,7 @@
            (wire-atom-p trimmed))))
 
   ;; Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
-  (def- ws-upgrade-impl ((fd i64) (opts WsOpts) (owner (? pid))) -> (? WsConn) (!io !fs-ro !actors)
+  (def- ws-upgrade-impl ((fd i64) (opts WsOpts) (owner (? (pid sym)))) -> (? WsConn) (!io !fs-ro !actors)
     (let ((rd-tmo (wsopts-read-timeout-ms opts))
           (wr-tmo (wsopts-write-timeout-ms opts)))
       (match (read-http-hdr-block fd "" 16384 rd-tmo 0)
@@ -1237,7 +1243,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Per-connection green actor: performs Upgrade handshake, invokes user handler, and cleans up.
-  (def- (ws-conn-actor r !e) ((cfd i64) (handler (fn (WsConn) r !e)) (opts WsOpts) (reaper pid)) -> sym (!io !fs-ro !actors !e)
+  (def- (ws-conn-actor r !e) ((cfd i64) (handler (fn (WsConn) r !e)) (opts WsOpts) (reaper (pid WsReaperMsg))) -> sym (!io !fs-ro !actors !e)
     (let ((conn (ws-upgrade-impl cfd opts (self))))
       (if (null conn)
         (progn
@@ -1261,7 +1267,7 @@
       t))
 
   ;; Close every active connection socket, monitor helper actors, kill all active actors, and return pending pids.
-  (def- ws-reaper-kill-all ((active (map pid WsConnTrack)) (pids (list pid)) (pending (map pid bool))) -> (map pid bool) (!io !actors)
+  (def- ws-reaper-kill-all ((active (map (pid sym) WsConnTrack)) (pids (list (pid sym))) (pending (map WsTrackedPid bool))) -> (map WsTrackedPid bool) (!io !actors)
     (if (null pids)
       pending
       (let* ((cpid (car pids))
@@ -1278,7 +1284,7 @@
         (ws-reaper-kill-all active (cdr pids) p3))))
 
   ;; Wait for 'down from every killed connection/reader/writer actor (or deadline), cleaning up late arrivals.
-  (def- ws-reaper-await-downs ((pending (map pid bool)) (deadline-ns i64)) -> bool (!io !actors)
+  (def- ws-reaper-await-downs ((pending (map WsTrackedPid bool)) (deadline-ns i64)) -> bool (!io !actors)
     (if (fx= (len pending) 0)
       t
       (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
@@ -1302,7 +1308,7 @@
 
   ;; Connection spawner & crash-cleanup reaper for supervised WebSocket servers.
   (def- (ws-reaper-loop r !e) ((handler (fn (WsConn) r !e)) (opts WsOpts)
-                               (reaper-self pid) (active (map pid WsConnTrack))) -> sym (!io !fs-ro !actors !e)
+                               (reaper-self (pid WsReaperMsg)) (active (map (pid sym) WsConnTrack))) -> sym (!io !fs-ro !actors !e)
     (recv-match
       ((list 'down cpid reason)
        (if (and (pidp cpid) (has active cpid))
@@ -1335,7 +1341,7 @@
        (ws-reaper-loop handler opts reaper-self active))))
 
   ;; Supervised TCP accept loop forwarding each accepted socket to the WebSocket reaper.
-  (def- ws-accept-loop ((lfd i64) (reaper pid) (poll-ms i64)) -> sym (!io !actors)
+  (def- ws-accept-loop ((lfd i64) (reaper (pid WsReaperMsg)) (poll-ms i64)) -> sym (!io !actors)
     (let ((cfd (net/acr-tcp-accept-opt lfd poll-ms)))
       (if (not (null cfd))
         (send reaper (WsReaperAccept cfd))

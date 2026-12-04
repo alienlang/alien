@@ -2,7 +2,7 @@
 % effects: spawn=6
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1]).
--export_type([rdres/0, reqline/0, statusline/0, hdrstate/0]).
+-export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpreapermsg/0]).
 
 %% Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
 -record(httpssession, {conn, host, port, buf}).
@@ -31,6 +31,12 @@
 
 %% Replies from the per-stream TLS writer actor.
 %% -type tlsstreamans() :: {tlsstreamwriteres, pid(), boolean()} | {tlsstreamfinishres, pid(), boolean(), acr_tls:tlsconnection() | nil}.
+
+%% Internal messages handled by the plain-HTTP connection reaper actor.
+-type httpreapermsg() :: integer() | {atom(), list(integer() | pid())}.
+
+%% Internal messages handled by the HTTPS connection reaper actor.
+%% -type httpsreapermsg() :: {atom(), list(acr_tls:tlsconnection() | pid())}.
 
 % module acr_http
 

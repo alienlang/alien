@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 36 fns, 2 structs | 29 effectful]
+// [Alien pure view (go) | 37 fns, 3 structs | 29 effectful]
 // effects: spawn=3
 package acr_cluster
 
@@ -144,20 +144,111 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_cluster
 
-// export: clusternode, clustertlslistener, demonitor, cluster-start, cluster-reg-pid, cluster-connect, cluster-register, cluster-whereis, cluster-unregister, cluster-nodes, cluster-stop, cluster-tls-listen, cluster-tls-port, cluster-tls-stop, cluster-tls-connect-pinned, cluster-tls-send, cluster-tls-close
+// export: clusternode, clustertlslistener, clusterregmsg, demonitor, cluster-start, cluster-reg-pid, cluster-connect, cluster-register, cluster-whereis, cluster-unregister, cluster-nodes, cluster-stop, cluster-tls-listen, cluster-tls-port, cluster-tls-stop, cluster-tls-connect-pinned, cluster-tls-send, cluster-tls-close
 
 // import acr_net as net
 
 // import acr_tls as tls
 
+// Opaque actor handle stored in the cluster registry (the registry only monitors and returns it).
+type RegTargetPid = AlPid[AlSym]
+
+// Serializable name->pid entry used during peer synchronization.
+type RegAlistEntry = struct{ Head string; Tail []RegTargetPid }
+
+// Reply messages sent back to local cluster-* callers.
+type RegCallerReply = struct{ Head AlSym; Tail []any /* bool | *RegTargetPid | []int64 */ }
+
+// Messages accepted by a cluster registry coordinator actor (local commands and peer gossip).
+type ClusterRegMsg interface {
+	isClusterRegMsg()
+}
+
+type RegCmdRegister struct {
+	ReplyTo AlPid[RegCallerReply]
+	Name string
+	TargetPid RegTargetPid
+}
+
+func (RegCmdRegister) isClusterRegMsg() {}
+
+type RegCmdWhereis struct {
+	ReplyTo AlPid[RegCallerReply]
+	Name string
+}
+
+func (RegCmdWhereis) isClusterRegMsg() {}
+
+type RegCmdUnregister struct {
+	ReplyTo AlPid[RegCallerReply]
+	Name string
+}
+
+func (RegCmdUnregister) isClusterRegMsg() {}
+
+type RegCmdNodes struct {
+	ReplyTo AlPid[RegCallerReply]
+}
+
+func (RegCmdNodes) isClusterRegMsg() {}
+
+type RegCmdAddPeer struct {
+	ReplyTo AlPid[RegCallerReply]
+	PeerNid int64
+	PeerHost string
+	PeerRegPid AlPid[ClusterRegMsg]
+}
+
+func (RegCmdAddPeer) isClusterRegMsg() {}
+
+type RegCmdStop struct {
+	ReplyTo AlPid[RegCallerReply]
+}
+
+func (RegCmdStop) isClusterRegMsg() {}
+
+type RegPeerHello struct {
+	FromNid int64
+	FromHost string
+	FromPort int64
+	FromReg AlPid[ClusterRegMsg]
+	FromAlist []RegAlistEntry
+	Waiter AlPid[RegCallerReply]
+}
+
+func (RegPeerHello) isClusterRegMsg() {}
+
+type RegPeerHelloAck struct {
+	FromNid int64
+	FromReg AlPid[ClusterRegMsg]
+	FromAlist []RegAlistEntry
+	Waiter AlPid[RegCallerReply]
+}
+
+func (RegPeerHelloAck) isClusterRegMsg() {}
+
+type RegPeerReg struct {
+	Name string
+	TargetPid RegTargetPid
+}
+
+func (RegPeerReg) isClusterRegMsg() {}
+
+type RegPeerUnreg struct {
+	Name string
+	TargetPid RegTargetPid
+}
+
+func (RegPeerUnreg) isClusterRegMsg() {}
+
 // Handle to a running local ACR cluster registry node.
 type ClusterNode struct {
 	NodeId int64
 	Port int64
-	RegPid AlPid[any]
+	RegPid AlPid[ClusterRegMsg]
 }
 
-func makeClusternode(nodeId int64, port int64, regPid AlPid[any]) ClusterNode {
+func makeClusternode(nodeId int64, port int64, regPid AlPid[ClusterRegMsg]) ClusterNode {
 	return ClusterNode{NodeId: nodeId, Port: port, RegPid: regPid}
 }
 
@@ -167,10 +258,10 @@ type ClusterTlsListener struct {
 	Port int64
 	CertDer string
 	PubKey string
-	SrvPid AlPid[any]
+	SrvPid AlPid[AlSym]
 }
 
-func makeClustertlslistener(lfd int64, port int64, certDer string, pubKey string, srvPid AlPid[any]) ClusterTlsListener {
+func makeClustertlslistener(lfd int64, port int64, certDer string, pubKey string, srvPid AlPid[AlSym]) ClusterTlsListener {
 	return ClusterTlsListener{Lfd: lfd, Port: port, CertDer: certDer, PubKey: pubKey, SrvPid: srvPid}
 }
 
@@ -198,7 +289,7 @@ func demonitor(ref int64) bool {
 
 // Convert a name->pid registry map into a serializable list of (list name pid) entries.
 // local
-func namesToAlistLoop(ks []string, names map[string]AlPid[any], acc []struct{ Head string; Tail []AlPid[any] }) []struct{ Head string; Tail []AlPid[any] } {
+func namesToAlistLoop(ks []string, names map[string]RegTargetPid, acc []RegAlistEntry) []RegAlistEntry {
 	if (ks == nil) {
 		return acc
 	} else {
@@ -213,14 +304,14 @@ func namesToAlistLoop(ks []string, names map[string]AlPid[any], acc []struct{ He
 
 // Serialize all active registry name bindings for initial peer synchronization.
 // local
-func namesToAlist(names map[string]AlPid[any]) []struct{ Head string; Tail []AlPid[any] } {
+func namesToAlist(names map[string]RegTargetPid) []RegAlistEntry {
 	return namesToAlistLoop(mapKeys(names), names, nil)
 }
 
 // Broadcast a wire message to every connected peer registry actor in peers.
 // local
 // !caps: (!actors !try)
-func broadcastPeersLoop[M any](ks []int64, peers map[int64]AlPid[any], msg M) bool {
+func broadcastPeersLoop[M any](ks []int64, peers map[int64]AlPid[M], msg M) bool {
 	if (ks == nil) {
 		return true
 	} else {
@@ -240,7 +331,7 @@ func broadcastPeersLoop[M any](ks []int64, peers map[int64]AlPid[any], msg M) bo
 // Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
 // local
 // !caps: (!actors !try)
-func broadcastPeers[M any](peers map[int64]AlPid[any], msg M) bool {
+func broadcastPeers[M any](peers map[int64]AlPid[M], msg M) bool {
 	return broadcastPeersLoop(mapKeys(peers), peers, msg)
 }
 
@@ -276,7 +367,7 @@ func demonitorI64Refs(ks []int64, m map[int64]int64) bool {
 
 // Collect all registered names currently bound to target-pid.
 // local
-func findNamesForPid(ks []string, names map[string]AlPid[any], target AlPid[any], acc []string) []string {
+func findNamesForPid(ks []string, names map[string]RegTargetPid, target RegTargetPid, acc []string) []string {
 	if (ks == nil) {
 		return acc
 	} else {
@@ -292,12 +383,12 @@ func findNamesForPid(ks []string, names map[string]AlPid[any], target AlPid[any]
 // Remove a list of names from names and broadcast peer-unreg notices for dead-pid.
 // local
 // !caps: (!actors !try)
-func evictNamesLoop(ks []string, names map[string]AlPid[any], peers map[int64]AlPid[any], deadPid AlPid[any]) map[string]AlPid[any] {
+func evictNamesLoop(ks []string, names map[string]RegTargetPid, peers map[int64]AlPid[ClusterRegMsg], deadPid RegTargetPid) map[string]RegTargetPid {
 	if (ks == nil) {
 		return names
 	} else {
 		k := alHead(ks)
-		broadcastPeers(peers, []any{alSym("peer-unreg"), k, deadPid})
+		broadcastPeers(peers, RegPeerUnreg{Name: k, TargetPid: deadPid})
 		return evictNamesLoop(alTail(ks), alDel(names, k), peers, deadPid)
 	}
 }
@@ -306,7 +397,7 @@ func evictNamesLoop(ks []string, names map[string]AlPid[any], peers map[int64]Al
 // Returns (vec names2 rmon-names2 name-rmons2).
 // local
 // !caps: (!actors !dyn)
-func regBindName(name string, target AlPid[any], names map[string]AlPid[any], rmonNames map[int64]string, nameRmons map[string]int64) []any {
+func regBindName(name string, target RegTargetPid, names map[string]RegTargetPid, rmonNames map[int64]string, nameRmons map[string]int64) []any {
 	hadOld := alHas(nameRmons, name)
 	oldRef := func() any { if alTruthy(hadOld) { return alGet(nameRmons, name) }; return 0 }()
 	_dm := func() any { if alTruthy(hadOld) { return demonitor(oldRef) }; return nil }()
@@ -325,7 +416,7 @@ func regBindName(name string, target AlPid[any], names map[string]AlPid[any], rm
 // Merge a synced (list (list name pid) ...) alist from a peer into local registry state.
 // local
 // !caps: (!actors !dyn)
-func regMergeAlist(entries []struct{ Head string; Tail []AlPid[any] }, names map[string]AlPid[any], rmonNames map[int64]string, nameRmons map[string]int64) []any {
+func regMergeAlist(entries []RegAlistEntry, names map[string]RegTargetPid, rmonNames map[int64]string, nameRmons map[string]int64) []any {
 	if (entries == nil) {
 		return []any{names, rmonNames, nameRmons}
 	} else {
@@ -348,7 +439,7 @@ func regMergeAlist(entries []struct{ Head string; Tail []AlPid[any] }, names map
 // Returns (vec peers2 peer-rmons2 node-rmons2).
 // local
 // !caps: (!actors !dyn)
-func regTrackPeer(peerNid int64, peerReg AlPid[any], peers map[int64]AlPid[any], peerRmons map[int64]int64, nodeRmons map[int64]int64) []any {
+func regTrackPeer(peerNid int64, peerReg AlPid[ClusterRegMsg], peers map[int64]AlPid[ClusterRegMsg], peerRmons map[int64]int64, nodeRmons map[int64]int64) []any {
 	hadOld := alHas(nodeRmons, peerNid)
 	oldRef := func() any { if alTruthy(hadOld) { return alGet(nodeRmons, peerNid) }; return 0 }()
 	_dm := func() any { if alTruthy(hadOld) { return demonitor(oldRef) }; return nil }()
@@ -364,35 +455,74 @@ func regTrackPeer(peerNid int64, peerReg AlPid[any], peers map[int64]AlPid[any],
 	}
 }
 
+// Erase the message-type parameter of a pid for storage in the heterogeneous named registry.
+// The registry never sends user messages to registered pids; it only monitors and returns them.
+// local
+func regErasePid[M any](p AlPid[M]) RegTargetPid {
+	return nth(0, []any{p, alSym("pid")})
+}
+
 // Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
 // local
 // !caps: (!net !actors !try !dyn)
-func regLoop(myNid int64, myPort int64, names map[string]AlPid[any], peers map[int64]AlPid[any], rmonNames map[int64]string, nameRmons map[string]int64, peerRmons map[int64]int64, nodeRmons map[int64]int64) AlSym {
+func regLoop(myNid int64, myPort int64, names map[string]RegTargetPid, peers map[int64]AlPid[ClusterRegMsg], rmonNames map[int64]string, nameRmons map[string]int64, peerRmons map[int64]int64, nodeRmons map[int64]int64) AlSym {
 	msg := recv()
-	if (!pairp(msg)) {
-		return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
-	} else {
+	if pairp(msg) {
 		tag := alHead(msg)
-		if alEq(tag, alSym("cmd-register")) {
-			replyTo := nth(1, msg)
-			nm := nth(2, msg)
-			tp := nth(3, msg)
+		if alEq(tag, alSym("down")) {
+			deadPid := nth(1, msg)
+			victims := func() any { if alTruthy(pidp(deadPid)) { return findNamesForPid(mapKeys(names), names, deadPid, nil) }; return nil }()
+			names2 := func() any { if (victims == nil) { return names }; return evictNamesLoop(victims, names, peers, deadPid) }()
+			return regLoop(myNid, myPort, names2, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
+		} else if alEq(tag, alSym(":down")) {
+			ref := nth(1, msg)
+			deadPid := nth(2, msg)
+			isName := (numberp(ref) && alHas(rmonNames, ref))
+			nm := func() any { if alTruthy(isName) { return alGet(rmonNames, ref) }; return "" }()
+			rmonNames1 := func() any { if alTruthy(isName) { return alDel(rmonNames, ref) }; return rmonNames }()
+			evictNm := alAnd(isName, func() any { return (alHas(names, nm) && alEqual(alGet(names, nm), deadPid)) })
+			names1 := func() any { if alTruthy(evictNm) { return alDel(names, nm) }; return names }()
+			nameRmons1 := func() any { if alTruthy(evictNm) { return alDel(nameRmons, nm) }; return nameRmons }()
+			isPeer := (numberp(ref) && alHas(peerRmons, ref))
+			pnid := func() any { if alTruthy(isPeer) { return alGet(peerRmons, ref) }; return -1 }()
+			peerRmons1 := func() any { if alTruthy(isPeer) { return alDel(peerRmons, ref) }; return peerRmons }()
+			peers1 := func() any { if (alTruthy(isPeer) && alHas(peers, pnid) && alEqual(alGet(peers, pnid), deadPid)) { return alDel(peers, pnid) }; return peers }()
+			nodeRmons1 := func() any { if (alTruthy(isPeer) && alHas(nodeRmons, pnid) && (alGet(nodeRmons, pnid) == ref)) { return alDel(nodeRmons, pnid) }; return nodeRmons }()
+			return regLoop(myNid, myPort, names1, peers1, rmonNames1, nameRmons1, peerRmons1, nodeRmons1)
+		} else {
+			return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
+		}
+	} else if alTruthy(clusterregmsgP(msg)) {
+		__xar_m := msg
+		if __xar_v, ok := __xar_m.(RegCmdRegister); ok {
+			replyTo := __xar_v.ReplyTo
+			_ = replyTo
+			nm := __xar_v.Name
+			_ = nm
+			tp := __xar_v.TargetPid
+			_ = tp
 			upd := regBindName(nm, tp, names, rmonNames, nameRmons)
 			names2 := alAt(upd, 0)
 			rmonNames2 := alAt(upd, 1)
 			nameRmons2 := alAt(upd, 2)
-			broadcastPeers(peers, []any{alSym("peer-reg"), nm, tp})
+			broadcastPeers(peers, RegPeerReg{Name: nm, TargetPid: tp})
 			send(replyTo, []any{alSym("reg-ok"), true})
 			return regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("cmd-whereis")) {
-			replyTo := nth(1, msg)
-			nm := nth(2, msg)
+		}
+		if __xar_v, ok := __xar_m.(RegCmdWhereis); ok {
+			replyTo := __xar_v.ReplyTo
+			_ = replyTo
+			nm := __xar_v.Name
+			_ = nm
 			res := func() any { if alHas(names, nm) { return alGet(names, nm) }; return nil }()
 			send(replyTo, []any{alSym("whereis-reply"), res})
 			return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("cmd-unregister")) {
-			replyTo := nth(1, msg)
-			nm := nth(2, msg)
+		}
+		if __xar_v, ok := __xar_m.(RegCmdUnregister); ok {
+			replyTo := __xar_v.ReplyTo
+			_ = replyTo
+			nm := __xar_v.Name
+			_ = nm
 			had := alHas(names, nm)
 			oldPid := func() any { if alTruthy(had) { return alGet(names, nm) }; return self() }()
 			hadR := alHas(nameRmons, nm)
@@ -402,19 +532,26 @@ func regLoop(myNid int64, myPort int64, names map[string]AlPid[any], peers map[i
 			rmonNames2 := func() any { if alTruthy(hadR) { return alDel(rmonNames, oldRef) }; return rmonNames }()
 			nameRmons2 := func() any { if alTruthy(hadR) { return alDel(nameRmons, nm) }; return nameRmons }()
 			if alTruthy(had) {
-				broadcastPeers(peers, []any{alSym("peer-unreg"), nm, oldPid})
+				broadcastPeers(peers, RegPeerUnreg{Name: nm, TargetPid: oldPid})
 			}
 			send(replyTo, []any{alSym("unreg-ok"), had})
 			return regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("cmd-nodes")) {
-			replyTo := nth(1, msg)
+		}
+		if __xar_v, ok := __xar_m.(RegCmdNodes); ok {
+			replyTo := __xar_v.ReplyTo
+			_ = replyTo
 			send(replyTo, []any{alSym("nodes-reply"), alCons(myNid, mapKeys(peers))})
 			return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("cmd-add-peer")) {
-			replyTo := nth(1, msg)
-			peerNid := nth(2, msg)
-			peerHost := nth(3, msg)
-			peerReg := nth(4, msg)
+		}
+		if __xar_v, ok := __xar_m.(RegCmdAddPeer); ok {
+			replyTo := __xar_v.ReplyTo
+			_ = replyTo
+			peerNid := __xar_v.PeerNid
+			_ = peerNid
+			peerHost := __xar_v.PeerHost
+			_ = peerHost
+			peerReg := __xar_v.PeerRegPid
+			_ = peerReg
 			pupd := regTrackPeer(peerNid, peerReg, peers, peerRmons, nodeRmons)
 			peers2 := alAt(pupd, 0)
 			peerRmons2 := alAt(pupd, 1)
@@ -423,18 +560,25 @@ func regLoop(myNid int64, myPort int64, names map[string]AlPid[any], peers map[i
 				func() any {
 					return send(
 						peerReg,
-						[]any{alSym("peer-hello"), myNid, peerHost, myPort, self(), namesToAlist(names), replyTo},
+						RegPeerHello{FromNid: myNid, FromHost: peerHost, FromPort: myPort, FromReg: self(), FromAlist: namesToAlist(names), Waiter: replyTo},
 					)
 				},
 			)
 			return regLoop(myNid, myPort, names, peers2, rmonNames, nameRmons, peerRmons2, nodeRmons2)
-		} else if alEq(tag, alSym("peer-hello")) {
-			fromNid := nth(1, msg)
-			fromHost := nth(2, msg)
-			fromPort := nth(3, msg)
-			fromReg := nth(4, msg)
-			fromAlist := nth(5, msg)
-			waiter := nth(6, msg)
+		}
+		if __xar_v, ok := __xar_m.(RegPeerHello); ok {
+			fromNid := __xar_v.FromNid
+			_ = fromNid
+			fromHost := __xar_v.FromHost
+			_ = fromHost
+			fromPort := __xar_v.FromPort
+			_ = fromPort
+			fromReg := __xar_v.FromReg
+			_ = fromReg
+			fromAlist := __xar_v.FromAlist
+			_ = fromAlist
+			waiter := __xar_v.Waiter
+			_ = waiter
 			_conn := func() any {
 				if ((!(alHas(peers, fromNid))) && stringp(fromHost) && numberp(fromPort) && (fromPort > 0)) {
 					return xaTry(
@@ -456,13 +600,23 @@ func regLoop(myNid int64, myPort int64, names map[string]AlPid[any], peers map[i
 			nameRmons2 := alAt(mupd, 2)
 			xaTry(
 				func() any {
-					return send(fromReg, []any{alSym("peer-hello-ack"), myNid, self(), namesToAlist(names), waiter})
+					return send(
+						fromReg,
+						RegPeerHelloAck{FromNid: myNid, FromReg: self(), FromAlist: namesToAlist(names), Waiter: waiter},
+					)
 				},
 			)
 			return regLoop(myNid, myPort, names2, peers2, rmonNames2, nameRmons2, peerRmons2, nodeRmons2)
-		} else if alEq(tag, alSym("peer-hello-ack")) {
-			fromAlist := nth(3, msg)
-			waiter := nth(4, msg)
+		}
+		if __xar_v, ok := __xar_m.(RegPeerHelloAck); ok {
+			_fromNid := __xar_v.FromNid
+			_ = _fromNid
+			_fromReg := __xar_v.FromReg
+			_ = _fromReg
+			fromAlist := __xar_v.FromAlist
+			_ = fromAlist
+			waiter := __xar_v.Waiter
+			_ = waiter
 			mupd := regMergeAlist(fromAlist, names, rmonNames, nameRmons)
 			names2 := alAt(mupd, 0)
 			rmonNames2 := alAt(mupd, 1)
@@ -471,14 +625,20 @@ func regLoop(myNid int64, myPort int64, names map[string]AlPid[any], peers map[i
 				send(waiter, []any{alSym("peer-connected"), true})
 			}
 			return regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("peer-reg")) {
-			nm := nth(1, msg)
-			tp := nth(2, msg)
+		}
+		if __xar_v, ok := __xar_m.(RegPeerReg); ok {
+			nm := __xar_v.Name
+			_ = nm
+			tp := __xar_v.TargetPid
+			_ = tp
 			upd := regBindName(nm, tp, names, rmonNames, nameRmons)
 			return regLoop(myNid, myPort, alAt(upd, 0), peers, alAt(upd, 1), alAt(upd, 2), peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("peer-unreg")) {
-			nm := nth(1, msg)
-			tp := nth(2, msg)
+		}
+		if __xar_v, ok := __xar_m.(RegPeerUnreg); ok {
+			nm := __xar_v.Name
+			_ = nm
+			tp := __xar_v.TargetPid
+			_ = tp
 			matches := (alHas(names, nm) && alEqual(alGet(names, nm), tp))
 			hadR := alAnd(matches, func() any { return alHas(nameRmons, nm) })
 			oldRef := func() any { if alTruthy(hadR) { return alGet(nameRmons, nm) }; return 0 }()
@@ -487,35 +647,18 @@ func regLoop(myNid int64, myPort int64, names map[string]AlPid[any], peers map[i
 			rmonNames2 := func() any { if alTruthy(hadR) { return alDel(rmonNames, oldRef) }; return rmonNames }()
 			nameRmons2 := func() any { if alTruthy(hadR) { return alDel(nameRmons, nm) }; return nameRmons }()
 			return regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("down")) {
-			deadPid := nth(1, msg)
-			victims := func() any { if alTruthy(pidp(deadPid)) { return findNamesForPid(mapKeys(names), names, deadPid, nil) }; return nil }()
-			names2 := func() any { if (victims == nil) { return names }; return evictNamesLoop(victims, names, peers, deadPid) }()
-			return regLoop(myNid, myPort, names2, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym(":down")) {
-			ref := nth(1, msg)
-			deadPid := nth(2, msg)
-			isName := (numberp(ref) && alHas(rmonNames, ref))
-			nm := func() any { if alTruthy(isName) { return alGet(rmonNames, ref) }; return "" }()
-			rmonNames1 := func() any { if alTruthy(isName) { return alDel(rmonNames, ref) }; return rmonNames }()
-			evictNm := alAnd(isName, func() any { return (alHas(names, nm) && alEqual(alGet(names, nm), deadPid)) })
-			names1 := func() any { if alTruthy(evictNm) { return alDel(names, nm) }; return names }()
-			nameRmons1 := func() any { if alTruthy(evictNm) { return alDel(nameRmons, nm) }; return nameRmons }()
-			isPeer := (numberp(ref) && alHas(peerRmons, ref))
-			pnid := func() any { if alTruthy(isPeer) { return alGet(peerRmons, ref) }; return -1 }()
-			peerRmons1 := func() any { if alTruthy(isPeer) { return alDel(peerRmons, ref) }; return peerRmons }()
-			peers1 := func() any { if (alTruthy(isPeer) && alHas(peers, pnid) && alEqual(alGet(peers, pnid), deadPid)) { return alDel(peers, pnid) }; return peers }()
-			nodeRmons1 := func() any { if (alTruthy(isPeer) && alHas(nodeRmons, pnid) && (alGet(nodeRmons, pnid) == ref)) { return alDel(nodeRmons, pnid) }; return nodeRmons }()
-			return regLoop(myNid, myPort, names1, peers1, rmonNames1, nameRmons1, peerRmons1, nodeRmons1)
-		} else if alEq(tag, alSym("cmd-stop")) {
-			replyTo := nth(1, msg)
+		}
+		if __xar_v, ok := __xar_m.(RegCmdStop); ok {
+			replyTo := __xar_v.ReplyTo
+			_ = replyTo
 			demonitorStrRefs(mapKeys(nameRmons), nameRmons)
 			demonitorI64Refs(mapKeys(nodeRmons), nodeRmons)
 			send(replyTo, []any{alSym("stopped"), true})
 			return alSym("stopped")
-		} else {
-			return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
 		}
+		panic("non-exhaustive")
+	} else {
+		return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
 	}
 }
 
@@ -557,17 +700,17 @@ func clusterStart(nodeId int64, port int64) ClusterNode {
 }
 
 // Return the registry coordinator actor pid of a running ClusterNode.
-func clusterRegPid(cluster ClusterNode) AlPid[any] {
+func clusterRegPid(cluster ClusterNode) AlPid[ClusterRegMsg] {
 	return clusternodeRegPid(cluster)
 }
 
 // Connect this cluster node to a remote peer node, install bidirectional remote monitors, and sync names.
 // !caps: (!net !actors !dyn)
-func clusterConnect(cluster ClusterNode, peerNodeId int64, host string, peerPort int64, peerRegPid AlPid[any]) bool {
+func clusterConnect(cluster ClusterNode, peerNodeId int64, host string, peerPort int64, peerRegPid AlPid[ClusterRegMsg]) bool {
 	nodeConnect(peerNodeId, host, peerPort)
 	send(
 		clusternodeRegPid(cluster),
-		[]any{alSym("cmd-add-peer"), self(), peerNodeId, host, peerRegPid},
+		RegCmdAddPeer{ReplyTo: self(), PeerNid: peerNodeId, PeerHost: host, PeerRegPid: peerRegPid},
 	)
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
@@ -587,8 +730,11 @@ func clusterConnect(cluster ClusterNode, peerNodeId int64, host string, peerPort
 
 // Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
 // !caps: (!actors !dyn)
-func clusterRegister(cluster ClusterNode, name string, targetPid AlPid[any]) bool {
-	send(clusternodeRegPid(cluster), []any{alSym("cmd-register"), self(), name, targetPid})
+func clusterRegister[M any](cluster ClusterNode, name string, targetPid AlPid[M]) bool {
+	send(
+		clusternodeRegPid(cluster),
+		RegCmdRegister{ReplyTo: self(), Name: name, TargetPid: regErasePid(targetPid)},
+	)
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		return nil
@@ -607,8 +753,8 @@ func clusterRegister(cluster ClusterNode, name string, targetPid AlPid[any]) boo
 
 // Look up the live pid (local or remote) registered under name across the cluster, or return nil.
 // !caps: (!actors !dyn)
-func clusterWhereis(cluster ClusterNode, name string) *AlPid[any] {
-	send(clusternodeRegPid(cluster), []any{alSym("cmd-whereis"), self(), name})
+func clusterWhereis[M any](cluster ClusterNode, name string) *AlPid[M] {
+	send(clusternodeRegPid(cluster), RegCmdWhereis{ReplyTo: self(), Name: name})
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		return nil
@@ -632,7 +778,7 @@ func clusterWhereis(cluster ClusterNode, name string) *AlPid[any] {
 // Remove name from the cluster registry and propagate unregistration to connected peers.
 // !caps: (!actors !dyn)
 func clusterUnregister(cluster ClusterNode, name string) bool {
-	send(clusternodeRegPid(cluster), []any{alSym("cmd-unregister"), self(), name})
+	send(clusternodeRegPid(cluster), RegCmdUnregister{ReplyTo: self(), Name: name})
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		return nil
@@ -652,7 +798,7 @@ func clusterUnregister(cluster ClusterNode, name string) bool {
 // Return the list of currently connected live cluster node IDs (including this node).
 // !caps: (!actors !dyn)
 func clusterNodes(cluster ClusterNode) []int64 {
-	send(clusternodeRegPid(cluster), []any{alSym("cmd-nodes"), self()})
+	send(clusternodeRegPid(cluster), RegCmdNodes{ReplyTo: self()})
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		return []any{clusternodeNodeId(cluster)}
@@ -672,7 +818,7 @@ func clusterNodes(cluster ClusterNode) []int64 {
 // Cleanly stop the local cluster registry actor and cancel its active remote monitors.
 // !caps: (!actors !dyn)
 func clusterStop(cluster ClusterNode) bool {
-	send(clusternodeRegPid(cluster), []any{alSym("cmd-stop"), self()})
+	send(clusternodeRegPid(cluster), RegCmdStop{ReplyTo: self()})
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		return nil

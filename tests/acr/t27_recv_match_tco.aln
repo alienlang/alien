@@ -20,7 +20,7 @@
     ((:after 0) (if (fx= n 0) 'done (loop-after (fx- n 1))))))
 
 ;; Spawns loop-after and collects the result.
-(def- test-after-tco ((parent pid) (iters i64)) -> bool !actors
+(def- test-after-tco ((parent (pid (list sym))) (iters i64)) -> bool !actors
   (let ((r (loop-after iters)))
     (send parent (list 'after-result r))))
 
@@ -36,7 +36,7 @@
                         (loop-msg (fx- n 1)))))))
 
 ;; Spawns loop-msg: pre-fills mailbox then loops.
-(def- test-msg-tco ((parent pid) (iters i64)) -> bool !actors
+(def- test-msg-tco ((parent (pid (list sym))) (iters i64)) -> bool !actors
   (send (self) (list 'tick iters))
   (let ((r (loop-msg iters)))
     (send parent (list 'msg-result r))))
@@ -56,7 +56,7 @@
     ((:after 500) (fx* acc (fx- 0 1)))))
 
 ;; Spawns loop-guarded: sends noise then step messages, verifies stash + guard + TCO.
-(def- test-guard-tco ((parent pid) (iters i64)) -> bool !actors
+(def- test-guard-tco ((parent (pid (pair sym (list i64)))) (iters i64)) -> bool !actors
   (let ((me (self)))
     (send me 'noise)
     (send me (list 'step iters))
@@ -78,7 +78,7 @@
             (loop-nested (fx- n 1))))))))
 
 ;; Spawns loop-nested: verifies nested recv-match inside a clause body with TCO.
-(def- test-nested-tco ((parent pid) (iters i64)) -> bool !actors
+(def- test-nested-tco ((parent (pid (list sym))) (iters i64)) -> bool !actors
   (send (self) (list 'go 0))
   (let ((r (loop-nested iters)))
     (send parent (list 'nested-result r))))
@@ -97,7 +97,7 @@
           (loop-multi-body (fx- n 1) (fxxor acc n)))))))
 
 ;; Spawns loop-multi-body and collects the result.
-(def- test-multi-body ((parent pid) (iters i64)) -> bool !actors
+(def- test-multi-body ((parent (pid (pair sym (list i64)))) (iters i64)) -> bool !actors
   (let ((r (loop-multi-body iters 0)))
     (send parent (list 'multi-result r))))
 
@@ -106,7 +106,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Receives messages selectively, skipping non-matching ones into the stash.
-(def- stash-consumer ((parent pid) (remaining i64)) -> symbol !actors
+(def- stash-consumer ((parent (pid (list sym))) (remaining i64)) -> symbol !actors
   (if (fx= remaining 0)
     (let ((_ (send parent (list 'stash-done 'ok)))) 'ok)
     (recv-match
@@ -114,7 +114,7 @@
       ((:after 2000) (let ((_ (send parent (list 'stash-done 'timeout)))) 'timeout)))))
 
 ;; Tests that stash (skipped messages) is correctly preserved during TCO recv-match loops.
-(def- test-stash-order ((parent pid)) -> bool !actors
+(def- test-stash-order ((parent (pid (list sym)))) -> bool !actors
   (let ((c (spawn (lambda () (stash-consumer parent 3)) nil)))
     (send c (list 'skip 1))
     (send c (list 'want 1))

@@ -5236,10 +5236,13 @@ export namespace acr_tls {
     return 65536n;
   }
 
+  /** Internal messages handled by the HTTPS connection reaper actor. */
+  export type HttpsReaperMsg = string | [string, readonly (bigint | Pid<string>)[]];
+
   /** Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper. */
   // local
   /** @caps (!io !fs-ro !actors !dyn) */
-  function httpsConnActor<R>(fd: bigint, certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>), reaper: Pid): boolean {
+  function httpsConnActor<R>(fd: bigint, certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>), reaper: Pid<HttpsReaperMsg>): boolean {
     acrHttpsHandleConn(fd, certDer, privSeed, handler);
     send(reaper, [sym("closed"), self()]);
     return true;
@@ -5252,7 +5255,7 @@ export namespace acr_tls {
    */
   // local
   /** @caps (!io !fs-ro !actors !dyn) */
-  function httpsReaper<R>(certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>), active: ReadonlyMap<Pid, bigint>, stopping: boolean): boolean {
+  function httpsReaper<R>(certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>), active: ReadonlyMap<Pid<string>, bigint>, stopping: boolean): boolean {
     if ((al_truthy(stopping) && (al_len(active) === 0n))) {
       return true;
     } else {
@@ -5290,7 +5293,7 @@ export namespace acr_tls {
    */
   // local
   /** @caps (!io !actors) */
-  function acrHttpsAcceptLoop(lfd: bigint, reaper: Pid): boolean {
+  function acrHttpsAcceptLoop(lfd: bigint, reaper: Pid<HttpsReaperMsg>): boolean {
     const fd = acrTcpAccept(lfd, -1n);
     if ((!(fd === null))) {
       send(reaper, [sym("accept"), fd]);

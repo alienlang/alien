@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; A heterogeneous `(list ...)` with an out-of-union element is still rejected for `(list (or ...))`.
+(def want-l ((xs (list (or sym i64)))) -> i64 (len xs))
+
+(def main () -> i64 (want-l (list 'a "bad")))

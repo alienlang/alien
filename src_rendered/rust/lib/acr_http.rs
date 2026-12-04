@@ -49,8 +49,8 @@ pub mod acr_http {
     /// Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS.
     #[derive(Debug, Clone, PartialEq)]
     pub enum TlsStreamCmd {
-        TlsStreamWrite(Pid, String),
-        TlsStreamFinish(Pid, String),
+        TlsStreamWrite(Pid<TlsStreamAns>, String),
+        TlsStreamFinish(Pid<TlsStreamAns>, String),
         TlsStreamFinishAck,
         TlsStreamCancel,
     }
@@ -58,9 +58,15 @@ pub mod acr_http {
     /// Replies from the per-stream TLS writer actor.
     #[derive(Debug, Clone, PartialEq)]
     pub enum TlsStreamAns {
-        TlsStreamWriteRes(Pid, bool),
-        TlsStreamFinishRes(Pid, bool, Option<tls::Tlsconnection>),
+        TlsStreamWriteRes(Pid<TlsStreamCmd>, bool),
+        TlsStreamFinishRes(Pid<TlsStreamCmd>, bool, Option<tls::Tlsconnection>),
     }
+
+    /// Internal messages handled by the plain-HTTP connection reaper actor.
+    pub type HttpReaperMsg = AlienVal<(i64, (Symbol, Vec<AlienVal<(i64, Pid<Symbol>)>>))>;
+
+    /// Internal messages handled by the HTTPS connection reaper actor.
+    pub type HttpsReaperMsg = (Symbol, Vec<AlienVal<(tls::Tlsconnection, Pid<TlsStreamCmd>, Pid<Symbol>)>>);
 
     /// Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
     pub struct HttpsSession {
@@ -1724,7 +1730,7 @@ pub mod acr_http {
     /// closes on normal exit while the HTTPS reaper owns crash cleanup so the fd is closed exactly once.
     // local
     // !caps: (!io !actors)
-    fn tls_stream_writer_loop(conn: Option<tls::Tlsconnection>, owner: Pid, reaper_owned: bool) -> Symbol {
+    fn tls_stream_writer_loop<M>(conn: Option<tls::Tlsconnection>, owner: Pid<M>, reaper_owned: bool) -> Symbol {
         let wself = self_();
         let __xar_msg = recv(); // recv-match
         if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
@@ -2290,7 +2296,7 @@ pub mod acr_http {
     /// Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
     // local
     // !caps: (!io !actors !dyn)
-    fn conn_actor<V, W>(fd: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid) -> Symbol {
+    fn conn_actor<V, W>(fd: i64, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpReaperMsg>) -> Symbol {
         conn_serve_loop(fd, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")));
         net::acr_tcp_close(fd);
         send(reaper, vec![sym("closed"), self_()]);
@@ -2300,7 +2306,7 @@ pub mod acr_http {
     /// Close every active connection socket (when fd >= 0) and forcefully kill its actor during server shutdown.
     // local
     // !caps: (!io !actors)
-    fn reaper_kill_all(active: HashMap<Pid, i64>, pids: Vec<Pid>) -> bool {
+    fn reaper_kill_all<M>(active: HashMap<Pid<M>, i64>, pids: Vec<Pid<M>>) -> bool {
         if pids.is_none() {
             true
         } else {
@@ -2317,7 +2323,7 @@ pub mod acr_http {
     /// Wait for 'down from every killed plain-HTTP connection actor (or deadline), closing any late accepted sockets.
     // local
     // !caps: (!io !actors)
-    fn reaper_await_downs(active: HashMap<Pid, i64>, deadline_ns: i64) -> bool {
+    fn reaper_await_downs<M>(active: HashMap<Pid<M>, i64>, deadline_ns: i64) -> bool {
         if (active.len() == 0) {
             true
         } else {
@@ -2355,7 +2361,7 @@ pub mod acr_http {
     /// and immediately closes any client fd whose connection actor crashed before normal cleanup.
     // local
     // !caps: (!io !actors !dyn)
-    fn conn_reaper_loop<V, W>(handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid, active: HashMap<Pid, i64>) -> Symbol {
+    fn conn_reaper_loop<V, W>(handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid<HttpReaperMsg>, active: HashMap<Pid<Symbol>, i64>) -> Symbol {
         let msg = recv();
         if (numberp(msg) && (!f64p(msg))) {
             let cfd = msg;
@@ -2405,7 +2411,7 @@ pub mod acr_http {
     /// Supervised TCP accept loop forwarding each accepted client fd to the connection reaper.
     // local
     // !caps: (!io !actors)
-    fn accept_loop_actor(lfd: i64, reaper: Pid, poll_ms: i64) -> Symbol {
+    fn accept_loop_actor(lfd: i64, reaper: Pid<HttpReaperMsg>, poll_ms: i64) -> Symbol {
         let cfd = net::acr_tcp_accept_opt(lfd, poll_ms);
         if (!cfd.is_none()) {
             send(reaper, cfd);
@@ -2676,7 +2682,7 @@ pub mod acr_http {
     /// Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
     // local
     // !caps: (!io !actors !dyn)
-    fn https_conn_serve_loop<V, W>(conn: tls::Tlsconnection, buf: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, rem_reqs: i64, reaper: Pid) -> Option<tls::Tlsconnection> {
+    fn https_conn_serve_loop<V, W>(conn: tls::Tlsconnection, buf: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, rem_reqs: i64, reaper: Pid<HttpsReaperMsg>) -> Option<tls::Tlsconnection> {
         if (rem_reqs <= 0) {
             conn
         } else {
@@ -2740,7 +2746,7 @@ pub mod acr_http {
     /// Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
     // local
     // !caps: (!io !actors !dyn)
-    fn https_conn_actor<V, W>(conn: tls::Tlsconnection, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid) -> Symbol {
+    fn https_conn_actor<V, W>(conn: tls::Tlsconnection, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpsReaperMsg>) -> Symbol {
         let final_conn = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper);
         if (!final_conn.is_none()) {
             tls::acr_tls_close(final_conn);
@@ -2752,7 +2758,7 @@ pub mod acr_http {
     /// Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late TLS sockets raw.
     // local
     // !caps: (!io !actors)
-    fn https_reaper_await_downs(active: HashMap<Pid, i64>, deadline_ns: i64) -> bool {
+    fn https_reaper_await_downs<M>(active: HashMap<Pid<M>, i64>, deadline_ns: i64) -> bool {
         if (active.len() == 0) {
             true
         } else {
@@ -2787,7 +2793,7 @@ pub mod acr_http {
     /// Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
     // local
     // !caps: (!io !actors !dyn)
-    fn https_reaper_loop<V, W>(handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid, active: HashMap<Pid, i64>) -> Symbol {
+    fn https_reaper_loop<V, W>(handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid<HttpsReaperMsg>, active: HashMap<Pid<Symbol>, i64>) -> Symbol {
         let msg = recv();
         if (pairp(msg) && al_eq(head(msg), sym("accept-tls"))) {
             let conn = nth(1, msg);
@@ -2833,7 +2839,7 @@ pub mod acr_http {
     /// Supervised TLS 1.3 accept loop forwarding each authenticated TLSConnection to the HTTPS reaper.
     // local
     // !caps: (!io !fs-ro !actors)
-    fn https_accept_loop_actor(lfd: i64, cert_der: String, priv_seed: String, reaper: Pid, hs_tmo: i64) -> Symbol {
+    fn https_accept_loop_actor(lfd: i64, cert_der: String, priv_seed: String, reaper: Pid<HttpsReaperMsg>, hs_tmo: i64) -> Symbol {
         let conn = tls::acr_tls_accept(lfd, cert_der, priv_seed, hs_tmo);
         if (!conn.is_none()) {
             send(reaper, vec![sym("accept-tls"), conn]);

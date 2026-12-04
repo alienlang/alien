@@ -98,16 +98,22 @@ export namespace acr_http {
   export function TlsBufErr(conn: tls.Tlsconnection, detail: string): TlsBufRes { return { tag: "TlsBufErr", conn, detail }; }
 
   /** Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS. */
-  export type TlsStreamCmd = { tag: "TlsStreamWrite"; replyTo: Pid; wire: string } | { tag: "TlsStreamFinish"; replyTo: Pid; wire: string } | { tag: "TlsStreamFinishAck" } | { tag: "TlsStreamCancel" };
-  export function TlsStreamWrite(replyTo: Pid, wire: string): TlsStreamCmd { return { tag: "TlsStreamWrite", replyTo, wire }; }
-  export function TlsStreamFinish(replyTo: Pid, wire: string): TlsStreamCmd { return { tag: "TlsStreamFinish", replyTo, wire }; }
+  export type TlsStreamCmd = { tag: "TlsStreamWrite"; replyTo: Pid<TlsStreamAns>; wire: string } | { tag: "TlsStreamFinish"; replyTo: Pid<TlsStreamAns>; wire: string } | { tag: "TlsStreamFinishAck" } | { tag: "TlsStreamCancel" };
+  export function TlsStreamWrite(replyTo: Pid<TlsStreamAns>, wire: string): TlsStreamCmd { return { tag: "TlsStreamWrite", replyTo, wire }; }
+  export function TlsStreamFinish(replyTo: Pid<TlsStreamAns>, wire: string): TlsStreamCmd { return { tag: "TlsStreamFinish", replyTo, wire }; }
   export function TlsStreamFinishAck(): TlsStreamCmd { return { tag: "TlsStreamFinishAck" }; }
   export function TlsStreamCancel(): TlsStreamCmd { return { tag: "TlsStreamCancel" }; }
 
   /** Replies from the per-stream TLS writer actor. */
-  export type TlsStreamAns = { tag: "TlsStreamWriteRes"; from: Pid; ok: boolean } | { tag: "TlsStreamFinishRes"; from: Pid; ok: boolean; conn: tls.Tlsconnection | null };
-  export function TlsStreamWriteRes(from: Pid, ok: boolean): TlsStreamAns { return { tag: "TlsStreamWriteRes", from, ok }; }
-  export function TlsStreamFinishRes(from: Pid, ok: boolean, conn: tls.Tlsconnection | null): TlsStreamAns { return { tag: "TlsStreamFinishRes", from, ok, conn }; }
+  export type TlsStreamAns = { tag: "TlsStreamWriteRes"; from: Pid<TlsStreamCmd>; ok: boolean } | { tag: "TlsStreamFinishRes"; from: Pid<TlsStreamCmd>; ok: boolean; conn: tls.Tlsconnection | null };
+  export function TlsStreamWriteRes(from: Pid<TlsStreamCmd>, ok: boolean): TlsStreamAns { return { tag: "TlsStreamWriteRes", from, ok }; }
+  export function TlsStreamFinishRes(from: Pid<TlsStreamCmd>, ok: boolean, conn: tls.Tlsconnection | null): TlsStreamAns { return { tag: "TlsStreamFinishRes", from, ok, conn }; }
+
+  /** Internal messages handled by the plain-HTTP connection reaper actor. */
+  export type HttpReaperMsg = bigint | [string, readonly (bigint | Pid<string>)[]];
+
+  /** Internal messages handled by the HTTPS connection reaper actor. */
+  export type HttpsReaperMsg = [string, readonly (tls.Tlsconnection | Pid<TlsStreamCmd> | Pid<string>)[]];
 
   /** Persistent keep-alive pinned HTTPS client session (thread latest returned value per request). */
   export interface HttpsSession {
@@ -1796,7 +1802,7 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !actors) */
-  function tlsStreamWriterLoop(conn: tls.Tlsconnection | null, owner: Pid, reaperOwned: boolean): string {
+  function tlsStreamWriterLoop<M>(conn: tls.Tlsconnection | null, owner: Pid<M>, reaperOwned: boolean): string {
     const wself = self();
     const __xar_msg = recv(); // recv-match
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
@@ -2363,7 +2369,7 @@ export namespace acr_http {
   /** Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting. */
   // local
   /** @caps (!io !actors !dyn) */
-  function connActor<V, W>(fd: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaper: Pid): string {
+  function connActor<V, W>(fd: bigint, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaper: Pid<HttpReaperMsg>): string {
     connServeLoop(fd, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")));
     net.acrTcpClose(fd);
     send(reaper, [sym("closed"), self()]);
@@ -2373,7 +2379,7 @@ export namespace acr_http {
   /** Close every active connection socket (when fd >= 0) and forcefully kill its actor during server shutdown. */
   // local
   /** @caps (!io !actors) */
-  function reaperKillAll(active: ReadonlyMap<Pid, bigint>, pids: readonly Pid[]): boolean {
+  function reaperKillAll<M>(active: ReadonlyMap<Pid<M>, bigint>, pids: readonly Pid<M>[]): boolean {
     if ((pids === null)) {
       return true;
     } else {
@@ -2390,7 +2396,7 @@ export namespace acr_http {
   /** Wait for 'down from every killed plain-HTTP connection actor (or deadline), closing any late accepted sockets. */
   // local
   /** @caps (!io !actors) */
-  function reaperAwaitDowns(active: ReadonlyMap<Pid, bigint>, deadlineNs: bigint): boolean {
+  function reaperAwaitDowns<M>(active: ReadonlyMap<Pid<M>, bigint>, deadlineNs: bigint): boolean {
     if ((al_len(active) === 0n)) {
       return true;
     } else {
@@ -2426,7 +2432,7 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !actors !dyn) */
-  function connReaperLoop<V, W>(handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaperSelf: Pid, active: ReadonlyMap<Pid, bigint>): string {
+  function connReaperLoop<V, W>(handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaperSelf: Pid<HttpReaperMsg>, active: ReadonlyMap<Pid<string>, bigint>): string {
     const msg = recv();
     if ((numberp(msg) && (!f64p(msg)))) {
       const cfd = msg;
@@ -2476,7 +2482,7 @@ export namespace acr_http {
   /** Supervised TCP accept loop forwarding each accepted client fd to the connection reaper. */
   // local
   /** @caps (!io !actors) */
-  function acceptLoopActor(lfd: bigint, reaper: Pid, pollMs: bigint): string {
+  function acceptLoopActor(lfd: bigint, reaper: Pid<HttpReaperMsg>, pollMs: bigint): string {
     const cfd = net.acrTcpAcceptOpt(lfd, pollMs);
     if ((!(cfd === null))) {
       send(reaper, cfd);
@@ -2767,7 +2773,7 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !actors !dyn) */
-  function httpsConnServeLoop<V, W>(conn: tls.Tlsconnection, buf: string, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, remReqs: bigint, reaper: Pid): tls.Tlsconnection | null {
+  function httpsConnServeLoop<V, W>(conn: tls.Tlsconnection, buf: string, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, remReqs: bigint, reaper: Pid<HttpsReaperMsg>): tls.Tlsconnection | null {
     if ((remReqs <= 0n)) {
       return conn;
     } else {
@@ -2827,7 +2833,7 @@ export namespace acr_http {
   /** Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper. */
   // local
   /** @caps (!io !actors !dyn) */
-  function httpsConnActor<V, W>(conn: tls.Tlsconnection, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaper: Pid): string {
+  function httpsConnActor<V, W>(conn: tls.Tlsconnection, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaper: Pid<HttpsReaperMsg>): string {
     const finalConn = httpsConnServeLoop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper);
     if ((!(finalConn === null))) {
       tls.acrTlsClose(finalConn);
@@ -2839,7 +2845,7 @@ export namespace acr_http {
   /** Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late TLS sockets raw. */
   // local
   /** @caps (!io !actors) */
-  function httpsReaperAwaitDowns(active: ReadonlyMap<Pid, bigint>, deadlineNs: bigint): boolean {
+  function httpsReaperAwaitDowns<M>(active: ReadonlyMap<Pid<M>, bigint>, deadlineNs: bigint): boolean {
     if ((al_len(active) === 0n)) {
       return true;
     } else {
@@ -2872,7 +2878,7 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !actors !dyn) */
-  function httpsReaperLoop<V, W>(handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaperSelf: Pid, active: ReadonlyMap<Pid, bigint>): string {
+  function httpsReaperLoop<V, W>(handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaperSelf: Pid<HttpsReaperMsg>, active: ReadonlyMap<Pid<string>, bigint>): string {
     const msg = recv();
     if ((pairp(msg) && al_eq(head(msg), sym("accept-tls")))) {
       const conn = nth(1n, msg);
@@ -2918,7 +2924,7 @@ export namespace acr_http {
   /** Supervised TLS 1.3 accept loop forwarding each authenticated TLSConnection to the HTTPS reaper. */
   // local
   /** @caps (!io !fs-ro !actors) */
-  function httpsAcceptLoopActor(lfd: bigint, certDer: string, privSeed: string, reaper: Pid, hsTmo: bigint): string {
+  function httpsAcceptLoopActor(lfd: bigint, certDer: string, privSeed: string, reaper: Pid<HttpsReaperMsg>, hsTmo: bigint): string {
     const conn = tls.acrTlsAccept(lfd, certDer, privSeed, hsTmo);
     if ((!(conn === null))) {
       send(reaper, [sym("accept-tls"), conn]);

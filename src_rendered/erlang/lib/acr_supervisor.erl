@@ -2,7 +2,14 @@
 % effects: spawn=3
 -module(acr_supervisor).
 -export([link_2/1, unlink_2/1, trap_exit/1, exit_actor/2, start_supervisor_opts/4, start_supervisor/3]).
--export_type([childentry/1, childsummaryitem/1, childsplit/1]).
+-export_type([supreply/0, supcmd/0, childentry/1, childsummaryitem/1, childsplit/1, supevent/1]).
+
+%% Control command reply protocol sent by a supervisor to its parent or reply-to actor.
+-type supreply() :: {atom(), list(atom() | pid() | list({atom(), list(pid())}))}.
+
+%% Control command protocol accepted by a supervisor actor: 'stop, (list 'stop reply-to),
+%% or (list 'which-children reply-to).
+-type supcmd() :: atom() | {atom(), list(pid())}.
 
 %% Running supervised child record carrying live pid, child id, entry function, and argument list.
 -type childentry(E) :: {pid(), E, E, E}.
@@ -12,6 +19,9 @@
 
 %% Split result around a crashed child: #(prefix-entries crashed-entry suffix-entries).
 -type childsplit(E) :: {list(childentry(E)), childentry(E), list(childentry(E))}.
+
+%% Lifecycle notification protocol sent by a supervisor to its parent actor.
+-type supevent(E) :: {atom(), list(atom() | integer() | E | pid() | list(childsummaryitem(E)))}.
 
 % module acr_supervisor
 

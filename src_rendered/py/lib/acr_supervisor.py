@@ -37,29 +37,39 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_supervisor
 
-# export: link, unlink, trap-exit, exit-actor, start-supervisor, start-supervisor-opts
+# export: supcmd, supreply, link, unlink, trap-exit, exit-actor, start-supervisor, start-supervisor-opts
+
+# Control command reply protocol sent by a supervisor to its parent or reply-to actor.
+type AcrSupervisor__SupReply = tuple[str, list[str | Pid[str] | list[tuple[str, list[Pid[str]]]]]]
+
+# Control command protocol accepted by a supervisor actor: 'stop, (list 'stop reply-to),
+# or (list 'which-children reply-to).
+type AcrSupervisor__SupCmd = str | tuple[str, list[Pid[AcrSupervisor__SupReply]]]
 
 # Running supervised child record carrying live pid, child id, entry function, and argument list.
-type AcrSupervisor__ChildEntry[E] = tuple[Pid, E, E, E]
+type AcrSupervisor__ChildEntry[E] = tuple[Pid[str], E, E, E]
 
 # Child summary pair (list id pid) sent in sup-ready, children, and children-restarted notices.
-type AcrSupervisor__ChildSummaryItem[E] = tuple[E, list[Pid]]
+type AcrSupervisor__ChildSummaryItem[E] = tuple[E, list[Pid[str]]]
 
 # Split result around a crashed child: #(prefix-entries crashed-entry suffix-entries).
 type AcrSupervisor__ChildSplit[E] = tuple[list[AcrSupervisor__ChildEntry[E]], AcrSupervisor__ChildEntry[E], list[AcrSupervisor__ChildEntry[E]]]
+
+# Lifecycle notification protocol sent by a supervisor to its parent actor.
+type AcrSupervisor__SupEvent[E] = tuple[str, list[str | int | E | Pid[str] | list[AcrSupervisor__ChildSummaryItem[E]]]]
 
 # Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_link) p).
 # Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
 # !caps: !actors
-def acr_supervisor____acr_rt_link(p: Pid) -> bool:
+def acr_supervisor____acr_rt_link[M](p: Pid[M]) -> bool:
     _s = self()
     return al_eq(p, _s)
 
 # Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_unlink) p).
 # local
 # !caps: !actors
-def acr_supervisor____acr_rt_unlink(p: Pid) -> bool:
+def acr_supervisor____acr_rt_unlink[M](p: Pid[M]) -> bool:
     _s = self()
     return al_eq(p, _s)
 
@@ -76,7 +86,7 @@ def acr_supervisor____acr_rt_trap_exit(flag: bool) -> bool:
 # Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_exit_signal) p reason).
 # local
 # !caps: !actors
-def acr_supervisor____acr_rt_exit_signal[A](p: Pid, reason: A) -> bool:
+def acr_supervisor____acr_rt_exit_signal[M, A](p: Pid[M], reason: A) -> bool:
     _s = self()
     if al_eq(p, _s):
         return al_bool((not (reason is None)))
@@ -85,12 +95,12 @@ def acr_supervisor____acr_rt_exit_signal[A](p: Pid, reason: A) -> bool:
 
 # Establish a bidirectional supervision link between the current actor and target pid p.
 # !caps: !actors
-def acr_supervisor__link(p: Pid) -> bool:
+def acr_supervisor__link[M](p: Pid[M]) -> bool:
     return acr_supervisor____acr_rt_link(p)
 
 # Remove a bidirectional supervision link between the current actor and target pid p.
 # !caps: !actors
-def acr_supervisor__unlink(p: Pid) -> bool:
+def acr_supervisor__unlink[M](p: Pid[M]) -> bool:
     return acr_supervisor____acr_rt_unlink(p)
 
 # Enable or disable exit trapping on the current actor, returning the previous boolean state.
@@ -100,13 +110,13 @@ def acr_supervisor__trap_exit(flag: bool) -> bool:
 
 # Send an supervision exit signal with reason to target pid p.
 # !caps: !actors
-def acr_supervisor__exit_actor[A](p: Pid, reason: A) -> bool:
+def acr_supervisor__exit_actor[M, A](p: Pid[M], reason: A) -> bool:
     return acr_supervisor____acr_rt_exit_signal(p, reason)
 
 # Gate the child until its link is installed, even if its body exits immediately.
 # local
 # !caps: (!actors !dyn)
-def acr_supervisor__sup_spawn_child[F, A](fn: F, args: A) -> Pid:
+def acr_supervisor__sup_spawn_child[F, A](fn: F, args: A) -> Pid[str]:
     p = spawn((lambda : (recv(), fn(*args))[-1]), None)
     acr_supervisor__link(p)
     send(p, sym("start"))
@@ -155,7 +165,7 @@ def acr_supervisor__sup_child_summary[E](children: list[AcrSupervisor__ChildEntr
 
 # Look up a child entry by pid, or return nil.
 # local
-def acr_supervisor__sup_find_child[E](children: list[AcrSupervisor__ChildEntry[E]], target_pid: Pid) -> AcrSupervisor__ChildEntry[E] | None:
+def acr_supervisor__sup_find_child[E, M](children: list[AcrSupervisor__ChildEntry[E]], target_pid: Pid[M]) -> AcrSupervisor__ChildEntry[E] | None:
     if (children is None):
         return None
     elif al_equal(al_at(head(children), 0), target_pid):
@@ -165,7 +175,7 @@ def acr_supervisor__sup_find_child[E](children: list[AcrSupervisor__ChildEntry[E
 
 # Remove the child entry matching dead-pid from children.
 # local
-def acr_supervisor__sup_remove_child[E](children: list[AcrSupervisor__ChildEntry[E]], dead_pid: Pid, acc: list[AcrSupervisor__ChildEntry[E]]) -> list[AcrSupervisor__ChildEntry[E]]:
+def acr_supervisor__sup_remove_child[E, M](children: list[AcrSupervisor__ChildEntry[E]], dead_pid: Pid[M], acc: list[AcrSupervisor__ChildEntry[E]]) -> list[AcrSupervisor__ChildEntry[E]]:
     if (children is None):
         return reverse(acc)
     else:
@@ -177,7 +187,7 @@ def acr_supervisor__sup_remove_child[E](children: list[AcrSupervisor__ChildEntry
 
 # Replace the pid of the child entry matching dead-pid with new-pid.
 # local
-def acr_supervisor__sup_replace_child[E](children: list[AcrSupervisor__ChildEntry[E]], dead_pid: Pid, new_pid: Pid, acc: list[AcrSupervisor__ChildEntry[E]]) -> list[AcrSupervisor__ChildEntry[E]]:
+def acr_supervisor__sup_replace_child[E, M](children: list[AcrSupervisor__ChildEntry[E]], dead_pid: Pid[M], new_pid: Pid[str], acc: list[AcrSupervisor__ChildEntry[E]]) -> list[AcrSupervisor__ChildEntry[E]]:
     if (children is None):
         return reverse(acc)
     else:
@@ -203,7 +213,7 @@ def acr_supervisor__sup_send_kills[E](children: list[AcrSupervisor__ChildEntry[E
 # Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates.
 # local
 # !caps: !actors
-def acr_supervisor__sup_await_down(cpid: Pid) -> bool:
+def acr_supervisor__sup_await_down[M](cpid: Pid[M]) -> bool:
     done = (
         lambda __xar_msg:
             (
@@ -245,7 +255,7 @@ def acr_supervisor__sup_kill_all[E](children: list[AcrSupervisor__ChildEntry[E]]
 
 # Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
 # local
-def acr_supervisor__sup_split_at[E](children: list[AcrSupervisor__ChildEntry[E]], target_pid: Pid, prefix_rev: list[AcrSupervisor__ChildEntry[E]]) -> AcrSupervisor__ChildSplit[E] | None:
+def acr_supervisor__sup_split_at[E, M](children: list[AcrSupervisor__ChildEntry[E]], target_pid: Pid[M], prefix_rev: list[AcrSupervisor__ChildEntry[E]]) -> AcrSupervisor__ChildSplit[E] | None:
     if (children is None):
         return None
     elif al_equal(al_at(head(children), 0), target_pid):
@@ -278,7 +288,7 @@ def acr_supervisor__sup_check_strategy(strategy: str) -> str:
 # Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
 # local
 # !caps: (!io !actors !dyn)
-def acr_supervisor__sup_loop[E](parent: Pid, strategy: str, children: list[AcrSupervisor__ChildEntry[E]], restart_ts: list[int], max_restarts: int, max_seconds: int) -> str:
+def acr_supervisor__sup_loop[E](parent: Pid[AcrSupervisor__SupEvent[E]], strategy: str, children: list[AcrSupervisor__ChildEntry[E]], restart_ts: list[int], max_restarts: int, max_seconds: int) -> str:
     msg = recv()
     if al_eq(msg, sym("stop")):
         acr_supervisor__sup_kill_all(reverse(children))
@@ -376,7 +386,7 @@ def acr_supervisor__sup_loop[E](parent: Pid, strategy: str, children: list[AcrSu
 # Supervisor actor entry: enables trap-exit, spawns/links children, notifies parent, and loops.
 # local
 # !caps: (!io !actors !dyn)
-def acr_supervisor__sup_entry[E](parent: Pid, strategy: str, child_specs: list[E], max_restarts: int, max_seconds: int) -> str:
+def acr_supervisor__sup_entry[E](parent: Pid[AcrSupervisor__SupEvent[E]], strategy: str, child_specs: list[E], max_restarts: int, max_seconds: int) -> str:
     acr_supervisor__trap_exit(True)
     children = acr_supervisor__sup_spawn_all(child_specs, None)
     send(parent, [sym("sup-ready"), self(), acr_supervisor__sup_child_summary(children, None)])
@@ -385,7 +395,7 @@ def acr_supervisor__sup_entry[E](parent: Pid, strategy: str, child_specs: list[E
 # Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
 # child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
 # !caps: (!io !actors !dyn)
-def acr_supervisor__start_supervisor_opts[E](strategy: str, child_specs: list[E], max_restarts: int, max_seconds: int) -> Pid:
+def acr_supervisor__start_supervisor_opts[E](strategy: str, child_specs: list[E], max_restarts: int, max_seconds: int) -> Pid[AcrSupervisor__SupCmd]:
     strat = acr_supervisor__sup_check_strategy(strategy)
     parent = self()
     return spawn(
@@ -396,9 +406,9 @@ def acr_supervisor__start_supervisor_opts[E](strategy: str, child_specs: list[E]
 # Start a supervisor actor with a default 60-second sliding restart-intensity window.
 # Accepts (strategy specs max-restarts) or legacy (parent-pid specs max-restarts) as one-for-one.
 # !caps: (!io !actors !dyn)
-def acr_supervisor__start_supervisor[S, E](strategy_or_parent: S, child_specs: list[E], max_restarts: int) -> Pid:
+def acr_supervisor__start_supervisor[S, E](strategy_or_parent: S, child_specs: list[E], max_restarts: int) -> Pid[AcrSupervisor__SupCmd]:
     if al_truthy(pidp(strategy_or_parent)):
-        parent: Pid = nth(0, [strategy_or_parent, sym("pid")])
+        parent: Pid[AcrSupervisor__SupEvent[E]] = nth(0, [strategy_or_parent, sym("pid")])
         return spawn(
             (lambda : acr_supervisor__sup_entry(parent, sym("one-for-one"), child_specs, max_restarts, 60)),
             None

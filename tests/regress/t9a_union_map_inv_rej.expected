@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to same-map expected (map str (or i64 str)), got (map str i64)

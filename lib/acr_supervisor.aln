@@ -5,25 +5,35 @@
 ;;;   Compile with: alien --acr --lib-dir lib --file app.aln ...
 
 (module acr_supervisor
-  (export link unlink trap-exit exit-actor start-supervisor start-supervisor-opts)
+  (export SupCmd SupReply link unlink trap-exit exit-actor start-supervisor start-supervisor-opts)
+
+  ;; Control command reply protocol sent by a supervisor to its parent or reply-to actor.
+  (type SupReply (pair sym (list (or sym (pid sym) (list (pair sym (list (pid sym))))))))
+
+  ;; Control command protocol accepted by a supervisor actor: 'stop, (list 'stop reply-to),
+  ;; or (list 'which-children reply-to).
+  (type SupCmd (or sym (pair sym (list (pid SupReply)))))
 
   ;; Running supervised child record carrying live pid, child id, entry function, and argument list.
-  (type (ChildEntry e) (tuple pid e e e))
+  (type (ChildEntry e) (tuple (pid sym) e e e))
 
   ;; Child summary pair (list id pid) sent in sup-ready, children, and children-restarted notices.
-  (type (ChildSummaryItem e) (pair e (list pid)))
+  (type (ChildSummaryItem e) (pair e (list (pid sym))))
 
   ;; Split result around a crashed child: #(prefix-entries crashed-entry suffix-entries).
   (type (ChildSplit e) (tuple (list (ChildEntry e)) (ChildEntry e) (list (ChildEntry e))))
 
+  ;; Lifecycle notification protocol sent by a supervisor to its parent actor.
+  (type (SupEvent e) (pair sym (list (or sym i64 e (pid sym) (list (ChildSummaryItem e))))))
+
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_link) p).
   ;; Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
-  (def- __acr_rt_link ((p pid)) -> bool !actors
+  (def- (__acr_rt_link m) ((p (pid m))) -> bool !actors
     (let ((_s (self)))
       (eq p _s)))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_unlink) p).
-  (def- __acr_rt_unlink ((p pid)) -> bool !actors
+  (def- (__acr_rt_unlink m) ((p (pid m))) -> bool !actors
     (let ((_s (self)))
       (eq p _s)))
 
@@ -33,16 +43,16 @@
       (if flag t nil)))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_exit_signal) p reason).
-  (def- (__acr_rt_exit_signal a) ((p pid) (reason a)) -> bool !actors
+  (def- (__acr_rt_exit_signal m a) ((p (pid m)) (reason a)) -> bool !actors
     (let ((_s (self)))
       (if (eq p _s) (not (null reason)) t)))
 
   ;; Establish a bidirectional supervision link between the current actor and target pid p.
-  (def link ((p pid)) -> bool !actors
+  (def (link m) ((p (pid m))) -> bool !actors
     (__acr_rt_link p))
 
   ;; Remove a bidirectional supervision link between the current actor and target pid p.
-  (def unlink ((p pid)) -> bool !actors
+  (def (unlink m) ((p (pid m))) -> bool !actors
     (__acr_rt_unlink p))
 
   ;; Enable or disable exit trapping on the current actor, returning the previous boolean state.
@@ -50,11 +60,11 @@
     (__acr_rt_trap_exit flag))
 
   ;; Send an supervision exit signal with reason to target pid p.
-  (def (exit-actor a) ((p pid) (reason a)) -> bool !actors
+  (def (exit-actor m a) ((p (pid m)) (reason a)) -> bool !actors
     (__acr_rt_exit_signal p reason))
 
   ;; Gate the child until its link is installed, even if its body exits immediately.
-  (def- (sup-spawn-child f a) ((fn f) (args a)) -> pid (!actors !dyn)
+  (def- (sup-spawn-child f a) ((fn f) (args a)) -> (pid sym) (!actors !dyn)
     (let ((p (spawn (lambda () (recv) (apply fn args)) nil)))
       (link p)
       (send p 'start)
@@ -93,14 +103,14 @@
         (sup-child-summary (cdr children) (cons (cons (at ent 1) (cons (at ent 0) nil)) acc)))))
 
   ;; Look up a child entry by pid, or return nil.
-  (def- (sup-find-child e) ((children (list (ChildEntry e))) (target-pid pid)) -> (? (ChildEntry e))
+  (def- (sup-find-child e m) ((children (list (ChildEntry e))) (target-pid (pid m))) -> (? (ChildEntry e))
     (cond
       ((null children) nil)
       ((equal (at (car children) 0) target-pid) (car children))
       (t (sup-find-child (cdr children) target-pid))))
 
   ;; Remove the child entry matching dead-pid from children.
-  (def- (sup-remove-child e) ((children (list (ChildEntry e))) (dead-pid pid) (acc (list (ChildEntry e)))) -> (list (ChildEntry e))
+  (def- (sup-remove-child e m) ((children (list (ChildEntry e))) (dead-pid (pid m)) (acc (list (ChildEntry e)))) -> (list (ChildEntry e))
     (if (null children)
       (reverse acc)
       (let ((ent (car children)))
@@ -109,7 +119,7 @@
           (sup-remove-child (cdr children) dead-pid (cons ent acc))))))
 
   ;; Replace the pid of the child entry matching dead-pid with new-pid.
-  (def- (sup-replace-child e) ((children (list (ChildEntry e))) (dead-pid pid) (new-pid pid) (acc (list (ChildEntry e)))) -> (list (ChildEntry e))
+  (def- (sup-replace-child e m) ((children (list (ChildEntry e))) (dead-pid (pid m)) (new-pid (pid sym)) (acc (list (ChildEntry e)))) -> (list (ChildEntry e))
     (if (null children)
       (reverse acc)
       (let ((ent (car children)))
@@ -129,7 +139,7 @@
         (sup-send-kills (cdr children)))))
 
   ;; Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates.
-  (def- sup-await-down ((cpid pid)) -> bool !actors
+  (def- (sup-await-down m) ((cpid (pid m))) -> bool !actors
     (let ((done (recv-match
                   ((list 'down p _) :when (equal p cpid) t)
                   ((:after 5000) nil))))
@@ -154,7 +164,7 @@
     (sup-await-all children))
 
   ;; Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
-  (def- (sup-split-at e) ((children (list (ChildEntry e))) (target-pid pid) (prefix-rev (list (ChildEntry e)))) -> (? (ChildSplit e))
+  (def- (sup-split-at e m) ((children (list (ChildEntry e))) (target-pid (pid m)) (prefix-rev (list (ChildEntry e)))) -> (? (ChildSplit e))
     (cond
       ((null children) nil)
       ((equal (at (car children) 0) target-pid)
@@ -180,7 +190,7 @@
       (error (cat "supervisor: unsupported strategy: " (str strategy)))))
 
   ;; Main supervisor event loop supporting one-for-one, one-for-all, rest-for-one, and sliding restart intensity.
-  (def- (sup-loop e) ((parent pid) (strategy sym) (children (list (ChildEntry e))) (restart-ts (list i64)) (max-restarts i64) (max-seconds i64)) -> sym (!io !actors !dyn)
+  (def- (sup-loop e) ((parent (pid (SupEvent e))) (strategy sym) (children (list (ChildEntry e))) (restart-ts (list i64)) (max-restarts i64) (max-seconds i64)) -> sym (!io !actors !dyn)
     (let ((msg (recv)))
       (cond
         ((eq msg 'stop)
@@ -266,7 +276,7 @@
          (sup-loop parent strategy children restart-ts max-restarts max-seconds)))))
 
   ;; Supervisor actor entry: enables trap-exit, spawns/links children, notifies parent, and loops.
-  (def- (sup-entry e) ((parent pid) (strategy sym) (child-specs (list e)) (max-restarts i64) (max-seconds i64)) -> sym (!io !actors !dyn)
+  (def- (sup-entry e) ((parent (pid (SupEvent e))) (strategy sym) (child-specs (list e)) (max-restarts i64) (max-seconds i64)) -> sym (!io !actors !dyn)
     (trap-exit t)
     (let ((children (sup-spawn-all child-specs nil)))
       (send parent (list 'sup-ready (self) (sup-child-summary children nil)))
@@ -274,17 +284,17 @@
 
   ;; Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
   ;; child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
-  (def (start-supervisor-opts e) ((strategy sym) (child-specs (list e)) (max-restarts i64) (max-seconds i64)) -> pid (!io !actors !dyn)
+  (def (start-supervisor-opts e) ((strategy sym) (child-specs (list e)) (max-restarts i64) (max-seconds i64)) -> (pid SupCmd) (!io !actors !dyn)
     (let ((strat (sup-check-strategy strategy))
           (parent (self)))
       (spawn (lambda () (sup-entry parent strat child-specs max-restarts max-seconds)) nil)))
 
   ;; Start a supervisor actor with a default 60-second sliding restart-intensity window.
   ;; Accepts (strategy specs max-restarts) or legacy (parent-pid specs max-restarts) as one-for-one.
-  (def (start-supervisor s e) ((strategy-or-parent s) (child-specs (list e)) (max-restarts i64)) -> pid (!io !actors !dyn)
+  (def (start-supervisor s e) ((strategy-or-parent s) (child-specs (list e)) (max-restarts i64)) -> (pid SupCmd) (!io !actors !dyn)
     (cond
       ((pidp strategy-or-parent)
-       (let (((parent pid) (nth 0 (list strategy-or-parent 'pid))))
+       (let (((parent (pid (SupEvent e))) (nth 0 (list strategy-or-parent 'pid))))
          (spawn (lambda () (sup-entry parent 'one-for-one child-specs max-restarts 60)) nil)))
       ((symbolp strategy-or-parent)
        (start-supervisor-opts (sym (str strategy-or-parent)) child-specs max-restarts 60))

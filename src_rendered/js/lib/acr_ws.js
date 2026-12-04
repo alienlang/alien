@@ -142,42 +142,48 @@ class AcrWs__WsServer {
 }
 
 /** Messages sent to a connection's dedicated writer actor. */
-/** @typedef {{ tag: "AcrWs__WsWriteFrame", replyTo: Pid, opcode: bigint, fin: boolean, payload: string } | { tag: "AcrWs__WsWriteClose", replyTo: Pid, code: bigint, reason: string, shutdownFd: boolean } | { tag: "AcrWs__WsWriterStop", replyTo: Pid }} AcrWs__WsWriterCmd */
-/** @param {Pid} replyTo @param {bigint} opcode @param {boolean} fin @param {string} payload @returns {AcrWs__WsWriterCmd} */
+/** @typedef {{ tag: "AcrWs__WsWriteFrame", replyTo: Pid<AcrWs__WsWriterReply>, opcode: bigint, fin: boolean, payload: string } | { tag: "AcrWs__WsWriteClose", replyTo: Pid<AcrWs__WsWriterReply>, code: bigint, reason: string, shutdownFd: boolean } | { tag: "AcrWs__WsWriterStop", replyTo: Pid<AcrWs__WsWriterReply> }} AcrWs__WsWriterCmd */
+/** @param {Pid<AcrWs__WsWriterReply>} replyTo @param {bigint} opcode @param {boolean} fin @param {string} payload @returns {AcrWs__WsWriterCmd} */
 function AcrWs__WsWriteFrame(replyTo, opcode, fin, payload) { return { tag: "AcrWs__WsWriteFrame", replyTo, opcode, fin, payload }; }
-/** @param {Pid} replyTo @param {bigint} code @param {string} reason @param {boolean} shutdownFd @returns {AcrWs__WsWriterCmd} */
+/** @param {Pid<AcrWs__WsWriterReply>} replyTo @param {bigint} code @param {string} reason @param {boolean} shutdownFd @returns {AcrWs__WsWriterCmd} */
 function AcrWs__WsWriteClose(replyTo, code, reason, shutdownFd) { return { tag: "AcrWs__WsWriteClose", replyTo, code, reason, shutdownFd }; }
-/** @param {Pid} replyTo @returns {AcrWs__WsWriterCmd} */
+/** @param {Pid<AcrWs__WsWriterReply>} replyTo @returns {AcrWs__WsWriterCmd} */
 function AcrWs__WsWriterStop(replyTo) { return { tag: "AcrWs__WsWriterStop", replyTo }; }
 
 /** Reply from writer actor confirming whether the frame/close completed, tagged with writer pid. */
-/** @typedef {{ tag: "AcrWs__WsWriteAck", from: Pid, ok: boolean, alreadyClosed: boolean }} AcrWs__WsWriterReply */
-/** @param {Pid} from @param {boolean} ok @param {boolean} alreadyClosed @returns {AcrWs__WsWriterReply} */
+/** @typedef {{ tag: "AcrWs__WsWriteAck", from: Pid<AcrWs__WsWriterCmd>, ok: boolean, alreadyClosed: boolean }} AcrWs__WsWriterReply */
+/** @param {Pid<AcrWs__WsWriterCmd>} from @param {boolean} ok @param {boolean} alreadyClosed @returns {AcrWs__WsWriterReply} */
 function AcrWs__WsWriteAck(from, ok, alreadyClosed) { return { tag: "AcrWs__WsWriteAck", from, ok, alreadyClosed }; }
 
 /** Messages sent to a connection's dedicated reader actor. */
-/** @typedef {{ tag: "AcrWs__WsReadMsg", replyTo: Pid, timeoutMs: bigint } | { tag: "AcrWs__WsReaderDrainClose", replyTo: Pid, timeoutMs: bigint } | { tag: "AcrWs__WsReaderStop", replyTo: Pid }} AcrWs__WsReaderCmd */
-/** @param {Pid} replyTo @param {bigint} timeoutMs @returns {AcrWs__WsReaderCmd} */
+/** @typedef {{ tag: "AcrWs__WsReadMsg", replyTo: Pid<AcrWs__WsReaderReply>, timeoutMs: bigint } | { tag: "AcrWs__WsReaderDrainClose", replyTo: Pid<AcrWs__WsReaderReply>, timeoutMs: bigint } | { tag: "AcrWs__WsReaderStop", replyTo: Pid<AcrWs__WsReaderReply> }} AcrWs__WsReaderCmd */
+/** @param {Pid<AcrWs__WsReaderReply>} replyTo @param {bigint} timeoutMs @returns {AcrWs__WsReaderCmd} */
 function AcrWs__WsReadMsg(replyTo, timeoutMs) { return { tag: "AcrWs__WsReadMsg", replyTo, timeoutMs }; }
-/** @param {Pid} replyTo @param {bigint} timeoutMs @returns {AcrWs__WsReaderCmd} */
+/** @param {Pid<AcrWs__WsReaderReply>} replyTo @param {bigint} timeoutMs @returns {AcrWs__WsReaderCmd} */
 function AcrWs__WsReaderDrainClose(replyTo, timeoutMs) { return { tag: "AcrWs__WsReaderDrainClose", replyTo, timeoutMs }; }
-/** @param {Pid} replyTo @returns {AcrWs__WsReaderCmd} */
+/** @param {Pid<AcrWs__WsReaderReply>} replyTo @returns {AcrWs__WsReaderCmd} */
 function AcrWs__WsReaderStop(replyTo) { return { tag: "AcrWs__WsReaderStop", replyTo }; }
 
 /** Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid. */
-/** @typedef {{ tag: "AcrWs__WsReadAns", from: Pid, msg: (AcrWs__WsMessage | null) }} AcrWs__WsReaderReply */
-/** @param {Pid} from @param {(AcrWs__WsMessage | null)} msg @returns {AcrWs__WsReaderReply} */
+/** @typedef {{ tag: "AcrWs__WsReadAns", from: Pid<AcrWs__WsReaderCmd>, msg: (AcrWs__WsMessage | null) }} AcrWs__WsReaderReply */
+/** @param {Pid<AcrWs__WsReaderCmd>} from @param {(AcrWs__WsMessage | null)} msg @returns {AcrWs__WsReaderReply} */
 function AcrWs__WsReadAns(from, msg) { return { tag: "AcrWs__WsReadAns", from, msg }; }
 
+/** Reply sent by the WebSocket reaper when server shutdown finishes. */
+/** @typedef {[string, readonly Pid<AcrWs__WsReaperMsg>[]]} AcrWs__WsReaperStopReply */
+
+/** Closed union of actor handles tracked by the WebSocket reaper during server shutdown. */
+/** @typedef {(Pid<string> | Pid<AcrWs__WsWriterCmd> | Pid<AcrWs__WsReaderCmd>)} AcrWs__WsTrackedPid */
+
 /** Internal messages handled by the WebSocket server connection reaper actor. */
-/** @typedef {{ tag: "AcrWs__WsReaperAccept", cfd: bigint } | { tag: "AcrWs__WsReaperTrack", cpid: Pid, writer: Pid, reader: Pid } | { tag: "AcrWs__WsReaperClosed", cpid: Pid } | { tag: "AcrWs__WsReaperStop", replyTo: Pid }} AcrWs__WsReaperMsg */
+/** @typedef {{ tag: "AcrWs__WsReaperAccept", cfd: bigint } | { tag: "AcrWs__WsReaperTrack", cpid: Pid<string>, writer: Pid<AcrWs__WsWriterCmd>, reader: Pid<AcrWs__WsReaderCmd> } | { tag: "AcrWs__WsReaperClosed", cpid: Pid<string> } | { tag: "AcrWs__WsReaperStop", replyTo: Pid<AcrWs__WsReaperStopReply> }} AcrWs__WsReaperMsg */
 /** @param {bigint} cfd @returns {AcrWs__WsReaperMsg} */
 function AcrWs__WsReaperAccept(cfd) { return { tag: "AcrWs__WsReaperAccept", cfd }; }
-/** @param {Pid} cpid @param {Pid} writer @param {Pid} reader @returns {AcrWs__WsReaperMsg} */
+/** @param {Pid<string>} cpid @param {Pid<AcrWs__WsWriterCmd>} writer @param {Pid<AcrWs__WsReaderCmd>} reader @returns {AcrWs__WsReaperMsg} */
 function AcrWs__WsReaperTrack(cpid, writer, reader) { return { tag: "AcrWs__WsReaperTrack", cpid, writer, reader }; }
-/** @param {Pid} cpid @returns {AcrWs__WsReaperMsg} */
+/** @param {Pid<string>} cpid @returns {AcrWs__WsReaperMsg} */
 function AcrWs__WsReaperClosed(cpid) { return { tag: "AcrWs__WsReaperClosed", cpid }; }
-/** @param {Pid} replyTo @returns {AcrWs__WsReaperMsg} */
+/** @param {Pid<AcrWs__WsReaperStopReply>} replyTo @returns {AcrWs__WsReaperMsg} */
 function AcrWs__WsReaperStop(replyTo) { return { tag: "AcrWs__WsReaperStop", replyTo }; }
 
 /** Tracked resource record for one active server connection actor. */
@@ -1233,7 +1239,7 @@ function acr_ws__readOneFrame(fd, buf, isClient, maxFrameBytes, timeoutMs) {
 
 /** Synchronously request writer actor to transmit one frame, returning t on success. */
 // local
-/** @param {Pid} writer @param {bigint} opcode @param {boolean} fin @param {string} payload @caps !actors @returns {boolean} */
+/** @param {Pid<AcrWs__WsWriterCmd>} writer @param {bigint} opcode @param {boolean} fin @param {string} payload @caps !actors @returns {boolean} */
 function acr_ws__writerSendFrame(writer, opcode, fin, payload) {
   const me = self();
   send(writer, AcrWs__WsWriteFrame(me, opcode, fin, payload));
@@ -1255,7 +1261,7 @@ function acr_ws__writerSendFrame(writer, opcode, fin, payload) {
 
 /** Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply. */
 // local
-/** @param {Pid} writer @param {bigint} code @param {string} reason @param {boolean} shutdownFd @caps !actors @returns {AcrWs__WsWriterReply} */
+/** @param {Pid<AcrWs__WsWriterCmd>} writer @param {bigint} code @param {string} reason @param {boolean} shutdownFd @caps !actors @returns {AcrWs__WsWriterReply} */
 function acr_ws__writerSendCloseAck(writer, code, reason, shutdownFd) {
   const me = self();
   send(writer, AcrWs__WsWriteClose(me, code, reason, shutdownFd));
@@ -1278,7 +1284,7 @@ function acr_ws__writerSendCloseAck(writer, code, reason, shutdownFd) {
 
 /** Synchronously request writer actor to send a Close frame (at most once), returning t on success. */
 // local
-/** @param {Pid} writer @param {bigint} code @param {string} reason @param {boolean} shutdownFd @caps !actors @returns {boolean} */
+/** @param {Pid<AcrWs__WsWriterCmd>} writer @param {bigint} code @param {string} reason @param {boolean} shutdownFd @caps !actors @returns {boolean} */
 function acr_ws__writerSendClose(writer, code, reason, shutdownFd) {
   const __xar_m = acr_ws__writerSendCloseAck(writer, code, reason, shutdownFd);
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsWriteAck")) {
@@ -1290,7 +1296,7 @@ function acr_ws__writerSendClose(writer, code, reason, shutdownFd) {
 
 /** Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd. */
 // local
-/** @param {bigint} fd @param {boolean} isClient @param {bigint} writeTmo @param {boolean} closeSent @param {boolean} fdClosed @param {(Pid | null)} owner @caps (!io !fs-ro !actors) @returns {string} */
+/** @param {bigint} fd @param {boolean} isClient @param {bigint} writeTmo @param {boolean} closeSent @param {boolean} fdClosed @param {(Pid<string> | null)} owner @caps (!io !fs-ro !actors) @returns {string} */
 function acr_ws__wsWriterLoop(fd, isClient, writeTmo, closeSent, fdClosed, owner) {
   const wself = self();
   const __xar_msg = recv(); // recv-match
@@ -1354,7 +1360,7 @@ function acr_ws__wsWriterLoop(fd, isClient, writeTmo, closeSent, fdClosed, owner
 
 /** Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply). */
 // local
-/** @param {bigint} fd @param {string} buf @param {boolean} isClient @param {bigint} maxFrameBytes @param {bigint} timeoutMs @param {Pid} writer @param {bigint} fragOp @param {bigint} fragLen @param {readonly string[]} fragParts @caps (!io !actors) @returns {AcrWs__WsReadStep} */
+/** @param {bigint} fd @param {string} buf @param {boolean} isClient @param {bigint} maxFrameBytes @param {bigint} timeoutMs @param {Pid<AcrWs__WsWriterCmd>} writer @param {bigint} fragOp @param {bigint} fragLen @param {readonly string[]} fragParts @caps (!io !actors) @returns {AcrWs__WsReadStep} */
 function acr_ws__wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, writer, fragOp, fragLen, fragParts) {
   const __xar_m = acr_ws__readOneFrame(fd, buf, isClient, maxFrameBytes, timeoutMs);
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrWs__WsFrameTimeout")) {
@@ -1488,7 +1494,7 @@ function acr_ws__wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, 
 
 /** Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state. */
 // local
-/** @param {bigint} fd @param {string} buf @param {boolean} isClient @param {bigint} maxFrameBytes @param {Pid} writer @param {boolean} closed @param {(Pid | null)} owner @caps (!io !actors) @returns {string} */
+/** @param {bigint} fd @param {string} buf @param {boolean} isClient @param {bigint} maxFrameBytes @param {Pid<AcrWs__WsWriterCmd>} writer @param {boolean} closed @param {(Pid<string> | null)} owner @caps (!io !actors) @returns {string} */
 function acr_ws__wsReaderLoop(fd, buf, isClient, maxFrameBytes, writer, closed, owner) {
   const rself = self();
   const __xar_msg = recv(); // recv-match
@@ -1535,7 +1541,7 @@ function acr_ws__wsReaderLoop(fd, buf, isClient, maxFrameBytes, writer, closed, 
 
 /** Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set). */
 // local
-/** @param {bigint} fd @param {boolean} isClient @param {AcrWs__WsOpts} opts @param {string} leftover @param {string} path @param {ReadonlyMap<string, string>} headers @param {(Pid | null)} owner @caps (!io !fs-ro !actors) @returns {AcrWs__WsConn} */
+/** @param {bigint} fd @param {boolean} isClient @param {AcrWs__WsOpts} opts @param {string} leftover @param {string} path @param {ReadonlyMap<string, string>} headers @param {(Pid<string> | null)} owner @caps (!io !fs-ro !actors) @returns {AcrWs__WsConn} */
 function acr_ws__wsMakeConn(fd, isClient, opts, leftover, path, headers, owner) {
   const maxFb = acr_ws__wsoptsMaxFrameBytes(opts);
   const rdTmo = acr_ws__wsoptsReadTimeoutMs(opts);
@@ -1609,7 +1615,7 @@ function acr_ws__wsValidHostP(host) {
 
 /** Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner. */
 // local
-/** @param {bigint} fd @param {AcrWs__WsOpts} opts @param {(Pid | null)} owner @caps (!io !fs-ro !actors) @returns {(AcrWs__WsConn | null)} */
+/** @param {bigint} fd @param {AcrWs__WsOpts} opts @param {(Pid<string> | null)} owner @caps (!io !fs-ro !actors) @returns {(AcrWs__WsConn | null)} */
 function acr_ws__wsUpgradeImpl(fd, opts, owner) {
   const rdTmo = acr_ws__wsoptsReadTimeoutMs(opts);
   const wrTmo = acr_ws__wsoptsWriteTimeoutMs(opts);
@@ -1957,7 +1963,7 @@ function acr_ws__acrWsClose(conn, code, reason) {
 
 /** Per-connection green actor: performs Upgrade handshake, invokes user handler, and cleans up. */
 // local
-/** @template R @param {bigint} cfd @param {((a0: AcrWs__WsConn) => R)} handler @param {AcrWs__WsOpts} opts @param {Pid} reaper @caps (!io !fs-ro !actors !e) @returns {string} */
+/** @template R @param {bigint} cfd @param {((a0: AcrWs__WsConn) => R)} handler @param {AcrWs__WsOpts} opts @param {Pid<AcrWs__WsReaperMsg>} reaper @caps (!io !fs-ro !actors !e) @returns {string} */
 function acr_ws__wsConnActor(cfd, handler, opts, reaper) {
   const conn = acr_ws__wsUpgradeImpl(cfd, opts, self());
   if ((conn === null)) {
@@ -1991,7 +1997,7 @@ function acr_ws__wsReaperCleanup(tr) {
 
 /** Close every active connection socket, monitor helper actors, kill all active actors, and return pending pids. */
 // local
-/** @param {ReadonlyMap<Pid, AcrWs__WsConnTrack>} active @param {readonly Pid[]} pids @param {ReadonlyMap<Pid, boolean>} pending @caps (!io !actors) @returns {ReadonlyMap<Pid, boolean>} */
+/** @param {ReadonlyMap<Pid<string>, AcrWs__WsConnTrack>} active @param {readonly Pid<string>[]} pids @param {ReadonlyMap<AcrWs__WsTrackedPid, boolean>} pending @caps (!io !actors) @returns {ReadonlyMap<AcrWs__WsTrackedPid, boolean>} */
 function acr_ws__wsReaperKillAll(active, pids, pending) {
   if ((pids === null)) {
     return pending;
@@ -2031,7 +2037,7 @@ function acr_ws__wsReaperKillAll(active, pids, pending) {
 
 /** Wait for 'down from every killed connection/reader/writer actor (or deadline), cleaning up late arrivals. */
 // local
-/** @param {ReadonlyMap<Pid, boolean>} pending @param {bigint} deadlineNs @caps (!io !actors) @returns {boolean} */
+/** @param {ReadonlyMap<AcrWs__WsTrackedPid, boolean>} pending @param {bigint} deadlineNs @caps (!io !actors) @returns {boolean} */
 function acr_ws__wsReaperAwaitDowns(pending, deadlineNs) {
   if ((al_len(pending) === 0n)) {
     return true;
@@ -2071,7 +2077,7 @@ function acr_ws__wsReaperAwaitDowns(pending, deadlineNs) {
 
 /** Connection spawner & crash-cleanup reaper for supervised WebSocket servers. */
 // local
-/** @template R @param {((a0: AcrWs__WsConn) => R)} handler @param {AcrWs__WsOpts} opts @param {Pid} reaperSelf @param {ReadonlyMap<Pid, AcrWs__WsConnTrack>} active @caps (!io !fs-ro !actors !e) @returns {string} */
+/** @template R @param {((a0: AcrWs__WsConn) => R)} handler @param {AcrWs__WsOpts} opts @param {Pid<AcrWs__WsReaperMsg>} reaperSelf @param {ReadonlyMap<Pid<string>, AcrWs__WsConnTrack>} active @caps (!io !fs-ro !actors !e) @returns {string} */
 function acr_ws__wsReaperLoop(handler, opts, reaperSelf, active) {
   const __xar_msg = recv(); // recv-match
   if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
@@ -2126,7 +2132,7 @@ function acr_ws__wsReaperLoop(handler, opts, reaperSelf, active) {
 
 /** Supervised TCP accept loop forwarding each accepted socket to the WebSocket reaper. */
 // local
-/** @param {bigint} lfd @param {Pid} reaper @param {bigint} pollMs @caps (!io !actors) @returns {string} */
+/** @param {bigint} lfd @param {Pid<AcrWs__WsReaperMsg>} reaper @param {bigint} pollMs @caps (!io !actors) @returns {string} */
 function acr_ws__wsAcceptLoop(lfd, reaper, pollMs) {
   const cfd = net.acrTcpAcceptOpt(lfd, pollMs);
   if ((!(cfd === null))) {
