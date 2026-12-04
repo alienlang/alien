@@ -11909,19 +11909,25 @@ func xaBeX64EmitSwitchArms(srcBid any, opScrut any, scrutValP any, arms any, def
 	}
 }
 
-// Collect target block ids of a switch's arms + default (resolved through bjoin-m) into a set map.
-func xaBeX64JtblCollectArms(arms any, bmap any, bjoinM any, acc any) any {
+// Collect the block ids a switch's arms reach directly (resolved through bjoin-m): the first arm per key whose edge
+// needs no constant or move copies, matching xa-be-x64-jtbl-prep-arms; returns (cons seen-keys target-set).
+func xaBeX64JtblCollectArms(arms any, bmap any, bjoinM any, airFn any, ctx0 any, seen any, acc any) any {
 	if (arms == nil) {
-		return acc
+		return alCons(seen, acc)
 	} else {
+		key := xaAirVOpArg1(alHead(arms))
 		bref0 := xaAirVOpArg2(alHead(arms))
 		bref := func() any { if (bjoinM == nil) { return bref0 }; return xaBeX64ResolveBref(bref0, bjoinM, 6) }()
 		bid := alGet(bmap, xaAirVOpArg1(bref))
+		directP := ((!(alHas(seen, key))) && (!(alTruthy(xaBeX64BrefHasCopiesP(bref, airFn, ctx0)))))
 		return xaBeX64JtblCollectArms(
 			alTail(arms),
 			bmap,
 			bjoinM,
-			func() any { if ((bid == nil) || alHas(acc, bid)) { return acc }; return alPut(acc, bid, true) }(),
+			airFn,
+			ctx0,
+			alPut(seen, key, true),
+			func() any { if ((!alTruthy(directP)) || (bid == nil) || alHas(acc, bid)) { return acc }; return alPut(acc, bid, true) }(),
 		)
 	}
 }
@@ -11940,12 +11946,13 @@ func xaBeX64AllocJtblBlkLblsLoop(bids any, lblM any, cmod any) any {
 	}
 }
 
-// Scan all blocks of `air-fn` for dense switch jump-table target blocks and allocate their global string labels.
-func xaBeX64ScanJtblTargets(blks any, i any, n any, valtbl any, bmap any, bjoinM any, acc any) any {
-	if (i >= n) {
+// Scan emitted blocks of `air-fn` for the blocks dense switch jump tables reference directly in .data (copy-free arms
+// and copy-free defaults of gapped tables only, so no alias is emitted unreferenced).
+func xaBeX64ScanJtblTargets(ord any, blks any, valtbl any, bmap any, bjoinM any, airFn any, ctx0 any, acc any) any {
+	if (ord == nil) {
 		return acc
 	} else {
-		blk := xaAirVBlkAt(blks, i)
+		blk := xaAirVBlkAt(blks, alHead(ord))
 		tm := xaAirBlkTerm(blk)
 		if ((!(tm == nil)) &&
 			alTruthy(func() any {
@@ -11954,31 +11961,45 @@ func xaBeX64ScanJtblTargets(blks any, i any, n any, valtbl any, bmap any, bjoinM
 			}())) {
 			jinfo := xaBeX64SwitchJtblInfo(xaAirTermArgs(tm), valtbl)
 			if (jinfo == nil) {
-				return xaBeX64ScanJtblTargets(blks, alWrap((i + 1)), n, valtbl, bmap, bjoinM, acc)
+				return xaBeX64ScanJtblTargets(alTail(ord), blks, valtbl, bmap, bjoinM, airFn, ctx0, acc)
 			} else {
-				acc1 := xaBeX64JtblCollectArms(nth(4, jinfo), bmap, bjoinM, acc)
+				ar := xaBeX64JtblCollectArms(nth(4, jinfo), bmap, bjoinM, airFn, ctx0, map[any]any{}, acc)
+				seen := alHead(ar)
+				acc1 := alTail(ar)
+				hasGap := (alLen(seen) < nth(3, jinfo))
 				dbref0 := nth(5, jinfo)
 				dbref := func() any { if (bjoinM == nil) { return dbref0 }; return xaBeX64ResolveBref(dbref0, bjoinM, 6) }()
 				dbid := alGet(bmap, xaAirVOpArg1(dbref))
-				acc2 := func() any { if ((dbid == nil) || alHas(acc1, dbid)) { return acc1 }; return alPut(acc1, dbid, true) }()
-				return xaBeX64ScanJtblTargets(blks, alWrap((i + 1)), n, valtbl, bmap, bjoinM, acc2)
+				acc2 := func() any {
+					if ((!alTruthy(hasGap)) ||
+						(dbid == nil) ||
+						alHas(acc1, dbid) ||
+						alTruthy(xaBeX64BrefHasCopiesP(dbref, airFn, ctx0))) {
+						return acc1
+					} else {
+						return alPut(acc1, dbid, true)
+					}
+				}()
+				return xaBeX64ScanJtblTargets(alTail(ord), blks, valtbl, bmap, bjoinM, airFn, ctx0, acc2)
 			}
 		} else {
-			return xaBeX64ScanJtblTargets(blks, alWrap((i + 1)), n, valtbl, bmap, bjoinM, acc)
+			return xaBeX64ScanJtblTargets(alTail(ord), blks, valtbl, bmap, bjoinM, airFn, ctx0, acc)
 		}
 	}
 }
 
-// Allocate global `xjta_b_*` entry alias labels for every block targeted by a dense jump-table switch.
-func xaBeX64AllocJtblBlkLbls(airFn any, bmap any, bjoinM any, cmod any) any {
+// Allocate global `xjta_b_*` entry alias labels for exactly the blocks a dense jump table references directly in .data.
+// `ctx0` is the emission context without its alias map, enough to compute edge copies.
+func xaBeX64AllocJtblBlkLbls(airFn any, emitOrd any, bmap any, bjoinM any, ctx0 any, cmod any) any {
 	blks := xaAirFnBlocks(airFn)
 	tset := xaBeX64ScanJtblTargets(
+		emitOrd,
 		blks,
-		0,
-		xaAirVNblks(blks),
 		xaAirFnValtbl(airFn),
 		bmap,
 		bjoinM,
+		airFn,
+		ctx0,
 		map[any]any{},
 	)
 	if (alLen(tset) == 0) {
@@ -12083,18 +12104,27 @@ func xaBeX64EmitSwitchJtbl(srcBid any, info any, nextBid any, airFn any, ctx any
 	defLbl := alGet(blkLblMap, defBid)
 	defJbl := func() any { if ((alLen(ctx) > 12) && (!(alAt(ctx, 12) == nil))) { return alGet(alAt(ctx, 12), defBid) }; return nil }()
 	defHasEc := xaBeX64BrefHasCopiesP(defBref, airFn, ctx)
-	directDefP := ((!alTruthy(defHasEc)) && (!(defJbl == nil)))
 	sg := func() any { if alEq(xaAirVOpTag(opScrut), alSym("var")) { return xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opScrut), locMap, vmap, fr)) }; return -1 }()
 	directRegP := ((mn == 0) && (!alTruthy(scrutValP)) && (sg >= 0) && (!(sg == 11)) && (!((sg & 7) == 4)))
 	dlR := func() any { if alTruthy(directRegP) { return alCons(nil, st) }; return xaBeX64NewLbl(".Lswdr_", st) }()
 	defEntry := alHead(dlR)
-	dtR := func() any { if alTruthy(directDefP) { return alCons(defJbl, alTail(dlR)) }; return xaBeX64NewDataLbl("xjtd_", alTail(dlR)) }()
-	defTarget := alHead(dtR)
-	pr := xaBeX64JtblPrepArms(srcBid, arms, map[any]any{}, nil, airFn, ctx, alTail(dtR))
+	pr := xaBeX64JtblPrepArms(srcBid, arms, map[any]any{}, nil, airFn, ctx, alTail(dlR))
 	kmap := nth(0, pr)
 	tramps := nth(1, pr)
 	st1 := nth(2, pr)
-	jlp := xaBeX64NewDataLbl("xjtbl_", st1)
+	hasGap := (alLen(kmap) < span)
+	directDefP := func() any { if alTruthy(hasGap) { return ((!alTruthy(defHasEc)) && (!(defJbl == nil))) }; return (!alTruthy(defHasEc)) }()
+	dtR := func() any {
+		if alTruthy(directDefP) {
+			return alCons(func() any { if alTruthy(hasGap) { return defJbl }; return defLbl }(), st1)
+		} else if alTruthy(hasGap) {
+			return xaBeX64NewDataLbl("xjtd_", st1)
+		} else {
+			return xaBeX64NewLbl(".Lswd_", st1)
+		}
+	}()
+	defTarget := alHead(dtR)
+	jlp := xaBeX64NewDataLbl("xjtbl_", alTail(dtR))
 	jtblLbl := alHead(jlp)
 	st2 := alTail(jlp)
 	cm1 := func() any {
@@ -21861,7 +21891,34 @@ func xaBeX64EmitFnBodySv(airLFn any, raRes any, locMap any, vmap any, fr any, fn
 	fscanFl := func() any { if (alLen(fr) > 26) { return alAt(fr, 26) }; return nil }()
 	hasSw := func() any { if (fscanFl == nil) { return alHead(xaBeX64FnHasJtblOrFpP(blks, 0, xaAirVNblks(blks), nil, nil)) }; return (!((fscanFl & 8) == 0)) }()
 	hasFpGet := func() any { if (fscanFl == nil) { return alTail(xaBeX64FnHasJtblOrFpP(blks, 0, xaAirVNblks(blks), nil, nil)) }; return (!((fscanFl & 4) == 0)) }()
-	jblRes := func() any { if alTruthy(hasSw) { return xaBeX64AllocJtblBlkLbls(airLFn, bmap, bjoinM, cmod1) }; return alCons(nil, cmod1) }()
+	jblRes := func() any {
+		if alTruthy(hasSw) {
+			return xaBeX64AllocJtblBlkLbls(
+				airLFn,
+				emitOrd,
+				bmap,
+				bjoinM,
+				[]any{
+					fnLblMap,
+					dataMap,
+					locMap,
+					vmap,
+					fr,
+					raRes,
+					blkLblMap,
+					bmap,
+					useCntM,
+					bjoinM,
+					nil,
+					nil,
+					nil,
+				},
+				cmod1,
+			)
+		} else {
+			return alCons(nil, cmod1)
+		}
+	}()
 	jtblBlkM := alHead(jblRes)
 	cmod2 := alTail(jblRes)
 	layout := xaAirOptLoopLayout(emitOrd, blks, bmap, nil, nil)

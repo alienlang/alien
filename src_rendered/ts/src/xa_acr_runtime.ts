@@ -62,6 +62,10 @@ export function xaAcrRtDataIr(): unknown {
         quadData(2000n),
         label("acr_stack_bytes"),
         quadData(262144n),
+        label("acr_max_frame"),
+        quadData(0n),
+        label("acr_guard_bytes"),
+        quadData(36864n),
         label("acr_max_live"),
         quadData(100000n),
         label("acr_max_mbox"),
@@ -115,6 +119,8 @@ export function xaAcrRtDataLabels(): unknown {
     "acr_nworkers",
     "acr_slice_budget",
     "acr_stack_bytes",
+    "acr_max_frame",
+    "acr_guard_bytes",
     "acr_max_live",
     "acr_max_mbox",
     "acr_workers_ptr",
@@ -2453,9 +2459,23 @@ function xaAcrRtSchedRoutines(): unknown {
               ]
             ],
             [
+              sym("mframe"),
+              sym("i64"),
+              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_max_frame"]], 0n]
+            ],
+            [
+              sym("guard_bytes"),
+              sym("i64"),
+              [sym("+"), 266240n, [sym("and"), [sym("+"), sym("mframe"), 4095n], -4096n]]
+            ],
+            [
               sym("stk_bytes"),
               sym("i64"),
-              [sym("and"), [sym("+"), [sym("*"), sym("stk_kb"), 1024n], 4095n], -4096n]
+              [
+                sym("+"),
+                [sym("and"), [sym("+"), [sym("*"), sym("stk_kb"), 1024n], 4095n], -4096n],
+                sym("guard_bytes")
+              ]
             ],
             [
               sym("max_live"),
@@ -2563,6 +2583,13 @@ function xaAcrRtSchedRoutines(): unknown {
             [sym("i64->ptr"), [sym("sym-addr"), "acr_stack_bytes"]],
             0n,
             sym("stk_bytes")
+          ],
+          [
+            sym("store-rel"),
+            sym("i64"),
+            [sym("i64->ptr"), [sym("sym-addr"), "acr_guard_bytes"]],
+            0n,
+            sym("guard_bytes")
           ],
           [
             sym("store-rel"),
@@ -3786,7 +3813,11 @@ function xaAcrRtAbiRoutines(): unknown {
                     sym("i64"),
                     [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_stack_bytes"]], 0n]
                   ],
-                  [sym("guard_off"), sym("i64"), [sym("if"), [sym(">="), sym("stk_bytes"), 131072n], 32768n, 12288n]],
+                  [
+                    sym("guard_off"),
+                    sym("i64"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_guard_bytes"]], 0n]
+                  ],
                   [sym("stk"), sym("i64"), 0n],
                   [sym("tc"), sym("i64"), 0n],
                   [sym("ns0"), sym("i64"), 0n],

@@ -226,7 +226,11 @@ def xa_acr_par_helper_routines():
                                         sym("i64"),
                                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_stack_bytes"]], 0]
                                     ],
-                                    [sym("guard_off"), sym("i64"), [sym("if"), [sym(">="), sym("stk_bytes"), 131072], 32768, 12288]],
+                                    [
+                                        sym("guard_off"),
+                                        sym("i64"),
+                                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_guard_bytes"]], 0]
+                                    ],
                                     [sym("stk"), sym("i64"), 0],
                                     [sym("tc"), sym("i64"), 0],
                                     [sym("ns0"), sym("i64"), 0],

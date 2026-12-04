@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 63 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 66 fns, 0 structs | 3 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1048,7 +1048,7 @@ def xa_acr_cfg_step_jtbl(op, ins, jst):
         r = nth(1, ins)
         lbl = nth(2, ins)
         if al_truthy(xa_acr_p_starts_with_p(lbl, "xjtbl_")):
-            return cons(sym("lea"), r)
+            return [sym("lea"), r, lbl]
         else:
             return None
     elif al_num_eq(op, 44):
@@ -1056,9 +1056,9 @@ def xa_acr_cfg_step_jtbl(op, ins, jst):
         base = nth(2, ins)
         if (pairp(jst) and
             al_eq(head(jst), sym("lea")) and
-            al_num_eq(tail(jst), dst) and
-            al_num_eq(tail(jst), base)):
-            return cons(sym("loaded"), dst)
+            al_num_eq(nth(1, jst), dst) and
+            al_num_eq(nth(1, jst), base)):
+            return [sym("loaded"), dst, nth(2, jst)]
         else:
             return None
     elif al_num_eq(op, 2):
@@ -1067,7 +1067,7 @@ def xa_acr_cfg_step_jtbl(op, ins, jst):
         if (pairp(jst) and
             al_eq(head(jst), sym("loaded")) and
             al_num_eq(base, 5) and
-            (not al_num_eq(tail(jst), dst))):
+            (not al_num_eq(nth(1, jst), dst))):
             return jst
         else:
             return None
@@ -1131,8 +1131,8 @@ def xa_acr_cfg_split(xs, bid, icnt, jst, lbls_rev, lbl_map, raw_acc):
             return xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
         elif al_num_eq(op, 60):
             r = nth(1, ins)
-            is_jtbl = (pairp(jst) and al_bool(al_num_eq(tail(jst), r)))
-            blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, (sym("jtbl") if al_truthy(is_jtbl) else sym("jmp-r")), r, None, lbls_rev)
+            is_jtbl = (pairp(jst) and (al_eq(head(jst), sym("loaded")) and al_bool(al_num_eq(nth(1, jst), r))))
+            blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, (sym("jtbl") if al_truthy(is_jtbl) else sym("jmp-r")), (nth(2, jst) if al_truthy(is_jtbl) else r), None, lbls_rev)
             return xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
         else:
             return xa_acr_cfg_split(rest, bid, al_wrap((icnt + 1)), xa_acr_cfg_step_jtbl(op, ins, jst), lbls_rev, lbl_map, raw_acc)
@@ -1185,9 +1185,39 @@ def xa_acr_cfg_add_succ(dst, succs):
     else:
         return cons(dst, succs)
 
+# Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each xjtbl_* label
+# to its list of target label strings for exact post-RA x86-64 jump-table CFG verification.
+def xa_acr_extract_jtbls(cur, stop_tail, tgts, acc):
+    if ((cur is None) or al_eq(cur, stop_tail)):
+        return acc
+    else:
+        it = head(cur)
+        op = (head(it) if (pairp(it) and numberp(head(it))) else -1)
+        if (al_num_eq(op, 47) and pairp(tail(it)) and stringp(nth(1, it))):
+            return xa_acr_extract_jtbls(tail(cur), stop_tail, cons(nth(1, it), tgts), acc)
+        elif (al_num_eq(op, 0) and
+            pairp(tail(it)) and
+            stringp(nth(1, it)) and
+            al_truthy(xa_acr_p_starts_with_p(nth(1, it), "xjtbl_"))):
+            return xa_acr_extract_jtbls(tail(cur), stop_tail, None, xa_sb_put(nth(1, it), tgts, acc))
+        else:
+            return xa_acr_extract_jtbls(tail(cur), stop_tail, None, acc)
+
+# Resolve one jump table's target label list against lbl-map into deduplicated block IDs, failing closed on missing targets.
+# local
+def xa_acr_cfg_resolve_jtbl_tgts(tgts, lbl_map, fn_name, tlbl, acc):
+    if (tgts is None):
+        return reverse(acc)
+    else:
+        hit = xa_sb_get(head(tgts), lbl_map)
+        if (hit is None):
+            raise RuntimeError(xa_cat4("acr-cfg: jump table ", tlbl, " references unknown label in ", fn_name))
+        else:
+            return xa_acr_cfg_resolve_jtbl_tgts(tail(tgts), lbl_map, fn_name, tlbl, xa_acr_cfg_add_succ(tail(hit), acc))
+
 # Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
 # local
-def xa_acr_cfg_resolve(raw_vec, i, nb, lbl_map, fn_name, ic_acc, sc_acc, ex_acc):
+def xa_acr_cfg_resolve(raw_vec, i, nb, lbl_map, jtbl_map, fn_name, ic_acc, sc_acc, ex_acc):
     if (i >= nb):
         return [
             xa_air_list_to_vec(reverse(ic_acc)),
@@ -1207,17 +1237,27 @@ def xa_acr_cfg_resolve(raw_vec, i, nb, lbl_map, fn_name, ic_acc, sc_acc, ex_acc)
             lambda hit:
                 (cons(xa_acr_cfg_add_succ(tail(hit), s0), None) if (not (hit is None)) else (cons(s0, None) if al_truthy(xa_acr_cfg_known_trap_p(targ)) else cons(s0, targ)))
         )(xa_sb_get(targ, lbl_map)) if (al_eq(tkind, sym("jmp")) or al_eq(tkind, sym("jcc"))) else ((
-            lambda loc:
-                (
+            lambda jhit:
+                ((
                     lambda tgts:
                         (
-                            raise_err(("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " + fn_name))
+                            raise_err(("acr-cfg: empty jump table " + (str(targ) + (" in " + fn_name))))
                             if (tgts is None)
                             else cons(tgts, None)
                         )
-                )((loc if (not (loc is None)) else xa_acr_cfg_all_jtbl_targets(raw_vec, 0, nb, None)))
-        )(xa_acr_cfg_scan_local_jtbl(raw_vec, next_bid, nb, None)) if al_eq(tkind, sym("jtbl")) else (cons(None, ("jmp-r:" + str(targ))) if al_eq(tkind, sym("jmp-r")) else cons(s0, None)))))
-        return xa_acr_cfg_resolve(raw_vec, al_wrap((i + 1)), nb, lbl_map, fn_name, cons(icnt, ic_acc), cons(head(res), sc_acc), cons(tail(res), ex_acc))
+                )(xa_acr_cfg_resolve_jtbl_tgts(tail(jhit), lbl_map, fn_name, str(targ), None)) if (not (jhit is None)) else (raise_err(xa_cat4("acr-cfg: jump table ", str(targ), " missing from .data metadata in ", fn_name)) if (not (jtbl_map is None)) else (
+                    lambda loc:
+                        (
+                            lambda tgts:
+                                (
+                                    raise_err(("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " + fn_name))
+                                    if (tgts is None)
+                                    else cons(tgts, None)
+                                )
+                        )((loc if (not (loc is None)) else xa_acr_cfg_all_jtbl_targets(raw_vec, 0, nb, None)))
+                )(xa_acr_cfg_scan_local_jtbl(raw_vec, next_bid, nb, None))))
+        )((None if (jtbl_map is None) else xa_sb_get(targ, jtbl_map))) if al_eq(tkind, sym("jtbl")) else (cons(None, ("jmp-r:" + str(targ))) if al_eq(tkind, sym("jmp-r")) else cons(s0, None)))))
+        return xa_acr_cfg_resolve(raw_vec, al_wrap((i + 1)), nb, lbl_map, jtbl_map, fn_name, cons(icnt, ic_acc), cons(head(res), sc_acc), cons(tail(res), ex_acc))
 
 # Mark every target in succs as having at least one incoming CFG edge.
 # local
@@ -1341,9 +1381,9 @@ def xa_acr_cfg_longest_path(rtopo, icnt_v, succs_v, dp, best):
         nbest = (du if (du > best) else best)
         return xa_acr_cfg_longest_path(tail(rtopo), icnt_v, succs_v, xa_sb_put(u, du, dp), nbest)
 
-# Verify post-RA x86-64 machine CFG of one user function: reject any poll-free cycle or unpolled
-# external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
-def xa_acr_verify_post_ra_cfg(fn_name, ir_list):
+# Verify post-RA x86-64 machine CFG of one user function with optional exact .data jump-table map: reject any
+# poll-free cycle or unpolled external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
+def xa_acr_verify_post_ra_cfg_opts(fn_name, ir_list, jtbl_map):
     insts = xa_norm_insts(ir_list)
     if (insts is None):
         raise RuntimeError(("acr-cfg: empty IR for " + fn_name))
@@ -1356,7 +1396,7 @@ def xa_acr_verify_post_ra_cfg(fn_name, ir_list):
         if (nb <= 0):
             raise RuntimeError(("acr-cfg: no machine blocks for " + fn_name))
         else:
-            rr = xa_acr_cfg_resolve(raw_vec, 0, nb, lbl_map, fn_name, None, None, None)
+            rr = xa_acr_cfg_resolve(raw_vec, 0, nb, lbl_map, jtbl_map, fn_name, None, None, None)
             icnt_v = nth(0, rr)
             succs_v = nth(1, rr)
             ext_v = nth(2, rr)
@@ -1370,6 +1410,10 @@ def xa_acr_verify_post_ra_cfg(fn_name, ir_list):
                 raise RuntimeError(xa_cat4("acr-cfg: straight-line non-poll bound exceeded in ", fn_name, " max=", str(mx)))
             else:
                 return cons(True, mx)
+
+# Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
+def xa_acr_verify_post_ra_cfg(fn_name, ir_list):
+    return xa_acr_verify_post_ra_cfg_opts(fn_name, ir_list, None)
 
 # Register the 7 __acr_b_* actor closure labels in fn-lbl-map for backend compile-fn selftests.
 # local
@@ -1463,13 +1507,15 @@ def xa_acr_st_compile_and_verify(fns, fn_lbl_map, data_map, cmod, cnt, max_np):
     else:
         fn = head(fns)
         fname = xa_air_fn_name(fn)
+        old_data = xa_cmod_xcmdata(cmod)
         cr = xa_be_x64_compile_fn(fn, fn_lbl_map, data_map, cmod, None)
         if al_truthy(xa_air_err_p(cr)):
             raise RuntimeError(xa_cat4("acr-pass-selftest: x64 compile failed for ", fname, ": ", tail(cr)))
         else:
             ir = nth(0, tail(cr))
             ncmod = nth(1, tail(cr))
-            vr = xa_acr_verify_post_ra_cfg(fname, ir)
+            jtbl_map = xa_acr_extract_jtbls(xa_cmod_xcmdata(ncmod), old_data, None, {})
+            vr = xa_acr_verify_post_ra_cfg_opts(fname, ir, jtbl_map)
             if ((head(vr) is None) or (tail(vr) <= 0)):
                 raise RuntimeError(("acr-pass-selftest: bad CFG verifier result for " + fname))
             else:

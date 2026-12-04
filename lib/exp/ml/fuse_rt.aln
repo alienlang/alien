@@ -965,7 +965,7 @@
                    (em (emit-op st line)))
               (cons 'ok em)))))))
 
-  ;; Lowers concat inputs into zero-padded COPY_STRIDED partials combined with add/max.
+  ;; Copies disjoint concat regions and selects between them without rounding their values.
   (def- lower-concat-loop ((in-nodes (list gr/MlNode))
                            (refs (list str))
                            (ax i64)
@@ -973,25 +973,29 @@
                            (inner i64)
                            (out-numel i64)
                            (out-strides (list i64))
-                           (comb-op str)
                            (acc-ref any)
                            (st ExecState)) -> (pair str ExecState)
     (if (null in-nodes)
       (cons acc-ref st)
       (let* ((cur-nd (car in-nodes))
-             (cur-ref (car refs))
              (in-sh (gr/mlnode-shape cur-nd))
-             (in-st (sh/shape-contiguous-strides in-sh))
+             (in-n (sh/shape-numel in-sh))
              (ax-len (list-nth-i64 in-sh ax))
-             (out-off (fx* cum-ax inner))
-             (line (fmt-copy-strided cur-ref 0 in-sh in-st out-numel out-off out-strides))
-             (em1 (emit-op st line))
-             (part-ref (car em1))
-             (st1 (cdr em1)))
-        (if (null acc-ref)
-          (lower-concat-loop (cdr in-nodes) (cdr refs) ax (fx+ cum-ax ax-len) inner out-numel out-strides comb-op part-ref st1)
-          (let* ((em2 (emit-op st1 (cat "EW_BINARY " comb-op " " acc-ref " " part-ref))))
-            (lower-concat-loop (cdr in-nodes) (cdr refs) ax (fx+ cum-ax ax-len) inner out-numel out-strides comb-op (car em2) (cdr em2)))))))
+             (next-nodes (cdr in-nodes))
+             (combined
+               ;; Keep one empty copy only when every input is empty, to supply an output ref.
+               (if (and (fx= in-n 0) (or acc-ref next-nodes))
+                 (cons acc-ref st)
+                 (let* ((in-st (sh/shape-contiguous-strides in-sh))
+                        (out-off (if (fx= in-n 0) 0 (fx* cum-ax inner)))
+                        (part (emit-op st (fmt-copy-strided (car refs) 0 in-sh in-st out-numel out-off out-strides))))
+                   (if (null acc-ref)
+                     part
+                     (let* ((ones (emit-op (cdr part) (cat "FILL bool " (str in-n) " 1")))
+                            (mask (emit-op (cdr ones) (fmt-copy-strided (car ones) 0 in-sh in-st out-numel out-off out-strides))))
+                       (emit-op (cdr mask) (cat "EW_TERNARY where " (car mask) " " (car part) " " acc-ref))))))))
+        (lower-concat-loop next-nodes (cdr refs) ax (fx+ cum-ax ax-len) inner out-numel out-strides
+                           (car combined) (cdr combined)))))
 
   ;; Looks up input MlNodes and their current batch refs for an 'rt-op node.
   (def- lookup-in-nodes-refs ((in-idxs (list i64))
@@ -1127,9 +1131,8 @@
                       (if (not (eq (car rr) 'ok))
                         (cons 'err (cons (cat "ml-exec-compiled!: concat shape error: " (cdr rr)) st))
                         (let* ((inner (car (cdr (cdr (cdr (cdr (cdr rr)))))))
-                               (out-st (sh/shape-contiguous-strides shape))
-                               (comb-op (if (eq dt 'bool) "max" "add")))
-                          (cons 'ok (lower-concat-loop ins in-refs ax 0 inner numel out-st comb-op nil st))))))
+                               (out-st (sh/shape-contiguous-strides shape)))
+                          (cons 'ok (lower-concat-loop ins in-refs ax 0 inner numel out-st nil st))))))
                    ((eq op 'tril-mask)
                     (let* ((rf-ninf (format-wire-scalar dt (num/f64-ninf)))
                            (rf-zero (format-wire-scalar dt 0.0)))

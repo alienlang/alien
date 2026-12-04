@@ -350,6 +350,31 @@
             (err "json: trailing characters after top-level value")
             (ok (car p)))))))
 
+  ;; Checks that all object keys are UTF-8 strings before sorting or serializing them.
+  (def- json-key-list-p ((keys (list any))) -> bool
+    (if (null keys)
+      t
+      (let ((k (car keys)))
+        (and (stringp k) (utf8-valid-loop k 0 (len k)) (json-key-list-p (cdr keys))))))
+
+  ;; Verifies the suffix after the JSON object consists only of ASCII space padding.
+  (def- header-padding-p ((raw str) (pos i64) (n i64)) -> bool
+    (or (fx= pos n)
+        (and (fx= (byte raw pos) 32) (header-padding-p raw (fx+ pos 1) n))))
+
+  ;; Parses the header with in-parser UTF-8 validation and rejects non-space padding.
+  (def- parse-safetensors-header ((raw str)) -> (pair sym any)
+    (let ((n (len raw)))
+      (if (or (fx< n 2) (not (fx= (byte raw 0) 123)))
+        (err "safetensors: header must start with '{'")
+        (let ((r (json-parse-object raw 0 n 0)))
+          (if (not (ok-p r))
+            r
+            (let ((value-end (cdr r)))
+              (if (header-padding-p raw (cdr value-end) n)
+                (ok (car value-end))
+                (err "safetensors: header may only be padded with spaces"))))))))
+
   ;; ---------------------------------------------------------------------------
   ;; JSON serialization helpers
   ;; ---------------------------------------------------------------------------
@@ -398,9 +423,10 @@
       (let* ((k (car keys))
              (v (map-get m k)))
         (cond
-          ((not (stringp v)) (err (cat "safetensors-encode: metadata value must be string for key " k)))
-          ((not (and (utf8-valid-loop k 0 (len k)) (utf8-valid-loop v 0 (len v))))
-           (err "safetensors-encode: metadata key or value is not UTF-8"))
+          ((not (stringp v))
+           (err (cat "safetensors-encode: metadata value must be string for key " k)))
+          ((not (utf8-valid-loop v 0 (len v)))
+           (err (cat "safetensors-encode: metadata value must be UTF-8 for key " k)))
           (t
            (let ((entry (cat (if first "" ",") (cat (json-quote k) (cat ":" (json-quote v))))))
              (json-str-map-loop (cdr keys) m nil (cons entry acc))))))))
@@ -488,6 +514,26 @@
   ;; safetensors-encode
   ;; ---------------------------------------------------------------------------
 
+  ;; Looks for runtime storage in a lazy DAG; materialized host tensors terminate the walk.
+  (def- runtime-dependency-p ((todo (list ten/Tensor)) (seen (map (pair i64 i64) bool))) -> bool
+    (if (null todo)
+      nil
+      (let* ((x (car todo))
+             (rest (cdr todo)))
+        (cond
+          ((ten/tensor-is-rt-p x) t)
+          ((ten/tensor-is-pure-p x) (runtime-dependency-p rest seen))
+          (t
+           (let* ((id (ten/tensor-id x))
+                  (node (ten/tensor-node x)))
+             (cond
+               ((or (has seen id) (not (pairp node))) (runtime-dependency-p rest seen))
+               ((eq (car node) 'op)
+                (runtime-dependency-p (append (car (cdr (cdr node))) rest) (put seen id t)))
+               ((eq (car node) 'tag-leaf)
+                (runtime-dependency-p (cons (cadr node) rest) (put seen id t)))
+               (t (runtime-dependency-p rest seen)))))))))
+
   ;; Encodes sorted tensor entries into JSON header fragments and binary payload chunks.
   (def- encode-tensors-loop ((keys (list str))
                              (tmap (map str any))
@@ -502,12 +548,12 @@
         (cond
           ((equal k "__metadata__")
            (err "safetensors-encode: tensor name cannot be __metadata__"))
-          ((not (utf8-valid-loop k 0 (len k)))
-           (err "safetensors-encode: tensor name is not UTF-8"))
           ((not (ten/tensor-p tval))
            (err (cat "safetensors-encode: value is not a Tensor for key " k)))
+          ((and (not (ten/tensor-is-pure-p tval)) (runtime-dependency-p (list tval) (map)))
+           (err (cat "safetensors-encode: evaluate and download runtime-backed tensor before encoding key " k)))
           ((fx> (ten/tensor-rank tval) (max-tensor-rank))
-           (err "safetensors-encode: tensor rank exceeds 8"))
+           (err (cat "safetensors-encode: tensor rank exceeds 8 for key " k)))
           (t
            (let* ((dt (ten/tensor-dtype tval))
                   (dstr (dtype-sym->str dt)))
@@ -534,35 +580,44 @@
       (let ((chunk (if first (car xs) (cat "," (car xs)))))
         (join-comma-loop (cdr xs) nil (cons chunk acc)))))
 
+  ;; Validates optional metadata before sorting keys and writing its JSON object.
+  (def- encode-metadata ((metadata any)) -> (pair sym any)
+    (cond
+      ((null metadata) (ok nil))
+      ((not (mapp metadata)) (err "safetensors-encode: metadata-map must be a map or nil"))
+      ((fx= (map-len metadata) 0) (ok nil))
+      (t
+       (let ((keys (map-keys metadata)))
+         (if (json-key-list-p keys)
+           (json-str-map-loop (s/sort-strings keys) metadata t nil)
+           (err "safetensors-encode: metadata keys must be UTF-8 strings"))))))
+
   ;; Encodes tensor-map and metadata-map into a canonical .safetensors byte string.
   (def safetensors-encode ((tensor-map any) (metadata-map any)) -> (pair sym any)
     (if (not (mapp tensor-map))
       (err "safetensors-encode: tensor-map must be a map")
-      (let* ((meta-res (cond
-                         ((null metadata-map) (ok nil))
-                         ((not (mapp metadata-map))
-                          (err "safetensors-encode: metadata-map must be a map or nil"))
-                         ((fx= (map-len metadata-map) 0) (ok nil))
-                         (t
-                          (let ((mkeys (s/sort-strings (map-keys metadata-map))))
-                            (json-str-map-loop mkeys metadata-map t nil))))))
-        (if (not (ok-p meta-res))
-          meta-res
-          (let* ((tkeys (s/sort-strings (map-keys tensor-map)))
-                 (enc-res (encode-tensors-loop tkeys tensor-map 0 nil nil)))
-            (if (not (ok-p enc-res))
-              enc-res
-              (let* ((hdr-entries (car (cdr enc-res)))
-                     (bin-chunks (cdr (cdr enc-res)))
-                     (meta-json (cdr meta-res))
-                     (all-entries (if (null meta-json)
-                                    hdr-entries
-                                    (cons (cat "\"__metadata__\":" meta-json) hdr-entries)))
-                     (hdr-str (cat "{" (cat (join-comma-loop all-entries t nil) "}")))
-                     (hlen (len hdr-str)))
-                (if (fx> hlen (max-header-bytes))
-                  (err "safetensors-encode: header exceeds 64 MiB limit")
-                  (ok (bytes-concat (cons (pack-u64-len-le hlen) (cons hdr-str bin-chunks))))))))))))
+      (let ((tkeys (map-keys tensor-map)))
+        (if (not (json-key-list-p tkeys))
+          (err "safetensors-encode: tensor keys must be UTF-8 strings")
+          (let ((meta-res (encode-metadata metadata-map)))
+            (if (not (ok-p meta-res))
+              meta-res
+              (let ((enc-res (encode-tensors-loop (s/sort-strings tkeys) tensor-map 0 nil nil)))
+                (if (not (ok-p enc-res))
+                  enc-res
+                  (let* ((hdr-entries (car (cdr enc-res)))
+                         (bin-chunks (cdr (cdr enc-res)))
+                         (meta-json (cdr meta-res))
+                         (all-entries (if (null meta-json)
+                                        hdr-entries
+                                        (cons (cat "\"__metadata__\":" meta-json) hdr-entries)))
+                         (hdr-str (cat "{" (cat (join-comma-loop all-entries t nil) "}")))
+                         (padding (fxand (fx- 0 (len hdr-str)) 7))
+                         (hlen (fx+ (len hdr-str) padding)))
+                    (if (fx> hlen (max-header-bytes))
+                      (err "safetensors-encode: header exceeds 64 MiB limit")
+                      (ok (bytes-concat (cons (pack-u64-len-le hlen)
+                                              (cons hdr-str (cons (sub "       " 0 padding) bin-chunks)))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; safetensors-decode validation and unpacking
@@ -589,7 +644,8 @@
        (let ((d (car xs)))
          (cond
            ((not (exact-int-p d)) (err "safetensors: shape dim must be integer"))
-           ((fx< d 0) (err "safetensors: negative shape dimension"))
+           ((< d 0) (err "safetensors: negative shape dimension"))
+           ((> d 1125899906842623) (err "safetensors: shape dimension exceeds limit"))
            ((fx= d 0) (validate-shape-loop (cdr xs) (fx+ rank 1) pos-prod t))
            ((fx> pos-prod (fx/ 1125899906842623 d)) (err "safetensors: shape product overflow"))
            (t (validate-shape-loop (cdr xs) (fx+ rank 1) (fx* pos-prod d) has-zero)))))))
@@ -626,9 +682,9 @@
                            (let ((s0 (car offs))
                                  (e0 (car (cdr offs))))
                              (cond
-                               ((or (not (numberp s0)) (f64p s0) (not (numberp e0)) (f64p e0))
+                               ((or (not (exact-int-p s0)) (not (exact-int-p e0)))
                                 (err (cat "safetensors: data_offsets must be integers for " name)))
-                               ((or (fx< s0 0) (fx< e0 s0) (fx> e0 data-len))
+                               ((or (< s0 0) (< e0 s0) (> e0 data-len))
                                 (err (cat "safetensors: data_offsets out of bounds for " name)))
                                ((not (fx= (fx- e0 s0) expected-bytes))
                                 (err (cat "safetensors: byte span mismatch for " name)))
@@ -660,21 +716,27 @@
       (cons a b)
       (split-list (cdr xs) b (cons (car xs) a))))
 
-  ;; Merges two sorted interval lists in ascending (start, end) order.
-  (def- merge-intervals ((a (list any)) (b (list any))) -> (list any)
+  ;; Restores the accumulated merge prefix in order without copying the unconsumed tail.
+  (def- reverse-onto ((acc (list any)) (tail (list any))) -> (list any)
+    (if (null acc)
+      tail
+      (reverse-onto (cdr acc) (cons (car acc) tail))))
+
+  ;; Merges sorted intervals by (start, end) in constant stack space.
+  (def- merge-intervals ((a (list any)) (b (list any)) (acc (list any))) -> (list any)
     (cond
-      ((null a) b)
-      ((null b) a)
+      ((null a) (reverse-onto acc b))
+      ((null b) (reverse-onto acc a))
       ((interval-le-p (car a) (car b))
-       (cons (car a) (merge-intervals (cdr a) b)))
-      (t (cons (car b) (merge-intervals a (cdr b))))))
+       (merge-intervals (cdr a) b (cons (car a) acc)))
+      (t (merge-intervals a (cdr b) (cons (car b) acc)))))
 
   ;; Sorts tensor interval descriptors by (start, end) ascending via merge sort.
   (def- sort-intervals ((xs (list any))) -> (list any)
     (if (or (null xs) (null (cdr xs)))
       xs
       (let ((halves (split-list xs nil nil)))
-        (merge-intervals (sort-intervals (car halves)) (sort-intervals (cdr halves))))))
+        (merge-intervals (sort-intervals (car halves)) (sort-intervals (cdr halves)) nil))))
 
   ;; Verifies sorted intervals have zero overlaps, zero gaps, and exact coverage [0, data-len].
   (def- check-intervals-loop ((xs (list any)) (cursor i64) (data-len i64)) -> (pair sym any)
@@ -837,7 +899,7 @@
                       (data-start (fx+ 8 hlen))
                       (data-len (fx- total-len data-start))
                       (hdr-str (sub raw-bytes 8 (fx+ 8 hlen)))
-                      (jres (json-parse-strict hdr-str)))
+                      (jres (parse-safetensors-header hdr-str)))
                  (if (not (ok-p jres))
                    jres
                    (let ((hdr (cdr jres)))

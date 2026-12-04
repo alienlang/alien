@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 722 fns, 0 structs | 94 effectful]
+# [Alien pure view (python) | 726 fns, 0 structs | 94 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -9495,14 +9495,60 @@ def xa_air_lower_src_l_text(src):
     else:
         return tail(r)
 
-# Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --air).
+# Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
+# jump table as `(jtbl-lbl tgt1 tgt2 ...)` with deduplicated target labels in emission order.
+def xa_dump_air_mir_extract_jtbls(cur, stop_tail, tgts, tseen, acc):
+    if ((cur is None) or al_eq(cur, stop_tail)):
+        return acc
+    else:
+        it = head(cur)
+        op = (head(it) if (pairp(it) and numberp(head(it))) else -1)
+        if (al_num_eq(op, 47) and pairp(tail(it)) and stringp(nth(1, it))):
+            tgt = nth(1, it)
+            if (tgt in tseen):
+                return xa_dump_air_mir_extract_jtbls(tail(cur), stop_tail, tgts, tseen, acc)
+            else:
+                return xa_dump_air_mir_extract_jtbls(tail(cur), stop_tail, cons(tgt, tgts), map_put(tseen, tgt, True), acc)
+        elif (al_num_eq(op, 0) and
+            pairp(tail(it)) and
+            stringp(nth(1, it)) and
+            al_truthy((lambda s: (al_bool((al_len(s) >= 6)) and al_equal(al_sub(s, 0, 6), "xjtbl_")))(nth(1, it)))):
+            return xa_dump_air_mir_extract_jtbls(tail(cur), stop_tail, None, {}, cons(cons(nth(1, it), tgts), acc))
+        else:
+            return xa_dump_air_mir_extract_jtbls(tail(cur), stop_tail, None, {}, acc)
+
+# Serialize a list of escaped string labels as space-separated S-expression elements, closing with `)`.
+def xa_dump_air_mir_jtbl_strs(xs, acc):
+    if (xs is None):
+        return xa_join_rev(cons(")", acc))
+    else:
+        return xa_dump_air_mir_jtbl_strs(tail(xs), cons(xa_ir_sexp_esc(head(xs)), cons(" ", acc)))
+
+# Serialize extracted jump-table entries `((jtbl-lbl tgt ...) ...)` for one MIR function entry.
+def xa_dump_air_mir_jtbls_sexp_loop(jtbls, acc):
+    if (jtbls is None):
+        return xa_join_rev(cons(")", acc))
+    else:
+        jt = head(jtbls)
+        item = xa_cat3("(", xa_ir_sexp_esc(head(jt)), xa_dump_air_mir_jtbl_strs(tail(jt), None))
+        return xa_dump_air_mir_jtbls_sexp_loop(tail(jtbls), cons(item, (acc if (tail(acc) is None) else cons(" ", acc))))
+
+# Serialize a function's emitted jump-table target lists (`nil` when none) for `(xa-air-mir-dump ...)`.
+def xa_dump_air_mir_jtbls_sexp(jtbls):
+    if (jtbls is None):
+        return "nil"
+    else:
+        return xa_dump_air_mir_jtbls_sexp_loop(jtbls, ["("])
+
+# Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify).
 # Format:
-#   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts>) ...))
+#   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
 def xa_dump_air_mir_fns_loop(funcs, fn_lbl_map, data_map, cmod, acc):
     if (funcs is None):
         return xa_join_rev(cons(")", acc))
     else:
         afn = head(funcs)
+        old_data = xa_cmod_xcmdata(cmod)
         res = xa_be_x64_compile_fn_opts(afn, fn_lbl_map, data_map, cmod, None, True)
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
@@ -9517,12 +9563,13 @@ def xa_dump_air_mir_fns_loop(funcs, fn_lbl_map, data_map, cmod, acc):
             opt = xa_peephole_for_mod(ir_list, new_cmod)
             ninsts = xa_norm_insts(opt)
             flbl = xa_be_x64_fn_lbl(xa_air_fn_name(afn), fn_lbl_map)
+            jtbls = xa_dump_air_mir_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, {}, None)
             entry = xa_cat5(
                 xa_cat5("(", xa_ir_sexp_esc(flbl), " ", str(n_gc_slots), " "),
                 str(tot_bytes),
                 (" t\n" if al_truthy(noguard_p) else " nil\n"),
                 xa_ir_sexp_list(ninsts),
-                ")\n"
+                xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jtbls), ")\n")
             )
             return xa_dump_air_mir_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, cons(entry, acc))
 

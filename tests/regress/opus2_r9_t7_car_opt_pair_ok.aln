@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Unnarrowed car/cdr/cadr/cddr on nullable pairs and nullable lists preserve element types wrapped with nil
+;; instead of degrading to any; narrowed pairs keep their non-nullable element types.
+
+;; Polymorphic helper producing an explicit nullable wrapper around any type.
+(def (wrap-opt a) ((x a)) -> (? a) x)
+
+;; Unnarrowed car of a nullable pair yields a nullable element.
+(def- opt-car-pair ((p (? (pair i64 str)))) -> (? i64) (car p))
+
+;; Unnarrowed cdr of a nullable pair yields a nullable tail.
+(def- opt-cdr-pair ((p (? (pair i64 str)))) -> (? str) (cdr p))
+
+;; Unnarrowed cadr of a nullable nested pair yields a nullable second element.
+(def- opt-cadr-pair ((p (? (pair i64 (pair str i64))))) -> (? str) (cadr p))
+
+;; Unnarrowed cddr of a nullable nested pair yields a nullable second tail.
+(def- opt-cddr-pair ((p (? (pair i64 (pair str i64))))) -> (? i64) (cddr p))
+
+;; Unnarrowed cadr of a nullable pair ending in a list yields a nullable element.
+(def- opt-cadr-list ((p (? (pair i64 (list str))))) -> (? str) (cadr p))
+
+;; Unnarrowed cddr of a nullable pair ending in a list yields that list type.
+(def- opt-cddr-list ((p (? (pair i64 (list str))))) -> (list str) (cddr p))
+
+;; Unnarrowed car of a polymorphic nullable list yields a nullable element.
+(def- opt-car-wlist ((xs (list i64))) -> (? i64) (car (wrap-opt xs)))
+
+;; Unnarrowed cdr of a polymorphic nullable list preserves the list type.
+(def- opt-cdr-wlist ((xs (list i64))) -> (list i64) (cdr (wrap-opt xs)))
+
+;; Unnarrowed cadr of a polymorphic nullable list yields a nullable element.
+(def- opt-cadr-wlist ((xs (list i64))) -> (? i64) (cadr (wrap-opt xs)))
+
+;; Unnarrowed cddr of a polymorphic nullable list preserves the list type.
+(def- opt-cddr-wlist ((xs (list i64))) -> (list i64) (cddr (wrap-opt xs)))
+
+;; Narrowed pair still yields its non-nullable element type.
+(def- narrow-car ((p (? (pair i64 i64)))) -> i64 (if (pairp p) (car p) 0))
+
+;; cadr of a 1-element pair (cons x nil) infers nil, compatible with (? i64).
+(def- cadr-single ((x i64)) -> (? i64) (cadr (cons x nil)))
+
+;; cddr of a 1-element pair (cons x nil) infers nil, compatible with (list i64).
+(def- cddr-single ((x i64)) -> (list i64) (cddr (cons x nil)))
+
+;; Exercises all nullable pair and list accessor combinations.
+(def main () -> (list any)
+  (let ((p1 (cons 7 "hi"))
+        (p2 (cons 1 (cons "ok" 9)))
+        (p3 (cons 1 (list "a" "b")))
+        (xs (list 10 20 30)))
+    (list (opt-car-pair nil) (opt-car-pair p1) (opt-cdr-pair nil) (opt-cdr-pair p1) (opt-cadr-pair nil)
+          (opt-cadr-pair p2) (opt-cddr-pair nil) (opt-cddr-pair p2) (opt-cadr-list nil) (opt-cadr-list p3)
+          (opt-cddr-list nil) (opt-cddr-list p3) (opt-car-wlist nil) (opt-car-wlist xs) (opt-cdr-wlist nil)
+          (opt-cdr-wlist xs) (opt-cadr-wlist xs) (opt-cddr-wlist xs) (narrow-car nil) (narrow-car (cons 4 5))
+          (cadr-single 3) (cddr-single 3))))

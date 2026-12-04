@@ -59,13 +59,51 @@
       x
       (ops/t-cast x dt)))
 
-  ;; Accumulates the sum of squared elements across a list of gradient tensors in target-dt.
-  (def- sum-sq-leaves ((leaves (list ten/Tensor)) (acc ten/Tensor) (target-dt sym)) -> ten/Tensor
+  ;; Widens gradients before squaring so half- and single-precision values do not overflow or underflow.
+  (def- wide-grad ((g ten/Tensor)) -> ten/Tensor
+    (if (float-dtype-p (ten/tensor-dtype g))
+      (cast-if-needed g 'f64)
+      (error "global-grad-norm: gradients must have floating-point dtype")))
+
+  ;; Uses an f64 norm if any gradient is f64, and at least f32 otherwise.
+  (def- norm-dtype ((leaves (list ten/Tensor))) -> sym
+    (cond
+      ((null leaves) 'f32)
+      ((eq (ten/tensor-dtype (car leaves)) 'f64) 'f64)
+      (t (norm-dtype (cdr leaves)))))
+
+  ;; Finds the largest absolute entry for f64 norm scaling, ignoring empty leaves after dtype validation.
+  (def- max-abs-leaves ((leaves (list ten/Tensor)) (acc ten/Tensor)) -> ten/Tensor
     (if (null leaves)
       acc
-      (let* ((g (car leaves))
-             (sq (cast-if-needed (ops/t-sum (ops/t-mul g g) nil nil) target-dt)))
-        (sum-sq-leaves (cdr leaves) (ops/t-add acc sq) target-dt))))
+      (let ((g (wide-grad (car leaves))))
+        (max-abs-leaves (cdr leaves)
+          (if (fx= (ten/tensor-numel g) 0)
+            acc
+            (ops/t-max acc (ops/t-reduce-max (ops/t-abs g) nil nil)))))))
+
+  ;; Sums f64 squares, optionally after scaling away extremes that could overflow or underflow.
+  (def- sum-sq-leaves ((leaves (list ten/Tensor)) (acc ten/Tensor) (scale (? ten/Tensor))) -> ten/Tensor
+    (if (null leaves)
+      acc
+      (let* ((g (wide-grad (car leaves)))
+             (x (if (null scale) g (ops/t-div g scale)))
+             (sq (ops/t-sum (ops/t-mul x x) nil nil)))
+        (sum-sq-leaves (cdr leaves) (ops/t-add acc sq) scale))))
+
+  ;; Computes the norm in f64; only f64 leaves need max-absolute-value scaling before squaring.
+  (def- wide-norm ((leaves (list ten/Tensor)) (dt sym)) -> ten/Tensor
+    (let ((zero (ten/tensor-scalar-f64 0.0)))
+      (if (eq dt 'f64)
+        (let* ((peak (max-abs-leaves leaves zero))
+               (one (ten/tensor-scalar-f64 1.0))
+               (inf (ten/tensor-scalar-f64 (num/f64-inf)))
+               ;; Keep NaN/Inf propagation and avoid division by zero in a zero tree.
+               (scale (ops/t-where (ops/t-gt peak zero)
+                        (ops/t-where (ops/t-lt peak inf) peak one)
+                        one)))
+          (ops/t-mul scale (ops/t-sqrt (sum-sq-leaves leaves zero scale))))
+        (ops/t-sqrt (sum-sq-leaves leaves zero nil)))))
 
   ;; ---------------------------------------------------------------------------
   ;; SGD optimizer
@@ -116,9 +154,26 @@
   ;; AdamW optimizer (exact PyTorch decoupled weight decay)
   ;; ---------------------------------------------------------------------------
 
-  ;; Initializes an AdamState with step 0 and zero first/second moment PyTrees matching params.
+  ;; Uses full-width moments for narrow parameters so squaring a half gradient need not underflow.
+  (def- adam-accum-dtype ((p ten/Tensor)) -> sym
+    (let ((dt (ten/tensor-dtype p)))
+      (if (or (eq dt 'f16) (eq dt 'bf16)) 'f32 dt)))
+
+  ;; Validates the gradient and aligns it to the moment dtype without first rounding to half.
+  (def- adam-grad ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+    (if (and (float-dtype-p (ten/tensor-dtype p)) (float-dtype-p (ten/tensor-dtype g)))
+      (if (equal (ten/tensor-shape p) (ten/tensor-shape g))
+        (cast-if-needed g (adam-accum-dtype p))
+        (error "optim: parameter and gradient shapes do not match"))
+      (cast-grad-to-param p g)))
+
+  ;; Initializes zero first and second moments using the accumulation dtype of each parameter.
   (def adamw-init ((params any)) -> AdamState
-    (make-adamstate 0 (zeros-like-tree params) (zeros-like-tree params)))
+    (let ((moments (ag/tree-map
+                     (lambda ((p ten/Tensor)) -> ten/Tensor
+                       (ten/tensor-zeros (ten/tensor-shape p) (adam-accum-dtype p)))
+                     params)))
+      (make-adamstate 0 moments moments)))
 
   ;; Performs one AdamW update with decoupled weight decay, returning (new-params . new-state).
   (def adamw-step ((params any) (grads any) (state AdamState) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (weight-decay f64)) -> (pair any AdamState)
@@ -138,7 +193,7 @@
                 (one-m-b1 (f64- 1.0 beta1))
                 (one-m-b2 (f64- 1.0 beta2))
                 (decay (f64- 1.0 (f64* lr weight-decay)))
-                (aligned-grads (ag/tree-map2 cast-grad-to-param params grads))
+                (aligned-grads (ag/tree-map2 adam-grad params grads))
                 (new-m (ag/tree-map2
                          (lambda ((m ten/Tensor) (g ten/Tensor)) -> ten/Tensor
                            (let* ((dt (ten/tensor-dtype g))
@@ -156,20 +211,17 @@
                 (step-delta (ag/tree-map2
                               (lambda ((m1 ten/Tensor) (v1 ten/Tensor)) -> ten/Tensor
                                 (let* ((dt (ten/tensor-dtype m1))
-                                       (acc-dt (if (or (eq dt 'f16) (eq dt 'bf16)) 'f32 dt))
-                                       (m-acc (cast-if-needed m1 acc-dt))
-                                       (v-acc (cast-if-needed v1 acc-dt))
-                                       (m-hat (ops/t-div m-acc (ten/tensor-full '() acc-dt bc1)))
-                                       (v-hat (ops/t-div v-acc (ten/tensor-full '() acc-dt bc2)))
-                                       (denom (ops/t-add (ops/t-sqrt v-hat) (ten/tensor-full '() acc-dt eps)))
-                                       (delta (ops/t-mul (ten/tensor-full '() acc-dt lr) (ops/t-div m-hat denom))))
-                                  (cast-if-needed delta dt)))
+                                       (m-hat (ops/t-div m1 (ten/tensor-full '() dt bc1)))
+                                       (v-hat (ops/t-div v1 (ten/tensor-full '() dt bc2)))
+                                       (denom (ops/t-add (ops/t-sqrt v-hat) (ten/tensor-full '() dt eps))))
+                                  (ops/t-mul (ten/tensor-full '() dt lr) (ops/t-div m-hat denom))))
                               new-m new-v))
                 (new-params (ag/tree-map2
                               (lambda ((p ten/Tensor) (delta ten/Tensor)) -> ten/Tensor
-                                (let* ((dt (ten/tensor-dtype p))
-                                       (d1 (cast-if-needed delta dt)))
-                                  (ops/t-sub (ops/t-mul p (ten/tensor-full '() dt decay)) d1)))
+                                (let* ((dt (ten/tensor-dtype delta))
+                                       (p1 (cast-if-needed p dt)))
+                                  (cast-if-needed (ops/t-sub (ops/t-mul p1 (ten/tensor-full '() dt decay)) delta)
+                                                  (ten/tensor-dtype p))))
                               params step-delta)))
            (cons new-params (make-adamstate step1 new-m new-v)))))))
 
@@ -199,35 +251,35 @@
   ;; Gradient norm and clipping
   ;; ---------------------------------------------------------------------------
 
-  ;; Computes the global L2 norm sqrt(sum_over_leaves(sum(g * g))) as a scalar Tensor.
+  ;; Computes a stable global L2 norm; returns f64 if any leaf is f64, otherwise f32.
   (def global-grad-norm ((grads any)) -> ten/Tensor
-    (let* ((leaves (ag/tree-leaves grads)))
-      (if (null leaves)
-        (ten/tensor-full '() 'f32 0.0)
-        (let* ((first-g (car leaves))
-               (first-dt (ten/tensor-dtype first-g))
-               (target-dt (if (or (eq first-dt 'f16) (eq first-dt 'bf16)) 'f32 first-dt))
-               (first-sq (cast-if-needed (ops/t-sum (ops/t-mul first-g first-g) nil nil) target-dt))
-               (total-sq (sum-sq-leaves (cdr leaves) first-sq target-dt)))
-          (ops/t-sqrt total-sq)))))
+    (let* ((leaves (ag/tree-leaves grads))
+           (dt (norm-dtype leaves)))
+      (cast-if-needed (wide-norm leaves dt) dt)))
 
-  ;; Scales every gradient leaf by min(1.0, max-norm / (total-norm + 1e-6)), returning (clipped . total-norm).
+  ;; Multiplies before narrowing, so tiny clip coefficients do not round to zero prematurely.
+  (def- scale-grad-tree ((grads any) (total-norm ten/Tensor) (max-norm f64)) -> any
+    (if (not (num/f64-ge max-norm 0.0))
+      (error "clip-grad-norm: max-norm must be non-negative")
+      (let* ((norm (cast-if-needed total-norm 'f64))
+             (eps-t (ten/tensor-scalar-f64 1e-6))
+             (max-t (ten/tensor-scalar-f64 max-norm))
+             (one-t (ten/tensor-scalar-f64 1.0))
+             (coef (ops/t-min one-t (ops/t-div max-t (ops/t-add norm eps-t)))))
+        (ag/tree-map
+          (lambda ((g ten/Tensor)) -> ten/Tensor
+            (cast-if-needed (ops/t-mul (wide-grad g) coef) (ten/tensor-dtype g)))
+          grads))))
+
+  ;; Clips using a supplied floating-point scalar L2 norm and returns (clipped . total-norm).
   (def clip-grad-norm-with-total ((grads any) (total-norm ten/Tensor) (max-norm f64)) -> (pair any ten/Tensor)
-    (if (or (num/f64-nan-p max-norm) (f64< max-norm 0.0))
-      (error "clip-grad-norm-with-total: max-norm must be non-negative")
-      (let* ((dt (ten/tensor-dtype total-norm))
-             (eps-t (ten/tensor-full '() dt 1e-6))
-             (max-t (ten/tensor-full '() dt max-norm))
-             (one-t (ten/tensor-full '() dt 1.0))
-             (clip-coef (ops/t-min one-t (ops/t-div max-t (ops/t-add total-norm eps-t))))
-             (clipped (ag/tree-map
-                        (lambda ((g ten/Tensor)) -> ten/Tensor
-                          (let* ((gdt (ten/tensor-dtype g))
-                                 (c (if (eq gdt dt) clip-coef (ops/t-cast clip-coef gdt))))
-                            (ops/t-mul g c)))
-                        grads)))
-        (cons clipped total-norm))))
+    (if (and (float-dtype-p (ten/tensor-dtype total-norm)) (null (ten/tensor-shape total-norm)))
+      (cons (scale-grad-tree grads total-norm max-norm) total-norm)
+      (error "clip-grad-norm-with-total: total-norm must be a floating-point scalar")))
 
-  ;; Computes global gradient L2 norm and clips all gradient leaves to max-norm, returning (clipped . total-norm).
+  ;; Clips all leaves using the global L2 norm before rounding it to its public dtype.
   (def clip-grad-norm ((grads any) (max-norm f64)) -> (pair any ten/Tensor)
-    (clip-grad-norm-with-total grads (global-grad-norm grads) max-norm)))
+    (let* ((leaves (ag/tree-leaves grads))
+           (dt (norm-dtype leaves))
+           (norm (wide-norm leaves dt)))
+      (cons (scale-grad-tree grads norm max-norm) (cast-if-needed norm dt)))))
